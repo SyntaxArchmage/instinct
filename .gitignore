@@ -1,0 +1,14 @@
+# Runtime state (models, adapters, runs, caches)
+var/
+
+# Build output
+build/
+compile_commands.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS / editor
+.DS_Store
