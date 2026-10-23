@@ -35,7 +35,7 @@ instinct/
 │   │   ├── cuda/                       # 手写
 │   │   └── croqtile/                   # .co 源码；生成物进 build/
 │   ├── models/<model-id>/              # 每模型：config + graph + kernel plan
-│   ├── apps/{instinct-cli,instinct-server}/
+│   ├── apps/{instinct-cli,instinct-server,instinct-gguf-inspect}/  # inspect: dev tool
 │   └── tests/{unit,numeric,parity,e2e}/
 │
 ├── finetune/                      # Python，独立 process
