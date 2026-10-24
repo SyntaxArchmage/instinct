@@ -8,12 +8,12 @@ only holds the scripts.
 ```bash
 scripts/model-weights/download-gguf.sh                  # Qwen3.8-27B Q4_0
 scripts/model-weights/download-gguf.sh unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-Q8_0.gguf
-MODEL_SHA256=<digest> scripts/model-weights/download-gguf.sh   # fail on mismatch
 ```
 
-Defaults: `HF_ENDPOINT=https://hf-mirror.com` (direct Hugging Face is unreachable here).
+Source is **ModelScope** (`MODELSCOPE_DOMAIN`, default `www.modelscope.cn`). Direct
+Hugging Face is unreachable from this machine, and ModelScope mirrors the same repos
+while publishing a per-file sha256, so the download is verified against the publisher's
+digest rather than being trust-on-first-use.
+
 Prints the destination path, byte size and sha256. Re-running skips a non-empty existing
 file; delete it to fetch a different revision.
-
-The mirror is not the canonical upstream, so the printed sha256 is a trust-on-first-use
-record, not a verification. Pin it with `MODEL_SHA256` once a digest is known good.
