@@ -21,8 +21,11 @@ commit 记录在 setup 输出与每次结果的 `.meta.json` 中。
 ## 运行
 
 ```bash
-benchmark/baseline/llama_cpp.sh /path/to/model.gguf
+scripts/model-weights/download-gguf.sh
+benchmark/baseline/llama_cpp.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf
 ```
+
+`var/` 是默认 `INSTINCT_HOME`；改到其它磁盘时用 `$INSTINCT_HOME/models/...`。
 
 输出三份：`<prefix>.meta.json`（commit、llama-bench 版本、model sha256、reps、NGL/FA/KV）、
 `<prefix>.prefill.json`、`<prefix>.decode.json`。

@@ -73,7 +73,7 @@ vendor 时必须记录 license 与来源（Apache-2.0 项目可收 MIT / BSD-3�
 
 | 组件 | MVP 只做 | 终态 |
 |---|---|---|
-| `inference` | **hot model = Qwen3.8-27B**、GGUF `Q8_0`/`Q4_0`、Tier A only、CLI + OpenAI 兼容 server、per-token logprob | 多模型、多 quant、Tier B |
+| `inference` | **hot model = Qwen3.8-27B**、GGUF Q4_0 混合精度（见 quant 行）、Tier A only、CLI + OpenAI 兼容 server、per-token logprob | 多模型、多 quant、Tier B |
 | `benchmark` | llama.cpp baseline 可复现 | exllamav3 / vLLM |
 | `rsi/inference` | 人工给候选 → measure → parity → store → promote | 自动搜索 |
 | `harness` | **仅 pi** | dsh / claude / opencode / … |
@@ -124,7 +124,7 @@ Tier B megakernel、finetune 实现、pi 之外的 harness、第二个模型、R
 
 | 项 | 决定 | 理由 |
 |---|---|---|
-| quant | **`Q8_0` + `Q4_0`** 两种 ggml block 格式；K-quant（Q4_K_M）post-MVP | dequant 简单、有现成 GGUF、baseline 可同 quant 对比 |
+| quant | 覆盖 hot model 实际用到的类型：`F32` 直通 + **`Q4_0` / `Q4_1` / `Q5_K` / `Q6_K` / `Q8_0`**；其余 post-MVP | 实测 27B Q4_0 GGUF 含 456 个 F32、352 Q4_0、48 Q5_K、8 Q4_1、1 Q8_0、1 Q6_K，混合精度是常态而非例外 |
 | GDN | **port llama.cpp `gated_delta_net` 语义**做正确性实现；croqtile 版本作为后续 Tier B | vendor 稳定优先 |
 | tokenizer | **HF `tokenizers` C ABI（Apache-2.0）** | 248k vocab 自研 BPE 不划算 |
 | chat template | `inference/models/qwen3.8-27b/` 内**预编译该模型模板**；不做通用 Jinja 引擎 | MVP 只服务一个模型 |

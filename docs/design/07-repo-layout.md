@@ -58,6 +58,9 @@ instinct/
 ├── tools/                         # 离线 Python
 │   ├── quantize/  convert/  adapter_merge/
 │
+├── scripts/                       # shell 入口（非构建、非库）
+│   └── model-weights/             # 下载权重到 $INSTINCT_HOME/models/<org>/<repo>/
+│
 ├── benchmark/                     # 外部基线与竞品测量；依赖 llama.cpp
 │   ├── README.md
 │   ├── setup_llama_cpp.sh         # 克隆并构建 third_party/llama.cpp
@@ -66,7 +69,7 @@ instinct/
 │
 ├── third_party/                   # cutlass / croqtile 后续以 submodule 引入
 │                                  # llama.cpp 由 benchmark/setup_llama_cpp.sh 克隆，不入库
-└── var/                           # gitignored 运行态
+└── var/                           # gitignored 运行态；INSTINCT_HOME 可覆盖
     ├── models/  adapters/  runs/  cache/  rsi/
 ```
 
@@ -90,6 +93,7 @@ instinct/
 | `rsi/` | rsi | `contract/`、frontend API、`finetune/` 的 CLI（P1 起）、`harness/` 的 CLI |
 | `harness/` | harness | `contract/`、HTTP（OpenAI / Anthropic 兼容） |
 | `benchmark/` | rsi | 外部二进制（llama.cpp 等）；不依赖 `inference` |
+| `scripts/` | inference | 只写 `$INSTINCT_HOME`，不链接任何模块 |
 | `tools/` | inference | `contract/` |
 | `var/` | 运行期 | — |
 

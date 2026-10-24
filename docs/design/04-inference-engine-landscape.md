@@ -178,7 +178,7 @@ llama.cpp 大概率是通用 GGUF）。这个对比能说明方向，不能直�
 
 | 项目 | 建议 |
 |---|---|
-| v1 性能基线 | **与 MVP 同 quant**（`Q8_0` / `Q4_0`）对标 llama.cpp；EXL3 级作为 post-MVP 目标 |
+| v1 性能基线 | **与 MVP 同 quant**（同文件、同混合精度）对标 llama.cpp；EXL3 级作为 post-MVP 目标 |
 | quant 格式 | 不由本文决定，见 [05](05-modules-and-host-language.md) 的 MVP implementation choices |
 | engine 结构 | 抄 vLLM/nano-vllm 的 scheduler + block manager 语义，不抄它的 Python |
 | kernel 来源 | **vendor 上游为稳定默认**；croqtile 为一等产出路径；手写 CUDA 为逃生通道（见 05） |
@@ -196,5 +196,4 @@ llama.cpp 大概率是通用 GGUF）。这个对比能说明方向，不能直�
 
 ## OPEN
 
-- none（MVP 用 GGUF `Q8_0` + `Q4_0`；K-quant 与 EXL3 类格式明确 post-MVP，
-  见 [05](05-modules-and-host-language.md) 的 MVP implementation choices）
+- none（MVP quant 见 [05](05-modules-and-host-language.md)；EXL3 类格式 post-MVP）
