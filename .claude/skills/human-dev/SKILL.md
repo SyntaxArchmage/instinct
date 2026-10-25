@@ -32,20 +32,21 @@ generator. The developer selects the work; you keep each change small and review
 7. **Commit.** Follow `AGENTS.md` commit rules: run `/simplify` first, commit only
    when asked, one logical change per commit.
 
-## Sizing
+## Scope
 
-| Size | Bound | Approval |
-|---|---|---|
-| **S** | ≤ 1 file, ≤ 30 lines, no API change | normal plan approval |
-| **M** | ≤ 3 files, ≤ 150 lines, no contract/schema change | normal plan approval |
-| **L** | anything larger, or touches `contract/`, public API, or a design decision | explicit second approval before coding |
+Cut by cohesion, not by size:
 
-Never split one logical change into unrelated commits, and never merge unrelated
-small changes into one commit to save time.
+- One change is the next usable version of **one component**. If it mixes several
+  components, split it and do one of them.
+- Do not stop because a change spans many files or lines; stop because it is a
+  mixture, needs a new dependency, needs a design decision, or touches `contract/`.
+- One logical change per commit.
 
 ## Rules
 
-- If the minimal change turns out larger than estimated, **stop and re-approve**.
+- If the change turns out to mix components, **stop and split** before coding.
+- In autonomous loop mode (`RSI.md`), that file is the pre-approval: skip the
+  developer-pick and explicit-approval steps, and follow its scope rules instead.
 - Prefer adding a small function or deleting code over refactoring a module.
 - No new dependency without approval; follow the `AGENTS.md` dependency policy.
 - Do not edit `docs/design` decisions silently; follow the `AGENTS.md` docs rules.

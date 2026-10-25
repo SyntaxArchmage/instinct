@@ -15,7 +15,9 @@
 - On "discuss" / "chat": let the developer ask first. Answer with detail, sorted and
   easy to read; then raise one question.
 - Development tasks use the `human-dev` skill: propose candidates, let the developer
-  pick, then make the smallest necessary change with approval.
+  pick, then make the smallest necessary change with approval. Exception: while the
+  autonomous loop in `RSI.md` is running, that file is the pre-approval — select and
+  implement within its scope rules without asking per task.
 
 ## Commits
 
