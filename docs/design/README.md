@@ -18,4 +18,5 @@
 
 ## Open questions
 
-- none
+- 第一个 CUDA operator 选哪个（`linear` / `rms_norm` / `attention`）？
+- C ABI 版本化：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
