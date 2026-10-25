@@ -10,7 +10,12 @@ REF=${1:-}
 CUDA=${CUDA:-1}
 
 if [ ! -d "$SRC/.git" ]; then
-  git clone --filter=blob:none https://github.com/ggml-org/llama.cpp "$SRC"
+  # HTTPS is the default; fall back to SSH when the network blocks it.
+  URL=${LLAMA_URL:-https://github.com/ggml-org/llama.cpp}
+  if ! git clone --filter=blob:none "$URL" "$SRC"; then
+    rm -rf "$SRC"
+    git clone --filter=blob:none git@github.com:ggml-org/llama.cpp.git "$SRC"
+  fi
 fi
 
 if [ -n "$REF" ]; then

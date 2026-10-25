@@ -21,5 +21,5 @@
 
 - 第一个 CUDA operator 选哪个（`linear` / `rms_norm` / `attention`）？
 - C ABI 版本化：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
-- benchmark reference 第一版只做 `dequantize`（bitwise），还是同时做 `rms_norm` / `linear`？
+- benchmark reference 覆盖 Qwen3.8-27B 全部算子（已定），对比方式见 09。
 - `benchmark-tool` 是否需要 `baseline` 子命令，还是性能基线完全留给 shell 脚本？

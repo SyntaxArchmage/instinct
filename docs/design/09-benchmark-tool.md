@@ -36,27 +36,51 @@ benchmark/
 - `benchmark-tool`：CLI，子命令保持最少（`baseline` / `compare`），逻辑尽量薄。
 - `baseline/*.sh` 保留：性能基线仍是脚本，调用 `benchmark-tool` 或 `llama-bench`。
 
-### 2. 接口（最小）
+### 2. 接口（覆盖 Qwen3.8-27B 全部算子）
+
+llama.cpp 是完整 reference，必须覆盖模型用到的每一个算子，而不是只做 dequant。
 
 ```cpp
-// compare.h
-struct Diff {
-    bool exact;            // bitwise
-    std::size_t mismatches;
-    double max_abs;
-    double max_rel;
-    std::size_t first_bad;
-};
-Diff compare_exact(const void* a, const void* b, std::size_t bytes);
-Diff compare_floats(const float* a, const float* b, std::size_t n,
-                    double atol, double rtol);
-
-// reference.h
-// ggml-backed oracle; returns false when ggml rejects the type/shape.
+// reference.h — 每个函数返回 false 表示 ggml 拒绝该 type/shape
 bool dequantize(int ggml_type, const void* src, std::size_t elements, float* dst);
+bool embedding_lookup(const void* table, int type, int token, int hidden, float* out);
+bool rms_norm(const float* x, const float* weight, int n, float eps, float* out);
+bool l2_normalize_heads(const float* x, int heads, int dim, float eps, float* out);
+bool linear(const void* w, int w_type, const float* x, int out_dim, int in_dim, float* y);
+bool sigmoid(const float* x, int n, float* out);
+bool silu(const float* x, int n, float* out);
+bool softplus(const float* x, int n, float* out);
+bool residual_add(const float* a, const float* b, int n, float* out);
+bool rope(float* v, int rot, float freq_base, int position);
+bool attention(const float* q, const float* k, const float* v, int seq,
+               int heads, int kv_heads, int head_dim, float* out);
+bool conv1d(const float* input, const float* kernel, int channels, int kernel_size,
+            int seq, float* out);
+bool gdn(const float* q, const float* k, const float* v, const float* gate,
+         const float* beta, int seq, int k_heads, int v_heads, int state_dim,
+         float* out, float* state);
 ```
 
-后续按测试需要增加 reference op（`rms_norm`、`linear`、`attention`），**接口形态不变**。
+`benchmark-tool` 的 `compare` 子命令消费这些 reference 的输出与 `inference` 的 dump。
+
+### 3. 算子覆盖与对比方式
+
+| Qwen3.8-27B 算子 | ggml reference | 对比 |
+|---|---|---|
+| dequantize（F32/Q4_0/Q4_1/Q5_K/Q6_K/Q8_0） | `dequantize_row_*` | **bitwise** |
+| embedding lookup | `ggml_get_rows` | **bitwise**（整行复制） |
+| rms_norm（hidden / per-head） | `ggml_rms_norm` | ULP / 相对误差 |
+| l2_normalize_heads | `ggml_rms_norm` + `ggml_scale` | 相对误差 |
+| linear / lm_head | `ggml_mul_mat` | 相对误差 |
+| sigmoid / silu / softplus | `ggml_sigmoid` / `ggml_silu` / `ggml_softplus` | ULP |
+| residual add | `ggml_add` | **bitwise** |
+| rope（partial NeoX / MRoPE） | `ggml_rope_multi` | 相对误差 |
+| causal GQA attention | `ggml_flash_attn_ext` | 相对误差 |
+| conv1d | `ggml_ssm_conv` | 相对误差 |
+| gated delta net | `ggml_gated_delta_net` | 相对误差 |
+| gated RMSNorm（norm × silu） | `ggml_rms_norm` + `ggml_silu` + `ggml_mul` | 相对误差 |
+
+采样（sampler）不算算子：它依赖 RNG 与采样链，由端到端 compare 按 top-1/分布验证。
 
 ### 3. 测试如何引用
 
@@ -119,5 +143,4 @@ kernel 代码时成立。
 
 ## OPEN
 
-- 第一版 reference 只做 `dequantize`（bitwise），还是同时做 `rms_norm` / `linear`？
 - `benchmark-tool` 的子命令是否需要 `baseline`，还是性能基线完全留给 shell 脚本？
