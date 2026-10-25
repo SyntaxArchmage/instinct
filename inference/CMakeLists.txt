@@ -1,7 +1,11 @@
 # Target names: libraries/tests snake_case, executables kebab-case.
-add_library(instinct_loader STATIC src/loader/gguf.cpp)
+add_library(instinct_loader STATIC src/loader/gguf.cpp src/loader/file.cpp)
 target_include_directories(instinct_loader PUBLIC include)
 target_link_libraries(instinct_loader PRIVATE instinct_warnings)
+
+add_library(instinct_kernel STATIC src/kernel/dequant.cpp)
+target_include_directories(instinct_kernel PUBLIC include)
+target_link_libraries(instinct_kernel PRIVATE instinct_warnings)
 
 add_executable(instinct-gguf-inspect apps/instinct-gguf-inspect/main.cpp)
 target_link_libraries(instinct-gguf-inspect PRIVATE instinct_loader instinct_warnings)
@@ -10,4 +14,12 @@ if(BUILD_TESTING)
   add_executable(test_gguf tests/unit/test_gguf.cpp)
   target_link_libraries(test_gguf PRIVATE instinct_loader instinct_warnings)
   add_test(NAME loader.gguf COMMAND test_gguf)
+
+  add_executable(test_file tests/unit/test_file.cpp)
+  target_link_libraries(test_file PRIVATE instinct_loader instinct_warnings)
+  add_test(NAME loader.file COMMAND test_file)
+
+  add_executable(test_dequant tests/unit/test_dequant.cpp)
+  target_link_libraries(test_dequant PRIVATE instinct_kernel instinct_warnings)
+  add_test(NAME kernel.dequant COMMAND test_dequant)
 endif()

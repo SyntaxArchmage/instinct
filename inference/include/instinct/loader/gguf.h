@@ -49,4 +49,7 @@ std::optional<GgufModel> parse_gguf(std::istream& in, std::uint64_t file_size,
 std::optional<GgufModel> parse_gguf(const std::filesystem::path& path,
                                     GgufError* error = nullptr);
 const char* ggml_type_name(std::int32_t type);
+// Byte size of a tensor for known block layouts. nullopt for unknown types or
+// a shape that cannot be sized.
+std::optional<std::uint64_t> tensor_byte_size(const GgufTensor& tensor);
 }  // namespace instinct::loader

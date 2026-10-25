@@ -303,6 +303,15 @@ std::optional<GgufModel> parse_gguf(std::istream& input, std::uint64_t file_size
     }
     return std::nullopt;
 }
+std::optional<std::uint64_t> tensor_byte_size(const GgufTensor& tensor) {
+    const TypeInfo* info = type_info(tensor.type);
+    if (info == nullptr) return std::nullopt;
+    try {
+        return tensor_bytes(tensor, *info, 0);
+    } catch (const GgufError&) {
+        return std::nullopt;
+    }
+}
 std::optional<GgufModel> parse_gguf(const std::filesystem::path& path, GgufError* error) {
     std::ifstream input(path, std::ios::binary);
     if (!input) {

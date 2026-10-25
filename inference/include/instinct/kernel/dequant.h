@@ -1,0 +1,18 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace instinct::kernel {
+// Supported GGML tensor types: F32, Q8_0, Q4_0, Q4_1, Q5_K, Q6_K.
+// Elements per quantization block; 1 for F32. Returns 0 when unsupported.
+std::size_t dequant_block_size(std::int32_t type);
+// Bytes per quantization block; sizeof(float) for F32. Returns 0 when unsupported.
+std::size_t dequant_block_bytes(std::int32_t type);
+
+// Dequantize `elements` values from a packed block stream into f32.
+// `elements` must be a multiple of dequant_block_size(type); `src` must hold
+// dequant_block_bytes(type) per block. Returns false for unsupported types or
+// a misaligned element count. Not thread-safe with respect to `dst` aliasing.
+bool dequantize(std::int32_t type, const void* src, std::size_t elements, float* dst);
+}  // namespace instinct::kernel
