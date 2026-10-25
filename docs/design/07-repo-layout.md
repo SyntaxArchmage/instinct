@@ -37,7 +37,7 @@ instinct/
 │   │   └── croqtile/                   # .co 源码；生成物进 build/
 │   ├── models/<model-id>/              # 每模型：config + block 组合 + kernel plan
 │   │                              # 不放 operator；只组合 kernel/ 提供的算子
-│   ├── apps/{instinct-cli,instinct-server,instinct-gguf-inspect}/  # inspect: dev tool
+│   ├── apps/{instinct-cli,instinct-server,gguf-inspect}/  # inspect: dev tool
 │   └── tests/{unit,numeric,parity,e2e}/
 │
 ├── finetune/                      # Python，独立 process

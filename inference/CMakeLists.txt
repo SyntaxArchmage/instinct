@@ -15,8 +15,8 @@ add_library(instinct_models STATIC
 target_include_directories(instinct_models PUBLIC models)
 target_link_libraries(instinct_models PUBLIC instinct_loader instinct_kernel PRIVATE instinct_warnings)
 
-add_executable(instinct-gguf-inspect apps/instinct-gguf-inspect/main.cpp)
-target_link_libraries(instinct-gguf-inspect PRIVATE instinct_loader instinct_warnings)
+add_executable(gguf-inspect apps/gguf-inspect/main.cpp)
+target_link_libraries(gguf-inspect PRIVATE instinct_loader instinct_warnings)
 
 if(BUILD_TESTING)
   add_executable(test_gguf tests/unit/test_gguf.cpp)

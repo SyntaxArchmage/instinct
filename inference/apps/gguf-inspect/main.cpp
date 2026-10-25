@@ -25,13 +25,13 @@ std::string escape(std::string_view text) {
 
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::cerr << "usage: instinct-gguf-inspect <model.gguf>\n";
+        std::cerr << "usage: gguf-inspect <model.gguf>\n";
         return 2;
     }
     instinct::loader::GgufError error;
     const auto model = instinct::loader::parse_gguf(std::filesystem::path(argv[1]), &error);
     if (!model) {
-        std::cerr << "instinct-gguf-inspect: " << escape(error.message) << " (at byte "
+        std::cerr << "gguf-inspect: " << escape(error.message) << " (at byte "
                   << error.offset << ")\n";
         return 1;
     }
