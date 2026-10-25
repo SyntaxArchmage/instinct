@@ -13,7 +13,8 @@
 | [04-inference-engine-landscape.md](04-inference-engine-landscape.md) | 开源 inference engine 竞品调研：consumer / serving / RL / RLM 四层，quant 路线与空位 | analysis |
 | [05-modules-and-host-language.md](05-modules-and-host-language.md) | module 划分、host language、kernel 四路径、Tier A/B、**MVP milestone 与 hot model Qwen3.8-27B** | decided |
 | [06-finetune-landscape.md](06-finetune-landscape.md) | consumer GPU fine-tune 竞品；**peak VRAM 优先**；当前 Unsloth，终态 self-built fixed trainer | decided |
-| [07-repo-layout.md](07-repo-layout.md) | repo 目录结构（含 `rsi/trajectory`、`harness/`、`benchmark/`）、所有权、十条不变量、RSI 演进压力 | decided |
+| [07-repo-layout.md](07-repo-layout.md) | repo 目录结构（含 `rsi/trajectory`、`harness/`、`benchmark/`）、所有权、十一条不变量、RSI 演进压力 | decided |
+| [08-kernel-module.md](08-kernel-module.md) | kernel module：单一 C ABI + 函数表 backend、目录、算子集、导入前沿实现的统一方式 | decided |
 
 ## Open questions
 

@@ -28,16 +28,13 @@ instinct/
 │
 ├── inference/                     # C++/CUDA，单一 binary
 │   ├── include/{kernel,loader,runtime,scheduler,frontend}/
+│   │                              # kernel/: abi.h + kernel.h (types, Backend, inline API)
 │   ├── src/{kernel,loader,runtime,scheduler,frontend}/
-│   │                              # kernel/: operators (dequant, rms_norm, linear, rope, ...)
-│   ├── kernels/                   # device kernels only
-│   │   ├── abi/instinct_kernel.h       # C ABI：所有 kernel 的唯一入口
-│   │   ├── vendor/                     # 上游 kernel（保留 license 头）
-│   │   ├── cuda/                       # 手写
-│   │   └── croqtile/                   # .co 源码；生成物进 build/
+│   │   └── kernel/{cpu,cuda,vendor,croqtile}/
+│   │                              # operators only; see 08-kernel-module.md
 │   ├── models/<model-id>/              # 每模型：config + block 组合 + kernel plan
 │   │                              # 不放 operator；只组合 kernel/ 提供的算子
-│   ├── apps/{instinct-cli,instinct-server,gguf-inspect}/  # inspect: dev tool
+│   ├── apps/{cli,server,gguf-inspect}/ # inspect: dev tool
 │   └── tests/{unit,numeric,parity,e2e}/
 │
 ├── finetune/                      # Python，独立 process

@@ -1,0 +1,156 @@
+# 08 — kernel module 设计
+
+## Context
+
+`kernel` 是 operator 的唯一归属（[07](07-repo-layout.md) I11）。最终目标是**把业内最前沿的
+实现迁移进来并统一**：llama.cpp / exllamav2 / CUTLASS / vLLM 的 kernel、croqtile 生成的
+kernel、以及我们自己的手写 kernel，全部以同一种形式接入。
+
+因此这里的设计目的不是「发明一套漂亮抽象」，而是**让导入尽可能便宜**。任何为未来预留的
+间接层，都要用「导入成本是否下降」来检验；不下降就不加。
+
+## Decision
+
+### 1. 边界
+
+`kernel` 只认识 pointer、shape、dtype、stream。不认识 `GgufModel`、`Config`、层号、head 语义、
+KV 策略。`models/` 只做 block 组合，不含算子实现（I11）。
+
+### 2. 一个 ABI，一个函数表
+
+接口只有两层，且都是**直接函数调用**：
+
+**A. 外部 kernel ABI（C）**
+
+```c
+// include/kernel/abi.h
+typedef struct { void* handle; } ik_stream;
+typedef enum { IK_OK = 0, IK_UNSUPPORTED = 1, IK_ERROR = 2 } ik_status;
+
+ik_status ik_linear(const void* w, const void* x, void* y,
+                    long out_dim, long in_dim, ik_stream stream);
+ik_status ik_rms_norm(const float* x, const float* weight, float* out,
+                      long size, float eps, ik_stream stream);
+// 每个 op 一个导出符号，签名固定；版本号在符号名前缀里
+```
+
+所有实现 —— vendor、croqtile 生成、手写 CUDA、CPU reference —— 都导出**同一组符号**。
+导入一个上游 kernel 的工作量 = 写一个适配函数，把上游签名映射到这组符号。
+
+**B. 进程内 backend 表（C++）**
+
+```cpp
+struct Backend {
+    const char* name;
+    ik_status (*linear)(...);
+    ik_status (*rms_norm)(...);
+    // 与 ABI 一一对应，可来自不同实现
+};
+const Backend& cpu_backend();
+const Backend& active_backend();   // 启动时选定一次
+```
+
+host 调用是 inline wrapper：
+
+```cpp
+inline void linear(...) { active_backend().linear(...); }
+```
+
+**没有** plugin registry、没有字符串查表、没有 per-call map、没有虚函数继承树。
+
+### 3. 选择与回退
+
+- 启动时 `select_backend()` 选一次：CUDA backend 可用则用它，否则 CPU reference。
+- 某个 backend 某个 op 为 `nullptr`：该 op 回退 CPU，并递增一个计数器/写日志。
+- 不做 per-call 动态搜索，不做运行时 kernel 自动调优；kernel plan（后续）只覆盖
+  「指定符号」，不改变调用形式。
+
+### 4. 目录
+
+```
+inference/include/kernel/
+  abi.h        # C ABI，外部 kernel 的唯一入口
+  kernel.h     # types + Backend + inline host API
+inference/src/kernel/
+  dispatch.cpp # cpu_backend / cuda_backend / select_backend
+  cpu/         # reference：ops.cpp, dequant.cpp
+  cuda/        # 手写 CUDA（后续）
+  vendor/      # 上游 kernel 适配（后续）
+  croqtile/    # .co 产物 + launcher（后续）
+```
+
+**取消** `inference/kernels/`。`kernel` 与 `kernels` 的区分无法维护。
+
+### 5. Operator 集（v1）
+
+`dequantize`、`linear`、`rms_norm`、`sigmoid`、`silu`、`softplus`、`residual_add`、
+`l2_normalize_heads`、`rope`（inv_freq / tables / apply）。
+
+规则：**只加入被 block 实际使用、且有 parity 测试的算子**；fused op 在测量证明需要后再加。
+
+### 6. 数据契约
+
+- 指针 + `long` 维度，MVP 仅 contiguous。
+- 权重 `[out, in]` row-major；量化类型用 `int32` enum（与 GGUF 一致）。
+- `ik_stream` 是 opaque handle；CPU 后端忽略。
+- 算子内部**不分配内存**；scratch 由 runtime 传 workspace（后续），v1 CPU 用栈/调用方缓冲。
+- 错误：C ABI 返回 `ik_status`；C++ host API 在 `IK_OK` 之外抛异常。
+
+### 7. 数值与测试
+
+- CPU reference 是 oracle；device 后端必须跑 parity。
+- 每个 op 的 tolerance 记录在测试里（绝对/相对），不搞全局统一阈值。
+- host：ASan/UBSan；device：compute-sanitizer。
+
+### 8. 导入前沿实现的方式
+
+| 来源 | 接入形式 |
+|---|---|
+| llama.cpp / ggml kernel | 复制源码 + 适配到 `ik_*` 签名；保留 license header |
+| exllamav2 / vLLM kernel | 同上；注意 GPL/AGPL 不收 |
+| CUTLASS / CuTe | 作为 `cuda/` 内的实现，导出 `ik_*` |
+| croqtile 生成 | 生成物导出 `ik_*`，通过 launcher 装载 |
+| 手写 CUDA | 直接在 `cuda/` |
+
+**统一发生在 ABI，不发生在抽象层。** 每个实现只需要证明自己过 parity，不需要遵循我们的类层次。
+
+### 9. 构建
+
+| target | 内容 | 条件 |
+|---|---|---|
+| `kernel` | host API + dispatch + cpu reference | always |
+| `kernel_cuda` | CUDA sources，sm_86/89/90/120 | CUDA 可用 |
+| `kernel_generated` | croqtile 产物 + launcher | 显式开启 |
+
+CI：CPU job 构建并跑 host tests；GPU job 构建 CUDA 并跑 parity。
+
+## 明确不做（结构简化）
+
+- 不做 plugin registry / 动态发现
+- 不做 per-op 字符串查找
+- 不做多设备同时调度
+- 不做运行时 autotune
+- 不做 kernel plan DSL；plan 只是「符号名 → 实现」的静态表，后续再加
+- 不做 C++ 继承式 backend 接口
+
+## Tradeoffs
+
+- 单一 `active_backend` 是全局状态：测试需要显式切换，进程内不能同时用两个 backend。
+- `nullptr` 回退是 per-call 分支，成本可忽略；代价是回退不够显式（用计数器/日志弥补）。
+- C ABI 一旦发布要稳定；代价是签名演进需要版本化。
+- 算子内部不分配内存意味着调用方要管理 scratch；v1 先用调用方 buffer，后续由 runtime 统一。
+
+## Rejected alternatives
+
+| 方案 | 否决原因 |
+|---|---|
+| 抽象基类 + 虚函数 | 导入上游实现要写子类，成本高于函数表 |
+| 字符串 registry（按名字找 kernel） | 每次导入要注册、要查表；符号名在 ABI 已经是契约 |
+| kernel plan DSL / 自动调优框架 | 还没有足够多实现需要选择，属于提前设计 |
+| 每个后端一套独立 host API | 调用方要感知后端，边界失效 |
+| 把 CPU reference 放到 `models/` 或 tests | 违反 I11，且 parity oracle 应属于 kernel |
+
+## OPEN
+
+- 第一个 CUDA op 选哪个（`linear` / `rms_norm` / `attention`）？
+- C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
