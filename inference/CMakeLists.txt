@@ -7,7 +7,9 @@ add_library(instinct_kernel STATIC src/kernel/dequant.cpp)
 target_include_directories(instinct_kernel PUBLIC include)
 target_link_libraries(instinct_kernel PRIVATE instinct_warnings)
 
-add_library(instinct_models STATIC models/qwen3.8-27b/config.cpp)
+add_library(instinct_models STATIC
+  models/qwen3.8-27b/config.cpp
+  models/qwen3.8-27b/full_attention.cpp)
 target_include_directories(instinct_models PUBLIC models)
 target_link_libraries(instinct_models PUBLIC instinct_loader PRIVATE instinct_warnings)
 
@@ -30,4 +32,8 @@ if(BUILD_TESTING)
   add_executable(test_qwen38_config tests/unit/test_qwen38_config.cpp)
   target_link_libraries(test_qwen38_config PRIVATE instinct_models instinct_warnings)
   add_test(NAME models.qwen38_config COMMAND test_qwen38_config)
+
+  add_executable(test_qwen38_attention tests/unit/test_qwen38_attention.cpp)
+  target_link_libraries(test_qwen38_attention PRIVATE instinct_models instinct_warnings)
+  add_test(NAME models.qwen38_attention COMMAND test_qwen38_attention)
 endif()
