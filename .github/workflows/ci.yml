@@ -12,8 +12,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Cache llama.cpp
+        uses: actions/cache@v4
+        with:
+          path: third_party/llama.cpp
+          key: llama-cpp-${{ hashFiles('benchmark/llama_cpp.ref') }}
+      - name: Fetch llama.cpp reference
+        run: CUDA=0 BUILD=0 benchmark/setup_llama_cpp.sh
       - name: Configure
-        run: cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+        run: >-
+          cmake -B build -S . -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DINSTINCT_WITH_BENCHMARK=ON
       - name: Module boundary
         run: |
           if grep -rnE '^(void|float|double) (rms_norm|linear|sigmoid|silu|softplus|residual_add|l2_normalize_heads|apply_rope|rope_)' inference/models; then

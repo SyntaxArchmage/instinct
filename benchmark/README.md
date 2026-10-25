@@ -5,17 +5,21 @@
 
 | 目录 | 内容 |
 |---|---|
+| `include/benchmark/` + `src/` | `instinct_benchmark`：`compare.h`（bitwise/tolerance）、`reference.h`（ggml reference ops） |
+| `tool/` | `benchmark-tool` CLI |
+| `tests/` | reference 自身的标量校验（`benchmark.reference`） |
 | `baseline/` | 竞品脚本：`llama_cpp.sh`（已实现）；exllamav3 / vLLM 后续追加 |
-| `compare/` | 数值对比：reference dump、bitwise / tolerance 比较工具（后续） |
 | `results/` | 输出，gitignored |
 
 ## llama.cpp 依赖
 
-`llama.cpp` 是本 module 的固定依赖，由脚本获取并编译，不入库：
+`llama.cpp` 是本 module 的固定依赖，由脚本获取并编译，不入库。commit 固定在
+`llama_cpp.ref`：
 
 ```bash
-benchmark/setup_llama_cpp.sh            # 默认 third_party/llama.cpp，CUDA=1
-benchmark/setup_llama_cpp.sh <git-ref>  # 固定到 tag / commit
+benchmark/setup_llama_cpp.sh            # 按 llama_cpp.ref 拉取并构建，CUDA=1
+benchmark/setup_llama_cpp.sh <git-ref>  # 临时覆盖 ref
+BUILD=0 benchmark/setup_llama_cpp.sh    # 只拉源码，供 CI 主工程随构建编译 ggml
 ```
 
 commit 记录在 setup 输出与每次结果的 `.meta.json` 中。
@@ -46,8 +50,9 @@ benchmark/baseline/llama_cpp.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-
 
 benchmark 本身是一个 tool：`instinct_benchmark` 库 + `benchmark-tool` CLI，设计见
 [`docs/design/09-benchmark-tool.md`](../docs/design/09-benchmark-tool.md)。
-`inference/tests` 通过 `benchmark/compare.h` 与 `benchmark/reference.h` 做算子级精度对比；
-生产 target 不依赖 benchmark。
+`inference/tests` 只有 kernel 的算子级测试通过 `instinct_benchmark_test` 引用
+`benchmark/compare.h` 与 `benchmark/reference.h`；model/block 测试使用独立 golden 值。
+reference 自身的正确性由 `benchmark/tests` 校验。生产 target 不依赖 benchmark。
 
 | 层 | 比较方式 | 说明 |
 |---|---|---|

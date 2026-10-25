@@ -5,6 +5,10 @@
 #include <iostream>
 #include <stdexcept>
 #include <vector>
+#ifdef INSTINCT_HAVE_BENCHMARK
+#include "benchmark/compare.h"
+#include "benchmark/reference.h"
+#endif
 using namespace instinct::kernel;
 namespace {
 #define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (0)
@@ -30,7 +34,29 @@ void check(const char* name, std::int32_t type, const std::vector<std::uint8_t>&
     std::vector<float> out(elements);
     CHECK(dequantize(type, block.data(), elements, out.data()));
     for (const auto& [index, value] : expected) expect_near(out[index], value, name);
+#ifdef INSTINCT_HAVE_BENCHMARK
+    std::vector<float> reference(elements);
+    CHECK(benchmark::dequantize(type, block.data(), elements, reference.data()));
+    const benchmark::Diff diff =
+        benchmark::compare_exact(out.data(), reference.data(), elements * sizeof(float));
+    CHECK(diff.exact);
+#endif
 }
+
+#ifdef INSTINCT_HAVE_BENCHMARK
+// Several blocks with controlled f16 scales, so the whole-stream comparison is
+// deterministic while still crossing block boundaries.
+std::vector<std::uint8_t> pattern_blocks(std::int32_t type, std::size_t blocks, int mul, int add) {
+    const std::size_t bytes = dequant_block_bytes(type);
+    std::vector<std::uint8_t> data = pattern(bytes * blocks, mul, add);
+    for (std::size_t b = 0; b < blocks; ++b) {
+        const std::size_t offset = b * bytes + (type == 14 ? 208 : 0);
+        set_half(data, offset, 0x3800);  // d = 0.5
+        if (type == 3 || type == 13) set_half(data, offset + 2, 0x3400);  // m = 0.25
+    }
+    return data;
+}
+#endif
 }  // namespace
 
 int main() {
@@ -67,10 +93,37 @@ int main() {
         float copied[4] = {};
         CHECK(dequantize(0, source, 4, copied));
         CHECK(std::equal(std::begin(source), std::end(source), copied));
+#ifdef INSTINCT_HAVE_BENCHMARK
+        {
+            float reference[4] = {};
+            CHECK(benchmark::dequantize(0, source, 4, reference));
+            CHECK(benchmark::compare_exact(copied, reference, sizeof(copied)).exact);
+        }
+#endif
 
         // Unsupported type and misaligned element count are rejected.
         CHECK(!dequantize(1, source, 4, copied));
         CHECK(!dequantize(8, source, 31, copied));
+
+#ifdef INSTINCT_HAVE_BENCHMARK
+        // Whole-stream bitwise parity with ggml, across several blocks per type.
+        for (const std::int32_t type : {2, 3, 8, 13, 14}) {
+            const std::size_t blocks = 3;
+            const std::size_t elements = dequant_block_size(type) * blocks;
+            const std::vector<std::uint8_t> data = pattern_blocks(type, blocks, 37, 11);
+            std::vector<float> actual(elements);
+            std::vector<float> reference(elements);
+            CHECK(dequantize(type, data.data(), elements, actual.data()));
+            CHECK(benchmark::dequantize(type, data.data(), elements, reference.data()));
+            const benchmark::Diff diff =
+                benchmark::compare_exact(actual.data(), reference.data(), elements * sizeof(float));
+            if (!diff.exact) {
+                throw std::runtime_error("dequant type " + std::to_string(type) +
+                                         ": first differing byte " +
+                                         std::to_string(diff.first_bad));
+            }
+        }
+#endif
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;

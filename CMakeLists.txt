@@ -9,4 +9,11 @@ endif()
 include(CTest)
 add_library(instinct_warnings INTERFACE)
 target_compile_options(instinct_warnings INTERFACE -Wall -Wextra)
+
+option(INSTINCT_WITH_BENCHMARK "Build the ggml-backed benchmark reference and tool" OFF)
+
+if(INSTINCT_WITH_BENCHMARK)
+  add_subdirectory(benchmark)
+endif()
+
 add_subdirectory(inference)

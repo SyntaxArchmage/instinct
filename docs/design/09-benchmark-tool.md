@@ -20,6 +20,8 @@
 ```
 benchmark/
   CMakeLists.txt
+  llama_cpp.ref                  # 固定的 llama.cpp commit
+  setup_llama_cpp.sh             # 克隆 / 构建；BUILD=0 只拉源码
   include/benchmark/
     compare.h        # bitwise / tolerance 比较，返回 Diff
     reference.h      # ggml-backed reference ops
@@ -28,12 +30,18 @@ benchmark/
     reference_ggml.cpp
   tool/
     main.cpp         # benchmark-tool
+  tests/
+    test_reference.cpp   # reference 自身的标量校验
   baseline/          # llama_cpp.sh（性能 baseline）
   results/           # gitignored
 ```
 
-- `instinct_benchmark`：静态库，链接 ggml/llama 的 CPU 构建。
-- `benchmark-tool`：CLI，子命令保持最少（`baseline` / `compare`），逻辑尽量薄。
+- `instinct_benchmark`：静态库，链接 ggml 的 CPU 构建。只 add_subdirectory
+  `third_party/llama.cpp/ggml`，不编译 llama 的 model/runtime；llama.cpp 的 CMake 配置
+  全在本 module 内，根 `CMakeLists.txt` 只负责打开 `INSTINCT_WITH_BENCHMARK`。
+- `instinct_benchmark_test`：INTERFACE target，携带 include path 与
+  `INSTINCT_HAVE_BENCHMARK`；测试只 link 它，不各自复制编译定义。
+- `benchmark-tool`：CLI，当前只有 `compare` 子命令；是否需要 `baseline` 见 OPEN。
 - `baseline/*.sh` 保留：性能基线仍是脚本，调用 `benchmark-tool` 或 `llama-bench`。
 
 ### 2. 接口（覆盖 Qwen3.8-27B 全部算子）
@@ -41,7 +49,7 @@ benchmark/
 llama.cpp 是完整 reference，必须覆盖模型用到的每一个算子，而不是只做 dequant。
 
 ```cpp
-// reference.h — 每个函数返回 false 表示 ggml 拒绝该 type/shape
+// reference.h — 每个函数返回 false 表示参数非法、或 ggml 拒绝该 type/shape；不 abort
 bool dequantize(int ggml_type, const void* src, std::size_t elements, float* dst);
 bool embedding_lookup(const void* table, int type, int token, int hidden, float* out);
 bool rms_norm(const float* x, const float* weight, int n, float eps, float* out);
@@ -51,7 +59,7 @@ bool sigmoid(const float* x, int n, float* out);
 bool silu(const float* x, int n, float* out);
 bool softplus(const float* x, int n, float* out);
 bool residual_add(const float* a, const float* b, int n, float* out);
-bool rope(float* v, int rot, float freq_base, int position);
+bool rope(const float* v, int rot, float freq_base, int position, float* out);
 bool attention(const float* q, const float* k, const float* v, int seq,
                int heads, int kv_heads, int head_dim, float* out);
 bool conv1d(const float* input, const float* kernel, int channels, int kernel_size,
@@ -74,17 +82,23 @@ bool gdn(const float* q, const float* k, const float* v, const float* gate,
 | linear / lm_head | `ggml_mul_mat` | 相对误差 |
 | sigmoid / silu / softplus | `ggml_sigmoid` / `ggml_silu` / `ggml_softplus` | ULP |
 | residual add | `ggml_add` | **bitwise** |
-| rope（partial NeoX / MRoPE） | `ggml_rope_multi` | 相对误差 |
-| causal GQA attention | `ggml_flash_attn_ext` | 相对误差 |
+| rope（partial NeoX / MRoPE） | `ggml_rope_multi`（sections 全零） | 相对误差 |
+| causal GQA attention | `ggml_mul_mat` + `ggml_soft_max` 显式组合 | 相对误差 |
 | conv1d | `ggml_ssm_conv` | 相对误差 |
 | gated delta net | `ggml_gated_delta_net` | 相对误差 |
 | gated RMSNorm（norm × silu） | `ggml_rms_norm` + `ggml_silu` + `ggml_mul` | 相对误差 |
 
+attention 不用 `ggml_flash_attn_ext`：reference 要固定 scale、causal mask 与 GQA repeat 的
+确切语义，显式组合 `mul_mat` → `scale` → `diag_mask_inf` → `soft_max` → `mul_mat` 才与
+inference 的数学定义一一对应。`ggml_rope_multi` 的 MRoPE sections 全零时退化为 partial
+NeoX，覆盖 Qwen3.8-27B 的 `rot=64`。
+
 采样（sampler）不算算子：它依赖 RNG 与采样链，由端到端 compare 按 top-1/分布验证。
 
-### 3. 测试如何引用
+### 4. 测试如何引用
 
-`inference/tests/unit/*` 在 `INSTINCT_WITH_BENCHMARK=ON` 时链接 `instinct_benchmark`：
+`inference/tests/unit/*` 在 `INSTINCT_WITH_BENCHMARK=ON` 时 link
+`instinct_benchmark_test`：
 
 ```cpp
 #include "benchmark/compare.h"
@@ -96,19 +110,29 @@ const auto diff = benchmark::compare_exact(actual, expected.data(), elements * s
 CHECK(diff.exact);
 ```
 
-- 算子级：dequant 用 bitwise；其余算子用 `compare_floats`。
-- model/block 级不在 unit test 里做；由 benchmark-tool 的端到端 compare 完成。
+- 只有 kernel 的算子级测试（`test_dequant`、`test_kernel_ops`）引用 benchmark。
+- model/block 级测试不引用 benchmark；它们用独立计算的 numpy golden 值验证 block 组合，
+  端到端对比由 benchmark-tool 完成。这样避免把 reference 的 block 拼装逻辑复制进
+  `inference/tests`，也避免 model 测试反向定义 reference 语义。
+- benchmark reference 自身的正确性（embedding / attention / conv1d / gdn / compare 语义）
+  由 `benchmark/tests/test_reference.cpp` 与标量实现对比，不依赖 `inference/`。
 - 测试没有 benchmark 时（选项关闭）跳过对应 case，不伪造期望值。
 
-### 4. 构建
+### 5. 构建
 
 - `INSTINCT_WITH_BENCHMARK`（默认 OFF）。开启时要求 `third_party/llama.cpp` 存在。
-- `benchmark/tool` 依赖 `instinct_benchmark`；`instinct_benchmark` 依赖 `ggml`/`llama`（CPU）。
+- llama.cpp 的 `add_subdirectory(ggml)` 与 `GGML_CUDA` 选项都在 `benchmark/CMakeLists.txt`；
+  根 CMake 不感知 ggml，也不编译 llama 的 model/runtime。
+- `benchmark/tool` 与 `benchmark/tests` 依赖 `instinct_benchmark`；`instinct_benchmark`
+  依赖 `ggml`（CPU）。
+- llama.cpp ref 固定在 `benchmark/llama_cpp.ref`，`setup_llama_cpp.sh` 默认读取它；
+  `BUILD=0` 只 fetch 源码，供 CI 的 CPU job 使用。
 - GPU 性能基线仍由 `baseline/llama_cpp.sh` 驱动已构建的 `llama-bench`。
-- CI：CPU job 先跑 `benchmark/setup_llama_cpp.sh`，再以 `-DINSTINCT_WITH_BENCHMARK=ON` 构建并跑测试；
+- CI：CPU job 先 `CUDA=0 BUILD=0 benchmark/setup_llama_cpp.sh`，再以
+  `-DINSTINCT_WITH_BENCHMARK=ON` 构建（ggml 随主工程编译）并跑测试；
   GPU job 负责 CUDA baseline。
 
-### 5. 数值政策
+### 6. 数值政策
 
 | 层 | 方式 |
 |---|---|
@@ -119,7 +143,7 @@ CHECK(diff.exact);
 **不承诺跨实现 bitwise**：summation order、FMA、SIMD、exp/cos 都不同；bitwise 只在共享同一份
 kernel 代码时成立。
 
-### 6. 边界
+### 7. 边界
 
 - benchmark 可以依赖 llama.cpp/ggml；`inference/` 不可以。
 - benchmark 不进入生产 binary；生产 target 不 link benchmark。

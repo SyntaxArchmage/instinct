@@ -5,6 +5,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef INSTINCT_HAVE_BENCHMARK
+#include "benchmark/compare.h"
+#include "benchmark/reference.h"
+#endif
 
 using namespace instinct::kernel;
 
@@ -17,6 +21,108 @@ void expect_near(float actual, double expected, const char* name, double toleran
                                  ", want " + std::to_string(expected));
     }
 }
+
+#ifdef INSTINCT_HAVE_BENCHMARK
+void expect_close(const std::vector<float>& actual, const std::vector<float>& expected,
+                  const char* name, double atol, double rtol) {
+    CHECK(actual.size() == expected.size());
+    const benchmark::Diff diff =
+        benchmark::compare_floats(actual.data(), expected.data(), actual.size(), atol, rtol);
+    if (diff.mismatches != 0) {
+        throw std::runtime_error(std::string(name) + ": " + std::to_string(diff.mismatches) +
+                                 " mismatches, max_abs=" + std::to_string(diff.max_abs) +
+                                 " max_rel=" + std::to_string(diff.max_rel) + ", first_bad=" +
+                                 std::to_string(diff.first_bad));
+    }
+}
+
+// Operator-level parity against the ggml reference. Tolerances are explicit per
+// operator: f32 sums and transcendentals differ in the last bits.
+void check_against_reference() {
+    {
+        const std::vector<float> x = {1.0f, -2.0f, 3.5f, 0.25f, -0.75f, 4.0f, -1.0f, 2.0f};
+        const std::vector<float> weight = {0.5f, 1.5f, -0.25f, 2.0f, 0.75f, -1.0f, 1.25f, 0.3f};
+        std::vector<float> actual(x.size());
+        std::vector<float> expected(x.size());
+        rms_norm(x.data(), weight.data(), static_cast<int>(x.size()), 1e-5f, actual.data());
+        CHECK(benchmark::rms_norm(x.data(), weight.data(), static_cast<int>(x.size()), 1e-5f,
+                                  expected.data()));
+        expect_close(actual, expected, "reference rms_norm", 1e-6, 1e-5);
+    }
+
+    {
+        constexpr int heads = 2;
+        constexpr int dim = 4;
+        const std::vector<float> x = {3.0f, 4.0f, 0.0f, 5.0f, -1.0f, 2.0f, -2.0f, 1.0f};
+        std::vector<float> actual = x;
+        std::vector<float> expected(x.size());
+        l2_normalize_heads(actual.data(), heads, dim, 1e-5f);
+        CHECK(benchmark::l2_normalize_heads(x.data(), heads, dim, 1e-5f, expected.data()));
+        expect_close(actual, expected, "reference l2_normalize_heads", 1e-6, 1e-5);
+    }
+
+    {
+        constexpr int out_dim = 3;
+        constexpr int in_dim = 5;
+        const std::vector<float> w = {1.0f,  -0.5f, 2.0f,  0.25f, -1.5f, 0.5f, 1.5f,
+                                      -2.0f, 0.75f, 0.125f, -1.0f, 2.5f, 0.5f, -0.25f,
+                                      1.25f};
+        const std::vector<float> x = {0.5f, -1.0f, 1.5f, 2.0f, -0.25f};
+        std::vector<float> actual(out_dim);
+        std::vector<float> expected(out_dim);
+        linear(w.data(), x.data(), out_dim, in_dim, actual.data());
+        CHECK(benchmark::linear(w.data(), 0, x.data(), out_dim, in_dim, expected.data()));
+        expect_close(actual, expected, "reference linear", 1e-5, 1e-5);
+    }
+
+    {
+        const std::vector<float> x = {-8.0f, -2.5f, -0.5f, 0.0f, 0.75f, 2.0f, 7.5f, 25.0f};
+        std::vector<float> actual(x.size());
+        std::vector<float> expected(x.size());
+        for (int i = 0; i < static_cast<int>(x.size()); ++i) actual[i] = sigmoid(x[i]);
+        CHECK(benchmark::sigmoid(x.data(), static_cast<int>(x.size()), expected.data()));
+        expect_close(actual, expected, "reference sigmoid", 1e-6, 1e-6);
+
+        for (int i = 0; i < static_cast<int>(x.size()); ++i) actual[i] = silu(x[i]);
+        CHECK(benchmark::silu(x.data(), static_cast<int>(x.size()), expected.data()));
+        expect_close(actual, expected, "reference silu", 1e-6, 1e-6);
+
+        for (int i = 0; i < static_cast<int>(x.size()); ++i) actual[i] = softplus(x[i]);
+        CHECK(benchmark::softplus(x.data(), static_cast<int>(x.size()), expected.data()));
+        expect_close(actual, expected, "reference softplus", 1e-6, 1e-6);
+    }
+
+    {
+        // Element-wise add is IEEE single-precision addition on both sides.
+        const std::vector<float> a = {1.0f, -2.5f, 0.0f, 3.25f, -0.125f};
+        const std::vector<float> b = {0.5f, 2.5f, -0.0f, -3.0f, 0.125f};
+        std::vector<float> actual(a.size());
+        std::vector<float> expected(a.size());
+        residual_add(a.data(), b.data(), static_cast<int>(a.size()), actual.data());
+        CHECK(benchmark::residual_add(a.data(), b.data(), static_cast<int>(a.size()),
+                                      expected.data()));
+        CHECK(benchmark::compare_exact(actual.data(), expected.data(),
+                                       actual.size() * sizeof(float)).exact);
+    }
+
+    {
+        constexpr int rot = 8;
+        constexpr int position = 7;
+        constexpr float freq_base = 10000.0f;
+        std::vector<float> v = {1.0f, -2.0f, 3.0f, -4.0f, 0.5f, -0.25f, 2.5f, -3.5f};
+        std::vector<float> actual = v;
+        std::vector<float> expected(v.size());
+        std::vector<float> inv_freq(rot / 2);
+        std::vector<float> cos_table(rot / 2);
+        std::vector<float> sin_table(rot / 2);
+        rope_inv_freq(rot, freq_base, inv_freq.data());
+        rope_tables(inv_freq.data(), rot, position, cos_table.data(), sin_table.data());
+        apply_rope(actual.data(), rot, cos_table.data(), sin_table.data());
+        CHECK(benchmark::rope(v.data(), rot, freq_base, position, expected.data()));
+        expect_close(actual, expected, "reference rope", 1e-5, 1e-5);
+    }
+}
+#endif
 }  // namespace
 
 int main() {
@@ -69,6 +175,10 @@ int main() {
         expect_near(v[2], 1.0 * std::sin(2.0) + 3.0 * std::cos(2.0), "rope[2]");
         expect_near(v[1], 2.0 * std::cos(0.02) - 4.0 * std::sin(0.02), "rope[1]");
         expect_near(v[3], 2.0 * std::sin(0.02) + 4.0 * std::cos(0.02), "rope[3]");
+
+#ifdef INSTINCT_HAVE_BENCHMARK
+        check_against_reference();
+#endif
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;

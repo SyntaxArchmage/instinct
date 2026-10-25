@@ -62,7 +62,11 @@ instinct/
 │
 ├── benchmark/                     # 外部基线与竞品测量；依赖 llama.cpp
 │   ├── README.md
+│   ├── llama_cpp.ref              # 固定的 llama.cpp reference commit
 │   ├── setup_llama_cpp.sh         # 克隆并构建 third_party/llama.cpp
+│   ├── include/benchmark/  src/   # instinct_benchmark（compare + reference）
+│   ├── tool/                      # benchmark-tool
+│   ├── tests/                     # reference 自身的标量校验
 │   ├── baseline/                  # llama_cpp.sh（已实现）；exllamav3 / vLLM 追加
 │   └── results/                   # gitignored
 │
@@ -91,10 +95,14 @@ instinct/
 | `finetune/` | finetune | `contract/` |
 | `rsi/` | rsi | `contract/`、frontend API、`finetune/` 的 CLI（P1 起）、`harness/` 的 CLI |
 | `harness/` | harness | `contract/`、HTTP（OpenAI / Anthropic 兼容） |
-| `benchmark/` | rsi | 外部二进制（llama.cpp 等）；不依赖 `inference` |
+| `benchmark/` | rsi | 外部二进制（llama.cpp 等）、`ggml`；不依赖 `inference` |
 | `scripts/` | inference | 只写 `$INSTINCT_HOME`，不链接任何模块 |
 | `tools/` | inference | `contract/` |
 | `var/` | 运行期 | — |
+
+唯一的反向测试边：`INSTINCT_WITH_BENCHMARK=ON` 时 `inference/tests` 的 kernel 测试单向
+link `instinct_benchmark_test`。生产 target（kernel/models/apps）永不 link benchmark；
+benchmark 永不 include `inference/`。
 
 ### 十条不变量
 

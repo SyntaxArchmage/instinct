@@ -33,7 +33,7 @@ cat > "${PREFIX}.meta.json" <<EOF
   "model_sha256": "$SHA",
   "llama_repo": "$LLAMA_REPO",
   "llama_commit": "$COMMIT",
-  "llama_bench_version": "$("$LLAMA_BENCH" --version 2>/dev/null | head -1)",
+  "llama_bench_version": "$("$LLAMA_BENCH" --version 2>&1 | head -1)",
   "reps": $REPS,
   "gpu_layers": $NGL,
   "flash_attn": "$FA",
