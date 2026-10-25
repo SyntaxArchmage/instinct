@@ -1,6 +1,6 @@
 #include "qwen3.8-27b/full_attention.h"
 
-#include "qwen3.8-27b/ops.h"
+#include "instinct/kernel/ops.h"
 
 #include <cmath>
 #include <cstddef>
@@ -8,21 +8,13 @@
 #include <vector>
 
 namespace instinct::models::qwen38 {
-namespace {
-
-// Text-only MRoPE reduces to NeoX-style RoPE over the first `rot` dims:
-// pair i with i + rot/2, theta = freq_base^(-2i/rot).
-void apply_rope(float* v, int rot, const float* cos_table, const float* sin_table) {
-    const int half = rot / 2;
-    for (int i = 0; i < half; ++i) {
-        const float a = v[i];
-        const float b = v[i + half];
-        v[i] = a * cos_table[i] - b * sin_table[i];
-        v[i + half] = a * sin_table[i] + b * cos_table[i];
-    }
-}
-
-}  // namespace
+using instinct::kernel::apply_rope;
+using instinct::kernel::linear;
+using instinct::kernel::residual_add;
+using instinct::kernel::rms_norm;
+using instinct::kernel::rope_inv_freq;
+using instinct::kernel::rope_tables;
+using instinct::kernel::sigmoid;
 
 void full_attention_block(const Config& config, const FullAttentionWeights& weights,
                           const float* x, const int* positions, int seq, float* out) {
@@ -56,9 +48,7 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
     std::vector<float> cos_table(half_rot);
     std::vector<float> sin_table(half_rot);
 
-    for (int i = 0; i < half_rot; ++i) {
-        inv_freq[i] = std::pow(config.rope_freq_base, -2.0f * static_cast<float>(i) / rot);
-    }
+    rope_inv_freq(rot, config.rope_freq_base, inv_freq.data());
 
     // Projections, per-head Q/K norm, then RoPE.
     for (int t = 0; t < seq; ++t) {
@@ -66,11 +56,7 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
         const std::size_t q_offset = static_cast<std::size_t>(t) * q_dim;
         const std::size_t kv_offset = static_cast<std::size_t>(t) * kv_dim;
 
-        for (int i = 0; i < half_rot; ++i) {
-            const float angle = static_cast<float>(positions[t]) * inv_freq[i];
-            cos_table[i] = std::cos(angle);
-            sin_table[i] = std::sin(angle);
-        }
+        rope_tables(inv_freq.data(), rot, positions[t], cos_table.data(), sin_table.data());
 
         rms_norm(x + x_offset, weights.attn_norm, hidden, config.rms_epsilon, normed.data());
         linear(weights.wq, normed.data(), 2 * q_dim, hidden, qg.data());

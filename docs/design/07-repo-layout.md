@@ -27,14 +27,16 @@ instinct/
 │   └── python/instinct_contract/        # 生成的 Python 绑定
 │
 ├── inference/                     # C++/CUDA，单一 binary
-│   ├── include/instinct/{loader,runtime,scheduler,frontend}/
-│   ├── src/{loader,runtime,scheduler,frontend}/
-│   ├── kernels/
+│   ├── include/instinct/{kernel,loader,runtime,scheduler,frontend}/
+│   ├── src/{kernel,loader,runtime,scheduler,frontend}/
+│   │                              # kernel/: operators (dequant, rms_norm, linear, rope, ...)
+│   ├── kernels/                   # device kernels only
 │   │   ├── abi/instinct_kernel.h       # C ABI：所有 kernel 的唯一入口
 │   │   ├── vendor/                     # 上游 kernel（保留 license 头）
 │   │   ├── cuda/                       # 手写
 │   │   └── croqtile/                   # .co 源码；生成物进 build/
-│   ├── models/<model-id>/              # 每模型：config + graph + kernel plan
+│   ├── models/<model-id>/              # 每模型：config + block 组合 + kernel plan
+│   │                              # 不放 operator；只组合 kernel/ 提供的算子
 │   ├── apps/{instinct-cli,instinct-server,instinct-gguf-inspect}/  # inspect: dev tool
 │   └── tests/{unit,numeric,parity,e2e}/
 │
@@ -111,6 +113,7 @@ instinct/
 | I8 | 每次 run 产出 `run-manifest`：code commit、model/adapter version、seed、config hash、kernel tier | 无法判断结果来自哪一版 |
 | I9 | `rsi/` 不链接 `inference`，只经 frontend API 与 `contract/`；promote 前必须过 parity + regression | RSI 绕过验收，静默降质 |
 | I10 | 生产 harness 只在顶层 `harness/`；`rsi/harness/` 的产物必须先毕业 | 实验代码混入生产路径 |
+| I11 | **operator 只在 `inference/src/kernel/`**；`inference/models/` 只做 block 组合，不含算子实现 | 模型目录重新变成算子仓库 |
 
 ### RSI 演进会施加的压力，以及结构上的处置
 

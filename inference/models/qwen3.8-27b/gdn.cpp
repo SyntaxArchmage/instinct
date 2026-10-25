@@ -1,6 +1,6 @@
 #include "qwen3.8-27b/gdn.h"
 
-#include "qwen3.8-27b/ops.h"
+#include "instinct/kernel/ops.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,21 +9,13 @@
 #include <vector>
 
 namespace instinct::models::qwen38 {
-namespace {
-// Same softplus used by the ggml reference graph.
-float softplus(float x) { return x > 20.0f ? x : std::log(1.0f + std::exp(x)); }
-
-// x / sqrt(sum(x^2) + eps) per head; in place.
-void l2_normalize_heads(float* values, int heads, int dim, float eps) {
-    for (int h = 0; h < heads; ++h) {
-        float* head = values + static_cast<std::size_t>(h) * dim;
-        float sum_sq = 0.0f;
-        for (int i = 0; i < dim; ++i) sum_sq += head[i] * head[i];
-        const float inv = 1.0f / std::sqrt(sum_sq + eps);
-        for (int i = 0; i < dim; ++i) head[i] *= inv;
-    }
-}
-}  // namespace
+using instinct::kernel::l2_normalize_heads;
+using instinct::kernel::linear;
+using instinct::kernel::residual_add;
+using instinct::kernel::rms_norm;
+using instinct::kernel::sigmoid;
+using instinct::kernel::silu;
+using instinct::kernel::softplus;
 
 void gdn_block(const Config& config, const GdnWeights& weights, const float* x, int seq,
                float* out) {

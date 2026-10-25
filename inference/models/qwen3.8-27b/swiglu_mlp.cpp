@@ -1,12 +1,17 @@
 #include "qwen3.8-27b/swiglu_mlp.h"
 
-#include "qwen3.8-27b/ops.h"
+#include "instinct/kernel/ops.h"
 
 #include <cstddef>
 #include <stdexcept>
 #include <vector>
 
 namespace instinct::models::qwen38 {
+using instinct::kernel::linear;
+using instinct::kernel::residual_add;
+using instinct::kernel::rms_norm;
+using instinct::kernel::silu;
+
 void swiglu_mlp_block(const Config& config, const SwiGluWeights& weights, const float* x,
                       int seq, float* out) {
     const int hidden = static_cast<int>(config.embedding_length);
