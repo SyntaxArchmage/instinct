@@ -28,9 +28,9 @@ A. 选 task（只选一个）
 MVP 依赖顺序（从上往下取第一个未完成项，不要跳步）：
 1. loader：tensor byte 读取、name→tensor 索引
 2. model config：从 GGUF metadata 得到 typed Config
-3. tokenizer + chat template
-4. forward：单层 → 整模型（CPU reference 优先）
-5. sampler + per-token logprob
+3. forward：单层 → 整模型（CPU reference 优先，输入 token id，不依赖 tokenizer）
+4. sampler + per-token logprob
+5. tokenizer + chat template（需要新依赖时会先停下来报告）
 6. CLI / OpenAI-compatible server
 7. benchmark：与 llama.cpp 同文件对照
 
