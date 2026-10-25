@@ -61,7 +61,8 @@ consumer 24GB 都能容纳。不做 full-model f32 materialization。
 实测（Q4_0 27B，H800 机器，mmap）：连续绑定 layer 0（GDN）与 layer 3（full attention）
 共 2.04 s，峰值 RSS 1.95 GB（含 mmap 页）。
 
-block 函数之后按 layer 流式调用：bind → forward → 释放 → 下一个 layer。
+block 函数之后按 layer 流式调用：bind → forward → 释放 → 下一个 layer；具体组装见
+[11](11-prefill-forward.md)。
 
 ### 3. 主层与 MTP
 
@@ -136,6 +137,6 @@ gate 已经和 Q 拼在 `attn_q.weight` 的 per-head `[q | gate]` 布局里。
 
 - dequantized block 的 cache 策略（LRU / per-layer prefetch / 不缓存）等性能测量后再定。
 - 何时把 `kernel::linear` 切到 quantized weights（在 CPU 上先做 row-wise dequant，
-  还是直接上 vector dot）。
+  还是直接上 vector dot；先切 lm_head 还是 block 内矩阵）。
 - MTP 层的绑定方式：独立 `bind_mtp`，还是给 `bind_block` 加 MTP 分支。
 - 真实权重验证是否在 self-hosted GPU job 常规执行（`INSTINCT_TEST_MODEL` 指向缓存模型）？

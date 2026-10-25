@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 namespace instinct::kernel {
 // CPU reference operators. Model blocks compose these; they contain no model
 // knowledge.
@@ -19,6 +21,12 @@ void residual_add(const float* a, const float* b, int size, float* out);
 
 // x / sqrt(sum(x^2) + eps), independently per head.
 void l2_normalize_heads(float* values, int heads, int dim, float eps);
+
+// Row `token` of a quantized [vocab, hidden] table, dequantized to f32. The
+// caller guarantees token is inside the table. Returns false for an unsupported
+// type, a misaligned row, or invalid arguments.
+bool embedding_lookup(const void* table, std::int32_t type, int token, int hidden,
+                      float* out);
 
 // Partial NeoX-style RoPE: pair i with i + rot/2, theta = freq_base^(-2i/rot).
 // inv_freq has rot/2 entries; cos/sin tables are per position.

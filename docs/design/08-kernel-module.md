@@ -83,11 +83,12 @@ inference/src/kernel/
 
 ### 5. Operator 集（v1）
 
-`dequantize`、`linear`、`rms_norm`、`sigmoid`、`silu`、`softplus`、`residual_add`、
-`l2_normalize_heads`、`rope`（inv_freq / tables / apply）、`attention`（causal GQA）、
-`conv1d`（causal depthwise）、`gdn_step`（delta rule 的单个 v-head step）。
+`dequantize`、`embedding_lookup`、`linear`、`rms_norm`、`sigmoid`、`silu`、`softplus`、
+`residual_add`、`l2_normalize_heads`、`rope`（inv_freq / tables / apply）、`attention`
+（causal GQA）、`conv1d`（causal depthwise ring）、`gdn_step`（delta rule 的单个 v-head step）。
 
-规则：**只加入被 block 实际使用、且有 parity 测试的算子**；fused op 在测量证明需要后再加。
+规则：**只加入被 block 或 model-level assembly 实际使用、且有 parity 测试的算子**；
+fused op 在测量证明需要后再加。
 
 ### 6. 数据契约
 

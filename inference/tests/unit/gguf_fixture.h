@@ -1,0 +1,156 @@
+#pragma once
+
+#include "kernel/dequant.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+#include <unistd.h>
+
+namespace instinct::test {
+// Minimal GGUF writer for tests: packed tensor payloads, 32-byte alignment.
+using Bytes = std::vector<std::uint8_t>;
+
+struct Metadata {
+    Bytes bytes;
+    std::uint64_t count = 0;
+};
+
+struct TensorSpec {
+    std::string name;
+    std::vector<std::uint64_t> dims;
+    std::int32_t type;
+    Bytes data;
+};
+
+struct TempFile {
+    std::filesystem::path path;
+    explicit TempFile(const Bytes& bytes) {
+        static int counter = 0;
+        path = std::filesystem::temp_directory_path() /
+               ("instinct_test_" + std::to_string(::getpid()) + "_" +
+                std::to_string(counter++));
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        if (!out.good()) throw std::runtime_error("cannot write temporary GGUF");
+    }
+    ~TempFile() {
+        std::error_code error;
+        std::filesystem::remove(path, error);
+    }
+};
+
+inline void put(Bytes& out, std::string_view text) {
+    out.insert(out.end(), text.begin(), text.end());
+}
+inline void le(Bytes& out, std::uint64_t value, int bytes) {
+    for (int i = 0; i < bytes; ++i) out.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+}
+inline void u32(Bytes& out, std::uint32_t value) { le(out, value, 4); }
+inline void u64(Bytes& out, std::uint64_t value) { le(out, value, 8); }
+inline void f32(Bytes& out, float value) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof bits);
+    u32(out, bits);
+}
+inline void str(Bytes& out, std::string_view text) {
+    u64(out, text.size());
+    put(out, text);
+}
+
+inline std::size_t align_up(std::size_t value, std::size_t alignment) {
+    return (value + alignment - 1) / alignment * alignment;
+}
+
+inline void tensor_meta(Bytes& out, const TensorSpec& spec, std::uint64_t offset) {
+    str(out, spec.name);
+    u32(out, static_cast<std::uint32_t>(spec.dims.size()));
+    for (const std::uint64_t dim : spec.dims) u64(out, dim);
+    u32(out, static_cast<std::uint32_t>(spec.type));
+    u64(out, offset);
+}
+
+inline Bytes make_file(const std::vector<TensorSpec>& specs,
+                       const Metadata& metadata = {}) {
+    Bytes out;
+    put(out, "GGUF");
+    u32(out, 3);
+    u64(out, specs.size());
+    u64(out, metadata.count);
+    out.insert(out.end(), metadata.bytes.begin(), metadata.bytes.end());
+
+    std::uint64_t offset = 0;
+    for (const TensorSpec& spec : specs) {
+        tensor_meta(out, spec, offset);
+        offset = align_up(offset + spec.data.size(), 32);
+    }
+    while (out.size() % 32 != 0) out.push_back(0);
+    for (const TensorSpec& spec : specs) {
+        out.insert(out.end(), spec.data.begin(), spec.data.end());
+        while (out.size() % 32 != 0) out.push_back(0);
+    }
+    return out;
+}
+
+inline void erase_spec(std::vector<TensorSpec>& specs, const std::string& name) {
+    specs.erase(std::remove_if(specs.begin(), specs.end(),
+                               [&](const TensorSpec& spec) { return spec.name == name; }),
+                specs.end());
+}
+
+inline Bytes f32_data(std::size_t elements, int mul, int add) {
+    Bytes out;
+    out.reserve(elements * sizeof(float));
+    for (std::size_t i = 0; i < elements; ++i) {
+        const int value = (static_cast<int>(i) * mul + add) % 17 - 8;
+        f32(out, static_cast<float>(value) / 8.0f);
+    }
+    return out;
+}
+
+inline Bytes q4_0_data(std::size_t elements) {
+    const std::size_t block = instinct::kernel::dequant_block_size(2);
+    const std::size_t bytes = instinct::kernel::dequant_block_bytes(2);
+    if (block == 0 || bytes < 2 || elements % block != 0) {
+        throw std::runtime_error("invalid Q4_0 fixture");
+    }
+    Bytes out;
+    for (std::size_t offset = 0; offset < elements / block; ++offset) {
+        out.push_back(0x00);
+        out.push_back(0x38);  // f16 scale 0.5
+        for (std::size_t i = 2; i < bytes; ++i) {
+            out.push_back(static_cast<std::uint8_t>(
+                (static_cast<int>(offset) * 37 + static_cast<int>(i) * 11) & 0xFF));
+        }
+    }
+    return out;
+}
+
+inline void add(std::vector<TensorSpec>& specs, std::string name,
+                std::initializer_list<std::uint64_t> dims, std::int32_t type, Bytes data) {
+    std::uint64_t elements = 1;
+    for (const std::uint64_t dim : dims) elements *= dim;
+    const std::size_t block = instinct::kernel::dequant_block_size(type);
+    const std::size_t bytes = instinct::kernel::dequant_block_bytes(type);
+    if (block == 0 || bytes == 0 || elements % block != 0 ||
+        data.size() != static_cast<std::size_t>(elements / block) * bytes) {
+        throw std::runtime_error("invalid tensor fixture: " + name);
+    }
+    specs.push_back({std::move(name), std::vector<std::uint64_t>(dims), type, std::move(data)});
+}
+
+inline void add_f32(std::vector<TensorSpec>& specs, const std::string& name,
+                    std::initializer_list<std::uint64_t> dims, int mul, int seed) {
+    std::uint64_t elements = 1;
+    for (const std::uint64_t dim : dims) elements *= dim;
+    add(specs, name, dims, 0, f32_data(static_cast<std::size_t>(elements), mul, seed));
+}
+}  // namespace instinct::test

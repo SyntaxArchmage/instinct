@@ -1,7 +1,10 @@
 #include "kernel/ops.h"
 
+#include "kernel/dequant.h"
+
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
 namespace instinct::kernel {
 void rms_norm(const float* x, const float* weight, int size, float eps, float* out) {
@@ -46,6 +49,18 @@ void l2_normalize_heads(float* values, int heads, int dim, float eps) {
         const float inv = 1.0f / std::sqrt(sum_sq + eps);
         for (int i = 0; i < dim; ++i) head[i] *= inv;
     }
+}
+
+bool embedding_lookup(const void* table, std::int32_t type, int token, int hidden,
+                      float* out) {
+    if (table == nullptr || out == nullptr || token < 0 || hidden <= 0) return false;
+    const std::size_t block = dequant_block_size(type);
+    const std::size_t bytes = dequant_block_bytes(type);
+    if (block == 0 || static_cast<std::size_t>(hidden) % block != 0) return false;
+    const std::size_t row_bytes = static_cast<std::size_t>(hidden) / block * bytes;
+    const auto* row = static_cast<const std::uint8_t*>(table) +
+                      static_cast<std::size_t>(token) * row_bytes;
+    return dequantize(type, row, static_cast<std::size_t>(hidden), out);
 }
 
 void rope_inv_freq(int rot, float freq_base, float* inv_freq) {

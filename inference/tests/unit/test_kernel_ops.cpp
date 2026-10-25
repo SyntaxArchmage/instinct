@@ -1,6 +1,7 @@
 #include "kernel/ops.h"
 
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -123,6 +124,40 @@ void check_against_reference() {
         apply_rope(actual.data(), rot, cos_table.data(), sin_table.data());
         CHECK(benchmark::rope(v.data(), rot, freq_base, position, expected.data()));
         expect_close(actual, expected, "reference rope", 1e-5, 1e-5);
+    }
+
+    {
+        constexpr int vocab = 3;
+        constexpr int hidden = 32;     // one Q4_0 block per row
+        constexpr int row_bytes = 18;  // GGML_TYPE_Q4_0::type_size
+        std::vector<std::uint8_t> table(static_cast<std::size_t>(vocab) * row_bytes);
+        for (int token = 0; token < vocab; ++token) {
+            std::uint8_t* row = table.data() + static_cast<std::size_t>(token) * row_bytes;
+            row[0] = 0x00;
+            row[1] = 0x38;  // f16 scale 0.5
+            for (int i = 2; i < row_bytes; ++i) {
+                row[i] = static_cast<std::uint8_t>((i * 37 + token * 11) & 0xFF);
+            }
+        }
+        for (int token = 0; token < vocab; ++token) {
+            std::vector<float> actual(hidden);
+            std::vector<float> expected(hidden);
+            CHECK(embedding_lookup(table.data(), 2, token, hidden, actual.data()));
+            CHECK(benchmark::embedding_lookup(table.data(), 2, token, hidden,
+                                              expected.data()));
+            CHECK(benchmark::compare_exact(actual.data(), expected.data(),
+                                           hidden * sizeof(float)).exact);
+        }
+
+        const std::vector<float> f32_table = {1.0f, -2.0f, 0.5f, 3.0f, -0.25f, 1.5f};
+        std::vector<float> actual(3);
+        std::vector<float> expected(3);
+        CHECK(embedding_lookup(f32_table.data(), 0, 1, 3, actual.data()));
+        CHECK(benchmark::embedding_lookup(f32_table.data(), 0, 1, 3, expected.data()));
+        CHECK(actual == expected);
+
+        CHECK(!embedding_lookup(f32_table.data(), 1, 0, 3, actual.data()));   // F16
+        CHECK(!embedding_lookup(f32_table.data(), 2, 0, 30, actual.data()));  // misaligned
     }
 
     {

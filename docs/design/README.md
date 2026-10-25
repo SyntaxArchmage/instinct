@@ -17,6 +17,7 @@
 | [08-kernel-module.md](08-kernel-module.md) | kernel module：单一 C ABI + 函数表 backend、目录、算子集、导入前沿实现的统一方式 | decided |
 | [09-benchmark-tool.md](09-benchmark-tool.md) | benchmark 作为 tool：`instinct_benchmark` 库 + `benchmark-tool`，tests 直接引用其接口做算子级精度对比 | decided |
 | [10-weight-binding.md](10-weight-binding.md) | GGUF tensor name → block 权重：一次物化一个 block 的 f32 权重，主层 only，MTP 后续 | decided |
+| [11-prefill-forward.md](11-prefill-forward.md) | prefill forward：embedding → 64 blocks 流式 bind/forward → final norm → lm_head；last-token logits | decided |
 
 ## Open questions
 
@@ -24,6 +25,10 @@
 - C ABI 版本化：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
 - `benchmark-tool` 是否需要 `baseline` 子命令，还是性能基线完全留给 shell 脚本？
 - weight binding 的 dequantized block cache 策略（见 10）？
-- 何时把 `kernel::linear` 切到 quantized weights（见 10）？
+- 何时把 `kernel::linear` 切到 quantized weights（先 lm_head 还是 block 内矩阵）（见 10）？
 - MTP 层的绑定方式（见 10）？
 - 真实权重验证是否进 self-hosted GPU CI（见 10）？
+- KV cache 与 decode step 的 layout / paged 方案（见 11）？
+- binding/residency 策略是否上移到 runtime driver（见 11）？
+- tied embedding 的支持方式（见 11）？
+- 真实 logits 与 llama.cpp 的 end-to-end parity 何时接入 benchmark-tool（见 11）？

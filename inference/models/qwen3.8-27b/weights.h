@@ -89,8 +89,36 @@ struct BlockWeights {
     GdnWeights gdn_view() const;
 };
 
+// Model-level tensors outside any block. The embedding table stays quantized in
+// the mapping and is read row by row; the output head is materialized to f32.
+struct ModelTensors {
+    const loader::GgufTensor* token_embd = nullptr;
+    const loader::GgufTensor* output_norm = nullptr;
+    const loader::GgufTensor* output = nullptr;
+};
+
+struct OutputWeights {
+    std::vector<float> norm;  // [hidden]
+    std::vector<float> head;  // [vocab, hidden]
+};
+
+// Resolve token_embd.weight, output_norm.weight and output.weight. Tied
+// embeddings (a missing output.weight) are not supported yet.
+std::optional<ModelTensors> resolve_model(const loader::GgufModel& model,
+                                          const Config& config, std::string* error = nullptr);
+
+// Dequantize the output norm and the [vocab, hidden] lm_head. The head is
+// ~5.1 GB of f32 for Qwen3.8-27B; this is the one model-level allocation.
+std::optional<OutputWeights> materialize_output(const loader::GgufModel& model,
+                                                const loader::MappedFile& file,
+                                                const ModelTensors& tensors,
+                                                std::string* error = nullptr);
+
 // Full-attention layer pattern: (layer + 1) % full_attention_interval == 0.
 bool is_full_attention_layer(const Config& config, std::uint32_t layer);
+
+// block_count - nextn_predict_layers; 0 when the config is inconsistent.
+std::uint32_t main_layer_count(const Config& config);
 
 // Resolve one main layer's tensor names, ranks and shapes. Returns nullopt with
 // `error` on a missing/mis-shaped tensor, an unsupported quant type, an
@@ -104,6 +132,14 @@ std::optional<BlockWeights> materialize_block(const loader::GgufModel& model,
                                               const loader::MappedFile& file,
                                               const BlockTensors& tensors,
                                               std::string* error = nullptr);
+
+// Same as materialize_block, but reuses the vectors already owned by `out`.
+// Same-shaped tensors skip the vector zero-fill on subsequent blocks. Fields
+// belonging to the other block kind are left in place and never read.
+bool materialize_block_into(const loader::GgufModel& model,
+                            const loader::MappedFile& file,
+                            const BlockTensors& tensors, BlockWeights* out,
+                            std::string* error = nullptr);
 
 // resolve_block + materialize_block.
 std::optional<BlockWeights> bind_block(const loader::GgufModel& model,

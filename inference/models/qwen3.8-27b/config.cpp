@@ -1,19 +1,16 @@
 #include "qwen3.8-27b/config.h"
 
+#include "error.h"
 #include "loader/gguf.h"
 
 #include <utility>
 
 namespace instinct::models::qwen38 {
 namespace {
+using detail::fail;
 using instinct::loader::GgufModel;
 using instinct::loader::GgufType;
 using instinct::loader::GgufValue;
-
-bool fail(std::string* error, std::string message) {
-    if (error != nullptr) *error = std::move(message);
-    return false;
-}
 
 bool read_u32(const GgufModel& model, const char* key, std::uint32_t& field,
               std::string* error) {

@@ -1,5 +1,7 @@
 #include "qwen3.8-27b/weights.h"
 
+#include "error.h"
+
 #include "kernel/dequant.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
@@ -14,16 +16,8 @@
 namespace instinct::models::qwen38 {
 namespace {
 using Shape = std::initializer_list<std::uint64_t>;
-
-bool fail(std::string* error, std::string message) {
-    if (error != nullptr) *error = std::move(message);
-    return false;
-}
-
-std::optional<BlockTensors> reject(std::string* error, std::string message) {
-    fail(error, std::move(message));
-    return std::nullopt;
-}
+using detail::fail;
+using detail::reject;
 
 std::string layer_tensor(std::uint32_t layer, const char* name) {
     return "blk." + std::to_string(layer) + "." + name;
@@ -90,6 +84,12 @@ bool is_full_attention_layer(const Config& config, std::uint32_t layer) {
            (static_cast<std::uint64_t>(layer) + 1) % config.full_attention_interval == 0;
 }
 
+std::uint32_t main_layer_count(const Config& config) {
+    return config.nextn_predict_layers <= config.block_count
+               ? config.block_count - config.nextn_predict_layers
+               : 0;
+}
+
 FullAttentionWeights BlockWeights::attention_view() const {
     return {attn_norm.data(), wq.data(), wk.data(), wv.data(), wo.data(), q_norm.data(),
             k_norm.data()};
@@ -104,6 +104,37 @@ GdnWeights BlockWeights::gdn_view() const {
             alpha.data(), dt_bias.data(), a.data(), ssm_norm.data(), ssm_out.data()};
 }
 
+std::optional<ModelTensors> resolve_model(const loader::GgufModel& model,
+                                          const Config& config, std::string* error) {
+    if (config.vocab_size == 0) return reject(error, "vocab_size is zero");
+    if (config.embedding_length == 0) return reject(error, "embedding_length is zero");
+
+    const std::uint64_t hidden = config.embedding_length;
+    const std::uint64_t vocab = config.vocab_size;
+    ModelTensors tensors;
+    if ((tensors.token_embd = lookup_tensor(model, "token_embd.weight", {hidden, vocab},
+                                            error)) == nullptr ||
+        (tensors.output_norm = lookup_tensor(model, "output_norm.weight", {hidden}, error)) ==
+            nullptr ||
+        (tensors.output = lookup_tensor(model, "output.weight", {hidden, vocab}, error)) ==
+            nullptr) {
+        return std::nullopt;
+    }
+    return tensors;
+}
+
+std::optional<OutputWeights> materialize_output(const loader::GgufModel& model,
+                                                const loader::MappedFile& file,
+                                                const ModelTensors& tensors,
+                                                std::string* error) {
+    OutputWeights weights;
+    if (!materialize_tensor(model, file, tensors.output_norm, &weights.norm, error) ||
+        !materialize_tensor(model, file, tensors.output, &weights.head, error)) {
+        return std::nullopt;
+    }
+    return weights;
+}
+
 std::optional<BlockTensors> resolve_block(const loader::GgufModel& model,
                                           const Config& config, std::uint32_t layer,
                                           std::string* error) {
@@ -113,7 +144,7 @@ std::optional<BlockTensors> resolve_block(const loader::GgufModel& model,
     if (config.nextn_predict_layers > config.block_count) {
         return reject(error, "nextn_predict_layers exceeds block_count");
     }
-    const std::uint32_t main_layers = config.block_count - config.nextn_predict_layers;
+    const std::uint32_t main_layers = main_layer_count(config);
     if (layer >= config.block_count) {
         return reject(error, "layer out of range: " + std::to_string(layer));
     }
@@ -190,37 +221,48 @@ std::optional<BlockTensors> resolve_block(const loader::GgufModel& model,
     return tensors;
 }
 
+bool materialize_block_into(const loader::GgufModel& model,
+                            const loader::MappedFile& file,
+                            const BlockTensors& tensors, BlockWeights* out,
+                            std::string* error) {
+    if (out == nullptr) return fail(error, "null BlockWeights");
+    out->full_attention = tensors.full_attention;
+    auto load = [&](const loader::GgufTensor* tensor, std::vector<float>* dst) {
+        return materialize_tensor(model, file, tensor, dst, error);
+    };
+
+    if (!load(tensors.attn_norm, &out->attn_norm) ||
+        !load(tensors.post_attention_norm, &out->post_attention_norm) ||
+        !load(tensors.ffn_gate, &out->gate) || !load(tensors.ffn_up, &out->up) ||
+        !load(tensors.ffn_down, &out->down)) {
+        return false;
+    }
+
+    if (tensors.full_attention) {
+        if (!load(tensors.wq, &out->wq) || !load(tensors.wk, &out->wk) ||
+            !load(tensors.wv, &out->wv) || !load(tensors.wo, &out->wo) ||
+            !load(tensors.q_norm, &out->q_norm) || !load(tensors.k_norm, &out->k_norm)) {
+            return false;
+        }
+    } else {
+        if (!load(tensors.wqkv, &out->wqkv) || !load(tensors.z, &out->z) ||
+            !load(tensors.conv1d, &out->conv1d) || !load(tensors.beta, &out->beta) ||
+            !load(tensors.alpha, &out->alpha) || !load(tensors.dt_bias, &out->dt_bias) ||
+            !load(tensors.a, &out->a) || !load(tensors.ssm_norm, &out->ssm_norm) ||
+            !load(tensors.ssm_out, &out->ssm_out)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::optional<BlockWeights> materialize_block(const loader::GgufModel& model,
                                               const loader::MappedFile& file,
                                               const BlockTensors& tensors,
                                               std::string* error) {
     BlockWeights weights;
-    weights.full_attention = tensors.full_attention;
-    auto load = [&](const loader::GgufTensor* tensor, std::vector<float>* out) {
-        return materialize_tensor(model, file, tensor, out, error);
-    };
-
-    if (!load(tensors.attn_norm, &weights.attn_norm) ||
-        !load(tensors.post_attention_norm, &weights.post_attention_norm) ||
-        !load(tensors.ffn_gate, &weights.gate) || !load(tensors.ffn_up, &weights.up) ||
-        !load(tensors.ffn_down, &weights.down)) {
+    if (!materialize_block_into(model, file, tensors, &weights, error)) {
         return std::nullopt;
-    }
-
-    if (tensors.full_attention) {
-        if (!load(tensors.wq, &weights.wq) || !load(tensors.wk, &weights.wk) ||
-            !load(tensors.wv, &weights.wv) || !load(tensors.wo, &weights.wo) ||
-            !load(tensors.q_norm, &weights.q_norm) || !load(tensors.k_norm, &weights.k_norm)) {
-            return std::nullopt;
-        }
-    } else {
-        if (!load(tensors.wqkv, &weights.wqkv) || !load(tensors.z, &weights.z) ||
-            !load(tensors.conv1d, &weights.conv1d) || !load(tensors.beta, &weights.beta) ||
-            !load(tensors.alpha, &weights.alpha) || !load(tensors.dt_bias, &weights.dt_bias) ||
-            !load(tensors.a, &weights.a) || !load(tensors.ssm_norm, &weights.ssm_norm) ||
-            !load(tensors.ssm_out, &weights.ssm_out)) {
-            return std::nullopt;
-        }
     }
     return weights;
 }
