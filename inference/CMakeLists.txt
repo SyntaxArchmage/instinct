@@ -7,6 +7,10 @@ add_library(instinct_kernel STATIC src/kernel/dequant.cpp src/kernel/ops.cpp)
 target_include_directories(instinct_kernel PUBLIC include)
 target_link_libraries(instinct_kernel PRIVATE instinct_warnings)
 
+add_library(instinct_runtime STATIC src/runtime/sampler.cpp)
+target_include_directories(instinct_runtime PUBLIC include)
+target_link_libraries(instinct_runtime PRIVATE instinct_warnings)
+
 add_library(instinct_models STATIC
   models/qwen3.8-27b/config.cpp
   models/qwen3.8-27b/full_attention.cpp
@@ -60,6 +64,10 @@ if(BUILD_TESTING)
   add_executable(test_qwen38_model tests/unit/test_qwen38_model.cpp)
   target_link_libraries(test_qwen38_model PRIVATE instinct_models instinct_warnings)
   add_test(NAME models.qwen38_model COMMAND test_qwen38_model)
+
+  add_executable(test_sampler tests/unit/test_sampler.cpp)
+  target_link_libraries(test_sampler PRIVATE instinct_runtime instinct_warnings)
+  add_test(NAME runtime.sampler COMMAND test_sampler)
 
   # Operator-level parity only; model block tests use independent fixtures.
   if(INSTINCT_WITH_BENCHMARK)

@@ -1,0 +1,194 @@
+#include "runtime/sampler.h"
+
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+using instinct::runtime::Sampler;
+using instinct::runtime::SamplerConfig;
+
+namespace {
+#define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (0)
+
+bool invalid_config(SamplerConfig config) {
+    try {
+        Sampler sampler(config);
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+bool invalid_sample(Sampler& sampler, const float* logits, int vocab) {
+    try {
+        sampler.sample(logits, vocab);
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+int count_token(Sampler& sampler, const float* logits, int vocab, int token, int draws) {
+    int count = 0;
+    for (int i = 0; i < draws; ++i) count += (sampler.sample(logits, vocab).token == token);
+    return count;
+}
+
+void test_greedy() {
+    Sampler sampler({0.0f, 0, 1.0f, 1});
+    const float logits[] = {0.1f, 2.0f, 1.0f, 2.0f};
+    const auto result = sampler.sample(logits, 4);
+    CHECK(result.token == 1);  // tie 1 vs 3 -> lower index
+    CHECK(result.logprob == 0.0f);
+
+    const float equal[] = {1.0f, 1.0f, 1.0f};
+    CHECK(sampler.sample(equal, 3).token == 0);
+
+    const float single[] = {3.0f};
+    CHECK(sampler.sample(single, 1).token == 0);
+}
+
+void test_top_k() {
+    const float logits[] = {0.1f, 0.2f, 5.0f};
+    Sampler top_one({1.0f, 1, 1.0f, 7});
+    CHECK(count_token(top_one, logits, 3, 2, 100) == 100);
+
+    const float equal[] = {1.0f, 1.0f, 1.0f};
+    Sampler top_one_equal({1.0f, 1, 1.0f, 5});
+    CHECK(top_one_equal.sample(equal, 3).token == 0);
+
+    const float three[] = {10.0f, 9.0f, 0.0f};
+    Sampler top_two({1.0f, 2, 1.0f, 7});
+    CHECK(count_token(top_two, three, 3, 2, 1000) == 0);
+
+    Sampler no_truncation({1.0f, 10, 1.0f, 7});
+    for (int i = 0; i < 100; ++i) {
+        const int token = no_truncation.sample(three, 3).token;
+        CHECK(token >= 0 && token < 3);
+    }
+}
+
+void test_top_p() {
+    const float logits[] = {std::log(0.5f), std::log(0.3f), std::log(0.2f)};
+
+    Sampler narrow({1.0f, 0, 0.45f, 11});
+    CHECK(count_token(narrow, logits, 3, 0, 5000) == 5000);
+    CHECK(narrow.sample(logits, 3).logprob == 0.0f);
+
+    Sampler mid({1.0f, 0, 0.55f, 12});
+    CHECK(count_token(mid, logits, 3, 2, 5000) == 0);
+
+    Sampler wide({1.0f, 0, 0.81f, 13});
+    CHECK(count_token(wide, logits, 3, 2, 5000) > 500);
+}
+
+void test_logprob() {
+    Sampler uniform({1.0f, 0, 1.0f, 17});
+    const float flat[] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 10; ++i) {
+        const auto result = uniform.sample(flat, 4);
+        CHECK(std::fabs(result.logprob + std::log(4.0f)) < 1e-6f);
+    }
+
+    // softmax([0, log(3)]) = [0.25, 0.75]
+    Sampler two({1.0f, 0, 1.0f, 17});
+    const float pair[] = {0.0f, std::log(3.0f)};
+    for (int i = 0; i < 100; ++i) {
+        const auto result = two.sample(pair, 2);
+        const float expected = result.token == 1 ? std::log(0.75f) : std::log(0.25f);
+        CHECK(std::fabs(result.logprob - expected) < 1e-6f);
+    }
+
+    // top_p=0.55 renormalizes [0.5, 0.3] to [0.625, 0.375].
+    const float tri[] = {std::log(0.5f), std::log(0.3f), std::log(0.2f)};
+    Sampler mid({1.0f, 0, 0.55f, 17});
+    for (int i = 0; i < 100; ++i) {
+        const auto result = mid.sample(tri, 3);
+        const float expected = result.token == 0 ? std::log(0.625f) : std::log(0.375f);
+        CHECK(std::fabs(result.logprob - expected) < 1e-6f);
+    }
+
+    // top_p=0.5 over two equal weights: cumulative 1.0 >= threshold 1.0 keeps
+    // only the lower-index token.
+    Sampler boundary({1.0f, 0, 0.5f, 17});
+    const float equal_pair[] = {0.0f, 0.0f};
+    for (int i = 0; i < 100; ++i) {
+        const auto result = boundary.sample(equal_pair, 2);
+        CHECK(result.token == 0);
+        CHECK(result.logprob == 0.0f);
+    }
+}
+
+void test_temperature_and_seed() {
+    auto count_second = [](float temperature, std::uint64_t seed) {
+        Sampler sampler({temperature, 0, 1.0f, seed});
+        const float logits[] = {0.0f, std::log(3.0f)};
+        return count_token(sampler, logits, 2, 1, 20000);
+    };
+    const int hot = count_second(1.0f, 42);
+    CHECK(hot > 14400 && hot < 15600);  // p = 0.75
+
+    const int cold = count_second(0.5f, 42);
+    CHECK(cold > 17400 && cold < 18600);  // p = 0.9
+
+    Sampler a({1.0f, 0, 1.0f, 123});
+    Sampler b({1.0f, 0, 1.0f, 123});
+    const float flat[] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < 64; ++i) CHECK(a.sample(flat, 4).token == b.sample(flat, 4).token);
+
+    Sampler c({1.0f, 0, 1.0f, 124});
+    bool differs = false;
+    for (int i = 0; i < 64; ++i) {
+        differs = differs || (a.sample(flat, 4).token != c.sample(flat, 4).token);
+    }
+    CHECK(differs);
+}
+
+void test_invalid() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    CHECK(invalid_config({-1.0f, 0, 1.0f, 0}));
+    CHECK(invalid_config({nan, 0, 1.0f, 0}));
+    CHECK(invalid_config({inf, 0, 1.0f, 0}));
+    CHECK(invalid_config({1.0f, -1, 1.0f, 0}));
+    CHECK(invalid_config({1.0f, 0, 0.0f, 0}));
+    CHECK(invalid_config({1.0f, 0, nan, 0}));
+    CHECK(invalid_config({1.0f, 0, 1.1f, 0}));
+
+    Sampler sampler({1.0f, 0, 1.0f, 0});
+    const float logits[] = {0.0f, 1.0f};
+    CHECK(invalid_sample(sampler, nullptr, 2));
+    CHECK(invalid_sample(sampler, logits, 0));
+    const float nan_logits[] = {0.0f, nan};
+    CHECK(invalid_sample(sampler, nan_logits, 2));
+    const float inf_logits[] = {0.0f, inf};
+    CHECK(invalid_sample(sampler, inf_logits, 2));
+}
+
+void test_large_vocab() {
+    std::vector<float> logits(248320, 0.0f);
+    logits[12345] = 10.0f;
+    Sampler sampler({1.0f, 5, 0.9f, 99});
+    CHECK(count_token(sampler, logits.data(), static_cast<int>(logits.size()), 12345, 10) ==
+          10);
+}
+}  // namespace
+
+int main() {
+    try {
+        test_greedy();
+        test_top_k();
+        test_top_p();
+        test_logprob();
+        test_temperature_and_seed();
+        test_invalid();
+        test_large_vocab();
+    } catch (const std::exception& error) {
+        std::cerr << "FAILED: " << error.what() << '\n';
+        return 1;
+    }
+    std::cout << "sampler tests passed\n";
+}

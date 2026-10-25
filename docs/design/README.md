@@ -18,6 +18,7 @@
 | [09-benchmark-tool.md](09-benchmark-tool.md) | benchmark 作为 tool：`instinct_benchmark` 库 + `benchmark-tool`，tests 直接引用其接口做算子级精度对比 | decided |
 | [10-weight-binding.md](10-weight-binding.md) | GGUF tensor name → block 权重：一次物化一个 block 的 f32 权重，主层 only，MTP 后续 | decided |
 | [11-prefill-forward.md](11-prefill-forward.md) | prefill forward：embedding → 64 blocks 流式 bind/forward → final norm → lm_head；last-token logits | decided |
+| [12-sampler.md](12-sampler.md) | sampler：greedy / temperature / top-k / top-p，单序列 CPU reference；inverse CDF | decided |
 
 ## Open questions
 
@@ -32,3 +33,5 @@
 - binding/residency 策略是否上移到 runtime driver（见 11）？
 - tied embedding 的支持方式（见 11）？
 - 真实 logits 与 llama.cpp 的 end-to-end parity 何时接入 benchmark-tool（见 11）？
+- repetition / min-p / logit bias 是否加入 sampler（见 12）？
+- sampler 的 RNG state 迁移、跨平台 determinism、top-p 排序优化与 batched sampling（见 12）？
