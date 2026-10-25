@@ -26,4 +26,25 @@ void rope_inv_freq(int rot, float freq_base, float* inv_freq);
 void rope_tables(const float* inv_freq, int rot, int position, float* cos_table,
                  float* sin_table);
 void apply_rope(float* v, int rot, const float* cos_table, const float* sin_table);
+
+// Causal scaled dot-product attention. q and out are [seq, heads, head_dim];
+// k and v are [seq, kv_heads, head_dim]. heads must be a multiple of kv_heads;
+// head h reads kv head h / (heads / kv_heads). `scores` is caller scratch of
+// `seq` floats; the operator does not allocate.
+void attention(const float* q, const float* k, const float* v, int seq, int heads,
+               int kv_heads, int head_dim, float* scores, float* out);
+
+// Causal depthwise conv1d:
+// out[t][c] = sum_j kernel[c][j] * input[t-(kernel_size-1)+j][c].
+// history holds the kernel_size-1 input rows before token 0 ([kernel_size-1,
+// channels], oldest first) and may be nullptr for zero history. input and out
+// are [seq, channels]; kernel is [channels, kernel_size] as stored in GGUF.
+void conv1d(const float* input, const float* history, const float* kernel, int channels,
+            int kernel_size, int seq, float* out);
+
+// One gated delta rule step for one value head. state is [key_dim, value_dim]
+// row-major and is updated in place. out[j] = (state^T q)[j] / sqrt(key_dim);
+// `out` also serves as the delta scratch, so it must not alias the state.
+void gdn_step(float* state, const float* q, const float* k, const float* v, float decay,
+              float beta, int key_dim, int value_dim, float* out);
 }  // namespace instinct::kernel

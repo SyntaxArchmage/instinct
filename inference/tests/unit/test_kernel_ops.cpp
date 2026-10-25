@@ -36,6 +36,10 @@ void expect_close(const std::vector<float>& actual, const std::vector<float>& ex
     }
 }
 
+float pattern_value(int index, int mul, int add, int modulus, float divisor) {
+    return static_cast<float>((index * mul + add) % modulus - modulus / 2) / divisor;
+}
+
 // Operator-level parity against the ggml reference. Tolerances are explicit per
 // operator: f32 sums and transcendentals differ in the last bits.
 void check_against_reference() {
@@ -120,6 +124,113 @@ void check_against_reference() {
         apply_rope(actual.data(), rot, cos_table.data(), sin_table.data());
         CHECK(benchmark::rope(v.data(), rot, freq_base, position, expected.data()));
         expect_close(actual, expected, "reference rope", 1e-5, 1e-5);
+    }
+
+    {
+        constexpr int seq = 3;
+        constexpr int heads = 4;
+        constexpr int kv_heads = 2;
+        constexpr int head_dim = 4;
+        std::vector<float> q(static_cast<std::size_t>(seq) * heads * head_dim);
+        std::vector<float> k(static_cast<std::size_t>(seq) * kv_heads * head_dim);
+        std::vector<float> v(k.size());
+        for (int i = 0; i < static_cast<int>(q.size()); ++i) {
+            q[i] = pattern_value(i, 7, 3, 17, 4.0f);
+        }
+        for (int i = 0; i < static_cast<int>(k.size()); ++i) {
+            k[i] = pattern_value(i, 5, 1, 13, 4.0f);
+            v[i] = pattern_value(i, 11, 7, 19, 4.0f);
+        }
+        std::vector<float> actual(q.size());
+        std::vector<float> expected(q.size());
+        std::vector<float> scores(static_cast<std::size_t>(seq));
+        attention(q.data(), k.data(), v.data(), seq, heads, kv_heads, head_dim,
+                  scores.data(), actual.data());
+        CHECK(benchmark::attention(q.data(), k.data(), v.data(), seq, heads, kv_heads, head_dim,
+                                   expected.data()));
+        expect_close(actual, expected, "reference attention", 1e-5, 1e-5);
+    }
+
+    {
+        constexpr int channels = 3;
+        constexpr int kernel_size = 3;
+        constexpr int seq = 4;
+        std::vector<float> input(static_cast<std::size_t>(seq) * channels);
+        std::vector<float> kernel(static_cast<std::size_t>(channels) * kernel_size);
+        for (int i = 0; i < static_cast<int>(input.size()); ++i) {
+            input[i] = pattern_value(i, 7, 5, 17, 4.0f);
+        }
+        for (int i = 0; i < static_cast<int>(kernel.size()); ++i) {
+            kernel[i] = pattern_value(i, 3, 2, 11, 4.0f);
+        }
+        std::vector<float> actual(static_cast<std::size_t>(seq) * channels);
+        std::vector<float> expected(actual.size());
+        conv1d(input.data(), nullptr, kernel.data(), channels, kernel_size, seq,
+               actual.data());
+        CHECK(benchmark::conv1d(input.data(), kernel.data(), channels, kernel_size, seq,
+                                expected.data()));
+        expect_close(actual, expected, "reference conv1d", 1e-6, 1e-6);
+    }
+
+    {
+        constexpr int seq = 3;
+        constexpr int k_heads = 2;
+        constexpr int v_heads = 4;
+        constexpr int state_dim = 3;
+        const std::size_t q_size =
+            static_cast<std::size_t>(seq) * k_heads * state_dim;
+        const std::size_t v_size =
+            static_cast<std::size_t>(seq) * v_heads * state_dim;
+        const std::size_t state_size =
+            static_cast<std::size_t>(v_heads) * state_dim * state_dim;
+
+        std::vector<float> q(q_size);
+        std::vector<float> k(q_size);
+        std::vector<float> v(v_size);
+        std::vector<float> gate(static_cast<std::size_t>(seq) * v_heads);
+        std::vector<float> beta(gate.size());
+        for (int i = 0; i < static_cast<int>(q_size); ++i) {
+            q[i] = pattern_value(i, 7, 3, 17, 8.0f);
+            k[i] = pattern_value(i, 5, 9, 13, 8.0f);
+        }
+        for (int i = 0; i < static_cast<int>(v_size); ++i) {
+            v[i] = pattern_value(i, 11, 7, 19, 8.0f);
+        }
+        for (int i = 0; i < static_cast<int>(gate.size()); ++i) {
+            gate[i] = pattern_value(i, 3, 1, 7, 8.0f);
+            beta[i] = pattern_value(i, 5, 2, 11, 8.0f);
+        }
+
+        std::vector<float> initial_state(state_size);
+        for (int i = 0; i < static_cast<int>(state_size); ++i) {
+            initial_state[i] = pattern_value(i, 3, 5, 17, 8.0f);
+        }
+
+        std::vector<float> actual_out(v_size);
+        std::vector<float> actual_state = initial_state;
+        for (int t = 0; t < seq; ++t) {
+            for (int h = 0; h < v_heads; ++h) {
+                const int kh = h % k_heads;
+                const std::size_t q_offset =
+                    (static_cast<std::size_t>(t) * k_heads + kh) * state_dim;
+                const std::size_t v_offset =
+                    (static_cast<std::size_t>(t) * v_heads + h) * state_dim;
+                gdn_step(actual_state.data() + static_cast<std::size_t>(h) * state_dim *
+                                                   state_dim,
+                         q.data() + q_offset, k.data() + q_offset, v.data() + v_offset,
+                         std::exp(gate[static_cast<std::size_t>(t) * v_heads + h]),
+                         beta[static_cast<std::size_t>(t) * v_heads + h], state_dim,
+                         state_dim, actual_out.data() + v_offset);
+            }
+        }
+
+        std::vector<float> expected_out(v_size);
+        std::vector<float> expected_state = initial_state;
+        CHECK(benchmark::gdn(q.data(), k.data(), v.data(), gate.data(), beta.data(), seq,
+                             k_heads, v_heads, state_dim, expected_out.data(),
+                             expected_state.data()));
+        expect_close(actual_out, expected_out, "reference gdn output", 1e-5, 1e-5);
+        expect_close(actual_state, expected_state, "reference gdn state", 1e-5, 1e-5);
     }
 }
 #endif

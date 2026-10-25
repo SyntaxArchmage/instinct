@@ -2,13 +2,14 @@
 
 #include "kernel/ops.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
 #include <vector>
 
 namespace instinct::models::qwen38 {
+using instinct::kernel::conv1d;
+using instinct::kernel::gdn_step;
 using instinct::kernel::l2_normalize_heads;
 using instinct::kernel::linear;
 using instinct::kernel::residual_add;
@@ -35,44 +36,40 @@ void gdn_block(const Config& config, const GdnWeights& weights, const float* x, 
     const int head_v_dim = d_inner / n_v_heads;
     const int conv_channels = d_inner + 2 * n_k_heads * head_k_dim;
     const int q_dim = head_k_dim * n_k_heads;
-    const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_k_dim));
+    const std::size_t history_rows = static_cast<std::size_t>(conv_kernel - 1);
+    const std::size_t history_size = history_rows * static_cast<std::size_t>(conv_channels);
 
     std::vector<float> normed(hidden);
-    // Ring of conv_kernel raw qkv rows; row t % conv_kernel is the current token.
-    std::vector<float> window(static_cast<std::size_t>(conv_kernel) * conv_channels, 0.0f);
+    // The K-1 rows before the current token, oldest first; zero history.
+    std::vector<float> history(history_size, 0.0f);
+    std::vector<float> raw(conv_channels);
     std::vector<float> convolved(conv_channels);
     std::vector<float> beta(n_v_heads);
     std::vector<float> alpha(n_v_heads);
     // Per v-head state S[key_dim][value_dim], initialized to zero.
     std::vector<float> state(static_cast<std::size_t>(n_v_heads) * head_k_dim * head_v_dim,
                              0.0f);
-    std::vector<float> sk(head_v_dim);
-    std::vector<float> delta(head_v_dim);
     std::vector<float> o(head_v_dim);
     std::vector<float> gated(d_inner);
     std::vector<float> projected(hidden);
 
     for (int t = 0; t < seq; ++t) {
         const std::size_t x_offset = static_cast<std::size_t>(t) * hidden;
-        const int row = t % conv_kernel;
-        float* newest = window.data() + static_cast<std::size_t>(row) * conv_channels;
 
         rms_norm(x + x_offset, weights.attn_norm, hidden, config.rms_epsilon, normed.data());
-        linear(weights.wqkv, normed.data(), conv_channels, hidden, newest);
+        linear(weights.wqkv, normed.data(), conv_channels, hidden, raw.data());
         linear(weights.z, normed.data(), d_inner, hidden, gated.data());
 
         // Causal depthwise conv: out[t][c] = sum_j w[c][j] * input[t - (K-1) + j][c].
-        // Tap j lives at ring row (row + 1 + j) % K, so j = 0 is the oldest input.
-        for (int c = 0; c < conv_channels; ++c) {
-            float sum = 0.0f;
-            for (int j = 0; j < conv_kernel; ++j) {
-                const int tap_row = (row + 1 + j) % conv_kernel;
-                const std::size_t index =
-                    static_cast<std::size_t>(tap_row) * conv_channels + c;
-                const std::size_t w_index = static_cast<std::size_t>(c) * conv_kernel + j;
-                sum += weights.conv1d[w_index] * window[index];
+        conv1d(raw.data(), history.data(), weights.conv1d, conv_channels, conv_kernel, 1,
+               convolved.data());
+        for (int c = 0; c < conv_channels; ++c) convolved[c] = silu(convolved[c]);
+        if (conv_kernel > 1) {
+            const std::size_t row = static_cast<std::size_t>(conv_channels);
+            for (std::size_t i = row; i < history_size; ++i) history[i - row] = history[i];
+            for (int c = 0; c < conv_channels; ++c) {
+                history[history_size - row + static_cast<std::size_t>(c)] = raw[c];
             }
-            convolved[c] = silu(sum);
         }
 
         // Split Q | K | V and L2-normalize Q and K per key head.
@@ -98,29 +95,8 @@ void gdn_block(const Config& config, const GdnWeights& weights, const float* x, 
                                   static_cast<std::size_t>(h) * head_v_dim;
             float* s = state.data() + static_cast<std::size_t>(h) * head_k_dim * head_v_dim;
 
-            const float decay = std::exp(alpha[h]);
-            for (int j = 0; j < head_v_dim; ++j) sk[j] = 0.0f;
-            for (int i = 0; i < head_k_dim; ++i) {
-                for (int j = 0; j < head_v_dim; ++j) {
-                    sk[j] += s[i * head_v_dim + j] * decay * k_head[i];
-                }
-            }
-            for (int j = 0; j < head_v_dim; ++j) {
-                delta[j] = (v_head[j] - sk[j]) * beta[h];
-            }
-            for (int i = 0; i < head_k_dim; ++i) {
-                for (int j = 0; j < head_v_dim; ++j) {
-                    float& cell = s[i * head_v_dim + j];
-                    cell = cell * decay + k_head[i] * delta[j];
-                }
-            }
-            std::fill(o.begin(), o.end(), 0.0f);
-            for (int i = 0; i < head_k_dim; ++i) {
-                for (int j = 0; j < head_v_dim; ++j) {
-                    o[j] += s[i * head_v_dim + j] * q_head[i];
-                }
-            }
-            for (int j = 0; j < head_v_dim; ++j) o[j] *= q_scale;
+            gdn_step(s, q_head, k_head, v_head, std::exp(alpha[h]), beta[h], head_k_dim,
+                     head_v_dim, o.data());
 
             rms_norm(o.data(), weights.ssm_norm, head_v_dim, config.rms_epsilon, o.data());
             for (int j = 0; j < head_v_dim; ++j) {

@@ -74,4 +74,95 @@ void apply_rope(float* v, int rot, const float* cos_table, const float* sin_tabl
         v[i + half] = a * sin_table[i] + b * cos_table[i];
     }
 }
+
+void attention(const float* q, const float* k, const float* v, int seq, int heads,
+               int kv_heads, int head_dim, float* scores, float* out) {
+    const int group = heads / kv_heads;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    for (int t = 0; t < seq; ++t) {
+        const std::size_t q_offset = static_cast<std::size_t>(t) * heads * head_dim;
+        for (int h = 0; h < heads; ++h) {
+            const int kv_head = h / group;
+            const float* q_head = q + q_offset + static_cast<std::size_t>(h) * head_dim;
+            for (int j = 0; j <= t; ++j) {
+                const float* k_head = k + (static_cast<std::size_t>(j) * kv_heads + kv_head) *
+                                              head_dim;
+                float dot = 0.0f;
+                for (int d = 0; d < head_dim; ++d) dot += q_head[d] * k_head[d];
+                scores[static_cast<std::size_t>(j)] = dot * scale;
+            }
+
+            float max_score = scores[0];
+            for (int j = 1; j <= t; ++j) {
+                if (scores[j] > max_score) max_score = scores[j];
+            }
+            float sum = 0.0f;
+            for (int j = 0; j <= t; ++j) {
+                const float weight = std::exp(scores[j] - max_score);
+                scores[j] = weight;
+                sum += weight;
+            }
+            const float inv_sum = 1.0f / sum;
+
+            float* out_head = out + q_offset + static_cast<std::size_t>(h) * head_dim;
+            for (int d = 0; d < head_dim; ++d) out_head[d] = 0.0f;
+            for (int j = 0; j <= t; ++j) {
+                const float weight = scores[j] * inv_sum;
+                const float* v_head =
+                    v + (static_cast<std::size_t>(j) * kv_heads + kv_head) * head_dim;
+                for (int d = 0; d < head_dim; ++d) out_head[d] += weight * v_head[d];
+            }
+        }
+    }
+}
+
+void conv1d(const float* input, const float* history, const float* kernel, int channels,
+            int kernel_size, int seq, float* out) {
+    for (int t = 0; t < seq; ++t) {
+        for (int c = 0; c < channels; ++c) {
+            float sum = 0.0f;
+            for (int j = 0; j < kernel_size; ++j) {
+                const int source = t - (kernel_size - 1) + j;
+                float value = 0.0f;
+                if (source < 0) {
+                    if (history != nullptr) {
+                        value = history[static_cast<std::size_t>(kernel_size - 1 + source) *
+                                            channels + c];
+                    }
+                } else {
+                    value = input[static_cast<std::size_t>(source) * channels + c];
+                }
+                sum += kernel[static_cast<std::size_t>(c) * kernel_size + j] * value;
+            }
+            out[static_cast<std::size_t>(t) * channels + c] = sum;
+        }
+    }
+}
+
+void gdn_step(float* state, const float* q, const float* k, const float* v, float decay,
+              float beta, int key_dim, int value_dim, float* out) {
+    // out doubles as the delta scratch: sk -> delta -> final output.
+    for (int j = 0; j < value_dim; ++j) out[j] = 0.0f;
+    for (int i = 0; i < key_dim; ++i) {
+        for (int j = 0; j < value_dim; ++j) {
+            out[j] += state[static_cast<std::size_t>(i) * value_dim + j] * decay * k[i];
+        }
+    }
+    for (int j = 0; j < value_dim; ++j) out[j] = (v[j] - out[j]) * beta;
+    for (int i = 0; i < key_dim; ++i) {
+        for (int j = 0; j < value_dim; ++j) {
+            float& cell = state[static_cast<std::size_t>(i) * value_dim + j];
+            cell = cell * decay + k[i] * out[j];
+        }
+    }
+    for (int j = 0; j < value_dim; ++j) out[j] = 0.0f;
+    for (int i = 0; i < key_dim; ++i) {
+        for (int j = 0; j < value_dim; ++j) {
+            out[j] += state[static_cast<std::size_t>(i) * value_dim + j] * q[i];
+        }
+    }
+    const float scale = 1.0f / std::sqrt(static_cast<float>(key_dim));
+    for (int j = 0; j < value_dim; ++j) out[j] *= scale;
+}
 }  // namespace instinct::kernel

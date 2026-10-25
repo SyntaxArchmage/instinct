@@ -2,13 +2,13 @@
 
 #include "kernel/ops.h"
 
-#include <cmath>
 #include <cstddef>
 #include <stdexcept>
 #include <vector>
 
 namespace instinct::models::qwen38 {
 using instinct::kernel::apply_rope;
+using instinct::kernel::attention;
 using instinct::kernel::linear;
 using instinct::kernel::residual_add;
 using instinct::kernel::rms_norm;
@@ -31,9 +31,7 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
 
     const int q_dim = n_heads * head_dim;
     const int kv_dim = n_kv_heads * head_dim;
-    const int group = n_heads / n_kv_heads;
     const int half_rot = rot / 2;
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
     std::vector<float> normed(hidden);
     std::vector<float> q(static_cast<std::size_t>(seq) * q_dim);
@@ -80,41 +78,8 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
     }
 
     // Causal scaled dot-product attention over the sequence seen so far.
-    for (int t = 0; t < seq; ++t) {
-        const std::size_t q_offset = static_cast<std::size_t>(t) * q_dim;
-        for (int h = 0; h < n_heads; ++h) {
-            const int kv_head = h / group;
-            const float* q_head = q.data() + q_offset + static_cast<std::size_t>(h) * head_dim;
-            for (int j = 0; j <= t; ++j) {
-                const float* k_head = k.data() + static_cast<std::size_t>(j) * kv_dim
-                                      + static_cast<std::size_t>(kv_head) * head_dim;
-                float dot = 0.0f;
-                for (int d = 0; d < head_dim; ++d) dot += q_head[d] * k_head[d];
-                scores[static_cast<std::size_t>(j)] = dot * scale;
-            }
-
-            float max_score = scores[0];
-            for (int j = 1; j <= t; ++j) {
-                if (scores[j] > max_score) max_score = scores[j];
-            }
-            float sum = 0.0f;
-            for (int j = 0; j <= t; ++j) {
-                const float weight = std::exp(scores[j] - max_score);
-                scores[j] = weight;
-                sum += weight;
-            }
-            const float inv_sum = 1.0f / sum;
-
-            float* out_head = attn.data() + q_offset + static_cast<std::size_t>(h) * head_dim;
-            for (int d = 0; d < head_dim; ++d) out_head[d] = 0.0f;
-            for (int j = 0; j <= t; ++j) {
-                const float weight = scores[j] * inv_sum;
-                const float* v_head = v.data() + static_cast<std::size_t>(j) * kv_dim
-                                      + static_cast<std::size_t>(kv_head) * head_dim;
-                for (int d = 0; d < head_dim; ++d) out_head[d] += weight * v_head[d];
-            }
-        }
-    }
+    attention(q.data(), k.data(), v.data(), seq, n_heads, n_kv_heads, head_dim,
+              scores.data(), attn.data());
 
     // Gate the attention output per head, project, then add the residual.
     for (int t = 0; t < seq; ++t) {
