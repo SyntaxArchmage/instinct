@@ -7,6 +7,10 @@ add_library(instinct_kernel STATIC src/kernel/dequant.cpp)
 target_include_directories(instinct_kernel PUBLIC include)
 target_link_libraries(instinct_kernel PRIVATE instinct_warnings)
 
+add_library(instinct_models STATIC models/qwen3.8-27b/config.cpp)
+target_include_directories(instinct_models PUBLIC models)
+target_link_libraries(instinct_models PUBLIC instinct_loader PRIVATE instinct_warnings)
+
 add_executable(instinct-gguf-inspect apps/instinct-gguf-inspect/main.cpp)
 target_link_libraries(instinct-gguf-inspect PRIVATE instinct_loader instinct_warnings)
 
@@ -22,4 +26,8 @@ if(BUILD_TESTING)
   add_executable(test_dequant tests/unit/test_dequant.cpp)
   target_link_libraries(test_dequant PRIVATE instinct_kernel instinct_warnings)
   add_test(NAME kernel.dequant COMMAND test_dequant)
+
+  add_executable(test_qwen38_config tests/unit/test_qwen38_config.cpp)
+  target_link_libraries(test_qwen38_config PRIVATE instinct_models instinct_warnings)
+  add_test(NAME models.qwen38_config COMMAND test_qwen38_config)
 endif()
