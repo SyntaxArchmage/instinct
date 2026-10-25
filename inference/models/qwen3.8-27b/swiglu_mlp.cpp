@@ -29,8 +29,7 @@ void swiglu_mlp_block(const Config& config, const SwiGluWeights& weights, const 
 
         for (int i = 0; i < ffn; ++i) up[i] = silu(gate[i]) * up[i];
         linear(weights.down, up.data(), hidden, ffn, projected.data());
-
-        for (int i = 0; i < hidden; ++i) out[offset + i] = x[offset + i] + projected[i];
+        residual_add(x + offset, projected.data(), hidden, out + offset);
     }
 }
 }  // namespace instinct::models::qwen38

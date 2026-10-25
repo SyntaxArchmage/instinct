@@ -31,4 +31,8 @@ void linear(const float* w, const float* x, int out_dim, int in_dim, float* y) {
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 float silu(float x) { return x * sigmoid(x); }
+
+void residual_add(const float* a, const float* b, int size, float* out) {
+    for (int i = 0; i < size; ++i) out[i] = a[i] + b[i];
+}
 }  // namespace instinct::models::qwen38

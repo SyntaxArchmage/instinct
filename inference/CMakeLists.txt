@@ -11,7 +11,8 @@ add_library(instinct_models STATIC
   models/qwen3.8-27b/ops.cpp
   models/qwen3.8-27b/config.cpp
   models/qwen3.8-27b/full_attention.cpp
-  models/qwen3.8-27b/swiglu_mlp.cpp)
+  models/qwen3.8-27b/swiglu_mlp.cpp
+  models/qwen3.8-27b/gdn.cpp)
 target_include_directories(instinct_models PUBLIC models)
 target_link_libraries(instinct_models PUBLIC instinct_loader PRIVATE instinct_warnings)
 
@@ -42,4 +43,8 @@ if(BUILD_TESTING)
   add_executable(test_qwen38_mlp tests/unit/test_qwen38_mlp.cpp)
   target_link_libraries(test_qwen38_mlp PRIVATE instinct_models instinct_warnings)
   add_test(NAME models.qwen38_mlp COMMAND test_qwen38_mlp)
+
+  add_executable(test_qwen38_gdn tests/unit/test_qwen38_gdn.cpp)
+  target_link_libraries(test_qwen38_gdn PRIVATE instinct_models instinct_warnings)
+  add_test(NAME models.qwen38_gdn COMMAND test_qwen38_gdn)
 endif()

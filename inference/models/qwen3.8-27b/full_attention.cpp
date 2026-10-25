@@ -143,9 +143,8 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
         }
 
         linear(weights.wo, attn.data() + q_offset, hidden, q_dim, projected.data());
-        const float* residual = x + static_cast<std::size_t>(t) * hidden;
-        float* dest = out + static_cast<std::size_t>(t) * hidden;
-        for (int i = 0; i < hidden; ++i) dest[i] = residual[i] + projected[i];
+        residual_add(x + static_cast<std::size_t>(t) * hidden, projected.data(), hidden,
+                     out + static_cast<std::size_t>(t) * hidden);
     }
 }
 }  // namespace instinct::models::qwen38

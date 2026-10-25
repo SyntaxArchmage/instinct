@@ -11,4 +11,7 @@ void linear(const float* w, const float* x, int out_dim, int in_dim, float* y);
 
 float sigmoid(float x);
 float silu(float x);
+
+// out[i] = a[i] + b[i].
+void residual_add(const float* a, const float* b, int size, float* out);
 }  // namespace instinct::models::qwen38
