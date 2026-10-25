@@ -39,7 +39,7 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
     std::vector<float> k(static_cast<std::size_t>(seq) * kv_dim);
     std::vector<float> v(static_cast<std::size_t>(seq) * kv_dim);
     std::vector<float> attn(static_cast<std::size_t>(seq) * q_dim);
-    std::vector<float> scores(static_cast<std::size_t>(seq));
+    std::vector<float> attention_scratch(static_cast<std::size_t>(seq));
     std::vector<float> projected(hidden);
     std::vector<float> qg(2 * q_dim);
     std::vector<float> inv_freq(half_rot);
@@ -78,8 +78,8 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
     }
 
     // Causal scaled dot-product attention over the sequence seen so far.
-    attention(q.data(), k.data(), v.data(), seq, n_heads, n_kv_heads, head_dim,
-              scores.data(), attn.data());
+    attention(q.data(), k.data(), v.data(), seq, seq, n_heads, n_kv_heads, head_dim,
+              attention_scratch.data(), attn.data());
 
     // Gate the attention output per head, project, then add the residual.
     for (int t = 0; t < seq; ++t) {

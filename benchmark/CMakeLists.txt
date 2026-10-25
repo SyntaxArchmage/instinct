@@ -13,9 +13,10 @@ target_include_directories(instinct_benchmark PUBLIC include)
 target_link_libraries(instinct_benchmark PRIVATE ggml instinct_warnings)
 
 # The only sanctioned way for tests to reach the reference: it carries the
-# include path and the INSTINCT_HAVE_BENCHMARK definition.
+# include path, the INSTINCT_HAVE_BENCHMARK definition, and test fixtures.
 add_library(instinct_benchmark_test INTERFACE)
 target_link_libraries(instinct_benchmark_test INTERFACE instinct_benchmark)
+target_include_directories(instinct_benchmark_test INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 target_compile_definitions(instinct_benchmark_test INTERFACE INSTINCT_HAVE_BENCHMARK=1)
 
 add_executable(benchmark-tool tool/main.cpp)
@@ -23,6 +24,7 @@ target_link_libraries(benchmark-tool PRIVATE instinct_benchmark instinct_warning
 
 if(BUILD_TESTING)
   add_executable(test_benchmark_reference tests/test_reference.cpp)
+  target_include_directories(test_benchmark_reference PRIVATE tests)
   target_link_libraries(test_benchmark_reference PRIVATE instinct_benchmark instinct_warnings)
   add_test(NAME benchmark.reference COMMAND test_benchmark_reference)
 endif()

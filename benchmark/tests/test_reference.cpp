@@ -5,6 +5,8 @@
 #include "benchmark/compare.h"
 #include "benchmark/reference.h"
 
+#include "pattern.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +18,7 @@
 
 namespace {
 #define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (0)
+using benchmark::testing::pattern_value;
 
 void expect_close(const std::vector<float>& actual, const std::vector<float>& expected,
                   const char* name, double atol, double rtol) {
@@ -28,10 +31,6 @@ void expect_close(const std::vector<float>& actual, const std::vector<float>& ex
                                  " max_rel=" + std::to_string(diff.max_rel) + ", first_bad=" +
                                  std::to_string(diff.first_bad));
     }
-}
-
-float pattern_value(int index, int mul, int add, int modulus, float divisor) {
-    return static_cast<float>((index * mul + add) % modulus - modulus / 2) / divisor;
 }
 
 void check_infinity_semantics() {

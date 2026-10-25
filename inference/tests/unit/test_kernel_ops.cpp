@@ -8,6 +8,7 @@
 #ifdef INSTINCT_HAVE_BENCHMARK
 #include "benchmark/compare.h"
 #include "benchmark/reference.h"
+#include "pattern.h"
 #endif
 
 using namespace instinct::kernel;
@@ -36,9 +37,7 @@ void expect_close(const std::vector<float>& actual, const std::vector<float>& ex
     }
 }
 
-float pattern_value(int index, int mul, int add, int modulus, float divisor) {
-    return static_cast<float>((index * mul + add) % modulus - modulus / 2) / divisor;
-}
+using benchmark::testing::make_pattern;
 
 // Operator-level parity against the ggml reference. Tolerances are explicit per
 // operator: f32 sums and transcendentals differ in the last bits.
@@ -127,46 +126,52 @@ void check_against_reference() {
     }
 
     {
-        constexpr int seq = 3;
+        constexpr int q_len = 3;
         constexpr int heads = 4;
         constexpr int kv_heads = 2;
         constexpr int head_dim = 4;
-        std::vector<float> q(static_cast<std::size_t>(seq) * heads * head_dim);
-        std::vector<float> k(static_cast<std::size_t>(seq) * kv_heads * head_dim);
-        std::vector<float> v(k.size());
-        for (int i = 0; i < static_cast<int>(q.size()); ++i) {
-            q[i] = pattern_value(i, 7, 3, 17, 4.0f);
-        }
-        for (int i = 0; i < static_cast<int>(k.size()); ++i) {
-            k[i] = pattern_value(i, 5, 1, 13, 4.0f);
-            v[i] = pattern_value(i, 11, 7, 19, 4.0f);
-        }
+        const auto q = make_pattern(q_len * heads * head_dim, 7, 3, 17, 4.0f);
+        const auto k = make_pattern(q_len * kv_heads * head_dim, 5, 1, 13, 4.0f);
+        const auto v = make_pattern(q_len * kv_heads * head_dim, 11, 7, 19, 4.0f);
         std::vector<float> actual(q.size());
         std::vector<float> expected(q.size());
-        std::vector<float> scores(static_cast<std::size_t>(seq));
-        attention(q.data(), k.data(), v.data(), seq, heads, kv_heads, head_dim,
-                  scores.data(), actual.data());
-        CHECK(benchmark::attention(q.data(), k.data(), v.data(), seq, heads, kv_heads, head_dim,
-                                   expected.data()));
+        std::vector<float> scratch(static_cast<std::size_t>(q_len));
+        attention(q.data(), k.data(), v.data(), q_len, q_len, heads, kv_heads, head_dim,
+                  scratch.data(), actual.data());
+        CHECK(benchmark::attention(q.data(), k.data(), v.data(), q_len, heads, kv_heads,
+                                   head_dim, expected.data()));
         expect_close(actual, expected, "reference attention", 1e-5, 1e-5);
+
+        // Decode: one query at the end must equal the last row of the full run.
+        std::vector<float> decode(static_cast<std::size_t>(heads) * head_dim);
+        attention(q.data() + static_cast<std::size_t>(q_len - 1) * heads * head_dim,
+                  k.data(), v.data(), 1, q_len, heads, kv_heads, head_dim, scratch.data(),
+                  decode.data());
+        const std::size_t last_row =
+            static_cast<std::size_t>(q_len - 1) * heads * head_dim;
+        for (std::size_t i = 0; i < decode.size(); ++i) {
+            CHECK(decode[i] == actual[last_row + i]);
+        }
     }
 
     {
         constexpr int channels = 3;
         constexpr int kernel_size = 3;
         constexpr int seq = 4;
-        std::vector<float> input(static_cast<std::size_t>(seq) * channels);
-        std::vector<float> kernel(static_cast<std::size_t>(channels) * kernel_size);
-        for (int i = 0; i < static_cast<int>(input.size()); ++i) {
-            input[i] = pattern_value(i, 7, 5, 17, 4.0f);
-        }
-        for (int i = 0; i < static_cast<int>(kernel.size()); ++i) {
-            kernel[i] = pattern_value(i, 3, 2, 11, 4.0f);
-        }
+        const auto input = make_pattern(seq * channels, 7, 5, 17, 4.0f);
+        const auto kernel = make_pattern(channels * kernel_size, 3, 2, 11, 4.0f);
+        std::vector<float> window(static_cast<std::size_t>(kernel_size) * channels, 0.0f);
         std::vector<float> actual(static_cast<std::size_t>(seq) * channels);
+        for (int t = 0; t < seq; ++t) {
+            const int row = t % kernel_size;
+            for (int c = 0; c < channels; ++c) {
+                window[static_cast<std::size_t>(row) * channels + c] =
+                    input[static_cast<std::size_t>(t) * channels + c];
+            }
+            conv1d(window.data(), kernel.data(), channels, kernel_size, row,
+                   actual.data() + static_cast<std::size_t>(t) * channels);
+        }
         std::vector<float> expected(actual.size());
-        conv1d(input.data(), nullptr, kernel.data(), channels, kernel_size, seq,
-               actual.data());
         CHECK(benchmark::conv1d(input.data(), kernel.data(), channels, kernel_size, seq,
                                 expected.data()));
         expect_close(actual, expected, "reference conv1d", 1e-6, 1e-6);
@@ -184,30 +189,16 @@ void check_against_reference() {
         const std::size_t state_size =
             static_cast<std::size_t>(v_heads) * state_dim * state_dim;
 
-        std::vector<float> q(q_size);
-        std::vector<float> k(q_size);
-        std::vector<float> v(v_size);
-        std::vector<float> gate(static_cast<std::size_t>(seq) * v_heads);
-        std::vector<float> beta(gate.size());
-        for (int i = 0; i < static_cast<int>(q_size); ++i) {
-            q[i] = pattern_value(i, 7, 3, 17, 8.0f);
-            k[i] = pattern_value(i, 5, 9, 13, 8.0f);
-        }
-        for (int i = 0; i < static_cast<int>(v_size); ++i) {
-            v[i] = pattern_value(i, 11, 7, 19, 8.0f);
-        }
-        for (int i = 0; i < static_cast<int>(gate.size()); ++i) {
-            gate[i] = pattern_value(i, 3, 1, 7, 8.0f);
-            beta[i] = pattern_value(i, 5, 2, 11, 8.0f);
-        }
-
-        std::vector<float> initial_state(state_size);
-        for (int i = 0; i < static_cast<int>(state_size); ++i) {
-            initial_state[i] = pattern_value(i, 3, 5, 17, 8.0f);
-        }
+        const auto q = make_pattern(q_size, 7, 3, 17, 8.0f);
+        const auto k = make_pattern(q_size, 5, 9, 13, 8.0f);
+        const auto v = make_pattern(v_size, 11, 7, 19, 8.0f);
+        const auto gate = make_pattern(static_cast<std::size_t>(seq) * v_heads, 3, 1, 7, 8.0f);
+        const auto beta = make_pattern(static_cast<std::size_t>(seq) * v_heads, 5, 2, 11, 8.0f);
+        const auto initial_state = make_pattern(state_size, 3, 5, 17, 8.0f);
 
         std::vector<float> actual_out(v_size);
         std::vector<float> actual_state = initial_state;
+        std::vector<float> scratch(static_cast<std::size_t>(state_dim));
         for (int t = 0; t < seq; ++t) {
             for (int h = 0; h < v_heads; ++h) {
                 const int kh = h % k_heads;
@@ -218,9 +209,9 @@ void check_against_reference() {
                 gdn_step(actual_state.data() + static_cast<std::size_t>(h) * state_dim *
                                                    state_dim,
                          q.data() + q_offset, k.data() + q_offset, v.data() + v_offset,
-                         std::exp(gate[static_cast<std::size_t>(t) * v_heads + h]),
+                         gate[static_cast<std::size_t>(t) * v_heads + h],
                          beta[static_cast<std::size_t>(t) * v_heads + h], state_dim,
-                         state_dim, actual_out.data() + v_offset);
+                         state_dim, scratch.data(), actual_out.data() + v_offset);
             }
         }
 
