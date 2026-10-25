@@ -27,7 +27,7 @@ instinct/
 │   └── python/instinct_contract/        # 生成的 Python 绑定
 │
 ├── inference/                     # C++/CUDA，单一 binary
-│   ├── include/instinct/{kernel,loader,runtime,scheduler,frontend}/
+│   ├── include/{kernel,loader,runtime,scheduler,frontend}/
 │   ├── src/{kernel,loader,runtime,scheduler,frontend}/
 │   │                              # kernel/: operators (dequant, rms_norm, linear, rope, ...)
 │   ├── kernels/                   # device kernels only

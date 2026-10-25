@@ -1,6 +1,6 @@
 #include "qwen3.8-27b/config.h"
 
-#include "instinct/loader/gguf.h"
+#include "loader/gguf.h"
 
 #include <utility>
 

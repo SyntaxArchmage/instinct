@@ -1,6 +1,6 @@
 #include "qwen3.8-27b/full_attention.h"
 
-#include "instinct/kernel/ops.h"
+#include "kernel/ops.h"
 
 #include <cmath>
 #include <cstddef>

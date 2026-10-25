@@ -1,4 +1,4 @@
-#include "instinct/loader/file.h"
+#include "loader/file.h"
 
 #include <cerrno>
 #include <cstring>

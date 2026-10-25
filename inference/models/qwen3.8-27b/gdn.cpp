@@ -1,6 +1,6 @@
 #include "qwen3.8-27b/gdn.h"
 
-#include "instinct/kernel/ops.h"
+#include "kernel/ops.h"
 
 #include <algorithm>
 #include <cmath>

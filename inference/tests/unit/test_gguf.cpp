@@ -1,4 +1,4 @@
-#include "instinct/loader/gguf.h"
+#include "loader/gguf.h"
 #include <cstdint>
 #include <cstring>
 #include <iostream>

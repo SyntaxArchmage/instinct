@@ -1,6 +1,6 @@
 #include "qwen3.8-27b/swiglu_mlp.h"
 
-#include "instinct/kernel/ops.h"
+#include "kernel/ops.h"
 
 #include <cstddef>
 #include <stdexcept>

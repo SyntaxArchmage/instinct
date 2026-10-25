@@ -1,4 +1,4 @@
-#include "instinct/kernel/ops.h"
+#include "kernel/ops.h"
 
 #include <cmath>
 #include <cstddef>

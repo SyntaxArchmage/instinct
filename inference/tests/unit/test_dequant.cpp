@@ -1,4 +1,4 @@
-#include "instinct/kernel/dequant.h"
+#include "kernel/dequant.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

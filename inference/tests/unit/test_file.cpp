@@ -1,5 +1,5 @@
-#include "instinct/loader/file.h"
-#include "instinct/loader/gguf.h"
+#include "loader/file.h"
+#include "loader/gguf.h"
 #include <cstdint>
 #include <filesystem>
 #include <fstream>

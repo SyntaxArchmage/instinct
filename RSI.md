@@ -5,7 +5,7 @@ Run this prompt as-is to start the loop:
 ```
 /loop 1h
 
-你在这个 repo（/home/albert/workspace/instinct）里跑一个每小时一次的 dev loop。每次只推进 MVP 的一小块，不扩 scope。
+你在这个 repo 的根目录里跑一个每小时一次的 dev loop。每次只推进 MVP 的一小块，不扩 scope。
 
 开始前必读（按顺序）：
 1. AGENTS.md
