@@ -1,5 +1,7 @@
 #include "qwen3.8-27b/full_attention.h"
 
+#include "qwen3.8-27b/ops.h"
+
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
@@ -7,32 +9,6 @@
 
 namespace instinct::models::qwen38 {
 namespace {
-
-// RMSNorm over `size` elements: x / sqrt(mean(x^2) + eps) * weight.
-void rms_norm(const float* x, const float* weight, int size, float eps, float* out) {
-    float sum_sq = 0.0f;
-    for (int i = 0; i < size; ++i) sum_sq += x[i] * x[i];
-    const float scale = 1.0f / std::sqrt(sum_sq / static_cast<float>(size) + eps);
-    for (int i = 0; i < size; ++i) out[i] = x[i] * scale * weight[i];
-}
-
-// y[o] = sum_i W[o*in + i] * x[i], with independent partial sums so the compiler
-// can pipeline the MACs without requiring fast-math reassociation.
-void linear(const float* w, const float* x, int out_dim, int in_dim, float* y) {
-    for (int o = 0; o < out_dim; ++o) {
-        const float* row = w + static_cast<std::size_t>(o) * static_cast<std::size_t>(in_dim);
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        int i = 0;
-        for (; i + 3 < in_dim; i += 4) {
-            s0 += row[i] * x[i];
-            s1 += row[i + 1] * x[i + 1];
-            s2 += row[i + 2] * x[i + 2];
-            s3 += row[i + 3] * x[i + 3];
-        }
-        for (; i < in_dim; ++i) s0 += row[i] * x[i];
-        y[o] = (s0 + s1) + (s2 + s3);
-    }
-}
 
 // Text-only MRoPE reduces to NeoX-style RoPE over the first `rot` dims:
 // pair i with i + rot/2, theta = freq_base^(-2i/rot).
@@ -162,7 +138,7 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
                                      + static_cast<std::size_t>(h) * head_dim;
             float* out_head = attn.data() + q_offset + static_cast<std::size_t>(h) * head_dim;
             for (int d = 0; d < head_dim; ++d) {
-                out_head[d] *= 1.0f / (1.0f + std::exp(-gate_head[d]));
+                out_head[d] *= sigmoid(gate_head[d]);
             }
         }
 
