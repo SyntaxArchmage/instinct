@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -40,6 +41,8 @@ struct GgufModel {
         const auto it = metadata.find(key);
         return it == metadata.end() ? nullptr : &it->second;
     }
+    // Linear scan; callers resolve tensors once at load time.
+    const GgufTensor* find_tensor(std::string_view name) const;
 };
 struct GgufError { std::string message; std::uint64_t offset = 0; };
 // Metadata-only parse: tensor data is never read. Tensor offsets and sizes are

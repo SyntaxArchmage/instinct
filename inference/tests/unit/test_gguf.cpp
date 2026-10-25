@@ -116,6 +116,14 @@ int main() {
         const auto& second = model->tensors[1];
         CHECK(second.name == "blk.0.attn_q.weight" && second.ne[0] == 32 && second.ne[1] == 2 && second.type == 8 && second.offset == 128);
         CHECK(std::string(ggml_type_name(8)) == "q8_0");
+        CHECK(model->find_tensor("blk.0.attn_q.weight") == &model->tensors[1]);
+        CHECK(model->find_tensor("missing") == nullptr);
+
+        // Hand-built models work without a parser.
+        GgufModel manual;
+        manual.tensors.push_back({"w", 1, {4, 1, 1, 1}, 0, 0});
+        CHECK(manual.find_tensor("w") == &manual.tensors[0]);
+        CHECK(manual.find_tensor("nope") == nullptr);
         const auto aligned = parse(make_gguf(true), error); CHECK(aligned.has_value() && aligned->alignment == 64 && aligned->data_offset == 384);
         const auto v2 = parse(make_gguf(false, 2), error); CHECK(v2.has_value() && v2->version == 2);
 

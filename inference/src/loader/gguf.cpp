@@ -303,6 +303,13 @@ std::optional<GgufModel> parse_gguf(std::istream& input, std::uint64_t file_size
     }
     return std::nullopt;
 }
+const GgufTensor* GgufModel::find_tensor(std::string_view name) const {
+    for (const GgufTensor& tensor : tensors) {
+        if (tensor.name == name) return &tensor;
+    }
+    return nullptr;
+}
+
 std::optional<std::uint64_t> tensor_byte_size(const GgufTensor& tensor) {
     const TypeInfo* info = type_info(tensor.type);
     if (info == nullptr) return std::nullopt;
