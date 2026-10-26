@@ -37,6 +37,10 @@ void check_device_buffer() {
     CHECK(grown.reserve(4 * sizeof(float)));
     CHECK(grown.download(grown_values.data(), bytes));
     CHECK(grown_values == source);
+
+    CHECK(grown.zero());
+    CHECK(grown.download(grown_values.data(), bytes));
+    CHECK(grown_values == std::vector<float>(grown_values.size(), 0.0f));
 }
 }  // namespace
 

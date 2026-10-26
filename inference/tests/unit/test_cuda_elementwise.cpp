@@ -144,6 +144,65 @@ void check_sigmoid_mul() {
           CudaStatus::Error);
 }
 
+void check_softplus_affine() {
+    constexpr int rows = 5;
+    constexpr int cols = 7;
+    const std::vector<float> x = instinct::test::pattern(rows * cols, 3, 5, 17);
+    const std::vector<float> bias = instinct::test::pattern(cols, 7, 2, 19);
+    const std::vector<float> scale = instinct::test::pattern(cols, 5, 1, 23);
+    std::vector<float> expected(x.size());
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < cols; ++col) {
+            const int index = row * cols + col;
+            expected[index] =
+                instinct::kernel::softplus(x[index] + bias[col]) * scale[col];
+        }
+    }
+
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_bias;
+    instinct::test::DeviceBuffer device_scale;
+    instinct::test::DeviceBuffer device_out;
+    const std::size_t x_bytes = x.size() * sizeof(float);
+    const std::size_t col_bytes = cols * sizeof(float);
+    CHECK(device_x.allocate(x_bytes));
+    CHECK(device_bias.allocate(col_bytes));
+    CHECK(device_scale.allocate(col_bytes));
+    CHECK(device_out.allocate(x_bytes));
+    CHECK(device_x.upload(x.data(), x_bytes));
+    CHECK(device_bias.upload(bias.data(), col_bytes));
+    CHECK(device_scale.upload(scale.data(), col_bytes));
+    const float* x_ptr = static_cast<const float*>(device_x.data());
+    const float* bias_ptr = static_cast<const float*>(device_bias.data());
+    const float* scale_ptr = static_cast<const float*>(device_scale.data());
+    float* out_ptr = static_cast<float*>(device_out.data());
+    CHECK(instinct::kernel::cuda::softplus_affine(x_ptr, bias_ptr, scale_ptr, rows,
+                                                  cols, out_ptr) == CudaStatus::Ok);
+    std::vector<float> actual(x.size());
+    CHECK(device_out.download(actual.data(), x_bytes));
+    instinct::test::expect_close(actual, expected, "cuda softplus_affine", 1e-6, 1e-6);
+
+    CHECK(instinct::kernel::cuda::softplus_affine(
+              x_ptr, bias_ptr, scale_ptr, rows, cols,
+              static_cast<float*>(device_x.data())) == CudaStatus::Ok);
+    CHECK(device_x.download(actual.data(), x_bytes));
+    instinct::test::expect_close(actual, expected, "cuda softplus_affine alias", 1e-6,
+                                 1e-6);
+
+    CHECK(instinct::kernel::cuda::softplus_affine(nullptr, bias_ptr, scale_ptr, rows,
+                                                  cols, out_ptr) == CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::softplus_affine(x_ptr, nullptr, scale_ptr, rows, cols,
+                                                  out_ptr) == CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::softplus_affine(x_ptr, bias_ptr, nullptr, rows, cols,
+                                                  out_ptr) == CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::softplus_affine(x_ptr, bias_ptr, scale_ptr, 0, cols,
+                                                  out_ptr) == CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::softplus_affine(x_ptr, bias_ptr, scale_ptr, rows, 0,
+                                                  out_ptr) == CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::softplus_affine(x_ptr, bias_ptr, scale_ptr, rows,
+                                                  cols, nullptr) == CudaStatus::Error);
+}
+
 void check_elementwise() {
     check_unary("cuda sigmoid", instinct::kernel::sigmoid,
                 instinct::kernel::cuda::sigmoid);
@@ -154,6 +213,7 @@ void check_elementwise() {
     check_binary("cuda residual_add", instinct::kernel::residual_add,
                  instinct::kernel::cuda::residual_add, false);
     check_sigmoid_mul();
+    check_softplus_affine();
 }
 }  // namespace
 

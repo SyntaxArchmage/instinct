@@ -48,6 +48,16 @@ __global__ void sigmoid_mul_strided_kernel(const float* value, const float* gate
                      gate[static_cast<std::size_t>(row) * gate_stride + i]);
 }
 
+__global__ void softplus_affine_kernel(const float* x, const float* bias,
+                                       const float* scale, int cols, float* out,
+                                       int total) {
+    const int index = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total) return;
+    const int column = index % cols;
+    out[index] =
+        apply<UnaryOp::Softplus>(x[index] + bias[column]) * scale[column];
+}
+
 template <UnaryOp Op>
 Status launch_unary(const float* x, int size, float* out) {
     if (x == nullptr || out == nullptr || size <= 0) return Status::Error;
@@ -91,6 +101,19 @@ Status sigmoid_mul_strided(const float* value, const float* gate, int rows, int 
     sigmoid_mul_strided_kernel<<<block_count(static_cast<int>(total)),
                                  kMaxBlockThreads>>>(
         value, gate, size, gate_stride, out, static_cast<int>(total));
+    return finish_launch();
+}
+
+Status softplus_affine(const float* x, const float* bias, const float* scale, int rows,
+                       int cols, float* out) {
+    if (x == nullptr || bias == nullptr || scale == nullptr || out == nullptr ||
+        rows <= 0 || cols <= 0) {
+        return Status::Error;
+    }
+    const long long total = static_cast<long long>(rows) * cols;
+    if (total > 0x7fffffffLL) return Status::Error;
+    softplus_affine_kernel<<<block_count(static_cast<int>(total)), kMaxBlockThreads>>>(
+        x, bias, scale, cols, out, static_cast<int>(total));
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

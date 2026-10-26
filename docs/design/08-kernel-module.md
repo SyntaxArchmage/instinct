@@ -88,9 +88,10 @@ inference/src/kernel/
 ### 5. Operator 集（v1）
 
 `dequantize`、`embedding_lookup`、`linear`（f32 或 quantized weight view）、`rms_norm`、
-`sigmoid`、`silu`、`softplus`、`mul`、`residual_add`、`l2_normalize_heads`、`rope`
-（inv_freq / tables / apply）、`attention`（causal GQA）、`conv1d`（causal depthwise
-ring）、`gdn_step`（delta rule 的单个 v-head step）。
+`sigmoid`、`silu`、`softplus`、`softplus_affine`、`mul`、`residual_add`、
+`l2_normalize_heads`、`rope`（inv_freq / tables / apply）、`attention`（causal GQA）、
+`conv1d`（causal depthwise ring）、`gdn_step`（delta rule 的单个 v-head step）、
+`gdn_scan`（batched sequential scan）。
 
 ABI 只有 §2 的一个 `linear` 签名，`w_type = kTypeF32` 表示 f32 权重。x 是
 `[seq, in_dim]`、y 是 `[seq, out_dim]`；seq=1 就是 single-row。C++ host API 保留 f32
@@ -144,7 +145,7 @@ fused op 在测量证明需要后再加。
 | `instinct_kernel` | host API + dispatch + cpu reference | always |
 | `instinct_kernel_cuda` | CUDA sources；arch 由 `CMAKE_CUDA_ARCHITECTURES` 指定（bring-up 默认 90） | `INSTINCT_WITH_CUDA=ON` |
 | `instinct_runtime_cuda` | runtime-owned CUDA device material（bring-up） | `INSTINCT_WITH_CUDA=ON` |
-| `instinct_models_cuda` | Qwen device block composition（bring-up：SwiGLU MLP、full-attention） | `INSTINCT_WITH_CUDA=ON` |
+| `instinct_models_cuda` | Qwen device block composition（bring-up：SwiGLU MLP、full-attention、GDN） | `INSTINCT_WITH_CUDA=ON` |
 | `instinct_kernel_generated` | croqtile 产物 + launcher | 显式开启 |
 
 CUDA 路径要求 CMake >= 3.18（`FindCUDAToolkit` / `CMAKE_CUDA_ARCHITECTURES`）；
@@ -200,16 +201,21 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   grouped q/k）；state 是 device `[heads, key_dim, value_dim]` 并原地更新，q/k 是
   `[key_heads, key_dim]`，v/out 是 `[heads, value_dim]`，gate/beta 是 `[heads]`。
   one block per value head，每个 thread 负责整列 value；CPU reference 是 per-head。
-  bring-up 限制：27B 下 grid 只有 48 个 block、每 block 4 warps，state 更新是延迟受限；
-  column tiling/float4 留待后续。`test_cuda_gdn_step` 覆盖 partial block、grouped key
-  heads、value_dim cap 与 27B 形状（48 value / 16 key heads，128×128），同时对比 state
-  与 out（atol/rtol 1e-5）。
+  `gdn_scan` 用同一 kernel 扫完整 chunk（q/k/v/out 支持 stride），但 prefill 仍是
+  token-serial。bring-up 限制：27B 下 grid 只有 48 个 block、每 block 4 warps，state
+  更新是延迟受限；column tiling/float4 留待后续。`test_cuda_gdn_step` 覆盖 partial
+  block、grouped key heads、value_dim cap 与 27B 形状（48 value / 16 key heads，
+  128×128），同时对比 state 与 out（atol/rtol 1e-5）。
 - `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素；
   `out` 可以与任一输入 alias（同 index read-then-write）。`test_cuda_elementwise` 覆盖
   1000 元素（多 block + partial block）、softplus 的 x>20 分支、in-place 与 `out==a` /
   `out==b` alias、invalid arguments，与 CPU reference 对比（atol/rtol 1e-6）。这些 op
-  可组合出 GDN gate 与 SwiGLU 的逐元素部分；GDN alpha 的 broadcast bias-add/scale
-  尚未纳入 op set。
+  可组合出 GDN gate 与 SwiGLU 的逐元素部分。
+- `softplus_affine(x, bias, scale, rows, cols, out)`：
+  `out[r,c] = softplus(x[r,c] + bias[c]) * scale[c]`；out 可 alias x。用于 GDN 的
+  alpha epilogue（`alpha = softplus(alpha + dt_bias) * a`）。这是 bring-up fused
+  epilogue，可退回 broadcast add + softplus + mul。测试覆盖 broadcast、alias 与
+  invalid arguments（atol/rtol 1e-6）。
 - `sigmoid_mul_strided(value, gate, rows, size, gate_stride, out)`：
   `out[r,i] = value[r,i] * sigmoid(gate[r*gate_stride + i])`；value/out 连续，out 可
   alias value。用于 attention output gate：`gate = qg + head_dim`、
@@ -251,6 +257,14 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   seq=3 → append 2 → decode 1（out alias x）与真实 27B full-attention layer=3
   （seq=2）parity 均为 atol/rtol 1e-4；真实 test 是 manual/local（`INSTINCT_TEST_MODEL`
   未设置时 skip 77）。
+- `models/qwen3.8-27b/cuda/gdn`：device GDN block。`DeviceGdnWeights` 上传 5 个矩阵 +
+  attn_norm/conv1d/dt_bias/a/ssm_norm；`DeviceGdnState` 持有 conv ring window 与
+  recurrent state，首次分配时 zero-fill、之后保留；`DeviceGdnWorkspace` 预留
+  normed/qkv/convolved/gated/beta/alpha/o/projected。组合 rms_norm → QKV/Z/beta/alpha
+  projections → batched causal conv1d + SiLU → Q/K L2 norm → sigmoid/softplus_affine →
+  `gdn_scan`（一次 launch 扫完整 chunk）→ ssm_norm → silu+mul → ssm_out → residual_add。
+  synthetic prefill/append/decode（out alias x）与真实 27B GDN layer 0（seq=2 + append）
+  parity 均为 atol/rtol 1e-4；真实 test 是 manual/local（skip 77）。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -270,9 +284,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 1. 剩余的 device residency policy：`DeviceMatrix` 已是 `MatrixView` 的 device 侧 owning
    对应物；还需决定哪些 tensor 常驻、upload 时机与 lifetime（见 OPEN；binding policy
    位置见 [11](11-prefill-forward.md) OPEN）。
-2. device block 组合：SwiGLU MLP 与 full-attention block 已完成（synthetic 分块 +
-   真实 27B parity）；还需 GDN block（alpha broadcast bias-add/scale、recurrent/window
-   device state），之后做完整 device model assembly。attention decode 形状待优化。
+2. device block 组合：SwiGLU MLP、full-attention 与 GDN 均完成（synthetic 分块 +
+   真实 27B parity）；下一步做完整 device model assembly（embedding → layer loop →
+   final norm/lm_head，CPU fallback policy）。attention decode 形状待优化。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
    `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
 4. 接 model binding，并保持 CPU fallback。
@@ -296,7 +310,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   (query, head) 不复用 K/V：prefill 的 K/V 读取量随 q tile 放大，decode 的并行度受
   `q_len*heads` 限制。
 - device block composition 目前每个 op 都同步调用；stream policy 落地前，MLP block
-  约 7 次、full-attention block 约 12 次 default-stream sync（另有 rope table H2D）。
+  约 7 次、full-attention block 约 12 次、GDN block 约 17 次 default-stream sync
+  （另有 rope table H2D）。
 
 ## Rejected alternatives
 
@@ -316,13 +331,17 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - CUDA `linear` 的 Q4_0 迁移到 warp path（generic `warp_dot<Unit>` 与 `warp_value` 已
   就绪，切换 dispatch 并删除 block kernel/launcher）与 seq 方向 weight reuse。
 - CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace。
+- GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行（one block per
+  head / channel tile）；48 个 GDN layer 的 prefill 需要 chunked/WY delta rule 或
+  token tiling。`softplus_affine` 是 GDN alpha 的 bring-up fused epilogue，可退回
+  broadcast add + softplus + mul。
 - RoPE table 的 step-level cache/ownership：当前每个 full-attention block call 由 host
   生成并 upload cos/sin；16 层会重复，且上界应是 context_length 而非 seq。
-- strided shim（`rms_norm_strided` / `sigmoid_mul_strided`）与已决定的 contiguous
-  `ik_*` ABI 的映射：ABI 落地时加 view/stride，还是 block 侧 compact。
-- attention/gdn_step 的 C ABI 形状：CPU attention 需要 kv_len scratch、gdn_step 是
-  per-head + scratch；CUDA attention 用 online softmax、gdn_step batched heads 且无
-  scratch。
+- strided shim（`rms_norm_strided` / `sigmoid_mul_strided` / `gdn_scan`）与已决定的
+  contiguous `ik_*` ABI 的映射：ABI 落地时加 view/stride，还是 block 侧 compact。
+- attention/gdn_step/gdn_scan 的 C ABI 形状：CPU attention 需要 kv_len scratch、
+  gdn_step 是 per-head + scratch；CUDA attention 用 online softmax，GDN 用带 strides
+  的 batched scan 且无 scratch。
 - device model 的 forward assembly 归属：CPU `Model` 在 `instinct_models`，device block
   在 `instinct_models_cuda`（依赖 `instinct_models`）；要么做依赖倒置/backend 接口，
   要么在 models_cuda 单独 assembly，避免复制两套 forward。

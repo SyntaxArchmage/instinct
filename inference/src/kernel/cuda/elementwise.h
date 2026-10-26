@@ -15,4 +15,7 @@ Status residual_add(const float* a, const float* b, int size, float* out);
 // out may alias value.
 Status sigmoid_mul_strided(const float* value, const float* gate, int rows, int size,
                            int gate_stride, float* out);
+// out[r, c] = softplus(x[r, c] + bias[c]) * scale[c]; out may alias x.
+Status softplus_affine(const float* x, const float* bias, const float* scale, int rows,
+                       int cols, float* out);
 }  // namespace instinct::kernel::cuda

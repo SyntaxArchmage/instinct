@@ -42,6 +42,11 @@ bool DeviceBuffer::reserve(std::size_t bytes) {
     return true;
 }
 
+bool DeviceBuffer::zero() {
+    if (data_ == nullptr || bytes_ == 0) return false;
+    return cudaMemset(data_, 0, bytes_) == cudaSuccess;
+}
+
 bool DeviceBuffer::upload(const void* source, std::size_t bytes) {
     if (!range_ok(source, bytes)) return false;
     return cudaMemcpy(data_, source, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
