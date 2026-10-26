@@ -1,19 +1,23 @@
 // benchmark-tool: thin CLI over the instinct_benchmark library.
 //
-//   benchmark-tool compare <actual.f32> <expected.f32> [--atol V] [--rtol V] [--exact]
+//   benchmark-tool compare <actual.f32> <expected.f32>
+//       [--atol V] [--rtol V] [--exact] [--top1]
 //
 // Raw f32 dumps are compared element-wise with |a-b| <= atol + rtol*|b|.
-// --exact compares the raw bytes instead. Exit code 0 means the buffers match,
-// 1 means they do not, 2 means a usage or I/O error.
+// --exact compares the raw bytes instead. --top1 reports argmax/margin for both
+// buffers and makes an argmax mismatch fail the comparison. Exit code 0 means
+// the buffers match, 1 means they do not, 2 means a usage or I/O error.
 
 #include "benchmark/compare.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -22,7 +26,7 @@ namespace {
 void usage() {
     std::fprintf(stderr,
                  "usage: benchmark-tool compare <actual.f32> <expected.f32> "
-                 "[--atol V] [--rtol V] [--exact]\n");
+                 "[--atol V] [--rtol V] [--exact] [--top1]\n");
 }
 
 bool parse_tolerance(const char* text, double* value) {
@@ -71,6 +75,25 @@ void print_diff(const benchmark::Diff& diff) {
     }
 }
 
+struct Top1 {
+    std::size_t index = 0;
+    float value = 0.0f;
+    float margin = 0.0f;
+};
+
+Top1 top1(const std::vector<float>& values) {
+    Top1 result;
+    result.index = static_cast<std::size_t>(
+        std::max_element(values.begin(), values.end()) - values.begin());
+    result.value = values[result.index];
+    float second = -std::numeric_limits<float>::infinity();
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i != result.index && values[i] > second) second = values[i];
+    }
+    result.margin = result.value - second;
+    return result;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -84,10 +107,13 @@ int main(int argc, char** argv) {
     double atol = 0.0;
     double rtol = 0.0;
     bool exact = false;
+    bool check_top1 = false;
 
     for (int i = 4; i < argc; ++i) {
         if (std::strcmp(argv[i], "--exact") == 0) {
             exact = true;
+        } else if (std::strcmp(argv[i], "--top1") == 0) {
+            check_top1 = true;
         } else if (std::strcmp(argv[i], "--atol") == 0) {
             if (i + 1 >= argc || !parse_tolerance(argv[++i], &atol)) {
                 std::fprintf(stderr, "error: --atol requires a finite non-negative value\n");
@@ -140,6 +166,13 @@ int main(int argc, char** argv) {
 
     const benchmark::Diff diff =
         benchmark::compare_floats(actual.data(), expected.data(), actual.size(), atol, rtol);
+    const Top1 actual_top = top1(actual);
+    const Top1 expected_top = top1(expected);
+    const bool top1_match = actual_top.index == expected_top.index;
+    std::printf("top1: actual=%zu (%.9g, margin %.9g) expected=%zu (%.9g, margin %.9g) %s\n",
+                actual_top.index, actual_top.value, actual_top.margin, expected_top.index,
+                expected_top.value, expected_top.margin,
+                top1_match ? "match" : "MISMATCH");
     print_diff(diff);
-    return diff.mismatches == 0 ? 0 : 1;
+    return (diff.mismatches == 0 && (!check_top1 || top1_match)) ? 0 : 1;
 }

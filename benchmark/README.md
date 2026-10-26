@@ -6,8 +6,9 @@
 | 目录 | 内容 |
 |---|---|
 | `include/benchmark/` + `src/` | `instinct_benchmark`：`compare.h`（bitwise/tolerance）、`reference.h`（ggml reference ops） |
-| `tool/` | `benchmark-tool` CLI |
+| `tool/` | `benchmark-tool` CLI + `llama-logits`（reference dump backend） |
 | `tests/` | reference 自身的标量校验（`benchmark.reference`） |
+| `compare_logits.sh` | 端到端 last-token logits parity workflow |
 | `baseline/` | 竞品脚本：`llama_cpp.sh`（已实现）；exllamav3 / vLLM 后续追加 |
 | `results/` | 输出，gitignored |
 
@@ -19,7 +20,7 @@
 ```bash
 benchmark/setup_llama_cpp.sh            # 按 llama_cpp.ref 拉取并构建，CUDA=1
 benchmark/setup_llama_cpp.sh <git-ref>  # 临时覆盖 ref
-BUILD=0 benchmark/setup_llama_cpp.sh    # 只拉源码，供 CI 主工程随构建编译 ggml
+BUILD=0 benchmark/setup_llama_cpp.sh    # 只拉源码；默认 build 编译 ggml，E2E 时再编译 llama
 ```
 
 commit 记录在 setup 输出与每次结果的 `.meta.json` 中。
@@ -48,7 +49,8 @@ benchmark/baseline/llama_cpp.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-
 
 ## 数值对比（与 llama.cpp）
 
-benchmark 本身是一个 tool：`instinct_benchmark` 库 + `benchmark-tool` CLI，设计见
+benchmark 的 public tool 是 `benchmark-tool`（`instinct_benchmark` 库 + CLI），
+`llama-logits` 是端到端 comparison 的 reference dump backend。设计见
 [`docs/design/09-benchmark-tool.md`](../docs/design/09-benchmark-tool.md)。
 `inference/tests` 只有 kernel 的算子级测试通过 `instinct_benchmark_test` 引用
 `benchmark/compare.h` 与 `benchmark/reference.h`；model/block 测试使用独立 golden 值。
@@ -59,9 +61,28 @@ reference 自身的正确性由 `benchmark/tests` 校验。生产 target 不依�
 | dequant | **bitwise**（memcmp） | 与 `ggml` 的 `dequantize_row_*` 逐字节一致 |
 | 单算子 | ULP / 相对误差 | 与 llama.cpp CPU reference 对齐 |
 | block 输出 | 绝对/相对容差 | fp32 下 max abs diff |
-| 最终 logits | 容差 + top-1 一致 | argmax 相同 |
+| 最终 logits | 容差 + top-1 一致 | `compare_logits.sh`；argmax 相同 |
 
 **不承诺跨实现 bitwise**：summation order、FMA、SIMD 与 exp/cos 实现不同，独立实现的浮点结果
 天然不同。整模型 bitwise 只在共享同一份 kernel 代码时成立，这与 kernel module「导入多元实现」
 的目标冲突。
+
+## 端到端 logits parity
+
+默认 benchmark build 只编译 ggml；op parity 不需要 llama。端到端 logits parity 需要
+`INSTINCT_WITH_BENCHMARK_E2E=ON`（会编译 llama CPU）：
+
+```bash
+cmake -B build-bench -S . -G Ninja \
+  -DINSTINCT_WITH_BENCHMARK=ON -DINSTINCT_WITH_BENCHMARK_E2E=ON
+cmake --build build-bench
+benchmark/compare_logits.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf 1,2,3,4
+```
+
+脚本用同一个 build tree 的 engine（`inference/instinct-cli --logits-out`）和 llama.cpp
+（CPU、硬件默认线程数、F32 KV、flash attention 关闭）并行 dump 最后一个 token 的
+logits，然后由 `benchmark-tool compare --top1` 裁决 tolerance 与 argmax。`KEEP=1`
+会把 dump 留在 `benchmark/results/logits/`。基线（top-1、margin、max_abs、默认容差）
+维护在 [`docs/design/09-benchmark-tool.md`](../docs/design/09-benchmark-tool.md) §6，
+不在此重复。
 

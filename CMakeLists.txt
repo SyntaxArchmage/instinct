@@ -11,6 +11,12 @@ add_library(instinct_warnings INTERFACE)
 target_compile_options(instinct_warnings INTERFACE -Wall -Wextra)
 
 option(INSTINCT_WITH_BENCHMARK "Build the ggml-backed benchmark reference and tool" OFF)
+option(INSTINCT_WITH_BENCHMARK_E2E
+       "Also build the llama.cpp logits reference (requires model weights)" OFF)
+
+if(INSTINCT_WITH_BENCHMARK_E2E AND NOT INSTINCT_WITH_BENCHMARK)
+  message(FATAL_ERROR "INSTINCT_WITH_BENCHMARK_E2E requires INSTINCT_WITH_BENCHMARK=ON")
+endif()
 
 if(INSTINCT_WITH_BENCHMARK)
   add_subdirectory(benchmark)

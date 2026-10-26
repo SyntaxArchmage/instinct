@@ -9,19 +9,21 @@
 约束：
 
 - 正确性对比发生在 benchmark，不在 `inference/`。
-- `benchmark/` 封装成一个 tool（库 + 一个可执行文件）。
+- `benchmark/` 的 public tool 是 `benchmark-tool`（库 + CLI）；`llama-logits` 是
+  opt-in 的 reference dump backend。
 - `inference/tests` 做**算子级**精度对比时，直接引用 benchmark 的接口。
 - 生产 target（`kernel` / `models` / `apps`）**不依赖** benchmark。
 
 ## Decision
 
-### 1. 形态：库 + 一个 tool
+### 1. 形态：库 + tool（benchmark-tool + llama-logits）
 
 ```
 benchmark/
   CMakeLists.txt
   llama_cpp.ref                  # 固定的 llama.cpp commit
   setup_llama_cpp.sh             # 克隆 / 构建；BUILD=0 只拉源码
+  compare_logits.sh              # 端到端 logits parity workflow
   include/benchmark/
     compare.h        # bitwise / tolerance 比较，返回 Diff
     reference.h      # ggml-backed reference ops
@@ -30,18 +32,21 @@ benchmark/
     reference_ggml.cpp
   tool/
     main.cpp         # benchmark-tool
+    llama_logits.cpp # llama-logits（reference dump backend）
   tests/
     test_reference.cpp   # reference 自身的标量校验
   baseline/          # llama_cpp.sh（性能 baseline）
   results/           # gitignored
 ```
 
-- `instinct_benchmark`：静态库，链接 ggml 的 CPU 构建。只 add_subdirectory
-  `third_party/llama.cpp/ggml`，不编译 llama 的 model/runtime；llama.cpp 的 CMake 配置
-  全在本 module 内，根 `CMakeLists.txt` 只负责打开 `INSTINCT_WITH_BENCHMARK`。
+- `instinct_benchmark`：静态库，链接 ggml 的 CPU 构建；reference op 只用 ggml。
+- 默认 build 只 add_subdirectory `third_party/llama.cpp/ggml`；`INSTINCT_WITH_BENCHMARK_E2E=ON`
+  时才 add_subdirectory 根目录并链接 `llama`，供 `llama-logits` 使用。
 - `instinct_benchmark_test`：INTERFACE target，携带 include path 与
   `INSTINCT_HAVE_BENCHMARK`；测试只 link 它，不各自复制编译定义。
-- `benchmark-tool`：CLI，当前只有 `compare` 子命令；是否需要 `baseline` 见 OPEN。
+- `benchmark-tool`：public tool，当前只有 `compare` 子命令；是否需要 `baseline` 见 OPEN。
+- `llama-logits`：reference dump backend，不是第二个 public tool；`compare_logits.sh`
+  用它和 engine 的 `--logits-out` 产出 raw f32，再交给 `benchmark-tool compare`。
 - `baseline/*.sh` 保留：性能基线仍是脚本，调用 `benchmark-tool` 或 `llama-bench`。
 
 ### 2. 接口（覆盖 Qwen3.8-27B 全部算子）
@@ -87,6 +92,7 @@ bool gdn(const float* q, const float* k, const float* v, const float* gate,
 | conv1d | `ggml_ssm_conv` | 相对误差 |
 | gated delta net | `ggml_gated_delta_net` | 相对误差 |
 | gated RMSNorm（norm × silu） | `ggml_rms_norm` + `ggml_silu` + `ggml_mul` | 相对误差 |
+| 整模型 last-token logits | llama.cpp `llama_decode` | 容差 + top-1（`compare_logits.sh`） |
 
 attention 不用 `ggml_flash_attn_ext`：reference 要固定 scale、causal mask 与 GQA repeat 的
 确切语义，显式组合 `mul_mat` → `scale` → `diag_mask_inf` → `soft_max` → `mul_mat` 才与
@@ -121,29 +127,67 @@ CHECK(diff.exact);
 ### 5. 构建
 
 - `INSTINCT_WITH_BENCHMARK`（默认 OFF）。开启时要求 `third_party/llama.cpp` 存在。
-- llama.cpp 的 `add_subdirectory(ggml)` 与 `GGML_CUDA` 选项都在 `benchmark/CMakeLists.txt`；
-  根 CMake 不感知 ggml，也不编译 llama 的 model/runtime。
-- `benchmark/tool` 与 `benchmark/tests` 依赖 `instinct_benchmark`；`instinct_benchmark`
-  依赖 `ggml`（CPU）。
+- 默认 benchmark build 只加 `ggml`（CPU），reference 库与 operator parity tests 只需它。
+- `INSTINCT_WITH_BENCHMARK_E2E`（默认 OFF，需同时开 benchmark）额外 add_subdirectory
+  llama.cpp 根目录并构建 `llama-logits`；它不是 standalone build，tools/tests/examples/
+  server 默认 OFF，只强制 `GGML_CUDA=OFF`。
 - llama.cpp ref 固定在 `benchmark/llama_cpp.ref`，`setup_llama_cpp.sh` 默认读取它；
   `BUILD=0` 只 fetch 源码，供 CI 的 CPU job 使用。
 - GPU 性能基线仍由 `baseline/llama_cpp.sh` 驱动已构建的 `llama-bench`。
 - CI：CPU job 先 `CUDA=0 BUILD=0 benchmark/setup_llama_cpp.sh`，再以
-  `-DINSTINCT_WITH_BENCHMARK=ON` 构建（ggml 随主工程编译）并跑测试；
+  `-DINSTINCT_WITH_BENCHMARK=ON` 构建（只 ggml）并跑测试；E2E 需要模型权重，手动/本地开。
   GPU job 负责 CUDA baseline。
 
-### 6. 数值政策
+### 6. 端到端 last-token logits parity
+
+构建（单 build tree 同时含 engine 与 reference）：
+
+```bash
+cmake -B build-bench -S . -G Ninja \
+  -DINSTINCT_WITH_BENCHMARK=ON -DINSTINCT_WITH_BENCHMARK_E2E=ON
+cmake --build build-bench
+benchmark/compare_logits.sh <model.gguf> <token,ids> [atol] [rtol]
+```
+
+`compare_logits.sh` 默认 `BENCH_BUILD_DIR=build-bench`，engine 也用同一个 build tree
+的 `inference/instinct-cli`；`INFERENCE_BUILD_DIR` 可覆盖。流程：
+
+1. engine：`instinct-cli --model ... --tokens ... --logits-out ours.f32`。
+2. reference：`llama-logits --model ... --tokens ... --out llama.f32`。
+   llama.cpp 用 CPU（`n_gpu_layers=0`）、硬件默认线程数（row-split，线程数不改变
+   logits）、F32 KV、flash attention 关闭，与 CPU f32 reference 的语义对齐。
+3. engine 与 llama 两条 leg 并行；`benchmark-tool compare ... --top1` 打印 top-1
+   （含 margin）并裁决：tolerance 超限或 `--top1` 下 argmax 不一致都返回非零。
+   脚本输出 model/tokens/llama commit/容差；`KEEP=1` 把两份 dump 留在
+   `benchmark/results/logits/`，便于调容差时只重跑 compare。
+
+基线（smoke-level：单 prompt、单 quant、单次测量；Qwen3.8-27B Q4_0，tokens `1,2,3,4`）：
+
+```text
+top1: actual=5 (margin ...) expected=5 (margin ...) match
+max_abs=0.226829  max_rel=740.96（接近 0 的 expected，用 atol 兜底）
+默认 atol=0.25 / rtol=1e-3：0 mismatches
+```
+
+这组数字只说明该 prompt 上的 parity smoke 通过；prompt 长度、多 quant、top-1 margin
+分布与容差收紧见 OPEN。差异来自 llama.cpp 的 quantized activation path 与 Q4_0 vec_dot，
+而 engine 是 dequantized f32 + 朴素 dot；summation order/FMA 不同，不承诺 bitwise。
+
+`benchmark-tool` 是 public tool；`llama-logits` 是 opt-in 内部 backend。
+`compare_logits.sh` 只以 external process 调用 engine binary，不 link/include `inference/`。
+
+### 7. 数值政策
 
 | 层 | 方式 |
 |---|---|
 | dequant | bitwise |
 | 单算子 | `compare_floats`，容差写在测试里 |
-| block / logits | benchmark-tool 端到端比较，容差 + top-1 |
+| 整模型 logits | `compare_logits.sh`：atol/rtol + top-1 一致；基线见 §6 |
 
 **不承诺跨实现 bitwise**：summation order、FMA、SIMD、exp/cos 都不同；bitwise 只在共享同一份
 kernel 代码时成立。
 
-### 7. 边界
+### 8. 边界
 
 - benchmark 可以依赖 llama.cpp/ggml；`inference/` 不可以。
 - benchmark 不进入生产 binary；生产 target 不 link benchmark。
@@ -151,7 +195,8 @@ kernel 代码时成立。
 
 ## Tradeoffs
 
-- 开启 benchmark 会显著增加构建时间（ggml + llama）。
+- 默认 benchmark build 只加 ggml；`INSTINCT_WITH_BENCHMARK_E2E=ON` 额外编译 llama，
+  带来显著的构建时间与磁盘占用。
 - benchmark 的 reference 是 CPU；GPU kernel 的 parity 仍要在 GPU job 里跑。
 - 测试依赖外部 checkout，需要 setup 脚本先跑；CI 与本地都要接受这个前置。
 
@@ -168,3 +213,4 @@ kernel 代码时成立。
 ## OPEN
 
 - `benchmark-tool` 的子命令是否需要 `baseline`，还是性能基线完全留给 shell 脚本？
+- logits parity 的 prompt 长度 / 多 quant 覆盖与容差收紧。

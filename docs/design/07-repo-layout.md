@@ -102,7 +102,8 @@ instinct/
 
 唯一的反向测试边：`INSTINCT_WITH_BENCHMARK=ON` 时 `inference/tests` 的 kernel 测试单向
 link `instinct_benchmark_test`。生产 target（kernel/models/apps）永不 link benchmark；
-benchmark 永不 include `inference/`。
+benchmark 永不 include `inference/`。`benchmark/compare_logits.sh` 只以 external process
+调用 engine binary，不构成 link/include 依赖边。
 
 ### 十条不变量
 

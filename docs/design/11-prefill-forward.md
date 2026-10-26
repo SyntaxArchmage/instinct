@@ -139,6 +139,10 @@ decode 仍然每次 materialize 64 个 block；这是 correctness path，不是�
 复用的 `BlockWeights` 保留 GDN/full-attention 两套 buffer（峰值约 +0.4 GB），换来后续层
 不再 realloc / 重新 fault。
 
+End-to-end last-token parity 由
+[`benchmark/compare_logits.sh`](../../benchmark/compare_logits.sh) 驱动；基线数字、top-1
+margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
+
 ## Tradeoffs
 
 - Full-attention KV cache 随 context 线性增长：128 KiB/token，262144 context nominal
@@ -173,4 +177,3 @@ decode 仍然每次 materialize 64 个 block；这是 correctness path，不是�
 - batched decode 与 continuous batching。
 - binding/residency 策略是否从 `Model::forward` 上移到 runtime driver。
 - tied embedding 的支持方式。
-- 真实 logits 与 llama.cpp 的 end-to-end parity（top-1 / 分布）何时接入 benchmark-tool。

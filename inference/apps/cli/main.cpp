@@ -14,6 +14,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <variant>
@@ -29,7 +30,8 @@ void usage() {
         "  --top-k K            default 0 (disabled)\n"
         "  --top-p P            default 1 (disabled)\n"
         "  --seed S             default 0\n"
-        "  --eos ID             default: model EOS; -1 disables\n");
+        "  --eos ID             default: model EOS; -1 disables\n"
+        "  --logits-out FILE    dump last-token logits and exit (parity mode)\n");
 }
 
 bool parse_int_prefix(const char* text, char** end, long min, long max, long* value) {
@@ -74,6 +76,7 @@ bool parse_unsigned(const char* text, std::uint64_t* value) {
     return true;
 }
 
+// Keep this grammar in sync with benchmark/tool/llama_logits.cpp.
 bool parse_tokens(const char* text, std::vector<std::int32_t>* tokens) {
     if (text == nullptr) return false;
     constexpr long kMaxToken = std::numeric_limits<std::int32_t>::max();
@@ -103,6 +106,7 @@ int main(int argc, char** argv) {
     std::uint64_t seed = 0;
     long eos_token = -1;
     bool eos_set = false;
+    const char* logits_out = nullptr;
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
@@ -133,6 +137,9 @@ int main(int argc, char** argv) {
             constexpr long kMaxToken = std::numeric_limits<std::int32_t>::max();
             if (!parse_long(value(), -1, kMaxToken, &eos_token)) return invalid();
             eos_set = true;
+        } else if (std::strcmp(option, "--logits-out") == 0) {
+            logits_out = value();
+            if (logits_out == nullptr) return invalid();
         } else if (std::strcmp(option, "--help") == 0 || std::strcmp(option, "-h") == 0) {
             usage();
             return 0;
@@ -162,6 +169,25 @@ int main(int argc, char** argv) {
         if (!model) {
             std::fprintf(stderr, "model: %s\n", error.c_str());
             return 1;
+        }
+
+        if (logits_out != nullptr) {
+            std::vector<float> logits(model->config().vocab_size);
+            if (!model->forward(tokens.data(), static_cast<int>(tokens.size()), logits.data(),
+                                &error)) {
+                std::fprintf(stderr, "forward: %s\n", error.c_str());
+                return 1;
+            }
+            std::ofstream output(logits_out, std::ios::binary | std::ios::trunc);
+            output.write(reinterpret_cast<const char*>(logits.data()),
+                         static_cast<std::streamsize>(logits.size()) * sizeof(float));
+            output.close();
+            if (!output) {
+                std::fprintf(stderr, "error: cannot write %s\n", logits_out);
+                return 1;
+            }
+            std::printf("logits: %zu floats -> %s\n", logits.size(), logits_out);
+            return 0;
         }
 
         if (!eos_set) {

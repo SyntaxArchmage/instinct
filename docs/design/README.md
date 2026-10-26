@@ -32,7 +32,7 @@
 - paged KV / block manager、eviction、batched decode（见 11）？
 - binding/residency 策略是否上移到 runtime driver（见 11）？
 - tied embedding 的支持方式（见 11）？
-- 真实 logits 与 llama.cpp 的 end-to-end parity 何时接入 benchmark-tool（见 11）？
+- logits parity 的 prompt 长度 / 多 quant 覆盖与容差收紧（见 09）？
 - repetition / min-p / logit bias 是否加入 sampler（见 12）？
 - sampler 的 RNG state 迁移、跨平台 determinism、top-p 排序优化与 batched sampling（见 12）？
 - tokenizer 依赖（HF `tokenizers` C ABI + `tokenizer.json`）何时批准（见 05）？
