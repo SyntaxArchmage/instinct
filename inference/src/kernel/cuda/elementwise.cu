@@ -36,6 +36,18 @@ __global__ void residual_add_kernel(const float* a, const float* b, int size,
     if (index < size) out[index] = a[index] + b[index];
 }
 
+__global__ void sigmoid_mul_strided_kernel(const float* value, const float* gate,
+                                           int size, int gate_stride, float* out,
+                                           int total) {
+    const int index = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total) return;
+    const int row = index / size;
+    const int i = index - row * size;
+    out[index] = value[index] *
+                 apply<UnaryOp::Sigmoid>(
+                     gate[static_cast<std::size_t>(row) * gate_stride + i]);
+}
+
 template <UnaryOp Op>
 Status launch_unary(const float* x, int size, float* out) {
     if (x == nullptr || out == nullptr || size <= 0) return Status::Error;
@@ -65,6 +77,20 @@ Status mul(const float* a, const float* b, int size, float* out) {
 Status residual_add(const float* a, const float* b, int size, float* out) {
     if (a == nullptr || b == nullptr || out == nullptr || size <= 0) return Status::Error;
     residual_add_kernel<<<block_count(size), kMaxBlockThreads>>>(a, b, size, out);
+    return finish_launch();
+}
+
+Status sigmoid_mul_strided(const float* value, const float* gate, int rows, int size,
+                           int gate_stride, float* out) {
+    if (value == nullptr || gate == nullptr || out == nullptr || rows <= 0 ||
+        size <= 0 || gate_stride < size) {
+        return Status::Error;
+    }
+    const long long total = static_cast<long long>(rows) * size;
+    if (total > 0x7fffffffLL) return Status::Error;
+    sigmoid_mul_strided_kernel<<<block_count(static_cast<int>(total)),
+                                 kMaxBlockThreads>>>(
+        value, gate, size, gate_stride, out, static_cast<int>(total));
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

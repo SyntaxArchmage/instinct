@@ -158,11 +158,16 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 
 - `src/kernel/cuda/rms_norm.h` 是 internal bring-up shim，不进入 public include；
   等 §2 的 ABI/Backend 落地后改接 `ik_rms_norm`。pointer 都是 device pointer，
-  x/out 为 `[rows, size]` row-major，同步返回。
-- `src/kernel/cuda/rms_norm.cu`：一个 block 一行，256 threads，warp-level reduction
-  （`reduction.cuh`）。
+  x/out 分别以 in_stride/out_stride 为 row stride；out 可 alias x（要求
+  out_stride <= in_stride）；同步返回。
+- `src/kernel/cuda/rms_norm.cu`：一个 block 一行，`warp_threads(size)` threads，
+  warp-level reduction（`reduction.cuh`）；`size <= blockDim` 时元素留在 register。
+  `rms_norm` 是 contiguous wrapper（stride=size）。full-attention 中只有 Q 需要
+  strided：`in_stride=2*head_dim`、`out_stride=head_dim`（joint `[q | gate]` 布局）；
+  K 在 dense KV cache 上 contiguous，直接用 `rms_norm`。
 - 构建与 CI 见 §9；`test_cuda_rms_norm` 与 CPU `kernel::rms_norm` 对比
-  （atol/rtol 1e-4），并测试 invalid arguments；无 device 时跳过。
+  （atol/rtol 1e-4），覆盖 strided input / compact output 与 invalid arguments；无
+  device 时跳过。
 - `linear(weight, w_type, x, seq, out_dim, in_dim, y)`：weight 是 device-resident
   `[out_dim, in_dim]`（quantized 或 F32），x/y 是 device pointer；当前 `w_type` 实现
   F32、Q4_0、Q4_1、Q5_K 与 Q6_K，其他类型返回 `Status::Unsupported`。
@@ -202,8 +207,14 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `out` 可以与任一输入 alias（同 index read-then-write）。`test_cuda_elementwise` 覆盖
   1000 元素（多 block + partial block）、softplus 的 x>20 分支、in-place 与 `out==a` /
   `out==b` alias、invalid arguments，与 CPU reference 对比（atol/rtol 1e-6）。这些 op
-  可组合出 GDN gate、SwiGLU 与 attention output gate 的逐元素部分；GDN alpha 的
-  broadcast bias-add/scale 尚未纳入 op set。
+  可组合出 GDN gate 与 SwiGLU 的逐元素部分；GDN alpha 的 broadcast bias-add/scale
+  尚未纳入 op set。
+- `sigmoid_mul_strided(value, gate, rows, size, gate_stride, out)`：
+  `out[r,i] = value[r,i] * sigmoid(gate[r*gate_stride + i])`；value/out 连续，out 可
+  alias value。用于 attention output gate：`gate = qg + head_dim`、
+  `gate_stride = 2*head_dim`（per-head `[q | gate]`）。这是尚未被 block 使用的
+  bring-up fused op；若后续测量不划算，可退回 strided unary + `mul`。测试覆盖 padded
+  gate stride、alias 与 invalid arguments（atol/rtol 1e-6）。
 - `l2_normalize_heads(values, rows, groups, dim, stride, eps)`：in-place，每 row 的
   `groups` 个 head 各自 L2 norm；head h 起始于 `values[r*stride + h*dim]`。one block
   per (row, head)；`dim <= blockDim` 时把值留在 register，否则走 strided 两趟。
@@ -248,11 +259,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 1. 剩余的 device residency policy：`DeviceMatrix` 已是 `MatrixView` 的 device 侧 owning
    对应物；还需决定哪些 tensor 常驻、upload 时机与 lifetime（见 OPEN；binding policy
    位置见 [11](11-prefill-forward.md) OPEN）。
-2. device block 组合：SwiGLU MLP block 已完成；还需 full-attention 与 GDN block。
-   full-attention 的 per-head Q/K norm 与 output gate 都需要 head-aware/strided 视图
-   （参考 `l2_normalize_heads` 的 rows/groups/dim/stride），不能把 stride 算术放进
-   models；GDN alpha 的 broadcast bias-add/scale 尚未纳入 op set。attention decode
-   形状待优化。
+2. device block 组合：SwiGLU MLP block 已完成；full-attention 所需的 head-aware
+   `rms_norm_strided` 与 `sigmoid_mul_strided` 已就绪，下一步拼 full-attention block，
+   需要 device KV cache/state。stride/offset 仍由 models 调用点计算，kernel 只消费
+   stride；GDN alpha 的 broadcast bias-add/scale 仍缺。attention decode 形状待优化。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
    `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
 4. 接 model binding，并保持 CPU fallback。
@@ -295,8 +305,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   机制归本 topic，binding policy 的位置见 [11](11-prefill-forward.md) OPEN。
 - CUDA `linear` 的 Q4_0 迁移到 warp path（generic `warp_dot<Unit>` 与 `warp_value` 已
   就绪，切换 dispatch 并删除 block kernel/launcher）与 seq 方向 weight reuse。
-- CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace，以及
-  capacity-padded device KV cache 的 layout/stride。
+- CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace；dense
+  `[capacity, kv_dim]` KV cache 可行（capacity 只影响分配，row stride 不变）。
+- strided shim（`rms_norm_strided` / `sigmoid_mul_strided`）与已决定的 contiguous
+  `ik_*` ABI 的映射：ABI 落地时加 view/stride，还是 block 侧 compact。
 - attention/gdn_step 的 C ABI 形状：CPU attention 需要 kv_len scratch、gdn_step 是
   per-head + scratch；CUDA attention 用 online softmax、gdn_step batched heads 且无
   scratch。

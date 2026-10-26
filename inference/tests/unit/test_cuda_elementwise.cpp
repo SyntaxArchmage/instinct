@@ -83,6 +83,67 @@ void check_binary(const char* name, BinaryFn reference, CudaBinaryFn cuda_op,
     CHECK(cuda_op(a_ptr, b_ptr, 0, out) == CudaStatus::Error);
 }
 
+void check_sigmoid_mul() {
+    constexpr int rows = 5;
+    constexpr int size = 1000;
+    constexpr int gate_stride = 1013;
+    const std::vector<float> value =
+        instinct::test::pattern(rows * size, 3, 5, 17);
+    const std::vector<float> gate =
+        instinct::test::pattern(rows * gate_stride, 7, 2, 19);
+    std::vector<float> expected(value.size());
+    for (int row = 0; row < rows; ++row) {
+        for (int i = 0; i < size; ++i) {
+            const int index = row * size + i;
+            expected[index] =
+                value[index] * instinct::kernel::sigmoid(gate[row * gate_stride + i]);
+        }
+    }
+
+    instinct::test::DeviceBuffer device_value;
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_out;
+    const std::size_t value_bytes = value.size() * sizeof(float);
+    const std::size_t gate_bytes = gate.size() * sizeof(float);
+    CHECK(device_value.allocate(value_bytes));
+    CHECK(device_gate.allocate(gate_bytes));
+    CHECK(device_out.allocate(value_bytes));
+    CHECK(device_value.upload(value.data(), value_bytes));
+    CHECK(device_gate.upload(gate.data(), gate_bytes));
+    const float* value_ptr = static_cast<const float*>(device_value.data());
+    const float* gate_ptr = static_cast<const float*>(device_gate.data());
+    float* out_ptr = static_cast<float*>(device_out.data());
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided(
+              value_ptr, gate_ptr, rows, size, gate_stride, out_ptr) == CudaStatus::Ok);
+    std::vector<float> actual(value.size());
+    CHECK(device_out.download(actual.data(), value_bytes));
+    instinct::test::expect_close(actual, expected, "cuda sigmoid_mul_strided", 1e-6,
+                                 1e-6);
+
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided(
+              value_ptr, gate_ptr, rows, size, gate_stride,
+              static_cast<float*>(device_value.data())) == CudaStatus::Ok);
+    CHECK(device_value.download(actual.data(), value_bytes));
+    instinct::test::expect_close(actual, expected, "cuda sigmoid_mul_strided alias",
+                                 1e-6, 1e-6);
+
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided(nullptr, gate_ptr, rows, size,
+                                                      gate_stride, out_ptr) ==
+          CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided(value_ptr, nullptr, rows, size,
+                                                      gate_stride, out_ptr) ==
+          CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided(value_ptr, gate_ptr, rows, size,
+                                                      gate_stride, nullptr) ==
+          CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided(value_ptr, gate_ptr, 0, size,
+                                                      gate_stride, out_ptr) ==
+          CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided(value_ptr, gate_ptr, rows, size,
+                                                      size - 1, out_ptr) ==
+          CudaStatus::Error);
+}
+
 void check_elementwise() {
     check_unary("cuda sigmoid", instinct::kernel::sigmoid,
                 instinct::kernel::cuda::sigmoid);
@@ -92,6 +153,7 @@ void check_elementwise() {
     check_binary("cuda mul", instinct::kernel::mul, instinct::kernel::cuda::mul, true);
     check_binary("cuda residual_add", instinct::kernel::residual_add,
                  instinct::kernel::cuda::residual_add, false);
+    check_sigmoid_mul();
 }
 }  // namespace
 
