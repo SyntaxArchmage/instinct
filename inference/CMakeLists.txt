@@ -48,7 +48,7 @@ if(INSTINCT_WITH_CUDA)
                                           models/qwen3.8-27b/cuda/attention.cu
                                           models/qwen3.8-27b/cuda/gdn.cu
                                           models/qwen3.8-27b/cuda/model.cu)
-  target_include_directories(instinct_models_cuda PRIVATE models src include)
+  target_include_directories(instinct_models_cuda PUBLIC src PRIVATE models include)
   target_link_libraries(instinct_models_cuda PUBLIC instinct_models instinct_kernel_cuda
                         instinct_runtime_cuda PRIVATE CUDA::cudart instinct_warnings)
 endif()
@@ -67,6 +67,13 @@ target_link_libraries(instinct-cli PRIVATE instinct_frontend instinct_models ins
 add_executable(instinct-server apps/server/main.cpp)
 target_link_libraries(instinct-server PRIVATE instinct_frontend instinct_models
                       instinct_loader instinct_warnings)
+
+if(INSTINCT_WITH_CUDA)
+  foreach(target instinct-cli instinct-server)
+    target_compile_definitions(${target} PRIVATE INSTINCT_HAVE_CUDA=1)
+    target_link_libraries(${target} PRIVATE instinct_models_cuda)
+  endforeach()
+endif()
 
 if(BUILD_TESTING)
   add_executable(test_gguf tests/unit/test_gguf.cpp)
@@ -123,11 +130,11 @@ if(BUILD_TESTING)
                  cuda_gdn_block cuda_real_gdn cuda_real_model)
       set(target test_${name})
       add_executable(${target} tests/unit/${target}.cpp)
-      target_include_directories(${target} PRIVATE src)
       target_link_libraries(${target} PRIVATE instinct_models_cuda instinct_warnings)
       add_test(NAME models.${name} COMMAND ${target})
       set_tests_properties(models.${name} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
+    target_link_libraries(test_cuda_real_model PRIVATE instinct_frontend)
   endif()
 
   add_executable(test_qwen38_config tests/unit/test_qwen38_config.cpp)

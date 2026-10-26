@@ -1,6 +1,7 @@
 #include "qwen3.8-27b/cuda/model.h"
 
 #include "cuda_fixture.h"
+#include "frontend/generate.h"
 #include "qwen3.8-27b/model.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
@@ -67,6 +68,8 @@ void check_real_model() {
                 prefill_diff.first, prefill_diff.second);
     instinct::test::expect_close(device_logits, cpu_logits, "cuda real model prefill",
                                  1e-3, 1e-3);
+    const std::int32_t expected_token = static_cast<std::int32_t>(
+        std::max_element(cpu_logits.begin(), cpu_logits.end()) - cpu_logits.begin());
 
     const std::int32_t next = 1004;
     if (!cpu_model->decode(next, &cpu_state, cpu_logits.data(), &error)) {
@@ -82,6 +85,14 @@ void check_real_model() {
                                  1e-3, 1e-3);
     CHECK(device_state.length == seq + 1);
     CHECK(cpu_state.length == seq + 1);
+
+    // Session<DeviceModel> integration: greedy sampling must match the CPU argmax.
+    const instinct::frontend::GenerateRequest request{
+        tokens.data(), seq, 1, -1, {0.0f, 0, 1.0f, 0}};
+    const auto generated = instinct::frontend::generate(*device_model, request, &error);
+    if (!generated) throw std::runtime_error("device generate: " + error);
+    CHECK(generated->tokens.size() == 1);
+    CHECK(generated->tokens[0] == expected_token);
 }
 }  // namespace
 

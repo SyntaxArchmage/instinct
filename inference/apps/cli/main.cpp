@@ -6,6 +6,9 @@
 #include "loader/file.h"
 #include "loader/gguf.h"
 #include "qwen3.8-27b/model.h"
+#ifdef INSTINCT_HAVE_CUDA
+#include "qwen3.8-27b/cuda/model.h"
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -20,10 +23,22 @@
 #include <vector>
 
 namespace {
+struct RunOptions {
+    long max_new_tokens = 1;
+    double temperature = 0.0;
+    long top_k = 0;
+    double top_p = 1.0;
+    std::uint64_t seed = 0;
+    long eos_token = -1;
+    bool stream = false;
+    const char* logits_out = nullptr;
+};
+
 void usage() {
     std::fprintf(
         stderr,
         "usage: instinct-cli --model <gguf> --tokens <id,id,...> [options]\n"
+        "  --backend cpu|cuda   default cpu\n"
         "  --max-new-tokens N   default 1\n"
         "  --temperature T      default 0 (greedy)\n"
         "  --top-k K            default 0 (disabled)\n"
@@ -52,21 +67,71 @@ bool parse_unsigned(const char* text, std::uint64_t* value) {
 bool parse_tokens(const char* text, std::vector<std::int32_t>* tokens) {
     return text != nullptr && instinct::frontend::parse_tokens(text, tokens);
 }
+
+template <typename ModelT>
+int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
+            const RunOptions& options) {
+    std::string error;
+    if (options.logits_out != nullptr) {
+        std::vector<float> logits(model.config().vocab_size);
+        auto state = model.new_state();
+        if (!model.forward(tokens.data(), static_cast<int>(tokens.size()), &state,
+                           logits.data(), &error)) {
+            std::fprintf(stderr, "forward: %s\n", error.c_str());
+            return 1;
+        }
+        std::ofstream output(options.logits_out, std::ios::binary | std::ios::trunc);
+        output.write(reinterpret_cast<const char*>(logits.data()),
+                     static_cast<std::streamsize>(logits.size()) * sizeof(float));
+        output.close();
+        if (!output) {
+            std::fprintf(stderr, "error: cannot write %s\n", options.logits_out);
+            return 1;
+        }
+        std::printf("logits: %zu floats -> %s\n", logits.size(), options.logits_out);
+        return 0;
+    }
+
+    const instinct::frontend::GenerateRequest request{
+        tokens.data(), static_cast<int>(tokens.size()),
+        static_cast<int>(options.max_new_tokens),
+        static_cast<std::int32_t>(options.eos_token),
+        {static_cast<float>(options.temperature), static_cast<int>(options.top_k),
+         static_cast<float>(options.top_p), options.seed}};
+    const auto print_step = [](const instinct::frontend::StepResult& step) {
+        std::printf("stream: %d %.6f%s\n", step.token, step.logprob,
+                    step.done ? " done" : "");
+        std::fflush(stdout);
+        return true;
+    };
+    const auto result =
+        options.stream
+            ? instinct::frontend::generate_stream(model, request, print_step, &error)
+            : instinct::frontend::generate(model, request, &error);
+    if (!result) {
+        std::fprintf(stderr, "generate: %s\n", error.c_str());
+        return 1;
+    }
+
+    std::printf("prompt:");
+    for (const std::int32_t token : tokens) std::printf(" %d", token);
+    std::printf("\ntokens:");
+    for (const std::int32_t token : result->tokens) std::printf(" %d", token);
+    std::printf("\nlogprobs:");
+    for (const float logprob : result->logprobs) std::printf(" %.6f", logprob);
+    std::printf("\nfinish: %s\n",
+                instinct::frontend::finish_reason_name(result->finish_reason));
+    return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     const char* model_path = nullptr;
+    const char* backend = "cpu";
     std::vector<std::int32_t> tokens;
     bool tokens_set = false;
-    long max_new_tokens = 1;
-    double temperature = 0.0;
-    long top_k = 0;
-    double top_p = 1.0;
-    std::uint64_t seed = 0;
-    long eos_token = -1;
+    RunOptions options;
     bool eos_set = false;
-    bool stream = false;
-    const char* logits_out = nullptr;
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
@@ -79,29 +144,44 @@ int main(int argc, char** argv) {
         if (std::strcmp(option, "--model") == 0) {
             model_path = value();
             if (model_path == nullptr) return invalid();
+        } else if (std::strcmp(option, "--backend") == 0) {
+            backend = value();
+            if (backend == nullptr ||
+                (std::strcmp(backend, "cpu") != 0 && std::strcmp(backend, "cuda") != 0)) {
+                return invalid();
+            }
         } else if (std::strcmp(option, "--tokens") == 0) {
             tokens.clear();
             if (!parse_tokens(value(), &tokens)) return invalid();
             tokens_set = true;
         } else if (std::strcmp(option, "--max-new-tokens") == 0) {
-            if (!parse_long(value(), 1, 1 << 20, &max_new_tokens)) return invalid();
+            if (!parse_long(value(), 1, 1 << 20, &options.max_new_tokens)) {
+                return invalid();
+            }
         } else if (std::strcmp(option, "--temperature") == 0) {
-            if (!parse_double(value(), 0.0, 1e6, &temperature)) return invalid();
+            if (!parse_double(value(), 0.0, 1e6, &options.temperature)) {
+                return invalid();
+            }
         } else if (std::strcmp(option, "--top-k") == 0) {
-            if (!parse_long(value(), 0, 1 << 20, &top_k)) return invalid();
+            if (!parse_long(value(), 0, 1 << 20, &options.top_k)) return invalid();
         } else if (std::strcmp(option, "--top-p") == 0) {
-            if (!parse_double(value(), 0.0, 1.0, &top_p) || top_p <= 0.0) return invalid();
+            if (!parse_double(value(), 0.0, 1.0, &options.top_p) ||
+                options.top_p <= 0.0) {
+                return invalid();
+            }
         } else if (std::strcmp(option, "--seed") == 0) {
-            if (!parse_unsigned(value(), &seed)) return invalid();
+            if (!parse_unsigned(value(), &options.seed)) return invalid();
         } else if (std::strcmp(option, "--eos") == 0) {
             constexpr long kMaxToken = std::numeric_limits<std::int32_t>::max();
-            if (!parse_long(value(), -1, kMaxToken, &eos_token)) return invalid();
+            if (!parse_long(value(), -1, kMaxToken, &options.eos_token)) {
+                return invalid();
+            }
             eos_set = true;
         } else if (std::strcmp(option, "--stream") == 0) {
-            stream = true;
+            options.stream = true;
         } else if (std::strcmp(option, "--logits-out") == 0) {
-            logits_out = value();
-            if (logits_out == nullptr) return invalid();
+            options.logits_out = value();
+            if (options.logits_out == nullptr) return invalid();
         } else if (std::strcmp(option, "--help") == 0 || std::strcmp(option, "-h") == 0) {
             usage();
             return 0;
@@ -126,66 +206,33 @@ int main(int argc, char** argv) {
             return 1;
         }
         instinct::loader::MappedFile file(path);
+        if (!eos_set) options.eos_token = instinct::loader::eos_token_id(*gguf);
+
+        if (std::strcmp(backend, "cuda") == 0) {
+#ifdef INSTINCT_HAVE_CUDA
+            std::string error;
+            auto model = instinct::models::qwen38::cuda::DeviceModel::load(*gguf, file,
+                                                                           &error);
+            if (!model) {
+                std::fprintf(stderr, "model: %s\n", error.c_str());
+                return 1;
+            }
+            return run_cli(*model, tokens, options);
+#else
+            std::fprintf(stderr, "error: built without CUDA support\n");
+            return 2;
+#endif
+        }
+
         std::string error;
         auto model = instinct::models::qwen38::Model::load(*gguf, file, &error);
         if (!model) {
             std::fprintf(stderr, "model: %s\n", error.c_str());
             return 1;
         }
-
-        if (logits_out != nullptr) {
-            std::vector<float> logits(model->config().vocab_size);
-            if (!model->forward(tokens.data(), static_cast<int>(tokens.size()), logits.data(),
-                                &error)) {
-                std::fprintf(stderr, "forward: %s\n", error.c_str());
-                return 1;
-            }
-            std::ofstream output(logits_out, std::ios::binary | std::ios::trunc);
-            output.write(reinterpret_cast<const char*>(logits.data()),
-                         static_cast<std::streamsize>(logits.size()) * sizeof(float));
-            output.close();
-            if (!output) {
-                std::fprintf(stderr, "error: cannot write %s\n", logits_out);
-                return 1;
-            }
-            std::printf("logits: %zu floats -> %s\n", logits.size(), logits_out);
-            return 0;
-        }
-
-        if (!eos_set) {
-            eos_token = instinct::loader::eos_token_id(*gguf);
-        }
-
-        const instinct::frontend::GenerateRequest request{
-            tokens.data(), static_cast<int>(tokens.size()), static_cast<int>(max_new_tokens),
-            static_cast<std::int32_t>(eos_token),
-            {static_cast<float>(temperature), static_cast<int>(top_k),
-             static_cast<float>(top_p), seed}};
-        const auto print_step = [](const instinct::frontend::StepResult& step) {
-            std::printf("stream: %d %.6f%s\n", step.token, step.logprob,
-                        step.done ? " done" : "");
-            std::fflush(stdout);
-            return true;
-        };
-        const auto result =
-            stream ? instinct::frontend::generate_stream(*model, request, print_step, &error)
-                   : instinct::frontend::generate(*model, request, &error);
-        if (!result) {
-            std::fprintf(stderr, "generate: %s\n", error.c_str());
-            return 1;
-        }
-
-        std::printf("prompt:");
-        for (const std::int32_t token : tokens) std::printf(" %d", token);
-        std::printf("\ntokens:");
-        for (const std::int32_t token : result->tokens) std::printf(" %d", token);
-        std::printf("\nlogprobs:");
-        for (const float logprob : result->logprobs) std::printf(" %.6f", logprob);
-        std::printf("\nfinish: %s\n",
-                    instinct::frontend::finish_reason_name(result->finish_reason));
+        return run_cli(*model, tokens, options);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "error: %s\n", error.what());
         return 1;
     }
-    return 0;
 }

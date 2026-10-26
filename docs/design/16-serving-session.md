@@ -63,13 +63,14 @@ chunked prefill 与 step 级控制。
 
 `instinct-cli --stream` 使用 `generate_stream`，每个 token 立即打印
 `stream: <token> <logprob> [done]` 并 flush stdout；最终打印完整 tokens/logprobs 与
-finish reason。
+finish reason。`--backend cpu|cuda` 同样适用于 `--logits-out`。
 
 ### 4. HTTP/SSE server
 
-`inference/apps/server/` 提供 `instinct-server --model <gguf> [--host 127.0.0.1]
-[--port 8080]`。wire format 在 `frontend/http.h`，socket loop 与 model binding 在
-`apps/server`。这是 **token-ID 内部协议**，不是 OpenAI-compatible schema：
+`inference/apps/server/` 提供 `instinct-server --model <gguf> [--backend cpu|cuda]
+[--host 127.0.0.1] [--port 8080]`。wire format 在 `frontend/http.h`，socket loop 与
+model binding 在 `apps/server`。这是 **token-ID 内部协议**，不是 OpenAI-compatible
+schema：
 
 ```text
 GET  /health
@@ -88,6 +89,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `data: {"error":"generation failed"}`。
 - `generate`/`generate_stream` 内部按 64 token 分块 prefill；单个 accept loop，一个
   request 一个 Session；默认只监听 localhost，无 auth/TLS。
+- `--backend cpu|cuda`（默认 cpu）显式选择 `qwen38::Model` 或
+  `qwen38::cuda::DeviceModel`，不做 fallback；两者都满足 `Session` 的 ModelT 接口
+  （host tokens/logits）。CUDA build 下 CLI/server 链接 `instinct_models_cuda`；
+  CPU-only build 传 `--backend cuda` 返回错误。
 
 ## Tradeoffs
 
@@ -118,6 +123,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - OpenAI-compatible schema（JSON request body、文本 prompt）何时接入；依赖 tokenizer。
 - auth/TLS：独立于 tokenizer，何时需要由部署方式决定。
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
-- server 的并发 accept、keep-alive、per-request Session 生命周期、backpressure 与取消延迟。
+- server 的并发 accept、keep-alive、per-request Session/DeviceModelState 生命周期与
+  复用、CUDA 显存 admission、backpressure 与取消延迟。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。

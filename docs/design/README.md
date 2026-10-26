@@ -49,6 +49,6 @@
 - OpenAI-compatible schema 何时接入（见 16）？
 - server auth/TLS，以及并发 accept / keep-alive（见 16）？
 - CPU thread pool 的线程数/affinity、多 Session admission，以及 attention/norm 并行与 SIMD 双路径（见 17）？
-- multi-session scheduler / streaming backpressure（见 16）？
+- multi-session scheduler / CUDA admission / streaming backpressure（见 16）？
 - tokenizer / chat template 如何包裹 Session（见 16），以及 HF `tokenizers` C ABI +
   `tokenizer.json` 依赖何时批准（见 05）？

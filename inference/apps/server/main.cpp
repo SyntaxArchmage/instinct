@@ -6,6 +6,9 @@
 #include "loader/file.h"
 #include "loader/gguf.h"
 #include "qwen3.8-27b/model.h"
+#ifdef INSTINCT_HAVE_CUDA
+#include "qwen3.8-27b/cuda/model.h"
+#endif
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -31,6 +34,7 @@ void usage() {
     std::fprintf(
         stderr,
         "usage: instinct-server --model <gguf> [options]\n"
+        "  --backend cpu|cuda   default cpu\n"
         "  --host ADDR          default 127.0.0.1\n"
         "  --port PORT          default 8080\n"
         "endpoints:\n"
@@ -144,8 +148,9 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
     return true;
 }
 
-void handle_generate(int fd, const instinct::models::qwen38::Model& model,
-                     std::int32_t eos_token, std::string_view query) {
+template <typename ModelT>
+void handle_generate(int fd, const ModelT& model, std::int32_t eos_token,
+                     std::string_view query) {
     using instinct::frontend::FinishReason;
     using instinct::frontend::GenerateRequest;
     using instinct::frontend::StepResult;
@@ -207,8 +212,8 @@ void handle_generate(int fd, const instinct::models::qwen38::Model& model,
     }
 }
 
-void handle_client(int fd, const instinct::models::qwen38::Model& model,
-                   std::int32_t eos_token) {
+template <typename ModelT>
+void handle_client(int fd, const ModelT& model, std::int32_t eos_token) {
     timeval timeout{};
     timeout.tv_sec = 10;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
@@ -249,10 +254,60 @@ void handle_client(int fd, const instinct::models::qwen38::Model& model,
     }
     handle_generate(fd, model, eos_token, query);
 }
+
+template <typename ModelT>
+int serve(const ModelT& model, std::int32_t eos_token, const char* host, long port) {
+    in_addr address{};
+    if (inet_pton(AF_INET, host, &address) != 1) {
+        std::fprintf(stderr, "error: invalid IPv4 host: %s\n", host);
+        return 1;
+    }
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) {
+        std::perror("socket");
+        return 1;
+    }
+    const int reuse = 1;
+    (void)setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+    sockaddr_in endpoint{};
+    endpoint.sin_family = AF_INET;
+    endpoint.sin_addr = address;
+    endpoint.sin_port = htons(static_cast<std::uint16_t>(port));
+    if (bind(listener, reinterpret_cast<sockaddr*>(&endpoint), sizeof endpoint) != 0) {
+        std::perror("bind");
+        close(listener);
+        return 1;
+    }
+    if (listen(listener, 16) != 0) {
+        std::perror("listen");
+        close(listener);
+        return 1;
+    }
+    std::fprintf(stderr, "instinct-server listening on http://%s:%ld\n", host, port);
+
+    while (true) {
+        const int client = accept(listener, nullptr, nullptr);
+        if (client < 0) {
+            if (errno == EINTR) continue;
+            std::perror("accept");
+            break;
+        }
+        try {
+            handle_client(client, model, eos_token);
+        } catch (const std::exception& exception) {
+            std::fprintf(stderr, "request failed: %s\n", exception.what());
+            send_error(client, 500, "internal error");
+        }
+        close(client);
+    }
+    close(listener);
+    return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     const char* model_path = nullptr;
+    const char* backend = "cpu";
     const char* host = "127.0.0.1";
     long port = 8080;
 
@@ -262,6 +317,14 @@ int main(int argc, char** argv) {
         if (std::strcmp(option, "--model") == 0) {
             model_path = value();
             if (model_path == nullptr) {
+                usage();
+                return 2;
+            }
+        } else if (std::strcmp(option, "--backend") == 0) {
+            backend = value();
+            if (backend == nullptr ||
+                (std::strcmp(backend, "cpu") != 0 &&
+                 std::strcmp(backend, "cuda") != 0)) {
                 usage();
                 return 2;
             }
@@ -303,61 +366,32 @@ int main(int argc, char** argv) {
             return 1;
         }
         instinct::loader::MappedFile file(path);
+        const std::int32_t eos_token = instinct::loader::eos_token_id(*gguf);
+        if (std::strcmp(backend, "cuda") == 0) {
+#ifdef INSTINCT_HAVE_CUDA
+            std::string error;
+            auto model = instinct::models::qwen38::cuda::DeviceModel::load(*gguf, file,
+                                                                           &error);
+            if (!model) {
+                std::fprintf(stderr, "model: %s\n", error.c_str());
+                return 1;
+            }
+            return serve(*model, eos_token, host, port);
+#else
+            std::fprintf(stderr, "error: built without CUDA support\n");
+            return 2;
+#endif
+        }
+
         std::string error;
         auto model = instinct::models::qwen38::Model::load(*gguf, file, &error);
         if (!model) {
             std::fprintf(stderr, "model: %s\n", error.c_str());
             return 1;
         }
-        const std::int32_t eos_token = instinct::loader::eos_token_id(*gguf);
-
-        in_addr address{};
-        if (inet_pton(AF_INET, host, &address) != 1) {
-            std::fprintf(stderr, "error: invalid IPv4 host: %s\n", host);
-            return 1;
-        }
-        const int listener = socket(AF_INET, SOCK_STREAM, 0);
-        if (listener < 0) {
-            std::perror("socket");
-            return 1;
-        }
-        const int reuse = 1;
-        (void)setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
-        sockaddr_in endpoint{};
-        endpoint.sin_family = AF_INET;
-        endpoint.sin_addr = address;
-        endpoint.sin_port = htons(static_cast<std::uint16_t>(port));
-        if (bind(listener, reinterpret_cast<sockaddr*>(&endpoint), sizeof endpoint) != 0) {
-            std::perror("bind");
-            close(listener);
-            return 1;
-        }
-        if (listen(listener, 16) != 0) {
-            std::perror("listen");
-            close(listener);
-            return 1;
-        }
-        std::fprintf(stderr, "instinct-server listening on http://%s:%ld\n", host, port);
-
-        while (true) {
-            const int client = accept(listener, nullptr, nullptr);
-            if (client < 0) {
-                if (errno == EINTR) continue;
-                std::perror("accept");
-                break;
-            }
-            try {
-                handle_client(client, *model, eos_token);
-            } catch (const std::exception& exception) {
-                std::fprintf(stderr, "request failed: %s\n", exception.what());
-                send_error(client, 500, "internal error");
-            }
-            close(client);
-        }
-        close(listener);
+        return serve(*model, eos_token, host, port);
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "error: %s\n", exception.what());
         return 1;
     }
-    return 0;
 }

@@ -273,7 +273,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   tokens/logits，内部 H2D/D2H staging，host 侧校验 token range；失败后 state 标记
   invalid，必须新建 state。支持 chunked prefill 与 decode，`state->length` 是 position
   cursor。真实 27B prefill seq=4 + decode 1 token 与 CPU `Model` 对比，max_abs ≈2e-5
-  （测试 tolerance 1e-3）；manual/local（skip 77）。
+  （测试 tolerance 1e-3）；manual/local（skip 77）。DeviceModel 满足 frontend
+  `Session` 的 ModelT 接口，CLI/server 通过 `--backend cpu|cuda` 选择。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -293,9 +294,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 1. 剩余的 device residency policy：`DeviceModel` 已一次 load 全主层权重；allocator/
    stream 与 weight streaming/upload 时机仍 OPEN（binding policy 见
    [11](11-prefill-forward.md) OPEN）。
-2. device model 接入 frontend：Session/server/benchmark 需要选择 CPU 或 CUDA model，
-   并定义 per-op / per-model CPU fallback policy；attention decode 与 GDN prefill 形状
-   待优化。
+2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
+   且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
+   [16](16-serving-session.md)/[11](11-prefill-forward.md)；attention decode 与 GDN
+   prefill 形状待优化。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
 4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。
 
