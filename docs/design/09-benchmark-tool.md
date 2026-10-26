@@ -153,19 +153,29 @@ cmake -B build-bench -S . -G Ninja \
   -DINSTINCT_WITH_BENCHMARK=ON -DINSTINCT_WITH_BENCHMARK_E2E=ON
 cmake --build build-bench
 benchmark/compare_logits.sh <model.gguf> <token,ids> [atol] [rtol]
+
+# CUDA engine: same tree, add CUDA at configure time
+cmake -B build-bench -S . -G Ninja \
+  -DINSTINCT_WITH_BENCHMARK=ON -DINSTINCT_WITH_BENCHMARK_E2E=ON \
+  -DINSTINCT_WITH_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90
+cmake --build build-bench
+BACKEND=cuda benchmark/compare_logits.sh <model.gguf> <token,ids> [atol] [rtol]
 ```
 
 `compare_logits.sh` 默认 `BENCH_BUILD_DIR=build-bench`，engine 也用同一个 build tree
-的 `inference/instinct-cli`；`INFERENCE_BUILD_DIR` 可覆盖。流程：
+的 `inference/instinct-cli`；`INFERENCE_BUILD_DIR` 可覆盖为独立 CUDA engine build。
+`BACKEND=cpu|cuda` 选择 engine model（默认 cpu），reference 始终是 llama.cpp CPU。
+流程：
 
-1. engine：`instinct-cli --model ... --tokens ... --logits-out ours.f32`。
+1. engine：`instinct-cli --backend <cpu|cuda> --model ... --tokens ... --logits-out
+   ours.f32`。
 2. reference：`llama-logits --model ... --tokens ... --out llama.f32`。
    llama.cpp 用 CPU（`n_gpu_layers=0`）、硬件默认线程数（row-split，线程数不改变
    logits）、F32 KV、flash attention 关闭，与 CPU f32 reference 的语义对齐。
 3. engine 与 llama 两条 leg 并行；`benchmark-tool compare ... --top1` 打印 top-1
    （含 margin）并裁决：tolerance 超限或 `--top1` 下 argmax 不一致都返回非零。
-   脚本输出 model/tokens/llama commit/容差；`KEEP=1` 把两份 dump 留在
-   `benchmark/results/logits/`，便于调容差时只重跑 compare。
+   脚本输出 model/tokens/backend/llama commit/容差；`KEEP=1` 把两份 dump 留在
+   `benchmark/results/logits/<model>_<backend>_<tokens>/`，便于调容差时只重跑 compare。
 
 基线（smoke-level：单 prompt、单 quant、单次测量；Qwen3.8-27B Q4_0，tokens `1,2,3,4`）：
 
@@ -175,9 +185,19 @@ max_abs=0.226829  max_rel=740.96（接近 0 的 expected，用 atol 兜底）
 默认 atol=0.25 / rtol=1e-3：0 mismatches
 ```
 
+CUDA backend（`BACKEND=cuda`，同 prompt）：
+
+```text
+top1: actual=5 (11.2912827, margin 1.11787605)
+      expected=5 (11.2921333, margin 1.1037426) match
+max_abs=0.226835  max_rel=740.93
+默认 atol=0.25 / rtol=1e-3：0 mismatches
+```
+
 这组数字只说明该 prompt 上的 parity smoke 通过；prompt 长度、多 quant、top-1 margin
-分布与容差收紧见 OPEN。差异来自 llama.cpp 的 quantized activation path 与 Q4_0 vec_dot，
-而 engine 是 dequantized f32 + 朴素 dot；summation order/FMA 不同，不承诺 bitwise。
+分布与容差收紧见 OPEN。差异来自 llama.cpp 的 quantized activation path 与 Q4_0 vec_dot；
+CPU engine 是 dequantized f32 + 朴素 dot，CUDA engine 是 fused quant dot + warp
+reduction；两者 summation order/FMA 均不同，不承诺 bitwise。
 
 `benchmark-tool` 是 public tool；`llama-logits` 是 opt-in 内部 backend。
 `compare_logits.sh` 只以 external process 调用 engine binary，不 link/include `inference/`。

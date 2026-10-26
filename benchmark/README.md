@@ -77,12 +77,18 @@ cmake -B build-bench -S . -G Ninja \
   -DINSTINCT_WITH_BENCHMARK=ON -DINSTINCT_WITH_BENCHMARK_E2E=ON
 cmake --build build-bench
 benchmark/compare_logits.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf 1,2,3,4
+# CUDA engine: add CUDA to the same tree and select it at runtime
+cmake -B build-bench -S . -G Ninja \
+  -DINSTINCT_WITH_BENCHMARK=ON -DINSTINCT_WITH_BENCHMARK_E2E=ON \
+  -DINSTINCT_WITH_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90
+cmake --build build-bench
+BACKEND=cuda benchmark/compare_logits.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf 1,2,3,4
 ```
 
 脚本用同一个 build tree 的 engine（`inference/instinct-cli --logits-out`）和 llama.cpp
 （CPU、硬件默认线程数、F32 KV、flash attention 关闭）并行 dump 最后一个 token 的
-logits，然后由 `benchmark-tool compare --top1` 裁决 tolerance 与 argmax。`KEEP=1`
-会把 dump 留在 `benchmark/results/logits/`。基线（top-1、margin、max_abs、默认容差）
-维护在 [`docs/design/09-benchmark-tool.md`](../docs/design/09-benchmark-tool.md) §6，
-不在此重复。
+logits，然后由 `benchmark-tool compare --top1` 裁决 tolerance 与 argmax。
+`BACKEND=cpu|cuda` 选择 engine model（默认 cpu），reference 始终是 llama.cpp CPU。
+`KEEP=1` 会把 dump 留在 `benchmark/results/logits/`；基线与细节维护在
+[`docs/design/09-benchmark-tool.md`](../docs/design/09-benchmark-tool.md) §6，不在此重复。
 
