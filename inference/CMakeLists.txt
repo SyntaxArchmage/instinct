@@ -21,8 +21,16 @@ add_library(instinct_models STATIC
 target_include_directories(instinct_models PUBLIC models)
 target_link_libraries(instinct_models PUBLIC instinct_loader instinct_kernel PRIVATE instinct_warnings)
 
+add_library(instinct_frontend INTERFACE)
+target_include_directories(instinct_frontend INTERFACE include)
+target_link_libraries(instinct_frontend INTERFACE instinct_runtime)
+
 add_executable(gguf-inspect apps/gguf-inspect/main.cpp)
 target_link_libraries(gguf-inspect PRIVATE instinct_loader instinct_warnings)
+
+add_executable(instinct-cli apps/cli/main.cpp)
+target_link_libraries(instinct-cli PRIVATE instinct_frontend instinct_models instinct_loader
+                      instinct_warnings)
 
 if(BUILD_TESTING)
   add_executable(test_gguf tests/unit/test_gguf.cpp)
@@ -68,6 +76,11 @@ if(BUILD_TESTING)
   add_executable(test_sampler tests/unit/test_sampler.cpp)
   target_link_libraries(test_sampler PRIVATE instinct_runtime instinct_warnings)
   add_test(NAME runtime.sampler COMMAND test_sampler)
+
+  add_executable(test_generate tests/unit/test_generate.cpp)
+  target_link_libraries(test_generate PRIVATE instinct_frontend instinct_models
+                        instinct_warnings)
+  add_test(NAME frontend.generate COMMAND test_generate)
 
   # Operator-level parity only; model block tests use independent fixtures.
   if(INSTINCT_WITH_BENCHMARK)

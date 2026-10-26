@@ -19,30 +19,22 @@ using instinct::loader::GgufError;
 using instinct::loader::MappedFile;
 using instinct::models::qwen38::Config;
 using instinct::models::qwen38::Model;
-using instinct::models::qwen38::main_layer_count;
 using instinct::test::TempFile;
 using instinct::test::TensorSpec;
 using instinct::test::add;
 using instinct::test::add_f32;
-using instinct::test::add_layer;
-using instinct::test::add_model_tensors;
 using instinct::test::erase_spec;
 using instinct::test::make_file;
 using instinct::test::q4_0_data;
 using instinct::test::qwen38_metadata;
 using instinct::test::tiny_config;
+using instinct::test::tiny_model_specs;
 
 namespace {
 #define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (0)
 
 std::vector<TensorSpec> make_specs(const Config& config) {
-    std::vector<TensorSpec> specs;
-    add_model_tensors(specs, config);
-    const std::uint32_t main_layers = main_layer_count(config);
-    for (std::uint32_t layer = 0; layer < main_layers; ++layer) {
-        add_layer(specs, config, layer, static_cast<int>(layer) * 13);
-    }
-    return specs;
+    return tiny_model_specs(config);
 }
 
 void check_forward(const Model& model, const Config& config) {

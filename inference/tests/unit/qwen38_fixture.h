@@ -92,6 +92,17 @@ inline void add_model_tensors(std::vector<TensorSpec>& specs,
     add(specs, "output.weight", {hidden, vocab}, 2, q4_0_data(hidden * vocab));
 }
 
+inline std::vector<TensorSpec> tiny_model_specs(
+    const instinct::models::qwen38::Config& config) {
+    std::vector<TensorSpec> specs;
+    add_model_tensors(specs, config);
+    const std::uint32_t main_layers = instinct::models::qwen38::main_layer_count(config);
+    for (std::uint32_t layer = 0; layer < main_layers; ++layer) {
+        add_layer(specs, config, layer, static_cast<int>(layer) * 13);
+    }
+    return specs;
+}
+
 inline void add_key(Metadata& metadata, std::string_view name,
                     instinct::loader::GgufType type) {
     str(metadata.bytes, name);

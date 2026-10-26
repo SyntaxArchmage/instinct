@@ -35,3 +35,4 @@
 - 真实 logits 与 llama.cpp 的 end-to-end parity 何时接入 benchmark-tool（见 11）？
 - repetition / min-p / logit bias 是否加入 sampler（见 12）？
 - sampler 的 RNG state 迁移、跨平台 determinism、top-p 排序优化与 batched sampling（见 12）？
+- tokenizer 依赖（HF `tokenizers` C ABI + `tokenizer.json`）何时批准（见 05）？

@@ -127,6 +127,7 @@ Tier B megakernel、finetune 实现、pi 之外的 harness、第二个模型、R
 | quant | 覆盖 hot model 实际用到的类型：`F32` 直通 + **`Q4_0` / `Q4_1` / `Q5_K` / `Q6_K` / `Q8_0`**；其余 post-MVP | 实测 27B Q4_0 GGUF 含 456 个 F32、352 Q4_0、48 Q5_K、8 Q4_1、1 Q8_0、1 Q6_K，混合精度是常态而非例外 |
 | GDN | **port llama.cpp `gated_delta_net` 语义**做正确性实现；croqtile 版本作为后续 Tier B | vendor 稳定优先 |
 | tokenizer | **HF `tokenizers` C ABI（Apache-2.0）** | 248k vocab 自研 BPE 不划算 |
+| frontend MVP | model-agnostic generation template + token-id CLI；request 校验与 `SamplingParams → SamplerConfig` 映射在 frontend，CLI 只绑定 qwen38 `Model` | 先跑通 serving 与 llama.cpp parity，不阻塞在 tokenizer |
 | chat template | `inference/models/qwen3.8-27b/` 内**预编译该模型模板**；不做通用 Jinja 引擎 | MVP 只服务一个模型 |
 | adapter load | **MVP 不做**，只保留 `contract/adapter.v1` schema | finetune 不在 MVP |
 | fine-tune bring-up（P1，不在 MVP） | **Qwen3.8-27B + bf16 LoRA，在 H800 80 GB 上**；QLoRA 留到 consumer 阶段；不降到 0.8B | bf16 避免 Qwen3.8 的量化差异；H800 显存足够 |
@@ -143,9 +144,16 @@ frontend ──► scheduler ──► runtime ──► kernel
    │              └─────────────┘   (KV block 地址由 runtime allocator 提供)
    └──► contract ◄── loader ──► runtime
 
+CLI/app ──► frontend ──► runtime
+   └─────► models ──► loader/kernel
+
 tools    ──读/写──► contract
 finetune ──读/写──► contract   (只经文件，不链接)
 ```
+
+frontend 的 generation loop 是对 `ModelT` 的 duck-typed template，不 include 具体 model；
+`qwen3.8-27b` 的绑定只发生在 CLI/app 层。request 校验、stop set、`SamplingParams` 到
+`SamplerConfig` 的映射都在 frontend，server 后续复用同一入口。
 
 两条不可违反的规则：
 
@@ -186,4 +194,5 @@ kernel 必然是 C++/CUDA，croqtile runtime 是 C++ header。
 
 ## OPEN
 
-- none
+- tokenizer 依赖 HF `tokenizers` C ABI（Apache-2.0）+ `tokenizer.json`，待 developer 批准；
+  在此之前 frontend 只提供 token-id CLI，chat template 仍未接入。
