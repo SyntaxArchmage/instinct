@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kernel/dequant.h"
+#include "kernel/quant.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -132,8 +132,8 @@ inline Bytes quant_block_data(std::size_t elements, std::int32_t type,
                               std::size_t header_offset,
                               std::initializer_list<std::uint8_t> header,
                               int seed = 0) {
-    const std::size_t block = instinct::kernel::dequant_block_size(type);
-    const std::size_t bytes = instinct::kernel::dequant_block_bytes(type);
+    const std::size_t block = instinct::kernel::quant_block_size(type);
+    const std::size_t bytes = instinct::kernel::quant_block_bytes(type);
     if (block == 0 || elements % block != 0 || header_offset + header.size() > bytes) {
         throw std::runtime_error("invalid quant fixture");
     }
@@ -168,15 +168,15 @@ inline Bytes q5_k_data(std::size_t elements) {
 inline Bytes q6_k_data(std::size_t elements) {
     return quant_block_data(
         elements, instinct::kernel::kTypeQ6_K,
-        instinct::kernel::dequant_block_bytes(instinct::kernel::kTypeQ6_K) - 2,
+        instinct::kernel::quant_block_bytes(instinct::kernel::kTypeQ6_K) - 2,
         {0x00, 0x38});  // f16 0.5 at the end of the block
 }
 
 inline void add(std::vector<TensorSpec>& specs, std::string name,
                 std::initializer_list<std::uint64_t> dims, std::int32_t type, Bytes data) {
     const std::uint64_t elements = elements_of(dims);
-    const std::size_t block = instinct::kernel::dequant_block_size(type);
-    const std::size_t bytes = instinct::kernel::dequant_block_bytes(type);
+    const std::size_t block = instinct::kernel::quant_block_size(type);
+    const std::size_t bytes = instinct::kernel::quant_block_bytes(type);
     if (block == 0 || bytes == 0 || elements % block != 0 ||
         data.size() != static_cast<std::size_t>(elements / block) * bytes) {
         throw std::runtime_error("invalid tensor fixture: " + name);

@@ -51,7 +51,7 @@ const loader::GgufTensor* lookup_tensor(const loader::GgufModel& model,
         }
         ++i;
     }
-    const std::size_t block = kernel::dequant_block_size(tensor->type);
+    const std::size_t block = kernel::quant_block_size(tensor->type);
     if (block == 0) {
         fail(error, "unsupported quant type for " + name);
         return nullptr;

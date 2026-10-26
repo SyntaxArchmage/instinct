@@ -31,12 +31,10 @@ void parallel_rows(int rows, int cols, int repeat, const Fn& fn) {
     }
 }
 // Row byte size of a quantized matrix whose contiguous axis is `columns`.
-bool quant_row_bytes(std::int32_t type, int columns, std::size_t* row_bytes) {
+bool row_bytes_for(std::int32_t type, int columns, std::size_t* row_bytes) {
     if (columns <= 0) return false;
-    const std::size_t block = dequant_block_size(type);
-    if (block == 0 || static_cast<std::size_t>(columns) % block != 0) return false;
-    *row_bytes = static_cast<std::size_t>(columns) / block * dequant_block_bytes(type);
-    return true;
+    *row_bytes = kernel::quant_row_bytes(type, static_cast<std::size_t>(columns));
+    return *row_bytes != 0;
 }
 
 // Four independent partial sums keep the MACs pipelined without fast-math
@@ -80,12 +78,12 @@ struct QuantMatrix {
 
     bool resolve(const void* w, std::int32_t type, int in_dim) {
         dequant_block = dequant_block_fn(type);
-        block = dequant_block_size(type);
-        if (dequant_block == nullptr || block == 0 || block > kMaxDequantBlock ||
-            !quant_row_bytes(type, in_dim, &row_bytes)) {
+        block = quant_block_size(type);
+        if (dequant_block == nullptr || block == 0 || block > kMaxQuantBlock ||
+            !row_bytes_for(type, in_dim, &row_bytes)) {
             return false;
         }
-        block_bytes = dequant_block_bytes(type);
+        block_bytes = quant_block_bytes(type);
         blocks = in_dim / static_cast<int>(block);
         weight = static_cast<const std::uint8_t*>(w);
         return true;
@@ -107,7 +105,7 @@ bool linear_gemv(const void* w, std::int32_t w_type, const float* x, int out_dim
     QuantMatrix matrix;
     if (!matrix.resolve(w, w_type, in_dim)) return false;
     auto rows = [&](int begin, int end) {
-        float dequantized[kMaxDequantBlock];
+        float dequantized[kMaxQuantBlock];
         for (int o = begin; o < end; ++o) {
             const std::uint8_t* row =
                 matrix.weight + static_cast<std::size_t>(o) * matrix.row_bytes;
@@ -135,7 +133,7 @@ bool linear_quantized_batch(const void* w, std::int32_t w_type, const float* x, 
     QuantMatrix matrix;
     if (!matrix.resolve(w, w_type, in_dim)) return false;
     auto rows = [&](int begin, int end) {
-        float dequantized[kMaxDequantBlock];
+        float dequantized[kMaxQuantBlock];
         for (int o = begin; o < end; ++o) {
             const std::uint8_t* row =
                 matrix.weight + static_cast<std::size_t>(o) * matrix.row_bytes;
@@ -239,7 +237,7 @@ bool embedding_lookup(const void* table, std::int32_t type, int token, int hidde
                       float* out) {
     if (table == nullptr || out == nullptr || token < 0 || hidden <= 0) return false;
     std::size_t row_bytes = 0;
-    if (!quant_row_bytes(type, hidden, &row_bytes)) return false;
+    if (!row_bytes_for(type, hidden, &row_bytes)) return false;
     const auto* row = static_cast<const std::uint8_t*>(table) +
                       static_cast<std::size_t>(token) * row_bytes;
     return dequantize(type, row, static_cast<std::size_t>(hidden), out);

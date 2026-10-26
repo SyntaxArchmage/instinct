@@ -11,8 +11,9 @@ if(INSTINCT_WITH_CUDA)
   target_include_directories(instinct_kernel_cuda PRIVATE src include)
   target_link_libraries(instinct_kernel_cuda PUBLIC CUDA::cudart PRIVATE instinct_warnings)
 
-  add_library(instinct_runtime_cuda STATIC src/runtime/cuda/device_buffer.cpp)
-  target_include_directories(instinct_runtime_cuda PRIVATE src)
+  add_library(instinct_runtime_cuda STATIC src/runtime/cuda/device_buffer.cpp
+                                          src/runtime/cuda/device_matrix.cpp)
+  target_include_directories(instinct_runtime_cuda PRIVATE src include)
   target_link_libraries(instinct_runtime_cuda PRIVATE CUDA::cudart instinct_warnings)
 endif()
 
@@ -85,6 +86,13 @@ if(BUILD_TESTING)
                           CUDA::cudart instinct_warnings)
     add_test(NAME runtime.cuda_device_buffer COMMAND test_cuda_device_buffer)
     set_tests_properties(runtime.cuda_device_buffer PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(test_cuda_device_matrix tests/unit/test_cuda_device_matrix.cpp)
+    target_include_directories(test_cuda_device_matrix PRIVATE src include)
+    target_link_libraries(test_cuda_device_matrix PRIVATE instinct_runtime_cuda
+                          CUDA::cudart instinct_warnings)
+    add_test(NAME runtime.cuda_device_matrix COMMAND test_cuda_device_matrix)
+    set_tests_properties(runtime.cuda_device_matrix PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(test_cuda_real_matrix tests/unit/test_cuda_real_matrix.cpp)
     target_include_directories(test_cuda_real_matrix PRIVATE src)

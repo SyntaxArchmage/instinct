@@ -64,8 +64,8 @@ constexpr QuantFixture kQ4_0{kTypeQ4_0, 0x38, 37, 11, 5};
 std::vector<std::uint8_t> quant_matrix(const QuantFixture& fixture, int out_dim,
                                        int in_dim) {
     const std::int32_t type = fixture.type;
-    const std::size_t block = dequant_block_size(type);
-    const std::size_t bytes = dequant_block_bytes(type);
+    const std::size_t block = quant_block_size(type);
+    const std::size_t bytes = quant_block_bytes(type);
     CHECK(block != 0 && bytes >= 2);
     CHECK(in_dim > 0 && static_cast<std::size_t>(in_dim) % block == 0);
     const std::size_t row_bytes = static_cast<std::size_t>(in_dim) / block * bytes;

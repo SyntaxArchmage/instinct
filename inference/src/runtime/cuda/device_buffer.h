@@ -21,6 +21,7 @@ public:
     bool download(void* destination, std::size_t bytes) const;
     void* data() { return data_; }
     const void* data() const { return data_; }
+    std::size_t size() const { return bytes_; }
 
 private:
     bool range_ok(const void* pointer, std::size_t bytes) const;

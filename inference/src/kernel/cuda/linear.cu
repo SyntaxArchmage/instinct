@@ -1,6 +1,6 @@
 #include "linear.h"
 
-#include "kernel/dequant.h"
+#include "kernel/quant.h"
 #include "reduction.cuh"
 
 #include <cuda_fp16.h>

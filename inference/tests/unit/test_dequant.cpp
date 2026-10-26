@@ -30,7 +30,7 @@ void expect_near(float actual, float expected, const char* name) {
 }
 void check(const char* name, std::int32_t type, const std::vector<std::uint8_t>& block,
            const std::vector<std::pair<std::size_t, float>>& expected) {
-    const std::size_t elements = dequant_block_size(type);
+    const std::size_t elements = quant_block_size(type);
     std::vector<float> out(elements);
     CHECK(dequantize(type, block.data(), elements, out.data()));
     for (const auto& [index, value] : expected) expect_near(out[index], value, name);
@@ -47,7 +47,7 @@ void check(const char* name, std::int32_t type, const std::vector<std::uint8_t>&
 // Several blocks with controlled f16 scales, so the whole-stream comparison is
 // deterministic while still crossing block boundaries.
 std::vector<std::uint8_t> pattern_blocks(std::int32_t type, std::size_t blocks, int mul, int add) {
-    const std::size_t bytes = dequant_block_bytes(type);
+    const std::size_t bytes = quant_block_bytes(type);
     std::vector<std::uint8_t> data = pattern(bytes * blocks, mul, add);
     for (std::size_t b = 0; b < blocks; ++b) {
         const std::size_t offset = b * bytes + (type == kTypeQ6_K ? 208 : 0);
@@ -63,13 +63,13 @@ std::vector<std::uint8_t> pattern_blocks(std::int32_t type, std::size_t blocks, 
 
 int main() {
     try {
-        CHECK(dequant_block_size(0) == 1 && dequant_block_bytes(0) == 4);
-        CHECK(dequant_block_size(2) == 32 && dequant_block_bytes(2) == 18);
-        CHECK(dequant_block_size(3) == 32 && dequant_block_bytes(3) == 20);
-        CHECK(dequant_block_size(8) == 32 && dequant_block_bytes(8) == 34);
-        CHECK(dequant_block_size(13) == 256 && dequant_block_bytes(13) == 176);
-        CHECK(dequant_block_size(14) == 256 && dequant_block_bytes(14) == 210);
-        CHECK(dequant_block_size(1) == 0 && dequant_block_bytes(1) == 0);
+        CHECK(quant_block_size(0) == 1 && quant_block_bytes(0) == 4);
+        CHECK(quant_block_size(2) == 32 && quant_block_bytes(2) == 18);
+        CHECK(quant_block_size(3) == 32 && quant_block_bytes(3) == 20);
+        CHECK(quant_block_size(8) == 32 && quant_block_bytes(8) == 34);
+        CHECK(quant_block_size(13) == 256 && quant_block_bytes(13) == 176);
+        CHECK(quant_block_size(14) == 256 && quant_block_bytes(14) == 210);
+        CHECK(quant_block_size(1) == 0 && quant_block_bytes(1) == 0);
 
         auto q4_0 = pattern(18, 7, 0); set_half(q4_0, 0, 0x3800);  // d = 0.5
         check("q4_0", 2, q4_0, {{0, 3.0f}, {1, -1.5f}, {2, 2.0f}, {3, -2.5f}, {30, -0.5f}, {31, -0.5f}});
@@ -111,7 +111,7 @@ int main() {
         // Whole-stream bitwise parity with ggml, across several blocks per type.
         for (const std::int32_t type : {2, 3, 8, 13, 14}) {
             const std::size_t blocks = 3;
-            const std::size_t elements = dequant_block_size(type) * blocks;
+            const std::size_t elements = quant_block_size(type) * blocks;
             const std::vector<std::uint8_t> data = pattern_blocks(type, blocks, 37, 11);
             std::vector<float> actual(elements);
             std::vector<float> reference(elements);

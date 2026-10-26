@@ -73,6 +73,8 @@ inline void linear(...) { active_backend().linear(...); }
 inference/include/kernel/
   abi.h        # C ABI，外部 kernel 的唯一入口
   kernel.h     # types + Backend + inline host API
+  quant.h      # GGML type ID + block geometry contract（header-only）
+  dequant.h    # CPU dequant API
 inference/src/kernel/
   dispatch.cpp # cpu_backend / cuda_backend / select_backend
   cpu/         # reference：ops.cpp, dequant.cpp, thread_pool.cpp
@@ -108,6 +110,8 @@ fused op 在测量证明需要后再加。
 
 - 指针 + `long` 维度，MVP 仅 contiguous。
 - 权重 `[out, in]` row-major；量化类型用 `int32` enum（与 GGUF 一致）。
+- type ID、block geometry 与 row geometry 在 header-only `kernel/quant.h`，CPU dequant、
+  CUDA kernel 与 runtime device material 共用。
 - `ik_stream` 是 opaque handle；CPU 后端忽略。
 - 算子内部**不分配内存**（CPU backend 初始化 thread pool 的一次性分配除外）；
   `attention` / `gdn_step` 的 workspace 由调用方提供，`linear` 的 per-block buffer 在
@@ -172,15 +176,22 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   与 CPU typed `linear` 对比（atol/rtol 1e-4）。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
+- `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
+  in_dim}` 与 `DeviceBuffer`；`supports` 只校验 row layout，`upload` 成功后分配新 device
+  buffer 并替换内容与 metadata，失败时保留旧内容。kernel 的 shape 约束（如 warp unit
+  对齐）仍由 kernel 自己返回。模型级 residency policy（哪些 tensor 常驻、upload 时机）
+  仍是 OPEN。
 - `test_cuda_real_matrix`（manual/local；`INSTINCT_TEST_MODEL` 未设置时 CTest skip 77）
   上传真实 27B `output.weight`（Q6_K，约 995 MiB）、`blk.0.ssm_out.weight`
   （Q5_K，约 21 MiB）、`blk.0.ffn_down.weight`（Q4_1，约 50 MiB）与
-  `blk.0.ssm_alpha.weight`（F32，约 1 MiB），与 CPU typed `linear` 做 parity。
+  `blk.0.ssm_alpha.weight`（F32，约 1 MiB）；weight 走 runtime `DeviceMatrix`，与 CPU
+  typed `linear` 做 parity。
 
 有序 next steps：
 
-1. device `MatrixView` descriptor + residency 机制：哪些 tensor 常驻、upload 时机、
-   lifetime（见 OPEN；binding policy 位置见 [11](11-prefill-forward.md) OPEN）。
+1. 剩余的 device residency policy：`DeviceMatrix` 已是 `MatrixView` 的 device 侧 owning
+   对应物；还需决定哪些 tensor 常驻、upload 时机与 lifetime（见 OPEN；binding policy
+   位置见 [11](11-prefill-forward.md) OPEN）。
 2. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
    `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
 3. 接 model binding，并保持 CPU fallback。
@@ -219,6 +230,4 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   机制归本 topic，binding policy 的位置见 [11](11-prefill-forward.md) OPEN。
 - CUDA `linear` 的 Q4_0 迁移到 warp path（加 `warp_dot`、与 Q4_1 共用 nibble 解码
   helper、删除 block kernel/launcher）与 seq 方向 weight reuse。
-- quant type ID 与 block geometry 暂住 public `kernel/dequant.h`（CPU dequant API）；
-  `kernel.h` ABI 落地时拆到独立的 header-only type contract，由 CPU/CUDA 共同依赖。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？

@@ -3,18 +3,6 @@
 
 namespace instinct::kernel {
 namespace {
-struct Layout { std::size_t block; std::size_t bytes; };
-Layout layout(std::int32_t type) {
-    switch (type) {
-        case kTypeF32: return {1, 4};
-        case kTypeQ4_0: return {kQ4_0BlockSize, kQ4_0BlockBytes};
-        case kTypeQ4_1: return {kQ4_1BlockSize, kQ4_1BlockBytes};
-        case kTypeQ8_0: return {kQ8_0BlockSize, kQ8_0BlockBytes};
-        case kTypeQ5_K: return {kQ5_KBlockSize, kQ5_KBlockBytes};
-        case kTypeQ6_K: return {kQ6_KBlockSize, kQ6_KBlockBytes};
-        default: return {0, 0};
-    }
-}
 
 std::uint16_t le16(const std::uint8_t* p) {
     return static_cast<std::uint16_t>(p[0] | (p[1] << 8));
@@ -127,9 +115,6 @@ void dequant_q6_k(const std::uint8_t* block, float* out) {
 }
 }  // namespace
 
-std::size_t dequant_block_size(std::int32_t type) { return layout(type).block; }
-std::size_t dequant_block_bytes(std::int32_t type) { return layout(type).bytes; }
-
 DequantBlockFn dequant_block_fn(std::int32_t type) {
     switch (type) {
         case kTypeQ4_0: return dequant_q4_0;
@@ -142,16 +127,17 @@ DequantBlockFn dequant_block_fn(std::int32_t type) {
 }
 
 bool dequantize(std::int32_t type, const void* src, std::size_t elements, float* dst) {
-    const Layout l = layout(type);
-    if (l.block == 0 || elements % l.block != 0) return false;
+    const std::size_t block = quant_block_size(type);
+    const std::size_t bytes = quant_block_bytes(type);
+    if (block == 0 || elements % block != 0) return false;
     if (type == kTypeF32) {
         std::memcpy(dst, src, elements * sizeof(float));
         return true;
     }
     const DequantBlockFn fn = dequant_block_fn(type);
-    const auto* block = static_cast<const std::uint8_t*>(src);
-    for (std::size_t i = 0; i < elements; i += l.block, block += l.bytes) {
-        fn(block, dst + i);
+    const auto* block_ptr = static_cast<const std::uint8_t*>(src);
+    for (std::size_t i = 0; i < elements; i += block, block_ptr += bytes) {
+        fn(block_ptr, dst + i);
     }
     return true;
 }

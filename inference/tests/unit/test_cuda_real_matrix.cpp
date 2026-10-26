@@ -1,10 +1,11 @@
 #include "kernel/cuda/linear.h"
 
 #include "cuda_fixture.h"
-#include "kernel/dequant.h"
 #include "kernel/ops.h"
+#include "kernel/quant.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
+#include "runtime/cuda/device_matrix.h"
 
 #include <chrono>
 #include <cstddef>
@@ -41,25 +42,24 @@ void check_tensor(const instinct::loader::GgufModel& gguf,
         std::chrono::duration<double>(std::chrono::steady_clock::now() - cpu_start)
             .count();
 
-    instinct::test::DeviceBuffer device_weight;
+    instinct::runtime::cuda::DeviceMatrix device_weight;
     instinct::test::DeviceBuffer device_x;
     instinct::test::DeviceBuffer device_y;
     const std::size_t x_bytes = x.size() * sizeof(float);
     const std::size_t y_bytes = expected.size() * sizeof(float);
-    CHECK(device_weight.allocate(view->bytes));
     CHECK(device_x.allocate(x_bytes));
     CHECK(device_y.allocate(y_bytes));
     const auto upload_start = std::chrono::steady_clock::now();
-    CHECK(device_weight.upload(view->data, view->bytes));
+    CHECK(device_weight.upload(view->data, tensor->type, out_dim, in_dim));
     CHECK(device_x.upload(x.data(), x_bytes));
     const double upload_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - upload_start)
             .count();
     auto gpu_linear = [&] {
         return instinct::kernel::cuda::linear(
-            device_weight.data(), tensor->type,
-            static_cast<const float*>(device_x.data()), 1, out_dim, in_dim,
-            static_cast<float*>(device_y.data()));
+            device_weight.data(), device_weight.type(),
+            static_cast<const float*>(device_x.data()), 1, device_weight.out_dim(),
+            device_weight.in_dim(), static_cast<float*>(device_y.data()));
     };
     CHECK(gpu_linear() == instinct::kernel::cuda::Status::Ok);  // warm-up
     const auto gpu_start = std::chrono::steady_clock::now();
