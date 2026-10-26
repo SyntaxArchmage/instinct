@@ -3,6 +3,7 @@
 #include "frontend/session.h"
 #include "frontend/types.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <optional>
@@ -41,8 +42,14 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
         if (error != nullptr) *error = exception.what();
         return std::nullopt;
     }
-    if (!session->prefill(request.prompt, request.prompt_len, true, error)) {
-        return std::nullopt;
+    // Intermediate prompt chunks skip the final norm and lm_head.
+    constexpr int kPrefillChunk = 64;
+    for (int begin = 0; begin < request.prompt_len; begin += kPrefillChunk) {
+        const int count = std::min(kPrefillChunk, request.prompt_len - begin);
+        const bool last = begin + count == request.prompt_len;
+        if (!session->prefill(request.prompt + begin, count, last, error)) {
+            return std::nullopt;
+        }
     }
 
     while (!session->finished()) {

@@ -55,4 +55,7 @@ const char* ggml_type_name(std::int32_t type);
 // Byte size of a tensor for known block layouts. nullopt for unknown types or
 // a shape that cannot be sized.
 std::optional<std::uint64_t> tensor_byte_size(const GgufTensor& tensor);
+
+// tokenizer.ggml.eos_token_id as int32, or -1 when absent/out of range.
+std::int32_t eos_token_id(const GgufModel& model);
 }  // namespace instinct::loader

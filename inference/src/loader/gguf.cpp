@@ -310,6 +310,16 @@ const GgufTensor* GgufModel::find_tensor(std::string_view name) const {
     return nullptr;
 }
 
+std::int32_t eos_token_id(const GgufModel& model) {
+    const GgufValue* value = model.find("tokenizer.ggml.eos_token_id");
+    if (value == nullptr || value->type != GgufType::U32) return -1;
+    const auto id = std::get<std::uint64_t>(value->scalar);
+    if (id > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+        return -1;
+    }
+    return static_cast<std::int32_t>(id);
+}
+
 std::optional<std::uint64_t> tensor_byte_size(const GgufTensor& tensor) {
     const TypeInfo* info = type_info(tensor.type);
     if (info == nullptr) return std::nullopt;

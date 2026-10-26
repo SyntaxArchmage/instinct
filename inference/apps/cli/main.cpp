@@ -2,12 +2,11 @@
 // Text tokenization is not wired yet; prompt and output are token IDs.
 
 #include "frontend/generate.h"
+#include "frontend/parse.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
 #include "qwen3.8-27b/model.h"
 
-#include <cerrno>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,7 +16,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
-#include <variant>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -35,64 +34,23 @@ void usage() {
         "  --logits-out FILE    dump last-token logits and exit (parity mode)\n");
 }
 
-bool parse_int_prefix(const char* text, char** end, long min, long max, long* value) {
-    if (text == nullptr) return false;
-    errno = 0;
-    char* parsed_end = nullptr;
-    const long parsed = std::strtol(text, &parsed_end, 10);
-    if (parsed_end == text || errno != 0 || parsed < min || parsed > max) return false;
-    *end = parsed_end;
-    *value = parsed;
-    return true;
-}
-
 bool parse_long(const char* text, long min, long max, long* value) {
-    char* end = nullptr;
-    long parsed = 0;
-    if (!parse_int_prefix(text, &end, min, max, &parsed) || *end != '\0') return false;
-    *value = parsed;
-    return true;
+    return text != nullptr &&
+           instinct::frontend::parse_integer(std::string_view(text), min, max, value);
 }
 
 bool parse_double(const char* text, double min, double max, double* value) {
-    if (text == nullptr) return false;
-    char* end = nullptr;
-    errno = 0;
-    const double parsed = std::strtod(text, &end);
-    if (end == text || *end != '\0' || errno != 0 || !std::isfinite(parsed) ||
-        parsed < min || parsed > max) {
-        return false;
-    }
-    *value = parsed;
-    return true;
+    return text != nullptr &&
+           instinct::frontend::parse_float(std::string_view(text), min, max, value);
 }
 
 bool parse_unsigned(const char* text, std::uint64_t* value) {
-    if (text == nullptr || *text == '-') return false;
-    char* end = nullptr;
-    errno = 0;
-    const unsigned long long parsed = std::strtoull(text, &end, 10);
-    if (end == text || *end != '\0' || errno != 0) return false;
-    *value = static_cast<std::uint64_t>(parsed);
-    return true;
+    return text != nullptr && instinct::frontend::parse_unsigned(text, value);
 }
 
 // Keep this grammar in sync with benchmark/tool/llama_logits.cpp.
 bool parse_tokens(const char* text, std::vector<std::int32_t>* tokens) {
-    if (text == nullptr) return false;
-    constexpr long kMaxToken = std::numeric_limits<std::int32_t>::max();
-    const char* cursor = text;
-    while (true) {
-        char* end = nullptr;
-        long value = 0;
-        if (!parse_int_prefix(cursor, &end, 0, kMaxToken, &value)) return false;
-        tokens->push_back(static_cast<std::int32_t>(value));
-        if (*end == '\0') break;
-        if (*end != ',') return false;
-        cursor = end + 1;
-        if (*cursor == '\0') return false;
-    }
-    return !tokens->empty();
+    return text != nullptr && instinct::frontend::parse_tokens(text, tokens);
 }
 }  // namespace
 
@@ -195,14 +153,7 @@ int main(int argc, char** argv) {
         }
 
         if (!eos_set) {
-            const auto* value = gguf->find("tokenizer.ggml.eos_token_id");
-            if (value != nullptr && value->type == instinct::loader::GgufType::U32) {
-                const auto id = std::get<std::uint64_t>(value->scalar);
-                if (id <= static_cast<std::uint64_t>(
-                              std::numeric_limits<std::int32_t>::max())) {
-                    eos_token = static_cast<std::int32_t>(id);
-                }
-            }
+            eos_token = instinct::loader::eos_token_id(*gguf);
         }
 
         const instinct::frontend::GenerateRequest request{
@@ -230,14 +181,8 @@ int main(int argc, char** argv) {
         for (const std::int32_t token : result->tokens) std::printf(" %d", token);
         std::printf("\nlogprobs:");
         for (const float logprob : result->logprobs) std::printf(" %.6f", logprob);
-        const char* finish = "unknown";
-        switch (result->finish_reason) {
-            case instinct::frontend::FinishReason::Eos: finish = "eos"; break;
-            case instinct::frontend::FinishReason::MaxTokens: finish = "max_tokens"; break;
-            case instinct::frontend::FinishReason::Cancelled: finish = "cancelled"; break;
-            case instinct::frontend::FinishReason::None: break;
-        }
-        std::printf("\nfinish: %s\n", finish);
+        std::printf("\nfinish: %s\n",
+                    instinct::frontend::finish_reason_name(result->finish_reason));
     } catch (const std::exception& error) {
         std::fprintf(stderr, "error: %s\n", error.what());
         return 1;

@@ -65,9 +65,37 @@ chunked prefill 与 step 级控制。
 `stream: <token> <logprob> [done]` 并 flush stdout；最终打印完整 tokens/logprobs 与
 finish reason。
 
+### 4. HTTP/SSE server
+
+`inference/apps/server/` 提供 `instinct-server --model <gguf> [--host 127.0.0.1]
+[--port 8080]`。wire format 在 `frontend/http.h`，socket loop 与 model binding 在
+`apps/server`。这是 **token-ID 内部协议**，不是 OpenAI-compatible schema：
+
+```text
+GET  /health
+GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
+                  [&top_p=1][&seed=0][&eos=<GGUF EOS>][&stream=0]
+```
+
+- query 值是明文数字/逗号列表，不做 percent-decoding；POST body 被忽略，参数必须在
+  query string 里。request header 上限 64 KiB。
+- 非 stream 返回 `application/json`，finish reason 只可能是 `eos` 或 `max_tokens`：
+  `{"tokens":[...],"logprobs":[...],"finish_reason":"..."}`。
+- `stream=1` 返回 `text/event-stream`；每个 token 一个
+  `data: {"token":...,"logprob":...,"done":...}`，最后
+  `data: {"finish_reason":"eos|max_tokens|cancelled"}`。写客户端失败时 callback 返回
+  false，generation 记为 `cancelled`；generation 中途错误发
+  `data: {"error":"generation failed"}`。
+- `generate`/`generate_stream` 内部按 64 token 分块 prefill；单个 accept loop，一个
+  request 一个 Session；默认只监听 localhost，无 auth/TLS。
+
 ## Tradeoffs
 
-- 单 sequence、无 batching/scheduler；HTTP/SSE 层需要在每个 request 持有一个 Session。
+- 单 sequence、无 batching/scheduler；每个 HTTP request 持有一个 Session。
+- server 单 accept loop、顺序处理 request；长 prompt/生成会阻塞其他连接，不能直接
+  暴露到公网。
+- query-only 的 token-ID 协议是内部 transport；OpenAI-compatible schema 需要 tokenizer
+  与 JSON request body，后续替换。
 - Session 是 frontend 的 single-sequence facade；M4 scheduler 负责多 sequence 调度与
   block manager，`ModelState` ownership 何时迁移到 runtime allocator 见 OPEN。
 - callback 是同步的；慢客户端会拖住 generation，后续需要 backpressure/异步队列。
@@ -81,14 +109,15 @@ finish reason。
 | 方案 | 否决原因 |
 |---|---|
 | 只保留 one-shot `generate` | 无法 streaming、chunked prompt 或取消 |
-| 先做 HTTP/SSE server | tokenizer 未批准，协议层没有可用的文本输入 |
+| 在 Session/streaming 之前先做 HTTP server | 没有可复用的 per-request 状态机与取消语义 |
 | Session 内加锁/线程安全 | state 属于一条 sequence；并发应由每请求一个 Session + scheduler 负责 |
 | callback 返回 void | 调用方无法主动停止，serving 无法取消 |
 
 ## OPEN
 
-- HTTP/SSE transport 与 OpenAI-compatible schema 何时接入。
+- OpenAI-compatible schema（JSON request body、文本 prompt）何时接入；依赖 tokenizer。
+- auth/TLS：独立于 tokenizer，何时需要由部署方式决定。
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
-- per-request Session 生命周期、streaming backpressure 与取消延迟。
+- server 的并发 accept、keep-alive、per-request Session 生命周期、backpressure 与取消延迟。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。

@@ -31,4 +31,14 @@ struct GenerateResult {
     std::vector<float> logprobs;
     FinishReason finish_reason = FinishReason::None;
 };
+
+inline const char* finish_reason_name(FinishReason reason) {
+    switch (reason) {
+        case FinishReason::Eos: return "eos";
+        case FinishReason::MaxTokens: return "max_tokens";
+        case FinishReason::Cancelled: return "cancelled";
+        case FinishReason::None: break;
+    }
+    return "none";
+}
 }  // namespace instinct::frontend

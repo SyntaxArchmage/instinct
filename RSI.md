@@ -31,7 +31,7 @@ MVP 依赖顺序（从上往下取第一个未完成项，不要跳步）：
 3. forward：单层 → 整模型（CPU reference 优先，输入 token id，不依赖 tokenizer）
 4. sampler + per-token logprob
 5. tokenizer + chat template（需要新依赖时会先停下来报告）
-6. CLI / OpenAI-compatible server
+6. CLI / internal token-ID HTTP/SSE server（OpenAI-compatible schema 待 tokenizer）
 7. benchmark：与 llama.cpp 同文件对照
 
 B. 实现

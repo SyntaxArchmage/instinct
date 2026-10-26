@@ -73,7 +73,7 @@ vendor 时必须记录 license 与来源（Apache-2.0 项目可收 MIT / BSD-3�
 
 | 组件 | MVP 只做 | 终态 |
 |---|---|---|
-| `inference` | **hot model = Qwen3.8-27B**、GGUF Q4_0 混合精度（见 quant 行）、Tier A only、CLI + OpenAI 兼容 server、per-token logprob | 多模型、多 quant、Tier B |
+| `inference` | **hot model = Qwen3.8-27B**、GGUF Q4_0 混合精度（见 quant 行）、Tier A only、CLI + 内部 token-ID HTTP/SSE server、per-token logprob；OpenAI-compatible schema 待 tokenizer | 多模型、多 quant、Tier B |
 | `benchmark` | llama.cpp baseline 可复现 | exllamav3 / vLLM |
 | `rsi/inference` | 人工给候选 → measure → parity → store → promote | 自动搜索 |
 | `harness` | **仅 pi** | dsh / claude / opencode / … |
@@ -127,7 +127,7 @@ Tier B megakernel、finetune 实现、pi 之外的 harness、第二个模型、R
 | quant | 覆盖 hot model 实际用到的类型：`F32` 直通 + **`Q4_0` / `Q4_1` / `Q5_K` / `Q6_K` / `Q8_0`**；其余 post-MVP | 实测 27B Q4_0 GGUF 含 456 个 F32、352 Q4_0、48 Q5_K、8 Q4_1、1 Q8_0、1 Q6_K，混合精度是常态而非例外 |
 | GDN | **port llama.cpp `gated_delta_net` 语义**做正确性实现；croqtile 版本作为后续 Tier B | vendor 稳定优先 |
 | tokenizer | **HF `tokenizers` C ABI（Apache-2.0）** | 248k vocab 自研 BPE 不划算 |
-| frontend MVP | model-agnostic generation template + Session/streaming + token-id CLI；request 校验与 `SamplingParams → SamplerConfig` 映射在 frontend，CLI 只绑定 qwen38 `Model` | 先跑通 serving 与 llama.cpp parity，不阻塞在 tokenizer |
+| frontend MVP | model-agnostic generation template + Session/streaming + token-id CLI + internal token-ID HTTP/SSE server；request 校验与 `SamplingParams → SamplerConfig` 映射在 frontend，CLI/server 只绑定 qwen38 `Model` | 先跑通 serving 与 llama.cpp parity，不阻塞在 tokenizer；OpenAI schema 后补 |
 | chat template | `inference/models/qwen3.8-27b/` 内**预编译该模型模板**；不做通用 Jinja 引擎 | MVP 只服务一个模型 |
 | adapter load | **MVP 不做**，只保留 `contract/adapter.v1` schema | finetune 不在 MVP |
 | fine-tune bring-up（P1，不在 MVP） | **Qwen3.8-27B + bf16 LoRA，在 H800 80 GB 上**；QLoRA 留到 consumer 阶段；不降到 0.8B | bf16 避免 Qwen3.8 的量化差异；H800 显存足够 |
@@ -153,9 +153,11 @@ finetune ──读/写──► contract   (只经文件，不链接)
 
 frontend 的 generation loop 是对 `ModelT` 的 duck-typed template，不 include 具体 model；
 `qwen3.8-27b` 的绑定只发生在 CLI/app 层。request 校验、EOS 停止、`SamplingParams` 到
-`SamplerConfig` 的映射都在 frontend。CLI 走 `generate`/`generate_stream`；server 可直接
-持有每 request 一个 `Session`（chunked prefill + step），见
-[16](16-serving-session.md)。
+`SamplerConfig` 的映射都在 frontend。CLI 走 `generate`/`generate_stream`；server
+（`apps/server`）为每 request 持有一个 `Session`（chunked prefill + step），内部仍是
+token-ID HTTP/SSE。HTTP/SSE wire format 在 `frontend/http.h`，socket loop 与 model
+binding 在 `apps/server`；OpenAI-compatible schema 见
+[16](16-serving-session.md) OPEN。
 
 两条不可违反的规则：
 

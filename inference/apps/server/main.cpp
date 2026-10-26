@@ -1,0 +1,363 @@
+// Minimal token-ID HTTP/SSE server. This is an internal transport until the
+// tokenizer and OpenAI-compatible schema land.
+
+#include "frontend/generate.h"
+#include "frontend/http.h"
+#include "loader/file.h"
+#include "loader/gguf.h"
+#include "qwen3.8-27b/model.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <string>
+#include <string_view>
+
+namespace {
+constexpr std::size_t kMaxRequest = 64 * 1024;
+
+void usage() {
+    std::fprintf(
+        stderr,
+        "usage: instinct-server --model <gguf> [options]\n"
+        "  --host ADDR          default 127.0.0.1\n"
+        "  --port PORT          default 8080\n"
+        "endpoints:\n"
+        "  GET /health\n"
+        "  GET|POST /generate?tokens=1,2&max_new_tokens=8[&stream=1]\n");
+}
+
+const char* reason_phrase(int status) {
+    switch (status) {
+        case 200: return "OK";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 413: return "Payload Too Large";
+        case 500: return "Internal Server Error";
+        default: return "Error";
+    }
+}
+
+bool send_all(int fd, std::string_view data) {
+    while (!data.empty()) {
+        const ssize_t written = send(fd, data.data(), data.size(), MSG_NOSIGNAL);
+        if (written < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (written == 0) return false;
+        data.remove_prefix(static_cast<std::size_t>(written));
+    }
+    return true;
+}
+
+bool send_response(int fd, int status, const char* content_type, std::string_view body) {
+    std::string response;
+    response.reserve(160 + body.size());
+    response += "HTTP/1.1 ";
+    response += std::to_string(status);
+    response += ' ';
+    response += reason_phrase(status);
+    response += "\r\nContent-Type: ";
+    response += content_type;
+    response += "\r\nContent-Length: ";
+    response += std::to_string(body.size());
+    response += "\r\nConnection: close\r\n\r\n";
+    response.append(body);
+    return send_all(fd, response);
+}
+
+void send_error(int fd, int status, std::string_view message) {
+    std::string body(message);
+    body += '\n';
+    (void)send_response(fd, status, "text/plain", body);
+}
+
+int read_request(int fd, std::string* request) {
+    char buffer[4096];
+    std::size_t search = 0;
+    while (request->size() < kMaxRequest) {
+        const ssize_t received = recv(fd, buffer, sizeof buffer, 0);
+        if (received == 0) return 400;
+        if (received < 0) {
+            if (errno == EINTR) continue;
+            return 400;
+        }
+        request->append(buffer, static_cast<std::size_t>(received));
+        const std::size_t header_end = request->find("\r\n\r\n", search);
+        if (header_end != std::string::npos) return 0;
+        search = request->size() >= 3 ? request->size() - 3 : 0;
+    }
+    return 413;
+}
+
+bool parse_request_line(std::string_view request, std::string_view* method,
+                        std::string_view* path, std::string_view* query) {
+    const std::size_t line_end = request.find("\r\n");
+    const std::string_view line = request.substr(0, line_end);
+    const std::size_t first = line.find(' ');
+    const std::size_t second = line.rfind(' ');
+    if (first == std::string_view::npos || second == std::string_view::npos ||
+        first == second) {
+        return false;
+    }
+    *method = line.substr(0, first);
+    const std::string_view target = line.substr(first + 1, second - first - 1);
+    const std::size_t question = target.find('?');
+    *path = target.substr(0, question);
+    *query = question == std::string_view::npos ? std::string_view{}
+                                                : target.substr(question + 1);
+    return true;
+}
+
+bool validate_request(const instinct::frontend::GenerateRequest& request,
+                      const instinct::models::qwen38::Config& config,
+                      std::string* error) {
+    const auto vocab = static_cast<std::int64_t>(config.vocab_size);
+    const auto context = static_cast<std::int64_t>(config.context_length);
+    if (request.eos_token >= vocab) {
+        *error = "eos_token is out of range";
+        return false;
+    }
+    if (static_cast<std::int64_t>(request.prompt_len) + request.max_new_tokens > context) {
+        *error = "prompt + max_new_tokens exceeds context_length";
+        return false;
+    }
+    for (int i = 0; i < request.prompt_len; ++i) {
+        if (request.prompt[i] < 0 || request.prompt[i] >= vocab) {
+            *error = "prompt token is out of range";
+            return false;
+        }
+    }
+    return true;
+}
+
+void handle_generate(int fd, const instinct::models::qwen38::Model& model,
+                     std::int32_t eos_token, std::string_view query) {
+    using instinct::frontend::FinishReason;
+    using instinct::frontend::GenerateRequest;
+    using instinct::frontend::StepResult;
+
+    std::string error;
+    const auto parsed = instinct::frontend::parse_generate_query(query, eos_token, &error);
+    if (!parsed) {
+        send_error(fd, 400, error);
+        return;
+    }
+    const GenerateRequest request{parsed->tokens.data(),
+                                  static_cast<int>(parsed->tokens.size()),
+                                  parsed->max_new_tokens, parsed->eos_token,
+                                  parsed->sampling};
+    if (!validate_request(request, model.config(), &error)) {
+        send_error(fd, 400, error);
+        return;
+    }
+
+    bool stream_started = false;
+    try {
+        if (!parsed->stream) {
+            const auto result = instinct::frontend::generate(model, request, &error);
+            if (!result) {
+                send_error(fd, 500, error);
+                return;
+            }
+            (void)send_response(fd, 200, "application/json",
+                                instinct::frontend::json_generate_result(*result));
+            return;
+        }
+
+        if (!send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                          "Cache-Control: no-cache\r\nConnection: close\r\n\r\n")) {
+            return;
+        }
+        stream_started = true;
+        std::string event;
+        event.reserve(64);
+        const auto result = instinct::frontend::generate_stream(
+            model, request,
+            [&](const StepResult& step) {
+                instinct::frontend::append_sse_token_event(event, step);
+                return send_all(fd, event);
+            },
+            &error);
+        if (!result) {
+            std::fprintf(stderr, "stream failed: %s\n", error.c_str());
+            (void)send_all(fd, "data: {\"error\":\"generation failed\"}\n\n");
+            return;
+        }
+        (void)send_all(fd, instinct::frontend::sse_finish_event(result->finish_reason));
+    } catch (const std::exception& exception) {
+        if (stream_started) {
+            (void)send_all(fd, "data: {\"error\":\"internal error\"}\n\n");
+        } else {
+            send_error(fd, 500, exception.what());
+        }
+    }
+}
+
+void handle_client(int fd, const instinct::models::qwen38::Model& model,
+                   std::int32_t eos_token) {
+    timeval timeout{};
+    timeout.tv_sec = 10;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    timeout.tv_sec = 30;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+    const int nodelay = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
+
+    std::string request;
+    const int read_status = read_request(fd, &request);
+    if (read_status != 0) {
+        send_error(fd, read_status, "invalid request");
+        return;
+    }
+
+    std::string_view method;
+    std::string_view path;
+    std::string_view query;
+    if (!parse_request_line(request, &method, &path, &query)) {
+        send_error(fd, 400, "malformed request line");
+        return;
+    }
+    if (path == "/health") {
+        if (method != "GET") {
+            send_error(fd, 405, "use GET");
+            return;
+        }
+        (void)send_response(fd, 200, "text/plain", "ok\n");
+        return;
+    }
+    if (path != "/generate") {
+        send_error(fd, 404, "unknown path");
+        return;
+    }
+    if (method != "GET" && method != "POST") {
+        send_error(fd, 405, "use GET or POST");
+        return;
+    }
+    handle_generate(fd, model, eos_token, query);
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    const char* model_path = nullptr;
+    const char* host = "127.0.0.1";
+    long port = 8080;
+
+    for (int i = 1; i < argc; ++i) {
+        const char* option = argv[i];
+        auto value = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
+        if (std::strcmp(option, "--model") == 0) {
+            model_path = value();
+            if (model_path == nullptr) {
+                usage();
+                return 2;
+            }
+        } else if (std::strcmp(option, "--host") == 0) {
+            host = value();
+            if (host == nullptr) {
+                usage();
+                return 2;
+            }
+        } else if (std::strcmp(option, "--port") == 0) {
+            const char* text = value();
+            long parsed = 0;
+            if (text == nullptr ||
+                !instinct::frontend::parse_integer(text, 1, 65535, &parsed)) {
+                usage();
+                return 2;
+            }
+            port = parsed;
+        } else if (std::strcmp(option, "--help") == 0 || std::strcmp(option, "-h") == 0) {
+            usage();
+            return 0;
+        } else {
+            std::fprintf(stderr, "error: unknown option: %s\n", option);
+            usage();
+            return 2;
+        }
+    }
+    if (model_path == nullptr) {
+        usage();
+        return 2;
+    }
+
+    try {
+        const std::filesystem::path path(model_path);
+        instinct::loader::GgufError gguf_error;
+        const auto gguf = instinct::loader::parse_gguf(path, &gguf_error);
+        if (!gguf) {
+            std::fprintf(stderr, "gguf: %s\n", gguf_error.message.c_str());
+            return 1;
+        }
+        instinct::loader::MappedFile file(path);
+        std::string error;
+        auto model = instinct::models::qwen38::Model::load(*gguf, file, &error);
+        if (!model) {
+            std::fprintf(stderr, "model: %s\n", error.c_str());
+            return 1;
+        }
+        const std::int32_t eos_token = instinct::loader::eos_token_id(*gguf);
+
+        in_addr address{};
+        if (inet_pton(AF_INET, host, &address) != 1) {
+            std::fprintf(stderr, "error: invalid IPv4 host: %s\n", host);
+            return 1;
+        }
+        const int listener = socket(AF_INET, SOCK_STREAM, 0);
+        if (listener < 0) {
+            std::perror("socket");
+            return 1;
+        }
+        const int reuse = 1;
+        (void)setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+        sockaddr_in endpoint{};
+        endpoint.sin_family = AF_INET;
+        endpoint.sin_addr = address;
+        endpoint.sin_port = htons(static_cast<std::uint16_t>(port));
+        if (bind(listener, reinterpret_cast<sockaddr*>(&endpoint), sizeof endpoint) != 0) {
+            std::perror("bind");
+            close(listener);
+            return 1;
+        }
+        if (listen(listener, 16) != 0) {
+            std::perror("listen");
+            close(listener);
+            return 1;
+        }
+        std::fprintf(stderr, "instinct-server listening on http://%s:%ld\n", host, port);
+
+        while (true) {
+            const int client = accept(listener, nullptr, nullptr);
+            if (client < 0) {
+                if (errno == EINTR) continue;
+                std::perror("accept");
+                break;
+            }
+            try {
+                handle_client(client, *model, eos_token);
+            } catch (const std::exception& exception) {
+                std::fprintf(stderr, "request failed: %s\n", exception.what());
+                send_error(client, 500, "internal error");
+            }
+            close(client);
+        }
+        close(listener);
+    } catch (const std::exception& exception) {
+        std::fprintf(stderr, "error: %s\n", exception.what());
+        return 1;
+    }
+    return 0;
+}
