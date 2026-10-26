@@ -144,6 +144,7 @@ fused op 在测量证明需要后再加。
 | `instinct_kernel` | host API + dispatch + cpu reference | always |
 | `instinct_kernel_cuda` | CUDA sources；arch 由 `CMAKE_CUDA_ARCHITECTURES` 指定（bring-up 默认 90） | `INSTINCT_WITH_CUDA=ON` |
 | `instinct_runtime_cuda` | runtime-owned CUDA device material（bring-up） | `INSTINCT_WITH_CUDA=ON` |
+| `instinct_models_cuda` | Qwen device block composition（bring-up：SwiGLU MLP） | `INSTINCT_WITH_CUDA=ON` |
 | `instinct_kernel_generated` | croqtile 产物 + launcher | 显式开启 |
 
 CUDA 路径要求 CMake >= 3.18（`FindCUDAToolkit` / `CMAKE_CUDA_ARCHITECTURES`）；
@@ -221,6 +222,13 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `Unsupported`，hidden 不整除 unit 返回 `Error`。Q8_0 目前只由 synthetic parity
   覆盖，等 MTP binding。`test_cuda_embedding` 覆盖六种类型、重复 token、
   invalid/unsupported。
+- `models/qwen3.8-27b/cuda/swiglu_mlp`：device SwiGLU MLP block。`DeviceMlpWeights`
+  上传 gate/up/down 三个 `DeviceMatrix` 与 post-attention norm；`DeviceMlpWorkspace`
+  在首次 forward 时按 seq lazy reserve（grow-only，更小 seq 复用大 buffer）。组合
+  rms_norm → gate/up linear → silu + mul（out alias b）→ down linear → residual_add
+  （out 可 alias x）。synthetic（Q4_0/Q4_0/Q4_1）与真实 27B `blk.0`（seq=2）parity
+  均为 atol/rtol 1e-4；真实 block test 是 manual/local（`INSTINCT_TEST_MODEL` 未设置
+  时 skip 77）。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -240,9 +248,11 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 1. 剩余的 device residency policy：`DeviceMatrix` 已是 `MatrixView` 的 device 侧 owning
    对应物；还需决定哪些 tensor 常驻、upload 时机与 lifetime（见 OPEN；binding policy
    位置见 [11](11-prefill-forward.md) OPEN）。
-2. device block 组合：主层 forward 的 v1 算子已有 CUDA shim（standalone `dequantize`
-   除外）；用它们拼 full-attention / GDN / SwiGLU block。GDN alpha 的 broadcast
-   bias-add/scale 尚未纳入 op set，需补 op 或 fuse；attention decode 形状待优化。
+2. device block 组合：SwiGLU MLP block 已完成；还需 full-attention 与 GDN block。
+   full-attention 的 per-head Q/K norm 与 output gate 都需要 head-aware/strided 视图
+   （参考 `l2_normalize_heads` 的 rows/groups/dim/stride），不能把 stride 算术放进
+   models；GDN alpha 的 broadcast bias-add/scale 尚未纳入 op set。attention decode
+   形状待优化。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
    `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
 4. 接 model binding，并保持 CPU fallback。
@@ -265,6 +275,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   不需要 workspace。CUDA attention 的 online softmax 不需要 scratch，但 warp-per-
   (query, head) 不复用 K/V：prefill 的 K/V 读取量随 q tile 放大，decode 的并行度受
   `q_len*heads` 限制。
+- device block composition 目前每个 op 都同步调用；stream policy 落地前，每个 block
+  约有 7 次 default-stream sync。
 
 ## Rejected alternatives
 
@@ -288,4 +300,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - attention/gdn_step 的 C ABI 形状：CPU attention 需要 kv_len scratch、gdn_step 是
   per-head + scratch；CUDA attention 用 online softmax、gdn_step batched heads 且无
   scratch。
+- device model 的 forward assembly 归属：CPU `Model` 在 `instinct_models`，device block
+  在 `instinct_models_cuda`（依赖 `instinct_models`）；要么做依赖倒置/backend 接口，
+  要么在 models_cuda 单独 assembly，避免复制两套 forward。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？

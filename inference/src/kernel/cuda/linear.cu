@@ -109,6 +109,19 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
 }
 }  // namespace
 
+bool linear_supports(std::int32_t w_type) {
+    switch (w_type) {
+        case kTypeF32:
+        case kTypeQ4_0:
+        case kTypeQ4_1:
+        case kTypeQ5_K:
+        case kTypeQ6_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
               int out_dim, int in_dim, float* y) {
     if (weight == nullptr || x == nullptr || y == nullptr || seq <= 0 || out_dim <= 0 ||

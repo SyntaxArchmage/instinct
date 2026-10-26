@@ -43,6 +43,13 @@ add_library(instinct_models STATIC
 target_include_directories(instinct_models PUBLIC models)
 target_link_libraries(instinct_models PUBLIC instinct_loader instinct_kernel PRIVATE instinct_warnings)
 
+if(INSTINCT_WITH_CUDA)
+  add_library(instinct_models_cuda STATIC models/qwen3.8-27b/cuda/swiglu_mlp.cu)
+  target_include_directories(instinct_models_cuda PRIVATE models src include)
+  target_link_libraries(instinct_models_cuda PUBLIC instinct_models instinct_kernel_cuda
+                        instinct_runtime_cuda PRIVATE CUDA::cudart instinct_warnings)
+endif()
+
 add_library(instinct_frontend INTERFACE)
 target_include_directories(instinct_frontend INTERFACE include)
 target_link_libraries(instinct_frontend INTERFACE instinct_runtime)
@@ -108,6 +115,15 @@ if(BUILD_TESTING)
                           CUDA::cudart instinct_warnings)
     add_test(NAME kernel.cuda_real_matrix COMMAND test_cuda_real_matrix)
     set_tests_properties(kernel.cuda_real_matrix PROPERTIES SKIP_RETURN_CODE 77)
+
+    foreach(name cuda_swiglu_mlp cuda_real_mlp)
+      set(target test_${name})
+      add_executable(${target} tests/unit/${target}.cpp)
+      target_include_directories(${target} PRIVATE src)
+      target_link_libraries(${target} PRIVATE instinct_models_cuda instinct_warnings)
+      add_test(NAME models.${name} COMMAND ${target})
+      set_tests_properties(models.${name} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
   endif()
 
   add_executable(test_qwen38_config tests/unit/test_qwen38_config.cpp)
