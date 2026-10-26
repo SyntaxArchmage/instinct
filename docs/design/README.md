@@ -27,12 +27,10 @@
 
 ## Open questions
 
-- CUDA backend 的 allocator 与 stream 设计（见 08）？
-- model-level CUDA weight residency / upload lifetime（机制见 08，binding policy 见 11）？
+- CUDA backend 的 allocator/stream 与 weight streaming（见 08）？
 - CUDA attention 的 decode split-KV、GDN token-serial prefill 与 RoPE table
   step-level cache（见 08）？
 - attention/gdn_step 的 C ABI 形状（见 08）？
-- device model 的 forward assembly 归属与 `instinct_models_cuda` 依赖方向（见 08）？
 - strided CUDA shim 与 contiguous C ABI 的映射（见 08）？
 - C ABI 版本化：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
 - `benchmark-tool` 是否需要 `baseline` 子命令，还是性能基线完全留给 shell 脚本？

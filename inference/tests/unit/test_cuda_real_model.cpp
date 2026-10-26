@@ -1,0 +1,94 @@
+#include "qwen3.8-27b/cuda/model.h"
+
+#include "cuda_fixture.h"
+#include "qwen3.8-27b/model.h"
+#include "loader/file.h"
+#include "loader/gguf.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+std::pair<double, double> logits_diff(const std::vector<float>& actual,
+                                      const std::vector<float>& expected) {
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        const double diff =
+            std::fabs(static_cast<double>(actual[i]) - expected[i]);
+        max_abs = std::max(max_abs, diff);
+        max_rel = std::max(max_rel, diff / (1.0 + std::fabs(expected[i])));
+    }
+    return {max_abs, max_rel};
+}
+
+void check_real_model() {
+    const char* path = std::getenv("INSTINCT_TEST_MODEL");
+    instinct::loader::GgufError gguf_error;
+    const auto gguf = instinct::loader::parse_gguf(std::filesystem::path(path),
+                                                   &gguf_error);
+    if (!gguf) throw std::runtime_error("parse_gguf: " + gguf_error.message);
+    instinct::loader::MappedFile file{std::filesystem::path(path)};
+
+    std::string error;
+    auto cpu_model = instinct::models::qwen38::Model::load(*gguf, file, &error);
+    if (!cpu_model) throw std::runtime_error("CPU Model::load: " + error);
+    auto device_model = instinct::models::qwen38::cuda::DeviceModel::load(
+        *gguf, file, &error);
+    if (!device_model) throw std::runtime_error("DeviceModel::load: " + error);
+    CHECK(device_model->config().vocab_size == cpu_model->config().vocab_size);
+    const int vocab = static_cast<int>(device_model->config().vocab_size);
+
+    const std::vector<std::int32_t> tokens = {1000, 1001, 1002, 1003};
+    const int seq = static_cast<int>(tokens.size());
+    auto cpu_state = cpu_model->new_state();
+    auto device_state = device_model->new_state();
+    std::vector<float> cpu_logits(vocab);
+    std::vector<float> device_logits(vocab);
+    if (!cpu_model->forward(tokens.data(), seq, &cpu_state, cpu_logits.data(),
+                            &error)) {
+        throw std::runtime_error("CPU forward: " + error);
+    }
+    if (!device_model->forward(tokens.data(), seq, &device_state,
+                               device_logits.data(), &error)) {
+        throw std::runtime_error("device forward: " + error);
+    }
+    const auto prefill_diff = logits_diff(device_logits, cpu_logits);
+    std::printf("real CUDA model prefill: seq=%d max_abs=%.6g max_rel=%.6g\n", seq,
+                prefill_diff.first, prefill_diff.second);
+    instinct::test::expect_close(device_logits, cpu_logits, "cuda real model prefill",
+                                 1e-3, 1e-3);
+
+    const std::int32_t next = 1004;
+    if (!cpu_model->decode(next, &cpu_state, cpu_logits.data(), &error)) {
+        throw std::runtime_error("CPU decode: " + error);
+    }
+    if (!device_model->decode(next, &device_state, device_logits.data(), &error)) {
+        throw std::runtime_error("device decode: " + error);
+    }
+    const auto decode_diff = logits_diff(device_logits, cpu_logits);
+    std::printf("real CUDA model decode: max_abs=%.6g max_rel=%.6g\n",
+                decode_diff.first, decode_diff.second);
+    instinct::test::expect_close(device_logits, cpu_logits, "cuda real model decode",
+                                 1e-3, 1e-3);
+    CHECK(device_state.length == seq + 1);
+    CHECK(cpu_state.length == seq + 1);
+}
+}  // namespace
+
+int main() {
+    if (std::getenv("INSTINCT_TEST_MODEL") == nullptr) {
+        std::printf("real CUDA model skipped (set INSTINCT_TEST_MODEL)\n");
+        return 77;
+    }
+    return instinct::test::run_cuda_test("CUDA real model", check_real_model);
+}

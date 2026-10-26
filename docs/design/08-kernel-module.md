@@ -145,7 +145,7 @@ fused op 在测量证明需要后再加。
 | `instinct_kernel` | host API + dispatch + cpu reference | always |
 | `instinct_kernel_cuda` | CUDA sources；arch 由 `CMAKE_CUDA_ARCHITECTURES` 指定（bring-up 默认 90） | `INSTINCT_WITH_CUDA=ON` |
 | `instinct_runtime_cuda` | runtime-owned CUDA device material（bring-up） | `INSTINCT_WITH_CUDA=ON` |
-| `instinct_models_cuda` | Qwen device block composition（bring-up：SwiGLU MLP、full-attention、GDN） | `INSTINCT_WITH_CUDA=ON` |
+| `instinct_models_cuda` | Qwen device block composition + device model assembly | `INSTINCT_WITH_CUDA=ON` |
 | `instinct_kernel_generated` | croqtile 产物 + launcher | 显式开启 |
 
 CUDA 路径要求 CMake >= 3.18（`FindCUDAToolkit` / `CMAKE_CUDA_ARCHITECTURES`）；
@@ -265,6 +265,15 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `gdn_scan`（一次 launch 扫完整 chunk）→ ssm_norm → silu+mul → ssm_out → residual_add。
   synthetic prefill/append/decode（out alias x）与真实 27B GDN layer 0（seq=2 + append）
   parity 均为 atol/rtol 1e-4；真实 test 是 manual/local（skip 77）。
+- `models/qwen3.8-27b/cuda/model`：full device model assembly。`DeviceModel::load` 把
+  embedding、64 个主层的 block 权重、output norm 与 lm_head 全部常驻 device（Q4_0
+  27B 约 15 GB）；`DeviceModelState` 每层持有 attention/GDN state，并持有 per-session
+  的 MLP/attention/GDN workspace、hidden/token/logits staging（`forward` 为 const，
+  无 mutable scratch）。block 写 hidden_b，MLP 写 hidden_a。`forward` 接收 host
+  tokens/logits，内部 H2D/D2H staging，host 侧校验 token range；失败后 state 标记
+  invalid，必须新建 state。支持 chunked prefill 与 decode，`state->length` 是 position
+  cursor。真实 27B prefill seq=4 + decode 1 token 与 CPU `Model` 对比，max_abs ≈2e-5
+  （测试 tolerance 1e-3）；manual/local（skip 77）。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -281,15 +290,14 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 
 有序 next steps：
 
-1. 剩余的 device residency policy：`DeviceMatrix` 已是 `MatrixView` 的 device 侧 owning
-   对应物；还需决定哪些 tensor 常驻、upload 时机与 lifetime（见 OPEN；binding policy
-   位置见 [11](11-prefill-forward.md) OPEN）。
-2. device block 组合：SwiGLU MLP、full-attention 与 GDN 均完成（synthetic 分块 +
-   真实 27B parity）；下一步做完整 device model assembly（embedding → layer loop →
-   final norm/lm_head，CPU fallback policy）。attention decode 形状待优化。
+1. 剩余的 device residency policy：`DeviceModel` 已一次 load 全主层权重；allocator/
+   stream 与 weight streaming/upload 时机仍 OPEN（binding policy 见
+   [11](11-prefill-forward.md) OPEN）。
+2. device model 接入 frontend：Session/server/benchmark 需要选择 CPU 或 CUDA model，
+   并定义 per-op / per-model CPU fallback policy；attention decode 与 GDN prefill 形状
+   待优化。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
-   `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
-4. 接 model binding，并保持 CPU fallback。
+4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。
 
 ## 明确不做（结构简化）
 
@@ -325,9 +333,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 
 ## OPEN
 
-- CUDA backend 的 allocator 与 stream 设计（归 runtime）。
-- model-level device weight residency：哪些 tensor 常驻、upload 时机与 lifetime；
-  机制归本 topic，binding policy 的位置见 [11](11-prefill-forward.md) OPEN。
+- CUDA backend 的 allocator 与 stream 设计（归 runtime）；DeviceModel 目前一次 load
+  全部主层权重，更大模型/多 session 的 weight streaming 与 upload 时机仍未定。
 - CUDA `linear` 的 Q4_0 迁移到 warp path（generic `warp_dot<Unit>` 与 `warp_value` 已
   就绪，切换 dispatch 并删除 block kernel/launcher）与 seq 方向 weight reuse。
 - CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace。
@@ -342,7 +349,4 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - attention/gdn_step/gdn_scan 的 C ABI 形状：CPU attention 需要 kv_len scratch、
   gdn_step 是 per-head + scratch；CUDA attention 用 online softmax，GDN 用带 strides
   的 batched scan 且无 scratch。
-- device model 的 forward assembly 归属：CPU `Model` 在 `instinct_models`，device block
-  在 `instinct_models_cuda`（依赖 `instinct_models`）；要么做依赖倒置/backend 接口，
-  要么在 models_cuda 单独 assembly，避免复制两套 forward。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
