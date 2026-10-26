@@ -11,13 +11,20 @@ namespace instinct::kernel::cuda {
 // Shared host-side-free quant unit decoders. A warp lane owns element
 // group*32 + lane of the unit; `warp_value` returns that element as f32.
 __device__ __forceinline__ float load_f16(const std::uint8_t* pointer) {
-    return __half2float(
-        __ushort_as_half(static_cast<unsigned short>(pointer[0] | (pointer[1] << 8))));
+    return __half2float(*reinterpret_cast<const __half*>(pointer));
+}
+
+// Unpacks the 4-bit value owned by `lane` in a 32-value q4 block; lanes 0-15
+// take the low nibbles and lanes 16-31 the high nibbles.
+__device__ __forceinline__ int unpack_q4(const std::uint8_t* qs, int lane) {
+    const std::uint8_t byte = qs[lane & 15];
+    return (lane < 16) ? (byte & 0x0F) : (byte >> 4);
 }
 
 struct F32Tile {
     static constexpr int kSize = 32;
     static constexpr int kBytes = kSize * static_cast<int>(sizeof(float));
+    static_assert(kSize == 32, "warp_value assumes one 32-element group");
 
     __device__ static float warp_value(const std::uint8_t* tile, int lane, int) {
         return reinterpret_cast<const float*>(tile)[lane];
@@ -27,24 +34,11 @@ struct F32Tile {
 struct Q4_0Block {
     static constexpr int kSize = static_cast<int>(kQ4_0BlockSize);
     static constexpr int kBytes = static_cast<int>(kQ4_0BlockBytes);
+    static_assert(kSize == 32, "warp_value assumes one 32-element group");
 
     __device__ static float warp_value(const std::uint8_t* block, int lane, int) {
-        const float d = load_f16(block);
-        const std::uint8_t byte = block[2 + (lane & 15)];
-        const int q = (lane < 16) ? (byte & 0x0F) : (byte >> 4);
-        return d * static_cast<float>(q - 8);
-    }
-
-    __device__ static float dot(const std::uint8_t* block, const float* x) {
-        const float d = load_f16(block);
-        const std::uint8_t* qs = block + 2;
-        float low = 0.0f;
-        float high = 0.0f;
-        for (int j = 0; j < 16; ++j) {
-            low += d * static_cast<float>(static_cast<int>(qs[j] & 0x0F) - 8) * x[j];
-            high += d * static_cast<float>(static_cast<int>(qs[j] >> 4) - 8) * x[j + 16];
-        }
-        return low + high;
+        const int q = unpack_q4(block + 2, lane);
+        return load_f16(block) * static_cast<float>(q - 8);
     }
 };
 
@@ -56,8 +50,7 @@ struct Q4_1Block {
     __device__ static float warp_value(const std::uint8_t* block, int lane, int) {
         // Block strides are multiples of 4 bytes, so d/m load as one half2.
         const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(block));
-        const std::uint8_t byte = block[4 + (lane & 15)];
-        const int q = (lane < 16) ? (byte & 0x0F) : (byte >> 4);
+        const int q = unpack_q4(block + 4, lane);
         return dm.x * static_cast<float>(q) + dm.y;
     }
 };

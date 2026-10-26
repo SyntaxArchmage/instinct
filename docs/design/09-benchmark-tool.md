@@ -192,7 +192,7 @@ CUDA backend（`BACKEND=cuda`，同 prompt）：
 ```text
 top1: actual=5 (11.2912827, margin 1.11787605)
       expected=5 (11.2921333, margin 1.1037426) match
-max_abs=0.226835  max_rel=740.93
+max_abs=0.226834  max_rel=740.90
 默认 atol=0.25 / rtol=1e-3：0 mismatches
 ```
 

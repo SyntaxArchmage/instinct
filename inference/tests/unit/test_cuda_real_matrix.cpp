@@ -146,6 +146,7 @@ void check_real_matrix() {
     check_tensor(*gguf, file, "output.weight", instinct::kernel::kTypeQ6_K);
     check_tensor(*gguf, file, "blk.0.ssm_out.weight", instinct::kernel::kTypeQ5_K);
     check_tensor(*gguf, file, "blk.0.ffn_down.weight", instinct::kernel::kTypeQ4_1);
+    check_tensor(*gguf, file, "blk.0.ffn_gate.weight", instinct::kernel::kTypeQ4_0);
     check_tensor(*gguf, file, "blk.0.ssm_alpha.weight", instinct::kernel::kTypeF32);
 }
 }  // namespace

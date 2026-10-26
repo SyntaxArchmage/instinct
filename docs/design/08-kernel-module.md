@@ -172,16 +172,15 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - `linear(weight, w_type, x, seq, out_dim, in_dim, y)`：weight 是 device-resident
   `[out_dim, in_dim]`（quantized 或 F32），x/y 是 device pointer；当前 `w_type` 实现
   F32、Q4_0、Q4_1、Q5_K 与 Q6_K，其他类型返回 `Status::Unsupported`。
-  F32/Q4_1/Q5_K/Q6_K 走 warp-per-output-element：每 warp 一个 output row，lane l 负责
-  每个 32-element group 的第 l 个元素；grid = `(ceil(out_dim / 8), seq-chunk)`，一个
-  CUDA block 8 warps。
+  F32/Q4_0/Q4_1/Q5_K/Q6_K 都走 warp-per-output-element：每 warp 一个 output row，
+  lane l 负责每个 32-element group 的第 l 个元素；grid = `(ceil(out_dim / 8),
+  seq-chunk)`，一个 CUDA block 8 warps。
   Q4_1 的 quant block 只有一个 32-element group；F32 的 dequant geometry 是
   1 element/block，改用 CUDA-local 的 32-element tile（`F32Tile`）。通用机制的约束是
   unit trait 的 `warp_dot` 覆盖 `kSize/32` 个 32-element group，row stride 为
-  `in_dim/kSize*kBytes`；Q4_0 仍是一个 CUDA block 一个 output element，grid.x =
-  `out_dim`。seq 超过 grid.y 上限时内部拆分；in_dim 不是类型 unit（32 或 256）的倍数时
-  返回 `Error`（不是 `Unsupported`，不会回退 CPU）。同步返回，`test_cuda_linear`
-  与 CPU typed `linear` 对比（atol/rtol 1e-4）。
+  `in_dim/kSize*kBytes`。seq 超过 grid.y 上限时内部拆分；in_dim 不是类型 unit（32 或
+  256）的倍数时返回 `Error`（不是 `Unsupported`，不会回退 CPU）。同步返回，
+  `test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4）。
 - `rope(v, tokens, heads, head_dim, rot, cos_table, sin_table)`：in-place NeoX-style，
   pair i 与 i+rot/2，tail 不变；cos/sin 是 device `[tokens, rot/2]`；rot=0 为 no-op；
   当前 shim 只做 rotate，`rope_inv_freq`/`rope_tables` 仍在 host，cos/sin 由 host 按
@@ -283,8 +282,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   对齐）仍由 kernel 自己返回。模型级 residency policy（哪些 tensor 常驻、upload 时机）
   仍是 OPEN。
 - `test_cuda_real_matrix`（manual/local；`INSTINCT_TEST_MODEL` 未设置时 CTest skip 77）
-  上传真实 27B `output.weight`（Q6_K，约 995 MiB）、`blk.0.ssm_out.weight`
-  （Q5_K，约 21 MiB）、`blk.0.ffn_down.weight`（Q4_1，约 50 MiB）与
+  覆盖真实 27B 的 Q4_0/Q4_1/Q5_K/Q6_K/F32 矩阵各一：`output.weight`（Q6_K，约
+  995 MiB）、`blk.0.ssm_out.weight`（Q5_K，约 21 MiB）、`blk.0.ffn_down.weight`
+  （Q4_1，约 50 MiB）、`blk.0.ffn_gate.weight`（Q4_0，约 48 MiB）与
   `blk.0.ssm_alpha.weight`（F32，约 1 MiB）；weight 走 runtime `DeviceMatrix`，与 CPU
   typed `linear` 做 parity。另从 `token_embd.weight` 取 3 个真实 row（Q4_0）组成紧凑
   device table 做 embedding parity，避免整表 682 MiB upload。
@@ -296,10 +296,11 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    [11](11-prefill-forward.md) OPEN）。
 2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
-   [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 先做
-   Q4_0 linear warp path 与 block 内单 sync；prefill 需要 seq-tiled linear/weight
-   reuse（当前 chunked prefill 与 decode 同 token 成本）；attention decode/GDN
-   prefill 形状另见 OPEN。smoke baseline 见 benchmark README。
+   [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已把
+   Q4_0 迁到 warp path，下一步是 block 内单 sync；prefill 仍有 weight 重读，且 GDN
+   token-serial scan 与 attention KV 重读同样受限，seq-tiled linear/weight reuse 是
+   主杠杆；attention decode/GDN prefill 形状另见 OPEN。smoke baseline 见 benchmark
+   README。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
 4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。
 
@@ -339,8 +340,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 
 - CUDA backend 的 allocator 与 stream 设计（归 runtime）；DeviceModel 目前一次 load
   全部主层权重，更大模型/多 session 的 weight streaming 与 upload 时机仍未定。
-- CUDA `linear` 的 Q4_0 迁移到 warp path（generic `warp_dot<Unit>` 与 `warp_value` 已
-  就绪，切换 dispatch 并删除 block kernel/launcher）与 seq 方向 weight reuse。
+- CUDA `linear` 的 seq 方向 weight reuse（Q4_0 已迁到 warp path）。
 - CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行（one block per
   head / channel tile）；48 个 GDN layer 的 prefill 需要 chunked/WY delta rule 或
