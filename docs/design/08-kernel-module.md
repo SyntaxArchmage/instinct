@@ -27,7 +27,7 @@ KV 策略。`models/` 只做 block 组合，不含算子实现（I11）。
 typedef struct { void* handle; } ik_stream;
 typedef enum { IK_OK = 0, IK_UNSUPPORTED = 1, IK_ERROR = 2 } ik_status;
 
-ik_status ik_linear(const void* w, int32_t w_type, const void* x,
+ik_status ik_linear(const void* w, int32_t w_type, const void* x, long seq,
                     long out_dim, long in_dim, void* y, ik_stream stream);
 ik_status ik_rms_norm(const float* x, const float* weight, float* out,
                       long size, float eps, ik_stream stream);
@@ -88,11 +88,13 @@ inference/src/kernel/
 （inv_freq / tables / apply）、`attention`（causal GQA）、`conv1d`（causal depthwise
 ring）、`gdn_step`（delta rule 的单个 v-head step）。
 
-ABI 只有 §2 的一个 `linear` 签名，`w_type = kTypeF32` 表示 f32 权重。C++ host API 另保留
-一个 f32 便捷 overload（等价于 `w_type = kTypeF32`），供当前消费 f32 block 权重的 block
-函数使用。quantized 形式逐 quant block（≤256 elements）dequantize 到栈上 buffer，并立即
-累加进 f32 dot；不物化 f32 行或矩阵，也不需要 caller scratch。reference 语义是**精确
-f32 activations**；把 activation 量化成 Q8 的 backend（ggml vec_dot / CUDA dp4a）只做
+ABI 只有 §2 的一个 `linear` 签名，`w_type = kTypeF32` 表示 f32 权重。x 是
+`[seq, in_dim]`、y 是 `[seq, out_dim]`；seq=1 就是 single-row。C++ host API 保留 f32
+便捷 overload 与 single-row overload。quantized 形式逐 quant block（≤256 elements）
+dequantize 到栈上 buffer：single-row 时立即累加；batched 时每个 block 只 dequantize
+一次，复用到 ≤8 个 sequence rows，per-output 累加顺序与 single-row 相同（bitwise
+一致）。不物化 f32 行或矩阵，也不需要 caller scratch。reference 语义是**精确 f32
+activations**；把 activation 量化成 Q8 的 backend（ggml vec_dot / CUDA dp4a）只做
 tolerance parity，不承诺 bitwise。
 
 规则：**只加入被 block 或 model-level assembly 实际使用、且有 parity 测试的算子**；

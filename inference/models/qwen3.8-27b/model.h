@@ -78,8 +78,8 @@ private:
     const loader::GgufModel* model_ = nullptr;
     const loader::MappedFile* file_ = nullptr;
     Config config_;
-    TensorView embedding_;
-    TensorView output_;
+    MatrixView embedding_;
+    MatrixView output_;
     std::vector<BlockTensors> blocks_;
     std::vector<float> output_norm_;
 };

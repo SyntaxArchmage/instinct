@@ -2,12 +2,13 @@
 
 ## Context
 
-[10](10-weight-binding.md) 已经能一次绑定一个 block 的 f32 权重。现在需要端到端路径：
-把 token IDs 变成 logits，并支持 decode；验证 embedding、64 个 block 的组装、final
-RMSNorm、lm_head，以及 full-attention KV cache 与 GDN recurrent state 的跨 token 延续。
+[10](10-weight-binding.md) 已经能一次绑定一个 block 的权重（FFN views + attention/GDN
+f32）。现在需要端到端路径：把 token IDs 变成 logits，并支持 decode；验证 embedding、
+64 个 block 的组装、final RMSNorm、lm_head，以及 full-attention KV cache 与 GDN
+recurrent state 的跨 token 延续。
 
 MVP 仍然是 CPU reference：没有 paged KV、没有 continuous batching、没有 sampler /
-tokenizer。decode 已可用，但每次 forward 仍要流式 materialize 64 个 block。
+tokenizer。decode 已可用，但每次 forward 仍要绑定 64 个 block 并物化 attention/GDN 矩阵。
 
 ## Decision
 
@@ -75,15 +76,16 @@ load 还会：
 
 - 用 `resolve_block` 对全部主层做 metadata-only 校验，并缓存 64 份 `BlockTensors` plan；
   所有 tensor 的 name/shape/type 在 load 期校验完，embedding 与 lm_head 的 mmap bounds
-  也在 load 期校验，block payload 的 bounds 在逐层 materialize 时校验。
-- 缓存 embedding 与 lm_head 的 mmap `TensorView`，forward 只按 row/block 读取。
+  也在 load 期校验，block payload（含 FFN view）的 bounds 在逐层 bind/materialize 时校验。
+- 缓存 embedding 与 lm_head 的 mmap `MatrixView`，forward 只按 row/block 读取。
 
 ### 3. forward：流式组装
 
 1. 每个 token 调用 `kernel::embedding_lookup` 写入 `[seq, hidden]`；越界 token 与
    `state->length + seq > context_length` 直接报错。
 2. 对 `layer = 0 .. blocks-1`：
-   - `materialize_block_into` 把该层 dequantize 进一个**复用的** `BlockWeights`；
+   - `bind_block_into` 绑定该层 FFN 的三个 `MatrixView`，并把 attention/GDN 矩阵
+     与小向量 dequantize 进一个**复用的** `BlockWeights`；
    - `run_layer` 先做 attention 或 GDN 写 `scratch`，再做 SwiGLU MLP 写回 `current`；
    - 进入下一层。
 3. `state->length += seq`；取最后一个 token 的 hidden，`rms_norm` + `output_norm`。
@@ -135,21 +137,28 @@ state `[n_v_heads, key_dim, value_dim]`。`gdn_block` 接收 `past`，环下标�
 真实 Qwen3.8-27B Q4_0：
 
 ```text
-单次 forward，seq=1（CLI prompt 1 token）：27.0 s，peak RSS 16.8 GB
-单次 forward，seq=4（4-token logits dump）：52.4 s，peak RSS 16.7 GB
-匿名内存约 2.5 GB（~2 GB 复用 block + state + buffers）
+单次 forward，seq=1（CLI prompt 1 token）：24.5 s，peak RSS 15.8 GB
+单次 forward，seq=4（4-token logits dump）：47.7 s，peak RSS 15.6 GB
+匿名内存峰值约 0.9 GB（attention/GDN f32 block + state + buffers）
 其余约为 mmap file-backed pages，可回收
 ```
 
+FFN 三个矩阵保持 quantized view；`swiglu_mlp_block` 对 `[seq, in]` 一次调用 batched
+typed linear，每个 weight block 只 dequantize 一次并复用到 ≤8 个 sequence rows，因此
+logits 与 f32 materialization 路径 bitwise 相同。相比上一版（seq=1 27.0 s / seq=4
+52.4 s），decode 快约 9%，4-token prefill 快约 9%，RSS 少约 1.1 GB。逐 token 调 typed
+linear 的中间版本在 seq=4 退化到 70.8 s，已被 batched 路径取代（见
+[14](14-block-quantized-views.md)）。
+
 lm_head 单独 warm 重复测量（Q4_0 `[248320, 5120]`，单核 EPYC 9534）：quantized
 per-block dequantize 0.95 s/forward；同一权重常驻 f32 时 0.43 s/forward。4-token dump
-从 f32 head 的历史 ~55.4 s 降到 ~52 s，收益来自省掉 load 时 5.1 GB dequant 与常驻内存，
-不是 head 本身更快。单次 forward 仍由 64 层 block 的 materialization 与 compute 主导
-（seq=1 约 27 s，seq=4 约 52 s）。
+从 f32 head 的历史 ~55.4 s 降到 ~47.7 s，收益来自省掉 load 时 5.1 GB dequant 与常驻
+内存，以及 FFN views；单次 forward 仍由 64 层 block 的 dequant/materialization 与
+compute 主导。
 
-decode 仍然每次 materialize 64 个 block；这是 correctness path，不是可服务的性能路径。
-复用的 `BlockWeights` 保留 GDN/full-attention 两套 buffer（峰值约 +0.4 GB），换来后续层
-不再 realloc / 重新 fault。
+每次 forward 仍要物化 attention/GDN 矩阵并做 FFN 的 per-block dequant；这是
+correctness path，不是可服务的性能路径。复用的 `BlockWeights` 保留 attention/GDN
+两套 f32 buffer（峰值约 0.9 GB），换来后续层不再 realloc / 重新 fault。
 
 End-to-end last-token parity 由
 [`benchmark/compare_logits.sh`](../../benchmark/compare_logits.sh) 驱动；基线数字、top-1
@@ -161,12 +170,15 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   32 GiB（34.36 GB），vector capacity worst-case ~64 GiB。这是 dense、per-layer 的
   cache，没有 paged block manager 或 eviction。
 - GDN state 固定约 159 MB；这是 GDN 相对 full attention 的长上下文优势。
-- decode 每次 forward 仍要流式 materialize 64 个 block 并完成 block compute（seq=1
-  约 27 s）；block 权重 quantized view / block cache 才是性能路径。
+- decode 每次 forward 仍要物化 attention/GDN 矩阵并完成 block compute（seq=1 约
+  24.5 s）；block cache 或 attention/GDN 的 quantized view 才是性能路径。
 - stateless prefill 逐层释放 cache，峰值只保留当前层；stateful decode 保留全部层。
+- FFN 的 `MatrixView` 是 non-owning：`MappedFile` 必须比 `Model` 活得久（见 14）。
 - 中间 chunk 传 `logits == nullptr` 可跳过 lm_head；lm_head 保持 quantized，每 forward
   逐 block dequantize，无额外常驻（见 13）。
 - 没有 batching、paged KV、prefix cache；`ModelState` 只服务一条 sequence。
+- block 函数在配置/权重不变量被破坏时抛异常（binding 已排除这些情况）；
+  `Model::forward` 的 bool + `error` 契约只覆盖运行时输入与序列错误。
 - lm_head 不再长期占 5.1 GB；代价是每个需要 logits 的 forward 都要重新 dequantize head
   （实测 head matmul 0.95 s vs 常驻 f32 0.43 s；端到端收益来自 load 与 RSS，见 §5）。
 - 只返回最后一个 token 的 logits，不返回整段 `[seq, vocab]`。
@@ -177,7 +189,7 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 | 方案 | 否决原因 |
 |---|---|
 | 一次 bind 全部 block | 108 GB，放不下 |
-| 每层新建 `BlockWeights` | 每层 1.5 GB realloc + page fault；实测多 ~30 s |
+| 每层新建 `BlockWeights` | 每层约 0.5 GB realloc + page fault；复用 buffer 明显更快 |
 | decode 时重算全部 K/V | 每 token O(context) 重复工作，cache 的目的就没了 |
 | 现在做 paged KV / scheduler | 需要 block table、allocator、prefix cache，单独组件 |
 | 把 KV cache 放进 `BlockWeights` | weights 跨 sequence 共享，state 必须 per-sequence |
@@ -187,8 +199,8 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 ## OPEN
 
 - paged KV / block manager、prefix cache、eviction。
-- block cache / block 内矩阵的 quantized weight view：decode 的性能瓶颈；lm_head 已完成
-  （见 13）。
 - batched decode 与 continuous batching。
 - binding/residency 策略是否从 `Model::forward` 上移到 runtime driver。
 - tied embedding 的支持方式。
+- block views / batched linear 见 [14](14-block-quantized-views.md) OPEN；block cache
+  见 [10](10-weight-binding.md) OPEN。

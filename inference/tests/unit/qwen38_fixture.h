@@ -56,21 +56,19 @@ inline void add_layer(std::vector<TensorSpec>& specs,
 
     add_f32(specs, prefix + "attn_norm.weight", {hidden}, 7, seed);
     add_f32(specs, prefix + "post_attention_norm.weight", {hidden}, 5, seed + 1);
-    add_f32(specs, prefix + "ffn_gate.weight", {hidden, ffn}, 3, seed + 2);
-    add_f32(specs, prefix + "ffn_up.weight", {hidden, ffn}, 11, seed + 3);
-    add_f32(specs, prefix + "ffn_down.weight", {ffn, hidden}, 13, seed + 4);
+    add_q4_0(specs, prefix + "ffn_gate.weight", {hidden, ffn}, seed + 20);
+    add_q4_0(specs, prefix + "ffn_up.weight", {hidden, ffn}, seed + 21);
+    add_q4_0(specs, prefix + "ffn_down.weight", {ffn, hidden}, seed + 22);
 
     if (instinct::models::qwen38::is_full_attention_layer(config, layer)) {
-        add(specs, prefix + "attn_q.weight", {hidden, 2 * q_dim}, 2,
-            q4_0_data(hidden * 2 * q_dim));
+        add_q4_0(specs, prefix + "attn_q.weight", {hidden, 2 * q_dim}, seed + 30);
         add_f32(specs, prefix + "attn_k.weight", {hidden, kv_dim}, 5, seed + 5);
         add_f32(specs, prefix + "attn_v.weight", {hidden, kv_dim}, 7, seed + 6);
         add_f32(specs, prefix + "attn_output.weight", {q_dim, hidden}, 9, seed + 7);
         add_f32(specs, prefix + "attn_q_norm.weight", {head_dim}, 3, seed + 8);
         add_f32(specs, prefix + "attn_k_norm.weight", {head_dim}, 5, seed + 9);
     } else {
-        add(specs, prefix + "attn_qkv.weight", {hidden, conv_channels}, 2,
-            q4_0_data(hidden * conv_channels));
+        add_q4_0(specs, prefix + "attn_qkv.weight", {hidden, conv_channels}, seed + 30);
         add_f32(specs, prefix + "attn_gate.weight", {hidden, inner}, 9, seed + 5);
         add_f32(specs, prefix + "ssm_conv1d.weight", {conv_kernel, conv_channels}, 3,
                 seed + 6);
@@ -87,9 +85,9 @@ inline void add_model_tensors(std::vector<TensorSpec>& specs,
                               const instinct::models::qwen38::Config& config) {
     const std::uint64_t hidden = config.embedding_length;
     const std::uint64_t vocab = config.vocab_size;
-    add(specs, "token_embd.weight", {hidden, vocab}, 2, q4_0_data(hidden * vocab));
+    add_q4_0(specs, "token_embd.weight", {hidden, vocab}, 31);
     add_f32(specs, "output_norm.weight", {hidden}, 7, 3);
-    add(specs, "output.weight", {hidden, vocab}, 2, q4_0_data(hidden * vocab));
+    add_q4_0(specs, "output.weight", {hidden, vocab}, 32);
 }
 
 inline std::vector<TensorSpec> tiny_model_specs(

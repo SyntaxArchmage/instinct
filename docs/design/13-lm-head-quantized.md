@@ -12,19 +12,21 @@
 ## Decision
 
 `output.weight` 保持 mmap 上的 quantized view；`Model` 只保存 `{data, type}`
-（`TensorView`）。最后一个 token 的 final norm 之后，调用 typed `kernel::linear`：
+（`MatrixView`）。最后一个 token 的 final norm 之后，调用 typed `kernel::linear`：
 
 - 按 quant block dequantize 到栈上 ≤256 floats 的 buffer；
 - 立即累加进与 f32 `linear` 相同的四路 partial sum；
 - 不分配、不保留 f32 行或矩阵，typed `linear` 没有 caller scratch 参数。
 
-`resolve_model` 在 load 期校验 `output.weight` 的类型、shape 与每行 `ne[0]` 对齐，
-因此 forward 不会因为 head 配置失败。tied embedding（缺 `output.weight`）仍不支持。
+`resolve_model` 在 load 期校验 `output.weight` 的类型与 shape；每行 `ne[0]` 的 quant
+block 对齐由 loader parse 期保证，因此 forward 不会因为 head 配置失败。tied embedding
+（缺 `output.weight`）仍不支持。
 
 ## Tradeoffs
 
-- 节省 5.1 GB 常驻 RSS 与 load 时的一次性 dequantize；4-token logits dump 从 f32 head
-  的历史 ~55.4 s 降到 ~52 s，主要来自这部分，不是 head 本身更快。
+- 节省 5.1 GB 常驻 RSS 与 load 时的一次性 dequantize；lm_head-only 阶段的 4-token
+  logits dump 从 f32 head 的历史 ~55.4 s 降到 ~52 s，主要来自这部分。FFN views 之后
+  进一步到 ~47.7 s，见 [14](14-block-quantized-views.md) 与 [11](11-prefill-forward.md) §5。
 - head matmul 本身变慢：Q4_0 `[248320, 5120]` warm 测量 0.95 s/forward，而常驻 f32 为
   0.43 s/forward；长 generation 下这是每 token 的固定成本。
 - 每次 forward 重新读取约 700 MB quantized head，而不是 5.1 GB f32；用算力换常驻内存。

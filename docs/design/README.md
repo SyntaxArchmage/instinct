@@ -16,10 +16,11 @@
 | [07-repo-layout.md](07-repo-layout.md) | repo 目录结构（含 `rsi/trajectory`、`harness/`、`benchmark/`）、所有权、十一条不变量、RSI 演进压力 | decided |
 | [08-kernel-module.md](08-kernel-module.md) | kernel module：单一 C ABI + 函数表 backend、目录、算子集、导入前沿实现的统一方式 | decided |
 | [09-benchmark-tool.md](09-benchmark-tool.md) | benchmark 作为 tool：`instinct_benchmark` 库 + `benchmark-tool`，tests 直接引用其接口做算子级精度对比 | decided |
-| [10-weight-binding.md](10-weight-binding.md) | GGUF tensor name → block 权重：一次物化一个 block 的 f32 权重，主层 only，MTP 后续 | decided |
+| [10-weight-binding.md](10-weight-binding.md) | GGUF tensor name → block 权重：FFN quantized view，attention/GDN f32；主层 only，MTP 后续 | decided |
 | [11-prefill-forward.md](11-prefill-forward.md) | forward：embedding → 64 blocks → final norm → lm_head；prefill + dense KV cache / GDN state 的 decode | decided |
 | [12-sampler.md](12-sampler.md) | sampler：greedy / temperature / top-k / top-p，单序列 CPU reference；inverse CDF | decided |
 | [13-lm-head-quantized.md](13-lm-head-quantized.md) | quantized lm_head：mmap view + per-block dequantize，替代 f32 常驻 | decided |
+| [14-block-quantized-views.md](14-block-quantized-views.md) | FFN 矩阵 quantized view + batched typed linear；attention/GDN 暂留 f32 | decided |
 
 ## Open questions
 
@@ -27,7 +28,9 @@
 - C ABI 版本化：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
 - `benchmark-tool` 是否需要 `baseline` 子命令，还是性能基线完全留给 shell 脚本？
 - weight binding 的 dequantized block cache 策略（见 10）？
-- block 内矩阵的 quantized weight view 何时接入（lm_head 已完成，见 13）？
+- attention/GDN 矩阵的 quantized weight view 何时接入（FFN 已完成，见 14）？
+- batched typed linear 的 tile 大小与长 prompt 的 activation buffer 分块（见 14）？
+- `bind_block` 返回的 FFN view 是否应由 Model-owned plan 持有，避免悬空（见 14）？
 - lm_head 在长 generation 下是否改为 lazy f32 / blockwise quantized vec_dot（见 13）？
 - MTP 层的绑定方式（见 10）？
 - 真实权重验证是否进 self-hosted GPU CI（见 10）？

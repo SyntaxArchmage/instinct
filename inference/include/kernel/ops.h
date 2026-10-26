@@ -20,6 +20,13 @@ void linear(const float* w, const float* x, int out_dim, int in_dim, float* y);
 bool linear(const void* w, std::int32_t w_type, const float* x, int out_dim, int in_dim,
             float* y);
 
+// Batched typed linear: x is [seq, in_dim] and y is [seq, out_dim], both
+// row-major. Each weight block is dequantized once and reused across a tile of
+// sequence rows. Per-output accumulation order matches the single-row overload,
+// so seq == 1 and the row-at-a-time form are bitwise identical.
+bool linear(const void* w, std::int32_t w_type, const float* x, int seq, int out_dim,
+            int in_dim, float* y);
+
 float sigmoid(float x);
 float silu(float x);
 float softplus(float x);

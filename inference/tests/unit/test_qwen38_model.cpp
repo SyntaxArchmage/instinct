@@ -113,8 +113,9 @@ void check_decode(const Model& model, const Config& config) {
 void expect_load_error(const std::vector<TensorSpec>& specs, const Config& config,
                        const std::string& needle) {
     TempFile temp(make_file(specs, qwen38_metadata(config)));
-    const auto gguf = instinct::loader::parse_gguf(temp.path);
-    CHECK(gguf.has_value());
+    GgufError parse_error;
+    const auto gguf = instinct::loader::parse_gguf(temp.path, &parse_error);
+    if (!gguf) throw std::runtime_error("fixture parse failed: " + parse_error.message);
     MappedFile file(temp.path);
     std::string error;
     CHECK(!Model::load(*gguf, file, &error).has_value());

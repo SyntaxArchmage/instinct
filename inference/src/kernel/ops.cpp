@@ -46,6 +46,93 @@ float dot(const float* a, const float* b, std::size_t n) {
     accumulator.add(a, b, n);
     return accumulator.sum();
 }
+
+// Resolved layout and entry points for a quantized weight matrix.
+struct QuantMatrix {
+    DequantBlockFn dequant_block = nullptr;
+    std::size_t block = 0;
+    std::size_t block_bytes = 0;
+    std::size_t row_bytes = 0;
+    int blocks = 0;
+    const std::uint8_t* weight = nullptr;
+
+    bool resolve(const void* w, std::int32_t type, int in_dim) {
+        dequant_block = dequant_block_fn(type);
+        block = dequant_block_size(type);
+        if (dequant_block == nullptr || block == 0 || block > kMaxDequantBlock ||
+            !quant_row_bytes(type, in_dim, &row_bytes)) {
+            return false;
+        }
+        block_bytes = dequant_block_bytes(type);
+        blocks = in_dim / static_cast<int>(block);
+        weight = static_cast<const std::uint8_t*>(w);
+        return true;
+    }
+};
+
+// Single-row typed linear: each weight row is dequantized block by block and
+// accumulated immediately.
+bool linear_gemv(const void* w, std::int32_t w_type, const float* x, int out_dim,
+                 int in_dim, float* y) {
+    if (w == nullptr || x == nullptr || y == nullptr || out_dim <= 0 || in_dim <= 0) {
+        return false;
+    }
+    if (w_type == kTypeF32) {
+        linear(static_cast<const float*>(w), x, out_dim, in_dim, y);
+        return true;
+    }
+
+    QuantMatrix matrix;
+    if (!matrix.resolve(w, w_type, in_dim)) return false;
+    float dequantized[kMaxDequantBlock];
+    for (int o = 0; o < out_dim; ++o) {
+        const std::uint8_t* row = matrix.weight + static_cast<std::size_t>(o) * matrix.row_bytes;
+        DotAccumulator accumulator;
+        for (int b = 0; b < matrix.blocks; ++b) {
+            matrix.dequant_block(row + static_cast<std::size_t>(b) * matrix.block_bytes,
+                                 dequantized);
+            accumulator.add(x + static_cast<std::size_t>(b) * matrix.block, dequantized,
+                            matrix.block);
+        }
+        y[o] = accumulator.sum();
+    }
+    return true;
+}
+
+// Each weight block is dequantized once and applied to up to kLinearTile
+// sequence rows. The four lanes are carried across blocks per row, so each
+// output keeps the single-row accumulation order.
+constexpr int kLinearTile = 8;
+
+bool linear_quantized_batch(const void* w, std::int32_t w_type, const float* x, int seq,
+                            int out_dim, int in_dim, float* y) {
+    QuantMatrix matrix;
+    if (!matrix.resolve(w, w_type, in_dim)) return false;
+    float dequantized[kMaxDequantBlock];
+    for (int t0 = 0; t0 < seq; t0 += kLinearTile) {
+        const int tile = seq - t0 < kLinearTile ? seq - t0 : kLinearTile;
+        for (int o = 0; o < out_dim; ++o) {
+            const std::uint8_t* row =
+                matrix.weight + static_cast<std::size_t>(o) * matrix.row_bytes;
+            DotAccumulator accumulators[kLinearTile];
+            for (int b = 0; b < matrix.blocks; ++b) {
+                matrix.dequant_block(row + static_cast<std::size_t>(b) * matrix.block_bytes,
+                                     dequantized);
+                for (int t = 0; t < tile; ++t) {
+                    const float* xb =
+                        x + static_cast<std::size_t>(t0 + t) * in_dim +
+                        static_cast<std::size_t>(b) * matrix.block;
+                    accumulators[t].add(xb, dequantized, matrix.block);
+                }
+            }
+            for (int t = 0; t < tile; ++t) {
+                y[static_cast<std::size_t>(t0 + t) * out_dim + o] =
+                    accumulators[t].sum();
+            }
+        }
+    }
+    return true;
+}
 }  // namespace
 
 void rms_norm(const float* x, const float* weight, int size, float eps, float* out) {
@@ -64,35 +151,29 @@ void linear(const float* w, const float* x, int out_dim, int in_dim, float* y) {
 
 bool linear(const void* w, std::int32_t w_type, const float* x, int out_dim, int in_dim,
             float* y) {
-    if (w == nullptr || x == nullptr || y == nullptr || out_dim <= 0 || in_dim <= 0) {
+    return linear_gemv(w, w_type, x, out_dim, in_dim, y);
+}
+
+bool linear(const void* w, std::int32_t w_type, const float* x, int seq, int out_dim,
+            int in_dim, float* y) {
+    if (w == nullptr || x == nullptr || y == nullptr || seq <= 0 || out_dim <= 0 ||
+        in_dim <= 0) {
         return false;
     }
+    if (seq == 1) return linear_gemv(w, w_type, x, out_dim, in_dim, y);
     if (w_type == kTypeF32) {
-        linear(static_cast<const float*>(w), x, out_dim, in_dim, y);
+        const auto* weights = static_cast<const float*>(w);
+        for (int o = 0; o < out_dim; ++o) {
+            const float* row = weights + static_cast<std::size_t>(o) * in_dim;
+            for (int t = 0; t < seq; ++t) {
+                y[static_cast<std::size_t>(t) * out_dim + o] =
+                    dot(row, x + static_cast<std::size_t>(t) * in_dim,
+                        static_cast<std::size_t>(in_dim));
+            }
+        }
         return true;
     }
-
-    std::size_t row_bytes = 0;
-    const DequantBlockFn dequant_block = dequant_block_fn(w_type);
-    const std::size_t block = dequant_block_size(w_type);
-    if (dequant_block == nullptr || block > kMaxDequantBlock ||
-        !quant_row_bytes(w_type, in_dim, &row_bytes)) {
-        return false;
-    }
-    const std::size_t block_bytes = dequant_block_bytes(w_type);
-    const int blocks = in_dim / static_cast<int>(block);
-    const auto* weight = static_cast<const std::uint8_t*>(w);
-    float dequantized[kMaxDequantBlock];
-    for (int o = 0; o < out_dim; ++o) {
-        const std::uint8_t* row = weight + static_cast<std::size_t>(o) * row_bytes;
-        DotAccumulator accumulator;
-        for (int b = 0; b < blocks; ++b) {
-            dequant_block(row + static_cast<std::size_t>(b) * block_bytes, dequantized);
-            accumulator.add(x + static_cast<std::size_t>(b) * block, dequantized, block);
-        }
-        y[o] = accumulator.sum();
-    }
-    return true;
+    return linear_quantized_batch(w, w_type, x, seq, out_dim, in_dim, y);
 }
 
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }

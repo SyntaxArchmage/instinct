@@ -56,32 +56,33 @@ const loader::GgufTensor* lookup_tensor(const loader::GgufModel& model,
         fail(error, "unsupported quant type for " + name);
         return nullptr;
     }
-    if (element_count(*tensor) % block != 0) {
-        fail(error, "misaligned quant tensor for " + name);
-        return nullptr;
-    }
     return tensor;
 }
 
-// Typed linear consumes the matrix one row at a time; each row must hold a
-// whole number of quant blocks.
-bool rows_aligned(const loader::GgufTensor& tensor, std::string* error) {
-    const std::size_t block = kernel::dequant_block_size(tensor.type);
-    if (block == 0 || tensor.ne[0] % block != 0) {
-        return fail(error, "misaligned quant row for " + tensor.name);
+std::optional<loader::TensorView> checked_tensor_data(const loader::GgufModel& model,
+                                                      const loader::MappedFile& file,
+                                                      const loader::GgufTensor* tensor,
+                                                      std::string* error) {
+    if (tensor == nullptr) {
+        fail(error, "unresolved tensor");
+        return std::nullopt;
     }
-    return true;
+    auto data = loader::tensor_data(model, *tensor, file);
+    if (!data) {
+        fail(error, "tensor data out of range: " + tensor->name);
+        return std::nullopt;
+    }
+    return data;
 }
 
 bool materialize_tensor(const loader::GgufModel& model, const loader::MappedFile& file,
                         const loader::GgufTensor* tensor, std::vector<float>* out,
                         std::string* error) {
-    if (tensor == nullptr) return fail(error, "unresolved tensor");
-    const auto view = loader::tensor_data(model, *tensor, file);
-    if (!view) return fail(error, "tensor data out of range: " + tensor->name);
+    const auto data = checked_tensor_data(model, file, tensor, error);
+    if (!data) return false;
     const std::uint64_t elements = element_count(*tensor);
     out->resize(static_cast<std::size_t>(elements));
-    if (!kernel::dequantize(tensor->type, view->data, static_cast<std::size_t>(elements),
+    if (!kernel::dequantize(tensor->type, data->data, static_cast<std::size_t>(elements),
                             out->data())) {
         return fail(error, "unsupported quant type for " + tensor->name);
     }
@@ -106,7 +107,7 @@ FullAttentionWeights BlockWeights::attention_view() const {
 }
 
 SwiGluWeights BlockWeights::mlp_view() const {
-    return {post_attention_norm.data(), gate.data(), up.data(), down.data()};
+    return {post_attention_norm.data(), gate, up, down};
 }
 
 GdnWeights BlockWeights::gdn_view() const {
@@ -128,10 +129,6 @@ std::optional<ModelTensors> resolve_model(const loader::GgufModel& model,
             nullptr ||
         (tensors.output = lookup_tensor(model, "output.weight", {hidden, vocab}, error)) ==
             nullptr) {
-        return std::nullopt;
-    }
-    if (!rows_aligned(*tensors.token_embd, error) ||
-        !rows_aligned(*tensors.output, error)) {
         return std::nullopt;
     }
     return tensors;
@@ -233,20 +230,26 @@ std::optional<BlockTensors> resolve_block(const loader::GgufModel& model,
     return tensors;
 }
 
-bool materialize_block_into(const loader::GgufModel& model,
-                            const loader::MappedFile& file,
-                            const BlockTensors& tensors, BlockWeights* out,
-                            std::string* error) {
+bool bind_block_into(const loader::GgufModel& model, const loader::MappedFile& file,
+                     const BlockTensors& tensors, BlockWeights* out,
+                     std::string* error) {
     if (out == nullptr) return fail(error, "null BlockWeights");
     out->full_attention = tensors.full_attention;
     auto load = [&](const loader::GgufTensor* tensor, std::vector<float>* dst) {
         return materialize_tensor(model, file, tensor, dst, error);
     };
+    auto bind_view = [&](const loader::GgufTensor* tensor, MatrixView* view) {
+        const auto data = checked_tensor_data(model, file, tensor, error);
+        if (!data) return false;
+        *view = {data->data, tensor->type};
+        return true;
+    };
 
     if (!load(tensors.attn_norm, &out->attn_norm) ||
         !load(tensors.post_attention_norm, &out->post_attention_norm) ||
-        !load(tensors.ffn_gate, &out->gate) || !load(tensors.ffn_up, &out->up) ||
-        !load(tensors.ffn_down, &out->down)) {
+        !bind_view(tensors.ffn_gate, &out->gate) ||
+        !bind_view(tensors.ffn_up, &out->up) ||
+        !bind_view(tensors.ffn_down, &out->down)) {
         return false;
     }
 
@@ -268,23 +271,16 @@ bool materialize_block_into(const loader::GgufModel& model,
     return true;
 }
 
-std::optional<BlockWeights> materialize_block(const loader::GgufModel& model,
-                                              const loader::MappedFile& file,
-                                              const BlockTensors& tensors,
-                                              std::string* error) {
-    BlockWeights weights;
-    if (!materialize_block_into(model, file, tensors, &weights, error)) {
-        return std::nullopt;
-    }
-    return weights;
-}
-
 std::optional<BlockWeights> bind_block(const loader::GgufModel& model,
                                        const loader::MappedFile& file,
                                        const Config& config, std::uint32_t layer,
                                        std::string* error) {
     const auto tensors = resolve_block(model, config, layer, error);
     if (!tensors) return std::nullopt;
-    return materialize_block(model, file, *tensors, error);
+    BlockWeights weights;
+    if (!bind_block_into(model, file, *tensors, &weights, error)) {
+        return std::nullopt;
+    }
+    return weights;
 }
 }  // namespace instinct::models::qwen38

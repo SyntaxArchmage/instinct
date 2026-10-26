@@ -1,14 +1,21 @@
 #include "qwen3.8-27b/swiglu_mlp.h"
 
+#include "gguf_fixture.h"
+#include "kernel/dequant.h"
+
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+using instinct::kernel::dequantize;
+using instinct::kernel::kTypeF32;
 using instinct::models::qwen38::Config;
 using instinct::models::qwen38::SwiGluWeights;
 using instinct::models::qwen38::swiglu_mlp_block;
+using instinct::test::kQ4_0;
 
 namespace {
 #define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (0)
@@ -54,7 +61,8 @@ struct MlpModel {
     };
 
     SwiGluWeights view() const {
-        return {post_attention_norm.data(), gate.data(), up.data(), down.data()};
+        return {post_attention_norm.data(), {gate.data(), kTypeF32}, {up.data(), kTypeF32},
+                {down.data(), kTypeF32}};
     }
 };
 
@@ -67,6 +75,43 @@ void expect_close(const std::vector<float>& out, const double* expected) {
                                      std::to_string(expected[i]));
         }
     }
+}
+
+void check_quantized_equal_to_f32() {
+    constexpr int hidden = 32;
+    constexpr int ffn = 64;
+    constexpr int seq = 2;
+    Config config;
+    config.embedding_length = hidden;
+    config.feed_forward_length = ffn;
+    config.rms_epsilon = 1e-6f;
+
+    std::vector<float> norm(hidden);
+    for (int i = 0; i < hidden; ++i) norm[i] = 0.5f + 0.1f * static_cast<float>(i % 7);
+    std::vector<float> x(static_cast<std::size_t>(seq) * hidden);
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        x[i] = static_cast<float>((static_cast<int>(i) * 7 + 3) % 11 - 5) / 16.0f;
+    }
+
+    const auto gate_q = instinct::test::q4_0_data(ffn * hidden, 1);
+    const auto up_q = instinct::test::q4_0_data(ffn * hidden, 2);
+    const auto down_q = instinct::test::q4_0_data(hidden * ffn, 3);
+    std::vector<float> gate_f(ffn * hidden);
+    std::vector<float> up_f(ffn * hidden);
+    std::vector<float> down_f(hidden * ffn);
+    CHECK(dequantize(kQ4_0, gate_q.data(), gate_f.size(), gate_f.data()));
+    CHECK(dequantize(kQ4_0, up_q.data(), up_f.size(), up_f.data()));
+    CHECK(dequantize(kQ4_0, down_q.data(), down_f.size(), down_f.data()));
+
+    const SwiGluWeights quantized{norm.data(), {gate_q.data(), kQ4_0},
+                                  {up_q.data(), kQ4_0}, {down_q.data(), kQ4_0}};
+    const SwiGluWeights f32{norm.data(), {gate_f.data(), kTypeF32},
+                            {up_f.data(), kTypeF32}, {down_f.data(), kTypeF32}};
+    std::vector<float> quantized_out(x.size());
+    std::vector<float> f32_out(x.size());
+    swiglu_mlp_block(config, quantized, x.data(), seq, quantized_out.data());
+    swiglu_mlp_block(config, f32, x.data(), seq, f32_out.data());
+    CHECK(quantized_out == f32_out);
 }
 }  // namespace
 
@@ -88,7 +133,9 @@ int main() {
         // Zero weights leave only the residual. Size the shared buffer for `gate`,
         // the largest weight: [ffn, hidden].
         std::vector<float> zeros(kFfn * kHidden, 0.0f);
-        const SwiGluWeights weights{zeros.data(), zeros.data(), zeros.data(), zeros.data()};
+        const SwiGluWeights weights{
+            zeros.data(), {zeros.data(), kTypeF32}, {zeros.data(), kTypeF32},
+            {zeros.data(), kTypeF32}};
         std::vector<float> residual(kInput.size());
         swiglu_mlp_block(make_config(), weights, kInput.data(), kSeq, residual.data());
         CHECK(residual == kInput);
@@ -100,6 +147,8 @@ int main() {
         CHECK(guarded[guarded.size() - 2] == sentinel);
         CHECK(guarded[guarded.size() - 1] == sentinel);
         for (int i = 0; i < kSeq * kHidden; ++i) CHECK(std::isfinite(guarded[i]));
+
+        check_quantized_equal_to_f32();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;

@@ -98,6 +98,21 @@ void check_quantized_linear() {
     constexpr int out_dim = 32;
     constexpr int in_dim = 256;
     const auto x = pattern(in_dim, 7, 3, 17, 8.0f);
+    auto check_batch = [&](const void* w, std::int32_t type) {
+        for (const int seq : {1, 2, 3, 8, 9}) {
+            const auto x_rows =
+                pattern(static_cast<std::size_t>(seq) * in_dim, 5, 9, 13, 6.0f);
+            std::vector<float> batch(static_cast<std::size_t>(seq) * out_dim);
+            CHECK(linear(w, type, x_rows.data(), seq, out_dim, in_dim, batch.data()));
+            std::vector<float> rows(batch.size());
+            for (int t = 0; t < seq; ++t) {
+                CHECK(linear(w, type, x_rows.data() + static_cast<std::size_t>(t) * in_dim,
+                             out_dim, in_dim,
+                             rows.data() + static_cast<std::size_t>(t) * out_dim));
+            }
+            CHECK(batch == rows);
+        }
+    };
     const QuantFixture fixtures[] = {
         {2, 0x38, 37, 11, 5},   // Q4_0
         {3, 0x38, 31, 7, 3},    // Q4_1
@@ -117,6 +132,9 @@ void check_quantized_linear() {
         std::vector<float> expected(out_dim);
         linear(f32_weights.data(), x.data(), out_dim, in_dim, expected.data());
         CHECK(actual == expected);
+
+        // Batched rows must match the row-at-a-time overload exactly.
+        check_batch(matrix.data(), fixture.type);
 
 #ifdef INSTINCT_HAVE_BENCHMARK
         // Independent oracle: ggml bitwise dequant + f32 mul_mat. ggml's
@@ -141,6 +159,7 @@ void check_quantized_linear() {
     CHECK(linear(f32_weights.data(), kTypeF32, x.data(), out_dim, in_dim, actual.data()));
     linear(f32_weights.data(), x.data(), out_dim, in_dim, expected.data());
     CHECK(actual == expected);
+    check_batch(f32_weights.data(), kTypeF32);
 
     const auto q4 = quant_matrix(fixtures[0], out_dim, in_dim);
     std::vector<float> rejected(out_dim);
@@ -148,6 +167,8 @@ void check_quantized_linear() {
     CHECK(!linear(q4.data(), 2, x.data(), out_dim, in_dim - 1, rejected.data()));
     CHECK(!linear(nullptr, 2, x.data(), out_dim, in_dim, rejected.data()));
     CHECK(!linear(q4.data(), 2, x.data(), out_dim, in_dim, nullptr));
+    CHECK(!linear(q4.data(), 2, x.data(), 0, out_dim, in_dim, rejected.data()));
+    CHECK(!linear(q4.data(), 2, x.data(), 2, out_dim, in_dim, nullptr));
 }
 
 #ifdef INSTINCT_HAVE_BENCHMARK

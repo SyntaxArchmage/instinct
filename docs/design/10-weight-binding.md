@@ -6,10 +6,11 @@ Qwen3.8-27B 的 GGUF 有 866 个 tensor、65 个 block（64 个主层 + 1 个 MT
 48 个 GDN block、16 个 full-attention block。矩阵权重是 quantized（Q4_0 / Q4_1 /
 Q5_K / Q6_K / Q8_0），norm 与小向量是 F32。
 
-现有 block 函数（`full_attention_block` / `swiglu_mlp_block` / `gdn_block`）消费
-`const float*`、row-major `[out, in]` 的权重，block 内矩阵仍走 f32；`kernel::linear`
-已有 typed overload（quantized weight view），目前只有 lm_head 使用。
-如果把整个模型 dequantize 成 f32，27B 约 108 GB，H800 80GB 与 consumer 24GB 都放不下。
+现有 block 函数消费 row-major `[out, in]` 权重：`swiglu_mlp_block` 使用
+`MatrixView {data, type}`，FFN 的 gate/up/down 保持 GGUF mapping 上的 quantized view；
+`full_attention_block` / `gdn_block` 仍消费 binding 物化的 `const float*`。
+`kernel::linear` 的 typed overload 由 FFN 与 lm_head 使用。如果把整个模型 dequantize
+成 f32，27B 约 108 GB，H800 80GB 与 consumer 24GB 都放不下。
 
 因此需要一个 binding 层：把 GGUF 的 tensor name 解析成 block 需要的权重，校验 shape/type，
 并控制 f32 物化的粒度。
@@ -27,9 +28,10 @@ struct BlockTensors {          // name/shape/type plan; no payload, no allocatio
     // 每个 role 一个 const GgufTensor*；仅解析 metadata
 };
 
-struct BlockWeights {          // 一个 block 的 f32 storage
+struct BlockWeights {          // small f32 storage + FFN matrix views
     bool full_attention;
-    // common + full-attention + GDN 各自的 f32 storage
+    // FFN gate/up/down are non-owning MatrixViews into the mapping.
+    // attention/GDN matrices and norms are owned f32 storage.
     FullAttentionWeights attention_view() const;
     SwiGluWeights mlp_view() const;
     GdnWeights gdn_view() const;
@@ -38,32 +40,34 @@ struct BlockWeights {          // 一个 block 的 f32 storage
 std::optional<BlockTensors> resolve_block(const loader::GgufModel& model,
                                           const Config& config, std::uint32_t layer,
                                           std::string* error = nullptr);
-std::optional<BlockWeights> materialize_block(const loader::GgufModel& model,
-                                              const loader::MappedFile& file,
-                                              const BlockTensors& tensors,
-                                              std::string* error = nullptr);
-std::optional<BlockWeights> bind_block(...);  // resolve + materialize
+bool bind_block_into(const loader::GgufModel& model, const loader::MappedFile& file,
+                     const BlockTensors& tensors, BlockWeights* out,
+                     std::string* error = nullptr);
+std::optional<BlockWeights> bind_block(...);  // resolve + bind into fresh storage
 bool is_full_attention_layer(const Config& config, std::uint32_t layer);
 ```
 
-拆成 plan + materialize 的原因：`resolve_block` 不做任何分配，可以低成本遍历全部主层，
-校验真实 checkpoint 的 name/shape/type 表；`materialize_block` 才是 1.7 GB 的 f32
-correctness path。未来 block 矩阵的 quantized linear 落地时复用同一份 plan，不需要重写
-校验逻辑。
+拆成 plan + bind 的原因：`resolve_block` 不做任何分配，可以低成本遍历全部主层，
+校验真实 checkpoint 的 name/shape/type 表；`bind_block_into` 只物化 attention/GDN 的
+f32 矩阵与小向量，FFN 三个矩阵直接绑定成 mapping view。未来 attention/GDN 也转
+quantized view 时复用同一份 plan，不需要重写校验逻辑。
 
-### 2. 一次只物化一个 block
+### 2. 一次只处理一个 block
 
-`bind_block` 只解析并 dequantize **一个** block 的权重，返回拥有 f32 storage 的
-`BlockWeights`。27B 单层 f32 峰值约 1.5–1.7 GB（FFN 三个矩阵占大头），H800 80GB 与
-consumer 24GB 都能容纳。不做 full-model f32 materialization。
+`bind_block` 只解析 **一个** block 的权重：FFN gate/up/down 绑定为 `MatrixView`，
+attention/GDN 矩阵与 norm 物化为 f32。27B 单 kind 的 f32 峰值约 0.5 GB（FFN 的
+~1.07 GB f32 不再常驻）；复用的 `BlockWeights` 同时保留 attention 与 GDN 两套，
+约 0.9 GB（见 [11](11-prefill-forward.md) §5）。不做 full-model f32 materialization。
 
 `resolve_block` 单独可用：只解析 name/shape/type，不读 payload，因此测试可以遍历全部
 64 个主层，而不需要物化 108 GB。
 
-实测（Q4_0 27B，H800 机器，mmap）：连续绑定 layer 0（GDN）与 layer 3（full attention）
-共 2.04 s，峰值 RSS 1.95 GB（含 mmap 页）。
+FFN view 的决定与实测见 [14](14-block-quantized-views.md)。
 
-block 函数之后按 layer 流式调用：bind → forward → 释放 → 下一个 layer；具体组装见
+> 2026-10-26：早先「BlockWeights 自包含、不依赖 mmap 生命周期」的 tradeoff 已部分反转：
+> FFN 矩阵现在是 non-owning views，`MappedFile` 必须比 `BlockWeights` / `Model` 活得久。
+
+block 函数之后按 layer 流式调用：bind → forward → 下一个 layer；具体组装见
 [11](11-prefill-forward.md)。
 
 ### 3. 主层与 MTP
@@ -112,25 +116,28 @@ gate 已经和 Q 拼在 `attn_q.weight` 的 per-head `[q | gate]` 布局里。
 - layer out of range
 - MTP layer not supported
 
-不静默跳过、不做 shape broadcast。
+不静默跳过、不做 shape broadcast。`loader` 在 parse 期已经拒绝
+`ne[0] % quant_block != 0` 的 tensor，因此 binding 不重复做 row alignment 校验；
+`kernel::linear` 仍在调用点防御性检查 in_dim 对齐。
 
 ### 6. model-level tensors
 
 `token_embd.weight` 与 `output.weight` 保持 mmap 上的 quantized view，不整体 dequantize；
-`output_norm.weight` 物化为 f32。forward 只持有 `{data, type}` 的 `TensorView`，
+`output_norm.weight` 物化为 f32。forward 只持有 `{data, type}` 的 `MatrixView`，
 embedding 逐行读取，lm_head 用 typed `kernel::linear` 逐 block dequantize 并累加。
-`resolve_model` 额外校验这两张矩阵每行 `ne[0]` 能被 quant block 整除。lm_head 的
-quantized view 决定记录见 [13](13-lm-head-quantized.md)。
+lm_head 的 quantized view 决定记录见 [13](13-lm-head-quantized.md)。
 
 ## Tradeoffs
 
-- CPU decode 每个 token 都会重新 dequantize 每个 block：带宽与算力都浪费，速度会很慢。
+- 每次 forward 都要把 attention/GDN 矩阵物化成 f32，并对 FFN 逐 block dequantize；
   这是 correctness path，不是最终 performance path。
-- 单 block f32 峰值 ~1.7 GB；若未来做 multi-block prefetch，需要显式 budget。
-- F32 norm/小向量也复制进 `BlockWeights`，每 block 多约 100 KB；换取 binding 结果自包含、
-  不依赖 mmap 生命周期。不改成 mmap view。
-- `std::vector::resize` 会先零填再被 dequantize 覆盖；每 block 约 40–80 ms。当前 retention
-  在 ~1 s/bind 中占比可接受，等 block cache 落地时一起处理。
+- 单 kind 的 attention/GDN f32 峰值约 0.5 GB；复用的 `BlockWeights` 同时保留两套，
+  约 0.9 GB。若未来做 multi-block prefetch，需要显式 budget。
+- FFN 的 `MatrixView` 是 non-owning：`MappedFile` 必须比 `BlockWeights` / `Model` 活得久。
+- norm/小向量仍复制进 `BlockWeights`，每 block 多约 100 KB；换取这些小张量不依赖 mmap
+  生命周期。
+- `std::vector::resize` 会先零填再被 dequantize 覆盖；FFN 已不再复制，剩余 attention/GDN
+  仍有这项成本。等 block cache 落地时一起处理。
 - binding 在 `models/`，因此每加一个模型都要写自己的 name/shape 表；这是 I5 的预期成本。
 
 ## Rejected alternatives
@@ -138,14 +145,15 @@ quantized view 决定记录见 [13](13-lm-head-quantized.md)。
 | 方案 | 否决原因 |
 |---|---|
 | full-model f32 materialization | 27B 约 108 GB，目标硬件放不下 |
-| 先做 quantized weight view + kernel 内 dequant | block 矩阵范围大于 binding；lm_head 已单独接入（见 13） |
+| FFN 逐 token 调 typed linear | seq=4 明显退化；改为 batched typed linear（见 14） |
+| 一次性把所有 block 矩阵转 view | FFN 先落地并验证；attention/GDN 需要同样的 batched 路径，分步做（见 14） |
 | 缓存所有 dequantized block | 108 GB，等于 full-model f32 |
 | binding 放进 `loader/` | loader 只懂 GGUF 格式，不懂 model 的 tensor 语义 |
-| block 内部硬编码 tensor name | block 应保持 name-agnostic，只消费权重指针 |
+| block 内部硬编码 tensor name | block 应保持 name-agnostic，只消费 f32 指针或 `MatrixView` |
 
 ## OPEN
 
 - dequantized block 的 cache 策略（LRU / per-layer prefetch / 不缓存）等性能测量后再定。
-- block 内矩阵的 quantized weight view 何时接入；lm_head 已完成（见 13）。
 - MTP 层的绑定方式：独立 `bind_mtp`，还是给 `bind_block` 加 MTP 分支。
 - 真实权重验证是否在 self-hosted GPU job 常规执行（`INSTINCT_TEST_MODEL` 指向缓存模型）？
+- attention/GDN view 与 batched linear 的后续项见 [14](14-block-quantized-views.md) OPEN。

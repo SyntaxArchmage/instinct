@@ -3,6 +3,7 @@
 #include "qwen3.8-27b/config.h"
 #include "qwen3.8-27b/full_attention.h"
 #include "qwen3.8-27b/gdn.h"
+#include "qwen3.8-27b/matrix.h"
 #include "qwen3.8-27b/swiglu_mlp.h"
 
 #include <cstdint>
@@ -50,18 +51,20 @@ struct BlockTensors {
     const loader::GgufTensor* ssm_out = nullptr;
 };
 
-// Owns f32 copies of one block's weights. GGUF matrices are quantized; the CPU
-// reference blocks consume f32 row-major [out, in]. One block at a time keeps
-// the peak near 1.7 GB for Qwen3.8-27B instead of ~108 GB for the whole model.
+// Owns f32 copies of one block's small weights and keeps the large FFN matrices
+// as views into the mapping. The FFN block consumes typed MatrixViews;
+// attention/GDN blocks read the f32 copies. Per-kind f32 residency is near
+// 0.5 GB; the reused object keeps both kinds (~0.9 GB) instead of ~108 GB for
+// the whole model.
 struct BlockWeights {
     bool full_attention = false;
 
     // Shared by both block kinds.
     std::vector<float> attn_norm;            // [hidden]
     std::vector<float> post_attention_norm;  // [hidden]
-    std::vector<float> gate;                 // [ffn, hidden]  (FFN gate)
-    std::vector<float> up;                   // [ffn, hidden]
-    std::vector<float> down;                 // [hidden, ffn]
+    MatrixView gate;                         // [ffn, hidden]  (FFN gate)
+    MatrixView up;                           // [ffn, hidden]
+    MatrixView down;                         // [hidden, ffn]
 
     // Full attention; empty on GDN blocks.
     std::vector<float> wq;      // [2*heads*head_dim, hidden], per head [q | gate]
@@ -98,20 +101,13 @@ struct ModelTensors {
     const loader::GgufTensor* output = nullptr;
 };
 
-// A tensor still backed by the mapping. Row lookup needs only its data pointer
-// and GGML type; no f32 copy is owned.
-struct TensorView {
-    const std::uint8_t* data = nullptr;
-    std::int32_t type = -1;
-};
-
 // Resolve token_embd.weight, output_norm.weight and output.weight. Tied
 // embeddings (a missing output.weight) are not supported yet.
 std::optional<ModelTensors> resolve_model(const loader::GgufModel& model,
                                           const Config& config, std::string* error = nullptr);
 
 // Dequantize the output norm. The [vocab, hidden] lm_head stays quantized in
-// the mapping and is consumed through TensorView + the typed linear operator.
+// the mapping and is consumed through MatrixView + the typed linear operator.
 std::optional<std::vector<float>> materialize_output_norm(
     const loader::GgufModel& model, const loader::MappedFile& file,
     const ModelTensors& tensors, std::string* error = nullptr);
@@ -129,21 +125,16 @@ std::optional<BlockTensors> resolve_block(const loader::GgufModel& model,
                                           const Config& config, std::uint32_t layer,
                                           std::string* error = nullptr);
 
-// Read and dequantize the tensors in `tensors` into f32 storage.
-std::optional<BlockWeights> materialize_block(const loader::GgufModel& model,
-                                              const loader::MappedFile& file,
-                                              const BlockTensors& tensors,
-                                              std::string* error = nullptr);
+// Fill `out` from a resolved block plan: bind the FFN matrix views and
+// dequantize the remaining small tensors into f32 storage. Vectors already
+// owned by `out` are reused; same-shaped tensors skip the zero-fill. FFN views
+// are repointed; fields belonging to the other block kind are left in place and
+// never read. The returned views borrow from `file`.
+bool bind_block_into(const loader::GgufModel& model, const loader::MappedFile& file,
+                     const BlockTensors& tensors, BlockWeights* out,
+                     std::string* error = nullptr);
 
-// Same as materialize_block, but reuses the vectors already owned by `out`.
-// Same-shaped tensors skip the vector zero-fill on subsequent blocks. Fields
-// belonging to the other block kind are left in place and never read.
-bool materialize_block_into(const loader::GgufModel& model,
-                            const loader::MappedFile& file,
-                            const BlockTensors& tensors, BlockWeights* out,
-                            std::string* error = nullptr);
-
-// resolve_block + materialize_block.
+// resolve_block + bind_block_into.
 std::optional<BlockWeights> bind_block(const loader::GgufModel& model,
                                        const loader::MappedFile& file,
                                        const Config& config, std::uint32_t layer,

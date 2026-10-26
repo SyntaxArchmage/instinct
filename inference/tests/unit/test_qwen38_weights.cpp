@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -67,6 +68,13 @@ void expect_tensor(const std::vector<float>& actual, const TensorSpec& spec) {
     CHECK(actual == expected);
 }
 
+void expect_matrix(const instinct::models::qwen38::MatrixView& view,
+                   const TensorSpec& spec) {
+    CHECK(view.type == spec.type);
+    CHECK(view.data != nullptr);
+    CHECK(std::memcmp(view.data, spec.data.data(), spec.data.size()) == 0);
+}
+
 std::vector<TensorSpec> make_specs(const Config& config) {
     std::vector<TensorSpec> specs;
     add_layer(specs, config, 0, 0);
@@ -80,9 +88,9 @@ void expect_common(const std::vector<TensorSpec>& specs, std::uint32_t layer,
     expect_tensor(weights.attn_norm, spec_named(specs, prefix + "attn_norm.weight"));
     expect_tensor(weights.post_attention_norm,
                   spec_named(specs, prefix + "post_attention_norm.weight"));
-    expect_tensor(weights.gate, spec_named(specs, prefix + "ffn_gate.weight"));
-    expect_tensor(weights.up, spec_named(specs, prefix + "ffn_up.weight"));
-    expect_tensor(weights.down, spec_named(specs, prefix + "ffn_down.weight"));
+    expect_matrix(weights.gate, spec_named(specs, prefix + "ffn_gate.weight"));
+    expect_matrix(weights.up, spec_named(specs, prefix + "ffn_up.weight"));
+    expect_matrix(weights.down, spec_named(specs, prefix + "ffn_down.weight"));
 }
 
 std::vector<float> make_input(std::uint32_t hidden) {
@@ -258,7 +266,6 @@ void check_real_model() {
         CHECK(weights->z.size() == hidden * inner);
         CHECK(weights->conv1d.size() == config->ssm_conv_kernel * conv_channels);
         CHECK(weights->ssm_out.size() == inner * hidden);
-        CHECK(weights->down.size() == config->feed_forward_length * hidden);
         for (const float value : weights->attn_norm) CHECK(std::isfinite(value));
         smoke_gdn(*config, *weights);
     }
@@ -274,7 +281,6 @@ void check_real_model() {
         CHECK(weights->wq.size() == 2 * q_dim * hidden);
         CHECK(weights->wk.size() == kv_dim * hidden);
         CHECK(weights->wo.size() == q_dim * hidden);
-        CHECK(weights->down.size() == config->feed_forward_length * hidden);
         for (const float value : weights->wq) CHECK(std::isfinite(value));
         smoke_full_attention(*config, *weights);
     }

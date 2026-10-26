@@ -130,7 +130,7 @@ bool Model::run(const std::int32_t* tokens, int seq, ModelState* state, bool ret
 
     BlockWeights weights;
     for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
-        if (!materialize_block_into(*model_, *file_, blocks_[layer], &weights, error)) {
+        if (!bind_block_into(*model_, *file_, blocks_[layer], &weights, error)) {
             return false;
         }
         LayerState& layer_state = state->layers[layer];

@@ -17,6 +17,7 @@
 namespace instinct::test {
 // Minimal GGUF writer for tests: packed tensor payloads, 32-byte alignment.
 using Bytes = std::vector<std::uint8_t>;
+inline constexpr std::int32_t kQ4_0 = 2;
 
 struct Metadata {
     Bytes bytes;
@@ -70,6 +71,12 @@ inline std::size_t align_up(std::size_t value, std::size_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
 }
 
+inline std::uint64_t elements_of(std::initializer_list<std::uint64_t> dims) {
+    std::uint64_t elements = 1;
+    for (const std::uint64_t dim : dims) elements *= dim;
+    return elements;
+}
+
 inline void tensor_meta(Bytes& out, const TensorSpec& spec, std::uint64_t offset) {
     str(out, spec.name);
     u32(out, static_cast<std::uint32_t>(spec.dims.size()));
@@ -116,9 +123,9 @@ inline Bytes f32_data(std::size_t elements, int mul, int add) {
     return out;
 }
 
-inline Bytes q4_0_data(std::size_t elements) {
-    const std::size_t block = instinct::kernel::dequant_block_size(2);
-    const std::size_t bytes = instinct::kernel::dequant_block_bytes(2);
+inline Bytes q4_0_data(std::size_t elements, int seed = 0) {
+    const std::size_t block = instinct::kernel::dequant_block_size(kQ4_0);
+    const std::size_t bytes = instinct::kernel::dequant_block_bytes(kQ4_0);
     if (block == 0 || bytes < 2 || elements % block != 0) {
         throw std::runtime_error("invalid Q4_0 fixture");
     }
@@ -128,7 +135,7 @@ inline Bytes q4_0_data(std::size_t elements) {
         out.push_back(0x38);  // f16 scale 0.5
         for (std::size_t i = 2; i < bytes; ++i) {
             out.push_back(static_cast<std::uint8_t>(
-                (static_cast<int>(offset) * 37 + static_cast<int>(i) * 11) & 0xFF));
+                (static_cast<int>(offset) * 37 + static_cast<int>(i) * 11 + seed) & 0xFF));
         }
     }
     return out;
@@ -136,8 +143,7 @@ inline Bytes q4_0_data(std::size_t elements) {
 
 inline void add(std::vector<TensorSpec>& specs, std::string name,
                 std::initializer_list<std::uint64_t> dims, std::int32_t type, Bytes data) {
-    std::uint64_t elements = 1;
-    for (const std::uint64_t dim : dims) elements *= dim;
+    const std::uint64_t elements = elements_of(dims);
     const std::size_t block = instinct::kernel::dequant_block_size(type);
     const std::size_t bytes = instinct::kernel::dequant_block_bytes(type);
     if (block == 0 || bytes == 0 || elements % block != 0 ||
@@ -147,10 +153,15 @@ inline void add(std::vector<TensorSpec>& specs, std::string name,
     specs.push_back({std::move(name), std::vector<std::uint64_t>(dims), type, std::move(data)});
 }
 
+inline void add_q4_0(std::vector<TensorSpec>& specs, std::string name,
+                     std::initializer_list<std::uint64_t> dims, int seed = 0) {
+    add(specs, std::move(name), dims, kQ4_0,
+        q4_0_data(static_cast<std::size_t>(elements_of(dims)), seed));
+}
+
 inline void add_f32(std::vector<TensorSpec>& specs, const std::string& name,
                     std::initializer_list<std::uint64_t> dims, int mul, int seed) {
-    std::uint64_t elements = 1;
-    for (const std::uint64_t dim : dims) elements *= dim;
-    add(specs, name, dims, 0, f32_data(static_cast<std::size_t>(elements), mul, seed));
+    add(specs, name, dims, 0,
+        f32_data(static_cast<std::size_t>(elements_of(dims)), mul, seed));
 }
 }  // namespace instinct::test

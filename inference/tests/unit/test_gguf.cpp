@@ -205,6 +205,14 @@ int main() {
         expect_bad(tensor_file("w", {int64_max, 2}, 0, 32), "overflows");
         CHECK(parse(tensor_file("w", {4, 2}, 0, 32), error).has_value());
         expect_bad(tensor_file("w", {4, 2}, 0, 16), "past end of file");
+
+        // A quantized row must contain whole blocks even when the total element
+        // count is aligned. Binding relies on this parse-time invariant.
+        Bytes misaligned_row;
+        header(misaligned_row, 3, 1, 0);
+        tensor(misaligned_row, "w", {34, 32}, 2, 0);
+        pad(misaligned_row, 32, 576);
+        expect_bad(misaligned_row, "row size");
         Bytes gapped; header(gapped, 3, 2, 0);
         tensor(gapped, "a", {4}, 0, 0); tensor(gapped, "b", {4}, 0, 64);
         pad(gapped, 32, 96);

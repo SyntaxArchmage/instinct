@@ -57,15 +57,15 @@ void check_greedy_decode_oracle(const Model& model, const Config& config) {
         prefix.push_back(token);
     }
 
-    // EOS on the second generated token stops mid-stream.
-    const GenerateRequest eos_request{prompt, 2, 5, result->tokens[1],
-                                      {0.0f, 0, 1.0f, 7}};
+    // EOS stops at its first occurrence and is included in the result.
+    const std::int32_t eos = result->tokens[1];
+    const auto first_eos = std::find(result->tokens.begin(), result->tokens.end(), eos);
+    const std::vector<std::int32_t> expected(result->tokens.begin(), first_eos + 1);
+    const GenerateRequest eos_request{prompt, 2, 5, eos, {0.0f, 0, 1.0f, 7}};
     const auto eos_result = generate(model, eos_request, &error);
     CHECK(eos_result.has_value());
-    CHECK(eos_result->tokens.size() == 2);
-    CHECK(eos_result->tokens[0] == result->tokens[0]);
-    CHECK(eos_result->tokens[1] == result->tokens[1]);
-    CHECK(eos_result->logprobs.size() == 2);
+    CHECK(eos_result->tokens == expected);
+    CHECK(eos_result->logprobs.size() == expected.size());
     CHECK(eos_result->hit_eos);
 }
 
