@@ -144,7 +144,7 @@ fused op 在测量证明需要后再加。
 | `instinct_kernel` | host API + dispatch + cpu reference | always |
 | `instinct_kernel_cuda` | CUDA sources；arch 由 `CMAKE_CUDA_ARCHITECTURES` 指定（bring-up 默认 90） | `INSTINCT_WITH_CUDA=ON` |
 | `instinct_runtime_cuda` | runtime-owned CUDA device material（bring-up） | `INSTINCT_WITH_CUDA=ON` |
-| `instinct_models_cuda` | Qwen device block composition（bring-up：SwiGLU MLP） | `INSTINCT_WITH_CUDA=ON` |
+| `instinct_models_cuda` | Qwen device block composition（bring-up：SwiGLU MLP、full-attention） | `INSTINCT_WITH_CUDA=ON` |
 | `instinct_kernel_generated` | croqtile 产物 + launcher | 显式开启 |
 
 CUDA 路径要求 CMake >= 3.18（`FindCUDAToolkit` / `CMAKE_CUDA_ARCHITECTURES`）；
@@ -189,7 +189,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   arguments。
 - `attention(...)`：causal GQA，warp-per-(query, head)，online softmax；shape/position
   contract 见 `attention.h`。这是 parity bring-up shape：`q_len=1` 时只有
-  `ceil(heads / 8)` 个 block，split-KV/flash-decoding 与 device KV cache 仍是 OPEN。
+  `ceil(heads / 8)` 个 block，split-KV/flash-decoding 仍是 OPEN；dense device KV cache
+  见 §10 的 full-attention block。
   `head_dim` 非 32 的倍数或超过 256 返回 `Unsupported`（可回退 CPU）。不需要 caller
   scratch；CPU reference 的 kv_len scratch 在本 shim 中不使用。`test_cuda_attention`
   覆盖 prefill+past、decode、全部 head_dim 档位与 invalid/unsupported，与 CPU
@@ -212,7 +213,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - `sigmoid_mul_strided(value, gate, rows, size, gate_stride, out)`：
   `out[r,i] = value[r,i] * sigmoid(gate[r*gate_stride + i])`；value/out 连续，out 可
   alias value。用于 attention output gate：`gate = qg + head_dim`、
-  `gate_stride = 2*head_dim`（per-head `[q | gate]`）。这是尚未被 block 使用的
+  `gate_stride = 2*head_dim`（per-head `[q | gate]`）。这是 attention block 使用的
   bring-up fused op；若后续测量不划算，可退回 strided unary + `mul`。测试覆盖 padded
   gate stride、alias 与 invalid arguments（atol/rtol 1e-6）。
 - `l2_normalize_heads(values, rows, groups, dim, stride, eps)`：in-place，每 row 的
@@ -240,6 +241,16 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   （out 可 alias x）。synthetic（Q4_0/Q4_0/Q4_1）与真实 27B `blk.0`（seq=2）parity
   均为 atol/rtol 1e-4；真实 block test 是 manual/local（`INSTINCT_TEST_MODEL` 未设置
   时 skip 77）。
+- `models/qwen3.8-27b/cuda/attention`：device full-attention block。
+  `DeviceAttentionWeights` 上传 wq/wk/wv/wo 与 attn/q/k norm；`DeviceAttentionState`
+  持有 dense `[capacity, kv_dim]` K/V cache，扩容时用 D2D copy 保留 `past` 行；
+  `DeviceAttentionWorkspace` 预留 normed/qg/q/attn/projected 与 cos/sin buffers；
+  cos/sin tables 每 chunk 由 host 生成并 upload（step-level cache 见 OPEN）。
+  组合 rms_norm → Q|gate projection → K/V 写入 cache → Q strided norm / K contiguous
+  norm → RoPE → causal GQA → sigmoid gate → wo → residual_add。synthetic
+  seq=3 → append 2 → decode 1（out alias x）与真实 27B full-attention layer=3
+  （seq=2）parity 均为 atol/rtol 1e-4；真实 test 是 manual/local（`INSTINCT_TEST_MODEL`
+  未设置时 skip 77）。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -259,10 +270,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 1. 剩余的 device residency policy：`DeviceMatrix` 已是 `MatrixView` 的 device 侧 owning
    对应物；还需决定哪些 tensor 常驻、upload 时机与 lifetime（见 OPEN；binding policy
    位置见 [11](11-prefill-forward.md) OPEN）。
-2. device block 组合：SwiGLU MLP block 已完成；full-attention 所需的 head-aware
-   `rms_norm_strided` 与 `sigmoid_mul_strided` 已就绪，下一步拼 full-attention block，
-   需要 device KV cache/state。stride/offset 仍由 models 调用点计算，kernel 只消费
-   stride；GDN alpha 的 broadcast bias-add/scale 仍缺。attention decode 形状待优化。
+2. device block 组合：SwiGLU MLP 与 full-attention block 已完成（synthetic 分块 +
+   真实 27B parity）；还需 GDN block（alpha broadcast bias-add/scale、recurrent/window
+   device state），之后做完整 device model assembly。attention decode 形状待优化。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
    `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
 4. 接 model binding，并保持 CPU fallback。
@@ -285,8 +295,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   不需要 workspace。CUDA attention 的 online softmax 不需要 scratch，但 warp-per-
   (query, head) 不复用 K/V：prefill 的 K/V 读取量随 q tile 放大，decode 的并行度受
   `q_len*heads` 限制。
-- device block composition 目前每个 op 都同步调用；stream policy 落地前，每个 block
-  约有 7 次 default-stream sync。
+- device block composition 目前每个 op 都同步调用；stream policy 落地前，MLP block
+  约 7 次、full-attention block 约 12 次 default-stream sync（另有 rope table H2D）。
 
 ## Rejected alternatives
 
@@ -305,8 +315,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   机制归本 topic，binding policy 的位置见 [11](11-prefill-forward.md) OPEN。
 - CUDA `linear` 的 Q4_0 迁移到 warp path（generic `warp_dot<Unit>` 与 `warp_value` 已
   就绪，切换 dispatch 并删除 block kernel/launcher）与 seq 方向 weight reuse。
-- CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace；dense
-  `[capacity, kv_dim]` KV cache 可行（capacity 只影响分配，row stride 不变）。
+- CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace。
+- RoPE table 的 step-level cache/ownership：当前每个 full-attention block call 由 host
+  生成并 upload cos/sin；16 层会重复，且上界应是 context_length 而非 seq。
 - strided shim（`rms_norm_strided` / `sigmoid_mul_strided`）与已决定的 contiguous
   `ik_*` ABI 的映射：ABI 落地时加 view/stride，还是 block 侧 compact。
 - attention/gdn_step 的 C ABI 形状：CPU attention 需要 kv_len scratch、gdn_step 是

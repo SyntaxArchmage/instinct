@@ -51,23 +51,8 @@ bool DeviceMlpWorkspace::reserve(int seq, int hidden, int ffn) {
         static_cast<std::size_t>(seq) * hidden * sizeof(float);
     const std::size_t ffn_bytes =
         static_cast<std::size_t>(seq) * ffn * sizeof(float);
-    if (normed.size() >= hidden_bytes && gate.size() >= ffn_bytes &&
-        up.size() >= ffn_bytes && projected.size() >= hidden_bytes) {
-        return true;
-    }
-    runtime::cuda::DeviceBuffer next_normed;
-    runtime::cuda::DeviceBuffer next_gate;
-    runtime::cuda::DeviceBuffer next_up;
-    runtime::cuda::DeviceBuffer next_projected;
-    if (!next_normed.allocate(hidden_bytes) || !next_gate.allocate(ffn_bytes) ||
-        !next_up.allocate(ffn_bytes) || !next_projected.allocate(hidden_bytes)) {
-        return false;
-    }
-    normed = std::move(next_normed);
-    gate = std::move(next_gate);
-    up = std::move(next_up);
-    projected = std::move(next_projected);
-    return true;
+    return normed.reserve(hidden_bytes) && gate.reserve(ffn_bytes) &&
+           up.reserve(ffn_bytes) && projected.reserve(hidden_bytes);
 }
 
 kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weights,

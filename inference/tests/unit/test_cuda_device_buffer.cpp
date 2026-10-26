@@ -25,6 +25,18 @@ void check_device_buffer() {
     CHECK(actual == source);
     CHECK(buffer.allocate(bytes));
     CHECK(buffer.upload(source.data(), bytes));
+
+    instinct::test::DeviceBuffer grown;
+    CHECK(!grown.reserve(0));
+    CHECK(grown.reserve(8 * sizeof(float)));
+    CHECK(grown.upload(source.data(), bytes));
+    CHECK(grown.reserve(16 * sizeof(float)));
+    std::vector<float> grown_values(source.size());
+    CHECK(grown.download(grown_values.data(), bytes));
+    CHECK(grown_values == source);
+    CHECK(grown.reserve(4 * sizeof(float)));
+    CHECK(grown.download(grown_values.data(), bytes));
+    CHECK(grown_values == source);
 }
 }  // namespace
 

@@ -17,6 +17,9 @@ public:
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
 
     bool allocate(std::size_t bytes);
+    // Grows to at least `bytes`, preserving the current contents. A request
+    // that already fits is a no-op.
+    bool reserve(std::size_t bytes);
     bool upload(const void* source, std::size_t bytes);
     bool download(void* destination, std::size_t bytes) const;
     void* data() { return data_; }

@@ -29,6 +29,19 @@ bool DeviceBuffer::allocate(std::size_t bytes) {
     return true;
 }
 
+bool DeviceBuffer::reserve(std::size_t bytes) {
+    if (bytes == 0) return false;
+    if (bytes <= bytes_) return true;
+    DeviceBuffer next;
+    if (!next.allocate(bytes)) return false;
+    if (data_ != nullptr && bytes_ > 0 &&
+        cudaMemcpy(next.data_, data_, bytes_, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        return false;
+    }
+    *this = std::move(next);
+    return true;
+}
+
 bool DeviceBuffer::upload(const void* source, std::size_t bytes) {
     if (!range_ok(source, bytes)) return false;
     return cudaMemcpy(data_, source, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
