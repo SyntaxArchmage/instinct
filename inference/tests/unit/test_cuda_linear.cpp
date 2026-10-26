@@ -28,8 +28,9 @@ void check_parity(const instinct::test::Bytes& weight, std::int32_t type, int ou
     CHECK(device_weight.upload(weight.data(), weight.size()));
     CHECK(device_x.upload(x.data(), x_bytes));
     CHECK(instinct::kernel::cuda::linear(
-        device_weight.data(), type, static_cast<const float*>(device_x.data()), seq,
-        out_dim, in_dim, static_cast<float*>(device_y.data())));
+              device_weight.data(), type, static_cast<const float*>(device_x.data()),
+              seq, out_dim, in_dim, static_cast<float*>(device_y.data())) ==
+          instinct::kernel::cuda::Status::Ok);
     std::vector<float> actual(expected.size());
     CHECK(device_y.download(actual.data(), y_bytes));
     instinct::test::expect_close(actual, expected, name);
@@ -43,20 +44,22 @@ void check_linear() {
         static_cast<std::size_t>(out_dim) * in_dim);
     check_parity(weight, instinct::test::kQ4_0, out_dim, in_dim, seq, "cuda linear");
 
-    auto call = [&](const void* w, int s, int columns) {
+    using instinct::kernel::cuda::Status;
+    auto call = [&](const void* w, std::int32_t type, int s, int columns) {
         instinct::test::DeviceBuffer device_x;
         instinct::test::DeviceBuffer device_y;
         CHECK(device_x.allocate(static_cast<std::size_t>(seq) * in_dim * sizeof(float)));
         CHECK(device_y.allocate(static_cast<std::size_t>(seq) * out_dim * sizeof(float)));
         return instinct::kernel::cuda::linear(
-            w, instinct::test::kQ4_0, static_cast<const float*>(device_x.data()), s,
-            out_dim, columns, static_cast<float*>(device_y.data()));
+            w, type, static_cast<const float*>(device_x.data()), s, out_dim, columns,
+            static_cast<float*>(device_y.data()));
     };
-    CHECK(!call(nullptr, seq, in_dim));
-    CHECK(!call(weight.data(), 0, in_dim));
-    CHECK(!call(weight.data(), seq, in_dim - 1));
-    CHECK(!instinct::kernel::cuda::linear(
-        weight.data(), 1, nullptr, seq, out_dim, in_dim, nullptr));
+    CHECK(call(nullptr, instinct::test::kQ4_0, seq, in_dim) == Status::Error);
+    CHECK(call(weight.data(), instinct::test::kQ4_0, 0, in_dim) == Status::Error);
+    CHECK(call(weight.data(), instinct::test::kQ4_0, seq, in_dim - 1) == Status::Error);
+    CHECK(call(weight.data(), 1, seq, in_dim) == Status::Unsupported);
+    CHECK(instinct::kernel::cuda::linear(weight.data(), 1, nullptr, seq, out_dim, in_dim,
+                                         nullptr) == Status::Error);
 
     check_parity(instinct::test::q4_0_data(32), instinct::test::kQ4_0, 1, 32, 65536,
                  "cuda linear chunked seq");

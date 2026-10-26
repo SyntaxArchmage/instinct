@@ -70,9 +70,9 @@ void check_real_matrix() {
             static_cast<const float*>(device_x.data()), 1, out_dim, in_dim,
             static_cast<float*>(device_y.data()));
     };
-    CHECK(gpu_linear());  // warm-up
+    CHECK(gpu_linear() == instinct::kernel::cuda::Status::Ok);  // warm-up
     const auto gpu_start = std::chrono::steady_clock::now();
-    CHECK(gpu_linear());
+    CHECK(gpu_linear() == instinct::kernel::cuda::Status::Ok);
     const double gpu_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - gpu_start)
             .count();

@@ -62,6 +62,8 @@ inline void linear(...) { active_backend().linear(...); }
 
 - 启动时 `select_backend()` 选一次：CUDA backend 可用则用它，否则 CPU reference。
 - 某个 backend 某个 op 为 `nullptr`：该 op 回退 CPU，并递增一个计数器/写日志。
+- 内部 CUDA shim 返回 `Status{Ok, Unsupported, Error}`：`Unsupported`（类型未实现）
+  允许 per-op CPU fallback；`Error`（参数/launch/sync 失败）向上报，不静默回退。
 - 不做 per-call 动态搜索，不做运行时 kernel 自动调优；kernel plan（后续）只覆盖
   「指定符号」，不改变调用形式。
 
@@ -157,8 +159,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   （atol/rtol 1e-4），并测试 invalid arguments；无 device 时跳过。
 - `linear(weight, w_type, x, seq, out_dim, in_dim, y)`：weight 是 device-resident
   quantized `[out_dim, in_dim]`，x/y 是 device pointer；当前 `w_type` 实现 Q4_0 与
-  Q6_K，其他类型返回 false。grid 按 `(out_dim, seq-chunk)` 启动，一个 CUDA block 计算
-  一个 output element `y[t][o]`；seq 超过 grid.y 上限时内部拆分。同步返回，
+  Q6_K，其他类型返回 `Status::Unsupported`。Q6_K 用 warp-per-quant-block、每 warp
+  一个 output element；Q4_0 仍是一个 CUDA block 一个 output element。grid 按
+  `(out_dim, seq-chunk)` 启动，seq 超过 grid.y 上限时内部拆分。同步返回，
   `test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4）。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
@@ -170,12 +173,12 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 
 1. device `MatrixView` descriptor + residency 机制：哪些 tensor 常驻、upload 时机、
    lifetime（见 OPEN；binding policy 位置见 [11](11-prefill-forward.md) OPEN）。
-2. 按 hot model 的实际类型直方图补 CUDA `linear`：Q4_0/Q6_K 已覆盖 lm_head 与
-   部分 block 矩阵，剩余 Q5_K/Q4_1/Q8_0/F32；补齐前 CUDA 路径对这些类型返回
-   false，只能走 CPU。
+2. 按 caller 补 CUDA `linear`：Q5_K 的 48 个 `ssm_out` → Q4_1 的 8 个 `ffn_down`；
+   F32 只剩 GDN 的 `ssm_alpha/beta` 小 projection；Q8_0 唯一 tensor 在 MTP，等 MTP
+   binding。`Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
 3. 接 model binding，并保持 CPU fallback。
 
-后续优化：warp-per-quant-block 的 coalescing、seq 方向的 weight reuse。
+后续优化：Q4_0 的 warp-per-block coalescing、seq 方向的 weight reuse。
 
 ## 明确不做（结构简化）
 
