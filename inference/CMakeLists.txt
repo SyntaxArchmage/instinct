@@ -7,7 +7,8 @@ target_link_libraries(instinct_loader PRIVATE instinct_warnings)
 
 if(INSTINCT_WITH_CUDA)
   add_library(instinct_kernel_cuda STATIC src/kernel/cuda/rms_norm.cu
-                                        src/kernel/cuda/linear.cu)
+                                        src/kernel/cuda/linear.cu
+                                        src/kernel/cuda/rope.cu)
   target_include_directories(instinct_kernel_cuda PRIVATE src include)
   target_link_libraries(instinct_kernel_cuda PUBLIC CUDA::cudart PRIVATE instinct_warnings)
 
@@ -69,16 +70,15 @@ if(BUILD_TESTING)
   add_test(NAME kernel.ops COMMAND test_kernel_ops)
 
   if(INSTINCT_WITH_CUDA)
-    foreach(target test_cuda_rms_norm test_cuda_linear)
+    foreach(name cuda_rms_norm cuda_linear cuda_rope)
+      set(target test_${name})
       add_executable(${target} tests/unit/${target}.cpp)
       target_include_directories(${target} PRIVATE src)
       target_link_libraries(${target} PRIVATE instinct_kernel_cuda instinct_kernel
                             instinct_runtime_cuda CUDA::cudart instinct_warnings)
+      add_test(NAME kernel.${name} COMMAND ${target})
+      set_tests_properties(kernel.${name} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
-    add_test(NAME kernel.cuda_rms_norm COMMAND test_cuda_rms_norm)
-    add_test(NAME kernel.cuda_linear COMMAND test_cuda_linear)
-    set_tests_properties(kernel.cuda_rms_norm kernel.cuda_linear
-                         PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(test_cuda_device_buffer tests/unit/test_cuda_device_buffer.cpp)
     target_include_directories(test_cuda_device_buffer PRIVATE src)

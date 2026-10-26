@@ -27,12 +27,13 @@ __global__ void rms_norm_kernel(const float* __restrict__ x,
 }
 }  // namespace
 
-bool rms_norm(const float* x, const float* weight, int rows, int size, float eps,
-              float* out) {
+Status rms_norm(const float* x, const float* weight, int rows, int size, float eps,
+                float* out) {
     if (x == nullptr || weight == nullptr || out == nullptr || rows <= 0 || size <= 0) {
-        return false;
+        return Status::Error;
     }
     rms_norm_kernel<<<rows, kMaxBlockThreads>>>(x, weight, size, eps, out);
-    return cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+    return to_status(cudaGetLastError() == cudaSuccess &&
+                     cudaStreamSynchronize(nullptr) == cudaSuccess);
 }
 }  // namespace instinct::kernel::cuda

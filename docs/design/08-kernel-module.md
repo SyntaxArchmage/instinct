@@ -174,6 +174,12 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `out_dim`。seq 超过 grid.y 上限时内部拆分；in_dim 不是类型 unit（32 或 256）的倍数时
   返回 `Error`（不是 `Unsupported`，不会回退 CPU）。同步返回，`test_cuda_linear`
   与 CPU typed `linear` 对比（atol/rtol 1e-4）。
+- `rope(v, tokens, heads, head_dim, rot, cos_table, sin_table)`：in-place NeoX-style，
+  pair i 与 i+rot/2，tail 不变；cos/sin 是 device `[tokens, rot/2]`；rot=0 为 no-op；
+  当前 shim 只做 rotate，`rope_inv_freq`/`rope_tables` 仍在 host，cos/sin 由 host 按
+  chunk 生成并 upload，不做 device table cache。同步返回。`test_cuda_rope` 与 CPU
+  `apply_rope` 对比（atol/rtol 1e-6），并测多 block / partial block 与 invalid
+  arguments。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -192,9 +198,11 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 1. 剩余的 device residency policy：`DeviceMatrix` 已是 `MatrixView` 的 device 侧 owning
    对应物；还需决定哪些 tensor 常驻、upload 时机与 lifetime（见 OPEN；binding policy
    位置见 [11](11-prefill-forward.md) OPEN）。
-2. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
+2. 补 block 级 CUDA 算子：`rope` 已就绪；还需 `l2_normalize_heads`（GDN）、causal GQA
+   attention、conv1d、`gdn_step`；full-attention 的 Q/K norm 复用已有 `rms_norm`。
+3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
    `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
-3. 接 model binding，并保持 CPU fallback。
+4. 接 model binding，并保持 CPU fallback。
 
 ## 明确不做（结构简化）
 

@@ -36,18 +36,18 @@ void check_rms_norm() {
     CHECK(instinct::kernel::cuda::rms_norm(
         static_cast<const float*>(device_x.data()),
         static_cast<const float*>(device_weight.data()), rows, size, kEps,
-        static_cast<float*>(device_out.data())));
+        static_cast<float*>(device_out.data())) == instinct::kernel::cuda::Status::Ok);
     std::vector<float> actual(x.size());
     CHECK(device_out.download(actual.data(), bytes));
     instinct::test::expect_close(actual, expected, "cuda rms_norm");
 
-    CHECK(!instinct::kernel::cuda::rms_norm(
+    CHECK(instinct::kernel::cuda::rms_norm(
         nullptr, static_cast<const float*>(device_weight.data()), rows, size, kEps,
-        static_cast<float*>(device_out.data())));
-    CHECK(!instinct::kernel::cuda::rms_norm(
+        static_cast<float*>(device_out.data())) == instinct::kernel::cuda::Status::Error);
+    CHECK(instinct::kernel::cuda::rms_norm(
         static_cast<const float*>(device_x.data()),
         static_cast<const float*>(device_weight.data()), 0, size, kEps,
-        static_cast<float*>(device_out.data())));
+        static_cast<float*>(device_out.data())) == instinct::kernel::cuda::Status::Error);
 }
 }  // namespace
 

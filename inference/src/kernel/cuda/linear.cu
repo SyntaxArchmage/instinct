@@ -210,7 +210,7 @@ bool launch_chunked(int seq, const Launch& launch) {
         launch(begin, count);
         if (cudaGetLastError() != cudaSuccess) return false;
     }
-    return cudaDeviceSynchronize() == cudaSuccess;
+    return cudaStreamSynchronize(nullptr) == cudaSuccess;
 }
 
 template <typename Unit>
@@ -245,8 +245,6 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             y + static_cast<std::size_t>(begin) * out_dim);
     });
 }
-
-Status to_status(bool ok) { return ok ? Status::Ok : Status::Error; }
 }  // namespace
 
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,

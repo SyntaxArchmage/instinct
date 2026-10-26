@@ -1,14 +1,10 @@
 #pragma once
 
+#include "status.h"
+
 #include <cstdint>
 
 namespace instinct::kernel::cuda {
-enum class Status {
-    Ok,
-    Unsupported,  // w_type has no CUDA implementation; caller may fall back to CPU
-    Error,
-};
-
 // Device-resident matrix [out_dim, in_dim] times x [seq, in_dim], writing
 // y [seq, out_dim]. All pointers are device pointers; synchronous.
 // F32, Q4_0, Q4_1, Q5_K, and Q6_K are implemented; other types return
