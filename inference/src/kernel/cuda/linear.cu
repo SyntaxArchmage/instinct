@@ -37,6 +37,21 @@ struct Q4_0Block {
     }
 };
 
+struct Q4_1Block {
+    static constexpr int kSize = static_cast<int>(kQ4_1BlockSize);
+    static constexpr int kBytes = static_cast<int>(kQ4_1BlockBytes);
+    static_assert(kSize == 32, "warp_dot assumes one 32-element group");
+
+    __device__ static float warp_dot(const std::uint8_t* block, const float* x,
+                                     int lane) {
+        // Block strides are multiples of 4 bytes, so d/m load as one half2.
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(block));
+        const std::uint8_t byte = block[4 + (lane & 15)];
+        const int q = (lane < 16) ? (byte & 0x0F) : (byte >> 4);
+        return (dm.x * static_cast<float>(q) + dm.y) * x[lane];
+    }
+};
+
 struct Q5_KBlock {
     static constexpr int kSize = static_cast<int>(kQ5_KBlockSize);
     static constexpr int kBytes = static_cast<int>(kQ5_KBlockBytes);
@@ -230,6 +245,10 @@ Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
     switch (w_type) {
         case kTypeQ4_0:
             return launch_block<Q4_0Block>(weight, x, seq, out_dim, in_dim, y)
+                       ? Status::Ok
+                       : Status::Error;
+        case kTypeQ4_1:
+            return launch_warp<Q4_1Block>(weight, x, seq, out_dim, in_dim, y)
                        ? Status::Ok
                        : Status::Error;
         case kTypeQ5_K:

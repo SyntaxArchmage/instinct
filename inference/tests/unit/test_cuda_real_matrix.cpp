@@ -87,6 +87,7 @@ void check_real_matrix() {
     instinct::loader::MappedFile file{std::filesystem::path(path)};
     check_tensor(*gguf, file, "output.weight", instinct::kernel::kTypeQ6_K);
     check_tensor(*gguf, file, "blk.0.ssm_out.weight", instinct::kernel::kTypeQ5_K);
+    check_tensor(*gguf, file, "blk.0.ffn_down.weight", instinct::kernel::kTypeQ4_1);
 }
 }  // namespace
 

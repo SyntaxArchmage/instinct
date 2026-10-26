@@ -63,6 +63,11 @@ void check_linear() {
 
     check_parity(instinct::test::q4_0_data(32), instinct::test::kQ4_0, 1, 32, 65536,
                  "cuda linear chunked seq");
+    check_parity(instinct::test::q4_1_data(
+                     static_cast<std::size_t>(32) * 512),
+                 instinct::kernel::kTypeQ4_1, 32, 512, 2, "cuda linear q4_1");
+    check_parity(instinct::test::q4_1_data(32), instinct::kernel::kTypeQ4_1, 1, 32,
+                 65536, "cuda linear q4_1 chunked seq");
     check_parity(instinct::test::q6_k_data(
                      static_cast<std::size_t>(32) * 512),
                  instinct::kernel::kTypeQ6_K, 32, 512, 2, "cuda linear q6_k");
