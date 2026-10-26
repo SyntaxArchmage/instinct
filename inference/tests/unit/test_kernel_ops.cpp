@@ -59,7 +59,7 @@ struct QuantFixture {
     int byte_mul;
 };
 
-constexpr QuantFixture kQ4_0{2, 0x38, 37, 11, 5};
+constexpr QuantFixture kQ4_0{kTypeQ4_0, 0x38, 37, 11, 5};
 
 std::vector<std::uint8_t> quant_matrix(const QuantFixture& fixture, int out_dim,
                                        int in_dim) {
@@ -81,10 +81,10 @@ std::vector<std::uint8_t> quant_matrix(const QuantFixture& fixture, int out_dim,
                     (row * fixture.row_mul + b * fixture.block_mul +
                      static_cast<int>(i) * fixture.byte_mul) & 0xFF);
             }
-            if (type == 3 || type == 13) {
+            if (type == kTypeQ4_1 || type == kTypeQ5_K) {
                 block_data[2] = 0x00;
                 block_data[3] = 0x34;  // f16 min / dmin 0.25
-            } else if (type == 14) {
+            } else if (type == kTypeQ6_K) {
                 block_data[bytes - 2] = 0x00;
                 block_data[bytes - 1] = fixture.scale_hi;  // Q6_K d is at the end
             }
@@ -117,10 +117,10 @@ void check_quantized_linear() {
     };
     const QuantFixture fixtures[] = {
         kQ4_0,
-        {3, 0x38, 31, 7, 3},    // Q4_1
-        {8, 0x34, 29, 13, 7},   // Q8_0
-        {13, 0x38, 23, 17, 11},  // Q5_K
-        {14, 0x38, 19, 5, 13},   // Q6_K
+        {kTypeQ4_1, 0x38, 31, 7, 3},    // Q4_1
+        {kTypeQ8_0, 0x34, 29, 13, 7},   // Q8_0
+        {kTypeQ5_K, 0x38, 23, 17, 11},  // Q5_K
+        {kTypeQ6_K, 0x38, 19, 5, 13},   // Q6_K
     };
 
     for (const QuantFixture& fixture : fixtures) {

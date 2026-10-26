@@ -158,27 +158,33 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - 构建与 CI 见 §9；`test_cuda_rms_norm` 与 CPU `kernel::rms_norm` 对比
   （atol/rtol 1e-4），并测试 invalid arguments；无 device 时跳过。
 - `linear(weight, w_type, x, seq, out_dim, in_dim, y)`：weight 是 device-resident
-  quantized `[out_dim, in_dim]`，x/y 是 device pointer；当前 `w_type` 实现 Q4_0 与
-  Q6_K，其他类型返回 `Status::Unsupported`。Q6_K 用 warp-per-quant-block、每 warp
-  一个 output element；Q4_0 仍是一个 CUDA block 一个 output element。grid 按
-  `(out_dim, seq-chunk)` 启动，seq 超过 grid.y 上限时内部拆分。同步返回，
-  `test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4）。
+  quantized `[out_dim, in_dim]`，x/y 是 device pointer；当前 `w_type` 实现 Q4_0、Q5_K 与
+  Q6_K，其他类型返回 `Status::Unsupported`。K-quant（Q5_K/Q6_K）用
+  warp-per-output-element：每 warp 一个 output row，lane l 负责每个 32-element group 的
+  第 l 个元素；grid = `(ceil(out_dim / 8), seq-chunk)`，一个 CUDA block 8 warps。
+  Q4_0 仍是一个 CUDA block 一个 output element，grid.x = `out_dim`。seq 超过 grid.y
+  上限时内部拆分。同步返回，`test_cuda_linear` 与 CPU typed `linear` 对比
+  （atol/rtol 1e-4）。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `test_cuda_real_matrix`（manual/local；`INSTINCT_TEST_MODEL` 未设置时 CTest skip 77）
-  优先上传真实 27B `output.weight`（Q6_K，约 995 MiB），否则退回 Q4_0
-  `token_embd.weight`；与 CPU typed `linear` 做 parity。
+  上传真实 27B `output.weight`（Q6_K，约 995 MiB）与 `blk.0.ssm_out.weight`
+  （Q5_K，约 21 MiB），与 CPU typed `linear` 做 parity。
 
 有序 next steps：
 
 1. device `MatrixView` descriptor + residency 机制：哪些 tensor 常驻、upload 时机、
    lifetime（见 OPEN；binding policy 位置见 [11](11-prefill-forward.md) OPEN）。
-2. 按 caller 补 CUDA `linear`：Q5_K 的 48 个 `ssm_out` → Q4_1 的 8 个 `ffn_down`；
-   F32 只剩 GDN 的 `ssm_alpha/beta` 小 projection；Q8_0 唯一 tensor 在 MTP，等 MTP
-   binding。`Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
+2. 按 caller 补 CUDA `linear`：Q4_1 的 8 个 `ffn_down` 直接走 warp path
+   （32-element block：每 lane 一个元素）；F32 只剩 GDN 的 `ssm_alpha/beta` 小
+   projection；Q8_0 唯一 tensor 在 MTP，等 MTP binding。done 定义与 Q5_K 一致：
+   `test_cuda_linear` 加 synthetic parity，`test_cuda_real_matrix` 加一个真实 Q4_1
+   `ffn_down.weight`。`Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding
+   可以并行。
 3. 接 model binding，并保持 CPU fallback。
 
-后续优化：Q4_0 的 warp-per-block coalescing、seq 方向的 weight reuse。
+后续优化：Q4_0 迁移到同一个 32-element warp 映射（当前是 block-per-output），
+以及 seq 方向的 weight reuse。
 
 ## 明确不做（结构简化）
 
@@ -212,5 +218,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - CUDA backend 的 allocator 与 stream 设计（归 runtime）。
 - model-level device weight residency：哪些 tensor 常驻、upload 时机与 lifetime；
   机制归本 topic，binding policy 的位置见 [11](11-prefill-forward.md) OPEN。
-- CUDA `linear` 的 coalescing 与 seq weight reuse。
+- CUDA `linear` 的 Q4_0 coalescing（32-element warp 映射）与 seq 方向 weight reuse。
+- quant type ID 与 block geometry 暂住 public `kernel/dequant.h`（CPU dequant API）；
+  `kernel.h` ABI 落地时拆到独立的 header-only type contract，由 CPU/CUDA 共同依赖。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？

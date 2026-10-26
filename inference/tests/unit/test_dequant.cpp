@@ -50,9 +50,11 @@ std::vector<std::uint8_t> pattern_blocks(std::int32_t type, std::size_t blocks, 
     const std::size_t bytes = dequant_block_bytes(type);
     std::vector<std::uint8_t> data = pattern(bytes * blocks, mul, add);
     for (std::size_t b = 0; b < blocks; ++b) {
-        const std::size_t offset = b * bytes + (type == 14 ? 208 : 0);
+        const std::size_t offset = b * bytes + (type == kTypeQ6_K ? 208 : 0);
         set_half(data, offset, 0x3800);  // d = 0.5
-        if (type == 3 || type == 13) set_half(data, offset + 2, 0x3400);  // m = 0.25
+        if (type == kTypeQ4_1 || type == kTypeQ5_K) {
+            set_half(data, offset + 2, 0x3400);  // m = 0.25
+        }
     }
     return data;
 }

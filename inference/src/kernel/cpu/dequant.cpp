@@ -3,16 +3,14 @@
 
 namespace instinct::kernel {
 namespace {
-constexpr std::size_t kQK = 256;
-
 struct Layout { std::size_t block; std::size_t bytes; };
 Layout layout(std::int32_t type) {
     switch (type) {
         case kTypeF32: return {1, 4};
         case kTypeQ4_0: return {kQ4_0BlockSize, kQ4_0BlockBytes};
-        case 3: return {32, 20};    // Q4_1
-        case 8: return {32, 34};    // Q8_0
-        case 13: return {kQK, 176}; // Q5_K
+        case kTypeQ4_1: return {kQ4_1BlockSize, kQ4_1BlockBytes};
+        case kTypeQ8_0: return {kQ8_0BlockSize, kQ8_0BlockBytes};
+        case kTypeQ5_K: return {kQ5_KBlockSize, kQ5_KBlockBytes};
         case kTypeQ6_K: return {kQ6_KBlockSize, kQ6_KBlockBytes};
         default: return {0, 0};
     }
@@ -135,9 +133,9 @@ std::size_t dequant_block_bytes(std::int32_t type) { return layout(type).bytes; 
 DequantBlockFn dequant_block_fn(std::int32_t type) {
     switch (type) {
         case kTypeQ4_0: return dequant_q4_0;
-        case 3: return dequant_q4_1;
-        case 8: return dequant_q8_0;
-        case 13: return dequant_q5_k;
+        case kTypeQ4_1: return dequant_q4_1;
+        case kTypeQ8_0: return dequant_q8_0;
+        case kTypeQ5_K: return dequant_q5_k;
         case kTypeQ6_K: return dequant_q6_k;
         default: return nullptr;
     }

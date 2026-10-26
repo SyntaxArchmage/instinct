@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -127,42 +128,43 @@ inline Bytes f32_data(std::size_t elements, int mul, int add) {
     return out;
 }
 
-inline Bytes q4_0_data(std::size_t elements, int seed = 0) {
-    const std::size_t block = instinct::kernel::dequant_block_size(kQ4_0);
-    const std::size_t bytes = instinct::kernel::dequant_block_bytes(kQ4_0);
-    if (block == 0 || bytes < 2 || elements % block != 0) {
-        throw std::runtime_error("invalid Q4_0 fixture");
+inline Bytes quant_block_data(std::size_t elements, std::int32_t type,
+                              std::size_t header_offset,
+                              std::initializer_list<std::uint8_t> header,
+                              int seed = 0) {
+    const std::size_t block = instinct::kernel::dequant_block_size(type);
+    const std::size_t bytes = instinct::kernel::dequant_block_bytes(type);
+    if (block == 0 || elements % block != 0 || header_offset + header.size() > bytes) {
+        throw std::runtime_error("invalid quant fixture");
     }
     Bytes out;
+    out.reserve(elements / block * bytes);
     for (std::size_t offset = 0; offset < elements / block; ++offset) {
-        out.push_back(0x00);
-        out.push_back(0x38);  // f16 scale 0.5
-        for (std::size_t i = 2; i < bytes; ++i) {
+        for (std::size_t i = 0; i < bytes; ++i) {
             out.push_back(static_cast<std::uint8_t>(
                 (static_cast<int>(offset) * 37 + static_cast<int>(i) * 11 + seed) & 0xFF));
         }
+        std::uint8_t* block_data = out.data() + out.size() - bytes + header_offset;
+        std::size_t i = 0;
+        for (const std::uint8_t byte : header) block_data[i++] = byte;
     }
     return out;
 }
 
+inline Bytes q4_0_data(std::size_t elements, int seed = 0) {
+    return quant_block_data(elements, kQ4_0, 0, {0x00, 0x38}, seed);  // f16 0.5
+}
+
+inline Bytes q5_k_data(std::size_t elements) {
+    return quant_block_data(elements, instinct::kernel::kTypeQ5_K, 0,
+                            {0x00, 0x38, 0x00, 0x34});  // d 0.5, min 0.25
+}
+
 inline Bytes q6_k_data(std::size_t elements) {
-    const std::size_t block =
-        instinct::kernel::dequant_block_size(instinct::kernel::kTypeQ6_K);
-    const std::size_t bytes =
-        instinct::kernel::dequant_block_bytes(instinct::kernel::kTypeQ6_K);
-    if (block == 0 || elements % block != 0) {
-        throw std::runtime_error("invalid Q6_K fixture");
-    }
-    Bytes out;
-    for (std::size_t offset = 0; offset < elements / block; ++offset) {
-        for (std::size_t i = 0; i < bytes; ++i) {
-            out.push_back(static_cast<std::uint8_t>(
-                (static_cast<int>(offset) * 37 + static_cast<int>(i) * 11) & 0xFF));
-        }
-        out[out.size() - 2] = 0x00;  // f16 d 0.5 at the end of the block
-        out[out.size() - 1] = 0x38;
-    }
-    return out;
+    return quant_block_data(
+        elements, instinct::kernel::kTypeQ6_K,
+        instinct::kernel::dequant_block_bytes(instinct::kernel::kTypeQ6_K) - 2,
+        {0x00, 0x38});  // f16 0.5 at the end of the block
 }
 
 inline void add(std::vector<TensorSpec>& specs, std::string name,

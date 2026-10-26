@@ -16,25 +16,16 @@
 #include <vector>
 
 namespace {
-void check_real_matrix() {
-    const char* path = std::getenv("INSTINCT_TEST_MODEL");
-    instinct::loader::GgufError gguf_error;
-    const auto gguf = instinct::loader::parse_gguf(std::filesystem::path(path),
-                                                   &gguf_error);
-    if (!gguf) throw std::runtime_error("parse_gguf: " + gguf_error.message);
-    // Prefer the real Q6_K lm_head; fall back to the Q4_0 embedding matrix.
-    const auto* tensor = gguf->find_tensor("output.weight");
-    if (tensor == nullptr || tensor->type != instinct::kernel::kTypeQ6_K) {
-        tensor = gguf->find_tensor("token_embd.weight");
-    }
+void check_tensor(const instinct::loader::GgufModel& gguf,
+                  const instinct::loader::MappedFile& file, const char* name,
+                  std::int32_t type) {
+    const auto* tensor = gguf.find_tensor(name);
     CHECK(tensor != nullptr);
     CHECK(tensor->n_dims == 2);
-    CHECK(tensor->type == instinct::kernel::kTypeQ4_0 ||
-          tensor->type == instinct::kernel::kTypeQ6_K);
+    CHECK(tensor->type == type);
     const int in_dim = static_cast<int>(tensor->ne[0]);
     const int out_dim = static_cast<int>(tensor->ne[1]);
-    instinct::loader::MappedFile file{std::filesystem::path(path)};
-    const auto view = instinct::loader::tensor_data(*gguf, *tensor, file);
+    const auto view = instinct::loader::tensor_data(gguf, *tensor, file);
     CHECK(view.has_value());
 
     const std::vector<float> x = instinct::test::pattern(in_dim);
@@ -85,6 +76,17 @@ void check_real_matrix() {
                 static_cast<double>(view->bytes) / (1u << 20), cpu_seconds,
                 upload_seconds, gpu_seconds);
     instinct::test::expect_close(actual, expected, "cuda real matrix", 1e-3, 1e-4);
+}
+
+void check_real_matrix() {
+    const char* path = std::getenv("INSTINCT_TEST_MODEL");
+    instinct::loader::GgufError gguf_error;
+    const auto gguf = instinct::loader::parse_gguf(std::filesystem::path(path),
+                                                   &gguf_error);
+    if (!gguf) throw std::runtime_error("parse_gguf: " + gguf_error.message);
+    instinct::loader::MappedFile file{std::filesystem::path(path)};
+    check_tensor(*gguf, file, "output.weight", instinct::kernel::kTypeQ6_K);
+    check_tensor(*gguf, file, "blk.0.ssm_out.weight", instinct::kernel::kTypeQ5_K);
 }
 }  // namespace
 

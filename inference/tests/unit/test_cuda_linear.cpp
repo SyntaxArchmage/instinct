@@ -66,6 +66,9 @@ void check_linear() {
     check_parity(instinct::test::q6_k_data(
                      static_cast<std::size_t>(32) * 512),
                  instinct::kernel::kTypeQ6_K, 32, 512, 2, "cuda linear q6_k");
+    check_parity(instinct::test::q5_k_data(
+                     static_cast<std::size_t>(32) * 512),
+                 instinct::kernel::kTypeQ5_K, 32, 512, 2, "cuda linear q5_k");
 }
 }  // namespace
 
