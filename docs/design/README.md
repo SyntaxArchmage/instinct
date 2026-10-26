@@ -29,6 +29,7 @@
 
 - CUDA backend 的 allocator 与 stream 设计（见 08）？
 - model-level CUDA weight residency / upload lifetime（机制见 08，binding policy 见 11）？
+- CUDA attention 的 decode split-KV / device KV cache / workspace ABI（见 08）？
 - C ABI 版本化：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
 - `benchmark-tool` 是否需要 `baseline` 子命令，还是性能基线完全留给 shell 脚本？
 - weight binding 的 dequantized block cache 策略（见 10）？

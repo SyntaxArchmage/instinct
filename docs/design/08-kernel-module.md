@@ -115,7 +115,8 @@ fused op 在测量证明需要后再加。
 - `ik_stream` 是 opaque handle；CPU 后端忽略。
 - 算子内部**不分配内存**（CPU backend 初始化 thread pool 的一次性分配除外）；
   `attention` / `gdn_step` 的 workspace 由调用方提供，`linear` 的 per-block buffer 在
-  栈上。后续可能由 runtime 统一传 workspace。
+  栈上。后续可能由 runtime 统一传 workspace。CUDA attention 用 online softmax，
+  不需要 CPU 的 kv_len scratch；C ABI 是否保留 workspace 参数待定（见 OPEN）。
 - 错误：C ABI 返回 `ik_status`；C++ host API 在 `IK_OK` 之外抛异常。
 
 ### 7. 数值与测试
@@ -180,6 +181,13 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   chunk 生成并 upload，不做 device table cache。同步返回。`test_cuda_rope` 与 CPU
   `apply_rope` 对比（atol/rtol 1e-6），并测多 block / partial block 与 invalid
   arguments。
+- `attention(...)`：causal GQA，warp-per-(query, head)，online softmax；shape/position
+  contract 见 `attention.h`。这是 parity bring-up shape：`q_len=1` 时只有
+  `ceil(heads / 8)` 个 block，split-KV/flash-decoding 与 device KV cache 仍是 OPEN。
+  `head_dim` 非 32 的倍数或超过 256 返回 `Unsupported`（可回退 CPU）。不需要 caller
+  scratch；CPU reference 的 kv_len scratch 在本 shim 中不使用。`test_cuda_attention`
+  覆盖 prefill+past、decode、全部 head_dim 档位与 invalid/unsupported，与 CPU
+  `attention` 对比（atol/rtol 1e-4）。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -198,8 +206,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 1. 剩余的 device residency policy：`DeviceMatrix` 已是 `MatrixView` 的 device 侧 owning
    对应物；还需决定哪些 tensor 常驻、upload 时机与 lifetime（见 OPEN；binding policy
    位置见 [11](11-prefill-forward.md) OPEN）。
-2. 补 block 级 CUDA 算子：`rope` 已就绪；还需 `l2_normalize_heads`（GDN）、causal GQA
-   attention、conv1d、`gdn_step`；full-attention 的 Q/K norm 复用已有 `rms_norm`。
+2. 补 block 级 CUDA 算子：`rope` 与 causal GQA `attention` 的 bring-up 已就绪
+   （decode 形状待优化）；还需 `l2_normalize_heads`（GDN）、conv1d、`gdn_step`；
+   full-attention 的 Q/K norm 复用已有 `rms_norm`。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
    `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
 4. 接 model binding，并保持 CPU fallback。
@@ -219,7 +228,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - `nullptr` 回退是 per-call 分支，成本可忽略；代价是回退不够显式（用计数器/日志弥补）。
 - C ABI 一旦发布要稳定；代价是签名演进需要版本化。
 - 算子内部不分配内存意味着 `attention` / `gdn_step` 的 scratch 由调用方管理；`linear`
-  不需要 workspace。
+  不需要 workspace。CUDA attention 的 online softmax 不需要 scratch，但 warp-per-
+  (query, head) 不复用 K/V：prefill 的 K/V 读取量随 q tile 放大，decode 的并行度受
+  `q_len*heads` 限制。
 
 ## Rejected alternatives
 
@@ -238,4 +249,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   机制归本 topic，binding policy 的位置见 [11](11-prefill-forward.md) OPEN。
 - CUDA `linear` 的 Q4_0 迁移到 warp path（加 `warp_dot`、与 Q4_1 共用 nibble 解码
   helper、删除 block kernel/launcher）与 seq 方向 weight reuse。
+- CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace，以及
+  capacity-padded device KV cache 的 layout/stride。
+- attention workspace 的 C ABI 归属：CPU 需要 kv_len scratch，CUDA 不需要。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
