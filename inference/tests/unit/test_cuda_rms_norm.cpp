@@ -24,9 +24,9 @@ void check_rms_norm() {
             expected.data() + static_cast<std::size_t>(row) * size);
     }
 
-    instinct::test::CudaBuffer device_x;
-    instinct::test::CudaBuffer device_weight;
-    instinct::test::CudaBuffer device_out;
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_weight;
+    instinct::test::DeviceBuffer device_out;
     const std::size_t bytes = x.size() * sizeof(float);
     CHECK(device_x.allocate(bytes));
     CHECK(device_weight.allocate(weight.size() * sizeof(float)));

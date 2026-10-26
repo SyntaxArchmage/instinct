@@ -1,0 +1,53 @@
+#include "runtime/cuda/device_buffer.h"
+
+#include <cuda_runtime.h>
+
+#include <utility>
+
+namespace instinct::runtime::cuda {
+DeviceBuffer::~DeviceBuffer() { reset(); }
+
+DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept { *this = std::move(other); }
+
+DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
+    if (this != &other) {
+        reset();
+        data_ = std::exchange(other.data_, nullptr);
+        bytes_ = std::exchange(other.bytes_, 0);
+    }
+    return *this;
+}
+
+bool DeviceBuffer::allocate(std::size_t bytes) {
+    if (bytes == 0) return false;
+    reset();
+    if (cudaMalloc(&data_, bytes) != cudaSuccess) {
+        data_ = nullptr;
+        return false;
+    }
+    bytes_ = bytes;
+    return true;
+}
+
+bool DeviceBuffer::upload(const void* source, std::size_t bytes) {
+    if (!range_ok(source, bytes)) return false;
+    return cudaMemcpy(data_, source, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+bool DeviceBuffer::download(void* destination, std::size_t bytes) const {
+    if (!range_ok(destination, bytes)) return false;
+    return cudaMemcpy(destination, data_, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+bool DeviceBuffer::range_ok(const void* pointer, std::size_t bytes) const {
+    return pointer != nullptr && data_ != nullptr && bytes != 0 && bytes <= bytes_;
+}
+
+void DeviceBuffer::reset() {
+    if (data_ != nullptr) {
+        (void)cudaFree(data_);
+        data_ = nullptr;
+    }
+    bytes_ = 0;
+}
+}  // namespace instinct::runtime::cuda

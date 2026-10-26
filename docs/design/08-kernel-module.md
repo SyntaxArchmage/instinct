@@ -136,6 +136,7 @@ fused op 在测量证明需要后再加。
 |---|---|---|
 | `instinct_kernel` | host API + dispatch + cpu reference | always |
 | `instinct_kernel_cuda` | CUDA sources；arch 由 `CMAKE_CUDA_ARCHITECTURES` 指定（bring-up 默认 90） | `INSTINCT_WITH_CUDA=ON` |
+| `instinct_runtime_cuda` | runtime-owned CUDA device material（bring-up） | `INSTINCT_WITH_CUDA=ON` |
 | `instinct_kernel_generated` | croqtile 产物 + launcher | 显式开启 |
 
 CUDA 路径要求 CMake >= 3.18（`FindCUDAToolkit` / `CMAKE_CUDA_ARCHITECTURES`）；
@@ -150,7 +151,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - `src/kernel/cuda/rms_norm.h` 是 internal bring-up shim，不进入 public include；
   等 §2 的 ABI/Backend 落地后改接 `ik_rms_norm`。pointer 都是 device pointer，
   x/out 为 `[rows, size]` row-major，同步返回。
-- `src/kernel/cuda/rms_norm.cu`：一个 block 一行，256 threads，shared-memory reduction。
+- `src/kernel/cuda/rms_norm.cu`：一个 block 一行，256 threads，warp-level reduction
+  （`reduction.cuh`）。
 - 构建与 CI 见 §9；`test_cuda_rms_norm` 与 CPU `kernel::rms_norm` 对比
   （atol/rtol 1e-4），并测试 invalid arguments；无 device 时跳过。
 - `linear(weight, w_type, x, seq, out_dim, in_dim, y)`：weight 是 device-resident
@@ -158,12 +160,21 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   其他类型返回 false。grid 按 `(out_dim, seq-chunk)` 启动，一个 CUDA block 计算一个
   output element `y[t][o]`；seq 超过 grid.y 上限时内部拆分。同步返回，
   `test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4）。
-- test 的 device allocation 是 test-local `CudaBuffer`；**allocator/stream 属于
-  runtime，不在 kernel**。下一步是 runtime-owned device weight residency 与
-  `MatrixView` 对应的 device descriptor，然后才接 model binding。
+- test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
+  default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
+- `test_cuda_real_matrix`（manual/local；`INSTINCT_TEST_MODEL` 未设置时 CTest skip 77）
+  把真实 27B Q4_0 `token_embd.weight`（682 MB）上传一次，与 CPU typed `linear` 做
+  parity。真实 `output.weight` 是 Q6_K，该 test 不覆盖 head。
 
-后续 roadmap：Q4_0 之外的类型（Q4_1/Q5_K/Q6_K/Q8_0/F32）、warp-per-quant-block 的
-coalescing、seq 方向的 weight reuse。见 OPEN。
+有序 next steps：
+
+1. device `MatrixView` descriptor + residency 机制：哪些 tensor 常驻、upload 时机、
+   lifetime（见 OPEN；binding policy 位置见 [11](11-prefill-forward.md) OPEN）。
+2. 按 hot model 的实际类型直方图补 CUDA `linear`：Q6_K 是 lm_head，block 矩阵还有
+   Q5_K/Q4_1/Q8_0；补齐前 CUDA 路径对这些类型返回 false，只能走 CPU。
+3. 接 model binding，并保持 CPU fallback。
+
+后续优化：warp-per-quant-block 的 coalescing、seq 方向的 weight reuse。
 
 ## 明确不做（结构简化）
 

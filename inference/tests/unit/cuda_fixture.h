@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/cuda/device_buffer.h"
+
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -15,6 +17,8 @@
 #endif
 
 namespace instinct::test {
+using DeviceBuffer = instinct::runtime::cuda::DeviceBuffer;
+
 inline void check_cuda(cudaError_t status, const char* what) {
     if (status != cudaSuccess) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(status));
@@ -46,63 +50,13 @@ inline void expect_close(const std::vector<float>& actual,
     }
 }
 
-// Test-local owning device buffer; production allocation belongs to runtime.
-class CudaBuffer {
-public:
-    CudaBuffer() = default;
-    ~CudaBuffer() { reset(); }
-    CudaBuffer(const CudaBuffer&) = delete;
-    CudaBuffer& operator=(const CudaBuffer&) = delete;
-
-    bool allocate(std::size_t bytes) {
-        if (bytes == 0) return false;
-        reset();
-        if (cudaMalloc(&data_, bytes) != cudaSuccess) {
-            data_ = nullptr;
-            return false;
-        }
-        bytes_ = bytes;
-        return true;
-    }
-
-    bool upload(const void* source, std::size_t bytes) {
-        if (!range_ok(source, bytes)) return false;
-        return cudaMemcpy(data_, source, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-    }
-
-    bool download(void* destination, std::size_t bytes) const {
-        if (!range_ok(destination, bytes)) return false;
-        return cudaMemcpy(destination, data_, bytes, cudaMemcpyDeviceToHost) ==
-               cudaSuccess;
-    }
-
-    void* data() { return data_; }
-    const void* data() const { return data_; }
-
-private:
-    bool range_ok(const void* pointer, std::size_t bytes) const {
-        return pointer != nullptr && data_ != nullptr && bytes != 0 && bytes <= bytes_;
-    }
-
-    void reset() {
-        if (data_ != nullptr) {
-            (void)cudaFree(data_);
-            data_ = nullptr;
-        }
-        bytes_ = 0;
-    }
-
-    void* data_ = nullptr;
-    std::size_t bytes_ = 0;
-};
-
 inline int run_cuda_test(const char* name, void (*test)()) {
     try {
         int devices = 0;
         check_cuda(cudaGetDeviceCount(&devices), "cudaGetDeviceCount");
         if (devices == 0) {
             std::cout << name << " skipped (no device)\n";
-            return 0;
+            return 77;
         }
         test();
     } catch (const std::exception& error) {

@@ -10,6 +10,10 @@ if(INSTINCT_WITH_CUDA)
                                         src/kernel/cuda/linear.cu)
   target_include_directories(instinct_kernel_cuda PRIVATE src include)
   target_link_libraries(instinct_kernel_cuda PUBLIC CUDA::cudart PRIVATE instinct_warnings)
+
+  add_library(instinct_runtime_cuda STATIC src/runtime/cuda/device_buffer.cpp)
+  target_include_directories(instinct_runtime_cuda PRIVATE src)
+  target_link_libraries(instinct_runtime_cuda PRIVATE CUDA::cudart instinct_warnings)
 endif()
 
 add_library(instinct_kernel STATIC src/kernel/cpu/dequant.cpp src/kernel/cpu/ops.cpp
@@ -68,10 +72,27 @@ if(BUILD_TESTING)
       add_executable(${target} tests/unit/${target}.cpp)
       target_include_directories(${target} PRIVATE src)
       target_link_libraries(${target} PRIVATE instinct_kernel_cuda instinct_kernel
-                            instinct_warnings)
+                            instinct_runtime_cuda CUDA::cudart instinct_warnings)
     endforeach()
     add_test(NAME kernel.cuda_rms_norm COMMAND test_cuda_rms_norm)
     add_test(NAME kernel.cuda_linear COMMAND test_cuda_linear)
+    set_tests_properties(kernel.cuda_rms_norm kernel.cuda_linear
+                         PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(test_cuda_device_buffer tests/unit/test_cuda_device_buffer.cpp)
+    target_include_directories(test_cuda_device_buffer PRIVATE src)
+    target_link_libraries(test_cuda_device_buffer PRIVATE instinct_runtime_cuda
+                          CUDA::cudart instinct_warnings)
+    add_test(NAME runtime.cuda_device_buffer COMMAND test_cuda_device_buffer)
+    set_tests_properties(runtime.cuda_device_buffer PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(test_cuda_real_matrix tests/unit/test_cuda_real_matrix.cpp)
+    target_include_directories(test_cuda_real_matrix PRIVATE src)
+    target_link_libraries(test_cuda_real_matrix PRIVATE instinct_kernel_cuda
+                          instinct_runtime_cuda instinct_kernel instinct_loader
+                          CUDA::cudart instinct_warnings)
+    add_test(NAME kernel.cuda_real_matrix COMMAND test_cuda_real_matrix)
+    set_tests_properties(kernel.cuda_real_matrix PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 
   add_executable(test_qwen38_config tests/unit/test_qwen38_config.cpp)

@@ -19,9 +19,9 @@ void check_chunked_seq() {
     CHECK(instinct::kernel::linear(weight.data(), instinct::test::kQ4_0, x.data(), seq,
                                    out_dim, in_dim, expected.data()));
 
-    instinct::test::CudaBuffer device_weight;
-    instinct::test::CudaBuffer device_x;
-    instinct::test::CudaBuffer device_y;
+    instinct::test::DeviceBuffer device_weight;
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_y;
     const std::size_t x_bytes = x.size() * sizeof(float);
     CHECK(device_weight.allocate(weight.size()));
     CHECK(device_x.allocate(x_bytes));
@@ -49,9 +49,9 @@ void check_linear() {
     CHECK(instinct::kernel::linear(weight.data(), instinct::test::kQ4_0, x.data(), seq,
                                    out_dim, in_dim, expected.data()));
 
-    instinct::test::CudaBuffer device_weight;
-    instinct::test::CudaBuffer device_x;
-    instinct::test::CudaBuffer device_y;
+    instinct::test::DeviceBuffer device_weight;
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_y;
     const std::size_t x_bytes = x.size() * sizeof(float);
     const std::size_t y_bytes = expected.size() * sizeof(float);
     CHECK(device_weight.allocate(weight.size()));

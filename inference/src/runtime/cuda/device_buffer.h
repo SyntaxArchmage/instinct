@@ -1,0 +1,32 @@
+#pragma once
+
+#include <cstddef>
+
+namespace instinct::runtime::cuda {
+// Owning device buffer for the synchronous CUDA bring-up. Internal until the
+// allocator/stream design is decided; kernels only receive raw device pointers.
+// Move-only; copies use the legacy default stream.
+class DeviceBuffer {
+public:
+    DeviceBuffer() = default;
+    ~DeviceBuffer();
+
+    DeviceBuffer(DeviceBuffer&& other) noexcept;
+    DeviceBuffer& operator=(DeviceBuffer&& other) noexcept;
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+    bool allocate(std::size_t bytes);
+    bool upload(const void* source, std::size_t bytes);
+    bool download(void* destination, std::size_t bytes) const;
+    void* data() { return data_; }
+    const void* data() const { return data_; }
+
+private:
+    bool range_ok(const void* pointer, std::size_t bytes) const;
+    void reset();
+
+    void* data_ = nullptr;
+    std::size_t bytes_ = 0;
+};
+}  // namespace instinct::runtime::cuda
