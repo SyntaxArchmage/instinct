@@ -10,6 +10,8 @@
 #include "qwen3.8-27b/cuda/model.h"
 #endif
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +34,8 @@ struct RunOptions {
     long eos_token = -1;
     bool stream = false;
     const char* logits_out = nullptr;
+    long benchmark_steps = 0;
+    long prefill_chunk = instinct::frontend::kDefaultPrefillChunk;
 };
 
 void usage() {
@@ -46,7 +50,9 @@ void usage() {
         "  --seed S             default 0\n"
         "  --eos ID             default: model EOS; -1 disables\n"
         "  --stream             print each generated token as it is sampled\n"
-        "  --logits-out FILE    dump last-token logits and exit (parity mode)\n");
+        "  --logits-out FILE    dump last-token logits and exit (parity mode)\n"
+        "  --benchmark N        prefill the prompt, then time N decode steps\n"
+        "  --prefill-chunk N    prefill chunk for --benchmark (default 64)\n");
 }
 
 bool parse_long(const char* text, long min, long max, long* value) {
@@ -69,8 +75,49 @@ bool parse_tokens(const char* text, std::vector<std::int32_t>* tokens) {
 }
 
 template <typename ModelT>
+int benchmark_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
+                  long decode_steps, int prefill_chunk) {
+    using Clock = std::chrono::steady_clock;
+    if (decode_steps <= 0 || prefill_chunk <= 0) return 2;
+    // max_new_tokens = N + 1 so all N measured steps include a model decode.
+    instinct::frontend::Session<ModelT> session(
+        model, static_cast<int>(decode_steps) + 1, -1, {0.0f, 0, 1.0f, 0});
+    std::string error;
+    const auto prefill_start = Clock::now();
+    if (!instinct::frontend::prefill_prompt(
+            session, tokens.data(), static_cast<int>(tokens.size()), prefill_chunk,
+            &error)) {
+        std::fprintf(stderr, "benchmark prefill failed: %s\n", error.c_str());
+        return 1;
+    }
+    const auto prefill_end = Clock::now();
+    for (long step = 0; step < decode_steps; ++step) {
+        instinct::frontend::StepResult result;
+        if (!session.step(&result)) {
+            std::fprintf(stderr, "benchmark decode failed: %s\n",
+                         session.error().c_str());
+            return 1;
+        }
+    }
+    const auto decode_end = Clock::now();
+    const double prefill_s =
+        std::chrono::duration<double>(prefill_end - prefill_start).count();
+    const double decode_s =
+        std::chrono::duration<double>(decode_end - prefill_end).count();
+    std::printf("benchmark: prefill_tokens=%zu prefill_chunk=%d prefill_s=%.6f "
+                "decode_steps=%ld decode_s=%.6f decode_tokens_per_s=%.3f\n",
+                tokens.size(), prefill_chunk, prefill_s, decode_steps, decode_s,
+                decode_s > 0.0 ? static_cast<double>(decode_steps) / decode_s : 0.0);
+    return 0;
+}
+
+template <typename ModelT>
 int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
             const RunOptions& options) {
+    if (options.benchmark_steps > 0) {
+        return benchmark_cli(model, tokens, options.benchmark_steps,
+                             static_cast<int>(options.prefill_chunk));
+    }
     std::string error;
     if (options.logits_out != nullptr) {
         std::vector<float> logits(model.config().vocab_size);
@@ -182,6 +229,14 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--logits-out") == 0) {
             options.logits_out = value();
             if (options.logits_out == nullptr) return invalid();
+        } else if (std::strcmp(option, "--benchmark") == 0) {
+            if (!parse_long(value(), 1, 1 << 20, &options.benchmark_steps)) {
+                return invalid();
+            }
+        } else if (std::strcmp(option, "--prefill-chunk") == 0) {
+            if (!parse_long(value(), 1, 1 << 20, &options.prefill_chunk)) {
+                return invalid();
+            }
         } else if (std::strcmp(option, "--help") == 0 || std::strcmp(option, "-h") == 0) {
             usage();
             return 0;
@@ -194,6 +249,10 @@ int main(int argc, char** argv) {
 
     if (model_path == nullptr || !tokens_set) {
         usage();
+        return 2;
+    }
+    if (options.benchmark_steps > 0 && options.logits_out != nullptr) {
+        std::fprintf(stderr, "error: --benchmark and --logits-out are exclusive\n");
         return 2;
     }
 

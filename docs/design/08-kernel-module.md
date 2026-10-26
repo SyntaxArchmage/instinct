@@ -296,8 +296,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    [11](11-prefill-forward.md) OPEN）。
 2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
-   [16](16-serving-session.md)/[11](11-prefill-forward.md)；attention decode 与 GDN
-   prefill 形状待优化。
+   [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 先做
+   Q4_0 linear warp path 与 block 内单 sync；prefill 需要 seq-tiled linear/weight
+   reuse（当前 chunked prefill 与 decode 同 token 成本）；attention decode/GDN
+   prefill 形状另见 OPEN。smoke baseline 见 benchmark README。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
 4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。
 

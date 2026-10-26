@@ -9,7 +9,7 @@
 | `tool/` | `benchmark-tool` CLI + `llama-logits`（reference dump backend） |
 | `tests/` | reference 自身的标量校验（`benchmark.reference`） |
 | `compare_logits.sh` | 端到端 last-token logits parity workflow |
-| `baseline/` | 竞品脚本：`llama_cpp.sh`（已实现）；exllamav3 / vLLM 后续追加 |
+| `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（prefill/decode smoke） |
 | `results/` | 输出，gitignored |
 
 ## llama.cpp 依赖
@@ -31,6 +31,23 @@ commit 记录在 setup 输出与每次结果的 `.meta.json` 中。
 scripts/model-weights/download-gguf.sh
 benchmark/baseline/llama_cpp.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf
 ```
+
+Engine prefill/decode smoke（同一 prompt/decode 步数，结果写 `results/`）：
+
+```bash
+INSTINCT_BUILD_DIR=build-cuda BACKEND=cuda PROMPT=128 DECODE=16 CHUNK=64 \
+  benchmark/baseline/instinct.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf
+```
+
+H800 单次 cold smoke（Qwen3.8-27B Q4_0，REPS=1）：
+- llama.cpp：`llama-bench -p 128 -n 0 -r 1` 为 prefill 1924.8 t/s；
+  `-p 0 -n 16 -d 128 -r 1` 为 decode 72.2 t/s（depth 128）。
+- instinct CUDA backend：prefill 8.3 t/s（128/15.46 s，CHUNK=64）、decode 7.0 t/s。
+
+当前 CUDA 路径仍是 bring-up（Q4_0 block-per-output、per-op sync、无 flash
+attention、prefill 无 seq 方向 weight reuse），且 engine 是冷进程单次测量；这组数字
+用于跟踪优化，不作公平性能结论。同 reps/同 context 分档的自动对比仍需 baseline
+脚本支持统一的 PROMPT/DECODE/DEPTH 协议。
 
 `var/` 是默认 `INSTINCT_HOME`；改到其它磁盘时用 `$INSTINCT_HOME/models/...`。
 

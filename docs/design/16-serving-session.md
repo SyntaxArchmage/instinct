@@ -64,6 +64,8 @@ chunked prefill 与 step 级控制。
 `instinct-cli --stream` 使用 `generate_stream`，每个 token 立即打印
 `stream: <token> <logprob> [done]` 并 flush stdout；最终打印完整 tokens/logprobs 与
 finish reason。`--backend cpu|cuda` 同样适用于 `--logits-out`。
+`--benchmark N` 在 prefill 后计时 N 个 decode step，输出
+`prefill_s` 与 `decode_tokens_per_s`，供性能 baseline 使用。
 
 ### 4. HTTP/SSE server
 

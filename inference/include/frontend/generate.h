@@ -11,6 +11,20 @@
 #include <vector>
 
 namespace instinct::frontend {
+inline constexpr int kDefaultPrefillChunk = 64;
+
+// Feeds a prompt through chunked prefill; the final chunk computes logits.
+template <typename ModelT>
+bool prefill_prompt(Session<ModelT>& session, const std::int32_t* prompt, int prompt_len,
+                    int chunk, std::string* error = nullptr) {
+    for (int begin = 0; begin < prompt_len; begin += chunk) {
+        const int count = std::min(chunk, prompt_len - begin);
+        const bool last = begin + count == prompt_len;
+        if (!session.prefill(prompt + begin, count, last, error)) return false;
+    }
+    return true;
+}
+
 struct GenerateRequest {
     const std::int32_t* prompt = nullptr;
     int prompt_len = 0;
@@ -43,13 +57,9 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
         return std::nullopt;
     }
     // Intermediate prompt chunks skip the final norm and lm_head.
-    constexpr int kPrefillChunk = 64;
-    for (int begin = 0; begin < request.prompt_len; begin += kPrefillChunk) {
-        const int count = std::min(kPrefillChunk, request.prompt_len - begin);
-        const bool last = begin + count == request.prompt_len;
-        if (!session->prefill(request.prompt + begin, count, last, error)) {
-            return std::nullopt;
-        }
+    if (!prefill_prompt(*session, request.prompt, request.prompt_len,
+                        kDefaultPrefillChunk, error)) {
+        return std::nullopt;
     }
 
     while (!session->finished()) {

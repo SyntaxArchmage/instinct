@@ -35,7 +35,7 @@ benchmark/
     llama_logits.cpp # llama-logits（reference dump backend）
   tests/
     test_reference.cpp   # reference 自身的标量校验
-  baseline/          # llama_cpp.sh（性能 baseline）
+  baseline/          # llama_cpp.sh、instinct.sh（性能 baseline）
   results/           # gitignored
 ```
 
@@ -47,7 +47,9 @@ benchmark/
 - `benchmark-tool`：public tool，当前只有 `compare` 子命令；是否需要 `baseline` 见 OPEN。
 - `llama-logits`：reference dump backend，不是第二个 public tool；`compare_logits.sh`
   用它和 engine 的 `--logits-out` 产出 raw f32，再交给 `benchmark-tool compare`。
-- `baseline/*.sh` 保留：性能基线仍是脚本，调用 `benchmark-tool` 或 `llama-bench`。
+- `baseline/*.sh` 保留：性能基线仍是脚本，`llama_cpp.sh` 调用 `llama-bench`，
+  `instinct.sh` 用 `instinct-cli --benchmark` 记录 engine prefill/decode smoke
+  （backend/prompt/chunk/decode/reps 写入 meta）。
 
 ### 2. 接口（覆盖 Qwen3.8-27B 全部算子）
 
