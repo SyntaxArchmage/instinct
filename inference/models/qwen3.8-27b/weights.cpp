@@ -102,8 +102,7 @@ std::uint32_t main_layer_count(const Config& config) {
 }
 
 FullAttentionWeights BlockWeights::attention_view() const {
-    return {attn_norm.data(), wq.data(), wk.data(), wv.data(), wo.data(), q_norm.data(),
-            k_norm.data()};
+    return {attn_norm.data(), wq, wk, wv, wo, q_norm.data(), k_norm.data()};
 }
 
 SwiGluWeights BlockWeights::mlp_view() const {
@@ -111,8 +110,8 @@ SwiGluWeights BlockWeights::mlp_view() const {
 }
 
 GdnWeights BlockWeights::gdn_view() const {
-    return {attn_norm.data(), wqkv.data(), z.data(), conv1d.data(), beta.data(),
-            alpha.data(), dt_bias.data(), a.data(), ssm_norm.data(), ssm_out.data()};
+    return {attn_norm.data(), wqkv, z, conv1d.data(), beta, alpha, dt_bias.data(),
+            a.data(), ssm_norm.data(), ssm_out};
 }
 
 std::optional<ModelTensors> resolve_model(const loader::GgufModel& model,
@@ -254,19 +253,30 @@ bool bind_block_into(const loader::GgufModel& model, const loader::MappedFile& f
     }
 
     if (tensors.full_attention) {
-        if (!load(tensors.wq, &out->wq) || !load(tensors.wk, &out->wk) ||
-            !load(tensors.wv, &out->wv) || !load(tensors.wo, &out->wo) ||
+        if (!bind_view(tensors.wq, &out->wq) || !bind_view(tensors.wk, &out->wk) ||
+            !bind_view(tensors.wv, &out->wv) || !bind_view(tensors.wo, &out->wo) ||
             !load(tensors.q_norm, &out->q_norm) || !load(tensors.k_norm, &out->k_norm)) {
             return false;
         }
+        out->wqkv = {};
+        out->z = {};
+        out->beta = {};
+        out->alpha = {};
+        out->ssm_out = {};
     } else {
-        if (!load(tensors.wqkv, &out->wqkv) || !load(tensors.z, &out->z) ||
-            !load(tensors.conv1d, &out->conv1d) || !load(tensors.beta, &out->beta) ||
-            !load(tensors.alpha, &out->alpha) || !load(tensors.dt_bias, &out->dt_bias) ||
-            !load(tensors.a, &out->a) || !load(tensors.ssm_norm, &out->ssm_norm) ||
-            !load(tensors.ssm_out, &out->ssm_out)) {
+        if (!bind_view(tensors.wqkv, &out->wqkv) || !bind_view(tensors.z, &out->z) ||
+            !load(tensors.conv1d, &out->conv1d) ||
+            !bind_view(tensors.beta, &out->beta) ||
+            !bind_view(tensors.alpha, &out->alpha) ||
+            !load(tensors.dt_bias, &out->dt_bias) || !load(tensors.a, &out->a) ||
+            !load(tensors.ssm_norm, &out->ssm_norm) ||
+            !bind_view(tensors.ssm_out, &out->ssm_out)) {
             return false;
         }
+        out->wq = {};
+        out->wk = {};
+        out->wv = {};
+        out->wo = {};
     }
     return true;
 }

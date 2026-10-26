@@ -1,5 +1,7 @@
 #include "qwen3.8-27b/gdn.h"
 
+#include "kernel/dequant.h"
+
 #include <cmath>
 #include <cstddef>
 #include <iostream>
@@ -7,6 +9,7 @@
 #include <string>
 #include <vector>
 
+using instinct::kernel::kTypeF32;
 using instinct::models::qwen38::Config;
 using instinct::models::qwen38::GdnState;
 using instinct::models::qwen38::GdnWeights;
@@ -49,9 +52,10 @@ struct Model {
     std::vector<float> ssm_out;
 
     GdnWeights view() const {
-        return {attn_norm.data(), wqkv.data(), z_proj.data(), conv1d.data(),
-                beta_proj.data(), alpha_proj.data(), dt_bias.data(), a.data(),
-                ssm_norm.data(), ssm_out.data()};
+        return {attn_norm.data(), {wqkv.data(), kTypeF32}, {z_proj.data(), kTypeF32},
+                conv1d.data(), {beta_proj.data(), kTypeF32},
+                {alpha_proj.data(), kTypeF32}, dt_bias.data(), a.data(),
+                ssm_norm.data(), {ssm_out.data(), kTypeF32}};
     }
 };
 
@@ -126,9 +130,10 @@ void test_zero_weights_residual() {
     // Zero weights leave only the residual. Size the shared buffer for wqkv, the
     // largest weight: [conv_channels, hidden].
     std::vector<float> zeros(kConvChannels * kHidden, 0.0f);
-    const GdnWeights weights{zeros.data(), zeros.data(), zeros.data(), zeros.data(),
-                             zeros.data(), zeros.data(), zeros.data(), zeros.data(),
-                             zeros.data(), zeros.data()};
+    const GdnWeights weights{
+        zeros.data(), {zeros.data(), kTypeF32}, {zeros.data(), kTypeF32}, zeros.data(),
+        {zeros.data(), kTypeF32}, {zeros.data(), kTypeF32}, zeros.data(), zeros.data(),
+        zeros.data(), {zeros.data(), kTypeF32}};
     GdnState state;
     std::vector<float> out(kInput.size());
     gdn_block(make_config(), weights, kInput.data(), kSeq, 0, state, out.data());

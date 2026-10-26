@@ -1,5 +1,7 @@
 #include "qwen3.8-27b/full_attention.h"
 
+#include "qwen3.8-27b/block_utils.h"
+
 #include "kernel/ops.h"
 
 #include <cstddef>
@@ -9,7 +11,6 @@
 namespace instinct::models::qwen38 {
 using instinct::kernel::apply_rope;
 using instinct::kernel::attention;
-using instinct::kernel::linear;
 using instinct::kernel::residual_add;
 using instinct::kernel::rms_norm;
 using instinct::kernel::rope_inv_freq;
@@ -42,40 +43,41 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
     float* k_cache = state.k.data();
     float* v_cache = state.v.data();
 
-    std::vector<float> normed(hidden);
+    std::vector<float> normed(static_cast<std::size_t>(seq) * hidden);
+    std::vector<float> qg(static_cast<std::size_t>(seq) * 2 * q_dim);
     std::vector<float> q(static_cast<std::size_t>(seq) * q_dim);
-    std::vector<float> gate(static_cast<std::size_t>(seq) * q_dim);
     std::vector<float> attn(static_cast<std::size_t>(seq) * q_dim);
-    std::vector<float> projected(hidden);
-    std::vector<float> qg(2 * q_dim);
+    std::vector<float> projected(static_cast<std::size_t>(seq) * hidden);
     std::vector<float> inv_freq(half_rot);
     std::vector<float> cos_table(half_rot);
     std::vector<float> sin_table(half_rot);
 
     rope_inv_freq(rot, config.rope_freq_base, inv_freq.data());
 
-    // Projections, per-head Q/K norm, then RoPE. K/V go into the cache rows
-    // [past, past + seq).
+    rms_norm_rows(x, weights.attn_norm, seq, hidden, config.rms_epsilon, normed.data());
+
+    // Batched projections; K/V go into the cache rows [past, past + seq).
+    project(weights.wq, normed.data(), seq, 2 * q_dim, hidden, qg.data());
+    project(weights.wk, normed.data(), seq, kv_dim, hidden,
+            k_cache + static_cast<std::size_t>(past) * kv_dim);
+    project(weights.wv, normed.data(), seq, kv_dim, hidden,
+            v_cache + static_cast<std::size_t>(past) * kv_dim);
+
+    // Per-head Q/K norm, then RoPE.
     for (int t = 0; t < seq; ++t) {
-        const std::size_t x_offset = static_cast<std::size_t>(t) * hidden;
+        const std::size_t qg_offset = static_cast<std::size_t>(t) * 2 * q_dim;
         const std::size_t q_offset = static_cast<std::size_t>(t) * q_dim;
         const std::size_t kv_offset = static_cast<std::size_t>(past + t) * kv_dim;
 
         rope_tables(inv_freq.data(), rot, past + t, cos_table.data(), sin_table.data());
 
-        rms_norm(x + x_offset, weights.attn_norm, hidden, config.rms_epsilon, normed.data());
-        linear(weights.wq, normed.data(), 2 * q_dim, hidden, qg.data());
-        linear(weights.wk, normed.data(), kv_dim, hidden, k_cache + kv_offset);
-        linear(weights.wv, normed.data(), kv_dim, hidden, v_cache + kv_offset);
-
         // Each head stores [q(head_dim), gate(head_dim)] in the joint projection.
         for (int h = 0; h < n_heads; ++h) {
-            const float* q_head = qg.data() + static_cast<std::size_t>(h) * 2 * head_dim;
+            const float* q_head = qg.data() + qg_offset
+                                  + static_cast<std::size_t>(h) * 2 * head_dim;
             float* q_out = q.data() + q_offset + static_cast<std::size_t>(h) * head_dim;
-            float* gate_out = gate.data() + q_offset + static_cast<std::size_t>(h) * head_dim;
             rms_norm(q_head, weights.q_norm, head_dim, config.rms_epsilon, q_out);
             apply_rope(q_out, rot, cos_table.data(), sin_table.data());
-            for (int d = 0; d < head_dim; ++d) gate_out[d] = q_head[head_dim + d];
         }
         for (int kh = 0; kh < n_kv_heads; ++kh) {
             float* k_out = k_cache + kv_offset + static_cast<std::size_t>(kh) * head_dim;
@@ -90,19 +92,20 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
 
     // Gate the attention output per head, project, then add the residual.
     for (int t = 0; t < seq; ++t) {
+        const std::size_t qg_offset = static_cast<std::size_t>(t) * 2 * q_dim;
         const std::size_t q_offset = static_cast<std::size_t>(t) * q_dim;
         for (int h = 0; h < n_heads; ++h) {
-            const float* gate_head = gate.data() + q_offset
-                                     + static_cast<std::size_t>(h) * head_dim;
+            const float* gate_head = qg.data() + qg_offset
+                                     + static_cast<std::size_t>(h) * 2 * head_dim
+                                     + head_dim;
             float* out_head = attn.data() + q_offset + static_cast<std::size_t>(h) * head_dim;
             for (int d = 0; d < head_dim; ++d) {
                 out_head[d] *= sigmoid(gate_head[d]);
             }
         }
-
-        linear(weights.wo, attn.data() + q_offset, hidden, q_dim, projected.data());
-        residual_add(x + static_cast<std::size_t>(t) * hidden, projected.data(), hidden,
-                     out + static_cast<std::size_t>(t) * hidden);
     }
+
+    project(weights.wo, attn.data(), seq, hidden, q_dim, projected.data());
+    residual_add(x, projected.data(), seq * hidden, out);
 }
 }  // namespace instinct::models::qwen38

@@ -1,5 +1,7 @@
 #include "qwen3.8-27b/swiglu_mlp.h"
 
+#include "qwen3.8-27b/block_utils.h"
+
 #include "kernel/ops.h"
 
 #include <cstddef>
@@ -7,9 +9,7 @@
 #include <vector>
 
 namespace instinct::models::qwen38 {
-using instinct::kernel::linear;
 using instinct::kernel::residual_add;
-using instinct::kernel::rms_norm;
 using instinct::kernel::silu;
 
 void swiglu_mlp_block(const Config& config, const SwiGluWeights& weights, const float* x,
@@ -25,26 +25,12 @@ void swiglu_mlp_block(const Config& config, const SwiGluWeights& weights, const 
     std::vector<float> up(static_cast<std::size_t>(seq) * ffn);
     std::vector<float> projected(static_cast<std::size_t>(seq) * hidden);
 
-    for (int t = 0; t < seq; ++t) {
-        const std::size_t offset = static_cast<std::size_t>(t) * hidden;
-        rms_norm(x + offset, weights.post_attention_norm, hidden, config.rms_epsilon,
-                 normed.data() + offset);
-    }
-
-    auto project = [&](const MatrixView& weight, const float* input, int out_dim,
-                       int in_dim, float* output) {
-        if (!linear(weight.data, weight.type, input, seq, out_dim, in_dim, output)) {
-            throw std::runtime_error("FFN linear failed");
-        }
-    };
-    project(weights.gate, normed.data(), ffn, hidden, gate.data());
-    project(weights.up, normed.data(), ffn, hidden, up.data());
+    rms_norm_rows(x, weights.post_attention_norm, seq, hidden, config.rms_epsilon,
+                  normed.data());
+    project(weights.gate, normed.data(), seq, ffn, hidden, gate.data());
+    project(weights.up, normed.data(), seq, ffn, hidden, up.data());
     for (std::size_t i = 0; i < up.size(); ++i) up[i] = silu(gate[i]) * up[i];
-    project(weights.down, up.data(), hidden, ffn, projected.data());
-
-    for (int t = 0; t < seq; ++t) {
-        const std::size_t offset = static_cast<std::size_t>(t) * hidden;
-        residual_add(x + offset, projected.data() + offset, hidden, out + offset);
-    }
+    project(weights.down, up.data(), seq, hidden, ffn, projected.data());
+    residual_add(x, projected.data(), seq * hidden, out);
 }
 }  // namespace instinct::models::qwen38

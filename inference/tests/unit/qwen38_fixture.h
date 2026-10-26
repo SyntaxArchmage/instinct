@@ -21,14 +21,14 @@ inline instinct::models::qwen38::Config tiny_config() {
     config.feed_forward_length = 64;
     config.head_count = 2;
     config.head_count_kv = 1;
-    config.key_length = 4;
-    config.value_length = 4;
+    config.key_length = 32;
+    config.value_length = 32;
     config.rope_dimension_count = 4;
     config.ssm_conv_kernel = 2;
     config.ssm_state_size = 4;
     config.ssm_group_count = 1;
     config.ssm_time_step_rank = 2;
-    config.ssm_inner_size = 8;
+    config.ssm_inner_size = 64;
     config.vocab_size = 64;
     config.rms_epsilon = 1e-6f;
     config.rope_freq_base = 10000.0f;
@@ -62,22 +62,22 @@ inline void add_layer(std::vector<TensorSpec>& specs,
 
     if (instinct::models::qwen38::is_full_attention_layer(config, layer)) {
         add_q4_0(specs, prefix + "attn_q.weight", {hidden, 2 * q_dim}, seed + 30);
-        add_f32(specs, prefix + "attn_k.weight", {hidden, kv_dim}, 5, seed + 5);
-        add_f32(specs, prefix + "attn_v.weight", {hidden, kv_dim}, 7, seed + 6);
-        add_f32(specs, prefix + "attn_output.weight", {q_dim, hidden}, 9, seed + 7);
+        add_q4_0(specs, prefix + "attn_k.weight", {hidden, kv_dim}, seed + 31);
+        add_q4_0(specs, prefix + "attn_v.weight", {hidden, kv_dim}, seed + 32);
+        add_q4_0(specs, prefix + "attn_output.weight", {q_dim, hidden}, seed + 33);
         add_f32(specs, prefix + "attn_q_norm.weight", {head_dim}, 3, seed + 8);
         add_f32(specs, prefix + "attn_k_norm.weight", {head_dim}, 5, seed + 9);
     } else {
         add_q4_0(specs, prefix + "attn_qkv.weight", {hidden, conv_channels}, seed + 30);
-        add_f32(specs, prefix + "attn_gate.weight", {hidden, inner}, 9, seed + 5);
+        add_q4_0(specs, prefix + "attn_gate.weight", {hidden, inner}, seed + 31);
         add_f32(specs, prefix + "ssm_conv1d.weight", {conv_kernel, conv_channels}, 3,
                 seed + 6);
-        add_f32(specs, prefix + "ssm_beta.weight", {hidden, rank}, 7, seed + 7);
-        add_f32(specs, prefix + "ssm_alpha.weight", {hidden, rank}, 5, seed + 8);
+        add_q4_0(specs, prefix + "ssm_beta.weight", {hidden, rank}, seed + 32);
+        add_q4_0(specs, prefix + "ssm_alpha.weight", {hidden, rank}, seed + 33);
         add_f32(specs, prefix + "ssm_dt.bias", {rank}, 3, seed + 9);
         add_f32(specs, prefix + "ssm_a", {rank}, 5, seed + 10);
         add_f32(specs, prefix + "ssm_norm.weight", {head_v_dim}, 7, seed + 11);
-        add_f32(specs, prefix + "ssm_out.weight", {inner, hidden}, 11, seed + 12);
+        add_q4_0(specs, prefix + "ssm_out.weight", {inner, hidden}, seed + 34);
     }
 }
 

@@ -145,15 +145,14 @@ void check_load_errors(const Config& config) {
     }
 }
 
-// Replace the quantized output head with its exact f32 dequantization; the
-// logits must stay bitwise identical, which pins the head wiring and the
-// quantized per-block accumulation order.
-void check_f32_head(const Model& quantized, const Config& config) {
+// Replace every quantized tensor with its exact f32 dequantization; the logits
+// must stay bitwise identical. This pins the embedding, all block matrix views,
+// the lm_head and the per-block accumulation order end to end.
+void check_f32_weights(const Model& quantized, const Config& config) {
     std::vector<TensorSpec> specs = make_specs(config);
     for (TensorSpec& spec : specs) {
-        if (spec.name != "output.weight") continue;
-        std::uint64_t elements = 1;
-        for (const std::uint64_t dim : spec.dims) elements *= dim;
+        if (spec.type != instinct::test::kQ4_0) continue;
+        const std::uint64_t elements = instinct::test::elements_of(spec.dims);
         std::vector<float> values(static_cast<std::size_t>(elements));
         CHECK(instinct::kernel::dequantize(spec.type, spec.data.data(), values.size(),
                                            values.data()));
@@ -226,7 +225,7 @@ int main() {
         check_forward(*model, config);
         check_decode(*model, config);
         check_load_errors(config);
-        check_f32_head(*model, config);
+        check_f32_weights(*model, config);
         check_real_model();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qwen3.8-27b/config.h"
+#include "qwen3.8-27b/matrix.h"
 
 #include <vector>
 
@@ -9,10 +10,10 @@ namespace instinct::models::qwen38 {
 // stored row-major as [out, in].
 struct FullAttentionWeights {
     const float* attn_norm;  // [hidden]
-    const float* wq;         // [2*n_heads*head_dim, hidden]
-    const float* wk;         // [n_kv_heads*head_dim, hidden]
-    const float* wv;         // [n_kv_heads*head_dim, hidden]
-    const float* wo;         // [hidden, n_heads*head_dim]
+    MatrixView wq;           // [2*n_heads*head_dim, hidden]
+    MatrixView wk;           // [n_kv_heads*head_dim, hidden]
+    MatrixView wv;           // [n_kv_heads*head_dim, hidden]
+    MatrixView wo;           // [hidden, n_heads*head_dim]
     const float* q_norm;     // [head_dim]
     const float* k_norm;     // [head_dim]
 };

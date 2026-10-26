@@ -25,8 +25,9 @@ block 对齐由 loader parse 期保证，因此 forward 不会因为 head 配置
 ## Tradeoffs
 
 - 节省 5.1 GB 常驻 RSS 与 load 时的一次性 dequantize；lm_head-only 阶段的 4-token
-  logits dump 从 f32 head 的历史 ~55.4 s 降到 ~52 s，主要来自这部分。FFN views 之后
-  进一步到 ~47.7 s，见 [14](14-block-quantized-views.md) 与 [11](11-prefill-forward.md) §5。
+  logits dump 从 f32 head 的历史 ~55.4 s 降到 ~52 s，主要来自这部分。FFN 与
+  attention/GDN views 之后进一步到 ~45.3 s，见 [14](14-block-quantized-views.md)、
+  [15](15-attention-gdn-quantized-views.md) 与 [11](11-prefill-forward.md) §5。
 - head matmul 本身变慢：Q4_0 `[248320, 5120]` warm 测量 0.95 s/forward，而常驻 f32 为
   0.43 s/forward；长 generation 下这是每 token 的固定成本。
 - 每次 forward 重新读取约 700 MB quantized head，而不是 5.1 GB f32；用算力换常驻内存。

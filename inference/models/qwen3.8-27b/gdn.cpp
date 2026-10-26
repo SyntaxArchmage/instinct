@@ -1,7 +1,10 @@
 #include "qwen3.8-27b/gdn.h"
 
+#include "qwen3.8-27b/block_utils.h"
+
 #include "kernel/ops.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <stdexcept>
 #include <vector>
@@ -10,7 +13,6 @@ namespace instinct::models::qwen38 {
 using instinct::kernel::conv1d;
 using instinct::kernel::gdn_step;
 using instinct::kernel::l2_normalize_heads;
-using instinct::kernel::linear;
 using instinct::kernel::residual_add;
 using instinct::kernel::rms_norm;
 using instinct::kernel::sigmoid;
@@ -45,25 +47,34 @@ void gdn_block(const Config& config, const GdnWeights& weights, const float* x, 
     float* window = state.window.data();
     float* recurrent = state.recurrent.data();
 
-    std::vector<float> normed(hidden);
+    std::vector<float> normed(static_cast<std::size_t>(seq) * hidden);
+    std::vector<float> qkv_proj(static_cast<std::size_t>(seq) * conv_channels);
+    std::vector<float> gated(static_cast<std::size_t>(seq) * d_inner);
+    std::vector<float> beta(static_cast<std::size_t>(seq) * n_v_heads);
+    std::vector<float> alpha(static_cast<std::size_t>(seq) * n_v_heads);
     std::vector<float> convolved(conv_channels);
-    std::vector<float> beta(n_v_heads);
-    std::vector<float> alpha(n_v_heads);
     std::vector<float> delta(head_v_dim);
     std::vector<float> o(head_v_dim);
-    std::vector<float> gated(d_inner);
-    std::vector<float> projected(hidden);
+    std::vector<float> projected(static_cast<std::size_t>(seq) * hidden);
+
+    rms_norm_rows(x, weights.attn_norm, seq, hidden, config.rms_epsilon, normed.data());
+
+    project(weights.wqkv, normed.data(), seq, conv_channels, hidden, qkv_proj.data());
+    project(weights.z, normed.data(), seq, d_inner, hidden, gated.data());
+    project(weights.beta, normed.data(), seq, n_v_heads, hidden, beta.data());
+    project(weights.alpha, normed.data(), seq, n_v_heads, hidden, alpha.data());
 
     for (int t = 0; t < seq; ++t) {
-        const std::size_t x_offset = static_cast<std::size_t>(t) * hidden;
-        const int row = (past + t) % conv_kernel;
+        const std::size_t row = static_cast<std::size_t>((past + t) % conv_kernel);
+        const std::size_t qkv_offset = static_cast<std::size_t>(t) * conv_channels;
+        const std::size_t head_offset = static_cast<std::size_t>(t) * n_v_heads;
+        float* gated_row = gated.data() + static_cast<std::size_t>(t) * d_inner;
 
-        rms_norm(x + x_offset, weights.attn_norm, hidden, config.rms_epsilon, normed.data());
-        linear(weights.wqkv, normed.data(), conv_channels, hidden,
-               window + static_cast<std::size_t>(row) * conv_channels);
-        linear(weights.z, normed.data(), d_inner, hidden, gated.data());
-
-        conv1d(window, weights.conv1d, conv_channels, conv_kernel, row, convolved.data());
+        std::copy(qkv_proj.data() + qkv_offset,
+                  qkv_proj.data() + qkv_offset + conv_channels,
+                  window + row * conv_channels);
+        conv1d(window, weights.conv1d, conv_channels, conv_kernel,
+               static_cast<int>(row), convolved.data());
         for (int c = 0; c < conv_channels; ++c) convolved[c] = silu(convolved[c]);
 
         // Split Q | K | V and L2-normalize Q and K per key head.
@@ -72,12 +83,10 @@ void gdn_block(const Config& config, const GdnWeights& weights, const float* x, 
         l2_normalize_heads(convolved.data() + static_cast<std::size_t>(q_dim), n_k_heads,
                            head_k_dim, config.rms_epsilon);
 
-        linear(weights.beta, normed.data(), n_v_heads, hidden, beta.data());
-        for (int h = 0; h < n_v_heads; ++h) beta[h] = sigmoid(beta[h]);
-
-        linear(weights.alpha, normed.data(), n_v_heads, hidden, alpha.data());
         for (int h = 0; h < n_v_heads; ++h) {
-            alpha[h] = softplus(alpha[h] + weights.dt_bias[h]) * weights.a[h];
+            beta[head_offset + h] = sigmoid(beta[head_offset + h]);
+            alpha[head_offset + h] =
+                softplus(alpha[head_offset + h] + weights.dt_bias[h]) * weights.a[h];
         }
 
         for (int h = 0; h < n_v_heads; ++h) {
@@ -89,19 +98,18 @@ void gdn_block(const Config& config, const GdnWeights& weights, const float* x, 
                                   static_cast<std::size_t>(h) * head_v_dim;
             float* s = recurrent + static_cast<std::size_t>(h) * head_k_dim * head_v_dim;
 
-            gdn_step(s, q_head, k_head, v_head, alpha[h], beta[h], head_k_dim, head_v_dim,
-                     delta.data(), o.data());
+            gdn_step(s, q_head, k_head, v_head, alpha[head_offset + h],
+                     beta[head_offset + h], head_k_dim, head_v_dim, delta.data(), o.data());
 
             rms_norm(o.data(), weights.ssm_norm, head_v_dim, config.rms_epsilon, o.data());
             for (int j = 0; j < head_v_dim; ++j) {
-                const std::size_t index =
-                    static_cast<std::size_t>(h) * head_v_dim + j;
-                gated[index] = o[j] * silu(gated[index]);
+                const std::size_t index = static_cast<std::size_t>(h) * head_v_dim + j;
+                gated_row[index] = o[j] * silu(gated_row[index]);
             }
         }
-
-        linear(weights.ssm_out, gated.data(), hidden, d_inner, projected.data());
-        residual_add(x + x_offset, projected.data(), hidden, out + x_offset);
     }
+
+    project(weights.ssm_out, gated.data(), seq, hidden, d_inner, projected.data());
+    residual_add(x, projected.data(), seq * hidden, out);
 }
 }  // namespace instinct::models::qwen38

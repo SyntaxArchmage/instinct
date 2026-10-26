@@ -71,10 +71,14 @@ inline std::size_t align_up(std::size_t value, std::size_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
 }
 
-inline std::uint64_t elements_of(std::initializer_list<std::uint64_t> dims) {
+inline std::uint64_t elements_of(const std::vector<std::uint64_t>& dims) {
     std::uint64_t elements = 1;
     for (const std::uint64_t dim : dims) elements *= dim;
     return elements;
+}
+
+inline std::uint64_t elements_of(std::initializer_list<std::uint64_t> dims) {
+    return elements_of(std::vector<std::uint64_t>(dims));
 }
 
 inline void tensor_meta(Bytes& out, const TensorSpec& spec, std::uint64_t offset) {

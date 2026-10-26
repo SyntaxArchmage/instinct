@@ -1,5 +1,7 @@
 #include "qwen3.8-27b/full_attention.h"
 
+#include "kernel/dequant.h"
+
 #include <cmath>
 #include <cstddef>
 #include <iostream>
@@ -7,6 +9,7 @@
 #include <string>
 #include <vector>
 
+using instinct::kernel::kTypeF32;
 using instinct::models::qwen38::Config;
 using instinct::models::qwen38::FullAttentionState;
 using instinct::models::qwen38::FullAttentionWeights;
@@ -52,8 +55,9 @@ struct Model {
     std::vector<float> k_norm;
 
     FullAttentionWeights view() const {
-        return {attn_norm.data(), wq.data(), wk.data(), wv.data(), wo.data(),
-                q_norm.data(), k_norm.data()};
+        return {attn_norm.data(), {wq.data(), kTypeF32}, {wk.data(), kTypeF32},
+                {wv.data(), kTypeF32}, {wo.data(), kTypeF32}, q_norm.data(),
+                k_norm.data()};
     }
 };
 
@@ -163,8 +167,9 @@ void test_zero_weights_residual() {
     // Zero weights leave only the residual. Size the shared buffer for wq, the
     // largest weight: [2 * n_heads * head_dim, hidden].
     std::vector<float> zeros(2 * kHeads * kHeadDim * kHidden, 0.0f);
-    const FullAttentionWeights weights{zeros.data(), zeros.data(), zeros.data(), zeros.data(),
-                                       zeros.data(), zeros.data(), zeros.data()};
+    const FullAttentionWeights weights{
+        zeros.data(), {zeros.data(), kTypeF32}, {zeros.data(), kTypeF32},
+        {zeros.data(), kTypeF32}, {zeros.data(), kTypeF32}, zeros.data(), zeros.data()};
     FullAttentionState state;
     std::vector<float> out(input().size());
     full_attention_block(make_config(kHidden, kHeads, kKvHeads, kHeadDim, kRopeDim), weights,

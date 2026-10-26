@@ -51,11 +51,10 @@ struct BlockTensors {
     const loader::GgufTensor* ssm_out = nullptr;
 };
 
-// Owns f32 copies of one block's small weights and keeps the large FFN matrices
-// as views into the mapping. The FFN block consumes typed MatrixViews;
-// attention/GDN blocks read the f32 copies. Per-kind f32 residency is near
-// 0.5 GB; the reused object keeps both kinds (~0.9 GB) instead of ~108 GB for
-// the whole model.
+// Owns f32 copies of one block's small weights and keeps the block matrices as
+// views into the mapping. All three block kinds consume typed MatrixViews; only
+// norms and small vectors are copied. The reused object holds both block kinds,
+// well under 1 MB of f32 storage instead of ~108 GB for the whole model.
 struct BlockWeights {
     bool full_attention = false;
 
@@ -66,24 +65,24 @@ struct BlockWeights {
     MatrixView up;                           // [ffn, hidden]
     MatrixView down;                         // [hidden, ffn]
 
-    // Full attention; empty on GDN blocks.
-    std::vector<float> wq;      // [2*heads*head_dim, hidden], per head [q | gate]
-    std::vector<float> wk;      // [kv_heads*head_dim, hidden]
-    std::vector<float> wv;      // [kv_heads*head_dim, hidden]
-    std::vector<float> wo;      // [hidden, heads*head_dim]
+    // Full attention; unused on GDN blocks.
+    MatrixView wq;              // [2*heads*head_dim, hidden], per head [q | gate]
+    MatrixView wk;              // [kv_heads*head_dim, hidden]
+    MatrixView wv;              // [kv_heads*head_dim, hidden]
+    MatrixView wo;              // [hidden, heads*head_dim]
     std::vector<float> q_norm;  // [head_dim]
     std::vector<float> k_norm;  // [head_dim]
 
-    // GDN; empty on full-attention blocks.
-    std::vector<float> wqkv;      // [conv_channels, hidden]
-    std::vector<float> z;         // [d_inner, hidden]
+    // GDN; unused on full-attention blocks.
+    MatrixView wqkv;              // [conv_channels, hidden]
+    MatrixView z;                 // [d_inner, hidden]
     std::vector<float> conv1d;    // [conv_channels, conv_kernel]
-    std::vector<float> beta;      // [n_v_heads, hidden]
-    std::vector<float> alpha;     // [n_v_heads, hidden]
+    MatrixView beta;              // [n_v_heads, hidden]
+    MatrixView alpha;             // [n_v_heads, hidden]
     std::vector<float> dt_bias;   // [n_v_heads]
     std::vector<float> a;         // [n_v_heads]
     std::vector<float> ssm_norm;  // [head_v_dim]
-    std::vector<float> ssm_out;   // [hidden, d_inner]
+    MatrixView ssm_out;           // [hidden, d_inner]
 
     // Views for the block functions. attention_view() is only valid when
     // full_attention; gdn_view() only when !full_attention.

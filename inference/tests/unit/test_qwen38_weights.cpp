@@ -59,8 +59,7 @@ TensorSpec& spec_mut(std::vector<TensorSpec>& specs, const std::string& name) {
 }
 
 void expect_tensor(const std::vector<float>& actual, const TensorSpec& spec) {
-    std::uint64_t elements = 1;
-    for (const std::uint64_t dim : spec.dims) elements *= dim;
+    const std::uint64_t elements = instinct::test::elements_of(spec.dims);
     CHECK(actual.size() == elements);
     std::vector<float> expected(actual.size());
     CHECK(instinct::kernel::dequantize(spec.type, spec.data.data(), expected.size(),
@@ -153,17 +152,17 @@ void check_binding(const std::vector<TensorSpec>& specs, const Config& config,
         CHECK(weights.has_value());
         CHECK(!weights->full_attention);
         expect_common(specs, 0, *weights);
-        expect_tensor(weights->wqkv, spec_named(specs, "blk.0.attn_qkv.weight"));
-        expect_tensor(weights->z, spec_named(specs, "blk.0.attn_gate.weight"));
+        expect_matrix(weights->wqkv, spec_named(specs, "blk.0.attn_qkv.weight"));
+        expect_matrix(weights->z, spec_named(specs, "blk.0.attn_gate.weight"));
         expect_tensor(weights->conv1d, spec_named(specs, "blk.0.ssm_conv1d.weight"));
-        expect_tensor(weights->beta, spec_named(specs, "blk.0.ssm_beta.weight"));
-        expect_tensor(weights->alpha, spec_named(specs, "blk.0.ssm_alpha.weight"));
+        expect_matrix(weights->beta, spec_named(specs, "blk.0.ssm_beta.weight"));
+        expect_matrix(weights->alpha, spec_named(specs, "blk.0.ssm_alpha.weight"));
         expect_tensor(weights->dt_bias, spec_named(specs, "blk.0.ssm_dt.bias"));
         expect_tensor(weights->a, spec_named(specs, "blk.0.ssm_a"));
         expect_tensor(weights->ssm_norm, spec_named(specs, "blk.0.ssm_norm.weight"));
-        expect_tensor(weights->ssm_out, spec_named(specs, "blk.0.ssm_out.weight"));
-        CHECK(weights->wq.empty() && weights->wk.empty() && weights->wv.empty() &&
-              weights->wo.empty() && weights->q_norm.empty() && weights->k_norm.empty());
+        expect_matrix(weights->ssm_out, spec_named(specs, "blk.0.ssm_out.weight"));
+        CHECK(weights->wq.data == nullptr && weights->wk.data == nullptr &&
+              weights->wv.data == nullptr && weights->wo.data == nullptr);
         smoke_gdn(config, *weights);
     }
 
@@ -172,13 +171,15 @@ void check_binding(const std::vector<TensorSpec>& specs, const Config& config,
         CHECK(weights.has_value());
         CHECK(weights->full_attention);
         expect_common(specs, 3, *weights);
-        expect_tensor(weights->wq, spec_named(specs, "blk.3.attn_q.weight"));
-        expect_tensor(weights->wk, spec_named(specs, "blk.3.attn_k.weight"));
-        expect_tensor(weights->wv, spec_named(specs, "blk.3.attn_v.weight"));
-        expect_tensor(weights->wo, spec_named(specs, "blk.3.attn_output.weight"));
+        expect_matrix(weights->wq, spec_named(specs, "blk.3.attn_q.weight"));
+        expect_matrix(weights->wk, spec_named(specs, "blk.3.attn_k.weight"));
+        expect_matrix(weights->wv, spec_named(specs, "blk.3.attn_v.weight"));
+        expect_matrix(weights->wo, spec_named(specs, "blk.3.attn_output.weight"));
         expect_tensor(weights->q_norm, spec_named(specs, "blk.3.attn_q_norm.weight"));
         expect_tensor(weights->k_norm, spec_named(specs, "blk.3.attn_k_norm.weight"));
-        CHECK(weights->wqkv.empty() && weights->z.empty() && weights->ssm_out.empty());
+        CHECK(weights->wqkv.data == nullptr && weights->z.data == nullptr &&
+              weights->beta.data == nullptr && weights->alpha.data == nullptr &&
+              weights->ssm_out.data == nullptr);
         smoke_full_attention(config, *weights);
     }
 
@@ -257,15 +258,11 @@ void check_real_model() {
         auto weights = bind_block(*model, file, *config, 0, &error);
         CHECK(weights.has_value());
         CHECK(!weights->full_attention);
-        const std::uint64_t hidden = config->embedding_length;
         const std::uint64_t inner = config->ssm_inner_size;
         const std::uint64_t conv_channels =
             inner + 2 * static_cast<std::uint64_t>(config->ssm_group_count) *
                         config->ssm_state_size;
-        CHECK(weights->wqkv.size() == hidden * conv_channels);
-        CHECK(weights->z.size() == hidden * inner);
         CHECK(weights->conv1d.size() == config->ssm_conv_kernel * conv_channels);
-        CHECK(weights->ssm_out.size() == inner * hidden);
         for (const float value : weights->attn_norm) CHECK(std::isfinite(value));
         smoke_gdn(*config, *weights);
     }
@@ -273,15 +270,7 @@ void check_real_model() {
         auto weights = bind_block(*model, file, *config, first_full, &error);
         CHECK(weights.has_value());
         CHECK(weights->full_attention);
-        const std::uint64_t hidden = config->embedding_length;
-        const std::uint64_t q_dim =
-            static_cast<std::uint64_t>(config->head_count) * config->key_length;
-        const std::uint64_t kv_dim =
-            static_cast<std::uint64_t>(config->head_count_kv) * config->key_length;
-        CHECK(weights->wq.size() == 2 * q_dim * hidden);
-        CHECK(weights->wk.size() == kv_dim * hidden);
-        CHECK(weights->wo.size() == q_dim * hidden);
-        for (const float value : weights->wq) CHECK(std::isfinite(value));
+        for (const float value : weights->q_norm) CHECK(std::isfinite(value));
         smoke_full_attention(*config, *weights);
     }
     if (config->nextn_predict_layers != 0) {

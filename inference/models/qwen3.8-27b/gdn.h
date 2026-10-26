@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qwen3.8-27b/config.h"
+#include "qwen3.8-27b/matrix.h"
 
 #include <vector>
 
@@ -10,15 +11,15 @@ namespace instinct::models::qwen38 {
 // [conv_channels, conv_kernel].
 struct GdnWeights {
     const float* attn_norm;  // [hidden]
-    const float* wqkv;       // [conv_channels, hidden]
-    const float* z;          // [d_inner, hidden]
+    MatrixView wqkv;         // [conv_channels, hidden]
+    MatrixView z;            // [d_inner, hidden]
     const float* conv1d;     // [conv_channels, conv_kernel]
-    const float* beta;       // [n_v_heads, hidden]
-    const float* alpha;      // [n_v_heads, hidden]
+    MatrixView beta;         // [n_v_heads, hidden]
+    MatrixView alpha;        // [n_v_heads, hidden]
     const float* dt_bias;    // [n_v_heads]
     const float* a;          // [n_v_heads], negative
     const float* ssm_norm;   // [head_v_dim]
-    const float* ssm_out;    // [hidden, d_inner]
+    MatrixView ssm_out;      // [hidden, d_inner]
 };
 
 // Recurrent state for one GDN layer: the conv ring buffer and the per-v-head
