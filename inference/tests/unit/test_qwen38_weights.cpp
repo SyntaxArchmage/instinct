@@ -23,10 +23,13 @@ using instinct::loader::GgufModel;
 using instinct::loader::MappedFile;
 using instinct::models::qwen38::BlockWeights;
 using instinct::models::qwen38::Config;
+using instinct::models::qwen38::FullAttentionState;
+using instinct::models::qwen38::GdnState;
 using instinct::models::qwen38::bind_block;
 using instinct::models::qwen38::full_attention_block;
 using instinct::models::qwen38::gdn_block;
 using instinct::models::qwen38::is_full_attention_layer;
+using instinct::models::qwen38::LayerState;
 using instinct::models::qwen38::main_layer_count;
 using instinct::models::qwen38::parse_config;
 using instinct::models::qwen38::resolve_block;
@@ -92,14 +95,15 @@ std::vector<float> make_input(std::uint32_t hidden) {
 
 void smoke_gdn(const Config& config, const BlockWeights& weights) {
     std::vector<float> x = make_input(config.embedding_length);
-    const int positions[2] = {0, 1};
     std::vector<float> attn(x.size());
     std::vector<float> expected(x.size());
     std::vector<float> scratch(x.size());
     std::vector<float> actual(x.size());
-    gdn_block(config, weights.gdn_view(), x.data(), 2, attn.data());
+    GdnState block_state;
+    gdn_block(config, weights.gdn_view(), x.data(), 2, 0, block_state, attn.data());
     swiglu_mlp_block(config, weights.mlp_view(), attn.data(), 2, expected.data());
-    run_layer(config, weights, x.data(), positions, 2, scratch.data(), actual.data());
+    LayerState layer_state;
+    run_layer(config, weights, x.data(), 2, 0, layer_state, scratch.data(), actual.data());
     CHECK(actual == expected);
     CHECK(actual != attn);
     for (const float value : actual) CHECK(std::isfinite(value));
@@ -107,15 +111,16 @@ void smoke_gdn(const Config& config, const BlockWeights& weights) {
 
 void smoke_full_attention(const Config& config, const BlockWeights& weights) {
     std::vector<float> x = make_input(config.embedding_length);
-    const int positions[2] = {0, 1};
     std::vector<float> attn(x.size());
     std::vector<float> expected(x.size());
     std::vector<float> scratch(x.size());
     std::vector<float> actual(x.size());
-    full_attention_block(config, weights.attention_view(), x.data(), positions, 2,
+    FullAttentionState block_state;
+    full_attention_block(config, weights.attention_view(), x.data(), 2, 0, block_state,
                          attn.data());
     swiglu_mlp_block(config, weights.mlp_view(), attn.data(), 2, expected.data());
-    run_layer(config, weights, x.data(), positions, 2, scratch.data(), actual.data());
+    LayerState layer_state;
+    run_layer(config, weights, x.data(), 2, 0, layer_state, scratch.data(), actual.data());
     CHECK(actual == expected);
     CHECK(actual != attn);
     for (const float value : actual) CHECK(std::isfinite(value));

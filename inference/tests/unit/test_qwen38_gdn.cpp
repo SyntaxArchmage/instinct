@@ -8,6 +8,7 @@
 #include <vector>
 
 using instinct::models::qwen38::Config;
+using instinct::models::qwen38::GdnState;
 using instinct::models::qwen38::GdnWeights;
 using instinct::models::qwen38::gdn_block;
 
@@ -97,7 +98,8 @@ const std::vector<float> kInput = {
 
 std::vector<float> run_block(const Model& model, const std::vector<float>& x) {
     std::vector<float> out(x.size());
-    gdn_block(make_config(), model.view(), x.data(), kSeq, out.data());
+    GdnState state;
+    gdn_block(make_config(), model.view(), x.data(), kSeq, 0, state, out.data());
     return out;
 }
 
@@ -127,8 +129,9 @@ void test_zero_weights_residual() {
     const GdnWeights weights{zeros.data(), zeros.data(), zeros.data(), zeros.data(),
                              zeros.data(), zeros.data(), zeros.data(), zeros.data(),
                              zeros.data(), zeros.data()};
+    GdnState state;
     std::vector<float> out(kInput.size());
-    gdn_block(make_config(), weights, kInput.data(), kSeq, out.data());
+    gdn_block(make_config(), weights, kInput.data(), kSeq, 0, state, out.data());
     CHECK(out == kInput);
 }
 
@@ -148,6 +151,17 @@ void test_causality() {
     }
     CHECK(token2_changed);
 }
+void test_state_matches_full(const Model& model) {
+    const std::vector<float> full = run_block(model, kInput);
+    GdnState state;
+    std::vector<float> stepped(kInput.size());
+    for (int t = 0; t < kSeq; ++t) {
+        gdn_block(make_config(), model.view(), kInput.data() + t * kHidden, 1, t, state,
+                  stepped.data() + t * kHidden);
+    }
+    CHECK(stepped == full);
+}
+
 }  // namespace
 
 int main() {
@@ -155,6 +169,7 @@ int main() {
         test_numeric_vector();
         test_zero_weights_residual();
         test_causality();
+        test_state_matches_full(tiny_model());
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;

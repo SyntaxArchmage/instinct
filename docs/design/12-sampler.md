@@ -3,7 +3,7 @@
 ## Context
 
 [11](11-prefill-forward.md) 已经产出 last-token logits。生成还需要把 logits 变成 token；
-这一步与 model 权重无关，可以独立实现和测试。decode + KV cache 仍是后续组件，sampler
+这一步与 model 权重无关，可以独立实现和测试。decode + KV cache 已在 11 实现，sampler
 先按单序列、CPU reference 做。
 
 ## Decision

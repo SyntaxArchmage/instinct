@@ -15,12 +15,13 @@
 namespace instinct::models::qwen38 {
 using detail::fail;
 
-void run_layer(const Config& config, const BlockWeights& weights, const float* x,
-               const int* positions, int seq, float* scratch, float* out) {
+void run_layer(const Config& config, const BlockWeights& weights, const float* x, int seq,
+               int past, LayerState& state, float* scratch, float* out) {
     if (weights.full_attention) {
-        full_attention_block(config, weights.attention_view(), x, positions, seq, scratch);
+        full_attention_block(config, weights.attention_view(), x, seq, past, state.attention,
+                             scratch);
     } else {
-        gdn_block(config, weights.gdn_view(), x, seq, scratch);
+        gdn_block(config, weights.gdn_view(), x, seq, past, state.gdn, scratch);
     }
     swiglu_mlp_block(config, weights.mlp_view(), scratch, seq, out);
 }
@@ -74,17 +75,39 @@ std::optional<Model> Model::load(const loader::GgufModel& model,
     return result;
 }
 
+ModelState Model::new_state() const {
+    ModelState state;
+    state.layers.resize(blocks_.size());
+    return state;
+}
+
 bool Model::forward(const std::int32_t* tokens, int seq, float* logits,
                     std::string* error) const {
-    if (tokens == nullptr || logits == nullptr || seq <= 0) {
-        return fail(error, "invalid tokens, sequence length, or logits buffer");
-    }
-    if (static_cast<std::int64_t>(seq) > static_cast<std::int64_t>(config_.context_length)) {
-        return fail(error, "sequence exceeds context_length");
+    ModelState state = new_state();
+    return run(tokens, seq, &state, false, logits, error);
+}
+
+bool Model::forward(const std::int32_t* tokens, int seq, ModelState* state, float* logits,
+                    std::string* error) const {
+    return run(tokens, seq, state, true, logits, error);
+}
+
+bool Model::run(const std::int32_t* tokens, int seq, ModelState* state, bool retain_state,
+                float* logits, std::string* error) const {
+    if (tokens == nullptr || seq <= 0 || state == nullptr) {
+        return fail(error, "invalid tokens, sequence length, or state");
     }
     if (model_ == nullptr || file_ == nullptr || embedding_data_ == nullptr ||
         blocks_.empty() || output_norm_.empty() || output_head_.empty()) {
         return fail(error, "model is not loaded");
+    }
+    if (state->layers.size() != blocks_.size()) {
+        return fail(error, "state does not match model");
+    }
+    if (state->length < 0) return fail(error, "negative state length");
+    if (static_cast<std::int64_t>(state->length) + seq >
+        static_cast<std::int64_t>(config_.context_length)) {
+        return fail(error, "sequence exceeds context_length");
     }
 
     const int hidden = static_cast<int>(config_.embedding_length);
@@ -103,22 +126,35 @@ bool Model::forward(const std::int32_t* tokens, int seq, float* logits,
         }
     }
 
-    std::vector<int> positions(static_cast<std::size_t>(seq));
-    for (int t = 0; t < seq; ++t) positions[t] = t;
-
     BlockWeights weights;
     for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
         if (!materialize_block_into(*model_, *file_, blocks_[layer], &weights, error)) {
             return false;
         }
-        run_layer(config_, weights, current.data(), positions.data(), seq, scratch.data(),
-                  current.data());
+        LayerState& layer_state = state->layers[layer];
+        run_layer(config_, weights, current.data(), seq, state->length, layer_state,
+                  scratch.data(), current.data());
+        if (!retain_state) {
+            std::vector<float>().swap(layer_state.attention.k);
+            std::vector<float>().swap(layer_state.attention.v);
+            std::vector<float>().swap(layer_state.attention.scratch);
+            std::vector<float>().swap(layer_state.gdn.window);
+            std::vector<float>().swap(layer_state.gdn.recurrent);
+        }
     }
+    state->length += seq;
+
+    if (logits == nullptr) return true;
 
     const float* last = current.data() + static_cast<std::size_t>(seq - 1) * hidden;
     std::vector<float> normed(static_cast<std::size_t>(hidden));
     kernel::rms_norm(last, output_norm_.data(), hidden, config_.rms_epsilon, normed.data());
     kernel::linear(output_head_.data(), normed.data(), vocab, hidden, logits);
     return true;
+}
+
+bool Model::decode(std::int32_t token, ModelState* state, float* logits,
+                   std::string* error) const {
+    return forward(&token, 1, state, logits, error);
 }
 }  // namespace instinct::models::qwen38

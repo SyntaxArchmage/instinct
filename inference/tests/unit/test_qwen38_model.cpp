@@ -67,6 +67,55 @@ void check_forward(const Model& model, const Config& config) {
     CHECK(error.find("context") != std::string::npos);
 }
 
+void check_decode(const Model& model, const Config& config) {
+    const std::int32_t tokens[3] = {1, 2, 3};
+    std::vector<float> full(config.vocab_size);
+    std::string error;
+    CHECK(model.forward(tokens, 3, full.data(), &error));
+
+    auto state = model.new_state();
+    std::vector<float> stepped(config.vocab_size);
+    CHECK(model.forward(tokens, 2, &state, stepped.data(), &error));
+    CHECK(model.decode(tokens[2], &state, stepped.data(), &error));
+    CHECK(stepped == full);
+
+    auto one_by_one = model.new_state();
+    std::vector<float> step_logits(config.vocab_size);
+    for (int t = 0; t < 3; ++t) {
+        CHECK(model.decode(tokens[t], &one_by_one, step_logits.data(), &error));
+    }
+    CHECK(step_logits == full);
+
+    // Chunked prefill with q_len > 1 and past > 0; the intermediate chunk skips
+    // the lm_head by passing logits == nullptr.
+    const std::int32_t four[4] = {1, 2, 3, 4};
+    std::vector<float> full4(config.vocab_size);
+    CHECK(model.forward(four, 4, full4.data(), &error));
+    auto chunked = model.new_state();
+    CHECK(model.forward(four, 2, &chunked, nullptr, &error));
+    std::vector<float> tail(config.vocab_size);
+    CHECK(model.forward(four + 2, 2, &chunked, tail.data(), &error));
+    CHECK(tail == full4);
+
+    auto bad_state = model.new_state();
+    bad_state.layers.pop_back();
+    CHECK(!model.decode(tokens[0], &bad_state, step_logits.data(), &error));
+    CHECK(error.find("state") != std::string::npos);
+
+    auto negative_state = model.new_state();
+    negative_state.length = -1;
+    CHECK(!model.decode(tokens[0], &negative_state, step_logits.data(), &error));
+    CHECK(error.find("negative") != std::string::npos);
+
+    CHECK(!model.decode(tokens[0], nullptr, step_logits.data(), &error));
+    CHECK(error.find("state") != std::string::npos);
+
+    auto long_state = model.new_state();
+    long_state.length = static_cast<int>(config.context_length);
+    CHECK(!model.decode(tokens[0], &long_state, step_logits.data(), &error));
+    CHECK(error.find("context") != std::string::npos);
+}
+
 void expect_load_error(const std::vector<TensorSpec>& specs, const Config& config,
                        const std::string& needle) {
     TempFile temp(make_file(specs, qwen38_metadata(config)));
@@ -117,7 +166,10 @@ void check_real_model() {
 
     const std::int32_t token = 0;
     std::vector<float> logits(model->config().vocab_size);
-    CHECK(model->forward(&token, 1, logits.data(), &error));
+    auto state = model->new_state();
+    CHECK(model->forward(&token, 1, &state, logits.data(), &error));
+    const std::int32_t next = 1;
+    CHECK(model->decode(next, &state, logits.data(), &error));
     bool any_nonzero = false;
     for (const float value : logits) {
         CHECK(std::isfinite(value));
@@ -142,6 +194,7 @@ int main() {
         CHECK(model.has_value());
         CHECK(model->config().vocab_size == config.vocab_size);
         check_forward(*model, config);
+        check_decode(*model, config);
         check_load_errors(config);
         check_real_model();
     } catch (const std::exception& error) {

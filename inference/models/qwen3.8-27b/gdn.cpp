@@ -18,7 +18,7 @@ using instinct::kernel::silu;
 using instinct::kernel::softplus;
 
 void gdn_block(const Config& config, const GdnWeights& weights, const float* x, int seq,
-               float* out) {
+               int past, GdnState& state, float* out) {
     const int hidden = static_cast<int>(config.embedding_length);
     const int d_inner = static_cast<int>(config.ssm_inner_size);
     const int head_k_dim = static_cast<int>(config.ssm_state_size);
@@ -26,25 +26,29 @@ void gdn_block(const Config& config, const GdnWeights& weights, const float* x, 
     const int n_v_heads = static_cast<int>(config.ssm_time_step_rank);
     const int conv_kernel = static_cast<int>(config.ssm_conv_kernel);
 
-    if (seq <= 0 || hidden <= 0 || d_inner <= 0 || head_k_dim <= 0 || n_k_heads <= 0 ||
-        n_v_heads <= 0 || conv_kernel <= 0 || d_inner % n_v_heads != 0 ||
-        n_v_heads % n_k_heads != 0) {
+    if (seq <= 0 || past < 0 || hidden <= 0 || d_inner <= 0 || head_k_dim <= 0 ||
+        n_k_heads <= 0 || n_v_heads <= 0 || conv_kernel <= 0 ||
+        d_inner % n_v_heads != 0 || n_v_heads % n_k_heads != 0) {
         throw std::invalid_argument("invalid GDN configuration");
     }
 
     const int head_v_dim = d_inner / n_v_heads;
     const int conv_channels = d_inner + 2 * n_k_heads * head_k_dim;
     const int q_dim = head_k_dim * n_k_heads;
+    const std::size_t window_size =
+        static_cast<std::size_t>(conv_kernel) * conv_channels;
+    const std::size_t state_size =
+        static_cast<std::size_t>(n_v_heads) * head_k_dim * head_v_dim;
+
+    state.window.resize(window_size);
+    state.recurrent.resize(state_size);
+    float* window = state.window.data();
+    float* recurrent = state.recurrent.data();
 
     std::vector<float> normed(hidden);
-    // K rows of raw qkv; row t % K holds the current token.
-    std::vector<float> window(static_cast<std::size_t>(conv_kernel) * conv_channels, 0.0f);
     std::vector<float> convolved(conv_channels);
     std::vector<float> beta(n_v_heads);
     std::vector<float> alpha(n_v_heads);
-    // Per v-head state S[key_dim][value_dim], initialized to zero.
-    std::vector<float> state(static_cast<std::size_t>(n_v_heads) * head_k_dim * head_v_dim,
-                             0.0f);
     std::vector<float> delta(head_v_dim);
     std::vector<float> o(head_v_dim);
     std::vector<float> gated(d_inner);
@@ -52,15 +56,14 @@ void gdn_block(const Config& config, const GdnWeights& weights, const float* x, 
 
     for (int t = 0; t < seq; ++t) {
         const std::size_t x_offset = static_cast<std::size_t>(t) * hidden;
-        const int row = t % conv_kernel;
+        const int row = (past + t) % conv_kernel;
 
         rms_norm(x + x_offset, weights.attn_norm, hidden, config.rms_epsilon, normed.data());
         linear(weights.wqkv, normed.data(), conv_channels, hidden,
-               window.data() + static_cast<std::size_t>(row) * conv_channels);
+               window + static_cast<std::size_t>(row) * conv_channels);
         linear(weights.z, normed.data(), d_inner, hidden, gated.data());
 
-        conv1d(window.data(), weights.conv1d, conv_channels, conv_kernel, row,
-               convolved.data());
+        conv1d(window, weights.conv1d, conv_channels, conv_kernel, row, convolved.data());
         for (int c = 0; c < conv_channels; ++c) convolved[c] = silu(convolved[c]);
 
         // Split Q | K | V and L2-normalize Q and K per key head.
@@ -84,7 +87,7 @@ void gdn_block(const Config& config, const GdnWeights& weights, const float* x, 
                                   static_cast<std::size_t>(kh) * head_k_dim;
             const float* v_head = convolved.data() + v_offset +
                                   static_cast<std::size_t>(h) * head_v_dim;
-            float* s = state.data() + static_cast<std::size_t>(h) * head_k_dim * head_v_dim;
+            float* s = recurrent + static_cast<std::size_t>(h) * head_k_dim * head_v_dim;
 
             gdn_step(s, q_head, k_head, v_head, alpha[h], beta[h], head_k_dim, head_v_dim,
                      delta.data(), o.data());

@@ -17,29 +17,35 @@ using instinct::kernel::rope_tables;
 using instinct::kernel::sigmoid;
 
 void full_attention_block(const Config& config, const FullAttentionWeights& weights,
-                          const float* x, const int* positions, int seq, float* out) {
+                          const float* x, int seq, int past, FullAttentionState& state,
+                          float* out) {
     const int hidden = static_cast<int>(config.embedding_length);
     const int n_heads = static_cast<int>(config.head_count);
     const int n_kv_heads = static_cast<int>(config.head_count_kv);
     const int head_dim = static_cast<int>(config.key_length);
     const int rot = static_cast<int>(config.rope_dimension_count);
 
-    if (seq <= 0 || hidden <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
-        n_heads % n_kv_heads != 0 || rot < 0 || rot > head_dim || rot % 2 != 0) {
+    if (seq <= 0 || past < 0 || hidden <= 0 || n_heads <= 0 || n_kv_heads <= 0 ||
+        head_dim <= 0 || n_heads % n_kv_heads != 0 || rot < 0 || rot > head_dim ||
+        rot % 2 != 0) {
         throw std::invalid_argument("invalid attention configuration");
     }
 
     const int q_dim = n_heads * head_dim;
     const int kv_dim = n_kv_heads * head_dim;
+    const int total = past + seq;
     const int half_rot = rot / 2;
+
+    state.k.resize(static_cast<std::size_t>(total) * kv_dim);
+    state.v.resize(static_cast<std::size_t>(total) * kv_dim);
+    state.scratch.resize(static_cast<std::size_t>(total));
+    float* k_cache = state.k.data();
+    float* v_cache = state.v.data();
 
     std::vector<float> normed(hidden);
     std::vector<float> q(static_cast<std::size_t>(seq) * q_dim);
     std::vector<float> gate(static_cast<std::size_t>(seq) * q_dim);
-    std::vector<float> k(static_cast<std::size_t>(seq) * kv_dim);
-    std::vector<float> v(static_cast<std::size_t>(seq) * kv_dim);
     std::vector<float> attn(static_cast<std::size_t>(seq) * q_dim);
-    std::vector<float> attention_scratch(static_cast<std::size_t>(seq));
     std::vector<float> projected(hidden);
     std::vector<float> qg(2 * q_dim);
     std::vector<float> inv_freq(half_rot);
@@ -48,18 +54,19 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
 
     rope_inv_freq(rot, config.rope_freq_base, inv_freq.data());
 
-    // Projections, per-head Q/K norm, then RoPE.
+    // Projections, per-head Q/K norm, then RoPE. K/V go into the cache rows
+    // [past, past + seq).
     for (int t = 0; t < seq; ++t) {
         const std::size_t x_offset = static_cast<std::size_t>(t) * hidden;
         const std::size_t q_offset = static_cast<std::size_t>(t) * q_dim;
-        const std::size_t kv_offset = static_cast<std::size_t>(t) * kv_dim;
+        const std::size_t kv_offset = static_cast<std::size_t>(past + t) * kv_dim;
 
-        rope_tables(inv_freq.data(), rot, positions[t], cos_table.data(), sin_table.data());
+        rope_tables(inv_freq.data(), rot, past + t, cos_table.data(), sin_table.data());
 
         rms_norm(x + x_offset, weights.attn_norm, hidden, config.rms_epsilon, normed.data());
         linear(weights.wq, normed.data(), 2 * q_dim, hidden, qg.data());
-        linear(weights.wk, normed.data(), kv_dim, hidden, k.data() + kv_offset);
-        linear(weights.wv, normed.data(), kv_dim, hidden, v.data() + kv_offset);
+        linear(weights.wk, normed.data(), kv_dim, hidden, k_cache + kv_offset);
+        linear(weights.wv, normed.data(), kv_dim, hidden, v_cache + kv_offset);
 
         // Each head stores [q(head_dim), gate(head_dim)] in the joint projection.
         for (int h = 0; h < n_heads; ++h) {
@@ -71,15 +78,15 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
             for (int d = 0; d < head_dim; ++d) gate_out[d] = q_head[head_dim + d];
         }
         for (int kh = 0; kh < n_kv_heads; ++kh) {
-            float* k_out = k.data() + kv_offset + static_cast<std::size_t>(kh) * head_dim;
+            float* k_out = k_cache + kv_offset + static_cast<std::size_t>(kh) * head_dim;
             rms_norm(k_out, weights.k_norm, head_dim, config.rms_epsilon, k_out);
             apply_rope(k_out, rot, cos_table.data(), sin_table.data());
         }
     }
 
-    // Causal scaled dot-product attention over the sequence seen so far.
-    attention(q.data(), k.data(), v.data(), seq, seq, n_heads, n_kv_heads, head_dim,
-              attention_scratch.data(), attn.data());
+    // Causal attention over the cached past plus the current chunk.
+    attention(q.data(), k_cache, v_cache, seq, total, n_heads, n_kv_heads, head_dim,
+              state.scratch.data(), attn.data());
 
     // Gate the attention output per head, project, then add the residual.
     for (int t = 0; t < seq; ++t) {

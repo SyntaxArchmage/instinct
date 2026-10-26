@@ -8,6 +8,7 @@
 #include <vector>
 
 using instinct::models::qwen38::Config;
+using instinct::models::qwen38::FullAttentionState;
 using instinct::models::qwen38::FullAttentionWeights;
 using instinct::models::qwen38::full_attention_block;
 
@@ -93,7 +94,7 @@ Model tiny_model() {
 }
 
 // Non-degenerate fixture: 4 query heads sharing 2 KV heads (group = 2), head_dim 8
-// with only the first 4 dims rotated, and a 3-token sequence at positions {0, 3, 7}.
+// with only the first 4 dims rotated, and a 3-token sequence at positions {0, 1, 2}.
 Model wide_model() {
     return Model{
         patterned_vector(kWideHidden, 7, 3, 19, 4.0f),
@@ -119,11 +120,11 @@ const std::vector<float>& wide_input() {
 }
 
 std::vector<float> run_block(const Config& config, const Model& model,
-                             const std::vector<float>& x,
-                             const std::vector<int>& positions) {
-    const int seq = static_cast<int>(positions.size());
+                             const std::vector<float>& x, int past) {
+    const int seq = static_cast<int>(x.size()) / config.embedding_length;
     std::vector<float> out(static_cast<std::size_t>(seq) * config.embedding_length);
-    full_attention_block(config, model.view(), x.data(), positions.data(), seq, out.data());
+    FullAttentionState state;
+    full_attention_block(config, model.view(), x.data(), seq, past, state, out.data());
     return out;
 }
 
@@ -141,9 +142,9 @@ void expect_close(const float* out, const double* expected, int count, double to
 void test_output_shape(const Model& model) {
     const float sentinel = 12345.0f;
     std::vector<float> out(static_cast<std::size_t>(kSeq) * kHidden + 2, sentinel);
-    const int positions[kSeq] = {0, 1};
+    FullAttentionState state;
     full_attention_block(make_config(kHidden, kHeads, kKvHeads, kHeadDim, kRopeDim),
-                         model.view(), input().data(), positions, kSeq, out.data());
+                         model.view(), input().data(), kSeq, 0, state, out.data());
 
     CHECK(out[out.size() - 2] == sentinel);
     CHECK(out[out.size() - 1] == sentinel);
@@ -151,9 +152,9 @@ void test_output_shape(const Model& model) {
 
     // One token run equals the first row of the two-token run (causal).
     std::vector<float> single(static_cast<std::size_t>(kHidden) + 1, sentinel);
-    const int first_position = 0;
+    FullAttentionState single_state;
     full_attention_block(make_config(kHidden, kHeads, kKvHeads, kHeadDim, kRopeDim),
-                         model.view(), input().data(), &first_position, 1, single.data());
+                         model.view(), input().data(), 1, 0, single_state, single.data());
     CHECK(single[kHidden] == sentinel);
     for (int i = 0; i < kHidden; ++i) CHECK(single[i] == out[i]);
 }
@@ -164,22 +165,11 @@ void test_zero_weights_residual() {
     std::vector<float> zeros(2 * kHeads * kHeadDim * kHidden, 0.0f);
     const FullAttentionWeights weights{zeros.data(), zeros.data(), zeros.data(), zeros.data(),
                                        zeros.data(), zeros.data(), zeros.data()};
-    const int positions[kSeq] = {0, 1};
+    FullAttentionState state;
     std::vector<float> out(input().size());
     full_attention_block(make_config(kHidden, kHeads, kKvHeads, kHeadDim, kRopeDim), weights,
-                         input().data(), positions, kSeq, out.data());
+                         input().data(), kSeq, 0, state, out.data());
     CHECK(out == input());
-}
-
-void test_causal_mask(const Model& model) {
-    const Config config = make_config(kHidden, kHeads, kKvHeads, kHeadDim, kRopeDim);
-    const std::vector<float> base = run_block(config, model, input(), {0, 1});
-    const std::vector<float> shifted = run_block(config, model, input(), {0, 7});
-
-    for (int i = 0; i < kHidden; ++i) CHECK(base[i] == shifted[i]);
-    bool changed = false;
-    for (int i = kHidden; i < kSeq * kHidden; ++i) changed = changed || (base[i] != shifted[i]);
-    CHECK(changed);
 }
 
 void test_full_numeric_vector(const Model& model) {
@@ -190,7 +180,7 @@ void test_full_numeric_vector(const Model& model) {
     };
     const std::vector<float> out =
         run_block(make_config(kHidden, kHeads, kKvHeads, kHeadDim, kRopeDim), model, input(),
-                  {0, 1});
+                  0);
     expect_close(out.data(), expected, kSeq * kHidden, 1e-5);
 }
 
@@ -199,20 +189,33 @@ void test_wide_numeric_vector(const Model& model) {
     // head_dim, kv_head = h % n_kv_heads, or K-norm over the whole kv_dim each move an
     // output by at least ~0.1 here, far above the tolerance.
     const double expected[kWideSeq * kWideHidden] = {
-        1.4318559643940412,    -9.2080266479198425,   -6.6539096896916412,
-        -13.376849618457129,   -10.661274082293142,   10.565076906945855,
-        19.237669082812712,    6.6042257060135352,    1.9220305048622217,
-        0.73176532122284321,   -3.1577287958525986,   -13.710115681075902,
-        -12.257926351327527,   8.6460719921162905,    5.3972494990915472,
-        6.604070912133218,     4.8109916589315036,    -4.1657531704124366,
-        -0.78654042454860407,  -2.8417146585088062,   -3.0105795436745053,
-        2.2365846426341536,    -4.9312420433983792,   5.2593349291866556,
+        1.4318559643940421,    -9.2080266479198407,   -6.6539096896916412,
+        -13.376849618457131,   -10.661274082293142,   10.565076906945855,
+        19.237669082812715,    6.6042257060135352,    2.0405326154071992,
+        0.783615429856233,     -3.1819860116053045,   -13.859371682415439,
+        -12.384393051639353,   8.6911955750833343,    5.5075577716040218,
+        6.7318150801507457,    5.7001790658449663,    -3.7830318842094934,
+        -1.4617750372898954,   -3.4857068430475238,   -3.5910534227740563,
+        2.0249816196224013,    -4.6771518917328621,   5.7635528380216918,
     };
     const std::vector<float> out =
         run_block(make_config(kWideHidden, kWideHeads, kWideKvHeads, kWideHeadDim, kWideRopeDim),
-                  model, wide_input(), {0, 3, 7});
+                  model, wide_input(), 0);
     expect_close(out.data(), expected, kWideSeq * kWideHidden, 1e-4);
 }
+
+void test_kv_cache_matches_full(const Model& model) {
+    const Config config = make_config(kHidden, kHeads, kKvHeads, kHeadDim, kRopeDim);
+    const std::vector<float> full = run_block(config, model, input(), 0);
+    FullAttentionState state;
+    std::vector<float> stepped(input().size());
+    for (int t = 0; t < kSeq; ++t) {
+        full_attention_block(config, model.view(), input().data() + t * kHidden, 1, t,
+                             state, stepped.data() + t * kHidden);
+    }
+    CHECK(stepped == full);
+}
+
 }  // namespace
 
 int main() {
@@ -221,9 +224,9 @@ int main() {
         const Model wide = wide_model();
         test_output_shape(model);
         test_zero_weights_residual();
-        test_causal_mask(model);
         test_full_numeric_vector(model);
         test_wide_numeric_vector(wide);
+        test_kv_cache_matches_full(model);
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;
