@@ -4,11 +4,20 @@
 #include <cstdint>
 
 namespace instinct::kernel {
+inline constexpr std::int32_t kTypeF32 = 0;
+// Largest element count among the supported quantized block layouts.
+inline constexpr std::size_t kMaxDequantBlock = 256;
+
 // Supported GGML tensor types: F32, Q8_0, Q4_0, Q4_1, Q5_K, Q6_K.
 // Elements per quantization block; 1 for F32. Returns 0 when unsupported.
 std::size_t dequant_block_size(std::int32_t type);
 // Bytes per quantization block; sizeof(float) for F32. Returns 0 when unsupported.
 std::size_t dequant_block_bytes(std::int32_t type);
+
+// Per-block dequantizer: expands one block of dequant_block_size(type) values
+// from `src` into `dst`. Returns nullptr for kTypeF32 and unsupported types.
+using DequantBlockFn = void (*)(const std::uint8_t* src, float* dst);
+DequantBlockFn dequant_block_fn(std::int32_t type);
 
 // Dequantize `elements` values from a packed block stream into f32.
 // `elements` must be a multiple of dequant_block_size(type); `src` must hold

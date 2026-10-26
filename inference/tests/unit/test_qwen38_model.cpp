@@ -3,6 +3,7 @@
 #include "gguf_fixture.h"
 #include "qwen38_fixture.h"
 
+#include "kernel/dequant.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
 
@@ -13,6 +14,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using instinct::loader::GgufError;
@@ -142,6 +144,41 @@ void check_load_errors(const Config& config) {
     }
 }
 
+// Replace the quantized output head with its exact f32 dequantization; the
+// logits must stay bitwise identical, which pins the head wiring and the
+// quantized per-block accumulation order.
+void check_f32_head(const Model& quantized, const Config& config) {
+    std::vector<TensorSpec> specs = make_specs(config);
+    for (TensorSpec& spec : specs) {
+        if (spec.name != "output.weight") continue;
+        std::uint64_t elements = 1;
+        for (const std::uint64_t dim : spec.dims) elements *= dim;
+        std::vector<float> values(static_cast<std::size_t>(elements));
+        CHECK(instinct::kernel::dequantize(spec.type, spec.data.data(), values.size(),
+                                           values.data()));
+        instinct::test::Bytes data;
+        data.reserve(values.size() * sizeof(float));
+        for (const float value : values) instinct::test::f32(data, value);
+        spec.type = instinct::kernel::kTypeF32;
+        spec.data = std::move(data);
+    }
+
+    TempFile temp(make_file(specs, qwen38_metadata(config)));
+    const auto gguf = instinct::loader::parse_gguf(temp.path);
+    CHECK(gguf.has_value());
+    MappedFile file(temp.path);
+    std::string error;
+    auto f32_model = Model::load(*gguf, file, &error);
+    CHECK(f32_model.has_value());
+
+    const std::int32_t tokens[2] = {1, 2};
+    std::vector<float> quantized_logits(config.vocab_size);
+    std::vector<float> f32_logits(config.vocab_size);
+    CHECK(quantized.forward(tokens, 2, quantized_logits.data(), &error));
+    CHECK(f32_model->forward(tokens, 2, f32_logits.data(), &error));
+    CHECK(f32_logits == quantized_logits);
+}
+
 void check_real_model() {
     const char* path = std::getenv("INSTINCT_TEST_MODEL");
     if (path == nullptr) {
@@ -188,6 +225,7 @@ int main() {
         check_forward(*model, config);
         check_decode(*model, config);
         check_load_errors(config);
+        check_f32_head(*model, config);
         check_real_model();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

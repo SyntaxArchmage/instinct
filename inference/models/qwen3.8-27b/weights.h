@@ -89,17 +89,20 @@ struct BlockWeights {
     GdnWeights gdn_view() const;
 };
 
-// Model-level tensors outside any block. The embedding table stays quantized in
-// the mapping and is read row by row; the output head is materialized to f32.
+// Model-level tensors outside any block. The embedding table and the output
+// head stay quantized in the mapping; the embedding is read row by row and the
+// head is consumed by the quantized linear operator.
 struct ModelTensors {
     const loader::GgufTensor* token_embd = nullptr;
     const loader::GgufTensor* output_norm = nullptr;
     const loader::GgufTensor* output = nullptr;
 };
 
-struct OutputWeights {
-    std::vector<float> norm;  // [hidden]
-    std::vector<float> head;  // [vocab, hidden]
+// A tensor still backed by the mapping. Row lookup needs only its data pointer
+// and GGML type; no f32 copy is owned.
+struct TensorView {
+    const std::uint8_t* data = nullptr;
+    std::int32_t type = -1;
 };
 
 // Resolve token_embd.weight, output_norm.weight and output.weight. Tied
@@ -107,12 +110,11 @@ struct OutputWeights {
 std::optional<ModelTensors> resolve_model(const loader::GgufModel& model,
                                           const Config& config, std::string* error = nullptr);
 
-// Dequantize the output norm and the [vocab, hidden] lm_head. The head is
-// ~5.1 GB of f32 for Qwen3.8-27B; this is the one model-level allocation.
-std::optional<OutputWeights> materialize_output(const loader::GgufModel& model,
-                                                const loader::MappedFile& file,
-                                                const ModelTensors& tensors,
-                                                std::string* error = nullptr);
+// Dequantize the output norm. The [vocab, hidden] lm_head stays quantized in
+// the mapping and is consumed through TensorView + the typed linear operator.
+std::optional<std::vector<float>> materialize_output_norm(
+    const loader::GgufModel& model, const loader::MappedFile& file,
+    const ModelTensors& tensors, std::string* error = nullptr);
 
 // Full-attention layer pattern: (layer + 1) % full_attention_interval == 0.
 bool is_full_attention_layer(const Config& config, std::uint32_t layer);

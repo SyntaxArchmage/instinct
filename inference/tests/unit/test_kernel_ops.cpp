@@ -1,3 +1,4 @@
+#include "kernel/dequant.h"
 #include "kernel/ops.h"
 
 #include <cmath>
@@ -24,6 +25,17 @@ void expect_near(float actual, double expected, const char* name, double toleran
     }
 }
 
+// Deterministic non-trivial input. The exact self-consistency checks below do
+// not depend on the benchmark reference.
+std::vector<float> pattern(std::size_t size, int mul, int add, int mod, float scale) {
+    std::vector<float> out(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        const int raw = (static_cast<int>(i) * mul + add) % mod;
+        out[i] = (static_cast<float>(raw) / static_cast<float>(mod) - 0.5f) * scale;
+    }
+    return out;
+}
+
 #ifdef INSTINCT_HAVE_BENCHMARK
 void expect_close(const std::vector<float>& actual, const std::vector<float>& expected,
                   const char* name, double atol, double rtol) {
@@ -37,7 +49,108 @@ void expect_close(const std::vector<float>& actual, const std::vector<float>& ex
                                  std::to_string(diff.first_bad));
     }
 }
+#endif
 
+struct QuantFixture {
+    std::int32_t type;
+    std::uint8_t scale_hi;
+    int row_mul;
+    int block_mul;
+    int byte_mul;
+};
+
+std::vector<std::uint8_t> quant_matrix(const QuantFixture& fixture, int out_dim,
+                                       int in_dim) {
+    const std::int32_t type = fixture.type;
+    const std::size_t block = dequant_block_size(type);
+    const std::size_t bytes = dequant_block_bytes(type);
+    CHECK(block != 0 && bytes >= 2);
+    CHECK(in_dim > 0 && static_cast<std::size_t>(in_dim) % block == 0);
+    const std::size_t row_bytes = static_cast<std::size_t>(in_dim) / block * bytes;
+    std::vector<std::uint8_t> data(static_cast<std::size_t>(out_dim) * row_bytes);
+    for (int row = 0; row < out_dim; ++row) {
+        std::uint8_t* output = data.data() + static_cast<std::size_t>(row) * row_bytes;
+        for (int b = 0; b < in_dim / static_cast<int>(block); ++b) {
+            std::uint8_t* block_data = output + static_cast<std::size_t>(b) * bytes;
+            block_data[0] = 0x00;
+            block_data[1] = fixture.scale_hi;
+            for (std::size_t i = 2; i < bytes; ++i) {
+                block_data[i] = static_cast<std::uint8_t>(
+                    (row * fixture.row_mul + b * fixture.block_mul +
+                     static_cast<int>(i) * fixture.byte_mul) & 0xFF);
+            }
+            if (type == 3 || type == 13) {
+                block_data[2] = 0x00;
+                block_data[3] = 0x34;  // f16 min / dmin 0.25
+            } else if (type == 14) {
+                block_data[bytes - 2] = 0x00;
+                block_data[bytes - 1] = fixture.scale_hi;  // Q6_K d is at the end
+            }
+        }
+    }
+    return data;
+}
+
+// Runs in every build: the fused per-block path must be bitwise identical to
+// dequantizing the matrix and using the f32 linear, and bad layouts must be
+// rejected. The independent ggml oracle is only available with the benchmark.
+void check_quantized_linear() {
+    constexpr int out_dim = 32;
+    constexpr int in_dim = 256;
+    const auto x = pattern(in_dim, 7, 3, 17, 8.0f);
+    const QuantFixture fixtures[] = {
+        {2, 0x38, 37, 11, 5},   // Q4_0
+        {3, 0x38, 31, 7, 3},    // Q4_1
+        {8, 0x34, 29, 13, 7},   // Q8_0
+        {13, 0x38, 23, 17, 11},  // Q5_K
+        {14, 0x38, 19, 5, 13},   // Q6_K
+    };
+
+    for (const QuantFixture& fixture : fixtures) {
+        const std::vector<std::uint8_t> matrix = quant_matrix(fixture, out_dim, in_dim);
+        std::vector<float> actual(out_dim);
+        CHECK(linear(matrix.data(), fixture.type, x.data(), out_dim, in_dim, actual.data()));
+
+        std::vector<float> f32_weights(static_cast<std::size_t>(out_dim) * in_dim);
+        CHECK(dequantize(fixture.type, matrix.data(), f32_weights.size(),
+                         f32_weights.data()));
+        std::vector<float> expected(out_dim);
+        linear(f32_weights.data(), x.data(), out_dim, in_dim, expected.data());
+        CHECK(actual == expected);
+
+#ifdef INSTINCT_HAVE_BENCHMARK
+        // Independent oracle: ggml bitwise dequant + f32 mul_mat. ggml's
+        // quantized mul_mat quantizes activations, so it is not an oracle for
+        // exact-f32-activation semantics.
+        std::vector<float> ggml_f32_weights(f32_weights.size());
+        CHECK(benchmark::dequantize(fixture.type, matrix.data(), ggml_f32_weights.size(),
+                                    ggml_f32_weights.data()));
+        std::vector<float> ggml_f32(out_dim);
+        CHECK(benchmark::linear(ggml_f32_weights.data(), kTypeF32, x.data(), out_dim, in_dim,
+                                ggml_f32.data()));
+        // ggml's vectorized f32 mul_mat uses FMA and a different reduction
+        // order, so only tolerance parity is expected.
+        expect_close(actual, ggml_f32, "quantized linear ggml-f32", 5e-4, 1e-4);
+#endif
+    }
+
+    const auto f32_weights =
+        pattern(static_cast<std::size_t>(out_dim) * in_dim, 5, 1, 13, 8.0f);
+    std::vector<float> actual(out_dim);
+    std::vector<float> expected(out_dim);
+    CHECK(linear(f32_weights.data(), kTypeF32, x.data(), out_dim, in_dim, actual.data()));
+    linear(f32_weights.data(), x.data(), out_dim, in_dim, expected.data());
+    CHECK(actual == expected);
+
+    const auto q4 = quant_matrix(fixtures[0], out_dim, in_dim);
+    std::vector<float> rejected(out_dim);
+    CHECK(!linear(q4.data(), 1, x.data(), out_dim, in_dim, rejected.data()));  // F16
+    CHECK(!linear(q4.data(), 2, x.data(), out_dim, in_dim - 1, rejected.data()));
+    CHECK(!linear(nullptr, 2, x.data(), out_dim, in_dim, rejected.data()));
+    CHECK(!linear(q4.data(), 2, x.data(), out_dim, in_dim, nullptr));
+}
+
+#ifdef INSTINCT_HAVE_BENCHMARK
 using benchmark::testing::make_pattern;
 
 // Operator-level parity against the ggml reference. Tolerances are explicit per
@@ -313,6 +426,7 @@ int main() {
         expect_near(v[1], 2.0 * std::cos(0.02) - 4.0 * std::sin(0.02), "rope[1]");
         expect_near(v[3], 2.0 * std::sin(0.02) + 4.0 * std::cos(0.02), "rope[3]");
 
+        check_quantized_linear();
 #ifdef INSTINCT_HAVE_BENCHMARK
         check_against_reference();
 #endif

@@ -7,6 +7,47 @@
 #include <cstdint>
 
 namespace instinct::kernel {
+namespace {
+// Row byte size of a quantized matrix whose contiguous axis is `columns`.
+bool quant_row_bytes(std::int32_t type, int columns, std::size_t* row_bytes) {
+    if (columns <= 0) return false;
+    const std::size_t block = dequant_block_size(type);
+    if (block == 0 || static_cast<std::size_t>(columns) % block != 0) return false;
+    *row_bytes = static_cast<std::size_t>(columns) / block * dequant_block_bytes(type);
+    return true;
+}
+
+// Four independent partial sums keep the MACs pipelined without fast-math
+// reassociation. Blocks can be accumulated one after another: every quantized
+// block size is a multiple of the four lanes, so the reduction order matches a
+// full-row dot.
+struct DotAccumulator {
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    float s2 = 0.0f;
+    float s3 = 0.0f;
+
+    void add(const float* a, const float* b, std::size_t n) {
+        std::size_t i = 0;
+        for (; i + 3 < n; i += 4) {
+            s0 += a[i] * b[i];
+            s1 += a[i + 1] * b[i + 1];
+            s2 += a[i + 2] * b[i + 2];
+            s3 += a[i + 3] * b[i + 3];
+        }
+        for (; i < n; ++i) s0 += a[i] * b[i];
+    }
+
+    float sum() const { return (s0 + s1) + (s2 + s3); }
+};
+
+float dot(const float* a, const float* b, std::size_t n) {
+    DotAccumulator accumulator;
+    accumulator.add(a, b, n);
+    return accumulator.sum();
+}
+}  // namespace
+
 void rms_norm(const float* x, const float* weight, int size, float eps, float* out) {
     float sum_sq = 0.0f;
     for (int i = 0; i < size; ++i) sum_sq += x[i] * x[i];
@@ -14,21 +55,44 @@ void rms_norm(const float* x, const float* weight, int size, float eps, float* o
     for (int i = 0; i < size; ++i) out[i] = x[i] * scale * weight[i];
 }
 
-// Independent partial sums keep the MACs pipelined without fast-math reassociation.
 void linear(const float* w, const float* x, int out_dim, int in_dim, float* y) {
     for (int o = 0; o < out_dim; ++o) {
         const float* row = w + static_cast<std::size_t>(o) * static_cast<std::size_t>(in_dim);
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        int i = 0;
-        for (; i + 3 < in_dim; i += 4) {
-            s0 += row[i] * x[i];
-            s1 += row[i + 1] * x[i + 1];
-            s2 += row[i + 2] * x[i + 2];
-            s3 += row[i + 3] * x[i + 3];
-        }
-        for (; i < in_dim; ++i) s0 += row[i] * x[i];
-        y[o] = (s0 + s1) + (s2 + s3);
+        y[o] = dot(row, x, static_cast<std::size_t>(in_dim));
     }
+}
+
+bool linear(const void* w, std::int32_t w_type, const float* x, int out_dim, int in_dim,
+            float* y) {
+    if (w == nullptr || x == nullptr || y == nullptr || out_dim <= 0 || in_dim <= 0) {
+        return false;
+    }
+    if (w_type == kTypeF32) {
+        linear(static_cast<const float*>(w), x, out_dim, in_dim, y);
+        return true;
+    }
+
+    std::size_t row_bytes = 0;
+    const DequantBlockFn dequant_block = dequant_block_fn(w_type);
+    const std::size_t block = dequant_block_size(w_type);
+    if (dequant_block == nullptr || block > kMaxDequantBlock ||
+        !quant_row_bytes(w_type, in_dim, &row_bytes)) {
+        return false;
+    }
+    const std::size_t block_bytes = dequant_block_bytes(w_type);
+    const int blocks = in_dim / static_cast<int>(block);
+    const auto* weight = static_cast<const std::uint8_t*>(w);
+    float dequantized[kMaxDequantBlock];
+    for (int o = 0; o < out_dim; ++o) {
+        const std::uint8_t* row = weight + static_cast<std::size_t>(o) * row_bytes;
+        DotAccumulator accumulator;
+        for (int b = 0; b < blocks; ++b) {
+            dequant_block(row + static_cast<std::size_t>(b) * block_bytes, dequantized);
+            accumulator.add(x + static_cast<std::size_t>(b) * block, dequantized, block);
+        }
+        y[o] = accumulator.sum();
+    }
+    return true;
 }
 
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
@@ -54,10 +118,8 @@ void l2_normalize_heads(float* values, int heads, int dim, float eps) {
 bool embedding_lookup(const void* table, std::int32_t type, int token, int hidden,
                       float* out) {
     if (table == nullptr || out == nullptr || token < 0 || hidden <= 0) return false;
-    const std::size_t block = dequant_block_size(type);
-    const std::size_t bytes = dequant_block_bytes(type);
-    if (block == 0 || static_cast<std::size_t>(hidden) % block != 0) return false;
-    const std::size_t row_bytes = static_cast<std::size_t>(hidden) / block * bytes;
+    std::size_t row_bytes = 0;
+    if (!quant_row_bytes(type, hidden, &row_bytes)) return false;
     const auto* row = static_cast<const std::uint8_t*>(table) +
                       static_cast<std::size_t>(token) * row_bytes;
     return dequantize(type, row, static_cast<std::size_t>(hidden), out);

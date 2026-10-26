@@ -27,8 +27,8 @@ KV 策略。`models/` 只做 block 组合，不含算子实现（I11）。
 typedef struct { void* handle; } ik_stream;
 typedef enum { IK_OK = 0, IK_UNSUPPORTED = 1, IK_ERROR = 2 } ik_status;
 
-ik_status ik_linear(const void* w, const void* x, void* y,
-                    long out_dim, long in_dim, ik_stream stream);
+ik_status ik_linear(const void* w, int32_t w_type, const void* x,
+                    long out_dim, long in_dim, void* y, ik_stream stream);
 ik_status ik_rms_norm(const float* x, const float* weight, float* out,
                       long size, float eps, ik_stream stream);
 // 每个 op 一个导出符号，签名固定；版本号在符号名前缀里
@@ -83,9 +83,17 @@ inference/src/kernel/
 
 ### 5. Operator 集（v1）
 
-`dequantize`、`embedding_lookup`、`linear`、`rms_norm`、`sigmoid`、`silu`、`softplus`、
-`residual_add`、`l2_normalize_heads`、`rope`（inv_freq / tables / apply）、`attention`
-（causal GQA）、`conv1d`（causal depthwise ring）、`gdn_step`（delta rule 的单个 v-head step）。
+`dequantize`、`embedding_lookup`、`linear`（f32 或 quantized weight view）、`rms_norm`、
+`sigmoid`、`silu`、`softplus`、`residual_add`、`l2_normalize_heads`、`rope`
+（inv_freq / tables / apply）、`attention`（causal GQA）、`conv1d`（causal depthwise
+ring）、`gdn_step`（delta rule 的单个 v-head step）。
+
+ABI 只有 §2 的一个 `linear` 签名，`w_type = kTypeF32` 表示 f32 权重。C++ host API 另保留
+一个 f32 便捷 overload（等价于 `w_type = kTypeF32`），供当前消费 f32 block 权重的 block
+函数使用。quantized 形式逐 quant block（≤256 elements）dequantize 到栈上 buffer，并立即
+累加进 f32 dot；不物化 f32 行或矩阵，也不需要 caller scratch。reference 语义是**精确
+f32 activations**；把 activation 量化成 Q8 的 backend（ggml vec_dot / CUDA dp4a）只做
+tolerance parity，不承诺 bitwise。
 
 规则：**只加入被 block 或 model-level assembly 实际使用、且有 parity 测试的算子**；
 fused op 在测量证明需要后再加。
@@ -95,7 +103,8 @@ fused op 在测量证明需要后再加。
 - 指针 + `long` 维度，MVP 仅 contiguous。
 - 权重 `[out, in]` row-major；量化类型用 `int32` enum（与 GGUF 一致）。
 - `ik_stream` 是 opaque handle；CPU 后端忽略。
-- 算子内部**不分配内存**；scratch 由 runtime 传 workspace（后续），v1 CPU 用栈/调用方缓冲。
+- 算子内部**不分配内存**；`attention` / `gdn_step` 的 workspace 由调用方提供，
+  `linear` 的 per-block buffer 在栈上。后续可能由 runtime 统一传 workspace。
 - 错误：C ABI 返回 `ik_status`；C++ host API 在 `IK_OK` 之外抛异常。
 
 ### 7. 数值与测试
@@ -140,7 +149,8 @@ CI：CPU job 构建并跑 host tests；GPU job 构建 CUDA 并跑 parity。
 - 单一 `active_backend` 是全局状态：测试需要显式切换，进程内不能同时用两个 backend。
 - `nullptr` 回退是 per-call 分支，成本可忽略；代价是回退不够显式（用计数器/日志弥补）。
 - C ABI 一旦发布要稳定；代价是签名演进需要版本化。
-- 算子内部不分配内存意味着调用方要管理 scratch；v1 先用调用方 buffer，后续由 runtime 统一。
+- 算子内部不分配内存意味着 `attention` / `gdn_step` 的 scratch 由调用方管理；`linear`
+  不需要 workspace。
 
 ## Rejected alternatives
 

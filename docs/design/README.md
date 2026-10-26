@@ -19,6 +19,7 @@
 | [10-weight-binding.md](10-weight-binding.md) | GGUF tensor name → block 权重：一次物化一个 block 的 f32 权重，主层 only，MTP 后续 | decided |
 | [11-prefill-forward.md](11-prefill-forward.md) | forward：embedding → 64 blocks → final norm → lm_head；prefill + dense KV cache / GDN state 的 decode | decided |
 | [12-sampler.md](12-sampler.md) | sampler：greedy / temperature / top-k / top-p，单序列 CPU reference；inverse CDF | decided |
+| [13-lm-head-quantized.md](13-lm-head-quantized.md) | quantized lm_head：mmap view + per-block dequantize，替代 f32 常驻 | decided |
 
 ## Open questions
 
@@ -26,7 +27,8 @@
 - C ABI 版本化：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
 - `benchmark-tool` 是否需要 `baseline` 子命令，还是性能基线完全留给 shell 脚本？
 - weight binding 的 dequantized block cache 策略（见 10）？
-- 何时把 `kernel::linear` 切到 quantized weights（先 lm_head 还是 block 内矩阵）（见 10）？
+- block 内矩阵的 quantized weight view 何时接入（lm_head 已完成，见 13）？
+- lm_head 在长 generation 下是否改为 lazy f32 / blockwise quantized vec_dot（见 13）？
 - MTP 层的绑定方式（见 10）？
 - 真实权重验证是否进 self-hosted GPU CI（见 10）？
 - paged KV / block manager、eviction、batched decode（见 11）？

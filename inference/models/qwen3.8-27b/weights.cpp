@@ -57,10 +57,20 @@ const loader::GgufTensor* lookup_tensor(const loader::GgufModel& model,
         return nullptr;
     }
     if (element_count(*tensor) % block != 0) {
-        fail(error, "misaligned quant row for " + name);
+        fail(error, "misaligned quant tensor for " + name);
         return nullptr;
     }
     return tensor;
+}
+
+// Typed linear consumes the matrix one row at a time; each row must hold a
+// whole number of quant blocks.
+bool rows_aligned(const loader::GgufTensor& tensor, std::string* error) {
+    const std::size_t block = kernel::dequant_block_size(tensor.type);
+    if (block == 0 || tensor.ne[0] % block != 0) {
+        return fail(error, "misaligned quant row for " + tensor.name);
+    }
+    return true;
 }
 
 bool materialize_tensor(const loader::GgufModel& model, const loader::MappedFile& file,
@@ -120,19 +130,21 @@ std::optional<ModelTensors> resolve_model(const loader::GgufModel& model,
             nullptr) {
         return std::nullopt;
     }
+    if (!rows_aligned(*tensors.token_embd, error) ||
+        !rows_aligned(*tensors.output, error)) {
+        return std::nullopt;
+    }
     return tensors;
 }
 
-std::optional<OutputWeights> materialize_output(const loader::GgufModel& model,
-                                                const loader::MappedFile& file,
-                                                const ModelTensors& tensors,
-                                                std::string* error) {
-    OutputWeights weights;
-    if (!materialize_tensor(model, file, tensors.output_norm, &weights.norm, error) ||
-        !materialize_tensor(model, file, tensors.output, &weights.head, error)) {
+std::optional<std::vector<float>> materialize_output_norm(
+    const loader::GgufModel& model, const loader::MappedFile& file,
+    const ModelTensors& tensors, std::string* error) {
+    std::vector<float> norm;
+    if (!materialize_tensor(model, file, tensors.output_norm, &norm, error)) {
         return std::nullopt;
     }
-    return weights;
+    return norm;
 }
 
 std::optional<BlockTensors> resolve_block(const loader::GgufModel& model,

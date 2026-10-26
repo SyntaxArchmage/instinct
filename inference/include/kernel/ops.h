@@ -12,6 +12,14 @@ void rms_norm(const float* x, const float* weight, int size, float eps, float* o
 // y[o] = sum_i W[o*in + i] * x[i]; W is row-major [out, in].
 void linear(const float* w, const float* x, int out_dim, int in_dim, float* y);
 
+// Quantized weight matrix [out_dim, in_dim] in GGML block layout. Dequantizes
+// one block at a time into a stack buffer and accumulates directly into the f32
+// dot; no f32 row or matrix is materialized. Semantics are exact f32
+// activations. `w_type` may be kTypeF32, which is identical to the f32 overload.
+// Returns false for unsupported types, misaligned rows, or bad arguments.
+bool linear(const void* w, std::int32_t w_type, const float* x, int out_dim, int in_dim,
+            float* y);
+
 float sigmoid(float x);
 float silu(float x);
 float softplus(float x);

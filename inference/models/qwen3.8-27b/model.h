@@ -78,10 +78,9 @@ private:
     const loader::GgufModel* model_ = nullptr;
     const loader::MappedFile* file_ = nullptr;
     Config config_;
-    ModelTensors model_tensors_;
-    const std::uint8_t* embedding_data_ = nullptr;
+    TensorView embedding_;
+    TensorView output_;
     std::vector<BlockTensors> blocks_;
     std::vector<float> output_norm_;
-    std::vector<float> output_head_;
 };
 }  // namespace instinct::models::qwen38

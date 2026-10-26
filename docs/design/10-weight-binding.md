@@ -7,7 +7,8 @@ Qwen3.8-27B 的 GGUF 有 866 个 tensor、65 个 block（64 个主层 + 1 个 MT
 Q5_K / Q6_K / Q8_0），norm 与小向量是 F32。
 
 现有 block 函数（`full_attention_block` / `swiglu_mlp_block` / `gdn_block`）消费
-`const float*`、row-major `[out, in]` 的权重；`kernel::linear` 也还是 f32-only。
+`const float*`、row-major `[out, in]` 的权重，block 内矩阵仍走 f32；`kernel::linear`
+已有 typed overload（quantized weight view），目前只有 lm_head 使用。
 如果把整个模型 dequantize 成 f32，27B 约 108 GB，H800 80GB 与 consumer 24GB 都放不下。
 
 因此需要一个 binding 层：把 GGUF 的 tensor name 解析成 block 需要的权重，校验 shape/type，
@@ -47,7 +48,8 @@ bool is_full_attention_layer(const Config& config, std::uint32_t layer);
 
 拆成 plan + materialize 的原因：`resolve_block` 不做任何分配，可以低成本遍历全部主层，
 校验真实 checkpoint 的 name/shape/type 表；`materialize_block` 才是 1.7 GB 的 f32
-correctness path。未来 quantized linear 落地时复用同一份 plan，不需要重写校验逻辑。
+correctness path。未来 block 矩阵的 quantized linear 落地时复用同一份 plan，不需要重写
+校验逻辑。
 
 ### 2. 一次只物化一个 block
 
@@ -112,6 +114,14 @@ gate 已经和 Q 拼在 `attn_q.weight` 的 per-head `[q | gate]` 布局里。
 
 不静默跳过、不做 shape broadcast。
 
+### 6. model-level tensors
+
+`token_embd.weight` 与 `output.weight` 保持 mmap 上的 quantized view，不整体 dequantize；
+`output_norm.weight` 物化为 f32。forward 只持有 `{data, type}` 的 `TensorView`，
+embedding 逐行读取，lm_head 用 typed `kernel::linear` 逐 block dequantize 并累加。
+`resolve_model` 额外校验这两张矩阵每行 `ne[0]` 能被 quant block 整除。lm_head 的
+quantized view 决定记录见 [13](13-lm-head-quantized.md)。
+
 ## Tradeoffs
 
 - CPU decode 每个 token 都会重新 dequantize 每个 block：带宽与算力都浪费，速度会很慢。
@@ -128,7 +138,7 @@ gate 已经和 Q 拼在 `attn_q.weight` 的 per-head `[q | gate]` 布局里。
 | 方案 | 否决原因 |
 |---|---|
 | full-model f32 materialization | 27B 约 108 GB，目标硬件放不下 |
-| 先做 quantized weight view + kernel 内 dequant | 需要 quantized linear/GEMM，范围远大于 binding；先用 f32 correctness path |
+| 先做 quantized weight view + kernel 内 dequant | block 矩阵范围大于 binding；lm_head 已单独接入（见 13） |
 | 缓存所有 dequantized block | 108 GB，等于 full-model f32 |
 | binding 放进 `loader/` | loader 只懂 GGUF 格式，不懂 model 的 tensor 语义 |
 | block 内部硬编码 tensor name | block 应保持 name-agnostic，只消费权重指针 |
@@ -136,7 +146,6 @@ gate 已经和 Q 拼在 `attn_q.weight` 的 per-head `[q | gate]` 布局里。
 ## OPEN
 
 - dequantized block 的 cache 策略（LRU / per-layer prefetch / 不缓存）等性能测量后再定。
-- 何时把 `kernel::linear` 切到 quantized weights（在 CPU 上先做 row-wise dequant，
-  还是直接上 vector dot；先切 lm_head 还是 block 内矩阵）。
+- block 内矩阵的 quantized weight view 何时接入；lm_head 已完成（见 13）。
 - MTP 层的绑定方式：独立 `bind_mtp`，还是给 `bind_block` 加 MTP 分支。
 - 真实权重验证是否在 self-hosted GPU job 常规执行（`INSTINCT_TEST_MODEL` 指向缓存模型）？

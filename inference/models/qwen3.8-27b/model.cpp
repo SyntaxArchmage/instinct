@@ -48,10 +48,14 @@ std::optional<Model> Model::load(const loader::GgufModel& model,
         fail(error, "embedding tensor is out of range");
         return std::nullopt;
     }
+    const auto output_head = loader::tensor_data(model, *tensors->output, file);
+    if (!output_head) {
+        fail(error, "output head is out of range");
+        return std::nullopt;
+    }
 
-    // Metadata-only validation of every block before the 5 GB lm_head is
-    // materialized, so a renamed or mis-shaped tensor fails fast. The plans are
-    // kept for forward().
+    // Metadata-only validation of every block, so a renamed or mis-shaped
+    // tensor fails at load time. The plans are kept for forward().
     std::vector<BlockTensors> blocks;
     blocks.reserve(main_layers);
     for (std::uint32_t layer = 0; layer < main_layers; ++layer) {
@@ -60,18 +64,17 @@ std::optional<Model> Model::load(const loader::GgufModel& model,
         blocks.push_back(*plan);
     }
 
-    auto output = materialize_output(model, file, *tensors, error);
-    if (!output) return std::nullopt;
+    auto output_norm = materialize_output_norm(model, file, *tensors, error);
+    if (!output_norm) return std::nullopt;
 
     Model result;
     result.model_ = &model;
     result.file_ = &file;
     result.config_ = std::move(*config);
-    result.model_tensors_ = *tensors;
-    result.embedding_data_ = embedding->data;
+    result.embedding_ = {embedding->data, tensors->token_embd->type};
+    result.output_ = {output_head->data, tensors->output->type};
     result.blocks_ = std::move(blocks);
-    result.output_norm_ = std::move(output->norm);
-    result.output_head_ = std::move(output->head);
+    result.output_norm_ = std::move(*output_norm);
     return result;
 }
 
@@ -97,8 +100,8 @@ bool Model::run(const std::int32_t* tokens, int seq, ModelState* state, bool ret
     if (tokens == nullptr || seq <= 0 || state == nullptr) {
         return fail(error, "invalid tokens, sequence length, or state");
     }
-    if (model_ == nullptr || file_ == nullptr || embedding_data_ == nullptr ||
-        blocks_.empty() || output_norm_.empty() || output_head_.empty()) {
+    if (model_ == nullptr || file_ == nullptr || embedding_.data == nullptr ||
+        output_.data == nullptr || blocks_.empty() || output_norm_.empty()) {
         return fail(error, "model is not loaded");
     }
     if (state->layers.size() != blocks_.size()) {
@@ -119,8 +122,7 @@ bool Model::run(const std::int32_t* tokens, int seq, ModelState* state, bool ret
         if (tokens[t] < 0 || tokens[t] >= vocab) {
             return fail(error, "token out of range: " + std::to_string(tokens[t]));
         }
-        if (!kernel::embedding_lookup(embedding_data_, model_tensors_.token_embd->type,
-                                      tokens[t], hidden,
+        if (!kernel::embedding_lookup(embedding_.data, embedding_.type, tokens[t], hidden,
                                       current.data() + static_cast<std::size_t>(t) * hidden)) {
             return fail(error, "embedding lookup failed");
         }
@@ -149,7 +151,9 @@ bool Model::run(const std::int32_t* tokens, int seq, ModelState* state, bool ret
     const float* last = current.data() + static_cast<std::size_t>(seq - 1) * hidden;
     std::vector<float> normed(static_cast<std::size_t>(hidden));
     kernel::rms_norm(last, output_norm_.data(), hidden, config_.rms_epsilon, normed.data());
-    kernel::linear(output_head_.data(), normed.data(), vocab, hidden, logits);
+    if (!kernel::linear(output_.data, output_.type, normed.data(), vocab, hidden, logits)) {
+        return fail(error, "lm_head linear failed");
+    }
     return true;
 }
 

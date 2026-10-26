@@ -84,7 +84,8 @@ bool gdn(const float* q, const float* k, const float* v, const float* gate,
 | embedding lookup | `ggml_get_rows` | **bitwise**（整行复制） |
 | rms_norm（hidden / per-head） | `ggml_rms_norm` | ULP / 相对误差 |
 | l2_normalize_heads | `ggml_rms_norm` + `ggml_scale` | 相对误差 |
-| linear / lm_head | `ggml_mul_mat` | 相对误差 |
+| linear（f32 weights） | `ggml_mul_mat` | 相对误差 |
+| linear（quantized weights） / lm_head | `ggml_dequantize_row_*` + F32 `ggml_mul_mat` | 相对误差 |
 | sigmoid / silu / softplus | `ggml_sigmoid` / `ggml_silu` / `ggml_softplus` | ULP |
 | residual add | `ggml_add` | **bitwise** |
 | rope（partial NeoX / MRoPE） | `ggml_rope_multi`（sections 全零） | 相对误差 |
@@ -98,6 +99,11 @@ attention 不用 `ggml_flash_attn_ext`：reference 要固定 scale、causal mask
 确切语义，显式组合 `mul_mat` → `scale` → `diag_mask_inf` → `soft_max` → `mul_mat` 才与
 inference 的数学定义一一对应。`ggml_rope_multi` 的 MRoPE sections 全零时退化为 partial
 NeoX，覆盖 Qwen3.8-27B 的 `rot=64`。
+
+quantized linear 的 reference 必须先用 `dequantize_row_*` 展开成 F32，再做 F32
+`mul_mat`。ggml 对 quantized 权重的 `mul_mat` 会同时量化 activation（vec_dot），
+不是 inference 的 exact-f32-activation 语义；它只能作为 tolerance 参考，不能作为
+bitwise oracle。
 
 采样（sampler）不算算子：它依赖 RNG 与采样链，由端到端 compare 按 top-1/分布验证。
 

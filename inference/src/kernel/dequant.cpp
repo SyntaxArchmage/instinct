@@ -8,7 +8,7 @@ constexpr std::size_t kQK = 256;
 struct Layout { std::size_t block; std::size_t bytes; };
 Layout layout(std::int32_t type) {
     switch (type) {
-        case 0: return {1, 4};      // F32
+        case kTypeF32: return {1, 4};
         case 2: return {32, 18};    // Q4_0
         case 3: return {32, 20};    // Q4_1
         case 8: return {32, 34};    // Q8_0
@@ -132,21 +132,25 @@ void dequant_q6_k(const std::uint8_t* block, float* out) {
 std::size_t dequant_block_size(std::int32_t type) { return layout(type).block; }
 std::size_t dequant_block_bytes(std::int32_t type) { return layout(type).bytes; }
 
+DequantBlockFn dequant_block_fn(std::int32_t type) {
+    switch (type) {
+        case 2: return dequant_q4_0;
+        case 3: return dequant_q4_1;
+        case 8: return dequant_q8_0;
+        case 13: return dequant_q5_k;
+        case 14: return dequant_q6_k;
+        default: return nullptr;
+    }
+}
+
 bool dequantize(std::int32_t type, const void* src, std::size_t elements, float* dst) {
     const Layout l = layout(type);
     if (l.block == 0 || elements % l.block != 0) return false;
-    if (type == 0) {
+    if (type == kTypeF32) {
         std::memcpy(dst, src, elements * sizeof(float));
         return true;
     }
-    void (*fn)(const std::uint8_t*, float*) = nullptr;
-    switch (type) {
-        case 2: fn = dequant_q4_0; break;
-        case 3: fn = dequant_q4_1; break;
-        case 8: fn = dequant_q8_0; break;
-        case 13: fn = dequant_q5_k; break;
-        case 14: fn = dequant_q6_k; break;
-    }
+    const DequantBlockFn fn = dequant_block_fn(type);
     const auto* block = static_cast<const std::uint8_t*>(src);
     for (std::size_t i = 0; i < elements; i += l.block, block += l.bytes) {
         fn(block, dst + i);
