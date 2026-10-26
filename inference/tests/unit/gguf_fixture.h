@@ -145,6 +145,26 @@ inline Bytes q4_0_data(std::size_t elements, int seed = 0) {
     return out;
 }
 
+inline Bytes q6_k_data(std::size_t elements) {
+    const std::size_t block =
+        instinct::kernel::dequant_block_size(instinct::kernel::kTypeQ6_K);
+    const std::size_t bytes =
+        instinct::kernel::dequant_block_bytes(instinct::kernel::kTypeQ6_K);
+    if (block == 0 || elements % block != 0) {
+        throw std::runtime_error("invalid Q6_K fixture");
+    }
+    Bytes out;
+    for (std::size_t offset = 0; offset < elements / block; ++offset) {
+        for (std::size_t i = 0; i < bytes; ++i) {
+            out.push_back(static_cast<std::uint8_t>(
+                (static_cast<int>(offset) * 37 + static_cast<int>(i) * 11) & 0xFF));
+        }
+        out[out.size() - 2] = 0x00;  // f16 d 0.5 at the end of the block
+        out[out.size() - 1] = 0x38;
+    }
+    return out;
+}
+
 inline void add(std::vector<TensorSpec>& specs, std::string name,
                 std::initializer_list<std::uint64_t> dims, std::int32_t type, Bytes data) {
     const std::uint64_t elements = elements_of(dims);

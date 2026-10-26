@@ -5,49 +5,17 @@
 #include "kernel/ops.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace {
-void check_chunked_seq() {
-    constexpr int out_dim = 1;
-    constexpr int in_dim = 32;
-    constexpr int seq = 65536;
-    const auto weight = instinct::test::q4_0_data(in_dim);
-    const std::vector<float> x =
-        instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
-    std::vector<float> expected(seq);
-    CHECK(instinct::kernel::linear(weight.data(), instinct::test::kQ4_0, x.data(), seq,
-                                   out_dim, in_dim, expected.data()));
-
-    instinct::test::DeviceBuffer device_weight;
-    instinct::test::DeviceBuffer device_x;
-    instinct::test::DeviceBuffer device_y;
-    const std::size_t x_bytes = x.size() * sizeof(float);
-    CHECK(device_weight.allocate(weight.size()));
-    CHECK(device_x.allocate(x_bytes));
-    CHECK(device_y.allocate(expected.size() * sizeof(float)));
-    CHECK(device_weight.upload(weight.data(), weight.size()));
-    CHECK(device_x.upload(x.data(), x_bytes));
-    CHECK(instinct::kernel::cuda::linear(
-        device_weight.data(), instinct::test::kQ4_0,
-        static_cast<const float*>(device_x.data()), seq, out_dim, in_dim,
-        static_cast<float*>(device_y.data())));
-    std::vector<float> actual(expected.size());
-    CHECK(device_y.download(actual.data(), actual.size() * sizeof(float)));
-    instinct::test::expect_close(actual, expected, "cuda linear chunked seq");
-}
-
-void check_linear() {
-    constexpr int out_dim = 64;
-    constexpr int in_dim = 256;
-    constexpr int seq = 3;
-    const auto weight = instinct::test::q4_0_data(
-        static_cast<std::size_t>(out_dim) * in_dim);
+void check_parity(const instinct::test::Bytes& weight, std::int32_t type, int out_dim,
+                  int in_dim, int seq, const char* name) {
     const std::vector<float> x =
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
     std::vector<float> expected(static_cast<std::size_t>(seq) * out_dim);
-    CHECK(instinct::kernel::linear(weight.data(), instinct::test::kQ4_0, x.data(), seq,
-                                   out_dim, in_dim, expected.data()));
+    CHECK(instinct::kernel::linear(weight.data(), type, x.data(), seq, out_dim, in_dim,
+                                   expected.data()));
 
     instinct::test::DeviceBuffer device_weight;
     instinct::test::DeviceBuffer device_x;
@@ -60,26 +28,41 @@ void check_linear() {
     CHECK(device_weight.upload(weight.data(), weight.size()));
     CHECK(device_x.upload(x.data(), x_bytes));
     CHECK(instinct::kernel::cuda::linear(
-        device_weight.data(), instinct::test::kQ4_0,
-        static_cast<const float*>(device_x.data()), seq, out_dim, in_dim,
-        static_cast<float*>(device_y.data())));
-
+        device_weight.data(), type, static_cast<const float*>(device_x.data()), seq,
+        out_dim, in_dim, static_cast<float*>(device_y.data())));
     std::vector<float> actual(expected.size());
     CHECK(device_y.download(actual.data(), y_bytes));
-    instinct::test::expect_close(actual, expected, "cuda linear");
+    instinct::test::expect_close(actual, expected, name);
+}
+
+void check_linear() {
+    constexpr int out_dim = 64;
+    constexpr int in_dim = 256;
+    constexpr int seq = 3;
+    const auto weight = instinct::test::q4_0_data(
+        static_cast<std::size_t>(out_dim) * in_dim);
+    check_parity(weight, instinct::test::kQ4_0, out_dim, in_dim, seq, "cuda linear");
 
     auto call = [&](const void* w, int s, int columns) {
+        instinct::test::DeviceBuffer device_x;
+        instinct::test::DeviceBuffer device_y;
+        CHECK(device_x.allocate(static_cast<std::size_t>(seq) * in_dim * sizeof(float)));
+        CHECK(device_y.allocate(static_cast<std::size_t>(seq) * out_dim * sizeof(float)));
         return instinct::kernel::cuda::linear(
             w, instinct::test::kQ4_0, static_cast<const float*>(device_x.data()), s,
             out_dim, columns, static_cast<float*>(device_y.data()));
     };
     CHECK(!call(nullptr, seq, in_dim));
-    CHECK(!call(device_weight.data(), 0, in_dim));
-    CHECK(!call(device_weight.data(), seq, in_dim - 1));
+    CHECK(!call(weight.data(), 0, in_dim));
+    CHECK(!call(weight.data(), seq, in_dim - 1));
     CHECK(!instinct::kernel::cuda::linear(
-        device_weight.data(), 1, static_cast<const float*>(device_x.data()), seq, out_dim,
-        in_dim, static_cast<float*>(device_y.data())));
-    check_chunked_seq();
+        weight.data(), 1, nullptr, seq, out_dim, in_dim, nullptr));
+
+    check_parity(instinct::test::q4_0_data(32), instinct::test::kQ4_0, 1, 32, 65536,
+                 "cuda linear chunked seq");
+    check_parity(instinct::test::q6_k_data(
+                     static_cast<std::size_t>(32) * 512),
+                 instinct::kernel::kTypeQ6_K, 32, 512, 2, "cuda linear q6_k");
 }
 }  // namespace
 

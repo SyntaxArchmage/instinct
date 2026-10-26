@@ -13,7 +13,7 @@ Layout layout(std::int32_t type) {
         case 3: return {32, 20};    // Q4_1
         case 8: return {32, 34};    // Q8_0
         case 13: return {kQK, 176}; // Q5_K
-        case 14: return {kQK, 210}; // Q6_K
+        case kTypeQ6_K: return {kQ6_KBlockSize, kQ6_KBlockBytes};
         default: return {0, 0};
     }
 }
@@ -138,7 +138,7 @@ DequantBlockFn dequant_block_fn(std::int32_t type) {
         case 3: return dequant_q4_1;
         case 8: return dequant_q8_0;
         case 13: return dequant_q5_k;
-        case 14: return dequant_q6_k;
+        case kTypeQ6_K: return dequant_q6_k;
         default: return nullptr;
     }
 }

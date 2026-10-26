@@ -156,22 +156,23 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - 构建与 CI 见 §9；`test_cuda_rms_norm` 与 CPU `kernel::rms_norm` 对比
   （atol/rtol 1e-4），并测试 invalid arguments；无 device 时跳过。
 - `linear(weight, w_type, x, seq, out_dim, in_dim, y)`：weight 是 device-resident
-  quantized `[out_dim, in_dim]`，x/y 是 device pointer；当前 `w_type` 只实现 Q4_0，
-  其他类型返回 false。grid 按 `(out_dim, seq-chunk)` 启动，一个 CUDA block 计算一个
-  output element `y[t][o]`；seq 超过 grid.y 上限时内部拆分。同步返回，
+  quantized `[out_dim, in_dim]`，x/y 是 device pointer；当前 `w_type` 实现 Q4_0 与
+  Q6_K，其他类型返回 false。grid 按 `(out_dim, seq-chunk)` 启动，一个 CUDA block 计算
+  一个 output element `y[t][o]`；seq 超过 grid.y 上限时内部拆分。同步返回，
   `test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4）。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `test_cuda_real_matrix`（manual/local；`INSTINCT_TEST_MODEL` 未设置时 CTest skip 77）
-  把真实 27B Q4_0 `token_embd.weight`（682 MB）上传一次，与 CPU typed `linear` 做
-  parity。真实 `output.weight` 是 Q6_K，该 test 不覆盖 head。
+  优先上传真实 27B `output.weight`（Q6_K，约 995 MiB），否则退回 Q4_0
+  `token_embd.weight`；与 CPU typed `linear` 做 parity。
 
 有序 next steps：
 
 1. device `MatrixView` descriptor + residency 机制：哪些 tensor 常驻、upload 时机、
    lifetime（见 OPEN；binding policy 位置见 [11](11-prefill-forward.md) OPEN）。
-2. 按 hot model 的实际类型直方图补 CUDA `linear`：Q6_K 是 lm_head，block 矩阵还有
-   Q5_K/Q4_1/Q8_0；补齐前 CUDA 路径对这些类型返回 false，只能走 CPU。
+2. 按 hot model 的实际类型直方图补 CUDA `linear`：Q4_0/Q6_K 已覆盖 lm_head 与
+   部分 block 矩阵，剩余 Q5_K/Q4_1/Q8_0/F32；补齐前 CUDA 路径对这些类型返回
+   false，只能走 CPU。
 3. 接 model binding，并保持 CPU fallback。
 
 后续优化：warp-per-quant-block 的 coalescing、seq 方向的 weight reuse。

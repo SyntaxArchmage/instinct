@@ -22,12 +22,15 @@ void check_real_matrix() {
     const auto gguf = instinct::loader::parse_gguf(std::filesystem::path(path),
                                                    &gguf_error);
     if (!gguf) throw std::runtime_error("parse_gguf: " + gguf_error.message);
-    // The 27B output head is Q6_K; use the Q4_0 embedding matrix to validate
-    // device residency on a real 682 MB matrix until Q6_K lands.
-    const auto* tensor = gguf->find_tensor("token_embd.weight");
+    // Prefer the real Q6_K lm_head; fall back to the Q4_0 embedding matrix.
+    const auto* tensor = gguf->find_tensor("output.weight");
+    if (tensor == nullptr || tensor->type != instinct::kernel::kTypeQ6_K) {
+        tensor = gguf->find_tensor("token_embd.weight");
+    }
     CHECK(tensor != nullptr);
     CHECK(tensor->n_dims == 2);
-    CHECK(tensor->type == instinct::kernel::kTypeQ4_0);
+    CHECK(tensor->type == instinct::kernel::kTypeQ4_0 ||
+          tensor->type == instinct::kernel::kTypeQ6_K);
     const int in_dim = static_cast<int>(tensor->ne[0]);
     const int out_dim = static_cast<int>(tensor->ne[1]);
     instinct::loader::MappedFile file{std::filesystem::path(path)};
