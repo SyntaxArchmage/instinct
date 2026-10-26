@@ -23,8 +23,8 @@
 
 ## Tradeoffs
 
-- 节省 5.1 GB 常驻 RSS 与 load 时的一次性 dequantize；端到端 52.8 s → 52.2 s 主要来自
-  这部分，不是 head 本身更快。
+- 节省 5.1 GB 常驻 RSS 与 load 时的一次性 dequantize；4-token logits dump 从 f32 head
+  的历史 ~55.4 s 降到 ~52 s，主要来自这部分，不是 head 本身更快。
 - head matmul 本身变慢：Q4_0 `[248320, 5120]` warm 测量 0.95 s/forward，而常驻 f32 为
   0.43 s/forward；长 generation 下这是每 token 的固定成本。
 - 每次 forward 重新读取约 700 MB quantized head，而不是 5.1 GB f32；用算力换常驻内存。

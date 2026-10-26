@@ -135,16 +135,17 @@ state `[n_v_heads, key_dim, value_dim]`。`gdn_block` 接收 `past`，环下标�
 真实 Qwen3.8-27B Q4_0：
 
 ```text
-prefill 1 token + decode 1 token: 52.2 s（两次 forward），peak RSS 16.8 GB
-4-token logits dump: 52.3 s（单次 forward），peak RSS 16.7 GB
+单次 forward，seq=1（CLI prompt 1 token）：27.0 s，peak RSS 16.8 GB
+单次 forward，seq=4（4-token logits dump）：52.4 s，peak RSS 16.7 GB
 匿名内存约 2.5 GB（~2 GB 复用 block + state + buffers）
 其余约为 mmap file-backed pages，可回收
 ```
 
 lm_head 单独 warm 重复测量（Q4_0 `[248320, 5120]`，单核 EPYC 9534）：quantized
-per-block dequantize 0.95 s/forward；同一权重常驻 f32 时 0.43 s/forward。端到端
-52.8 s → 52.2 s 的收益来自省掉 load 时 5.1 GB dequant 与常驻内存，不是 head 本身更快；
-~50 s 的端到端仍由 64 层 materialization 主导。
+per-block dequantize 0.95 s/forward；同一权重常驻 f32 时 0.43 s/forward。4-token dump
+从 f32 head 的历史 ~55.4 s 降到 ~52 s，收益来自省掉 load 时 5.1 GB dequant 与常驻内存，
+不是 head 本身更快。单次 forward 仍由 64 层 block 的 materialization 与 compute 主导
+（seq=1 约 27 s，seq=4 约 52 s）。
 
 decode 仍然每次 materialize 64 个 block；这是 correctness path，不是可服务的性能路径。
 复用的 `BlockWeights` 保留 GDN/full-attention 两套 buffer（峰值约 +0.4 GB），换来后续层
@@ -160,8 +161,8 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   32 GiB（34.36 GB），vector capacity worst-case ~64 GiB。这是 dense、per-layer 的
   cache，没有 paged block manager 或 eviction。
 - GDN state 固定约 159 MB；这是 GDN 相对 full attention 的长上下文优势。
-- decode 每次 forward 仍要 materialize 64 个 block（约 26 s/次 warm）；block 权重
-  quantized view / block cache 才是性能路径。
+- decode 每次 forward 仍要流式 materialize 64 个 block 并完成 block compute（seq=1
+  约 27 s）；block 权重 quantized view / block cache 才是性能路径。
 - stateless prefill 逐层释放 cache，峰值只保留当前层；stateful decode 保留全部层。
 - 中间 chunk 传 `logits == nullptr` 可跳过 lm_head；lm_head 保持 quantized，每 forward
   逐 block dequantize，无额外常驻（见 13）。
