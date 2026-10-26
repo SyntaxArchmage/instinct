@@ -27,8 +27,8 @@
 
 ## Open questions
 
-- 第一个 CUDA operator 选哪个（`linear` / `rms_norm` / `attention`）？
-- CUDA backend 的权重常驻、allocator 与 stream 设计（见 08）？
+- CUDA backend 的 allocator 与 stream 设计（见 08）？
+- CUDA `linear` 的 device weight residency（见 08）？
 - C ABI 版本化：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
 - `benchmark-tool` 是否需要 `baseline` 子命令，还是性能基线完全留给 shell 脚本？
 - weight binding 的 dequantized block cache 策略（见 10）？

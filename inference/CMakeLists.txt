@@ -5,6 +5,12 @@ add_library(instinct_loader STATIC src/loader/gguf.cpp src/loader/file.cpp)
 target_include_directories(instinct_loader PUBLIC include)
 target_link_libraries(instinct_loader PRIVATE instinct_warnings)
 
+if(INSTINCT_WITH_CUDA)
+  add_library(instinct_kernel_cuda STATIC src/kernel/cuda/rms_norm.cu)
+  target_include_directories(instinct_kernel_cuda PRIVATE src)
+  target_link_libraries(instinct_kernel_cuda PUBLIC CUDA::cudart PRIVATE instinct_warnings)
+endif()
+
 add_library(instinct_kernel STATIC src/kernel/cpu/dequant.cpp src/kernel/cpu/ops.cpp
                                    src/kernel/cpu/thread_pool.cpp)
 target_include_directories(instinct_kernel PUBLIC include)
@@ -55,6 +61,14 @@ if(BUILD_TESTING)
   add_executable(test_kernel_ops tests/unit/test_kernel_ops.cpp)
   target_link_libraries(test_kernel_ops PRIVATE instinct_kernel instinct_warnings)
   add_test(NAME kernel.ops COMMAND test_kernel_ops)
+
+  if(INSTINCT_WITH_CUDA)
+    add_executable(test_cuda_rms_norm tests/unit/test_cuda_rms_norm.cpp)
+    target_include_directories(test_cuda_rms_norm PRIVATE src)
+    target_link_libraries(test_cuda_rms_norm PRIVATE instinct_kernel_cuda instinct_kernel
+                          instinct_warnings)
+    add_test(NAME kernel.cuda_rms_norm COMMAND test_cuda_rms_norm)
+  endif()
 
   add_executable(test_qwen38_config tests/unit/test_qwen38_config.cpp)
   target_link_libraries(test_qwen38_config PRIVATE instinct_models instinct_warnings)

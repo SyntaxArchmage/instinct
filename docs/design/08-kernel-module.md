@@ -134,11 +134,27 @@ fused op 在测量证明需要后再加。
 
 | target | 内容 | 条件 |
 |---|---|---|
-| `kernel` | host API + dispatch + cpu reference | always |
-| `kernel_cuda` | CUDA sources，sm_86/89/90/120 | CUDA 可用 |
-| `kernel_generated` | croqtile 产物 + launcher | 显式开启 |
+| `instinct_kernel` | host API + dispatch + cpu reference | always |
+| `instinct_kernel_cuda` | CUDA sources；arch 由 `CMAKE_CUDA_ARCHITECTURES` 指定（bring-up 默认 90） | `INSTINCT_WITH_CUDA=ON` |
+| `instinct_kernel_generated` | croqtile 产物 + launcher | 显式开启 |
 
-CI：CPU job 构建并跑 host tests；GPU job 构建 CUDA 并跑 parity。
+CUDA 路径要求 CMake >= 3.18（`FindCUDAToolkit` / `CMAKE_CUDA_ARCHITECTURES`）；
+CPU-only 仍保持 3.16。CI：CPU job 构建并跑 host tests；GPU job 打开
+`INSTINCT_WITH_CUDA=ON` 并显式传 arch 90，构建 CUDA 并跑 parity。
+
+### 10. CUDA bring-up
+
+第一个 CUDA operator 选 `rms_norm`：它不需要 weight residency 或 allocator，可以先验证
+nvcc、device 指针、launch/sync 与 CPU parity。
+
+- `src/kernel/cuda/rms_norm.h` 是 internal bring-up shim，不进入 public include；
+  等 §2 的 ABI/Backend 落地后改接 `ik_rms_norm`。pointer 都是 device pointer，
+  x/out 为 `[rows, size]` row-major，同步返回。
+- `src/kernel/cuda/rms_norm.cu`：一个 block 一行，256 threads，shared-memory reduction。
+- 构建与 CI 见 §9；`test_cuda_rms_norm` 与 CPU `kernel::rms_norm` 对比
+  （atol/rtol 1e-4），并测试 invalid arguments；无 device 时跳过。
+
+下一个 CUDA operator 是 `linear`，需要 device weight residency；见 OPEN。
 
 ## 明确不做（结构简化）
 
@@ -169,6 +185,6 @@ CI：CPU job 构建并跑 host tests；GPU job 构建 CUDA 并跑 parity。
 
 ## OPEN
 
-- 第一个 CUDA op 选哪个（`linear` / `rms_norm` / `attention`）？
-- CUDA backend 的权重常驻、allocator 与 stream 设计。
+- CUDA backend 的 allocator 与 stream 设计。
+- CUDA `linear` 的 device weight residency。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？

@@ -26,13 +26,13 @@ jobs:
           -DINSTINCT_WITH_BENCHMARK=ON
       - name: Module boundary
         run: |
-          names=$(grep -hoE '^(void|float|double) [a-z_0-9]+' inference/include/kernel/*.h |
+          names=$(grep -rhoE '^(void|float|double|bool) [a-z_0-9]+' inference/include/kernel/ |
             awk '{print $2}' | sort -u | paste -sd'|' -)
           if [ -z "$names" ]; then
             echo "no kernel operators found in inference/include/kernel" >&2
             exit 1
           fi
-          if grep -rnE "^[[:space:]]*(static[[:space:]]+)?(inline[[:space:]]+)?(void|float|double)[[:space:]]+($names)[[:space:]]*\(" inference/models; then
+          if grep -rnE "^[[:space:]]*(static[[:space:]]+)?(inline[[:space:]]+)?(void|float|double|bool)[[:space:]]+($names)[[:space:]]*\(" inference/models; then
             echo "operator implementation found in inference/models; move it to inference/src/kernel" >&2
             exit 1
           fi
@@ -49,7 +49,9 @@ jobs:
       - name: Probe GPU
         run: nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
       - name: Release build
-        run: cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release
+        run: >-
+          cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DINSTINCT_WITH_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90
       - name: Build
         run: cmake --build build
       - name: Unit tests
