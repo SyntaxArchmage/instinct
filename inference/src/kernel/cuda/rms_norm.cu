@@ -16,12 +16,7 @@ __global__ void rms_norm_kernel(const float* __restrict__ x,
     const float* row_x = x + static_cast<std::size_t>(row) * size;
     float* row_out = out + static_cast<std::size_t>(row) * size;
 
-    float sum_sq = 0.0f;
-    for (int i = threadIdx.x; i < size; i += blockDim.x) {
-        const float value = row_x[i];
-        sum_sq += value * value;
-    }
-    const float scale = rsqrtf(block_sum(sum_sq) / static_cast<float>(size) + eps);
+    const float scale = rsqrtf(block_sum_sq(row_x, size) / static_cast<float>(size) + eps);
     for (int i = threadIdx.x; i < size; i += blockDim.x) {
         row_out[i] = row_x[i] * scale * weight[i];
     }

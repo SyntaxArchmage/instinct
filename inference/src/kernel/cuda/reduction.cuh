@@ -42,4 +42,13 @@ __device__ __forceinline__ float block_sum(float value) {
     __syncthreads();
     return warp_sums[0];
 }
+
+// Sum of squares over a strided row. Every thread in the block must call it.
+__device__ __forceinline__ float block_sum_sq(const float* row, int size) {
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < size; i += blockDim.x) {
+        sum_sq += row[i] * row[i];
+    }
+    return block_sum(sum_sq);
+}
 }  // namespace instinct::kernel::cuda

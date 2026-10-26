@@ -203,6 +203,17 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `out==b` alias、invalid arguments，与 CPU reference 对比（atol/rtol 1e-6）。这些 op
   可组合出 GDN gate、SwiGLU 与 attention output gate 的逐元素部分；GDN alpha 的
   broadcast bias-add/scale 尚未纳入 op set。
+- `l2_normalize_heads(values, rows, groups, dim, stride, eps)`：in-place，每 row 的
+  `groups` 个 head 各自 L2 norm；head h 起始于 `values[r*stride + h*dim]`。one block
+  per (row, head)；`dim <= blockDim` 时把值留在 register，否则走 strided 两趟。
+  `test_cuda_l2_normalize` 覆盖 padded stride、partial warp、`dim > 256` 的 strided
+  路径与 invalid arguments，与 CPU 对比（atol/rtol 1e-6）。
+- `conv1d(input, window, kernel, tokens, channels, kernel_size, past, out)`：batched
+  causal depthwise；input/out 是 `[tokens, channels]`，window 是
+  `[kernel_size, channels]` 并原地更新，kernel 是 `[channels, kernel_size]`。input row t
+  写入 window row `(past + t) % kernel_size` 后再卷积；每个 thread 独占一个 channel
+  顺序扫 token，ring 写读无需 barrier。`test_cuda_conv1d` 覆盖 ring wrap、跨 ring 复用、
+  partial block 与 invalid arguments，同时对比 out 与更新后的 window（atol/rtol 1e-6）。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -221,10 +232,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 1. 剩余的 device residency policy：`DeviceMatrix` 已是 `MatrixView` 的 device 侧 owning
    对应物；还需决定哪些 tensor 常驻、upload 时机与 lifetime（见 OPEN；binding policy
    位置见 [11](11-prefill-forward.md) OPEN）。
-2. 补 block 级 CUDA 算子：`rope`、causal GQA `attention`、`gdn_step` 与 elementwise
-   的 bring-up 已就绪（attention decode 形状待优化）；还需 `l2_normalize_heads`（GDN）、
-   conv1d；full-attention 的 Q/K norm 复用已有 `rms_norm`。GDN alpha 的 broadcast
-   bias-add/scale epilogue 待 block 组合时决定。
+2. 补 block 级 CUDA 算子：v1 op set 中主层 forward 只剩 `embedding_lookup`
+   （`dequantize` 由 fused kernel 内部完成）；attention decode 形状待优化。GDN 的 ring
+   window 更新已并入 batched `conv1d`；alpha 的 broadcast bias-add/scale（prefill）与
+   full-attention 的 Q/K norm 在 block 组合时决定（Q/K norm 复用 `rms_norm`）。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
    `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
 4. 接 model binding，并保持 CPU fallback。
