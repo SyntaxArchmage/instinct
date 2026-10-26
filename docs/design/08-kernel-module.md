@@ -158,31 +158,31 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - 构建与 CI 见 §9；`test_cuda_rms_norm` 与 CPU `kernel::rms_norm` 对比
   （atol/rtol 1e-4），并测试 invalid arguments；无 device 时跳过。
 - `linear(weight, w_type, x, seq, out_dim, in_dim, y)`：weight 是 device-resident
-  quantized `[out_dim, in_dim]`，x/y 是 device pointer；当前 `w_type` 实现 Q4_0、Q4_1、
-  Q5_K 与 Q6_K，其他类型返回 `Status::Unsupported`。K-quant（Q5_K/Q6_K）用
-  warp-per-output-element：每 warp 一个 output row，lane l 负责每个 32-element group 的
-  第 l 个元素；grid = `(ceil(out_dim / 8), seq-chunk)`，一个 CUDA block 8 warps。
-  Q4_1 也走这条 warp path（quant block 只有一个 32-element group）；通用机制的约束是
-  block trait 的 `warp_dot` 覆盖 `kSize/32` 个 32-element group。Q4_0 仍是一个 CUDA
-  block 一个 output element，grid.x = `out_dim`。seq 超过 grid.y 上限时内部拆分。
-  同步返回，`test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4）。
+  `[out_dim, in_dim]`（quantized 或 F32），x/y 是 device pointer；当前 `w_type` 实现
+  F32、Q4_0、Q4_1、Q5_K 与 Q6_K，其他类型返回 `Status::Unsupported`。
+  F32/Q4_1/Q5_K/Q6_K 走 warp-per-output-element：每 warp 一个 output row，lane l 负责
+  每个 32-element group 的第 l 个元素；grid = `(ceil(out_dim / 8), seq-chunk)`，一个
+  CUDA block 8 warps。
+  Q4_1 的 quant block 只有一个 32-element group；F32 的 dequant geometry 是
+  1 element/block，改用 CUDA-local 的 32-element tile（`F32Tile`）。通用机制的约束是
+  unit trait 的 `warp_dot` 覆盖 `kSize/32` 个 32-element group，row stride 为
+  `in_dim/kSize*kBytes`；Q4_0 仍是一个 CUDA block 一个 output element，grid.x =
+  `out_dim`。seq 超过 grid.y 上限时内部拆分；in_dim 不是类型 unit（32 或 256）的倍数时
+  返回 `Error`（不是 `Unsupported`，不会回退 CPU）。同步返回，`test_cuda_linear`
+  与 CPU typed `linear` 对比（atol/rtol 1e-4）。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `test_cuda_real_matrix`（manual/local；`INSTINCT_TEST_MODEL` 未设置时 CTest skip 77）
   上传真实 27B `output.weight`（Q6_K，约 995 MiB）、`blk.0.ssm_out.weight`
-  （Q5_K，约 21 MiB）与 `blk.0.ffn_down.weight`（Q4_1，约 50 MiB），与 CPU typed
-  `linear` 做 parity。
+  （Q5_K，约 21 MiB）、`blk.0.ffn_down.weight`（Q4_1，约 50 MiB）与
+  `blk.0.ssm_alpha.weight`（F32，约 1 MiB），与 CPU typed `linear` 做 parity。
 
 有序 next steps：
 
 1. device `MatrixView` descriptor + residency 机制：哪些 tensor 常驻、upload 时机、
    lifetime（见 OPEN；binding policy 位置见 [11](11-prefill-forward.md) OPEN）。
-2. 按 caller 补 CUDA `linear`：F32 只剩 GDN 的 `ssm_alpha/beta` 小 projection，
-   其 dequant geometry 是 1 element/block，需用 CUDA-local 的 32-element tile trait
-   （kSize=32、kBytes=128）走 warp path，不要落到待删除的 block path；Q8_0 唯一
-   tensor 在 MTP，等 MTP binding。done 定义与 Q4_1 一致：`test_cuda_linear` 加
-   synthetic parity，`test_cuda_real_matrix` 加一个真实 tensor。`Unsupported` 可以
-   per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
+2. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
+   `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
 3. 接 model binding，并保持 CPU fallback。
 
 ## 明确不做（结构简化）

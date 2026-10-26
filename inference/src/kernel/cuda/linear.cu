@@ -37,6 +37,18 @@ struct Q4_0Block {
     }
 };
 
+// F32 has one element per dequant block, so the warp path groups 32 values
+// into a CUDA-local tile instead of a quant block.
+struct F32Tile {
+    static constexpr int kSize = 32;
+    static constexpr int kBytes = kSize * static_cast<int>(sizeof(float));
+
+    __device__ static float warp_dot(const std::uint8_t* tile, const float* x,
+                                     int lane) {
+        return reinterpret_cast<const float*>(tile)[lane] * x[lane];
+    }
+};
+
 struct Q4_1Block {
     static constexpr int kSize = static_cast<int>(kQ4_1BlockSize);
     static constexpr int kBytes = static_cast<int>(kQ4_1BlockBytes);
@@ -139,22 +151,21 @@ struct Q6_KBlock {
     }
 };
 
-template <typename Block>
+template <typename Unit>
 __global__ void linear_block_kernel(const std::uint8_t* __restrict__ weight,
                                     const float* __restrict__ x, int out_dim, int in_dim,
                                     float* __restrict__ y) {
     const int o = static_cast<int>(blockIdx.x);
     const int t = static_cast<int>(blockIdx.y);
-    const int quant_blocks = in_dim / Block::kSize;
-    const std::size_t row_bytes = static_cast<std::size_t>(quant_blocks) * Block::kBytes;
+    const int units = in_dim / Unit::kSize;
+    const std::size_t row_bytes = static_cast<std::size_t>(units) * Unit::kBytes;
     const std::uint8_t* row = weight + static_cast<std::size_t>(o) * row_bytes;
     const float* x_row = x + static_cast<std::size_t>(t) * in_dim;
 
     float sum = 0.0f;
-    for (int b = threadIdx.x; b < quant_blocks; b += blockDim.x) {
-        const std::uint8_t* quant_block =
-            row + static_cast<std::size_t>(b) * Block::kBytes;
-        sum += Block::dot(quant_block, x_row + static_cast<std::size_t>(b) * Block::kSize);
+    for (int b = threadIdx.x; b < units; b += blockDim.x) {
+        const std::uint8_t* unit = row + static_cast<std::size_t>(b) * Unit::kBytes;
+        sum += Unit::dot(unit, x_row + static_cast<std::size_t>(b) * Unit::kSize);
     }
 
     const float total = block_sum(sum);
@@ -163,28 +174,28 @@ __global__ void linear_block_kernel(const std::uint8_t* __restrict__ weight,
     }
 }
 
-// One warp per output element; lane l owns element group*32 + l of each block.
-template <typename Block>
+// One warp per output element; lane l owns element group*32 + l of each unit.
+template <typename Unit>
 __global__ void linear_warp_kernel(const std::uint8_t* __restrict__ weight,
                                    const float* __restrict__ x, int out_dim, int in_dim,
                                    float* __restrict__ y) {
+    static_assert(Unit::kSize % 32 == 0, "warp units must be multiples of 32");
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int warps = static_cast<int>(blockDim.x) >> 5;
     const int o = static_cast<int>(blockIdx.x) * warps + warp;
     if (o >= out_dim) return;
     const int t = static_cast<int>(blockIdx.y);
-    const int quant_blocks = in_dim / Block::kSize;
-    const std::size_t row_bytes = static_cast<std::size_t>(quant_blocks) * Block::kBytes;
+    const int units = in_dim / Unit::kSize;
+    const std::size_t row_bytes = static_cast<std::size_t>(units) * Unit::kBytes;
     const std::uint8_t* row = weight + static_cast<std::size_t>(o) * row_bytes;
     const float* x_row = x + static_cast<std::size_t>(t) * in_dim;
 
     float sum = 0.0f;
-    for (int b = 0; b < quant_blocks; ++b) {
-        const std::uint8_t* quant_block =
-            row + static_cast<std::size_t>(b) * Block::kBytes;
-        sum += Block::warp_dot(
-            quant_block, x_row + static_cast<std::size_t>(b) * Block::kSize, lane);
+    for (int b = 0; b < units; ++b) {
+        const std::uint8_t* unit = row + static_cast<std::size_t>(b) * Unit::kBytes;
+        sum += Unit::warp_dot(unit, x_row + static_cast<std::size_t>(b) * Unit::kSize,
+                              lane);
     }
     sum = warp_sum(sum);
     if (lane == 0) {
@@ -202,38 +213,40 @@ bool launch_chunked(int seq, const Launch& launch) {
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 
-template <typename Block>
+template <typename Unit>
 bool launch_block(const void* weight, const float* x, int seq, int out_dim, int in_dim,
                   float* y) {
-    if (in_dim % Block::kSize != 0) return false;
-    const int quant_blocks = in_dim / Block::kSize;
-    const int warps = (quant_blocks + 31) / 32;
+    if (in_dim % Unit::kSize != 0) return false;
+    const int units = in_dim / Unit::kSize;
+    const int warps = (units + 31) / 32;
     const unsigned threads =
         warps >= kMaxWarps ? kMaxBlockThreads
                            : static_cast<unsigned>(std::max(32, warps * 32));
     return launch_chunked(seq, [&](int begin, int count) {
         const dim3 grid(static_cast<unsigned>(out_dim), static_cast<unsigned>(count));
-        linear_block_kernel<Block><<<grid, threads>>>(
+        linear_block_kernel<Unit><<<grid, threads>>>(
             static_cast<const std::uint8_t*>(weight),
             x + static_cast<std::size_t>(begin) * in_dim, out_dim, in_dim,
             y + static_cast<std::size_t>(begin) * out_dim);
     });
 }
 
-template <typename Block>
+template <typename Unit>
 bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int in_dim,
                  float* y) {
-    if (in_dim % Block::kSize != 0) return false;
+    if (in_dim % Unit::kSize != 0) return false;
     return launch_chunked(seq, [&](int begin, int count) {
         const dim3 grid(
             static_cast<unsigned>((out_dim + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock),
             static_cast<unsigned>(count));
-        linear_warp_kernel<Block><<<grid, kWarpRowsPerBlock * 32>>>(
+        linear_warp_kernel<Unit><<<grid, kWarpRowsPerBlock * 32>>>(
             static_cast<const std::uint8_t*>(weight),
             x + static_cast<std::size_t>(begin) * in_dim, out_dim, in_dim,
             y + static_cast<std::size_t>(begin) * out_dim);
     });
 }
+
+Status to_status(bool ok) { return ok ? Status::Ok : Status::Error; }
 }  // namespace
 
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
@@ -243,22 +256,16 @@ Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
         return Status::Error;
     }
     switch (w_type) {
+        case kTypeF32:
+            return to_status(launch_warp<F32Tile>(weight, x, seq, out_dim, in_dim, y));
         case kTypeQ4_0:
-            return launch_block<Q4_0Block>(weight, x, seq, out_dim, in_dim, y)
-                       ? Status::Ok
-                       : Status::Error;
+            return to_status(launch_block<Q4_0Block>(weight, x, seq, out_dim, in_dim, y));
         case kTypeQ4_1:
-            return launch_warp<Q4_1Block>(weight, x, seq, out_dim, in_dim, y)
-                       ? Status::Ok
-                       : Status::Error;
+            return to_status(launch_warp<Q4_1Block>(weight, x, seq, out_dim, in_dim, y));
         case kTypeQ5_K:
-            return launch_warp<Q5_KBlock>(weight, x, seq, out_dim, in_dim, y)
-                       ? Status::Ok
-                       : Status::Error;
+            return to_status(launch_warp<Q5_KBlock>(weight, x, seq, out_dim, in_dim, y));
         case kTypeQ6_K:
-            return launch_warp<Q6_KBlock>(weight, x, seq, out_dim, in_dim, y)
-                       ? Status::Ok
-                       : Status::Error;
+            return to_status(launch_warp<Q6_KBlock>(weight, x, seq, out_dim, in_dim, y));
         default:
             return Status::Unsupported;
     }
