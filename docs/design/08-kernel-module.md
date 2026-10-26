@@ -214,6 +214,13 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   写入 window row `(past + t) % kernel_size` 后再卷积；每个 thread 独占一个 channel
   顺序扫 token，ring 写读无需 barrier。`test_cuda_conv1d` 覆盖 ring wrap、跨 ring 复用、
   partial block 与 invalid arguments，同时对比 out 与更新后的 window（atol/rtol 1e-6）。
+- `embedding_lookup(table, type, tokens, count, hidden, out)`：batch row gather；
+  tokens 是 device `[count]`，out 是 `[count, hidden]`。token range 由 caller 保证
+  （`Model::run` 在 forward 前校验），shim 不做 device-side 检查。除 F32 外，一个 warp
+  解一个 quant unit；F32 走专用 row-copy kernel，不要求 hidden 对齐。未知 type 返回
+  `Unsupported`，hidden 不整除 unit 返回 `Error`。Q8_0 目前只由 synthetic parity
+  覆盖，等 MTP binding。`test_cuda_embedding` 覆盖六种类型、重复 token、
+  invalid/unsupported。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -225,17 +232,17 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   上传真实 27B `output.weight`（Q6_K，约 995 MiB）、`blk.0.ssm_out.weight`
   （Q5_K，约 21 MiB）、`blk.0.ffn_down.weight`（Q4_1，约 50 MiB）与
   `blk.0.ssm_alpha.weight`（F32，约 1 MiB）；weight 走 runtime `DeviceMatrix`，与 CPU
-  typed `linear` 做 parity。
+  typed `linear` 做 parity。另从 `token_embd.weight` 取 3 个真实 row（Q4_0）组成紧凑
+  device table 做 embedding parity，避免整表 682 MiB upload。
 
 有序 next steps：
 
 1. 剩余的 device residency policy：`DeviceMatrix` 已是 `MatrixView` 的 device 侧 owning
    对应物；还需决定哪些 tensor 常驻、upload 时机与 lifetime（见 OPEN；binding policy
    位置见 [11](11-prefill-forward.md) OPEN）。
-2. 补 block 级 CUDA 算子：v1 op set 中主层 forward 只剩 `embedding_lookup`
-   （`dequantize` 由 fused kernel 内部完成）；attention decode 形状待优化。GDN 的 ring
-   window 更新已并入 batched `conv1d`；alpha 的 broadcast bias-add/scale（prefill）与
-   full-attention 的 Q/K norm 在 block 组合时决定（Q/K norm 复用 `rms_norm`）。
+2. device block 组合：主层 forward 的 v1 算子已有 CUDA shim（standalone `dequantize`
+   除外）；用它们拼 full-attention / GDN / SwiGLU block。GDN alpha 的 broadcast
+   bias-add/scale 尚未纳入 op set，需补 op 或 fuse；attention decode 形状待优化。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
    `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
 4. 接 model binding，并保持 CPU fallback。
@@ -274,8 +281,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - CUDA backend 的 allocator 与 stream 设计（归 runtime）。
 - model-level device weight residency：哪些 tensor 常驻、upload 时机与 lifetime；
   机制归本 topic，binding policy 的位置见 [11](11-prefill-forward.md) OPEN。
-- CUDA `linear` 的 Q4_0 迁移到 warp path（加 `warp_dot`、与 Q4_1 共用 nibble 解码
-  helper、删除 block kernel/launcher）与 seq 方向 weight reuse。
+- CUDA `linear` 的 Q4_0 迁移到 warp path（generic `warp_dot<Unit>` 与 `warp_value` 已
+  就绪，切换 dispatch 并删除 block kernel/launcher）与 seq 方向 weight reuse。
 - CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace，以及
   capacity-padded device KV cache 的 layout/stride。
 - attention/gdn_step 的 C ABI 形状：CPU attention 需要 kv_len scratch、gdn_step 是

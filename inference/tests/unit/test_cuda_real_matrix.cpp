@@ -1,3 +1,4 @@
+#include "kernel/cuda/embedding.h"
 #include "kernel/cuda/linear.h"
 
 #include "cuda_fixture.h"
@@ -9,8 +10,10 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -78,6 +81,60 @@ void check_tensor(const instinct::loader::GgufModel& gguf,
     instinct::test::expect_close(actual, expected, "cuda real matrix", 1e-3, 1e-4);
 }
 
+void check_embedding(const instinct::loader::GgufModel& gguf,
+                     const instinct::loader::MappedFile& file) {
+    const auto* tensor = gguf.find_tensor("token_embd.weight");
+    CHECK(tensor != nullptr);
+    CHECK(tensor->n_dims == 2);
+    CHECK(tensor->type == instinct::kernel::kTypeQ4_0);
+    const int hidden = static_cast<int>(tensor->ne[0]);
+    const int vocab = static_cast<int>(tensor->ne[1]);
+    const auto view = instinct::loader::tensor_data(gguf, *tensor, file);
+    CHECK(view.has_value());
+
+    const std::int32_t tokens[] = {0, 1000, vocab - 1};
+    constexpr int count = sizeof(tokens) / sizeof(tokens[0]);
+    const std::size_t row_bytes =
+        instinct::kernel::quant_row_bytes(tensor->type, hidden);
+    CHECK(row_bytes != 0);
+    std::vector<std::uint8_t> rows(static_cast<std::size_t>(count) * row_bytes);
+    const auto* table = static_cast<const std::uint8_t*>(view->data);
+    for (int row = 0; row < count; ++row) {
+        std::memcpy(rows.data() + static_cast<std::size_t>(row) * row_bytes,
+                    table + static_cast<std::size_t>(tokens[row]) * row_bytes,
+                    row_bytes);
+    }
+    const std::int32_t compact_tokens[] = {0, 1, 2};
+    std::vector<float> expected(static_cast<std::size_t>(count) * hidden);
+    for (int row = 0; row < count; ++row) {
+        CHECK(instinct::kernel::embedding_lookup(
+            rows.data(), tensor->type, compact_tokens[row], hidden,
+            expected.data() + static_cast<std::size_t>(row) * hidden));
+    }
+
+    instinct::test::DeviceBuffer device_table;
+    instinct::test::DeviceBuffer device_tokens;
+    instinct::test::DeviceBuffer device_out;
+    const std::size_t out_bytes = expected.size() * sizeof(float);
+    CHECK(device_table.allocate(rows.size()));
+    CHECK(device_tokens.allocate(sizeof(compact_tokens)));
+    CHECK(device_out.allocate(out_bytes));
+    CHECK(device_table.upload(rows.data(), rows.size()));
+    CHECK(device_tokens.upload(compact_tokens, sizeof(compact_tokens)));
+    CHECK(instinct::kernel::cuda::embedding_lookup(
+              device_table.data(), tensor->type,
+              static_cast<const std::int32_t*>(device_tokens.data()), count, hidden,
+              static_cast<float*>(device_out.data())) ==
+          instinct::kernel::cuda::Status::Ok);
+    std::vector<float> actual(expected.size());
+    CHECK(device_out.download(actual.data(), out_bytes));
+    std::printf("real CUDA embedding token_embd.weight: type=%d vocab=%d hidden=%d "
+                "rows=%d weight=%.0f KB\n",
+                tensor->type, vocab, hidden, count,
+                static_cast<double>(rows.size()) / 1024);
+    instinct::test::expect_close(actual, expected, "cuda real embedding", 1e-4, 1e-4);
+}
+
 void check_real_matrix() {
     const char* path = std::getenv("INSTINCT_TEST_MODEL");
     instinct::loader::GgufError gguf_error;
@@ -85,6 +142,7 @@ void check_real_matrix() {
                                                    &gguf_error);
     if (!gguf) throw std::runtime_error("parse_gguf: " + gguf_error.message);
     instinct::loader::MappedFile file{std::filesystem::path(path)};
+    check_embedding(*gguf, file);
     check_tensor(*gguf, file, "output.weight", instinct::kernel::kTypeQ6_K);
     check_tensor(*gguf, file, "blk.0.ssm_out.weight", instinct::kernel::kTypeQ5_K);
     check_tensor(*gguf, file, "blk.0.ffn_down.weight", instinct::kernel::kTypeQ4_1);

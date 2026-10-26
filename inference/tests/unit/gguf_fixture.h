@@ -160,6 +160,11 @@ inline Bytes q4_1_data(std::size_t elements) {
                             {0x00, 0x38, 0x00, 0x34});  // d 0.5, m 0.25
 }
 
+inline Bytes q8_0_data(std::size_t elements) {
+    return quant_block_data(elements, instinct::kernel::kTypeQ8_0, 0,
+                            {0x00, 0x38});  // f16 0.5
+}
+
 inline Bytes q5_k_data(std::size_t elements) {
     return quant_block_data(elements, instinct::kernel::kTypeQ5_K, 0,
                             {0x00, 0x38, 0x00, 0x34});  // d 0.5, min 0.25
