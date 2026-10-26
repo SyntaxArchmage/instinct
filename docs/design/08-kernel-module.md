@@ -188,6 +188,15 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   scratch；CPU reference 的 kv_len scratch 在本 shim 中不使用。`test_cuda_attention`
   覆盖 prefill+past、decode、全部 head_dim 档位与 invalid/unsupported，与 CPU
   `attention` 对比（atol/rtol 1e-4）。
+- `gdn_step(state, q, k, v, gate, beta, heads, key_heads, key_dim, value_dim, out)`：
+  batched delta-rule step；value head h 使用 key head `h % key_heads`（匹配 CPU GDN 的
+  grouped q/k）；state 是 device `[heads, key_dim, value_dim]` 并原地更新，q/k 是
+  `[key_heads, key_dim]`，v/out 是 `[heads, value_dim]`，gate/beta 是 `[heads]`。
+  one block per value head，每个 thread 负责整列 value；CPU reference 是 per-head。
+  bring-up 限制：27B 下 grid 只有 48 个 block、每 block 4 warps，state 更新是延迟受限；
+  column tiling/float4 留待后续。`test_cuda_gdn_step` 覆盖 partial block、grouped key
+  heads、value_dim cap 与 27B 形状（48 value / 16 key heads，128×128），同时对比 state
+  与 out（atol/rtol 1e-5）。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -206,9 +215,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 1. 剩余的 device residency policy：`DeviceMatrix` 已是 `MatrixView` 的 device 侧 owning
    对应物；还需决定哪些 tensor 常驻、upload 时机与 lifetime（见 OPEN；binding policy
    位置见 [11](11-prefill-forward.md) OPEN）。
-2. 补 block 级 CUDA 算子：`rope` 与 causal GQA `attention` 的 bring-up 已就绪
-   （decode 形状待优化）；还需 `l2_normalize_heads`（GDN）、conv1d、`gdn_step`；
-   full-attention 的 Q/K norm 复用已有 `rms_norm`。
+2. 补 block 级 CUDA 算子：`rope`、causal GQA `attention` 与 `gdn_step` 的 bring-up 已
+   就绪（attention decode 形状待优化）；还需 `l2_normalize_heads`（GDN）、conv1d，以及
+   GDN 的 `sigmoid`/`softplus`/`silu`/`residual_add`（或 fused epilogue）；full-attention
+   的 Q/K norm 复用已有 `rms_norm`。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
    `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
 4. 接 model binding，并保持 CPU fallback。
@@ -251,5 +261,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   helper、删除 block kernel/launcher）与 seq 方向 weight reuse。
 - CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace，以及
   capacity-padded device KV cache 的 layout/stride。
-- attention workspace 的 C ABI 归属：CPU 需要 kv_len scratch，CUDA 不需要。
+- attention/gdn_step 的 C ABI 形状：CPU attention 需要 kv_len scratch、gdn_step 是
+  per-head + scratch；CUDA attention 用 online softmax、gdn_step batched heads 且无
+  scratch。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？

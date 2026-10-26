@@ -6,6 +6,12 @@ namespace instinct::kernel::cuda {
 constexpr int kMaxBlockThreads = 256;
 constexpr int kMaxWarps = kMaxBlockThreads / 32;
 
+// Round a positive thread count up to a full warp, clamped to the block cap.
+constexpr int warp_threads(int count) {
+    const int rounded = (count + 31) / 32 * 32;
+    return rounded < 32 ? 32 : (rounded > kMaxBlockThreads ? kMaxBlockThreads : rounded);
+}
+
 // All-lane warp sum; the result is broadcast to every lane.
 __device__ __forceinline__ float warp_sum(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) {

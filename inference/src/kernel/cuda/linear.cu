@@ -218,10 +218,7 @@ bool launch_block(const void* weight, const float* x, int seq, int out_dim, int 
                   float* y) {
     if (in_dim % Unit::kSize != 0) return false;
     const int units = in_dim / Unit::kSize;
-    const int warps = (units + 31) / 32;
-    const unsigned threads =
-        warps >= kMaxWarps ? kMaxBlockThreads
-                           : static_cast<unsigned>(std::max(32, warps * 32));
+    const unsigned threads = static_cast<unsigned>(warp_threads(units));
     return launch_chunked(seq, [&](int begin, int count) {
         const dim3 grid(static_cast<unsigned>(out_dim), static_cast<unsigned>(count));
         linear_block_kernel<Unit><<<grid, threads>>>(
