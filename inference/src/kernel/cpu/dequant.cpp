@@ -9,7 +9,7 @@ struct Layout { std::size_t block; std::size_t bytes; };
 Layout layout(std::int32_t type) {
     switch (type) {
         case kTypeF32: return {1, 4};
-        case 2: return {32, 18};    // Q4_0
+        case kTypeQ4_0: return {kQ4_0BlockSize, kQ4_0BlockBytes};
         case 3: return {32, 20};    // Q4_1
         case 8: return {32, 34};    // Q8_0
         case 13: return {kQK, 176}; // Q5_K
@@ -134,7 +134,7 @@ std::size_t dequant_block_bytes(std::int32_t type) { return layout(type).bytes; 
 
 DequantBlockFn dequant_block_fn(std::int32_t type) {
     switch (type) {
-        case 2: return dequant_q4_0;
+        case kTypeQ4_0: return dequant_q4_0;
         case 3: return dequant_q4_1;
         case 8: return dequant_q8_0;
         case 13: return dequant_q5_k;

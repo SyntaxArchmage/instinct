@@ -1,0 +1,31 @@
+#pragma once
+
+#include <cuda_runtime.h>
+
+namespace instinct::kernel::cuda {
+constexpr int kMaxBlockThreads = 256;
+constexpr int kMaxWarps = kMaxBlockThreads / 32;
+
+// Block-wide sum. Every thread in the block must call it with the same
+// blockDim; the result is broadcast to all threads. Uses one barrier.
+__device__ __forceinline__ float block_sum(float value) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value += __shfl_down_sync(0xFFFFFFFFu, value, offset);
+    }
+    __shared__ float warp_sums[kMaxWarps];
+    if (lane == 0) warp_sums[warp] = value;
+    __syncthreads();
+    if (warp == 0) {
+        const unsigned warps = (blockDim.x + 31u) / 32u;
+        float total = lane < warps ? warp_sums[lane] : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            total += __shfl_down_sync(0xFFFFFFFFu, total, offset);
+        }
+        if (lane == 0) warp_sums[0] = total;
+    }
+    __syncthreads();
+    return warp_sums[0];
+}
+}  // namespace instinct::kernel::cuda

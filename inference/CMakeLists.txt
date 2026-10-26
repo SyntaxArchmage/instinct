@@ -6,8 +6,9 @@ target_include_directories(instinct_loader PUBLIC include)
 target_link_libraries(instinct_loader PRIVATE instinct_warnings)
 
 if(INSTINCT_WITH_CUDA)
-  add_library(instinct_kernel_cuda STATIC src/kernel/cuda/rms_norm.cu)
-  target_include_directories(instinct_kernel_cuda PRIVATE src)
+  add_library(instinct_kernel_cuda STATIC src/kernel/cuda/rms_norm.cu
+                                        src/kernel/cuda/linear.cu)
+  target_include_directories(instinct_kernel_cuda PRIVATE src include)
   target_link_libraries(instinct_kernel_cuda PUBLIC CUDA::cudart PRIVATE instinct_warnings)
 endif()
 
@@ -63,11 +64,14 @@ if(BUILD_TESTING)
   add_test(NAME kernel.ops COMMAND test_kernel_ops)
 
   if(INSTINCT_WITH_CUDA)
-    add_executable(test_cuda_rms_norm tests/unit/test_cuda_rms_norm.cpp)
-    target_include_directories(test_cuda_rms_norm PRIVATE src)
-    target_link_libraries(test_cuda_rms_norm PRIVATE instinct_kernel_cuda instinct_kernel
-                          instinct_warnings)
+    foreach(target test_cuda_rms_norm test_cuda_linear)
+      add_executable(${target} tests/unit/${target}.cpp)
+      target_include_directories(${target} PRIVATE src)
+      target_link_libraries(${target} PRIVATE instinct_kernel_cuda instinct_kernel
+                            instinct_warnings)
+    endforeach()
     add_test(NAME kernel.cuda_rms_norm COMMAND test_cuda_rms_norm)
+    add_test(NAME kernel.cuda_linear COMMAND test_cuda_linear)
   endif()
 
   add_executable(test_qwen38_config tests/unit/test_qwen38_config.cpp)

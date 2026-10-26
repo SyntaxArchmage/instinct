@@ -5,6 +5,9 @@
 
 namespace instinct::kernel {
 inline constexpr std::int32_t kTypeF32 = 0;
+inline constexpr std::int32_t kTypeQ4_0 = 2;
+inline constexpr std::size_t kQ4_0BlockSize = 32;
+inline constexpr std::size_t kQ4_0BlockBytes = 18;
 // Largest element count among the supported quantized block layouts.
 inline constexpr std::size_t kMaxDequantBlock = 256;
 

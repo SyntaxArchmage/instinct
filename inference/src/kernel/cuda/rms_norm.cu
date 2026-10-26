@@ -1,13 +1,13 @@
 #include "rms_norm.h"
 
+#include "reduction.cuh"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
 
 namespace instinct::kernel::cuda {
 namespace {
-constexpr int kThreads = 256;
-
 __global__ void rms_norm_kernel(const float* __restrict__ x,
                                 const float* __restrict__ weight, int size, float eps,
                                 float* __restrict__ out) {
@@ -16,21 +16,12 @@ __global__ void rms_norm_kernel(const float* __restrict__ x,
     float* row_out = out + static_cast<std::size_t>(row) * size;
 
     float sum_sq = 0.0f;
-    for (int i = threadIdx.x; i < size; i += kThreads) {
+    for (int i = threadIdx.x; i < size; i += blockDim.x) {
         const float value = row_x[i];
         sum_sq += value * value;
     }
-
-    __shared__ float partial[kThreads];
-    partial[threadIdx.x] = sum_sq;
-    __syncthreads();
-    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
-        __syncthreads();
-    }
-
-    const float scale = rsqrtf(partial[0] / static_cast<float>(size) + eps);
-    for (int i = threadIdx.x; i < size; i += kThreads) {
+    const float scale = rsqrtf(block_sum(sum_sq) / static_cast<float>(size) + eps);
+    for (int i = threadIdx.x; i < size; i += blockDim.x) {
         row_out[i] = row_x[i] * scale * weight[i];
     }
 }
@@ -41,7 +32,7 @@ bool rms_norm(const float* x, const float* weight, int rows, int size, float eps
     if (x == nullptr || weight == nullptr || out == nullptr || rows <= 0 || size <= 0) {
         return false;
     }
-    rms_norm_kernel<<<rows, kThreads>>>(x, weight, size, eps, out);
+    rms_norm_kernel<<<rows, kMaxBlockThreads>>>(x, weight, size, eps, out);
     return cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
 }
 }  // namespace instinct::kernel::cuda

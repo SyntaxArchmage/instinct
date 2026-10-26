@@ -17,7 +17,7 @@
 namespace instinct::test {
 // Minimal GGUF writer for tests: packed tensor payloads, 32-byte alignment.
 using Bytes = std::vector<std::uint8_t>;
-inline constexpr std::int32_t kQ4_0 = 2;
+inline constexpr std::int32_t kQ4_0 = instinct::kernel::kTypeQ4_0;
 
 struct Metadata {
     Bytes bytes;

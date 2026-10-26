@@ -203,7 +203,8 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 
 - paged KV / block manager、prefix cache、eviction。
 - batched decode 与 continuous batching。
-- binding/residency 策略是否从 `Model::forward` 上移到 runtime driver。
+- binding/residency 策略是否从 `Model::forward` 上移到 runtime driver；CUDA device
+  residency 机制见 [08](08-kernel-module.md) OPEN。
 - tied embedding 的支持方式。
 - block views / batched linear 见 [15](15-attention-gdn-quantized-views.md) OPEN；
   CPU 并行与 attention 并行见 [17](17-parallel-linear.md) OPEN；block cache 见
