@@ -88,7 +88,7 @@ inference/src/kernel/
 ### 5. Operator 集（v1）
 
 `dequantize`、`embedding_lookup`、`linear`（f32 或 quantized weight view）、`rms_norm`、
-`sigmoid`、`silu`、`softplus`、`residual_add`、`l2_normalize_heads`、`rope`
+`sigmoid`、`silu`、`softplus`、`mul`、`residual_add`、`l2_normalize_heads`、`rope`
 （inv_freq / tables / apply）、`attention`（causal GQA）、`conv1d`（causal depthwise
 ring）、`gdn_step`（delta rule 的单个 v-head step）。
 
@@ -197,6 +197,12 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   column tiling/float4 留待后续。`test_cuda_gdn_step` 覆盖 partial block、grouped key
   heads、value_dim cap 与 27B 形状（48 value / 16 key heads，128×128），同时对比 state
   与 out（atol/rtol 1e-5）。
+- `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素；
+  `out` 可以与任一输入 alias（同 index read-then-write）。`test_cuda_elementwise` 覆盖
+  1000 元素（多 block + partial block）、softplus 的 x>20 分支、in-place 与 `out==a` /
+  `out==b` alias、invalid arguments，与 CPU reference 对比（atol/rtol 1e-6）。这些 op
+  可组合出 GDN gate、SwiGLU 与 attention output gate 的逐元素部分；GDN alpha 的
+  broadcast bias-add/scale 尚未纳入 op set。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -215,10 +221,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 1. 剩余的 device residency policy：`DeviceMatrix` 已是 `MatrixView` 的 device 侧 owning
    对应物；还需决定哪些 tensor 常驻、upload 时机与 lifetime（见 OPEN；binding policy
    位置见 [11](11-prefill-forward.md) OPEN）。
-2. 补 block 级 CUDA 算子：`rope`、causal GQA `attention` 与 `gdn_step` 的 bring-up 已
-   就绪（attention decode 形状待优化）；还需 `l2_normalize_heads`（GDN）、conv1d，以及
-   GDN 的 `sigmoid`/`softplus`/`silu`/`residual_add`（或 fused epilogue）；full-attention
-   的 Q/K norm 复用已有 `rms_norm`。
+2. 补 block 级 CUDA 算子：`rope`、causal GQA `attention`、`gdn_step` 与 elementwise
+   的 bring-up 已就绪（attention decode 形状待优化）；还需 `l2_normalize_heads`（GDN）、
+   conv1d；full-attention 的 Q/K norm 复用已有 `rms_norm`。GDN alpha 的 broadcast
+   bias-add/scale epilogue 待 block 组合时决定。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
    `Unsupported` 可以 per-type 回退 CPU，因此 type 补齐与 binding 可以并行。
 4. 接 model binding，并保持 CPU fallback。

@@ -219,6 +219,10 @@ float silu(float x) { return x * sigmoid(x); }
 
 float softplus(float x) { return x > 20.0f ? x : std::log(1.0f + std::exp(x)); }
 
+void mul(const float* a, const float* b, int size, float* out) {
+    for (int i = 0; i < size; ++i) out[i] = a[i] * b[i];
+}
+
 void residual_add(const float* a, const float* b, int size, float* out) {
     for (int i = 0; i < size; ++i) out[i] = a[i] + b[i];
 }

@@ -1,5 +1,6 @@
 #include "gdn_step.h"
 
+#include "launch.cuh"
 #include "reduction.cuh"
 
 #include <cuda_runtime.h>
@@ -58,7 +59,6 @@ Status gdn_step(float* state, const float* q, const float* k, const float* v,
     }
     gdn_step_kernel<<<heads, warp_threads(value_dim)>>>(
         state, q, k, v, gate, beta, key_heads, key_dim, value_dim, out);
-    return to_status(cudaGetLastError() == cudaSuccess &&
-                     cudaStreamSynchronize(nullptr) == cudaSuccess);
+    return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

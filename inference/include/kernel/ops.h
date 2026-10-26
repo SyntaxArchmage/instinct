@@ -31,6 +31,9 @@ float sigmoid(float x);
 float silu(float x);
 float softplus(float x);
 
+// out[i] = a[i] * b[i].
+void mul(const float* a, const float* b, int size, float* out);
+
 // out[i] = a[i] + b[i].
 void residual_add(const float* a, const float* b, int size, float* out);
 

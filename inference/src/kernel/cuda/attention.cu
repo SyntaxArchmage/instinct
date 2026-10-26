@@ -1,5 +1,6 @@
 #include "attention.h"
 
+#include "launch.cuh"
 #include "reduction.cuh"
 
 #include <cuda_runtime.h>
@@ -111,7 +112,6 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
     const int blocks = static_cast<int>((warps + kMaxWarps - 1) / kMaxWarps);
     kLaunchers[values - 1](q, k, v, q_len, kv_len, heads, kv_heads, head_dim, out,
                            blocks);
-    return to_status(cudaGetLastError() == cudaSuccess &&
-                     cudaStreamSynchronize(nullptr) == cudaSuccess);
+    return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

@@ -1,5 +1,6 @@
 #include "rope.h"
 
+#include "launch.cuh"
 #include "reduction.cuh"
 
 #include <cuda_runtime.h>
@@ -47,7 +48,6 @@ Status rope(float* v, int tokens, int heads, int head_dim, int rot,
     rope_kernel<<<grid, kMaxBlockThreads>>>(v, heads, head_dim, half_rot, cos_table,
                                             sin_table,
                                             static_cast<int>(pairs_per_token));
-    return to_status(cudaGetLastError() == cudaSuccess &&
-                     cudaStreamSynchronize(nullptr) == cudaSuccess);
+    return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

@@ -1,6 +1,7 @@
 #include "linear.h"
 
 #include "kernel/quant.h"
+#include "launch.cuh"
 #include "reduction.cuh"
 
 #include <cuda_fp16.h>
@@ -210,7 +211,7 @@ bool launch_chunked(int seq, const Launch& launch) {
         launch(begin, count);
         if (cudaGetLastError() != cudaSuccess) return false;
     }
-    return cudaStreamSynchronize(nullptr) == cudaSuccess;
+    return launch_ok();
 }
 
 template <typename Unit>

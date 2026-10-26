@@ -12,6 +12,11 @@ constexpr int warp_threads(int count) {
     return rounded < 32 ? 32 : (rounded > kMaxBlockThreads ? kMaxBlockThreads : rounded);
 }
 
+// Blocks needed for `size` independent elements at one element per thread.
+constexpr int block_count(int size) {
+    return (size + kMaxBlockThreads - 1) / kMaxBlockThreads;
+}
+
 // All-lane warp sum; the result is broadcast to every lane.
 __device__ __forceinline__ float warp_sum(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) {

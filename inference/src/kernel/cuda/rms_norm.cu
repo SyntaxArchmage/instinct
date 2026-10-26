@@ -1,5 +1,6 @@
 #include "rms_norm.h"
 
+#include "launch.cuh"
 #include "reduction.cuh"
 
 #include <cuda_runtime.h>
@@ -33,7 +34,6 @@ Status rms_norm(const float* x, const float* weight, int rows, int size, float e
         return Status::Error;
     }
     rms_norm_kernel<<<rows, kMaxBlockThreads>>>(x, weight, size, eps, out);
-    return to_status(cudaGetLastError() == cudaSuccess &&
-                     cudaStreamSynchronize(nullptr) == cudaSuccess);
+    return finish_launch();
 }
 }  // namespace instinct::kernel::cuda
