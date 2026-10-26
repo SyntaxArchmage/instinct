@@ -1,6 +1,7 @@
 #pragma once
 
-#include "runtime/sampler.h"
+#include "frontend/session.h"
+#include "frontend/types.h"
 
 #include <cstdint>
 #include <exception>
@@ -9,13 +10,6 @@
 #include <vector>
 
 namespace instinct::frontend {
-struct SamplingParams {
-    float temperature = 1.0f;
-    int top_k = 0;
-    float top_p = 1.0f;
-    std::uint64_t seed = 0;
-};
-
 struct GenerateRequest {
     const std::int32_t* prompt = nullptr;
     int prompt_len = 0;
@@ -24,66 +18,59 @@ struct GenerateRequest {
     SamplingParams sampling;
 };
 
-struct GenerateResult {
-    std::vector<std::int32_t> tokens;  // generated only; equals logprobs in size
-    std::vector<float> logprobs;
-    bool hit_eos = false;              // false means max_new_tokens was reached
-};
-
-namespace detail {
-// ModelT must provide:
-//   config().vocab_size
-//   new_state()
-//   forward(tokens, seq, ModelState*, logits, error)
-//   decode(token, ModelState*, logits, error)
-template <typename ModelT>
-std::optional<GenerateResult> generate_loop(const ModelT& model, runtime::Sampler& sampler,
-                                            const GenerateRequest& request,
-                                            std::string* error) {
-    auto state = model.new_state();
-    std::vector<float> logits(static_cast<std::size_t>(model.config().vocab_size));
-    if (!model.forward(request.prompt, request.prompt_len, &state, logits.data(), error)) {
-        return std::nullopt;
-    }
-
-    GenerateResult result;
-    result.tokens.reserve(static_cast<std::size_t>(request.max_new_tokens));
-    result.logprobs.reserve(static_cast<std::size_t>(request.max_new_tokens));
-    for (int i = 0; i < request.max_new_tokens; ++i) {
-        const runtime::SampleResult sample =
-            sampler.sample(logits.data(), static_cast<int>(logits.size()));
-        result.tokens.push_back(sample.token);
-        result.logprobs.push_back(sample.logprob);
-        if (request.eos_token >= 0 && sample.token == request.eos_token) {
-            result.hit_eos = true;
-            break;
-        }
-        if (i + 1 == request.max_new_tokens) break;
-        if (!model.decode(sample.token, &state, logits.data(), error)) {
-            return std::nullopt;
-        }
-    }
-    return result;
-}
-}  // namespace detail
-
-// Request validation and SamplingParams -> SamplerConfig mapping live here; the
-// CLI/server only translates transport parameters into GenerateRequest.
-template <typename ModelT>
-std::optional<GenerateResult> generate(const ModelT& model, const GenerateRequest& request,
-                                       std::string* error = nullptr) {
+// Streams each generated token through on_token as soon as it is sampled.
+// Returning false from the callback stops generation; the result's
+// finish_reason is Cancelled unless the token also ended the sequence.
+// Exceptions thrown by the callback propagate to the caller. This is the core
+// loop; generate() below disables streaming.
+template <typename ModelT, typename OnToken>
+std::optional<GenerateResult> generate_stream(const ModelT& model,
+                                              const GenerateRequest& request,
+                                              OnToken&& on_token,
+                                              std::string* error = nullptr) {
     if (request.prompt == nullptr || request.prompt_len <= 0 ||
         request.max_new_tokens <= 0) {
         if (error != nullptr) *error = "invalid prompt or max_new_tokens";
         return std::nullopt;
     }
+    std::optional<Session<ModelT>> session;
     try {
-        runtime::Sampler sampler({request.sampling.temperature, request.sampling.top_k,
-                                  request.sampling.top_p, request.sampling.seed});
-        return detail::generate_loop(model, sampler, request, error);
+        session.emplace(model, request.max_new_tokens, request.eos_token,
+                        request.sampling);
     } catch (const std::exception& exception) {
         if (error != nullptr) *error = exception.what();
         return std::nullopt;
     }
+    if (!session->prefill(request.prompt, request.prompt_len, true, error)) {
+        return std::nullopt;
+    }
+
+    while (!session->finished()) {
+        StepResult step;
+        if (!session->step(&step, error)) return std::nullopt;
+        if (!on_token(step)) break;
+    }
+
+    GenerateResult result;
+    result.tokens = session->tokens();
+    result.logprobs = session->logprobs();
+    if (session->hit_eos()) {
+        result.finish_reason = FinishReason::Eos;
+    } else if (session->finished()) {
+        result.finish_reason = FinishReason::MaxTokens;
+    } else {
+        result.finish_reason = FinishReason::Cancelled;
+    }
+    return result;
+}
+
+// Request validation and SamplingParams -> SamplerConfig mapping live here.
+// This one-shot path is for the CLI/tests; a server can hold a Session per
+// request to use chunked prefill and step-level control.
+template <typename ModelT>
+std::optional<GenerateResult> generate(const ModelT& model, const GenerateRequest& request,
+                                       std::string* error = nullptr) {
+    return generate_stream(
+        model, request, [](const StepResult&) { return true; }, error);
 }
 }  // namespace instinct::frontend

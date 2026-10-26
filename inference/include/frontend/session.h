@@ -1,0 +1,159 @@
+#pragma once
+
+#include "frontend/types.h"
+#include "runtime/sampler.h"
+
+#include <cstdint>
+#include <exception>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace instinct::frontend {
+// One token-ID generation sequence. Prompt chunks are appended with prefill(),
+// then each step() samples one token and advances the model until EOS or
+// max_new_tokens. The model must outlive the Session. The session is not
+// thread-safe and must not be copied.
+//
+// Construction throws std::invalid_argument for invalid max_new_tokens,
+// vocab_size, EOS, or sampling parameters. prefill()/step() return false with
+// a sticky error() after a model failure; caller misuse (wrong order, finished
+// session) is rejected without marking the session failed.
+//
+// ModelT must provide:
+//   config().vocab_size
+//   new_state()
+//   forward(tokens, seq, State*, logits, error)  // logits may be null
+//   decode(token, State*, logits, error)
+template <typename ModelT>
+class Session {
+public:
+    using State = decltype(std::declval<const ModelT&>().new_state());
+
+    Session(const ModelT& model, int max_new_tokens, std::int32_t eos_token,
+            const SamplingParams& sampling)
+        : model_(model),
+          sampler_({sampling.temperature, sampling.top_k, sampling.top_p, sampling.seed}),
+          max_new_tokens_(max_new_tokens),
+          eos_token_(eos_token),
+          vocab_(static_cast<int>(model.config().vocab_size)),
+          state_(model.new_state()),
+          logits_(static_cast<std::size_t>(vocab_)) {
+        if (max_new_tokens_ <= 0) {
+            throw std::invalid_argument("max_new_tokens must be positive");
+        }
+        if (vocab_ <= 0) throw std::invalid_argument("vocab_size must be positive");
+        if (eos_token_ < -1 || eos_token_ >= vocab_) {
+            throw std::invalid_argument("eos_token is out of range");
+        }
+        tokens_.reserve(static_cast<std::size_t>(max_new_tokens_));
+        logprobs_.reserve(static_cast<std::size_t>(max_new_tokens_));
+    }
+
+    // Appends a prompt chunk. Only end_of_prompt=true computes the logits
+    // consumed by step(); intermediate chunks pass false. At least one token
+    // must be in the prompt.
+    bool prefill(const std::int32_t* tokens, int seq, bool end_of_prompt,
+                 std::string* error = nullptr) {
+        if (tokens == nullptr || seq <= 0) return reject(error, "invalid prompt chunk");
+        if (finished_) return reject(error, "session is finished");
+        if (prompt_complete_) return reject(error, "prompt is already complete");
+        try {
+            if (!model_.forward(tokens, seq, &state_,
+                                end_of_prompt ? logits_.data() : nullptr, error)) {
+                return fail(error, error != nullptr && !error->empty() ? *error
+                                                                       : "prefill failed");
+            }
+        } catch (const std::exception& exception) {
+            return fail(error, exception.what());
+        }
+        prompt_complete_ = end_of_prompt;
+        position_ += seq;
+        return true;
+    }
+
+    // Samples the next token. On success result describes it and whether it
+    // terminated generation. The session must have received its final prompt
+    // chunk.
+    bool step(StepResult* result, std::string* error = nullptr) {
+        if (result == nullptr) return reject(error, "null step result");
+        if (finished_) return reject(error, "session is finished");
+        if (!prompt_complete_) return reject(error, "prompt is not complete");
+
+        StepResult sampled;
+        try {
+            const runtime::SampleResult sample =
+                sampler_.sample(logits_.data(), vocab_);
+            sampled.token = sample.token;
+            sampled.logprob = sample.logprob;
+            sampled.hit_eos = eos_token_ >= 0 && sample.token == eos_token_;
+            tokens_.push_back(sample.token);
+            logprobs_.push_back(sample.logprob);
+            sampled.done =
+                sampled.hit_eos ||
+                tokens_.size() >= static_cast<std::size_t>(max_new_tokens_);
+            if (sampled.done) {
+                finished_ = true;
+                hit_eos_ = sampled.hit_eos;
+            } else {
+                if (!model_.decode(sample.token, &state_, logits_.data(), error)) {
+                    return fail(error, error != nullptr && !error->empty() ? *error
+                                                                           : "decode failed");
+                }
+                ++position_;
+            }
+        } catch (const std::exception& exception) {
+            return fail(error, exception.what());
+        }
+        *result = sampled;
+        return true;
+    }
+
+    bool finished() const { return finished_; }
+    bool failed() const { return failed_; }
+    const std::string& error() const { return error_; }
+    bool hit_eos() const { return hit_eos_; }
+    int generated() const { return static_cast<int>(tokens_.size()); }
+    // Tokens fed to the model. The final sampled token is not decoded when
+    // generation ends on EOS or max_new_tokens.
+    int position() const { return position_; }
+    const std::vector<std::int32_t>& tokens() const { return tokens_; }
+    const std::vector<float>& logprobs() const { return logprobs_; }
+
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+    Session(Session&&) = default;
+    Session& operator=(Session&&) = delete;
+
+private:
+    static bool reject(std::string* error, const char* message) {
+        if (error != nullptr) *error = message;
+        return false;
+    }
+
+    bool fail(std::string* error, const std::string& message) {
+        failed_ = true;
+        finished_ = true;
+        error_ = message;
+        if (error != nullptr) *error = message;
+        return false;
+    }
+
+    const ModelT& model_;
+    runtime::Sampler sampler_;
+    int max_new_tokens_;
+    std::int32_t eos_token_;
+    int vocab_;
+    State state_;
+    std::vector<float> logits_;
+    std::vector<std::int32_t> tokens_;
+    std::vector<float> logprobs_;
+    std::string error_;
+    int position_ = 0;
+    bool prompt_complete_ = false;
+    bool finished_ = false;
+    bool failed_ = false;
+    bool hit_eos_ = false;
+};
+}  // namespace instinct::frontend

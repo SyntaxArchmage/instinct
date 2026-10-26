@@ -15,8 +15,13 @@
 #include <string>
 #include <vector>
 
+using instinct::frontend::FinishReason;
 using instinct::frontend::GenerateRequest;
 using instinct::frontend::generate;
+using instinct::frontend::generate_stream;
+using instinct::frontend::SamplingParams;
+using instinct::frontend::Session;
+using instinct::frontend::StepResult;
 using instinct::loader::MappedFile;
 using instinct::models::qwen38::Config;
 using instinct::models::qwen38::Model;
@@ -43,7 +48,7 @@ void check_greedy_decode_oracle(const Model& model, const Config& config) {
     CHECK(result.has_value());
     CHECK(result->tokens.size() == 4);
     CHECK(result->logprobs.size() == 4);
-    CHECK(!result->hit_eos);
+    CHECK(result->finish_reason == FinishReason::MaxTokens);
     for (const float logprob : result->logprobs) CHECK(logprob == 0.0f);
 
     // Each generated token must equal argmax(stateless forward(prompt + prefix)).
@@ -66,7 +71,119 @@ void check_greedy_decode_oracle(const Model& model, const Config& config) {
     CHECK(eos_result.has_value());
     CHECK(eos_result->tokens == expected);
     CHECK(eos_result->logprobs.size() == expected.size());
-    CHECK(eos_result->hit_eos);
+    CHECK(eos_result->finish_reason == FinishReason::Eos);
+}
+
+struct FailingModel {
+    struct State {};
+    Config config() const {
+        Config config;
+        config.vocab_size = 4;
+        return config;
+    }
+    State new_state() const { return {}; }
+    bool forward(const std::int32_t*, int, State*, float*, std::string* error) const {
+        if (error != nullptr) *error = "forward failed";
+        return false;
+    }
+    bool decode(std::int32_t, State*, float*, std::string* error) const {
+        if (error != nullptr) *error = "decode failed";
+        return false;
+    }
+};
+
+void check_session_failure() {
+    const FailingModel model;
+    const std::int32_t prompt[1] = {0};
+    std::string error;
+    Session<FailingModel> session(model, 2, -1, {0.0f, 0, 1.0f, 0});
+    CHECK(!session.prefill(prompt, 1, true, &error));
+    CHECK(session.failed());
+    CHECK(session.finished());
+    CHECK(session.error() == "forward failed");
+    CHECK(session.position() == 0);
+}
+
+void check_session(const Model& model) {
+    const std::int32_t prompt[2] = {1, 2};
+    const SamplingParams sampling{0.0f, 0, 1.0f, 7};
+    const GenerateRequest request{prompt, 2, 4, -1, sampling};
+    std::string error;
+    const auto expected = generate(model, request, &error);
+    CHECK(expected.has_value());
+
+    Session<Model> session(model, 4, -1, sampling);
+    CHECK(session.prefill(prompt, 1, false, &error));
+    CHECK(session.prefill(prompt + 1, 1, true, &error));
+    std::vector<std::int32_t> tokens;
+    std::vector<float> logprobs;
+    while (!session.finished()) {
+        StepResult step;
+        CHECK(session.step(&step, &error));
+        tokens.push_back(step.token);
+        logprobs.push_back(step.logprob);
+    }
+    CHECK(tokens == expected->tokens);
+    CHECK(logprobs == expected->logprobs);
+    CHECK(session.tokens() == tokens);
+    CHECK(session.generated() == 4);
+    CHECK(session.position() == 5);  // the final token is not decoded
+    CHECK(!session.hit_eos());
+
+    StepResult step;
+    CHECK(!session.step(&step, &error));
+    CHECK(error.find("finished") != std::string::npos);
+    CHECK(!session.prefill(prompt, 1, true, &error));
+
+    bool threw = false;
+    try {
+        Session<Model> bad(model, 0, -1, sampling);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+void check_stream(const Model& model) {
+    const std::int32_t prompt[2] = {1, 2};
+    const GenerateRequest request{prompt, 2, 4, -1, {0.0f, 0, 1.0f, 7}};
+    std::string error;
+    const auto expected = generate(model, request, &error);
+    CHECK(expected.has_value());
+
+    std::vector<StepResult> steps;
+    const auto streamed = generate_stream(
+        model, request,
+        [&](const StepResult& step) {
+            steps.push_back(step);
+            return true;
+        },
+        &error);
+    CHECK(streamed.has_value());
+    CHECK(streamed->tokens == expected->tokens);
+    CHECK(streamed->logprobs == expected->logprobs);
+    CHECK(streamed->finish_reason == expected->finish_reason);
+    CHECK(streamed->finish_reason == FinishReason::MaxTokens);
+    CHECK(steps.size() == expected->tokens.size());
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+        CHECK(steps[i].token == expected->tokens[i]);
+        CHECK(steps[i].done == (i + 1 == steps.size()));
+    }
+
+    int calls = 0;
+    const auto stopped = generate_stream(
+        model, request,
+        [&](const StepResult&) {
+            ++calls;
+            return false;
+        },
+        &error);
+    CHECK(stopped.has_value());
+    CHECK(stopped->tokens.size() == 1);
+    CHECK(stopped->logprobs.size() == 1);
+    CHECK(stopped->finish_reason == FinishReason::Cancelled);
+    CHECK(stopped->finish_reason != FinishReason::Eos);
+    CHECK(calls == 1);
 }
 
 void check_sampling(const Model& model) {
@@ -118,6 +235,9 @@ int main() {
         auto model = Model::load(*gguf, file, &error);
         CHECK(model.has_value());
         check_greedy_decode_oracle(*model, config);
+        check_session_failure();
+        check_session(*model);
+        check_stream(*model);
         check_sampling(*model);
         check_errors(*model, config);
     } catch (const std::exception& error) {

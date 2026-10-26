@@ -22,6 +22,7 @@
 | [13-lm-head-quantized.md](13-lm-head-quantized.md) | quantized lm_head：mmap view + per-block dequantize，替代 f32 常驻 | decided |
 | [14-block-quantized-views.md](14-block-quantized-views.md) | FFN 矩阵 quantized view + batched typed linear（attention/GDN 部分由 15 反转） | superseded |
 | [15-attention-gdn-quantized-views.md](15-attention-gdn-quantized-views.md) | attention/GDN 矩阵 quantized view；block 矩阵全部转为 mapping view | decided |
+| [16-serving-session.md](16-serving-session.md) | frontend Session：chunked prefill、step、streaming/cancel；token-ID only | decided |
 
 ## Open questions
 
@@ -40,4 +41,7 @@
 - logits parity 的 prompt 长度 / 多 quant 覆盖与容差收紧（见 09）？
 - repetition / min-p / logit bias 是否加入 sampler（见 12）？
 - sampler 的 RNG state 迁移、跨平台 determinism、top-p 排序优化与 batched sampling（见 12）？
-- tokenizer 依赖（HF `tokenizers` C ABI + `tokenizer.json`）何时批准（见 05）？
+- HTTP/SSE transport 与 OpenAI-compatible schema 何时接入（见 16）？
+- multi-session scheduler / streaming backpressure（见 16）？
+- tokenizer / chat template 如何包裹 Session（见 16），以及 HF `tokenizers` C ABI +
+  `tokenizer.json` 依赖何时批准（见 05）？

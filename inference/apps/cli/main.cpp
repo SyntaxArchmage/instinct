@@ -31,6 +31,7 @@ void usage() {
         "  --top-p P            default 1 (disabled)\n"
         "  --seed S             default 0\n"
         "  --eos ID             default: model EOS; -1 disables\n"
+        "  --stream             print each generated token as it is sampled\n"
         "  --logits-out FILE    dump last-token logits and exit (parity mode)\n");
 }
 
@@ -106,6 +107,7 @@ int main(int argc, char** argv) {
     std::uint64_t seed = 0;
     long eos_token = -1;
     bool eos_set = false;
+    bool stream = false;
     const char* logits_out = nullptr;
 
     for (int i = 1; i < argc; ++i) {
@@ -137,6 +139,8 @@ int main(int argc, char** argv) {
             constexpr long kMaxToken = std::numeric_limits<std::int32_t>::max();
             if (!parse_long(value(), -1, kMaxToken, &eos_token)) return invalid();
             eos_set = true;
+        } else if (std::strcmp(option, "--stream") == 0) {
+            stream = true;
         } else if (std::strcmp(option, "--logits-out") == 0) {
             logits_out = value();
             if (logits_out == nullptr) return invalid();
@@ -206,7 +210,15 @@ int main(int argc, char** argv) {
             static_cast<std::int32_t>(eos_token),
             {static_cast<float>(temperature), static_cast<int>(top_k),
              static_cast<float>(top_p), seed}};
-        const auto result = instinct::frontend::generate(*model, request, &error);
+        const auto print_step = [](const instinct::frontend::StepResult& step) {
+            std::printf("stream: %d %.6f%s\n", step.token, step.logprob,
+                        step.done ? " done" : "");
+            std::fflush(stdout);
+            return true;
+        };
+        const auto result =
+            stream ? instinct::frontend::generate_stream(*model, request, print_step, &error)
+                   : instinct::frontend::generate(*model, request, &error);
         if (!result) {
             std::fprintf(stderr, "generate: %s\n", error.c_str());
             return 1;
@@ -218,7 +230,14 @@ int main(int argc, char** argv) {
         for (const std::int32_t token : result->tokens) std::printf(" %d", token);
         std::printf("\nlogprobs:");
         for (const float logprob : result->logprobs) std::printf(" %.6f", logprob);
-        std::printf("\nfinish: %s\n", result->hit_eos ? "eos" : "max_tokens");
+        const char* finish = "unknown";
+        switch (result->finish_reason) {
+            case instinct::frontend::FinishReason::Eos: finish = "eos"; break;
+            case instinct::frontend::FinishReason::MaxTokens: finish = "max_tokens"; break;
+            case instinct::frontend::FinishReason::Cancelled: finish = "cancelled"; break;
+            case instinct::frontend::FinishReason::None: break;
+        }
+        std::printf("\nfinish: %s\n", finish);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "error: %s\n", error.what());
         return 1;

@@ -1,0 +1,94 @@
+# 16 — serving session 与 streaming
+
+## Context
+
+[05](05-modules-and-host-language.md) 的 frontend 已有 model-agnostic one-shot
+`generate`。serving 需要三件它没有的能力：prompt 分块 prefill、逐 token 输出、以及
+调用方主动停止。tokenizer 尚未批准，因此这里只做 token-ID 级，文本层后续包裹。
+
+## Decision
+
+### 1. Session
+
+`frontend/session.h` 提供单 sequence 的 `Session<ModelT>`：
+
+```cpp
+// Throws std::invalid_argument for invalid config or sampling parameters.
+Session(const ModelT& model, int max_new_tokens, int32_t eos_token,
+        const SamplingParams& sampling);
+
+// prompt 可分块；只有 end_of_prompt=true 的 chunk 计算 logits。
+bool prefill(const int32_t* tokens, int seq, bool end_of_prompt,
+             std::string* error = nullptr);
+// 采样一个 token；必要时 decode 它。
+bool step(StepResult* result, std::string* error = nullptr);
+
+bool finished() const;                // normal end or failure
+bool failed() const;                  // sticky model/sampler failure
+const std::string& error() const;
+bool hit_eos() const;
+int generated() const;
+int position() const;                 // tokens fed to the model
+const std::vector<int32_t>& tokens() const;
+const std::vector<float>& logprobs() const;
+```
+
+`StepResult {token, logprob, hit_eos, done}`。Session 持有 Sampler、ModelState、logits
+与 generated tokens；model 必须 outlive Session。一个 Session 只服务一条 sequence，
+不线程安全；move 保留，copy 删除。
+
+错误边界：构造函数的配置错误抛 `std::invalid_argument`；`prefill`/`step` 用
+bool + `error`，模型/sampler 失败置 `failed()` 与 sticky `error()`，调用顺序错误只
+拒绝、不标记 failed。失败后 Session 进入 terminal 状态，state/history 不保证可继续，
+调用方应丢弃；step 失败时 `tokens()` 可能已包含最后一个未成功 decode 的 token。
+
+### 2. generate / generate_stream
+
+`generate` 与新增的 `generate_stream` 共用同一个 Session 循环：
+
+```cpp
+template <typename ModelT, typename OnToken>
+std::optional<GenerateResult> generate_stream(
+    const ModelT& model, const GenerateRequest& request, OnToken&& on_token,
+    std::string* error = nullptr);
+```
+
+`on_token` 接收 `const StepResult&`，返回 `false` 表示停止；停止前已采样的 token 仍计入
+结果。callback 抛出的异常向调用方传播。`GenerateResult.finish_reason` 是
+`FinishReason {None, Eos, MaxTokens, Cancelled}`；`generate` 是 callback 恒 true 的
+one-shot 包装，供 CLI/tests 使用。server 可直接持有每 request 一个 Session 以使用
+chunked prefill 与 step 级控制。
+
+### 3. CLI
+
+`instinct-cli --stream` 使用 `generate_stream`，每个 token 立即打印
+`stream: <token> <logprob> [done]` 并 flush stdout；最终打印完整 tokens/logprobs 与
+finish reason。
+
+## Tradeoffs
+
+- 单 sequence、无 batching/scheduler；HTTP/SSE 层需要在每个 request 持有一个 Session。
+- Session 是 frontend 的 single-sequence facade；M4 scheduler 负责多 sequence 调度与
+  block manager，`ModelState` ownership 何时迁移到 runtime allocator 见 OPEN。
+- callback 是同步的；慢客户端会拖住 generation，后续需要 backpressure/异步队列。
+- 取消只在 token 边界生效；当前 token 的 prefill/decode 不可中断。
+- `position()` 由 Session 自己维护：prefill 加 seq，成功 decode 加 1；max_new_tokens
+  或 EOS 结束时最后采样的 token 没有 decode，因此比 prompt+generated 少 1。
+- 只支持 token-ID；tokenizer/chat template 接入前，外部客户端不能直接给文本。
+
+## Rejected alternatives
+
+| 方案 | 否决原因 |
+|---|---|
+| 只保留 one-shot `generate` | 无法 streaming、chunked prompt 或取消 |
+| 先做 HTTP/SSE server | tokenizer 未批准，协议层没有可用的文本输入 |
+| Session 内加锁/线程安全 | state 属于一条 sequence；并发应由每请求一个 Session + scheduler 负责 |
+| callback 返回 void | 调用方无法主动停止，serving 无法取消 |
+
+## OPEN
+
+- HTTP/SSE transport 与 OpenAI-compatible schema 何时接入。
+- tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
+- per-request Session 生命周期、streaming backpressure 与取消延迟。
+- M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
+- continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。

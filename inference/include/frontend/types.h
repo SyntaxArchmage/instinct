@@ -1,0 +1,34 @@
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+namespace instinct::frontend {
+struct SamplingParams {
+    float temperature = 1.0f;
+    int top_k = 0;
+    float top_p = 1.0f;
+    std::uint64_t seed = 0;
+};
+
+// One sampled token plus whether it terminated the sequence.
+struct StepResult {
+    std::int32_t token = 0;
+    float logprob = 0.0f;
+    bool hit_eos = false;  // this token is the configured EOS
+    bool done = false;     // hit_eos or max_new_tokens reached
+};
+
+enum class FinishReason {
+    None,
+    Eos,
+    MaxTokens,
+    Cancelled,
+};
+
+struct GenerateResult {
+    std::vector<std::int32_t> tokens;  // generated only; equals logprobs in size
+    std::vector<float> logprobs;
+    FinishReason finish_reason = FinishReason::None;
+};
+}  // namespace instinct::frontend
