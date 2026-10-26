@@ -23,10 +23,12 @@
 | [14-block-quantized-views.md](14-block-quantized-views.md) | FFN 矩阵 quantized view + batched typed linear（attention/GDN 部分由 15 反转） | superseded |
 | [15-attention-gdn-quantized-views.md](15-attention-gdn-quantized-views.md) | attention/GDN 矩阵 quantized view；block 矩阵全部转为 mapping view | decided |
 | [16-serving-session.md](16-serving-session.md) | frontend Session：chunked prefill、step、streaming/cancel；token-ID only | decided |
+| [17-parallel-linear.md](17-parallel-linear.md) | kernel 内部 thread pool；linear 按 output row 并行，bitwise 不变 | decided |
 
 ## Open questions
 
 - 第一个 CUDA operator 选哪个（`linear` / `rms_norm` / `attention`）？
+- CUDA backend 的权重常驻、allocator 与 stream 设计（见 08）？
 - C ABI 版本化：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
 - `benchmark-tool` 是否需要 `baseline` 子命令，还是性能基线完全留给 shell 脚本？
 - weight binding 的 dequantized block cache 策略（见 10）？
@@ -42,6 +44,7 @@
 - repetition / min-p / logit bias 是否加入 sampler（见 12）？
 - sampler 的 RNG state 迁移、跨平台 determinism、top-p 排序优化与 batched sampling（见 12）？
 - HTTP/SSE transport 与 OpenAI-compatible schema 何时接入（见 16）？
+- CPU thread pool 的线程数/affinity、多 Session admission，以及 attention/norm 并行与 SIMD 双路径（见 17）？
 - multi-session scheduler / streaming backpressure（见 16）？
 - tokenizer / chat template 如何包裹 Session（见 16），以及 HF `tokenizers` C ABI +
   `tokenizer.json` 依赖何时批准（见 05）？

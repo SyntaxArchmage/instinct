@@ -137,27 +137,28 @@ state `[n_v_heads, key_dim, value_dim]`。`gdn_block` 接收 `past`，环下标�
 真实 Qwen3.8-27B Q4_0：
 
 ```text
-单次 forward，seq=1（CLI prompt 1 token）：23.3 s，peak RSS 14.9 GB
-单次 forward，seq=4（4-token logits dump）：45.3 s，peak RSS 14.8 GB
+单次 forward，seq=1（CLI prompt 1 token，first-token）：1.2 s，peak RSS 14.8 GB
+单次 forward，seq=4（4-token logits dump）：1.7 s，peak RSS 14.65 GB
 匿名内存峰值约 66 MiB（BlockWeights 小向量 + state + activation buffers）
 其余约为 mmap file-backed pages，可回收
 ```
 
 所有 block 矩阵（FFN、attention、GDN）都保持 quantized view；每个矩阵对 `[seq, in]`
 一次调用 batched typed linear，每个 weight block 只 dequantize 一次并复用到 ≤8 个
-sequence rows，因此 logits 与 f32 materialization 路径 bitwise 相同。相比 FFN-only
-版本（seq=1 24.4 s / seq=4 47.7 s），两档再快约 5%，RSS 少约 0.9 GB；相比最初
-f32 block 版本（27.0 s / 52.4 s），两档快约 14%，RSS 少约 1.9 GB。逐 token 调 typed
-linear 的中间版本在 seq=4 退化到 70.8 s，已被 batched 路径取代（见
-[14](14-block-quantized-views.md)）。
+sequence rows，因此 logits 与 f32 materialization 路径 bitwise 相同。相比最初的
+f32 block 版本（seq=1 27.0 s / seq=4 52.4 s），quantized view 把串行路径降到
+23.3 s / 45.3 s，RSS 少约 1.9 GB；[17](17-parallel-linear.md) 的 CPU row-parallel
+linear（128 total threads）再把两档压到 1.2 s / 1.7 s（约 20x / 27x），logits bitwise
+不变。逐 token 调 typed linear 的中间版本在 seq=4 退化到 70.8 s，已被 batched 路径
+取代（见 [14](14-block-quantized-views.md)）。
 
-lm_head 单独 warm 重复测量（Q4_0 `[248320, 5120]`，单核 EPYC 9534）：quantized
-per-block dequantize 0.95 s/forward；同一权重常驻 f32 时 0.43 s/forward。4-token dump
-从 f32 head 的历史 ~55.4 s 降到 ~45.3 s，收益来自 lm_head 与全部 block 矩阵的
-quantized view；单次 forward 仍由 64 层 block 的 per-block dequant 与 compute 主导。
+lm_head 单独 warm 重复测量（Q4_0 `[248320, 5120]`，单核 EPYC 9534，串行路径）：
+quantized per-block dequantize 0.95 s/forward；同一权重常驻 f32 时 0.43 s/forward。
+并行后该测量只保留作 head 路径的历史对照；端到端数字以本节为准。
 
-每次 forward 仍要逐 block dequantize 所有矩阵；这是 correctness path，不是可服务的
-性能路径。复用的 `BlockWeights` 只保留小向量，不再有 per-layer f32 权重副本。
+每次 forward 仍要逐 block dequantize 所有矩阵；CPU 并行让 reference 可服务，但最终
+吞吐仍要靠 CUDA backend。复用的 `BlockWeights` 只保留小向量，不再有 per-layer f32
+权重副本。
 
 End-to-end last-token parity 由
 [`benchmark/compare_logits.sh`](../../benchmark/compare_logits.sh) 驱动；基线数字、top-1
@@ -169,8 +170,10 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   32 GiB（34.36 GB），vector capacity worst-case ~64 GiB。这是 dense、per-layer 的
   cache，没有 paged block manager 或 eviction。
 - GDN state 固定约 159 MB；这是 GDN 相对 full attention 的长上下文优势。
-- decode 每次 forward 仍要逐 block dequantize 所有矩阵并完成 block compute（seq=1 约
-  23.3 s）；block cache 才是下一步性能路径。
+- decode 每次 forward 仍要逐 block dequantize 所有矩阵并完成 block compute（first-token
+  seq=1 约 1.2 s，CPU pool）；长 context decode 的 attention 仍串行，见 17。
+  CUDA backend 才是下一步吞吐路径。
+- CPU thread pool 是进程级全局状态；多个 Session/进程同时推进会 oversubscribe（见 17）。
 - stateless prefill 逐层释放 cache，峰值只保留当前层；stateful decode 保留全部层。
 - 所有 block matrix 的 `MatrixView` 都是 non-owning：`MappedFile` 必须比 `Model`
   活得久（见 14、15）。
@@ -180,7 +183,7 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 - block 函数在配置/权重不变量被破坏时抛异常（binding 已排除这些情况）；
   `Model::forward` 的 bool + `error` 契约只覆盖运行时输入与序列错误。
 - lm_head 不再长期占 5.1 GB；代价是每个需要 logits 的 forward 都要重新 dequantize head
-  （实测 head matmul 0.95 s vs 常驻 f32 0.43 s；端到端收益来自 load 与 RSS，见 §5）。
+  （串行对照 0.95 s vs 常驻 f32 0.43 s；并行后的端到端见 §5）。
 - 只返回最后一个 token 的 logits，不返回整段 `[seq, vocab]`。
 - binding/residency 策略仍写在 `Model::forward` 里；后续 runtime 可能需要上移。
 
@@ -203,4 +206,5 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 - binding/residency 策略是否从 `Model::forward` 上移到 runtime driver。
 - tied embedding 的支持方式。
 - block views / batched linear 见 [15](15-attention-gdn-quantized-views.md) OPEN；
-  block cache 见 [10](10-weight-binding.md) OPEN。
+  CPU 并行与 attention 并行见 [17](17-parallel-linear.md) OPEN；block cache 见
+  [10](10-weight-binding.md) OPEN。

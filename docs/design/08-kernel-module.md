@@ -73,7 +73,7 @@ inference/include/kernel/
   kernel.h     # types + Backend + inline host API
 inference/src/kernel/
   dispatch.cpp # cpu_backend / cuda_backend / select_backend
-  cpu/         # reference：ops.cpp, dequant.cpp
+  cpu/         # reference：ops.cpp, dequant.cpp, thread_pool.cpp
   cuda/        # 手写 CUDA（后续）
   vendor/      # 上游 kernel 适配（后续）
   croqtile/    # .co 产物 + launcher（后续）
@@ -95,7 +95,9 @@ dequantize 到栈上 buffer：single-row 时立即累加；batched 时每个 blo
 一次，复用到 ≤8 个 sequence rows，per-output 累加顺序与 single-row 相同（bitwise
 一致）。不物化 f32 行或矩阵，也不需要 caller scratch。reference 语义是**精确 f32
 activations**；把 activation 量化成 Q8 的 backend（ggml vec_dot / CUDA dp4a）只做
-tolerance parity，不承诺 bitwise。
+tolerance parity，不承诺 bitwise。CPU backend 的 `linear` 在超过 work threshold 时按
+output row 使用 kernel-internal thread pool（[17](17-parallel-linear.md)），每个 row 的
+dequantize 与 reduction 顺序不变，bitwise 与串行一致。
 
 规则：**只加入被 block 或 model-level assembly 实际使用、且有 parity 测试的算子**；
 fused op 在测量证明需要后再加。
@@ -105,8 +107,9 @@ fused op 在测量证明需要后再加。
 - 指针 + `long` 维度，MVP 仅 contiguous。
 - 权重 `[out, in]` row-major；量化类型用 `int32` enum（与 GGUF 一致）。
 - `ik_stream` 是 opaque handle；CPU 后端忽略。
-- 算子内部**不分配内存**；`attention` / `gdn_step` 的 workspace 由调用方提供，
-  `linear` 的 per-block buffer 在栈上。后续可能由 runtime 统一传 workspace。
+- 算子内部**不分配内存**（CPU backend 初始化 thread pool 的一次性分配除外）；
+  `attention` / `gdn_step` 的 workspace 由调用方提供，`linear` 的 per-block buffer 在
+  栈上。后续可能由 runtime 统一传 workspace。
 - 错误：C ABI 返回 `ik_status`；C++ host API 在 `IK_OK` 之外抛异常。
 
 ### 7. 数值与测试
@@ -167,4 +170,5 @@ CI：CPU job 构建并跑 host tests；GPU job 构建 CUDA 并跑 parity。
 ## OPEN
 
 - 第一个 CUDA op 选哪个（`linear` / `rms_norm` / `attention`）？
+- CUDA backend 的权重常驻、allocator 与 stream 设计。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？

@@ -59,6 +59,8 @@ struct QuantFixture {
     int byte_mul;
 };
 
+constexpr QuantFixture kQ4_0{2, 0x38, 37, 11, 5};
+
 std::vector<std::uint8_t> quant_matrix(const QuantFixture& fixture, int out_dim,
                                        int in_dim) {
     const std::int32_t type = fixture.type;
@@ -114,7 +116,7 @@ void check_quantized_linear() {
         }
     };
     const QuantFixture fixtures[] = {
-        {2, 0x38, 37, 11, 5},   // Q4_0
+        kQ4_0,
         {3, 0x38, 31, 7, 3},    // Q4_1
         {8, 0x34, 29, 13, 7},   // Q8_0
         {13, 0x38, 23, 17, 11},  // Q5_K
@@ -171,11 +173,66 @@ void check_quantized_linear() {
     CHECK(!linear(q4.data(), 2, x.data(), 2, out_dim, in_dim, nullptr));
 }
 
-#ifdef INSTINCT_HAVE_BENCHMARK
-using benchmark::testing::make_pattern;
+// Independent serial reduction with the same four-lane order as the kernel.
+float dot_serial(const float* a, const float* b, int n) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+    }
+    for (; i < n; ++i) s0 += a[i] * b[i];
+    return (s0 + s1) + (s2 + s3);
+}
+
+// Work at or above the parallel threshold must match a serial dot exactly,
+// including the batched form and f32 weights.
+void check_parallel_linear() {
+    constexpr int out_dim = 1024;
+    constexpr int in_dim = 512;
+    const auto matrix = quant_matrix(kQ4_0, out_dim, in_dim);
+    const auto x = pattern(in_dim, 7, 3, 17, 8.0f);
+    std::vector<float> actual(out_dim);
+    CHECK(linear(matrix.data(), kQ4_0.type, x.data(), out_dim, in_dim, actual.data()));
+
+    std::vector<float> f32_weights(static_cast<std::size_t>(out_dim) * in_dim);
+    CHECK(dequantize(kQ4_0.type, matrix.data(), f32_weights.size(),
+                     f32_weights.data()));
+    for (int o = 0; o < out_dim; ++o) {
+        CHECK(actual[o] ==
+              dot_serial(f32_weights.data() + static_cast<std::size_t>(o) * in_dim,
+                         x.data(), in_dim));
+    }
+
+    const auto x_rows = pattern(static_cast<std::size_t>(2) * in_dim, 5, 9, 13, 6.0f);
+    std::vector<float> batch(static_cast<std::size_t>(2) * out_dim);
+    CHECK(linear(matrix.data(), kQ4_0.type, x_rows.data(), 2, out_dim, in_dim,
+                 batch.data()));
+    for (int t = 0; t < 2; ++t) {
+        for (int o = 0; o < out_dim; ++o) {
+            CHECK(batch[static_cast<std::size_t>(t) * out_dim + o] ==
+                  dot_serial(f32_weights.data() + static_cast<std::size_t>(o) * in_dim,
+                             x_rows.data() + static_cast<std::size_t>(t) * in_dim,
+                             in_dim));
+        }
+    }
+
+    std::vector<float> f32_out(out_dim);
+    linear(f32_weights.data(), x.data(), out_dim, in_dim, f32_out.data());
+    for (int o = 0; o < out_dim; ++o) {
+        CHECK(f32_out[o] ==
+              dot_serial(f32_weights.data() + static_cast<std::size_t>(o) * in_dim,
+                         x.data(), in_dim));
+    }
+}
 
 // Operator-level parity against the ggml reference. Tolerances are explicit per
 // operator: f32 sums and transcendentals differ in the last bits.
+#ifdef INSTINCT_HAVE_BENCHMARK
+using benchmark::testing::make_pattern;
+
 void check_against_reference() {
     {
         const std::vector<float> x = {1.0f, -2.0f, 3.5f, 0.25f, -0.75f, 4.0f, -1.0f, 2.0f};
@@ -448,6 +505,7 @@ int main() {
         expect_near(v[3], 2.0 * std::sin(0.02) + 4.0 * std::cos(0.02), "rope[3]");
 
         check_quantized_linear();
+        check_parallel_linear();
 #ifdef INSTINCT_HAVE_BENCHMARK
         check_against_reference();
 #endif

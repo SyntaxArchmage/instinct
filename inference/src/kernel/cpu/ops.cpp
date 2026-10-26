@@ -2,12 +2,34 @@
 
 #include "kernel/dequant.h"
 
+#include "thread_pool.h"
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 
 namespace instinct::kernel {
 namespace {
+constexpr std::size_t kParallelWork = 1u << 18;
+
+// Runs contiguous row ranges on the pool once a matrix is large enough to
+// amortize the fork/join. Small matrices stay on the calling thread.
+template <typename Fn>
+void run_rows(const void* context, int begin, int end) {
+    (*static_cast<const Fn*>(context))(begin, end);
+}
+
+template <typename Fn>
+void parallel_rows(int rows, int cols, int repeat, const Fn& fn) {
+    const std::size_t work = static_cast<std::size_t>(rows) *
+                             static_cast<std::size_t>(cols) *
+                             static_cast<std::size_t>(repeat);
+    if (work >= kParallelWork) {
+        ThreadPool::instance().parallel_for(rows, &fn, &run_rows<Fn>);
+    } else {
+        fn(0, rows);
+    }
+}
 // Row byte size of a quantized matrix whose contiguous axis is `columns`.
 bool quant_row_bytes(std::int32_t type, int columns, std::size_t* row_bytes) {
     if (columns <= 0) return false;
@@ -84,18 +106,22 @@ bool linear_gemv(const void* w, std::int32_t w_type, const float* x, int out_dim
 
     QuantMatrix matrix;
     if (!matrix.resolve(w, w_type, in_dim)) return false;
-    float dequantized[kMaxDequantBlock];
-    for (int o = 0; o < out_dim; ++o) {
-        const std::uint8_t* row = matrix.weight + static_cast<std::size_t>(o) * matrix.row_bytes;
-        DotAccumulator accumulator;
-        for (int b = 0; b < matrix.blocks; ++b) {
-            matrix.dequant_block(row + static_cast<std::size_t>(b) * matrix.block_bytes,
-                                 dequantized);
-            accumulator.add(x + static_cast<std::size_t>(b) * matrix.block, dequantized,
-                            matrix.block);
+    auto rows = [&](int begin, int end) {
+        float dequantized[kMaxDequantBlock];
+        for (int o = begin; o < end; ++o) {
+            const std::uint8_t* row =
+                matrix.weight + static_cast<std::size_t>(o) * matrix.row_bytes;
+            DotAccumulator accumulator;
+            for (int b = 0; b < matrix.blocks; ++b) {
+                matrix.dequant_block(
+                    row + static_cast<std::size_t>(b) * matrix.block_bytes, dequantized);
+                accumulator.add(x + static_cast<std::size_t>(b) * matrix.block,
+                                dequantized, matrix.block);
+            }
+            y[o] = accumulator.sum();
         }
-        y[o] = accumulator.sum();
-    }
+    };
+    parallel_rows(out_dim, in_dim, 1, rows);
     return true;
 }
 
@@ -108,29 +134,33 @@ bool linear_quantized_batch(const void* w, std::int32_t w_type, const float* x, 
                             int out_dim, int in_dim, float* y) {
     QuantMatrix matrix;
     if (!matrix.resolve(w, w_type, in_dim)) return false;
-    float dequantized[kMaxDequantBlock];
-    for (int t0 = 0; t0 < seq; t0 += kLinearTile) {
-        const int tile = seq - t0 < kLinearTile ? seq - t0 : kLinearTile;
-        for (int o = 0; o < out_dim; ++o) {
+    auto rows = [&](int begin, int end) {
+        float dequantized[kMaxDequantBlock];
+        for (int o = begin; o < end; ++o) {
             const std::uint8_t* row =
                 matrix.weight + static_cast<std::size_t>(o) * matrix.row_bytes;
-            DotAccumulator accumulators[kLinearTile];
-            for (int b = 0; b < matrix.blocks; ++b) {
-                matrix.dequant_block(row + static_cast<std::size_t>(b) * matrix.block_bytes,
-                                     dequantized);
+            for (int t0 = 0; t0 < seq; t0 += kLinearTile) {
+                const int tile = seq - t0 < kLinearTile ? seq - t0 : kLinearTile;
+                DotAccumulator accumulators[kLinearTile];
+                for (int b = 0; b < matrix.blocks; ++b) {
+                    matrix.dequant_block(
+                        row + static_cast<std::size_t>(b) * matrix.block_bytes,
+                        dequantized);
+                    for (int t = 0; t < tile; ++t) {
+                        const float* xb =
+                            x + static_cast<std::size_t>(t0 + t) * in_dim +
+                            static_cast<std::size_t>(b) * matrix.block;
+                        accumulators[t].add(xb, dequantized, matrix.block);
+                    }
+                }
                 for (int t = 0; t < tile; ++t) {
-                    const float* xb =
-                        x + static_cast<std::size_t>(t0 + t) * in_dim +
-                        static_cast<std::size_t>(b) * matrix.block;
-                    accumulators[t].add(xb, dequantized, matrix.block);
+                    y[static_cast<std::size_t>(t0 + t) * out_dim + o] =
+                        accumulators[t].sum();
                 }
             }
-            for (int t = 0; t < tile; ++t) {
-                y[static_cast<std::size_t>(t0 + t) * out_dim + o] =
-                    accumulators[t].sum();
-            }
         }
-    }
+    };
+    parallel_rows(out_dim, in_dim, seq, rows);
     return true;
 }
 }  // namespace
@@ -143,10 +173,15 @@ void rms_norm(const float* x, const float* weight, int size, float eps, float* o
 }
 
 void linear(const float* w, const float* x, int out_dim, int in_dim, float* y) {
-    for (int o = 0; o < out_dim; ++o) {
-        const float* row = w + static_cast<std::size_t>(o) * static_cast<std::size_t>(in_dim);
-        y[o] = dot(row, x, static_cast<std::size_t>(in_dim));
-    }
+    if (out_dim <= 0 || in_dim <= 0) return;
+    auto rows = [&](int begin, int end) {
+        for (int o = begin; o < end; ++o) {
+            const float* row =
+                w + static_cast<std::size_t>(o) * static_cast<std::size_t>(in_dim);
+            y[o] = dot(row, x, static_cast<std::size_t>(in_dim));
+        }
+    };
+    parallel_rows(out_dim, in_dim, 1, rows);
 }
 
 bool linear(const void* w, std::int32_t w_type, const float* x, int out_dim, int in_dim,
@@ -163,14 +198,18 @@ bool linear(const void* w, std::int32_t w_type, const float* x, int seq, int out
     if (seq == 1) return linear_gemv(w, w_type, x, out_dim, in_dim, y);
     if (w_type == kTypeF32) {
         const auto* weights = static_cast<const float*>(w);
-        for (int o = 0; o < out_dim; ++o) {
-            const float* row = weights + static_cast<std::size_t>(o) * in_dim;
-            for (int t = 0; t < seq; ++t) {
-                y[static_cast<std::size_t>(t) * out_dim + o] =
-                    dot(row, x + static_cast<std::size_t>(t) * in_dim,
-                        static_cast<std::size_t>(in_dim));
+        auto rows = [&](int begin, int end) {
+            for (int o = begin; o < end; ++o) {
+                const float* row =
+                    weights + static_cast<std::size_t>(o) * in_dim;
+                for (int t = 0; t < seq; ++t) {
+                    y[static_cast<std::size_t>(t) * out_dim + o] =
+                        dot(row, x + static_cast<std::size_t>(t) * in_dim,
+                            static_cast<std::size_t>(in_dim));
+                }
             }
-        }
+        };
+        parallel_rows(out_dim, in_dim, seq, rows);
         return true;
     }
     return linear_quantized_batch(w, w_type, x, seq, out_dim, in_dim, y);

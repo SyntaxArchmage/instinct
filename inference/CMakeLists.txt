@@ -1,11 +1,14 @@
+find_package(Threads REQUIRED)
+
 # Target names: libraries/tests snake_case, executables kebab-case.
 add_library(instinct_loader STATIC src/loader/gguf.cpp src/loader/file.cpp)
 target_include_directories(instinct_loader PUBLIC include)
 target_link_libraries(instinct_loader PRIVATE instinct_warnings)
 
-add_library(instinct_kernel STATIC src/kernel/dequant.cpp src/kernel/ops.cpp)
+add_library(instinct_kernel STATIC src/kernel/cpu/dequant.cpp src/kernel/cpu/ops.cpp
+                                   src/kernel/cpu/thread_pool.cpp)
 target_include_directories(instinct_kernel PUBLIC include)
-target_link_libraries(instinct_kernel PRIVATE instinct_warnings)
+target_link_libraries(instinct_kernel PRIVATE Threads::Threads instinct_warnings)
 
 add_library(instinct_runtime STATIC src/runtime/sampler.cpp)
 target_include_directories(instinct_runtime PUBLIC include)

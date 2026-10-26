@@ -31,7 +31,7 @@ instinct/
 │   │                              # kernel/: abi.h + kernel.h (types, Backend, inline API)
 │   ├── src/{kernel,loader,runtime,scheduler,frontend}/
 │   │   └── kernel/{cpu,cuda,vendor,croqtile}/
-│   │                              # operators only; see 08-kernel-module.md
+│   │                              # cpu: operators + thread pool; see 08-kernel-module.md
 │   ├── models/<model-id>/              # 每模型：config + block 组合 + kernel plan
 │   │                              # 不放 operator；只组合 kernel/ 提供的算子
 │   ├── apps/{cli,server,gguf-inspect}/ # inspect: dev tool
