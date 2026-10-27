@@ -65,12 +65,28 @@ void check_linear() {
                  "cuda linear chunked seq");
     check_parity(weight, instinct::test::kQ4_0, out_dim, in_dim, 9,
                  "cuda linear q4_0 seq9");
+    // Units not divisible by the four units a quad warp covers, including the
+    // single-unit case, exercise unit slots that have no unit.
+    check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(16) * 288),
+                 instinct::test::kQ4_0, 16, 288, 3, "cuda linear q4_0 unit tail");
+    check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(16) * 288),
+                 instinct::test::kQ4_0, 16, 288, 4,
+                 "cuda linear q4_0 unit tail seq4");
+    check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(8) * 96),
+                 instinct::test::kQ4_0, 8, 96, 2, "cuda linear q4_0 three units");
+    check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(8) * 32),
+                 instinct::test::kQ4_0, 8, 32, 2, "cuda linear q4_0 one unit");
     check_parity(instinct::test::f32_data(
                      static_cast<std::size_t>(32) * 512, 7, 3),
                  instinct::kernel::kTypeF32, 32, 512, 2, "cuda linear f32");
+    check_parity(instinct::test::f32_data(static_cast<std::size_t>(16) * 288, 7, 3),
+                 instinct::kernel::kTypeF32, 16, 288, 2, "cuda linear f32 unit tail");
     check_parity(instinct::test::q4_1_data(
                      static_cast<std::size_t>(32) * 512),
                  instinct::kernel::kTypeQ4_1, 32, 512, 2, "cuda linear q4_1");
+    check_parity(instinct::test::q4_1_data(static_cast<std::size_t>(16) * 288),
+                 instinct::kernel::kTypeQ4_1, 16, 288, 2,
+                 "cuda linear q4_1 unit tail");
     check_parity(instinct::test::q4_1_data(32), instinct::kernel::kTypeQ4_1, 1, 32,
                  65536, "cuda linear q4_1 chunked seq");
     check_parity(instinct::test::q6_k_data(

@@ -21,13 +21,33 @@ __device__ __forceinline__ int unpack_q4(const std::uint8_t* qs, int lane) {
     return (lane < 16) ? (byte & 0x0F) : (byte >> 4);
 }
 
+// Quad linear mapping for 32-element units: four units per warp, eight lanes
+// per unit. Lane `pair` (0..7) of a unit owns the aligned qs word at 2*pair,
+// i.e. elements {2p, 2p+1, 2p+kSize/2, 2p+kSize/2+1}; quad_value returns them
+// in that order, already scaled. One warp load then covers four units' qs
+// words instead of one.
+__device__ __forceinline__ void unpack_q4_word(const std::uint8_t* qs, int pair,
+                                               int (&q)[4]) {
+    const std::uint16_t bytes =
+        *reinterpret_cast<const std::uint16_t*>(qs + 2 * pair);
+    const auto low = static_cast<std::uint8_t>(bytes);
+    const auto high = static_cast<std::uint8_t>(bytes >> 8);
+    q[0] = low & 0x0F;
+    q[1] = high & 0x0F;
+    q[2] = low >> 4;
+    q[3] = high >> 4;
+}
+
 struct F32Tile {
     static constexpr int kSize = 32;
     static constexpr int kBytes = kSize * static_cast<int>(sizeof(float));
-    static_assert(kSize == 32, "warp_value assumes one 32-element group");
 
-    __device__ static float warp_value(const std::uint8_t* tile, int lane, int) {
-        return reinterpret_cast<const float*>(tile)[lane];
+    __device__ static float4 quad_value(const std::uint8_t* tile, int pair) {
+        const float* values = reinterpret_cast<const float*>(tile);
+        const float2 low = *reinterpret_cast<const float2*>(values + 2 * pair);
+        const float2 high =
+            *reinterpret_cast<const float2*>(values + 2 * pair + kSize / 2);
+        return make_float4(low.x, low.y, high.x, high.y);
     }
 };
 
@@ -39,6 +59,16 @@ struct Q4_0Block {
     __device__ static float warp_value(const std::uint8_t* block, int lane, int) {
         const int q = unpack_q4(block + 2, lane);
         return load_f16(block) * static_cast<float>(q - 8);
+    }
+
+    __device__ static float4 quad_value(const std::uint8_t* block, int pair) {
+        const float d = load_f16(block);
+        int q[4];
+        unpack_q4_word(block + 2, pair, q);
+        return make_float4(d * static_cast<float>(q[0] - 8),
+                           d * static_cast<float>(q[1] - 8),
+                           d * static_cast<float>(q[2] - 8),
+                           d * static_cast<float>(q[3] - 8));
     }
 };
 
@@ -52,6 +82,16 @@ struct Q4_1Block {
         const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(block));
         const int q = unpack_q4(block + 4, lane);
         return dm.x * static_cast<float>(q) + dm.y;
+    }
+
+    __device__ static float4 quad_value(const std::uint8_t* block, int pair) {
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(block));
+        int q[4];
+        unpack_q4_word(block + 4, pair, q);
+        return make_float4(dm.x * static_cast<float>(q[0]) + dm.y,
+                           dm.x * static_cast<float>(q[1]) + dm.y,
+                           dm.x * static_cast<float>(q[2]) + dm.y,
+                           dm.x * static_cast<float>(q[3]) + dm.y);
     }
 };
 
