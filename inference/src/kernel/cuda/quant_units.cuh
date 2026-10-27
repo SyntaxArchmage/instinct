@@ -122,16 +122,4 @@ struct Q6_KBlock {
         return load_f16(block + 208) * scale * static_cast<float>(q);
     }
 };
-
-// One warp per unit: lane owns element group*32 + lane of every group.
-template <typename Unit>
-__device__ __forceinline__ float warp_dot(const std::uint8_t* unit, const float* x,
-                                          int lane) {
-    float dot = 0.0f;
-#pragma unroll
-    for (int group = 0; group < Unit::kSize / 32; ++group) {
-        dot += Unit::warp_value(unit, lane, group) * x[group * 32 + lane];
-    }
-    return dot;
-}
 }  // namespace instinct::kernel::cuda

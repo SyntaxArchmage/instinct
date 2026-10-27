@@ -173,12 +173,14 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `[out_dim, in_dim]`（quantized 或 F32），x/y 是 device pointer；当前 `w_type` 实现
   F32、Q4_0、Q4_1、Q5_K 与 Q6_K，其他类型返回 `Status::Unsupported`。
   F32/Q4_0/Q4_1/Q5_K/Q6_K 都走 warp-per-output-element：每 warp 一个 output row，
-  lane l 负责每个 32-element group 的第 l 个元素；grid = `(ceil(out_dim / 8),
-  seq-chunk)`，一个 CUDA block 8 warps。
+  lane l 负责每个 32-element group 的第 l 个元素；一个 warp 同时算最多 4 个连续
+  token（`kTokensPerWarp`），weight unit 只读一次，full tile 无 per-token guard，
+  tail <4 走单 token launch；grid = `(ceil(out_dim / 8), tokens / 4)`，一个 CUDA
+  block 8 warps。T=4 为 H800 smoke 调优值；去掉 tail guard 后 T=8 无进一步收益。
   Q4_1 的 quant block 只有一个 32-element group；F32 的 dequant geometry 是
   1 element/block，改用 CUDA-local 的 32-element tile（`F32Tile`）。通用机制的约束是
-  unit trait 的 `warp_dot` 覆盖 `kSize/32` 个 32-element group，row stride 为
-  `in_dim/kSize*kBytes`。seq 超过 grid.y 上限时内部拆分；in_dim 不是类型 unit（32 或
+  unit trait 的 `warp_value` 覆盖 `kSize/32` 个 32-element group，row stride 为
+  `in_dim/kSize*kBytes`。seq 超过 `kMaxGridY * kTokensPerWarp` 时内部拆分；in_dim 不是类型 unit（32 或
   256）的倍数时返回 `Error`（不是 `Unsupported`，不会回退 CPU）。同步返回，
   `test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4）。
 - `rope(v, tokens, heads, head_dim, rot, cos_table, sin_table)`：in-place NeoX-style，
@@ -301,10 +303,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
    [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已做
    Q4_0 warp path + block 内单 sync；剩余开销主要是 1300+ 次 kernel dispatch/token，
-   下一步合并 GDN 小 kernel，model-level 单 sync 只值约 1 ms/token。prefill 仍有
-   weight 重读，且 GDN token-serial scan 与 attention KV 重读同样受限，seq-tiled
-   linear/weight reuse 是主杠杆；attention decode/GDN prefill 形状另见 OPEN。smoke
-   baseline 见 benchmark README。
+   下一步合并 GDN 小 kernel，model-level 单 sync 只值约 1 ms/token。prefill 已加
+   guard-free 4-token linear weight reuse；剩余瓶颈排序待 profile（候选：GDN
+   token-serial scan、attention KV 重读）；attention decode/GDN prefill 形状另见
+   OPEN。smoke baseline 见 benchmark README。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
 4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。
 
@@ -346,7 +348,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   全部主层权重，更大模型/多 session 的 weight streaming 与 upload 时机仍未定。
   `DeferSync` 的 stream ownership 也是 OPEN：当前 thread-local + legacy default
   stream，multi-session/stream policy 落地时要显式传 stream/context。
-- CUDA `linear` 的 seq 方向 weight reuse（Q4_0 已迁到 warp path）。
+- CUDA `linear` 的 2–3 token tail 仍走 T=1 launch（MTP/speculative verify 未单独
+  优化；CPU linear tile 见 [15](15-attention-gdn-quantized-views.md) OPEN）。
 - CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行（one block per
   head / channel tile）；48 个 GDN layer 的 prefill 需要 chunked/WY delta rule 或

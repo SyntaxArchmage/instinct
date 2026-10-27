@@ -63,6 +63,8 @@ void check_linear() {
 
     check_parity(instinct::test::q4_0_data(32), instinct::test::kQ4_0, 1, 32, 65536,
                  "cuda linear chunked seq");
+    check_parity(weight, instinct::test::kQ4_0, out_dim, in_dim, 9,
+                 "cuda linear q4_0 seq9");
     check_parity(instinct::test::f32_data(
                      static_cast<std::size_t>(32) * 512, 7, 3),
                  instinct::kernel::kTypeF32, 32, 512, 2, "cuda linear f32");
@@ -73,10 +75,10 @@ void check_linear() {
                  65536, "cuda linear q4_1 chunked seq");
     check_parity(instinct::test::q6_k_data(
                      static_cast<std::size_t>(32) * 512),
-                 instinct::kernel::kTypeQ6_K, 32, 512, 2, "cuda linear q6_k");
+                 instinct::kernel::kTypeQ6_K, 32, 512, 9, "cuda linear q6_k");
     check_parity(instinct::test::q5_k_data(
                      static_cast<std::size_t>(32) * 512),
-                 instinct::kernel::kTypeQ5_K, 32, 512, 2, "cuda linear q5_k");
+                 instinct::kernel::kTypeQ5_K, 32, 512, 9, "cuda linear q5_k");
 }
 }  // namespace
 

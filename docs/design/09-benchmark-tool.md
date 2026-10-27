@@ -190,9 +190,9 @@ max_abs=0.226829  max_rel=740.96（接近 0 的 expected，用 atol 兜底）
 CUDA backend（`BACKEND=cuda`，同 prompt）：
 
 ```text
-top1: actual=5 (11.2912827, margin 1.11787605)
+top1: actual=5 (11.2912798, margin 1.11787319)
       expected=5 (11.2921333, margin 1.1037426) match
-max_abs=0.226834  max_rel=740.90
+max_abs=0.226833  max_rel=740.91
 默认 atol=0.25 / rtol=1e-3：0 mismatches
 ```
 
