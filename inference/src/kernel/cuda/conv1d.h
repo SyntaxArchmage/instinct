@@ -10,4 +10,9 @@ namespace instinct::kernel::cuda {
 // j reads row (row + 1 + j) % kernel_size. Synchronous.
 Status conv1d(const float* input, float* window, const float* kernel, int tokens,
               int channels, int kernel_size, int past, float* out);
+
+// Same as conv1d with the activation fused into the epilogue:
+// out = silu(conv1d(...)).
+Status conv1d_silu(const float* input, float* window, const float* kernel, int tokens,
+                   int channels, int kernel_size, int past, float* out);
 }  // namespace instinct::kernel::cuda

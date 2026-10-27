@@ -212,6 +212,16 @@ void check_elementwise() {
     check_binary("cuda mul", instinct::kernel::mul, instinct::kernel::cuda::mul, true);
     check_binary("cuda residual_add", instinct::kernel::residual_add,
                  instinct::kernel::cuda::residual_add, false);
+    const auto silu_mul_reference = [](const float* value, const float* gate, int size,
+                                       float* out) {
+        for (int i = 0; i < size; ++i) {
+            out[i] = value[i] * instinct::kernel::silu(gate[i]);
+        }
+    };
+    check_binary("cuda silu_mul", silu_mul_reference,
+                 instinct::kernel::cuda::silu_mul, false);
+    check_binary("cuda silu_mul gate alias", silu_mul_reference,
+                 instinct::kernel::cuda::silu_mul, true);
     check_sigmoid_mul();
     check_softplus_affine();
 }

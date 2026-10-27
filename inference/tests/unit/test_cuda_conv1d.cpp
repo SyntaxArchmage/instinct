@@ -9,7 +9,8 @@
 #include <vector>
 
 namespace {
-void check_case(int tokens, int channels, int kernel_size, int past, const char* name) {
+void check_case(int tokens, int channels, int kernel_size, int past, bool silu,
+                const char* name) {
     const std::vector<float> input = instinct::test::pattern(
         static_cast<std::size_t>(tokens) * channels, 3, 5, 17);
     std::vector<float> window = instinct::test::pattern(
@@ -25,6 +26,12 @@ void check_case(int tokens, int channels, int kernel_size, int past, const char*
         instinct::kernel::conv1d(expected_window.data(), kernel.data(), channels,
                                  kernel_size, row,
                                  expected.data() + static_cast<std::size_t>(t) * channels);
+        if (silu) {
+            for (int c = 0; c < channels; ++c) {
+                float& value = expected[static_cast<std::size_t>(t) * channels + c];
+                value = instinct::kernel::silu(value);
+            }
+        }
     }
 
     instinct::test::DeviceBuffer device_input;
@@ -42,8 +49,9 @@ void check_case(int tokens, int channels, int kernel_size, int past, const char*
     CHECK(device_input.upload(input.data(), input_bytes));
     CHECK(device_window.upload(window.data(), window_bytes));
     CHECK(device_kernel.upload(kernel.data(), kernel_bytes));
-    CHECK(instinct::kernel::cuda::conv1d(
-              static_cast<const float*>(device_input.data()),
+    const auto run = silu ? instinct::kernel::cuda::conv1d_silu
+                              : instinct::kernel::cuda::conv1d;
+    CHECK(run(static_cast<const float*>(device_input.data()),
               static_cast<float*>(device_window.data()),
               static_cast<const float*>(device_kernel.data()), tokens, channels,
               kernel_size, past, static_cast<float*>(device_out.data())) ==
@@ -59,9 +67,10 @@ void check_case(int tokens, int channels, int kernel_size, int past, const char*
 }
 
 void check_conv1d() {
-    check_case(3, 10, 4, 2, "cuda conv1d wrapped ring");
-    check_case(5, 1000, 3, 1, "cuda conv1d multi-block ring reuse");
-    check_case(1, 7, 2, 0, "cuda conv1d single row");
+    check_case(3, 10, 4, 2, false, "cuda conv1d wrapped ring");
+    check_case(3, 10, 4, 2, true, "cuda conv1d_silu wrapped ring");
+    check_case(5, 1000, 3, 1, false, "cuda conv1d multi-block ring reuse");
+    check_case(1, 7, 2, 0, false, "cuda conv1d single row");
 
     instinct::test::DeviceBuffer device;
     CHECK(device.allocate(64 * sizeof(float)));

@@ -198,19 +198,14 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
                             dims.n_v_heads, dims.hidden, alpha);
     }
     if (status == kc::Status::Ok) {
-        status = kc::conv1d(qkv, window,
-                            static_cast<const float*>(weights.conv1d.data()), seq,
-                            dims.conv_channels, dims.conv_kernel, past, convolved);
+        status = kc::conv1d_silu(qkv, window,
+                                 static_cast<const float*>(weights.conv1d.data()), seq,
+                                 dims.conv_channels, dims.conv_kernel, past,
+                                 convolved);
     }
     if (status == kc::Status::Ok) {
-        status = kc::silu(convolved, seq * dims.conv_channels, convolved);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::l2_normalize_heads(convolved, seq, dims.n_k_heads, dims.head_k_dim,
-                                        dims.conv_channels, config.rms_epsilon);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::l2_normalize_heads(convolved + dims.q_dim, seq, dims.n_k_heads,
+        // Rows are [Q | K | V]; Q and K are contiguous head groups.
+        status = kc::l2_normalize_heads(convolved, seq, 2 * dims.n_k_heads,
                                         dims.head_k_dim, dims.conv_channels,
                                         config.rms_epsilon);
     }
@@ -236,10 +231,7 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
                               config.rms_epsilon, o);
     }
     if (status == kc::Status::Ok) {
-        status = kc::silu(gated, seq * dims.d_inner, gated);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::mul(o, gated, seq * dims.d_inner, gated);
+        status = kc::silu_mul(o, gated, seq * dims.d_inner, gated);
     }
     if (status == kc::Status::Ok) {
         status = kc::linear(weights.ssm_out.data(), weights.ssm_out.type(), gated, seq,

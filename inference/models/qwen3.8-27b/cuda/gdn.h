@@ -41,6 +41,8 @@ struct DeviceGdnState {
 };
 
 struct DeviceGdnWorkspace {
+    // qkv/convolved rows are [Q | K | V]: Q at offset 0, K at q_dim, V at
+    // 2*q_dim, with heads packed at head_k_dim.
     runtime::cuda::DeviceBuffer normed;
     runtime::cuda::DeviceBuffer qkv;
     runtime::cuda::DeviceBuffer convolved;

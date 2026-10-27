@@ -84,8 +84,9 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
         status = kc::linear(weights.up.data(), weights.up.type(), normed, seq, ffn,
                             hidden, up);
     }
-    if (status == kc::Status::Ok) status = kc::silu(gate, ffn_elements, gate);
-    if (status == kc::Status::Ok) status = kc::mul(gate, up, ffn_elements, up);
+    if (status == kc::Status::Ok) {
+        status = kc::silu_mul(up, gate, ffn_elements, up);
+    }
     if (status == kc::Status::Ok) {
         status = kc::linear(weights.down.data(), weights.down.type(), up, seq, hidden,
                             ffn, projected);

@@ -40,10 +40,10 @@ INSTINCT_BUILD_DIR=build-cuda BACKEND=cuda PROMPT=128 DECODE=16 CHUNK=64 REPS=3 
 ```
 
 H800 cold smoke（Qwen3.8-27B Q4_0，engine REPS=3，llama REPS=1；4-token linear
-weight reuse + block 级单 sync）：
+weight reuse、block 级单 sync、`conv1d_silu` / merged Q/K L2 / `silu_mul`）：
 - llama.cpp：`llama-bench -ngl 999 -fa on -ctk f16 -ctv f16 -p 128 -n 0 -r 1`
   为 prefill 1924.8 t/s；`-p 0 -n 16 -d 128 -r 1` 为 decode 72.2 t/s（depth 128）。
-- instinct CUDA backend：prefill 97.1 t/s（128/1.32 s，CHUNK=64）、decode 23.9 t/s。
+- instinct CUDA backend：prefill 97.1 t/s（128/1.319 s，CHUNK=64）、decode 24.2 t/s。
 
 当前 CUDA 路径仍是 bring-up（per-block sync、无 flash attention、4-token linear
 weight reuse），且 engine 是 cold 进程测量（REPS=3）；prefill 的 engine 是 2 个

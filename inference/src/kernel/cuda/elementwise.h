@@ -10,6 +10,8 @@ Status silu(const float* x, int size, float* out);
 Status softplus(const float* x, int size, float* out);
 Status mul(const float* a, const float* b, int size, float* out);
 Status residual_add(const float* a, const float* b, int size, float* out);
+// out[i] = value[i] * silu(gate[i]); out may alias either input.
+Status silu_mul(const float* value, const float* gate, int size, float* out);
 // out[r, i] = value[r, i] * sigmoid(gate[r * gate_stride + i]); value/out are
 // contiguous [rows, size], the gate rows carry an explicit element stride.
 // out may alias value.

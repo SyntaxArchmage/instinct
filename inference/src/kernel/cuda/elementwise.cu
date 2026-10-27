@@ -1,5 +1,6 @@
 #include "elementwise.h"
 
+#include "activation.cuh"
 #include "launch.cuh"
 #include "reduction.cuh"
 
@@ -10,12 +11,12 @@ enum class UnaryOp { Sigmoid, Silu, Softplus };
 template <UnaryOp Op>
 __device__ float apply(float value) {
     if constexpr (Op == UnaryOp::Sigmoid) {
-        return 1.0f / (1.0f + expf(-value));
+        return sigmoid_value(value);
     } else if constexpr (Op == UnaryOp::Silu) {
-        return value * apply<UnaryOp::Sigmoid>(value);
+        return silu_value(value);
     } else {
         static_assert(Op == UnaryOp::Softplus, "unhandled unary op");
-        return value > 20.0f ? value : logf(1.0f + expf(value));
+        return softplus_value(value);
     }
 }
 
@@ -28,6 +29,12 @@ __global__ void unary_kernel(const float* x, int size, float* out) {
 __global__ void mul_kernel(const float* a, const float* b, int size, float* out) {
     const int index = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index < size) out[index] = a[index] * b[index];
+}
+
+__global__ void silu_mul_kernel(const float* value, const float* gate, int size,
+                                float* out) {
+    const int index = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < size) out[index] = value[index] * apply<UnaryOp::Silu>(gate[index]);
 }
 
 __global__ void residual_add_kernel(const float* a, const float* b, int size,
@@ -58,6 +65,16 @@ __global__ void softplus_affine_kernel(const float* x, const float* bias,
         apply<UnaryOp::Softplus>(x[index] + bias[column]) * scale[column];
 }
 
+template <typename Kernel>
+Status launch_binary(const float* a, const float* b, int size, float* out,
+                     Kernel kernel) {
+    if (a == nullptr || b == nullptr || out == nullptr || size <= 0) {
+        return Status::Error;
+    }
+    kernel<<<block_count(size), kMaxBlockThreads>>>(a, b, size, out);
+    return finish_launch();
+}
+
 template <UnaryOp Op>
 Status launch_unary(const float* x, int size, float* out) {
     if (x == nullptr || out == nullptr || size <= 0) return Status::Error;
@@ -79,15 +96,15 @@ Status softplus(const float* x, int size, float* out) {
 }
 
 Status mul(const float* a, const float* b, int size, float* out) {
-    if (a == nullptr || b == nullptr || out == nullptr || size <= 0) return Status::Error;
-    mul_kernel<<<block_count(size), kMaxBlockThreads>>>(a, b, size, out);
-    return finish_launch();
+    return launch_binary(a, b, size, out, mul_kernel);
 }
 
 Status residual_add(const float* a, const float* b, int size, float* out) {
-    if (a == nullptr || b == nullptr || out == nullptr || size <= 0) return Status::Error;
-    residual_add_kernel<<<block_count(size), kMaxBlockThreads>>>(a, b, size, out);
-    return finish_launch();
+    return launch_binary(a, b, size, out, residual_add_kernel);
+}
+
+Status silu_mul(const float* value, const float* gate, int size, float* out) {
+    return launch_binary(value, gate, size, out, silu_mul_kernel);
 }
 
 Status sigmoid_mul_strided(const float* value, const float* gate, int rows, int size,

@@ -212,6 +212,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   1000 元素（多 block + partial block）、softplus 的 x>20 分支、in-place 与 `out==a` /
   `out==b` alias、invalid arguments，与 CPU reference 对比（atol/rtol 1e-6）。这些 op
   可组合出 GDN gate 与 SwiGLU 的逐元素部分。
+- `silu_mul(value, gate, size, out)`：`out[i] = value[i] * silu(gate[i])`；out 可
+  alias 任一输入。用于 GDN 的 `o * silu(z)` 与 SwiGLU 的 `up * silu(gate)`，把原来的
+  silu + mul 两次 launch 合并。
+  测试覆盖 alias 与 invalid arguments（atol/rtol 1e-6）。
 - `softplus_affine(x, bias, scale, rows, cols, out)`：
   `out[r,c] = softplus(x[r,c] + bias[c]) * scale[c]`；out 可 alias x。用于 GDN 的
   alpha epilogue（`alpha = softplus(alpha + dt_bias) * a`）。这是 bring-up fused
@@ -232,8 +236,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   causal depthwise；input/out 是 `[tokens, channels]`，window 是
   `[kernel_size, channels]` 并原地更新，kernel 是 `[channels, kernel_size]`。input row t
   写入 window row `(past + t) % kernel_size` 后再卷积；每个 thread 独占一个 channel
-  顺序扫 token，ring 写读无需 barrier。`test_cuda_conv1d` 覆盖 ring wrap、跨 ring 复用、
-  partial block 与 invalid arguments，同时对比 out 与更新后的 window（atol/rtol 1e-6）。
+  顺序扫 token，ring 写读无需 barrier。`conv1d_silu` 是同一 kernel 的 fused epilogue
+  变体（`out = silu(conv1d(...))`），GDN 使用它省一次 launch。`test_cuda_conv1d` 覆盖
+  ring wrap、跨 ring 复用、partial block、silu 变体与 invalid arguments，同时对比 out
+  与更新后的 window（atol/rtol 1e-6）。
 - `embedding_lookup(table, type, tokens, count, hidden, out)`：batch row gather；
   tokens 是 device `[count]`，out 是 `[count, hidden]`。token range 由 caller 保证
   （`Model::run` 在 forward 前校验），shim 不做 device-side 检查。除 F32 外，一个 warp
@@ -244,7 +250,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - `models/qwen3.8-27b/cuda/swiglu_mlp`：device SwiGLU MLP block。`DeviceMlpWeights`
   上传 gate/up/down 三个 `DeviceMatrix` 与 post-attention norm；`DeviceMlpWorkspace`
   在首次 forward 时按 seq lazy reserve（grow-only，更小 seq 复用大 buffer）。组合
-  rms_norm → gate/up linear → silu + mul（out alias b）→ down linear → residual_add
+  rms_norm → gate/up linear → `silu_mul(up, gate)` → down linear → residual_add
   （out 可 alias x）。synthetic（Q4_0/Q4_0/Q4_1）与真实 27B `blk.0`（seq=2）parity
   均为 atol/rtol 1e-4；真实 block test 是 manual/local（`INSTINCT_TEST_MODEL` 未设置
   时 skip 77）。
@@ -262,8 +268,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   attn_norm/conv1d/dt_bias/a/ssm_norm；`DeviceGdnState` 持有 conv ring window 与
   recurrent state，首次分配时 zero-fill、之后保留；`DeviceGdnWorkspace` 预留
   normed/qkv/convolved/gated/beta/alpha/o/projected。组合 rms_norm → QKV/Z/beta/alpha
-  projections → batched causal conv1d + SiLU → Q/K L2 norm → sigmoid/softplus_affine →
-  `gdn_scan`（一次 launch 扫完整 chunk）→ ssm_norm → silu+mul → ssm_out → residual_add。
+  projections → `conv1d_silu` → 合并的 Q/K L2 norm（一次 launch）→
+  sigmoid/softplus_affine → `gdn_scan`（一次 launch 扫完整 chunk）→ ssm_norm →
+  `silu_mul` → ssm_out → residual_add；每层 launch 数从 17 降到 14。
   synthetic prefill/append/decode（out alias x）与真实 27B GDN layer 0（seq=2 + append）
   parity 均为 atol/rtol 1e-4；真实 test 是 manual/local（skip 77）。
 - `models/qwen3.8-27b/cuda/model`：full device model assembly。`DeviceModel::load` 把
@@ -302,11 +309,12 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
    [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已做
-   Q4_0 warp path + block 内单 sync；剩余开销主要是 1300+ 次 kernel dispatch/token，
-   下一步合并 GDN 小 kernel，model-level 单 sync 只值约 1 ms/token。prefill 已加
-   guard-free 4-token linear weight reuse；剩余瓶颈排序待 profile（候选：GDN
-   token-serial scan、attention KV 重读）；attention decode/GDN prefill 形状另见
-   OPEN。smoke baseline 见 benchmark README。
+   Q4_0 warp path + block 内单 sync；当前约 1251 launch/token，下一步先做 model-level
+   单 sync（约 1 ms/token；需同时消掉 per-layer rope table H2D），再做 GDN
+   beta/alpha epilogue 合并（约 0.1 ms/token）。profile 显示 decode 由 linear 的
+   带宽/coalescing 主导，prefill 由 linear issue 主导，GDN scan/attention 只在长
+   context 显著；后续优先继续压 linear。prefill 已加 guard-free 4-token weight reuse；
+   attention decode/GDN prefill 形状另见 OPEN。smoke baseline 见 benchmark README。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
 4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。
 
