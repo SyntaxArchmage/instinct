@@ -58,14 +58,15 @@ split、decode split-KV attention、model-level 单 sync、rope table 缓存、
 `conv1d_silu` / merged Q/K L2 / `silu_mul`）：
 - llama.cpp：`llama-bench -ngl 999 -fa on -ctk f16 -ctv f16 -p 128 -n 0 -r 1`
   为 prefill 1924.8 t/s；`-p 0 -n 16 -d 128 -r 1` 为 decode 72.2 t/s（depth 128）。
-- instinct CUDA backend：prefill 110.0 t/s（128/1.163 s，CHUNK=64）、decode 44.3 t/s
+- instinct CUDA backend：prefill 110.2 t/s（128/1.162 s，CHUNK=64）、decode 46.4 t/s
   （该次测量在未提交工作树上，meta 记为 `dirty: true`）。
 
 当前 CUDA 路径仍是 bring-up（无 flash attention、4-token linear weight reuse），
 且 engine 是 cold 进程测量（REPS=3）；prefill 的 engine 是 2 个 64-token forward，
 llama.cpp 是单批 128，decode 两边均为 depth 128。decode 从 24.6 到 37.0 来自 4-unit
 lane mapping 与 model-level 单 sync，37.2 → 39.6 来自宽 block rms_norm 与 gdn_scan
-的 column/key 切分，39.6 → 44.3 来自 decode split-KV attention。rope table cache
+的 column/key 切分，39.6 → 44.3 来自 decode split-KV attention，44.3 → 46.4 来自
+Q5_K 的 Tokens=1 lane mapping。rope table cache
 只省掉每个 chunk 一次的 host 生成与 H2D（decode 每 token `past` 都变，不命中），对
 decode 无贡献。这组数字用于跟踪优化，不作公平性能结论；同参数对比用
 `compare_throughput.sh`。

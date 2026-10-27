@@ -100,6 +100,10 @@ void check_linear() {
     check_parity(instinct::test::q5_k_data(
                      static_cast<std::size_t>(32) * 512),
                  instinct::kernel::kTypeQ5_K, 32, 512, 9, "cuda linear q5_k");
+    check_parity(instinct::test::q5_k_data(
+                     static_cast<std::size_t>(8) * 2048),
+                 instinct::kernel::kTypeQ5_K, 8, 2048, 1,
+                 "cuda linear q5_k lane full warp");
 }
 }  // namespace
 

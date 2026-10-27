@@ -181,12 +181,19 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   block 8 warps。32-element unit（F32/Q4_0/Q4_1）用 lane mapping：8 个 unit
   共享一个 warp、每 unit 4 lane，quant unit 的 lane 读两个 2-byte 对齐的 qs word
   （8 个元素），F32 的 lane 读 tile 内的两条 float4；activation 都用两条 float4
-  （低位半区 + 高位半区）。Q5_K/Q6_K 保持 lane-per-element。
-  同一批 unit 的 `warp_value` 仍供 embedding 使用，`lane_values` 只服务 linear。
+  （低位半区 + 高位半区）。Q5_K 在 Tokens=1（decode 与 prefill tail）也走 lane
+  mapping：每 lane 每 group 拥有 8 个连续元素，ql 一次 uint2、qh 每 unit 读一次、
+  12 字节 scale 每 unit 解码一次；Tokens=4 在 5 blocks/SM 的 48-register cap 下会
+  spill（STACK ~192 B），因此 trait 用 `kLaneMaxTokens=1` 把 K lane path 限制在
+  Tokens=1，T=4 prefill 仍走 lane-per-element。Q6_K 保持 lane-per-element。
+  `warp_value` 仍供 embedding（Q4_0/Q4_1）与 K-quant prefill（Q5_K/Q6_K）使用；
+  32-element unit 的 `lane_values` 覆盖所有 Tokens，Q5_K 的
+  `lane_group_scales`/`lane_qh`/`lane_group_values` 只覆盖 Tokens=1。
   T=4 为 H800 smoke 调优值；T=8 在两条路径上都更慢。
   Q4_1 的 quant block 只有一个 32-element group；F32 的 dequant geometry 是
   1 element/block，改用 CUDA-local 的 32-element tile（`F32Tile`）。通用机制的约束是
-  unit trait 的 `warp_value` / `lane_values` 覆盖对应元素，row stride 为
+  unit trait 的 `warp_value` / `lane_values`（K-quant 为 `lane_qh` +
+  `lane_group_scales` + `lane_group_values`）覆盖对应元素，row stride 为
   `in_dim/kSize*kBytes`。seq 超过 `kMaxGridY * kTokensPerWarp` 时内部拆分；in_dim 不是类型 unit（32 或
   256）的倍数时返回 `Error`（不是 `Unsupported`，不会回退 CPU）。同步返回，
   `test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4），覆盖 unit 数不是
@@ -334,12 +341,12 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
    [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已做
-   Q4_0 的 lane mapping 与 model-level 单 sync；当前约 1270 launch/token，下一步
-   合并 GDN beta/alpha epilogue（约 0.1 ms/token）。profile 显示 Q4_0 与 Q6_K
-   lm_head 都已到约 1 TB/s（约 HBM 的 53%），剩余偏低的是 Q5_K `ssm_out` / Q4_1 /
-   F32 小矩阵（合计约 1.6 GB，约 338 GB/s）；prefill 由 linear issue 主导，GDN
-   scan/attention 只在长 context 显著。后续优先 Q5_K/Q4_1 的 lane mapping 或 Q4_0
-   的 d/qs plane repack（见 OPEN）。prefill 已加 guard-free 4-token weight reuse；
+   Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 1270 launch/token，下一步
+   合并 GDN beta/alpha epilogue（约 0.1 ms/token）。profile 显示 Q4_0、Q5_K
+   `ssm_out` 与 Q6_K lm_head 的 decode 都已到约 0.9–1 TB/s（约 HBM 的 50%），剩余
+   偏低的是 Q4_1 / F32 小矩阵；prefill 由 linear issue 主导，GDN scan/attention 只在
+   长 context 显著。后续优先 Q4_0 的 d/qs plane repack（见 OPEN）与 Q5_K prefill 的
+   lane 化（当前 T=4 会 spill）。prefill 已加 guard-free 4-token weight reuse；
    attention decode/GDN prefill 形状另见 OPEN。smoke baseline 见 benchmark README。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
 4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。

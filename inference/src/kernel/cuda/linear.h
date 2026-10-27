@@ -15,9 +15,10 @@ bool linear_supports(std::int32_t w_type);
 // (32 for F32/Q4_0/Q4_1, 256 for Q5_K/Q6_K); misalignment returns Error
 // rather than Unsupported.
 // The lane mapping reads Q4_0 qs spans as 16-bit words, Q4_1 spans as 32-bit
-// words and F32 tiles as float4, so unit starts are at least 2-byte aligned.
-// x rows are read as float4 (in_dim multiple of 32 keeps them 16-byte aligned
-// for cudaMalloc-backed storage); y is written element-wise.
+// words, F32 tiles as float4, and the Q5_K decode path as uint2/uint32 words;
+// unit starts are therefore at least 2-byte aligned, and Q5_K units 8-byte
+// aligned. x rows are read as float4 (in_dim multiple of 32 keeps them
+// 16-byte aligned for cudaMalloc-backed storage); y is written element-wise.
 // Large seq values are split across launches internally.
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
               int out_dim, int in_dim, float* y);

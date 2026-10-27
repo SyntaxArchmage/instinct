@@ -21,6 +21,12 @@ constexpr int kUnitsPerWarp = 32 / kLinearLanesPerUnit;
 constexpr int kTokensPerWarp = 4;
 constexpr int kMaxSeqChunk = kMaxGridY * kTokensPerWarp;
 
+__device__ __forceinline__ float dot8(const float4& wl, const float4& wh,
+                                      const float4& al, const float4& ah) {
+    return wl.x * al.x + wl.y * al.y + wl.z * al.z + wl.w * al.w +
+           wh.x * ah.x + wh.y * ah.y + wh.z * ah.z + wh.w * ah.w;
+}
+
 // Accumulates one 32-element unit for a lane of the linear mapping: eight units
 // per warp, kLinearLanesPerUnit lanes per unit. `source` is the lane's first
 // activation in the first token row.
@@ -37,10 +43,35 @@ __device__ __forceinline__ void accumulate_lane(const std::uint8_t* unit,
         const float* row = source + static_cast<std::size_t>(t) * in_dim;
         const float4 low = *reinterpret_cast<const float4*>(row);
         const float4 high = *reinterpret_cast<const float4*>(row + kHalf);
-        sums[t] += low_values.x * low.x + low_values.y * low.y +
-                   low_values.z * low.z + low_values.w * low.w +
-                   high_values.x * high.x + high_values.y * high.y +
-                   high_values.z * high.z + high_values.w * high.w;
+        sums[t] += dot8(low_values, high_values, low, high);
+    }
+}
+
+// K-quant lane path: same eight units per warp / four lanes per unit, but a
+// lane owns kLaneStride contiguous elements of every 32-element group.
+template <typename Unit, int Tokens>
+__device__ __forceinline__ void accumulate_k_lane(const std::uint8_t* unit, int lane,
+                                                  const float* source, int in_dim,
+                                                  float (&sums)[Tokens]) {
+    constexpr int kGroups = Unit::kSize / 32;
+    float alpha[kGroups];
+    float beta[kGroups];
+    Unit::lane_group_scales(unit, alpha, beta);
+    const uint2 qh = Unit::lane_qh(unit, lane);
+#pragma unroll
+    for (int group = 0; group < kGroups; ++group) {
+        float4 low_values;
+        float4 high_values;
+        Unit::lane_group_values(unit, qh, lane, group, alpha[group], beta[group],
+                                low_values, high_values);
+        const float* row = source + group * 32;
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const float* values = row + static_cast<std::size_t>(t) * in_dim;
+            const float4 low = *reinterpret_cast<const float4*>(values);
+            const float4 high = *reinterpret_cast<const float4*>(values + 4);
+            sums[t] += dot8(low_values, high_values, low, high);
+        }
     }
 }
 
@@ -66,8 +97,9 @@ __global__ void __launch_bounds__(kWarpRowsPerBlock * 32, 5)
     const std::uint8_t* row = weight + static_cast<std::size_t>(o) * row_bytes;
 
     float sums[Tokens] = {};
-    if constexpr (Unit::kSize == 32) {
-        static_assert(Unit::kBytes % 2 == 0, "lane path needs aligned qs words");
+    // kLaneMaxTokens caps the K-quant path at Tokens=1: T=4 spills under the
+    // five-blocks/SM register budget, so prefill keeps the warp path.
+    if constexpr (Tokens <= Unit::kLaneMaxTokens) {
         const int lane_in_unit = lane % kLinearLanesPerUnit;
         const int unit_slot = lane / kLinearLanesPerUnit;
         const float* first_row = x + static_cast<std::size_t>(first) * in_dim;
@@ -77,9 +109,18 @@ __global__ void __launch_bounds__(kWarpRowsPerBlock * 32, 5)
                 row + static_cast<std::size_t>(unit_index) * Unit::kBytes;
             const std::size_t offset =
                 static_cast<std::size_t>(unit_index) * Unit::kSize +
-                Unit::kLaneSpan * lane_in_unit;
-            accumulate_lane<Unit, Tokens>(unit, lane_in_unit, first_row + offset,
-                                          in_dim, sums);
+                Unit::kLaneStride * lane_in_unit;
+            if constexpr (Unit::kLaneContiguous) {
+                static_assert(Unit::kBytes % 8 == 0,
+                              "K lane path needs 8-byte aligned loads");
+                accumulate_k_lane<Unit, Tokens>(unit, lane_in_unit,
+                                                first_row + offset, in_dim, sums);
+            } else {
+                static_assert(Unit::kBytes % 2 == 0,
+                              "lane path needs aligned qs words");
+                accumulate_lane<Unit, Tokens>(unit, lane_in_unit, first_row + offset,
+                                              in_dim, sums);
+            }
         }
     } else {
         for (int b = 0; b < units; ++b) {
