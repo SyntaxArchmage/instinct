@@ -3,7 +3,6 @@
 #include "qwen3.8-27b/error.h"
 
 #include "kernel/cuda/conv1d.h"
-#include "kernel/cuda/elementwise.h"
 #include "kernel/cuda/gdn_step.h"
 #include "kernel/cuda/l2_normalize.h"
 #include "kernel/cuda/linear.h"
@@ -189,12 +188,14 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
                             dims.d_inner, dims.hidden, gated);
     }
     if (status == kc::Status::Ok) {
-        status = kc::linear(weights.beta.data(), weights.beta.type(), normed, seq,
-                            dims.n_v_heads, dims.hidden, beta);
+        status = kc::linear_sigmoid(weights.beta.data(), weights.beta.type(), normed,
+                                    seq, dims.n_v_heads, dims.hidden, beta);
     }
     if (status == kc::Status::Ok) {
-        status = kc::linear(weights.alpha.data(), weights.alpha.type(), normed, seq,
-                            dims.n_v_heads, dims.hidden, alpha);
+        status = kc::linear_softplus_affine(
+            weights.alpha.data(), weights.alpha.type(), normed, seq, dims.n_v_heads,
+            dims.hidden, static_cast<const float*>(weights.dt_bias.data()),
+            static_cast<const float*>(weights.a.data()), alpha);
     }
     if (status == kc::Status::Ok) {
         status = kc::conv1d_silu(qkv, window,
@@ -207,15 +208,6 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
         status = kc::l2_normalize_heads(convolved, seq, 2 * dims.n_k_heads,
                                         dims.head_k_dim, dims.conv_channels,
                                         config.rms_epsilon);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::sigmoid(beta, seq * dims.n_v_heads, beta);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::softplus_affine(alpha,
-                                     static_cast<const float*>(weights.dt_bias.data()),
-                                     static_cast<const float*>(weights.a.data()), seq,
-                                     dims.n_v_heads, alpha);
     }
     if (status == kc::Status::Ok) {
         status = kc::gdn_scan(

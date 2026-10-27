@@ -36,7 +36,7 @@ void check_parity(const instinct::test::Bytes& weight, std::int32_t type, int ou
     instinct::test::expect_close(actual, expected, name);
 }
 
-enum class EpilogueMode { Residual, SiluMul };
+enum class EpilogueMode { Residual, SiluMul, Sigmoid, SoftplusAffine };
 
 void check_epilogue(const instinct::test::Bytes& weight, std::int32_t type, int out_dim,
                     int in_dim, int seq, EpilogueMode mode, const char* name) {
@@ -44,14 +44,29 @@ void check_epilogue(const instinct::test::Bytes& weight, std::int32_t type, int 
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
     const std::vector<float> extra =
         instinct::test::pattern(static_cast<std::size_t>(seq) * out_dim, 3, 5, 17);
+    const std::vector<float> bias =
+        instinct::test::pattern(static_cast<std::size_t>(out_dim), 2, 3, 7);
+    const std::vector<float> scale =
+        instinct::test::pattern(static_cast<std::size_t>(out_dim), 5, 2, 11);
     std::vector<float> expected(static_cast<std::size_t>(seq) * out_dim);
     CHECK(instinct::kernel::linear(weight.data(), type, x.data(), seq, out_dim, in_dim,
                                    expected.data()));
     for (std::size_t i = 0; i < expected.size(); ++i) {
-        if (mode == EpilogueMode::Residual) {
-            expected[i] += extra[i];
-        } else {
-            expected[i] *= instinct::kernel::silu(extra[i]);
+        const std::size_t column = i % static_cast<std::size_t>(out_dim);
+        switch (mode) {
+            case EpilogueMode::Residual:
+                expected[i] += extra[i];
+                break;
+            case EpilogueMode::SiluMul:
+                expected[i] *= instinct::kernel::silu(extra[i]);
+                break;
+            case EpilogueMode::Sigmoid:
+                expected[i] = instinct::kernel::sigmoid(expected[i]);
+                break;
+            case EpilogueMode::SoftplusAffine:
+                expected[i] = instinct::kernel::softplus(expected[i] + bias[column]) *
+                              scale[column];
+                break;
         }
     }
 
@@ -59,6 +74,8 @@ void check_epilogue(const instinct::test::Bytes& weight, std::int32_t type, int 
     instinct::test::DeviceBuffer device_x;
     instinct::test::DeviceBuffer device_extra;
     instinct::test::DeviceBuffer device_y;
+    instinct::test::DeviceBuffer device_bias;
+    instinct::test::DeviceBuffer device_scale;
     const std::size_t x_bytes = x.size() * sizeof(float);
     const std::size_t y_bytes = expected.size() * sizeof(float);
     CHECK(device_weight.allocate(weight.size()));
@@ -69,25 +86,51 @@ void check_epilogue(const instinct::test::Bytes& weight, std::int32_t type, int 
     CHECK(device_x.upload(x.data(), x_bytes));
     const float* device_x_pointer = static_cast<const float*>(device_x.data());
     const void* device_weight_pointer = device_weight.data();
-    const auto launch = mode == EpilogueMode::Residual
-                            ? &instinct::kernel::cuda::linear_residual
-                            : &instinct::kernel::cuda::linear_silu_mul;
     using instinct::kernel::cuda::Status;
+    if (mode == EpilogueMode::SoftplusAffine) {
+        CHECK(device_bias.allocate(bias.size() * sizeof(float)));
+        CHECK(device_scale.allocate(scale.size() * sizeof(float)));
+        CHECK(device_bias.upload(bias.data(), bias.size() * sizeof(float)));
+        CHECK(device_scale.upload(scale.data(), scale.size() * sizeof(float)));
+    }
+    auto launch = [&](const float* extra_pointer, float* y) {
+        switch (mode) {
+            case EpilogueMode::Residual:
+                return instinct::kernel::cuda::linear_residual(
+                    device_weight_pointer, type, device_x_pointer, seq, out_dim, in_dim,
+                    extra_pointer, y);
+            case EpilogueMode::SiluMul:
+                return instinct::kernel::cuda::linear_silu_mul(
+                    device_weight_pointer, type, device_x_pointer, seq, out_dim, in_dim,
+                    extra_pointer, y);
+            case EpilogueMode::Sigmoid:
+                return instinct::kernel::cuda::linear_sigmoid(
+                    device_weight_pointer, type, device_x_pointer, seq, out_dim, in_dim,
+                    y);
+            case EpilogueMode::SoftplusAffine:
+                return instinct::kernel::cuda::linear_softplus_affine(
+                    device_weight_pointer, type, device_x_pointer, seq, out_dim, in_dim,
+                    static_cast<const float*>(device_bias.data()),
+                    static_cast<const float*>(device_scale.data()), y);
+        }
+        return Status::Error;
+    };
+    const bool aliases_input =
+        mode == EpilogueMode::Residual || mode == EpilogueMode::SiluMul;
     CHECK(device_extra.upload(extra.data(), y_bytes));
-    CHECK(launch(device_weight_pointer, type, device_x_pointer, seq, out_dim, in_dim,
-                 static_cast<const float*>(device_extra.data()),
+    CHECK(launch(static_cast<const float*>(device_extra.data()),
                  static_cast<float*>(device_y.data())) == Status::Ok);
     std::vector<float> actual(expected.size());
     CHECK(device_y.download(actual.data(), y_bytes));
     instinct::test::expect_close(actual, expected, name);
 
-    // y may alias the epilogue input.
-    CHECK(device_extra.upload(extra.data(), y_bytes));
-    CHECK(launch(device_weight_pointer, type, device_x_pointer, seq, out_dim, in_dim,
-                 static_cast<const float*>(device_extra.data()),
-                 static_cast<float*>(device_extra.data())) == Status::Ok);
-    CHECK(device_extra.download(actual.data(), y_bytes));
-    instinct::test::expect_close(actual, expected, name);
+    if (aliases_input) {
+        CHECK(device_extra.upload(extra.data(), y_bytes));
+        CHECK(launch(static_cast<const float*>(device_extra.data()),
+                     static_cast<float*>(device_extra.data())) == Status::Ok);
+        CHECK(device_extra.download(actual.data(), y_bytes));
+        instinct::test::expect_close(actual, expected, name);
+    }
 }
 
 void check_linear() {
@@ -135,9 +178,10 @@ void check_linear() {
                  instinct::test::kQ4_0, 8, 96, 2, "cuda linear q4_0 three units");
     check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(8) * 32),
                  instinct::test::kQ4_0, 8, 32, 2, "cuda linear q4_0 one unit");
-    check_parity(instinct::test::f32_data(
-                     static_cast<std::size_t>(32) * 512, 7, 3),
-                 instinct::kernel::kTypeF32, 32, 512, 2, "cuda linear f32");
+    const auto f32_weight =
+        instinct::test::f32_data(static_cast<std::size_t>(32) * 512, 7, 3);
+    check_parity(f32_weight, instinct::kernel::kTypeF32, 32, 512, 2,
+                 "cuda linear f32");
     check_parity(instinct::test::f32_data(static_cast<std::size_t>(16) * 288, 7, 3),
                  instinct::kernel::kTypeF32, 16, 288, 2, "cuda linear f32 unit tail");
     check_parity(instinct::test::q4_1_data(
@@ -160,12 +204,16 @@ void check_linear() {
                  "cuda linear q5_k lane full warp");
     check_epilogue(weight, instinct::test::kQ4_0, out_dim, in_dim, seq,
                    EpilogueMode::Residual, "cuda linear residual q4_0");
-    check_epilogue(instinct::test::f32_data(static_cast<std::size_t>(32) * 512, 7, 3),
-                   instinct::kernel::kTypeF32, 32, 512, 4, EpilogueMode::Residual,
-                   "cuda linear residual f32");
-    check_epilogue(instinct::test::f32_data(static_cast<std::size_t>(32) * 512, 7, 3),
-                   instinct::kernel::kTypeF32, 32, 512, 4, EpilogueMode::SiluMul,
-                   "cuda linear silu_mul f32");
+    check_epilogue(weight, instinct::test::kQ4_0, out_dim, in_dim, seq,
+                   EpilogueMode::Sigmoid, "cuda linear sigmoid q4_0");
+    check_epilogue(f32_weight, instinct::kernel::kTypeF32, 32, 512, 4,
+                   EpilogueMode::Residual, "cuda linear residual f32");
+    check_epilogue(f32_weight, instinct::kernel::kTypeF32, 32, 512, 4,
+                   EpilogueMode::SiluMul, "cuda linear silu_mul f32");
+    check_epilogue(f32_weight, instinct::kernel::kTypeF32, 32, 512, 4,
+                   EpilogueMode::Sigmoid, "cuda linear sigmoid f32");
+    check_epilogue(f32_weight, instinct::kernel::kTypeF32, 32, 512, 4,
+                   EpilogueMode::SoftplusAffine, "cuda linear softplus_affine f32");
     check_epilogue(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
                    instinct::kernel::kTypeQ5_K, 8, 2048, 4, EpilogueMode::Residual,
                    "cuda linear residual q5_k");
@@ -191,6 +239,11 @@ void check_linear() {
                   weight.data(), instinct::test::kQ4_0,
                   static_cast<const float*>(device_x.data()), seq, out_dim, in_dim,
                   nullptr, static_cast<float*>(device_y.data())) == Status::Error);
+        CHECK(instinct::kernel::cuda::linear_softplus_affine(
+                  weight.data(), instinct::test::kQ4_0,
+                  static_cast<const float*>(device_x.data()), seq, out_dim, in_dim,
+                  nullptr, nullptr, static_cast<float*>(device_y.data())) ==
+              Status::Error);
     }
 }
 }  // namespace

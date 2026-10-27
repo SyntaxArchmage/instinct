@@ -34,4 +34,15 @@ Status linear_residual(const void* weight, std::int32_t w_type, const float* x,
 // y may alias gate but not x.
 Status linear_silu_mul(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim, const float* gate, float* y);
+
+// Fused epilogue: y = sigmoid(weight * x). Same type/alignment contract as
+// linear.
+Status linear_sigmoid(const void* weight, std::int32_t w_type, const float* x,
+                      int seq, int out_dim, int in_dim, float* y);
+
+// Fused epilogue: y[r,o] = softplus((weight * x)[r,o] + bias[o]) * scale[o],
+// with bias/scale [out_dim]. Same type/alignment contract as linear.
+Status linear_softplus_affine(const void* weight, std::int32_t w_type, const float* x,
+                              int seq, int out_dim, int in_dim, const float* bias,
+                              const float* scale, float* y);
 }  // namespace instinct::kernel::cuda

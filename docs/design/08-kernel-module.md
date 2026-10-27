@@ -198,12 +198,15 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `in_dim/kSize*kBytes`。seq 超过 `kMaxGridY * kTokensPerWarp` 时内部拆分；in_dim 不是类型 unit（32 或
   256）的倍数时返回 `Error`（不是 `Unsupported`，不会回退 CPU）。同步返回，
   `test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4），覆盖 unit 数不是
-  8 的倍数、以及不足一轮 lane mapping 的 tail。`linear` 的写回支持 `Epilogue`
-  模板：`None`、`Residual`（加 `[seq, out_dim]` 的 residual，y 可 alias residual）
-  与 `SiluMul`（乘 `silu(gate)`，y 可 alias gate）；block 链用它们省掉 residual_add /
-  silu_mul launch。这是封闭集合：辅助张量只有一个 `[seq, out_dim]` 输入；像
-  `softplus_affine` 这种需要多个 broadcast 向量的 epilogue 要先改辅助载体，不能直接
-  往 enum 上加参数。
+  8 的倍数、以及不足一轮 lane mapping 的 tail。`linear` 的写回支持运行时
+  `Epilogue`：`None` / `Residual`（加 `[seq, out_dim]` residual，y 可 alias）/
+  `SiluMul`（乘 `silu(gate)`，y 可 alias gate）/ `Sigmoid` / `SoftplusAffine`
+  （`softplus(total + bias[o]) * scale[o]`，bias/scale 为 `[out_dim]`）。epilogue 在
+  lane-0 写回处执行一次；模板版在 3 个 epilogue 时已是 30 个实例、5 个会到 50，
+  运行时 switch 让实例从 30 降到 5 type × 2 Tokens = 10 个，branch 对 warp 一致且
+  在 accumulation loop 外，smoke 无回归。辅助载体最多是
+  一个 `[seq, out_dim]` 数据 + 两个 `[out_dim]` 向量；新增 epilogue 若超出它要先改
+  参数，而不是逐个加 ad-hoc 指针。
 - `rope(v, tokens, heads, head_dim, rot, cos_table, sin_table)`：in-place NeoX-style，
   pair i 与 i+rot/2，tail 不变；cos/sin 是 device `[tokens, rot/2]`；rot=0 为 no-op；
   当前 shim 只做 rotate，`rope_inv_freq`/`rope_tables` 仍在 host，cos/sin 由 host 按
@@ -239,7 +242,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   key split 收益有限（8-way 实测持平），留到需要时再调。`test_cuda_gdn_step` 覆盖
   partial block、partial column group、grouped key heads、value_dim cap 与 27B 形状
   （48 value / 16 key heads，128×128），同时对比 state 与 out（atol/rtol 1e-5）。
-- `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素；
+- `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素
+  （block 链已改用 linear/rms_norm 的 epilogue；这些 shim 保留为通用 op 并由 test
+  覆盖）；
   `out` 可以与任一输入 alias（同 index read-then-write）。`test_cuda_elementwise` 覆盖
   1000 元素（多 block + partial block）、softplus 的 x>20 分支、in-place 与 `out==a` /
   `out==b` alias、invalid arguments，与 CPU reference 对比（atol/rtol 1e-6）。这些 op
@@ -249,10 +254,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `linear_silu_mul` / `rms_norm_silu_mul` 写回融合，shim 保留为通用 op 并由 test 覆盖
   （alias 与 invalid arguments，atol/rtol 1e-6）。
 - `softplus_affine(x, bias, scale, rows, cols, out)`：
-  `out[r,c] = softplus(x[r,c] + bias[c]) * scale[c]`；out 可 alias x。用于 GDN 的
-  alpha epilogue（`alpha = softplus(alpha + dt_bias) * a`）。这是 bring-up fused
-  epilogue，可退回 broadcast add + softplus + mul。测试覆盖 broadcast、alias 与
-  invalid arguments（atol/rtol 1e-6）。
+  `out[r,c] = softplus(x[r,c] + bias[c]) * scale[c]`；out 可 alias x。早期用于 GDN
+  alpha；现在由 `linear_softplus_affine` 写回融合，shim 保留为通用 op。测试覆盖
+  broadcast、alias 与 invalid arguments（atol/rtol 1e-6）。
 - `sigmoid_mul_strided(value, gate, rows, size, gate_stride, out)`：
   `out[r,i] = value[r,i] * sigmoid(gate[r*gate_stride + i])`；value/out 连续，out 可
   alias value。用于 attention output gate：`gate = qg + head_dim`、
@@ -304,11 +308,11 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - `models/qwen3.8-27b/cuda/gdn`：device GDN block。`DeviceGdnWeights` 上传 5 个矩阵 +
   attn_norm/conv1d/dt_bias/a/ssm_norm；`DeviceGdnState` 持有 conv ring window 与
   recurrent state，首次分配时 zero-fill、之后保留；`DeviceGdnWorkspace` 预留
-  normed/qkv/convolved/gated/beta/alpha/o。组合 rms_norm → QKV/Z/beta/alpha
-  projections → `conv1d_silu` → 合并的 Q/K L2 norm（一次 launch）→
-  sigmoid/softplus_affine → `gdn_scan`（一次 launch 扫完整 chunk）→
+  normed/qkv/convolved/gated/beta/alpha/o。组合 rms_norm → QKV/Z linears → beta
+  `linear_sigmoid` / alpha `linear_softplus_affine` → `conv1d_silu` → 合并的 Q/K
+  L2 norm（一次 launch）→ `gdn_scan`（一次 launch 扫完整 chunk）→
   `rms_norm_silu_mul`（ssm_norm 写回时乘 `silu(gated)`）→ ssm_out
-  `linear_residual`；每层 launch 数从 17 降到 12。
+  `linear_residual`；每层 launch 数从 17 降到 10。
   synthetic prefill/append/decode（out alias x）与真实 27B GDN layer 0（seq=2 + append）
   parity 均为 atol/rtol 1e-4；真实 test 是 manual/local（skip 77）。
 - `models/qwen3.8-27b/cuda/model`：full device model assembly。`DeviceModel::load` 把
@@ -348,8 +352,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
    [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已做
-   Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 1030 launch/token，下一步
-   合并 GDN beta/alpha epilogue（约 0.1 ms/token）。profile 显示 Q4_0、Q5_K
+   Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 930 launch/token。pairwise
+   epilogue 融合（residual / silu_mul / sigmoid / softplus_affine）已基本用尽，下一步
+   先 profile 确认 launch-bound，再评估 CUDA graph capture（需解决 position/workspace
+   的 graph 参数更新，见 OPEN）。profile 显示 Q4_0、Q5_K
    `ssm_out` 与 Q6_K lm_head 的 decode 都已到约 0.9–1 TB/s（约 HBM 的 50%），剩余
    偏低的是 Q4_1 / F32 小矩阵；prefill 由 linear issue 主导，GDN scan/attention 只在
    长 context 显著。后续优先 Q4_0 的 d/qs plane repack（见 OPEN）与 Q5_K prefill 的
@@ -409,8 +415,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   数当前固定 4（`total>=64` 启用），自适应 split 未做。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行（one block per
   (head, column group) / channel tile）；48 个 GDN layer 的 prefill 需要 chunked/WY
-  delta rule 或 token tiling。`softplus_affine` 是 GDN alpha 的 bring-up fused
-  epilogue，可退回 broadcast add + softplus + mul。
+  delta rule 或 token tiling。elementwise `softplus_affine` shim 仅保留为通用 op
+  （GDN 已用 linear epilogue）。
 - RoPE table 的跨 forward cache/ownership：当前每个 chunk 生成一次 cos/sin，并在
   该 chunk 的 16 个 full-attention layer 间复用，decode 每 token `past` 变化仍会重新
   生成；按 `context_length` 预生成整表 + offset 寻址，以及 table 与 stream/context
@@ -421,10 +427,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   gdn_step 是 per-head + scratch；CUDA attention 的 prefill 用 online softmax 无
   scratch，decode split-KV 需要 partials scratch；GDN 用带 strides 的 batched scan
   且无 scratch。
-- fused op（`linear_residual` / `linear_silu_mul` / `rms_norm_silu_mul` 等）如何进入
-  §2 的 C ABI：独立 `ik_*` 符号，还是给 `ik_linear` / `ik_rms_norm` 加 epilogue 参数？
-  当前只在 internal shim。
-- decode 已约 1030 launch/token，pairwise 融合的边际收益约 2 µs/launch；若 profile 确认
+- fused op（`linear_residual` / `linear_silu_mul` / `linear_sigmoid` /
+  `linear_softplus_affine` / `rms_norm_silu_mul`）如何进入 §2 的 C ABI：独立 `ik_*`
+  符号，还是给 `ik_linear` / `ik_rms_norm` 加 epilogue 参数？当前只在 internal shim。
+- decode 已约 930 launch/token，pairwise 融合的边际收益约 2 µs/launch；若 profile 确认
   launch-bound，CUDA graph capture 或 persistent kernel 是下一层，需要先解决
   position/workspace 变化对 graph 的参数更新（见 [11](11-prefill-forward.md)）。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
