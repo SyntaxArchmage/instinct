@@ -33,7 +33,6 @@
 - attention/gdn_step 的 C ABI 形状（见 08）？
 - strided CUDA shim 与 contiguous C ABI 的映射（见 08）？
 - C ABI 版本化：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
-- `benchmark-tool` 是否需要 `baseline` 子命令，还是性能基线完全留给 shell 脚本？
 - weight binding 的 dequantized block cache 策略（见 10）？
 - batched typed linear 的 tile 大小与长 prompt 的 activation buffer 分块（见 15）？
 - `bind_block` 返回的 block matrix view 是否应由 Model-owned plan 持有，避免悬空（见 15）？

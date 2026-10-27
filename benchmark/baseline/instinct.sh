@@ -2,7 +2,7 @@
 # Engine performance baseline: prefill + decode throughput.
 # Usage: benchmark/baseline/instinct.sh <model.gguf>
 # Env: INSTINCT_BUILD_DIR (default build-bench), CLI, BACKEND=cpu|cuda,
-#      PROMPT=128, DECODE=16, CHUNK=64, REPS=1, OUT_DIR, MODEL_SHA256.
+#      PROMPT=128, DECODE=16, CHUNK=64, REPS=1, OUT_DIR, STAMP, MODEL_SHA256.
 # Each rep is a fresh process (cold model load); increase REPS only for variance.
 set -euo pipefail
 
@@ -30,7 +30,7 @@ if [ "$PROMPT" -lt 1 ] || [ "$DECODE" -lt 1 ] || [ "$CHUNK" -lt 1 ] ||
 fi
 
 mkdir -p "$OUT_DIR"
-STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+STAMP=${STAMP:-$(date -u +%Y%m%dT%H%M%SZ)}
 NAME=$(basename "$MODEL" .gguf)
 PREFIX="$OUT_DIR/instinct_${NAME}_${BACKEND}_${STAMP}"
 TOKENS=$(seq -s, 1 "$PROMPT")

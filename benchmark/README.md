@@ -9,6 +9,7 @@
 | `tool/` | `benchmark-tool` CLI + `llama-logits`（reference dump backend） |
 | `tests/` | reference 自身的标量校验（`benchmark.reference`） |
 | `compare_logits.sh` | 端到端 last-token logits parity workflow |
+| `compare_throughput.sh` | matched-protocol engine vs llama.cpp throughput 对比 |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（prefill/decode smoke） |
 | `results/` | 输出，gitignored |
 
@@ -39,6 +40,18 @@ INSTINCT_BUILD_DIR=build-cuda BACKEND=cuda PROMPT=128 DECODE=16 CHUNK=64 REPS=3 
   benchmark/baseline/instinct.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf
 ```
 
+Matched-protocol 对比（同一 PROMPT/DECODE/DEPTH/REPS；engine 用 `CHUNK=PROMPT`
+对齐 llama.cpp 的单批 prefill；协议细节见
+[`docs/design/09-benchmark-tool.md`](../docs/design/09-benchmark-tool.md)）：
+
+```bash
+PROMPT=128 DECODE=16 REPS=3 \
+  benchmark/compare_throughput.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf
+```
+
+`compare_throughput.sh` 依次跑 `llama_cpp.sh` 和 `instinct.sh`，解析两边结果写
+`results/compare_*.json` 并打印 t/s 与 ratio。
+
 H800 cold smoke（Qwen3.8-27B Q4_0，engine REPS=3，llama REPS=1；4-token linear
 weight reuse、Q4_0/Q4_1/F32 lane mapping、1024-thread rms_norm、GDN column-block
 split、decode split-KV attention、model-level 单 sync、rope table 缓存、
@@ -54,8 +67,8 @@ llama.cpp 是单批 128，decode 两边均为 depth 128。decode 从 24.6 到 37
 lane mapping 与 model-level 单 sync，37.2 → 39.6 来自宽 block rms_norm 与 gdn_scan
 的 column/key 切分，39.6 → 44.3 来自 decode split-KV attention。rope table cache
 只省掉每个 chunk 一次的 host 生成与 H2D（decode 每 token `past` 都变，不命中），对
-decode 无贡献。这组数字用于跟踪优化，不作公平性能结论。同 reps/同 context 分档的
-自动对比仍需 baseline 脚本支持统一的 PROMPT/DECODE/DEPTH 协议。
+decode 无贡献。这组数字用于跟踪优化，不作公平性能结论；同参数对比用
+`compare_throughput.sh`。
 
 `var/` 是默认 `INSTINCT_HOME`；改到其它磁盘时用 `$INSTINCT_HOME/models/...`。
 

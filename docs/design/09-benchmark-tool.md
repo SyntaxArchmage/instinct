@@ -24,6 +24,7 @@ benchmark/
   llama_cpp.ref                  # 固定的 llama.cpp commit
   setup_llama_cpp.sh             # 克隆 / 构建；BUILD=0 只拉源码
   compare_logits.sh              # 端到端 logits parity workflow
+  compare_throughput.sh          # matched-protocol engine vs llama.cpp throughput
   include/benchmark/
     compare.h        # bitwise / tolerance 比较，返回 Diff
     reference.h      # ggml-backed reference ops
@@ -35,7 +36,7 @@ benchmark/
     llama_logits.cpp # llama-logits（reference dump backend）
   tests/
     test_reference.cpp   # reference 自身的标量校验
-  baseline/          # llama_cpp.sh、instinct.sh（性能 baseline）
+  baseline/          # llama_cpp.sh、instinct.sh（性能 baseline，不含 workflow）
   results/           # gitignored
 ```
 
@@ -44,12 +45,18 @@ benchmark/
   时才 add_subdirectory 根目录并链接 `llama`，供 `llama-logits` 使用。
 - `instinct_benchmark_test`：INTERFACE target，携带 include path 与
   `INSTINCT_HAVE_BENCHMARK`；测试只 link 它，不各自复制编译定义。
-- `benchmark-tool`：public tool，当前只有 `compare` 子命令；是否需要 `baseline` 见 OPEN。
+- `benchmark-tool`：public tool，当前只有 `compare` 子命令；性能基线与 matched
+  comparison 留给脚本，不新增 `baseline` 子命令。
 - `llama-logits`：reference dump backend，不是第二个 public tool；`compare_logits.sh`
   用它和 engine 的 `--logits-out` 产出 raw f32，再交给 `benchmark-tool compare`。
 - `baseline/*.sh` 保留：性能基线仍是脚本，`llama_cpp.sh` 调用 `llama-bench`，
   `instinct.sh` 用 `instinct-cli --benchmark` 记录 engine prefill/decode smoke
-  （backend/prompt/chunk/decode/reps 写入 meta）。
+  （backend/prompt/chunk/decode/reps 写入 meta）。`compare_throughput.sh` 是
+  cross-engine workflow（与 `compare_logits.sh` 同级），用统一
+  PROMPT/DECODE/DEPTH/REPS 依次跑两边（engine 用 `CHUNK=PROMPT` 对齐 llama.cpp
+  的单批 prefill），解析结果写 `compare_*.json` 并打印 t/s 对比。
+- 两层脚本通过 `STAMP`/`MODEL_SHA256` env 对齐输出路径与 hash，compare 不再解析
+  子脚本的人类可读日志。
 
 ### 2. 接口（覆盖 Qwen3.8-27B 全部算子）
 
@@ -227,6 +234,10 @@ kernel 代码时成立。
   带来显著的构建时间与磁盘占用。
 - benchmark 的 reference 是 CPU；GPU kernel 的 parity 仍要在 GPU job 里跑。
 - 测试依赖外部 checkout，需要 setup 脚本先跑；CI 与本地都要接受这个前置。
+- `compare_throughput.sh` 做到 parameter-matched，不是 measurement-matched：
+  llama-bench 复用已加载模型并丢弃 warmup，engine 每个 rep 都是 cold process；
+  engine 用 `CHUNK=PROMPT` 测的是单批 prefill 上限，不是 operational default
+  （64-token chunk）。因此数字用于同参数跟踪，不宣称绝对公平。
 
 ## Rejected alternatives
 
@@ -235,10 +246,10 @@ kernel 代码时成立。
 | benchmark 只做性能、不做正确性 | 与需求冲突；reference 本来就在 benchmark |
 | 把 reference 放进 `inference/` | 生产 core 会依赖 llama.cpp，边界失效 |
 | 用 hardcoded numpy 期望值代替 reference | 无法覆盖全部 quant 类型与算子，且更新成本高 |
+| 给 `benchmark-tool` 加 `baseline` 子命令 | orchestration 是两个外部进程 + 第三方 JSON；留在 shell 更薄，tool 只负责 f32 compare |
 | 通过 llama.cpp CLI 解析文本做算子级对比 | 拿不到中间 tensor，无法算子级比较 |
 | 每个测试自己写 reference | 重复实现，容易与真实 ggml 行为偏离 |
 
 ## OPEN
 
-- `benchmark-tool` 的子命令是否需要 `baseline`，还是性能基线完全留给 shell 脚本？
 - logits parity 的 prompt 长度 / 多 quant 覆盖与容差收紧。
