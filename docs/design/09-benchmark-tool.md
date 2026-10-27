@@ -277,9 +277,14 @@ BACKEND=cuda INFERENCE_BUILD_DIR=build-cuda \
 #   benchmark-tool tokens ours.i32 llama.i32
 ```
 
-- engine 侧走 `generate()`（与 serving 同一条 chunked prefill + step 路径，sampler 固定
-  为 greedy），EOS 用模型自带的 `tokenizer.ggml.eos_token_id`；reference 侧用
-  llama.cpp 自己的 `llama_sampler_init_greedy()`，到 EOS 提前停止。
+- engine 侧走 `generate()`（与 serving 同一条 chunked prefill + step 路径，temperature
+  固定为 0，penalties 照传），EOS 用模型自带的 `tokenizer.ggml.eos_token_id`；reference
+  侧用 llama.cpp 自己的 sampler chain（`llama_sampler_init_penalties` → greedy），到
+  EOS 提前停止。
+- 设置 `PENALTY_LAST_N/REPEAT/FREQ/PRESENT` 时两条 leg 用同一组值；此时比较的是
+  penalty 实现 + 模型状态，而不只是 greedy。pinned Release reference 下 4-token
+  prompt 的 24-token 流在 `last_n=8 repeat=1.3 freq=0.1 present=0.1` 时整条 MATCH
+  （engine CPU 与 CUDA 都是），未加 penalty 时第 4 个 token 就分叉。
 - `benchmark-tool tokens` 比较 i32 序列，报告 `matched_prefix` 并只打印分叉前后的
   几个 token；长度不同不算 I/O 错误（一方先 EOS 是合法结果）。
 

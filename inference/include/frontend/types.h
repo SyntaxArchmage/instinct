@@ -9,6 +9,11 @@ struct SamplingParams {
     int top_k = 0;
     float top_p = 1.0f;
     std::uint64_t seed = 0;
+    // Repetition penalties; see runtime::SamplerConfig for the definitions.
+    int penalty_last_n = 0;      // 0 disables
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
 };
 
 // Deterministic argmax: the sampler keeps only the highest logit.

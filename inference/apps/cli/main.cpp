@@ -37,6 +37,10 @@ struct RunOptions {
     const char* tokens_out = nullptr;
     long benchmark_steps = 0;
     long prefill_chunk = instinct::frontend::kDefaultPrefillChunk;
+    long penalty_last_n = 0;
+    double penalty_repeat = 1.0;
+    double penalty_freq = 0.0;
+    double penalty_present = 0.0;
 };
 
 void usage() {
@@ -49,10 +53,14 @@ void usage() {
         "  --top-k K            default 0 (disabled)\n"
         "  --top-p P            default 1 (disabled)\n"
         "  --seed S             default 0\n"
+        "  --penalty-last-n N   repetition window; 0 disables (default 0)\n"
+        "  --penalty-repeat V   repeat penalty, > 0 (default 1 = disabled)\n"
+        "  --penalty-freq V     frequency penalty (default 0 = disabled)\n"
+        "  --penalty-present V  presence penalty (default 0 = disabled)\n"
         "  --eos ID             default: model EOS; -1 disables\n"
         "  --stream             print each generated token as it is sampled\n"
         "  --logits-out FILE    dump last-token logits and exit (parity mode)\n"
-        "  --tokens-out FILE    greedy-generate --max-new-tokens and dump token IDs\n"
+        "  --tokens-out FILE    generate greedily and dump the token IDs (parity)\n"
         "  --benchmark N        prefill the prompt, then time N decode steps\n"
         "  --prefill-chunk N    chunk for --benchmark/--logits-out/--tokens-out (default 64)\n");
 }
@@ -150,20 +158,23 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         return 0;
     }
 
-    // --tokens-out dumps a greedy token stream for `benchmark-tool tokens`
-    // against the llama.cpp reference, so it runs the same generate() path as
-    // serving with sampler parameters pinned to greedy.
+    // --tokens-out dumps a token stream for `benchmark-tool tokens` against the
+    // llama.cpp reference, so it runs the same generate() path as serving. The
+    // stream is greedy (temperature 0) but keeps the repetition penalties,
+    // which is exactly the chain the reference compares against.
     const bool dump_tokens = options.tokens_out != nullptr;
+    instinct::frontend::SamplingParams sampling{
+        static_cast<float>(options.temperature), static_cast<int>(options.top_k),
+        static_cast<float>(options.top_p), options.seed,
+        static_cast<int>(options.penalty_last_n),
+        static_cast<float>(options.penalty_repeat),
+        static_cast<float>(options.penalty_freq),
+        static_cast<float>(options.penalty_present)};
+    if (dump_tokens) sampling.temperature = 0.0f;
     const instinct::frontend::GenerateRequest request{
         tokens.data(), static_cast<int>(tokens.size()),
         static_cast<int>(options.max_new_tokens),
-        static_cast<std::int32_t>(options.eos_token),
-        dump_tokens
-            ? instinct::frontend::kGreedySampling
-            : instinct::frontend::SamplingParams{
-                  static_cast<float>(options.temperature),
-                  static_cast<int>(options.top_k),
-                  static_cast<float>(options.top_p), options.seed},
+        static_cast<std::int32_t>(options.eos_token), sampling,
         static_cast<int>(options.prefill_chunk)};
     const auto print_step = [](const instinct::frontend::StepResult& step) {
         std::printf("stream: %d %.6f%s\n", step.token, step.logprob,
@@ -265,6 +276,23 @@ int main(int argc, char** argv) {
             if (!parse_long(value(), 1, 1 << 20, &options.benchmark_steps)) {
                 return invalid();
             }
+        } else if (std::strcmp(option, "--penalty-last-n") == 0) {
+            if (!parse_long(value(), 0, 1 << 20, &options.penalty_last_n)) {
+                return invalid();
+            }
+        } else if (std::strcmp(option, "--penalty-repeat") == 0) {
+            if (!parse_double(value(), 0.0, 1e6, &options.penalty_repeat) ||
+                options.penalty_repeat <= 0.0) {
+                return invalid();
+            }
+        } else if (std::strcmp(option, "--penalty-freq") == 0) {
+            if (!parse_double(value(), -1e6, 1e6, &options.penalty_freq)) {
+                return invalid();
+            }
+        } else if (std::strcmp(option, "--penalty-present") == 0) {
+            if (!parse_double(value(), -1e6, 1e6, &options.penalty_present)) {
+                return invalid();
+            }
         } else if (std::strcmp(option, "--prefill-chunk") == 0) {
             if (!parse_long(value(), 1, 1 << 20, &options.prefill_chunk)) {
                 return invalid();
@@ -293,11 +321,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: --logits-out and --tokens-out are exclusive\n");
         return 2;
     }
+    // --tokens-out pins temperature to 0 (greedy) for the parity dump, so the
+    // knobs that only matter for sampling are rejected rather than ignored.
     if (options.tokens_out != nullptr &&
         (options.stream || options.temperature != 0.0 || options.top_k != 0 ||
          options.top_p != 1.0 || options.seed != 0)) {
         std::fprintf(stderr,
-                     "error: --tokens-out generates greedily and rejects "
+                     "error: --tokens-out is greedy and rejects "
                      "--stream/--temperature/--top-k/--top-p/--seed\n");
         return 2;
     }

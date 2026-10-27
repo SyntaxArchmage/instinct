@@ -19,16 +19,23 @@ struct SamplerConfig {
     int top_k = 0;             // 0 disables
     float top_p = 1.0f;        // (0, 1]; 1 disables
     std::uint64_t seed = 0;    // consumed by the constructor
+
+    // Repetition penalties over the last penalty_last_n accepted tokens.
+    int penalty_last_n = 0;      // 0 disables all three
+    float penalty_repeat = 1.0f; // > 0; divides positive logits, multiplies others
+    float penalty_freq = 0.0f;   // subtract count * freq
+    float penalty_present = 0.0f; // subtract once for any repeat
 };
 
 struct SampleResult {
     std::int32_t token = 0;
-    float logprob = 0.0f;      // greedy returns 0
+    float logprob = 0.0f;      // greedy returns 0, penalties return 0 too
 };
 
 class Sampler {
 public:
     explicit Sampler(SamplerConfig config);
+    void accept(std::int32_t token);  // prompt tokens before the first sample()
     SampleResult sample(const float* logits, int vocab);
 };
 ```
@@ -54,9 +61,23 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
 没有 top-k / top-p 时不排序，直接按 token 顺序做 softmax + inverse CDF；有 top-k 时只
 `partial_sort` 前 k。
 
+**Repetition penalties** 在 1 之前、对 logits 的私有副本执行（调用方数组不被修改）；
+语义与 llama.cpp 的 `llama_sampler_init_penalties` 一致：
+
+- 窗口是最近 `penalty_last_n` 个 `accept()` 过的 token（环形队列 + 计数表）；
+- 重复 token 的 logit `> 0` 时除以 `penalty_repeat`，`<= 0` 时乘以它——直接除会让
+  负 logit 变得更可能，所以用乘（llama.cpp 注释里的同一个修正）；
+- 再减去 `count * penalty_freq + penalty_present`；
+- `sample()` 采样成功后自己 `accept()` 结果，所以 greedy 循环会自我抑制；prompt 的
+  token 由 `Session::prefill` 依序 `accept()`，与 llama.cpp server 的
+  `common_sampler_accept(..., is_generated=false)` 相同。
+- `penalty_last_n == 0` 时整条路径是 no-op，不分配副本。
+
 ### 3. 误差与边界
 
-- constructor 校验 temperature / top_k / top_p；越界抛 `std::invalid_argument`。
+- constructor 校验 temperature / top_k / top_p / penalty_last_n / penalty_repeat /
+  penalty_freq / penalty_present；越界抛 `std::invalid_argument`。
+- `accept` 校验 token >= 0；`penalty_last_n == 0` 时直接返回。
 - `sample` 校验空指针、`vocab <= 0`、NaN / inf logits。
 - `vocab == 1`、全相等 logits、`top_k >= vocab`、`top_p` 很小或接近 1 都定义良好。
 - softmax 下溢为 0 可接受；最大 token 的 weight 恒为 1，`total >= 1`。
@@ -74,6 +95,8 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
 - logprob：均匀分布、2-token 分布、top-p renormalize 后的取值；greedy 为 0。
 - 相同 seed 可复现，不同 seed 不同。
 - 非法 config、空 logits、非有限 logits。
+- penalties：repeat 的正/负 logit 规则、环形窗口淘汰、presence 只计一次、`sample()`
+  自记录导致的 greedy 抑制、调用方 buffer 不被修改、config 校验。
 - 真实 vocab 规模 248320 的 smoke。
 
 ## Tradeoffs
@@ -81,8 +104,11 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
 - `top_p` 且没有 `top_k` 时需要对全部候选排序；248k vocab 实测约 20 ms/token。
   当前 reference path 不是瓶颈，但这是 sampler 的主要性能债。
 - 没有 top-k / top-p 时仍会复制候选（约 0.09 ms/token）；可后续改为直接按 logits 采样。
-- 没有 repetition / frequency / presence penalty，生成可能循环。
 - 没有 min-p、logit bias、beam search；MVP 只做单序列采样。
+- penalties 的窗口是 token 计数，不是 text 边界；chat template 落地后可能需要按
+  消息重置。
+- 有 penalties 时每次 sample 复制一份 vocab 大小的 logits（248k ≈ 1 MB/token）；
+  plain 路径不复制。
 - `std::mt19937_64` + `uniform_real_distribution` 在固定平台/标准库下可复现；跨标准库
   的 bitwise determinism 不承诺。
 - seed 在构造时消费，RNG state 属于 sequence；batching / preemption 时需要显式迁移。
@@ -100,7 +126,6 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
 
 ## OPEN
 
-- repetition / frequency / presence penalty 的参数与位置。
 - min-p、logit bias、typical sampling 是否加入。
 - top-p-only 的 full sort 优化（prefix doubling / heap / packed key）。
 - batching / preemption 时 RNG state 如何随 sequence 保存与恢复；跨平台 determinism。

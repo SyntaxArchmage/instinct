@@ -36,6 +36,10 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
     bool top_k_seen = false;
     bool top_p_seen = false;
     bool seed_seen = false;
+    bool penalty_last_n_seen = false;
+    bool penalty_repeat_seen = false;
+    bool penalty_freq_seen = false;
+    bool penalty_present_seen = false;
     bool stream_seen = false;
 
     auto fail = [&](const char* message) {
@@ -104,6 +108,38 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
             if (!parse_unsigned(value, &result.sampling.seed)) {
                 return fail("invalid seed");
             }
+        } else if (key == "penalty_last_n") {
+            if (penalty_last_n_seen) return fail("duplicate penalty_last_n");
+            penalty_last_n_seen = true;
+            long parsed = 0;
+            if (!parse_integer(value, 0, 1 << 20, &parsed)) {
+                return fail("invalid penalty_last_n");
+            }
+            result.sampling.penalty_last_n = static_cast<int>(parsed);
+        } else if (key == "penalty_repeat") {
+            if (penalty_repeat_seen) return fail("duplicate penalty_repeat");
+            penalty_repeat_seen = true;
+            double parsed = 0.0;
+            if (!parse_float(value, 0.0, 1e6, &parsed) || parsed <= 0.0) {
+                return fail("invalid penalty_repeat");
+            }
+            result.sampling.penalty_repeat = static_cast<float>(parsed);
+        } else if (key == "penalty_freq") {
+            if (penalty_freq_seen) return fail("duplicate penalty_freq");
+            penalty_freq_seen = true;
+            double parsed = 0.0;
+            if (!parse_float(value, -1e6, 1e6, &parsed)) {
+                return fail("invalid penalty_freq");
+            }
+            result.sampling.penalty_freq = static_cast<float>(parsed);
+        } else if (key == "penalty_present") {
+            if (penalty_present_seen) return fail("duplicate penalty_present");
+            penalty_present_seen = true;
+            double parsed = 0.0;
+            if (!parse_float(value, -1e6, 1e6, &parsed)) {
+                return fail("invalid penalty_present");
+            }
+            result.sampling.penalty_present = static_cast<float>(parsed);
         } else if (key == "stream") {
             if (stream_seen) return fail("duplicate stream");
             stream_seen = true;

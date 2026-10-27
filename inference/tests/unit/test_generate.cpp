@@ -8,6 +8,7 @@
 #include "qwen3.8-27b/model.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -132,6 +133,53 @@ void check_chunked_prefill(const Model& model, const Config& config) {
 
     Session<Model> bad(model, 1, -1, instinct::frontend::kGreedySampling);
     CHECK(!bad.prefill(nullptr, 1, true, &error));
+}
+
+// Repetition penalties must be reproducible against the stateless forward:
+// recompute the penalized logits here from the prompt+prefix and check that
+// every generated token is its argmax.
+void check_penalized_decode_oracle(const Model& model, const Config& config) {
+    const std::int32_t prompt[2] = {1, 2};
+    instinct::frontend::SamplingParams sampling = instinct::frontend::kGreedySampling;
+    sampling.penalty_last_n = 6;
+    sampling.penalty_repeat = 1.4f;
+    sampling.penalty_freq = 0.2f;
+    sampling.penalty_present = 0.2f;
+    const GenerateRequest request{prompt, 2, 6, -1, sampling};
+    std::string error;
+    const auto result = generate(model, request, &error);
+    CHECK(result.has_value());
+    CHECK(result->tokens.size() == 6);
+
+    std::vector<std::int32_t> prefix(prompt, prompt + 2);
+    for (const std::int32_t token : result->tokens) {
+        std::vector<float> logits(config.vocab_size);
+        CHECK(model.forward(prefix.data(), static_cast<int>(prefix.size()), logits.data(),
+                            &error));
+        // Same window the Session maintains: the last 6 tokens of prompt+generated.
+        const int window = std::min<int>(6, static_cast<int>(prefix.size()));
+        std::unordered_map<std::int32_t, int> counts;
+        for (int i = static_cast<int>(prefix.size()) - window;
+             i < static_cast<int>(prefix.size()); ++i) {
+            ++counts[prefix[static_cast<std::size_t>(i)]];
+        }
+        for (const auto& [index, count] : counts) {
+            float& value = logits[static_cast<std::size_t>(index)];
+            value = value <= 0.0f ? value * sampling.penalty_repeat
+                                  : value / sampling.penalty_repeat;
+            value -= static_cast<float>(count) * sampling.penalty_freq +
+                     sampling.penalty_present;
+        }
+        CHECK(token == argmax(logits));
+        prefix.push_back(token);
+    }
+
+    // Without penalties the fixture repeats the same token forever, so a
+    // working penalty must change the stream.
+    const GenerateRequest plain{prompt, 2, 6, -1, instinct::frontend::kGreedySampling};
+    const auto plain_result = generate(model, plain, &error);
+    CHECK(plain_result.has_value());
+    CHECK(plain_result->tokens != result->tokens);
 }
 
 void check_session(const Model& model) {
@@ -270,6 +318,7 @@ int main() {
         check_greedy_decode_oracle(*model, config);
         check_session_failure();
         check_chunked_prefill(*model, config);
+        check_penalized_decode_oracle(*model, config);
         check_session(*model);
         check_stream(*model);
         check_sampling(*model);

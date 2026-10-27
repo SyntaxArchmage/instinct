@@ -151,6 +151,7 @@ BACKEND=cuda INFERENCE_BUILD_DIR=build-cuda \
   "$(seq -s, 1 128)" 16
 ```
 
+`PENALTY_LAST_N/REPEAT/FREQ/PRESENT` 让两条 leg 用同一组 repetition penalty。
 engine 用 `--max-new-tokens N --tokens-out FILE` 走 `generate()` 的 greedy 路径，
 reference 用 `llama-logits --gen-tokens N --gen-out FILE`（到 EOS 提前停止），
 `benchmark-tool tokens` 打印 `matched_prefix`。口径与读数见

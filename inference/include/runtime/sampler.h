@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <random>
+#include <unordered_map>
 #include <vector>
 
 namespace instinct::runtime {
@@ -13,6 +15,15 @@ struct SamplerConfig {
     int top_k = 0;             // 0 disables
     float top_p = 1.0f;        // (0, 1]; 1 disables
     std::uint64_t seed = 0;    // consumed by the constructor
+
+    // Repetition penalties over the last `penalty_last_n` accepted tokens,
+    // using llama.cpp's definitions: repeat divides logits of repeated tokens
+    // (multiplies non-positive ones), frequency subtracts count * freq, and
+    // presence subtracts `present` once for any repeat. 0 / 1 / 0 / 0 disable.
+    int penalty_last_n = 0;     // 0 disables all three
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
 };
 
 struct SampleResult {
@@ -27,10 +38,16 @@ public:
     // Throws std::invalid_argument when the config is out of range.
     explicit Sampler(SamplerConfig config);
 
+    // Records `token` in the repetition-penalty window. Prompt tokens must be
+    // fed here before the first sample(); sample() records its own result.
+    // No-op when penalty_last_n is 0.
+    void accept(std::int32_t token);
+
     // Returns a token in [0, vocab). Throws std::invalid_argument for a null
-    // buffer, non-positive vocab, or non-finite logits. Not thread-safe; use one
-    // Sampler per sequence. The RNG state belongs to this sequence and is moved,
-    // not copied.
+    // buffer, non-positive vocab, or non-finite logits. Penalties are applied
+    // to a copy, so the caller's logits are never modified. Not thread-safe;
+    // use one Sampler per sequence. The RNG state belongs to this sequence and
+    // is moved, not copied.
     SampleResult sample(const float* logits, int vocab);
 
     Sampler(Sampler&&) noexcept = default;
@@ -44,8 +61,17 @@ private:
         std::int32_t index;
     };
 
+    bool penalized() const { return config_.penalty_last_n > 0; }
+    // Feeds the chosen token into the penalty window and returns it.
+    SampleResult record(SampleResult result);
+
     SamplerConfig config_;
     std::mt19937_64 rng_;
     std::vector<Candidate> candidates_;
+    // Penalty state: the ring of recent tokens plus their counts, and the
+    // adjusted logits buffer reused by every sample().
+    std::deque<std::int32_t> recent_;
+    std::unordered_map<std::int32_t, int> recent_counts_;
+    std::vector<float> adjusted_;
 };
 }  // namespace instinct::runtime

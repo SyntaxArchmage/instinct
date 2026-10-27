@@ -2,6 +2,8 @@
 //
 //   llama-logits --model <gguf> --tokens <id,id,...> [--out <raw.f32>]
 //       [--gen-tokens N --gen-out <raw.i32>]
+//       [--penalty-last-n N] [--penalty-repeat V] [--penalty-freq V]
+//       [--penalty-present V]
 //
 // The same token IDs are fed to the engine's `instinct-cli --logits-out`; the
 // raw files are compared with `benchmark-tool compare`. With --gen-tokens the
@@ -12,6 +14,7 @@
 #include "llama.h"
 
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +31,8 @@ void usage() {
     std::fprintf(stderr,
                  "usage: llama-logits --model <gguf> --tokens <id,id,...> [--out <raw.f32>]\n"
                  "       [--gen-tokens N --gen-out <raw.i32>]\n"
+                 "       [--penalty-last-n N] [--penalty-repeat V] [--penalty-freq V]\n"
+                 "       [--penalty-present V]\n"
                  "at least one of --out / --gen-out is required\n");
 }
 
@@ -68,6 +73,31 @@ struct SamplerDeleter {
     void operator()(llama_sampler* sampler) const { llama_sampler_free(sampler); }
 };
 
+// Same bool + out-param shape as parse_tokens and frontend/parse.h.
+bool parse_long_option(const char* text, long min, long max, long* out) {
+    if (text == nullptr) return false;
+    char* end = nullptr;
+    errno = 0;
+    const long value = std::strtol(text, &end, 10);
+    if (end == text || *end != '\0' || errno != 0 || value < min || value > max) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+bool parse_float_option(const char* text, double min, double max, float* out) {
+    if (text == nullptr) return false;
+    char* end = nullptr;
+    const double value = std::strtod(text, &end);
+    if (end == text || *end != '\0' || !std::isfinite(value) || value < min ||
+        value > max) {
+        return false;
+    }
+    *out = static_cast<float>(value);
+    return true;
+}
+
 bool write_raw(const char* path, const void* data, std::size_t bytes) {
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     output.write(static_cast<const char*>(data),
@@ -77,18 +107,37 @@ bool write_raw(const char* path, const void* data, std::size_t bytes) {
     return static_cast<bool>(output);
 }
 
-// Keeps decoding greedily for `gen_tokens` tokens, stopping after EOS, and
-// dumps the sampled token IDs as raw i32. The context must hold the prompt.
-// Sampling goes through llama.cpp's own greedy sampler, so its tie rule is the
-// reference's rule rather than a copy of it.
-bool dump_generation(llama_context* context, const llama_model* model, long gen_tokens,
-                     const char* path) {
+struct Penalties {
+    std::int32_t last_n = 0;
+    float repeat = 1.0f;
+    float freq = 0.0f;
+    float present = 0.0f;
+    bool enabled() const { return last_n > 0; }
+};
+
+// Penalties then greedy, matching llama.cpp's own chain order for the
+// deterministic case. The prompt occupies the penalty window exactly as it does
+// in llama.cpp's server (`common_sampler_accept(..., is_generated=false)`).
+bool dump_generation(llama_context* context, const llama_model* model, int32_t vocab,
+                     long gen_tokens, const Penalties& penalties,
+                     const std::vector<llama_token>& prompt, const char* path) {
     const llama_token eos = llama_vocab_eos(llama_model_get_vocab(model));
-    std::unique_ptr<llama_sampler, SamplerDeleter> sampler(llama_sampler_init_greedy());
+    std::unique_ptr<llama_sampler, SamplerDeleter> sampler(
+        llama_sampler_chain_init(llama_sampler_chain_default_params()));
     if (!sampler) {
-        std::fprintf(stderr, "error: cannot create greedy sampler\n");
+        std::fprintf(stderr, "error: cannot create sampler chain\n");
         return false;
     }
+    if (penalties.enabled()) {
+        llama_sampler_chain_add(sampler.get(),
+                                llama_sampler_init_penalties(vocab, penalties.last_n,
+                                                             penalties.repeat, penalties.freq,
+                                                             penalties.present));
+        for (const llama_token token : prompt) {
+            llama_sampler_accept(sampler.get(), token);
+        }
+    }
+    llama_sampler_chain_add(sampler.get(), llama_sampler_init_greedy());
     std::vector<llama_token> sampled;
     sampled.reserve(static_cast<std::size_t>(gen_tokens));
     while (true) {
@@ -115,6 +164,7 @@ int main(int argc, char** argv) {
     const char* output_path = nullptr;
     const char* gen_output_path = nullptr;
     long gen_tokens = 0;
+    Penalties penalties;
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
         auto value = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
@@ -125,17 +175,36 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--out") == 0) {
             output_path = value();
         } else if (std::strcmp(option, "--gen-tokens") == 0) {
-            const char* text = value();
-            char* end = nullptr;
-            gen_tokens = text != nullptr ? std::strtol(text, &end, 10) : 0;
-            if (text == nullptr || end == text || *end != '\0' || gen_tokens <= 0 ||
-                gen_tokens > (1 << 20)) {
+            if (!parse_long_option(value(), 1, 1 << 20, &gen_tokens)) {
                 usage();
                 return 2;
             }
         } else if (std::strcmp(option, "--gen-out") == 0) {
             gen_output_path = value();
             if (gen_output_path == nullptr) {
+                usage();
+                return 2;
+            }
+        } else if (std::strcmp(option, "--penalty-last-n") == 0) {
+            long parsed = 0;
+            if (!parse_long_option(value(), 0, 1 << 20, &parsed)) {
+                usage();
+                return 2;
+            }
+            penalties.last_n = static_cast<std::int32_t>(parsed);
+        } else if (std::strcmp(option, "--penalty-repeat") == 0) {
+            // Strictly positive; 1 disables the repeat term.
+            if (!parse_float_option(value(), 1e-6, 1e6, &penalties.repeat)) {
+                usage();
+                return 2;
+            }
+        } else if (std::strcmp(option, "--penalty-freq") == 0) {
+            if (!parse_float_option(value(), -1e6, 1e6, &penalties.freq)) {
+                usage();
+                return 2;
+            }
+        } else if (std::strcmp(option, "--penalty-present") == 0) {
+            if (!parse_float_option(value(), -1e6, 1e6, &penalties.present)) {
                 usage();
                 return 2;
             }
@@ -214,7 +283,8 @@ int main(int argc, char** argv) {
             std::printf("logits: %d floats -> %s\n", vocab, output_path);
         }
         if (gen_tokens > 0 &&
-            !dump_generation(context.get(), model.get(), gen_tokens, gen_output_path)) {
+            !dump_generation(context.get(), model.get(), vocab, gen_tokens, penalties,
+                             tokens, gen_output_path)) {
             return 1;
         }
     } catch (const std::exception& error) {

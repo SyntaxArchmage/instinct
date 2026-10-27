@@ -45,6 +45,40 @@ void check_valid_query() {
     CHECK(!defaults->stream);
 }
 
+void check_penalty_query() {
+    std::string error;
+    const auto query = parse_generate_query(
+        "tokens=1&penalty_last_n=64&penalty_repeat=1.2&penalty_freq=0.5"
+        "&penalty_present=-0.25",
+        7, &error);
+    CHECK(query.has_value());
+    CHECK(query->sampling.penalty_last_n == 64);
+    CHECK(query->sampling.penalty_repeat == 1.2f);
+    CHECK(query->sampling.penalty_freq == 0.5f);
+    CHECK(query->sampling.penalty_present == -0.25f);
+
+    // Defaults keep every penalty disabled.
+    const auto defaults = parse_generate_query("tokens=1", 7, &error);
+    CHECK(defaults.has_value());
+    CHECK(defaults->sampling.penalty_last_n == 0);
+    CHECK(defaults->sampling.penalty_repeat == 1.0f);
+    CHECK(defaults->sampling.penalty_freq == 0.0f);
+    CHECK(defaults->sampling.penalty_present == 0.0f);
+
+    const char* invalid[] = {
+        "tokens=1&penalty_last_n=-1",
+        "tokens=1&penalty_repeat=0",
+        "tokens=1&penalty_repeat=-1",
+        "tokens=1&penalty_freq=nan",
+        "tokens=1&penalty_present=inf",
+        "tokens=1&penalty_last_n=1&penalty_last_n=2",
+    };
+    for (const char* text : invalid) {
+        CHECK(!parse_generate_query(text, 7, &error).has_value());
+        CHECK(!error.empty());
+    }
+}
+
 void check_invalid_queries() {
     const char* invalid[] = {
         "",
@@ -104,6 +138,7 @@ void check_output_format() {
 int main() {
     try {
         check_valid_query();
+        check_penalty_query();
         check_invalid_queries();
         check_output_format();
     } catch (const std::exception& error) {

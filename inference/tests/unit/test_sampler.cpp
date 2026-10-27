@@ -147,6 +147,86 @@ void test_temperature_and_seed() {
     CHECK(differs);
 }
 
+void test_penalties() {
+    // Repetition over a 2-token window: after accepting token 1 twice, its
+    // positive logit is divided by penalty_repeat and lowered by the frequency
+    // term, which flips the argmax to token 0.
+    const float logits[] = {1.0f, 2.0f};
+    SamplerConfig config{0.0f, 0, 1.0f, 0};
+    config.penalty_last_n = 2;
+    config.penalty_repeat = 3.0f;
+    config.penalty_freq = 0.5f;
+
+    Sampler plain({0.0f, 0, 1.0f, 0});
+    CHECK(plain.sample(logits, 2).token == 1);
+
+    Sampler penalized(config);
+    penalized.accept(1);
+    penalized.accept(1);
+    CHECK(penalized.sample(logits, 2).token == 0);
+
+    // Non-positive logits are multiplied instead of divided (llama.cpp's rule),
+    // so a penalty never makes a negative token more likely.
+    const float negative[] = {-2.0f, -1.0f};
+    SamplerConfig scaled{0.0f, 0, 1.0f, 0};
+    scaled.penalty_last_n = 1;
+    scaled.penalty_repeat = 2.0f;
+    Sampler scaled_sampler(scaled);
+    scaled_sampler.accept(0);
+    // Multiply -> -4 (token 1 wins). Dividing would give -1, tying with token 1
+    // and letting the lower index win, so this distinguishes the two rules.
+    CHECK(scaled_sampler.sample(negative, 2).token == 1);
+
+    // Tokens outside the window are not penalized: the ring drops the oldest.
+    SamplerConfig ring{0.0f, 0, 1.0f, 0};
+    ring.penalty_last_n = 1;
+    ring.penalty_repeat = 10.0f;
+    Sampler ring_sampler(ring);
+    ring_sampler.accept(1);
+    ring_sampler.accept(0);
+    CHECK(ring_sampler.sample(logits, 2).token == 1);
+
+    // Presence is a one-off penalty regardless of how often the token repeats.
+    SamplerConfig presence{0.0f, 0, 1.0f, 0};
+    presence.penalty_last_n = 4;
+    presence.penalty_present = 2.0f;
+    Sampler presence_sampler(presence);
+    presence_sampler.accept(1);
+    presence_sampler.accept(1);
+    const float near[] = {0.5f, 1.0f};  // 1.0 - 2.0 < 0.5
+    CHECK(presence_sampler.sample(near, 2).token == 0);
+
+    // sample() records its own pick, so a greedy loop stops repeating itself
+    // when the penalty outweighs the logit gap.
+    SamplerConfig loop{0.0f, 0, 1.0f, 0};
+    loop.penalty_last_n = 1;
+    loop.penalty_repeat = 4.0f;
+    Sampler looping(loop);
+    const float a[] = {3.0f, 1.0f};
+    CHECK(looping.sample(a, 2).token == 0);
+    CHECK(looping.sample(a, 2).token == 1);  // 3/4 < 1
+    CHECK(looping.sample(a, 2).token == 0);  // 1/4 after token 1 is penalized
+
+    // The caller's buffer is never modified.
+    float copy[] = {1.0f, 2.0f};
+    SamplerConfig mutate{0.0f, 0, 1.0f, 0};
+    mutate.penalty_last_n = 2;
+    mutate.penalty_repeat = 2.0f;
+    Sampler mutating(mutate);
+    mutating.accept(1);
+    (void)mutating.sample(copy, 2);
+    CHECK(copy[0] == 1.0f && copy[1] == 2.0f);
+
+    // A penalty_last_n larger than the number of accepted tokens is fine.
+    SamplerConfig wide{0.0f, 0, 1.0f, 0};
+    wide.penalty_last_n = 64;
+    wide.penalty_repeat = 2.0f;
+    Sampler wide_sampler(wide);
+    wide_sampler.accept(1);
+    // 2/2 ties with 1.0; ties go to the lower index.
+    CHECK(wide_sampler.sample(logits, 2).token == 0);
+}
+
 void test_invalid() {
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float inf = std::numeric_limits<float>::infinity();
@@ -157,6 +237,15 @@ void test_invalid() {
     CHECK(invalid_config({1.0f, 0, 0.0f, 0}));
     CHECK(invalid_config({1.0f, 0, nan, 0}));
     CHECK(invalid_config({1.0f, 0, 1.1f, 0}));
+    SamplerConfig bad_penalty{1.0f, 0, 1.0f, 0};
+    bad_penalty.penalty_last_n = -1;
+    CHECK(invalid_config(bad_penalty));
+    bad_penalty.penalty_last_n = 0;
+    bad_penalty.penalty_repeat = 0.0f;
+    CHECK(invalid_config(bad_penalty));
+    bad_penalty.penalty_repeat = 1.0f;
+    bad_penalty.penalty_freq = nan;
+    CHECK(invalid_config(bad_penalty));
 
     Sampler sampler({1.0f, 0, 1.0f, 0});
     const float logits[] = {0.0f, 1.0f};
@@ -184,6 +273,7 @@ int main() {
         test_top_p();
         test_logprob();
         test_temperature_and_seed();
+        test_penalties();
         test_invalid();
         test_large_vocab();
     } catch (const std::exception& error) {

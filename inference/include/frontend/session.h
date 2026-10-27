@@ -11,6 +11,14 @@
 #include <vector>
 
 namespace instinct::frontend {
+// The single place that maps request-level sampling parameters onto the
+// runtime sampler, so adding a knob does not touch four positional lists.
+inline runtime::SamplerConfig sampler_config(const SamplingParams& sampling) {
+    return {sampling.temperature, sampling.top_k, sampling.top_p, sampling.seed,
+            sampling.penalty_last_n, sampling.penalty_repeat,
+            sampling.penalty_freq, sampling.penalty_present};
+}
+
 // One token-ID generation sequence. Prompt chunks are appended with prefill(),
 // then each step() samples one token and advances the model until EOS or
 // max_new_tokens. The model must outlive the Session. The session is not
@@ -34,7 +42,7 @@ public:
     Session(const ModelT& model, int max_new_tokens, std::int32_t eos_token,
             const SamplingParams& sampling)
         : model_(model),
-          sampler_({sampling.temperature, sampling.top_k, sampling.top_p, sampling.seed}),
+          sampler_(sampler_config(sampling)),
           max_new_tokens_(max_new_tokens),
           eos_token_(eos_token),
           vocab_(static_cast<int>(model.config().vocab_size)),
@@ -65,6 +73,9 @@ public:
                 return fail(error, error != nullptr && !error->empty() ? *error
                                                                        : "prefill failed");
             }
+            // Prompt tokens occupy the repetition-penalty window just like
+            // generated ones; llama.cpp's server does the same.
+            for (int i = 0; i < seq; ++i) sampler_.accept(tokens[i]);
         } catch (const std::exception& exception) {
             return fail(error, exception.what());
         }

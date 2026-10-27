@@ -77,7 +77,9 @@ schema：
 ```text
 GET  /health
 GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
-                  [&top_p=1][&seed=0][&eos=<GGUF EOS>][&stream=0]
+                  [&top_p=1][&seed=0][&penalty_last_n=0][&penalty_repeat=1]
+                  [&penalty_freq=0][&penalty_present=0]
+                  [&eos=<GGUF EOS>][&stream=0]
 ```
 
 - query 值是明文数字/逗号列表，不做 percent-decoding；POST body 被忽略，参数必须在
@@ -92,6 +94,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - `generate`/`generate_stream` 按 `GenerateRequest::prefill_chunk` 分块 prefill（server
   的 `--prefill-chunk`，默认 64）；单个 accept loop，一个 request 一个 Session；默认只
   监听 localhost，无 auth/TLS。
+- penalties 的语义与默认值见 [12](12-sampler.md)；server 只做参数透传，`penalty_last_n=0`
+  时整条路径 disabled。
 - `--backend cpu|cuda`（默认 cpu）显式选择 `qwen38::Model` 或
   `qwen38::cuda::DeviceModel`，不做 fallback；两者都满足 `Session` 的 ModelT 接口
   （host tokens/logits）。CUDA build 下 CLI/server 链接 `instinct_models_cuda`；
