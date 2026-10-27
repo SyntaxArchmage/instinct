@@ -56,6 +56,8 @@ void check_case(int rows, int size, int in_stride, const char* name) {
 void check_rms_norm() {
     check_case(7, 1000, 1000, "cuda rms_norm");
     check_case(3, 8, 16, "cuda rms_norm strided");
+    check_case(3, 2048, 2048, "cuda rms_norm 2048");
+    check_case(2, 5120, 5200, "cuda rms_norm 5120 strided");
 
     instinct::test::DeviceBuffer device;
     CHECK(device.allocate(64 * sizeof(float)));

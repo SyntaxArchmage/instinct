@@ -9,6 +9,10 @@
 
 namespace instinct::kernel::cuda {
 namespace {
+// One block per row; wide rows get a wider block so a single-SM reduction is
+// not latency-bound (hidden 5120 is ~3x faster than the 256-thread cap).
+constexpr int kRmsMaxThreads = 1024;
+
 __global__ void rms_norm_kernel(const float* x, const float* __restrict__ weight,
                                 int size, int in_stride, int out_stride, float eps,
                                 float* out) {
@@ -38,8 +42,8 @@ Status rms_norm_strided(const float* x, const float* weight, int rows, int size,
         in_stride < size || out_stride < size) {
         return Status::Error;
     }
-    rms_norm_kernel<<<rows, warp_threads(size)>>>(x, weight, size, in_stride,
-                                                  out_stride, eps, out);
+    rms_norm_kernel<<<rows, warp_threads<kRmsMaxThreads>(size)>>>(
+        x, weight, size, in_stride, out_stride, eps, out);
     return finish_launch();
 }
 

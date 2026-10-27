@@ -40,21 +40,21 @@ INSTINCT_BUILD_DIR=build-cuda BACKEND=cuda PROMPT=128 DECODE=16 CHUNK=64 REPS=3 
 ```
 
 H800 cold smoke（Qwen3.8-27B Q4_0，engine REPS=3，llama REPS=1；4-token linear
-weight reuse、Q4_0/Q4_1/F32 lane mapping、model-level 单 sync、rope table 缓存、
-`conv1d_silu` / merged Q/K L2 / `silu_mul`）：
+weight reuse、Q4_0/Q4_1/F32 lane mapping、1024-thread rms_norm、GDN column-block
+split、model-level 单 sync、rope table 缓存、`conv1d_silu` / merged Q/K L2 /
+`silu_mul`）：
 - llama.cpp：`llama-bench -ngl 999 -fa on -ctk f16 -ctv f16 -p 128 -n 0 -r 1`
   为 prefill 1924.8 t/s；`-p 0 -n 16 -d 128 -r 1` 为 decode 72.2 t/s（depth 128）。
-- instinct CUDA backend：prefill 106.7 t/s（128/1.199 s，CHUNK=64）、decode 37.3 t/s
+- instinct CUDA backend：prefill 109.7 t/s（128/1.167 s，CHUNK=64）、decode 39.6 t/s
   （该次测量在未提交工作树上，meta 记为 `dirty: true`）。
 
 当前 CUDA 路径仍是 bring-up（无 flash attention、4-token linear weight reuse），
 且 engine 是 cold 进程测量（REPS=3）；prefill 的 engine 是 2 个 64-token forward，
-llama.cpp 是单批 128，decode 两边均为 depth 128。decode 从 24.6 到 37.0 来自上一轮的
-4-unit lane mapping 与 model-level 单 sync；本轮 4→8 unit 主要减少 prefill 的 issue
-数（99.3→106.7 t/s），decode 基本持平（37.0→37.3）。rope table cache 只省掉每个
-chunk 一次的 host 生成与 H2D（decode 每 token `past` 都变，不命中），对 decode 无
-贡献。这组数字用于跟踪优化，不作公平性能
-结论。同 reps/同 context 分档的自动对比仍需 baseline 脚本支持统一的
+llama.cpp 是单批 128，decode 两边均为 depth 128。decode 从 24.6 到 37.0 来自 4-unit
+lane mapping 与 model-level 单 sync，37.2 → 39.6 来自宽 block rms_norm 与 gdn_scan
+的 column/key 切分。rope table cache 只省掉每个 chunk 一次的 host 生成与 H2D
+（decode 每 token `past` 都变，不命中），对 decode 无贡献。这组数字用于跟踪优化，
+不作公平性能结论。同 reps/同 context 分档的自动对比仍需 baseline 脚本支持统一的
 PROMPT/DECODE/DEPTH 协议。
 
 `var/` 是默认 `INSTINCT_HOME`；改到其它磁盘时用 `$INSTINCT_HOME/models/...`。

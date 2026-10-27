@@ -87,6 +87,7 @@ void check_gdn_step() {
     check_case(2, 2, 4, 8, "cuda gdn_step partial block");
     check_case(6, 2, 4, 8, "cuda gdn_step grouped key heads");
     check_case(2, 2, 2, 512, "cuda gdn_step value_dim cap");
+    check_case(2, 2, 8, 100, "cuda gdn_step partial column group");
     check_case(48, 16, 128, 128, "cuda gdn_step 27B shape");
 
     instinct::test::DeviceBuffer device;

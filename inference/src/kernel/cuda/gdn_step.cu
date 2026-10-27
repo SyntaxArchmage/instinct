@@ -9,31 +9,19 @@
 
 namespace instinct::kernel::cuda {
 namespace {
-__device__ __forceinline__ void gdn_step_column(float* head_state,
-                                                const float* q_head,
-                                                const float* k_head,
-                                                const float* v_head, float decay,
-                                                float update, float scale, int key_dim,
-                                                int value_dim, int column,
-                                                float* out_head) {
-    float scratch = 0.0f;
-    for (int i = 0; i < key_dim; ++i) {
-        scratch += head_state[static_cast<std::size_t>(i) * value_dim + column] *
-                   k_head[i];
-    }
-    scratch = (v_head[column] - decay * scratch) * update;
-    float sum = 0.0f;
-    for (int i = 0; i < key_dim; ++i) {
-        const std::size_t index = static_cast<std::size_t>(i) * value_dim + column;
-        const float cell = head_state[index] * decay + k_head[i] * scratch;
-        head_state[index] = cell;
-        sum += cell * q_head[i];
-    }
-    out_head[column] = sum * scale;
-}
+// Columns and key-dim chunks per thread group: a block covers kColumns columns
+// of one head, kChunks lanes per column. Columns are independent, and the two
+// key-dim reductions are kChunks-lane shuffles, so the state update spreads
+// over 4x more threads than one thread per column.
+constexpr int kChunks = 4;
+constexpr int kColumns = 32;
+constexpr int kBlockThreads = kChunks * kColumns;
+static_assert(32 % kChunks == 0, "lane groups must divide a warp");
+static_assert((kChunks & (kChunks - 1)) == 0, "lane groups must be a power of two");
+static_assert(kBlockThreads % 32 == 0, "block must be a whole number of warps");
 
-// One block per value head; each thread owns whole value columns. Tokens are
-// processed in order so the recurrent state advances by one step each.
+// One block per (head, 32-column group); tokens are processed in order so the
+// recurrent state advances by one step each.
 __global__ void gdn_scan_kernel(float* __restrict__ state,
                                 const float* __restrict__ q,
                                 const float* __restrict__ k,
@@ -43,10 +31,18 @@ __global__ void gdn_scan_kernel(float* __restrict__ state,
                                 int heads, int key_heads, int key_dim, int value_dim,
                                 int qk_stride, int v_stride, int out_stride,
                                 float* __restrict__ out) {
-    const int head = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y);
+    const int column_base = static_cast<int>(blockIdx.x) * kColumns;
+    const int column = column_base + static_cast<int>(threadIdx.x) / kChunks;
+    const int chunk = static_cast<int>(threadIdx.x) % kChunks;
+    const bool valid = column < value_dim;
     const int key_head = head % key_heads;
-    float* head_state =
-        state + static_cast<std::size_t>(head) * key_dim * value_dim;
+    float* column_state = state +
+                          static_cast<std::size_t>(head) * key_dim * value_dim +
+                          (valid ? column : 0);
+    const int chunk_size = (key_dim + kChunks - 1) / kChunks;
+    const int begin = chunk * chunk_size;
+    const int end = min(begin + chunk_size, key_dim);
     const float scale = 1.0f / sqrtf(static_cast<float>(key_dim));
     __shared__ float step_decay;
     __shared__ float step_update;
@@ -60,14 +56,37 @@ __global__ void gdn_scan_kernel(float* __restrict__ state,
         const float update = step_update;
         const std::size_t qk_offset =
             static_cast<std::size_t>(t) * qk_stride + key_head * key_dim;
-        const std::size_t v_offset =
-            static_cast<std::size_t>(t) * v_stride + head * value_dim;
-        const std::size_t out_offset =
-            static_cast<std::size_t>(t) * out_stride + head * value_dim;
-        for (int column = threadIdx.x; column < value_dim; column += blockDim.x) {
-            gdn_step_column(head_state, q + qk_offset, k + qk_offset,
-                            v + v_offset, decay, update, scale, key_dim, value_dim,
-                            column, out + out_offset);
+        const float* q_head = q + qk_offset;
+        const float* k_head = k + qk_offset;
+        float partial = 0.0f;
+        if (valid) {
+            for (int i = begin; i < end; ++i) {
+                partial += column_state[static_cast<std::size_t>(i) * value_dim] *
+                           k_head[i];
+            }
+        }
+        // Both reductions run for every lane: the shuffles use the full mask.
+        partial = warp_sum<kChunks>(partial);
+        float scratch = 0.0f;
+        if (valid) {
+            scratch = (v[static_cast<std::size_t>(t) * v_stride +
+                         static_cast<std::size_t>(head) * value_dim + column] -
+                       decay * partial) *
+                      update;
+        }
+        float sum = 0.0f;
+        if (valid) {
+            for (int i = begin; i < end; ++i) {
+                const std::size_t index = static_cast<std::size_t>(i) * value_dim;
+                const float cell = column_state[index] * decay + k_head[i] * scratch;
+                column_state[index] = cell;
+                sum += cell * q_head[i];
+            }
+        }
+        sum = warp_sum<kChunks>(sum);
+        if (chunk == 0 && valid) {
+            out[static_cast<std::size_t>(t) * out_stride +
+                static_cast<std::size_t>(head) * value_dim + column] = sum * scale;
         }
         __syncthreads();
     }
@@ -93,7 +112,10 @@ Status gdn_scan(float* state, const float* q, const float* k, const float* v,
         v_stride < heads * value_dim || out_stride < heads * value_dim) {
         return Status::Error;
     }
-    gdn_scan_kernel<<<heads, warp_threads(value_dim)>>>(
+    const int blocks_per_head = (value_dim + kColumns - 1) / kColumns;
+    const dim3 grid(static_cast<unsigned>(blocks_per_head),
+                    static_cast<unsigned>(heads));
+    gdn_scan_kernel<<<grid, kBlockThreads>>>(
         state, q, k, v, gate, beta, tokens, heads, key_heads, key_dim, value_dim,
         qk_stride, v_stride, out_stride, out);
     return finish_launch();

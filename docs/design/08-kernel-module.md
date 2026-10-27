@@ -161,8 +161,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   等 §2 的 ABI/Backend 落地后改接 `ik_rms_norm`。pointer 都是 device pointer，
   x/out 分别以 in_stride/out_stride 为 row stride；out 可 alias x（要求
   out_stride <= in_stride）；同步返回。
-- `src/kernel/cuda/rms_norm.cu`：一个 block 一行，`warp_threads(size)` threads，
-  warp-level reduction（`reduction.cuh`）；`size <= blockDim` 时元素留在 register。
+- `src/kernel/cuda/rms_norm.cu`：一个 block 一行，线程数按 row size 取 warp 对齐值，
+  最多 1024（宽 row 用 32 warps，避免单 block 只有 256 线程时的延迟瓶颈；H800
+  nsys 一次性 profile，hidden 5120、rows=1 的中位 kernel time 12.9 → 4.7 µs），
+  block reduction 在 `reduction.cuh`；size <= blockDim 时元素留在 register。
   `rms_norm` 是 contiguous wrapper（stride=size）。full-attention 中只有 Q 需要
   strided：`in_stride=2*head_dim`、`out_stride=head_dim`（joint `[q | gate]` 布局）；
   K 在 dense KV cache 上 contiguous，直接用 `rms_norm`。
@@ -206,12 +208,14 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   batched delta-rule step；value head h 使用 key head `h % key_heads`（匹配 CPU GDN 的
   grouped q/k）；state 是 device `[heads, key_dim, value_dim]` 并原地更新，q/k 是
   `[key_heads, key_dim]`，v/out 是 `[heads, value_dim]`，gate/beta 是 `[heads]`。
-  one block per value head，每个 thread 负责整列 value；CPU reference 是 per-head。
+  CPU reference 是 per-head；CUDA 把列切成 32 一组、每列再切 4 段 key_dim。
   `gdn_scan` 用同一 kernel 扫完整 chunk（q/k/v/out 支持 stride），但 prefill 仍是
-  token-serial。bring-up 限制：27B 下 grid 只有 48 个 block、每 block 4 warps，state
-  更新是延迟受限；column tiling/float4 留待后续。`test_cuda_gdn_step` 覆盖 partial
-  block、grouped key heads、value_dim cap 与 27B 形状（48 value / 16 key heads，
-  128×128），同时对比 state 与 out（atol/rtol 1e-5）。
+  token-serial。当前 grid 是 one block per (head, 32-column group)、每列 4 lane 切
+  key_dim，两次归约用 4-lane shuffle；27B 下为 192 blocks × 128 threads（H800 nsys
+  一次性 profile，48 heads、128×128、tokens=1 的中位 21.8 → 12.8 µs）。float4/更宽的
+  key split 收益有限（8-way 实测持平），留到需要时再调。`test_cuda_gdn_step` 覆盖
+  partial block、partial column group、grouped key heads、value_dim cap 与 27B 形状
+  （48 value / 16 key heads，128×128），同时对比 state 与 out（atol/rtol 1e-5）。
 - `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素；
   `out` 可以与任一输入 alias（同 index read-then-write）。`test_cuda_elementwise` 覆盖
   1000 元素（多 block + partial block）、softplus 的 x>20 分支、in-place 与 `out==a` /
@@ -373,9 +377,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   仍 OPEN。
 - CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行（one block per
-  head / channel tile）；48 个 GDN layer 的 prefill 需要 chunked/WY delta rule 或
-  token tiling。`softplus_affine` 是 GDN alpha 的 bring-up fused epilogue，可退回
-  broadcast add + softplus + mul。
+  (head, column group) / channel tile）；48 个 GDN layer 的 prefill 需要 chunked/WY
+  delta rule 或 token tiling。`softplus_affine` 是 GDN alpha 的 bring-up fused
+  epilogue，可退回 broadcast add + softplus + mul。
 - RoPE table 的跨 forward cache/ownership：当前每个 chunk 生成一次 cos/sin，并在
   该 chunk 的 16 个 full-attention layer 间复用，decode 每 token `past` 变化仍会重新
   生成；按 `context_length` 预生成整表 + offset 寻址，以及 table 与 stream/context
