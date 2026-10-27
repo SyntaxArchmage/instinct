@@ -104,6 +104,26 @@ void check_session_failure() {
     CHECK(session.position() == 0);
 }
 
+void check_chunked_prefill(const Model& model, const Config& config) {
+    // prefill_prompt() feeds the prompt in chunks; only the last chunk computes
+    // logits, and the result must equal a single forward.
+    const std::int32_t prompt[5] = {1, 2, 3, 4, 5};
+    std::string error;
+    std::vector<float> expected(config.vocab_size);
+    CHECK(model.forward(prompt, 5, expected.data(), &error));
+
+    // 3 splits 3+2; 5 is the single-batch path.
+    for (const int chunk : {1, 2, 3, 5}) {
+        Session<Model> session(model, 1, -1, instinct::frontend::kGreedySampling);
+        CHECK(instinct::frontend::prefill_prompt(session, prompt, 5, chunk, &error));
+        CHECK(session.logits() == expected);
+        CHECK(session.position() == 5);
+    }
+
+    Session<Model> bad(model, 1, -1, instinct::frontend::kGreedySampling);
+    CHECK(!bad.prefill(nullptr, 1, true, &error));
+}
+
 void check_session(const Model& model) {
     const std::int32_t prompt[2] = {1, 2};
     const SamplingParams sampling{0.0f, 0, 1.0f, 7};
@@ -236,6 +256,7 @@ int main() {
         CHECK(model.has_value());
         check_greedy_decode_oracle(*model, config);
         check_session_failure();
+        check_chunked_prefill(*model, config);
         check_session(*model);
         check_stream(*model);
         check_sampling(*model);

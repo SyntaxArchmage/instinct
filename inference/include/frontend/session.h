@@ -120,6 +120,9 @@ public:
     int position() const { return position_; }
     const std::vector<std::int32_t>& tokens() const { return tokens_; }
     const std::vector<float>& logprobs() const { return logprobs_; }
+    // Logits of the last forward()/decode(): the final prompt chunk's last-token
+    // logits until step() decodes, then the newest token's.
+    const std::vector<float>& logits() const { return logits_; }
 
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;

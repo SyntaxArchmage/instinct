@@ -134,6 +134,7 @@ BACKEND=cuda benchmark/compare_logits.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwe
 （CPU、硬件默认线程数、F32 KV、flash attention 关闭）并行 dump 最后一个 token 的
 logits，然后由 `benchmark-tool compare --top1` 裁决 tolerance 与 argmax。
 `BACKEND=cpu|cuda` 选择 engine model（默认 cpu），reference 始终是 llama.cpp CPU。
-`KEEP=1` 会把 dump 留在 `benchmark/results/logits/`；基线与细节维护在
+`KEEP=1` 会把 dump 留在 `benchmark/results/logits/`；`PREFILL_CHUNK` 控制 engine 的
+分块 prefill。长 prompt 的容差口径与基线见
 [`docs/design/09-benchmark-tool.md`](../docs/design/09-benchmark-tool.md) §6，不在此重复。
 

@@ -52,7 +52,7 @@ void usage() {
         "  --stream             print each generated token as it is sampled\n"
         "  --logits-out FILE    dump last-token logits and exit (parity mode)\n"
         "  --benchmark N        prefill the prompt, then time N decode steps\n"
-        "  --prefill-chunk N    prefill chunk for --benchmark (default 64)\n");
+        "  --prefill-chunk N    chunk for --benchmark/--logits-out (default 64)\n");
 }
 
 bool parse_long(const char* text, long min, long max, long* value) {
@@ -81,7 +81,8 @@ int benchmark_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
     if (decode_steps <= 0 || prefill_chunk <= 0) return 2;
     // max_new_tokens = N + 1 so all N measured steps include a model decode.
     instinct::frontend::Session<ModelT> session(
-        model, static_cast<int>(decode_steps) + 1, -1, {0.0f, 0, 1.0f, 0});
+        model, static_cast<int>(decode_steps) + 1, -1,
+        instinct::frontend::kGreedySampling);
     std::string error;
     const auto prefill_start = Clock::now();
     if (!instinct::frontend::prefill_prompt(
@@ -120,13 +121,17 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
     }
     std::string error;
     if (options.logits_out != nullptr) {
-        std::vector<float> logits(model.config().vocab_size);
-        auto state = model.new_state();
-        if (!model.forward(tokens.data(), static_cast<int>(tokens.size()), &state,
-                           logits.data(), &error)) {
+        // Same chunked-prefill path as generation, so parity runs cover the
+        // KV/GDN state continuation. Only the final chunk computes logits.
+        instinct::frontend::Session<ModelT> session(model, 1, -1,
+                                                    instinct::frontend::kGreedySampling);
+        if (!instinct::frontend::prefill_prompt(
+                session, tokens.data(), static_cast<int>(tokens.size()),
+                static_cast<int>(options.prefill_chunk), &error)) {
             std::fprintf(stderr, "forward: %s\n", error.c_str());
             return 1;
         }
+        const std::vector<float>& logits = session.logits();
         std::ofstream output(options.logits_out, std::ios::binary | std::ios::trunc);
         output.write(reinterpret_cast<const char*>(logits.data()),
                      static_cast<std::streamsize>(logits.size()) * sizeof(float));

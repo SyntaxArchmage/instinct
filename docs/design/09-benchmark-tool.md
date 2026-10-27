@@ -176,37 +176,97 @@ BACKEND=cuda benchmark/compare_logits.sh <model.gguf> <token,ids> [atol] [rtol]
 `BACKEND=cpu|cuda` 选择 engine model（默认 cpu），reference 始终是 llama.cpp CPU。
 流程：
 
-1. engine：`instinct-cli --backend <cpu|cuda> --model ... --tokens ... --logits-out
-   ours.f32`。
+1. engine：`instinct-cli --backend <cpu|cuda> --model ... --tokens ... --prefill-chunk 64
+   --logits-out ours.<backend>.f32`。`--logits-out` 走与 generation 相同的 Session 分块
+   prefill（`PREFILL_CHUNK`，默认 64），只有最后一个 chunk 计算 logits，因此 parity
+   覆盖 KV/GDN state 的延续。
 2. reference：`llama-logits --model ... --tokens ... --out llama.f32`。
    llama.cpp 用 CPU（`n_gpu_layers=0`）、硬件默认线程数（row-split，线程数不改变
    logits）、F32 KV、flash attention 关闭，与 CPU f32 reference 的语义对齐。
 3. engine 与 llama 两条 leg 并行；`benchmark-tool compare ... --top1` 打印 top-1
    （含 margin）并裁决：tolerance 超限或 `--top1` 下 argmax 不一致都返回非零。
    脚本输出 model/tokens/backend/llama commit/容差；`KEEP=1` 把两份 dump 留在
-   `benchmark/results/logits/<model>_<backend>_<tokens>/`，便于调容差时只重跑 compare。
+   `benchmark/results/logits/<model>_<token-count>_<hash>/`，内含与 backend 无关的
+   `llama.f32` 和 `ours.<backend>.f32`；长 token list 不会超过文件名长度限制。换
+   backend 或调容差时直接对 kept files 重跑 compare（脚本不隐式复用 dump，避免把旧
+   reference 与新的 model/commit/chunk 静默配对）：
+
+```bash
+build-bench/benchmark/benchmark-tool compare \
+  benchmark/results/logits/<dir>/ours.cuda.f32 \
+  benchmark/results/logits/<dir>/llama.f32 --atol 0.3 --rtol 1e-3 --top1
+```
 
 基线（smoke-level：单 prompt、单 quant、单次测量；Qwen3.8-27B Q4_0，tokens `1,2,3,4`）：
+max_rel=740.96（接近 0 的 expected，用 atol 兜底），默认 atol=0.25 / rtol=1e-3 下
+0 mismatches；CPU 与 CUDA 的完整读数见下表 1..4 行。
 
-```text
-top1: actual=5 (margin ...) expected=5 (margin ...) match
-max_abs=0.226829  max_rel=740.96（接近 0 的 expected，用 atol 兜底）
-默认 atol=0.25 / rtol=1e-3：0 mismatches
+长 prompt 覆盖（chunked prefill、KV/GDN state 与长位置 RoPE；同 quant、同 reference）：
+
+| tokens | top1 (engine / llama cpu / llama gpu) | max_abs engine cpu↔cuda | max_abs llama cpu↔gpu | max_abs engine↔llama cpu | max_abs engine↔llama gpu |
+|---|---|---|---|---|---|
+| 1..4 | 5 (1.118) / 5 (1.104) / 5 (1.027) | 0.00002 | 0.430 | 0.227 | 0.308 |
+| 1..64 | 1 (3.286) / 1 (3.138) / 1 (3.216) | 0.00003 | 0.421 | 0.264 | 0.347 |
+| 1..79 | 59656 (0.221) / **62290 (0.007)** / 59656 (0.427) | 0.00005 | 0.910 | 0.521 | 0.832 |
+| 1..80 | 5259 (0.328) / 5259 (1.433) / **56077 (0.233)** | 0.00008 | 1.670 | 2.515 | 1.540 |
+| 1..100 | 158752 (0.722) / 158752 (0.733) / 158752 (0.101) | 0.00003 | 1.264 | 0.835 | 1.514 |
+| 1..128 | 222 (4.762) / 222 (4.587) / 222 (5.120) | 0.00002 | 0.604 | 0.255 | 0.518 |
+
+括号内是 top-1 margin。`llama gpu` 来自同一个 pinned commit 的 CUDA 构建（temporary
+`n_gpu_layers=99` 的 dump，未进 repo），只用于界定 reference 自身的 backend spread。
+
+同一批 dump 的分布级指标（top-1 之外的判别力）：
+
+| tokens | KL engine↔llama cpu | KL engine↔llama gpu | KL llama gpu↔cpu | KL engine cpu↔cuda |
+|---|---|---|---|---|
+| 1..4 | 5.4e-04 | 1.5e-03 | 2.1e-03 | 8.2e-12 |
+| 1..64 | 7.1e-04 | 6.2e-04 | 7.1e-04 | 6.7e-12 |
+| 1..79 | 6.4e-03 | 9.4e-03 | 2.5e-02 | 6.6e-13 |
+| 1..80 | 2.4e-01 | 4.6e-02 | 3.0e-01 | 4.4e-10 |
+| 1..100 | 2.1e-02 | 1.0e-01 | 6.1e-02 | 1.8e-11 |
+| 1..128 | 5.4e-04 | 1.7e-03 | 3.5e-03 | 2.5e-12 |
+
+跨实现 KL 与 llama.cpp 自身 backend 间的 KL 同量级（80 token 时 reference 内部
+3.0e-01 甚至更大）；engine 自身 cpu↔cuda 的 KL 在 1e-12..1e-10。
+
+```bash
+BACKEND=cuda INFERENCE_BUILD_DIR=build-cuda \
+  benchmark/compare_logits.sh <model.gguf> "$(seq -s, 1 128)" 0.3 1e-3
 ```
 
-CUDA backend（`BACKEND=cuda`，同 prompt）：
+读数（engine 内部一致、reference 内部不一致）：
 
-```text
-top1: actual=5 (11.2912798, margin 1.11787319)
-      expected=5 (11.2921333, margin 1.1037426) match
-max_abs=0.226833  max_rel=740.91
-默认 atol=0.25 / rtol=1e-3：0 mismatches
-```
+- engine 自己的 CPU 与 CUDA 在所有长度上都在上表第一列的量级（差异比任何跨实现差异
+  小 3–4 个数量级）；chunked prefill 与单批 forward 在 CPU 上 byte-identical，在
+  CUDA 上只在 chunk=1 时差 4.8e-6（单 token tile 的 reduction 顺序）。所以长 prompt
+  的差异不是 engine 的 KV/GDN state 延续或分块逻辑。
+- **llama.cpp 自己的 CPU 与 CUDA 实现之间就相差 0.42–1.67**，且比 engine↔llama 的差
+  还大或在同一量级。`max_abs` 因此是 LLM 采样路径的 prompt-dependent 量，不是某个
+  tolerance 可以参考的稳定上界。
+- 4..128 中 top-1 只有两处不一致（79/80 token），两次都是 margin 很小的那一方在
+  reference 的两个 backend 之间自己翻转。
 
-这组数字只说明该 prompt 上的 parity smoke 通过；prompt 长度、多 quant、top-1 margin
-分布与容差收紧见 OPEN。差异来自 llama.cpp 的 quantized activation path 与 Q4_0 vec_dot；
-CPU engine 是 dequantized f32 + 朴素 dot，CUDA engine 是 fused quant dot + warp
-reduction；两者 summation order/FMA 均不同，不承诺 bitwise。
+因此验收口径按层次写：
+
+1. engine 内部（cpu vs cuda）：`max_abs ≤ 1e-4`，超限即视为 bug。当前没有自动检查，
+   靠对同一 prompt 跑两个 backend 后比 dump。
+2. engine↔llama：`benchmark-tool` 目前只有 `--top1`（argmax + margin）与 atol，没有
+   KL / top-10 模式，脚本的 exit code 仍是「任一 element 超 atol 或 argmax 不同即
+   失败」的机械判据。判读规则是人的读数口径：**只有 expected margin 明显大于上表的
+   backend spread 时**，top-1 一致才有判别力；margin 小于 spread 的 prompt 只记录
+   margin，MISMATCH 不视为回归。把这条规则变成 tool 的 flag 见 OPEN。
+3. atol 只用于固定 prompt 的回归——每个 prompt 用自己的表内基线；**没有全局 atol
+   适用于任意 prompt**，默认 0.25 只对应 4-token baseline。
+
+上表的 llama gpu spread 是临时 binary 得到的，pinned commit 或 GPU 变化后需要重测；
+把 `llama-logits --gpu-layers` 做成一等选项（E2E build 目前强制 `GGML_CUDA=OFF`）、
+把 KL / top-10 指标加进 `benchmark-tool`、以及把第 2 层的 margin 规则做成 tool flag，
+都留在 OPEN。
+
+差异来源：llama.cpp 用自己的量化 activation path（Q4_0 vec_dot，activation 也被量化）
+与它自己的 GDN/attention 实现；CPU engine 是 dequantized f32 + 朴素 dot，CUDA engine
+是 fused quant dot + warp reduction；llama.cpp 的 CPU 与 CUDA backend 又是两套实现。
+summation order/FMA/activation 精度都不同，因此不承诺单一容差（bitwise 的边界见 §7）。
 
 `benchmark-tool` 是 public tool；`llama-logits` 是 opt-in 内部 backend。
 `compare_logits.sh` 只以 external process 调用 engine binary，不 link/include `inference/`。
@@ -217,7 +277,7 @@ reduction；两者 summation order/FMA 均不同，不承诺 bitwise。
 |---|---|
 | dequant | bitwise |
 | 单算子 | `compare_floats`，容差写在测试里 |
-| 整模型 logits | `compare_logits.sh`：atol/rtol + top-1 一致；基线见 §6 |
+| 整模型 logits | `compare_logits.sh`：atol/rtol + top-1；分层验收与基线见 §6 |
 
 **不承诺跨实现 bitwise**：summation order、FMA、SIMD、exp/cos 都不同；bitwise 只在共享同一份
 kernel 代码时成立。
@@ -252,4 +312,6 @@ kernel 代码时成立。
 
 ## OPEN
 
-- logits parity 的 prompt 长度 / 多 quant 覆盖与容差收紧。
+- logits parity 的多 quant 覆盖；按 prompt 的容差表；把 `llama-logits --gpu-layers`
+  做成一等选项，并在 `benchmark-tool` 加 KL / top-10 指标与 margin-gated top-1
+  （见 §6）。
