@@ -54,6 +54,11 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
 4. `top_k`：对候选做 `partial_sort`，保留前 k；logit 相等时 index 小的优先。
 5. `top_p`：按概率降序（有 top-k 时只在 top-k 内）累加，保留最小前缀使累计 >= p；
    至少保留一个 token。
+   排序量是自适应的：先 `partial_sort` 前 256 个候选，累计质量不够就翻倍重排
+   （256 → 512 → … → vocab）。nucleus 通常是几十到几千个 token，而全量排序 248k
+   候选约 21 ms，自适应路径在真实 27B logits 上实测 1.2–5.0 ms（取决于分布熵）。
+   `partial_sort` 的前 k 个元素在 k 变大时不变，所以翻倍不会重算已走完的前缀。
+   `top_p=1` 触不到这条路径；有 `top_k` 时只在前 k 内工作。
 6. 用 inverse CDF 从保留集合采样：`uniform(0,1) * total`，落在哪个累计区间就取哪个 token。
 7. 返回 `{token, logprob}`；`logprob = log(weight / total)`，其中 `total` 是截断并
    renormalize 后的保留集合质量和。greedy 的 `logprob = 0`（确定性策略）。
@@ -94,6 +99,9 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
 - temperature 对分布的影响（1.0 vs 0.5，固定 seed 的采样频率）。
 - logprob：均匀分布、2-token 分布、top-p renormalize 后的取值；greedy 为 0。
 - 相同 seed 可复现，不同 seed 不同。
+- adaptive nucleus：flat 分布需要超过 256 的 nucleus（走翻倍路径）、nucleus 外的 token
+  永不出现、nucleus 内每个 token 都可能出现、logprob 按 nucleus 而非全 vocab
+  renormalize、`top_k` 先于 `top_p` 收紧。
 - 非法 config、空 logits、非有限 logits。
 - penalties：repeat 的正/负 logit 规则、环形窗口淘汰、presence 只计一次、`sample()`
   自记录导致的 greedy 抑制、调用方 buffer 不被修改、config 校验。
@@ -101,9 +109,11 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
 
 ## Tradeoffs
 
-- `top_p` 且没有 `top_k` 时需要对全部候选排序；248k vocab 实测约 20 ms/token。
-  当前 reference path 不是瓶颈，但这是 sampler 的主要性能债。
-- 没有 top-k / top-p 时仍会复制候选（约 0.09 ms/token）；可后续改为直接按 logits 采样。
+- adaptive nucleus 每翻倍一次都要重排新增的候选（每次 `partial_sort` 为 O(vocab)），
+  且每次访问都重算 `exp`；低熵分布（nucleus 上千）实测 ~5 ms/token。相对模型 forward
+  仍可忽略。
+- 没有 top-k / top-p 时仍会复制候选（约 1.2 ms/token @248k）；可后续改为直接按 logits
+  采样。greedy 不走候选路径（0.17 ms/token）。
 - 没有 min-p、logit bias、beam search；MVP 只做单序列采样。
 - penalties 的窗口是 token 计数，不是 text 边界；chat template 落地后可能需要按
   消息重置。
@@ -127,6 +137,5 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
 ## OPEN
 
 - min-p、logit bias、typical sampling 是否加入。
-- top-p-only 的 full sort 优化（prefix doubling / heap / packed key）。
 - batching / preemption 时 RNG state 如何随 sequence 保存与恢复；跨平台 determinism。
 - 多序列 batched sampling 与 KV cache 的接口。

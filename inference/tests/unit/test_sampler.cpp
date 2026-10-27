@@ -147,6 +147,46 @@ void test_temperature_and_seed() {
     CHECK(differs);
 }
 
+void test_adaptive_nucleus() {
+    // A flat distribution needs a nucleus far larger than the eagerly sorted
+    // prefix, so the doubling path must produce the same set as a full sort.
+    constexpr int kVvocab = 5000;
+    std::vector<float> flat(kVvocab, 0.0f);
+    Sampler sampler({1.0f, 0, 0.9f, 21});
+    std::vector<int> counts(kVvocab, 0);
+    constexpr int kDraws = 200000;
+    for (int i = 0; i < kDraws; ++i) ++counts[sampler.sample(flat.data(), kVvocab).token];
+    // Equal weights with top_p=0.9 keep the first 4500 (cumulative reaches the
+    // threshold there). Tokens past the nucleus must never be drawn; tokens
+    // inside it must all be reachable.
+    for (int i = 4500; i < kVvocab; ++i) CHECK(counts[static_cast<std::size_t>(i)] == 0);
+    for (int i = 0; i < 4500; ++i) CHECK(counts[static_cast<std::size_t>(i)] > 0);
+
+    // logprob must be renormalized over the nucleus, not the full vocab.
+    Sampler single({1.0f, 0, 0.9f, 5});
+    const auto result = single.sample(flat.data(), kVvocab);
+    CHECK(std::fabs(result.logprob + std::log(4500.0f)) < 1e-4f);
+
+    // A gently descending distribution with top_p close to 1 needs most of the
+    // vocab (the reference nucleus here is 4863 of 5000), so the doubling must
+    // reach deep into the candidate list and still terminate. The tail beyond
+    // the eager 256 is reachable, which a non-adaptive prefix sort would break.
+    std::vector<float> descending(kVvocab);
+    for (int i = 0; i < kVvocab; ++i) descending[static_cast<std::size_t>(i)] = -0.001f * i;
+    Sampler nearly_all({1.0f, 0, 0.999f, 3});
+    std::vector<int> wide_counts(kVvocab, 0);
+    for (int i = 0; i < 20000; ++i) {
+        ++wide_counts[nearly_all.sample(descending.data(), kVvocab).token];
+    }
+    int reachable = 0;
+    for (const int count : wide_counts) reachable += count > 0 ? 1 : 0;
+    CHECK(reachable > 3000);
+
+    // top_k bounds the nucleus before top_p is applied.
+    Sampler bounded({1.0f, 8, 0.9f, 4});
+    for (int i = 0; i < 200; ++i) CHECK(bounded.sample(descending.data(), kVvocab).token < 8);
+}
+
 void test_penalties() {
     // Repetition over a 2-token window: after accepting token 1 twice, its
     // positive logit is divided by penalty_repeat and lowered by the frequency
@@ -273,6 +313,7 @@ int main() {
         test_top_p();
         test_logprob();
         test_temperature_and_seed();
+        test_adaptive_nucleus();
         test_penalties();
         test_invalid();
         test_large_vocab();

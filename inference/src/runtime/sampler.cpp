@@ -17,6 +17,11 @@ SampleResult Sampler::record(SampleResult result) {
     return result;
 }
 
+namespace {
+// Candidates sorted eagerly for top-p; doubled when the nucleus does not fit.
+constexpr int kAdaptiveSort = 256;
+}  // namespace
+
 Sampler::Sampler(SamplerConfig config) : config_(config), rng_(config.seed) {
     require(std::isfinite(config_.temperature) && config_.temperature >= 0.0f,
             "sampler: temperature must be finite and >= 0");
@@ -80,54 +85,69 @@ SampleResult Sampler::sample(const float* logits, int vocab) {
         candidates[i] = {logits[i], i};
     }
 
-    int keep = vocab;
     const bool truncate_k = config_.top_k > 0 && config_.top_k < vocab;
     const bool truncate_p = config_.top_p < 1.0f;
     const auto better = [](const Candidate& a, const Candidate& b) {
         if (a.logit != b.logit) return a.logit > b.logit;
         return a.index < b.index;
     };
+    const float inv_temperature = 1.0f / config_.temperature;
+    const auto weight = [&](const Candidate& candidate) {
+        return std::exp((candidate.logit - max_logit) * inv_temperature);
+    };
+
+    int keep = vocab;
     if (truncate_k) {
         keep = config_.top_k;
         std::partial_sort(candidates, candidates + keep, candidates + vocab, better);
-    } else if (truncate_p) {
-        std::sort(candidates, candidates + vocab, better);
     }
 
-    const float inv_temperature = 1.0f / config_.temperature;
-    float total = 0.0f;
-    for (int i = 0; i < keep; ++i) {
-        const float weight =
-            std::exp((candidates[i].logit - max_logit) * inv_temperature);
-        candidates[i].logit = weight;
-        total += weight;
-    }
-
+    // The nucleus is a prefix of the sorted candidates, so its threshold is p
+    // times the mass of the whole retained range. That mass needs one pass over
+    // the candidates; sorting is the expensive part, not this.
+    float threshold = 0.0f;
     if (truncate_p) {
-        const float threshold = config_.top_p * total;
-        float cumulative = 0.0f;
-        int nucleus = 0;
-        while (nucleus < keep) {
-            cumulative += candidates[nucleus].logit;
-            ++nucleus;
-            if (cumulative >= threshold) break;
+        float mass = 0.0f;
+        for (int i = 0; i < keep; ++i) mass += weight(candidates[i]);
+        threshold = config_.top_p * mass;
+    }
+
+    // Walk the sorted prefix until the nucleus ends. With top_p disabled the
+    // whole range is retained. top_p over the whole vocab only sorts ahead as
+    // far as needed: partial_sort's first k elements do not change when k grows,
+    // so the walk can continue across doublings without recomputing anything.
+    int sorted = keep;
+    float total = 0.0f;
+    int retained = 0;
+    if (truncate_p && !truncate_k) {
+        sorted = std::min(kAdaptiveSort, vocab);
+        std::partial_sort(candidates, candidates + sorted, candidates + vocab, better);
+    }
+    while (true) {
+        while (retained < sorted) {
+            total += weight(candidates[retained]);
+            ++retained;
+            if (truncate_p && total >= threshold) break;
         }
-        keep = nucleus;
-        total = cumulative;
+        if (!truncate_p || total >= threshold || sorted == vocab) break;
+        sorted = std::min(sorted * 2, vocab);
+        std::partial_sort(candidates, candidates + sorted, candidates + vocab, better);
     }
 
     std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
     const float target = uniform(rng_) * total;
     float cumulative = 0.0f;
-    for (int i = 0; i < keep; ++i) {
-        cumulative += candidates[i].logit;
+    for (int i = 0; i < retained; ++i) {
+        const float value = weight(candidates[i]);
+        cumulative += value;
         if (target < cumulative) {
-            return record({candidates[i].index, std::log(candidates[i].logit / total)});
+            return record({candidates[i].index, std::log(value / total)});
         }
     }
-    for (int i = keep - 1; i >= 0; --i) {
-        if (candidates[i].logit > 0.0f) {
-            return record({candidates[i].index, std::log(candidates[i].logit / total)});
+    for (int i = retained - 1; i >= 0; --i) {
+        const float value = weight(candidates[i]);
+        if (value > 0.0f) {
+            return record({candidates[i].index, std::log(value / total)});
         }
     }
     throw std::logic_error("sampler: empty distribution");
