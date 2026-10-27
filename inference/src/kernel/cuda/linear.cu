@@ -15,36 +15,40 @@ namespace instinct::kernel::cuda {
 namespace {
 constexpr int kMaxGridY = 65535;
 constexpr int kWarpRowsPerBlock = 8;
-constexpr int kLanesPerUnit = 8;
-// Smoke-tuned on H800: 8 tokens is slower than 4 on the quad path too, so keep
-// 4 and run tails as Tokens=1.
+constexpr int kUnitsPerWarp = 32 / kLinearLanesPerUnit;
+// Smoke-tuned on H800: 8 tokens is slower than 4 on the lane mapping too, so
+// keep 4 and run tails as Tokens=1.
 constexpr int kTokensPerWarp = 4;
 constexpr int kMaxSeqChunk = kMaxGridY * kTokensPerWarp;
 
-// Accumulates one 32-element unit for a lane of the quad mapping: four units
-// per warp, kLanesPerUnit lanes per unit. `source` is the lane's first
+// Accumulates one 32-element unit for a lane of the linear mapping: eight units
+// per warp, kLinearLanesPerUnit lanes per unit. `source` is the lane's first
 // activation in the first token row.
 template <typename Unit, int Tokens>
-__device__ __forceinline__ void quad_accumulate(const std::uint8_t* unit, int pair,
-                                                const float* source, int in_dim,
-                                                float (&sums)[Tokens]) {
-    const float4 values = Unit::quad_value(unit, pair);
+__device__ __forceinline__ void accumulate_lane(const std::uint8_t* unit,
+                                                int lane_in_unit, const float* source,
+                                                int in_dim, float (&sums)[Tokens]) {
+    float4 low_values;
+    float4 high_values;
+    Unit::lane_values(unit, lane_in_unit, low_values, high_values);
     constexpr int kHalf = Unit::kSize / 2;
 #pragma unroll
     for (int t = 0; t < Tokens; ++t) {
         const float* row = source + static_cast<std::size_t>(t) * in_dim;
-        const float2 low = *reinterpret_cast<const float2*>(row);
-        const float2 high = *reinterpret_cast<const float2*>(row + kHalf);
-        sums[t] += values.x * low.x + values.y * low.y +
-                   values.z * high.x + values.w * high.y;
+        const float4 low = *reinterpret_cast<const float4*>(row);
+        const float4 high = *reinterpret_cast<const float4*>(row + kHalf);
+        sums[t] += low_values.x * low.x + low_values.y * low.y +
+                   low_values.z * low.z + low_values.w * low.w +
+                   high_values.x * high.x + high_values.y * high.y +
+                   high_values.z * high.z + high_values.w * high.w;
     }
 }
 
 // One warp per output element, tiled over exactly Tokens consecutive tokens so
 // the weight unit is loaded once for the whole tile. Full tiles have no
 // per-token guard; partial tails are launched as Tokens=1 tiles.
-// Five blocks per SM keeps the Tokens=4 instances at 48 registers; uncapped the
-// quad path reaches 54 and drops to four blocks, which costs prefill.
+// Five blocks per SM keeps the Tokens=4 instances at 48 registers; uncapped
+// they reach 54 and prefill loses about 2%.
 template <typename Unit, int Tokens>
 __global__ void __launch_bounds__(kWarpRowsPerBlock * 32, 5)
     linear_warp_kernel(const std::uint8_t* __restrict__ weight,
@@ -63,27 +67,19 @@ __global__ void __launch_bounds__(kWarpRowsPerBlock * 32, 5)
 
     float sums[Tokens] = {};
     if constexpr (Unit::kSize == 32) {
-        static_assert(Unit::kBytes % 2 == 0, "quad path needs aligned qs words");
-        const int unit_slot = lane / kLanesPerUnit;
-        const int pair = lane % kLanesPerUnit;
+        static_assert(Unit::kBytes % 2 == 0, "lane path needs aligned qs words");
+        const int lane_in_unit = lane % kLinearLanesPerUnit;
+        const int unit_slot = lane / kLinearLanesPerUnit;
         const float* first_row = x + static_cast<std::size_t>(first) * in_dim;
-        const int full = units & ~3;
-        for (int unit_index = unit_slot; unit_index < full; unit_index += 4) {
+        for (int unit_index = unit_slot; unit_index < units;
+             unit_index += kUnitsPerWarp) {
             const std::uint8_t* unit =
                 row + static_cast<std::size_t>(unit_index) * Unit::kBytes;
             const std::size_t offset =
-                static_cast<std::size_t>(unit_index) * Unit::kSize + 2 * pair;
-            quad_accumulate<Unit, Tokens>(unit, pair, first_row + offset, in_dim,
-                                          sums);
-        }
-        if (full + unit_slot < units) {
-            const int unit_index = full + unit_slot;
-            const std::uint8_t* unit =
-                row + static_cast<std::size_t>(unit_index) * Unit::kBytes;
-            const std::size_t offset =
-                static_cast<std::size_t>(unit_index) * Unit::kSize + 2 * pair;
-            quad_accumulate<Unit, Tokens>(unit, pair, first_row + offset, in_dim,
-                                          sums);
+                static_cast<std::size_t>(unit_index) * Unit::kSize +
+                Unit::kLaneSpan * lane_in_unit;
+            accumulate_lane<Unit, Tokens>(unit, lane_in_unit, first_row + offset,
+                                          in_dim, sums);
         }
     } else {
         for (int b = 0; b < units; ++b) {

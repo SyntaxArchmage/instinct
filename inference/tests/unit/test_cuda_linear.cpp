@@ -65,7 +65,12 @@ void check_linear() {
                  "cuda linear chunked seq");
     check_parity(weight, instinct::test::kQ4_0, out_dim, in_dim, 9,
                  "cuda linear q4_0 seq9");
-    // Units not divisible by the four units a quad warp covers, including the
+    check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(16) * 512),
+                 instinct::test::kQ4_0, 16, 512, 3,
+                 "cuda linear q4_0 two warp passes");
+    check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(16) * 128),
+                 instinct::test::kQ4_0, 16, 128, 3, "cuda linear q4_0 four units");
+    // Units not divisible by the eight units a quad warp covers, including the
     // single-unit case, exercise unit slots that have no unit.
     check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(16) * 288),
                  instinct::test::kQ4_0, 16, 288, 3, "cuda linear q4_0 unit tail");

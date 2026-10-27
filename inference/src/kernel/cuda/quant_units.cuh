@@ -21,61 +21,87 @@ __device__ __forceinline__ int unpack_q4(const std::uint8_t* qs, int lane) {
     return (lane < 16) ? (byte & 0x0F) : (byte >> 4);
 }
 
-// Quad linear mapping for 32-element units: four units per warp, eight lanes
-// per unit. Lane `pair` (0..7) of a unit owns the aligned qs word at 2*pair,
-// i.e. elements {2p, 2p+1, 2p+kSize/2, 2p+kSize/2+1}; quad_value returns them
-// in that order, already scaled. One warp load then covers four units' qs
-// words instead of one.
-__device__ __forceinline__ void unpack_q4_word(const std::uint8_t* qs, int pair,
-                                               int (&q)[4]) {
-    const std::uint16_t bytes =
-        *reinterpret_cast<const std::uint16_t*>(qs + 2 * pair);
-    const auto low = static_cast<std::uint8_t>(bytes);
-    const auto high = static_cast<std::uint8_t>(bytes >> 8);
-    q[0] = low & 0x0F;
-    q[1] = high & 0x0F;
-    q[2] = low >> 4;
-    q[3] = high >> 4;
+// Linear-path mapping for 32-element units: eight units per warp, four lanes
+// per unit. Lane `lane` of a unit owns the per-lane span at kLaneSpan * lane,
+// i.e. elements {4l..4l+3, 4l+kSize/2..4l+kSize/2+3}; lane_values returns
+// those as low/high, already scaled.
+constexpr int kLinearLanesPerUnit = 4;
+
+// Decodes four qs bytes (eight nibbles) as scale * q + bias. Q4_0 passes
+// (d, -8 * d). The aligned form is for units whose qs starts are 4-byte
+// aligned (Q4_1); Q4_0's 18-byte block stride only guarantees 2-byte alignment.
+__device__ __forceinline__ void decode_q4_values(std::uint32_t bytes, float scale,
+                                                 float bias, float4& low,
+                                                 float4& high) {
+    const auto byte0 = static_cast<std::uint8_t>(bytes);
+    const auto byte1 = static_cast<std::uint8_t>(bytes >> 8);
+    const auto byte2 = static_cast<std::uint8_t>(bytes >> 16);
+    const auto byte3 = static_cast<std::uint8_t>(bytes >> 24);
+    low = make_float4(scale * static_cast<float>(byte0 & 0x0F) + bias,
+                      scale * static_cast<float>(byte1 & 0x0F) + bias,
+                      scale * static_cast<float>(byte2 & 0x0F) + bias,
+                      scale * static_cast<float>(byte3 & 0x0F) + bias);
+    high = make_float4(scale * static_cast<float>(byte0 >> 4) + bias,
+                       scale * static_cast<float>(byte1 >> 4) + bias,
+                       scale * static_cast<float>(byte2 >> 4) + bias,
+                       scale * static_cast<float>(byte3 >> 4) + bias);
+}
+
+__device__ __forceinline__ void decode_q4_span(const std::uint8_t* span, float scale,
+                                               float bias, float4& low, float4& high) {
+    const std::uint16_t first = *reinterpret_cast<const std::uint16_t*>(span);
+    const std::uint16_t second = *reinterpret_cast<const std::uint16_t*>(span + 2);
+    decode_q4_values(static_cast<std::uint32_t>(first) |
+                         (static_cast<std::uint32_t>(second) << 16),
+                     scale, bias, low, high);
+}
+
+__device__ __forceinline__ void decode_q4_span_aligned(const std::uint8_t* span,
+                                                       float scale, float bias,
+                                                       float4& low, float4& high) {
+    decode_q4_values(*reinterpret_cast<const std::uint32_t*>(span), scale, bias, low,
+                     high);
 }
 
 struct F32Tile {
     static constexpr int kSize = 32;
     static constexpr int kBytes = kSize * static_cast<int>(sizeof(float));
+    static constexpr int kLaneSpan = kSize / 2 / kLinearLanesPerUnit;
+    static_assert(kLaneSpan == 4, "lane_values assumes four elements per half");
 
-    __device__ static float4 quad_value(const std::uint8_t* tile, int pair) {
+    __device__ static void lane_values(const std::uint8_t* tile, int lane,
+                                       float4& low, float4& high) {
         const float* values = reinterpret_cast<const float*>(tile);
-        const float2 low = *reinterpret_cast<const float2*>(values + 2 * pair);
-        const float2 high =
-            *reinterpret_cast<const float2*>(values + 2 * pair + kSize / 2);
-        return make_float4(low.x, low.y, high.x, high.y);
+        low = *reinterpret_cast<const float4*>(values + kLaneSpan * lane);
+        high = *reinterpret_cast<const float4*>(values + kLaneSpan * lane + kSize / 2);
     }
 };
 
 struct Q4_0Block {
     static constexpr int kSize = static_cast<int>(kQ4_0BlockSize);
     static constexpr int kBytes = static_cast<int>(kQ4_0BlockBytes);
+    static constexpr int kLaneSpan = kSize / 2 / kLinearLanesPerUnit;
     static_assert(kSize == 32, "warp_value assumes one 32-element group");
+    static_assert(kLaneSpan == 4, "lane_values assumes four qs bytes per lane");
 
     __device__ static float warp_value(const std::uint8_t* block, int lane, int) {
         const int q = unpack_q4(block + 2, lane);
         return load_f16(block) * static_cast<float>(q - 8);
     }
 
-    __device__ static float4 quad_value(const std::uint8_t* block, int pair) {
+    __device__ static void lane_values(const std::uint8_t* block, int lane,
+                                       float4& low, float4& high) {
         const float d = load_f16(block);
-        int q[4];
-        unpack_q4_word(block + 2, pair, q);
-        return make_float4(d * static_cast<float>(q[0] - 8),
-                           d * static_cast<float>(q[1] - 8),
-                           d * static_cast<float>(q[2] - 8),
-                           d * static_cast<float>(q[3] - 8));
+        decode_q4_span(block + 2 + kLaneSpan * lane, d, -8.0f * d, low, high);
     }
 };
 
 struct Q4_1Block {
     static constexpr int kSize = static_cast<int>(kQ4_1BlockSize);
     static constexpr int kBytes = static_cast<int>(kQ4_1BlockBytes);
+    static constexpr int kLaneSpan = kSize / 2 / kLinearLanesPerUnit;
     static_assert(kSize == 32, "warp_value assumes one 32-element group");
+    static_assert(kLaneSpan == 4, "lane_values assumes four qs bytes per lane");
 
     __device__ static float warp_value(const std::uint8_t* block, int lane, int) {
         // Block strides are multiples of 4 bytes, so d/m load as one half2.
@@ -84,14 +110,10 @@ struct Q4_1Block {
         return dm.x * static_cast<float>(q) + dm.y;
     }
 
-    __device__ static float4 quad_value(const std::uint8_t* block, int pair) {
+    __device__ static void lane_values(const std::uint8_t* block, int lane,
+                                       float4& low, float4& high) {
         const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(block));
-        int q[4];
-        unpack_q4_word(block + 4, pair, q);
-        return make_float4(dm.x * static_cast<float>(q[0]) + dm.y,
-                           dm.x * static_cast<float>(q[1]) + dm.y,
-                           dm.x * static_cast<float>(q[2]) + dm.y,
-                           dm.x * static_cast<float>(q[3]) + dm.y);
+        decode_q4_span_aligned(block + 4 + kLaneSpan * lane, dm.x, dm.y, low, high);
     }
 };
 
