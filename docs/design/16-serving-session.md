@@ -70,7 +70,7 @@ finish reason。`--backend cpu|cuda` 同样适用于 `--logits-out`。
 ### 4. HTTP/SSE server
 
 `inference/apps/server/` 提供 `instinct-server --model <gguf> [--backend cpu|cuda]
-[--host 127.0.0.1] [--port 8080]`。wire format 在 `frontend/http.h`，socket loop 与
+[--host 127.0.0.1] [--port 8080] [--prefill-chunk 64]`。wire format 在 `frontend/http.h`，socket loop 与
 model binding 在 `apps/server`。这是 **token-ID 内部协议**，不是 OpenAI-compatible
 schema：
 
@@ -89,8 +89,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `data: {"finish_reason":"eos|max_tokens|cancelled"}`。写客户端失败时 callback 返回
   false，generation 记为 `cancelled`；generation 中途错误发
   `data: {"error":"generation failed"}`。
-- `generate`/`generate_stream` 内部按 64 token 分块 prefill；单个 accept loop，一个
-  request 一个 Session；默认只监听 localhost，无 auth/TLS。
+- `generate`/`generate_stream` 按 `GenerateRequest::prefill_chunk` 分块 prefill（server
+  的 `--prefill-chunk`，默认 64）；单个 accept loop，一个 request 一个 Session；默认只
+  监听 localhost，无 auth/TLS。
 - `--backend cpu|cuda`（默认 cpu）显式选择 `qwen38::Model` 或
   `qwen38::cuda::DeviceModel`，不做 fallback；两者都满足 `Session` 的 ModelT 接口
   （host tokens/logits）。CUDA build 下 CLI/server 链接 `instinct_models_cuda`；

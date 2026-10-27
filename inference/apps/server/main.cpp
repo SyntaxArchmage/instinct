@@ -37,6 +37,7 @@ void usage() {
         "  --backend cpu|cuda   default cpu\n"
         "  --host ADDR          default 127.0.0.1\n"
         "  --port PORT          default 8080\n"
+        "  --prefill-chunk N    prompt chunk size (default 64)\n"
         "endpoints:\n"
         "  GET /health\n"
         "  GET|POST /generate?tokens=1,2&max_new_tokens=8[&stream=1]\n");
@@ -150,7 +151,7 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
 
 template <typename ModelT>
 void handle_generate(int fd, const ModelT& model, std::int32_t eos_token,
-                     std::string_view query) {
+                     int prefill_chunk, std::string_view query) {
     using instinct::frontend::FinishReason;
     using instinct::frontend::GenerateRequest;
     using instinct::frontend::StepResult;
@@ -164,7 +165,7 @@ void handle_generate(int fd, const ModelT& model, std::int32_t eos_token,
     const GenerateRequest request{parsed->tokens.data(),
                                   static_cast<int>(parsed->tokens.size()),
                                   parsed->max_new_tokens, parsed->eos_token,
-                                  parsed->sampling};
+                                  parsed->sampling, prefill_chunk};
     if (!validate_request(request, model.config(), &error)) {
         send_error(fd, 400, error);
         return;
@@ -213,7 +214,8 @@ void handle_generate(int fd, const ModelT& model, std::int32_t eos_token,
 }
 
 template <typename ModelT>
-void handle_client(int fd, const ModelT& model, std::int32_t eos_token) {
+void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
+                   int prefill_chunk) {
     timeval timeout{};
     timeout.tv_sec = 10;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
@@ -252,11 +254,12 @@ void handle_client(int fd, const ModelT& model, std::int32_t eos_token) {
         send_error(fd, 405, "use GET or POST");
         return;
     }
-    handle_generate(fd, model, eos_token, query);
+    handle_generate(fd, model, eos_token, prefill_chunk, query);
 }
 
 template <typename ModelT>
-int serve(const ModelT& model, std::int32_t eos_token, const char* host, long port) {
+int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const char* host,
+          long port) {
     in_addr address{};
     if (inet_pton(AF_INET, host, &address) != 1) {
         std::fprintf(stderr, "error: invalid IPv4 host: %s\n", host);
@@ -293,7 +296,7 @@ int serve(const ModelT& model, std::int32_t eos_token, const char* host, long po
             break;
         }
         try {
-            handle_client(client, model, eos_token);
+            handle_client(client, model, eos_token, prefill_chunk);
         } catch (const std::exception& exception) {
             std::fprintf(stderr, "request failed: %s\n", exception.what());
             send_error(client, 500, "internal error");
@@ -310,10 +313,15 @@ int main(int argc, char** argv) {
     const char* backend = "cpu";
     const char* host = "127.0.0.1";
     long port = 8080;
+    long prefill_chunk = instinct::frontend::kDefaultPrefillChunk;
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
         auto value = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
+        auto parse_long_flag = [](const char* text, long min, long max, long* out) {
+            return text != nullptr &&
+                   instinct::frontend::parse_integer(text, min, max, out);
+        };
         if (std::strcmp(option, "--model") == 0) {
             model_path = value();
             if (model_path == nullptr) {
@@ -335,14 +343,15 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (std::strcmp(option, "--port") == 0) {
-            const char* text = value();
-            long parsed = 0;
-            if (text == nullptr ||
-                !instinct::frontend::parse_integer(text, 1, 65535, &parsed)) {
+            if (!parse_long_flag(value(), 1, 65535, &port)) {
                 usage();
                 return 2;
             }
-            port = parsed;
+        } else if (std::strcmp(option, "--prefill-chunk") == 0) {
+            if (!parse_long_flag(value(), 1, 1 << 20, &prefill_chunk)) {
+                usage();
+                return 2;
+            }
         } else if (std::strcmp(option, "--help") == 0 || std::strcmp(option, "-h") == 0) {
             usage();
             return 0;
@@ -376,7 +385,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "model: %s\n", error.c_str());
                 return 1;
             }
-            return serve(*model, eos_token, host, port);
+            return serve(*model, eos_token, static_cast<int>(prefill_chunk), host,
+                         port);
 #else
             std::fprintf(stderr, "error: built without CUDA support\n");
             return 2;
@@ -389,7 +399,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "model: %s\n", error.c_str());
             return 1;
         }
-        return serve(*model, eos_token, host, port);
+        return serve(*model, eos_token, static_cast<int>(prefill_chunk), host, port);
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "error: %s\n", exception.what());
         return 1;
