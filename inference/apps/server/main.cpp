@@ -238,21 +238,18 @@ void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
         send_error(fd, 400, "malformed request line");
         return;
     }
-    if (path == "/health") {
-        if (method != "GET") {
-            send_error(fd, 405, "use GET");
+    switch (instinct::frontend::route_request(path, method)) {
+        case instinct::frontend::Route::Health:
+            (void)send_response(fd, 200, "text/plain", "ok\n");
             return;
-        }
-        (void)send_response(fd, 200, "text/plain", "ok\n");
-        return;
-    }
-    if (path != "/generate") {
-        send_error(fd, 404, "unknown path");
-        return;
-    }
-    if (method != "GET" && method != "POST") {
-        send_error(fd, 405, "use GET or POST");
-        return;
+        case instinct::frontend::Route::NotFound:
+            send_error(fd, 404, "unknown path");
+            return;
+        case instinct::frontend::Route::MethodNotAllowed:
+            send_error(fd, 405, path == "/health" ? "use GET" : "use GET or POST");
+            return;
+        case instinct::frontend::Route::Generate:
+            break;
     }
     handle_generate(fd, model, eos_token, prefill_chunk, query);
 }

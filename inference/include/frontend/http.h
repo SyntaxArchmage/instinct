@@ -12,6 +12,26 @@
 #include <vector>
 
 namespace instinct::frontend {
+// Route decision for the internal HTTP server, kept out of the socket loop so it
+// can be tested without a listener.
+enum class Route {
+    Health,
+    Generate,
+    NotFound,
+    MethodNotAllowed,
+};
+
+inline Route route_request(std::string_view path, std::string_view method) {
+    if (path == "/health") {
+        return method == "GET" ? Route::Health : Route::MethodNotAllowed;
+    }
+    if (path == "/generate") {
+        return (method == "GET" || method == "POST") ? Route::Generate
+                                                     : Route::MethodNotAllowed;
+    }
+    return Route::NotFound;
+}
+
 // Query-driven token-ID protocol for the internal HTTP/SSE server:
 //   /generate?tokens=1,2,3&max_new_tokens=8&stream=1
 // Values are plain (no percent-decoding); this is not the OpenAI schema yet.

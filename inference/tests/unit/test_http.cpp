@@ -45,6 +45,18 @@ void check_valid_query() {
     CHECK(!defaults->stream);
 }
 
+void check_routing() {
+    using instinct::frontend::Route;
+    using instinct::frontend::route_request;
+    CHECK(route_request("/health", "GET") == Route::Health);
+    CHECK(route_request("/health", "POST") == Route::MethodNotAllowed);
+    CHECK(route_request("/generate", "GET") == Route::Generate);
+    CHECK(route_request("/generate", "POST") == Route::Generate);
+    CHECK(route_request("/generate", "PUT") == Route::MethodNotAllowed);
+    CHECK(route_request("/", "GET") == Route::NotFound);
+    CHECK(route_request("/generate/", "GET") == Route::NotFound);
+}
+
 void check_penalty_query() {
     std::string error;
     const auto query = parse_generate_query(
@@ -138,6 +150,7 @@ void check_output_format() {
 int main() {
     try {
         check_valid_query();
+        check_routing();
         check_penalty_query();
         check_invalid_queries();
         check_output_format();
