@@ -49,7 +49,9 @@ void check_real_model() {
     CHECK(device_model->config().vocab_size == cpu_model->config().vocab_size);
     const int vocab = static_cast<int>(device_model->config().vocab_size);
 
-    const std::vector<std::int32_t> tokens = {1000, 1001, 1002, 1003};
+    // Nine tokens: one full 8-token prefill tile plus a one-token tail.
+    const std::vector<std::int32_t> tokens = {1000, 1001, 1002, 1003, 1004,
+                                              1005, 1006, 1007, 1008};
     const int seq = static_cast<int>(tokens.size());
     auto cpu_state = cpu_model->new_state();
     auto device_state = device_model->new_state();

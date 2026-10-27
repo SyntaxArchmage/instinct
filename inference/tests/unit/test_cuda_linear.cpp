@@ -162,6 +162,10 @@ void check_linear() {
                  "cuda linear chunked seq");
     check_parity(weight, instinct::test::kQ4_0, out_dim, in_dim, 9,
                  "cuda linear q4_0 seq9");
+    check_parity(weight, instinct::test::kQ4_0, out_dim, in_dim, 8,
+                 "cuda linear q4_0 full tile");
+    check_parity(weight, instinct::test::kQ4_0, out_dim, in_dim, 13,
+                 "cuda linear q4_0 full plus half tail");
     check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(16) * 512),
                  instinct::test::kQ4_0, 16, 512, 3,
                  "cuda linear q4_0 two warp passes");
@@ -182,11 +186,16 @@ void check_linear() {
         instinct::test::f32_data(static_cast<std::size_t>(32) * 512, 7, 3);
     check_parity(f32_weight, instinct::kernel::kTypeF32, 32, 512, 2,
                  "cuda linear f32");
+    check_parity(f32_weight, instinct::kernel::kTypeF32, 32, 512, 8,
+                 "cuda linear f32 full tile");
     check_parity(instinct::test::f32_data(static_cast<std::size_t>(16) * 288, 7, 3),
                  instinct::kernel::kTypeF32, 16, 288, 2, "cuda linear f32 unit tail");
     check_parity(instinct::test::q4_1_data(
                      static_cast<std::size_t>(32) * 512),
                  instinct::kernel::kTypeQ4_1, 32, 512, 2, "cuda linear q4_1");
+    check_parity(instinct::test::q4_1_data(static_cast<std::size_t>(32) * 512),
+                 instinct::kernel::kTypeQ4_1, 32, 512, 8,
+                 "cuda linear q4_1 full tile");
     check_parity(instinct::test::q4_1_data(static_cast<std::size_t>(16) * 288),
                  instinct::kernel::kTypeQ4_1, 16, 288, 2,
                  "cuda linear q4_1 unit tail");
@@ -204,15 +213,17 @@ void check_linear() {
                  "cuda linear q5_k lane full warp");
     check_epilogue(weight, instinct::test::kQ4_0, out_dim, in_dim, seq,
                    EpilogueMode::Residual, "cuda linear residual q4_0");
+    check_epilogue(weight, instinct::test::kQ4_0, out_dim, in_dim, 13,
+                   EpilogueMode::Residual, "cuda linear residual tail offsets");
     check_epilogue(weight, instinct::test::kQ4_0, out_dim, in_dim, seq,
                    EpilogueMode::Sigmoid, "cuda linear sigmoid q4_0");
-    check_epilogue(f32_weight, instinct::kernel::kTypeF32, 32, 512, 4,
+    check_epilogue(f32_weight, instinct::kernel::kTypeF32, 32, 512, 8,
                    EpilogueMode::Residual, "cuda linear residual f32");
-    check_epilogue(f32_weight, instinct::kernel::kTypeF32, 32, 512, 4,
+    check_epilogue(f32_weight, instinct::kernel::kTypeF32, 32, 512, 8,
                    EpilogueMode::SiluMul, "cuda linear silu_mul f32");
-    check_epilogue(f32_weight, instinct::kernel::kTypeF32, 32, 512, 4,
+    check_epilogue(f32_weight, instinct::kernel::kTypeF32, 32, 512, 8,
                    EpilogueMode::Sigmoid, "cuda linear sigmoid f32");
-    check_epilogue(f32_weight, instinct::kernel::kTypeF32, 32, 512, 4,
+    check_epilogue(f32_weight, instinct::kernel::kTypeF32, 32, 512, 8,
                    EpilogueMode::SoftplusAffine, "cuda linear softplus_affine f32");
     check_epilogue(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
                    instinct::kernel::kTypeQ5_K, 8, 2048, 4, EpilogueMode::Residual,

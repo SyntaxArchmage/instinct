@@ -176,21 +176,25 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - `linear(weight, w_type, x, seq, out_dim, in_dim, y)`：weight 是 device-resident
   `[out_dim, in_dim]`（quantized 或 F32），x/y 是 device pointer；当前 `w_type` 实现
   F32、Q4_0、Q4_1、Q5_K 与 Q6_K，其他类型返回 `Status::Unsupported`。所有类型都走
-  warp-per-output-element：每 warp 一个 output row，一个 warp 同时算最多 4 个连续
+  warp-per-output-element：每 warp 一个 output row，一个 warp 同时算最多 8 个连续
   token（`kTokensPerWarp`），weight unit 只读一次，full tile 无 per-token guard，
-  tail <4 走单 token launch；grid = `(ceil(out_dim / 8), tokens / 4)`，一个 CUDA
+  tail 4–7 先跑一个 4-token half tile、剩 1–3 走单 token launch；
+  grid = `(ceil(out_dim / kWarpRowsPerBlock), tokens / kTokensPerWarp)`，一个 CUDA
   block 8 warps。32-element unit（F32/Q4_0/Q4_1）用 lane mapping：8 个 unit
   共享一个 warp、每 unit 4 lane，quant unit 的 lane 读两个 2-byte 对齐的 qs word
   （8 个元素），F32 的 lane 读 tile 内的两条 float4；activation 都用两条 float4
   （低位半区 + 高位半区）。Q5_K 在 Tokens=1（decode 与 prefill tail）也走 lane
   mapping：每 lane 每 group 拥有 8 个连续元素，ql 一次 uint2、qh 每 unit 读一次、
-  12 字节 scale 每 unit 解码一次；Tokens=4 在 5 blocks/SM 的 48-register cap 下会
-  spill（STACK ~192 B），因此 trait 用 `kLaneMaxTokens=1` 把 K lane path 限制在
-  Tokens=1，T=4 prefill 仍走 lane-per-element。Q6_K 保持 lane-per-element。
+  12 字节 scale 每 unit 解码一次；Tokens>1 在 prefill tile（8 token、4 blocks/SM、
+  64-register 上限）下会 spill，因此 trait 用 `kLaneMaxTokens=1` 把 K lane path 限制
+  在 Tokens=1，prefill 的 K-quant 仍走 lane-per-element。Q6_K 保持 lane-per-element。
   `warp_value` 仍供 embedding（Q4_0/Q4_1）与 K-quant prefill（Q5_K/Q6_K）使用；
   32-element unit 的 `lane_values` 覆盖所有 Tokens，Q5_K 的
   `lane_group_scales`/`lane_qh`/`lane_group_values` 只覆盖 Tokens=1。
-  T=4 为 H800 smoke 调优值；T=8 在两条路径上都更慢。
+  prefill tile 为 8 token：32-element lane path 在 `(256, 4)` launch bounds 下用满
+  64 registers（T=8 全部 0 spill），weight traffic 比 T=4 减半；sub-tile（T=1 与
+  4-token tail）仍用 `(256, 5)`/48 regs。H800 128-token prefill 110.3 → 116.7 t/s，
+  T=16 在 `(256,2)` 下实测更慢。
   Q4_1 的 quant block 只有一个 32-element group；F32 的 dequant geometry 是
   1 element/block，改用 CUDA-local 的 32-element tile（`F32Tile`）。通用机制的约束是
   unit trait 的 `warp_value` / `lane_values`（K-quant 为 `lane_qh` +
@@ -355,11 +359,15 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 930 launch/token。pairwise
    epilogue 融合（residual / silu_mul / sigmoid / softplus_affine）已基本用尽，下一步
    先 profile 确认 launch-bound，再评估 CUDA graph capture（需解决 position/workspace
-   的 graph 参数更新，见 OPEN）。profile 显示 Q4_0、Q5_K
+   的 graph 参数更新，见 OPEN）。prefill 的 scalar warp kernel tiling 已接近上限；
+   若 prefill 仍是优先级，下一步应评估 batched GEMM / tensor-core（或导入上游实现），
+   而不是继续调 tile。profile 显示 Q4_0、Q5_K
    `ssm_out` 与 Q6_K lm_head 的 decode 都已到约 0.9–1 TB/s（约 HBM 的 50%），剩余
    偏低的是 Q4_1 / F32 小矩阵；prefill 由 linear issue 主导，GDN scan/attention 只在
    长 context 显著。后续优先 Q4_0 的 d/qs plane repack（见 OPEN）与 Q5_K prefill 的
-   lane 化（当前 T=4 会 spill）。prefill 已加 guard-free 4-token weight reuse；
+   lane 化（当前 prefill tile 下仍 spill）。prefill 已加 guard-free 8-token weight
+   reuse，并对 4–7 token 的 chunk 余量使用 4-token half tile；1–3 token 的 tail 仍逐
+   token 重读权重，列为 OPEN。
    attention decode/GDN prefill 形状另见 OPEN。smoke baseline 见 benchmark README。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
 4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。

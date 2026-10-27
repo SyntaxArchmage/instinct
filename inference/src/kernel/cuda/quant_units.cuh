@@ -68,7 +68,7 @@ struct F32Tile {
     static constexpr int kBytes = kSize * static_cast<int>(sizeof(float));
     static constexpr int kLaneStride = kSize / 2 / kLinearLanesPerUnit;
     static constexpr bool kLaneContiguous = false;
-    static constexpr int kLaneMaxTokens = 4;
+    static constexpr int kLaneMaxTokens = 8;
     static_assert(kLaneStride == 4, "lane_values assumes four elements per half");
 
     __device__ static void lane_values(const std::uint8_t* tile, int lane,
@@ -84,7 +84,7 @@ struct Q4_0Block {
     static constexpr int kBytes = static_cast<int>(kQ4_0BlockBytes);
     static constexpr int kLaneStride = kSize / 2 / kLinearLanesPerUnit;
     static constexpr bool kLaneContiguous = false;
-    static constexpr int kLaneMaxTokens = 4;
+    static constexpr int kLaneMaxTokens = 8;
     static_assert(kSize == 32, "warp_value assumes one 32-element group");
     static_assert(kLaneStride == 4, "lane_values assumes four qs bytes per lane");
 
@@ -105,7 +105,7 @@ struct Q4_1Block {
     static constexpr int kBytes = static_cast<int>(kQ4_1BlockBytes);
     static constexpr int kLaneStride = kSize / 2 / kLinearLanesPerUnit;
     static constexpr bool kLaneContiguous = false;
-    static constexpr int kLaneMaxTokens = 4;
+    static constexpr int kLaneMaxTokens = 8;
     static_assert(kSize == 32, "warp_value assumes one 32-element group");
     static_assert(kLaneStride == 4, "lane_values assumes four qs bytes per lane");
 

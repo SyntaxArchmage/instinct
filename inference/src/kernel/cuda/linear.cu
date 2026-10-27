@@ -16,11 +16,15 @@ namespace instinct::kernel::cuda {
 namespace {
 constexpr int kMaxGridY = 65535;
 constexpr int kWarpRowsPerBlock = 8;
+constexpr int kThreadsPerBlock = kWarpRowsPerBlock * 32;
+constexpr int kBlocksPerSm = 4;
 constexpr int kUnitsPerWarp = 32 / kLinearLanesPerUnit;
-// Smoke-tuned on H800: 8 tokens is slower than 4 on the lane mapping too, so
-// keep 4 and run tails as Tokens=1.
-constexpr int kTokensPerWarp = 4;
+// Prefill tile: 8 tokens per weight load halves weight traffic.
+constexpr int kTokensPerWarp = 8;
 constexpr int kMaxSeqChunk = kMaxGridY * kTokensPerWarp;
+static_assert(kTokensPerWarp <= F32Tile::kLaneMaxTokens, "tile exceeds lane path");
+static_assert(kTokensPerWarp <= Q4_0Block::kLaneMaxTokens, "tile exceeds lane path");
+static_assert(kTokensPerWarp <= Q4_1Block::kLaneMaxTokens, "tile exceeds lane path");
 
 __device__ __forceinline__ float dot8(const float4& wl, const float4& wh,
                                       const float4& al, const float4& ah) {
@@ -89,12 +93,13 @@ struct EpilogueArgs {
 
 // One warp per output element, tiled over exactly Tokens consecutive tokens so
 // the weight unit is loaded once for the whole tile. Full tiles have no
-// per-token guard; partial tails are launched as Tokens=1 tiles.
-// Five blocks per SM keeps the Tokens=4 instances at 48 registers; uncapped
-// they reach 54 and prefill loses about 2%. The epilogue is a runtime value
+// per-token guard; a 4..7 remainder runs one 4-token half tile, then the last
+// 1..3 rows run as Tokens=1 tiles.
+// The Tokens=8 tile gets four blocks per SM (up to 64 registers); sub-tiles
+// (Tokens=1 and the 4-token tail) keep five. The epilogue is a runtime value
 // applied once per warp in the lane-0 store, outside the accumulation loop.
 template <typename Unit, int Tokens>
-__global__ void __launch_bounds__(kWarpRowsPerBlock * 32, 5)
+__global__ void __launch_bounds__(kThreadsPerBlock, Tokens < kTokensPerWarp ? 5 : kBlocksPerSm)
     linear_warp_kernel(const std::uint8_t* __restrict__ weight,
                        const float* __restrict__ x, int out_dim, int in_dim,
                        EpilogueArgs epilogue, float* y) {
@@ -110,8 +115,8 @@ __global__ void __launch_bounds__(kWarpRowsPerBlock * 32, 5)
     const std::uint8_t* row = weight + static_cast<std::size_t>(o) * row_bytes;
 
     float sums[Tokens] = {};
-    // kLaneMaxTokens caps the K-quant path at Tokens=1: T=4 spills under the
-    // five-blocks/SM register budget, so prefill keeps the warp path.
+    // kLaneMaxTokens caps the K-quant path at Tokens=1: the K lane layout
+    // spills at the prefill tile's four-blocks/SM (64-register) bound.
     if constexpr (Tokens <= Unit::kLaneMaxTokens) {
         const int lane_in_unit = lane % kLinearLanesPerUnit;
         const int unit_slot = lane / kLinearLanesPerUnit;
@@ -190,7 +195,7 @@ void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
     const dim3 grid(
         static_cast<unsigned>((out_dim + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock),
         static_cast<unsigned>(tokens / Tokens));
-    linear_warp_kernel<Unit, Tokens><<<grid, kWarpRowsPerBlock * 32>>>(
+    linear_warp_kernel<Unit, Tokens><<<grid, kThreadsPerBlock>>>(
         static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim, epilogue, y);
 }
 
@@ -201,7 +206,14 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
     for (int begin = 0; begin < seq; begin += kMaxSeqChunk) {
         const int count = std::min(kMaxSeqChunk, seq - begin);
         const int full = count - count % kTokensPerWarp;
-        const int tail = count - full;
+        int tail = count - full;
+        // Halve the tail's weight passes: a 4..7 remainder runs one half tile
+        // before the single-token launches (which stay at 1..3 rows).
+        int half_tail = 0;
+        if (tail >= kTokensPerWarp / 2) {
+            half_tail = kTokensPerWarp / 2;
+            tail -= half_tail;
+        }
         const float* chunk_x = x + static_cast<std::size_t>(begin) * in_dim;
         EpilogueArgs chunk_args = epilogue;
         EpilogueArgs tail_args = epilogue;
@@ -215,11 +227,23 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             launch_tile<Unit, kTokensPerWarp>(weight, chunk_x, full, out_dim, in_dim,
                                               chunk_args, chunk_y);
         }
-        if (tail > 0) {
-            launch_tile<Unit, 1>(
-                weight, chunk_x + static_cast<std::size_t>(full) * in_dim, tail,
+        if (half_tail > 0) {
+            launch_tile<Unit, kTokensPerWarp / 2>(
+                weight, chunk_x + static_cast<std::size_t>(full) * in_dim, half_tail,
                 out_dim, in_dim, tail_args,
                 chunk_y + static_cast<std::size_t>(full) * out_dim);
+        }
+        if (tail > 0) {
+            EpilogueArgs single_args = tail_args;
+            if (tail_args.data != nullptr) {
+                single_args.data =
+                    tail_args.data + static_cast<std::size_t>(half_tail) * out_dim;
+            }
+            launch_tile<Unit, 1>(
+                weight,
+                chunk_x + static_cast<std::size_t>(full + half_tail) * in_dim, tail,
+                out_dim, in_dim, single_args,
+                chunk_y + static_cast<std::size_t>(full + half_tail) * out_dim);
         }
         if (cudaGetLastError() != cudaSuccess) return false;
     }
