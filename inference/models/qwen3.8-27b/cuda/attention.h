@@ -49,6 +49,8 @@ struct DeviceAttentionWorkspace {
     runtime::cuda::DeviceBuffer projected;
     runtime::cuda::DeviceBuffer cos_table;
     runtime::cuda::DeviceBuffer sin_table;
+    // Decode split-KV online-softmax partials; grow-only scratch.
+    runtime::cuda::DeviceBuffer split_partials;
     // Cache key for the per-forward rope tables shared across layers.
     int rope_past = -1;
     int rope_tokens = 0;

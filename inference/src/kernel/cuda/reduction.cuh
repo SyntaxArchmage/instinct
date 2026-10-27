@@ -18,6 +18,11 @@ constexpr int block_count(int size) {
     return (size + kMaxBlockThreads - 1) / kMaxBlockThreads;
 }
 
+// Blocks needed for `warps` independent warps at one warp per 32 threads.
+constexpr int warp_block_count(int warps) {
+    return (warps + kMaxWarps - 1) / kMaxWarps;
+}
+
 // Sum across Width consecutive lanes; every lane of the warp must call it.
 // The default spans the whole warp; smaller widths reduce lane groups.
 template <int Width = 32>

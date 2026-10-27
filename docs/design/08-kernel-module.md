@@ -116,8 +116,9 @@ fused op 在测量证明需要后再加。
 - `ik_stream` 是 opaque handle；CPU 后端忽略。
 - 算子内部**不分配内存**（CPU backend 初始化 thread pool 的一次性分配除外）；
   `attention` / `gdn_step` 的 workspace 由调用方提供，`linear` 的 per-block buffer 在
-  栈上。后续可能由 runtime 统一传 workspace。CUDA attention 用 online softmax，
-  不需要 CPU 的 kv_len scratch；C ABI 是否保留 workspace 参数待定（见 OPEN）。
+  栈上。后续可能由 runtime 统一传 workspace。CUDA attention 的 online softmax 不需要
+  CPU 的 kv_len scratch，但 decode split-KV 需要 partials scratch；C ABI 是否保留
+  workspace 参数待定（见 OPEN）。
 - 错误：C ABI 返回 `ik_status`；C++ host API 在 `IK_OK` 之外抛异常。
 
 ### 7. 数值与测试
@@ -197,13 +198,22 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `apply_rope` 对比（atol/rtol 1e-6），并测多 block / partial block 与 invalid
   arguments。
 - `attention(...)`：causal GQA，warp-per-(query, head)，online softmax；shape/position
-  contract 见 `attention.h`。这是 parity bring-up shape：`q_len=1` 时只有
-  `ceil(heads / 8)` 个 block，split-KV/flash-decoding 仍是 OPEN；dense device KV cache
-  见 §10 的 full-attention block。
+  contract 见 `attention.h`。prefill（`q_len>1`）与浅层 decode（`total<64`）用它；
+  `total>=64` 的 decode 走 `attention_split`。dense device KV cache 见 §10 的
+  full-attention block。
   `head_dim` 非 32 的倍数或超过 256 返回 `Unsupported`（可回退 CPU）。不需要 caller
   scratch；CPU reference 的 kv_len scratch 在本 shim 中不使用。`test_cuda_attention`
   覆盖 prefill+past、decode、全部 head_dim 档位与 invalid/unsupported，与 CPU
   `attention` 对比（atol/rtol 1e-4）。
+- `attention_split(..., splits, partials, out)`：decode（`q_len=1`）的 split-KV。
+  每个 head 的 key range 切成 `splits` 段，一个 warp 算一段的 online-softmax partial
+  （values 连续块 + 末尾 `(max, sum)` stats，总大小 `heads*splits*(head_dim+2)`），
+  combine kernel 用
+  全局 max 重标定后写出。partials 由 caller（attention block workspace）提供。
+  27B、depth 128 下每层从 227.6 µs 降到 61.4 µs split + 3.3 µs combine（H800 nsys
+  一次性 profile）。split 数按 `total` 取 4/8/16（`total>=64` 启用；阈值与档位是
+  H800 smoke 值）。`test_cuda_attention` 的 split cases 覆盖多 splits、空 split、
+  head_dim 全档位与 invalid/unsupported；block test 覆盖 `total>=64` 的真实 dispatch。
 - `gdn_step(state, q, k, v, gate, beta, heads, key_heads, key_dim, value_dim, out)`：
   batched delta-rule step；value head h 使用 key head `h % key_heads`（匹配 CPU GDN 的
   grouped q/k）；state 是 device `[heads, key_dim, value_dim]` 并原地更新，q/k 是
@@ -266,12 +276,15 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - `models/qwen3.8-27b/cuda/attention`：device full-attention block。
   `DeviceAttentionWeights` 上传 wq/wk/wv/wo 与 attn/q/k norm；`DeviceAttentionState`
   持有 dense `[capacity, kv_dim]` K/V cache，扩容时用 D2D copy 保留 `past` 行；
-  `DeviceAttentionWorkspace` 预留 normed/qg/q/attn/projected 与 cos/sin buffers；
+  `DeviceAttentionWorkspace` 预留 normed/qg/q/attn/projected、cos/sin buffers 与
+  decode split-KV 的 partials；
   cos/sin tables 以 `(past, seq, rot, freq_base)` 为 key 缓存在 workspace，16 个
   full-attention layer 共享，每个 chunk 只生成/upload 一次（跨 forward 的预生成仍
   OPEN）。
   组合 rms_norm → Q|gate projection → K/V 写入 cache → Q strided norm / K contiguous
-  norm → RoPE → causal GQA → sigmoid gate → wo → residual_add。synthetic
+  norm → RoPE → causal GQA → sigmoid gate → wo → residual_add。decode（`seq==1` 且
+  `total>=64`）走 4-way split-KV，partials 在 workspace；prefill 仍用 warp-per-
+  (query, head)。synthetic
   seq=3 → append 2 → decode 1（out alias x）与真实 27B full-attention layer=3
   （seq=2）parity 均为 atol/rtol 1e-4；真实 test 是 manual/local（`INSTINCT_TEST_MODEL`
   未设置时 skip 77）。
@@ -321,7 +334,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
    [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已做
-   Q4_0 的 lane mapping 与 model-level 单 sync；当前约 1251 launch/token，下一步
+   Q4_0 的 lane mapping 与 model-level 单 sync；当前约 1270 launch/token，下一步
    合并 GDN beta/alpha epilogue（约 0.1 ms/token）。profile 显示 Q4_0 与 Q6_K
    lm_head 都已到约 1 TB/s（约 HBM 的 53%），剩余偏低的是 Q5_K `ssm_out` / Q4_1 /
    F32 小矩阵（合计约 1.6 GB，约 338 GB/s）；prefill 由 linear issue 主导，GDN
@@ -346,9 +359,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - `nullptr` 回退是 per-call 分支，成本可忽略；代价是回退不够显式（用计数器/日志弥补）。
 - C ABI 一旦发布要稳定；代价是签名演进需要版本化。
 - 算子内部不分配内存意味着 `attention` / `gdn_step` 的 scratch 由调用方管理；`linear`
-  不需要 workspace。CUDA attention 的 online softmax 不需要 scratch，但 warp-per-
-  (query, head) 不复用 K/V：prefill 的 K/V 读取量随 q tile 放大，decode 的并行度受
-  `q_len*heads` 限制。
+  不需要 workspace。CUDA attention 的 online softmax 不需要 scratch，decode split-KV
+  的 partials 由 block workspace 提供；warp-per-(query, head) 不复用 K/V：prefill 的
+  K/V 读取量随 q tile 放大。
 - device block composition 的 sync 代价：`DeviceModel::forward` 用外层 `DeferSync`
   把整个 forward 收敛为一次 stream sync；仍有一次 token H2D、每 chunk 一次 rope
   table H2D 与 logits D2H。stream policy 仍 OPEN。
@@ -362,6 +375,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 | kernel plan DSL / 自动调优框架 | 还没有足够多实现需要选择，属于提前设计 |
 | 每个后端一套独立 host API | 调用方要感知后端，边界失效 |
 | 把 CPU reference 放到 `models/` 或 tests | 违反 I11，且 parity oracle 应属于 kernel |
+| decode split-KV 用 intra-block shared-memory combine | 每个 head 的 split warp 必须同 block，split 数受 blockDim 限制；cross-block 保留独立 combine kernel，split 数可随 context 增长，代价是每层一次 ~3 µs 的 combine launch |
+| 把 `attention_split` 并入 `attention(..., splits, partials)` | decode-only 约束会退化成注释；C ABI 形状未定，保留两个 shim 让约束留在签名里 |
 
 ## OPEN
 
@@ -375,7 +390,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   upload 时把 Q4_0 重排成 d/qs 两个 plane 可以让每 lane 用一条 4-byte load 取代当前
   两条 2-byte，但需要决定 weight layout 的 ownership 与 embedding 的共享方式，
   仍 OPEN。
-- CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace。
+- CUDA attention 的 prefill K/V 复用：warp-per-(query, head) 在 `q_len>1` 时重复读
+  K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode split-KV 的 split
+  数当前固定 4（`total>=64` 启用），自适应 split 未做。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行（one block per
   (head, column group) / channel tile）；48 个 GDN layer 的 prefill 需要 chunked/WY
   delta rule 或 token tiling。`softplus_affine` 是 GDN alpha 的 bring-up fused
@@ -387,6 +404,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - strided shim（`rms_norm_strided` / `sigmoid_mul_strided` / `gdn_scan`）与已决定的
   contiguous `ik_*` ABI 的映射：ABI 落地时加 view/stride，还是 block 侧 compact。
 - attention/gdn_step/gdn_scan 的 C ABI 形状：CPU attention 需要 kv_len scratch、
-  gdn_step 是 per-head + scratch；CUDA attention 用 online softmax，GDN 用带 strides
-  的 batched scan 且无 scratch。
+  gdn_step 是 per-head + scratch；CUDA attention 的 prefill 用 online softmax 无
+  scratch，decode split-KV 需要 partials scratch；GDN 用带 strides 的 batched scan
+  且无 scratch。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？

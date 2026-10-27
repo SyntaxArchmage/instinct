@@ -44,8 +44,11 @@ void check_attention_block() {
     instinct::models::qwen38::cuda::DeviceAttentionWorkspace workspace;
     instinct::test::DeviceBuffer device_x;
     instinct::test::DeviceBuffer device_out;
-    CHECK(device_x.allocate(static_cast<std::size_t>(3) * hidden * sizeof(float)));
-    CHECK(device_out.allocate(static_cast<std::size_t>(3) * hidden * sizeof(float)));
+    constexpr int kMaxTokens = 64;
+    CHECK(device_x.allocate(static_cast<std::size_t>(kMaxTokens) * hidden *
+                            sizeof(float)));
+    CHECK(device_out.allocate(static_cast<std::size_t>(kMaxTokens) * hidden *
+                              sizeof(float)));
 
     auto run = [&](int seq, int past, const std::vector<float>& x,
                    const char* name, bool alias) {
@@ -78,6 +81,14 @@ void check_attention_block() {
     const std::vector<float> x3 =
         instinct::test::pattern(static_cast<std::size_t>(1) * hidden, 3, 2, 19);
     run(1, 5, x3, "cuda attention block decode alias", true);
+
+    // total >= 64 turns on the four-way split-KV decode path.
+    const std::vector<float> long_prompt =
+        instinct::test::pattern(static_cast<std::size_t>(63) * hidden, 9, 4, 7);
+    run(63, 0, long_prompt, "cuda attention block long prefill", false);
+    const std::vector<float> decode =
+        instinct::test::pattern(static_cast<std::size_t>(1) * hidden, 3, 8, 5);
+    run(1, 63, decode, "cuda attention block split decode alias", true);
 
     auto unsupported = host;
     unsupported.wq.type = 1;

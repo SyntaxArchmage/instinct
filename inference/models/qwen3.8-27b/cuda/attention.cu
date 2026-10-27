@@ -20,6 +20,17 @@ namespace kc = instinct::kernel::cuda;
 using detail::reject;
 
 namespace {
+// H800-tuned: decode at depth splits the KV range so each warp owns at most
+// ~128 keys. The thresholds are a one-off smoke choice; adaptive splits are
+// tracked in the design OPEN.
+constexpr int kDecodeSplitMinKeys = 64;
+
+int decode_splits(int total) {
+    if (total >= 1024) return 16;
+    if (total >= 256) return 8;
+    return 4;
+}
+
 struct AttentionDims {
     int hidden = 0;
     int heads = 0;
@@ -147,6 +158,18 @@ kc::Status full_attention_block(const Config& config,
         !state->reserve(total, kv_dim, past)) {
         return kc::Status::Error;
     }
+    // Decode at depth is latency-bound on the serial KV loop; split it across
+    // warps and combine the online-softmax partials.
+    const bool split_decode = seq == 1 && total >= kDecodeSplitMinKeys;
+    const int splits = split_decode ? decode_splits(total) : 1;
+    if (split_decode) {
+        const std::size_t partial_bytes =
+            kc::attention_split_scratch(dims.heads, splits, dims.head_dim) *
+            sizeof(float);
+        if (!workspace->split_partials.reserve(partial_bytes)) {
+            return kc::Status::Error;
+        }
+    }
 
     const bool tables_cached =
         half_rot > 0 && workspace->rope_past == past &&
@@ -220,8 +243,13 @@ kc::Status full_attention_block(const Config& config,
                           sin_table);
     }
     if (status == kc::Status::Ok) {
-        status = kc::attention(q, k_cache, v_cache, seq, total, dims.heads,
-                               dims.kv_heads, dims.head_dim, attn);
+        status = split_decode
+                     ? kc::attention_split(
+                           q, k_cache, v_cache, total, dims.heads, dims.kv_heads,
+                           dims.head_dim, splits,
+                           static_cast<float*>(workspace->split_partials.data()), attn)
+                     : kc::attention(q, k_cache, v_cache, seq, total, dims.heads,
+                                     dims.kv_heads, dims.head_dim, attn);
     }
     if (status == kc::Status::Ok) {
         status = kc::sigmoid_mul_strided(attn, qg + dims.head_dim, seq * dims.heads,

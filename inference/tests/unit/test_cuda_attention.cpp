@@ -7,37 +7,87 @@
 #include <vector>
 
 namespace {
+struct Case {
+    std::vector<float> q;
+    std::vector<float> k;
+    std::vector<float> v;
+    std::vector<float> expected;
+};
+
+Case make_case(int q_len, int kv_len, int heads, int kv_heads, int head_dim) {
+    const std::size_t q_values =
+        static_cast<std::size_t>(q_len) * heads * head_dim;
+    const std::size_t kv_values =
+        static_cast<std::size_t>(kv_len) * kv_heads * head_dim;
+    Case result;
+    result.q = instinct::test::pattern(q_values, 5, 7, 13);
+    result.k = instinct::test::pattern(kv_values, 3, 11, 17);
+    result.v = instinct::test::pattern(kv_values, 7, 2, 19);
+    result.expected.resize(q_values);
+    std::vector<float> scratch(static_cast<std::size_t>(kv_len));
+    instinct::kernel::attention(result.q.data(), result.k.data(), result.v.data(),
+                                q_len, kv_len, heads, kv_heads, head_dim,
+                                scratch.data(), result.expected.data());
+    return result;
+}
+
+void expect_out(instinct::test::DeviceBuffer& device_out,
+                const std::vector<float>& expected, const char* name) {
+    std::vector<float> actual(expected.size());
+    const std::size_t bytes = expected.size() * sizeof(float);
+    CHECK(device_out.download(actual.data(), bytes));
+    instinct::test::expect_close(actual, expected, name);
+}
+
 void check_case(int q_len, int kv_len, int heads, int kv_heads, int head_dim,
                 const char* name, instinct::test::DeviceBuffer& device_q,
                 instinct::test::DeviceBuffer& device_k,
                 instinct::test::DeviceBuffer& device_v,
                 instinct::test::DeviceBuffer& device_out) {
-    const std::size_t q_values =
-        static_cast<std::size_t>(q_len) * heads * head_dim;
-    const std::size_t kv_values =
-        static_cast<std::size_t>(kv_len) * kv_heads * head_dim;
-    const std::vector<float> q = instinct::test::pattern(q_values, 5, 7, 13);
-    const std::vector<float> k = instinct::test::pattern(kv_values, 3, 11, 17);
-    const std::vector<float> v = instinct::test::pattern(kv_values, 7, 2, 19);
-    std::vector<float> scratch(static_cast<std::size_t>(kv_len));
-    std::vector<float> expected(q_values);
-    instinct::kernel::attention(q.data(), k.data(), v.data(), q_len, kv_len, heads,
-                                kv_heads, head_dim, scratch.data(), expected.data());
-
-    const std::size_t q_bytes = q.size() * sizeof(float);
-    const std::size_t kv_bytes = k.size() * sizeof(float);
-    CHECK(device_q.upload(q.data(), q_bytes));
-    CHECK(device_k.upload(k.data(), kv_bytes));
-    CHECK(device_v.upload(v.data(), kv_bytes));
+    const Case c = make_case(q_len, kv_len, heads, kv_heads, head_dim);
+    const std::size_t q_bytes = c.q.size() * sizeof(float);
+    const std::size_t kv_bytes = c.k.size() * sizeof(float);
+    CHECK(device_q.upload(c.q.data(), q_bytes));
+    CHECK(device_k.upload(c.k.data(), kv_bytes));
+    CHECK(device_v.upload(c.v.data(), kv_bytes));
     CHECK(instinct::kernel::cuda::attention(
               static_cast<const float*>(device_q.data()),
               static_cast<const float*>(device_k.data()),
               static_cast<const float*>(device_v.data()), q_len, kv_len, heads,
               kv_heads, head_dim, static_cast<float*>(device_out.data())) ==
           instinct::kernel::cuda::Status::Ok);
-    std::vector<float> actual(q_values);
-    CHECK(device_out.download(actual.data(), q_bytes));
-    instinct::test::expect_close(actual, expected, name);
+    expect_out(device_out, c.expected, name);
+}
+
+void check_split(int kv_len, int heads, int kv_heads, int head_dim, int splits,
+                 const char* name) {
+    const Case c = make_case(1, kv_len, heads, kv_heads, head_dim);
+    instinct::test::DeviceBuffer device_q;
+    instinct::test::DeviceBuffer device_k;
+    instinct::test::DeviceBuffer device_v;
+    instinct::test::DeviceBuffer device_out;
+    instinct::test::DeviceBuffer device_partials;
+    const std::size_t q_bytes = c.q.size() * sizeof(float);
+    const std::size_t kv_bytes = c.k.size() * sizeof(float);
+    const std::size_t partial_bytes =
+        instinct::kernel::cuda::attention_split_scratch(heads, splits, head_dim) *
+        sizeof(float);
+    CHECK(device_q.allocate(q_bytes));
+    CHECK(device_k.allocate(kv_bytes));
+    CHECK(device_v.allocate(kv_bytes));
+    CHECK(device_out.allocate(q_bytes));
+    CHECK(device_partials.allocate(partial_bytes));
+    CHECK(device_q.upload(c.q.data(), q_bytes));
+    CHECK(device_k.upload(c.k.data(), kv_bytes));
+    CHECK(device_v.upload(c.v.data(), kv_bytes));
+    CHECK(instinct::kernel::cuda::attention_split(
+              static_cast<const float*>(device_q.data()),
+              static_cast<const float*>(device_k.data()),
+              static_cast<const float*>(device_v.data()), kv_len, heads, kv_heads,
+              head_dim, splits, static_cast<float*>(device_partials.data()),
+              static_cast<float*>(device_out.data())) ==
+          instinct::kernel::cuda::Status::Ok);
+    expect_out(device_out, c.expected, name);
 }
 
 void check_attention() {
@@ -61,6 +111,12 @@ void check_attention() {
                device_out);
     check_case(2, 2, 2, 2, 256, "cuda attention full head_dim", device_q, device_k,
                device_v, device_out);
+    check_split(67, 4, 2, 64, 4, "cuda attention split 4");
+    check_split(130, 2, 2, 256, 3, "cuda attention split 3 wide");
+    check_split(5, 2, 1, 32, 4, "cuda attention split short");
+    for (int values = 1; values <= 8; ++values) {
+        check_split(9, 1, 1, 32 * values, 2, "cuda attention split head_dim sweep");
+    }
 
     const float* pointer = static_cast<const float*>(device_q.data());
     float* out = static_cast<float*>(device_out.data());
@@ -86,6 +142,13 @@ void check_attention() {
     expect_error(pointer, pointer, pointer, 1, 1, 1, 1, 0);
     expect_unsupported(33);
     expect_unsupported(288);
+    CHECK(instinct::kernel::cuda::attention_split(pointer, pointer, pointer, 4, 1, 1,
+                                                  32, 0, out, out) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_split(pointer, pointer, pointer, 4, 1, 1,
+                                                  32, 2, nullptr, out) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_split(pointer, pointer, pointer, 4, 1, 1,
+                                                  33, 2, out, out) ==
+          Status::Unsupported);
 }
 }  // namespace
 
