@@ -50,7 +50,6 @@ struct DeviceGdnWorkspace {
     runtime::cuda::DeviceBuffer beta;
     runtime::cuda::DeviceBuffer alpha;
     runtime::cuda::DeviceBuffer o;
-    runtime::cuda::DeviceBuffer projected;
 
     bool reserve(int seq, int hidden, int conv_channels, int d_inner, int n_v_heads);
 };

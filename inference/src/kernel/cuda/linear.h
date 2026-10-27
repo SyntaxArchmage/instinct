@@ -22,4 +22,11 @@ bool linear_supports(std::int32_t w_type);
 // Large seq values are split across launches internally.
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
               int out_dim, int in_dim, float* y);
+
+// Fused epilogue: y = residual + weight * x, with residual [seq, out_dim].
+// Same type/alignment contract as linear. y may alias residual but not x;
+// saves a separate residual_add launch and pass over y in the block chains.
+Status linear_residual(const void* weight, std::int32_t w_type, const float* x,
+                       int seq, int out_dim, int in_dim, const float* residual,
+                       float* y);
 }  // namespace instinct::kernel::cuda

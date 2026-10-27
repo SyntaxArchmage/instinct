@@ -197,7 +197,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `in_dim/kSize*kBytes`。seq 超过 `kMaxGridY * kTokensPerWarp` 时内部拆分；in_dim 不是类型 unit（32 或
   256）的倍数时返回 `Error`（不是 `Unsupported`，不会回退 CPU）。同步返回，
   `test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4），覆盖 unit 数不是
-  8 的倍数、以及不足一轮 lane mapping 的 tail。
+  8 的倍数、以及不足一轮 lane mapping 的 tail。`linear_residual` 是同一 kernel 的
+  `Residual` 模板实例：写回时加 residual（`[seq, out_dim]`，y 可 alias residual），
+  block 链的最后一层 projection 用它省掉一次 residual_add launch。
 - `rope(v, tokens, heads, head_dim, rot, cos_table, sin_table)`：in-place NeoX-style，
   pair i 与 i+rot/2，tail 不变；cos/sin 是 device `[tokens, rot/2]`；rot=0 为 no-op；
   当前 shim 只做 rotate，`rope_inv_freq`/`rope_tables` 仍在 host，cos/sin 由 host 按
@@ -276,20 +278,20 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - `models/qwen3.8-27b/cuda/swiglu_mlp`：device SwiGLU MLP block。`DeviceMlpWeights`
   上传 gate/up/down 三个 `DeviceMatrix` 与 post-attention norm；`DeviceMlpWorkspace`
   在首次 forward 时按 seq lazy reserve（grow-only，更小 seq 复用大 buffer）。组合
-  rms_norm → gate/up linear → `silu_mul(up, gate)` → down linear → residual_add
+  rms_norm → gate/up linear → `silu_mul(up, gate)` → down `linear_residual`
   （out 可 alias x）。synthetic（Q4_0/Q4_0/Q4_1）与真实 27B `blk.0`（seq=2）parity
   均为 atol/rtol 1e-4；真实 block test 是 manual/local（`INSTINCT_TEST_MODEL` 未设置
   时 skip 77）。
 - `models/qwen3.8-27b/cuda/attention`：device full-attention block。
   `DeviceAttentionWeights` 上传 wq/wk/wv/wo 与 attn/q/k norm；`DeviceAttentionState`
   持有 dense `[capacity, kv_dim]` K/V cache，扩容时用 D2D copy 保留 `past` 行；
-  `DeviceAttentionWorkspace` 预留 normed/qg/q/attn/projected、cos/sin buffers 与
+  `DeviceAttentionWorkspace` 预留 normed/qg/q/attn、cos/sin buffers 与
   decode split-KV 的 partials；
   cos/sin tables 以 `(past, seq, rot, freq_base)` 为 key 缓存在 workspace，16 个
   full-attention layer 共享，每个 chunk 只生成/upload 一次（跨 forward 的预生成仍
   OPEN）。
   组合 rms_norm → Q|gate projection → K/V 写入 cache → Q strided norm / K contiguous
-  norm → RoPE → causal GQA → sigmoid gate → wo → residual_add。decode（`seq==1` 且
+  norm → RoPE → causal GQA → sigmoid gate → wo `linear_residual`。decode（`seq==1` 且
   `total>=64`）走 4-way split-KV，partials 在 workspace；prefill 仍用 warp-per-
   (query, head)。synthetic
   seq=3 → append 2 → decode 1（out alias x）与真实 27B full-attention layer=3
@@ -298,10 +300,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - `models/qwen3.8-27b/cuda/gdn`：device GDN block。`DeviceGdnWeights` 上传 5 个矩阵 +
   attn_norm/conv1d/dt_bias/a/ssm_norm；`DeviceGdnState` 持有 conv ring window 与
   recurrent state，首次分配时 zero-fill、之后保留；`DeviceGdnWorkspace` 预留
-  normed/qkv/convolved/gated/beta/alpha/o/projected。组合 rms_norm → QKV/Z/beta/alpha
+  normed/qkv/convolved/gated/beta/alpha/o。组合 rms_norm → QKV/Z/beta/alpha
   projections → `conv1d_silu` → 合并的 Q/K L2 norm（一次 launch）→
   sigmoid/softplus_affine → `gdn_scan`（一次 launch 扫完整 chunk）→ ssm_norm →
-  `silu_mul` → ssm_out → residual_add；每层 launch 数从 17 降到 14。
+  `silu_mul` → ssm_out `linear_residual`；每层 launch 数从 17 降到 13。
   synthetic prefill/append/decode（out alias x）与真实 27B GDN layer 0（seq=2 + append）
   parity 均为 atol/rtol 1e-4；真实 test 是 manual/local（skip 77）。
 - `models/qwen3.8-27b/cuda/model`：full device model assembly。`DeviceModel::load` 把
@@ -341,7 +343,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
    [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已做
-   Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 1270 launch/token，下一步
+   Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 1140 launch/token，下一步
    合并 GDN beta/alpha epilogue（约 0.1 ms/token）。profile 显示 Q4_0、Q5_K
    `ssm_out` 与 Q6_K lm_head 的 decode 都已到约 0.9–1 TB/s（约 HBM 的 50%），剩余
    偏低的是 Q4_1 / F32 小矩阵；prefill 由 linear issue 主导，GDN scan/attention 只在

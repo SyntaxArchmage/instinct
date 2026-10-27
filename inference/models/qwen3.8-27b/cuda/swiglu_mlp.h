@@ -30,7 +30,6 @@ struct DeviceMlpWorkspace {
     runtime::cuda::DeviceBuffer normed;
     runtime::cuda::DeviceBuffer gate;
     runtime::cuda::DeviceBuffer up;
-    runtime::cuda::DeviceBuffer projected;
 
     bool reserve(int seq, int hidden, int ffn);
 };

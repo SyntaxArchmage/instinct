@@ -80,11 +80,11 @@ __device__ __forceinline__ void accumulate_k_lane(const std::uint8_t* unit, int 
 // per-token guard; partial tails are launched as Tokens=1 tiles.
 // Five blocks per SM keeps the Tokens=4 instances at 48 registers; uncapped
 // they reach 54 and prefill loses about 2%.
-template <typename Unit, int Tokens>
+template <typename Unit, int Tokens, bool Residual>
 __global__ void __launch_bounds__(kWarpRowsPerBlock * 32, 5)
     linear_warp_kernel(const std::uint8_t* __restrict__ weight,
                        const float* __restrict__ x, int out_dim, int in_dim,
-                       float* __restrict__ y) {
+                       const float* residual, float* y) {
     static_assert(Unit::kSize % 32 == 0, "warp units must be multiples of 32");
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -147,43 +147,88 @@ __global__ void __launch_bounds__(kWarpRowsPerBlock * 32, 5)
     for (int t = 0; t < Tokens; ++t) {
         const float total = warp_sum(sums[t]);
         if (lane == 0) {
-            y[static_cast<std::size_t>(first + t) * out_dim + o] = total;
+            const std::size_t index =
+                static_cast<std::size_t>(first + t) * out_dim + o;
+            float value = total;
+            if constexpr (Residual) value += residual[index];
+            y[index] = value;
         }
     }
 }
 
-template <typename Unit, int Tokens>
+template <typename Unit, int Tokens, bool Residual>
 void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
-                 int in_dim, float* y) {
+                 int in_dim, const float* residual, float* y) {
     const dim3 grid(
         static_cast<unsigned>((out_dim + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock),
         static_cast<unsigned>(tokens / Tokens));
-    linear_warp_kernel<Unit, Tokens><<<grid, kWarpRowsPerBlock * 32>>>(
-        static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim, y);
+    linear_warp_kernel<Unit, Tokens, Residual><<<grid, kWarpRowsPerBlock * 32>>>(
+        static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim, residual, y);
 }
 
-template <typename Unit>
+template <typename Unit, bool Residual>
 bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int in_dim,
-                 float* y) {
+                 const float* residual, float* y) {
     if (in_dim % Unit::kSize != 0) return false;
     for (int begin = 0; begin < seq; begin += kMaxSeqChunk) {
         const int count = std::min(kMaxSeqChunk, seq - begin);
         const int full = count - count % kTokensPerWarp;
         const int tail = count - full;
         const float* chunk_x = x + static_cast<std::size_t>(begin) * in_dim;
+        const float* chunk_residual = nullptr;
+        if constexpr (Residual) {
+            chunk_residual = residual + static_cast<std::size_t>(begin) * out_dim;
+        }
         float* chunk_y = y + static_cast<std::size_t>(begin) * out_dim;
         if (full > 0) {
-            launch_tile<Unit, kTokensPerWarp>(weight, chunk_x, full, out_dim, in_dim,
-                                              chunk_y);
+            launch_tile<Unit, kTokensPerWarp, Residual>(
+                weight, chunk_x, full, out_dim, in_dim, chunk_residual, chunk_y);
         }
         if (tail > 0) {
-            launch_tile<Unit, 1>(weight, chunk_x + static_cast<std::size_t>(full) * in_dim,
-                                 tail, out_dim, in_dim,
-                                 chunk_y + static_cast<std::size_t>(full) * out_dim);
+            const float* tail_residual = nullptr;
+            if constexpr (Residual) {
+                tail_residual =
+                    chunk_residual + static_cast<std::size_t>(full) * out_dim;
+            }
+            launch_tile<Unit, 1, Residual>(
+                weight, chunk_x + static_cast<std::size_t>(full) * in_dim, tail,
+                out_dim, in_dim, tail_residual,
+                chunk_y + static_cast<std::size_t>(full) * out_dim);
         }
         if (cudaGetLastError() != cudaSuccess) return false;
     }
     return launch_ok();
+}
+
+bool valid_linear_args(const void* weight, const float* x, const float* y, int seq,
+                       int out_dim, int in_dim) {
+    return weight != nullptr && x != nullptr && y != nullptr && seq > 0 &&
+           out_dim > 0 && in_dim > 0;
+}
+
+template <bool Residual>
+Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
+                       int seq, int out_dim, int in_dim, const float* residual,
+                       float* y) {
+    switch (w_type) {
+        case kTypeF32:
+            return to_status(launch_warp<F32Tile, Residual>(weight, x, seq, out_dim,
+                                                            in_dim, residual, y));
+        case kTypeQ4_0:
+            return to_status(launch_warp<Q4_0Block, Residual>(weight, x, seq, out_dim,
+                                                              in_dim, residual, y));
+        case kTypeQ4_1:
+            return to_status(launch_warp<Q4_1Block, Residual>(weight, x, seq, out_dim,
+                                                              in_dim, residual, y));
+        case kTypeQ5_K:
+            return to_status(launch_warp<Q5_KBlock, Residual>(weight, x, seq, out_dim,
+                                                              in_dim, residual, y));
+        case kTypeQ6_K:
+            return to_status(launch_warp<Q6_KBlock, Residual>(weight, x, seq, out_dim,
+                                                              in_dim, residual, y));
+        default:
+            return Status::Unsupported;
+    }
 }
 }  // namespace
 
@@ -202,23 +247,19 @@ bool linear_supports(std::int32_t w_type) {
 
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
               int out_dim, int in_dim, float* y) {
-    if (weight == nullptr || x == nullptr || y == nullptr || seq <= 0 || out_dim <= 0 ||
-        in_dim <= 0) {
+    if (!valid_linear_args(weight, x, y, seq, out_dim, in_dim)) {
         return Status::Error;
     }
-    switch (w_type) {
-        case kTypeF32:
-            return to_status(launch_warp<F32Tile>(weight, x, seq, out_dim, in_dim, y));
-        case kTypeQ4_0:
-            return to_status(launch_warp<Q4_0Block>(weight, x, seq, out_dim, in_dim, y));
-        case kTypeQ4_1:
-            return to_status(launch_warp<Q4_1Block>(weight, x, seq, out_dim, in_dim, y));
-        case kTypeQ5_K:
-            return to_status(launch_warp<Q5_KBlock>(weight, x, seq, out_dim, in_dim, y));
-        case kTypeQ6_K:
-            return to_status(launch_warp<Q6_KBlock>(weight, x, seq, out_dim, in_dim, y));
-        default:
-            return Status::Unsupported;
+    return dispatch_linear<false>(weight, w_type, x, seq, out_dim, in_dim, nullptr, y);
+}
+
+Status linear_residual(const void* weight, std::int32_t w_type, const float* x,
+                       int seq, int out_dim, int in_dim, const float* residual,
+                       float* y) {
+    if (residual == nullptr ||
+        !valid_linear_args(weight, x, y, seq, out_dim, in_dim)) {
+        return Status::Error;
     }
+    return dispatch_linear<true>(weight, w_type, x, seq, out_dim, in_dim, residual, y);
 }
 }  // namespace instinct::kernel::cuda

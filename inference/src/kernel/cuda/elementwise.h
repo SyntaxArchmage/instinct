@@ -9,6 +9,7 @@ Status sigmoid(const float* x, int size, float* out);
 Status silu(const float* x, int size, float* out);
 Status softplus(const float* x, int size, float* out);
 Status mul(const float* a, const float* b, int size, float* out);
+// General vector add; the block chains fuse this into linear_residual.
 Status residual_add(const float* a, const float* b, int size, float* out);
 // out[i] = value[i] * silu(gate[i]); out may alias either input.
 Status silu_mul(const float* value, const float* gate, int size, float* out);

@@ -147,7 +147,7 @@ bool DeviceGdnWorkspace::reserve(int seq, int hidden, int conv_channels, int d_i
     return normed.reserve(hidden_bytes) && qkv.reserve(conv_bytes) &&
            convolved.reserve(conv_bytes) && gated.reserve(inner_bytes) &&
            beta.reserve(head_bytes) && alpha.reserve(head_bytes) &&
-           o.reserve(inner_bytes) && projected.reserve(hidden_bytes);
+           o.reserve(inner_bytes);
 }
 
 kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
@@ -173,7 +173,6 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
     float* beta = static_cast<float*>(workspace->beta.data());
     float* alpha = static_cast<float*>(workspace->alpha.data());
     float* o = static_cast<float*>(workspace->o.data());
-    float* projected = static_cast<float*>(workspace->projected.data());
     float* window = static_cast<float*>(state->window.data());
     float* recurrent = static_cast<float*>(state->recurrent.data());
 
@@ -234,11 +233,8 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
         status = kc::silu_mul(o, gated, seq * dims.d_inner, gated);
     }
     if (status == kc::Status::Ok) {
-        status = kc::linear(weights.ssm_out.data(), weights.ssm_out.type(), gated, seq,
-                            dims.hidden, dims.d_inner, projected);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::residual_add(x, projected, seq * dims.hidden, out);
+        status = kc::linear_residual(weights.ssm_out.data(), weights.ssm_out.type(),
+                                     gated, seq, dims.hidden, dims.d_inner, x, out);
     }
     return defer.finish(status);
 }

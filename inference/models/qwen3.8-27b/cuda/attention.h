@@ -46,7 +46,6 @@ struct DeviceAttentionWorkspace {
     runtime::cuda::DeviceBuffer qg;
     runtime::cuda::DeviceBuffer q;
     runtime::cuda::DeviceBuffer attn;
-    runtime::cuda::DeviceBuffer projected;
     runtime::cuda::DeviceBuffer cos_table;
     runtime::cuda::DeviceBuffer sin_table;
     // Decode split-KV online-softmax partials; grow-only scratch.

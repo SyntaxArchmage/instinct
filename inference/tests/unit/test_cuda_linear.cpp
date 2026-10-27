@@ -36,6 +36,55 @@ void check_parity(const instinct::test::Bytes& weight, std::int32_t type, int ou
     instinct::test::expect_close(actual, expected, name);
 }
 
+void check_residual(const instinct::test::Bytes& weight, std::int32_t type, int out_dim,
+                    int in_dim, int seq, const char* name) {
+    const std::vector<float> x =
+        instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
+    const std::vector<float> residual =
+        instinct::test::pattern(static_cast<std::size_t>(seq) * out_dim, 3, 5, 17);
+    std::vector<float> product(static_cast<std::size_t>(seq) * out_dim);
+    CHECK(instinct::kernel::linear(weight.data(), type, x.data(), seq, out_dim, in_dim,
+                                   product.data()));
+    std::vector<float> expected(product.size());
+    for (std::size_t i = 0; i < product.size(); ++i) {
+        expected[i] = product[i] + residual[i];
+    }
+
+    instinct::test::DeviceBuffer device_weight;
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_residual;
+    instinct::test::DeviceBuffer device_y;
+    const std::size_t x_bytes = x.size() * sizeof(float);
+    const std::size_t y_bytes = expected.size() * sizeof(float);
+    CHECK(device_weight.allocate(weight.size()));
+    CHECK(device_x.allocate(x_bytes));
+    CHECK(device_residual.allocate(y_bytes));
+    CHECK(device_y.allocate(y_bytes));
+    CHECK(device_weight.upload(weight.data(), weight.size()));
+    CHECK(device_x.upload(x.data(), x_bytes));
+    CHECK(device_residual.upload(residual.data(), y_bytes));
+    CHECK(instinct::kernel::cuda::linear_residual(
+              device_weight.data(), type, static_cast<const float*>(device_x.data()),
+              seq, out_dim, in_dim,
+              static_cast<const float*>(device_residual.data()),
+              static_cast<float*>(device_y.data())) ==
+          instinct::kernel::cuda::Status::Ok);
+    std::vector<float> actual(expected.size());
+    CHECK(device_y.download(actual.data(), y_bytes));
+    instinct::test::expect_close(actual, expected, name);
+
+    // y may alias the residual buffer.
+    CHECK(device_residual.upload(residual.data(), y_bytes));
+    CHECK(instinct::kernel::cuda::linear_residual(
+              device_weight.data(), type, static_cast<const float*>(device_x.data()),
+              seq, out_dim, in_dim,
+              static_cast<const float*>(device_residual.data()),
+              static_cast<float*>(device_residual.data())) ==
+          instinct::kernel::cuda::Status::Ok);
+    CHECK(device_residual.download(actual.data(), y_bytes));
+    instinct::test::expect_close(actual, expected, name);
+}
+
 void check_linear() {
     constexpr int out_dim = 64;
     constexpr int in_dim = 256;
@@ -104,6 +153,30 @@ void check_linear() {
                      static_cast<std::size_t>(8) * 2048),
                  instinct::kernel::kTypeQ5_K, 8, 2048, 1,
                  "cuda linear q5_k lane full warp");
+    check_residual(weight, instinct::test::kQ4_0, out_dim, in_dim, seq,
+                   "cuda linear residual q4_0");
+    check_residual(instinct::test::f32_data(static_cast<std::size_t>(32) * 512, 7, 3),
+                   instinct::kernel::kTypeF32, 32, 512, 4,
+                   "cuda linear residual f32");
+    check_residual(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
+                   instinct::kernel::kTypeQ5_K, 8, 2048, 4,
+                   "cuda linear residual q5_k");
+    check_residual(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
+                   instinct::kernel::kTypeQ5_K, 8, 2048, 1,
+                   "cuda linear residual q5_k lane");
+
+    {
+        instinct::test::DeviceBuffer device_x;
+        instinct::test::DeviceBuffer device_y;
+        CHECK(device_x.allocate(static_cast<std::size_t>(seq) * in_dim *
+                                sizeof(float)));
+        CHECK(device_y.allocate(static_cast<std::size_t>(seq) * out_dim *
+                                sizeof(float)));
+        CHECK(instinct::kernel::cuda::linear_residual(
+                  weight.data(), instinct::test::kQ4_0,
+                  static_cast<const float*>(device_x.data()), seq, out_dim, in_dim,
+                  nullptr, static_cast<float*>(device_y.data())) == Status::Error);
+    }
 }
 }  // namespace
 

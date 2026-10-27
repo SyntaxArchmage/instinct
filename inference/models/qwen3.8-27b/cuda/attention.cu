@@ -123,8 +123,7 @@ bool DeviceAttentionWorkspace::reserve(int seq, int hidden, int q_dim, int half_
         static_cast<std::size_t>(seq) * hidden * sizeof(float);
     const std::size_t q_bytes = static_cast<std::size_t>(seq) * q_dim * sizeof(float);
     if (!normed.reserve(hidden_bytes) || !qg.reserve(2 * q_bytes) ||
-        !q.reserve(q_bytes) || !attn.reserve(q_bytes) ||
-        !projected.reserve(hidden_bytes)) {
+        !q.reserve(q_bytes) || !attn.reserve(q_bytes)) {
         return false;
     }
     if (half_rot > 0) {
@@ -201,7 +200,6 @@ kc::Status full_attention_block(const Config& config,
     float* qg = static_cast<float*>(workspace->qg.data());
     float* q = static_cast<float*>(workspace->q.data());
     float* attn = static_cast<float*>(workspace->attn.data());
-    float* projected = static_cast<float*>(workspace->projected.data());
     float* k_cache = static_cast<float*>(state->k.data());
     float* v_cache = static_cast<float*>(state->v.data());
     const float* cos_table = static_cast<const float*>(workspace->cos_table.data());
@@ -256,11 +254,8 @@ kc::Status full_attention_block(const Config& config,
                                          dims.head_dim, 2 * dims.head_dim, attn);
     }
     if (status == kc::Status::Ok) {
-        status = kc::linear(weights.wo.data(), weights.wo.type(), attn, seq,
-                            dims.hidden, q_dim, projected);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::residual_add(x, projected, seq * dims.hidden, out);
+        status = kc::linear_residual(weights.wo.data(), weights.wo.type(), attn, seq,
+                                     dims.hidden, q_dim, x, out);
     }
     return defer.finish(status);
 }

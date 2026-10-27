@@ -53,7 +53,7 @@ bool DeviceMlpWorkspace::reserve(int seq, int hidden, int ffn) {
     const std::size_t ffn_bytes =
         static_cast<std::size_t>(seq) * ffn * sizeof(float);
     return normed.reserve(hidden_bytes) && gate.reserve(ffn_bytes) &&
-           up.reserve(ffn_bytes) && projected.reserve(hidden_bytes);
+           up.reserve(ffn_bytes);
 }
 
 kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weights,
@@ -65,12 +65,10 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
     const int hidden = static_cast<int>(config.embedding_length);
     const int ffn = static_cast<int>(config.feed_forward_length);
     if (!workspace->reserve(seq, hidden, ffn)) return kc::Status::Error;
-    const int hidden_elements = seq * hidden;
     const int ffn_elements = seq * ffn;
     float* normed = static_cast<float*>(workspace->normed.data());
     float* gate = static_cast<float*>(workspace->gate.data());
     float* up = static_cast<float*>(workspace->up.data());
-    float* projected = static_cast<float*>(workspace->projected.data());
 
     kc::DeferSync defer;
     kc::Status status = kc::rms_norm(
@@ -88,11 +86,8 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
         status = kc::silu_mul(up, gate, ffn_elements, up);
     }
     if (status == kc::Status::Ok) {
-        status = kc::linear(weights.down.data(), weights.down.type(), up, seq, hidden,
-                            ffn, projected);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::residual_add(x, projected, hidden_elements, out);
+        status = kc::linear_residual(weights.down.data(), weights.down.type(), up, seq,
+                                     hidden, ffn, x, out);
     }
     return defer.finish(status);
 }
