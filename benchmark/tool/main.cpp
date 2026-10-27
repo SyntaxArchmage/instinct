@@ -2,11 +2,14 @@
 //
 //   benchmark-tool compare <actual.f32> <expected.f32>
 //       [--atol V] [--rtol V] [--exact] [--top1]
+//   benchmark-tool tokens <actual.i32> <expected.i32>
 //
 // Raw f32 dumps are compared element-wise with |a-b| <= atol + rtol*|b|.
 // --exact compares the raw bytes instead. --top1 reports argmax/margin for both
-// buffers and makes an argmax mismatch fail the comparison. Exit code 0 means
-// the buffers match, 1 means they do not, 2 means a usage or I/O error.
+// buffers and makes an argmax mismatch fail the comparison. `tokens` compares
+// i32 token sequences and reports their equal leading prefix, so a shorter
+// sequence that hits EOS is not a size error. Exit code 0 means the buffers
+// match, 1 means they do not, 2 means a usage or I/O error.
 
 #include "benchmark/compare.h"
 
@@ -26,7 +29,8 @@ namespace {
 void usage() {
     std::fprintf(stderr,
                  "usage: benchmark-tool compare <actual.f32> <expected.f32> "
-                 "[--atol V] [--rtol V] [--exact] [--top1]\n");
+                 "[--atol V] [--rtol V] [--exact] [--top1]\n"
+                 "       benchmark-tool tokens <actual.i32> <expected.i32>\n");
 }
 
 bool parse_tolerance(const char* text, double* value) {
@@ -94,16 +98,58 @@ Top1 top1(const std::vector<float>& values) {
     return result;
 }
 
+int compare_tokens(const char* actual_path, const char* expected_path) {
+    std::string error;
+    std::vector<std::int32_t> actual;
+    std::vector<std::int32_t> expected;
+    if (!read_dump(actual_path, &actual, &error) ||
+        !read_dump(expected_path, &expected, &error)) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return 2;
+    }
+    const benchmark::TokenDiff diff = benchmark::compare_token_sequences(
+        actual.data(), actual.size(), expected.data(), expected.size());
+    std::printf("tokens=%zu expected_tokens=%zu matched_prefix=%zu %s\n",
+                diff.actual_size, diff.expected_size, diff.matched_prefix,
+                diff.same ? "MATCH" : "MISMATCH");
+    // Only the divergence needs reading: a whole-stream dump is unreadable for
+    // long generations and tells nothing beyond matched_prefix.
+    if (!diff.same) {
+        constexpr std::size_t kContext = 3;
+        const std::size_t first = diff.matched_prefix > kContext ? diff.matched_prefix - kContext : 0;
+        for (const bool is_actual : {true, false}) {
+            const std::vector<std::int32_t>& stream = is_actual ? actual : expected;
+            const std::size_t last = std::min(stream.size(), diff.matched_prefix + kContext);
+            std::fputs(is_actual ? "actual:" : "expected:", stdout);
+            for (std::size_t i = first; i < last; ++i) {
+                std::printf(is_actual && i == diff.matched_prefix ? " [%d]" : " %d", stream[i]);
+            }
+            std::printf("\n");
+        }
+    }
+    return diff.same ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 4 || std::strcmp(argv[1], "compare") != 0) {
+    if (argc < 4) {
         usage();
         return 2;
     }
-
     const char* actual_path = argv[2];
     const char* expected_path = argv[3];
+    if (std::strcmp(argv[1], "tokens") == 0) {
+        if (argc != 4) {
+            usage();
+            return 2;
+        }
+        return compare_tokens(actual_path, expected_path);
+    }
+    if (std::strcmp(argv[1], "compare") != 0) {
+        usage();
+        return 2;
+    }
     double atol = 0.0;
     double rtol = 0.0;
     bool exact = false;

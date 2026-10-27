@@ -34,6 +34,7 @@ struct RunOptions {
     long eos_token = -1;
     bool stream = false;
     const char* logits_out = nullptr;
+    const char* tokens_out = nullptr;
     long benchmark_steps = 0;
     long prefill_chunk = instinct::frontend::kDefaultPrefillChunk;
 };
@@ -51,8 +52,18 @@ void usage() {
         "  --eos ID             default: model EOS; -1 disables\n"
         "  --stream             print each generated token as it is sampled\n"
         "  --logits-out FILE    dump last-token logits and exit (parity mode)\n"
+        "  --tokens-out FILE    greedy-generate --max-new-tokens and dump token IDs\n"
         "  --benchmark N        prefill the prompt, then time N decode steps\n"
-        "  --prefill-chunk N    chunk for --benchmark/--logits-out (default 64)\n");
+        "  --prefill-chunk N    chunk for --benchmark/--logits-out/--tokens-out (default 64)\n");
+}
+
+// Writes a raw dump; the parity tools read these files back verbatim.
+bool write_raw(const char* path, const void* data, std::size_t bytes) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(static_cast<const char*>(data), static_cast<std::streamsize>(bytes));
+    output.close();
+    if (!output) std::fprintf(stderr, "error: cannot write %s\n", path);
+    return static_cast<bool>(output);
 }
 
 bool parse_long(const char* text, long min, long max, long* value) {
@@ -132,24 +143,28 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
             return 1;
         }
         const std::vector<float>& logits = session.logits();
-        std::ofstream output(options.logits_out, std::ios::binary | std::ios::trunc);
-        output.write(reinterpret_cast<const char*>(logits.data()),
-                     static_cast<std::streamsize>(logits.size()) * sizeof(float));
-        output.close();
-        if (!output) {
-            std::fprintf(stderr, "error: cannot write %s\n", options.logits_out);
+        if (!write_raw(options.logits_out, logits.data(), logits.size() * sizeof(float))) {
             return 1;
         }
         std::printf("logits: %zu floats -> %s\n", logits.size(), options.logits_out);
         return 0;
     }
 
+    // --tokens-out dumps a greedy token stream for `benchmark-tool tokens`
+    // against the llama.cpp reference, so it runs the same generate() path as
+    // serving with sampler parameters pinned to greedy.
+    const bool dump_tokens = options.tokens_out != nullptr;
     const instinct::frontend::GenerateRequest request{
         tokens.data(), static_cast<int>(tokens.size()),
         static_cast<int>(options.max_new_tokens),
         static_cast<std::int32_t>(options.eos_token),
-        {static_cast<float>(options.temperature), static_cast<int>(options.top_k),
-         static_cast<float>(options.top_p), options.seed}};
+        dump_tokens
+            ? instinct::frontend::kGreedySampling
+            : instinct::frontend::SamplingParams{
+                  static_cast<float>(options.temperature),
+                  static_cast<int>(options.top_k),
+                  static_cast<float>(options.top_p), options.seed},
+        static_cast<int>(options.prefill_chunk)};
     const auto print_step = [](const instinct::frontend::StepResult& step) {
         std::printf("stream: %d %.6f%s\n", step.token, step.logprob,
                     step.done ? " done" : "");
@@ -163,6 +178,15 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
     if (!result) {
         std::fprintf(stderr, "generate: %s\n", error.c_str());
         return 1;
+    }
+    if (options.tokens_out != nullptr) {
+        if (!write_raw(options.tokens_out, result->tokens.data(),
+                       result->tokens.size() * sizeof(std::int32_t))) {
+            return 1;
+        }
+        std::printf("tokens: %zu ids -> %s\n", result->tokens.size(),
+                    options.tokens_out);
+        return 0;
     }
 
     std::printf("prompt:");
@@ -234,6 +258,9 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--logits-out") == 0) {
             options.logits_out = value();
             if (options.logits_out == nullptr) return invalid();
+        } else if (std::strcmp(option, "--tokens-out") == 0) {
+            options.tokens_out = value();
+            if (options.tokens_out == nullptr) return invalid();
         } else if (std::strcmp(option, "--benchmark") == 0) {
             if (!parse_long(value(), 1, 1 << 20, &options.benchmark_steps)) {
                 return invalid();
@@ -256,8 +283,22 @@ int main(int argc, char** argv) {
         usage();
         return 2;
     }
-    if (options.benchmark_steps > 0 && options.logits_out != nullptr) {
-        std::fprintf(stderr, "error: --benchmark and --logits-out are exclusive\n");
+    if (options.benchmark_steps > 0 &&
+        (options.logits_out != nullptr || options.tokens_out != nullptr)) {
+        std::fprintf(stderr,
+                     "error: --benchmark is exclusive with --logits-out/--tokens-out\n");
+        return 2;
+    }
+    if (options.logits_out != nullptr && options.tokens_out != nullptr) {
+        std::fprintf(stderr, "error: --logits-out and --tokens-out are exclusive\n");
+        return 2;
+    }
+    if (options.tokens_out != nullptr &&
+        (options.stream || options.temperature != 0.0 || options.top_k != 0 ||
+         options.top_p != 1.0 || options.seed != 0)) {
+        std::fprintf(stderr,
+                     "error: --tokens-out generates greedily and rejects "
+                     "--stream/--temperature/--top-k/--top-p/--seed\n");
         return 2;
     }
 

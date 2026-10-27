@@ -120,6 +120,16 @@ void check_chunked_prefill(const Model& model, const Config& config) {
         CHECK(session.position() == 5);
     }
 
+    // generate() carries the same chunk size, so the whole serving path (not
+    // just prefill) is chunk-invariant.
+    const GenerateRequest chunked{prompt, 5, 4, -1, instinct::frontend::kGreedySampling, 1};
+    const GenerateRequest whole{prompt, 5, 4, -1, instinct::frontend::kGreedySampling, 64};
+    const auto chunked_result = generate(model, chunked, &error);
+    const auto whole_result = generate(model, whole, &error);
+    CHECK(chunked_result.has_value());
+    CHECK(whole_result.has_value());
+    CHECK(chunked_result->tokens == whole_result->tokens);
+
     Session<Model> bad(model, 1, -1, instinct::frontend::kGreedySampling);
     CHECK(!bad.prefill(nullptr, 1, true, &error));
 }
@@ -232,6 +242,9 @@ void check_errors(const Model& model, const Config& config) {
     CHECK(!generate(model, GenerateRequest{prompt, 2, 0, -1, {1.0f, 0, 1.0f, 0}}, &error));
     CHECK(!generate(model, GenerateRequest{prompt, 2, 1, -1, {-1.0f, 0, 1.0f, 0}}, &error));
     CHECK(error.find("temperature") != std::string::npos);
+    CHECK(!generate(model, GenerateRequest{prompt, 2, 1, -1, instinct::frontend::kGreedySampling, 0},
+                    &error));
+    CHECK(error.find("prefill_chunk") != std::string::npos);
 
     const std::int32_t bad_prompt[2] = {1, static_cast<std::int32_t>(config.vocab_size)};
     CHECK(!generate(model, GenerateRequest{bad_prompt, 2, 1, -1, {1.0f, 0, 1.0f, 0}},

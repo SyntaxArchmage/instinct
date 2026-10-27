@@ -15,7 +15,7 @@
 | [06-finetune-landscape.md](06-finetune-landscape.md) | consumer GPU fine-tune 竞品；**peak VRAM 优先**；当前 Unsloth，终态 self-built fixed trainer | decided |
 | [07-repo-layout.md](07-repo-layout.md) | repo 目录结构（含 `rsi/trajectory`、`harness/`、`benchmark/`）、所有权、十一条不变量、RSI 演进压力 | decided |
 | [08-kernel-module.md](08-kernel-module.md) | kernel module：单一 C ABI + 函数表 backend、目录、算子集、导入前沿实现的统一方式 | decided |
-| [09-benchmark-tool.md](09-benchmark-tool.md) | benchmark 作为 tool：`instinct_benchmark` 库 + `benchmark-tool`，tests 直接引用其接口做算子级精度对比 | decided |
+| [09-benchmark-tool.md](09-benchmark-tool.md) | benchmark 作为 tool：`instinct_benchmark` 库 + `benchmark-tool`（`compare`/`tokens`），logits 与 greedy generation parity，tests 直接引用其接口做算子级精度对比 | decided |
 | [10-weight-binding.md](10-weight-binding.md) | GGUF tensor name → block 权重：block 矩阵 quantized view，norm/小向量 f32；主层 only，MTP 后续 | decided |
 | [11-prefill-forward.md](11-prefill-forward.md) | forward：embedding → 64 blocks → final norm → lm_head；prefill + dense KV cache / GDN state 的 decode | decided |
 | [12-sampler.md](12-sampler.md) | sampler：greedy / temperature / top-k / top-p，单序列 CPU reference；inverse CDF | decided |
@@ -42,8 +42,9 @@
 - paged KV / block manager、eviction、batched decode（见 11）？
 - binding/residency 策略是否上移到 runtime driver（见 11）？
 - tied embedding 的支持方式（见 11）？
-- logits parity 的多 quant 覆盖与按 prompt 的容差表，以及 `llama-logits --gpu-layers`、
-  KL / top-10 指标与 margin-gated top-1（见 09）？
+- logits / generation parity 的多 quant 覆盖与按 prompt 的容差表，以及
+  `llama-logits --gpu-layers`、KL / top-10 指标与 margin-gated top-1（见 09）？
+- reference 的 build-flag（-O2/-O3）sensitivity 如何钉住（见 09）？
 - repetition / min-p / logit bias 是否加入 sampler（见 12）？
 - sampler 的 RNG state 迁移、跨平台 determinism、top-p 排序优化与 batched sampling（见 12）？
 - OpenAI-compatible schema 何时接入（见 16）？

@@ -78,4 +78,19 @@ Diff compare_floats(const float* a, const float* b, std::size_t n, double atol, 
     return diff;
 }
 
+TokenDiff compare_token_sequences(const std::int32_t* actual, std::size_t actual_size,
+                                  const std::int32_t* expected,
+                                  std::size_t expected_size) {
+    TokenDiff diff;
+    diff.actual_size = actual_size;
+    diff.expected_size = expected_size;
+    const std::size_t shorter = std::min(actual_size, expected_size);
+    while (diff.matched_prefix < shorter &&
+           actual[diff.matched_prefix] == expected[diff.matched_prefix]) {
+        ++diff.matched_prefix;
+    }
+    diff.same = actual_size == expected_size && diff.matched_prefix == actual_size;
+    return diff;
+}
+
 }  // namespace benchmark

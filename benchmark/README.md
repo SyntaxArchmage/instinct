@@ -9,6 +9,8 @@
 | `tool/` | `benchmark-tool` CLI + `llama-logits`（reference dump backend） |
 | `tests/` | reference 自身的标量校验（`benchmark.reference`） |
 | `compare_logits.sh` | 端到端 last-token logits parity workflow |
+| `compare_generation.sh` | 端到端 greedy generation（token 流）parity workflow |
+| `parity_common.sh` | 两个 parity workflow 的共享 preamble |
 | `compare_throughput.sh` | matched-protocol engine vs llama.cpp throughput 对比 |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（prefill/decode smoke） |
 | `results/` | 输出，gitignored |
@@ -106,7 +108,8 @@ reference 自身的正确性由 `benchmark/tests` 校验。生产 target 不依�
 | dequant | **bitwise**（memcmp） | 与 `ggml` 的 `dequantize_row_*` 逐字节一致 |
 | 单算子 | ULP / 相对误差 | 与 llama.cpp CPU reference 对齐 |
 | block 输出 | 绝对/相对容差 | fp32 下 max abs diff |
-| 最终 logits | 容差 + top-1 一致 | `compare_logits.sh`；argmax 相同 |
+| 最终 logits | 容差 + top-1 一致 | `compare_logits.sh`；分层口径见 09 §6 |
+| token 流 | `matched_prefix` | `compare_generation.sh`；见 09 §7 |
 
 **不承诺跨实现 bitwise**：summation order、FMA、SIMD 与 exp/cos 实现不同，独立实现的浮点结果
 天然不同。整模型 bitwise 只在共享同一份 kernel 代码时成立，这与 kernel module「导入多元实现」
@@ -137,4 +140,19 @@ logits，然后由 `benchmark-tool compare --top1` 裁决 tolerance 与 argmax�
 `KEEP=1` 会把 dump 留在 `benchmark/results/logits/`；`PREFILL_CHUNK` 控制 engine 的
 分块 prefill。长 prompt 的容差口径与基线见
 [`docs/design/09-benchmark-tool.md`](../docs/design/09-benchmark-tool.md) §6，不在此重复。
+
+## 端到端 generation parity
+
+logits 只覆盖一个位置；generation 覆盖连续 decode 的 KV/GDN state：
+
+```bash
+BACKEND=cuda INFERENCE_BUILD_DIR=build-cuda \
+  benchmark/compare_generation.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  "$(seq -s, 1 128)" 16
+```
+
+engine 用 `--max-new-tokens N --tokens-out FILE` 走 `generate()` 的 greedy 路径，
+reference 用 `llama-logits --gen-tokens N --gen-out FILE`（到 EOS 提前停止），
+`benchmark-tool tokens` 打印 `matched_prefix`。口径与读数见
+[`09`](../docs/design/09-benchmark-tool.md) §7。
 

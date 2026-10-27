@@ -247,6 +247,32 @@ void check_gdn() {
     expect_close(actual_state, expected_state, "reference gdn state", 1e-5, 1e-5);
 }
 
+void check_token_sequences() {
+    const std::int32_t a[] = {1, 2, 3};
+    const std::int32_t b[] = {1, 2, 3};
+    const auto same = benchmark::compare_token_sequences(a, 3, b, 3);
+    CHECK(same.same);
+    CHECK(same.matched_prefix == 3);
+    CHECK(same.actual_size == 3 && same.expected_size == 3);
+
+    // A prefix match that diverges later is not `same` but keeps the prefix.
+    const std::int32_t c[] = {1, 2, 4};
+    const auto diverged = benchmark::compare_token_sequences(a, 3, c, 3);
+    CHECK(!diverged.same);
+    CHECK(diverged.matched_prefix == 2);
+
+    // A shorter actual stream (EOS early) reports its own length, not an error.
+    const std::int32_t short_stream[] = {1, 2};
+    const auto truncated = benchmark::compare_token_sequences(short_stream, 2, b, 3);
+    CHECK(!truncated.same);
+    CHECK(truncated.matched_prefix == 2);
+    CHECK(truncated.actual_size == 2 && truncated.expected_size == 3);
+
+    const auto empty = benchmark::compare_token_sequences(nullptr, 0, nullptr, 0);
+    CHECK(empty.same);
+    CHECK(empty.matched_prefix == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -256,6 +282,7 @@ int main() {
         check_attention();
         check_conv1d();
         check_gdn();
+        check_token_sequences();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;

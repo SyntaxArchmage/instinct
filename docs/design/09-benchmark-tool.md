@@ -24,6 +24,8 @@ benchmark/
   llama_cpp.ref                  # 固定的 llama.cpp commit
   setup_llama_cpp.sh             # 克隆 / 构建；BUILD=0 只拉源码
   compare_logits.sh              # 端到端 logits parity workflow
+  compare_generation.sh          # 端到端 greedy generation（token 流）parity workflow
+  parity_common.sh               # 两个 parity workflow 的共享 preamble
   compare_throughput.sh          # matched-protocol engine vs llama.cpp throughput
   include/benchmark/
     compare.h        # bitwise / tolerance 比较，返回 Diff
@@ -45,10 +47,12 @@ benchmark/
   时才 add_subdirectory 根目录并链接 `llama`，供 `llama-logits` 使用。
 - `instinct_benchmark_test`：INTERFACE target，携带 include path 与
   `INSTINCT_HAVE_BENCHMARK`；测试只 link 它，不各自复制编译定义。
-- `benchmark-tool`：public tool，当前只有 `compare` 子命令；性能基线与 matched
-  comparison 留给脚本，不新增 `baseline` 子命令。
+- `benchmark-tool`：public tool，子命令 `compare`（f32）与 `tokens`（i32 token 流）；
+  性能基线与 matched comparison 留给脚本，不新增 `baseline` 子命令。
 - `llama-logits`：reference dump backend，不是第二个 public tool；`compare_logits.sh`
-  用它和 engine 的 `--logits-out` 产出 raw f32，再交给 `benchmark-tool compare`。
+  用它和 engine 的 `--logits-out` 产出 raw f32 交给 `benchmark-tool compare`，
+  `compare_generation.sh` 用它和 `--tokens-out` 产出 token 流交给
+  `benchmark-tool tokens`。
 - `baseline/*.sh` 保留：性能基线仍是脚本，`llama_cpp.sh` 调用 `llama-bench`，
   `instinct.sh` 用 `instinct-cli --benchmark` 记录 engine prefill/decode smoke
   （backend/prompt/chunk/decode/reps 写入 meta）。`compare_throughput.sh` 是
@@ -102,7 +106,8 @@ bool gdn(const float* q, const float* k, const float* v, const float* gate,
 | conv1d | `ggml_ssm_conv` | 相对误差 |
 | gated delta net | `ggml_gated_delta_net` | 相对误差 |
 | gated RMSNorm（norm × silu） | `ggml_rms_norm` + `ggml_silu` + `ggml_mul` | 相对误差 |
-| 整模型 last-token logits | llama.cpp `llama_decode` | 容差 + top-1（`compare_logits.sh`） |
+| 整模型 last-token logits | llama.cpp `llama_decode` | 容差 + top-1（`compare_logits.sh`，§6） |
+| 整模型 greedy token 流 | llama.cpp `llama_sampler_init_greedy` + `llama_decode` | `matched_prefix`（`compare_generation.sh`，§7） |
 
 attention 不用 `ggml_flash_attn_ext`：reference 要固定 scale、causal mask 与 GQA repeat 的
 确切语义，显式组合 `mul_mat` → `scale` → `diag_mask_inf` → `soft_max` → `mul_mat` 才与
@@ -114,7 +119,8 @@ quantized linear 的 reference 必须先用 `dequantize_row_*` 展开成 F32，�
 不是 inference 的 exact-f32-activation 语义；它只能作为 tolerance 参考，不能作为
 bitwise oracle。
 
-采样（sampler）不算算子：它依赖 RNG 与采样链，由端到端 compare 按 top-1/分布验证。
+采样（sampler）不算算子：它依赖 RNG 与采样链，由端到端 compare 按 top-1/分布验证；
+greedy 的 token 流由 §7 的 generation parity 覆盖。
 
 ### 4. 测试如何引用
 
@@ -143,6 +149,9 @@ CHECK(diff.exact);
 
 - `INSTINCT_WITH_BENCHMARK`（默认 OFF）。开启时要求 `third_party/llama.cpp` 存在。
 - 默认 benchmark build 只加 `ggml`（CPU），reference 库与 operator parity tests 只需它。
+- E2E 子树强制 `CMAKE_BUILD_TYPE=Release` 与 `GGML_NATIVE=ON`：reference 的 logits
+  随 CPU 代码路径变化（同源 -O2/-O3 在 79/80 token 上给出不同 argmax），所以 parity
+  数字必须在固定构建下测量；`llama-logits` 打印 `llama_build:` 记录它自己的构建类型。
 - `INSTINCT_WITH_BENCHMARK_E2E`（默认 OFF，需同时开 benchmark）额外 add_subdirectory
   llama.cpp 根目录并构建 `llama-logits`；它不是 standalone build，tools/tests/examples/
   server 默认 OFF，只强制 `GGML_CUDA=OFF`。
@@ -198,91 +207,120 @@ build-bench/benchmark/benchmark-tool compare \
 ```
 
 基线（smoke-level：单 prompt、单 quant、单次测量；Qwen3.8-27B Q4_0，tokens `1,2,3,4`）：
-max_rel=740.96（接近 0 的 expected，用 atol 兜底），默认 atol=0.25 / rtol=1e-3 下
-0 mismatches；CPU 与 CUDA 的完整读数见下表 1..4 行。
+默认 atol=0.25 / rtol=1e-3 下 0 mismatches，max_rel=3228（接近 0 的 expected，用 atol
+兜底）；完整读数见下表 1..4 行。
 
-长 prompt 覆盖（chunked prefill、KV/GDN state 与长位置 RoPE；同 quant、同 reference）：
+reference 的构建被钉在 `benchmark/CMakeLists.txt`（E2E 子树强制 `CMAKE_BUILD_TYPE=Release`
+与 `GGML_NATIVE=ON`），`llama-logits` 打印它自己的 `llama_build:`。下表就是这个
+pinned Release reference 的读数：
 
-| tokens | top1 (engine / llama cpu / llama gpu) | max_abs engine cpu↔cuda | max_abs llama cpu↔gpu | max_abs engine↔llama cpu | max_abs engine↔llama gpu |
-|---|---|---|---|---|---|
-| 1..4 | 5 (1.118) / 5 (1.104) / 5 (1.027) | 0.00002 | 0.430 | 0.227 | 0.308 |
-| 1..64 | 1 (3.286) / 1 (3.138) / 1 (3.216) | 0.00003 | 0.421 | 0.264 | 0.347 |
-| 1..79 | 59656 (0.221) / **62290 (0.007)** / 59656 (0.427) | 0.00005 | 0.910 | 0.521 | 0.832 |
-| 1..80 | 5259 (0.328) / 5259 (1.433) / **56077 (0.233)** | 0.00008 | 1.670 | 2.515 | 1.540 |
-| 1..100 | 158752 (0.722) / 158752 (0.733) / 158752 (0.101) | 0.00003 | 1.264 | 0.835 | 1.514 |
-| 1..128 | 222 (4.762) / 222 (4.587) / 222 (5.120) | 0.00002 | 0.604 | 0.255 | 0.518 |
-
-括号内是 top-1 margin。`llama gpu` 来自同一个 pinned commit 的 CUDA 构建（temporary
-`n_gpu_layers=99` 的 dump，未进 repo），只用于界定 reference 自身的 backend spread。
-
-同一批 dump 的分布级指标（top-1 之外的判别力）：
-
-| tokens | KL engine↔llama cpu | KL engine↔llama gpu | KL llama gpu↔cpu | KL engine cpu↔cuda |
-|---|---|---|---|---|
-| 1..4 | 5.4e-04 | 1.5e-03 | 2.1e-03 | 8.2e-12 |
-| 1..64 | 7.1e-04 | 6.2e-04 | 7.1e-04 | 6.7e-12 |
-| 1..79 | 6.4e-03 | 9.4e-03 | 2.5e-02 | 6.6e-13 |
-| 1..80 | 2.4e-01 | 4.6e-02 | 3.0e-01 | 4.4e-10 |
-| 1..100 | 2.1e-02 | 1.0e-01 | 6.1e-02 | 1.8e-11 |
-| 1..128 | 5.4e-04 | 1.7e-03 | 3.5e-03 | 2.5e-12 |
-
-跨实现 KL 与 llama.cpp 自身 backend 间的 KL 同量级（80 token 时 reference 内部
-3.0e-01 甚至更大）；engine 自身 cpu↔cuda 的 KL 在 1e-12..1e-10。
+| tokens | top1 (engine / ref) | margin (engine / ref) | eng cpu↔cuda max_abs | eng↔ref max_abs | KL eng cpu↔cuda | KL eng↔ref |
+|---|---|---|---|---|---|---|
+| 1..4 | 5 / 5 | 1.118 / 1.197 | 0.00002 | 0.234 | 8.2e-12 | 7.4e-04 |
+| 1..64 | 1 / 1 | 3.286 / 3.144 | 0.00003 | 0.228 | 6.7e-12 | 1.0e-03 |
+| 1..79 | 59656 / 59656 | 0.221 / 0.032 | 0.00005 | 0.481 | 6.6e-13 | 4.3e-03 |
+| 1..80 | 5259 / 5259 | 0.328 / 0.794 | 0.00008 | 2.089 | 4.4e-10 | 9.1e-02 |
+| 1..100 | 158752 / 158752 | 0.722 / 0.711 | 0.00003 | 0.936 | 1.8e-11 | 2.2e-02 |
+| 1..128 | 222 / 222 | 4.762 / 4.593 | 0.00002 | 0.308 | 2.5e-12 | 6.0e-04 |
 
 ```bash
 BACKEND=cuda INFERENCE_BUILD_DIR=build-cuda \
   benchmark/compare_logits.sh <model.gguf> "$(seq -s, 1 128)" 0.3 1e-3
 ```
 
-读数（engine 内部一致、reference 内部不一致）：
+读数：
 
-- engine 自己的 CPU 与 CUDA 在所有长度上都在上表第一列的量级（差异比任何跨实现差异
-  小 3–4 个数量级）；chunked prefill 与单批 forward 在 CPU 上 byte-identical，在
-  CUDA 上只在 chunk=1 时差 4.8e-6（单 token tile 的 reduction 顺序）。所以长 prompt
+- engine 自己的 CPU 与 CUDA 在所有长度上 max_abs ≤ 8e-5、KL ≤ 1e-9，比跨实现差异
+  （0.23 起）小 4 个数量级；chunked prefill 与单批 forward 在 CPU 上 byte-identical，
+  在 CUDA 上只在 chunk=1 时差 4.8e-6（单 token tile 的 reduction 顺序）。所以长 prompt
   的差异不是 engine 的 KV/GDN state 延续或分块逻辑。
-- **llama.cpp 自己的 CPU 与 CUDA 实现之间就相差 0.42–1.67**，且比 engine↔llama 的差
-  还大或在同一量级。`max_abs` 因此是 LLM 采样路径的 prompt-dependent 量，不是某个
-  tolerance 可以参考的稳定上界。
-- 4..128 中 top-1 只有两处不一致（79/80 token），两次都是 margin 很小的那一方在
-  reference 的两个 backend 之间自己翻转。
+- engine↔ref 的 max_abs 在 0.23–2.09 之间随 prompt 变化，但 top-1 与 margin 在全部
+  长度上都一致；KL 在 7e-4–9e-2。这是两套完全不同实现（量化 activation vec_dot vs
+  dequantized/fused dot、不同的 GDN/attention、不同 build）的正常量级。
+- 同一批 prompt 上，**llama.cpp 自身**也有 0.17–1.67 的 spread：CPU -O2 vs -O3、
+  同一 Release 的 CPU vs CUDA、以及两个独立 build tree。跨实现的 0.23–2.09 落在这个
+  区间内，因此它不是 engine 单方面的偏差。
 
 因此验收口径按层次写：
 
-1. engine 内部（cpu vs cuda）：`max_abs ≤ 1e-4`，超限即视为 bug。当前没有自动检查，
-   靠对同一 prompt 跑两个 backend 后比 dump。
-2. engine↔llama：`benchmark-tool` 目前只有 `--top1`（argmax + margin）与 atol，没有
-   KL / top-10 模式，脚本的 exit code 仍是「任一 element 超 atol 或 argmax 不同即
-   失败」的机械判据。判读规则是人的读数口径：**只有 expected margin 明显大于上表的
-   backend spread 时**，top-1 一致才有判别力；margin 小于 spread 的 prompt 只记录
-   margin，MISMATCH 不视为回归。把这条规则变成 tool 的 flag 见 OPEN。
+1. engine 内部（cpu vs cuda）：`max_abs ≤ 1e-4`、KL ≤ 1e-8，超限即视为 bug。当前没有
+   自动检查，靠对同一 prompt 跑两个 backend 后比 dump。
+2. engine↔ref：`benchmark-tool` 只有 `--top1`（argmax + margin）与 atol，没有 KL /
+   top-10 模式，脚本 exit code 仍是「任一 element 超 atol 或 argmax 不同即失败」的机械
+   判据。**判读规则**是人的读数口径：top-1 一致只有在 ref margin 明显大于 ref 自身的
+   spread 时才有判别力；margin 很小的 prompt 只记录 margin 与 KL，MISMATCH 不视为回归。
+   把这条规则做成 tool flag 见 OPEN。
 3. atol 只用于固定 prompt 的回归——每个 prompt 用自己的表内基线；**没有全局 atol
-   适用于任意 prompt**，默认 0.25 只对应 4-token baseline。
+   适用于任意 prompt**，默认 0.25 只对应 4-token baseline（该行 max_abs=0.234）。
 
-上表的 llama gpu spread 是临时 binary 得到的，pinned commit 或 GPU 变化后需要重测；
-把 `llama-logits --gpu-layers` 做成一等选项（E2E build 目前强制 `GGML_CUDA=OFF`）、
-把 KL / top-10 指标加进 `benchmark-tool`、以及把第 2 层的 margin 规则做成 tool flag，
-都留在 OPEN。
+ref 的 spread 依赖编译选项：pinned commit、编译器、`CMAKE_BUILD_TYPE` 或
+`GGML_NATIVE` 变化后需要重测。E2E build 目前强制 `GGML_CUDA=OFF`，GPU reference 要
+单独构建；`llama-logits --gpu-layers` 做成一等选项、KL / top-10 指标、margin-gated
+top-1 都留在 OPEN。
 
-差异来源：llama.cpp 用自己的量化 activation path（Q4_0 vec_dot，activation 也被量化）
-与它自己的 GDN/attention 实现；CPU engine 是 dequantized f32 + 朴素 dot，CUDA engine
-是 fused quant dot + warp reduction；llama.cpp 的 CPU 与 CUDA backend 又是两套实现。
-summation order/FMA/activation 精度都不同，因此不承诺单一容差（bitwise 的边界见 §7）。
+差异来源：llama.cpp 用自己的量化 activation path（Q4_0 vec_dot，activation 也被量化）、
+它自己的 GDN/attention 实现，且 CPU 代码路径随 -O2/-O3 变化；CPU engine 是 dequantized
+f32 + 朴素 dot，CUDA engine 是 fused quant dot + warp reduction。因此不承诺单一容差
+（bitwise 的边界见 §9）。
+
+### 7. 端到端 greedy generation parity
+
+tokenizer 未落地前，logits parity 只能看一个位置；generation parity 看整条序列，能
+暴露 KV/GDN state 在连续 decode 中的漂移。
+
+```bash
+BACKEND=cuda INFERENCE_BUILD_DIR=build-cuda \
+  benchmark/compare_generation.sh <model.gguf> <token,ids> <n_tokens>
+# 等价的两条 leg：
+#   instinct-cli --tokens ... --max-new-tokens N --tokens-out ours.i32
+#   llama-logits --tokens ... --gen-tokens N --gen-out llama.i32
+#   benchmark-tool tokens ours.i32 llama.i32
+```
+
+- engine 侧走 `generate()`（与 serving 同一条 chunked prefill + step 路径，sampler 固定
+  为 greedy），EOS 用模型自带的 `tokenizer.ggml.eos_token_id`；reference 侧用
+  llama.cpp 自己的 `llama_sampler_init_greedy()`，到 EOS 提前停止。
+- `benchmark-tool tokens` 比较 i32 序列，报告 `matched_prefix` 并只打印分叉前后的
+  几个 token；长度不同不算 I/O 错误（一方先 EOS 是合法结果）。
+
+对 pinned Release reference 的读数（4..128 token prompt，16 token greedy，`n/m` =
+前缀一致 n 个后分叉）：
+
+| prompt | eng cpu=cuda | eng vs ref |
+|---|---|---|
+| 1..4 | MATCH | 3/16 |
+| 1..64 | MATCH | MATCH |
+| 1..79 | MATCH | 12/16 |
+| 1..80 | MATCH | MATCH |
+| 1..100 | MATCH | MATCH |
+| 1..112 | MATCH | MATCH |
+| 1..128 | MATCH | MATCH |
+| random 64 | MATCH | 3/32 |
+
+- **engine 的 CPU 与 CUDA 在全部 8 个 prompt 上给出完全相同的 token 流**。跨 backend
+  的 token 流一致比 logits 的 1e-5 更严格：它要求每一步的 argmax 都不翻转。
+- engine↔ref 的分歧只出现在 ref margin 很小的位置：1..4 的第三个 token（engine 12
+  token 周期 vs ref 6 token 周期，分叉点 ref margin 仅 0.09）与 1..79（ref margin
+  0.032）。其余长度整条 16 token 一致。
+- 结论沿用 §6 的分层口径：generation 一致性只在 ref margin 足够大时有判别力；否则
+  记录 `matched_prefix`，不当作回归。
 
 `benchmark-tool` 是 public tool；`llama-logits` 是 opt-in 内部 backend。
 `compare_logits.sh` 只以 external process 调用 engine binary，不 link/include `inference/`。
 
-### 7. 数值政策
+### 9. 数值政策
 
 | 层 | 方式 |
 |---|---|
 | dequant | bitwise |
 | 单算子 | `compare_floats`，容差写在测试里 |
 | 整模型 logits | `compare_logits.sh`：atol/rtol + top-1；分层验收与基线见 §6 |
+| 整模型 token 流 | `compare_generation.sh` + `benchmark-tool tokens`：`matched_prefix`，见 §7 |
 
 **不承诺跨实现 bitwise**：summation order、FMA、SIMD、exp/cos 都不同；bitwise 只在共享同一份
 kernel 代码时成立。
 
-### 8. 边界
+### 10. 边界
 
 - benchmark 可以依赖 llama.cpp/ggml；`inference/` 不可以。
 - benchmark 不进入生产 binary；生产 target 不 link benchmark。
@@ -312,6 +350,8 @@ kernel 代码时成立。
 
 ## OPEN
 
-- logits parity 的多 quant 覆盖；按 prompt 的容差表；把 `llama-logits --gpu-layers`
-  做成一等选项，并在 `benchmark-tool` 加 KL / top-10 指标与 margin-gated top-1
-  （见 §6）。
+- logits / generation parity 的多 quant 覆盖；按 prompt 的容差表；把
+  `llama-logits --gpu-layers` 做成一等选项，并在 `benchmark-tool` 加 KL / top-10
+  指标与 margin-gated top-1（见 §6、§7）。
+- reference 自身的 build-flag sensitivity：把 `llama_cpp.ref` 的构建参数（至少
+  `CMAKE_BUILD_TYPE`）也钉住并记录进 meta，避免 O2/O3 漂移污染未来的容差表（见 §6）。

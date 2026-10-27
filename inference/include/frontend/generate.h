@@ -31,6 +31,7 @@ struct GenerateRequest {
     int max_new_tokens = 1;       // must be >= 1
     std::int32_t eos_token = -1;  // < 0 disables; EOS is included in the result
     SamplingParams sampling;
+    int prefill_chunk = kDefaultPrefillChunk;  // must be >= 1
 };
 
 // Streams each generated token through on_token as soon as it is sampled.
@@ -44,8 +45,8 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
                                               OnToken&& on_token,
                                               std::string* error = nullptr) {
     if (request.prompt == nullptr || request.prompt_len <= 0 ||
-        request.max_new_tokens <= 0) {
-        if (error != nullptr) *error = "invalid prompt or max_new_tokens";
+        request.max_new_tokens <= 0 || request.prefill_chunk <= 0) {
+        if (error != nullptr) *error = "invalid prompt, max_new_tokens, or prefill_chunk";
         return std::nullopt;
     }
     std::optional<Session<ModelT>> session;
@@ -58,7 +59,7 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
     }
     // Intermediate prompt chunks skip the final norm and lm_head.
     if (!prefill_prompt(*session, request.prompt, request.prompt_len,
-                        kDefaultPrefillChunk, error)) {
+                        request.prefill_chunk, error)) {
         return std::nullopt;
     }
 

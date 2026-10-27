@@ -1,9 +1,13 @@
-// llama.cpp last-token logits dumper for end-to-end parity.
+// llama.cpp reference dumper for end-to-end parity.
 //
-//   llama-logits --model <gguf> --tokens <id,id,...> --out <raw.f32>
+//   llama-logits --model <gguf> --tokens <id,id,...> [--out <raw.f32>]
+//       [--gen-tokens N --gen-out <raw.i32>]
 //
 // The same token IDs are fed to the engine's `instinct-cli --logits-out`; the
-// raw files are compared with `benchmark-tool compare`.
+// raw files are compared with `benchmark-tool compare`. With --gen-tokens the
+// reference keeps decoding greedily for N tokens (stopping at EOS) and dumps
+// the sampled IDs, so the engine's greedy generation can be compared token by
+// token with `benchmark-tool tokens`.
 
 #include "llama.h"
 
@@ -22,7 +26,9 @@
 namespace {
 void usage() {
     std::fprintf(stderr,
-                 "usage: llama-logits --model <gguf> --tokens <id,id,...> --out <raw.f32>\n");
+                 "usage: llama-logits --model <gguf> --tokens <id,id,...> [--out <raw.f32>]\n"
+                 "       [--gen-tokens N --gen-out <raw.i32>]\n"
+                 "at least one of --out / --gen-out is required\n");
 }
 
 // Keep this grammar in sync with inference/apps/cli/main.cpp --tokens.
@@ -58,12 +64,57 @@ struct ModelDeleter {
 struct ContextDeleter {
     void operator()(llama_context* context) const { llama_free(context); }
 };
+struct SamplerDeleter {
+    void operator()(llama_sampler* sampler) const { llama_sampler_free(sampler); }
+};
+
+bool write_raw(const char* path, const void* data, std::size_t bytes) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(static_cast<const char*>(data),
+                 static_cast<std::streamsize>(bytes));
+    output.close();
+    if (!output) std::fprintf(stderr, "error: cannot write %s\n", path);
+    return static_cast<bool>(output);
+}
+
+// Keeps decoding greedily for `gen_tokens` tokens, stopping after EOS, and
+// dumps the sampled token IDs as raw i32. The context must hold the prompt.
+// Sampling goes through llama.cpp's own greedy sampler, so its tie rule is the
+// reference's rule rather than a copy of it.
+bool dump_generation(llama_context* context, const llama_model* model, long gen_tokens,
+                     const char* path) {
+    const llama_token eos = llama_vocab_eos(llama_model_get_vocab(model));
+    std::unique_ptr<llama_sampler, SamplerDeleter> sampler(llama_sampler_init_greedy());
+    if (!sampler) {
+        std::fprintf(stderr, "error: cannot create greedy sampler\n");
+        return false;
+    }
+    std::vector<llama_token> sampled;
+    sampled.reserve(static_cast<std::size_t>(gen_tokens));
+    while (true) {
+        const llama_token next = llama_sampler_sample(sampler.get(), context, -1);
+        sampled.push_back(next);
+        if (next == eos || sampled.size() == static_cast<std::size_t>(gen_tokens)) break;
+        if (llama_decode(context, llama_batch_get_one(&sampled.back(), 1)) != 0) {
+            std::fprintf(stderr, "error: llama_decode failed during generation\n");
+            return false;
+        }
+    }
+    if (!write_raw(path, sampled.data(), sampled.size() * sizeof(llama_token))) {
+        return false;
+    }
+    std::printf("generated: %zu tokens -> %s\n", sampled.size(), path);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const char* model_path = nullptr;
     const char* token_text = nullptr;
     const char* output_path = nullptr;
+    const char* gen_output_path = nullptr;
+    long gen_tokens = 0;
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
         auto value = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
@@ -73,6 +124,21 @@ int main(int argc, char** argv) {
             token_text = value();
         } else if (std::strcmp(option, "--out") == 0) {
             output_path = value();
+        } else if (std::strcmp(option, "--gen-tokens") == 0) {
+            const char* text = value();
+            char* end = nullptr;
+            gen_tokens = text != nullptr ? std::strtol(text, &end, 10) : 0;
+            if (text == nullptr || end == text || *end != '\0' || gen_tokens <= 0 ||
+                gen_tokens > (1 << 20)) {
+                usage();
+                return 2;
+            }
+        } else if (std::strcmp(option, "--gen-out") == 0) {
+            gen_output_path = value();
+            if (gen_output_path == nullptr) {
+                usage();
+                return 2;
+            }
         } else if (std::strcmp(option, "--help") == 0 || std::strcmp(option, "-h") == 0) {
             usage();
             return 0;
@@ -84,11 +150,14 @@ int main(int argc, char** argv) {
     }
 
     std::vector<llama_token> tokens;
-    if (model_path == nullptr || output_path == nullptr || !parse_tokens(token_text, &tokens)) {
+    if (model_path == nullptr || !parse_tokens(token_text, &tokens) ||
+        (output_path == nullptr && gen_output_path == nullptr) ||
+        (gen_tokens > 0) != (gen_output_path != nullptr)) {
         usage();
         return 2;
     }
 
+    std::printf("llama_build: %s\n", INSTINCT_REF_BUILD_TYPE);
     try {
         Backend backend;
         llama_model_params model_params = llama_model_default_params();
@@ -101,7 +170,10 @@ int main(int argc, char** argv) {
         }
 
         llama_context_params context_params = llama_context_default_params();
-        context_params.n_ctx = static_cast<std::uint32_t>(tokens.size());
+        // Greedy generation appends gen_tokens more positions.
+        context_params.n_ctx =
+            static_cast<std::uint32_t>(tokens.size() + static_cast<std::size_t>(gen_tokens));
+        // Only the prompt is a multi-token batch; generation submits one token.
         context_params.n_batch = static_cast<std::uint32_t>(tokens.size());
         const unsigned hardware = std::thread::hardware_concurrency();
         const int threads = hardware > 0 ? static_cast<int>(hardware) : 1;
@@ -132,16 +204,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "error: llama logits unavailable\n");
             return 1;
         }
-
-        std::ofstream output(output_path, std::ios::binary | std::ios::trunc);
-        output.write(reinterpret_cast<const char*>(logits),
-                     static_cast<std::streamsize>(vocab) * sizeof(float));
-        output.close();
-        if (!output) {
-            std::fprintf(stderr, "error: cannot write %s\n", output_path);
+        // The logits buffer aliases llama.cpp's decode output, so dump it
+        // before any generation step overwrites it.
+        if (output_path != nullptr) {
+            if (!write_raw(output_path, logits,
+                           static_cast<std::size_t>(vocab) * sizeof(float))) {
+                return 1;
+            }
+            std::printf("logits: %d floats -> %s\n", vocab, output_path);
+        }
+        if (gen_tokens > 0 &&
+            !dump_generation(context.get(), model.get(), gen_tokens, gen_output_path)) {
             return 1;
         }
-        std::printf("logits: %d floats -> %s\n", vocab, output_path);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "error: %s\n", error.what());
         return 1;

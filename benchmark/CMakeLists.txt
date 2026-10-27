@@ -7,6 +7,11 @@ if(INSTINCT_WITH_BENCHMARK_E2E)
       "INSTINCT_WITH_BENCHMARK_E2E=ON requires third_party/llama.cpp; run benchmark/setup_llama_cpp.sh first")
   endif()
   set(GGML_CUDA OFF CACHE BOOL "ggml: use CUDA" FORCE)
+  # The reference's own logits shift with the CPU code path chosen at compile
+  # time, so pin the build type and native tuning the parity numbers were
+  # measured with; llama-logits reports the value it was built with.
+  set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
+  set(GGML_NATIVE ON CACHE BOOL "ggml: tune for the build machine" FORCE)
   add_subdirectory("${CMAKE_SOURCE_DIR}/third_party/llama.cpp"
                    "${CMAKE_BINARY_DIR}/third_party/llama.cpp")
 else()
@@ -37,6 +42,10 @@ target_link_libraries(benchmark-tool PRIVATE instinct_benchmark instinct_warning
 if(INSTINCT_WITH_BENCHMARK_E2E)
   add_executable(llama-logits tool/llama_logits.cpp)
   target_link_libraries(llama-logits PRIVATE llama instinct_warnings)
+  # The reference's numeric output depends on its compile flags (llama.cpp's
+  # -O2 and -O3 CPU builds disagree), so the dump tool reports its build type.
+  target_compile_definitions(llama-logits PRIVATE
+    INSTINCT_REF_BUILD_TYPE="${CMAKE_BUILD_TYPE}")
 endif()
 
 if(BUILD_TESTING)
