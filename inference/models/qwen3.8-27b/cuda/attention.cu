@@ -148,7 +148,11 @@ kc::Status full_attention_block(const Config& config,
         return kc::Status::Error;
     }
 
-    if (half_rot > 0) {
+    const bool tables_cached =
+        half_rot > 0 && workspace->rope_past == past &&
+        workspace->rope_tokens == seq && workspace->rope_rot == rot &&
+        workspace->rope_freq_base == config.rope_freq_base;
+    if (half_rot > 0 && !tables_cached) {
         std::vector<float> inv_freq(static_cast<std::size_t>(half_rot));
         std::vector<float> cos_table(static_cast<std::size_t>(seq) * half_rot);
         std::vector<float> sin_table(cos_table.size());
@@ -164,6 +168,10 @@ kc::Status full_attention_block(const Config& config,
             !workspace->sin_table.upload(sin_table.data(), table_bytes)) {
             return kc::Status::Error;
         }
+        workspace->rope_past = past;
+        workspace->rope_tokens = seq;
+        workspace->rope_rot = rot;
+        workspace->rope_freq_base = config.rope_freq_base;
     }
 
     float* normed = static_cast<float*>(workspace->normed.data());

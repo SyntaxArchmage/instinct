@@ -38,7 +38,9 @@ struct DeviceAttentionState {
     bool reserve(int total, int kv_dim, int past);
 };
 
-// Reusable per-call buffers.
+// Reusable per-call buffers. The rope table cache is cross-call state owned by
+// this workspace; it assumes a single default stream and a single session
+// driving forward at a time.
 struct DeviceAttentionWorkspace {
     runtime::cuda::DeviceBuffer normed;
     runtime::cuda::DeviceBuffer qg;
@@ -47,6 +49,11 @@ struct DeviceAttentionWorkspace {
     runtime::cuda::DeviceBuffer projected;
     runtime::cuda::DeviceBuffer cos_table;
     runtime::cuda::DeviceBuffer sin_table;
+    // Cache key for the per-forward rope tables shared across layers.
+    int rope_past = -1;
+    int rope_tokens = 0;
+    int rope_rot = 0;
+    float rope_freq_base = 0.0f;
 
     bool reserve(int seq, int hidden, int q_dim, int half_rot);
 };

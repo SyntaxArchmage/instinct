@@ -36,6 +36,8 @@ PREFIX="$OUT_DIR/instinct_${NAME}_${BACKEND}_${STAMP}"
 TOKENS=$(seq -s, 1 "$PROMPT")
 SHA=${MODEL_SHA256:-$(sha256sum "$MODEL" | cut -d' ' -f1)}
 COMMIT=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
+DIRTY=false
+[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ] && DIRTY=true
 
 prefill=()
 decode=()
@@ -59,6 +61,7 @@ cat > "${PREFIX}.meta.json" <<EOF
   "model": "$MODEL",
   "model_sha256": "$SHA",
   "commit": "$COMMIT",
+  "dirty": $DIRTY,
   "prompt_tokens": $PROMPT,
   "prefill_chunk": $CHUNK,
   "decode_steps": $DECODE,

@@ -258,7 +258,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `DeviceAttentionWeights` 上传 wq/wk/wv/wo 与 attn/q/k norm；`DeviceAttentionState`
   持有 dense `[capacity, kv_dim]` K/V cache，扩容时用 D2D copy 保留 `past` 行；
   `DeviceAttentionWorkspace` 预留 normed/qg/q/attn/projected 与 cos/sin buffers；
-  cos/sin tables 每 chunk 由 host 生成并 upload（step-level cache 见 OPEN）。
+  cos/sin tables 以 `(past, seq, rot, freq_base)` 为 key 缓存在 workspace，16 个
+  full-attention layer 共享，每个 chunk 只生成/upload 一次（跨 forward 的预生成仍
+  OPEN）。
   组合 rms_norm → Q|gate projection → K/V 写入 cache → Q strided norm / K contiguous
   norm → RoPE → causal GQA → sigmoid gate → wo → residual_add。synthetic
   seq=3 → append 2 → decode 1（out alias x）与真实 27B full-attention layer=3
@@ -283,9 +285,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   cursor。真实 27B prefill seq=4 + decode 1 token 与 CPU `Model` 对比，max_abs ≈2e-5
   （测试 tolerance 1e-3）；manual/local（skip 77）。DeviceModel 满足 frontend
   `Session` 的 ModelT 接口，CLI/server 通过 `--backend cpu|cuda` 选择。
-- `launch.cuh` 的 `DeferSync` 是 thread-local 的 block 级同步域：op shim 默认同步，
-  在 guard 内只检查 launch error；最外层 block 在末尾做一次 stream sync，嵌套 guard
-  由外层收尾。
+- `launch.cuh` 的 `DeferSync` 是 thread-local 的同步域：op shim 默认同步，
+  在 guard 内只检查 launch error；最外层 guard 在末尾做一次 stream sync，嵌套 guard
+  由外层收尾。block 各自持有 guard（独立调用时块内一次 sync），
+  `DeviceModel::forward` 再用外层 guard 把整个 forward 收敛为一次 sync。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -309,9 +312,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
    [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已做
-   Q4_0 warp path + block 内单 sync；当前约 1251 launch/token，下一步先做 model-level
-   单 sync（约 1 ms/token；需同时消掉 per-layer rope table H2D），再做 GDN
-   beta/alpha epilogue 合并（约 0.1 ms/token）。profile 显示 decode 由 linear 的
+   Q4_0 warp path 与 model-level 单 sync；当前约 1251 launch/token，下一步
+   合并 GDN beta/alpha epilogue（约 0.1 ms/token）。profile 显示 decode 由 linear 的
    带宽/coalescing 主导，prefill 由 linear issue 主导，GDN scan/attention 只在长
    context 显著；后续优先继续压 linear。prefill 已加 guard-free 4-token weight reuse；
    attention decode/GDN prefill 形状另见 OPEN。smoke baseline 见 benchmark README。
@@ -336,9 +338,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   不需要 workspace。CUDA attention 的 online softmax 不需要 scratch，但 warp-per-
   (query, head) 不复用 K/V：prefill 的 K/V 读取量随 q tile 放大，decode 的并行度受
   `q_len*heads` 限制。
-- device block composition 的 sync 代价：MLP/full-attention/GDN 各一次 block 级 sync；
-  DeviceModel 每层仍是 block + MLP 两次，且 full-attention 的 rope cos/sin table H2D
-  仍在 guard 之外（每层每 chunk 2 次 blocking copy）。stream policy 仍 OPEN。
+- device block composition 的 sync 代价：`DeviceModel::forward` 用外层 `DeferSync`
+  把整个 forward 收敛为一次 stream sync；仍有一次 token H2D、每 chunk 一次 rope
+  table H2D 与 logits D2H。stream policy 仍 OPEN。
 
 ## Rejected alternatives
 
@@ -363,8 +365,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   head / channel tile）；48 个 GDN layer 的 prefill 需要 chunked/WY delta rule 或
   token tiling。`softplus_affine` 是 GDN alpha 的 bring-up fused epilogue，可退回
   broadcast add + softplus + mul。
-- RoPE table 的 step-level cache/ownership：当前每个 full-attention block call 由 host
-  生成并 upload cos/sin；16 层会重复，且上界应是 context_length 而非 seq。
+- RoPE table 的跨 forward cache/ownership：当前每个 chunk 生成一次 cos/sin，并在
+  该 chunk 的 16 个 full-attention layer 间复用，decode 每 token `past` 变化仍会重新
+  生成；按 `context_length` 预生成整表 + offset 寻址，以及 table 与 stream/context
+  的 ownership（当前依赖单 default stream、单 session 串行 forward）仍 OPEN。
 - strided shim（`rms_norm_strided` / `sigmoid_mul_strided` / `gdn_scan`）与已决定的
   contiguous `ik_*` ABI 的映射：ABI 落地时加 view/stride，还是 block 侧 compact。
 - attention/gdn_step/gdn_scan 的 C ABI 形状：CPU attention 需要 kv_len scratch、

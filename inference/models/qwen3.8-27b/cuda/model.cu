@@ -4,6 +4,7 @@
 #include "qwen3.8-27b/weights.h"
 
 #include "kernel/cuda/embedding.h"
+#include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/linear.h"
 #include "kernel/cuda/rms_norm.h"
 #include "loader/file.h"
@@ -122,53 +123,57 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
     }
     float* current = static_cast<float*>(state->hidden_a.data());
     float* temporary = static_cast<float*>(state->hidden_b.data());
-    if (kc::embedding_lookup(
-            embedding_.data(), embedding_.type(),
-            static_cast<const std::int32_t*>(state->tokens.data()), seq, hidden,
-            current) != kc::Status::Ok) {
-        return fail(error, "embedding lookup failed");
-    }
-    const auto fail_after_start = [&](std::string message) {
+    kc::DeferSync defer;
+    const auto fail_forward = [&](std::string message) {
         state->failed = true;
+        (void)defer.finish(kc::Status::Error);
         return fail(error, std::move(message));
     };
+    kc::Status status = kc::embedding_lookup(
+        embedding_.data(), embedding_.type(),
+        static_cast<const std::int32_t*>(state->tokens.data()), seq, hidden, current);
+    if (status != kc::Status::Ok) return fail_forward("embedding lookup failed");
 
     for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
         const DeviceLayerWeights& weights = layers_[layer];
         DeviceLayerState& layer_state = state->layers[layer];
-        const kc::Status block_status =
-            weights.attention.has_value()
-                ? full_attention_block(config_, *weights.attention, current, seq,
-                                       state->length, &layer_state.attention,
-                                       &state->attention_workspace, temporary)
-                : gdn_block(config_, *weights.gdn, current, seq, state->length,
-                            &layer_state.gdn, &state->gdn_workspace, temporary);
-        if (block_status != kc::Status::Ok) {
-            return fail_after_start("layer " + std::to_string(layer) +
-                                    " block failed");
+        status = weights.attention.has_value()
+                     ? full_attention_block(config_, *weights.attention, current, seq,
+                                            state->length, &layer_state.attention,
+                                            &state->attention_workspace, temporary)
+                     : gdn_block(config_, *weights.gdn, current, seq, state->length,
+                                 &layer_state.gdn, &state->gdn_workspace, temporary);
+        if (status != kc::Status::Ok) {
+            return fail_forward("layer " + std::to_string(layer) +
+                                " block failed");
         }
-        if (swiglu_mlp_block(config_, weights.mlp, temporary, seq,
-                             &state->mlp_workspace, current) != kc::Status::Ok) {
-            return fail_after_start("layer " + std::to_string(layer) + " MLP failed");
+        status = swiglu_mlp_block(config_, weights.mlp, temporary, seq,
+                                  &state->mlp_workspace, current);
+        if (status != kc::Status::Ok) {
+            return fail_forward("layer " + std::to_string(layer) + " MLP failed");
         }
     }
 
     if (logits != nullptr) {
         const float* last =
             current + static_cast<std::size_t>(seq - 1) * hidden;
-        if (kc::rms_norm(last, static_cast<const float*>(output_norm_.data()), 1,
-                         hidden, config_.rms_epsilon, temporary) != kc::Status::Ok) {
-            return fail_after_start("output norm failed");
-        }
-        if (kc::linear(output_.data(), output_.type(), temporary, 1, vocab, hidden,
-                       static_cast<float*>(state->logits.data())) !=
-            kc::Status::Ok) {
-            return fail_after_start("lm_head failed");
-        }
-        if (!state->logits.download(logits,
-                                    static_cast<std::size_t>(vocab) * sizeof(float))) {
-            return fail_after_start("cannot download logits");
-        }
+        status = kc::rms_norm(last, static_cast<const float*>(output_norm_.data()), 1,
+                              hidden, config_.rms_epsilon, temporary);
+        if (status != kc::Status::Ok) return fail_forward("output norm failed");
+        status = kc::linear(output_.data(), output_.type(), temporary, 1, vocab,
+                            hidden, static_cast<float*>(state->logits.data()));
+        if (status != kc::Status::Ok) return fail_forward("lm_head failed");
+    }
+    status = defer.finish(status);
+    if (status != kc::Status::Ok) {
+        state->failed = true;
+        return fail(error, "CUDA execution failed");
+    }
+    if (logits != nullptr &&
+        !state->logits.download(logits,
+                                static_cast<std::size_t>(vocab) * sizeof(float))) {
+        state->failed = true;
+        return fail(error, "cannot download logits");
     }
     state->length += seq;
     return true;

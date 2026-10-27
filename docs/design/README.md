@@ -29,7 +29,7 @@
 
 - CUDA backend 的 allocator/stream、weight streaming 与 `DeferSync` stream ownership（见 08）？
 - CUDA attention 的 decode split-KV、GDN token-serial prefill 与 RoPE table
-  step-level cache（见 08）？
+  cross-forward cache（见 08）？
 - attention/gdn_step 的 C ABI 形状（见 08）？
 - strided CUDA shim 与 contiguous C ABI 的映射（见 08）？
 - C ABI 版本化：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
