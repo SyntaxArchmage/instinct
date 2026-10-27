@@ -225,16 +225,13 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
             dims.conv_channels, dims.d_inner, o);
     }
     if (status == kc::Status::Ok) {
-        status = kc::rms_norm(o, static_cast<const float*>(weights.ssm_norm.data()),
-                              seq * dims.n_v_heads, dims.head_v_dim,
-                              config.rms_epsilon, o);
+        status = kc::rms_norm_silu_mul(
+            o, static_cast<const float*>(weights.ssm_norm.data()), gated,
+            seq * dims.n_v_heads, dims.head_v_dim, config.rms_epsilon, o);
     }
     if (status == kc::Status::Ok) {
-        status = kc::silu_mul(o, gated, seq * dims.d_inner, gated);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::linear_residual(weights.ssm_out.data(), weights.ssm_out.type(),
-                                     gated, seq, dims.hidden, dims.d_inner, x, out);
+        status = kc::linear_residual(weights.ssm_out.data(), weights.ssm_out.type(), o,
+                                     seq, dims.hidden, dims.d_inner, x, out);
     }
     return defer.finish(status);
 }

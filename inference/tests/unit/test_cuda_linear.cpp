@@ -36,52 +36,57 @@ void check_parity(const instinct::test::Bytes& weight, std::int32_t type, int ou
     instinct::test::expect_close(actual, expected, name);
 }
 
-void check_residual(const instinct::test::Bytes& weight, std::int32_t type, int out_dim,
-                    int in_dim, int seq, const char* name) {
+enum class EpilogueMode { Residual, SiluMul };
+
+void check_epilogue(const instinct::test::Bytes& weight, std::int32_t type, int out_dim,
+                    int in_dim, int seq, EpilogueMode mode, const char* name) {
     const std::vector<float> x =
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
-    const std::vector<float> residual =
+    const std::vector<float> extra =
         instinct::test::pattern(static_cast<std::size_t>(seq) * out_dim, 3, 5, 17);
-    std::vector<float> product(static_cast<std::size_t>(seq) * out_dim);
+    std::vector<float> expected(static_cast<std::size_t>(seq) * out_dim);
     CHECK(instinct::kernel::linear(weight.data(), type, x.data(), seq, out_dim, in_dim,
-                                   product.data()));
-    std::vector<float> expected(product.size());
-    for (std::size_t i = 0; i < product.size(); ++i) {
-        expected[i] = product[i] + residual[i];
+                                   expected.data()));
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        if (mode == EpilogueMode::Residual) {
+            expected[i] += extra[i];
+        } else {
+            expected[i] *= instinct::kernel::silu(extra[i]);
+        }
     }
 
     instinct::test::DeviceBuffer device_weight;
     instinct::test::DeviceBuffer device_x;
-    instinct::test::DeviceBuffer device_residual;
+    instinct::test::DeviceBuffer device_extra;
     instinct::test::DeviceBuffer device_y;
     const std::size_t x_bytes = x.size() * sizeof(float);
     const std::size_t y_bytes = expected.size() * sizeof(float);
     CHECK(device_weight.allocate(weight.size()));
     CHECK(device_x.allocate(x_bytes));
-    CHECK(device_residual.allocate(y_bytes));
+    CHECK(device_extra.allocate(y_bytes));
     CHECK(device_y.allocate(y_bytes));
     CHECK(device_weight.upload(weight.data(), weight.size()));
     CHECK(device_x.upload(x.data(), x_bytes));
-    CHECK(device_residual.upload(residual.data(), y_bytes));
-    CHECK(instinct::kernel::cuda::linear_residual(
-              device_weight.data(), type, static_cast<const float*>(device_x.data()),
-              seq, out_dim, in_dim,
-              static_cast<const float*>(device_residual.data()),
-              static_cast<float*>(device_y.data())) ==
-          instinct::kernel::cuda::Status::Ok);
+    const float* device_x_pointer = static_cast<const float*>(device_x.data());
+    const void* device_weight_pointer = device_weight.data();
+    const auto launch = mode == EpilogueMode::Residual
+                            ? &instinct::kernel::cuda::linear_residual
+                            : &instinct::kernel::cuda::linear_silu_mul;
+    using instinct::kernel::cuda::Status;
+    CHECK(device_extra.upload(extra.data(), y_bytes));
+    CHECK(launch(device_weight_pointer, type, device_x_pointer, seq, out_dim, in_dim,
+                 static_cast<const float*>(device_extra.data()),
+                 static_cast<float*>(device_y.data())) == Status::Ok);
     std::vector<float> actual(expected.size());
     CHECK(device_y.download(actual.data(), y_bytes));
     instinct::test::expect_close(actual, expected, name);
 
-    // y may alias the residual buffer.
-    CHECK(device_residual.upload(residual.data(), y_bytes));
-    CHECK(instinct::kernel::cuda::linear_residual(
-              device_weight.data(), type, static_cast<const float*>(device_x.data()),
-              seq, out_dim, in_dim,
-              static_cast<const float*>(device_residual.data()),
-              static_cast<float*>(device_residual.data())) ==
-          instinct::kernel::cuda::Status::Ok);
-    CHECK(device_residual.download(actual.data(), y_bytes));
+    // y may alias the epilogue input.
+    CHECK(device_extra.upload(extra.data(), y_bytes));
+    CHECK(launch(device_weight_pointer, type, device_x_pointer, seq, out_dim, in_dim,
+                 static_cast<const float*>(device_extra.data()),
+                 static_cast<float*>(device_extra.data())) == Status::Ok);
+    CHECK(device_extra.download(actual.data(), y_bytes));
     instinct::test::expect_close(actual, expected, name);
 }
 
@@ -153,17 +158,23 @@ void check_linear() {
                      static_cast<std::size_t>(8) * 2048),
                  instinct::kernel::kTypeQ5_K, 8, 2048, 1,
                  "cuda linear q5_k lane full warp");
-    check_residual(weight, instinct::test::kQ4_0, out_dim, in_dim, seq,
-                   "cuda linear residual q4_0");
-    check_residual(instinct::test::f32_data(static_cast<std::size_t>(32) * 512, 7, 3),
-                   instinct::kernel::kTypeF32, 32, 512, 4,
+    check_epilogue(weight, instinct::test::kQ4_0, out_dim, in_dim, seq,
+                   EpilogueMode::Residual, "cuda linear residual q4_0");
+    check_epilogue(instinct::test::f32_data(static_cast<std::size_t>(32) * 512, 7, 3),
+                   instinct::kernel::kTypeF32, 32, 512, 4, EpilogueMode::Residual,
                    "cuda linear residual f32");
-    check_residual(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
-                   instinct::kernel::kTypeQ5_K, 8, 2048, 4,
+    check_epilogue(instinct::test::f32_data(static_cast<std::size_t>(32) * 512, 7, 3),
+                   instinct::kernel::kTypeF32, 32, 512, 4, EpilogueMode::SiluMul,
+                   "cuda linear silu_mul f32");
+    check_epilogue(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
+                   instinct::kernel::kTypeQ5_K, 8, 2048, 4, EpilogueMode::Residual,
                    "cuda linear residual q5_k");
-    check_residual(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
-                   instinct::kernel::kTypeQ5_K, 8, 2048, 1,
+    check_epilogue(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
+                   instinct::kernel::kTypeQ5_K, 8, 2048, 1, EpilogueMode::Residual,
                    "cuda linear residual q5_k lane");
+    check_epilogue(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
+                   instinct::kernel::kTypeQ5_K, 8, 2048, 1, EpilogueMode::SiluMul,
+                   "cuda linear silu_mul q5_k lane");
 
     {
         instinct::test::DeviceBuffer device_x;
@@ -173,6 +184,10 @@ void check_linear() {
         CHECK(device_y.allocate(static_cast<std::size_t>(seq) * out_dim *
                                 sizeof(float)));
         CHECK(instinct::kernel::cuda::linear_residual(
+                  weight.data(), instinct::test::kQ4_0,
+                  static_cast<const float*>(device_x.data()), seq, out_dim, in_dim,
+                  nullptr, static_cast<float*>(device_y.data())) == Status::Error);
+        CHECK(instinct::kernel::cuda::linear_silu_mul(
                   weight.data(), instinct::test::kQ4_0,
                   static_cast<const float*>(device_x.data()), seq, out_dim, in_dim,
                   nullptr, static_cast<float*>(device_y.data())) == Status::Error);

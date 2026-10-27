@@ -12,4 +12,9 @@ Status rms_norm_strided(const float* x, const float* weight, int rows, int size,
 // Contiguous overload (stride == size).
 Status rms_norm(const float* x, const float* weight, int rows, int size, float eps,
                 float* out);
+
+// Fused epilogue: out = rms_norm(x) * silu(gate), all [rows, size] contiguous.
+// out may alias x or gate.
+Status rms_norm_silu_mul(const float* x, const float* weight, const float* gate,
+                         int rows, int size, float eps, float* out);
 }  // namespace instinct::kernel::cuda

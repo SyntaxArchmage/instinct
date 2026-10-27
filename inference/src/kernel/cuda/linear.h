@@ -29,4 +29,9 @@ Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
 Status linear_residual(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim, const float* residual,
                        float* y);
+
+// Fused epilogue: y = (weight * x) * silu(gate), with gate [seq, out_dim].
+// y may alias gate but not x.
+Status linear_silu_mul(const void* weight, std::int32_t w_type, const float* x,
+                       int seq, int out_dim, int in_dim, const float* gate, float* y);
 }  // namespace instinct::kernel::cuda

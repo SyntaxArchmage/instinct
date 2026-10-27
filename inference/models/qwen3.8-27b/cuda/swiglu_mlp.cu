@@ -2,7 +2,6 @@
 
 #include "qwen3.8-27b/error.h"
 
-#include "kernel/cuda/elementwise.h"
 #include "kernel/cuda/linear.h"
 #include "kernel/cuda/rms_norm.h"
 #include "kernel/cuda/launch.cuh"
@@ -65,7 +64,6 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
     const int hidden = static_cast<int>(config.embedding_length);
     const int ffn = static_cast<int>(config.feed_forward_length);
     if (!workspace->reserve(seq, hidden, ffn)) return kc::Status::Error;
-    const int ffn_elements = seq * ffn;
     float* normed = static_cast<float*>(workspace->normed.data());
     float* gate = static_cast<float*>(workspace->gate.data());
     float* up = static_cast<float*>(workspace->up.data());
@@ -79,11 +77,8 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
                             hidden, gate);
     }
     if (status == kc::Status::Ok) {
-        status = kc::linear(weights.up.data(), weights.up.type(), normed, seq, ffn,
-                            hidden, up);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::silu_mul(up, gate, ffn_elements, up);
+        status = kc::linear_silu_mul(weights.up.data(), weights.up.type(), normed, seq,
+                                     ffn, hidden, gate, up);
     }
     if (status == kc::Status::Ok) {
         status = kc::linear_residual(weights.down.data(), weights.down.type(), up, seq,

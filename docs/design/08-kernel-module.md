@@ -166,6 +166,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   最多 1024（宽 row 用 32 warps，避免单 block 只有 256 线程时的延迟瓶颈；H800
   nsys 一次性 profile，hidden 5120、rows=1 的中位 kernel time 12.9 → 4.7 µs），
   block reduction 在 `reduction.cuh`；size <= blockDim 时元素留在 register。
+  `rms_norm_silu_mul` 在同一次写回乘 `silu(gate)`，用于 GDN 的 ssm_norm 后置门控。
   `rms_norm` 是 contiguous wrapper（stride=size）。full-attention 中只有 Q 需要
   strided：`in_stride=2*head_dim`、`out_stride=head_dim`（joint `[q | gate]` 布局）；
   K 在 dense KV cache 上 contiguous，直接用 `rms_norm`。
@@ -197,9 +198,12 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `in_dim/kSize*kBytes`。seq 超过 `kMaxGridY * kTokensPerWarp` 时内部拆分；in_dim 不是类型 unit（32 或
   256）的倍数时返回 `Error`（不是 `Unsupported`，不会回退 CPU）。同步返回，
   `test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4），覆盖 unit 数不是
-  8 的倍数、以及不足一轮 lane mapping 的 tail。`linear_residual` 是同一 kernel 的
-  `Residual` 模板实例：写回时加 residual（`[seq, out_dim]`，y 可 alias residual），
-  block 链的最后一层 projection 用它省掉一次 residual_add launch。
+  8 的倍数、以及不足一轮 lane mapping 的 tail。`linear` 的写回支持 `Epilogue`
+  模板：`None`、`Residual`（加 `[seq, out_dim]` 的 residual，y 可 alias residual）
+  与 `SiluMul`（乘 `silu(gate)`，y 可 alias gate）；block 链用它们省掉 residual_add /
+  silu_mul launch。这是封闭集合：辅助张量只有一个 `[seq, out_dim]` 输入；像
+  `softplus_affine` 这种需要多个 broadcast 向量的 epilogue 要先改辅助载体，不能直接
+  往 enum 上加参数。
 - `rope(v, tokens, heads, head_dim, rot, cos_table, sin_table)`：in-place NeoX-style，
   pair i 与 i+rot/2，tail 不变；cos/sin 是 device `[tokens, rot/2]`；rot=0 为 no-op；
   当前 shim 只做 rotate，`rope_inv_freq`/`rope_tables` 仍在 host，cos/sin 由 host 按
@@ -241,9 +245,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `out==b` alias、invalid arguments，与 CPU reference 对比（atol/rtol 1e-6）。这些 op
   可组合出 GDN gate 与 SwiGLU 的逐元素部分。
 - `silu_mul(value, gate, size, out)`：`out[i] = value[i] * silu(gate[i])`；out 可
-  alias 任一输入。用于 GDN 的 `o * silu(z)` 与 SwiGLU 的 `up * silu(gate)`，把原来的
-  silu + mul 两次 launch 合并。
-  测试覆盖 alias 与 invalid arguments（atol/rtol 1e-6）。
+  alias 任一输入。早期版本用它在 GDN/SwiGLU 里合并 silu + mul；现在 block 链已改用
+  `linear_silu_mul` / `rms_norm_silu_mul` 写回融合，shim 保留为通用 op 并由 test 覆盖
+  （alias 与 invalid arguments，atol/rtol 1e-6）。
 - `softplus_affine(x, bias, scale, rows, cols, out)`：
   `out[r,c] = softplus(x[r,c] + bias[c]) * scale[c]`；out 可 alias x。用于 GDN 的
   alpha epilogue（`alpha = softplus(alpha + dt_bias) * a`）。这是 bring-up fused
@@ -278,8 +282,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - `models/qwen3.8-27b/cuda/swiglu_mlp`：device SwiGLU MLP block。`DeviceMlpWeights`
   上传 gate/up/down 三个 `DeviceMatrix` 与 post-attention norm；`DeviceMlpWorkspace`
   在首次 forward 时按 seq lazy reserve（grow-only，更小 seq 复用大 buffer）。组合
-  rms_norm → gate/up linear → `silu_mul(up, gate)` → down `linear_residual`
-  （out 可 alias x）。synthetic（Q4_0/Q4_0/Q4_1）与真实 27B `blk.0`（seq=2）parity
+  rms_norm → gate linear → up `linear_silu_mul`（写回时乘 `silu(gate)`）→ down
+  `linear_residual`（out 可 alias x）。synthetic（Q4_0/Q4_0/Q4_1）与真实 27B `blk.0`（seq=2）parity
   均为 atol/rtol 1e-4；真实 block test 是 manual/local（`INSTINCT_TEST_MODEL` 未设置
   时 skip 77）。
 - `models/qwen3.8-27b/cuda/attention`：device full-attention block。
@@ -302,8 +306,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   recurrent state，首次分配时 zero-fill、之后保留；`DeviceGdnWorkspace` 预留
   normed/qkv/convolved/gated/beta/alpha/o。组合 rms_norm → QKV/Z/beta/alpha
   projections → `conv1d_silu` → 合并的 Q/K L2 norm（一次 launch）→
-  sigmoid/softplus_affine → `gdn_scan`（一次 launch 扫完整 chunk）→ ssm_norm →
-  `silu_mul` → ssm_out `linear_residual`；每层 launch 数从 17 降到 13。
+  sigmoid/softplus_affine → `gdn_scan`（一次 launch 扫完整 chunk）→
+  `rms_norm_silu_mul`（ssm_norm 写回时乘 `silu(gated)`）→ ssm_out
+  `linear_residual`；每层 launch 数从 17 降到 12。
   synthetic prefill/append/decode（out alias x）与真实 27B GDN layer 0（seq=2 + append）
   parity 均为 atol/rtol 1e-4；真实 test 是 manual/local（skip 77）。
 - `models/qwen3.8-27b/cuda/model`：full device model assembly。`DeviceModel::load` 把
@@ -343,7 +348,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
    [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已做
-   Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 1140 launch/token，下一步
+   Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 1030 launch/token，下一步
    合并 GDN beta/alpha epilogue（约 0.1 ms/token）。profile 显示 Q4_0、Q5_K
    `ssm_out` 与 Q6_K lm_head 的 decode 都已到约 0.9–1 TB/s（约 HBM 的 50%），剩余
    偏低的是 Q4_1 / F32 小矩阵；prefill 由 linear issue 主导，GDN scan/attention 只在
@@ -416,4 +421,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   gdn_step 是 per-head + scratch；CUDA attention 的 prefill 用 online softmax 无
   scratch，decode split-KV 需要 partials scratch；GDN 用带 strides 的 batched scan
   且无 scratch。
+- fused op（`linear_residual` / `linear_silu_mul` / `rms_norm_silu_mul` 等）如何进入
+  §2 的 C ABI：独立 `ik_*` 符号，还是给 `ik_linear` / `ik_rms_norm` 加 epilogue 参数？
+  当前只在 internal shim。
+- decode 已约 1030 launch/token，pairwise 融合的边际收益约 2 µs/launch；若 profile 确认
+  launch-bound，CUDA graph capture 或 persistent kernel 是下一层，需要先解决
+  position/workspace 变化对 graph 的参数更新（见 [11](11-prefill-forward.md)）。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
