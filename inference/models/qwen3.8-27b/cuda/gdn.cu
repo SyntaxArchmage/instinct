@@ -8,6 +8,7 @@
 #include "kernel/cuda/l2_normalize.h"
 #include "kernel/cuda/linear.h"
 #include "kernel/cuda/rms_norm.h"
+#include "kernel/cuda/launch.cuh"
 
 #include <cstddef>
 #include <utility>
@@ -176,6 +177,7 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
     float* window = static_cast<float*>(state->window.data());
     float* recurrent = static_cast<float*>(state->recurrent.data());
 
+    kc::DeferSync defer;
     kc::Status status = kc::rms_norm(
         x, static_cast<const float*>(weights.attn_norm.data()), seq, dims.hidden,
         config.rms_epsilon, normed);
@@ -246,6 +248,6 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
     if (status == kc::Status::Ok) {
         status = kc::residual_add(x, projected, seq * dims.hidden, out);
     }
-    return status;
+    return defer.finish(status);
 }
 }  // namespace instinct::models::qwen38::cuda

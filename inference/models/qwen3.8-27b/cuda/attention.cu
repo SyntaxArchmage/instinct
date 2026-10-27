@@ -7,6 +7,7 @@
 #include "kernel/cuda/linear.h"
 #include "kernel/cuda/rms_norm.h"
 #include "kernel/cuda/rope.h"
+#include "kernel/cuda/launch.cuh"
 #include "kernel/ops.h"
 
 #include <algorithm>
@@ -175,6 +176,7 @@ kc::Status full_attention_block(const Config& config,
     const float* cos_table = static_cast<const float*>(workspace->cos_table.data());
     const float* sin_table = static_cast<const float*>(workspace->sin_table.data());
 
+    kc::DeferSync defer;
     kc::Status status = kc::rms_norm(
         x, static_cast<const float*>(weights.attn_norm.data()), seq, dims.hidden,
         config.rms_epsilon, normed);
@@ -224,6 +226,6 @@ kc::Status full_attention_block(const Config& config,
     if (status == kc::Status::Ok) {
         status = kc::residual_add(x, projected, seq * dims.hidden, out);
     }
-    return status;
+    return defer.finish(status);
 }
 }  // namespace instinct::models::qwen38::cuda

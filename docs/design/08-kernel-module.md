@@ -274,6 +274,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   cursor。真实 27B prefill seq=4 + decode 1 token 与 CPU `Model` 对比，max_abs ≈2e-5
   （测试 tolerance 1e-3）；manual/local（skip 77）。DeviceModel 满足 frontend
   `Session` 的 ModelT 接口，CLI/server 通过 `--backend cpu|cuda` 选择。
+- `launch.cuh` 的 `DeferSync` 是 thread-local 的 block 级同步域：op shim 默认同步，
+  在 guard 内只检查 launch error；最外层 block 在末尾做一次 stream sync，嵌套 guard
+  由外层收尾。
 - test 的 device allocation 使用 runtime-owned `runtime/cuda/device_buffer`（move-only，
   default stream）；kernel 只收 raw device pointer。allocator/stream 策略仍是 OPEN。
 - `runtime/cuda/device_matrix`：owning device matrix descriptor，绑定 `{type, out_dim,
@@ -296,11 +299,12 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    [11](11-prefill-forward.md) OPEN）。
 2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
-   [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已把
-   Q4_0 迁到 warp path，下一步是 block 内单 sync；prefill 仍有 weight 重读，且 GDN
-   token-serial scan 与 attention KV 重读同样受限，seq-tiled linear/weight reuse 是
-   主杠杆；attention decode/GDN prefill 形状另见 OPEN。smoke baseline 见 benchmark
-   README。
+   [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已做
+   Q4_0 warp path + block 内单 sync；剩余开销主要是 1300+ 次 kernel dispatch/token，
+   下一步合并 GDN 小 kernel，model-level 单 sync 只值约 1 ms/token。prefill 仍有
+   weight 重读，且 GDN token-serial scan 与 attention KV 重读同样受限，seq-tiled
+   linear/weight reuse 是主杠杆；attention decode/GDN prefill 形状另见 OPEN。smoke
+   baseline 见 benchmark README。
 3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
 4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。
 
@@ -322,9 +326,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   不需要 workspace。CUDA attention 的 online softmax 不需要 scratch，但 warp-per-
   (query, head) 不复用 K/V：prefill 的 K/V 读取量随 q tile 放大，decode 的并行度受
   `q_len*heads` 限制。
-- device block composition 目前每个 op 都同步调用；stream policy 落地前，MLP block
-  约 7 次、full-attention block 约 12 次、GDN block 约 17 次 default-stream sync
-  （另有 rope table H2D）。
+- device block composition 的 sync 代价：MLP/full-attention/GDN 各一次 block 级 sync；
+  DeviceModel 每层仍是 block + MLP 两次，且 full-attention 的 rope cos/sin table H2D
+  仍在 guard 之外（每层每 chunk 2 次 blocking copy）。stream policy 仍 OPEN。
 
 ## Rejected alternatives
 
@@ -340,6 +344,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 
 - CUDA backend 的 allocator 与 stream 设计（归 runtime）；DeviceModel 目前一次 load
   全部主层权重，更大模型/多 session 的 weight streaming 与 upload 时机仍未定。
+  `DeferSync` 的 stream ownership 也是 OPEN：当前 thread-local + legacy default
+  stream，multi-session/stream policy 落地时要显式传 stream/context。
 - CUDA `linear` 的 seq 方向 weight reuse（Q4_0 已迁到 warp path）。
 - CUDA attention 的 decode 形状：split-KV/flash-decoding 的 partials workspace。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行（one block per

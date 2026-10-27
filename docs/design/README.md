@@ -27,7 +27,7 @@
 
 ## Open questions
 
-- CUDA backend 的 allocator/stream 与 weight streaming（见 08）？
+- CUDA backend 的 allocator/stream、weight streaming 与 `DeferSync` stream ownership（见 08）？
 - CUDA attention 的 decode split-KV、GDN token-serial prefill 与 RoPE table
   step-level cache（见 08）？
 - attention/gdn_step 的 C ABI 形状（见 08）？

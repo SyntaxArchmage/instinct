@@ -39,12 +39,12 @@ INSTINCT_BUILD_DIR=build-cuda BACKEND=cuda PROMPT=128 DECODE=16 CHUNK=64 \
   benchmark/baseline/instinct.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf
 ```
 
-H800 单次 cold smoke（Qwen3.8-27B Q4_0，REPS=1，Q4_0 warp path）：
+H800 单次 cold smoke（Qwen3.8-27B Q4_0，REPS=3，Q4_0 warp path + block 级单 sync）：
 - llama.cpp：`llama-bench -ngl 999 -fa on -ctk f16 -ctv f16 -p 128 -n 0 -r 1`
   为 prefill 1924.8 t/s；`-p 0 -n 16 -d 128 -r 1` 为 decode 72.2 t/s（depth 128）。
-- instinct CUDA backend：prefill 38.7 t/s（128/3.31 s，CHUNK=64）、decode 19.0 t/s。
+- instinct CUDA backend：prefill 44.2 t/s（128/2.90 s，CHUNK=64）、decode 24.1 t/s。
 
-当前 CUDA 路径仍是 bring-up（per-op sync、无 flash attention、prefill 无 seq 方向
+当前 CUDA 路径仍是 bring-up（per-block sync、无 flash attention、prefill 无 seq 方向
 weight reuse），且 engine 是冷进程单次测量；prefill 的 engine 是 2 个 64-token
 forward，llama.cpp 是单批 128，decode 两边均为 depth 128。这组数字用于跟踪优化，
 不作公平性能结论。同 reps/同 context 分档的自动对比仍需 baseline 脚本支持统一的

@@ -5,6 +5,7 @@
 #include "kernel/cuda/elementwise.h"
 #include "kernel/cuda/linear.h"
 #include "kernel/cuda/rms_norm.h"
+#include "kernel/cuda/launch.cuh"
 
 #include <cstddef>
 #include <utility>
@@ -71,6 +72,7 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
     float* up = static_cast<float*>(workspace->up.data());
     float* projected = static_cast<float*>(workspace->projected.data());
 
+    kc::DeferSync defer;
     kc::Status status = kc::rms_norm(
         x, static_cast<const float*>(weights.norm.data()), seq, hidden,
         config.rms_epsilon, normed);
@@ -91,6 +93,6 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
     if (status == kc::Status::Ok) {
         status = kc::residual_add(x, projected, hidden_elements, out);
     }
-    return status;
+    return defer.finish(status);
 }
 }  // namespace instinct::models::qwen38::cuda
