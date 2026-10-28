@@ -260,6 +260,42 @@ void check_stream(const Model& model) {
     CHECK(calls == 1);
 }
 
+void check_cancel(const Model& model) {
+    const std::int32_t prompt[2] = {1, 2};
+    GenerateRequest request{prompt, 2, 4, -1, {0.0f, 0, 1.0f, 7}};
+    std::string error;
+
+    // Cancel before the first prefill chunk: no token is generated and the
+    // predicate is consulted exactly once.
+    int checks = 0;
+    request.cancel = [&checks] {
+        ++checks;
+        return true;
+    };
+    const auto cancelled = generate_stream(
+        model, request, [](const StepResult&) { return true; }, &error);
+    CHECK(cancelled.has_value());
+    CHECK(cancelled->tokens.empty());
+    CHECK(cancelled->finish_reason == FinishReason::Cancelled);
+    CHECK(checks == 1);
+
+    // Cancel after two tokens: the predicate runs before each step, so exactly
+    // two tokens were produced and delivered.
+    int produced = 0;
+    request.cancel = [&produced] { return produced >= 2; };
+    const auto partial = generate_stream(
+        model, request,
+        [&](const StepResult&) {
+            ++produced;
+            return true;
+        },
+        &error);
+    CHECK(partial.has_value());
+    CHECK(partial->tokens.size() == 2);
+    CHECK(partial->finish_reason == FinishReason::Cancelled);
+    CHECK(produced == 2);
+}
+
 void check_sampling(const Model& model) {
     const std::int32_t prompt[2] = {1, 2};
     const GenerateRequest request{prompt, 2, 3, -1, {1.0f, 0, 1.0f, 7}};
@@ -369,6 +405,7 @@ int main() {
         check_penalized_decode_oracle(*model, config);
         check_session(*model);
         check_stream(*model);
+        check_cancel(*model);
         check_sampling(*model);
         check_speculative_generate(*model);
         check_errors(*model, config);

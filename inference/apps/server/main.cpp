@@ -302,18 +302,14 @@ void run_generation(const ModelT& model, const GenerationTask& task,
                     int prefill_chunk) {
     using instinct::frontend::StepResult;
     const auto& writer = task.writer;
-    const instinct::frontend::GenerateRequest request =
+    instinct::frontend::GenerateRequest request =
         make_request(task.query, prefill_chunk);
+    request.cancel = [&writer] { return writer->peer_gone(); };
     std::string error;
     bool stream_started = false;
     try {
         if (!task.query.stream) {
-            // Drive the non-stream result through the streaming loop so a
-            // disconnected client cancels at token granularity instead of
-            // after the whole generation.
-            const auto result = instinct::frontend::generate_stream(
-                model, request,
-                [&](const StepResult&) { return !writer->peer_gone(); }, &error);
+            const auto result = instinct::frontend::generate(model, request, &error);
             if (!result) {
                 (void)writer->send(make_error(500, error, task.keep_alive));
                 return;
@@ -338,7 +334,6 @@ void run_generation(const ModelT& model, const GenerationTask& task,
         const auto result = instinct::frontend::generate_stream(
             model, request,
             [&](const StepResult& step) {
-                if (writer->peer_gone()) return false;
                 instinct::frontend::append_sse_token_event(event, step);
                 return writer->send(std::move(event));
             },

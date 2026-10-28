@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -16,16 +17,33 @@ namespace instinct::frontend {
 // and a 256-token prompt 0.751 s vs 0.791 s.
 inline constexpr int kDefaultPrefillChunk = 128;
 
+enum class PrefillOutcome { Complete, Cancelled, Failed };
+
 // Feeds a prompt through chunked prefill; the final chunk computes logits.
+// `cancel` is checked before each chunk, so an abandoned request stops within
+// one chunk instead of after the whole prompt.
+template <typename ModelT>
+PrefillOutcome prefill_prompt_cancellable(Session<ModelT>& session,
+                                          const std::int32_t* prompt, int prompt_len,
+                                          int chunk,
+                                          const std::function<bool()>& cancel = {},
+                                          std::string* error = nullptr) {
+    for (int begin = 0; begin < prompt_len; begin += chunk) {
+        if (cancel && cancel()) return PrefillOutcome::Cancelled;
+        const int count = std::min(chunk, prompt_len - begin);
+        const bool last = begin + count == prompt_len;
+        if (!session.prefill(prompt + begin, count, last, error)) {
+            return PrefillOutcome::Failed;
+        }
+    }
+    return PrefillOutcome::Complete;
+}
+
 template <typename ModelT>
 bool prefill_prompt(Session<ModelT>& session, const std::int32_t* prompt, int prompt_len,
                     int chunk, std::string* error = nullptr) {
-    for (int begin = 0; begin < prompt_len; begin += chunk) {
-        const int count = std::min(chunk, prompt_len - begin);
-        const bool last = begin + count == prompt_len;
-        if (!session.prefill(prompt + begin, count, last, error)) return false;
-    }
-    return true;
+    return prefill_prompt_cancellable(session, prompt, prompt_len, chunk, {}, error) ==
+           PrefillOutcome::Complete;
 }
 
 struct GenerateRequest {
@@ -35,6 +53,10 @@ struct GenerateRequest {
     std::int32_t eos_token = -1;  // < 0 disables; EOS is included in the result
     SamplingParams sampling;
     int prefill_chunk = kDefaultPrefillChunk;  // must be >= 1
+    // Optional request-level cancellation. Checked before each prefill chunk
+    // and before each decode step; true stops the request and reports
+    // FinishReason::Cancelled. Must not throw.
+    std::function<bool()> cancel;
 };
 
 inline bool validate_request(const GenerateRequest& request, std::string* error) {
@@ -48,18 +70,29 @@ inline bool validate_request(const GenerateRequest& request, std::string* error)
 
 // Chunked prefill into a raw model state; only the last chunk computes logits.
 template <typename ModelT, typename StateT>
-bool prefill_forward(const ModelT& model, StateT* state, const std::int32_t* prompt,
-                     int prompt_len, int chunk, float* logits,
-                     std::string* error = nullptr) {
+PrefillOutcome prefill_forward_cancellable(const ModelT& model, StateT* state,
+                                           const std::int32_t* prompt, int prompt_len,
+                                           int chunk, float* logits,
+                                           const std::function<bool()>& cancel = {},
+                                           std::string* error = nullptr) {
     for (int begin = 0; begin < prompt_len; begin += chunk) {
+        if (cancel && cancel()) return PrefillOutcome::Cancelled;
         const int count = std::min(chunk, prompt_len - begin);
         const bool last = begin + count == prompt_len;
         if (!model.forward(prompt + begin, count, state, last ? logits : nullptr,
                            error)) {
-            return false;
+            return PrefillOutcome::Failed;
         }
     }
-    return true;
+    return PrefillOutcome::Complete;
+}
+
+template <typename ModelT, typename StateT>
+bool prefill_forward(const ModelT& model, StateT* state, const std::int32_t* prompt,
+                     int prompt_len, int chunk, float* logits,
+                     std::string* error = nullptr) {
+    return prefill_forward_cancellable(model, state, prompt, prompt_len, chunk, logits,
+                                       {}, error) == PrefillOutcome::Complete;
 }
 
 // Streams each generated token through on_token as soon as it is sampled.
@@ -81,16 +114,20 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
         if (error != nullptr) *error = exception.what();
         return std::nullopt;
     }
-    // Intermediate prompt chunks skip the final norm and lm_head.
-    if (!prefill_prompt(*session, request.prompt, request.prompt_len,
-                        request.prefill_chunk, error)) {
-        return std::nullopt;
-    }
+    // Intermediate prompt chunks skip the final norm and lm_head. A cancel
+    // during prefill returns the (possibly empty) result marked Cancelled.
+    const auto prefill = prefill_prompt_cancellable(
+        *session, request.prompt, request.prompt_len, request.prefill_chunk,
+        request.cancel, error);
+    if (prefill == PrefillOutcome::Failed) return std::nullopt;
 
-    while (!session->finished()) {
-        StepResult step;
-        if (!session->step(&step, error)) return std::nullopt;
-        if (!on_token(step)) break;
+    if (prefill == PrefillOutcome::Complete) {
+        while (!session->finished()) {
+            if (request.cancel && request.cancel()) break;
+            StepResult step;
+            if (!session->step(&step, error)) return std::nullopt;
+            if (!on_token(step)) break;
+        }
     }
 
     GenerateResult result;
@@ -131,9 +168,12 @@ std::optional<GenerateResult> generate_speculative_stream(
     auto state = model.new_state();
     typename ModelT::Snapshot scratch;
     std::vector<float> logits(static_cast<std::size_t>(vocab));
-    if (!prefill_forward(model, &state, request.prompt, request.prompt_len,
-                         request.prefill_chunk, logits.data(), error)) {
-        return std::nullopt;
+    const auto prefill = prefill_forward_cancellable(
+        model, &state, request.prompt, request.prompt_len, request.prefill_chunk,
+        logits.data(), request.cancel, error);
+    if (prefill == PrefillOutcome::Failed) return std::nullopt;
+    if (prefill == PrefillOutcome::Cancelled) {
+        return GenerateResult{{}, {}, FinishReason::Cancelled};
     }
 
     const auto argmax = [vocab](const float* values) {
@@ -147,6 +187,10 @@ std::optional<GenerateResult> generate_speculative_stream(
     FinishReason finish = FinishReason::MaxTokens;
     bool stop = false;
     while (!stop && static_cast<int>(generated.size()) < request.max_new_tokens) {
+        if (request.cancel && request.cancel()) {
+            finish = FinishReason::Cancelled;
+            break;
+        }
         std::int32_t tokens[2];
         int count = 2;
         if (request.max_new_tokens - static_cast<int>(generated.size()) == 1) {
@@ -202,8 +246,9 @@ std::optional<GenerateResult> generate_speculative(
 }
 
 // Request validation and SamplingParams -> SamplerConfig mapping live here.
-// This one-shot path is for the CLI/tests; a server can hold a Session per
-// request to use chunked prefill and step-level control.
+// One-shot wrapper over generate_stream with a callback that never stops; used
+// by the CLI, tests and the server's non-stream path, which still gets
+// prefill/decode cancellation through GenerateRequest::cancel.
 template <typename ModelT>
 std::optional<GenerateResult> generate(const ModelT& model, const GenerateRequest& request,
                                        std::string* error = nullptr) {
