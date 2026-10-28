@@ -82,7 +82,7 @@ bool send_all(int fd, std::string_view data) {
     return true;
 }
 
-bool send_response(int fd, int status, const char* content_type, std::string_view body) {
+std::string make_response(int status, const char* content_type, std::string_view body) {
     std::string response;
     response.reserve(160 + body.size());
     response += "HTTP/1.1 ";
@@ -95,14 +95,97 @@ bool send_response(int fd, int status, const char* content_type, std::string_vie
     response += std::to_string(body.size());
     response += "\r\nConnection: close\r\n\r\n";
     response.append(body);
-    return send_all(fd, response);
+    return response;
+}
+
+std::string make_error(int status, std::string_view message) {
+    std::string body(message);
+    body += '\n';
+    return make_response(status, "text/plain", body);
+}
+
+bool send_response(int fd, int status, const char* content_type, std::string_view body) {
+    return send_all(fd, make_response(status, content_type, body));
 }
 
 void send_error(int fd, int status, std::string_view message) {
-    std::string body(message);
-    body += '\n';
-    (void)send_response(fd, status, "text/plain", body);
+    (void)send_all(fd, make_error(status, message));
 }
+
+// Per-response output queue and writer. Generation only appends (bounded)
+// chunks; a slow client blocks its own writer instead of the executor. The
+// writer owns `fd` and closes it when the queue is finished and drained. A
+// keep-alive request loop would move into this object.
+constexpr std::size_t kMaxConnectionBuffer = 1 << 20;
+
+class Connection {
+public:
+    static std::shared_ptr<Connection> create(int fd) {
+        return std::shared_ptr<Connection>(new Connection(fd));
+    }
+
+    // False means dead or over the 1 MiB buffer (the caller should stop
+    // generating). A single message larger than the buffer is rejected too.
+    bool send(std::string data) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            if (dead_ || finished_) return false;
+            if (buffered_ + data.size() > kMaxConnectionBuffer) return false;
+            buffered_ += data.size();
+            pending_.push_back(std::move(data));
+        }
+        ready_.notify_one();
+        return true;
+    }
+
+    void finish() {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            finished_ = true;
+        }
+        ready_.notify_one();
+    }
+
+    // True when the peer has fully closed (POLLERR/POLLHUP/POLLNVAL).
+    bool peer_gone() const {
+        pollfd check{fd_, 0, 0};
+        return poll(&check, 1, 0) > 0 &&
+               (check.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+    }
+
+    // Runs the writer on the connection's handler thread until the queue is
+    // finished and drained, then closes the fd.
+    void run() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (true) {
+            ready_.wait(lock, [this] { return !pending_.empty() || finished_; });
+            if (pending_.empty() && finished_) break;
+            std::string chunk = std::move(pending_.front());
+            pending_.pop_front();
+            buffered_ -= chunk.size();
+            lock.unlock();
+            const bool ok = send_all(fd_, chunk);
+            lock.lock();
+            if (!ok) {
+                dead_ = true;
+                break;
+            }
+        }
+        lock.unlock();
+        close(fd_);
+    }
+
+private:
+    explicit Connection(int fd) : fd_(fd) {}
+
+    int fd_;
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::deque<std::string> pending_;
+    std::size_t buffered_ = 0;
+    bool finished_ = false;
+    bool dead_ = false;
+};
 
 int read_request(int fd, std::string* request) {
     char buffer[4096];
@@ -163,9 +246,9 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
     return true;
 }
 
-// One queued generation. The executor owns `fd` and closes it after sending.
+// One queued generation. The Connection's writer owns the fd and closes it.
 struct GenerationTask {
-    int fd = -1;
+    std::shared_ptr<Connection> connection;
     instinct::frontend::GenerateQuery query;
 };
 
@@ -179,11 +262,6 @@ inline instinct::frontend::GenerateRequest make_request(
 class GenerationQueue {
 public:
     explicit GenerationQueue(std::size_t capacity) : capacity_(capacity) {}
-
-    bool full() {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        return tasks_.size() >= capacity_;
-    }
 
     bool push(GenerationTask task) {
         {
@@ -211,8 +289,10 @@ private:
 };
 
 template <typename ModelT>
-void run_generation(const ModelT& model, const GenerationTask& task, int prefill_chunk) {
+void run_generation(const ModelT& model, const GenerationTask& task,
+                    int prefill_chunk) {
     using instinct::frontend::StepResult;
+    const auto& connection = task.connection;
     const instinct::frontend::GenerateRequest request =
         make_request(task.query, prefill_chunk);
     std::string error;
@@ -221,16 +301,17 @@ void run_generation(const ModelT& model, const GenerationTask& task, int prefill
         if (!task.query.stream) {
             const auto result = instinct::frontend::generate(model, request, &error);
             if (!result) {
-                send_error(task.fd, 500, error);
+                (void)connection->send(make_error(500, error));
                 return;
             }
-            (void)send_response(task.fd, 200, "application/json",
-                                instinct::frontend::json_generate_result(*result));
+            (void)connection->send(make_response(
+                200, "application/json",
+                instinct::frontend::json_generate_result(*result)));
             return;
         }
 
-        if (!send_all(task.fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                               "Cache-Control: no-cache\r\nConnection: close\r\n\r\n")) {
+        if (!connection->send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                              "Cache-Control: no-cache\r\nConnection: close\r\n\r\n")) {
             return;
         }
         stream_started = true;
@@ -240,21 +321,20 @@ void run_generation(const ModelT& model, const GenerationTask& task, int prefill
             model, request,
             [&](const StepResult& step) {
                 instinct::frontend::append_sse_token_event(event, step);
-                return send_all(task.fd, event);
+                return connection->send(std::move(event));
             },
             &error);
         if (!result) {
             std::fprintf(stderr, "stream failed: %s\n", error.c_str());
-            (void)send_all(task.fd, "data: {\"error\":\"generation failed\"}\n\n");
+            (void)connection->send("data: {\"error\":\"generation failed\"}\n\n");
             return;
         }
-        (void)send_all(task.fd, instinct::frontend::sse_finish_event(result->finish_reason));
+        (void)connection->send(
+            instinct::frontend::sse_finish_event(result->finish_reason));
     } catch (const std::exception& exception) {
-        if (stream_started) {
-            (void)send_all(task.fd, "data: {\"error\":\"internal error\"}\n\n");
-        } else {
-            send_error(task.fd, 500, exception.what());
-        }
+        (void)connection->send(
+            stream_started ? "data: {\"error\":\"internal error\"}\n\n"
+                           : make_error(500, exception.what()));
     }
 }
 
@@ -264,45 +344,43 @@ void run_executor(const ModelT& model, GenerationQueue* queue, int prefill_chunk
         const GenerationTask task = queue->pop();
         // A client that disconnected while queued would waste a full
         // generation; POLLHUP/POLLERR means both directions are gone.
-        pollfd check{task.fd, 0, 0};
-        if (poll(&check, 1, 0) > 0 &&
-            (check.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-            close(task.fd);
+        if (task.connection->peer_gone()) {
+            task.connection->finish();
             continue;
         }
         run_generation(model, task, prefill_chunk);
-        close(task.fd);
+        task.connection->finish();
     }
 }
 
-// Parses and validates a /generate request, then queues it. Returns true when
-// the executor owns `fd` (the caller must not close it).
+// Parses and validates a /generate request, then queues it. Returns the
+// Connection that now owns `fd`; on parse/validation errors `fd` stays with the
+// caller (nullptr).
 template <typename ModelT>
-bool submit_generate(int fd, const ModelT& model, std::int32_t eos_token,
-                     int prefill_chunk, std::string_view query, GenerationQueue* queue) {
-    if (queue->full()) {
-        send_error(fd, 503, "server busy");
-        return false;
-    }
+std::shared_ptr<Connection> submit_generate(int fd, const ModelT& model,
+                                            std::int32_t eos_token, int prefill_chunk,
+                                            std::string_view query,
+                                            GenerationQueue* queue) {
     std::string error;
     auto parsed = instinct::frontend::parse_generate_query(query, eos_token, &error);
     if (!parsed) {
         send_error(fd, 400, error);
-        return false;
+        return nullptr;
     }
     if (!validate_request(make_request(*parsed, prefill_chunk), model.config(),
                           &error)) {
         send_error(fd, 400, error);
-        return false;
+        return nullptr;
     }
+    auto connection = Connection::create(fd);
     GenerationTask task;
-    task.fd = fd;
+    task.connection = connection;
     task.query = std::move(*parsed);
     if (!queue->push(std::move(task))) {
-        send_error(fd, 503, "server busy");
-        return false;
+        (void)connection->send(make_error(503, "server busy"));
+        connection->finish();
     }
-    return true;
+    return connection;
 }
 
 template <typename ModelT>
@@ -343,7 +421,11 @@ bool handle_client(int fd, const ModelT& model, std::int32_t eos_token,
         case instinct::frontend::Route::Generate:
             break;
     }
-    return submit_generate(fd, model, eos_token, prefill_chunk, query, queue);
+    auto connection = submit_generate(fd, model, eos_token, prefill_chunk, query,
+                                      queue);
+    if (!connection) return false;
+    connection->run();
+    return true;
 }
 
 template <typename ModelT>
