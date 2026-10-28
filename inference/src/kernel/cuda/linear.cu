@@ -27,6 +27,11 @@ constexpr int kRowsPerWarp = 4;
 constexpr int kUnitsPerWarp = 32 / kLinearLanesPerUnit;
 // Prefill tile: 8 tokens per weight load halves weight traffic.
 constexpr int kTokensPerWarp = 8;
+// Remainder tiling: a 4..7 remainder runs one 4-token tile, then a 2-token tile
+// for what is left, then at most one single-token launch. The 2-token tile is
+// what makes a speculative verify forward stream weights once for two tokens.
+constexpr int kHalfTokens = kTokensPerWarp / 2;
+constexpr int kPairTokens = 2;
 constexpr int kMaxSeqChunk = kMaxGridY * kTokensPerWarp;
 static_assert(kTokensPerWarp <= F32Tile::kLaneMaxTokens, "tile exceeds lane path");
 static_assert(kTokensPerWarp <= Q4_0Block::kLaneMaxTokens, "tile exceeds lane path");
@@ -434,12 +439,15 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
         const int count = std::min(kMaxSeqChunk, seq - begin);
         const int full = count - count % kTokensPerWarp;
         int tail = count - full;
-        // Halve the tail's weight passes: a 4..7 remainder runs one half tile
-        // before the single-token launches (which stay at 1..3 rows).
         int half_tail = 0;
-        if (tail >= kTokensPerWarp / 2) {
-            half_tail = kTokensPerWarp / 2;
+        if (tail >= kHalfTokens) {
+            half_tail = kHalfTokens;
             tail -= half_tail;
+        }
+        int pair_tail = 0;
+        if (tail >= kPairTokens) {
+            pair_tail = kPairTokens;
+            tail -= pair_tail;
         }
         const float* chunk_x = x + static_cast<std::size_t>(begin) * in_dim;
         EpilogueArgs chunk_args = epilogue;
@@ -477,22 +485,37 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             }
         }
         if (half_tail > 0) {
-            launch_tile<Unit, kTokensPerWarp / 2>(
+            launch_tile<Unit, kHalfTokens>(
                 weight, chunk_x + static_cast<std::size_t>(full) * in_dim, half_tail,
                 out_dim, in_dim, tail_args,
                 chunk_y + static_cast<std::size_t>(full) * out_dim);
         }
+        if (pair_tail > 0) {
+            EpilogueArgs pair_args = tail_args;
+            if (tail_args.data != nullptr) {
+                pair_args.data =
+                    tail_args.data + static_cast<std::size_t>(half_tail) * out_dim;
+            }
+            launch_tile<Unit, kPairTokens>(
+                weight,
+                chunk_x + static_cast<std::size_t>(full + half_tail) * in_dim,
+                pair_tail, out_dim, in_dim, pair_args,
+                chunk_y + static_cast<std::size_t>(full + half_tail) * out_dim);
+        }
         if (tail > 0) {
             EpilogueArgs single_args = tail_args;
             if (tail_args.data != nullptr) {
-                single_args.data =
-                    tail_args.data + static_cast<std::size_t>(half_tail) * out_dim;
+                single_args.data = tail_args.data +
+                                   static_cast<std::size_t>(half_tail + pair_tail) *
+                                       out_dim;
             }
             launch_tile<Unit, 1>(
                 weight,
-                chunk_x + static_cast<std::size_t>(full + half_tail) * in_dim, tail,
-                out_dim, in_dim, single_args,
-                chunk_y + static_cast<std::size_t>(full + half_tail) * out_dim);
+                chunk_x + static_cast<std::size_t>(full + half_tail + pair_tail) *
+                              in_dim,
+                tail, out_dim, in_dim, single_args,
+                chunk_y + static_cast<std::size_t>(full + half_tail + pair_tail) *
+                    out_dim);
         }
         if (cudaGetLastError() != cudaSuccess) return false;
     }

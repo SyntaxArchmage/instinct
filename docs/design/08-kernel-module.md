@@ -220,7 +220,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   load/store 都向量化（8 个 float4 / 2 个 int4）。q8 缓冲是 thread-local workspace
   （按需 `cudaMalloc`，容量翻倍增长），与 `DeferSync` 的单 stream/单 forward 契约
   一致；这是 §6「算子内部不分配内存」的唯一例外。只量化 full tile 覆盖的行，
-  half tile 与 1..3 token tail 仍走 f32（那里 dp4a 只有 ~1.1x）。27B 128-token
+  half tile、2-token tile 与 1-token tail 仍走 f32（那里 dp4a 只有 ~1.1x）。27B 128-token
   prefill 237.0 → 323 t/s（Q4_0 主导矩阵单 kernel 1.6x）。数值上 activation 量化误差
   ≤ block_max/254 每元素，与 llama.cpp 的量化 activation 路径同类，实测与 pinned
   reference 的 logits 差（0.23–1.76）与 f32 路径（0.23–2.09）同量级、多数长度更小。
@@ -424,8 +424,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    长 context 显著。后续优先 Q4_0 的 d/qs plane repack（见 OPEN）与 Q5_K prefill 的
    lane 化（当前 prefill tile 下仍 spill；K lane 提到 Tokens=8 已实测 0.82x，
    不再考虑）。prefill 已加 guard-free 8-token weight
-   reuse，并对 4–7 token 的 chunk 余量使用 4-token half tile；1–3 token 的 tail 仍逐
-   token 重读权重，列为 OPEN。
+   reuse；chunk 余量按 4 → 2 → 1 拆分（4-token half tile、2-token tile、至多一个
+   1-token launch）。2-token tile 让 speculative verify 的 2-token forward 只读一遍
+   weight（实测 33 ms vs 1-token decode 21 ms）。
    attention decode/GDN prefill 形状另见 OPEN。smoke baseline 见 benchmark README。
 3. Q8_0 的 CUDA `linear` 已支持（lane-per-element），synthetic parity 通过；MTP
    binding 与 device draft 已落地（见 [10](10-weight-binding.md) §3、
@@ -474,10 +475,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   全部主层权重，更大模型/多 session 的 weight streaming 与 upload 时机仍未定。
   `DeferSync` 的 stream ownership 也是 OPEN：当前 thread-local + legacy default
   stream，multi-session/stream policy 落地时要显式传 stream/context。
-- CUDA `linear` 的 2–3 token tail 仍走 T=1 launch；speculative verify 的 2-token
-  forward 因此按 token 重读权重（实测 spec 32.6 vs plain 49.0 t/s，见
-  [11](11-prefill-forward.md) §4），2/3-token tile 是下一个前置优化（CPU linear
-  tile 见 [15](15-attention-gdn-quantized-views.md) OPEN）。
+- CUDA `linear` 的 tail 已按 4 → 2 → 1 拆分：2-token tail 走一个 tile（一次 weight
+  pass），3-token = 2+1。speculative 仍未转正（31.8 vs 48.9 t/s），瓶颈已转到
+  rejection replay 与 MTP 接受率，见 [11](11-prefill-forward.md) §4；CPU linear
+  tile 见 [15](15-attention-gdn-quantized-views.md) OPEN。
 - CUDA dp4a 的覆盖面：目前只有 Q4_0 的 prefill 全 tile（Q4_1/Q5_K/Q6_K 与所有
   1..3 token 的 tile 仍是 f32）。把 Q4_1 的 min 项（`d*q + m` 需要每 block 的
   `Σa`）和 K-quant 的 6-bit 布局接进 dp4a、以及 decode（seq=1）是否值得量化

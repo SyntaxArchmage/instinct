@@ -171,7 +171,18 @@ void check_real_model() {
             accepted += hit;
         }
         CHECK(spec == plain);
-        CHECK(spec_logits == plain_logits);
+        // The 2-token verify tile rounds differently from two single-token
+        // launches (measured ~4e-6), so the final logits use a tight tolerance.
+        {
+            double max_abs = 0.0;
+            for (int i = 0; i < vocab; ++i) {
+                max_abs = std::max(max_abs,
+                                   std::fabs(static_cast<double>(spec_logits[i]) -
+                                             plain_logits[i]));
+            }
+            std::printf("spec vs plain final logits max_abs=%.9g\n", max_abs);
+            CHECK(max_abs < 1e-4);
+        }
         std::printf("real CUDA speculative step: accepted %d/%d drafts\n", accepted,
                     kTokens / 2);
         CHECK(accepted > 0);

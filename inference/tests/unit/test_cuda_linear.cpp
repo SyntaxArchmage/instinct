@@ -201,6 +201,10 @@ void check_linear() {
                  "cuda linear q4_0 full tile");
     check_parity(weight, instinct::test::kQ4_0, out_dim, in_dim, 13,
                  "cuda linear q4_0 full plus half tail");
+    check_parity(weight, instinct::test::kQ4_0, out_dim, in_dim, 14,
+                 "cuda linear q4_0 half plus pair tail");
+    check_parity(weight, instinct::test::kQ4_0, out_dim, in_dim, 15,
+                 "cuda linear q4_0 half pair single tail");
     check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(16) * 512),
                  instinct::test::kQ4_0, 16, 512, 3,
                  "cuda linear q4_0 two warp passes");
