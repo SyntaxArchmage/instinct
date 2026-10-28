@@ -6,6 +6,7 @@
 #include "qwen38_fixture.h"
 
 #include "kernel/dequant.h"
+#include "kernel/quant.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
 
@@ -27,10 +28,12 @@ using instinct::models::qwen38::Config;
 using instinct::models::qwen38::FullAttentionState;
 using instinct::models::qwen38::GdnState;
 using instinct::models::qwen38::bind_block;
+using instinct::models::qwen38::bind_mtp;
 using instinct::models::qwen38::full_attention_block;
 using instinct::models::qwen38::gdn_block;
 using instinct::models::qwen38::is_full_attention_layer;
 using instinct::models::qwen38::LayerState;
+using instinct::models::qwen38::MtpWeights;
 using instinct::models::qwen38::main_layer_count;
 using instinct::models::qwen38::parse_config;
 using instinct::models::qwen38::resolve_block;
@@ -133,15 +136,37 @@ void smoke_full_attention(const Config& config, const BlockWeights& weights) {
     for (const float value : actual) CHECK(std::isfinite(value));
 }
 
-void expect_bind_error(const std::vector<TensorSpec>& specs, const Config& config,
-                       std::uint32_t layer, const std::string& needle) {
+template <typename Bind>
+void expect_bind_failure(const std::vector<TensorSpec>& specs, Bind bind,
+                         const std::string& needle) {
     TempFile temp(make_file(specs));
     const auto model = instinct::loader::parse_gguf(temp.path);
     CHECK(model.has_value());
     MappedFile file(temp.path);
     std::string error;
-    CHECK(!bind_block(*model, file, config, layer, &error));
+    CHECK(!bind(*model, file, error));
     CHECK(error.find(needle) != std::string::npos);
+}
+
+void expect_bind_error(const std::vector<TensorSpec>& specs, const Config& config,
+                       std::uint32_t layer, const std::string& needle) {
+    expect_bind_failure(
+        specs,
+        [&](const GgufModel& model, const MappedFile& file, std::string& error) {
+            return bind_block(model, file, config, layer, &error);
+        },
+        needle);
+}
+
+void expect_attention(const std::vector<TensorSpec>& specs, std::uint32_t layer,
+                      const BlockWeights& weights) {
+    const std::string prefix = "blk." + std::to_string(layer) + ".";
+    expect_matrix(weights.wq, spec_named(specs, prefix + "attn_q.weight"));
+    expect_matrix(weights.wk, spec_named(specs, prefix + "attn_k.weight"));
+    expect_matrix(weights.wv, spec_named(specs, prefix + "attn_v.weight"));
+    expect_matrix(weights.wo, spec_named(specs, prefix + "attn_output.weight"));
+    expect_tensor(weights.q_norm, spec_named(specs, prefix + "attn_q_norm.weight"));
+    expect_tensor(weights.k_norm, spec_named(specs, prefix + "attn_k_norm.weight"));
 }
 
 void check_binding(const std::vector<TensorSpec>& specs, const Config& config,
@@ -171,12 +196,7 @@ void check_binding(const std::vector<TensorSpec>& specs, const Config& config,
         CHECK(weights.has_value());
         CHECK(weights->full_attention);
         expect_common(specs, 3, *weights);
-        expect_matrix(weights->wq, spec_named(specs, "blk.3.attn_q.weight"));
-        expect_matrix(weights->wk, spec_named(specs, "blk.3.attn_k.weight"));
-        expect_matrix(weights->wv, spec_named(specs, "blk.3.attn_v.weight"));
-        expect_matrix(weights->wo, spec_named(specs, "blk.3.attn_output.weight"));
-        expect_tensor(weights->q_norm, spec_named(specs, "blk.3.attn_q_norm.weight"));
-        expect_tensor(weights->k_norm, spec_named(specs, "blk.3.attn_k_norm.weight"));
+        expect_attention(specs, 3, *weights);
         CHECK(weights->wqkv.data == nullptr && weights->z.data == nullptr &&
               weights->beta.data == nullptr && weights->alpha.data == nullptr &&
               weights->ssm_out.data == nullptr);
@@ -192,6 +212,54 @@ void check_binding(const std::vector<TensorSpec>& specs, const Config& config,
     CHECK(error.find("MTP") != std::string::npos);
     CHECK(!bind_block(model, file, config, 5, &error));
     CHECK(error.find("range") != std::string::npos);
+}
+
+void expect_mtp(const std::vector<TensorSpec>& specs, const Config& config,
+                const MtpWeights& weights) {
+    const std::uint32_t layer = main_layer_count(config);
+    const std::string prefix = "blk." + std::to_string(layer) + ".";
+    CHECK(weights.block.full_attention);
+    expect_common(specs, layer, weights.block);
+    expect_attention(specs, layer, weights.block);
+    expect_matrix(weights.eh_proj, spec_named(specs, prefix + "nextn.eh_proj.weight"));
+    expect_tensor(weights.enorm, spec_named(specs, prefix + "nextn.enorm.weight"));
+    expect_tensor(weights.hnorm, spec_named(specs, prefix + "nextn.hnorm.weight"));
+    expect_tensor(weights.shared_head_norm,
+                  spec_named(specs, prefix + "nextn.shared_head_norm.weight"));
+}
+
+void expect_mtp_error(const std::vector<TensorSpec>& specs, const Config& config,
+                      const std::string& needle) {
+    expect_bind_failure(
+        specs,
+        [&](const GgufModel& model, const MappedFile& file, std::string& error) {
+            return bind_mtp(model, file, config, &error);
+        },
+        needle);
+}
+
+void check_mtp_binding(const std::vector<TensorSpec>& specs, const Config& config,
+                       const GgufModel& model, const MappedFile& file) {
+    std::string error;
+    const auto weights = bind_mtp(model, file, config, &error);
+    CHECK(weights.has_value());
+    expect_mtp(specs, config, *weights);
+
+    const std::uint32_t layer = main_layer_count(config);
+    std::vector<TensorSpec> missing = specs;
+    erase_spec(missing, "blk." + std::to_string(layer) + ".nextn.hnorm.weight");
+    expect_mtp_error(missing, config, "missing tensor");
+
+    std::vector<TensorSpec> swapped = specs;
+    TensorSpec& eh = spec_mut(
+        swapped, "blk." + std::to_string(layer) + ".nextn.eh_proj.weight");
+    eh.dims = {config.embedding_length, 2 * config.embedding_length};
+    expect_mtp_error(swapped, config, "wrong shape");
+
+    Config two_mtp = config;
+    two_mtp.nextn_predict_layers = 2;
+    CHECK(!bind_mtp(model, file, two_mtp, &error));
+    CHECK(error.find("nextn_predict_layers") != std::string::npos);
 }
 
 void check_errors(const std::vector<TensorSpec>& specs, const Config& config) {
@@ -276,6 +344,15 @@ void check_real_model() {
     if (config->nextn_predict_layers != 0) {
         CHECK(!bind_block(*model, file, *config, config->block_count - 1, &error));
         CHECK(error.find("MTP") != std::string::npos);
+        auto mtp = bind_mtp(*model, file, *config, &error);
+        CHECK(mtp.has_value());
+        CHECK(mtp->block.full_attention);
+        CHECK(mtp->block.wq.data != nullptr && mtp->block.gate.data != nullptr);
+        CHECK(mtp->eh_proj.type == instinct::kernel::kTypeQ8_0);
+        const std::uint64_t hidden = config->embedding_length;
+        CHECK(mtp->enorm.size() == hidden && mtp->hnorm.size() == hidden &&
+              mtp->shared_head_norm.size() == hidden);
+        for (const float value : mtp->shared_head_norm) CHECK(std::isfinite(value));
     }
     std::cout << "real model binding passed (" << full << " full, " << gdn << " GDN)\n";
 }
@@ -284,7 +361,8 @@ void check_real_model() {
 int main() {
     try {
         const Config config = tiny_config();
-        const std::vector<TensorSpec> specs = make_specs(config);
+        std::vector<TensorSpec> specs = make_specs(config);
+        instinct::test::add_mtp_layer(specs, config, 100);
         TempFile temp(make_file(specs));
         const auto model = instinct::loader::parse_gguf(temp.path);
         CHECK(model.has_value());
@@ -292,6 +370,7 @@ int main() {
 
         check_binding(specs, config, *model, file);
         check_errors(specs, config);
+        check_mtp_binding(specs, config, *model, file);
         check_real_model();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

@@ -35,16 +35,47 @@ inline instinct::models::qwen38::Config tiny_config() {
     return config;
 }
 
-inline void add_layer(std::vector<TensorSpec>& specs,
-                      const instinct::models::qwen38::Config& config, std::uint32_t layer,
-                      int seed) {
+inline void add_block_common(std::vector<TensorSpec>& specs,
+                             const instinct::models::qwen38::Config& config,
+                             std::uint32_t layer, int seed) {
     const std::uint64_t hidden = config.embedding_length;
     const std::uint64_t ffn = config.feed_forward_length;
+    const std::string prefix = "blk." + std::to_string(layer) + ".";
+    add_f32(specs, prefix + "attn_norm.weight", {hidden}, 7, seed);
+    add_f32(specs, prefix + "post_attention_norm.weight", {hidden}, 5, seed + 1);
+    add_q4_0(specs, prefix + "ffn_gate.weight", {hidden, ffn}, seed + 20);
+    add_q4_0(specs, prefix + "ffn_up.weight", {hidden, ffn}, seed + 21);
+    add_q4_0(specs, prefix + "ffn_down.weight", {ffn, hidden}, seed + 22);
+}
+
+inline void add_full_attention_block(std::vector<TensorSpec>& specs,
+                                     const instinct::models::qwen38::Config& config,
+                                     std::uint32_t layer, int seed) {
+    add_block_common(specs, config, layer, seed);
+    const std::uint64_t hidden = config.embedding_length;
     const std::uint64_t head_dim = config.key_length;
     const std::uint64_t q_dim =
         static_cast<std::uint64_t>(config.head_count) * head_dim;
     const std::uint64_t kv_dim =
         static_cast<std::uint64_t>(config.head_count_kv) * head_dim;
+    const std::string prefix = "blk." + std::to_string(layer) + ".";
+    add_q4_0(specs, prefix + "attn_q.weight", {hidden, 2 * q_dim}, seed + 30);
+    add_q4_0(specs, prefix + "attn_k.weight", {hidden, kv_dim}, seed + 31);
+    add_q4_0(specs, prefix + "attn_v.weight", {hidden, kv_dim}, seed + 32);
+    add_q4_0(specs, prefix + "attn_output.weight", {q_dim, hidden}, seed + 33);
+    add_f32(specs, prefix + "attn_q_norm.weight", {head_dim}, 3, seed + 8);
+    add_f32(specs, prefix + "attn_k_norm.weight", {head_dim}, 5, seed + 9);
+}
+
+inline void add_layer(std::vector<TensorSpec>& specs,
+                      const instinct::models::qwen38::Config& config, std::uint32_t layer,
+                      int seed) {
+    if (instinct::models::qwen38::is_full_attention_layer(config, layer)) {
+        add_full_attention_block(specs, config, layer, seed);
+        return;
+    }
+    add_block_common(specs, config, layer, seed);
+    const std::uint64_t hidden = config.embedding_length;
     const std::uint64_t inner = config.ssm_inner_size;
     const std::uint64_t rank = config.ssm_time_step_rank;
     const std::uint64_t conv_kernel = config.ssm_conv_kernel;
@@ -53,32 +84,31 @@ inline void add_layer(std::vector<TensorSpec>& specs,
                     config.ssm_state_size;
     const std::uint64_t head_v_dim = inner / rank;
     const std::string prefix = "blk." + std::to_string(layer) + ".";
+    add_q4_0(specs, prefix + "attn_qkv.weight", {hidden, conv_channels}, seed + 30);
+    add_q4_0(specs, prefix + "attn_gate.weight", {hidden, inner}, seed + 31);
+    add_f32(specs, prefix + "ssm_conv1d.weight", {conv_kernel, conv_channels}, 3,
+            seed + 6);
+    add_q4_0(specs, prefix + "ssm_beta.weight", {hidden, rank}, seed + 32);
+    add_q4_0(specs, prefix + "ssm_alpha.weight", {hidden, rank}, seed + 33);
+    add_f32(specs, prefix + "ssm_dt.bias", {rank}, 3, seed + 9);
+    add_f32(specs, prefix + "ssm_a", {rank}, 5, seed + 10);
+    add_f32(specs, prefix + "ssm_norm.weight", {head_v_dim}, 7, seed + 11);
+    add_q4_0(specs, prefix + "ssm_out.weight", {inner, hidden}, seed + 34);
+}
 
-    add_f32(specs, prefix + "attn_norm.weight", {hidden}, 7, seed);
-    add_f32(specs, prefix + "post_attention_norm.weight", {hidden}, 5, seed + 1);
-    add_q4_0(specs, prefix + "ffn_gate.weight", {hidden, ffn}, seed + 20);
-    add_q4_0(specs, prefix + "ffn_up.weight", {hidden, ffn}, seed + 21);
-    add_q4_0(specs, prefix + "ffn_down.weight", {ffn, hidden}, seed + 22);
-
-    if (instinct::models::qwen38::is_full_attention_layer(config, layer)) {
-        add_q4_0(specs, prefix + "attn_q.weight", {hidden, 2 * q_dim}, seed + 30);
-        add_q4_0(specs, prefix + "attn_k.weight", {hidden, kv_dim}, seed + 31);
-        add_q4_0(specs, prefix + "attn_v.weight", {hidden, kv_dim}, seed + 32);
-        add_q4_0(specs, prefix + "attn_output.weight", {q_dim, hidden}, seed + 33);
-        add_f32(specs, prefix + "attn_q_norm.weight", {head_dim}, 3, seed + 8);
-        add_f32(specs, prefix + "attn_k_norm.weight", {head_dim}, 5, seed + 9);
-    } else {
-        add_q4_0(specs, prefix + "attn_qkv.weight", {hidden, conv_channels}, seed + 30);
-        add_q4_0(specs, prefix + "attn_gate.weight", {hidden, inner}, seed + 31);
-        add_f32(specs, prefix + "ssm_conv1d.weight", {conv_kernel, conv_channels}, 3,
-                seed + 6);
-        add_q4_0(specs, prefix + "ssm_beta.weight", {hidden, rank}, seed + 32);
-        add_q4_0(specs, prefix + "ssm_alpha.weight", {hidden, rank}, seed + 33);
-        add_f32(specs, prefix + "ssm_dt.bias", {rank}, 3, seed + 9);
-        add_f32(specs, prefix + "ssm_a", {rank}, 5, seed + 10);
-        add_f32(specs, prefix + "ssm_norm.weight", {head_v_dim}, 7, seed + 11);
-        add_q4_0(specs, prefix + "ssm_out.weight", {inner, hidden}, seed + 34);
-    }
+// The MTP layer is always a full-attention block regardless of the main-layer
+// interval, and carries the nextn projection and norms. Mirrors the real
+// checkpoint, where nextn.eh_proj is the only Q8_0 tensor.
+inline void add_mtp_layer(std::vector<TensorSpec>& specs,
+                          const instinct::models::qwen38::Config& config, int seed) {
+    const std::uint32_t layer = instinct::models::qwen38::main_layer_count(config);
+    add_full_attention_block(specs, config, layer, seed);
+    const std::uint64_t hidden = config.embedding_length;
+    const std::string prefix = "blk." + std::to_string(layer) + ".";
+    add_q8_0(specs, prefix + "nextn.eh_proj.weight", {2 * hidden, hidden}, seed + 40);
+    add_f32(specs, prefix + "nextn.enorm.weight", {hidden}, 7, seed + 41);
+    add_f32(specs, prefix + "nextn.hnorm.weight", {hidden}, 5, seed + 42);
+    add_f32(specs, prefix + "nextn.shared_head_norm.weight", {hidden}, 3, seed + 43);
 }
 
 inline void add_model_tensors(std::vector<TensorSpec>& specs,

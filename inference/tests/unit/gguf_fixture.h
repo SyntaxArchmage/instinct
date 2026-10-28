@@ -160,9 +160,9 @@ inline Bytes q4_1_data(std::size_t elements) {
                             {0x00, 0x38, 0x00, 0x34});  // d 0.5, m 0.25
 }
 
-inline Bytes q8_0_data(std::size_t elements) {
+inline Bytes q8_0_data(std::size_t elements, int seed = 0) {
     return quant_block_data(elements, instinct::kernel::kTypeQ8_0, 0,
-                            {0x00, 0x38});  // f16 0.5
+                            {0x00, 0x38}, seed);  // f16 0.5
 }
 
 inline Bytes q5_k_data(std::size_t elements) {
@@ -193,6 +193,12 @@ inline void add_q4_0(std::vector<TensorSpec>& specs, std::string name,
                      std::initializer_list<std::uint64_t> dims, int seed = 0) {
     add(specs, std::move(name), dims, kQ4_0,
         q4_0_data(static_cast<std::size_t>(elements_of(dims)), seed));
+}
+
+inline void add_q8_0(std::vector<TensorSpec>& specs, std::string name,
+                     std::initializer_list<std::uint64_t> dims, int seed = 0) {
+    add(specs, std::move(name), dims, instinct::kernel::kTypeQ8_0,
+        q8_0_data(static_cast<std::size_t>(elements_of(dims)), seed));
 }
 
 inline void add_f32(std::vector<TensorSpec>& specs, const std::string& name,

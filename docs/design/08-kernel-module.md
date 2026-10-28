@@ -325,8 +325,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   tokens 是 device `[count]`，out 是 `[count, hidden]`。token range 由 caller 保证
   （`Model::run` 在 forward 前校验），shim 不做 device-side 检查。除 F32 外，一个 warp
   解一个 quant unit；F32 走专用 row-copy kernel，不要求 hidden 对齐。未知 type 返回
-  `Unsupported`，hidden 不整除 unit 返回 `Error`。Q8_0 目前只由 synthetic parity
-  覆盖，等 MTP binding。`test_cuda_embedding` 覆盖六种类型、重复 token、
+  `Unsupported`，hidden 不整除 unit 返回 `Error`。Q8_0 只由 synthetic parity 覆盖
+  （真实 `token_embd` 是 Q4_0）。`test_cuda_embedding` 覆盖六种类型、重复 token、
   invalid/unsupported。
 - `models/qwen3.8-27b/cuda/swiglu_mlp`：device SwiGLU MLP block。`DeviceMlpWeights`
   上传 gate/up/down 三个 `DeviceMatrix` 与 post-attention norm；`DeviceMlpWorkspace`
@@ -414,9 +414,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    reuse，并对 4–7 token 的 chunk 余量使用 4-token half tile；1–3 token 的 tail 仍逐
    token 重读权重，列为 OPEN。
    attention decode/GDN prefill 形状另见 OPEN。smoke baseline 见 benchmark README。
-3. Q8_0 的 CUDA `linear` 已支持（lane-per-element），synthetic parity 通过；真实
-   权重只有 MTP 的 `nextn.eh_proj` 一个 tensor，等 MTP binding 后补 real-matrix
-   覆盖。主层 `linear` 类型覆盖完整。
+3. Q8_0 的 CUDA `linear` 已支持（lane-per-element），synthetic parity 通过；MTP
+   binding 已落地（见 [10](10-weight-binding.md) §3），真实权重只有 MTP 的
+   `nextn.eh_proj` 一个 tensor，real-matrix 覆盖等 MTP device 路径一起补。主层
+   `linear` 类型覆盖完整。
 4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。
 
 ## 明确不做（结构简化）

@@ -138,4 +138,43 @@ std::optional<BlockWeights> bind_block(const loader::GgufModel& model,
                                        const loader::MappedFile& file,
                                        const Config& config, std::uint32_t layer,
                                        std::string* error = nullptr);
+
+// MTP (nextn) layer: the layer after the main blocks. It is always a
+// full-attention block — the (layer + 1) % interval rule does not apply — and
+// adds the nextn norms and the concat projection around it. The token embedding
+// and lm_head come from the main model; the nextn embed/head overrides in the
+// reference are not resolved because this checkpoint has none.
+struct MtpTensors {
+    BlockTensors block;
+    const loader::GgufTensor* eh_proj = nullptr;           // [2*hidden, hidden]
+    const loader::GgufTensor* enorm = nullptr;             // [hidden]
+    const loader::GgufTensor* hnorm = nullptr;             // [hidden]
+    const loader::GgufTensor* shared_head_norm = nullptr;  // [hidden]
+};
+
+struct MtpWeights {
+    BlockWeights block;
+    MatrixView eh_proj;                  // [hidden, 2*hidden]
+    std::vector<float> enorm;            // [hidden]
+    std::vector<float> hnorm;            // [hidden]
+    std::vector<float> shared_head_norm; // [hidden]
+};
+
+// Resolve the single MTP layer. Requires nextn_predict_layers == 1, matching
+// the reference implementation's current MTP support.
+std::optional<MtpTensors> resolve_mtp(const loader::GgufModel& model,
+                                      const Config& config,
+                                      std::string* error = nullptr);
+
+// Bind the MTP block weights plus the nextn views/norms. The block part uses
+// the same BlockWeights layout as a main full-attention layer.
+bool bind_mtp_into(const loader::GgufModel& model, const loader::MappedFile& file,
+                   const MtpTensors& tensors, MtpWeights* out,
+                   std::string* error = nullptr);
+
+// resolve_mtp + bind_mtp_into.
+std::optional<MtpWeights> bind_mtp(const loader::GgufModel& model,
+                                   const loader::MappedFile& file,
+                                   const Config& config,
+                                   std::string* error = nullptr);
 }  // namespace instinct::models::qwen38

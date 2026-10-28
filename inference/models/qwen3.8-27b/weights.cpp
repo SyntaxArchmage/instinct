@@ -88,6 +88,22 @@ bool materialize_tensor(const loader::GgufModel& model, const loader::MappedFile
     }
     return true;
 }
+
+bool bind_layer_tensor(const loader::GgufModel& model, std::uint32_t layer,
+                       const char* name, Shape shape, const loader::GgufTensor** slot,
+                       std::string* error) {
+    *slot = lookup_tensor(model, layer_tensor(layer, name), shape, error);
+    return *slot != nullptr;
+}
+
+bool bind_matrix_view(const loader::GgufModel& model, const loader::MappedFile& file,
+                      const loader::GgufTensor* tensor, MatrixView* view,
+                      std::string* error) {
+    const auto data = checked_tensor_data(model, file, tensor, error);
+    if (!data) return false;
+    *view = {data->data, tensor->type};
+    return true;
+}
 }  // namespace
 
 bool is_full_attention_layer(const Config& config, std::uint32_t layer) {
@@ -143,6 +159,59 @@ std::optional<std::vector<float>> materialize_output_norm(
     return norm;
 }
 
+namespace {
+// Tensors shared by every block kind: the two norms and the SwiGLU matrices.
+bool resolve_block_common(const loader::GgufModel& model, const Config& config,
+                          std::uint32_t layer, BlockTensors* out, std::string* error) {
+    if (config.embedding_length == 0 || config.feed_forward_length == 0 ||
+        config.key_length == 0) {
+        return fail(error, "zero hidden/ffn/head dimension");
+    }
+    const std::uint64_t hidden = config.embedding_length;
+    const std::uint64_t ffn = config.feed_forward_length;
+    return bind_layer_tensor(model, layer, "attn_norm.weight", {hidden},
+                             &out->attn_norm, error) &&
+           bind_layer_tensor(model, layer, "post_attention_norm.weight", {hidden},
+                             &out->post_attention_norm, error) &&
+           bind_layer_tensor(model, layer, "ffn_gate.weight", {hidden, ffn},
+                             &out->ffn_gate, error) &&
+           bind_layer_tensor(model, layer, "ffn_up.weight", {hidden, ffn},
+                             &out->ffn_up, error) &&
+           bind_layer_tensor(model, layer, "ffn_down.weight", {ffn, hidden},
+                             &out->ffn_down, error);
+}
+
+// Full-attention tensors, including the common ones. Used by main full-attention
+// layers and by the MTP layer, which is always full attention.
+bool resolve_attention_block(const loader::GgufModel& model, const Config& config,
+                             std::uint32_t layer, BlockTensors* out,
+                             std::string* error) {
+    if (config.head_count == 0 || config.head_count_kv == 0 ||
+        config.head_count % config.head_count_kv != 0) {
+        return fail(error, "invalid attention head counts");
+    }
+    out->full_attention = true;
+    if (!resolve_block_common(model, config, layer, out, error)) return false;
+    const std::uint64_t hidden = config.embedding_length;
+    const std::uint64_t head_dim = config.key_length;
+    const std::uint64_t q_dim = static_cast<std::uint64_t>(config.head_count) * head_dim;
+    const std::uint64_t kv_dim =
+        static_cast<std::uint64_t>(config.head_count_kv) * head_dim;
+    return bind_layer_tensor(model, layer, "attn_q.weight", {hidden, 2 * q_dim},
+                             &out->wq, error) &&
+           bind_layer_tensor(model, layer, "attn_k.weight", {hidden, kv_dim},
+                             &out->wk, error) &&
+           bind_layer_tensor(model, layer, "attn_v.weight", {hidden, kv_dim},
+                             &out->wv, error) &&
+           bind_layer_tensor(model, layer, "attn_output.weight", {q_dim, hidden},
+                             &out->wo, error) &&
+           bind_layer_tensor(model, layer, "attn_q_norm.weight", {head_dim},
+                             &out->q_norm, error) &&
+           bind_layer_tensor(model, layer, "attn_k_norm.weight", {head_dim},
+                             &out->k_norm, error);
+}
+}  // namespace
+
 std::optional<BlockTensors> resolve_block(const loader::GgufModel& model,
                                           const Config& config, std::uint32_t layer,
                                           std::string* error) {
@@ -159,72 +228,76 @@ std::optional<BlockTensors> resolve_block(const loader::GgufModel& model,
     if (layer >= main_layers) {
         return reject(error, "MTP layer not supported: " + std::to_string(layer));
     }
-    if (config.embedding_length == 0 || config.feed_forward_length == 0 ||
-        config.key_length == 0) {
-        return reject(error, "zero hidden/ffn/head dimension");
-    }
 
     BlockTensors tensors;
-    tensors.full_attention = is_full_attention_layer(config, layer);
-    auto bind = [&](const char* name, Shape shape, const loader::GgufTensor** slot) {
-        *slot = lookup_tensor(model, layer_tensor(layer, name), shape, error);
-        return *slot != nullptr;
-    };
-
-    const std::uint64_t hidden = config.embedding_length;
-    const std::uint64_t ffn = config.feed_forward_length;
-    if (!bind("attn_norm.weight", {hidden}, &tensors.attn_norm) ||
-        !bind("post_attention_norm.weight", {hidden}, &tensors.post_attention_norm) ||
-        !bind("ffn_gate.weight", {hidden, ffn}, &tensors.ffn_gate) ||
-        !bind("ffn_up.weight", {hidden, ffn}, &tensors.ffn_up) ||
-        !bind("ffn_down.weight", {ffn, hidden}, &tensors.ffn_down)) {
-        return std::nullopt;
+    if (is_full_attention_layer(config, layer)) {
+        if (!resolve_attention_block(model, config, layer, &tensors, error)) {
+            return std::nullopt;
+        }
+        return tensors;
     }
 
-    if (tensors.full_attention) {
-        if (config.head_count == 0 || config.head_count_kv == 0 ||
-            config.head_count % config.head_count_kv != 0) {
-            return reject(error, "invalid attention head counts");
-        }
-        const std::uint64_t head_dim = config.key_length;
-        const std::uint64_t q_dim =
-            static_cast<std::uint64_t>(config.head_count) * head_dim;
-        const std::uint64_t kv_dim =
-            static_cast<std::uint64_t>(config.head_count_kv) * head_dim;
-        if (!bind("attn_q.weight", {hidden, 2 * q_dim}, &tensors.wq) ||
-            !bind("attn_k.weight", {hidden, kv_dim}, &tensors.wk) ||
-            !bind("attn_v.weight", {hidden, kv_dim}, &tensors.wv) ||
-            !bind("attn_output.weight", {q_dim, hidden}, &tensors.wo) ||
-            !bind("attn_q_norm.weight", {head_dim}, &tensors.q_norm) ||
-            !bind("attn_k_norm.weight", {head_dim}, &tensors.k_norm)) {
-            return std::nullopt;
-        }
-    } else {
-        if (config.ssm_time_step_rank == 0 || config.ssm_group_count == 0 ||
-            config.ssm_time_step_rank % config.ssm_group_count != 0 ||
-            config.ssm_inner_size == 0 ||
-            config.ssm_inner_size % config.ssm_time_step_rank != 0 ||
-            config.ssm_conv_kernel == 0 || config.ssm_state_size == 0) {
-            return reject(error, "invalid GDN dimensions");
-        }
-        const std::uint64_t inner = config.ssm_inner_size;
-        const std::uint64_t rank = config.ssm_time_step_rank;
-        const std::uint64_t conv_kernel = config.ssm_conv_kernel;
-        const std::uint64_t conv_channels =
-            inner + 2 * static_cast<std::uint64_t>(config.ssm_group_count) *
-                        config.ssm_state_size;
-        const std::uint64_t head_v_dim = inner / rank;
-        if (!bind("attn_qkv.weight", {hidden, conv_channels}, &tensors.wqkv) ||
-            !bind("attn_gate.weight", {hidden, inner}, &tensors.z) ||
-            !bind("ssm_conv1d.weight", {conv_kernel, conv_channels}, &tensors.conv1d) ||
-            !bind("ssm_beta.weight", {hidden, rank}, &tensors.beta) ||
-            !bind("ssm_alpha.weight", {hidden, rank}, &tensors.alpha) ||
-            !bind("ssm_dt.bias", {rank}, &tensors.dt_bias) ||
-            !bind("ssm_a", {rank}, &tensors.a) ||
-            !bind("ssm_norm.weight", {head_v_dim}, &tensors.ssm_norm) ||
-            !bind("ssm_out.weight", {inner, hidden}, &tensors.ssm_out)) {
-            return std::nullopt;
-        }
+    if (!resolve_block_common(model, config, layer, &tensors, error)) {
+        return std::nullopt;
+    }
+    if (config.ssm_time_step_rank == 0 || config.ssm_group_count == 0 ||
+        config.ssm_time_step_rank % config.ssm_group_count != 0 ||
+        config.ssm_inner_size == 0 ||
+        config.ssm_inner_size % config.ssm_time_step_rank != 0 ||
+        config.ssm_conv_kernel == 0 || config.ssm_state_size == 0) {
+        return reject(error, "invalid GDN dimensions");
+    }
+    const std::uint64_t hidden = config.embedding_length;
+    const std::uint64_t inner = config.ssm_inner_size;
+    const std::uint64_t rank = config.ssm_time_step_rank;
+    const std::uint64_t conv_kernel = config.ssm_conv_kernel;
+    const std::uint64_t conv_channels =
+        inner + 2 * static_cast<std::uint64_t>(config.ssm_group_count) *
+                    config.ssm_state_size;
+    const std::uint64_t head_v_dim = inner / rank;
+    if (!bind_layer_tensor(model, layer, "attn_qkv.weight", {hidden, conv_channels},
+                           &tensors.wqkv, error) ||
+        !bind_layer_tensor(model, layer, "attn_gate.weight", {hidden, inner},
+                           &tensors.z, error) ||
+        !bind_layer_tensor(model, layer, "ssm_conv1d.weight",
+                           {conv_kernel, conv_channels}, &tensors.conv1d, error) ||
+        !bind_layer_tensor(model, layer, "ssm_beta.weight", {hidden, rank},
+                           &tensors.beta, error) ||
+        !bind_layer_tensor(model, layer, "ssm_alpha.weight", {hidden, rank},
+                           &tensors.alpha, error) ||
+        !bind_layer_tensor(model, layer, "ssm_dt.bias", {rank}, &tensors.dt_bias,
+                           error) ||
+        !bind_layer_tensor(model, layer, "ssm_a", {rank}, &tensors.a, error) ||
+        !bind_layer_tensor(model, layer, "ssm_norm.weight", {head_v_dim},
+                           &tensors.ssm_norm, error) ||
+        !bind_layer_tensor(model, layer, "ssm_out.weight", {inner, hidden},
+                           &tensors.ssm_out, error)) {
+        return std::nullopt;
+    }
+    return tensors;
+}
+
+std::optional<MtpTensors> resolve_mtp(const loader::GgufModel& model,
+                                      const Config& config, std::string* error) {
+    if (config.nextn_predict_layers != 1) {
+        return reject(error, "nextn_predict_layers must be 1");
+    }
+    const std::uint32_t layer = main_layer_count(config);
+    if (layer == 0) return reject(error, "no MTP layer");
+    MtpTensors tensors;
+    if (!resolve_attention_block(model, config, layer, &tensors.block, error)) {
+        return std::nullopt;
+    }
+    const std::uint64_t hidden = config.embedding_length;
+    if (!bind_layer_tensor(model, layer, "nextn.eh_proj.weight",
+                           {2 * hidden, hidden}, &tensors.eh_proj, error) ||
+        !bind_layer_tensor(model, layer, "nextn.enorm.weight", {hidden},
+                           &tensors.enorm, error) ||
+        !bind_layer_tensor(model, layer, "nextn.hnorm.weight", {hidden},
+                           &tensors.hnorm, error) ||
+        !bind_layer_tensor(model, layer, "nextn.shared_head_norm.weight", {hidden},
+                           &tensors.shared_head_norm, error)) {
+        return std::nullopt;
     }
     return tensors;
 }
@@ -234,28 +307,22 @@ bool bind_block_into(const loader::GgufModel& model, const loader::MappedFile& f
                      std::string* error) {
     if (out == nullptr) return fail(error, "null BlockWeights");
     out->full_attention = tensors.full_attention;
-    auto load = [&](const loader::GgufTensor* tensor, std::vector<float>* dst) {
-        return materialize_tensor(model, file, tensor, dst, error);
-    };
-    auto bind_view = [&](const loader::GgufTensor* tensor, MatrixView* view) {
-        const auto data = checked_tensor_data(model, file, tensor, error);
-        if (!data) return false;
-        *view = {data->data, tensor->type};
-        return true;
-    };
-
-    if (!load(tensors.attn_norm, &out->attn_norm) ||
-        !load(tensors.post_attention_norm, &out->post_attention_norm) ||
-        !bind_view(tensors.ffn_gate, &out->gate) ||
-        !bind_view(tensors.ffn_up, &out->up) ||
-        !bind_view(tensors.ffn_down, &out->down)) {
+    if (!materialize_tensor(model, file, tensors.attn_norm, &out->attn_norm, error) ||
+        !materialize_tensor(model, file, tensors.post_attention_norm,
+                            &out->post_attention_norm, error) ||
+        !bind_matrix_view(model, file, tensors.ffn_gate, &out->gate, error) ||
+        !bind_matrix_view(model, file, tensors.ffn_up, &out->up, error) ||
+        !bind_matrix_view(model, file, tensors.ffn_down, &out->down, error)) {
         return false;
     }
 
     if (tensors.full_attention) {
-        if (!bind_view(tensors.wq, &out->wq) || !bind_view(tensors.wk, &out->wk) ||
-            !bind_view(tensors.wv, &out->wv) || !bind_view(tensors.wo, &out->wo) ||
-            !load(tensors.q_norm, &out->q_norm) || !load(tensors.k_norm, &out->k_norm)) {
+        if (!bind_matrix_view(model, file, tensors.wq, &out->wq, error) ||
+            !bind_matrix_view(model, file, tensors.wk, &out->wk, error) ||
+            !bind_matrix_view(model, file, tensors.wv, &out->wv, error) ||
+            !bind_matrix_view(model, file, tensors.wo, &out->wo, error) ||
+            !materialize_tensor(model, file, tensors.q_norm, &out->q_norm, error) ||
+            !materialize_tensor(model, file, tensors.k_norm, &out->k_norm, error)) {
             return false;
         }
         out->wqkv = {};
@@ -264,13 +331,15 @@ bool bind_block_into(const loader::GgufModel& model, const loader::MappedFile& f
         out->alpha = {};
         out->ssm_out = {};
     } else {
-        if (!bind_view(tensors.wqkv, &out->wqkv) || !bind_view(tensors.z, &out->z) ||
-            !load(tensors.conv1d, &out->conv1d) ||
-            !bind_view(tensors.beta, &out->beta) ||
-            !bind_view(tensors.alpha, &out->alpha) ||
-            !load(tensors.dt_bias, &out->dt_bias) || !load(tensors.a, &out->a) ||
-            !load(tensors.ssm_norm, &out->ssm_norm) ||
-            !bind_view(tensors.ssm_out, &out->ssm_out)) {
+        if (!bind_matrix_view(model, file, tensors.wqkv, &out->wqkv, error) ||
+            !bind_matrix_view(model, file, tensors.z, &out->z, error) ||
+            !materialize_tensor(model, file, tensors.conv1d, &out->conv1d, error) ||
+            !bind_matrix_view(model, file, tensors.beta, &out->beta, error) ||
+            !bind_matrix_view(model, file, tensors.alpha, &out->alpha, error) ||
+            !materialize_tensor(model, file, tensors.dt_bias, &out->dt_bias, error) ||
+            !materialize_tensor(model, file, tensors.a, &out->a, error) ||
+            !materialize_tensor(model, file, tensors.ssm_norm, &out->ssm_norm, error) ||
+            !bind_matrix_view(model, file, tensors.ssm_out, &out->ssm_out, error)) {
             return false;
         }
         out->wq = {};
@@ -289,6 +358,31 @@ std::optional<BlockWeights> bind_block(const loader::GgufModel& model,
     if (!tensors) return std::nullopt;
     BlockWeights weights;
     if (!bind_block_into(model, file, *tensors, &weights, error)) {
+        return std::nullopt;
+    }
+    return weights;
+}
+
+bool bind_mtp_into(const loader::GgufModel& model, const loader::MappedFile& file,
+                   const MtpTensors& tensors, MtpWeights* out, std::string* error) {
+    if (out == nullptr) return fail(error, "null MtpWeights");
+    if (!bind_block_into(model, file, tensors.block, &out->block, error)) return false;
+    if (!bind_matrix_view(model, file, tensors.eh_proj, &out->eh_proj, error)) {
+        return false;
+    }
+    return materialize_tensor(model, file, tensors.enorm, &out->enorm, error) &&
+           materialize_tensor(model, file, tensors.hnorm, &out->hnorm, error) &&
+           materialize_tensor(model, file, tensors.shared_head_norm,
+                              &out->shared_head_norm, error);
+}
+
+std::optional<MtpWeights> bind_mtp(const loader::GgufModel& model,
+                                   const loader::MappedFile& file,
+                                   const Config& config, std::string* error) {
+    const auto tensors = resolve_mtp(model, config, error);
+    if (!tensors) return std::nullopt;
+    MtpWeights weights;
+    if (!bind_mtp_into(model, file, *tensors, &weights, error)) {
         return std::nullopt;
     }
     return weights;

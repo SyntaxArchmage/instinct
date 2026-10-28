@@ -72,13 +72,25 @@ block 函数之后按 layer 流式调用：bind → forward → 下一个 layer�
 
 ### 3. 主层与 MTP
 
-`block_count` 包含 MTP 层（`nextn_predict_layers`）。MVP 的 binding 只覆盖主层：
+`block_count` 包含 MTP 层（`nextn_predict_layers`）。主层 binding：
 
 ```text
 layer < block_count - nextn_predict_layers
 ```
 
-layer 64（MTP）暂不绑定；MTP 的 `nextn.*` tensor 与普通 block 不同，后续单独处理。
+layer 64（MTP）由独立的 `resolve_mtp` / `bind_mtp` 覆盖，不复用 `resolve_block`
+（后者对 MTP 层返回错误）。MTP 块在架构上**始终是 full attention**，不受
+`(layer + 1) % full_attention_interval` 规则约束。`MtpWeights` 复用 `BlockWeights`
+装 attention + FFN + norms，另加：
+
+- `eh_proj`：`[2*hidden, hidden]` 的 Q8_0 view（真实 checkpoint 唯一的 q8_0 tensor）；
+- `enorm` / `hnorm` / `shared_head_norm`：f32 物化，各 `[hidden]`。
+
+token embedding 与 lm_head 走主模型的共享 fallback；reference 的
+`nextn.embed_tokens` / `nextn.shared_head_head` override 未解析（真实 checkpoint
+没有这些 tensor）。head 前的 norm 固定用 `nextn.shared_head_norm`。binding 要求
+`nextn_predict_layers == 1`（与参考实现当前的单 MTP block 支持一致）；MTP 层不进入
+主层列表（host `blocks_` / device `layers_`），主层 forward 不变。
 
 full-attention 判定：`(layer + 1) % full_attention_interval == 0`。真实 27B 为 interval=4，
 即 layer 3/7/.../63 是 full attention，其余是 GDN。
@@ -153,7 +165,6 @@ lm_head 的 quantized view 决定记录见 [13](13-lm-head-quantized.md)。
 ## OPEN
 
 - dequantized block 的 cache 策略（LRU / per-layer prefetch / 不缓存）等性能测量后再定。
-- MTP 层的绑定方式：独立 `bind_mtp`，还是给 `bind_block` 加 MTP 分支。
 - 真实权重验证是否在 self-hosted GPU job 常规执行（`INSTINCT_TEST_MODEL` 指向缓存模型）？
 - batched linear tile / activation buffer / view lifetime 见
   [15](15-attention-gdn-quantized-views.md) OPEN。
