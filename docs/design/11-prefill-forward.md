@@ -148,6 +148,14 @@ state `[n_v_heads, key_dim, value_dim]`。`gdn_block` 接收 `past`，环下标�
   才跑 quantized lm_head（head 是 mmap 上的 quantized view，见 13）。
 - `ModelState` 只应由 `Model::new_state()` 创建；字段是 public 以便测试与未来 runtime，
   调用方不应手工修改 `length` 或 layer 数。
+- `Model::save_state` / `restore_state` 是 speculative rollback 的原语：attention 与
+  MTP 的 KV 按绝对位置写，restore 只回退 `length` / `mtp_length`（多出的行由下一次
+  forward 覆盖）；GDN 的 recurrent state 与 conv ring 原地更新，save 时整体复制；
+  `last_hidden` / position stamp 一并恢复（`mtp_decode` 依赖它）。snapshot 只能
+  restore 回保存它的同一个 `ModelState`；restore 只能回退，不能前进；层数不一致时
+  拒绝。调用方复用同一个 `ModelSnapshot` 缓冲（27B 约 159 MB GDN state），避免每次
+  save 重新分配。真实 27B 上 save→decode→restore→重放同一 token 的 logits bitwise
+  相同。
 - forward 失败后 state 内容不保证可继续使用；调用方应丢弃。
 
 **MTP draft head（layer 64）**：
@@ -168,7 +176,8 @@ RoPE 位置用 `state->length`（token 将要占据的主序列位置），KV sl
 由调用方负责。真实 27B 上单步 draft 的 8 步 greedy 命中为 5/8（prompt `0,1`，只作
 smoke 检查）。CUDA `DeviceModel::mtp_decode` 走同一条路径（device 权重、state 与
 draft KV cache）；真实 27B 上 CPU↔CUDA 的 MTP logits max_abs 0.054，与 decode 的
-state 继承误差同量级。MTP cache 目前不回滚，见 OPEN。
+state 继承误差同量级。MTP cache 的 rollback 由 restore 回退 `mtp_length` 实现；
+draft/verify 循环尚未接入，见 OPEN。
 
 ### 5. 实测
 
@@ -239,8 +248,12 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 
 ## OPEN
 
-- MTP speculative decode：draft/verify 循环、MTP KV 的 rollback 与 accepted tokens
-  对齐、每步 draft 数（当前只有单步 `mtp_decode`）。device 侧 draft 目前把整块
+- MTP speculative decode：draft/verify 循环、accepted tokens 与 MTP KV 的对齐、每步
+  draft 数（当前只有单步 `mtp_decode`）。rollback 原语（CPU）已由
+  `save_state`/`restore_state` 提供，CUDA 版与 verify 一次 forward 的批量验证未做。
+  GDN 的 recurrent state 不可逆，所以 rejected verify 后只能 restore 再 replay
+  accepted prefix（j 次 forward）；这是整块 GDN copy 这一粒度选择的必然代价，需在
+  实测里和「K 个 draft 一次 verify」的收益一起评估。device 侧 draft 目前把整块
   logits D2H 回 host 采样；spec loop 落地时应改为 device argmax/top-k，只回采样结果。
 - paged KV / block manager、prefix cache、eviction。
 - batched decode 与 continuous batching。

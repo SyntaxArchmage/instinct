@@ -24,6 +24,8 @@ using instinct::loader::MappedFile;
 using instinct::models::qwen38::Config;
 using instinct::models::qwen38::FullAttentionState;
 using instinct::models::qwen38::Model;
+using instinct::models::qwen38::ModelSnapshot;
+using instinct::models::qwen38::ModelState;
 using instinct::models::qwen38::MtpWeights;
 using instinct::models::qwen38::bind_mtp;
 using instinct::test::TempFile;
@@ -257,6 +259,66 @@ void check_mtp_forward(const Model& model, const Config& config,
     CHECK(actual == expected);
 }
 
+void check_restore_replay(const Model& model, ModelState& state,
+                          const std::vector<float>& logits) {
+    std::string error;
+    ModelSnapshot snapshot;
+    CHECK(model.save_state(state, &snapshot));
+    std::vector<float> replayed(logits.size());
+    const std::int32_t token = argmax(logits);
+    CHECK(model.decode(token, &state, replayed.data(), &error));
+    CHECK(model.restore_state(&state, snapshot));
+    std::vector<float> again(logits.size());
+    CHECK(model.decode(token, &state, again.data(), &error));
+    CHECK(again == replayed);
+}
+
+void check_state_snapshot(const Model& model, const Config& config) {
+    std::string error;
+    const std::int32_t prompt[3] = {1, 2, 3};
+    std::vector<float> logits(config.vocab_size);
+    auto state = model.new_state();
+    CHECK(model.forward(prompt, 3, &state, logits.data(), &error));
+    ModelSnapshot snapshot;
+    CHECK(model.save_state(state, &snapshot));
+
+    // Advance two tokens with a draft before and after, then replay from the
+    // snapshot. The first draft after restore also checks last_hidden recovery.
+    const std::int32_t a = argmax(logits);
+    std::vector<float> first(config.vocab_size);
+    std::vector<float> second(config.vocab_size);
+    std::vector<float> draft_first(config.vocab_size);
+    std::vector<float> draft_second(config.vocab_size);
+    CHECK(model.mtp_decode(a, &state, draft_first.data(), &error));
+    CHECK(model.decode(a, &state, first.data(), &error));
+    const std::int32_t b = argmax(first);
+    CHECK(model.decode(b, &state, second.data(), &error));
+    CHECK(model.mtp_decode(argmax(second), &state, draft_second.data(), &error));
+
+    CHECK(model.restore_state(&state, snapshot));
+    std::vector<float> first_again(config.vocab_size);
+    std::vector<float> second_again(config.vocab_size);
+    std::vector<float> draft_first_again(config.vocab_size);
+    std::vector<float> draft_second_again(config.vocab_size);
+    CHECK(model.mtp_decode(a, &state, draft_first_again.data(), &error));
+    CHECK(draft_first_again == draft_first);
+    CHECK(model.decode(a, &state, first_again.data(), &error));
+    CHECK(first_again == first);
+    CHECK(model.decode(b, &state, second_again.data(), &error));
+    CHECK(second_again == second);
+    CHECK(model.mtp_decode(argmax(second_again), &state, draft_second_again.data(),
+                           &error));
+    CHECK(draft_second_again == draft_second);
+
+    ModelSnapshot ahead;
+    CHECK(model.save_state(state, &ahead));
+    ahead.length = state.length + 1;
+    CHECK(!model.restore_state(&state, ahead));
+    ModelSnapshot wrong = ahead;
+    wrong.gdn.pop_back();
+    CHECK(!model.restore_state(&state, wrong));
+}
+
 void check_load_errors(const Config& config) {
     const std::uint64_t hidden = config.embedding_length;
     const std::uint64_t vocab = config.vocab_size;
@@ -359,6 +421,10 @@ void check_real_model() {
         std::cout << "real MTP draft matched " << matched << "/8 greedy tokens\n";
         CHECK(matched > 0);
     }
+
+    // Snapshot/restore replay must be bitwise exact on the real weights too.
+    check_restore_replay(*model, state, logits);
+    std::cout << "real model snapshot restore passed\n";
     std::cout << "real model forward passed (" << logits.size() << " logits)\n";
 }
 }  // namespace
@@ -379,6 +445,7 @@ int main() {
         check_forward(*model, config);
         check_decode(*model, config);
         check_mtp_forward(*model, config, *gguf, file);
+        check_state_snapshot(*model, config);
         check_load_errors(config);
         check_f32_weights(*model, config);
         check_real_model();

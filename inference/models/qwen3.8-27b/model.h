@@ -44,6 +44,19 @@ void run_layer(const Config& config, const BlockWeights& weights, const float* x
                int past, LayerState& state, float* scratch, float* out,
                int position = -1);
 
+// Checkpoint of one sequence's mutable state. Attention and MTP KV caches are
+// written at absolute positions, so restoring only rewinds their counters (the
+// next forward overwrites the rows past the snapshot); the GDN recurrent state
+// and conv ring are updated in place and are copied by save_state. A snapshot
+// must be restored to the same ModelState it was saved from. Extend this struct
+// whenever ModelState gains mutable state.
+struct ModelSnapshot {
+    int length = 0;
+    int mtp_length = 0;
+    std::vector<float> last_hidden;  // empty when no valid h at length - 1
+    std::vector<GdnState> gdn;       // per layer; empty for attention layers
+};
+
 // Prefill/decode model assembly: token embedding -> main blocks -> final RMSNorm
 // -> lm_head for the last token.
 //
@@ -81,6 +94,14 @@ public:
     // to the main state; speculative accept/rollback is the caller's job.
     bool mtp_decode(std::int32_t token, ModelState* state, float* logits,
                     std::string* error = nullptr) const;
+
+    // Speculative-decode rollback primitive: snapshot the mutable state into a
+    // caller-owned buffer (reuse it across steps; a 27B snapshot is ~159 MB of
+    // GDN state), then restore it after a verification forward. restore only
+    // rewinds (the snapshot cannot be ahead of the state), requires the same
+    // layer count, and leaves the snapshot usable for further restores.
+    bool save_state(const ModelState& state, ModelSnapshot* snapshot) const;
+    bool restore_state(ModelState* state, const ModelSnapshot& snapshot) const;
 
     const Config& config() const { return config_; }
 

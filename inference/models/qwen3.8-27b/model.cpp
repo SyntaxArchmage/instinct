@@ -164,6 +164,42 @@ bool Model::run(const std::int32_t* tokens, int seq, ModelState* state, bool ret
     return lm_head(state->last_hidden.data(), logits, error);
 }
 
+bool Model::save_state(const ModelState& state, ModelSnapshot* snapshot) const {
+    if (snapshot == nullptr) return false;
+    snapshot->length = state.length;
+    snapshot->mtp_length = state.mtp_length;
+    if (state.last_hidden_position == state.length - 1 &&
+        !state.last_hidden.empty()) {
+        snapshot->last_hidden = state.last_hidden;
+    } else {
+        snapshot->last_hidden.clear();
+    }
+    snapshot->gdn.resize(state.layers.size());
+    for (std::size_t layer = 0; layer < state.layers.size(); ++layer) {
+        snapshot->gdn[layer] = state.layers[layer].gdn;
+    }
+    return true;
+}
+
+bool Model::restore_state(ModelState* state, const ModelSnapshot& snapshot) const {
+    if (state == nullptr || snapshot.gdn.size() != state->layers.size()) {
+        return false;
+    }
+    if (snapshot.length < 0 || snapshot.length > state->length ||
+        snapshot.mtp_length < 0 || snapshot.mtp_length > state->mtp_length) {
+        return false;
+    }
+    for (std::size_t layer = 0; layer < state->layers.size(); ++layer) {
+        state->layers[layer].gdn = snapshot.gdn[layer];
+    }
+    state->length = snapshot.length;
+    state->mtp_length = snapshot.mtp_length;
+    state->last_hidden = snapshot.last_hidden;
+    state->last_hidden_position =
+        snapshot.last_hidden.empty() ? -1 : snapshot.length - 1;
+    return true;
+}
+
 bool Model::lm_head(const float* normed, float* logits, std::string* error) const {
     if (!kernel::linear(output_.data, output_.type, normed,
                         static_cast<int>(config_.vocab_size),
