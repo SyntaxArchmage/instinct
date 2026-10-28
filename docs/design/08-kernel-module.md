@@ -202,8 +202,21 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   改前 **bitwise 相同**（每个 output row 的累加顺序不变）。行越界时 clamp 到最后一
   行并由 epilogue 丢弃，避免把 row 值放进 runtime-indexed array 造成 stack spill。
   decode（Tokens=1）仍 Rows=1 五 blocks/SM：该形状是 weight-bandwidth bound，
-  收 row 复用没有收益且会降 occupancy。K-quant（Q5_K/Q6_K）保持 lane-per-element，
-  尚未行复用。
+  收 row 复用没有收益且会降 occupancy（实测 Rows=2 单 kernel 1.06x，但 registers
+  45→55 把占用从 5 blocks/SM 压到 4，整模型 decode 49.2 → 49.1 t/s，净收益为零，
+  未采纳）。K-quant（Q5_K/Q6_K）保持 lane-per-element，尚未行复用。
+  **已测的死路**（避免重复投入）：(a) 把 8-token activation tile 预载进 shared
+  memory、让 block 内 8 warp 共享，实测 0.88–0.94x——x 虽然重复读，但 L2 能吸收，
+  瓶颈不在这里；(b) Q5_K 的 K lane path 提到 Tokens=8（2 blocks/SM、128 regs）
+  实测 0.82x 且 40 B spill，prefill 的 K-quant 继续走 lane-per-element。
+  结论：当前 tile 的数据复用已经用尽，instruction 数（每 weight 的 nibble 解包 +
+  int→float + scale/bias FMA，约 3 条/元素）才是瓶颈，继续加复用没有收益。
+  decode 的 profile（128-token prompt，nsys，每 token）：Q4_0 linear 12.5 ms、Q5_K
+  1.2、Q6_K lm_head 1.1、attention 1.1、rms_norm 0.9、F32 linear 0.8、GDN 0.6、Q4_1
+  0.34、conv1d 0.14，合计约 18.6 ms kernel + 约 1.7 ms launch 间隙 ≈ 20.3 ms/token
+  （49 t/s），约 970 launches/token。
+  Q4_0 主导矩阵已到约 1.1 TB/s（HBM 的 1/3），剩余提升空间在 launch 数（约 930/token）
+  与每 weight 的指令数，不在 tile。
   Q4_1 的 quant block 只有一个 32-element group；F32 的 dequant geometry 是
   1 element/block，改用 CUDA-local 的 32-element tile（`F32Tile`）。通用机制的约束是
   unit trait 的 `warp_value` / `lane_values`（K-quant 为 `lane_qh` +
@@ -369,8 +382,11 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    epilogue 融合（residual / silu_mul / sigmoid / softplus_affine）已基本用尽，下一步
    先 profile 确认 launch-bound，再评估 CUDA graph capture（需解决 position/workspace
    的 graph 参数更新，见 OPEN）。prefill 已做 8-token weight reuse 与 4-row warp
-   tiling，单 warp 内 x 复用与 weight 复用都用满；继续提升需要跨 warp 的 block
-   GEMM（shared-memory 分块）或 tensor-core，而不是继续调单 warp tile。profile 显示 Q4_0、Q5_K
+   tiling，单 warp 内 x 复用与 weight 复用都用满；shared-memory block GEMM 已实测
+   无效（见上），继续提升需要减少每 weight 的指令数，即 int8 dp4a 或 tensor-core
+   ——两者都会量化 activation，改变"engine 用 exact f32 activation"的 parity 语义
+   （llama.cpp 本身就是量化 activation 路径，换了之后和它更接近，但与 CPU f32
+   路径的 1e-4 容差对比要重新定），属于需要先定契约的决策，见 OPEN。profile 显示 Q4_0、Q5_K
    `ssm_out` 与 Q6_K lm_head 的 decode 都已到约 0.9–1 TB/s（约 HBM 的 50%），剩余
    偏低的是 Q4_1 / F32 小矩阵；prefill 由 linear issue 主导，GDN scan/attention 只在
    长 context 显著。后续优先 Q4_0 的 d/qs plane repack（见 OPEN）与 Q5_K prefill 的
@@ -423,6 +439,11 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   stream，multi-session/stream policy 落地时要显式传 stream/context。
 - CUDA `linear` 的 2–3 token tail 仍走 T=1 launch（MTP/speculative verify 未单独
   优化；CPU linear tile 见 [15](15-attention-gdn-quantized-views.md) OPEN）。
+- prefill 的下一步（减少每 weight 的指令数：int8 dp4a / tensor-core）会量化
+  activation，需要先定它和 "engine 用 exact f32 activation、与 CPU reference
+  1e-4 对比" 的关系：是新增一个只做 tolerance parity 的 backend，还是替换 CUDA
+  主路径。CUDA `linear` 的主导矩阵现约 1.1 TB/s（decode）与 16 TFLOP/s（prefill
+  128 token），profile 记录在 §5。
 - Q4_0 的 18-byte block stride 只保证 qs 2-byte 对齐（Q4_1 的 4-byte 起点已经对齐）；
   upload 时把 Q4_0 重排成 d/qs 两个 plane 可以让每 lane 用一条 4-byte load 取代当前
   两条 2-byte，但需要决定 weight layout 的 ownership 与 embedding 的共享方式，
