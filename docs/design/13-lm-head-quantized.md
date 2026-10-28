@@ -32,7 +32,8 @@ block 对齐由 loader parse 期保证，因此 forward 不会因为 head 配置
 - head matmul 本身变慢（串行对照）：Q4_0 `[248320, 5120]` warm 测量 0.95 s/forward，
   而常驻 f32 为 0.43 s/forward；并行后的 head 成本见
   [17](17-parallel-linear.md) 与 [11](11-prefill-forward.md) §5。
-- 每次 forward 重新读取约 700 MB quantized head，而不是 5.1 GB f32；用算力换常驻内存。
+- 每次 forward 重新读取约 1.04 GB quantized head（Q6_K），而不是 5.1 GB f32；用算力
+  换常驻内存。
 - 只对最后一个 token 计算 logits，因此 head 成本不随 prompt 长度增长。
 
 ## Rejected alternatives
@@ -42,10 +43,16 @@ block 对齐由 loader parse 期保证，因此 forward 不会因为 head 配置
 | load 时物化 f32 并常驻（11 的原决定） | 5.1 GB 常驻 + load 时 5.1 GB dequant；decode 每次仍要读 5.1 GB |
 | 第一次需要 logits 时 lazy materialize | 首次 forward 变慢，峰值仍多 5.1 GB；没有解决常驻 |
 | 每个 output row 先 dequantize 到 caller row scratch | caller 多 20 KB workspace，L1 不够用，per-row dispatch 也更多；per-block 累加更快且 API 更小 |
-| ggml quantized vec_dot / CUDA dp4a（全 token，int8 activation） | 实测过 Q6_K int8 dp4a：6-bit weight 减 32 后当 signed int8，per-16-element int8 scale，weight word 因 210-byte stride 只能用两条 16-bit load。decode 64.9 → 65.8 t/s（3 × 32-step 中位），但 real-model decode `max_abs` 0.089 → 0.143、MTP 0.167 → 0.181，tolerance 需同步放宽；收益与 README 记录的 4% run-to-run drift 同量级，而 final projection 直接进 sampler，temperature>0 的分布变化没有被 parity gate 覆盖。保留 exact-f32 activation；代码未保留 |
+| ggml quantized vec_dot（CPU） | CPU 是 exact-f32 oracle，改变 reduction order 的 SIMD 快路径被 [17](17-parallel-linear.md) 的 bitwise 契约挡住；本轮未测量 |
+| CUDA int8-activation dp4a（Q6_K，所有 token 数） | 实测过：6-bit weight 减 32 后当 signed int8，per-16-element int8 scale，weight word 因 210-byte stride 只能用两条 16-bit load。decode 64.9 → 65.8 t/s（+1.4%，3 × 32-step 中位），低于 benchmark README 记录的 4.1% run-to-run drift；real-model decode `max_abs` 0.089 → 0.143（仍在旧 0.15 gate 内）、MTP 0.167 → 0.181（超出旧 atol，需要重设 MTP assertion）。greedy top-1 parity 仍通过。成本/收益不划算：main-path dp4a 用同样的 activation 量化换到 prefill +10%、decode +16%，head 只有 +1.4%；且 final projection 直接进 sampler，temperature>0 的分布变化没有 parity gate。保留 exact-f32 activation；代码未保留 |
 
 ## OPEN
 
-- 长 generation 时是否值得 lazy f32 head 或 blockwise exact-f32 vec_dot（需 warm 重复
-  测量）。CUDA int8-activation dp4a 已实测并否决（见上）。
+- Q6_K head 的 **weight repack**（210 → 212 byte block，保持 4-byte 对齐）能否落地：
+  现状每个 weight span 需要两条 16-bit load；microbench 显示 padded stride + 单条
+  32-bit load + decode launch bound 可把 head kernel 从 1.037 → 0.581 ms，exact-f32
+  activation 不变（numerics 不动），代价是 1.05% 额外权重与一条 device-side
+  repack/upload 路径（embedding 仍用 210-byte 布局，需要独立的 packed type）。与
+  [08](08-kernel-module.md) (e) 的 Q4_0 repack 不同：那里的瓶颈不是 load 宽度。
+- tied embedding 的支持方式。
 - tied embedding 的支持方式。
