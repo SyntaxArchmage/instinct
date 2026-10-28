@@ -30,6 +30,18 @@ struct DeviceLayerState {
     DeviceGdnState gdn;
 };
 
+// Device checkpoint for speculative rollback. Attention/MTP KV caches are
+// written at absolute positions, so restoring only rewinds the counters; the
+// GDN window/recurrent buffers and the last hidden are copied device-to-device.
+// The snapshot is caller-owned and reused across steps.
+struct DeviceSnapshot {
+    int length = 0;
+    int mtp_length = 0;
+    bool has_last_hidden = false;
+    runtime::cuda::DeviceBuffer last_hidden;
+    std::vector<DeviceGdnState> gdn;  // per layer; empty for attention layers
+};
+
 // Device MTP draft head: one block (always full attention) plus the nextn
 // projection and norms. The token embedding and lm_head stay in DeviceModel.
 struct DeviceMtpWeights {
@@ -91,6 +103,12 @@ public:
     // not advance the main sequence.
     bool mtp_decode(std::int32_t token, DeviceModelState* state, float* logits,
                     std::string* error = nullptr) const;
+
+    // Checkpoint/restore mirrors the host Model primitive: copy the mutable
+    // state into a caller-owned buffer, then rewind after a verification
+    // forward. restore only rewinds and requires matching layer counts.
+    bool save_state(const DeviceModelState& state, DeviceSnapshot* snapshot) const;
+    bool restore_state(DeviceModelState* state, const DeviceSnapshot& snapshot) const;
 
     instinct::kernel::cuda::Status lm_head(const float* normed, float* logits) const;
 

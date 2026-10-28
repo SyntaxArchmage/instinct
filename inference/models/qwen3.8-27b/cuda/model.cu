@@ -235,6 +235,67 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
     return true;
 }
 
+bool DeviceModel::save_state(const DeviceModelState& state,
+                             DeviceSnapshot* snapshot) const {
+    if (snapshot == nullptr) return false;
+    snapshot->length = state.length;
+    snapshot->mtp_length = state.mtp_length;
+    const std::size_t hidden_bytes =
+        static_cast<std::size_t>(config_.embedding_length) * sizeof(float);
+    snapshot->has_last_hidden =
+        state.last_hidden_position == state.length - 1 &&
+        state.hidden_b.size() >= hidden_bytes;
+    if (snapshot->has_last_hidden &&
+        !snapshot->last_hidden.copy_prefix_from(state.hidden_b, hidden_bytes)) {
+        return false;
+    }
+    snapshot->gdn.resize(state.layers.size());
+    for (std::size_t layer = 0; layer < state.layers.size(); ++layer) {
+        const auto& gdn = state.layers[layer].gdn;
+        if (gdn.window.size() == 0) continue;
+        if (!snapshot->gdn[layer].window.copy_from(gdn.window) ||
+            !snapshot->gdn[layer].recurrent.copy_from(gdn.recurrent)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DeviceModel::restore_state(DeviceModelState* state,
+                                const DeviceSnapshot& snapshot) const {
+    if (state == nullptr || snapshot.gdn.size() != state->layers.size()) return false;
+    if (snapshot.length < 0 || snapshot.length > state->length ||
+        snapshot.mtp_length < 0 || snapshot.mtp_length > state->mtp_length) {
+        return false;
+    }
+    for (std::size_t layer = 0; layer < state->layers.size(); ++layer) {
+        auto& gdn = state->layers[layer].gdn;
+        const auto& saved = snapshot.gdn[layer];
+        if (gdn.window.size() != saved.window.size() ||
+            gdn.recurrent.size() != saved.recurrent.size()) {
+            return false;
+        }
+        if (gdn.window.size() == 0) continue;
+        if (!gdn.window.copy_from(saved.window) ||
+            !gdn.recurrent.copy_from(saved.recurrent)) {
+            return false;
+        }
+    }
+    if (snapshot.has_last_hidden) {
+        const std::size_t hidden_bytes =
+            static_cast<std::size_t>(config_.embedding_length) * sizeof(float);
+        if (!state->hidden_b.copy_prefix_from(snapshot.last_hidden, hidden_bytes)) {
+            return false;
+        }
+        state->last_hidden_position = snapshot.length - 1;
+    } else {
+        state->last_hidden_position = -1;
+    }
+    state->length = snapshot.length;
+    state->mtp_length = snapshot.mtp_length;
+    return true;
+}
+
 instinct::kernel::cuda::Status DeviceModel::lm_head(const float* normed,
                                                     float* logits) const {
     return kc::linear(output_.data(), output_.type(), normed, 1,

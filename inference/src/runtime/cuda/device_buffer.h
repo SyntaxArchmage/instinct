@@ -22,6 +22,11 @@ public:
     bool reserve(std::size_t bytes);
     // Zero-fills the whole allocation.
     bool zero();
+    // Copies the source buffer's contents (device-to-device), growing to its
+    // size. Both buffers must live on the same device.
+    bool copy_from(const DeviceBuffer& source);
+    // Copies the first `bytes` of the source, growing to at least that size.
+    bool copy_prefix_from(const DeviceBuffer& source, std::size_t bytes);
     bool upload(const void* source, std::size_t bytes);
     bool download(void* destination, std::size_t bytes) const;
     void* data() { return data_; }

@@ -110,6 +110,34 @@ void check_real_model() {
     instinct::test::expect_close(device_mtp, cpu_mtp, "cuda real model MTP", 0.15, 0.1);
     CHECK(device_state.mtp_length == 1 && cpu_state.mtp_length == 1);
 
+    // Device snapshot/restore replay must be bitwise exact.
+    instinct::models::qwen38::cuda::DeviceSnapshot snapshot;
+    CHECK(device_model->save_state(device_state, &snapshot));
+    std::vector<float> replayed(vocab);
+    const std::int32_t replay_token = instinct::test::argmax(device_logits);
+    CHECK(device_model->decode(replay_token, &device_state, replayed.data(), &error));
+    CHECK(device_model->restore_state(&device_state, snapshot));
+    std::vector<float> replayed_again(vocab);
+    CHECK(device_model->decode(replay_token, &device_state, replayed_again.data(),
+                               &error));
+    CHECK(replayed_again == replayed);
+    snapshot.length = device_state.length + 1;
+    CHECK(!device_model->restore_state(&device_state, snapshot));
+    instinct::models::qwen38::cuda::DeviceSnapshot wrong_layers;
+    CHECK(!device_model->restore_state(&device_state, wrong_layers));
+
+    // The draft cache and h_nextn are part of the snapshot too.
+    instinct::models::qwen38::cuda::DeviceSnapshot mtp_snapshot;
+    CHECK(device_model->save_state(device_state, &mtp_snapshot));
+    std::vector<float> mtp_first(vocab);
+    std::vector<float> mtp_again(vocab);
+    CHECK(device_model->mtp_decode(draft_input, &device_state, mtp_first.data(),
+                                   &error));
+    CHECK(device_model->restore_state(&device_state, mtp_snapshot));
+    CHECK(device_model->mtp_decode(draft_input, &device_state, mtp_again.data(),
+                                   &error));
+    CHECK(mtp_again == mtp_first);
+
     // Session<DeviceModel> integration: greedy sampling must match the CPU argmax.
     const instinct::frontend::GenerateRequest request{
         tokens.data(), seq, 1, -1, {0.0f, 0, 1.0f, 0}};

@@ -369,8 +369,12 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   hidden_b，MLP 写 hidden_a。`forward` 接收 host tokens/logits，内部 H2D/D2H
   staging，host 侧校验 token range；logits 路径把 output norm 后的 h_nextn 留在
   hidden_b 并记录 position stamp，`mtp_decode` 用它做一步 draft（自己的 attention
-  state 与 draft KV cache），失败时不推进 `mtp_length`、不标记主 state 失效。失败后
-  state 标记
+  state 与 draft KV cache），失败时不推进 `mtp_length`、不标记主 state 失效。
+  `save_state`/`restore_state` 用 D2D copy 保存/恢复 GDN window/recurrent；
+  h_nextn 只在 `last_hidden_position == length - 1` 时复制 `hidden` 个 float，
+  restore 同时回滚 position stamp；length/mtp_length counter 直接回退。当前
+  save/restore 各发约 97 次 blocking D2D copy（实测 ~0.57 ms），批量/异步方案见
+  [11](11-prefill-forward.md) OPEN。失败后 state 标记
   invalid，必须新建 state。支持 chunked prefill 与 decode，`state->length` 是 position
   cursor。真实 27B prefill seq=4 + decode 1 token 与 CPU `Model` 对比，max_abs ≈2e-5
   （测试 tolerance 1e-3）；manual/local（skip 77）。DeviceModel 满足 frontend

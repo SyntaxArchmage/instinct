@@ -41,6 +41,26 @@ void check_device_buffer() {
     CHECK(grown.zero());
     CHECK(grown.download(grown_values.data(), bytes));
     CHECK(grown_values == std::vector<float>(grown_values.size(), 0.0f));
+
+    instinct::test::DeviceBuffer empty;
+    instinct::test::DeviceBuffer copied;
+    CHECK(!copied.copy_from(empty));
+    CHECK(!copied.copy_prefix_from(buffer, 0));
+    CHECK(!copied.copy_prefix_from(buffer, bytes + 1));
+    CHECK(copied.copy_from(buffer));
+    std::vector<float> copied_values(source.size());
+    CHECK(copied.download(copied_values.data(), bytes));
+    CHECK(copied_values == source);
+
+    const std::vector<float> longer = {4.0f, 5.0f, 6.0f, 7.0f};
+    instinct::test::DeviceBuffer long_buffer;
+    CHECK(long_buffer.allocate(longer.size() * sizeof(float)));
+    CHECK(long_buffer.upload(longer.data(), longer.size() * sizeof(float)));
+    CHECK(copied.copy_prefix_from(long_buffer, 2 * sizeof(float)));
+    CHECK(copied.size() >= 2 * sizeof(float));
+    std::vector<float> prefix(2);
+    CHECK(copied.download(prefix.data(), prefix.size() * sizeof(float)));
+    CHECK(prefix == std::vector<float>({4.0f, 5.0f}));
 }
 }  // namespace
 

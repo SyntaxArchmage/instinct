@@ -154,8 +154,10 @@ state `[n_v_heads, key_dim, value_dim]`。`gdn_block` 接收 `past`，环下标�
   `last_hidden` / position stamp 一并恢复（`mtp_decode` 依赖它）。snapshot 只能
   restore 回保存它的同一个 `ModelState`；restore 只能回退，不能前进；层数不一致时
   拒绝。调用方复用同一个 `ModelSnapshot` 缓冲（27B 约 159 MB GDN state），避免每次
-  save 重新分配。真实 27B 上 save→decode→restore→重放同一 token 的 logits bitwise
-  相同。
+  save 重新分配。CUDA `DeviceModel` 提供同名原语：GDN window/recurrent 用 D2D copy，
+  attention/MTP KV 回退 counter；h_nextn 只在 position stamp 有效时从 `hidden_b`
+  复制 `hidden` 个 float，restore 回滚 stamp。真实 27B 上 CPU 与 CUDA 的
+  save→decode→restore→重放同一 token 的 logits 都 bitwise 相同。
 - forward 失败后 state 内容不保证可继续使用；调用方应丢弃。
 
 **MTP draft head（layer 64）**：
@@ -260,12 +262,14 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 
 - MTP speculative decode：K=1 的 greedy step 已实现（draft + 2-row verify +
   accept/replay）。K>1 需要 MTP 自己的 hidden 链式输入；采样分布下的 rejection
-  sampling、verify 批量 >2、CUDA 版（需要 device snapshot/restore）与
+  sampling、verify 批量 >2、device 版 spec step（snapshot/restore 已有）与
   Session/CLI 接入都未做。GDN 的 recurrent state 不可逆，所以 rejected verify 后
   只能 restore 再 replay accepted prefix（j 次 forward）；这是整块 GDN copy 这一粒度
   选择的必然代价，需在实测里和「K 个 draft 一次 verify」的收益一起评估。device 侧
   draft 目前把整块 logits D2H 回 host 采样；接入 CUDA spec loop 时应改为 device
-  argmax/top-k，只回采样结果。
+  argmax/top-k，只回采样结果。CUDA snapshot 目前每 save/restore 发约 97 次 blocking
+  D2D copy（实测 0.57 ms vs 单次 159 MB copy 0.185 ms）；spec loop 落地前应把
+  GDN window/recurrent 合并成 per-state arena 或改成 side-stream async copy。
 - paged KV / block manager、prefix cache、eviction。
 - batched decode 与 continuous batching。
 - binding/residency 策略是否从 `Model::forward` 上移到 runtime driver；CUDA device

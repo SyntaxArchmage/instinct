@@ -42,6 +42,18 @@ bool DeviceBuffer::reserve(std::size_t bytes) {
     return true;
 }
 
+bool DeviceBuffer::copy_from(const DeviceBuffer& source) {
+    return copy_prefix_from(source, source.bytes_);
+}
+
+bool DeviceBuffer::copy_prefix_from(const DeviceBuffer& source, std::size_t bytes) {
+    if (source.data_ == nullptr || bytes == 0 || bytes > source.bytes_) return false;
+    if (!reserve(bytes)) return false;
+    if (data_ == source.data_) return true;
+    return cudaMemcpy(data_, source.data_, bytes, cudaMemcpyDeviceToDevice) ==
+           cudaSuccess;
+}
+
 bool DeviceBuffer::zero() {
     if (data_ == nullptr || bytes_ == 0) return false;
     return cudaMemset(data_, 0, bytes_) == cudaSuccess;
