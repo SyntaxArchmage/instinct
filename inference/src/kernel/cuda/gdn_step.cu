@@ -44,16 +44,14 @@ __global__ void gdn_scan_kernel(float* __restrict__ state,
     const int begin = chunk * chunk_size;
     const int end = min(begin + chunk_size, key_dim);
     const float scale = 1.0f / sqrtf(static_cast<float>(key_dim));
-    __shared__ float step_decay;
-    __shared__ float step_update;
     for (int t = 0; t < tokens; ++t) {
-        if (threadIdx.x == 0) {
-            step_decay = expf(gate[static_cast<std::size_t>(t) * heads + head]);
-            step_update = beta[static_cast<std::size_t>(t) * heads + head];
-        }
-        __syncthreads();
-        const float decay = step_decay;
-        const float update = step_update;
+        // The decay/update are per-head constants; recomputing them here avoids
+        // the shared broadcast's two block barriers per token (a per-warp
+        // shuffle broadcast measured slightly slower).
+        const std::size_t head_offset =
+            static_cast<std::size_t>(t) * heads + head;
+        const float decay = expf(gate[head_offset]);
+        const float update = beta[head_offset];
         const std::size_t qk_offset =
             static_cast<std::size_t>(t) * qk_stride + key_head * key_dim;
         const float* q_head = q + qk_offset;
@@ -88,7 +86,6 @@ __global__ void gdn_scan_kernel(float* __restrict__ state,
             out[static_cast<std::size_t>(t) * out_stride +
                 static_cast<std::size_t>(head) * value_dim + column] = sum * scale;
         }
-        __syncthreads();
     }
 }
 }  // namespace

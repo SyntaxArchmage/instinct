@@ -334,10 +334,19 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `[key_heads, key_dim]`，v/out 是 `[heads, value_dim]`，gate/beta 是 `[heads]`。
   CPU reference 是 per-head；CUDA 把列切成 32 一组、每列再切 4 段 key_dim。
   `gdn_scan` 用同一 kernel 扫完整 chunk（q/k/v/out 支持 stride），但 prefill 仍是
-  token-serial。当前 grid 是 one block per (head, 32-column group)、每列 4 lane 切
-  key_dim，两次归约用 4-lane shuffle；27B 下为 192 blocks × 128 threads（H800 nsys
-  一次性 profile，48 heads、128×128、tokens=1 的中位 21.8 → 12.8 µs）。float4/更宽的
-  key split 收益有限（8-way 实测持平），留到需要时再调。`test_cuda_gdn_step` 覆盖
+  token-serial。旧实现每个 token 用 shared 广播 per-head 的 decay/update，前后各一次
+  `__syncthreads`；现在每个线程自行计算 `expf(gate)`（per-head 均匀），去掉这两次
+  barrier：27B 128-token prefill 0.3756 → 0.3716 s（3 次运行中位，340 → 344 t/s），
+  nsys 中该 kernel 的 prefill 单层最大 0.673 → 0.605 ms（48 层约 32.3 → 29.0 ms）；
+  decode 重测 ~64.9 t/s（3 × 32-step）。microbench（同 shape 48 层）0.669 → 0.599
+  ms/layer；per-warp `__shfl_sync` 广播 +0.4%、token loop unroll 2 +1.2%、shared
+  prefetch 按 barrier 成本推断仍更慢（未单独测）。把 `expf` 前移到
+  `softplus_affine` epilogue 可再省约 3% kernel time（≈0.26% prefill），低于噪声，
+  不在本 diff 做。kChunks=8（prefill 0.380 s）与 kColumns=16（0.375–0.377 s）也
+  更慢。当前 grid 是 one block per (head, 32-column group)、每列 4 lane 切 key_dim，
+  两次归约用 4-lane shuffle；27B 下为 192 blocks × 128 threads（decode tokens=1 的
+  中位 21.8 → 12.8 µs）。8-way key split 在 decode kernel-time 实测持平、在 prefill
+  更慢，留到 token 维度并行化时再评估。`test_cuda_gdn_step` 覆盖
   partial block、partial column group、grouped key heads、value_dim cap 与 27B 形状
   （48 value / 16 key heads，128×128），同时对比 state 与 out（atol/rtol 1e-5）。
 - `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素
@@ -541,10 +550,12 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - CUDA attention 的 prefill K/V 复用：warp-per-(query, head) 在 `q_len>1` 时重复读
   K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode split-KV 的 split
   数当前固定 4（`total>=64` 启用），自适应 split 未做。
-- GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行（one block per
-  (head, column group) / channel tile）；48 个 GDN layer 的 prefill 需要 chunked/WY
-  delta rule 或 token tiling。elementwise `softplus_affine` shim 仅保留为通用 op
-  （GDN 已用 linear epilogue）。
+- GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行。`gdn_scan` 的
+  local 变体（更宽 key split、列数、per-warp 广播）已实测出局（128-token prefill 的
+  8.5%）；token 维度的 chunked/WY delta rule 或 parallel scan 是下一个改动，但排在
+  linear/MMQ 之后，且会改变浮点结合顺序、需重跑 `test_cuda_gdn_step` 的 atol/rtol。
+  conv1d 的 token 并行是独立且更简单的改动。elementwise `softplus_affine` shim 仅
+  保留为通用 op（GDN 已用 linear epilogue）。
 - RoPE table 的跨 forward cache/ownership：当前每个 chunk 生成一次 cos/sin，并在
   该 chunk 的 16 个 full-attention layer 间复用，decode 每 token `past` 变化仍会重新
   生成；按 `context_length` 预生成整表 + offset 寻址，以及 table 与 stream/context
