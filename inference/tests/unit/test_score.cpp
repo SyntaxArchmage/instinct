@@ -1,0 +1,155 @@
+#include "frontend/score.h"
+
+#include "gguf_fixture.h"
+#include "qwen38_fixture.h"
+
+#include "loader/file.h"
+#include "loader/gguf.h"
+#include "qwen3.8-27b/model.h"
+
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using instinct::frontend::score_continuation;
+using instinct::frontend::ScoreRequest;
+using instinct::loader::MappedFile;
+using instinct::models::qwen38::Config;
+using instinct::models::qwen38::Model;
+using instinct::test::make_file;
+using instinct::test::qwen38_metadata;
+using instinct::test::TempFile;
+using instinct::test::TensorSpec;
+using instinct::test::tiny_config;
+using instinct::test::tiny_model_specs;
+
+namespace {
+#define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (0)
+
+// Independent log-softmax of a stateless forward over `prefix`.
+float reference_logprob(const Model& model, const Config& config,
+                        const std::vector<std::int32_t>& prefix,
+                        std::int32_t token, std::string* error) {
+    std::vector<float> logits(config.vocab_size);
+    CHECK(model.forward(prefix.data(), static_cast<int>(prefix.size()),
+                        logits.data(), error));
+    double max_logit = logits[0];
+    for (const float value : logits) {
+        if (value > max_logit) max_logit = value;
+    }
+    double sum = 0.0;
+    for (const float value : logits) sum += std::exp(value - max_logit);
+    return static_cast<float>((logits[token] - max_logit) - std::log(sum));
+}
+
+void check_scoring(const Model& model, const Config& config) {
+    const std::int32_t prompt[] = {1, 2};
+    const std::int32_t continuation[] = {3, 4, 5};
+    const ScoreRequest request{prompt, 2, continuation, 3};
+    std::string error;
+    const auto result = score_continuation(model, request, &error);
+    CHECK(result.has_value());
+    CHECK(result->logprobs.size() == 3);
+    CHECK(result->total_logprob() <= 0.0f);
+
+    std::vector<std::int32_t> prefix(prompt, prompt + 2);
+    double total = 0.0;
+    for (std::size_t i = 0; i < result->logprobs.size(); ++i) {
+        const float expected =
+            reference_logprob(model, config, prefix, continuation[i], &error);
+        CHECK(std::fabs(result->logprobs[i] - expected) < 1e-3f);
+        total += expected;
+        prefix.push_back(continuation[i]);
+    }
+    CHECK(std::fabs(result->total_logprob() - total) < 3e-3);
+
+    // Chunked prefill must not change the scores.
+    const ScoreRequest one_token{prompt, 2, continuation, 3, 1};
+    const ScoreRequest whole{prompt, 2, continuation, 3, 8};
+    const auto chunked = score_continuation(model, one_token, &error);
+    const auto single = score_continuation(model, whole, &error);
+    CHECK(chunked.has_value() && single.has_value());
+    for (std::size_t i = 0; i < chunked->logprobs.size(); ++i) {
+        CHECK(std::fabs(chunked->logprobs[i] - single->logprobs[i]) < 1e-6f);
+    }
+    CHECK(std::fabs(chunked->total_logprob() - single->total_logprob()) < 1e-6f);
+
+    // A one-token continuation scores without any decode step; its prompt is
+    // the full scored prefix.
+    const std::int32_t extended_prompt[] = {1, 2, 3, 4};
+    const ScoreRequest last_only{extended_prompt, 4, continuation + 2, 1};
+    const auto tail = score_continuation(model, last_only, &error);
+    CHECK(tail.has_value());
+    CHECK(tail->logprobs.size() == 1);
+    CHECK(std::fabs(tail->logprobs[0] - result->logprobs[2]) < 1e-3f);
+
+    // Exercise the scoring chunk boundary: a continuation longer than
+    // kScoreChunk must match the per-prefix reference across chunks.
+    std::vector<std::int32_t> long_continuation(20);
+    for (std::size_t i = 0; i < long_continuation.size(); ++i) {
+        long_continuation[i] = static_cast<std::int32_t>(i % config.vocab_size);
+    }
+    const ScoreRequest long_request{prompt, 2, long_continuation.data(),
+                                    static_cast<int>(long_continuation.size())};
+    const auto long_result = score_continuation(model, long_request, &error);
+    CHECK(long_result.has_value());
+    CHECK(long_result->logprobs.size() == long_continuation.size());
+    std::vector<std::int32_t> long_prefix(prompt, prompt + 2);
+    double long_total = 0.0;
+    for (std::size_t i = 0; i < long_continuation.size(); ++i) {
+        const float expected =
+            reference_logprob(model, config, long_prefix, long_continuation[i],
+                              &error);
+        CHECK(std::fabs(long_result->logprobs[i] - expected) < 1e-3f);
+        long_total += expected;
+        long_prefix.push_back(long_continuation[i]);
+    }
+    CHECK(std::fabs(long_result->total_logprob() - long_total) < 2e-2);
+}
+
+void check_errors(const Model& model, const Config& config) {
+    const std::int32_t prompt[] = {1, 2};
+    const std::int32_t continuation[] = {3};
+    std::string error;
+    CHECK(!score_continuation(model, ScoreRequest{nullptr, 2, continuation, 1}, &error));
+    CHECK(!score_continuation(model, ScoreRequest{prompt, 0, continuation, 1}, &error));
+    CHECK(!score_continuation(model, ScoreRequest{prompt, 2, nullptr, 1}, &error));
+    CHECK(!score_continuation(model, ScoreRequest{prompt, 2, continuation, 0}, &error));
+    CHECK(!score_continuation(model, ScoreRequest{prompt, 2, continuation, 1, 0}, &error));
+
+    const std::int32_t bad_prompt[] = {1,
+                                       static_cast<std::int32_t>(config.vocab_size)};
+    CHECK(!score_continuation(model,
+                              ScoreRequest{bad_prompt, 2, continuation, 1}, &error));
+    CHECK(error.find("out of range") != std::string::npos);
+    const std::int32_t bad_continuation[] = {
+        static_cast<std::int32_t>(config.vocab_size)};
+    CHECK(!score_continuation(
+        model, ScoreRequest{prompt, 2, bad_continuation, 1}, &error));
+    CHECK(error.find("out of range") != std::string::npos);
+}
+}  // namespace
+
+int main() {
+    try {
+        const Config config = tiny_config();
+        const std::vector<TensorSpec> specs = tiny_model_specs(config);
+        TempFile temp(make_file(specs, qwen38_metadata(config)));
+        const auto gguf = instinct::loader::parse_gguf(temp.path);
+        CHECK(gguf.has_value());
+        MappedFile file(temp.path);
+
+        std::string error;
+        auto model = Model::load(*gguf, file, &error);
+        CHECK(model.has_value());
+        check_scoring(*model, config);
+        check_errors(*model, config);
+    } catch (const std::exception& error) {
+        std::cerr << "FAILED: " << error.what() << '\n';
+        return 1;
+    }
+    std::cout << "score tests passed\n";
+}

@@ -232,6 +232,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 ## OPEN
 
 - OpenAI-compatible schema（JSON request body、文本 prompt）何时接入；依赖 tokenizer。
+- `/score`（continuation scoring）端点见 [18](18-continuation-scoring.md) OPEN。
 - auth/TLS：独立于 tokenizer，何时需要由部署方式决定。
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
 - per-request Session/DeviceModelState 生命周期与复用、CUDA 显存 admission、真正的并发

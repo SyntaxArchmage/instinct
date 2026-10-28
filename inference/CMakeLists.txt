@@ -174,6 +174,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_http PRIVATE instinct_frontend instinct_warnings)
   add_test(NAME frontend.http COMMAND test_http)
 
+  add_executable(test_score tests/unit/test_score.cpp)
+  target_link_libraries(test_score PRIVATE instinct_frontend instinct_models
+                        instinct_warnings)
+  add_test(NAME frontend.score COMMAND test_score)
+
   # Operator-level parity only; model block tests use independent fixtures.
   if(INSTINCT_WITH_BENCHMARK)
     foreach(target test_dequant test_kernel_ops)

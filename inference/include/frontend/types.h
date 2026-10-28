@@ -66,6 +66,14 @@ inline bool token_ids_in_range(const std::vector<std::int32_t>& tokens,
     });
 }
 
+inline bool token_ids_in_range(const std::int32_t* tokens, int count,
+                               std::int64_t vocab) {
+    for (int i = 0; i < count; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= vocab) return false;
+    }
+    return true;
+}
+
 // True when every logit-bias token ID fits in [0, vocab).
 inline bool logit_bias_in_range(
     const std::vector<std::pair<std::int32_t, float>>& biases, std::int64_t vocab) {

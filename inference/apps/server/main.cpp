@@ -248,11 +248,10 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
         *error = "prompt + max_new_tokens exceeds context_length";
         return false;
     }
-    for (int i = 0; i < request.prompt_len; ++i) {
-        if (request.prompt[i] < 0 || request.prompt[i] >= vocab) {
-            *error = "prompt token is out of range";
-            return false;
-        }
+    if (!instinct::frontend::token_ids_in_range(request.prompt, request.prompt_len,
+                                                vocab)) {
+        *error = "prompt token is out of range";
+        return false;
     }
     if (!instinct::frontend::token_ids_in_range(request.stop_tokens, vocab)) {
         *error = "stop token is out of range";

@@ -24,6 +24,7 @@
 | [15-attention-gdn-quantized-views.md](15-attention-gdn-quantized-views.md) | attention/GDN 矩阵 quantized view；block 矩阵全部转为 mapping view | decided |
 | [16-serving-session.md](16-serving-session.md) | frontend Session + streaming + 内部 token-ID HTTP/SSE server；OpenAI schema 待 tokenizer | decided |
 | [17-parallel-linear.md](17-parallel-linear.md) | kernel 内部 thread pool；linear 按 output row 并行，bitwise 不变 | decided |
+| [18-continuation-scoring.md](18-continuation-scoring.md) | continuation scoring：teacher-forced raw logprob；token-ID CLI | decided |
 
 ## Open questions
 
@@ -53,3 +54,4 @@
 - multi-session scheduler / CUDA admission / streaming backpressure（见 16）？
 - tokenizer / chat template 如何包裹 Session（见 16），以及 HF `tokenizers` C ABI +
   `tokenizer.json` 依赖何时批准（见 05）？
+- continuation scoring 的 HTTP 端点、cancel 与 scheduler 归属（见 18）？

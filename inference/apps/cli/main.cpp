@@ -3,6 +3,7 @@
 
 #include "frontend/generate.h"
 #include "frontend/parse.h"
+#include "frontend/score.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
 #include "qwen3.8-27b/model.h"
@@ -47,6 +48,7 @@ struct RunOptions {
     double penalty_present = 0.0;
     std::vector<std::int32_t> stop_ids;
     std::vector<std::pair<std::int32_t, float>> logit_bias;
+    std::vector<std::int32_t> score_tokens;
 };
 
 instinct::frontend::SamplingParams sampling_params(const RunOptions& options) {
@@ -77,6 +79,7 @@ void usage() {
         "  --penalty-present V  presence penalty (default 0 = disabled)\n"
         "  --eos ID             default: model EOS; -1 disables\n"
         "  --stop-ids ID,ID     extra stop tokens (finish_reason=stop)\n"
+        "  --score ID,ID        score these continuation tokens after --tokens\n"
         "  --logit-bias T:V,..  add V to token T's logit (before penalties)\n"
         "  --stream             print each generated token as it is sampled\n"
         "  --logits-out FILE    dump last-token logits and exit (parity mode)\n"
@@ -226,7 +229,36 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
                              static_cast<int>(options.prefill_chunk),
                              options.speculative);
     }
+    const auto print_ids = [](const char* label,
+                              const std::vector<std::int32_t>& ids) {
+        std::printf("%s:", label);
+        for (const std::int32_t token : ids) std::printf(" %d", token);
+    };
+    const auto print_logprobs = [](const std::vector<float>& logprobs) {
+        std::printf("logprobs:");
+        for (const float logprob : logprobs) std::printf(" %.6f", logprob);
+    };
     std::string error;
+    if (!options.score_tokens.empty()) {
+        const instinct::frontend::ScoreRequest request{
+            tokens.data(), static_cast<int>(tokens.size()),
+            options.score_tokens.data(),
+            static_cast<int>(options.score_tokens.size()),
+            static_cast<int>(options.prefill_chunk)};
+        const auto result =
+            instinct::frontend::score_continuation(model, request, &error);
+        if (!result) {
+            std::fprintf(stderr, "score: %s\n", error.c_str());
+            return 1;
+        }
+        print_ids("prompt", tokens);
+        std::printf("\n");
+        print_ids("continuation", options.score_tokens);
+        std::printf("\n");
+        print_logprobs(result->logprobs);
+        std::printf("\ntotal: %.6f\n", result->total_logprob());
+        return 0;
+    }
     if (options.logits_out != nullptr) {
         // Same chunked-prefill path as generation, so parity runs cover the
         // KV/GDN state continuation. Only the final chunk computes logits.
@@ -259,11 +291,10 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         static_cast<std::int32_t>(options.eos_token), sampling,
         static_cast<int>(options.prefill_chunk)};
     request.stop_tokens = options.stop_ids;
-    const auto print_result = [](const instinct::frontend::GenerateResult& result) {
-        std::printf("tokens:");
-        for (const std::int32_t token : result.tokens) std::printf(" %d", token);
-        std::printf("\nlogprobs:");
-        for (const float logprob : result.logprobs) std::printf(" %.6f", logprob);
+    const auto print_result = [&](const instinct::frontend::GenerateResult& result) {
+        print_ids("tokens", result.tokens);
+        std::printf("\n");
+        print_logprobs(result.logprobs);
         std::printf("\nfinish: %s\n",
                     instinct::frontend::finish_reason_name(result.finish_reason));
     };
@@ -274,8 +305,7 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
             std::fprintf(stderr, "generate: %s\n", error.c_str());
             return 1;
         }
-        std::printf("prompt:");
-        for (const std::int32_t token : tokens) std::printf(" %d", token);
+        print_ids("prompt", tokens);
         std::printf("\n");
         for (std::size_t i = 0; i < results->size(); ++i) {
             std::printf("sample %zu:\n", i);
@@ -358,6 +388,9 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--logit-bias") == 0) {
             options.logit_bias.clear();
             if (!parse_logit_bias(value(), &options.logit_bias)) return invalid();
+        } else if (std::strcmp(option, "--score") == 0) {
+            options.score_tokens.clear();
+            if (!parse_tokens(value(), &options.score_tokens)) return invalid();
         } else if (std::strcmp(option, "--max-new-tokens") == 0) {
             if (!parse_long(value(), 1, 1 << 20, &options.max_new_tokens)) {
                 return invalid();
@@ -471,6 +504,16 @@ int main(int argc, char** argv) {
     if (options.samples > 1 &&
         !instinct::frontend::supports_group_sampling(sampling_params(options))) {
         std::fprintf(stderr, "error: --samples > 1 requires --temperature > 0\n");
+        return 2;
+    }
+    if (!options.score_tokens.empty() &&
+        (options.stream || options.max_new_tokens != 1 || options.samples != 1 ||
+         options.logits_out != nullptr || options.tokens_out != nullptr ||
+         options.benchmark_steps > 0 || options.speculative || options.seed != 0 ||
+         eos_set || !options.stop_ids.empty() ||
+         !instinct::frontend::is_greedy(sampling_params(options)))) {
+        std::fprintf(stderr,
+                     "error: --score is exclusive with generation/sampling options\n");
         return 2;
     }
     // --tokens-out pins temperature to 0 (greedy) for the parity dump, so the
