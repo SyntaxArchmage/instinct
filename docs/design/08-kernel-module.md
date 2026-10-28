@@ -265,9 +265,12 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   handle 只能覆盖同一 activation 内的 consumer。dp4a kernel 也试过 Rows=2（microbench
   预期 loop body −13%/row、64 regs、0 spill），实际 128-token prefill 0.3497 s，
   慢于 Rows=1 的 0.3444 s；full tile 固定 Rows=1。把 Q5_K dp4a 扩到 tail/decode
-  （Tokens=1/2/4）也实测更慢：decode 64.85 → 64.4 t/s，因为 Tokens=1 的
-  `kLaneMaxTokens=1` f32 lane path（每 lane 8 个连续元素、uint2 load）比新的
-  dp4a 映射更省；Q5_K 只有 prefill full tile 走 dp4a。
+  （Tokens=1/2/4）也实测更慢（3 × 32-step runs，中位）：decode 64.85 → 64.4 t/s，
+  prefill 0.344 s 不变。原因同 (f)：Q5_K 受 5-bit weight 解包指令限制，dp4a 不减少
+  解包，反而增加 activation 量化与 per-lane sum；Q4_0 decode 的 dp4a 收益来自替换
+  f32 dequant+FMA lane path，而 Q5_K 在 Tokens=1 已有 `kLaneMaxTokens=1` 的连续
+  8-element lane path，Tokens=2/4 tail 走 `warp_value` lane-per-element，两者都比该
+  dp4a 映射省。Q5_K 只有 prefill full tile 走 dp4a。
   **已测的死路**（避免重复投入）：(a) 把 8-token activation tile 预载进 shared
   memory、让 block 内 8 warp 共享，实测 0.88–0.94x——x 虽然重复读，但 L2 能吸收，
   瓶颈不在这里；(b) Q5_K 的 K lane path 提到 Tokens=8（2 blocks/SM、128 regs）
@@ -563,8 +566,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   [11](11-prefill-forward.md) §4；CPU linear tile 见
   [15](15-attention-gdn-quantized-views.md) OPEN。
 - CUDA dp4a 的覆盖面：Q4_0 的 prefill 与 decode、Q5_K 的 prefill full tile 已走
-  dp4a；Q5_K 的 tail/decode 与 Q4_1 仍是 f32。把 Q4_1 的 min 项
-  （`d*q + m` 需要每 block 的 `Σa`）接进 dp4a、Q5_K tail/decode 的 int8 化，未定。
+  dp4a；Q5_K 的 tail/decode 与 Q4_1 仍是 f32。Q5_K tail/decode 的 int8 化已实测否决
+  （见 §10）；把 Q4_1 的 min 项（`d*q + m` 需要每 block 的 `Σa`）接进 dp4a，未定。
   Q6_K/lm_head 的 int8 activation 与 padded weight repack 都已实测并否决（见
   [13](13-lm-head-quantized.md)）。
 - q8 workspace 的所有权/生命周期：目前是 kernel 模块内的 thread-local scratch
