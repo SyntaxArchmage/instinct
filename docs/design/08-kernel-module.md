@@ -98,9 +98,11 @@ ABI 只有 §2 的一个 `linear` 签名，`w_type = kTypeF32` 表示 f32 权重
 便捷 overload 与 single-row overload。quantized 形式逐 quant block（≤256 elements）
 dequantize 到栈上 buffer：single-row 时立即累加；batched 时每个 block 只 dequantize
 一次，复用到 ≤8 个 sequence rows，per-output 累加顺序与 single-row 相同（bitwise
-一致）。不物化 f32 行或矩阵，也不需要 caller scratch。reference 语义是**精确 f32
-activations**；把 activation 量化成 Q8 的 backend（ggml vec_dot / CUDA dp4a）只做
-tolerance parity，不承诺 bitwise。CPU backend 的 `linear` 在超过 work threshold 时按
+一致）。不物化 f32 行或矩阵，也不需要 caller scratch。CPU reference 的语义是**精确
+f32 activations**，CUDA backend 走 int8 dp4a（见 §5 的 CUDA linear 条目）：activation
+按 32-element block 量化成 int8、权重 nibble 直接喂 `__dp4a`。两者只做 tolerance
+parity，不承诺 bitwise；CUDA 的 dp4a 路径与 llama.cpp 的量化 activation 路径同类，
+CPU 仍是 f32 oracle。CPU backend 的 `linear` 在超过 work threshold 时按
 output row 使用 kernel-internal thread pool（[17](17-parallel-linear.md)），每个 row 的
 dequantize 与 reduction 顺序不变，bitwise 与串行一致。
 
@@ -384,13 +386,14 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    的 graph 参数更新，见 OPEN）。prefill 已做 8-token weight reuse 与 4-row warp
    tiling，单 warp 内 x 复用与 weight 复用都用满；shared-memory block GEMM 已实测
    无效（见上），继续提升需要减少每 weight 的指令数，即 int8 dp4a 或 tensor-core
-   ——两者都会量化 activation，改变"engine 用 exact f32 activation"的 parity 语义
-   （llama.cpp 本身就是量化 activation 路径，换了之后和它更接近，但与 CPU f32
-   路径的 1e-4 容差对比要重新定），属于需要先定契约的决策，见 OPEN。profile 显示 Q4_0、Q5_K
+   ——两者都会量化 activation。**已决定**：CUDA 主路径改为 int8 dp4a（与其
+   llama.cpp 参考同为量化 activation 路径），CPU 继续是 exact-f32 oracle，parity
+   口径从 bitwise-ish 1e-4 改为 tolerance，落地细节见 OPEN。profile 显示 Q4_0、Q5_K
    `ssm_out` 与 Q6_K lm_head 的 decode 都已到约 0.9–1 TB/s（约 HBM 的 50%），剩余
    偏低的是 Q4_1 / F32 小矩阵；prefill 由 linear issue 主导，GDN scan/attention 只在
    长 context 显著。后续优先 Q4_0 的 d/qs plane repack（见 OPEN）与 Q5_K prefill 的
-   lane 化（当前 prefill tile 下仍 spill）。prefill 已加 guard-free 8-token weight
+   lane 化（当前 prefill tile 下仍 spill；K lane 提到 Tokens=8 已实测 0.82x，
+   不再考虑）。prefill 已加 guard-free 8-token weight
    reuse，并对 4–7 token 的 chunk 余量使用 4-token half tile；1–3 token 的 tail 仍逐
    token 重读权重，列为 OPEN。
    attention decode/GDN prefill 形状另见 OPEN。smoke baseline 见 benchmark README。
@@ -439,11 +442,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   stream，multi-session/stream policy 落地时要显式传 stream/context。
 - CUDA `linear` 的 2–3 token tail 仍走 T=1 launch（MTP/speculative verify 未单独
   优化；CPU linear tile 见 [15](15-attention-gdn-quantized-views.md) OPEN）。
-- prefill 的下一步（减少每 weight 的指令数：int8 dp4a / tensor-core）会量化
-  activation，需要先定它和 "engine 用 exact f32 activation、与 CPU reference
-  1e-4 对比" 的关系：是新增一个只做 tolerance parity 的 backend，还是替换 CUDA
-  主路径。CUDA `linear` 的主导矩阵现约 1.1 TB/s（decode）与 16 TFLOP/s（prefill
-  128 token），profile 记录在 §5。
+- CUDA dp4a 的落地细节（已定方向，未实现）：activation 的 per-block scale 存放
+  位置与 workspace ownership、dp4a 与现有 lane layout 的映射、以及它替换 CUDA
+  `linear` 主路径后 tolerance 与 top-1 判据怎样重定（CPU f32 oracle 不变）。
 - Q4_0 的 18-byte block stride 只保证 qs 2-byte 对齐（Q4_1 的 4-byte 起点已经对齐）；
   upload 时把 Q4_0 重排成 d/qs 两个 plane 可以让每 lane 用一条 4-byte load 取代当前
   两条 2-byte，但需要决定 weight layout 的 ownership 与 embedding 的共享方式，
