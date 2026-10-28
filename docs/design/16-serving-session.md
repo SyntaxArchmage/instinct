@@ -112,18 +112,20 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   的策略也是一次只跑一个 generation）。队列满或无法创建连接线程时返回 503（线程耗尽
   是进程级故障）；正常负载下 `/health` 不经过队列。默认只监听 localhost，无 auth/TLS。
 - 静态响应（health/400/404/405/parse-time 503）由 handler thread 通过 `send_response`
-  直接写；generation 的 JSON/SSE 由 per-response `Connection`（1 MiB 有界输出队列，
+  直接写；generation 的 JSON/SSE 由 per-response `ResponseWriter`（1 MiB 有界输出队列，
   writer 跑在 handler thread 上）发送。慢客户端只阻塞自己的 writer，不阻塞 FIFO 队首；
   缓冲或单条消息超过 1 MiB 时 `send` 返回 false，generation 记为 cancelled
   （backpressure）。响应头按 keep-alive 选择 `Connection: keep-alive|close`，SSE 固定
-  close；fd 由 handler 持有并在连接结束时关闭，`SO_SNDTIMEO` 30 s 是单次 send 的上限。
+  close。每个 accepted fd 由一个 `ClientConnection` 独占，`ConnectionRegistry` 持有其
+  unique_ptr；handler thread 只借用，结束时 `remove()`（析构并 close 在锁外进行），
+  `wait_idle()` 返回即所有 fd 已关闭。`SO_SNDTIMEO` 30 s 是单次 send 的上限。
   排队期间已完全断开的连接在 executor 取任务时用 `poll` 跳过。
 - SIGINT/SIGTERM 通过 self-pipe 唤醒 accept loop：停止接受新连接；已 accept 的请求在
   queue 关闭前入队则会被 drain，关闭后入队返回 503。随后
-  `ConnectionTracker::stop_reads()` 对每个 live connection 的 read 端调用
+  `ConnectionRegistry::stop_reads()` 对每个 live connection 的 read 端调用
   `shutdown(fd, SHUT_RD)`：只关读端，in-flight 响应仍可写，空闲 keep-alive 连接不再等
   `SO_RCVTIMEO` 的 10 s；之后进入 read 的 handler 直接退出。executor 排空已入队任务后
-  join（handler 阻塞在 `Connection::run` 时由 executor 的 `finish()` 放行，因此必须先
+  join（handler 阻塞在 `ResponseWriter::run` 时由 executor 的 `finish()` 放行，因此必须先
   join executor），最后等待所有 handler 结束，以 0 退出。没有总体 deadline：最坏要跑完
   1 个执行中 + 16 个排队 generation，慢速但持续的客户端可延长 writer drain
   （`SO_SNDTIMEO` 只是单次 send 的上限）。第二个
@@ -135,7 +137,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   （不再等 10 s），server 约 0.6 s 内 exit 0（主要是进程/model teardown）；20 个并发
   `/generate` 在 executor 已取走首个任务时得到 17×200（1 执行 + 16 排队）+ 3×503，
   否则 16 排队 + 4×503；生成期间 `/health` 200；`stream=1` 的 SSE 正常收尾；1 个执行
-  中 + 2 个排队时 SIGTERM，三条请求都收到完整 200、server 随后 exit 0；单次 write 里的
+  中 + 2 个排队时 SIGTERM，三条请求都收到完整 200、server 随后 exit 0；50 个独立请求
+  连接全部关闭后 server 的 fd 数回到 baseline（41→41）；单次 write 里的
   两个 pipelined `/health` 都 200，`/health` + POST body `/generate` + `/health` 按序
   返回且连接保持，拆成两次 write 的 request 正常拼帧；HTTP/1.0 响应 `Connection: close`
   后 EOF；`HTTP/2.0` 返回 400、`Content-Length: 1048577` 返回 413，均随后关闭连接。
@@ -180,9 +183,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - auth/TLS：独立于 tokenizer，何时需要由部署方式决定。
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
 - per-request Session/DeviceModelState 生命周期与复用、CUDA 显存 admission、真正的并发
-  model 执行（batching/scheduler）与 backpressure/取消延迟；per-accept `Connection` 把
-  fd ownership、read 注册与 shutdown 收拢（当前 `ConnectionTracker` 只是 shutdown 专用的
-  live-fd registry）。连接线程（含空闲 keep-alive 连接）仍不设上限；Batching 归
-  [11](11-prefill-forward.md)/M4。
+  model 执行（batching/scheduler）与 backpressure/取消延迟。连接线程（含空闲 keep-alive
+  连接）仍不设上限；Batching 归 [11](11-prefill-forward.md)/M4。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。

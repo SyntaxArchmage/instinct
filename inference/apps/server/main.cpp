@@ -34,7 +34,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unordered_set>
+#include <unordered_map>
 
 namespace {
 // A single executor runs generations in FIFO order (CUDA shares the legacy
@@ -138,13 +138,14 @@ void send_error(int fd, int status, std::string_view message, bool keep_alive = 
 // Per-response output queue and writer. Generation only appends (bounded)
 // chunks; a slow client blocks its own writer instead of the executor. The
 // writer drains on the handler thread and does not own the fd; the handler
-// closes it when the connection ends (keep-alive reuses the fd).
+// keeps its ClientConnection alive until run() returns, and that object closes
+// the fd (keep-alive reuses it across responses).
 constexpr std::size_t kMaxConnectionBuffer = 1 << 20;
 
-class Connection {
+class ResponseWriter {
 public:
-    static std::shared_ptr<Connection> create(int fd) {
-        return std::shared_ptr<Connection>(new Connection(fd));
+    static std::shared_ptr<ResponseWriter> create(int fd) {
+        return std::shared_ptr<ResponseWriter>(new ResponseWriter(fd));
     }
 
     // False means dead or over the 1 MiB buffer (the caller should stop
@@ -198,7 +199,7 @@ public:
     }
 
 private:
-    explicit Connection(int fd) : fd_(fd) {}
+    explicit ResponseWriter(int fd) : fd_(fd) {}
 
     int fd_;
     std::mutex mutex_;
@@ -231,10 +232,10 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
     return true;
 }
 
-// One queued generation. The handler owns the fd; Connection only serializes
-// output for the writer.
+// One queued generation. ClientConnection owns the fd; ResponseWriter only
+// serializes output for the handler thread.
 struct GenerationTask {
-    std::shared_ptr<Connection> connection;
+    std::shared_ptr<ResponseWriter> writer;
     instinct::frontend::GenerateQuery query;
     bool keep_alive = false;
 };
@@ -293,7 +294,7 @@ template <typename ModelT>
 void run_generation(const ModelT& model, const GenerationTask& task,
                     int prefill_chunk) {
     using instinct::frontend::StepResult;
-    const auto& connection = task.connection;
+    const auto& writer = task.writer;
     const instinct::frontend::GenerateRequest request =
         make_request(task.query, prefill_chunk);
     std::string error;
@@ -302,18 +303,18 @@ void run_generation(const ModelT& model, const GenerationTask& task,
         if (!task.query.stream) {
             const auto result = instinct::frontend::generate(model, request, &error);
             if (!result) {
-                (void)connection->send(make_error(500, error, task.keep_alive));
+                (void)writer->send(make_error(500, error, task.keep_alive));
                 return;
             }
-            (void)connection->send(make_response(
+            (void)writer->send(make_response(
                 200, "application/json",
                 instinct::frontend::json_generate_result(*result),
                 task.keep_alive));
             return;
         }
 
-        if (!connection->send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                              "Cache-Control: no-cache\r\nConnection: close\r\n\r\n")) {
+        if (!writer->send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                          "Cache-Control: no-cache\r\nConnection: close\r\n\r\n")) {
             return;
         }
         stream_started = true;
@@ -323,18 +324,18 @@ void run_generation(const ModelT& model, const GenerationTask& task,
             model, request,
             [&](const StepResult& step) {
                 instinct::frontend::append_sse_token_event(event, step);
-                return connection->send(std::move(event));
+                return writer->send(std::move(event));
             },
             &error);
         if (!result) {
             std::fprintf(stderr, "stream failed: %s\n", error.c_str());
-            (void)connection->send("data: {\"error\":\"generation failed\"}\n\n");
+            (void)writer->send("data: {\"error\":\"generation failed\"}\n\n");
             return;
         }
-        (void)connection->send(
+        (void)writer->send(
             instinct::frontend::sse_finish_event(result->finish_reason));
     } catch (const std::exception& exception) {
-        (void)connection->send(
+        (void)writer->send(
             stream_started ? "data: {\"error\":\"internal error\"}\n\n"
                            : make_error(500, exception.what()));
     }
@@ -345,67 +346,97 @@ void run_executor(const ModelT& model, GenerationQueue* queue, int prefill_chunk
     while (auto task = queue->pop()) {
         // A client that disconnected while queued would waste a full
         // generation; POLLHUP/POLLERR means both directions are gone.
-        if (task->connection->peer_gone()) {
-            task->connection->finish();
+        if (task->writer->peer_gone()) {
+            task->writer->finish();
             continue;
         }
         run_generation(model, *task, prefill_chunk);
-        task->connection->finish();
+        task->writer->finish();
     }
 }
 
-// Tracks live connection handler threads and their fds, so shutdown can wake
-// idle keep-alive connections instead of waiting for the socket read timeout.
-// stop_reads() is one-shot; the fd is owned and closed by the handler, which
-// leaves the tracker first.
-class ConnectionTracker {
+// Owns one accepted fd for the lifetime of its handler thread. The registry
+// owns it; the handler borrows it and calls remove() last, so the destructor
+// closes the fd exactly once, after shutdown has stopped using it.
+class ClientConnection {
 public:
-    void enter(int fd) {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        fds_.insert(fd);
-        ++count_;
-    }
+    explicit ClientConnection(int fd) : fd_(fd) {}
+    ~ClientConnection() { (void)close(fd_); }
+    ClientConnection(const ClientConnection&) = delete;
+    ClientConnection& operator=(const ClientConnection&) = delete;
 
-    void leave(int fd) {
-        bool last = false;
-        {
-            const std::lock_guard<std::mutex> lock(mutex_);
-            fds_.erase(fd);
-            last = --count_ == 0;
-        }
-        if (last) idle_.notify_all();
-    }
+    int fd() const { return fd_; }
 
     // False once shutdown started: the handler should stop reading.
     bool begin_read() const {
         return !stopping_.load(std::memory_order_acquire);
     }
 
-    // Shuts down the read side of every live connection: a blocked recv wakes
-    // with EOF, while in-flight responses can still write.
+    // Shuts down the read side: a blocked recv wakes with EOF, while in-flight
+    // responses can still write.
     void stop_reads() {
         stopping_.store(true, std::memory_order_release);
+        (void)shutdown(fd_, SHUT_RD);
+    }
+
+private:
+    int fd_;
+    std::atomic<bool> stopping_{false};
+};
+
+// Owns every live connection, so shutdown can wake idle keep-alive handlers
+// instead of waiting for the socket read timeout. The handler thread borrows
+// its ClientConnection and calls remove() last; remove() destroys the
+// connection (closing the fd) outside the registry lock, so stop_reads() never
+// sees a closed descriptor and wait_idle() returns only after every fd closed.
+class ConnectionRegistry {
+public:
+    // Takes ownership and returns a borrowed pointer valid until remove().
+    ClientConnection* add(std::unique_ptr<ClientConnection> connection) {
+        ClientConnection* raw = connection.get();
         const std::lock_guard<std::mutex> lock(mutex_);
-        for (const int fd : fds_) (void)shutdown(fd, SHUT_RD);
+        live_.emplace(raw, std::move(connection));
+        return raw;
+    }
+
+    void remove(ClientConnection* connection) {
+        std::unique_ptr<ClientConnection> owned;
+        bool last = false;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            const auto entry = live_.find(connection);
+            if (entry == live_.end()) return;
+            owned = std::move(entry->second);
+            live_.erase(entry);
+            last = live_.empty();
+        }
+        owned.reset();  // closes the fd before reporting idle
+        if (last) idle_.notify_all();
+    }
+
+    // One-shot: wakes every reader; later begin_read() calls observe the
+    // per-connection latch and return without recv.
+    void stop_reads() {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& entry : live_) entry.second->stop_reads();
     }
 
     void wait_idle() {
         std::unique_lock<std::mutex> lock(mutex_);
-        idle_.wait(lock, [this] { return count_ == 0; });
+        idle_.wait(lock, [this] { return live_.empty(); });
     }
 
 private:
     std::mutex mutex_;
     std::condition_variable idle_;
-    std::unordered_set<int> fds_;
-    std::atomic<bool> stopping_{false};
-    int count_ = 0;
+    std::unordered_map<ClientConnection*, std::unique_ptr<ClientConnection>> live_;
 };
 
 template <typename ModelT>
-void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
-                   int prefill_chunk, GenerationQueue* queue,
-                   ConnectionTracker* tracker) {
+void handle_client(ClientConnection& client, const ModelT& model,
+                   std::int32_t eos_token, int prefill_chunk,
+                   GenerationQueue* queue) {
+    const int fd = client.fd();
     timeval timeout{};
     timeout.tv_sec = 10;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
@@ -418,7 +449,7 @@ void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
     std::size_t offset = 0;  // bytes of `buffer` already consumed
     char chunk[4096];
     while (true) {
-        if (!tracker->begin_read()) return;
+        if (!client.begin_read()) return;
         std::string error;
         instinct::frontend::HttpRequest request;
         const auto pending = [&] {
@@ -473,17 +504,17 @@ void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
                     break;
                 }
                 const bool response_keep_alive = keep_alive && !parsed->stream;
-                auto connection = Connection::create(fd);
+                auto writer = ResponseWriter::create(fd);
                 GenerationTask task;
-                task.connection = connection;
+                task.writer = writer;
                 task.query = std::move(*parsed);
                 task.keep_alive = response_keep_alive;
                 if (!queue->push(std::move(task))) {
-                    (void)connection->send(
+                    (void)writer->send(
                         make_error(503, "server busy", response_keep_alive));
-                    connection->finish();
+                    writer->finish();
                 }
-                connection->run();
+                writer->run();
                 if (!response_keep_alive) return;
                 break;
             }
@@ -550,7 +581,7 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
     std::thread executor([&queue, &model, prefill_chunk] {
         run_executor(model, &queue, prefill_chunk);
     });
-    ConnectionTracker connections;
+    ConnectionRegistry connections;
     while (true) {
         pollfd fds[2] = {{listener, POLLIN, 0}, {stop_pipe[0], POLLIN, 0}};
         const int ready = poll(fds, 2, -1);
@@ -567,24 +598,23 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
             std::perror("accept");
             break;
         }
-        connections.enter(client);
+        ClientConnection* connection = connections.add(
+            std::make_unique<ClientConnection>(client));
         try {
-            std::thread([client, &model, eos_token, prefill_chunk, &queue, &connections] {
+            std::thread([connection, &model, eos_token, prefill_chunk, &queue,
+                         &connections] {
                 try {
-                    handle_client(client, model, eos_token, prefill_chunk, &queue,
-                                  &connections);
+                    handle_client(*connection, model, eos_token, prefill_chunk, &queue);
                 } catch (const std::exception& exception) {
                     std::fprintf(stderr, "request failed: %s\n", exception.what());
-                    send_error(client, 500, "internal error");
+                    send_error(connection->fd(), 500, "internal error");
                 }
-                close(client);
-                connections.leave(client);
+                connections.remove(connection);
             }).detach();
         } catch (const std::exception& exception) {
             std::fprintf(stderr, "cannot spawn worker: %s\n", exception.what());
-            send_error(client, 503, "server busy");
-            close(client);
-            connections.leave(client);
+            send_error(connection->fd(), 503, "server busy");
+            connections.remove(connection);
         }
     }
     close(listener);
@@ -595,7 +625,7 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
     // Wakes idle readers now; in-flight generations still drain and their
     // responses can still be written.
     connections.stop_reads();
-    // Handlers blocked in Connection::run() are released by the executor's
+    // Handlers blocked in ResponseWriter::run() are released by the executor's
     // finish(), so the executor must be joined before waiting for them.
     executor.join();
     connections.wait_idle();
