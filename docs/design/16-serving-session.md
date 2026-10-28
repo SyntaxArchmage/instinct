@@ -109,9 +109,19 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   writer 排空后 `close`（响应头固定 `Connection: close`，`SO_SNDTIMEO` 30 s 决定 drain
   上限）。解析失败/health/404/405 以及 parse-time 503 仍由 handler thread 直接发送；
   排队期间已完全断开的连接在 executor 取任务时用 `poll` 跳过。
+- SIGINT/SIGTERM 通过 self-pipe 唤醒 accept loop：停止接受新连接；已 accept 的请求在
+  queue 关闭前入队则会被 drain，关闭后入队返回 503。executor 排空已入队任务后 join，
+  再等待所有连接 handler 退出（handler 阻塞在 `Connection::run`，由 executor 的
+  `finish()` 放行，因此必须先 join executor），以 0 退出。没有总体 deadline：最坏要跑
+  完 1 个执行中 + 16 个排队 generation；空闲连接最多再等 `SO_RCVTIMEO` 10 s，慢速但
+  持续的客户端可延长 writer drain（`SO_SNDTIMEO` 只是单次 send 的上限）。第二个
+  SIGINT/SIGTERM 立即 `_exit(0)`，编排层也可在此之后 SIGKILL。信号在 listen 之后安装，
+  模型加载期间收到信号走默认处置。
 - 手工验证：两个并发 `/generate` 都 200；20 个并发 `/generate` 在 executor 已取走首个
   任务时得到 17×200（1 执行 + 16 排队）+ 3×503，否则 16 排队 + 4×503；生成期间
-  `/health` 200；`stream=1` 的 SSE 正常收尾。
+  `/health` 200；`stream=1` 的 SSE 正常收尾；空闲时 SIGTERM 约 0.7 s 退出（主要是
+  进程/model teardown）；1 个执行中 + 2 个排队时 SIGTERM，三条请求都收到完整 200、
+  server 随后 exit 0。
 - penalties 的语义与默认值见 [12](12-sampler.md)；server 只做参数透传，`penalty_last_n=0`
   时整条路径 disabled。
 - `--backend cpu|cuda`（默认 cpu）显式选择 `qwen38::Model` 或
@@ -154,11 +164,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
 - server 的 keep-alive、per-request Session/DeviceModelState 生命周期与复用、CUDA
   显存 admission、真正的并发 model 执行（batching/scheduler）与 backpressure/取消延迟。
-  generation 已是有界 FIFO（16）+ 单 executor，连接输出已有 per-response writer；
-  连接线程（含 writer）仍不设上限（受 accept backlog / socket timeout 约束），executor
-  与 writer 均不可 join。按代价排序的下一层：per-accept Connection + read loop（health/
-  error 也走同一 write path、统一 liveness）→ 可 join 的 executor + 可关闭 queue +
-  live-connection registry 做 shutdown/drain → keep-alive（reset/去掉硬编码
-  `Connection: close`）→ batching（归 [11](11-prefill-forward.md)/M4）。
+  generation 已是有界 FIFO（16）+ 单 executor，连接输出已有 per-response writer，
+  executor 可 join、queue 可关闭，SIGINT/SIGTERM 会 drain。连接线程（含 writer）仍不设
+  上限（受 accept backlog / socket timeout 约束）。按代价排序的下一层：per-accept
+  Connection + read loop（health/error 也走同一 write path、统一 liveness）→
+  keep-alive（reset/去掉硬编码 `Connection: close`）→ batching（归
+  [11](11-prefill-forward.md)/M4）。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。

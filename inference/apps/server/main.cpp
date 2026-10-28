@@ -12,6 +12,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <fcntl.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -19,7 +20,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
+#include <csignal>
 #include <cstdint>
 #include <deque>
 #include <cstdio>
@@ -40,6 +43,20 @@ namespace {
 // next request gets 503.
 constexpr int kMaxQueuedGenerations = 16;
 constexpr int kListenBacklog = 16;
+
+// SIGINT/SIGTERM wake the accept loop through a self-pipe (write is
+// async-signal-safe).
+int g_stop_pipe = -1;
+volatile std::sig_atomic_t g_stop_requested = 0;
+
+void on_stop_signal(int) {
+    if (g_stop_requested != 0) _exit(0);  // second signal forces exit
+    g_stop_requested = 1;
+    if (g_stop_pipe >= 0) {
+        const char byte = 1;
+        (void)!write(g_stop_pipe, &byte, 1);
+    }
+}
 
 constexpr std::size_t kMaxRequest = 64 * 1024;
 
@@ -263,22 +280,35 @@ class GenerationQueue {
 public:
     explicit GenerationQueue(std::size_t capacity) : capacity_(capacity) {}
 
+    // Fails when the queue is full or closed (shutdown drains what is queued
+    // and rejects anything submitted later).
     bool push(GenerationTask task) {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
-            if (tasks_.size() >= capacity_) return false;
+            if (closed_ || tasks_.size() >= capacity_) return false;
             tasks_.push_back(std::move(task));
         }
         ready_.notify_one();
         return true;
     }
 
-    GenerationTask pop() {
+    // Blocks until a task is ready or the queue is closed; nullopt means the
+    // queue is closed and drained.
+    std::optional<GenerationTask> pop() {
         std::unique_lock<std::mutex> lock(mutex_);
-        ready_.wait(lock, [this] { return !tasks_.empty(); });
+        ready_.wait(lock, [this] { return closed_ || !tasks_.empty(); });
+        if (tasks_.empty()) return std::nullopt;
         GenerationTask task = std::move(tasks_.front());
         tasks_.pop_front();
         return task;
+    }
+
+    void close() {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+        }
+        ready_.notify_all();
     }
 
 private:
@@ -286,6 +316,7 @@ private:
     std::condition_variable ready_;
     std::deque<GenerationTask> tasks_;
     std::size_t capacity_;
+    bool closed_ = false;
 };
 
 template <typename ModelT>
@@ -340,18 +371,40 @@ void run_generation(const ModelT& model, const GenerationTask& task,
 
 template <typename ModelT>
 void run_executor(const ModelT& model, GenerationQueue* queue, int prefill_chunk) {
-    while (true) {
-        const GenerationTask task = queue->pop();
+    while (auto task = queue->pop()) {
         // A client that disconnected while queued would waste a full
         // generation; POLLHUP/POLLERR means both directions are gone.
-        if (task.connection->peer_gone()) {
-            task.connection->finish();
+        if (task->connection->peer_gone()) {
+            task->connection->finish();
             continue;
         }
-        run_generation(model, task, prefill_chunk);
-        task.connection->finish();
+        run_generation(model, *task, prefill_chunk);
+        task->connection->finish();
     }
 }
+
+// Counts connection handler threads so shutdown can wait for them to drain.
+class HandlerTracker {
+public:
+    void enter() { (void)count_.fetch_add(1, std::memory_order_relaxed); }
+
+    void leave() {
+        if (count_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            idle_.notify_all();
+        }
+    }
+
+    void wait_idle() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        idle_.wait(lock, [this] { return count_.load(std::memory_order_acquire) == 0; });
+    }
+
+private:
+    std::atomic<int> count_{0};
+    std::mutex mutex_;
+    std::condition_variable idle_;
+};
 
 // Parses and validates a /generate request, then queues it. Returns the
 // Connection that now owns `fd`; on parse/validation errors `fd` stays with the
@@ -459,38 +512,72 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
     }
     std::fprintf(stderr, "instinct-server listening on http://%s:%ld\n", host, port);
 
+    // SIGINT/SIGTERM wake the accept loop through the self-pipe; queued
+    // generations drain and active connections finish before returning.
+    int stop_pipe[2] = {-1, -1};
+    if (pipe(stop_pipe) != 0) {
+        std::perror("pipe");
+        close(listener);
+        return 1;
+    }
+    (void)fcntl(stop_pipe[1], F_SETFL, O_NONBLOCK);
+    g_stop_pipe = stop_pipe[1];
+    std::signal(SIGINT, on_stop_signal);
+    std::signal(SIGTERM, on_stop_signal);
+
     // One connection thread parses the request; generation is queued to a
     // single FIFO executor, so parsing and /health never wait on the model.
-    auto queue = std::make_shared<GenerationQueue>(kMaxQueuedGenerations);
-    std::thread([queue, &model, prefill_chunk] {
-        run_executor(model, queue.get(), prefill_chunk);
-    }).detach();
+    GenerationQueue queue{kMaxQueuedGenerations};
+    std::thread executor([&queue, &model, prefill_chunk] {
+        run_executor(model, &queue, prefill_chunk);
+    });
+    HandlerTracker handlers;
     while (true) {
+        pollfd fds[2] = {{listener, POLLIN, 0}, {stop_pipe[0], POLLIN, 0}};
+        const int ready = poll(fds, 2, -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            std::perror("poll");
+            break;
+        }
+        if ((fds[1].revents & POLLIN) != 0) break;
+        if ((fds[0].revents & POLLIN) == 0) continue;
         const int client = accept(listener, nullptr, nullptr);
         if (client < 0) {
             if (errno == EINTR) continue;
             std::perror("accept");
             break;
         }
+        handlers.enter();
         try {
-            std::thread([client, &model, eos_token, prefill_chunk, queue] {
+            std::thread([client, &model, eos_token, prefill_chunk, &queue, &handlers] {
                 bool queued = false;
                 try {
                     queued = handle_client(client, model, eos_token, prefill_chunk,
-                                           queue.get());
+                                           &queue);
                 } catch (const std::exception& exception) {
                     std::fprintf(stderr, "request failed: %s\n", exception.what());
                     send_error(client, 500, "internal error");
                 }
                 if (!queued) close(client);
+                handlers.leave();
             }).detach();
         } catch (const std::exception& exception) {
             std::fprintf(stderr, "cannot spawn worker: %s\n", exception.what());
             send_error(client, 503, "server busy");
             close(client);
+            handlers.leave();
         }
     }
     close(listener);
+    g_stop_pipe = -1;
+    close(stop_pipe[0]);
+    close(stop_pipe[1]);
+    queue.close();
+    // Handlers blocked in Connection::run() are released by the executor's
+    // finish(), so the executor must be joined first or this would deadlock.
+    executor.join();
+    handlers.wait_idle();
     return 0;
 }
 }  // namespace
