@@ -2,6 +2,7 @@
 
 #include "activation.cuh"
 #include "launch.cuh"
+#include "q8_workspace.cuh"
 #include "reduction.cuh"
 
 #include <cuda_runtime.h>
@@ -46,6 +47,61 @@ __global__ void rms_norm_kernel(const float* x, const float* __restrict__ weight
         }
     }
 }
+// Fused RMS norm + Q4_0 activation quantization. One warp owns one 32-element
+// block per iteration so the block max is a warp shuffle reduction and every
+// lane writes one int8 value; the f32 output uses the same strided reduction
+// as rms_norm_kernel's wide-row path, so it is bitwise identical there.
+__global__ void rms_norm_q8_kernel(const float* x, const float* __restrict__ weight,
+                                   int size, float eps, float* out,
+                                   int8_t* __restrict__ q8,
+                                   float* __restrict__ scales) {
+    const int row = static_cast<int>(blockIdx.x);
+    const float* row_x = x + static_cast<std::size_t>(row) * size;
+    float* row_out = out + static_cast<std::size_t>(row) * size;
+    int8_t* row_q8 = q8 + static_cast<std::size_t>(row) * size;
+    float* row_scales =
+        scales + static_cast<std::size_t>(row) * (size / kQ8BlockValues);
+    const float scale =
+        rsqrtf(block_sum_sq(row_x, size) / static_cast<float>(size) + eps);
+    // Eight lanes per 32-element block, four contiguous elements each: float4
+    // loads/stores, a three-step fmax shuffle tree, and one packed 4-byte int8
+    // store per lane. The max and per-value rounding match quantize_q8_kernel.
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int subgroup = lane >> 3;
+    const int lane_in_block = lane & 7;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int warps = static_cast<int>(blockDim.x) >> 5;
+    const int units = size / kQ8BlockValues;
+    for (int base = warp * 4; base < units; base += warps * 4) {
+        const int unit = base + subgroup;
+        const int safe_unit = unit < units ? unit : units - 1;
+        const int index = safe_unit * kQ8BlockValues + lane_in_block * 4;
+        const float4 xv = *reinterpret_cast<const float4*>(row_x + index);
+        const float4 wv = *reinterpret_cast<const float4*>(weight + index);
+        const float4 normalized = {xv.x * scale * wv.x, xv.y * scale * wv.y,
+                                   xv.z * scale * wv.z, xv.w * scale * wv.w};
+        if (unit < units) {
+            *reinterpret_cast<float4*>(row_out + index) = normalized;
+        }
+        float max_abs = fmaxf(fmaxf(fabsf(normalized.x), fabsf(normalized.y)),
+                              fmaxf(fabsf(normalized.z), fabsf(normalized.w)));
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            max_abs = fmaxf(max_abs,
+                            __shfl_xor_sync(0xffffffffu, max_abs, offset, 8));
+        }
+        const float qscale = q8_scale(max_abs);
+        const float inv = q8_inv_scale(qscale);
+        const int packed = (q8_value(normalized.x, inv) & 0xFF) |
+                           ((q8_value(normalized.y, inv) & 0xFF) << 8) |
+                           ((q8_value(normalized.z, inv) & 0xFF) << 16) |
+                           ((q8_value(normalized.w, inv) & 0xFF) << 24);
+        if (unit < units) {
+            *reinterpret_cast<int*>(row_q8 + index) = packed;
+            if (lane_in_block == 0) row_scales[safe_unit] = qscale;
+        }
+    }
+}
 }  // namespace
 
 namespace {
@@ -81,5 +137,24 @@ Status rms_norm_silu_mul(const float* x, const float* weight, const float* gate,
 Status rms_norm(const float* x, const float* weight, int rows, int size, float eps,
                 float* out) {
     return rms_norm_strided(x, weight, rows, size, size, size, eps, out);
+}
+
+Status rms_norm_q4(const float* x, const float* weight, int rows, int size, float eps,
+                   float* out, Q4Activation* activation) {
+    if (activation == nullptr) {
+        return rms_norm(x, weight, rows, size, eps, out);
+    }
+    if (x == nullptr || weight == nullptr || out == nullptr || rows <= 0 || size <= 0 ||
+        size % kQ8BlockValues != 0) {
+        return Status::Error;
+    }
+    if (!ensure_q8_workspace(static_cast<std::size_t>(rows) * size)) {
+        return Status::Error;
+    }
+    rms_norm_q8_kernel<<<rows, warp_threads<kRmsMaxThreads>(size)>>>(
+        x, weight, size, eps, out, q8_workspace.values, q8_workspace.scales);
+    const Status status = finish_launch();
+    if (status == Status::Ok) *activation = {rows, size, advance_q8_generation()};
+    return status;
 }
 }  // namespace instinct::kernel::cuda

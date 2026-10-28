@@ -3,6 +3,7 @@
 #include "kernel/quant.h"
 #include "activation.cuh"
 #include "launch.cuh"
+#include "q8_workspace.cuh"
 #include "quant_units.cuh"
 #include "reduction.cuh"
 
@@ -22,9 +23,6 @@ constexpr int kBlocksPerSm = 4;
 // Decode tiles are weight-bandwidth bound and care more about occupancy than
 // about activation reuse; both Q4_0 kernels use the same register budget.
 constexpr int kBlocksPerSmDecode = 5;
-// One thread quantizes one 32-element block. Small blocks spread a decode
-// token's ~160 blocks over several SMs instead of one.
-constexpr int kQuantizeThreads = 64;
 // Row-tiled prefill tiles need 128 registers; two blocks per SM is the most
 // occupancy that fits.
 constexpr int kBlocksPerSmRows = 2;
@@ -192,20 +190,20 @@ __device__ __forceinline__ WarpTile<Rows, Tokens> warp_tile() {
 // Numerics differ from the f32 path by the activation quantization step
 // (<= block_max / 254 per element); the tests pin a tolerance instead of
 // bitwise equality.
-constexpr int kQ8BlockValues = Q8_0Block::kSize;
-
 __device__ __forceinline__ int pack_q8_quad(const float4& values, float inv) {
-    const int q0 = __float2int_rn(values.x * inv);
-    const int q1 = __float2int_rn(values.y * inv);
-    const int q2 = __float2int_rn(values.z * inv);
-    const int q3 = __float2int_rn(values.w * inv);
-    return (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) |
-           ((q3 & 0xFF) << 24);
+    const int q0 = q8_value(values.x, inv) & 0xFF;
+    const int q1 = q8_value(values.y, inv) & 0xFF;
+    const int q2 = q8_value(values.z, inv) & 0xFF;
+    const int q3 = q8_value(values.w, inv) & 0xFF;
+    return q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
 }
 
 // One thread per 32-element block, vectorized on both sides: a block is eight
 // float4 loads and two int4 stores, so a warp touches contiguous 128-byte spans
-// instead of 32 scattered sectors.
+// instead of 32 scattered sectors. Small blocks spread a decode token's ~160
+// blocks over several SMs instead of one.
+constexpr int kQuantizeThreads = 64;
+
 __global__ void quantize_q8_kernel(const float* __restrict__ x, int blocks,
                                    int8_t* __restrict__ q, float* __restrict__ scales) {
     const int block = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
@@ -221,8 +219,8 @@ __global__ void quantize_q8_kernel(const float* __restrict__ x, int blocks,
         max_abs = fmaxf(max_abs, fmaxf(fmaxf(fabsf(values[i].x), fabsf(values[i].y)),
                                        fmaxf(fabsf(values[i].z), fabsf(values[i].w))));
     }
-    const float scale = max_abs * (1.0f / 127.0f);
-    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+    const float scale = q8_scale(max_abs);
+    const float inv = q8_inv_scale(scale);
     int4* dst = reinterpret_cast<int4*>(
         q + static_cast<std::size_t>(block) * kQ8BlockValues);
 #pragma unroll
@@ -233,42 +231,6 @@ __global__ void quantize_q8_kernel(const float* __restrict__ x, int blocks,
             pack_q8_quad(values[j + 2], inv), pack_q8_quad(values[j + 3], inv));
     }
     scales[block] = scale;
-}
-
-// Thread-local q8 workspace, grown on demand. The engine runs one stream and
-// one forward at a time (the DeferSync contract), so a per-host-thread buffer
-// matches the existing ownership model. Values and scales share one allocation,
-// and growth doubles the capacity so a model's sequence of per-layer shapes
-// reallocates O(log max) times instead of once per new maximum.
-struct Q8Workspace {
-    void* buffer = nullptr;
-    int8_t* values = nullptr;
-    float* scales = nullptr;
-    std::size_t elements = 0;
-    // Set by prepare_q4_activation: a generation token that invalidates older
-    // handles.
-    std::uint64_t generation = 0;
-};
-thread_local Q8Workspace q8_workspace;
-
-bool ensure_q8_workspace(std::size_t elements) {
-    if (elements <= q8_workspace.elements) return true;
-    const std::size_t capacity =
-        (std::max(elements, q8_workspace.elements * 2) + kQ8BlockValues - 1) /
-        kQ8BlockValues * kQ8BlockValues;
-    const std::size_t scale_offset = (capacity + 3) & ~std::size_t{3};
-    const std::size_t bytes =
-        scale_offset + capacity / kQ8BlockValues * sizeof(float);
-    if (q8_workspace.buffer != nullptr) (void)cudaFree(q8_workspace.buffer);
-    q8_workspace = {};
-    void* buffer = nullptr;
-    if (cudaMalloc(&buffer, bytes) != cudaSuccess) return false;
-    q8_workspace.buffer = buffer;
-    q8_workspace.values = static_cast<int8_t*>(buffer);
-    q8_workspace.scales =
-        reinterpret_cast<float*>(static_cast<std::uint8_t*>(buffer) + scale_offset);
-    q8_workspace.elements = capacity;
-    return true;
 }
 
 // dp4a variant of the Q4_0 lane path. Same tile/row mapping as
@@ -624,27 +586,6 @@ bool linear_supports(std::int32_t w_type) {
         default:
             return false;
     }
-}
-
-Status prepare_q4_activation(const float* x, int seq, int in_dim,
-                             Q4Activation* activation) {
-    if (x == nullptr || activation == nullptr || seq <= 0 || in_dim <= 0 ||
-        in_dim % Q4_0Block::kSize != 0) {
-        return Status::Error;
-    }
-    const int units = in_dim / Q4_0Block::kSize;
-    const int blocks = seq * units;
-    if (!ensure_q8_workspace(static_cast<std::size_t>(seq) * in_dim)) {
-        return Status::Error;
-    }
-    const int quantize_blocks = (blocks + kQuantizeThreads - 1) / kQuantizeThreads;
-    quantize_q8_kernel<<<quantize_blocks, kQuantizeThreads>>>(
-        x, blocks, q8_workspace.values, q8_workspace.scales);
-    if (cudaGetLastError() != cudaSuccess) return Status::Error;
-    ++q8_workspace.generation;
-    if (q8_workspace.generation == 0) ++q8_workspace.generation;
-    *activation = {seq, in_dim, q8_workspace.generation};
-    return Status::Ok;
 }
 
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,

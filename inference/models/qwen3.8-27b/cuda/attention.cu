@@ -209,18 +209,16 @@ kc::Status full_attention_block(const Config& config,
     const float* sin_table = static_cast<const float*>(workspace->sin_table.data());
 
     kc::DeferSync defer;
-    kc::Status status = kc::rms_norm(
-        x, static_cast<const float*>(weights.attn_norm.data()), seq, dims.hidden,
-        config.rms_epsilon, normed);
-    // q/k/v share `normed`; quantize its Q4_0 activations once.
+    // q/k/v share `normed`; one fused norm+quantization feeds all three.
     const bool q4_shared =
         weights.wq.type() == instinct::kernel::kTypeQ4_0 ||
         weights.wk.type() == instinct::kernel::kTypeQ4_0 ||
         weights.wv.type() == instinct::kernel::kTypeQ4_0;
     kc::Q4Activation q4;
-    if (status == kc::Status::Ok && q4_shared) {
-        status = kc::prepare_q4_activation(normed, seq, dims.hidden, &q4);
-    }
+    const float* attn_norm = static_cast<const float*>(weights.attn_norm.data());
+    kc::Status status = kc::rms_norm_q4(x, attn_norm, seq, dims.hidden,
+                                       config.rms_epsilon, normed,
+                                       q4_shared ? &q4 : nullptr);
     if (status == kc::Status::Ok) {
         status = kc::linear(weights.wq.data(), weights.wq.type(), normed, seq,
                             2 * q_dim, dims.hidden, qg,

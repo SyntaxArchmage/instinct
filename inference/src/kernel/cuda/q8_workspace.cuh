@@ -1,0 +1,70 @@
+#pragma once
+
+#include "kernel/quant.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+
+namespace instinct::kernel::cuda {
+constexpr int kQ8BlockValues = static_cast<int>(kQ8_0BlockSize);
+
+// The Q4_0 activation-quantization rule shared by the standalone quantizer and
+// the fused rms_norm kernel: one float scale per 32-element block.
+__device__ __forceinline__ float q8_scale(float max_abs) {
+    return max_abs * (1.0f / 127.0f);
+}
+
+__device__ __forceinline__ float q8_inv_scale(float scale) {
+    return scale > 0.0f ? 1.0f / scale : 0.0f;
+}
+
+__device__ __forceinline__ std::int8_t q8_value(float value, float inv_scale) {
+    return static_cast<std::int8_t>(__float2int_rn(value * inv_scale));
+}
+
+// Thread-local int8 activation workspace, grown on demand. The engine runs one
+// stream and one forward at a time (the DeferSync contract), so a per-host-
+// thread buffer matches the existing ownership model. Values and scales share
+// one allocation, and growth doubles the capacity so a model's sequence of
+// per-layer shapes reallocates O(log max) times instead of once per maximum.
+struct Q8Workspace {
+    void* buffer = nullptr;
+    int8_t* values = nullptr;
+    float* scales = nullptr;
+    std::size_t elements = 0;
+    // Invalidates older Q4Activation handles.
+    std::uint64_t generation = 0;
+};
+inline thread_local Q8Workspace q8_workspace;
+
+inline bool ensure_q8_workspace(std::size_t elements) {
+    if (elements <= q8_workspace.elements) return true;
+    const std::size_t capacity =
+        (std::max(elements, q8_workspace.elements * 2) + kQ8BlockValues - 1) /
+        kQ8BlockValues * kQ8BlockValues;
+    const std::size_t scale_offset = (capacity + 3) & ~std::size_t{3};
+    const std::size_t bytes =
+        scale_offset + capacity / kQ8BlockValues * sizeof(float);
+    if (q8_workspace.buffer != nullptr) (void)cudaFree(q8_workspace.buffer);
+    q8_workspace = {};
+    void* buffer = nullptr;
+    if (cudaMalloc(&buffer, bytes) != cudaSuccess) return false;
+    q8_workspace.buffer = buffer;
+    q8_workspace.values = static_cast<int8_t*>(buffer);
+    q8_workspace.scales =
+        reinterpret_cast<float*>(static_cast<std::uint8_t*>(buffer) + scale_offset);
+    q8_workspace.elements = capacity;
+    return true;
+}
+
+// Advances the handle generation and returns it; skips zero so a default handle
+// is never valid.
+inline std::uint64_t advance_q8_generation() {
+    ++q8_workspace.generation;
+    if (q8_workspace.generation == 0) ++q8_workspace.generation;
+    return q8_workspace.generation;
+}
+}  // namespace instinct::kernel::cuda

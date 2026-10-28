@@ -1,4 +1,5 @@
 #include "kernel/cuda/linear.h"
+#include "kernel/cuda/rms_norm.h"
 
 #include "cuda_fixture.h"
 #include "gguf_fixture.h"
@@ -162,55 +163,75 @@ void check_epilogue(const instinct::test::Bytes& weight, std::int32_t type, int 
     }
 }
 
-void check_prepared_activation() {
+void check_rms_norm_q4() {
+    constexpr int rows = 2;
+    constexpr int size = 5120;
     constexpr int out_dim = 64;
-    constexpr int in_dim = 256;
-    const auto weight = instinct::test::q4_0_data(
-        static_cast<std::size_t>(out_dim) * in_dim);
+    const std::vector<float> x =
+        instinct::test::pattern(static_cast<std::size_t>(rows) * size);
+    const std::vector<float> norm_weight =
+        instinct::test::pattern(static_cast<std::size_t>(size), 3, 1, 5);
+    const auto weight =
+        instinct::test::q4_0_data(static_cast<std::size_t>(out_dim) * size);
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_norm;
+    instinct::test::DeviceBuffer device_out1;
+    instinct::test::DeviceBuffer device_out2;
     instinct::test::DeviceBuffer device_weight;
+    instinct::test::DeviceBuffer device_y1;
+    instinct::test::DeviceBuffer device_y2;
+    const std::size_t x_bytes = x.size() * sizeof(float);
+    const std::size_t n_bytes = norm_weight.size() * sizeof(float);
+    const std::size_t y_bytes =
+        static_cast<std::size_t>(rows) * out_dim * sizeof(float);
+    CHECK(device_x.allocate(x_bytes));
+    CHECK(device_norm.allocate(n_bytes));
+    CHECK(device_out1.allocate(x_bytes));
+    CHECK(device_out2.allocate(x_bytes));
     CHECK(device_weight.allocate(weight.size()));
+    CHECK(device_y1.allocate(y_bytes));
+    CHECK(device_y2.allocate(y_bytes));
+    CHECK(device_x.upload(x.data(), x_bytes));
+    CHECK(device_norm.upload(norm_weight.data(), n_bytes));
     CHECK(device_weight.upload(weight.data(), weight.size()));
-    for (const int seq : {1, 5}) {
-        const std::vector<float> x =
-            instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
-        instinct::test::DeviceBuffer device_x;
-        instinct::test::DeviceBuffer device_y1;
-        instinct::test::DeviceBuffer device_y2;
-        const std::size_t x_bytes = x.size() * sizeof(float);
-        const std::size_t y_bytes =
-            static_cast<std::size_t>(seq) * out_dim * sizeof(float);
-        CHECK(device_x.allocate(x_bytes));
-        CHECK(device_y1.allocate(y_bytes));
-        CHECK(device_y2.allocate(y_bytes));
-        CHECK(device_x.upload(x.data(), x_bytes));
-        const float* device_x_pointer = static_cast<const float*>(device_x.data());
-        using instinct::kernel::cuda::Status;
-        CHECK(instinct::kernel::cuda::linear(
-                  device_weight.data(), instinct::test::kQ4_0, device_x_pointer, seq,
-                  out_dim, in_dim, static_cast<float*>(device_y1.data())) == Status::Ok);
-        instinct::kernel::cuda::Q4Activation activation;
-        CHECK(instinct::kernel::cuda::prepare_q4_activation(device_x_pointer, seq,
-                                                            in_dim,
-                                                            &activation) == Status::Ok);
-        CHECK(instinct::kernel::cuda::linear(
-                  device_weight.data(), instinct::test::kQ4_0, device_x_pointer, seq,
-                  out_dim, in_dim, static_cast<float*>(device_y2.data()),
-                  &activation) == Status::Ok);
-        std::vector<float> plain(static_cast<std::size_t>(seq) * out_dim);
-        std::vector<float> prepared(plain.size());
-        CHECK(device_y1.download(plain.data(), y_bytes));
-        CHECK(device_y2.download(prepared.data(), y_bytes));
-        CHECK(plain == prepared);
-        // A newer preparation invalidates the old handle.
-        instinct::kernel::cuda::Q4Activation newer;
-        CHECK(instinct::kernel::cuda::prepare_q4_activation(device_x_pointer, seq,
-                                                            in_dim, &newer) ==
-              Status::Ok);
-        CHECK(instinct::kernel::cuda::linear(
-                  device_weight.data(), instinct::test::kQ4_0, device_x_pointer, seq,
-                  out_dim, in_dim, static_cast<float*>(device_y2.data()),
-                  &activation) == Status::Error);
-    }
+    using instinct::kernel::cuda::Status;
+    const float* device_x_pointer = static_cast<const float*>(device_x.data());
+    const float* device_norm_pointer = static_cast<const float*>(device_norm.data());
+    CHECK(instinct::kernel::cuda::rms_norm(device_x_pointer, device_norm_pointer, rows,
+                                          size, 1e-5f,
+                                          static_cast<float*>(device_out1.data())) ==
+          Status::Ok);
+    instinct::kernel::cuda::Q4Activation activation;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(
+              device_x_pointer, device_norm_pointer, rows, size, 1e-5f,
+              static_cast<float*>(device_out2.data()), &activation) == Status::Ok);
+    std::vector<float> normed(static_cast<std::size_t>(rows) * size);
+    std::vector<float> fused(normed.size());
+    CHECK(device_out1.download(normed.data(), x_bytes));
+    CHECK(device_out2.download(fused.data(), x_bytes));
+    CHECK(normed == fused);
+    CHECK(instinct::kernel::cuda::linear(
+              device_weight.data(), instinct::test::kQ4_0,
+              static_cast<const float*>(device_out1.data()), rows, out_dim, size,
+              static_cast<float*>(device_y1.data())) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              device_weight.data(), instinct::test::kQ4_0,
+              static_cast<const float*>(device_out2.data()), rows, out_dim, size,
+              static_cast<float*>(device_y2.data()), &activation) == Status::Ok);
+    std::vector<float> inline_y(static_cast<std::size_t>(rows) * out_dim);
+    std::vector<float> prepared_y(inline_y.size());
+    CHECK(device_y1.download(inline_y.data(), y_bytes));
+    CHECK(device_y2.download(prepared_y.data(), y_bytes));
+    CHECK(inline_y == prepared_y);
+    // A newer quantization invalidates the old handle.
+    instinct::kernel::cuda::Q4Activation newer;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(
+              device_x_pointer, device_norm_pointer, rows, size, 1e-5f,
+              static_cast<float*>(device_out2.data()), &newer) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              device_weight.data(), instinct::test::kQ4_0,
+              static_cast<const float*>(device_out2.data()), rows, out_dim, size,
+              static_cast<float*>(device_y2.data()), &activation) == Status::Error);
 }
 
 void check_linear() {
@@ -360,6 +381,6 @@ void check_linear() {
 int main() {
     return instinct::test::run_cuda_test("CUDA linear", [] {
         check_linear();
-        check_prepared_activation();
+        check_rms_norm_q4();
     });
 }

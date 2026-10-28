@@ -1,25 +1,11 @@
 #pragma once
 
+#include "q4_activation.h"
 #include "status.h"
 
 #include <cstdint>
 
 namespace instinct::kernel::cuda {
-// A Q4_0 activation quantized once by prepare_q4_activation. Passing the handle
-// to a linear_* call whose weight is Q4_0 reuses that quantization; other weight
-// types ignore it. A newer preparation invalidates the handle (generation).
-struct Q4Activation {
-    int seq = 0;
-    int in_dim = 0;
-    std::uint64_t generation = 0;
-};
-
-// Quantizes x [seq, in_dim] to int8 with one scale per 32-element block and
-// records the handle. in_dim must be a multiple of 32. The device buffer is a
-// thread-local workspace reused across calls; a later preparation overwrites it.
-Status prepare_q4_activation(const float* x, int seq, int in_dim,
-                             Q4Activation* activation);
-
 // True when CUDA linear has a fused kernel for w_type.
 bool linear_supports(std::int32_t w_type);
 
@@ -35,7 +21,7 @@ bool linear_supports(std::int32_t w_type);
 // aligned. x rows are read as float4 (in_dim multiple of 32 keeps them
 // 16-byte aligned for cudaMalloc-backed storage); y is written element-wise.
 // Large seq values are split across launches internally. `prepared` optionally
-// names a Q4_0 activation quantized by prepare_q4_activation; it is used only
+// names a Q4_0 activation quantized by rms_norm_q4; it is used only
 // for Q4_0 weights and must match seq/in_dim.
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
               int out_dim, int in_dim, float* y,

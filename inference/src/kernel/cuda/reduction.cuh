@@ -33,6 +33,14 @@ __device__ __forceinline__ float warp_sum(float value) {
     return value;
 }
 
+// Max across a warp; every lane of the warp must call it.
+__device__ __forceinline__ float warp_max(float value) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value = fmaxf(value, __shfl_xor_sync(0xFFFFFFFFu, value, offset));
+    }
+    return value;
+}
+
 // Block-wide sum. Every thread in the block must call it with the same
 // blockDim; the result is broadcast to all threads. Uses two barriers. The
 // staging array covers the 1024-thread CUDA maximum, so any launch fits.

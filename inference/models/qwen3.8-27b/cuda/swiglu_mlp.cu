@@ -70,16 +70,13 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
     float* up = static_cast<float*>(workspace->up.data());
 
     kc::DeferSync defer;
-    kc::Status status = kc::rms_norm(
-        x, static_cast<const float*>(weights.norm.data()), seq, hidden,
-        config.rms_epsilon, normed);
-    // gate and up share `normed`; quantize its Q4_0 activations once.
+    // gate and up share `normed`; one fused norm+quantization feeds both.
     const bool q4_shared = weights.gate.type() == instinct::kernel::kTypeQ4_0 ||
                            weights.up.type() == instinct::kernel::kTypeQ4_0;
     kc::Q4Activation q4;
-    if (status == kc::Status::Ok && q4_shared) {
-        status = kc::prepare_q4_activation(normed, seq, hidden, &q4);
-    }
+    const float* norm = static_cast<const float*>(weights.norm.data());
+    kc::Status status = kc::rms_norm_q4(x, norm, seq, hidden, config.rms_epsilon,
+                                       normed, q4_shared ? &q4 : nullptr);
     if (status == kc::Status::Ok) {
         status = kc::linear(weights.gate.data(), weights.gate.type(), normed, seq,
                             ffn, hidden, gate, q4_shared ? &q4 : nullptr);
