@@ -3,6 +3,7 @@
 #include "qwen3.8-27b/error.h"
 
 #include "kernel/cuda/linear.h"
+#include "kernel/quant.h"
 #include "kernel/cuda/rms_norm.h"
 #include "kernel/cuda/launch.cuh"
 
@@ -72,13 +73,21 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
     kc::Status status = kc::rms_norm(
         x, static_cast<const float*>(weights.norm.data()), seq, hidden,
         config.rms_epsilon, normed);
-    if (status == kc::Status::Ok) {
-        status = kc::linear(weights.gate.data(), weights.gate.type(), normed, seq, ffn,
-                            hidden, gate);
+    // gate and up share `normed`; quantize its Q4_0 activations once.
+    const bool q4_shared = weights.gate.type() == instinct::kernel::kTypeQ4_0 ||
+                           weights.up.type() == instinct::kernel::kTypeQ4_0;
+    kc::Q4Activation q4;
+    if (status == kc::Status::Ok && q4_shared) {
+        status = kc::prepare_q4_activation(normed, seq, hidden, &q4);
     }
     if (status == kc::Status::Ok) {
-        status = kc::linear_silu_mul(weights.up.data(), weights.up.type(), normed, seq,
-                                     ffn, hidden, gate, up);
+        status = kc::linear(weights.gate.data(), weights.gate.type(), normed, seq,
+                            ffn, hidden, gate, q4_shared ? &q4 : nullptr);
+    }
+    if (status == kc::Status::Ok) {
+        status = kc::linear_silu_mul(weights.up.data(), weights.up.type(), normed,
+                                     seq, ffn, hidden, gate, up,
+                                     q4_shared ? &q4 : nullptr);
     }
     if (status == kc::Status::Ok) {
         status = kc::linear_residual(weights.down.data(), weights.down.type(), up, seq,

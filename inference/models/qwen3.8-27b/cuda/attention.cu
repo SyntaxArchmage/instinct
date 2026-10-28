@@ -9,6 +9,7 @@
 #include "kernel/cuda/rope.h"
 #include "kernel/cuda/launch.cuh"
 #include "kernel/ops.h"
+#include "kernel/quant.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -211,19 +212,29 @@ kc::Status full_attention_block(const Config& config,
     kc::Status status = kc::rms_norm(
         x, static_cast<const float*>(weights.attn_norm.data()), seq, dims.hidden,
         config.rms_epsilon, normed);
+    // q/k/v share `normed`; quantize its Q4_0 activations once.
+    const bool q4_shared =
+        weights.wq.type() == instinct::kernel::kTypeQ4_0 ||
+        weights.wk.type() == instinct::kernel::kTypeQ4_0 ||
+        weights.wv.type() == instinct::kernel::kTypeQ4_0;
+    kc::Q4Activation q4;
+    if (status == kc::Status::Ok && q4_shared) {
+        status = kc::prepare_q4_activation(normed, seq, dims.hidden, &q4);
+    }
     if (status == kc::Status::Ok) {
         status = kc::linear(weights.wq.data(), weights.wq.type(), normed, seq,
-                            2 * q_dim, dims.hidden, qg);
+                            2 * q_dim, dims.hidden, qg,
+                            q4_shared ? &q4 : nullptr);
     }
     float* k_new = k_cache + static_cast<std::size_t>(past) * kv_dim;
     float* v_new = v_cache + static_cast<std::size_t>(past) * kv_dim;
     if (status == kc::Status::Ok) {
-        status = kc::linear(weights.wk.data(), weights.wk.type(), normed, seq, kv_dim,
-                            dims.hidden, k_new);
+        status = kc::linear(weights.wk.data(), weights.wk.type(), normed, seq,
+                            kv_dim, dims.hidden, k_new, q4_shared ? &q4 : nullptr);
     }
     if (status == kc::Status::Ok) {
-        status = kc::linear(weights.wv.data(), weights.wv.type(), normed, seq, kv_dim,
-                            dims.hidden, v_new);
+        status = kc::linear(weights.wv.data(), weights.wv.type(), normed, seq,
+                            kv_dim, dims.hidden, v_new, q4_shared ? &q4 : nullptr);
     }
     if (status == kc::Status::Ok) {
         status = kc::rms_norm_strided(

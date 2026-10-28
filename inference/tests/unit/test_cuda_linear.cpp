@@ -162,6 +162,57 @@ void check_epilogue(const instinct::test::Bytes& weight, std::int32_t type, int 
     }
 }
 
+void check_prepared_activation() {
+    constexpr int out_dim = 64;
+    constexpr int in_dim = 256;
+    const auto weight = instinct::test::q4_0_data(
+        static_cast<std::size_t>(out_dim) * in_dim);
+    instinct::test::DeviceBuffer device_weight;
+    CHECK(device_weight.allocate(weight.size()));
+    CHECK(device_weight.upload(weight.data(), weight.size()));
+    for (const int seq : {1, 5}) {
+        const std::vector<float> x =
+            instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
+        instinct::test::DeviceBuffer device_x;
+        instinct::test::DeviceBuffer device_y1;
+        instinct::test::DeviceBuffer device_y2;
+        const std::size_t x_bytes = x.size() * sizeof(float);
+        const std::size_t y_bytes =
+            static_cast<std::size_t>(seq) * out_dim * sizeof(float);
+        CHECK(device_x.allocate(x_bytes));
+        CHECK(device_y1.allocate(y_bytes));
+        CHECK(device_y2.allocate(y_bytes));
+        CHECK(device_x.upload(x.data(), x_bytes));
+        const float* device_x_pointer = static_cast<const float*>(device_x.data());
+        using instinct::kernel::cuda::Status;
+        CHECK(instinct::kernel::cuda::linear(
+                  device_weight.data(), instinct::test::kQ4_0, device_x_pointer, seq,
+                  out_dim, in_dim, static_cast<float*>(device_y1.data())) == Status::Ok);
+        instinct::kernel::cuda::Q4Activation activation;
+        CHECK(instinct::kernel::cuda::prepare_q4_activation(device_x_pointer, seq,
+                                                            in_dim,
+                                                            &activation) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear(
+                  device_weight.data(), instinct::test::kQ4_0, device_x_pointer, seq,
+                  out_dim, in_dim, static_cast<float*>(device_y2.data()),
+                  &activation) == Status::Ok);
+        std::vector<float> plain(static_cast<std::size_t>(seq) * out_dim);
+        std::vector<float> prepared(plain.size());
+        CHECK(device_y1.download(plain.data(), y_bytes));
+        CHECK(device_y2.download(prepared.data(), y_bytes));
+        CHECK(plain == prepared);
+        // A newer preparation invalidates the old handle.
+        instinct::kernel::cuda::Q4Activation newer;
+        CHECK(instinct::kernel::cuda::prepare_q4_activation(device_x_pointer, seq,
+                                                            in_dim, &newer) ==
+              Status::Ok);
+        CHECK(instinct::kernel::cuda::linear(
+                  device_weight.data(), instinct::test::kQ4_0, device_x_pointer, seq,
+                  out_dim, in_dim, static_cast<float*>(device_y2.data()),
+                  &activation) == Status::Error);
+    }
+}
+
 void check_linear() {
     constexpr int out_dim = 64;
     constexpr int in_dim = 256;
@@ -306,4 +357,9 @@ void check_linear() {
 }
 }  // namespace
 
-int main() { return instinct::test::run_cuda_test("CUDA linear", check_linear); }
+int main() {
+    return instinct::test::run_cuda_test("CUDA linear", [] {
+        check_linear();
+        check_prepared_activation();
+    });
+}

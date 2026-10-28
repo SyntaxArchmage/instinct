@@ -232,7 +232,12 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   decode（seq=1）用 Rows=1、5 blocks/SM——Rows=1 保住了 decode 的 occupancy；quantize
   kernel 用 64-thread block，让 decode 的 ~160 个 block 摊到多个 SM。整模型 decode
   52.9 → 61.3 t/s（3 × 32-step runs，中位；per-call quantize launch 的开销已计入）。量化按 32-element block 独立，因此同一 token 的结果与它和多少 token 共享
-  launch 无关。27B 128-token prefill 237.0 → 323 t/s（Q4_0 主导矩阵单 kernel 1.6x）。
+  launch 无关。共享同一 activation 的 projection 组再做一次复用：`prepare_q4_activation`
+  先量化整个 `[seq, in_dim]`，随后 `linear*` 的尾参数 `prepared` 让 q/k/v、gate/up、
+  wqkv/z/beta/alpha 只复用这一份 q8（`Q4Activation` 带 generation，下一次 prepare 后旧
+  handle 返回 Error）。decode 61.3 → 63.0 t/s（3 × 32-step runs，中位），prefill
+  0.376 s 不变；per-block 仍剩 1 次 prepare launch（128/token），fuse 进 rms_norm
+  epilogue 留给 OPEN。27B 128-token prefill 237.0 → 323 t/s（Q4_0 主导矩阵单 kernel 1.6x）。
   数值上 activation 量化误差 ≤ block_max/254 每元素，与 llama.cpp 的量化 activation
   路径同类，实测与 pinned reference 的 logits 差（0.23–1.76）与 f32 路径（0.23–2.09）
   同量级、多数长度更小。tail 与 decode 都量化后，CPU-vs-CUDA 的单层测试带上量化误差
@@ -260,8 +265,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   1.2、Q6_K lm_head 1.1、attention 1.1、rms_norm 0.9、F32 linear 0.8、GDN 0.6、Q4_1
   0.34、conv1d 0.14，合计约 18.6 ms kernel + 约 1.7 ms launch 间隙 ≈ 20.3 ms/token
   （49 t/s），约 970 launches/token。
-  Q4_0 主导矩阵已到约 1.1 TB/s（HBM 的 1/3），剩余提升空间在 launch 数（decode
-  dp4a 后约 1.2k/token，每个 Q4_0 call 多一次 quantize launch）与每 weight 的指令数，
+  Q4_0 主导矩阵已到约 1.1 TB/s（HBM 的 1/3），剩余提升空间在 launch 数（prepare 复用后约 960/token，
+  另有每 block 一次 prepare launch）与每 weight 的指令数，
   不在 tile。
   Q4_1 的 quant block 只有一个 32-element group；F32 的 dequant geometry 是
   1 element/block，改用 CUDA-local 的 32-element tile（`F32Tile`）。通用机制的约束是
@@ -437,7 +442,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
    [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已做
-   Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 1.2k launch/token（含 per-call quantize）。pairwise
+   Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 960 launch/token（prepare 复用后；含每 block 一次 prepare）。pairwise
    epilogue 融合（residual / silu_mul / sigmoid / softplus_affine）已基本用尽，下一步
    先 profile 确认 launch-bound，再评估 CUDA graph capture（需解决 position/workspace
    的 graph 参数更新，见 OPEN）。prefill 已做 8-token weight reuse 与 4-row warp
@@ -509,11 +514,11 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - CUDA dp4a 的覆盖面：Q4_0 的 prefill 与 decode 已全部走 dp4a，Q4_1/Q5_K/Q6_K 仍是
   f32。把 Q4_1 的 min 项（`d*q + m` 需要每 block 的 `Σa`）和 K-quant 的 6-bit 布局
   接进 dp4a，未定。
-- activation 量化的复用：量化按 linear call 做，同一份 normed activation 送给
-  q/k/v/gate 或 gate/up 时会被重复量化（一个 chunk 308 次 Q4_0 call、约 146 份唯一
-  activation）。是加 `linear_q8` 预量化入口、在 rms_norm epilogue 里量化，还是
-  按 tensor 缓存，未定；q8 workspace 的所有权/生命周期也要随 runtime allocator 一起
-  决定（CUDA graph capture 需要固定地址）。
+- q8 workspace 的所有权/生命周期：目前是 linear 模块内的 thread-local scratch，
+  prepare 与 per-call 路径共用；随 runtime allocator 迁移（CUDA graph capture 需要固定
+  地址）未定。同一 activation 的复用已由 `prepare_q4_activation` 解决（见 §5），但
+  prepare 仍是每 block 一次独立 launch（decode 128/token）；是否把 Q4_0 量化 fuse 进
+  rms_norm epilogue（`rms_norm_silu_mul` 的 epilogue 先例）以消掉这些 launch，未定。
 - Q4_0 的 18-byte block stride 只保证 qs 2-byte 对齐（Q4_1 的 4-byte 起点已经对齐）；
   upload 时把 Q4_0 重排成 d/qs 两个 plane 可以让每 lane 用一条 4-byte load 取代当前
   两条 2-byte，但需要决定 weight layout 的 ownership 与 embedding 的共享方式，
@@ -538,7 +543,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - fused op（`linear_residual` / `linear_silu_mul` / `linear_sigmoid` /
   `linear_softplus_affine` / `rms_norm_silu_mul`）如何进入 §2 的 C ABI：独立 `ik_*`
   符号，还是给 `ik_linear` / `ik_rms_norm` 加 epilogue 参数？当前只在 internal shim。
-- decode 已约 1.2k launch/token（含 per-call quantize），pairwise 融合的边际收益约 2 µs/launch；若 profile 确认
+- decode 已约 960 launch/token（prepare 复用后），pairwise 融合的边际收益约 2 µs/launch；若 profile 确认
   launch-bound，CUDA graph capture 或 persistent kernel 是下一层，需要先解决
   position/workspace 变化对 graph 的参数更新（见 [11](11-prefill-forward.md)）。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？

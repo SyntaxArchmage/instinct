@@ -245,6 +245,9 @@ struct Q8Workspace {
     int8_t* values = nullptr;
     float* scales = nullptr;
     std::size_t elements = 0;
+    // Set by prepare_q4_activation: a generation token that invalidates older
+    // handles.
+    std::uint64_t generation = 0;
 };
 thread_local Q8Workspace q8_workspace;
 
@@ -464,7 +467,7 @@ void launch_segment(const void* weight, const float* chunk_x, const int8_t* q8_v
 
 template <typename Unit>
 bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int in_dim,
-                 EpilogueArgs epilogue, float* y) {
+                 EpilogueArgs epilogue, float* y, bool reuse_prepared = false) {
     if (in_dim % Unit::kSize != 0) return false;
     // Q4_0 quantizes every activation row to int8 once per call, then runs full
     // tiles through the row-tiled dp4a kernel and tails through the single-row
@@ -486,7 +489,8 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             pair_tail = kPairTokens;
             tail -= pair_tail;
         }
-        const float* chunk_x = x + static_cast<std::size_t>(begin) * in_dim;
+        const float* chunk_x =
+            reuse_prepared ? nullptr : x + static_cast<std::size_t>(begin) * in_dim;
         EpilogueArgs chunk_args = epilogue;
         EpilogueArgs tail_args = epilogue;
         if (epilogue.data != nullptr) {
@@ -495,22 +499,27 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             tail_args.data = chunk_args.data + static_cast<std::size_t>(full) * out_dim;
         }
         float* chunk_y = y + static_cast<std::size_t>(begin) * out_dim;
+        // A prepared activation was quantized whole, so each chunk reads its
+        // own token rows; otherwise this chunk is quantized into the base.
+        const int q8_base = reuse_prepared ? begin : 0;
         if constexpr (kQuantized) {
-            const int blocks = count * units;
-            if (!ensure_q8_workspace(static_cast<std::size_t>(count) * in_dim)) {
-                return false;
+            if (!reuse_prepared) {
+                const int blocks = count * units;
+                if (!ensure_q8_workspace(static_cast<std::size_t>(count) * in_dim)) {
+                    return false;
+                }
+                const int quantize_blocks = (blocks + kQuantizeThreads - 1) /
+                                            kQuantizeThreads;
+                quantize_q8_kernel<<<quantize_blocks, kQuantizeThreads>>>(
+                    chunk_x, blocks, q8_workspace.values, q8_workspace.scales);
             }
-            const int quantize_blocks = (blocks + kQuantizeThreads - 1) /
-                                        kQuantizeThreads;
-            quantize_q8_kernel<<<quantize_blocks, kQuantizeThreads>>>(
-                chunk_x, blocks, q8_workspace.values, q8_workspace.scales);
         }
         constexpr int kFullRows =
             kTokensPerWarp <= Unit::kLaneMaxTokens ? kRowsPerWarp : 1;
         if (full > 0) {
             launch_segment<Unit, kTokensPerWarp, kFullRows>(
-                weight, chunk_x, q8_workspace.values, q8_workspace.scales, 0, full,
-                out_dim, in_dim, chunk_args, chunk_y);
+                weight, chunk_x, q8_workspace.values, q8_workspace.scales, q8_base,
+                full, out_dim, in_dim, chunk_args, chunk_y);
         }
         // The tail launches advance one running cursor; `tail_args.data`
         // slides with it so each tile sees its own epilogue rows. Quantized
@@ -518,8 +527,8 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
         int done = full;
         if (half_tail > 0) {
             launch_segment<Unit, kHalfTokens>(
-                weight, chunk_x, q8_workspace.values, q8_workspace.scales, done,
-                half_tail, out_dim, in_dim, tail_args,
+                weight, chunk_x, q8_workspace.values, q8_workspace.scales,
+                q8_base + done, half_tail, out_dim, in_dim, tail_args,
                 chunk_y + static_cast<std::size_t>(done) * out_dim);
             done += half_tail;
             if (tail_args.data != nullptr) {
@@ -528,8 +537,8 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
         }
         if (pair_tail > 0) {
             launch_segment<Unit, kPairTokens>(
-                weight, chunk_x, q8_workspace.values, q8_workspace.scales, done,
-                pair_tail, out_dim, in_dim, tail_args,
+                weight, chunk_x, q8_workspace.values, q8_workspace.scales,
+                q8_base + done, pair_tail, out_dim, in_dim, tail_args,
                 chunk_y + static_cast<std::size_t>(done) * out_dim);
             done += pair_tail;
             if (tail_args.data != nullptr) {
@@ -538,8 +547,8 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
         }
         if (tail > 0) {
             launch_segment<Unit, 1>(
-                weight, chunk_x, q8_workspace.values, q8_workspace.scales, done, tail,
-                out_dim, in_dim, tail_args,
+                weight, chunk_x, q8_workspace.values, q8_workspace.scales,
+                q8_base + done, tail, out_dim, in_dim, tail_args,
                 chunk_y + static_cast<std::size_t>(done) * out_dim);
         }
         if (cudaGetLastError() != cudaSuccess) return false;
@@ -569,15 +578,22 @@ bool valid_epilogue(const EpilogueArgs& epilogue) {
 
 Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim, EpilogueArgs epilogue,
-                       float* y) {
+                       float* y, const Q4Activation* prepared = nullptr) {
     if (!valid_epilogue(epilogue)) return Status::Error;
+    if (prepared != nullptr &&
+        (prepared->generation == 0 ||
+         prepared->generation != q8_workspace.generation ||
+         prepared->seq != seq || prepared->in_dim != in_dim)) {
+        return Status::Error;
+    }
     switch (w_type) {
         case kTypeF32:
             return to_status(launch_warp<F32Tile>(weight, x, seq, out_dim, in_dim,
                                                   epilogue, y));
         case kTypeQ4_0:
             return to_status(launch_warp<Q4_0Block>(weight, x, seq, out_dim, in_dim,
-                                                    epilogue, y));
+                                                    epilogue, y,
+                                                    prepared != nullptr));
         case kTypeQ4_1:
             return to_status(launch_warp<Q4_1Block>(weight, x, seq, out_dim, in_dim,
                                                     epilogue, y));
@@ -610,12 +626,34 @@ bool linear_supports(std::int32_t w_type) {
     }
 }
 
+Status prepare_q4_activation(const float* x, int seq, int in_dim,
+                             Q4Activation* activation) {
+    if (x == nullptr || activation == nullptr || seq <= 0 || in_dim <= 0 ||
+        in_dim % Q4_0Block::kSize != 0) {
+        return Status::Error;
+    }
+    const int units = in_dim / Q4_0Block::kSize;
+    const int blocks = seq * units;
+    if (!ensure_q8_workspace(static_cast<std::size_t>(seq) * in_dim)) {
+        return Status::Error;
+    }
+    const int quantize_blocks = (blocks + kQuantizeThreads - 1) / kQuantizeThreads;
+    quantize_q8_kernel<<<quantize_blocks, kQuantizeThreads>>>(
+        x, blocks, q8_workspace.values, q8_workspace.scales);
+    if (cudaGetLastError() != cudaSuccess) return Status::Error;
+    ++q8_workspace.generation;
+    if (q8_workspace.generation == 0) ++q8_workspace.generation;
+    *activation = {seq, in_dim, q8_workspace.generation};
+    return Status::Ok;
+}
+
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
-              int out_dim, int in_dim, float* y) {
+              int out_dim, int in_dim, float* y,
+              const Q4Activation* prepared) {
     if (!valid_linear_args(weight, x, y, seq, out_dim, in_dim)) {
         return Status::Error;
     }
-    return dispatch_linear(weight, w_type, x, seq, out_dim, in_dim, {}, y);
+    return dispatch_linear(weight, w_type, x, seq, out_dim, in_dim, {}, y, prepared);
 }
 
 Status linear_residual(const void* weight, std::int32_t w_type, const float* x,
@@ -630,30 +668,33 @@ Status linear_residual(const void* weight, std::int32_t w_type, const float* x,
 
 Status linear_silu_mul(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim, const float* gate,
-                       float* y) {
+                       float* y, const Q4Activation* prepared) {
     if (!valid_linear_args(weight, x, y, seq, out_dim, in_dim)) {
         return Status::Error;
     }
     return dispatch_linear(weight, w_type, x, seq, out_dim, in_dim,
-                           {Epilogue::SiluMul, gate, nullptr, nullptr}, y);
+                           {Epilogue::SiluMul, gate, nullptr, nullptr}, y, prepared);
 }
 
 Status linear_sigmoid(const void* weight, std::int32_t w_type, const float* x,
-                      int seq, int out_dim, int in_dim, float* y) {
+                      int seq, int out_dim, int in_dim, float* y,
+                      const Q4Activation* prepared) {
     if (!valid_linear_args(weight, x, y, seq, out_dim, in_dim)) {
         return Status::Error;
     }
     return dispatch_linear(weight, w_type, x, seq, out_dim, in_dim,
-                           {Epilogue::Sigmoid, nullptr, nullptr, nullptr}, y);
+                           {Epilogue::Sigmoid, nullptr, nullptr, nullptr}, y, prepared);
 }
 
 Status linear_softplus_affine(const void* weight, std::int32_t w_type, const float* x,
                               int seq, int out_dim, int in_dim, const float* bias,
-                              const float* scale, float* y) {
+                              const float* scale, float* y,
+                              const Q4Activation* prepared) {
     if (!valid_linear_args(weight, x, y, seq, out_dim, in_dim)) {
         return Status::Error;
     }
     return dispatch_linear(weight, w_type, x, seq, out_dim, in_dim,
-                           {Epilogue::SoftplusAffine, nullptr, bias, scale}, y);
+                           {Epilogue::SoftplusAffine, nullptr, bias, scale}, y,
+                           prepared);
 }
 }  // namespace instinct::kernel::cuda

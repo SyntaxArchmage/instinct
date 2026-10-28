@@ -6,6 +6,7 @@
 #include "kernel/cuda/gdn_step.h"
 #include "kernel/cuda/l2_normalize.h"
 #include "kernel/cuda/linear.h"
+#include "kernel/quant.h"
 #include "kernel/cuda/rms_norm.h"
 #include "kernel/cuda/launch.cuh"
 
@@ -179,23 +180,38 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
     kc::Status status = kc::rms_norm(
         x, static_cast<const float*>(weights.attn_norm.data()), seq, dims.hidden,
         config.rms_epsilon, normed);
+    // wqkv/z/beta/alpha share `normed`; quantize its Q4_0 activations once.
+    const bool q4_shared =
+        weights.wqkv.type() == instinct::kernel::kTypeQ4_0 ||
+        weights.z.type() == instinct::kernel::kTypeQ4_0 ||
+        weights.beta.type() == instinct::kernel::kTypeQ4_0 ||
+        weights.alpha.type() == instinct::kernel::kTypeQ4_0;
+    kc::Q4Activation q4;
+    if (status == kc::Status::Ok && q4_shared) {
+        status = kc::prepare_q4_activation(normed, seq, dims.hidden, &q4);
+    }
     if (status == kc::Status::Ok) {
         status = kc::linear(weights.wqkv.data(), weights.wqkv.type(), normed, seq,
-                            dims.conv_channels, dims.hidden, qkv);
+                            dims.conv_channels, dims.hidden, qkv,
+                            q4_shared ? &q4 : nullptr);
     }
     if (status == kc::Status::Ok) {
         status = kc::linear(weights.z.data(), weights.z.type(), normed, seq,
-                            dims.d_inner, dims.hidden, gated);
+                            dims.d_inner, dims.hidden, gated,
+                            q4_shared ? &q4 : nullptr);
     }
     if (status == kc::Status::Ok) {
         status = kc::linear_sigmoid(weights.beta.data(), weights.beta.type(), normed,
-                                    seq, dims.n_v_heads, dims.hidden, beta);
+                                    seq, dims.n_v_heads, dims.hidden, beta,
+                                    q4_shared ? &q4 : nullptr);
     }
     if (status == kc::Status::Ok) {
-        status = kc::linear_softplus_affine(
-            weights.alpha.data(), weights.alpha.type(), normed, seq, dims.n_v_heads,
-            dims.hidden, static_cast<const float*>(weights.dt_bias.data()),
-            static_cast<const float*>(weights.a.data()), alpha);
+        const float* dt_bias = static_cast<const float*>(weights.dt_bias.data());
+        const float* a = static_cast<const float*>(weights.a.data());
+        status = kc::linear_softplus_affine(weights.alpha.data(),
+                                            weights.alpha.type(), normed, seq,
+                                            dims.n_v_heads, dims.hidden, dt_bias, a,
+                                            alpha, q4_shared ? &q4 : nullptr);
     }
     if (status == kc::Status::Ok) {
         status = kc::conv1d_silu(qkv, window,
