@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cctype>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -99,7 +100,23 @@ bool send_all(int fd, std::string_view data) {
     return true;
 }
 
-std::string make_response(int status, const char* content_type, std::string_view body) {
+bool contains_case_insensitive(std::string_view haystack, std::string_view needle) {
+    if (needle.empty() || haystack.size() < needle.size()) return false;
+    return std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                       [](char a, char b) {
+                           return std::tolower(static_cast<unsigned char>(a)) ==
+                                  std::tolower(static_cast<unsigned char>(b));
+                       }) != haystack.end();
+}
+
+// HTTP/1.1 keeps the connection alive unless the request asks to close it.
+bool wants_keep_alive(const std::string& request) {
+    return request.find("HTTP/1.0") == std::string::npos &&
+           !contains_case_insensitive(request, "connection: close");
+}
+
+std::string make_response(int status, const char* content_type, std::string_view body,
+                          bool keep_alive = false) {
     std::string response;
     response.reserve(160 + body.size());
     response += "HTTP/1.1 ";
@@ -110,29 +127,31 @@ std::string make_response(int status, const char* content_type, std::string_view
     response += content_type;
     response += "\r\nContent-Length: ";
     response += std::to_string(body.size());
-    response += "\r\nConnection: close\r\n\r\n";
+    response += keep_alive ? "\r\nConnection: keep-alive\r\n\r\n"
+                           : "\r\nConnection: close\r\n\r\n";
     response.append(body);
     return response;
 }
 
-std::string make_error(int status, std::string_view message) {
+std::string make_error(int status, std::string_view message, bool keep_alive = false) {
     std::string body(message);
     body += '\n';
-    return make_response(status, "text/plain", body);
+    return make_response(status, "text/plain", body, keep_alive);
 }
 
-bool send_response(int fd, int status, const char* content_type, std::string_view body) {
-    return send_all(fd, make_response(status, content_type, body));
+bool send_response(int fd, int status, const char* content_type, std::string_view body,
+                   bool keep_alive = false) {
+    return send_all(fd, make_response(status, content_type, body, keep_alive));
 }
 
-void send_error(int fd, int status, std::string_view message) {
-    (void)send_all(fd, make_error(status, message));
+void send_error(int fd, int status, std::string_view message, bool keep_alive = false) {
+    (void)send_all(fd, make_error(status, message, keep_alive));
 }
 
 // Per-response output queue and writer. Generation only appends (bounded)
 // chunks; a slow client blocks its own writer instead of the executor. The
-// writer owns `fd` and closes it when the queue is finished and drained. A
-// keep-alive request loop would move into this object.
+// writer drains on the handler thread and does not own the fd; the handler
+// closes it when the connection ends (keep-alive reuses the fd).
 constexpr std::size_t kMaxConnectionBuffer = 1 << 20;
 
 class Connection {
@@ -170,8 +189,8 @@ public:
                (check.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
     }
 
-    // Runs the writer on the connection's handler thread until the queue is
-    // finished and drained, then closes the fd.
+    // Runs the writer on the connection's handler thread until the response is
+    // finished and drained. The caller owns the fd.
     void run() {
         std::unique_lock<std::mutex> lock(mutex_);
         while (true) {
@@ -189,7 +208,6 @@ public:
             }
         }
         lock.unlock();
-        close(fd_);
     }
 
 private:
@@ -267,6 +285,7 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
 struct GenerationTask {
     std::shared_ptr<Connection> connection;
     instinct::frontend::GenerateQuery query;
+    bool keep_alive = false;
 };
 
 inline instinct::frontend::GenerateRequest make_request(
@@ -332,12 +351,13 @@ void run_generation(const ModelT& model, const GenerationTask& task,
         if (!task.query.stream) {
             const auto result = instinct::frontend::generate(model, request, &error);
             if (!result) {
-                (void)connection->send(make_error(500, error));
+                (void)connection->send(make_error(500, error, task.keep_alive));
                 return;
             }
             (void)connection->send(make_response(
                 200, "application/json",
-                instinct::frontend::json_generate_result(*result)));
+                instinct::frontend::json_generate_result(*result),
+                task.keep_alive));
             return;
         }
 
@@ -406,38 +426,8 @@ private:
     std::condition_variable idle_;
 };
 
-// Parses and validates a /generate request, then queues it. Returns the
-// Connection that now owns `fd`; on parse/validation errors `fd` stays with the
-// caller (nullptr).
 template <typename ModelT>
-std::shared_ptr<Connection> submit_generate(int fd, const ModelT& model,
-                                            std::int32_t eos_token, int prefill_chunk,
-                                            std::string_view query,
-                                            GenerationQueue* queue) {
-    std::string error;
-    auto parsed = instinct::frontend::parse_generate_query(query, eos_token, &error);
-    if (!parsed) {
-        send_error(fd, 400, error);
-        return nullptr;
-    }
-    if (!validate_request(make_request(*parsed, prefill_chunk), model.config(),
-                          &error)) {
-        send_error(fd, 400, error);
-        return nullptr;
-    }
-    auto connection = Connection::create(fd);
-    GenerationTask task;
-    task.connection = connection;
-    task.query = std::move(*parsed);
-    if (!queue->push(std::move(task))) {
-        (void)connection->send(make_error(503, "server busy"));
-        connection->finish();
-    }
-    return connection;
-}
-
-template <typename ModelT>
-bool handle_client(int fd, const ModelT& model, std::int32_t eos_token,
+void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
                    int prefill_chunk, GenerationQueue* queue) {
     timeval timeout{};
     timeout.tv_sec = 10;
@@ -448,37 +438,62 @@ bool handle_client(int fd, const ModelT& model, std::int32_t eos_token,
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
 
     std::string request;
-    const int read_status = read_request(fd, &request);
-    if (read_status != 0) {
-        send_error(fd, read_status, "invalid request");
-        return false;
-    }
+    while (true) {
+        request.clear();
+        const int read_status = read_request(fd, &request);
+        if (read_status != 0) return;  // timeout/EOF
+        std::string_view method;
+        std::string_view path;
+        std::string_view query;
+        if (!parse_request_line(request, &method, &path, &query)) {
+            send_error(fd, 400, "malformed request line");
+            return;
+        }
+        const bool keep_alive = wants_keep_alive(request);
 
-    std::string_view method;
-    std::string_view path;
-    std::string_view query;
-    if (!parse_request_line(request, &method, &path, &query)) {
-        send_error(fd, 400, "malformed request line");
-        return false;
+        switch (instinct::frontend::route_request(path, method)) {
+            case instinct::frontend::Route::Health:
+                (void)send_response(fd, 200, "text/plain", "ok\n", keep_alive);
+                break;
+            case instinct::frontend::Route::NotFound:
+                send_error(fd, 404, "unknown path", keep_alive);
+                break;
+            case instinct::frontend::Route::MethodNotAllowed:
+                send_error(fd, 405,
+                           path == "/health" ? "use GET" : "use GET or POST",
+                           keep_alive);
+                break;
+            case instinct::frontend::Route::Generate: {
+                std::string error;
+                auto parsed =
+                    instinct::frontend::parse_generate_query(query, eos_token, &error);
+                if (!parsed) {
+                    send_error(fd, 400, error, keep_alive);
+                    break;
+                }
+                if (!validate_request(make_request(*parsed, prefill_chunk),
+                                      model.config(), &error)) {
+                    send_error(fd, 400, error, keep_alive);
+                    break;
+                }
+                const bool response_keep_alive = keep_alive && !parsed->stream;
+                auto connection = Connection::create(fd);
+                GenerationTask task;
+                task.connection = connection;
+                task.query = std::move(*parsed);
+                task.keep_alive = response_keep_alive;
+                if (!queue->push(std::move(task))) {
+                    (void)connection->send(
+                        make_error(503, "server busy", response_keep_alive));
+                    connection->finish();
+                }
+                connection->run();
+                if (!response_keep_alive) return;
+                break;
+            }
+        }
+        if (!keep_alive) return;
     }
-    switch (instinct::frontend::route_request(path, method)) {
-        case instinct::frontend::Route::Health:
-            (void)send_response(fd, 200, "text/plain", "ok\n");
-            return false;
-        case instinct::frontend::Route::NotFound:
-            send_error(fd, 404, "unknown path");
-            return false;
-        case instinct::frontend::Route::MethodNotAllowed:
-            send_error(fd, 405, path == "/health" ? "use GET" : "use GET or POST");
-            return false;
-        case instinct::frontend::Route::Generate:
-            break;
-    }
-    auto connection = submit_generate(fd, model, eos_token, prefill_chunk, query,
-                                      queue);
-    if (!connection) return false;
-    connection->run();
-    return true;
 }
 
 template <typename ModelT>
@@ -551,15 +566,13 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
         handlers.enter();
         try {
             std::thread([client, &model, eos_token, prefill_chunk, &queue, &handlers] {
-                bool queued = false;
                 try {
-                    queued = handle_client(client, model, eos_token, prefill_chunk,
-                                           &queue);
+                    handle_client(client, model, eos_token, prefill_chunk, &queue);
                 } catch (const std::exception& exception) {
                     std::fprintf(stderr, "request failed: %s\n", exception.what());
                     send_error(client, 500, "internal error");
                 }
-                if (!queued) close(client);
+                close(client);
                 handlers.leave();
             }).detach();
         } catch (const std::exception& exception) {

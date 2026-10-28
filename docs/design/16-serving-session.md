@@ -95,19 +95,22 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `data: {"finish_reason":"eos|max_tokens|cancelled"}`。写客户端失败时 callback 返回
   false，generation 记为 `cancelled`；generation 中途错误发
   `data: {"error":"generation failed"}`。
+- HTTP/1.1 连接默认 keep-alive：`/health` 与非 stream 的 `/generate` 复用同一 TCP
+  连接（响应头 `Connection: keep-alive`，除非请求带 `Connection: close` 或 HTTP/1.0）；
+  SSE 始终 `Connection: close`。不支持 HTTP pipelining；空闲 keep-alive 连接占用 handler
+  thread，直到 `SO_RCVTIMEO` 10 s 超时关闭。
 - `generate`/`generate_stream` 按 `GenerateRequest::prefill_chunk` 分块 prefill（server
   的 `--prefill-chunk`，默认 128）；每个连接一个 worker thread、每 request 一个 Session。
   请求解析与 `/health` 不经过 generation 队列；generation 进入容量 16 的 FIFO（执行中的
   1 个不计），由单个 executor thread 按顺序执行（CUDA 共享 legacy default stream；CPU
   的策略也是一次只跑一个 generation）。队列满或无法创建连接线程时返回 503（线程耗尽
-  是进程级故障）；正常负载下 `/health` 不经过队列。默认只监听 localhost，无 auth/TLS、
-  无 keep-alive。
-- 解析成功的 `/generate` 连接由一个 `Connection`（per-response writer）持有：fd +
-  1 MiB 有界输出队列；writer 运行在该连接的 handler thread 上，generation 只把
-  SSE/JSON chunk 入队。慢客户端只阻塞自己的 writer，不阻塞 FIFO 队首；缓冲超过 1 MiB
-  或单条消息大于 1 MiB 时 `send` 返回 false，generation 记为 cancelled（backpressure），
-  writer 排空后 `close`（响应头固定 `Connection: close`，`SO_SNDTIMEO` 30 s 决定 drain
-  上限）。解析失败/health/404/405 以及 parse-time 503 仍由 handler thread 直接发送；
+  是进程级故障）；正常负载下 `/health` 不经过队列。默认只监听 localhost，无 auth/TLS。
+- 静态响应（health/400/404/405/parse-time 503）由 handler thread 通过 `send_response`
+  直接写；generation 的 JSON/SSE 由 per-response `Connection`（1 MiB 有界输出队列，
+  writer 跑在 handler thread 上）发送。慢客户端只阻塞自己的 writer，不阻塞 FIFO 队首；
+  缓冲或单条消息超过 1 MiB 时 `send` 返回 false，generation 记为 cancelled
+  （backpressure）。响应头按 keep-alive 选择 `Connection: keep-alive|close`，SSE 固定
+  close；fd 由 handler 持有并在连接结束时关闭，`SO_SNDTIMEO` 30 s 是单次 send 的上限。
   排队期间已完全断开的连接在 executor 取任务时用 `poll` 跳过。
 - SIGINT/SIGTERM 通过 self-pipe 唤醒 accept loop：停止接受新连接；已 accept 的请求在
   queue 关闭前入队则会被 drain，关闭后入队返回 503。executor 排空已入队任务后 join，
@@ -117,7 +120,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   持续的客户端可延长 writer drain（`SO_SNDTIMEO` 只是单次 send 的上限）。第二个
   SIGINT/SIGTERM 立即 `_exit(0)`，编排层也可在此之后 SIGKILL。信号在 listen 之后安装，
   模型加载期间收到信号走默认处置。
-- 手工验证：两个并发 `/generate` 都 200；20 个并发 `/generate` 在 executor 已取走首个
+- 手工验证：`curl` 对 `/health` 与 `/generate` 各发两次时 “Re-using existing
+  connection”；请求带 `Connection: close` 时响应后关闭；SSE 响应为 `Connection: close`；
+  两个并发 `/generate` 都 200；20 个并发
+  `/generate` 在 executor 已取走首个
   任务时得到 17×200（1 执行 + 16 排队）+ 3×503，否则 16 排队 + 4×503；生成期间
   `/health` 200；`stream=1` 的 SSE 正常收尾；空闲时 SIGTERM 约 0.7 s 退出（主要是
   进程/model teardown）；1 个执行中 + 2 个排队时 SIGTERM，三条请求都收到完整 200、
@@ -162,13 +168,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - OpenAI-compatible schema（JSON request body、文本 prompt）何时接入；依赖 tokenizer。
 - auth/TLS：独立于 tokenizer，何时需要由部署方式决定。
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
-- server 的 keep-alive、per-request Session/DeviceModelState 生命周期与复用、CUDA
-  显存 admission、真正的并发 model 执行（batching/scheduler）与 backpressure/取消延迟。
-  generation 已是有界 FIFO（16）+ 单 executor，连接输出已有 per-response writer，
-  executor 可 join、queue 可关闭，SIGINT/SIGTERM 会 drain。连接线程（含 writer）仍不设
-  上限（受 accept backlog / socket timeout 约束）。按代价排序的下一层：per-accept
-  Connection + read loop（health/error 也走同一 write path、统一 liveness）→
-  keep-alive（reset/去掉硬编码 `Connection: close`）→ batching（归
-  [11](11-prefill-forward.md)/M4）。
+- per-request Session/DeviceModelState 生命周期与复用、CUDA 显存 admission、真正的并发
+  model 执行（batching/scheduler）与 backpressure/取消延迟；HTTP framing（pipelining、
+  Content-Length body、version/header 解析进 `frontend/http.h`）与 live-connection
+  registry（shutdown 主动 `shutdown(fd)` 唤醒空闲 keep-alive 连接）。连接线程（含空闲
+  keep-alive 连接）仍不设上限，shutdown 最多等一个 `SO_RCVTIMEO` 周期。Batching 归
+  [11](11-prefill-forward.md)/M4。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。
