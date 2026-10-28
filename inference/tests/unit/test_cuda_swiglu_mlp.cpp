@@ -52,7 +52,9 @@ void check_mlp() {
           instinct::kernel::cuda::Status::Ok);
     std::vector<float> actual(x.size());
     CHECK(device_out.download(actual.data(), bytes));
-    instinct::test::expect_close(actual, expected, "cuda swiglu_mlp", 1e-4, 1e-4);
+    // Q4_0 activations are quantized before the dp4a dot (including these tail
+    // rows), so the f32 CPU reference differs: max_abs ~24 at max|expected| ~3.7e3.
+    instinct::test::expect_close(actual, expected, "cuda swiglu_mlp", 30.0, 0.02);
 
     // out may alias x.
     CHECK(device_x.upload(x.data(), bytes));
@@ -61,8 +63,8 @@ void check_mlp() {
               &workspace, static_cast<float*>(device_x.data())) ==
           instinct::kernel::cuda::Status::Ok);
     CHECK(device_x.download(actual.data(), bytes));
-    instinct::test::expect_close(actual, expected, "cuda swiglu_mlp alias", 1e-4,
-                                 1e-4);
+    instinct::test::expect_close(actual, expected, "cuda swiglu_mlp alias", 30.0,
+                                 0.02);
 
     // A smaller seq reuses the larger workspace.
     const std::vector<float> x1 = instinct::test::pattern(hidden, 5, 7, 13);
@@ -76,8 +78,8 @@ void check_mlp() {
           instinct::kernel::cuda::Status::Ok);
     std::vector<float> actual1(x1.size());
     CHECK(device_out.download(actual1.data(), x1.size() * sizeof(float)));
-    instinct::test::expect_close(actual1, expected1, "cuda swiglu_mlp reuse", 1e-4,
-                                 1e-4);
+    instinct::test::expect_close(actual1, expected1, "cuda swiglu_mlp reuse", 30.0,
+                                 0.02);
 
     // Unsupported dimensions or weight types are rejected before launching.
     auto bad_config = instinct::test::tiny_config();

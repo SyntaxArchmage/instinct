@@ -74,8 +74,10 @@ void check_real_attention() {
     std::printf("real CUDA full_attention layer=%u: seq=%d hidden=%d heads=%d "
                 "kv_heads=%d head_dim=%d\n",
                 layer, seq, hidden, heads, kv_heads, head_dim);
-    instinct::test::expect_close(actual, expected, "cuda real full_attention", 1e-4,
-                                 1e-4);
+    // Q4_0 tail/decode activations are quantized for dp4a; measured 0.024 absolute
+    // and 0.02 relative here (the f32 CPU reference sees raw activations).
+    instinct::test::expect_close(actual, expected, "cuda real full_attention", 0.05,
+                                 0.05);
 
     // Append one more token through the same cache to exercise KV growth.
     const std::vector<float> x2 =
@@ -91,7 +93,7 @@ void check_real_attention() {
     std::vector<float> actual2(x2.size());
     CHECK(device_out.download(actual2.data(), x2.size() * sizeof(float)));
     instinct::test::expect_close(actual2, expected2, "cuda real full_attention append",
-                                 1e-4, 1e-4);
+                                 0.05, 0.05);
 }
 }  // namespace
 

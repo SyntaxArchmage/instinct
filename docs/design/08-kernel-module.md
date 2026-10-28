@@ -220,18 +220,25 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   显示不 guard 时 Rows=4 prefill tile（Q4_1）从 128 regs/0 spill 变成 88 B spill，
   K-quant decode lane path 增加 20 B spill；guard 后两者恢复 baseline，prefill 复测
   0.376 s（340 t/s）不变。unroll 不改变每个 output row 的累加顺序。
-  **Q4_0 的 prefill 全 tile 走 int8 dp4a**（已决定的量化 activation 路径）：
+  **Q4_0 的所有 activation 行走 int8 dp4a**（已决定的量化 activation 路径）：
   chunk 的 activation 先按 32-element block 量化成 int8（每 block 一个 float
   scale，`quantize_q8_kernel`），权重 nibble 用 `__vsub4` 一次减 8 变成 signed
   int8，内层每个 output row 每个 token 两条 `__dp4a`，结果乘
   `weight_scale * act_scale` 累加。量化 kernel 一个 thread 处理一个 32-block，
   load/store 都向量化（8 个 float4 / 2 个 int4）。q8 缓冲是 thread-local workspace
   （按需 `cudaMalloc`，容量翻倍增长），与 `DeferSync` 的单 stream/单 forward 契约
-  一致；这是 §6「算子内部不分配内存」的唯一例外。只量化 full tile 覆盖的行，
-  half tile、2-token tile 与 1-token tail 仍走 f32（那里 dp4a 只有 ~1.1x）。27B 128-token
-  prefill 237.0 → 323 t/s（Q4_0 主导矩阵单 kernel 1.6x）。数值上 activation 量化误差
-  ≤ block_max/254 每元素，与 llama.cpp 的量化 activation 路径同类，实测与 pinned
-  reference 的 logits 差（0.23–1.76）与 f32 路径（0.23–2.09）同量级、多数长度更小。
+  一致；这是 §6「算子内部不分配内存」的唯一例外。每次 call 先按 token 行量化整个
+  chunk（full tile 与 tail 共用同一份 q8 layout），full tile 用 Rows=4 dp4a，tail 与
+  decode（seq=1）用 Rows=1、5 blocks/SM——Rows=1 保住了 decode 的 occupancy；quantize
+  kernel 用 64-thread block，让 decode 的 ~160 个 block 摊到多个 SM。整模型 decode
+  52.9 → 61.3 t/s（3 × 32-step runs，中位；per-call quantize launch 的开销已计入）。量化按 32-element block 独立，因此同一 token 的结果与它和多少 token 共享
+  launch 无关。27B 128-token prefill 237.0 → 323 t/s（Q4_0 主导矩阵单 kernel 1.6x）。
+  数值上 activation 量化误差 ≤ block_max/254 每元素，与 llama.cpp 的量化 activation
+  路径同类，实测与 pinned reference 的 logits 差（0.23–1.76）与 f32 路径（0.23–2.09）
+  同量级、多数长度更小。tail 与 decode 都量化后，CPU-vs-CUDA 的单层测试带上量化误差
+  （attention 实测 0.024、GDN 0.048，容差分别放到 0.05/0.1）；speculative 的 2-token
+  verify 与两次单 token decode 仍会因周边 f32 rounding 跨过 q8 block scale 而分叉，
+  final logits 实测 0.17，greedy token 相等仍是 parity contract。
   **已测的死路**（避免重复投入）：(a) 把 8-token activation tile 预载进 shared
   memory、让 block 内 8 warp 共享，实测 0.88–0.94x——x 虽然重复读，但 L2 能吸收，
   瓶颈不在这里；(b) Q5_K 的 K lane path 提到 Tokens=8（2 blocks/SM、128 regs）
@@ -244,18 +251,18 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   dp4a 的 0.397 s；同样 16-token 的 dp4a tile 因寄存器压力更差（0.433 s）。
   结论：sm_90 上 `mma.sync` 不是满速 tensor-core 路径（需要 `wgmma`），加上每 32-block
   scale 的 float 累加，短期不划算；除非做 `wgmma` 级重写，否则不再尝试 tensor-core
-  prefill；(d) Q4_0 decode 也走 dp4a（单 token activation 量化 + `Rows=4` dp4a tile）：
-  同 session unroll 4 baseline 52.9 t/s 下，2 blocks/SM 为 50.1、5 blocks/SM 为 40.1
-  （spill），约 0.95x / 0.76x；1-token tile 是 bandwidth-bound，per-linear 的
-  quantize launch 抵消不了 dp4a 的收益，decode 保持 f32 lane path。
+  prefill；(d) Q4_0 decode 的 dp4a 用 `Rows=4`（预填 tile 的形状）：同 session
+  unroll 4 baseline 52.9 t/s 下，2 blocks/SM 为 50.1、5 blocks/SM 为 40.1（spill），
+  约 0.95x / 0.76x——1-token tile 的 row 复用抵不过 occupancy 损失（可用形状见上）。
   结论：当前 tile 的数据复用已经用尽，instruction 数（每 weight 的 nibble 解包 +
   int→float + scale/bias FMA，约 3 条/元素）才是瓶颈，继续加复用没有收益。
-  decode 的 profile（128-token prompt，nsys，每 token，unroll 之前）：Q4_0 linear 12.5 ms、Q5_K
+  decode 的 profile（128-token prompt，nsys，每 token，unroll 与 decode dp4a 之前）：Q4_0 linear 12.5 ms、Q5_K
   1.2、Q6_K lm_head 1.1、attention 1.1、rms_norm 0.9、F32 linear 0.8、GDN 0.6、Q4_1
   0.34、conv1d 0.14，合计约 18.6 ms kernel + 约 1.7 ms launch 间隙 ≈ 20.3 ms/token
   （49 t/s），约 970 launches/token。
-  Q4_0 主导矩阵已到约 1.1 TB/s（HBM 的 1/3），剩余提升空间在 launch 数（约 930/token）
-  与每 weight 的指令数，不在 tile。
+  Q4_0 主导矩阵已到约 1.1 TB/s（HBM 的 1/3），剩余提升空间在 launch 数（decode
+  dp4a 后约 1.2k/token，每个 Q4_0 call 多一次 quantize launch）与每 weight 的指令数，
+  不在 tile。
   Q4_1 的 quant block 只有一个 32-element group；F32 的 dequant geometry 是
   1 element/block，改用 CUDA-local 的 32-element tile（`F32Tile`）。通用机制的约束是
   unit trait 的 `warp_value` / `lane_values`（K-quant 为 `lane_qh` +
@@ -430,7 +437,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 2. device model 已接入 frontend Session、CLI 与 server（`--backend cpu|cuda`，显式选择
    且不做 fallback）；剩余 multi-session/scheduler 与 fallback policy 归
    [16](16-serving-session.md)/[11](11-prefill-forward.md)。性能分两条：decode 已做
-   Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 930 launch/token。pairwise
+   Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 1.2k launch/token（含 per-call quantize）。pairwise
    epilogue 融合（residual / silu_mul / sigmoid / softplus_affine）已基本用尽，下一步
    先 profile 确认 launch-bound，再评估 CUDA graph capture（需解决 position/workspace
    的 graph 参数更新，见 OPEN）。prefill 已做 8-token weight reuse 与 4-row warp
@@ -499,9 +506,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   pass），3-token = 2+1。speculative 仍未转正，吞吐与归因见
   [11](11-prefill-forward.md) §4；CPU linear tile 见
   [15](15-attention-gdn-quantized-views.md) OPEN。
-- CUDA dp4a 的覆盖面：目前只有 Q4_0 的 prefill 全 tile（Q4_1/Q5_K/Q6_K 与所有
-  2-token tile 与 1-token tail 仍是 f32；decode 的 dp4a 已实测更慢，见上）。把 Q4_1 的
-  min 项（`d*q + m` 需要每 block 的 `Σa`）和 K-quant 的 6-bit 布局接进 dp4a，未定。
+- CUDA dp4a 的覆盖面：Q4_0 的 prefill 与 decode 已全部走 dp4a，Q4_1/Q5_K/Q6_K 仍是
+  f32。把 Q4_1 的 min 项（`d*q + m` 需要每 block 的 `Σa`）和 K-quant 的 6-bit 布局
+  接进 dp4a，未定。
 - activation 量化的复用：量化按 linear call 做，同一份 normed activation 送给
   q/k/v/gate 或 gate/up 时会被重复量化（一个 chunk 308 次 Q4_0 call、约 146 份唯一
   activation）。是加 `linear_q8` 预量化入口、在 rms_norm epilogue 里量化，还是
@@ -531,7 +538,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - fused op（`linear_residual` / `linear_silu_mul` / `linear_sigmoid` /
   `linear_softplus_affine` / `rms_norm_silu_mul`）如何进入 §2 的 C ABI：独立 `ik_*`
   符号，还是给 `ik_linear` / `ik_rms_norm` 加 epilogue 参数？当前只在 internal shim。
-- decode 已约 930 launch/token，pairwise 融合的边际收益约 2 µs/launch；若 profile 确认
+- decode 已约 1.2k launch/token（含 per-call quantize），pairwise 融合的边际收益约 2 µs/launch；若 profile 确认
   launch-bound，CUDA graph capture 或 persistent kernel 是下一层，需要先解决
   position/workspace 变化对 graph 的参数更新（见 [11](11-prefill-forward.md)）。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？

@@ -61,7 +61,7 @@ rope table 缓存、
 `conv1d_silu` / merged Q/K L2）：
 - llama.cpp：`llama-bench -ngl 999 -fa on -ctk f16 -ctv f16 -p 128 -n 0 -r 1`
   为 prefill 1924.8 t/s；`-p 0 -n 16 -d 128 -r 1` 为 decode 72.2 t/s（depth 128）。
-- instinct CUDA backend：prefill 340 t/s（128/0.375 s，CHUNK=128）、decode 49.2 t/s（unroll 前；当前 52.9，协议见下）
+- instinct CUDA backend：prefill 340 t/s（128/0.375 s，CHUNK=128）、decode 当前 61.3 t/s（32-step 协议见下）
   （decode 该次测量是在未提交的工作树上得到的，meta 记为 `dirty: true`）。
 
 当前 CUDA 路径仍是 bring-up（无 flash attention、8-token linear weight reuse），
@@ -78,8 +78,9 @@ tile 的 4-row warp tiling（同一份 activation 复用给 4 个 output row）�
 从 1e-4 改为 tolerance）；323 → 340 t/s 来自 prefill chunk 默认 64 → 128（128-token
 prompt 的 forward 边界从 2 次降到 1 次，0.396 → 0.375 s）。decode 始终 seq=1，只走 Rows=1，不受影响；
 48.6 → 50.6 为 run-to-run 漂移，50.6 → 52.9 来自 decode shape 的 lane loop 4x
-unroll（3 × 32-step runs，中位）；unroll 2/8、6 blocks/SM 与 decode dp4a 均低于
-52.9（见 design 08）。rope table cache 只省掉每个 chunk 一次的 host 生成与 H2D（decode 每
+unroll，52.9 → 61.3 来自 Q4_0 decode 的 Rows=1 dp4a（activation 量化）与 quantize
+kernel 的 64-thread block（均 3 × 32-step runs，中位）。unroll 2/8、6 blocks/SM 与 Rows=4 decode dp4a 均低于当时
+baseline（见 design 08）。rope table cache 只省掉每个 chunk 一次的 host 生成与 H2D（decode 每
 token `past` 都变，不命中），对 decode 无贡献。这组数字用于跟踪优化，不作公平性能结论；同参数对比用
 `compare_throughput.sh`。
 

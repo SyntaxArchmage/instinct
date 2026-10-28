@@ -19,6 +19,12 @@ constexpr int kMaxGridY = 65535;
 constexpr int kWarpRowsPerBlock = 8;
 constexpr int kThreadsPerBlock = kWarpRowsPerBlock * 32;
 constexpr int kBlocksPerSm = 4;
+// Decode tiles are weight-bandwidth bound and care more about occupancy than
+// about activation reuse; both Q4_0 kernels use the same register budget.
+constexpr int kBlocksPerSmDecode = 5;
+// One thread quantizes one 32-element block. Small blocks spread a decode
+// token's ~160 blocks over several SMs instead of one.
+constexpr int kQuantizeThreads = 64;
 // Row-tiled prefill tiles need 128 registers; two blocks per SM is the most
 // occupancy that fits.
 constexpr int kBlocksPerSmRows = 2;
@@ -266,12 +272,12 @@ bool ensure_q8_workspace(std::size_t elements) {
 // linear_warp_kernel; `xq`/`xscale` cover the whole chunk (token row major,
 // in_dim/32 scales per token row).
 template <int Tokens, int Rows>
-__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
+__global__ void __launch_bounds__(kThreadsPerBlock,
+                                 Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows)
     linear_q4_dp4a_kernel(const std::uint8_t* __restrict__ weight,
                           const int8_t* __restrict__ xq,
                           const float* __restrict__ xscale, int out_dim, int in_dim,
                           EpilogueArgs epilogue, float* y) {
-    static_assert(Rows > 1, "dp4a row tiling is the prefill shape");
     const WarpTile<Rows, Tokens> tile = warp_tile<Rows, Tokens>();
     if (tile.o >= out_dim) return;
     const int units = in_dim / Q4_0Block::kSize;
@@ -334,7 +340,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
 template <typename Unit, int Tokens, int Rows>
 __global__ void __launch_bounds__(
     kThreadsPerBlock,
-    Rows > 1 ? kBlocksPerSmRows : (Tokens < kTokensPerWarp ? 5 : kBlocksPerSm))
+    Rows > 1 ? kBlocksPerSmRows
+             : (Tokens < kTokensPerWarp ? kBlocksPerSmDecode : kBlocksPerSm))
     linear_warp_kernel(const std::uint8_t* __restrict__ weight,
                        const float* __restrict__ x, int out_dim, int in_dim,
                        EpilogueArgs epilogue, float* y) {
@@ -436,10 +443,35 @@ void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
             static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim, epilogue, y);
 }
 
+// Launches one token segment through the Q4_0 dp4a kernel or the unit's f32
+// lane kernel, advancing the activation and epilogue pointers by `done` tokens.
+template <typename Unit, int Tokens, int Rows = 1>
+void launch_segment(const void* weight, const float* chunk_x, const int8_t* q8_values,
+                    const float* q8_scales, int done, int tokens, int out_dim,
+                    int in_dim, EpilogueArgs epilogue, float* y) {
+    if constexpr (std::is_same_v<Unit, Q4_0Block>) {
+        const int units = in_dim / Q4_0Block::kSize;
+        launch_q4_dp4a_tile<Tokens, Rows>(
+            weight, q8_values + static_cast<std::size_t>(done) * in_dim,
+            q8_scales + static_cast<std::size_t>(done) * units, tokens, out_dim,
+            in_dim, epilogue, y);
+    } else {
+        launch_tile<Unit, Tokens, Rows>(
+            weight, chunk_x + static_cast<std::size_t>(done) * in_dim, tokens, out_dim,
+            in_dim, epilogue, y);
+    }
+}
+
 template <typename Unit>
 bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int in_dim,
                  EpilogueArgs epilogue, float* y) {
     if (in_dim % Unit::kSize != 0) return false;
+    // Q4_0 quantizes every activation row to int8 once per call, then runs full
+    // tiles through the row-tiled dp4a kernel and tails through the single-row
+    // one. Quantization is per 32-element block, so a token's linear result is
+    // independent of how many other tokens share the launch.
+    constexpr bool kQuantized = std::is_same_v<Unit, Q4_0Block>;
+    const int units = in_dim / Q4_0Block::kSize;
     for (int begin = 0; begin < seq; begin += kMaxSeqChunk) {
         const int count = std::min(kMaxSeqChunk, seq - begin);
         const int full = count - count % kTokensPerWarp;
@@ -463,39 +495,31 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             tail_args.data = chunk_args.data + static_cast<std::size_t>(full) * out_dim;
         }
         float* chunk_y = y + static_cast<std::size_t>(begin) * out_dim;
-        if (full > 0) {
-            // Row tiling needs a lane mapping: K-quant's is Tokens=1 only and
-            // Q8_0 has none, so those layouts keep the single-row launch.
-            if constexpr (std::is_same_v<Unit, Q4_0Block>) {
-                // Q4_0 prefill is instruction bound; quantize the full tiles'
-                // activations once and run them through dp4a. The half/pair
-                // tiles and the 1-token tail keep the f32 path on the raw input
-                // (they are a small share of prefill and dp4a gains ~1.1x).
-                const int units = in_dim / Q4_0Block::kSize;
-                if (!ensure_q8_workspace(static_cast<std::size_t>(full) * in_dim)) {
-                    return false;
-                }
-                const int blocks = full * units;
-                quantize_q8_kernel<<<block_count(blocks), kMaxBlockThreads>>>(
-                    chunk_x, blocks, q8_workspace.values, q8_workspace.scales);
-                launch_q4_dp4a_tile<kTokensPerWarp, kRowsPerWarp>(
-                    weight, q8_workspace.values, q8_workspace.scales, full, out_dim,
-                    in_dim, chunk_args, chunk_y);
-            } else if constexpr (kTokensPerWarp <= Unit::kLaneMaxTokens) {
-                launch_tile<Unit, kTokensPerWarp, kRowsPerWarp>(
-                    weight, chunk_x, full, out_dim, in_dim, chunk_args, chunk_y);
-            } else {
-                launch_tile<Unit, kTokensPerWarp, 1>(weight, chunk_x, full, out_dim,
-                                                     in_dim, chunk_args, chunk_y);
+        if constexpr (kQuantized) {
+            const int blocks = count * units;
+            if (!ensure_q8_workspace(static_cast<std::size_t>(count) * in_dim)) {
+                return false;
             }
+            const int quantize_blocks = (blocks + kQuantizeThreads - 1) /
+                                        kQuantizeThreads;
+            quantize_q8_kernel<<<quantize_blocks, kQuantizeThreads>>>(
+                chunk_x, blocks, q8_workspace.values, q8_workspace.scales);
+        }
+        constexpr int kFullRows =
+            kTokensPerWarp <= Unit::kLaneMaxTokens ? kRowsPerWarp : 1;
+        if (full > 0) {
+            launch_segment<Unit, kTokensPerWarp, kFullRows>(
+                weight, chunk_x, q8_workspace.values, q8_workspace.scales, 0, full,
+                out_dim, in_dim, chunk_args, chunk_y);
         }
         // The tail launches advance one running cursor; `tail_args.data`
-        // slides with it so each tile sees its own epilogue rows.
+        // slides with it so each tile sees its own epilogue rows. Quantized
+        // tails point into the same per-token q8 layout as full tiles.
         int done = full;
         if (half_tail > 0) {
-            launch_tile<Unit, kHalfTokens>(
-                weight, chunk_x + static_cast<std::size_t>(done) * in_dim, half_tail,
-                out_dim, in_dim, tail_args,
+            launch_segment<Unit, kHalfTokens>(
+                weight, chunk_x, q8_workspace.values, q8_workspace.scales, done,
+                half_tail, out_dim, in_dim, tail_args,
                 chunk_y + static_cast<std::size_t>(done) * out_dim);
             done += half_tail;
             if (tail_args.data != nullptr) {
@@ -503,9 +527,9 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             }
         }
         if (pair_tail > 0) {
-            launch_tile<Unit, kPairTokens>(
-                weight, chunk_x + static_cast<std::size_t>(done) * in_dim, pair_tail,
-                out_dim, in_dim, tail_args,
+            launch_segment<Unit, kPairTokens>(
+                weight, chunk_x, q8_workspace.values, q8_workspace.scales, done,
+                pair_tail, out_dim, in_dim, tail_args,
                 chunk_y + static_cast<std::size_t>(done) * out_dim);
             done += pair_tail;
             if (tail_args.data != nullptr) {
@@ -513,8 +537,8 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             }
         }
         if (tail > 0) {
-            launch_tile<Unit, 1>(
-                weight, chunk_x + static_cast<std::size_t>(done) * in_dim, tail,
+            launch_segment<Unit, 1>(
+                weight, chunk_x, q8_workspace.values, q8_workspace.scales, done, tail,
                 out_dim, in_dim, tail_args,
                 chunk_y + static_cast<std::size_t>(done) * out_dim);
         }

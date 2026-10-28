@@ -193,7 +193,8 @@ smoke 在两个后端都接受 2/4 个 draft（样本很小，只作布线检查
 CLI `--speculative` 走 `generate_speculative`（greedy-only，拒绝 sampler/penalties），
 `--benchmark --speculative` 直接计时 spec step。真实 27B CUDA、128-token prompt、
 16 decode tokens 实测：**plain 48.9 t/s vs speculative 31.8 t/s**（decode_s 0.327 vs
-0.503，接受 2/8 drafts）。加入 2-token linear tile 后，2-token verify 从 ~42 ms 降到
+0.503，接受 2/8 drafts；这组数字是 plain decode 走 f32 lane path 时的，当前 plain
+decode 已因 Q4_0 dp4a 提升到 61.3 t/s，speculative 未重测）。加入 2-token linear tile 后，2-token verify 从 ~42 ms 降到
 **33 ms**（1-token decode 为 21 ms），但一个 spec step 仍约 63 ms：save 0.57 ms +
 draft ~2 ms + verify 33 ms + rejection（75%）时 restore + replay 33 ms。即使按 62%
 接受率（另一个 prompt 的 CPU 观测）算，重放成本也让它只有 ~24 ms/token，仍慢于
@@ -203,10 +204,13 @@ plain 的 20.4 ms/token。即使 100% 接受，step = 0.57 + 2 + 33 ≈ 35.6 ms 
 weight 重读；`--speculative` 保持 experimental，K>1/per-token rollback 暂不投入。这里的
 "greedy" 是 **raw argmax**：不走 sampler、不含 repetition penalties，也不处理 EOS
 （driver 的职责）；K=1，K>1 需要 MTP 自己的 hidden 链式输入，见 OPEN。测试还比较
-speculative 结束后的 logits 与 plain decode：CPU 逐 bit 相同；CUDA 用 1e-4
-tolerance。短 prompt 实测差 ~4e-6，来源不止 2-token tile 的 rounding——长 context
-下 plain decode（seq=1、total≥64）走 split-KV attention，而 2-token verify 不走，
-这是测试未覆盖的额外 divergence 来源。
+speculative 结束后的 logits 与 plain decode：CPU 逐 bit 相同；CUDA 的 parity
+contract 是 **greedy token 相等**，final logits 用 0.3/0.2 tolerance。Q4_0 activation
+量化把 2-token verify 与两次单 token decode 的 rounding 差异放大到实测 ~0.17：
+quantize 按 32-element block 独立，所以 linear 结果与 launch 形状无关，但周边
+attention/GDN state 的 f32 rounding 会让某些元素跨过 q8 block scale。长 context 下
+plain decode（seq=1、total≥64）走 split-KV attention 而 2-token verify 不走，是另一个
+divergence 来源。
 
 
 ### 5. 实测

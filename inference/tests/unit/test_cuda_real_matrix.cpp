@@ -78,7 +78,12 @@ void check_tensor(const instinct::loader::GgufModel& gguf,
                 tensor->name.c_str(), tensor->type, out_dim, in_dim,
                 static_cast<double>(view->bytes) / (1u << 20), cpu_seconds,
                 upload_seconds, gpu_seconds);
-    instinct::test::expect_close(actual, expected, "cuda real matrix", 1e-3, 1e-4);
+    // Q4_0 quantizes its activations before dp4a, so that type carries
+    // activation-quantization error (measured 0.0028 absolute here); the other
+    // layouts keep the tight comparison.
+    const bool quantized = device_weight.type() == instinct::kernel::kTypeQ4_0;
+    instinct::test::expect_close(actual, expected, "cuda real matrix",
+                                 quantized ? 0.02 : 1e-3, quantized ? 0.02 : 1e-4);
 }
 
 void check_embedding(const instinct::loader::GgufModel& gguf,

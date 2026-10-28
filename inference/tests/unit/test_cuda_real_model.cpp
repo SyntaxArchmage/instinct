@@ -86,8 +86,8 @@ void check_real_model() {
     const auto decode_diff = logits_diff(device_logits, cpu_logits);
     std::printf("real CUDA model decode: max_abs=%.6g max_rel=%.6g\n",
                 decode_diff.first, decode_diff.second);
-    // The decode step itself is exact f32, but its state was built by the dp4a
-    // prefill, so the difference carries over: measured max_abs ~0.05.
+    // The decode step now quantizes its Q4_0 activations too, and its state was
+    // built by the dp4a prefill; measured max_abs ~0.09.
     instinct::test::expect_close(device_logits, cpu_logits, "cuda real model decode",
                                  0.15, 0.1);
     CHECK(device_state.length == seq + 1);
@@ -171,11 +171,17 @@ void check_real_model() {
             accepted += hit;
         }
         CHECK(spec == plain);
-        // The 2-token verify tile rounds differently from two single-token
-        // launches (measured ~4e-6), so the final logits use a tight tolerance.
+        // Both paths quantize their activations now, but the 2-token verify and
+        // two single-token decodes still round the surrounding attention/GDN
+        // state differently; a hidden state that lands on the other side of a
+        // q8 block scale changes the logits by up to the quantization error
+        // (measured ~0.17 absolute). Greedy token equality above is the parity
+        // contract; the logits use the same tolerance as prefill.
         const auto spec_diff = logits_diff(spec_logits, plain_logits);
-        std::printf("spec vs plain final logits max_abs=%.9g\n", spec_diff.first);
-        CHECK(spec_diff.first < 1e-4);
+        std::printf("spec vs plain final logits max_abs=%.9g max_rel=%.9g\n",
+                    spec_diff.first, spec_diff.second);
+        instinct::test::expect_close(spec_logits, plain_logits,
+                                     "cuda speculative vs plain logits", 0.3, 0.2);
         std::printf("real CUDA speculative step: accepted %d/%d drafts\n", accepted,
                     kTokens / 2);
         CHECK(accepted > 0);
