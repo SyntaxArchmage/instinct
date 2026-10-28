@@ -260,4 +260,37 @@ std::optional<GenerateResult> generate(const ModelT& model, const GenerateReques
     return generate_stream(
         model, request, [](const StepResult&) { return true; }, error);
 }
+
+// Runs `samples` independent generations of the same request (best-of-n /
+// group sampling). Sample i uses seed + i, so a fixed seed reproduces the whole
+// group. Temperature 0 is rejected: it would repeat one deterministic output.
+// Samples run sequentially and each re-prefills the prompt because a Session
+// owns its KV/GDN state; shared prefilling is an OPEN in the batching topic.
+// Cancellation is checked per chunk/step as in generate(); a cancelled sample
+// ends that sample, and later samples still run (they observe the same
+// predicate).
+template <typename ModelT>
+std::optional<std::vector<GenerateResult>> generate_samples(
+    const ModelT& model, const GenerateRequest& request, int samples,
+    std::string* error = nullptr) {
+    if (samples <= 0) {
+        if (error != nullptr) *error = "samples must be positive";
+        return std::nullopt;
+    }
+    if (samples > 1 && !supports_group_sampling(request.sampling)) {
+        if (error != nullptr) *error = "samples > 1 requires temperature > 0";
+        return std::nullopt;
+    }
+    std::vector<GenerateResult> results;
+    results.reserve(static_cast<std::size_t>(samples));
+    GenerateRequest sample = request;
+    for (int i = 0; i < samples; ++i) {
+        sample.sampling.seed =
+            request.sampling.seed + static_cast<std::uint64_t>(i);
+        auto result = generate(model, sample, error);
+        if (!result) return std::nullopt;
+        results.push_back(std::move(*result));
+    }
+    return results;
+}
 }  // namespace instinct::frontend

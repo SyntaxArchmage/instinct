@@ -28,6 +28,7 @@
 namespace {
 struct RunOptions {
     long max_new_tokens = 1;
+    long samples = 1;
     double temperature = 0.0;
     long top_k = 0;
     double top_p = 1.0;
@@ -64,6 +65,7 @@ void usage() {
         "usage: instinct-cli --model <gguf> --tokens <id,id,...> [options]\n"
         "  --backend cpu|cuda   default cpu\n"
         "  --max-new-tokens N   default 1\n"
+        "  --samples N          independent samples (default 1)\n"
         "  --temperature T      default 0 (greedy)\n"
         "  --top-k K            default 0 (disabled)\n"
         "  --top-p P            default 1 (disabled)\n"
@@ -257,6 +259,30 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         static_cast<std::int32_t>(options.eos_token), sampling,
         static_cast<int>(options.prefill_chunk)};
     request.stop_tokens = options.stop_ids;
+    const auto print_result = [](const instinct::frontend::GenerateResult& result) {
+        std::printf("tokens:");
+        for (const std::int32_t token : result.tokens) std::printf(" %d", token);
+        std::printf("\nlogprobs:");
+        for (const float logprob : result.logprobs) std::printf(" %.6f", logprob);
+        std::printf("\nfinish: %s\n",
+                    instinct::frontend::finish_reason_name(result.finish_reason));
+    };
+    if (options.samples > 1) {
+        const auto results = instinct::frontend::generate_samples(
+            model, request, static_cast<int>(options.samples), &error);
+        if (!results) {
+            std::fprintf(stderr, "generate: %s\n", error.c_str());
+            return 1;
+        }
+        std::printf("prompt:");
+        for (const std::int32_t token : tokens) std::printf(" %d", token);
+        std::printf("\n");
+        for (std::size_t i = 0; i < results->size(); ++i) {
+            std::printf("sample %zu:\n", i);
+            print_result((*results)[i]);
+        }
+        return 0;
+    }
     const auto print_step = [](const instinct::frontend::StepResult& step) {
         std::printf("stream: %d %.6f%s\n", step.token, step.logprob,
                     step.done ? " done" : "");
@@ -334,6 +360,11 @@ int main(int argc, char** argv) {
             if (!parse_logit_bias(value(), &options.logit_bias)) return invalid();
         } else if (std::strcmp(option, "--max-new-tokens") == 0) {
             if (!parse_long(value(), 1, 1 << 20, &options.max_new_tokens)) {
+                return invalid();
+            }
+        } else if (std::strcmp(option, "--samples") == 0) {
+            if (!parse_long(value(), 1, instinct::frontend::kMaxGenerateSamples,
+                            &options.samples)) {
                 return invalid();
             }
         } else if (std::strcmp(option, "--temperature") == 0) {
@@ -426,6 +457,20 @@ int main(int argc, char** argv) {
     }
     if (options.logits_out != nullptr && options.tokens_out != nullptr) {
         std::fprintf(stderr, "error: --logits-out and --tokens-out are exclusive\n");
+        return 2;
+    }
+    if (options.samples > 1 &&
+        (options.stream || options.tokens_out != nullptr ||
+         options.logits_out != nullptr || options.benchmark_steps > 0 ||
+         options.speculative)) {
+        std::fprintf(stderr,
+                     "error: --samples > 1 is exclusive with "
+                     "--stream/--tokens-out/--logits-out/--benchmark/--speculative\n");
+        return 2;
+    }
+    if (options.samples > 1 &&
+        !instinct::frontend::supports_group_sampling(sampling_params(options))) {
+        std::fprintf(stderr, "error: --samples > 1 requires --temperature > 0\n");
         return 2;
     }
     // --tokens-out pins temperature to 0 (greedy) for the parity dump, so the

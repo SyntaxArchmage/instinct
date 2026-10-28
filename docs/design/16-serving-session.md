@@ -92,7 +92,7 @@ GET  /stats
 GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
                   [&top_p=1][&min_p=0][&logit_bias=T:V,T:V][&seed=0]
                   [&penalty_last_n=0][&penalty_repeat=1][&penalty_freq=0]
-                  [&penalty_present=0]
+                  [&penalty_present=0][&n=1]
                   [&eos=<GGUF EOS>][&stop=id,id][&stream=0]
 ```
 
@@ -109,7 +109,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `generations`（executor 开始执行的数，含尚未结束的）、`completed` / `cancelled` /
   `failed`（按 finish reason 或内部错误分类，单位是 generation 而非 response 交付
   成功）、`prompt_tokens`（请求的 prompt token，prefill 取消时仍计全量）、
-  `generated_tokens`（实际采样出的 token）、`generation_ns`（executor-side 累计：
+  `generated_tokens`（实际采样出的 token；`n>1` 时是各 sample 之和）、`generation_ns`（executor-side 累计：
   prefill + decode + 序列化，不含 queue wait 与 writer drain；不能当作单次延迟或
   TTFT）。gauge：`queue_depth`（FIFO 中尚未 pop 的任务）、`active`（executor 正在
   `run_generation` 的数量）。对账等式 `requests = queue_rejected + queue_abandoned +
@@ -120,6 +120,13 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   （采样到 `stop` 列表中的 token 时停止并把它计入结果；同一 token 也是 EOS 时按
   `eos`）：
   `{"tokens":[...],"logprobs":[...],"finish_reason":"..."}`。
+- `n=1..16` 是 group sampling（best-of-n / GRPO rollout）：server 调用
+  `generate_samples()` 串行跑 n 个独立 generation，sample i 使用 `seed + i`，因此固定
+  seed 可复现整组。`n>1` 要求 temperature > 0（temperature 0 会重复同一 argmax，
+  返回 400）且必须非 stream（SSE 只表达单序列，`stream=1&n>1` 返回 400）。`n>1`
+  返回 `{"results":[<result>,...]}`，`n=1` 保持单对象 schema（不改既有客户端）。
+  每个 sample 各自 prefill（Session 拥有自己的 KV/GDN state），shared-prefix 复用见
+  [11](11-prefill-forward.md) OPEN。
 - `stream=1` 返回 `text/event-stream`；每个 token 一个
   `data: {"token":...,"logprob":...,"done":...}`，最后
   `data: {"finish_reason":"eos|stop|max_tokens|cancelled"}`。写客户端失败时 callback 返回
@@ -231,4 +238,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   model 执行（batching/scheduler）与 backpressure。连接线程（含空闲 keep-alive 连接）
   仍不设上限；Batching 归 [11](11-prefill-forward.md)/M4。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
+- group sampling（`n>1`）当前整体占 1 个 FIFO slot、由 executor 串行跑完；admission
+  按 request 而非 sample 计，最坏会造成 n 倍的 head-of-line blocking。按 sample 准入 /
+  调度归 M4 scheduler。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。

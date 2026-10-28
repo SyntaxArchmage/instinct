@@ -51,7 +51,14 @@ void check_valid_query() {
     CHECK(repeated->sampling.logit_bias.size() == 2);
     CHECK(query->sampling.seed == 42);
     CHECK(query->eos_token == 7);
+    CHECK(query->samples == 1);
     CHECK(query->stream);
+
+    // Group sampling is JSON-only; n > 1 with stream is rejected below.
+    const auto multi = parse_generate_query("tokens=5&n=3&temperature=1", 11, &error);
+    CHECK(multi.has_value());
+    CHECK(multi->samples == 3);
+    CHECK(!multi->stream);
 
     const auto with_stop = parse_generate_query("tokens=5&stop=7,9", 11, &error);
     CHECK(with_stop.has_value());
@@ -67,6 +74,7 @@ void check_valid_query() {
     CHECK(defaults->sampling.top_p == 1.0f);
     CHECK(defaults->sampling.min_p == 0.0f);
     CHECK(defaults->sampling.logit_bias.empty());
+    CHECK(defaults->samples == 1);
     CHECK(defaults->sampling.seed == 0);
     CHECK(!defaults->stream);
 }
@@ -269,6 +277,11 @@ void check_invalid_queries() {
         "tokens=1&logit_bias=-1:0.5",
         "tokens=1&logit_bias=1:0.5,",
         "tokens=1&logit_bias=1:0.5&logit_bias=2:0.5",
+        "tokens=1&n=0",
+        "tokens=1&n=65",
+        "tokens=1&n=2&n=3",
+        "tokens=1&n=2&stream=1",
+        "tokens=1&n=2",
         "tokens=1&seed=-1",
         "tokens=1&eos=-2",
         "tokens=1&stream=2",
@@ -299,6 +312,16 @@ void check_output_format() {
     result.finish_reason = FinishReason::Cancelled;
     CHECK(json_generate_result(result).find("\"finish_reason\":\"cancelled\"") !=
           std::string::npos);
+
+    result.finish_reason = FinishReason::MaxTokens;
+    GenerateResult second;
+    second.tokens = {2, 3};
+    second.logprobs = {-1.5f, -2.0f};
+    second.finish_reason = FinishReason::Eos;
+    CHECK(instinct::frontend::json_generate_results({result, second}) ==
+          "{\"results\":[{\"tokens\":[1,2],\"logprobs\":[0,-1.5],"
+          "\"finish_reason\":\"max_tokens\"},{\"tokens\":[2,3],"
+          "\"logprobs\":[-1.5,-2],\"finish_reason\":\"eos\"}]}");
 
     StepResult step;
     step.token = 5;

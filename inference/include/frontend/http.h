@@ -305,6 +305,7 @@ struct GenerateQuery {
     int max_new_tokens = 1;
     std::int32_t eos_token = -1;
     SamplingParams sampling;
+    int samples = 1;
     bool stream = false;
     std::vector<std::int32_t> stop_tokens;
 };
@@ -328,6 +329,7 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
     bool penalty_freq_seen = false;
     bool penalty_present_seen = false;
     bool logit_bias_seen = false;
+    bool samples_seen = false;
     bool stream_seen = false;
     bool stop_seen = false;
 
@@ -445,6 +447,14 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
             if (stop_seen) return fail("duplicate stop");
             stop_seen = true;
             if (!parse_tokens(value, &result.stop_tokens)) return fail("invalid stop");
+        } else if (key == "n") {
+            if (samples_seen) return fail("duplicate n");
+            samples_seen = true;
+            long parsed = 0;
+            if (!parse_integer(value, 1, kMaxGenerateSamples, &parsed)) {
+                return fail("invalid n");
+            }
+            result.samples = static_cast<int>(parsed);
         } else if (key == "stream") {
             if (stream_seen) return fail("duplicate stream");
             stream_seen = true;
@@ -460,6 +470,12 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
         if (begin == query.size()) return fail("empty query entry");
     }
     if (!tokens_seen) return fail("missing tokens");
+    if (result.stream && result.samples > 1) {
+        return fail("stream does not support n > 1");
+    }
+    if (result.samples > 1 && !supports_group_sampling(result.sampling)) {
+        return fail("n > 1 requires temperature > 0");
+    }
     return result;
 }
 
@@ -470,9 +486,8 @@ inline void append_float(std::string& out, float value) {
     if (length > 0) out.append(buffer, static_cast<std::size_t>(length));
 }
 
-inline std::string json_generate_result(const GenerateResult& result) {
-    std::string out;
-    out.reserve(result.tokens.size() * 12 + result.logprobs.size() * 16 + 64);
+inline void append_json_generate_result(std::string& out,
+                                        const GenerateResult& result) {
     out += "{\"tokens\":[";
     for (std::size_t i = 0; i < result.tokens.size(); ++i) {
         if (i != 0) out += ',';
@@ -486,6 +501,28 @@ inline std::string json_generate_result(const GenerateResult& result) {
     out += "],\"finish_reason\":\"";
     out += finish_reason_name(result.finish_reason);
     out += "\"}";
+}
+
+inline std::string json_generate_result(const GenerateResult& result) {
+    std::string out;
+    out.reserve(result.tokens.size() * 12 + result.logprobs.size() * 16 + 64);
+    append_json_generate_result(out, result);
+    return out;
+}
+
+inline std::string json_generate_results(
+    const std::vector<GenerateResult>& results) {
+    std::size_t size = 0;
+    for (const auto& result : results) {
+        size += result.tokens.size() * 12 + result.logprobs.size() * 16 + 64;
+    }
+    std::string out = "{\"results\":[";
+    out.reserve(size + 16);
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (i != 0) out += ',';
+        append_json_generate_result(out, results[i]);
+    }
+    out += "]}";
     return out;
 }
 

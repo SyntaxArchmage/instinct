@@ -19,6 +19,7 @@
 using instinct::frontend::FinishReason;
 using instinct::frontend::GenerateRequest;
 using instinct::frontend::generate;
+using instinct::frontend::generate_samples;
 using instinct::frontend::generate_stream;
 using instinct::frontend::SamplingParams;
 using instinct::frontend::Session;
@@ -238,6 +239,53 @@ void check_session(const Model& model) {
     SamplingParams bad_min_p = sampling;
     bad_min_p.min_p = 1.5f;
     CHECK(throws_on(4, bad_min_p));
+}
+
+void check_samples(const Model& model) {
+    const std::int32_t prompt[2] = {1, 2};
+    std::string error;
+    const GenerateRequest greedy{prompt, 2, 3, -1,
+                                 instinct::frontend::kGreedySampling};
+    // Temperature 0 would repeat one deterministic sample.
+    CHECK(!generate_samples(model, greedy, 3, &error));
+    CHECK(error.find("temperature") != std::string::npos);
+
+    // A fixed seed reproduces the whole group; each sample advances the seed.
+    instinct::frontend::SamplingParams sampling{1.0f, 0, 1.0f, 123};
+    const GenerateRequest varied{prompt, 2, 4, -1, sampling};
+    const auto first = generate_samples(model, varied, 3, &error);
+    const auto again = generate_samples(model, varied, 3, &error);
+    CHECK(first.has_value() && again.has_value());
+    CHECK(first->size() == 3 && again->size() == 3);
+    for (std::size_t i = 0; i < first->size(); ++i) {
+        CHECK((*first)[i].tokens == (*again)[i].tokens);
+        CHECK((*first)[i].logprobs == (*again)[i].logprobs);
+    }
+
+    // EOS applies per sample; top_k=1 with temperature > 0 stays deterministic.
+    const instinct::frontend::SamplingParams argmax{1.0f, 1, 1.0f, 5};
+    const auto single = generate(model, GenerateRequest{prompt, 2, 1, -1, argmax},
+                                 &error);
+    CHECK(single.has_value());
+    const GenerateRequest eos_request{prompt, 2, 5, single->tokens[0], argmax};
+    const auto eos_group = generate_samples(model, eos_request, 2, &error);
+    CHECK(eos_group.has_value());
+    for (const auto& result : *eos_group) {
+        CHECK(result.tokens.size() == 1);
+        CHECK(result.finish_reason == FinishReason::Eos);
+    }
+
+    // The cancel predicate reaches every sample.
+    GenerateRequest cancelled = varied;
+    cancelled.cancel = [] { return true; };
+    const auto cancelled_group = generate_samples(model, cancelled, 2, &error);
+    CHECK(cancelled_group.has_value());
+    for (const auto& result : *cancelled_group) {
+        CHECK(result.finish_reason == FinishReason::Cancelled);
+    }
+
+    CHECK(!generate_samples(model, varied, 0, &error));
+    CHECK(error.find("samples") != std::string::npos);
 }
 
 void check_stream(const Model& model) {
@@ -510,6 +558,7 @@ int main() {
         check_chunked_prefill(*model, config);
         check_penalized_decode_oracle(*model, config);
         check_session(*model);
+        check_samples(*model);
         check_stream(*model);
         check_cancel(*model);
         check_stop_tokens(*model);

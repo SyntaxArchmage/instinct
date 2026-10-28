@@ -153,6 +153,8 @@ finite，所以不支持 `-inf` 封禁；
 - `std::mt19937_64` + `uniform_real_distribution` 在固定平台/标准库下可复现；跨标准库
   的 bitwise determinism 不承诺。
 - seed 在构造时消费，RNG state 属于 sequence；batching / preemption 时需要显式迁移。
+  group sampling 的第 i 个 sample 由 frontend 使用 `seed + i`，同一 seed 复现整组；
+  temperature 0 的 group 请求被拒绝（结果必然相同）。
 - Sampler 持有可变 scratch，`sample` 非 const，不能多线程共享。
 
 ## Rejected alternatives

@@ -6,6 +6,9 @@
 #include <vector>
 
 namespace instinct::frontend {
+// Upper bound on request-level samples; each one is a full generation.
+inline constexpr int kMaxGenerateSamples = 16;
+
 struct SamplingParams {
     float temperature = 1.0f;
     int top_k = 0;
@@ -42,6 +45,11 @@ inline bool has_logit_processors(const SamplingParams& params) {
 // True when the parameters select kGreedySampling's behavior (seed ignored).
 inline bool is_greedy(const SamplingParams& params) {
     return is_greedy_truncation(params) && !has_logit_processors(params);
+}
+
+// Group sampling needs a stochastic stream; temperature 0 repeats one argmax.
+inline bool supports_group_sampling(const SamplingParams& params) {
+    return params.temperature > 0.0f;
 }
 
 // True when `token` appears in a request's stop-token list.

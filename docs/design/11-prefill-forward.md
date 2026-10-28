@@ -296,7 +296,8 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   D2D copy（实测 0.57 ms vs 单次 159 MB copy 0.185 ms）；spec loop 落地前应把
   GDN window/recurrent 合并成 per-state arena 或改成 side-stream async copy。
 - paged KV / block manager、prefix cache、eviction。
-- batched decode 与 continuous batching。
+- batched decode 与 continuous batching；group sampling（`n>1`）当前逐 sample 重新
+  prefill，shared-prefix/state snapshot 复用随 batched decode 与 prefix cache 一起做。
 - binding/residency 策略是否从 `Model::forward` 上移到 runtime driver；CUDA device
   residency 机制见 [08](08-kernel-module.md) OPEN。
 - tied embedding 的支持方式。

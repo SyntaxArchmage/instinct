@@ -364,12 +364,23 @@ public:
         }
     }
 
-    // Records the result and returns whether the client cancelled it.
+    // Records one result and returns whether it was cancelled. Generated
+    // tokens accumulate across group samples; a cancelled sample is sticky.
     bool finish(const instinct::frontend::GenerateResult& result) {
-        generated_ = result.tokens.size();
+        generated_ += result.tokens.size();
         const bool cancelled =
             result.finish_reason == instinct::frontend::FinishReason::Cancelled;
-        outcome_ = cancelled ? Outcome::Cancelled : Outcome::Completed;
+        if (cancelled) {
+            outcome_ = Outcome::Cancelled;
+        } else if (outcome_ != Outcome::Cancelled) {
+            outcome_ = Outcome::Completed;
+        }
+        return cancelled;
+    }
+
+    bool finish_samples(const std::vector<instinct::frontend::GenerateResult>& results) {
+        bool cancelled = false;
+        for (const auto& result : results) cancelled = finish(result) || cancelled;
         return cancelled;
     }
 
@@ -403,16 +414,21 @@ void run_generation(const ModelT& model, const GenerationTask& task,
     bool stream_started = false;
     try {
         if (!task.query.stream) {
-            const auto result = instinct::frontend::generate(model, request, &error);
-            if (!result) {
+            // n == 1 is a one-element group, so both paths share generation,
+            // stats and error handling; only the response envelope differs.
+            const auto results = instinct::frontend::generate_samples(
+                model, request, task.query.samples, &error);
+            if (!results) {
                 (void)writer->send(make_error(500, error, task.keep_alive));
                 return;
             }
-            if (counters.finish(*result)) return;
-            (void)writer->send(make_response(
-                200, "application/json",
-                instinct::frontend::json_generate_result(*result),
-                task.keep_alive));
+            if (counters.finish_samples(*results)) return;
+            const std::string body =
+                results->size() > 1
+                    ? instinct::frontend::json_generate_results(*results)
+                    : instinct::frontend::json_generate_result(results->front());
+            (void)writer->send(make_response(200, "application/json", body,
+                                             task.keep_alive));
             return;
         }
 
