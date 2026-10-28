@@ -1,6 +1,7 @@
 #include "qwen3.8-27b/cuda/model.h"
 
 #include "cuda_fixture.h"
+#include "gguf_fixture.h"
 #include "frontend/generate.h"
 #include "qwen3.8-27b/model.h"
 #include "loader/file.h"
@@ -73,8 +74,7 @@ void check_real_model() {
     // bitwise: measured max_abs 0.084 and max_rel 0.073 at nine tokens.
     instinct::test::expect_close(device_logits, cpu_logits, "cuda real model prefill",
                                  0.3, 0.2);
-    const std::int32_t expected_token = static_cast<std::int32_t>(
-        std::max_element(cpu_logits.begin(), cpu_logits.end()) - cpu_logits.begin());
+    const std::int32_t expected_token = instinct::test::argmax(cpu_logits);
 
     const std::int32_t next = 1004;
     if (!cpu_model->decode(next, &cpu_state, cpu_logits.data(), &error)) {
@@ -92,6 +92,23 @@ void check_real_model() {
                                  0.15, 0.1);
     CHECK(device_state.length == seq + 1);
     CHECK(cpu_state.length == seq + 1);
+
+    // MTP draft parity: both backends draft from the same h_nextn and token.
+    const std::int32_t draft_input = instinct::test::argmax(cpu_logits);
+    std::vector<float> cpu_mtp(vocab);
+    std::vector<float> device_mtp(vocab);
+    if (!cpu_model->mtp_decode(draft_input, &cpu_state, cpu_mtp.data(), &error)) {
+        throw std::runtime_error("CPU mtp_decode: " + error);
+    }
+    if (!device_model->mtp_decode(draft_input, &device_state, device_mtp.data(),
+                                  &error)) {
+        throw std::runtime_error("device mtp_decode: " + error);
+    }
+    const auto mtp_diff = logits_diff(device_mtp, cpu_mtp);
+    std::printf("real CUDA model MTP: max_abs=%.6g max_rel=%.6g\n", mtp_diff.first,
+                mtp_diff.second);
+    instinct::test::expect_close(device_mtp, cpu_mtp, "cuda real model MTP", 0.15, 0.1);
+    CHECK(device_state.mtp_length == 1 && cpu_state.mtp_length == 1);
 
     // Session<DeviceModel> integration: greedy sampling must match the CPU argmax.
     const instinct::frontend::GenerateRequest request{

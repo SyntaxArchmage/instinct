@@ -51,17 +51,18 @@ void check_attention_block() {
                               sizeof(float)));
 
     auto run = [&](int seq, int past, const std::vector<float>& x,
-                   const char* name, bool alias) {
+                   const char* name, bool alias, int position = -1) {
         std::vector<float> expected(x.size());
         instinct::models::qwen38::full_attention_block(config, host, x.data(), seq, past,
-                                                       host_state, expected.data());
+                                                       host_state, expected.data(),
+                                                       position);
         const std::size_t bytes = x.size() * sizeof(float);
         CHECK(device_x.upload(x.data(), bytes));
         float* out = alias ? static_cast<float*>(device_x.data())
                            : static_cast<float*>(device_out.data());
         CHECK(instinct::models::qwen38::cuda::full_attention_block(
                   config, *weights, static_cast<const float*>(device_x.data()), seq,
-                  past, &state, &workspace, out) ==
+                  past, &state, &workspace, out, position) ==
               instinct::kernel::cuda::Status::Ok);
         std::vector<float> actual(x.size());
         if (alias) {
@@ -89,6 +90,15 @@ void check_attention_block() {
     const std::vector<float> decode =
         instinct::test::pattern(static_cast<std::size_t>(1) * hidden, 3, 8, 5);
     run(1, 63, decode, "cuda attention block split decode alias", true);
+
+    // MTP-style draft: the KV slot (past) and the RoPE position diverge, and
+    // two draft steps advance both.
+    const std::vector<float> draft1 =
+        instinct::test::pattern(static_cast<std::size_t>(1) * hidden, 2, 5, 23);
+    run(1, 64, draft1, "cuda attention block explicit position", false, 100);
+    const std::vector<float> draft2 =
+        instinct::test::pattern(static_cast<std::size_t>(1) * hidden, 4, 3, 29);
+    run(1, 65, draft2, "cuda attention block explicit position second", false, 101);
 
     auto unsupported = host;
     unsupported.wq.type = 1;

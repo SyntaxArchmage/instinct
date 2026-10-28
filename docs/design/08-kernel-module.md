@@ -340,9 +340,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   持有 dense `[capacity, kv_dim]` K/V cache，扩容时用 D2D copy 保留 `past` 行；
   `DeviceAttentionWorkspace` 预留 normed/qg/q/attn、cos/sin buffers 与
   decode split-KV 的 partials；
-  cos/sin tables 以 `(past, seq, rot, freq_base)` 为 key 缓存在 workspace，16 个
+  cos/sin tables 以 `(position, seq, rot, freq_base)` 为 key 缓存在 workspace，16 个
   full-attention layer 共享，每个 chunk 只生成/upload 一次（跨 forward 的预生成仍
-  OPEN）。
+  OPEN）。`position` 是 RoPE 起点，默认等于 `past`；MTP draft 传主序列位置而 KV
+  cursor 用自己的 `mtp_length`。
   组合 rms_norm → Q|gate projection → K/V 写入 cache → Q strided norm / K contiguous
   norm → RoPE → causal GQA → sigmoid gate → wo `linear_residual`。decode（`seq==1` 且
   `total>=64`）走 4-way split-KV，partials 在 workspace；prefill 仍用 warp-per-
@@ -361,11 +362,15 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   synthetic prefill/append/decode（out alias x）与真实 27B GDN layer 0（seq=2 + append）
   parity 均为 atol/rtol 1e-4；真实 test 是 manual/local（skip 77）。
 - `models/qwen3.8-27b/cuda/model`：full device model assembly。`DeviceModel::load` 把
-  embedding、64 个主层的 block 权重、output norm 与 lm_head 全部常驻 device（Q4_0
-  27B 约 15 GB）；`DeviceModelState` 每层持有 attention/GDN state，并持有 per-session
-  的 MLP/attention/GDN workspace、hidden/token/logits staging（`forward` 为 const，
-  无 mutable scratch）。block 写 hidden_b，MLP 写 hidden_a。`forward` 接收 host
-  tokens/logits，内部 H2D/D2H staging，host 侧校验 token range；失败后 state 标记
+  embedding、64 个主层的 block 权重、output norm、lm_head 与 MTP block/`eh_proj`/
+  norms 全部常驻 device（Q4_0 27B 约 15 GB）；`DeviceModelState` 每层持有
+  attention/GDN state，并持有 per-session 的 MLP/attention/GDN workspace、
+  hidden/token/logits staging（`forward` 为 const，无 mutable scratch）。block 写
+  hidden_b，MLP 写 hidden_a。`forward` 接收 host tokens/logits，内部 H2D/D2H
+  staging，host 侧校验 token range；logits 路径把 output norm 后的 h_nextn 留在
+  hidden_b 并记录 position stamp，`mtp_decode` 用它做一步 draft（自己的 attention
+  state 与 draft KV cache），失败时不推进 `mtp_length`、不标记主 state 失效。失败后
+  state 标记
   invalid，必须新建 state。支持 chunked prefill 与 decode，`state->length` 是 position
   cursor。真实 27B prefill seq=4 + decode 1 token 与 CPU `Model` 对比，max_abs ≈2e-5
   （测试 tolerance 1e-3）；manual/local（skip 77）。DeviceModel 满足 frontend
@@ -415,9 +420,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    token 重读权重，列为 OPEN。
    attention decode/GDN prefill 形状另见 OPEN。smoke baseline 见 benchmark README。
 3. Q8_0 的 CUDA `linear` 已支持（lane-per-element），synthetic parity 通过；MTP
-   binding 已落地（见 [10](10-weight-binding.md) §3），真实权重只有 MTP 的
-   `nextn.eh_proj` 一个 tensor，real-matrix 覆盖等 MTP device 路径一起补。主层
-   `linear` 类型覆盖完整。
+   binding 与 device draft 已落地（见 [10](10-weight-binding.md) §3、
+   [11](11-prefill-forward.md) §4），真实 `nextn.eh_proj` 由 `test_cuda_real_model`
+   的 MTP parity 覆盖（CPU↔CUDA max_abs 0.054）。主层 `linear` 类型覆盖完整。
 4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。
 
 ## 明确不做（结构简化）

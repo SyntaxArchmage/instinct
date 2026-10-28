@@ -19,6 +19,77 @@ namespace kc = instinct::kernel::cuda;
 using detail::fail;
 using detail::reject;
 
+namespace {
+std::optional<DeviceLayerWeights> upload_layer_weights(const Config& config,
+                                                       const BlockWeights& block,
+                                                       std::string* error) {
+    DeviceLayerWeights device_layer;
+    auto mlp = upload_mlp_weights(config, block.mlp_view(), error);
+    if (!mlp) return std::nullopt;
+    device_layer.mlp = std::move(*mlp);
+    if (block.full_attention) {
+        auto attention =
+            upload_attention_weights(config, block.attention_view(), error);
+        if (!attention) return std::nullopt;
+        device_layer.attention = std::move(*attention);
+    } else {
+        auto gdn = upload_gdn_weights(config, block.gdn_view(), error);
+        if (!gdn) return std::nullopt;
+        device_layer.gdn = std::move(*gdn);
+    }
+    return device_layer;
+}
+
+// Attention/GDN block plus the SwiGLU MLP; `position` separates the RoPE
+// position from the KV cursor (see the host run_layer).
+kc::Status run_device_layer(const Config& config, const DeviceLayerWeights& weights,
+                            const float* x, int seq, int past, DeviceLayerState* state,
+                            DeviceAttentionWorkspace* attention_workspace,
+                            DeviceGdnWorkspace* gdn_workspace,
+                            DeviceMlpWorkspace* mlp_workspace, float* scratch,
+                            float* out, int position = -1) {
+    kc::Status status =
+        weights.attention.has_value()
+            ? full_attention_block(config, *weights.attention, x, seq, past,
+                                   &state->attention, attention_workspace, scratch,
+                                   position)
+            : gdn_block(config, *weights.gdn, x, seq, past, &state->gdn, gdn_workspace,
+                        scratch);
+    if (status != kc::Status::Ok) return status;
+    return swiglu_mlp_block(config, weights.mlp, scratch, seq, mlp_workspace, out);
+}
+std::optional<DeviceMtpWeights> upload_mtp_weights(const Config& config,
+                                                   const MtpWeights& weights,
+                                                   std::string* error) {
+    const int hidden = static_cast<int>(config.embedding_length);
+    if (hidden <= 0) return reject(error, "invalid hidden size");
+    auto block = upload_layer_weights(config, weights.block, error);
+    if (!block) return std::nullopt;
+    DeviceMtpWeights result;
+    result.block = std::move(*block);
+    if (!result.eh_proj.upload(weights.eh_proj.data, weights.eh_proj.type, hidden,
+                               2 * hidden)) {
+        return reject(error, "cannot upload MTP eh_proj");
+    }
+    const std::size_t norm_bytes = static_cast<std::size_t>(hidden) * sizeof(float);
+    auto upload_norm = [&](const std::vector<float>& values,
+                           runtime::cuda::DeviceBuffer* buffer) {
+        return buffer->allocate(norm_bytes) &&
+               buffer->upload(values.data(), norm_bytes);
+    };
+    if (!upload_norm(weights.enorm, &result.enorm)) {
+        return reject(error, "cannot upload MTP enorm");
+    }
+    if (!upload_norm(weights.hnorm, &result.hnorm)) {
+        return reject(error, "cannot upload MTP hnorm");
+    }
+    if (!upload_norm(weights.shared_head_norm, &result.shared_head_norm)) {
+        return reject(error, "cannot upload MTP shared_head_norm");
+    }
+    return result;
+}
+}  // namespace
+
 std::optional<DeviceModel> DeviceModel::load(const loader::GgufModel& model,
                                              const loader::MappedFile& file,
                                              std::string* error) {
@@ -57,25 +128,20 @@ std::optional<DeviceModel> DeviceModel::load(const loader::GgufModel& model,
         return reject(error, "cannot upload output norm");
     }
 
+    if (result.config_.nextn_predict_layers > 0) {
+        const auto host_mtp = bind_mtp(model, file, result.config_, error);
+        if (!host_mtp) return std::nullopt;
+        result.mtp_ = upload_mtp_weights(result.config_, *host_mtp, error);
+        if (!result.mtp_) return std::nullopt;
+    }
+
     result.layers_.reserve(main_layers);
     for (std::uint32_t layer = 0; layer < main_layers; ++layer) {
         const auto block = bind_block(model, file, result.config_, layer, error);
         if (!block) return std::nullopt;
-        DeviceLayerWeights device_layer;
-        auto mlp = upload_mlp_weights(result.config_, block->mlp_view(), error);
-        if (!mlp) return std::nullopt;
-        device_layer.mlp = std::move(*mlp);
-        if (block->full_attention) {
-            auto attention =
-                upload_attention_weights(result.config_, block->attention_view(), error);
-            if (!attention) return std::nullopt;
-            device_layer.attention = std::move(*attention);
-        } else {
-            auto gdn = upload_gdn_weights(result.config_, block->gdn_view(), error);
-            if (!gdn) return std::nullopt;
-            device_layer.gdn = std::move(*gdn);
-        }
-        result.layers_.push_back(std::move(device_layer));
+        auto device_layer = upload_layer_weights(result.config_, *block, error);
+        if (!device_layer) return std::nullopt;
+        result.layers_.push_back(std::move(*device_layer));
     }
     return result;
 }
@@ -135,22 +201,12 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
     if (status != kc::Status::Ok) return fail_forward("embedding lookup failed");
 
     for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
-        const DeviceLayerWeights& weights = layers_[layer];
-        DeviceLayerState& layer_state = state->layers[layer];
-        status = weights.attention.has_value()
-                     ? full_attention_block(config_, *weights.attention, current, seq,
-                                            state->length, &layer_state.attention,
-                                            &state->attention_workspace, temporary)
-                     : gdn_block(config_, *weights.gdn, current, seq, state->length,
-                                 &layer_state.gdn, &state->gdn_workspace, temporary);
+        status = run_device_layer(
+            config_, layers_[layer], current, seq, state->length, &state->layers[layer],
+            &state->attention_workspace, &state->gdn_workspace,
+            &state->mlp_workspace, temporary, current);
         if (status != kc::Status::Ok) {
-            return fail_forward("layer " + std::to_string(layer) +
-                                " block failed");
-        }
-        status = swiglu_mlp_block(config_, weights.mlp, temporary, seq,
-                                  &state->mlp_workspace, current);
-        if (status != kc::Status::Ok) {
-            return fail_forward("layer " + std::to_string(layer) + " MLP failed");
+            return fail_forward("layer " + std::to_string(layer) + " failed");
         }
     }
 
@@ -160,9 +216,9 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
         status = kc::rms_norm(last, static_cast<const float*>(output_norm_.data()), 1,
                               hidden, config_.rms_epsilon, temporary);
         if (status != kc::Status::Ok) return fail_forward("output norm failed");
-        status = kc::linear(output_.data(), output_.type(), temporary, 1, vocab,
-                            hidden, static_cast<float*>(state->logits.data()));
+        status = lm_head(temporary, static_cast<float*>(state->logits.data()));
         if (status != kc::Status::Ok) return fail_forward("lm_head failed");
+        state->last_hidden_position = state->length + seq - 1;
     }
     status = defer.finish(status);
     if (status != kc::Status::Ok) {
@@ -179,8 +235,90 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
     return true;
 }
 
+instinct::kernel::cuda::Status DeviceModel::lm_head(const float* normed,
+                                                    float* logits) const {
+    return kc::linear(output_.data(), output_.type(), normed, 1,
+                      static_cast<int>(config_.vocab_size),
+                      static_cast<int>(config_.embedding_length), logits);
+}
+
 bool DeviceModel::decode(std::int32_t token, DeviceModelState* state, float* logits,
                          std::string* error) const {
     return forward(&token, 1, state, logits, error);
+}
+
+bool DeviceModel::mtp_decode(std::int32_t token, DeviceModelState* state, float* logits,
+                             std::string* error) const {
+    if (!mtp_) return fail(error, "MTP weights are not loaded");
+    if (state == nullptr || logits == nullptr) {
+        return fail(error, "invalid state or logits");
+    }
+    if (state->failed) return fail(error, "state is invalid after a failed forward");
+    const int hidden = static_cast<int>(config_.embedding_length);
+    const int vocab = static_cast<int>(config_.vocab_size);
+    const int context = static_cast<int>(config_.context_length);
+    if (token < 0 || token >= vocab) {
+        return fail(error, "token out of range: " + std::to_string(token));
+    }
+    const std::size_t hidden_bytes =
+        static_cast<std::size_t>(hidden) * sizeof(float);
+    if (state->last_hidden_position != state->length - 1 ||
+        state->hidden_b.size() < hidden_bytes) {
+        return fail(error, "MTP needs the hidden state of the last token");
+    }
+    if (state->length >= context) {
+        return fail(error, "sequence exceeds context_length");
+    }
+    if (state->mtp_length >= context) return fail(error, "MTP cache is full");
+    if (!state->mtp_embedding.reserve(hidden_bytes) ||
+        !state->mtp_concat.reserve(2 * hidden_bytes)) {
+        return fail(error, "cannot reserve MTP buffers");
+    }
+    if (!state->tokens.upload(&token, sizeof(token))) {
+        return fail(error, "cannot upload MTP token");
+    }
+
+    kc::DeferSync defer;
+    // A failed draft keeps the main state valid: mtp_length is not advanced, so
+    // the next attempt overwrites the same draft KV row.
+    const auto failed_mtp = [&](const char* message) {
+        (void)defer.finish(kc::Status::Error);
+        return fail(error, message);
+    };
+    float* embedding = static_cast<float*>(state->mtp_embedding.data());
+    float* concat = static_cast<float*>(state->mtp_concat.data());
+    const float* last_hidden = static_cast<const float*>(state->hidden_b.data());
+    kc::Status status = kc::embedding_lookup(
+        embedding_.data(), embedding_.type(),
+        static_cast<const std::int32_t*>(state->tokens.data()), 1, hidden, embedding);
+    if (status != kc::Status::Ok) return failed_mtp("MTP embedding failed");
+    status = kc::rms_norm(embedding, static_cast<const float*>(mtp_->enorm.data()), 1,
+                          hidden, config_.rms_epsilon, concat);
+    if (status != kc::Status::Ok) return failed_mtp("MTP enorm failed");
+    status = kc::rms_norm(last_hidden, static_cast<const float*>(mtp_->hnorm.data()), 1,
+                          hidden, config_.rms_epsilon, concat + hidden);
+    if (status != kc::Status::Ok) return failed_mtp("MTP hnorm failed");
+    status = kc::linear(mtp_->eh_proj.data(), mtp_->eh_proj.type(), concat, 1, hidden,
+                        2 * hidden, embedding);
+    if (status != kc::Status::Ok) return failed_mtp("MTP eh_proj failed");
+    status = run_device_layer(config_, mtp_->block, embedding, 1, state->mtp_length,
+                              &state->mtp, &state->attention_workspace,
+                              &state->gdn_workspace, &state->mlp_workspace, embedding,
+                              embedding, state->length);
+    if (status != kc::Status::Ok) return failed_mtp("MTP block failed");
+    status = kc::rms_norm(embedding,
+                          static_cast<const float*>(mtp_->shared_head_norm.data()), 1,
+                          hidden, config_.rms_epsilon, concat);
+    if (status != kc::Status::Ok) return failed_mtp("MTP head norm failed");
+    status = lm_head(concat, static_cast<float*>(state->logits.data()));
+    if (status != kc::Status::Ok) return failed_mtp("MTP head failed");
+    status = defer.finish(status);
+    if (status != kc::Status::Ok) return fail(error, "CUDA MTP execution failed");
+    if (!state->logits.download(logits,
+                                static_cast<std::size_t>(vocab) * sizeof(float))) {
+        return fail(error, "cannot download MTP logits");
+    }
+    ++state->mtp_length;
+    return true;
 }
 }  // namespace instinct::models::qwen38::cuda

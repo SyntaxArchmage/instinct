@@ -166,7 +166,9 @@ RoPE 位置用 `state->length`（token 将要占据的主序列位置），KV sl
 `state->mtp_length`（draft-only cache）；两者通过 `run_layer` /
 `full_attention_block` 的 `position` 参数分开。draft 不改变主 state；accept/rollback
 由调用方负责。真实 27B 上单步 draft 的 8 步 greedy 命中为 5/8（prompt `0,1`，只作
-smoke 检查）。MTP cache 目前不回滚，见 OPEN。
+smoke 检查）。CUDA `DeviceModel::mtp_decode` 走同一条路径（device 权重、state 与
+draft KV cache）；真实 27B 上 CPU↔CUDA 的 MTP logits max_abs 0.054，与 decode 的
+state 继承误差同量级。MTP cache 目前不回滚，见 OPEN。
 
 ### 5. 实测
 
@@ -238,7 +240,8 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 ## OPEN
 
 - MTP speculative decode：draft/verify 循环、MTP KV 的 rollback 与 accepted tokens
-  对齐、每步 draft 数（当前只有单步 `mtp_decode`）。
+  对齐、每步 draft 数（当前只有单步 `mtp_decode`）。device 侧 draft 目前把整块
+  logits D2H 回 host 采样；spec loop 落地时应改为 device argmax/top-k，只回采样结果。
 - paged KV / block manager、prefix cache、eviction。
 - batched decode 与 continuous batching。
 - binding/residency 策略是否从 `Model::forward` 上移到 runtime driver；CUDA device

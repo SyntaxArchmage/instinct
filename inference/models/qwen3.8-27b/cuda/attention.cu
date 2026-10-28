@@ -139,7 +139,8 @@ bool DeviceAttentionWorkspace::reserve(int seq, int hidden, int q_dim, int half_
 kc::Status full_attention_block(const Config& config,
                                 const DeviceAttentionWeights& weights, const float* x,
                                 int seq, int past, DeviceAttentionState* state,
-                                DeviceAttentionWorkspace* workspace, float* out) {
+                                DeviceAttentionWorkspace* workspace, float* out,
+                                int position) {
     if (x == nullptr || out == nullptr || state == nullptr || workspace == nullptr ||
         seq <= 0 || past < 0) {
         return kc::Status::Error;
@@ -153,6 +154,7 @@ kc::Status full_attention_block(const Config& config,
     const int kv_dim = dims.kv_heads * dims.head_dim;
     const int half_rot = rot / 2;
     const int total = past + seq;
+    const int rope_base = position >= 0 ? position : past;
     if (!workspace->reserve(seq, dims.hidden, q_dim, half_rot) ||
         !state->reserve(total, kv_dim, past)) {
         return kc::Status::Error;
@@ -171,7 +173,7 @@ kc::Status full_attention_block(const Config& config,
     }
 
     const bool tables_cached =
-        half_rot > 0 && workspace->rope_past == past &&
+        half_rot > 0 && workspace->rope_position == rope_base &&
         workspace->rope_tokens == seq && workspace->rope_rot == rot &&
         workspace->rope_freq_base == config.rope_freq_base;
     if (half_rot > 0 && !tables_cached) {
@@ -181,7 +183,7 @@ kc::Status full_attention_block(const Config& config,
         instinct::kernel::rope_inv_freq(rot, config.rope_freq_base, inv_freq.data());
         for (int t = 0; t < seq; ++t) {
             instinct::kernel::rope_tables(
-                inv_freq.data(), rot, past + t,
+                inv_freq.data(), rot, rope_base + t,
                 cos_table.data() + static_cast<std::size_t>(t) * half_rot,
                 sin_table.data() + static_cast<std::size_t>(t) * half_rot);
         }
@@ -190,7 +192,7 @@ kc::Status full_attention_block(const Config& config,
             !workspace->sin_table.upload(sin_table.data(), table_bytes)) {
             return kc::Status::Error;
         }
-        workspace->rope_past = past;
+        workspace->rope_position = rope_base;
         workspace->rope_tokens = seq;
         workspace->rope_rot = rot;
         workspace->rope_freq_base = config.rope_freq_base;

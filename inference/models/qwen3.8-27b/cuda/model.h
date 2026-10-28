@@ -30,6 +30,17 @@ struct DeviceLayerState {
     DeviceGdnState gdn;
 };
 
+// Device MTP draft head: one block (always full attention) plus the nextn
+// projection and norms. The token embedding and lm_head stay in DeviceModel.
+struct DeviceMtpWeights {
+    DeviceLayerWeights block;
+    runtime::cuda::DeviceMatrix eh_proj;
+    runtime::cuda::DeviceBuffer enorm;
+    runtime::cuda::DeviceBuffer hnorm;
+    runtime::cuda::DeviceBuffer shared_head_norm;
+};
+
+
 // Per-session state and scratch. A forward failure after execution starts marks
 // the state invalid; callers must create a fresh state instead of retrying.
 struct DeviceModelState {
@@ -44,12 +55,22 @@ struct DeviceModelState {
     runtime::cuda::DeviceBuffer hidden_b;
     runtime::cuda::DeviceBuffer tokens;
     runtime::cuda::DeviceBuffer logits;
+
+    // MTP draft head. hidden_b holds the output-normed hidden of the last token
+    // after a logits-producing forward; last_hidden_position stamps it. A failed
+    // draft leaves mtp_length unchanged and rewrites the slot at mtp_length on
+    // retry, so the main state stays valid.
+    DeviceLayerState mtp;
+    int mtp_length = 0;
+    int last_hidden_position = -1;
+    runtime::cuda::DeviceBuffer mtp_embedding;
+    runtime::cuda::DeviceBuffer mtp_concat;
 };
 
 // Fully device-resident main-layer model: embedding, per-layer weights, output
-// norm, and lm_head. Q8_0/MTP tensors are not loaded. forward() takes host
-// tokens/logits so it matches the frontend Model boundary; tokens and logits
-// are staged through per-state device buffers.
+// norm, and lm_head. The MTP draft head is loaded when the checkpoint declares
+// nextn layers. forward() takes host tokens/logits so it matches the frontend
+// Model boundary; tokens and logits are staged through per-state device buffers.
 class DeviceModel {
 public:
     static std::optional<DeviceModel> load(const loader::GgufModel& model,
@@ -64,6 +85,14 @@ public:
                  float* logits, std::string* error = nullptr) const;
     bool decode(std::int32_t token, DeviceModelState* state, float* logits,
                 std::string* error = nullptr) const;
+
+    // One MTP draft step; mirrors the host Model::mtp_decode. Requires the
+    // hidden state of the immediately preceding forward/decode. Draft tokens do
+    // not advance the main sequence.
+    bool mtp_decode(std::int32_t token, DeviceModelState* state, float* logits,
+                    std::string* error = nullptr) const;
+
+    instinct::kernel::cuda::Status lm_head(const float* normed, float* logits) const;
 
     const Config& config() const { return config_; }
 
@@ -80,5 +109,6 @@ private:
     runtime::cuda::DeviceMatrix output_;
     runtime::cuda::DeviceBuffer output_norm_;
     std::vector<DeviceLayerWeights> layers_;
+    std::optional<DeviceMtpWeights> mtp_;
 };
 }  // namespace instinct::models::qwen38::cuda

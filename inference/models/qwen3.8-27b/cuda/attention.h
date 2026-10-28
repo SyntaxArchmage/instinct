@@ -51,7 +51,7 @@ struct DeviceAttentionWorkspace {
     // Decode split-KV online-softmax partials; grow-only scratch.
     runtime::cuda::DeviceBuffer split_partials;
     // Cache key for the per-forward rope tables shared across layers.
-    int rope_past = -1;
+    int rope_position = -1;
     int rope_tokens = 0;
     int rope_rot = 0;
     float rope_freq_base = 0.0f;
@@ -59,10 +59,12 @@ struct DeviceAttentionWorkspace {
     bool reserve(int seq, int hidden, int q_dim, int half_rot);
 };
 
-// x/out are device [seq, hidden]; out may alias x. `past` is the absolute
-// position of the first new token. Synchronous.
+// x/out are device [seq, hidden]; out may alias x. `past` is the KV cursor of
+// the first new token; RoPE uses `position` (absolute, defaults to past) so an
+// MTP draft cache can hold only draft tokens while keeping main-sequence
+// positions. Synchronous.
 instinct::kernel::cuda::Status full_attention_block(
     const Config& config, const DeviceAttentionWeights& weights, const float* x,
     int seq, int past, DeviceAttentionState* state,
-    DeviceAttentionWorkspace* workspace, float* out);
+    DeviceAttentionWorkspace* workspace, float* out, int position = -1);
 }  // namespace instinct::models::qwen38::cuda
