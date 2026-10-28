@@ -356,6 +356,11 @@ __global__ void __launch_bounds__(
             x + static_cast<std::size_t>(tile.first) * in_dim;
         const std::uint8_t* row_base =
             weight + static_cast<std::size_t>(tile.o) * row_bytes;
+        // Unroll only the Rows=1, Tokens=1 decode shape, where one row per warp
+        // leaves too few outstanding weight loads to cover HBM latency. Prefill
+        // Rows=4 tiles sit at their 128-register budget and the K lane path
+        // already issues eight loads per iteration; unrolling those spills.
+#pragma unroll(Rows == 1 && Tokens == 1 && !Unit::kLaneContiguous ? 4 : 1)
         for (int unit_index = tile.unit_slot; unit_index < units;
              unit_index += kUnitsPerWarp) {
             const std::size_t offset =
