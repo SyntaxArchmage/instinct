@@ -263,13 +263,14 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   unroll 4 baseline 52.9 t/s 下，2 blocks/SM 为 50.1、5 blocks/SM 为 40.1（spill），
   约 0.95x / 0.76x——1-token tile 的 row 复用抵不过 occupancy 损失（可用形状见上）；
   (e) Q4_0 权重重排以去掉 qs 的 unaligned 双 16-bit load：20-byte block（qs16 +
-  f32 scale，权重 +11%）decode 63.9 t/s（同 session baseline 64.9）；split planes
-  （[qs][f16 scales]，字节数不变，unit 数为偶数时 qs 4-byte 对齐，dp4a 用单条
-  32-bit load）decode 64.4 t/s、128-token prefill 0.602 s（baseline 0.376 s）。两者
-  在单测中与 GGUF layout 的输出逐 bit 相同（split-plane 的 real-model logits 也与
-  改动前完全一致）。结论：把每 lane-unit 的 5 条 load 减到 4 条
-  并不提速，qs 的 unaligned 拆分不是 decode 瓶颈；split-plane 的额外寻址还让 Rows=4
-  的 prefill dp4a codegen 明显变差。保留 GGUF 18-byte layout。
+  f32 scale，权重 +11%）decode 63.9 t/s；split planes（[qs][f16 scales]，字节数不变，
+  unit 数为偶数时 qs 4-byte 对齐，dp4a 用单条 32-bit load）decode 64.4 t/s、
+  128-token prefill 0.602 s（同 session baseline 64.9 t/s、0.376 s；decode 为
+  3 × 32-step runs 中位）。两者在单测中与 GGUF layout 的输出逐 bit 相同
+  （split-plane 的 real-model logits 也与改动前完全一致）。结论：每 lane-unit 的
+  6 条 load 减到 5 条（weight 部分 3→2）没有可测收益，qs 的 unaligned 拆分不是
+  decode 的可见瓶颈；split-plane 的 prefill 回归未用 ptxas 进一步归因。保留
+  GGUF 18-byte layout。
   结论：当前 tile 的数据复用已经用尽，instruction 数（每 weight 的 nibble 解包 +
   int→float + scale/bias FMA，约 3 条/元素）才是瓶颈，继续加复用没有收益。
   decode 的 profile（128-token prompt，nsys，每 token，unroll 与 decode dp4a 之前）：Q4_0 linear 12.5 ms、Q5_K
