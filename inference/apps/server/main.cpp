@@ -37,7 +37,7 @@ void usage() {
         "  --backend cpu|cuda   default cpu\n"
         "  --host ADDR          default 127.0.0.1\n"
         "  --port PORT          default 8080\n"
-        "  --prefill-chunk N    prompt chunk size (default 64)\n"
+        "  --prefill-chunk N    prompt chunk size (default 128)\n"
         "endpoints:\n"
         "  GET /health\n"
         "  GET|POST /generate?tokens=1,2&max_new_tokens=8[&stream=1]\n");

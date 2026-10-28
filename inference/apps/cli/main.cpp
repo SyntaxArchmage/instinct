@@ -65,7 +65,7 @@ void usage() {
         "  --benchmark N        prefill the prompt, then time N decode steps\n"
         "                       (with --speculative: N generated tokens)\n"
         "  --speculative        greedy MTP speculative generation/benchmark\n"
-        "  --prefill-chunk N    chunk for --benchmark/--logits-out/--tokens-out (default 64)\n");
+        "  --prefill-chunk N    chunk for --benchmark/--logits-out/--tokens-out (default 128)\n");
 }
 
 // Writes a raw dump; the parity tools read these files back verbatim.

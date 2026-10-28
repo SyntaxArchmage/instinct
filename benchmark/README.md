@@ -38,7 +38,7 @@ benchmark/baseline/llama_cpp.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-
 Engine prefill/decode smoke（同一 prompt/decode 步数，结果写 `results/`）：
 
 ```bash
-INSTINCT_BUILD_DIR=build-cuda BACKEND=cuda PROMPT=128 DECODE=16 CHUNK=64 REPS=3 \
+INSTINCT_BUILD_DIR=build-cuda BACKEND=cuda PROMPT=128 DECODE=16 CHUNK=128 REPS=3 \
   benchmark/baseline/instinct.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf
 ```
 
@@ -61,11 +61,11 @@ rope table 缓存、
 `conv1d_silu` / merged Q/K L2）：
 - llama.cpp：`llama-bench -ngl 999 -fa on -ctk f16 -ctv f16 -p 128 -n 0 -r 1`
   为 prefill 1924.8 t/s；`-p 0 -n 16 -d 128 -r 1` 为 decode 72.2 t/s（depth 128）。
-- instinct CUDA backend：prefill 323 t/s（128/0.396 s，CHUNK=64）、decode 49.2 t/s
+- instinct CUDA backend：prefill 340 t/s（128/0.375 s，CHUNK=128）、decode 49.2 t/s
   （decode 该次测量是在未提交的工作树上得到的，meta 记为 `dirty: true`）。
 
 当前 CUDA 路径仍是 bring-up（无 flash attention、8-token linear weight reuse），
-且 engine 是 cold 进程测量（REPS=3）；prefill 的 engine 是 2 个 64-token forward，
+且 engine 是 cold 进程测量（REPS=3）；prefill 的 engine 是 1 个 128-token forward，
 llama.cpp 是单批 128，decode 两边均为 depth 128。decode 的演进：24.6 → 37.0 来自
 4-unit lane mapping 与 model-level 单 sync，37.2 → 39.6 来自宽 block rms_norm 与
 gdn_scan 的 column/key 切分，39.6 → 44.3 来自
@@ -75,7 +75,8 @@ linear/rms_norm 写回，48.2 → 48.6 来自 GDN beta/alpha 折进 linear epilo
 prefill 110.3 → 116.8 t/s 来自 8-token prefill tile；116.8 → 237.0 t/s 来自 prefill
 tile 的 4-row warp tiling（同一份 activation 复用给 4 个 output row）；237.0 → 323 t/s
 来自 Q4_0 prefill 全 tile 的 int8 dp4a（量化 activation；engine 内部 cpu↔cuda 的对比
-从 1e-4 改为 tolerance）。decode 始终 seq=1，只走 Rows=1，不受影响；当前 ~49 t/s，
+从 1e-4 改为 tolerance）；323 → 340 t/s 来自 prefill chunk 默认 64 → 128（128-token
+prompt 的 forward 边界从 2 次降到 1 次，0.396 → 0.375 s）。decode 始终 seq=1，只走 Rows=1，不受影响；当前 ~49 t/s，
 与上一轮 48.6 的差异在 run-to-run 漂移范围内。rope table cache 只省掉每个 chunk 一次的 host 生成与 H2D（decode 每
 token `past` 都变，不命中），对 decode 无贡献。这组数字用于跟踪优化，不作公平性能结论；同参数对比用
 `compare_throughput.sh`。

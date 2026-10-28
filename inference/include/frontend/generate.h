@@ -11,7 +11,10 @@
 #include <vector>
 
 namespace instinct::frontend {
-inline constexpr int kDefaultPrefillChunk = 64;
+// 128 keeps the per-chunk activation buffers small (~5 MB) while cutting the
+// forward-boundary overhead: a 128-token prompt is 0.375 s vs 0.397 s at 64,
+// and a 256-token prompt 0.751 s vs 0.791 s.
+inline constexpr int kDefaultPrefillChunk = 128;
 
 // Feeds a prompt through chunked prefill; the final chunk computes logits.
 template <typename ModelT>

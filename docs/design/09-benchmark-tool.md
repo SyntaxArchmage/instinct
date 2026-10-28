@@ -185,9 +185,9 @@ BACKEND=cuda benchmark/compare_logits.sh <model.gguf> <token,ids> [atol] [rtol]
 `BACKEND=cpu|cuda` 选择 engine model（默认 cpu），reference 始终是 llama.cpp CPU。
 流程：
 
-1. engine：`instinct-cli --backend <cpu|cuda> --model ... --tokens ... --prefill-chunk 64
+1. engine：`instinct-cli --backend <cpu|cuda> --model ... --tokens ... --prefill-chunk 128
    --logits-out ours.<backend>.f32`。`--logits-out` 走与 generation 相同的 Session 分块
-   prefill（`PREFILL_CHUNK`，默认 64），只有最后一个 chunk 计算 logits，因此 parity
+   prefill（`PREFILL_CHUNK`，默认 128），只有最后一个 chunk 计算 logits，因此 parity
    覆盖 KV/GDN state 的延续。
 2. reference：`llama-logits --model ... --tokens ... --out llama.f32`。
    llama.cpp 用 CPU（`n_gpu_layers=0`）、硬件默认线程数（row-split，线程数不改变
