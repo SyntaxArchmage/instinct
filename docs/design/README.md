@@ -37,7 +37,7 @@
 - weight binding 的 dequantized block cache 策略（见 10）？
 - batched typed linear 的 tile 大小与长 prompt 的 activation buffer 分块（见 15）？
 - `bind_block` 返回的 block matrix view 是否应由 Model-owned plan 持有，避免悬空（见 15）？
-- lm_head 在长 generation 下是否改为 lazy f32 / blockwise quantized vec_dot（见 13）？
+- lm_head 在长 generation 下是否改为 lazy f32 / blockwise exact-f32 vec_dot（见 13）？
 - 真实权重验证是否进 self-hosted GPU CI（见 10）？
 - paged KV / block manager、eviction、batched decode（见 11）？
 - binding/residency 策略是否上移到 runtime driver（见 11）？

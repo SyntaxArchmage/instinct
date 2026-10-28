@@ -42,9 +42,10 @@ block 对齐由 loader parse 期保证，因此 forward 不会因为 head 配置
 | load 时物化 f32 并常驻（11 的原决定） | 5.1 GB 常驻 + load 时 5.1 GB dequant；decode 每次仍要读 5.1 GB |
 | 第一次需要 logits 时 lazy materialize | 首次 forward 变慢，峰值仍多 5.1 GB；没有解决常驻 |
 | 每个 output row 先 dequantize 到 caller row scratch | caller 多 20 KB workspace，L1 不够用，per-row dispatch 也更多；per-block 累加更快且 API 更小 |
-| ggml quantized vec_dot / CUDA dp4a | 量化 activation，不满足 reference 的 exact-f32-activation 语义；可作为后续 performance path |
+| ggml quantized vec_dot / CUDA dp4a（全 token，int8 activation） | 实测过 Q6_K int8 dp4a：6-bit weight 减 32 后当 signed int8，per-16-element int8 scale，weight word 因 210-byte stride 只能用两条 16-bit load。decode 64.9 → 65.8 t/s（3 × 32-step 中位），但 real-model decode `max_abs` 0.089 → 0.143、MTP 0.167 → 0.181，tolerance 需同步放宽；收益与 README 记录的 4% run-to-run drift 同量级，而 final projection 直接进 sampler，temperature>0 的分布变化没有被 parity gate 覆盖。保留 exact-f32 activation；代码未保留 |
 
 ## OPEN
 
-- 长 generation 时是否值得 lazy f32 head 或 blockwise quantized vec_dot（需 warm 重复测量）。
+- 长 generation 时是否值得 lazy f32 head 或 blockwise exact-f32 vec_dot（需 warm 重复
+  测量）。CUDA int8-activation dp4a 已实测并否决（见上）。
 - tied embedding 的支持方式。
