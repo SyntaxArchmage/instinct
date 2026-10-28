@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
+#include <utility>
 
 namespace instinct::runtime {
 namespace {
@@ -23,7 +24,7 @@ namespace {
 constexpr int kAdaptiveSort = 256;
 }  // namespace
 
-Sampler::Sampler(SamplerConfig config) : config_(config), rng_(config.seed) {
+Sampler::Sampler(SamplerConfig config) : config_(std::move(config)), rng_(config_.seed) {
     require(std::isfinite(config_.temperature) && config_.temperature >= 0.0f,
             "sampler: temperature must be finite and >= 0");
     require(config_.top_k >= 0, "sampler: top_k must be >= 0");
@@ -37,6 +38,10 @@ Sampler::Sampler(SamplerConfig config) : config_(config), rng_(config.seed) {
             "sampler: penalty_repeat must be finite and > 0");
     require(std::isfinite(config_.penalty_freq) && std::isfinite(config_.penalty_present),
             "sampler: penalty_freq and penalty_present must be finite");
+    for (const auto& [token, bias] : config_.logit_bias) {
+        require(token >= 0, "sampler: logit bias token must be >= 0");
+        require(std::isfinite(bias), "sampler: logit bias must be finite");
+    }
 }
 
 void Sampler::accept(std::int32_t token) {
@@ -55,10 +60,14 @@ SampleResult Sampler::sample(const float* logits, int vocab) {
     require(logits != nullptr, "sampler: logits is null");
     require(vocab > 0, "sampler: vocab must be positive");
 
-    // Penalties modify a private copy so the caller's logits stay intact; the
-    // buffer is reused across calls and only filled when penalties are on.
-    if (penalized()) {
+    // Logit bias and penalties modify a private copy so the caller's logits
+    // stay intact; the buffer is reused across calls and only filled when
+    // either is active. Bias runs first, matching llama.cpp's sampler chain.
+    if (penalized() || !config_.logit_bias.empty()) {
         adjusted_.assign(logits, logits + vocab);
+        for (const auto& [token, bias] : config_.logit_bias) {
+            if (token < vocab) adjusted_[static_cast<std::size_t>(token)] += bias;
+        }
         for (const auto& [token, count] : recent_counts_) {
             if (token >= vocab) continue;
             float& value = adjusted_[static_cast<std::size_t>(token)];

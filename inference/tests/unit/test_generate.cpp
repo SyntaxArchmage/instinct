@@ -69,6 +69,21 @@ void check_greedy_decode_oracle(const Model& model, const Config& config) {
     CHECK(eos_result->tokens == expected);
     CHECK(eos_result->logprobs.size() == expected.size());
     CHECK(eos_result->finish_reason == FinishReason::Eos);
+
+    // Logit bias reaches the sampler through SamplingParams -> SamplerConfig:
+    // force a token that is not the stateless argmax.
+    std::vector<float> base_logits(config.vocab_size);
+    CHECK(model.forward(prompt, 2, base_logits.data(), &error));
+    const std::int32_t best = argmax(base_logits);
+    const std::int32_t forced =
+        static_cast<std::int32_t>((best + 1) % config.vocab_size);
+    const float max_logit = base_logits[best];
+    SamplingParams biased_sampling = instinct::frontend::kGreedySampling;
+    biased_sampling.logit_bias = {{forced, max_logit - base_logits[forced] + 1.0f}};
+    const GenerateRequest biased_request{prompt, 2, 1, -1, biased_sampling};
+    const auto biased_result = generate(model, biased_request, &error);
+    CHECK(biased_result.has_value());
+    CHECK(biased_result->tokens == std::vector<std::int32_t>({forced}));
 }
 
 struct FailingModel {
@@ -385,6 +400,10 @@ void check_sampling(const Model& model) {
     CHECK(again.has_value());
     CHECK(again->tokens == result->tokens);
     CHECK(again->logprobs == result->logprobs);
+
+    SamplingParams biased = instinct::frontend::kGreedySampling;
+    biased.logit_bias = {{0, 1.0f}};
+    CHECK(!instinct::frontend::is_greedy(biased));
 }
 
 void check_errors(const Model& model, const Config& config) {
@@ -405,6 +424,13 @@ void check_errors(const Model& model, const Config& config) {
     CHECK(!generate(model, GenerateRequest{bad_prompt, 2, 1, -1, {1.0f, 0, 1.0f, 0}},
                     &error));
     CHECK(error.find("out of range") != std::string::npos);
+
+    // A bias on an out-of-vocab token fails Session construction, which
+    // generate() reports through its error channel.
+    instinct::frontend::SamplingParams bad_bias = instinct::frontend::kGreedySampling;
+    bad_bias.logit_bias = {{static_cast<std::int32_t>(config.vocab_size), 1.0f}};
+    CHECK(!generate(model, GenerateRequest{prompt, 2, 1, -1, bad_bias}, &error));
+    CHECK(error.find("logit bias token is out of range") != std::string::npos);
 
     CHECK(generate(model, valid, &error).has_value());
 }
@@ -429,6 +455,11 @@ void check_speculative_generate(const Model& model) {
         instinct::frontend::generate_speculative(model, odd_request, &error);
     CHECK(plain_odd.has_value() && spec_odd.has_value());
     CHECK(spec_odd->tokens == plain_odd->tokens);
+
+    // Logit bias changes greedy output, so speculative rejects it.
+    auto biased_request = plain_request;
+    biased_request.sampling.logit_bias = {{0, 1.0f}};
+    CHECK(!instinct::frontend::generate_speculative(model, biased_request, &error));
 
     // Non-greedy sampling is rejected rather than silently changed.
     auto sampling_request = plain_request;

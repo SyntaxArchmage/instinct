@@ -327,6 +327,7 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
     bool penalty_repeat_seen = false;
     bool penalty_freq_seen = false;
     bool penalty_present_seen = false;
+    bool logit_bias_seen = false;
     bool stream_seen = false;
     bool stop_seen = false;
 
@@ -434,6 +435,12 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
                 return fail("invalid penalty_present");
             }
             result.sampling.penalty_present = static_cast<float>(parsed);
+        } else if (key == "logit_bias") {
+            if (logit_bias_seen) return fail("duplicate logit_bias");
+            logit_bias_seen = true;
+            if (!parse_logit_bias(value, &result.sampling.logit_bias)) {
+                return fail("invalid logit_bias");
+            }
         } else if (key == "stop") {
             if (stop_seen) return fail("duplicate stop");
             stop_seen = true;

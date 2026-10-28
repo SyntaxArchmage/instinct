@@ -153,7 +153,9 @@ std::optional<GenerateResult> generate_speculative_stream(
     if (!validate_request(request, error)) return std::nullopt;
     if (!is_greedy(request.sampling)) {
         if (error != nullptr) {
-            *error = "speculative generation requires greedy sampling without penalties";
+            *error =
+                "speculative generation requires raw greedy sampling "
+                "(no truncation knobs or logit processors)";
         }
         return std::nullopt;
     }

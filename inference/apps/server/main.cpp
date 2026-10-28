@@ -258,6 +258,10 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
         *error = "stop token is out of range";
         return false;
     }
+    if (!instinct::frontend::logit_bias_in_range(request.sampling.logit_bias, vocab)) {
+        *error = "logit bias token is out of range";
+        return false;
+    }
     return true;
 }
 

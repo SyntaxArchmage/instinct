@@ -30,7 +30,7 @@ void check_valid_query() {
     std::string error;
     const auto query = parse_generate_query(
         "tokens=1,2,3&max_new_tokens=5&temperature=0.5&top_k=10&top_p=0.9"
-        "&min_p=0.1&seed=42"
+        "&min_p=0.1&logit_bias=123:1.5,5:-2&seed=42"
         "&eos=7&stream=1",
         11, &error);
     CHECK(query.has_value());
@@ -40,6 +40,15 @@ void check_valid_query() {
     CHECK(query->sampling.top_k == 10);
     CHECK(query->sampling.top_p == 0.9f);
     CHECK(query->sampling.min_p == 0.1f);
+    const std::vector<std::pair<std::int32_t, float>> expected_bias{{123, 1.5f},
+                                                                    {5, -2.0f}};
+    CHECK(query->sampling.logit_bias == expected_bias);
+
+    // Duplicate tokens are kept in order; the sampler adds their biases.
+    const auto repeated =
+        parse_generate_query("tokens=1&logit_bias=1:0.5,1:0.2", 7, &error);
+    CHECK(repeated.has_value());
+    CHECK(repeated->sampling.logit_bias.size() == 2);
     CHECK(query->sampling.seed == 42);
     CHECK(query->eos_token == 7);
     CHECK(query->stream);
@@ -57,6 +66,7 @@ void check_valid_query() {
     CHECK(defaults->sampling.top_k == 0);
     CHECK(defaults->sampling.top_p == 1.0f);
     CHECK(defaults->sampling.min_p == 0.0f);
+    CHECK(defaults->sampling.logit_bias.empty());
     CHECK(defaults->sampling.seed == 0);
     CHECK(!defaults->stream);
 }
@@ -250,6 +260,15 @@ void check_invalid_queries() {
         "tokens=1&min_p=1.1",
         "tokens=1&min_p=nan",
         "tokens=1&min_p=0.1&min_p=0.2",
+        "tokens=1&logit_bias=",
+        "tokens=1&logit_bias=123",
+        "tokens=1&logit_bias=123:",
+        "tokens=1&logit_bias=:1",
+        "tokens=1&logit_bias=123:inf",
+        "tokens=1&logit_bias=123:1e7",
+        "tokens=1&logit_bias=-1:0.5",
+        "tokens=1&logit_bias=1:0.5,",
+        "tokens=1&logit_bias=1:0.5&logit_bias=2:0.5",
         "tokens=1&seed=-1",
         "tokens=1&eos=-2",
         "tokens=1&stream=2",

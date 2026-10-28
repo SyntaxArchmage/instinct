@@ -90,8 +90,9 @@ schema：
 GET  /health
 GET  /stats
 GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
-                  [&top_p=1][&min_p=0][&seed=0][&penalty_last_n=0]
-                  [&penalty_repeat=1][&penalty_freq=0][&penalty_present=0]
+                  [&top_p=1][&min_p=0][&logit_bias=T:V,T:V][&seed=0]
+                  [&penalty_last_n=0][&penalty_repeat=1][&penalty_freq=0]
+                  [&penalty_present=0]
                   [&eos=<GGUF EOS>][&stop=id,id][&stream=0]
 ```
 
@@ -179,9 +180,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   两个 pipelined `/health` 都 200，`/health` + POST body `/generate` + `/health` 按序
   返回且连接保持，拆成两次 write 的 request 正常拼帧；HTTP/1.0 响应 `Connection: close`
   后 EOF；`HTTP/2.0` 返回 400、`Content-Length: 1048577` 返回 413，均随后关闭连接。
-- temperature / top-k / top-p / min-p 与 penalties 的语义和默认值见
-  [12](12-sampler.md)；server 只做参数透传，`min_p=0`、`penalty_last_n=0` 时对应路径
-  disabled。
+- temperature / top-k / top-p / min-p、logit_bias 与 penalties 的语义和默认值见
+  [12](12-sampler.md)；server 只做参数透传，`min_p=0`、logit_bias 为空、
+  `penalty_last_n=0` 时对应路径 disabled。`logit_bias` 的 token ID 在入队前按 vocab
+  校验，越界返回 400。
 - `--backend cpu|cuda`（默认 cpu）显式选择 `qwen38::Model` 或
   `qwen38::cuda::DeviceModel`，不做 fallback；两者都满足 `Session` 的 ModelT 接口
   （host tokens/logits）。CUDA build 下 CLI/server 链接 `instinct_models_cuda`；

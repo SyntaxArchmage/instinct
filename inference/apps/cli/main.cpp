@@ -22,6 +22,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -44,6 +45,7 @@ struct RunOptions {
     double penalty_freq = 0.0;
     double penalty_present = 0.0;
     std::vector<std::int32_t> stop_ids;
+    std::vector<std::pair<std::int32_t, float>> logit_bias;
 };
 
 instinct::frontend::SamplingParams sampling_params(const RunOptions& options) {
@@ -53,7 +55,7 @@ instinct::frontend::SamplingParams sampling_params(const RunOptions& options) {
             static_cast<float>(options.penalty_repeat),
             static_cast<float>(options.penalty_freq),
             static_cast<float>(options.penalty_present),
-            static_cast<float>(options.min_p)};
+            static_cast<float>(options.min_p), options.logit_bias};
 }
 
 void usage() {
@@ -73,6 +75,7 @@ void usage() {
         "  --penalty-present V  presence penalty (default 0 = disabled)\n"
         "  --eos ID             default: model EOS; -1 disables\n"
         "  --stop-ids ID,ID     extra stop tokens (finish_reason=stop)\n"
+        "  --logit-bias T:V,..  add V to token T's logit (before penalties)\n"
         "  --stream             print each generated token as it is sampled\n"
         "  --logits-out FILE    dump last-token logits and exit (parity mode)\n"
         "  --tokens-out FILE    generate greedily and dump the token IDs (parity)\n"
@@ -108,6 +111,11 @@ bool parse_unsigned(const char* text, std::uint64_t* value) {
 // Keep this grammar in sync with benchmark/tool/llama_logits.cpp.
 bool parse_tokens(const char* text, std::vector<std::int32_t>* tokens) {
     return text != nullptr && instinct::frontend::parse_tokens(text, tokens);
+}
+
+bool parse_logit_bias(const char* text,
+                      std::vector<std::pair<std::int32_t, float>>* biases) {
+    return text != nullptr && instinct::frontend::parse_logit_bias(text, biases);
 }
 
 void report_benchmark(std::size_t prompt_tokens, int chunk, double prefill_s,
@@ -321,6 +329,9 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--stop-ids") == 0) {
             options.stop_ids.clear();
             if (!parse_tokens(value(), &options.stop_ids)) return invalid();
+        } else if (std::strcmp(option, "--logit-bias") == 0) {
+            options.logit_bias.clear();
+            if (!parse_logit_bias(value(), &options.logit_bias)) return invalid();
         } else if (std::strcmp(option, "--max-new-tokens") == 0) {
             if (!parse_long(value(), 1, 1 << 20, &options.max_new_tokens)) {
                 return invalid();
@@ -420,13 +431,16 @@ int main(int argc, char** argv) {
     // --tokens-out pins temperature to 0 (greedy) for the parity dump, so the
     // knobs that only matter for sampling are rejected rather than ignored.
     // Penalties are intentionally allowed: the dump uses the same chain as
-    // serving (see run_cli).
+    // serving (see run_cli). Logit bias is rejected because llama-logits has no
+    // bias option yet, so the reference could not match it.
     if (options.tokens_out != nullptr &&
-        (options.stream || options.temperature != 0.0 || options.top_k != 0 ||
-         options.top_p != 1.0 || options.min_p != 0.0 || options.seed != 0)) {
+        (options.stream || options.seed != 0 ||
+         !instinct::frontend::is_greedy_truncation(sampling_params(options)) ||
+         !options.logit_bias.empty())) {
         std::fprintf(stderr,
                      "error: --tokens-out is greedy and rejects "
-                     "--stream/--temperature/--top-k/--top-p/--min-p/--seed\n");
+                     "--stream/--temperature/--top-k/--top-p/--min-p/--seed/"
+                     "--logit-bias\n");
         return 2;
     }
 

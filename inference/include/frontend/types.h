@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace instinct::frontend {
@@ -17,17 +18,30 @@ struct SamplingParams {
     float penalty_present = 0.0f;
     // Min-p truncation; see runtime::SamplerConfig for the definition.
     float min_p = 0.0f;
+    // Per-token logit additions; see runtime::SamplerConfig.
+    std::vector<std::pair<std::int32_t, float>> logit_bias{};
 };
 
 // Deterministic argmax: the sampler keeps only the highest logit.
-inline constexpr SamplingParams kGreedySampling{0.0f, 0, 1.0f, 0};
+inline const SamplingParams kGreedySampling{0.0f, 0, 1.0f, 0};
+
+// True when temperature and truncation make the sampler a deterministic argmax
+// (temperature 0 ignores top-k/top-p/min-p and the seed).
+inline bool is_greedy_truncation(const SamplingParams& params) {
+    return params.temperature == 0.0f && params.top_k == 0 && params.top_p == 1.0f &&
+           params.min_p == 0.0f;
+}
+
+// True when penalties or logit bias alter the logits.
+inline bool has_logit_processors(const SamplingParams& params) {
+    return params.penalty_last_n != 0 || params.penalty_repeat != 1.0f ||
+           params.penalty_freq != 0.0f || params.penalty_present != 0.0f ||
+           !params.logit_bias.empty();
+}
 
 // True when the parameters select kGreedySampling's behavior (seed ignored).
 inline bool is_greedy(const SamplingParams& params) {
-    return params.temperature == 0.0f && params.top_k == 0 && params.top_p == 1.0f &&
-           params.penalty_last_n == 0 && params.penalty_repeat == 1.0f &&
-           params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
-           params.min_p == 0.0f;
+    return is_greedy_truncation(params) && !has_logit_processors(params);
 }
 
 // True when `token` appears in a request's stop-token list.
@@ -41,6 +55,14 @@ inline bool token_ids_in_range(const std::vector<std::int32_t>& tokens,
                                std::int64_t vocab) {
     return std::all_of(tokens.begin(), tokens.end(), [vocab](std::int32_t token) {
         return token >= 0 && token < vocab;
+    });
+}
+
+// True when every logit-bias token ID fits in [0, vocab).
+inline bool logit_bias_in_range(
+    const std::vector<std::pair<std::int32_t, float>>& biases, std::int64_t vocab) {
+    return std::all_of(biases.begin(), biases.end(), [vocab](const auto& entry) {
+        return entry.first >= 0 && entry.first < vocab;
     });
 }
 

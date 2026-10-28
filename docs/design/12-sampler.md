@@ -29,6 +29,10 @@ struct SamplerConfig {
     // Keep tokens with prob >= min_p * max prob; 0 disables. Appended last so
     // positional initializers keep their meaning.
     float min_p = 0.0f;
+
+    // Per-token logit additions, applied before penalties. Token IDs are
+    // checked against the vocab at sample time; duplicates add together.
+    std::vector<std::pair<std::int32_t, float>> logit_bias;
 };
 
 struct SampleResult {
@@ -79,6 +83,14 @@ top-p 生效时（无论是否同时有 min-p）用自适应排序：没有 top-
 翻倍不会重算已走完的前缀；`keep`（有 top-k 时就是 k）同时是翻倍上界，min_p 不会在
 top-k 之外扩大保留集。min_p-only 走上面的单遍阈值路径，不付排序成本。
 
+**Logit bias** 与 penalties 一样对 logits 的私有副本执行（调用方数组不被修改），
+且先于 penalties 应用，与 llama.cpp 把 `logit_bias` 放在 sampler chain 最前面的顺序
+一致。每条是 `(token, bias)`，直接加到该 token 的 logit 上；超出本次 `vocab` 的条目
+被忽略，重复 token 的条目累加。`Session` 拒绝 token >= vocab 的请求。bias 必须
+finite，所以不支持 `-inf` 封禁；
+需要屏蔽时用足够大的负值（parser 限幅 ±1e6）。greedy（temperature 0）也先应用 bias，
+因此可以直接改变 argmax。
+
 **Repetition penalties** 在 1 之前、对 logits 的私有副本执行（调用方数组不被修改）；
 语义与 llama.cpp 的 `llama_sampler_init_penalties` 一致：
 
@@ -94,7 +106,8 @@ top-k 之外扩大保留集。min_p-only 走上面的单遍阈值路径，不付
 ### 3. 误差与边界
 
 - constructor 校验 temperature / top_k / top_p / min_p / penalty_last_n /
-  penalty_repeat / penalty_freq / penalty_present；越界抛 `std::invalid_argument`。
+  penalty_repeat / penalty_freq / penalty_present，以及 logit bias 的 token >= 0 与
+  finite bias；越界抛 `std::invalid_argument`。
 - `accept` 校验 token >= 0；`penalty_last_n == 0` 时直接返回。
 - `sample` 校验空指针、`vocab <= 0`、NaN / inf logits。
 - `vocab == 1`、全相等 logits、`top_k >= vocab`、`top_p` 很小或接近 1 都定义良好。
@@ -112,6 +125,8 @@ top-k 之外扩大保留集。min_p-only 走上面的单遍阈值路径，不付
 - min_p：0.5 / 0.65 / 1.0 三档、与 top-p / top-k 的交集、平分最大概率的 tie、
   min_p-only 的单遍阈值路径、深截断、top-p + min_p 共用翻倍路径时的截断、
   logprob 在 min_p 子集上 renormalize。
+- logit bias：greedy 下改变 argmax、负 bias 压低领先 token、bias 先于 penalty 的顺序、
+  温度采样下的分布偏移、超 vocab 条目被忽略、非法 token/NaN bias。
 - temperature 对分布的影响（1.0 vs 0.5，固定 seed 的采样频率）。
 - logprob：均匀分布、2-token 分布、top-p renormalize 后的取值；greedy 为 0。
 - 相同 seed 可复现，不同 seed 不同。
@@ -130,11 +145,11 @@ top-k 之外扩大保留集。min_p-only 走上面的单遍阈值路径，不付
   仍可忽略。
 - 没有 top-k / top-p 时仍会复制候选（约 1.2 ms/token @248k）；可后续改为直接按 logits
   采样。greedy 不走候选路径（0.17 ms/token）。
-- 没有 logit bias、typical sampling、beam search；MVP 只做单序列采样。
+- 没有 typical sampling、beam search；MVP 只做单序列采样。
 - penalties 的窗口是 token 计数，不是 text 边界；chat template 落地后可能需要按
   消息重置。
-- 有 penalties 时每次 sample 复制一份 vocab 大小的 logits（248k ≈ 1 MB/token）；
-  plain 路径不复制。
+- penalties 或 logit bias 激活时每次 sample 复制一份 vocab 大小的 logits
+  （248k ≈ 1 MB/token）；两者都关闭的 plain 路径不复制。
 - `std::mt19937_64` + `uniform_real_distribution` 在固定平台/标准库下可复现；跨标准库
   的 bitwise determinism 不承诺。
 - seed 在构造时消费，RNG state 属于 sequence；batching / preemption 时需要显式迁移。
@@ -152,6 +167,6 @@ top-k 之外扩大保留集。min_p-only 走上面的单遍阈值路径，不付
 
 ## OPEN
 
-- logit bias、typical sampling 是否加入。
+- typical sampling 是否加入。
 - batching / preemption 时 RNG state 如何随 sequence 保存与恢复；跨平台 determinism。
 - 多序列 batched sampling 与 KV cache 的接口。

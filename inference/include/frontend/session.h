@@ -17,7 +17,8 @@ namespace instinct::frontend {
 inline runtime::SamplerConfig sampler_config(const SamplingParams& sampling) {
     return {sampling.temperature, sampling.top_k, sampling.top_p, sampling.seed,
             sampling.penalty_last_n, sampling.penalty_repeat,
-            sampling.penalty_freq, sampling.penalty_present, sampling.min_p};
+            sampling.penalty_freq, sampling.penalty_present, sampling.min_p,
+            sampling.logit_bias};
 }
 
 // One token-ID generation sequence. Prompt chunks are appended with prefill(),
@@ -60,6 +61,9 @@ public:
         }
         if (!token_ids_in_range(stop_tokens_, vocab_)) {
             throw std::invalid_argument("stop token is out of range");
+        }
+        if (!logit_bias_in_range(sampling.logit_bias, vocab_)) {
+            throw std::invalid_argument("logit bias token is out of range");
         }
         tokens_.reserve(static_cast<std::size_t>(max_new_tokens_));
         logprobs_.reserve(static_cast<std::size_t>(max_new_tokens_));

@@ -4,6 +4,7 @@
 #include <deque>
 #include <random>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace instinct::runtime {
@@ -30,6 +31,10 @@ struct SamplerConfig {
     // probability (llama.cpp's definition); 0 disables. Appended after the
     // penalty fields so existing positional initializers keep their meaning.
     float min_p = 0.0f;
+
+    // Added to the token's logit before penalties and truncation. Token IDs
+    // are checked against the vocab at sample time; duplicates add together.
+    std::vector<std::pair<std::int32_t, float>> logit_bias{};
 };
 
 struct SampleResult {
@@ -50,8 +55,9 @@ public:
     void accept(std::int32_t token);
 
     // Returns a token in [0, vocab). Throws std::invalid_argument for a null
-    // buffer, non-positive vocab, or non-finite logits. Penalties are applied
-    // to a copy, so the caller's logits are never modified. Not thread-safe;
+    // buffer, non-positive vocab, or non-finite logits. Logit bias and
+    // penalties are applied to a copy, so the caller's logits are never
+    // modified. Not thread-safe;
     // use one Sampler per sequence. The RNG state belongs to this sequence and
     // is moved, not copied.
     SampleResult sample(const float* logits, int vocab);

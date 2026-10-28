@@ -149,6 +149,59 @@ void test_min_p() {
     CHECK(count_token(shallow_p, descending.data(), kDeepVocab, kDeepVocab - 1, 5000) == 0);
 }
 
+void test_logit_bias() {
+    // Bias changes the argmax even at temperature 0.
+    SamplerConfig config{0.0f, 0, 1.0f, 3};
+    config.logit_bias = {{1, 3.0f}};
+    Sampler biased(config);
+    const float logits[] = {3.0f, 1.0f};
+    CHECK(biased.sample(logits, 2).token == 1);
+
+    // A negative bias suppresses the leader.
+    SamplerConfig suppress{0.0f, 0, 1.0f, 3};
+    suppress.logit_bias = {{0, -5.0f}};
+    Sampler suppressed(suppress);
+    CHECK(suppressed.sample(logits, 2).token == 1);
+
+    // Bias runs before penalties (llama.cpp chain order): 0 + 1 then /2 leaves
+    // 0.5 < 0.75. Applying bias after the penalty would give 1.0 and flip the
+    // argmax, so this distinguishes the order.
+    SamplerConfig order{0.0f, 0, 1.0f, 3};
+    order.logit_bias = {{0, 1.0f}};
+    order.penalty_last_n = 1;
+    order.penalty_repeat = 2.0f;
+    Sampler ordered(order);
+    ordered.accept(0);
+    const float pair[] = {0.0f, 0.75f};
+    CHECK(ordered.sample(pair, 2).token == 1);
+
+    // Temperature sampling sees the biased distribution.
+    SamplerConfig warm_config{1.0f, 0, 1.0f, 9};
+    warm_config.logit_bias = {{1, std::log(3.0f)}};
+    Sampler warm(warm_config);
+    const float flat[] = {0.0f, 0.0f};
+    const int count = count_token(warm, flat, 2, 1, 20000);
+    CHECK(count > 14400 && count < 15600);  // p = 0.75
+
+    // Duplicate entries add together.
+    SamplerConfig doubled{0.0f, 0, 1.0f, 3};
+    doubled.logit_bias = {{1, 2.0f}, {1, 2.5f}};
+    Sampler summed(doubled);
+    CHECK(summed.sample(logits, 2).token == 1);  // 1 + 4.5 > 3
+
+    // A bias for a token outside this sample's vocab is ignored.
+    SamplerConfig outside{0.0f, 0, 1.0f, 3};
+    outside.logit_bias = {{7, 100.0f}};
+    Sampler ignoring(outside);
+    CHECK(ignoring.sample(logits, 2).token == 0);
+
+    SamplerConfig bad{1.0f, 0, 1.0f, 0};
+    bad.logit_bias = {{-1, 1.0f}};
+    CHECK(invalid_config(bad));
+    bad.logit_bias = {{0, std::numeric_limits<float>::quiet_NaN()}};
+    CHECK(invalid_config(bad));
+}
+
 void test_logprob() {
     Sampler uniform({1.0f, 0, 1.0f, 17});
     const float flat[] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -383,6 +436,7 @@ int main() {
         test_top_k();
         test_top_p();
         test_min_p();
+        test_logit_bias();
         test_logprob();
         test_temperature_and_seed();
         test_adaptive_nucleus();
