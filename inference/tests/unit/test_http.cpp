@@ -42,6 +42,10 @@ void check_valid_query() {
     CHECK(query->eos_token == 7);
     CHECK(query->stream);
 
+    const auto with_stop = parse_generate_query("tokens=5&stop=7,9", 11, &error);
+    CHECK(with_stop.has_value());
+    CHECK(with_stop->stop_tokens == std::vector<std::int32_t>({7, 9}));
+
     const auto defaults = parse_generate_query("tokens=5", 11, &error);
     CHECK(defaults.has_value());
     CHECK(defaults->tokens == std::vector<std::int32_t>({5}));
@@ -242,6 +246,10 @@ void check_invalid_queries() {
         "tokens=1&seed=-1",
         "tokens=1&eos=-2",
         "tokens=1&stream=2",
+        "tokens=1&stop=",
+        "tokens=1&stop=-1",
+        "tokens=1&stop=1&stop=2",
+        "tokens=1&stop=1,",
         "tokens=1&",
     };
     for (const char* query : invalid) {

@@ -3,6 +3,7 @@
 #include "frontend/types.h"
 #include "runtime/sampler.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <stdexcept>
@@ -20,8 +21,8 @@ inline runtime::SamplerConfig sampler_config(const SamplingParams& sampling) {
 }
 
 // One token-ID generation sequence. Prompt chunks are appended with prefill(),
-// then each step() samples one token and advances the model until EOS or
-// max_new_tokens. The model must outlive the Session. The session is not
+// then each step() samples one token and advances the model until EOS, a
+// request stop token, or max_new_tokens. The model must outlive the Session. The session is not
 // thread-safe and must not be copied.
 //
 // Construction throws std::invalid_argument for invalid max_new_tokens,
@@ -40,11 +41,13 @@ public:
     using State = decltype(std::declval<const ModelT&>().new_state());
 
     Session(const ModelT& model, int max_new_tokens, std::int32_t eos_token,
-            const SamplingParams& sampling)
+            const SamplingParams& sampling,
+            const std::vector<std::int32_t>& stop_tokens = {})
         : model_(model),
           sampler_(sampler_config(sampling)),
           max_new_tokens_(max_new_tokens),
           eos_token_(eos_token),
+          stop_tokens_(stop_tokens),
           vocab_(static_cast<int>(model.config().vocab_size)),
           state_(model.new_state()),
           logits_(static_cast<std::size_t>(vocab_)) {
@@ -54,6 +57,9 @@ public:
         if (vocab_ <= 0) throw std::invalid_argument("vocab_size must be positive");
         if (eos_token_ < -1 || eos_token_ >= vocab_) {
             throw std::invalid_argument("eos_token is out of range");
+        }
+        if (!token_ids_in_range(stop_tokens_, vocab_)) {
+            throw std::invalid_argument("stop token is out of range");
         }
         tokens_.reserve(static_cast<std::size_t>(max_new_tokens_));
         logprobs_.reserve(static_cast<std::size_t>(max_new_tokens_));
@@ -99,14 +105,18 @@ public:
             sampled.token = sample.token;
             sampled.logprob = sample.logprob;
             sampled.hit_eos = eos_token_ >= 0 && sample.token == eos_token_;
+            const bool hit_stop = is_stop_token(stop_tokens_, sample.token);
             tokens_.push_back(sample.token);
             logprobs_.push_back(sample.logprob);
             sampled.done =
-                sampled.hit_eos ||
+                sampled.hit_eos || hit_stop ||
                 tokens_.size() >= static_cast<std::size_t>(max_new_tokens_);
             if (sampled.done) {
                 finished_ = true;
-                hit_eos_ = sampled.hit_eos;
+                terminal_ = sampled.hit_eos
+                                ? FinishReason::Eos
+                                : (hit_stop ? FinishReason::Stop
+                                            : FinishReason::MaxTokens);
             } else {
                 if (!model_.decode(sample.token, &state_, logits_.data(), error)) {
                     return fail(error, error != nullptr && !error->empty() ? *error
@@ -124,10 +134,11 @@ public:
     bool finished() const { return finished_; }
     bool failed() const { return failed_; }
     const std::string& error() const { return error_; }
-    bool hit_eos() const { return hit_eos_; }
+    // FinishReason::None until the sequence terminates.
+    FinishReason finish_reason() const { return terminal_; }
     int generated() const { return static_cast<int>(tokens_.size()); }
     // Tokens fed to the model. The final sampled token is not decoded when
-    // generation ends on EOS or max_new_tokens.
+    // generation ends on EOS, a stop token, or max_new_tokens.
     int position() const { return position_; }
     const std::vector<std::int32_t>& tokens() const { return tokens_; }
     const std::vector<float>& logprobs() const { return logprobs_; }
@@ -158,6 +169,7 @@ private:
     runtime::Sampler sampler_;
     int max_new_tokens_;
     std::int32_t eos_token_;
+    std::vector<std::int32_t> stop_tokens_;
     int vocab_;
     State state_;
     std::vector<float> logits_;
@@ -168,6 +180,6 @@ private:
     bool prompt_complete_ = false;
     bool finished_ = false;
     bool failed_ = false;
-    bool hit_eos_ = false;
+    FinishReason terminal_ = FinishReason::None;
 };
 }  // namespace instinct::frontend

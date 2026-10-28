@@ -202,7 +202,7 @@ void check_session(const Model& model) {
     CHECK(session.tokens() == tokens);
     CHECK(session.generated() == 4);
     CHECK(session.position() == 5);  // the final token is not decoded
-    CHECK(!session.hit_eos());
+    CHECK(session.finish_reason() == FinishReason::MaxTokens);
 
     StepResult step;
     CHECK(!session.step(&step, &error));
@@ -294,6 +294,74 @@ void check_cancel(const Model& model) {
     CHECK(partial->tokens.size() == 2);
     CHECK(partial->finish_reason == FinishReason::Cancelled);
     CHECK(produced == 2);
+}
+
+void check_stop_tokens(const Model& model) {
+    const std::int32_t prompt[2] = {1, 2};
+    GenerateRequest base{prompt, 2, 4, -1, {0.0f, 0, 1.0f, 7}};
+    std::string error;
+    const auto reference = generate(model, base, &error);
+    CHECK(reference.has_value());
+    CHECK(reference->tokens.size() == 4);
+
+    GenerateRequest request = base;
+    request.stop_tokens = {reference->tokens[1]};
+    const auto stopped = generate(model, request, &error);
+    CHECK(stopped.has_value());
+    CHECK(stopped->tokens.size() == 2);
+    CHECK(stopped->tokens[1] == reference->tokens[1]);
+    CHECK(stopped->finish_reason == FinishReason::Stop);
+
+    // EOS wins when the same token is configured as both.
+    request.eos_token = reference->tokens[1];
+    const auto eos = generate(model, request, &error);
+    CHECK(eos.has_value());
+    CHECK(eos->tokens.size() == 2);
+    CHECK(eos->finish_reason == FinishReason::Eos);
+
+    // The streaming driver stops at the same token.
+    request.eos_token = -1;
+    int steps = 0;
+    const auto streamed = generate_stream(
+        model, request,
+        [&](const StepResult&) {
+            ++steps;
+            return true;
+        },
+        &error);
+    CHECK(streamed.has_value());
+    CHECK(streamed->tokens.size() == 2);
+    CHECK(streamed->finish_reason == FinishReason::Stop);
+    CHECK(steps == 2);
+
+    GenerateRequest invalid = base;
+    invalid.stop_tokens = {9999};
+    CHECK(!generate(model, invalid, &error).has_value());
+
+    // The speculative driver must agree on the stop token and on the final
+    // StepResult.done flag.
+    {
+        const auto plain = instinct::frontend::generate_speculative(model, base, &error);
+        CHECK(plain.has_value());
+        CHECK(plain->tokens.size() == 4);
+        GenerateRequest spec = base;
+        spec.stop_tokens = {plain->tokens[1]};
+        int steps = 0;
+        bool last_done = false;
+        const auto spec_result = instinct::frontend::generate_speculative_stream(
+            model, spec,
+            [&](const StepResult& step) {
+                ++steps;
+                last_done = step.done;
+                return true;
+            },
+            &error);
+        CHECK(spec_result.has_value());
+        CHECK(spec_result->tokens.size() == 2);
+        CHECK(spec_result->finish_reason == FinishReason::Stop);
+        CHECK(steps == 2);
+        CHECK(last_done);
+    }
 }
 
 void check_sampling(const Model& model) {
@@ -406,6 +474,7 @@ int main() {
         check_session(*model);
         check_stream(*model);
         check_cancel(*model);
+        check_stop_tokens(*model);
         check_sampling(*model);
         check_speculative_generate(*model);
         check_errors(*model, config);

@@ -254,6 +254,10 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
             return false;
         }
     }
+    if (!instinct::frontend::token_ids_in_range(request.stop_tokens, vocab)) {
+        *error = "stop token is out of range";
+        return false;
+    }
     return true;
 }
 
@@ -267,8 +271,11 @@ struct GenerationTask {
 
 inline instinct::frontend::GenerateRequest make_request(
     const instinct::frontend::GenerateQuery& query, int prefill_chunk) {
-    return {query.tokens.data(), static_cast<int>(query.tokens.size()),
-            query.max_new_tokens, query.eos_token, query.sampling, prefill_chunk};
+    instinct::frontend::GenerateRequest request{
+        query.tokens.data(), static_cast<int>(query.tokens.size()),
+        query.max_new_tokens, query.eos_token, query.sampling, prefill_chunk};
+    request.stop_tokens = query.stop_tokens;
+    return request;
 }
 
 // Bounded FIFO between connection threads and the single generation executor.

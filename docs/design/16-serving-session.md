@@ -15,7 +15,8 @@
 ```cpp
 // Throws std::invalid_argument for invalid config or sampling parameters.
 Session(const ModelT& model, int max_new_tokens, int32_t eos_token,
-        const SamplingParams& sampling);
+        const SamplingParams& sampling,
+        const std::vector<int32_t>& stop_tokens = {});
 
 // prompt 可分块；只有 end_of_prompt=true 的 chunk 计算 logits。
 bool prefill(const int32_t* tokens, int seq, bool end_of_prompt,
@@ -26,7 +27,7 @@ bool step(StepResult* result, std::string* error = nullptr);
 bool finished() const;                // normal end or failure
 bool failed() const;                  // sticky model/sampler failure
 const std::string& error() const;
-bool hit_eos() const;
+FinishReason finish_reason() const;    // None until the sequence ends
 int generated() const;
 int position() const;                 // tokens fed to the model
 const std::vector<int32_t>& tokens() const;
@@ -59,9 +60,11 @@ std::optional<GenerateResult> generate_stream(
 获得 prefill/decode 取消。`GenerateRequest::cancel` 是可选的请求级
 predicate，在每个 prefill chunk 之前与每个 decode step 之前检查；返回 true 时停止并
 报告 `FinishReason::Cancelled`（prefill 阶段取消时 tokens 为空）。`GenerateResult.finish_reason` 是
-`FinishReason {None, Eos, MaxTokens, Cancelled}`；`generate` 是 callback 恒 true 的
-one-shot 包装，供 CLI/tests 使用。`generate_speculative_stream` / `generate_speculative`
-是 greedy-only 的 MTP draft driver，保持同样的 EOS/streaming/cancel 语义；它要求
+`FinishReason {None, Eos, Stop, MaxTokens, Cancelled}`。stop token 是 post-sampling
+终止条件：采样到列表中的 token 时停止、把它计入结果，报告 `FinishReason::Stop`；同一
+token 也是 EOS 时按 EOS 处理。`generate_speculative_stream` / `generate_speculative`
+是 greedy-only 的 MTP draft driver，保持同样的 EOS/stop/streaming/cancel 语义与
+`StepResult.done`；它要求
 model 暴露 `Snapshot` 与 `speculative_step`（`Model`、`DeviceModel` 都有）。server
 可直接持有每 request 一个 Session 以使用 chunked prefill 与 step 级控制。
 
@@ -69,7 +72,8 @@ model 暴露 `Snapshot` 与 `speculative_step`（`Model`、`DeviceModel` 都有�
 
 `instinct-cli --stream` 使用 `generate_stream`，每个 token 立即打印
 `stream: <token> <logprob> [done]` 并 flush stdout；最终打印完整 tokens/logprobs 与
-finish reason。`--backend cpu|cuda` 同样适用于 `--logits-out`。
+finish reason。`--backend cpu|cuda` 同样适用于 `--logits-out`。`--stop-ids ID,ID`
+为生成加入额外的 stop token。
 `--benchmark N` 在 prefill 后计时 N 个 decode step，输出 `prefill_s` 与
 `decode_tokens_per_s`，供性能 baseline 使用。`--speculative` 切到 greedy MTP
 draft；此时 `--benchmark N` 计时 N 个生成 token（两 token/step，奇数 N 补一个
@@ -88,7 +92,7 @@ GET  /stats
 GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
                   [&top_p=1][&seed=0][&penalty_last_n=0][&penalty_repeat=1]
                   [&penalty_freq=0][&penalty_present=0]
-                  [&eos=<GGUF EOS>][&stream=0]
+                  [&eos=<GGUF EOS>][&stop=id,id][&stream=0]
 ```
 
 - query 值是明文数字/逗号列表，不做 percent-decoding；POST body 只在 target 的 query
@@ -111,11 +115,13 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   completed + cancelled + failed + queue_depth + active` 在静止状态下成立；并发快照在
   admission→push、pop→guard 构造、active--→outcome++ 的窗口内会偏差，每个未完成
   request 贡献 1。
-- 非 stream 返回 `application/json`，finish reason 只可能是 `eos` 或 `max_tokens`：
+- 非 stream 返回 `application/json`，finish reason 是 `eos` / `stop` / `max_tokens`
+  （采样到 `stop` 列表中的 token 时停止并把它计入结果；同一 token 也是 EOS 时按
+  `eos`）：
   `{"tokens":[...],"logprobs":[...],"finish_reason":"..."}`。
 - `stream=1` 返回 `text/event-stream`；每个 token 一个
   `data: {"token":...,"logprob":...,"done":...}`，最后
-  `data: {"finish_reason":"eos|max_tokens|cancelled"}`。写客户端失败时 callback 返回
+  `data: {"finish_reason":"eos|stop|max_tokens|cancelled"}`。写客户端失败时 callback 返回
   false，generation 记为 `cancelled`；generation 中途错误发
   `data: {"error":"generation failed"}`。
 - HTTP/1.1 连接默认 keep-alive：`/health`、`/stats` 与非 stream 的 `/generate` 复用同一 TCP
@@ -197,8 +203,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `GenerateRequest::cancel` 在每个 chunk/step 前被检查，长 prompt 最多再跑完当前
   128-token chunk。半关闭（`shutdown(SHUT_WR)`）按断连处理，客户端需保留读端直到
   响应结束。
-- `position()` 由 Session 自己维护：prefill 加 seq，成功 decode 加 1；max_new_tokens
-  或 EOS 结束时最后采样的 token 没有 decode，因此比 prompt+generated 少 1。
+- `position()` 由 Session 自己维护：prefill 加 seq，成功 decode 加 1；EOS、stop token
+  或 max_new_tokens 结束时最后采样的 token 没有 decode，因此比 prompt+generated 少 1。
 - 只支持 token-ID；tokenizer/chat template 接入前，外部客户端不能直接给文本。
 
 ## Rejected alternatives
@@ -210,6 +216,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 | Session 内加锁/线程安全 | state 属于一条 sequence；并发应由每请求一个 Session + scheduler 负责 |
 | server 层 mutex 串行 generation | 无法把 admission 与执行分离，慢客户端会在持锁期间写 SSE；改用 bounded FIFO + 单 executor |
 | callback 返回 void | 调用方无法主动停止，serving 无法取消 |
+| 在 sampler 内屏蔽 stop token | stop 是 post-sampling 终止条件；mask 会改变采样分布，终止语义应统一在 Session/driver 层 |
 | server 直接持有 Session 跑循环以取得取消控制 | 需要复制 driver 循环并绕过 `GenerateRequest::cancel`；取消改由 request 级 predicate 表达 |
 
 ## OPEN

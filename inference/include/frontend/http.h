@@ -306,6 +306,7 @@ struct GenerateQuery {
     std::int32_t eos_token = -1;
     SamplingParams sampling;
     bool stream = false;
+    std::vector<std::int32_t> stop_tokens;
 };
 
 inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
@@ -326,6 +327,7 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
     bool penalty_freq_seen = false;
     bool penalty_present_seen = false;
     bool stream_seen = false;
+    bool stop_seen = false;
 
     auto fail = [&](const char* message) {
         if (error != nullptr) *error = message;
@@ -425,6 +427,10 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
                 return fail("invalid penalty_present");
             }
             result.sampling.penalty_present = static_cast<float>(parsed);
+        } else if (key == "stop") {
+            if (stop_seen) return fail("duplicate stop");
+            stop_seen = true;
+            if (!parse_tokens(value, &result.stop_tokens)) return fail("invalid stop");
         } else if (key == "stream") {
             if (stream_seen) return fail("duplicate stream");
             stream_seen = true;

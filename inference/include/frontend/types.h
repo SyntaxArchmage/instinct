@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -26,17 +27,32 @@ inline bool is_greedy(const SamplingParams& params) {
            params.penalty_freq == 0.0f && params.penalty_present == 0.0f;
 }
 
+// True when `token` appears in a request's stop-token list.
+inline bool is_stop_token(const std::vector<std::int32_t>& tokens,
+                          std::int32_t token) {
+    return std::find(tokens.begin(), tokens.end(), token) != tokens.end();
+}
+
+// True when every token ID fits in [0, vocab).
+inline bool token_ids_in_range(const std::vector<std::int32_t>& tokens,
+                               std::int64_t vocab) {
+    return std::all_of(tokens.begin(), tokens.end(), [vocab](std::int32_t token) {
+        return token >= 0 && token < vocab;
+    });
+}
+
 // One sampled token plus whether it terminated the sequence.
 struct StepResult {
     std::int32_t token = 0;
     float logprob = 0.0f;
     bool hit_eos = false;  // this token is the configured EOS
-    bool done = false;     // hit_eos or max_new_tokens reached
+    bool done = false;     // hit_eos, a stop token, or max_new_tokens reached
 };
 
 enum class FinishReason {
     None,
     Eos,
+    Stop,  // a request-specified stop token
     MaxTokens,
     Cancelled,
 };
@@ -50,6 +66,7 @@ struct GenerateResult {
 inline const char* finish_reason_name(FinishReason reason) {
     switch (reason) {
         case FinishReason::Eos: return "eos";
+        case FinishReason::Stop: return "stop";
         case FinishReason::MaxTokens: return "max_tokens";
         case FinishReason::Cancelled: return "cancelled";
         case FinishReason::None: break;

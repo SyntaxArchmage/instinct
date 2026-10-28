@@ -57,6 +57,9 @@ struct GenerateRequest {
     // and before each decode step; true stops the request and reports
     // FinishReason::Cancelled. Must not throw.
     std::function<bool()> cancel{};
+    // Extra stop tokens; the matching token is included in the result and
+    // reports FinishReason::Stop (EOS wins when both match).
+    std::vector<std::int32_t> stop_tokens{};
 };
 
 inline bool validate_request(const GenerateRequest& request, std::string* error) {
@@ -109,7 +112,7 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
     std::optional<Session<ModelT>> session;
     try {
         session.emplace(model, request.max_new_tokens, request.eos_token,
-                        request.sampling);
+                        request.sampling, request.stop_tokens);
     } catch (const std::exception& exception) {
         if (error != nullptr) *error = exception.what();
         return std::nullopt;
@@ -133,13 +136,8 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
     GenerateResult result;
     result.tokens = session->tokens();
     result.logprobs = session->logprobs();
-    if (session->hit_eos()) {
-        result.finish_reason = FinishReason::Eos;
-    } else if (session->finished()) {
-        result.finish_reason = FinishReason::MaxTokens;
-    } else {
-        result.finish_reason = FinishReason::Cancelled;
-    }
+    result.finish_reason = session->finished() ? session->finish_reason()
+                                               : FinishReason::Cancelled;
     return result;
 }
 
@@ -163,6 +161,10 @@ std::optional<GenerateResult> generate_speculative_stream(
     const int vocab = static_cast<int>(model.config().vocab_size);
     if (request.eos_token >= vocab) {
         if (error != nullptr) *error = "eos_token is out of range";
+        return std::nullopt;
+    }
+    if (!token_ids_in_range(request.stop_tokens, vocab)) {
+        if (error != nullptr) *error = "stop token is out of range";
         return std::nullopt;
     }
     auto state = model.new_state();
@@ -208,23 +210,24 @@ std::optional<GenerateResult> generate_speculative_stream(
             generated.push_back(token);
             logprobs.push_back(0.0f);
             const bool eos = token == request.eos_token;
+            const bool stopped = is_stop_token(request.stop_tokens, token);
             const bool maxed =
                 static_cast<int>(generated.size()) == request.max_new_tokens;
-            const StepResult step{token, 0.0f, eos, eos || maxed};
+            const FinishReason terminal =
+                eos ? FinishReason::Eos
+                    : (stopped ? FinishReason::Stop
+                               : (maxed ? FinishReason::MaxTokens
+                                        : FinishReason::None));
+            const StepResult step{token, 0.0f, eos,
+                                  terminal != FinishReason::None};
             if (!on_token(step)) {
-                finish = eos ? FinishReason::Eos
-                             : (maxed ? FinishReason::MaxTokens
-                                      : FinishReason::Cancelled);
+                finish = terminal == FinishReason::None ? FinishReason::Cancelled
+                                                        : terminal;
                 stop = true;
                 break;
             }
-            if (eos) {
-                finish = FinishReason::Eos;
-                stop = true;
-                break;
-            }
-            if (maxed) {
-                finish = FinishReason::MaxTokens;
+            if (terminal != FinishReason::None) {
+                finish = terminal;
                 stop = true;
                 break;
             }

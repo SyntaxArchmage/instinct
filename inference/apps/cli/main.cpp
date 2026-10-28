@@ -42,6 +42,7 @@ struct RunOptions {
     double penalty_repeat = 1.0;
     double penalty_freq = 0.0;
     double penalty_present = 0.0;
+    std::vector<std::int32_t> stop_ids;
 };
 
 void usage() {
@@ -59,6 +60,7 @@ void usage() {
         "  --penalty-freq V     frequency penalty (default 0 = disabled)\n"
         "  --penalty-present V  presence penalty (default 0 = disabled)\n"
         "  --eos ID             default: model EOS; -1 disables\n"
+        "  --stop-ids ID,ID     extra stop tokens (finish_reason=stop)\n"
         "  --stream             print each generated token as it is sampled\n"
         "  --logits-out FILE    dump last-token logits and exit (parity mode)\n"
         "  --tokens-out FILE    generate greedily and dump the token IDs (parity)\n"
@@ -235,11 +237,12 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         static_cast<float>(options.penalty_freq),
         static_cast<float>(options.penalty_present)};
     if (dump_tokens) sampling.temperature = 0.0f;
-    const instinct::frontend::GenerateRequest request{
+    instinct::frontend::GenerateRequest request{
         tokens.data(), static_cast<int>(tokens.size()),
         static_cast<int>(options.max_new_tokens),
         static_cast<std::int32_t>(options.eos_token), sampling,
         static_cast<int>(options.prefill_chunk)};
+    request.stop_tokens = options.stop_ids;
     const auto print_step = [](const instinct::frontend::StepResult& step) {
         std::printf("stream: %d %.6f%s\n", step.token, step.logprob,
                     step.done ? " done" : "");
@@ -309,6 +312,9 @@ int main(int argc, char** argv) {
             tokens.clear();
             if (!parse_tokens(value(), &tokens)) return invalid();
             tokens_set = true;
+        } else if (std::strcmp(option, "--stop-ids") == 0) {
+            options.stop_ids.clear();
+            if (!parse_tokens(value(), &options.stop_ids)) return invalid();
         } else if (std::strcmp(option, "--max-new-tokens") == 0) {
             if (!parse_long(value(), 1, 1 << 20, &options.max_new_tokens)) {
                 return invalid();
