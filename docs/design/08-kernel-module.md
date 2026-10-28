@@ -227,7 +227,14 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   **已测的死路**（避免重复投入）：(a) 把 8-token activation tile 预载进 shared
   memory、让 block 内 8 warp 共享，实测 0.88–0.94x——x 虽然重复读，但 L2 能吸收，
   瓶颈不在这里；(b) Q5_K 的 K lane path 提到 Tokens=8（2 blocks/SM、128 regs）
-  实测 0.82x 且 40 B spill，prefill 的 K-quant 继续走 lane-per-element。
+  实测 0.82x 且 40 B spill，prefill 的 K-quant 继续走 lane-per-element；
+  (c) int8 tensor-core（`mma.sync.m16n8k32.row.col.s32.s8.s8.s32`）Q4_0 prefill：
+  fragment layout 已用 probe 实测确认（A: row=group，k=tid*4 与 16+tid*4；B:
+  col=group，k=tid*4 与 16+tid*4；Q4_0 低 nibble 是 k 0..15、高 nibble 是 k 16..31），
+  synthetic parity 全过，但在现有 8-token tile 下 m16 的后 8 行恒零、warp 数减半，
+  prefill 0.396 → 0.498 s（257 vs 323 t/s）；每 32-block 的 scale load 还有 8×（d）/
+  4×（s）冗余。要让它有意义需要 **16-token prefill tile**（吃满 M、每个 warp 128
+  个输出、scale 冗余减半），并为此加 16→8→4→2→1 的 dispatch；未落地前不采用。
   结论：当前 tile 的数据复用已经用尽，instruction 数（每 weight 的 nibble 解包 +
   int→float + scale/bias FMA，约 3 条/元素）才是瓶颈，继续加复用没有收益。
   decode 的 profile（128-token prompt，nsys，每 token）：Q4_0 linear 12.5 ms、Q5_K
