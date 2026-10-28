@@ -4,18 +4,51 @@
 #include "gguf_fixture.h"
 #include "kernel/ops.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace {
+// The CUDA Q4_0 full prefill tiles quantize their activations to int8 with one
+// scale per 32-element block before the dp4a dot; the 4-token half tile and the
+// 1..3-token tail keep f32. The CPU reference therefore sees quantized rows for
+// the full tiles and raw rows elsewhere, while the device gets the raw input, so
+// the kernel's own quantizer is part of what the comparison checks. Every test
+// sequence fits in one chunk, so the full-tile prefix starts at row 0.
+constexpr int kPrefillTile = 8;
+constexpr int kQ8Block = static_cast<int>(instinct::kernel::kQ8_0BlockSize);
+
+// Rounds half to even, matching __float2int_rn in the kernel.
+std::vector<float> effective_input(std::int32_t type, int seq, int in_dim,
+                                   const std::vector<float>& raw) {
+    std::vector<float> x = raw;
+    if (type != instinct::test::kQ4_0) return x;
+    const std::size_t full_values =
+        static_cast<std::size_t>(seq - seq % kPrefillTile) * in_dim;
+    for (std::size_t block = 0; block < full_values; block += kQ8Block) {
+        float max_abs = 0.0f;
+        for (int i = 0; i < kQ8Block; ++i) {
+            max_abs = std::max(max_abs, std::fabs(x[block + i]));
+        }
+        const float scale = max_abs / 127.0f;
+        const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+        for (int i = 0; i < kQ8Block; ++i) {
+            x[block + i] = std::nearbyint(x[block + i] * inv) * scale;
+        }
+    }
+    return x;
+}
+
 void check_parity(const instinct::test::Bytes& weight, std::int32_t type, int out_dim,
                   int in_dim, int seq, const char* name) {
     const std::vector<float> x =
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
+    const std::vector<float> reference = effective_input(type, seq, in_dim, x);
     std::vector<float> expected(static_cast<std::size_t>(seq) * out_dim);
-    CHECK(instinct::kernel::linear(weight.data(), type, x.data(), seq, out_dim, in_dim,
-                                   expected.data()));
+    CHECK(instinct::kernel::linear(weight.data(), type, reference.data(), seq, out_dim,
+                                   in_dim, expected.data()));
 
     instinct::test::DeviceBuffer device_weight;
     instinct::test::DeviceBuffer device_x;
@@ -42,6 +75,7 @@ void check_epilogue(const instinct::test::Bytes& weight, std::int32_t type, int 
                     int in_dim, int seq, EpilogueMode mode, const char* name) {
     const std::vector<float> x =
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
+    const std::vector<float> reference = effective_input(type, seq, in_dim, x);
     const std::vector<float> extra =
         instinct::test::pattern(static_cast<std::size_t>(seq) * out_dim, 3, 5, 17);
     const std::vector<float> bias =
@@ -49,8 +83,8 @@ void check_epilogue(const instinct::test::Bytes& weight, std::int32_t type, int 
     const std::vector<float> scale =
         instinct::test::pattern(static_cast<std::size_t>(out_dim), 5, 2, 11);
     std::vector<float> expected(static_cast<std::size_t>(seq) * out_dim);
-    CHECK(instinct::kernel::linear(weight.data(), type, x.data(), seq, out_dim, in_dim,
-                                   expected.data()));
+    CHECK(instinct::kernel::linear(weight.data(), type, reference.data(), seq, out_dim,
+                                   in_dim, expected.data()));
     for (std::size_t i = 0; i < expected.size(); ++i) {
         const std::size_t column = i % static_cast<std::size_t>(out_dim);
         switch (mode) {

@@ -61,7 +61,7 @@ rope table 缓存、
 `conv1d_silu` / merged Q/K L2）：
 - llama.cpp：`llama-bench -ngl 999 -fa on -ctk f16 -ctv f16 -p 128 -n 0 -r 1`
   为 prefill 1924.8 t/s；`-p 0 -n 16 -d 128 -r 1` 为 decode 72.2 t/s（depth 128）。
-- instinct CUDA backend：prefill 237.0 t/s（128/0.540 s，CHUNK=64）、decode 49.2 t/s
+- instinct CUDA backend：prefill 323 t/s（128/0.396 s，CHUNK=64）、decode 49.2 t/s
   （decode 该次测量是在未提交的工作树上得到的，meta 记为 `dirty: true`）。
 
 当前 CUDA 路径仍是 bring-up（无 flash attention、8-token linear weight reuse），
@@ -73,9 +73,10 @@ decode split-KV attention，44.3 → 46.4 来自 Q5_K 的 Tokens=1 lane mapping�
 46.4 → 47.3 来自 linear_residual epilogue，47.3 → 48.2 来自 silu_mul 折进
 linear/rms_norm 写回，48.2 → 48.6 来自 GDN beta/alpha 折进 linear epilogue，
 prefill 110.3 → 116.8 t/s 来自 8-token prefill tile；116.8 → 237.0 t/s 来自 prefill
-tile 的 4-row warp tiling（同一份 activation 复用给 4 个 output row；decode 始终
-seq=1，只走 Rows=1，不受影响；当前 ~49 t/s，与上一轮 48.6 的差异在 run-to-run 漂移
-范围内）。rope table cache 只省掉每个 chunk 一次的 host 生成与 H2D（decode 每
+tile 的 4-row warp tiling（同一份 activation 复用给 4 个 output row）；237.0 → 323 t/s
+来自 Q4_0 prefill 全 tile 的 int8 dp4a（量化 activation；engine 内部 cpu↔cuda 的对比
+从 1e-4 改为 tolerance）。decode 始终 seq=1，只走 Rows=1，不受影响；当前 ~49 t/s，
+与上一轮 48.6 的差异在 run-to-run 漂移范围内。rope table cache 只省掉每个 chunk 一次的 host 生成与 H2D（decode 每
 token `past` 都变，不命中），对 decode 无贡献。这组数字用于跟踪优化，不作公平性能结论；同参数对比用
 `compare_throughput.sh`。
 

@@ -118,9 +118,11 @@ fused op 在测量证明需要后再加。
 - `ik_stream` 是 opaque handle；CPU 后端忽略。
 - 算子内部**不分配内存**（CPU backend 初始化 thread pool 的一次性分配除外）；
   `attention` / `gdn_step` 的 workspace 由调用方提供，`linear` 的 per-block buffer 在
-  栈上。后续可能由 runtime 统一传 workspace。CUDA attention 的 online softmax 不需要
-  CPU 的 kv_len scratch，但 decode split-KV 需要 partials scratch；C ABI 是否保留
-  workspace 参数待定（见 OPEN）。
+  栈上。**唯一例外**是 CUDA `linear` 的 Q4_0 dp4a q8 workspace：thread-local、
+  按需增长（见 §5），因为 C ABI 还没有 workspace 参数；runtime scratch allocator
+  落地后应迁到 session/context。后续可能由 runtime 统一传 workspace。CUDA attention
+  的 online softmax 不需要 CPU 的 kv_len scratch，但 decode split-KV 需要 partials
+  scratch；C ABI 是否保留 workspace 参数待定（见 OPEN）。
 - 错误：C ABI 返回 `ik_status`；C++ host API 在 `IK_OK` 之外抛异常。
 
 ### 7. 数值与测试
@@ -207,6 +209,18 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   收 row 复用没有收益且会降 occupancy（实测 Rows=2 单 kernel 1.06x，但 registers
   45→55 把占用从 5 blocks/SM 压到 4，整模型 decode 49.2 → 49.1 t/s，净收益为零，
   未采纳）。K-quant（Q5_K/Q6_K）保持 lane-per-element，尚未行复用。
+  **Q4_0 的 prefill 全 tile 走 int8 dp4a**（已决定的量化 activation 路径）：
+  chunk 的 activation 先按 32-element block 量化成 int8（每 block 一个 float
+  scale，`quantize_q8_kernel`），权重 nibble 用 `__vsub4` 一次减 8 变成 signed
+  int8，内层每个 output row 每个 token 两条 `__dp4a`，结果乘
+  `weight_scale * act_scale` 累加。量化 kernel 一个 thread 处理一个 32-block，
+  load/store 都向量化（8 个 float4 / 2 个 int4）。q8 缓冲是 thread-local workspace
+  （按需 `cudaMalloc`，容量翻倍增长），与 `DeferSync` 的单 stream/单 forward 契约
+  一致；这是 §6「算子内部不分配内存」的唯一例外。只量化 full tile 覆盖的行，
+  half tile 与 1..3 token tail 仍走 f32（那里 dp4a 只有 ~1.1x）。27B 128-token
+  prefill 237.0 → 323 t/s（Q4_0 主导矩阵单 kernel 1.6x）。数值上 activation 量化误差
+  ≤ block_max/254 每元素，与 llama.cpp 的量化 activation 路径同类，实测与 pinned
+  reference 的 logits 差（0.23–1.76）与 f32 路径（0.23–2.09）同量级、多数长度更小。
   **已测的死路**（避免重复投入）：(a) 把 8-token activation tile 预载进 shared
   memory、让 block 内 8 warp 共享，实测 0.88–0.94x——x 虽然重复读，但 L2 能吸收，
   瓶颈不在这里；(b) Q5_K 的 K lane path 提到 Tokens=8（2 blocks/SM、128 regs）
@@ -414,8 +428,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - 单一 `active_backend` 是全局状态：测试需要显式切换，进程内不能同时用两个 backend。
 - `nullptr` 回退是 per-call 分支，成本可忽略；代价是回退不够显式（用计数器/日志弥补）。
 - C ABI 一旦发布要稳定；代价是签名演进需要版本化。
-- 算子内部不分配内存意味着 `attention` / `gdn_step` 的 scratch 由调用方管理；`linear`
-  不需要 workspace。CUDA attention 的 online softmax 不需要 scratch，decode split-KV
+- 算子内部不分配内存意味着 `attention` / `gdn_step` 的 scratch 由调用方管理；
+  `linear` 不需要 caller 提供的 workspace，但 CUDA Q4_0 dp4a 内部持有一个
+  thread-local q8 缓冲（§6 的例外）。CUDA attention 的 online softmax 不需要 scratch，decode split-KV
   的 partials 由 block workspace 提供；warp-per-(query, head) 不复用 K/V：prefill 的
   K/V 读取量随 q tile 放大。
 - device block composition 的 sync 代价：`DeviceModel::forward` 用外层 `DeferSync`
@@ -442,9 +457,15 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   stream，multi-session/stream policy 落地时要显式传 stream/context。
 - CUDA `linear` 的 2–3 token tail 仍走 T=1 launch（MTP/speculative verify 未单独
   优化；CPU linear tile 见 [15](15-attention-gdn-quantized-views.md) OPEN）。
-- CUDA dp4a 的落地细节（已定方向，未实现）：activation 的 per-block scale 存放
-  位置与 workspace ownership、dp4a 与现有 lane layout 的映射、以及它替换 CUDA
-  `linear` 主路径后 tolerance 与 top-1 判据怎样重定（CPU f32 oracle 不变）。
+- CUDA dp4a 的覆盖面：目前只有 Q4_0 的 prefill 全 tile（Q4_1/Q5_K/Q6_K 与所有
+  1..3 token 的 tile 仍是 f32）。把 Q4_1 的 min 项（`d*q + m` 需要每 block 的
+  `Σa`）和 K-quant 的 6-bit 布局接进 dp4a、以及 decode（seq=1）是否值得量化
+  activation，都未定。
+- activation 量化的复用：量化按 linear call 做，同一份 normed activation 送给
+  q/k/v/gate 或 gate/up 时会被重复量化（一个 chunk 308 次 Q4_0 call、约 146 份唯一
+  activation）。是加 `linear_q8` 预量化入口、在 rms_norm epilogue 里量化，还是
+  按 tensor 缓存，未定；q8 workspace 的所有权/生命周期也要随 runtime allocator 一起
+  决定（CUDA graph capture 需要固定地址）。
 - Q4_0 的 18-byte block stride 只保证 qs 2-byte 对齐（Q4_1 的 4-byte 起点已经对齐）；
   upload 时把 Q4_0 重排成 d/qs 两个 plane 可以让每 lane 用一条 4-byte load 取代当前
   两条 2-byte，但需要决定 weight layout 的 ownership 与 embedding 的共享方式，

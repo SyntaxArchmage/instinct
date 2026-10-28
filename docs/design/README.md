@@ -28,6 +28,7 @@
 ## Open questions
 
 - CUDA backend 的 allocator/stream、weight streaming 与 `DeferSync` stream ownership（见 08）？
+- CUDA linear 的 dp4a 覆盖面、activation 量化的复用与 q8 workspace ownership（见 08）？
 - CUDA attention 的 prefill K/V 复用、GDN token-serial prefill 与 RoPE table
   cross-forward cache（见 08）？
 - attention/gdn_step 的 C ABI 形状（见 08）？

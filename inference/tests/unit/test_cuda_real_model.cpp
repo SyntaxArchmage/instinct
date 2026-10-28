@@ -68,8 +68,11 @@ void check_real_model() {
     const auto prefill_diff = logits_diff(device_logits, cpu_logits);
     std::printf("real CUDA model prefill: seq=%d max_abs=%.6g max_rel=%.6g\n", seq,
                 prefill_diff.first, prefill_diff.second);
+    // Prefill runs the Q4_0 tiles through int8 dp4a (quantized activations), so
+    // the comparison is a tolerance against the exact-f32 CPU path rather than
+    // bitwise: measured max_abs 0.084 and max_rel 0.073 at nine tokens.
     instinct::test::expect_close(device_logits, cpu_logits, "cuda real model prefill",
-                                 1e-3, 1e-3);
+                                 0.3, 0.2);
     const std::int32_t expected_token = static_cast<std::int32_t>(
         std::max_element(cpu_logits.begin(), cpu_logits.end()) - cpu_logits.begin());
 
@@ -83,8 +86,10 @@ void check_real_model() {
     const auto decode_diff = logits_diff(device_logits, cpu_logits);
     std::printf("real CUDA model decode: max_abs=%.6g max_rel=%.6g\n",
                 decode_diff.first, decode_diff.second);
+    // The decode step itself is exact f32, but its state was built by the dp4a
+    // prefill, so the difference carries over: measured max_abs ~0.05.
     instinct::test::expect_close(device_logits, cpu_logits, "cuda real model decode",
-                                 1e-3, 1e-3);
+                                 0.15, 0.1);
     CHECK(device_state.length == seq + 1);
     CHECK(cpu_state.length == seq + 1);
 

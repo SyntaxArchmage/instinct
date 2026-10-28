@@ -212,7 +212,8 @@ build-bench/benchmark/benchmark-tool compare \
 
 reference 的构建被钉在 `benchmark/CMakeLists.txt`（E2E 子树强制 `CMAKE_BUILD_TYPE=Release`
 与 `GGML_NATIVE=ON`），`llama-logits` 打印它自己的 `llama_build:`。下表就是这个
-pinned Release reference 的读数：
+pinned Release reference 的读数；engine 侧是 **dp4a 之前**的 f32 CUDA，`eng cpu↔cuda`
+列与下面的 8e-5 读数只对 f32 CUDA 成立，dp4a 之后的内部读数见验收口径第 1 条：
 
 | tokens | top1 (engine / ref) | margin (engine / ref) | eng cpu↔cuda max_abs | eng↔ref max_abs | KL eng cpu↔cuda | KL eng↔ref |
 |---|---|---|---|---|---|---|
@@ -230,21 +231,30 @@ BACKEND=cuda INFERENCE_BUILD_DIR=build-cuda \
 
 读数：
 
-- engine 自己的 CPU 与 CUDA 在所有长度上 max_abs ≤ 8e-5、KL ≤ 1e-9，比跨实现差异
-  （0.23 起）小 4 个数量级；chunked prefill 与单批 forward 在 CPU 上 byte-identical，
-  在 CUDA 上只在 chunk=1 时差 4.8e-6（单 token tile 的 reduction 顺序）。所以长 prompt
-  的差异不是 engine 的 KV/GDN state 延续或分块逻辑。
+- 在 f32 CUDA（dp4a 之前）上，engine CPU 与 CUDA 在所有长度上 max_abs ≤ 8e-5、
+  KL ≤ 1e-9，chunked prefill 与单批 forward 在 CPU 上 byte-identical、在 CUDA 上
+  只在 chunk=1 时差 4.8e-6（单 token tile 的 reduction 顺序），所以当时长 prompt 的
+  差异不是 KV/GDN state 延续或分块逻辑。dp4a 之后这条内部判据不再成立（见下面第 1
+  条）：内部差异由 activation 量化主导，要单独验证 chunking/state 需回到 CPU 或
+  f32 CUDA。
 - engine↔ref 的 max_abs 在 0.23–2.09 之间随 prompt 变化，但 top-1 与 margin 在全部
-  长度上都一致；KL 在 7e-4–9e-2。这是两套完全不同实现（量化 activation vec_dot vs
-  dequantized/fused dot、不同的 GDN/attention、不同 build）的正常量级。
+  长度上都一致；KL 在 7e-4–9e-2。这是几套不同实现（llama.cpp 的量化 activation
+  vec_dot、engine CPU 的 dequantized dot、engine CUDA 的 dp4a/f32 混合路径，以及
+  不同的 GDN/attention 与 build）之间的正常量级。
 - 同一批 prompt 上，**llama.cpp 自身**也有 0.17–1.67 的 spread：CPU -O2 vs -O3、
   同一 Release 的 CPU vs CUDA、以及两个独立 build tree。跨实现的 0.23–2.09 落在这个
   区间内，因此它不是 engine 单方面的偏差。
 
 因此验收口径按层次写：
 
-1. engine 内部（cpu vs cuda）：`max_abs ≤ 1e-4`、KL ≤ 1e-8，超限即视为 bug。当前没有
-   自动检查，靠对同一 prompt 跑两个 backend 后比 dump。
+1. engine 内部（cpu vs cuda）：CPU 是 exact-f32 oracle，CUDA 的 Q4_0 prefill 走 int8
+   dp4a（见 [08](08-kernel-module.md) §5），所以内部一致性从 `≤ 1e-4` 改为 tolerance：
+   实测 4/64/128 token 上 `max_abs` 1.9e-5 / 0.146 / 0.135，9-token real-model 为
+   0.084（4-token prompt 没有 full tile，仍走 f32）；argmax 全部一致。CUDA 的 decode
+   step 本身是 f32，但它继承 prefill 造出的 state（9-token prompt 上 decode 与 CPU
+   差 0.053）。**top-1 一致仍是硬判据**，`max_abs` 只作为量级监控。op-level 的
+   `test_cuda_linear` 仍用 1e-4：它的 reference 对 full tile 行同样做 int8 量化，
+   比较的是 dp4a 整数路径本身。
 2. engine↔ref：`benchmark-tool` 只有 `--top1`（argmax + margin）与 atol，没有 KL /
    top-10 模式，脚本 exit code 仍是「任一 element 超 atol 或 argmax 不同即失败」的机械
    判据。**判读规则**是人的读数口径：top-1 一致只有在 ref margin 明显大于 ref 自身的
@@ -259,9 +269,10 @@ ref 的 spread 依赖编译选项：pinned commit、编译器、`CMAKE_BUILD_TYP
 top-1 都留在 OPEN。
 
 差异来源：llama.cpp 用自己的量化 activation path（Q4_0 vec_dot，activation 也被量化）、
-它自己的 GDN/attention 实现，且 CPU 代码路径随 -O2/-O3 变化；CPU engine 是 dequantized
-f32 + 朴素 dot，CUDA engine 是 fused quant dot + warp reduction。因此不承诺单一容差
-（bitwise 的边界见 §9）。
+它自己的 GDN/attention 实现，且 CPU 代码路径随 -O2/-O3 变化；engine CUDA 的 Q4_0
+prefill 现在同样量化 activation（dp4a，见 [08](08-kernel-module.md) §5），CPU engine
+则是 dequantized f32 + 朴素 dot，CUDA 还是 fused quant dot + warp reduction。因此
+不承诺单一容差（bitwise 的边界见 §9）。
 
 ### 7. 端到端 greedy generation parity
 

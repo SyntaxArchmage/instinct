@@ -47,13 +47,18 @@ __device__ __forceinline__ void decode_q4_values(std::uint32_t bytes, float scal
                        scale * static_cast<float>(byte3 >> 4) + bias);
 }
 
-__device__ __forceinline__ void decode_q4_span(const std::uint8_t* span, float scale,
-                                               float bias, float4& low, float4& high) {
+// Q4_0's 18-byte block stride only guarantees 2-byte alignment, so the four qs
+// bytes always arrive as two 16-bit loads.
+__device__ __forceinline__ std::uint32_t load_q4_span(const std::uint8_t* span) {
     const std::uint16_t first = *reinterpret_cast<const std::uint16_t*>(span);
     const std::uint16_t second = *reinterpret_cast<const std::uint16_t*>(span + 2);
-    decode_q4_values(static_cast<std::uint32_t>(first) |
-                         (static_cast<std::uint32_t>(second) << 16),
-                     scale, bias, low, high);
+    return static_cast<std::uint32_t>(first) |
+           (static_cast<std::uint32_t>(second) << 16);
+}
+
+__device__ __forceinline__ void decode_q4_span(const std::uint8_t* span, float scale,
+                                               float bias, float4& low, float4& high) {
+    decode_q4_values(load_q4_span(span), scale, bias, low, high);
 }
 
 __device__ __forceinline__ void decode_q4_span_aligned(const std::uint8_t* span,
@@ -97,6 +102,16 @@ struct Q4_0Block {
                                        float4& low, float4& high) {
         const float d = load_f16(block);
         decode_q4_span(block + 2 + kLaneStride * lane, d, -8.0f * d, low, high);
+    }
+
+    // The same lane span as signed int8, for dp4a: nibbles are 0..15 with an
+    // implicit -8, which __vsub4 subtracts per byte without the borrow that a
+    // packed integer subtract would carry.
+    __device__ static void lane_int8(const std::uint8_t* block, int lane, int& low,
+                                     int& high) {
+        const std::uint32_t qs = load_q4_span(block + 2 + kLaneStride * lane);
+        low = __vsub4(static_cast<int>(qs & 0x0F0F0F0Fu), 0x08080808);
+        high = __vsub4(static_cast<int>((qs >> 4) & 0x0F0F0F0Fu), 0x08080808);
     }
 };
 
