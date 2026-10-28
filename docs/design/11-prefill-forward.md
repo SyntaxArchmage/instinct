@@ -184,8 +184,10 @@ state 继承误差同量级。MTP cache 的 rollback 由 restore 回退 `mtp_len
 `h_nextn` 与 `next` 草拟一个 token，然后一次 `forward_all_logits` 处理
 `[next, draft]`（两行 logits）。draft 与主模型在下一位置的 argmax 一致则接受；否则
 restore snapshot 并重放 `[next, main]`。两条路径都前进 2 个 token，主 state 与普通
-两次 decode 完全一致。synthetic 与真实 27B 上都断言 greedy 序列逐 token 相同；真实
-27B 的 8-token smoke 接受 2/4 个 draft（样本很小，只作布线检查）。这里的
+两次 decode 完全一致。CPU `Model` 与 CUDA `DeviceModel` 都有这个 step（device 用
+`forward_all_logits` 的 [2, vocab] logits）；synthetic（CPU）与真实 27B（CPU 与
+CUDA）上都断言 greedy 序列逐 token、结束 logits 逐 bit 相同；真实 27B 的 8-token
+smoke 在两个后端都接受 2/4 个 draft（样本很小，只作布线检查）。这里的
 "greedy" 是 **raw argmax**：不走 sampler、不含 repetition penalties，也不处理 EOS
 （driver 的职责）；K=1，K>1 需要 MTP 自己的 hidden 链式输入，见 OPEN。测试还比较
 speculative 结束后的 logits 与 plain decode 完全相同。
@@ -262,8 +264,8 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 
 - MTP speculative decode：K=1 的 greedy step 已实现（draft + 2-row verify +
   accept/replay）。K>1 需要 MTP 自己的 hidden 链式输入；采样分布下的 rejection
-  sampling、verify 批量 >2、device 版 spec step（snapshot/restore 已有）与
-  Session/CLI 接入都未做。GDN 的 recurrent state 不可逆，所以 rejected verify 后
+  sampling、verify 批量 >2、Session/CLI 接入（含 EOS/penalties）与吞吐测量都未做；
+  device 版 spec step 与 snapshot/restore 已就绪。GDN 的 recurrent state 不可逆，所以 rejected verify 后
   只能 restore 再 replay accepted prefix（j 次 forward）；这是整块 GDN copy 这一粒度
   选择的必然代价，需在实测里和「K 个 draft 一次 verify」的收益一起评估。device 侧
   draft 目前把整块 logits D2H 回 host 采样；接入 CUDA spec loop 时应改为 device

@@ -77,6 +77,8 @@ struct DeviceModelState {
     int last_hidden_position = -1;
     runtime::cuda::DeviceBuffer mtp_embedding;
     runtime::cuda::DeviceBuffer mtp_concat;
+    // Speculative verify: [seq, hidden] normalized rows and [seq, vocab] logits.
+    runtime::cuda::DeviceBuffer normed_all;
 };
 
 // Fully device-resident main-layer model: embedding, per-layer weights, output
@@ -104,13 +106,24 @@ public:
     bool mtp_decode(std::int32_t token, DeviceModelState* state, float* logits,
                     std::string* error = nullptr) const;
 
+    // Per-position logits for speculative verification (host [seq, vocab]).
+    bool forward_all_logits(const std::int32_t* tokens, int seq, DeviceModelState* state,
+                            float* logits, std::string* error = nullptr) const;
+
+    // Greedy K=1 speculative step; shares the accept/replay policy with the
+    // host Model::speculative_step via greedy_speculative_step(). `next_logits`
+    // may alias `logits`; `scratch` is caller-owned and reused across steps
+    // (~159 MB of GDN state). Raw argmax, no sampler/penalties/EOS.
+    bool speculative_step(const float* logits, DeviceModelState* state,
+                          DeviceSnapshot* scratch, float* next_logits,
+                          std::int32_t tokens[2], bool* accepted,
+                          std::string* error = nullptr) const;
+
     // Checkpoint/restore mirrors the host Model primitive: copy the mutable
     // state into a caller-owned buffer, then rewind after a verification
     // forward. restore only rewinds and requires matching layer counts.
     bool save_state(const DeviceModelState& state, DeviceSnapshot* snapshot) const;
     bool restore_state(DeviceModelState* state, const DeviceSnapshot& snapshot) const;
-
-    instinct::kernel::cuda::Status lm_head(const float* normed, float* logits) const;
 
     const Config& config() const { return config_; }
 
@@ -120,6 +133,12 @@ public:
     DeviceModel& operator=(const DeviceModel&) = delete;
 
 private:
+    // logit_rows: 0 = none, 1 = the last token, seq = every position.
+    bool run(const std::int32_t* tokens, int seq, DeviceModelState* state,
+             int logit_rows, float* logits, std::string* error) const;
+    instinct::kernel::cuda::Status lm_head(const float* normed, int rows,
+                                           float* logits) const;
+
     DeviceModel() = default;
 
     Config config_;

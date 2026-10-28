@@ -27,6 +27,10 @@ public:
     bool copy_from(const DeviceBuffer& source);
     // Copies the first `bytes` of the source, growing to at least that size.
     bool copy_prefix_from(const DeviceBuffer& source, std::size_t bytes);
+    // Copies `bytes` starting at `source_offset`, growing the target to at
+    // least `bytes`.
+    bool copy_range_from(const DeviceBuffer& source, std::size_t source_offset,
+                         std::size_t bytes);
     bool upload(const void* source, std::size_t bytes);
     bool download(void* destination, std::size_t bytes) const;
     void* data() { return data_; }

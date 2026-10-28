@@ -47,10 +47,20 @@ bool DeviceBuffer::copy_from(const DeviceBuffer& source) {
 }
 
 bool DeviceBuffer::copy_prefix_from(const DeviceBuffer& source, std::size_t bytes) {
-    if (source.data_ == nullptr || bytes == 0 || bytes > source.bytes_) return false;
+    return copy_range_from(source, 0, bytes);
+}
+
+bool DeviceBuffer::copy_range_from(const DeviceBuffer& source,
+                                   std::size_t source_offset, std::size_t bytes) {
+    if (source.data_ == nullptr || bytes == 0 || source_offset > source.bytes_ ||
+        bytes > source.bytes_ - source_offset) {
+        return false;
+    }
     if (!reserve(bytes)) return false;
-    if (data_ == source.data_) return true;
-    return cudaMemcpy(data_, source.data_, bytes, cudaMemcpyDeviceToDevice) ==
+    const auto* source_begin =
+        static_cast<const unsigned char*>(source.data_) + source_offset;
+    if (static_cast<const void*>(source_begin) == data_) return true;
+    return cudaMemcpy(data_, source_begin, bytes, cudaMemcpyDeviceToDevice) ==
            cudaSuccess;
 }
 

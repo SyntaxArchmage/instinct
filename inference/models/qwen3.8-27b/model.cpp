@@ -2,6 +2,7 @@
 
 #include "block_utils.h"
 #include "error.h"
+#include "speculative.h"
 
 #include "kernel/ops.h"
 #include "loader/file.h"
@@ -15,16 +16,6 @@
 #include <vector>
 namespace instinct::models::qwen38 {
 using detail::fail;
-
-namespace {
-int argmax(const float* values, int count) {
-    int best = 0;
-    for (int i = 1; i < count; ++i) {
-        if (values[i] > values[best]) best = i;
-    }
-    return best;
-}
-}  // namespace
 
 void run_layer(const Config& config, const BlockWeights& weights, const float* x, int seq,
                int past, LayerState& state, float* scratch, float* out,
@@ -235,38 +226,12 @@ bool Model::speculative_step(const float* logits, ModelState* state,
         next_logits == nullptr || tokens == nullptr || accepted == nullptr) {
         return fail(error, "invalid speculative arguments");
     }
-    const int vocab = static_cast<int>(config_.vocab_size);
     // Fail before mtp_decode advances mtp_length; run() would reject too late.
     if (state->length + 2 > static_cast<int>(config_.context_length)) {
         return fail(error, "sequence exceeds context_length");
     }
-
-    const std::int32_t next = argmax(logits, vocab);
-    if (!save_state(*state, scratch)) return fail(error, "cannot snapshot state");
-    std::vector<float> draft(static_cast<std::size_t>(vocab));
-    if (!mtp_decode(next, state, draft.data(), error)) return false;
-    const std::int32_t drafted = argmax(draft.data(), vocab);
-
-    std::vector<float> verify(static_cast<std::size_t>(2) * vocab);
-    const std::int32_t pair[2] = {next, drafted};
-    if (!forward_all_logits(pair, 2, state, verify.data(), error)) return false;
-    const std::int32_t main_first = argmax(verify.data(), vocab);
-    tokens[0] = next;
-    if (main_first != drafted) {
-        // The verification forward consumed the wrong token at position L+1,
-        // so rewind and replay the main model's own pair.
-        if (!restore_state(state, *scratch)) {
-            return fail(error, "cannot restore state");
-        }
-        const std::int32_t replay_pair[2] = {next, main_first};
-        tokens[1] = main_first;
-        *accepted = false;
-        return forward(replay_pair, 2, state, next_logits, error);
-    }
-    tokens[1] = drafted;
-    *accepted = true;
-    for (int i = 0; i < vocab; ++i) next_logits[i] = verify[vocab + i];
-    return true;
+    return greedy_speculative_step(*this, logits, state, scratch, next_logits, tokens,
+                                   accepted, error);
 }
 
 bool Model::lm_head(const float* normed, float* logits, std::string* error) const {

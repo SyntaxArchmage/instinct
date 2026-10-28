@@ -138,6 +138,45 @@ void check_real_model() {
                                    &error));
     CHECK(mtp_again == mtp_first);
 
+    // Greedy speculative decoding must match plain greedy on the device too.
+    {
+        const std::int32_t spec_prompt[3] = {1000, 1001, 1002};
+        constexpr int kTokens = 8;
+        auto plain_state = device_model->new_state();
+        std::vector<float> plain_logits(vocab);
+        CHECK(device_model->forward(spec_prompt, 3, &plain_state, plain_logits.data(),
+                                    &error));
+        std::vector<std::int32_t> plain;
+        for (int i = 0; i < kTokens; ++i) {
+            const std::int32_t token = instinct::test::argmax(plain_logits);
+            plain.push_back(token);
+            CHECK(device_model->decode(token, &plain_state, plain_logits.data(),
+                                       &error));
+        }
+        auto spec_state = device_model->new_state();
+        instinct::models::qwen38::cuda::DeviceSnapshot spec_scratch;
+        std::vector<float> spec_logits(vocab);
+        CHECK(device_model->forward(spec_prompt, 3, &spec_state, spec_logits.data(),
+                                    &error));
+        std::vector<std::int32_t> spec;
+        int accepted = 0;
+        for (int step = 0; step < kTokens / 2; ++step) {
+            std::int32_t pair[2];
+            bool hit = false;
+            CHECK(device_model->speculative_step(
+                spec_logits.data(), &spec_state, &spec_scratch, spec_logits.data(),
+                pair, &hit, &error));
+            spec.push_back(pair[0]);
+            spec.push_back(pair[1]);
+            accepted += hit;
+        }
+        CHECK(spec == plain);
+        CHECK(spec_logits == plain_logits);
+        std::printf("real CUDA speculative step: accepted %d/%d drafts\n", accepted,
+                    kTokens / 2);
+        CHECK(accepted > 0);
+    }
+
     // Session<DeviceModel> integration: greedy sampling must match the CPU argmax.
     const instinct::frontend::GenerateRequest request{
         tokens.data(), seq, 1, -1, {0.0f, 0, 1.0f, 0}};

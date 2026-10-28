@@ -1,6 +1,8 @@
 #include "qwen3.8-27b/cuda/model.h"
 
+#include "qwen3.8-27b/block_utils.h"
 #include "qwen3.8-27b/error.h"
+#include "qwen3.8-27b/speculative.h"
 #include "qwen3.8-27b/weights.h"
 
 #include "kernel/cuda/embedding.h"
@@ -154,6 +156,17 @@ DeviceModelState DeviceModel::new_state() const {
 
 bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState* state,
                           float* logits, std::string* error) const {
+    return run(tokens, seq, state, logits != nullptr ? 1 : 0, logits, error);
+}
+
+bool DeviceModel::forward_all_logits(const std::int32_t* tokens, int seq,
+                                     DeviceModelState* state, float* logits,
+                                     std::string* error) const {
+    return run(tokens, seq, state, seq, logits, error);
+}
+
+bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* state,
+                      int logit_rows, float* logits, std::string* error) const {
     if (tokens == nullptr || state == nullptr || seq <= 0) {
         return fail(error, "invalid tokens, sequence length, or state");
     }
@@ -166,6 +179,11 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
             static_cast<std::int64_t>(config_.context_length)) {
         return fail(error, "sequence exceeds context_length");
     }
+    if (logit_rows < 0 || logit_rows > seq ||
+        (logit_rows > 0 && logits == nullptr) ||
+        (logit_rows > 1 && logit_rows != seq)) {
+        return fail(error, "invalid logit rows");
+    }
     const int hidden = static_cast<int>(config_.embedding_length);
     const int vocab = static_cast<int>(config_.vocab_size);
     for (int t = 0; t < seq; ++t) {
@@ -177,11 +195,13 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
         static_cast<std::size_t>(seq) * hidden * sizeof(float);
     const std::size_t token_bytes =
         static_cast<std::size_t>(seq) * sizeof(std::int32_t);
+    const std::size_t vocab_bytes = static_cast<std::size_t>(vocab) * sizeof(float);
     if (!state->hidden_a.reserve(hidden_bytes) ||
         !state->hidden_b.reserve(hidden_bytes) ||
         !state->tokens.reserve(token_bytes) ||
-        (logits != nullptr &&
-         !state->logits.reserve(static_cast<std::size_t>(vocab) * sizeof(float)))) {
+        (logit_rows > 0 &&
+         !state->logits.reserve(static_cast<std::size_t>(logit_rows) * vocab_bytes)) ||
+        (logit_rows > 1 && !state->normed_all.reserve(hidden_bytes))) {
         return fail(error, "cannot reserve forward buffers");
     }
     if (!state->tokens.upload(tokens, token_bytes)) {
@@ -210,14 +230,29 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
         }
     }
 
-    if (logits != nullptr) {
-        const float* last =
-            current + static_cast<std::size_t>(seq - 1) * hidden;
+    if (logit_rows == 1) {
+        const float* last = current + static_cast<std::size_t>(seq - 1) * hidden;
         status = kc::rms_norm(last, static_cast<const float*>(output_norm_.data()), 1,
                               hidden, config_.rms_epsilon, temporary);
         if (status != kc::Status::Ok) return fail_forward("output norm failed");
-        status = lm_head(temporary, static_cast<float*>(state->logits.data()));
+        status = lm_head(temporary, 1, static_cast<float*>(state->logits.data()));
         if (status != kc::Status::Ok) return fail_forward("lm_head failed");
+        state->last_hidden_position = state->length + seq - 1;
+    } else if (logit_rows > 1) {
+        float* normed = static_cast<float*>(state->normed_all.data());
+        status = kc::rms_norm(current, static_cast<const float*>(output_norm_.data()),
+                              logit_rows, hidden, config_.rms_epsilon, normed);
+        if (status != kc::Status::Ok) return fail_forward("output norm failed");
+        status = lm_head(normed, logit_rows, static_cast<float*>(state->logits.data()));
+        if (status != kc::Status::Ok) return fail_forward("lm_head failed");
+        const std::size_t hidden_bytes =
+            static_cast<std::size_t>(hidden) * sizeof(float);
+        if (!state->hidden_b.copy_range_from(
+                state->normed_all,
+                static_cast<std::size_t>(logit_rows - 1) * hidden_bytes,
+                hidden_bytes)) {
+            return fail_forward("cannot copy last hidden");
+        }
         state->last_hidden_position = state->length + seq - 1;
     }
     status = defer.finish(status);
@@ -225,9 +260,9 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
         state->failed = true;
         return fail(error, "CUDA execution failed");
     }
-    if (logits != nullptr &&
-        !state->logits.download(logits,
-                                static_cast<std::size_t>(vocab) * sizeof(float))) {
+    if (logit_rows > 0 &&
+        !state->logits.download(
+            logits, static_cast<std::size_t>(logit_rows) * vocab_bytes)) {
         state->failed = true;
         return fail(error, "cannot download logits");
     }
@@ -296,9 +331,26 @@ bool DeviceModel::restore_state(DeviceModelState* state,
     return true;
 }
 
-instinct::kernel::cuda::Status DeviceModel::lm_head(const float* normed,
+bool DeviceModel::speculative_step(const float* logits, DeviceModelState* state,
+                                   DeviceSnapshot* scratch, float* next_logits,
+                                   std::int32_t tokens[2], bool* accepted,
+                                   std::string* error) const {
+    if (logits == nullptr || state == nullptr || scratch == nullptr ||
+        next_logits == nullptr || tokens == nullptr || accepted == nullptr) {
+        return fail(error, "invalid speculative arguments");
+    }
+    if (state->failed) return fail(error, "state is invalid after a failed forward");
+    if (!mtp_) return fail(error, "MTP weights are not loaded");
+    if (state->length + 2 > static_cast<int>(config_.context_length)) {
+        return fail(error, "sequence exceeds context_length");
+    }
+    return greedy_speculative_step(*this, logits, state, scratch, next_logits, tokens,
+                                   accepted, error);
+}
+
+instinct::kernel::cuda::Status DeviceModel::lm_head(const float* normed, int rows,
                                                     float* logits) const {
-    return kc::linear(output_.data(), output_.type(), normed, 1,
+    return kc::linear(output_.data(), output_.type(), normed, rows,
                       static_cast<int>(config_.vocab_size),
                       static_cast<int>(config_.embedding_length), logits);
 }
@@ -371,7 +423,7 @@ bool DeviceModel::mtp_decode(std::int32_t token, DeviceModelState* state, float*
                           static_cast<const float*>(mtp_->shared_head_norm.data()), 1,
                           hidden, config_.rms_epsilon, concat);
     if (status != kc::Status::Ok) return failed_mtp("MTP head norm failed");
-    status = lm_head(concat, static_cast<float*>(state->logits.data()));
+    status = lm_head(concat, 1, static_cast<float*>(state->logits.data()));
     if (status != kc::Status::Ok) return failed_mtp("MTP head failed");
     status = defer.finish(status);
     if (status != kc::Status::Ok) return fail(error, "CUDA MTP execution failed");

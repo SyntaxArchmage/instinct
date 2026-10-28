@@ -18,6 +18,20 @@ inline void project(const MatrixView& weight, const float* x, int seq, int out_d
     }
 }
 
+// Index of the largest element; ties pick the first. Shared by the host and
+// device greedy draft/spec paths so their accept decisions cannot drift.
+inline int argmax(const float* values, int count) {
+    int best = 0;
+    float best_value = values[0];
+    for (int i = 1; i < count; ++i) {
+        if (values[i] > best_value) {
+            best = i;
+            best_value = values[i];
+        }
+    }
+    return best;
+}
+
 // Row-batched RMSNorm; x/out are [seq, size].
 inline void rms_norm_rows(const float* x, const float* weight, int seq, int size,
                           float eps, float* out) {

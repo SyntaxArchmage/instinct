@@ -372,7 +372,11 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   state 与 draft KV cache），失败时不推进 `mtp_length`、不标记主 state 失效。
   `save_state`/`restore_state` 用 D2D copy 保存/恢复 GDN window/recurrent；
   h_nextn 只在 `last_hidden_position == length - 1` 时复制 `hidden` 个 float，
-  restore 同时回滚 position stamp；length/mtp_length counter 直接回退。当前
+  restore 同时回滚 position stamp；length/mtp_length counter 直接回退。
+  `forward_all_logits` 用一次多行 norm（暂存 `normed_all`）+ batched head 产出
+  [seq, vocab]，h_nextn 从 normed 末行 D2D copy 到 hidden_b；`speculative_step`
+  在此之上做 greedy draft/verify（policy 与 host 共用 `greedy_speculative_step`）。
+  当前
   save/restore 各发约 97 次 blocking D2D copy（实测 ~0.57 ms），批量/异步方案见
   [11](11-prefill-forward.md) OPEN。失败后 state 标记
   invalid，必须新建 state。支持 chunked prefill 与 decode，`state->length` 是 position
