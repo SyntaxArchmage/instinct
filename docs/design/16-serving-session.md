@@ -96,8 +96,13 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   false，generation 记为 `cancelled`；generation 中途错误发
   `data: {"error":"generation failed"}`。
 - `generate`/`generate_stream` 按 `GenerateRequest::prefill_chunk` 分块 prefill（server
-  的 `--prefill-chunk`，默认 128）；单个 accept loop，一个 request 一个 Session；默认只
-  监听 localhost，无 auth/TLS。
+  的 `--prefill-chunk`，默认 128）；每个连接一个 worker thread、每 request 一个 Session。
+  请求解析与 `/health` 不取锁；只有 generation（含 SSE 写）在 server 层用 mutex 串行
+  （CUDA 共享 legacy default stream；CPU 的策略也是一次只跑一个 generation）。最多 16
+  个 generation 排队，超出返回 503；`/health` 永远 200。默认只监听 localhost，无
+  auth/TLS、无 keep-alive。
+- 手工验证：两个并发 `/generate` 都 200；20 个并发 `/generate` 得到 16 个排队 + 4×503；
+  生成期间 `/health` 200。
 - penalties 的语义与默认值见 [12](12-sampler.md)；server 只做参数透传，`penalty_last_n=0`
   时整条路径 disabled。
 - `--backend cpu|cuda`（默认 cpu）显式选择 `qwen38::Model` 或
@@ -108,8 +113,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 ## Tradeoffs
 
 - 单 sequence、无 batching/scheduler；每个 HTTP request 持有一个 Session。
-- server 单 accept loop、顺序处理 request；长 prompt/生成会阻塞其他连接，不能直接
-  暴露到公网。
+- server 每个连接一个 worker thread，但 generation 串行；一个长 prompt、慢 SSE 客户端
+  或卡住不读的客户端（`SO_SNDTIMEO` 30 s）会占住 model，不能直接暴露到公网。连接建立
+  后不发请求不再占 model（`SO_RCVTIMEO` 10 s 回收）。
 - query-only 的 token-ID 协议是内部 transport；OpenAI-compatible schema 需要 tokenizer
   与 JSON request body，后续替换。
 - Session 是 frontend 的 single-sequence facade；M4 scheduler 负责多 sequence 调度与
@@ -134,7 +140,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - OpenAI-compatible schema（JSON request body、文本 prompt）何时接入；依赖 tokenizer。
 - auth/TLS：独立于 tokenizer，何时需要由部署方式决定。
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
-- server 的并发 accept、keep-alive、per-request Session/DeviceModelState 生命周期与
-  复用、CUDA 显存 admission、backpressure 与取消延迟。
+- server 的 keep-alive、per-request Session/DeviceModelState 生命周期与复用、CUDA
+  显存 admission、真正的并发 model 执行（batching/scheduler）与 backpressure/取消延迟。
+  连接线程目前不设上限（受 accept backlog / socket timeout 约束），下一层应是 bounded
+  FIFO queue + 单个 executor；generation 已有 16 个排队上限。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。

@@ -48,7 +48,7 @@
 - min-p / logit bias / typical sampling 是否加入 sampler（见 12）？
 - sampler 的 RNG state 迁移、跨平台 determinism 与 batched sampling（见 12）？
 - OpenAI-compatible schema 何时接入（见 16）？
-- server auth/TLS，以及并发 accept / keep-alive（见 16）？
+- server auth/TLS 与 keep-alive（见 16）？
 - CPU thread pool 的线程数/affinity、多 Session admission，以及 attention/norm 并行与 SIMD 双路径（见 17）？
 - multi-session scheduler / CUDA admission / streaming backpressure（见 16）？
 - tokenizer / chat template 如何包裹 Session（见 16），以及 HF `tokenizers` C ABI +

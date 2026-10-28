@@ -97,6 +97,8 @@ public:
 
     // tokens is host [seq] and must be in [0, vocab). logits is host [vocab] and
     // may be null for an intermediate chunk. Appends seq tokens to `state`.
+    // One state belongs to one sequence; concurrent forward calls are not
+    // supported because the backend shares the legacy default stream.
     bool forward(const std::int32_t* tokens, int seq, DeviceModelState* state,
                  float* logits, std::string* error = nullptr) const;
     bool decode(std::int32_t token, DeviceModelState* state, float* logits,

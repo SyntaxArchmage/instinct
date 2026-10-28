@@ -78,7 +78,8 @@ public:
     // logits has vocab_size entries; only the last token's logits are written.
     // logits may be null for an intermediate chunk, which skips the final norm
     // and lm_head. The stateless overload starts from position 0 and discards
-    // its state.
+    // its state. One state belongs to one sequence; concurrent forward calls on
+    // the same Model/state are not supported (the server serializes them).
     bool forward(const std::int32_t* tokens, int seq, float* logits,
                  std::string* error = nullptr) const;
     // Appends seq tokens to `state`; positions continue from state->length.

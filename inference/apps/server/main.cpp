@@ -18,16 +18,31 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace {
+// One model execution at a time (CUDA shares the legacy default stream; the
+// CPU policy is a single generation even though the pool tolerates concurrent
+// callers). At most this many generations may be queued; the next gets 503.
+struct ServerState {
+    std::mutex model_mutex;
+    std::atomic<int> generations{0};
+};
+
+constexpr int kMaxQueuedGenerations = 16;
+constexpr int kListenBacklog = 16;
+
 constexpr std::size_t kMaxRequest = 64 * 1024;
 
 void usage() {
@@ -51,6 +66,7 @@ const char* reason_phrase(int status) {
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
         case 500: return "Internal Server Error";
+        case 503: return "Service Unavailable";
         default: return "Error";
     }
 }
@@ -151,7 +167,7 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
 
 template <typename ModelT>
 void handle_generate(int fd, const ModelT& model, std::int32_t eos_token,
-                     int prefill_chunk, std::string_view query) {
+                     int prefill_chunk, std::string_view query, ServerState* state) {
     using instinct::frontend::FinishReason;
     using instinct::frontend::GenerateRequest;
     using instinct::frontend::StepResult;
@@ -170,7 +186,17 @@ void handle_generate(int fd, const ModelT& model, std::int32_t eos_token,
         send_error(fd, 400, error);
         return;
     }
+    if (++state->generations > kMaxQueuedGenerations) {
+        --state->generations;
+        send_error(fd, 503, "server busy");
+        return;
+    }
+    struct GenerationSlot {
+        std::atomic<int>* count;
+        ~GenerationSlot() { --(*count); }
+    } slot{&state->generations};
 
+    const std::lock_guard<std::mutex> model_lock(state->model_mutex);
     bool stream_started = false;
     try {
         if (!parsed->stream) {
@@ -215,7 +241,7 @@ void handle_generate(int fd, const ModelT& model, std::int32_t eos_token,
 
 template <typename ModelT>
 void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
-                   int prefill_chunk) {
+                   int prefill_chunk, ServerState* state) {
     timeval timeout{};
     timeout.tv_sec = 10;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
@@ -251,7 +277,7 @@ void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
         case instinct::frontend::Route::Generate:
             break;
     }
-    handle_generate(fd, model, eos_token, prefill_chunk, query);
+    handle_generate(fd, model, eos_token, prefill_chunk, query, state);
 }
 
 template <typename ModelT>
@@ -278,13 +304,16 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
         close(listener);
         return 1;
     }
-    if (listen(listener, 16) != 0) {
+    if (listen(listener, kListenBacklog) != 0) {
         std::perror("listen");
         close(listener);
         return 1;
     }
     std::fprintf(stderr, "instinct-server listening on http://%s:%ld\n", host, port);
 
+    // One worker per connection so a slow SSE consumer cannot block accept().
+    // Only generation takes the model lock; parsing and /health do not.
+    auto state = std::make_shared<ServerState>();
     while (true) {
         const int client = accept(listener, nullptr, nullptr);
         if (client < 0) {
@@ -293,12 +322,21 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
             break;
         }
         try {
-            handle_client(client, model, eos_token, prefill_chunk);
+            std::thread([client, &model, eos_token, prefill_chunk, state] {
+                try {
+                    handle_client(client, model, eos_token, prefill_chunk,
+                                  state.get());
+                } catch (const std::exception& exception) {
+                    std::fprintf(stderr, "request failed: %s\n", exception.what());
+                    send_error(client, 500, "internal error");
+                }
+                close(client);
+            }).detach();
         } catch (const std::exception& exception) {
-            std::fprintf(stderr, "request failed: %s\n", exception.what());
-            send_error(client, 500, "internal error");
+            std::fprintf(stderr, "cannot spawn worker: %s\n", exception.what());
+            send_error(client, 503, "server busy");
+            close(client);
         }
-        close(client);
     }
     close(listener);
     return 0;
