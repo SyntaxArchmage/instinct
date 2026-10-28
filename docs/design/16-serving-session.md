@@ -86,8 +86,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
                   [&eos=<GGUF EOS>][&stream=0]
 ```
 
-- query 值是明文数字/逗号列表，不做 percent-decoding；POST body 被忽略，参数必须在
-  query string 里。request header 上限 64 KiB。
+- query 值是明文数字/逗号列表，不做 percent-decoding；POST body 只在 target 的 query
+  为空时（包括 `/generate?`）作为 query string 使用（`Content-Length` 界定），target
+  带非空 query 时 query 优先、body 仍被消费。该规则由 `generate_query_text` 与 framing
+  一起放在 `frontend/http.h`：request line + header 以 CRLF 分行、header 不折行、
+  `Content-Length` 至多一个；chunked `Transfer-Encoding` 不支持（400）。上限 header
+  64 KiB、body 1 MiB，超限返回 413；framing 错误返回 400 并关闭连接，不做重同步。
 - 非 stream 返回 `application/json`，finish reason 只可能是 `eos` 或 `max_tokens`：
   `{"tokens":[...],"logprobs":[...],"finish_reason":"..."}`。
 - `stream=1` 返回 `text/event-stream`；每个 token 一个
@@ -96,9 +100,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   false，generation 记为 `cancelled`；generation 中途错误发
   `data: {"error":"generation failed"}`。
 - HTTP/1.1 连接默认 keep-alive：`/health` 与非 stream 的 `/generate` 复用同一 TCP
-  连接（响应头 `Connection: keep-alive`，除非请求带 `Connection: close` 或 HTTP/1.0）；
-  SSE 始终 `Connection: close`。不支持 HTTP pipelining；空闲 keep-alive 连接占用 handler
-  thread，直到 `SO_RCVTIMEO` 10 s 超时关闭。
+  连接（响应头 `Connection: keep-alive`，除非请求带 `Connection: close`）；HTTP/1.0
+  默认 close，只有显式 `Connection: keep-alive` 才复用；SSE 始终 `Connection: close`。
+  支持 pipelining：未消费的 buffer 字节直接解析为下一个 request，同一连接上的请求串行
+  处理（不跨连接重排）。空闲 keep-alive 连接占用 handler thread，直到 `SO_RCVTIMEO`
+  10 s 超时或 shutdown。
 - `generate`/`generate_stream` 按 `GenerateRequest::prefill_chunk` 分块 prefill（server
   的 `--prefill-chunk`，默认 128）；每个连接一个 worker thread、每 request 一个 Session。
   请求解析与 `/health` 不经过 generation 队列；generation 进入容量 16 的 FIFO（执行中的
@@ -129,7 +135,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   （不再等 10 s），server 约 0.6 s 内 exit 0（主要是进程/model teardown）；20 个并发
   `/generate` 在 executor 已取走首个任务时得到 17×200（1 执行 + 16 排队）+ 3×503，
   否则 16 排队 + 4×503；生成期间 `/health` 200；`stream=1` 的 SSE 正常收尾；1 个执行
-  中 + 2 个排队时 SIGTERM，三条请求都收到完整 200、server 随后 exit 0。
+  中 + 2 个排队时 SIGTERM，三条请求都收到完整 200、server 随后 exit 0；单次 write 里的
+  两个 pipelined `/health` 都 200，`/health` + POST body `/generate` + `/health` 按序
+  返回且连接保持，拆成两次 write 的 request 正常拼帧；HTTP/1.0 响应 `Connection: close`
+  后 EOF；`HTTP/2.0` 返回 400、`Content-Length: 1048577` 返回 413，均随后关闭连接。
 - penalties 的语义与默认值见 [12](12-sampler.md)；server 只做参数透传，`penalty_last_n=0`
   时整条路径 disabled。
 - `--backend cpu|cuda`（默认 cpu）显式选择 `qwen38::Model` 或
@@ -173,8 +182,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - per-request Session/DeviceModelState 生命周期与复用、CUDA 显存 admission、真正的并发
   model 执行（batching/scheduler）与 backpressure/取消延迟；per-accept `Connection` 把
   fd ownership、read 注册与 shutdown 收拢（当前 `ConnectionTracker` 只是 shutdown 专用的
-  live-fd registry）；HTTP framing（pipelining、Content-Length body、version/header 解析进
-  `frontend/http.h`）。连接线程（含空闲 keep-alive 连接）仍不设上限；Batching 归
+  live-fd registry）。连接线程（含空闲 keep-alive 连接）仍不设上限；Batching 归
   [11](11-prefill-forward.md)/M4。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。

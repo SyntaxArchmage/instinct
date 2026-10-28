@@ -3,6 +3,7 @@
 #include "frontend/parse.h"
 #include "frontend/types.h"
 
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -12,6 +13,212 @@
 #include <vector>
 
 namespace instinct::frontend {
+namespace http_detail {
+inline bool ascii_iequals(std::string_view left, std::string_view right) {
+    if (left.size() != right.size()) return false;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        const auto a = static_cast<unsigned char>(left[i]);
+        const auto b = static_cast<unsigned char>(right[i]);
+        if (std::tolower(a) != std::tolower(b)) return false;
+    }
+    return true;
+}
+
+inline bool is_tchar(unsigned char character) {
+    if ((character >= '0' && character <= '9') ||
+        (character >= 'a' && character <= 'z') ||
+        (character >= 'A' && character <= 'Z')) {
+        return true;
+    }
+    constexpr std::string_view extra = "!#$%&'*+-.^_`|~";
+    return extra.find(static_cast<char>(character)) != std::string_view::npos;
+}
+
+inline bool all_tchars(std::string_view text) {
+    for (const char character : text) {
+        if (!is_tchar(static_cast<unsigned char>(character))) return false;
+    }
+    return true;
+}
+
+inline std::string_view trim_ows(std::string_view text) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+// True when a comma-separated header value contains `token` (case-insensitive).
+inline bool header_has_token(std::string_view value, std::string_view token) {
+    while (!value.empty()) {
+        const std::size_t comma = value.find(',');
+        const std::string_view item = trim_ows(value.substr(0, comma));
+        if (ascii_iequals(item, token)) return true;
+        if (comma == std::string_view::npos) break;
+        value.remove_prefix(comma + 1);
+    }
+    return false;
+}
+}  // namespace http_detail
+
+// One HTTP/1.x request framed out of a buffer by parse_http_request. Every view
+// points into that buffer and stays valid until it is modified.
+struct HttpRequest {
+    std::string_view method;
+    std::string_view target;
+    std::string_view path;
+    std::string_view query;
+    std::string_view version;
+    std::string_view body;
+    std::size_t consumed = 0;  // header bytes + Content-Length body
+    bool keep_alive = false;
+};
+
+enum class HttpParseStatus {
+    Complete,    // request filled; `consumed` bytes may be dropped
+    Incomplete,  // headers or body not fully buffered yet
+    BadRequest,  // malformed framing; the stream cannot be resynchronized
+    TooLarge,    // header block or body exceeds the caller's limits
+};
+
+// Parses one request from the front of `buffer`. Request bodies are framed by
+// an explicit Content-Length only: chunked transfer encoding and header
+// folding are rejected, and a body without Content-Length belongs to the next
+// pipelined request. HTTP/1.1 is keep-alive unless the request says close;
+// HTTP/1.0 closes unless it asks for keep-alive.
+inline HttpParseStatus parse_http_request(std::string_view buffer,
+                                          std::size_t max_header_bytes,
+                                          std::size_t max_body_bytes,
+                                          HttpRequest* request,
+                                          std::string* error) {
+    auto fail = [error](HttpParseStatus status, std::string_view message) {
+        *error = std::string(message);
+        return status;
+    };
+    const std::size_t header_end = buffer.find("\r\n\r\n");
+    if (header_end == std::string_view::npos) {
+        if (buffer.size() > max_header_bytes) {
+            return fail(HttpParseStatus::TooLarge, "request header too large");
+        }
+        return HttpParseStatus::Incomplete;
+    }
+    const std::size_t header_size = header_end + 4;
+    if (header_size > max_header_bytes) {
+        return fail(HttpParseStatus::TooLarge, "request header too large");
+    }
+    const std::string_view head = buffer.substr(0, header_end);
+
+    // Request line: METHOD SP request-target SP HTTP-version.
+    const std::size_t line_end = head.find("\r\n");
+    const std::string_view line =
+        head.substr(0, line_end == std::string_view::npos ? head.size() : line_end);
+    const std::size_t first = line.find(' ');
+    const std::size_t second =
+        first == std::string_view::npos ? std::string_view::npos : line.find(' ', first + 1);
+    if (first == std::string_view::npos || second == std::string_view::npos ||
+        line.find(' ', second + 1) != std::string_view::npos) {
+        return fail(HttpParseStatus::BadRequest, "malformed request line");
+    }
+    const std::string_view method = line.substr(0, first);
+    const std::string_view target = line.substr(first + 1, second - first - 1);
+    const std::string_view version = line.substr(second + 1);
+    if (method.empty() || target.empty()) {
+        return fail(HttpParseStatus::BadRequest, "malformed request line");
+    }
+    if (!http_detail::all_tchars(method)) {
+        return fail(HttpParseStatus::BadRequest, "malformed request line");
+    }
+    for (const char character : target) {
+        const auto value = static_cast<unsigned char>(character);
+        if (value < 0x21 || value > 0x7e) {
+            return fail(HttpParseStatus::BadRequest, "unsupported request target");
+        }
+    }
+    if (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return fail(HttpParseStatus::BadRequest, "unsupported HTTP version");
+    }
+    if (target.front() != '/') {
+        return fail(HttpParseStatus::BadRequest, "unsupported request target");
+    }
+
+    bool has_content_length = false;
+    std::size_t content_length = 0;
+    bool connection_close = false;
+    bool connection_keep_alive = false;
+    std::size_t position =
+        line_end == std::string_view::npos ? head.size() : line_end + 2;
+    while (position < head.size()) {
+        const std::size_t end = head.find("\r\n", position);
+        const std::string_view header =
+            head.substr(position, end == std::string_view::npos ? head.size() - position
+                                                                : end - position);
+        if (header.empty() || header.front() == ' ' || header.front() == '\t') {
+            return fail(HttpParseStatus::BadRequest, "malformed header");
+        }
+        const std::size_t colon = header.find(':');
+        if (colon == std::string_view::npos || colon == 0) {
+            return fail(HttpParseStatus::BadRequest, "malformed header");
+        }
+        const std::string_view name = header.substr(0, colon);
+        if (!http_detail::all_tchars(name)) {
+            return fail(HttpParseStatus::BadRequest, "malformed header name");
+        }
+        const std::string_view value =
+            http_detail::trim_ows(header.substr(colon + 1));
+        for (const char character : value) {
+            const auto code = static_cast<unsigned char>(character);
+            if ((code < 0x20 && code != '\t') || code == 0x7f) {
+                return fail(HttpParseStatus::BadRequest, "malformed header value");
+            }
+        }
+        if (http_detail::ascii_iequals(name, "content-length")) {
+            if (has_content_length) {
+                return fail(HttpParseStatus::BadRequest, "duplicate Content-Length");
+            }
+            std::uint64_t length = 0;
+            if (!parse_unsigned(value, &length)) {
+                return fail(HttpParseStatus::BadRequest, "invalid Content-Length");
+            }
+            if (length > max_body_bytes) {
+                return fail(HttpParseStatus::TooLarge, "request body too large");
+            }
+            content_length = static_cast<std::size_t>(length);
+            has_content_length = true;
+        } else if (http_detail::ascii_iequals(name, "transfer-encoding")) {
+            return fail(HttpParseStatus::BadRequest,
+                        "chunked request bodies are not supported");
+        } else if (http_detail::ascii_iequals(name, "connection")) {
+            connection_close =
+                connection_close || http_detail::header_has_token(value, "close");
+            connection_keep_alive = connection_keep_alive ||
+                                    http_detail::header_has_token(value, "keep-alive");
+        }
+        position = end == std::string_view::npos ? head.size() : end + 2;
+    }
+
+    if (buffer.size() < header_size + content_length) {
+        return HttpParseStatus::Incomplete;
+    }
+
+    const std::size_t question = target.find('?');
+    request->method = method;
+    request->target = target;
+    request->path = target.substr(0, question);
+    request->query = question == std::string_view::npos ? std::string_view{}
+                                                        : target.substr(question + 1);
+    request->version = version;
+    request->body = buffer.substr(header_size, content_length);
+    request->consumed = header_size + content_length;
+    request->keep_alive = version == "HTTP/1.1"
+                              ? !connection_close
+                              : connection_keep_alive && !connection_close;
+    error->clear();
+    return HttpParseStatus::Complete;
+}
+
 // Route decision for the internal HTTP server, kept out of the socket loop so it
 // can be tested without a listener.
 enum class Route {
@@ -30,6 +237,13 @@ inline Route route_request(std::string_view path, std::string_view method) {
                                                      : Route::MethodNotAllowed;
     }
     return Route::NotFound;
+}
+
+// The token-ID protocol carries its parameters as a query string. A POST body
+// supplies that string when the target has no non-empty query of its own.
+inline std::string_view generate_query_text(const HttpRequest& request) {
+    if (!request.query.empty() || request.method != "POST") return request.query;
+    return request.body;
 }
 
 // Query-driven token-ID protocol for the internal HTTP/SSE server:

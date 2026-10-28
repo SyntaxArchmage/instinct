@@ -19,9 +19,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <condition_variable>
 #include <csignal>
 #include <cstdint>
@@ -60,7 +58,10 @@ void on_stop_signal(int) {
     }
 }
 
-constexpr std::size_t kMaxRequest = 64 * 1024;
+constexpr std::size_t kMaxHeaderBytes = 64 * 1024;
+constexpr std::size_t kMaxBodyBytes = 1 << 20;
+// Compact the connection buffer once its consumed prefix crosses this size.
+constexpr std::size_t kCompactBytes = 64 * 1024;
 
 void usage() {
     std::fprintf(
@@ -99,21 +100,6 @@ bool send_all(int fd, std::string_view data) {
         data.remove_prefix(static_cast<std::size_t>(written));
     }
     return true;
-}
-
-bool contains_case_insensitive(std::string_view haystack, std::string_view needle) {
-    if (needle.empty() || haystack.size() < needle.size()) return false;
-    return std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
-                       [](char a, char b) {
-                           return std::tolower(static_cast<unsigned char>(a)) ==
-                                  std::tolower(static_cast<unsigned char>(b));
-                       }) != haystack.end();
-}
-
-// HTTP/1.1 keeps the connection alive unless the request asks to close it.
-bool wants_keep_alive(const std::string& request) {
-    return request.find("HTTP/1.0") == std::string::npos &&
-           !contains_case_insensitive(request, "connection: close");
 }
 
 std::string make_response(int status, const char* content_type, std::string_view body,
@@ -222,43 +208,6 @@ private:
     bool finished_ = false;
     bool dead_ = false;
 };
-
-int read_request(int fd, std::string* request) {
-    char buffer[4096];
-    std::size_t search = 0;
-    while (request->size() < kMaxRequest) {
-        const ssize_t received = recv(fd, buffer, sizeof buffer, 0);
-        if (received == 0) return 400;
-        if (received < 0) {
-            if (errno == EINTR) continue;
-            return 400;
-        }
-        request->append(buffer, static_cast<std::size_t>(received));
-        const std::size_t header_end = request->find("\r\n\r\n", search);
-        if (header_end != std::string::npos) return 0;
-        search = request->size() >= 3 ? request->size() - 3 : 0;
-    }
-    return 413;
-}
-
-bool parse_request_line(std::string_view request, std::string_view* method,
-                        std::string_view* path, std::string_view* query) {
-    const std::size_t line_end = request.find("\r\n");
-    const std::string_view line = request.substr(0, line_end);
-    const std::size_t first = line.find(' ');
-    const std::size_t second = line.rfind(' ');
-    if (first == std::string_view::npos || second == std::string_view::npos ||
-        first == second) {
-        return false;
-    }
-    *method = line.substr(0, first);
-    const std::string_view target = line.substr(first + 1, second - first - 1);
-    const std::size_t question = target.find('?');
-    *path = target.substr(0, question);
-    *query = question == std::string_view::npos ? std::string_view{}
-                                                : target.substr(question + 1);
-    return true;
-}
 
 bool validate_request(const instinct::frontend::GenerateRequest& request,
                       const instinct::models::qwen38::Config& config,
@@ -465,22 +414,41 @@ void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
     const int nodelay = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof nodelay);
 
-    std::string request;
+    std::string buffer;
+    std::size_t offset = 0;  // bytes of `buffer` already consumed
+    char chunk[4096];
     while (true) {
         if (!tracker->begin_read()) return;
-        request.clear();
-        const int read_status = read_request(fd, &request);
-        if (read_status != 0) return;  // timeout/EOF
-        std::string_view method;
-        std::string_view path;
-        std::string_view query;
-        if (!parse_request_line(request, &method, &path, &query)) {
-            send_error(fd, 400, "malformed request line");
+        std::string error;
+        instinct::frontend::HttpRequest request;
+        const auto pending = [&] {
+            return std::string_view(buffer).substr(offset);
+        };
+        auto status = instinct::frontend::parse_http_request(
+            pending(), kMaxHeaderBytes, kMaxBodyBytes, &request, &error);
+        while (status == instinct::frontend::HttpParseStatus::Incomplete) {
+            const ssize_t received = recv(fd, chunk, sizeof chunk, 0);
+            if (received < 0 && errno == EINTR) continue;
+            if (received <= 0) return;  // timeout/EOF
+            buffer.append(chunk, static_cast<std::size_t>(received));
+            status = instinct::frontend::parse_http_request(
+                pending(), kMaxHeaderBytes, kMaxBodyBytes, &request, &error);
+        }
+        if (status == instinct::frontend::HttpParseStatus::TooLarge) {
+            send_error(fd, 413, error);
             return;
         }
-        const bool keep_alive = wants_keep_alive(request);
+        if (status != instinct::frontend::HttpParseStatus::Complete) {
+            send_error(fd, 400, error);
+            return;
+        }
+        const bool keep_alive = request.keep_alive;
+        // The token-ID protocol lives in the query; a POST body supplies it
+        // when the target carries no query of its own.
+        const std::string_view query =
+            instinct::frontend::generate_query_text(request);
 
-        switch (instinct::frontend::route_request(path, method)) {
+        switch (instinct::frontend::route_request(request.path, request.method)) {
             case instinct::frontend::Route::Health:
                 (void)send_response(fd, 200, "text/plain", "ok\n", keep_alive);
                 break;
@@ -489,11 +457,10 @@ void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
                 break;
             case instinct::frontend::Route::MethodNotAllowed:
                 send_error(fd, 405,
-                           path == "/health" ? "use GET" : "use GET or POST",
+                           request.path == "/health" ? "use GET" : "use GET or POST",
                            keep_alive);
                 break;
             case instinct::frontend::Route::Generate: {
-                std::string error;
                 auto parsed =
                     instinct::frontend::parse_generate_query(query, eos_token, &error);
                 if (!parsed) {
@@ -521,7 +488,15 @@ void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
                 break;
             }
         }
+        offset += request.consumed;
         if (!keep_alive) return;
+        if (offset == buffer.size()) {
+            buffer.clear();
+            offset = 0;
+        } else if (offset >= kCompactBytes) {
+            buffer.erase(0, offset);
+            offset = 0;
+        }
     }
 }
 

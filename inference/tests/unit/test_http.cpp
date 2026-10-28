@@ -8,14 +8,23 @@
 
 using instinct::frontend::FinishReason;
 using instinct::frontend::GenerateResult;
+using instinct::frontend::generate_query_text;
+using instinct::frontend::HttpParseStatus;
+using instinct::frontend::HttpRequest;
 using instinct::frontend::json_generate_result;
 using instinct::frontend::parse_generate_query;
+using instinct::frontend::parse_http_request;
 using instinct::frontend::sse_finish_event;
 using instinct::frontend::sse_token_event;
 using instinct::frontend::StepResult;
 
 namespace {
 #define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (0)
+
+HttpParseStatus parse(std::string_view buffer, HttpRequest* request,
+                      std::string* error) {
+    return parse_http_request(buffer, 64 * 1024, 1 << 20, request, error);
+}
 
 void check_valid_query() {
     std::string error;
@@ -55,6 +64,98 @@ void check_routing() {
     CHECK(route_request("/generate", "PUT") == Route::MethodNotAllowed);
     CHECK(route_request("/", "GET") == Route::NotFound);
     CHECK(route_request("/generate/", "GET") == Route::NotFound);
+}
+
+void check_request_framing() {
+    std::string error;
+    HttpRequest request;
+    const std::string get = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
+    CHECK(parse(get, &request, &error) == HttpParseStatus::Complete);
+    CHECK(request.method == "GET");
+    CHECK(request.target == "/health");
+    CHECK(request.path == "/health");
+    CHECK(request.query.empty());
+    CHECK(request.version == "HTTP/1.1");
+    CHECK(request.body.empty());
+    CHECK(request.keep_alive);
+    CHECK(request.consumed == get.size());
+
+    // HTTP/1.0 closes by default and keeps alive only when it asks.
+    const std::string v10 = "POST /generate?tokens=1,2 HTTP/1.0\r\n\r\n";
+    CHECK(parse(v10, &request, &error) == HttpParseStatus::Complete);
+    CHECK(request.query == "tokens=1,2");
+    CHECK(!request.keep_alive);
+    const std::string v10_keep =
+        "GET /health HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n";
+    CHECK(parse(v10_keep, &request, &error) == HttpParseStatus::Complete);
+    CHECK(request.keep_alive);
+
+    // HTTP/1.1 closes on an explicit close token, in any case and position.
+    const std::string v11_close =
+        "GET /health HTTP/1.1\r\nconnection: Upgrade, Close\r\n\r\n";
+    CHECK(parse(v11_close, &request, &error) == HttpParseStatus::Complete);
+    CHECK(!request.keep_alive);
+
+    // Content-Length bodies are part of the frame; a short body is incomplete.
+    const std::string post =
+        "POST /generate HTTP/1.1\r\ncontent-length:  10 \r\n\r\ntokens=1,2";
+    CHECK(parse(post, &request, &error) == HttpParseStatus::Complete);
+    CHECK(request.body == "tokens=1,2");
+    CHECK(request.consumed == post.size());
+    CHECK(parse(post.substr(0, post.size() - 1), &request, &error) ==
+          HttpParseStatus::Incomplete);
+
+    // The POST body supplies token-ID parameters only when the target has no
+    // non-empty query; GET never falls back to its body.
+    CHECK(parse(post, &request, &error) == HttpParseStatus::Complete);
+    CHECK(generate_query_text(request) == "tokens=1,2");
+    const std::string post_both =
+        "POST /generate?tokens=9 HTTP/1.1\r\nContent-Length: 10\r\n\r\ntokens=1,2";
+    CHECK(parse(post_both, &request, &error) == HttpParseStatus::Complete);
+    CHECK(generate_query_text(request) == "tokens=9");
+    CHECK(parse(get, &request, &error) == HttpParseStatus::Complete);
+    CHECK(generate_query_text(request).empty());
+    const std::string partial_header = "GET /health HTTP/1.1\r\nHost: x\r\n";
+    CHECK(parse(partial_header, &request, &error) == HttpParseStatus::Incomplete);
+
+    // Pipelined requests: consumed covers the first frame only.
+    const std::string pipeline = get + v10;
+    CHECK(parse(pipeline, &request, &error) == HttpParseStatus::Complete);
+    CHECK(request.consumed == get.size());
+    CHECK(parse(std::string_view(pipeline).substr(request.consumed), &request, &error) ==
+          HttpParseStatus::Complete);
+    CHECK(request.path == "/generate");
+    CHECK(request.consumed == v10.size());
+
+    const char* malformed[] = {
+        "GET /health\r\n\r\n",
+        "GET /health HTTP/2.0\r\n\r\n",
+        "GET health HTTP/1.1\r\n\r\n",
+        "GET  HTTP/1.1\r\n\r\n",
+        "GET /health HTTP/1.1 extra\r\n\r\n",
+        "GET /health HTTP/1.1\r\nNoColon\r\n\r\n",
+        "GET /health HTTP/1.1\r\nBad Header: x\r\n\r\n",
+        "GET /health HTTP/1.1\r\n X: y\r\n\r\n",
+        "GET /health HTTP/1.1\r\nX: a\nb\r\n\r\n",
+        "GE\tT /health HTTP/1.1\r\n\r\n",
+        "GET /health HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+        "GET /health HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n1",
+        "GET /health HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+    };
+    for (const char* text : malformed) {
+        error.clear();
+        CHECK(parse(text, &request, &error) == HttpParseStatus::BadRequest);
+        CHECK(!error.empty());
+    }
+
+    error.clear();
+    std::string large_header = "GET /health HTTP/1.1\r\nX: ";
+    large_header.append(64 * 1024, 'a');
+    CHECK(parse(large_header, &request, &error) == HttpParseStatus::TooLarge);
+    error.clear();
+    const std::string large_body =
+        "POST /generate HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n";
+    CHECK(parse(large_body, &request, &error) == HttpParseStatus::TooLarge);
 }
 
 void check_penalty_query() {
@@ -151,6 +252,7 @@ int main() {
     try {
         check_valid_query();
         check_routing();
+        check_request_framing();
         check_penalty_query();
         check_invalid_queries();
         check_output_format();
