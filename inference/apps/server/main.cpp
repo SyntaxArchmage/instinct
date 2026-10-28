@@ -21,14 +21,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <csignal>
 #include <cstdint>
-#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cctype>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -36,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 
 namespace {
 // A single executor runs generations in FIFO order (CUDA shares the legacy
@@ -281,7 +282,8 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
     return true;
 }
 
-// One queued generation. The Connection's writer owns the fd and closes it.
+// One queued generation. The handler owns the fd; Connection only serializes
+// output for the writer.
 struct GenerationTask {
     std::shared_ptr<Connection> connection;
     instinct::frontend::GenerateQuery query;
@@ -403,32 +405,58 @@ void run_executor(const ModelT& model, GenerationQueue* queue, int prefill_chunk
     }
 }
 
-// Counts connection handler threads so shutdown can wait for them to drain.
-class HandlerTracker {
+// Tracks live connection handler threads and their fds, so shutdown can wake
+// idle keep-alive connections instead of waiting for the socket read timeout.
+// stop_reads() is one-shot; the fd is owned and closed by the handler, which
+// leaves the tracker first.
+class ConnectionTracker {
 public:
-    void enter() { (void)count_.fetch_add(1, std::memory_order_relaxed); }
+    void enter(int fd) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        fds_.insert(fd);
+        ++count_;
+    }
 
-    void leave() {
-        if (count_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    void leave(int fd) {
+        bool last = false;
+        {
             const std::lock_guard<std::mutex> lock(mutex_);
-            idle_.notify_all();
+            fds_.erase(fd);
+            last = --count_ == 0;
         }
+        if (last) idle_.notify_all();
+    }
+
+    // False once shutdown started: the handler should stop reading.
+    bool begin_read() const {
+        return !stopping_.load(std::memory_order_acquire);
+    }
+
+    // Shuts down the read side of every live connection: a blocked recv wakes
+    // with EOF, while in-flight responses can still write.
+    void stop_reads() {
+        stopping_.store(true, std::memory_order_release);
+        const std::lock_guard<std::mutex> lock(mutex_);
+        for (const int fd : fds_) (void)shutdown(fd, SHUT_RD);
     }
 
     void wait_idle() {
         std::unique_lock<std::mutex> lock(mutex_);
-        idle_.wait(lock, [this] { return count_.load(std::memory_order_acquire) == 0; });
+        idle_.wait(lock, [this] { return count_ == 0; });
     }
 
 private:
-    std::atomic<int> count_{0};
     std::mutex mutex_;
     std::condition_variable idle_;
+    std::unordered_set<int> fds_;
+    std::atomic<bool> stopping_{false};
+    int count_ = 0;
 };
 
 template <typename ModelT>
 void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
-                   int prefill_chunk, GenerationQueue* queue) {
+                   int prefill_chunk, GenerationQueue* queue,
+                   ConnectionTracker* tracker) {
     timeval timeout{};
     timeout.tv_sec = 10;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
@@ -439,6 +467,7 @@ void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
 
     std::string request;
     while (true) {
+        if (!tracker->begin_read()) return;
         request.clear();
         const int read_status = read_request(fd, &request);
         if (read_status != 0) return;  // timeout/EOF
@@ -546,7 +575,7 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
     std::thread executor([&queue, &model, prefill_chunk] {
         run_executor(model, &queue, prefill_chunk);
     });
-    HandlerTracker handlers;
+    ConnectionTracker connections;
     while (true) {
         pollfd fds[2] = {{listener, POLLIN, 0}, {stop_pipe[0], POLLIN, 0}};
         const int ready = poll(fds, 2, -1);
@@ -563,23 +592,24 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
             std::perror("accept");
             break;
         }
-        handlers.enter();
+        connections.enter(client);
         try {
-            std::thread([client, &model, eos_token, prefill_chunk, &queue, &handlers] {
+            std::thread([client, &model, eos_token, prefill_chunk, &queue, &connections] {
                 try {
-                    handle_client(client, model, eos_token, prefill_chunk, &queue);
+                    handle_client(client, model, eos_token, prefill_chunk, &queue,
+                                  &connections);
                 } catch (const std::exception& exception) {
                     std::fprintf(stderr, "request failed: %s\n", exception.what());
                     send_error(client, 500, "internal error");
                 }
                 close(client);
-                handlers.leave();
+                connections.leave(client);
             }).detach();
         } catch (const std::exception& exception) {
             std::fprintf(stderr, "cannot spawn worker: %s\n", exception.what());
             send_error(client, 503, "server busy");
             close(client);
-            handlers.leave();
+            connections.leave(client);
         }
     }
     close(listener);
@@ -587,10 +617,13 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
     close(stop_pipe[0]);
     close(stop_pipe[1]);
     queue.close();
+    // Wakes idle readers now; in-flight generations still drain and their
+    // responses can still be written.
+    connections.stop_reads();
     // Handlers blocked in Connection::run() are released by the executor's
-    // finish(), so the executor must be joined first or this would deadlock.
+    // finish(), so the executor must be joined before waiting for them.
     executor.join();
-    handlers.wait_idle();
+    connections.wait_idle();
     return 0;
 }
 }  // namespace

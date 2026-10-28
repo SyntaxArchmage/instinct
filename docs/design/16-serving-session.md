@@ -113,21 +113,23 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   close；fd 由 handler 持有并在连接结束时关闭，`SO_SNDTIMEO` 30 s 是单次 send 的上限。
   排队期间已完全断开的连接在 executor 取任务时用 `poll` 跳过。
 - SIGINT/SIGTERM 通过 self-pipe 唤醒 accept loop：停止接受新连接；已 accept 的请求在
-  queue 关闭前入队则会被 drain，关闭后入队返回 503。executor 排空已入队任务后 join，
-  再等待所有连接 handler 退出（handler 阻塞在 `Connection::run`，由 executor 的
-  `finish()` 放行，因此必须先 join executor），以 0 退出。没有总体 deadline：最坏要跑
-  完 1 个执行中 + 16 个排队 generation；空闲连接最多再等 `SO_RCVTIMEO` 10 s，慢速但
-  持续的客户端可延长 writer drain（`SO_SNDTIMEO` 只是单次 send 的上限）。第二个
+  queue 关闭前入队则会被 drain，关闭后入队返回 503。随后
+  `ConnectionTracker::stop_reads()` 对每个 live connection 的 read 端调用
+  `shutdown(fd, SHUT_RD)`：只关读端，in-flight 响应仍可写，空闲 keep-alive 连接不再等
+  `SO_RCVTIMEO` 的 10 s；之后进入 read 的 handler 直接退出。executor 排空已入队任务后
+  join（handler 阻塞在 `Connection::run` 时由 executor 的 `finish()` 放行，因此必须先
+  join executor），最后等待所有 handler 结束，以 0 退出。没有总体 deadline：最坏要跑完
+  1 个执行中 + 16 个排队 generation，慢速但持续的客户端可延长 writer drain
+  （`SO_SNDTIMEO` 只是单次 send 的上限）。第二个
   SIGINT/SIGTERM 立即 `_exit(0)`，编排层也可在此之后 SIGKILL。信号在 listen 之后安装，
   模型加载期间收到信号走默认处置。
 - 手工验证：`curl` 对 `/health` 与 `/generate` 各发两次时 “Re-using existing
   connection”；请求带 `Connection: close` 时响应后关闭；SSE 响应为 `Connection: close`；
-  两个并发 `/generate` 都 200；20 个并发
-  `/generate` 在 executor 已取走首个
-  任务时得到 17×200（1 执行 + 16 排队）+ 3×503，否则 16 排队 + 4×503；生成期间
-  `/health` 200；`stream=1` 的 SSE 正常收尾；空闲时 SIGTERM 约 0.7 s 退出（主要是
-  进程/model teardown）；1 个执行中 + 2 个排队时 SIGTERM，三条请求都收到完整 200、
-  server 随后 exit 0。
+  两个并发 `/generate` 都 200；空闲 keep-alive 连接下 SIGTERM 后客户端立即收到 EOF
+  （不再等 10 s），server 约 0.6 s 内 exit 0（主要是进程/model teardown）；20 个并发
+  `/generate` 在 executor 已取走首个任务时得到 17×200（1 执行 + 16 排队）+ 3×503，
+  否则 16 排队 + 4×503；生成期间 `/health` 200；`stream=1` 的 SSE 正常收尾；1 个执行
+  中 + 2 个排队时 SIGTERM，三条请求都收到完整 200、server 随后 exit 0。
 - penalties 的语义与默认值见 [12](12-sampler.md)；server 只做参数透传，`penalty_last_n=0`
   时整条路径 disabled。
 - `--backend cpu|cuda`（默认 cpu）显式选择 `qwen38::Model` 或
@@ -169,10 +171,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - auth/TLS：独立于 tokenizer，何时需要由部署方式决定。
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
 - per-request Session/DeviceModelState 生命周期与复用、CUDA 显存 admission、真正的并发
-  model 执行（batching/scheduler）与 backpressure/取消延迟；HTTP framing（pipelining、
-  Content-Length body、version/header 解析进 `frontend/http.h`）与 live-connection
-  registry（shutdown 主动 `shutdown(fd)` 唤醒空闲 keep-alive 连接）。连接线程（含空闲
-  keep-alive 连接）仍不设上限，shutdown 最多等一个 `SO_RCVTIMEO` 周期。Batching 归
+  model 执行（batching/scheduler）与 backpressure/取消延迟；per-accept `Connection` 把
+  fd ownership、read 注册与 shutdown 收拢（当前 `ConnectionTracker` 只是 shutdown 专用的
+  live-fd registry）；HTTP framing（pipelining、Content-Length body、version/header 解析进
+  `frontend/http.h`）。连接线程（含空闲 keep-alive 连接）仍不设上限；Batching 归
   [11](11-prefill-forward.md)/M4。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。
