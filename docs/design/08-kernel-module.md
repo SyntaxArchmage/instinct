@@ -193,8 +193,17 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `lane_group_scales`/`lane_qh`/`lane_group_values` 只覆盖 Tokens=1。
   prefill tile 为 8 token：32-element lane path 在 `(256, 4)` launch bounds 下用满
   64 registers（T=8 全部 0 spill），weight traffic 比 T=4 减半；sub-tile（T=1 与
-  4-token tail）仍用 `(256, 5)`/48 regs。H800 128-token prefill 110.3 → 116.7 t/s，
+  4-token tail）仍用 `(256, 5)`/48 regs。H800 128-token prefill 110.3 → 116.8 t/s，
   T=16 在 `(256,2)` 下实测更慢。
+  prefill tile 再叠 **4 output rows per warp**（`Rows=4`）：同一份 activation float4
+  供 4 个 output row 复用，x 的 load:FMA 比从 1:8 降到 1:32；`(256, 2)` launch
+  bounds、128 regs、0 spill。27B prefill 主导矩阵（Q4_0 17408x5120、Q4_1
+  17408x5120）单 kernel 实测 2.7–2.8x，整模型 prefill 116.8 → 237.0 t/s，logits 与
+  改前 **bitwise 相同**（每个 output row 的累加顺序不变）。行越界时 clamp 到最后一
+  行并由 epilogue 丢弃，避免把 row 值放进 runtime-indexed array 造成 stack spill。
+  decode（Tokens=1）仍 Rows=1 五 blocks/SM：该形状是 weight-bandwidth bound，
+  收 row 复用没有收益且会降 occupancy。K-quant（Q5_K/Q6_K）保持 lane-per-element，
+  尚未行复用。
   Q4_1 的 quant block 只有一个 32-element group；F32 的 dequant geometry 是
   1 element/block，改用 CUDA-local 的 32-element tile（`F32Tile`）。通用机制的约束是
   unit trait 的 `warp_value` / `lane_values`（K-quant 为 `lane_qh` +
@@ -359,9 +368,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    Q4_0/Q5_K 的 lane mapping 与 model-level 单 sync；当前约 930 launch/token。pairwise
    epilogue 融合（residual / silu_mul / sigmoid / softplus_affine）已基本用尽，下一步
    先 profile 确认 launch-bound，再评估 CUDA graph capture（需解决 position/workspace
-   的 graph 参数更新，见 OPEN）。prefill 的 scalar warp kernel tiling 已接近上限；
-   若 prefill 仍是优先级，下一步应评估 batched GEMM / tensor-core（或导入上游实现），
-   而不是继续调 tile。profile 显示 Q4_0、Q5_K
+   的 graph 参数更新，见 OPEN）。prefill 已做 8-token weight reuse 与 4-row warp
+   tiling，单 warp 内 x 复用与 weight 复用都用满；继续提升需要跨 warp 的 block
+   GEMM（shared-memory 分块）或 tensor-core，而不是继续调单 warp tile。profile 显示 Q4_0、Q5_K
    `ssm_out` 与 Q6_K lm_head 的 decode 都已到约 0.9–1 TB/s（约 HBM 的 50%），剩余
    偏低的是 Q4_1 / F32 小矩阵；prefill 由 linear issue 主导，GDN scan/attention 只在
    长 context 显著。后续优先 Q4_0 的 d/qs plane repack（见 OPEN）与 Q5_K prefill 的

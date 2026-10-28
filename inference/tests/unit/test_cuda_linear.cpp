@@ -182,6 +182,15 @@ void check_linear() {
                  instinct::test::kQ4_0, 8, 96, 2, "cuda linear q4_0 three units");
     check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(8) * 32),
                  instinct::test::kQ4_0, 8, 32, 2, "cuda linear q4_0 one unit");
+    // out_dim not divisible by the four rows a warp covers: the last warp's
+    // spare rows are clamped and dropped, so the full tile still has to match.
+    check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(6) * 32),
+                 instinct::test::kQ4_0, 6, 32, 8, "cuda linear q4_0 row tail");
+    check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(33) * 64),
+                 instinct::test::kQ4_0, 33, 64, 8, "cuda linear q4_0 row tail wide");
+    check_parity(instinct::test::q4_1_data(static_cast<std::size_t>(13) * 32),
+                 instinct::kernel::kTypeQ4_1, 13, 32, 8,
+                 "cuda linear q4_1 row tail");
     const auto f32_weight =
         instinct::test::f32_data(static_cast<std::size_t>(32) * 512, 7, 3);
     check_parity(f32_weight, instinct::kernel::kTypeF32, 32, 512, 2,
