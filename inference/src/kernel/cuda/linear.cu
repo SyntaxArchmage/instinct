@@ -463,9 +463,9 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             // Q8_0 has none, so those layouts keep the single-row launch.
             if constexpr (std::is_same_v<Unit, Q4_0Block>) {
                 // Q4_0 prefill is instruction bound; quantize the full tiles'
-                // activations once and run them through dp4a. The half tile and
-                // the 1..3 token tail keep the f32 path on the raw input (they
-                // are a small share of prefill and dp4a gains ~1.1x there).
+                // activations once and run them through dp4a. The half/pair
+                // tiles and the 1-token tail keep the f32 path on the raw input
+                // (they are a small share of prefill and dp4a gains ~1.1x).
                 const int units = in_dim / Q4_0Block::kSize;
                 if (!ensure_q8_workspace(static_cast<std::size_t>(full) * in_dim)) {
                     return false;
@@ -484,38 +484,34 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
                                                      in_dim, chunk_args, chunk_y);
             }
         }
+        // The tail launches advance one running cursor; `tail_args.data`
+        // slides with it so each tile sees its own epilogue rows.
+        int done = full;
         if (half_tail > 0) {
             launch_tile<Unit, kHalfTokens>(
-                weight, chunk_x + static_cast<std::size_t>(full) * in_dim, half_tail,
+                weight, chunk_x + static_cast<std::size_t>(done) * in_dim, half_tail,
                 out_dim, in_dim, tail_args,
-                chunk_y + static_cast<std::size_t>(full) * out_dim);
+                chunk_y + static_cast<std::size_t>(done) * out_dim);
+            done += half_tail;
+            if (tail_args.data != nullptr) {
+                tail_args.data += static_cast<std::size_t>(half_tail) * out_dim;
+            }
         }
         if (pair_tail > 0) {
-            EpilogueArgs pair_args = tail_args;
-            if (tail_args.data != nullptr) {
-                pair_args.data =
-                    tail_args.data + static_cast<std::size_t>(half_tail) * out_dim;
-            }
             launch_tile<Unit, kPairTokens>(
-                weight,
-                chunk_x + static_cast<std::size_t>(full + half_tail) * in_dim,
-                pair_tail, out_dim, in_dim, pair_args,
-                chunk_y + static_cast<std::size_t>(full + half_tail) * out_dim);
+                weight, chunk_x + static_cast<std::size_t>(done) * in_dim, pair_tail,
+                out_dim, in_dim, tail_args,
+                chunk_y + static_cast<std::size_t>(done) * out_dim);
+            done += pair_tail;
+            if (tail_args.data != nullptr) {
+                tail_args.data += static_cast<std::size_t>(pair_tail) * out_dim;
+            }
         }
         if (tail > 0) {
-            EpilogueArgs single_args = tail_args;
-            if (tail_args.data != nullptr) {
-                single_args.data = tail_args.data +
-                                   static_cast<std::size_t>(half_tail + pair_tail) *
-                                       out_dim;
-            }
             launch_tile<Unit, 1>(
-                weight,
-                chunk_x + static_cast<std::size_t>(full + half_tail + pair_tail) *
-                              in_dim,
-                tail, out_dim, in_dim, single_args,
-                chunk_y + static_cast<std::size_t>(full + half_tail + pair_tail) *
-                    out_dim);
+                weight, chunk_x + static_cast<std::size_t>(done) * in_dim, tail,
+                out_dim, in_dim, tail_args,
+                chunk_y + static_cast<std::size_t>(done) * out_dim);
         }
         if (cudaGetLastError() != cudaSuccess) return false;
     }

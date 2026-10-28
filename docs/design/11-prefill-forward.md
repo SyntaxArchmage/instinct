@@ -197,12 +197,16 @@ CLI `--speculative` 走 `generate_speculative`（greedy-only，拒绝 sampler/pe
 **33 ms**（1-token decode 为 21 ms），但一个 spec step 仍约 63 ms：save 0.57 ms +
 draft ~2 ms + verify 33 ms + rejection（75%）时 restore + replay 33 ms。即使按 62%
 接受率（另一个 prompt 的 CPU 观测）算，重放成本也让它只有 ~24 ms/token，仍慢于
-plain 的 20.4 ms/token。结论：MTP speculative 目前**不划算**，瓶颈是 rejection
-replay 与 MTP 接受率，而不是 weight 重读；`--speculative` 保持 experimental，
-K>1/per-token rollback 暂不投入。这里的
+plain 的 20.4 ms/token。即使 100% 接受，step = 0.57 + 2 + 33 ≈ 35.6 ms / 2 tokens
+= 17.8 ms/token，也只有 ~1.15x（break-even 接受率 ≈84%）。结论：MTP speculative
+目前**不划算**，瓶颈是 rejection replay、接受率与 K=1 verify 的固定成本，而不是
+weight 重读；`--speculative` 保持 experimental，K>1/per-token rollback 暂不投入。这里的
 "greedy" 是 **raw argmax**：不走 sampler、不含 repetition penalties，也不处理 EOS
 （driver 的职责）；K=1，K>1 需要 MTP 自己的 hidden 链式输入，见 OPEN。测试还比较
-speculative 结束后的 logits 与 plain decode 完全相同。
+speculative 结束后的 logits 与 plain decode：CPU 逐 bit 相同；CUDA 用 1e-4
+tolerance。短 prompt 实测差 ~4e-6，来源不止 2-token tile 的 rounding——长 context
+下 plain decode（seq=1、total≥64）走 split-KV attention，而 2-token verify 不走，
+这是测试未覆盖的额外 divergence 来源。
 
 
 ### 5. 实测
@@ -277,7 +281,8 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 - MTP speculative decode：K=1 的 greedy step 已实现（draft + 2-row verify +
   accept/replay），CLI `--speculative` 为 experimental。实测吞吐为负（31.8 vs
   48.9 t/s，接受 2/8）：2-token verify 已是单次 weight pass（33 ms），但 rejection
-  replay（33 ms × 75%）与 MTP 接受率让它不划算。K>1 需要 MTP hidden 链式输入；
+  replay（33 ms × 75%）与 MTP 接受率让它不划算；即便 100% 接受也只有 ~1.15x
+  （break-even ≈84%）。K>1 需要 MTP hidden 链式输入；
   采样分布下的 rejection sampling、per-token rollback 与 verify 批量 >2 均未做，
   且在当前接受率下不值得投入。EOS 已处理，sampler/penalties 被显式拒绝。GDN 的 recurrent state 不可逆，所以 rejected verify 后
   只能 restore 再 replay accepted prefix（j 次 forward）；这是整块 GDN copy 这一粒度

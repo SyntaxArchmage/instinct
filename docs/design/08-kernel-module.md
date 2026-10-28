@@ -181,10 +181,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `[out_dim, in_dim]`（quantized 或 F32），x/y 是 device pointer；当前 `w_type` 实现
   F32、Q4_0、Q4_1、Q5_K、Q6_K 与 Q8_0，其他类型返回 `Status::Unsupported`。所有类型都走
   warp-per-output-element：每 warp 一个 output row，一个 warp 同时算最多 8 个连续
-  token（`kTokensPerWarp`），weight unit 只读一次，full tile 无 per-token guard，
-  tail 4–7 先跑一个 4-token half tile、剩 1–3 走单 token launch；
-  grid = `(ceil(out_dim / kWarpRowsPerBlock), tokens / kTokensPerWarp)`，一个 CUDA
-  block 8 warps。32-element unit（F32/Q4_0/Q4_1）用 lane mapping：8 个 unit
+  token（`kTokensPerWarp`），weight unit 只读一次，full tile 无 per-token guard；
+  chunk 余量按 4 → 2 → 1 拆分（4-token tile、2-token tile、至多一个单 token launch）。
+  full tile 的 grid = `(ceil(out_dim / kWarpRowsPerBlock), tokens / kTokensPerWarp)`，
+  一个 CUDA block 8 warps。32-element unit（F32/Q4_0/Q4_1）用 lane mapping：8 个 unit
   共享一个 warp、每 unit 4 lane，quant unit 的 lane 读两个 2-byte 对齐的 qs word
   （8 个元素），F32 的 lane 读 tile 内的两条 float4；activation 都用两条 float4
   （低位半区 + 高位半区）。Q5_K 在 Tokens=1（decode 与 prefill tail）也走 lane
@@ -199,8 +199,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   真实用户是 MTP 的 `nextn.eh_proj`（decode 形状），因此 `kLaneMaxTokens=0`，全部
   走 lane-per-element。
   prefill tile 为 8 token：32-element lane path 在 `(256, 4)` launch bounds 下用满
-  64 registers（T=8 全部 0 spill），weight traffic 比 T=4 减半；sub-tile（T=1 与
-  4-token tail）仍用 `(256, 5)`/48 regs。H800 128-token prefill 110.3 → 116.8 t/s，
+  64 registers（T=8 全部 0 spill），weight traffic 比 T=4 减半；sub-tile（T=1/2/4
+  的 tail）仍用 `(256, 5)`/48 regs。H800 128-token prefill 110.3 → 116.8 t/s，
   T=16 在 `(256,2)` 下实测更慢。
   prefill tile 再叠 **4 output rows per warp**（`Rows=4`）：同一份 activation float4
   供 4 个 output row 复用，x 的 load:FMA 比从 1:8 降到 1:32；`(256, 2)` launch
@@ -476,11 +476,11 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `DeferSync` 的 stream ownership 也是 OPEN：当前 thread-local + legacy default
   stream，multi-session/stream policy 落地时要显式传 stream/context。
 - CUDA `linear` 的 tail 已按 4 → 2 → 1 拆分：2-token tail 走一个 tile（一次 weight
-  pass），3-token = 2+1。speculative 仍未转正（31.8 vs 48.9 t/s），瓶颈已转到
-  rejection replay 与 MTP 接受率，见 [11](11-prefill-forward.md) §4；CPU linear
-  tile 见 [15](15-attention-gdn-quantized-views.md) OPEN。
+  pass），3-token = 2+1。speculative 仍未转正，吞吐与归因见
+  [11](11-prefill-forward.md) §4；CPU linear tile 见
+  [15](15-attention-gdn-quantized-views.md) OPEN。
 - CUDA dp4a 的覆盖面：目前只有 Q4_0 的 prefill 全 tile（Q4_1/Q5_K/Q6_K 与所有
-  1..3 token 的 tile 仍是 f32）。把 Q4_1 的 min 项（`d*q + m` 需要每 block 的
+  2-token tile 与 1-token tail 仍是 f32）。把 Q4_1 的 min 项（`d*q + m` 需要每 block 的
   `Σa`）和 K-quant 的 6-bit 布局接进 dp4a、以及 decode（seq=1）是否值得量化
   activation，都未定。
 - activation 量化的复用：量化按 linear call 做，同一份 normed activation 送给
