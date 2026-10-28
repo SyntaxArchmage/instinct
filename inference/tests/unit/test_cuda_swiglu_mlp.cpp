@@ -13,7 +13,6 @@ namespace {
 void check_mlp() {
     using instinct::kernel::kTypeQ4_0;
     using instinct::kernel::kTypeQ4_1;
-    using instinct::kernel::kTypeQ8_0;
     const auto config = instinct::test::tiny_config();
     const int hidden = static_cast<int>(config.embedding_length);
     const int ffn = static_cast<int>(config.feed_forward_length);
@@ -96,11 +95,6 @@ void check_mlp() {
     unsupported.gate.type = 1;
     CHECK(!instinct::models::qwen38::cuda::upload_mlp_weights(config, unsupported,
                                                               &error));
-    const instinct::test::Bytes q8 =
-        instinct::test::q8_0_data(static_cast<std::size_t>(ffn) * hidden);
-    auto q8_gate = host;
-    q8_gate.gate = {q8.data(), kTypeQ8_0};
-    CHECK(!instinct::models::qwen38::cuda::upload_mlp_weights(config, q8_gate, &error));
     CHECK(instinct::models::qwen38::cuda::swiglu_mlp_block(
               config, *weights, nullptr, seq, &workspace,
               static_cast<float*>(device_out.data())) ==

@@ -141,6 +141,7 @@ struct Q4_1Block {
 struct Q8_0Block {
     static constexpr int kSize = static_cast<int>(kQ8_0BlockSize);
     static constexpr int kBytes = static_cast<int>(kQ8_0BlockBytes);
+    static constexpr int kLaneMaxTokens = 0;  // no lane path; eh_proj is decode-only
     static_assert(kSize == 32, "warp_value assumes one 32-element group");
 
     __device__ static float warp_value(const std::uint8_t* block, int lane, int) {

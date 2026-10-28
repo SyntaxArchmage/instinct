@@ -179,7 +179,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   device 时跳过。
 - `linear(weight, w_type, x, seq, out_dim, in_dim, y)`：weight 是 device-resident
   `[out_dim, in_dim]`（quantized 或 F32），x/y 是 device pointer；当前 `w_type` 实现
-  F32、Q4_0、Q4_1、Q5_K 与 Q6_K，其他类型返回 `Status::Unsupported`。所有类型都走
+  F32、Q4_0、Q4_1、Q5_K、Q6_K 与 Q8_0，其他类型返回 `Status::Unsupported`。所有类型都走
   warp-per-output-element：每 warp 一个 output row，一个 warp 同时算最多 8 个连续
   token（`kTokensPerWarp`），weight unit 只读一次，full tile 无 per-token guard，
   tail 4–7 先跑一个 4-token half tile、剩 1–3 走单 token launch；
@@ -192,9 +192,12 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   12 字节 scale 每 unit 解码一次；Tokens>1 在 prefill tile（8 token、4 blocks/SM、
   64-register 上限）下会 spill，因此 trait 用 `kLaneMaxTokens=1` 把 K lane path 限制
   在 Tokens=1，prefill 的 K-quant 仍走 lane-per-element。Q6_K 保持 lane-per-element。
-  `warp_value` 仍供 embedding（Q4_0/Q4_1）与 K-quant prefill（Q5_K/Q6_K）使用；
-  32-element unit 的 `lane_values` 覆盖所有 Tokens，Q5_K 的
-  `lane_group_scales`/`lane_qh`/`lane_group_values` 只覆盖 Tokens=1。
+  `warp_value` 仍供 embedding（Q4_0/Q4_1/Q5_K/Q6_K/Q8_0 的 quant unit）、
+  K-quant prefill（Q5_K/Q6_K）与 Q8_0 linear 使用；32-element unit 的
+  `lane_values` 覆盖 F32/Q4_0/Q4_1 的所有 Tokens，Q5_K 的
+  `lane_group_scales`/`lane_qh`/`lane_group_values` 只覆盖 Tokens=1。Q8_0 的唯一
+  真实用户是 MTP 的 `nextn.eh_proj`（decode 形状），因此 `kLaneMaxTokens=0`，全部
+  走 lane-per-element。
   prefill tile 为 8 token：32-element lane path 在 `(256, 4)` launch bounds 下用满
   64 registers（T=8 全部 0 spill），weight traffic 比 T=4 减半；sub-tile（T=1 与
   4-token tail）仍用 `(256, 5)`/48 regs。H800 128-token prefill 110.3 → 116.8 t/s，
@@ -411,7 +414,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    reuse，并对 4–7 token 的 chunk 余量使用 4-token half tile；1–3 token 的 tail 仍逐
    token 重读权重，列为 OPEN。
    attention decode/GDN prefill 形状另见 OPEN。smoke baseline 见 benchmark README。
-3. Q8_0 唯一 tensor 在 MTP，等 MTP binding 后再补；主层 `linear` 类型覆盖到此完整。
+3. Q8_0 的 CUDA `linear` 已支持（lane-per-element），synthetic parity 通过；真实
+   权重只有 MTP 的 `nextn.eh_proj` 一个 tensor，等 MTP binding 后补 real-matrix
+   覆盖。主层 `linear` 类型覆盖完整。
 4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。
 
 ## 明确不做（结构简化）

@@ -451,8 +451,8 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
         }
         float* chunk_y = y + static_cast<std::size_t>(begin) * out_dim;
         if (full > 0) {
-            // Row tiling needs the lane mapping, so the K-quant layouts (whose
-            // lane path is Tokens=1 only) keep the single-row launch.
+            // Row tiling needs a lane mapping: K-quant's is Tokens=1 only and
+            // Q8_0 has none, so those layouts keep the single-row launch.
             if constexpr (std::is_same_v<Unit, Q4_0Block>) {
                 // Q4_0 prefill is instruction bound; quantize the full tiles'
                 // activations once and run them through dp4a. The half tile and
@@ -539,6 +539,9 @@ Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
         case kTypeQ6_K:
             return to_status(launch_warp<Q6_KBlock>(weight, x, seq, out_dim, in_dim,
                                                     epilogue, y));
+        case kTypeQ8_0:
+            return to_status(launch_warp<Q8_0Block>(weight, x, seq, out_dim, in_dim,
+                                                    epilogue, y));
         default:
             return Status::Unsupported;
     }
@@ -552,6 +555,7 @@ bool linear_supports(std::int32_t w_type) {
         case kTypeQ4_1:
         case kTypeQ5_K:
         case kTypeQ6_K:
+        case kTypeQ8_0:
             return true;
         default:
             return false;

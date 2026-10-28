@@ -189,6 +189,7 @@ void check_linear() {
     CHECK(call(weight.data(), instinct::test::kQ4_0, 0, in_dim) == Status::Error);
     CHECK(call(weight.data(), instinct::test::kQ4_0, seq, in_dim - 1) == Status::Error);
     CHECK(call(weight.data(), 1, seq, in_dim) == Status::Unsupported);
+    CHECK(instinct::kernel::cuda::linear_supports(instinct::kernel::kTypeQ8_0));
     CHECK(instinct::kernel::cuda::linear(weight.data(), 1, nullptr, seq, out_dim, in_dim,
                                          nullptr) == Status::Error);
 
@@ -254,6 +255,10 @@ void check_linear() {
                      static_cast<std::size_t>(8) * 2048),
                  instinct::kernel::kTypeQ5_K, 8, 2048, 1,
                  "cuda linear q5_k lane full warp");
+    check_parity(instinct::test::q8_0_data(
+                     static_cast<std::size_t>(32) * 512),
+                 instinct::kernel::kTypeQ8_0, 32, 512, 13,
+                 "cuda linear q8_0 full plus tails");
     check_epilogue(weight, instinct::test::kQ4_0, out_dim, in_dim, seq,
                    EpilogueMode::Residual, "cuda linear residual q4_0");
     check_epilogue(weight, instinct::test::kQ4_0, out_dim, in_dim, 13,

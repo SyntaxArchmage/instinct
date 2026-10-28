@@ -10,9 +10,9 @@ bool linear_supports(std::int32_t w_type);
 
 // Device-resident matrix [out_dim, in_dim] times x [seq, in_dim], writing
 // y [seq, out_dim]. All pointers are device pointers; synchronous.
-// F32, Q4_0, Q4_1, Q5_K, and Q6_K are implemented; other types return
+// F32, Q4_0, Q4_1, Q5_K, Q6_K, and Q8_0 are implemented; other types return
 // Unsupported. Kernels require in_dim to be a multiple of the type's unit
-// (32 for F32/Q4_0/Q4_1, 256 for Q5_K/Q6_K); misalignment returns Error
+// (32 for F32/Q4_0/Q4_1/Q8_0, 256 for Q5_K/Q6_K); misalignment returns Error
 // rather than Unsupported.
 // The lane mapping reads Q4_0 qs spans as 16-bit words, Q4_1 spans as 32-bit
 // words, F32 tiles as float4, and the Q5_K decode path as uint2/uint32 words;
