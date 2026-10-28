@@ -66,6 +66,8 @@ struct ModelSnapshot {
 // MappedFile passed to load() must outlive the Model.
 class Model {
 public:
+    using Snapshot = ModelSnapshot;
+
     static std::optional<Model> load(const loader::GgufModel& model,
                                      const loader::MappedFile& file,
                                      std::string* error = nullptr);

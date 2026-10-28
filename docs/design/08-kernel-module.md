@@ -474,8 +474,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   全部主层权重，更大模型/多 session 的 weight streaming 与 upload 时机仍未定。
   `DeferSync` 的 stream ownership 也是 OPEN：当前 thread-local + legacy default
   stream，multi-session/stream policy 落地时要显式传 stream/context。
-- CUDA `linear` 的 2–3 token tail 仍走 T=1 launch（MTP/speculative verify 未单独
-  优化；CPU linear tile 见 [15](15-attention-gdn-quantized-views.md) OPEN）。
+- CUDA `linear` 的 2–3 token tail 仍走 T=1 launch；speculative verify 的 2-token
+  forward 因此按 token 重读权重（实测 spec 32.6 vs plain 49.0 t/s，见
+  [11](11-prefill-forward.md) §4），2/3-token tile 是下一个前置优化（CPU linear
+  tile 见 [15](15-attention-gdn-quantized-views.md) OPEN）。
 - CUDA dp4a 的覆盖面：目前只有 Q4_0 的 prefill 全 tile（Q4_1/Q5_K/Q6_K 与所有
   1..3 token 的 tile 仍是 f32）。把 Q4_1 的 min 项（`d*q + m` 需要每 block 的
   `Σa`）和 K-quant 的 6-bit 布局接进 dp4a、以及 decode（seq=1）是否值得量化

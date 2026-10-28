@@ -19,6 +19,13 @@ struct SamplingParams {
 // Deterministic argmax: the sampler keeps only the highest logit.
 inline constexpr SamplingParams kGreedySampling{0.0f, 0, 1.0f, 0};
 
+// True when the parameters select kGreedySampling's behavior (seed ignored).
+inline bool is_greedy(const SamplingParams& params) {
+    return params.temperature == 0.0f && params.top_k == 0 && params.top_p == 1.0f &&
+           params.penalty_last_n == 0 && params.penalty_repeat == 1.0f &&
+           params.penalty_freq == 0.0f && params.penalty_present == 0.0f;
+}
+
 // One sampled token plus whether it terminated the sequence.
 struct StepResult {
     std::int32_t token = 0;

@@ -56,16 +56,20 @@ std::optional<GenerateResult> generate_stream(
 `on_token` 接收 `const StepResult&`，返回 `false` 表示停止；停止前已采样的 token 仍计入
 结果。callback 抛出的异常向调用方传播。`GenerateResult.finish_reason` 是
 `FinishReason {None, Eos, MaxTokens, Cancelled}`；`generate` 是 callback 恒 true 的
-one-shot 包装，供 CLI/tests 使用。server 可直接持有每 request 一个 Session 以使用
-chunked prefill 与 step 级控制。
+one-shot 包装，供 CLI/tests 使用。`generate_speculative_stream` / `generate_speculative`
+是 greedy-only 的 MTP draft driver，保持同样的 EOS/streaming/cancel 语义；它要求
+model 暴露 `Snapshot` 与 `speculative_step`（`Model`、`DeviceModel` 都有）。server
+可直接持有每 request 一个 Session 以使用 chunked prefill 与 step 级控制。
 
 ### 3. CLI
 
 `instinct-cli --stream` 使用 `generate_stream`，每个 token 立即打印
 `stream: <token> <logprob> [done]` 并 flush stdout；最终打印完整 tokens/logprobs 与
 finish reason。`--backend cpu|cuda` 同样适用于 `--logits-out`。
-`--benchmark N` 在 prefill 后计时 N 个 decode step，输出
-`prefill_s` 与 `decode_tokens_per_s`，供性能 baseline 使用。
+`--benchmark N` 在 prefill 后计时 N 个 decode step，输出 `prefill_s` 与
+`decode_tokens_per_s`，供性能 baseline 使用。`--speculative` 切到 greedy MTP
+draft；此时 `--benchmark N` 计时 N 个生成 token（两 token/step，奇数 N 补一个
+plain decode），并额外打印 `speculative: drafts=/accepted=` 用于归因。
 
 ### 4. HTTP/SSE server
 

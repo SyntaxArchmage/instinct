@@ -187,7 +187,15 @@ restore snapshot 并重放 `[next, main]`。两条路径都前进 2 个 token，
 两次 decode 完全一致。CPU `Model` 与 CUDA `DeviceModel` 都有这个 step（device 用
 `forward_all_logits` 的 [2, vocab] logits）；synthetic（CPU）与真实 27B（CPU 与
 CUDA）上都断言 greedy 序列逐 token、结束 logits 逐 bit 相同；真实 27B 的 8-token
-smoke 在两个后端都接受 2/4 个 draft（样本很小，只作布线检查）。这里的
+smoke 在两个后端都接受 2/4 个 draft（样本很小，只作布线检查）。
+
+CLI `--speculative` 走 `generate_speculative`（greedy-only，拒绝 sampler/penalties），
+`--benchmark --speculative` 直接计时 spec step。真实 27B CUDA、128-token prompt、
+16 decode tokens 实测：**plain 49.0 t/s vs speculative 32.6 t/s**（decode_s 0.327 vs
+0.491）。一个 spec step 约 61 ms ≈ 3 个 decode step：save 0.57 ms + draft +
+2-token verify（仍走 T=1 linear tail，每个 token 重读一遍权重）+ rejection 概率下
+的 restore/replay；benchmark 另打印 `speculative: drafts=/accepted=`，接受率与
+verify 成本同为因素。先把 2-token linear tile 做出来再评估。这里的
 "greedy" 是 **raw argmax**：不走 sampler、不含 repetition penalties，也不处理 EOS
 （driver 的职责）；K=1，K>1 需要 MTP 自己的 hidden 链式输入，见 OPEN。测试还比较
 speculative 结束后的 logits 与 plain decode 完全相同。
@@ -264,8 +272,9 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 
 - MTP speculative decode：K=1 的 greedy step 已实现（draft + 2-row verify +
   accept/replay）。K>1 需要 MTP 自己的 hidden 链式输入；采样分布下的 rejection
-  sampling、verify 批量 >2、Session/CLI 接入（含 EOS/penalties）与吞吐测量都未做；
-  device 版 spec step 与 snapshot/restore 已就绪。GDN 的 recurrent state 不可逆，所以 rejected verify 后
+  sampling、K>1 与 verify 批量 >2 未做；CLI 已有 greedy `--speculative`，但吞吐为负
+  （32.6 vs 49.0 t/s），瓶颈是 verify 的 2-token forward 仍按 token 重读权重；
+  2-token linear tile 是下一个前置优化。EOS 已处理，sampler/penalties 被显式拒绝。GDN 的 recurrent state 不可逆，所以 rejected verify 后
   只能 restore 再 replay accepted prefix（j 次 forward）；这是整块 GDN copy 这一粒度
   选择的必然代价，需在实测里和「K 个 draft 一次 verify」的收益一起评估。device 侧
   draft 目前把整块 logits D2H 回 host 采样；接入 CUDA spec loop 时应改为 device

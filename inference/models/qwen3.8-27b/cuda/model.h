@@ -87,6 +87,8 @@ struct DeviceModelState {
 // Model boundary; tokens and logits are staged through per-state device buffers.
 class DeviceModel {
 public:
+    using Snapshot = DeviceSnapshot;
+
     static std::optional<DeviceModel> load(const loader::GgufModel& model,
                                            const loader::MappedFile& file,
                                            std::string* error = nullptr);

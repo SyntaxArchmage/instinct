@@ -34,6 +34,31 @@ struct GenerateRequest {
     int prefill_chunk = kDefaultPrefillChunk;  // must be >= 1
 };
 
+inline bool validate_request(const GenerateRequest& request, std::string* error) {
+    if (request.prompt == nullptr || request.prompt_len <= 0 ||
+        request.max_new_tokens <= 0 || request.prefill_chunk <= 0) {
+        if (error != nullptr) *error = "invalid prompt, max_new_tokens, or prefill_chunk";
+        return false;
+    }
+    return true;
+}
+
+// Chunked prefill into a raw model state; only the last chunk computes logits.
+template <typename ModelT, typename StateT>
+bool prefill_forward(const ModelT& model, StateT* state, const std::int32_t* prompt,
+                     int prompt_len, int chunk, float* logits,
+                     std::string* error = nullptr) {
+    for (int begin = 0; begin < prompt_len; begin += chunk) {
+        const int count = std::min(chunk, prompt_len - begin);
+        const bool last = begin + count == prompt_len;
+        if (!model.forward(prompt + begin, count, state, last ? logits : nullptr,
+                           error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Streams each generated token through on_token as soon as it is sampled.
 // Returning false from the callback stops generation; the result's
 // finish_reason is Cancelled unless the token also ended the sequence.
@@ -44,11 +69,7 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
                                               const GenerateRequest& request,
                                               OnToken&& on_token,
                                               std::string* error = nullptr) {
-    if (request.prompt == nullptr || request.prompt_len <= 0 ||
-        request.max_new_tokens <= 0 || request.prefill_chunk <= 0) {
-        if (error != nullptr) *error = "invalid prompt, max_new_tokens, or prefill_chunk";
-        return std::nullopt;
-    }
+    if (!validate_request(request, error)) return std::nullopt;
     std::optional<Session<ModelT>> session;
     try {
         session.emplace(model, request.max_new_tokens, request.eos_token,
@@ -80,6 +101,101 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
         result.finish_reason = FinishReason::Cancelled;
     }
     return result;
+}
+
+// Greedy-only speculative generation with the MTP draft head. The model must
+// expose Snapshot plus forward/speculative_step; Model and DeviceModel do. Raw
+// argmax: no sampler or penalties. EOS is included in the result and the
+// callback runs per emitted token; returning false cancels unless the token
+// also ended the sequence (same contract as generate_stream).
+template <typename ModelT, typename OnToken>
+std::optional<GenerateResult> generate_speculative_stream(
+    const ModelT& model, const GenerateRequest& request, OnToken&& on_token,
+    std::string* error = nullptr) {
+    if (!validate_request(request, error)) return std::nullopt;
+    if (!is_greedy(request.sampling)) {
+        if (error != nullptr) {
+            *error = "speculative generation requires greedy sampling without penalties";
+        }
+        return std::nullopt;
+    }
+
+    const int vocab = static_cast<int>(model.config().vocab_size);
+    if (request.eos_token >= vocab) {
+        if (error != nullptr) *error = "eos_token is out of range";
+        return std::nullopt;
+    }
+    auto state = model.new_state();
+    typename ModelT::Snapshot scratch;
+    std::vector<float> logits(static_cast<std::size_t>(vocab));
+    if (!prefill_forward(model, &state, request.prompt, request.prompt_len,
+                         request.prefill_chunk, logits.data(), error)) {
+        return std::nullopt;
+    }
+
+    const auto argmax = [vocab](const float* values) {
+        return static_cast<std::int32_t>(
+            std::max_element(values, values + vocab) - values);
+    };
+    std::vector<std::int32_t> generated;
+    std::vector<float> logprobs;
+    generated.reserve(static_cast<std::size_t>(request.max_new_tokens));
+    logprobs.reserve(static_cast<std::size_t>(request.max_new_tokens));
+    FinishReason finish = FinishReason::MaxTokens;
+    bool stop = false;
+    while (!stop && static_cast<int>(generated.size()) < request.max_new_tokens) {
+        std::int32_t tokens[2];
+        int count = 2;
+        if (request.max_new_tokens - static_cast<int>(generated.size()) == 1) {
+            tokens[0] = argmax(logits.data());
+            count = 1;
+        } else {
+            bool accepted = false;
+            if (!model.speculative_step(logits.data(), &state, &scratch, logits.data(),
+                                        tokens, &accepted, error)) {
+                return std::nullopt;
+            }
+        }
+        for (int i = 0; i < count; ++i) {
+            const std::int32_t token = tokens[i];
+            generated.push_back(token);
+            logprobs.push_back(0.0f);
+            const bool eos = token == request.eos_token;
+            const bool maxed =
+                static_cast<int>(generated.size()) == request.max_new_tokens;
+            const StepResult step{token, 0.0f, eos, eos || maxed};
+            if (!on_token(step)) {
+                finish = eos ? FinishReason::Eos
+                             : (maxed ? FinishReason::MaxTokens
+                                      : FinishReason::Cancelled);
+                stop = true;
+                break;
+            }
+            if (eos) {
+                finish = FinishReason::Eos;
+                stop = true;
+                break;
+            }
+            if (maxed) {
+                finish = FinishReason::MaxTokens;
+                stop = true;
+                break;
+            }
+        }
+    }
+
+    GenerateResult result;
+    result.tokens = std::move(generated);
+    result.logprobs = std::move(logprobs);
+    result.finish_reason = finish;
+    return result;
+}
+
+template <typename ModelT>
+std::optional<GenerateResult> generate_speculative(
+    const ModelT& model, const GenerateRequest& request, std::string* error = nullptr) {
+    return generate_speculative_stream(
+        model, request, [](const StepResult&) { return true; }, error);
 }
 
 // Request validation and SamplingParams -> SamplerConfig mapping live here.

@@ -36,6 +36,7 @@ struct RunOptions {
     const char* logits_out = nullptr;
     const char* tokens_out = nullptr;
     long benchmark_steps = 0;
+    bool speculative = false;
     long prefill_chunk = instinct::frontend::kDefaultPrefillChunk;
     long penalty_last_n = 0;
     double penalty_repeat = 1.0;
@@ -62,6 +63,8 @@ void usage() {
         "  --logits-out FILE    dump last-token logits and exit (parity mode)\n"
         "  --tokens-out FILE    generate greedily and dump the token IDs (parity)\n"
         "  --benchmark N        prefill the prompt, then time N decode steps\n"
+        "                       (with --speculative: N generated tokens)\n"
+        "  --speculative        greedy MTP speculative generation/benchmark\n"
         "  --prefill-chunk N    chunk for --benchmark/--logits-out/--tokens-out (default 64)\n");
 }
 
@@ -93,9 +96,72 @@ bool parse_tokens(const char* text, std::vector<std::int32_t>* tokens) {
     return text != nullptr && instinct::frontend::parse_tokens(text, tokens);
 }
 
+void report_benchmark(std::size_t prompt_tokens, int chunk, double prefill_s,
+                      long decode_tokens, double decode_s) {
+    std::printf("benchmark: prefill_tokens=%zu prefill_chunk=%d prefill_s=%.6f "
+                "decode_steps=%ld decode_s=%.6f decode_tokens_per_s=%.3f\n",
+                prompt_tokens, chunk, prefill_s, decode_tokens, decode_s,
+                decode_s > 0.0 ? static_cast<double>(decode_tokens) / decode_s : 0.0);
+}
+
+template <typename ModelT>
+int benchmark_speculative_cli(const ModelT& model,
+                              const std::vector<std::int32_t>& tokens,
+                              long decode_steps, int prefill_chunk) {
+    using Clock = std::chrono::steady_clock;
+    if (decode_steps <= 0 || prefill_chunk <= 0) return 2;
+    std::string error;
+    auto state = model.new_state();
+    typename ModelT::Snapshot scratch;
+    std::vector<float> logits(model.config().vocab_size);
+    const auto prefill_start = Clock::now();
+    if (!instinct::frontend::prefill_forward(
+            model, &state, tokens.data(), static_cast<int>(tokens.size()),
+            prefill_chunk, logits.data(), &error)) {
+        std::fprintf(stderr, "benchmark prefill failed: %s\n", error.c_str());
+        return 1;
+    }
+    const auto prefill_end = Clock::now();
+    const long spec_steps = decode_steps / 2;  // each step emits two tokens
+    long accepted_drafts = 0;
+    for (long step = 0; step < spec_steps; ++step) {
+        std::int32_t pair[2];
+        bool accepted = false;
+        if (!model.speculative_step(logits.data(), &state, &scratch, logits.data(),
+                                    pair, &accepted, &error)) {
+            std::fprintf(stderr, "benchmark speculative step failed: %s\n",
+                         error.c_str());
+            return 1;
+        }
+        accepted_drafts += accepted;
+    }
+    long emitted = spec_steps * 2;
+    if (decode_steps % 2 != 0) {
+        const auto best = std::max_element(logits.begin(), logits.end());
+        const auto token = static_cast<std::int32_t>(best - logits.begin());
+        if (!model.decode(token, &state, logits.data(), &error)) {
+            std::fprintf(stderr, "benchmark decode failed: %s\n", error.c_str());
+            return 1;
+        }
+        ++emitted;
+    }
+    const auto decode_end = Clock::now();
+    const double prefill_s =
+        std::chrono::duration<double>(prefill_end - prefill_start).count();
+    const double decode_s =
+        std::chrono::duration<double>(decode_end - prefill_end).count();
+    report_benchmark(tokens.size(), prefill_chunk, prefill_s, emitted, decode_s);
+    std::printf("speculative: drafts=%ld accepted=%ld\n", spec_steps,
+                accepted_drafts);
+    return 0;
+}
+
 template <typename ModelT>
 int benchmark_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
-                  long decode_steps, int prefill_chunk) {
+                  long decode_steps, int prefill_chunk, bool speculative) {
+    if (speculative) {
+        return benchmark_speculative_cli(model, tokens, decode_steps, prefill_chunk);
+    }
     using Clock = std::chrono::steady_clock;
     if (decode_steps <= 0 || prefill_chunk <= 0) return 2;
     // max_new_tokens = N + 1 so all N measured steps include a model decode.
@@ -124,10 +190,7 @@ int benchmark_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         std::chrono::duration<double>(prefill_end - prefill_start).count();
     const double decode_s =
         std::chrono::duration<double>(decode_end - prefill_end).count();
-    std::printf("benchmark: prefill_tokens=%zu prefill_chunk=%d prefill_s=%.6f "
-                "decode_steps=%ld decode_s=%.6f decode_tokens_per_s=%.3f\n",
-                tokens.size(), prefill_chunk, prefill_s, decode_steps, decode_s,
-                decode_s > 0.0 ? static_cast<double>(decode_steps) / decode_s : 0.0);
+    report_benchmark(tokens.size(), prefill_chunk, prefill_s, decode_steps, decode_s);
     return 0;
 }
 
@@ -136,7 +199,8 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
             const RunOptions& options) {
     if (options.benchmark_steps > 0) {
         return benchmark_cli(model, tokens, options.benchmark_steps,
-                             static_cast<int>(options.prefill_chunk));
+                             static_cast<int>(options.prefill_chunk),
+                             options.speculative);
     }
     std::string error;
     if (options.logits_out != nullptr) {
@@ -182,10 +246,14 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         std::fflush(stdout);
         return true;
     };
-    const auto result =
-        options.stream
-            ? instinct::frontend::generate_stream(model, request, print_step, &error)
-            : instinct::frontend::generate(model, request, &error);
+    const auto sink = [&](const instinct::frontend::StepResult& step) {
+        return !options.stream || print_step(step);
+    };
+    const std::optional<instinct::frontend::GenerateResult> result =
+        options.speculative
+            ? instinct::frontend::generate_speculative_stream(model, request, sink,
+                                                              &error)
+            : instinct::frontend::generate_stream(model, request, sink, &error);
     if (!result) {
         std::fprintf(stderr, "generate: %s\n", error.c_str());
         return 1;
@@ -272,6 +340,8 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--tokens-out") == 0) {
             options.tokens_out = value();
             if (options.tokens_out == nullptr) return invalid();
+        } else if (std::strcmp(option, "--speculative") == 0) {
+            options.speculative = true;
         } else if (std::strcmp(option, "--benchmark") == 0) {
             if (!parse_long(value(), 1, 1 << 20, &options.benchmark_steps)) {
                 return invalid();
@@ -315,6 +385,19 @@ int main(int argc, char** argv) {
         (options.logits_out != nullptr || options.tokens_out != nullptr)) {
         std::fprintf(stderr,
                      "error: --benchmark is exclusive with --logits-out/--tokens-out\n");
+        return 2;
+    }
+    if (options.speculative &&
+        (options.temperature != 0.0 || options.top_k != 0 || options.top_p != 1.0 ||
+         options.penalty_last_n != 0 || options.penalty_repeat != 1.0 ||
+         options.penalty_freq != 0.0 || options.penalty_present != 0.0)) {
+        std::fprintf(stderr,
+                     "error: --speculative is greedy-only and rejects "
+                     "sampling/penalty knobs\n");
+        return 2;
+    }
+    if (options.speculative && options.logits_out != nullptr) {
+        std::fprintf(stderr, "error: --speculative is not a logits mode\n");
         return 2;
     }
     if (options.logits_out != nullptr && options.tokens_out != nullptr) {

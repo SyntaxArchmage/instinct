@@ -297,6 +297,58 @@ void check_errors(const Model& model, const Config& config) {
 
     CHECK(generate(model, valid, &error).has_value());
 }
+void check_speculative_generate(const Model& model) {
+    std::string error;
+    const std::int32_t prompt[3] = {1, 2, 3};
+    const instinct::frontend::GenerateRequest plain_request{
+        prompt, 3, 4, -1, instinct::frontend::kGreedySampling};
+    const auto plain = instinct::frontend::generate(model, plain_request, &error);
+    CHECK(plain.has_value());
+    const auto spec =
+        instinct::frontend::generate_speculative(model, plain_request, &error);
+    CHECK(spec.has_value());
+    CHECK(spec->tokens == plain->tokens);
+    CHECK(spec->finish_reason == plain->finish_reason);
+
+    // Odd max_new_tokens takes the final single-token path.
+    auto odd_request = plain_request;
+    odd_request.max_new_tokens = 3;
+    const auto plain_odd = instinct::frontend::generate(model, odd_request, &error);
+    const auto spec_odd =
+        instinct::frontend::generate_speculative(model, odd_request, &error);
+    CHECK(plain_odd.has_value() && spec_odd.has_value());
+    CHECK(spec_odd->tokens == plain_odd->tokens);
+
+    // Non-greedy sampling is rejected rather than silently changed.
+    auto sampling_request = plain_request;
+    sampling_request.sampling.temperature = 0.7f;
+    CHECK(!instinct::frontend::generate_speculative(model, sampling_request, &error));
+    CHECK(error.find("greedy") != std::string::npos);
+
+    // EOS is included and stops the step; a cancelled callback is not EOS.
+    auto eos_request = plain_request;
+    eos_request.max_new_tokens = 4;
+    eos_request.eos_token = plain->tokens[0];
+    const auto eos_result =
+        instinct::frontend::generate_speculative(model, eos_request, &error);
+    CHECK(eos_result.has_value());
+    CHECK(eos_result->tokens.size() == 1);
+    CHECK(eos_result->tokens[0] == plain->tokens[0]);
+    CHECK(eos_result->finish_reason == instinct::frontend::FinishReason::Eos);
+
+    int calls = 0;
+    const auto cancelled = instinct::frontend::generate_speculative_stream(
+        model, plain_request,
+        [&](const instinct::frontend::StepResult&) {
+            ++calls;
+            return false;
+        },
+        &error);
+    CHECK(cancelled.has_value());
+    CHECK(calls == 1);
+    CHECK(cancelled->finish_reason == instinct::frontend::FinishReason::Cancelled);
+}
+
 }  // namespace
 
 int main() {
@@ -318,6 +370,7 @@ int main() {
         check_session(*model);
         check_stream(*model);
         check_sampling(*model);
+        check_speculative_generate(*model);
         check_errors(*model, config);
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
