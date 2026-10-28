@@ -5,6 +5,9 @@
 #      BACKEND (cpu|cuda, default cpu; cuda needs a CUDA engine build),
 #      PREFILL_CHUNK (engine prefill chunk; unset = the engine's default, and a
 #      value >= the token count is a single forward),
+#      TOPK (top-N overlap printed by compare, default 10; 0 disables),
+#      TOP1_MARGIN (tolerate an argmax mismatch when the smaller margin is below
+#      this value; default 0 = any mismatch fails),
 #      KEEP=1 to keep dumps under benchmark/results/logits/; change the tolerance
 #      with `benchmark-tool compare` on the kept files, not by rerunning this.
 #
@@ -20,6 +23,8 @@ MODEL=${1:?usage: compare_logits.sh <model.gguf> <token,ids> [atol] [rtol]}
 TOKENS=${2:?usage: compare_logits.sh <model.gguf> <token,ids> [atol] [rtol]}
 ATOL=${3:-0.25}
 RTOL=${4:-1e-3}
+TOPK=${TOPK:-10}
+TOP1_MARGIN=${TOP1_MARGIN:-0}
 BACKEND=${BACKEND:-cpu}
 # Leave the engine's own prefill default in charge when PREFILL_CHUNK is unset.
 CHUNK_ARGS=()
@@ -55,7 +60,7 @@ echo "llama: $LLAMA"
 echo "model: $MODEL"
 echo "tokens: $TOKENS"
 echo "chunk: ${PREFILL_CHUNK:-engine default}"
-echo "atol=$ATOL rtol=$RTOL"
+echo "atol=$ATOL rtol=$RTOL topk=$TOPK top1_margin=$TOP1_MARGIN"
 
 "$CLI" --backend "$BACKEND" --model "$MODEL" --tokens "$TOKENS" \
     "${CHUNK_ARGS[@]}" --logits-out "$OURS" &
@@ -63,4 +68,5 @@ cli_pid=$!
 "$LLAMA_LOGITS" --model "$MODEL" --tokens "$TOKENS" --out "$LLAMA" &
 llama_pid=$!
 parity_wait "$cli_pid" "$llama_pid"
-"$COMPARE" compare "$OURS" "$LLAMA" --atol "$ATOL" --rtol "$RTOL" --top1
+"$COMPARE" compare "$OURS" "$LLAMA" --atol "$ATOL" --rtol "$RTOL" --top1 \
+    --topk "$TOPK" --top1-margin "$TOP1_MARGIN"

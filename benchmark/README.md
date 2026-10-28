@@ -121,7 +121,7 @@ reference 自身的正确性由 `benchmark/tests` 校验。生产 target 不依�
 | dequant | **bitwise**（memcmp） | 与 `ggml` 的 `dequantize_row_*` 逐字节一致 |
 | 单算子 | ULP / 相对误差 | 与 llama.cpp CPU reference 对齐 |
 | block 输出 | 绝对/相对容差 | fp32 下 max abs diff |
-| 最终 logits | 容差 + top-1 一致 | `compare_logits.sh`；分层口径见 09 §6 |
+| 最终 logits | 容差 + top-1 一致 + KL/top-10 读数 | `compare_logits.sh`；分层口径见 09 §6 |
 | token 流 | `matched_prefix` | `compare_generation.sh`；见 09 §7 |
 
 **不承诺跨实现 bitwise**：summation order、FMA、SIMD 与 exp/cos 实现不同，独立实现的浮点结果
@@ -148,7 +148,8 @@ BACKEND=cuda benchmark/compare_logits.sh var/models/unsloth/Qwen3.8-27B-GGUF/Qwe
 
 脚本用同一个 build tree 的 engine（`inference/instinct-cli --logits-out`）和 llama.cpp
 （CPU、硬件默认线程数、F32 KV、flash attention 关闭）并行 dump 最后一个 token 的
-logits，然后由 `benchmark-tool compare --top1` 裁决 tolerance 与 argmax。
+logits，然后由 `benchmark-tool compare --top1 --topk 10` 裁决 tolerance 与
+argmax，并打印 KL 与 top-10 overlap。
 `BACKEND=cpu|cuda` 选择 engine model（默认 cpu），reference 始终是 llama.cpp CPU。
 `KEEP=1` 会把 dump 留在 `benchmark/results/logits/`；`PREFILL_CHUNK` 控制 engine 的
 分块 prefill。长 prompt 的容差口径与基线见

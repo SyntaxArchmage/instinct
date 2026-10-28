@@ -106,7 +106,7 @@ bool gdn(const float* q, const float* k, const float* v, const float* gate,
 | conv1d | `ggml_ssm_conv` | 相对误差 |
 | gated delta net | `ggml_gated_delta_net` | 相对误差 |
 | gated RMSNorm（norm × silu） | `ggml_rms_norm` + `ggml_silu` + `ggml_mul` | 相对误差 |
-| 整模型 last-token logits | llama.cpp `llama_decode` | 容差 + top-1（`compare_logits.sh`，§6） |
+| 整模型 last-token logits | llama.cpp `llama_decode` | 容差 + top-1 + KL/top-k 读数（`compare_logits.sh`，§6） |
 | 整模型 greedy token 流 | llama.cpp `llama_sampler_init_greedy` + `llama_decode` | `matched_prefix`（`compare_generation.sh`，§7） |
 
 attention 不用 `ggml_flash_attn_ext`：reference 要固定 scale、causal mask 与 GQA repeat 的
@@ -192,8 +192,10 @@ BACKEND=cuda benchmark/compare_logits.sh <model.gguf> <token,ids> [atol] [rtol]
 2. reference：`llama-logits --model ... --tokens ... --out llama.f32`。
    llama.cpp 用 CPU（`n_gpu_layers=0`）、硬件默认线程数（row-split，线程数不改变
    logits）、F32 KV、flash attention 关闭，与 CPU f32 reference 的语义对齐。
-3. engine 与 llama 两条 leg 并行；`benchmark-tool compare ... --top1` 打印 top-1
-   （含 margin）并裁决：tolerance 超限或 `--top1` 下 argmax 不一致都返回非零。
+3. engine 与 llama 两条 leg 并行；`benchmark-tool compare ... --top1 --topk 10`
+   打印 top-1（含 margin）、KL(P_expected || P_actual) 与 top-10 token set 的 overlap，
+   并裁决：tolerance 超限或 `--top1` 下 argmax 不一致都返回非零；`--top1-margin V`
+   在 ref/expected margin < V 时容忍 argmax mismatch（默认 0 = 不容忍）。
    脚本输出 model/tokens/backend/llama commit/容差；`KEEP=1` 把两份 dump 留在
    `benchmark/results/logits/<model>_<token-count>_<hash>/`，内含与 backend 无关的
    `llama.f32` 和 `ours.<backend>.f32`；长 token list 不会超过文件名长度限制。换
@@ -203,7 +205,8 @@ BACKEND=cuda benchmark/compare_logits.sh <model.gguf> <token,ids> [atol] [rtol]
 ```bash
 build-bench/benchmark/benchmark-tool compare \
   benchmark/results/logits/<dir>/ours.cuda.f32 \
-  benchmark/results/logits/<dir>/llama.f32 --atol 0.3 --rtol 1e-3 --top1
+  benchmark/results/logits/<dir>/llama.f32 --atol 0.3 --rtol 1e-3 --top1 \
+  --topk 10 --top1-margin 0.5
 ```
 
 基线（smoke-level：单 prompt、单 quant、单次测量；Qwen3.8-27B Q4_0，tokens `1,2,3,4`）：
@@ -257,18 +260,19 @@ BACKEND=cuda INFERENCE_BUILD_DIR=build-cuda \
    **top-1 一致仍是硬判据**，`max_abs` 只作为量级监控。op-level 的
    `test_cuda_linear` 仍用 1e-4：它的 reference 对 Q4_0 的所有行、Q5_K 的 full tile
    行同样做 int8 量化（Q5_K tail 保持 f32），比较的是 dp4a 整数路径本身。
-2. engine↔ref：`benchmark-tool` 只有 `--top1`（argmax + margin）与 atol，没有 KL /
-   top-10 模式，脚本 exit code 仍是「任一 element 超 atol 或 argmax 不同即失败」的机械
-   判据。**判读规则**是人的读数口径：top-1 一致只有在 ref margin 明显大于 ref 自身的
-   spread 时才有判别力；margin 很小的 prompt 只记录 margin 与 KL，MISMATCH 不视为回归。
-   把这条规则做成 tool flag 见 OPEN。
+2. engine↔ref：`benchmark-tool compare` 除 atol 与 `--top1`（argmax + margin）外，
+   总是报告 KL(P_expected || P_actual)，`--topk N` 再报告 top-N token set overlap；
+   exit code 仍是 tolerance 与 argmax 的机械判据。top-1 一致只有在 ref margin 明显大于
+   ref 自身 spread 时才有判别力，因此 `--top1-margin V` 在 ref/expected margin < V 时把
+   argmax mismatch 降级为可容忍读数（默认 0 保持旧行为）；margin 很小的 prompt 仍以
+   margin 与 KL 记录为主，MISMATCH 不视为回归。KL/overlap 只打印、不单独触发失败，
+   避免给它们设一个没有依据的全局阈值。
 3. atol 只用于固定 prompt 的回归——每个 prompt 用自己的表内基线；**没有全局 atol
    适用于任意 prompt**，默认 0.25 只对应 4-token baseline（该行 max_abs=0.234）。
 
 ref 的 spread 依赖编译选项：pinned commit、编译器、`CMAKE_BUILD_TYPE` 或
 `GGML_NATIVE` 变化后需要重测。E2E build 目前强制 `GGML_CUDA=OFF`，GPU reference 要
-单独构建；`llama-logits --gpu-layers` 做成一等选项、KL / top-10 指标、margin-gated
-top-1 都留在 OPEN。
+单独构建；`llama-logits --gpu-layers` 做成一等选项仍留在 OPEN。
 
 差异来源：llama.cpp 用自己的量化 activation path（Q4_0 vec_dot，activation 也被量化）、
 它自己的 GDN/attention 实现，且 CPU 代码路径随 -O2/-O3 变化；engine CUDA 的 Q4_0
@@ -332,7 +336,7 @@ BACKEND=cuda INFERENCE_BUILD_DIR=build-cuda \
 |---|---|
 | dequant | bitwise |
 | 单算子 | `compare_floats`，容差写在测试里 |
-| 整模型 logits | `compare_logits.sh`：atol/rtol + top-1；分层验收与基线见 §6 |
+| 整模型 logits | `compare_logits.sh`：atol/rtol + top-1 + KL/top-k 读数；分层验收与基线见 §6 |
 | 整模型 token 流 | `compare_generation.sh` + `benchmark-tool tokens`：`matched_prefix`，见 §7 |
 
 **不承诺跨实现 bitwise**：summation order、FMA、SIMD、exp/cos 都不同；bitwise 只在共享同一份
@@ -369,7 +373,6 @@ kernel 代码时成立。
 ## OPEN
 
 - logits / generation parity 的多 quant 覆盖；按 prompt 的容差表；把
-  `llama-logits --gpu-layers` 做成一等选项，并在 `benchmark-tool` 加 KL / top-10
-  指标与 margin-gated top-1（见 §6、§7）。
+  `llama-logits --gpu-layers` 做成一等选项（见 §6、§7）。
 - reference 自身的 build-flag sensitivity：把 `llama_cpp.ref` 的构建参数（至少
   `CMAKE_BUILD_TYPE`）也钉住并记录进 meta，避免 O2/O3 漂移污染未来的容差表（见 §6）。

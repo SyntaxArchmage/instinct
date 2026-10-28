@@ -13,6 +13,8 @@
 
 #include "llama.h"
 
+#include "option_parse.h"
+
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -72,19 +74,6 @@ struct ContextDeleter {
 struct SamplerDeleter {
     void operator()(llama_sampler* sampler) const { llama_sampler_free(sampler); }
 };
-
-// Same bool + out-param shape as parse_tokens and frontend/parse.h.
-bool parse_long_option(const char* text, long min, long max, long* out) {
-    if (text == nullptr) return false;
-    char* end = nullptr;
-    errno = 0;
-    const long value = std::strtol(text, &end, 10);
-    if (end == text || *end != '\0' || errno != 0 || value < min || value > max) {
-        return false;
-    }
-    *out = value;
-    return true;
-}
 
 bool parse_float_option(const char* text, double min, double max, float* out) {
     if (text == nullptr) return false;
@@ -175,7 +164,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--out") == 0) {
             output_path = value();
         } else if (std::strcmp(option, "--gen-tokens") == 0) {
-            if (!parse_long_option(value(), 1, 1 << 20, &gen_tokens)) {
+            if (!benchmark_tool::parse_long_option(value(), 1, 1 << 20, &gen_tokens)) {
                 usage();
                 return 2;
             }
@@ -187,7 +176,7 @@ int main(int argc, char** argv) {
             }
         } else if (std::strcmp(option, "--penalty-last-n") == 0) {
             long parsed = 0;
-            if (!parse_long_option(value(), 0, 1 << 20, &parsed)) {
+            if (!benchmark_tool::parse_long_option(value(), 0, 1 << 20, &parsed)) {
                 usage();
                 return 2;
             }

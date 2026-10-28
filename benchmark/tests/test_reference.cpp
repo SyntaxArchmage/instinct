@@ -273,6 +273,54 @@ void check_token_sequences() {
     CHECK(empty.matched_prefix == 0);
 }
 
+void check_distributions() {
+    using benchmark::compare_distributions;
+
+    // Identical buffers: zero KL, identical ranks and margins, full overlap.
+    const float flat[] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const auto same = compare_distributions(flat, flat, 4, 2);
+    CHECK(same.kl_expected_actual == 0.0);
+    CHECK(same.top1_actual == 0 && same.top1_expected == 0);
+    CHECK(same.margin_actual == 0.0 && same.margin_expected == 0.0);
+    CHECK(same.topk_overlap == 2);
+    CHECK(same.topk_actual == std::vector<std::size_t>({0, 1}));
+    CHECK(same.topk_expected == std::vector<std::size_t>({0, 1}));
+
+    // KL(P_expected || P_actual) for expected [0.75, 0.25] and actual
+    // [0.5, 0.5] is 0.13081203594113696.
+    const float actual[] = {std::log(0.5f), std::log(0.5f)};
+    const float expected[] = {std::log(0.75f), std::log(0.25f)};
+    const auto shifted = compare_distributions(actual, expected, 2, 2);
+    CHECK(std::fabs(shifted.kl_expected_actual - 0.13081203594113696) < 1e-6);
+    CHECK(shifted.top1_actual == 0 && shifted.top1_expected == 0);
+    CHECK(std::fabs(shifted.margin_actual) < 1e-6);
+    CHECK(std::fabs(shifted.margin_expected - std::log(3.0f)) < 1e-6);
+    CHECK(shifted.topk_overlap == 2);
+
+    // Top-k overlap compares sets, not ranks; ties take lower indices.
+    const float ranked_a[] = {5.0f, 4.0f, 3.0f, 2.0f};
+    const float ranked_b[] = {5.0f, 3.0f, 4.0f, 1.0f};
+    const auto ranked = compare_distributions(ranked_a, ranked_b, 4, 2);
+    CHECK(ranked.topk_actual == std::vector<std::size_t>({0, 1}));
+    CHECK(ranked.topk_expected == std::vector<std::size_t>({0, 2}));
+    CHECK(ranked.topk_overlap == 1);
+    CHECK(std::fabs(ranked.margin_actual - 1.0) < 1e-6);
+    CHECK(std::fabs(ranked.margin_expected - 1.0) < 1e-6);
+
+    // A token that actual effectively rules out dominates the KL.
+    const float narrow[] = {0.0f, -1000.0f};
+    const float uniform[] = {0.0f, 0.0f};
+    const auto large = compare_distributions(narrow, uniform, 2, 1);
+    CHECK(std::fabs(large.kl_expected_actual - 499.30685281944005) < 1e-6);
+
+    // top_k == 0 reports no sets; a single token has an infinite margin.
+    const auto none = compare_distributions(flat, flat, 4, 0);
+    CHECK(none.topk_actual.empty() && none.topk_expected.empty());
+    CHECK(none.topk_overlap == 0);
+    const auto single = compare_distributions(flat, flat, 1, 1);
+    CHECK(std::isinf(single.margin_actual));
+}
+
 }  // namespace
 
 int main() {
@@ -283,6 +331,7 @@ int main() {
         check_conv1d();
         check_gdn();
         check_token_sequences();
+        check_distributions();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;

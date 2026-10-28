@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace benchmark {
 // Result of comparing two buffers. `exact` is true only when every compared
@@ -40,4 +41,27 @@ struct TokenDiff {
 TokenDiff compare_token_sequences(const std::int32_t* actual, std::size_t actual_size,
                                   const std::int32_t* expected,
                                   std::size_t expected_size);
+
+// Distribution-level comparison of two equal-length f32 logit buffers.
+// `kl_expected_actual` is KL(P_expected || P_actual) accumulated in double:
+// zero for identical distributions and larger when actual puts less mass where
+// expected does. Logits are assumed finite. Top-1 indices
+// break ties toward the lower token index; `margin` is the top-1 logit minus
+// the best logit at another index (+infinity for a single token).
+// `topk_actual`/`topk_expected` list the highest-logit indices in rank order
+// (lower index first on ties), clamped to the buffer length; `topk_overlap`
+// counts the tokens present in both sets. top_k == 0 leaves the sets empty.
+struct DistributionDiff {
+    double kl_expected_actual = 0.0;
+    std::size_t top1_actual = 0;
+    std::size_t top1_expected = 0;
+    double margin_actual = 0.0;
+    double margin_expected = 0.0;
+    std::size_t topk_overlap = 0;
+    std::vector<std::size_t> topk_actual;
+    std::vector<std::size_t> topk_expected;
+};
+
+DistributionDiff compare_distributions(const float* actual, const float* expected,
+                                       std::size_t n, std::size_t top_k);
 }  // namespace benchmark

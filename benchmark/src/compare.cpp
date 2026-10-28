@@ -4,9 +4,55 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
+#include <vector>
 
 namespace benchmark {
+namespace {
+// Indices of the k highest values, rank order, ties toward the lower index.
+std::vector<std::size_t> top_indices(const float* values, std::size_t n,
+                                     std::size_t k) {
+    std::vector<std::size_t> indices(n);
+    for (std::size_t i = 0; i < n; ++i) indices[i] = i;
+    const std::size_t count = std::min(k, n);
+    std::partial_sort(indices.begin(), indices.begin() + count, indices.end(),
+                      [values](std::size_t a, std::size_t b) {
+                          if (values[a] != values[b]) return values[a] > values[b];
+                          return a < b;
+                      });
+    indices.resize(count);
+    return indices;
+}
+
+// Argmax and the best logit at another index. Ties take the lower index and
+// yield a zero margin; a single value has an infinite margin.
+std::size_t top1_with_margin(const float* values, std::size_t n, double* margin) {
+    std::size_t index = 0;
+    double best = values[0];
+    double second = -std::numeric_limits<double>::infinity();
+    for (std::size_t i = 1; i < n; ++i) {
+        const double value = values[i];
+        if (value > best) {
+            second = best;
+            best = value;
+            index = i;
+        } else if (value > second) {
+            second = value;
+        }
+    }
+    *margin = best - second;
+    return index;
+}
+
+double log_sum_exp(const float* values, std::size_t n, double max_value) {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        sum += std::exp(static_cast<double>(values[i]) - max_value);
+    }
+    return std::log(sum);
+}
+}  // namespace
 
 Diff compare_exact(const void* a, const void* b, std::size_t bytes) {
     Diff diff;
@@ -93,4 +139,43 @@ TokenDiff compare_token_sequences(const std::int32_t* actual, std::size_t actual
     return diff;
 }
 
+DistributionDiff compare_distributions(const float* actual, const float* expected,
+                                       std::size_t n, std::size_t top_k) {
+    DistributionDiff diff;
+    if (n == 0) return diff;
+
+    diff.top1_actual = top1_with_margin(actual, n, &diff.margin_actual);
+    diff.top1_expected = top1_with_margin(expected, n, &diff.margin_expected);
+
+    if (top_k > 0) {
+        diff.topk_actual = top_indices(actual, n, top_k);
+        diff.topk_expected = top_indices(expected, n, top_k);
+        std::vector<std::size_t> left = diff.topk_actual;
+        std::vector<std::size_t> right = diff.topk_expected;
+        std::sort(left.begin(), left.end());
+        std::sort(right.begin(), right.end());
+        std::vector<std::size_t> common;
+        std::set_intersection(left.begin(), left.end(), right.begin(), right.end(),
+                              std::back_inserter(common));
+        diff.topk_overlap = common.size();
+    }
+
+    const double max_actual = actual[diff.top1_actual];
+    const double max_expected = expected[diff.top1_expected];
+    const double log_sum_actual = log_sum_exp(actual, n, max_actual);
+    const double log_sum_expected = log_sum_exp(expected, n, max_expected);
+    double kl = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double log_expected =
+            (static_cast<double>(expected[i]) - max_expected) - log_sum_expected;
+        const double probability_expected = std::exp(log_expected);
+        if (probability_expected == 0.0) continue;
+        const double log_actual =
+            (static_cast<double>(actual[i]) - max_actual) - log_sum_actual;
+        kl += probability_expected * (log_expected - log_actual);
+    }
+    // Clamp only negative rounding; NaN (non-finite logits) stays visible.
+    diff.kl_expected_actual = kl < 0.0 ? 0.0 : kl;
+    return diff;
+}
 }  // namespace benchmark

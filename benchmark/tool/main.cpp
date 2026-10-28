@@ -1,17 +1,23 @@
 // benchmark-tool: thin CLI over the instinct_benchmark library.
 //
 //   benchmark-tool compare <actual.f32> <expected.f32>
-//       [--atol V] [--rtol V] [--exact] [--top1]
+//       [--atol V] [--rtol V] [--exact] [--top1] [--top1-margin V]
+//       [--topk N]
 //   benchmark-tool tokens <actual.i32> <expected.i32>
 //
 // Raw f32 dumps are compared element-wise with |a-b| <= atol + rtol*|b|.
 // --exact compares the raw bytes instead. --top1 reports argmax/margin for both
-// buffers and makes an argmax mismatch fail the comparison. `tokens` compares
-// i32 token sequences and reports their equal leading prefix, so a shorter
-// sequence that hits EOS is not a size error. Exit code 0 means the buffers
-// match, 1 means they do not, 2 means a usage or I/O error.
+// buffers and makes an argmax mismatch fail the comparison;
+// --top1-margin V tolerates a mismatch when the expected margin is below V.
+// KL(P_expected || P_actual) is always reported, and --topk N additionally
+// reports the overlap of the two top-N token sets. `tokens` compares i32 token sequences
+// and reports their equal leading prefix, so a shorter sequence that hits EOS
+// is not a size error. Exit code 0 means the buffers match, 1 means they do
+// not, 2 means a usage or I/O error.
 
 #include "benchmark/compare.h"
+
+#include "option_parse.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,7 +26,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <limits>
 #include <string>
 #include <vector>
 
@@ -29,7 +34,8 @@ namespace {
 void usage() {
     std::fprintf(stderr,
                  "usage: benchmark-tool compare <actual.f32> <expected.f32> "
-                 "[--atol V] [--rtol V] [--exact] [--top1]\n"
+                 "[--atol V] [--rtol V] [--exact] [--top1] [--top1-margin V] "
+                 "[--topk N]\n"
                  "       benchmark-tool tokens <actual.i32> <expected.i32>\n");
 }
 
@@ -79,24 +85,8 @@ void print_diff(const benchmark::Diff& diff) {
     }
 }
 
-struct Top1 {
-    std::size_t index = 0;
-    float value = 0.0f;
-    float margin = 0.0f;
-};
-
-Top1 top1(const std::vector<float>& values) {
-    Top1 result;
-    result.index = static_cast<std::size_t>(
-        std::max_element(values.begin(), values.end()) - values.begin());
-    result.value = values[result.index];
-    float second = -std::numeric_limits<float>::infinity();
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        if (i != result.index && values[i] > second) second = values[i];
-    }
-    result.margin = result.value - second;
-    return result;
-}
+// Bound the printed set; the comparison itself clamps to the dump length.
+constexpr long kMaxTopK = 1024;
 
 int compare_tokens(const char* actual_path, const char* expected_path) {
     std::string error;
@@ -154,12 +144,29 @@ int main(int argc, char** argv) {
     double rtol = 0.0;
     bool exact = false;
     bool check_top1 = false;
+    double top1_margin = 0.0;
+    std::size_t top_k = 0;
 
     for (int i = 4; i < argc; ++i) {
         if (std::strcmp(argv[i], "--exact") == 0) {
             exact = true;
         } else if (std::strcmp(argv[i], "--top1") == 0) {
             check_top1 = true;
+        } else if (std::strcmp(argv[i], "--topk") == 0) {
+            long parsed = 0;
+            if (i + 1 >= argc ||
+                !benchmark_tool::parse_long_option(argv[++i], 0, kMaxTopK, &parsed)) {
+                std::fprintf(stderr, "error: --topk requires an integer in [0, %ld]\n",
+                             kMaxTopK);
+                return 2;
+            }
+            top_k = static_cast<std::size_t>(parsed);
+        } else if (std::strcmp(argv[i], "--top1-margin") == 0) {
+            if (i + 1 >= argc || !parse_tolerance(argv[++i], &top1_margin)) {
+                std::fprintf(stderr,
+                             "error: --top1-margin requires a finite non-negative value\n");
+                return 2;
+            }
         } else if (std::strcmp(argv[i], "--atol") == 0) {
             if (i + 1 >= argc || !parse_tolerance(argv[++i], &atol)) {
                 std::fprintf(stderr, "error: --atol requires a finite non-negative value\n");
@@ -212,13 +219,29 @@ int main(int argc, char** argv) {
 
     const benchmark::Diff diff =
         benchmark::compare_floats(actual.data(), expected.data(), actual.size(), atol, rtol);
-    const Top1 actual_top = top1(actual);
-    const Top1 expected_top = top1(expected);
-    const bool top1_match = actual_top.index == expected_top.index;
-    std::printf("top1: actual=%zu (%.9g, margin %.9g) expected=%zu (%.9g, margin %.9g) %s\n",
-                actual_top.index, actual_top.value, actual_top.margin, expected_top.index,
-                expected_top.value, expected_top.margin,
-                top1_match ? "match" : "MISMATCH");
+    const benchmark::DistributionDiff distribution = benchmark::compare_distributions(
+        actual.data(), expected.data(), actual.size(), top_k);
+    const bool top1_match = distribution.top1_actual == distribution.top1_expected;
+    // An argmax mismatch is only informative when the reference is confident;
+    // below the gate the reference itself cannot distinguish the top tokens.
+    const bool gated_mismatch =
+        check_top1 && !top1_match && distribution.margin_expected < top1_margin;
+    std::printf("top1: actual=%zu (margin %.9g) expected=%zu (margin %.9g) %s\n",
+                distribution.top1_actual, distribution.margin_actual,
+                distribution.top1_expected, distribution.margin_expected,
+                top1_match ? "match" : (gated_mismatch ? "MISMATCH (gated)" : "MISMATCH"));
+    std::printf("kl: expected||actual=%.9g\n", distribution.kl_expected_actual);
+    const auto print_set = [](const char* label, const std::vector<std::size_t>& indices) {
+        std::printf("%s:", label);
+        for (const std::size_t index : indices) std::printf(" %zu", index);
+        std::printf("\n");
+    };
+    if (top_k > 0) {
+        std::printf("topk: k=%zu overlap=%zu\n", distribution.topk_actual.size(),
+                    distribution.topk_overlap);
+        print_set("topk_actual", distribution.topk_actual);
+        print_set("topk_expected", distribution.topk_expected);
+    }
     print_diff(diff);
-    return (diff.mismatches == 0 && (!check_top1 || top1_match)) ? 0 : 1;
+    return (diff.mismatches == 0 && (!check_top1 || top1_match || gated_mismatch)) ? 0 : 1;
 }
