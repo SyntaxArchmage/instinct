@@ -56,7 +56,7 @@ struct GenerateRequest {
     // Optional request-level cancellation. Checked before each prefill chunk
     // and before each decode step; true stops the request and reports
     // FinishReason::Cancelled. Must not throw.
-    std::function<bool()> cancel;
+    std::function<bool()> cancel{};
 };
 
 inline bool validate_request(const GenerateRequest& request, std::string* error) {

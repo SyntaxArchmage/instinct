@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <csignal>
 #include <cstdint>
@@ -73,6 +74,7 @@ void usage() {
         "  --prefill-chunk N    prompt chunk size (default 128)\n"
         "endpoints:\n"
         "  GET /health\n"
+        "  GET /stats\n"
         "  GET|POST /generate?tokens=1,2&max_new_tokens=8[&stream=1]\n");
 }
 
@@ -134,6 +136,22 @@ bool send_response(int fd, int status, const char* content_type, std::string_vie
 void send_error(int fd, int status, std::string_view message, bool keep_alive = false) {
     (void)send_all(fd, make_error(status, message, keep_alive));
 }
+
+// Counters exposed by GET /stats. Generations that fail are counted separately
+// from cancellations, which are client-driven.
+struct ServerStats {
+    std::atomic<std::uint64_t> requests{0};
+    std::atomic<std::uint64_t> queue_rejected{0};
+    std::atomic<std::uint64_t> queue_abandoned{0};
+    std::atomic<std::uint64_t> generations{0};
+    std::atomic<std::uint64_t> completed{0};
+    std::atomic<std::uint64_t> cancelled{0};
+    std::atomic<std::uint64_t> failed{0};
+    std::atomic<std::uint64_t> prompt_tokens{0};
+    std::atomic<std::uint64_t> generated_tokens{0};
+    std::atomic<std::uint64_t> generation_ns{0};
+    std::atomic<int> active{0};
+};
 
 // Per-response output queue and writer. Generation only appends (bounded)
 // chunks; a slow client blocks its own writer instead of the executor. The
@@ -281,6 +299,11 @@ public:
         return task;
     }
 
+    std::size_t depth() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return tasks_.size();
+    }
+
     void close() {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
@@ -290,21 +313,81 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<GenerationTask> tasks_;
     std::size_t capacity_;
     bool closed_ = false;
 };
 
+// Updates /stats exactly once per executed generation, including error and
+// cancellation paths.
+class GenerationStats {
+public:
+    GenerationStats(ServerStats* stats, std::size_t prompt_tokens)
+        : stats_(stats),
+          prompt_tokens_(prompt_tokens),
+          start_(std::chrono::steady_clock::now()) {
+        stats_->active.fetch_add(1, std::memory_order_relaxed);
+        stats_->generations.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    ~GenerationStats() {
+        stats_->active.fetch_sub(1, std::memory_order_relaxed);
+        stats_->prompt_tokens.fetch_add(prompt_tokens_);
+        stats_->generated_tokens.fetch_add(generated_);
+        stats_->generation_ns.fetch_add(static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start_)
+                .count()));
+        switch (outcome_) {
+            case Outcome::Completed:
+                stats_->completed.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case Outcome::Cancelled:
+                stats_->cancelled.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case Outcome::Failed:
+                stats_->failed.fetch_add(1, std::memory_order_relaxed);
+                break;
+        }
+    }
+
+    // Records the result and returns whether the client cancelled it.
+    bool finish(const instinct::frontend::GenerateResult& result) {
+        generated_ = result.tokens.size();
+        const bool cancelled =
+            result.finish_reason == instinct::frontend::FinishReason::Cancelled;
+        outcome_ = cancelled ? Outcome::Cancelled : Outcome::Completed;
+        return cancelled;
+    }
+
+private:
+    enum class Outcome { Completed, Cancelled, Failed };
+
+    ServerStats* stats_;
+    std::size_t prompt_tokens_;
+    std::chrono::steady_clock::time_point start_;
+    std::size_t generated_ = 0;
+    Outcome outcome_ = Outcome::Failed;
+};
+
 template <typename ModelT>
 void run_generation(const ModelT& model, const GenerationTask& task,
-                    int prefill_chunk) {
+                    int prefill_chunk, ServerStats* stats,
+                    const std::atomic<bool>* server_stopping) {
+    GenerationStats counters(stats, task.query.tokens.size());
     using instinct::frontend::StepResult;
     const auto& writer = task.writer;
     instinct::frontend::GenerateRequest request =
         make_request(task.query, prefill_chunk);
-    request.cancel = [&writer] { return writer->peer_gone(); };
+    // Server shutdown shuts down the read side to wake idle keep-alive readers,
+    // which also looks like a peer FIN; while stopping, let the drain finish
+    // instead of treating every connection as disconnected.
+    request.cancel = [&writer, server_stopping] {
+        return !server_stopping->load(std::memory_order_relaxed) &&
+               writer->peer_gone();
+    };
     std::string error;
     bool stream_started = false;
     try {
@@ -314,9 +397,7 @@ void run_generation(const ModelT& model, const GenerationTask& task,
                 (void)writer->send(make_error(500, error, task.keep_alive));
                 return;
             }
-            if (result->finish_reason == instinct::frontend::FinishReason::Cancelled) {
-                return;
-            }
+            if (counters.finish(*result)) return;
             (void)writer->send(make_response(
                 200, "application/json",
                 instinct::frontend::json_generate_result(*result),
@@ -343,6 +424,7 @@ void run_generation(const ModelT& model, const GenerationTask& task,
             (void)writer->send("data: {\"error\":\"generation failed\"}\n\n");
             return;
         }
+        (void)counters.finish(*result);
         (void)writer->send(
             instinct::frontend::sse_finish_event(result->finish_reason));
     } catch (const std::exception& exception) {
@@ -353,15 +435,19 @@ void run_generation(const ModelT& model, const GenerationTask& task,
 }
 
 template <typename ModelT>
-void run_executor(const ModelT& model, GenerationQueue* queue, int prefill_chunk) {
+void run_executor(const ModelT& model, GenerationQueue* queue, int prefill_chunk,
+                  ServerStats* stats,
+                  const std::atomic<bool>* server_stopping) {
     while (auto task = queue->pop()) {
         // A client that disconnected while queued would waste a full
         // generation; peer_gone also catches a normal FIN.
-        if (task->writer->peer_gone()) {
+        if (!server_stopping->load(std::memory_order_relaxed) &&
+            task->writer->peer_gone()) {
+            ++stats->queue_abandoned;
             task->writer->finish();
             continue;
         }
-        run_generation(model, *task, prefill_chunk);
+        run_generation(model, *task, prefill_chunk, stats, server_stopping);
         task->writer->finish();
     }
 }
@@ -446,7 +532,7 @@ private:
 template <typename ModelT>
 void handle_client(ClientConnection& client, const ModelT& model,
                    std::int32_t eos_token, int prefill_chunk,
-                   GenerationQueue* queue) {
+                   GenerationQueue* queue, ServerStats* stats) {
     const int fd = client.fd();
     timeval timeout{};
     timeout.tv_sec = 10;
@@ -494,12 +580,31 @@ void handle_client(ClientConnection& client, const ModelT& model,
             case instinct::frontend::Route::Health:
                 (void)send_response(fd, 200, "text/plain", "ok\n", keep_alive);
                 break;
+            case instinct::frontend::Route::Stats: {
+                instinct::frontend::StatsSnapshot snapshot;
+                snapshot.requests = stats->requests.load();
+                snapshot.queue_rejected = stats->queue_rejected.load();
+                snapshot.queue_abandoned = stats->queue_abandoned.load();
+                snapshot.generations = stats->generations.load();
+                snapshot.completed = stats->completed.load();
+                snapshot.cancelled = stats->cancelled.load();
+                snapshot.failed = stats->failed.load();
+                snapshot.prompt_tokens = stats->prompt_tokens.load();
+                snapshot.generated_tokens = stats->generated_tokens.load();
+                snapshot.generation_ns = stats->generation_ns.load();
+                snapshot.queue_depth = queue->depth();
+                snapshot.active = stats->active.load();
+                const std::string body = instinct::frontend::json_stats(snapshot);
+                (void)send_response(fd, 200, "application/json", body, keep_alive);
+                break;
+            }
             case instinct::frontend::Route::NotFound:
                 send_error(fd, 404, "unknown path", keep_alive);
                 break;
             case instinct::frontend::Route::MethodNotAllowed:
                 send_error(fd, 405,
-                           request.path == "/health" ? "use GET" : "use GET or POST",
+                           request.path == "/generate" ? "use GET or POST"
+                                                       : "use GET",
                            keep_alive);
                 break;
             case instinct::frontend::Route::Generate: {
@@ -514,6 +619,7 @@ void handle_client(ClientConnection& client, const ModelT& model,
                     send_error(fd, 400, error, keep_alive);
                     break;
                 }
+                ++stats->requests;
                 const bool response_keep_alive = keep_alive && !parsed->stream;
                 auto writer = ResponseWriter::create(fd);
                 GenerationTask task;
@@ -521,6 +627,7 @@ void handle_client(ClientConnection& client, const ModelT& model,
                 task.query = std::move(*parsed);
                 task.keep_alive = response_keep_alive;
                 if (!queue->push(std::move(task))) {
+                    ++stats->queue_rejected;
                     (void)writer->send(
                         make_error(503, "server busy", response_keep_alive));
                     writer->finish();
@@ -589,8 +696,10 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
     // One connection thread parses the request; generation is queued to a
     // single FIFO executor, so parsing and /health never wait on the model.
     GenerationQueue queue{kMaxQueuedGenerations};
-    std::thread executor([&queue, &model, prefill_chunk] {
-        run_executor(model, &queue, prefill_chunk);
+    ServerStats stats;
+    std::atomic<bool> server_stopping{false};
+    std::thread executor([&queue, &model, prefill_chunk, &stats, &server_stopping] {
+        run_executor(model, &queue, prefill_chunk, &stats, &server_stopping);
     });
     ConnectionRegistry connections;
     while (true) {
@@ -613,9 +722,10 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
             std::make_unique<ClientConnection>(client));
         try {
             std::thread([connection, &model, eos_token, prefill_chunk, &queue,
-                         &connections] {
+                         &connections, &stats] {
                 try {
-                    handle_client(*connection, model, eos_token, prefill_chunk, &queue);
+                    handle_client(*connection, model, eos_token, prefill_chunk, &queue,
+                                  &stats);
                 } catch (const std::exception& exception) {
                     std::fprintf(stderr, "request failed: %s\n", exception.what());
                     send_error(connection->fd(), 500, "internal error");
@@ -632,6 +742,9 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
     g_stop_pipe = -1;
     close(stop_pipe[0]);
     close(stop_pipe[1]);
+    // The read-side shutdown below looks like a peer FIN to poll(), so mark
+    // the server stopping first: queued and running generations keep draining.
+    server_stopping.store(true, std::memory_order_relaxed);
     queue.close();
     // Wakes idle readers now; in-flight generations still drain and their
     // responses can still be written.

@@ -51,6 +51,14 @@ inline std::string_view trim_ows(std::string_view text) {
     return text;
 }
 
+inline void append_json_uint(std::string& out, std::string_view key,
+                             std::uint64_t value) {
+    out += ",\"";
+    out += key;
+    out += "\":";
+    out += std::to_string(value);
+}
+
 // True when a comma-separated header value contains `token` (case-insensitive).
 inline bool header_has_token(std::string_view value, std::string_view token) {
     while (!value.empty()) {
@@ -223,6 +231,7 @@ inline HttpParseStatus parse_http_request(std::string_view buffer,
 // can be tested without a listener.
 enum class Route {
     Health,
+    Stats,
     Generate,
     NotFound,
     MethodNotAllowed,
@@ -231,6 +240,9 @@ enum class Route {
 inline Route route_request(std::string_view path, std::string_view method) {
     if (path == "/health") {
         return method == "GET" ? Route::Health : Route::MethodNotAllowed;
+    }
+    if (path == "/stats") {
+        return method == "GET" ? Route::Stats : Route::MethodNotAllowed;
     }
     if (path == "/generate") {
         return (method == "GET" || method == "POST") ? Route::Generate
@@ -244,6 +256,45 @@ inline Route route_request(std::string_view path, std::string_view method) {
 inline std::string_view generate_query_text(const HttpRequest& request) {
     if (!request.query.empty() || request.method != "POST") return request.query;
     return request.body;
+}
+
+// Process-level counters exposed by GET /stats. All counters are cumulative
+// since start; queue_depth and active are instantaneous gauges. generation_ns
+// is executor-side time (prefill + decode + response serialization), excluding
+// queue wait and writer drain.
+struct StatsSnapshot {
+    std::uint64_t requests = 0;         // validated /generate admission attempts
+    std::uint64_t queue_rejected = 0;   // 503 from a full or closing FIFO
+    std::uint64_t queue_abandoned = 0;  // queued tasks skipped after disconnect
+    std::uint64_t generations = 0;      // generations started by the executor
+    std::uint64_t completed = 0;
+    std::uint64_t cancelled = 0;
+    std::uint64_t failed = 0;
+    std::uint64_t prompt_tokens = 0;
+    std::uint64_t generated_tokens = 0;
+    std::uint64_t generation_ns = 0;
+    std::size_t queue_depth = 0;
+    int active = 0;
+};
+
+inline std::string json_stats(const StatsSnapshot& stats) {
+    std::string out;
+    out.reserve(512);
+    out += "{\"requests\":";
+    out += std::to_string(stats.requests);
+    http_detail::append_json_uint(out, "queue_rejected", stats.queue_rejected);
+    http_detail::append_json_uint(out, "queue_abandoned", stats.queue_abandoned);
+    http_detail::append_json_uint(out, "generations", stats.generations);
+    http_detail::append_json_uint(out, "completed", stats.completed);
+    http_detail::append_json_uint(out, "cancelled", stats.cancelled);
+    http_detail::append_json_uint(out, "failed", stats.failed);
+    http_detail::append_json_uint(out, "prompt_tokens", stats.prompt_tokens);
+    http_detail::append_json_uint(out, "generated_tokens", stats.generated_tokens);
+    http_detail::append_json_uint(out, "generation_ns", stats.generation_ns);
+    http_detail::append_json_uint(out, "queue_depth", stats.queue_depth);
+    http_detail::append_json_uint(out, "active", static_cast<std::uint64_t>(stats.active));
+    out += '}';
+    return out;
 }
 
 // Query-driven token-ID protocol for the internal HTTP/SSE server:

@@ -59,6 +59,8 @@ void check_routing() {
     using instinct::frontend::route_request;
     CHECK(route_request("/health", "GET") == Route::Health);
     CHECK(route_request("/health", "POST") == Route::MethodNotAllowed);
+    CHECK(route_request("/stats", "GET") == Route::Stats);
+    CHECK(route_request("/stats", "POST") == Route::MethodNotAllowed);
     CHECK(route_request("/generate", "GET") == Route::Generate);
     CHECK(route_request("/generate", "POST") == Route::Generate);
     CHECK(route_request("/generate", "PUT") == Route::MethodNotAllowed);
@@ -158,6 +160,35 @@ void check_request_framing() {
     CHECK(parse(large_body, &request, &error) == HttpParseStatus::TooLarge);
 }
 
+void check_stats_json() {
+    using instinct::frontend::json_stats;
+    using instinct::frontend::StatsSnapshot;
+    StatsSnapshot zero;
+    CHECK(json_stats(zero) ==
+          "{\"requests\":0,\"queue_rejected\":0,\"queue_abandoned\":0,"
+          "\"generations\":0,\"completed\":0,\"cancelled\":0,\"failed\":0,"
+          "\"prompt_tokens\":0,\"generated_tokens\":0,\"generation_ns\":0,"
+          "\"queue_depth\":0,\"active\":0}");
+    StatsSnapshot stats;
+    stats.requests = 3;
+    stats.queue_rejected = 4;
+    stats.queue_abandoned = 5;
+    stats.generations = 6;
+    stats.completed = 7;
+    stats.cancelled = 8;
+    stats.failed = 9;
+    stats.prompt_tokens = 12;
+    stats.generated_tokens = 34;
+    stats.generation_ns = 5000000;
+    stats.queue_depth = 10;
+    stats.active = 11;
+    CHECK(json_stats(stats) ==
+          "{\"requests\":3,\"queue_rejected\":4,\"queue_abandoned\":5,"
+          "\"generations\":6,\"completed\":7,\"cancelled\":8,\"failed\":9,"
+          "\"prompt_tokens\":12,\"generated_tokens\":34,\"generation_ns\":5000000,"
+          "\"queue_depth\":10,\"active\":11}");
+}
+
 void check_penalty_query() {
     std::string error;
     const auto query = parse_generate_query(
@@ -253,6 +284,7 @@ int main() {
         check_valid_query();
         check_routing();
         check_request_framing();
+        check_stats_json();
         check_penalty_query();
         check_invalid_queries();
         check_output_format();

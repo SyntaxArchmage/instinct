@@ -84,6 +84,7 @@ schema：
 
 ```text
 GET  /health
+GET  /stats
 GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
                   [&top_p=1][&seed=0][&penalty_last_n=0][&penalty_repeat=1]
                   [&penalty_freq=0][&penalty_present=0]
@@ -96,6 +97,20 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   一起放在 `frontend/http.h`：request line + header 以 CRLF 分行、header 不折行、
   `Content-Length` 至多一个；chunked `Transfer-Encoding` 不支持（400）。上限 header
   64 KiB、body 1 MiB，超限返回 413；framing 错误返回 400 并关闭连接，不做重同步。
+- `GET /stats` 返回 `200` + `application/json` 的进程级 telemetry（不随 tokenizer /
+  OpenAI-compatible schema 迁移消失）。counter 均从进程启动累计：`requests`（通过校验、尝试 admission 的
+  `/generate` 数；400 与线程耗尽的 503 不计）、`queue_rejected`（FIFO 满或关闭窗口
+  导致的 503）、`queue_abandoned`（排队期间断连、被 executor 跳过的任务）、
+  `generations`（executor 开始执行的数，含尚未结束的）、`completed` / `cancelled` /
+  `failed`（按 finish reason 或内部错误分类，单位是 generation 而非 response 交付
+  成功）、`prompt_tokens`（请求的 prompt token，prefill 取消时仍计全量）、
+  `generated_tokens`（实际采样出的 token）、`generation_ns`（executor-side 累计：
+  prefill + decode + 序列化，不含 queue wait 与 writer drain；不能当作单次延迟或
+  TTFT）。gauge：`queue_depth`（FIFO 中尚未 pop 的任务）、`active`（executor 正在
+  `run_generation` 的数量）。对账等式 `requests = queue_rejected + queue_abandoned +
+  completed + cancelled + failed + queue_depth + active` 在静止状态下成立；并发快照在
+  admission→push、pop→guard 构造、active--→outcome++ 的窗口内会偏差，每个未完成
+  request 贡献 1。
 - 非 stream 返回 `application/json`，finish reason 只可能是 `eos` 或 `max_tokens`：
   `{"tokens":[...],"logprobs":[...],"finish_reason":"..."}`。
 - `stream=1` 返回 `text/event-stream`；每个 token 一个
@@ -103,7 +118,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `data: {"finish_reason":"eos|max_tokens|cancelled"}`。写客户端失败时 callback 返回
   false，generation 记为 `cancelled`；generation 中途错误发
   `data: {"error":"generation failed"}`。
-- HTTP/1.1 连接默认 keep-alive：`/health` 与非 stream 的 `/generate` 复用同一 TCP
+- HTTP/1.1 连接默认 keep-alive：`/health`、`/stats` 与非 stream 的 `/generate` 复用同一 TCP
   连接（响应头 `Connection: keep-alive`，除非请求带 `Connection: close`）；HTTP/1.0
   默认 close，只有显式 `Connection: keep-alive` 才复用；SSE 始终 `Connection: close`。
   支持 pipelining：未消费的 buffer 字节直接解析为下一个 request，同一连接上的请求串行
@@ -115,7 +130,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   1 个不计），由单个 executor thread 按顺序执行（CUDA 共享 legacy default stream；CPU
   的策略也是一次只跑一个 generation）。队列满或无法创建连接线程时返回 503（线程耗尽
   是进程级故障）；正常负载下 `/health` 不经过队列。默认只监听 localhost，无 auth/TLS。
-- 静态响应（health/400/404/405/parse-time 503）由 handler thread 通过 `send_response`
+- 静态响应（health/stats/400/404/405/parse-time 503）由 handler thread 通过 `send_response`
   直接写；generation 的 JSON/SSE 由 per-response `ResponseWriter`（1 MiB 有界输出队列，
   writer 跑在 handler thread 上）发送。慢客户端只阻塞自己的 writer，不阻塞 FIFO 队首；
   缓冲或单条消息超过 1 MiB 时 `send` 返回 false，generation 记为 cancelled
@@ -127,7 +142,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   generation 通过 `GenerateRequest::cancel`（绑定 `peer_gone()`）在每个 prefill
   chunk 与 decode step 前取消，非 stream 返回 Cancelled 时不写响应。
 - SIGINT/SIGTERM 通过 self-pipe 唤醒 accept loop：停止接受新连接；已 accept 的请求在
-  queue 关闭前入队则会被 drain，关闭后入队返回 503。随后
+  queue 关闭前入队则会被 drain，关闭后入队返回 503。shutdown 期间把
+  `server_stopping` 置位：`stop_reads()` 的本地 `SHUT_RD` 也会让 `poll` 报
+  `POLLRDHUP`，因此停止期间不把连接当作 client 断连，执行中/排队的请求继续 drain。
+  随后
   `ConnectionRegistry::stop_reads()` 对每个 live connection 的 read 端调用
   `shutdown(fd, SHUT_RD)`：只关读端，in-flight 响应仍可写，空闲 keep-alive 连接不再等
   `SO_RCVTIMEO` 的 10 s；之后进入 read 的 handler 直接退出。executor 排空已入队任务后
@@ -145,7 +163,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   否则 16 排队 + 4×503；生成期间 `/health` 200；`stream=1` 的 SSE 正常收尾；1 个执行
   中 + 2 个排队时 SIGTERM，三条请求都收到完整 200、server 随后 exit 0；512-token 的
   非 stream 请求在客户端 close 后，下一个请求 0.040 s 内完成；SSE 读两条事件后 close，
-  下一个请求 0.043 s 内完成；2048-token prompt 在第一个 prefill chunk 期间 close，
+  下一个请求 0.043 s 内完成；`/stats` 初始全零，单次生成后 requests/generations/
+  completed/prompt_tokens/generated_tokens 正确，长生成中 `active=1` 且
+  `generations=1`、排队时 `queue_depth=1`，断连取消后 `cancelled=1` 且
+  generated_tokens 只计已生成部分，排队中断连的任务计入 `queue_abandoned`，
+  `POST /stats` 返回 405；2048-token prompt 在第一个 prefill chunk 期间 close，
   下一个请求约 0.10 s 内完成（prefill chunk 边界取消）；50 个独立请求
   连接全部关闭后 server 的 fd 数回到 baseline（41→41）；单次 write 里的
   两个 pipelined `/health` 都 200，`/health` + POST body `/generate` + `/health` 按序
