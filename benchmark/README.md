@@ -61,7 +61,7 @@ rope table 缓存、
 `conv1d_silu` / merged Q/K L2）：
 - llama.cpp：`llama-bench -ngl 999 -fa on -ctk f16 -ctv f16 -p 128 -n 0 -r 1`
   为 prefill 1924.8 t/s；`-p 0 -n 16 -d 128 -r 1` 为 decode 72.2 t/s（depth 128）。
-- instinct CUDA backend：prefill 344 t/s（128/0.372 s，CHUNK=128）、decode 当前 64.9 t/s（32-step 协议见下）
+- instinct CUDA backend：prefill 373 t/s（128/0.343 s，CHUNK=128）、decode 当前 64.9 t/s（32-step 协议见下）
   （decode 该次测量是在未提交的工作树上得到的，meta 记为 `dirty: true`）。
 
 当前 CUDA 路径仍是 bring-up（无 flash attention、8-token linear weight reuse），
@@ -77,7 +77,9 @@ tile 的 4-row warp tiling（同一份 activation 复用给 4 个 output row）�
 来自 Q4_0 prefill 全 tile 的 int8 dp4a（量化 activation；engine 内部 cpu↔cuda 的对比
 从 1e-4 改为 tolerance）；323 → 340 t/s 来自 prefill chunk 默认 64 → 128（128-token
 prompt 的 forward 边界从 2 次降到 1 次，0.396 → 0.375 s）；340 → 344 t/s 来自
-gdn_scan 去掉每 token 的双 `__syncthreads`（0.3756 → 0.3716 s）。decode 始终 seq=1、
+gdn_scan 去掉每 token 的双 `__syncthreads`（0.3756 → 0.3716 s）；344 → 373 t/s 来自
+Q5_K prefill full tile 的 int8 dp4a（0.3716 → 0.3432 s；activation 量化口径变化，
+real-model prefill `max_abs` 0.113 → 0.159，tolerance 0.3，见 design 09 §6）。decode 始终 seq=1、
 只走 Rows=1，chunk 改动不影响它；gdn_scan 在 decode 是 tokens=1，实测不变
 （~64.9 t/s）；
 48.6 → 50.6 为 run-to-run 漂移，50.6 → 52.9 来自 decode shape 的 lane loop 4x

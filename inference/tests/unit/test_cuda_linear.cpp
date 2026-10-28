@@ -12,18 +12,27 @@
 #include <vector>
 
 namespace {
-// The CUDA Q4_0 path quantizes every activation row to int8 with one scale per
-// 32-element block before the dp4a dot, including tails and decode. The CPU
-// reference therefore sees quantized rows, while the device gets the raw input,
-// so the kernel's own quantizer is part of what the comparison checks.
+// Q4_0 quantizes every activation row to int8 with one scale per 32-element
+// block (tails and decode included); Q5_K does so for the full 8-token prefill
+// tiles and keeps the f32 lane path for tails. The CPU reference therefore
+// sees quantized rows where the dp4a path runs, while the device gets the raw
+// input, so the kernel's own quantizer is part of what the comparison checks.
 constexpr int kQ8Block = static_cast<int>(instinct::kernel::kQ8_0BlockSize);
+constexpr int kFullTile = 8;
 
 // Rounds half to even, matching __float2int_rn in the kernel.
-std::vector<float> effective_input(std::int32_t type,
+std::vector<float> effective_input(std::int32_t type, int seq, int in_dim,
                                    const std::vector<float>& raw) {
     std::vector<float> x = raw;
-    if (type != instinct::test::kQ4_0) return x;
-    for (std::size_t block = 0; block < x.size(); block += kQ8Block) {
+    std::size_t values = 0;
+    if (type == instinct::test::kQ4_0) {
+        values = x.size();
+    } else if (type == instinct::kernel::kTypeQ5_K) {
+        values = static_cast<std::size_t>(seq - seq % kFullTile) * in_dim;
+    } else {
+        return x;
+    }
+    for (std::size_t block = 0; block < values; block += kQ8Block) {
         float max_abs = 0.0f;
         for (int i = 0; i < kQ8Block; ++i) {
             max_abs = std::max(max_abs, std::fabs(x[block + i]));
@@ -41,7 +50,7 @@ void check_parity(const instinct::test::Bytes& weight, std::int32_t type, int ou
                   int in_dim, int seq, const char* name) {
     const std::vector<float> x =
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
-    const std::vector<float> reference = effective_input(type, x);
+    const std::vector<float> reference = effective_input(type, seq, in_dim, x);
     std::vector<float> expected(static_cast<std::size_t>(seq) * out_dim);
     CHECK(instinct::kernel::linear(weight.data(), type, reference.data(), seq, out_dim,
                                    in_dim, expected.data()));
@@ -71,7 +80,7 @@ void check_epilogue(const instinct::test::Bytes& weight, std::int32_t type, int 
                     int in_dim, int seq, EpilogueMode mode, const char* name) {
     const std::vector<float> x =
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
-    const std::vector<float> reference = effective_input(type, x);
+    const std::vector<float> reference = effective_input(type, seq, in_dim, x);
     const std::vector<float> extra =
         instinct::test::pattern(static_cast<std::size_t>(seq) * out_dim, 3, 5, 17);
     const std::vector<float> bias =
@@ -347,6 +356,10 @@ void check_linear() {
     check_epilogue(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
                    instinct::kernel::kTypeQ5_K, 8, 2048, 4, EpilogueMode::Residual,
                    "cuda linear residual q5_k");
+    // Production shape: Q5_K ssm_out is a Residual full tile (8 tokens).
+    check_epilogue(instinct::test::q5_k_data(static_cast<std::size_t>(32) * 512),
+                   instinct::kernel::kTypeQ5_K, 32, 512, 8, EpilogueMode::Residual,
+                   "cuda linear residual q5_k full tile");
     check_epilogue(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
                    instinct::kernel::kTypeQ5_K, 8, 2048, 1, EpilogueMode::Residual,
                    "cuda linear residual q5_k lane");

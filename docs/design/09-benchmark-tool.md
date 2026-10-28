@@ -248,14 +248,15 @@ BACKEND=cuda INFERENCE_BUILD_DIR=build-cuda \
 因此验收口径按层次写：
 
 1. engine 内部（cpu vs cuda）：CPU 是 exact-f32 oracle，CUDA 的 Q4_0 所有 activation
-   行（prefill full tile、tail 与 decode）都走 int8 dp4a（见
-   [08](08-kernel-module.md) §5），所以内部一致性从 `≤ 1e-4` 改为 tolerance。9-token
-   real-model 实测 prefill `max_abs` 0.113、decode 0.089、MTP 0.158；单层测试在
-   0.0016–0.048，容差按形状放大到 0.02–0.1。4/64/128-token 的旧读数
-   （1.9e-5 / 0.146 / 0.135）产生于 tail 与 decode 仍走 f32 的版本，需要重测。
+   行（prefill full tile、tail 与 decode）与 Q5_K 的 prefill full tile 都走 int8 dp4a
+   （见 [08](08-kernel-module.md) §10），所以内部一致性从 `≤ 1e-4` 改为 tolerance。
+   9-token real-model 实测 prefill `max_abs` 0.159、decode 0.089、MTP 0.167；单层测试
+   在 0.0016–0.048，容差按形状放大到 0.02–0.1。4/64/128-token 的旧读数
+   （1.9e-5 / 0.146 / 0.135）产生于 tail/decode 仍走 f32 且 Q5_K 未量化的版本，需要
+   重测。
    **top-1 一致仍是硬判据**，`max_abs` 只作为量级监控。op-level 的
-   `test_cuda_linear` 仍用 1e-4：它的 reference 对所有行同样做 int8 量化，比较的是
-   dp4a 整数路径本身。
+   `test_cuda_linear` 仍用 1e-4：它的 reference 对 Q4_0 的所有行、Q5_K 的 full tile
+   行同样做 int8 量化（Q5_K tail 保持 f32），比较的是 dp4a 整数路径本身。
 2. engine↔ref：`benchmark-tool` 只有 `--top1`（argmax + margin）与 atol，没有 KL /
    top-10 模式，脚本 exit code 仍是「任一 element 超 atol 或 argmax 不同即失败」的机械
    判据。**判读规则**是人的读数口径：top-1 一致只有在 ref margin 明显大于 ref 自身的

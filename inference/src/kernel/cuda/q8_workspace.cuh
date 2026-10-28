@@ -14,7 +14,7 @@ constexpr int kQ8BlockValues = static_cast<int>(kQ8_0BlockSize);
 // The Q4_0 activation-quantization rule shared by the standalone quantizer and
 // the fused rms_norm kernel: one float scale per 32-element block.
 __device__ __forceinline__ float q8_scale(float max_abs) {
-    return max_abs * (1.0f / 127.0f);
+    return max_abs / 127.0f;
 }
 
 __device__ __forceinline__ float q8_inv_scale(float scale) {
@@ -35,7 +35,10 @@ struct Q8Workspace {
     int8_t* values = nullptr;
     float* scales = nullptr;
     std::size_t elements = 0;
-    // Invalidates older Q4Activation handles.
+    // Any fill (the standalone quantizer or the fused rms_norm kernel)
+    // overwrites values/scales; only advance_q8_generation() invalidates
+    // outstanding Q4Activation handles, so they are only valid for the same
+    // activation.
     std::uint64_t generation = 0;
 };
 inline thread_local Q8Workspace q8_workspace;

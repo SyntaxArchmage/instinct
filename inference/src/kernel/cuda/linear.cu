@@ -290,6 +290,86 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
                              y);
 }
 
+// Quantizes `rows` activation rows into the shared q8 workspace.
+bool quantize_q8_rows(const float* x, int rows, int in_dim) {
+    if (rows <= 0) return true;
+    const int blocks = rows * (in_dim / kQ8BlockValues);
+    if (!ensure_q8_workspace(static_cast<std::size_t>(rows) * in_dim)) return false;
+    const int quantize_blocks = (blocks + kQuantizeThreads - 1) / kQuantizeThreads;
+    quantize_q8_kernel<<<quantize_blocks, kQuantizeThreads>>>(
+        x, blocks, q8_workspace.values, q8_workspace.scales);
+    return true;
+}
+
+// Q5_K x int8 activations, dp4a: one lane group (4 lanes) owns one 32-element
+// sub-block of a 256-element block. The 5-bit weight becomes int8 (0..31); the
+// block formula d*s*q - dmin*m splits into an int dot and a quantized-activation
+// sum term scaled by the per-sub-block min. Only full prefill tiles use it.
+template <int Tokens>
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
+    linear_q5k_dp4a_kernel(const std::uint8_t* __restrict__ weight,
+                           const int8_t* __restrict__ xq,
+                           const float* __restrict__ xscale, int out_dim, int in_dim,
+                           EpilogueArgs epilogue, float* y) {
+    const WarpTile<1, Tokens> tile = warp_tile<1, Tokens>();
+    if (tile.o >= out_dim) return;
+    const int units = in_dim / Q5_KBlock::kSize;
+    const int units32 = in_dim / kQ8BlockValues;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(units) * Q5_KBlock::kBytes;
+    const int group = tile.unit_slot;  // 0..7: sub-block inside the 256 block
+    const int nibble_shift = (group & 1) ? 4 : 0;
+    const int lane_offset = 4 * tile.lane_in_unit;
+    const std::uint8_t* row =
+        weight + static_cast<std::size_t>(tile.o) * row_bytes;
+
+    float sums[1][Tokens] = {};
+    for (int b = 0; b < units; ++b) {
+        const std::uint8_t* block =
+            row + static_cast<std::size_t>(b) * Q5_KBlock::kBytes;
+        int scale = 0;
+        int minimum = 0;
+        Q5_KBlock::scale_min(block + 4, group, scale, minimum);
+        const float alpha = load_f16(block) * static_cast<float>(scale);
+        const float beta = load_f16(block + 2) * static_cast<float>(minimum);
+        const std::uint8_t* ql = block + 48 + (group >> 1) * 32;
+        const std::uint32_t ql_low =
+            *reinterpret_cast<const std::uint32_t*>(ql + lane_offset);
+        const std::uint32_t ql_high =
+            *reinterpret_cast<const std::uint32_t*>(ql + 16 + lane_offset);
+        const std::uint32_t qh_low =
+            *reinterpret_cast<const std::uint32_t*>(block + 16 + lane_offset);
+        const std::uint32_t qh_high =
+            *reinterpret_cast<const std::uint32_t*>(block + 32 + lane_offset);
+        const int packed_low =
+            static_cast<int>((ql_low >> nibble_shift) & 0x0F0F0F0Fu) |
+            static_cast<int>(((qh_low >> group) & 0x01010101u) << 4);
+        const int packed_high =
+            static_cast<int>((ql_high >> nibble_shift) & 0x0F0F0F0Fu) |
+            static_cast<int>(((qh_high >> group) & 0x01010101u) << 4);
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const int block32 =
+                (tile.first + t) * units32 + b * Q5_KBlock::kLaneGroups + group;
+            const int8_t* act = xq + static_cast<std::size_t>(block32) * 32;
+            const int act_low = *reinterpret_cast<const int*>(act + lane_offset);
+            const int act_high =
+                *reinterpret_cast<const int*>(act + 16 + lane_offset);
+            const float ascale = xscale[block32];
+            // The min term is per lane: sum only this lane's 8 int8 values.
+            const int lane_sum = __dp4a(act_low, 0x01010101,
+                                        __dp4a(act_high, 0x01010101, 0));
+            const int dot = __dp4a(packed_low, act_low,
+                                   __dp4a(packed_high, act_high, 0));
+            sums[0][t] +=
+                (alpha * static_cast<float>(dot) -
+                 beta * static_cast<float>(lane_sum)) *
+                ascale;
+        }
+    }
+    write_tile<1, Tokens>(sums, tile.o, tile.first, out_dim, epilogue, tile.lane, y);
+}
+
 // One warp per Rows output elements, tiled over exactly Tokens consecutive
 // tokens so the weight unit and the activation loads are shared across the
 // whole tile. Full tiles have no per-token guard; a 4..7 remainder runs one
@@ -400,6 +480,16 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
             epilogue, y);
 }
 
+template <int Tokens>
+void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xscale,
+                          int tokens, int out_dim, int in_dim,
+                          EpilogueArgs epilogue, float* y) {
+    linear_q5k_dp4a_kernel<Tokens>
+        <<<tile_grid<Tokens, 1>(tokens, out_dim), kThreadsPerBlock>>>(
+            static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
+            epilogue, y);
+}
+
 template <typename Unit, int Tokens, int Rows = 1>
 void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
                  int in_dim, EpilogueArgs epilogue, float* y) {
@@ -436,7 +526,6 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
     // one. Quantization is per 32-element block, so a token's linear result is
     // independent of how many other tokens share the launch.
     constexpr bool kQuantized = std::is_same_v<Unit, Q4_0Block>;
-    const int units = in_dim / Q4_0Block::kSize;
     for (int begin = 0; begin < seq; begin += kMaxSeqChunk) {
         const int count = std::min(kMaxSeqChunk, seq - begin);
         const int full = count - count % kTokensPerWarp;
@@ -465,23 +554,27 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
         // own token rows; otherwise this chunk is quantized into the base.
         const int q8_base = reuse_prepared ? begin : 0;
         if constexpr (kQuantized) {
-            if (!reuse_prepared) {
-                const int blocks = count * units;
-                if (!ensure_q8_workspace(static_cast<std::size_t>(count) * in_dim)) {
-                    return false;
-                }
-                const int quantize_blocks = (blocks + kQuantizeThreads - 1) /
-                                            kQuantizeThreads;
-                quantize_q8_kernel<<<quantize_blocks, kQuantizeThreads>>>(
-                    chunk_x, blocks, q8_workspace.values, q8_workspace.scales);
+            if (!reuse_prepared && !quantize_q8_rows(chunk_x, count, in_dim)) {
+                return false;
             }
         }
         constexpr int kFullRows =
             kTokensPerWarp <= Unit::kLaneMaxTokens ? kRowsPerWarp : 1;
         if (full > 0) {
-            launch_segment<Unit, kTokensPerWarp, kFullRows>(
-                weight, chunk_x, q8_workspace.values, q8_workspace.scales, q8_base,
-                full, out_dim, in_dim, chunk_args, chunk_y);
+            if constexpr (std::is_same_v<Unit, Q5_KBlock>) {
+                // Q5_K prefill full tiles use int8 dp4a (per-lane activation
+                // sums for the min term); tails keep the f32 lane path. This
+                // re-quantizes the shared q8 workspace, which is safe as long
+                // as prepared Q4_0 handles only span the same activation.
+                if (!quantize_q8_rows(chunk_x, full, in_dim)) return false;
+                launch_q5k_dp4a_tile<kTokensPerWarp>(
+                    weight, q8_workspace.values, q8_workspace.scales, full, out_dim,
+                    in_dim, chunk_args, chunk_y);
+            } else {
+                launch_segment<Unit, kTokensPerWarp, kFullRows>(
+                    weight, chunk_x, q8_workspace.values, q8_workspace.scales,
+                    q8_base, full, out_dim, in_dim, chunk_args, chunk_y);
+            }
         }
         // The tail launches advance one running cursor; `tail_args.data`
         // slides with it so each tile sees its own epilogue rows. Quantized
