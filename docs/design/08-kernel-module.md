@@ -211,8 +211,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   decode（Tokens=1）仍 Rows=1 五 blocks/SM：该形状是 weight-bandwidth bound，
   收 row 复用没有收益且会降 occupancy（实测 Rows=2 单 kernel 1.06x，但 registers
   45→55 把占用从 5 blocks/SM 压到 4，整模型 decode 49.2 → 49.1 t/s，净收益为零，
-  未采纳）。K-quant（Q5_K/Q6_K）保持 lane-per-element（行复用实测无收益，见下
-  (f)）。decode 的 lane
+  未采纳）。K-quant（Q5_K/Q6_K）保持 lane-per-element（Q5_K prefill 的行复用实测
+  无收益，见下 (f)）。decode 的 lane
   loop 只在 `Rows == 1 && Tokens == 1` 且非 K-contiguous 时加
   `#pragma unroll(... ? 4 : 1)`：一个 warp 只服务一行时每次迭代只有一条 144 B 的
   weight load，unroll 提高 outstanding load 数以覆盖 HBM latency；整模型 decode
@@ -272,13 +272,15 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   6 条 load 减到 5 条（weight 部分 3→2）没有可测收益，qs 的 unaligned 拆分不是
   decode 的可见瓶颈；split-plane 的 prefill 回归未用 ptxas 进一步归因。保留
   GGUF 18-byte layout。
-  (f) K-quant（Q5_K/Q6_K）lane-per-element full tile 的行复用：Q5_K 在这里是 48 个
-  GDN `ssm_out`（[5120,6144]，每个约 21 MiB），prefill profile 的 14.8% 来自该
-  kernel。Rows=2（每 token 值只 load 一次供 2 行）单矩阵 1.18 → 1.22 ms，整模型
-  128-token prefill 0.373–0.377 s（Rows=1 为 0.376 s，同一噪声带）；Rows=4 与
-  3 blocks/SM 更慢。原因是 lane-per-element 每行都要解包自己的 weight，行复用只
-  省 L1 中的 x load，而这个 kernel 受 weight 解包指令限制（16 个 8-token tile 各读
-  一遍矩阵）。下一层只能是 int8 MMQ 式的 weight 转换，不再尝试 tile 行复用。
+  (f) Q5_K prefill full tile 的行复用：Q5_K 在这里是 48 个 GDN `ssm_out`
+  （[5120,6144]，每个约 21 MiB），128-token prefill 的 nsys profile 中该 kernel 占
+  14.8%。Rows=2（每 token 值只 load 一次供 2 行，2 blocks/SM；Rows=1 baseline 为
+  4 blocks/SM）单矩阵 1.18 → 1.22 ms，整模型 prefill 0.373–0.377 s（Rows=1 为
+  0.376 s，同一噪声带）；Rows=4 与 Rows=2 的 3 blocks/SM 变体更慢。原因是
+  lane-per-element 每行都要解包自己的 weight，行复用只省 L1 中的 x load，而这个
+  kernel 受 weight 解包指令限制（16 个 8-token tile 各读一遍矩阵）。Q6_K 在本模型
+  只用于 seq=1 的 lm_head，不走 8-token full tile。下一层只能是 int8 MMQ 式的
+  weight 转换，不再尝试 tile 行复用。
   结论：当前 tile 的数据复用已经用尽，instruction 数（每 weight 的 nibble 解包 +
   int→float + scale/bias FMA，约 3 条/元素）才是瓶颈，继续加复用没有收益。
   decode 的 profile（128-token prompt，nsys，每 token，unroll 与 decode dp4a 之前）：Q4_0 linear 12.5 ms、Q5_K
@@ -474,7 +476,7 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    偏低的是 Q4_1 / F32 小矩阵；prefill 由 linear issue 主导，GDN scan/attention 只在
    长 context 显著。Q4_0 的 d/qs plane repack 已实测无收益（见上 (e)），保留 GGUF
    layout；Q5_K prefill 的 lane 化在当前 prefill tile 下仍 spill（K lane 提到
-   Tokens=8 已实测 0.82x），不再考虑。prefill 已加 guard-free 8-token weight
+   Tokens=8 已实测 0.82x），行复用也已实测无收益（见上 (f)），不再考虑。prefill 已加 guard-free 8-token weight
    reuse；chunk 余量按 4 → 2 → 1 拆分（4-token half tile、2-token tile、至多一个
    1-token launch）。2-token tile 让 speculative verify 的 2-token forward 只读一遍
    weight（实测 33 ms vs 1-token decode 21 ms）。
