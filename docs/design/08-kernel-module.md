@@ -297,7 +297,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   lane-per-element 每行都要解包自己的 weight，行复用只省 L1 中的 x load，而这个
   kernel 受 weight 解包指令限制（16 个 8-token tile 各读一遍矩阵）。Q6_K 在本模型
   只用于 seq=1 的 lm_head，不走 8-token full tile。下一层只能是 int8 MMQ 式的
-  weight 转换；Q5_K 的 full tile 已按此落地（§5），Q6_K 未做。不再尝试 tile 行复用。
+  weight 转换；Q5_K 的 full tile 已按此落地（§5）；Q6_K/lm_head 的 int8 activation
+  已实测否决（见 [13](13-lm-head-quantized.md)）。不再尝试 tile 行复用。
   结论：当前 tile 的数据复用已经用尽，instruction 数（每 weight 的 nibble 解包 +
   int→float + scale/bias FMA，约 3 条/元素）才是瓶颈，继续加复用没有收益。
   decode 的 profile（128-token prompt，nsys，每 token，unroll 与 decode dp4a 之前）：Q4_0 linear 12.5 ms、Q5_K
