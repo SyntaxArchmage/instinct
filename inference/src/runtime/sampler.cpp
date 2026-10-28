@@ -33,6 +33,9 @@ Sampler::Sampler(SamplerConfig config) : config_(std::move(config)), rng_(config
     require(std::isfinite(config_.min_p) && config_.min_p >= 0.0f &&
                 config_.min_p <= 1.0f,
             "sampler: min_p must be in [0, 1]");
+    require(std::isfinite(config_.typical_p) && config_.typical_p >= 0.0f &&
+                config_.typical_p <= 1.0f,
+            "sampler: typical_p must be in [0, 1]");
     require(config_.penalty_last_n >= 0, "sampler: penalty_last_n must be >= 0");
     require(std::isfinite(config_.penalty_repeat) && config_.penalty_repeat > 0.0f,
             "sampler: penalty_repeat must be finite and > 0");
@@ -111,19 +114,71 @@ SampleResult Sampler::sample(const float* logits, int vocab) {
         const float target = uniform(rng_) * mass;
         float cumulative = 0.0f;
         for (int i = 0; i < count; ++i) {
-            const float value = weight(candidates[i]);
+            const float value = candidates[i].weight;
             cumulative += value;
             if (target < cumulative) {
                 return record({candidates[i].index, std::log(value / mass)});
             }
         }
         for (int i = count - 1; i >= 0; --i) {
-            const float value = weight(candidates[i]);
+            const float value = candidates[i].weight;
             if (value > 0.0f) {
                 return record({candidates[i].index, std::log(value / mass)});
             }
         }
         throw std::logic_error("sampler: empty distribution");
+    };
+
+    const bool truncate_t = config_.typical_p < 1.0f;
+    const auto finish = [&](int count, float mass) -> SampleResult {
+        if (!truncate_t) return draw(count, mass);
+        // Entropy over the truncated set, then sort by |-log p - H| and keep
+        // the shortest prefix whose mass reaches typical_p. log p comes from
+        // the logit directly, so only the walk's exp is needed.
+        const double log_total = std::log(mass);
+        double entropy = 0.0;
+        for (int i = 0; i < count; ++i) {
+            const double log_p =
+                (static_cast<double>(candidates[i].logit) - max_logit) *
+                    inv_temperature -
+                log_total;
+            entropy -= static_cast<double>(candidates[i].weight) / mass * log_p;
+        }
+        const auto typical_score = [&](const Candidate& candidate) {
+            const double log_p =
+                (static_cast<double>(candidate.logit) - max_logit) *
+                    inv_temperature -
+                log_total;
+            return std::fabs(-log_p - entropy);
+        };
+        const auto typical_better = [&](const Candidate& a, const Candidate& b) {
+            const double left = typical_score(a);
+            const double right = typical_score(b);
+            if (left != right) return left < right;
+            return a.index < b.index;
+        };
+        // Same doubling invariant as the nucleus walk: partial_sort's first k
+        // elements do not change when k grows.
+        int sorted = std::min(kAdaptiveSort, count);
+        std::partial_sort(candidates, candidates + sorted, candidates + count,
+                          typical_better);
+        const double target = static_cast<double>(config_.typical_p) * mass;
+        double cumulative = 0.0;
+        double typical_mass = 0.0;
+        int kept = 0;
+        while (true) {
+            while (kept < sorted) {
+                typical_mass += candidates[kept].weight;
+                cumulative += candidates[kept].weight;
+                ++kept;
+                if (cumulative >= target) break;
+            }
+            if (cumulative >= target || sorted == count) break;
+            sorted = std::min(sorted * 2, count);
+            std::partial_sort(candidates, candidates + sorted, candidates + count,
+                              typical_better);
+        }
+        return draw(kept, static_cast<float>(typical_mass));
     };
 
     // min-p alone is an order-independent threshold, so it needs neither a
@@ -135,15 +190,17 @@ SampleResult Sampler::sample(const float* logits, int vocab) {
         int retained = 0;
         for (int i = 0; i < vocab; ++i) {
             if ((logits[i] - max_logit) * inv_temperature < log_min_p) continue;
-            candidates[retained] = {logits[i], i};
-            mass += weight(candidates[retained]);
+            const float value =
+                std::exp((logits[i] - max_logit) * inv_temperature);
+            candidates[retained] = {logits[i], value, i};
+            mass += value;
             ++retained;
         }
-        return draw(retained, mass);
+        return finish(retained, mass);
     }
 
     for (int i = 0; i < vocab; ++i) {
-        candidates[i] = {logits[i], i};
+        candidates[i] = {logits[i], 0.0f, i};
     }
 
     int keep = vocab;
@@ -184,6 +241,7 @@ SampleResult Sampler::sample(const float* logits, int vocab) {
                 cutoff = true;
                 break;
             }
+            candidates[retained].weight = value;
             total += value;
             ++retained;
             if (truncate_p && total >= threshold) {
@@ -196,6 +254,6 @@ SampleResult Sampler::sample(const float* logits, int vocab) {
         std::partial_sort(candidates, candidates + sorted, candidates + vocab, better);
     }
 
-    return draw(retained, total);
+    return finish(retained, total);
 }
 }  // namespace instinct::runtime

@@ -15,10 +15,19 @@ namespace instinct::frontend {
 // The single place that maps request-level sampling parameters onto the
 // runtime sampler, so adding a knob does not touch four positional lists.
 inline runtime::SamplerConfig sampler_config(const SamplingParams& sampling) {
-    return {sampling.temperature, sampling.top_k, sampling.top_p, sampling.seed,
-            sampling.penalty_last_n, sampling.penalty_repeat,
-            sampling.penalty_freq, sampling.penalty_present, sampling.min_p,
-            sampling.logit_bias};
+    runtime::SamplerConfig config;
+    config.temperature = sampling.temperature;
+    config.top_k = sampling.top_k;
+    config.top_p = sampling.top_p;
+    config.seed = sampling.seed;
+    config.penalty_last_n = sampling.penalty_last_n;
+    config.penalty_repeat = sampling.penalty_repeat;
+    config.penalty_freq = sampling.penalty_freq;
+    config.penalty_present = sampling.penalty_present;
+    config.min_p = sampling.min_p;
+    config.logit_bias = sampling.logit_bias;
+    config.typical_p = sampling.typical_p;
+    return config;
 }
 
 // One token-ID generation sequence. Prompt chunks are appended with prefill(),

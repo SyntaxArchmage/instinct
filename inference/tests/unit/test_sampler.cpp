@@ -202,6 +202,61 @@ void test_logit_bias() {
     CHECK(invalid_config(bad));
 }
 
+void test_typical() {
+    // softmax([log(0.5), log(0.3), log(0.2)]) = [0.5, 0.3, 0.2]; entropy is
+    // 1.0297, so the typicality order is token 1 (|1.204 - H| = 0.174),
+    // token 0 (0.337), token 2 (0.580).
+    const float logits[] = {std::log(0.5f), std::log(0.3f), std::log(0.2f)};
+    const auto make = [](float typical_p, float top_p = 1.0f, int top_k = 0,
+                         float min_p = 0.0f) {
+        SamplerConfig config{1.0f, top_k, top_p, 31};
+        config.typical_p = typical_p;
+        config.min_p = min_p;
+        return Sampler(config);
+    };
+
+    // typical_p=0.5 keeps {1, 0} (mass 0.8), renormalized to [0.625, 0.375].
+    auto half = make(0.5f);
+    CHECK(count_token(half, logits, 3, 2, 5000) == 0);
+    for (int i = 0; i < 100; ++i) {
+        const auto result = half.sample(logits, 3);
+        const float expected =
+            result.token == 0 ? std::log(0.625f) : std::log(0.375f);
+        CHECK(std::fabs(result.logprob - expected) < 1e-6f);
+    }
+
+    // A small typical_p keeps only the most typical token.
+    auto narrow = make(0.2f);
+    CHECK(count_token(narrow, logits, 3, 1, 5000) == 5000);
+    CHECK(narrow.sample(logits, 3).logprob == 0.0f);
+
+    // typical_p = 1 is the disabled path: all tokens stay reachable.
+    auto off = make(1.0f);
+    CHECK(count_token(off, logits, 3, 2, 5000) > 500);
+
+    // top-p truncates first; typical then selects over the retained set.
+    auto bounded = make(0.5f, 0.55f);
+    CHECK(count_token(bounded, logits, 3, 0, 5000) == 5000);
+
+    // min-p shares the prefix path; typical must still run after it (the
+    // min-p-only fast path stores weights and then applies typical).
+    auto min_sampler = make(0.5f, 1.0f, 0, 0.5f);
+    CHECK(count_token(min_sampler, logits, 3, 0, 5000) == 5000);
+
+    // A single retained token has zero entropy and a zero score.
+    auto single = make(0.5f, 1.0f, 1);
+    const auto single_result = single.sample(logits, 3);
+    CHECK(single_result.token == 0);
+    CHECK(single_result.logprob == 0.0f);
+
+    SamplerConfig bad{1.0f, 0, 1.0f, 0};
+    bad.typical_p = -0.1f;
+    CHECK(invalid_config(bad));
+    bad.typical_p = 1.1f;
+    CHECK(invalid_config(bad));
+    bad.typical_p = std::numeric_limits<float>::quiet_NaN();
+    CHECK(invalid_config(bad));
+}
 void test_logprob() {
     Sampler uniform({1.0f, 0, 1.0f, 17});
     const float flat[] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -437,6 +492,7 @@ int main() {
         test_top_p();
         test_min_p();
         test_logit_bias();
+        test_typical();
         test_logprob();
         test_temperature_and_seed();
         test_adaptive_nucleus();

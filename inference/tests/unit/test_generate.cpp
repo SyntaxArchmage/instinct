@@ -452,6 +452,11 @@ void check_sampling(const Model& model) {
     SamplingParams biased = instinct::frontend::kGreedySampling;
     biased.logit_bias = {{0, 1.0f}};
     CHECK(!instinct::frontend::is_greedy(biased));
+
+    SamplingParams typical = instinct::frontend::kGreedySampling;
+    typical.typical_p = 0.5f;
+    CHECK(!instinct::frontend::is_greedy(typical));
+    CHECK(!instinct::frontend::is_greedy_truncation(typical));
 }
 
 void check_errors(const Model& model, const Config& config) {

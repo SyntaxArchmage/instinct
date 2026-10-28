@@ -323,6 +323,7 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
     bool top_k_seen = false;
     bool top_p_seen = false;
     bool min_p_seen = false;
+    bool typical_p_seen = false;
     bool seed_seen = false;
     bool penalty_last_n_seen = false;
     bool penalty_repeat_seen = false;
@@ -399,6 +400,12 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
             double parsed = 0.0;
             if (!parse_float(value, 0.0, 1.0, &parsed)) return fail("invalid min_p");
             result.sampling.min_p = static_cast<float>(parsed);
+        } else if (key == "typical_p") {
+            if (typical_p_seen) return fail("duplicate typical_p");
+            typical_p_seen = true;
+            double parsed = 0.0;
+            if (!parse_float(value, 0.0, 1.0, &parsed)) return fail("invalid typical_p");
+            result.sampling.typical_p = static_cast<float>(parsed);
         } else if (key == "seed") {
             if (seed_seen) return fail("duplicate seed");
             seed_seen = true;

@@ -23,6 +23,8 @@ struct SamplingParams {
     float min_p = 0.0f;
     // Per-token logit additions; see runtime::SamplerConfig.
     std::vector<std::pair<std::int32_t, float>> logit_bias{};
+    // Typical sampling; see runtime::SamplerConfig. 1 disables.
+    float typical_p = 1.0f;
 };
 
 // Deterministic argmax: the sampler keeps only the highest logit.
@@ -32,7 +34,7 @@ inline const SamplingParams kGreedySampling{0.0f, 0, 1.0f, 0};
 // (temperature 0 ignores top-k/top-p/min-p and the seed).
 inline bool is_greedy_truncation(const SamplingParams& params) {
     return params.temperature == 0.0f && params.top_k == 0 && params.top_p == 1.0f &&
-           params.min_p == 0.0f;
+           params.min_p == 0.0f && params.typical_p == 1.0f;
 }
 
 // True when penalties or logit bias alter the logits.

@@ -35,6 +35,11 @@ struct SamplerConfig {
     // Added to the token's logit before penalties and truncation. Token IDs
     // are checked against the vocab at sample time; duplicates add together.
     std::vector<std::pair<std::int32_t, float>> logit_bias{};
+
+    // Typical sampling applied to the already-truncated set: keep the tokens
+    // whose -log p is closest to the set entropy until cumulative p >=
+    // typical_p. 1 disables. Appended last for positional compatibility.
+    float typical_p = 1.0f;
 };
 
 struct SampleResult {
@@ -70,6 +75,7 @@ public:
 private:
     struct Candidate {
         float logit;
+        float weight;  // set for every retained token before sampling
         std::int32_t index;
     };
 

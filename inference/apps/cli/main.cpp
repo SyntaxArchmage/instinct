@@ -34,6 +34,7 @@ struct RunOptions {
     long top_k = 0;
     double top_p = 1.0;
     double min_p = 0.0;
+    double typical_p = 1.0;
     std::uint64_t seed = 0;
     long eos_token = -1;
     bool stream = false;
@@ -52,13 +53,19 @@ struct RunOptions {
 };
 
 instinct::frontend::SamplingParams sampling_params(const RunOptions& options) {
-    return {static_cast<float>(options.temperature), static_cast<int>(options.top_k),
-            static_cast<float>(options.top_p), options.seed,
-            static_cast<int>(options.penalty_last_n),
-            static_cast<float>(options.penalty_repeat),
-            static_cast<float>(options.penalty_freq),
-            static_cast<float>(options.penalty_present),
-            static_cast<float>(options.min_p), options.logit_bias};
+    instinct::frontend::SamplingParams sampling;
+    sampling.temperature = static_cast<float>(options.temperature);
+    sampling.top_k = static_cast<int>(options.top_k);
+    sampling.top_p = static_cast<float>(options.top_p);
+    sampling.seed = options.seed;
+    sampling.penalty_last_n = static_cast<int>(options.penalty_last_n);
+    sampling.penalty_repeat = static_cast<float>(options.penalty_repeat);
+    sampling.penalty_freq = static_cast<float>(options.penalty_freq);
+    sampling.penalty_present = static_cast<float>(options.penalty_present);
+    sampling.min_p = static_cast<float>(options.min_p);
+    sampling.logit_bias = options.logit_bias;
+    sampling.typical_p = static_cast<float>(options.typical_p);
+    return sampling;
 }
 
 void usage() {
@@ -72,6 +79,7 @@ void usage() {
         "  --top-k K            default 0 (disabled)\n"
         "  --top-p P            default 1 (disabled)\n"
         "  --min-p P            min-p threshold; 0 disables (default 0)\n"
+        "  --typical-p P        typical sampling; 1 disables (default 1)\n"
         "  --seed S             default 0\n"
         "  --penalty-last-n N   repetition window; 0 disables (default 0)\n"
         "  --penalty-repeat V   repeat penalty, > 0 (default 1 = disabled)\n"
@@ -415,6 +423,10 @@ int main(int argc, char** argv) {
             if (!parse_double(value(), 0.0, 1.0, &options.min_p)) {
                 return invalid();
             }
+        } else if (std::strcmp(option, "--typical-p") == 0) {
+            if (!parse_double(value(), 0.0, 1.0, &options.typical_p)) {
+                return invalid();
+            }
         } else if (std::strcmp(option, "--seed") == 0) {
             if (!parse_unsigned(value(), &options.seed)) return invalid();
         } else if (std::strcmp(option, "--eos") == 0) {
@@ -526,9 +538,8 @@ int main(int argc, char** argv) {
          !instinct::frontend::is_greedy_truncation(sampling_params(options)) ||
          !options.logit_bias.empty())) {
         std::fprintf(stderr,
-                     "error: --tokens-out is greedy and rejects "
-                     "--stream/--temperature/--top-k/--top-p/--min-p/--seed/"
-                     "--logit-bias\n");
+                     "error: --tokens-out rejects sampling, seed and logit-bias "
+                     "options\n");
         return 2;
     }
 

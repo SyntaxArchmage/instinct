@@ -33,6 +33,9 @@ struct SamplerConfig {
     // Per-token logit additions, applied before penalties. Token IDs are
     // checked against the vocab at sample time; duplicates add together.
     std::vector<std::pair<std::int32_t, float>> logit_bias;
+
+    // Typical sampling over the already-truncated set; 1 disables.
+    float typical_p = 1.0f;
 };
 
 struct SampleResult {
@@ -69,19 +72,28 @@ temperature / top-k / top-p / min-p、inverse CDF 与 RNG；未来 GPU sampling 
    `(logit - max_logit) / T >= log(min_p)` 保留并累加权重，再对保留集合做 inverse CDF。
    min_p 与 top-k / top-p 同时启用时取交集：先在 top-k 内排序、再按 top-p 累计，
    任一条件先到就停止；min_p 只可能进一步收紧前缀。`min_p == 0` 时整条路径是 no-op。
-7. 用 inverse CDF 从保留集合采样：`uniform(0,1) * total`，落在哪个累计区间就取哪个 token。
-8. 返回 `{token, logprob}`；`logprob = log(weight / total)`，其中 `total` 是截断并
+7. `typical_p < 1` 时在**已截断集合**上做 typical sampling：先按 `p_i = w_i / total`
+   计算熵 `H = -Σ p_i log p_i`，再按 `| -log p_i - H |` 升序累加 `p_i`，直到累计 >=
+   `typical_p`（至少保留一个 token）。最终集合是典型性前缀，采样与 logprob 在它上面
+   renormalize。`typical_p == 1` 关闭；temperature 0 直接 argmax，不走该路径。
+   注意顺序：本实现是 top-k → top-p → min-p → typical，而 llama.cpp 默认 chain 是
+   typical 在 top-p/min-p 之前、temperature 最后；本 sampler 从开始就是
+   temperature-before-truncation，不承诺 sampler-chain 级 parity。
+8. 用 inverse CDF 从保留集合采样：`uniform(0,1) * total`，落在哪个累计区间就取哪个 token。
+9. 返回 `{token, logprob}`；`logprob = log(weight / total)`，其中 `total` 是截断并
    renormalize 后的保留集合质量和。greedy 的 `logprob = 0`（确定性策略）。
 
-没有 top-k / top-p / min-p 时不排序，直接按 token 顺序做 softmax + inverse CDF；有
-top-k 时只 `partial_sort` 前 k。
+没有 top-k / top-p / min-p 且 `typical_p == 1` 时不排序，直接按 token 顺序做
+softmax + inverse CDF；有 top-k 时只 `partial_sort` 前 k。
 
 top-p 生效时（无论是否同时有 min-p）用自适应排序：没有 top-k 时先 `partial_sort`
 前 256 个候选，前缀走完仍未触发截断就翻倍重排（256 → 512 → … → vocab）。nucleus
 通常是几十到几千个 token，而全量排序 248k 候选约 21 ms，自适应路径在真实 27B logits
 上实测 1.2–5.0 ms（取决于分布熵）。`partial_sort` 的前 k 个元素在 k 变大时不变，所以
 翻倍不会重算已走完的前缀；`keep`（有 top-k 时就是 k）同时是翻倍上界，min_p 不会在
-top-k 之外扩大保留集。min_p-only 走上面的单遍阈值路径，不付排序成本。
+top-k 之外扩大保留集。min_p-only 走上面的单遍阈值路径，不付排序成本（typical 开启时
+例外，它需要按典型性重排）。typical 自己复用同一套 256 起步的翻倍 `partial_sort`，
+比较键换成 `| -log p - H |`，上界是已截断集合大小。
 
 **Logit bias** 与 penalties 一样对 logits 的私有副本执行（调用方数组不被修改），
 且先于 penalties 应用，与 llama.cpp 把 `logit_bias` 放在 sampler chain 最前面的顺序
@@ -105,9 +117,9 @@ finite，所以不支持 `-inf` 封禁；
 
 ### 3. 误差与边界
 
-- constructor 校验 temperature / top_k / top_p / min_p / penalty_last_n /
-  penalty_repeat / penalty_freq / penalty_present，以及 logit bias 的 token >= 0 与
-  finite bias；越界抛 `std::invalid_argument`。
+- constructor 校验 temperature / top_k / top_p / min_p / typical_p /
+  penalty_last_n / penalty_repeat / penalty_freq / penalty_present，以及 logit bias 的
+  token >= 0 与 finite bias；越界抛 `std::invalid_argument`。
 - `accept` 校验 token >= 0；`penalty_last_n == 0` 时直接返回。
 - `sample` 校验空指针、`vocab <= 0`、NaN / inf logits。
 - `vocab == 1`、全相等 logits、`top_k >= vocab`、`top_p` 很小或接近 1 都定义良好。
@@ -127,6 +139,8 @@ finite，所以不支持 `-inf` 封禁；
   logprob 在 min_p 子集上 renormalize。
 - logit bias：greedy 下改变 argmax、负 bias 压低领先 token、bias 先于 penalty 的顺序、
   温度采样下的分布偏移、超 vocab 条目被忽略、非法 token/NaN bias。
+- typical：0.2 / 0.5 两档的保留集合与 renormalize 后的 logprob、top-p/min-p 之后的
+  交集、单 token（零熵）、`typical_p=1` 关闭、非法取值。
 - temperature 对分布的影响（1.0 vs 0.5，固定 seed 的采样频率）。
 - logprob：均匀分布、2-token 分布、top-p renormalize 后的取值；greedy 为 0。
 - 相同 seed 可复现，不同 seed 不同。
@@ -145,11 +159,14 @@ finite，所以不支持 `-inf` 封禁；
   仍可忽略。
 - 没有 top-k / top-p 时仍会复制候选（约 1.2 ms/token @248k）；可后续改为直接按 logits
   采样。greedy 不走候选路径（0.17 ms/token）。
-- 没有 typical sampling、beam search；MVP 只做单序列采样。
+- 没有 beam search；MVP 只做单序列采样。
 - penalties 的窗口是 token 计数，不是 text 边界；chat template 落地后可能需要按
   消息重置。
 - penalties 或 logit bias 激活时每次 sample 复制一份 vocab 大小的 logits
   （248k ≈ 1 MB/token）；两者都关闭的 plain 路径不复制。
+- typical 开启时多一遍 retained 集合的 entropy 计算与一次自适应 `partial_sort`
+  （比较键为典型性分数）；默认关闭。`Candidate` 携带 weight，draw/entropy 不再重算
+  `exp`。
 - `std::mt19937_64` + `uniform_real_distribution` 在固定平台/标准库下可复现；跨标准库
   的 bitwise determinism 不承诺。
 - seed 在构造时消费，RNG state 属于 sequence；batching / preemption 时需要显式迁移。
@@ -169,6 +186,5 @@ finite，所以不支持 `-inf` 封禁；
 
 ## OPEN
 
-- typical sampling 是否加入。
 - batching / preemption 时 RNG state 如何随 sequence 保存与恢复；跨平台 determinism。
 - 多序列 batched sampling 与 KV cache 的接口。
