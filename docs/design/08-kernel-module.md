@@ -264,7 +264,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   0.3），tail 与 decode 的对比不变。该分支复用 q8 workspace，因此 prepared Q4_0
   handle 只能覆盖同一 activation 内的 consumer。dp4a kernel 也试过 Rows=2（microbench
   预期 loop body −13%/row、64 regs、0 spill），实际 128-token prefill 0.3497 s，
-  慢于 Rows=1 的 0.3444 s；full tile 固定 Rows=1。
+  慢于 Rows=1 的 0.3444 s；full tile 固定 Rows=1。把 Q5_K dp4a 扩到 tail/decode
+  （Tokens=1/2/4）也实测更慢：decode 64.85 → 64.4 t/s，因为 Tokens=1 的
+  `kLaneMaxTokens=1` f32 lane path（每 lane 8 个连续元素、uint2 load）比新的
+  dp4a 映射更省；Q5_K 只有 prefill full tile 走 dp4a。
   **已测的死路**（避免重复投入）：(a) 把 8-token activation tile 预载进 shared
   memory、让 block 内 8 warp 共享，实测 0.88–0.94x——x 虽然重复读，但 L2 能吸收，
   瓶颈不在这里；(b) Q5_K 的 K lane path 提到 Tokens=8（2 blocks/SM、128 regs）
