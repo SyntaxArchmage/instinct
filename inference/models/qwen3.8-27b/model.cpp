@@ -1,5 +1,6 @@
 #include "qwen3.8-27b/model.h"
 
+#include "block_utils.h"
 #include "error.h"
 
 #include "kernel/ops.h"
@@ -14,6 +15,16 @@
 #include <vector>
 namespace instinct::models::qwen38 {
 using detail::fail;
+
+namespace {
+int argmax(const float* values, int count) {
+    int best = 0;
+    for (int i = 1; i < count; ++i) {
+        if (values[i] > values[best]) best = i;
+    }
+    return best;
+}
+}  // namespace
 
 void run_layer(const Config& config, const BlockWeights& weights, const float* x, int seq,
                int past, LayerState& state, float* scratch, float* out,
@@ -93,16 +104,16 @@ ModelState Model::new_state() const {
 bool Model::forward(const std::int32_t* tokens, int seq, float* logits,
                     std::string* error) const {
     ModelState state = new_state();
-    return run(tokens, seq, &state, false, logits, error);
+    return run(tokens, seq, &state, false, logits != nullptr ? 1 : 0, logits, error);
 }
 
 bool Model::forward(const std::int32_t* tokens, int seq, ModelState* state, float* logits,
                     std::string* error) const {
-    return run(tokens, seq, state, true, logits, error);
+    return run(tokens, seq, state, true, logits != nullptr ? 1 : 0, logits, error);
 }
 
 bool Model::run(const std::int32_t* tokens, int seq, ModelState* state, bool retain_state,
-                float* logits, std::string* error) const {
+                int logit_rows, float* logits, std::string* error) const {
     if (tokens == nullptr || seq <= 0 || state == nullptr) {
         return fail(error, "invalid tokens, sequence length, or state");
     }
@@ -151,17 +162,28 @@ bool Model::run(const std::int32_t* tokens, int seq, ModelState* state, bool ret
         }
     }
     state->length += seq;
-    if (logits == nullptr) return true;
+    if (logit_rows == 0) return true;
+    if (logit_rows < 1 || logit_rows > seq || logits == nullptr) {
+        return fail(error, "invalid logit rows");
+    }
 
-    const float* last = current.data() + static_cast<std::size_t>(seq - 1) * hidden;
     // The reference captures h_nextn after the output norm, so MTP applies its
     // own hnorm on top of the normalized hidden state. Only logits-producing
     // calls refresh it; the final prefill chunk always requests logits.
-    state->last_hidden.resize(static_cast<std::size_t>(hidden));
-    kernel::rms_norm(last, output_norm_.data(), hidden, config_.rms_epsilon,
-                     state->last_hidden.data());
+    std::vector<float> normed(static_cast<std::size_t>(logit_rows) * hidden);
+    const int first_row = seq - logit_rows;
+    rms_norm_rows(current.data() + static_cast<std::size_t>(first_row) * hidden,
+                  output_norm_.data(), logit_rows, hidden, config_.rms_epsilon,
+                  normed.data());
+    state->last_hidden.assign(
+        normed.data() + static_cast<std::size_t>(logit_rows - 1) * hidden,
+        normed.data() + static_cast<std::size_t>(logit_rows) * hidden);
     state->last_hidden_position = state->length - 1;
-    return lm_head(state->last_hidden.data(), logits, error);
+    if (!kernel::linear(output_.data, output_.type, normed.data(), logit_rows, vocab,
+                        hidden, logits)) {
+        return fail(error, "lm_head linear failed");
+    }
+    return true;
 }
 
 bool Model::save_state(const ModelState& state, ModelSnapshot* snapshot) const {
@@ -197,6 +219,53 @@ bool Model::restore_state(ModelState* state, const ModelSnapshot& snapshot) cons
     state->last_hidden = snapshot.last_hidden;
     state->last_hidden_position =
         snapshot.last_hidden.empty() ? -1 : snapshot.length - 1;
+    return true;
+}
+
+bool Model::forward_all_logits(const std::int32_t* tokens, int seq, ModelState* state,
+                               float* logits, std::string* error) const {
+    return run(tokens, seq, state, true, seq, logits, error);
+}
+
+bool Model::speculative_step(const float* logits, ModelState* state,
+                             ModelSnapshot* scratch, float* next_logits,
+                             std::int32_t tokens[2], bool* accepted,
+                             std::string* error) const {
+    if (logits == nullptr || state == nullptr || scratch == nullptr ||
+        next_logits == nullptr || tokens == nullptr || accepted == nullptr) {
+        return fail(error, "invalid speculative arguments");
+    }
+    const int vocab = static_cast<int>(config_.vocab_size);
+    // Fail before mtp_decode advances mtp_length; run() would reject too late.
+    if (state->length + 2 > static_cast<int>(config_.context_length)) {
+        return fail(error, "sequence exceeds context_length");
+    }
+
+    const std::int32_t next = argmax(logits, vocab);
+    if (!save_state(*state, scratch)) return fail(error, "cannot snapshot state");
+    std::vector<float> draft(static_cast<std::size_t>(vocab));
+    if (!mtp_decode(next, state, draft.data(), error)) return false;
+    const std::int32_t drafted = argmax(draft.data(), vocab);
+
+    std::vector<float> verify(static_cast<std::size_t>(2) * vocab);
+    const std::int32_t pair[2] = {next, drafted};
+    if (!forward_all_logits(pair, 2, state, verify.data(), error)) return false;
+    const std::int32_t main_first = argmax(verify.data(), vocab);
+    tokens[0] = next;
+    if (main_first != drafted) {
+        // The verification forward consumed the wrong token at position L+1,
+        // so rewind and replay the main model's own pair.
+        if (!restore_state(state, *scratch)) {
+            return fail(error, "cannot restore state");
+        }
+        const std::int32_t replay_pair[2] = {next, main_first};
+        tokens[1] = main_first;
+        *accepted = false;
+        return forward(replay_pair, 2, state, next_logits, error);
+    }
+    tokens[1] = drafted;
+    *accepted = true;
+    for (int i = 0; i < vocab; ++i) next_logits[i] = verify[vocab + i];
     return true;
 }
 

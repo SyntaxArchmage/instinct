@@ -319,6 +319,43 @@ void check_state_snapshot(const Model& model, const Config& config) {
     CHECK(!model.restore_state(&state, wrong));
 }
 
+int check_speculative_step(const Model& model, const std::int32_t* prompt,
+                           int prompt_len, int tokens, const char* label) {
+    std::string error;
+    const int vocab = static_cast<int>(model.config().vocab_size);
+    auto plain_state = model.new_state();
+    std::vector<float> plain_logits(vocab);
+    CHECK(model.forward(prompt, prompt_len, &plain_state, plain_logits.data(), &error));
+    std::vector<std::int32_t> plain;
+    for (int i = 0; i < tokens; ++i) {
+        const std::int32_t token = argmax(plain_logits);
+        plain.push_back(token);
+        CHECK(model.decode(token, &plain_state, plain_logits.data(), &error));
+    }
+
+    auto spec_state = model.new_state();
+    ModelSnapshot spec_scratch;
+    std::vector<float> spec_logits(vocab);
+    CHECK(model.forward(prompt, prompt_len, &spec_state, spec_logits.data(), &error));
+    std::vector<std::int32_t> spec;
+    int accepted = 0;
+    for (int step = 0; step < tokens / 2; ++step) {
+        std::int32_t pair[2];
+        bool hit = false;
+        CHECK(model.speculative_step(spec_logits.data(), &spec_state, &spec_scratch,
+                                     spec_logits.data(), pair, &hit, &error));
+        spec.push_back(pair[0]);
+        spec.push_back(pair[1]);
+        accepted += hit;
+    }
+    CHECK(spec == plain);
+    // The state after the speculative steps must match plain decoding exactly.
+    CHECK(spec_logits == plain_logits);
+    std::printf("%s speculative step: accepted %d/%d drafts\n", label, accepted,
+                tokens / 2);
+    return accepted;
+}
+
 void check_load_errors(const Config& config) {
     const std::uint64_t hidden = config.embedding_length;
     const std::uint64_t vocab = config.vocab_size;
@@ -425,6 +462,13 @@ void check_real_model() {
     // Snapshot/restore replay must be bitwise exact on the real weights too.
     check_restore_replay(*model, state, logits);
     std::cout << "real model snapshot restore passed\n";
+
+    // Greedy speculative decoding must match plain greedy over the same prompt.
+    {
+        const std::int32_t spec_prompt[3] = {1000, 1001, 1002};
+        const int accepted = check_speculative_step(*model, spec_prompt, 3, 8, "real");
+        CHECK(accepted > 0);
+    }
     std::cout << "real model forward passed (" << logits.size() << " logits)\n";
 }
 }  // namespace
@@ -446,6 +490,8 @@ int main() {
         check_decode(*model, config);
         check_mtp_forward(*model, config, *gguf, file);
         check_state_snapshot(*model, config);
+        const std::int32_t spec_prompt[3] = {1, 2, 3};
+        (void)check_speculative_step(*model, spec_prompt, 3, 8, "synthetic");
         check_load_errors(config);
         check_f32_weights(*model, config);
         check_real_model();

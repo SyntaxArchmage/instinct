@@ -103,6 +103,24 @@ public:
     bool save_state(const ModelState& state, ModelSnapshot* snapshot) const;
     bool restore_state(ModelState* state, const ModelSnapshot& snapshot) const;
 
+    // Writes [seq, vocab_size] logits, one row per appended token. Used by
+    // speculative verification; logits and all-position logits are exclusive.
+    bool forward_all_logits(const std::int32_t* tokens, int seq, ModelState* state,
+                            float* logits, std::string* error = nullptr) const;
+
+    // One greedy speculative step: draft one token with MTP from `logits`, feed
+    // [next, draft] to the main model, and emit both tokens. An accepted draft
+    // leaves the main state exactly as two decodes would; a rejected one
+    // restores the snapshot and replays [next, main token]. `next_logits`
+    // receives the distribution after the emitted pair (it may alias `logits`),
+    // `accepted` reports the draft result. `scratch` is caller-owned and reused
+    // across steps (a 27B snapshot is ~159 MB). This is a raw-argmax reference
+    // step: no sampler, no penalties, no EOS handling; the driver owns policy.
+    bool speculative_step(const float* logits, ModelState* state,
+                          ModelSnapshot* scratch, float* next_logits,
+                          std::int32_t tokens[2], bool* accepted,
+                          std::string* error = nullptr) const;
+
     const Config& config() const { return config_; }
 
     Model(Model&&) noexcept = default;
@@ -111,8 +129,9 @@ public:
     Model& operator=(const Model&) = delete;
 
 private:
+    // logit_rows: 0 = none, 1 = the last token, seq = every position.
     bool run(const std::int32_t* tokens, int seq, ModelState* state, bool retain_state,
-             float* logits, std::string* error) const;
+             int logit_rows, float* logits, std::string* error) const;
 
     Model() = default;
 

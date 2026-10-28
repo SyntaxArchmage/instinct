@@ -176,8 +176,18 @@ RoPE 位置用 `state->length`（token 将要占据的主序列位置），KV sl
 由调用方负责。真实 27B 上单步 draft 的 8 步 greedy 命中为 5/8（prompt `0,1`，只作
 smoke 检查）。CUDA `DeviceModel::mtp_decode` 走同一条路径（device 权重、state 与
 draft KV cache）；真实 27B 上 CPU↔CUDA 的 MTP logits max_abs 0.054，与 decode 的
-state 继承误差同量级。MTP cache 的 rollback 由 restore 回退 `mtp_length` 实现；
-draft/verify 循环尚未接入，见 OPEN。
+state 继承误差同量级。MTP cache 的 rollback 由 restore 回退 `mtp_length` 实现。
+
+**Greedy speculative step**：`Model::speculative_step` 用当前 logits 取 `next`，MTP 从
+`h_nextn` 与 `next` 草拟一个 token，然后一次 `forward_all_logits` 处理
+`[next, draft]`（两行 logits）。draft 与主模型在下一位置的 argmax 一致则接受；否则
+restore snapshot 并重放 `[next, main]`。两条路径都前进 2 个 token，主 state 与普通
+两次 decode 完全一致。synthetic 与真实 27B 上都断言 greedy 序列逐 token 相同；真实
+27B 的 8-token smoke 接受 2/4 个 draft（样本很小，只作布线检查）。这里的
+"greedy" 是 **raw argmax**：不走 sampler、不含 repetition penalties，也不处理 EOS
+（driver 的职责）；K=1，K>1 需要 MTP 自己的 hidden 链式输入，见 OPEN。测试还比较
+speculative 结束后的 logits 与 plain decode 完全相同。
+
 
 ### 5. 实测
 
@@ -244,17 +254,18 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 | 现在做 paged KV / scheduler | 需要 block table、allocator、prefix cache，单独组件 |
 | 把 KV cache 放进 `BlockWeights` | weights 跨 sequence 共享，state 必须 per-sequence |
 | load 时物化整个 f32 lm_head 并常驻 | 5.1 GB 常驻 + load 时 5.1 GB dequant；改用 quantized view + 每 block dequantize（见 13） |
-| 返回所有 token 的 logits | `seq × vocab` 内存爆炸；MVP 只需要 last token |
+| 普通 prefill 返回所有 token 的 logits | `seq × vocab` 内存爆炸；MVP 只需要 last token。spec verify 例外：`forward_all_logits` 只用于 2 行（未来 K+1 行）verification |
 
 ## OPEN
 
-- MTP speculative decode：draft/verify 循环、accepted tokens 与 MTP KV 的对齐、每步
-  draft 数（当前只有单步 `mtp_decode`）。rollback 原语（CPU）已由
-  `save_state`/`restore_state` 提供，CUDA 版与 verify 一次 forward 的批量验证未做。
-  GDN 的 recurrent state 不可逆，所以 rejected verify 后只能 restore 再 replay
-  accepted prefix（j 次 forward）；这是整块 GDN copy 这一粒度选择的必然代价，需在
-  实测里和「K 个 draft 一次 verify」的收益一起评估。device 侧 draft 目前把整块
-  logits D2H 回 host 采样；spec loop 落地时应改为 device argmax/top-k，只回采样结果。
+- MTP speculative decode：K=1 的 greedy step 已实现（draft + 2-row verify +
+  accept/replay）。K>1 需要 MTP 自己的 hidden 链式输入；采样分布下的 rejection
+  sampling、verify 批量 >2、CUDA 版（需要 device snapshot/restore）与
+  Session/CLI 接入都未做。GDN 的 recurrent state 不可逆，所以 rejected verify 后
+  只能 restore 再 replay accepted prefix（j 次 forward）；这是整块 GDN copy 这一粒度
+  选择的必然代价，需在实测里和「K 个 draft 一次 verify」的收益一起评估。device 侧
+  draft 目前把整块 logits D2H 回 host 采样；接入 CUDA spec loop 时应改为 device
+  argmax/top-k，只回采样结果。
 - paged KV / block manager、prefix cache、eviction。
 - batched decode 与 continuous batching。
 - binding/residency 策略是否从 `Model::forward` 上移到 runtime driver；CUDA device
