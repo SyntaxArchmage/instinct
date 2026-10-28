@@ -17,7 +17,7 @@ namespace instinct::frontend {
 inline runtime::SamplerConfig sampler_config(const SamplingParams& sampling) {
     return {sampling.temperature, sampling.top_k, sampling.top_p, sampling.seed,
             sampling.penalty_last_n, sampling.penalty_repeat,
-            sampling.penalty_freq, sampling.penalty_present};
+            sampling.penalty_freq, sampling.penalty_present, sampling.min_p};
 }
 
 // One token-ID generation sequence. Prompt chunks are appended with prefill(),

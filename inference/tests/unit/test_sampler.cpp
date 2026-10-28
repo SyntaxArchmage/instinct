@@ -85,6 +85,70 @@ void test_top_p() {
     CHECK(count_token(wide, logits, 3, 2, 5000) > 500);
 }
 
+void test_min_p() {
+    // softmax([log(0.5), log(0.3), log(0.2)]) = [0.5, 0.3, 0.2], so the
+    // weights relative to the maximum are [1, 0.6, 0.4].
+    const float logits[] = {std::log(0.5f), std::log(0.3f), std::log(0.2f)};
+    const auto make = [](float min_p, float top_p = 1.0f, int top_k = 0) {
+        return Sampler({1.0f, top_k, top_p, 31, 0, 1.0f, 0.0f, 0.0f, min_p});
+    };
+
+    // min_p=0.5 keeps the tokens at least half as likely as the best one.
+    auto half = make(0.5f);
+    CHECK(count_token(half, logits, 3, 2, 5000) == 0);
+    for (int i = 0; i < 100; ++i) {
+        const auto result = half.sample(logits, 3);
+        const float expected = result.token == 0 ? std::log(0.625f) : std::log(0.375f);
+        CHECK(std::fabs(result.logprob - expected) < 1e-6f);
+    }
+
+    // 0.65 drops the 0.6-weight runner-up, leaving a deterministic argmax.
+    auto strict = make(0.65f);
+    CHECK(count_token(strict, logits, 3, 0, 5000) == 5000);
+    CHECK(strict.sample(logits, 3).logprob == 0.0f);
+
+    // min_p=1 keeps every maximum-probability token (ties included).
+    auto equal_max = make(1.0f);
+    const float tied[] = {0.0f, 0.0f, -1.0f};
+    for (int i = 0; i < 200; ++i) CHECK(equal_max.sample(tied, 3).token != 2);
+
+    // min_p intersects with top_p and top_k rather than replacing them.
+    auto with_p = make(0.7f, 0.55f);
+    CHECK(count_token(with_p, logits, 3, 0, 5000) == 5000);
+    auto with_k = make(0.7f, 1.0f, 2);
+    CHECK(count_token(with_k, logits, 3, 0, 5000) == 5000);
+    // top_p alone keeps 0.5 and 0.3; min_p=0.5 keeps both of those as well.
+    auto p_wider = make(0.5f, 0.55f);
+    CHECK(count_token(p_wider, logits, 3, 2, 5000) == 0);
+
+    // A min-p cutoff that never triggers inside top_k must not widen the set.
+    constexpr int kVvocab = 5000;
+    std::vector<float> flat(kVvocab, 0.0f);
+    auto k_flat = make(0.5f, 1.0f, 10);
+    for (int i = 0; i < 200; ++i) {
+        const auto result = k_flat.sample(flat.data(), kVvocab);
+        CHECK(result.token < 10);
+        CHECK(std::fabs(result.logprob + std::log(10.0f)) < 1e-6f);
+    }
+
+    // A deep min-p cutoff over 600 tokens keeps only the head; at min_p=0.5
+    // the whole list qualifies, so the tail stays reachable.
+    constexpr int kDeepVocab = 600;
+    std::vector<float> descending(kDeepVocab);
+    for (int i = 0; i < kDeepVocab; ++i) {
+        descending[static_cast<std::size_t>(i)] = -0.001f * i;
+    }
+    auto shallow = make(0.7f);
+    CHECK(count_token(shallow, descending.data(), kDeepVocab, kDeepVocab - 1, 5000) == 0);
+    auto wide = make(0.5f);
+    CHECK(count_token(wide, descending.data(), kDeepVocab, kDeepVocab - 1, 5000) > 0);
+
+    // With top_p active the shared sorted walk applies min_p too; the doubled
+    // prefix must still stop at the min_p cutoff instead of retaining the tail.
+    auto shallow_p = make(0.7f, 0.999f);
+    CHECK(count_token(shallow_p, descending.data(), kDeepVocab, kDeepVocab - 1, 5000) == 0);
+}
+
 void test_logprob() {
     Sampler uniform({1.0f, 0, 1.0f, 17});
     const float flat[] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -286,6 +350,13 @@ void test_invalid() {
     bad_penalty.penalty_repeat = 1.0f;
     bad_penalty.penalty_freq = nan;
     CHECK(invalid_config(bad_penalty));
+    SamplerConfig bad_min_p{1.0f, 0, 1.0f, 0};
+    bad_min_p.min_p = -0.1f;
+    CHECK(invalid_config(bad_min_p));
+    bad_min_p.min_p = 1.1f;
+    CHECK(invalid_config(bad_min_p));
+    bad_min_p.min_p = nan;
+    CHECK(invalid_config(bad_min_p));
 
     Sampler sampler({1.0f, 0, 1.0f, 0});
     const float logits[] = {0.0f, 1.0f};
@@ -311,6 +382,7 @@ int main() {
         test_greedy();
         test_top_k();
         test_top_p();
+        test_min_p();
         test_logprob();
         test_temperature_and_seed();
         test_adaptive_nucleus();

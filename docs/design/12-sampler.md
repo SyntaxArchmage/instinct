@@ -25,6 +25,10 @@ struct SamplerConfig {
     float penalty_repeat = 1.0f; // > 0; divides positive logits, multiplies others
     float penalty_freq = 0.0f;   // subtract count * freq
     float penalty_present = 0.0f; // subtract once for any repeat
+
+    // Keep tokens with prob >= min_p * max prob; 0 disables. Appended last so
+    // positional initializers keep their meaning.
+    float min_p = 0.0f;
 };
 
 struct SampleResult {
@@ -44,7 +48,8 @@ public:
 copy 被删除，RNG state 只能 move，避免静默复制随机流。
 
 模块切分：frontend 负责把 request 参数映射成 `SamplerConfig`；runtime 负责
-temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 走同一语义。
+temperature / top-k / top-p / min-p、inverse CDF 与 RNG；未来 GPU sampling backend
+走同一语义。
 
 ### 2. 算法
 
@@ -54,17 +59,25 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
 4. `top_k`：对候选做 `partial_sort`，保留前 k；logit 相等时 index 小的优先。
 5. `top_p`：按概率降序（有 top-k 时只在 top-k 内）累加，保留最小前缀使累计 >= p；
    至少保留一个 token。
-   排序量是自适应的：先 `partial_sort` 前 256 个候选，累计质量不够就翻倍重排
-   （256 → 512 → … → vocab）。nucleus 通常是几十到几千个 token，而全量排序 248k
-   候选约 21 ms，自适应路径在真实 27B logits 上实测 1.2–5.0 ms（取决于分布熵）。
-   `partial_sort` 的前 k 个元素在 k 变大时不变，所以翻倍不会重算已走完的前缀。
-   `top_p=1` 触不到这条路径；有 `top_k` 时只在前 k 内工作。
-6. 用 inverse CDF 从保留集合采样：`uniform(0,1) * total`，落在哪个累计区间就取哪个 token。
-7. 返回 `{token, logprob}`；`logprob = log(weight / total)`，其中 `total` 是截断并
+6. `min_p`：保留 `weight >= min_p * max_weight` 的 token。weight 已经过
+   `logit - max_logit` 归一化，因此 `max_weight == 1`，阈值就是 `min_p`。
+   min_p 单独启用时不做排序：它与候选顺序无关，直接单遍扫描、按 log-space 阈值
+   `(logit - max_logit) / T >= log(min_p)` 保留并累加权重，再对保留集合做 inverse CDF。
+   min_p 与 top-k / top-p 同时启用时取交集：先在 top-k 内排序、再按 top-p 累计，
+   任一条件先到就停止；min_p 只可能进一步收紧前缀。`min_p == 0` 时整条路径是 no-op。
+7. 用 inverse CDF 从保留集合采样：`uniform(0,1) * total`，落在哪个累计区间就取哪个 token。
+8. 返回 `{token, logprob}`；`logprob = log(weight / total)`，其中 `total` 是截断并
    renormalize 后的保留集合质量和。greedy 的 `logprob = 0`（确定性策略）。
 
-没有 top-k / top-p 时不排序，直接按 token 顺序做 softmax + inverse CDF；有 top-k 时只
-`partial_sort` 前 k。
+没有 top-k / top-p / min-p 时不排序，直接按 token 顺序做 softmax + inverse CDF；有
+top-k 时只 `partial_sort` 前 k。
+
+top-p 生效时（无论是否同时有 min-p）用自适应排序：没有 top-k 时先 `partial_sort`
+前 256 个候选，前缀走完仍未触发截断就翻倍重排（256 → 512 → … → vocab）。nucleus
+通常是几十到几千个 token，而全量排序 248k 候选约 21 ms，自适应路径在真实 27B logits
+上实测 1.2–5.0 ms（取决于分布熵）。`partial_sort` 的前 k 个元素在 k 变大时不变，所以
+翻倍不会重算已走完的前缀；`keep`（有 top-k 时就是 k）同时是翻倍上界，min_p 不会在
+top-k 之外扩大保留集。min_p-only 走上面的单遍阈值路径，不付排序成本。
 
 **Repetition penalties** 在 1 之前、对 logits 的私有副本执行（调用方数组不被修改）；
 语义与 llama.cpp 的 `llama_sampler_init_penalties` 一致：
@@ -80,8 +93,8 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
 
 ### 3. 误差与边界
 
-- constructor 校验 temperature / top_k / top_p / penalty_last_n / penalty_repeat /
-  penalty_freq / penalty_present；越界抛 `std::invalid_argument`。
+- constructor 校验 temperature / top_k / top_p / min_p / penalty_last_n /
+  penalty_repeat / penalty_freq / penalty_present；越界抛 `std::invalid_argument`。
 - `accept` 校验 token >= 0；`penalty_last_n == 0` 时直接返回。
 - `sample` 校验空指针、`vocab <= 0`、NaN / inf logits。
 - `vocab == 1`、全相等 logits、`top_k >= vocab`、`top_p` 很小或接近 1 都定义良好。
@@ -96,6 +109,9 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
 
 - greedy argmax 与 tie；temperature 0 与 top_k=1 一致。
 - top_k 截断；top_p 的 0.45 / 0.55 / 0.81 三档，包含 `cumulative == p` 的边界。
+- min_p：0.5 / 0.65 / 1.0 三档、与 top-p / top-k 的交集、平分最大概率的 tie、
+  min_p-only 的单遍阈值路径、深截断、top-p + min_p 共用翻倍路径时的截断、
+  logprob 在 min_p 子集上 renormalize。
 - temperature 对分布的影响（1.0 vs 0.5，固定 seed 的采样频率）。
 - logprob：均匀分布、2-token 分布、top-p renormalize 后的取值；greedy 为 0。
 - 相同 seed 可复现，不同 seed 不同。
@@ -114,7 +130,7 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
   仍可忽略。
 - 没有 top-k / top-p 时仍会复制候选（约 1.2 ms/token @248k）；可后续改为直接按 logits
   采样。greedy 不走候选路径（0.17 ms/token）。
-- 没有 min-p、logit bias、beam search；MVP 只做单序列采样。
+- 没有 logit bias、typical sampling、beam search；MVP 只做单序列采样。
 - penalties 的窗口是 token 计数，不是 text 边界；chat template 落地后可能需要按
   消息重置。
 - 有 penalties 时每次 sample 复制一份 vocab 大小的 logits（248k ≈ 1 MB/token）；
@@ -136,6 +152,6 @@ temperature / top-k / top-p、inverse CDF 与 RNG；未来 GPU sampling backend 
 
 ## OPEN
 
-- min-p、logit bias、typical sampling 是否加入。
+- logit bias、typical sampling 是否加入。
 - batching / preemption 时 RNG state 如何随 sequence 保存与恢复；跨平台 determinism。
 - 多序列 batched sampling 与 KV cache 的接口。

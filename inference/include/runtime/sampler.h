@@ -8,8 +8,9 @@
 
 namespace instinct::runtime {
 // Token sampler for one sequence. Temperature 0 is greedy; otherwise logits are
-// scaled by 1/temperature, truncated by top-k and top-p, and sampled from the
-// resulting categorical distribution. Ties are broken by the lower token index.
+// scaled by 1/temperature, truncated by top-k, top-p and min-p, and sampled
+// from the resulting categorical distribution. Ties are broken by the lower
+// token index.
 struct SamplerConfig {
     float temperature = 1.0f;  // 0 = greedy; finite and >= 0
     int top_k = 0;             // 0 disables
@@ -24,6 +25,11 @@ struct SamplerConfig {
     float penalty_repeat = 1.0f;
     float penalty_freq = 0.0f;
     float penalty_present = 0.0f;
+
+    // Keep tokens whose probability is at least min_p times the maximum
+    // probability (llama.cpp's definition); 0 disables. Appended after the
+    // penalty fields so existing positional initializers keep their meaning.
+    float min_p = 0.0f;
 };
 
 struct SampleResult {

@@ -15,6 +15,8 @@ struct SamplingParams {
     float penalty_repeat = 1.0f;
     float penalty_freq = 0.0f;
     float penalty_present = 0.0f;
+    // Min-p truncation; see runtime::SamplerConfig for the definition.
+    float min_p = 0.0f;
 };
 
 // Deterministic argmax: the sampler keeps only the highest logit.
@@ -24,7 +26,8 @@ inline constexpr SamplingParams kGreedySampling{0.0f, 0, 1.0f, 0};
 inline bool is_greedy(const SamplingParams& params) {
     return params.temperature == 0.0f && params.top_k == 0 && params.top_p == 1.0f &&
            params.penalty_last_n == 0 && params.penalty_repeat == 1.0f &&
-           params.penalty_freq == 0.0f && params.penalty_present == 0.0f;
+           params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
+           params.min_p == 0.0f;
 }
 
 // True when `token` appears in a request's stop-token list.

@@ -44,7 +44,7 @@
 - logits / generation parity 的多 quant 覆盖与按 prompt 的容差表，以及
   `llama-logits --gpu-layers`、KL / top-10 指标与 margin-gated top-1（见 09）？
 - reference 的 build-flag（-O2/-O3）sensitivity 如何钉住（见 09）？
-- min-p / logit bias / typical sampling 是否加入 sampler（见 12）？
+- logit bias / typical sampling 是否加入 sampler（见 12）？
 - sampler 的 RNG state 迁移、跨平台 determinism 与 batched sampling（见 12）？
 - OpenAI-compatible schema 何时接入（见 16）？
 - server auth/TLS（见 16）？

@@ -209,13 +209,20 @@ void check_session(const Model& model) {
     CHECK(error.find("finished") != std::string::npos);
     CHECK(!session.prefill(prompt, 1, true, &error));
 
-    bool threw = false;
-    try {
-        Session<Model> bad(model, 0, -1, sampling);
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    CHECK(threw);
+    const auto throws_on = [&](int max_new_tokens, const SamplingParams& params) {
+        try {
+            Session<Model> session(model, max_new_tokens, -1, params);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    CHECK(throws_on(0, sampling));
+
+    // Request parameters reach the runtime sampler through sampler_config().
+    SamplingParams bad_min_p = sampling;
+    bad_min_p.min_p = 1.5f;
+    CHECK(throws_on(4, bad_min_p));
 }
 
 void check_stream(const Model& model) {

@@ -29,7 +29,8 @@ HttpParseStatus parse(std::string_view buffer, HttpRequest* request,
 void check_valid_query() {
     std::string error;
     const auto query = parse_generate_query(
-        "tokens=1,2,3&max_new_tokens=5&temperature=0.5&top_k=10&top_p=0.9&seed=42"
+        "tokens=1,2,3&max_new_tokens=5&temperature=0.5&top_k=10&top_p=0.9"
+        "&min_p=0.1&seed=42"
         "&eos=7&stream=1",
         11, &error);
     CHECK(query.has_value());
@@ -38,6 +39,7 @@ void check_valid_query() {
     CHECK(query->sampling.temperature == 0.5f);
     CHECK(query->sampling.top_k == 10);
     CHECK(query->sampling.top_p == 0.9f);
+    CHECK(query->sampling.min_p == 0.1f);
     CHECK(query->sampling.seed == 42);
     CHECK(query->eos_token == 7);
     CHECK(query->stream);
@@ -54,6 +56,7 @@ void check_valid_query() {
     CHECK(defaults->sampling.temperature == 0.0f);
     CHECK(defaults->sampling.top_k == 0);
     CHECK(defaults->sampling.top_p == 1.0f);
+    CHECK(defaults->sampling.min_p == 0.0f);
     CHECK(defaults->sampling.seed == 0);
     CHECK(!defaults->stream);
 }
@@ -243,6 +246,10 @@ void check_invalid_queries() {
         "tokens=1&top_k=-1",
         "tokens=1&top_p=0",
         "tokens=1&top_p=1.1",
+        "tokens=1&min_p=-0.1",
+        "tokens=1&min_p=1.1",
+        "tokens=1&min_p=nan",
+        "tokens=1&min_p=0.1&min_p=0.2",
         "tokens=1&seed=-1",
         "tokens=1&eos=-2",
         "tokens=1&stream=2",

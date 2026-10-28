@@ -18,7 +18,8 @@ SampleResult Sampler::record(SampleResult result) {
 }
 
 namespace {
-// Candidates sorted eagerly for top-p; doubled when the nucleus does not fit.
+// Candidates sorted eagerly for the top-p / min-p cutoffs; doubled when the
+// retained prefix does not reach a cutoff.
 constexpr int kAdaptiveSort = 256;
 }  // namespace
 
@@ -28,6 +29,9 @@ Sampler::Sampler(SamplerConfig config) : config_(config), rng_(config.seed) {
     require(config_.top_k >= 0, "sampler: top_k must be >= 0");
     require(config_.top_p > 0.0f && config_.top_p <= 1.0f,
             "sampler: top_p must be in (0, 1]");
+    require(std::isfinite(config_.min_p) && config_.min_p >= 0.0f &&
+                config_.min_p <= 1.0f,
+            "sampler: min_p must be in [0, 1]");
     require(config_.penalty_last_n >= 0, "sampler: penalty_last_n must be >= 0");
     require(std::isfinite(config_.penalty_repeat) && config_.penalty_repeat > 0.0f,
             "sampler: penalty_repeat must be finite and > 0");
@@ -79,14 +83,9 @@ SampleResult Sampler::sample(const float* logits, int vocab) {
     }
     if (config_.temperature == 0.0f) return record({best, 0.0f});
 
-    candidates_.resize(static_cast<std::size_t>(vocab));
-    Candidate* candidates = candidates_.data();
-    for (int i = 0; i < vocab; ++i) {
-        candidates[i] = {logits[i], i};
-    }
-
     const bool truncate_k = config_.top_k > 0 && config_.top_k < vocab;
     const bool truncate_p = config_.top_p < 1.0f;
+    const bool truncate_m = config_.min_p > 0.0f;
     const auto better = [](const Candidate& a, const Candidate& b) {
         if (a.logit != b.logit) return a.logit > b.logit;
         return a.index < b.index;
@@ -95,6 +94,48 @@ SampleResult Sampler::sample(const float* logits, int vocab) {
     const auto weight = [&](const Candidate& candidate) {
         return std::exp((candidate.logit - max_logit) * inv_temperature);
     };
+
+    candidates_.resize(static_cast<std::size_t>(vocab));
+    Candidate* candidates = candidates_.data();
+    const auto draw = [&](int count, float mass) -> SampleResult {
+        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+        const float target = uniform(rng_) * mass;
+        float cumulative = 0.0f;
+        for (int i = 0; i < count; ++i) {
+            const float value = weight(candidates[i]);
+            cumulative += value;
+            if (target < cumulative) {
+                return record({candidates[i].index, std::log(value / mass)});
+            }
+        }
+        for (int i = count - 1; i >= 0; --i) {
+            const float value = weight(candidates[i]);
+            if (value > 0.0f) {
+                return record({candidates[i].index, std::log(value / mass)});
+            }
+        }
+        throw std::logic_error("sampler: empty distribution");
+    };
+
+    // min-p alone is an order-independent threshold, so it needs neither a
+    // sort nor a prefix walk. Compact the retained tokens in one pass and
+    // sample directly; log-space compares avoid exp on dropped tokens.
+    if (truncate_m && !truncate_p && !truncate_k) {
+        const float log_min_p = std::log(config_.min_p);
+        float mass = 0.0f;
+        int retained = 0;
+        for (int i = 0; i < vocab; ++i) {
+            if ((logits[i] - max_logit) * inv_temperature < log_min_p) continue;
+            candidates[retained] = {logits[i], i};
+            mass += weight(candidates[retained]);
+            ++retained;
+        }
+        return draw(retained, mass);
+    }
+
+    for (int i = 0; i < vocab; ++i) {
+        candidates[i] = {logits[i], i};
+    }
 
     int keep = vocab;
     if (truncate_k) {
@@ -112,44 +153,40 @@ SampleResult Sampler::sample(const float* logits, int vocab) {
         threshold = config_.top_p * mass;
     }
 
-    // Walk the sorted prefix until the nucleus ends. With top_p disabled the
-    // whole range is retained. top_p over the whole vocab only sorts ahead as
-    // far as needed: partial_sort's first k elements do not change when k grows,
-    // so the walk can continue across doublings without recomputing anything.
+    // Walk the sorted prefix until the nucleus or min-p cutoff ends it. With
+    // both cutoffs disabled the whole keep range is taken. A cutoff over the
+    // whole vocab only sorts ahead as far as needed: partial_sort's first k
+    // elements do not change when k grows, so the walk can continue across
+    // doublings without recomputing anything. `keep` also bounds the walk, so
+    // min_p never widens a top-k set it did not cut inside.
+    const bool truncate = truncate_p || truncate_m;
     int sorted = keep;
     float total = 0.0f;
     int retained = 0;
-    if (truncate_p && !truncate_k) {
-        sorted = std::min(kAdaptiveSort, vocab);
+    if (truncate && !truncate_k) {
+        sorted = std::min(kAdaptiveSort, keep);
         std::partial_sort(candidates, candidates + sorted, candidates + vocab, better);
     }
+    bool cutoff = false;
     while (true) {
         while (retained < sorted) {
-            total += weight(candidates[retained]);
+            const float value = weight(candidates[retained]);
+            if (truncate_m && value < config_.min_p) {
+                cutoff = true;
+                break;
+            }
+            total += value;
             ++retained;
-            if (truncate_p && total >= threshold) break;
+            if (truncate_p && total >= threshold) {
+                cutoff = true;
+                break;
+            }
         }
-        if (!truncate_p || total >= threshold || sorted == vocab) break;
-        sorted = std::min(sorted * 2, vocab);
+        if (cutoff || sorted == keep) break;
+        sorted = std::min(sorted * 2, keep);
         std::partial_sort(candidates, candidates + sorted, candidates + vocab, better);
     }
 
-    std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
-    const float target = uniform(rng_) * total;
-    float cumulative = 0.0f;
-    for (int i = 0; i < retained; ++i) {
-        const float value = weight(candidates[i]);
-        cumulative += value;
-        if (target < cumulative) {
-            return record({candidates[i].index, std::log(value / total)});
-        }
-    }
-    for (int i = retained - 1; i >= 0; --i) {
-        const float value = weight(candidates[i]);
-        if (value > 0.0f) {
-            return record({candidates[i].index, std::log(value / total)});
-        }
-    }
-    throw std::logic_error("sampler: empty distribution");
+    return draw(retained, total);
 }
 }  // namespace instinct::runtime

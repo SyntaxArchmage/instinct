@@ -30,6 +30,7 @@ struct RunOptions {
     double temperature = 0.0;
     long top_k = 0;
     double top_p = 1.0;
+    double min_p = 0.0;
     std::uint64_t seed = 0;
     long eos_token = -1;
     bool stream = false;
@@ -45,6 +46,16 @@ struct RunOptions {
     std::vector<std::int32_t> stop_ids;
 };
 
+instinct::frontend::SamplingParams sampling_params(const RunOptions& options) {
+    return {static_cast<float>(options.temperature), static_cast<int>(options.top_k),
+            static_cast<float>(options.top_p), options.seed,
+            static_cast<int>(options.penalty_last_n),
+            static_cast<float>(options.penalty_repeat),
+            static_cast<float>(options.penalty_freq),
+            static_cast<float>(options.penalty_present),
+            static_cast<float>(options.min_p)};
+}
+
 void usage() {
     std::fprintf(
         stderr,
@@ -54,6 +65,7 @@ void usage() {
         "  --temperature T      default 0 (greedy)\n"
         "  --top-k K            default 0 (disabled)\n"
         "  --top-p P            default 1 (disabled)\n"
+        "  --min-p P            min-p threshold; 0 disables (default 0)\n"
         "  --seed S             default 0\n"
         "  --penalty-last-n N   repetition window; 0 disables (default 0)\n"
         "  --penalty-repeat V   repeat penalty, > 0 (default 1 = disabled)\n"
@@ -229,13 +241,7 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
     // stream is greedy (temperature 0) but keeps the repetition penalties,
     // which is exactly the chain the reference compares against.
     const bool dump_tokens = options.tokens_out != nullptr;
-    instinct::frontend::SamplingParams sampling{
-        static_cast<float>(options.temperature), static_cast<int>(options.top_k),
-        static_cast<float>(options.top_p), options.seed,
-        static_cast<int>(options.penalty_last_n),
-        static_cast<float>(options.penalty_repeat),
-        static_cast<float>(options.penalty_freq),
-        static_cast<float>(options.penalty_present)};
+    instinct::frontend::SamplingParams sampling = sampling_params(options);
     if (dump_tokens) sampling.temperature = 0.0f;
     instinct::frontend::GenerateRequest request{
         tokens.data(), static_cast<int>(tokens.size()),
@@ -330,6 +336,10 @@ int main(int argc, char** argv) {
                 options.top_p <= 0.0) {
                 return invalid();
             }
+        } else if (std::strcmp(option, "--min-p") == 0) {
+            if (!parse_double(value(), 0.0, 1.0, &options.min_p)) {
+                return invalid();
+            }
         } else if (std::strcmp(option, "--seed") == 0) {
             if (!parse_unsigned(value(), &options.seed)) return invalid();
         } else if (std::strcmp(option, "--eos") == 0) {
@@ -393,10 +403,7 @@ int main(int argc, char** argv) {
                      "error: --benchmark is exclusive with --logits-out/--tokens-out\n");
         return 2;
     }
-    if (options.speculative &&
-        (options.temperature != 0.0 || options.top_k != 0 || options.top_p != 1.0 ||
-         options.penalty_last_n != 0 || options.penalty_repeat != 1.0 ||
-         options.penalty_freq != 0.0 || options.penalty_present != 0.0)) {
+    if (options.speculative && !instinct::frontend::is_greedy(sampling_params(options))) {
         std::fprintf(stderr,
                      "error: --speculative is greedy-only and rejects "
                      "sampling/penalty knobs\n");
@@ -412,12 +419,14 @@ int main(int argc, char** argv) {
     }
     // --tokens-out pins temperature to 0 (greedy) for the parity dump, so the
     // knobs that only matter for sampling are rejected rather than ignored.
+    // Penalties are intentionally allowed: the dump uses the same chain as
+    // serving (see run_cli).
     if (options.tokens_out != nullptr &&
         (options.stream || options.temperature != 0.0 || options.top_k != 0 ||
-         options.top_p != 1.0 || options.seed != 0)) {
+         options.top_p != 1.0 || options.min_p != 0.0 || options.seed != 0)) {
         std::fprintf(stderr,
                      "error: --tokens-out is greedy and rejects "
-                     "--stream/--temperature/--top-k/--top-p/--seed\n");
+                     "--stream/--temperature/--top-k/--top-p/--min-p/--seed\n");
         return 2;
     }
 
