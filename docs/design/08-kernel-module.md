@@ -261,7 +261,15 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   scale 的 float 累加，短期不划算；除非做 `wgmma` 级重写，否则不再尝试 tensor-core
   prefill；(d) Q4_0 decode 的 dp4a 用 `Rows=4`（预填 tile 的形状）：同 session
   unroll 4 baseline 52.9 t/s 下，2 blocks/SM 为 50.1、5 blocks/SM 为 40.1（spill），
-  约 0.95x / 0.76x——1-token tile 的 row 复用抵不过 occupancy 损失（可用形状见上）。
+  约 0.95x / 0.76x——1-token tile 的 row 复用抵不过 occupancy 损失（可用形状见上）；
+  (e) Q4_0 权重重排以去掉 qs 的 unaligned 双 16-bit load：20-byte block（qs16 +
+  f32 scale，权重 +11%）decode 63.9 t/s（同 session baseline 64.9）；split planes
+  （[qs][f16 scales]，字节数不变，unit 数为偶数时 qs 4-byte 对齐，dp4a 用单条
+  32-bit load）decode 64.4 t/s、128-token prefill 0.602 s（baseline 0.376 s）。两者
+  在单测中与 GGUF layout 的输出逐 bit 相同（split-plane 的 real-model logits 也与
+  改动前完全一致）。结论：把每 lane-unit 的 5 条 load 减到 4 条
+  并不提速，qs 的 unaligned 拆分不是 decode 瓶颈；split-plane 的额外寻址还让 Rows=4
+  的 prefill dp4a codegen 明显变差。保留 GGUF 18-byte layout。
   结论：当前 tile 的数据复用已经用尽，instruction 数（每 weight 的 nibble 解包 +
   int→float + scale/bias FMA，约 3 条/元素）才是瓶颈，继续加复用没有收益。
   decode 的 profile（128-token prompt，nsys，每 token，unroll 与 decode dp4a 之前）：Q4_0 linear 12.5 ms、Q5_K
@@ -455,9 +463,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
    口径从 bitwise-ish 1e-4 改为 tolerance，落地细节见 OPEN。profile 显示 Q4_0、Q5_K
    `ssm_out` 与 Q6_K lm_head 的 decode 都已到约 0.9–1 TB/s（约 HBM 的 50%），剩余
    偏低的是 Q4_1 / F32 小矩阵；prefill 由 linear issue 主导，GDN scan/attention 只在
-   长 context 显著。后续优先 Q4_0 的 d/qs plane repack（见 OPEN）与 Q5_K prefill 的
-   lane 化（当前 prefill tile 下仍 spill；K lane 提到 Tokens=8 已实测 0.82x，
-   不再考虑）。prefill 已加 guard-free 8-token weight
+   长 context 显著。Q4_0 的 d/qs plane repack 已实测无收益（见上 (e)），保留 GGUF
+   layout；Q5_K prefill 的 lane 化在当前 prefill tile 下仍 spill（K lane 提到
+   Tokens=8 已实测 0.82x），不再考虑。prefill 已加 guard-free 8-token weight
    reuse；chunk 余量按 4 → 2 → 1 拆分（4-token half tile、2-token tile、至多一个
    1-token launch）。2-token tile 让 speculative verify 的 2-token forward 只读一遍
    weight（实测 33 ms vs 1-token decode 21 ms）。
@@ -519,10 +527,6 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - q8 workspace 的所有权/生命周期：目前是 kernel 模块内的 thread-local scratch
   （`q8_workspace.cuh`），rms_norm 的 fusion 与 per-call 路径共用；随 runtime allocator
   迁移（CUDA graph capture 需要固定地址）未定。
-- Q4_0 的 18-byte block stride 只保证 qs 2-byte 对齐（Q4_1 的 4-byte 起点已经对齐）；
-  upload 时把 Q4_0 重排成 d/qs 两个 plane 可以让每 lane 用一条 4-byte load 取代当前
-  两条 2-byte，但需要决定 weight layout 的 ownership 与 embedding 的共享方式，
-  仍 OPEN。
 - CUDA attention 的 prefill K/V 复用：warp-per-(query, head) 在 `q_len>1` 时重复读
   K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode split-KV 的 split
   数当前固定 4（`total>=64` 启用），自适应 split 未做。
