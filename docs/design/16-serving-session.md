@@ -119,7 +119,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   close。每个 accepted fd 由一个 `ClientConnection` 独占，`ConnectionRegistry` 持有其
   unique_ptr；handler thread 只借用，结束时 `remove()`（析构并 close 在锁外进行），
   `wait_idle()` 返回即所有 fd 已关闭。`SO_SNDTIMEO` 30 s 是单次 send 的上限。
-  排队期间已完全断开的连接在 executor 取任务时用 `poll` 跳过。
+  排队期间已断开（FIN/错误）的连接在 executor 取任务时用 `poll` 跳过；运行中的
+  generation 在下一个 token 边界取消（非 stream 与 SSE 都通过
+  `generate_stream` 的 callback 检查 `peer_gone()`）。
 - SIGINT/SIGTERM 通过 self-pipe 唤醒 accept loop：停止接受新连接；已 accept 的请求在
   queue 关闭前入队则会被 drain，关闭后入队返回 503。随后
   `ConnectionRegistry::stop_reads()` 对每个 live connection 的 read 端调用
@@ -137,7 +139,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   （不再等 10 s），server 约 0.6 s 内 exit 0（主要是进程/model teardown）；20 个并发
   `/generate` 在 executor 已取走首个任务时得到 17×200（1 执行 + 16 排队）+ 3×503，
   否则 16 排队 + 4×503；生成期间 `/health` 200；`stream=1` 的 SSE 正常收尾；1 个执行
-  中 + 2 个排队时 SIGTERM，三条请求都收到完整 200、server 随后 exit 0；50 个独立请求
+  中 + 2 个排队时 SIGTERM，三条请求都收到完整 200、server 随后 exit 0；512-token 的
+  非 stream 请求在客户端 close 后，下一个请求 0.042 s 内完成；SSE 读两条事件后 close，
+  下一个请求同样 0.043 s 内完成；50 个独立请求
   连接全部关闭后 server 的 fd 数回到 baseline（41→41）；单次 write 里的
   两个 pipelined `/health` 都 200，`/health` + POST body `/generate` + `/health` 按序
   返回且连接保持，拆成两次 write 的 request 正常拼帧；HTTP/1.0 响应 `Connection: close`
@@ -162,7 +166,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   block manager，`ModelState` ownership 何时迁移到 runtime allocator 见 OPEN。
 - callback 是同步的；输出先进入 per-connection 队列，慢客户端只会拖住自己的 writer。
   超过 1 MiB 时 generation 被 cancel（backpressure），不做无限缓冲。
-- 取消只在 token 边界生效；当前 token 的 prefill/decode 不可中断。
+- 取消在 token 边界生效：客户端 FIN（`poll` 的 `POLLRDHUP`）会让非 stream 与 SSE
+  在下一次采样后停止；当前 token 的 prefill/decode 不可中断，长 prompt 的 prefill
+  仍会跑完。半关闭（`shutdown(SHUT_WR)`）按断连处理，客户端需保留读端直到响应结束。
 - `position()` 由 Session 自己维护：prefill 加 seq，成功 decode 加 1；max_new_tokens
   或 EOS 结束时最后采样的 token 没有 decode，因此比 prompt+generated 少 1。
 - 只支持 token-ID；tokenizer/chat template 接入前，外部客户端不能直接给文本。
@@ -183,7 +189,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - auth/TLS：独立于 tokenizer，何时需要由部署方式决定。
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
 - per-request Session/DeviceModelState 生命周期与复用、CUDA 显存 admission、真正的并发
-  model 执行（batching/scheduler）与 backpressure/取消延迟。连接线程（含空闲 keep-alive
-  连接）仍不设上限；Batching 归 [11](11-prefill-forward.md)/M4。
+  model 执行（batching/scheduler）与 backpressure；prefill 边界取消与 frontend 级
+  cancel predicate 未做。连接线程（含空闲 keep-alive 连接）仍不设上限；Batching 归
+  [11](11-prefill-forward.md)/M4。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。

@@ -170,11 +170,18 @@ public:
         ready_.notify_one();
     }
 
-    // True when the peer has fully closed (POLLERR/POLLHUP/POLLNVAL).
+    // True when the peer closed or the socket failed. POLLRDHUP reports a
+    // normal FIN even when unread pipelined bytes are still buffered, which a
+    // plain POLLHUP check would miss. A half-close counts as gone: clients must
+    // keep their read side open until the response ends.
     bool peer_gone() const {
-        pollfd check{fd_, 0, 0};
-        return poll(&check, 1, 0) > 0 &&
-               (check.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+#ifdef POLLRDHUP
+        constexpr short kGoneEvents = POLLERR | POLLHUP | POLLNVAL | POLLRDHUP;
+#else
+        constexpr short kGoneEvents = POLLERR | POLLHUP | POLLNVAL;
+#endif
+        pollfd check{fd_, kGoneEvents, 0};
+        return poll(&check, 1, 0) > 0 && (check.revents & kGoneEvents) != 0;
     }
 
     // Runs the writer on the connection's handler thread until the response is
@@ -301,9 +308,17 @@ void run_generation(const ModelT& model, const GenerationTask& task,
     bool stream_started = false;
     try {
         if (!task.query.stream) {
-            const auto result = instinct::frontend::generate(model, request, &error);
+            // Drive the non-stream result through the streaming loop so a
+            // disconnected client cancels at token granularity instead of
+            // after the whole generation.
+            const auto result = instinct::frontend::generate_stream(
+                model, request,
+                [&](const StepResult&) { return !writer->peer_gone(); }, &error);
             if (!result) {
                 (void)writer->send(make_error(500, error, task.keep_alive));
+                return;
+            }
+            if (result->finish_reason == instinct::frontend::FinishReason::Cancelled) {
                 return;
             }
             (void)writer->send(make_response(
@@ -323,6 +338,7 @@ void run_generation(const ModelT& model, const GenerationTask& task,
         const auto result = instinct::frontend::generate_stream(
             model, request,
             [&](const StepResult& step) {
+                if (writer->peer_gone()) return false;
                 instinct::frontend::append_sse_token_event(event, step);
                 return writer->send(std::move(event));
             },
@@ -345,7 +361,7 @@ template <typename ModelT>
 void run_executor(const ModelT& model, GenerationQueue* queue, int prefill_chunk) {
     while (auto task = queue->pop()) {
         // A client that disconnected while queued would waste a full
-        // generation; POLLHUP/POLLERR means both directions are gone.
+        // generation; peer_gone also catches a normal FIN.
         if (task->writer->peer_gone()) {
             task->writer->finish();
             continue;
