@@ -561,8 +561,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
 - CUDA dp4a 的覆盖面：Q4_0 的 prefill 与 decode、Q5_K 的 prefill full tile 已走
   dp4a；Q5_K 的 tail/decode 与 Q4_1 仍是 f32。把 Q4_1 的 min 项
   （`d*q + m` 需要每 block 的 `Σa`）接进 dp4a、Q5_K tail/decode 的 int8 化，未定。
-  Q6_K/lm_head 的 int8 activation 已实测并否决（见
-  [13](13-lm-head-quantized.md)）；Q6_K 的 padded weight repack 是 13 的 OPEN。
+  Q6_K/lm_head 的 int8 activation 与 padded weight repack 都已实测并否决（见
+  [13](13-lm-head-quantized.md)）。
 - q8 workspace 的所有权/生命周期：目前是 kernel 模块内的 thread-local scratch
   （`q8_workspace.cuh`），rms_norm 的 fusion 与 per-call 路径共用；随 runtime allocator
   迁移（CUDA graph capture 需要固定地址）未定。
