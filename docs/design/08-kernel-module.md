@@ -203,7 +203,11 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   prefill tile 为 8 token：32-element lane path 在 `(256, 4)` launch bounds 下用满
   64 registers（T=8 全部 0 spill），weight traffic 比 T=4 减半；sub-tile（T=1/2/4
   的 tail）仍用 `(256, 5)`/48 regs。H800 128-token prefill 110.3 → 116.8 t/s，
-  T=16 在 `(256,2)` 下实测更慢。
+  T=16 在 `(256,2)` 下实测更慢。dp4a 阶段在 27B Q4_0 上复测了三个 T=16 变体
+  （128-token prompt、chunk 64）：T=16/Rows=4/2 blocks 0.418 s、T=16/Rows=2/
+  2 blocks 0.399 s、T=16/Rows=4/1 block 0.444 s，均慢于 T=8 的 0.362 s；
+  decode 不受影响（约 61.7 t/s）。寄存器与 occupancy 的反噬大于 weight traffic
+  减半的收益，保持 T=8。
   prefill tile 再叠 **4 output rows per warp**（`Rows=4`）：同一份 activation float4
   供 4 个 output row 复用，x 的 load:FMA 比从 1:8 降到 1:32；`(256, 2)` launch
   bounds、128 regs、0 spill。27B prefill 主导矩阵（Q4_0 17408x5120、Q4_1
