@@ -97,12 +97,16 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `data: {"error":"generation failed"}`。
 - `generate`/`generate_stream` 按 `GenerateRequest::prefill_chunk` 分块 prefill（server
   的 `--prefill-chunk`，默认 128）；每个连接一个 worker thread、每 request 一个 Session。
-  请求解析与 `/health` 不取锁；只有 generation（含 SSE 写）在 server 层用 mutex 串行
-  （CUDA 共享 legacy default stream；CPU 的策略也是一次只跑一个 generation）。最多 16
-  个 generation 排队，超出返回 503；`/health` 永远 200。默认只监听 localhost，无
-  auth/TLS、无 keep-alive。
-- 手工验证：两个并发 `/generate` 都 200；20 个并发 `/generate` 得到 16 个排队 + 4×503；
-  生成期间 `/health` 200。
+  请求解析与 `/health` 不经过 generation 队列；generation 进入容量 16 的 FIFO（执行中的
+  1 个不计），由单个 executor thread 按顺序执行（CUDA 共享 legacy default stream；CPU
+  的策略也是一次只跑一个 generation）。队列满或无法创建连接线程时返回 503（线程耗尽
+  是进程级故障）；正常负载下 `/health` 不经过队列。默认只监听 localhost，无 auth/TLS、
+  无 keep-alive。
+- generation 任务把连接 fd 的所有权转移给 executor，响应后由 executor `close`（响应头
+  固定 `Connection: close`）；keep-alive 需要把 fd 包成 Connection 对象（见 OPEN）。
+- 手工验证：两个并发 `/generate` 都 200；20 个并发 `/generate` 在 executor 已取走首个
+  任务时得到 17×200（1 执行 + 16 排队）+ 3×503，否则 16 排队 + 4×503；生成期间
+  `/health` 200。
 - penalties 的语义与默认值见 [12](12-sampler.md)；server 只做参数透传，`penalty_last_n=0`
   时整条路径 disabled。
 - `--backend cpu|cuda`（默认 cpu）显式选择 `qwen38::Model` 或
@@ -113,9 +117,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 ## Tradeoffs
 
 - 单 sequence、无 batching/scheduler；每个 HTTP request 持有一个 Session。
-- server 每个连接一个 worker thread，但 generation 串行；一个长 prompt、慢 SSE 客户端
-  或卡住不读的客户端（`SO_SNDTIMEO` 30 s）会占住 model，不能直接暴露到公网。连接建立
-  后不发请求不再占 model（`SO_RCVTIMEO` 10 s 回收）。
+- server 每个连接一个 worker thread，但 generation 由单个 executor 按 FIFO 串行；一个
+  长 prompt 或慢 SSE 客户端（`SO_SNDTIMEO` 30 s）会阻塞队列里后面的 request，不能直接
+  暴露到公网。连接建立后不发请求不占 generation（`SO_RCVTIMEO` 10 s 回收）。
 - query-only 的 token-ID 协议是内部 transport；OpenAI-compatible schema 需要 tokenizer
   与 JSON request body，后续替换。
 - Session 是 frontend 的 single-sequence facade；M4 scheduler 负责多 sequence 调度与
@@ -133,6 +137,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 | 只保留 one-shot `generate` | 无法 streaming、chunked prompt 或取消 |
 | 在 Session/streaming 之前先做 HTTP server | 没有可复用的 per-request 状态机与取消语义 |
 | Session 内加锁/线程安全 | state 属于一条 sequence；并发应由每请求一个 Session + scheduler 负责 |
+| server 层 mutex 串行 generation | 无法把 admission 与执行分离，慢客户端会在持锁期间写 SSE；改用 bounded FIFO + 单 executor |
 | callback 返回 void | 调用方无法主动停止，serving 无法取消 |
 
 ## OPEN
@@ -142,7 +147,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
 - server 的 keep-alive、per-request Session/DeviceModelState 生命周期与复用、CUDA
   显存 admission、真正的并发 model 执行（batching/scheduler）与 backpressure/取消延迟。
-  连接线程目前不设上限（受 accept backlog / socket timeout 约束），下一层应是 bounded
-  FIFO queue + 单个 executor；generation 已有 16 个排队上限。
+  generation 已是有界 FIFO（16）+ 单 executor；连接线程仍不设上限（受 accept backlog /
+  socket timeout 约束）。按代价排序的下一层：queued 断连取消 + shutdown/drain →
+  Connection 对象（fd + 输出队列 + writer，慢客户端不再阻塞队首）→ keep-alive →
+  batching（归 [11](11-prefill-forward.md)/M4）。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。

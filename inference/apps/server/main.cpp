@@ -13,13 +13,15 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,14 +34,10 @@
 #include <thread>
 
 namespace {
-// One model execution at a time (CUDA shares the legacy default stream; the
-// CPU policy is a single generation even though the pool tolerates concurrent
-// callers). At most this many generations may be queued; the next gets 503.
-struct ServerState {
-    std::mutex model_mutex;
-    std::atomic<int> generations{0};
-};
-
+// A single executor runs generations in FIFO order (CUDA shares the legacy
+// default stream; the CPU policy is one generation at a time even though the
+// pool tolerates concurrent callers). At most this many may be queued; the
+// next request gets 503.
 constexpr int kMaxQueuedGenerations = 16;
 constexpr int kListenBacklog = 16;
 
@@ -165,53 +163,74 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
     return true;
 }
 
+// One queued generation. The executor owns `fd` and closes it after sending.
+struct GenerationTask {
+    int fd = -1;
+    instinct::frontend::GenerateQuery query;
+};
+
+inline instinct::frontend::GenerateRequest make_request(
+    const instinct::frontend::GenerateQuery& query, int prefill_chunk) {
+    return {query.tokens.data(), static_cast<int>(query.tokens.size()),
+            query.max_new_tokens, query.eos_token, query.sampling, prefill_chunk};
+}
+
+// Bounded FIFO between connection threads and the single generation executor.
+class GenerationQueue {
+public:
+    explicit GenerationQueue(std::size_t capacity) : capacity_(capacity) {}
+
+    bool full() {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return tasks_.size() >= capacity_;
+    }
+
+    bool push(GenerationTask task) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            if (tasks_.size() >= capacity_) return false;
+            tasks_.push_back(std::move(task));
+        }
+        ready_.notify_one();
+        return true;
+    }
+
+    GenerationTask pop() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ready_.wait(lock, [this] { return !tasks_.empty(); });
+        GenerationTask task = std::move(tasks_.front());
+        tasks_.pop_front();
+        return task;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::deque<GenerationTask> tasks_;
+    std::size_t capacity_;
+};
+
 template <typename ModelT>
-void handle_generate(int fd, const ModelT& model, std::int32_t eos_token,
-                     int prefill_chunk, std::string_view query, ServerState* state) {
-    using instinct::frontend::FinishReason;
-    using instinct::frontend::GenerateRequest;
+void run_generation(const ModelT& model, const GenerationTask& task, int prefill_chunk) {
     using instinct::frontend::StepResult;
-
+    const instinct::frontend::GenerateRequest request =
+        make_request(task.query, prefill_chunk);
     std::string error;
-    const auto parsed = instinct::frontend::parse_generate_query(query, eos_token, &error);
-    if (!parsed) {
-        send_error(fd, 400, error);
-        return;
-    }
-    const GenerateRequest request{parsed->tokens.data(),
-                                  static_cast<int>(parsed->tokens.size()),
-                                  parsed->max_new_tokens, parsed->eos_token,
-                                  parsed->sampling, prefill_chunk};
-    if (!validate_request(request, model.config(), &error)) {
-        send_error(fd, 400, error);
-        return;
-    }
-    if (++state->generations > kMaxQueuedGenerations) {
-        --state->generations;
-        send_error(fd, 503, "server busy");
-        return;
-    }
-    struct GenerationSlot {
-        std::atomic<int>* count;
-        ~GenerationSlot() { --(*count); }
-    } slot{&state->generations};
-
-    const std::lock_guard<std::mutex> model_lock(state->model_mutex);
     bool stream_started = false;
     try {
-        if (!parsed->stream) {
+        if (!task.query.stream) {
             const auto result = instinct::frontend::generate(model, request, &error);
             if (!result) {
-                send_error(fd, 500, error);
+                send_error(task.fd, 500, error);
                 return;
             }
-            (void)send_response(fd, 200, "application/json",
+            (void)send_response(task.fd, 200, "application/json",
                                 instinct::frontend::json_generate_result(*result));
             return;
         }
 
-        if (!send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                          "Cache-Control: no-cache\r\nConnection: close\r\n\r\n")) {
+        if (!send_all(task.fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                               "Cache-Control: no-cache\r\nConnection: close\r\n\r\n")) {
             return;
         }
         stream_started = true;
@@ -221,27 +240,74 @@ void handle_generate(int fd, const ModelT& model, std::int32_t eos_token,
             model, request,
             [&](const StepResult& step) {
                 instinct::frontend::append_sse_token_event(event, step);
-                return send_all(fd, event);
+                return send_all(task.fd, event);
             },
             &error);
         if (!result) {
             std::fprintf(stderr, "stream failed: %s\n", error.c_str());
-            (void)send_all(fd, "data: {\"error\":\"generation failed\"}\n\n");
+            (void)send_all(task.fd, "data: {\"error\":\"generation failed\"}\n\n");
             return;
         }
-        (void)send_all(fd, instinct::frontend::sse_finish_event(result->finish_reason));
+        (void)send_all(task.fd, instinct::frontend::sse_finish_event(result->finish_reason));
     } catch (const std::exception& exception) {
         if (stream_started) {
-            (void)send_all(fd, "data: {\"error\":\"internal error\"}\n\n");
+            (void)send_all(task.fd, "data: {\"error\":\"internal error\"}\n\n");
         } else {
-            send_error(fd, 500, exception.what());
+            send_error(task.fd, 500, exception.what());
         }
     }
 }
 
 template <typename ModelT>
-void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
-                   int prefill_chunk, ServerState* state) {
+void run_executor(const ModelT& model, GenerationQueue* queue, int prefill_chunk) {
+    while (true) {
+        const GenerationTask task = queue->pop();
+        // A client that disconnected while queued would waste a full
+        // generation; POLLHUP/POLLERR means both directions are gone.
+        pollfd check{task.fd, 0, 0};
+        if (poll(&check, 1, 0) > 0 &&
+            (check.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            close(task.fd);
+            continue;
+        }
+        run_generation(model, task, prefill_chunk);
+        close(task.fd);
+    }
+}
+
+// Parses and validates a /generate request, then queues it. Returns true when
+// the executor owns `fd` (the caller must not close it).
+template <typename ModelT>
+bool submit_generate(int fd, const ModelT& model, std::int32_t eos_token,
+                     int prefill_chunk, std::string_view query, GenerationQueue* queue) {
+    if (queue->full()) {
+        send_error(fd, 503, "server busy");
+        return false;
+    }
+    std::string error;
+    auto parsed = instinct::frontend::parse_generate_query(query, eos_token, &error);
+    if (!parsed) {
+        send_error(fd, 400, error);
+        return false;
+    }
+    if (!validate_request(make_request(*parsed, prefill_chunk), model.config(),
+                          &error)) {
+        send_error(fd, 400, error);
+        return false;
+    }
+    GenerationTask task;
+    task.fd = fd;
+    task.query = std::move(*parsed);
+    if (!queue->push(std::move(task))) {
+        send_error(fd, 503, "server busy");
+        return false;
+    }
+    return true;
+}
+
+template <typename ModelT>
+bool handle_client(int fd, const ModelT& model, std::int32_t eos_token,
+                   int prefill_chunk, GenerationQueue* queue) {
     timeval timeout{};
     timeout.tv_sec = 10;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
@@ -254,7 +320,7 @@ void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
     const int read_status = read_request(fd, &request);
     if (read_status != 0) {
         send_error(fd, read_status, "invalid request");
-        return;
+        return false;
     }
 
     std::string_view method;
@@ -262,22 +328,22 @@ void handle_client(int fd, const ModelT& model, std::int32_t eos_token,
     std::string_view query;
     if (!parse_request_line(request, &method, &path, &query)) {
         send_error(fd, 400, "malformed request line");
-        return;
+        return false;
     }
     switch (instinct::frontend::route_request(path, method)) {
         case instinct::frontend::Route::Health:
             (void)send_response(fd, 200, "text/plain", "ok\n");
-            return;
+            return false;
         case instinct::frontend::Route::NotFound:
             send_error(fd, 404, "unknown path");
-            return;
+            return false;
         case instinct::frontend::Route::MethodNotAllowed:
             send_error(fd, 405, path == "/health" ? "use GET" : "use GET or POST");
-            return;
+            return false;
         case instinct::frontend::Route::Generate:
             break;
     }
-    handle_generate(fd, model, eos_token, prefill_chunk, query, state);
+    return submit_generate(fd, model, eos_token, prefill_chunk, query, queue);
 }
 
 template <typename ModelT>
@@ -311,9 +377,12 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
     }
     std::fprintf(stderr, "instinct-server listening on http://%s:%ld\n", host, port);
 
-    // One worker per connection so a slow SSE consumer cannot block accept().
-    // Only generation takes the model lock; parsing and /health do not.
-    auto state = std::make_shared<ServerState>();
+    // One connection thread parses the request; generation is queued to a
+    // single FIFO executor, so parsing and /health never wait on the model.
+    auto queue = std::make_shared<GenerationQueue>(kMaxQueuedGenerations);
+    std::thread([queue, &model, prefill_chunk] {
+        run_executor(model, queue.get(), prefill_chunk);
+    }).detach();
     while (true) {
         const int client = accept(listener, nullptr, nullptr);
         if (client < 0) {
@@ -322,15 +391,16 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
             break;
         }
         try {
-            std::thread([client, &model, eos_token, prefill_chunk, state] {
+            std::thread([client, &model, eos_token, prefill_chunk, queue] {
+                bool queued = false;
                 try {
-                    handle_client(client, model, eos_token, prefill_chunk,
-                                  state.get());
+                    queued = handle_client(client, model, eos_token, prefill_chunk,
+                                           queue.get());
                 } catch (const std::exception& exception) {
                     std::fprintf(stderr, "request failed: %s\n", exception.what());
                     send_error(client, 500, "internal error");
                 }
-                close(client);
+                if (!queued) close(client);
             }).detach();
         } catch (const std::exception& exception) {
             std::fprintf(stderr, "cannot spawn worker: %s\n", exception.what());
