@@ -30,9 +30,12 @@ struct FullAttentionState {
 // Full-attention block: pre-norm, joint Q|gate projection, per-head Q/K RMSNorm,
 // partial NeoX RoPE, causal GQA attention, sigmoid gate, output projection and
 // residual add. x/out are [seq, hidden] row-major. `past` is the number of
-// tokens already in `state`; RoPE position for token t is past + t. The K/V for
-// the current chunk are appended to `state`.
+// tokens already in `state`; RoPE position for token t is position + t, where
+// `position` is the absolute RoPE position of x[0] and a negative value means
+// `past`. MTP passes an explicit position because its KV cache holds only draft
+// tokens while RoPE still uses the main-sequence positions. The K/V for the
+// current chunk are appended to `state`.
 void full_attention_block(const Config& config, const FullAttentionWeights& weights,
                           const float* x, int seq, int past, FullAttentionState& state,
-                          float* out);
+                          float* out, int position = -1);
 }  // namespace instinct::models::qwen38

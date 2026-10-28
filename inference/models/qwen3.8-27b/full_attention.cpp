@@ -19,7 +19,7 @@ using instinct::kernel::sigmoid;
 
 void full_attention_block(const Config& config, const FullAttentionWeights& weights,
                           const float* x, int seq, int past, FullAttentionState& state,
-                          float* out) {
+                          float* out, int position) {
     const int hidden = static_cast<int>(config.embedding_length);
     const int n_heads = static_cast<int>(config.head_count);
     const int n_kv_heads = static_cast<int>(config.head_count_kv);
@@ -35,6 +35,7 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
     const int q_dim = n_heads * head_dim;
     const int kv_dim = n_kv_heads * head_dim;
     const int total = past + seq;
+    const int rope_base = position >= 0 ? position : past;
     const int half_rot = rot / 2;
 
     state.k.resize(static_cast<std::size_t>(total) * kv_dim);
@@ -69,7 +70,8 @@ void full_attention_block(const Config& config, const FullAttentionWeights& weig
         const std::size_t q_offset = static_cast<std::size_t>(t) * q_dim;
         const std::size_t kv_offset = static_cast<std::size_t>(past + t) * kv_dim;
 
-        rope_tables(inv_freq.data(), rot, past + t, cos_table.data(), sin_table.data());
+        rope_tables(inv_freq.data(), rot, rope_base + t, cos_table.data(),
+                    sin_table.data());
 
         // Each head stores [q(head_dim), gate(head_dim)] in the joint projection.
         for (int h = 0; h < n_heads; ++h) {

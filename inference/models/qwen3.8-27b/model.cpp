@@ -16,10 +16,11 @@ namespace instinct::models::qwen38 {
 using detail::fail;
 
 void run_layer(const Config& config, const BlockWeights& weights, const float* x, int seq,
-               int past, LayerState& state, float* scratch, float* out) {
+               int past, LayerState& state, float* scratch, float* out,
+               int position) {
     if (weights.full_attention) {
-        full_attention_block(config, weights.attention_view(), x, seq, past, state.attention,
-                             scratch);
+        full_attention_block(config, weights.attention_view(), x, seq, past,
+                             state.attention, scratch, position);
     } else {
         gdn_block(config, weights.gdn_view(), x, seq, past, state.gdn, scratch);
     }
@@ -68,6 +69,11 @@ std::optional<Model> Model::load(const loader::GgufModel& model,
     if (!output_norm) return std::nullopt;
 
     Model result;
+    if (config->nextn_predict_layers > 0) {
+        result.mtp_ = bind_mtp(model, file, *config, error);
+        if (!result.mtp_) return std::nullopt;
+    }
+
     result.model_ = &model;
     result.file_ = &file;
     result.config_ = std::move(*config);
@@ -145,13 +151,23 @@ bool Model::run(const std::int32_t* tokens, int seq, ModelState* state, bool ret
         }
     }
     state->length += seq;
-
     if (logits == nullptr) return true;
 
     const float* last = current.data() + static_cast<std::size_t>(seq - 1) * hidden;
-    std::vector<float> normed(static_cast<std::size_t>(hidden));
-    kernel::rms_norm(last, output_norm_.data(), hidden, config_.rms_epsilon, normed.data());
-    if (!kernel::linear(output_.data, output_.type, normed.data(), vocab, hidden, logits)) {
+    // The reference captures h_nextn after the output norm, so MTP applies its
+    // own hnorm on top of the normalized hidden state. Only logits-producing
+    // calls refresh it; the final prefill chunk always requests logits.
+    state->last_hidden.resize(static_cast<std::size_t>(hidden));
+    kernel::rms_norm(last, output_norm_.data(), hidden, config_.rms_epsilon,
+                     state->last_hidden.data());
+    state->last_hidden_position = state->length - 1;
+    return lm_head(state->last_hidden.data(), logits, error);
+}
+
+bool Model::lm_head(const float* normed, float* logits, std::string* error) const {
+    if (!kernel::linear(output_.data, output_.type, normed,
+                        static_cast<int>(config_.vocab_size),
+                        static_cast<int>(config_.embedding_length), logits)) {
         return fail(error, "lm_head linear failed");
     }
     return true;
@@ -160,5 +176,52 @@ bool Model::run(const std::int32_t* tokens, int seq, ModelState* state, bool ret
 bool Model::decode(std::int32_t token, ModelState* state, float* logits,
                    std::string* error) const {
     return forward(&token, 1, state, logits, error);
+}
+
+bool Model::mtp_decode(std::int32_t token, ModelState* state, float* logits,
+                       std::string* error) const {
+    if (!mtp_) return fail(error, "MTP weights are not loaded");
+    if (state == nullptr || logits == nullptr) {
+        return fail(error, "invalid state or logits");
+    }
+    const int hidden = static_cast<int>(config_.embedding_length);
+    const int vocab = static_cast<int>(config_.vocab_size);
+    const int context = static_cast<int>(config_.context_length);
+    if (token < 0 || token >= vocab) {
+        return fail(error, "token out of range: " + std::to_string(token));
+    }
+    if (state->last_hidden.size() != static_cast<std::size_t>(hidden) ||
+        state->last_hidden_position != state->length - 1) {
+        return fail(error, "MTP needs the hidden state of the last token");
+    }
+    if (state->length >= context) {
+        return fail(error, "sequence exceeds context_length");
+    }
+    if (state->mtp_length >= context) return fail(error, "MTP cache is full");
+
+    std::vector<float> embedding(static_cast<std::size_t>(hidden));
+    std::vector<float> concat(static_cast<std::size_t>(2) * hidden);
+    std::vector<float> cur(static_cast<std::size_t>(hidden));
+    std::vector<float> scratch(static_cast<std::size_t>(hidden));
+    if (!kernel::embedding_lookup(embedding_.data, embedding_.type, token, hidden,
+                                  embedding.data())) {
+        return fail(error, "MTP embedding lookup failed");
+    }
+    // embedding-first concat, each half normalized by its own nextn norm.
+    kernel::rms_norm(embedding.data(), mtp_->enorm.data(), hidden, config_.rms_epsilon,
+                     concat.data());
+    kernel::rms_norm(state->last_hidden.data(), mtp_->hnorm.data(), hidden,
+                     config_.rms_epsilon, concat.data() + hidden);
+    if (!kernel::linear(mtp_->eh_proj.data, mtp_->eh_proj.type, concat.data(), hidden,
+                        2 * hidden, cur.data())) {
+        return fail(error, "MTP eh_proj linear failed");
+    }
+    run_layer(config_, mtp_->block, cur.data(), 1, state->mtp_length, state->mtp,
+              scratch.data(), cur.data(), state->length);
+    kernel::rms_norm(cur.data(), mtp_->shared_head_norm.data(), hidden,
+                     config_.rms_epsilon, embedding.data());
+    if (!lm_head(embedding.data(), logits, error)) return false;
+    ++state->mtp_length;
+    return true;
 }
 }  // namespace instinct::models::qwen38

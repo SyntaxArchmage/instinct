@@ -4,9 +4,11 @@
 #include "qwen38_fixture.h"
 
 #include "kernel/dequant.h"
+#include "kernel/ops.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -20,7 +22,10 @@
 using instinct::loader::GgufError;
 using instinct::loader::MappedFile;
 using instinct::models::qwen38::Config;
+using instinct::models::qwen38::FullAttentionState;
 using instinct::models::qwen38::Model;
+using instinct::models::qwen38::MtpWeights;
+using instinct::models::qwen38::bind_mtp;
 using instinct::test::TempFile;
 using instinct::test::TensorSpec;
 using instinct::test::add;
@@ -34,6 +39,7 @@ using instinct::test::tiny_model_specs;
 
 namespace {
 #define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (0)
+using instinct::test::argmax;
 
 std::vector<TensorSpec> make_specs(const Config& config) {
     return tiny_model_specs(config);
@@ -122,6 +128,135 @@ void expect_load_error(const std::vector<TensorSpec>& specs, const Config& confi
     CHECK(error.find(needle) != std::string::npos);
 }
 
+// Mirrors the MTP glue through the constituent kernels: embed(token) and h get
+// their own RMSNorm, concatenate embedding-first, project, run one full-attention
+// block, then the shared head. This pins the wiring and weight pairing, not the
+// numerics; the real-model draft match covers the h_nextn capture point.
+std::vector<float> mtp_reference(const Config& config, const MtpWeights& mtp,
+                                 const void* embedding, std::int32_t embedding_type,
+                                 const void* head, std::int32_t head_type,
+                                 const std::vector<float>& hidden, std::int32_t token,
+                                 int position, FullAttentionState& attention_state,
+                                 int past) {
+    const int width = static_cast<int>(config.embedding_length);
+    const int vocab = static_cast<int>(config.vocab_size);
+    std::vector<float> e(width);
+    std::vector<float> e_norm(width);
+    std::vector<float> h_norm(width);
+    std::vector<float> concat(2 * width);
+    std::vector<float> cur(width);
+    std::vector<float> scratch(width);
+    std::vector<float> normed(width);
+    CHECK(instinct::kernel::embedding_lookup(embedding, embedding_type, token, width,
+                                             e.data()));
+    instinct::kernel::rms_norm(e.data(), mtp.enorm.data(), width, config.rms_epsilon,
+                               e_norm.data());
+    instinct::kernel::rms_norm(hidden.data(), mtp.hnorm.data(), width,
+                               config.rms_epsilon, h_norm.data());
+    std::copy(e_norm.begin(), e_norm.end(), concat.begin());
+    std::copy(h_norm.begin(), h_norm.end(), concat.begin() + width);
+    CHECK(instinct::kernel::linear(mtp.eh_proj.data, mtp.eh_proj.type, concat.data(),
+                                   width, 2 * width, cur.data()));
+    instinct::models::qwen38::full_attention_block(config, mtp.block.attention_view(),
+                                                   cur.data(), 1, past, attention_state,
+                                                   scratch.data(), position);
+    instinct::models::qwen38::swiglu_mlp_block(config, mtp.block.mlp_view(),
+                                               scratch.data(), 1, cur.data());
+    instinct::kernel::rms_norm(cur.data(), mtp.shared_head_norm.data(), width,
+                               config.rms_epsilon, normed.data());
+    std::vector<float> logits(static_cast<std::size_t>(vocab));
+    CHECK(instinct::kernel::linear(head, head_type, normed.data(), vocab, width,
+                                   logits.data()));
+    return logits;
+}
+
+// Test-side replay of the main graph over the prompt to get h_nextn without
+// going through Model::run, so the capture point (after output_norm) is checked.
+std::vector<float> reference_h_nextn(const Config& config,
+                                     const instinct::loader::GgufModel& gguf,
+                                     const MappedFile& file,
+                                     const std::vector<std::int32_t>& tokens) {
+    const int hidden = static_cast<int>(config.embedding_length);
+    const std::size_t count = tokens.size();
+    const auto* embedding_tensor = gguf.find_tensor("token_embd.weight");
+    CHECK(embedding_tensor != nullptr);
+    const auto embedding = instinct::loader::tensor_data(gguf, *embedding_tensor, file);
+    CHECK(embedding.has_value());
+    std::vector<float> current(count * static_cast<std::size_t>(hidden));
+    std::vector<float> scratch(current.size());
+    for (std::size_t t = 0; t < count; ++t) {
+        CHECK(instinct::kernel::embedding_lookup(
+            embedding->data, embedding_tensor->type, tokens[t], hidden,
+            current.data() + t * static_cast<std::size_t>(hidden)));
+    }
+    const std::uint32_t layers = instinct::models::qwen38::main_layer_count(config);
+    std::vector<instinct::models::qwen38::LayerState> states(layers);
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        std::string error;
+        const auto weights =
+            instinct::models::qwen38::bind_block(gguf, file, config, layer, &error);
+        CHECK(weights.has_value());
+        instinct::models::qwen38::run_layer(config, *weights, current.data(),
+                                           static_cast<int>(count), 0, states[layer],
+                                           scratch.data(), current.data());
+    }
+    const auto* norm_tensor = gguf.find_tensor("output_norm.weight");
+    CHECK(norm_tensor != nullptr);
+    const auto norm_data = instinct::loader::tensor_data(gguf, *norm_tensor, file);
+    CHECK(norm_data.has_value());
+    std::vector<float> norm(static_cast<std::size_t>(hidden));
+    CHECK(instinct::kernel::dequantize(norm_tensor->type, norm_data->data, norm.size(),
+                                       norm.data()));
+    std::vector<float> result(static_cast<std::size_t>(hidden));
+    instinct::kernel::rms_norm(
+        current.data() + (count - 1) * static_cast<std::size_t>(hidden), norm.data(),
+        hidden, config.rms_epsilon, result.data());
+    return result;
+}
+
+void check_mtp_forward(const Model& model, const Config& config,
+                       const instinct::loader::GgufModel& gguf,
+                       const MappedFile& file) {
+    std::string error;
+    const auto mtp = bind_mtp(gguf, file, config, &error);
+    CHECK(mtp.has_value());
+    const auto* embedding_tensor = gguf.find_tensor("token_embd.weight");
+    const auto* head_tensor = gguf.find_tensor("output.weight");
+    CHECK(embedding_tensor != nullptr && head_tensor != nullptr);
+    const auto embedding = instinct::loader::tensor_data(gguf, *embedding_tensor, file);
+    const auto head = instinct::loader::tensor_data(gguf, *head_tensor, file);
+    CHECK(embedding.has_value() && head.has_value());
+
+    const std::int32_t prompt[3] = {1, 2, 3};
+    std::vector<float> logits(config.vocab_size);
+    auto state = model.new_state();
+    CHECK(model.forward(prompt, 3, &state, logits.data(), &error));
+    CHECK(state.last_hidden == reference_h_nextn(config, gguf, file, {1, 2, 3}));
+    CHECK(state.last_hidden_position == state.length - 1);
+
+    FullAttentionState reference_state;
+    std::vector<float> actual(config.vocab_size);
+    const std::int32_t first = argmax(logits);
+    CHECK(model.mtp_decode(first, &state, actual.data(), &error));
+    CHECK(state.mtp_length == 1);
+    CHECK(state.length == 3);  // drafting leaves the main sequence alone
+    std::vector<float> expected =
+        mtp_reference(config, *mtp, embedding->data, embedding_tensor->type, head->data,
+                      head_tensor->type, state.last_hidden, first, state.length,
+                      reference_state, 0);
+    CHECK(actual == expected);
+
+    std::vector<float> next_logits(config.vocab_size);
+    CHECK(model.decode(first, &state, next_logits.data(), &error));
+    const std::int32_t second = argmax(next_logits);
+    CHECK(model.mtp_decode(second, &state, actual.data(), &error));
+    CHECK(state.mtp_length == 2);
+    expected = mtp_reference(config, *mtp, embedding->data, embedding_tensor->type,
+                             head->data, head_tensor->type, state.last_hidden, second,
+                             state.length, reference_state, 1);
+    CHECK(actual == expected);
+}
+
 void check_load_errors(const Config& config) {
     const std::uint64_t hidden = config.embedding_length;
     const std::uint64_t vocab = config.vocab_size;
@@ -205,6 +340,25 @@ void check_real_model() {
         any_nonzero = any_nonzero || value != 0.0f;
     }
     CHECK(any_nonzero);
+
+    // MTP draft sanity: draft one token, then let the main model produce the
+    // actual next token and count matches. The rate depends on the prompt; a
+    // zero count means the draft head is wired wrong.
+    if (model->config().nextn_predict_layers == 1) {
+        std::vector<float> draft(model->config().vocab_size);
+        std::vector<float> verify(model->config().vocab_size);
+        int matched = 0;
+        for (int step = 0; step < 8; ++step) {
+            const std::int32_t next_token = argmax(logits);
+            CHECK(model->mtp_decode(next_token, &state, draft.data(), &error));
+            const std::int32_t draft_token = argmax(draft);
+            CHECK(model->decode(next_token, &state, verify.data(), &error));
+            matched += draft_token == argmax(verify);
+            logits = verify;
+        }
+        std::cout << "real MTP draft matched " << matched << "/8 greedy tokens\n";
+        CHECK(matched > 0);
+    }
     std::cout << "real model forward passed (" << logits.size() << " logits)\n";
 }
 }  // namespace
@@ -224,6 +378,7 @@ int main() {
         CHECK(model->config().vocab_size == config.vocab_size);
         check_forward(*model, config);
         check_decode(*model, config);
+        check_mtp_forward(*model, config, *gguf, file);
         check_load_errors(config);
         check_f32_weights(*model, config);
         check_real_model();

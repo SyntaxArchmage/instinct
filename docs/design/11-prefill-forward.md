@@ -24,11 +24,21 @@ struct LayerState {
 struct ModelState {
     std::vector<LayerState> layers;
     int length = 0;                // tokens already processed
+
+    // MTP draft head：自己的 KV cache 只装 draft token，所以 mtp_length 可以与
+    // length 不同；last_hidden 是最后一个 token 的 h_nextn（output norm 之后），
+    // 只由产出 logits 的 forward/decode 刷新。
+    LayerState mtp;
+    int mtp_length = 0;
+    std::vector<float> last_hidden;
+    int last_hidden_position = -1;
 };
 
-// 一个完整 block：attention 或 GDN，然后 SwiGLU MLP。
+// 一个完整 block：attention 或 GDN，然后 SwiGLU MLP。position 是 x[0] 的绝对
+// RoPE position（负数表示用 past）；MTP 用它把 RoPE position 与 KV slot 分开。
 void run_layer(const Config& config, const BlockWeights& weights, const float* x, int seq,
-               int past, LayerState& state, float* scratch, float* out);
+               int past, LayerState& state, float* scratch, float* out,
+               int position = -1);
 
 class Model {
 public:
@@ -47,6 +57,10 @@ public:
                  std::string* error = nullptr) const;
     bool decode(std::int32_t token, ModelState* state, float* logits,
                 std::string* error = nullptr) const;
+    // 一步 MTP draft：用最后一个 token 的 h_nextn 与下一个 token 产出再下一个
+    // token 的分布；draft 不改变主 state。
+    bool mtp_decode(std::int32_t token, ModelState* state, float* logits,
+                    std::string* error = nullptr) const;
     const Config& config() const;
 };
 ```
@@ -78,6 +92,8 @@ load 还会：
   所有 tensor 的 name/shape/type 在 load 期校验完，embedding 与 lm_head 的 mmap bounds
   也在 load 期校验，block payload（含所有 matrix view）的 bounds 在逐层 bind 时校验。
 - 缓存 embedding 与 lm_head 的 mmap `MatrixView`，forward 只按 row/block 读取。
+- `nextn_predict_layers > 0` 时用 `bind_mtp` 绑定 MTP 层（见 [10](10-weight-binding.md)
+  §3）；MTP 权重只物化三个 `[hidden]` norm，其余保持 view。
 
 ### 3. forward：流式组装
 
@@ -93,8 +109,10 @@ load 还会：
    `vocab_size` 个 logits。
 
 `current` / `scratch` 两个 `[seq, hidden]` buffer 交替使用；MLP 读 `scratch` 写
-`current`。位置唯一来源是 `state->length`：token t 的 RoPE position = `past + t`，
-block 不再接受单独的 positions 数组。stateless `forward` 也走 stateful 路径，但在每层
+`current`。主层的位置唯一来源是 `state->length`：token t 的 RoPE position =
+`past + t`，block 不维护独立的 positions 数组。MTP draft 是唯一例外：KV slot 用
+`state->mtp_length`，RoPE 用 `state->length`，两者通过 `run_layer` 的 `position`
+参数分开。stateless `forward` 也走 stateful 路径，但在每层
 返回后立即 swap 掉该层的 KV/GDN state，因此一次 prefill 只保留当前层的 cache；只有
 stateful 调用跨 token 保留全部 cache。
 
@@ -131,6 +149,24 @@ state `[n_v_heads, key_dim, value_dim]`。`gdn_block` 接收 `past`，环下标�
 - `ModelState` 只应由 `Model::new_state()` 创建；字段是 public 以便测试与未来 runtime，
   调用方不应手工修改 `length` 或 layer 数。
 - forward 失败后 state 内容不保证可继续使用；调用方应丢弃。
+
+**MTP draft head（layer 64）**：
+
+`Model::mtp_decode(token, state, logits)` 走一步 draft：输入是主模型最后一个 token 的
+`h_nextn`（**output norm 之后**的 hidden，与 reference 的 `t_h_nextn` 对齐）和
+`token`（尚未喂给主模型的下一个 token），输出再下一个 token 的分布：
+
+```text
+concat(rms_norm(embed(token), enorm), rms_norm(h_nextn, hnorm)) -> eh_proj
+  -> full-attention block（MTP 自己的 KV cache） -> SwiGLU
+  -> shared_head_norm -> 主模型 lm_head
+```
+
+RoPE 位置用 `state->length`（token 将要占据的主序列位置），KV slot 用
+`state->mtp_length`（draft-only cache）；两者通过 `run_layer` /
+`full_attention_block` 的 `position` 参数分开。draft 不改变主 state；accept/rollback
+由调用方负责。真实 27B 上单步 draft 的 8 步 greedy 命中为 5/8（prompt `0,1`，只作
+smoke 检查）。MTP cache 目前不回滚，见 OPEN。
 
 ### 5. 实测
 
@@ -201,6 +237,8 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
 
 ## OPEN
 
+- MTP speculative decode：draft/verify 循环、MTP KV 的 rollback 与 accepted tokens
+  对齐、每步 draft 数（当前只有单步 `mtp_decode`）。
 - paged KV / block manager、prefix cache、eviction。
 - batched decode 与 continuous batching。
 - binding/residency 策略是否从 `Model::forward` 上移到 runtime driver；CUDA device

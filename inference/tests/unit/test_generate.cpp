@@ -35,11 +35,7 @@ using instinct::test::tiny_model_specs;
 
 namespace {
 #define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (0)
-
-int argmax(const std::vector<float>& logits) {
-    const auto best = std::max_element(logits.begin(), logits.end());
-    return static_cast<int>(best - logits.begin());
-}
+using instinct::test::argmax;
 
 void check_greedy_decode_oracle(const Model& model, const Config& config) {
     const std::int32_t prompt[2] = {1, 2};

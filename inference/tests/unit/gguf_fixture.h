@@ -189,6 +189,12 @@ inline void add(std::vector<TensorSpec>& specs, std::string name,
     specs.push_back({std::move(name), std::vector<std::uint64_t>(dims), type, std::move(data)});
 }
 
+// Index of the largest element; the first one wins on ties.
+inline std::int32_t argmax(const std::vector<float>& values) {
+    return static_cast<std::int32_t>(
+        std::max_element(values.begin(), values.end()) - values.begin());
+}
+
 inline void add_q4_0(std::vector<TensorSpec>& specs, std::string name,
                      std::initializer_list<std::uint64_t> dims, int seed = 0) {
     add(specs, std::move(name), dims, kQ4_0,

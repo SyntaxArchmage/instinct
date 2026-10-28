@@ -24,14 +24,25 @@ struct LayerState {
 struct ModelState {
     std::vector<LayerState> layers;
     int length = 0;  // tokens already processed
+
+    // MTP draft head. Its KV cache holds only tokens processed by the draft
+    // head, so mtp_length can differ from length; last_hidden is the last
+    // processed token's hidden state after the output norm (h_nextn). It is
+    // refreshed only by forward/decode calls that produce logits.
+    LayerState mtp;
+    int mtp_length = 0;
+    std::vector<float> last_hidden;
+    int last_hidden_position = -1;  // position of last_hidden, -1 before any
 };
 
 // One full block: attention or GDN, then the SwiGLU MLP. `past` is the number of
-// tokens already in `state`; RoPE position for token t is past + t. `scratch` is
-// [seq, hidden]; out is [seq, hidden] and may alias x, because the
+// tokens already in `state`; RoPE position for token t is position + t, where
+// `position` defaults to past (MTP drafts keep main-sequence positions).
+// `scratch` is [seq, hidden]; out is [seq, hidden] and may alias x, because the
 // attention/GDN stage finishes before the MLP writes out.
 void run_layer(const Config& config, const BlockWeights& weights, const float* x, int seq,
-               int past, LayerState& state, float* scratch, float* out);
+               int past, LayerState& state, float* scratch, float* out,
+               int position = -1);
 
 // Prefill/decode model assembly: token embedding -> main blocks -> final RMSNorm
 // -> lm_head for the last token.
@@ -62,6 +73,15 @@ public:
     bool decode(std::int32_t token, ModelState* state, float* logits,
                 std::string* error = nullptr) const;
 
+    // One MTP draft step: given the main model's h_nextn at the last processed
+    // token and `token` (the next token, not yet fed to the main model), write
+    // the draft distribution for the token after it. Requires last_hidden from
+    // the immediately preceding forward/decode. The draft head keeps its own KV
+    // cache and uses position state->length for RoPE. Draft tokens are not added
+    // to the main state; speculative accept/rollback is the caller's job.
+    bool mtp_decode(std::int32_t token, ModelState* state, float* logits,
+                    std::string* error = nullptr) const;
+
     const Config& config() const { return config_; }
 
     Model(Model&&) noexcept = default;
@@ -77,10 +97,13 @@ private:
 
     const loader::GgufModel* model_ = nullptr;
     const loader::MappedFile* file_ = nullptr;
+    bool lm_head(const float* normed, float* logits, std::string* error) const;
+
     Config config_;
     MatrixView embedding_;
     MatrixView output_;
     std::vector<BlockTensors> blocks_;
     std::vector<float> output_norm_;
+    std::optional<MtpWeights> mtp_;
 };
 }  // namespace instinct::models::qwen38

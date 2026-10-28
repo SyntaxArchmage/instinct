@@ -128,6 +128,7 @@ inline std::vector<TensorSpec> tiny_model_specs(
     for (std::uint32_t layer = 0; layer < main_layers; ++layer) {
         add_layer(specs, config, layer, static_cast<int>(layer) * 13);
     }
+    if (config.nextn_predict_layers > 0) add_mtp_layer(specs, config, 100);
     return specs;
 }
 
