@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -47,6 +48,9 @@ struct ScoreRequest {
     const std::int32_t* continuation = nullptr;
     int continuation_len = 0;
     int prefill_chunk = kDefaultPrefillChunk;
+    // Checked before prefill chunks and between scoring chunks. True stops
+    // scoring and returns a partial ScoreResult with cancelled=true.
+    std::function<bool()> cancel{};
 };
 
 // Chunk size for per-position scoring; 16 rows of 248k logits is ~16 MB.
@@ -66,6 +70,7 @@ struct ScoreBatchRequest {
     const ScoreContinuation* continuations = nullptr;
     int continuation_count = 0;
     int prefill_chunk = kDefaultPrefillChunk;
+    std::function<bool()> cancel{};
 };
 
 // Shared request validation for the frontend scorer and the HTTP adapter.
@@ -128,13 +133,14 @@ std::optional<ScoreResult> score_with_state(
     const ModelT& model, StateT* state, const float* prompt_logits,
     const detail::LogSoftmax& prompt_norm, const std::int32_t* continuation,
     int continuation_len, std::vector<float>* rows,
-    std::string* error = nullptr) {
+    const std::function<bool()>& cancel, std::string* error = nullptr) {
     const auto fail = [error](const char* message) {
         if (error != nullptr) *error = message;
         return std::nullopt;
     };
     const int vocab = static_cast<int>(model.config().vocab_size);
     ScoreResult result;
+    if (cancel && cancel()) return cancelled_score_result();
     result.logprobs.reserve(static_cast<std::size_t>(continuation_len));
     result.logprobs.push_back(detail::log_softmax_token(
         prompt_logits, vocab, continuation[0], prompt_norm));
@@ -142,6 +148,10 @@ std::optional<ScoreResult> score_with_state(
 
     // Feed continuation[0 .. len-2]; each row scores the token after it.
     for (int start = 0; start < continuation_len - 1; start += kScoreChunk) {
+        if (cancel && cancel()) {
+            result.cancelled = true;
+            return result;
+        }
         const int count = std::min(kScoreChunk, continuation_len - 1 - start);
         rows->resize(static_cast<std::size_t>(count) * vocab);
         if (!model.forward_all_logits(continuation + start, count, state,
@@ -179,15 +189,16 @@ std::optional<ScoreResult> score_continuation(const ModelT& model,
     const int vocab = static_cast<int>(config.vocab_size);
     auto state = model.new_state();
     std::vector<float> logits(static_cast<std::size_t>(vocab));
-    if (!prefill_forward(model, &state, request.prompt, request.prompt_len,
-                         request.prefill_chunk, logits.data(), error)) {
-        return std::nullopt;
-    }
+    const auto prefill = prefill_forward_cancellable(
+        model, &state, request.prompt, request.prompt_len, request.prefill_chunk,
+        logits.data(), request.cancel, error);
+    if (prefill == PrefillOutcome::Failed) return std::nullopt;
+    if (prefill == PrefillOutcome::Cancelled) return cancelled_score_result();
     const auto prompt_norm = detail::log_softmax_stats(logits.data(), vocab);
     std::vector<float> rows;
     return score_with_state(model, &state, logits.data(), prompt_norm,
                             request.continuation, request.continuation_len, &rows,
-                            error);
+                            request.cancel, error);
 }
 
 // Batch scoring: one prompt prefill, then save_state once and restore_state
@@ -212,7 +223,7 @@ std::optional<std::vector<ScoreResult>> score_continuations(
         const ScoreRequest single{request.prompt, request.prompt_len,
                                   request.continuations[0].tokens,
                                   request.continuations[0].length,
-                                  request.prefill_chunk};
+                                  request.prefill_chunk, request.cancel};
         auto result = score_continuation(model, single, error);
         if (!result) return std::nullopt;
         return std::vector<ScoreResult>{std::move(*result)};
@@ -221,9 +232,15 @@ std::optional<std::vector<ScoreResult>> score_continuations(
     const int vocab = static_cast<int>(config.vocab_size);
     auto state = model.new_state();
     std::vector<float> logits(static_cast<std::size_t>(vocab));
-    if (!prefill_forward(model, &state, request.prompt, request.prompt_len,
-                         request.prefill_chunk, logits.data(), error)) {
-        return std::nullopt;
+    const auto prefill = prefill_forward_cancellable(
+        model, &state, request.prompt, request.prompt_len, request.prefill_chunk,
+        logits.data(), request.cancel, error);
+    if (prefill == PrefillOutcome::Failed) return std::nullopt;
+    if (prefill == PrefillOutcome::Cancelled) {
+        std::vector<ScoreResult> cancelled(
+            static_cast<std::size_t>(request.continuation_count),
+            cancelled_score_result());
+        return cancelled;
     }
     const auto prompt_norm = detail::log_softmax_stats(logits.data(), vocab);
     typename ModelT::Snapshot snapshot;
@@ -233,15 +250,30 @@ std::optional<std::vector<ScoreResult>> score_continuations(
     results.reserve(static_cast<std::size_t>(request.continuation_count));
     std::vector<float> rows;
     for (int i = 0; i < request.continuation_count; ++i) {
-        if (i > 0 && !model.restore_state(&state, snapshot)) {
-            return fail("restore_state failed");
+        if (i > 0) {
+            if (request.cancel && request.cancel()) {
+                for (int j = i; j < request.continuation_count; ++j) {
+                    results.push_back(cancelled_score_result());
+                }
+                return results;
+            }
+            if (!model.restore_state(&state, snapshot)) {
+                return fail("restore_state failed");
+            }
         }
         auto result = score_with_state(
             model, &state, logits.data(), prompt_norm,
             request.continuations[i].tokens, request.continuations[i].length,
-            &rows, error);
+            &rows, request.cancel, error);
         if (!result) return std::nullopt;
+        const bool cancelled = result->cancelled;
         results.push_back(std::move(*result));
+        if (cancelled) {
+            for (int j = i + 1; j < request.continuation_count; ++j) {
+                results.push_back(cancelled_score_result());
+            }
+            return results;
+        }
     }
     return results;
 }

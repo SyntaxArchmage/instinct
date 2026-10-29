@@ -161,6 +161,83 @@ void check_batch(const Model& model, const Config& config) {
     CHECK(error.find("too many continuations") != std::string::npos);
 }
 
+void check_cancel(const Model& model, const Config& config) {
+    const std::int32_t prompt[] = {1, 2};
+    std::vector<std::int32_t> long_continuation(40);
+    for (std::size_t i = 0; i < long_continuation.size(); ++i) {
+        long_continuation[i] = static_cast<std::int32_t>(i % config.vocab_size);
+    }
+    std::string error;
+
+    // Cancellation before the first prefill chunk yields an empty result.
+    const auto immediate = score_continuation(
+        model, instinct::frontend::ScoreRequest{
+                   prompt, 2, long_continuation.data(),
+                   static_cast<int>(long_continuation.size()),
+                   instinct::frontend::kDefaultPrefillChunk, [] { return true; }},
+        &error);
+    CHECK(immediate.has_value());
+    CHECK(immediate->cancelled);
+    CHECK(immediate->logprobs.empty());
+
+    // Cancellation between scoring chunks returns the partial prefix.
+    int calls = 0;
+    const auto partial = score_continuation(
+        model, instinct::frontend::ScoreRequest{
+                   prompt, 2, long_continuation.data(),
+                   static_cast<int>(long_continuation.size()),
+                   instinct::frontend::kDefaultPrefillChunk,
+                   [&calls] { return ++calls >= 4; }},
+        &error);
+    CHECK(partial.has_value());
+    CHECK(partial->cancelled);
+    CHECK(!partial->logprobs.empty());
+    CHECK(partial->logprobs.size() < long_continuation.size());
+
+    // A batch stops at the cancelled candidate and returns partial results.
+    int batch_calls = 0;
+    const std::int32_t first[] = {3, 4, 5};
+    const instinct::frontend::ScoreContinuation candidates[] = {{first, 3},
+                                                                {first, 3}};
+    const auto batch = instinct::frontend::score_continuations(
+        model, instinct::frontend::ScoreBatchRequest{
+                   prompt, 2, candidates, 2,
+                   instinct::frontend::kDefaultPrefillChunk,
+                   [&batch_calls] { return ++batch_calls >= 5; }},
+        &error);
+    CHECK(batch.has_value());
+    CHECK(batch->size() == 2);  // one result per candidate even when cancelled
+    CHECK(batch->front().cancelled == false);
+    CHECK(batch->front().logprobs.size() == 3);
+    CHECK(batch->back().cancelled);
+    CHECK(batch->back().logprobs.empty());
+
+    // Cancellation before any candidate yields one cancelled entry per input.
+    const auto cancelled_batch = instinct::frontend::score_continuations(
+        model, instinct::frontend::ScoreBatchRequest{
+                   prompt, 2, candidates, 2,
+                   instinct::frontend::kDefaultPrefillChunk,
+                   [] { return true; }},
+        &error);
+    CHECK(cancelled_batch.has_value());
+    CHECK(cancelled_batch->size() == 2);
+    for (const auto& result : *cancelled_batch) {
+        CHECK(result.cancelled);
+        CHECK(result.logprobs.empty());
+    }
+
+    // The single-candidate batch shortcut must forward the cancel predicate.
+    const instinct::frontend::ScoreContinuation one[] = {{first, 3}};
+    const auto single_batch = instinct::frontend::score_continuations(
+        model, instinct::frontend::ScoreBatchRequest{
+                   prompt, 2, one, 1, instinct::frontend::kDefaultPrefillChunk,
+                   [] { return true; }},
+        &error);
+    CHECK(single_batch.has_value());
+    CHECK(single_batch->size() == 1);
+    CHECK(single_batch->front().cancelled);
+}
+
 void check_errors(const Model& model, const Config& config) {
     const std::int32_t prompt[] = {1, 2};
     const std::int32_t continuation[] = {3};
@@ -209,6 +286,7 @@ int main() {
         CHECK(model.has_value());
         check_scoring(*model, config);
         check_batch(*model, config);
+        check_cancel(*model, config);
         check_errors(*model, config);
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

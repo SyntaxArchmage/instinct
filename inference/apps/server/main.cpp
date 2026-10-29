@@ -153,6 +153,7 @@ struct ServerStats {
     std::atomic<std::uint64_t> failed{0};
     std::atomic<std::uint64_t> score_completed{0};
     std::atomic<std::uint64_t> score_failed{0};
+    std::atomic<std::uint64_t> score_cancelled{0};
     std::atomic<std::uint64_t> prompt_tokens{0};
     std::atomic<std::uint64_t> generated_tokens{0};
     std::atomic<std::uint64_t> scored_tokens{0};
@@ -174,6 +175,7 @@ instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
     snapshot.failed = stats.failed.load();
     snapshot.score_completed = stats.score_completed.load();
     snapshot.score_failed = stats.score_failed.load();
+    snapshot.score_cancelled = stats.score_cancelled.load();
     snapshot.prompt_tokens = stats.prompt_tokens.load();
     snapshot.generated_tokens = stats.generated_tokens.load();
     snapshot.scored_tokens = stats.scored_tokens.load();
@@ -447,7 +449,8 @@ private:
     Outcome outcome_ = Outcome::Failed;
 };
 
-// Score tasks have no streaming/cancel path: they either complete or fail.
+// Score tasks can be cancelled between chunks/candidates; outcomes are
+// three-state like GenerationStats.
 class ScoringStats : private TaskTimer {
 public:
     ScoringStats(ServerStats* stats, std::size_t prompt_tokens)
@@ -458,45 +461,66 @@ public:
 
     ~ScoringStats() {
         stats_->scored_tokens.fetch_add(scored_, std::memory_order_relaxed);
-        if (completed_) {
-            stats_->score_completed.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            stats_->score_failed.fetch_add(1, std::memory_order_relaxed);
+        switch (outcome_) {
+            case Outcome::Completed:
+                stats_->score_completed.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case Outcome::Cancelled:
+                stats_->score_cancelled.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case Outcome::Failed:
+                stats_->score_failed.fetch_add(1, std::memory_order_relaxed);
+                break;
         }
     }
 
-    void complete(std::size_t scored) {
-        scored_ = scored;
-        completed_ = true;
-    }
-
-    void finish_samples(
+    bool finish_samples(
         const std::vector<instinct::frontend::ScoreResult>& results) {
         std::size_t scored = 0;
-        for (const auto& result : results) scored += result.logprobs.size();
-        complete(scored);
+        bool cancelled = false;
+        for (const auto& result : results) {
+            scored += result.logprobs.size();
+            cancelled = cancelled || result.cancelled;
+        }
+        scored_ = scored;
+        outcome_ = cancelled ? Outcome::Cancelled : Outcome::Completed;
+        return cancelled;
     }
 
 private:
+    enum class Outcome { Completed, Cancelled, Failed };
+
     ServerStats* stats_;
     std::size_t scored_ = 0;
-    bool completed_ = false;
+    Outcome outcome_ = Outcome::Failed;
 };
+
+// Shutdown's local SHUT_RD also looks like a peer FIN; while stopping, let the
+// drain finish instead of cancelling every in-flight task.
+bool peer_abandoned(const std::shared_ptr<ResponseWriter>& writer,
+                    const std::atomic<bool>* server_stopping) {
+    return !server_stopping->load(std::memory_order_relaxed) &&
+           writer->peer_gone();
+}
 
 template <typename ModelT>
 void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
                const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
-               int prefill_chunk, ServerStats* stats) {
+               int prefill_chunk, ServerStats* stats,
+               const std::atomic<bool>* server_stopping) {
     ScoringStats counters(stats, query.tokens.size());
     std::vector<instinct::frontend::ScoreContinuation> continuations;
     continuations.reserve(query.continuations.size());
     for (const auto& tokens : query.continuations) {
         continuations.push_back({tokens.data(), static_cast<int>(tokens.size())});
     }
-    const instinct::frontend::ScoreBatchRequest request{
+    instinct::frontend::ScoreBatchRequest request{
         query.tokens.data(), static_cast<int>(query.tokens.size()),
         continuations.data(), static_cast<int>(continuations.size()),
         prefill_chunk};
+    request.cancel = [&writer, server_stopping] {
+        return peer_abandoned(writer, server_stopping);
+    };
     std::string error;
     try {
         const auto results =
@@ -505,7 +529,7 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
             (void)writer->send(make_error(500, error, keep_alive));
             return;
         }
-        counters.finish_samples(*results);
+        if (counters.finish_samples(*results)) return;
         const std::string body =
             results->size() > 1
                 ? instinct::frontend::json_score_results(*results)
@@ -526,12 +550,8 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
     using instinct::frontend::StepResult;
     instinct::frontend::GenerateRequest request =
         make_request(query, prefill_chunk);
-    // Server shutdown shuts down the read side to wake idle keep-alive readers,
-    // which also looks like a peer FIN; while stopping, let the drain finish
-    // instead of treating every connection as disconnected.
     request.cancel = [&writer, server_stopping] {
-        return !server_stopping->load(std::memory_order_relaxed) &&
-               writer->peer_gone();
+        return peer_abandoned(writer, server_stopping);
     };
     std::string error;
     bool stream_started = false;
@@ -589,10 +609,8 @@ void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
                   ServerStats* stats,
                   const std::atomic<bool>* server_stopping) {
     while (auto task = queue->pop()) {
-        // A client that disconnected while queued would waste a full
-        // generation; peer_gone also catches a normal FIN.
-        if (!server_stopping->load(std::memory_order_relaxed) &&
-            task->writer->peer_gone()) {
+        // A client that disconnected while queued would waste a full task.
+        if (peer_abandoned(task->writer, server_stopping)) {
             ++stats->queue_abandoned;
             task->writer->finish();
             continue;
@@ -603,7 +621,8 @@ void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
                            prefill_chunk, stats, server_stopping);
         } else {
             run_score(model, std::get<instinct::frontend::ScoreQuery>(task->payload),
-                      task->writer, task->keep_alive, prefill_chunk, stats);
+                      task->writer, task->keep_alive, prefill_chunk, stats,
+                      server_stopping);
         }
         task->writer->finish();
     }

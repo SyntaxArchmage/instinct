@@ -110,14 +110,16 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `queue_rejected`（FIFO 满或关闭窗口导致的 503，按 task 计）、`queue_abandoned`
   （排队期间断连、被 executor 跳过的 task）、`generations` / `scores`（executor 开始
   执行的 task 数，含尚未结束的）、`completed` / `cancelled` / `failed`（generation
-  结果）、`score_completed` / `score_failed`（score 结果）、`prompt_tokens`（请求的
+  结果）、`score_completed` / `score_failed` / `score_cancelled`（score 结果）、
+  `prompt_tokens`（请求的
   prompt token，prefill 取消时仍计全量；score 也计）、`generated_tokens`（实际采样出
   的 token；`n>1` 时是各 sample 之和）、`scored_tokens`（实际打分的 continuation
   token，多候选时求和）、`generation_ns` / `score_ns`（executor-side 累计，不含 queue wait 与
   writer drain；不能当作单次延迟或 TTFT）。gauge：`queue_depth`（FIFO 中尚未 pop 的
   task）、`active`（executor 正在执行的 generation + score task 数量）。对账等式
   `requests = queue_rejected + queue_abandoned + completed + cancelled + failed +
-  score_completed + score_failed + queue_depth + active` 在静止状态下成立；并发快照在
+  score_completed + score_failed + score_cancelled + queue_depth + active` 在静止状态下
+  成立；并发快照在
   admission→push、pop→guard 构造、active--→outcome++ 的窗口内会偏差，每个未完成
   task 贡献 1。
 - 非 stream 返回 `application/json`，finish reason 是 `eos` / `stop` / `max_tokens`
@@ -131,8 +133,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `{"logprobs":[...],"total_logprob":...}`，多候选返回
   `{"results":[<result>,...]}`。打分使用 raw model distribution，不接受 sampling
   参数；每个候选分别按 token 范围与 `prompt_len + continuation_len - 1` 校验，越界返回
-  400。score task 没有 SSE 与 cancel，运行中 client 断连不会中断计算（响应写失败只
-  影响 writer）。
+  400。score task 没有 SSE；运行中 client 断连通过 `ScoreRequest::cancel` 在 prefill
+  chunk、候选之间与 scoring chunk 之间取消，返回 `cancelled=true` 的部分结果，server
+  计入 `score_cancelled` 且不写响应。
 - `n=1..16` 是 group sampling（best-of-n / GRPO rollout）：server 调用
   `generate_samples()` 串行跑 n 个独立 generation，sample i 使用 `seed + i`，因此固定
   seed 可复现整组。`n>1` 要求 temperature > 0（temperature 0 会重复同一 argmax，

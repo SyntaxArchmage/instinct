@@ -55,6 +55,11 @@ std::optional<std::vector<ScoreResult>> score_continuations(
   喂入。每块 scratch 为 `16 × vocab × 4B`（27B 约 16 MB）。
 - 打分分布固定为 raw model distribution：temperature 1、无 top-k / top-p / min-p、
   无 penalties / logit bias。采样参数不参与 teacher forcing。
+- `ScoreRequest::cancel` / `ScoreBatchRequest::cancel` 在 prefill chunk、候选之间与
+  scoring chunk 之间检查；取消时返回 `ScoreResult::cancelled=true` 的部分 logprobs。
+  批量结果与输入候选一一对应：已取消的候选带 cancelled=true（可能有部分
+  logprobs），尚未开始的候选为空且 cancelled=true。server 用 client 断连 predicate
+  驱动。
 - `detail::log_softmax_token()` 用 float 做 max-subtraction、float `exp`、double 累加
   logsumexp，结果转 float；`total_logprob()` 同样在 double 中累加。logprob 非 finite
   时整体失败。
@@ -75,8 +80,8 @@ logits/tokens dump、benchmark、speculative、seed、EOS、stop、非 greedy �
 共享同一份 prompt-row log-softmax 归一化；随后 `save_state` 一次，每个候选前
 `restore_state`（只回卷 counter 并恢复 GDN，prompt 的 KV 行保持有效，之后的 KV 行由
 下一次 forward 覆盖）。这比逐候选 `clone_state` 少复制 prompt KV。`rows` scratch 与
-prompt 归一化在候选间复用。结果顺序与输入一致；候选数上限
-`kMaxScoreContinuations=16`。单候选路径委托 `score_continuation`，不付 snapshot /
+prompt 归一化在候选间复用。结果与输入一一对应、顺序一致（取消时未开始的候选为空
+cancelled）；候选数上限 `kMaxScoreContinuations=16`。单候选路径委托 `score_continuation`，不付 snapshot /
 clone。所有候选先整体校验（prompt 只扫一次），HTTP 与 frontend 共用
 `validate_score_batch_request()`。
 
@@ -88,7 +93,7 @@ stream）。重复 `continuation=` 触发批量路径（上限 16）；单候选
 多候选返回 `{"results":[...]}`。wire 规则、response schema 与统计口径见
 [16](16-serving-session.md)；本 topic 只定义打分语义：raw model distribution、不接受
 sampling 参数。校验规则见 §2/§4，HTTP 只负责把错误映射成 400；模型失败返回 500；
-score task 没有 SSE 与 cancel。
+score task 没有 SSE；cancel 语义见 §2。
 
 ### 6. 测试
 
@@ -108,7 +113,8 @@ score task 没有 SSE 与 cancel。
 
 - 每个 continuation token 一次 O(vocab) logsumexp（248k 个 float `exp`），CPU 上约
   1 ms；模型侧已按 16-token chunk 复用 weight pass。
-- 没有 cancel/deadline；长 continuation 会阻塞调用线程。
+- 取消只在 chunk/候选边界检查，最长 16 个 token 的 scoring 会继续跑完；没有
+  deadline，长 continuation 仍会阻塞调用线程（但断连可提前停止）。
 - `forward_all_logits` 的 logit rows 与逐 token decode 的数值路径不同（prefill vs
   decode kernels），因此 scoring 的 logprob 与 generation 记录的 logprob 有 kernel-path
   差异：27B Q4_0 CUDA 上 20-token 实测 max ≈0.04、total ≈0.06；测试以 stateless prefill
@@ -129,8 +135,8 @@ score task 没有 SSE 与 cancel。
 
 ## OPEN
 
-- score 的 cancel/deadline：当前 task 一旦开始就跑到 completion，client 断连只影响
-  响应写入；`ScoringStats` 也无法区分 cancelled。
+- score 的 deadline：当前只有 client 断连触发的 cancel；wall-clock 超时、per-request
+  deadline 与 partial-result 返回策略仍未定。
 - 多候选在单个 request 内串行 clone + 打分；真正并行的 batched scoring 仍是 OPEN。
 - 跨 request 的 prompt-prefix 复用（同 request 的多候选已共享 prefill）；chunk 大小
   的统一调优。

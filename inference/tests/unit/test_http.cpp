@@ -201,6 +201,7 @@ void check_stats_json() {
           "{\"requests\":0,\"queue_rejected\":0,\"queue_abandoned\":0,"
           "\"generations\":0,\"scores\":0,\"completed\":0,\"cancelled\":0,"
           "\"failed\":0,\"score_completed\":0,\"score_failed\":0,"
+          "\"score_cancelled\":0,"
           "\"prompt_tokens\":0,\"generated_tokens\":0,\"scored_tokens\":0,"
           "\"generation_ns\":0,\"score_ns\":0,\"queue_depth\":0,\"active\":0}");
     StatsSnapshot stats;
@@ -214,7 +215,8 @@ void check_stats_json() {
     stats.failed = 10;
     stats.score_completed = 11;
     stats.score_failed = 12;
-    stats.prompt_tokens = 13;
+    stats.score_cancelled = 13;
+    stats.prompt_tokens = 14;
     stats.generated_tokens = 34;
     stats.scored_tokens = 35;
     stats.generation_ns = 5000000;
@@ -225,7 +227,8 @@ void check_stats_json() {
           "{\"requests\":3,\"queue_rejected\":4,\"queue_abandoned\":5,"
           "\"generations\":6,\"scores\":7,\"completed\":8,\"cancelled\":9,"
           "\"failed\":10,\"score_completed\":11,\"score_failed\":12,"
-          "\"prompt_tokens\":13,\"generated_tokens\":34,\"scored_tokens\":35,"
+          "\"score_cancelled\":13,"
+          "\"prompt_tokens\":14,\"generated_tokens\":34,\"scored_tokens\":35,"
           "\"generation_ns\":5000000,\"score_ns\":6000000,"
           "\"queue_depth\":10,\"active\":11}");
 }

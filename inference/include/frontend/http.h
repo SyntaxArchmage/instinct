@@ -305,6 +305,7 @@ struct StatsSnapshot {
     std::uint64_t failed = 0;
     std::uint64_t score_completed = 0;  // score outcomes
     std::uint64_t score_failed = 0;
+    std::uint64_t score_cancelled = 0;
     std::uint64_t prompt_tokens = 0;    // generation + score prompts
     std::uint64_t generated_tokens = 0;
     std::uint64_t scored_tokens = 0;
@@ -328,6 +329,7 @@ inline std::string json_stats(const StatsSnapshot& stats) {
     http_detail::append_json_uint(out, "failed", stats.failed);
     http_detail::append_json_uint(out, "score_completed", stats.score_completed);
     http_detail::append_json_uint(out, "score_failed", stats.score_failed);
+    http_detail::append_json_uint(out, "score_cancelled", stats.score_cancelled);
     http_detail::append_json_uint(out, "prompt_tokens", stats.prompt_tokens);
     http_detail::append_json_uint(out, "generated_tokens", stats.generated_tokens);
     http_detail::append_json_uint(out, "scored_tokens", stats.scored_tokens);

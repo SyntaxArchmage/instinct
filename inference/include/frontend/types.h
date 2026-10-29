@@ -110,6 +110,8 @@ struct GenerateResult {
 
 struct ScoreResult {
     std::vector<float> logprobs;  // one per scored continuation token
+    // True when request cancellation stopped scoring; logprobs are partial.
+    bool cancelled = false;
 
     // Sum in double, so callers see the same value the scorer accumulated.
     float total_logprob() const {
@@ -118,6 +120,12 @@ struct ScoreResult {
         return static_cast<float>(total);
     }
 };
+
+inline ScoreResult cancelled_score_result() {
+    ScoreResult result;
+    result.cancelled = true;
+    return result;
+}
 
 inline const char* finish_reason_name(FinishReason reason) {
     switch (reason) {
