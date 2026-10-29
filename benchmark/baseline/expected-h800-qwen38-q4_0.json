@@ -1,0 +1,130 @@
+{
+  "backend": "cuda",
+  "baseline_id": "h800-qwen38-q4_0",
+  "build": {
+    "cli_path": "build-cuda-release/inference/instinct-cli",
+    "cli_sha256": "a80c557039268b6a5268edbaafc2cfeb9048f68ad512263bb71d7f5739a6930e",
+    "cmake_build_type": "Release",
+    "compiler": "/usr/bin/c++",
+    "cuda_arch": "90"
+  },
+  "created_at": "2026-10-29T03:27:04Z",
+  "hardware": {
+    "cpu": "AMD EPYC 9534 64-Core Processor",
+    "cuda_visible_devices": "0",
+    "gpus": [
+      {
+        "driver": "590.48.01",
+        "index": 0,
+        "memory_total_mib": 81559,
+        "name": "NVIDIA H800 PCIe",
+        "uuid": "GPU-c6114605-2f2c-7a74-a505-c53021985b24"
+      }
+    ],
+    "os": "Linux 6.8.0-79-generic"
+  },
+  "measurement": {
+    "kind": "cold-process",
+    "prefill_chunk": 128,
+    "reps": 3,
+    "warmup": 0
+  },
+  "model_sha256": "ede16c7b36e578ca87a8c70e011e4b4633a32c831c0ce76d0f474582384e671d",
+  "producer": {
+    "name": "bench.py",
+    "version": "1"
+  },
+  "schema": "readout-baseline.v1",
+  "suite": {
+    "id": "qwen38-27b-q4_0",
+    "version": 1
+  },
+  "tiers": {
+    "smoke": {
+      "accepted_manifests": [
+        "8709e634613734e3d3e970eea48a91989e0d8b4f90858c2c2473ef518df94376",
+        "b71784803f85e2f0a8fe5efc64e26bf58dfb9b7461f85be06cf61a698668abf2"
+      ],
+      "accepted_runs": [
+        "20261029T032601Z-2c0082647c94-eb5879",
+        "20261029T032633Z-2c0082647c94-9c024f"
+      ],
+      "cases": {
+        "ctx-1024": {
+          "decode_steps": 16,
+          "gate": true,
+          "metrics": {
+            "decode_tokens_per_s": {
+              "mad": 0.1299570932862242,
+              "median": 58.304840045700004,
+              "n": 6
+            },
+            "max_rss_kb": {
+              "mad": 0.0,
+              "median": 15847424.0,
+              "n": 6
+            },
+            "peak_device_bytes": {
+              "mad": 0.0,
+              "median": 17435721728.0,
+              "n": 6
+            },
+            "prefill_tokens_per_s": {
+              "mad": 0.8677268921432719,
+              "median": 361.8218440415,
+              "n": 6
+            },
+            "wall_s": {
+              "mad": 0.023201865266868845,
+              "median": 5.789575643604621,
+              "n": 6
+            }
+          },
+          "promote": true,
+          "prompt_sha256": "6b8b6bd30ff821daf5db90cc071525f5696e366efd1aeb30d0bf60f785a3c26d",
+          "prompt_tokens": 1024
+        },
+        "ctx-128": {
+          "decode_steps": 16,
+          "gate": false,
+          "metrics": {
+            "decode_tokens_per_s": {
+              "mad": 0.09493266794297638,
+              "median": 62.597719538199996,
+              "n": 6
+            },
+            "max_rss_kb": {
+              "mad": 0.0,
+              "median": 15847424.0,
+              "n": 6
+            },
+            "peak_device_bytes": {
+              "mad": 0.0,
+              "median": 17192452096.0,
+              "n": 6
+            },
+            "prefill_tokens_per_s": {
+              "mad": 1.4125073933397025,
+              "median": 371.4651604005,
+              "n": 6
+            },
+            "wall_s": {
+              "mad": 0.0022771973925177005,
+              "median": 3.262834962690249,
+              "n": 6
+            }
+          },
+          "promote": false,
+          "prompt_sha256": "24f9ac547baae524ba0ea5220692d48f7526cdb1df5e99edcbb1f32239a8d5f5",
+          "prompt_tokens": 128
+        }
+      },
+      "min_score": 1.02,
+      "promotion": false,
+      "reps_min": 3,
+      "sha256": "227e6bb20811dea1191d3e294038cb987da600616d370ddda3426003f0f6b19c",
+      "source_commit": "2c0082647c94c537516bac47e55284ae5c936f66"
+    }
+  },
+  "updated_at": "2026-10-29T03:27:04Z"
+}
