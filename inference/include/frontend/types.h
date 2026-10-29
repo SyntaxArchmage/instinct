@@ -138,6 +138,7 @@ struct RequestTimings {
     std::uint32_t cache_n = 0;      // prompt tokens reused without forwarding
     std::uint32_t predicted_n = 0;  // generated tokens across all results
     std::uint32_t decode_steps = 0;
+    std::uint64_t queue_ns = 0;  // admission -> executor start
     std::uint64_t prompt_ns = 0;
     std::uint64_t predicted_ns = 0;
 };
@@ -170,6 +171,7 @@ struct ScoreTimings {
     std::uint32_t prompt_n = 0;  // prompt tokens forwarded this request
     std::uint32_t cache_n = 0;   // prompt tokens reused without forwarding
     std::uint32_t scored_n = 0;  // continuation tokens scored (first is free)
+    std::uint64_t queue_ns = 0;  // admission -> executor start
     std::uint64_t prompt_ns = 0;
     std::uint64_t scored_ns = 0;  // forward_all_logits time, no log-softmax
 };

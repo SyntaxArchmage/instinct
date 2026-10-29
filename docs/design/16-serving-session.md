@@ -120,7 +120,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   OpenAI-compatible schema 迁移消失）。counter 均从进程启动累计：`requests`（通过校验、
   尝试 admission 的 `/generate` + `/score` task 数；400 与线程耗尽的 503 不计）、
   `queue_rejected`（FIFO 满或关闭窗口导致的 503，按 task 计）、`queue_abandoned`
-  （排队期间断连、被 executor 跳过的 task）、`generations` / `scores`（executor 开始
+  （排队期间断连、被 executor 跳过的 task）、`queue_ns`（executor 执行的 task 从
+  admission 到 executor start 的累计等待；被 abandoned 的 task 不计）、`generations` / `scores`（executor 开始
   执行的 task 数，含尚未结束的）、`speculative_generations`（其中 speculative=1 的
   子集，task 级）、`speculative_drafts` / `speculative_accepted`（已返回 result 中的
   MTP draft 尝试/接受数；当前 K=1，每个 attempt 是一个 draft token，accepted 表示该
@@ -153,21 +154,26 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - `GET /metrics` 返回 `200` + `text/plain; version=0.0.4; charset=utf-8` 的
   Prometheus text exposition，与 `/stats` 使用同一个 `StatsSnapshot`：counter 带
   `_total` 后缀，gauge 为 `instinct_queue_depth` / `instinct_active_requests` /
-  `instinct_prefill_cache_*`；`instinct_generation_seconds_total` /
-  `instinct_score_seconds_total` 由 ns 转 seconds。每个指标带 `# HELP` / `# TYPE`；
+  `instinct_prefill_cache_*`；`instinct_queue_seconds_total` /
+  `instinct_generation_seconds_total` / `instinct_score_seconds_total` 由 ns 转
+  seconds。每个指标带 `# HELP` / `# TYPE`；
   `POST /metrics` 返回 405。metric name 是稳定的监控契约：新增字段只加新 metric，
   不改已有名字；改名需要按 Prometheus 迁移约定保留旧名。
 - 非 stream 返回 `application/json`，finish reason 是 `eos` / `stop` / `max_tokens`
   （采样到 `stop` 列表中的 token 时停止并把它计入结果；同一 token 也是 EOS 时按
   `eos`）：
   `{"tokens":[...],"logprobs":[...],"finish_reason":"...",`
-  `"timings":{"cache_n":M,"prompt_n":N,"prompt_ms":F,`
+  `"timings":{"queue_ms":Q,"cache_n":M,"prompt_n":N,"prompt_ms":F,`
   `"predicted_n":P,"predicted_ms":G,"decode_steps":K}}`；`n>1` 返回
   `{"results":[...],"timings":{...}}`，`timings` 是整个 request 的总和。
   `speculative=1` 的 result 额外带 flat 的
   `"speculative_drafts":N,"speculative_accepted":M`（即使 N=0；
   `speculative_*` key 与 `/stats` 同名，口径为 returned result）。
   `timings` 字段：
+  - `queue_ms` 是 admission→executor start 的排队时间（FIFO 等待），不计入
+    `prompt_ms` / `predicted_ms`；单 executor 下它直接反映 head-of-line blocking。
+    `/stats` 的 `queue_ns` 均值分母是 `generations + scores`（rejected/abandoned
+    不计）；被 abandoned 的 task 的等待不进入 `queue_ns`，拥塞时均值可能低估 tail。
   - `cache_n` 是从 cache 复用、未 forward 的 prompt token 数；`prompt_n` 是本 request
     实际 forward 的 prompt token 数（miss 的填充、prefix 的 suffix；exact hit 为 0）。
     正常完成时 `prompt_n + cache_n == prompt_tokens`；prompt 阶段被取消时两者可能为 0。
@@ -194,10 +200,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   重复 `continuation=` key 表示同一 prompt 下的多个候选（上限 16）：
   prompt 只 prefill 一次，候选之间用 `save_state`/`restore_state` 回卷状态。单候选返回
   `{"logprobs":[...],"total_logprob":...,"cancelled":false,`
-  `"timings":{"cache_n":M,"prompt_n":N,"prompt_ms":F,`
+  `"timings":{"queue_ms":Q,"cache_n":M,"prompt_n":N,"prompt_ms":F,`
   `"scored_n":S,"scored_ms":G}}`，多候选返回
   `{"results":[<result>,...],"timings":{...}}`；被 deadline/断连截断的 result 为
-  `"cancelled":true`。`cache_n` / `prompt_n` / `prompt_ms` 与 `/generate` 同义，
+  `"cancelled":true`。`queue_ms` / `cache_n` / `prompt_n` / `prompt_ms` 与
+  `/generate` 同义，
   `scored_n` 是打分的 continuation token 数（含每个候选第一个由 prompt logits
   直接打分、不 forward 的 token），`scored_ms` 是 `forward_all_logits`
   的累计时间（不含 logsumexp、JSON 与 queue wait），因此

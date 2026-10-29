@@ -150,6 +150,7 @@ struct ServerStats {
     std::atomic<std::uint64_t> requests{0};
     std::atomic<std::uint64_t> queue_rejected{0};
     std::atomic<std::uint64_t> queue_abandoned{0};
+    std::atomic<std::uint64_t> queue_ns{0};
     std::atomic<std::uint64_t> generations{0};
     std::atomic<std::uint64_t> speculative_generations{0};
     std::atomic<std::uint64_t> speculative_drafts{0};
@@ -186,6 +187,7 @@ instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
     snapshot.requests = stats.requests.load();
     snapshot.queue_rejected = stats.queue_rejected.load();
     snapshot.queue_abandoned = stats.queue_abandoned.load();
+    snapshot.queue_ns = stats.queue_ns.load();
     snapshot.generations = stats.generations.load();
     snapshot.speculative_generations = stats.speculative_generations.load();
     snapshot.speculative_drafts = stats.speculative_drafts.load();
@@ -341,18 +343,19 @@ struct QueuedTask {
     bool keep_alive = false;
     // Absolute deadline from admission; nullopt means no timeout.
     std::optional<TaskClock::time_point> deadline;
+    TaskClock::time_point enqueued_at;
 };
-
-std::optional<TaskClock::time_point> deadline_after(int timeout_ms) {
-    if (timeout_ms <= 0) return std::nullopt;
-    return TaskClock::now() + std::chrono::milliseconds(timeout_ms);
-}
 
 template <typename Query>
 QueuedTask make_task(Query query, int fd) {
     QueuedTask task;
     task.writer = ResponseWriter::create(fd);
-    task.deadline = deadline_after(query.timeout_ms);
+    task.enqueued_at = TaskClock::now();
+    task.deadline =
+        query.timeout_ms > 0
+            ? std::optional<TaskClock::time_point>(
+                  task.enqueued_at + std::chrono::milliseconds(query.timeout_ms))
+            : std::nullopt;
     task.payload = std::move(query);
     return task;
 }
@@ -754,13 +757,25 @@ std::function<bool()> make_cancel(std::shared_ptr<ResponseWriter> writer,
 // cache acquisition time is server-side prompt preparation not visible to the
 // driver; for n>1 the shared internal prefill is already attributed to the
 // first result by generate_samples().
-inline instinct::frontend::RequestTimings make_timings(
-    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t acquire_ns,
-    const instinct::frontend::GenerateResult& result) {
-    instinct::frontend::RequestTimings timings;
+template <typename Timings>
+inline Timings make_prompt_timings(std::size_t prompt_len, std::uint32_t cache_n,
+                                   std::uint64_t queue_ns,
+                                   std::uint64_t acquire_ns) {
+    Timings timings;
     timings.cache_n = cache_n;
+    timings.queue_ns = queue_ns;
     timings.prompt_n = static_cast<std::uint32_t>(prompt_len) - cache_n;
-    timings.prompt_ns = acquire_ns + result.prefill_ns;
+    timings.prompt_ns = acquire_ns;
+    return timings;
+}
+
+inline instinct::frontend::RequestTimings make_timings(
+    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t queue_ns,
+    std::uint64_t acquire_ns,
+    const instinct::frontend::GenerateResult& result) {
+    auto timings = make_prompt_timings<instinct::frontend::RequestTimings>(
+        prompt_len, cache_n, queue_ns, acquire_ns);
+    timings.prompt_ns += result.prefill_ns;
     timings.predicted_n = static_cast<std::uint32_t>(result.tokens.size());
     timings.predicted_ns = result.decode_ns;
     timings.decode_steps = result.decode_steps;
@@ -768,12 +783,11 @@ inline instinct::frontend::RequestTimings make_timings(
 }
 
 inline instinct::frontend::RequestTimings make_timings(
-    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t acquire_ns,
+    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t queue_ns,
+    std::uint64_t acquire_ns,
     const std::vector<instinct::frontend::GenerateResult>& results) {
-    instinct::frontend::RequestTimings timings;
-    timings.cache_n = cache_n;
-    timings.prompt_n = static_cast<std::uint32_t>(prompt_len) - cache_n;
-    timings.prompt_ns = acquire_ns;
+    auto timings = make_prompt_timings<instinct::frontend::RequestTimings>(
+        prompt_len, cache_n, queue_ns, acquire_ns);
     for (const auto& result : results) {
         timings.prompt_ns += result.prefill_ns;
         timings.predicted_n += static_cast<std::uint32_t>(result.tokens.size());
@@ -784,12 +798,11 @@ inline instinct::frontend::RequestTimings make_timings(
 }
 
 inline instinct::frontend::ScoreTimings make_timings(
-    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t acquire_ns,
+    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t queue_ns,
+    std::uint64_t acquire_ns,
     const std::vector<instinct::frontend::ScoreResult>& results) {
-    instinct::frontend::ScoreTimings timings;
-    timings.cache_n = cache_n;
-    timings.prompt_n = static_cast<std::uint32_t>(prompt_len) - cache_n;
-    timings.prompt_ns = acquire_ns;
+    auto timings = make_prompt_timings<instinct::frontend::ScoreTimings>(
+        prompt_len, cache_n, queue_ns, acquire_ns);
     for (const auto& result : results) {
         timings.prompt_ns += result.prefill_ns;
         timings.scored_n += static_cast<std::uint32_t>(result.logprobs.size());
@@ -804,7 +817,7 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
                int prefill_chunk, ServerStats* stats,
                const std::atomic<bool>* server_stopping,
                std::optional<TaskClock::time_point> deadline,
-               PrefillCache<ModelT>* cache) {
+               PrefillCache<ModelT>* cache, std::uint64_t queue_ns) {
     ScoringStats counters(stats, query.tokens.size());
     std::vector<instinct::frontend::ScoreContinuation> continuations;
     continuations.reserve(query.continuations.size());
@@ -844,7 +857,7 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
             return;
         }
         const auto timings = make_timings(query.tokens.size(), acquired.reused_tokens,
-                                          acquire_ns, *results);
+                                          queue_ns, acquire_ns, *results);
         counters.finish_samples(*results);
         if (peer_abandoned(writer, server_stopping)) return;
         const std::string body =
@@ -864,7 +877,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     int prefill_chunk, ServerStats* stats,
                     const std::atomic<bool>* server_stopping,
                     std::optional<TaskClock::time_point> deadline,
-                    PrefillCache<ModelT>* cache) {
+                    PrefillCache<ModelT>* cache, std::uint64_t queue_ns) {
     GenerationStats counters(stats, query.tokens.size(), query.speculative);
     using instinct::frontend::StepResult;
     instinct::frontend::GenerateRequest request =
@@ -900,14 +913,14 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                 }
                 if (results) {
                     timings = make_timings(query.tokens.size(),
-                                           acquired.reused_tokens, acquire_ns,
-                                           *results);
+                                           acquired.reused_tokens, queue_ns,
+                                           acquire_ns, *results);
                 }
             } else {
                 results = instinct::frontend::generate_samples(
                     model, request, query.samples, &error);
                 if (results) {
-                    timings = make_timings(query.tokens.size(), 0, 0, *results);
+                    timings = make_timings(query.tokens.size(), 0, queue_ns, 0, *results);
                 }
             }
             if (!results) {
@@ -943,7 +956,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
             result = instinct::frontend::generate_stream(model, request, on_token,
                                                          &error);
             if (result) {
-                timings = make_timings(query.tokens.size(), 0, 0, *result);
+                timings = make_timings(query.tokens.size(), 0, queue_ns, 0, *result);
             }
         } else {
             instinct::frontend::PrefillOutcome outcome;
@@ -962,8 +975,8 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
             }
             if (result) {
                 timings = make_timings(query.tokens.size(),
-                                       acquired.reused_tokens, acquire_ns,
-                                       *result);
+                                       acquired.reused_tokens, queue_ns,
+                                       acquire_ns, *result);
             }
         }
         if (!result) {
@@ -988,21 +1001,26 @@ void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
                   std::size_t cache_max_tokens, std::size_t cache_max_entries) {
     PrefillCache<ModelT> cache(cache_max_tokens, cache_max_entries);
     while (auto task = queue->pop()) {
+        // Queue wait ends when the executor picks the task up; abandoned tasks
+        // are counted separately and do not add to queue_ns.
+        const std::uint64_t queue_ns =
+            instinct::frontend::elapsed_ns(task->enqueued_at);
         // A client that disconnected while queued would waste a full task.
         if (peer_abandoned(task->writer, server_stopping)) {
             ++stats->queue_abandoned;
             task->writer->finish();
             continue;
         }
+        stats->queue_ns.fetch_add(queue_ns, std::memory_order_relaxed);
         if (auto* query =
                 std::get_if<instinct::frontend::GenerateQuery>(&task->payload)) {
             run_generation(model, *query, task->writer, task->keep_alive,
                            prefill_chunk, stats, server_stopping, task->deadline,
-                           &cache);
+                           &cache, queue_ns);
         } else {
             run_score(model, std::get<instinct::frontend::ScoreQuery>(task->payload),
                       task->writer, task->keep_alive, prefill_chunk, stats,
-                      server_stopping, task->deadline, &cache);
+                      server_stopping, task->deadline, &cache, queue_ns);
         }
         task->writer->finish();
     }

@@ -343,6 +343,7 @@ struct StatsSnapshot {
     std::uint64_t scored_tokens = 0;
     std::uint64_t generation_ns = 0;
     std::uint64_t score_ns = 0;
+    std::uint64_t queue_ns = 0;  // cumulative admission -> executor start
     std::size_t queue_depth = 0;
     int active = 0;                     // generation + score tasks in the executor
     std::uint64_t prefill_cache_entries = 0;     // gauges
@@ -394,6 +395,7 @@ inline std::string json_stats(const StatsSnapshot& stats) {
     http_detail::append_json_uint(out, "scored_tokens", stats.scored_tokens);
     http_detail::append_json_uint(out, "generation_ns", stats.generation_ns);
     http_detail::append_json_uint(out, "score_ns", stats.score_ns);
+    http_detail::append_json_uint(out, "queue_ns", stats.queue_ns);
     http_detail::append_json_uint(out, "queue_depth", stats.queue_depth);
     http_detail::append_json_uint(out, "active", static_cast<std::uint64_t>(stats.active));
     out += '}';
@@ -510,6 +512,8 @@ inline std::string prometheus_metrics(const StatsSnapshot& stats) {
                           "Executor-side generation time", stats.generation_ns);
     append_metric_seconds(out, "instinct_score_seconds_total",
                           "Executor-side score time", stats.score_ns);
+    append_metric_seconds(out, "instinct_queue_seconds_total",
+                          "Time from admission to executor start", stats.queue_ns);
     append_gauge(out, "instinct_queue_depth",
                   "Tasks waiting in the executor FIFO", stats.queue_depth);
     append_gauge(out, "instinct_active_requests",
@@ -842,22 +846,23 @@ inline void append_json_speculative(std::string& out,
                                   result.speculative->accepted);
 }
 
-inline constexpr std::size_t kTimingsJsonBound = 192;
+inline constexpr std::size_t kTimingsJsonBound = 224;
 
-inline void append_json_prompt_timings(std::string& out, std::uint32_t cache_n,
-                                       std::uint32_t prompt_n,
-                                       std::uint64_t prompt_ns) {
-    out += "{\"cache_n\":";
-    out += std::to_string(cache_n);
-    http_detail::append_json_uint(out, "prompt_n", prompt_n);
+// Fields shared by /generate and /score timings.
+template <typename Timings>
+inline void append_json_common_timings(std::string& out,
+                                       const Timings& timings) {
+    out += "{\"queue_ms\":";
+    append_milliseconds(out, timings.queue_ns);
+    http_detail::append_json_uint(out, "cache_n", timings.cache_n);
+    http_detail::append_json_uint(out, "prompt_n", timings.prompt_n);
     out += ",\"prompt_ms\":";
-    append_milliseconds(out, prompt_ns);
+    append_milliseconds(out, timings.prompt_ns);
 }
 
 inline void append_json_timings(std::string& out, const RequestTimings& timings) {
     out += ",\"timings\":";
-    append_json_prompt_timings(out, timings.cache_n, timings.prompt_n,
-                               timings.prompt_ns);
+    append_json_common_timings(out, timings);
     http_detail::append_json_uint(out, "predicted_n", timings.predicted_n);
     out += ",\"predicted_ms\":";
     append_milliseconds(out, timings.predicted_ns);
@@ -918,8 +923,7 @@ inline std::string json_generate_results(
 inline void append_json_score_timings(std::string& out,
                                       const ScoreTimings& timings) {
     out += ",\"timings\":";
-    append_json_prompt_timings(out, timings.cache_n, timings.prompt_n,
-                               timings.prompt_ns);
+    append_json_common_timings(out, timings);
     http_detail::append_json_uint(out, "scored_n", timings.scored_n);
     out += ",\"scored_ms\":";
     append_milliseconds(out, timings.scored_ns);

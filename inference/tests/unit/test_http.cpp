@@ -222,12 +222,15 @@ void check_metrics_text() {
           std::string::npos);
     CHECK(zero_text.find("instinct_requests_total 0\n") != std::string::npos);
     CHECK(zero_text.find("instinct_queue_depth 0\n") != std::string::npos);
+    CHECK(zero_text.find("instinct_queue_seconds_total 0.000000\n") !=
+          std::string::npos);
     CHECK(!zero_text.empty() && zero_text.back() == '\n');
 
     StatsSnapshot stats;
     stats.requests = 3;
     stats.generation_ns = 5000000;
     stats.score_ns = 6000000;
+    stats.queue_ns = 5000000;
     stats.queue_depth = 10;
     stats.active = 11;
     stats.prefill_cache_capacity_entries = 8;
@@ -239,6 +242,8 @@ void check_metrics_text() {
     CHECK(text.find("instinct_generation_seconds_total 0.005000\n") !=
           std::string::npos);
     CHECK(text.find("instinct_score_seconds_total 0.006000\n") !=
+          std::string::npos);
+    CHECK(text.find("instinct_queue_seconds_total 0.005000\n") !=
           std::string::npos);
     CHECK(text.find("instinct_prefill_cache_capacity_entries 8\n") !=
           std::string::npos);
@@ -254,8 +259,8 @@ void check_metrics_text() {
         if (text[start] != '#') ++sample_lines;
         start = end + 1;
     }
-    CHECK(help_lines == 30);
-    CHECK(sample_lines == 30);
+    CHECK(help_lines == 31);
+    CHECK(sample_lines == 31);
 }
 
 void check_stats_json() {
@@ -275,11 +280,13 @@ void check_stats_json() {
           "\"failed\":0,\"score_completed\":0,\"score_failed\":0,"
           "\"score_cancelled\":0,"
           "\"prompt_tokens\":0,\"generated_tokens\":0,\"scored_tokens\":0,"
-          "\"generation_ns\":0,\"score_ns\":0,\"queue_depth\":0,\"active\":0}");
+          "\"generation_ns\":0,\"score_ns\":0,\"queue_ns\":0,"
+          "\"queue_depth\":0,\"active\":0}");
     StatsSnapshot stats;
     stats.requests = 3;
     stats.queue_rejected = 4;
     stats.queue_abandoned = 5;
+    stats.queue_ns = 20;
     stats.generations = 6;
     stats.speculative_generations = 15;
     stats.speculative_drafts = 16;
@@ -320,7 +327,7 @@ void check_stats_json() {
           "\"failed\":10,\"score_completed\":11,\"score_failed\":12,"
           "\"score_cancelled\":13,"
           "\"prompt_tokens\":14,\"generated_tokens\":34,\"scored_tokens\":35,"
-          "\"generation_ns\":5000000,\"score_ns\":6000000,"
+          "\"generation_ns\":5000000,\"score_ns\":6000000,\"queue_ns\":20,"
           "\"queue_depth\":10,\"active\":11}");
 }
 
@@ -377,8 +384,10 @@ void check_score_query() {
     timings.scored_n = 3;
     timings.prompt_ns = 1500000;
     timings.scored_ns = 2400000;
+    timings.queue_ns = 3000000;
     const std::string score_timings =
-        "\"timings\":{\"cache_n\":1,\"prompt_n\":2,\"prompt_ms\":1.500,"
+        "\"timings\":{\"queue_ms\":3.000,\"cache_n\":1,\"prompt_n\":2,"
+        "\"prompt_ms\":1.500,"
         "\"scored_n\":3,\"scored_ms\":2.400}";
 
     instinct::frontend::ScoreResult raw;
@@ -511,10 +520,12 @@ void check_output_format() {
     timings.prompt_n = 3;
     timings.predicted_n = 2;
     timings.decode_steps = 1;
+    timings.queue_ns = 3000000;
     timings.prompt_ns = 1500000;
     timings.predicted_ns = 2400000;
     const std::string timings_json =
-        "\"timings\":{\"cache_n\":1,\"prompt_n\":3,\"prompt_ms\":1.500,"
+        "\"timings\":{\"queue_ms\":3.000,\"cache_n\":1,\"prompt_n\":3,"
+        "\"prompt_ms\":1.500,"
         "\"predicted_n\":2,\"predicted_ms\":2.400,\"decode_steps\":1}";
     CHECK(json_generate_result(result, timings) ==
           "{\"tokens\":[1,2],\"logprobs\":[0,-1.5],\"finish_reason\":\"max_tokens\","
@@ -565,8 +576,8 @@ void check_output_format() {
     eos_result.finish_reason = FinishReason::Eos;
     const RequestTimings zero;
     CHECK(sse_finish_event(eos_result, zero) ==
-          "data: {\"finish_reason\":\"eos\",\"timings\":{\"cache_n\":0,"
-          "\"prompt_n\":0,\"prompt_ms\":0.000,\"predicted_n\":0,"
+          "data: {\"finish_reason\":\"eos\",\"timings\":{\"queue_ms\":0.000,"
+          "\"cache_n\":0,\"prompt_n\":0,\"prompt_ms\":0.000,\"predicted_n\":0,"
           "\"predicted_ms\":0.000,\"decode_steps\":0}}\n\n");
 }
 }  // namespace
