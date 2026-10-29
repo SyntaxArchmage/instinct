@@ -182,11 +182,15 @@ std::optional<GenerateResult> generate_speculative_stream(
 
 // Adopts a completed prompt from a previously prefilled source session and
 // decodes with this request's sampler. The caller must ensure source was
-// prefilled with exactly this prompt (the server cache compares token IDs).
-template <typename ModelT>
-std::optional<GenerateResult> generate_from_prefilled(
+// prefilled with exactly this prompt (Session::adopt_prefilled verifies the
+// token fingerprint). on_token follows generate_stream's contract: returning
+// false stops, exceptions propagate, and the result is Cancelled unless the
+// token also ended the sequence.
+template <typename ModelT, typename OnToken>
+std::optional<GenerateResult> generate_from_prefilled_stream(
     const ModelT& model, const GenerateRequest& request,
-    const Session<ModelT>& source, std::string* error = nullptr) {
+    const Session<ModelT>& source, OnToken&& on_token,
+    std::string* error = nullptr) {
     if (request.speculative) {
         if (error != nullptr) *error = "speculative does not use prefilled sessions";
         return std::nullopt;
@@ -199,7 +203,16 @@ std::optional<GenerateResult> generate_from_prefilled(
                                   error)) {
         return std::nullopt;
     }
-    return decode_prefilled(*session, request.cancel, always_continue, error);
+    return decode_prefilled(*session, request.cancel,
+                            std::forward<OnToken>(on_token), error);
+}
+
+template <typename ModelT>
+std::optional<GenerateResult> generate_from_prefilled(
+    const ModelT& model, const GenerateRequest& request,
+    const Session<ModelT>& source, std::string* error = nullptr) {
+    return generate_from_prefilled_stream(
+        model, request, source, always_continue, error);
 }
 
 // Streams each generated token through on_token as soon as it is sampled.

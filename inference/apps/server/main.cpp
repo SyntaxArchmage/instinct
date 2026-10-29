@@ -348,30 +348,52 @@ inline instinct::frontend::GenerateRequest make_request(
     return request;
 }
 
-// One-entry exact-prompt cache for non-stream n=1 generations. The source
-// session is never decoded; each request clones its KV/GDN state so the cache
-// stays reusable. Long prompts amortize the clone; short prompts skip it.
+// One-entry exact-prompt cache for n=1 generations. The source session is
+// never decoded; each request clones its KV/GDN state so the cache stays
+// reusable. Repeats amortize the clone; unique/alternating prompts pay it.
 constexpr std::size_t kDefaultPromptCacheTokens = 32768;
 
 template <typename ModelT>
 class PrefillCache {
 public:
-    bool matches(const std::vector<std::int32_t>& prompt) const {
-        return session_.has_value() && prompt_ == prompt;
+    bool matches(const std::int32_t* prompt, int prompt_len) const {
+        return session_.has_value() && prompt_.size() ==
+                   static_cast<std::size_t>(prompt_len) &&
+               std::equal(prompt_.begin(), prompt_.end(), prompt);
     }
 
     const instinct::frontend::Session<ModelT>& source() const { return *session_; }
 
     void store(instinct::frontend::Session<ModelT> session,
-               const std::vector<std::int32_t>& prompt) {
+               const std::int32_t* prompt, int prompt_len) {
         session_.emplace(std::move(session));
-        prompt_ = prompt;
+        prompt_.assign(prompt, prompt + prompt_len);
     }
 
 private:
     std::optional<instinct::frontend::Session<ModelT>> session_;
     std::vector<std::int32_t> prompt_;
 };
+
+// Returns a prefilled source for cache-eligible requests, storing it on a
+// miss. `outcome` distinguishes Failed/Cancelled/Complete; the pointer is
+// non-null only for Complete.
+template <typename ModelT>
+const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
+    const ModelT& model, const instinct::frontend::GenerateRequest& request,
+    PrefillCache<ModelT>* cache, ServerStats* stats,
+    instinct::frontend::PrefillOutcome* outcome, std::string* error) {
+    if (cache->matches(request.prompt, request.prompt_len)) {
+        ++stats->prefill_cache_hits;
+        *outcome = instinct::frontend::PrefillOutcome::Complete;
+        return &cache->source();
+    }
+    ++stats->prefill_cache_misses;
+    auto source = instinct::frontend::prefill_source(model, request, outcome, error);
+    if (*outcome != instinct::frontend::PrefillOutcome::Complete) return nullptr;
+    cache->store(std::move(*source), request.prompt, request.prompt_len);
+    return &cache->source();
+}
 
 // Bounded FIFO between connection threads and the single generation executor.
 class TaskQueue {
@@ -631,38 +653,26 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
     instinct::frontend::GenerateRequest request =
         make_request(query, prefill_chunk);
     request.cancel = make_cancel(writer, server_stopping, deadline);
+    const bool cache_eligible =
+        cache_max_tokens != 0 && !query.speculative && query.samples == 1 &&
+        query.tokens.size() <= cache_max_tokens;
     std::string error;
     bool stream_started = false;
     try {
         if (!query.stream) {
-            const bool cache_eligible =
-                cache_max_tokens != 0 && !query.speculative &&
-                query.samples == 1 && query.tokens.size() <= cache_max_tokens;
             std::optional<std::vector<instinct::frontend::GenerateResult>> results;
             if (cache_eligible) {
-                const instinct::frontend::Session<ModelT>* source = nullptr;
-                if (cache->matches(query.tokens)) {
-                    ++stats->prefill_cache_hits;
-                    source = &cache->source();
-                } else {
-                    ++stats->prefill_cache_misses;
-                    instinct::frontend::PrefillOutcome outcome =
-                        instinct::frontend::PrefillOutcome::Failed;
-                    auto source_session = instinct::frontend::prefill_source(
-                        model, request, &outcome, &error);
-                    if (outcome == instinct::frontend::PrefillOutcome::Failed) {
-                        (void)writer->send(make_error(500, error, keep_alive));
-                        return;
-                    }
-                    if (outcome == instinct::frontend::PrefillOutcome::Cancelled) {
-                        results = std::vector<instinct::frontend::GenerateResult>{
-                            instinct::frontend::cancelled_result()};
-                    } else {
-                        cache->store(std::move(*source_session), query.tokens);
-                        source = &cache->source();
-                    }
+                instinct::frontend::PrefillOutcome outcome;
+                const auto* source = acquire_prefilled_source(
+                    model, request, cache, stats, &outcome, &error);
+                if (outcome == instinct::frontend::PrefillOutcome::Failed) {
+                    (void)writer->send(make_error(500, error, keep_alive));
+                    return;
                 }
-                if (!results) {
+                if (outcome == instinct::frontend::PrefillOutcome::Cancelled) {
+                    results = std::vector<instinct::frontend::GenerateResult>{
+                        instinct::frontend::cancelled_result()};
+                } else {
                     auto result = instinct::frontend::generate_from_prefilled(
                         model, request, *source, &error);
                     if (!result) {
@@ -702,8 +712,22 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
             instinct::frontend::append_sse_token_event(event, step);
             return writer->send(std::move(event));
         };
-        const auto result = instinct::frontend::generate_stream(
-            model, request, on_token, &error);
+        std::optional<instinct::frontend::GenerateResult> result;
+        if (!cache_eligible) {
+            result = instinct::frontend::generate_stream(model, request, on_token,
+                                                         &error);
+        } else {
+            instinct::frontend::PrefillOutcome outcome;
+            const auto* source = acquire_prefilled_source(
+                model, request, cache, stats, &outcome, &error);
+            if (outcome == instinct::frontend::PrefillOutcome::Complete) {
+                result = instinct::frontend::generate_from_prefilled_stream(
+                    model, request, *source, on_token, &error);
+            } else if (outcome ==
+                       instinct::frontend::PrefillOutcome::Cancelled) {
+                result = instinct::frontend::cancelled_result();
+            }
+        }
         if (!result) {
             std::fprintf(stderr, "stream failed: %s\n", error.c_str());
             (void)writer->send("data: {\"error\":\"generation failed\"}\n\n");

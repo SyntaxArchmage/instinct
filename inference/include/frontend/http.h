@@ -320,7 +320,7 @@ struct StatsSnapshot {
     // Returned-result MTP accounting (K=1: one draft token per attempt).
     std::uint64_t speculative_drafts = 0;
     std::uint64_t speculative_accepted = 0;     // draft argmax matched main
-    std::uint64_t prefill_cache_hits = 0;        // exact-prompt non-stream n=1
+    std::uint64_t prefill_cache_hits = 0;        // exact-prompt n=1
     std::uint64_t prefill_cache_misses = 0;
     std::uint64_t scores = 0;           // score tasks started by the executor
     std::uint64_t completed = 0;        // generation outcomes
