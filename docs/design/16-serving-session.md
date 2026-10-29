@@ -123,6 +123,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   token 与主模型 argmax 一致，accept rate = accepted/drafts；失败/取消的 task 不贡献，
   所以它们不是 `generations` 的子集）、`prefill_cache_hits` /
   `prefill_cache_prefix_hits`（其中 cached prompt 是请求前缀的子集）、
+  `prefill_cache_reused_tokens`（命中的 cached prompt token 数，exact/prefix 都计）、
   `prefill_cache_misses`（prompt cache 尝试，定义见下文；hit 时请求的 `prompt_tokens`
   仍按输入计，但只 forward 未命中的 suffix）、`prefill_cache_evictions`（累计 LRU
   逐出）、`completed` /

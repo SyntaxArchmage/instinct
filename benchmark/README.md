@@ -97,22 +97,33 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 ### Server prompt-cache workload readout
 
 `benchmark/harness/server_bench.py` 是探索性 server readout（不是 gate）：启动
-`instinct-server`，用 repeat/alternate prompt 负载发 HTTP POST `/generate`（token list
-放 body，避开 64 KiB header 限制），逐请求读取 `/stats` delta 并把样本分成
-hit/miss/uncached；`--compare-cache` 依次跑 `--prefill-cache-tokens 0` 与
-`--cache-tokens`（默认 32768）。结果写 `benchmark/results/readout/`，不参与
-committed baseline；entry/budget sweep 尚未做。
+`instinct-server`，用 repeat/alternate/growth prompt 负载发 HTTP POST `/generate`
+（token list 放 body，避开 64 KiB header 限制），逐请求读取 `/stats` delta 并把样本
+分成 exact hit / prefix hit / miss / uncached / ineligible（ineligible 表示 prompt
+超过 effective cache budget，服务器不尝试缓存）；`--compare-cache` 依次跑
+`--prefill-cache-tokens 0` 与 `--cache-tokens`（默认 32768）。结果写
+`benchmark/results/readout/`，不参与 committed baseline；entry/budget sweep 尚未做。
 
 ```bash
 python3 benchmark/harness/server_bench.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
   --prompt-tokens 1024 --requests 4 --pattern alternate --compare-cache
+
+# 增长型 prompt：每次追加 1024 token，验证 prefix writeback
+python3 benchmark/harness/server_bench.py \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --prompt-tokens 1024 --suffix-tokens 1024 --requests 4 \
+  --pattern growth --compare-cache
 ```
 
-2026-10-29 H800 GPU 1 的 27B smoke（1024-token、4 个 alternate 请求）：
+2026-10-29 H800 GPU 1 的 27B smoke（1024-token base、4 个 alternate 请求）：
 cache=0 uncached median 2.85 s；cache=32768 时 hit median 0.012 s、miss median
-2.87 s、hit rate 0.5。hit 与 miss 分开统计，不把两者混成一个 median；该 readout 只用
-于观察 cache on/off，不作为 regression 判据，也不足以单独决定 entry/budget 默认值。
+2.87 s、hit rate 0.5。增长型（1024→2048→3072→4096，suffix 1024）：
+cache=0 uncached median 7.46 s；cache=32768 prefix hit median 3.19 s，miss 2.89 s，
+hit rate 0.75，且每个 prefix hit 的 `reused_tokens` 必须等于上一轮 prompt 长度
+（harness 会校验 writeback）。growth 的 hit/miss 样本长度不同，median 只用于观察
+on/off 趋势；逐请求时间在 JSON `samples` 里。hit 与 miss 分开统计，不把两者混成一个
+median；该 readout 不作为 regression 判据，也不足以单独决定 entry/budget 默认值。
 
 以上 readout 读数替代了下面手写的历史数字；历史数字保留作为优化线索，不再作为
 regression 基线。

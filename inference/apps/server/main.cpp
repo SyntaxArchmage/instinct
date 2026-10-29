@@ -154,6 +154,7 @@ struct ServerStats {
     std::atomic<std::uint64_t> speculative_accepted{0};
     std::atomic<std::uint64_t> prefill_cache_hits{0};
     std::atomic<std::uint64_t> prefill_cache_prefix_hits{0};
+    std::atomic<std::uint64_t> prefill_cache_reused_tokens{0};
     std::atomic<std::uint64_t> prefill_cache_misses{0};
     std::atomic<std::uint64_t> prefill_cache_entries{0};
     std::atomic<std::uint64_t> prefill_cache_tokens{0};
@@ -189,6 +190,7 @@ instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
     snapshot.speculative_accepted = stats.speculative_accepted.load();
     snapshot.prefill_cache_hits = stats.prefill_cache_hits.load();
     snapshot.prefill_cache_prefix_hits = stats.prefill_cache_prefix_hits.load();
+    snapshot.prefill_cache_reused_tokens = stats.prefill_cache_reused_tokens.load();
     snapshot.prefill_cache_misses = stats.prefill_cache_misses.load();
     snapshot.prefill_cache_entries = stats.prefill_cache_entries.load();
     snapshot.prefill_cache_tokens = stats.prefill_cache_tokens.load();
@@ -469,6 +471,8 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
                                          allow_prefix)) {
         ++stats->prefill_cache_hits;
         const int prefix_len = source->position();
+        stats->prefill_cache_reused_tokens.fetch_add(prefix_len,
+                                                     std::memory_order_relaxed);
         if (prefix_len < request.prompt_len) {
             ++stats->prefill_cache_prefix_hits;
             auto full = instinct::frontend::prefill_from_prefix(

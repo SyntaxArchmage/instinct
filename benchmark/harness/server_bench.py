@@ -28,6 +28,13 @@ import bench  # noqa: E402
 
 DEFAULT_SERVER = bench.ROOT / "build-cuda-release" / "inference" / "instinct-server"
 DEFAULT_CACHE_TOKENS = 32768
+CACHE_TAGS = ("hit", "prefix", "miss", "uncached", "ineligible")
+
+
+def make_prompt(start: int, count: int) -> tuple[str, int]:
+    tokens = bench.prompt_tokens({"kind": "range", "start": start,
+                                  "count": count})
+    return bench.token_csv(tokens), count
 
 
 def generate_body(tokens: str, max_new_tokens: int, samples: int) -> str:
@@ -98,7 +105,7 @@ def check_gpu_idle(hardware: dict) -> None:
         bench.fail(f"GPU is busy: {detail}", bench.EXIT_NOISY)
 
 
-def run_variant(args, cache_tokens: int, prompt_a: str, prompt_b: str,
+def run_variant(args, cache_tokens: int, prompts: list[tuple[str, int]],
                 port: int, hardware: dict) -> dict:
     check_gpu_idle(hardware)
     command = [
@@ -118,10 +125,11 @@ def run_variant(args, cache_tokens: int, prompt_a: str, prompt_b: str,
     try:
         wait_health(port, args.startup_timeout_s, process, log_path)
         initial = read_stats(port)
+        capacity_tokens = int(initial.get("prefill_cache_capacity_tokens",
+                                          cache_tokens))
         previous = initial
         samples = []
-        for index in range(args.requests):
-            tokens = prompt_a if args.pattern == "repeat" or index % 2 == 0 else prompt_b
+        for index, (tokens, prompt_len) in enumerate(prompts):
             body = generate_body(tokens, args.max_new_tokens, args.n).encode()
             started = time.monotonic()
             status, response = http_request(
@@ -134,19 +142,33 @@ def run_variant(args, cache_tokens: int, prompt_a: str, prompt_b: str,
             hits = current["prefill_cache_hits"] - previous["prefill_cache_hits"]
             misses = (current["prefill_cache_misses"] -
                       previous["prefill_cache_misses"])
+            prefixes = (current["prefill_cache_prefix_hits"] -
+                        previous["prefill_cache_prefix_hits"])
+            reused = (current["prefill_cache_reused_tokens"] -
+                      previous["prefill_cache_reused_tokens"])
             if cache_tokens == 0:
                 tag = "uncached"
             elif hits + misses == 1:
-                tag = "hit" if hits else "miss"
+                tag = "prefix" if hits and prefixes else ("hit" if hits else "miss")
+            elif prompt_len > capacity_tokens:
+                tag = "ineligible"
             else:
                 bench.fail(f"request {index} cache delta hits={hits} misses={misses}",
                            bench.EXIT_PARTIAL)
-            samples.append({"time_s": elapsed, "cache": tag})
+            if args.pattern == "growth" and tag == "prefix":
+                expected = prompts[index - 1][1]
+                if reused != expected:
+                    bench.fail(
+                        f"growth request {index} reused {reused} tokens, expected {expected}",
+                        bench.EXIT_PARTIAL)
+            samples.append({"time_s": elapsed, "cache": tag,
+                            "prompt_tokens": prompt_len,
+                            "reused_tokens": reused})
             previous = current
         after = read_stats(port)
-        hit_times = [s["time_s"] for s in samples if s["cache"] == "hit"]
-        miss_times = [s["time_s"] for s in samples if s["cache"] == "miss"]
-        uncached_times = [s["time_s"] for s in samples if s["cache"] == "uncached"]
+        times_by_tag = {tag: [] for tag in CACHE_TAGS}
+        for sample in samples:
+            times_by_tag[sample["cache"]].append(sample["time_s"])
         hits = after["prefill_cache_hits"] - initial["prefill_cache_hits"]
         misses = after["prefill_cache_misses"] - initial["prefill_cache_misses"]
         observed = after["requests"] - initial["requests"]
@@ -155,11 +177,11 @@ def run_variant(args, cache_tokens: int, prompt_a: str, prompt_b: str,
                        bench.EXIT_PARTIAL)
         return {
             "cache_tokens": cache_tokens,
+            "cache_capacity_tokens": capacity_tokens,
             "cache_enabled": cache_tokens != 0,
             "samples": samples,
-            "hit_stats": bench.median_mad(hit_times),
-            "miss_stats": bench.median_mad(miss_times),
-            "uncached_stats": bench.median_mad(uncached_times),
+            **{f"{tag}_stats": bench.median_mad(times)
+               for tag, times in times_by_tag.items()},
             "prefill_cache_hits": hits,
             "prefill_cache_misses": misses,
             "hit_rate": (hits / (hits + misses)) if (hits + misses) else None,
@@ -187,8 +209,10 @@ def main(argv=None) -> int:
     parser.add_argument("--n", type=int, default=1)
     parser.add_argument("--prefill-chunk", type=int, default=128)
     parser.add_argument("--requests", type=int, default=6)
-    parser.add_argument("--pattern", choices=("repeat", "alternate"),
+    parser.add_argument("--pattern", choices=("repeat", "alternate", "growth"),
                         default="alternate")
+    parser.add_argument("--suffix-tokens", type=int,
+                        help="growth step in tokens (default prompt-tokens)")
     parser.add_argument("--cache-tokens", type=int,
                         default=DEFAULT_CACHE_TOKENS,
                         help="cache budget per variant")
@@ -202,6 +226,8 @@ def main(argv=None) -> int:
     if (args.requests <= 0 or args.prompt_tokens <= 0 or args.n <= 0 or
             args.prefill_chunk <= 0):
         parser.error("requests, prompt-tokens, n, and prefill-chunk must be positive")
+    if args.suffix_tokens is not None and args.suffix_tokens <= 0:
+        parser.error("suffix-tokens must be positive")
     if not args.server.is_file():
         parser.error(f"server not found: {args.server}")
     if not args.model.is_file():
@@ -213,15 +239,21 @@ def main(argv=None) -> int:
         code = bench.git_info()
         model_sha = bench.model_sha256(args.model)
         build = bench.build_info(args.server, None)
-        prompt_a = bench.token_csv(bench.prompt_tokens(
-            {"kind": "range", "start": 1, "count": args.prompt_tokens}))
-        prompt_b = bench.token_csv(bench.prompt_tokens(
-            {"kind": "range", "start": 2, "count": args.prompt_tokens}))
+        base = args.prompt_tokens
+        step = args.suffix_tokens or base
+        if args.pattern == "growth":
+            prompts = [make_prompt(1, base + index * step)
+                       for index in range(args.requests)]
+        elif args.pattern == "alternate":
+            prompt_a, prompt_b = make_prompt(1, base), make_prompt(2, base)
+            prompts = [prompt_a if index % 2 == 0 else prompt_b
+                       for index in range(args.requests)]
+        else:
+            prompts = [make_prompt(1, base)] * args.requests
         budgets = ([0, args.cache_tokens] if args.compare_cache
                    else [args.cache_tokens])
         variants = [
-            run_variant(args, budget, prompt_a, prompt_b, args.port + offset,
-                        hardware)
+            run_variant(args, budget, prompts, args.port + offset, hardware)
             for offset, budget in enumerate(budgets)
         ]
         result = {
@@ -240,6 +272,7 @@ def main(argv=None) -> int:
             "seed": 0,
             "stream": False,
             "pattern": args.pattern,
+            "suffix_tokens": step if args.pattern == "growth" else None,
             "requests": args.requests,
             "variants": variants,
         }
@@ -250,11 +283,10 @@ def main(argv=None) -> int:
         for variant in variants:
             def fmt(stats):
                 return "n/a" if stats["median"] is None else f"{stats['median']:.3f}s"
+            parts = [f"{tag}={fmt(variant[f'{tag}_stats'])}"
+                     for tag in CACHE_TAGS]
             print(f"  cache={variant['cache_tokens']:>5} "
-                  f"hit={fmt(variant['hit_stats'])} "
-                  f"miss={fmt(variant['miss_stats'])} "
-                  f"uncached={fmt(variant['uncached_stats'])} "
-                  f"hit_rate={variant['hit_rate']}")
+                  f"{' '.join(parts)} hit_rate={variant['hit_rate']}")
         return bench.EXIT_OK
     except bench.BenchError as error:
         print(f"error: {error}", file=sys.stderr)
