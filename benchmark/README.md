@@ -14,7 +14,7 @@
 | `compare_throughput.sh` | matched-protocol engine vs llama.cpp throughput 对比 |
 | `suite/suite.v1.json` | versioned readout suite（smoke/standard/long、parity prompt） |
 | `harness/bench.py` | 单文件 stdlib readout：run / accept / gate / report / parity |
-| `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 readout baseline（B0 待提交） |
+| `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
 | `results/` | 输出，gitignored |
 
 ## llama.cpp 依赖
@@ -81,8 +81,13 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
   校验；accept 只接受覆盖整个 tier 的 measure run。
 - harness 自身有 stdlib unit tests：`python3 benchmark/harness/test_bench.py`（也由
   顶层 `ctest` 的 `benchmark.harness` 运行，不依赖 benchmark/llama.cpp build）。
-- B0 committed baseline 与 CI smoke gate 尚未落地；它们是 readout 的下一步（见 19
-  OPEN）。在 baseline 提交前，`run --baseline` 会以 exit 4 拒绝执行。
+- B0 baseline 已由两次 clean run accept：`smoke` 与 `standard` 两个 tier 都在
+  `baseline/expected-h800-qwen38-q4_0.json`（H800 GPU 0，2026-10-29）。
+- CI 的 GPU job 在 unit tests 后跑 smoke readout + gate；main blocking，PR advisory，
+  artifact 上传 `benchmark/results/readout/`。模型路径见 19 §6。
+- 当前 baseline（中位）：smoke 128/1K prefill 371.5/361.8 t/s、decode
+  62.60/58.30 t/s；standard 1K/4K/32K prefill 363.3/334.8/190.9 t/s、decode
+  58.35/44.12/13.51 t/s。
 
 以上 readout 读数替代了下面手写的历史数字；历史数字保留作为优化线索，不再作为
 regression 基线。

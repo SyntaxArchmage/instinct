@@ -2,20 +2,22 @@
 
 ## Context
 
-Qwen3.8-27B 的 CUDA prototype 已经能稳定跑 prefill/decode，但性能只有一堆手工脚本和
-gitignored 的 `benchmark/results/`：没有 committed baseline、没有 CI perf gate、没有
-hardware/build fingerprint、没有统计量，也没有 RSI 可以裁决的 promotion metric。
-`benchmark/README.md` 的 373 t/s prefill / 64.9 t/s decode 是历史手写读数，最新仓库里
-没有对应的结果文件；同一个 commit 的 prefill 也有 ~5% 的 run-to-run 漂移。
+Qwen3.8-27B 的 CUDA prototype 已经能稳定跑 prefill/decode；在本次 readout 之前，性能
+只有一堆手工脚本和 gitignored 的 `benchmark/results/`：没有 committed baseline、没有
+CI perf gate、没有 hardware/build fingerprint、没有统计量，也没有 RSI 可以裁决的
+promotion metric。`benchmark/README.md` 的 373 t/s prefill / 64.9 t/s decode 是历史
+手写读数，最新仓库里没有对应的结果文件；同一个 commit 的 prefill 也有 ~5% 的
+run-to-run 漂移。
 
 RSI P0（[`rsi/inference/README.md`](../../rsi/inference/README.md)）要求
 measure → store → parity → gate；[07](07-repo-layout.md) 的 I8/I9 要求每次 run 有
 manifest（commit/model/config/tier）且 promote 前过 parity + regression。当前已经落地
-measurement 侧的 suite、harness 与 manifest schema；committed baseline、CI perf gate、
-`var/rsi/` 与自动 propose 仍不存在。因此先把 measurement/readout 做成可复现的
-基础设施，再谈自动 propose。
+measurement 侧的 suite、harness、contract schema、H800 GPU 0 的 smoke/standard
+baseline 与 CI smoke gate；`var/rsi/`、自动 propose、A/B 与 promote/rollback 仍不存在。
+因此先把 measurement/readout 做成可复现的基础设施，再谈自动 propose。
 
-本文是 **analysis**：v1 的具体阈值与 baseline 需要 B0 实测后 review；未决项在 OPEN。
+本文是 **analysis**：B0 baseline 已实测并提交；具体阈值仍需更多 run 后 review，未决项
+在 OPEN。
 
 ## Proposed design (v1)
 
@@ -43,6 +45,20 @@ tier：
 | smoke | ctx-128, ctx-1024 | 3 | false | 每次 push 的 CI（约 25 s/model load 后） |
 | standard | smoke + ctx-4096 + ctx-32768 | 3 | true | B0 baseline / RSI promotion |
 | long | standard + ctx-131072 | 1 | false | manual/weekly；128K reject-only |
+
+B0（2026-10-29，H800 PCIe GPU 0，Qwen3.8-27B Q4_0，cold process，2 次 clean run
+accept）committed baseline 的中位数：
+
+| tier | case | prefill t/s | decode t/s | peak device |
+|---|---|---|---|---|
+| smoke | ctx-128 | 371.5 | 62.60 | 16.0 GiB |
+| smoke | ctx-1024 | 361.8 | 58.30 | 16.2 GiB |
+| standard | ctx-1024 | 363.3 | 58.35 | 16.2 GiB |
+| standard | ctx-4096 | 334.8 | 44.12 | 17.0 GiB |
+| standard | ctx-32768 | 190.9 | 13.51 | 24.0 GiB |
+
+这些数字来自 `baseline/expected-h800-qwen38-q4_0.json`，不是手写读数；阈值仍按
+OPEN 保持 provisional。
 
 - tier 的 `promotion` 与 case 的 `gate`/`promote` 是 suite 数据，不是 prose：
   smoke 永不 promotable；`ctx-128` 只记录/trend，不参与 gate；`ctx-131072` gate 但
@@ -138,13 +154,13 @@ Promotion 判据（机械、可重放）：
 
 ### 6. CI
 
-- 复用 `.github/workflows/ci.yml` 的 self-hosted GPU job：unit tests 后追加 smoke
-  readout + gate；main push blocking，PR advisory（`continue-on-error`），artifact 上传
-  `benchmark/results/readout/`。
-- 27B GGUF 不进 runner workspace。模型路径从 repo variable
-  `INSTINCT_BENCH_MODEL` 读取；未设置时回退到 h800-Sparkle 的
-  `$HOME/workspace/instinct/var/models/...`；两者都不存在时显式 skip（warning），
-  nightly 才应 fail（nightly 尚未接入，见 OPEN）。
+- `.github/workflows/ci.yml` 的 self-hosted GPU job 在 unit tests 后跑 smoke readout +
+  gate；main push blocking，PR advisory（`continue-on-error`），artifact 上传
+  `benchmark/results/readout/`。job 级 `concurrency` 串行化同一 H800 host 的 benchmark。
+- CI 固定 `CUDA_VISIBLE_DEVICES=0`，与 B0 baseline 的 GPU UUID 对齐。27B GGUF 不进
+  runner workspace：模型路径从 repo variable `INSTINCT_BENCH_MODEL` 读取；未设置时
+  回退到 h800-Sparkle 的 `$HOME/workspace/instinct/var/models/...`；两者都不存在时
+  显式 skip（warning），nightly 才应 fail（nightly 尚未接入，见 OPEN）。
 - standard/long 不进 per-push CI：standard 约 10–20 min，long 25–60 min；manual 或后续
   scheduled workflow。
 

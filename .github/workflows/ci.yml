@@ -44,6 +44,11 @@ jobs:
   gpu:
     name: time-consuming tests (GPU)
     runs-on: [self-hosted, linux, gpu]
+    # Benchmark runs share one physical host; serialize them so two jobs do
+    # not load the 27B model on the same GPU.
+    concurrency:
+      group: instinct-gpu-h800
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - name: Probe GPU
@@ -56,3 +61,31 @@ jobs:
         run: cmake --build build
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure --timeout 600
+      - name: Performance readout (smoke)
+        id: perf
+        # A PR's perf result is advisory; main is blocking.
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        env:
+          CUDA_VISIBLE_DEVICES: "0"
+          INSTINCT_BENCH_MODEL: ${{ vars.INSTINCT_BENCH_MODEL }}
+        run: |
+          MODEL="${INSTINCT_BENCH_MODEL:-$HOME/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf}"
+          if [ ! -f "$MODEL" ]; then
+            echo "::warning::performance model not found at $MODEL; skipping smoke readout"
+            exit 0
+          fi
+          python3 benchmark/harness/bench.py run \
+            --tier smoke \
+            --model "$MODEL" \
+            --cli build/inference/instinct-cli \
+            --build-dir build \
+            --backend cuda \
+            --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json \
+            --out benchmark/results/readout
+      - name: Upload performance readout
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-readout-${{ github.run_id }}
+          path: benchmark/results/readout
+          if-no-files-found: ignore
