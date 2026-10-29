@@ -264,6 +264,24 @@ void check_samples(const Model& model) {
         CHECK((*first)[i].logprobs == (*again)[i].logprobs);
     }
 
+    // A prefilled source can be reused for the group without another prefill.
+    instinct::frontend::PrefillOutcome outcome =
+        instinct::frontend::PrefillOutcome::Failed;
+    auto source = instinct::frontend::prefill_source(model, varied, &outcome,
+                                                     &error);
+    CHECK(outcome == instinct::frontend::PrefillOutcome::Complete);
+    CHECK(source.has_value());
+    const auto cached = generate_samples(model, varied, 3, &error, &*source);
+    CHECK(cached.has_value());
+    for (std::size_t i = 0; i < cached->size(); ++i) {
+        CHECK((*cached)[i].tokens == (*first)[i].tokens);
+    }
+    GenerateRequest single_request = varied;
+    single_request.sampling.seed = varied.sampling.seed;
+    const auto single_cached =
+        generate_samples(model, single_request, 1, &error, &*source);
+    CHECK(single_cached.has_value());
+    CHECK((*single_cached)[0].tokens == (*first)[0].tokens);
     // Shared-prefill sampling must equal a fresh generate() with the same seed:
     // the clone copies the KV/GDN state and replays the prompt penalty window.
     for (std::size_t i = 0; i < first->size(); ++i) {

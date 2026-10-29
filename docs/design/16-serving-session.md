@@ -67,8 +67,9 @@ token 也是 EOS 时按 EOS 处理。`generate_speculative_stream` / `generate_s
 `StepResult.done`；它要求
 model 暴露 `Snapshot` 与 `speculative_step`（`Model`、`DeviceModel` 都有）。
 `GenerateRequest::speculative` 在 `generate`/`generate_stream` 的共享入口选择该
-driver；`generate_samples(n>1)` 明确拒绝。`prefill_source` 创建并 prefill 一个可复用
-source；`generate_from_prefilled_stream` / `generate_from_prefilled` 通过
+driver；`generate_samples(n>1)` 明确拒绝。`generate_samples` 接受可选 prefilled
+source，供 group sampling 与 cache 共享 source；`prefill_source` 创建并 prefill 一个
+可复用 source；`generate_from_prefilled_stream` / `generate_from_prefilled` 通过
 `Session::adopt_prefilled` 从该 source decode。server 可直接持有每 request 一个
 Session 以使用 chunked prefill 与 step 级控制。
 
@@ -163,18 +164,19 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - `speculative=1` 走 §2 的 greedy MTP draft 路径；非 greedy、`n>1` 在解析期返回 400；
   该路径不走 exact-prompt cache。
   logprobs 按现有 MTP 接口固定为 0；stream 可与其他 SSE 参数组合。
-- `n=1`、非 speculative 且 prompt ≤ `--prefill-cache-tokens`（默认 32768，0 关闭）
-  的请求使用 one-entry exact-prompt cache：第一次请求 prefill 一个
-  source Session 并缓存，后续相同 token 序列通过 `Session::adopt_prefilled`（校验
-  prompt position 与 token fingerprint）克隆 KV/GDN state 后 decode；source 本身从不
-  decode，因此可反复复用。命中/未命中计入 `/stats` 的 `prefill_cache_hits` /
-  `prefill_cache_misses`。`n>1` 与 speculative 不走该 cache（n>1 的 source 在请求
-  结束时丢弃）；未命中的请求会多一次 clone 开销，unique prompt 因此略慢；两个
-  prompt 交替会 thrash。只有一组 cache，无 LRU/TTL/prefix，见
-  [11](11-prefill-forward.md) OPEN；token 上限限制常驻 state，超过则跳过 cache（不
-  逐出其它状态）。cache state 与 hit 时 clone 出的 decode state 会同时驻留，峰值约
-  为缓存 state 的两倍。stream 的 cache lookup/prefill/clone 发生在 200 + SSE header
-  之后，因此 miss 的 prefill/clone 失败是 in-band
+- 非 speculative 且 prompt ≤ `--prefill-cache-tokens`（默认 32768，0 关闭）的请求
+  使用 one-entry exact-prompt cache：第一次请求 prefill 一个 source Session 并缓存，
+  后续相同 token 序列通过 `Session::adopt_prefilled`（校验 prompt position 与 token
+  fingerprint）克隆 KV/GDN state 后 decode；source 本身从不 decode，因此可反复复用。
+  `n=1` 覆盖 stream/non-stream；`n>1` 的 non-stream group sampling 复用同一
+  prefilled source，每个 sample 仍各自 clone。n>1 的 source 复用通过
+  `generate_samples` 的 prefilled source 实现，不依赖 M4 scheduler。
+  命中/未命中计入 `/stats` 的 `prefill_cache_hits` / `prefill_cache_misses`。
+  未命中的请求会多一次 clone 开销，unique prompt 因此略慢；两个 prompt 交替会 thrash。只有一组 cache，无
+  LRU/TTL/prefix，见 [11](11-prefill-forward.md) OPEN；token 上限限制常驻 state，
+  超过则跳过 cache（不逐出其它状态）。cache state 与 hit 时 clone 出的 decode state
+  会同时驻留，峰值约为缓存 state 的两倍。stream 的 cache lookup/prefill/clone 发生在
+  200 + SSE header 之后，因此 miss 的 prefill/clone 失败是 in-band
   `data: {"error":"generation failed"}`；non-stream 则返回 500。
 - `n=1..16` 是 group sampling（best-of-n / GRPO rollout）：server 调用
   `generate_samples()` 串行跑 n 个独立 generation，sample i 使用 `seed + i`，因此固定
@@ -247,7 +249,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   返回且连接保持，拆成两次 write 的 request 正常拼帧；HTTP/1.0 响应 `Connection: close`
   后 EOF；`HTTP/2.0` 返回 400、`Content-Length: 1048577` 返回 413，均随后关闭连接；
   两次相同 1024-token prompt 的 stream/non-stream 请求，第二次 `prefill_cache_hits+1`
-  且输出一致。
+  且输出一致；两次相同 prompt 的 `n=2` 请求，第二次同样 hit 且 results 一致。
 - temperature / top-k / top-p / min-p / typical_p、logit_bias 与 penalties 的语义和
   默认值见 [12](12-sampler.md)；server 只做参数透传，`min_p=0`、`typical_p=1`、
   logit_bias 为空、`penalty_last_n=0` 时对应路径 disabled。`logit_bias` 的 token ID 在入队前按 vocab
@@ -277,9 +279,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - `position()` 由 Session 自己维护：prefill 加 seq，成功 decode 加 1；EOS、stop token
   或 max_new_tokens 结束时最后采样的 token 没有 decode，因此比 prompt+generated 少 1。
 - 只支持 token-ID；tokenizer/chat template 接入前，外部客户端不能直接给文本。
-- one-entry exact-prompt cache 只优化重复的 n=1 prompt：省一次 prefill，
-  代价是 source state 常驻（≤32K token）、每次 miss/hit 的 clone，以及两个 prompt
-  交替时 thrash；没有 LRU/TTL，也没有 prefix 复用。
+- one-entry exact-prompt cache 覆盖 n=1 stream/non-stream 与 n>1 non-stream：hit
+  省一次 prefill；n>1 每个 sample 仍各自 clone，unique-prompt group 会占用/替换
+  entry，因此预期的重复 prompt workload（eval / 固定 rollout set）才划算。代价是
+  source state 常驻（≤32K token）、n=1 miss 的 clone，以及两个 prompt 交替时
+  thrash；没有 LRU/TTL，也没有 prefix 复用。
 
 ## Rejected alternatives
 
@@ -295,7 +299,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 | speculative 归因只放 `/stats` | 进程级累计 counter 在并发下无法归因到单个 request；响应内 flat counter 才能按请求算 accept rate，且复用 `/stats` 的 key |
 | 不做 prompt cache（每次重新 prefill） | 重复 prompt 的 prefill 是主要固定成本；one-entry exact cache 是最小的 0→1 |
 | 直接上 LRU / 通用 prefix cache | 需要 block manager、eviction 与内容指纹；留给 [11](11-prefill-forward.md)/M4 |
-| 第一版 cache 覆盖 n>1 | group sampling 的 source 在请求结束时丢弃，回传/复用归属 M4 scheduler |
+| 第一版 cache 覆盖 stream 的 `n>1` | SSE 只支持单序列；`stream=1&n>1` 在解析期 400 |
 
 ## OPEN
 

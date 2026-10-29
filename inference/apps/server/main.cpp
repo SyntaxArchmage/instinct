@@ -348,7 +348,7 @@ inline instinct::frontend::GenerateRequest make_request(
     return request;
 }
 
-// One-entry exact-prompt cache for n=1 generations. The source session is
+// One-entry exact-prompt cache for generation. The source session is
 // never decoded; each request clones its KV/GDN state so the cache stays
 // reusable. Repeats amortize the clone; unique/alternating prompts pay it.
 constexpr std::size_t kDefaultPromptCacheTokens = 32768;
@@ -654,7 +654,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
         make_request(query, prefill_chunk);
     request.cancel = make_cancel(writer, server_stopping, deadline);
     const bool cache_eligible =
-        cache_max_tokens != 0 && !query.speculative && query.samples == 1 &&
+        cache_max_tokens != 0 && !query.speculative &&
         query.tokens.size() <= cache_max_tokens;
     std::string error;
     bool stream_started = false;
@@ -670,17 +670,12 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     return;
                 }
                 if (outcome == instinct::frontend::PrefillOutcome::Cancelled) {
-                    results = std::vector<instinct::frontend::GenerateResult>{
-                        instinct::frontend::cancelled_result()};
+                    results = std::vector<instinct::frontend::GenerateResult>(
+                        static_cast<std::size_t>(query.samples),
+                        instinct::frontend::cancelled_result());
                 } else {
-                    auto result = instinct::frontend::generate_from_prefilled(
-                        model, request, *source, &error);
-                    if (!result) {
-                        (void)writer->send(make_error(500, error, keep_alive));
-                        return;
-                    }
-                    results = std::vector<instinct::frontend::GenerateResult>{
-                        std::move(*result)};
+                    results = instinct::frontend::generate_samples(
+                        model, request, query.samples, &error, source);
                 }
             } else {
                 results = instinct::frontend::generate_samples(

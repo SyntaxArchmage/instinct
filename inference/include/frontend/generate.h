@@ -370,15 +370,18 @@ std::optional<GenerateResult> generate(const ModelT& model, const GenerateReques
 // Runs `samples` independent generations of the same request (best-of-n /
 // group sampling). Sample i uses seed + i, so a fixed seed reproduces the whole
 // group. Temperature 0 is rejected: it would repeat one deterministic output.
-// For samples > 1 the prompt is prefilled once and every sample clones that
-// state (Session::adopt_prefilled); samples == 1 stays on the plain generate()
-// path to avoid a pointless copy. Cancellation is checked before each sample
-// and per decode step; a cancelled sample ends early and later samples return
-// an empty Cancelled result.
+// If prefilled_source is non-null it must have been prefilled with exactly
+// request.prompt; it is borrowed, never mutated, and skips prefill (adopt
+// verifies the prompt fingerprint per sample). Otherwise the prompt is
+// prefilled once internally. Samples > 1 clone the source state per sample;
+// samples == 1 stays on the plain generate() path when no source is supplied.
+// Cancellation is checked before each sample and per decode step; a cancelled
+// sample ends early and later samples return an empty Cancelled result.
 template <typename ModelT>
 std::optional<std::vector<GenerateResult>> generate_samples(
     const ModelT& model, const GenerateRequest& request, int samples,
-    std::string* error = nullptr) {
+    std::string* error = nullptr,
+    const Session<ModelT>* prefilled_source = nullptr) {
     if (samples <= 0) {
         if (error != nullptr) *error = "samples must be positive";
         return std::nullopt;
@@ -398,22 +401,30 @@ std::optional<std::vector<GenerateResult>> generate_samples(
         return cancelled;
     }
     if (samples == 1) {
-        auto result = generate(model, request, error);
+        auto result = prefilled_source != nullptr
+                          ? generate_from_prefilled(model, request,
+                                                    *prefilled_source, error)
+                          : generate(model, request, error);
         if (!result) return std::nullopt;
         return std::vector<GenerateResult>{std::move(*result)};
     }
 
-    PrefillOutcome prefill = PrefillOutcome::Failed;
-    auto source = prefill_source(model, request, &prefill, error);
-    if (prefill == PrefillOutcome::Failed) return std::nullopt;
+    std::optional<Session<ModelT>> local_source;
+    const Session<ModelT>* source = prefilled_source;
+    if (source == nullptr) {
+        PrefillOutcome prefill = PrefillOutcome::Failed;
+        auto prefilled = prefill_source(model, request, &prefill, error);
+        if (prefill == PrefillOutcome::Failed) return std::nullopt;
+        if (prefill == PrefillOutcome::Cancelled) {
+            return std::vector<GenerateResult>(
+                static_cast<std::size_t>(samples), cancelled_result());
+        }
+        local_source.emplace(std::move(*prefilled));
+        source = &*local_source;
+    }
 
     std::vector<GenerateResult> results;
     results.reserve(static_cast<std::size_t>(samples));
-    if (prefill == PrefillOutcome::Cancelled) {
-        for (int i = 0; i < samples; ++i) results.push_back(cancelled_result());
-        return results;
-    }
-
     GenerateRequest sample = request;
     for (int i = 0; i < samples; ++i) {
         sample.sampling.seed =
