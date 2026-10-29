@@ -33,6 +33,9 @@ DEFAULT_CACHE_ENTRIES = 8
 MAX_CACHE_ENTRIES = 1024  # mirrors --prefill-cache-entries in the server
 DEFAULT_HOT_PROMPTS = 4
 CACHE_TAGS = ("hit", "prefix", "miss", "uncached", "ineligible")
+# Cache-skipped samples are pure prompt prefill; a miss is dominated by the
+# fill but still includes clone/store, so its rate is a lower bound.
+PREFILL_RATE_TAGS = ("miss", "uncached", "ineligible")
 
 
 def parse_cache_count(text: str, name: str, maximum: int) -> int:
@@ -122,14 +125,18 @@ def wait_health(port: int, deadline_s: float, process, log_path: str) -> None:
                bench.EXIT_SKIP)
 
 
+def parse_json_body(body: bytes, what: str) -> dict:
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError as error:
+        bench.fail(f"invalid {what} JSON: {error}", bench.EXIT_PARTIAL)
+
+
 def read_stats(port: int) -> dict:
     status, body = http_request(f"http://127.0.0.1:{port}/stats", 5.0)
     if status != 200:
         bench.fail(f"/stats returned {status}", bench.EXIT_PARTIAL)
-    try:
-        return json.loads(body)
-    except json.JSONDecodeError as error:
-        bench.fail(f"invalid /stats JSON: {error}", bench.EXIT_PARTIAL)
+    return parse_json_body(body, "/stats")
 
 
 def check_gpu_idle(hardware: dict) -> None:
@@ -187,6 +194,18 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             if status != 200:
                 bench.fail(f"request {index} returned {status}: {response[:200]!r}",
                            bench.EXIT_PARTIAL)
+            payload = parse_json_body(response, f"request {index} response")
+            try:
+                # n > 1: time the first sample.
+                timed = payload["results"][0] if "results" in payload else payload
+                generated_tokens = len(timed["tokens"])
+                prefill_ms = timed["prefill_ms"]
+                decode_ms = timed["decode_ms"]
+                finish_reason = timed["finish_reason"]
+                speculative = "speculative_drafts" in timed
+            except (KeyError, IndexError) as error:
+                bench.fail(f"request {index} response missing timings: {error}",
+                           bench.EXIT_PARTIAL)
             current = read_stats(port)
             hits = current["prefill_cache_hits"] - previous["prefill_cache_hits"]
             misses = (current["prefill_cache_misses"] -
@@ -224,14 +243,37 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                         f"{capacity_entries} entries / {capacity_tokens} tokens "
                         f"for {args.hot_prompts} hot prompts",
                         bench.EXIT_PARTIAL)
+            if speculative:
+                decode_steps = None  # one speculative step emits up to two tokens
+            elif finish_reason == "cancelled":
+                decode_steps = generated_tokens  # the last token was forwarded
+            else:
+                decode_steps = max(generated_tokens - 1, 0)
             samples.append({"time_s": elapsed, "cache": tag,
                             "prompt_tokens": prompt_len,
-                            "reused_tokens": reused})
+                            "reused_tokens": reused,
+                            "generated_tokens": generated_tokens,
+                            "decode_steps": decode_steps,
+                            "prefill_ms": prefill_ms,
+                            "decode_ms": decode_ms})
             previous = current
         after = previous
         times_by_tag = {tag: [] for tag in CACHE_TAGS}
+        prefill_rates = {tag: [] for tag in PREFILL_RATE_TAGS}
+        decode_rates = {tag: [] for tag in CACHE_TAGS}
         for sample in samples:
-            times_by_tag[sample["cache"]].append(sample["time_s"])
+            tag = sample["cache"]
+            times_by_tag[tag].append(sample["time_s"])
+            # Cache-skipped samples are pure prefill; a miss still includes
+            # cache fill/clone/store, so its rate is a lower bound.
+            if tag in PREFILL_RATE_TAGS and sample["prefill_ms"] > 0:
+                prefill_rates[tag].append(
+                    1000.0 * sample["prompt_tokens"] / sample["prefill_ms"])
+            # The final sampled token has no forward pass in the normal path;
+            # speculative steps are skipped because one step emits two tokens.
+            steps = sample["decode_steps"]
+            if steps and sample["decode_ms"] > 0:
+                decode_rates[tag].append(1000.0 * steps / sample["decode_ms"])
         hits = after["prefill_cache_hits"] - initial["prefill_cache_hits"]
         misses = after["prefill_cache_misses"] - initial["prefill_cache_misses"]
         evictions = (after["prefill_cache_evictions"] -
@@ -247,8 +289,12 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             "cache_capacity_entries": capacity_entries,
             "cache_enabled": cache_enabled,
             "samples": samples,
-            **{f"{tag}_stats": bench.median_mad(times)
+            **{f"{tag}_wall_s": bench.median_mad(times)
                for tag, times in times_by_tag.items()},
+            **{f"{tag}_prefill_tokens_per_s": bench.median_mad(rates)
+               for tag, rates in prefill_rates.items()},
+            **{f"{tag}_decode_tokens_per_s": bench.median_mad(rates)
+               for tag, rates in decode_rates.items()},
             "prefill_cache_hits": hits,
             "prefill_cache_misses": misses,
             "prefill_cache_evictions": evictions,
@@ -362,7 +408,7 @@ def main(argv=None) -> int:
             for offset, (budget, entries) in enumerate(specs)
         ]
         result = {
-            "schema": "instinct-server-readout.v1",
+            "schema": "instinct-server-readout.v2",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -386,15 +432,33 @@ def main(argv=None) -> int:
                            f"server-{bench.utc_stamp()}.json")
         bench.write_json(out, result)
         print(f"readout: {out}")
+
+        def fmt(stats, spec=".3f", suffix="s"):
+            return ("n/a" if stats["median"] is None
+                    else f"{stats['median']:{spec}}{suffix}")
+
         for variant in variants:
-            def fmt(stats):
-                return "n/a" if stats["median"] is None else f"{stats['median']:.3f}s"
-            parts = [f"{tag}={fmt(variant[f'{tag}_stats'])}"
+            parts = [f"{tag}={fmt(variant[f'{tag}_wall_s'])}"
                      for tag in CACHE_TAGS]
             print(f"  cache={variant['cache_tokens']:>5} "
                   f"entries={variant['cache_capacity_entries']:>4} "
                   f"{' '.join(parts)} hit_rate={variant['hit_rate']} "
                   f"evictions={variant['prefill_cache_evictions']}")
+            rates = []
+            for tag in CACHE_TAGS:
+                decode = variant[f"{tag}_decode_tokens_per_s"]
+                if tag in PREFILL_RATE_TAGS:
+                    prefill = variant[f"{tag}_prefill_tokens_per_s"]
+                    if prefill["median"] is None and decode["median"] is None:
+                        continue
+                    rate = f"{tag}:prefill={fmt(prefill, '.1f', '')}"
+                    if decode["median"] is not None:
+                        rate += f" decode={fmt(decode, '.1f', '')}"
+                    rates.append(rate)
+                elif decode["median"] is not None:
+                    rates.append(f"{tag}:decode={fmt(decode, '.1f', '')}")
+            if rates:
+                print(f"    t/s {' '.join(rates)}")
         return bench.EXIT_OK
     except bench.BenchError as error:
         print(f"error: {error}", file=sys.stderr)
