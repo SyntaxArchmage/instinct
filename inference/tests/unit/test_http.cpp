@@ -215,7 +215,9 @@ void check_stats_json() {
     StatsSnapshot zero;
     CHECK(json_stats(zero) ==
           "{\"requests\":0,\"queue_rejected\":0,\"queue_abandoned\":0,"
-          "\"generations\":0,\"scores\":0,\"completed\":0,\"cancelled\":0,"
+          "\"generations\":0,\"speculative_generations\":0,"
+          "\"speculative_drafts\":0,\"speculative_accepted\":0,"
+          "\"scores\":0,\"completed\":0,\"cancelled\":0,"
           "\"failed\":0,\"score_completed\":0,\"score_failed\":0,"
           "\"score_cancelled\":0,"
           "\"prompt_tokens\":0,\"generated_tokens\":0,\"scored_tokens\":0,"
@@ -225,6 +227,9 @@ void check_stats_json() {
     stats.queue_rejected = 4;
     stats.queue_abandoned = 5;
     stats.generations = 6;
+    stats.speculative_generations = 15;
+    stats.speculative_drafts = 16;
+    stats.speculative_accepted = 17;
     stats.scores = 7;
     stats.completed = 8;
     stats.cancelled = 9;
@@ -241,7 +246,9 @@ void check_stats_json() {
     stats.active = 11;
     CHECK(json_stats(stats) ==
           "{\"requests\":3,\"queue_rejected\":4,\"queue_abandoned\":5,"
-          "\"generations\":6,\"scores\":7,\"completed\":8,\"cancelled\":9,"
+          "\"generations\":6,\"speculative_generations\":15,"
+          "\"speculative_drafts\":16,\"speculative_accepted\":17,"
+          "\"scores\":7,\"completed\":8,\"cancelled\":9,"
           "\"failed\":10,\"score_completed\":11,\"score_failed\":12,"
           "\"score_cancelled\":13,"
           "\"prompt_tokens\":14,\"generated_tokens\":34,\"scored_tokens\":35,"

@@ -112,8 +112,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   尝试 admission 的 `/generate` + `/score` task 数；400 与线程耗尽的 503 不计）、
   `queue_rejected`（FIFO 满或关闭窗口导致的 503，按 task 计）、`queue_abandoned`
   （排队期间断连、被 executor 跳过的 task）、`generations` / `scores`（executor 开始
-  执行的 task 数，含尚未结束的）、`completed` / `cancelled` / `failed`（generation 结果；cancelled 含 client 断连与
-  deadline）、`score_completed` / `score_failed` / `score_cancelled`（score 结果；cancelled 含
+  执行的 task 数，含尚未结束的）、`speculative_generations`（其中 speculative=1 的
+  子集，task 级）、`speculative_drafts` / `speculative_accepted`（已返回 result 中的
+  MTP draft 尝试/接受数；当前 K=1，每个 attempt 是一个 draft token，accepted 表示该
+  token 与主模型 argmax 一致，accept rate = accepted/drafts；失败/取消的 task 不贡献，
+  所以它们不是 `generations` 的子集）、`completed` / `cancelled` / `failed`
+  （generation 结果；cancelled 含 client 断连与 deadline）、`score_completed` / `score_failed` / `score_cancelled`（score 结果；cancelled 含
   client 断连与 deadline）、
   `prompt_tokens`（请求的
   prompt token，prefill 取消时仍计全量；score 也计）、`generated_tokens`（实际采样出
@@ -123,7 +127,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   task）、`active`（executor 正在执行的 generation + score task 数量）。对账等式
   `requests = queue_rejected + queue_abandoned + completed + cancelled + failed +
   score_completed + score_failed + score_cancelled + queue_depth + active` 在静止状态下
-  成立；并发快照在
+  成立（`speculative_generations` 是 `generations` 的子集归因，drafts/accepted 是
+  draft-step 级的独立 counter，均不进入等式）；并发快照在
   admission→push、pop→guard 构造、active--→outcome++ 的窗口内会偏差，每个未完成
   task 贡献 1。
 - 非 stream 返回 `application/json`，finish reason 是 `eos` / `stop` / `max_tokens`

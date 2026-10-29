@@ -147,6 +147,9 @@ struct ServerStats {
     std::atomic<std::uint64_t> queue_rejected{0};
     std::atomic<std::uint64_t> queue_abandoned{0};
     std::atomic<std::uint64_t> generations{0};
+    std::atomic<std::uint64_t> speculative_generations{0};
+    std::atomic<std::uint64_t> speculative_drafts{0};
+    std::atomic<std::uint64_t> speculative_accepted{0};
     std::atomic<std::uint64_t> scores{0};
     std::atomic<std::uint64_t> completed{0};
     std::atomic<std::uint64_t> cancelled{0};
@@ -171,6 +174,9 @@ instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
     snapshot.queue_rejected = stats.queue_rejected.load();
     snapshot.queue_abandoned = stats.queue_abandoned.load();
     snapshot.generations = stats.generations.load();
+    snapshot.speculative_generations = stats.speculative_generations.load();
+    snapshot.speculative_drafts = stats.speculative_drafts.load();
+    snapshot.speculative_accepted = stats.speculative_accepted.load();
     snapshot.scores = stats.scores.load();
     snapshot.completed = stats.completed.load();
     snapshot.cancelled = stats.cancelled.load();
@@ -419,10 +425,14 @@ private:
 // cancellation paths.
 class GenerationStats : private TaskTimer {
 public:
-    GenerationStats(ServerStats* stats, std::size_t prompt_tokens)
+    GenerationStats(ServerStats* stats, std::size_t prompt_tokens,
+                    bool speculative)
         : TaskTimer(stats, &ServerStats::generation_ns), stats_(stats) {
         set_prompt(prompt_tokens);
         stats_->generations.fetch_add(1, std::memory_order_relaxed);
+        if (speculative) {
+            stats_->speculative_generations.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     ~GenerationStats() {
@@ -444,6 +454,12 @@ public:
     // tokens accumulate across group samples; a cancelled sample is sticky.
     bool finish(const instinct::frontend::GenerateResult& result) {
         generated_ += result.tokens.size();
+        if (result.speculative_drafts != 0 || result.speculative_accepted != 0) {
+            stats_->speculative_drafts.fetch_add(result.speculative_drafts,
+                                                 std::memory_order_relaxed);
+            stats_->speculative_accepted.fetch_add(result.speculative_accepted,
+                                                   std::memory_order_relaxed);
+        }
         const bool cancelled =
             result.finish_reason == instinct::frontend::FinishReason::Cancelled;
         if (cancelled) {
@@ -578,7 +594,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     int prefill_chunk, ServerStats* stats,
                     const std::atomic<bool>* server_stopping,
                     std::optional<TaskClock::time_point> deadline) {
-    GenerationStats counters(stats, query.tokens.size());
+    GenerationStats counters(stats, query.tokens.size(), query.speculative);
     using instinct::frontend::StepResult;
     instinct::frontend::GenerateRequest request =
         make_request(query, prefill_chunk);

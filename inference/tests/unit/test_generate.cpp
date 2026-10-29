@@ -513,6 +513,8 @@ void check_speculative_generate(const Model& model) {
     CHECK(spec.has_value());
     CHECK(spec->tokens == plain->tokens);
     CHECK(spec->finish_reason == plain->finish_reason);
+    CHECK(plain->speculative_drafts == 0);
+    CHECK(spec->speculative_drafts == 2);
 
     // GenerateRequest::speculative routes the shared wrappers to the MTP path.
     auto routed = plain_request;
@@ -520,6 +522,8 @@ void check_speculative_generate(const Model& model) {
     const auto routed_result = instinct::frontend::generate(model, routed, &error);
     CHECK(routed_result.has_value());
     CHECK(routed_result->tokens == spec->tokens);
+    CHECK(routed_result->speculative_drafts == spec->speculative_drafts);
+    CHECK(routed_result->speculative_accepted == spec->speculative_accepted);
     int routed_calls = 0;
     const auto routed_stream = instinct::frontend::generate_stream(
         model, routed,
@@ -539,6 +543,7 @@ void check_speculative_generate(const Model& model) {
         instinct::frontend::generate_speculative(model, odd_request, &error);
     CHECK(plain_odd.has_value() && spec_odd.has_value());
     CHECK(spec_odd->tokens == plain_odd->tokens);
+    CHECK(spec_odd->speculative_drafts == 1);
 
     // Logit bias changes greedy output, so speculative rejects it.
     auto biased_request = plain_request;

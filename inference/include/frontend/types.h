@@ -108,6 +108,10 @@ struct GenerateResult {
     std::vector<std::int32_t> tokens;  // generated only; equals logprobs in size
     std::vector<float> logprobs;
     FinishReason finish_reason = FinishReason::None;
+    // MTP accounting; zero for the plain sampler and for a speculative request
+    // that terminates before its first draft step.
+    std::size_t speculative_drafts = 0;
+    std::size_t speculative_accepted = 0;
 };
 
 struct ScoreResult {

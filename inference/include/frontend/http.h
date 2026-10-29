@@ -316,6 +316,10 @@ struct StatsSnapshot {
     std::uint64_t queue_rejected = 0;   // 503 from a full or closing FIFO
     std::uint64_t queue_abandoned = 0;  // queued tasks skipped after disconnect
     std::uint64_t generations = 0;      // generation tasks started by the executor
+    std::uint64_t speculative_generations = 0;  // subset of generations
+    // Returned-result MTP accounting (K=1: one draft token per attempt).
+    std::uint64_t speculative_drafts = 0;
+    std::uint64_t speculative_accepted = 0;     // draft argmax matched main
     std::uint64_t scores = 0;           // score tasks started by the executor
     std::uint64_t completed = 0;        // generation outcomes
     std::uint64_t cancelled = 0;
@@ -340,6 +344,11 @@ inline std::string json_stats(const StatsSnapshot& stats) {
     http_detail::append_json_uint(out, "queue_rejected", stats.queue_rejected);
     http_detail::append_json_uint(out, "queue_abandoned", stats.queue_abandoned);
     http_detail::append_json_uint(out, "generations", stats.generations);
+    http_detail::append_json_uint(out, "speculative_generations",
+                                  stats.speculative_generations);
+    http_detail::append_json_uint(out, "speculative_drafts", stats.speculative_drafts);
+    http_detail::append_json_uint(out, "speculative_accepted",
+                                  stats.speculative_accepted);
     http_detail::append_json_uint(out, "scores", stats.scores);
     http_detail::append_json_uint(out, "completed", stats.completed);
     http_detail::append_json_uint(out, "cancelled", stats.cancelled);

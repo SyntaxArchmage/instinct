@@ -223,6 +223,8 @@ std::optional<GenerateResult> generate_speculative_stream(
     };
     std::vector<std::int32_t> generated;
     std::vector<float> logprobs;
+    std::size_t drafts = 0;
+    std::size_t accepted_drafts = 0;
     generated.reserve(static_cast<std::size_t>(request.max_new_tokens));
     logprobs.reserve(static_cast<std::size_t>(request.max_new_tokens));
     FinishReason finish = FinishReason::MaxTokens;
@@ -243,6 +245,8 @@ std::optional<GenerateResult> generate_speculative_stream(
                                         tokens, &accepted, error)) {
                 return std::nullopt;
             }
+            ++drafts;
+            if (accepted) ++accepted_drafts;
         }
         for (int i = 0; i < count; ++i) {
             const std::int32_t token = tokens[i];
@@ -277,6 +281,8 @@ std::optional<GenerateResult> generate_speculative_stream(
     result.tokens = std::move(generated);
     result.logprobs = std::move(logprobs);
     result.finish_reason = finish;
+    result.speculative_drafts = drafts;
+    result.speculative_accepted = accepted_drafts;
     return result;
 }
 
