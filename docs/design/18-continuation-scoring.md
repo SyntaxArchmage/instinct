@@ -22,14 +22,28 @@ struct ScoreRequest {
     int prefill_chunk = kDefaultPrefillChunk;
 };
 
-struct ScoreResult {
-    std::vector<float> logprobs;   // one per continuation token
-    float total_logprob() const;   // double accumulation, float result
+// ScoreResult lives in frontend/types.h next to GenerateResult.
+
+struct ScoreContinuation {
+    const std::int32_t* tokens = nullptr;
+    int length = 0;
+};
+
+struct ScoreBatchRequest {
+    const std::int32_t* prompt = nullptr;
+    int prompt_len = 0;
+    const ScoreContinuation* continuations = nullptr;
+    int continuation_count = 0;   // 1..kMaxScoreContinuations (16)
+    int prefill_chunk = kDefaultPrefillChunk;
 };
 
 template <typename ModelT>
 std::optional<ScoreResult> score_continuation(
     const ModelT& model, const ScoreRequest& request, std::string* error);
+
+template <typename ModelT>
+std::optional<std::vector<ScoreResult>> score_continuations(
+    const ModelT& model, const ScoreBatchRequest& request, std::string* error);
 ```
 
 ### 2. 语义
@@ -55,16 +69,28 @@ logprob 与 total。`--score` 与 generation/sampling options 互斥（stream、
 logits/tokens dump、benchmark、speculative、seed、EOS、stop、非 greedy 采样参数），
 避免静默忽略。`--prefill-chunk` 仍生效。
 
-### 4. HTTP
+### 4. 批量打分
 
-`GET|POST /score?tokens=<prompt>&continuation=<ids>` 进入与 `/generate` 相同的 FIFO
-与单 executor（因此天然串行、共享 CUDA legacy default stream）。wire 规则、response
-schema 与统计口径见 [16](16-serving-session.md)；本 topic 只定义打分语义：raw model
-distribution、不接受 sampling 参数。token 越界或
-`prompt_len + continuation_len - 1 > context_length` 返回 400，模型失败返回 500；
+`score_continuations(model, ScoreBatchRequest)`：prompt 只 prefill 一次，所有候选
+共享同一份 prompt-row log-softmax 归一化；随后 `save_state` 一次，每个候选前
+`restore_state`（只回卷 counter 并恢复 GDN，prompt 的 KV 行保持有效，之后的 KV 行由
+下一次 forward 覆盖）。这比逐候选 `clone_state` 少复制 prompt KV。`rows` scratch 与
+prompt 归一化在候选间复用。结果顺序与输入一致；候选数上限
+`kMaxScoreContinuations=16`。单候选路径委托 `score_continuation`，不付 snapshot /
+clone。所有候选先整体校验（prompt 只扫一次），HTTP 与 frontend 共用
+`validate_score_batch_request()`。
+
+### 5. HTTP
+
+`GET|POST /score?tokens=<prompt>&continuation=<ids>[&continuation=...]` 进入与
+`/generate` 相同的 FIFO 与单 executor（因此天然串行、共享 CUDA legacy default
+stream）。重复 `continuation=` 触发批量路径（上限 16）；单候选保持单对象 schema，
+多候选返回 `{"results":[...]}`。wire 规则、response schema 与统计口径见
+[16](16-serving-session.md)；本 topic 只定义打分语义：raw model distribution、不接受
+sampling 参数。校验规则见 §2/§4，HTTP 只负责把错误映射成 400；模型失败返回 500；
 score task 没有 SSE 与 cancel。
 
-### 5. 测试
+### 6. 测试
 
 `inference/tests/unit/test_score.cpp`：
 
@@ -74,7 +100,9 @@ score task 没有 SSE 与 cancel。
 - 单 token continuation 不触发 `forward_all_logits`；20-token continuation 跨
   `kScoreChunk` 边界仍与逐前缀 reference 对齐。
 - 空指针、零长度、chunk=0、prompt/continuation 越界。
-- HTTP query/route/JSON 与 `/stats` 字段（`frontend.http`）。
+- 批量打分：多候选结果与逐候选 `score_continuation` 一致；空列表、某个候选越界、
+  超过候选上限；HTTP 重复 `continuation` key、单对象/`results` envelope 与 `/stats`
+  字段。
 
 ## Tradeoffs
 
@@ -103,5 +131,7 @@ score task 没有 SSE 与 cancel。
 
 - score 的 cancel/deadline：当前 task 一旦开始就跑到 completion，client 断连只影响
   响应写入；`ScoringStats` 也无法区分 cancelled。
-- 多 continuation / prompt-prefix 复用与 batched scoring；chunk 大小的统一调优。
+- 多候选在单个 request 内串行 clone + 打分；真正并行的 batched scoring 仍是 OPEN。
+- 跨 request 的 prompt-prefix 复用（同 request 的多候选已共享 prefill）；chunk 大小
+  的统一调优。
 - 是否需要 temperature-scaled 或截断后的 scoring（当前只做 raw）。

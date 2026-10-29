@@ -14,6 +14,7 @@ using instinct::frontend::HttpRequest;
 using instinct::frontend::json_generate_result;
 using instinct::frontend::parse_generate_query;
 using instinct::frontend::json_score_result;
+using instinct::frontend::kMaxScoreContinuations;
 using instinct::frontend::parse_http_request;
 using instinct::frontend::parse_score_query;
 using instinct::frontend::sse_finish_event;
@@ -234,7 +235,15 @@ void check_score_query() {
     const auto query = parse_score_query("tokens=1,2,3&continuation=4,5", &error);
     CHECK(query.has_value());
     CHECK(query->tokens == std::vector<std::int32_t>({1, 2, 3}));
-    CHECK(query->continuation == std::vector<std::int32_t>({4, 5}));
+    CHECK(query->continuations.size() == 1);
+    CHECK(query->continuations[0] == std::vector<std::int32_t>({4, 5}));
+
+    const auto batch =
+        parse_score_query("tokens=1&continuation=2,3&continuation=4", &error);
+    CHECK(batch.has_value());
+    CHECK(batch->continuations.size() == 2);
+    CHECK(batch->continuations[0] == std::vector<std::int32_t>({2, 3}));
+    CHECK(batch->continuations[1] == std::vector<std::int32_t>({4}));
 
     const char* invalid[] = {
         "",
@@ -242,7 +251,6 @@ void check_score_query() {
         "continuation=2",
         "tokens=&continuation=1",
         "tokens=1&continuation=",
-        "tokens=1&continuation=2&continuation=3",
         "tokens=1&tokens=2&continuation=3",
         "tokens=1&continuation=2&unknown=3",
         "tokens=1&continuation=-1",
@@ -253,8 +261,23 @@ void check_score_query() {
         CHECK(!error.empty());
     }
 
+    std::string too_many = "tokens=1";
+    for (int i = 0; i <= kMaxScoreContinuations; ++i) {
+        too_many += "&continuation=2";
+    }
+    CHECK(!parse_score_query(too_many, &error).has_value());
+    CHECK(error.find("too many continuations") != std::string::npos);
+
     CHECK(json_score_result({0.0f, -1.5f}, -1.5f) ==
           "{\"logprobs\":[0,-1.5],\"total_logprob\":-1.5}");
+
+    instinct::frontend::ScoreResult first;
+    first.logprobs = {0.0f};
+    instinct::frontend::ScoreResult second;
+    second.logprobs = {-1.5f, -2.0f};
+    CHECK(instinct::frontend::json_score_results({first, second}) ==
+          "{\"results\":[{\"logprobs\":[0],\"total_logprob\":0},"
+          "{\"logprobs\":[-1.5,-2],\"total_logprob\":-3.5}]}");
 }
 
 void check_penalty_query() {

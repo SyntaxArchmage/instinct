@@ -537,18 +537,18 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
     return result;
 }
 
-// /score?tokens=<prompt>&continuation=<ids>: teacher-forced scoring under the
-// raw model distribution. Values are plain token-ID lists like /generate.
+// /score?tokens=<prompt>&continuation=<ids>[&continuation=<ids>...]:
+// teacher-forced scoring under the raw model distribution. Repeated
+// continuation keys score several candidates after one prompt prefill.
 struct ScoreQuery {
     std::vector<std::int32_t> tokens;
-    std::vector<std::int32_t> continuation;
+    std::vector<std::vector<std::int32_t>> continuations;
 };
 
 inline std::optional<ScoreQuery> parse_score_query(std::string_view query,
                                                    std::string* error) {
     ScoreQuery result;
     bool tokens_seen = false;
-    bool continuation_seen = false;
     auto set_error = [&](const char* message) {
         if (error != nullptr) *error = message;
     };
@@ -565,11 +565,15 @@ inline std::optional<ScoreQuery> parse_score_query(std::string_view query,
                         return fail("invalid tokens");
                     }
                 } else if (key == "continuation") {
-                    if (continuation_seen) return fail("duplicate continuation");
-                    continuation_seen = true;
-                    if (!parse_tokens(value, &result.continuation)) {
+                    if (result.continuations.size() >=
+                        static_cast<std::size_t>(kMaxScoreContinuations)) {
+                        return fail("too many continuations");
+                    }
+                    std::vector<std::int32_t> tokens;
+                    if (!parse_tokens(value, &tokens)) {
                         return fail("invalid continuation");
                     }
+                    result.continuations.push_back(std::move(tokens));
                 } else {
                     return fail("unknown query key");
                 }
@@ -581,7 +585,7 @@ inline std::optional<ScoreQuery> parse_score_query(std::string_view query,
         set_error("missing tokens");
         return std::nullopt;
     }
-    if (!continuation_seen) {
+    if (result.continuations.empty()) {
         set_error("missing continuation");
         return std::nullopt;
     }
@@ -642,15 +646,48 @@ inline std::string json_generate_results(
     return out;
 }
 
-inline std::string json_score_result(const std::vector<float>& logprobs,
+inline void append_json_score_result(std::string& out,
+                                     const std::vector<float>& logprobs,
                                      float total_logprob) {
-    std::string out;
-    out.reserve(logprobs.size() * 16 + 48);
     out += "{\"logprobs\":";
     append_json_float_array(out, logprobs);
     out += ",\"total_logprob\":";
     append_float(out, total_logprob);
     out += "}";
+}
+
+inline std::string json_score_result(const std::vector<float>& logprobs,
+                                     float total_logprob) {
+    std::string out;
+    out.reserve(logprobs.size() * 16 + 48);
+    append_json_score_result(out, logprobs, total_logprob);
+    return out;
+}
+
+inline void append_json_score_result(std::string& out,
+                                     const ScoreResult& result) {
+    append_json_score_result(out, result.logprobs, result.total_logprob());
+}
+
+inline std::string json_score_result(const ScoreResult& result) {
+    std::string out;
+    out.reserve(result.logprobs.size() * 16 + 48);
+    append_json_score_result(out, result);
+    return out;
+}
+
+inline std::string json_score_results(const std::vector<ScoreResult>& results) {
+    std::size_t size = 0;
+    for (const auto& result : results) {
+        size += result.logprobs.size() * 16 + 48;
+    }
+    std::string out = "{\"results\":[";
+    out.reserve(size + 16);
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (i != 0) out += ',';
+        append_json_score_result(out, results[i]);
+    }
+    out += "]}";
     return out;
 }
 

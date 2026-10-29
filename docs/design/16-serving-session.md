@@ -89,7 +89,7 @@ schema：
 ```text
 GET  /health
 GET  /stats
-GET|POST /score?tokens=1,2,3&continuation=4,5
+GET|POST /score?tokens=1,2,3&continuation=4,5[&continuation=6,7...]
 GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
                   [&top_p=1][&min_p=0][&typical_p=1][&logit_bias=T:V,T:V]
                   [&seed=0]
@@ -113,7 +113,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   结果）、`score_completed` / `score_failed`（score 结果）、`prompt_tokens`（请求的
   prompt token，prefill 取消时仍计全量；score 也计）、`generated_tokens`（实际采样出
   的 token；`n>1` 时是各 sample 之和）、`scored_tokens`（实际打分的 continuation
-  token）、`generation_ns` / `score_ns`（executor-side 累计，不含 queue wait 与
+  token，多候选时求和）、`generation_ns` / `score_ns`（executor-side 累计，不含 queue wait 与
   writer drain；不能当作单次延迟或 TTFT）。gauge：`queue_depth`（FIFO 中尚未 pop 的
   task）、`active`（executor 正在执行的 generation + score task 数量）。对账等式
   `requests = queue_rejected + queue_abandoned + completed + cancelled + failed +
@@ -126,10 +126,13 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `{"tokens":[...],"logprobs":[...],"finish_reason":"..."}`。
 - `/score?tokens=<prompt>&continuation=<ids>` 是 continuation scoring（见
   [18](18-continuation-scoring.md)）：与 `/generate` 共用 query/body 规则、FIFO 与
-  executor，返回 `{"logprobs":[...],"total_logprob":...}`。打分使用 raw model
-  distribution，不接受 sampling 参数；prompt/continuation token 越界或
-  `prompt_len + continuation_len - 1` 超过 context_length 返回 400。score task 没有
-  SSE 与 cancel，运行中 client 断连不会中断计算（响应写失败只影响 writer）。
+  executor。重复 `continuation=` key 表示同一 prompt 下的多个候选（上限 16）：
+  prompt 只 prefill 一次，候选之间用 `save_state`/`restore_state` 回卷状态。单候选返回
+  `{"logprobs":[...],"total_logprob":...}`，多候选返回
+  `{"results":[<result>,...]}`。打分使用 raw model distribution，不接受 sampling
+  参数；每个候选分别按 token 范围与 `prompt_len + continuation_len - 1` 校验，越界返回
+  400。score task 没有 SSE 与 cancel，运行中 client 断连不会中断计算（响应写失败只
+  影响 writer）。
 - `n=1..16` 是 group sampling（best-of-n / GRPO rollout）：server 调用
   `generate_samples()` 串行跑 n 个独立 generation，sample i 使用 `seed + i`，因此固定
   seed 可复现整组。`n>1` 要求 temperature > 0（temperature 0 会重复同一 argmax，

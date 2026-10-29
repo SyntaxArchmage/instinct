@@ -8,6 +8,8 @@
 namespace instinct::frontend {
 // Upper bound on request-level samples; each one is a full generation.
 inline constexpr int kMaxGenerateSamples = 16;
+// Upper bound on continuations scored against one prompt.
+inline constexpr int kMaxScoreContinuations = 16;
 
 struct SamplingParams {
     float temperature = 1.0f;
@@ -104,6 +106,17 @@ struct GenerateResult {
     std::vector<std::int32_t> tokens;  // generated only; equals logprobs in size
     std::vector<float> logprobs;
     FinishReason finish_reason = FinishReason::None;
+};
+
+struct ScoreResult {
+    std::vector<float> logprobs;  // one per scored continuation token
+
+    // Sum in double, so callers see the same value the scorer accumulated.
+    float total_logprob() const {
+        double total = 0.0;
+        for (const float logprob : logprobs) total += logprob;
+        return static_cast<float>(total);
+    }
 };
 
 inline const char* finish_reason_name(FinishReason reason) {

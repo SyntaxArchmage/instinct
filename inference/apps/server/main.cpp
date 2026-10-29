@@ -470,6 +470,13 @@ public:
         completed_ = true;
     }
 
+    void finish_samples(
+        const std::vector<instinct::frontend::ScoreResult>& results) {
+        std::size_t scored = 0;
+        for (const auto& result : results) scored += result.logprobs.size();
+        complete(scored);
+    }
+
 private:
     ServerStats* stats_;
     std::size_t scored_ = 0;
@@ -481,24 +488,30 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
                const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
                int prefill_chunk, ServerStats* stats) {
     ScoringStats counters(stats, query.tokens.size());
-    const instinct::frontend::ScoreRequest request{
+    std::vector<instinct::frontend::ScoreContinuation> continuations;
+    continuations.reserve(query.continuations.size());
+    for (const auto& tokens : query.continuations) {
+        continuations.push_back({tokens.data(), static_cast<int>(tokens.size())});
+    }
+    const instinct::frontend::ScoreBatchRequest request{
         query.tokens.data(), static_cast<int>(query.tokens.size()),
-        query.continuation.data(), static_cast<int>(query.continuation.size()),
+        continuations.data(), static_cast<int>(continuations.size()),
         prefill_chunk};
     std::string error;
     try {
-        const auto result =
-            instinct::frontend::score_continuation(model, request, &error);
-        if (!result) {
+        const auto results =
+            instinct::frontend::score_continuations(model, request, &error);
+        if (!results) {
             (void)writer->send(make_error(500, error, keep_alive));
             return;
         }
-        counters.complete(result->logprobs.size());
-        (void)writer->send(make_response(
-            200, "application/json",
-            instinct::frontend::json_score_result(result->logprobs,
-                                                  result->total_logprob()),
-            keep_alive));
+        counters.finish_samples(*results);
+        const std::string body =
+            results->size() > 1
+                ? instinct::frontend::json_score_results(*results)
+                : instinct::frontend::json_score_result(results->front());
+        (void)writer->send(
+            make_response(200, "application/json", body, keep_alive));
     } catch (const std::exception& exception) {
         (void)writer->send(make_error(500, exception.what(), keep_alive));
     }
@@ -749,11 +762,17 @@ void handle_client(ClientConnection& client, const ModelT& model,
                     send_error(fd, 400, error, keep_alive);
                     break;
                 }
-                const instinct::frontend::ScoreRequest score_request{
-                    parsed->tokens.data(), static_cast<int>(parsed->tokens.size()),
-                    parsed->continuation.data(),
-                    static_cast<int>(parsed->continuation.size()), prefill_chunk};
-                if (!instinct::frontend::validate_score_request(
+                std::vector<instinct::frontend::ScoreContinuation> continuations;
+                continuations.reserve(parsed->continuations.size());
+                for (const auto& tokens : parsed->continuations) {
+                    continuations.push_back(
+                        {tokens.data(), static_cast<int>(tokens.size())});
+                }
+                const instinct::frontend::ScoreBatchRequest score_request{
+                    parsed->tokens.data(),
+                    static_cast<int>(parsed->tokens.size()), continuations.data(),
+                    static_cast<int>(continuations.size()), prefill_chunk};
+                if (!instinct::frontend::validate_score_batch_request(
                         score_request, model.config().vocab_size,
                         model.config().context_length, &error)) {
                     send_error(fd, 400, error, keep_alive);

@@ -110,6 +110,57 @@ void check_scoring(const Model& model, const Config& config) {
     CHECK(std::fabs(long_result->total_logprob() - long_total) < 2e-2);
 }
 
+void check_batch(const Model& model, const Config& config) {
+    const std::int32_t prompt[] = {1, 2};
+    const std::int32_t first[] = {3, 4, 5};
+    std::vector<std::int32_t> long_continuation(20);
+    for (std::size_t i = 0; i < long_continuation.size(); ++i) {
+        long_continuation[i] = static_cast<std::int32_t>(i % config.vocab_size);
+    }
+    const instinct::frontend::ScoreContinuation continuations[] = {
+        {first, 3},
+        {long_continuation.data(), static_cast<int>(long_continuation.size())}};
+    std::string error;
+    const instinct::frontend::ScoreBatchRequest batch{prompt, 2, continuations, 2};
+    const auto results =
+        instinct::frontend::score_continuations(model, batch, &error);
+    CHECK(results.has_value());
+    CHECK(results->size() == 2);
+
+    // Every batch entry must equal the standalone scorer for that continuation.
+    for (std::size_t i = 0; i < results->size(); ++i) {
+        const instinct::frontend::ScoreRequest single{
+            prompt, 2, continuations[i].tokens, continuations[i].length};
+        const auto expected = score_continuation(model, single, &error);
+        CHECK(expected.has_value());
+        CHECK((*results)[i].logprobs == expected->logprobs);
+        CHECK((*results)[i].total_logprob() == expected->total_logprob());
+    }
+
+    CHECK(!instinct::frontend::score_continuations(
+        model, instinct::frontend::ScoreBatchRequest{prompt, 2, nullptr, 0},
+        &error));
+    CHECK(!error.empty());
+
+    const std::int32_t bad[] = {
+        static_cast<std::int32_t>(config.vocab_size)};
+    const instinct::frontend::ScoreContinuation invalid[] = {{first, 3}, {bad, 1}};
+    CHECK(!instinct::frontend::score_continuations(
+        model, instinct::frontend::ScoreBatchRequest{prompt, 2, invalid, 2},
+        &error));
+    CHECK(error.find("out of range") != std::string::npos);
+
+    // Request-level continuation count is capped.
+    std::vector<instinct::frontend::ScoreContinuation> too_many(
+        instinct::frontend::kMaxScoreContinuations + 1, {first, 3});
+    CHECK(!instinct::frontend::score_continuations(
+        model,
+        instinct::frontend::ScoreBatchRequest{
+            prompt, 2, too_many.data(), static_cast<int>(too_many.size())},
+        &error));
+    CHECK(error.find("too many continuations") != std::string::npos);
+}
+
 void check_errors(const Model& model, const Config& config) {
     const std::int32_t prompt[] = {1, 2};
     const std::int32_t continuation[] = {3};
@@ -157,6 +208,7 @@ int main() {
         auto model = Model::load(*gguf, file, &error);
         CHECK(model.has_value());
         check_scoring(*model, config);
+        check_batch(*model, config);
         check_errors(*model, config);
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
