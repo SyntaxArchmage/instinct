@@ -320,6 +320,8 @@ struct StatsSnapshot {
     // Returned-result MTP accounting (K=1: one draft token per attempt).
     std::uint64_t speculative_drafts = 0;
     std::uint64_t speculative_accepted = 0;     // draft argmax matched main
+    std::uint64_t prefill_cache_hits = 0;        // exact-prompt non-stream n=1
+    std::uint64_t prefill_cache_misses = 0;
     std::uint64_t scores = 0;           // score tasks started by the executor
     std::uint64_t completed = 0;        // generation outcomes
     std::uint64_t cancelled = 0;
@@ -349,6 +351,10 @@ inline std::string json_stats(const StatsSnapshot& stats) {
     http_detail::append_json_uint(out, "speculative_drafts", stats.speculative_drafts);
     http_detail::append_json_uint(out, "speculative_accepted",
                                   stats.speculative_accepted);
+    http_detail::append_json_uint(out, "prefill_cache_hits",
+                                  stats.prefill_cache_hits);
+    http_detail::append_json_uint(out, "prefill_cache_misses",
+                                  stats.prefill_cache_misses);
     http_detail::append_json_uint(out, "scores", stats.scores);
     http_detail::append_json_uint(out, "completed", stats.completed);
     http_detail::append_json_uint(out, "cancelled", stats.cancelled);

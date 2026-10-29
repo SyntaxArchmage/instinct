@@ -301,8 +301,9 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   clone 约 64 MiB KV + 159 MB GDN ≈ 223 MB D2D copy，仍然远低于重新 prefill；每次
   clone 会重新分配 per-state buffer 并发约 130 次 blocking copy，arena / async
   reuse 与 snapshot 一起留在 OPEN。prefix cache 可以直接复用该原语。
-- paged KV / block manager、prefix cache、eviction。
-- batched decode 与 continuous batching；prefix cache 仍 OPEN（group sampling 的
+- paged KV / block manager、prefix cache、eviction；server 只在 [16](16-serving-session.md)
+  实现了 non-stream n=1、≤32K token 的 one-entry exact-prompt cache，通用 prefix
+  cache 仍 OPEN（group sampling 的
   shared-prefill 已通过 `clone_state` 落地）。
 - binding/residency 策略是否从 `Model::forward` 上移到 runtime driver；CUDA device
   residency 机制见 [08](08-kernel-module.md) OPEN。

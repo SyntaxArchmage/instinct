@@ -12,6 +12,18 @@
 #include <vector>
 
 namespace instinct::frontend {
+inline constexpr std::uint64_t kPromptHashOffset = 14695981039346656037ull;
+inline constexpr std::uint64_t kPromptHashPrime = 1099511628211ull;
+
+inline std::uint64_t hash_prompt(std::uint64_t hash, const std::int32_t* tokens,
+                                 int count) {
+    for (int i = 0; i < count; ++i) {
+        hash ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(tokens[i]));
+        hash *= kPromptHashPrime;
+    }
+    return hash;
+}
+
 // The single place that maps request-level sampling parameters onto the
 // runtime sampler, so adding a knob does not touch four positional lists.
 inline runtime::SamplerConfig sampler_config(const SamplingParams& sampling) {
@@ -60,7 +72,8 @@ public:
           stop_tokens_(stop_tokens),
           vocab_(static_cast<int>(model.config().vocab_size)),
           state_(model.new_state()),
-          logits_(static_cast<std::size_t>(vocab_)) {
+          logits_(static_cast<std::size_t>(vocab_)),
+          prompt_hash_(kPromptHashOffset) {
         if (max_new_tokens_ <= 0) {
             throw std::invalid_argument("max_new_tokens must be positive");
         }
@@ -95,6 +108,7 @@ public:
             // Prompt tokens occupy the repetition-penalty window just like
             // generated ones; llama.cpp's server does the same.
             sampler_.accept_prompt(tokens, seq);
+            prompt_hash_ = hash_prompt(prompt_hash_, tokens, seq);
         } catch (const std::exception& exception) {
             return fail(error, exception.what());
         }
@@ -118,7 +132,9 @@ public:
             return reject(error, "source prompt is not complete");
         }
         if (prompt == nullptr || prompt_len <= 0 ||
-            prompt_len != source.position_) {
+            prompt_len != source.position_ ||
+            hash_prompt(kPromptHashOffset, prompt, prompt_len) !=
+                source.prompt_hash_) {
             return reject(error, "prompt does not match source");
         }
         try {
@@ -220,6 +236,7 @@ private:
     std::vector<float> logits_;
     std::vector<std::int32_t> tokens_;
     std::vector<float> logprobs_;
+    std::uint64_t prompt_hash_;
     std::string error_;
     int position_ = 0;
     bool prompt_complete_ = false;

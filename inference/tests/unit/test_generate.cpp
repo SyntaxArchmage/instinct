@@ -508,6 +508,23 @@ void check_speculative_generate(const Model& model) {
         prompt, 3, 4, -1, instinct::frontend::kGreedySampling};
     const auto plain = instinct::frontend::generate(model, plain_request, &error);
     CHECK(plain.has_value());
+    auto source = instinct::frontend::make_session(
+        model, plain_request, plain_request.sampling, &error);
+    CHECK(source.has_value());
+    CHECK(instinct::frontend::prefill_prompt(
+        *source, prompt, 3, instinct::frontend::kDefaultPrefillChunk, &error));
+    const auto reused = instinct::frontend::generate_from_prefilled(
+        model, plain_request, *source, &error);
+    CHECK(reused.has_value());
+    CHECK(reused->tokens == plain->tokens);
+
+    const std::int32_t wrong_prompt[3] = {1, 2, 4};
+    auto destination = instinct::frontend::make_session(
+        model, plain_request, plain_request.sampling, &error);
+    CHECK(destination.has_value());
+    CHECK(!destination->adopt_prefilled(*source, wrong_prompt, 3, &error));
+    CHECK(error.find("prompt") != std::string::npos);
+
     const auto spec =
         instinct::frontend::generate_speculative(model, plain_request, &error);
     CHECK(spec.has_value());

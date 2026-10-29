@@ -84,7 +84,8 @@ plain decode），并额外打印 `speculative: drafts=/accepted=` 用于归因�
 ### 4. HTTP/SSE server
 
 `inference/apps/server/` 提供 `instinct-server --model <gguf> [--backend cpu|cuda]
-[--host 127.0.0.1] [--port 8080] [--prefill-chunk 128]`。wire format 在 `frontend/http.h`，socket loop 与
+[--host 127.0.0.1] [--port 8080] [--prefill-chunk 128]
+[--prefill-cache-tokens 32768]`。wire format 在 `frontend/http.h`，socket loop 与
 model binding 在 `apps/server`。这是 **token-ID 内部协议**，不是 OpenAI-compatible
 schema：
 
@@ -116,7 +117,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   子集，task 级）、`speculative_drafts` / `speculative_accepted`（已返回 result 中的
   MTP draft 尝试/接受数；当前 K=1，每个 attempt 是一个 draft token，accepted 表示该
   token 与主模型 argmax 一致，accept rate = accepted/drafts；失败/取消的 task 不贡献，
-  所以它们不是 `generations` 的子集）、`completed` / `cancelled` / `failed`
+  所以它们不是 `generations` 的子集）、`prefill_cache_hits` /
+  `prefill_cache_misses`（exact-prompt cache 尝试，定义见下文；hit 时请求的
+  `prompt_tokens` 仍按输入计，但不会 forward）、`completed` /
+  `cancelled` / `failed`
   （generation 结果；cancelled 含 client 断连与 deadline）、`score_completed` / `score_failed` / `score_cancelled`（score 结果；cancelled 含
   client 断连与 deadline）、
   `prompt_tokens`（请求的
@@ -154,8 +158,20 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   prefill chunk、候选之间与 scoring chunk 之间取消，返回 `cancelled=true` 的部分结果。
   client 断连时不写响应；deadline 命中且 client 在线时返回部分 `results`，计入
   `score_cancelled`。
-- `speculative=1` 走 §2 的 greedy MTP draft 路径；非 greedy、`n>1` 在解析期返回 400。
+- `speculative=1` 走 §2 的 greedy MTP draft 路径；非 greedy、`n>1` 在解析期返回 400；
+  该路径不走 exact-prompt cache。
   logprobs 按现有 MTP 接口固定为 0；stream 可与其他 SSE 参数组合。
+- non-stream、`n=1`、非 speculative 且 prompt ≤ `--prefill-cache-tokens`（默认
+  32768，0 关闭）的请求使用 one-entry exact-prompt cache：第一次请求 prefill 一个
+  source Session 并缓存，后续相同 token 序列通过 `Session::adopt_prefilled`（校验
+  prompt position 与 token fingerprint）克隆 KV/GDN state 后 decode；source 本身从不
+  decode，因此可反复复用。命中/未命中计入 `/stats` 的 `prefill_cache_hits` /
+  `prefill_cache_misses`。stream、`n>1` 与 speculative 不走该 cache（stream 的 callback
+  driver 尚未接入；n>1 的 source 在请求结束时丢弃）；未命中的请求会多一次 clone
+  开销，unique prompt 因此略慢；两个 prompt 交替会 thrash。只有一组 cache，无
+  LRU/TTL/prefix，见 [11](11-prefill-forward.md) OPEN；token 上限限制常驻 state，
+  超过则跳过 cache（不逐出其它状态）。cache state 与 hit 时 clone 出的 decode state
+  会同时驻留，峰值约为缓存 state 的两倍。
 - `n=1..16` 是 group sampling（best-of-n / GRPO rollout）：server 调用
   `generate_samples()` 串行跑 n 个独立 generation，sample i 使用 `seed + i`，因此固定
   seed 可复现整组。`n>1` 要求 temperature > 0（temperature 0 会重复同一 argmax，
@@ -255,6 +271,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - `position()` 由 Session 自己维护：prefill 加 seq，成功 decode 加 1；EOS、stop token
   或 max_new_tokens 结束时最后采样的 token 没有 decode，因此比 prompt+generated 少 1。
 - 只支持 token-ID；tokenizer/chat template 接入前，外部客户端不能直接给文本。
+- one-entry exact-prompt cache 只优化重复的 non-stream n=1 prompt：省一次 prefill，
+  代价是 source state 常驻（≤32K token）、每次 miss/hit 的 clone，以及两个 prompt
+  交替时 thrash；没有 LRU/TTL，也没有 prefix 复用。
 
 ## Rejected alternatives
 
@@ -268,6 +287,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 | 在 sampler 内屏蔽 stop token | stop 是 post-sampling 终止条件；mask 会改变采样分布，终止语义应统一在 Session/driver 层 |
 | server 直接持有 Session 跑循环以取得取消控制 | 需要复制 driver 循环并绕过 `GenerateRequest::cancel`；取消改由 request 级 predicate 表达 |
 | speculative 归因只放 `/stats` | 进程级累计 counter 在并发下无法归因到单个 request；响应内 flat counter 才能按请求算 accept rate，且复用 `/stats` 的 key |
+| 不做 prompt cache（每次重新 prefill） | 重复 prompt 的 prefill 是主要固定成本；one-entry exact cache 是最小的 0→1 |
+| 直接上 LRU / 通用 prefix cache | 需要 block manager、eviction 与内容指纹；留给 [11](11-prefill-forward.md)/M4 |
+| 第一版 cache 覆盖 stream / n>1 | stream 的 callback driver 与 n>1 的 source 回传尚未接入；先限制 non-stream n=1 |
 
 ## OPEN
 

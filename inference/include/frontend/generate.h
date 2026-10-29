@@ -103,6 +103,29 @@ std::optional<Session<ModelT>> make_session(const ModelT& model,
     }
 }
 
+// Creates a Session and prefills the request prompt. The returned session has
+// an empty generated history and is reusable as an adopt_prefilled source.
+// `outcome` lets callers distinguish failure from cancellation.
+template <typename ModelT>
+std::optional<Session<ModelT>> prefill_source(
+    const ModelT& model, const GenerateRequest& request,
+    PrefillOutcome* outcome, std::string* error = nullptr) {
+    *outcome = PrefillOutcome::Failed;
+    if (!validate_request(request, error)) return std::nullopt;
+    if (request.cancel && request.cancel()) {
+        *outcome = PrefillOutcome::Cancelled;
+        return std::nullopt;
+    }
+    auto session = make_session(model, request, request.sampling, error);
+    if (!session) return std::nullopt;
+    const PrefillOutcome prefill = prefill_prompt_cancellable(
+        *session, request.prompt, request.prompt_len, request.prefill_chunk,
+        request.cancel, error);
+    *outcome = prefill;
+    if (prefill != PrefillOutcome::Complete) return std::nullopt;
+    return session;
+}
+
 // Chunked prefill into a raw model state; only the last chunk computes logits.
 template <typename ModelT, typename StateT>
 PrefillOutcome prefill_forward_cancellable(const ModelT& model, StateT* state,
@@ -156,6 +179,28 @@ template <typename ModelT, typename OnToken>
 std::optional<GenerateResult> generate_speculative_stream(
     const ModelT& model, const GenerateRequest& request, OnToken&& on_token,
     std::string* error = nullptr);
+
+// Adopts a completed prompt from a previously prefilled source session and
+// decodes with this request's sampler. The caller must ensure source was
+// prefilled with exactly this prompt (the server cache compares token IDs).
+template <typename ModelT>
+std::optional<GenerateResult> generate_from_prefilled(
+    const ModelT& model, const GenerateRequest& request,
+    const Session<ModelT>& source, std::string* error = nullptr) {
+    if (request.speculative) {
+        if (error != nullptr) *error = "speculative does not use prefilled sessions";
+        return std::nullopt;
+    }
+    if (!validate_request(request, error)) return std::nullopt;
+    if (request.cancel && request.cancel()) return cancelled_result();
+    auto session = make_session(model, request, request.sampling, error);
+    if (!session) return std::nullopt;
+    if (!session->adopt_prefilled(source, request.prompt, request.prompt_len,
+                                  error)) {
+        return std::nullopt;
+    }
+    return decode_prefilled(*session, request.cancel, always_continue, error);
+}
 
 // Streams each generated token through on_token as soon as it is sampled.
 // Returning false from the callback stops generation; the result's
@@ -345,11 +390,8 @@ std::optional<std::vector<GenerateResult>> generate_samples(
         return std::vector<GenerateResult>{std::move(*result)};
     }
 
-    auto source = make_session(model, request, request.sampling, error);
-    if (!source) return std::nullopt;
-    const PrefillOutcome prefill = prefill_prompt_cancellable(
-        *source, request.prompt, request.prompt_len, request.prefill_chunk,
-        request.cancel, error);
+    PrefillOutcome prefill = PrefillOutcome::Failed;
+    auto source = prefill_source(model, request, &prefill, error);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
 
     std::vector<GenerateResult> results;
@@ -367,14 +409,7 @@ std::optional<std::vector<GenerateResult>> generate_samples(
             results.push_back(cancelled_result());
             continue;
         }
-        auto session = make_session(model, sample, sample.sampling, error);
-        if (!session) return std::nullopt;
-        if (!session->adopt_prefilled(*source, request.prompt, request.prompt_len,
-                                      error)) {
-            return std::nullopt;
-        }
-        auto result = decode_prefilled(*session, sample.cancel, always_continue,
-                                       error);
+        auto result = generate_from_prefilled(model, sample, *source, error);
         if (!result) return std::nullopt;
         results.push_back(std::move(*result));
     }

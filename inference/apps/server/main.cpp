@@ -74,6 +74,7 @@ void usage() {
         "  --host ADDR          default 127.0.0.1\n"
         "  --port PORT          default 8080\n"
         "  --prefill-chunk N    prompt chunk size (default 128)\n"
+        "  --prefill-cache-tokens N  max prompt tokens cached (default 32768; 0 disables)\n"
         "endpoints:\n"
         "  GET /health\n"
         "  GET /stats\n"
@@ -150,6 +151,8 @@ struct ServerStats {
     std::atomic<std::uint64_t> speculative_generations{0};
     std::atomic<std::uint64_t> speculative_drafts{0};
     std::atomic<std::uint64_t> speculative_accepted{0};
+    std::atomic<std::uint64_t> prefill_cache_hits{0};
+    std::atomic<std::uint64_t> prefill_cache_misses{0};
     std::atomic<std::uint64_t> scores{0};
     std::atomic<std::uint64_t> completed{0};
     std::atomic<std::uint64_t> cancelled{0};
@@ -177,6 +180,8 @@ instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
     snapshot.speculative_generations = stats.speculative_generations.load();
     snapshot.speculative_drafts = stats.speculative_drafts.load();
     snapshot.speculative_accepted = stats.speculative_accepted.load();
+    snapshot.prefill_cache_hits = stats.prefill_cache_hits.load();
+    snapshot.prefill_cache_misses = stats.prefill_cache_misses.load();
     snapshot.scores = stats.scores.load();
     snapshot.completed = stats.completed.load();
     snapshot.cancelled = stats.cancelled.load();
@@ -342,6 +347,31 @@ inline instinct::frontend::GenerateRequest make_request(
     request.speculative = query.speculative;
     return request;
 }
+
+// One-entry exact-prompt cache for non-stream n=1 generations. The source
+// session is never decoded; each request clones its KV/GDN state so the cache
+// stays reusable. Long prompts amortize the clone; short prompts skip it.
+constexpr std::size_t kDefaultPromptCacheTokens = 32768;
+
+template <typename ModelT>
+class PrefillCache {
+public:
+    bool matches(const std::vector<std::int32_t>& prompt) const {
+        return session_.has_value() && prompt_ == prompt;
+    }
+
+    const instinct::frontend::Session<ModelT>& source() const { return *session_; }
+
+    void store(instinct::frontend::Session<ModelT> session,
+               const std::vector<std::int32_t>& prompt) {
+        session_.emplace(std::move(session));
+        prompt_ = prompt;
+    }
+
+private:
+    std::optional<instinct::frontend::Session<ModelT>> session_;
+    std::vector<std::int32_t> prompt_;
+};
 
 // Bounded FIFO between connection threads and the single generation executor.
 class TaskQueue {
@@ -593,7 +623,9 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
                     int prefill_chunk, ServerStats* stats,
                     const std::atomic<bool>* server_stopping,
-                    std::optional<TaskClock::time_point> deadline) {
+                    std::optional<TaskClock::time_point> deadline,
+                    PrefillCache<ModelT>* cache,
+                    std::size_t cache_max_tokens) {
     GenerationStats counters(stats, query.tokens.size(), query.speculative);
     using instinct::frontend::StepResult;
     instinct::frontend::GenerateRequest request =
@@ -603,10 +635,47 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
     bool stream_started = false;
     try {
         if (!query.stream) {
-            // n == 1 is a one-element group, so all requests share the stats
-            // and response envelope; GenerateRequest carries the strategy.
-            const auto results = instinct::frontend::generate_samples(
-                model, request, query.samples, &error);
+            const bool cache_eligible =
+                cache_max_tokens != 0 && !query.speculative &&
+                query.samples == 1 && query.tokens.size() <= cache_max_tokens;
+            std::optional<std::vector<instinct::frontend::GenerateResult>> results;
+            if (cache_eligible) {
+                const instinct::frontend::Session<ModelT>* source = nullptr;
+                if (cache->matches(query.tokens)) {
+                    ++stats->prefill_cache_hits;
+                    source = &cache->source();
+                } else {
+                    ++stats->prefill_cache_misses;
+                    instinct::frontend::PrefillOutcome outcome =
+                        instinct::frontend::PrefillOutcome::Failed;
+                    auto source_session = instinct::frontend::prefill_source(
+                        model, request, &outcome, &error);
+                    if (outcome == instinct::frontend::PrefillOutcome::Failed) {
+                        (void)writer->send(make_error(500, error, keep_alive));
+                        return;
+                    }
+                    if (outcome == instinct::frontend::PrefillOutcome::Cancelled) {
+                        results = std::vector<instinct::frontend::GenerateResult>{
+                            instinct::frontend::cancelled_result()};
+                    } else {
+                        cache->store(std::move(*source_session), query.tokens);
+                        source = &cache->source();
+                    }
+                }
+                if (!results) {
+                    auto result = instinct::frontend::generate_from_prefilled(
+                        model, request, *source, &error);
+                    if (!result) {
+                        (void)writer->send(make_error(500, error, keep_alive));
+                        return;
+                    }
+                    results = std::vector<instinct::frontend::GenerateResult>{
+                        std::move(*result)};
+                }
+            } else {
+                results = instinct::frontend::generate_samples(
+                    model, request, query.samples, &error);
+            }
             if (!results) {
                 (void)writer->send(make_error(500, error, keep_alive));
                 return;
@@ -653,7 +722,9 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
 template <typename ModelT>
 void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
                   ServerStats* stats,
-                  const std::atomic<bool>* server_stopping) {
+                  const std::atomic<bool>* server_stopping,
+                  std::size_t cache_max_tokens) {
+    PrefillCache<ModelT> cache;
     while (auto task = queue->pop()) {
         // A client that disconnected while queued would waste a full task.
         if (peer_abandoned(task->writer, server_stopping)) {
@@ -664,7 +735,8 @@ void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
         if (auto* query =
                 std::get_if<instinct::frontend::GenerateQuery>(&task->payload)) {
             run_generation(model, *query, task->writer, task->keep_alive,
-                           prefill_chunk, stats, server_stopping, task->deadline);
+                           prefill_chunk, stats, server_stopping, task->deadline,
+                           &cache, cache_max_tokens);
         } else {
             run_score(model, std::get<instinct::frontend::ScoreQuery>(task->payload),
                       task->writer, task->keep_alive, prefill_chunk, stats,
@@ -890,8 +962,8 @@ void handle_client(ClientConnection& client, const ModelT& model,
 }
 
 template <typename ModelT>
-int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const char* host,
-          long port) {
+int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
+          std::size_t cache_max_tokens, const char* host, long port) {
     in_addr address{};
     if (inet_pton(AF_INET, host, &address) != 1) {
         std::fprintf(stderr, "error: invalid IPv4 host: %s\n", host);
@@ -938,8 +1010,10 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
     TaskQueue queue{kMaxQueuedGenerations};
     ServerStats stats;
     std::atomic<bool> server_stopping{false};
-    std::thread executor([&queue, &model, prefill_chunk, &stats, &server_stopping] {
-        run_executor(model, &queue, prefill_chunk, &stats, &server_stopping);
+    std::thread executor([&queue, &model, prefill_chunk, cache_max_tokens, &stats,
+                          &server_stopping] {
+        run_executor(model, &queue, prefill_chunk, &stats, &server_stopping,
+                     cache_max_tokens);
     });
     ConnectionRegistry connections;
     while (true) {
@@ -1003,6 +1077,7 @@ int main(int argc, char** argv) {
     const char* host = "127.0.0.1";
     long port = 8080;
     long prefill_chunk = instinct::frontend::kDefaultPrefillChunk;
+    long cache_tokens = static_cast<long>(kDefaultPromptCacheTokens);
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
@@ -1041,6 +1116,11 @@ int main(int argc, char** argv) {
                 usage();
                 return 2;
             }
+        } else if (std::strcmp(option, "--prefill-cache-tokens") == 0) {
+            if (!parse_long_flag(value(), 0, 1 << 20, &cache_tokens)) {
+                usage();
+                return 2;
+            }
         } else if (std::strcmp(option, "--help") == 0 || std::strcmp(option, "-h") == 0) {
             usage();
             return 0;
@@ -1074,8 +1154,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "model: %s\n", error.c_str());
                 return 1;
             }
-            return serve(*model, eos_token, static_cast<int>(prefill_chunk), host,
-                         port);
+            return serve(*model, eos_token, static_cast<int>(prefill_chunk),
+                         static_cast<std::size_t>(cache_tokens), host, port);
 #else
             std::fprintf(stderr, "error: built without CUDA support\n");
             return 2;
@@ -1088,7 +1168,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "model: %s\n", error.c_str());
             return 1;
         }
-        return serve(*model, eos_token, static_cast<int>(prefill_chunk), host, port);
+        return serve(*model, eos_token, static_cast<int>(prefill_chunk),
+                     static_cast<std::size_t>(cache_tokens), host, port);
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "error: %s\n", exception.what());
         return 1;
