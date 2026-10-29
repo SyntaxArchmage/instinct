@@ -89,13 +89,13 @@ schema：
 ```text
 GET  /health
 GET  /stats
-GET|POST /score?tokens=1,2,3&continuation=4,5[&continuation=6,7...]
+GET|POST /score?tokens=1,2,3&continuation=4,5[&continuation=6,7...][&timeout_ms=0]
 GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
                   [&top_p=1][&min_p=0][&typical_p=1][&logit_bias=T:V,T:V]
                   [&seed=0]
                   [&penalty_last_n=0][&penalty_repeat=1][&penalty_freq=0]
                   [&penalty_present=0][&n=1]
-                  [&eos=<GGUF EOS>][&stop=id,id][&stream=0]
+                  [&eos=<GGUF EOS>][&stop=id,id][&timeout_ms=0][&stream=0]
 ```
 
 - query 值是明文数字/逗号列表，不做 percent-decoding；POST body 只在 target 的 query
@@ -109,8 +109,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   尝试 admission 的 `/generate` + `/score` task 数；400 与线程耗尽的 503 不计）、
   `queue_rejected`（FIFO 满或关闭窗口导致的 503，按 task 计）、`queue_abandoned`
   （排队期间断连、被 executor 跳过的 task）、`generations` / `scores`（executor 开始
-  执行的 task 数，含尚未结束的）、`completed` / `cancelled` / `failed`（generation
-  结果）、`score_completed` / `score_failed` / `score_cancelled`（score 结果）、
+  执行的 task 数，含尚未结束的）、`completed` / `cancelled` / `failed`（generation 结果；cancelled 含 client 断连与
+  deadline）、`score_completed` / `score_failed` / `score_cancelled`（score 结果；cancelled 含
+  client 断连与 deadline）、
   `prompt_tokens`（请求的
   prompt token，prefill 取消时仍计全量；score 也计）、`generated_tokens`（实际采样出
   的 token；`n>1` 时是各 sample 之和）、`scored_tokens`（实际打分的 continuation
@@ -126,16 +127,23 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   （采样到 `stop` 列表中的 token 时停止并把它计入结果；同一 token 也是 EOS 时按
   `eos`）：
   `{"tokens":[...],"logprobs":[...],"finish_reason":"..."}`。
+- `timeout_ms` 是 request-level deadline（0 关闭，上限 24 h），从 admission 起算
+  （包含 queue wait），所有 task 走同一个 cancel predicate。deadline 只在 executor
+  调度到该 task 时检查并返回，排队中的请求不会到点即回包（没有独立 timer）。generation 超时时：非
+  stream 返回 200 + 已生成的部分 tokens、`finish_reason:"cancelled"`；stream 发
+  `finish_reason:"cancelled"` 后结束。client 仍在线时写部分响应，已断连则丢弃。
+  score 超时同样返回部分 `{"results":...}`，每个 result 带 `cancelled` 标记。
 - `/score?tokens=<prompt>&continuation=<ids>` 是 continuation scoring（见
   [18](18-continuation-scoring.md)）：与 `/generate` 共用 query/body 规则、FIFO 与
   executor。重复 `continuation=` key 表示同一 prompt 下的多个候选（上限 16）：
   prompt 只 prefill 一次，候选之间用 `save_state`/`restore_state` 回卷状态。单候选返回
-  `{"logprobs":[...],"total_logprob":...}`，多候选返回
-  `{"results":[<result>,...]}`。打分使用 raw model distribution，不接受 sampling
+  `{"logprobs":[...],"total_logprob":...,"cancelled":false}`，多候选返回
+  `{"results":[<result>,...]}`；被 deadline/断连截断的 result 为 `"cancelled":true`。打分使用 raw model distribution，不接受 sampling
   参数；每个候选分别按 token 范围与 `prompt_len + continuation_len - 1` 校验，越界返回
-  400。score task 没有 SSE；运行中 client 断连通过 `ScoreRequest::cancel` 在 prefill
-  chunk、候选之间与 scoring chunk 之间取消，返回 `cancelled=true` 的部分结果，server
-  计入 `score_cancelled` 且不写响应。
+  400。score task 没有 SSE；client 断连或 `timeout_ms` 通过 `ScoreRequest::cancel` 在
+  prefill chunk、候选之间与 scoring chunk 之间取消，返回 `cancelled=true` 的部分结果。
+  client 断连时不写响应；deadline 命中且 client 在线时返回部分 `results`，计入
+  `score_cancelled`。
 - `n=1..16` 是 group sampling（best-of-n / GRPO rollout）：server 调用
   `generate_samples()` 串行跑 n 个独立 generation，sample i 使用 `seed + i`，因此固定
   seed 可复现整组。`n>1` 要求 temperature > 0（temperature 0 会重复同一 argmax，

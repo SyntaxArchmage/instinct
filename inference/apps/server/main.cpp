@@ -162,6 +162,8 @@ struct ServerStats {
     std::atomic<int> active{0};
 };
 
+using TaskClock = std::chrono::steady_clock;
+
 instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
                                              std::size_t queue_depth) {
     instinct::frontend::StatsSnapshot snapshot;
@@ -307,7 +309,23 @@ struct QueuedTask {
     std::shared_ptr<ResponseWriter> writer;
     TaskPayload payload;
     bool keep_alive = false;
+    // Absolute deadline from admission; nullopt means no timeout.
+    std::optional<TaskClock::time_point> deadline;
 };
+
+std::optional<TaskClock::time_point> deadline_after(int timeout_ms) {
+    if (timeout_ms <= 0) return std::nullopt;
+    return TaskClock::now() + std::chrono::milliseconds(timeout_ms);
+}
+
+template <typename Query>
+QueuedTask make_task(Query query, int fd) {
+    QueuedTask task;
+    task.writer = ResponseWriter::create(fd);
+    task.deadline = deadline_after(query.timeout_ms);
+    task.payload = std::move(query);
+    return task;
+}
 
 inline instinct::frontend::GenerateRequest make_request(
     const instinct::frontend::GenerateQuery& query, int prefill_chunk) {
@@ -372,7 +390,7 @@ private:
 class TaskTimer {
 public:
     TaskTimer(ServerStats* stats, std::atomic<std::uint64_t> ServerStats::* ns)
-        : stats_(stats), ns_(ns), start_(std::chrono::steady_clock::now()) {
+        : stats_(stats), ns_(ns), start_(TaskClock::now()) {
         stats_->active.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -381,7 +399,7 @@ public:
         stats_->prompt_tokens.fetch_add(prompt_, std::memory_order_relaxed);
         (stats_->*ns_).fetch_add(static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - start_)
+                TaskClock::now() - start_)
                 .count()),
             std::memory_order_relaxed);
     }
@@ -392,7 +410,7 @@ protected:
 private:
     ServerStats* stats_;
     std::atomic<std::uint64_t> ServerStats::* ns_;
-    std::chrono::steady_clock::time_point start_;
+    TaskClock::time_point start_;
     std::size_t prompt_ = 0;
 };
 
@@ -435,10 +453,8 @@ public:
         return cancelled;
     }
 
-    bool finish_samples(const std::vector<instinct::frontend::GenerateResult>& results) {
-        bool cancelled = false;
-        for (const auto& result : results) cancelled = finish(result) || cancelled;
-        return cancelled;
+    void finish_samples(const std::vector<instinct::frontend::GenerateResult>& results) {
+        for (const auto& result : results) (void)finish(result);
     }
 
 private:
@@ -474,7 +490,7 @@ public:
         }
     }
 
-    bool finish_samples(
+    void finish_samples(
         const std::vector<instinct::frontend::ScoreResult>& results) {
         std::size_t scored = 0;
         bool cancelled = false;
@@ -484,7 +500,6 @@ public:
         }
         scored_ = scored;
         outcome_ = cancelled ? Outcome::Cancelled : Outcome::Completed;
-        return cancelled;
     }
 
 private:
@@ -503,11 +518,27 @@ bool peer_abandoned(const std::shared_ptr<ResponseWriter>& writer,
            writer->peer_gone();
 }
 
+bool task_cancelled(const std::shared_ptr<ResponseWriter>& writer,
+                    const std::atomic<bool>* server_stopping,
+                    const std::optional<TaskClock::time_point>& deadline) {
+    if (peer_abandoned(writer, server_stopping)) return true;
+    return deadline.has_value() && TaskClock::now() >= *deadline;
+}
+
+std::function<bool()> make_cancel(std::shared_ptr<ResponseWriter> writer,
+                                  const std::atomic<bool>* server_stopping,
+                                  std::optional<TaskClock::time_point> deadline) {
+    return [writer = std::move(writer), server_stopping, deadline] {
+        return task_cancelled(writer, server_stopping, deadline);
+    };
+}
+
 template <typename ModelT>
 void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
                const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
                int prefill_chunk, ServerStats* stats,
-               const std::atomic<bool>* server_stopping) {
+               const std::atomic<bool>* server_stopping,
+               std::optional<TaskClock::time_point> deadline) {
     ScoringStats counters(stats, query.tokens.size());
     std::vector<instinct::frontend::ScoreContinuation> continuations;
     continuations.reserve(query.continuations.size());
@@ -518,9 +549,7 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
         query.tokens.data(), static_cast<int>(query.tokens.size()),
         continuations.data(), static_cast<int>(continuations.size()),
         prefill_chunk};
-    request.cancel = [&writer, server_stopping] {
-        return peer_abandoned(writer, server_stopping);
-    };
+    request.cancel = make_cancel(writer, server_stopping, deadline);
     std::string error;
     try {
         const auto results =
@@ -529,7 +558,8 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
             (void)writer->send(make_error(500, error, keep_alive));
             return;
         }
-        if (counters.finish_samples(*results)) return;
+        counters.finish_samples(*results);
+        if (peer_abandoned(writer, server_stopping)) return;
         const std::string body =
             results->size() > 1
                 ? instinct::frontend::json_score_results(*results)
@@ -545,14 +575,13 @@ template <typename ModelT>
 void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery& query,
                     const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
                     int prefill_chunk, ServerStats* stats,
-                    const std::atomic<bool>* server_stopping) {
+                    const std::atomic<bool>* server_stopping,
+                    std::optional<TaskClock::time_point> deadline) {
     GenerationStats counters(stats, query.tokens.size());
     using instinct::frontend::StepResult;
     instinct::frontend::GenerateRequest request =
         make_request(query, prefill_chunk);
-    request.cancel = [&writer, server_stopping] {
-        return peer_abandoned(writer, server_stopping);
-    };
+    request.cancel = make_cancel(writer, server_stopping, deadline);
     std::string error;
     bool stream_started = false;
     try {
@@ -565,7 +594,8 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                 (void)writer->send(make_error(500, error, keep_alive));
                 return;
             }
-            if (counters.finish_samples(*results)) return;
+            counters.finish_samples(*results);
+            if (peer_abandoned(writer, server_stopping)) return;
             const std::string body =
                 results->size() > 1
                     ? instinct::frontend::json_generate_results(*results)
@@ -618,11 +648,11 @@ void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
         if (auto* query =
                 std::get_if<instinct::frontend::GenerateQuery>(&task->payload)) {
             run_generation(model, *query, task->writer, task->keep_alive,
-                           prefill_chunk, stats, server_stopping);
+                           prefill_chunk, stats, server_stopping, task->deadline);
         } else {
             run_score(model, std::get<instinct::frontend::ScoreQuery>(task->payload),
                       task->writer, task->keep_alive, prefill_chunk, stats,
-                      server_stopping);
+                      server_stopping, task->deadline);
         }
         task->writer->finish();
     }
@@ -798,10 +828,7 @@ void handle_client(ClientConnection& client, const ModelT& model,
                     break;
                 }
                 ++stats->requests;
-                QueuedTask task;
-                task.writer = ResponseWriter::create(fd);
-                task.payload = std::move(*parsed);
-                if (!admit(std::move(task), keep_alive)) return;
+                if (!admit(make_task(std::move(*parsed), fd), keep_alive)) return;
                 break;
             }
             case instinct::frontend::Route::NotFound:
@@ -828,10 +855,9 @@ void handle_client(ClientConnection& client, const ModelT& model,
                 }
                 ++stats->requests;
                 const bool response_keep_alive = keep_alive && !parsed->stream;
-                QueuedTask task;
-                task.writer = ResponseWriter::create(fd);
-                task.payload = std::move(*parsed);
-                if (!admit(std::move(task), response_keep_alive)) return;
+                if (!admit(make_task(std::move(*parsed), fd), response_keep_alive)) {
+                    return;
+                }
                 break;
             }
         }

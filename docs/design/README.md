@@ -52,5 +52,5 @@
 - multi-session scheduler / CUDA admission / streaming backpressure（见 16）？
 - tokenizer / chat template 如何包裹 Session（见 16），以及 HF `tokenizers` C ABI +
   `tokenizer.json` 依赖何时批准（见 05）？
-- continuation scoring 的 deadline、跨 request prompt-prefix 复用与并行 batched
-  scoring（见 18）？
+- continuation scoring 的跨 request prompt-prefix 复用与并行 batched scoring（见 18）？
+- 非 stream generation 的 timeout partial 响应是否加 per-sample `cancelled` 字段（见 18）？

@@ -260,6 +260,23 @@ inline bool path_accepts_post(std::string_view path) {
     return path == "/generate" || path == "/score";
 }
 
+// Shared timeout_ms grammar for /generate and /score.
+inline bool parse_timeout_ms(std::string_view value, bool* seen, int* timeout_ms,
+                             std::string* error) {
+    if (*seen) {
+        if (error != nullptr) *error = "duplicate timeout_ms";
+        return false;
+    }
+    *seen = true;
+    long parsed = 0;
+    if (!parse_integer(value, 0, kMaxTimeoutMs, &parsed)) {
+        if (error != nullptr) *error = "invalid timeout_ms";
+        return false;
+    }
+    *timeout_ms = static_cast<int>(parsed);
+    return true;
+}
+
 enum class Route {
     Health,
     Stats,
@@ -350,6 +367,7 @@ struct GenerateQuery {
     std::int32_t eos_token = -1;
     SamplingParams sampling;
     int samples = 1;
+    int timeout_ms = 0;  // 0 disables; measured from admission
     bool stream = false;
     std::vector<std::int32_t> stop_tokens;
 };
@@ -375,6 +393,7 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
     bool penalty_present_seen = false;
     bool logit_bias_seen = false;
     bool samples_seen = false;
+    bool timeout_seen = false;
     bool stream_seen = false;
     bool stop_seen = false;
 
@@ -509,6 +528,11 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
                         return fail("invalid n");
                     }
                     result.samples = static_cast<int>(parsed);
+                } else if (key == "timeout_ms") {
+                    if (!parse_timeout_ms(value, &timeout_seen, &result.timeout_ms,
+                                          error)) {
+                        return false;
+                    }
                 } else if (key == "stream") {
                     if (stream_seen) return fail("duplicate stream");
                     stream_seen = true;
@@ -545,12 +569,14 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
 struct ScoreQuery {
     std::vector<std::int32_t> tokens;
     std::vector<std::vector<std::int32_t>> continuations;
+    int timeout_ms = 0;  // 0 disables; measured from admission
 };
 
 inline std::optional<ScoreQuery> parse_score_query(std::string_view query,
                                                    std::string* error) {
     ScoreQuery result;
     bool tokens_seen = false;
+    bool timeout_seen = false;
     auto set_error = [&](const char* message) {
         if (error != nullptr) *error = message;
     };
@@ -576,6 +602,11 @@ inline std::optional<ScoreQuery> parse_score_query(std::string_view query,
                         return fail("invalid continuation");
                     }
                     result.continuations.push_back(std::move(tokens));
+                } else if (key == "timeout_ms") {
+                    if (!parse_timeout_ms(value, &timeout_seen, &result.timeout_ms,
+                                          error)) {
+                        return false;
+                    }
                 } else {
                     return fail("unknown query key");
                 }
@@ -649,31 +680,17 @@ inline std::string json_generate_results(
 }
 
 inline void append_json_score_result(std::string& out,
-                                     const std::vector<float>& logprobs,
-                                     float total_logprob) {
-    out += "{\"logprobs\":";
-    append_json_float_array(out, logprobs);
-    out += ",\"total_logprob\":";
-    append_float(out, total_logprob);
-    out += "}";
-}
-
-inline std::string json_score_result(const std::vector<float>& logprobs,
-                                     float total_logprob) {
-    std::string out;
-    out.reserve(logprobs.size() * 16 + 48);
-    append_json_score_result(out, logprobs, total_logprob);
-    return out;
-}
-
-inline void append_json_score_result(std::string& out,
                                      const ScoreResult& result) {
-    append_json_score_result(out, result.logprobs, result.total_logprob());
+    out += "{\"logprobs\":";
+    append_json_float_array(out, result.logprobs);
+    out += ",\"total_logprob\":";
+    append_float(out, result.total_logprob());
+    out += result.cancelled ? ",\"cancelled\":true}" : ",\"cancelled\":false}";
 }
 
 inline std::string json_score_result(const ScoreResult& result) {
     std::string out;
-    out.reserve(result.logprobs.size() * 16 + 48);
+    out.reserve(result.logprobs.size() * 16 + 64);
     append_json_score_result(out, result);
     return out;
 }
@@ -681,7 +698,7 @@ inline std::string json_score_result(const ScoreResult& result) {
 inline std::string json_score_results(const std::vector<ScoreResult>& results) {
     std::size_t size = 0;
     for (const auto& result : results) {
-        size += result.logprobs.size() * 16 + 48;
+        size += result.logprobs.size() * 16 + 64;
     }
     std::string out = "{\"results\":[";
     out.reserve(size + 16);

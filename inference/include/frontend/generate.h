@@ -154,6 +154,7 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
                                               OnToken&& on_token,
                                               std::string* error = nullptr) {
     if (!validate_request(request, error)) return std::nullopt;
+    if (request.cancel && request.cancel()) return cancelled_result();
     auto session = make_session(model, request, request.sampling, error);
     if (!session) return std::nullopt;
     // Intermediate prompt chunks skip the final norm and lm_head. A cancel
@@ -306,6 +307,11 @@ std::optional<std::vector<GenerateResult>> generate_samples(
         return std::nullopt;
     }
     if (!validate_request(request, error)) return std::nullopt;
+    if (request.cancel && request.cancel()) {
+        std::vector<GenerateResult> cancelled(
+            static_cast<std::size_t>(samples), cancelled_result());
+        return cancelled;
+    }
     if (samples == 1) {
         auto result = generate(model, request, error);
         if (!result) return std::nullopt;

@@ -10,6 +10,8 @@ namespace instinct::frontend {
 inline constexpr int kMaxGenerateSamples = 16;
 // Upper bound on continuations scored against one prompt.
 inline constexpr int kMaxScoreContinuations = 16;
+// Upper bound on request-level timeouts (24 hours); 0 disables.
+inline constexpr int kMaxTimeoutMs = 86400000;
 
 struct SamplingParams {
     float temperature = 1.0f;

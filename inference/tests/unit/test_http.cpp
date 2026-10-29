@@ -15,6 +15,7 @@ using instinct::frontend::json_generate_result;
 using instinct::frontend::parse_generate_query;
 using instinct::frontend::json_score_result;
 using instinct::frontend::kMaxScoreContinuations;
+using instinct::frontend::kMaxTimeoutMs;
 using instinct::frontend::parse_http_request;
 using instinct::frontend::parse_score_query;
 using instinct::frontend::sse_finish_event;
@@ -34,6 +35,7 @@ void check_valid_query() {
     const auto query = parse_generate_query(
         "tokens=1,2,3&max_new_tokens=5&temperature=0.5&top_k=10&top_p=0.9"
         "&min_p=0.1&typical_p=0.5&logit_bias=123:1.5,5:-2&seed=42"
+        "&timeout_ms=250"
         "&eos=7&stream=1",
         11, &error);
     CHECK(query.has_value());
@@ -56,6 +58,7 @@ void check_valid_query() {
     CHECK(query->sampling.seed == 42);
     CHECK(query->eos_token == 7);
     CHECK(query->samples == 1);
+    CHECK(query->timeout_ms == 250);
     CHECK(query->stream);
 
     // Group sampling is JSON-only; n > 1 with stream is rejected below.
@@ -80,6 +83,7 @@ void check_valid_query() {
     CHECK(defaults->sampling.typical_p == 1.0f);
     CHECK(defaults->sampling.logit_bias.empty());
     CHECK(defaults->samples == 1);
+    CHECK(defaults->timeout_ms == 0);
     CHECK(defaults->sampling.seed == 0);
     CHECK(!defaults->stream);
 }
@@ -235,11 +239,13 @@ void check_stats_json() {
 
 void check_score_query() {
     std::string error;
-    const auto query = parse_score_query("tokens=1,2,3&continuation=4,5", &error);
+    const auto query =
+        parse_score_query("tokens=1,2,3&continuation=4,5&timeout_ms=250", &error);
     CHECK(query.has_value());
     CHECK(query->tokens == std::vector<std::int32_t>({1, 2, 3}));
     CHECK(query->continuations.size() == 1);
     CHECK(query->continuations[0] == std::vector<std::int32_t>({4, 5}));
+    CHECK(query->timeout_ms == 250);
 
     const auto batch =
         parse_score_query("tokens=1&continuation=2,3&continuation=4", &error);
@@ -258,11 +264,18 @@ void check_score_query() {
         "tokens=1&continuation=2&unknown=3",
         "tokens=1&continuation=-1",
         "tokens=1&continuation=2&",
+        "tokens=1&continuation=2&timeout_ms=-1",
+        "tokens=1&continuation=2&timeout_ms=1&timeout_ms=2",
     };
     for (const char* text : invalid) {
         CHECK(!parse_score_query(text, &error).has_value());
         CHECK(!error.empty());
     }
+    const std::string score_over_timeout =
+        "tokens=1&continuation=2&timeout_ms=" +
+        std::to_string(kMaxTimeoutMs + 1);
+    CHECK(!parse_score_query(score_over_timeout, &error).has_value());
+    CHECK(!error.empty());
 
     std::string too_many = "tokens=1";
     for (int i = 0; i <= kMaxScoreContinuations; ++i) {
@@ -271,16 +284,20 @@ void check_score_query() {
     CHECK(!parse_score_query(too_many, &error).has_value());
     CHECK(error.find("too many continuations") != std::string::npos);
 
-    CHECK(json_score_result({0.0f, -1.5f}, -1.5f) ==
-          "{\"logprobs\":[0,-1.5],\"total_logprob\":-1.5}");
+    instinct::frontend::ScoreResult raw;
+    raw.logprobs = {0.0f, -1.5f};
+    CHECK(json_score_result(raw) ==
+          "{\"logprobs\":[0,-1.5],\"total_logprob\":-1.5,"
+          "\"cancelled\":false}");
 
     instinct::frontend::ScoreResult first;
     first.logprobs = {0.0f};
     instinct::frontend::ScoreResult second;
     second.logprobs = {-1.5f, -2.0f};
     CHECK(instinct::frontend::json_score_results({first, second}) ==
-          "{\"results\":[{\"logprobs\":[0],\"total_logprob\":0},"
-          "{\"logprobs\":[-1.5,-2],\"total_logprob\":-3.5}]}");
+          "{\"results\":[{\"logprobs\":[0],\"total_logprob\":0,"
+          "\"cancelled\":false},{\"logprobs\":[-1.5,-2],"
+          "\"total_logprob\":-3.5,\"cancelled\":false}]}");
 }
 
 void check_penalty_query() {
@@ -355,6 +372,8 @@ void check_invalid_queries() {
         "tokens=1&n=2&n=3",
         "tokens=1&n=2&stream=1",
         "tokens=1&n=2",
+        "tokens=1&timeout_ms=-1",
+        "tokens=1&timeout_ms=1&timeout_ms=2",
         "tokens=1&seed=-1",
         "tokens=1&eos=-2",
         "tokens=1&stream=2",
@@ -369,6 +388,11 @@ void check_invalid_queries() {
         CHECK(!parse_generate_query(query, 7, &error).has_value());
         CHECK(!error.empty());
     }
+    const std::string over_timeout =
+        "tokens=1&timeout_ms=" + std::to_string(kMaxTimeoutMs + 1);
+    std::string error;
+    CHECK(!parse_generate_query(over_timeout, 7, &error).has_value());
+    CHECK(!error.empty());
 }
 
 void check_output_format() {

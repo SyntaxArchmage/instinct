@@ -186,6 +186,7 @@ std::optional<ScoreResult> score_continuation(const ModelT& model,
                                 error)) {
         return std::nullopt;
     }
+    if (request.cancel && request.cancel()) return cancelled_score_result();
     const int vocab = static_cast<int>(config.vocab_size);
     auto state = model.new_state();
     std::vector<float> logits(static_cast<std::size_t>(vocab));
@@ -229,6 +230,12 @@ std::optional<std::vector<ScoreResult>> score_continuations(
         return std::vector<ScoreResult>{std::move(*result)};
     }
 
+    if (request.cancel && request.cancel()) {
+        std::vector<ScoreResult> cancelled(
+            static_cast<std::size_t>(request.continuation_count),
+            cancelled_score_result());
+        return cancelled;
+    }
     const int vocab = static_cast<int>(config.vocab_size);
     auto state = model.new_state();
     std::vector<float> logits(static_cast<std::size_t>(vocab));
