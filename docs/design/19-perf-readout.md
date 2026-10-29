@@ -226,8 +226,9 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   smoke，standard baseline 仅手动生成，long baseline 尚未 accept。
 - server prompt-cache 的 entry/budget 默认值需要什么 workload sweep（不同 prompt
   set、hit/miss 分层、warmup/repeat）后才能冻结？已有探索性 on/off、growth budget
-  sweep 与 cycle entry sweep（27B 上 4 个 hot prompts：entry < 4 全 miss，entry ≥ 4
-  命中 1/3）；更长 prompt 下 budget 区分与默认值冻结仍未做。
+  sweep、cycle entry sweep 与 budget×entry matrix（27B、4 个 hot prompts：budget
+  2048/entries 2、2048/4、4096/2 全 miss，4096/4 命中 1/3；两个 capacity 必须同时
+  足够）；更长 prompt 下的 budget 区分、warmup/repeat 分层与默认值冻结仍未做。
 - eval-result 驱动的自动 promote/rollback 状态机、`Eval-Run:` commit trailer，以及
   候选 config 的写入/回滚。
 - `readout-run.v1` / `readout-gate.v1` / `readout-parity.v1` 目前是 benchmark 私有

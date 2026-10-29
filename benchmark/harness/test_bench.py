@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for bench.py using synthetic run/baseline records."""
+"""Unit tests for the benchmark harness (bench.py and server_bench.py)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
+import server_bench  # noqa: E402
 
 
 def stats(median, mad=0.0, n=3):
@@ -379,6 +380,33 @@ class ManifestTest(unittest.TestCase):
         errors = []
         bench._validate(manifest, schema, "manifest", errors)
         self.assertTrue(any("file_sha256" in error for error in errors))
+
+
+class PlanVariantsTest(unittest.TestCase):
+    def test_defaults(self):
+        self.assertEqual(server_bench.plan_variants(None, None, None, False),
+                         [(server_bench.DEFAULT_CACHE_TOKENS, None)])
+
+    def test_entries_sweep_keeps_default_budget(self):
+        self.assertEqual(
+            server_bench.plan_variants(None, None, [2, 4], False),
+            [(server_bench.DEFAULT_CACHE_TOKENS, 2),
+             (server_bench.DEFAULT_CACHE_TOKENS, 4)])
+
+    def test_matrix_expands_both_axes(self):
+        self.assertEqual(
+            server_bench.plan_variants(None, [2048, 4096], [2, 4], False),
+            [(2048, 2), (2048, 4), (4096, 2), (4096, 4)])
+
+    def test_compare_cache_adds_one_disabled_variant(self):
+        self.assertEqual(
+            server_bench.plan_variants(None, [4096], [2, 4], True),
+            [(0, 2), (4096, 2), (4096, 4)])
+
+    def test_disabled_specs_collapse(self):
+        self.assertEqual(
+            server_bench.plan_variants(None, [0, 4096], [0, 4], False),
+            [(0, 0), (4096, 4)])
 
 
 if __name__ == "__main__":

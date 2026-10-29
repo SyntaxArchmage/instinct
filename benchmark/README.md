@@ -102,17 +102,15 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 `/generate`
 （token list 放 body，避开 64 KiB header 限制），逐请求读取 `/stats` delta 并把样本
 分成 exact hit / prefix hit / miss / uncached / ineligible（ineligible 表示 prompt
-超过 effective cache budget，服务器不尝试缓存）。budget 解析规则：给出
-`--cache-budgets` 时以它为准（0 = cache disabled），否则用 `--cache-tokens`
-（默认 32768）；`--compare-cache` 只在 0 不在列表时补一档 0。`--cache-tokens` 与
-`--cache-budgets`、`--cache-budgets` 与 `--cache-entries` 不能同时给出（各自报
-usage error）；`--cache-tokens` 可与 `--cache-entries` 组合，用来固定 budget 扫
-entry。budget sweep 时 entry 上限停在 server 默认值。`--cache-entries` 单独扫
-entry 上限（0 = cache disabled）；`cycle` pattern 用 `--hot-prompts` 个不同 prompt
-循环，校验每个请求的 hit/miss tag（`min(entries, budget / prompt_len)` 决定能否同时
-放下所有 hot prompts；evictions 只记录）。结果写
-`benchmark/results/readout/`，不参与 committed baseline；多热 workload 的 budget
-区分仍是初步的。
+超过 effective cache budget，服务器不尝试缓存）。cache 分辨率：budget axis 来自
+`--cache-budgets`，否则 `--cache-tokens`（默认 32768），两者不能同时给出；entry
+axis 来自 `--cache-entries`，否则 server 默认值（8）。两个 axis 同时给出时跑
+budget × entry **matrix**，单值 axis 就是固定一档。`--compare-cache` 保证最终至少
+有一档 cache disabled，等价档（任一 cap 为 0）只起一次 server。`cycle` pattern 用
+`--hot-prompts` 个不同 prompt 循环，校验每个请求的 hit/miss tag
+（`min(entries, budget / prompt_len)` 决定能否同时放下所有 hot prompts；evictions
+只记录）。结果写 `benchmark/results/readout/`，不参与 committed baseline；多热
+workload 的 budget 区分仍是初步的。
 
 ```bash
 python3 benchmark/harness/server_bench.py \
@@ -137,6 +135,12 @@ python3 benchmark/harness/server_bench.py \
   --prompt-tokens 1024 --requests 6 --pattern cycle --hot-prompts 4 \
   --cache-entries 1,2,4,8
 
+# budget × entry matrix（2048/4096 × 2/4）
+python3 benchmark/harness/server_bench.py \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --prompt-tokens 1024 --requests 6 --pattern cycle --hot-prompts 4 \
+  --cache-budgets 2048,4096 --cache-entries 2,4
+
 # server 侧 timing/rate（decode rate 需要 max_new_tokens >= 2）
 python3 benchmark/harness/server_bench.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
@@ -160,6 +164,11 @@ median 7.36 s；4096/8192/32768 均为 prefix hit 3.18 s、miss 2.88 s、hit rat
 32768）：entry 1/2 → 全 miss、hit rate 0、evictions 5/4；entry 4/8 → 4 miss + 2 hit、
 hit rate 0.333、evictions 0。entry 上限低于 hot prompt 数时 LRU 在命中前就逐出，
 符合预期；harness 会按 hot prompt 数与 capacity 校验每个请求的 hit/miss tag。
+2026-10-30 的 cycle budget × entry matrix（4 hot prompts、6 请求）：
+budget 2048/entries 2、2048/4、4096/2 均全 miss（hit rate 0、evictions 4）；
+4096/4 为 4 miss + 2 hit（hit rate 0.333、evictions 0）。2048 的 budget 放不下
+4 个 1024-token prompt，entry 加到 4 无帮助；4096 下 entry=2 仍不够。这四个点与
+`min(entries, budget / prompt_len)` 一致；两个 capacity 必须同时足够。
 2026-10-29 的 server timing readout（1024 prompt、8 new tokens、4 个 alternate 请求、
 `--compare-cache`）：cache=0 时 uncached prefill **363.5 t/s**、decode **57.0 t/s**；
 cache=32768 时 miss prefill **360.3 t/s**（含 cache fill 与 clone，是 lower bound）、

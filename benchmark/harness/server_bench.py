@@ -76,6 +76,23 @@ def variant_key(budget: int, entries: int | None) -> tuple | str:
     return budget, effective
 
 
+def plan_variants(cache_tokens: int | None, cache_budgets: list[int] | None,
+                  cache_entries: list[int] | None,
+                  compare_cache: bool) -> list[tuple[int, int | None]]:
+    """Expands the cache sweep axes into variants. A None entry limit means the
+    server default; all cache-disabled specs collapse to one server startup."""
+    tokens = DEFAULT_CACHE_TOKENS if cache_tokens is None else cache_tokens
+    budgets = cache_budgets if cache_budgets is not None else [tokens]
+    entries = cache_entries if cache_entries is not None else [None]
+    if compare_cache:
+        budgets = [0, *budgets]
+    specs = [(budget, entry) for budget in budgets for entry in entries]
+    unique = {}
+    for spec in specs:
+        unique.setdefault(variant_key(*spec), spec)
+    return list(unique.values())
+
+
 def make_prompt(start: int, count: int) -> tuple[str, int]:
     tokens = bench.prompt_tokens({"kind": "range", "start": start,
                                   "count": count})
@@ -336,13 +353,13 @@ def main(argv=None) -> int:
                         help="add a cache-disabled (0) variant")
     parser.add_argument("--cache-budgets", type=parse_cache_budgets,
                         help="comma-separated cache budgets to sweep, e.g. "
-                             "0,4096,32768 (0 disables); entry limit stays at "
-                             "the server default; conflicts with "
-                             "--cache-tokens and --cache-entries")
+                             "0,4096,32768 (0 disables); combines with "
+                             "--cache-entries as a matrix; conflicts with "
+                             "--cache-tokens")
     parser.add_argument("--cache-entries", type=parse_cache_entry_list,
                         help="comma-separated entry limits to sweep, e.g. "
-                             "1,2,4,8 (0 disables); conflicts with "
-                             "--cache-budgets")
+                             "1,2,4,8 (0 disables); combines with "
+                             "--cache-budgets as a matrix")
     parser.add_argument("--port", type=int, default=18180)
     parser.add_argument("--startup-timeout-s", type=float, default=180.0)
     parser.add_argument("--request-timeout-s", type=float, default=600.0)
@@ -357,24 +374,10 @@ def main(argv=None) -> int:
         parser.error("hot-prompts must be positive")
     if args.pattern != "cycle" and args.hot_prompts != DEFAULT_HOT_PROMPTS:
         parser.error("--hot-prompts requires --pattern cycle")
-    if args.cache_budgets is not None:
-        if args.cache_tokens is not None:
-            parser.error("--cache-tokens and --cache-budgets are mutually exclusive")
-        if args.cache_entries is not None:
-            parser.error("--cache-entries and --cache-budgets are separate sweeps")
-    tokens = (DEFAULT_CACHE_TOKENS if args.cache_tokens is None
-              else args.cache_tokens)
-    if args.cache_entries is not None:
-        specs = [(tokens, entries) for entries in args.cache_entries]
-    else:
-        budgets = (args.cache_budgets if args.cache_budgets is not None
-                   else [tokens])
-        specs = [(budget, None) for budget in budgets]
-    if args.compare_cache:
-        specs = [(0, specs[0][1]), *specs]
-    # Keep one disabled variant instead of paying another server startup for
-    # an equivalent zero-budget or zero-entry spec.
-    specs = list({variant_key(*item): item for item in specs}.values())
+    if args.cache_budgets is not None and args.cache_tokens is not None:
+        parser.error("--cache-tokens and --cache-budgets are mutually exclusive")
+    specs = plan_variants(args.cache_tokens, args.cache_budgets,
+                          args.cache_entries, args.compare_cache)
     if not args.server.is_file():
         parser.error(f"server not found: {args.server}")
     if not args.model.is_file():
