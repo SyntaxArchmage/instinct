@@ -265,12 +265,15 @@ std::optional<GenerateResult> decode_prefilled(Session<ModelT>& session,
                                                OnToken&& on_token,
                                                std::string* error = nullptr) {
     std::uint64_t decode_ns = 0;
+    std::uint32_t decode_steps = 0;
     while (!session.finished()) {
         if (cancel && cancel()) break;
         StepResult step;
         const auto started = std::chrono::steady_clock::now();
         if (!session.step(&step, error)) return std::nullopt;
         decode_ns += elapsed_ns(started);
+        // A terminal token is sampled from the current logits and not decoded.
+        if (!step.done) ++decode_steps;
         if (!on_token(step)) break;
     }
     GenerateResult result;
@@ -279,6 +282,7 @@ std::optional<GenerateResult> decode_prefilled(Session<ModelT>& session,
     result.finish_reason = session.finished() ? session.finish_reason()
                                                : FinishReason::Cancelled;
     result.decode_ns = decode_ns;
+    result.decode_steps = decode_steps;
     return result;
 }
 
@@ -492,6 +496,7 @@ std::optional<GenerateResult> speculative_decode(
     result.finish_reason = finish;
     result.speculative = SpeculativeCounts{drafts, accepted_drafts};
     result.decode_ns = decode_ns;
+    result.decode_steps = static_cast<std::uint32_t>(drafts);
     return result;
 }
 

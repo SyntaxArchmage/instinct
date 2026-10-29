@@ -423,6 +423,7 @@ void check_cancel(const Model& model) {
     CHECK(cancelled->finish_reason == FinishReason::Cancelled);
     CHECK(cancelled->prefill_ns == 0);
     CHECK(cancelled->decode_ns == 0);
+    CHECK(cancelled->decode_steps == 0);
     CHECK(checks == 1);
 
     // Cancel after two tokens: the predicate runs before each step, so exactly
@@ -441,6 +442,7 @@ void check_cancel(const Model& model) {
     CHECK(partial->finish_reason == FinishReason::Cancelled);
     CHECK(partial->prefill_ns > 0);
     CHECK(partial->decode_ns > 0);
+    CHECK(partial->decode_steps == 2);
     CHECK(produced == 2);
 }
 
@@ -574,6 +576,7 @@ void check_speculative_generate(const Model& model) {
     CHECK(plain.has_value());
     CHECK(plain->prefill_ns > 0);
     CHECK(plain->decode_ns > 0);
+    CHECK(plain->decode_steps == plain->tokens.size() - 1);
     instinct::frontend::PrefillOutcome outcome =
         instinct::frontend::PrefillOutcome::Failed;
     auto source = instinct::frontend::prefill_source(model, plain_request,
@@ -602,6 +605,7 @@ void check_speculative_generate(const Model& model) {
     CHECK(spec->speculative->drafts == 2);
     CHECK(spec->prefill_ns > 0);
     CHECK(spec->decode_ns > 0);
+    CHECK(spec->decode_steps == spec->speculative->drafts);
 
     // GenerateRequest::speculative routes the shared wrappers to the MTP path.
     auto routed = plain_request;

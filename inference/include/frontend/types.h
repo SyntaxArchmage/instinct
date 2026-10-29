@@ -117,15 +117,29 @@ struct GenerateResult {
     // Engaged by the MTP driver, including a speculative request that ends
     // before its first draft step; nullopt for the plain sampler.
     std::optional<SpeculativeCounts> speculative;
-    // Wall-clock prompt-preparation and decode time. prefill_ns covers chunked
-    // prefill, a cache clone plus any suffix prefill, or the cache fill on a
-    // miss: it is prompt latency, not pure prefill compute. For n>1 the
-    // request-level shared prefill (cache fill or internal group prefill) is
-    // attributed to the first result; decode_ns is per result. Callback and
-    // network time are excluded. Both stay 0 when the request is cancelled
-    // before that phase.
+    // Wall-clock prompt-preparation and decode time for this result.
+    // prefill_ns covers chunked prefill, a cache clone plus any suffix
+    // prefill, or the cache fill on a miss. Callback and network time are
+    // excluded. Both stay 0 when the request is cancelled before that phase.
     std::uint64_t prefill_ns = 0;
     std::uint64_t decode_ns = 0;
+    // Model forward iterations run during decode. One speculative verify step
+    // counts once even though it runs MTP plus a two-token verify.
+    std::uint32_t decode_steps = 0;
+};
+
+// Request-level timing and token counts for one /generate response. Prompt
+// work includes cache fill, clone, and suffix prefill; n>1 sums the per-sample
+// decode work. Counts are exact once prompt preparation completes; a prompt
+// cancelled mid-prefill may leave prompt_n/cache_n at 0 while prompt_ns still
+// records the elapsed work.
+struct RequestTimings {
+    std::uint32_t prompt_n = 0;     // prompt tokens forwarded this request
+    std::uint32_t cache_n = 0;      // prompt tokens reused without forwarding
+    std::uint32_t predicted_n = 0;  // generated tokens across all results
+    std::uint32_t decode_steps = 0;
+    std::uint64_t prompt_ns = 0;
+    std::uint64_t predicted_ns = 0;
 };
 
 struct ScoreResult {

@@ -18,6 +18,7 @@ using instinct::frontend::kMaxScoreContinuations;
 using instinct::frontend::kMaxTimeoutMs;
 using instinct::frontend::parse_http_request;
 using instinct::frontend::parse_score_query;
+using instinct::frontend::RequestTimings;
 using instinct::frontend::sse_finish_event;
 using instinct::frontend::sse_token_event;
 using instinct::frontend::StepResult;
@@ -446,15 +447,25 @@ void check_output_format() {
     result.tokens = {1, 2};
     result.logprobs = {0.0f, -1.5f};
     result.finish_reason = FinishReason::MaxTokens;
-    CHECK(json_generate_result(result) ==
+    RequestTimings timings;
+    timings.cache_n = 1;
+    timings.prompt_n = 3;
+    timings.predicted_n = 2;
+    timings.decode_steps = 1;
+    timings.prompt_ns = 1500000;
+    timings.predicted_ns = 2400000;
+    const std::string timings_json =
+        "\"timings\":{\"cache_n\":1,\"prompt_n\":3,\"prompt_ms\":1.500,"
+        "\"predicted_n\":2,\"predicted_ms\":2.400,\"decode_steps\":1}";
+    CHECK(json_generate_result(result, timings) ==
           "{\"tokens\":[1,2],\"logprobs\":[0,-1.5],\"finish_reason\":\"max_tokens\","
-          "\"prefill_ms\":0.000,\"decode_ms\":0.000}");
+          + timings_json + "}");
 
     result.finish_reason = FinishReason::Eos;
-    CHECK(json_generate_result(result).find("\"finish_reason\":\"eos\"") !=
+    CHECK(json_generate_result(result, timings).find("\"finish_reason\":\"eos\"") !=
           std::string::npos);
     result.finish_reason = FinishReason::Cancelled;
-    CHECK(json_generate_result(result).find("\"finish_reason\":\"cancelled\"") !=
+    CHECK(json_generate_result(result, timings).find("\"finish_reason\":\"cancelled\"") !=
           std::string::npos);
 
     result.finish_reason = FinishReason::MaxTokens;
@@ -462,29 +473,26 @@ void check_output_format() {
     second.tokens = {2, 3};
     second.logprobs = {-1.5f, -2.0f};
     second.finish_reason = FinishReason::Eos;
-    CHECK(instinct::frontend::json_generate_results({result, second}) ==
+    CHECK(instinct::frontend::json_generate_results({result, second}, timings) ==
           "{\"results\":[{\"tokens\":[1,2],\"logprobs\":[0,-1.5],"
-          "\"finish_reason\":\"max_tokens\",\"prefill_ms\":0.000,"
-          "\"decode_ms\":0.000},{\"tokens\":[2,3],"
-          "\"logprobs\":[-1.5,-2],\"finish_reason\":\"eos\","
-          "\"prefill_ms\":0.000,\"decode_ms\":0.000}]}");
+          "\"finish_reason\":\"max_tokens\"},{\"tokens\":[2,3],"
+          "\"logprobs\":[-1.5,-2],\"finish_reason\":\"eos\"}]," +
+          timings_json + "}");
 
     GenerateResult speculative;
     speculative.tokens = {1, 2};
     speculative.logprobs = {0.0f, 0.0f};
     speculative.finish_reason = FinishReason::MaxTokens;
     speculative.speculative = instinct::frontend::SpeculativeCounts{2, 1};
-    speculative.prefill_ns = 1500000;
-    speculative.decode_ns = 2400000;
-    CHECK(json_generate_result(speculative) ==
+    CHECK(json_generate_result(speculative, timings) ==
           "{\"tokens\":[1,2],\"logprobs\":[0,0],"
           "\"finish_reason\":\"max_tokens\","
-          "\"speculative_drafts\":2,\"speculative_accepted\":1,"
-          "\"prefill_ms\":1.500,\"decode_ms\":2.400}");
-    CHECK(sse_finish_event(speculative) ==
+          "\"speculative_drafts\":2,\"speculative_accepted\":1," +
+          timings_json + "}");
+    CHECK(sse_finish_event(speculative, timings) ==
           "data: {\"finish_reason\":\"max_tokens\","
-          "\"speculative_drafts\":2,\"speculative_accepted\":1,"
-          "\"prefill_ms\":1.500,\"decode_ms\":2.400}\n\n");
+          "\"speculative_drafts\":2,\"speculative_accepted\":1," +
+          timings_json + "}\n\n");
 
     StepResult step;
     step.token = 5;
@@ -496,9 +504,11 @@ void check_output_format() {
           "data: {\"token\":5,\"logprob\":0.25,\"done\":true}\n\n");
     GenerateResult eos_result;
     eos_result.finish_reason = FinishReason::Eos;
-    CHECK(sse_finish_event(eos_result) ==
-          "data: {\"finish_reason\":\"eos\",\"prefill_ms\":0.000,"
-          "\"decode_ms\":0.000}\n\n");
+    const RequestTimings zero;
+    CHECK(sse_finish_event(eos_result, zero) ==
+          "data: {\"finish_reason\":\"eos\",\"timings\":{\"cache_n\":0,"
+          "\"prompt_n\":0,\"prompt_ms\":0.000,\"predicted_n\":0,"
+          "\"predicted_ms\":0.000,\"decode_steps\":0}}\n\n");
 }
 }  // namespace
 

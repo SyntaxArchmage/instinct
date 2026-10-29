@@ -153,16 +153,26 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   （采样到 `stop` 列表中的 token 时停止并把它计入结果；同一 token 也是 EOS 时按
   `eos`）：
   `{"tokens":[...],"logprobs":[...],"finish_reason":"...",`
-  `"prefill_ms":F,"decode_ms":F}`；`speculative=1` 的响应
-  额外带 flat 的 `"speculative_drafts":N,"speculative_accepted":M`（即使 N=0；
-  `speculative_*` key 与 `/stats` 同名，口径为 returned result）。`prefill_ms` 是
-  prompt 准备时间
-  （cache miss 的 source 填充与写回、cache hit 的 clone/prefix-suffix prefill，或
-  无 cache 时的 chunked prefill；`n>1` 时共享的 cache 填充只计入第一个 result），
-  `decode_ms` 是
-  sampling/model step 时间；两者都不含 callback、SSE 写与 queue wait。speculative
-  的 draft/verify 计在 `decode_ms`；prompt 阶段被取消时 `prefill_ms` 仍记录已花时间，
-  首个 chunk 前取消则两者都为 0。
+  `"timings":{"cache_n":M,"prompt_n":N,"prompt_ms":F,`
+  `"predicted_n":P,"predicted_ms":G,"decode_steps":K}}`；`n>1` 返回
+  `{"results":[...],"timings":{...}}`，`timings` 是整个 request 的总和。
+  `speculative=1` 的 result 额外带 flat 的
+  `"speculative_drafts":N,"speculative_accepted":M`（即使 N=0；
+  `speculative_*` key 与 `/stats` 同名，口径为 returned result）。
+  `timings` 字段：
+  - `cache_n` 是从 cache 复用、未 forward 的 prompt token 数；`prompt_n` 是本 request
+    实际 forward 的 prompt token 数（miss 的填充、prefix 的 suffix；exact hit 为 0）。
+    正常完成时 `prompt_n + cache_n == prompt_tokens`；prompt 阶段被取消时两者可能为 0。
+  - `prompt_ms` 是 prompt 准备时间（cache miss 的 source 填充与写回、cache hit 的
+    clone/prefix-suffix prefill，或 chunked prefill），`predicted_ms` 是各 sample
+    decode step 时间之和；两者都不含 callback、SSE 写与 queue wait。
+  - `predicted_n` 是各 sample 生成 token 数之和；`decode_steps` 是 decode 期间的
+    model forward iteration 数（正常结束的最后一个采样 token 不计；speculative 一次
+    verify 记 1 step，即使内部跑了 MTP + 2-token verify）。
+  - exact hit 时本实现直接 clone prompt logits，因此 `cache_n = prompt_tokens`、
+    `prompt_n = 0`；llama.cpp 会重算最后一个 token（`cache_n = N-1`、`prompt_n = 1`），
+    数值会差 1。
+  - `n>1` 的 `timings` 是 request-level 总和，不是第一个 sample 的值。
 - `timeout_ms` 是 request-level deadline（0 关闭，上限 24 h），从 admission 起算
   （包含 queue wait），所有 task 走同一个 cancel predicate。deadline 只在 executor
   调度到该 task 时检查并返回，排队中的请求不会到点即回包（没有独立 timer）。generation 超时时：非
@@ -217,8 +227,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   prompt 的 clone 约 64 MiB KV + 159 MB GDN，仍远低于重新 prefill。
 - `stream=1` 返回 `text/event-stream`；每个 token 一个
   `data: {"token":...,"logprob":...,"done":...}`，最后
-  `data: {"finish_reason":"eos|stop|max_tokens|cancelled"}`；finish event 也带
-  `prefill_ms` / `decode_ms`，speculative 时额外带与上文相同的
+  `data: {"finish_reason":"eos|stop|max_tokens|cancelled","timings":{...}}`；
+  其中 `timings` 与 non-stream 相同；speculative 时额外带与上文相同的
   `speculative_drafts` / `speculative_accepted`。写客户端失败时 callback 返回
   false，generation 记为 `cancelled`；generation 中途错误发
   `data: {"error":"generation failed"}`。

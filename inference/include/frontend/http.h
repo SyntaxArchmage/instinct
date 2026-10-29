@@ -716,11 +716,19 @@ inline void append_json_speculative(std::string& out,
                                   result.speculative->accepted);
 }
 
-inline void append_json_timings(std::string& out, const GenerateResult& result) {
-    out += ",\"prefill_ms\":";
-    append_milliseconds(out, result.prefill_ns);
-    out += ",\"decode_ms\":";
-    append_milliseconds(out, result.decode_ns);
+inline constexpr std::size_t kTimingsJsonBound = 192;
+
+inline void append_json_timings(std::string& out, const RequestTimings& timings) {
+    out += ",\"timings\":{\"cache_n\":";
+    out += std::to_string(timings.cache_n);
+    http_detail::append_json_uint(out, "prompt_n", timings.prompt_n);
+    out += ",\"prompt_ms\":";
+    append_milliseconds(out, timings.prompt_ns);
+    http_detail::append_json_uint(out, "predicted_n", timings.predicted_n);
+    out += ",\"predicted_ms\":";
+    append_milliseconds(out, timings.predicted_ns);
+    http_detail::append_json_uint(out, "decode_steps", timings.decode_steps);
+    out += '}';
 }
 
 inline std::size_t generate_result_json_bound(const GenerateResult& result) {
@@ -729,7 +737,8 @@ inline std::size_t generate_result_json_bound(const GenerateResult& result) {
 }
 
 inline void append_json_generate_result(std::string& out,
-                                        const GenerateResult& result) {
+                                        const GenerateResult& result,
+                                        const RequestTimings* timings = nullptr) {
     out += "{\"tokens\":[";
     for (std::size_t i = 0; i < result.tokens.size(); ++i) {
         if (i != 0) out += ',';
@@ -741,30 +750,34 @@ inline void append_json_generate_result(std::string& out,
     out += finish_reason_name(result.finish_reason);
     out += '"';
     append_json_speculative(out, result);
-    append_json_timings(out, result);
+    if (timings != nullptr) append_json_timings(out, *timings);
     out += '}';
 }
 
-inline std::string json_generate_result(const GenerateResult& result) {
+inline std::string json_generate_result(const GenerateResult& result,
+                                        const RequestTimings& timings) {
     std::string out;
-    out.reserve(generate_result_json_bound(result));
-    append_json_generate_result(out, result);
+    out.reserve(generate_result_json_bound(result) + kTimingsJsonBound);
+    append_json_generate_result(out, result, &timings);
     return out;
 }
 
 inline std::string json_generate_results(
-    const std::vector<GenerateResult>& results) {
+    const std::vector<GenerateResult>& results,
+    const RequestTimings& timings) {
     std::size_t size = 0;
     for (const auto& result : results) {
         size += generate_result_json_bound(result);
     }
     std::string out = "{\"results\":[";
-    out.reserve(size + 16);
+    out.reserve(size + 16 + kTimingsJsonBound);
     for (std::size_t i = 0; i < results.size(); ++i) {
         if (i != 0) out += ',';
         append_json_generate_result(out, results[i]);
     }
-    out += "]}";
+    out += ']';
+    append_json_timings(out, timings);
+    out += '}';
     return out;
 }
 
@@ -815,14 +828,15 @@ inline std::string sse_token_event(const StepResult& step) {
     return out;
 }
 
-inline std::string sse_finish_event(const GenerateResult& result) {
+inline std::string sse_finish_event(const GenerateResult& result,
+                                    const RequestTimings& timings) {
     std::string out;
-    out.reserve(192);
+    out.reserve(64 + kTimingsJsonBound);
     out += "data: {\"finish_reason\":\"";
     out += finish_reason_name(result.finish_reason);
     out += '"';
     append_json_speculative(out, result);
-    append_json_timings(out, result);
+    append_json_timings(out, timings);
     out += "}\n\n";
     return out;
 }

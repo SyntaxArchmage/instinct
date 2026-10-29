@@ -196,16 +196,20 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                            bench.EXIT_PARTIAL)
             payload = parse_json_body(response, f"request {index} response")
             try:
-                # n > 1: time the first sample.
-                timed = payload["results"][0] if "results" in payload else payload
-                generated_tokens = len(timed["tokens"])
-                prefill_ms = timed["prefill_ms"]
-                decode_ms = timed["decode_ms"]
-                finish_reason = timed["finish_reason"]
-                speculative = "speculative_drafts" in timed
-            except (KeyError, IndexError) as error:
+                timings = payload["timings"]
+                prompt_n = timings["prompt_n"]
+                cache_n = timings["cache_n"]
+                predicted_n = timings["predicted_n"]
+                decode_steps = timings["decode_steps"]
+                prompt_ms = timings["prompt_ms"]
+                predicted_ms = timings["predicted_ms"]
+            except (KeyError, TypeError) as error:
                 bench.fail(f"request {index} response missing timings: {error}",
                            bench.EXIT_PARTIAL)
+            if prompt_n + cache_n not in (0, prompt_len):
+                bench.fail(
+                    f"request {index} prompt_n={prompt_n} + cache_n={cache_n} "
+                    f"does not cover prompt {prompt_len}", bench.EXIT_PARTIAL)
             current = read_stats(port)
             hits = current["prefill_cache_hits"] - previous["prefill_cache_hits"]
             misses = (current["prefill_cache_misses"] -
@@ -223,11 +227,15 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             else:
                 bench.fail(f"request {index} cache delta hits={hits} misses={misses}",
                            bench.EXIT_PARTIAL)
+            if prompt_n + cache_n > 0 and cache_n != reused:
+                bench.fail(
+                    f"request {index} cache_n={cache_n} but /stats reused={reused}",
+                    bench.EXIT_PARTIAL)
             if args.pattern == "growth" and tag == "prefix":
                 expected = prompts[index - 1][1]
-                if reused != expected:
+                if cache_n != expected:
                     bench.fail(
-                        f"growth request {index} reused {reused} tokens, expected {expected}",
+                        f"growth request {index} reused {cache_n} tokens, expected {expected}",
                         bench.EXIT_PARTIAL)
             if args.pattern == "cycle" and tag == "prefix":
                 bench.fail(f"cycle request {index} unexpectedly hit a prefix",
@@ -243,19 +251,12 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                         f"{capacity_entries} entries / {capacity_tokens} tokens "
                         f"for {args.hot_prompts} hot prompts",
                         bench.EXIT_PARTIAL)
-            if speculative:
-                decode_steps = None  # one speculative step emits up to two tokens
-            elif finish_reason == "cancelled":
-                decode_steps = generated_tokens  # the last token was forwarded
-            else:
-                decode_steps = max(generated_tokens - 1, 0)
             samples.append({"time_s": elapsed, "cache": tag,
-                            "prompt_tokens": prompt_len,
-                            "reused_tokens": reused,
-                            "generated_tokens": generated_tokens,
+                            "prompt_n": prompt_n, "cache_n": cache_n,
+                            "predicted_n": predicted_n,
                             "decode_steps": decode_steps,
-                            "prefill_ms": prefill_ms,
-                            "decode_ms": decode_ms})
+                            "prompt_ms": prompt_ms,
+                            "predicted_ms": predicted_ms})
             previous = current
         after = previous
         times_by_tag = {tag: [] for tag in CACHE_TAGS}
@@ -266,14 +267,12 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             times_by_tag[tag].append(sample["time_s"])
             # Cache-skipped samples are pure prefill; a miss still includes
             # cache fill/clone/store, so its rate is a lower bound.
-            if tag in PREFILL_RATE_TAGS and sample["prefill_ms"] > 0:
+            if tag in PREFILL_RATE_TAGS and sample["prompt_ms"] > 0:
                 prefill_rates[tag].append(
-                    1000.0 * sample["prompt_tokens"] / sample["prefill_ms"])
-            # The final sampled token has no forward pass in the normal path;
-            # speculative steps are skipped because one step emits two tokens.
-            steps = sample["decode_steps"]
-            if steps and sample["decode_ms"] > 0:
-                decode_rates[tag].append(1000.0 * steps / sample["decode_ms"])
+                    1000.0 * sample["prompt_n"] / sample["prompt_ms"])
+            if sample["decode_steps"] > 0 and sample["predicted_ms"] > 0:
+                decode_rates[tag].append(
+                    1000.0 * sample["decode_steps"] / sample["predicted_ms"])
         hits = after["prefill_cache_hits"] - initial["prefill_cache_hits"]
         misses = after["prefill_cache_misses"] - initial["prefill_cache_misses"]
         evictions = (after["prefill_cache_evictions"] -

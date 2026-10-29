@@ -467,6 +467,12 @@ private:
     std::size_t evictions_ = 0;
 };
 
+// Prompt reuse reported by a cache acquisition. The evaluated prompt count is
+// request.prompt_len - reused_tokens.
+struct AcquiredPrompt {
+    std::uint32_t reused_tokens = 0;
+};
+
 // Returns a prefilled source for cache-eligible requests, storing it on a
 // miss. On a hit the returned source may be shorter than the request; callers
 // use its position as the reused prefix length. `outcome` distinguishes
@@ -475,7 +481,8 @@ template <typename ModelT>
 const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
     const ModelT& model, const instinct::frontend::GenerateRequest& request,
     PrefillCache<ModelT>* cache, ServerStats* stats, bool allow_prefix,
-    instinct::frontend::PrefillOutcome* outcome, std::string* error) {
+    instinct::frontend::PrefillOutcome* outcome, AcquiredPrompt* acquired,
+    std::string* error) {
     const auto publish = [&] {
         stats->prefill_cache_entries.store(cache->entries(),
                                            std::memory_order_relaxed);
@@ -507,9 +514,15 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
                 return nullptr;
             }
             *outcome = instinct::frontend::PrefillOutcome::Complete;
+            if (acquired != nullptr) {
+                acquired->reused_tokens = static_cast<std::uint32_t>(prefix_len);
+            }
             return stored;
         }
         *outcome = instinct::frontend::PrefillOutcome::Complete;
+        if (acquired != nullptr) {
+            acquired->reused_tokens = static_cast<std::uint32_t>(prefix_len);
+        }
         publish();
         return source;
     }
@@ -525,6 +538,9 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
         *outcome = instinct::frontend::PrefillOutcome::Failed;
         if (error != nullptr) *error = "prompt does not fit cache";
         return nullptr;
+    }
+    if (acquired != nullptr) {
+        acquired->reused_tokens = 0;
     }
     return stored;
 }
@@ -760,7 +776,7 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
             instinct::frontend::PrefillOutcome outcome =
                 instinct::frontend::PrefillOutcome::Failed;
             source = acquire_prefilled_source(model, acquire, cache, stats, true,
-                                              &outcome, &error);
+                                              &outcome, nullptr, &error);
             if (outcome == instinct::frontend::PrefillOutcome::Failed) {
                 (void)writer->send(make_error(500, error, keep_alive));
                 return;
@@ -787,6 +803,39 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
     }
 }
 
+// Aggregates per-result timing into one request-level timings object. The
+// cache acquisition time is server-side prompt preparation not visible to the
+// driver; for n>1 the shared internal prefill is already attributed to the
+// first result by generate_samples().
+inline instinct::frontend::RequestTimings make_timings(
+    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t acquire_ns,
+    const instinct::frontend::GenerateResult& result) {
+    instinct::frontend::RequestTimings timings;
+    timings.cache_n = cache_n;
+    timings.prompt_n = static_cast<std::uint32_t>(prompt_len) - cache_n;
+    timings.prompt_ns = acquire_ns + result.prefill_ns;
+    timings.predicted_n = static_cast<std::uint32_t>(result.tokens.size());
+    timings.predicted_ns = result.decode_ns;
+    timings.decode_steps = result.decode_steps;
+    return timings;
+}
+
+inline instinct::frontend::RequestTimings make_timings(
+    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t acquire_ns,
+    const std::vector<instinct::frontend::GenerateResult>& results) {
+    instinct::frontend::RequestTimings timings;
+    timings.cache_n = cache_n;
+    timings.prompt_n = static_cast<std::uint32_t>(prompt_len) - cache_n;
+    timings.prompt_ns = acquire_ns;
+    for (const auto& result : results) {
+        timings.prompt_ns += result.prefill_ns;
+        timings.predicted_n += static_cast<std::uint32_t>(result.tokens.size());
+        timings.predicted_ns += result.decode_ns;
+        timings.decode_steps += result.decode_steps;
+    }
+    return timings;
+}
+
 template <typename ModelT>
 void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery& query,
                     const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
@@ -805,11 +854,14 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
     try {
         if (!query.stream) {
             std::optional<std::vector<instinct::frontend::GenerateResult>> results;
+            instinct::frontend::RequestTimings timings;
             if (cache_eligible) {
                 instinct::frontend::PrefillOutcome outcome;
+                AcquiredPrompt acquired;
                 const auto acquire_started = TaskClock::now();
                 const auto* source = acquire_prefilled_source(
-                    model, request, cache, stats, true, &outcome, &error);
+                    model, request, cache, stats, true, &outcome, &acquired,
+                    &error);
                 const std::uint64_t acquire_ns =
                     instinct::frontend::elapsed_ns(acquire_started);
                 if (outcome == instinct::frontend::PrefillOutcome::Failed) {
@@ -824,14 +876,17 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     results = instinct::frontend::generate_samples(
                         model, request, query.samples, &error, source);
                 }
-                // The cache fill is request-level prefill work not visible to
-                // the driver; attribute it to the first result.
                 if (results) {
-                    instinct::frontend::add_shared_prefill(*results, acquire_ns);
+                    timings = make_timings(query.tokens.size(),
+                                           acquired.reused_tokens, acquire_ns,
+                                           *results);
                 }
             } else {
                 results = instinct::frontend::generate_samples(
                     model, request, query.samples, &error);
+                if (results) {
+                    timings = make_timings(query.tokens.size(), 0, 0, *results);
+                }
             }
             if (!results) {
                 (void)writer->send(make_error(500, error, keep_alive));
@@ -841,8 +896,9 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
             if (peer_abandoned(writer, server_stopping)) return;
             const std::string body =
                 results->size() > 1
-                    ? instinct::frontend::json_generate_results(*results)
-                    : instinct::frontend::json_generate_result(results->front());
+                    ? instinct::frontend::json_generate_results(*results, timings)
+                    : instinct::frontend::json_generate_result(results->front(),
+                                                               timings);
             (void)writer->send(make_response(200, "application/json", body,
                                              keep_alive));
             return;
@@ -860,14 +916,19 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
             return writer->send(std::move(event));
         };
         std::optional<instinct::frontend::GenerateResult> result;
+        instinct::frontend::RequestTimings timings;
         if (!cache_eligible) {
             result = instinct::frontend::generate_stream(model, request, on_token,
                                                          &error);
+            if (result) {
+                timings = make_timings(query.tokens.size(), 0, 0, *result);
+            }
         } else {
             instinct::frontend::PrefillOutcome outcome;
+            AcquiredPrompt acquired;
             const auto acquire_started = TaskClock::now();
             const auto* source = acquire_prefilled_source(
-                model, request, cache, stats, true, &outcome, &error);
+                model, request, cache, stats, true, &outcome, &acquired, &error);
             const std::uint64_t acquire_ns =
                 instinct::frontend::elapsed_ns(acquire_started);
             if (outcome == instinct::frontend::PrefillOutcome::Complete) {
@@ -877,7 +938,11 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                        instinct::frontend::PrefillOutcome::Cancelled) {
                 result = instinct::frontend::cancelled_result();
             }
-            if (result) result->prefill_ns += acquire_ns;
+            if (result) {
+                timings = make_timings(query.tokens.size(),
+                                       acquired.reused_tokens, acquire_ns,
+                                       *result);
+            }
         }
         if (!result) {
             std::fprintf(stderr, "stream failed: %s\n", error.c_str());
@@ -886,7 +951,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
         }
         (void)counters.finish(*result);
         (void)writer->send(
-            instinct::frontend::sse_finish_event(*result));
+            instinct::frontend::sse_finish_event(*result, timings));
     } catch (const std::exception& exception) {
         (void)writer->send(
             stream_started ? "data: {\"error\":\"internal error\"}\n\n"

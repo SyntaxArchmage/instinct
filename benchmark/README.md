@@ -163,15 +163,16 @@ hit rate 0.333、evictions 0。entry 上限低于 hot prompt 数时 LRU 在命�
 2026-10-29 的 server timing readout（1024 prompt、8 new tokens、4 个 alternate 请求、
 `--compare-cache`）：cache=0 时 uncached prefill **363.5 t/s**、decode **57.0 t/s**；
 cache=32768 时 miss prefill **360.3 t/s**（含 cache fill 与 clone，是 lower bound）、
-decode 57.0 t/s，hit decode 57.1 t/s。rate 来自 `/generate` 返回的 `prefill_ms` /
-`decode_ms`：prefill t/s 只统计 uncached/ineligible（纯 prefill）与 miss（fill 主导的
-lower bound）；hit 只 clone、prefix 的 reused tokens 未 forward 且时间混有
-clone/store，分母不匹配因此不报。decode t/s 用 model step 数（正常结束是
-`generated_tokens - 1`，最后一个采样 token 不再 forward；cancelled 用
-`generated_tokens`；speculative 跳过），与 llama.cpp 的 predicted rate 口径一致。
-这些值与 CLI baseline 的 1K prefill 361–362 t/s、decode 57.9 t/s 对齐；`n>1` 时
-timing 取第一个 sample，decode 是单 sample 的 step rate（不是 group throughput），
-且 uncached n>1 的 prefill 还含一次 group clone。
+decode 57.0 t/s，hit decode 57.1 t/s。rate 来自 `/generate` 返回的 request-level
+`timings`（`prompt_n` / `cache_n` / `prompt_ms` / `predicted_n` / `predicted_ms` /
+`decode_steps`）：prefill t/s 用 `prompt_n / prompt_ms`，只统计 uncached/ineligible
+（纯 prefill）与 miss（fill 主导的 lower bound）；hit 只 clone、prefix 的 reused
+tokens 未 forward 且时间混有 clone/store，分母不匹配因此不报。decode t/s 用
+`decode_steps / predicted_ms`，step 数由 server 直接给出（正常结束的最后一个采样
+token 不再 forward，cancelled/speculative 由 driver 计数）。这些值与 CLI baseline
+的 1K prefill 361–362 t/s、decode 57.9 t/s 对齐；`n>1` 的 `timings` 是 request-level
+总和（predicted_n/predicted_ms/decode_steps 跨 sample 累加），uncached n>1 的
+prompt_ms 还含一次 group clone。
 
 以上 readout 读数替代了下面手写的历史数字；历史数字保留作为优化线索，不再作为
 regression 基线。
