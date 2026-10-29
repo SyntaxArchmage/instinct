@@ -1,0 +1,132 @@
+{
+  "schema": "readout-suite.v1",
+  "id": "qwen38-27b-q4_0",
+  "version": 1,
+  "measurement": {
+    "kind": "cold-process",
+    "backend": "cuda",
+    "warmup": 0,
+    "prefill_chunk": 128
+  },
+  "cases": {
+    "ctx-128": {
+      "prompt": {
+        "kind": "range",
+        "start": 1,
+        "count": 128
+      },
+      "decode_steps": 16,
+      "promote": false,
+      "gate": false
+    },
+    "ctx-1024": {
+      "prompt": {
+        "kind": "range",
+        "start": 1,
+        "count": 1024
+      },
+      "decode_steps": 16,
+      "promote": true,
+      "gate": true
+    },
+    "ctx-4096": {
+      "prompt": {
+        "kind": "range",
+        "start": 1,
+        "count": 4096
+      },
+      "decode_steps": 16,
+      "promote": true,
+      "gate": true
+    },
+    "ctx-32768": {
+      "prompt": {
+        "kind": "range",
+        "start": 1,
+        "count": 32768
+      },
+      "decode_steps": 16,
+      "promote": true,
+      "gate": true
+    },
+    "ctx-131072": {
+      "prompt": {
+        "kind": "range",
+        "start": 1,
+        "count": 131072
+      },
+      "decode_steps": 4,
+      "promote": false,
+      "gate": true
+    }
+  },
+  "tiers": {
+    "smoke": {
+      "reps": 3,
+      "cases": [
+        "ctx-128",
+        "ctx-1024"
+      ],
+      "promotion": false
+    },
+    "standard": {
+      "reps": 3,
+      "cases": [
+        "ctx-128",
+        "ctx-1024",
+        "ctx-4096",
+        "ctx-32768"
+      ],
+      "promotion": true
+    },
+    "long": {
+      "reps": 1,
+      "cases": [
+        "ctx-128",
+        "ctx-1024",
+        "ctx-4096",
+        "ctx-32768",
+        "ctx-131072"
+      ],
+      "promotion": false
+    }
+  },
+  "parity": {
+    "logits": [
+      {
+        "id": "logits-4",
+        "prompt": {
+          "kind": "range",
+          "start": 1,
+          "count": 4
+        },
+        "atol": 0.3,
+        "rtol": 0.001
+      },
+      {
+        "id": "logits-128",
+        "prompt": {
+          "kind": "range",
+          "start": 1,
+          "count": 128
+        },
+        "atol": 0.3,
+        "rtol": 0.001
+      }
+    ],
+    "generation": [
+      {
+        "id": "generation-128",
+        "prompt": {
+          "kind": "range",
+          "start": 1,
+          "count": 128
+        },
+        "n_tokens": 16
+      }
+    ]
+  },
+  "promotion": {
+    "min_score": 1.02
+  }
+}

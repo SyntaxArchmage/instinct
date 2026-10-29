@@ -1,0 +1,1520 @@
+#!/usr/bin/env python3
+"""Versioned performance readout for the instinct inference engine.
+
+Measurement is benchmark-owned: this file spawns the engine CLI (and the
+existing parity scripts) and writes self-describing JSON. It never links or
+imports inference code (I9). The committed baseline and the regression gate
+live here too so there is one threshold implementation.
+
+See docs/design/19-perf-readout.md and benchmark/README.md.
+
+Subcommands:
+  run     measure a suite tier and optionally gate it against a baseline
+  accept  accept two independent clean runs as a committed baseline tier
+  gate    compare an existing run (and optional confirmation run) to a baseline
+  report  print a commit-ordered trend from recorded runs
+  parity  run the existing logits/generation parity workflows for a suite
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import secrets
+import statistics
+import struct
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_SUITE = ROOT / "benchmark" / "suite" / "suite.v1.json"
+DEFAULT_RESULTS = ROOT / "benchmark" / "results" / "readout"
+DEFAULT_CLI = "build-cuda-release/inference/instinct-cli"
+MODEL_HASH_CACHE = ROOT / "benchmark" / "results" / ".cache" / "model-sha256.json"
+MANIFEST_SCHEMA_PATH = ROOT / "contract" / "schema" / "run-manifest.v1.json"
+BENCH_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-benchmark.v1.json"
+
+SUITE_SCHEMA = "readout-suite.v1"
+BENCH_SCHEMA = "instinct-benchmark.v1"
+RUN_SCHEMA = "readout-run.v1"
+BASELINE_SCHEMA = "readout-baseline.v1"
+PARITY_SCHEMA = "readout-parity.v1"
+GATE_SCHEMA = "readout-gate.v1"
+MANIFEST_SCHEMA = "run-manifest.v1"
+BENCH_PRODUCER = "bench.py"
+BENCH_VERSION = "1"
+
+EXIT_OK = 0
+EXIT_REGRESSION = 1
+EXIT_USAGE = 2
+EXIT_SKIP = 3
+EXIT_STALE = 4
+EXIT_NOISY = 5
+EXIT_PARTIAL = 6
+
+Z_SCORE = 4.0
+PROMOTE_MIN_SCORE = 1.02
+MAX_GPU_TEMPERATURE_C = 80.0
+MIB = 1024 * 1024
+
+# Metric policy lives in one table; gate, accept and report all read it.
+METRICS = {
+    "prefill_tokens_per_s": {
+        "higher_is_better": True, "rel_floor": 0.02, "abs_floor": 0.0,
+        "gate": True, "required_for_promotion": True, "scored": True,
+    },
+    "decode_tokens_per_s": {
+        "higher_is_better": True, "rel_floor": 0.02, "abs_floor": 0.0,
+        "gate": True, "required_for_promotion": True, "scored": True,
+    },
+    "peak_device_bytes": {
+        "higher_is_better": False, "rel_floor": 0.10,
+        "abs_floor": 512 * MIB, "gate": True,
+        "required_for_promotion": True, "scored": False,
+    },
+    "max_rss_kb": {
+        "higher_is_better": False, "rel_floor": 0.10, "abs_floor": 0.0,
+        "gate": False, "required_for_promotion": False, "scored": False,
+    },
+    "wall_s": {
+        "higher_is_better": False, "rel_floor": 0.10, "abs_floor": 0.0,
+        "gate": False, "required_for_promotion": False, "scored": False,
+    },
+}
+
+
+class BenchError(Exception):
+    def __init__(self, message: str, code: int = EXIT_USAGE):
+        super().__init__(message)
+        self.code = code
+
+
+def fail(message: str, code: int = EXIT_USAGE) -> None:
+    raise BenchError(message, code)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def utc_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def canonical_json(value) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True).encode("utf-8")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(16 * 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_json(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8")
+
+
+def read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f"cannot read JSON {path}: {error}", EXIT_USAGE)
+
+
+def git_info() -> dict:
+    commit = None
+    dirty = False
+    diff_sha = None
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+            stderr=subprocess.DEVNULL).strip()
+        dirty = bool(subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=ROOT, text=True,
+            stderr=subprocess.DEVNULL).strip())
+        if dirty:
+            diff = subprocess.check_output(
+                ["git", "diff", "--binary", "HEAD"], cwd=ROOT,
+                stderr=subprocess.DEVNULL)
+            diff_sha = sha256_bytes(diff)
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return {"commit": commit, "dirty": dirty, "diff_sha256": diff_sha}
+
+
+def cpu_name() -> str:
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
+            if line.lower().startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or "unknown"
+
+
+def nvidia_gpus() -> list[dict]:
+    query = "index,name,uuid,driver_version,memory.total"
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"],
+            text=True, capture_output=True, timeout=10)
+        if result.returncode != 0:
+            return []
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    gpus = []
+    for line in result.stdout.splitlines():
+        fields = [field.strip() for field in line.split(",")]
+        if len(fields) < 5:
+            continue
+        try:
+            gpus.append({
+                "index": int(fields[0]),
+                "name": fields[1],
+                "uuid": fields[2],
+                "driver": fields[3],
+                "memory_total_mib": int(float(fields[4])),
+            })
+        except ValueError:
+            continue
+    return gpus
+
+
+def visible_gpus(gpus: list[dict]) -> list[dict]:
+    """Filter nvidia-smi's physical list by CUDA_VISIBLE_DEVICES."""
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return gpus
+    if not raw.strip():
+        return []
+    by_index = {str(gpu["index"]): gpu for gpu in gpus}
+    by_uuid = {gpu["uuid"]: gpu for gpu in gpus}
+    selected = []
+    for item in raw.split(","):
+        item = item.strip()
+        gpu = by_index.get(item) or by_uuid.get(item)
+        if gpu is not None and gpu not in selected:
+            selected.append(gpu)
+    return selected
+
+
+def hardware_info() -> dict:
+    gpus = visible_gpus(nvidia_gpus())
+    if not gpus:
+        fail("no NVIDIA GPU visible to this process", EXIT_SKIP)
+    stable = [{key: gpu[key] for key in
+               ("index", "name", "uuid", "driver", "memory_total_mib")}
+              for gpu in gpus]
+    return {"cpu": cpu_name(),
+            "os": f"{platform.system()} {platform.release()}",
+            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+            "gpus": stable}
+
+
+class _NvmlProcessV1(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong)]
+
+
+class _NvmlProcessV2(ctypes.Structure):
+    _fields_ = [
+        ("pid", ctypes.c_uint),
+        ("usedGpuMemory", ctypes.c_ulonglong),
+        ("gpuInstanceId", ctypes.c_uint),
+        ("computeInstanceId", ctypes.c_uint),
+    ]
+
+
+class NvmlMemory:
+    """Process VRAM via NVML; falls back to None when NVML is unavailable."""
+
+    def __init__(self, indices: list[int]):
+        self.lib = None
+        self.handles = []
+        self.struct = _NvmlProcessV2
+        try:
+            self.lib = ctypes.CDLL("libnvidia-ml.so.1")
+            if self.lib.nvmlInit_v2() != 0:
+                self.lib = None
+                return
+            self.query = getattr(
+                self.lib, "nvmlDeviceGetComputeRunningProcesses_v2", None)
+            if self.query is None:
+                self.query = self.lib.nvmlDeviceGetComputeRunningProcesses
+                self.struct = _NvmlProcessV1
+            self.temperature = getattr(self.lib, "nvmlDeviceGetTemperature", None)
+            self.clock = getattr(self.lib, "nvmlDeviceGetClockInfo", None)
+            self.throttle = getattr(
+                self.lib, "nvmlDeviceGetCurrentClocksThrottleReasons", None)
+            for index in indices:
+                handle = ctypes.c_void_p()
+                if self.lib.nvmlDeviceGetHandleByIndex_v2(
+                        index, ctypes.byref(handle)) == 0:
+                    self.handles.append(handle)
+            if not self.handles:
+                self.lib = None
+        except (OSError, AttributeError):
+            self.lib = None
+
+    def used_bytes(self, pid: int) -> int | None:
+        if self.lib is None:
+            return None
+        total = 0
+        found = False
+        for handle in self.handles:
+            capacity = 64
+            while True:
+                count = ctypes.c_uint(capacity)
+                buffer = (self.struct * capacity)()
+                result = self.query(handle, ctypes.byref(count), buffer)
+                # NVML_ERROR_INSUFFICIENT_SIZE: retry with the reported size.
+                if result == 7 and count.value > capacity:
+                    capacity = int(count.value)
+                    continue
+                if result != 0:
+                    break
+                for index in range(min(int(count.value), capacity)):
+                    process = buffer[index]
+                    if process.pid == pid:
+                        # Some drivers report NVML_VALUE_NOT_AVAILABLE for a
+                        # process; do not turn that sentinel into a peak.
+                        if int(process.usedGpuMemory) >= 1 << 63:
+                            return None
+                        total += int(process.usedGpuMemory)
+                        found = True
+                break
+        return total if found else None
+
+    def telemetry(self) -> dict:
+        """Max GPU temperature and SM clock over all visible devices."""
+        if self.lib is None:
+            return {}
+        temperatures = []
+        clocks = []
+        throttles = []
+        for handle in self.handles:
+            value = ctypes.c_uint(0)
+            if self.temperature is not None and self.temperature(
+                    handle, 0, ctypes.byref(value)) == 0:
+                temperatures.append(int(value.value))
+            value = ctypes.c_uint(0)
+            if self.clock is not None and self.clock(
+                    handle, 0, ctypes.byref(value)) == 0:
+                clocks.append(int(value.value))
+            reasons = ctypes.c_ulonglong(0)
+            if self.throttle is not None and self.throttle(
+                    handle, ctypes.byref(reasons)) == 0:
+                # Bit 0 is NVML_CLOCKS_THROTTLE_REASON_GPU_IDLE; it is not a
+                # performance throttle and would otherwise dominate snapshots.
+                throttles.append(int(reasons.value) & ~0x1)
+        result = {}
+        if temperatures:
+            result["temperature_c"] = max(temperatures)
+        if clocks:
+            result["sm_clock_mhz"] = max(clocks)
+        if throttles:
+            result["throttle"] = 0
+            for value in throttles:
+                result["throttle"] |= value
+        return result
+
+
+def process_rss_kb(pid: int) -> int | None:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(
+                encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1])
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def build_info(cli: Path, build_dir: Path | None) -> dict:
+    info = {
+        "cli_path": str(cli),
+        "cli_sha256": sha256_file(cli),
+        "cmake_build_type": None,
+        "cuda_arch": None,
+        "compiler": None,
+    }
+    cache = (build_dir or cli.resolve().parents[1]) / "CMakeCache.txt"
+    if cache.is_file():
+        values = {}
+        for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line or line.startswith(("#", "//")) or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            values[key.split(":", 1)[0]] = value
+        info["cmake_build_type"] = values.get("CMAKE_BUILD_TYPE")
+        info["cuda_arch"] = values.get("CMAKE_CUDA_ARCHITECTURES")
+        info["compiler"] = values.get("CMAKE_CXX_COMPILER")
+    return info
+
+
+def load_suite(path: Path) -> dict:
+    data = read_json(path)
+    if data.get("schema") != SUITE_SCHEMA:
+        fail(f"unsupported suite schema: {data.get('schema')}")
+    for key in ("id", "version", "measurement", "cases", "tiers", "promotion"):
+        if key not in data:
+            fail(f"suite is missing {key}")
+    min_score = data["promotion"].get("min_score")
+    if not isinstance(min_score, (int, float)) or min_score <= 0:
+        fail("suite promotion.min_score must be positive")
+    measurement = data["measurement"]
+    if measurement.get("kind") != "cold-process":
+        fail("suite measurement.kind must be cold-process")
+    if not isinstance(measurement.get("warmup"), int) or measurement["warmup"] < 0:
+        fail("suite measurement.warmup must be a non-negative integer")
+    if not isinstance(data["cases"], dict) or not data["cases"]:
+        fail("suite has no case catalog")
+    if not isinstance(data["tiers"], dict) or not data["tiers"]:
+        fail("suite has no tiers")
+    for case_id, case in data["cases"].items():
+        if not isinstance(case, dict) or "prompt" not in case:
+            fail(f"case {case_id} is missing prompt")
+        if not isinstance(case.get("decode_steps"), int) or case["decode_steps"] <= 0:
+            fail(f"case {case_id} has invalid decode_steps")
+        if "promote" not in case or "gate" not in case:
+            fail(f"case {case_id} must set gate and promote")
+        if not isinstance(case["gate"], bool) or not isinstance(case["promote"], bool):
+            fail(f"case {case_id} gate/promote must be booleans")
+        validate_prompt(case["prompt"])
+    for tier, spec in data["tiers"].items():
+        if not isinstance(spec.get("reps"), int) or spec["reps"] <= 0:
+            fail(f"tier {tier} has invalid reps")
+        if not isinstance(spec.get("promotion"), bool):
+            fail(f"tier {tier} must set promotion")
+        ids = spec.get("cases")
+        if not isinstance(ids, list) or not ids:
+            fail(f"tier {tier} has no cases")
+        if len(set(ids)) != len(ids):
+            fail(f"tier {tier} has duplicate case ids")
+        for case_id in ids:
+            if case_id not in data["cases"]:
+                fail(f"tier {tier} references unknown case {case_id}")
+    if "parity" not in data:
+        data["parity"] = {"logits": [], "generation": []}
+    return data
+
+
+def effective_cases(suite: dict, tier: str) -> list[dict]:
+    try:
+        ids = suite["tiers"][tier]["cases"]
+    except KeyError:
+        fail(f"unknown tier: {tier}")
+    cases = []
+    for case_id in ids:
+        case = dict(suite["cases"][case_id])
+        case["id"] = case_id
+        cases.append(case)
+    return cases
+
+
+def tier_digest(suite: dict, tier: str) -> str:
+    payload = {
+        "measurement": suite["measurement"],
+        "reps": suite["tiers"][tier]["reps"],
+        "promotion": suite["tiers"][tier]["promotion"],
+        "min_score": suite["promotion"]["min_score"],
+        "cases": effective_cases(suite, tier),
+    }
+    return sha256_bytes(canonical_json(payload))
+
+
+def parity_digest(suite: dict) -> str:
+    return sha256_bytes(canonical_json(suite.get("parity", {})))
+
+
+def validate_prompt(prompt: dict) -> None:
+    kind = prompt.get("kind")
+    if kind == "range":
+        if int(prompt.get("start", 1)) < 0 or int(prompt.get("count", 0)) <= 0:
+            fail("prompt range must have start >= 0 and count > 0")
+        return
+    if kind == "tokens":
+        tokens = prompt.get("tokens", [])
+        if not tokens or any(int(token) < 0 for token in tokens):
+            fail("explicit prompt tokens must be non-negative")
+        return
+    fail(f"unknown prompt kind: {kind}")
+
+
+def prompt_tokens(prompt: dict) -> list[int]:
+    kind = prompt.get("kind")
+    if kind == "range":
+        start = int(prompt.get("start", 1))
+        count = int(prompt.get("count", 0))
+        return list(range(start, start + count))
+    if kind == "tokens":
+        return [int(token) for token in prompt.get("tokens", [])]
+    fail(f"unknown prompt kind: {kind}")
+
+
+def prompt_bytes(tokens: list[int]) -> bytes:
+    return struct.pack(f"<{len(tokens)}i", *tokens)
+
+
+def token_csv(tokens: list[int]) -> str:
+    return ",".join(str(token) for token in tokens)
+
+
+def median_mad(values: list[float]) -> dict:
+    clean = [float(value) for value in values if value is not None]
+    if not clean:
+        return {"median": None, "mad": None, "n": 0}
+    median = statistics.median(clean)
+    deviations = [abs(value - median) for value in clean]
+    return {
+        "median": median,
+        "mad": 1.4826 * statistics.median(deviations),
+        "n": len(clean),
+    }
+
+
+def model_sha256(model: Path, cache_path: Path = MODEL_HASH_CACHE) -> str:
+    try:
+        stat = model.stat()
+        key = str(model.resolve())
+        cache = read_json(cache_path) if cache_path.is_file() else {}
+        if not isinstance(cache, dict):
+            cache = {}
+        entry = cache.get(key)
+        if entry and entry.get("size") == stat.st_size and entry.get(
+                "mtime_ns") == stat.st_mtime_ns:
+            return entry["sha256"]
+    except (OSError, BenchError):
+        cache = {}
+        key = str(model)
+    digest = sha256_file(model)
+    try:
+        cache[key] = {"size": model.stat().st_size,
+                      "mtime_ns": model.stat().st_mtime_ns, "sha256": digest}
+        write_json(cache_path, cache)
+    except OSError:
+        pass
+    return digest
+
+
+def make_run_id(commit: str | None) -> str:
+    return f"{utc_stamp()}-{(commit or 'nogit')[:12]}-{secrets.token_hex(3)}"
+
+
+def _validate(value, schema: dict, path: str, errors: list[str]) -> None:
+    """Draft-07 subset: type/const/enum/required/properties/items/
+    additionalProperties plus minLength/maxLength/pattern/minimum/minItems/maxItems.
+    """
+    if "const" in schema and value != schema["const"]:
+        errors.append(f"{path}: expected {schema['const']!r}")
+        return
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append(f"{path}: not in {schema['enum']}")
+        return
+    if isinstance(value, str):
+        if len(value) < schema.get("minLength", 0):
+            errors.append(f"{path}: shorter than {schema['minLength']}")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errors.append(f"{path}: longer than {schema['maxLength']}")
+        if "pattern" in schema and re.fullmatch(schema["pattern"], value) is None:
+            errors.append(f"{path}: does not match {schema['pattern']}")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            errors.append(f"{path}: below minimum {schema['minimum']}")
+    types = schema.get("type")
+    if types is not None:
+        allowed = types if isinstance(types, list) else [types]
+        matches = {
+            "object": isinstance(value, dict),
+            "array": isinstance(value, list),
+            "string": isinstance(value, str),
+            "integer": isinstance(value, int) and not isinstance(value, bool),
+            "boolean": isinstance(value, bool),
+            "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+            "null": value is None,
+        }
+        if not any(matches.get(item, False) for item in allowed):
+            errors.append(f"{path}: expected type {allowed}")
+            return
+    if isinstance(value, dict):
+        required = schema.get("required", [])
+        for key in required:
+            if key not in value:
+                errors.append(f"{path}: missing {key}")
+        properties = schema.get("properties", {})
+        if schema.get("additionalProperties") is False:
+            for key in value:
+                if key not in properties:
+                    errors.append(f"{path}: unexpected {key}")
+        for key, subschema in properties.items():
+            if key in value:
+                _validate(value[key], subschema, f"{path}.{key}", errors)
+    if isinstance(value, list):
+        if len(value) < schema.get("minItems", 0):
+            errors.append(f"{path}: fewer than {schema['minItems']} items")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errors.append(f"{path}: more than {schema['maxItems']} items")
+        if "items" in schema:
+            for index, item in enumerate(value):
+                _validate(item, schema["items"], f"{path}[{index}]", errors)
+
+
+_MANIFEST_SCHEMA = None
+_BENCH_SCHEMA = None
+
+
+def validate_benchmark(payload: dict) -> None:
+    global _BENCH_SCHEMA
+    if _BENCH_SCHEMA is None:
+        _BENCH_SCHEMA = read_json(BENCH_SCHEMA_PATH)
+    errors: list[str] = []
+    _validate(payload, _BENCH_SCHEMA, "benchmark", errors)
+    if errors:
+        fail("benchmark schema errors: " + "; ".join(errors[:5]))
+
+
+def validate_manifest(manifest: dict) -> None:
+    global _MANIFEST_SCHEMA
+    if _MANIFEST_SCHEMA is None:
+        _MANIFEST_SCHEMA = read_json(MANIFEST_SCHEMA_PATH)
+    schema = _MANIFEST_SCHEMA
+    errors: list[str] = []
+    _validate(manifest, schema, "manifest", errors)
+    if errors:
+        fail("manifest schema errors: " + "; ".join(errors[:5]), EXIT_PARTIAL)
+
+
+def manifest_for(args, suite, tier_sha, file_sha, parity_sha, model, model_sha,
+                 build, hardware, code, run_id, purpose, case_ids) -> dict:
+    seed = None
+    measurement = {"kind": suite["measurement"]["kind"], "reps": args.reps,
+                   "warmup": suite["measurement"]["warmup"],
+                   "prefill_chunk": args.prefill_chunk}
+    config_sha = sha256_bytes(canonical_json({
+        "backend": args.backend, "measurement": measurement, "build": build,
+    }))
+    return {
+        "schema_version": MANIFEST_SCHEMA,
+        "run_id": run_id,
+        "created_at": utc_now(),
+        "producer": {"name": BENCH_PRODUCER, "version": BENCH_VERSION},
+        "code": code,
+        "suite": {"id": suite["id"], "version": suite["version"],
+                  "tier": args.tier, "sha256": tier_sha, "file_sha256": file_sha,
+                  "parity_sha256": parity_sha},
+        "model": {"path": str(model), "sha256": model_sha,
+                  "bytes": model.stat().st_size},
+        "backend": args.backend,
+        "measurement": measurement,
+        "seed": seed,
+        "config_sha256": config_sha,
+        "kernel_tier": "A",
+        "adapter": None,
+        "purpose": purpose,
+        "case_ids": case_ids,
+        "build": build,
+        "hardware": hardware,
+        "artifacts": {"run_json": "run.json"},
+    }
+
+
+def _measure_rep(args, case: dict, tokens: list[int], prompt_file: Path,
+                 run_dir: Path, rep: int, nvml: NvmlMemory | None) -> tuple[dict | None, str | None]:
+    case_id = case["id"]
+    case_json = run_dir / "logs" / f"{case_id}-rep{rep}.json"
+    stdout_path = run_dir / "logs" / f"{case_id}-rep{rep}.stdout.log"
+    stderr_path = run_dir / "logs" / f"{case_id}-rep{rep}.stderr.log"
+    command = [
+        str(args.cli), "--backend", args.backend, "--model", str(args.model),
+        "--tokens-file", str(prompt_file), "--benchmark",
+        str(case["decode_steps"]), "--prefill-chunk", str(args.prefill_chunk),
+        "--benchmark-json", str(case_json),
+    ]
+    start = time.monotonic()
+    peak = None
+    max_rss_kb = None
+    peak_temperature = None
+    peak_sm_clock = None
+    peak_throttle = None
+    last_rss = 0.0
+    last_telemetry = 0.0
+    try:
+        with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+            process = subprocess.Popen(
+                command, stdout=stdout, stderr=stderr, start_new_session=True)
+            while process.poll() is None:
+                elapsed = time.monotonic() - start
+                if elapsed > args.timeout_s:
+                    try:
+                        os.killpg(os.getpgid(process.pid), 9)
+                    except OSError:
+                        pass
+                    process.wait()
+                    return None, f"{case_id} rep {rep} timed out"
+                if nvml is not None:
+                    sample = nvml.used_bytes(process.pid)
+                    if sample is not None:
+                        peak = sample if peak is None else max(peak, sample)
+                if elapsed - last_rss >= 1.0:
+                    rss = process_rss_kb(process.pid)
+                    if rss is not None:
+                        max_rss_kb = rss if max_rss_kb is None else max(max_rss_kb, rss)
+                    last_rss = elapsed
+                if nvml is not None and elapsed - last_telemetry >= 0.5:
+                    telemetry = nvml.telemetry()
+                    temperature = telemetry.get("temperature_c")
+                    clock = telemetry.get("sm_clock_mhz")
+                    if temperature is not None:
+                        peak_temperature = (temperature if peak_temperature is None
+                                            else max(peak_temperature, temperature))
+                    if clock is not None:
+                        peak_sm_clock = (clock if peak_sm_clock is None
+                                         else max(peak_sm_clock, clock))
+                    throttle = telemetry.get("throttle")
+                    if throttle is not None:
+                        peak_throttle = (throttle if peak_throttle is None
+                                         else peak_throttle | throttle)
+                    last_telemetry = elapsed
+                time.sleep(0.1)
+            returncode = process.wait()
+    except OSError as error:
+        return None, f"{case_id} rep {rep} spawn failed: {error}"
+    wall_s = time.monotonic() - start
+    if returncode != 0:
+        return None, f"{case_id} rep {rep} exited {returncode}: {_tail(stderr_path)}"
+    try:
+        payload = read_json(case_json)
+        validate_benchmark(payload)
+    except BenchError as error:
+        return None, f"{case_id} rep {rep} {error}"
+    if payload.get("schema") != BENCH_SCHEMA:
+        return None, f"{case_id} rep {rep} benchmark schema mismatch"
+    required = ("prompt_tokens", "prefill_tokens_per_s", "prefill_s",
+                "decode_s", "decode_steps", "decode_tokens_per_s")
+    if any(key not in payload for key in required):
+        return None, f"{case_id} rep {rep} benchmark JSON is incomplete"
+    if payload["prompt_tokens"] != len(tokens):
+        return None, f"{case_id} rep {rep} prompt token count mismatch"
+    prefill_s = float(payload["prefill_s"])
+    decode_s = float(payload["decode_s"])
+    prefill_tokens_per_s = float(payload["prefill_tokens_per_s"])
+    decode_tokens_per_s = float(payload["decode_tokens_per_s"])
+    decode_steps = int(payload["decode_steps"])
+    if (not math.isfinite(prefill_s) or not math.isfinite(decode_s) or
+            prefill_s <= 0.0 or decode_s <= 0.0 or
+            not math.isfinite(prefill_tokens_per_s) or
+            not math.isfinite(decode_tokens_per_s) or
+            prefill_tokens_per_s <= 0.0 or decode_tokens_per_s <= 0.0):
+        return None, f"{case_id} rep {rep} benchmark timing is not positive/finite"
+    if decode_steps != case["decode_steps"]:
+        return None, f"{case_id} rep {rep} decode step count mismatch"
+    if int(payload["prefill_chunk"]) != args.prefill_chunk:
+        return None, f"{case_id} rep {rep} prefill chunk mismatch"
+    if payload["speculative"]:
+        return None, f"{case_id} rep {rep} speculative benchmark is unsupported"
+    if not math.isfinite(wall_s):
+        return None, f"{case_id} rep {rep} wall time is not finite"
+    return {
+        "rep": rep,
+        "prefill_s": prefill_s,
+        "decode_s": decode_s,
+        "decode_steps": decode_steps,
+        "prefill_tokens_per_s": prefill_tokens_per_s,
+        "decode_tokens_per_s": decode_tokens_per_s,
+        "peak_device_bytes": peak,
+        "max_rss_kb": max_rss_kb,
+        "wall_s": wall_s,
+        "gpu_temperature_c": peak_temperature,
+        "gpu_sm_clock_mhz": peak_sm_clock,
+        "gpu_throttle": (f"0x{peak_throttle:016x}"
+                         if peak_throttle is not None else None),
+    }, None
+
+
+def _tail(path: Path, limit: int = 800) -> str:
+    try:
+        data = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return data[-limit:].replace("\n", " ").strip()
+
+
+def measure_case(args, case: dict, tokens: list[int], prompt_payload: bytes,
+                 prompt_file: Path, run_dir: Path,
+                 nvml: NvmlMemory | None) -> dict:
+    samples = []
+    error = None
+    for rep in range(args.reps):
+        sample, rep_error = _measure_rep(args, case, tokens, prompt_file, run_dir,
+                                         rep, nvml)
+        if rep_error is not None:
+            error = rep_error
+            break
+        samples.append(sample)
+    stats = {metric: median_mad([sample.get(metric) for sample in samples])
+             for metric in METRICS}
+    return {
+        "case_id": case["id"],
+        "prompt_tokens": len(tokens),
+        "prompt_sha256": sha256_bytes(prompt_payload),
+        "decode_steps": case["decode_steps"],
+        "gate": bool(case["gate"]),
+        "promote": bool(case["promote"]),
+        "samples": samples,
+        "stats": stats,
+        "error": error,
+    }
+
+
+def _execute_run(args, suite: dict, tier: str, out_root: Path,
+                 case_ids: list[str] | None = None,
+                 provenance: dict | None = None,
+                 purpose: str = "measure") -> tuple[dict, Path]:
+    all_cases = effective_cases(suite, tier)
+    selected = set(case_ids) if case_ids is not None else None
+    cases = ([case for case in all_cases if case["id"] in selected]
+             if selected is not None else all_cases)
+    if not cases:
+        fail("no cases selected")
+    if purpose not in ("measure", "confirm"):
+        fail(f"unknown run purpose: {purpose}")
+    expected_ids = [case["id"] for case in all_cases]
+    selected_ids = [case["id"] for case in cases]
+    if provenance is None:
+        code = git_info()
+        tier_sha = tier_digest(suite, tier)
+        file_sha = sha256_file(args.suite)
+        model_sha = model_sha256(args.model)
+        hardware = hardware_info()
+        build = build_info(args.cli, args.build_dir)
+    else:
+        code = provenance["code"]
+        tier_sha = provenance["tier_sha"]
+        file_sha = provenance["file_sha"]
+        model_sha = provenance["model_sha"]
+        hardware = provenance["hardware"]
+        build = provenance["build"]
+    run_id = make_run_id(code["commit"])
+    run_dir = out_root / run_id
+    run_dir.mkdir(parents=True, exist_ok=False)
+    (run_dir / "logs").mkdir()
+    (run_dir / "tokens").mkdir()
+    parity_sha = parity_digest(suite)
+    manifest = manifest_for(args, suite, tier_sha, file_sha, parity_sha, args.model,
+                            model_sha, build, hardware, code, run_id, purpose,
+                            selected_ids)
+    validate_manifest(manifest)
+    manifest_path = run_dir / "manifest.json"
+    manifest_text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    manifest_path.write_text(manifest_text, encoding="utf-8")
+    manifest_sha = sha256_bytes(manifest_text.encode("utf-8"))
+
+    nvml = NvmlMemory([gpu["index"] for gpu in hardware["gpus"]])
+    measured = {}
+    for case in cases:
+        tokens = prompt_tokens(case["prompt"])
+        payload = prompt_bytes(tokens)
+        prompt_file = run_dir / "tokens" / f"{case['id']}.i32"
+        prompt_file.write_bytes(payload)
+        measured[case["id"]] = measure_case(args, case, tokens, payload, prompt_file,
+                                            run_dir, nvml)
+    status = "ok" if all(case["error"] is None for case in measured.values()) else "failed"
+    run = {
+        "schema": RUN_SCHEMA,
+        "run_id": run_id,
+        "created_at": manifest["created_at"],
+        "manifest_sha256": manifest_sha,
+        "producer": manifest["producer"],
+        "suite": {"id": suite["id"], "version": suite["version"], "tier": tier,
+                  "sha256": tier_sha, "file_sha256": file_sha,
+                  "parity_sha256": parity_sha},
+        "code": code,
+        "model": manifest["model"],
+        "backend": args.backend,
+        "measurement": manifest["measurement"],
+        "build": build,
+        "hardware": hardware,
+        "purpose": purpose,
+        "case_ids": selected_ids,
+        "cases_expected": expected_ids,
+        "cases": measured,
+        "status": status,
+        "errors": [case["error"] for case in measured.values() if case["error"]],
+    }
+    run_path = run_dir / "run.json"
+    write_json(run_path, run)
+    print(f"run: {run_path}")
+    print(f"manifest: {manifest_path}")
+    return run, run_path
+
+
+def _environment_identity(record: dict) -> dict:
+    model_sha = record.get("model", {}).get("sha256")
+    if model_sha is None:
+        model_sha = record.get("model_sha256")
+    return {
+        "producer_version": record.get("producer", {}).get("version"),
+        "suite_id": record.get("suite", {}).get("id"),
+        "suite_version": record.get("suite", {}).get("version"),
+        "model_sha256": model_sha,
+        "backend": record.get("backend"),
+        "measurement": {key: record.get("measurement", {}).get(key)
+                        for key in ("kind", "warmup", "prefill_chunk")},
+        "build": {key: record.get("build", {}).get(key)
+                  for key in ("cmake_build_type", "cuda_arch")},
+        "gpu": {key: (record.get("hardware", {}).get("gpus") or [{}])[0].get(key)
+                for key in ("name", "uuid", "driver")},
+    }
+
+
+def _identity_mismatch(first: dict, second: dict) -> str | None:
+    first_env = _environment_identity(first)
+    second_env = _environment_identity(second)
+    for key, value in first_env.items():
+        if value is None or second_env[key] is None:
+            return f"{key} missing"
+        if isinstance(value, dict) and (
+                any(item is None for item in value.values()) or
+                any(item is None for item in second_env[key].values())):
+            return f"{key} missing"
+        if value != second_env[key]:
+            return f"{key} mismatch"
+    return None
+
+
+def _environment_mismatch(run: dict, baseline: dict) -> str | None:
+    return _identity_mismatch(run, baseline)
+
+
+def _tier_mismatch(run: dict, baseline: dict) -> str | None:
+    mismatch = _environment_mismatch(run, baseline)
+    if mismatch is not None:
+        return mismatch
+    tier = run.get("suite", {}).get("tier")
+    if tier not in baseline.get("tiers", {}):
+        return f"baseline has no tier {tier}"
+    if run["suite"].get("sha256") != baseline["tiers"][tier].get("sha256"):
+        return "suite tier digest mismatch"
+    return None
+
+
+def _metric_verdict(base: dict, run: dict, metric: str) -> dict:
+    spec = METRICS[metric]
+    base_median = base.get("median")
+    run_median = run.get("median")
+    if base_median is None or run_median is None:
+        return {"metric": metric, "status": "missing",
+                "base": base_median, "run": run_median}
+    sigma = base.get("mad") or 0.0
+    margin = max(Z_SCORE * sigma, spec["rel_floor"] * abs(base_median),
+                 spec["abs_floor"])
+    delta = run_median - base_median
+    signed = (delta if spec["higher_is_better"] else -delta)
+    status = ("regressed" if signed < -margin else
+              "progress" if signed > margin else "flat")
+    return {"metric": metric, "status": status, "base": base_median,
+            "run": run_median, "delta": delta, "margin": margin}
+
+
+def _score(tier_base: dict, run: dict) -> float | None:
+    promote = [case_id for case_id, case in tier_base["cases"].items()
+               if case.get("promote")]
+    use = promote if promote else list(tier_base["cases"])
+    ratios = []
+    for case_id in use:
+        base_case = tier_base["cases"].get(case_id)
+        run_case = run["cases"].get(case_id)
+        if not base_case or not run_case:
+            continue
+        for metric in METRICS:
+            if not METRICS[metric]["scored"]:
+                continue
+            base_median = base_case["metrics"].get(metric, {}).get("median")
+            run_median = run_case["stats"].get(metric, {}).get("median")
+            if base_median and run_median:
+                ratios.append(math.log(run_median / base_median))
+    return math.exp(sum(ratios) / len(ratios)) if ratios else None
+
+
+def evaluate_gate(run: dict, baseline: dict, *, allow_dirty: bool = False,
+                  confirm: dict | None = None,
+                  parity: dict | None = None) -> tuple[dict, int]:
+    checks: list[dict] = []
+
+    def stop(status: str, code: int, reason: str | None = None,
+             **summary) -> tuple[dict, int]:
+        gate = {"schema": GATE_SCHEMA, "status": status, "checks": checks}
+        if reason is not None:
+            gate["reason"] = reason
+        gate.update(summary)
+        return gate, code
+
+    if run.get("schema") != RUN_SCHEMA:
+        return stop("stale", EXIT_STALE, "run schema mismatch")
+    if run.get("status") != "ok":
+        return stop("partial", EXIT_PARTIAL, "run status is not ok")
+    if run.get("purpose", "measure") != "measure":
+        return stop("stale", EXIT_STALE, "run purpose is not measure")
+    if baseline.get("schema") != BASELINE_SCHEMA:
+        return stop("stale", EXIT_STALE, "baseline schema mismatch")
+    if parity is not None:
+        if parity.get("schema") != PARITY_SCHEMA:
+            return stop("stale", EXIT_STALE, "parity schema mismatch")
+        if parity.get("model_sha256") != baseline.get("model_sha256"):
+            return stop("stale", EXIT_STALE, "parity model mismatch")
+        parity_code = parity.get("code", {})
+        run_code = run.get("code", {})
+        if parity_code.get("commit") != run_code.get("commit"):
+            return stop("stale", EXIT_STALE, "parity commit mismatch")
+        if parity_code.get("dirty") and not run_code.get("dirty"):
+            return stop("stale", EXIT_STALE, "parity came from a dirty tree")
+        if parity.get("backend") != run.get("backend"):
+            return stop("stale", EXIT_STALE, "parity backend mismatch")
+        if parity.get("build", {}).get("cli_sha256") != run.get("build", {}).get(
+                "cli_sha256"):
+            return stop("stale", EXIT_STALE, "parity build mismatch")
+        if parity.get("suite", {}).get("parity_sha256") != run["suite"].get(
+                "parity_sha256"):
+            return stop("stale", EXIT_STALE, "parity suite digest mismatch")
+    mismatch = _tier_mismatch(run, baseline)
+    if mismatch is not None:
+        return stop("stale", EXIT_STALE, mismatch)
+    if run.get("code", {}).get("dirty") and not allow_dirty:
+        return stop("dirty", EXIT_STALE, "dirty working tree")
+    tier = run["suite"]["tier"]
+    tier_base = baseline["tiers"][tier]
+    reps_min = tier_base.get("reps_min", 1)
+    for case_id, case in run["cases"].items():
+        if len(case.get("samples", [])) < reps_min:
+            return stop("partial", EXIT_PARTIAL,
+                        f"{case_id} has fewer than {reps_min} samples")
+    temperatures = [sample.get("gpu_temperature_c")
+                    for case in run["cases"].values()
+                    for sample in case.get("samples", [])
+                    if sample.get("gpu_temperature_c") is not None]
+    if temperatures and max(temperatures) > MAX_GPU_TEMPERATURE_C:
+        return stop("noisy", EXIT_NOISY,
+                    f"GPU temperature {max(temperatures):.1f} C")
+    if parity is not None and parity.get("status") != "ok":
+        checks.append({"check": "parity", "status": "failed"})
+        return stop("parity-failed", EXIT_REGRESSION, score=_score(tier_base, run),
+                    promotable=False, regressions=[],
+                    missing_required=[], parity="failed")
+    regressions = []
+    missing_required = []
+    for case_id, base_case in tier_base["cases"].items():
+        case = run["cases"].get(case_id)
+        if case is None:
+            return stop("partial", EXIT_PARTIAL, f"missing case {case_id}")
+        if case.get("prompt_sha256") != base_case.get("prompt_sha256"):
+            return stop("stale", EXIT_STALE,
+                        f"prompt hash mismatch for {case_id}")
+        if not base_case.get("gate", True):
+            continue
+        for metric, spec in METRICS.items():
+            if not spec["gate"]:
+                continue
+            base_stats = base_case.get("metrics", {}).get(metric)
+            run_stats = case.get("stats", {}).get(metric)
+            if not base_stats or base_stats.get("median") is None:
+                if spec["required_for_promotion"]:
+                    missing_required.append(f"{case_id}/{metric}")
+                continue
+            if not run_stats or run_stats.get("median") is None:
+                checks.append({"case": case_id, "metric": metric,
+                               "status": "missing"})
+                if spec["required_for_promotion"]:
+                    missing_required.append(f"{case_id}/{metric}")
+                continue
+            verdict = _metric_verdict(base_stats, run_stats, metric)
+            verdict["case"] = case_id
+            checks.append(verdict)
+            if verdict["status"] == "regressed":
+                regressions.append(f"{case_id}/{metric}")
+    score = _score(tier_base, run)
+    promotable = False
+    if parity is None:
+        parity_state = "missing"
+    else:
+        checks.append({"check": "parity", "status": "ok"})
+        parity_state = "ok"
+        promotable = bool(
+            tier_base.get("promotion", False) and not regressions and
+            not missing_required and score is not None and
+            score >= tier_base.get("min_score", PROMOTE_MIN_SCORE))
+    summary = {"score": score, "promotable": promotable,
+               "regressions": regressions,
+               "missing_required": sorted(missing_required),
+               "parity": parity_state}
+    if not regressions:
+        return stop("pass", EXIT_OK, **summary)
+    if confirm is None:
+        return stop("needs-confirm", EXIT_REGRESSION, **summary)
+    if confirm.get("status") != "ok":
+        return stop("partial-confirm", EXIT_PARTIAL,
+                    "confirm run status is not ok", **summary)
+    confirm_mismatch = _environment_mismatch(confirm, baseline)
+    if confirm_mismatch is None and confirm.get("suite", {}).get(
+            "sha256") != run["suite"].get("sha256"):
+        confirm_mismatch = "confirm suite tier digest mismatch"
+    if confirm_mismatch is not None:
+        return stop("stale-confirm", EXIT_STALE, confirm_mismatch, **summary)
+    confirmed = []
+    for check in checks:
+        if check.get("status") != "regressed":
+            continue
+        confirm_case = confirm["cases"].get(check["case"])
+        if confirm_case is None:
+            return stop("partial-confirm", EXIT_PARTIAL,
+                        f"confirm run is missing {check['case']}", **summary)
+        if (confirm_case.get("prompt_sha256") !=
+                tier_base["cases"][check["case"]].get("prompt_sha256")):
+            return stop("stale-confirm", EXIT_STALE,
+                        f"confirm prompt mismatch for {check['case']}", **summary)
+        base_stats = tier_base["cases"][check["case"]]["metrics"][check["metric"]]
+        if confirm_case.get("stats", {}).get(
+                check["metric"], {}).get("median") is not None:
+            verdict = _metric_verdict(base_stats,
+                                      confirm_case["stats"][check["metric"]],
+                                      check["metric"])
+            if verdict["status"] == "regressed":
+                confirmed.append(f"{check['case']}/{check['metric']}")
+    summary["confirm_regressions"] = sorted(confirmed)
+    if confirmed:
+        return stop("regressed", EXIT_REGRESSION, **summary)
+    return stop("unstable", EXIT_OK, **summary)
+
+
+def print_gate(gate: dict) -> None:
+    def fmt(value):
+        return "n/a" if value is None else f"{value:.6g}"
+
+    print(f"gate: {gate.get('status')} score={gate.get('score')} "
+          f"promotable={gate.get('promotable')} parity={gate.get('parity')}")
+    if gate.get("missing_required"):
+        print(f"  missing required: {', '.join(gate['missing_required'])}")
+    for check in gate.get("checks", []):
+        if "case" not in check:
+            print(f"  {check.get('check')}: {check.get('status')}")
+            continue
+        print(f"  {check['case']:12s} {check['metric']:24s} "
+              f"base={fmt(check.get('base')):>12s} run={fmt(check.get('run')):>12s} "
+              f"delta={(check.get('delta') or 0):+9.3g} "
+              f"margin={fmt(check.get('margin')):>10s} {check['status']}")
+
+
+def _load_baseline(path: Path) -> dict:
+    if not path.is_file():
+        fail(f"baseline not found: {path}", EXIT_STALE)
+    return read_json(path)
+
+
+def _finish_gate(gate: dict, code: int, *, run_id: str, baseline_id,
+                 out_path: Path | None, parity_path: Path | None = None) -> int:
+    gate["run_id"] = run_id
+    gate["baseline_id"] = baseline_id
+    if parity_path is not None and gate.get("parity") in ("ok", "failed"):
+        gate["parity_artifact_sha256"] = sha256_file(parity_path)
+    if out_path is not None:
+        write_json(out_path, gate)
+        print(f"gate: {out_path}")
+    print_gate(gate)
+    print(f"verdict: {gate['status'].upper()} (exit {code})")
+    return code
+
+
+def _verify_manifest(run_path: Path, run: dict) -> None:
+    manifest_path = run_path.parent / "manifest.json"
+    if not manifest_path.is_file():
+        fail(f"manifest not found next to {run_path}", EXIT_STALE)
+    if sha256_file(manifest_path) != run.get("manifest_sha256"):
+        fail("manifest hash does not match run.json", EXIT_STALE)
+    validate_manifest(read_json(manifest_path))
+
+
+def command_run(args) -> int:
+    suite = load_suite(args.suite)
+    tier = suite["tiers"].get(args.tier)
+    if tier is None:
+        fail(f"unknown tier: {args.tier}")
+    if args.reps is None:
+        args.reps = tier["reps"]
+    if args.reps <= 0:
+        fail("--reps must be positive")
+    if args.backend != suite["measurement"]["backend"]:
+        fail("backend does not match the suite measurement")
+    if args.prefill_chunk is None:
+        args.prefill_chunk = suite["measurement"]["prefill_chunk"]
+    if args.prefill_chunk <= 0:
+        fail("--prefill-chunk must be positive")
+    args.model = Path(args.model)
+    args.cli = Path(args.cli)
+    if not args.model.is_file():
+        fail(f"model not found: {args.model}", EXIT_SKIP)
+    if not args.cli.is_file():
+        fail(f"CLI not found: {args.cli}", EXIT_SKIP)
+    args.out.mkdir(parents=True, exist_ok=True)
+    run, run_path = _execute_run(args, suite, args.tier, args.out)
+    if run["status"] != "ok":
+        return EXIT_PARTIAL
+    if args.baseline is None:
+        return EXIT_OK
+    baseline = _load_baseline(Path(args.baseline))
+    parity = read_json(Path(args.parity)) if args.parity else None
+    gate, code = evaluate_gate(run, baseline, allow_dirty=args.allow_dirty,
+                               parity=parity)
+    if gate["status"] == "needs-confirm" and args.confirm:
+        regressed = sorted({item.split("/", 1)[0] for item in gate["regressions"]})
+        provenance = {
+            "code": run["code"], "tier_sha": run["suite"]["sha256"],
+            "file_sha": run["suite"]["file_sha256"],
+            "model_sha": run["model"]["sha256"], "hardware": run["hardware"],
+            "build": run["build"],
+        }
+        confirm, _ = _execute_run(args, suite, args.tier, args.out, regressed,
+                                  provenance, purpose="confirm")
+        if confirm["status"] != "ok":
+            return EXIT_PARTIAL
+        gate, code = evaluate_gate(run, baseline, allow_dirty=args.allow_dirty,
+                                   confirm=confirm, parity=parity)
+        gate["confirm_run"] = confirm["run_id"]
+    return _finish_gate(
+        gate, code, run_id=run["run_id"],
+        baseline_id=baseline.get("baseline_id"),
+        out_path=run_path.parent / "gate.json",
+        parity_path=Path(args.parity) if args.parity else None)
+
+
+def command_gate(args) -> int:
+    run_path = Path(args.run)
+    run = read_json(run_path)
+    baseline = _load_baseline(Path(args.baseline))
+    _verify_manifest(run_path, run)
+    confirm = read_json(Path(args.confirm_run)) if args.confirm_run else None
+    parity = read_json(Path(args.parity)) if args.parity else None
+    gate, code = evaluate_gate(run, baseline, allow_dirty=args.allow_dirty,
+                               confirm=confirm, parity=parity)
+    return _finish_gate(
+        gate, code, run_id=run.get("run_id"),
+        baseline_id=baseline.get("baseline_id"),
+        out_path=Path(args.out) if args.out else None,
+        parity_path=Path(args.parity) if args.parity else None)
+
+
+def _accept_identity(first: dict, second: dict) -> str | None:
+    mismatch = _identity_mismatch(first, second)
+    if mismatch is not None:
+        return mismatch
+    if first["suite"].get("tier") != second["suite"].get("tier"):
+        return "suite tier mismatch"
+    if first["suite"].get("sha256") != second["suite"].get("sha256"):
+        return "suite tier digest mismatch"
+    if first["code"].get("commit") != second["code"].get("commit"):
+        return "commit mismatch"
+    return None
+
+
+def _merge_tier_baseline(first_run: dict, second_run: dict, tolerance: float,
+                         promotion: bool = False,
+                         min_score: float = PROMOTE_MIN_SCORE) -> dict:
+    runs = [first_run, second_run]
+    cases = {}
+    first_run = runs[0]
+    for case_id, first_case in first_run["cases"].items():
+        second_case = runs[1]["cases"].get(case_id)
+        if second_case is None:
+            fail(f"second run is missing case {case_id}", EXIT_STALE)
+        metrics = {}
+        for metric in METRICS:
+            first_stats = first_case["stats"].get(metric)
+            second_stats = second_case["stats"].get(metric)
+            first_median = first_stats.get("median") if first_stats else None
+            second_median = second_stats.get("median") if second_stats else None
+            if (METRICS[metric]["gate"] and first_median is not None and
+                    second_median is not None):
+                reference = max(abs(first_median), abs(second_median), 1.0)
+                if abs(first_median - second_median) / reference > tolerance:
+                    fail(f"{case_id}/{metric} differs by more than "
+                         f"{tolerance:.1%} between the two accept runs",
+                         EXIT_NOISY)
+            values = []
+            for run in runs:
+                values.extend(sample.get(metric)
+                              for sample in run["cases"][case_id]["samples"]
+                              if sample.get(metric) is not None)
+            metrics[metric] = median_mad(values)
+        cases[case_id] = {
+            "prompt_tokens": first_case["prompt_tokens"],
+            "prompt_sha256": first_case["prompt_sha256"],
+            "decode_steps": first_case["decode_steps"],
+            "gate": first_case.get("gate", True),
+            "promote": first_case["promote"],
+            "metrics": metrics,
+        }
+    return {
+        "sha256": first_run["suite"]["sha256"],
+        "promotion": promotion,
+        "min_score": min_score,
+        "reps_min": min(len(run["cases"][case_id]["samples"])
+                        for run in runs for case_id in run["cases"]),
+        "accepted_runs": [run["run_id"] for run in runs],
+        "accepted_manifests": [run.get("manifest_sha256") for run in runs],
+        "source_commit": first_run["code"]["commit"],
+        "cases": cases,
+    }
+
+
+def command_accept(args) -> int:
+    paths = [Path(path) for path in args.run]
+    if len(paths) != 2:
+        fail("accept requires exactly two --run arguments")
+    runs = [read_json(path) for path in paths]
+    if not 0.0 < args.tolerance <= 1.0:
+        fail("--tolerance must be in (0, 1]")
+    for path, run in zip(paths, runs):
+        _verify_manifest(path, run)
+    first, second = runs
+    if first.get("run_id") == second.get("run_id"):
+        fail("accept requires two independent runs, not the same run twice",
+             EXIT_STALE)
+    mismatch = _accept_identity(first, second)
+    if mismatch:
+        fail(f"runs are not comparable: {mismatch}", EXIT_STALE)
+    suite = load_suite(args.suite)
+    tier = first["suite"]["tier"]
+    if (first["suite"].get("id"), first["suite"].get("version")) != (
+            suite["id"], suite["version"]):
+        fail("run suite does not match --suite", EXIT_STALE)
+    expected = {case["id"] for case in effective_cases(suite, tier)}
+    for run in runs:
+        if run.get("status") != "ok":
+            fail("accept refuses a failed run", EXIT_PARTIAL)
+        if run.get("purpose", "measure") != "measure":
+            fail("accept refuses a confirm/subset run", EXIT_STALE)
+        if run.get("code", {}).get("dirty"):
+            fail("accept refuses a dirty run", EXIT_STALE)
+        if set(run.get("cases", {})) != expected:
+            fail(f"run {run.get('run_id')} does not cover every {tier} case",
+                 EXIT_STALE)
+    tier_base = _merge_tier_baseline(
+        first, second, args.tolerance, suite["tiers"][tier]["promotion"],
+        suite["promotion"]["min_score"])
+    baseline_path = Path(args.out)
+    if baseline_path.is_file():
+        baseline = read_json(baseline_path)
+        if baseline.get("schema") != BASELINE_SCHEMA:
+            fail("existing baseline has an unsupported schema", EXIT_STALE)
+        mismatch = _environment_mismatch(first, baseline)
+        if mismatch:
+            fail(f"existing baseline mismatch: {mismatch}", EXIT_STALE)
+    else:
+        baseline = {
+            "schema": BASELINE_SCHEMA,
+            "baseline_id": args.baseline_id,
+            "created_at": utc_now(),
+            "producer": {"name": BENCH_PRODUCER, "version": BENCH_VERSION},
+            "suite": {"id": first["suite"]["id"],
+                      "version": first["suite"]["version"]},
+            "model_sha256": first["model"]["sha256"],
+            "backend": first["backend"],
+            "measurement": first["measurement"],
+            "build": first["build"],
+            "hardware": first["hardware"],
+            "tiers": {},
+        }
+    baseline.setdefault("tiers", {})[tier] = tier_base
+    baseline["updated_at"] = utc_now()
+    write_json(baseline_path, baseline)
+    print(f"baseline: {baseline_path} tier={tier}")
+    for case_id, case in tier_base["cases"].items():
+        print(f"  {case_id}: {case['metrics']['decode_tokens_per_s']['median']:.3f} decode t/s")
+    return EXIT_OK
+
+
+def command_report(args) -> int:
+    results = Path(args.results)
+    if not results.is_dir():
+        fail(f"results directory not found: {results}", EXIT_SKIP)
+    baseline = read_json(Path(args.baseline)) if args.baseline else None
+    rows = []
+    for path in sorted(results.glob("*/run.json")):
+        try:
+            run = read_json(path)
+        except BenchError:
+            continue
+        if run.get("schema") != RUN_SCHEMA:
+            continue
+        if run.get("purpose", "measure") != "measure":
+            continue
+        score = None
+        if baseline is not None and _tier_mismatch(run, baseline) is None:
+            score = _score(baseline["tiers"][run["suite"]["tier"]], run)
+        rows.append((run.get("created_at", ""), run, score))
+    rows.sort(key=lambda row: row[0])
+    print("created_at            tier      commit     dirty  score   status")
+    for created, run, score in rows:
+        commit = (run.get("code", {}).get("commit") or "nogit")[:8]
+        score_text = "n/a" if score is None else f"{score:.4f}"
+        print(f"{created:20s} {run['suite']['tier']:9s} {commit:10s} "
+              f"{str(run['code']['dirty']):5s} {score_text:7s} {run.get('status')}")
+    return EXIT_OK
+
+
+def command_parity(args) -> int:
+    suite = load_suite(args.suite)
+    engine = Path(args.engine_build) / "inference" / "instinct-cli"
+    bench = Path(args.bench_build)
+    logits_tool = bench / "benchmark" / "llama-logits"
+    compare_tool = bench / "benchmark" / "benchmark-tool"
+    if not engine.is_file() or not logits_tool.is_file() or not compare_tool.is_file():
+        fail("parity tools are missing; build benchmark E2E and the engine",
+             EXIT_SKIP)
+    out = Path(args.out) if args.out else (
+        DEFAULT_RESULTS / f"parity-{utc_stamp()}.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    log_dir = out.parent / (out.stem + "-logs")
+    log_dir.mkdir(exist_ok=True)
+    env = os.environ.copy()
+    env["BACKEND"] = args.backend
+    env["INFERENCE_BUILD_DIR"] = str(Path(args.engine_build).resolve())
+    env["BENCH_BUILD_DIR"] = str(Path(args.bench_build).resolve())
+    model_sha = model_sha256(Path(args.model))
+    code = git_info()
+    build = build_info(engine, Path(args.engine_build))
+    env["MODEL_SHA256"] = model_sha
+    entries = []
+    for kind in ("logits", "generation"):
+        for entry in suite.get("parity", {}).get(kind, []):
+            tokens = token_csv(prompt_tokens(entry["prompt"]))
+            if kind == "logits":
+                command = [str(ROOT / "benchmark" / "compare_logits.sh"),
+                           str(args.model), tokens, str(entry["atol"]),
+                           str(entry["rtol"])]
+            else:
+                command = [str(ROOT / "benchmark" / "compare_generation.sh"),
+                           str(args.model), tokens, str(entry["n_tokens"])]
+            log_path = log_dir / f"{entry['id']}.log"
+            try:
+                result = subprocess.run(command, env=env, text=True,
+                                        capture_output=True, timeout=args.timeout_s)
+                log_path.write_text(result.stdout + result.stderr, encoding="utf-8")
+                status = "pass" if result.returncode == 0 else "fail"
+                entries.append({"id": entry["id"], "kind": kind,
+                                "status": status,
+                                "exit_code": result.returncode,
+                                "log": str(log_path)})
+            except (OSError, subprocess.TimeoutExpired) as error:
+                entries.append({"id": entry["id"], "kind": kind,
+                                "status": "error", "error": str(error),
+                                "log": str(log_path)})
+    status = "ok" if entries and all(entry["status"] == "pass"
+                                     for entry in entries) else "failed"
+    parity = {"schema": PARITY_SCHEMA, "created_at": utc_now(),
+              "suite": {"id": suite["id"], "version": suite["version"],
+                        "file_sha256": sha256_file(args.suite),
+                        "parity_sha256": parity_digest(suite)},
+              "model_sha256": model_sha, "backend": args.backend,
+              "code": code, "build": build,
+              "engine_build": str(Path(args.engine_build).resolve()),
+              "bench_build": str(Path(args.bench_build).resolve()),
+              "status": status, "entries": entries}
+    write_json(out, parity)
+    print(f"parity: {out} status={status}")
+    for entry in entries:
+        print(f"  {entry['id']}: {entry['status']}")
+    return EXIT_OK if status == "ok" else EXIT_REGRESSION
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="measure a suite tier")
+    run.add_argument("--suite", type=Path, default=DEFAULT_SUITE)
+    run.add_argument("--tier", default="smoke")
+    run.add_argument("--model", required=True)
+    run.add_argument("--cli", default=str(ROOT / DEFAULT_CLI))
+    run.add_argument("--backend", default="cuda", choices=("cuda",))
+    run.add_argument("--build-dir", type=Path)
+    run.add_argument("--reps", type=int)
+    run.add_argument("--prefill-chunk", type=int)
+    run.add_argument("--out", type=Path, default=DEFAULT_RESULTS)
+    run.add_argument("--baseline", type=Path)
+    run.add_argument("--parity", type=Path)
+    run.add_argument("--allow-dirty", action="store_true")
+    run.add_argument("--no-confirm", dest="confirm", action="store_false")
+    run.add_argument("--timeout-s", type=int, default=3600)
+    run.set_defaults(confirm=True, func=command_run)
+
+    gate = sub.add_parser("gate", help="compare a run to a baseline")
+    gate.add_argument("--run", required=True)
+    gate.add_argument("--baseline", required=True)
+    gate.add_argument("--confirm-run")
+    gate.add_argument("--parity")
+    gate.add_argument("--allow-dirty", action="store_true")
+    gate.add_argument("--out", type=Path)
+    gate.set_defaults(func=command_gate)
+
+    accept = sub.add_parser("accept", help="accept two clean runs as a baseline tier")
+    accept.add_argument("--suite", type=Path, default=DEFAULT_SUITE)
+    accept.add_argument("--run", action="append", required=True)
+    accept.add_argument("--out", required=True)
+    accept.add_argument("--baseline-id", required=True)
+    accept.add_argument("--tolerance", type=float, default=0.03)
+    accept.set_defaults(func=command_accept)
+
+    report = sub.add_parser("report", help="print recorded run history")
+    report.add_argument("--results", default=str(DEFAULT_RESULTS))
+    report.add_argument("--baseline")
+    report.set_defaults(func=command_report)
+
+    parity = sub.add_parser("parity", help="run suite parity workflows")
+    parity.add_argument("--suite", type=Path, default=DEFAULT_SUITE)
+    parity.add_argument("--model", required=True)
+    parity.add_argument("--engine-build", default=str(ROOT / "build-cuda-release"))
+    parity.add_argument("--bench-build", default=str(ROOT / "build-bench"))
+    parity.add_argument("--backend", default="cuda", choices=("cuda",))
+    parity.add_argument("--out", type=Path)
+    parity.add_argument("--timeout-s", type=int, default=1800)
+    parity.set_defaults(func=command_parity)
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except BenchError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return error.code
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

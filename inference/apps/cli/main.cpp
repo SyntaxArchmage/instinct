@@ -20,7 +20,9 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -40,6 +42,7 @@ struct RunOptions {
     bool stream = false;
     const char* logits_out = nullptr;
     const char* tokens_out = nullptr;
+    const char* benchmark_json = nullptr;
     long benchmark_steps = 0;
     bool speculative = false;
     long prefill_chunk = instinct::frontend::kDefaultPrefillChunk;
@@ -92,9 +95,11 @@ void usage() {
         "  --stream             print each generated token as it is sampled\n"
         "  --logits-out FILE    dump last-token logits and exit (parity mode)\n"
         "  --tokens-out FILE    generate greedily and dump the token IDs (parity)\n"
+        "  --tokens-file FILE   read prompt token IDs as little-endian int32\n"
         "  --benchmark N        prefill the prompt, then time N decode steps\n"
         "                       (with --speculative: N generated tokens)\n"
         "  --speculative        greedy MTP speculative generation/benchmark\n"
+        "  --benchmark-json F   write benchmark timings as JSON\n"
         "  --prefill-chunk N    chunk for --benchmark/--logits-out/--tokens-out (default 128)\n");
 }
 
@@ -131,18 +136,68 @@ bool parse_logit_bias(const char* text,
     return text != nullptr && instinct::frontend::parse_logit_bias(text, biases);
 }
 
+// Binary little-endian int32 token IDs, one per 4 bytes. The readout
+// harness writes this format so long prompts avoid argv length limits.
+bool read_tokens_file(const char* path, std::vector<std::int32_t>* tokens) {
+    if (path == nullptr) return false;
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) {
+        std::fprintf(stderr, "error: cannot open tokens file %s\n", path);
+        return false;
+    }
+    const std::streamoff bytes = input.tellg();
+    if (bytes <= 0 || bytes % static_cast<std::streamoff>(sizeof(std::int32_t)) != 0) {
+        std::fprintf(stderr, "error: tokens file must contain a positive multiple of 4 bytes\n");
+        return false;
+    }
+    tokens->resize(static_cast<std::size_t>(bytes) / sizeof(std::int32_t));
+    input.seekg(0, std::ios::beg);
+    input.read(reinterpret_cast<char*>(tokens->data()), bytes);
+    if (!input) {
+        std::fprintf(stderr, "error: cannot read tokens file %s\n", path);
+        return false;
+    }
+    return true;
+}
+
+double tokens_per_second(long tokens, double seconds) {
+    return seconds > 0.0 ? static_cast<double>(tokens) / seconds : 0.0;
+}
+
 void report_benchmark(std::size_t prompt_tokens, int chunk, double prefill_s,
                       long decode_tokens, double decode_s) {
     std::printf("benchmark: prefill_tokens=%zu prefill_chunk=%d prefill_s=%.6f "
                 "decode_steps=%ld decode_s=%.6f decode_tokens_per_s=%.3f\n",
                 prompt_tokens, chunk, prefill_s, decode_tokens, decode_s,
-                decode_s > 0.0 ? static_cast<double>(decode_tokens) / decode_s : 0.0);
+                tokens_per_second(decode_tokens, decode_s));
+}
+
+bool write_benchmark_json(const char* path, std::size_t prompt_tokens, int chunk,
+                          double prefill_s, long decode_steps, double decode_s,
+                          bool speculative) {
+    if (path == nullptr) return true;
+    std::ostringstream json;
+    json << std::setprecision(12);
+    json << "{\"schema\":\"instinct-benchmark.v1\","
+         << "\"prompt_tokens\":" << prompt_tokens << ','
+         << "\"prefill_chunk\":" << chunk << ','
+         << "\"prefill_tokens_per_s\":"
+         << tokens_per_second(static_cast<long>(prompt_tokens), prefill_s) << ','
+         << "\"prefill_s\":" << prefill_s << ','
+         << "\"decode_steps\":" << decode_steps << ','
+         << "\"decode_s\":" << decode_s << ','
+         << "\"decode_tokens_per_s\":"
+         << tokens_per_second(decode_steps, decode_s) << ','
+         << "\"speculative\":" << (speculative ? "true" : "false") << '}';
+    const std::string text = json.str();
+    return write_raw(path, text.data(), text.size());
 }
 
 template <typename ModelT>
 int benchmark_speculative_cli(const ModelT& model,
                               const std::vector<std::int32_t>& tokens,
-                              long decode_steps, int prefill_chunk) {
+                              long decode_steps, int prefill_chunk,
+                              const char* json_path) {
     using Clock = std::chrono::steady_clock;
     if (decode_steps <= 0 || prefill_chunk <= 0) return 2;
     std::string error;
@@ -188,14 +243,19 @@ int benchmark_speculative_cli(const ModelT& model,
     report_benchmark(tokens.size(), prefill_chunk, prefill_s, emitted, decode_s);
     std::printf("speculative: drafts=%ld accepted=%ld\n", spec_steps,
                 accepted_drafts);
-    return 0;
+    return write_benchmark_json(json_path, tokens.size(), prefill_chunk, prefill_s,
+                                emitted, decode_s, true)
+               ? 0
+               : 1;
 }
 
 template <typename ModelT>
 int benchmark_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
-                  long decode_steps, int prefill_chunk, bool speculative) {
+                  long decode_steps, int prefill_chunk, bool speculative,
+                  const char* json_path) {
     if (speculative) {
-        return benchmark_speculative_cli(model, tokens, decode_steps, prefill_chunk);
+        return benchmark_speculative_cli(model, tokens, decode_steps, prefill_chunk,
+                                         json_path);
     }
     using Clock = std::chrono::steady_clock;
     if (decode_steps <= 0 || prefill_chunk <= 0) return 2;
@@ -226,7 +286,10 @@ int benchmark_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
     const double decode_s =
         std::chrono::duration<double>(decode_end - prefill_end).count();
     report_benchmark(tokens.size(), prefill_chunk, prefill_s, decode_steps, decode_s);
-    return 0;
+    return write_benchmark_json(json_path, tokens.size(), prefill_chunk, prefill_s,
+                                decode_steps, decode_s, false)
+               ? 0
+               : 1;
 }
 
 template <typename ModelT>
@@ -235,7 +298,7 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
     if (options.benchmark_steps > 0) {
         return benchmark_cli(model, tokens, options.benchmark_steps,
                              static_cast<int>(options.prefill_chunk),
-                             options.speculative);
+                             options.speculative, options.benchmark_json);
     }
     const auto print_ids = [](const char* label,
                               const std::vector<std::int32_t>& ids) {
@@ -363,6 +426,7 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
 
 int main(int argc, char** argv) {
     const char* model_path = nullptr;
+    const char* tokens_file = nullptr;
     const char* backend = "cpu";
     std::vector<std::int32_t> tokens;
     bool tokens_set = false;
@@ -440,6 +504,12 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--logits-out") == 0) {
             options.logits_out = value();
             if (options.logits_out == nullptr) return invalid();
+        } else if (std::strcmp(option, "--tokens-file") == 0) {
+            tokens_file = value();
+            if (tokens_file == nullptr) return invalid();
+        } else if (std::strcmp(option, "--benchmark-json") == 0) {
+            options.benchmark_json = value();
+            if (options.benchmark_json == nullptr) return invalid();
         } else if (std::strcmp(option, "--tokens-out") == 0) {
             options.tokens_out = value();
             if (options.tokens_out == nullptr) return invalid();
@@ -480,8 +550,20 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (tokens_file != nullptr) {
+        if (tokens_set) {
+            std::fprintf(stderr, "error: --tokens and --tokens-file are exclusive\n");
+            return 2;
+        }
+        if (!read_tokens_file(tokens_file, &tokens)) return 2;
+        tokens_set = true;
+    }
     if (model_path == nullptr || !tokens_set) {
         usage();
+        return 2;
+    }
+    if (options.benchmark_json != nullptr && options.benchmark_steps <= 0) {
+        std::fprintf(stderr, "error: --benchmark-json requires --benchmark\n");
         return 2;
     }
     if (options.benchmark_steps > 0 &&

@@ -12,7 +12,9 @@
 | `compare_generation.sh` | 端到端 greedy generation（token 流）parity workflow |
 | `parity_common.sh` | 两个 parity workflow 的共享 preamble |
 | `compare_throughput.sh` | matched-protocol engine vs llama.cpp throughput 对比 |
-| `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（prefill/decode smoke） |
+| `suite/suite.v1.json` | versioned readout suite（smoke/standard/long、parity prompt） |
+| `harness/bench.py` | 单文件 stdlib readout：run / accept / gate / report / parity |
+| `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 readout baseline（B0 待提交） |
 | `results/` | 输出，gitignored |
 
 ## llama.cpp 依赖
@@ -27,6 +29,63 @@ BUILD=0 benchmark/setup_llama_cpp.sh    # 只拉源码；默认 build 编译 ggm
 ```
 
 commit 记录在 setup 输出与每次结果的 `.meta.json` 中。
+
+## Performance readout
+
+`benchmark/harness/bench.py` 是 v1 的 performance readout（analysis 见
+[`docs/design/19-perf-readout.md`](../docs/design/19-perf-readout.md)）。它只以
+subprocess 调 CLI 与 parity 脚本，不 link `inference/`；measurement 写
+`benchmark/results/readout/`，baseline 由人显式 accept 后提交。
+
+```bash
+# 一次 smoke（约 25 s，model load 后两个 context bucket × 3 reps）
+python3 benchmark/harness/bench.py run \
+  --tier smoke \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --cli build-cuda-release/inference/instinct-cli --backend cuda
+
+# 对照 committed baseline 并裁决；回归时自动补一次 confirm run（只多跑失败 case）
+python3 benchmark/harness/bench.py run ... \
+  --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json
+
+# 两次 clean run 接受为某个 tier 的 baseline（tier 从 run 推断；人工 review 后提交）
+python3 benchmark/harness/bench.py accept \
+  --run <run1.json> --run <run2.json> \
+  --baseline-id h800-qwen38-q4_0 \
+  --out benchmark/baseline/expected-h800-qwen38-q4_0.json
+
+# 历史趋势
+python3 benchmark/harness/bench.py report \
+  --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json
+
+# parity（需要 build-bench E2E + engine build；RSI promotion 必跑）
+python3 benchmark/harness/bench.py parity --model <gguf> \
+  --engine-build build-cuda-release --bench-build build-bench \
+  --out benchmark/results/readout/parity.json
+```
+
+- suite cells：smoke = ctx-128/1024；standard = smoke + ctx-4096/32768；long 再加
+  ctx-131072。tier 的 `promotion` 与 case 的 `gate`/`promote` 存在 suite JSON 中：
+  smoke 永不 promotable，ctx-128 只 trend，128K 只 reject-only。
+- measurement 是 cold process（每个 rep 新进程，model load 不计时）；每个 case 保留
+  per-rep samples，gate 用 median 与 MAD 的 per-bucket band（z=4、2% floor；VRAM
+  10%/512 MiB）。process VRAM 用 NVML 采样，避免 `nvidia-smi` fork/exec 扰动。
+- `run --baseline` 拒绝 dirty tree、suite/model/backend/build/GPU fingerprint 不匹配的
+  run；首次回归自动补一次 confirm run，两次都回归才失败。离线 `gate` 只接受显式
+  `--confirm-run`。
+- CLI `--tokens-file` 读 binary little-endian int32；`--benchmark-json` 按
+  [`contract/schema/instinct-benchmark.v1.json`](../contract/schema/instinct-benchmark.v1.json)
+  直接写 CLI timing，避免解析文本与长 prompt 的 `MAX_ARG_STRLEN`。
+- run manifest 由
+  [`contract/schema/run-manifest.v1.json`](../contract/schema/run-manifest.v1.json)
+  校验；accept 只接受覆盖整个 tier 的 measure run。
+- harness 自身有 stdlib unit tests：`python3 benchmark/harness/test_bench.py`（也由
+  顶层 `ctest` 的 `benchmark.harness` 运行，不依赖 benchmark/llama.cpp build）。
+- B0 committed baseline 与 CI smoke gate 尚未落地；它们是 readout 的下一步（见 19
+  OPEN）。在 baseline 提交前，`run --baseline` 会以 exit 4 拒绝执行。
+
+以上 readout 读数替代了下面手写的历史数字；历史数字保留作为优化线索，不再作为
+regression 基线。
 
 ## 运行
 
@@ -54,7 +113,8 @@ PROMPT=128 DECODE=16 REPS=3 \
 `compare_throughput.sh` 依次跑 `llama_cpp.sh` 和 `instinct.sh`，解析两边结果写
 `results/compare_*.json` 并打印 t/s 与 ratio。
 
-H800 cold smoke（Qwen3.8-27B Q4_0，engine REPS=3，llama REPS=1；8-token linear
+历史 H800 cold smoke（Qwen3.8-27B Q4_0，engine REPS=3，llama REPS=1；这些是手写记录，
+新读数用 `bench.py` 生成；8-token linear
 weight reuse、Q4_0/Q4_1/F32 lane mapping、1024-thread rms_norm、GDN column-block
 split、decode split-KV attention、`linear` epilogue（residual / silu_mul / sigmoid / softplus_affine）、model-level 单 sync、
 rope table 缓存、

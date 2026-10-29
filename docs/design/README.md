@@ -25,6 +25,7 @@
 | [16-serving-session.md](16-serving-session.md) | frontend Session + streaming + 内部 token-ID HTTP/SSE server；OpenAI schema 待 tokenizer | decided |
 | [17-parallel-linear.md](17-parallel-linear.md) | kernel 内部 thread pool；linear 按 output row 并行，bitwise 不变 | decided |
 | [18-continuation-scoring.md](18-continuation-scoring.md) | continuation scoring：teacher-forced raw logprob；token-ID CLI + HTTP `/score` | decided |
+| [19-perf-readout.md](19-perf-readout.md) | performance readout：versioned suite、committed baseline、gate 与 RSI 可验证 metric | analysis |
 
 ## Open questions
 
@@ -54,3 +55,7 @@
   `tokenizer.json` 依赖何时批准（见 05）？
 - continuation scoring 的跨 request prompt-prefix 复用与并行 batched scoring（见 18）？
 - 非 stream generation 的 timeout partial 响应是否加 per-sample `cancelled` 字段（见 18）？
+- performance readout 的 B0 阈值、confirm/A-A calibration、VRAM 测量与 scheduled
+  standard/long（见 19）？
+- RSI 的 `eval-result.v1`、`var/rsi/runs/<run-id>/` 与自动 promote/rollback 状态机
+  （见 19）？

@@ -1,0 +1,198 @@
+# 19 — performance readout 与 RSI 可验证 metric
+
+## Context
+
+Qwen3.8-27B 的 CUDA prototype 已经能稳定跑 prefill/decode，但性能只有一堆手工脚本和
+gitignored 的 `benchmark/results/`：没有 committed baseline、没有 CI perf gate、没有
+hardware/build fingerprint、没有统计量，也没有 RSI 可以裁决的 promotion metric。
+`benchmark/README.md` 的 373 t/s prefill / 64.9 t/s decode 是历史手写读数，最新仓库里
+没有对应的结果文件；同一个 commit 的 prefill 也有 ~5% 的 run-to-run 漂移。
+
+RSI P0（[`rsi/inference/README.md`](../../rsi/inference/README.md)）要求
+measure → store → parity → gate；[07](07-repo-layout.md) 的 I8/I9 要求每次 run 有
+manifest（commit/model/config/tier）且 promote 前过 parity + regression。当前已经落地
+measurement 侧的 suite、harness 与 manifest schema；committed baseline、CI perf gate、
+`var/rsi/` 与自动 propose 仍不存在。因此先把 measurement/readout 做成可复现的
+基础设施，再谈自动 propose。
+
+本文是 **analysis**：v1 的具体阈值与 baseline 需要 B0 实测后 review；未决项在 OPEN。
+
+## Proposed design (v1)
+
+### 1. 分层
+
+- **measurement 归 `benchmark/`**：`benchmark/harness/bench.py` 是单文件 Python
+  stdlib；只以 subprocess 调 `instinct-cli`、`llama-logits`、`compare_*.sh`，不
+  include/link `inference/`（I9），也不新增依赖。
+- **suite 是版本化数据**：`benchmark/suite/suite.v1.json` 用 case catalog + tier 的
+  case-id 列表，固定 prompt recipe、decode steps、reps、measurement kind、prefill
+  chunk、promote cell 与 parity prompt。每个 tier 的内容有独立 digest；改动 long tier
+  不会让 smoke/standard run 变成 stale。
+- **baseline 是 committed 数据**：`benchmark/baseline/expected-<hardware>-<model>.json`
+  保存每个 tier 的 per-case median/MAD 与 provenance；原始 run 仍写
+  `benchmark/results/readout/`（I4 的 measurement 例外，gitignored）。
+- **RSI decision 留在 `rsi/inference/`**：v1 只提供 gate 规则与 `bench.py gate`
+  命令；自动 propose/A-B/promote 状态机后续再做。
+
+### 2. suite 与 measurement
+
+tier：
+
+| tier | cases | reps | promotion | 用途 |
+|---|---|---|---|---|
+| smoke | ctx-128, ctx-1024 | 3 | false | 每次 push 的 CI（约 25 s/model load 后） |
+| standard | smoke + ctx-4096 + ctx-32768 | 3 | true | B0 baseline / RSI promotion |
+| long | standard + ctx-131072 | 1 | false | manual/weekly；128K reject-only |
+
+- tier 的 `promotion` 与 case 的 `gate`/`promote` 是 suite 数据，不是 prose：
+  smoke 永不 promotable；`ctx-128` 只记录/trend，不参与 gate；`ctx-131072` gate 但
+  promote=false，只能触发 REJECT。
+- RSI promotion cells = `{prefill, decode} × {ctx-1024, ctx-4096, ctx-32768}`。
+- measurement kind = `cold-process`：每个 rep 都是新进程；model load 不计入
+  prefill/decode timing，与既有 `baseline/instinct.sh` 和历史读数一致。没有 warmup。
+- prompt 是 token-ID range（`1..N`），不依赖 tokenizer；suite 只存 recipe，run 里记录
+  `prompt_sha256`。`instinct-cli --tokens-file` 读 little-endian int32，避免 32K/128K
+  时 CSV 触发 `MAX_ARG_STRLEN`；`--benchmark-json` 让 CLI 直接写 timing，不需要解析
+  人类文本。
+- 每个 case/rep 记录：CLI benchmark JSON（prompt/prefill/decode tokens 与 timing，
+  schema 见 `contract/schema/instinct-benchmark.v1.json`）、
+  wall time、host peak RSS（`/proc/<pid>/status` 约 1 Hz 采样）、process GPU memory
+  （NVML `nvmlDeviceGetComputeRunningProcesses` 每 100 ms 从同一进程采样，避免
+  fork/exec `nvidia-smi` 干扰测量）、measurement 期间 NVML 每 0.5 s 采样的 GPU
+  temperature/SM clock/throttle reasons。GPU 或 NVML 不可用时 memory 记为 `null`，
+  不做猜测；GPU 完全不可见时 skip 并返回 exit 3。
+- 统计量用 median 与 MAD（存储值已含 `1.4826 × median |x - median|` 的
+  normal-consistency factor），保留 per-rep samples。对 GPU 偶发 outlier 比
+  mean/stddev 稳健；MAD 为 0 时用相对 floor；gate 不再二次乘 1.4826。
+
+### 3. run manifest 与结果
+
+测量前写 `run-manifest.v1`（[schema](../../contract/schema/run-manifest.v1.json)）到
+`<out>/<run-id>/manifest.json`，包含：run_id、created_at、producer、code commit/
+dirty/diff sha、suite id/version/tier/tier digest/file sha/parity digest、model
+path/sha/bytes、backend、measurement、seed、config_sha256、kernel_tier、adapter、
+purpose（measure/confirm）、case_ids、build（CLI sha、CMake build type、CUDA arch、
+compiler）、hardware（CPU/OS/GPU name/uuid/driver/memory）、artifacts。I8 的
+seed/config/tier 字段即使当前为 `null`/常量也必须显式出现。当前 engine 还没有
+model plan/kernel config artifact，`config_sha256` 暂时哈希 backend/measurement/build；
+真正 plan hash 是后续项。测量后写 `run.json`，记录 `manifest_sha256`、per-case
+samples/stats、purpose/case subset、errors 与 status。
+
+`contract/schema/` 目前有 `run-manifest.v1` 与 CLI 的
+`instinct-benchmark.v1`；两者在写入/读取时都由 bench.py 校验。`eval-result.v1` 暂不
+实现（RSI promotion 状态机后置，见 OPEN）。bench.py 内置一个 draft-07 子集校验器
+（type/const/enum/required/properties/items/additionalProperties、minLength/
+maxLength/pattern/minimum/minItems/maxItems），不引入 `jsonschema` 依赖。
+
+### 4. baseline 与 gate
+
+- `bench.py accept --run A --run B --out <baseline>`：tier 从 run 推断；两次独立
+  clean run 必须来自同一 commit、同一 suite tier digest/model/backend/measurement/
+  hardware/build，且覆盖该 tier 的全部 case；每个 gate metric 的两次 median 差异
+  ≤ 3%（可调），否则拒绝；trend-only metric 只合并。baseline 合并两 run 的 per-rep samples，存 median/MAD、tier
+  promotion policy、accepted run ids 与 manifest hashes。baseline 只能由人/RSI
+  promote 后提交，不自动滚动。
+- `bench.py gate --run R --baseline B [--confirm-run C] [--parity P]`：
+  - identity：suite id/version + tier digest、model sha、backend、measurement
+    kind/warmup/prefill_chunk、build type/CUDA arch、GPU name/uuid/driver；不一致 →
+    exit 4，不做静默比较。
+  - dirty tree → exit 4；样本数少于 baseline reps_min → exit 6；GPU temp > 80 °C →
+    exit 5。
+  - per-gate-case band：`B`=baseline median，`σ`=baseline 存储的 robust MAD，
+    `M=max(4σ, 2%·|B|)`；throughput 高于/低于 band 判 progress/regress；peak device
+    bytes 用 `M=max(4σ, 10%·|B|, 512 MiB)`、越低越好。`wall_s`/`max_rss_kb` 只记录
+    为 trend，不参与 gate；GPU temp > 80 °C 判 noisy。
+  - required metric（prefill/decode/peak VRAM）缺失时 gate 仍可 pass 供 CI 使用，但
+    记录 `missing_required` 且 `promotable=false`。
+  - 首次 regress 只输出 `needs-confirm`。`run --baseline` 会自动为 regressed cases
+    补一次 confirm run；离线 `gate` 只接受显式 `--confirm-run`。同一 case/metric
+    再次 regress 才 fail；confirm 通过则 `unstable`（不 fail，但记录）。exit：0
+    pass/unstable，1 regress/parity，2 usage，3 skip，4 stale/dirty，5 noisy，6
+    partial。
+  - `score = exp(mean(log(run/base)))`，只对 `promote=true` 的 case 的 prefill+decode
+    取几何平均；没有 promote case（smoke）时用全部 gate case。score 是 progress
+    headline，不改变 PASS/FAIL。
+  - gate 结果同时给 `status`（pass/regressed/...）与 `promotable`。`promotable` 只有
+    在 tier promotion=true、parity=ok、无 regression、无 missing required、且
+    `score >= suite.promotion.min_score`（v1=1.02）时为 true；CI smoke 可以是 pass
+    但永远 non-promotable，RSI 只消费 `promotable`。
+  - `--parity` 的结果必须 all pass，且 commit、backend、CLI sha256、suite parity
+    digest 与 run 一致；gate JSON 记录 parity artifact sha256。v1 的 parity 由
+    `bench.py parity` 调用既有 `compare_logits.sh` / `compare_generation.sh`，记录
+    exit code + 原始 log。结构化 parity metric 后置。
+
+### 5. RSI 可验证 metric（v1）
+
+Promotion 判据（机械、可重放）：
+
+1. hard gates：调用方（RSI loop）先确保 build/ctest 通过；`bench.py gate` 返回
+   `status=pass` 且 `promotable=true`（已含 parity、无 performance cell REGRESSED、
+   peak VRAM 无 regression 与 required metric 齐全）。bench.py 本身不跑 build/ctest。
+2. `S = geomean` over promote cells of `run/base`（prefill+decode）。
+3. **PROMOTE** iff hard gates 通过且 `S ≥ 1 + 2%`；否则 REJECT/HOLD。`ctx-131072`
+   只能触发 REJECT，不参与 S 或 promote。v1 不做 A/B interleave、A/A calibration、
+   bootstrap CI；这些是下一步。
+
+当前 v1 不写 `var/rsi/runs/<run-id>/`、不自动 promote/rollback；`bench.py gate` 的
+`run.json`/`gate.json` 已具备 I8 的 provenance，等自动 propose 落地时再搬进 run 目录。
+
+### 6. CI
+
+- 复用 `.github/workflows/ci.yml` 的 self-hosted GPU job：unit tests 后追加 smoke
+  readout + gate；main push blocking，PR advisory（`continue-on-error`），artifact 上传
+  `benchmark/results/readout/`。
+- 27B GGUF 不进 runner workspace。模型路径从 repo variable
+  `INSTINCT_BENCH_MODEL` 读取；未设置时回退到 h800-Sparkle 的
+  `$HOME/workspace/instinct/var/models/...`；两者都不存在时显式 skip（warning），
+  nightly 才应 fail（nightly 尚未接入，见 OPEN）。
+- standard/long 不进 per-push CI：standard 约 10–20 min，long 25–60 min；manual 或后续
+  scheduled workflow。
+
+## Tradeoffs
+
+- **committed baseline vs rolling**：commit 使 baseline 可 review、可 diff、历史稳定；
+  代价是 suite/hardware 变化后必须人工 refresh，否则 exit 4。自动 rolling 会掩盖
+  regression，不采用。
+- **median/MAD vs mean/stddev**：小样本下对 GPU outlier 稳健；代价是 MAD=0 时要退化到
+  相对 floor，且统计效率较低。
+- **cold process vs in-process warm**：与历史数字和现有脚本一致，避免 state 复用；
+  代价是每 rep 多一次 ~2–3 s model load，long tier 的固定开销可接受。
+- **per-cell vector gate vs 单一总分**：能抓住某个 context bucket 的局部 regression；
+  代价是报告更长，RSI 排序另用 geometric-mean headline，headline 不参与 PASS/FAIL。
+- **engine 绝对指标 gate、llama.cpp ratio 只 trend**：engine 测量协议可控；ratio 受
+  llama-bench warm process、单批 prefill、build flags 影响，不适合做硬 gate。
+- **Python stdlib 单文件**：无新依赖、易审；代价是统计/CLI 能力有限，后续复杂 A/B 需要
+  拆分（届时仍不引入第三方包）。
+- **NVML 进程采样测 VRAM**：零 Python 依赖（ctypes）、不用 fork/exec 扰动测量、能看到
+  process 峰值；代价是 100 ms 采样可能漏掉短峰，且同 GPU 其它进程会污染。v1 作为
+  soft metric（10% band + 512 MiB），不单独作为 promote 的唯一理由。
+
+## Rejected alternatives
+
+| 方案 | 否决原因 |
+|---|---|
+| 给 `benchmark-tool` 加 `baseline` 子命令 | [09](09-benchmark-tool.md) 已否决；orchestration 是多个外部进程 + 第三方 JSON，留在脚本/harness 更薄 |
+| 自动滚动 baseline | 会静默吸收 regression；baseline 必须显式 accept + commit |
+| 用 mean/stddev 做 gate | GPU 偶发 outlier 使小样本 mean 不稳 |
+| 直接上 interleaved A/B + bootstrap + A/A calibration | 当前没有 candidate/config consumer；先把 measure/store/parity/gate 跑通 |
+| 把 128K 放进 promotion score | 成本高、方差大、KV 显存非线性；v1 只 reject-only |
+| 在 benchmark 内 link inference 或直接读 model struct | 违反 I9 与 09 的边界 |
+| 引入 numpy/pandas/jsonschema | 新依赖；stdlib 足够 v1，schema 用内置 draft-07 子集 |
+
+## OPEN
+
+- B0 实测后冻结 tolerance（2% floor、z=4、memory 10%/512 MiB）与 accept tolerance；
+  当前阈值是 provisional。
+- confirm/A-A calibration/paired A/B/bootstrap CI 与 recurring A/A control；v1 只有
+  单臂 median/MAD + 首次 regress confirm。
+- peak VRAM 的准确测量（cudaMemGetInfo / allocator accounting vs NVML process 采样）
+  与 KV doubling 对 32K/128K 的影响。
+- standard/long 的 scheduled workflow 与 model 在 runner 上的稳定路径；v1 只有 smoke。
+- `eval-result.v1`、`var/rsi/runs/<run-id>/`、自动 promote/rollback 状态机与
+  `Eval-Run:` commit trailer。
+- parity 的结构化 metric（复用 benchmark-tool 的 KL/top-k/margin），当前只记录
+  exit code + 原始 log。
+- candidate 不得修改 benchmark/suite、baseline、tests、contract 的 integrity 检查；
+  当前只靠 review 与 dirty flag。
+- multi-GPU / GPU UUID lock / thermal-throttle 采样；v1 固定
+  `CUDA_VISIBLE_DEVICES` 指定的设备（B0 与 CI 用 GPU 0），记录 UUID 与温度。

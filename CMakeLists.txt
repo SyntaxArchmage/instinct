@@ -7,6 +7,16 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
 include(CTest)
+if(BUILD_TESTING)
+  # The readout harness is pure-stdlib and subprocess-only; it must not be
+  # gated on the optional benchmark/llama.cpp build.
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME benchmark.harness
+             COMMAND Python3::Interpreter
+                     "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/harness/test_bench.py")
+  endif()
+endif()
 add_library(instinct_warnings INTERFACE)
 target_compile_options(instinct_warnings INTERFACE -Wall -Wextra)
 

@@ -38,7 +38,12 @@ benchmark/
     llama_logits.cpp # llama-logits（reference dump backend）
   tests/
     test_reference.cpp   # reference 自身的标量校验
-  baseline/          # llama_cpp.sh、instinct.sh（性能 baseline，不含 workflow）
+  suite/
+    suite.v1.json      # versioned readout suite（case catalog + tiers + parity）
+  harness/
+    bench.py           # stdlib-only readout（run/accept/gate/report/parity）
+    test_bench.py
+  baseline/          # llama_cpp.sh、instinct.sh（manual smoke）+ committed readout baseline
   results/           # gitignored
 ```
 
@@ -53,7 +58,9 @@ benchmark/
   用它和 engine 的 `--logits-out` 产出 raw f32 交给 `benchmark-tool compare`，
   `compare_generation.sh` 用它和 `--tokens-out` 产出 token 流交给
   `benchmark-tool tokens`。
-- `baseline/*.sh` 保留：性能基线仍是脚本，`llama_cpp.sh` 调用 `llama-bench`，
+- `baseline/*.sh` 保留为 manual smoke；versioned readout（suite / committed baseline /
+  gate）是 [19](19-perf-readout.md) 的 analysis，harness 仍以脚本/CLI subprocess 运行。
+  `llama_cpp.sh` 调用 `llama-bench`，
   `instinct.sh` 用 `instinct-cli --benchmark` 记录 engine prefill/decode smoke
   （backend/prompt/chunk/decode/reps 写入 meta）。`compare_throughput.sh` 是
   cross-engine workflow（与 `compare_logits.sh` 同级），用统一

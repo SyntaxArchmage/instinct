@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Unit tests for bench.py using synthetic run/baseline records."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bench  # noqa: E402
+
+
+def stats(median, mad=0.0, n=3):
+    return {"median": median, "mad": mad, "min": median, "max": median, "n": n}
+
+
+def make_case(case_id="ctx-1024", *, prefill=1000.0, decode=60.0,
+              memory=1_000_000, promote=True, prompt_sha="a" * 64,
+              samples=3):
+    return {
+        "case_id": case_id,
+        "prompt_tokens": 1024,
+        "prompt_sha256": prompt_sha,
+        "decode_steps": 16,
+        "promote": promote,
+        "samples": [{"rep": i, "prefill_tokens_per_s": prefill,
+                     "decode_tokens_per_s": decode,
+                     "peak_device_bytes": memory, "max_rss_kb": 100,
+                     "wall_s": 1.0, "gpu_temperature_c": 40.0}
+                    for i in range(samples)],
+        "stats": {
+            "prefill_tokens_per_s": stats(prefill),
+            "decode_tokens_per_s": stats(decode),
+            "peak_device_bytes": stats(memory),
+            "max_rss_kb": stats(100),
+            "wall_s": stats(1.0),
+        },
+        "error": None,
+    }
+
+
+def make_run(case=None, *, dirty=False, tier="smoke"):
+    case = case or make_case()
+    return {
+        "schema": bench.RUN_SCHEMA,
+        "run_id": "20261029T000000Z-abc123def456-aabbcc",
+        "created_at": "2026-10-29T00:00:00Z",
+        "manifest_sha256": "f" * 64,
+        "producer": {"name": "bench.py", "version": "1"},
+        "suite": {"id": "qwen38-27b-q4_0", "version": 1, "tier": tier,
+                  "sha256": "b" * 64, "file_sha256": "9" * 64,
+                  "parity_sha256": "a" * 64},
+        "code": {"commit": "c" * 40, "dirty": dirty, "diff_sha256": None},
+        "model": {"path": "model.gguf", "sha256": "d" * 64, "bytes": 1},
+        "backend": "cuda",
+        "measurement": {"kind": "cold-process", "reps": 3, "warmup": 0,
+                        "prefill_chunk": 128},
+        "build": {"cli_path": "cli", "cli_sha256": "e" * 64,
+                  "cmake_build_type": "Release", "cuda_arch": "90",
+                  "compiler": "clang"},
+        "hardware": {"cpu": "cpu", "os": "linux", "cuda_visible_devices": "1",
+                     "gpus": [{
+            "index": 1, "name": "H800", "uuid": "GPU-1", "driver": "590",
+            "memory_total_mib": 81559}]},
+        "purpose": "measure",
+        "case_ids": [case["case_id"]],
+        "cases_expected": [case["case_id"]],
+        "cases": {case["case_id"]: case},
+        "status": "ok",
+        "errors": [],
+    }
+
+
+def make_baseline(case=None, *, tier="smoke"):
+    case = case or make_case()
+    base_case = {
+        "prompt_tokens": case["prompt_tokens"],
+        "prompt_sha256": case["prompt_sha256"],
+        "decode_steps": case["decode_steps"],
+        "gate": case.get("gate", True),
+        "promote": case["promote"],
+        "metrics": case["stats"],
+    }
+    return {
+        "schema": bench.BASELINE_SCHEMA,
+        "baseline_id": "test",
+        "created_at": "2026-10-29T00:00:00Z",
+        "producer": {"name": "bench.py", "version": "1"},
+        "suite": {"id": "qwen38-27b-q4_0", "version": 1},
+        "model_sha256": "d" * 64,
+        "backend": "cuda",
+        "measurement": {"kind": "cold-process", "reps": 3, "warmup": 0,
+                        "prefill_chunk": 128},
+        "build": {"cli_path": "cli", "cli_sha256": "e" * 64,
+                  "cmake_build_type": "Release", "cuda_arch": "90",
+                  "compiler": "clang"},
+        "hardware": {"cpu": "cpu", "os": "linux", "cuda_visible_devices": "1",
+                     "gpus": [{
+            "index": 1, "name": "H800", "uuid": "GPU-1", "driver": "590",
+            "memory_total_mib": 81559}]},
+        "tiers": {tier: {
+            "sha256": "b" * 64,
+            "promotion": False,
+            "min_score": 1.02,
+            "reps_min": 3,
+            "accepted_runs": ["r1", "r2"],
+            "source_commit": "c" * 40,
+            "cases": {case["case_id"]: base_case},
+        }},
+    }
+
+
+class StatsTest(unittest.TestCase):
+    def test_median_mad(self):
+        result = bench.median_mad([1.0, 2.0, 3.0])
+        self.assertEqual(result["median"], 2.0)
+        self.assertEqual(result["n"], 3)
+        # Stored MAD already includes the 1.4826 normal-consistency factor.
+        self.assertAlmostEqual(result["mad"], 1.4826)
+
+    def test_empty(self):
+        self.assertIsNone(bench.median_mad([])["median"])
+
+    def test_prompt_bytes_and_csv(self):
+        self.assertEqual(bench.prompt_bytes([1, 2, 3]),
+                         b"\x01\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00")
+        self.assertEqual(bench.token_csv([1, 2, 3]), "1,2,3")
+
+    def test_suite_catalog_and_tier_digest(self):
+        suite = bench.load_suite(bench.DEFAULT_SUITE)
+        smoke = bench.effective_cases(suite, "smoke")
+        self.assertEqual([case["id"] for case in smoke], ["ctx-128", "ctx-1024"])
+        self.assertNotEqual(bench.tier_digest(suite, "smoke"),
+                            bench.tier_digest(suite, "standard"))
+        # Editing an unrelated tier case must not stale this tier.
+        before = bench.tier_digest(suite, "smoke")
+        suite["cases"]["ctx-131072"]["decode_steps"] = 8
+        self.assertEqual(before, bench.tier_digest(suite, "smoke"))
+        self.assertNotEqual(before, bench.tier_digest(suite, "long"))
+
+
+class GateTest(unittest.TestCase):
+    def test_flat_pass(self):
+        gate, code = bench.evaluate_gate(make_run(), make_baseline())
+        self.assertEqual(code, bench.EXIT_OK)
+        self.assertEqual(gate["status"], "pass")
+        self.assertAlmostEqual(gate["score"], 1.0)
+        self.assertFalse(gate["promotable"])
+
+    def test_regression_needs_confirmation(self):
+        run = make_run(make_case(decode=50.0))
+        gate, code = bench.evaluate_gate(run, make_baseline())
+        self.assertEqual(code, bench.EXIT_REGRESSION)
+        self.assertEqual(gate["status"], "needs-confirm")
+        self.assertIn("ctx-1024/decode_tokens_per_s", gate["regressions"])
+
+    def test_confirmed_regression(self):
+        run = make_run(make_case(decode=50.0))
+        confirm = make_run(make_case(decode=50.0))
+        gate, code = bench.evaluate_gate(run, make_baseline(), confirm=confirm)
+        self.assertEqual(code, bench.EXIT_REGRESSION)
+        self.assertEqual(gate["status"], "regressed")
+        self.assertIn("ctx-1024/decode_tokens_per_s", gate["confirm_regressions"])
+
+    def test_unstable_confirmation_passes(self):
+        run = make_run(make_case(decode=50.0))
+        confirm = make_run(make_case(decode=60.0))
+        gate, code = bench.evaluate_gate(run, make_baseline(), confirm=confirm)
+        self.assertEqual(code, bench.EXIT_OK)
+        self.assertEqual(gate["status"], "unstable")
+
+    def test_progress_and_promote_only_score(self):
+        run = make_run()
+        run["cases"]["ctx-1024"] = make_case(prefill=1100.0, decode=66.0,
+                                             promote=True)
+        run["cases"]["ctx-128"] = make_case("ctx-128", decode=30.0,
+                                            promote=False)
+        baseline = make_baseline()
+        baseline["tiers"]["smoke"]["cases"]["ctx-128"] = {
+            "prompt_tokens": 128, "prompt_sha256": "a" * 64,
+            "decode_steps": 16, "promote": False,
+            "metrics": {
+                "prefill_tokens_per_s": stats(1000.0),
+                "decode_tokens_per_s": stats(60.0),
+                "peak_device_bytes": stats(1_000_000),
+            }}
+        gate, code = bench.evaluate_gate(run, baseline)
+        # 30 vs 60 is a regression, but the non-promote case still gates.
+        self.assertEqual(code, bench.EXIT_REGRESSION)
+        self.assertAlmostEqual(gate["score"], 66.0 / 60.0)
+
+    def test_promotable_requires_parity_and_score(self):
+        run = make_run(make_case(prefill=1100.0, decode=66.0))
+        baseline = make_baseline()
+        baseline["tiers"]["smoke"]["promotion"] = True
+        parity = {"schema": bench.PARITY_SCHEMA, "status": "ok",
+                  "model_sha256": "d" * 64, "backend": "cuda",
+                  "code": {"commit": "c" * 40, "dirty": False},
+                  "build": {"cli_sha256": "e" * 64},
+                  "suite": {"parity_sha256": "a" * 64}}
+        gate, code = bench.evaluate_gate(run, baseline, parity=parity)
+        self.assertEqual(code, bench.EXIT_OK)
+        self.assertTrue(gate["promotable"])
+        gate, _ = bench.evaluate_gate(make_run(), baseline, parity=parity)
+        self.assertFalse(gate["promotable"])
+        smoke = make_baseline()
+        gate, _ = bench.evaluate_gate(make_run(make_case(decode=66.0)), smoke,
+                                      parity=parity)
+        self.assertFalse(gate["promotable"])
+
+    def test_wall_and_rss_are_trend_only(self):
+        run = make_run()
+        run["cases"]["ctx-1024"]["stats"]["wall_s"] = stats(100.0)
+        run["cases"]["ctx-1024"]["stats"]["max_rss_kb"] = stats(10_000_000)
+        gate, code = bench.evaluate_gate(run, make_baseline())
+        self.assertEqual(code, bench.EXIT_OK)
+        self.assertEqual(gate["status"], "pass")
+
+    def test_missing_required_metric_blocks_promotion(self):
+        run = make_run()
+        run["cases"]["ctx-1024"]["stats"]["peak_device_bytes"] = {
+            "median": None, "mad": None, "n": 0}
+        baseline = make_baseline()
+        baseline["tiers"]["smoke"]["promotion"] = True
+        parity = {"schema": bench.PARITY_SCHEMA, "status": "ok",
+                  "model_sha256": "d" * 64, "backend": "cuda",
+                  "code": {"commit": "c" * 40, "dirty": False},
+                  "build": {"cli_sha256": "e" * 64},
+                  "suite": {"parity_sha256": "a" * 64}}
+        gate, code = bench.evaluate_gate(run, baseline, parity=parity)
+        self.assertEqual(code, bench.EXIT_OK)
+        self.assertIn("ctx-1024/peak_device_bytes", gate["missing_required"])
+        self.assertFalse(gate["promotable"])
+
+    def test_memory_regression(self):
+        baseline = make_baseline(make_case(memory=1_000_000_000))
+        run = make_run(make_case(memory=2_000_000_000))
+        gate, code = bench.evaluate_gate(run, baseline)
+        self.assertEqual(code, bench.EXIT_REGRESSION)
+        self.assertIn("ctx-1024/peak_device_bytes", gate["regressions"])
+
+    def test_dirty_and_stale(self):
+        gate, code = bench.evaluate_gate(make_run(dirty=True), make_baseline())
+        self.assertEqual(code, bench.EXIT_STALE)
+        self.assertEqual(gate["status"], "dirty")
+        run = make_run()
+        run["suite"]["sha256"] = "f" * 64
+        gate, code = bench.evaluate_gate(run, baseline=make_baseline())
+        self.assertEqual(code, bench.EXIT_STALE)
+        self.assertEqual(gate["status"], "stale")
+
+    def test_prompt_hash_mismatch(self):
+        run = make_run(make_case(prompt_sha="f" * 64))
+        gate, code = bench.evaluate_gate(run, make_baseline())
+        self.assertEqual(code, bench.EXIT_STALE)
+        self.assertEqual(gate["status"], "stale")
+
+    def test_partial_samples(self):
+        run = make_run(make_case(samples=1))
+        gate, code = bench.evaluate_gate(run, make_baseline())
+        self.assertEqual(code, bench.EXIT_PARTIAL)
+        self.assertEqual(gate["status"], "partial")
+
+    def test_hot_gpu_is_noisy(self):
+        run = make_run()
+        for sample in run["cases"]["ctx-1024"]["samples"]:
+            sample["gpu_temperature_c"] = 85.0
+        gate, code = bench.evaluate_gate(run, make_baseline())
+        self.assertEqual(code, bench.EXIT_NOISY)
+        self.assertEqual(gate["status"], "noisy")
+
+    def test_parity_failure(self):
+        parity = {"schema": bench.PARITY_SCHEMA, "status": "failed",
+                  "model_sha256": "d" * 64, "backend": "cuda",
+                  "code": {"commit": "c" * 40, "dirty": False},
+                  "build": {"cli_sha256": "e" * 64},
+                  "suite": {"parity_sha256": "a" * 64}}
+        gate, code = bench.evaluate_gate(make_run(), make_baseline(),
+                                         parity=parity)
+        self.assertEqual(code, bench.EXIT_REGRESSION)
+        self.assertEqual(gate["status"], "parity-failed")
+        self.assertFalse(gate["promotable"])
+
+
+class AcceptTest(unittest.TestCase):
+    def test_tier_baseline(self):
+        first = make_run()
+        second = make_run()
+        tier = bench._merge_tier_baseline(first, second, 0.03)
+        self.assertEqual(tier["reps_min"], 3)
+        self.assertEqual(tier["accepted_runs"][0], first["run_id"])
+        self.assertTrue(tier["cases"]["ctx-1024"].get("gate", True))
+        self.assertIn("accepted_manifests", tier)
+        self.assertAlmostEqual(
+            tier["cases"]["ctx-1024"]["metrics"]["decode_tokens_per_s"]["median"],
+            60.0)
+
+    def test_tolerance(self):
+        first = make_run()
+        second = make_run(make_case(decode=70.0))
+        with self.assertRaises(bench.BenchError):
+            bench._merge_tier_baseline(first, second, 0.03)
+
+    def test_identity_rejects_other_commit(self):
+        first = make_run()
+        second = make_run()
+        second["code"]["commit"] = "e" * 40
+        self.assertEqual(bench._accept_identity(first, second), "commit mismatch")
+
+
+class ManifestTest(unittest.TestCase):
+    def test_valid_manifest_passes_schema(self):
+        schema = bench.read_json(bench.MANIFEST_SCHEMA_PATH)
+        manifest = {
+            "schema_version": bench.MANIFEST_SCHEMA,
+            "run_id": "20261029T000000Z-abc123def456-aabbcc",
+            "created_at": "2026-10-29T00:00:00Z",
+            "producer": {"name": "bench.py", "version": "1"},
+            "code": {"commit": "c" * 40, "dirty": False, "diff_sha256": None},
+            "suite": {"id": "s", "version": 1, "tier": "smoke",
+                      "sha256": "b" * 64, "file_sha256": "c" * 64,
+                      "parity_sha256": "a" * 64},
+            "model": {"path": "m", "sha256": "d" * 64, "bytes": 1},
+            "backend": "cuda",
+            "measurement": {"kind": "cold-process", "reps": 3, "warmup": 0,
+                            "prefill_chunk": 128},
+            "seed": None,
+            "config_sha256": "e" * 64,
+            "kernel_tier": "A",
+            "adapter": None,
+            "purpose": "measure",
+            "case_ids": ["ctx-128"],
+            "build": {"cli_path": "cli", "cli_sha256": "f" * 64,
+                      "cmake_build_type": "Release", "cuda_arch": "90",
+                      "compiler": "clang"},
+            "hardware": {"cpu": "cpu", "os": "linux",
+                         "cuda_visible_devices": "1",
+                         "gpus": [{
+                "index": 1, "name": "H800", "uuid": "GPU-1", "driver": "590",
+                "memory_total_mib": 81559}]},
+            "artifacts": {"run_json": "run.json"},
+        }
+        errors = []
+        bench._validate(manifest, schema, "manifest", errors)
+        self.assertEqual(errors, [])
+        manifest["suite"].pop("file_sha256")
+        errors = []
+        bench._validate(manifest, schema, "manifest", errors)
+        self.assertTrue(any("file_sha256" in error for error in errors))
+
+
+if __name__ == "__main__":
+    unittest.main()

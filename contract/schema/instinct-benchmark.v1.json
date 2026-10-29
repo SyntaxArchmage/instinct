@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "instinct-benchmark.v1.json",
+  "title": "instinct CLI benchmark report v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "prompt_tokens", "prefill_chunk", "prefill_tokens_per_s",
+    "prefill_s", "decode_steps", "decode_s", "decode_tokens_per_s",
+    "speculative"
+  ],
+  "properties": {
+    "schema": {"const": "instinct-benchmark.v1"},
+    "prompt_tokens": {"type": "integer", "minimum": 1},
+    "prefill_chunk": {"type": "integer", "minimum": 1},
+    "prefill_tokens_per_s": {"type": "number", "minimum": 1e-9},
+    "prefill_s": {"type": "number", "minimum": 1e-9},
+    "decode_steps": {"type": "integer", "minimum": 1},
+    "decode_s": {"type": "number", "minimum": 1e-9},
+    "decode_tokens_per_s": {"type": "number", "minimum": 1e-9},
+    "speculative": {"type": "boolean"}
+  }
+}

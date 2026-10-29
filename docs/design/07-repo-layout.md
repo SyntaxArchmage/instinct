@@ -67,7 +67,9 @@ instinct/
 │   ├── include/benchmark/  src/   # instinct_benchmark（compare + reference）
 │   ├── tool/                      # benchmark-tool
 │   ├── tests/                     # reference 自身的标量校验
-│   ├── baseline/                  # llama_cpp.sh（已实现）；exllamav3 / vLLM 追加
+│   ├── suite/                     # versioned readout suite
+│   ├── harness/                   # stdlib-only readout harness（subprocess，不 link inference）
+│   ├── baseline/                  # manual smoke 脚本 + committed readout baseline
 │   └── results/                   # gitignored
 │
 ├── third_party/                   # cutlass / croqtile 后续以 submodule 引入
@@ -95,7 +97,7 @@ instinct/
 | `finetune/` | finetune | `contract/` |
 | `rsi/` | rsi | `contract/`、frontend API、`finetune/` 的 CLI（P1 起）、`harness/` 的 CLI |
 | `harness/` | harness | `contract/`、HTTP（OpenAI / Anthropic 兼容） |
-| `benchmark/` | rsi | 外部二进制（llama.cpp 等）、`ggml`；不依赖 `inference` |
+| `benchmark/` | rsi | 外部二进制（llama.cpp 等）、`ggml`；不 include/link `inference`；readout harness 只以 subprocess 调 engine binary，Python stdlib-only |
 | `scripts/` | inference | 只写 `$INSTINCT_HOME`，不链接任何模块 |
 | `tools/` | inference | `contract/` |
 | `var/` | 运行期 | — |

@@ -45,5 +45,27 @@ promote 的产物是一个新的 kernel plan / config，不是手改代码。
 
 ## 状态
 
-MVP 尚未实现。首次实现时先做 **measure + store + parity** 三件事，
-自动 propose 可以后置（先人工指定候选）。
+v1 measurement foundation 已实现（[analysis 19](../../docs/design/19-perf-readout.md)）：
+
+- `benchmark/harness/bench.py` 提供 versioned suite、run manifest、per-bucket
+  median/MAD gate、confirm rerun、trend report 与 parity workflow；committed baseline
+  与 CI smoke gate 尚待 B0 实测后提交。
+- promotion metric 与 hard gates 的机械定义见
+  [19 §5](../../docs/design/19-perf-readout.md)；RSI 只消费 `benchmark.harness.bench`
+  产出的 `gate.json` 中的 `promotable`（tier promotion=true、parity ok、无
+  regression、required metric 齐全、`S >= 1 + 2%`）。build/ctest 由 RSI loop 负责，
+  bench.py 不跑 build。128K 只 reject-only。
+- 自动 propose、interleaved A/B、A/A calibration、bootstrap CI、`var/rsi/runs`/
+  `eval-result.v1` 与 promote/rollback 状态机尚未实现，见 19 OPEN；候选仍由人工指定。
+
+使用：
+
+```bash
+python3 benchmark/harness/bench.py run --tier standard --model <gguf> \
+  --cli build-cuda-release/inference/instinct-cli --backend cuda \
+  --parity benchmark/results/readout/parity.json \
+  --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json
+python3 benchmark/harness/bench.py parity --model <gguf> \
+  --engine-build build-cuda-release --bench-build build-bench \
+  --out benchmark/results/readout/parity.json
+```
