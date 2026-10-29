@@ -47,6 +47,13 @@ Sampler::Sampler(SamplerConfig config) : config_(std::move(config)), rng_(config
     }
 }
 
+void Sampler::accept_prompt(const std::int32_t* tokens, int count) {
+    if (!penalized() || tokens == nullptr || count <= 0) return;
+    const int begin =
+        count > config_.penalty_last_n ? count - config_.penalty_last_n : 0;
+    for (int i = begin; i < count; ++i) accept(tokens[i]);
+}
+
 void Sampler::accept(std::int32_t token) {
     if (!penalized()) return;
     require(token >= 0, "sampler: accepted token must be >= 0");

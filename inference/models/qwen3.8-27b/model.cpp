@@ -213,6 +213,25 @@ bool Model::restore_state(ModelState* state, const ModelSnapshot& snapshot) cons
     return true;
 }
 
+bool Model::clone_state(const ModelState& source, ModelState* destination) const {
+    if (destination == nullptr || source.layers.size() != blocks_.size() ||
+        destination->layers.size() != blocks_.size() || source.length < 0) {
+        return false;
+    }
+    // Whole-struct assignment keeps clone_state in sync when LayerState or
+    // ModelState gains mutable fields; only the transient attention scratch is
+    // dropped.
+    destination->layers = source.layers;
+    for (LayerState& layer : destination->layers) layer.attention.scratch.clear();
+    destination->mtp = source.mtp;
+    destination->mtp.attention.scratch.clear();
+    destination->mtp_length = source.mtp_length;
+    destination->last_hidden = source.last_hidden;
+    destination->last_hidden_position = source.last_hidden_position;
+    destination->length = source.length;
+    return true;
+}
+
 bool Model::forward_all_logits(const std::int32_t* tokens, int seq, ModelState* state,
                                float* logits, std::string* error) const {
     return run(tokens, seq, state, true, seq, logits, error);

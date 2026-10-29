@@ -429,6 +429,18 @@ void test_penalties() {
     (void)mutating.sample(copy, 2);
     CHECK(copy[0] == 1.0f && copy[1] == 2.0f);
 
+    // accept_prompt only feeds the last window of a long prompt; the final
+    // window (and therefore sampling) must match accepting every token.
+    SamplerConfig window_config{0.0f, 0, 1.0f, 0};
+    window_config.penalty_last_n = 2;
+    window_config.penalty_repeat = 4.0f;
+    Sampler all(window_config);
+    Sampler trimmed(window_config);
+    const std::int32_t prompt[] = {1, 0, 1, 1, 0};
+    for (const std::int32_t token : prompt) all.accept(token);
+    trimmed.accept_prompt(prompt, 5);
+    CHECK(all.sample(logits, 2).token == trimmed.sample(logits, 2).token);
+
     // A penalty_last_n larger than the number of accepted tokens is fine.
     SamplerConfig wide{0.0f, 0, 1.0f, 0};
     wide.penalty_last_n = 64;

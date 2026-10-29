@@ -252,6 +252,8 @@ void check_samples(const Model& model) {
 
     // A fixed seed reproduces the whole group; each sample advances the seed.
     instinct::frontend::SamplingParams sampling{1.0f, 0, 1.0f, 123};
+    sampling.penalty_last_n = 4;
+    sampling.penalty_repeat = 1.3f;
     const GenerateRequest varied{prompt, 2, 4, -1, sampling};
     const auto first = generate_samples(model, varied, 3, &error);
     const auto again = generate_samples(model, varied, 3, &error);
@@ -260,6 +262,18 @@ void check_samples(const Model& model) {
     for (std::size_t i = 0; i < first->size(); ++i) {
         CHECK((*first)[i].tokens == (*again)[i].tokens);
         CHECK((*first)[i].logprobs == (*again)[i].logprobs);
+    }
+
+    // Shared-prefill sampling must equal a fresh generate() with the same seed:
+    // the clone copies the KV/GDN state and replays the prompt penalty window.
+    for (std::size_t i = 0; i < first->size(); ++i) {
+        GenerateRequest fresh = varied;
+        fresh.sampling.seed =
+            varied.sampling.seed + static_cast<std::uint64_t>(i);
+        const auto expected = generate(model, fresh, &error);
+        CHECK(expected.has_value());
+        CHECK((*first)[i].tokens == expected->tokens);
+        CHECK((*first)[i].logprobs == expected->logprobs);
     }
 
     // EOS applies per sample; top_k=1 with temperature > 0 stays deterministic.

@@ -216,6 +216,31 @@ std::vector<float> reference_h_nextn(const Config& config,
     return result;
 }
 
+void check_clone(const Model& model, const Config& config) {
+    const std::int32_t prompt[3] = {1, 2, 3};
+    std::string error;
+    std::vector<float> prefill(config.vocab_size);
+    auto source = model.new_state();
+    CHECK(model.forward(prompt, 3, &source, prefill.data(), &error));
+
+    auto clone = model.new_state();
+    CHECK(model.clone_state(source, &clone));
+    CHECK(clone.length == source.length);
+    CHECK(clone.mtp_length == source.mtp_length);
+
+    // Decoding the same token from the source and the clone must be identical.
+    std::vector<float> from_source(config.vocab_size);
+    std::vector<float> from_clone(config.vocab_size);
+    CHECK(model.decode(4, &source, from_source.data(), &error));
+    CHECK(model.decode(4, &clone, from_clone.data(), &error));
+    CHECK(from_source == from_clone);
+
+    // A destination that did not come from new_state() is rejected.
+    ModelState empty;
+    CHECK(!model.clone_state(source, &empty));
+    CHECK(!model.clone_state(source, nullptr));
+}
+
 void check_mtp_forward(const Model& model, const Config& config,
                        const instinct::loader::GgufModel& gguf,
                        const MappedFile& file) {
@@ -488,6 +513,7 @@ int main() {
         CHECK(model->config().vocab_size == config.vocab_size);
         check_forward(*model, config);
         check_decode(*model, config);
+        check_clone(*model, config);
         check_mtp_forward(*model, config, *gguf, file);
         check_state_snapshot(*model, config);
         const std::int32_t spec_prompt[3] = {1, 2, 3};

@@ -331,6 +331,59 @@ bool DeviceModel::restore_state(DeviceModelState* state,
     return true;
 }
 
+bool DeviceModel::clone_state(const DeviceModelState& source,
+                              DeviceModelState* destination) const {
+    if (destination == nullptr || source.failed || destination->failed ||
+        source.layers.size() != layers_.size() ||
+        destination->layers.size() != layers_.size() || source.length < 0) {
+        return false;
+    }
+    const auto copy_layer = [&](const DeviceLayerState& from, DeviceLayerState* to) {
+        const auto& from_attention = from.attention;
+        auto& to_attention = to->attention;
+        if (from_attention.kv_dim > 0 && source.length > 0) {
+            if (!to_attention.reserve(from_attention.capacity,
+                                      from_attention.kv_dim, 0)) {
+                return false;
+            }
+            const std::size_t bytes = static_cast<std::size_t>(source.length) *
+                                      from_attention.kv_dim * sizeof(float);
+            if (!to_attention.k.copy_prefix_from(from_attention.k, bytes) ||
+                !to_attention.v.copy_prefix_from(from_attention.v, bytes)) {
+                return false;
+            }
+        }
+        // copy_from() grows the destination; DeviceGdnState::reserve() would
+        // zero-fill the buffers first and be overwritten immediately.
+        if (from.gdn.window.size() > 0) {
+            if (!to->gdn.window.copy_from(from.gdn.window) ||
+                !to->gdn.recurrent.copy_from(from.gdn.recurrent)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (std::size_t layer = 0; layer < source.layers.size(); ++layer) {
+        if (!copy_layer(source.layers[layer], &destination->layers[layer])) {
+            return false;
+        }
+    }
+    if (!copy_layer(source.mtp, &destination->mtp)) return false;
+    if (source.last_hidden_position >= 0) {
+        const std::size_t hidden_bytes =
+            static_cast<std::size_t>(config_.embedding_length) * sizeof(float);
+        if (!destination->hidden_b.copy_prefix_from(source.hidden_b, hidden_bytes)) {
+            return false;
+        }
+        destination->last_hidden_position = source.last_hidden_position;
+    } else {
+        destination->last_hidden_position = -1;
+    }
+    destination->length = source.length;
+    destination->mtp_length = source.mtp_length;
+    return true;
+}
+
 bool DeviceModel::speculative_step(const float* logits, DeviceModelState* state,
                                    DeviceSnapshot* scratch, float* next_logits,
                                    std::int32_t tokens[2], bool* accepted,

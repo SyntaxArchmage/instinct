@@ -187,6 +187,27 @@ void check_real_model() {
         CHECK(accepted > 0);
     }
 
+    // clone_state into a fresh state must decode bitwise-identically.
+    {
+        const std::int32_t clone_prompt[3] = {1000, 1001, 1002};
+        auto clone_source = device_model->new_state();
+        std::vector<float> clone_logits(vocab);
+        CHECK(device_model->forward(clone_prompt, 3, &clone_source,
+                                    clone_logits.data(), &error));
+        auto clone_destination = device_model->new_state();
+        CHECK(device_model->clone_state(clone_source, &clone_destination));
+        CHECK(clone_destination.length == clone_source.length);
+        std::vector<float> source_logits(vocab);
+        std::vector<float> destination_logits(vocab);
+        const std::int32_t token = instinct::test::argmax(clone_logits);
+        CHECK(device_model->decode(token, &clone_source, source_logits.data(),
+                                   &error));
+        CHECK(device_model->decode(token, &clone_destination,
+                                   destination_logits.data(), &error));
+        CHECK(source_logits == destination_logits);
+        std::printf("real CUDA clone_state: bitwise match\n");
+    }
+
     // Session<DeviceModel> integration: greedy sampling must match the CPU argmax.
     const instinct::frontend::GenerateRequest request{
         tokens.data(), seq, 1, -1, {0.0f, 0, 1.0f, 0}};

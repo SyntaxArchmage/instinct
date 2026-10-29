@@ -94,12 +94,44 @@ public:
             }
             // Prompt tokens occupy the repetition-penalty window just like
             // generated ones; llama.cpp's server does the same.
-            for (int i = 0; i < seq; ++i) sampler_.accept(tokens[i]);
+            sampler_.accept_prompt(tokens, seq);
         } catch (const std::exception& exception) {
             return fail(error, exception.what());
         }
         prompt_complete_ = end_of_prompt;
         position_ += seq;
+        return true;
+    }
+
+    // Reuses another session's completed prompt: clones its model state and
+    // logits, replays the prompt into this session's penalty window, and marks
+    // the prompt complete. This session must not have started, and `prompt`
+    // must be the prompt the source was prefilled with. Used by group sampling
+    // to prefill once and decode every sample from the same state. Requires
+    // ModelT::clone_state (Model and DeviceModel provide it).
+    bool adopt_prefilled(const Session& source, const std::int32_t* prompt,
+                         int prompt_len, std::string* error = nullptr) {
+        if (position_ != 0 || prompt_complete_ || !tokens_.empty()) {
+            return reject(error, "session has already started");
+        }
+        if (!source.prompt_complete_ || !source.tokens_.empty()) {
+            return reject(error, "source prompt is not complete");
+        }
+        if (prompt == nullptr || prompt_len <= 0 ||
+            prompt_len != source.position_) {
+            return reject(error, "prompt does not match source");
+        }
+        try {
+            if (!model_.clone_state(source.state_, &state_)) {
+                return fail(error, "clone_state failed");
+            }
+            sampler_.accept_prompt(prompt, prompt_len);
+        } catch (const std::exception& exception) {
+            return fail(error, exception.what());
+        }
+        logits_ = source.logits_;
+        position_ = source.position_;
+        prompt_complete_ = true;
         return true;
     }
 

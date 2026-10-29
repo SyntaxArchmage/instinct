@@ -129,6 +129,13 @@ public:
     bool save_state(const DeviceModelState& state, DeviceSnapshot* snapshot) const;
     bool restore_state(DeviceModelState* state, const DeviceSnapshot& snapshot) const;
 
+    // Copies the complete mutable sequence state from a fresh new_state()
+    // destination: attention/MTP KV caches, GDN buffers, last hidden, and the
+    // sequence counters. Returns false on a failed/mis-sized source or a
+    // device copy failure.
+    bool clone_state(const DeviceModelState& source,
+                     DeviceModelState* destination) const;
+
     const Config& config() const { return config_; }
 
     DeviceModel(DeviceModel&&) noexcept = default;

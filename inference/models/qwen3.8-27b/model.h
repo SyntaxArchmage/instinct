@@ -106,6 +106,12 @@ public:
     bool save_state(const ModelState& state, ModelSnapshot* snapshot) const;
     bool restore_state(ModelState* state, const ModelSnapshot& snapshot) const;
 
+    // Copies the complete mutable sequence state (KV caches, GDN window and
+    // recurrent state, MTP state, last hidden) into a fresh destination from
+    // new_state(). Unlike restore_state(), the destination may start empty.
+    // Returns false for a null/mis-sized destination or a failed source.
+    bool clone_state(const ModelState& source, ModelState* destination) const;
+
     // Writes [seq, vocab_size] logits, one row per appended token. Used by
     // speculative verification; logits and all-position logits are exclusive.
     bool forward_all_logits(const std::int32_t* tokens, int seq, ModelState* state,

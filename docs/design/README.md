@@ -39,8 +39,7 @@
 - batched typed linear 的 tile 大小与长 prompt 的 activation buffer 分块（见 15）？
 - `bind_block` 返回的 block matrix view 是否应由 Model-owned plan 持有，避免悬空（见 15）？
 - 真实权重验证是否进 self-hosted GPU CI（见 10）？
-- paged KV / block manager、eviction、batched decode，以及 group sampling 的
-  shared-prefix 复用（见 11）？
+- paged KV / block manager、eviction、batched decode 与 prefix cache（见 11）？
 - binding/residency 策略是否上移到 runtime driver（见 11）？
 - tied embedding 的支持方式（见 11）？
 - logits / generation parity 的多 quant 覆盖与按 prompt 的容差表，以及

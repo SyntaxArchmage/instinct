@@ -59,6 +59,11 @@ public:
     // No-op when penalty_last_n is 0.
     void accept(std::int32_t token);
 
+    // Feeds a prompt chunk into the penalty window. Only its last
+    // penalty_last_n tokens can survive, so earlier ones are skipped; a
+    // no-op when penalties are disabled.
+    void accept_prompt(const std::int32_t* tokens, int count);
+
     // Returns a token in [0, vocab). Throws std::invalid_argument for a null
     // buffer, non-positive vocab, or non-finite logits. Logit bias and
     // penalties are applied to a copy, so the caller's logits are never

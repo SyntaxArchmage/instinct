@@ -295,9 +295,15 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   argmax/top-k，只回采样结果。CUDA snapshot 目前每 save/restore 发约 97 次 blocking
   D2D copy（实测 0.57 ms vs 单次 159 MB copy 0.185 ms）；spec loop 落地前应把
   GDN window/recurrent 合并成 per-state arena 或改成 side-stream async copy。
+- `Model::clone_state`（CUDA `DeviceModel::clone_state`）把完整 KV、GDN、MTP state
+  与 last hidden 复制进 `new_state()` 的空 state。它与 snapshot 不同：目标可以为空、
+  复制 KV，供 group sampling 的 shared-prefill 使用。27B 上 512-token prompt 的
+  clone 约 64 MiB KV + 159 MB GDN ≈ 223 MB D2D copy，仍然远低于重新 prefill；每次
+  clone 会重新分配 per-state buffer 并发约 130 次 blocking copy，arena / async
+  reuse 与 snapshot 一起留在 OPEN。prefix cache 可以直接复用该原语。
 - paged KV / block manager、prefix cache、eviction。
-- batched decode 与 continuous batching；group sampling（`n>1`）当前逐 sample 重新
-  prefill，shared-prefix/state snapshot 复用随 batched decode 与 prefix cache 一起做。
+- batched decode 与 continuous batching；prefix cache 仍 OPEN（group sampling 的
+  shared-prefill 已通过 `clone_state` 落地）。
 - binding/residency 策略是否从 `Model::forward` 上移到 runtime driver；CUDA device
   residency 机制见 [08](08-kernel-module.md) OPEN。
 - tied embedding 的支持方式。

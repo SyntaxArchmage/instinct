@@ -9,6 +9,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace instinct::frontend {
@@ -71,6 +72,28 @@ inline bool validate_request(const GenerateRequest& request, std::string* error)
     return true;
 }
 
+inline bool always_continue(const StepResult&) { return true; }
+
+inline GenerateResult cancelled_result() {
+    return GenerateResult{{}, {}, FinishReason::Cancelled};
+}
+
+// Constructs the Session for one sampling configuration, mapping constructor
+// validation errors to the request error channel.
+template <typename ModelT>
+std::optional<Session<ModelT>> make_session(const ModelT& model,
+                                            const GenerateRequest& request,
+                                            const SamplingParams& sampling,
+                                            std::string* error = nullptr) {
+    try {
+        return Session<ModelT>(model, request.max_new_tokens, request.eos_token,
+                               sampling, request.stop_tokens);
+    } catch (const std::exception& exception) {
+        if (error != nullptr) *error = exception.what();
+        return std::nullopt;
+    }
+}
+
 // Chunked prefill into a raw model state; only the last chunk computes logits.
 template <typename ModelT, typename StateT>
 PrefillOutcome prefill_forward_cancellable(const ModelT& model, StateT* state,
@@ -98,6 +121,28 @@ bool prefill_forward(const ModelT& model, StateT* state, const std::int32_t* pro
                                        {}, error) == PrefillOutcome::Complete;
 }
 
+// Decode loop shared by generate_stream() and group sampling. The session must
+// already hold a completed prompt; a cancel breaks before the next step and
+// yields FinishReason::Cancelled. on_token returning false also stops.
+template <typename ModelT, typename OnToken>
+std::optional<GenerateResult> decode_prefilled(Session<ModelT>& session,
+                                               const std::function<bool()>& cancel,
+                                               OnToken&& on_token,
+                                               std::string* error = nullptr) {
+    while (!session.finished()) {
+        if (cancel && cancel()) break;
+        StepResult step;
+        if (!session.step(&step, error)) return std::nullopt;
+        if (!on_token(step)) break;
+    }
+    GenerateResult result;
+    result.tokens = session.tokens();
+    result.logprobs = session.logprobs();
+    result.finish_reason = session.finished() ? session.finish_reason()
+                                               : FinishReason::Cancelled;
+    return result;
+}
+
 // Streams each generated token through on_token as soon as it is sampled.
 // Returning false from the callback stops generation; the result's
 // finish_reason is Cancelled unless the token also ended the sequence.
@@ -109,36 +154,17 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
                                               OnToken&& on_token,
                                               std::string* error = nullptr) {
     if (!validate_request(request, error)) return std::nullopt;
-    std::optional<Session<ModelT>> session;
-    try {
-        session.emplace(model, request.max_new_tokens, request.eos_token,
-                        request.sampling, request.stop_tokens);
-    } catch (const std::exception& exception) {
-        if (error != nullptr) *error = exception.what();
-        return std::nullopt;
-    }
+    auto session = make_session(model, request, request.sampling, error);
+    if (!session) return std::nullopt;
     // Intermediate prompt chunks skip the final norm and lm_head. A cancel
     // during prefill returns the (possibly empty) result marked Cancelled.
     const auto prefill = prefill_prompt_cancellable(
         *session, request.prompt, request.prompt_len, request.prefill_chunk,
         request.cancel, error);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
-
-    if (prefill == PrefillOutcome::Complete) {
-        while (!session->finished()) {
-            if (request.cancel && request.cancel()) break;
-            StepResult step;
-            if (!session->step(&step, error)) return std::nullopt;
-            if (!on_token(step)) break;
-        }
-    }
-
-    GenerateResult result;
-    result.tokens = session->tokens();
-    result.logprobs = session->logprobs();
-    result.finish_reason = session->finished() ? session->finish_reason()
-                                               : FinishReason::Cancelled;
-    return result;
+    if (prefill == PrefillOutcome::Cancelled) return cancelled_result();
+    return decode_prefilled(*session, request.cancel,
+                            std::forward<OnToken>(on_token), error);
 }
 
 // Greedy-only speculative generation with the MTP draft head. The model must
@@ -176,9 +202,7 @@ std::optional<GenerateResult> generate_speculative_stream(
         model, &state, request.prompt, request.prompt_len, request.prefill_chunk,
         logits.data(), request.cancel, error);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
-    if (prefill == PrefillOutcome::Cancelled) {
-        return GenerateResult{{}, {}, FinishReason::Cancelled};
-    }
+    if (prefill == PrefillOutcome::Cancelled) return cancelled_result();
 
     const auto argmax = [vocab](const float* values) {
         return static_cast<std::int32_t>(
@@ -264,11 +288,11 @@ std::optional<GenerateResult> generate(const ModelT& model, const GenerateReques
 // Runs `samples` independent generations of the same request (best-of-n /
 // group sampling). Sample i uses seed + i, so a fixed seed reproduces the whole
 // group. Temperature 0 is rejected: it would repeat one deterministic output.
-// Samples run sequentially and each re-prefills the prompt because a Session
-// owns its KV/GDN state; shared prefilling is an OPEN in the batching topic.
-// Cancellation is checked per chunk/step as in generate(); a cancelled sample
-// ends that sample, and later samples still run (they observe the same
-// predicate).
+// For samples > 1 the prompt is prefilled once and every sample clones that
+// state (Session::adopt_prefilled); samples == 1 stays on the plain generate()
+// path to avoid a pointless copy. Cancellation is checked before each sample
+// and per decode step; a cancelled sample ends early and later samples return
+// an empty Cancelled result.
 template <typename ModelT>
 std::optional<std::vector<GenerateResult>> generate_samples(
     const ModelT& model, const GenerateRequest& request, int samples,
@@ -281,13 +305,43 @@ std::optional<std::vector<GenerateResult>> generate_samples(
         if (error != nullptr) *error = "samples > 1 requires temperature > 0";
         return std::nullopt;
     }
+    if (!validate_request(request, error)) return std::nullopt;
+    if (samples == 1) {
+        auto result = generate(model, request, error);
+        if (!result) return std::nullopt;
+        return std::vector<GenerateResult>{std::move(*result)};
+    }
+
+    auto source = make_session(model, request, request.sampling, error);
+    if (!source) return std::nullopt;
+    const PrefillOutcome prefill = prefill_prompt_cancellable(
+        *source, request.prompt, request.prompt_len, request.prefill_chunk,
+        request.cancel, error);
+    if (prefill == PrefillOutcome::Failed) return std::nullopt;
+
     std::vector<GenerateResult> results;
     results.reserve(static_cast<std::size_t>(samples));
+    if (prefill == PrefillOutcome::Cancelled) {
+        for (int i = 0; i < samples; ++i) results.push_back(cancelled_result());
+        return results;
+    }
+
     GenerateRequest sample = request;
     for (int i = 0; i < samples; ++i) {
         sample.sampling.seed =
             request.sampling.seed + static_cast<std::uint64_t>(i);
-        auto result = generate(model, sample, error);
+        if (request.cancel && request.cancel()) {
+            results.push_back(cancelled_result());
+            continue;
+        }
+        auto session = make_session(model, sample, sample.sampling, error);
+        if (!session) return std::nullopt;
+        if (!session->adopt_prefilled(*source, request.prompt, request.prompt_len,
+                                      error)) {
+            return std::nullopt;
+        }
+        auto result = decode_prefilled(*session, sample.cancel, always_continue,
+                                       error);
         if (!result) return std::nullopt;
         results.push_back(std::move(*result));
     }

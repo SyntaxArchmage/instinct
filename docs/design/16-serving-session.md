@@ -135,8 +135,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   seed 可复现整组。`n>1` 要求 temperature > 0（temperature 0 会重复同一 argmax，
   返回 400）且必须非 stream（SSE 只表达单序列，`stream=1&n>1` 返回 400）。`n>1`
   返回 `{"results":[<result>,...]}`，`n=1` 保持单对象 schema（不改既有客户端）。
-  每个 sample 各自 prefill（Session 拥有自己的 KV/GDN state），shared-prefix 复用见
-  [11](11-prefill-forward.md) OPEN。
+  prompt 只 prefill 一次；后续 sample 通过 `Session::adopt_prefilled` 调用
+  `clone_state` 复制 prompt 的 KV/GDN state 与 logits，再各自 decode。512-token
+  prompt 的 clone 约 64 MiB KV + 159 MB GDN，仍远低于重新 prefill。
 - `stream=1` 返回 `text/event-stream`；每个 token 一个
   `data: {"token":...,"logprob":...,"done":...}`，最后
   `data: {"finish_reason":"eos|stop|max_tokens|cancelled"}`。写客户端失败时 callback 返回
