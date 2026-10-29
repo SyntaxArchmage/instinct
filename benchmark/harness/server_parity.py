@@ -57,10 +57,33 @@ def cli_tokens(cli: Path, model: Path, tokens_csv: str, max_new_tokens: int,
         return parse_i32(out_path.read_bytes())
 
 
-def server_tokens(port: int, body: bytes, timeout_s: float) -> list[int]:
-    _, payload = bench.http_json(
-        f"http://127.0.0.1:{port}/generate", timeout_s, body)
+def server_tokens(port: int, tokens_csv: str, max_new_tokens: int,
+                  timeout_s: float, stream: bool) -> list[int]:
+    url = f"http://127.0.0.1:{port}/generate"
+    body = bench.parity_generate_body(tokens_csv, max_new_tokens,
+                                      stream=stream)
+    if stream:
+        return bench.instinct_stream(url, timeout_s, body).tokens
+    _, payload = bench.http_json(url, timeout_s, body)
     return payload["tokens"]
+
+
+def evaluate_transports(server_streams: dict[str, list[int]],
+                        cli_stream: list[int],
+                        expected: int) -> tuple[dict, bool]:
+    modes = {}
+    passed = True
+    for name, server_stream in server_streams.items():
+        prefix = bench.matched_prefix(server_stream, cli_stream)
+        mode_passed = (server_stream == cli_stream
+                       and len(server_stream) == expected)
+        passed = passed and mode_passed
+        modes[name] = {
+            "matched_prefix": prefix,
+            "status": "pass" if mode_passed else "fail",
+            "tokens": server_stream,
+        }
+    return modes, passed
 
 
 def main(argv=None) -> int:
@@ -116,19 +139,20 @@ def main(argv=None) -> int:
         process, log_path = bench.start_server(
             command, port, args.startup_timeout_s, "instinct-server-")
         try:
-            body = bench.parity_generate_body(tokens_csv,
-                                              args.max_new_tokens)
-            server_stream = server_tokens(port, body, args.request_timeout_s)
+            server_streams = {
+                name: server_tokens(port, tokens_csv, args.max_new_tokens,
+                                    args.request_timeout_s, stream)
+                for name, stream in (("nonstream", False), ("stream", True))
+            }
         finally:
             bench.stop_server(process)
         cli_stream = cli_tokens(cli_binary, args.model, tokens_csv,
                                 args.max_new_tokens, args.backend,
                                 args.prefill_chunk, args.request_timeout_s)
-        prefix = bench.matched_prefix(server_stream, cli_stream)
-        passed = (server_stream == cli_stream
-                  and len(server_stream) == args.max_new_tokens)
+        modes, passed = evaluate_transports(server_streams, cli_stream,
+                                            args.max_new_tokens)
         result = {
-            "schema": "instinct-server-parity.v1",
+            "schema": "instinct-server-parity.v2",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -139,9 +163,8 @@ def main(argv=None) -> int:
             "prompt_tokens": len(tokens),
             "max_new_tokens": args.max_new_tokens,
             "prefill_chunk": args.prefill_chunk,
-            "matched_prefix": prefix,
             "status": "pass" if passed else "fail",
-            "server_tokens": server_stream,
+            "transports": modes,
             "cli_tokens": cli_stream,
             "server_log": log_path,
         }
@@ -153,8 +176,11 @@ def main(argv=None) -> int:
         return error.code
 
     print(f"readout: {out}")
-    print(f"matched_prefix: {prefix}/{args.max_new_tokens} "
-          f"status={'pass' if passed else 'fail'}")
+    print(f"status={'pass' if passed else 'fail'}")
+    for name, mode in modes.items():
+        print(f"  {name}: matched_prefix "
+              f"{mode['matched_prefix']}/{args.max_new_tokens} "
+              f"{mode['status']}")
     return bench.EXIT_OK if passed else bench.EXIT_REGRESSION
 
 

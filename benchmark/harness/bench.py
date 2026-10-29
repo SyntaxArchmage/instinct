@@ -38,6 +38,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SUITE = ROOT / "benchmark" / "suite" / "suite.v1.json"
@@ -472,6 +473,39 @@ def http_sse(url: str, timeout: float, body: bytes,
     except urllib.error.HTTPError as error:
         fail(f"{url} returned {error.code}: {error.read()[:200]!r}",
              EXIT_PARTIAL)
+
+
+class StreamResult(NamedTuple):
+    wall_s: float
+    ttft_s: float | None
+    tokens: list[int]
+    finish_reason: str | None
+    timings: dict
+
+
+# Folds the token-ID server's /generate SSE stream into one request result.
+def instinct_stream(url: str, timeout: float, body: bytes) -> StreamResult:
+    started = time.monotonic()
+    last_arrival = started
+    tokens = []
+    ttft_s = None
+    finish_reason = None
+    timings = {}
+    for arrival, payload in http_sse(url, timeout, body):
+        last_arrival = arrival
+        if "error" in payload:
+            fail(f"stream error: {payload['error']}", EXIT_PARTIAL)
+        if "token" in payload:
+            if ttft_s is None:
+                ttft_s = arrival - started
+            tokens.append(payload["token"])
+        if "finish_reason" in payload:
+            finish_reason = payload["finish_reason"]
+            timings = payload.get("timings") or {}
+    if finish_reason is None or not timings:
+        fail("stream ended without finish and timings", EXIT_PARTIAL)
+    return StreamResult(last_arrival - started, ttft_s, tokens, finish_reason,
+                        timings)
 
 
 def _log_tail(log_path: str) -> str:

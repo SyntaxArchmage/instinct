@@ -82,30 +82,11 @@ def sample_instinct(port: int, body: bytes, timeout_s: float) -> dict:
 
 
 def sample_instinct_stream(port: int, body: bytes, timeout_s: float) -> dict:
-    started = time.monotonic()
-    last_arrival = started
-    tokens = []
-    ttft_s = None
-    finish_reason = None
-    timings = {}
-    url = f"http://127.0.0.1:{port}/generate"
-    for arrival, payload in bench.http_sse(url, timeout_s, body):
-        last_arrival = arrival
-        if "error" in payload:
-            bench.fail(f"/generate stream error: {payload['error']}",
-                       bench.EXIT_PARTIAL)
-        if "token" in payload:
-            if ttft_s is None:
-                ttft_s = arrival - started
-            tokens.append(payload["token"])
-        if "finish_reason" in payload:
-            finish_reason = payload["finish_reason"]
-            timings = payload.get("timings") or {}
-    if finish_reason is None or not timings:
-        bench.fail("/generate stream ended without finish and timings",
-                   bench.EXIT_PARTIAL)
-    return make_row(tokens, finish_reason, last_arrival - started, ttft_s,
-                    timings, timings.get("decode_steps"))
+    result = bench.instinct_stream(
+        f"http://127.0.0.1:{port}/generate", timeout_s, body)
+    return make_row(result.tokens, result.finish_reason, result.wall_s,
+                    result.ttft_s, result.timings,
+                    result.timings.get("decode_steps"))
 
 
 def sample_llama(port: int, body: bytes, timeout_s: float) -> dict:

@@ -241,11 +241,13 @@ reps 内 deterministic；16-token 的分叉符合 [09 §7](../docs/design/09-ben
 `benchmark/harness/server_parity.py` 是 server plumbing gate：用同一 raw token-ID
 prompt、`eos=-1` 与 greedy budget（suite `parity.server` 的 64 prompt / 8 new /
 chunk 128）分别驱动 `instinct-server /generate` 和 `instinct-cli --tokens-out`。
-两者来自同一个 `--engine-build` 且共享 engine 的 `generate()` 路径，token 流必须逐
-token 相等，不受 reference margin 影响。它由 `bench.py parity` 作为 `server` entry
-执行，verdict 并入 `parity.json`（`status` 汇总），因此现有 `--parity` → gate →
+同一 server 生命周期内依次发 JSON 与 SSE 请求，两条 token 流都对同一条 CLI stream
+逐 token 比较。两者来自同一个 `--engine-build` 且共享 engine 的 `generate()` 路径，
+不受 reference margin 影响。它由 `bench.py parity` 作为 `server` entry 执行，
+verdict 并入 `parity.json`（`status` 汇总），因此现有 `--parity` → gate →
 `record_run.py` 链路会消费它；CI 沿用 parity step 的 PR advisory / main blocking
-策略。readout 写 `status=pass|fail` 与两侧 token 流，单独运行 mismatch 返回
+策略。readout 写 `status=pass|fail`、`transports`（nonstream/stream 各自
+matched_prefix 与 token 流）及 CLI 流，单独运行时 mismatch 返回
 `EXIT_REGRESSION`（1）。cross-llama 的 token 相等仍只作探索性读数，见上一节。
 
 ```bash
