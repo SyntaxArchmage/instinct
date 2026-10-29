@@ -30,18 +30,10 @@ def sample(tokens, *, prompt_n=1024, prompt_ms=2.0, predicted_n=4,
     }
 
 
-class MatchedPrefixTest(unittest.TestCase):
-    def test_equal_and_diverging_streams(self):
-        self.assertEqual(server_compare.matched_prefix([1, 2, 3], [1, 2, 3]), 3)
-        self.assertEqual(server_compare.matched_prefix([1, 2, 3], [1, 9, 3]), 1)
-        self.assertEqual(server_compare.matched_prefix([1, 2, 3], [1, 2]), 2)
-        self.assertEqual(server_compare.matched_prefix([], [1]), 0)
-
-
 class RequestBodyTest(unittest.TestCase):
     def test_instinct_body_disables_cache_effects_via_eos(self):
         self.assertEqual(
-            server_compare.instinct_body("1,2,3", 8),
+            bench.parity_generate_body("1,2,3", 8),
             b"tokens=1,2,3&max_new_tokens=8&temperature=0&n=1&eos=-1")
 
     def test_llama_body_requests_greedy_token_ids(self):
@@ -56,7 +48,7 @@ class RequestBodyTest(unittest.TestCase):
         self.assertFalse(body["stream"])
 
     def test_stream_bodies(self):
-        self.assertTrue(server_compare.instinct_body("1,2", 8, stream=True)
+        self.assertTrue(bench.parity_generate_body("1,2", 8, stream=True)
                         .endswith(b"&stream=1"))
         self.assertTrue(json.loads(
             server_compare.llama_body([1, 2], 8, stream=True))["stream"])
@@ -64,13 +56,13 @@ class RequestBodyTest(unittest.TestCase):
 
 class SampleTest(unittest.TestCase):
     def test_instinct_sample_reads_tokens_and_timings(self):
-        payload = json.dumps({
+        payload = {
             "tokens": [4, 5], "finish_reason": "max_tokens",
             "timings": {"prompt_n": 8, "prompt_ms": 4.0, "predicted_n": 2,
                         "predicted_ms": 10.0, "decode_steps": 1},
-        }).encode()
-        with mock.patch.object(bench, "http_request",
-                               return_value=(200, payload)) as request:
+        }
+        with mock.patch.object(bench, "http_json",
+                               return_value=(0.2, payload)) as request:
             result = server_compare.sample_instinct(18181, b"body", 5.0)
         self.assertEqual(result["tokens"], [4, 5])
         self.assertEqual(result["decode_steps"], 1)
@@ -78,13 +70,13 @@ class SampleTest(unittest.TestCase):
                          "http://127.0.0.1:18181/generate")
 
     def test_llama_sample_posts_json(self):
-        payload = json.dumps({
+        payload = {
             "tokens": [4, 5], "stop_type": "limit",
             "timings": {"prompt_n": 8, "prompt_ms": 4.0, "predicted_n": 2,
                         "predicted_ms": 10.0},
-        }).encode()
-        with mock.patch.object(bench, "http_request",
-                               return_value=(200, payload)) as request:
+        }
+        with mock.patch.object(bench, "http_json",
+                               return_value=(0.2, payload)) as request:
             result = server_compare.sample_llama(18181, b"{}", 5.0)
         self.assertEqual(result["tokens"], [4, 5])
         self.assertEqual(result["decode_steps"], 1)

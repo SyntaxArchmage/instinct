@@ -16,6 +16,7 @@
 | `harness/bench.py` | 单文件 stdlib readout：run / accept / gate / report / parity |
 | `harness/server_bench.py` | exploratory HTTP server readout（generate/score、cache sweep、timing/rate） |
 | `harness/server_compare.py` | exploratory server parity/throughput vs `llama-server`（token-ID、greedy） |
+| `harness/server_parity.py` | CI gate：server `/generate` vs CLI `--tokens-out` 的 token parity（CPU/GPU 同一 engine） |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
 | `results/` | 输出，gitignored |
 
@@ -212,7 +213,9 @@ instinct 走 `POST /generate`（`eos=-1` 关闭 EOS），llama.cpp 走 `POST /co
 `llama-server --version`。decode t/s 两侧都用 `decode_steps / predicted_ms`
 （最后一个采样 token 不 forward）。`--stream` 让两侧改走 SSE，并额外记录 TTFT；
 生成 token 仍按 ID 比较。`--ngl > 0` 时先检查 `llama-server --list-devices`，看不到
-CUDA device 直接失败，避免静默退回 CPU 让读数不可比。
+CUDA device 直接失败，避免静默退回 CPU 让读数不可比。`--require-match` 在
+`matched_prefix < max_new_tokens` 时返回 exit 1，供脚本化手工对比使用；CI 不用
+cross-llama token 相等做 blocking gate（ref-margin 口径见 09 §7）。
 
 ```bash
 SERVER=1 benchmark/setup_llama_cpp.sh
@@ -232,6 +235,23 @@ reps 内 deterministic；16-token 的分叉符合 [09 §7](../docs/design/09-ben
 的 ref-margin 口径，因此 matched_prefix 只作 stream sanity check，不作 gate。
 `-b/-ub` 未对齐时（llama 默认 2048）1K prompt 在第二个 token 就分叉，batch 配置必须
 与 prefill chunk 一起记录。
+
+### Server/CLI token parity gate
+
+`benchmark/harness/server_parity.py` 是 CI gate：用同一 raw token-ID prompt、
+`eos=-1` 与 greedy budget（脚本默认 64 prompt / 8 new / chunk 128）分别驱动
+`instinct-server /generate` 和 `instinct-cli --tokens-out`。两者来自同一个
+`--engine-build` 且共享 engine 的 `generate()` 路径，token 流必须逐 token 相等，
+不受 reference margin 影响。readout 写 `status=pass|fail` 与两侧 token 流，mismatch
+返回 `EXIT_REGRESSION`（1）；CI 的 GPU job 用 CUDA 双端运行，PR 与 main 都 blocking，
+artifact 为 `$READOUT_DIR/server-parity.json`。cross-llama 的 token 相等仍只作探索性
+读数，见上一节。
+
+```bash
+python3 benchmark/harness/server_parity.py \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --engine-build build-cuda-release --backend cuda
+```
 
 以上 readout 读数替代了下面手写的历史数字；历史数字保留作为优化线索，不再作为
 regression 基线。

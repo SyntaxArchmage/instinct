@@ -27,6 +27,7 @@ import os
 import platform
 import re
 import secrets
+import socket
 import statistics
 import struct
 import subprocess
@@ -379,6 +380,14 @@ def check_gpu_idle(hardware: dict) -> None:
         fail(f"GPU is busy: {detail}", EXIT_NOISY)
 
 
+def probe_hardware(backend: str) -> dict | None:
+    if backend != "cuda":
+        return None
+    hardware = hardware_info()
+    check_gpu_idle(hardware)
+    return hardware
+
+
 def process_rss_kb(pid: int) -> int | None:
     try:
         for line in Path(f"/proc/{pid}/status").read_text(
@@ -429,6 +438,18 @@ def http_request(url: str, timeout: float, body: bytes | None = None,
             return response.status, response.read()
     except urllib.error.HTTPError as error:
         return error.code, error.read()
+
+
+# POSTs a request, checks the status, and returns (wall_s, parsed JSON). The
+# wall clock stops before parsing so client work is not charged to the readout.
+def http_json(url: str, timeout: float, body: bytes,
+              headers: dict | None = None) -> tuple[float, dict]:
+    started = time.monotonic()
+    status, response = http_request(url, timeout, body, headers)
+    wall_s = time.monotonic() - started
+    if status != 200:
+        fail(f"{url} returned {status}: {response[:200]!r}", EXIT_PARTIAL)
+    return wall_s, parse_json_body(response, url)
 
 
 # Yields (arrival, payload) for each server-sent event. The arrival timestamp
@@ -510,6 +531,12 @@ def stop_server(process) -> None:
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def load_suite(path: Path) -> dict:
@@ -624,6 +651,13 @@ def token_csv(tokens: list[int]) -> str:
     return ",".join(str(token) for token in tokens)
 
 
+def matched_prefix(left: list[int], right: list[int]) -> int:
+    for index, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            return index
+    return min(len(left), len(right))
+
+
 # Query string for the internal token-ID /generate endpoint. Values stay plain
 # (the server does not percent-decode).
 def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
@@ -635,6 +669,14 @@ def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
     if stream:
         body += "&stream=1"
     return body
+
+
+# /generate body shared by parity runs: one greedy sample, EOS disabled so the
+# stream length is exactly max_new_tokens.
+def parity_generate_body(tokens_csv: str, max_new_tokens: int,
+                         stream: bool = False) -> bytes:
+    return generate_body(tokens_csv, max_new_tokens, 1, eos=-1,
+                         stream=stream).encode()
 
 
 def median_mad(values: list[float]) -> dict:

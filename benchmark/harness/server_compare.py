@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import socket
 import subprocess
 import sys
 import time
@@ -37,27 +36,6 @@ import bench  # noqa: E402
 DEFAULT_INSTINCT = bench.DEFAULT_SERVER
 DEFAULT_LLAMA = (bench.ROOT / "third_party" / "llama.cpp" / "build" / "bin" /
                  "llama-server")
-
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def matched_prefix(left: list[int], right: list[int]) -> int:
-    for index, (a, b) in enumerate(zip(left, right)):
-        if a != b:
-            return index
-    return min(len(left), len(right))
-
-
-def instinct_body(tokens_csv: str, max_new_tokens: int,
-                  stream: bool = False) -> bytes:
-    # eos=-1 disables the default EOS so the stream length is exactly
-    # max_new_tokens, matching llama's ignore_eos=true.
-    return bench.generate_body(tokens_csv, max_new_tokens, 1, eos=-1,
-                               stream=stream).encode()
 
 
 def llama_body(tokens: list[int], max_new_tokens: int,
@@ -72,18 +50,6 @@ def llama_body(tokens: list[int], max_new_tokens: int,
         "ignore_eos": True,
         "stream": stream,
     }).encode()
-
-
-def request_json(port: int, path: str, body: bytes, timeout_s: float,
-                 headers: dict | None = None) -> tuple[float, dict]:
-    started = time.monotonic()
-    status, response = bench.http_request(
-        f"http://127.0.0.1:{port}{path}", timeout_s, body, headers=headers)
-    wall_s = time.monotonic() - started
-    if status != 200:
-        bench.fail(f"{path} returned {status}: {response[:200]!r}",
-                   bench.EXIT_PARTIAL)
-    return wall_s, bench.parse_json_body(response, path)
 
 
 def llama_decode_steps(predicted_n) -> int | None:
@@ -108,7 +74,8 @@ def make_row(tokens: list[int], finish_reason, wall_s: float, ttft_s,
 
 
 def sample_instinct(port: int, body: bytes, timeout_s: float) -> dict:
-    wall_s, payload = request_json(port, "/generate", body, timeout_s)
+    wall_s, payload = bench.http_json(
+        f"http://127.0.0.1:{port}/generate", timeout_s, body)
     timings = payload.get("timings") or {}
     return make_row(payload["tokens"], payload.get("finish_reason"), wall_s,
                     None, timings, timings.get("decode_steps"))
@@ -142,8 +109,9 @@ def sample_instinct_stream(port: int, body: bytes, timeout_s: float) -> dict:
 
 
 def sample_llama(port: int, body: bytes, timeout_s: float) -> dict:
-    wall_s, payload = request_json(port, "/completion", body, timeout_s,
-                                   headers={"Content-Type": "application/json"})
+    wall_s, payload = bench.http_json(
+        f"http://127.0.0.1:{port}/completion", timeout_s, body,
+        headers={"Content-Type": "application/json"})
     timings = payload.get("timings") or {}
     return make_row(payload.get("tokens") or [], payload.get("stop_type"),
                     wall_s, None, timings,
@@ -252,8 +220,11 @@ def main(argv=None) -> int:
     parser.add_argument("--reps", type=int, default=2)
     parser.add_argument("--stream", action="store_true",
                         help="drive both legs over SSE and report TTFT")
-    parser.add_argument("--ngl", type=int, default=999,
-                        help="llama.cpp GPU layers")
+    parser.add_argument("--require-match", action="store_true",
+                        help="fail when matched_prefix != max-new-tokens")
+    parser.add_argument("--ngl", type=int,
+                        help="llama.cpp GPU layers (default: 999 for cuda, "
+                             "0 for cpu)")
     parser.add_argument("--port", type=int, default=0,
                         help="fixed port for both legs; 0 picks a free port")
     parser.add_argument("--startup-timeout-s", type=float, default=180.0)
@@ -265,8 +236,10 @@ def main(argv=None) -> int:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if args.llama_batch is not None and args.llama_batch <= 0:
         parser.error("--llama-batch must be positive")
-    if args.backend == "cpu" and args.ngl != 0:
-        parser.error("--backend cpu requires --ngl 0")
+    ngl = args.ngl if args.ngl is not None else (
+        999 if args.backend == "cuda" else 0)
+    if ngl < 0:
+        parser.error("--ngl must be non-negative")
     if not args.instinct_server.is_file():
         parser.error(f"instinct-server not found: {args.instinct_server}")
     if not args.llama_server.is_file():
@@ -281,17 +254,14 @@ def main(argv=None) -> int:
     llama_batch = args.llama_batch or args.prefill_chunk
 
     try:
-        hardware = None
-        if args.backend == "cuda":
-            hardware = bench.hardware_info()
-            bench.check_gpu_idle(hardware)
+        hardware = bench.probe_hardware(args.backend)
         model_sha = bench.model_sha256(args.model)
-        llama_info = llama_build(args.llama_server, args.ngl > 0)
-        if args.ngl > 0 and not any("CUDA" in device
+        llama_info = llama_build(args.llama_server, ngl > 0)
+        if ngl > 0 and not any("CUDA" in device
                                     for device in llama_info["devices"]):
             bench.fail(f"llama-server sees no CUDA device: "
                        f"{llama_info['devices']}", bench.EXIT_SKIP)
-        instinct_port = args.port or free_port()
+        instinct_port = args.port or bench.free_port()
         instinct_command = [
             str(args.instinct_server), "--model", str(args.model),
             "--backend", args.backend, "--host", "127.0.0.1",
@@ -301,14 +271,15 @@ def main(argv=None) -> int:
         ]
         instinct_samples, instinct_log = run_leg(
             instinct_command, instinct_port,
-            instinct_body(tokens_csv, args.max_new_tokens, stream=args.stream),
+            bench.parity_generate_body(tokens_csv, args.max_new_tokens,
+                                       stream=args.stream),
             sample_instinct_stream if args.stream else sample_instinct,
             "instinct-server-", args)
 
-        llama_port = args.port or free_port()
+        llama_port = args.port or bench.free_port()
         llama_command = [
             str(args.llama_server), "-m", str(args.model),
-            "-ngl", str(args.ngl), "-fa", "off",
+            "-ngl", str(ngl), "-fa", "off",
             "-ctk", "f32", "-ctv", "f32", "-c", str(context),
             "-b", str(llama_batch), "-ub", str(llama_batch),
             "--host", "127.0.0.1", "--port", str(llama_port),
@@ -319,7 +290,7 @@ def main(argv=None) -> int:
             sample_llama_stream if args.stream else sample_llama,
             "llama-server-", args)
 
-        prefix = matched_prefix(instinct_samples[0]["tokens"],
+        prefix = bench.matched_prefix(instinct_samples[0]["tokens"],
                                 llama_samples[0]["tokens"])
         result = {
             "schema": "instinct-server-compare.v2",
@@ -344,22 +315,24 @@ def main(argv=None) -> int:
         out = args.out or (bench.DEFAULT_RESULTS /
                            f"server-compare-{bench.utc_stamp()}.json")
         bench.write_json(out, result)
+        print(f"readout: {out}")
+        print(f"matched_prefix: {prefix}/{args.max_new_tokens}")
+        for name in ("instinct", "llama"):
+            leg = result[name]
+            wall = leg["wall_s"]["median"]
+            prefill = leg["prefill_tokens_per_s"]["median"]
+            decode = leg["decode_tokens_per_s"]["median"]
+            ttft = leg["ttft_s"]["median"]
+            timing = ("" if ttft is None else f" ttft={ttft:.3f}s")
+            print(f"  {name}: wall={wall:.3f}s{timing} "
+                  f"prefill={prefill:.1f} t/s decode={decode:.1f} t/s "
+                  f"deterministic={leg['streams_deterministic']}")
+        if args.require_match and prefix != args.max_new_tokens:
+            bench.fail(f"matched_prefix {prefix}/{args.max_new_tokens} "
+                       f"is not a full match", bench.EXIT_REGRESSION)
     except bench.BenchError as error:
         print(f"error: {error}", file=sys.stderr)
         return error.code
-
-    print(f"readout: {out}")
-    print(f"matched_prefix: {prefix}/{args.max_new_tokens}")
-    for name in ("instinct", "llama"):
-        leg = result[name]
-        wall = leg["wall_s"]["median"]
-        prefill = leg["prefill_tokens_per_s"]["median"]
-        decode = leg["decode_tokens_per_s"]["median"]
-        ttft = leg["ttft_s"]["median"]
-        timing = ("" if ttft is None else f" ttft={ttft:.3f}s")
-        print(f"  {name}: wall={wall:.3f}s{timing} "
-              f"prefill={prefill:.1f} t/s decode={decode:.1f} t/s "
-              f"deterministic={leg['streams_deterministic']}")
     return bench.EXIT_OK
 
 

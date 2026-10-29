@@ -18,6 +18,9 @@ if(BUILD_TESTING)
     add_test(NAME benchmark.server-compare
              COMMAND Python3::Interpreter
                      "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/harness/test_server_compare.py")
+    add_test(NAME benchmark.server-parity
+             COMMAND Python3::Interpreter
+                     "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/harness/test_server_parity.py")
     add_test(NAME rsi.record
              COMMAND Python3::Interpreter
                      "${CMAKE_CURRENT_SOURCE_DIR}/rsi/inference/test_record_run.py")

@@ -82,6 +82,8 @@ if [ "$CUDA" = "1" ]; then
                    -DCUDAToolkit_ROOT="$(dirname "$(dirname "$candidate")")")
     done
   fi
+else
+  CMAKE_ARGS+=(-DGGML_CUDA=OFF)
 fi
 
 cmake -B "$SRC/build" -S "$SRC" "${CMAKE_ARGS[@]}"

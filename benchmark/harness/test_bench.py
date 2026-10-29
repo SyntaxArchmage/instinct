@@ -114,6 +114,14 @@ def make_baseline(case=None, *, tier="smoke"):
     }
 
 
+class MatchedPrefixTest(unittest.TestCase):
+    def test_equal_diverging_and_truncated_streams(self):
+        self.assertEqual(bench.matched_prefix([1, 2, 3], [1, 2, 3]), 3)
+        self.assertEqual(bench.matched_prefix([1, 2, 3], [1, 9, 3]), 1)
+        self.assertEqual(bench.matched_prefix([1, 2, 3], [1, 2]), 2)
+        self.assertEqual(bench.matched_prefix([], [1]), 0)
+
+
 class StatsTest(unittest.TestCase):
     def test_median_mad(self):
         result = bench.median_mad([1.0, 2.0, 3.0])

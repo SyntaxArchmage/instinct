@@ -101,6 +101,20 @@ jobs:
             --bench-build build \
             --backend cuda \
             --out "$READOUT_DIR/parity.json"
+      - name: Server/CLI token parity
+        if: ${{ !cancelled() && steps.model.outputs.benchmark == 'ON' }}
+        # The engine shares generate() between the CLI and the server, so this
+        # checks plumbing, not reference-margin numerics. Exact token equality
+        # is deterministic, so this blocks PRs too. It runs after bench.py
+        # parity so that artifact exists if this fails.
+        env:
+          MODEL: ${{ steps.model.outputs.path }}
+        run: |
+          python3 benchmark/harness/server_parity.py \
+            --model "$MODEL" \
+            --engine-build build \
+            --backend cuda \
+            --out "$READOUT_DIR/server-parity.json"
       - name: Performance readout (smoke)
         # Run after a failed parity too, so the gate records parity=failed.
         if: ${{ !cancelled() && steps.model.outputs.benchmark == 'ON' }}
