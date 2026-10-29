@@ -281,6 +281,7 @@ enum class Route {
     Health,
     Stats,
     Metrics,
+    Model,
     Generate,
     Score,
     NotFound,
@@ -297,6 +298,9 @@ inline Route route_request(std::string_view path, std::string_view method) {
     if (path == "/metrics") {
         return method == "GET" ? Route::Metrics : Route::MethodNotAllowed;
     }
+    if (path == "/model") {
+        return method == "GET" ? Route::Model : Route::MethodNotAllowed;
+    }
     if (path == "/generate" || path == "/score") {
         if (method != "GET" && method != "POST") return Route::MethodNotAllowed;
         return path == "/generate" ? Route::Generate : Route::Score;
@@ -309,6 +313,35 @@ inline Route route_request(std::string_view path, std::string_view method) {
 inline std::string_view generate_query_text(const HttpRequest& request) {
     if (!request.query.empty() || request.method != "POST") return request.query;
     return request.body;
+}
+
+// Static model/server parameters exposed by GET /model. Token-ID clients pick
+// the tokens themselves, so only fields they must act on are included: prompt
+// length and token-range bounds, the default EOS, the prefill chunk, and the
+// backend. Tokenizer and chat template are absent while tokenizer support is
+// blocked. `serve()` fills this once at startup and serializes it once.
+struct ModelInfo {
+    std::uint64_t context_length = 0;
+    std::uint64_t vocab_size = 0;
+    std::int32_t eos_token = -1;  // -1 means no default EOS
+    int prefill_chunk = 0;
+    std::string_view backend;
+};
+
+inline std::string json_model_info(const ModelInfo& info) {
+    std::string out;
+    out.reserve(160);
+    out += "{\"context_length\":";
+    out += std::to_string(info.context_length);
+    http_detail::append_json_uint(out, "vocab_size", info.vocab_size);
+    out += ",\"eos_token\":";
+    out += std::to_string(info.eos_token);
+    http_detail::append_json_uint(
+        out, "prefill_chunk", static_cast<std::uint64_t>(info.prefill_chunk));
+    out += ",\"backend\":\"";
+    out += info.backend;
+    out += "\"}";
+    return out;
 }
 
 // Process-level telemetry exposed by GET /stats and GET /metrics. Counters are

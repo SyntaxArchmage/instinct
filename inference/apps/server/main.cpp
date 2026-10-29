@@ -81,6 +81,7 @@ void usage() {
         "  GET /health\n"
         "  GET /stats\n"
         "  GET /metrics\n"
+        "  GET /model\n"
         "  GET|POST /generate?tokens=1,2&max_new_tokens=8[&stream=1][&speculative=1]\n"
         "  GET|POST /score?tokens=1,2&continuation=3,4\n");
 }
@@ -1107,7 +1108,8 @@ private:
 template <typename ModelT>
 void handle_client(ClientConnection& client, const ModelT& model,
                    std::int32_t eos_token, int prefill_chunk,
-                   TaskQueue* queue, ServerStats* stats) {
+                   std::string_view model_info, TaskQueue* queue,
+                   ServerStats* stats) {
     const int fd = client.fd();
     timeval timeout{};
     timeout.tv_sec = 10;
@@ -1183,6 +1185,10 @@ void handle_client(ClientConnection& client, const ModelT& model,
                                     body, keep_alive);
                 break;
             }
+            case instinct::frontend::Route::Model:
+                (void)send_response(fd, 200, "application/json", model_info,
+                                    keep_alive);
+                break;
             case instinct::frontend::Route::Score: {
                 auto parsed = instinct::frontend::parse_score_query(query, &error);
                 if (!parsed) {
@@ -1254,7 +1260,7 @@ void handle_client(ClientConnection& client, const ModelT& model,
 template <typename ModelT>
 int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
           std::size_t cache_max_tokens, std::size_t cache_max_entries,
-          const char* host, long port) {
+          std::string_view backend, const char* host, long port) {
     in_addr address{};
     if (inet_pton(AF_INET, host, &address) != 1) {
         std::fprintf(stderr, "error: invalid IPv4 host: %s\n", host);
@@ -1300,6 +1306,14 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
     // single FIFO executor, so parsing and /health never wait on the model.
     TaskQueue queue{kMaxQueuedGenerations};
     ServerStats stats;
+    // Static, so it is serialized once instead of per request.
+    instinct::frontend::ModelInfo info;
+    info.context_length = model.config().context_length;
+    info.vocab_size = model.config().vocab_size;
+    info.eos_token = eos_token;
+    info.prefill_chunk = prefill_chunk;
+    info.backend = backend;
+    const std::string model_info = instinct::frontend::json_model_info(info);
     stats.prefill_cache_capacity_tokens.store(cache_max_tokens);
     stats.prefill_cache_capacity_entries.store(cache_max_entries);
     std::atomic<bool> server_stopping{false};
@@ -1328,11 +1342,11 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
         ClientConnection* connection = connections.add(
             std::make_unique<ClientConnection>(client));
         try {
-            std::thread([connection, &model, eos_token, prefill_chunk, &queue,
-                         &connections, &stats] {
+            std::thread([connection, &model, eos_token, prefill_chunk, &model_info,
+                         &queue, &connections, &stats] {
                 try {
-                    handle_client(*connection, model, eos_token, prefill_chunk, &queue,
-                                  &stats);
+                    handle_client(*connection, model, eos_token, prefill_chunk,
+                                  model_info, &queue, &stats);
                 } catch (const std::exception& exception) {
                     std::fprintf(stderr, "request failed: %s\n", exception.what());
                     send_error(connection->fd(), 500, "internal error");
@@ -1457,7 +1471,8 @@ int main(int argc, char** argv) {
             }
             return serve(*model, eos_token, static_cast<int>(prefill_chunk),
                          static_cast<std::size_t>(cache_tokens),
-                         static_cast<std::size_t>(cache_entries), host, port);
+                         static_cast<std::size_t>(cache_entries), backend, host,
+                         port);
 #else
             std::fprintf(stderr, "error: built without CUDA support\n");
             return 2;
@@ -1472,7 +1487,7 @@ int main(int argc, char** argv) {
         }
         return serve(*model, eos_token, static_cast<int>(prefill_chunk),
                      static_cast<std::size_t>(cache_tokens),
-                     static_cast<std::size_t>(cache_entries), host, port);
+                     static_cast<std::size_t>(cache_entries), backend, host, port);
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "error: %s\n", exception.what());
         return 1;

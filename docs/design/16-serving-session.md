@@ -100,6 +100,7 @@ schema：
 GET  /health
 GET  /stats
 GET  /metrics
+GET  /model
 GET|POST /score?tokens=1,2,3&continuation=4,5[&continuation=6,7...][&timeout_ms=0]
 GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
                   [&top_p=1][&min_p=0][&typical_p=1][&logit_bias=T:V,T:V]
@@ -159,6 +160,14 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   seconds。每个指标带 `# HELP` / `# TYPE`；
   `POST /metrics` 返回 405。metric name 是稳定的监控契约：新增字段只加新 metric，
   不改已有名字；改名需要按 Prometheus 迁移约定保留旧名。
+- `GET /model` 返回启动时序列化一次的静态 `application/json`，只含 token-ID client
+  构造请求所必需的字段：`context_length`（prompt + max_new_tokens 的上限）、
+  `vocab_size`（token ID 上界）、`eos_token`（未传 `eos` 时的默认值，-1 表示不设
+  EOS）、`prefill_chunk`（server 实际使用的分块，决定取消/超时粒度）与 `backend`
+  （`cpu` / `cuda`）。tokenizer 与 chat template 尚未接入，因此没有文本相关字段；
+  层数、head、rope 等架构细节对 client 不可行动，不暴露。字段只增不改；
+  `POST /model` 返回 405。`/model` 不与 llama.cpp 的 `/props` 重名：后者是
+  runtime/slot 配置，不是静态模型信息。
 - 非 stream 返回 `application/json`，finish reason 是 `eos` / `stop` / `max_tokens`
   （采样到 `stop` 列表中的 token 时停止并把它计入结果；同一 token 也是 EOS 时按
   `eos`）：
@@ -259,7 +268,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `speculative_drafts` / `speculative_accepted`。写客户端失败时 callback 返回
   false，generation 记为 `cancelled`；generation 中途错误发
   `data: {"error":"generation failed"}`。
-- HTTP/1.1 连接默认 keep-alive：`/health`、`/stats` 与非 stream 的 `/generate` 复用同一 TCP
+- HTTP/1.1 连接默认 keep-alive：well-formed 请求的响应（SSE 除外）都复用同一 TCP
   连接（响应头 `Connection: keep-alive`，除非请求带 `Connection: close`）；HTTP/1.0
   默认 close，只有显式 `Connection: keep-alive` 才复用；SSE 始终 `Connection: close`。
   支持 pipelining：未消费的 buffer 字节直接解析为下一个 request，同一连接上的请求串行
@@ -309,7 +318,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   completed/prompt_tokens/generated_tokens 正确，长生成中 `active=1` 且
   `generations=1`、排队时 `queue_depth=1`，断连取消后 `cancelled=1` 且
   generated_tokens 只计已生成部分，排队中断连的任务计入 `queue_abandoned`，
-  `POST /stats` 返回 405；2048-token prompt 在第一个 prefill chunk 期间 close，
+  `POST /stats` 返回 405；`GET /model` 的 `context_length` / `vocab_size` /
+  `eos_token` 与 GGUF 配置及 `/generate` 默认 EOS 一致，`POST /model` 返回 405；2048-token prompt 在第一个 prefill chunk 期间 close，
   下一个请求约 0.10 s 内完成（prefill chunk 边界取消）；50 个独立请求
   连接全部关闭后 server 的 fd 数回到 baseline（41→41）；单次 write 里的
   两个 pipelined `/health` 都 200，`/health` + POST body `/generate` + `/health` 按序

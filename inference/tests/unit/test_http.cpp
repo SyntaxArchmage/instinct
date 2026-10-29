@@ -110,6 +110,10 @@ void check_routing() {
     CHECK(route_request("/stats", "POST") == Route::MethodNotAllowed);
     CHECK(route_request("/metrics", "GET") == Route::Metrics);
     CHECK(route_request("/metrics", "POST") == Route::MethodNotAllowed);
+    CHECK(route_request("/model", "GET") == Route::Model);
+    CHECK(route_request("/model", "POST") == Route::MethodNotAllowed);
+    // /props is llama.cpp's runtime-config schema; static info must not reuse it.
+    CHECK(route_request("/props", "GET") == Route::NotFound);
     CHECK(route_request("/generate", "GET") == Route::Generate);
     CHECK(route_request("/generate", "POST") == Route::Generate);
     CHECK(route_request("/generate", "PUT") == Route::MethodNotAllowed);
@@ -261,6 +265,19 @@ void check_metrics_text() {
     }
     CHECK(help_lines == 31);
     CHECK(sample_lines == 31);
+}
+
+void check_model_json() {
+    instinct::frontend::ModelInfo info;
+    info.context_length = 262144;
+    info.vocab_size = 248320;
+    info.eos_token = 248044;
+    info.prefill_chunk = 128;
+    info.backend = "cuda";
+    CHECK(instinct::frontend::json_model_info(info) ==
+          "{\"context_length\":262144,\"vocab_size\":248320,"
+          "\"eos_token\":248044,\"prefill_chunk\":128,"
+          "\"backend\":\"cuda\"}");
 }
 
 void check_stats_json() {
@@ -590,6 +607,7 @@ int main() {
         check_request_framing();
         check_stats_json();
         check_metrics_text();
+        check_model_json();
         check_score_query();
         check_penalty_query();
         check_invalid_queries();
