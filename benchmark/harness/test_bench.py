@@ -409,5 +409,25 @@ class PlanVariantsTest(unittest.TestCase):
             [(0, 0), (4096, 4)])
 
 
+class ScoreBodyTest(unittest.TestCase):
+    def test_score_body_lists_distinct_continuations(self):
+        body = server_bench.score_body("1,2", 2, 3)
+        parts = body.split("&")
+        self.assertEqual(parts[0], "tokens=1,2")
+        continuations = [part.split("=", 1)[1] for part in parts[1:]]
+        self.assertEqual(len(continuations), 2)
+        first = [int(token) for token in continuations[0].split(",")]
+        second = [int(token) for token in continuations[1].split(",")]
+        self.assertEqual(len(first), 3)
+        self.assertEqual(len(second), 3)
+        self.assertTrue(set(first).isdisjoint(second))
+
+    def test_score_body_has_no_generation_knobs(self):
+        body = server_bench.score_body("1", 1, 2)
+        self.assertTrue(body.startswith("tokens=1&continuation="))
+        self.assertNotIn("max_new_tokens", body)
+        self.assertNotIn("temperature", body)
+
+
 if __name__ == "__main__":
     unittest.main()

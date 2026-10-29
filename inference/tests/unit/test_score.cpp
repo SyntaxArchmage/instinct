@@ -56,6 +56,7 @@ void check_scoring(const Model& model, const Config& config) {
     CHECK(result->total_logprob() <= 0.0f);
     CHECK(result->prefill_ns > 0);
     CHECK(result->score_ns > 0);
+    CHECK(result->forwarded_tokens == 2);
 
     std::vector<std::int32_t> prefix(prompt, prompt + 2);
     double total = 0.0;
@@ -131,6 +132,8 @@ void check_batch(const Model& model, const Config& config) {
     CHECK(results->front().prefill_ns > 0);   // shared prompt prefill
     CHECK((*results)[1].prefill_ns == 0);
     for (const auto& scored : *results) CHECK(scored.score_ns > 0);
+    CHECK((*results)[0].forwarded_tokens == 2);
+    CHECK((*results)[1].forwarded_tokens == 19);
 
     // Every batch entry must equal the standalone scorer for that continuation.
     for (std::size_t i = 0; i < results->size(); ++i) {

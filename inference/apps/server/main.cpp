@@ -806,6 +806,7 @@ inline instinct::frontend::ScoreTimings make_timings(
     for (const auto& result : results) {
         timings.prompt_ns += result.prefill_ns;
         timings.scored_n += static_cast<std::uint32_t>(result.logprobs.size());
+        timings.forwarded_n += result.forwarded_tokens;
         timings.scored_ns += result.score_ns;
     }
     return timings;

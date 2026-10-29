@@ -14,7 +14,7 @@
 | `compare_throughput.sh` | matched-protocol engine vs llama.cpp throughput 对比 |
 | `suite/suite.v1.json` | versioned readout suite（smoke/standard/long、parity prompt） |
 | `harness/bench.py` | 单文件 stdlib readout：run / accept / gate / report / parity |
-| `harness/server_bench.py` | exploratory HTTP server readout（cache on/off、hit/miss latency） |
+| `harness/server_bench.py` | exploratory HTTP server readout（generate/score、cache sweep、timing/rate） |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
 | `results/` | 输出，gitignored |
 
@@ -99,8 +99,8 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 
 `benchmark/harness/server_bench.py` 是探索性 server readout（不是 gate）：启动
 `instinct-server`，用 repeat/alternate/cycle/growth prompt 负载发 HTTP POST
-`/generate`
-（token list 放 body，避开 64 KiB header 限制），逐请求读取 `/stats` delta 并把样本
+`/generate`（`--mode score` 时改发 `/score`，token list 放 body，避开 64 KiB header
+限制），逐请求读取 `/stats` delta 并把样本
 分成 exact hit / prefix hit / miss / uncached / ineligible（ineligible 表示 prompt
 超过 effective cache budget，服务器不尝试缓存）。cache 分辨率：budget axis 来自
 `--cache-budgets`，否则 `--cache-tokens`（默认 32768），两者不能同时给出；entry
@@ -146,6 +146,12 @@ python3 benchmark/harness/server_bench.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
   --prompt-tokens 1024 --requests 4 --max-new-tokens 8 \
   --pattern alternate --compare-cache
+
+# verifier 侧：/score（2 个 16-token continuation）
+python3 benchmark/harness/server_bench.py \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --mode score --prompt-tokens 1024 --requests 4 --pattern alternate \
+  --compare-cache --continuations 2 --continuation-tokens 16
 ```
 
 2026-10-29 H800 GPU 1 的 27B smoke（1024-token base、4 个 alternate 请求）：
@@ -182,6 +188,13 @@ token 不再 forward，cancelled/speculative 由 driver 计数）。这些值与
 的 1K prefill 361–362 t/s、decode 57.9 t/s 对齐；`n>1` 的 `timings` 是 request-level
 总和（predicted_n/predicted_ms/decode_steps 跨 sample 累加），uncached n>1 的
 prompt_ms 还含一次 group clone。
+2026-10-30 的 score readout（1024 prompt、2×16-token continuations、4 个 alternate
+请求）：cache=0 uncached prefill **363.3 t/s**、scored-fwd **124.9 t/s**；
+cache=32768 miss prefill **360.2 t/s**、scored-fwd 124.4 t/s，hit scored-fwd
+125.0 t/s。scored-fwd 用 `forwarded_n / scored_ms`（`forwarded_n` 由 server 返回，
+是实际送进 `forward_all_logits` 的 row 数；`scored_n` 含每个候选第一个直接由
+prompt logits 打分的 token；`scored_ms` 不含 logsumexp），因此它是 forward-row
+rate，不是 token throughput，也不可与 generate 的 decode t/s 直接比较。
 
 以上 readout 读数替代了下面手写的历史数字；历史数字保留作为优化线索，不再作为
 regression 基线。

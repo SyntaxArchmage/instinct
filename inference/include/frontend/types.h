@@ -152,6 +152,10 @@ struct ScoreResult {
     // prompt prefill is attributed to the first result.
     std::uint64_t prefill_ns = 0;
     std::uint64_t score_ns = 0;
+    // Continuation tokens fed through forward_all_logits (rows). The first
+    // token of each continuation is scored from prompt logits without a
+    // forward; chunks that completed before a cancel still count.
+    std::uint32_t forwarded_tokens = 0;
 
     // Sum in double, so callers see the same value the scorer accumulated.
     float total_logprob() const {
@@ -171,6 +175,7 @@ struct ScoreTimings {
     std::uint32_t prompt_n = 0;  // prompt tokens forwarded this request
     std::uint32_t cache_n = 0;   // prompt tokens reused without forwarding
     std::uint32_t scored_n = 0;  // continuation tokens scored (first is free)
+    std::uint32_t forwarded_n = 0;  // continuation rows fed through forward
     std::uint64_t queue_ns = 0;  // admission -> executor start
     std::uint64_t prompt_ns = 0;
     std::uint64_t scored_ns = 0;  // forward_all_logits time, no log-softmax

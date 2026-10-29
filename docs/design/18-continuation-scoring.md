@@ -103,9 +103,10 @@ clone。所有候选先整体校验（prompt 只扫一次），HTTP 与 frontend
 stream）。重复 `continuation=` 触发批量路径（上限 16）。响应带 request-level
 `timings`；字段、wire schema 与统计口径由 [16](16-serving-session.md) 拥有。
 打分特有的口径：`n` 个候选共享一次 prompt 准备；`scored_n` 含每个候选第一个
-“直接用 prompt logits 打分、不 forward”的 token，`scored_ms` 只累计
-`forward_all_logits`（logsumexp 在计时外），所以 `scored_n / scored_ms` 不是可与
-`/generate` 的 `predicted_n / predicted_ms` 直接比较的 throughput。本 topic 只定义
+“直接用 prompt logits 打分、不 forward”的 token，`forwarded_n` 是实际送进
+`forward_all_logits` 的 row 数，`scored_ms` 只累计 `forward_all_logits`
+（logsumexp 在计时外），所以 `forwarded_n / scored_ms` 是 forward-row rate，不是
+可与 `/generate` 的 `predicted_n / predicted_ms` 直接比较的 token throughput。本 topic 只定义
 打分语义：raw model distribution、不接受 sampling 参数。校验规则见 §2/§4，HTTP 只负责把错误映射成 400；模型失败返回 500；
 score task 没有 SSE；cancel 语义见 §2。
 

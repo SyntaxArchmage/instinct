@@ -157,6 +157,7 @@ std::optional<ScoreResult> score_with_state(
     const int vocab = static_cast<int>(model.config().vocab_size);
     ScoreResult result;
     std::uint64_t score_ns = 0;
+    std::uint32_t forwarded = 0;
     if (cancel && cancel()) return cancelled_score_result();
     result.logprobs.reserve(static_cast<std::size_t>(continuation_len));
     result.logprobs.push_back(detail::log_softmax_token(
@@ -177,6 +178,7 @@ std::optional<ScoreResult> score_with_state(
             return std::nullopt;
         }
         score_ns += elapsed_ns(started);
+        forwarded += static_cast<std::uint32_t>(count);
         for (int row = 0; row < count; ++row) {
             const float* row_logits =
                 rows->data() + static_cast<std::size_t>(row) * vocab;
@@ -188,6 +190,7 @@ std::optional<ScoreResult> score_with_state(
         }
     }
     result.score_ns = score_ns;
+    result.forwarded_tokens = forwarded;
     return result;
 }
 

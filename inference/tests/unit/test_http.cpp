@@ -382,13 +382,14 @@ void check_score_query() {
     timings.cache_n = 1;
     timings.prompt_n = 2;
     timings.scored_n = 3;
+    timings.forwarded_n = 2;
     timings.prompt_ns = 1500000;
     timings.scored_ns = 2400000;
     timings.queue_ns = 3000000;
     const std::string score_timings =
         "\"timings\":{\"queue_ms\":3.000,\"cache_n\":1,\"prompt_n\":2,"
         "\"prompt_ms\":1.500,"
-        "\"scored_n\":3,\"scored_ms\":2.400}";
+        "\"scored_n\":3,\"forwarded_n\":2,\"scored_ms\":2.400}";
 
     instinct::frontend::ScoreResult raw;
     raw.logprobs = {0.0f, -1.5f};

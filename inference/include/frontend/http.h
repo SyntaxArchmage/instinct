@@ -925,6 +925,7 @@ inline void append_json_score_timings(std::string& out,
     out += ",\"timings\":";
     append_json_common_timings(out, timings);
     http_detail::append_json_uint(out, "scored_n", timings.scored_n);
+    http_detail::append_json_uint(out, "forwarded_n", timings.forwarded_n);
     out += ",\"scored_ms\":";
     append_milliseconds(out, timings.scored_ns);
     out += '}';
