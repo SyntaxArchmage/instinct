@@ -122,7 +122,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   token 与主模型 argmax 一致，accept rate = accepted/drafts；失败/取消的 task 不贡献，
   所以它们不是 `generations` 的子集）、`prefill_cache_hits` /
   `prefill_cache_misses`（exact-prompt cache 尝试，定义见下文；hit 时请求的
-  `prompt_tokens` 仍按输入计，但不会 forward）、`completed` /
+  `prompt_tokens` 仍按输入计，但不会 forward）、`prefill_cache_evictions`（累计 LRU
+  逐出）、`completed` /
   `cancelled` / `failed`
   （generation 结果；cancelled 含 client 断连与 deadline）、`score_completed` / `score_failed` / `score_cancelled`（score 结果；cancelled 含
   client 断连与 deadline）、
@@ -131,7 +132,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   的 token；`n>1` 时是各 sample 之和）、`scored_tokens`（实际打分的 continuation
   token，多候选时求和）、`generation_ns` / `score_ns`（executor-side 累计，不含 queue wait 与
   writer drain；不能当作单次延迟或 TTFT）。gauge：`queue_depth`（FIFO 中尚未 pop 的
-  task）、`active`（executor 正在执行的 generation + score task 数量）。对账等式
+  task）、`active`（executor 正在执行的 generation + score task 数量）、
+  `prefill_cache_entries` / `prefill_cache_tokens`（当前常驻 cache；两者独立采样，
+  可能看到 mid-update）。`prefill_cache_capacity_tokens` /
+  `prefill_cache_capacity_entries` 是启动配置回显，不是 counter。对账等式
   `requests = queue_rejected + queue_abandoned + completed + cancelled + failed +
   score_completed + score_failed + score_cancelled + queue_depth + active` 在静止状态下
   成立（`speculative_generations` 是 `generations` 的子集归因，drafts/accepted 是
@@ -174,8 +178,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `n=1` 覆盖 stream/non-stream；`n>1` 的 non-stream group sampling 复用同一
   prefilled source，每个 sample 仍各自 clone。n>1 的 source 复用通过
   `generate_samples` 的 prefilled source 实现，不依赖 M4 scheduler。
-  命中/未命中计入 `/stats` 的 `prefill_cache_hits` / `prefill_cache_misses`。
-  未命中的 n=1 请求会多一次 clone 开销；unique prompt / 超过 8 个热 prompt 的
+  命中/未命中与 resident/eviction/budget telemetry 见 `/stats`。未命中的 n=1
+  请求会多一次 clone 开销；unique prompt / 超过 8 个热 prompt 的
   workload 会 thrash。没有 TTL 或通用 prefix 复用，见 [11](11-prefill-forward.md)
   OPEN。cache state 与 hit 时 clone 出的 decode state 会同时驻留，峰值约为缓存
   state 的两倍。stream 的 cache lookup/prefill/clone 发生在 200 + SSE header 之后，

@@ -154,6 +154,11 @@ struct ServerStats {
     std::atomic<std::uint64_t> speculative_accepted{0};
     std::atomic<std::uint64_t> prefill_cache_hits{0};
     std::atomic<std::uint64_t> prefill_cache_misses{0};
+    std::atomic<std::uint64_t> prefill_cache_entries{0};
+    std::atomic<std::uint64_t> prefill_cache_tokens{0};
+    std::atomic<std::uint64_t> prefill_cache_evictions{0};
+    std::atomic<std::uint64_t> prefill_cache_capacity_tokens{0};
+    std::atomic<std::uint64_t> prefill_cache_capacity_entries{0};
     std::atomic<std::uint64_t> scores{0};
     std::atomic<std::uint64_t> completed{0};
     std::atomic<std::uint64_t> cancelled{0};
@@ -183,6 +188,13 @@ instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
     snapshot.speculative_accepted = stats.speculative_accepted.load();
     snapshot.prefill_cache_hits = stats.prefill_cache_hits.load();
     snapshot.prefill_cache_misses = stats.prefill_cache_misses.load();
+    snapshot.prefill_cache_entries = stats.prefill_cache_entries.load();
+    snapshot.prefill_cache_tokens = stats.prefill_cache_tokens.load();
+    snapshot.prefill_cache_evictions = stats.prefill_cache_evictions.load();
+    snapshot.prefill_cache_capacity_tokens =
+        stats.prefill_cache_capacity_tokens.load();
+    snapshot.prefill_cache_capacity_entries =
+        stats.prefill_cache_capacity_entries.load();
     snapshot.scores = stats.scores.load();
     snapshot.completed = stats.completed.load();
     snapshot.cancelled = stats.cancelled.load();
@@ -363,6 +375,9 @@ public:
         : budget_(token_budget) {}
 
     bool enabled() const { return budget_ != 0; }
+    std::size_t entries() const { return entries_.size(); }
+    std::size_t tokens() const { return tokens_; }
+    std::size_t evictions() const { return evictions_; }
 
     const instinct::frontend::Session<ModelT>* find(
         const std::int32_t* prompt, int prompt_len) {
@@ -382,12 +397,15 @@ public:
     // Evicts LRU entries before a miss prefills, so the new state and the
     // retained states do not overlap beyond the configured entry count.
     void make_room(std::size_t prompt_len) {
+        std::size_t evicted = 0;
         while (!entries_.empty() &&
                (tokens_ + prompt_len > budget_ ||
                 entries_.size() >= kMaxPromptCacheEntries)) {
             tokens_ -= entries_.front().prompt.size();
             entries_.pop_front();
+            ++evicted;
         }
+        evictions_ += evicted;
     }
 
     const instinct::frontend::Session<ModelT>* store(
@@ -414,6 +432,7 @@ private:
     std::list<Entry> entries_;
     std::size_t budget_;
     std::size_t tokens_ = 0;
+    std::size_t evictions_ = 0;
 };
 
 // Returns a prefilled source for cache-eligible requests, storing it on a
@@ -424,16 +443,29 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
     const ModelT& model, const instinct::frontend::GenerateRequest& request,
     PrefillCache<ModelT>* cache, ServerStats* stats,
     instinct::frontend::PrefillOutcome* outcome, std::string* error) {
+    const auto publish = [&] {
+        stats->prefill_cache_entries.store(cache->entries(),
+                                           std::memory_order_relaxed);
+        stats->prefill_cache_tokens.store(cache->tokens(),
+                                          std::memory_order_relaxed);
+        stats->prefill_cache_evictions.store(cache->evictions(),
+                                             std::memory_order_relaxed);
+    };
     if (const auto* source = cache->find(request.prompt, request.prompt_len)) {
         ++stats->prefill_cache_hits;
         *outcome = instinct::frontend::PrefillOutcome::Complete;
+        publish();
         return source;
     }
     ++stats->prefill_cache_misses;
     cache->make_room(static_cast<std::size_t>(request.prompt_len));
     auto source = instinct::frontend::prefill_source(model, request, outcome, error);
+    publish();
     if (*outcome != instinct::frontend::PrefillOutcome::Complete) return nullptr;
-    return cache->store(std::move(*source), request.prompt, request.prompt_len);
+    const auto* stored = cache->store(std::move(*source), request.prompt,
+                                      request.prompt_len);
+    publish();
+    return stored;
 }
 
 // Bounded FIFO between connection threads and the single generation executor.
@@ -1069,6 +1101,9 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
     // single FIFO executor, so parsing and /health never wait on the model.
     TaskQueue queue{kMaxQueuedGenerations};
     ServerStats stats;
+    stats.prefill_cache_capacity_tokens.store(cache_max_tokens);
+    stats.prefill_cache_capacity_entries.store(
+        cache_max_tokens == 0 ? 0 : kMaxPromptCacheEntries);
     std::atomic<bool> server_stopping{false};
     std::thread executor([&queue, &model, prefill_chunk, cache_max_tokens, &stats,
                           &server_stopping] {

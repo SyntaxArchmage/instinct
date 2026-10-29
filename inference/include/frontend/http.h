@@ -307,10 +307,12 @@ inline std::string_view generate_query_text(const HttpRequest& request) {
     return request.body;
 }
 
-// Process-level counters exposed by GET /stats. All counters are cumulative
-// since start; queue_depth and active are instantaneous gauges. generation_ns
-// is executor-side time (prefill + decode + response serialization), excluding
-// queue wait and writer drain.
+// Process-level telemetry exposed by GET /stats. Counters are cumulative since
+// start; queue_depth, active, prefill_cache_entries, and prefill_cache_tokens
+// are instantaneous gauges sampled independently (the cache pair may be seen
+// mid-update). prefill_cache_capacity_* echo the startup configuration.
+// generation_ns is executor-side time (prefill + decode + response
+// serialization), excluding queue wait and writer drain.
 struct StatsSnapshot {
     std::uint64_t requests = 0;         // admitted /generate + /score tasks
     std::uint64_t queue_rejected = 0;   // 503 from a full or closing FIFO
@@ -322,6 +324,7 @@ struct StatsSnapshot {
     std::uint64_t speculative_accepted = 0;     // draft argmax matched main
     std::uint64_t prefill_cache_hits = 0;        // exact-prompt cache
     std::uint64_t prefill_cache_misses = 0;
+    std::uint64_t prefill_cache_evictions = 0;   // cumulative LRU evictions
     std::uint64_t scores = 0;           // score tasks started by the executor
     std::uint64_t completed = 0;        // generation outcomes
     std::uint64_t cancelled = 0;
@@ -336,11 +339,15 @@ struct StatsSnapshot {
     std::uint64_t score_ns = 0;
     std::size_t queue_depth = 0;
     int active = 0;                     // generation + score tasks in the executor
+    std::uint64_t prefill_cache_entries = 0;     // gauges
+    std::uint64_t prefill_cache_tokens = 0;
+    std::uint64_t prefill_cache_capacity_tokens = 0;  // config echoes
+    std::uint64_t prefill_cache_capacity_entries = 0;
 };
 
 inline std::string json_stats(const StatsSnapshot& stats) {
     std::string out;
-    out.reserve(512);
+    out.reserve(1024);
     out += "{\"requests\":";
     out += std::to_string(stats.requests);
     http_detail::append_json_uint(out, "queue_rejected", stats.queue_rejected);
@@ -355,6 +362,16 @@ inline std::string json_stats(const StatsSnapshot& stats) {
                                   stats.prefill_cache_hits);
     http_detail::append_json_uint(out, "prefill_cache_misses",
                                   stats.prefill_cache_misses);
+    http_detail::append_json_uint(out, "prefill_cache_entries",
+                                  stats.prefill_cache_entries);
+    http_detail::append_json_uint(out, "prefill_cache_tokens",
+                                  stats.prefill_cache_tokens);
+    http_detail::append_json_uint(out, "prefill_cache_evictions",
+                                  stats.prefill_cache_evictions);
+    http_detail::append_json_uint(out, "prefill_cache_capacity_tokens",
+                                  stats.prefill_cache_capacity_tokens);
+    http_detail::append_json_uint(out, "prefill_cache_capacity_entries",
+                                  stats.prefill_cache_capacity_entries);
     http_detail::append_json_uint(out, "scores", stats.scores);
     http_detail::append_json_uint(out, "completed", stats.completed);
     http_detail::append_json_uint(out, "cancelled", stats.cancelled);
