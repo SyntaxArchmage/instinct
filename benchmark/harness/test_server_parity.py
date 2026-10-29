@@ -97,15 +97,26 @@ class ServerScoresTest(unittest.TestCase):
         payload = {"logprobs": [-1.0, -2.0], "cancelled": False}
         with mock.patch.object(bench, "http_json",
                                return_value=(0.1, payload)):
-            scores = server_parity.server_scores(18181, "1,2", "3,4", 5.0)
-        self.assertEqual(scores, [-1.0, -2.0])
+            scores = server_parity.server_scores(18181, "1,2", ["3,4"], 5.0)
+        self.assertEqual(scores, [[-1.0, -2.0]])
 
     def test_cancelled_score_fails(self):
         payload = {"logprobs": [], "cancelled": True}
         with mock.patch.object(bench, "http_json",
                                return_value=(0.1, payload)):
             with self.assertRaises(bench.BenchError):
-                server_parity.server_scores(18181, "1,2", "3,4", 5.0)
+                server_parity.server_scores(18181, "1,2", ["3,4"], 5.0)
+
+    def test_reads_batch_scores(self):
+        payload = {"results": [
+            {"logprobs": [-1.0, -2.0], "cancelled": False},
+            {"logprobs": [-3.0, -4.0], "cancelled": False},
+        ]}
+        with mock.patch.object(bench, "http_json",
+                               return_value=(0.1, payload)):
+            scores = server_parity.server_scores(
+                18181, "1,2", ["3,4", "5,6"], 5.0)
+        self.assertEqual(scores, [[-1.0, -2.0], [-3.0, -4.0]])
 
 
 class EvaluateScoresTest(unittest.TestCase):
@@ -120,6 +131,30 @@ class EvaluateScoresTest(unittest.TestCase):
         self.assertFalse(passed)
         _, passed = server_parity.evaluate_scores([-1.0, -2.0], [-1.0])
         self.assertFalse(passed)
+
+
+class EvaluateScoreRunTest(unittest.TestCase):
+    def test_batch_must_match_singles(self):
+        singles = [[-1.0, -2.0], [-3.0, -4.0]]
+        result, passed = server_parity.evaluate_score_run(
+            singles, [[-1.0, -2.0], [-3.0, -4.0]], [-1.0, -2.0])
+        self.assertTrue(passed)
+        self.assertEqual(result["status"], "pass")
+        self.assertEqual(result["cli"]["status"], "pass")
+        self.assertEqual(result["batch"][1]["status"], "pass")
+
+    def test_batch_mismatch_fails(self):
+        singles = [[-1.0, -2.0], [-3.0, -4.0]]
+        result, passed = server_parity.evaluate_score_run(
+            singles, [[-1.0, -2.0], [-3.0, -4.5]], [-1.0, -2.0])
+        self.assertFalse(passed)
+        self.assertEqual(result["batch"][1]["status"], "fail")
+
+    def test_single_candidate_without_batch(self):
+        result, passed = server_parity.evaluate_score_run(
+            [[-1.0, -2.0]], None, [-1.0, -2.0])
+        self.assertTrue(passed)
+        self.assertIsNone(result["batch"])
 
 
 class EvaluateTransportsTest(unittest.TestCase):

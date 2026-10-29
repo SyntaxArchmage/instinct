@@ -689,9 +689,12 @@ def validate_prompt(prompt: dict) -> None:
 
 
 def validate_score(entry_id, score) -> None:
-    if not isinstance(score, dict) or "continuation" not in score:
-        fail(f"server parity entry {entry_id} has invalid score")
-    validate_prompt(score["continuation"])
+    continuations = (score.get("continuations")
+                     if isinstance(score, dict) else None)
+    if not isinstance(continuations, list) or len(continuations) < 2:
+        fail(f"server parity entry {entry_id} needs >= 2 score continuations")
+    for continuation in continuations:
+        validate_prompt(continuation)
 
 
 def prompt_tokens(prompt: dict) -> list[int]:
@@ -1804,9 +1807,11 @@ def command_parity(args) -> int:
                            "--prefill-chunk", str(entry["prefill_chunk"]),
                            "--out", str(log_dir / f"{entry['id']}.json")]
                 if "score" in entry:
-                    continuation = token_csv(
-                        prompt_tokens(entry["score"]["continuation"]))
-                    command += ["--score-continuation", continuation]
+                    for continuation in entry["score"]["continuations"]:
+                        command += [
+                            "--score-continuation",
+                            token_csv(prompt_tokens(continuation)),
+                        ]
             log_path = log_dir / f"{entry['id']}.log"
             try:
                 result = subprocess.run(command, env=env, text=True,

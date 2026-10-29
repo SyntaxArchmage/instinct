@@ -113,14 +113,20 @@ def server_tokens(port: int, tokens_csv: str, max_new_tokens: int,
                         payload.get("speculative_accepted"))
 
 
-def server_scores(port: int, tokens_csv: str, continuation_csv: str,
-                  timeout_s: float) -> list[float]:
-    body = bench.score_body(tokens_csv, [continuation_csv]).encode()
+def server_scores(port: int, tokens_csv: str,
+                  continuation_csvs: list[str],
+                  timeout_s: float) -> list[list[float]]:
+    body = bench.score_body(tokens_csv, continuation_csvs).encode()
     _, payload = bench.http_json(
         f"http://127.0.0.1:{port}/score", timeout_s, body)
-    if payload.get("cancelled"):
+    results = payload["results"] if "results" in payload else [payload]
+    if len(results) != len(continuation_csvs):
+        bench.fail(f"/score returned {len(results)} results for "
+                   f"{len(continuation_csvs)} continuations",
+                   bench.EXIT_PARTIAL)
+    if any(result.get("cancelled") for result in results):
         bench.fail("/score was cancelled", bench.EXIT_PARTIAL)
-    return payload["logprobs"]
+    return [result["logprobs"] for result in results]
 
 
 def as_f32(value: float) -> float:
@@ -129,20 +135,39 @@ def as_f32(value: float) -> float:
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
-def evaluate_scores(server_logprobs: list[float],
-                    cli_logprobs: list[float]) -> tuple[dict, bool]:
-    server_f32 = [as_f32(value) for value in server_logprobs]
-    matched = len(server_f32) == len(cli_logprobs)
-    max_diff = max((abs(server - cli)
-                    for server, cli in zip(server_f32, cli_logprobs)),
+def evaluate_scores(actual: list[float],
+                    expected: list[float]) -> tuple[dict, bool]:
+    actual_f32 = [as_f32(value) for value in actual]
+    expected_f32 = [as_f32(value) for value in expected]
+    matched = len(actual_f32) == len(expected_f32)
+    max_diff = max((abs(left - right)
+                    for left, right in zip(actual_f32, expected_f32)),
                    default=None)
-    passed = matched and bool(server_f32) and server_f32 == cli_logprobs
+    passed = matched and bool(actual_f32) and actual_f32 == expected_f32
     return {
         "status": "pass" if passed else "fail",
         "matched_length": matched,
         "max_abs_diff": max_diff,
-        "server_logprobs": server_f32,
-        "cli_logprobs": cli_logprobs,
+        "actual": actual_f32,
+        "expected": expected_f32,
+    }, passed
+
+
+def evaluate_score_run(singles: list[list[float]],
+                       batch: list[list[float]] | None,
+                       cli_logprobs: list[float]) -> tuple[dict, bool]:
+    cli_result, passed = evaluate_scores(singles[0], cli_logprobs)
+    batch_results = None
+    if batch is not None:
+        batch_results = []
+        for single, batched in zip(singles, batch):
+            comparison, candidate_passed = evaluate_scores(batched, single)
+            batch_results.append(comparison)
+            passed = passed and candidate_passed
+    return {
+        "status": "pass" if passed else "fail",
+        "cli": cli_result,
+        "batch": batch_results,
     }, passed
 
 
@@ -186,8 +211,8 @@ def main(argv=None) -> int:
                         help="range 1..N (default 64)")
     parser.add_argument("--max-new-tokens", type=int, default=8)
     parser.add_argument("--prefill-chunk", type=int, default=128)
-    parser.add_argument("--score-continuation",
-                        help="comma-separated continuation token IDs for /score")
+    parser.add_argument("--score-continuation", action="append", default=[],
+                        help="continuation token IDs (repeatable) for /score")
     parser.add_argument("--port", type=int, default=0,
                         help="server port; 0 picks a free port")
     parser.add_argument("--startup-timeout-s", type=float, default=180.0)
@@ -213,13 +238,12 @@ def main(argv=None) -> int:
     else:
         tokens = bench.range_prompt_tokens(1, args.prompt_tokens)
     tokens_csv = bench.token_csv(tokens)
-    score_csv = None
-    if args.score_continuation is not None:
+    score_csvs = []
+    for raw in args.score_continuation:
         try:
-            score_tokens = bench.parse_csv_tokens(args.score_continuation)
+            score_csvs.append(bench.token_csv(bench.parse_csv_tokens(raw)))
         except ValueError:
             parser.error("invalid --score-continuation")
-        score_csv = bench.token_csv(score_tokens)
     port = args.port or bench.free_port()
     command = [
         str(server_binary), "--model", str(args.model),
@@ -240,9 +264,14 @@ def main(argv=None) -> int:
                                     speculative)
                 for name, stream, speculative in TRANSPORTS
             }
-            server_logprobs = (server_scores(port, tokens_csv, score_csv,
-                                             args.request_timeout_s)
-                               if score_csv is not None else None)
+            server_logprobs = [
+                server_scores(port, tokens_csv, [continuation],
+                              args.request_timeout_s)[0]
+                for continuation in score_csvs
+            ]
+            server_batch = (server_scores(port, tokens_csv, score_csvs,
+                                          args.request_timeout_s)
+                            if len(score_csvs) > 1 else None)
         finally:
             bench.stop_server(process)
         cli_stream = cli_tokens(cli_binary, args.model, tokens_csv,
@@ -252,16 +281,16 @@ def main(argv=None) -> int:
         modes, passed = evaluate_transports(server_samples, cli_stream,
                                             args.max_new_tokens, mtp_modes)
         score_result = None
-        if score_csv is not None and passed:
+        if score_csvs and passed:
             cli_logprobs = cli_scores(cli_binary, args.model, tokens_csv,
-                                      score_csv, args.backend,
+                                      score_csvs[0], args.backend,
                                       args.prefill_chunk,
                                       args.request_timeout_s)
-            score_result, score_passed = evaluate_scores(
-                server_logprobs, cli_logprobs)
+            score_result, score_passed = evaluate_score_run(
+                server_logprobs, server_batch, cli_logprobs)
             passed = passed and score_passed
         result = {
-            "schema": "instinct-server-parity.v4",
+            "schema": "instinct-server-parity.v5",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -293,8 +322,13 @@ def main(argv=None) -> int:
               f"{mode['matched_prefix']}/{args.max_new_tokens} "
               f"{mode['status']}")
     if score_result is not None:
-        print(f"  score: max_abs_diff={score_result['max_abs_diff']} "
-              f"{score_result['status']}")
+        print(f"  score-cli: max_abs_diff="
+              f"{score_result['cli']['max_abs_diff']} "
+              f"{score_result['cli']['status']}")
+        if score_result["batch"] is not None:
+            batch_ok = all(comparison["status"] == "pass"
+                           for comparison in score_result["batch"])
+            print(f"  score-batch: {'pass' if batch_ok else 'fail'}")
     return bench.EXIT_OK if passed else bench.EXIT_REGRESSION
 
 

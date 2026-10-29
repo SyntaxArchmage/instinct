@@ -136,11 +136,18 @@
         "n_tokens": 8,
         "prefill_chunk": 128,
         "score": {
-          "continuation": {
-            "kind": "range",
-            "start": 100000,
-            "count": 8
-          }
+          "continuations": [
+            {
+              "kind": "range",
+              "start": 100000,
+              "count": 8
+            },
+            {
+              "kind": "range",
+              "start": 200000,
+              "count": 8
+            }
+          ]
         }
       }
     ]
