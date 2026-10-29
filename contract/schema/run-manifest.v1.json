@@ -22,7 +22,8 @@
     "case_ids",
     "build",
     "hardware",
-    "artifacts"
+    "artifacts",
+    "gpu_preflight"
   ],
   "properties": {
     "schema_version": {
@@ -320,6 +321,21 @@
       "items": {
         "type": "string",
         "minLength": 1
+      }
+    },
+    "gpu_preflight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "clear",
+            "bypassed"
+          ]
+        }
       }
     }
   }

@@ -70,6 +70,9 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 - measurement 是 cold process（每个 rep 新进程，model load 不计时）；每个 case 保留
   per-rep samples，gate 用 median 与 MAD 的 per-bucket band（z=4、2% floor；VRAM
   10%/512 MiB）。process VRAM 用 NVML 采样，避免 `nvidia-smi` fork/exec 扰动。
+- measurement 前用 NVML 枚举所选 GPU 的 compute processes；有其它进程时 exit 5，
+  NVML 无法枚举时 exit 3，每个 rep 前再查一次。`gpu_preflight` 写入 run.json，
+  bypassed/unknown run 不能被 accept。`--allow-busy-gpu` 只用于人工诊断。
 - `run --baseline` 拒绝 dirty tree、suite/model/backend/build/GPU fingerprint 不匹配的
   run；首次回归自动补一次 confirm run，两次都回归才失败。离线 `gate` 只接受显式
   `--confirm-run`。

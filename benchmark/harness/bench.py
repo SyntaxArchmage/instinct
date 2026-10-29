@@ -252,6 +252,7 @@ class NvmlMemory:
     def __init__(self, indices: list[int]):
         self.lib = None
         self.handles = []
+        self.indices = []
         self.struct = _NvmlProcessV2
         try:
             self.lib = ctypes.CDLL("libnvidia-ml.so.1")
@@ -272,10 +273,44 @@ class NvmlMemory:
                 if self.lib.nvmlDeviceGetHandleByIndex_v2(
                         index, ctypes.byref(handle)) == 0:
                     self.handles.append(handle)
+                    self.indices.append(index)
             if not self.handles:
                 self.lib = None
         except (OSError, AttributeError):
             self.lib = None
+
+    def _processes(self, handle) -> list[tuple[int, int | None]] | None:
+        capacity = 64
+        while True:
+            count = ctypes.c_uint(capacity)
+            buffer = (self.struct * capacity)()
+            result = self.query(handle, ctypes.byref(count), buffer)
+            # NVML_ERROR_INSUFFICIENT_SIZE: retry with the reported size.
+            if result == 7 and count.value > capacity:
+                capacity = int(count.value)
+                continue
+            if result != 0:
+                return None
+            processes = []
+            for index in range(min(int(count.value), capacity)):
+                process = buffer[index]
+                used = int(process.usedGpuMemory)
+                processes.append((int(process.pid),
+                                  None if used >= 1 << 63 else used))
+            return processes
+
+    def processes(self) -> list[dict] | None:
+        if self.lib is None:
+            return None
+        found = []
+        for index, handle in zip(self.indices, self.handles):
+            records = self._processes(handle)
+            if records is None:
+                return None
+            for pid, used in records:
+                found.append({"gpu_index": index, "pid": pid,
+                              "used_bytes": used})
+        return found
 
     def used_bytes(self, pid: int) -> int | None:
         if self.lib is None:
@@ -283,27 +318,12 @@ class NvmlMemory:
         total = 0
         found = False
         for handle in self.handles:
-            capacity = 64
-            while True:
-                count = ctypes.c_uint(capacity)
-                buffer = (self.struct * capacity)()
-                result = self.query(handle, ctypes.byref(count), buffer)
-                # NVML_ERROR_INSUFFICIENT_SIZE: retry with the reported size.
-                if result == 7 and count.value > capacity:
-                    capacity = int(count.value)
-                    continue
-                if result != 0:
-                    break
-                for index in range(min(int(count.value), capacity)):
-                    process = buffer[index]
-                    if process.pid == pid:
-                        # Some drivers report NVML_VALUE_NOT_AVAILABLE for a
-                        # process; do not turn that sentinel into a peak.
-                        if int(process.usedGpuMemory) >= 1 << 63:
-                            return None
-                        total += int(process.usedGpuMemory)
-                        found = True
-                break
+            for process_pid, used in self._processes(handle) or []:
+                if process_pid == pid:
+                    if used is None:
+                        return None
+                    total += used
+                    found = True
         return total if found else None
 
     def telemetry(self) -> dict:
@@ -608,7 +628,8 @@ def validate_manifest(manifest: dict) -> None:
 
 
 def manifest_for(args, suite, tier_sha, file_sha, parity_sha, model, model_sha,
-                 build, hardware, code, run_id, purpose, case_ids) -> dict:
+                 build, hardware, code, run_id, purpose, case_ids,
+                 gpu_preflight) -> dict:
     seed = None
     measurement = {"kind": suite["measurement"]["kind"], "reps": args.reps,
                    "warmup": suite["measurement"]["warmup"],
@@ -635,6 +656,7 @@ def manifest_for(args, suite, tier_sha, file_sha, parity_sha, model, model_sha,
         "adapter": None,
         "purpose": purpose,
         "case_ids": case_ids,
+        "gpu_preflight": {"status": gpu_preflight["status"]},
         "build": build,
         "hardware": hardware,
         "artifacts": {"run_json": "run.json"},
@@ -661,6 +683,12 @@ def _measure_rep(args, case: dict, tokens: list[int], prompt_file: Path,
     peak_throttle = None
     last_rss = 0.0
     last_telemetry = 0.0
+    if not args.allow_busy_gpu and nvml is not None:
+        busy = nvml.processes()
+        if busy is None:
+            return None, f"{case_id} rep {rep} NVML process query failed"
+        if busy:
+            return None, f"{case_id} rep {rep} GPU became busy"
     child_env = os.environ.copy()
     # nvidia-smi enumerates by PCI bus; force CUDA to do the same so the
     # recorded GPU index, NVML telemetry, and the engine target one device.
@@ -808,19 +836,36 @@ def _execute_run(args, suite: dict, tier: str, out_root: Path,
         fail(f"unknown run purpose: {purpose}")
     expected_ids = [case["id"] for case in all_cases]
     selected_ids = [case["id"] for case in cases]
+    hardware = (hardware_info() if provenance is None
+                else provenance["hardware"])
+    nvml = NvmlMemory([gpu["index"] for gpu in hardware["gpus"]])
+    if args.allow_busy_gpu:
+        gpu_preflight = {"status": "bypassed", "processes": []}
+    else:
+        busy = nvml.processes()
+        if busy is None:
+            fail("NVML cannot enumerate compute processes; refusing to measure "
+                 "(pass --allow-busy-gpu to override)", EXIT_SKIP)
+        if busy:
+            detail = ", ".join(
+                f"gpu {item['gpu_index']} pid {item['pid']} "
+                f"({item['used_bytes'] / MIB:.0f} MiB)"
+                if item["used_bytes"] is not None
+                else f"gpu {item['gpu_index']} pid {item['pid']} (unknown MiB)"
+                for item in busy)
+            fail(f"GPU is busy with another process: {detail}", EXIT_NOISY)
+        gpu_preflight = {"status": "clear", "processes": []}
     if provenance is None:
         code = git_info()
         tier_sha = tier_digest(suite, tier)
         file_sha = sha256_file(args.suite)
         model_sha = model_sha256(args.model)
-        hardware = hardware_info()
         build = build_info(args.cli, args.build_dir)
     else:
         code = provenance["code"]
         tier_sha = provenance["tier_sha"]
         file_sha = provenance["file_sha"]
         model_sha = provenance["model_sha"]
-        hardware = provenance["hardware"]
         build = provenance["build"]
     run_id = make_run_id(code["commit"])
     run_dir = out_root / run_id
@@ -830,14 +875,13 @@ def _execute_run(args, suite: dict, tier: str, out_root: Path,
     parity_sha = parity_digest(suite)
     manifest = manifest_for(args, suite, tier_sha, file_sha, parity_sha, args.model,
                             model_sha, build, hardware, code, run_id, purpose,
-                            selected_ids)
+                            selected_ids, gpu_preflight)
     validate_manifest(manifest)
     manifest_path = run_dir / "manifest.json"
     manifest_text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
     manifest_path.write_text(manifest_text, encoding="utf-8")
     manifest_sha = sha256_bytes(manifest_text.encode("utf-8"))
 
-    nvml = NvmlMemory([gpu["index"] for gpu in hardware["gpus"]])
     measured = {}
     for case in cases:
         tokens = prompt_tokens(case["prompt"])
@@ -864,6 +908,7 @@ def _execute_run(args, suite: dict, tier: str, out_root: Path,
         "hardware": hardware,
         "purpose": purpose,
         "case_ids": selected_ids,
+        "gpu_preflight": gpu_preflight,
         "cases_expected": expected_ids,
         "cases": measured,
         "status": status,
@@ -986,6 +1031,8 @@ def evaluate_gate(run: dict, baseline: dict, *, allow_dirty: bool = False,
         return stop("partial", EXIT_PARTIAL, "run status is not ok")
     if run.get("purpose", "measure") != "measure":
         return stop("stale", EXIT_STALE, "run purpose is not measure")
+    if run.get("gpu_preflight", {}).get("status", "clear") != "clear":
+        return stop("noisy", EXIT_NOISY, "GPU preflight is not clear")
     if baseline.get("schema") != BASELINE_SCHEMA:
         return stop("stale", EXIT_STALE, "baseline schema mismatch")
     if parity is not None:
@@ -1190,6 +1237,9 @@ def _verify_manifest(run_path: Path, run: dict) -> None:
                   "hardware"):
         if manifest.get(field) != run.get(field):
             fail(f"manifest/run mismatch for {field}", EXIT_STALE)
+    if (manifest.get("gpu_preflight", {}).get("status") !=
+            run.get("gpu_preflight", {}).get("status")):
+        fail("manifest/run mismatch for gpu_preflight", EXIT_STALE)
 
 
 def command_run(args) -> int:
@@ -1357,6 +1407,8 @@ def command_accept(args) -> int:
             fail("accept refuses a failed run", EXIT_PARTIAL)
         if run.get("purpose", "measure") != "measure":
             fail("accept refuses a confirm/subset run", EXIT_STALE)
+        if run.get("gpu_preflight", {}).get("status") != "clear":
+            fail("accept refuses a run without a clear GPU preflight", EXIT_STALE)
         if run.get("code", {}).get("dirty"):
             fail("accept refuses a dirty run", EXIT_STALE)
         if set(run.get("cases", {})) != expected:
@@ -1521,6 +1573,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--baseline", type=Path)
     run.add_argument("--parity", type=Path)
     run.add_argument("--allow-dirty", action="store_true")
+    run.add_argument("--allow-busy-gpu", action="store_true")
     run.add_argument("--no-confirm", dest="confirm", action="store_false")
     run.add_argument("--timeout-s", type=int, default=3600)
     run.set_defaults(confirm=True, func=command_run)

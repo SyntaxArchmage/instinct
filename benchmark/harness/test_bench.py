@@ -65,6 +65,7 @@ def make_run(case=None, *, dirty=False, tier="smoke", purpose="measure",
             "index": 1, "name": "H800", "uuid": "GPU-1", "driver": "590",
             "memory_total_mib": 81559}]},
         "purpose": purpose,
+        "gpu_preflight": {"status": "clear", "processes": []},
         "case_ids": [case["case_id"]],
         "cases_expected": [case["case_id"]],
         "cases": {case["case_id"]: case},
@@ -278,6 +279,13 @@ class GateTest(unittest.TestCase):
         self.assertEqual(code, bench.EXIT_STALE)
         self.assertEqual(gate["status"], "stale")
 
+    def test_gpu_preflight_not_clear(self):
+        run = make_run()
+        run["gpu_preflight"] = {"status": "bypassed", "processes": []}
+        gate, code = bench.evaluate_gate(run, make_baseline())
+        self.assertEqual(code, bench.EXIT_NOISY)
+        self.assertEqual(gate["status"], "noisy")
+
     def test_partial_samples(self):
         run = make_run(make_case(samples=1))
         gate, code = bench.evaluate_gate(run, make_baseline())
@@ -353,6 +361,7 @@ class ManifestTest(unittest.TestCase):
             "adapter": None,
             "purpose": "measure",
             "case_ids": ["ctx-128"],
+            "gpu_preflight": {"status": "clear"},
             "build": {"cli_path": "cli", "cli_sha256": "f" * 64,
                       "cmake_build_type": "Release", "cuda_arch": "90",
                       "compiler": "clang"},

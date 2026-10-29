@@ -78,7 +78,11 @@ OPEN 保持 provisional。GPU 0 上常驻外部 `xinfer` 进程，首次 CI 运�
   fork/exec `nvidia-smi` 干扰测量；engine child 固定 `CUDA_DEVICE_ORDER=PCI_BUS_ID`
   以对齐 nvidia-smi 索引）、measurement 期间 NVML 每 0.5 s 采样的 GPU
   temperature/SM clock/throttle reasons。GPU 或 NVML 不可用时 memory 记为 `null`，
-  不做猜测；GPU 完全不可见时 skip 并返回 exit 3。
+  不做猜测；GPU 完全不可见时 skip 并返回 exit 3。写 manifest 前用同一 NVML 句柄
+  枚举所选 GPU 的 compute processes；发现其他进程时以 exit 5 拒绝测量，NVML 无法
+  枚举时 fail closed（exit 3）。run.json 记录 `gpu_preflight`，accept/gate 拒绝
+  bypassed/unknown；每个 rep 启动前再查一次，避免测量窗口内被抢占。
+  `--allow-busy-gpu` 仅供人工诊断，bypassed run 不能被 accept。
 - 统计量用 median 与 MAD（存储值已含 `1.4826 × median |x - median|` 的
   normal-consistency factor），保留 per-rep samples。对 GPU 偶发 outlier 比
   mean/stddev 稳健；MAD 为 0 时用相对 floor；gate 不再二次乘 1.4826。
@@ -89,7 +93,7 @@ OPEN 保持 provisional。GPU 0 上常驻外部 `xinfer` 进程，首次 CI 运�
 `<out>/<run-id>/manifest.json`，包含：run_id、created_at、producer、code commit/
 dirty/diff sha、suite id/version/tier/tier digest/file sha/parity digest、model
 path/sha/bytes、backend、measurement、seed、config_sha256、kernel_tier、adapter、
-purpose（measure/confirm）、case_ids、build（CLI sha、CMake build type、CUDA arch、
+purpose（measure/confirm）、case_ids、gpu_preflight、build（CLI sha、CMake build type、CUDA arch、
 compiler）、hardware（CPU/OS/GPU name/uuid/driver/memory）、artifacts。I8 的
 seed/config/tier 字段即使当前为 `null`/常量也必须显式出现。当前 engine 还没有
 model plan/kernel config artifact，`config_sha256` 暂时哈希 backend/measurement/build；
