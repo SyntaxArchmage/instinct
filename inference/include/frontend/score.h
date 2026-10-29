@@ -125,6 +125,22 @@ inline bool validate_score_request(const ScoreRequest& request, std::int64_t voc
     return validate_score_batch_request(batch, vocab, context, error);
 }
 
+// Optional-source adapter for prepare_prompt_state().
+template <typename ModelT, typename StateT>
+PrefillOutcome prepare_scoring_state(
+    const ModelT& model, const std::int32_t* prompt, int prompt_len,
+    int prefill_chunk, const Session<ModelT>* source, bool need_state,
+    StateT* state, std::vector<float>* logits,
+    const std::function<bool()>& cancel, std::string* error = nullptr) {
+    if (source == nullptr) {
+        return prepare_prompt_state(model, prompt, prompt_len, prefill_chunk,
+                                    state, logits, cancel, error);
+    }
+    return prepare_prompt_state(model, prompt, prompt_len, prefill_chunk,
+                                *source, need_state, state, logits, cancel,
+                                error);
+}
+
 // Scores one continuation from a state positioned after the prompt. Consumes
 // the state; callers own the state and rewind or clone it for the next
 // continuation. `rows` is reused scratch for forward_all_logits output.
@@ -173,26 +189,29 @@ std::optional<ScoreResult> score_with_state(
 
 // Prefills the prompt (chunked) and scores every continuation token under the
 // raw model distribution (temperature 1, no truncation, penalties or logit
-// bias). The first token uses the prompt's last-token logits; the remaining
-// tokens are scored from chunked forward_all_logits() rows, and the final
-// token is never consumed. Returns nullopt on invalid input or model failure.
+// bias). With `prefilled_source` the prompt state/logits are cloned (or a
+// strict prefix is cloned and its suffix prefilled) instead. The first token
+// uses the prompt's last-token logits; the remaining tokens are scored from
+// chunked forward_all_logits() rows, and the final token is never consumed.
+// Returns nullopt on invalid input or model failure.
 template <typename ModelT>
-std::optional<ScoreResult> score_continuation(const ModelT& model,
-                                              const ScoreRequest& request,
-                                              std::string* error = nullptr) {
+std::optional<ScoreResult> score_continuation(
+    const ModelT& model, const ScoreRequest& request,
+    std::string* error = nullptr,
+    const Session<ModelT>* prefilled_source = nullptr) {
     const auto& config = model.config();
     if (!validate_score_request(request, static_cast<std::int64_t>(config.vocab_size),
                                 static_cast<std::int64_t>(config.context_length),
                                 error)) {
         return std::nullopt;
     }
-    if (request.cancel && request.cancel()) return cancelled_score_result();
     const int vocab = static_cast<int>(config.vocab_size);
     auto state = model.new_state();
     std::vector<float> logits(static_cast<std::size_t>(vocab));
-    const auto prefill = prefill_forward_cancellable(
-        model, &state, request.prompt, request.prompt_len, request.prefill_chunk,
-        logits.data(), request.cancel, error);
+    const auto prefill = prepare_scoring_state(
+        model, request.prompt, request.prompt_len, request.prefill_chunk,
+        prefilled_source, request.continuation_len > 1, &state, &logits,
+        request.cancel, error);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
     if (prefill == PrefillOutcome::Cancelled) return cancelled_score_result();
     const auto prompt_norm = detail::log_softmax_stats(logits.data(), vocab);
@@ -202,13 +221,17 @@ std::optional<ScoreResult> score_continuation(const ModelT& model,
                             request.cancel, error);
 }
 
-// Batch scoring: one prompt prefill, then save_state once and restore_state
-// before each continuation. Restoring only rewinds the counters and restores
-// GDN; the prompt KV rows stay valid and rows past the prompt are overwritten.
+// Batch scoring: one prompt state, then (when any continuation is longer than
+// one token) save_state once and restore_state before each continuation. With
+// `prefilled_source` the prompt state/logits
+// are cloned (or a strict prefix is cloned and its suffix prefilled) instead
+// of prefilled. Restoring only rewinds the counters and restores GDN; the
+// prompt KV rows stay valid and rows past the prompt are overwritten.
 template <typename ModelT>
 std::optional<std::vector<ScoreResult>> score_continuations(
     const ModelT& model, const ScoreBatchRequest& request,
-    std::string* error = nullptr) {
+    std::string* error = nullptr,
+    const Session<ModelT>* prefilled_source = nullptr) {
     const auto fail = [error](const char* message) {
         if (error != nullptr) *error = message;
         return std::nullopt;
@@ -225,23 +248,26 @@ std::optional<std::vector<ScoreResult>> score_continuations(
                                   request.continuations[0].tokens,
                                   request.continuations[0].length,
                                   request.prefill_chunk, request.cancel};
-        auto result = score_continuation(model, single, error);
+        auto result = score_continuation(model, single, error, prefilled_source);
         if (!result) return std::nullopt;
         return std::vector<ScoreResult>{std::move(*result)};
     }
 
-    if (request.cancel && request.cancel()) {
-        std::vector<ScoreResult> cancelled(
-            static_cast<std::size_t>(request.continuation_count),
-            cancelled_score_result());
-        return cancelled;
+    // A one-token continuation is scored from the prompt logits alone, so the
+    // state clone/save/restore is skipped when no continuation needs it.
+    bool needs_state = false;
+    for (int i = 0; i < request.continuation_count; ++i) {
+        if (request.continuations[i].length > 1) {
+            needs_state = true;
+            break;
+        }
     }
     const int vocab = static_cast<int>(config.vocab_size);
     auto state = model.new_state();
     std::vector<float> logits(static_cast<std::size_t>(vocab));
-    const auto prefill = prefill_forward_cancellable(
-        model, &state, request.prompt, request.prompt_len, request.prefill_chunk,
-        logits.data(), request.cancel, error);
+    const auto prefill = prepare_scoring_state(
+        model, request.prompt, request.prompt_len, request.prefill_chunk,
+        prefilled_source, needs_state, &state, &logits, request.cancel, error);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
     if (prefill == PrefillOutcome::Cancelled) {
         std::vector<ScoreResult> cancelled(
@@ -251,7 +277,9 @@ std::optional<std::vector<ScoreResult>> score_continuations(
     }
     const auto prompt_norm = detail::log_softmax_stats(logits.data(), vocab);
     typename ModelT::Snapshot snapshot;
-    if (!model.save_state(state, &snapshot)) return fail("save_state failed");
+    if (needs_state && !model.save_state(state, &snapshot)) {
+        return fail("save_state failed");
+    }
 
     std::vector<ScoreResult> results;
     results.reserve(static_cast<std::size_t>(request.continuation_count));
@@ -264,7 +292,7 @@ std::optional<std::vector<ScoreResult>> score_continuations(
                 }
                 return results;
             }
-            if (!model.restore_state(&state, snapshot)) {
+            if (needs_state && !model.restore_state(&state, snapshot)) {
                 return fail("restore_state failed");
             }
         }

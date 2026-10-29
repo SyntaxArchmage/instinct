@@ -186,6 +186,51 @@ bool prefill_forward(const ModelT& model, StateT* state, const std::int32_t* pro
                                        {}, error) == PrefillOutcome::Complete;
 }
 
+// Prepares a raw prompt state and its last-token logits by prefilling.
+template <typename ModelT, typename StateT>
+PrefillOutcome prepare_prompt_state(
+    const ModelT& model, const std::int32_t* prompt, int prompt_len,
+    int prefill_chunk, StateT* state, std::vector<float>* logits,
+    const std::function<bool()>& cancel, std::string* error = nullptr) {
+    if (cancel && cancel()) return PrefillOutcome::Cancelled;
+    logits->resize(static_cast<std::size_t>(model.config().vocab_size));
+    return prefill_forward_cancellable(model, state, prompt, prompt_len,
+                                       prefill_chunk, logits->data(), cancel,
+                                       error);
+}
+
+// Same, from a prefilled source: clones an exact prompt's state/logits, or
+// clones the prefix and prefills its suffix. need_state == false skips the
+// clone when an exact source only has to provide logits. `logits` ends up
+// sized to the vocabulary.
+template <typename ModelT, typename StateT>
+PrefillOutcome prepare_prompt_state(
+    const ModelT& model, const std::int32_t* prompt, int prompt_len,
+    int prefill_chunk, const Session<ModelT>& source, bool need_state,
+    StateT* state, std::vector<float>* logits,
+    const std::function<bool()>& cancel, std::string* error = nullptr) {
+    if (cancel && cancel()) return PrefillOutcome::Cancelled;
+    const int prefix_len = source.position();
+    if (prefix_len > prompt_len ||
+        !source.matches_prompt(prompt, prefix_len)) {
+        if (error != nullptr) *error = "cached prompt is not a request prefix";
+        return PrefillOutcome::Failed;
+    }
+    const bool exact = prefix_len == prompt_len;
+    if (exact && !need_state) {
+        *logits = source.logits();
+        return PrefillOutcome::Complete;
+    }
+    if (!source.clone_prefilled(state, exact ? logits : nullptr, error)) {
+        return PrefillOutcome::Failed;
+    }
+    if (exact) return PrefillOutcome::Complete;
+    logits->resize(static_cast<std::size_t>(model.config().vocab_size));
+    return prefill_forward_cancellable(model, state, prompt + prefix_len,
+                                       prompt_len - prefix_len, prefill_chunk,
+                                       logits->data(), cancel, error);
+}
+
 // Decode loop shared by generate_stream() and group sampling. The session must
 // already hold a completed prompt; a cancel breaks before the next step and
 // yields FinishReason::Cancelled. on_token returning false also stops.
@@ -415,12 +460,11 @@ std::optional<GenerateResult> generate_speculative_stream(
     const ModelT& model, const GenerateRequest& request, OnToken&& on_token,
     std::string* error) {
     if (!validate_speculative_request(model, request, error)) return std::nullopt;
-    const int vocab = static_cast<int>(model.config().vocab_size);
     auto state = model.new_state();
-    std::vector<float> logits(static_cast<std::size_t>(vocab));
-    const auto prefill = prefill_forward_cancellable(
-        model, &state, request.prompt, request.prompt_len, request.prefill_chunk,
-        logits.data(), request.cancel, error);
+    std::vector<float> logits;
+    const auto prefill = prepare_prompt_state(
+        model, request.prompt, request.prompt_len, request.prefill_chunk,
+        &state, &logits, request.cancel, error);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
     if (prefill == PrefillOutcome::Cancelled) return cancelled_speculative_result();
     return speculative_decode(model, request, &state, logits.data(),
@@ -435,35 +479,15 @@ std::optional<GenerateResult> generate_speculative_stream(
     const ModelT& model, const GenerateRequest& request,
     const Session<ModelT>& source, OnToken&& on_token, std::string* error) {
     if (!validate_speculative_request(model, request, error)) return std::nullopt;
-    const int prefix_len = source.position();
-    if (prefix_len > request.prompt_len ||
-        !source.matches_prompt(request.prompt, prefix_len)) {
-        if (error != nullptr) *error = "cached prompt is not a request prefix";
-        return std::nullopt;
-    }
-    if (request.cancel && request.cancel()) return cancelled_speculative_result();
-    const int vocab = static_cast<int>(model.config().vocab_size);
-    const bool exact = prefix_len == request.prompt_len;
-    // A one-token answer only needs the prompt logits, not a state clone.
-    const bool logits_only = exact && request.max_new_tokens == 1;
     auto state = model.new_state();
-    std::vector<float> logits(static_cast<std::size_t>(vocab));
-    if (logits_only) {
-        logits = source.logits();
-    } else {
-        if (!source.clone_prefilled(&state, exact ? &logits : nullptr, error)) {
-            return std::nullopt;
-        }
-        if (!exact) {
-            const auto prefill = prefill_forward_cancellable(
-                model, &state, request.prompt + prefix_len,
-                request.prompt_len - prefix_len, request.prefill_chunk,
-                logits.data(), request.cancel, error);
-            if (prefill == PrefillOutcome::Failed) return std::nullopt;
-            if (prefill == PrefillOutcome::Cancelled) {
-                return cancelled_speculative_result();
-            }
-        }
+    std::vector<float> logits;
+    const auto prefill = prepare_prompt_state(
+        model, request.prompt, request.prompt_len, request.prefill_chunk,
+        source, request.max_new_tokens > 1, &state, &logits, request.cancel,
+        error);
+    if (prefill == PrefillOutcome::Failed) return std::nullopt;
+    if (prefill == PrefillOutcome::Cancelled) {
+        return cancelled_speculative_result();
     }
     return speculative_decode(model, request, &state, logits.data(),
                               std::forward<OnToken>(on_token), error);

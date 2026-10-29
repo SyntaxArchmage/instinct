@@ -126,7 +126,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   所以它们不是 `generations` 的子集）、`prefill_cache_hits` /
   `prefill_cache_prefix_hits`（其中 cached prompt 是请求前缀的子集）、
   `prefill_cache_reused_tokens`（命中的 cached prompt token 数，exact/prefix 都计）、
-  `prefill_cache_misses`（prompt cache 尝试，定义见下文；hit 时请求的 `prompt_tokens`
+  `prefill_cache_misses`（`/generate` 与 `/score` 的 prompt cache 尝试，定义见下文；
+  hit 时请求的 `prompt_tokens`
   仍按输入计，但只 forward 未命中的 suffix）、`prefill_cache_evictions`（累计 LRU
   逐出）、`completed` /
   `cancelled` / `failed`
@@ -160,8 +161,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `finish_reason:"cancelled"` 后结束。client 仍在线时写部分响应，已断连则丢弃。
   score 超时同样返回部分 `{"results":...}`，每个 result 带 `cancelled` 标记。
 - `/score?tokens=<prompt>&continuation=<ids>` 是 continuation scoring（见
-  [18](18-continuation-scoring.md)）：与 `/generate` 共用 query/body 规则、FIFO 与
-  executor。重复 `continuation=` key 表示同一 prompt 下的多个候选（上限 16）：
+  [18](18-continuation-scoring.md)）：与 `/generate` 共用 query/body 规则、FIFO、
+  executor 与 LRU prompt cache。cache-eligible 的 score prompt 在 exact/prefix hit
+  时 clone source 的 state/logits，不重复 prefill；miss 时 prefill 一个 source 并写回。
+  重复 `continuation=` key 表示同一 prompt 下的多个候选（上限 16）：
   prompt 只 prefill 一次，候选之间用 `save_state`/`restore_state` 回卷状态。单候选返回
   `{"logprobs":[...],"total_logprob":...,"cancelled":false}`，多候选返回
   `{"results":[<result>,...]}`；被 deadline/断连截断的 result 为 `"cancelled":true`。打分使用 raw model distribution，不接受 sampling
@@ -296,11 +299,13 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   或 max_new_tokens 结束时最后采样的 token 没有 decode，因此比 prompt+generated 少 1。
 - 只支持 token-ID；tokenizer/chat template 接入前，外部客户端不能直接给文本。
 - LRU prompt cache（总 token budget 32768，最多 8 个 entry）覆盖 n=1
-  stream/non-stream、speculative 与 n>1 non-stream，均含前缀扩展：prefix hit 只
+  stream/non-stream、speculative、`/score` 与 n>1 non-stream，均含前缀扩展：prefix hit 只
   prefill suffix 并把 extended prompt 写回（额外一次 clone），n>1 每个 sample 仍各自
   clone，unique-prompt group 会占用/替换 entry，因此预期的重复/增长 prompt workload
   才划算。代价是 KV budget + 最多 8 份固定 GDN state 常驻、miss/prefix 的 clone，以及
-  热 prompt 超过 8 个时 thrash；没有 TTL，也没有通用 block-level prefix cache。
+  热 prompt 超过 8 个时 thrash；`/score` 的 prefix hit 在写回 extended source 后还要
+  再 clone 一次 full source 给 scorer（共两次），miss 时 source 与 scoring state 也
+  各一份。没有 TTL，也没有通用 block-level prefix cache。
 
 ## Rejected alternatives
 

@@ -39,16 +39,23 @@ struct ScoreBatchRequest {
 
 template <typename ModelT>
 std::optional<ScoreResult> score_continuation(
-    const ModelT& model, const ScoreRequest& request, std::string* error);
+    const ModelT& model, const ScoreRequest& request,
+    std::string* error = nullptr,
+    const Session<ModelT>* prefilled_source = nullptr);
 
 template <typename ModelT>
 std::optional<std::vector<ScoreResult>> score_continuations(
-    const ModelT& model, const ScoreBatchRequest& request, std::string* error);
+    const ModelT& model, const ScoreBatchRequest& request,
+    std::string* error = nullptr,
+    const Session<ModelT>* prefilled_source = nullptr);
 ```
 
 ### 2. 语义
 
 - prompt 走与 generation 相同的 chunked prefill；最后一个 chunk 产出 next-token logits。
+- `prefilled_source` 非空时从已 prefilled 的 prompt source clone state 与
+  last-token logits（source 是严格前缀时只 prefill 剩余 suffix），不再重复 prefill
+  prompt；server 的 LRU prompt cache 因此同时服务 `/generate` 与 `/score`。
 - 第一个 continuation token 用 prompt 最后一个 chunk 的 last-token logits 打分。
 - 其余 token 用 `forward_all_logits()` 按 `kScoreChunk=16` 分块 teacher-forcing：
   喂入 continuation[0..len-2]，每一行 logits 给下一个 token 打分；最后一个 token 不再
@@ -76,10 +83,13 @@ logits/tokens dump、benchmark、speculative、seed、EOS、stop、非 greedy �
 
 ### 4. 批量打分
 
-`score_continuations(model, ScoreBatchRequest)`：prompt 只 prefill 一次，所有候选
+`score_continuations(model, ScoreBatchRequest)`：prompt 只 prefill 一次（或从
+`prefilled_source` clone 一次），所有候选
 共享同一份 prompt-row log-softmax 归一化；随后 `save_state` 一次，每个候选前
 `restore_state`（只回卷 counter 并恢复 GDN，prompt 的 KV 行保持有效，之后的 KV 行由
-下一次 forward 覆盖）。这比逐候选 `clone_state` 少复制 prompt KV。`rows` scratch 与
+下一次 forward 覆盖）。当所有候选都只有 1 个 token 时，scoring 只读 prompt logits，
+因此跳过 save/restore 以及 source 的 state clone。这比逐候选 `clone_state` 少复制
+prompt KV。`rows` scratch 与
 prompt 归一化在候选间复用。结果与输入一一对应、顺序一致（取消时未开始的候选为空
 cancelled）；候选数上限 `kMaxScoreContinuations=16`。单候选路径委托 `score_continuation`，不付 snapshot /
 clone。所有候选先整体校验（prompt 只扫一次），HTTP 与 frontend 共用
@@ -108,6 +118,8 @@ score task 没有 SSE；cancel 语义见 §2。
 - 批量打分：多候选结果与逐候选 `score_continuation` 一致；空列表、某个候选越界、
   超过候选上限；HTTP 重复 `continuation` key、单对象/`results` envelope 与 `/stats`
   字段。
+- prefilled source：exact source 与普通打分逐位一致；batch 共享同一 source；strict
+  prefix 只 prefill suffix 且结果一致；非 prefix source 被拒绝；source 本身不被修改。
 
 ## Tradeoffs
 
@@ -139,6 +151,5 @@ score task 没有 SSE；cancel 语义见 §2。
   非 stream generation 目前只在 finish_reason 上体现，没有 per-sample 的
   `cancelled` 字段。
 - 多候选在单个 request 内串行 clone + 打分；真正并行的 batched scoring 仍是 OPEN。
-- 跨 request 的 prompt-prefix 复用（同 request 的多候选已共享 prefill）；chunk 大小
-  的统一调优。
+- chunk 大小的统一调优。
 - 是否需要 temperature-scaled 或截断后的 scoring（当前只做 raw）。

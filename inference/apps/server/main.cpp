@@ -365,6 +365,14 @@ inline instinct::frontend::GenerateRequest make_request(
     return request;
 }
 
+// Prompt-only request for cache acquisition. Sources are never decoded, so
+// max_new_tokens, EOS and sampling do not affect them.
+inline instinct::frontend::GenerateRequest make_prefill_request(
+    const std::vector<std::int32_t>& tokens, int prefill_chunk) {
+    return {tokens.data(), static_cast<int>(tokens.size()), 1, -1,
+            instinct::frontend::kGreedySampling, prefill_chunk};
+}
+
 // LRU prompt cache for generation. A cached full prompt can be reused exactly
 // or as a prefix of a longer request; the source sessions are never decoded,
 // so entries stay reusable. The token budget bounds KV residency; at most
@@ -381,6 +389,11 @@ public:
         : budget_(token_budget) {}
 
     bool enabled() const { return budget_ != 0; }
+    // True when a prompt of this length may be stored; callers check this
+    // before acquiring so a miss never prefills a source that store() rejects.
+    bool eligible(std::size_t prompt_len) const {
+        return budget_ != 0 && prompt_len > 0 && prompt_len <= budget_;
+    }
     std::size_t entries() const { return entries_.size(); }
     std::size_t tokens() const { return tokens_; }
     std::size_t evictions() const { return evictions_; }
@@ -504,6 +517,11 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
     const auto* stored = cache->store(std::move(*source), request.prompt,
                                       request.prompt_len);
     publish();
+    if (stored == nullptr) {
+        *outcome = instinct::frontend::PrefillOutcome::Failed;
+        if (error != nullptr) *error = "prompt does not fit cache";
+        return nullptr;
+    }
     return stored;
 }
 
@@ -719,7 +737,8 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
                const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
                int prefill_chunk, ServerStats* stats,
                const std::atomic<bool>* server_stopping,
-               std::optional<TaskClock::time_point> deadline) {
+               std::optional<TaskClock::time_point> deadline,
+               PrefillCache<ModelT>* cache) {
     ScoringStats counters(stats, query.tokens.size());
     std::vector<instinct::frontend::ScoreContinuation> continuations;
     continuations.reserve(query.continuations.size());
@@ -733,8 +752,23 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
     request.cancel = make_cancel(writer, server_stopping, deadline);
     std::string error;
     try {
-        const auto results =
-            instinct::frontend::score_continuations(model, request, &error);
+        const instinct::frontend::Session<ModelT>* source = nullptr;
+        if (cache->eligible(query.tokens.size())) {
+            auto acquire = make_prefill_request(query.tokens, prefill_chunk);
+            acquire.cancel = request.cancel;
+            instinct::frontend::PrefillOutcome outcome =
+                instinct::frontend::PrefillOutcome::Failed;
+            source = acquire_prefilled_source(model, acquire, cache, stats, true,
+                                              &outcome, &error);
+            if (outcome == instinct::frontend::PrefillOutcome::Failed) {
+                (void)writer->send(make_error(500, error, keep_alive));
+                return;
+            }
+            // Cancelled leaves source null; scoring's own cancel check returns
+            // the cancelled result (the disconnect/deadline predicate is sticky).
+        }
+        const auto results = instinct::frontend::score_continuations(
+            model, request, &error, source);
         if (!results) {
             (void)writer->send(make_error(500, error, keep_alive));
             return;
@@ -758,15 +792,13 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     int prefill_chunk, ServerStats* stats,
                     const std::atomic<bool>* server_stopping,
                     std::optional<TaskClock::time_point> deadline,
-                    PrefillCache<ModelT>* cache,
-                    std::size_t cache_max_tokens) {
+                    PrefillCache<ModelT>* cache) {
     GenerationStats counters(stats, query.tokens.size(), query.speculative);
     using instinct::frontend::StepResult;
     instinct::frontend::GenerateRequest request =
         make_request(query, prefill_chunk);
     request.cancel = make_cancel(writer, server_stopping, deadline);
-    const bool cache_eligible =
-        cache->enabled() && query.tokens.size() <= cache_max_tokens;
+    const bool cache_eligible = cache->eligible(query.tokens.size());
     std::string error;
     bool stream_started = false;
     try {
@@ -866,11 +898,11 @@ void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
                 std::get_if<instinct::frontend::GenerateQuery>(&task->payload)) {
             run_generation(model, *query, task->writer, task->keep_alive,
                            prefill_chunk, stats, server_stopping, task->deadline,
-                           &cache, cache_max_tokens);
+                           &cache);
         } else {
             run_score(model, std::get<instinct::frontend::ScoreQuery>(task->payload),
                       task->writer, task->keep_alive, prefill_chunk, stats,
-                      server_stopping, task->deadline);
+                      server_stopping, task->deadline, &cache);
         }
         task->writer->finish();
     }

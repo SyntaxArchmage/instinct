@@ -161,6 +161,64 @@ void check_batch(const Model& model, const Config& config) {
     CHECK(error.find("too many continuations") != std::string::npos);
 }
 
+void check_prefilled_source(const Model& model, const Config& config) {
+    (void)config;
+    const std::int32_t prompt[] = {1, 2};
+    const std::int32_t continuation[] = {3, 4, 5};
+    const ScoreRequest request{prompt, 2, continuation, 3};
+    std::string error;
+    const auto expected = score_continuation(model, request, &error);
+    CHECK(expected.has_value());
+
+    const auto source_for = [&](const std::int32_t* tokens, int length) {
+        const instinct::frontend::GenerateRequest prefill_request{
+            tokens, length, 1, -1, instinct::frontend::kGreedySampling};
+        instinct::frontend::PrefillOutcome outcome =
+            instinct::frontend::PrefillOutcome::Failed;
+        auto prefilled = instinct::frontend::prefill_source(
+            model, prefill_request, &outcome, &error);
+        CHECK(outcome == instinct::frontend::PrefillOutcome::Complete);
+        CHECK(prefilled.has_value());
+        return prefilled;
+    };
+    auto source = source_for(prompt, 2);
+
+    // An exact cached prompt clones state/logits instead of prefilling.
+    const auto reused = score_continuation(model, request, &error, &*source);
+    CHECK(reused.has_value());
+    CHECK(reused->logprobs == expected->logprobs);
+    CHECK(source->position() == 2);
+    CHECK(source->tokens().empty());
+
+    // Batch scoring shares the same source.
+    const instinct::frontend::ScoreContinuation continuations[] = {
+        {continuation, 3}, {continuation, 2}};
+    const instinct::frontend::ScoreBatchRequest batch{prompt, 2, continuations, 2};
+    const auto batched =
+        instinct::frontend::score_continuations(model, batch, &error, &*source);
+    CHECK(batched.has_value());
+    for (std::size_t i = 0; i < batched->size(); ++i) {
+        const ScoreRequest single{prompt, 2, continuations[i].tokens,
+                                  continuations[i].length};
+        const auto reference = score_continuation(model, single, &error);
+        CHECK(reference.has_value());
+        CHECK((*batched)[i].logprobs == reference->logprobs);
+    }
+
+    // A strict prefix source clones the prefix and prefills the suffix.
+    auto prefix_source = source_for(prompt, 1);
+    const auto from_prefix =
+        score_continuation(model, request, &error, &*prefix_source);
+    CHECK(from_prefix.has_value());
+    CHECK(from_prefix->logprobs == expected->logprobs);
+
+    // A source that is not a request prefix is rejected.
+    const std::int32_t other_prompt[] = {9, 8};
+    auto other_source = source_for(other_prompt, 2);
+    CHECK(!score_continuation(model, request, &error, &*other_source));
+    CHECK(error.find("cached prompt") != std::string::npos);
+}
+
 void check_cancel(const Model& model, const Config& config) {
     const std::int32_t prompt[] = {1, 2};
     std::vector<std::int32_t> long_continuation(40);
@@ -286,6 +344,7 @@ int main() {
         CHECK(model.has_value());
         check_scoring(*model, config);
         check_batch(*model, config);
+        check_prefilled_source(*model, config);
         check_cancel(*model, config);
         check_errors(*model, config);
     } catch (const std::exception& error) {
