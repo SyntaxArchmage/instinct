@@ -342,6 +342,17 @@ void check_prefix_reuse(const Model& model) {
     CHECK(reused->tokens == expected->tokens);
     CHECK(reused->logprobs == expected->logprobs);
 
+    instinct::frontend::PrefillOutcome extended_outcome =
+        instinct::frontend::PrefillOutcome::Failed;
+    auto extended = instinct::frontend::prefill_from_prefix(
+        model, full_request, *source, &extended_outcome, &error);
+    CHECK(extended_outcome == instinct::frontend::PrefillOutcome::Complete);
+    CHECK(extended.has_value());
+    const auto extended_result = instinct::frontend::generate_from_prefilled(
+        model, full_request, *extended, &error);
+    CHECK(extended_result.has_value());
+    CHECK(extended_result->tokens == expected->tokens);
+
     const std::int32_t wrong[2] = {1, 9};
     auto destination = instinct::frontend::make_session(
         model, full_request, full_request.sampling, &error);

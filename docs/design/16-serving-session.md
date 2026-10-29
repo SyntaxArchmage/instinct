@@ -175,11 +175,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `kMaxPromptCacheEntries=8` 个 source：第一次请求 prefill 一个 source Session 并
   缓存，后续相同 token 序列通过 `Session::adopt_prefilled`（校验 prompt position 与
   token fingerprint）克隆 KV/GDN state 后 decode；source 本身从不 decode，因此可反复
-  复用。`n=1` 还支持 **前缀扩展**：若 cached prompt 是请求 prompt 的前缀，选最长
-  match，通过 `Session::adopt_prefix` clone prefix state，只 prefill 剩余 suffix；
-  **扩展后的 prompt 不写回 cache**，所以连续增长的多轮对话只复用最早被缓存的祖先，
-  每轮仍重 prefill 增量。`n>1` 只做 exact match（group sampling 的 prefilled
-  source 需要完整 prompt）。
+  复用。还支持 **前缀扩展**：若 cached prompt 是请求 prompt 的前缀，选最长 match，
+  通过 `Session::adopt_prefix` clone prefix state，只 prefill 剩余 suffix，并把
+  扩展后的 full-prompt source 写回 cache（额外一次 clone，换来增长链每轮只 prefill
+  增量）。`n=1` 覆盖 stream/non-stream，`n>1` 的 non-stream group sampling 也可用
+  materialized full-prompt source。
   hit 会把 entry 移到 MRU；miss 在 prefill 前按 LRU 腾出 KV 预算与 entry 上限。
   prompt 超过 budget 时跳过 cache；总 KV 不超过 budget，另有最多 8 份固定 GDN state。
   命中/未命中、prefix 子集、resident/eviction/budget telemetry 见 `/stats`。未命中的
@@ -293,12 +293,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   或 max_new_tokens 结束时最后采样的 token 没有 decode，因此比 prompt+generated 少 1。
 - 只支持 token-ID；tokenizer/chat template 接入前，外部客户端不能直接给文本。
 - LRU prompt cache（总 token budget 32768，最多 8 个 entry）覆盖 n=1
-  stream/non-stream（含前缀扩展）与 n>1 non-stream（exact）：hit 省 prefill；n=1
-  prefix hit 只 prefill suffix（但 extended prompt 不回写，增长链只省最早祖先的
-  prefill），n>1 每个 sample 仍各自 clone，unique-prompt group 会占用/替换 entry，
-  因此预期的重复 prompt workload 才划算。
-  代价是 KV budget + 最多 8 份固定 GDN state 常驻、n=1 miss 的 clone，以及热 prompt
-  超过 8 个时 thrash；没有 TTL，也没有通用 block-level prefix cache。
+  stream/non-stream 与 n>1 non-stream，均含前缀扩展：prefix hit 只 prefill suffix
+  并把 extended prompt 写回（额外一次 clone），n>1 每个 sample 仍各自 clone，
+  unique-prompt group 会占用/替换 entry，因此预期的重复/增长 prompt workload 才
+  划算。代价是 KV budget + 最多 8 份固定 GDN state 常驻、miss/prefix 的 clone，以及
+  热 prompt 超过 8 个时 thrash；没有 TTL，也没有通用 block-level prefix cache。
 
 ## Rejected alternatives
 

@@ -126,6 +126,38 @@ std::optional<Session<ModelT>> prefill_source(
     return session;
 }
 
+// Clones a cached prompt prefix into a new source session and prefills the
+// request's remaining suffix, returning a full-prompt source. Used by the
+// server to write extended prompts back into its LRU cache.
+template <typename ModelT>
+std::optional<Session<ModelT>> prefill_from_prefix(
+    const ModelT& model, const GenerateRequest& request,
+    const Session<ModelT>& source, PrefillOutcome* outcome,
+    std::string* error = nullptr) {
+    *outcome = PrefillOutcome::Failed;
+    if (!validate_request(request, error)) return std::nullopt;
+    const int prefix_len = source.position();
+    if (prefix_len <= 0 || prefix_len >= request.prompt_len) {
+        if (error != nullptr) *error = "cached prompt is not a strict prefix";
+        return std::nullopt;
+    }
+    if (request.cancel && request.cancel()) {
+        *outcome = PrefillOutcome::Cancelled;
+        return std::nullopt;
+    }
+    auto session = make_session(model, request, request.sampling, error);
+    if (!session) return std::nullopt;
+    if (!session->adopt_prefix(source, request.prompt, prefix_len, error)) {
+        return std::nullopt;
+    }
+    const PrefillOutcome prefill = prefill_prompt_cancellable(
+        *session, request.prompt + prefix_len, request.prompt_len - prefix_len,
+        request.prefill_chunk, request.cancel, error);
+    *outcome = prefill;
+    if (prefill != PrefillOutcome::Complete) return std::nullopt;
+    return session;
+}
+
 // Chunked prefill into a raw model state; only the last chunk computes logits.
 template <typename ModelT, typename StateT>
 PrefillOutcome prefill_forward_cancellable(const ModelT& model, StateT* state,

@@ -367,8 +367,8 @@ inline instinct::frontend::GenerateRequest make_request(
 // or as a prefix of a longer request; the source sessions are never decoded,
 // so entries stay reusable. The token budget bounds KV residency; at most
 // kMaxPromptCacheEntries sources (and their fixed GDN state) are retained.
-// Extended prompts are not written back; only the originally stored prompt
-// becomes an ancestor for later prefix hits.
+// Prefix hits materialize the extended prompt and write it back, so a growing
+// prompt chain reuses the previous full prompt instead of the oldest ancestor.
 constexpr std::size_t kDefaultPromptCacheTokens = 32768;
 constexpr std::size_t kMaxPromptCacheEntries = 8;
 
@@ -468,8 +468,25 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
     if (const auto* source = cache->find(request.prompt, request.prompt_len,
                                          allow_prefix)) {
         ++stats->prefill_cache_hits;
-        if (source->position() < request.prompt_len) {
+        const int prefix_len = source->position();
+        if (prefix_len < request.prompt_len) {
             ++stats->prefill_cache_prefix_hits;
+            auto full = instinct::frontend::prefill_from_prefix(
+                model, request, *source, outcome, error);
+            publish();
+            if (*outcome != instinct::frontend::PrefillOutcome::Complete) {
+                return nullptr;
+            }
+            const auto* stored = cache->store(std::move(*full), request.prompt,
+                                              request.prompt_len);
+            publish();
+            if (stored == nullptr) {
+                *outcome = instinct::frontend::PrefillOutcome::Failed;
+                if (error != nullptr) *error = "extended prompt does not fit cache";
+                return nullptr;
+            }
+            *outcome = instinct::frontend::PrefillOutcome::Complete;
+            return stored;
         }
         *outcome = instinct::frontend::PrefillOutcome::Complete;
         publish();
@@ -755,8 +772,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
             if (cache_eligible) {
                 instinct::frontend::PrefillOutcome outcome;
                 const auto* source = acquire_prefilled_source(
-                    model, request, cache, stats, query.samples == 1, &outcome,
-                    &error);
+                    model, request, cache, stats, true, &outcome, &error);
                 if (outcome == instinct::frontend::PrefillOutcome::Failed) {
                     (void)writer->send(make_error(500, error, keep_alive));
                     return;
