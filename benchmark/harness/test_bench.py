@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -120,6 +121,21 @@ class MatchedPrefixTest(unittest.TestCase):
         self.assertEqual(bench.matched_prefix([1, 2, 3], [1, 9, 3]), 1)
         self.assertEqual(bench.matched_prefix([1, 2, 3], [1, 2]), 2)
         self.assertEqual(bench.matched_prefix([], [1]), 0)
+
+
+class SuiteParityTest(unittest.TestCase):
+    def test_default_suite_has_valid_server_entry(self):
+        suite = bench.load_suite(bench.DEFAULT_SUITE)
+        self.assertTrue(suite["parity"]["server"])
+
+    def test_server_entry_requires_positive_tokens(self):
+        suite = bench.read_json(bench.DEFAULT_SUITE)
+        suite["parity"]["server"][0]["n_tokens"] = 0
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "suite.json"
+            bench.write_json(path, suite)
+            with self.assertRaises(bench.BenchError):
+                bench.load_suite(path)
 
 
 class StatsTest(unittest.TestCase):

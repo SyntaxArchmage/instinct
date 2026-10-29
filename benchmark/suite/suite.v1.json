@@ -124,6 +124,18 @@
         },
         "n_tokens": 16
       }
+    ],
+    "server": [
+      {
+        "id": "server-64",
+        "prompt": {
+          "kind": "range",
+          "start": 1,
+          "count": 64
+        },
+        "n_tokens": 8,
+        "prefill_chunk": 128
+      }
     ]
   },
   "promotion": {

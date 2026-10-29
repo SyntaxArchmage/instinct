@@ -176,6 +176,11 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   模型不存在时 parity/readout 都跳过，也不构建 benchmark E2E。
   main push blocking，PR advisory（`continue-on-error`），artifact 上传
   `benchmark/results/readout/`。job 级 `concurrency` 串行化同一 H800 host 的 benchmark。
+  suite 的 `parity.server` entry 比较 `instinct-server /generate` 与
+  `instinct-cli --tokens-out` 的 exact token 流（同一 engine `generate()`，不依赖
+  reference margin），作为 parity 的第一个 kind 执行，verdict 汇总进 `parity.json`；
+  它是 deterministic check，但仍沿用 parity step 的 main blocking / PR advisory 策略，
+  不单独定义第二种 blocking class。
 - CI 固定 `CUDA_VISIBLE_DEVICES=1`，与 B0 baseline 的 GPU UUID 对齐。27B GGUF 不进
   runner workspace：模型路径从 repo variable `INSTINCT_BENCH_MODEL` 读取；未设置时
   回退到 h800-Sparkle 的 `$HOME/workspace/instinct/var/models/...`；两者都不存在时

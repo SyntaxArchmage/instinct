@@ -53,6 +53,9 @@ BENCH_SCHEMA = "instinct-benchmark.v1"
 RUN_SCHEMA = "readout-run.v1"
 BASELINE_SCHEMA = "readout-baseline.v1"
 PARITY_SCHEMA = "readout-parity.v1"
+# Cheapest deterministic check first; expensive reference checks stop at the
+# first failure.
+PARITY_KINDS = ("server", "logits", "generation")
 GATE_SCHEMA = "readout-gate.v1"
 MANIFEST_SCHEMA = "run-manifest.v1"
 BENCH_PRODUCER = "bench.py"
@@ -582,7 +585,22 @@ def load_suite(path: Path) -> dict:
             if case_id not in data["cases"]:
                 fail(f"tier {tier} references unknown case {case_id}")
     if "parity" not in data:
-        data["parity"] = {"logits": [], "generation": []}
+        data["parity"] = {kind: [] for kind in PARITY_KINDS}
+    for kind, entries in data["parity"].items():
+        for entry in entries:
+            if not isinstance(entry, dict) or "prompt" not in entry:
+                fail(f"{kind} parity entry {entry.get('id')} is missing prompt")
+            validate_prompt(entry["prompt"])
+            if kind in ("generation", "server"):
+                if (not isinstance(entry.get("n_tokens"), int)
+                        or entry["n_tokens"] <= 0):
+                    fail(f"{kind} parity entry {entry.get('id')} has invalid "
+                         f"n_tokens")
+            if kind == "server":
+                if (not isinstance(entry.get("prefill_chunk"), int)
+                        or entry["prefill_chunk"] <= 0):
+                    fail(f"server parity entry {entry.get('id')} has invalid "
+                         f"prefill_chunk")
     return data
 
 
@@ -1674,11 +1692,14 @@ def command_report(args) -> int:
 
 def command_parity(args) -> int:
     suite = load_suite(args.suite)
-    engine = Path(args.engine_build) / "inference" / "instinct-cli"
+    engine_build = Path(args.engine_build).resolve()
+    engine = engine_build / "inference" / "instinct-cli"
     bench = Path(args.bench_build)
     logits_tool = bench / "benchmark" / "llama-logits"
     compare_tool = bench / "benchmark" / "benchmark-tool"
-    if not engine.is_file() or not logits_tool.is_file() or not compare_tool.is_file():
+    server_tool = ROOT / "benchmark" / "harness" / "server_parity.py"
+    if (not engine.is_file() or not logits_tool.is_file() or
+            not compare_tool.is_file()):
         fail("parity tools are missing; build benchmark E2E and the engine",
              EXIT_SKIP)
     out = Path(args.out) if args.out else (
@@ -1688,17 +1709,17 @@ def command_parity(args) -> int:
     log_dir.mkdir(exist_ok=True)
     env = os.environ.copy()
     env["BACKEND"] = args.backend
-    env["INFERENCE_BUILD_DIR"] = str(Path(args.engine_build).resolve())
+    env["INFERENCE_BUILD_DIR"] = str(engine_build)
     env["BENCH_BUILD_DIR"] = str(Path(args.bench_build).resolve())
     model_sha = model_sha256(Path(args.model))
     code = git_info()
-    build = build_info(engine, Path(args.engine_build))
+    build = build_info(engine, engine_build)
     env["MODEL_SHA256"] = model_sha
     entries = []
     # Only the aggregate status feeds the gate; stop at the first failure so
     # CI does not load the 27B model for the remaining entries.
     stop = False
-    for kind in ("logits", "generation"):
+    for kind in PARITY_KINDS:
         if stop:
             break
         for entry in suite.get("parity", {}).get(kind, []):
@@ -1707,9 +1728,18 @@ def command_parity(args) -> int:
                 command = [str(ROOT / "benchmark" / "compare_logits.sh"),
                            str(args.model), tokens, str(entry["atol"]),
                            str(entry["rtol"])]
-            else:
+            elif kind == "generation":
                 command = [str(ROOT / "benchmark" / "compare_generation.sh"),
                            str(args.model), tokens, str(entry["n_tokens"])]
+            else:
+                command = [sys.executable, str(server_tool),
+                           "--model", str(args.model),
+                           "--engine-build", str(engine_build),
+                           "--backend", args.backend,
+                           "--tokens", tokens,
+                           "--max-new-tokens", str(entry["n_tokens"]),
+                           "--prefill-chunk", str(entry["prefill_chunk"]),
+                           "--out", str(log_dir / f"{entry['id']}.json")]
             log_path = log_dir / f"{entry['id']}.log"
             try:
                 result = subprocess.run(command, env=env, text=True,
@@ -1737,7 +1767,7 @@ def command_parity(args) -> int:
                         "parity_sha256": parity_digest(suite)},
               "model_sha256": model_sha, "backend": args.backend,
               "code": code, "build": build,
-              "engine_build": str(Path(args.engine_build).resolve()),
+              "engine_build": str(engine_build),
               "bench_build": str(Path(args.bench_build).resolve()),
               "status": status, "entries": entries}
     write_json(out, parity)

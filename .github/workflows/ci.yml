@@ -88,7 +88,7 @@ jobs:
         run: cmake --build build
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure --timeout 600
-      - name: Numerical parity (llama.cpp)
+      - name: Parity (llama.cpp + server/CLI)
         if: steps.model.outputs.benchmark == 'ON'
         # A PR's parity result is advisory; main is blocking.
         continue-on-error: ${{ github.event_name == 'pull_request' }}
@@ -101,20 +101,6 @@ jobs:
             --bench-build build \
             --backend cuda \
             --out "$READOUT_DIR/parity.json"
-      - name: Server/CLI token parity
-        if: ${{ !cancelled() && steps.model.outputs.benchmark == 'ON' }}
-        # The engine shares generate() between the CLI and the server, so this
-        # checks plumbing, not reference-margin numerics. Exact token equality
-        # is deterministic, so this blocks PRs too. It runs after bench.py
-        # parity so that artifact exists if this fails.
-        env:
-          MODEL: ${{ steps.model.outputs.path }}
-        run: |
-          python3 benchmark/harness/server_parity.py \
-            --model "$MODEL" \
-            --engine-build build \
-            --backend cuda \
-            --out "$READOUT_DIR/server-parity.json"
       - name: Performance readout (smoke)
         # Run after a failed parity too, so the gate records parity=failed.
         if: ${{ !cancelled() && steps.model.outputs.benchmark == 'ON' }}

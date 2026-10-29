@@ -71,7 +71,10 @@ def main(argv=None) -> int:
     parser.add_argument("--engine-build", type=Path, default=DEFAULT_BUILD,
                         help="build tree holding inference/instinct-{server,cli}")
     parser.add_argument("--backend", default="cuda", choices=("cpu", "cuda"))
-    parser.add_argument("--prompt-tokens", type=int, default=64)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--tokens", help="comma-separated prompt token IDs")
+    source.add_argument("--prompt-tokens", type=int, default=64,
+                        help="range 1..N (default 64)")
     parser.add_argument("--max-new-tokens", type=int, default=8)
     parser.add_argument("--prefill-chunk", type=int, default=128)
     parser.add_argument("--port", type=int, default=0,
@@ -91,7 +94,13 @@ def main(argv=None) -> int:
     if not args.model.is_file():
         parser.error(f"model not found: {args.model}")
 
-    tokens = bench.range_prompt_tokens(1, args.prompt_tokens)
+    if args.tokens is not None:
+        try:
+            tokens = [int(value) for value in args.tokens.split(",")]
+        except ValueError:
+            parser.error("invalid --tokens")
+    else:
+        tokens = bench.range_prompt_tokens(1, args.prompt_tokens)
     tokens_csv = bench.token_csv(tokens)
     port = args.port or bench.free_port()
     command = [
@@ -127,7 +136,7 @@ def main(argv=None) -> int:
             "server_build": bench.build_info(server_binary, None),
             "cli_build": bench.build_info(cli_binary, None),
             "backend": args.backend,
-            "prompt_tokens": args.prompt_tokens,
+            "prompt_tokens": len(tokens),
             "max_new_tokens": args.max_new_tokens,
             "prefill_chunk": args.prefill_chunk,
             "matched_prefix": prefix,
