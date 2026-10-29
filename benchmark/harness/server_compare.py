@@ -38,6 +38,18 @@ DEFAULT_LLAMA = (bench.ROOT / "third_party" / "llama.cpp" / "build" / "bin" /
                  "llama-server")
 
 
+def parse_lengths(text: str) -> list[int]:
+    try:
+        values = bench.parse_csv_tokens(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "prompt lengths must be comma-separated integers")
+    if any(value <= 0 for value in values) or len(set(values)) != len(values):
+        raise argparse.ArgumentTypeError(
+            "prompt lengths must be unique positive integers")
+    return values
+
+
 def llama_body(tokens: list[int], max_new_tokens: int,
                stream: bool = False) -> bytes:
     return json.dumps({
@@ -129,8 +141,8 @@ def sample_llama_stream(port: int, body: bytes, timeout_s: float) -> dict:
                     timings, llama_decode_steps(timings.get("predicted_n")))
 
 
-def summarize(label: str, command: list[str], log_path: str,
-              samples: list[dict], max_new_tokens: int) -> dict:
+def summarize(label: str, samples: list[dict],
+              max_new_tokens: int) -> dict:
     streams = [sample["tokens"] for sample in samples]
     if any(len(stream) != max_new_tokens for stream in streams):
         bench.fail(f"{label} stream length is not {max_new_tokens}",
@@ -142,8 +154,6 @@ def summarize(label: str, command: list[str], log_path: str,
                                  sample["predicted_ms"] or 0)
               for sample in samples]
     return {
-        "command": command,
-        "log": log_path,
         "samples": samples,
         "streams_deterministic": all(stream == streams[0]
                                      for stream in streams),
@@ -154,13 +164,17 @@ def summarize(label: str, command: list[str], log_path: str,
     }
 
 
-def run_leg(command: list[str], port: int, body: bytes, sampler,
-            log_prefix: str, args) -> tuple[list[dict], str]:
+def run_leg(command: list[str], port: int, cases, sampler,
+            log_prefix: str, args) -> tuple[list[list[dict]], str]:
     process, log_path = bench.start_server(command, port,
                                            args.startup_timeout_s, log_prefix)
     try:
-        samples = [sampler(port, body, args.request_timeout_s)
-                   for _ in range(args.reps)]
+        samples = []
+        for _, body, warmup_body in cases:
+            for _ in range(args.warmup):
+                sampler(port, warmup_body, args.request_timeout_s)
+            samples.append([sampler(port, body, args.request_timeout_s)
+                            for _ in range(args.reps)])
     finally:
         bench.stop_server(process)
     return samples, log_path
@@ -192,13 +206,17 @@ def main(argv=None) -> int:
     parser.add_argument("--instinct-server", type=Path, default=DEFAULT_INSTINCT)
     parser.add_argument("--llama-server", type=Path, default=DEFAULT_LLAMA)
     parser.add_argument("--backend", default="cuda", choices=("cpu", "cuda"))
-    parser.add_argument("--prompt-tokens", type=int, default=1024)
+    parser.add_argument("--prompt-tokens", type=parse_lengths, default=[1024],
+                        help="comma-separated prompt lengths, e.g. 64,1024,4096")
     parser.add_argument("--max-new-tokens", type=int, default=16)
     parser.add_argument("--prefill-chunk", type=int, default=128,
                         help="instinct prefill chunk")
     parser.add_argument("--llama-batch", type=int,
                         help="llama -b/-ub (default: --prefill-chunk)")
     parser.add_argument("--reps", type=int, default=2)
+    parser.add_argument("--warmup", type=int, default=1,
+                        help="discarded 1-token requests per case "
+                             "(default 1)")
     parser.add_argument("--stream", action="store_true",
                         help="drive both legs over SSE and report TTFT")
     parser.add_argument("--require-match", action="store_true",
@@ -212,9 +230,11 @@ def main(argv=None) -> int:
     parser.add_argument("--request-timeout-s", type=float, default=600.0)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
-    for name in ("prompt_tokens", "max_new_tokens", "reps", "prefill_chunk"):
+    for name in ("max_new_tokens", "reps", "prefill_chunk"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.warmup < 0:
+        parser.error("--warmup must be non-negative")
     if args.llama_batch is not None and args.llama_batch <= 0:
         parser.error("--llama-batch must be positive")
     ngl = args.ngl if args.ngl is not None else (
@@ -229,9 +249,21 @@ def main(argv=None) -> int:
     if not args.model.is_file():
         parser.error(f"model not found: {args.model}")
 
-    tokens = bench.range_prompt_tokens(1, args.prompt_tokens)
-    tokens_csv = bench.token_csv(tokens)
-    context = max(4096, args.prompt_tokens + args.max_new_tokens + 32)
+    case_plan = []
+    for length in args.prompt_tokens:
+        tokens = bench.range_prompt_tokens(1, length)
+        tokens_csv = bench.token_csv(tokens)
+        case_plan.append({
+            "length": length,
+            "instinct": bench.parity_generate_body(
+                tokens_csv, args.max_new_tokens, stream=args.stream),
+            "instinct_warm": bench.parity_generate_body(
+                tokens_csv, 1, stream=args.stream),
+            "llama": llama_body(tokens, args.max_new_tokens,
+                                stream=args.stream),
+            "llama_warm": llama_body(tokens, 1, stream=args.stream),
+        })
+    context = max(4096, max(args.prompt_tokens) + args.max_new_tokens + 32)
     llama_batch = args.llama_batch or args.prefill_chunk
 
     try:
@@ -250,10 +282,10 @@ def main(argv=None) -> int:
             "--prefill-cache-tokens", "0",
             "--prefill-chunk", str(args.prefill_chunk),
         ]
+        instinct_cases = [(case["length"], case["instinct"],
+                           case["instinct_warm"]) for case in case_plan]
         instinct_samples, instinct_log = run_leg(
-            instinct_command, instinct_port,
-            bench.parity_generate_body(tokens_csv, args.max_new_tokens,
-                                       stream=args.stream),
+            instinct_command, instinct_port, instinct_cases,
             sample_instinct_stream if args.stream else sample_instinct,
             "instinct-server-", args)
 
@@ -265,52 +297,71 @@ def main(argv=None) -> int:
             "-b", str(llama_batch), "-ub", str(llama_batch),
             "--host", "127.0.0.1", "--port", str(llama_port),
         ]
+        llama_cases = [(case["length"], case["llama"], case["llama_warm"])
+                       for case in case_plan]
         llama_samples, llama_log = run_leg(
-            llama_command, llama_port,
-            llama_body(tokens, args.max_new_tokens, stream=args.stream),
+            llama_command, llama_port, llama_cases,
             sample_llama_stream if args.stream else sample_llama,
             "llama-server-", args)
 
-        prefix = bench.matched_prefix(instinct_samples[0]["tokens"],
-                                llama_samples[0]["tokens"])
+        cases = []
+        for plan, instinct_reps, llama_reps in zip(case_plan, instinct_samples,
+                                                   llama_samples):
+            prefix = bench.matched_prefix(instinct_reps[0]["tokens"],
+                                          llama_reps[0]["tokens"])
+            cases.append({
+                "prompt_tokens": plan["length"],
+                "matched_prefix": prefix,
+                "instinct": summarize("instinct", instinct_reps,
+                                      args.max_new_tokens),
+                "llama": summarize("llama", llama_reps,
+                                   args.max_new_tokens),
+            })
         result = {
-            "schema": "instinct-server-compare.v2",
+            "schema": "instinct-server-compare.v3",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
             "hardware": hardware,
             "instinct_build": bench.build_info(args.instinct_server, None),
             "llama_build": llama_info,
+            "legs": {
+                "instinct": {"command": instinct_command,
+                             "log": instinct_log},
+                "llama": {"command": llama_command, "log": llama_log},
+            },
             "prompt_tokens": args.prompt_tokens,
             "max_new_tokens": args.max_new_tokens,
             "prefill_chunk": args.prefill_chunk,
             "llama_batch": llama_batch,
             "reps": args.reps,
+            "warmup": args.warmup,
             "stream": args.stream,
-            "matched_prefix": prefix,
-            "instinct": summarize("instinct", instinct_command, instinct_log,
-                                  instinct_samples, args.max_new_tokens),
-            "llama": summarize("llama", llama_command, llama_log,
-                               llama_samples, args.max_new_tokens),
+            "cases": cases,
         }
         out = args.out or (bench.DEFAULT_RESULTS /
                            f"server-compare-{bench.utc_stamp()}.json")
         bench.write_json(out, result)
         print(f"readout: {out}")
-        print(f"matched_prefix: {prefix}/{args.max_new_tokens}")
-        for name in ("instinct", "llama"):
-            leg = result[name]
-            wall = leg["wall_s"]["median"]
-            prefill = leg["prefill_tokens_per_s"]["median"]
-            decode = leg["decode_tokens_per_s"]["median"]
-            ttft = leg["ttft_s"]["median"]
-            timing = ("" if ttft is None else f" ttft={ttft:.3f}s")
-            print(f"  {name}: wall={wall:.3f}s{timing} "
-                  f"prefill={prefill:.1f} t/s decode={decode:.1f} t/s "
-                  f"deterministic={leg['streams_deterministic']}")
-        if args.require_match and prefix != args.max_new_tokens:
-            bench.fail(f"matched_prefix {prefix}/{args.max_new_tokens} "
-                       f"is not a full match", bench.EXIT_REGRESSION)
+        for case in cases:
+            print(f"  prompt={case['prompt_tokens']} matched_prefix="
+                  f"{case['matched_prefix']}/{args.max_new_tokens}")
+            for name in ("instinct", "llama"):
+                leg = case[name]
+                wall = leg["wall_s"]["median"]
+                prefill = leg["prefill_tokens_per_s"]["median"]
+                decode = leg["decode_tokens_per_s"]["median"]
+                ttft = leg["ttft_s"]["median"]
+                timing = ("" if ttft is None else f" ttft={ttft:.3f}s")
+                print(f"    {name}: wall={wall:.3f}s{timing} "
+                      f"prefill={prefill:.1f} t/s decode={decode:.1f} t/s "
+                      f"deterministic={leg['streams_deterministic']}")
+        if args.require_match:
+            failed = [case["prompt_tokens"] for case in cases
+                      if case["matched_prefix"] != args.max_new_tokens]
+            if failed:
+                bench.fail(f"matched_prefix is not a full match for prompts "
+                           f"{failed}", bench.EXIT_REGRESSION)
     except bench.BenchError as error:
         print(f"error: {error}", file=sys.stderr)
         return error.code

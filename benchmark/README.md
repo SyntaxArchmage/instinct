@@ -211,7 +211,11 @@ instinct 走 `POST /generate`（`eos=-1` 关闭 EOS），llama.cpp 走 `POST /co
 `--llama-batch` 单独覆盖；GPU 由 `CUDA_VISIBLE_DEVICES` 选择，测量前检查可见 GPU
 无其它 compute process，readout 记录 hardware fingerprint、instinct build 与
 `llama-server --version`。decode t/s 两侧都用 `decode_steps / predicted_ms`
-（最后一个采样 token 不 forward）。`--stream` 让两侧改走 SSE，并额外记录 TTFT；
+（最后一个采样 token 不 forward）。`--prompt-tokens` 接受逗号分隔的多个长度
+（如 `64,1024,4096`），每个长度独立成 case；每个 case 在 reps 前先发 `--warmup`
+个丢弃请求（默认 1，`max_new_tokens=1`），消除该 shape 的首请求偏置；同一 leg 的
+多个 case 共用一个 server 进程（记录在顶层 `legs`）。`--stream` 让两侧改走 SSE，
+并额外记录 TTFT；
 生成 token 仍按 ID 比较。`--ngl > 0` 时先检查 `llama-server --list-devices`，看不到
 CUDA device 直接失败，避免静默退回 CPU 让读数不可比。`--require-match` 在
 `matched_prefix < max_new_tokens` 时返回 exit 1，供脚本化手工对比使用；CI 不用
@@ -221,20 +225,22 @@ cross-llama token 相等做 blocking gate（ref-margin 口径见 09 §7）。
 SERVER=1 benchmark/setup_llama_cpp.sh
 CUDA_VISIBLE_DEVICES=1 python3 benchmark/harness/server_compare.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
-  --prompt-tokens 1024 --max-new-tokens 16 [--stream]
+  --prompt-tokens 64,1024 --max-new-tokens 16 [--stream]
 ```
 
-2026-10-30 H800 GPU 1 的 smoke（1024 prompt）：8 new、reps=1 时 matched_prefix
-**8/8**，instinct wall 2.94 s、prefill 364.0 t/s、decode 57.1 t/s；llama wall 0.89 s、
-prefill 1309.5 t/s、decode 65.0 t/s。16 new、reps=2 时 matched_prefix **8/16**，
-instinct wall 3.09 s、prefill 363.2 t/s、decode 58.0 t/s；llama wall 0.97 s、
-prefill 1386.9 t/s、decode 66.2 t/s。`--stream` 的 1K/8-new leg：matched **8/8**，
-instinct TTFT 2.83 s、wall 2.94 s，llama TTFT 0.78 s、wall 0.89 s；16-new、reps=2
-时 matched **8/16**，instinct TTFT 2.84 s、llama TTFT 0.74 s。两侧 stream 在各自
-reps 内 deterministic；16-token 的分叉符合 [09 §7](../docs/design/09-benchmark-tool.md)
-的 ref-margin 口径，因此 matched_prefix 只作 stream sanity check，不作 gate。
-`-b/-ub` 未对齐时（llama 默认 2048）1K prompt 在第二个 token 就分叉，batch 配置必须
-与 prefill chunk 一起记录。
+2026-10-30 H800 GPU 1 的 smoke（warmup=1，1024 prompt）：8 new、reps=1 时
+matched_prefix **8/8**，instinct wall 2.95 s、prefill 363.9 t/s、decode 56.9 t/s；
+llama wall 0.80 s、prefill 1485.3 t/s、decode 63.3 t/s。16 new、reps=2 时
+matched_prefix **8/16**，instinct wall 3.09 s、prefill 362.5 t/s、decode 57.9 t/s；
+llama wall 0.92 s、prefill 1485.9 t/s、decode 66.4 t/s。`64,1024` sweep 的 64-token
+case（8 new）：matched **8/8**，instinct prefill 356.8 t/s、llama 451.6 t/s。
+`--stream` 的 1K/8-new leg：matched **8/8**，instinct TTFT 2.86 s、wall 2.97 s，
+llama TTFT 0.69 s、wall 0.81 s；16-new、reps=2 时 matched **8/16**，instinct
+TTFT 2.88 s、llama TTFT 0.70 s。两侧 stream 在各自 reps 内 deterministic；
+16-token 的分叉符合 [09 §7](../docs/design/09-benchmark-tool.md) 的 ref-margin
+口径，因此 matched_prefix 只作 stream sanity check，不作 gate。`-b/-ub` 未对齐时
+（llama 默认 2048）1K prompt 在第二个 token 就分叉，batch 配置必须与 prefill chunk
+一起记录。
 
 ### Server/CLI parity gate (tokens + score)
 

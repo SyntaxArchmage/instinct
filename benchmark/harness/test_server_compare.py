@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import time
@@ -28,6 +29,18 @@ def sample(tokens, *, prompt_n=1024, prompt_ms=2.0, predicted_n=4,
         "predicted_ms": predicted_ms,
         "decode_steps": predicted_n - 1,
     }
+
+
+class ParseLengthsTest(unittest.TestCase):
+    def test_comma_separated(self):
+        self.assertEqual(server_compare.parse_lengths("64,1024,4096"),
+                         [64, 1024, 4096])
+
+    def test_rejects_duplicates_and_zero(self):
+        with self.assertRaises(argparse.ArgumentTypeError):
+            server_compare.parse_lengths("64,64")
+        with self.assertRaises(argparse.ArgumentTypeError):
+            server_compare.parse_lengths("0")
 
 
 class RequestBodyTest(unittest.TestCase):
@@ -134,8 +147,7 @@ class SampleTest(unittest.TestCase):
 class SummarizeTest(unittest.TestCase):
     def test_rates_and_determinism(self):
         samples = [sample([1, 2, 3, 4]), sample([1, 2, 3, 4])]
-        result = server_compare.summarize("instinct", ["srv"], "log",
-                                          samples, 4)
+        result = server_compare.summarize("instinct", samples, 4)
         self.assertTrue(result["streams_deterministic"])
         self.assertEqual(result["prefill_tokens_per_s"]["median"], 512000.0)
         self.assertEqual(result["decode_tokens_per_s"]["median"], 30.0)
@@ -143,8 +155,7 @@ class SummarizeTest(unittest.TestCase):
 
     def test_short_stream_fails(self):
         with self.assertRaises(bench.BenchError):
-            server_compare.summarize("llama", ["srv"], "log",
-                                     [sample([1, 2])], 4)
+            server_compare.summarize("llama", [sample([1, 2])], 4)
 
 
 if __name__ == "__main__":
