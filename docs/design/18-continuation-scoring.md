@@ -76,11 +76,13 @@ std::optional<std::vector<ScoreResult>> score_continuations(
 
 ### 3. CLI
 
-`--score ID,ID`：在 `--tokens` 的 prompt 后给 continuation 打分，输出每个 token 的
-logprob 与 total。`--score-out FILE` 另把 logprobs 以 little-endian f32 写出，
-供 server/CLI `/score` parity 逐值比较。`--score` 与 generation/sampling options
-互斥（stream、samples、logits/tokens dump、benchmark、speculative、seed、EOS、stop、
-非 greedy 采样参数），避免静默忽略。`--prefill-chunk` 仍生效。
+`--score ID,ID`（可重复）：在 `--tokens` 的 prompt 后给 continuation 打分，输出
+每个 token 的 logprob 与 total；每个 `--score` 是一个独立候选，走 single-path
+`score_continuation`。`--score-out FILE` 按候选顺序写 headerless little-endian f32，
+长度由 consumer 按 continuation token 数切分（与 `--tokens-out`/`--logits-out`
+的 raw-dump 契约一致）。`--score` 与 generation/sampling options 互斥（stream、
+samples、logits/tokens dump、benchmark、speculative、seed、EOS、stop、非 greedy
+采样参数），避免静默忽略。`--prefill-chunk` 仍生效。
 
 ### 4. 批量打分
 

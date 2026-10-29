@@ -52,7 +52,7 @@ struct RunOptions {
     double penalty_present = 0.0;
     std::vector<std::int32_t> stop_ids;
     std::vector<std::pair<std::int32_t, float>> logit_bias;
-    std::vector<std::int32_t> score_tokens;
+    std::vector<std::vector<std::int32_t>> score_continuations;
     const char* score_out = nullptr;
 };
 
@@ -91,8 +91,8 @@ void usage() {
         "  --penalty-present V  presence penalty (default 0 = disabled)\n"
         "  --eos ID             default: model EOS; -1 disables\n"
         "  --stop-ids ID,ID     extra stop tokens (finish_reason=stop)\n"
-        "  --score ID,ID        score these continuation tokens after --tokens\n"
-        "  --score-out FILE     write continuation logprobs as little-endian f32\n"
+        "  --score ID,ID        score continuation tokens (repeatable)\n"
+        "  --score-out FILE     write logprobs as raw f32 (candidate order)\n"
         "  --logit-bias T:V,..  add V to token T's logit (before penalties)\n"
         "  --stream             print each generated token as it is sampled\n"
         "  --logits-out FILE    dump last-token logits and exit (parity mode)\n"
@@ -312,27 +312,37 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         for (const float logprob : logprobs) std::printf(" %.6f", logprob);
     };
     std::string error;
-    if (!options.score_tokens.empty()) {
-        const instinct::frontend::ScoreRequest request{
-            tokens.data(), static_cast<int>(tokens.size()),
-            options.score_tokens.data(),
-            static_cast<int>(options.score_tokens.size()),
-            static_cast<int>(options.prefill_chunk)};
-        const auto result =
-            instinct::frontend::score_continuation(model, request, &error);
-        if (!result) {
-            std::fprintf(stderr, "score: %s\n", error.c_str());
-            return 1;
-        }
+    if (!options.score_continuations.empty()) {
         print_ids("prompt", tokens);
         std::printf("\n");
-        print_ids("continuation", options.score_tokens);
-        std::printf("\n");
-        print_logprobs(result->logprobs);
-        std::printf("\ntotal: %.6f\n", result->total_logprob());
+        const bool multiple = options.score_continuations.size() > 1;
+        std::vector<float> dump;
+        for (std::size_t index = 0;
+             index < options.score_continuations.size(); ++index) {
+            const auto& continuation = options.score_continuations[index];
+            const instinct::frontend::ScoreRequest request{
+                tokens.data(), static_cast<int>(tokens.size()),
+                continuation.data(), static_cast<int>(continuation.size()),
+                static_cast<int>(options.prefill_chunk)};
+            const auto result =
+                instinct::frontend::score_continuation(model, request, &error);
+            if (!result) {
+                std::fprintf(stderr, "score: %s\n", error.c_str());
+                return 1;
+            }
+            if (multiple) std::printf("candidate %zu:\n", index);
+            print_ids("continuation", continuation);
+            std::printf("\n");
+            print_logprobs(result->logprobs);
+            std::printf("\ntotal: %.6f\n", result->total_logprob());
+            if (options.score_out != nullptr) {
+                dump.insert(dump.end(), result->logprobs.begin(),
+                            result->logprobs.end());
+            }
+        }
         if (options.score_out != nullptr &&
-            !write_raw(options.score_out, result->logprobs.data(),
-                       result->logprobs.size() * sizeof(float))) {
+            !write_raw(options.score_out, dump.data(),
+                       dump.size() * sizeof(float))) {
             return 1;
         }
         return 0;
@@ -466,8 +476,9 @@ int main(int argc, char** argv) {
             options.logit_bias.clear();
             if (!parse_logit_bias(value(), &options.logit_bias)) return invalid();
         } else if (std::strcmp(option, "--score") == 0) {
-            options.score_tokens.clear();
-            if (!parse_tokens(value(), &options.score_tokens)) return invalid();
+            std::vector<std::int32_t> continuation;
+            if (!parse_tokens(value(), &continuation)) return invalid();
+            options.score_continuations.push_back(std::move(continuation));
         } else if (std::strcmp(option, "--score-out") == 0) {
             options.score_out = value();
             if (options.score_out == nullptr) return invalid();
@@ -608,11 +619,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: --samples > 1 requires --temperature > 0\n");
         return 2;
     }
-    if (options.score_out != nullptr && options.score_tokens.empty()) {
+    if (options.score_out != nullptr && options.score_continuations.empty()) {
         std::fprintf(stderr, "error: --score-out requires --score\n");
         return 2;
     }
-    if (!options.score_tokens.empty() &&
+    if (!options.score_continuations.empty() &&
         (options.stream || options.max_new_tokens != 1 || options.samples != 1 ||
          options.logits_out != nullptr || options.tokens_out != nullptr ||
          options.benchmark_steps > 0 || options.speculative || options.seed != 0 ||

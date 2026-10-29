@@ -181,10 +181,10 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   nonstream、SSE、`speculative=1` 与 `speculative=1&stream=1` 四条生成路径。
   nonstream/SSE 共享 `generate()`；speculative 两路按 [11](11-prefill-forward.md)
   的 MTP「验证后重放」契约必须输出同一 greedy 流，并断言 draft counters > 0。
-  同一 entry 的 `score` 配置要求 ≥2 个 continuation：第一个与 CLI
-  `--score-out` 的 f32 logprobs 比较（JSON 值 cast 回 f32 后逐值相等），所有候选
-  再与 batch `/score`（共享 prefill + save/restore）逐值相等；readout 用
-  `score.cli` / `score.batch` 分开归因。它作为 parity 的第一个 kind 执行，verdict
+  同一 entry 的 `score` 配置要求 ≥2 个 continuation：CLI 单进程重复 `--score`
+  为每个候选输出 headerless f32（按 continuation 长度切分）；每个候选的 single
+  与 batch `/score` 都直接对 CLI frame 比较（JSON 值 cast 回 f32 后逐值相等），
+  readout 按候选记录 `single`/`batch`。它作为 parity 的第一个 kind 执行，verdict
   汇总进 `parity.json`；它是 deterministic check，但仍沿用 parity step 的
   main blocking / PR advisory 策略，不单独定义第二种 blocking class。
 - CI 固定 `CUDA_VISIBLE_DEVICES=1`，与 B0 baseline 的 GPU UUID 对齐。27B GGUF 不进

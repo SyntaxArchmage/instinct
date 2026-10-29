@@ -57,13 +57,14 @@ class CliTokensTest(unittest.TestCase):
 
 
 class CliScoresTest(unittest.TestCase):
-    def test_reads_score_out(self):
+    def test_slices_scores_by_continuation_length(self):
         with tempfile.TemporaryDirectory() as directory:
             fake = fake_cli(directory, "--score-out", "f",
-                            [-1.5, -2.5, -3.5])
+                            [-1.5, -2.5, -3.5, -4.5])
             scores = server_parity.cli_scores(
-                fake, Path("model.gguf"), "1,2", "3,4", "cpu", 128, 30.0)
-        self.assertEqual(scores, [-1.5, -2.5, -3.5])
+                fake, Path("model.gguf"), "1,2", ["3,4", "5,6"], "cpu", 128,
+                30.0)
+        self.assertEqual(scores, [[-1.5, -2.5], [-3.5, -4.5]])
 
 
 class ServerTokensTest(unittest.TestCase):
@@ -134,27 +135,38 @@ class EvaluateScoresTest(unittest.TestCase):
 
 
 class EvaluateScoreRunTest(unittest.TestCase):
-    def test_batch_must_match_singles(self):
+    def test_all_candidates_match_cli(self):
         singles = [[-1.0, -2.0], [-3.0, -4.0]]
+        cli = [[-1.0, -2.0], [-3.0, -4.0]]
         result, passed = server_parity.evaluate_score_run(
-            singles, [[-1.0, -2.0], [-3.0, -4.0]], [-1.0, -2.0])
+            singles, [[-1.0, -2.0], [-3.0, -4.0]], cli)
         self.assertTrue(passed)
         self.assertEqual(result["status"], "pass")
-        self.assertEqual(result["cli"]["status"], "pass")
-        self.assertEqual(result["batch"][1]["status"], "pass")
+        self.assertEqual(result["candidates"][1]["single"]["status"], "pass")
+        self.assertEqual(result["candidates"][1]["batch"]["status"], "pass")
 
     def test_batch_mismatch_fails(self):
         singles = [[-1.0, -2.0], [-3.0, -4.0]]
+        cli = [[-1.0, -2.0], [-3.0, -4.0]]
         result, passed = server_parity.evaluate_score_run(
-            singles, [[-1.0, -2.0], [-3.0, -4.5]], [-1.0, -2.0])
+            singles, [[-1.0, -2.0], [-3.0, -4.5]], cli)
         self.assertFalse(passed)
-        self.assertEqual(result["batch"][1]["status"], "fail")
+        self.assertEqual(result["candidates"][1]["batch"]["status"], "fail")
+
+    def test_single_and_batch_are_both_anchored_to_cli(self):
+        singles = [[-1.0, -2.0], [-3.0, -4.0]]
+        cli = [[-1.0, -2.0], [-3.0, -4.5]]
+        result, passed = server_parity.evaluate_score_run(
+            singles, [[-1.0, -2.0], [-3.0, -4.0]], cli)
+        self.assertFalse(passed)
+        self.assertEqual(result["candidates"][1]["single"]["status"], "fail")
+        self.assertEqual(result["candidates"][1]["batch"]["status"], "fail")
 
     def test_single_candidate_without_batch(self):
         result, passed = server_parity.evaluate_score_run(
-            [[-1.0, -2.0]], None, [-1.0, -2.0])
+            [[-1.0, -2.0]], None, [[-1.0, -2.0]])
         self.assertTrue(passed)
-        self.assertIsNone(result["batch"])
+        self.assertIsNone(result["candidates"][0]["batch"])
 
 
 class EvaluateTransportsTest(unittest.TestCase):

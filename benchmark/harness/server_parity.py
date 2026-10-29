@@ -88,13 +88,26 @@ def cli_tokens(cli: Path, model: Path, tokens_csv: str, max_new_tokens: int,
 
 
 def cli_scores(cli: Path, model: Path, tokens_csv: str,
-               continuation_csv: str, backend: str, prefill_chunk: int,
-               timeout_s: float) -> list[float]:
-    data = cli_dump(cli, model, [
-        "--tokens", tokens_csv, "--score", continuation_csv,
-        "--backend", backend, "--prefill-chunk", str(prefill_chunk),
-    ], "--score-out", "scores.f32", timeout_s)
-    return parse_f32(data)
+               continuation_csvs: list[str], backend: str, prefill_chunk: int,
+               timeout_s: float) -> list[list[float]]:
+    extra_args = ["--tokens", tokens_csv]
+    for continuation in continuation_csvs:
+        extra_args += ["--score", continuation]
+    extra_args += ["--backend", backend,
+                   "--prefill-chunk", str(prefill_chunk)]
+    values = parse_f32(cli_dump(
+        cli, model, extra_args, "--score-out", "scores.f32", timeout_s))
+    lengths = [len(bench.parse_csv_tokens(continuation))
+               for continuation in continuation_csvs]
+    if len(values) != sum(lengths):
+        bench.fail(f"instinct-cli returned {len(values)} scores for "
+                   f"{sum(lengths)} continuation tokens", bench.EXIT_PARTIAL)
+    frames = []
+    offset = 0
+    for length in lengths:
+        frames.append(values[offset:offset + length])
+        offset += length
+    return frames
 
 
 def server_tokens(port: int, tokens_csv: str, max_new_tokens: int,
@@ -155,19 +168,21 @@ def evaluate_scores(actual: list[float],
 
 def evaluate_score_run(singles: list[list[float]],
                        batch: list[list[float]] | None,
-                       cli_logprobs: list[float]) -> tuple[dict, bool]:
-    cli_result, passed = evaluate_scores(singles[0], cli_logprobs)
-    batch_results = None
-    if batch is not None:
-        batch_results = []
-        for single, batched in zip(singles, batch):
-            comparison, candidate_passed = evaluate_scores(batched, single)
-            batch_results.append(comparison)
-            passed = passed and candidate_passed
+                       cli_candidates: list[list[float]]) -> tuple[dict, bool]:
+    candidates = []
+    passed = True
+    for index, (single, expected) in enumerate(zip(singles, cli_candidates)):
+        single_result, single_passed = evaluate_scores(single, expected)
+        passed = passed and single_passed
+        batch_result = None
+        if batch is not None:
+            batch_result, batch_passed = evaluate_scores(batch[index],
+                                                         expected)
+            passed = passed and batch_passed
+        candidates.append({"single": single_result, "batch": batch_result})
     return {
         "status": "pass" if passed else "fail",
-        "cli": cli_result,
-        "batch": batch_results,
+        "candidates": candidates,
     }, passed
 
 
@@ -282,15 +297,15 @@ def main(argv=None) -> int:
                                             args.max_new_tokens, mtp_modes)
         score_result = None
         if score_csvs and passed:
-            cli_logprobs = cli_scores(cli_binary, args.model, tokens_csv,
-                                      score_csvs[0], args.backend,
-                                      args.prefill_chunk,
-                                      args.request_timeout_s)
+            cli_candidates = cli_scores(cli_binary, args.model, tokens_csv,
+                                        score_csvs, args.backend,
+                                        args.prefill_chunk,
+                                        args.request_timeout_s)
             score_result, score_passed = evaluate_score_run(
-                server_logprobs, server_batch, cli_logprobs)
+                server_logprobs, server_batch, cli_candidates)
             passed = passed and score_passed
         result = {
-            "schema": "instinct-server-parity.v5",
+            "schema": "instinct-server-parity.v6",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -322,13 +337,15 @@ def main(argv=None) -> int:
               f"{mode['matched_prefix']}/{args.max_new_tokens} "
               f"{mode['status']}")
     if score_result is not None:
-        print(f"  score-cli: max_abs_diff="
-              f"{score_result['cli']['max_abs_diff']} "
-              f"{score_result['cli']['status']}")
-        if score_result["batch"] is not None:
-            batch_ok = all(comparison["status"] == "pass"
-                           for comparison in score_result["batch"])
-            print(f"  score-batch: {'pass' if batch_ok else 'fail'}")
+        for index, candidate in enumerate(score_result["candidates"]):
+            single = candidate["single"]
+            text = (f"  score[{index}]: single="
+                    f"{single['max_abs_diff']} {single['status']}")
+            if candidate["batch"] is not None:
+                batch = candidate["batch"]
+                text += (f" batch={batch['max_abs_diff']} "
+                         f"{batch['status']}")
+            print(text)
     return bench.EXIT_OK if passed else bench.EXIT_REGRESSION
 
 

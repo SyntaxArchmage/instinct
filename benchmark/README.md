@@ -246,17 +246,18 @@ chunk 128）分别驱动 `instinct-server /generate` 和 `instinct-cli --tokens-
 token 比较。nonstream/SSE 共享 `generate()`；speculative 两路走 MTP driver，按
 [11](../docs/design/11-prefill-forward.md) 的「验证后重放」契约必须输出同一 greedy
 流，并断言 `speculative_drafts > 0`，避免 server 忽略 `speculative=1` 时 false
-pass。suite entry 配置 `score` 时要求 ≥2 个 continuation：第一个与 CLI
-`--score-out` 的 little-endian f32 logprobs 比较（JSON 的 `%.9g` 先 cast 回 f32，
-再要求逐值相等）；所有候选再与 batch `/score` 逐值相等，覆盖共享 prefill /
-save-restore 路径。readout 用 `score.cli` 与 `score.batch` 分开归因。两者来自
-同一个 `--engine-build`，不受 cross-implementation reference margin 影响。它由 `bench.py parity` 作为 `server` entry 执行，
+pass。suite entry 配置 `score` 时要求 ≥2 个 continuation：CLI 在单进程里用重复
+`--score` 对每个候选跑 single-path 打分，`--score-out` 按候选顺序写 headerless
+f32；harness 按各 continuation 的 token 数切分。每个候选的 single `/score` 与
+batch `/score` 结果都直接对该 CLI frame cast 回 f32 后逐值比较，readout 的
+`score.candidates[i]` 分别记录 `single`/`batch` 归因。两者来自同一个
+`--engine-build`，不受 cross-implementation reference margin 影响。它由 `bench.py parity` 作为 `server` entry 执行，
 verdict 并入 `parity.json`（`status` 汇总），因此现有 `--parity` → gate →
 `record_run.py` 链路会消费它；CI 沿用 parity step 的 PR advisory / main blocking
 策略。readout 写 `status=pass|fail`、`transports`（四路各自 matched_prefix、
-token 流与 speculative counters）、`score.cli` / `score.batch` 比较及 CLI 流，
-单独运行时 mismatch 返回 `EXIT_REGRESSION`（1）。cross-llama 的 token 相等仍只作
-探索性读数，见上一节。
+token 流与 speculative counters）、`score.candidates`（每个候选的 single/batch
+比较）及 CLI 流，单独运行时 mismatch 返回 `EXIT_REGRESSION`（1）。cross-llama 的
+token 相等仍只作探索性读数，见上一节。
 
 ```bash
 python3 benchmark/harness/server_parity.py \
