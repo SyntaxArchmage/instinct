@@ -181,9 +181,10 @@ std::optional<GenerateResult> generate_speculative_stream(
     std::string* error = nullptr);
 
 // Adopts a completed prompt from a previously prefilled source session and
-// decodes with this request's sampler. The caller must ensure source was
-// prefilled with exactly this prompt (Session::adopt_prefilled verifies the
-// token fingerprint). on_token follows generate_stream's contract: returning
+// decodes with this request's sampler. If source.position() equals prompt_len
+// the source prompt must match exactly; if it is shorter, it must be an exact
+// token prefix and the remaining suffix is prefilled here. Both paths verify
+// the token fingerprint. on_token follows generate_stream's contract: returning
 // false stops, exceptions propagate, and the result is Cancelled unless the
 // token also ended the sequence.
 template <typename ModelT, typename OnToken>
@@ -196,12 +197,27 @@ std::optional<GenerateResult> generate_from_prefilled_stream(
         return std::nullopt;
     }
     if (!validate_request(request, error)) return std::nullopt;
+    const int prefix_len = source.position();
+    if (prefix_len <= 0 || prefix_len > request.prompt_len) {
+        if (error != nullptr) *error = "cached prompt is not a request prefix";
+        return std::nullopt;
+    }
     if (request.cancel && request.cancel()) return cancelled_result();
     auto session = make_session(model, request, request.sampling, error);
     if (!session) return std::nullopt;
-    if (!session->adopt_prefilled(source, request.prompt, request.prompt_len,
-                                  error)) {
-        return std::nullopt;
+    if (prefix_len == request.prompt_len) {
+        if (!session->adopt_prefilled(source, request.prompt, prefix_len, error)) {
+            return std::nullopt;
+        }
+    } else {
+        if (!session->adopt_prefix(source, request.prompt, prefix_len, error)) {
+            return std::nullopt;
+        }
+        const auto prefill = prefill_prompt_cancellable(
+            *session, request.prompt + prefix_len, request.prompt_len - prefix_len,
+            request.prefill_chunk, request.cancel, error);
+        if (prefill == PrefillOutcome::Failed) return std::nullopt;
+        if (prefill == PrefillOutcome::Cancelled) return cancelled_result();
     }
     return decode_prefilled(*session, request.cancel,
                             std::forward<OnToken>(on_token), error);

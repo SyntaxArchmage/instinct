@@ -153,6 +153,7 @@ struct ServerStats {
     std::atomic<std::uint64_t> speculative_drafts{0};
     std::atomic<std::uint64_t> speculative_accepted{0};
     std::atomic<std::uint64_t> prefill_cache_hits{0};
+    std::atomic<std::uint64_t> prefill_cache_prefix_hits{0};
     std::atomic<std::uint64_t> prefill_cache_misses{0};
     std::atomic<std::uint64_t> prefill_cache_entries{0};
     std::atomic<std::uint64_t> prefill_cache_tokens{0};
@@ -187,6 +188,7 @@ instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
     snapshot.speculative_drafts = stats.speculative_drafts.load();
     snapshot.speculative_accepted = stats.speculative_accepted.load();
     snapshot.prefill_cache_hits = stats.prefill_cache_hits.load();
+    snapshot.prefill_cache_prefix_hits = stats.prefill_cache_prefix_hits.load();
     snapshot.prefill_cache_misses = stats.prefill_cache_misses.load();
     snapshot.prefill_cache_entries = stats.prefill_cache_entries.load();
     snapshot.prefill_cache_tokens = stats.prefill_cache_tokens.load();
@@ -361,10 +363,12 @@ inline instinct::frontend::GenerateRequest make_request(
     return request;
 }
 
-// LRU exact-prompt cache for generation. The source sessions are never
-// decoded; each request clones a source's KV/GDN state so entries stay
-// reusable. The token budget bounds KV residency; at most
+// LRU prompt cache for generation. A cached full prompt can be reused exactly
+// or as a prefix of a longer request; the source sessions are never decoded,
+// so entries stay reusable. The token budget bounds KV residency; at most
 // kMaxPromptCacheEntries sources (and their fixed GDN state) are retained.
+// Extended prompts are not written back; only the originally stored prompt
+// becomes an ancestor for later prefix hits.
 constexpr std::size_t kDefaultPromptCacheTokens = 32768;
 constexpr std::size_t kMaxPromptCacheEntries = 8;
 
@@ -380,18 +384,27 @@ public:
     std::size_t evictions() const { return evictions_; }
 
     const instinct::frontend::Session<ModelT>* find(
-        const std::int32_t* prompt, int prompt_len) {
+        const std::int32_t* prompt, int prompt_len, bool allow_prefix) {
+        auto best = entries_.end();
+        std::size_t best_len = 0;
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            if (it->prompt.size() != static_cast<std::size_t>(prompt_len)) continue;
+            const std::size_t length = it->prompt.size();
+            if (length == 0 || length > static_cast<std::size_t>(prompt_len) ||
+                (!allow_prefix && length != static_cast<std::size_t>(prompt_len)) ||
+                length <= best_len) {
+                continue;
+            }
             if (it->prompt.front() != prompt[0] ||
-                it->prompt.back() != prompt[prompt_len - 1]) {
+                it->prompt.back() != prompt[length - 1]) {
                 continue;
             }
             if (!std::equal(it->prompt.begin(), it->prompt.end(), prompt)) continue;
-            entries_.splice(entries_.end(), entries_, it);
-            return &entries_.back().session;
+            best = it;
+            best_len = length;
         }
-        return nullptr;
+        if (best == entries_.end()) return nullptr;
+        entries_.splice(entries_.end(), entries_, best);
+        return &entries_.back().session;
     }
 
     // Evicts LRU entries before a miss prefills, so the new state and the
@@ -436,12 +449,13 @@ private:
 };
 
 // Returns a prefilled source for cache-eligible requests, storing it on a
-// miss. `outcome` distinguishes Failed/Cancelled/Complete; the pointer is
-// non-null only for Complete.
+// miss. On a hit the returned source may be shorter than the request; callers
+// use its position as the reused prefix length. `outcome` distinguishes
+// Failed/Cancelled/Complete; the pointer is non-null only for Complete.
 template <typename ModelT>
 const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
     const ModelT& model, const instinct::frontend::GenerateRequest& request,
-    PrefillCache<ModelT>* cache, ServerStats* stats,
+    PrefillCache<ModelT>* cache, ServerStats* stats, bool allow_prefix,
     instinct::frontend::PrefillOutcome* outcome, std::string* error) {
     const auto publish = [&] {
         stats->prefill_cache_entries.store(cache->entries(),
@@ -451,8 +465,12 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
         stats->prefill_cache_evictions.store(cache->evictions(),
                                              std::memory_order_relaxed);
     };
-    if (const auto* source = cache->find(request.prompt, request.prompt_len)) {
+    if (const auto* source = cache->find(request.prompt, request.prompt_len,
+                                         allow_prefix)) {
         ++stats->prefill_cache_hits;
+        if (source->position() < request.prompt_len) {
+            ++stats->prefill_cache_prefix_hits;
+        }
         *outcome = instinct::frontend::PrefillOutcome::Complete;
         publish();
         return source;
@@ -737,7 +755,8 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
             if (cache_eligible) {
                 instinct::frontend::PrefillOutcome outcome;
                 const auto* source = acquire_prefilled_source(
-                    model, request, cache, stats, &outcome, &error);
+                    model, request, cache, stats, query.samples == 1, &outcome,
+                    &error);
                 if (outcome == instinct::frontend::PrefillOutcome::Failed) {
                     (void)writer->send(make_error(500, error, keep_alive));
                     return;
@@ -787,7 +806,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
         } else {
             instinct::frontend::PrefillOutcome outcome;
             const auto* source = acquire_prefilled_source(
-                model, request, cache, stats, &outcome, &error);
+                model, request, cache, stats, true, &outcome, &error);
             if (outcome == instinct::frontend::PrefillOutcome::Complete) {
                 result = instinct::frontend::generate_from_prefilled_stream(
                     model, request, *source, on_token, &error);

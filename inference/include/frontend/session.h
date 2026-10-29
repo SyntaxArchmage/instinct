@@ -147,7 +147,18 @@ public:
         }
         logits_ = source.logits_;
         position_ = source.position_;
+        prompt_hash_ = source.prompt_hash_;
         prompt_complete_ = true;
+        return true;
+    }
+
+    // Adopts a completed prompt as a prefix, leaving the session open for the
+    // caller to prefill the remaining tokens. The source must be the full
+    // prompt prefix; adopt_prefilled performs the fingerprint and state checks.
+    bool adopt_prefix(const Session& source, const std::int32_t* prompt,
+                      int prefix_len, std::string* error = nullptr) {
+        if (!adopt_prefilled(source, prompt, prefix_len, error)) return false;
+        prompt_complete_ = false;
         return true;
     }
 

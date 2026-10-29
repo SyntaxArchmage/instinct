@@ -217,7 +217,8 @@ void check_stats_json() {
           "{\"requests\":0,\"queue_rejected\":0,\"queue_abandoned\":0,"
           "\"generations\":0,\"speculative_generations\":0,"
           "\"speculative_drafts\":0,\"speculative_accepted\":0,"
-          "\"prefill_cache_hits\":0,\"prefill_cache_misses\":0,"
+          "\"prefill_cache_hits\":0,\"prefill_cache_prefix_hits\":0,"
+          "\"prefill_cache_misses\":0,"
           "\"prefill_cache_entries\":0,\"prefill_cache_tokens\":0,"
           "\"prefill_cache_evictions\":0,\"prefill_cache_capacity_tokens\":0,"
           "\"prefill_cache_capacity_entries\":0,"
@@ -235,6 +236,7 @@ void check_stats_json() {
     stats.speculative_drafts = 16;
     stats.speculative_accepted = 17;
     stats.prefill_cache_hits = 18;
+    stats.prefill_cache_prefix_hits = 4;
     stats.prefill_cache_misses = 19;
     stats.prefill_cache_entries = 2;
     stats.prefill_cache_tokens = 2048;
@@ -259,7 +261,8 @@ void check_stats_json() {
           "{\"requests\":3,\"queue_rejected\":4,\"queue_abandoned\":5,"
           "\"generations\":6,\"speculative_generations\":15,"
           "\"speculative_drafts\":16,\"speculative_accepted\":17,"
-          "\"prefill_cache_hits\":18,\"prefill_cache_misses\":19,"
+          "\"prefill_cache_hits\":18,\"prefill_cache_prefix_hits\":4,"
+          "\"prefill_cache_misses\":19,"
           "\"prefill_cache_entries\":2,\"prefill_cache_tokens\":2048,"
           "\"prefill_cache_evictions\":3,\"prefill_cache_capacity_tokens\":32768,"
           "\"prefill_cache_capacity_entries\":8,"

@@ -320,6 +320,35 @@ void check_samples(const Model& model) {
     CHECK(error.find("samples") != std::string::npos);
 }
 
+void check_prefix_reuse(const Model& model) {
+    const std::int32_t prefix[2] = {1, 2};
+    const std::int32_t prompt[3] = {1, 2, 3};
+    std::string error;
+    const GenerateRequest prefix_request{prefix, 2, 2, -1,
+                                         instinct::frontend::kGreedySampling};
+    instinct::frontend::PrefillOutcome outcome =
+        instinct::frontend::PrefillOutcome::Failed;
+    auto source = instinct::frontend::prefill_source(model, prefix_request,
+                                                     &outcome, &error);
+    CHECK(outcome == instinct::frontend::PrefillOutcome::Complete);
+    CHECK(source.has_value());
+    const GenerateRequest full_request{prompt, 3, 2, -1,
+                                       instinct::frontend::kGreedySampling};
+    const auto expected = generate(model, full_request, &error);
+    CHECK(expected.has_value());
+    const auto reused = instinct::frontend::generate_from_prefilled(
+        model, full_request, *source, &error);
+    CHECK(reused.has_value());
+    CHECK(reused->tokens == expected->tokens);
+    CHECK(reused->logprobs == expected->logprobs);
+
+    const std::int32_t wrong[2] = {1, 9};
+    auto destination = instinct::frontend::make_session(
+        model, full_request, full_request.sampling, &error);
+    CHECK(destination.has_value());
+    CHECK(!destination->adopt_prefix(*source, wrong, 2, &error));
+}
+
 void check_stream(const Model& model) {
     const std::int32_t prompt[2] = {1, 2};
     const GenerateRequest request{prompt, 2, 4, -1, {0.0f, 0, 1.0f, 7}};
@@ -641,6 +670,7 @@ int main() {
         check_penalized_decode_oracle(*model, config);
         check_session(*model);
         check_samples(*model);
+        check_prefix_reuse(*model);
         check_stream(*model);
         check_cancel(*model);
         check_stop_tokens(*model);

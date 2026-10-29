@@ -69,8 +69,9 @@ model 暴露 `Snapshot` 与 `speculative_step`（`Model`、`DeviceModel` 都有�
 `GenerateRequest::speculative` 在 `generate`/`generate_stream` 的共享入口选择该
 driver；`generate_samples(n>1)` 明确拒绝。`generate_samples` 接受可选 prefilled
 source，供 group sampling 与 cache 共享 source；`prefill_source` 创建并 prefill 一个
-可复用 source；`generate_from_prefilled_stream` / `generate_from_prefilled` 通过
-`Session::adopt_prefilled` 从该 source decode。server 可直接持有每 request 一个
+可复用 source；`generate_from_prefilled_stream` / `generate_from_prefilled` 在
+source 长度等于 prompt 时用 `Session::adopt_prefilled`，source 是请求前缀时用
+`Session::adopt_prefix` 并 prefill 剩余 suffix。server 可直接持有每 request 一个
 Session 以使用 chunked prefill 与 step 级控制。
 
 ### 3. CLI
@@ -121,8 +122,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   MTP draft 尝试/接受数；当前 K=1，每个 attempt 是一个 draft token，accepted 表示该
   token 与主模型 argmax 一致，accept rate = accepted/drafts；失败/取消的 task 不贡献，
   所以它们不是 `generations` 的子集）、`prefill_cache_hits` /
-  `prefill_cache_misses`（exact-prompt cache 尝试，定义见下文；hit 时请求的
-  `prompt_tokens` 仍按输入计，但不会 forward）、`prefill_cache_evictions`（累计 LRU
+  `prefill_cache_prefix_hits`（其中 cached prompt 是请求前缀的子集）、
+  `prefill_cache_misses`（prompt cache 尝试，定义见下文；hit 时请求的 `prompt_tokens`
+  仍按输入计，但只 forward 未命中的 suffix）、`prefill_cache_evictions`（累计 LRU
   逐出）、`completed` /
   `cancelled` / `failed`
   （generation 结果；cancelled 含 client 断连与 deadline）、`score_completed` / `score_failed` / `score_cancelled`（score 结果；cancelled 含
@@ -166,23 +168,25 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   client 断连时不写响应；deadline 命中且 client 在线时返回部分 `results`，计入
   `score_cancelled`。
 - `speculative=1` 走 §2 的 greedy MTP draft 路径；非 greedy、`n>1` 在解析期返回 400；
-  该路径不走 exact-prompt cache。
+  该路径不走 prompt cache。
   logprobs 按现有 MTP 接口固定为 0；stream 可与其他 SSE 参数组合。
 - 非 speculative 且 prompt ≤ `--prefill-cache-tokens`（默认 32768，0 关闭；这是
-  **总** KV token budget）的请求使用 LRU exact-prompt cache，最多
+  **总** KV token budget）的请求使用 LRU prompt cache，最多
   `kMaxPromptCacheEntries=8` 个 source：第一次请求 prefill 一个 source Session 并
   缓存，后续相同 token 序列通过 `Session::adopt_prefilled`（校验 prompt position 与
   token fingerprint）克隆 KV/GDN state 后 decode；source 本身从不 decode，因此可反复
-  复用。hit 会把 entry 移到 MRU；miss 在 prefill 前按 LRU 腾出 KV 预算与 entry 上限。
+  复用。`n=1` 还支持 **前缀扩展**：若 cached prompt 是请求 prompt 的前缀，选最长
+  match，通过 `Session::adopt_prefix` clone prefix state，只 prefill 剩余 suffix；
+  **扩展后的 prompt 不写回 cache**，所以连续增长的多轮对话只复用最早被缓存的祖先，
+  每轮仍重 prefill 增量。`n>1` 只做 exact match（group sampling 的 prefilled
+  source 需要完整 prompt）。
+  hit 会把 entry 移到 MRU；miss 在 prefill 前按 LRU 腾出 KV 预算与 entry 上限。
   prompt 超过 budget 时跳过 cache；总 KV 不超过 budget，另有最多 8 份固定 GDN state。
-  `n=1` 覆盖 stream/non-stream；`n>1` 的 non-stream group sampling 复用同一
-  prefilled source，每个 sample 仍各自 clone。n>1 的 source 复用通过
-  `generate_samples` 的 prefilled source 实现，不依赖 M4 scheduler。
-  命中/未命中与 resident/eviction/budget telemetry 见 `/stats`。未命中的 n=1
-  请求会多一次 clone 开销；unique prompt / 超过 8 个热 prompt 的
-  workload 会 thrash。没有 TTL 或通用 prefix 复用，见 [11](11-prefill-forward.md)
-  OPEN。cache state 与 hit 时 clone 出的 decode state 会同时驻留，峰值约为缓存
-  state 的两倍。stream 的 cache lookup/prefill/clone 发生在 200 + SSE header 之后，
+  命中/未命中、prefix 子集、resident/eviction/budget telemetry 见 `/stats`。未命中的
+  n=1 请求会多一次 clone 开销；unique prompt / 超过 8 个热 prompt 的 workload 会
+  thrash。没有 TTL；不做任意 token prefix 的 block cache，见
+  [11](11-prefill-forward.md) OPEN。cache state 与 hit 时 clone 出的 decode state
+  会同时驻留，峰值约为缓存 state 的两倍。stream 的 cache lookup/prefill/clone 发生在 200 + SSE header 之后，
   因此 miss 的 prefill/clone 失败是 in-band
   `data: {"error":"generation failed"}`；non-stream 则返回 500。
 - `n=1..16` 是 group sampling（best-of-n / GRPO rollout）：server 调用
@@ -256,7 +260,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   返回且连接保持，拆成两次 write 的 request 正常拼帧；HTTP/1.0 响应 `Connection: close`
   后 EOF；`HTTP/2.0` 返回 400、`Content-Length: 1048577` 返回 413，均随后关闭连接；
   两次相同 1024-token prompt 的 stream/non-stream 请求，第二次 `prefill_cache_hits+1`
-  且输出一致；两次相同 prompt 的 `n=2` 请求，第二次同样 hit 且 results 一致。
+  且输出一致；两次相同 prompt 的 `n=2` 请求，第二次同样 hit 且 results 一致；先请求
+  1024-token prompt，再请求以其为前缀的 2048-token prompt，第二次
+  `prefill_cache_prefix_hits+1`，只 prefill 后 1024 token。
 - temperature / top-k / top-p / min-p / typical_p、logit_bias 与 penalties 的语义和
   默认值见 [12](12-sampler.md)；server 只做参数透传，`min_p=0`、`typical_p=1`、
   logit_bias 为空、`penalty_last_n=0` 时对应路径 disabled。`logit_bias` 的 token ID 在入队前按 vocab
@@ -286,12 +292,13 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - `position()` 由 Session 自己维护：prefill 加 seq，成功 decode 加 1；EOS、stop token
   或 max_new_tokens 结束时最后采样的 token 没有 decode，因此比 prompt+generated 少 1。
 - 只支持 token-ID；tokenizer/chat template 接入前，外部客户端不能直接给文本。
-- LRU exact-prompt cache（总 token budget 32768，最多 8 个 entry）覆盖 n=1
-  stream/non-stream 与 n>1 non-stream：hit 省一次 prefill；n>1 每个 sample 仍各自
-  clone，unique-prompt group 会占用/替换 entry，因此预期的重复 prompt workload
-  （eval / 固定 rollout set）才划算。代价是 KV budget + 最多 8 份固定 GDN state
-  常驻、n=1 miss 的 clone，以及热 prompt 超过 8 个时 thrash；没有 TTL，也没有 prefix
-  复用。
+- LRU prompt cache（总 token budget 32768，最多 8 个 entry）覆盖 n=1
+  stream/non-stream（含前缀扩展）与 n>1 non-stream（exact）：hit 省 prefill；n=1
+  prefix hit 只 prefill suffix（但 extended prompt 不回写，增长链只省最早祖先的
+  prefill），n>1 每个 sample 仍各自 clone，unique-prompt group 会占用/替换 entry，
+  因此预期的重复 prompt workload 才划算。
+  代价是 KV budget + 最多 8 份固定 GDN state 常驻、n=1 miss 的 clone，以及热 prompt
+  超过 8 个时 thrash；没有 TTL，也没有通用 block-level prefix cache。
 
 ## Rejected alternatives
 
@@ -306,7 +313,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 | server 直接持有 Session 跑循环以取得取消控制 | 需要复制 driver 循环并绕过 `GenerateRequest::cancel`；取消改由 request 级 predicate 表达 |
 | speculative 归因只放 `/stats` | 进程级累计 counter 在并发下无法归因到单个 request；响应内 flat counter 才能按请求算 accept rate，且复用 `/stats` 的 key |
 | 不做 prompt cache（每次重新 prefill） | 重复 prompt 的 prefill 是主要固定成本；LRU exact cache 是最小的 0→1 |
-| 直接上通用 prefix cache / block manager | 需要 block table、内容前缀指纹与更复杂的 eviction；exact-prompt LRU 先做，prefix 留给 [11](11-prefill-forward.md)/M4 |
+| 直接上通用 block-level prefix cache | 需要 block table、任意 token prefix 指纹与更复杂的 eviction；先做 prompt LRU + n=1 prefix extension，block-level 留给 [11](11-prefill-forward.md)/M4 |
 | 第一版 cache 覆盖 stream 的 `n>1` | SSE 只支持单序列；`stream=1&n>1` 在解析期 400 |
 
 ## OPEN

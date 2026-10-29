@@ -322,7 +322,8 @@ struct StatsSnapshot {
     // Returned-result MTP accounting (K=1: one draft token per attempt).
     std::uint64_t speculative_drafts = 0;
     std::uint64_t speculative_accepted = 0;     // draft argmax matched main
-    std::uint64_t prefill_cache_hits = 0;        // exact-prompt cache
+    std::uint64_t prefill_cache_hits = 0;        // exact or prefix hit
+    std::uint64_t prefill_cache_prefix_hits = 0; // subset: cached prompt is a prefix
     std::uint64_t prefill_cache_misses = 0;
     std::uint64_t prefill_cache_evictions = 0;   // cumulative LRU evictions
     std::uint64_t scores = 0;           // score tasks started by the executor
@@ -360,6 +361,8 @@ inline std::string json_stats(const StatsSnapshot& stats) {
                                   stats.speculative_accepted);
     http_detail::append_json_uint(out, "prefill_cache_hits",
                                   stats.prefill_cache_hits);
+    http_detail::append_json_uint(out, "prefill_cache_prefix_hits",
+                                  stats.prefill_cache_prefix_hits);
     http_detail::append_json_uint(out, "prefill_cache_misses",
                                   stats.prefill_cache_misses);
     http_detail::append_json_uint(out, "prefill_cache_entries",
