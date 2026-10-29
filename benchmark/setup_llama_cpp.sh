@@ -2,6 +2,7 @@
 # Fetch and build the llama.cpp baseline used by benchmark/.
 # Usage: benchmark/setup_llama_cpp.sh [git-ref]
 # Env: LLAMA_SRC (default third_party/llama.cpp), LLAMA_URL, BUILD=1, CUDA=1,
+#      SERVER=0 (build llama-server for server_compare.py),
 #      CUDA_ARCH (default: detected from nvidia-smi), CMAKE_CUDA_COMPILER
 # The ref defaults to benchmark/llama_cpp.ref; set BUILD=0 to fetch only.
 set -euo pipefail
@@ -15,6 +16,7 @@ if [ -z "$REF" ] && [ -f "$SCRIPT_DIR/llama_cpp.ref" ]; then
 fi
 BUILD=${BUILD:-1}
 CUDA=${CUDA:-1}
+SERVER=${SERVER:-0}
 
 if [ ! -d "$SRC/.git" ]; then
   URL=${LLAMA_URL:-https://github.com/ggml-org/llama.cpp}
@@ -52,9 +54,15 @@ CMAKE_ARGS=(
   -DCMAKE_BUILD_TYPE=Release
   -DLLAMA_BUILD_TESTS=OFF
   -DLLAMA_BUILD_EXAMPLES=OFF
-  -DLLAMA_BUILD_SERVER=OFF
   -DLLAMA_CURL=OFF
 )
+TARGETS=(llama-bench)
+if [ "$SERVER" = "1" ]; then
+  CMAKE_ARGS+=(-DLLAMA_BUILD_SERVER=ON)
+  TARGETS+=(llama-server)
+else
+  CMAKE_ARGS+=(-DLLAMA_BUILD_SERVER=OFF)
+fi
 if [ "$CUDA" = "1" ]; then
   CMAKE_ARGS+=(-DGGML_CUDA=ON)
   if [ -n "${CUDA_ARCH:-}" ]; then
@@ -77,7 +85,10 @@ if [ "$CUDA" = "1" ]; then
 fi
 
 cmake -B "$SRC/build" -S "$SRC" "${CMAKE_ARGS[@]}"
-cmake --build "$SRC/build" --target llama-bench -j"$(nproc 2>/dev/null || echo 4)"
+cmake --build "$SRC/build" --target "${TARGETS[@]}" -j"$(nproc 2>/dev/null || echo 4)"
 
 echo "llama-bench: $SRC/build/bin/llama-bench"
+if [ "$SERVER" = "1" ]; then
+  echo "llama-server: $SRC/build/bin/llama-server"
+fi
 echo "commit: $(git -C "$SRC" rev-parse HEAD)"

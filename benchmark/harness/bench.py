@@ -31,7 +31,10 @@ import statistics
 import struct
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,6 +42,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SUITE = ROOT / "benchmark" / "suite" / "suite.v1.json"
 DEFAULT_RESULTS = ROOT / "benchmark" / "results" / "readout"
 DEFAULT_CLI = "build-cuda-release/inference/instinct-cli"
+DEFAULT_SERVER = ROOT / "build-cuda-release" / "inference" / "instinct-server"
 MODEL_HASH_CACHE = ROOT / "benchmark" / "results" / ".cache" / "model-sha256.json"
 MANIFEST_SCHEMA_PATH = ROOT / "contract" / "schema" / "run-manifest.v1.json"
 BENCH_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-benchmark.v1.json"
@@ -360,6 +364,21 @@ class NvmlMemory:
         return result
 
 
+def check_gpu_idle(hardware: dict) -> None:
+    nvml = NvmlMemory([gpu["index"] for gpu in hardware["gpus"]])
+    busy = nvml.processes()
+    if busy is None:
+        fail("NVML cannot enumerate compute processes", EXIT_SKIP)
+    if busy:
+        detail = ", ".join(
+            f"gpu {item['gpu_index']} pid {item['pid']} "
+            f"({item['used_bytes'] / MIB:.0f} MiB)"
+            if item["used_bytes"] is not None
+            else f"gpu {item['gpu_index']} pid {item['pid']} (unknown MiB)"
+            for item in busy)
+        fail(f"GPU is busy: {detail}", EXIT_NOISY)
+
+
 def process_rss_kb(pid: int) -> int | None:
     try:
         for line in Path(f"/proc/{pid}/status").read_text(
@@ -393,6 +412,80 @@ def build_info(cli: Path, build_dir: Path | None) -> dict:
         info["cuda_arch"] = values.get("CMAKE_CUDA_ARCHITECTURES")
         info["compiler"] = values.get("CMAKE_CXX_COMPILER")
     return info
+
+
+def http_request(url: str, timeout: float, body: bytes | None = None,
+                 headers: dict | None = None) -> tuple[int, bytes]:
+    request = urllib.request.Request(
+        url, data=body, method="POST" if body is not None else "GET",
+        headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
+def _log_tail(log_path: str) -> str:
+    try:
+        return Path(log_path).read_text(encoding="utf-8",
+                                        errors="replace")[-800:]
+    except OSError:
+        return ""
+
+
+def wait_health(port: int, deadline_s: float, process, log_path: str) -> None:
+    deadline = time.monotonic() + deadline_s
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            fail(f"server exited before health: {_log_tail(log_path)}",
+                 EXIT_SKIP)
+        try:
+            status, _ = http_request(f"http://127.0.0.1:{port}/health", 1.0)
+            if status == 200:
+                if process.poll() is not None:
+                    fail("server exited after health", EXIT_SKIP)
+                return
+        except (urllib.error.URLError, TimeoutError):
+            pass
+        time.sleep(0.25)
+    fail(f"server on port {port} did not become healthy: {_log_tail(log_path)}",
+         EXIT_SKIP)
+
+
+def parse_json_body(body: bytes, what: str) -> dict:
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError as error:
+        fail(f"invalid {what} JSON: {error}", EXIT_PARTIAL)
+
+
+# Starts a server with its output in a temp log and waits for /health. Returns
+# (process, log_path); the caller owns both and must call stop_server().
+def start_server(command: list[str], port: int, startup_timeout_s: float,
+                 log_prefix: str):
+    log = tempfile.NamedTemporaryFile(prefix=log_prefix, suffix=".log",
+                                      delete=False)
+    child_env = os.environ.copy()
+    child_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    with log:
+        process = subprocess.Popen(command, stdout=log,
+                                   stderr=subprocess.STDOUT, env=child_env)
+    try:
+        wait_health(port, startup_timeout_s, process, log.name)
+    except BaseException:
+        stop_server(process)
+        raise
+    return process, log.name
+
+
+def stop_server(process) -> None:
+    process.terminate()
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def load_suite(path: Path) -> dict:
@@ -499,8 +592,23 @@ def prompt_bytes(tokens: list[int]) -> bytes:
     return struct.pack(f"<{len(tokens)}i", *tokens)
 
 
+def range_prompt_tokens(start: int, count: int) -> list[int]:
+    return prompt_tokens({"kind": "range", "start": start, "count": count})
+
+
 def token_csv(tokens: list[int]) -> str:
     return ",".join(str(token) for token in tokens)
+
+
+# Query string for the internal token-ID /generate endpoint. Values stay plain
+# (the server does not percent-decode).
+def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
+                  eos: int | None = None) -> str:
+    body = (f"tokens={tokens_csv}&max_new_tokens={max_new_tokens}"
+            f"&temperature={1 if samples > 1 else 0}&n={samples}")
+    if eos is not None:
+        body += f"&eos={eos}"
+    return body
 
 
 def median_mad(values: list[float]) -> dict:
@@ -514,6 +622,10 @@ def median_mad(values: list[float]) -> dict:
         "mad": 1.4826 * statistics.median(deviations),
         "n": len(clean),
     }
+
+
+def tokens_per_s(count: float, milliseconds: float) -> float | None:
+    return None if milliseconds <= 0 else 1000.0 * count / milliseconds
 
 
 def model_sha256(model: Path, cache_path: Path = MODEL_HASH_CACHE) -> str:

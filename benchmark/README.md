@@ -15,6 +15,7 @@
 | `suite/suite.v1.json` | versioned readout suite（smoke/standard/long、parity prompt） |
 | `harness/bench.py` | 单文件 stdlib readout：run / accept / gate / report / parity |
 | `harness/server_bench.py` | exploratory HTTP server readout（generate/score、cache sweep、timing/rate） |
+| `harness/server_compare.py` | exploratory server parity/throughput vs `llama-server`（token-ID、greedy） |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
 | `results/` | 输出，gitignored |
 
@@ -27,6 +28,7 @@
 benchmark/setup_llama_cpp.sh            # 按 llama_cpp.ref 拉取并构建，CUDA=1
 benchmark/setup_llama_cpp.sh <git-ref>  # 临时覆盖 ref
 BUILD=0 benchmark/setup_llama_cpp.sh    # 只拉源码；默认 build 编译 ggml，E2E 时再编译 llama
+SERVER=1 benchmark/setup_llama_cpp.sh   # 额外构建 llama-server（server_compare.py 需要）
 ```
 
 commit 记录在 setup 输出与每次结果的 `.meta.json` 中。
@@ -195,6 +197,37 @@ cache=32768 miss prefill **360.2 t/s**、scored-fwd 124.4 t/s，hit scored-fwd
 是实际送进 `forward_all_logits` 的 row 数；`scored_n` 含每个候选第一个直接由
 prompt logits 打分的 token；`scored_ms` 不含 logsumexp），因此它是 forward-row
 rate，不是 token throughput，也不可与 generate 的 decode t/s 直接比较。
+
+### Server parity/throughput vs llama-server
+
+`benchmark/harness/server_compare.py` 是探索性 readout（不是 gate）：依次启动
+`instinct-server` 与 `llama-server`，向两侧发送同一组 raw token ID 的 greedy 请求，
+比较生成 token 流、wall time 与各自的 prefill/decode 读数。协议不经过 tokenizer：
+instinct 走 `POST /generate`（`eos=-1` 关闭 EOS），llama.cpp 走 `POST /completion`
+（`prompt=[ids]`、`return_tokens=true`、`samplers=["temperature"]`、`temperature=0`、
+`ignore_eos=true`），两侧都关闭 prompt cache。llama.cpp 用 CLI reference 的数值口径
+（`-fa off -ctk f32 -ctv f32`），`-b/-ub` 默认跟随 `--prefill-chunk`，可用
+`--llama-batch` 单独覆盖；GPU 由 `CUDA_VISIBLE_DEVICES` 选择，测量前检查可见 GPU
+无其它 compute process，readout 记录 hardware fingerprint、instinct build 与
+`llama-server --version`。decode t/s 两侧都用 `decode_steps / predicted_ms`
+（最后一个采样 token 不 forward）。
+
+```bash
+SERVER=1 benchmark/setup_llama_cpp.sh
+CUDA_VISIBLE_DEVICES=1 python3 benchmark/harness/server_compare.py \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --prompt-tokens 1024 --max-new-tokens 16
+```
+
+2026-10-30 H800 GPU 1 的 smoke（1024 prompt）：8 new、reps=1 时 matched_prefix
+**8/8**，instinct wall 2.94 s、prefill 364.0 t/s、decode 57.1 t/s；llama wall 0.89 s、
+prefill 1309.5 t/s、decode 65.0 t/s。16 new、reps=2 时 matched_prefix **8/16**，
+instinct wall 3.09 s、prefill 363.2 t/s、decode 58.0 t/s；llama wall 0.97 s、
+prefill 1386.9 t/s、decode 66.2 t/s。两侧 stream 在各自 reps 内 deterministic；
+16-token 的分叉符合 [09 §7](../docs/design/09-benchmark-tool.md) 的 ref-margin 口径，
+因此 matched_prefix 只作 stream sanity check，不作 gate。`-b/-ub` 未对齐时
+（llama 默认 2048）1K prompt 在第二个 token 就分叉，batch 配置必须与 prefill chunk
+一起记录。
 
 以上 readout 读数替代了下面手写的历史数字；历史数字保留作为优化线索，不再作为
 regression 基线。

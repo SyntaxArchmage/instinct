@@ -14,20 +14,14 @@ Example:
 from __future__ import annotations
 
 import argparse
-import json
-import os
-import subprocess
 import sys
-import tempfile
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 
-DEFAULT_SERVER = bench.ROOT / "build-cuda-release" / "inference" / "instinct-server"
+DEFAULT_SERVER = bench.DEFAULT_SERVER
 DEFAULT_CACHE_TOKENS = 32768
 MAX_CACHE_TOKENS = 1 << 20  # mirrors --prefill-cache-tokens in the server
 DEFAULT_CACHE_ENTRIES = 8
@@ -104,19 +98,8 @@ def plan_variants(cache_tokens: int | None, cache_budgets: list[int] | None,
 
 
 def make_prompt(start: int, count: int) -> tuple[str, int]:
-    tokens = bench.prompt_tokens({"kind": "range", "start": start,
-                                  "count": count})
+    tokens = bench.range_prompt_tokens(start, count)
     return bench.token_csv(tokens), count
-
-
-def tokens_per_s(count: float, milliseconds: float) -> float:
-    return 1000.0 * count / milliseconds
-
-
-def generate_body(tokens: str, max_new_tokens: int, samples: int) -> str:
-    # The token-ID protocol does not percent-decode; keep commas literal.
-    return (f"tokens={tokens}&max_new_tokens={max_new_tokens}"
-            f"&temperature={1 if samples > 1 else 0}&n={samples}")
 
 
 CONTINUATION_START = 100000
@@ -133,75 +116,16 @@ def score_body(tokens: str, continuations: int, continuation_tokens: int) -> str
     return "&".join(parts)
 
 
-def http_request(url: str, timeout: float, body: bytes | None = None) -> tuple[int, bytes]:
-    request = urllib.request.Request(
-        url, data=body, method="POST" if body is not None else "GET")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, response.read()
-    except urllib.error.HTTPError as error:
-        return error.code, error.read()
-
-
-def _log_tail(log_path: str) -> str:
-    try:
-        return Path(log_path).read_text(encoding="utf-8", errors="replace")[-800:]
-    except OSError:
-        return ""
-
-
-def wait_health(port: int, deadline_s: float, process, log_path: str) -> None:
-    deadline = time.monotonic() + deadline_s
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            bench.fail(f"server exited before health: {_log_tail(log_path)}",
-                       bench.EXIT_SKIP)
-        try:
-            status, _ = http_request(f"http://127.0.0.1:{port}/health", 1.0)
-            if status == 200:
-                if process.poll() is not None:
-                    bench.fail("server exited after health",
-                               bench.EXIT_SKIP)
-                return
-        except (urllib.error.URLError, TimeoutError):
-            pass
-        time.sleep(0.25)
-    bench.fail(f"server on port {port} did not become healthy: {_log_tail(log_path)}",
-               bench.EXIT_SKIP)
-
-
-def parse_json_body(body: bytes, what: str) -> dict:
-    try:
-        return json.loads(body)
-    except json.JSONDecodeError as error:
-        bench.fail(f"invalid {what} JSON: {error}", bench.EXIT_PARTIAL)
-
-
 def read_stats(port: int) -> dict:
-    status, body = http_request(f"http://127.0.0.1:{port}/stats", 5.0)
+    status, body = bench.http_request(f"http://127.0.0.1:{port}/stats", 5.0)
     if status != 200:
         bench.fail(f"/stats returned {status}", bench.EXIT_PARTIAL)
-    return parse_json_body(body, "/stats")
-
-
-def check_gpu_idle(hardware: dict) -> None:
-    nvml = bench.NvmlMemory([gpu["index"] for gpu in hardware["gpus"]])
-    busy = nvml.processes()
-    if busy is None:
-        bench.fail("NVML cannot enumerate compute processes", bench.EXIT_SKIP)
-    if busy:
-        detail = ", ".join(
-            f"gpu {item['gpu_index']} pid {item['pid']} "
-            f"({item['used_bytes'] / bench.MIB:.0f} MiB)"
-            if item["used_bytes"] is not None
-            else f"gpu {item['gpu_index']} pid {item['pid']} (unknown MiB)"
-            for item in busy)
-        bench.fail(f"GPU is busy: {detail}", bench.EXIT_NOISY)
+    return bench.parse_json_body(body, "/stats")
 
 
 def run_variant(args, cache_tokens: int, cache_entries: int | None,
                 prompts: list[tuple[str, int]], port: int, hardware: dict) -> dict:
-    check_gpu_idle(hardware)
+    bench.check_gpu_idle(hardware)
     command = [
         str(args.server), "--model", str(args.model), "--backend", args.backend,
         "--port", str(port), "--prefill-cache-tokens", str(cache_tokens),
@@ -209,17 +133,9 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
     ]
     if cache_entries is not None:
         command += ["--prefill-cache-entries", str(cache_entries)]
-    log = tempfile.NamedTemporaryFile(prefix="instinct-server-", suffix=".log",
-                                      delete=False)
-    log_path = log.name
-    child_env = os.environ.copy()
-    child_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    with log:
-        process = subprocess.Popen(command, stdout=log,
-                               stderr=subprocess.STDOUT,
-                               env=child_env)
+    process, log_path = bench.start_server(command, port, args.startup_timeout_s,
+                                     "instinct-server-")
     try:
-        wait_health(port, args.startup_timeout_s, process, log_path)
         initial = read_stats(port)
         capacity_tokens = int(initial.get("prefill_cache_capacity_tokens",
                                           cache_tokens))
@@ -240,15 +156,16 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                                   args.continuation_tokens).encode()
             else:
                 path = "/generate"
-                body = generate_body(tokens, args.max_new_tokens, args.n).encode()
+                body = bench.generate_body(tokens, args.max_new_tokens,
+                                          args.n).encode()
             started = time.monotonic()
-            status, response = http_request(
+            status, response = bench.http_request(
                 f"http://127.0.0.1:{port}{path}", args.request_timeout_s, body)
             elapsed = time.monotonic() - started
             if status != 200:
                 bench.fail(f"request {index} returned {status}: {response[:200]!r}",
                            bench.EXIT_PARTIAL)
-            payload = parse_json_body(response, f"request {index} response")
+            payload = bench.parse_json_body(response, f"request {index} response")
             try:
                 timings = payload["timings"]
                 prompt_n = timings["prompt_n"]
@@ -318,13 +235,13 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             # cache fill/clone/store, so its rate is a lower bound.
             if tag in PREFILL_RATE_TAGS and sample["prompt_ms"] > 0:
                 prefill_rates[tag].append(
-                    tokens_per_s(sample["prompt_n"], sample["prompt_ms"]))
+                    bench.tokens_per_s(sample["prompt_n"], sample["prompt_ms"]))
             if score:
                 forward, forward_ms = sample["forwarded_n"], sample["scored_ms"]
             else:
                 forward, forward_ms = sample["decode_steps"], sample["predicted_ms"]
             if forward > 0 and forward_ms > 0:
-                rate_rates[tag].append(tokens_per_s(forward, forward_ms))
+                rate_rates[tag].append(bench.tokens_per_s(forward, forward_ms))
         hits = after["prefill_cache_hits"] - initial["prefill_cache_hits"]
         misses = after["prefill_cache_misses"] - initial["prefill_cache_misses"]
         evictions = (after["prefill_cache_evictions"] -
@@ -355,12 +272,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             "log": log_path,
         }
     finally:
-        process.terminate()
-        try:
-            process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+        bench.stop_server(process)
 
 
 def main(argv=None) -> int:
