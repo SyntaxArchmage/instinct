@@ -13,7 +13,8 @@ RSI P0（[`rsi/inference/README.md`](../../rsi/inference/README.md)）要求
 measure → store → parity → gate；[07](07-repo-layout.md) 的 I8/I9 要求每次 run 有
 manifest（commit/model/config/tier）且 promote 前过 parity + regression。当前已经落地
 measurement 侧的 suite、harness、contract schema、H800 GPU 1 的 smoke/standard
-baseline 与 CI smoke gate；`var/rsi/`、自动 propose、A/B 与 promote/rollback 仍不存在。
+baseline 与 CI smoke gate；`var/rsi/` 的 eval-result store 已落地，自动 propose、A/B
+与 promote/rollback 状态机仍不存在。
 因此先把 measurement/readout 做成可复现的基础设施，再谈自动 propose。
 
 本文是 **analysis**：B0 baseline 已实测并提交；具体阈值仍需更多 run 后 review，未决项
@@ -100,9 +101,9 @@ model plan/kernel config artifact，`config_sha256` 暂时哈希 backend/measure
 真正 plan hash 是后续项。测量后写 `run.json`，记录 `manifest_sha256`、per-case
 samples/stats、purpose/case subset、errors 与 status。
 
-`contract/schema/` 目前有 `run-manifest.v1` 与 CLI 的
-`instinct-benchmark.v1`；两者在写入/读取时都由 bench.py 校验。`eval-result.v1` 暂不
-实现（RSI promotion 状态机后置，见 OPEN）。bench.py 内置一个 draft-07 子集校验器
+`contract/schema/` 目前有 `run-manifest.v1`、`instinct-benchmark.v1` 与
+`eval-result.v1`；前两者由 bench.py 校验，`eval-result.v1` 由
+`rsi/inference/record_run.py` 写出。bench.py 内置一个 draft-07 子集校验器
 （type/const/enum/required/properties/items/additionalProperties、minLength/
 maxLength/pattern/minimum/minItems/maxItems），不引入 `jsonschema` 依赖。
 
@@ -158,8 +159,12 @@ Promotion 判据（机械、可重放）：
    只能触发 REJECT，不参与 S 或 promote。v1 不做 A/B interleave、A/A calibration、
    bootstrap CI；这些是下一步。
 
-当前 v1 不写 `var/rsi/runs/<run-id>/`、不自动 promote/rollback；`bench.py gate` 的
-`run.json`/`gate.json` 已具备 I8 的 provenance，等自动 propose 落地时再搬进 run 目录。
+`rsi/inference/record_run.py` 把 `manifest.json` / `run.json` / `gate.json` /
+`parity.json` / baseline 复制到 `var/rsi/runs/<run-id>/`，并写 `eval-result.json`
+的 promote/hold/reject 机械判定。gate 的 verdict policy 仍由 benchmark 计算；
+record_run 会复核 dirty、最终 status、parity hash、promotable 一致性，默认拒绝
+覆盖已有 eval-result，并记录 baseline/artifact hashes。自动 propose、
+promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性能、不改配置。
 
 ### 6. CI
 
@@ -216,8 +221,11 @@ Promotion 判据（机械、可重放）：
   smoke，standard baseline 仅手动生成，long baseline 尚未 accept。
 - server prompt-cache 的 entry/budget 默认值需要什么 workload sweep（不同 prompt
   set、hit/miss 分层、warmup/repeat）后才能冻结？当前只有探索性 on/off readout。
-- `eval-result.v1`、`var/rsi/runs/<run-id>/`、自动 promote/rollback 状态机与
-  `Eval-Run:` commit trailer。
+- eval-result 驱动的自动 promote/rollback 状态机、`Eval-Run:` commit trailer，以及
+  候选 config 的写入/回滚。
+- `readout-run.v1` / `readout-gate.v1` / `readout-parity.v1` 目前是 benchmark 私有
+  格式，只在 record_run 中做 version/关键字段检查；是否把它们也纳入 `contract/`
+  仍未定。
 - parity 的结构化 metric（复用 benchmark-tool 的 KL/top-k/margin），当前只记录
   exit code + 原始 log。
 - engine 还没有可哈希的 model plan/kernel config artifact；manifest 的

@@ -55,8 +55,13 @@ v1 measurement foundation 已实现（[analysis 19](../../docs/design/19-perf-re
   产出的 `gate.json` 中的 `promotable`（tier promotion=true、parity ok、无
   regression、required metric 齐全、`S >= 1 + 2%`）。build/ctest 由 RSI loop 负责，
   bench.py 不跑 build。128K 只 reject-only。
-- 自动 propose、interleaved A/B、A/A calibration、bootstrap CI、`var/rsi/runs`/
-  `eval-result.v1` 与 promote/rollback 状态机尚未实现，见 19 OPEN；候选仍由人工指定。
+- `record_run.py` 把 run/gate/parity/baseline 复制到 `var/rsi/runs/<run-id>/`，写
+  `contract/schema/eval-result.v1.json`（promote/hold/reject）；gate 的最终 verdict
+  由 benchmark 计算，store 只做机械复核与归档。已有 eval-result 默认拒绝覆盖
+  （`--force` 才替换）；gate parity=ok 时必须提供并校验 parity artifact hash。
+  promotion 仍由人执行，
+  自动 propose、interleaved A/B、A/A calibration、bootstrap CI 与 rollback 状态机
+  尚未实现，见 19 OPEN。
 
 使用：
 
@@ -68,4 +73,7 @@ python3 benchmark/harness/bench.py run --tier standard --model <gguf> \
 python3 benchmark/harness/bench.py parity --model <gguf> \
   --engine-build build-cuda-release --bench-build build-bench \
   --out benchmark/results/readout/parity.json
+python3 rsi/inference/record_run.py --run <run.json> --gate <gate.json> \
+  --parity benchmark/results/readout/parity.json \
+  --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json
 ```

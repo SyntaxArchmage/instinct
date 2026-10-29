@@ -15,6 +15,9 @@ if(BUILD_TESTING)
     add_test(NAME benchmark.harness
              COMMAND Python3::Interpreter
                      "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/harness/test_bench.py")
+    add_test(NAME rsi.record
+             COMMAND Python3::Interpreter
+                     "${CMAKE_CURRENT_SOURCE_DIR}/rsi/inference/test_record_run.py")
   endif()
 endif()
 add_library(instinct_warnings INTERFACE)

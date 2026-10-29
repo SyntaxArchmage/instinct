@@ -57,5 +57,4 @@
 - 非 stream generation 的 timeout partial 响应是否加 per-sample `cancelled` 字段（见 18）？
 - performance readout 的阈值冻结、confirm/A-A calibration、VRAM 测量、server
   prompt-cache workload sweep 与 scheduled standard/long（见 19）？
-- RSI 的 `eval-result.v1`、`var/rsi/runs/<run-id>/` 与自动 promote/rollback 状态机
-  （见 19）？
+- RSI 的 eval-result 驱动自动 promote/rollback 状态机与候选 config 回滚（见 19）？
