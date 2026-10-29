@@ -66,13 +66,15 @@ token 也是 EOS 时按 EOS 处理。`generate_speculative_stream` / `generate_s
 是 greedy-only 的 MTP draft driver，保持同样的 EOS/stop/streaming/cancel 语义与
 `StepResult.done`；它要求
 model 暴露 `Snapshot` 与 `speculative_step`（`Model`、`DeviceModel` 都有）。
-`GenerateRequest::speculative` 在 `generate`/`generate_stream` 的共享入口选择该
-driver；`generate_samples(n>1)` 明确拒绝。`generate_samples` 接受可选 prefilled
+`GenerateRequest::speculative` 在 `generate`/`generate_stream` 与
+`generate_from_prefilled_stream` 的共享入口选择该 driver；后者从 source clone
+state/logits（source 是严格前缀时只 prefill 剩余 suffix）再进入 MTP loop。
+`generate_samples(n>1)` 明确拒绝。`generate_samples` 接受可选 prefilled
 source，供 group sampling 与 cache 共享 source；`prefill_source` 创建并 prefill 一个
-可复用 source；`generate_from_prefilled_stream` / `generate_from_prefilled` 在
-source 长度等于 prompt 时用 `Session::adopt_prefilled`，source 是请求前缀时用
-`Session::adopt_prefix` 并 prefill 剩余 suffix。server 可直接持有每 request 一个
-Session 以使用 chunked prefill 与 step 级控制。
+可复用 source；非 speculative 时 `generate_from_prefilled_stream` /
+`generate_from_prefilled` 在 source 长度等于 prompt 时用 `Session::adopt_prefilled`，
+source 是请求前缀时用 `Session::adopt_prefix` 并 prefill 剩余 suffix。server 可直接
+持有每 request 一个 Session 以使用 chunked prefill 与 step 级控制。
 
 ### 3. CLI
 
@@ -169,9 +171,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   client 断连时不写响应；deadline 命中且 client 在线时返回部分 `results`，计入
   `score_cancelled`。
 - `speculative=1` 走 §2 的 greedy MTP draft 路径；非 greedy、`n>1` 在解析期返回 400；
-  该路径不走 prompt cache。
-  logprobs 按现有 MTP 接口固定为 0；stream 可与其他 SSE 参数组合。
-- 非 speculative 且 prompt ≤ `--prefill-cache-tokens`（默认 32768，0 关闭；这是
+  speculative 同样使用 prompt cache：exact/prefix hit 通过 clone source state 与
+  logits 跳过 prefill。logprobs 按现有 MTP 接口固定为 0；stream 可与其他 SSE 参数组合。
+- prompt ≤ `--prefill-cache-tokens`（默认 32768，0 关闭；这是
   **总** KV token budget）的请求使用 LRU prompt cache，最多
   `kMaxPromptCacheEntries=8` 个 source：第一次请求 prefill 一个 source Session 并
   缓存，后续相同 token 序列通过 `Session::adopt_prefilled`（校验 prompt position 与
@@ -294,10 +296,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   或 max_new_tokens 结束时最后采样的 token 没有 decode，因此比 prompt+generated 少 1。
 - 只支持 token-ID；tokenizer/chat template 接入前，外部客户端不能直接给文本。
 - LRU prompt cache（总 token budget 32768，最多 8 个 entry）覆盖 n=1
-  stream/non-stream 与 n>1 non-stream，均含前缀扩展：prefix hit 只 prefill suffix
-  并把 extended prompt 写回（额外一次 clone），n>1 每个 sample 仍各自 clone，
-  unique-prompt group 会占用/替换 entry，因此预期的重复/增长 prompt workload 才
-  划算。代价是 KV budget + 最多 8 份固定 GDN state 常驻、miss/prefix 的 clone，以及
+  stream/non-stream、speculative 与 n>1 non-stream，均含前缀扩展：prefix hit 只
+  prefill suffix 并把 extended prompt 写回（额外一次 clone），n>1 每个 sample 仍各自
+  clone，unique-prompt group 会占用/替换 entry，因此预期的重复/增长 prompt workload
+  才划算。代价是 KV budget + 最多 8 份固定 GDN state 常驻、miss/prefix 的 clone，以及
   热 prompt 超过 8 个时 thrash；没有 TTL，也没有通用 block-level prefix cache。
 
 ## Rejected alternatives

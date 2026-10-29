@@ -437,7 +437,9 @@ bool DeviceModel::mtp_decode(std::int32_t token, DeviceModelState* state, float*
     }
     if (state->mtp_length >= context) return fail(error, "MTP cache is full");
     if (!state->mtp_embedding.reserve(hidden_bytes) ||
-        !state->mtp_concat.reserve(2 * hidden_bytes)) {
+        !state->mtp_concat.reserve(2 * hidden_bytes) ||
+        !state->tokens.reserve(sizeof(token)) ||
+        !state->logits.reserve(static_cast<std::size_t>(vocab) * sizeof(float))) {
         return fail(error, "cannot reserve MTP buffers");
     }
     if (!state->tokens.upload(&token, sizeof(token))) {

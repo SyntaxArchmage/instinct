@@ -61,8 +61,9 @@ struct GenerateRequest {
     // Extra stop tokens; the matching token is included in the result and
     // reports FinishReason::Stop (EOS wins when both match).
     std::vector<std::int32_t> stop_tokens{};
-    // Greedy MTP draft strategy. generate_stream dispatches it once; group
-    // sampling rejects it because every sample would follow the same draft.
+    // Greedy MTP draft strategy. generate_stream and
+    // generate_from_prefilled_stream dispatch it; group sampling rejects it
+    // because every sample would follow the same draft.
     bool speculative = false;
 };
 
@@ -212,21 +213,30 @@ std::optional<GenerateResult> generate_speculative_stream(
     const ModelT& model, const GenerateRequest& request, OnToken&& on_token,
     std::string* error = nullptr);
 
+// Same driver starting from a cached, fully prefilled prompt source.
+template <typename ModelT, typename OnToken>
+std::optional<GenerateResult> generate_speculative_stream(
+    const ModelT& model, const GenerateRequest& request,
+    const Session<ModelT>& source, OnToken&& on_token,
+    std::string* error = nullptr);
+
 // Adopts a completed prompt from a previously prefilled source session and
 // decodes with this request's sampler. If source.position() equals prompt_len
 // the source prompt must match exactly; if it is shorter, it must be an exact
 // token prefix and the remaining suffix is prefilled here. Both paths verify
-// the token fingerprint. on_token follows generate_stream's contract: returning
-// false stops, exceptions propagate, and the result is Cancelled unless the
-// token also ended the sequence.
+// the token fingerprint. With request.speculative the MTP driver clones the
+// source state/logits instead of using the sampler; n>1 requests cannot take
+// this path. on_token follows generate_stream's contract: returning false
+// stops, exceptions propagate, and the result is Cancelled unless the token
+// also ended the sequence.
 template <typename ModelT, typename OnToken>
 std::optional<GenerateResult> generate_from_prefilled_stream(
     const ModelT& model, const GenerateRequest& request,
     const Session<ModelT>& source, OnToken&& on_token,
     std::string* error = nullptr) {
     if (request.speculative) {
-        if (error != nullptr) *error = "speculative does not use prefilled sessions";
-        return std::nullopt;
+        return generate_speculative_stream(
+            model, request, source, std::forward<OnToken>(on_token), error);
     }
     if (!validate_request(request, error)) return std::nullopt;
     const int prefix_len = source.position();
@@ -292,43 +302,44 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
                             std::forward<OnToken>(on_token), error);
 }
 
-// Greedy-only speculative generation with the MTP draft head. The model must
-// expose Snapshot plus forward/speculative_step; Model and DeviceModel do. Raw
-// argmax: no sampler or penalties. EOS is included in the result and the
-// callback runs per emitted token; returning false cancels unless the token
-// also ended the sequence (same contract as generate_stream).
-template <typename ModelT, typename OnToken>
-std::optional<GenerateResult> generate_speculative_stream(
-    const ModelT& model, const GenerateRequest& request, OnToken&& on_token,
-    std::string* error) {
-    if (!validate_request(request, error)) return std::nullopt;
+// Validation shared by the raw and cached-prompt MTP entry points. Raw argmax
+// requires the sampler configuration to be exactly greedy.
+template <typename ModelT>
+bool validate_speculative_request(const ModelT& model, const GenerateRequest& request,
+                                  std::string* error) {
+    if (!validate_request(request, error)) return false;
     if (!is_greedy(request.sampling)) {
         if (error != nullptr) {
             *error =
                 "speculative generation requires raw greedy sampling "
                 "(no truncation knobs or logit processors)";
         }
-        return std::nullopt;
+        return false;
     }
-
     const int vocab = static_cast<int>(model.config().vocab_size);
     if (request.eos_token >= vocab) {
         if (error != nullptr) *error = "eos_token is out of range";
-        return std::nullopt;
+        return false;
     }
     if (!token_ids_in_range(request.stop_tokens, vocab)) {
         if (error != nullptr) *error = "stop token is out of range";
-        return std::nullopt;
+        return false;
     }
-    auto state = model.new_state();
-    typename ModelT::Snapshot scratch;
-    std::vector<float> logits(static_cast<std::size_t>(vocab));
-    const auto prefill = prefill_forward_cancellable(
-        model, &state, request.prompt, request.prompt_len, request.prefill_chunk,
-        logits.data(), request.cancel, error);
-    if (prefill == PrefillOutcome::Failed) return std::nullopt;
-    if (prefill == PrefillOutcome::Cancelled) return cancelled_speculative_result();
+    return true;
+}
 
+// Greedy K=1 decode loop shared by both entry points. `logits` is the
+// next-token distribution for `state` and is overwritten in place. `state` is
+// only touched when a speculative step runs (max_new_tokens > 1). EOS is
+// included in the result and the callback runs per emitted token; returning
+// false cancels unless the token also ended the sequence (same contract as
+// generate_stream).
+template <typename ModelT, typename StateT, typename OnToken>
+std::optional<GenerateResult> speculative_decode(
+    const ModelT& model, const GenerateRequest& request, StateT* state,
+    float* logits, OnToken&& on_token, std::string* error) {
+    const int vocab = static_cast<int>(model.config().vocab_size);
+    typename ModelT::Snapshot scratch;
     const auto argmax = [vocab](const float* values) {
         return static_cast<std::int32_t>(
             std::max_element(values, values + vocab) - values);
@@ -349,12 +360,12 @@ std::optional<GenerateResult> generate_speculative_stream(
         std::int32_t tokens[2];
         int count = 2;
         if (request.max_new_tokens - static_cast<int>(generated.size()) == 1) {
-            tokens[0] = argmax(logits.data());
+            tokens[0] = argmax(logits);
             count = 1;
         } else {
             bool accepted = false;
-            if (!model.speculative_step(logits.data(), &state, &scratch, logits.data(),
-                                        tokens, &accepted, error)) {
+            if (!model.speculative_step(logits, state, &scratch, logits, tokens,
+                                        &accepted, error)) {
                 return std::nullopt;
             }
             ++drafts;
@@ -395,6 +406,67 @@ std::optional<GenerateResult> generate_speculative_stream(
     result.finish_reason = finish;
     result.speculative = SpeculativeCounts{drafts, accepted_drafts};
     return result;
+}
+
+// Greedy-only speculative generation with the MTP draft head. The model must
+// expose Snapshot plus forward/speculative_step; Model and DeviceModel do.
+template <typename ModelT, typename OnToken>
+std::optional<GenerateResult> generate_speculative_stream(
+    const ModelT& model, const GenerateRequest& request, OnToken&& on_token,
+    std::string* error) {
+    if (!validate_speculative_request(model, request, error)) return std::nullopt;
+    const int vocab = static_cast<int>(model.config().vocab_size);
+    auto state = model.new_state();
+    std::vector<float> logits(static_cast<std::size_t>(vocab));
+    const auto prefill = prefill_forward_cancellable(
+        model, &state, request.prompt, request.prompt_len, request.prefill_chunk,
+        logits.data(), request.cancel, error);
+    if (prefill == PrefillOutcome::Failed) return std::nullopt;
+    if (prefill == PrefillOutcome::Cancelled) return cancelled_speculative_result();
+    return speculative_decode(model, request, &state, logits.data(),
+                              std::forward<OnToken>(on_token), error);
+}
+
+// Cached-prompt variant: clones the source state/logits and prefills only the
+// suffix when the source is a strict prefix. The source fingerprint must match
+// the request tokens it covers.
+template <typename ModelT, typename OnToken>
+std::optional<GenerateResult> generate_speculative_stream(
+    const ModelT& model, const GenerateRequest& request,
+    const Session<ModelT>& source, OnToken&& on_token, std::string* error) {
+    if (!validate_speculative_request(model, request, error)) return std::nullopt;
+    const int prefix_len = source.position();
+    if (prefix_len > request.prompt_len ||
+        !source.matches_prompt(request.prompt, prefix_len)) {
+        if (error != nullptr) *error = "cached prompt is not a request prefix";
+        return std::nullopt;
+    }
+    if (request.cancel && request.cancel()) return cancelled_speculative_result();
+    const int vocab = static_cast<int>(model.config().vocab_size);
+    const bool exact = prefix_len == request.prompt_len;
+    // A one-token answer only needs the prompt logits, not a state clone.
+    const bool logits_only = exact && request.max_new_tokens == 1;
+    auto state = model.new_state();
+    std::vector<float> logits(static_cast<std::size_t>(vocab));
+    if (logits_only) {
+        logits = source.logits();
+    } else {
+        if (!source.clone_prefilled(&state, exact ? &logits : nullptr, error)) {
+            return std::nullopt;
+        }
+        if (!exact) {
+            const auto prefill = prefill_forward_cancellable(
+                model, &state, request.prompt + prefix_len,
+                request.prompt_len - prefix_len, request.prefill_chunk,
+                logits.data(), request.cancel, error);
+            if (prefill == PrefillOutcome::Failed) return std::nullopt;
+            if (prefill == PrefillOutcome::Cancelled) {
+                return cancelled_speculative_result();
+            }
+        }
+    }
+    return speculative_decode(model, request, &state, logits.data(),
+                              std::forward<OnToken>(on_token), error);
 }
 
 template <typename ModelT>

@@ -766,8 +766,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
         make_request(query, prefill_chunk);
     request.cancel = make_cancel(writer, server_stopping, deadline);
     const bool cache_eligible =
-        cache->enabled() && !query.speculative &&
-        query.tokens.size() <= cache_max_tokens;
+        cache->enabled() && query.tokens.size() <= cache_max_tokens;
     std::string error;
     bool stream_started = false;
     try {

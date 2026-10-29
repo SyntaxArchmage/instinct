@@ -128,24 +128,19 @@ public:
         if (position_ != 0 || prompt_complete_ || !tokens_.empty()) {
             return reject(error, "session has already started");
         }
-        if (!source.prompt_complete_ || !source.tokens_.empty()) {
-            return reject(error, "source prompt is not complete");
-        }
-        if (prompt == nullptr || prompt_len <= 0 ||
-            prompt_len != source.position_ ||
-            hash_prompt(kPromptHashOffset, prompt, prompt_len) !=
-                source.prompt_hash_) {
+        if (!source.matches_prompt(prompt, prompt_len)) {
             return reject(error, "prompt does not match source");
         }
+        if (!source.clone_prefilled(&state_, &logits_, error)) {
+            return fail(error, error != nullptr && !error->empty()
+                                  ? *error
+                                  : "clone_state failed");
+        }
         try {
-            if (!model_.clone_state(source.state_, &state_)) {
-                return fail(error, "clone_state failed");
-            }
             sampler_.accept_prompt(prompt, prompt_len);
         } catch (const std::exception& exception) {
             return fail(error, exception.what());
         }
-        logits_ = source.logits_;
         position_ = source.position_;
         prompt_hash_ = source.prompt_hash_;
         prompt_complete_ = true;
@@ -217,6 +212,30 @@ public:
     // Logits of the last forward()/decode(): the final prompt chunk's last-token
     // logits until step() decodes, then the newest token's.
     const std::vector<float>& logits() const { return logits_; }
+    // True when `tokens` is exactly the completed prompt this session was
+    // prefilled with and no token has been generated.
+    bool matches_prompt(const std::int32_t* tokens, int count) const {
+        return prompt_complete_ && tokens_.empty() && tokens != nullptr &&
+               count > 0 && position_ == count &&
+               hash_prompt(kPromptHashOffset, tokens, count) == prompt_hash_;
+    }
+    // Clones this prefilled source's state and logits into the caller's
+    // buffers (the destination may start empty). The caller must have
+    // validated the prompt with matches_prompt(). Returns false on a model
+    // failure or when the clone throws.
+    bool clone_prefilled(State* destination, std::vector<float>* logits,
+                         std::string* error = nullptr) const {
+        try {
+            if (!model_.clone_state(state_, destination)) {
+                return reject(error, "clone_state failed");
+            }
+        } catch (const std::exception& exception) {
+            if (error != nullptr) *error = exception.what();
+            return false;
+        }
+        if (logits != nullptr) *logits = logits_;
+        return true;
+    }
 
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;

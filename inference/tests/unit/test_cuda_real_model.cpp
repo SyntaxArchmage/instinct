@@ -205,7 +205,16 @@ void check_real_model() {
         CHECK(device_model->decode(token, &clone_destination,
                                    destination_logits.data(), &error));
         CHECK(source_logits == destination_logits);
-        std::printf("real CUDA clone_state: bitwise match\n");
+        // mtp_decode lazily allocates its staging buffers, so a cloned state
+        // can enter speculative decoding without a prior forward.
+        instinct::models::qwen38::cuda::DeviceSnapshot clone_scratch;
+        std::vector<float> clone_spec_logits(vocab);
+        std::int32_t clone_pair[2];
+        bool clone_accepted = false;
+        CHECK(device_model->speculative_step(
+            clone_logits.data(), &clone_destination, &clone_scratch,
+            clone_spec_logits.data(), clone_pair, &clone_accepted, &error));
+        std::printf("real CUDA clone_state: speculative step ok\n");
     }
 
     // Session<DeviceModel> integration: greedy sampling must match the CPU argmax.

@@ -566,11 +566,12 @@ void check_speculative_generate(const Model& model) {
         prompt, 3, 4, -1, instinct::frontend::kGreedySampling};
     const auto plain = instinct::frontend::generate(model, plain_request, &error);
     CHECK(plain.has_value());
-    auto source = instinct::frontend::make_session(
-        model, plain_request, plain_request.sampling, &error);
+    instinct::frontend::PrefillOutcome outcome =
+        instinct::frontend::PrefillOutcome::Failed;
+    auto source = instinct::frontend::prefill_source(model, plain_request,
+                                                     &outcome, &error);
+    CHECK(outcome == instinct::frontend::PrefillOutcome::Complete);
     CHECK(source.has_value());
-    CHECK(instinct::frontend::prefill_prompt(
-        *source, prompt, 3, instinct::frontend::kDefaultPrefillChunk, &error));
     const auto reused = instinct::frontend::generate_from_prefilled(
         model, plain_request, *source, &error);
     CHECK(reused.has_value());
@@ -611,6 +612,55 @@ void check_speculative_generate(const Model& model) {
         &error);
     CHECK(routed_stream.has_value());
     CHECK(routed_calls == static_cast<int>(spec->tokens.size()));
+
+    // A cached exact prompt source skips prefill and yields the same drafts.
+    const auto spec_reused =
+        instinct::frontend::generate_from_prefilled(model, routed, *source, &error);
+    CHECK(spec_reused.has_value());
+    CHECK(spec_reused->tokens == spec->tokens);
+    CHECK(spec_reused->speculative.has_value());
+    CHECK(spec_reused->speculative->drafts == spec->speculative->drafts);
+    CHECK(spec_reused->speculative->accepted == spec->speculative->accepted);
+
+    int reused_steps = 0;
+    const auto reused_stream = instinct::frontend::generate_from_prefilled_stream(
+        model, routed, *source,
+        [&](const instinct::frontend::StepResult&) {
+            ++reused_steps;
+            return true;
+        },
+        &error);
+    CHECK(reused_stream.has_value());
+    CHECK(reused_stream->tokens == spec->tokens);
+    CHECK(reused_steps == static_cast<int>(spec->tokens.size()));
+
+    // A strict prefix source prefills only the suffix before drafting.
+    auto prefix_request = plain_request;
+    prefix_request.prompt_len = 2;
+    instinct::frontend::PrefillOutcome prefix_outcome =
+        instinct::frontend::PrefillOutcome::Failed;
+    auto prefix_source = instinct::frontend::prefill_source(
+        model, prefix_request, &prefix_outcome, &error);
+    CHECK(prefix_outcome == instinct::frontend::PrefillOutcome::Complete);
+    CHECK(prefix_source.has_value());
+    const auto from_prefix = instinct::frontend::generate_from_prefilled(
+        model, routed, *prefix_source, &error);
+    CHECK(from_prefix.has_value());
+    CHECK(from_prefix->tokens == spec->tokens);
+
+    // A source that is not a request prefix is rejected.
+    const std::int32_t other_prompt[2] = {9, 8};
+    auto other_request = prefix_request;
+    other_request.prompt = other_prompt;
+    instinct::frontend::PrefillOutcome other_outcome =
+        instinct::frontend::PrefillOutcome::Failed;
+    auto other_source = instinct::frontend::prefill_source(
+        model, other_request, &other_outcome, &error);
+    CHECK(other_outcome == instinct::frontend::PrefillOutcome::Complete);
+    CHECK(other_source.has_value());
+    CHECK(!instinct::frontend::generate_from_prefilled(
+        model, routed, *other_source, &error));
+    CHECK(error.find("cached prompt") != std::string::npos);
 
     // Odd max_new_tokens takes the final single-token path.
     auto odd_request = plain_request;
