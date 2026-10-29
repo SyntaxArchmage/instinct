@@ -100,9 +100,12 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 `instinct-server`，用 repeat/alternate/growth prompt 负载发 HTTP POST `/generate`
 （token list 放 body，避开 64 KiB header 限制），逐请求读取 `/stats` delta 并把样本
 分成 exact hit / prefix hit / miss / uncached / ineligible（ineligible 表示 prompt
-超过 effective cache budget，服务器不尝试缓存）；`--compare-cache` 依次跑
-`--prefill-cache-tokens 0` 与 `--cache-tokens`（默认 32768）。结果写
-`benchmark/results/readout/`，不参与 committed baseline；entry/budget sweep 尚未做。
+超过 effective cache budget，服务器不尝试缓存）。budget 解析规则：给出
+`--cache-budgets` 时以它为准（0 = cache disabled），否则用 `--cache-tokens`
+（默认 32768）；`--compare-cache` 只在 0 不在列表时补一档 0。两个 flag 同时
+显式给出会报 usage error，避免静默丢档。结果写
+`benchmark/results/readout/`，不参与 committed baseline；budget sweep 仍是初步的，
+entry sweep 尚未做。
 
 ```bash
 python3 benchmark/harness/server_bench.py \
@@ -114,6 +117,12 @@ python3 benchmark/harness/server_bench.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
   --prompt-tokens 1024 --suffix-tokens 1024 --requests 4 \
   --pattern growth --compare-cache
+
+# 同一 workload 扫 cache budget（0/4K/8K/32K）
+python3 benchmark/harness/server_bench.py \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --prompt-tokens 1024 --suffix-tokens 1024 --requests 4 \
+  --pattern growth --cache-budgets 0,4096,8192,32768
 ```
 
 2026-10-29 H800 GPU 1 的 27B smoke（1024-token base、4 个 alternate 请求）：
@@ -124,6 +133,10 @@ hit rate 0.75，且每个 prefix hit 的 `reused_tokens` 必须等于上一轮 p
 （harness 会校验 writeback）。growth 的 hit/miss 样本长度不同，median 只用于观察
 on/off 趋势；逐请求时间在 JSON `samples` 里。hit 与 miss 分开统计，不把两者混成一个
 median；该 readout 不作为 regression 判据，也不足以单独决定 entry/budget 默认值。
+2026-10-29 的 growth budget sweep（1024 base、suffix 1024、4 请求）：0 → uncached
+median 7.36 s；4096/8192/32768 均为 prefix hit 3.18 s、miss 2.88 s、hit rate 0.75。
+该链只要求 cache 能放下上一轮 prompt，因此三档 budget 无差异；更长 prompt / 多热
+入口的 sweep 才能区分 8K 与 32K。
 
 以上 readout 读数替代了下面手写的历史数字；历史数字保留作为优化线索，不再作为
 regression 基线。

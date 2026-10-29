@@ -28,7 +28,23 @@ import bench  # noqa: E402
 
 DEFAULT_SERVER = bench.ROOT / "build-cuda-release" / "inference" / "instinct-server"
 DEFAULT_CACHE_TOKENS = 32768
+MAX_CACHE_TOKENS = 1 << 20  # mirrors --prefill-cache-tokens in the server
 CACHE_TAGS = ("hit", "prefix", "miss", "uncached", "ineligible")
+
+
+def parse_cache_budget(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("cache budget must be an integer")
+    if not 0 <= value <= MAX_CACHE_TOKENS:
+        raise argparse.ArgumentTypeError(
+            f"cache budget must be in [0, {MAX_CACHE_TOKENS}]")
+    return value
+
+
+def parse_cache_budgets(text: str) -> list[int]:
+    return [parse_cache_budget(value) for value in text.split(",")]
 
 
 def make_prompt(start: int, count: int) -> tuple[str, int]:
@@ -213,11 +229,15 @@ def main(argv=None) -> int:
                         default="alternate")
     parser.add_argument("--suffix-tokens", type=int,
                         help="growth step in tokens (default prompt-tokens)")
-    parser.add_argument("--cache-tokens", type=int,
-                        default=DEFAULT_CACHE_TOKENS,
-                        help="cache budget per variant")
+    parser.add_argument("--cache-tokens", type=parse_cache_budget, default=None,
+                        help="single cache budget (default 32768); "
+                             "conflicts with --cache-budgets")
     parser.add_argument("--compare-cache", action="store_true",
-                        help="run cache disabled (0) and the --cache-tokens budget")
+                        help="add a cache-disabled (0) variant")
+    parser.add_argument("--cache-budgets", type=parse_cache_budgets,
+                        help="comma-separated cache budgets to sweep, e.g. "
+                             "0,4096,32768 (0 disables); conflicts with "
+                             "--cache-tokens")
     parser.add_argument("--port", type=int, default=18180)
     parser.add_argument("--startup-timeout-s", type=float, default=180.0)
     parser.add_argument("--request-timeout-s", type=float, default=600.0)
@@ -228,6 +248,14 @@ def main(argv=None) -> int:
         parser.error("requests, prompt-tokens, n, and prefill-chunk must be positive")
     if args.suffix_tokens is not None and args.suffix_tokens <= 0:
         parser.error("suffix-tokens must be positive")
+    if args.cache_budgets is not None and args.cache_tokens is not None:
+        parser.error("--cache-tokens and --cache-budgets are mutually exclusive")
+    budgets = (args.cache_budgets if args.cache_budgets is not None
+               else [DEFAULT_CACHE_TOKENS if args.cache_tokens is None
+                     else args.cache_tokens])
+    if args.compare_cache:
+        budgets = [0, *budgets]
+    budgets = list(dict.fromkeys(budgets))
     if not args.server.is_file():
         parser.error(f"server not found: {args.server}")
     if not args.model.is_file():
@@ -250,8 +278,6 @@ def main(argv=None) -> int:
                        for index in range(args.requests)]
         else:
             prompts = [make_prompt(1, base)] * args.requests
-        budgets = ([0, args.cache_tokens] if args.compare_cache
-                   else [args.cache_tokens])
         variants = [
             run_variant(args, budget, prompts, args.port + offset, hardware)
             for offset, budget in enumerate(budgets)
