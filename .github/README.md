@@ -5,7 +5,7 @@
 | Job | Runner | Runs |
 |---|---|---|
 | `cpu` | `ubuntu-latest` (GitHub-hosted) | configure, build, `ctest` |
-| `gpu` | `[self-hosted, linux, gpu]` | `nvidia-smi` probe, Release build, `ctest --timeout 600` |
+| `gpu` | `[self-hosted, linux, gpu]` | `nvidia-smi` probe, Release build (benchmark E2E when the model exists), `ctest --timeout 600`, llama.cpp parity, smoke readout + gate |
 
 The GPU runner is this H800 machine. It must be registered by hand; the
 registration token is never written to the repo or to the transcript.
@@ -39,5 +39,5 @@ sudo ./svc.sh install "$USER" && sudo ./svc.sh start   # as a service
 
 - The `cpu` job stays on GitHub-hosted runners; only the slow/GPU work moves here.
 - Add the `cpu` label to this runner only if the GitHub-hosted path is unavailable.
-- The GPU job currently builds the same CPU-only tree; it exists to hold slow and
-  GPU-dependent steps as they land.
+- The GPU job builds CUDA plus the benchmark E2E reference when the 27B model is
+  present, then runs llama.cpp parity and the smoke readout + gate on GPU 1.

@@ -13,8 +13,8 @@ RSI P0（[`rsi/inference/README.md`](../../rsi/inference/README.md)）要求
 measure → store → parity → gate；[07](07-repo-layout.md) 的 I8/I9 要求每次 run 有
 manifest（commit/model/config/tier）且 promote 前过 parity + regression。当前已经落地
 measurement 侧的 suite、harness、contract schema、H800 GPU 1 的 smoke/standard
-baseline 与 CI smoke gate；`var/rsi/` 的 eval-result store 已落地，自动 propose、A/B
-与 promote/rollback 状态机仍不存在。
+baseline 与 CI smoke gate（parity + performance）；`var/rsi/` 的 eval-result store
+已落地，自动 propose、A/B 与 promote/rollback 状态机仍不存在。
 因此先把 measurement/readout 做成可复现的基础设施，再谈自动 propose。
 
 本文是 **analysis**：B0 baseline 已实测并提交；具体阈值仍需更多 run 后 review，未决项
@@ -168,8 +168,13 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
 
 ### 6. CI
 
-- `.github/workflows/ci.yml` 的 self-hosted GPU job 在 unit tests 后跑 smoke readout +
-  gate；main push blocking，PR advisory（`continue-on-error`），artifact 上传
+- `.github/workflows/ci.yml` 的 self-hosted GPU job 在 unit tests 后先跑
+  parity（`bench.py parity`，llama.cpp CPU reference），再把 parity artifact 以
+  `--parity` 传给 smoke readout + gate：artifact 存在时 gate 记 `parity=ok|failed`；
+  artifact 缺失时 readout 直接失败，不再静默降级为 `missing`。parity step 失败但已
+  写出 artifact 时 readout 仍运行（`!cancelled()`），以便 gate 留下 `parity=failed`。
+  模型不存在时 parity/readout 都跳过，也不构建 benchmark E2E。
+  main push blocking，PR advisory（`continue-on-error`），artifact 上传
   `benchmark/results/readout/`。job 级 `concurrency` 串行化同一 H800 host 的 benchmark。
 - CI 固定 `CUDA_VISIBLE_DEVICES=1`，与 B0 baseline 的 GPU UUID 对齐。27B GGUF 不进
   runner workspace：模型路径从 repo variable `INSTINCT_BENCH_MODEL` 读取；未设置时

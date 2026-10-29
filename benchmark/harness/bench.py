@@ -1263,6 +1263,9 @@ def command_run(args) -> int:
         fail(f"model not found: {args.model}", EXIT_SKIP)
     if not args.cli.is_file():
         fail(f"CLI not found: {args.cli}", EXIT_SKIP)
+    # Parse a supplied parity artifact before the expensive measurement so a
+    # missing or malformed file fails before the run.
+    parity = read_json(Path(args.parity)) if args.parity else None
     args.out.mkdir(parents=True, exist_ok=True)
     run, run_path = _execute_run(args, suite, args.tier, args.out)
     if run["status"] != "ok":
@@ -1270,7 +1273,6 @@ def command_run(args) -> int:
     if args.baseline is None:
         return EXIT_OK
     baseline = _load_baseline(Path(args.baseline))
-    parity = read_json(Path(args.parity)) if args.parity else None
     gate, code = evaluate_gate(run, baseline, allow_dirty=args.allow_dirty,
                                parity=parity)
     if gate["status"] == "needs-confirm" and args.confirm:
@@ -1513,7 +1515,12 @@ def command_parity(args) -> int:
     build = build_info(engine, Path(args.engine_build))
     env["MODEL_SHA256"] = model_sha
     entries = []
+    # Only the aggregate status feeds the gate; stop at the first failure so
+    # CI does not load the 27B model for the remaining entries.
+    stop = False
     for kind in ("logits", "generation"):
+        if stop:
+            break
         for entry in suite.get("parity", {}).get(kind, []):
             tokens = token_csv(prompt_tokens(entry["prompt"]))
             if kind == "logits":
@@ -1533,10 +1540,15 @@ def command_parity(args) -> int:
                                 "status": status,
                                 "exit_code": result.returncode,
                                 "log": str(log_path)})
+                if status != "pass":
+                    stop = True
+                    break
             except (OSError, subprocess.TimeoutExpired) as error:
                 entries.append({"id": entry["id"], "kind": kind,
                                 "status": "error", "error": str(error),
                                 "log": str(log_path)})
+                stop = True
+                break
     status = "ok" if entries and all(entry["status"] == "pass"
                                      for entry in entries) else "failed"
     parity = {"schema": PARITY_SCHEMA, "created_at": utc_now(),

@@ -88,8 +88,9 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 - B0 baseline 已由两次 clean run accept：`smoke` 与 `standard` 两个 tier 都在
   `baseline/expected-h800-qwen38-q4_0.json`（H800 GPU 1，2026-10-29；GPU 0 常驻外部
   `xinfer`）。
-- CI 的 GPU job 在 unit tests 后跑 smoke readout + gate；main blocking，PR advisory，
-  artifact 上传 `benchmark/results/readout/`。模型路径见 19 §6。
+- CI 的 GPU job 在 unit tests 后先跑 parity（`bench.py parity`，对照 llama.cpp
+  的 logits 与 greedy token 流），再把 parity 结果传给 smoke readout + gate；main
+  blocking，PR advisory，artifact 上传 `benchmark/results/readout/`。模型路径见 19 §6。
 - 当前 baseline（中位）：smoke 128/1K prefill 371.9/362.2 t/s、decode
   62.14/57.88 t/s；standard 1K/4K/32K prefill 361.0/332.2/190.9 t/s、decode
   57.82/43.77/13.48 t/s。

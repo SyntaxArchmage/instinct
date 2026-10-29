@@ -49,32 +49,66 @@ jobs:
     concurrency:
       group: instinct-gpu-h800
       cancel-in-progress: false
+    env:
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      CUDA_VISIBLE_DEVICES: "1"
+      INSTINCT_BENCH_MODEL: ${{ vars.INSTINCT_BENCH_MODEL }}
+      READOUT_DIR: benchmark/results/readout
     steps:
       - uses: actions/checkout@v4
       - name: Probe GPU
         run: nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+      - name: Resolve benchmark model
+        id: model
+        run: |
+          MODEL="${INSTINCT_BENCH_MODEL:-$HOME/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf}"
+          if [ -f "$MODEL" ]; then
+            echo "path=$MODEL" >> "$GITHUB_OUTPUT"
+            echo "benchmark=ON" >> "$GITHUB_OUTPUT"
+          else
+            echo "benchmark=OFF" >> "$GITHUB_OUTPUT"
+            echo "::warning::benchmark model not found at $MODEL; skipping llama.cpp parity and smoke readout"
+          fi
+      - name: Cache llama.cpp
+        if: steps.model.outputs.benchmark == 'ON'
+        uses: actions/cache@v4
+        with:
+          path: third_party/llama.cpp
+          key: llama-cpp-${{ hashFiles('benchmark/llama_cpp.ref') }}
+      - name: Fetch llama.cpp reference
+        if: steps.model.outputs.benchmark == 'ON'
+        run: CUDA=0 BUILD=0 benchmark/setup_llama_cpp.sh
       - name: Release build
         run: >-
           cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release
           -DINSTINCT_WITH_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90
+          -DINSTINCT_WITH_BENCHMARK=${{ steps.model.outputs.benchmark }}
+          -DINSTINCT_WITH_BENCHMARK_E2E=${{ steps.model.outputs.benchmark }}
       - name: Build
         run: cmake --build build
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure --timeout 600
+      - name: Numerical parity (llama.cpp)
+        if: steps.model.outputs.benchmark == 'ON'
+        # A PR's parity result is advisory; main is blocking.
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        env:
+          MODEL: ${{ steps.model.outputs.path }}
+        run: |
+          python3 benchmark/harness/bench.py parity \
+            --model "$MODEL" \
+            --engine-build build \
+            --bench-build build \
+            --backend cuda \
+            --out "$READOUT_DIR/parity.json"
       - name: Performance readout (smoke)
-        id: perf
+        # Run after a failed parity too, so the gate records parity=failed.
+        if: ${{ !cancelled() && steps.model.outputs.benchmark == 'ON' }}
         # A PR's perf result is advisory; main is blocking.
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         env:
-          CUDA_DEVICE_ORDER: PCI_BUS_ID
-          CUDA_VISIBLE_DEVICES: "1"
-          INSTINCT_BENCH_MODEL: ${{ vars.INSTINCT_BENCH_MODEL }}
+          MODEL: ${{ steps.model.outputs.path }}
         run: |
-          MODEL="${INSTINCT_BENCH_MODEL:-$HOME/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf}"
-          if [ ! -f "$MODEL" ]; then
-            echo "::warning::performance model not found at $MODEL; skipping smoke readout"
-            exit 0
-          fi
           python3 benchmark/harness/bench.py run \
             --tier smoke \
             --model "$MODEL" \
@@ -82,11 +116,12 @@ jobs:
             --build-dir build \
             --backend cuda \
             --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json \
-            --out benchmark/results/readout
+            --out "$READOUT_DIR" \
+            --parity "$READOUT_DIR/parity.json"
       - name: Upload performance readout
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: perf-readout-${{ github.run_id }}-${{ github.run_attempt }}
-          path: benchmark/results/readout
+          path: ${{ env.READOUT_DIR }}
           if-no-files-found: ignore

@@ -163,10 +163,13 @@ CHECK(diff.exact);
   llama.cpp 根目录并构建 `llama-logits`；它不是 standalone build，tools/tests/examples/
   server 默认 OFF，只强制 `GGML_CUDA=OFF`。
 - llama.cpp ref 固定在 `benchmark/llama_cpp.ref`，`setup_llama_cpp.sh` 默认读取它；
-  `BUILD=0` 只 fetch 源码，供 CI 的 CPU job 使用。
+  `BUILD=0` 只 fetch 源码，供 CI 的 CPU/GPU job 使用。
 - GPU 性能基线仍由 `baseline/llama_cpp.sh` 驱动已构建的 `llama-bench`。
 - CI：CPU job 先 `CUDA=0 BUILD=0 benchmark/setup_llama_cpp.sh`，再以
-  `-DINSTINCT_WITH_BENCHMARK=ON` 构建（只 ggml）并跑测试；E2E 需要模型权重，手动/本地开。
+  `-DINSTINCT_WITH_BENCHMARK=ON` 构建（只 ggml）并跑测试；GPU job 用同一 pin 的
+  llama.cpp source 以 `INSTINCT_WITH_BENCHMARK_E2E=ON` 构建 `llama-logits`，在
+  smoke readout 前跑 `bench.py parity` 并把结果传给 gate。模型不存在时 GPU job
+  跳过 parity/readout，也不构建 benchmark E2E。
   GPU job 负责 CUDA baseline。
 
 ### 6. 端到端 last-token logits parity
