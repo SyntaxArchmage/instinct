@@ -193,8 +193,18 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   时 clone source 的 state/logits，不重复 prefill；miss 时 prefill 一个 source 并写回。
   重复 `continuation=` key 表示同一 prompt 下的多个候选（上限 16）：
   prompt 只 prefill 一次，候选之间用 `save_state`/`restore_state` 回卷状态。单候选返回
-  `{"logprobs":[...],"total_logprob":...,"cancelled":false}`，多候选返回
-  `{"results":[<result>,...]}`；被 deadline/断连截断的 result 为 `"cancelled":true`。打分使用 raw model distribution，不接受 sampling
+  `{"logprobs":[...],"total_logprob":...,"cancelled":false,`
+  `"timings":{"cache_n":M,"prompt_n":N,"prompt_ms":F,`
+  `"scored_n":S,"scored_ms":G}}`，多候选返回
+  `{"results":[<result>,...],"timings":{...}}`；被 deadline/断连截断的 result 为
+  `"cancelled":true`。`cache_n` / `prompt_n` / `prompt_ms` 与 `/generate` 同义，
+  `scored_n` 是打分的 continuation token 数（含每个候选第一个由 prompt logits
+  直接打分、不 forward 的 token），`scored_ms` 是 `forward_all_logits`
+  的累计时间（不含 logsumexp、JSON 与 queue wait），因此
+  `scored_n / scored_ms` 不是可与 `/generate` 的 `predicted_n / predicted_ms`
+  直接比较的 throughput；多候选时 `timings` 是 request
+  总和，共享的 prompt 时间只计一次。prompt 阶段被取消时沿用 `/generate` 的口径：
+  counts 可能为 0，而 `prompt_ms` 仍记录已花时间。打分使用 raw model distribution，不接受 sampling
   参数；每个候选分别按 token 范围与 `prompt_len + continuation_len - 1` 校验，越界返回
   400。score task 没有 SSE；client 断连或 `timeout_ms` 通过 `ScoreRequest::cancel` 在
   prefill chunk、候选之间与 scoring chunk 之间取消，返回 `cancelled=true` 的部分结果。

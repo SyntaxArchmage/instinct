@@ -54,6 +54,8 @@ void check_scoring(const Model& model, const Config& config) {
     CHECK(result.has_value());
     CHECK(result->logprobs.size() == 3);
     CHECK(result->total_logprob() <= 0.0f);
+    CHECK(result->prefill_ns > 0);
+    CHECK(result->score_ns > 0);
 
     std::vector<std::int32_t> prefix(prompt, prompt + 2);
     double total = 0.0;
@@ -126,6 +128,9 @@ void check_batch(const Model& model, const Config& config) {
         instinct::frontend::score_continuations(model, batch, &error);
     CHECK(results.has_value());
     CHECK(results->size() == 2);
+    CHECK(results->front().prefill_ns > 0);   // shared prompt prefill
+    CHECK((*results)[1].prefill_ns == 0);
+    for (const auto& scored : *results) CHECK(scored.score_ns > 0);
 
     // Every batch entry must equal the standalone scorer for that continuation.
     for (std::size_t i = 0; i < results->size(); ++i) {
@@ -187,6 +192,8 @@ void check_prefilled_source(const Model& model, const Config& config) {
     const auto reused = score_continuation(model, request, &error, &*source);
     CHECK(reused.has_value());
     CHECK(reused->logprobs == expected->logprobs);
+    CHECK(reused->prefill_ns > 0);
+    CHECK(reused->score_ns > 0);
     CHECK(source->position() == 2);
     CHECK(source->tokens().empty());
 

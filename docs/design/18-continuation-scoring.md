@@ -100,9 +100,13 @@ clone。所有候选先整体校验（prompt 只扫一次），HTTP 与 frontend
 `GET|POST /score?tokens=<prompt>&continuation=<ids>[&continuation=...][&timeout_ms=0]`
 进入与
 `/generate` 相同的 FIFO 与单 executor（因此天然串行、共享 CUDA legacy default
-stream）。重复 `continuation=` 触发批量路径（上限 16）。wire 规则、response schema 与
-统计口径见 [16](16-serving-session.md)；本 topic 只定义打分语义：raw model
-distribution、不接受 sampling 参数。校验规则见 §2/§4，HTTP 只负责把错误映射成 400；模型失败返回 500；
+stream）。重复 `continuation=` 触发批量路径（上限 16）。响应带 request-level
+`timings`；字段、wire schema 与统计口径由 [16](16-serving-session.md) 拥有。
+打分特有的口径：`n` 个候选共享一次 prompt 准备；`scored_n` 含每个候选第一个
+“直接用 prompt logits 打分、不 forward”的 token，`scored_ms` 只累计
+`forward_all_logits`（logsumexp 在计时外），所以 `scored_n / scored_ms` 不是可与
+`/generate` 的 `predicted_n / predicted_ms` 直接比较的 throughput。本 topic 只定义
+打分语义：raw model distribution、不接受 sampling 参数。校验规则见 §2/§4，HTTP 只负责把错误映射成 400；模型失败返回 500；
 score task 没有 SSE；cancel 语义见 §2。
 
 ### 6. 测试
@@ -120,6 +124,8 @@ score task 没有 SSE；cancel 语义见 §2。
   字段。
 - prefilled source：exact source 与普通打分逐位一致；batch 共享同一 source；strict
   prefix 只 prefill suffix 且结果一致；非 prefix source 被拒绝；source 本身不被修改。
+- timing：成功打分的 `prefill_ns` / `score_ns` > 0；batch 的共享 prompt prefill 只
+  计入第一个候选（其余候选为 0），且每个候选的 `score_ns` > 0。
 
 ## Tradeoffs
 

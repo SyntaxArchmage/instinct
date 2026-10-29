@@ -146,6 +146,11 @@ struct ScoreResult {
     std::vector<float> logprobs;  // one per scored continuation token
     // True when request cancellation stopped scoring; logprobs are partial.
     bool cancelled = false;
+    // Prompt preparation (plain prefill or cache clone plus suffix prefill) and
+    // teacher-forced forward time for this continuation. A batch's shared
+    // prompt prefill is attributed to the first result.
+    std::uint64_t prefill_ns = 0;
+    std::uint64_t score_ns = 0;
 
     // Sum in double, so callers see the same value the scorer accumulated.
     float total_logprob() const {
@@ -155,9 +160,24 @@ struct ScoreResult {
     }
 };
 
-inline ScoreResult cancelled_score_result() {
+// Request-level timing and counts for one /score response. Prompt work includes
+// cache fill, clone, and suffix prefill; scored_n/scored_ns sum all candidates.
+// scored_n includes the first token scored from prompt logits without a
+// forward, and scored_ns excludes the per-row log-softmax, so the pair is not a
+// throughput rate. A prompt cancelled mid-prefill may leave prompt_n/cache_n at
+// 0 while prompt_ns still records the elapsed work.
+struct ScoreTimings {
+    std::uint32_t prompt_n = 0;  // prompt tokens forwarded this request
+    std::uint32_t cache_n = 0;   // prompt tokens reused without forwarding
+    std::uint32_t scored_n = 0;  // continuation tokens scored (first is free)
+    std::uint64_t prompt_ns = 0;
+    std::uint64_t scored_ns = 0;  // forward_all_logits time, no log-softmax
+};
+
+inline ScoreResult cancelled_score_result(std::uint64_t prefill_ns = 0) {
     ScoreResult result;
     result.cancelled = true;
+    result.prefill_ns = prefill_ns;
     return result;
 }
 

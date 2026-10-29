@@ -371,20 +371,31 @@ void check_score_query() {
     CHECK(!parse_score_query(too_many, &error).has_value());
     CHECK(error.find("too many continuations") != std::string::npos);
 
+    instinct::frontend::ScoreTimings timings;
+    timings.cache_n = 1;
+    timings.prompt_n = 2;
+    timings.scored_n = 3;
+    timings.prompt_ns = 1500000;
+    timings.scored_ns = 2400000;
+    const std::string score_timings =
+        "\"timings\":{\"cache_n\":1,\"prompt_n\":2,\"prompt_ms\":1.500,"
+        "\"scored_n\":3,\"scored_ms\":2.400}";
+
     instinct::frontend::ScoreResult raw;
     raw.logprobs = {0.0f, -1.5f};
-    CHECK(json_score_result(raw) ==
+    CHECK(json_score_result(raw, timings) ==
           "{\"logprobs\":[0,-1.5],\"total_logprob\":-1.5,"
-          "\"cancelled\":false}");
+          "\"cancelled\":false," + score_timings + "}");
 
     instinct::frontend::ScoreResult first;
     first.logprobs = {0.0f};
     instinct::frontend::ScoreResult second;
     second.logprobs = {-1.5f, -2.0f};
-    CHECK(instinct::frontend::json_score_results({first, second}) ==
+    CHECK(instinct::frontend::json_score_results({first, second}, timings) ==
           "{\"results\":[{\"logprobs\":[0],\"total_logprob\":0,"
           "\"cancelled\":false},{\"logprobs\":[-1.5,-2],"
-          "\"total_logprob\":-3.5,\"cancelled\":false}]}");
+          "\"total_logprob\":-3.5,\"cancelled\":false}]," +
+          score_timings + "}");
 }
 
 void check_penalty_query() {

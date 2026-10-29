@@ -750,60 +750,6 @@ std::function<bool()> make_cancel(std::shared_ptr<ResponseWriter> writer,
     };
 }
 
-template <typename ModelT>
-void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
-               const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
-               int prefill_chunk, ServerStats* stats,
-               const std::atomic<bool>* server_stopping,
-               std::optional<TaskClock::time_point> deadline,
-               PrefillCache<ModelT>* cache) {
-    ScoringStats counters(stats, query.tokens.size());
-    std::vector<instinct::frontend::ScoreContinuation> continuations;
-    continuations.reserve(query.continuations.size());
-    for (const auto& tokens : query.continuations) {
-        continuations.push_back({tokens.data(), static_cast<int>(tokens.size())});
-    }
-    instinct::frontend::ScoreBatchRequest request{
-        query.tokens.data(), static_cast<int>(query.tokens.size()),
-        continuations.data(), static_cast<int>(continuations.size()),
-        prefill_chunk};
-    request.cancel = make_cancel(writer, server_stopping, deadline);
-    std::string error;
-    try {
-        const instinct::frontend::Session<ModelT>* source = nullptr;
-        if (cache->eligible(query.tokens.size())) {
-            auto acquire = make_prefill_request(query.tokens, prefill_chunk);
-            acquire.cancel = request.cancel;
-            instinct::frontend::PrefillOutcome outcome =
-                instinct::frontend::PrefillOutcome::Failed;
-            source = acquire_prefilled_source(model, acquire, cache, stats, true,
-                                              &outcome, nullptr, &error);
-            if (outcome == instinct::frontend::PrefillOutcome::Failed) {
-                (void)writer->send(make_error(500, error, keep_alive));
-                return;
-            }
-            // Cancelled leaves source null; scoring's own cancel check returns
-            // the cancelled result (the disconnect/deadline predicate is sticky).
-        }
-        const auto results = instinct::frontend::score_continuations(
-            model, request, &error, source);
-        if (!results) {
-            (void)writer->send(make_error(500, error, keep_alive));
-            return;
-        }
-        counters.finish_samples(*results);
-        if (peer_abandoned(writer, server_stopping)) return;
-        const std::string body =
-            results->size() > 1
-                ? instinct::frontend::json_score_results(*results)
-                : instinct::frontend::json_score_result(results->front());
-        (void)writer->send(
-            make_response(200, "application/json", body, keep_alive));
-    } catch (const std::exception& exception) {
-        (void)writer->send(make_error(500, exception.what(), keep_alive));
-    }
-}
-
 // Aggregates per-result timing into one request-level timings object. The
 // cache acquisition time is server-side prompt preparation not visible to the
 // driver; for n>1 the shared internal prefill is already attributed to the
@@ -835,6 +781,81 @@ inline instinct::frontend::RequestTimings make_timings(
         timings.decode_steps += result.decode_steps;
     }
     return timings;
+}
+
+inline instinct::frontend::ScoreTimings make_timings(
+    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t acquire_ns,
+    const std::vector<instinct::frontend::ScoreResult>& results) {
+    instinct::frontend::ScoreTimings timings;
+    timings.cache_n = cache_n;
+    timings.prompt_n = static_cast<std::uint32_t>(prompt_len) - cache_n;
+    timings.prompt_ns = acquire_ns;
+    for (const auto& result : results) {
+        timings.prompt_ns += result.prefill_ns;
+        timings.scored_n += static_cast<std::uint32_t>(result.logprobs.size());
+        timings.scored_ns += result.score_ns;
+    }
+    return timings;
+}
+
+template <typename ModelT>
+void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
+               const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
+               int prefill_chunk, ServerStats* stats,
+               const std::atomic<bool>* server_stopping,
+               std::optional<TaskClock::time_point> deadline,
+               PrefillCache<ModelT>* cache) {
+    ScoringStats counters(stats, query.tokens.size());
+    std::vector<instinct::frontend::ScoreContinuation> continuations;
+    continuations.reserve(query.continuations.size());
+    for (const auto& tokens : query.continuations) {
+        continuations.push_back({tokens.data(), static_cast<int>(tokens.size())});
+    }
+    instinct::frontend::ScoreBatchRequest request{
+        query.tokens.data(), static_cast<int>(query.tokens.size()),
+        continuations.data(), static_cast<int>(continuations.size()),
+        prefill_chunk};
+    request.cancel = make_cancel(writer, server_stopping, deadline);
+    std::string error;
+    try {
+        const instinct::frontend::Session<ModelT>* source = nullptr;
+        AcquiredPrompt acquired;
+        std::uint64_t acquire_ns = 0;
+        if (cache->eligible(query.tokens.size())) {
+            auto acquire = make_prefill_request(query.tokens, prefill_chunk);
+            acquire.cancel = request.cancel;
+            instinct::frontend::PrefillOutcome outcome =
+                instinct::frontend::PrefillOutcome::Failed;
+            const auto acquire_started = TaskClock::now();
+            source = acquire_prefilled_source(model, acquire, cache, stats, true,
+                                              &outcome, &acquired, &error);
+            acquire_ns = instinct::frontend::elapsed_ns(acquire_started);
+            if (outcome == instinct::frontend::PrefillOutcome::Failed) {
+                (void)writer->send(make_error(500, error, keep_alive));
+                return;
+            }
+            // Cancelled leaves source null; scoring's own cancel check returns
+            // the cancelled result (the disconnect/deadline predicate is sticky).
+        }
+        const auto results = instinct::frontend::score_continuations(
+            model, request, &error, source);
+        if (!results) {
+            (void)writer->send(make_error(500, error, keep_alive));
+            return;
+        }
+        const auto timings = make_timings(query.tokens.size(), acquired.reused_tokens,
+                                          acquire_ns, *results);
+        counters.finish_samples(*results);
+        if (peer_abandoned(writer, server_stopping)) return;
+        const std::string body =
+            results->size() > 1
+                ? instinct::frontend::json_score_results(*results, timings)
+                : instinct::frontend::json_score_result(results->front(), timings);
+        (void)writer->send(
+            make_response(200, "application/json", body, keep_alive));
+    } catch (const std::exception& exception) {
+        (void)writer->send(make_error(500, exception.what(), keep_alive));
+    }
 }
 
 template <typename ModelT>

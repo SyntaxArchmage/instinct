@@ -844,12 +844,20 @@ inline void append_json_speculative(std::string& out,
 
 inline constexpr std::size_t kTimingsJsonBound = 192;
 
-inline void append_json_timings(std::string& out, const RequestTimings& timings) {
-    out += ",\"timings\":{\"cache_n\":";
-    out += std::to_string(timings.cache_n);
-    http_detail::append_json_uint(out, "prompt_n", timings.prompt_n);
+inline void append_json_prompt_timings(std::string& out, std::uint32_t cache_n,
+                                       std::uint32_t prompt_n,
+                                       std::uint64_t prompt_ns) {
+    out += "{\"cache_n\":";
+    out += std::to_string(cache_n);
+    http_detail::append_json_uint(out, "prompt_n", prompt_n);
     out += ",\"prompt_ms\":";
-    append_milliseconds(out, timings.prompt_ns);
+    append_milliseconds(out, prompt_ns);
+}
+
+inline void append_json_timings(std::string& out, const RequestTimings& timings) {
+    out += ",\"timings\":";
+    append_json_prompt_timings(out, timings.cache_n, timings.prompt_n,
+                               timings.prompt_ns);
     http_detail::append_json_uint(out, "predicted_n", timings.predicted_n);
     out += ",\"predicted_ms\":";
     append_milliseconds(out, timings.predicted_ns);
@@ -907,34 +915,55 @@ inline std::string json_generate_results(
     return out;
 }
 
-inline void append_json_score_result(std::string& out,
-                                     const ScoreResult& result) {
+inline void append_json_score_timings(std::string& out,
+                                      const ScoreTimings& timings) {
+    out += ",\"timings\":";
+    append_json_prompt_timings(out, timings.cache_n, timings.prompt_n,
+                               timings.prompt_ns);
+    http_detail::append_json_uint(out, "scored_n", timings.scored_n);
+    out += ",\"scored_ms\":";
+    append_milliseconds(out, timings.scored_ns);
+    out += '}';
+}
+
+inline std::size_t score_result_json_bound(const ScoreResult& result) {
+    return result.logprobs.size() * 16 + 64;
+}
+
+inline void append_json_score_result(std::string& out, const ScoreResult& result,
+                                     const ScoreTimings* timings = nullptr) {
     out += "{\"logprobs\":";
     append_json_float_array(out, result.logprobs);
     out += ",\"total_logprob\":";
     append_float(out, result.total_logprob());
-    out += result.cancelled ? ",\"cancelled\":true}" : ",\"cancelled\":false}";
+    out += result.cancelled ? ",\"cancelled\":true" : ",\"cancelled\":false";
+    if (timings != nullptr) append_json_score_timings(out, *timings);
+    out += '}';
 }
 
-inline std::string json_score_result(const ScoreResult& result) {
+inline std::string json_score_result(const ScoreResult& result,
+                                     const ScoreTimings& timings) {
     std::string out;
-    out.reserve(result.logprobs.size() * 16 + 64);
-    append_json_score_result(out, result);
+    out.reserve(score_result_json_bound(result) + kTimingsJsonBound);
+    append_json_score_result(out, result, &timings);
     return out;
 }
 
-inline std::string json_score_results(const std::vector<ScoreResult>& results) {
+inline std::string json_score_results(
+    const std::vector<ScoreResult>& results, const ScoreTimings& timings) {
     std::size_t size = 0;
     for (const auto& result : results) {
-        size += result.logprobs.size() * 16 + 64;
+        size += score_result_json_bound(result);
     }
     std::string out = "{\"results\":[";
-    out.reserve(size + 16);
+    out.reserve(size + 16 + kTimingsJsonBound);
     for (std::size_t i = 0; i < results.size(); ++i) {
         if (i != 0) out += ',';
         append_json_score_result(out, results[i]);
     }
-    out += "]}";
+    out += ']';
+    append_json_score_timings(out, timings);
+    out += '}';
     return out;
 }
 

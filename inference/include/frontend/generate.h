@@ -100,16 +100,18 @@ inline GenerateResult cancelled_speculative_result(std::uint64_t prefill_ns = 0)
 }
 
 // Stamps prompt-preparation time onto a decode result, if it has one.
-inline std::optional<GenerateResult> with_prefill_ns(
-    std::optional<GenerateResult> result, std::uint64_t prefill_ns) {
+template <typename Result>
+std::optional<Result> with_prefill_ns(std::optional<Result> result,
+                                      std::uint64_t prefill_ns) {
     if (result) result->prefill_ns = prefill_ns;
     return result;
 }
 
 // Attributes request-level prompt work (a shared cache fill or group prefill)
 // to the first result; summing results then gives the request's prompt time.
-inline void add_shared_prefill(std::vector<GenerateResult>& results,
-                               std::uint64_t prefill_ns) {
+template <typename Result>
+void add_shared_prefill(std::vector<Result>& results,
+                        std::uint64_t prefill_ns) {
     if (!results.empty()) results.front().prefill_ns += prefill_ns;
 }
 
