@@ -65,8 +65,10 @@ predicate，在每个 prefill chunk 之前与每个 decode step 之前检查；�
 token 也是 EOS 时按 EOS 处理。`generate_speculative_stream` / `generate_speculative`
 是 greedy-only 的 MTP draft driver，保持同样的 EOS/stop/streaming/cancel 语义与
 `StepResult.done`；它要求
-model 暴露 `Snapshot` 与 `speculative_step`（`Model`、`DeviceModel` 都有）。server
-可直接持有每 request 一个 Session 以使用 chunked prefill 与 step 级控制。
+model 暴露 `Snapshot` 与 `speculative_step`（`Model`、`DeviceModel` 都有）。
+`GenerateRequest::speculative` 在 `generate`/`generate_stream` 的共享入口选择该
+driver；`generate_samples(n>1)` 明确拒绝。server 可直接持有每 request 一个 Session
+以使用 chunked prefill 与 step 级控制。
 
 ### 3. CLI
 
@@ -96,6 +98,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
                   [&penalty_last_n=0][&penalty_repeat=1][&penalty_freq=0]
                   [&penalty_present=0][&n=1]
                   [&eos=<GGUF EOS>][&stop=id,id][&timeout_ms=0][&stream=0]
+                  [&speculative=0]
 ```
 
 - query 值是明文数字/逗号列表，不做 percent-decoding；POST body 只在 target 的 query
@@ -144,6 +147,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   prefill chunk、候选之间与 scoring chunk 之间取消，返回 `cancelled=true` 的部分结果。
   client 断连时不写响应；deadline 命中且 client 在线时返回部分 `results`，计入
   `score_cancelled`。
+- `speculative=1` 走 §2 的 greedy MTP draft 路径；非 greedy、`n>1` 在解析期返回 400。
+  logprobs 按现有 MTP 接口固定为 0；stream 可与其他 SSE 参数组合。
 - `n=1..16` 是 group sampling（best-of-n / GRPO rollout）：server 调用
   `generate_samples()` 串行跑 n 个独立 generation，sample i 使用 `seed + i`，因此固定
   seed 可复现整组。`n>1` 要求 temperature > 0（temperature 0 会重复同一 argmax，

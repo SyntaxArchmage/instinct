@@ -369,6 +369,7 @@ struct GenerateQuery {
     int samples = 1;
     int timeout_ms = 0;  // 0 disables; measured from admission
     bool stream = false;
+    bool speculative = false;  // greedy MTP draft; logprobs are reported as 0
     std::vector<std::int32_t> stop_tokens;
 };
 
@@ -395,6 +396,7 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
     bool samples_seen = false;
     bool timeout_seen = false;
     bool stream_seen = false;
+    bool speculative_seen = false;
     bool stop_seen = false;
 
     auto set_error = [&](const char* message) {
@@ -403,6 +405,12 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
     auto fail = [&](const char* message) {
         set_error(message);
         return false;
+    };
+    auto parse_flag = [](std::string_view value, bool* out) {
+        long parsed = 0;
+        if (!parse_integer(value, 0, 1, &parsed)) return false;
+        *out = parsed != 0;
+        return true;
     };
     if (!for_each_query_pair(
             query, error, [&](std::string_view key, std::string_view value) -> bool {
@@ -536,11 +544,15 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
                 } else if (key == "stream") {
                     if (stream_seen) return fail("duplicate stream");
                     stream_seen = true;
-                    long parsed = 0;
-                    if (!parse_integer(value, 0, 1, &parsed)) {
+                    if (!parse_flag(value, &result.stream)) {
                         return fail("invalid stream");
                     }
-                    result.stream = parsed != 0;
+                } else if (key == "speculative") {
+                    if (speculative_seen) return fail("duplicate speculative");
+                    speculative_seen = true;
+                    if (!parse_flag(value, &result.speculative)) {
+                        return fail("invalid speculative");
+                    }
                 } else {
                     return fail("unknown query key");
                 }
@@ -556,8 +568,16 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
         set_error("stream does not support n > 1");
         return std::nullopt;
     }
+    if (result.samples > 1 && result.speculative) {
+        set_error("speculative does not support n > 1");
+        return std::nullopt;
+    }
     if (result.samples > 1 && !supports_group_sampling(result.sampling)) {
         set_error("n > 1 requires temperature > 0");
+        return std::nullopt;
+    }
+    if (result.speculative && !is_greedy(result.sampling)) {
+        set_error("speculative requires greedy sampling");
         return std::nullopt;
     }
     return result;

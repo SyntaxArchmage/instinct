@@ -514,6 +514,23 @@ void check_speculative_generate(const Model& model) {
     CHECK(spec->tokens == plain->tokens);
     CHECK(spec->finish_reason == plain->finish_reason);
 
+    // GenerateRequest::speculative routes the shared wrappers to the MTP path.
+    auto routed = plain_request;
+    routed.speculative = true;
+    const auto routed_result = instinct::frontend::generate(model, routed, &error);
+    CHECK(routed_result.has_value());
+    CHECK(routed_result->tokens == spec->tokens);
+    int routed_calls = 0;
+    const auto routed_stream = instinct::frontend::generate_stream(
+        model, routed,
+        [&](const instinct::frontend::StepResult&) {
+            ++routed_calls;
+            return true;
+        },
+        &error);
+    CHECK(routed_stream.has_value());
+    CHECK(routed_calls == static_cast<int>(spec->tokens.size()));
+
     // Odd max_new_tokens takes the final single-token path.
     auto odd_request = plain_request;
     odd_request.max_new_tokens = 3;
@@ -533,6 +550,9 @@ void check_speculative_generate(const Model& model) {
     sampling_request.sampling.temperature = 0.7f;
     CHECK(!instinct::frontend::generate_speculative(model, sampling_request, &error));
     CHECK(error.find("greedy") != std::string::npos);
+    sampling_request.speculative = true;
+    CHECK(!instinct::frontend::generate_samples(model, sampling_request, 2, &error));
+    CHECK(error.find("speculative") != std::string::npos);
 
     // EOS is included and stops the step; a cancelled callback is not EOS.
     auto eos_request = plain_request;

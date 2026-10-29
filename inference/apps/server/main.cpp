@@ -77,7 +77,7 @@ void usage() {
         "endpoints:\n"
         "  GET /health\n"
         "  GET /stats\n"
-        "  GET|POST /generate?tokens=1,2&max_new_tokens=8[&stream=1]\n"
+        "  GET|POST /generate?tokens=1,2&max_new_tokens=8[&stream=1][&speculative=1]\n"
         "  GET|POST /score?tokens=1,2&continuation=3,4\n");
 }
 
@@ -333,6 +333,7 @@ inline instinct::frontend::GenerateRequest make_request(
         query.tokens.data(), static_cast<int>(query.tokens.size()),
         query.max_new_tokens, query.eos_token, query.sampling, prefill_chunk};
     request.stop_tokens = query.stop_tokens;
+    request.speculative = query.speculative;
     return request;
 }
 
@@ -586,8 +587,8 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
     bool stream_started = false;
     try {
         if (!query.stream) {
-            // n == 1 is a one-element group, so both paths share generation,
-            // stats and error handling; only the response envelope differs.
+            // n == 1 is a one-element group, so all requests share the stats
+            // and response envelope; GenerateRequest carries the strategy.
             const auto results = instinct::frontend::generate_samples(
                 model, request, query.samples, &error);
             if (!results) {
@@ -612,13 +613,12 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
         stream_started = true;
         std::string event;
         event.reserve(64);
+        const auto on_token = [&](const StepResult& step) {
+            instinct::frontend::append_sse_token_event(event, step);
+            return writer->send(std::move(event));
+        };
         const auto result = instinct::frontend::generate_stream(
-            model, request,
-            [&](const StepResult& step) {
-                instinct::frontend::append_sse_token_event(event, step);
-                return writer->send(std::move(event));
-            },
-            &error);
+            model, request, on_token, &error);
         if (!result) {
             std::fprintf(stderr, "stream failed: %s\n", error.c_str());
             (void)writer->send("data: {\"error\":\"generation failed\"}\n\n");

@@ -71,8 +71,20 @@ void check_valid_query() {
     CHECK(with_stop.has_value());
     CHECK(with_stop->stop_tokens == std::vector<std::int32_t>({7, 9}));
 
+    const auto speculative =
+        parse_generate_query("tokens=5&speculative=1", 11, &error);
+    CHECK(speculative.has_value());
+    CHECK(speculative->speculative);
+    CHECK(!speculative->stream);
+    const auto speculative_stream =
+        parse_generate_query("tokens=5&speculative=1&stream=1", 11, &error);
+    CHECK(speculative_stream.has_value());
+    CHECK(speculative_stream->speculative);
+    CHECK(speculative_stream->stream);
+
     const auto defaults = parse_generate_query("tokens=5", 11, &error);
     CHECK(defaults.has_value());
+    CHECK(!defaults->speculative);
     CHECK(defaults->tokens == std::vector<std::int32_t>({5}));
     CHECK(defaults->max_new_tokens == 1);
     CHECK(defaults->eos_token == 11);
@@ -377,6 +389,14 @@ void check_invalid_queries() {
         "tokens=1&seed=-1",
         "tokens=1&eos=-2",
         "tokens=1&stream=2",
+        "tokens=1&speculative=2",
+        "tokens=1&speculative=1&speculative=1",
+        "tokens=1&speculative=1&temperature=1",
+        "tokens=1&speculative=1&top_k=1",
+        "tokens=1&speculative=1&min_p=0.1",
+        "tokens=1&speculative=1&penalty_last_n=1",
+        "tokens=1&speculative=1&logit_bias=1:0.5",
+        "tokens=1&speculative=1&n=2&temperature=1",
         "tokens=1&stop=",
         "tokens=1&stop=-1",
         "tokens=1&stop=1&stop=2",

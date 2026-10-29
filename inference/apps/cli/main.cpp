@@ -362,6 +362,7 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         static_cast<std::int32_t>(options.eos_token), sampling,
         static_cast<int>(options.prefill_chunk)};
     request.stop_tokens = options.stop_ids;
+    request.speculative = options.speculative;
     const auto print_result = [&](const instinct::frontend::GenerateResult& result) {
         print_ids("tokens", result.tokens);
         std::printf("\n");
@@ -394,10 +395,7 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         return !options.stream || print_step(step);
     };
     const std::optional<instinct::frontend::GenerateResult> result =
-        options.speculative
-            ? instinct::frontend::generate_speculative_stream(model, request, sink,
-                                                              &error)
-            : instinct::frontend::generate_stream(model, request, sink, &error);
+        instinct::frontend::generate_stream(model, request, sink, &error);
     if (!result) {
         std::fprintf(stderr, "generate: %s\n", error.c_str());
         return 1;

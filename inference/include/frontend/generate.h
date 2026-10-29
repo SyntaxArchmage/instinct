@@ -61,6 +61,9 @@ struct GenerateRequest {
     // Extra stop tokens; the matching token is included in the result and
     // reports FinishReason::Stop (EOS wins when both match).
     std::vector<std::int32_t> stop_tokens{};
+    // Greedy MTP draft strategy. generate_stream dispatches it once; group
+    // sampling rejects it because every sample would follow the same draft.
+    bool speculative = false;
 };
 
 inline bool validate_request(const GenerateRequest& request, std::string* error) {
@@ -143,6 +146,11 @@ std::optional<GenerateResult> decode_prefilled(Session<ModelT>& session,
     return result;
 }
 
+template <typename ModelT, typename OnToken>
+std::optional<GenerateResult> generate_speculative_stream(
+    const ModelT& model, const GenerateRequest& request, OnToken&& on_token,
+    std::string* error = nullptr);
+
 // Streams each generated token through on_token as soon as it is sampled.
 // Returning false from the callback stops generation; the result's
 // finish_reason is Cancelled unless the token also ended the sequence.
@@ -153,6 +161,10 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
                                               const GenerateRequest& request,
                                               OnToken&& on_token,
                                               std::string* error = nullptr) {
+    if (request.speculative) {
+        return generate_speculative_stream(
+            model, request, std::forward<OnToken>(on_token), error);
+    }
     if (!validate_request(request, error)) return std::nullopt;
     if (request.cancel && request.cancel()) return cancelled_result();
     auto session = make_session(model, request, request.sampling, error);
@@ -176,7 +188,7 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
 template <typename ModelT, typename OnToken>
 std::optional<GenerateResult> generate_speculative_stream(
     const ModelT& model, const GenerateRequest& request, OnToken&& on_token,
-    std::string* error = nullptr) {
+    std::string* error) {
     if (!validate_request(request, error)) return std::nullopt;
     if (!is_greedy(request.sampling)) {
         if (error != nullptr) {
@@ -304,6 +316,10 @@ std::optional<std::vector<GenerateResult>> generate_samples(
     }
     if (samples > 1 && !supports_group_sampling(request.sampling)) {
         if (error != nullptr) *error = "samples > 1 requires temperature > 0";
+        return std::nullopt;
+    }
+    if (samples > 1 && request.speculative) {
+        if (error != nullptr) *error = "speculative does not support samples > 1";
         return std::nullopt;
     }
     if (!validate_request(request, error)) return std::nullopt;
