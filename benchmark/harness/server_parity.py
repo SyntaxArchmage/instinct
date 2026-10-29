@@ -61,42 +61,34 @@ def parse_f32(data: bytes) -> list[float]:
     return parse_vec(data, "f", "score stream")
 
 
-def cli_dump(cli: Path, model: Path, extra_args: list[str],
-             out_flag: str, dump_name: str, timeout_s: float) -> bytes:
+def cli_dumps(cli: Path, model: Path, tokens_csv: str, max_new_tokens: int,
+              continuation_csvs: list[str], backend: str, prefill_chunk: int,
+              timeout_s: float) -> tuple[list[int], list[list[float]]]:
+    want_scores = bool(continuation_csvs)
     with tempfile.TemporaryDirectory() as directory:
-        out_path = Path(directory) / dump_name
-        command = [str(cli), "--model", str(model), *extra_args,
-                   out_flag, str(out_path)]
+        tokens_path = Path(directory) / "tokens.i32"
+        scores_path = Path(directory) / "scores.f32"
+        command = [
+            str(cli), "--model", str(model), "--tokens", tokens_csv,
+            "--max-new-tokens", str(max_new_tokens), "--eos", "-1",
+            "--tokens-out", str(tokens_path),
+        ]
+        for continuation in continuation_csvs:
+            command += ["--score", continuation]
+        if want_scores:
+            command += ["--score-out", str(scores_path)]
+        command += ["--backend", backend, "--prefill-chunk",
+                    str(prefill_chunk)]
         result = subprocess.run(command, capture_output=True, text=True,
                                 timeout=timeout_s)
         if result.returncode != 0:
             bench.fail(f"instinct-cli failed ({result.returncode}): "
                        f"{(result.stderr or result.stdout)[-400:]}",
                        bench.EXIT_PARTIAL)
-        return out_path.read_bytes()
-
-
-def cli_tokens(cli: Path, model: Path, tokens_csv: str, max_new_tokens: int,
-               backend: str, prefill_chunk: int,
-               timeout_s: float) -> list[int]:
-    data = cli_dump(cli, model, [
-        "--tokens", tokens_csv,
-        "--max-new-tokens", str(max_new_tokens), "--eos", "-1",
-        "--backend", backend, "--prefill-chunk", str(prefill_chunk),
-    ], "--tokens-out", "tokens.i32", timeout_s)
-    return parse_i32(data)
-
-
-def cli_scores(cli: Path, model: Path, tokens_csv: str,
-               continuation_csvs: list[str], backend: str, prefill_chunk: int,
-               timeout_s: float) -> list[list[float]]:
-    extra_args = ["--tokens", tokens_csv]
-    for continuation in continuation_csvs:
-        extra_args += ["--score", continuation]
-    extra_args += ["--backend", backend,
-                   "--prefill-chunk", str(prefill_chunk)]
-    values = parse_f32(cli_dump(
-        cli, model, extra_args, "--score-out", "scores.f32", timeout_s))
+        tokens = parse_i32(tokens_path.read_bytes())
+        if not want_scores:
+            return tokens, []
+        values = parse_f32(scores_path.read_bytes())
     lengths = [len(bench.parse_csv_tokens(continuation))
                for continuation in continuation_csvs]
     if len(values) != sum(lengths):
@@ -107,7 +99,7 @@ def cli_scores(cli: Path, model: Path, tokens_csv: str,
     for length in lengths:
         frames.append(values[offset:offset + length])
         offset += length
-    return frames
+    return tokens, frames
 
 
 def server_tokens(port: int, tokens_csv: str, max_new_tokens: int,
@@ -289,18 +281,15 @@ def main(argv=None) -> int:
                             if len(score_csvs) > 1 else None)
         finally:
             bench.stop_server(process)
-        cli_stream = cli_tokens(cli_binary, args.model, tokens_csv,
-                                args.max_new_tokens, args.backend,
-                                args.prefill_chunk, args.request_timeout_s)
+        cli_stream, cli_candidates = cli_dumps(
+            cli_binary, args.model, tokens_csv, args.max_new_tokens,
+            score_csvs, args.backend, args.prefill_chunk,
+            args.request_timeout_s)
         mtp_modes = {name for name, _, speculative in TRANSPORTS if speculative}
         modes, passed = evaluate_transports(server_samples, cli_stream,
                                             args.max_new_tokens, mtp_modes)
         score_result = None
         if score_csvs and passed:
-            cli_candidates = cli_scores(cli_binary, args.model, tokens_csv,
-                                        score_csvs, args.backend,
-                                        args.prefill_chunk,
-                                        args.request_timeout_s)
             score_result, score_passed = evaluate_score_run(
                 server_logprobs, server_batch, cli_candidates)
             passed = passed and score_passed

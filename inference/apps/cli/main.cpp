@@ -312,7 +312,7 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         for (const float logprob : logprobs) std::printf(" %.6f", logprob);
     };
     std::string error;
-    if (!options.score_continuations.empty()) {
+    const auto run_scoring = [&]() -> bool {
         print_ids("prompt", tokens);
         std::printf("\n");
         const bool multiple = options.score_continuations.size() > 1;
@@ -328,7 +328,7 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
                 instinct::frontend::score_continuation(model, request, &error);
             if (!result) {
                 std::fprintf(stderr, "score: %s\n", error.c_str());
-                return 1;
+                return false;
             }
             if (multiple) std::printf("candidate %zu:\n", index);
             print_ids("continuation", continuation);
@@ -343,9 +343,13 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         if (options.score_out != nullptr &&
             !write_raw(options.score_out, dump.data(),
                        dump.size() * sizeof(float))) {
-            return 1;
+            return false;
         }
-        return 0;
+        return true;
+    };
+    if (!options.score_continuations.empty() &&
+        options.tokens_out == nullptr) {
+        return run_scoring() ? 0 : 1;
     }
     if (options.logits_out != nullptr) {
         // Same chunked-prefill path as generation, so parity runs cover the
@@ -424,6 +428,9 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         }
         std::printf("tokens: %zu ids -> %s\n", result->tokens.size(),
                     options.tokens_out);
+        if (!options.score_continuations.empty()) {
+            return run_scoring() ? 0 : 1;
+        }
         return 0;
     }
 
@@ -623,15 +630,27 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: --score-out requires --score\n");
         return 2;
     }
-    if (!options.score_continuations.empty() &&
-        (options.stream || options.max_new_tokens != 1 || options.samples != 1 ||
-         options.logits_out != nullptr || options.tokens_out != nullptr ||
-         options.benchmark_steps > 0 || options.speculative || options.seed != 0 ||
-         eos_set || !options.stop_ids.empty() ||
-         !instinct::frontend::is_greedy(sampling_params(options)))) {
-        std::fprintf(stderr,
-                     "error: --score is exclusive with generation/sampling options\n");
-        return 2;
+    // Scoring reads the raw distribution, so it rejects output/sampling modes
+    // it cannot honor. With --tokens-out, generation knobs are owned by the
+    // canonical tokens-out rules below; without it, score-only stays strict.
+    if (!options.score_continuations.empty()) {
+        if (options.stream || options.samples != 1 ||
+            options.logits_out != nullptr || options.benchmark_steps > 0 ||
+            !instinct::frontend::is_greedy(sampling_params(options))) {
+            std::fprintf(stderr,
+                         "error: --score rejects stream, grouped samples, "
+                         "logits/benchmark output, and non-greedy sampling\n");
+            return 2;
+        }
+        if (options.tokens_out == nullptr &&
+            (options.speculative || options.seed != 0 ||
+             !options.stop_ids.empty() || options.max_new_tokens != 1 ||
+             eos_set)) {
+            std::fprintf(stderr,
+                         "error: --score is exclusive with generation options "
+                         "unless --tokens-out is used\n");
+            return 2;
+        }
     }
     // --tokens-out pins temperature to 0 (greedy) for the parity dump, so the
     // knobs that only matter for sampling are rejected rather than ignored.

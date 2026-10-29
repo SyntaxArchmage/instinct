@@ -15,14 +15,18 @@ import bench  # noqa: E402
 import server_parity  # noqa: E402
 
 
-def fake_cli(directory: str, flag: str, code: str, values: list) -> Path:
+def fake_cli(directory: str) -> Path:
     path = Path(directory) / "fake-cli"
     path.write_text(
         "#!/usr/bin/env python3\n"
         "import struct, sys\n"
-        f"out = sys.argv[sys.argv.index('{flag}') + 1]\n"
-        f"open(out, 'wb').write(struct.pack('<{len(values)}{code}', "
-        f"*{values!r}))\n")
+        "argv = sys.argv\n"
+        "tokens = argv[argv.index('--tokens-out') + 1]\n"
+        "open(tokens, 'wb').write(struct.pack('<3i', 4, 5, 6))\n"
+        "if '--score-out' in argv:\n"
+        "    scores = argv[argv.index('--score-out') + 1]\n"
+        "    open(scores, 'wb').write("
+        "struct.pack('<4f', -1.5, -2.5, -3.5, -4.5))\n")
     path.chmod(0o755)
     return path
 
@@ -47,24 +51,23 @@ class ParseF32Test(unittest.TestCase):
             server_parity.parse_f32(b"\x01\x02\x03")
 
 
-class CliTokensTest(unittest.TestCase):
-    def test_reads_tokens_out(self):
+class CliDumpsTest(unittest.TestCase):
+    def test_reads_tokens_and_slices_scores(self):
         with tempfile.TemporaryDirectory() as directory:
-            fake = fake_cli(directory, "--tokens-out", "i", [4, 5, 6])
-            tokens = server_parity.cli_tokens(
-                fake, Path("model.gguf"), "1,2", 3, "cpu", 128, 30.0)
-        self.assertEqual(tokens, [4, 5, 6])
-
-
-class CliScoresTest(unittest.TestCase):
-    def test_slices_scores_by_continuation_length(self):
-        with tempfile.TemporaryDirectory() as directory:
-            fake = fake_cli(directory, "--score-out", "f",
-                            [-1.5, -2.5, -3.5, -4.5])
-            scores = server_parity.cli_scores(
-                fake, Path("model.gguf"), "1,2", ["3,4", "5,6"], "cpu", 128,
+            fake = fake_cli(directory)
+            tokens, scores = server_parity.cli_dumps(
+                fake, Path("model.gguf"), "1,2", 3, ["3,4", "5,6"], "cpu", 128,
                 30.0)
+        self.assertEqual(tokens, [4, 5, 6])
         self.assertEqual(scores, [[-1.5, -2.5], [-3.5, -4.5]])
+
+    def test_without_score_continuations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = fake_cli(directory)
+            tokens, scores = server_parity.cli_dumps(
+                fake, Path("model.gguf"), "1,2", 3, [], "cpu", 128, 30.0)
+        self.assertEqual(tokens, [4, 5, 6])
+        self.assertEqual(scores, [])
 
 
 class ServerTokensTest(unittest.TestCase):

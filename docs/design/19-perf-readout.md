@@ -181,9 +181,10 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   nonstream、SSE、`speculative=1` 与 `speculative=1&stream=1` 四条生成路径。
   nonstream/SSE 共享 `generate()`；speculative 两路按 [11](11-prefill-forward.md)
   的 MTP「验证后重放」契约必须输出同一 greedy 流，并断言 draft counters > 0。
-  同一 entry 的 `score` 配置要求 ≥2 个 continuation：CLI 单进程重复 `--score`
-  为每个候选输出 headerless f32（按 continuation 长度切分）；每个候选的 single
-  与 batch `/score` 都直接对 CLI frame 比较（JSON 值 cast 回 f32 后逐值相等），
+  同一 entry 的 `score` 配置要求 ≥2 个 continuation：每个 entry 只起一次 CLI，
+  同一次进程里用 `--tokens-out` 产出 generation reference、用重复 `--score` 为
+  每个候选输出 headerless f32（按 continuation 长度切分）；每个候选的 single 与
+  batch `/score` 都直接对 CLI frame 比较（JSON 值 cast 回 f32 后逐值相等），
   readout 按候选记录 `single`/`batch`。它作为 parity 的第一个 kind 执行，verdict
   汇总进 `parity.json`；它是 deterministic check，但仍沿用 parity step 的
   main blocking / PR advisory 策略，不单独定义第二种 blocking class。

@@ -80,9 +80,11 @@ std::optional<std::vector<ScoreResult>> score_continuations(
 每个 token 的 logprob 与 total；每个 `--score` 是一个独立候选，走 single-path
 `score_continuation`。`--score-out FILE` 按候选顺序写 headerless little-endian f32，
 长度由 consumer 按 continuation token 数切分（与 `--tokens-out`/`--logits-out`
-的 raw-dump 契约一致）。`--score` 与 generation/sampling options 互斥（stream、
-samples、logits/tokens dump、benchmark、speculative、seed、EOS、stop、非 greedy
-采样参数），避免静默忽略。`--prefill-chunk` 仍生效。
+的 raw-dump 契约一致）。`--score` 可与 `--tokens-out` 组合：generation 先走 canonical tokens-out 路径
+（其 greedy/stop/penalties 规则不变）并写 dump，然后继续逐候选 scoring，共用
+一次 model load。无 `--tokens-out` 时 score-only 仍拒绝 generation 参数
+（`max_new_tokens`/EOS/speculative/seed/stop）。`--score` 本身拒绝 stream、
+`samples>1`、logits/benchmark 输出与非 greedy 采样。`--prefill-chunk` 仍生效。
 
 ### 4. 批量打分
 
