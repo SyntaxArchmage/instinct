@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15,11 +16,12 @@ import server_compare  # noqa: E402
 
 
 def sample(tokens, *, prompt_n=1024, prompt_ms=2.0, predicted_n=4,
-           predicted_ms=100.0, wall_s=0.2):
+           predicted_ms=100.0, wall_s=0.2, ttft_s=None):
     return {
         "tokens": tokens,
         "finish_reason": "max_tokens",
         "wall_s": wall_s,
+        "ttft_s": ttft_s,
         "prompt_n": prompt_n,
         "prompt_ms": prompt_ms,
         "predicted_n": predicted_n,
@@ -53,6 +55,12 @@ class RequestBodyTest(unittest.TestCase):
         self.assertTrue(body["ignore_eos"])
         self.assertFalse(body["stream"])
 
+    def test_stream_bodies(self):
+        self.assertTrue(server_compare.instinct_body("1,2", 8, stream=True)
+                        .endswith(b"&stream=1"))
+        self.assertTrue(json.loads(
+            server_compare.llama_body([1, 2], 8, stream=True))["stream"])
+
 
 class SampleTest(unittest.TestCase):
     def test_instinct_sample_reads_tokens_and_timings(self):
@@ -84,6 +92,51 @@ class SampleTest(unittest.TestCase):
                          "http://127.0.0.1:18181/completion")
         self.assertEqual(request.call_args.kwargs["headers"],
                          {"Content-Type": "application/json"})
+
+    def test_instinct_stream_collects_tokens_and_finish(self):
+        events = [
+            (time.monotonic(), {"token": 4, "logprob": 0.0, "done": False}),
+            (time.monotonic(), {"token": 5, "logprob": 0.0, "done": True}),
+            (time.monotonic(),
+             {"finish_reason": "max_tokens",
+              "timings": {"prompt_n": 8, "prompt_ms": 4.0, "predicted_n": 2,
+                          "predicted_ms": 10.0, "decode_steps": 1}}),
+        ]
+        with mock.patch.object(bench, "http_sse", return_value=iter(events)):
+            result = server_compare.sample_instinct_stream(18181, b"body", 5.0)
+        self.assertEqual(result["tokens"], [4, 5])
+        self.assertEqual(result["finish_reason"], "max_tokens")
+        self.assertEqual(result["decode_steps"], 1)
+        self.assertIsNotNone(result["ttft_s"])
+
+    def test_instinct_stream_requires_finish_event(self):
+        events = [(time.monotonic(), {"token": 4, "logprob": 0.0,
+                                      "done": False})]
+        with mock.patch.object(bench, "http_sse", return_value=iter(events)):
+            with self.assertRaises(bench.BenchError):
+                server_compare.sample_instinct_stream(18181, b"body", 5.0)
+
+    def test_llama_stream_ignores_empty_final_tokens(self):
+        events = [
+            (time.monotonic(), {"tokens": [4], "stop": False}),
+            (time.monotonic(), {"tokens": [5], "stop": False}),
+            (time.monotonic(),
+             {"tokens": [], "stop": True, "stop_type": "limit",
+              "timings": {"prompt_n": 8, "prompt_ms": 4.0, "predicted_n": 2,
+                          "predicted_ms": 10.0}}),
+        ]
+        with mock.patch.object(bench, "http_sse", return_value=iter(events)):
+            result = server_compare.sample_llama_stream(18181, b"{}", 5.0)
+        self.assertEqual(result["tokens"], [4, 5])
+        self.assertEqual(result["finish_reason"], "limit")
+        self.assertEqual(result["decode_steps"], 1)
+        self.assertIsNotNone(result["ttft_s"])
+
+    def test_llama_stream_requires_stop_event(self):
+        events = [(time.monotonic(), {"tokens": [4], "stop": False})]
+        with mock.patch.object(bench, "http_sse", return_value=iter(events)):
+            with self.assertRaises(bench.BenchError):
+                server_compare.sample_llama_stream(18181, b"{}", 5.0)
 
 
 class SummarizeTest(unittest.TestCase):

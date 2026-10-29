@@ -414,16 +414,40 @@ def build_info(cli: Path, build_dir: Path | None) -> dict:
     return info
 
 
-def http_request(url: str, timeout: float, body: bytes | None = None,
-                 headers: dict | None = None) -> tuple[int, bytes]:
+def _open(url: str, timeout: float, body: bytes | None,
+          headers: dict | None):
     request = urllib.request.Request(
         url, data=body, method="POST" if body is not None else "GET",
         headers=headers or {})
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+def http_request(url: str, timeout: float, body: bytes | None = None,
+                 headers: dict | None = None) -> tuple[int, bytes]:
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open(url, timeout, body, headers) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as error:
         return error.code, error.read()
+
+
+# Yields (arrival, payload) for each server-sent event. The arrival timestamp
+# is taken before JSON decoding so TTFT/wall are not charged client parse time.
+# Both the token-ID server and llama.cpp use `data:` lines.
+def http_sse(url: str, timeout: float, body: bytes,
+             headers: dict | None = None):
+    try:
+        with _open(url, timeout, body, headers) as response:
+            for line in response:
+                arrival = time.monotonic()
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data:
+                    yield arrival, parse_json_body(data, "SSE event")
+    except urllib.error.HTTPError as error:
+        fail(f"{url} returned {error.code}: {error.read()[:200]!r}",
+             EXIT_PARTIAL)
 
 
 def _log_tail(log_path: str) -> str:
@@ -603,11 +627,13 @@ def token_csv(tokens: list[int]) -> str:
 # Query string for the internal token-ID /generate endpoint. Values stay plain
 # (the server does not percent-decode).
 def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
-                  eos: int | None = None) -> str:
+                  eos: int | None = None, stream: bool = False) -> str:
     body = (f"tokens={tokens_csv}&max_new_tokens={max_new_tokens}"
             f"&temperature={1 if samples > 1 else 0}&n={samples}")
     if eos is not None:
         body += f"&eos={eos}"
+    if stream:
+        body += "&stream=1"
     return body
 
 
