@@ -99,6 +99,7 @@ schema：
 ```text
 GET  /health
 GET  /stats
+GET  /metrics
 GET|POST /score?tokens=1,2,3&continuation=4,5[&continuation=6,7...][&timeout_ms=0]
 GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
                   [&top_p=1][&min_p=0][&typical_p=1][&logit_bias=T:V,T:V]
@@ -149,6 +150,13 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   draft-step 级的独立 counter，均不进入等式）；并发快照在
   admission→push、pop→guard 构造、active--→outcome++ 的窗口内会偏差，每个未完成
   task 贡献 1。
+- `GET /metrics` 返回 `200` + `text/plain; version=0.0.4; charset=utf-8` 的
+  Prometheus text exposition，与 `/stats` 使用同一个 `StatsSnapshot`：counter 带
+  `_total` 后缀，gauge 为 `instinct_queue_depth` / `instinct_active_requests` /
+  `instinct_prefill_cache_*`；`instinct_generation_seconds_total` /
+  `instinct_score_seconds_total` 由 ns 转 seconds。每个指标带 `# HELP` / `# TYPE`；
+  `POST /metrics` 返回 405。metric name 是稳定的监控契约：新增字段只加新 metric，
+  不改已有名字；改名需要按 Prometheus 迁移约定保留旧名。
 - 非 stream 返回 `application/json`，finish reason 是 `eos` / `stop` / `max_tokens`
   （采样到 `stop` 列表中的 token 时停止并把它计入结果；同一 token 也是 EOS 时按
   `eos`）：

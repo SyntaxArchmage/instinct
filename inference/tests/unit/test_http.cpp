@@ -108,6 +108,8 @@ void check_routing() {
     CHECK(route_request("/health", "POST") == Route::MethodNotAllowed);
     CHECK(route_request("/stats", "GET") == Route::Stats);
     CHECK(route_request("/stats", "POST") == Route::MethodNotAllowed);
+    CHECK(route_request("/metrics", "GET") == Route::Metrics);
+    CHECK(route_request("/metrics", "POST") == Route::MethodNotAllowed);
     CHECK(route_request("/generate", "GET") == Route::Generate);
     CHECK(route_request("/generate", "POST") == Route::Generate);
     CHECK(route_request("/generate", "PUT") == Route::MethodNotAllowed);
@@ -208,6 +210,52 @@ void check_request_framing() {
     const std::string large_body =
         "POST /generate HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n";
     CHECK(parse(large_body, &request, &error) == HttpParseStatus::TooLarge);
+}
+
+void check_metrics_text() {
+    using instinct::frontend::prometheus_metrics;
+    using instinct::frontend::StatsSnapshot;
+    StatsSnapshot zero;
+    const std::string zero_text = prometheus_metrics(zero);
+    CHECK(zero_text.find("# HELP instinct_requests_total ") != std::string::npos);
+    CHECK(zero_text.find("# TYPE instinct_requests_total counter\n") !=
+          std::string::npos);
+    CHECK(zero_text.find("instinct_requests_total 0\n") != std::string::npos);
+    CHECK(zero_text.find("instinct_queue_depth 0\n") != std::string::npos);
+    CHECK(!zero_text.empty() && zero_text.back() == '\n');
+
+    StatsSnapshot stats;
+    stats.requests = 3;
+    stats.generation_ns = 5000000;
+    stats.score_ns = 6000000;
+    stats.queue_depth = 10;
+    stats.active = 11;
+    stats.prefill_cache_capacity_entries = 8;
+    const std::string text = prometheus_metrics(stats);
+    CHECK(text.find("instinct_requests_total 3\n") != std::string::npos);
+    CHECK(text.find("# TYPE instinct_queue_depth gauge\n") != std::string::npos);
+    CHECK(text.find("instinct_queue_depth 10\n") != std::string::npos);
+    CHECK(text.find("instinct_active_requests 11\n") != std::string::npos);
+    CHECK(text.find("instinct_generation_seconds_total 0.005000\n") !=
+          std::string::npos);
+    CHECK(text.find("instinct_score_seconds_total 0.006000\n") !=
+          std::string::npos);
+    CHECK(text.find("instinct_prefill_cache_capacity_entries 8\n") !=
+          std::string::npos);
+
+    // One HELP line and one sample per metric; the count is pinned so a new
+    // StatsSnapshot field cannot silently miss /metrics.
+    std::size_t help_lines = 0;
+    std::size_t sample_lines = 0;
+    for (std::size_t start = 0; start < text.size();) {
+        const std::size_t end = text.find('\n', start);
+        CHECK(end != std::string::npos);
+        if (text.compare(start, 7, "# HELP ") == 0) ++help_lines;
+        if (text[start] != '#') ++sample_lines;
+        start = end + 1;
+    }
+    CHECK(help_lines == 30);
+    CHECK(sample_lines == 30);
 }
 
 void check_stats_json() {
@@ -518,6 +566,7 @@ int main() {
         check_routing();
         check_request_framing();
         check_stats_json();
+        check_metrics_text();
         check_score_query();
         check_penalty_query();
         check_invalid_queries();

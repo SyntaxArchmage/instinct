@@ -280,6 +280,7 @@ inline bool parse_timeout_ms(std::string_view value, bool* seen, int* timeout_ms
 enum class Route {
     Health,
     Stats,
+    Metrics,
     Generate,
     Score,
     NotFound,
@@ -292,6 +293,9 @@ inline Route route_request(std::string_view path, std::string_view method) {
     }
     if (path == "/stats") {
         return method == "GET" ? Route::Stats : Route::MethodNotAllowed;
+    }
+    if (path == "/metrics") {
+        return method == "GET" ? Route::Metrics : Route::MethodNotAllowed;
     }
     if (path == "/generate" || path == "/score") {
         if (method != "GET" && method != "POST") return Route::MethodNotAllowed;
@@ -307,12 +311,12 @@ inline std::string_view generate_query_text(const HttpRequest& request) {
     return request.body;
 }
 
-// Process-level telemetry exposed by GET /stats. Counters are cumulative since
-// start; queue_depth, active, prefill_cache_entries, and prefill_cache_tokens
-// are instantaneous gauges sampled independently (the cache pair may be seen
-// mid-update). prefill_cache_capacity_* echo the startup configuration.
-// generation_ns is executor-side time (prefill + decode + response
-// serialization), excluding queue wait and writer drain.
+// Process-level telemetry exposed by GET /stats and GET /metrics. Counters are
+// cumulative since start; queue_depth, active, prefill_cache_entries, and
+// prefill_cache_tokens are instantaneous gauges sampled independently (the
+// cache pair may be seen mid-update). prefill_cache_capacity_* echo the startup
+// configuration. generation_ns is executor-side time (prefill + decode +
+// response serialization), excluding queue wait and writer drain.
 struct StatsSnapshot {
     std::uint64_t requests = 0;         // admitted /generate + /score tasks
     std::uint64_t queue_rejected = 0;   // 503 from a full or closing FIFO
@@ -393,6 +397,134 @@ inline std::string json_stats(const StatsSnapshot& stats) {
     http_detail::append_json_uint(out, "queue_depth", stats.queue_depth);
     http_detail::append_json_uint(out, "active", static_cast<std::uint64_t>(stats.active));
     out += '}';
+    return out;
+}
+
+// Fixed-point float formatting shared by the JSON and Prometheus serializers.
+inline void append_fixed(std::string& out, double value, const char* format) {
+    char buffer[32];
+    const int length = std::snprintf(buffer, sizeof buffer, format, value);
+    if (length > 0) out.append(buffer, static_cast<std::size_t>(length));
+}
+
+inline void append_metric_header(std::string& out, const char* name,
+                                 const char* type, const char* help) {
+    out += "# HELP ";
+    out += name;
+    out += ' ';
+    out += help;
+    out += "\n# TYPE ";
+    out += name;
+    out += ' ';
+    out += type;
+    out += '\n';
+}
+
+inline void append_metric(std::string& out, const char* name, const char* type,
+                          const char* help, std::uint64_t value) {
+    append_metric_header(out, name, type, help);
+    out += name;
+    out += ' ';
+    out += std::to_string(value);
+    out += '\n';
+}
+
+inline void append_counter(std::string& out, const char* name, const char* help,
+                           std::uint64_t value) {
+    append_metric(out, name, "counter", help, value);
+}
+
+inline void append_gauge(std::string& out, const char* name, const char* help,
+                         std::uint64_t value) {
+    append_metric(out, name, "gauge", help, value);
+}
+
+inline void append_metric_seconds(std::string& out, const char* name,
+                                  const char* help, std::uint64_t nanoseconds) {
+    append_metric_header(out, name, "counter", help);
+    out += name;
+    out += ' ';
+    append_fixed(out, static_cast<double>(nanoseconds) / 1e9, "%.6f");
+    out += '\n';
+}
+
+// Prometheus text exposition (version 0.0.4) of the same counters and gauges
+// as /stats. Durations use seconds, following Prometheus naming.
+inline std::string prometheus_metrics(const StatsSnapshot& stats) {
+    std::string out;
+    out.reserve(5120);
+    append_counter(out, "instinct_requests_total",
+                  "Admitted /generate and /score tasks", stats.requests);
+    append_counter(out, "instinct_queue_rejected_total",
+                  "Tasks rejected because the FIFO was full or closing",
+                  stats.queue_rejected);
+    append_counter(out, "instinct_queue_abandoned_total",
+                  "Queued tasks skipped after the client disconnected",
+                  stats.queue_abandoned);
+    append_counter(out, "instinct_generations_total",
+                  "Generation tasks started by the executor", stats.generations);
+    append_counter(out, "instinct_speculative_generations_total",
+                  "Generation tasks using MTP drafts",
+                  stats.speculative_generations);
+    append_counter(out, "instinct_speculative_drafts_total",
+                  "MTP draft tokens attempted", stats.speculative_drafts);
+    append_counter(out, "instinct_speculative_accepted_total",
+                  "MTP draft tokens matching the main model",
+                  stats.speculative_accepted);
+    append_counter(out, "instinct_prefill_cache_hits_total",
+                  "Prompt-cache hits (exact or prefix)", stats.prefill_cache_hits);
+    append_counter(out, "instinct_prefill_cache_prefix_hits_total",
+                  "Prompt-cache hits that are strict prefixes",
+                  stats.prefill_cache_prefix_hits);
+    append_counter(out, "instinct_prefill_cache_reused_tokens_total",
+                  "Prompt tokens served from cache without forwarding",
+                  stats.prefill_cache_reused_tokens);
+    append_counter(out, "instinct_prefill_cache_misses_total",
+                  "Prompt-cache misses", stats.prefill_cache_misses);
+    append_counter(out, "instinct_prefill_cache_evictions_total",
+                  "Cumulative prompt-cache LRU evictions",
+                  stats.prefill_cache_evictions);
+    append_counter(out, "instinct_scores_total",
+                  "Score tasks started by the executor", stats.scores);
+    append_counter(out, "instinct_generation_completed_total",
+                  "Generations that finished normally", stats.completed);
+    append_counter(out, "instinct_generation_cancelled_total",
+                  "Generations cancelled by disconnect or deadline", stats.cancelled);
+    append_counter(out, "instinct_generation_failed_total",
+                  "Generations that failed", stats.failed);
+    append_counter(out, "instinct_score_completed_total",
+                  "Score tasks that finished normally", stats.score_completed);
+    append_counter(out, "instinct_score_failed_total",
+                  "Score tasks that failed", stats.score_failed);
+    append_counter(out, "instinct_score_cancelled_total",
+                  "Score tasks cancelled by disconnect or deadline",
+                  stats.score_cancelled);
+    append_counter(out, "instinct_prompt_tokens_total",
+                  "Prompt tokens admitted (generation and score)",
+                  stats.prompt_tokens);
+    append_counter(out, "instinct_generated_tokens_total",
+                  "Tokens generated across all generations", stats.generated_tokens);
+    append_counter(out, "instinct_scored_tokens_total",
+                  "Continuation tokens scored", stats.scored_tokens);
+    append_metric_seconds(out, "instinct_generation_seconds_total",
+                          "Executor-side generation time", stats.generation_ns);
+    append_metric_seconds(out, "instinct_score_seconds_total",
+                          "Executor-side score time", stats.score_ns);
+    append_gauge(out, "instinct_queue_depth",
+                  "Tasks waiting in the executor FIFO", stats.queue_depth);
+    append_gauge(out, "instinct_active_requests",
+                  "Generation and score tasks currently executing",
+                  static_cast<std::uint64_t>(stats.active));
+    append_gauge(out, "instinct_prefill_cache_entries",
+                  "Resident prompt-cache entries", stats.prefill_cache_entries);
+    append_gauge(out, "instinct_prefill_cache_tokens",
+                  "Resident prompt-cache tokens", stats.prefill_cache_tokens);
+    append_gauge(out, "instinct_prefill_cache_capacity_tokens",
+                  "Configured prompt-cache token budget",
+                  stats.prefill_cache_capacity_tokens);
+    append_gauge(out, "instinct_prefill_cache_capacity_entries",
+                  "Configured prompt-cache entry limit",
+                  stats.prefill_cache_capacity_entries);
     return out;
 }
 
@@ -684,17 +816,11 @@ inline std::optional<ScoreQuery> parse_score_query(std::string_view query,
 }
 
 inline void append_float(std::string& out, float value) {
-    char buffer[32];
-    const int length = std::snprintf(buffer, sizeof buffer, "%.9g",
-                                     static_cast<double>(value));
-    if (length > 0) out.append(buffer, static_cast<std::size_t>(length));
+    append_fixed(out, static_cast<double>(value), "%.9g");
 }
 
 inline void append_milliseconds(std::string& out, std::uint64_t nanoseconds) {
-    char buffer[32];
-    const int length = std::snprintf(buffer, sizeof buffer, "%.3f",
-                                     static_cast<double>(nanoseconds) / 1e6);
-    if (length > 0) out.append(buffer, static_cast<std::size_t>(length));
+    append_fixed(out, static_cast<double>(nanoseconds) / 1e6, "%.3f");
 }
 
 inline void append_json_float_array(std::string& out,

@@ -80,6 +80,7 @@ void usage() {
         "endpoints:\n"
         "  GET /health\n"
         "  GET /stats\n"
+        "  GET /metrics\n"
         "  GET|POST /generate?tokens=1,2&max_new_tokens=8[&stream=1][&speculative=1]\n"
         "  GET|POST /score?tokens=1,2&continuation=3,4\n");
 }
@@ -143,7 +144,7 @@ void send_error(int fd, int status, std::string_view message, bool keep_alive = 
     (void)send_all(fd, make_error(status, message, keep_alive));
 }
 
-// Counters exposed by GET /stats. requests/queue_* count tasks; generation and
+// Counters exposed by GET /stats and GET /metrics. requests/queue_* count tasks; generation and
 // score outcomes are tracked separately because they have different units.
 struct ServerStats {
     std::atomic<std::uint64_t> requests{0};
@@ -1131,6 +1132,15 @@ void handle_client(ClientConnection& client, const ModelT& model,
                 const auto snapshot = make_stats(*stats, queue->depth());
                 const std::string body = instinct::frontend::json_stats(snapshot);
                 (void)send_response(fd, 200, "application/json", body, keep_alive);
+                break;
+            }
+            case instinct::frontend::Route::Metrics: {
+                const auto snapshot = make_stats(*stats, queue->depth());
+                const std::string body =
+                    instinct::frontend::prometheus_metrics(snapshot);
+                (void)send_response(fd, 200,
+                                    "text/plain; version=0.0.4; charset=utf-8",
+                                    body, keep_alive);
                 break;
             }
             case instinct::frontend::Route::Score: {
