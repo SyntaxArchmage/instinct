@@ -225,8 +225,9 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
 - standard/long 的 scheduled workflow 与 model 在 runner 上的稳定路径；v1 CI 只有
   smoke，standard baseline 仅手动生成，long baseline 尚未 accept。
 - server prompt-cache 的 entry/budget 默认值需要什么 workload sweep（不同 prompt
-  set、hit/miss 分层、warmup/repeat）后才能冻结？已有探索性 on/off 与 growth
-  budget sweep；entry 与 multi-hot workload sweep 仍未做。
+  set、hit/miss 分层、warmup/repeat）后才能冻结？已有探索性 on/off、growth budget
+  sweep 与 cycle entry sweep（27B 上 4 个 hot prompts：entry < 4 全 miss，entry ≥ 4
+  命中 1/3）；更长 prompt 下 budget 区分与默认值冻结仍未做。
 - eval-result 驱动的自动 promote/rollback 状态机、`Eval-Run:` commit trailer，以及
   候选 config 的写入/回滚。
 - `readout-run.v1` / `readout-gate.v1` / `readout-parity.v1` 目前是 benchmark 私有

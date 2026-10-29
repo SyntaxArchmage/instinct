@@ -98,15 +98,21 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 ### Server prompt-cache workload readout
 
 `benchmark/harness/server_bench.py` 是探索性 server readout（不是 gate）：启动
-`instinct-server`，用 repeat/alternate/growth prompt 负载发 HTTP POST `/generate`
+`instinct-server`，用 repeat/alternate/cycle/growth prompt 负载发 HTTP POST
+`/generate`
 （token list 放 body，避开 64 KiB header 限制），逐请求读取 `/stats` delta 并把样本
 分成 exact hit / prefix hit / miss / uncached / ineligible（ineligible 表示 prompt
 超过 effective cache budget，服务器不尝试缓存）。budget 解析规则：给出
 `--cache-budgets` 时以它为准（0 = cache disabled），否则用 `--cache-tokens`
-（默认 32768）；`--compare-cache` 只在 0 不在列表时补一档 0。两个 flag 同时
-显式给出会报 usage error，避免静默丢档。结果写
-`benchmark/results/readout/`，不参与 committed baseline；budget sweep 仍是初步的，
-entry sweep 尚未做。
+（默认 32768）；`--compare-cache` 只在 0 不在列表时补一档 0。`--cache-tokens` 与
+`--cache-budgets`、`--cache-budgets` 与 `--cache-entries` 不能同时给出（各自报
+usage error）；`--cache-tokens` 可与 `--cache-entries` 组合，用来固定 budget 扫
+entry。budget sweep 时 entry 上限停在 server 默认值。`--cache-entries` 单独扫
+entry 上限（0 = cache disabled）；`cycle` pattern 用 `--hot-prompts` 个不同 prompt
+循环，校验每个请求的 hit/miss tag（`min(entries, budget / prompt_len)` 决定能否同时
+放下所有 hot prompts；evictions 只记录）。结果写
+`benchmark/results/readout/`，不参与 committed baseline；多热 workload 的 budget
+区分仍是初步的。
 
 ```bash
 python3 benchmark/harness/server_bench.py \
@@ -124,6 +130,12 @@ python3 benchmark/harness/server_bench.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
   --prompt-tokens 1024 --suffix-tokens 1024 --requests 4 \
   --pattern growth --cache-budgets 0,4096,8192,32768
+
+# 4 个 hot prompt 循环，扫 entry 上限（1/2/4/8）
+python3 benchmark/harness/server_bench.py \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --prompt-tokens 1024 --requests 6 --pattern cycle --hot-prompts 4 \
+  --cache-entries 1,2,4,8
 ```
 
 2026-10-29 H800 GPU 1 的 27B smoke（1024-token base、4 个 alternate 请求）：
@@ -138,6 +150,10 @@ median；该 readout 不作为 regression 判据，也不足以单独决定 entr
 median 7.36 s；4096/8192/32768 均为 prefix hit 3.18 s、miss 2.88 s、hit rate 0.75。
 该链只要求 cache 能放下上一轮 prompt，因此三档 budget 无差异；更长 prompt / 多热
 入口的 sweep 才能区分 8K 与 32K。
+2026-10-29 的 cycle entry sweep（1024-token × 4 个 hot prompt、6 请求、budget
+32768）：entry 1/2 → 全 miss、hit rate 0、evictions 5/4；entry 4/8 → 4 miss + 2 hit、
+hit rate 0.333、evictions 0。entry 上限低于 hot prompt 数时 LRU 在命中前就逐出，
+符合预期；harness 会按 hot prompt 数与 capacity 校验每个请求的 hit/miss tag。
 
 以上 readout 读数替代了下面手写的历史数字；历史数字保留作为优化线索，不再作为
 regression 基线。

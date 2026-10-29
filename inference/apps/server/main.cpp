@@ -76,6 +76,7 @@ void usage() {
         "  --port PORT          default 8080\n"
         "  --prefill-chunk N    prompt chunk size (default 128)\n"
         "  --prefill-cache-tokens N  total cached prompt tokens (default 32768; 0 disables)\n"
+        "  --prefill-cache-entries N cached prompt entries (default 8; 0 disables)\n"
         "endpoints:\n"
         "  GET /health\n"
         "  GET /stats\n"
@@ -376,23 +377,25 @@ inline instinct::frontend::GenerateRequest make_prefill_request(
 // LRU prompt cache for generation. A cached full prompt can be reused exactly
 // or as a prefix of a longer request; the source sessions are never decoded,
 // so entries stay reusable. The token budget bounds KV residency; at most
-// kMaxPromptCacheEntries sources (and their fixed GDN state) are retained.
+// max_entries_ sources (and their fixed GDN state) are retained.
 // Prefix hits materialize the extended prompt and write it back, so a growing
 // prompt chain reuses the previous full prompt instead of the oldest ancestor.
 constexpr std::size_t kDefaultPromptCacheTokens = 32768;
-constexpr std::size_t kMaxPromptCacheEntries = 8;
+constexpr std::size_t kDefaultPromptCacheEntries = 8;
+constexpr std::size_t kMaxPromptCacheEntriesOption = 1024;
 
 template <typename ModelT>
 class PrefillCache {
 public:
-    explicit PrefillCache(std::size_t token_budget)
-        : budget_(token_budget) {}
+    PrefillCache(std::size_t token_budget, std::size_t entry_limit)
+        : budget_(token_budget), max_entries_(entry_limit) {}
 
-    bool enabled() const { return budget_ != 0; }
+    // A zero token budget or entry limit disables the cache.
+    bool enabled() const { return budget_ != 0 && max_entries_ != 0; }
     // True when a prompt of this length may be stored; callers check this
     // before acquiring so a miss never prefills a source that store() rejects.
     bool eligible(std::size_t prompt_len) const {
-        return budget_ != 0 && prompt_len > 0 && prompt_len <= budget_;
+        return enabled() && prompt_len > 0 && prompt_len <= budget_;
     }
     std::size_t entries() const { return entries_.size(); }
     std::size_t tokens() const { return tokens_; }
@@ -428,7 +431,7 @@ public:
         std::size_t evicted = 0;
         while (!entries_.empty() &&
                (tokens_ + prompt_len > budget_ ||
-                entries_.size() >= kMaxPromptCacheEntries)) {
+                entries_.size() >= max_entries_)) {
             tokens_ -= entries_.front().prompt.size();
             entries_.pop_front();
             ++evicted;
@@ -439,7 +442,7 @@ public:
     const instinct::frontend::Session<ModelT>* store(
         instinct::frontend::Session<ModelT> session,
         const std::int32_t* prompt, int prompt_len) {
-        if (budget_ == 0 || prompt_len <= 0 ||
+        if (!enabled() || prompt_len <= 0 ||
             static_cast<std::size_t>(prompt_len) > budget_) {
             return nullptr;
         }
@@ -459,6 +462,7 @@ private:
 
     std::list<Entry> entries_;
     std::size_t budget_;
+    std::size_t max_entries_;
     std::size_t tokens_ = 0;
     std::size_t evictions_ = 0;
 };
@@ -885,8 +889,8 @@ template <typename ModelT>
 void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
                   ServerStats* stats,
                   const std::atomic<bool>* server_stopping,
-                  std::size_t cache_max_tokens) {
-    PrefillCache<ModelT> cache(cache_max_tokens);
+                  std::size_t cache_max_tokens, std::size_t cache_max_entries) {
+    PrefillCache<ModelT> cache(cache_max_tokens, cache_max_entries);
     while (auto task = queue->pop()) {
         // A client that disconnected while queued would waste a full task.
         if (peer_abandoned(task->writer, server_stopping)) {
@@ -1125,7 +1129,8 @@ void handle_client(ClientConnection& client, const ModelT& model,
 
 template <typename ModelT>
 int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
-          std::size_t cache_max_tokens, const char* host, long port) {
+          std::size_t cache_max_tokens, std::size_t cache_max_entries,
+          const char* host, long port) {
     in_addr address{};
     if (inet_pton(AF_INET, host, &address) != 1) {
         std::fprintf(stderr, "error: invalid IPv4 host: %s\n", host);
@@ -1172,13 +1177,12 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
     TaskQueue queue{kMaxQueuedGenerations};
     ServerStats stats;
     stats.prefill_cache_capacity_tokens.store(cache_max_tokens);
-    stats.prefill_cache_capacity_entries.store(
-        cache_max_tokens == 0 ? 0 : kMaxPromptCacheEntries);
+    stats.prefill_cache_capacity_entries.store(cache_max_entries);
     std::atomic<bool> server_stopping{false};
-    std::thread executor([&queue, &model, prefill_chunk, cache_max_tokens, &stats,
-                          &server_stopping] {
+    std::thread executor([&queue, &model, prefill_chunk, cache_max_tokens,
+                          cache_max_entries, &stats, &server_stopping] {
         run_executor(model, &queue, prefill_chunk, &stats, &server_stopping,
-                     cache_max_tokens);
+                     cache_max_tokens, cache_max_entries);
     });
     ConnectionRegistry connections;
     while (true) {
@@ -1243,6 +1247,7 @@ int main(int argc, char** argv) {
     long port = 8080;
     long prefill_chunk = instinct::frontend::kDefaultPrefillChunk;
     long cache_tokens = static_cast<long>(kDefaultPromptCacheTokens);
+    long cache_entries = static_cast<long>(kDefaultPromptCacheEntries);
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
@@ -1286,6 +1291,13 @@ int main(int argc, char** argv) {
                 usage();
                 return 2;
             }
+        } else if (std::strcmp(option, "--prefill-cache-entries") == 0) {
+            if (!parse_long_flag(value(), 0,
+                                 static_cast<long>(kMaxPromptCacheEntriesOption),
+                                 &cache_entries)) {
+                usage();
+                return 2;
+            }
         } else if (std::strcmp(option, "--help") == 0 || std::strcmp(option, "-h") == 0) {
             usage();
             return 0;
@@ -1320,7 +1332,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             return serve(*model, eos_token, static_cast<int>(prefill_chunk),
-                         static_cast<std::size_t>(cache_tokens), host, port);
+                         static_cast<std::size_t>(cache_tokens),
+                         static_cast<std::size_t>(cache_entries), host, port);
 #else
             std::fprintf(stderr, "error: built without CUDA support\n");
             return 2;
@@ -1334,7 +1347,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         return serve(*model, eos_token, static_cast<int>(prefill_chunk),
-                     static_cast<std::size_t>(cache_tokens), host, port);
+                     static_cast<std::size_t>(cache_tokens),
+                     static_cast<std::size_t>(cache_entries), host, port);
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "error: %s\n", exception.what());
         return 1;

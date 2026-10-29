@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Exploratory HTTP readout for the token-ID server and its prompt cache.
 
-Starts `instinct-server`, drives a repeat/alternate prompt workload over HTTP,
-and records wall time plus the cache counters from `/stats`. This is not a
-gate; see docs/design/19-perf-readout.md for the readout policy.
+Starts `instinct-server`, drives a repeat/alternate/cycle/growth prompt workload
+over HTTP, and records wall time plus the cache counters from `/stats`. This is
+not a gate; see docs/design/19-perf-readout.md for the readout policy.
 
 Example:
   python3 benchmark/harness/server_bench.py --model <gguf> \\
@@ -29,22 +29,48 @@ import bench  # noqa: E402
 DEFAULT_SERVER = bench.ROOT / "build-cuda-release" / "inference" / "instinct-server"
 DEFAULT_CACHE_TOKENS = 32768
 MAX_CACHE_TOKENS = 1 << 20  # mirrors --prefill-cache-tokens in the server
+DEFAULT_CACHE_ENTRIES = 8
+MAX_CACHE_ENTRIES = 1024  # mirrors --prefill-cache-entries in the server
+DEFAULT_HOT_PROMPTS = 4
 CACHE_TAGS = ("hit", "prefix", "miss", "uncached", "ineligible")
 
 
-def parse_cache_budget(text: str) -> int:
+def parse_cache_count(text: str, name: str, maximum: int) -> int:
     try:
         value = int(text)
     except ValueError:
-        raise argparse.ArgumentTypeError("cache budget must be an integer")
-    if not 0 <= value <= MAX_CACHE_TOKENS:
-        raise argparse.ArgumentTypeError(
-            f"cache budget must be in [0, {MAX_CACHE_TOKENS}]")
+        raise argparse.ArgumentTypeError(f"{name} must be an integer")
+    if not 0 <= value <= maximum:
+        raise argparse.ArgumentTypeError(f"{name} must be in [0, {maximum}]")
     return value
+
+
+def parse_cache_budget(text: str) -> int:
+    return parse_cache_count(text, "cache budget", MAX_CACHE_TOKENS)
 
 
 def parse_cache_budgets(text: str) -> list[int]:
     return [parse_cache_budget(value) for value in text.split(",")]
+
+
+def parse_cache_entries(text: str) -> int:
+    return parse_cache_count(text, "cache entries", MAX_CACHE_ENTRIES)
+
+
+def parse_cache_entry_list(text: str) -> list[int]:
+    return [parse_cache_entries(value) for value in text.split(",")]
+
+
+def cache_disabled(budget_tokens: int, entries: int) -> bool:
+    # Mirrors PrefillCache::enabled(): either cap being zero disables the cache.
+    return budget_tokens == 0 or entries == 0
+
+
+def variant_key(budget: int, entries: int | None) -> tuple | str:
+    effective = DEFAULT_CACHE_ENTRIES if entries is None else entries
+    if cache_disabled(budget, effective):
+        return "disabled"
+    return budget, effective
 
 
 def make_prompt(start: int, count: int) -> tuple[str, int]:
@@ -121,14 +147,16 @@ def check_gpu_idle(hardware: dict) -> None:
         bench.fail(f"GPU is busy: {detail}", bench.EXIT_NOISY)
 
 
-def run_variant(args, cache_tokens: int, prompts: list[tuple[str, int]],
-                port: int, hardware: dict) -> dict:
+def run_variant(args, cache_tokens: int, cache_entries: int | None,
+                prompts: list[tuple[str, int]], port: int, hardware: dict) -> dict:
     check_gpu_idle(hardware)
     command = [
         str(args.server), "--model", str(args.model), "--backend", args.backend,
         "--port", str(port), "--prefill-cache-tokens", str(cache_tokens),
         "--prefill-chunk", str(args.prefill_chunk),
     ]
+    if cache_entries is not None:
+        command += ["--prefill-cache-entries", str(cache_entries)]
     log = tempfile.NamedTemporaryFile(prefix="instinct-server-", suffix=".log",
                                       delete=False)
     log_path = log.name
@@ -143,6 +171,11 @@ def run_variant(args, cache_tokens: int, prompts: list[tuple[str, int]],
         initial = read_stats(port)
         capacity_tokens = int(initial.get("prefill_cache_capacity_tokens",
                                           cache_tokens))
+        default_entries = (DEFAULT_CACHE_ENTRIES if cache_entries is None
+                           else cache_entries)
+        capacity_entries = int(initial.get("prefill_cache_capacity_entries",
+                                           default_entries))
+        cache_enabled = not cache_disabled(capacity_tokens, capacity_entries)
         previous = initial
         samples = []
         for index, (tokens, prompt_len) in enumerate(prompts):
@@ -162,7 +195,7 @@ def run_variant(args, cache_tokens: int, prompts: list[tuple[str, int]],
                         previous["prefill_cache_prefix_hits"])
             reused = (current["prefill_cache_reused_tokens"] -
                       previous["prefill_cache_reused_tokens"])
-            if cache_tokens == 0:
+            if not cache_enabled:
                 tag = "uncached"
             elif hits + misses == 1:
                 tag = "prefix" if hits and prefixes else ("hit" if hits else "miss")
@@ -177,16 +210,32 @@ def run_variant(args, cache_tokens: int, prompts: list[tuple[str, int]],
                     bench.fail(
                         f"growth request {index} reused {reused} tokens, expected {expected}",
                         bench.EXIT_PARTIAL)
+            if args.pattern == "cycle" and tag == "prefix":
+                bench.fail(f"cycle request {index} unexpectedly hit a prefix",
+                           bench.EXIT_PARTIAL)
+            if args.pattern == "cycle" and tag in ("hit", "miss"):
+                effective = min(capacity_entries, capacity_tokens // prompt_len)
+                expected_hit = (effective >= args.hot_prompts and
+                                index >= args.hot_prompts)
+                if expected_hit != (tag == "hit"):
+                    bench.fail(
+                        f"cycle request {index} tag={tag}, expected "
+                        f"{'hit' if expected_hit else 'miss'} with "
+                        f"{capacity_entries} entries / {capacity_tokens} tokens "
+                        f"for {args.hot_prompts} hot prompts",
+                        bench.EXIT_PARTIAL)
             samples.append({"time_s": elapsed, "cache": tag,
                             "prompt_tokens": prompt_len,
                             "reused_tokens": reused})
             previous = current
-        after = read_stats(port)
+        after = previous
         times_by_tag = {tag: [] for tag in CACHE_TAGS}
         for sample in samples:
             times_by_tag[sample["cache"]].append(sample["time_s"])
         hits = after["prefill_cache_hits"] - initial["prefill_cache_hits"]
         misses = after["prefill_cache_misses"] - initial["prefill_cache_misses"]
+        evictions = (after["prefill_cache_evictions"] -
+                     initial["prefill_cache_evictions"])
         observed = after["requests"] - initial["requests"]
         if observed != args.requests:
             bench.fail(f"observed {observed} requests, expected {args.requests}",
@@ -194,12 +243,15 @@ def run_variant(args, cache_tokens: int, prompts: list[tuple[str, int]],
         return {
             "cache_tokens": cache_tokens,
             "cache_capacity_tokens": capacity_tokens,
-            "cache_enabled": cache_tokens != 0,
+            "cache_entries": cache_entries,
+            "cache_capacity_entries": capacity_entries,
+            "cache_enabled": cache_enabled,
             "samples": samples,
             **{f"{tag}_stats": bench.median_mad(times)
                for tag, times in times_by_tag.items()},
             "prefill_cache_hits": hits,
             "prefill_cache_misses": misses,
+            "prefill_cache_evictions": evictions,
             "hit_rate": (hits / (hits + misses)) if (hits + misses) else None,
             "requests_observed": observed,
             "log": log_path,
@@ -225,8 +277,11 @@ def main(argv=None) -> int:
     parser.add_argument("--n", type=int, default=1)
     parser.add_argument("--prefill-chunk", type=int, default=128)
     parser.add_argument("--requests", type=int, default=6)
-    parser.add_argument("--pattern", choices=("repeat", "alternate", "growth"),
+    parser.add_argument("--pattern",
+                        choices=("repeat", "alternate", "growth", "cycle"),
                         default="alternate")
+    parser.add_argument("--hot-prompts", type=int, default=DEFAULT_HOT_PROMPTS,
+                        help="distinct prompts in the cycle pattern")
     parser.add_argument("--suffix-tokens", type=int,
                         help="growth step in tokens (default prompt-tokens)")
     parser.add_argument("--cache-tokens", type=parse_cache_budget, default=None,
@@ -236,8 +291,13 @@ def main(argv=None) -> int:
                         help="add a cache-disabled (0) variant")
     parser.add_argument("--cache-budgets", type=parse_cache_budgets,
                         help="comma-separated cache budgets to sweep, e.g. "
-                             "0,4096,32768 (0 disables); conflicts with "
-                             "--cache-tokens")
+                             "0,4096,32768 (0 disables); entry limit stays at "
+                             "the server default; conflicts with "
+                             "--cache-tokens and --cache-entries")
+    parser.add_argument("--cache-entries", type=parse_cache_entry_list,
+                        help="comma-separated entry limits to sweep, e.g. "
+                             "1,2,4,8 (0 disables); conflicts with "
+                             "--cache-budgets")
     parser.add_argument("--port", type=int, default=18180)
     parser.add_argument("--startup-timeout-s", type=float, default=180.0)
     parser.add_argument("--request-timeout-s", type=float, default=600.0)
@@ -248,14 +308,28 @@ def main(argv=None) -> int:
         parser.error("requests, prompt-tokens, n, and prefill-chunk must be positive")
     if args.suffix_tokens is not None and args.suffix_tokens <= 0:
         parser.error("suffix-tokens must be positive")
-    if args.cache_budgets is not None and args.cache_tokens is not None:
-        parser.error("--cache-tokens and --cache-budgets are mutually exclusive")
-    budgets = (args.cache_budgets if args.cache_budgets is not None
-               else [DEFAULT_CACHE_TOKENS if args.cache_tokens is None
-                     else args.cache_tokens])
+    if args.hot_prompts <= 0:
+        parser.error("hot-prompts must be positive")
+    if args.pattern != "cycle" and args.hot_prompts != DEFAULT_HOT_PROMPTS:
+        parser.error("--hot-prompts requires --pattern cycle")
+    if args.cache_budgets is not None:
+        if args.cache_tokens is not None:
+            parser.error("--cache-tokens and --cache-budgets are mutually exclusive")
+        if args.cache_entries is not None:
+            parser.error("--cache-entries and --cache-budgets are separate sweeps")
+    tokens = (DEFAULT_CACHE_TOKENS if args.cache_tokens is None
+              else args.cache_tokens)
+    if args.cache_entries is not None:
+        specs = [(tokens, entries) for entries in args.cache_entries]
+    else:
+        budgets = (args.cache_budgets if args.cache_budgets is not None
+                   else [tokens])
+        specs = [(budget, None) for budget in budgets]
     if args.compare_cache:
-        budgets = [0, *budgets]
-    budgets = list(dict.fromkeys(budgets))
+        specs = [(0, specs[0][1]), *specs]
+    # Keep one disabled variant instead of paying another server startup for
+    # an equivalent zero-budget or zero-entry spec.
+    specs = list({variant_key(*item): item for item in specs}.values())
     if not args.server.is_file():
         parser.error(f"server not found: {args.server}")
     if not args.model.is_file():
@@ -263,7 +337,6 @@ def main(argv=None) -> int:
 
     try:
         hardware = bench.hardware_info()
-        check_gpu_idle(hardware)
         code = bench.git_info()
         model_sha = bench.model_sha256(args.model)
         build = bench.build_info(args.server, None)
@@ -276,11 +349,17 @@ def main(argv=None) -> int:
             prompt_a, prompt_b = make_prompt(1, base), make_prompt(2, base)
             prompts = [prompt_a if index % 2 == 0 else prompt_b
                        for index in range(args.requests)]
+        elif args.pattern == "cycle":
+            hot = [make_prompt(1 + index * (base + 1), base)
+                   for index in range(args.hot_prompts)]
+            prompts = [hot[index % args.hot_prompts]
+                       for index in range(args.requests)]
         else:
             prompts = [make_prompt(1, base)] * args.requests
         variants = [
-            run_variant(args, budget, prompts, args.port + offset, hardware)
-            for offset, budget in enumerate(budgets)
+            run_variant(args, budget, entries, prompts, args.port + offset,
+                        hardware)
+            for offset, (budget, entries) in enumerate(specs)
         ]
         result = {
             "schema": "instinct-server-readout.v1",
@@ -299,6 +378,7 @@ def main(argv=None) -> int:
             "stream": False,
             "pattern": args.pattern,
             "suffix_tokens": step if args.pattern == "growth" else None,
+            "hot_prompts": args.hot_prompts if args.pattern == "cycle" else None,
             "requests": args.requests,
             "variants": variants,
         }
@@ -312,7 +392,9 @@ def main(argv=None) -> int:
             parts = [f"{tag}={fmt(variant[f'{tag}_stats'])}"
                      for tag in CACHE_TAGS]
             print(f"  cache={variant['cache_tokens']:>5} "
-                  f"{' '.join(parts)} hit_rate={variant['hit_rate']}")
+                  f"entries={variant['cache_capacity_entries']:>4} "
+                  f"{' '.join(parts)} hit_rate={variant['hit_rate']} "
+                  f"evictions={variant['prefill_cache_evictions']}")
         return bench.EXIT_OK
     except bench.BenchError as error:
         print(f"error: {error}", file=sys.stderr)

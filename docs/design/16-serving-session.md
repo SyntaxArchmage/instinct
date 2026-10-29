@@ -91,7 +91,8 @@ plain decode），并额外打印 `speculative: drafts=/accepted=` 用于归因�
 
 `inference/apps/server/` 提供 `instinct-server --model <gguf> [--backend cpu|cuda]
 [--host 127.0.0.1] [--port 8080] [--prefill-chunk 128]
-[--prefill-cache-tokens 32768]`。wire format 在 `frontend/http.h`，socket loop 与
+[--prefill-cache-tokens 32768] [--prefill-cache-entries 8]`。wire format 在
+`frontend/http.h`，socket loop 与
 model binding 在 `apps/server`。这是 **token-ID 内部协议**，不是 OpenAI-compatible
 schema：
 
@@ -178,7 +179,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   logits 跳过 prefill。logprobs 按现有 MTP 接口固定为 0；stream 可与其他 SSE 参数组合。
 - prompt ≤ `--prefill-cache-tokens`（默认 32768，0 关闭；这是
   **总** KV token budget）的请求使用 LRU prompt cache，最多
-  `kMaxPromptCacheEntries=8` 个 source：第一次请求 prefill 一个 source Session 并
+  `--prefill-cache-entries`（默认 8，0 关闭）个 source：第一次请求 prefill 一个
+  source Session 并
   缓存，后续相同 token 序列通过 `Session::adopt_prefilled`（校验 prompt position 与
   token fingerprint）克隆 KV/GDN state 后 decode；source 本身从不 decode，因此可反复
   复用。还支持 **前缀扩展**：若 cached prompt 是请求 prompt 的前缀，选最长 match，
@@ -187,9 +189,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   增量）。`n=1` 覆盖 stream/non-stream，`n>1` 的 non-stream group sampling 也可用
   materialized full-prompt source。
   hit 会把 entry 移到 MRU；miss 在 prefill 前按 LRU 腾出 KV 预算与 entry 上限。
-  prompt 超过 budget 时跳过 cache；总 KV 不超过 budget，另有最多 8 份固定 GDN state。
-  命中/未命中、prefix 子集、resident/eviction/budget telemetry 见 `/stats`。未命中的
-  n=1 请求会多一次 clone 开销；unique prompt / 超过 8 个热 prompt 的 workload 会
+  prompt 超过 budget 时跳过 cache；总 KV 不超过 budget，另有最多 entry 上限份固定
+  GDN state。任一 flag 为 0 都关闭 cache。命中/未命中、prefix 子集、
+  resident/eviction/budget telemetry 见 `/stats`。未命中的
+  n=1 请求会多一次 clone 开销；unique prompt / 超过 entry 上限个热 prompt 的
+  workload 会
   thrash。没有 TTL；不做任意 token prefix 的 block cache，见
   [11](11-prefill-forward.md) OPEN。cache state 与 hit 时 clone 出的 decode state
   会同时驻留，峰值约为缓存 state 的两倍。stream 的 cache lookup/prefill/clone 发生在 200 + SSE header 之后，
@@ -298,12 +302,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - `position()` 由 Session 自己维护：prefill 加 seq，成功 decode 加 1；EOS、stop token
   或 max_new_tokens 结束时最后采样的 token 没有 decode，因此比 prompt+generated 少 1。
 - 只支持 token-ID；tokenizer/chat template 接入前，外部客户端不能直接给文本。
-- LRU prompt cache（总 token budget 32768，最多 8 个 entry）覆盖 n=1
+- LRU prompt cache（总 token budget 默认 32768，entry 上限默认 8）覆盖 n=1
   stream/non-stream、speculative、`/score` 与 n>1 non-stream，均含前缀扩展：prefix hit 只
   prefill suffix 并把 extended prompt 写回（额外一次 clone），n>1 每个 sample 仍各自
   clone，unique-prompt group 会占用/替换 entry，因此预期的重复/增长 prompt workload
-  才划算。代价是 KV budget + 最多 8 份固定 GDN state 常驻、miss/prefix 的 clone，以及
-  热 prompt 超过 8 个时 thrash；`/score` 的 prefix hit 在写回 extended source 后还要
+  才划算。代价是 KV budget + 最多 entry 上限份固定 GDN state 常驻、miss/prefix 的 clone，以及
+  热 prompt 超过 entry 上限时 thrash；`/score` 的 prefix hit 在写回 extended source 后还要
   再 clone 一次 full source 给 scorer（共两次），miss 时 source 与 scoring state 也
   各一份。没有 TTL，也没有通用 block-level prefix cache。
 
