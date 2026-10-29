@@ -454,10 +454,10 @@ public:
     // tokens accumulate across group samples; a cancelled sample is sticky.
     bool finish(const instinct::frontend::GenerateResult& result) {
         generated_ += result.tokens.size();
-        if (result.speculative_drafts != 0 || result.speculative_accepted != 0) {
-            stats_->speculative_drafts.fetch_add(result.speculative_drafts,
+        if (result.speculative) {
+            stats_->speculative_drafts.fetch_add(result.speculative->drafts,
                                                  std::memory_order_relaxed);
-            stats_->speculative_accepted.fetch_add(result.speculative_accepted,
+            stats_->speculative_accepted.fetch_add(result.speculative->accepted,
                                                    std::memory_order_relaxed);
         }
         const bool cancelled =
@@ -642,7 +642,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
         }
         (void)counters.finish(*result);
         (void)writer->send(
-            instinct::frontend::sse_finish_event(result->finish_reason));
+            instinct::frontend::sse_finish_event(*result));
     } catch (const std::exception& exception) {
         (void)writer->send(
             stream_started ? "data: {\"error\":\"internal error\"}\n\n"

@@ -671,6 +671,15 @@ inline void append_json_float_array(std::string& out,
     out += ']';
 }
 
+inline void append_json_speculative(std::string& out,
+                                    const GenerateResult& result) {
+    if (!result.speculative) return;
+    http_detail::append_json_uint(out, "speculative_drafts",
+                                  result.speculative->drafts);
+    http_detail::append_json_uint(out, "speculative_accepted",
+                                  result.speculative->accepted);
+}
+
 inline void append_json_generate_result(std::string& out,
                                         const GenerateResult& result) {
     out += "{\"tokens\":[";
@@ -682,12 +691,15 @@ inline void append_json_generate_result(std::string& out,
     append_json_float_array(out, result.logprobs);
     out += ",\"finish_reason\":\"";
     out += finish_reason_name(result.finish_reason);
-    out += "\"}";
+    out += '"';
+    append_json_speculative(out, result);
+    out += '}';
 }
 
 inline std::string json_generate_result(const GenerateResult& result) {
     std::string out;
-    out.reserve(result.tokens.size() * 12 + result.logprobs.size() * 16 + 64);
+    out.reserve(result.tokens.size() * 12 + result.logprobs.size() * 16 + 64 +
+                (result.speculative ? 48 : 0));
     append_json_generate_result(out, result);
     return out;
 }
@@ -696,7 +708,8 @@ inline std::string json_generate_results(
     const std::vector<GenerateResult>& results) {
     std::size_t size = 0;
     for (const auto& result : results) {
-        size += result.tokens.size() * 12 + result.logprobs.size() * 16 + 64;
+        size += result.tokens.size() * 12 + result.logprobs.size() * 16 + 64 +
+                (result.speculative ? 48 : 0);
     }
     std::string out = "{\"results\":[";
     out.reserve(size + 16);
@@ -755,10 +768,14 @@ inline std::string sse_token_event(const StepResult& step) {
     return out;
 }
 
-inline std::string sse_finish_event(FinishReason reason) {
-    std::string out = "data: {\"finish_reason\":\"";
-    out += finish_reason_name(reason);
-    out += "\"}\n\n";
+inline std::string sse_finish_event(const GenerateResult& result) {
+    std::string out;
+    out.reserve(128);
+    out += "data: {\"finish_reason\":\"";
+    out += finish_reason_name(result.finish_reason);
+    out += '"';
+    append_json_speculative(out, result);
+    out += "}\n\n";
     return out;
 }
 }  // namespace instinct::frontend

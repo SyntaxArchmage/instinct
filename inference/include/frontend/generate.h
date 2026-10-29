@@ -78,7 +78,13 @@ inline bool validate_request(const GenerateRequest& request, std::string* error)
 inline bool always_continue(const StepResult&) { return true; }
 
 inline GenerateResult cancelled_result() {
-    return GenerateResult{{}, {}, FinishReason::Cancelled};
+    return GenerateResult{{}, {}, FinishReason::Cancelled, std::nullopt};
+}
+
+inline GenerateResult cancelled_speculative_result() {
+    GenerateResult result = cancelled_result();
+    result.speculative = SpeculativeCounts{};
+    return result;
 }
 
 // Constructs the Session for one sampling configuration, mapping constructor
@@ -215,7 +221,7 @@ std::optional<GenerateResult> generate_speculative_stream(
         model, &state, request.prompt, request.prompt_len, request.prefill_chunk,
         logits.data(), request.cancel, error);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
-    if (prefill == PrefillOutcome::Cancelled) return cancelled_result();
+    if (prefill == PrefillOutcome::Cancelled) return cancelled_speculative_result();
 
     const auto argmax = [vocab](const float* values) {
         return static_cast<std::int32_t>(
@@ -281,8 +287,7 @@ std::optional<GenerateResult> generate_speculative_stream(
     result.tokens = std::move(generated);
     result.logprobs = std::move(logprobs);
     result.finish_reason = finish;
-    result.speculative_drafts = drafts;
-    result.speculative_accepted = accepted_drafts;
+    result.speculative = SpeculativeCounts{drafts, accepted_drafts};
     return result;
 }
 

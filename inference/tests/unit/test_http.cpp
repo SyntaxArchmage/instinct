@@ -447,6 +447,19 @@ void check_output_format() {
           "\"finish_reason\":\"max_tokens\"},{\"tokens\":[2,3],"
           "\"logprobs\":[-1.5,-2],\"finish_reason\":\"eos\"}]}");
 
+    GenerateResult speculative;
+    speculative.tokens = {1, 2};
+    speculative.logprobs = {0.0f, 0.0f};
+    speculative.finish_reason = FinishReason::MaxTokens;
+    speculative.speculative = instinct::frontend::SpeculativeCounts{2, 1};
+    CHECK(json_generate_result(speculative) ==
+          "{\"tokens\":[1,2],\"logprobs\":[0,0],"
+          "\"finish_reason\":\"max_tokens\","
+          "\"speculative_drafts\":2,\"speculative_accepted\":1}");
+    CHECK(sse_finish_event(speculative) ==
+          "data: {\"finish_reason\":\"max_tokens\","
+          "\"speculative_drafts\":2,\"speculative_accepted\":1}\n\n");
+
     StepResult step;
     step.token = 5;
     step.logprob = 0.25f;
@@ -455,7 +468,9 @@ void check_output_format() {
     step.done = true;
     CHECK(sse_token_event(step) ==
           "data: {\"token\":5,\"logprob\":0.25,\"done\":true}\n\n");
-    CHECK(sse_finish_event(FinishReason::Eos) ==
+    GenerateResult eos_result;
+    eos_result.finish_reason = FinishReason::Eos;
+    CHECK(sse_finish_event(eos_result) ==
           "data: {\"finish_reason\":\"eos\"}\n\n");
 }
 }  // namespace

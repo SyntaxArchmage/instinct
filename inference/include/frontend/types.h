@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -104,14 +105,18 @@ enum class FinishReason {
     Cancelled,
 };
 
+struct SpeculativeCounts {
+    std::size_t drafts = 0;    // K=1: one draft token per attempt
+    std::size_t accepted = 0;  // draft argmax matched the main model
+};
+
 struct GenerateResult {
     std::vector<std::int32_t> tokens;  // generated only; equals logprobs in size
     std::vector<float> logprobs;
     FinishReason finish_reason = FinishReason::None;
-    // MTP accounting; zero for the plain sampler and for a speculative request
-    // that terminates before its first draft step.
-    std::size_t speculative_drafts = 0;
-    std::size_t speculative_accepted = 0;
+    // Engaged by the MTP driver, including a speculative request that ends
+    // before its first draft step; nullopt for the plain sampler.
+    std::optional<SpeculativeCounts> speculative;
 };
 
 struct ScoreResult {

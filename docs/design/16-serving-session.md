@@ -134,7 +134,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - 非 stream 返回 `application/json`，finish reason 是 `eos` / `stop` / `max_tokens`
   （采样到 `stop` 列表中的 token 时停止并把它计入结果；同一 token 也是 EOS 时按
   `eos`）：
-  `{"tokens":[...],"logprobs":[...],"finish_reason":"..."}`。
+  `{"tokens":[...],"logprobs":[...],"finish_reason":"..."}`；`speculative=1` 的响应
+  额外带 flat 的 `"speculative_drafts":N,"speculative_accepted":M`（即使 N=0；
+  key 与 `/stats` 同名，口径为 returned result）。
 - `timeout_ms` 是 request-level deadline（0 关闭，上限 24 h），从 admission 起算
   （包含 queue wait），所有 task 走同一个 cancel predicate。deadline 只在 executor
   调度到该 task 时检查并返回，排队中的请求不会到点即回包（没有独立 timer）。generation 超时时：非
@@ -164,7 +166,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   prompt 的 clone 约 64 MiB KV + 159 MB GDN，仍远低于重新 prefill。
 - `stream=1` 返回 `text/event-stream`；每个 token 一个
   `data: {"token":...,"logprob":...,"done":...}`，最后
-  `data: {"finish_reason":"eos|stop|max_tokens|cancelled"}`。写客户端失败时 callback 返回
+  `data: {"finish_reason":"eos|stop|max_tokens|cancelled"}`；speculative 的 finish
+  event 额外带与上文相同的 `speculative_drafts` / `speculative_accepted`。写客户端失败时 callback 返回
   false，generation 记为 `cancelled`；generation 中途错误发
   `data: {"error":"generation failed"}`。
 - HTTP/1.1 连接默认 keep-alive：`/health`、`/stats` 与非 stream 的 `/generate` 复用同一 TCP
@@ -264,6 +267,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 | callback 返回 void | 调用方无法主动停止，serving 无法取消 |
 | 在 sampler 内屏蔽 stop token | stop 是 post-sampling 终止条件；mask 会改变采样分布，终止语义应统一在 Session/driver 层 |
 | server 直接持有 Session 跑循环以取得取消控制 | 需要复制 driver 循环并绕过 `GenerateRequest::cancel`；取消改由 request 级 predicate 表达 |
+| speculative 归因只放 `/stats` | 进程级累计 counter 在并发下无法归因到单个 request；响应内 flat counter 才能按请求算 accept rate，且复用 `/stats` 的 key |
 
 ## OPEN
 
