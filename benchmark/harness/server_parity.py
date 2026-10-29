@@ -24,11 +24,26 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 
 DEFAULT_BUILD = bench.ROOT / "build-cuda-release"
+# (readout key, stream, speculative); speculative output must replay the same
+# greedy tokens and must report MTP draft counters.
+TRANSPORTS = (
+    ("nonstream", False, False),
+    ("stream", True, False),
+    ("speculative", False, True),
+    ("speculative-stream", True, True),
+)
+
+
+class ServerSample(NamedTuple):
+    tokens: list[int]
+    drafts: int | None = None
+    accepted: int | None = None
 
 
 def parse_vec(data: bytes, code: str, what: str) -> list:
@@ -83,14 +98,19 @@ def cli_scores(cli: Path, model: Path, tokens_csv: str,
 
 
 def server_tokens(port: int, tokens_csv: str, max_new_tokens: int,
-                  timeout_s: float, stream: bool) -> list[int]:
+                  timeout_s: float, stream: bool,
+                  speculative: bool = False) -> ServerSample:
     url = f"http://127.0.0.1:{port}/generate"
     body = bench.parity_generate_body(tokens_csv, max_new_tokens,
-                                      stream=stream)
+                                      stream=stream,
+                                      speculative=speculative)
     if stream:
-        return bench.instinct_stream(url, timeout_s, body).tokens
+        result = bench.instinct_stream(url, timeout_s, body)
+        return ServerSample(result.tokens, result.speculative_drafts,
+                            result.speculative_accepted)
     _, payload = bench.http_json(url, timeout_s, body)
-    return payload["tokens"]
+    return ServerSample(payload["tokens"], payload.get("speculative_drafts"),
+                        payload.get("speculative_accepted"))
 
 
 def server_scores(port: int, tokens_csv: str, continuation_csv: str,
@@ -126,20 +146,28 @@ def evaluate_scores(server_logprobs: list[float],
     }, passed
 
 
-def evaluate_transports(server_streams: dict[str, list[int]],
-                        cli_stream: list[int],
-                        expected: int) -> tuple[dict, bool]:
+def evaluate_transports(server_samples: dict[str, ServerSample],
+                        cli_stream: list[int], expected: int,
+                        mtp_modes: set[str]) -> tuple[dict, bool]:
     modes = {}
     passed = True
-    for name, server_stream in server_streams.items():
-        prefix = bench.matched_prefix(server_stream, cli_stream)
-        mode_passed = (server_stream == cli_stream
-                       and len(server_stream) == expected)
+    for name, sample in server_samples.items():
+        prefix = bench.matched_prefix(sample.tokens, cli_stream)
+        mode_passed = (sample.tokens == cli_stream
+                       and len(sample.tokens) == expected)
+        if name in mtp_modes:
+            # Token equality alone cannot prove the MTP driver ran: a server
+            # that ignored speculative=1 would also match greedy. Require the
+            # draft counters that only the speculative driver reports.
+            mode_passed = (mode_passed and sample.drafts is not None
+                           and sample.drafts > 0)
         passed = passed and mode_passed
         modes[name] = {
             "matched_prefix": prefix,
             "status": "pass" if mode_passed else "fail",
-            "tokens": server_stream,
+            "tokens": sample.tokens,
+            "speculative_drafts": sample.drafts,
+            "speculative_accepted": sample.accepted,
         }
     return modes, passed
 
@@ -206,10 +234,11 @@ def main(argv=None) -> int:
         process, log_path = bench.start_server(
             command, port, args.startup_timeout_s, "instinct-server-")
         try:
-            server_streams = {
+            server_samples = {
                 name: server_tokens(port, tokens_csv, args.max_new_tokens,
-                                    args.request_timeout_s, stream)
-                for name, stream in (("nonstream", False), ("stream", True))
+                                    args.request_timeout_s, stream,
+                                    speculative)
+                for name, stream, speculative in TRANSPORTS
             }
             server_logprobs = (server_scores(port, tokens_csv, score_csv,
                                              args.request_timeout_s)
@@ -219,8 +248,9 @@ def main(argv=None) -> int:
         cli_stream = cli_tokens(cli_binary, args.model, tokens_csv,
                                 args.max_new_tokens, args.backend,
                                 args.prefill_chunk, args.request_timeout_s)
-        modes, passed = evaluate_transports(server_streams, cli_stream,
-                                            args.max_new_tokens)
+        mtp_modes = {name for name, _, speculative in TRANSPORTS if speculative}
+        modes, passed = evaluate_transports(server_samples, cli_stream,
+                                            args.max_new_tokens, mtp_modes)
         score_result = None
         if score_csv is not None and passed:
             cli_logprobs = cli_scores(cli_binary, args.model, tokens_csv,
@@ -231,7 +261,7 @@ def main(argv=None) -> int:
                 server_logprobs, cli_logprobs)
             passed = passed and score_passed
         result = {
-            "schema": "instinct-server-parity.v3",
+            "schema": "instinct-server-parity.v4",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},

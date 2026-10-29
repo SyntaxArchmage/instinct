@@ -177,9 +177,11 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   main push blocking，PR advisory（`continue-on-error`），artifact 上传
   `benchmark/results/readout/`。job 级 `concurrency` 串行化同一 H800 host 的 benchmark。
   suite 的 `parity.server` entry 比较 `instinct-server /generate` 与
-  `instinct-cli --tokens-out` 的 exact token 流（同一 engine `generate()`，不依赖
-  reference margin）；同一 server/CLI 生命周期内同时跑 JSON 与 SSE 两条响应路径，
-  并按 entry 的 `score` 配置比较 `/score` 与 CLI `--score-out` 的 f32 logprobs
+  `instinct-cli --tokens-out` 的 exact token 流；同一 server/CLI 生命周期内跑
+  nonstream、SSE、`speculative=1` 与 `speculative=1&stream=1` 四条生成路径。
+  nonstream/SSE 共享 `generate()`；speculative 两路按 [11](11-prefill-forward.md)
+  的 MTP「验证后重放」契约必须输出同一 greedy 流，并断言 draft counters > 0。
+  同一 entry 的 `score` 配置还比较 `/score` 与 CLI `--score-out` 的 f32 logprobs
   （JSON 值 cast 回 f32 后逐值相等）。它作为 parity 的第一个 kind 执行，verdict
   汇总进 `parity.json`；它是 deterministic check，但仍沿用 parity step 的
   main blocking / PR advisory 策略，不单独定义第二种 blocking class。

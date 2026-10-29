@@ -481,6 +481,8 @@ class StreamResult(NamedTuple):
     tokens: list[int]
     finish_reason: str | None
     timings: dict
+    speculative_drafts: int | None = None
+    speculative_accepted: int | None = None
 
 
 # Folds the token-ID server's /generate SSE stream into one request result.
@@ -491,6 +493,8 @@ def instinct_stream(url: str, timeout: float, body: bytes) -> StreamResult:
     ttft_s = None
     finish_reason = None
     timings = {}
+    drafts = None
+    accepted = None
     for arrival, payload in http_sse(url, timeout, body):
         last_arrival = arrival
         if "error" in payload:
@@ -502,10 +506,12 @@ def instinct_stream(url: str, timeout: float, body: bytes) -> StreamResult:
         if "finish_reason" in payload:
             finish_reason = payload["finish_reason"]
             timings = payload.get("timings") or {}
+            drafts = payload.get("speculative_drafts")
+            accepted = payload.get("speculative_accepted")
     if finish_reason is None or not timings:
         fail("stream ended without finish and timings", EXIT_PARTIAL)
     return StreamResult(last_arrival - started, ttft_s, tokens, finish_reason,
-                        timings)
+                        timings, drafts, accepted)
 
 
 def _log_tail(log_path: str) -> str:
@@ -732,22 +738,26 @@ def matched_prefix(left: list[int], right: list[int]) -> int:
 # Query string for the internal token-ID /generate endpoint. Values stay plain
 # (the server does not percent-decode).
 def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
-                  eos: int | None = None, stream: bool = False) -> str:
+                  eos: int | None = None, stream: bool = False,
+                  speculative: bool = False) -> str:
     body = (f"tokens={tokens_csv}&max_new_tokens={max_new_tokens}"
             f"&temperature={1 if samples > 1 else 0}&n={samples}")
     if eos is not None:
         body += f"&eos={eos}"
     if stream:
         body += "&stream=1"
+    if speculative:
+        body += "&speculative=1"
     return body
 
 
 # /generate body shared by parity runs: one greedy sample, EOS disabled so the
 # stream length is exactly max_new_tokens.
 def parity_generate_body(tokens_csv: str, max_new_tokens: int,
-                         stream: bool = False) -> bytes:
+                         stream: bool = False,
+                         speculative: bool = False) -> bytes:
     return generate_body(tokens_csv, max_new_tokens, 1, eos=-1,
-                         stream=stream).encode()
+                         stream=stream, speculative=speculative).encode()
 
 
 def median_mad(values: list[float]) -> dict:

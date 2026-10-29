@@ -16,7 +16,7 @@
 | `harness/bench.py` | 单文件 stdlib readout：run / accept / gate / report / parity |
 | `harness/server_bench.py` | exploratory HTTP server readout（generate/score、cache sweep、timing/rate） |
 | `harness/server_compare.py` | exploratory server parity/throughput vs `llama-server`（token-ID、greedy） |
-| `harness/server_parity.py` | CI gate：server `/generate`（JSON+SSE）与 `/score` 对 CLI raw dump 的 parity |
+| `harness/server_parity.py` | CI gate：server `/generate`（JSON/SSE/speculative±SSE）与 `/score` 对 CLI raw dump 的 parity |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
 | `results/` | 输出，gitignored |
 
@@ -241,15 +241,18 @@ reps 内 deterministic；16-token 的分叉符合 [09 §7](../docs/design/09-ben
 `benchmark/harness/server_parity.py` 是 server plumbing gate：用同一 raw token-ID
 prompt、`eos=-1` 与 greedy budget（suite `parity.server` 的 64 prompt / 8 new /
 chunk 128）分别驱动 `instinct-server /generate` 和 `instinct-cli --tokens-out`。
-同一 server 生命周期内依次发 JSON 与 SSE 请求，两条 token 流都对同一条 CLI stream
-逐 token 比较；suite entry 配置 `score` 时还跑 `/score`，与 CLI `--score-out` 的
+同一 server 生命周期内依次发 nonstream、SSE、`speculative=1` 与
+`speculative=1&stream=1` 四条请求；四条 token 流都对同一条 CLI greedy stream 逐
+token 比较。nonstream/SSE 共享 `generate()`；speculative 两路走 MTP driver，按
+[11](../docs/design/11-prefill-forward.md) 的「验证后重放」契约必须输出同一 greedy
+流，并断言 `speculative_drafts > 0`，避免 server 忽略 `speculative=1` 时 false
+pass。suite entry 配置 `score` 时还跑 `/score`，与 CLI `--score-out` 的
 little-endian f32 logprobs 比较：JSON 的 `%.9g` 先 cast 回 f32，再要求逐值相等。
-两者来自同一个 `--engine-build` 且共享 engine 的 `generate()`/scoring 路径，不受
-reference margin 影响。它由 `bench.py parity` 作为 `server` entry 执行，
+两者来自同一个 `--engine-build`，不受 cross-implementation reference margin 影响。它由 `bench.py parity` 作为 `server` entry 执行，
 verdict 并入 `parity.json`（`status` 汇总），因此现有 `--parity` → gate →
 `record_run.py` 链路会消费它；CI 沿用 parity step 的 PR advisory / main blocking
-策略。readout 写 `status=pass|fail`、`transports`（nonstream/stream 各自
-matched_prefix 与 token 流）、`score`（max_abs_diff/logprobs）及 CLI 流，
+策略。readout 写 `status=pass|fail`、`transports`（四路各自 matched_prefix、
+token 流与 speculative counters）、`score`（max_abs_diff/logprobs）及 CLI 流，
 单独运行时 mismatch 返回 `EXIT_REGRESSION`（1）。cross-llama 的 token 相等仍只作
 探索性读数，见上一节。
 

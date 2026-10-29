@@ -70,15 +70,26 @@ class ServerTokensTest(unittest.TestCase):
     def test_reads_generate_response(self):
         with mock.patch.object(bench, "http_json",
                                return_value=(0.1, {"tokens": [7, 8]})):
-            tokens = server_parity.server_tokens(18181, "1,2", 2, 5.0, False)
-        self.assertEqual(tokens, [7, 8])
+            result = server_parity.server_tokens(18181, "1,2", 2, 5.0, False)
+        self.assertEqual(result.tokens, [7, 8])
 
     def test_reads_stream_tokens(self):
         stream = bench.StreamResult(0.1, 0.05, [7, 8], "max_tokens", {})
         with mock.patch.object(bench, "instinct_stream",
                                return_value=stream):
-            tokens = server_parity.server_tokens(18181, "1,2", 2, 5.0, True)
-        self.assertEqual(tokens, [7, 8])
+            result = server_parity.server_tokens(18181, "1,2", 2, 5.0, True)
+        self.assertEqual(result.tokens, [7, 8])
+
+    def test_speculative_requests_mtp(self):
+        payload = {"tokens": [7, 8], "speculative_drafts": 3,
+                   "speculative_accepted": 1}
+        with mock.patch.object(bench, "http_json",
+                               return_value=(0.1, payload)) as req:
+            result = server_parity.server_tokens(18181, "1,2", 2, 5.0,
+                                                 False, speculative=True)
+        self.assertEqual(result.tokens, [7, 8])
+        self.assertEqual(result.drafts, 3)
+        self.assertIn(b"speculative=1", req.call_args.args[2])
 
 
 class ServerScoresTest(unittest.TestCase):
@@ -113,17 +124,38 @@ class EvaluateScoresTest(unittest.TestCase):
 
 class EvaluateTransportsTest(unittest.TestCase):
     def test_both_transports_must_match(self):
+        samples = {
+            "nonstream": server_parity.ServerSample([1, 2, 3]),
+            "stream": server_parity.ServerSample([1, 2, 3]),
+        }
         modes, passed = server_parity.evaluate_transports(
-            {"nonstream": [1, 2, 3], "stream": [1, 2, 3]}, [1, 2, 3], 3)
+            samples, [1, 2, 3], 3, set())
         self.assertTrue(passed)
         self.assertEqual(modes["stream"]["status"], "pass")
 
     def test_one_mismatch_fails_the_gate(self):
+        samples = {
+            "nonstream": server_parity.ServerSample([1, 2, 3]),
+            "stream": server_parity.ServerSample([1, 9, 3]),
+        }
         modes, passed = server_parity.evaluate_transports(
-            {"nonstream": [1, 2, 3], "stream": [1, 9, 3]}, [1, 2, 3], 3)
+            samples, [1, 2, 3], 3, set())
         self.assertFalse(passed)
         self.assertEqual(modes["stream"]["matched_prefix"], 1)
         self.assertEqual(modes["stream"]["status"], "fail")
+
+    def test_speculative_requires_draft_counters(self):
+        samples = {
+            "speculative": server_parity.ServerSample([1, 2, 3]),
+        }
+        _, passed = server_parity.evaluate_transports(
+            samples, [1, 2, 3], 3, {"speculative"})
+        self.assertFalse(passed)
+        samples["speculative"] = server_parity.ServerSample([1, 2, 3], 4, 2)
+        modes, passed = server_parity.evaluate_transports(
+            samples, [1, 2, 3], 3, {"speculative"})
+        self.assertTrue(passed)
+        self.assertEqual(modes["speculative"]["speculative_drafts"], 4)
 
 
 if __name__ == "__main__":
