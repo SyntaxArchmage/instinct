@@ -214,6 +214,8 @@ Promotion 判据（机械、可重放）：
   与 KV doubling 对 32K/128K 的影响。
 - standard/long 的 scheduled workflow 与 model 在 runner 上的稳定路径；v1 CI 只有
   smoke，standard baseline 仅手动生成，long baseline 尚未 accept。
+- server prompt-cache 的 entry/budget 默认值需要什么 workload sweep（不同 prompt
+  set、hit/miss 分层、warmup/repeat）后才能冻结？当前只有探索性 on/off readout。
 - `eval-result.v1`、`var/rsi/runs/<run-id>/`、自动 promote/rollback 状态机与
   `Eval-Run:` commit trailer。
 - parity 的结构化 metric（复用 benchmark-tool 的 KL/top-k/margin），当前只记录

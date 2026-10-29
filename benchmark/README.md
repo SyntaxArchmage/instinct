@@ -14,6 +14,7 @@
 | `compare_throughput.sh` | matched-protocol engine vs llama.cpp throughput 对比 |
 | `suite/suite.v1.json` | versioned readout suite（smoke/standard/long、parity prompt） |
 | `harness/bench.py` | 单文件 stdlib readout：run / accept / gate / report / parity |
+| `harness/server_bench.py` | exploratory HTTP server readout（cache on/off、hit/miss latency） |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
 | `results/` | 输出，gitignored |
 
@@ -92,6 +93,26 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 - 当前 baseline（中位）：smoke 128/1K prefill 371.9/362.2 t/s、decode
   62.14/57.88 t/s；standard 1K/4K/32K prefill 361.0/332.2/190.9 t/s、decode
   57.82/43.77/13.48 t/s。
+
+### Server prompt-cache workload readout
+
+`benchmark/harness/server_bench.py` 是探索性 server readout（不是 gate）：启动
+`instinct-server`，用 repeat/alternate prompt 负载发 HTTP POST `/generate`（token list
+放 body，避开 64 KiB header 限制），逐请求读取 `/stats` delta 并把样本分成
+hit/miss/uncached；`--compare-cache` 依次跑 `--prefill-cache-tokens 0` 与
+`--cache-tokens`（默认 32768）。结果写 `benchmark/results/readout/`，不参与
+committed baseline；entry/budget sweep 尚未做。
+
+```bash
+python3 benchmark/harness/server_bench.py \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --prompt-tokens 1024 --requests 4 --pattern alternate --compare-cache
+```
+
+2026-10-29 H800 GPU 1 的 27B smoke（1024-token、4 个 alternate 请求）：
+cache=0 uncached median 2.85 s；cache=32768 时 hit median 0.012 s、miss median
+2.87 s、hit rate 0.5。hit 与 miss 分开统计，不把两者混成一个 median；该 readout 只用
+于观察 cache on/off，不作为 regression 判据，也不足以单独决定 entry/budget 默认值。
 
 以上 readout 读数替代了下面手写的历史数字；历史数字保留作为优化线索，不再作为
 regression 基线。
