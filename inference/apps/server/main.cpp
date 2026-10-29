@@ -30,6 +30,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <list>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -74,7 +75,7 @@ void usage() {
         "  --host ADDR          default 127.0.0.1\n"
         "  --port PORT          default 8080\n"
         "  --prefill-chunk N    prompt chunk size (default 128)\n"
-        "  --prefill-cache-tokens N  max prompt tokens cached (default 32768; 0 disables)\n"
+        "  --prefill-cache-tokens N  total cached prompt tokens (default 32768; 0 disables)\n"
         "endpoints:\n"
         "  GET /health\n"
         "  GET /stats\n"
@@ -348,31 +349,71 @@ inline instinct::frontend::GenerateRequest make_request(
     return request;
 }
 
-// One-entry exact-prompt cache for generation. The source session is
-// never decoded; each request clones its KV/GDN state so the cache stays
-// reusable. Repeats amortize the clone; unique/alternating prompts pay it.
+// LRU exact-prompt cache for generation. The source sessions are never
+// decoded; each request clones a source's KV/GDN state so entries stay
+// reusable. The token budget bounds KV residency; at most
+// kMaxPromptCacheEntries sources (and their fixed GDN state) are retained.
 constexpr std::size_t kDefaultPromptCacheTokens = 32768;
+constexpr std::size_t kMaxPromptCacheEntries = 8;
 
 template <typename ModelT>
 class PrefillCache {
 public:
-    bool matches(const std::int32_t* prompt, int prompt_len) const {
-        return session_.has_value() && prompt_.size() ==
-                   static_cast<std::size_t>(prompt_len) &&
-               std::equal(prompt_.begin(), prompt_.end(), prompt);
+    explicit PrefillCache(std::size_t token_budget)
+        : budget_(token_budget) {}
+
+    bool enabled() const { return budget_ != 0; }
+
+    const instinct::frontend::Session<ModelT>* find(
+        const std::int32_t* prompt, int prompt_len) {
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->prompt.size() != static_cast<std::size_t>(prompt_len)) continue;
+            if (it->prompt.front() != prompt[0] ||
+                it->prompt.back() != prompt[prompt_len - 1]) {
+                continue;
+            }
+            if (!std::equal(it->prompt.begin(), it->prompt.end(), prompt)) continue;
+            entries_.splice(entries_.end(), entries_, it);
+            return &entries_.back().session;
+        }
+        return nullptr;
     }
 
-    const instinct::frontend::Session<ModelT>& source() const { return *session_; }
+    // Evicts LRU entries before a miss prefills, so the new state and the
+    // retained states do not overlap beyond the configured entry count.
+    void make_room(std::size_t prompt_len) {
+        while (!entries_.empty() &&
+               (tokens_ + prompt_len > budget_ ||
+                entries_.size() >= kMaxPromptCacheEntries)) {
+            tokens_ -= entries_.front().prompt.size();
+            entries_.pop_front();
+        }
+    }
 
-    void store(instinct::frontend::Session<ModelT> session,
-               const std::int32_t* prompt, int prompt_len) {
-        session_.emplace(std::move(session));
-        prompt_.assign(prompt, prompt + prompt_len);
+    const instinct::frontend::Session<ModelT>* store(
+        instinct::frontend::Session<ModelT> session,
+        const std::int32_t* prompt, int prompt_len) {
+        if (budget_ == 0 || prompt_len <= 0 ||
+            static_cast<std::size_t>(prompt_len) > budget_) {
+            return nullptr;
+        }
+        make_room(static_cast<std::size_t>(prompt_len));
+        entries_.push_back(Entry{std::move(session),
+                                 std::vector<std::int32_t>(prompt,
+                                                           prompt + prompt_len)});
+        tokens_ += static_cast<std::size_t>(prompt_len);
+        return &entries_.back().session;
     }
 
 private:
-    std::optional<instinct::frontend::Session<ModelT>> session_;
-    std::vector<std::int32_t> prompt_;
+    struct Entry {
+        instinct::frontend::Session<ModelT> session;
+        std::vector<std::int32_t> prompt;
+    };
+
+    std::list<Entry> entries_;
+    std::size_t budget_;
+    std::size_t tokens_ = 0;
 };
 
 // Returns a prefilled source for cache-eligible requests, storing it on a
@@ -383,16 +424,16 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
     const ModelT& model, const instinct::frontend::GenerateRequest& request,
     PrefillCache<ModelT>* cache, ServerStats* stats,
     instinct::frontend::PrefillOutcome* outcome, std::string* error) {
-    if (cache->matches(request.prompt, request.prompt_len)) {
+    if (const auto* source = cache->find(request.prompt, request.prompt_len)) {
         ++stats->prefill_cache_hits;
         *outcome = instinct::frontend::PrefillOutcome::Complete;
-        return &cache->source();
+        return source;
     }
     ++stats->prefill_cache_misses;
+    cache->make_room(static_cast<std::size_t>(request.prompt_len));
     auto source = instinct::frontend::prefill_source(model, request, outcome, error);
     if (*outcome != instinct::frontend::PrefillOutcome::Complete) return nullptr;
-    cache->store(std::move(*source), request.prompt, request.prompt_len);
-    return &cache->source();
+    return cache->store(std::move(*source), request.prompt, request.prompt_len);
 }
 
 // Bounded FIFO between connection threads and the single generation executor.
@@ -654,7 +695,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
         make_request(query, prefill_chunk);
     request.cancel = make_cancel(writer, server_stopping, deadline);
     const bool cache_eligible =
-        cache_max_tokens != 0 && !query.speculative &&
+        cache->enabled() && !query.speculative &&
         query.tokens.size() <= cache_max_tokens;
     std::string error;
     bool stream_started = false;
@@ -743,7 +784,7 @@ void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
                   ServerStats* stats,
                   const std::atomic<bool>* server_stopping,
                   std::size_t cache_max_tokens) {
-    PrefillCache<ModelT> cache;
+    PrefillCache<ModelT> cache(cache_max_tokens);
     while (auto task = queue->pop()) {
         // A client that disconnected while queued would waste a full task.
         if (peer_abandoned(task->writer, server_stopping)) {
