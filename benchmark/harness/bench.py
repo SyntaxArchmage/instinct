@@ -635,6 +635,8 @@ def load_suite(path: Path) -> dict:
                         or entry["prefill_chunk"] <= 0):
                     fail(f"server parity entry {entry.get('id')} has invalid "
                          f"prefill_chunk")
+                if "score" in entry:
+                    validate_score(entry.get("id"), entry["score"])
     return data
 
 
@@ -680,6 +682,12 @@ def validate_prompt(prompt: dict) -> None:
     fail(f"unknown prompt kind: {kind}")
 
 
+def validate_score(entry_id, score) -> None:
+    if not isinstance(score, dict) or "continuation" not in score:
+        fail(f"server parity entry {entry_id} has invalid score")
+    validate_prompt(score["continuation"])
+
+
 def prompt_tokens(prompt: dict) -> list[int]:
     kind = prompt.get("kind")
     if kind == "range":
@@ -697,6 +705,17 @@ def prompt_bytes(tokens: list[int]) -> bytes:
 
 def range_prompt_tokens(start: int, count: int) -> list[int]:
     return prompt_tokens({"kind": "range", "start": start, "count": count})
+
+
+def parse_csv_tokens(text: str) -> list[int]:
+    return [int(value) for value in text.split(",")]
+
+
+# Query string shared by /score clients; continuation strings stay plain.
+def score_body(tokens_csv: str, continuations: list[str]) -> str:
+    parts = [f"tokens={tokens_csv}"]
+    parts += [f"continuation={continuation}" for continuation in continuations]
+    return "&".join(parts)
 
 
 def token_csv(tokens: list[int]) -> str:
@@ -1774,6 +1793,10 @@ def command_parity(args) -> int:
                            "--max-new-tokens", str(entry["n_tokens"]),
                            "--prefill-chunk", str(entry["prefill_chunk"]),
                            "--out", str(log_dir / f"{entry['id']}.json")]
+                if "score" in entry:
+                    continuation = token_csv(
+                        prompt_tokens(entry["score"]["continuation"]))
+                    command += ["--score-continuation", continuation]
             log_path = log_dir / f"{entry['id']}.log"
             try:
                 result = subprocess.run(command, env=env, text=True,

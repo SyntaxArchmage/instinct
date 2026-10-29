@@ -110,10 +110,10 @@ def make_continuation(index: int, count: int) -> str:
 
 
 def score_body(tokens: str, continuations: int, continuation_tokens: int) -> str:
-    parts = [f"tokens={tokens}"]
-    parts += [f"continuation={make_continuation(index, continuation_tokens)}"
-              for index in range(continuations)]
-    return "&".join(parts)
+    return bench.score_body(tokens, [
+        make_continuation(index, continuation_tokens)
+        for index in range(continuations)
+    ])
 
 
 def read_stats(port: int) -> dict:

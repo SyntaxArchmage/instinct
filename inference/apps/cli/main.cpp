@@ -53,6 +53,7 @@ struct RunOptions {
     std::vector<std::int32_t> stop_ids;
     std::vector<std::pair<std::int32_t, float>> logit_bias;
     std::vector<std::int32_t> score_tokens;
+    const char* score_out = nullptr;
 };
 
 instinct::frontend::SamplingParams sampling_params(const RunOptions& options) {
@@ -91,6 +92,7 @@ void usage() {
         "  --eos ID             default: model EOS; -1 disables\n"
         "  --stop-ids ID,ID     extra stop tokens (finish_reason=stop)\n"
         "  --score ID,ID        score these continuation tokens after --tokens\n"
+        "  --score-out FILE     write continuation logprobs as little-endian f32\n"
         "  --logit-bias T:V,..  add V to token T's logit (before penalties)\n"
         "  --stream             print each generated token as it is sampled\n"
         "  --logits-out FILE    dump last-token logits and exit (parity mode)\n"
@@ -328,6 +330,11 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         std::printf("\n");
         print_logprobs(result->logprobs);
         std::printf("\ntotal: %.6f\n", result->total_logprob());
+        if (options.score_out != nullptr &&
+            !write_raw(options.score_out, result->logprobs.data(),
+                       result->logprobs.size() * sizeof(float))) {
+            return 1;
+        }
         return 0;
     }
     if (options.logits_out != nullptr) {
@@ -461,6 +468,9 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--score") == 0) {
             options.score_tokens.clear();
             if (!parse_tokens(value(), &options.score_tokens)) return invalid();
+        } else if (std::strcmp(option, "--score-out") == 0) {
+            options.score_out = value();
+            if (options.score_out == nullptr) return invalid();
         } else if (std::strcmp(option, "--max-new-tokens") == 0) {
             if (!parse_long(value(), 1, 1 << 20, &options.max_new_tokens)) {
                 return invalid();
@@ -596,6 +606,10 @@ int main(int argc, char** argv) {
     if (options.samples > 1 &&
         !instinct::frontend::supports_group_sampling(sampling_params(options))) {
         std::fprintf(stderr, "error: --samples > 1 requires --temperature > 0\n");
+        return 2;
+    }
+    if (options.score_out != nullptr && options.score_tokens.empty()) {
+        std::fprintf(stderr, "error: --score-out requires --score\n");
         return 2;
     }
     if (!options.score_tokens.empty() &&

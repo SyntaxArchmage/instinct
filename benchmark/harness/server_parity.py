@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Server/CLI token parity gate for the token-ID HTTP server.
+"""Server/CLI parity gate (tokens + score) for the token-ID HTTP server.
 
 Drives instinct-server and instinct-cli with the same raw token-ID prompt,
-greedy budget, and disabled EOS. Both use the engine's generate() path, so the
-token streams must match exactly for any backend. This is the stable
-server-plumbing invariant; cross-implementation parity with llama.cpp lives in
-server_compare.py and remains exploratory because it depends on the reference
-margin.
+greedy budget, and disabled EOS, and compares JSON/SSE token streams with the
+CLI's raw token dump. When a score continuation is supplied, it also compares
+/score logprobs with the CLI's raw f32 dump. Both sides use the engine's
+generate()/scoring path, so equality is a stable invariant for any backend;
+cross-implementation parity with llama.cpp lives in server_compare.py and
+remains exploratory because it depends on the reference margin.
 
 Exit 1 on mismatch after writing the readout.
 
@@ -30,31 +31,55 @@ import bench  # noqa: E402
 DEFAULT_BUILD = bench.ROOT / "build-cuda-release"
 
 
-def parse_i32(data: bytes) -> list[int]:
+def parse_vec(data: bytes, code: str, what: str) -> list:
     if len(data) % 4 != 0:
-        bench.fail(f"token stream size {len(data)} is not i32-aligned",
+        bench.fail(f"{what} size {len(data)} is not 4-byte-aligned",
                    bench.EXIT_PARTIAL)
-    return list(struct.unpack(f"<{len(data) // 4}i", data))
+    return list(struct.unpack(f"<{len(data) // 4}{code}", data))
 
 
-def cli_tokens(cli: Path, model: Path, tokens_csv: str, max_new_tokens: int,
-               backend: str, prefill_chunk: int,
-               timeout_s: float) -> list[int]:
+def parse_i32(data: bytes) -> list[int]:
+    return parse_vec(data, "i", "token stream")
+
+
+def parse_f32(data: bytes) -> list[float]:
+    return parse_vec(data, "f", "score stream")
+
+
+def cli_dump(cli: Path, model: Path, extra_args: list[str],
+             out_flag: str, dump_name: str, timeout_s: float) -> bytes:
     with tempfile.TemporaryDirectory() as directory:
-        out_path = Path(directory) / "tokens.i32"
-        command = [
-            str(cli), "--model", str(model), "--tokens", tokens_csv,
-            "--max-new-tokens", str(max_new_tokens), "--eos", "-1",
-            "--tokens-out", str(out_path), "--backend", backend,
-            "--prefill-chunk", str(prefill_chunk),
-        ]
+        out_path = Path(directory) / dump_name
+        command = [str(cli), "--model", str(model), *extra_args,
+                   out_flag, str(out_path)]
         result = subprocess.run(command, capture_output=True, text=True,
                                 timeout=timeout_s)
         if result.returncode != 0:
             bench.fail(f"instinct-cli failed ({result.returncode}): "
                        f"{(result.stderr or result.stdout)[-400:]}",
                        bench.EXIT_PARTIAL)
-        return parse_i32(out_path.read_bytes())
+        return out_path.read_bytes()
+
+
+def cli_tokens(cli: Path, model: Path, tokens_csv: str, max_new_tokens: int,
+               backend: str, prefill_chunk: int,
+               timeout_s: float) -> list[int]:
+    data = cli_dump(cli, model, [
+        "--tokens", tokens_csv,
+        "--max-new-tokens", str(max_new_tokens), "--eos", "-1",
+        "--backend", backend, "--prefill-chunk", str(prefill_chunk),
+    ], "--tokens-out", "tokens.i32", timeout_s)
+    return parse_i32(data)
+
+
+def cli_scores(cli: Path, model: Path, tokens_csv: str,
+               continuation_csv: str, backend: str, prefill_chunk: int,
+               timeout_s: float) -> list[float]:
+    data = cli_dump(cli, model, [
+        "--tokens", tokens_csv, "--score", continuation_csv,
+        "--backend", backend, "--prefill-chunk", str(prefill_chunk),
+    ], "--score-out", "scores.f32", timeout_s)
+    return parse_f32(data)
 
 
 def server_tokens(port: int, tokens_csv: str, max_new_tokens: int,
@@ -66,6 +91,39 @@ def server_tokens(port: int, tokens_csv: str, max_new_tokens: int,
         return bench.instinct_stream(url, timeout_s, body).tokens
     _, payload = bench.http_json(url, timeout_s, body)
     return payload["tokens"]
+
+
+def server_scores(port: int, tokens_csv: str, continuation_csv: str,
+                  timeout_s: float) -> list[float]:
+    body = bench.score_body(tokens_csv, [continuation_csv]).encode()
+    _, payload = bench.http_json(
+        f"http://127.0.0.1:{port}/score", timeout_s, body)
+    if payload.get("cancelled"):
+        bench.fail("/score was cancelled", bench.EXIT_PARTIAL)
+    return payload["logprobs"]
+
+
+def as_f32(value: float) -> float:
+    # JSON prints %.9g, which is enough to round-trip a float32. Cast it back
+    # so the comparison is exact against the CLI's raw f32 dump.
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def evaluate_scores(server_logprobs: list[float],
+                    cli_logprobs: list[float]) -> tuple[dict, bool]:
+    server_f32 = [as_f32(value) for value in server_logprobs]
+    matched = len(server_f32) == len(cli_logprobs)
+    max_diff = max((abs(server - cli)
+                    for server, cli in zip(server_f32, cli_logprobs)),
+                   default=None)
+    passed = matched and bool(server_f32) and server_f32 == cli_logprobs
+    return {
+        "status": "pass" if passed else "fail",
+        "matched_length": matched,
+        "max_abs_diff": max_diff,
+        "server_logprobs": server_f32,
+        "cli_logprobs": cli_logprobs,
+    }, passed
 
 
 def evaluate_transports(server_streams: dict[str, list[int]],
@@ -100,6 +158,8 @@ def main(argv=None) -> int:
                         help="range 1..N (default 64)")
     parser.add_argument("--max-new-tokens", type=int, default=8)
     parser.add_argument("--prefill-chunk", type=int, default=128)
+    parser.add_argument("--score-continuation",
+                        help="comma-separated continuation token IDs for /score")
     parser.add_argument("--port", type=int, default=0,
                         help="server port; 0 picks a free port")
     parser.add_argument("--startup-timeout-s", type=float, default=180.0)
@@ -119,12 +179,19 @@ def main(argv=None) -> int:
 
     if args.tokens is not None:
         try:
-            tokens = [int(value) for value in args.tokens.split(",")]
+            tokens = bench.parse_csv_tokens(args.tokens)
         except ValueError:
             parser.error("invalid --tokens")
     else:
         tokens = bench.range_prompt_tokens(1, args.prompt_tokens)
     tokens_csv = bench.token_csv(tokens)
+    score_csv = None
+    if args.score_continuation is not None:
+        try:
+            score_tokens = bench.parse_csv_tokens(args.score_continuation)
+        except ValueError:
+            parser.error("invalid --score-continuation")
+        score_csv = bench.token_csv(score_tokens)
     port = args.port or bench.free_port()
     command = [
         str(server_binary), "--model", str(args.model),
@@ -144,6 +211,9 @@ def main(argv=None) -> int:
                                     args.request_timeout_s, stream)
                 for name, stream in (("nonstream", False), ("stream", True))
             }
+            server_logprobs = (server_scores(port, tokens_csv, score_csv,
+                                             args.request_timeout_s)
+                               if score_csv is not None else None)
         finally:
             bench.stop_server(process)
         cli_stream = cli_tokens(cli_binary, args.model, tokens_csv,
@@ -151,8 +221,17 @@ def main(argv=None) -> int:
                                 args.prefill_chunk, args.request_timeout_s)
         modes, passed = evaluate_transports(server_streams, cli_stream,
                                             args.max_new_tokens)
+        score_result = None
+        if score_csv is not None and passed:
+            cli_logprobs = cli_scores(cli_binary, args.model, tokens_csv,
+                                      score_csv, args.backend,
+                                      args.prefill_chunk,
+                                      args.request_timeout_s)
+            score_result, score_passed = evaluate_scores(
+                server_logprobs, cli_logprobs)
+            passed = passed and score_passed
         result = {
-            "schema": "instinct-server-parity.v2",
+            "schema": "instinct-server-parity.v3",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -168,6 +247,8 @@ def main(argv=None) -> int:
             "cli_tokens": cli_stream,
             "server_log": log_path,
         }
+        if score_result is not None:
+            result["score"] = score_result
         out = args.out or (bench.DEFAULT_RESULTS /
                            f"server-parity-{bench.utc_stamp()}.json")
         bench.write_json(out, result)
@@ -181,6 +262,9 @@ def main(argv=None) -> int:
         print(f"  {name}: matched_prefix "
               f"{mode['matched_prefix']}/{args.max_new_tokens} "
               f"{mode['status']}")
+    if score_result is not None:
+        print(f"  score: max_abs_diff={score_result['max_abs_diff']} "
+              f"{score_result['status']}")
     return bench.EXIT_OK if passed else bench.EXIT_REGRESSION
 
 

@@ -134,7 +134,14 @@
           "count": 64
         },
         "n_tokens": 8,
-        "prefill_chunk": 128
+        "prefill_chunk": 128,
+        "score": {
+          "continuation": {
+            "kind": "range",
+            "start": 100000,
+            "count": 8
+          }
+        }
       }
     ]
   },
