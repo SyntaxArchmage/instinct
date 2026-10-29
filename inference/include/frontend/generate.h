@@ -4,6 +4,7 @@
 #include "frontend/types.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -19,6 +20,14 @@ namespace instinct::frontend {
 inline constexpr int kDefaultPrefillChunk = 128;
 
 enum class PrefillOutcome { Complete, Cancelled, Failed };
+
+// Elapsed steady-clock time, used for GenerateResult's prefill/decode split.
+inline std::uint64_t elapsed_ns(std::chrono::steady_clock::time_point start) {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count());
+}
 
 // Feeds a prompt through chunked prefill; the final chunk computes logits.
 // `cancel` is checked before each chunk, so an abandoned request stops within
@@ -78,14 +87,30 @@ inline bool validate_request(const GenerateRequest& request, std::string* error)
 
 inline bool always_continue(const StepResult&) { return true; }
 
-inline GenerateResult cancelled_result() {
-    return GenerateResult{{}, {}, FinishReason::Cancelled, std::nullopt};
+inline GenerateResult cancelled_result(std::uint64_t prefill_ns = 0) {
+    GenerateResult result{{}, {}, FinishReason::Cancelled, std::nullopt};
+    result.prefill_ns = prefill_ns;
+    return result;
 }
 
-inline GenerateResult cancelled_speculative_result() {
-    GenerateResult result = cancelled_result();
+inline GenerateResult cancelled_speculative_result(std::uint64_t prefill_ns = 0) {
+    GenerateResult result = cancelled_result(prefill_ns);
     result.speculative = SpeculativeCounts{};
     return result;
+}
+
+// Stamps prompt-preparation time onto a decode result, if it has one.
+inline std::optional<GenerateResult> with_prefill_ns(
+    std::optional<GenerateResult> result, std::uint64_t prefill_ns) {
+    if (result) result->prefill_ns = prefill_ns;
+    return result;
+}
+
+// Attributes request-level prompt work (a shared cache fill or group prefill)
+// to the first result; summing results then gives the request's prompt time.
+inline void add_shared_prefill(std::vector<GenerateResult>& results,
+                               std::uint64_t prefill_ns) {
+    if (!results.empty()) results.front().prefill_ns += prefill_ns;
 }
 
 // Constructs the Session for one sampling configuration, mapping constructor
@@ -239,10 +264,13 @@ std::optional<GenerateResult> decode_prefilled(Session<ModelT>& session,
                                                const std::function<bool()>& cancel,
                                                OnToken&& on_token,
                                                std::string* error = nullptr) {
+    std::uint64_t decode_ns = 0;
     while (!session.finished()) {
         if (cancel && cancel()) break;
         StepResult step;
+        const auto started = std::chrono::steady_clock::now();
         if (!session.step(&step, error)) return std::nullopt;
+        decode_ns += elapsed_ns(started);
         if (!on_token(step)) break;
     }
     GenerateResult result;
@@ -250,6 +278,7 @@ std::optional<GenerateResult> decode_prefilled(Session<ModelT>& session,
     result.logprobs = session.logprobs();
     result.finish_reason = session.finished() ? session.finish_reason()
                                                : FinishReason::Cancelled;
+    result.decode_ns = decode_ns;
     return result;
 }
 
@@ -292,6 +321,8 @@ std::optional<GenerateResult> generate_from_prefilled_stream(
     if (request.cancel && request.cancel()) return cancelled_result();
     auto session = make_session(model, request, request.sampling, error);
     if (!session) return std::nullopt;
+    const auto prefill_started = std::chrono::steady_clock::now();
+    PrefillOutcome prefill = PrefillOutcome::Complete;
     if (prefix_len == request.prompt_len) {
         if (!session->adopt_prefilled(source, request.prompt, prefix_len, error)) {
             return std::nullopt;
@@ -300,14 +331,17 @@ std::optional<GenerateResult> generate_from_prefilled_stream(
         if (!session->adopt_prefix(source, request.prompt, prefix_len, error)) {
             return std::nullopt;
         }
-        const auto prefill = prefill_prompt_cancellable(
+        prefill = prefill_prompt_cancellable(
             *session, request.prompt + prefix_len, request.prompt_len - prefix_len,
             request.prefill_chunk, request.cancel, error);
         if (prefill == PrefillOutcome::Failed) return std::nullopt;
-        if (prefill == PrefillOutcome::Cancelled) return cancelled_result();
     }
-    return decode_prefilled(*session, request.cancel,
-                            std::forward<OnToken>(on_token), error);
+    const std::uint64_t prefill_ns = elapsed_ns(prefill_started);
+    if (prefill == PrefillOutcome::Cancelled) return cancelled_result(prefill_ns);
+    return with_prefill_ns(
+        decode_prefilled(*session, request.cancel,
+                         std::forward<OnToken>(on_token), error),
+        prefill_ns);
 }
 
 template <typename ModelT>
@@ -338,13 +372,17 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
     if (!session) return std::nullopt;
     // Intermediate prompt chunks skip the final norm and lm_head. A cancel
     // during prefill returns the (possibly empty) result marked Cancelled.
+    const auto prefill_started = std::chrono::steady_clock::now();
     const auto prefill = prefill_prompt_cancellable(
         *session, request.prompt, request.prompt_len, request.prefill_chunk,
         request.cancel, error);
+    const std::uint64_t prefill_ns = elapsed_ns(prefill_started);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
-    if (prefill == PrefillOutcome::Cancelled) return cancelled_result();
-    return decode_prefilled(*session, request.cancel,
-                            std::forward<OnToken>(on_token), error);
+    if (prefill == PrefillOutcome::Cancelled) return cancelled_result(prefill_ns);
+    return with_prefill_ns(
+        decode_prefilled(*session, request.cancel,
+                         std::forward<OnToken>(on_token), error),
+        prefill_ns);
 }
 
 // Validation shared by the raw and cached-prompt MTP entry points. Raw argmax
@@ -393,6 +431,7 @@ std::optional<GenerateResult> speculative_decode(
     std::vector<float> logprobs;
     std::size_t drafts = 0;
     std::size_t accepted_drafts = 0;
+    std::uint64_t decode_ns = 0;
     generated.reserve(static_cast<std::size_t>(request.max_new_tokens));
     logprobs.reserve(static_cast<std::size_t>(request.max_new_tokens));
     FinishReason finish = FinishReason::MaxTokens;
@@ -404,6 +443,7 @@ std::optional<GenerateResult> speculative_decode(
         }
         std::int32_t tokens[2];
         int count = 2;
+        const auto started = std::chrono::steady_clock::now();
         if (request.max_new_tokens - static_cast<int>(generated.size()) == 1) {
             tokens[0] = argmax(logits);
             count = 1;
@@ -416,6 +456,7 @@ std::optional<GenerateResult> speculative_decode(
             ++drafts;
             if (accepted) ++accepted_drafts;
         }
+        decode_ns += elapsed_ns(started);
         for (int i = 0; i < count; ++i) {
             const std::int32_t token = tokens[i];
             generated.push_back(token);
@@ -450,6 +491,7 @@ std::optional<GenerateResult> speculative_decode(
     result.logprobs = std::move(logprobs);
     result.finish_reason = finish;
     result.speculative = SpeculativeCounts{drafts, accepted_drafts};
+    result.decode_ns = decode_ns;
     return result;
 }
 
@@ -462,13 +504,19 @@ std::optional<GenerateResult> generate_speculative_stream(
     if (!validate_speculative_request(model, request, error)) return std::nullopt;
     auto state = model.new_state();
     std::vector<float> logits;
+    const auto prefill_started = std::chrono::steady_clock::now();
     const auto prefill = prepare_prompt_state(
         model, request.prompt, request.prompt_len, request.prefill_chunk,
         &state, &logits, request.cancel, error);
+    const std::uint64_t prefill_ns = elapsed_ns(prefill_started);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
-    if (prefill == PrefillOutcome::Cancelled) return cancelled_speculative_result();
-    return speculative_decode(model, request, &state, logits.data(),
-                              std::forward<OnToken>(on_token), error);
+    if (prefill == PrefillOutcome::Cancelled) {
+        return cancelled_speculative_result(prefill_ns);
+    }
+    return with_prefill_ns(
+        speculative_decode(model, request, &state, logits.data(),
+                           std::forward<OnToken>(on_token), error),
+        prefill_ns);
 }
 
 // Cached-prompt variant: clones the source state/logits and prefills only the
@@ -481,16 +529,20 @@ std::optional<GenerateResult> generate_speculative_stream(
     if (!validate_speculative_request(model, request, error)) return std::nullopt;
     auto state = model.new_state();
     std::vector<float> logits;
+    const auto prefill_started = std::chrono::steady_clock::now();
     const auto prefill = prepare_prompt_state(
         model, request.prompt, request.prompt_len, request.prefill_chunk,
         source, request.max_new_tokens > 1, &state, &logits, request.cancel,
         error);
+    const std::uint64_t prefill_ns = elapsed_ns(prefill_started);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
     if (prefill == PrefillOutcome::Cancelled) {
-        return cancelled_speculative_result();
+        return cancelled_speculative_result(prefill_ns);
     }
-    return speculative_decode(model, request, &state, logits.data(),
-                              std::forward<OnToken>(on_token), error);
+    return with_prefill_ns(
+        speculative_decode(model, request, &state, logits.data(),
+                           std::forward<OnToken>(on_token), error),
+        prefill_ns);
 }
 
 template <typename ModelT>
@@ -555,13 +607,18 @@ std::optional<std::vector<GenerateResult>> generate_samples(
 
     std::optional<Session<ModelT>> local_source;
     const Session<ModelT>* source = prefilled_source;
+    std::uint64_t shared_prefill_ns = 0;
     if (source == nullptr) {
         PrefillOutcome prefill = PrefillOutcome::Failed;
+        const auto prefill_started = std::chrono::steady_clock::now();
         auto prefilled = prefill_source(model, request, &prefill, error);
+        shared_prefill_ns = elapsed_ns(prefill_started);
         if (prefill == PrefillOutcome::Failed) return std::nullopt;
         if (prefill == PrefillOutcome::Cancelled) {
-            return std::vector<GenerateResult>(
+            std::vector<GenerateResult> cancelled(
                 static_cast<std::size_t>(samples), cancelled_result());
+            add_shared_prefill(cancelled, shared_prefill_ns);
+            return cancelled;
         }
         local_source.emplace(std::move(*prefilled));
         source = &*local_source;
@@ -581,6 +638,9 @@ std::optional<std::vector<GenerateResult>> generate_samples(
         if (!result) return std::nullopt;
         results.push_back(std::move(*result));
     }
+    // The internally shared prefill is request-level work; attribute it to the
+    // first sample so summing results gives the request's prompt time.
+    add_shared_prefill(results, shared_prefill_ns);
     return results;
 }
 }  // namespace instinct::frontend

@@ -117,6 +117,15 @@ struct GenerateResult {
     // Engaged by the MTP driver, including a speculative request that ends
     // before its first draft step; nullopt for the plain sampler.
     std::optional<SpeculativeCounts> speculative;
+    // Wall-clock prompt-preparation and decode time. prefill_ns covers chunked
+    // prefill, a cache clone plus any suffix prefill, or the cache fill on a
+    // miss: it is prompt latency, not pure prefill compute. For n>1 the
+    // request-level shared prefill (cache fill or internal group prefill) is
+    // attributed to the first result; decode_ns is per result. Callback and
+    // network time are excluded. Both stay 0 when the request is cancelled
+    // before that phase.
+    std::uint64_t prefill_ns = 0;
+    std::uint64_t decode_ns = 0;
 };
 
 struct ScoreResult {

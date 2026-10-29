@@ -447,7 +447,8 @@ void check_output_format() {
     result.logprobs = {0.0f, -1.5f};
     result.finish_reason = FinishReason::MaxTokens;
     CHECK(json_generate_result(result) ==
-          "{\"tokens\":[1,2],\"logprobs\":[0,-1.5],\"finish_reason\":\"max_tokens\"}");
+          "{\"tokens\":[1,2],\"logprobs\":[0,-1.5],\"finish_reason\":\"max_tokens\","
+          "\"prefill_ms\":0.000,\"decode_ms\":0.000}");
 
     result.finish_reason = FinishReason::Eos;
     CHECK(json_generate_result(result).find("\"finish_reason\":\"eos\"") !=
@@ -463,21 +464,27 @@ void check_output_format() {
     second.finish_reason = FinishReason::Eos;
     CHECK(instinct::frontend::json_generate_results({result, second}) ==
           "{\"results\":[{\"tokens\":[1,2],\"logprobs\":[0,-1.5],"
-          "\"finish_reason\":\"max_tokens\"},{\"tokens\":[2,3],"
-          "\"logprobs\":[-1.5,-2],\"finish_reason\":\"eos\"}]}");
+          "\"finish_reason\":\"max_tokens\",\"prefill_ms\":0.000,"
+          "\"decode_ms\":0.000},{\"tokens\":[2,3],"
+          "\"logprobs\":[-1.5,-2],\"finish_reason\":\"eos\","
+          "\"prefill_ms\":0.000,\"decode_ms\":0.000}]}");
 
     GenerateResult speculative;
     speculative.tokens = {1, 2};
     speculative.logprobs = {0.0f, 0.0f};
     speculative.finish_reason = FinishReason::MaxTokens;
     speculative.speculative = instinct::frontend::SpeculativeCounts{2, 1};
+    speculative.prefill_ns = 1500000;
+    speculative.decode_ns = 2400000;
     CHECK(json_generate_result(speculative) ==
           "{\"tokens\":[1,2],\"logprobs\":[0,0],"
           "\"finish_reason\":\"max_tokens\","
-          "\"speculative_drafts\":2,\"speculative_accepted\":1}");
+          "\"speculative_drafts\":2,\"speculative_accepted\":1,"
+          "\"prefill_ms\":1.500,\"decode_ms\":2.400}");
     CHECK(sse_finish_event(speculative) ==
           "data: {\"finish_reason\":\"max_tokens\","
-          "\"speculative_drafts\":2,\"speculative_accepted\":1}\n\n");
+          "\"speculative_drafts\":2,\"speculative_accepted\":1,"
+          "\"prefill_ms\":1.500,\"decode_ms\":2.400}\n\n");
 
     StepResult step;
     step.token = 5;
@@ -490,7 +497,8 @@ void check_output_format() {
     GenerateResult eos_result;
     eos_result.finish_reason = FinishReason::Eos;
     CHECK(sse_finish_event(eos_result) ==
-          "data: {\"finish_reason\":\"eos\"}\n\n");
+          "data: {\"finish_reason\":\"eos\",\"prefill_ms\":0.000,"
+          "\"decode_ms\":0.000}\n\n");
 }
 }  // namespace
 

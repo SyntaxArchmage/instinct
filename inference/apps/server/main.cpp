@@ -590,11 +590,8 @@ public:
     ~TaskTimer() {
         stats_->active.fetch_sub(1, std::memory_order_relaxed);
         stats_->prompt_tokens.fetch_add(prompt_, std::memory_order_relaxed);
-        (stats_->*ns_).fetch_add(static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                TaskClock::now() - start_)
-                .count()),
-            std::memory_order_relaxed);
+        (stats_->*ns_).fetch_add(instinct::frontend::elapsed_ns(start_),
+                                 std::memory_order_relaxed);
     }
 
 protected:
@@ -810,8 +807,11 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
             std::optional<std::vector<instinct::frontend::GenerateResult>> results;
             if (cache_eligible) {
                 instinct::frontend::PrefillOutcome outcome;
+                const auto acquire_started = TaskClock::now();
                 const auto* source = acquire_prefilled_source(
                     model, request, cache, stats, true, &outcome, &error);
+                const std::uint64_t acquire_ns =
+                    instinct::frontend::elapsed_ns(acquire_started);
                 if (outcome == instinct::frontend::PrefillOutcome::Failed) {
                     (void)writer->send(make_error(500, error, keep_alive));
                     return;
@@ -823,6 +823,11 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                 } else {
                     results = instinct::frontend::generate_samples(
                         model, request, query.samples, &error, source);
+                }
+                // The cache fill is request-level prefill work not visible to
+                // the driver; attribute it to the first result.
+                if (results) {
+                    instinct::frontend::add_shared_prefill(*results, acquire_ns);
                 }
             } else {
                 results = instinct::frontend::generate_samples(
@@ -860,8 +865,11 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                                                          &error);
         } else {
             instinct::frontend::PrefillOutcome outcome;
+            const auto acquire_started = TaskClock::now();
             const auto* source = acquire_prefilled_source(
                 model, request, cache, stats, true, &outcome, &error);
+            const std::uint64_t acquire_ns =
+                instinct::frontend::elapsed_ns(acquire_started);
             if (outcome == instinct::frontend::PrefillOutcome::Complete) {
                 result = instinct::frontend::generate_from_prefilled_stream(
                     model, request, *source, on_token, &error);
@@ -869,6 +877,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                        instinct::frontend::PrefillOutcome::Cancelled) {
                 result = instinct::frontend::cancelled_result();
             }
+            if (result) result->prefill_ns += acquire_ns;
         }
         if (!result) {
             std::fprintf(stderr, "stream failed: %s\n", error.c_str());

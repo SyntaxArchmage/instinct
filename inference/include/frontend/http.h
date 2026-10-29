@@ -690,6 +690,13 @@ inline void append_float(std::string& out, float value) {
     if (length > 0) out.append(buffer, static_cast<std::size_t>(length));
 }
 
+inline void append_milliseconds(std::string& out, std::uint64_t nanoseconds) {
+    char buffer[32];
+    const int length = std::snprintf(buffer, sizeof buffer, "%.3f",
+                                     static_cast<double>(nanoseconds) / 1e6);
+    if (length > 0) out.append(buffer, static_cast<std::size_t>(length));
+}
+
 inline void append_json_float_array(std::string& out,
                                     const std::vector<float>& values) {
     out += '[';
@@ -709,6 +716,18 @@ inline void append_json_speculative(std::string& out,
                                   result.speculative->accepted);
 }
 
+inline void append_json_timings(std::string& out, const GenerateResult& result) {
+    out += ",\"prefill_ms\":";
+    append_milliseconds(out, result.prefill_ns);
+    out += ",\"decode_ms\":";
+    append_milliseconds(out, result.decode_ns);
+}
+
+inline std::size_t generate_result_json_bound(const GenerateResult& result) {
+    return result.tokens.size() * 12 + result.logprobs.size() * 16 + 112 +
+           (result.speculative ? 48 : 0);
+}
+
 inline void append_json_generate_result(std::string& out,
                                         const GenerateResult& result) {
     out += "{\"tokens\":[";
@@ -722,13 +741,13 @@ inline void append_json_generate_result(std::string& out,
     out += finish_reason_name(result.finish_reason);
     out += '"';
     append_json_speculative(out, result);
+    append_json_timings(out, result);
     out += '}';
 }
 
 inline std::string json_generate_result(const GenerateResult& result) {
     std::string out;
-    out.reserve(result.tokens.size() * 12 + result.logprobs.size() * 16 + 64 +
-                (result.speculative ? 48 : 0));
+    out.reserve(generate_result_json_bound(result));
     append_json_generate_result(out, result);
     return out;
 }
@@ -737,8 +756,7 @@ inline std::string json_generate_results(
     const std::vector<GenerateResult>& results) {
     std::size_t size = 0;
     for (const auto& result : results) {
-        size += result.tokens.size() * 12 + result.logprobs.size() * 16 + 64 +
-                (result.speculative ? 48 : 0);
+        size += generate_result_json_bound(result);
     }
     std::string out = "{\"results\":[";
     out.reserve(size + 16);
@@ -799,11 +817,12 @@ inline std::string sse_token_event(const StepResult& step) {
 
 inline std::string sse_finish_event(const GenerateResult& result) {
     std::string out;
-    out.reserve(128);
+    out.reserve(192);
     out += "data: {\"finish_reason\":\"";
     out += finish_reason_name(result.finish_reason);
     out += '"';
     append_json_speculative(out, result);
+    append_json_timings(out, result);
     out += "}\n\n";
     return out;
 }

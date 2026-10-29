@@ -262,6 +262,8 @@ void check_samples(const Model& model) {
     for (std::size_t i = 0; i < first->size(); ++i) {
         CHECK((*first)[i].tokens == (*again)[i].tokens);
         CHECK((*first)[i].logprobs == (*again)[i].logprobs);
+        CHECK((*first)[i].prefill_ns > 0);
+        CHECK((*first)[i].decode_ns > 0);
     }
 
     // A prefilled source can be reused for the group without another prefill.
@@ -419,6 +421,8 @@ void check_cancel(const Model& model) {
     CHECK(cancelled.has_value());
     CHECK(cancelled->tokens.empty());
     CHECK(cancelled->finish_reason == FinishReason::Cancelled);
+    CHECK(cancelled->prefill_ns == 0);
+    CHECK(cancelled->decode_ns == 0);
     CHECK(checks == 1);
 
     // Cancel after two tokens: the predicate runs before each step, so exactly
@@ -435,6 +439,8 @@ void check_cancel(const Model& model) {
     CHECK(partial.has_value());
     CHECK(partial->tokens.size() == 2);
     CHECK(partial->finish_reason == FinishReason::Cancelled);
+    CHECK(partial->prefill_ns > 0);
+    CHECK(partial->decode_ns > 0);
     CHECK(produced == 2);
 }
 
@@ -566,6 +572,8 @@ void check_speculative_generate(const Model& model) {
         prompt, 3, 4, -1, instinct::frontend::kGreedySampling};
     const auto plain = instinct::frontend::generate(model, plain_request, &error);
     CHECK(plain.has_value());
+    CHECK(plain->prefill_ns > 0);
+    CHECK(plain->decode_ns > 0);
     instinct::frontend::PrefillOutcome outcome =
         instinct::frontend::PrefillOutcome::Failed;
     auto source = instinct::frontend::prefill_source(model, plain_request,
@@ -592,6 +600,8 @@ void check_speculative_generate(const Model& model) {
     CHECK(!plain->speculative.has_value());
     CHECK(spec->speculative.has_value());
     CHECK(spec->speculative->drafts == 2);
+    CHECK(spec->prefill_ns > 0);
+    CHECK(spec->decode_ns > 0);
 
     // GenerateRequest::speculative routes the shared wrappers to the MTP path.
     auto routed = plain_request;
