@@ -12,7 +12,7 @@ run-to-run 漂移。
 RSI P0（[`rsi/inference/README.md`](../../rsi/inference/README.md)）要求
 measure → store → parity → gate；[07](07-repo-layout.md) 的 I8/I9 要求每次 run 有
 manifest（commit/model/config/tier）且 promote 前过 parity + regression。当前已经落地
-measurement 侧的 suite、harness、contract schema、H800 GPU 0 的 smoke/standard
+measurement 侧的 suite、harness、contract schema、H800 GPU 1 的 smoke/standard
 baseline 与 CI smoke gate；`var/rsi/`、自动 propose、A/B 与 promote/rollback 仍不存在。
 因此先把 measurement/readout 做成可复现的基础设施，再谈自动 propose。
 
@@ -46,19 +46,20 @@ tier：
 | standard | smoke + ctx-4096 + ctx-32768 | 3 | true | B0 baseline / RSI promotion |
 | long | standard + ctx-131072 | 1 | false | manual/weekly；128K reject-only |
 
-B0（2026-10-29，H800 PCIe GPU 0，Qwen3.8-27B Q4_0，cold process，2 次 clean run
+B0（2026-10-29，H800 PCIe GPU 1，Qwen3.8-27B Q4_0，cold process，2 次 clean run
 accept）committed baseline 的中位数：
 
 | tier | case | prefill t/s | decode t/s | peak device |
 |---|---|---|---|---|
-| smoke | ctx-128 | 371.5 | 62.60 | 16.0 GiB |
-| smoke | ctx-1024 | 361.8 | 58.30 | 16.2 GiB |
-| standard | ctx-1024 | 363.3 | 58.35 | 16.2 GiB |
-| standard | ctx-4096 | 334.8 | 44.12 | 17.0 GiB |
-| standard | ctx-32768 | 190.9 | 13.51 | 24.0 GiB |
+| smoke | ctx-128 | 371.9 | 62.14 | 16.0 GiB |
+| smoke | ctx-1024 | 362.2 | 57.88 | 16.2 GiB |
+| standard | ctx-1024 | 361.0 | 57.82 | 16.2 GiB |
+| standard | ctx-4096 | 332.2 | 43.77 | 17.0 GiB |
+| standard | ctx-32768 | 190.9 | 13.48 | 24.0 GiB |
 
 这些数字来自 `baseline/expected-h800-qwen38-q4_0.json`，不是手写读数；阈值仍按
-OPEN 保持 provisional。
+OPEN 保持 provisional。GPU 0 上常驻外部 `xinfer` 进程，首次 CI 运行被污染成
+`unstable`；B0 与 CI 因此固定 GPU 1。
 
 - tier 的 `promotion` 与 case 的 `gate`/`promote` 是 suite 数据，不是 prose：
   smoke 永不 promotable；`ctx-128` 只记录/trend，不参与 gate；`ctx-131072` gate 但
@@ -161,7 +162,7 @@ Promotion 判据（机械、可重放）：
 - `.github/workflows/ci.yml` 的 self-hosted GPU job 在 unit tests 后跑 smoke readout +
   gate；main push blocking，PR advisory（`continue-on-error`），artifact 上传
   `benchmark/results/readout/`。job 级 `concurrency` 串行化同一 H800 host 的 benchmark。
-- CI 固定 `CUDA_VISIBLE_DEVICES=0`，与 B0 baseline 的 GPU UUID 对齐。27B GGUF 不进
+- CI 固定 `CUDA_VISIBLE_DEVICES=1`，与 B0 baseline 的 GPU UUID 对齐。27B GGUF 不进
   runner workspace：模型路径从 repo variable `INSTINCT_BENCH_MODEL` 读取；未设置时
   回退到 h800-Sparkle 的 `$HOME/workspace/instinct/var/models/...`；两者都不存在时
   显式 skip（warning），nightly 才应 fail（nightly 尚未接入，见 OPEN）。
@@ -218,4 +219,4 @@ Promotion 判据（机械、可重放）：
 - candidate 不得修改 benchmark/suite、baseline、tests、contract 的 integrity 检查；
   当前只靠 review 与 dirty flag。
 - multi-GPU / GPU UUID lock / thermal-throttle 采样；v1 固定
-  `CUDA_VISIBLE_DEVICES` 指定的设备（B0 与 CI 用 GPU 0），记录 UUID 与温度。
+  `CUDA_VISIBLE_DEVICES` 指定的设备（B0 与 CI 用 GPU 1），记录 UUID 与温度。

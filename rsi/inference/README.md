@@ -48,7 +48,7 @@ promote 的产物是一个新的 kernel plan / config，不是手改代码。
 v1 measurement foundation 已实现（[analysis 19](../../docs/design/19-perf-readout.md)）：
 
 - `benchmark/harness/bench.py` 提供 versioned suite、run manifest、per-bucket
-  median/MAD gate、confirm rerun、trend report 与 parity workflow；H800 GPU 0 的
+  median/MAD gate、confirm rerun、trend report 与 parity workflow；H800 GPU 1 的
   smoke/standard B0 baseline 与 CI smoke gate 已落地。
 - promotion metric 与 hard gates 的机械定义见
   [19 §5](../../docs/design/19-perf-readout.md)；RSI 只消费 `benchmark.harness.bench`

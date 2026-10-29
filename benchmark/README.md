@@ -51,7 +51,7 @@ python3 benchmark/harness/bench.py run ... \
 # 两次 clean run 接受为某个 tier 的 baseline（tier 从 run 推断；人工 review 后提交）
 python3 benchmark/harness/bench.py accept \
   --run <run1.json> --run <run2.json> \
-  --baseline-id h800-qwen38-q4_0 \
+  --baseline-id h800-gpu1-qwen38-q4_0 \
   --out benchmark/baseline/expected-h800-qwen38-q4_0.json
 
 # 历史趋势
@@ -82,12 +82,13 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 - harness 自身有 stdlib unit tests：`python3 benchmark/harness/test_bench.py`（也由
   顶层 `ctest` 的 `benchmark.harness` 运行，不依赖 benchmark/llama.cpp build）。
 - B0 baseline 已由两次 clean run accept：`smoke` 与 `standard` 两个 tier 都在
-  `baseline/expected-h800-qwen38-q4_0.json`（H800 GPU 0，2026-10-29）。
+  `baseline/expected-h800-qwen38-q4_0.json`（H800 GPU 1，2026-10-29；GPU 0 常驻外部
+  `xinfer`）。
 - CI 的 GPU job 在 unit tests 后跑 smoke readout + gate；main blocking，PR advisory，
   artifact 上传 `benchmark/results/readout/`。模型路径见 19 §6。
-- 当前 baseline（中位）：smoke 128/1K prefill 371.5/361.8 t/s、decode
-  62.60/58.30 t/s；standard 1K/4K/32K prefill 363.3/334.8/190.9 t/s、decode
-  58.35/44.12/13.51 t/s。
+- 当前 baseline（中位）：smoke 128/1K prefill 371.9/362.2 t/s、decode
+  62.14/57.88 t/s；standard 1K/4K/32K prefill 361.0/332.2/190.9 t/s、decode
+  57.82/43.77/13.48 t/s。
 
 以上 readout 读数替代了下面手写的历史数字；历史数字保留作为优化线索，不再作为
 regression 基线。

@@ -1,24 +1,24 @@
 {
   "backend": "cuda",
-  "baseline_id": "h800-qwen38-q4_0",
+  "baseline_id": "h800-gpu1-qwen38-q4_0",
   "build": {
     "cli_path": "build-cuda-release/inference/instinct-cli",
-    "cli_sha256": "a80c557039268b6a5268edbaafc2cfeb9048f68ad512263bb71d7f5739a6930e",
+    "cli_sha256": "0227e03993e17e7734bbb95017a3553a13a9338eb56a2d27ebc06c85dc174ab9",
     "cmake_build_type": "Release",
     "compiler": "/usr/bin/c++",
     "cuda_arch": "90"
   },
-  "created_at": "2026-10-29T03:27:04Z",
+  "created_at": "2026-10-29T05:55:24Z",
   "hardware": {
     "cpu": "AMD EPYC 9534 64-Core Processor",
-    "cuda_visible_devices": "0",
+    "cuda_visible_devices": "1",
     "gpus": [
       {
         "driver": "590.48.01",
-        "index": 0,
+        "index": 1,
         "memory_total_mib": 81559,
         "name": "NVIDIA H800 PCIe",
-        "uuid": "GPU-c6114605-2f2c-7a74-a505-c53021985b24"
+        "uuid": "GPU-cd668bc6-90b2-3a31-b90c-872725655f2d"
       }
     ],
     "os": "Linux 6.8.0-79-generic"
@@ -42,12 +42,12 @@
   "tiers": {
     "smoke": {
       "accepted_manifests": [
-        "8709e634613734e3d3e970eea48a91989e0d8b4f90858c2c2473ef518df94376",
-        "b71784803f85e2f0a8fe5efc64e26bf58dfb9b7461f85be06cf61a698668abf2"
+        "24dd24a16c1b63fef0c0f7c45fc5105a91a6419219fd2b6f9bc5453d0056c47b",
+        "2d38bde7c6ed4638393e54825b222a64f2013d9a141033da93a30d894b78b7e2"
       ],
       "accepted_runs": [
-        "20261029T032601Z-2c0082647c94-eb5879",
-        "20261029T032633Z-2c0082647c94-9c024f"
+        "20261029T052702Z-6f2de76cf198-0bc866",
+        "20261029T052734Z-6f2de76cf198-048d6c"
       ],
       "cases": {
         "ctx-1024": {
@@ -55,8 +55,8 @@
           "gate": true,
           "metrics": {
             "decode_tokens_per_s": {
-              "mad": 0.1299570932862242,
-              "median": 58.304840045700004,
+              "mad": 0.026316234952978367,
+              "median": 57.88438225825,
               "n": 6
             },
             "max_rss_kb": {
@@ -70,13 +70,13 @@
               "n": 6
             },
             "prefill_tokens_per_s": {
-              "mad": 0.8677268921432719,
-              "median": 361.8218440415,
+              "mad": 1.3218463744289743,
+              "median": 362.24898119,
               "n": 6
             },
             "wall_s": {
-              "mad": 0.023201865266868845,
-              "median": 5.789575643604621,
+              "mad": 0.0036076692902483045,
+              "median": 6.075139078544453,
               "n": 6
             }
           },
@@ -89,8 +89,8 @@
           "gate": false,
           "metrics": {
             "decode_tokens_per_s": {
-              "mad": 0.09493266794297638,
-              "median": 62.597719538199996,
+              "mad": 0.09734402573720868,
+              "median": 62.143121386999994,
               "n": 6
             },
             "max_rss_kb": {
@@ -104,13 +104,13 @@
               "n": 6
             },
             "prefill_tokens_per_s": {
-              "mad": 1.4125073933397025,
-              "median": 371.4651604005,
+              "mad": 1.0728160887800764,
+              "median": 371.889023825,
               "n": 6
             },
             "wall_s": {
-              "mad": 0.0022771973925177005,
-              "median": 3.262834962690249,
+              "mad": 0.044935690948879344,
+              "median": 3.5946452284697443,
               "n": 6
             }
           },
@@ -123,16 +123,16 @@
       "promotion": false,
       "reps_min": 3,
       "sha256": "227e6bb20811dea1191d3e294038cb987da600616d370ddda3426003f0f6b19c",
-      "source_commit": "2c0082647c94c537516bac47e55284ae5c936f66"
+      "source_commit": "6f2de76cf19829b67bbf6cdec1b3ec291d109707"
     },
     "standard": {
       "accepted_manifests": [
-        "47b5e09ae1f2945459b838f4f74d24661bec1bd991e809c0904ca0fef7ba3a18",
-        "5fdf6a8b33df14a0a379c6de3482a5546130a7ecee03f8f01c782d1c789bd289"
+        "7cae41813c57a2ac6533b24b36b83bba80c6035d89bd79a0a9a8b5c20bf5226c",
+        "fc1aea92c7d21180db8d09e9e6b9caaa3fc1df21f5d21a8dcde9fd93618b9c34"
       ],
       "accepted_runs": [
-        "20261029T032713Z-2b9873153855-ebd9e5",
-        "20261029T033929Z-2b9873153855-646e52"
+        "20261029T052814Z-6f2de76cf198-4c83ad",
+        "20261029T054145Z-6f2de76cf198-6ed7f9"
       ],
       "cases": {
         "ctx-1024": {
@@ -140,8 +140,8 @@
           "gate": true,
           "metrics": {
             "decode_tokens_per_s": {
-              "mad": 0.09897631451882459,
-              "median": 58.3494919222,
+              "mad": 0.15100321986477197,
+              "median": 57.81943319305,
               "n": 6
             },
             "max_rss_kb": {
@@ -155,13 +155,13 @@
               "n": 6
             },
             "prefill_tokens_per_s": {
-              "mad": 1.9134997379379175,
-              "median": 363.28470281349996,
+              "mad": 1.3977624137232696,
+              "median": 361.01094123300004,
               "n": 6
             },
             "wall_s": {
-              "mad": 0.006898678353521972,
-              "median": 5.786369286244735,
+              "mad": 0.0895357449366711,
+              "median": 5.772773528005928,
               "n": 6
             }
           },
@@ -174,8 +174,8 @@
           "gate": false,
           "metrics": {
             "decode_tokens_per_s": {
-              "mad": 0.17840152345953095,
-              "median": 62.5627048139,
+              "mad": 0.08844485007665877,
+              "median": 62.05656961175,
               "n": 6
             },
             "max_rss_kb": {
@@ -189,13 +189,13 @@
               "n": 6
             },
             "prefill_tokens_per_s": {
-              "mad": 0.23686758751740536,
-              "median": 371.95258144900004,
+              "mad": 2.2825964712915208,
+              "median": 372.116953389,
               "n": 6
             },
             "wall_s": {
-              "mad": 0.09395575887216255,
-              "median": 3.32502526557073,
+              "mad": 0.0956496565957088,
+              "median": 3.5874009204562753,
               "n": 6
             }
           },
@@ -208,8 +208,8 @@
           "gate": true,
           "metrics": {
             "decode_tokens_per_s": {
-              "mad": 0.013244234964659301,
-              "median": 13.5107024465,
+              "mad": 0.030051267219329988,
+              "median": 13.48323738665,
               "n": 6
             },
             "max_rss_kb": {
@@ -223,13 +223,13 @@
               "n": 6
             },
             "prefill_tokens_per_s": {
-              "mad": 0.33746036443353084,
-              "median": 190.913255971,
+              "mad": 0.6903791496881868,
+              "median": 190.9488741255,
               "n": 6
             },
             "wall_s": {
-              "mad": 0.24820682829818688,
-              "median": 175.50268930988386,
+              "mad": 0.37048682300755753,
+              "median": 175.60080957994796,
               "n": 6
             }
           },
@@ -242,8 +242,8 @@
           "gate": true,
           "metrics": {
             "decode_tokens_per_s": {
-              "mad": 0.00698555581940729,
-              "median": 44.12037141375,
+              "mad": 0.09161562746679004,
+              "median": 43.769589923,
               "n": 6
             },
             "max_rss_kb": {
@@ -257,13 +257,13 @@
               "n": 6
             },
             "prefill_tokens_per_s": {
-              "mad": 0.6135262146825038,
-              "median": 334.7859639375,
+              "mad": 0.8830620866655092,
+              "median": 332.2159994345,
               "n": 6
             },
             "wall_s": {
-              "mad": 0.07859970719972625,
-              "median": 15.26395890978165,
+              "mad": 0.2185831266426947,
+              "median": 15.475524389650673,
               "n": 6
             }
           },
@@ -276,8 +276,8 @@
       "promotion": true,
       "reps_min": 3,
       "sha256": "5f75e62e35e332b7a7c32e96c1febd07f3420ee9b7a5d0e757a6c46dc7d0400d",
-      "source_commit": "2b9873153855c812aa6682524dc878df6e4b2585"
+      "source_commit": "6f2de76cf19829b67bbf6cdec1b3ec291d109707"
     }
   },
-  "updated_at": "2026-10-29T03:52:59Z"
+  "updated_at": "2026-10-29T05:55:24Z"
 }

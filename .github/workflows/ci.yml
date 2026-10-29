@@ -67,7 +67,7 @@ jobs:
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         env:
           CUDA_DEVICE_ORDER: PCI_BUS_ID
-          CUDA_VISIBLE_DEVICES: "0"
+          CUDA_VISIBLE_DEVICES: "1"
           INSTINCT_BENCH_MODEL: ${{ vars.INSTINCT_BENCH_MODEL }}
         run: |
           MODEL="${INSTINCT_BENCH_MODEL:-$HOME/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf}"
