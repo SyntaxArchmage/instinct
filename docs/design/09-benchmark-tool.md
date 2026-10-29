@@ -59,7 +59,7 @@ benchmark/
   `compare_generation.sh` 用它和 `--tokens-out` 产出 token 流交给
   `benchmark-tool tokens`。
 - `baseline/*.sh` 保留为 manual smoke；versioned readout（suite / committed baseline /
-  gate）是 [19](19-perf-readout.md) 的 analysis，harness 仍以脚本/CLI subprocess 运行。
+  gate）由 [19](19-perf-readout.md) 定义，`harness/bench.py` 以 stdlib + subprocess 实现。
   `llama_cpp.sh` 调用 `llama-bench`，
   `instinct.sh` 用 `instinct-cli --benchmark` 记录 engine prefill/decode smoke
   （backend/prompt/chunk/decode/reps 写入 meta）。`compare_throughput.sh` 是

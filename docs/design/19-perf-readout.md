@@ -74,7 +74,8 @@ OPEN 保持 provisional。
   schema 见 `contract/schema/instinct-benchmark.v1.json`）、
   wall time、host peak RSS（`/proc/<pid>/status` 约 1 Hz 采样）、process GPU memory
   （NVML `nvmlDeviceGetComputeRunningProcesses` 每 100 ms 从同一进程采样，避免
-  fork/exec `nvidia-smi` 干扰测量）、measurement 期间 NVML 每 0.5 s 采样的 GPU
+  fork/exec `nvidia-smi` 干扰测量；engine child 固定 `CUDA_DEVICE_ORDER=PCI_BUS_ID`
+  以对齐 nvidia-smi 索引）、measurement 期间 NVML 每 0.5 s 采样的 GPU
   temperature/SM clock/throttle reasons。GPU 或 NVML 不可用时 memory 记为 `null`，
   不做猜测；GPU 完全不可见时 skip 并返回 exit 3。
 - 统计量用 median 与 MAD（存储值已含 `1.4826 × median |x - median|` 的
@@ -104,8 +105,9 @@ maxLength/pattern/minimum/minItems/maxItems），不引入 `jsonschema` 依赖�
 
 - `bench.py accept --run A --run B --out <baseline>`：tier 从 run 推断；两次独立
   clean run 必须来自同一 commit、同一 suite tier digest/model/backend/measurement/
-  hardware/build，且覆盖该 tier 的全部 case；每个 gate metric 的两次 median 差异
-  ≤ 3%（可调），否则拒绝；trend-only metric 只合并。baseline 合并两 run 的 per-rep samples，存 median/MAD、tier
+  hardware/build，且覆盖该 tier 的全部 case；tier digest 必须等于当前 suite 计算值，
+  required metric 不能缺失；每个 gate metric 的两次 median 差异 ≤ 3%（可调），否则
+  拒绝；trend-only metric 只合并。baseline 合并两 run 的 per-rep samples，存 median/MAD、tier
   promotion policy、accepted run ids 与 manifest hashes。baseline 只能由人/RSI
   promote 后提交，不自动滚动。
 - `bench.py gate --run R --baseline B [--confirm-run C] [--parity P]`：
@@ -121,8 +123,10 @@ maxLength/pattern/minimum/minItems/maxItems），不引入 `jsonschema` 依赖�
   - required metric（prefill/decode/peak VRAM）缺失时 gate 仍可 pass 供 CI 使用，但
     记录 `missing_required` 且 `promotable=false`。
   - 首次 regress 只输出 `needs-confirm`。`run --baseline` 会自动为 regressed cases
-    补一次 confirm run；离线 `gate` 只接受显式 `--confirm-run`。同一 case/metric
-    再次 regress 才 fail；confirm 通过则 `unstable`（不 fail，但记录）。exit：0
+    补一次 confirm run；离线 `gate` 只接受显式 `--confirm-run`。confirm 必须是独立
+    run（不同 run_id）、同一 commit/CLI sha、相同 dirty/diff，且 prompt/tier digest
+    一致；confirm 缺少该 metric 时判 partial，不当作 refuted。同一 case/metric 再次
+    regress 才 fail；confirm 通过则 `unstable`（不 fail，但记录）。exit：0
     pass/unstable，1 regress/parity，2 usage，3 skip，4 stale/dirty，5 noisy，6
     partial。
   - `score = exp(mean(log(run/base)))`，只对 `promote=true` 的 case 的 prefill+decode
@@ -197,17 +201,20 @@ Promotion 判据（机械、可重放）：
 
 ## OPEN
 
-- B0 实测后冻结 tolerance（2% floor、z=4、memory 10%/512 MiB）与 accept tolerance；
-  当前阈值是 provisional。
+- B0 已提交；2% floor、z=4、memory 10%/512 MiB、accept 3% 仍是 provisional，需更多
+  candidate/A-A run 后冻结。
 - confirm/A-A calibration/paired A/B/bootstrap CI 与 recurring A/A control；v1 只有
   单臂 median/MAD + 首次 regress confirm。
 - peak VRAM 的准确测量（cudaMemGetInfo / allocator accounting vs NVML process 采样）
   与 KV doubling 对 32K/128K 的影响。
-- standard/long 的 scheduled workflow 与 model 在 runner 上的稳定路径；v1 只有 smoke。
+- standard/long 的 scheduled workflow 与 model 在 runner 上的稳定路径；v1 CI 只有
+  smoke，standard baseline 仅手动生成，long baseline 尚未 accept。
 - `eval-result.v1`、`var/rsi/runs/<run-id>/`、自动 promote/rollback 状态机与
   `Eval-Run:` commit trailer。
 - parity 的结构化 metric（复用 benchmark-tool 的 KL/top-k/margin），当前只记录
   exit code + 原始 log。
+- engine 还没有可哈希的 model plan/kernel config artifact；manifest 的
+  `config_sha256` 目前只是 backend/measurement/build 的哈希。
 - candidate 不得修改 benchmark/suite、baseline、tests、contract 的 integrity 检查；
   当前只靠 review 与 dirty flag。
 - multi-GPU / GPU UUID lock / thermal-throttle 采样；v1 固定

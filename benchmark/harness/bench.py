@@ -661,10 +661,15 @@ def _measure_rep(args, case: dict, tokens: list[int], prompt_file: Path,
     peak_throttle = None
     last_rss = 0.0
     last_telemetry = 0.0
+    child_env = os.environ.copy()
+    # nvidia-smi enumerates by PCI bus; force CUDA to do the same so the
+    # recorded GPU index, NVML telemetry, and the engine target one device.
+    child_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     try:
         with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
             process = subprocess.Popen(
-                command, stdout=stdout, stderr=stderr, start_new_session=True)
+                command, stdout=stdout, stderr=stderr, start_new_session=True,
+                env=child_env)
             while process.poll() is None:
                 elapsed = time.monotonic() - start
                 if elapsed > args.timeout_s:
@@ -941,21 +946,24 @@ def _metric_verdict(base: dict, run: dict, metric: str) -> dict:
 
 def _score(tier_base: dict, run: dict) -> float | None:
     promote = [case_id for case_id, case in tier_base["cases"].items()
-               if case.get("promote")]
-    use = promote if promote else list(tier_base["cases"])
+               if case.get("promote") and case.get("gate", True)]
+    use = promote if promote else [
+        case_id for case_id, case in tier_base["cases"].items()
+        if case.get("gate", True)]
     ratios = []
     for case_id in use:
         base_case = tier_base["cases"].get(case_id)
         run_case = run["cases"].get(case_id)
         if not base_case or not run_case:
-            continue
-        for metric in METRICS:
-            if not METRICS[metric]["scored"]:
+            return None
+        for metric, spec in METRICS.items():
+            if not spec["scored"]:
                 continue
             base_median = base_case["metrics"].get(metric, {}).get("median")
             run_median = run_case["stats"].get(metric, {}).get("median")
-            if base_median and run_median:
-                ratios.append(math.log(run_median / base_median))
+            if base_median is None or run_median is None:
+                return None
+            ratios.append(math.log(run_median / base_median))
     return math.exp(sum(ratios) / len(ratios)) if ratios else None
 
 
@@ -1073,9 +1081,31 @@ def evaluate_gate(run: dict, baseline: dict, *, allow_dirty: bool = False,
         return stop("pass", EXIT_OK, **summary)
     if confirm is None:
         return stop("needs-confirm", EXIT_REGRESSION, **summary)
+    if confirm.get("schema") != RUN_SCHEMA:
+        return stop("stale-confirm", EXIT_STALE, "confirm schema mismatch",
+                    **summary)
+    if confirm.get("purpose") not in ("measure", "confirm"):
+        return stop("stale-confirm", EXIT_STALE,
+                    "confirm purpose is invalid", **summary)
+    if confirm.get("run_id") == run.get("run_id"):
+        return stop("stale-confirm", EXIT_STALE,
+                    "run and confirm are the same run", **summary)
     if confirm.get("status") != "ok":
         return stop("partial-confirm", EXIT_PARTIAL,
                     "confirm run status is not ok", **summary)
+    if confirm.get("code", {}).get("commit") != run.get("code", {}).get("commit"):
+        return stop("stale-confirm", EXIT_STALE, "confirm commit mismatch",
+                    **summary)
+    if (bool(confirm.get("code", {}).get("dirty")) !=
+            bool(run.get("code", {}).get("dirty")) or
+            confirm.get("code", {}).get("diff_sha256") !=
+            run.get("code", {}).get("diff_sha256")):
+        return stop("stale-confirm", EXIT_STALE, "confirm tree mismatch",
+                    **summary)
+    if confirm.get("build", {}).get("cli_sha256") != run.get("build", {}).get(
+            "cli_sha256"):
+        return stop("stale-confirm", EXIT_STALE, "confirm build mismatch",
+                    **summary)
     confirm_mismatch = _environment_mismatch(confirm, baseline)
     if confirm_mismatch is None and confirm.get("suite", {}).get(
             "sha256") != run["suite"].get("sha256"):
@@ -1095,13 +1125,14 @@ def evaluate_gate(run: dict, baseline: dict, *, allow_dirty: bool = False,
             return stop("stale-confirm", EXIT_STALE,
                         f"confirm prompt mismatch for {check['case']}", **summary)
         base_stats = tier_base["cases"][check["case"]]["metrics"][check["metric"]]
-        if confirm_case.get("stats", {}).get(
-                check["metric"], {}).get("median") is not None:
-            verdict = _metric_verdict(base_stats,
-                                      confirm_case["stats"][check["metric"]],
-                                      check["metric"])
-            if verdict["status"] == "regressed":
-                confirmed.append(f"{check['case']}/{check['metric']}")
+        confirm_stats = confirm_case.get("stats", {}).get(check["metric"])
+        if not confirm_stats or confirm_stats.get("median") is None:
+            return stop("partial-confirm", EXIT_PARTIAL,
+                        f"confirm is missing {check['case']}/{check['metric']}",
+                        **summary)
+        verdict = _metric_verdict(base_stats, confirm_stats, check["metric"])
+        if verdict["status"] == "regressed":
+            confirmed.append(f"{check['case']}/{check['metric']}")
     summary["confirm_regressions"] = sorted(confirmed)
     if confirmed:
         return stop("regressed", EXIT_REGRESSION, **summary)
@@ -1152,7 +1183,13 @@ def _verify_manifest(run_path: Path, run: dict) -> None:
         fail(f"manifest not found next to {run_path}", EXIT_STALE)
     if sha256_file(manifest_path) != run.get("manifest_sha256"):
         fail("manifest hash does not match run.json", EXIT_STALE)
-    validate_manifest(read_json(manifest_path))
+    manifest = read_json(manifest_path)
+    validate_manifest(manifest)
+    for field in ("run_id", "created_at", "producer", "code", "suite", "model",
+                  "backend", "measurement", "purpose", "case_ids", "build",
+                  "hardware"):
+        if manifest.get(field) != run.get(field):
+            fail(f"manifest/run mismatch for {field}", EXIT_STALE)
 
 
 def command_run(args) -> int:
@@ -1214,6 +1251,8 @@ def command_gate(args) -> int:
     baseline = _load_baseline(Path(args.baseline))
     _verify_manifest(run_path, run)
     confirm = read_json(Path(args.confirm_run)) if args.confirm_run else None
+    if args.confirm_run:
+        _verify_manifest(Path(args.confirm_run), confirm)
     parity = read_json(Path(args.parity)) if args.parity else None
     gate, code = evaluate_gate(run, baseline, allow_dirty=args.allow_dirty,
                                confirm=confirm, parity=parity)
@@ -1295,6 +1334,8 @@ def command_accept(args) -> int:
     if not 0.0 < args.tolerance <= 1.0:
         fail("--tolerance must be in (0, 1]")
     for path, run in zip(paths, runs):
+        if run.get("schema") != RUN_SCHEMA:
+            fail(f"run schema mismatch: {path}", EXIT_STALE)
         _verify_manifest(path, run)
     first, second = runs
     if first.get("run_id") == second.get("run_id"):
@@ -1308,7 +1349,9 @@ def command_accept(args) -> int:
     if (first["suite"].get("id"), first["suite"].get("version")) != (
             suite["id"], suite["version"]):
         fail("run suite does not match --suite", EXIT_STALE)
-    expected = {case["id"] for case in effective_cases(suite, tier)}
+    expected_cases = {case["id"]: case for case in effective_cases(suite, tier)}
+    expected = set(expected_cases)
+    expected_digest = tier_digest(suite, tier)
     for run in runs:
         if run.get("status") != "ok":
             fail("accept refuses a failed run", EXIT_PARTIAL)
@@ -1319,6 +1362,18 @@ def command_accept(args) -> int:
         if set(run.get("cases", {})) != expected:
             fail(f"run {run.get('run_id')} does not cover every {tier} case",
                  EXIT_STALE)
+        if run.get("suite", {}).get("sha256") != expected_digest:
+            fail(f"run {run.get('run_id')} does not match the current suite",
+                 EXIT_STALE)
+        for case_id, case in expected_cases.items():
+            if not case["gate"]:
+                continue
+            for metric, spec in METRICS.items():
+                if not spec["required_for_promotion"]:
+                    continue
+                if run["cases"][case_id]["stats"][metric]["median"] is None:
+                    fail(f"run {run.get('run_id')} is missing {case_id}/{metric}",
+                         EXIT_PARTIAL)
     tier_base = _merge_tier_baseline(
         first, second, args.tolerance, suite["tiers"][tier]["promotion"],
         suite["promotion"]["min_score"])

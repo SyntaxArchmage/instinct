@@ -40,11 +40,12 @@ def make_case(case_id="ctx-1024", *, prefill=1000.0, decode=60.0,
     }
 
 
-def make_run(case=None, *, dirty=False, tier="smoke"):
+def make_run(case=None, *, dirty=False, tier="smoke", purpose="measure",
+             run_id="20261029T000000Z-abc123def456-aabbcc"):
     case = case or make_case()
     return {
         "schema": bench.RUN_SCHEMA,
-        "run_id": "20261029T000000Z-abc123def456-aabbcc",
+        "run_id": run_id,
         "created_at": "2026-10-29T00:00:00Z",
         "manifest_sha256": "f" * 64,
         "producer": {"name": "bench.py", "version": "1"},
@@ -63,7 +64,7 @@ def make_run(case=None, *, dirty=False, tier="smoke"):
                      "gpus": [{
             "index": 1, "name": "H800", "uuid": "GPU-1", "driver": "590",
             "memory_total_mib": 81559}]},
-        "purpose": "measure",
+        "purpose": purpose,
         "case_ids": [case["case_id"]],
         "cases_expected": [case["case_id"]],
         "cases": {case["case_id"]: case},
@@ -157,15 +158,36 @@ class GateTest(unittest.TestCase):
 
     def test_confirmed_regression(self):
         run = make_run(make_case(decode=50.0))
-        confirm = make_run(make_case(decode=50.0))
+        confirm = make_run(make_case(decode=50.0), purpose="confirm",
+                           run_id="20261029T000001Z-abc123def456-aabbcd")
         gate, code = bench.evaluate_gate(run, make_baseline(), confirm=confirm)
         self.assertEqual(code, bench.EXIT_REGRESSION)
         self.assertEqual(gate["status"], "regressed")
         self.assertIn("ctx-1024/decode_tokens_per_s", gate["confirm_regressions"])
 
+    def test_confirm_missing_metric_is_partial(self):
+        run = make_run(make_case(decode=50.0))
+        confirm = make_run(make_case(decode=50.0), purpose="confirm",
+                           run_id="20261029T000001Z-abc123def456-aabbcd")
+        confirm["cases"]["ctx-1024"]["stats"]["decode_tokens_per_s"] = {
+            "median": None, "mad": None, "n": 0}
+        gate, code = bench.evaluate_gate(run, make_baseline(), confirm=confirm)
+        self.assertEqual(code, bench.EXIT_PARTIAL)
+        self.assertEqual(gate["status"], "partial-confirm")
+
+    def test_confirm_from_other_commit_is_stale(self):
+        run = make_run(make_case(decode=50.0))
+        confirm = make_run(make_case(decode=50.0), purpose="confirm",
+                           run_id="20261029T000001Z-abc123def456-aabbcd")
+        confirm["code"]["commit"] = "f" * 40
+        gate, code = bench.evaluate_gate(run, make_baseline(), confirm=confirm)
+        self.assertEqual(code, bench.EXIT_STALE)
+        self.assertEqual(gate["status"], "stale-confirm")
+
     def test_unstable_confirmation_passes(self):
         run = make_run(make_case(decode=50.0))
-        confirm = make_run(make_case(decode=60.0))
+        confirm = make_run(make_case(decode=60.0), purpose="confirm",
+                           run_id="20261029T000002Z-abc123def456-aabbce")
         gate, code = bench.evaluate_gate(run, make_baseline(), confirm=confirm)
         self.assertEqual(code, bench.EXIT_OK)
         self.assertEqual(gate["status"], "unstable")

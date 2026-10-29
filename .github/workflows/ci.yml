@@ -66,6 +66,7 @@ jobs:
         # A PR's perf result is advisory; main is blocking.
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         env:
+          CUDA_DEVICE_ORDER: PCI_BUS_ID
           CUDA_VISIBLE_DEVICES: "0"
           INSTINCT_BENCH_MODEL: ${{ vars.INSTINCT_BENCH_MODEL }}
         run: |
@@ -86,6 +87,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: perf-readout-${{ github.run_id }}
+          name: perf-readout-${{ github.run_id }}-${{ github.run_attempt }}
           path: benchmark/results/readout
           if-no-files-found: ignore
