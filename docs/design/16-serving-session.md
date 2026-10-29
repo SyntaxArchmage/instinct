@@ -89,6 +89,7 @@ schema：
 ```text
 GET  /health
 GET  /stats
+GET|POST /score?tokens=1,2,3&continuation=4,5
 GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
                   [&top_p=1][&min_p=0][&typical_p=1][&logit_bias=T:V,T:V]
                   [&seed=0]
@@ -104,23 +105,31 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `Content-Length` 至多一个；chunked `Transfer-Encoding` 不支持（400）。上限 header
   64 KiB、body 1 MiB，超限返回 413；framing 错误返回 400 并关闭连接，不做重同步。
 - `GET /stats` 返回 `200` + `application/json` 的进程级 telemetry（不随 tokenizer /
-  OpenAI-compatible schema 迁移消失）。counter 均从进程启动累计：`requests`（通过校验、尝试 admission 的
-  `/generate` 数；400 与线程耗尽的 503 不计）、`queue_rejected`（FIFO 满或关闭窗口
-  导致的 503）、`queue_abandoned`（排队期间断连、被 executor 跳过的任务）、
-  `generations`（executor 开始执行的数，含尚未结束的）、`completed` / `cancelled` /
-  `failed`（按 finish reason 或内部错误分类，单位是 generation 而非 response 交付
-  成功）、`prompt_tokens`（请求的 prompt token，prefill 取消时仍计全量）、
-  `generated_tokens`（实际采样出的 token；`n>1` 时是各 sample 之和）、`generation_ns`（executor-side 累计：
-  prefill + decode + 序列化，不含 queue wait 与 writer drain；不能当作单次延迟或
-  TTFT）。gauge：`queue_depth`（FIFO 中尚未 pop 的任务）、`active`（executor 正在
-  `run_generation` 的数量）。对账等式 `requests = queue_rejected + queue_abandoned +
-  completed + cancelled + failed + queue_depth + active` 在静止状态下成立；并发快照在
+  OpenAI-compatible schema 迁移消失）。counter 均从进程启动累计：`requests`（通过校验、
+  尝试 admission 的 `/generate` + `/score` task 数；400 与线程耗尽的 503 不计）、
+  `queue_rejected`（FIFO 满或关闭窗口导致的 503，按 task 计）、`queue_abandoned`
+  （排队期间断连、被 executor 跳过的 task）、`generations` / `scores`（executor 开始
+  执行的 task 数，含尚未结束的）、`completed` / `cancelled` / `failed`（generation
+  结果）、`score_completed` / `score_failed`（score 结果）、`prompt_tokens`（请求的
+  prompt token，prefill 取消时仍计全量；score 也计）、`generated_tokens`（实际采样出
+  的 token；`n>1` 时是各 sample 之和）、`scored_tokens`（实际打分的 continuation
+  token）、`generation_ns` / `score_ns`（executor-side 累计，不含 queue wait 与
+  writer drain；不能当作单次延迟或 TTFT）。gauge：`queue_depth`（FIFO 中尚未 pop 的
+  task）、`active`（executor 正在执行的 generation + score task 数量）。对账等式
+  `requests = queue_rejected + queue_abandoned + completed + cancelled + failed +
+  score_completed + score_failed + queue_depth + active` 在静止状态下成立；并发快照在
   admission→push、pop→guard 构造、active--→outcome++ 的窗口内会偏差，每个未完成
-  request 贡献 1。
+  task 贡献 1。
 - 非 stream 返回 `application/json`，finish reason 是 `eos` / `stop` / `max_tokens`
   （采样到 `stop` 列表中的 token 时停止并把它计入结果；同一 token 也是 EOS 时按
   `eos`）：
   `{"tokens":[...],"logprobs":[...],"finish_reason":"..."}`。
+- `/score?tokens=<prompt>&continuation=<ids>` 是 continuation scoring（见
+  [18](18-continuation-scoring.md)）：与 `/generate` 共用 query/body 规则、FIFO 与
+  executor，返回 `{"logprobs":[...],"total_logprob":...}`。打分使用 raw model
+  distribution，不接受 sampling 参数；prompt/continuation token 越界或
+  `prompt_len + continuation_len - 1` 超过 context_length 返回 400。score task 没有
+  SSE 与 cancel，运行中 client 断连不会中断计算（响应写失败只影响 writer）。
 - `n=1..16` 是 group sampling（best-of-n / GRPO rollout）：server 调用
   `generate_samples()` 串行跑 n 个独立 generation，sample i 使用 `seed + i`，因此固定
   seed 可复现整组。`n>1` 要求 temperature > 0（temperature 0 会重复同一 argmax，
@@ -141,10 +150,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   10 s 超时或 shutdown。
 - `generate`/`generate_stream` 按 `GenerateRequest::prefill_chunk` 分块 prefill（server
   的 `--prefill-chunk`，默认 128）；每个连接一个 worker thread、每 request 一个 Session。
-  请求解析与 `/health` 不经过 generation 队列；generation 进入容量 16 的 FIFO（执行中的
-  1 个不计），由单个 executor thread 按顺序执行（CUDA 共享 legacy default stream；CPU
-  的策略也是一次只跑一个 generation）。队列满或无法创建连接线程时返回 503（线程耗尽
-  是进程级故障）；正常负载下 `/health` 不经过队列。默认只监听 localhost，无 auth/TLS。
+  请求解析与 `/health` 不经过任务队列；generation 与 score task 进入容量 16 的 FIFO
+  （执行中的 1 个不计），由单个 executor thread 按顺序执行（CUDA 共享 legacy default
+  stream；CPU 的策略也是一次只跑一个 task）。队列满或无法创建连接线程时返回 503
+  （线程耗尽是进程级故障）；正常负载下 `/health` 不经过队列。默认只监听 localhost，
+  无 auth/TLS。
 - 静态响应（health/stats/400/404/405/parse-time 503）由 handler thread 通过 `send_response`
   直接写；generation 的 JSON/SSE 由 per-response `ResponseWriter`（1 MiB 有界输出队列，
   writer 跑在 handler thread 上）发送。慢客户端只阻塞自己的 writer，不阻塞 FIFO 队首；
@@ -233,7 +243,6 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 ## OPEN
 
 - OpenAI-compatible schema（JSON request body、文本 prompt）何时接入；依赖 tokenizer。
-- `/score`（continuation scoring）端点见 [18](18-continuation-scoring.md) OPEN。
 - auth/TLS：独立于 tokenizer，何时需要由部署方式决定。
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
 - per-request Session/DeviceModelState 生命周期与复用、CUDA 显存 admission、真正的并发

@@ -13,7 +13,9 @@ using instinct::frontend::HttpParseStatus;
 using instinct::frontend::HttpRequest;
 using instinct::frontend::json_generate_result;
 using instinct::frontend::parse_generate_query;
+using instinct::frontend::json_score_result;
 using instinct::frontend::parse_http_request;
+using instinct::frontend::parse_score_query;
 using instinct::frontend::sse_finish_event;
 using instinct::frontend::sse_token_event;
 using instinct::frontend::StepResult;
@@ -91,6 +93,9 @@ void check_routing() {
     CHECK(route_request("/generate", "GET") == Route::Generate);
     CHECK(route_request("/generate", "POST") == Route::Generate);
     CHECK(route_request("/generate", "PUT") == Route::MethodNotAllowed);
+    CHECK(route_request("/score", "GET") == Route::Score);
+    CHECK(route_request("/score", "POST") == Route::Score);
+    CHECK(route_request("/score", "PUT") == Route::MethodNotAllowed);
     CHECK(route_request("/", "GET") == Route::NotFound);
     CHECK(route_request("/generate/", "GET") == Route::NotFound);
 }
@@ -193,27 +198,63 @@ void check_stats_json() {
     StatsSnapshot zero;
     CHECK(json_stats(zero) ==
           "{\"requests\":0,\"queue_rejected\":0,\"queue_abandoned\":0,"
-          "\"generations\":0,\"completed\":0,\"cancelled\":0,\"failed\":0,"
-          "\"prompt_tokens\":0,\"generated_tokens\":0,\"generation_ns\":0,"
-          "\"queue_depth\":0,\"active\":0}");
+          "\"generations\":0,\"scores\":0,\"completed\":0,\"cancelled\":0,"
+          "\"failed\":0,\"score_completed\":0,\"score_failed\":0,"
+          "\"prompt_tokens\":0,\"generated_tokens\":0,\"scored_tokens\":0,"
+          "\"generation_ns\":0,\"score_ns\":0,\"queue_depth\":0,\"active\":0}");
     StatsSnapshot stats;
     stats.requests = 3;
     stats.queue_rejected = 4;
     stats.queue_abandoned = 5;
     stats.generations = 6;
-    stats.completed = 7;
-    stats.cancelled = 8;
-    stats.failed = 9;
-    stats.prompt_tokens = 12;
+    stats.scores = 7;
+    stats.completed = 8;
+    stats.cancelled = 9;
+    stats.failed = 10;
+    stats.score_completed = 11;
+    stats.score_failed = 12;
+    stats.prompt_tokens = 13;
     stats.generated_tokens = 34;
+    stats.scored_tokens = 35;
     stats.generation_ns = 5000000;
+    stats.score_ns = 6000000;
     stats.queue_depth = 10;
     stats.active = 11;
     CHECK(json_stats(stats) ==
           "{\"requests\":3,\"queue_rejected\":4,\"queue_abandoned\":5,"
-          "\"generations\":6,\"completed\":7,\"cancelled\":8,\"failed\":9,"
-          "\"prompt_tokens\":12,\"generated_tokens\":34,\"generation_ns\":5000000,"
+          "\"generations\":6,\"scores\":7,\"completed\":8,\"cancelled\":9,"
+          "\"failed\":10,\"score_completed\":11,\"score_failed\":12,"
+          "\"prompt_tokens\":13,\"generated_tokens\":34,\"scored_tokens\":35,"
+          "\"generation_ns\":5000000,\"score_ns\":6000000,"
           "\"queue_depth\":10,\"active\":11}");
+}
+
+void check_score_query() {
+    std::string error;
+    const auto query = parse_score_query("tokens=1,2,3&continuation=4,5", &error);
+    CHECK(query.has_value());
+    CHECK(query->tokens == std::vector<std::int32_t>({1, 2, 3}));
+    CHECK(query->continuation == std::vector<std::int32_t>({4, 5}));
+
+    const char* invalid[] = {
+        "",
+        "tokens=1",
+        "continuation=2",
+        "tokens=&continuation=1",
+        "tokens=1&continuation=",
+        "tokens=1&continuation=2&continuation=3",
+        "tokens=1&tokens=2&continuation=3",
+        "tokens=1&continuation=2&unknown=3",
+        "tokens=1&continuation=-1",
+        "tokens=1&continuation=2&",
+    };
+    for (const char* text : invalid) {
+        CHECK(!parse_score_query(text, &error).has_value());
+        CHECK(!error.empty());
+    }
+
+    CHECK(json_score_result({0.0f, -1.5f}, -1.5f) ==
+          "{\"logprobs\":[0,-1.5],\"total_logprob\":-1.5}");
 }
 
 void check_penalty_query() {
@@ -348,6 +389,7 @@ int main() {
         check_routing();
         check_request_framing();
         check_stats_json();
+        check_score_query();
         check_penalty_query();
         check_invalid_queries();
         check_output_format();

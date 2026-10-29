@@ -51,6 +51,35 @@ struct ScoreResult {
 // Chunk size for per-position scoring; 16 rows of 248k logits is ~16 MB.
 inline constexpr int kScoreChunk = 16;
 
+// Shared request validation for the frontend scorer and the HTTP adapter.
+// The final continuation token is scored but never consumed, so the context
+// requirement is prompt_len + continuation_len - 1.
+inline bool validate_score_request(const ScoreRequest& request, std::int64_t vocab,
+                                   std::int64_t context, std::string* error) {
+    const auto fail = [error](const char* message) {
+        if (error != nullptr) *error = message;
+        return false;
+    };
+    if (request.prompt == nullptr || request.prompt_len <= 0 ||
+        request.continuation == nullptr || request.continuation_len <= 0 ||
+        request.prefill_chunk <= 0) {
+        return fail("invalid prompt, continuation, or prefill_chunk");
+    }
+    if (vocab <= 0) return fail("vocab_size must be positive");
+    if (!token_ids_in_range(request.prompt, request.prompt_len, vocab)) {
+        return fail("prompt token is out of range");
+    }
+    if (!token_ids_in_range(request.continuation, request.continuation_len, vocab)) {
+        return fail("continuation token is out of range");
+    }
+    if (static_cast<std::int64_t>(request.prompt_len) +
+            static_cast<std::int64_t>(request.continuation_len) - 1 >
+        context) {
+        return fail("prompt + continuation exceeds context_length");
+    }
+    return true;
+}
+
 // Prefills the prompt (chunked) and scores every continuation token under the
 // raw model distribution (temperature 1, no truncation, penalties or logit
 // bias). The first token uses the prompt's last-token logits; the remaining
@@ -64,19 +93,13 @@ std::optional<ScoreResult> score_continuation(const ModelT& model,
         if (error != nullptr) *error = message;
         return std::nullopt;
     };
-    if (request.prompt == nullptr || request.prompt_len <= 0 ||
-        request.continuation == nullptr || request.continuation_len <= 0 ||
-        request.prefill_chunk <= 0) {
-        return fail("invalid prompt, continuation, or prefill_chunk");
+    const auto& config = model.config();
+    if (!validate_score_request(request, static_cast<std::int64_t>(config.vocab_size),
+                                static_cast<std::int64_t>(config.context_length),
+                                error)) {
+        return std::nullopt;
     }
-    const int vocab = static_cast<int>(model.config().vocab_size);
-    if (vocab <= 0) return fail("vocab_size must be positive");
-    if (!token_ids_in_range(request.prompt, request.prompt_len, vocab)) {
-        return fail("prompt token is out of range");
-    }
-    if (!token_ids_in_range(request.continuation, request.continuation_len, vocab)) {
-        return fail("continuation token is out of range");
-    }
+    const int vocab = static_cast<int>(config.vocab_size);
 
     auto state = model.new_state();
     std::vector<float> logits(static_cast<std::size_t>(vocab));

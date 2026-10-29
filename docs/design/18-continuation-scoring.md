@@ -55,7 +55,16 @@ logprob 与 total。`--score` 与 generation/sampling options 互斥（stream、
 logits/tokens dump、benchmark、speculative、seed、EOS、stop、非 greedy 采样参数），
 避免静默忽略。`--prefill-chunk` 仍生效。
 
-### 4. 测试
+### 4. HTTP
+
+`GET|POST /score?tokens=<prompt>&continuation=<ids>` 进入与 `/generate` 相同的 FIFO
+与单 executor（因此天然串行、共享 CUDA legacy default stream）。wire 规则、response
+schema 与统计口径见 [16](16-serving-session.md)；本 topic 只定义打分语义：raw model
+distribution、不接受 sampling 参数。token 越界或
+`prompt_len + continuation_len - 1 > context_length` 返回 400，模型失败返回 500；
+score task 没有 SSE 与 cancel。
+
+### 5. 测试
 
 `inference/tests/unit/test_score.cpp`：
 
@@ -65,6 +74,7 @@ logits/tokens dump、benchmark、speculative、seed、EOS、stop、非 greedy �
 - 单 token continuation 不触发 `forward_all_logits`；20-token continuation 跨
   `kScoreChunk` 边界仍与逐前缀 reference 对齐。
 - 空指针、零长度、chunk=0、prompt/continuation 越界。
+- HTTP query/route/JSON 与 `/stats` 字段（`frontend.http`）。
 
 ## Tradeoffs
 
@@ -91,8 +101,7 @@ logits/tokens dump、benchmark、speculative、seed、EOS、stop、非 greedy �
 
 ## OPEN
 
-- HTTP `/score` 端点与 cancel/deadline；score 如何进入 server 的 scheduler（generation
-  queue 的第二种 task，还是模型 mutex）——现在 model 由单 executor 串行执行，直接在
-  connection thread 调 score 会与 CUDA legacy default stream 冲突。
+- score 的 cancel/deadline：当前 task 一旦开始就跑到 completion，client 断连只影响
+  响应写入；`ScoringStats` 也无法区分 cancelled。
 - 多 continuation / prompt-prefix 复用与 batched scoring；chunk 大小的统一调优。
 - 是否需要 temperature-scaled 或截断后的 scoring（当前只做 raw）。

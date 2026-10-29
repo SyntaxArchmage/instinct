@@ -3,6 +3,7 @@
 
 #include "frontend/generate.h"
 #include "frontend/http.h"
+#include "frontend/score.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
 #include "qwen3.8-27b/model.h"
@@ -33,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <variant>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -75,7 +77,8 @@ void usage() {
         "endpoints:\n"
         "  GET /health\n"
         "  GET /stats\n"
-        "  GET|POST /generate?tokens=1,2&max_new_tokens=8[&stream=1]\n");
+        "  GET|POST /generate?tokens=1,2&max_new_tokens=8[&stream=1]\n"
+        "  GET|POST /score?tokens=1,2&continuation=3,4\n");
 }
 
 const char* reason_phrase(int status) {
@@ -137,21 +140,49 @@ void send_error(int fd, int status, std::string_view message, bool keep_alive = 
     (void)send_all(fd, make_error(status, message, keep_alive));
 }
 
-// Counters exposed by GET /stats. Generations that fail are counted separately
-// from cancellations, which are client-driven.
+// Counters exposed by GET /stats. requests/queue_* count tasks; generation and
+// score outcomes are tracked separately because they have different units.
 struct ServerStats {
     std::atomic<std::uint64_t> requests{0};
     std::atomic<std::uint64_t> queue_rejected{0};
     std::atomic<std::uint64_t> queue_abandoned{0};
     std::atomic<std::uint64_t> generations{0};
+    std::atomic<std::uint64_t> scores{0};
     std::atomic<std::uint64_t> completed{0};
     std::atomic<std::uint64_t> cancelled{0};
     std::atomic<std::uint64_t> failed{0};
+    std::atomic<std::uint64_t> score_completed{0};
+    std::atomic<std::uint64_t> score_failed{0};
     std::atomic<std::uint64_t> prompt_tokens{0};
     std::atomic<std::uint64_t> generated_tokens{0};
+    std::atomic<std::uint64_t> scored_tokens{0};
     std::atomic<std::uint64_t> generation_ns{0};
+    std::atomic<std::uint64_t> score_ns{0};
     std::atomic<int> active{0};
 };
+
+instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
+                                             std::size_t queue_depth) {
+    instinct::frontend::StatsSnapshot snapshot;
+    snapshot.requests = stats.requests.load();
+    snapshot.queue_rejected = stats.queue_rejected.load();
+    snapshot.queue_abandoned = stats.queue_abandoned.load();
+    snapshot.generations = stats.generations.load();
+    snapshot.scores = stats.scores.load();
+    snapshot.completed = stats.completed.load();
+    snapshot.cancelled = stats.cancelled.load();
+    snapshot.failed = stats.failed.load();
+    snapshot.score_completed = stats.score_completed.load();
+    snapshot.score_failed = stats.score_failed.load();
+    snapshot.prompt_tokens = stats.prompt_tokens.load();
+    snapshot.generated_tokens = stats.generated_tokens.load();
+    snapshot.scored_tokens = stats.scored_tokens.load();
+    snapshot.generation_ns = stats.generation_ns.load();
+    snapshot.score_ns = stats.score_ns.load();
+    snapshot.queue_depth = queue_depth;
+    snapshot.active = stats.active.load();
+    return snapshot;
+}
 
 // Per-response output queue and writer. Generation only appends (bounded)
 // chunks; a slow client blocks its own writer instead of the executor. The
@@ -264,11 +295,15 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
     return true;
 }
 
-// One queued generation. ClientConnection owns the fd; ResponseWriter only
-// serializes output for the handler thread.
-struct GenerationTask {
+// One queued task. ClientConnection owns the fd; ResponseWriter only
+// serializes output for the handler thread. The payload variant makes the task
+// kind implicit, so a task cannot carry an empty query of the wrong type.
+using TaskPayload =
+    std::variant<instinct::frontend::GenerateQuery, instinct::frontend::ScoreQuery>;
+
+struct QueuedTask {
     std::shared_ptr<ResponseWriter> writer;
-    instinct::frontend::GenerateQuery query;
+    TaskPayload payload;
     bool keep_alive = false;
 };
 
@@ -282,13 +317,13 @@ inline instinct::frontend::GenerateRequest make_request(
 }
 
 // Bounded FIFO between connection threads and the single generation executor.
-class GenerationQueue {
+class TaskQueue {
 public:
-    explicit GenerationQueue(std::size_t capacity) : capacity_(capacity) {}
+    explicit TaskQueue(std::size_t capacity) : capacity_(capacity) {}
 
     // Fails when the queue is full or closed (shutdown drains what is queued
     // and rejects anything submitted later).
-    bool push(GenerationTask task) {
+    bool push(QueuedTask task) {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
             if (closed_ || tasks_.size() >= capacity_) return false;
@@ -300,11 +335,11 @@ public:
 
     // Blocks until a task is ready or the queue is closed; nullopt means the
     // queue is closed and drained.
-    std::optional<GenerationTask> pop() {
+    std::optional<QueuedTask> pop() {
         std::unique_lock<std::mutex> lock(mutex_);
         ready_.wait(lock, [this] { return closed_ || !tasks_.empty(); });
         if (tasks_.empty()) return std::nullopt;
-        GenerationTask task = std::move(tasks_.front());
+        QueuedTask task = std::move(tasks_.front());
         tasks_.pop_front();
         return task;
     }
@@ -325,31 +360,52 @@ public:
 private:
     mutable std::mutex mutex_;
     std::condition_variable ready_;
-    std::deque<GenerationTask> tasks_;
+    std::deque<QueuedTask> tasks_;
     std::size_t capacity_;
     bool closed_ = false;
 };
 
+// Shared scope accounting for executor tasks: active gauge, prompt tokens and
+// executor-side elapsed time. Derived guards add the kind-specific counters.
+class TaskTimer {
+public:
+    TaskTimer(ServerStats* stats, std::atomic<std::uint64_t> ServerStats::* ns)
+        : stats_(stats), ns_(ns), start_(std::chrono::steady_clock::now()) {
+        stats_->active.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    ~TaskTimer() {
+        stats_->active.fetch_sub(1, std::memory_order_relaxed);
+        stats_->prompt_tokens.fetch_add(prompt_, std::memory_order_relaxed);
+        (stats_->*ns_).fetch_add(static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start_)
+                .count()),
+            std::memory_order_relaxed);
+    }
+
+protected:
+    void set_prompt(std::size_t prompt) { prompt_ = prompt; }
+
+private:
+    ServerStats* stats_;
+    std::atomic<std::uint64_t> ServerStats::* ns_;
+    std::chrono::steady_clock::time_point start_;
+    std::size_t prompt_ = 0;
+};
+
 // Updates /stats exactly once per executed generation, including error and
 // cancellation paths.
-class GenerationStats {
+class GenerationStats : private TaskTimer {
 public:
     GenerationStats(ServerStats* stats, std::size_t prompt_tokens)
-        : stats_(stats),
-          prompt_tokens_(prompt_tokens),
-          start_(std::chrono::steady_clock::now()) {
-        stats_->active.fetch_add(1, std::memory_order_relaxed);
+        : TaskTimer(stats, &ServerStats::generation_ns), stats_(stats) {
+        set_prompt(prompt_tokens);
         stats_->generations.fetch_add(1, std::memory_order_relaxed);
     }
 
     ~GenerationStats() {
-        stats_->active.fetch_sub(1, std::memory_order_relaxed);
-        stats_->prompt_tokens.fetch_add(prompt_tokens_);
-        stats_->generated_tokens.fetch_add(generated_);
-        stats_->generation_ns.fetch_add(static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - start_)
-                .count()));
+        stats_->generated_tokens.fetch_add(generated_, std::memory_order_relaxed);
         switch (outcome_) {
             case Outcome::Completed:
                 stats_->completed.fetch_add(1, std::memory_order_relaxed);
@@ -387,21 +443,76 @@ private:
     enum class Outcome { Completed, Cancelled, Failed };
 
     ServerStats* stats_;
-    std::size_t prompt_tokens_;
-    std::chrono::steady_clock::time_point start_;
     std::size_t generated_ = 0;
     Outcome outcome_ = Outcome::Failed;
 };
 
+// Score tasks have no streaming/cancel path: they either complete or fail.
+class ScoringStats : private TaskTimer {
+public:
+    ScoringStats(ServerStats* stats, std::size_t prompt_tokens)
+        : TaskTimer(stats, &ServerStats::score_ns), stats_(stats) {
+        set_prompt(prompt_tokens);
+        stats_->scores.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    ~ScoringStats() {
+        stats_->scored_tokens.fetch_add(scored_, std::memory_order_relaxed);
+        if (completed_) {
+            stats_->score_completed.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            stats_->score_failed.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void complete(std::size_t scored) {
+        scored_ = scored;
+        completed_ = true;
+    }
+
+private:
+    ServerStats* stats_;
+    std::size_t scored_ = 0;
+    bool completed_ = false;
+};
+
 template <typename ModelT>
-void run_generation(const ModelT& model, const GenerationTask& task,
+void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
+               const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
+               int prefill_chunk, ServerStats* stats) {
+    ScoringStats counters(stats, query.tokens.size());
+    const instinct::frontend::ScoreRequest request{
+        query.tokens.data(), static_cast<int>(query.tokens.size()),
+        query.continuation.data(), static_cast<int>(query.continuation.size()),
+        prefill_chunk};
+    std::string error;
+    try {
+        const auto result =
+            instinct::frontend::score_continuation(model, request, &error);
+        if (!result) {
+            (void)writer->send(make_error(500, error, keep_alive));
+            return;
+        }
+        counters.complete(result->logprobs.size());
+        (void)writer->send(make_response(
+            200, "application/json",
+            instinct::frontend::json_score_result(result->logprobs,
+                                                  result->total_logprob()),
+            keep_alive));
+    } catch (const std::exception& exception) {
+        (void)writer->send(make_error(500, exception.what(), keep_alive));
+    }
+}
+
+template <typename ModelT>
+void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery& query,
+                    const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
                     int prefill_chunk, ServerStats* stats,
                     const std::atomic<bool>* server_stopping) {
-    GenerationStats counters(stats, task.query.tokens.size());
+    GenerationStats counters(stats, query.tokens.size());
     using instinct::frontend::StepResult;
-    const auto& writer = task.writer;
     instinct::frontend::GenerateRequest request =
-        make_request(task.query, prefill_chunk);
+        make_request(query, prefill_chunk);
     // Server shutdown shuts down the read side to wake idle keep-alive readers,
     // which also looks like a peer FIN; while stopping, let the drain finish
     // instead of treating every connection as disconnected.
@@ -412,13 +523,13 @@ void run_generation(const ModelT& model, const GenerationTask& task,
     std::string error;
     bool stream_started = false;
     try {
-        if (!task.query.stream) {
+        if (!query.stream) {
             // n == 1 is a one-element group, so both paths share generation,
             // stats and error handling; only the response envelope differs.
             const auto results = instinct::frontend::generate_samples(
-                model, request, task.query.samples, &error);
+                model, request, query.samples, &error);
             if (!results) {
-                (void)writer->send(make_error(500, error, task.keep_alive));
+                (void)writer->send(make_error(500, error, keep_alive));
                 return;
             }
             if (counters.finish_samples(*results)) return;
@@ -427,7 +538,7 @@ void run_generation(const ModelT& model, const GenerationTask& task,
                     ? instinct::frontend::json_generate_results(*results)
                     : instinct::frontend::json_generate_result(results->front());
             (void)writer->send(make_response(200, "application/json", body,
-                                             task.keep_alive));
+                                             keep_alive));
             return;
         }
 
@@ -461,7 +572,7 @@ void run_generation(const ModelT& model, const GenerationTask& task,
 }
 
 template <typename ModelT>
-void run_executor(const ModelT& model, GenerationQueue* queue, int prefill_chunk,
+void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
                   ServerStats* stats,
                   const std::atomic<bool>* server_stopping) {
     while (auto task = queue->pop()) {
@@ -473,7 +584,14 @@ void run_executor(const ModelT& model, GenerationQueue* queue, int prefill_chunk
             task->writer->finish();
             continue;
         }
-        run_generation(model, *task, prefill_chunk, stats, server_stopping);
+        if (auto* query =
+                std::get_if<instinct::frontend::GenerateQuery>(&task->payload)) {
+            run_generation(model, *query, task->writer, task->keep_alive,
+                           prefill_chunk, stats, server_stopping);
+        } else {
+            run_score(model, std::get<instinct::frontend::ScoreQuery>(task->payload),
+                      task->writer, task->keep_alive, prefill_chunk, stats);
+        }
         task->writer->finish();
     }
 }
@@ -558,7 +676,7 @@ private:
 template <typename ModelT>
 void handle_client(ClientConnection& client, const ModelT& model,
                    std::int32_t eos_token, int prefill_chunk,
-                   GenerationQueue* queue, ServerStats* stats) {
+                   TaskQueue* queue, ServerStats* stats) {
     const int fd = client.fd();
     timeval timeout{};
     timeout.tv_sec = 10;
@@ -602,26 +720,50 @@ void handle_client(ClientConnection& client, const ModelT& model,
         const std::string_view query =
             instinct::frontend::generate_query_text(request);
 
+        const auto admit = [&](QueuedTask task, bool response_keep_alive) {
+            task.keep_alive = response_keep_alive;
+            auto writer = task.writer;
+            if (!queue->push(std::move(task))) {
+                ++stats->queue_rejected;
+                (void)writer->send(
+                    make_error(503, "server busy", response_keep_alive));
+                writer->finish();
+            }
+            writer->run();
+            return response_keep_alive;
+        };
+
         switch (instinct::frontend::route_request(request.path, request.method)) {
             case instinct::frontend::Route::Health:
                 (void)send_response(fd, 200, "text/plain", "ok\n", keep_alive);
                 break;
             case instinct::frontend::Route::Stats: {
-                instinct::frontend::StatsSnapshot snapshot;
-                snapshot.requests = stats->requests.load();
-                snapshot.queue_rejected = stats->queue_rejected.load();
-                snapshot.queue_abandoned = stats->queue_abandoned.load();
-                snapshot.generations = stats->generations.load();
-                snapshot.completed = stats->completed.load();
-                snapshot.cancelled = stats->cancelled.load();
-                snapshot.failed = stats->failed.load();
-                snapshot.prompt_tokens = stats->prompt_tokens.load();
-                snapshot.generated_tokens = stats->generated_tokens.load();
-                snapshot.generation_ns = stats->generation_ns.load();
-                snapshot.queue_depth = queue->depth();
-                snapshot.active = stats->active.load();
+                const auto snapshot = make_stats(*stats, queue->depth());
                 const std::string body = instinct::frontend::json_stats(snapshot);
                 (void)send_response(fd, 200, "application/json", body, keep_alive);
+                break;
+            }
+            case instinct::frontend::Route::Score: {
+                auto parsed = instinct::frontend::parse_score_query(query, &error);
+                if (!parsed) {
+                    send_error(fd, 400, error, keep_alive);
+                    break;
+                }
+                const instinct::frontend::ScoreRequest score_request{
+                    parsed->tokens.data(), static_cast<int>(parsed->tokens.size()),
+                    parsed->continuation.data(),
+                    static_cast<int>(parsed->continuation.size()), prefill_chunk};
+                if (!instinct::frontend::validate_score_request(
+                        score_request, model.config().vocab_size,
+                        model.config().context_length, &error)) {
+                    send_error(fd, 400, error, keep_alive);
+                    break;
+                }
+                ++stats->requests;
+                QueuedTask task;
+                task.writer = ResponseWriter::create(fd);
+                task.payload = std::move(*parsed);
+                if (!admit(std::move(task), keep_alive)) return;
                 break;
             }
             case instinct::frontend::Route::NotFound:
@@ -629,8 +771,9 @@ void handle_client(ClientConnection& client, const ModelT& model,
                 break;
             case instinct::frontend::Route::MethodNotAllowed:
                 send_error(fd, 405,
-                           request.path == "/generate" ? "use GET or POST"
-                                                       : "use GET",
+                           instinct::frontend::path_accepts_post(request.path)
+                               ? "use GET or POST"
+                               : "use GET",
                            keep_alive);
                 break;
             case instinct::frontend::Route::Generate: {
@@ -647,19 +790,10 @@ void handle_client(ClientConnection& client, const ModelT& model,
                 }
                 ++stats->requests;
                 const bool response_keep_alive = keep_alive && !parsed->stream;
-                auto writer = ResponseWriter::create(fd);
-                GenerationTask task;
-                task.writer = writer;
-                task.query = std::move(*parsed);
-                task.keep_alive = response_keep_alive;
-                if (!queue->push(std::move(task))) {
-                    ++stats->queue_rejected;
-                    (void)writer->send(
-                        make_error(503, "server busy", response_keep_alive));
-                    writer->finish();
-                }
-                writer->run();
-                if (!response_keep_alive) return;
+                QueuedTask task;
+                task.writer = ResponseWriter::create(fd);
+                task.payload = std::move(*parsed);
+                if (!admit(std::move(task), response_keep_alive)) return;
                 break;
             }
         }
@@ -721,7 +855,7 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk, const 
 
     // One connection thread parses the request; generation is queued to a
     // single FIFO executor, so parsing and /health never wait on the model.
-    GenerationQueue queue{kMaxQueuedGenerations};
+    TaskQueue queue{kMaxQueuedGenerations};
     ServerStats stats;
     std::atomic<bool> server_stopping{false};
     std::thread executor([&queue, &model, prefill_chunk, &stats, &server_stopping] {

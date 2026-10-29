@@ -130,6 +130,17 @@ void check_errors(const Model& model, const Config& config) {
     CHECK(!score_continuation(
         model, ScoreRequest{prompt, 2, bad_continuation, 1}, &error));
     CHECK(error.find("out of range") != std::string::npos);
+
+    // The final continuation token is scored but not consumed; one token past
+    // the context limit must fail.
+    std::vector<std::int32_t> long_continuation(
+        static_cast<std::size_t>(config.context_length));
+    CHECK(!score_continuation(
+        model,
+        ScoreRequest{prompt, 2, long_continuation.data(),
+                     static_cast<int>(long_continuation.size())},
+        &error));
+    CHECK(error.find("context_length") != std::string::npos);
 }
 }  // namespace
 

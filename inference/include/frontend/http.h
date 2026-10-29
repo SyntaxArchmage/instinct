@@ -229,10 +229,42 @@ inline HttpParseStatus parse_http_request(std::string_view buffer,
 
 // Route decision for the internal HTTP server, kept out of the socket loop so it
 // can be tested without a listener.
+// Splits a query string into `key=value` pairs. A pair without '=' or a
+// trailing '&' is a framing error; the visitor returns false to stop.
+template <typename Fn>
+inline bool for_each_query_pair(std::string_view query, std::string* error,
+                                Fn&& fn) {
+    std::size_t begin = 0;
+    while (begin < query.size()) {
+        const std::size_t amp = query.find('&', begin);
+        const std::string_view pair =
+            query.substr(begin, amp == std::string_view::npos ? query.size() - begin
+                                                              : amp - begin);
+        const std::size_t eq = pair.find('=');
+        if (eq == std::string_view::npos) {
+            if (error != nullptr) *error = "query entry without '='";
+            return false;
+        }
+        if (!fn(pair.substr(0, eq), pair.substr(eq + 1))) return false;
+        if (amp == std::string_view::npos) break;
+        begin = amp + 1;
+        if (begin == query.size()) {
+            if (error != nullptr) *error = "empty query entry";
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool path_accepts_post(std::string_view path) {
+    return path == "/generate" || path == "/score";
+}
+
 enum class Route {
     Health,
     Stats,
     Generate,
+    Score,
     NotFound,
     MethodNotAllowed,
 };
@@ -244,9 +276,9 @@ inline Route route_request(std::string_view path, std::string_view method) {
     if (path == "/stats") {
         return method == "GET" ? Route::Stats : Route::MethodNotAllowed;
     }
-    if (path == "/generate") {
-        return (method == "GET" || method == "POST") ? Route::Generate
-                                                     : Route::MethodNotAllowed;
+    if (path == "/generate" || path == "/score") {
+        if (method != "GET" && method != "POST") return Route::MethodNotAllowed;
+        return path == "/generate" ? Route::Generate : Route::Score;
     }
     return Route::NotFound;
 }
@@ -263,18 +295,23 @@ inline std::string_view generate_query_text(const HttpRequest& request) {
 // is executor-side time (prefill + decode + response serialization), excluding
 // queue wait and writer drain.
 struct StatsSnapshot {
-    std::uint64_t requests = 0;         // validated /generate admission attempts
+    std::uint64_t requests = 0;         // admitted /generate + /score tasks
     std::uint64_t queue_rejected = 0;   // 503 from a full or closing FIFO
     std::uint64_t queue_abandoned = 0;  // queued tasks skipped after disconnect
-    std::uint64_t generations = 0;      // generations started by the executor
-    std::uint64_t completed = 0;
+    std::uint64_t generations = 0;      // generation tasks started by the executor
+    std::uint64_t scores = 0;           // score tasks started by the executor
+    std::uint64_t completed = 0;        // generation outcomes
     std::uint64_t cancelled = 0;
     std::uint64_t failed = 0;
-    std::uint64_t prompt_tokens = 0;
+    std::uint64_t score_completed = 0;  // score outcomes
+    std::uint64_t score_failed = 0;
+    std::uint64_t prompt_tokens = 0;    // generation + score prompts
     std::uint64_t generated_tokens = 0;
+    std::uint64_t scored_tokens = 0;
     std::uint64_t generation_ns = 0;
+    std::uint64_t score_ns = 0;
     std::size_t queue_depth = 0;
-    int active = 0;
+    int active = 0;                     // generation + score tasks in the executor
 };
 
 inline std::string json_stats(const StatsSnapshot& stats) {
@@ -285,12 +322,17 @@ inline std::string json_stats(const StatsSnapshot& stats) {
     http_detail::append_json_uint(out, "queue_rejected", stats.queue_rejected);
     http_detail::append_json_uint(out, "queue_abandoned", stats.queue_abandoned);
     http_detail::append_json_uint(out, "generations", stats.generations);
+    http_detail::append_json_uint(out, "scores", stats.scores);
     http_detail::append_json_uint(out, "completed", stats.completed);
     http_detail::append_json_uint(out, "cancelled", stats.cancelled);
     http_detail::append_json_uint(out, "failed", stats.failed);
+    http_detail::append_json_uint(out, "score_completed", stats.score_completed);
+    http_detail::append_json_uint(out, "score_failed", stats.score_failed);
     http_detail::append_json_uint(out, "prompt_tokens", stats.prompt_tokens);
     http_detail::append_json_uint(out, "generated_tokens", stats.generated_tokens);
+    http_detail::append_json_uint(out, "scored_tokens", stats.scored_tokens);
     http_detail::append_json_uint(out, "generation_ns", stats.generation_ns);
+    http_detail::append_json_uint(out, "score_ns", stats.score_ns);
     http_detail::append_json_uint(out, "queue_depth", stats.queue_depth);
     http_detail::append_json_uint(out, "active", static_cast<std::uint64_t>(stats.active));
     out += '}';
@@ -334,154 +376,214 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
     bool stream_seen = false;
     bool stop_seen = false;
 
-    auto fail = [&](const char* message) {
+    auto set_error = [&](const char* message) {
         if (error != nullptr) *error = message;
-        return std::nullopt;
     };
-    std::size_t begin = 0;
-    while (begin < query.size()) {
-        const std::size_t amp = query.find('&', begin);
-        const std::string_view pair =
-            query.substr(begin, amp == std::string_view::npos ? query.size() - begin
-                                                              : amp - begin);
-        const std::size_t eq = pair.find('=');
-        if (eq == std::string_view::npos) return fail("query entry without '='");
-        const std::string_view key = pair.substr(0, eq);
-        const std::string_view value = pair.substr(eq + 1);
-
-        if (key == "tokens") {
-            if (tokens_seen) return fail("duplicate tokens");
-            tokens_seen = true;
-            if (!parse_tokens(value, &result.tokens)) return fail("invalid tokens");
-        } else if (key == "max_new_tokens") {
-            if (max_seen) return fail("duplicate max_new_tokens");
-            max_seen = true;
-            long parsed = 0;
-            if (!parse_integer(value, 1, 1 << 20, &parsed)) {
-                return fail("invalid max_new_tokens");
-            }
-            result.max_new_tokens = static_cast<int>(parsed);
-        } else if (key == "eos") {
-            if (eos_seen) return fail("duplicate eos");
-            eos_seen = true;
-            long parsed = 0;
-            if (!parse_integer(value, -1,
-                                       std::numeric_limits<std::int32_t>::max(), &parsed)) {
-                return fail("invalid eos");
-            }
-            result.eos_token = static_cast<std::int32_t>(parsed);
-        } else if (key == "temperature") {
-            if (temperature_seen) return fail("duplicate temperature");
-            temperature_seen = true;
-            double parsed = 0.0;
-            if (!parse_float(value, 0.0, 1e6, &parsed)) {
-                return fail("invalid temperature");
-            }
-            result.sampling.temperature = static_cast<float>(parsed);
-        } else if (key == "top_k") {
-            if (top_k_seen) return fail("duplicate top_k");
-            top_k_seen = true;
-            long parsed = 0;
-            if (!parse_integer(value, 0, 1 << 20, &parsed)) {
-                return fail("invalid top_k");
-            }
-            result.sampling.top_k = static_cast<int>(parsed);
-        } else if (key == "top_p") {
-            if (top_p_seen) return fail("duplicate top_p");
-            top_p_seen = true;
-            double parsed = 0.0;
-            if (!parse_float(value, 0.0, 1.0, &parsed) || parsed <= 0.0) {
-                return fail("invalid top_p");
-            }
-            result.sampling.top_p = static_cast<float>(parsed);
-        } else if (key == "min_p") {
-            if (min_p_seen) return fail("duplicate min_p");
-            min_p_seen = true;
-            double parsed = 0.0;
-            if (!parse_float(value, 0.0, 1.0, &parsed)) return fail("invalid min_p");
-            result.sampling.min_p = static_cast<float>(parsed);
-        } else if (key == "typical_p") {
-            if (typical_p_seen) return fail("duplicate typical_p");
-            typical_p_seen = true;
-            double parsed = 0.0;
-            if (!parse_float(value, 0.0, 1.0, &parsed)) return fail("invalid typical_p");
-            result.sampling.typical_p = static_cast<float>(parsed);
-        } else if (key == "seed") {
-            if (seed_seen) return fail("duplicate seed");
-            seed_seen = true;
-            if (!parse_unsigned(value, &result.sampling.seed)) {
-                return fail("invalid seed");
-            }
-        } else if (key == "penalty_last_n") {
-            if (penalty_last_n_seen) return fail("duplicate penalty_last_n");
-            penalty_last_n_seen = true;
-            long parsed = 0;
-            if (!parse_integer(value, 0, 1 << 20, &parsed)) {
-                return fail("invalid penalty_last_n");
-            }
-            result.sampling.penalty_last_n = static_cast<int>(parsed);
-        } else if (key == "penalty_repeat") {
-            if (penalty_repeat_seen) return fail("duplicate penalty_repeat");
-            penalty_repeat_seen = true;
-            double parsed = 0.0;
-            if (!parse_float(value, 0.0, 1e6, &parsed) || parsed <= 0.0) {
-                return fail("invalid penalty_repeat");
-            }
-            result.sampling.penalty_repeat = static_cast<float>(parsed);
-        } else if (key == "penalty_freq") {
-            if (penalty_freq_seen) return fail("duplicate penalty_freq");
-            penalty_freq_seen = true;
-            double parsed = 0.0;
-            if (!parse_float(value, -1e6, 1e6, &parsed)) {
-                return fail("invalid penalty_freq");
-            }
-            result.sampling.penalty_freq = static_cast<float>(parsed);
-        } else if (key == "penalty_present") {
-            if (penalty_present_seen) return fail("duplicate penalty_present");
-            penalty_present_seen = true;
-            double parsed = 0.0;
-            if (!parse_float(value, -1e6, 1e6, &parsed)) {
-                return fail("invalid penalty_present");
-            }
-            result.sampling.penalty_present = static_cast<float>(parsed);
-        } else if (key == "logit_bias") {
-            if (logit_bias_seen) return fail("duplicate logit_bias");
-            logit_bias_seen = true;
-            if (!parse_logit_bias(value, &result.sampling.logit_bias)) {
-                return fail("invalid logit_bias");
-            }
-        } else if (key == "stop") {
-            if (stop_seen) return fail("duplicate stop");
-            stop_seen = true;
-            if (!parse_tokens(value, &result.stop_tokens)) return fail("invalid stop");
-        } else if (key == "n") {
-            if (samples_seen) return fail("duplicate n");
-            samples_seen = true;
-            long parsed = 0;
-            if (!parse_integer(value, 1, kMaxGenerateSamples, &parsed)) {
-                return fail("invalid n");
-            }
-            result.samples = static_cast<int>(parsed);
-        } else if (key == "stream") {
-            if (stream_seen) return fail("duplicate stream");
-            stream_seen = true;
-            long parsed = 0;
-            if (!parse_integer(value, 0, 1, &parsed)) return fail("invalid stream");
-            result.stream = parsed != 0;
-        } else {
-            return fail("unknown query key");
-        }
-
-        if (amp == std::string_view::npos) break;
-        begin = amp + 1;
-        if (begin == query.size()) return fail("empty query entry");
+    auto fail = [&](const char* message) {
+        set_error(message);
+        return false;
+    };
+    if (!for_each_query_pair(
+            query, error, [&](std::string_view key, std::string_view value) -> bool {
+                if (key == "tokens") {
+                    if (tokens_seen) return fail("duplicate tokens");
+                    tokens_seen = true;
+                    if (!parse_tokens(value, &result.tokens)) {
+                        return fail("invalid tokens");
+                    }
+                } else if (key == "max_new_tokens") {
+                    if (max_seen) return fail("duplicate max_new_tokens");
+                    max_seen = true;
+                    long parsed = 0;
+                    if (!parse_integer(value, 1, 1 << 20, &parsed)) {
+                        return fail("invalid max_new_tokens");
+                    }
+                    result.max_new_tokens = static_cast<int>(parsed);
+                } else if (key == "eos") {
+                    if (eos_seen) return fail("duplicate eos");
+                    eos_seen = true;
+                    long parsed = 0;
+                    if (!parse_integer(value, -1,
+                                       std::numeric_limits<std::int32_t>::max(),
+                                       &parsed)) {
+                        return fail("invalid eos");
+                    }
+                    result.eos_token = static_cast<std::int32_t>(parsed);
+                } else if (key == "temperature") {
+                    if (temperature_seen) return fail("duplicate temperature");
+                    temperature_seen = true;
+                    double parsed = 0.0;
+                    if (!parse_float(value, 0.0, 1e6, &parsed)) {
+                        return fail("invalid temperature");
+                    }
+                    result.sampling.temperature = static_cast<float>(parsed);
+                } else if (key == "top_k") {
+                    if (top_k_seen) return fail("duplicate top_k");
+                    top_k_seen = true;
+                    long parsed = 0;
+                    if (!parse_integer(value, 0, 1 << 20, &parsed)) {
+                        return fail("invalid top_k");
+                    }
+                    result.sampling.top_k = static_cast<int>(parsed);
+                } else if (key == "top_p") {
+                    if (top_p_seen) return fail("duplicate top_p");
+                    top_p_seen = true;
+                    double parsed = 0.0;
+                    if (!parse_float(value, 0.0, 1.0, &parsed) || parsed <= 0.0) {
+                        return fail("invalid top_p");
+                    }
+                    result.sampling.top_p = static_cast<float>(parsed);
+                } else if (key == "min_p") {
+                    if (min_p_seen) return fail("duplicate min_p");
+                    min_p_seen = true;
+                    double parsed = 0.0;
+                    if (!parse_float(value, 0.0, 1.0, &parsed)) {
+                        return fail("invalid min_p");
+                    }
+                    result.sampling.min_p = static_cast<float>(parsed);
+                } else if (key == "typical_p") {
+                    if (typical_p_seen) return fail("duplicate typical_p");
+                    typical_p_seen = true;
+                    double parsed = 0.0;
+                    if (!parse_float(value, 0.0, 1.0, &parsed)) {
+                        return fail("invalid typical_p");
+                    }
+                    result.sampling.typical_p = static_cast<float>(parsed);
+                } else if (key == "seed") {
+                    if (seed_seen) return fail("duplicate seed");
+                    seed_seen = true;
+                    if (!parse_unsigned(value, &result.sampling.seed)) {
+                        return fail("invalid seed");
+                    }
+                } else if (key == "penalty_last_n") {
+                    if (penalty_last_n_seen) return fail("duplicate penalty_last_n");
+                    penalty_last_n_seen = true;
+                    long parsed = 0;
+                    if (!parse_integer(value, 0, 1 << 20, &parsed)) {
+                        return fail("invalid penalty_last_n");
+                    }
+                    result.sampling.penalty_last_n = static_cast<int>(parsed);
+                } else if (key == "penalty_repeat") {
+                    if (penalty_repeat_seen) return fail("duplicate penalty_repeat");
+                    penalty_repeat_seen = true;
+                    double parsed = 0.0;
+                    if (!parse_float(value, 0.0, 1e6, &parsed) || parsed <= 0.0) {
+                        return fail("invalid penalty_repeat");
+                    }
+                    result.sampling.penalty_repeat = static_cast<float>(parsed);
+                } else if (key == "penalty_freq") {
+                    if (penalty_freq_seen) return fail("duplicate penalty_freq");
+                    penalty_freq_seen = true;
+                    double parsed = 0.0;
+                    if (!parse_float(value, -1e6, 1e6, &parsed)) {
+                        return fail("invalid penalty_freq");
+                    }
+                    result.sampling.penalty_freq = static_cast<float>(parsed);
+                } else if (key == "penalty_present") {
+                    if (penalty_present_seen) return fail("duplicate penalty_present");
+                    penalty_present_seen = true;
+                    double parsed = 0.0;
+                    if (!parse_float(value, -1e6, 1e6, &parsed)) {
+                        return fail("invalid penalty_present");
+                    }
+                    result.sampling.penalty_present = static_cast<float>(parsed);
+                } else if (key == "logit_bias") {
+                    if (logit_bias_seen) return fail("duplicate logit_bias");
+                    logit_bias_seen = true;
+                    if (!parse_logit_bias(value, &result.sampling.logit_bias)) {
+                        return fail("invalid logit_bias");
+                    }
+                } else if (key == "stop") {
+                    if (stop_seen) return fail("duplicate stop");
+                    stop_seen = true;
+                    if (!parse_tokens(value, &result.stop_tokens)) {
+                        return fail("invalid stop");
+                    }
+                } else if (key == "n") {
+                    if (samples_seen) return fail("duplicate n");
+                    samples_seen = true;
+                    long parsed = 0;
+                    if (!parse_integer(value, 1, kMaxGenerateSamples, &parsed)) {
+                        return fail("invalid n");
+                    }
+                    result.samples = static_cast<int>(parsed);
+                } else if (key == "stream") {
+                    if (stream_seen) return fail("duplicate stream");
+                    stream_seen = true;
+                    long parsed = 0;
+                    if (!parse_integer(value, 0, 1, &parsed)) {
+                        return fail("invalid stream");
+                    }
+                    result.stream = parsed != 0;
+                } else {
+                    return fail("unknown query key");
+                }
+                return true;
+            })) {
+        return std::nullopt;
     }
-    if (!tokens_seen) return fail("missing tokens");
+    if (!tokens_seen) {
+        set_error("missing tokens");
+        return std::nullopt;
+    }
     if (result.stream && result.samples > 1) {
-        return fail("stream does not support n > 1");
+        set_error("stream does not support n > 1");
+        return std::nullopt;
     }
     if (result.samples > 1 && !supports_group_sampling(result.sampling)) {
-        return fail("n > 1 requires temperature > 0");
+        set_error("n > 1 requires temperature > 0");
+        return std::nullopt;
+    }
+    return result;
+}
+
+// /score?tokens=<prompt>&continuation=<ids>: teacher-forced scoring under the
+// raw model distribution. Values are plain token-ID lists like /generate.
+struct ScoreQuery {
+    std::vector<std::int32_t> tokens;
+    std::vector<std::int32_t> continuation;
+};
+
+inline std::optional<ScoreQuery> parse_score_query(std::string_view query,
+                                                   std::string* error) {
+    ScoreQuery result;
+    bool tokens_seen = false;
+    bool continuation_seen = false;
+    auto set_error = [&](const char* message) {
+        if (error != nullptr) *error = message;
+    };
+    auto fail = [&](const char* message) {
+        set_error(message);
+        return false;
+    };
+    if (!for_each_query_pair(
+            query, error, [&](std::string_view key, std::string_view value) -> bool {
+                if (key == "tokens") {
+                    if (tokens_seen) return fail("duplicate tokens");
+                    tokens_seen = true;
+                    if (!parse_tokens(value, &result.tokens)) {
+                        return fail("invalid tokens");
+                    }
+                } else if (key == "continuation") {
+                    if (continuation_seen) return fail("duplicate continuation");
+                    continuation_seen = true;
+                    if (!parse_tokens(value, &result.continuation)) {
+                        return fail("invalid continuation");
+                    }
+                } else {
+                    return fail("unknown query key");
+                }
+                return true;
+            })) {
+        return std::nullopt;
+    }
+    if (!tokens_seen) {
+        set_error("missing tokens");
+        return std::nullopt;
+    }
+    if (!continuation_seen) {
+        set_error("missing continuation");
+        return std::nullopt;
     }
     return result;
 }
@@ -493,6 +595,16 @@ inline void append_float(std::string& out, float value) {
     if (length > 0) out.append(buffer, static_cast<std::size_t>(length));
 }
 
+inline void append_json_float_array(std::string& out,
+                                    const std::vector<float>& values) {
+    out += '[';
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i != 0) out += ',';
+        append_float(out, values[i]);
+    }
+    out += ']';
+}
+
 inline void append_json_generate_result(std::string& out,
                                         const GenerateResult& result) {
     out += "{\"tokens\":[";
@@ -500,12 +612,9 @@ inline void append_json_generate_result(std::string& out,
         if (i != 0) out += ',';
         out += std::to_string(result.tokens[i]);
     }
-    out += "],\"logprobs\":[";
-    for (std::size_t i = 0; i < result.logprobs.size(); ++i) {
-        if (i != 0) out += ',';
-        append_float(out, result.logprobs[i]);
-    }
-    out += "],\"finish_reason\":\"";
+    out += "],\"logprobs\":";
+    append_json_float_array(out, result.logprobs);
+    out += ",\"finish_reason\":\"";
     out += finish_reason_name(result.finish_reason);
     out += "\"}";
 }
@@ -530,6 +639,18 @@ inline std::string json_generate_results(
         append_json_generate_result(out, results[i]);
     }
     out += "]}";
+    return out;
+}
+
+inline std::string json_score_result(const std::vector<float>& logprobs,
+                                     float total_logprob) {
+    std::string out;
+    out.reserve(logprobs.size() * 16 + 48);
+    out += "{\"logprobs\":";
+    append_json_float_array(out, logprobs);
+    out += ",\"total_logprob\":";
+    append_float(out, total_logprob);
+    out += "}";
     return out;
 }
 
