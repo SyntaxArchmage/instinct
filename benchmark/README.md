@@ -289,8 +289,10 @@ pass。suite entry 的 `cache`（`tokens` / `entries`）显式启用 server prom
 路径。readout 记录 `/stats` 的 cache counters 与 capacity echo，并按请求数 N 断言
 `prefill_cache_hits == N-1`、`misses == 1`、`reused == (N-1) × prompt` 且
 `entries == 1`；任一路径绕过 cache、echo 与配置不一致或 cache 关闭都会让 gate
-失败。prefix-hit 需要第二段 prompt 的 CLI reference，暂不在该 gate 内（readout
-标 `scope: exact-hit`）。随后在四条 transport（JSON/SSE/MTP）上各发 `stop` /
+失败（readout 标 `scope: exact-hit`）。prefix hit 是独立 leg：用「parity prompt +
+32 个 range 外后缀」再发一次 generation，断言 `prefix_hits` / `misses` /
+`reused_tokens` delta、reused 等于 parity prompt 长度，且 token 流与同一完整 prompt
+的 CLI greedy dump 相等。随后在四条 transport（JSON/SSE/MTP）上各发 `stop` /
 `eos` / `stop-eos` 三条 termination 请求：target 取 greedy prefix 的第 3 个
 token（不足则取最后一个），`stop` 用 `sentinel,target` 两元素列表（sentinel
 不在 prefix 中），期望流等于 CLI 的同一 prefix，`finish_reason` 为

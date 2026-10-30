@@ -96,18 +96,42 @@ def samples_cli_flags(samples: dict) -> list[str]:
     return flags
 
 
+def greedy_cli_command(cli: Path, model: Path, tokens_csv: str,
+                       max_new_tokens: int, backend: str, prefill_chunk: int,
+                       tokens_path: Path) -> list[str]:
+    """CLI invocation that dumps the greedy token stream for one prompt."""
+    return (cli_command(cli, model, tokens_csv, backend, prefill_chunk)
+            + ["--max-new-tokens", str(max_new_tokens), "--eos", "-1",
+               "--tokens-out", str(tokens_path)])
+
+
+def cli_tokens(cli: Path, model: Path, tokens_csv: str, max_new_tokens: int,
+               backend: str, prefill_chunk: int, timeout_s: float) -> list[int]:
+    """Greedy CLI reference for one prompt, as raw token IDs.
+
+    Runs its own CLI process (and model load), so only the extra prefix-hit
+    reference pays this outside `cli_dumps`.
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        tokens_path = Path(directory) / "tokens.i32"
+        run_cli(greedy_cli_command(cli, model, tokens_csv, max_new_tokens,
+                                   backend, prefill_chunk, tokens_path),
+                timeout_s)
+        return parse_i32(tokens_path.read_bytes())
+
+
 def cli_dumps(cli: Path, model: Path, tokens_csv: str, max_new_tokens: int,
               continuation_csvs: list[str], backend: str, prefill_chunk: int,
               timeout_s: float, samples: dict | None = None
               ) -> tuple[list[int], list[list[float]], list[list[int]]]:
+    """One CLI process: greedy reference, score frames, and sample streams."""
     want_scores = bool(continuation_csvs)
     with tempfile.TemporaryDirectory() as directory:
         tokens_path = Path(directory) / "tokens.i32"
         scores_path = Path(directory) / "scores.f32"
         samples_path = Path(directory) / "samples.i32"
-        command = (cli_command(cli, model, tokens_csv, backend, prefill_chunk)
-                   + ["--max-new-tokens", str(max_new_tokens), "--eos", "-1",
-                      "--tokens-out", str(tokens_path)])
+        command = greedy_cli_command(cli, model, tokens_csv, max_new_tokens,
+                                     backend, prefill_chunk, tokens_path)
         for continuation in continuation_csvs:
             command += ["--score", continuation]
         if want_scores:
@@ -242,6 +266,49 @@ class GenerateSummary(NamedTuple):
 def server_model_info(port: int, timeout_s: float) -> dict:
     _, payload = bench.http_json(f"http://127.0.0.1:{port}/model", timeout_s)
     return payload
+
+
+# A prompt extension that reuses a stored prefix; the suffix keeps the greedy
+# stream decidable by a second CLI reference (`--tokens-out` on the full prompt).
+PREFIX_EXTRA_TOKENS = 32
+
+
+def prefix_prompt(tokens: list[int]) -> list[int]:
+    """The parity prompt plus a suffix, so the stored prompt is its prefix.
+
+    The suffix starts past the parity range so it shares no block with it under
+    a chunked prefill, which is where a broken prefix adoption would show.
+    """
+    return tokens + bench.range_prompt_tokens(max(tokens) + 1,
+                                              PREFIX_EXTRA_TOKENS)
+
+
+def evaluate_prefix_hit(result: GenerateSummary, reference: list[int],
+                        prompt: list[int],
+                        stats_before: dict, stats_after: dict) -> tuple[dict, bool]:
+    """Assert one prefix reuse: cache counters plus stream equality.
+
+    The stream must equal the CLI reference over the same extended prompt, so
+    the adopted prefix has to hold the model state an independent prefill would
+    have produced. A mismatch here is broken prefix adoption, not a tolerance
+    question.
+    """
+    reused_tokens = len(prompt) - PREFIX_EXTRA_TOKENS
+    expected_stats = {"prefill_cache_prefix_hits": 1,
+                      "prefill_cache_hits": 1,
+                      "prefill_cache_misses": 0,
+                      "prefill_cache_reused_tokens": reused_tokens}
+    stats, stats_passed = stats_record(stats_before, stats_after, expected_stats)
+    passed = stats_passed and result.tokens == reference
+    return {
+        "status": "pass" if passed else "fail",
+        "prompt_tokens": len(prompt),
+        "reused_tokens": reused_tokens,
+        "tokens": result.tokens,
+        "expected_tokens": reference,
+        "matched_prefix": bench.matched_prefix(result.tokens, reference),
+        "stats": stats,
+    }, passed
 
 
 def server_generation(port: int, tokens_csv: str, max_new_tokens: int,
@@ -402,6 +469,13 @@ def stats_deltas(stats_before: dict, stats_after: dict,
     return deltas, passed
 
 
+def stats_record(before: dict, after: dict,
+                 expected: dict[str, int]) -> tuple[dict, bool]:
+    """The `stats` block every probe readout embeds: deltas plus their verdict."""
+    deltas, passed = stats_deltas(before, after, expected)
+    return {"status": "pass" if passed else "fail", **deltas}, passed
+
+
 def evaluate_timeout(results: dict[str, GenerateSummary],
                      stats_before: dict, stats_after: dict
                      ) -> tuple[dict, bool]:
@@ -433,17 +507,13 @@ def evaluate_timeout(results: dict[str, GenerateSummary],
     expected_stats = {"cancelled": len(TIMEOUT_TRANSPORTS),
                       "generations": len(TIMEOUT_TRANSPORTS) + 1,
                       "completed": 1}
-    deltas, stats_passed = stats_deltas(stats_before, stats_after,
-                                        expected_stats)
+    stats, stats_passed = stats_record(stats_before, stats_after, expected_stats)
     passed = passed and stats_passed
+    stats["expected_generations"] = expected_stats["generations"]
     return {
         "status": "pass" if passed else "fail",
         "cases": cases,
-        "stats": {
-            "status": "pass" if stats_passed else "fail",
-            **deltas,
-            "expected_generations": expected_stats["generations"],
-        },
+        "stats": stats,
     }, passed
 
 
@@ -486,8 +556,7 @@ def evaluate_score_timeout(results: dict[str, dict], stats_before: dict,
     expected_stats = {"score_cancelled": 1,
                       "scores": len(SCORE_TIMEOUT_CASES),
                       "score_completed": len(SCORE_TIMEOUT_CASES) - 1}
-    deltas, stats_passed = stats_deltas(stats_before, stats_after,
-                                        expected_stats)
+    stats, stats_passed = stats_record(stats_before, stats_after, expected_stats)
     passed = cancelled_ok and control_ok and stats_passed
     return {
         "status": "pass" if passed else "fail",
@@ -505,7 +574,7 @@ def evaluate_score_timeout(results: dict[str, dict], stats_before: dict,
                 "scored_n": control_timings.get("scored_n"),
             },
         },
-        "stats": {"status": "pass" if stats_passed else "fail", **deltas},
+        "stats": stats,
     }, passed
 
 
@@ -628,7 +697,7 @@ def evaluate_abandon(probe: dict, stats_before: dict,
                      stats_after: dict) -> tuple[dict, bool]:
     # The blocker completes normally; the queued task is admitted, never
     # started, and counted as abandoned rather than cancelled.
-    deltas, stats_passed = stats_deltas(
+    stats, stats_passed = stats_record(
         stats_before, stats_after,
         {"requests": 2, "queue_abandoned": 1, "generations": 1,
          "completed": 1, "cancelled": 0})
@@ -636,7 +705,7 @@ def evaluate_abandon(probe: dict, stats_before: dict,
     return {
         "status": "pass" if passed else "fail",
         "blocker_finish": probe["blocker_finish"],
-        "stats": {"status": "pass" if stats_passed else "fail", **deltas},
+        "stats": stats,
     }, passed
 
 
@@ -646,7 +715,7 @@ def evaluate_disconnect(probe: dict, stats_before: dict,
     # not completed, and it was never queued long enough to be abandoned. The
     # cancelled finish event proves the server noticed via peer_gone while the
     # client was still reading.
-    deltas, stats_passed = stats_deltas(
+    stats, stats_passed = stats_record(
         stats_before, stats_after,
         {"cancelled": 1, "generations": 1, "completed": 0,
          "queue_abandoned": 0})
@@ -657,7 +726,7 @@ def evaluate_disconnect(probe: dict, stats_before: dict,
         "status": "pass" if passed else "fail",
         "saw_event": probe["saw_event"],
         "finish_reason": probe["finish_reason"],
-        "stats": {"status": "pass" if stats_passed else "fail", **deltas},
+        "stats": stats,
     }, passed
 
 
@@ -1003,12 +1072,25 @@ def main(argv=None) -> int:
             abandon_stats = read_stats(port, args.request_timeout_s)
             abandon_result, abandon_passed = evaluate_abandon(
                 abandon, disconnect_stats, abandon_stats)
+            # Prefix reuse needs a longer prompt whose first part is the cached
+            # parity prompt. It runs last so its extra cache entry cannot
+            # disturb the exact-hit accounting above; its own counters are a
+            # delta against the snapshot taken here.
+            prefix_tokens = prefix_prompt(tokens)
+            prefix_result_raw = server_generation(
+                port, bench.token_csv(prefix_tokens), args.max_new_tokens,
+                args.request_timeout_s)
+            prefix_stats = read_stats(port, args.request_timeout_s)
         finally:
             bench.stop_server(process)
         cli_stream, cli_candidates, cli_group = cli_dumps(
             cli_binary, args.model, tokens_csv, args.max_new_tokens,
             score_csvs, args.backend, args.prefill_chunk,
             args.request_timeout_s, samples=samples)
+        cli_prefix = cli_tokens(cli_binary, args.model,
+                                bench.token_csv(prefix_tokens),
+                                args.max_new_tokens, args.backend,
+                                args.prefill_chunk, args.request_timeout_s)
         mtp_modes = {name for name, _, speculative in TRANSPORTS if speculative}
         modes, passed = evaluate_transports(server_streams, cli_stream,
                                             args.max_new_tokens, mtp_modes)
@@ -1045,8 +1127,12 @@ def main(argv=None) -> int:
         passed = passed and abandon_passed
         passed = passed and error_passed
         passed = passed and cache_passed
+        prefix_result, prefix_passed = evaluate_prefix_hit(
+            prefix_result_raw, cli_prefix, prefix_tokens, abandon_stats,
+            prefix_stats)
+        passed = passed and prefix_passed
         result = {
-            "schema": "instinct-server-parity.v15",
+            "schema": "instinct-server-parity.v16",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -1074,6 +1160,7 @@ def main(argv=None) -> int:
         result["score_timeout"] = score_timeout_result
         result["disconnect"] = disconnect_result
         result["abandon"] = abandon_result
+        result["prefix_hit"] = prefix_result
         if samples_result is not None:
             samples_result["scope"] = "truncation-only"
             samples_result["config"] = samples
@@ -1138,6 +1225,10 @@ def main(argv=None) -> int:
           f"misses {cache_result['prefill_cache_misses']} "
           f"entries {cache_result['prefill_cache_entries']} "
           f"{cache_result['status']}")
+    print(f"  prefix_hit: reused {prefix_result['reused_tokens']}"
+          f"/{prefix_result['prompt_tokens']} "
+          f"matched_prefix {prefix_result['matched_prefix']}"
+          f"/{args.max_new_tokens} {prefix_result['status']}")
     return bench.EXIT_OK if passed else bench.EXIT_REGRESSION
 
 

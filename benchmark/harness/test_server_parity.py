@@ -649,6 +649,57 @@ class EvaluateCacheTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class PrefixHitTest(unittest.TestCase):
+    # The stored parity prompt; every request below reuses exactly this much.
+    STATS_BEFORE = {"prefill_cache_hits": 7, "prefill_cache_prefix_hits": 0,
+                    "prefill_cache_misses": 1,
+                    "prefill_cache_reused_tokens": 7 * 64}
+    PROMPT = list(range(1, 65)) + list(
+        range(65, 65 + server_parity.PREFIX_EXTRA_TOKENS))
+
+    def stats_after(self, **overrides):
+        after = dict(self.STATS_BEFORE, prefill_cache_hits=8,
+                     prefill_cache_prefix_hits=1,
+                     prefill_cache_reused_tokens=7 * 64 + 64)
+        after.update(overrides)
+        return after
+
+    def evaluate(self, tokens=(1, 2, 3), stats_after=None):
+        result = server_parity.GenerateSummary(list(tokens), "max_tokens")
+        return server_parity.evaluate_prefix_hit(
+            result, [1, 2, 3], self.PROMPT, self.STATS_BEFORE,
+            stats_after or self.stats_after())
+
+    def test_prefix_prompt_extends_the_parity_prompt(self):
+        prompt = server_parity.prefix_prompt([1, 2, 3, 4])
+        self.assertEqual(prompt[:4], [1, 2, 3, 4])
+        self.assertEqual(len(prompt), 4 + server_parity.PREFIX_EXTRA_TOKENS)
+        # The suffix must not overlap the prompt range, so chunked prefill
+        # cannot hide a bad adoption in a shared block.
+        self.assertTrue(all(token > 4 for token in prompt[4:]))
+
+    def test_reuse_is_verified(self):
+        record, passed = self.evaluate()
+        self.assertTrue(passed)
+        self.assertEqual(record["status"], "pass")
+        self.assertEqual(record["stats"]["prefill_cache_prefix_hits_delta"], 1)
+        self.assertEqual(record["stats"]["prefill_cache_reused_tokens_delta"], 64)
+
+    def test_stream_mismatch_fails(self):
+        _, passed = self.evaluate(tokens=(1, 2, 9))
+        self.assertFalse(passed)
+
+    def test_miss_instead_of_prefix_hit_fails(self):
+        _, passed = self.evaluate(stats_after=self.stats_after(
+            prefill_cache_prefix_hits=0, prefill_cache_misses=1))
+        self.assertFalse(passed)
+
+    def test_wrong_reused_token_count_fails(self):
+        _, passed = self.evaluate(stats_after=self.stats_after(
+            prefill_cache_reused_tokens=7 * 64 + 32))
+        self.assertFalse(passed)
+
+
 class ErrorChecksTest(unittest.TestCase):
     def test_case_set_is_stable(self):
         checks = server_parity.error_checks(100, 4096)

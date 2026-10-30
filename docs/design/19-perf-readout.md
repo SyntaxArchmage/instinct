@@ -209,8 +209,13 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   suite entry 的 `cache` 配置显式启用 server prompt cache：同一 prompt 的后续
   transport/score/samples 走 exact-hit clone/adopt，readout 记录 `/stats`
   counters 与 capacity echo，并按请求数 N 断言 hits == N-1、misses == 1、
-  reused == (N-1)×prompt；任何路径绕过 cache 都会让 gate 失败。prefix-hit 暂不
-  覆盖（readout 标 `scope: exact-hit`）。四条 transport 上各发 `stop`/`eos`/
+  reused == (N-1)×prompt；任何路径绕过 cache 都会让 gate 失败（readout 标
+  `scope: exact-hit`）。prefix hit 是单独一条 leg：在 exact-hit 统计之后，用
+  「parity prompt + 32 个 range 之外的后缀 token」再发一次 generation，断言
+  prefix_hits/misses/reused_tokens 的 delta、reused == parity prompt 长度，且 token
+  流与同一完整 prompt 的 CLI greedy dump 逐 token 相等——adopt 出来的
+  prefix state 必须与独立 prefill 一致。它最后执行，且复用同一次 CLI 进程
+  dump 第二份 reference，不额外付 model load。四条 transport 上各发 `stop`/`eos`/
   `stop-eos` termination 请求：target 取 greedy prefix 的第 3 个 token，stop 用
   两元素列表，期望流等于 CLI 的同一 prefix、finish reason 为
   `stop`/`eos`/`eos`（EOS 优先）。同一 server 还检查 error contract：405/404 与
