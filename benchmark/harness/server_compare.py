@@ -175,6 +175,9 @@ def run_leg(command: list[str], port: int, cases, sampler,
                 sampler(port, warmup_body, args.request_timeout_s)
             samples.append([sampler(port, body, args.request_timeout_s)
                             for _ in range(args.reps)])
+    except OSError as error:
+        bench.fail(f"{log_prefix} request failed: {error}; "
+                   f"{bench.log_tail(log_path)}", bench.EXIT_PARTIAL)
     finally:
         bench.stop_server(process)
     return samples, log_path
@@ -213,6 +216,11 @@ def main(argv=None) -> int:
                         help="instinct prefill chunk")
     parser.add_argument("--llama-batch", type=int,
                         help="llama -b/-ub (default: --prefill-chunk)")
+    parser.add_argument("--llama-kv", choices=("f32", "f16"), default="f32",
+                        help="llama K/V cache type (default f32, the parity "
+                             "reference)")
+    parser.add_argument("--llama-fa", choices=("on", "off"), default="off",
+                        help="llama flash attention (default off)")
     parser.add_argument("--reps", type=int, default=2)
     parser.add_argument("--warmup", type=int, default=1,
                         help="discarded 1-token requests per case "
@@ -292,8 +300,10 @@ def main(argv=None) -> int:
         llama_port = args.port or bench.free_port()
         llama_command = [
             str(args.llama_server), "-m", str(args.model),
-            "-ngl", str(ngl), "-fa", "off",
-            "-ctk", "f32", "-ctv", "f32", "-c", str(context),
+            "-ngl", str(ngl), "-fa", args.llama_fa,
+            "-ctk", args.llama_kv, "-ctv", args.llama_kv,
+            "-c", str(context),
+            "-np", "1",
             "-b", str(llama_batch), "-ub", str(llama_batch),
             "--host", "127.0.0.1", "--port", str(llama_port),
         ]

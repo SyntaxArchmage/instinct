@@ -208,7 +208,11 @@ instinct 走 `POST /generate`（`eos=-1` 关闭 EOS），llama.cpp 走 `POST /co
 （`prompt=[ids]`、`return_tokens=true`、`samplers=["temperature"]`、`temperature=0`、
 `ignore_eos=true`），两侧都关闭 prompt cache。llama.cpp 用 CLI reference 的数值口径
 （`-fa off -ctk f32 -ctv f32`），`-b/-ub` 默认跟随 `--prefill-chunk`，可用
-`--llama-batch` 单独覆盖；GPU 由 `CUDA_VISIBLE_DEVICES` 选择，测量前检查可见 GPU
+`--llama-batch` 单独覆盖；llama 侧固定 `-np 1`（与 engine 单序列对齐，避免默认
+多 slot 把 KV cache 成倍放大）。`--llama-kv f16 --llama-fa on` 切到生产配置：pinned
+llama.cpp 的 CUDA f32-KV 路径在 ≥4K prompt 上会 CUDA illegal instruction，长
+context 必须用 f16/FA；此时 matched_prefix 只作 sanity check。GPU 由
+`CUDA_VISIBLE_DEVICES` 选择，测量前检查可见 GPU
 无其它 compute process，readout 记录 hardware fingerprint、instinct build 与
 `llama-server --version`。decode t/s 两侧都用 `decode_steps / predicted_ms`
 （最后一个采样 token 不 forward）。`--prompt-tokens` 接受逗号分隔的多个长度
@@ -241,6 +245,14 @@ TTFT 2.88 s、llama TTFT 0.70 s。两侧 stream 在各自 reps 内 deterministic
 口径，因此 matched_prefix 只作 stream sanity check，不作 gate。`-b/-ub` 未对齐时
 （llama 默认 2048）1K prompt 在第二个 token 就分叉，batch 配置必须与 prefill chunk
 一起记录。
+
+2026-10-30 的长 context smoke（`--llama-kv f16 --llama-fa on`、8 new、reps=1、
+warmup=0）：4K prompt 时 instinct wall 12.51 s、prefill 331.9 t/s、decode 43.1 t/s，
+llama wall 2.44 s、prefill 1760.3 t/s、decode 65.8 t/s，matched_prefix **1/8**；
+32K prompt 时 instinct wall 171.5 s、prefill 191.6 t/s、decode 13.3 t/s，llama
+wall 19.31 s、prefill 1708.3 t/s、decode 61.5 t/s，matched_prefix **7/8**。
+f16 KV/FA 与 engine f32 KV 的数值差导致 token 流可提前分叉，因此长 context 读数
+只作趋势观察（默认 f32/FA-off 口径在 ≥4K prompt 崩溃，原因见上）。
 
 ### Server/CLI parity gate (tokens + score)
 

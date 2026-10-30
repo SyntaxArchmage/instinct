@@ -515,10 +515,15 @@ def instinct_stream(url: str, timeout: float, body: bytes) -> StreamResult:
                         timings, drafts, accepted)
 
 
-def _log_tail(log_path: str) -> str:
+def log_tail(log_path, limit: int = 800) -> str:
     try:
-        return Path(log_path).read_text(encoding="utf-8",
-                                        errors="replace")[-800:]
+        with open(log_path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - limit))
+            data = stream.read()
+        return data.decode("utf-8", errors="replace").replace(
+            "\n", " ").strip()
     except OSError:
         return ""
 
@@ -527,7 +532,7 @@ def wait_health(port: int, deadline_s: float, process, log_path: str) -> None:
     deadline = time.monotonic() + deadline_s
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            fail(f"server exited before health: {_log_tail(log_path)}",
+            fail(f"server exited before health: {log_tail(log_path)}",
                  EXIT_SKIP)
         try:
             status, _ = http_request(f"http://127.0.0.1:{port}/health", 1.0)
@@ -538,7 +543,7 @@ def wait_health(port: int, deadline_s: float, process, log_path: str) -> None:
         except (urllib.error.URLError, TimeoutError):
             pass
         time.sleep(0.25)
-    fail(f"server on port {port} did not become healthy: {_log_tail(log_path)}",
+    fail(f"server on port {port} did not become healthy: {log_tail(log_path)}",
          EXIT_SKIP)
 
 
@@ -1029,7 +1034,7 @@ def _measure_rep(args, case: dict, tokens: list[int], prompt_file: Path,
         return None, f"{case_id} rep {rep} spawn failed: {error}"
     wall_s = time.monotonic() - start
     if returncode != 0:
-        return None, f"{case_id} rep {rep} exited {returncode}: {_tail(stderr_path)}"
+        return None, f"{case_id} rep {rep} exited {returncode}: {log_tail(stderr_path)}"
     try:
         payload = read_json(case_json)
         validate_benchmark(payload)
@@ -1077,14 +1082,6 @@ def _measure_rep(args, case: dict, tokens: list[int], prompt_file: Path,
         "gpu_throttle": (f"0x{peak_throttle:016x}"
                          if peak_throttle is not None else None),
     }, None
-
-
-def _tail(path: Path, limit: int = 800) -> str:
-    try:
-        data = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    return data[-limit:].replace("\n", " ").strip()
 
 
 def measure_case(args, case: dict, tokens: list[int], prompt_payload: bytes,
