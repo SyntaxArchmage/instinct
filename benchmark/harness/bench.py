@@ -500,13 +500,22 @@ def _open(url: str, timeout: float, body: bytes | None,
     return urllib.request.urlopen(request, timeout=timeout)
 
 
-def http_request(url: str, timeout: float, body: bytes | None = None,
-                 headers: dict | None = None) -> tuple[int, bytes]:
+# The response headers stay urllib's case-insensitive message, so a caller can
+# read the media type whatever spelling the server used.
+def http_response(url: str, timeout: float, body: bytes | None = None,
+                  headers: dict | None = None
+                  ) -> tuple[int, http.client.HTTPMessage, bytes]:
     try:
         with _open(url, timeout, body, headers) as response:
-            return response.status, response.read()
+            return response.status, response.headers, response.read()
     except urllib.error.HTTPError as error:
-        return error.code, error.read()
+        return error.code, error.headers, error.read()
+
+
+def http_request(url: str, timeout: float, body: bytes | None = None,
+                 headers: dict | None = None) -> tuple[int, bytes]:
+    status, _, response = http_response(url, timeout, body, headers)
+    return status, response
 
 
 # Sends a request (GET when body is None, POST otherwise), checks the status,

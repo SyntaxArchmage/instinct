@@ -349,7 +349,18 @@ truncation flags 和 `--samples-out`，在同一个进程里跑 group sampling�
 另发一次 `top_k=1` 的 positive control：任何正 temperature 下它的 sample 必须逐
 token 回放 greedy reference，证明 truncation 没有被两侧一起丢掉。readout 的
 `samples.scope` 记为 `truncation-only`。penalties/logit_bias 不进该 leg：它们会
-改变 canonical greedy dump，破坏 transport reference。它由 `bench.py parity` 作为
+改变 canonical greedy dump，破坏 transport reference。最后一个 leg 在全部 probe
+结束后读一次「静止」的 `/stats` 与 `/metrics`（`queue_depth == 0 && active == 0`，
+复用 prefix leg 刚取的快照、失配才短轮询，因为 executor task 的 outcome counter 在
+`active--` 之前写入）：断言
+[16](../docs/design/16-serving-session.md) 的对账等式 `requests == queue_rejected +
+queue_abandoned + completed + cancelled + failed + score_completed + score_failed +
+score_cancelled + queue_depth + active`，并逐项把 `/metrics` 的 sample 与 `/stats`
+对齐——每个字段必须在文档化名字下出现（四个 generation outcome 与 `active`
+不是 `instinct_<key>_total`，ns 字段以 seconds 导出）、类型为 counter/gauge、
+值与 `/stats` 一致（seconds 容差 1e-6），exposition 必须是一个 HELP/TYPE 加一个
+sample。content type 钉在 `text/plain; version=0.0.4; charset=utf-8`，多余或缺失的
+sample 都判失败，因此改名/漏字段会在这条 gate 上暴露。它由 `bench.py parity` 作为
 `server` entry 执行，
 verdict 并入 `parity.json`（写出前与读取 `--parity` 时都按
 `contract/schema/readout-parity.v1.json` 校验），因此现有 `--parity` → gate →
@@ -357,7 +368,8 @@ verdict 并入 `parity.json`（写出前与读取 `--parity` 时都按
 策略。readout 写 `status=pass|fail`、`transports`（四路各自 matched_prefix、
 token 流与 speculative counters）、`score.candidates`、`samples.candidates`
 （group sampling 每个 sample 的 actual/expected 与 matched_prefix，另记完整
-`config` recipe）及 CLI 流，单独运行时 mismatch
+`config` recipe）、`telemetry`（对账结果与 `/metrics` 校验的 errors）及 CLI 流，
+单独运行时 mismatch
 返回 `EXIT_REGRESSION`（1）。`parity.json` 的 server entry 额外嵌入该 readout
 （pass entry 必须有且其 `status` 与 entry 一致，否则 entry 记 error；fail entry
 保留原始原因），失败归因随 parity.json 一起 hash/copy。cross-llama 的 token

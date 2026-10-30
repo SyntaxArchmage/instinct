@@ -149,9 +149,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `requests = queue_rejected + queue_abandoned + completed + cancelled + failed +
   score_completed + score_failed + score_cancelled + queue_depth + active` 在静止状态下
   成立（`speculative_generations` 是 `generations` 的子集归因，drafts/accepted 是
-  draft-step 级的独立 counter，均不进入等式）；并发快照在
-  admission→push、pop→guard 构造、active--→outcome++ 的窗口内会偏差，每个未完成
-  task 贡献 1。
+  draft-step 级的独立 counter，均不进入等式）；并发快照在 admission→push 与
+  pop→guard 构造的窗口内会偏差，每个未完成的 task 贡献 1。task 结束时 outcome
+  counter 在其 guard 的派生析构函数里先写，基类析构才减 `active`，因此
+  `active == 0` 时所有 outcome 都已可见。server parity gate 在全部 probe 后读一次
+  静止快照并断言该等式（见 `benchmark/README.md` 的 server gate 一节）。
 - `GET /metrics` 返回 `200` + `text/plain; version=0.0.4; charset=utf-8` 的
   Prometheus text exposition，与 `/stats` 使用同一个 `StatsSnapshot`：counter 带
   `_total` 后缀，gauge 为 `instinct_queue_depth` / `instinct_active_requests` /

@@ -847,5 +847,150 @@ class EvaluateTransportsTest(unittest.TestCase):
         self.assertEqual(modes["speculative"]["speculative_drafts"], 4)
 
 
+def telemetry_stats(**deltas) -> dict:
+    """A /stats snapshot whose tasks all landed in one outcome bucket."""
+    stats = {key: 0 for key in server_parity.METRIC_SPECS}
+    stats.update(deltas)
+    return stats
+
+
+def exposition(stats: dict) -> str:
+    """The /metrics body a correct server would write for `stats`."""
+    lines = []
+    for key in server_parity.METRIC_SPECS:
+        name, kind = server_parity.metric_sample(key)
+        value = server_parity.metric_value(stats, key)
+        text = f"{value:.6f}" if key.endswith("_ns") else str(int(value))
+        lines += [f"# HELP {name} help text", f"# TYPE {name} {kind}",
+                  f"{name} {text}"]
+    return "\n".join(lines) + "\n"
+
+
+def metrics_readout(body: str, status: int = 200,
+                    content_type: str = server_parity.METRICS_CONTENT_TYPE
+                    ) -> dict:
+    return {"http_status": status, "content_type": content_type, "body": body}
+
+
+class MetricSampleTest(unittest.TestCase):
+    def test_every_stats_field_maps_to_one_name(self):
+        names = [spec[0] for spec in server_parity.METRIC_SPECS.values()]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_documented_names(self):
+        self.assertEqual(server_parity.metric_sample("requests"),
+                         ("instinct_requests_total", "counter"))
+        self.assertEqual(server_parity.metric_sample("completed"),
+                         ("instinct_generation_completed_total", "counter"))
+        self.assertEqual(server_parity.metric_sample("active"),
+                         ("instinct_active_requests", "gauge"))
+        self.assertEqual(server_parity.metric_sample("generation_ns"),
+                         ("instinct_generation_seconds_total", "counter"))
+
+    def test_reconciliation_operands_are_exported_fields(self):
+        # A new task bucket must also be a /stats field the mirror covers,
+        # otherwise the balance silently stops accounting for it.
+        self.assertTrue(set(server_parity.RECONCILED_TASKS)
+                        <= set(server_parity.METRIC_SPECS))
+
+
+class ParseMetricsTest(unittest.TestCase):
+    def test_reads_the_exposition(self):
+        samples, errors = server_parity.parse_metrics(
+            exposition(telemetry_stats(requests=3)))
+        self.assertEqual(errors, [])
+        self.assertEqual(samples["instinct_requests_total"],
+                         {"value": 3.0, "type": "counter"})
+        self.assertEqual(samples["instinct_queue_depth"]["type"], "gauge")
+
+    def test_type_without_help_is_reported(self):
+        body = exposition(telemetry_stats())
+        _, errors = server_parity.parse_metrics(
+            body.replace("# HELP instinct_requests_total help text\n", ""))
+        self.assertIn("missing HELP for instinct_requests_total", errors)
+
+    def test_duplicate_sample_is_reported(self):
+        body = exposition(telemetry_stats())
+        _, errors = server_parity.parse_metrics(
+            body + "instinct_requests_total 1\n")
+        self.assertIn("duplicate sample for instinct_requests_total", errors)
+
+
+class EvaluateTelemetryTest(unittest.TestCase):
+    def test_balanced_and_mirrored_passes(self):
+        stats = telemetry_stats(requests=7, completed=5, queue_rejected=1,
+                                queue_abandoned=1, generation_ns=1500000)
+        result, passed = server_parity.evaluate_telemetry(
+            stats, metrics_readout(exposition(stats)))
+        self.assertTrue(passed)
+        self.assertEqual(result["accounted"], 7)
+        self.assertEqual(result["metrics"]["samples"],
+                         len(server_parity.METRIC_SPECS))
+
+    def test_unaccounted_task_fails(self):
+        stats = telemetry_stats(requests=2, completed=1)
+        result, passed = server_parity.evaluate_telemetry(
+            stats, metrics_readout(exposition(stats)))
+        self.assertFalse(passed)
+        self.assertEqual(result["accounted"], 1)
+
+    def test_in_flight_task_fails_the_rest_check(self):
+        stats = telemetry_stats(requests=1, active=1)
+        result, passed = server_parity.evaluate_telemetry(
+            stats, metrics_readout(exposition(stats)))
+        self.assertFalse(passed)
+        self.assertEqual(result["active"], 1)
+
+    def test_missing_metric_fails(self):
+        stats = telemetry_stats(requests=1, completed=1)
+        name, kind = server_parity.metric_sample("prefill_cache_tokens")
+        body = exposition(stats).replace(
+            f"# HELP {name} help text\n# TYPE {name} {kind}\n{name} 0\n", "")
+        result, passed = server_parity.evaluate_telemetry(
+            stats, metrics_readout(body))
+        self.assertFalse(passed)
+        self.assertIn(f"missing {name}", result["metrics"]["errors"][0])
+
+    def test_wrong_value_fails(self):
+        stats = telemetry_stats(requests=1, completed=1)
+        body = exposition(stats).replace("instinct_requests_total 1",
+                                         "instinct_requests_total 2")
+        result, passed = server_parity.evaluate_telemetry(
+            stats, metrics_readout(body))
+        self.assertFalse(passed)
+        self.assertIn("instinct_requests_total 2.0 != /stats requests 1.0",
+                      result["metrics"]["errors"][0])
+
+    def test_wrong_type_fails(self):
+        stats = telemetry_stats()
+        body = exposition(stats).replace(
+            "# TYPE instinct_active_requests gauge",
+            "# TYPE instinct_active_requests counter")
+        _, passed = server_parity.evaluate_telemetry(stats,
+                                                     metrics_readout(body))
+        self.assertFalse(passed)
+
+    def test_content_type_and_status_are_pinned(self):
+        stats = telemetry_stats()
+        body = exposition(stats)
+        _, passed = server_parity.evaluate_telemetry(
+            stats, metrics_readout(body, content_type="text/plain"))
+        self.assertFalse(passed)
+        _, passed = server_parity.evaluate_telemetry(
+            stats, metrics_readout(body, status=500))
+        self.assertFalse(passed)
+
+    def test_extra_sample_fails(self):
+        stats = telemetry_stats()
+        body = exposition(stats) + "# HELP instinct_extra x\n" \
+                                   "# TYPE instinct_extra gauge\n" \
+                                   "instinct_extra 1\n"
+        result, passed = server_parity.evaluate_telemetry(
+            stats, metrics_readout(body))
+        self.assertFalse(passed)
+        self.assertIn("unaccounted sample instinct_extra",
+                      result["metrics"]["errors"][-1])
+
+
 if __name__ == "__main__":
     unittest.main()

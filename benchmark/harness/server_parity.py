@@ -40,6 +40,9 @@ DEFAULT_BUILD = bench.ROOT / "build-cuda-release"
 # Negative, deadline, and disconnect probes must fail quickly by design; a
 # short client timeout keeps a buggy server from hanging the whole gate.
 PROBE_TIMEOUT_S = 10.0
+# The at-rest balance is only ever missed by the pop -> guard-construction
+# window (microseconds), so a long poll would just delay a real mismatch.
+AT_REST_POLL_S = 0.5
 # (readout key, stream, speculative); speculative output must replay the same
 # greedy tokens and must report MTP draft counters.
 TRANSPORTS = (
@@ -254,6 +257,168 @@ def evaluate_cache(stats: dict, prompt_len: int, cache_tokens: int,
         and cache["prefill_cache_tokens"] == prompt_len)
     cache["status"] = "pass" if passed else "fail"
     return cache, passed
+
+
+# The /metrics sample each /stats field must appear as: (sample name,
+# exposition type, divisor). Names are spelled out because four generation
+# outcomes do not follow `instinct_<key>_total`, and the nanosecond fields are
+# exported in seconds (divisor 1e9).
+METRIC_SPECS = {
+    "requests": ("instinct_requests_total", "counter", 1),
+    "queue_rejected": ("instinct_queue_rejected_total", "counter", 1),
+    "queue_abandoned": ("instinct_queue_abandoned_total", "counter", 1),
+    "generations": ("instinct_generations_total", "counter", 1),
+    "speculative_generations": ("instinct_speculative_generations_total",
+                                "counter", 1),
+    "speculative_drafts": ("instinct_speculative_drafts_total", "counter", 1),
+    "speculative_accepted": ("instinct_speculative_accepted_total",
+                             "counter", 1),
+    "prefill_cache_hits": ("instinct_prefill_cache_hits_total", "counter", 1),
+    "prefill_cache_prefix_hits": ("instinct_prefill_cache_prefix_hits_total",
+                                  "counter", 1),
+    "prefill_cache_reused_tokens": ("instinct_prefill_cache_reused_tokens_total",
+                                    "counter", 1),
+    "prefill_cache_misses": ("instinct_prefill_cache_misses_total",
+                             "counter", 1),
+    "prefill_cache_evictions": ("instinct_prefill_cache_evictions_total",
+                                "counter", 1),
+    "scores": ("instinct_scores_total", "counter", 1),
+    "completed": ("instinct_generation_completed_total", "counter", 1),
+    "cancelled": ("instinct_generation_cancelled_total", "counter", 1),
+    "failed": ("instinct_generation_failed_total", "counter", 1),
+    "score_completed": ("instinct_score_completed_total", "counter", 1),
+    "score_failed": ("instinct_score_failed_total", "counter", 1),
+    "score_cancelled": ("instinct_score_cancelled_total", "counter", 1),
+    "prompt_tokens": ("instinct_prompt_tokens_total", "counter", 1),
+    "generated_tokens": ("instinct_generated_tokens_total", "counter", 1),
+    "scored_tokens": ("instinct_scored_tokens_total", "counter", 1),
+    "generation_ns": ("instinct_generation_seconds_total", "counter", 1e9),
+    "score_ns": ("instinct_score_seconds_total", "counter", 1e9),
+    "queue_ns": ("instinct_queue_seconds_total", "counter", 1e9),
+    "queue_depth": ("instinct_queue_depth", "gauge", 1),
+    "active": ("instinct_active_requests", "gauge", 1),
+    "prefill_cache_entries": ("instinct_prefill_cache_entries", "gauge", 1),
+    "prefill_cache_tokens": ("instinct_prefill_cache_tokens", "gauge", 1),
+    "prefill_cache_capacity_tokens": ("instinct_prefill_cache_capacity_tokens",
+                                      "gauge", 1),
+    "prefill_cache_capacity_entries": ("instinct_prefill_cache_capacity_entries",
+                                       "gauge", 1),
+}
+# The exposition media type and version token a scraper keys off. The charset
+# parameter is allowed to follow, so only the prefix is pinned.
+METRICS_CONTENT_TYPE = "text/plain; version=0.0.4"
+# An admitted task is in exactly one of these buckets, so at rest
+# `requests` equals their sum (docs/design/16-serving-session.md). Every one is
+# also a /stats field the /metrics mirror covers; the parity tests pin that.
+RECONCILED_TASKS = ("queue_rejected", "queue_abandoned", "completed",
+                    "cancelled", "failed", "score_completed", "score_failed",
+                    "score_cancelled", "queue_depth", "active")
+
+
+def metric_sample(key: str) -> tuple[str, str]:
+    """The `(sample name, exposition type)` /metrics must have for `key`."""
+    name, kind, _ = METRIC_SPECS[key]
+    return name, kind
+
+
+def metric_value(stats: dict, key: str) -> float:
+    return stats[key] / METRIC_SPECS[key][2]
+
+
+def parse_metrics(text: str) -> tuple[dict, list[str]]:
+    """Name -> {"type", "value"} from a Prometheus text exposition.
+
+    Only the 0.0.4 subset the server emits is accepted: HELP/TYPE comments and
+    exactly one `name value` sample per metric. Anything else is reported so a
+    malformed exposition cannot pass as a shorter, valid-looking one.
+    """
+    samples: dict = {}
+    errors: list[str] = []
+    help_names: set[str] = set()
+    types: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line:
+            continue
+        if line.startswith("# HELP "):
+            name = line[len("# HELP "):].split(" ", 1)[0]
+            if name in help_names:
+                errors.append(f"duplicate HELP for {name}")
+            help_names.add(name)
+        elif line.startswith("# TYPE "):
+            parts = line[len("# TYPE "):].split(" ", 1)
+            if len(parts) != 2 or parts[1] not in ("counter", "gauge"):
+                errors.append(f"bad TYPE line: {line}")
+            else:
+                types[parts[0]] = parts[1]
+        elif line.startswith("#"):
+            errors.append(f"bad comment line: {line}")
+        else:
+            parts = line.rsplit(" ", 1)
+            if len(parts) != 2:
+                errors.append(f"bad sample line: {line}")
+            elif parts[0] in samples:
+                errors.append(f"duplicate sample for {parts[0]}")
+            else:
+                try:
+                    samples[parts[0]] = {"value": float(parts[1])}
+                except ValueError:
+                    errors.append(f"bad sample value: {line}")
+    for name, sample in samples.items():
+        sample["type"] = types.get(name)
+        if sample["type"] is None:
+            errors.append(f"missing TYPE for {name}")
+        if name not in help_names:
+            errors.append(f"missing HELP for {name}")
+    for name in sorted(set(types) - set(samples)):
+        errors.append(f"TYPE without a sample: {name}")
+    return samples, errors
+
+
+def evaluate_telemetry(stats: dict, metrics: dict) -> tuple[dict, bool]:
+    """At-rest /stats balance plus its /metrics mirror.
+
+    Every probe leaves its task in exactly one accounting bucket, so with
+    nothing queued or running `requests` must equal the sum of the outcome
+    buckets. The exposition is a monitoring contract of its own: each /stats
+    field must appear with the documented name, type and value.
+    """
+    samples, errors = parse_metrics(metrics["body"])
+    if metrics["http_status"] != 200:
+        errors.append(f"/metrics returned {metrics['http_status']}")
+    if not metrics["content_type"].startswith("text/plain; version=0.0.4"):
+        errors.append(f"/metrics content type {metrics['content_type']!r}")
+    for key, (name, kind, divisor) in METRIC_SPECS.items():
+        sample = samples.get(name)
+        if sample is None:
+            errors.append(f"/metrics is missing {name} ({key})")
+        elif sample["type"] != kind:
+            errors.append(f"{name} is {sample['type']}, not {kind}")
+        else:
+            expected = stats[key] / divisor
+            # Durations are printed with 6 decimals; the rest are integral.
+            if abs(sample["value"] - expected) > (1e-6 if divisor != 1 else 0):
+                errors.append(f"{name} {sample['value']} != /stats {key} "
+                              f"{expected}")
+    names = {spec[0] for spec in METRIC_SPECS.values()}
+    for name in sorted(set(samples) - names):
+        errors.append(f"/metrics has an unaccounted sample {name}")
+    metrics_ok = not errors
+    accounted = accounted_tasks(stats)
+    rested = at_rest(stats)
+    passed = stats["requests"] == accounted and rested and metrics_ok
+    return {
+        "status": "pass" if passed else "fail",
+        "requests": stats["requests"],
+        "accounted": accounted,
+        "queue_depth": stats["queue_depth"],
+        "active": stats["active"],
+        "metrics": {
+            "status": "pass" if metrics_ok else "fail",
+            "content_type": metrics["content_type"],
+            "samples": len(samples),
+            "errors": errors[:10],
+        },
+    }, passed
 
 
 class GenerateSummary(NamedTuple):
@@ -677,20 +842,65 @@ def read_stats(port: int, timeout_s: float) -> dict:
     return stats
 
 
+def read_metrics(port: int, timeout_s: float) -> dict:
+    status, headers, body = bench.http_response(
+        "http://127.0.0.1:%d/metrics" % port, min(timeout_s, PROBE_TIMEOUT_S))
+    return {"http_status": status,
+            "content_type": (headers.get("Content-Type") or ""),
+            "body": body.decode("utf-8", "replace")}
+
+
+def accounted_tasks(stats: dict) -> int:
+    """The tasks /stats says are in exactly one outcome or in-flight bucket."""
+    return sum(stats[key] for key in RECONCILED_TASKS)
+
+
+def at_rest(stats: dict) -> bool:
+    return (stats["requests"] == accounted_tasks(stats)
+            and stats["queue_depth"] == 0 and stats["active"] == 0)
+
+
+def read_stats_at_rest(port: int, timeout_s: float,
+                       stats: dict | None = None) -> dict:
+    """The /stats snapshot whose tasks are all accounted for.
+
+    The stats guard records its outcome in the derived destructor, which runs
+    before the base destructor decrements `active`, so an outcome is always
+    visible before `active` reaches 0. The one remaining window is pop ->
+    guard construction, where a task is neither queued nor counted; a `stats`
+    snapshot taken right after the last response is normally past it, so the
+    caller can pass it in and save a request. A snapshot that never balances
+    is returned as-is and fails the caller's checks.
+    """
+    return poll_stats(port, at_rest, min(timeout_s, AT_REST_POLL_S), stats)
+
+
+def poll_stats(port: int, predicate, timeout_s: float,
+               stats: dict | None = None) -> dict:
+    """Poll /stats until `predicate(snapshot)` or `timeout_s`, return the last.
+
+    A supplied `stats` is tried before the first request, so a caller that
+    already holds a fresh snapshot pays nothing when it is good enough.
+    """
+    deadline = time.monotonic() + timeout_s
+    backoff = 0.02
+    while True:
+        if stats is None:
+            stats = read_stats(port, timeout_s)
+        if predicate(stats) or time.monotonic() >= deadline:
+            return stats
+        stats = None
+        time.sleep(backoff)
+        backoff = min(backoff * 2, 0.2)
+
+
 def wait_counter(port: int, before: dict, key: str, delta: int,
                  timeout_s: float) -> dict:
     """Poll /stats (with backoff) until `key` advances by `delta`."""
-    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
-    deadline = time.monotonic() + probe_timeout
-    delay = 0.02
-    while True:
-        stats = read_stats(port, probe_timeout)
-        if stats[key] - before[key] >= delta:
-            return stats
-        if time.monotonic() >= deadline:
-            return stats
-        time.sleep(delay)
-        delay = min(delay * 2, 0.2)
+    def advanced(stats: dict) -> bool:
+        return stats[key] - before[key] >= delta
+
+    return poll_stats(port, advanced, min(timeout_s, PROBE_TIMEOUT_S))
 
 
 def evaluate_abandon(probe: dict, stats_before: dict,
@@ -1081,6 +1291,12 @@ def main(argv=None) -> int:
                 port, bench.token_csv(prefix_tokens), args.max_new_tokens,
                 args.request_timeout_s)
             prefix_stats = read_stats(port, args.request_timeout_s)
+            # Last readout of the lifetime: the telemetry balance and its
+            # Prometheus mirror. The prefix snapshot is the first candidate for
+            # "at rest" (only an extra request when it does not balance yet).
+            telemetry_stats = read_stats_at_rest(port, args.request_timeout_s,
+                                                 prefix_stats)
+            telemetry_metrics = read_metrics(port, args.request_timeout_s)
         finally:
             bench.stop_server(process)
         cli_stream, cli_candidates, cli_group = cli_dumps(
@@ -1131,8 +1347,11 @@ def main(argv=None) -> int:
             prefix_result_raw, cli_prefix, prefix_tokens, abandon_stats,
             prefix_stats)
         passed = passed and prefix_passed
+        telemetry_result, telemetry_passed = evaluate_telemetry(
+            telemetry_stats, telemetry_metrics)
+        passed = passed and telemetry_passed
         result = {
-            "schema": "instinct-server-parity.v16",
+            "schema": "instinct-server-parity.v17",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -1161,6 +1380,7 @@ def main(argv=None) -> int:
         result["disconnect"] = disconnect_result
         result["abandon"] = abandon_result
         result["prefix_hit"] = prefix_result
+        result["telemetry"] = telemetry_result
         if samples_result is not None:
             samples_result["scope"] = "truncation-only"
             samples_result["config"] = samples
@@ -1229,6 +1449,10 @@ def main(argv=None) -> int:
           f"/{prefix_result['prompt_tokens']} "
           f"matched_prefix {prefix_result['matched_prefix']}"
           f"/{args.max_new_tokens} {prefix_result['status']}")
+    print(f"  telemetry: requests {telemetry_result['requests']} = "
+          f"accounted {telemetry_result['accounted']} "
+          f"metrics {telemetry_result['metrics']['samples']} samples "
+          f"{telemetry_result['status']}")
     return bench.EXIT_OK if passed else bench.EXIT_REGRESSION
 
 
