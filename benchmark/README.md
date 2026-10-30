@@ -315,7 +315,10 @@ body 必须进入 token 解析（→ 400 `invalid tokens`），另外单独发�
 `finish_reason=cancelled`——即「依 `/model` 能把 context 允许的最长 prompt 一次发完」
 在 gate 上成立。`/model` 的 `build` block（`commit` / `dirty`）断言与 harness 对该 binary 文件本身
 测得的 `server_build` 一致——外部 client 无法看到 server 的 binary，这是唯一能从 HTTP 侧确认
-「这个 commit 在服务」的信号。interim-response leg 先只发 headers（`Expect: 100-continue`），断言
+「这个 commit 在服务」的信号。keep-alive leg 在同一条连接上连发 3 个 non-stream `/generate`，要求每个响应都带
+`Content-Length`（否则下一个请求无法定位）、状态全 200、`finish_reason=max_tokens`
+——这既覆盖 HTTP/1.1 默认 keep-alive 的定帧，也覆盖「排队的 task 结束后 fd 被复用」。
+interim-response leg 先只发 headers（`Expect: 100-continue`），断言
 server 在 body 之前回 `100`，再补发 body 并断言 `200` + `finish_reason=max_tokens`；
 未知 `Expect` 值断言 `417`。另有一个连接上限 leg：按 `/model` 的 `max_connections` 开满空闲
 连接，再多开一条，断言它拿到 `503 too many connections` 后立即 EOF（不再接受新

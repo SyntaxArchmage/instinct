@@ -838,6 +838,47 @@ class ExpectContinueProbeTest(unittest.TestCase):
         self.assertEqual(result["unsupported"], 400)
 
 
+RESPONSE_BODY = b'{"tokens":[1],"finish_reason":"max_tokens"}'
+
+
+class KeepaliveProbeTest(unittest.TestCase):
+    @staticmethod
+    def handler(length=True, status=200):
+        response = mock.Mock()
+        response.status = status
+        response.getheader.return_value = (
+            str(len(RESPONSE_BODY)) if length else None)
+        response.read.return_value = RESPONSE_BODY
+        return response
+
+    def run_probe(self, responses):
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               return_value=FakeSocket([])), \
+                mock.patch.object(server_parity.http.client, "HTTPResponse",
+                                  side_effect=responses):
+            return server_parity.keepalive_probe(18181, 5.0)
+
+    def test_three_responses_on_one_connection(self):
+        result, passed = self.run_probe(
+            [self.handler() for _ in range(server_parity.KEEPALIVE_REQUESTS)])
+        self.assertTrue(passed)
+        self.assertEqual(len(result["statuses"]),
+                         server_parity.KEEPALIVE_REQUESTS)
+
+    def test_missing_content_length_fails(self):
+        result, passed = self.run_probe(
+            [self.handler(length=False)
+             for _ in range(server_parity.KEEPALIVE_REQUESTS)])
+        self.assertFalse(passed)
+        self.assertFalse(result["content_length"])
+
+    def test_error_status_fails(self):
+        _, passed = self.run_probe(
+            [self.handler(status=500)
+             for _ in range(server_parity.KEEPALIVE_REQUESTS)])
+        self.assertFalse(passed)
+
+
 class ServerIdentityTest(unittest.TestCase):
     # What the gate measured from the binary file itself.
     MEASURED = {"build_commit": "a" * 40, "build_dirty": False}

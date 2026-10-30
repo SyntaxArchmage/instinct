@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import json
 import socket
 import struct
@@ -420,6 +421,51 @@ def evaluate_telemetry(stats: dict, metrics: dict) -> tuple[dict, bool]:
             "errors": errors[:10],
         },
     }, passed
+
+
+KEEPALIVE_REQUESTS = 3
+
+
+def keepalive_probe(port: int, timeout_s: float) -> tuple[dict, bool]:
+    """Several requests on one connection, each framed so the next can follow.
+
+    Every other probe opens a fresh socket with `Connection: close`, so the
+    reused-fd path (a queued task finishes, the writer drains, the handler loop
+    reads again) is otherwise untested. Keep-alive makes `Content-Length`
+    mandatory: without it a client cannot find the next response.
+    """
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    body = bench.parity_generate_body("1,2", 1)
+    request = (b"POST /generate HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+               b"Content-Type: application/x-www-form-urlencoded\r\n"
+               b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" +
+               body)
+    statuses: list[int] = []
+    framed = True
+    tokens: list[int] = []
+    try:
+        with contextlib.closing(socket.create_connection(
+                ("127.0.0.1", port), timeout=probe_timeout)) as sock:
+            for _ in range(KEEPALIVE_REQUESTS):
+                sock.sendall(request)
+                response = http.client.HTTPResponse(sock)
+                response.begin()
+                statuses.append(response.status)
+                if response.getheader("Content-Length") is None:
+                    framed = False
+                payload = bench.parse_json_body(response.read(),
+                                               "keep-alive response")
+                tokens = payload.get("tokens") or []
+    except (OSError, http.client.HTTPException) as error:
+        return {"requests": len(statuses), "statuses": statuses,
+                "content_length": framed, "status": "fail",
+                "error": transport_error(error)}, False
+    passed = (len(statuses) == KEEPALIVE_REQUESTS
+              and all(status == 200 for status in statuses)
+              and framed and len(tokens) == 1)
+    return {"requests": len(statuses), "statuses": statuses,
+            "content_length": framed,
+            "status": "pass" if passed else "fail"}, passed
 
 
 class GenerateSummary(NamedTuple):
@@ -1623,6 +1669,11 @@ def main(argv=None) -> int:
             # the snapshot cannot reuse prefix_stats, which predates the probe.
             connections_result, connections_passed = connection_limit_probe(
                 port, max_connections, args.request_timeout_s)
+            # Keep-alive framing is independent of the connection cap: several
+            # requests on one fd must each be length-delimited. Runs before the
+            # at-rest snapshot so its admission is in that readout.
+            keepalive_result, keepalive_passed = keepalive_probe(
+                port, args.request_timeout_s)
             # The at-rest telemetry readout covers every probe above; the
             # shutdown leg runs after it, with no further /stats since the
             # server is exiting.
@@ -1686,6 +1737,7 @@ def main(argv=None) -> int:
             telemetry_stats, telemetry_metrics)
         passed = passed and telemetry_passed
         passed = passed and connections_passed
+        passed = passed and keepalive_passed
         passed = passed and expect_continue_passed
         identity_result, identity_passed = evaluate_server_identity(
             model_info, server_build)
@@ -1693,7 +1745,7 @@ def main(argv=None) -> int:
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v22",
+            "schema": "instinct-server-parity.v23",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -1725,6 +1777,7 @@ def main(argv=None) -> int:
         if large_prompt is not None:
             result["large_prompt"] = large_prompt
         result["connections"] = connections_result
+        result["keepalive"] = keepalive_result
         result["server_identity"] = identity_result
         result["expect_continue"] = expect_continue_result
         result["telemetry"] = telemetry_result
@@ -1811,6 +1864,9 @@ def main(argv=None) -> int:
           f"final {expect_continue_result['http_status']} "
           f"unsupported {expect_continue_result['unsupported']} "
           f"{expect_continue_result['status']}")
+    print(f"  keepalive: {keepalive_result['requests']} requests "
+          f"content_length={keepalive_result['content_length']} "
+          f"{keepalive_result['status']}")
     print(f"  connections: cap {connections_result['max_connections']} "
           f"over={connections_result['http_status']} "
           f"{connections_result['status']}")

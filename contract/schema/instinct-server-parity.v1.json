@@ -11,7 +11,7 @@
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
-    "server_identity"
+    "server_identity", "keepalive"
   ],
   "properties": {
     "schema": {
@@ -321,6 +321,19 @@
           "type": ["integer", "null"],
           "description": "null when the server had to be killed after the drain timeout"
         }
+      }
+    },
+    "keepalive": {
+      "type": "object",
+      "description": "Several requests on one connection: each response must be length-delimited",
+      "additionalProperties": false,
+      "required": ["status", "requests", "content_length", "statuses"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "requests": {"type": "integer", "minimum": 0},
+        "content_length": {"type": "boolean"},
+        "statuses": {"type": "array", "items": {"type": "integer"}},
+        "error": {"type": "string"}
       }
     },
     "server_identity": {
