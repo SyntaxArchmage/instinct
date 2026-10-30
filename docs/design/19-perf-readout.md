@@ -184,6 +184,11 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   nonstream、SSE、`speculative=1` 与 `speculative=1&stream=1` 四条生成路径。
   nonstream/SSE 共享 `generate()`；speculative 两路按 [11](11-prefill-forward.md)
   的 MTP「验证后重放」契约必须输出同一 greedy 流，并断言 draft counters > 0。
+  suite entry 的 `cache` 配置显式启用 server prompt cache：同一 prompt 的后续
+  transport/score/samples 走 exact-hit clone/adopt，readout 记录 `/stats`
+  counters 与 capacity echo，并按请求数 N 断言 hits == N-1、misses == 1、
+  reused == (N-1)×prompt；任何路径绕过 cache 都会让 gate 失败。prefix-hit 暂不
+  覆盖（readout 标 `scope: exact-hit`）。
   同一 entry 的 `score` 配置要求 ≥2 个 continuation：每个 entry 只起一次 CLI，
   同一次进程里用 `--tokens-out` 产出 generation reference、用重复 `--score` 为
   每个候选输出 headerless f32（按 continuation 长度切分）；每个候选的 single 与

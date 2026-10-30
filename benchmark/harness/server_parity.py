@@ -179,6 +179,37 @@ def server_samples(port: int, tokens_csv: str, max_new_tokens: int,
     return streams
 
 
+# Counters and gauges recorded from /stats; the capacity pair is the server's
+# startup echo and must match the requested configuration.
+CACHE_KEYS = ("prefill_cache_hits", "prefill_cache_prefix_hits",
+              "prefill_cache_misses", "prefill_cache_evictions",
+              "prefill_cache_reused_tokens", "prefill_cache_entries",
+              "prefill_cache_tokens", "prefill_cache_capacity_tokens",
+              "prefill_cache_capacity_entries")
+
+
+def evaluate_cache(stats: dict, prompt_len: int, cache_tokens: int,
+                   cache_entries: int,
+                   expected_requests: int) -> tuple[dict, bool]:
+    cache = {key: stats.get(key) for key in CACHE_KEYS}
+    # Prefix reuse needs a second prompt and its own CLI reference; this gate
+    # covers exact hits only.
+    cache["scope"] = "exact-hit"
+    expected_hits = expected_requests - 1
+    # The first request fills the cache and every later request re-sends the
+    # same prompt, so a per-request miss means some path bypassed the cache.
+    passed = (
+        cache["prefill_cache_capacity_tokens"] == cache_tokens
+        and cache["prefill_cache_capacity_entries"] == cache_entries
+        and cache["prefill_cache_hits"] == expected_hits
+        and cache["prefill_cache_misses"] == 1
+        and cache["prefill_cache_reused_tokens"] == expected_hits * prompt_len
+        and cache["prefill_cache_entries"] == 1
+        and cache["prefill_cache_tokens"] == prompt_len)
+    cache["status"] = "pass" if passed else "fail"
+    return cache, passed
+
+
 def evaluate_samples(server_streams: list[list[int]],
                      cli_streams: list[list[int]]) -> tuple[dict, bool]:
     candidates = []
@@ -290,13 +321,18 @@ def main(argv=None) -> int:
                         help="group sampling n (0 disables)")
     parser.add_argument("--samples-temperature", type=float, default=1.0)
     parser.add_argument("--samples-seed", type=int, default=0)
+    parser.add_argument("--cache-tokens", type=int, default=32768,
+                        help="prompt-cache KV budget (suite parity.server.cache)")
+    parser.add_argument("--cache-entries", type=int, default=8,
+                        help="prompt-cache entry cap (suite parity.server.cache)")
     parser.add_argument("--port", type=int, default=0,
                         help="server port; 0 picks a free port")
     parser.add_argument("--startup-timeout-s", type=float, default=180.0)
     parser.add_argument("--request-timeout-s", type=float, default=600.0)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
-    for name in ("prompt_tokens", "max_new_tokens", "prefill_chunk"):
+    for name in ("prompt_tokens", "max_new_tokens", "prefill_chunk",
+                 "cache_tokens", "cache_entries"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if args.samples != 0:
@@ -332,7 +368,8 @@ def main(argv=None) -> int:
     command = [
         str(server_binary), "--model", str(args.model),
         "--backend", args.backend, "--host", "127.0.0.1", "--port", str(port),
-        "--prefill-cache-tokens", "0",
+        "--prefill-cache-tokens", str(args.cache_tokens),
+        "--prefill-cache-entries", str(args.cache_entries),
         "--prefill-chunk", str(args.prefill_chunk),
     ]
 
@@ -360,6 +397,14 @@ def main(argv=None) -> int:
                 port, tokens_csv, args.max_new_tokens, args.samples,
                 args.samples_temperature, args.samples_seed,
                 args.request_timeout_s) if args.samples else None)
+            _, cache_stats = bench.http_json(
+                f"http://127.0.0.1:{port}/stats", args.request_timeout_s)
+            expected_requests = (len(TRANSPORTS) + len(score_csvs)
+                                 + (1 if len(score_csvs) > 1 else 0)
+                                 + (1 if args.samples else 0))
+            cache_result, cache_passed = evaluate_cache(
+                cache_stats, len(tokens), args.cache_tokens,
+                args.cache_entries, expected_requests)
         finally:
             bench.stop_server(process)
         cli_stream, cli_candidates, cli_group = cli_dumps(
@@ -381,8 +426,9 @@ def main(argv=None) -> int:
             samples_result, samples_passed = evaluate_samples(
                 group_streams, cli_group)
             passed = passed and samples_passed
+        passed = passed and cache_passed
         result = {
-            "schema": "instinct-server-parity.v7",
+            "schema": "instinct-server-parity.v8",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -395,6 +441,7 @@ def main(argv=None) -> int:
             "prefill_chunk": args.prefill_chunk,
             "status": "pass" if passed else "fail",
             "transports": modes,
+            "cache": cache_result,
             "cli_tokens": cli_stream,
             "server_log": log_path,
         }
@@ -433,6 +480,10 @@ def main(argv=None) -> int:
             print(f"  sample[{candidate['index']}]: matched_prefix "
                   f"{candidate['matched_prefix']}/{args.max_new_tokens} "
                   f"{candidate['status']}")
+    print(f"  cache: hits {cache_result['prefill_cache_hits']} "
+          f"misses {cache_result['prefill_cache_misses']} "
+          f"entries {cache_result['prefill_cache_entries']} "
+          f"{cache_result['status']}")
     return bench.EXIT_OK if passed else bench.EXIT_REGRESSION
 
 

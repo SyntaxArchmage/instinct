@@ -153,6 +153,10 @@
           "n": 2,
           "temperature": 1.0,
           "seed": 0
+        },
+        "cache": {
+          "tokens": 32768,
+          "entries": 8
         }
       }
     ]

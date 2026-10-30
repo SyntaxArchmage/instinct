@@ -267,7 +267,14 @@ chunk 128）分别驱动 `instinct-server /generate` 和 `instinct-cli --tokens-
 token 比较。nonstream/SSE 共享 `generate()`；speculative 两路走 MTP driver，按
 [11](../docs/design/11-prefill-forward.md) 的「验证后重放」契约必须输出同一 greedy
 流，并断言 `speculative_drafts > 0`，避免 server 忽略 `speculative=1` 时 false
-pass。suite entry 配置 `score` 时要求 ≥2 个 continuation：每个 parity entry 只起
+pass。suite entry 的 `cache`（`tokens` / `entries`）显式启用 server prompt cache：
+同一 prompt 的后续 transport、score 与 samples 请求都走 exact-hit clone/adopt
+路径。readout 记录 `/stats` 的 cache counters 与 capacity echo，并按请求数 N 断言
+`prefill_cache_hits == N-1`、`misses == 1`、`reused == (N-1) × prompt` 且
+`entries == 1`；任一路径绕过 cache、echo 与配置不一致或 cache 关闭都会让 gate
+失败。prefix-hit 需要第二段 prompt 的 CLI reference，暂不在该 gate 内（readout
+标 `scope: exact-hit`）。suite entry 配置 `score` 时要求 ≥2 个 continuation：每个
+parity entry 只起
 一次 CLI（一次 27B model load），同时用 `--tokens-out` 产出 generation reference、
 用重复 `--score` 对每个候选跑 single-path 打分；`--score-out` 按候选顺序写
 headerless f32，harness 按各 continuation 的 token 数切分。每个候选的 single

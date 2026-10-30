@@ -156,6 +156,53 @@ class ServerSamplesTest(unittest.TestCase):
                 server_parity.server_samples(18181, "1,2", 2, 2, 1.0, 0, 5.0)
 
 
+class EvaluateCacheTest(unittest.TestCase):
+    STATS = {"prefill_cache_hits": 7, "prefill_cache_misses": 1,
+             "prefill_cache_prefix_hits": 0, "prefill_cache_evictions": 0,
+             "prefill_cache_reused_tokens": 7 * 64,
+             "prefill_cache_entries": 1, "prefill_cache_tokens": 64,
+             "prefill_cache_capacity_tokens": 32768,
+             "prefill_cache_capacity_entries": 8}
+
+    def evaluate(self, stats, prompt_len=64):
+        return server_parity.evaluate_cache(stats, prompt_len, 32768, 8, 8)
+
+    def test_every_request_accounted_for(self):
+        cache, passed = self.evaluate(self.STATS)
+        self.assertTrue(passed)
+        self.assertEqual(cache["status"], "pass")
+        self.assertEqual(cache["scope"], "exact-hit")
+
+    def test_missing_hit_fails(self):
+        stats = dict(self.STATS, prefill_cache_hits=6)
+        _, passed = self.evaluate(stats)
+        self.assertFalse(passed)
+
+    def test_extra_miss_fails(self):
+        stats = dict(self.STATS, prefill_cache_misses=2)
+        _, passed = self.evaluate(stats)
+        self.assertFalse(passed)
+
+    def test_reused_tokens_must_match(self):
+        stats = dict(self.STATS, prefill_cache_reused_tokens=7 * 63)
+        _, passed = self.evaluate(stats)
+        self.assertFalse(passed)
+
+    def test_capacity_echo_must_match(self):
+        stats = dict(self.STATS, prefill_cache_capacity_entries=4)
+        _, passed = self.evaluate(stats)
+        self.assertFalse(passed)
+
+    def test_missing_counters_fail(self):
+        _, passed = self.evaluate({})
+        self.assertFalse(passed)
+
+    def test_disabled_cache_fails(self):
+        stats = dict(self.STATS, prefill_cache_capacity_tokens=0)
+        _, passed = self.evaluate(stats)
+        self.assertFalse(passed)
+
+
 class EvaluateSamplesTest(unittest.TestCase):
     def test_all_samples_must_match(self):
         result, passed = server_parity.evaluate_samples(

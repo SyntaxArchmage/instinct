@@ -117,10 +117,7 @@ def score_body(tokens: str, continuations: int, continuation_tokens: int) -> str
 
 
 def read_stats(port: int) -> dict:
-    status, body = bench.http_request(f"http://127.0.0.1:{port}/stats", 5.0)
-    if status != 200:
-        bench.fail(f"/stats returned {status}", bench.EXIT_PARTIAL)
-    return bench.parse_json_body(body, "/stats")
+    return bench.http_json(f"http://127.0.0.1:{port}/stats", 5.0)[1]
 
 
 def run_variant(args, cache_tokens: int, cache_entries: int | None,

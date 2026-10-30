@@ -451,9 +451,10 @@ def http_request(url: str, timeout: float, body: bytes | None = None,
         return error.code, error.read()
 
 
-# POSTs a request, checks the status, and returns (wall_s, parsed JSON). The
-# wall clock stops before parsing so client work is not charged to the readout.
-def http_json(url: str, timeout: float, body: bytes,
+# Sends a request (GET when body is None, POST otherwise), checks the status,
+# and returns (wall_s, parsed JSON). The wall clock stops before parsing so
+# client work is not charged to the readout.
+def http_json(url: str, timeout: float, body: bytes | None = None,
               headers: dict | None = None) -> tuple[float, dict]:
     started = time.monotonic()
     try:
@@ -662,6 +663,8 @@ def load_suite(path: Path) -> dict:
                     validate_score(entry.get("id"), entry["score"])
                 if "samples" in entry:
                     validate_samples(entry.get("id"), entry["samples"])
+                if "cache" in entry:
+                    validate_cache(entry.get("id"), entry["cache"])
     return data
 
 
@@ -742,6 +745,15 @@ def validate_samples(entry_id, samples) -> None:
         fail(f"server parity entry {entry_id} needs positive temperature")
     if not isinstance(samples.get("seed"), int) or samples["seed"] < 0:
         fail(f"server parity entry {entry_id} needs a non-negative seed")
+
+
+# The gate requires the prompt cache to be enabled so its hit path is covered.
+def validate_cache(entry_id, cache) -> None:
+    if not isinstance(cache, dict):
+        fail(f"server parity entry {entry_id} has invalid cache")
+    for key in ("tokens", "entries"):
+        if not isinstance(cache.get(key), int) or cache[key] <= 0:
+            fail(f"server parity entry {entry_id} needs cache.{key} > 0")
 
 
 def prompt_tokens(prompt: dict) -> list[int]:
@@ -1847,6 +1859,12 @@ def command_parity(args) -> int:
                         "--samples", str(samples["n"]),
                         "--samples-temperature", str(samples["temperature"]),
                         "--samples-seed", str(samples["seed"]),
+                    ]
+                if "cache" in entry:
+                    cache = entry["cache"]
+                    command += [
+                        "--cache-tokens", str(cache["tokens"]),
+                        "--cache-entries", str(cache["entries"]),
                     ]
             log_path = log_dir / f"{entry['id']}.log"
             try:
