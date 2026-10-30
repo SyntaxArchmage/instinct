@@ -202,7 +202,12 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   覆盖 samples leg 排除的路径：以 greedy 首 token 为 forced，
   `logit_bias=<forced>:1000` 必须让两个采样 token 都是 forced；再加
   `penalty_last_n=1&penalty_repeat=1e6` 后第二个 token 必须回到 greedy 的自然
-  第二个 token（同时验证 bias 先于 penalty 生效）。
+  第二个 token（同时验证 bias 先于 penalty 生效）。最后在 `/stats` 快照之后
+  跑 deadline 控制：4K prompt + `timeout_ms=1` 的 non-stream/SSE 必须
+  `cancelled` 且少于预算；`timeout_ms=60000` 的 positive control 必须正常生成；
+  第二次 `/stats` 断言 cancelled/generations/completed 的 delta，probe 的 cache
+  影响不计入前面的 cache 断言。`/score` deadline 与 client-disconnect /
+  queue-abandon 仍不在该 gate 内（见 OPEN）。
   同一 entry 的 `score` 配置要求 ≥2 个 continuation：每个 entry 只起一次 CLI，
   同一次进程里用 `--tokens-out` 产出 generation reference、用重复 `--score` 为
   每个候选输出 headerless f32（按 continuation 长度切分）；每个候选的 single 与
@@ -287,3 +292,5 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   当前只靠 review 与 dirty flag。
 - multi-GPU / GPU UUID lock / thermal-throttle 采样；v1 固定
   `CUDA_VISIBLE_DEVICES` 指定的设备（B0 与 CI 用 GPU 1），记录 UUID 与温度。
+- `/score` 的 deadline cancellation 与 client-disconnect / queue-abandon 的
+  HTTP conformance 尚未 gate；当前 parity 只覆盖 `/generate` deadline。

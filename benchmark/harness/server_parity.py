@@ -350,6 +350,88 @@ def evaluate_logit_processors(results: dict[str, GenerateSummary],
             "forced_token": forced, "cases": cases}, passed
 
 
+# A 4K prompt cannot reach decode inside a 1 ms deadline, so both transports
+# must report cancellation; the not-expired control must complete normally.
+TIMEOUT_PROMPT_TOKENS = 4096
+TIMEOUT_MAX_NEW_TOKENS = 8
+TIMEOUT_MS = 1
+TIMEOUT_OK_MS = 60000
+TIMEOUT_TRANSPORTS = (("nonstream", False), ("stream", True))
+
+
+def timeout_requests(port: int, tokens_csv: str, timeout_s: float,
+                     context_length: int) -> dict[str, GenerateSummary]:
+    # Keep the deadline probes bounded even if the server ignores deadlines.
+    probe_timeout = min(timeout_s, 10.0)
+    prompt_tokens = min(TIMEOUT_PROMPT_TOKENS,
+                        context_length - TIMEOUT_MAX_NEW_TOKENS)
+    prompt = bench.token_csv(bench.range_prompt_tokens(1, prompt_tokens))
+    results = {
+        name: server_generation(
+            port, prompt, TIMEOUT_MAX_NEW_TOKENS, probe_timeout,
+            stream=stream, extra=f"timeout_ms={TIMEOUT_MS}")
+        for name, stream in TIMEOUT_TRANSPORTS
+    }
+    # Positive control: a deadline that cannot expire must not cancel. It
+    # reuses the parity prompt, which is already an exact cache hit.
+    results["not_expired"] = server_generation(
+        port, tokens_csv, TIMEOUT_MAX_NEW_TOKENS, probe_timeout,
+        extra=f"timeout_ms={TIMEOUT_OK_MS}")
+    return results
+
+
+def evaluate_timeout(results: dict[str, GenerateSummary],
+                     stats_before: dict, stats_after: dict
+                     ) -> tuple[dict, bool]:
+    cases = {}
+    passed = True
+    for name, _ in TIMEOUT_TRANSPORTS:
+        result = results[name]
+        # On this gate the deadline usually fires before decode, so the token
+        # list is empty; require cancellation and fewer than the full budget.
+        case_passed = (result.finish_reason == "cancelled"
+                       and len(result.tokens) < TIMEOUT_MAX_NEW_TOKENS)
+        passed = passed and case_passed
+        cases[name] = {
+            "status": "pass" if case_passed else "fail",
+            "tokens": result.tokens,
+            "finish_reason": result.finish_reason,
+        }
+    control = results["not_expired"]
+    control_passed = (control.finish_reason == "max_tokens"
+                      and len(control.tokens) == TIMEOUT_MAX_NEW_TOKENS)
+    passed = passed and control_passed
+    cases["not_expired"] = {
+        "status": "pass" if control_passed else "fail",
+        "tokens": control.tokens,
+        "finish_reason": control.finish_reason,
+    }
+    # The probes run after the cache snapshot; their telemetry must land in
+    # /stats rather than being silently dropped.
+    cancelled_delta = (stats_after["cancelled"]
+                       - stats_before["cancelled"])
+    generations_delta = (stats_after["generations"]
+                         - stats_before["generations"])
+    completed_delta = (stats_after["completed"]
+                       - stats_before["completed"])
+    expected_generations = len(TIMEOUT_TRANSPORTS) + 1
+    stats_passed = (cancelled_delta == len(TIMEOUT_TRANSPORTS)
+                    and generations_delta == expected_generations
+                    and completed_delta == 1)
+    passed = passed and stats_passed
+    return {
+        "status": "pass" if passed else "fail",
+        "cases": cases,
+        "stats": {
+            "status": "pass" if stats_passed else "fail",
+            "cancelled_delta": cancelled_delta,
+            "generations_delta": generations_delta,
+            "completed_delta": completed_delta,
+            "expected_generations": expected_generations,
+        },
+    }, passed
+
+
 def error_checks(vocab: int, context_length: int) -> tuple:
     prompt = bench.token_csv([1, 2])
     base = f"/generate?{bench.generate_body(prompt, 1, 1)}"
@@ -667,6 +749,15 @@ def main(argv=None) -> int:
             cache_result, cache_passed = evaluate_cache(
                 cache_stats, len(tokens), args.cache_tokens,
                 args.cache_entries, expected_requests)
+            # Run deadline probes after the stats snapshot: they use the
+            # parity prompt (as a prefix) and must not disturb the cache
+            # accounting; their own telemetry is checked by a second snapshot.
+            timeout = timeout_requests(
+                port, tokens_csv, args.request_timeout_s, context_length)
+            _, timeout_stats = bench.http_json(
+                f"http://127.0.0.1:{port}/stats", args.request_timeout_s)
+            timeout_result, timeout_passed = evaluate_timeout(
+                timeout, cache_stats, timeout_stats)
         finally:
             bench.stop_server(process)
         cli_stream, cli_candidates, cli_group = cli_dumps(
@@ -703,10 +794,11 @@ def main(argv=None) -> int:
             processors_result, processors_passed = evaluate_logit_processors(
                 processors, greedy[0], greedy[:2])
             passed = passed and processors_passed
+        passed = passed and timeout_passed
         passed = passed and error_passed
         passed = passed and cache_passed
         result = {
-            "schema": "instinct-server-parity.v11",
+            "schema": "instinct-server-parity.v12",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -730,6 +822,7 @@ def main(argv=None) -> int:
             result["termination"] = termination_result
         if processors_result is not None:
             result["logit_processors"] = processors_result
+        result["timeout"] = timeout_result
         if samples_result is not None:
             samples_result["scope"] = "truncation-only"
             samples_result["config"] = samples
@@ -773,6 +866,9 @@ def main(argv=None) -> int:
         for name, case in processors_result["cases"].items():
             print(f"  logit_processors[{name}]: tokens {case['tokens']} "
                   f"expected {case['expected']} {case['status']}")
+    for name, case in timeout_result["cases"].items():
+        print(f"  timeout[{name}]: {case['finish_reason']} "
+              f"tokens {len(case['tokens'])} {case['status']}")
     failed = [name for name, case in error_result["cases"].items()
               if case["status"] == "fail"]
     print(f"  errors: {error_result['status']}"

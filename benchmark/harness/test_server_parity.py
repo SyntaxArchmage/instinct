@@ -203,6 +203,14 @@ class ServerTerminationTest(unittest.TestCase):
         self.assertEqual(result, server_parity.GenerateSummary([7], "eos"))
         self.assertIn(b"&stream=1", request.call_args.args[2])
 
+    def test_extra_query_suffix(self):
+        payload = {"tokens": [7], "finish_reason": "max_tokens"}
+        with mock.patch.object(bench, "http_json",
+                               return_value=(0.1, payload)) as request:
+            server_parity.server_generation(
+                18181, "1,2", 1, 5.0, extra="timeout_ms=1")
+        self.assertIn(b"&timeout_ms=1", request.call_args.args[2])
+
 
 class TerminationRequestsTest(unittest.TestCase):
     def test_matrix_and_stop_csv(self):
@@ -321,6 +329,70 @@ class EvaluateLogitProcessorsTest(unittest.TestCase):
     def test_penalty_wrong_finish_fails(self):
         _, passed = server_parity.evaluate_logit_processors(
             self.make(penalty_finish="eos"), 7, self.NATURAL)
+        self.assertFalse(passed)
+
+
+class TimeoutRequestsTest(unittest.TestCase):
+    def test_transports_and_control(self):
+        result = server_parity.GenerateSummary([7], "cancelled")
+        with mock.patch.object(server_parity, "server_generation",
+                               return_value=result) as request:
+            results = server_parity.timeout_requests(
+                18181, "1,2", 5.0, 4096)
+        self.assertEqual(sorted(results), ["nonstream", "not_expired",
+                                          "stream"])
+        self.assertEqual(len(request.call_args_list), 3)
+        nonstream = request.call_args_list[0].kwargs
+        self.assertFalse(nonstream["stream"])
+        self.assertIn(f"timeout_ms={server_parity.TIMEOUT_MS}",
+                      nonstream["extra"])
+        streaming = request.call_args_list[1].kwargs
+        self.assertTrue(streaming["stream"])
+        control = request.call_args_list[2]
+        self.assertEqual(control.args[1], "1,2")
+        self.assertIn(f"timeout_ms={server_parity.TIMEOUT_OK_MS}",
+                      control.kwargs["extra"])
+
+
+class EvaluateTimeoutTest(unittest.TestCase):
+    BEFORE = {"cancelled": 0, "generations": 0, "completed": 0}
+    AFTER = {"cancelled": 2, "generations": 3, "completed": 1}
+
+    def make(self, stream_finish="cancelled", control_finish="max_tokens",
+             control_tokens=(1, 2, 3, 4, 5, 6, 7, 8)):
+        return {
+            "nonstream": server_parity.GenerateSummary([], "cancelled"),
+            "stream": server_parity.GenerateSummary([7], stream_finish),
+            "not_expired": server_parity.GenerateSummary(
+                list(control_tokens), control_finish),
+        }
+
+    def test_cancelled_and_control_pass(self):
+        result, passed = server_parity.evaluate_timeout(
+            self.make(), self.BEFORE, self.AFTER)
+        self.assertTrue(passed)
+        self.assertEqual(result["stats"]["cancelled_delta"], 2)
+        self.assertEqual(result["cases"]["not_expired"]["status"], "pass")
+
+    def test_completed_timeout_fails(self):
+        _, passed = server_parity.evaluate_timeout(
+            self.make(stream_finish="max_tokens"), self.BEFORE, self.AFTER)
+        self.assertFalse(passed)
+
+    def test_control_cancelled_fails(self):
+        _, passed = server_parity.evaluate_timeout(
+            self.make(control_finish="cancelled"), self.BEFORE, self.AFTER)
+        self.assertFalse(passed)
+
+    def test_control_short_fails(self):
+        _, passed = server_parity.evaluate_timeout(
+            self.make(control_tokens=(1, 2)), self.BEFORE, self.AFTER)
+        self.assertFalse(passed)
+
+    def test_missing_cancelled_telemetry_fails(self):
+        after = dict(self.AFTER, cancelled=1)
+        _, passed = server_parity.evaluate_timeout(
+            self.make(), self.BEFORE, after)
         self.assertFalse(passed)
 
 
