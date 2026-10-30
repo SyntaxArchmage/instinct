@@ -59,6 +59,15 @@ inline void append_json_uint(std::string& out, std::string_view key,
     out += std::to_string(value);
 }
 
+// Signed variant: the chat sentinel is -1, which an unsigned writer would wrap.
+inline void append_json_int(std::string& out, std::string_view key,
+                            std::int32_t value) {
+    out += ",\"";
+    out += key;
+    out += "\":";
+    out += std::to_string(value);
+}
+
 // True when a comma-separated header value contains `token` (case-insensitive).
 inline bool header_has_token(std::string_view value, std::string_view token) {
     while (!value.empty()) {
@@ -385,9 +394,10 @@ inline void append_json_string_or_null(std::string& out,
 // Static model/server parameters exposed by GET /model. Token-ID clients pick
 // the tokens themselves, so only fields they must act on are included: prompt
 // length and token-range bounds, the default EOS, the prefill chunk, the
-// backend, the request body limit a long prompt has to fit (derived from the
-// same two bounds, so it is not stored), the per-request validation limits, and
-// the transport capacity that answers 503 rather than accepting. Tokenizer and
+// backend, the chat turn delimiters, the request body limit a long prompt has
+// to fit (derived from the same two bounds, so it is not stored), the
+// per-request validation limits, and the transport capacity that answers 503
+// rather than accepting. Tokenizer and
 // chat template are absent while tokenizer support is blocked. `serve()` fills
 // this once at startup and serializes it once.
 struct ModelInfo {
@@ -397,6 +407,10 @@ struct ModelInfo {
     int prefill_chunk = 0;
     int max_connections = 0;  // transport capacity, not a request bound
     std::string_view backend;
+    // Chat turn delimiters resolved from the model's vocab; -1 when absent.
+    // A token-ID client needs them to render the model's chat format.
+    std::int32_t im_start_token = -1;
+    std::int32_t im_end_token = -1;
     // Source commit the running binary was built from, empty when unknown.
     // A client cannot otherwise tell which code answered it.
     std::string_view build_commit;
@@ -429,6 +443,11 @@ inline std::string json_model_info(const ModelInfo& info) {
     http_detail::append_json_uint(
         out, "max_connections",
         static_cast<std::uint64_t>(info.max_connections));
+    // The helpers write a leading comma, so the first key is spelled out.
+    out += ",\"chat\":{\"im_start_token\":";
+    out += std::to_string(info.im_start_token);
+    http_detail::append_json_int(out, "im_end_token", info.im_end_token);
+    out += '}';
     out += ",\"build\":{\"commit\":";
     append_json_string_or_null(out, info.build_commit);
     out += info.build_dirty ? ",\"dirty\":true}" : ",\"dirty\":false}";

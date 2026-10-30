@@ -197,7 +197,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   prompt 是否能一次发完取决于它）；三个 per-request 校验上限：`max_samples`（`n` 的
   上界，超出即 400 `invalid n`）、`max_score_continuations`（batch `/score` 的
   candidate 上界）与 `max_timeout_ms`（`timeout_ms` 的上界，超出即 400）；以及
-  transport 容量 `max_connections`（连接上限，超出即 503，不是请求校验）；以及
+  transport 容量 `max_connections`（连接上限，超出即 503，不是请求校验）；
+  `chat`（`im_start_token` / `im_end_token`）。两个 id 由 chat template 模块自己
+  解析（`resolve_chat_tokens`，按模板 emit 的同一组 literal 在 GGUF vocab 里做精确
+  文本匹配），所以模板改动与 `/model` 不可能不一致。vocab 里没有这对 token 时两者
+  同为 -1（该模型无 chat 面）；只有一个时同样报 -1 对，由 gate 判为失败。tokenizer
+  仍阻塞，这两个 id 是 token-ID client 渲染同一 chat 格式的唯一稳定来源。以及
   `build`（`commit` / `dirty`，运行中 binary 的 build stamp，无 stamp 时 `commit`
   为 null）。`build` 是 server 身份的 0→1：外部 client 没有该请求的 binary，只能靠它
   判断是哪个 commit 在服务；server parity gate 断言两个字段与被测 binary 本身的

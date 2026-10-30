@@ -304,6 +304,8 @@ void check_model_json() {
     info.prefill_chunk = 128;
     info.max_connections = 128;
     info.backend = "cuda";
+    info.im_start_token = 151644;
+    info.im_end_token = 151645;
     info.build_commit = "0123456789abcdef";
     info.build_dirty = false;
     CHECK(instinct::frontend::json_model_info(info) ==
@@ -316,6 +318,7 @@ void check_model_json() {
               kMaxScoreContinuations) +
           ",\"max_timeout_ms\":" + std::to_string(kMaxTimeoutMs) +
           ",\"max_connections\":128,"
+          "\"chat\":{\"im_start_token\":151644,\"im_end_token\":151645},"
           "\"build\":{\"commit\":\"0123456789abcdef\",\"dirty\":false}}");
 
     // A build without a stamp reports an unknown commit rather than a blank.

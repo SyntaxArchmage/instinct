@@ -1,10 +1,34 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
+namespace instinct::loader {
+struct GgufModel;
+}
+
 namespace instinct::models::qwen38 {
+
+// The turn delimiters the template is compiled around, resolved from a vocab by
+// exact token text. One value so a half-configured pair cannot exist.
+struct ChatTokens {
+    std::int32_t im_start = -1;
+    std::int32_t im_end = -1;
+};
+
+// The literals this renderer emits; the vocab lookup uses the same text so a
+// template edit and /model cannot disagree.
+inline constexpr std::string_view kImStartLiteral = "<|im_start|>";
+inline constexpr std::string_view kImEndLiteral = "<|im_end|>";
+
+// Resolves both delimiters in one pass over the model's GGUF vocab. Absent
+// tokens stay -1; the return value is how many were found, so a model whose
+// vocab has only one literal can be reported rather than half-configured.
+int resolve_chat_tokens(const instinct::loader::GgufModel& model,
+                        ChatTokens* tokens);
 
 // Text-only subset of the GGUF's tokenizer.chat_template for Qwen3.8. Images,
 // tool calls, and tool turns are outside the 27B text MVP and rejected by the

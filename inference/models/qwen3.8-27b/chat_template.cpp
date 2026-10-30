@@ -1,6 +1,7 @@
 #include "qwen3.8-27b/chat_template.h"
 
 #include "error.h"
+#include "loader/gguf.h"
 
 #include <cctype>
 #include <cstddef>
@@ -125,6 +126,29 @@ std::optional<std::string> render_chat(
         out += options.enable_thinking ? "<think>\n" : "<think>\n\n</think>\n\n";
     }
     return out;
+}
+
+int resolve_chat_tokens(const instinct::loader::GgufModel& model,
+                        ChatTokens* tokens) {
+    const auto* vocab = model.find("tokenizer.ggml.tokens");
+    tokens->im_start = -1;
+    tokens->im_end = -1;
+    if (vocab == nullptr || vocab->type != instinct::loader::GgufType::Array) {
+        return 0;
+    }
+    int found = 0;
+    for (std::size_t index = 0; index < vocab->array.size() && found < 2;
+         ++index) {
+        const std::string& text = vocab->array[index].text;
+        if (text == kImStartLiteral) {
+            tokens->im_start = static_cast<std::int32_t>(index);
+            ++found;
+        } else if (text == kImEndLiteral) {
+            tokens->im_end = static_cast<std::int32_t>(index);
+            ++found;
+        }
+    }
+    return found;
 }
 
 }  // namespace instinct::models::qwen38

@@ -879,6 +879,29 @@ class KeepaliveProbeTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class ChatTokensTest(unittest.TestCase):
+    VOCAB = 1000
+
+    def test_cases(self):
+        cases = (
+            ({"im_start_token": 10, "im_end_token": 11}, True),
+            # An id past the vocab cannot be sent by a token-ID client.
+            ({"im_start_token": 1000, "im_end_token": 11}, False),
+            # Half-configured pairs leave a turn unrenderable.
+            ({"im_start_token": 10, "im_end_token": -1}, False),
+            # Neither marker: the model simply has no chat surface.
+            ({"im_start_token": -1, "im_end_token": -1}, True),
+            # Equal ids make render and stop indistinguishable.
+            ({"im_start_token": 10, "im_end_token": 10}, False),
+            # Missing block is a contract violation, not "no chat surface".
+            (None, False),
+        )
+        for chat, expected in cases:
+            with self.subTest(chat=chat):
+                _, passed = server_parity.evaluate_chat_tokens(chat, self.VOCAB)
+                self.assertEqual(passed, expected)
+
+
 class ServerIdentityTest(unittest.TestCase):
     # What the gate measured from the binary file itself.
     MEASURED = {"build_commit": "a" * 40, "build_dirty": False}

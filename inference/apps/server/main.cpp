@@ -7,6 +7,7 @@
 #include "frontend/score.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
+#include "qwen3.8-27b/chat_template.h"
 #include "qwen3.8-27b/model.h"
 #ifdef INSTINCT_HAVE_CUDA
 #include "qwen3.8-27b/cuda/model.h"
@@ -1311,7 +1312,8 @@ void handle_client(ClientConnection& client, const ModelT& model,
 }
 
 template <typename ModelT>
-int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
+int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
+          std::int32_t eos_token, int prefill_chunk,
           std::size_t cache_max_tokens, std::size_t cache_max_entries,
           std::string_view backend, const char* host, long port) {
     in_addr address{};
@@ -1367,6 +1369,10 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
     info.prefill_chunk = prefill_chunk;
     info.max_connections = kMaxConnections;
     info.backend = backend;
+    instinct::models::qwen38::ChatTokens chat_tokens;
+    (void)instinct::models::qwen38::resolve_chat_tokens(gguf, &chat_tokens);
+    info.im_start_token = chat_tokens.im_start;
+    info.im_end_token = chat_tokens.im_end;
     // The running binary names the commit it was built from, so an operator
     // can tell which code answers a request without access to the host.
     info.build_commit = build_commit();
@@ -1549,7 +1555,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "model: %s\n", error.c_str());
                 return 1;
             }
-            return serve(*model, eos_token, static_cast<int>(prefill_chunk),
+            return serve(*model, *gguf, eos_token,
+                         static_cast<int>(prefill_chunk),
                          static_cast<std::size_t>(cache_tokens),
                          static_cast<std::size_t>(cache_entries), backend, host,
                          port);
@@ -1565,9 +1572,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "model: %s\n", error.c_str());
             return 1;
         }
-        return serve(*model, eos_token, static_cast<int>(prefill_chunk),
+        return serve(*model, *gguf, eos_token, static_cast<int>(prefill_chunk),
                      static_cast<std::size_t>(cache_tokens),
-                     static_cast<std::size_t>(cache_entries), backend, host, port);
+                     static_cast<std::size_t>(cache_entries), backend, host,
+                     port);
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "error: %s\n", exception.what());
         return 1;

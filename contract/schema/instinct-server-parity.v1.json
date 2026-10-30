@@ -11,7 +11,7 @@
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
-    "server_identity", "keepalive"
+    "server_identity", "keepalive", "chat"
   ],
   "properties": {
     "schema": {
@@ -321,6 +321,18 @@
           "type": ["integer", "null"],
           "description": "null when the server had to be killed after the drain timeout"
         }
+      }
+    },
+    "chat": {
+      "type": "object",
+      "description": "The chat turn delimiters /model reports must address the vocab a client can send",
+      "additionalProperties": false,
+      "required": ["status", "im_start_token", "im_end_token"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "im_start_token": {"type": ["integer", "null"]},
+        "im_end_token": {"type": ["integer", "null"]},
+        "error": {"type": "string"}
       }
     },
     "keepalive": {

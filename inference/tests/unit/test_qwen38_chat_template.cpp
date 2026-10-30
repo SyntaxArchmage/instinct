@@ -14,6 +14,10 @@
 using instinct::models::qwen38::ChatMessage;
 using instinct::models::qwen38::ChatOptions;
 using instinct::models::qwen38::ChatRole;
+using instinct::models::qwen38::ChatTokens;
+using instinct::models::qwen38::kImEndLiteral;
+using instinct::models::qwen38::kImStartLiteral;
+using instinct::models::qwen38::resolve_chat_tokens;
 using instinct::models::qwen38::render_chat;
 
 namespace {
@@ -62,6 +66,29 @@ std::uint64_t fnv1a64(std::string_view text) {
     return hash;
 }
 
+// The delimiters resolved from a real vocab must address the same literals the
+// renderer emits; a drift here means /model would report ids for a different
+// template.
+void check_chat_tokens() {
+    const char* path = std::getenv("INSTINCT_TEST_MODEL");
+    if (path == nullptr) return;
+    instinct::loader::GgufError gguf_error;
+    const auto gguf = instinct::loader::parse_gguf(
+        std::filesystem::path(path), &gguf_error);
+    if (!gguf) throw std::runtime_error("parse_gguf: " + gguf_error.message);
+    ChatTokens tokens;
+    CHECK(resolve_chat_tokens(*gguf, &tokens) == 2);
+    CHECK(tokens.im_start >= 0);
+    CHECK(tokens.im_end >= 0);
+    CHECK(tokens.im_start != tokens.im_end);
+    const auto* vocab = gguf->find("tokenizer.ggml.tokens");
+    CHECK(vocab != nullptr);
+    CHECK(vocab->array[static_cast<std::size_t>(tokens.im_start)].text ==
+          kImStartLiteral);
+    CHECK(vocab->array[static_cast<std::size_t>(tokens.im_end)].text ==
+          kImEndLiteral);
+}
+
 void check_template_pin() {
     const char* path = std::getenv("INSTINCT_TEST_MODEL");
     if (path == nullptr) return;
@@ -83,6 +110,7 @@ void check_template_pin() {
 
 int main() {
     try {
+        check_chat_tokens();
         const ChatOptions defaults;
         // With no system message the default xhigh instructions still form one.
         expect_render({ChatMessage{ChatRole::User, "hello", {}}}, defaults,

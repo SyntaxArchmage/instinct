@@ -480,6 +480,31 @@ def server_model_info(port: int, timeout_s: float) -> dict:
     return payload
 
 
+def evaluate_chat_tokens(chat, vocab: int) -> tuple[dict, bool]:
+    """The chat turn delimiters /model reports must address the vocab.
+
+    A token-ID client sends ids, so a marker outside `[0, vocab)` would make
+    every rendered chat request fail validation. -1 is the stated "this model
+    has no chat surface", which is only meaningful as a pair.
+    """
+    result = {"im_start_token": None, "im_end_token": None}
+    if not isinstance(chat, dict):
+        result.update(status="fail", error="missing /model chat block")
+        return result, False
+    start = chat.get("im_start_token")
+    end = chat.get("im_end_token")
+    result["im_start_token"] = start
+    result["im_end_token"] = end
+    absent = start == -1 and end == -1
+    # Sentinels are both-or-neither, and real ids address the vocab and differ
+    # (a renderer cannot emit and stop on the same token).
+    present = (all(isinstance(token, int) and 0 <= token < vocab
+                   for token in (start, end)) and start != end)
+    passed = bool(absent or present)
+    result["status"] = "pass" if passed else "fail"
+    return result, passed
+
+
 def evaluate_server_identity(model_info: dict,
                              server_build: dict) -> tuple[dict, bool]:
     """The running server reports the build the gate measured.
@@ -1556,6 +1581,8 @@ def main(argv=None) -> int:
             context_length = int(model_info["context_length"])
             max_body_bytes = int(model_info["max_body_bytes"])
             max_connections = int(model_info["max_connections"])
+            chat_result, chat_passed = evaluate_chat_tokens(
+                model_info.get("chat"), vocab)
             server_streams = {
                 name: server_tokens(port, tokens_csv, args.max_new_tokens,
                                     args.request_timeout_s, stream,
@@ -1739,13 +1766,14 @@ def main(argv=None) -> int:
         passed = passed and connections_passed
         passed = passed and keepalive_passed
         passed = passed and expect_continue_passed
+        passed = passed and chat_passed
         identity_result, identity_passed = evaluate_server_identity(
             model_info, server_build)
         passed = passed and identity_passed
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v23",
+            "schema": "instinct-server-parity.v24",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -1778,6 +1806,7 @@ def main(argv=None) -> int:
             result["large_prompt"] = large_prompt
         result["connections"] = connections_result
         result["keepalive"] = keepalive_result
+        result["chat"] = chat_result
         result["server_identity"] = identity_result
         result["expect_continue"] = expect_continue_result
         result["telemetry"] = telemetry_result
@@ -1864,6 +1893,8 @@ def main(argv=None) -> int:
           f"final {expect_continue_result['http_status']} "
           f"unsupported {expect_continue_result['unsupported']} "
           f"{expect_continue_result['status']}")
+    print(f"  chat: im_start {chat_result['im_start_token']} "
+          f"im_end {chat_result['im_end_token']} {chat_result['status']}")
     print(f"  keepalive: {keepalive_result['requests']} requests "
           f"content_length={keepalive_result['content_length']} "
           f"{keepalive_result['status']}")
