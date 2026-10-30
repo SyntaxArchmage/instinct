@@ -19,7 +19,8 @@
     "reps",
     "warmup",
     "stream",
-    "cases"
+    "cases",
+    "match"
   ],
   "definitions": {
     "stat": {
@@ -452,6 +453,32 @@
           "llama": {
             "$ref": "#/definitions/leg"
           }
+        }
+      }
+    },
+    "match": {
+      "type": "object",
+      "description": "Which prompts reproduced every greedy token, and whether each leg was deterministic across reps. A metric record, not a verdict: the cross-engine threshold is OPEN.",
+      "additionalProperties": false,
+      "required": [
+        "max_new_tokens",
+        "full_match_prompts",
+        "deterministic"
+      ],
+      "properties": {
+        "max_new_tokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "full_match_prompts": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "deterministic": {
+          "type": "boolean"
         }
       }
     }

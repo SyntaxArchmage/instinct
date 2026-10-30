@@ -310,15 +310,13 @@ def main(argv=None) -> int:
         cases = []
         for plan, instinct_reps, llama_reps in zip(case_plan, instinct_samples,
                                                    llama_samples):
-            prefix = bench.matched_prefix(instinct_reps[0]["tokens"],
-                                          llama_reps[0]["tokens"])
             cases.append({
                 "prompt_tokens": plan["length"],
-                "matched_prefix": prefix,
+                "matched_prefix": bench.matched_prefix(
+                    instinct_reps[0]["tokens"], llama_reps[0]["tokens"]),
                 "instinct": summarize("instinct", instinct_reps,
                                       args.max_new_tokens),
-                "llama": summarize("llama", llama_reps,
-                                   args.max_new_tokens),
+                "llama": summarize("llama", llama_reps, args.max_new_tokens),
             })
         result = {
             "schema": "instinct-server-compare.v1",
@@ -342,10 +340,8 @@ def main(argv=None) -> int:
             "stream": args.stream,
             "cases": cases,
         }
-        bench.validate_server_compare(result)
         out = args.out or (bench.DEFAULT_RESULTS /
                            f"server-compare-{bench.utc_stamp()}.json")
-        bench.write_json(out, result)
         print(f"readout: {out}")
         for case in cases:
             print(f"  prompt={case['prompt_tokens']} matched_prefix="
@@ -360,12 +356,18 @@ def main(argv=None) -> int:
                 print(f"    {name}: wall={wall:.3f}s{timing} "
                       f"prefill={prefill:.1f} t/s decode={decode:.1f} t/s "
                       f"deterministic={leg['streams_deterministic']}")
+        # Recorded even when the flag is off: a readout that does not say how
+        # far the two legs agreed is not a comparison.
+        result["match"] = bench.server_compare_match(cases, args.max_new_tokens)
+        bench.validate_server_compare(result)
+        bench.write_json(out, result)
         if args.require_match:
-            failed = [case["prompt_tokens"] for case in cases
-                      if case["matched_prefix"] != args.max_new_tokens]
-            if failed:
-                bench.fail(f"matched_prefix is not a full match for prompts "
-                           f"{failed}", bench.EXIT_REGRESSION)
+            unmatched = [case["prompt_tokens"] for case in cases
+                         if case["prompt_tokens"]
+                         not in result["match"]["full_match_prompts"]]
+            if unmatched:
+                bench.fail("matched_prefix is not a full match for prompts "
+                           f"{unmatched}", bench.EXIT_REGRESSION)
     except bench.BenchError as error:
         print(f"error: {error}", file=sys.stderr)
         return error.code

@@ -1017,6 +1017,21 @@ def server_compare_row(tokens: list[int], finish_reason, wall_s: float,
     }
 
 
+# The comparison's headline record: which prompts reproduced every greedy token
+# and whether each leg sampled the same tokens across its reps. A measurement,
+# not a verdict -- docs/design/19 keeps the cross-engine threshold OPEN.
+def server_compare_match(cases: list[dict],
+                         max_new_tokens: int) -> dict:
+    return {
+        "max_new_tokens": max_new_tokens,
+        "full_match_prompts": [case["prompt_tokens"] for case in cases
+                               if case["matched_prefix"] == max_new_tokens],
+        "deterministic": all(case[leg]["streams_deterministic"]
+                             for case in cases
+                             for leg in ("instinct", "llama")),
+    }
+
+
 def median_mad(values: list[float]) -> dict:
     clean = [float(value) for value in values if value is not None]
     if not clean:

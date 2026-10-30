@@ -251,8 +251,11 @@ context 必须用 f16/FA；此时 matched_prefix 只作 sanity check。GPU 由
 并额外记录 TTFT；
 生成 token 仍按 ID 比较。`--ngl > 0` 时先检查 `llama-server --list-devices`，看不到
 CUDA device 直接失败，避免静默退回 CPU 让读数不可比。`--require-match` 在
-`matched_prefix < max_new_tokens` 时返回 exit 1，供脚本化手工对比使用；CI 不用
-cross-llama token 相等做 blocking gate（ref-margin 口径见 09 §7）。
+`matched_prefix < max_new_tokens` 时返回 exit 1，供脚本化手工对比使用；无论 flag
+是否开启，readout 都记录 `match` 指标（`max_new_tokens` / `full_match_prompts` /
+`deterministic`）——一份对照读数如果连"两侧在哪些 prompt 上一致"都没有记，就等于
+没对照。这里是 measurement 而不是 verdict：是否该拿 token 相等做门槛仍属 19 的
+OPEN，CI 不用 cross-llama token 相等做 blocking gate（ref-margin 口径见 09 §7）。
 
 ```bash
 SERVER=1 benchmark/setup_llama_cpp.sh

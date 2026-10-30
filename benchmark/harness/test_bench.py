@@ -1073,8 +1073,33 @@ def make_server_compare(**overrides):
         "cases": [{"prompt_tokens": 64, "matched_prefix": 2,
                    "instinct": leg, "llama": leg}],
     }
+    readout["match"] = bench.server_compare_match(readout["cases"], 2)
     readout.update(overrides)
     return readout
+
+
+class ServerCompareMatchTest(unittest.TestCase):
+    @staticmethod
+    def case(prompt, prefix, deterministic=True):
+        leg = {"streams_deterministic": deterministic}
+        return {"prompt_tokens": prompt, "matched_prefix": prefix,
+                "instinct": leg, "llama": leg}
+
+    def test_full_match_lists_every_prompt(self):
+        record = bench.server_compare_match(
+            [self.case(64, 8), self.case(1024, 8)], 8)
+        self.assertEqual(record["full_match_prompts"], [64, 1024])
+        self.assertTrue(record["deterministic"])
+
+    def test_short_prefix_is_not_reported(self):
+        record = bench.server_compare_match(
+            [self.case(64, 8), self.case(1024, 5)], 8)
+        self.assertEqual(record["full_match_prompts"], [64])
+
+    def test_any_non_deterministic_leg_is_reported(self):
+        record = bench.server_compare_match(
+            [self.case(64, 8, deterministic=False)], 8)
+        self.assertFalse(record["deterministic"])
 
 
 class ServerCompareContractTest(unittest.TestCase):
