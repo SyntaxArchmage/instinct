@@ -188,7 +188,10 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   transport/score/samples 走 exact-hit clone/adopt，readout 记录 `/stats`
   counters 与 capacity echo，并按请求数 N 断言 hits == N-1、misses == 1、
   reused == (N-1)×prompt；任何路径绕过 cache 都会让 gate 失败。prefix-hit 暂不
-  覆盖（readout 标 `scope: exact-hit`）。
+  覆盖（readout 标 `scope: exact-hit`）。四条 transport 上各发 `stop`/`eos`/
+  `stop-eos` termination 请求：target 取 greedy prefix 的第 3 个 token，stop 用
+  两元素列表，期望流等于 CLI 的同一 prefix、finish reason 为
+  `stop`/`eos`/`eos`（EOS 优先）。
   同一 entry 的 `score` 配置要求 ≥2 个 continuation：每个 entry 只起一次 CLI，
   同一次进程里用 `--tokens-out` 产出 generation reference、用重复 `--score` 为
   每个候选输出 headerless f32（按 continuation 长度切分）；每个候选的 single 与

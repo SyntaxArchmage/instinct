@@ -216,6 +216,80 @@ def evaluate_cache(stats: dict, prompt_len: int, cache_tokens: int,
     return cache, passed
 
 
+class TerminationResult(NamedTuple):
+    tokens: list[int]
+    finish_reason: str
+
+
+def server_model_info(port: int, timeout_s: float) -> dict:
+    _, payload = bench.http_json(f"http://127.0.0.1:{port}/model", timeout_s)
+    return payload
+
+
+def server_termination(port: int, tokens_csv: str, max_new_tokens: int,
+                       timeout_s: float, stop: str | None, eos: int,
+                       stream: bool, speculative: bool) -> TerminationResult:
+    body = bench.generate_body(tokens_csv, max_new_tokens, 1, eos=eos,
+                               stop=stop, stream=stream,
+                               speculative=speculative).encode()
+    if stream:
+        result = bench.instinct_stream(
+            f"http://127.0.0.1:{port}/generate", timeout_s, body)
+        return TerminationResult(result.tokens, result.finish_reason)
+    _, payload = bench.http_json(
+        f"http://127.0.0.1:{port}/generate", timeout_s, body)
+    return TerminationResult(payload["tokens"], payload["finish_reason"])
+
+
+# (readout key, use_stop, use_eos, expected finish reason). The last greedy
+# prefix token is both the stop and EOS target, so every stream is exactly the
+# prefix; when a token is both, EOS wins.
+TERMINATION_CASES = (("stop", True, False, "stop"),
+                     ("eos", False, True, "eos"),
+                     ("stop-eos", True, True, "eos"))
+# Every termination path must agree: JSON, SSE, and their MTP variants.
+TERMINATION_TRANSPORTS = TRANSPORTS
+
+
+def termination_requests(port: int, tokens_csv: str, timeout_s: float,
+                         prefix: list[int]) -> dict[str, TerminationResult]:
+    vocab = int(server_model_info(port, timeout_s)["vocab_size"])
+    target = prefix[-1]
+    # The stop list carries a second token that never appears in the prefix, so
+    # a parser that drops list elements cannot stop at the target.
+    sentinel = next(token for token in range(vocab) if token not in prefix)
+    results = {}
+    for transport, stream, speculative in TERMINATION_TRANSPORTS:
+        for case, use_stop, use_eos, _ in TERMINATION_CASES:
+            results[f"{transport}/{case}"] = server_termination(
+                port, tokens_csv, len(prefix), timeout_s,
+                stop=f"{sentinel},{target}" if use_stop else None,
+                eos=target if use_eos else -1,
+                stream=stream, speculative=speculative)
+    return results
+
+
+def evaluate_termination(results: dict[str, TerminationResult],
+                         expected_tokens: list[int]) -> tuple[dict, bool]:
+    cases = {}
+    passed = True
+    for transport, _, _ in TERMINATION_TRANSPORTS:
+        for case, _, _, expected_finish in TERMINATION_CASES:
+            key = f"{transport}/{case}"
+            result = results[key]
+            case_passed = (result.tokens == expected_tokens
+                           and result.finish_reason == expected_finish)
+            passed = passed and case_passed
+            cases[key] = {
+                "status": "pass" if case_passed else "fail",
+                "tokens": result.tokens,
+                "finish_reason": result.finish_reason,
+                "expected_finish_reason": expected_finish,
+            }
+    return {"status": "pass" if passed else "fail",
+            "expected_tokens": expected_tokens, "cases": cases}, passed
+
+
 def evaluate_samples(server_streams: list[list[int]],
                      cli_streams: list[list[int]]) -> tuple[dict, bool]:
     candidates = []
@@ -409,11 +483,20 @@ def main(argv=None) -> int:
                 {"n": samples["n"], "temperature": 1.0,
                  "seed": samples["seed"], "top_k": 1},
                 args.request_timeout_s) if samples is not None else None)
+            greedy = server_streams["nonstream"].tokens
+            termination = None
+            if greedy:
+                # Stop at position k > 0 so the prefix before the stop is
+                # exercised; cap at the third token to keep the probe cheap.
+                prefix = greedy[:min(3, len(greedy))]
+                termination = termination_requests(
+                    port, tokens_csv, args.request_timeout_s, prefix)
             _, cache_stats = bench.http_json(
                 f"http://127.0.0.1:{port}/stats", args.request_timeout_s)
             expected_requests = (len(TRANSPORTS) + len(score_csvs)
                                  + (1 if len(score_csvs) > 1 else 0)
-                                 + (2 if samples is not None else 0))
+                                 + (2 if samples is not None else 0)
+                                 + (len(termination) if termination else 0))
             cache_result, cache_passed = evaluate_cache(
                 cache_stats, len(tokens), args.cache_tokens,
                 args.cache_entries, expected_requests)
@@ -441,9 +524,16 @@ def main(argv=None) -> int:
             control_result, control_passed = evaluate_samples(
                 control_streams, [cli_stream] * len(control_streams))
             passed = passed and control_passed
+        termination_result = None
+        if termination is not None:
+            # The termination probes were built from the server's greedy
+            # prefix; anchor the expected stream to the CLI reference.
+            termination_result, termination_passed = evaluate_termination(
+                termination, cli_stream[:len(prefix)])
+            passed = passed and termination_passed
         passed = passed and cache_passed
         result = {
-            "schema": "instinct-server-parity.v9",
+            "schema": "instinct-server-parity.v10",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -462,6 +552,8 @@ def main(argv=None) -> int:
         }
         if score_result is not None:
             result["score"] = score_result
+        if termination_result is not None:
+            result["termination"] = termination_result
         if samples_result is not None:
             samples_result["scope"] = "truncation-only"
             samples_result["config"] = samples
@@ -497,6 +589,10 @@ def main(argv=None) -> int:
                   f"{candidate['status']}")
         print(f"  sample top_k=1 control: "
               f"{samples_result['top_k_control']['status']}")
+    if termination_result is not None:
+        for name, case in termination_result["cases"].items():
+            print(f"  termination[{name}]: finish={case['finish_reason']} "
+                  f"tokens {case['tokens']} {case['status']}")
     print(f"  cache: hits {cache_result['prefill_cache_hits']} "
           f"misses {cache_result['prefill_cache_misses']} "
           f"entries {cache_result['prefill_cache_entries']} "

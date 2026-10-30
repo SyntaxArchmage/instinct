@@ -77,6 +77,11 @@ class RequestBodyTest(unittest.TestCase):
         self.assertTrue(json.loads(
             server_compare.llama_body([1, 2], 8, stream=True))["stream"])
 
+    def test_generate_body_stop(self):
+        self.assertEqual(
+            bench.generate_body("1,2", 8, 1, stop="7,8"),
+            "tokens=1,2&max_new_tokens=8&temperature=0&n=1&stop=7,8")
+
 
 class SampleTest(unittest.TestCase):
     def test_instinct_sample_reads_tokens_and_timings(self):

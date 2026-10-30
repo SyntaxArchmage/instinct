@@ -273,7 +273,12 @@ pass。suite entry 的 `cache`（`tokens` / `entries`）显式启用 server prom
 `prefill_cache_hits == N-1`、`misses == 1`、`reused == (N-1) × prompt` 且
 `entries == 1`；任一路径绕过 cache、echo 与配置不一致或 cache 关闭都会让 gate
 失败。prefix-hit 需要第二段 prompt 的 CLI reference，暂不在该 gate 内（readout
-标 `scope: exact-hit`）。suite entry 配置 `score` 时要求 ≥2 个 continuation：每个
+标 `scope: exact-hit`）。随后在四条 transport（JSON/SSE/MTP）上各发 `stop` /
+`eos` / `stop-eos` 三条 termination 请求：target 取 greedy prefix 的第 3 个
+token（不足则取最后一个），`stop` 用 `sentinel,target` 两元素列表（sentinel
+不在 prefix 中），期望流等于 CLI 的同一 prefix，`finish_reason` 为
+`stop` / `eos` / `eos`（同一 token 同时命中时 EOS 优先）。suite entry 配置
+`score` 时要求 ≥2 个 continuation：每个
 parity entry 只起
 一次 CLI（一次 27B model load），同时用 `--tokens-out` 产出 generation reference、
 用重复 `--score` 对每个候选跑 single-path 打分；`--score-out` 按候选顺序写

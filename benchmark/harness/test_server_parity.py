@@ -175,6 +175,85 @@ class ServerSamplesTest(unittest.TestCase):
                 server_parity.server_samples(18181, "1,2", 2, self.CONFIG, 5.0)
 
 
+class ServerTerminationTest(unittest.TestCase):
+    def test_requests_carry_targets(self):
+        payload = {"tokens": [7], "finish_reason": "stop"}
+        for kwargs, expected in [
+            ({"stop": "7", "eos": -1}, b"&stop=7"),
+            ({"stop": None, "eos": 7}, b"&eos=7"),
+        ]:
+            with self.subTest(kwargs=kwargs):
+                with mock.patch.object(
+                        bench, "http_json",
+                        return_value=(0.1, payload)) as request:
+                    result = server_parity.server_termination(
+                        18181, "1,2", 1, 5.0, stream=False,
+                        speculative=False, **kwargs)
+                self.assertEqual(
+                    result, server_parity.TerminationResult([7], "stop"))
+                self.assertIn(expected, request.call_args.args[2])
+
+    def test_stream_request_reads_finish(self):
+        stream = bench.StreamResult(0.1, 0.05, [7], "eos", {})
+        with mock.patch.object(bench, "instinct_stream",
+                               return_value=stream) as request:
+            result = server_parity.server_termination(
+                18181, "1,2", 1, 5.0, stop=None, eos=7, stream=True,
+                speculative=False)
+        self.assertEqual(result, server_parity.TerminationResult([7], "eos"))
+        self.assertIn(b"&stream=1", request.call_args.args[2])
+
+
+class TerminationRequestsTest(unittest.TestCase):
+    def test_matrix_and_stop_csv(self):
+        with mock.patch.object(server_parity, "server_model_info",
+                               return_value={"vocab_size": 10}), \
+                mock.patch.object(
+                    server_parity, "server_termination",
+                    return_value=server_parity.TerminationResult([7], "stop")
+                ) as request:
+            results = server_parity.termination_requests(
+                18181, "1,2", 5.0, [4, 5, 7])
+        self.assertEqual(len(results), 12)
+        self.assertIn("speculative-stream/stop-eos", results)
+        # 0 is the first token outside the prefix, used as the never-firing
+        # first stop element.
+        self.assertEqual(request.call_args_list[0].kwargs["stop"], "0,7")
+        self.assertEqual(request.call_args_list[0].args[2], 3)
+
+
+class EvaluateTerminationTest(unittest.TestCase):
+    def make(self, stop_finish="stop", eos_finish="eos",
+             stop_eos_finish="eos", tokens=(4, 5, 7)):
+        return {
+            f"{transport}/{case}": server_parity.TerminationResult(
+                list(tokens),
+                {"stop": stop_finish, "eos": eos_finish,
+                 "stop-eos": stop_eos_finish}[case])
+            for transport, _, _ in server_parity.TERMINATION_TRANSPORTS
+            for case in ("stop", "eos", "stop-eos")
+        }
+
+    def test_all_cases_match(self):
+        result, passed = server_parity.evaluate_termination(
+            self.make(), [4, 5, 7])
+        self.assertTrue(passed)
+        self.assertEqual(result["cases"]["stream/stop-eos"]["finish_reason"],
+                         "eos")
+        self.assertEqual(result["expected_tokens"], [4, 5, 7])
+
+    def test_wrong_finish_reason_fails(self):
+        result, passed = server_parity.evaluate_termination(
+            self.make(stop_finish="max_tokens"), [4, 5, 7])
+        self.assertFalse(passed)
+        self.assertEqual(result["cases"]["nonstream/stop"]["status"], "fail")
+
+    def test_extra_token_fails(self):
+        _, passed = server_parity.evaluate_termination(
+            self.make(tokens=(4, 5, 7, 8)), [4, 5, 7])
+        self.assertFalse(passed)
+
+
 class EvaluateCacheTest(unittest.TestCase):
     STATS = {"prefill_cache_hits": 7, "prefill_cache_misses": 1,
              "prefill_cache_prefix_hits": 0, "prefill_cache_evictions": 0,

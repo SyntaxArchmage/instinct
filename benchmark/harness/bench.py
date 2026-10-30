@@ -829,6 +829,7 @@ def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
                   speculative: bool = False,
                   temperature: float = 0.0,
                   seed: int | None = None,
+                  stop: str | None = None,
                   sampling: dict | None = None) -> str:
     body = (f"tokens={tokens_csv}&max_new_tokens={max_new_tokens}"
             f"&temperature={temperature:g}&n={samples}")
@@ -836,6 +837,8 @@ def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
         body += f"&seed={seed}"
     if eos is not None:
         body += f"&eos={eos}"
+    if stop is not None:
+        body += f"&stop={stop}"
     if stream:
         body += "&stream=1"
     if speculative:
