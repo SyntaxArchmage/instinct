@@ -158,7 +158,7 @@ class SuiteParityTest(unittest.TestCase):
 
 
 class ParityArtifactTest(unittest.TestCase):
-    def test_loads_full_artifact(self):
+    def test_loads_matching_artifact(self):
         data = {
             "schema": "instinct-server-parity.v6",
             "status": "fail",
@@ -167,11 +167,31 @@ class ParityArtifactTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "artifact.json"
             bench.write_json(path, data)
-            self.assertEqual(bench.parity_artifact(path), data)
+            artifact, error = bench.parity_artifact(path, "fail")
+        self.assertEqual(artifact, data)
+        self.assertIsNone(error)
 
-    def test_missing_artifact_returns_none(self):
-        self.assertIsNone(bench.parity_artifact(
-            Path("/nonexistent/parity.json")))
+    def test_status_mismatch_is_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "artifact.json"
+            bench.write_json(path, {"status": "pass"})
+            artifact, error = bench.parity_artifact(path, "fail")
+        self.assertIsNone(artifact)
+        self.assertIn("status differs", error)
+
+    def test_non_object_is_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "artifact.json"
+            bench.write_json(path, ["not", "an", "object"])
+            artifact, error = bench.parity_artifact(path, "pass")
+        self.assertIsNone(artifact)
+        self.assertIn("not an object", error)
+
+    def test_missing_artifact_is_tolerated(self):
+        artifact, error = bench.parity_artifact(
+            Path("/nonexistent/parity.json"), "pass")
+        self.assertIsNone(artifact)
+        self.assertIsNone(error)
 
 
 class StatsTest(unittest.TestCase):

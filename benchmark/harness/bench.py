@@ -675,13 +675,18 @@ def parity_digest(suite: dict) -> str:
 
 
 # Opaque server_parity readout for a parity entry. Embedding the artifact keeps
-# parity.json self-contained (and inside its hash); a missing artifact is fine,
-# in which case the process exit code and log remain the verdict.
-def parity_artifact(path: Path):
+# parity.json self-contained (and inside its hash). A missing artifact is fine;
+# a present one must be an object whose status agrees with the process verdict.
+def parity_artifact(path: Path, status: str):
     try:
-        return read_json(path)
+        artifact = read_json(path)
     except BenchError:
-        return None
+        return None, None
+    if not isinstance(artifact, dict):
+        return None, "parity artifact is not an object"
+    if artifact.get("status") != status:
+        return None, "parity artifact status differs from the entry"
+    return artifact, None
 
 
 def validate_prompt(prompt: dict) -> None:
@@ -1842,9 +1847,14 @@ def command_parity(args) -> int:
             if error_text is not None:
                 record["error"] = error_text
             if kind == "server":
-                artifact = parity_artifact(artifact_path)
+                artifact, artifact_error = parity_artifact(artifact_path,
+                                                           status)
                 if artifact is not None:
                     record["artifact"] = artifact
+                if artifact_error is not None:
+                    status = "error"
+                    record["status"] = "error"
+                    record["error"] = artifact_error
             entries.append(record)
             if status != "pass":
                 stop = True
