@@ -35,6 +35,7 @@ target_link_libraries(instinct_runtime PRIVATE instinct_warnings)
 
 add_library(instinct_models STATIC
   models/qwen3.8-27b/config.cpp
+  models/qwen3.8-27b/chat_template.cpp
   models/qwen3.8-27b/full_attention.cpp
   models/qwen3.8-27b/swiglu_mlp.cpp
   models/qwen3.8-27b/gdn.cpp
@@ -140,6 +141,10 @@ if(BUILD_TESTING)
   add_executable(test_qwen38_config tests/unit/test_qwen38_config.cpp)
   target_link_libraries(test_qwen38_config PRIVATE instinct_models instinct_warnings)
   add_test(NAME models.qwen38_config COMMAND test_qwen38_config)
+
+  add_executable(test_qwen38_chat_template tests/unit/test_qwen38_chat_template.cpp)
+  target_link_libraries(test_qwen38_chat_template PRIVATE instinct_models instinct_warnings)
+  add_test(NAME models.qwen38_chat_template COMMAND test_qwen38_chat_template)
 
   add_executable(test_qwen38_attention tests/unit/test_qwen38_attention.cpp)
   target_link_libraries(test_qwen38_attention PRIVATE instinct_models instinct_warnings)
