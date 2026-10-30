@@ -156,8 +156,9 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                                   args.continuation_tokens).encode()
             else:
                 path = "/generate"
-                body = bench.generate_body(tokens, args.max_new_tokens,
-                                          args.n).encode()
+                body = bench.generate_body(
+                    tokens, args.max_new_tokens, args.n,
+                    temperature=1.0 if args.n > 1 else 0.0).encode()
             started = time.monotonic()
             status, response = bench.http_request(
                 f"http://127.0.0.1:{port}{path}", args.request_timeout_s, body)

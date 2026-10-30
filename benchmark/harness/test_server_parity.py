@@ -21,12 +21,16 @@ def fake_cli(directory: str) -> Path:
         "#!/usr/bin/env python3\n"
         "import struct, sys\n"
         "argv = sys.argv\n"
-        "tokens = argv[argv.index('--tokens-out') + 1]\n"
-        "open(tokens, 'wb').write(struct.pack('<3i', 4, 5, 6))\n"
+        "if '--tokens-out' in argv:\n"
+        "    tokens = argv[argv.index('--tokens-out') + 1]\n"
+        "    open(tokens, 'wb').write(struct.pack('<3i', 4, 5, 6))\n"
         "if '--score-out' in argv:\n"
         "    scores = argv[argv.index('--score-out') + 1]\n"
         "    open(scores, 'wb').write("
-        "struct.pack('<4f', -1.5, -2.5, -3.5, -4.5))\n")
+        "struct.pack('<4f', -1.5, -2.5, -3.5, -4.5))\n"
+        "if '--samples-out' in argv:\n"
+        "    samples = argv[argv.index('--samples-out') + 1]\n"
+        "    open(samples, 'wb').write(struct.pack('<4i', 1, 2, 3, 4))\n")
     path.chmod(0o755)
     return path
 
@@ -55,19 +59,31 @@ class CliDumpsTest(unittest.TestCase):
     def test_reads_tokens_and_slices_scores(self):
         with tempfile.TemporaryDirectory() as directory:
             fake = fake_cli(directory)
-            tokens, scores = server_parity.cli_dumps(
+            tokens, scores, samples = server_parity.cli_dumps(
                 fake, Path("model.gguf"), "1,2", 3, ["3,4", "5,6"], "cpu", 128,
                 30.0)
         self.assertEqual(tokens, [4, 5, 6])
         self.assertEqual(scores, [[-1.5, -2.5], [-3.5, -4.5]])
+        self.assertEqual(samples, [])
 
     def test_without_score_continuations(self):
         with tempfile.TemporaryDirectory() as directory:
             fake = fake_cli(directory)
-            tokens, scores = server_parity.cli_dumps(
+            tokens, scores, samples = server_parity.cli_dumps(
                 fake, Path("model.gguf"), "1,2", 3, [], "cpu", 128, 30.0)
         self.assertEqual(tokens, [4, 5, 6])
         self.assertEqual(scores, [])
+        self.assertEqual(samples, [])
+
+    def test_combined_run_slices_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = fake_cli(directory)
+            tokens, scores, samples = server_parity.cli_dumps(
+                fake, Path("model.gguf"), "1,2", 2, ["3,4", "5,6"], "cpu", 128,
+                30.0, samples=(2, 1.0, 0))
+        self.assertEqual(tokens, [4, 5, 6])
+        self.assertEqual(scores, [[-1.5, -2.5], [-3.5, -4.5]])
+        self.assertEqual(samples, [[1, 2], [3, 4]])
 
 
 class ServerTokensTest(unittest.TestCase):
@@ -121,6 +137,37 @@ class ServerScoresTest(unittest.TestCase):
             scores = server_parity.server_scores(
                 18181, "1,2", ["3,4", "5,6"], 5.0)
         self.assertEqual(scores, [[-1.0, -2.0], [-3.0, -4.0]])
+
+
+class ServerSamplesTest(unittest.TestCase):
+    def test_reads_sample_streams(self):
+        payload = {"results": [{"tokens": [1, 2]}, {"tokens": [3, 4]}]}
+        with mock.patch.object(bench, "http_json",
+                               return_value=(0.1, payload)):
+            streams = server_parity.server_samples(18181, "1,2", 2, 2, 1.0,
+                                                   0, 5.0)
+        self.assertEqual(streams, [[1, 2], [3, 4]])
+
+    def test_short_sample_fails(self):
+        payload = {"results": [{"tokens": [1]}, {"tokens": [3, 4]}]}
+        with mock.patch.object(bench, "http_json",
+                               return_value=(0.1, payload)):
+            with self.assertRaises(bench.BenchError):
+                server_parity.server_samples(18181, "1,2", 2, 2, 1.0, 0, 5.0)
+
+
+class EvaluateSamplesTest(unittest.TestCase):
+    def test_all_samples_must_match(self):
+        result, passed = server_parity.evaluate_samples(
+            [[1, 2], [3, 4]], [[1, 2], [3, 4]])
+        self.assertTrue(passed)
+        self.assertEqual(result["candidates"][1]["status"], "pass")
+
+    def test_mismatch_fails(self):
+        result, passed = server_parity.evaluate_samples(
+            [[1, 2], [3, 4]], [[1, 2], [3, 9]])
+        self.assertFalse(passed)
+        self.assertEqual(result["candidates"][1]["matched_prefix"], 1)
 
 
 class EvaluateScoresTest(unittest.TestCase):

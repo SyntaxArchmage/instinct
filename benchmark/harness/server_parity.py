@@ -61,45 +61,72 @@ def parse_f32(data: bytes) -> list[float]:
     return parse_vec(data, "f", "score stream")
 
 
+def cli_command(cli: Path, model: Path, tokens_csv: str, backend: str,
+                prefill_chunk: int) -> list[str]:
+    return [str(cli), "--model", str(model), "--tokens", tokens_csv,
+            "--backend", backend, "--prefill-chunk", str(prefill_chunk)]
+
+
+def run_cli(command: list[str], timeout_s: float) -> None:
+    result = subprocess.run(command, capture_output=True, text=True,
+                            timeout=timeout_s)
+    if result.returncode != 0:
+        bench.fail(f"instinct-cli failed ({result.returncode}): "
+                   f"{(result.stderr or result.stdout)[-400:]}",
+                   bench.EXIT_PARTIAL)
+
+
 def cli_dumps(cli: Path, model: Path, tokens_csv: str, max_new_tokens: int,
               continuation_csvs: list[str], backend: str, prefill_chunk: int,
-              timeout_s: float) -> tuple[list[int], list[list[float]]]:
+              timeout_s: float,
+              samples: tuple[int, float, int] | None = None
+              ) -> tuple[list[int], list[list[float]], list[list[int]]]:
     want_scores = bool(continuation_csvs)
     with tempfile.TemporaryDirectory() as directory:
         tokens_path = Path(directory) / "tokens.i32"
         scores_path = Path(directory) / "scores.f32"
-        command = [
-            str(cli), "--model", str(model), "--tokens", tokens_csv,
-            "--max-new-tokens", str(max_new_tokens), "--eos", "-1",
-            "--tokens-out", str(tokens_path),
-        ]
+        samples_path = Path(directory) / "samples.i32"
+        command = (cli_command(cli, model, tokens_csv, backend, prefill_chunk)
+                   + ["--max-new-tokens", str(max_new_tokens), "--eos", "-1",
+                      "--tokens-out", str(tokens_path)])
         for continuation in continuation_csvs:
             command += ["--score", continuation]
         if want_scores:
             command += ["--score-out", str(scores_path)]
-        command += ["--backend", backend, "--prefill-chunk",
-                    str(prefill_chunk)]
-        result = subprocess.run(command, capture_output=True, text=True,
-                                timeout=timeout_s)
-        if result.returncode != 0:
-            bench.fail(f"instinct-cli failed ({result.returncode}): "
-                       f"{(result.stderr or result.stdout)[-400:]}",
-                       bench.EXIT_PARTIAL)
+        if samples is not None:
+            group, temperature, seed = samples
+            command += ["--samples", str(group), "--temperature",
+                        str(temperature), "--seed", str(seed),
+                        "--samples-out", str(samples_path)]
+        # One process/model load serves the greedy reference, the per-candidate
+        # score frames, and the group-sampling streams.
+        run_cli(command, timeout_s)
         tokens = parse_i32(tokens_path.read_bytes())
-        if not want_scores:
-            return tokens, []
-        values = parse_f32(scores_path.read_bytes())
-    lengths = [len(bench.parse_csv_tokens(continuation))
-               for continuation in continuation_csvs]
-    if len(values) != sum(lengths):
-        bench.fail(f"instinct-cli returned {len(values)} scores for "
-                   f"{sum(lengths)} continuation tokens", bench.EXIT_PARTIAL)
-    frames = []
-    offset = 0
-    for length in lengths:
-        frames.append(values[offset:offset + length])
-        offset += length
-    return tokens, frames
+        values = parse_f32(scores_path.read_bytes()) if want_scores else []
+        sample_values = (parse_i32(samples_path.read_bytes())
+                         if samples is not None else [])
+    frames: list[list[float]] = []
+    if want_scores:
+        lengths = [len(bench.parse_csv_tokens(continuation))
+                   for continuation in continuation_csvs]
+        if len(values) != sum(lengths):
+            bench.fail(f"instinct-cli returned {len(values)} scores for "
+                       f"{sum(lengths)} continuation tokens",
+                       bench.EXIT_PARTIAL)
+        offset = 0
+        for length in lengths:
+            frames.append(values[offset:offset + length])
+            offset += length
+    sample_streams: list[list[int]] = []
+    if samples is not None:
+        group = samples[0]
+        if len(sample_values) != group * max_new_tokens:
+            bench.fail(f"instinct-cli wrote {len(sample_values)} sample tokens "
+                       f"for {group} x {max_new_tokens}", bench.EXIT_PARTIAL)
+        sample_streams = [
+            sample_values[index * max_new_tokens:(index + 1) * max_new_tokens]
+            for index in range(group)]
+    return tokens, frames, sample_streams
 
 
 def server_tokens(port: int, tokens_csv: str, max_new_tokens: int,
@@ -132,6 +159,45 @@ def server_scores(port: int, tokens_csv: str,
     if any(result.get("cancelled") for result in results):
         bench.fail("/score was cancelled", bench.EXIT_PARTIAL)
     return [result["logprobs"] for result in results]
+
+
+def server_samples(port: int, tokens_csv: str, max_new_tokens: int,
+                   samples: int, temperature: float, seed: int,
+                   timeout_s: float) -> list[list[int]]:
+    body = bench.parity_samples_body(tokens_csv, max_new_tokens, samples,
+                                     temperature, seed)
+    _, payload = bench.http_json(
+        f"http://127.0.0.1:{port}/generate", timeout_s, body)
+    results = payload.get("results") or []
+    if len(results) != samples:
+        bench.fail(f"/generate returned {len(results)} samples for {samples}",
+                   bench.EXIT_PARTIAL)
+    streams = [result["tokens"] for result in results]
+    if any(len(stream) != max_new_tokens for stream in streams):
+        bench.fail("/generate sample length differs from max_new_tokens",
+                   bench.EXIT_PARTIAL)
+    return streams
+
+
+def evaluate_samples(server_streams: list[list[int]],
+                     cli_streams: list[list[int]]) -> tuple[dict, bool]:
+    candidates = []
+    passed = True
+    for index, (server, cli) in enumerate(zip(server_streams, cli_streams)):
+        prefix = bench.matched_prefix(server, cli)
+        candidate_passed = server == cli
+        passed = passed and candidate_passed
+        candidates.append({
+            "index": index,
+            "matched_prefix": prefix,
+            "status": "pass" if candidate_passed else "fail",
+            "actual": server,
+            "expected": cli,
+        })
+    return {
+        "status": "pass" if passed else "fail",
+        "candidates": candidates,
+    }, passed
 
 
 def as_f32(value: float) -> float:
@@ -220,6 +286,10 @@ def main(argv=None) -> int:
     parser.add_argument("--prefill-chunk", type=int, default=128)
     parser.add_argument("--score-continuation", action="append", default=[],
                         help="continuation token IDs (repeatable) for /score")
+    parser.add_argument("--samples", type=int, default=0,
+                        help="group sampling n (0 disables)")
+    parser.add_argument("--samples-temperature", type=float, default=1.0)
+    parser.add_argument("--samples-seed", type=int, default=0)
     parser.add_argument("--port", type=int, default=0,
                         help="server port; 0 picks a free port")
     parser.add_argument("--startup-timeout-s", type=float, default=180.0)
@@ -229,6 +299,13 @@ def main(argv=None) -> int:
     for name in ("prompt_tokens", "max_new_tokens", "prefill_chunk"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.samples != 0:
+        if args.samples < 2:
+            parser.error("--samples must be 0 or >= 2")
+        if args.samples_temperature <= 0:
+            parser.error("--samples-temperature must be positive")
+        if args.samples_seed < 0:
+            parser.error("--samples-seed must be non-negative")
     server_binary = args.engine_build / "inference" / "instinct-server"
     cli_binary = args.engine_build / "inference" / "instinct-cli"
     for binary in (server_binary, cli_binary):
@@ -265,7 +342,7 @@ def main(argv=None) -> int:
         process, log_path = bench.start_server(
             command, port, args.startup_timeout_s, "instinct-server-")
         try:
-            server_samples = {
+            server_streams = {
                 name: server_tokens(port, tokens_csv, args.max_new_tokens,
                                     args.request_timeout_s, stream,
                                     speculative)
@@ -279,22 +356,33 @@ def main(argv=None) -> int:
             server_batch = (server_scores(port, tokens_csv, score_csvs,
                                           args.request_timeout_s)
                             if len(score_csvs) > 1 else None)
+            group_streams = (server_samples(
+                port, tokens_csv, args.max_new_tokens, args.samples,
+                args.samples_temperature, args.samples_seed,
+                args.request_timeout_s) if args.samples else None)
         finally:
             bench.stop_server(process)
-        cli_stream, cli_candidates = cli_dumps(
+        cli_stream, cli_candidates, cli_group = cli_dumps(
             cli_binary, args.model, tokens_csv, args.max_new_tokens,
             score_csvs, args.backend, args.prefill_chunk,
-            args.request_timeout_s)
+            args.request_timeout_s,
+            samples=((args.samples, args.samples_temperature,
+                      args.samples_seed) if args.samples else None))
         mtp_modes = {name for name, _, speculative in TRANSPORTS if speculative}
-        modes, passed = evaluate_transports(server_samples, cli_stream,
+        modes, passed = evaluate_transports(server_streams, cli_stream,
                                             args.max_new_tokens, mtp_modes)
         score_result = None
         if score_csvs and passed:
             score_result, score_passed = evaluate_score_run(
                 server_logprobs, server_batch, cli_candidates)
             passed = passed and score_passed
+        samples_result = None
+        if args.samples and passed:
+            samples_result, samples_passed = evaluate_samples(
+                group_streams, cli_group)
+            passed = passed and samples_passed
         result = {
-            "schema": "instinct-server-parity.v6",
+            "schema": "instinct-server-parity.v7",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -312,6 +400,11 @@ def main(argv=None) -> int:
         }
         if score_result is not None:
             result["score"] = score_result
+        if samples_result is not None:
+            samples_result["n"] = args.samples
+            samples_result["temperature"] = args.samples_temperature
+            samples_result["seed"] = args.samples_seed
+            result["samples"] = samples_result
         out = args.out or (bench.DEFAULT_RESULTS /
                            f"server-parity-{bench.utc_stamp()}.json")
         bench.write_json(out, result)
@@ -335,6 +428,11 @@ def main(argv=None) -> int:
                 text += (f" batch={batch['max_abs_diff']} "
                          f"{batch['status']}")
             print(text)
+    if samples_result is not None:
+        for candidate in samples_result["candidates"]:
+            print(f"  sample[{candidate['index']}]: matched_prefix "
+                  f"{candidate['matched_prefix']}/{args.max_new_tokens} "
+                  f"{candidate['status']}")
     return bench.EXIT_OK if passed else bench.EXIT_REGRESSION
 
 

@@ -148,6 +148,11 @@
               "count": 8
             }
           ]
+        },
+        "samples": {
+          "n": 2,
+          "temperature": 1.0,
+          "seed": 0
         }
       }
     ]

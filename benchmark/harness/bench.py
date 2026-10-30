@@ -660,6 +660,8 @@ def load_suite(path: Path) -> dict:
                          f"prefill_chunk")
                 if "score" in entry:
                     validate_score(entry.get("id"), entry["score"])
+                if "samples" in entry:
+                    validate_samples(entry.get("id"), entry["samples"])
     return data
 
 
@@ -729,6 +731,19 @@ def validate_score(entry_id, score) -> None:
         validate_prompt(continuation)
 
 
+def validate_samples(entry_id, samples) -> None:
+    if not isinstance(samples, dict):
+        fail(f"server parity entry {entry_id} has invalid samples")
+    if not isinstance(samples.get("n"), int) or samples["n"] < 2:
+        fail(f"server parity entry {entry_id} needs samples.n >= 2")
+    temperature = samples.get("temperature")
+    if (not isinstance(temperature, (int, float))
+            or isinstance(temperature, bool) or temperature <= 0):
+        fail(f"server parity entry {entry_id} needs positive temperature")
+    if not isinstance(samples.get("seed"), int) or samples["seed"] < 0:
+        fail(f"server parity entry {entry_id} needs a non-negative seed")
+
+
 def prompt_tokens(prompt: dict) -> list[int]:
     kind = prompt.get("kind")
     if kind == "range":
@@ -774,9 +789,13 @@ def matched_prefix(left: list[int], right: list[int]) -> int:
 # (the server does not percent-decode).
 def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
                   eos: int | None = None, stream: bool = False,
-                  speculative: bool = False) -> str:
+                  speculative: bool = False,
+                  temperature: float = 0.0,
+                  seed: int | None = None) -> str:
     body = (f"tokens={tokens_csv}&max_new_tokens={max_new_tokens}"
-            f"&temperature={1 if samples > 1 else 0}&n={samples}")
+            f"&temperature={temperature:g}&n={samples}")
+    if seed is not None:
+        body += f"&seed={seed}"
     if eos is not None:
         body += f"&eos={eos}"
     if stream:
@@ -793,6 +812,15 @@ def parity_generate_body(tokens_csv: str, max_new_tokens: int,
                          speculative: bool = False) -> bytes:
     return generate_body(tokens_csv, max_new_tokens, 1, eos=-1,
                          stream=stream, speculative=speculative).encode()
+
+
+# Group-sampling parity request. EOS stays disabled so every sample is exactly
+# max_new_tokens long, which is what lets the harness slice the CLI's
+# concatenated dump.
+def parity_samples_body(tokens_csv: str, max_new_tokens: int, samples: int,
+                        temperature: float, seed: int) -> bytes:
+    return generate_body(tokens_csv, max_new_tokens, samples, eos=-1,
+                         temperature=temperature, seed=seed).encode()
 
 
 def median_mad(values: list[float]) -> dict:
@@ -1813,6 +1841,13 @@ def command_parity(args) -> int:
                             "--score-continuation",
                             token_csv(prompt_tokens(continuation)),
                         ]
+                if "samples" in entry:
+                    samples = entry["samples"]
+                    command += [
+                        "--samples", str(samples["n"]),
+                        "--samples-temperature", str(samples["temperature"]),
+                        "--samples-seed", str(samples["seed"]),
+                    ]
             log_path = log_dir / f"{entry['id']}.log"
             try:
                 result = subprocess.run(command, env=env, text=True,

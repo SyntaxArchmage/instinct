@@ -42,6 +42,7 @@ struct RunOptions {
     bool stream = false;
     const char* logits_out = nullptr;
     const char* tokens_out = nullptr;
+    const char* samples_out = nullptr;
     const char* benchmark_json = nullptr;
     long benchmark_steps = 0;
     bool speculative = false;
@@ -79,6 +80,8 @@ void usage() {
         "  --backend cpu|cuda   default cpu\n"
         "  --max-new-tokens N   default 1\n"
         "  --samples N          independent samples (default 1)\n"
+        "  --samples-out FILE   write concatenated sample tokens as i32\n"
+        "                       (shares the run with --tokens-out/--score)\n"
         "  --temperature T      default 0 (greedy)\n"
         "  --top-k K            default 0 (disabled)\n"
         "  --top-p P            default 1 (disabled)\n"
@@ -347,10 +350,6 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
         }
         return true;
     };
-    if (!options.score_continuations.empty() &&
-        options.tokens_out == nullptr) {
-        return run_scoring() ? 0 : 1;
-    }
     if (options.logits_out != nullptr) {
         // Same chunked-prefill path as generation, so parity runs cover the
         // KV/GDN state continuation. Only the final chunk computes logits.
@@ -392,19 +391,49 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
                     instinct::frontend::finish_reason_name(result.finish_reason));
     };
     if (options.samples > 1) {
+        // --tokens-out pins the canonical dump to greedy; the group run keeps
+        // the requested sampling and seeds sample i with seed + i.
+        instinct::frontend::GenerateRequest sample_request = request;
+        sample_request.sampling = sampling_params(options);
         const auto results = instinct::frontend::generate_samples(
-            model, request, static_cast<int>(options.samples), &error);
+            model, sample_request, static_cast<int>(options.samples), &error);
         if (!results) {
             std::fprintf(stderr, "generate: %s\n", error.c_str());
             return 1;
         }
-        print_ids("prompt", tokens);
-        std::printf("\n");
-        for (std::size_t i = 0; i < results->size(); ++i) {
-            std::printf("sample %zu:\n", i);
-            print_result((*results)[i]);
+        if (options.samples_out == nullptr) {
+            print_ids("prompt", tokens);
+            std::printf("\n");
+            for (std::size_t i = 0; i < results->size(); ++i) {
+                std::printf("sample %zu:\n", i);
+                print_result((*results)[i]);
+            }
+            return 0;
         }
-        return 0;
+        std::vector<std::int32_t> dump;
+        for (const auto& result : *results) {
+            if (result.tokens.size() !=
+                static_cast<std::size_t>(options.max_new_tokens)) {
+                std::fprintf(stderr,
+                             "error: sample length differs from "
+                             "max_new_tokens\n");
+                return 1;
+            }
+            dump.insert(dump.end(), result.tokens.begin(), result.tokens.end());
+        }
+        if (!write_raw(options.samples_out, dump.data(),
+                       dump.size() * sizeof(std::int32_t))) {
+            return 1;
+        }
+        // Without a canonical dump to follow, the group run is the whole
+        // request; otherwise fall through and share this process/model load.
+        if (options.tokens_out == nullptr &&
+            options.score_continuations.empty()) {
+            return 0;
+        }
+    }
+    if (!options.score_continuations.empty() && options.tokens_out == nullptr) {
+        return run_scoring() ? 0 : 1;
     }
     const auto print_step = [](const instinct::frontend::StepResult& step) {
         std::printf("stream: %d %.6f%s\n", step.token, step.logprob,
@@ -498,6 +527,9 @@ int main(int argc, char** argv) {
                             &options.samples)) {
                 return invalid();
             }
+        } else if (std::strcmp(option, "--samples-out") == 0) {
+            options.samples_out = value();
+            if (options.samples_out == nullptr) return invalid();
         } else if (std::strcmp(option, "--temperature") == 0) {
             if (!parse_double(value(), 0.0, 1e6, &options.temperature)) {
                 return invalid();
@@ -612,13 +644,22 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: --logits-out and --tokens-out are exclusive\n");
         return 2;
     }
+    // --samples-out turns group sampling into a reference dump that shares the
+    // one CLI process (and model load) with --tokens-out/--score. --tokens-out
+    // still pins the canonical dump to greedy; the group run keeps the
+    // requested sampling.
+    const bool group_dumps =
+        options.samples > 1 && options.samples_out != nullptr;
     if (options.samples > 1 &&
-        (options.stream || options.tokens_out != nullptr ||
-         options.logits_out != nullptr || options.benchmark_steps > 0 ||
-         options.speculative)) {
+        (options.stream || options.logits_out != nullptr ||
+         options.benchmark_steps > 0 || options.speculative ||
+         (!group_dumps &&
+          (options.tokens_out != nullptr ||
+           !options.score_continuations.empty())))) {
         std::fprintf(stderr,
                      "error: --samples > 1 is exclusive with "
-                     "--stream/--tokens-out/--logits-out/--benchmark/--speculative\n");
+                     "--stream/--logits-out/--benchmark/--speculative, and with "
+                     "--tokens-out/--score unless --samples-out is used\n");
         return 2;
     }
     if (options.samples > 1 &&
@@ -626,23 +667,42 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: --samples > 1 requires --temperature > 0\n");
         return 2;
     }
+    if (options.samples_out != nullptr) {
+        if (options.samples <= 1) {
+            std::fprintf(stderr,
+                         "error: --samples-out requires --samples > 1\n");
+            return 2;
+        }
+        if (!eos_set || options.eos_token != -1) {
+            std::fprintf(stderr,
+                         "error: --samples-out requires --eos -1\n");
+            return 2;
+        }
+        if (!options.stop_ids.empty()) {
+            std::fprintf(stderr,
+                         "error: --samples-out is exclusive with --stop-ids\n");
+            return 2;
+        }
+    }
     if (options.score_out != nullptr && options.score_continuations.empty()) {
         std::fprintf(stderr, "error: --score-out requires --score\n");
         return 2;
     }
     // Scoring reads the raw distribution, so it rejects output/sampling modes
     // it cannot honor. With --tokens-out, generation knobs are owned by the
-    // canonical tokens-out rules below; without it, score-only stays strict.
+    // canonical tokens-out rules below; with --samples-out the sampling knobs
+    // belong to the group run.
     if (!options.score_continuations.empty()) {
-        if (options.stream || options.samples != 1 ||
+        if (options.stream || (options.samples != 1 && !group_dumps) ||
             options.logits_out != nullptr || options.benchmark_steps > 0 ||
-            !instinct::frontend::is_greedy(sampling_params(options))) {
+            (!group_dumps &&
+             !instinct::frontend::is_greedy(sampling_params(options)))) {
             std::fprintf(stderr,
                          "error: --score rejects stream, grouped samples, "
                          "logits/benchmark output, and non-greedy sampling\n");
             return 2;
         }
-        if (options.tokens_out == nullptr &&
+        if (options.tokens_out == nullptr && !group_dumps &&
             (options.speculative || options.seed != 0 ||
              !options.stop_ids.empty() || options.max_new_tokens != 1 ||
              eos_set)) {
@@ -656,11 +716,13 @@ int main(int argc, char** argv) {
     // knobs that only matter for sampling are rejected rather than ignored.
     // Penalties are intentionally allowed: the dump uses the same chain as
     // serving (see run_cli). Logit bias is rejected because llama-logits has no
-    // bias option yet, so the reference could not match it.
+    // bias option yet, so the reference could not match it. With --samples-out
+    // the sampling knobs feed the group run instead of being ignored.
     if (options.tokens_out != nullptr &&
-        (options.stream || options.seed != 0 ||
-         !instinct::frontend::is_greedy_truncation(sampling_params(options)) ||
-         !options.logit_bias.empty())) {
+        (options.stream || !options.logit_bias.empty() ||
+         (!group_dumps &&
+          (options.seed != 0 ||
+           !instinct::frontend::is_greedy_truncation(sampling_params(options)))))) {
         std::fprintf(stderr,
                      "error: --tokens-out rejects sampling, seed and logit-bias "
                      "options\n");

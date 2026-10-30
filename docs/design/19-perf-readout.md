@@ -188,8 +188,11 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   同一次进程里用 `--tokens-out` 产出 generation reference、用重复 `--score` 为
   每个候选输出 headerless f32（按 continuation 长度切分）；每个候选的 single 与
   batch `/score` 都直接对 CLI frame 比较（JSON 值 cast 回 f32 后逐值相等），
-  readout 按候选记录 `single`/`batch`。它作为 parity 的第一个 kind 执行，verdict
-  汇总进 `parity.json`；server entry 还嵌入该 readout（若已生成且 status 与 entry
+  readout 按候选记录 `single`/`batch`。`samples` 配置让同一次 CLI 调用用
+  `--samples-out` 跑 group sampling、server 用同组 `n/temperature/seed`，逐
+  sample 比较 token 流（与 tokens/score dump 共享进程与 model load）。它作为
+  parity 的第一个 kind 执行，verdict 汇总进
+  `parity.json`；server entry 还嵌入该 readout（若已生成且 status 与 entry
   一致；不一致时 entry 记 error），归因内容随 parity.json 一起进入 hash/store。
   它是 deterministic check，但仍沿用 parity step 的 main blocking / PR advisory
   策略，不单独定义第二种 blocking class。

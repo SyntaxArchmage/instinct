@@ -165,6 +165,15 @@ class SuiteParityTest(unittest.TestCase):
             with self.assertRaises(bench.BenchError):
                 bench.load_suite(path)
 
+    def test_server_samples_require_group(self):
+        suite = bench.read_json(bench.DEFAULT_SUITE)
+        suite["parity"]["server"][0]["samples"]["n"] = 1
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "suite.json"
+            bench.write_json(path, suite)
+            with self.assertRaises(bench.BenchError):
+                bench.load_suite(path)
+
 
 def make_parity():
     return {
