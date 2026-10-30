@@ -101,11 +101,13 @@ model plan/kernel config artifact，`config_sha256` 暂时哈希 backend/measure
 真正 plan hash 是后续项。测量后写 `run.json`，记录 `manifest_sha256`、per-case
 samples/stats、purpose/case subset、errors 与 status。
 
-`contract/schema/` 目前有 `run-manifest.v1`、`instinct-benchmark.v1` 与
-`eval-result.v1`；前两者由 bench.py 校验，`eval-result.v1` 由
-`rsi/inference/record_run.py` 写出。bench.py 内置一个 draft-07 子集校验器
+`contract/schema/` 目前有 `run-manifest.v1`、`instinct-benchmark.v1`、
+`eval-result.v1` 与 `readout-parity.v1`；前三者分别由 bench.py / record_run.py
+写出或校验，`readout-parity.v1` 由 bench.py 在写出前和读取 `--parity` 时校验。
+bench.py 内置一个 draft-07 子集校验器
 （type/const/enum/required/properties/items/additionalProperties、minLength/
 maxLength/pattern/minimum/minItems/maxItems），不引入 `jsonschema` 依赖。
+readout-parity schema 是 open 的（未声明字段允许），与 07 的「同版本只增不改」一致。
 
 ### 4. baseline 与 gate
 
@@ -245,9 +247,10 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   足够）；更长 prompt 下的 budget 区分、warmup/repeat 分层与默认值冻结仍未做。
 - eval-result 驱动的自动 promote/rollback 状态机、`Eval-Run:` commit trailer，以及
   候选 config 的写入/回滚。
-- `readout-run.v1` / `readout-gate.v1` / `readout-parity.v1` 目前是 benchmark 私有
-  格式，只在 record_run 中做 version/关键字段检查；是否把它们也纳入 `contract/`
-  仍未定。
+- `readout-parity.v1` 已纳入 `contract/schema/`，`bench.py parity` 在写出前校验，
+  `--parity` 的读取点（run/gate）也经 `read_parity` 校验；schema 是 open 的，新增
+  字段不升版本。`readout-run.v1` / `readout-gate.v1` 仍是 benchmark 私有格式，只在
+  record_run 中做 version/关键字段检查，是否一并纳入 `contract/` 仍未定。
 - parity 的结构化 metric（复用 benchmark-tool 的 KL/top-k/margin），当前只记录
   exit code + 原始 log。
 - engine 还没有可哈希的 model plan/kernel config artifact；manifest 的

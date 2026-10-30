@@ -258,10 +258,11 @@ pass。suite entry 配置 `score` 时要求 ≥2 个 continuation：每个 parit
 headerless f32，harness 按各 continuation 的 token 数切分。每个候选的 single
 `/score` 与 batch `/score` 结果都直接对该 CLI frame cast 回 f32 后逐值比较，
 readout 的 `score.candidates[i]` 分别记录 `single`/`batch` 归因。两者来自同一个
-`--engine-build`，不受 cross-implementation reference margin 影响。它由 `bench.py parity` 作为 `server` entry 执行，
-verdict 并入 `parity.json`（`status` 汇总），因此现有 `--parity` → gate →
-`record_run.py` 链路会消费它；CI 沿用 parity step 的 PR advisory / main blocking
-策略。readout 写 `status=pass|fail`、`transports`（四路各自 matched_prefix、
+`--engine-build`，不受 cross-implementation reference margin 影响。它由
+`bench.py parity` 作为 `server` entry 执行，verdict 并入 `parity.json`（写出前与
+读取 `--parity` 时都按 `contract/schema/readout-parity.v1.json` 校验），因此现有
+`--parity` → gate → `record_run.py` 链路会消费它；CI 沿用 parity step 的 PR
+advisory / main blocking 策略。readout 写 `status=pass|fail`、`transports`（四路各自 matched_prefix、
 token 流与 speculative counters）、`score.candidates`（每个候选的 single/batch
 比较）及 CLI 流，单独运行时 mismatch 返回 `EXIT_REGRESSION`（1）。`parity.json`
 的 server entry 额外嵌入该 readout（若已生成，且其 `status` 与 entry 一致；否则

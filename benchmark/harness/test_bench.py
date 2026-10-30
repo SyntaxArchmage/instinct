@@ -42,6 +42,16 @@ def make_case(case_id="ctx-1024", *, prefill=1000.0, decode=60.0,
     }
 
 
+def make_code(dirty=False):
+    return {"commit": "c" * 40, "dirty": dirty, "diff_sha256": None}
+
+
+def make_build():
+    return {"cli_path": "cli", "cli_sha256": "e" * 64,
+            "cmake_build_type": "Release", "cuda_arch": "90",
+            "compiler": "clang"}
+
+
 def make_run(case=None, *, dirty=False, tier="smoke", purpose="measure",
              run_id="20261029T000000Z-abc123def456-aabbcc"):
     case = case or make_case()
@@ -54,14 +64,12 @@ def make_run(case=None, *, dirty=False, tier="smoke", purpose="measure",
         "suite": {"id": "qwen38-27b-q4_0", "version": 1, "tier": tier,
                   "sha256": "b" * 64, "file_sha256": "9" * 64,
                   "parity_sha256": "a" * 64},
-        "code": {"commit": "c" * 40, "dirty": dirty, "diff_sha256": None},
+        "code": make_code(dirty),
         "model": {"path": "model.gguf", "sha256": "d" * 64, "bytes": 1},
         "backend": "cuda",
         "measurement": {"kind": "cold-process", "reps": 3, "warmup": 0,
                         "prefill_chunk": 128},
-        "build": {"cli_path": "cli", "cli_sha256": "e" * 64,
-                  "cmake_build_type": "Release", "cuda_arch": "90",
-                  "compiler": "clang"},
+        "build": make_build(),
         "hardware": {"cpu": "cpu", "os": "linux", "cuda_visible_devices": "1",
                      "gpus": [{
             "index": 1, "name": "H800", "uuid": "GPU-1", "driver": "590",
@@ -96,9 +104,7 @@ def make_baseline(case=None, *, tier="smoke"):
         "backend": "cuda",
         "measurement": {"kind": "cold-process", "reps": 3, "warmup": 0,
                         "prefill_chunk": 128},
-        "build": {"cli_path": "cli", "cli_sha256": "e" * 64,
-                  "cmake_build_type": "Release", "cuda_arch": "90",
-                  "compiler": "clang"},
+        "build": make_build(),
         "hardware": {"cpu": "cpu", "os": "linux", "cuda_visible_devices": "1",
                      "gpus": [{
             "index": 1, "name": "H800", "uuid": "GPU-1", "driver": "590",
@@ -155,6 +161,56 @@ class SuiteParityTest(unittest.TestCase):
             bench.write_json(path, suite)
             with self.assertRaises(bench.BenchError):
                 bench.load_suite(path)
+
+
+def make_parity():
+    return {
+        "schema": "readout-parity.v1",
+        "created_at": "2026-10-30T00:00:00Z",
+        "suite": {"id": "suite", "version": 1, "file_sha256": "a" * 64,
+                  "parity_sha256": "b" * 64},
+        "model_sha256": "c" * 64,
+        "backend": "cuda",
+        "code": make_code(),
+        "build": make_build(),
+        "bench_build": "build",
+        "status": "ok",
+        "entries": [{"id": "server-64", "kind": "server", "status": "pass",
+                     "log": "log", "exit_code": 0,
+                     "artifact": {"status": "pass"}}],
+    }
+
+
+class ParitySchemaTest(unittest.TestCase):
+    def test_valid_payload(self):
+        bench.validate_parity(make_parity())
+
+    def test_additive_fields_allowed(self):
+        payload = make_parity()
+        payload["extra"] = 1
+        payload["entries"][0]["extra"] = 1
+        bench.validate_parity(payload)
+
+    def test_wrong_type_fails(self):
+        payload = make_parity()
+        payload["suite"]["version"] = 0
+        with self.assertRaises(bench.BenchError):
+            bench.validate_parity(payload)
+
+    def test_missing_required_fails(self):
+        payload = make_parity()
+        del payload["status"]
+        with self.assertRaises(bench.BenchError):
+            bench.validate_parity(payload)
+
+    def test_read_parity_validates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "parity.json"
+            bench.write_json(path, make_parity())
+            self.assertEqual(bench.read_parity(path), make_parity())
+            bench.write_json(path, {"schema": "readout-parity.v1"})
+            with self.assertRaises(bench.BenchError):
+                bench.read_parity(path)
 
 
 class ParityArtifactTest(unittest.TestCase):

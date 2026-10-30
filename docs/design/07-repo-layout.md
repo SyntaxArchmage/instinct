@@ -22,7 +22,8 @@ instinct/
 │   │   ├── rollout-record.v1.json
 │   │   ├── adapter.v1.json
 │   │   ├── run-manifest.v1.json
-│   │   └── eval-result.v1.json
+│   │   ├── eval-result.v1.json
+│   │   └── readout-parity.v1.json
 │   ├── cpp/include/instinct/contract/   # 生成的 C++ 绑定
 │   └── python/instinct_contract/        # 生成的 Python 绑定
 │

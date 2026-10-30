@@ -1,0 +1,136 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "readout-parity.v1.json",
+  "title": "instinct parity readout v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "created_at",
+    "suite",
+    "model_sha256",
+    "backend",
+    "code",
+    "build",
+    "bench_build",
+    "status",
+    "entries"
+  ],
+  "properties": {
+    "schema": {
+      "const": "readout-parity.v1"
+    },
+    "created_at": {
+      "type": "string",
+      "minLength": 20
+    },
+    "suite": {
+      "type": "object",
+      "required": ["id", "version", "file_sha256", "parity_sha256"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "file_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "parity_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "model_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "backend": {
+      "type": "string",
+      "minLength": 1
+    },
+    "code": {
+      "type": "object",
+      "required": ["commit", "dirty"],
+      "properties": {
+        "commit": {
+          "type": ["string", "null"]
+        },
+        "dirty": {
+          "type": "boolean"
+        },
+        "diff_sha256": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "required": ["cli_path", "cli_sha256", "cmake_build_type",
+                   "cuda_arch", "compiler"],
+      "properties": {
+        "cli_path": {
+          "type": "string"
+        },
+        "cli_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "cmake_build_type": {
+          "type": ["string", "null"]
+        },
+        "cuda_arch": {
+          "type": ["string", "null"]
+        },
+        "compiler": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "bench_build": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "type": "string",
+      "description": "ok | failed"
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "status", "log"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "type": "string",
+            "description": "server | logits | generation"
+          },
+          "status": {
+            "type": "string",
+            "description": "pass | fail | error"
+          },
+          "exit_code": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "string"
+          },
+          "log": {
+            "type": "string"
+          },
+          "artifact": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  }
+}

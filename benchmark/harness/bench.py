@@ -48,6 +48,7 @@ DEFAULT_SERVER = ROOT / "build-cuda-release" / "inference" / "instinct-server"
 MODEL_HASH_CACHE = ROOT / "benchmark" / "results" / ".cache" / "model-sha256.json"
 MANIFEST_SCHEMA_PATH = ROOT / "contract" / "schema" / "run-manifest.v1.json"
 BENCH_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-benchmark.v1.json"
+PARITY_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-parity.v1.json"
 
 SUITE_SCHEMA = "readout-suite.v1"
 BENCH_SCHEMA = "instinct-benchmark.v1"
@@ -881,29 +882,41 @@ def _validate(value, schema: dict, path: str, errors: list[str]) -> None:
                 _validate(item, schema["items"], f"{path}[{index}]", errors)
 
 
-_MANIFEST_SCHEMA = None
-_BENCH_SCHEMA = None
+_SCHEMA_CACHE = {}
+
+
+def _schema(path: Path) -> dict:
+    schema = _SCHEMA_CACHE.get(path)
+    if schema is None:
+        schema = read_json(path)
+        _SCHEMA_CACHE[path] = schema
+    return schema
+
+
+def _validate_doc(payload, schema_path: Path, label: str,
+                  code: int = EXIT_USAGE) -> None:
+    errors: list[str] = []
+    _validate(payload, _schema(schema_path), label, errors)
+    if errors:
+        fail(f"{label} schema errors: " + "; ".join(errors[:5]), code)
 
 
 def validate_benchmark(payload: dict) -> None:
-    global _BENCH_SCHEMA
-    if _BENCH_SCHEMA is None:
-        _BENCH_SCHEMA = read_json(BENCH_SCHEMA_PATH)
-    errors: list[str] = []
-    _validate(payload, _BENCH_SCHEMA, "benchmark", errors)
-    if errors:
-        fail("benchmark schema errors: " + "; ".join(errors[:5]))
+    _validate_doc(payload, BENCH_SCHEMA_PATH, "benchmark")
 
 
 def validate_manifest(manifest: dict) -> None:
-    global _MANIFEST_SCHEMA
-    if _MANIFEST_SCHEMA is None:
-        _MANIFEST_SCHEMA = read_json(MANIFEST_SCHEMA_PATH)
-    schema = _MANIFEST_SCHEMA
-    errors: list[str] = []
-    _validate(manifest, schema, "manifest", errors)
-    if errors:
-        fail("manifest schema errors: " + "; ".join(errors[:5]), EXIT_PARTIAL)
+    _validate_doc(manifest, MANIFEST_SCHEMA_PATH, "manifest", EXIT_PARTIAL)
+
+
+def validate_parity(payload: dict) -> None:
+    _validate_doc(payload, PARITY_SCHEMA_PATH, "parity", EXIT_PARTIAL)
+
+
+def read_parity(path: Path) -> dict:
+    payload = read_json(path)
+    validate_parity(payload)
+    return payload
 
 
 def manifest_for(args, suite, tier_sha, file_sha, parity_sha, model, model_sha,
@@ -1544,7 +1557,7 @@ def command_run(args) -> int:
         fail(f"CLI not found: {args.cli}", EXIT_SKIP)
     # Parse a supplied parity artifact before the expensive measurement so a
     # missing or malformed file fails before the run.
-    parity = read_json(Path(args.parity)) if args.parity else None
+    parity = read_parity(Path(args.parity)) if args.parity else None
     args.out.mkdir(parents=True, exist_ok=True)
     run, run_path = _execute_run(args, suite, args.tier, args.out)
     if run["status"] != "ok":
@@ -1584,7 +1597,7 @@ def command_gate(args) -> int:
     confirm = read_json(Path(args.confirm_run)) if args.confirm_run else None
     if args.confirm_run:
         _verify_manifest(Path(args.confirm_run), confirm)
-    parity = read_json(Path(args.parity)) if args.parity else None
+    parity = read_parity(Path(args.parity)) if args.parity else None
     gate, code = evaluate_gate(run, baseline, allow_dirty=args.allow_dirty,
                                confirm=confirm, parity=parity)
     return _finish_gate(
@@ -1783,6 +1796,8 @@ def command_parity(args) -> int:
             not compare_tool.is_file()):
         fail("parity tools are missing; build benchmark E2E and the engine",
              EXIT_SKIP)
+    # Fail before the sweep if the contract schema itself is unusable.
+    _schema(PARITY_SCHEMA_PATH)
     out = Path(args.out) if args.out else (
         DEFAULT_RESULTS / f"parity-{utc_stamp()}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1867,9 +1882,9 @@ def command_parity(args) -> int:
                         "parity_sha256": parity_digest(suite)},
               "model_sha256": model_sha, "backend": args.backend,
               "code": code, "build": build,
-              "engine_build": str(engine_build),
               "bench_build": str(Path(args.bench_build).resolve()),
               "status": status, "entries": entries}
+    validate_parity(parity)
     write_json(out, parity)
     print(f"parity: {out} status={status}")
     for entry in entries:
