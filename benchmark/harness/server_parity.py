@@ -23,10 +23,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -34,8 +36,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 
 DEFAULT_BUILD = bench.ROOT / "build-cuda-release"
-# Rejection and deadline probes are parse-path/quick-fail by design; a short
-# client timeout keeps a buggy server from hanging the whole gate.
+# Negative, deadline, and disconnect probes must fail quickly by design; a
+# short client timeout keeps a buggy server from hanging the whole gate.
 PROBE_TIMEOUT_S = 10.0
 # (readout key, stream, speculative); speculative output must replay the same
 # greedy tokens and must report MTP draft counters.
@@ -506,6 +508,91 @@ def evaluate_score_timeout(results: dict[str, dict], stats_before: dict,
     }, passed
 
 
+DISCONNECT_MAX_NEW_TOKENS = 200
+
+
+def disconnect_probe(port: int, tokens_csv: str, timeout_s: float) -> dict:
+    """Half-close a streaming generation and read the cancelled response.
+
+    The raw socket is deliberate: after the first event the write half is shut
+    down while the read half stays open, so the server can only notice through
+    peer_gone (not through a failed write). http_sse cannot half-close.
+    """
+    body = bench.parity_generate_body(tokens_csv, DISCONNECT_MAX_NEW_TOKENS,
+                                      stream=True)
+    request = (
+        b"POST /generate HTTP/1.1\r\n"
+        b"Host: 127.0.0.1\r\n"
+        b"Content-Type: application/x-www-form-urlencoded\r\n"
+        b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+        b"Connection: close\r\n\r\n" + body)
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    sock = socket.create_connection(("127.0.0.1", port),
+                                    timeout=probe_timeout)
+    try:
+        sock.sendall(request)
+        received = b""
+        while b"data:" not in received:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            received += chunk
+        saw_event = b"data:" in received
+        sock.shutdown(socket.SHUT_WR)
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            received += chunk
+    finally:
+        sock.close()
+    finish = None
+    for line in received.splitlines():
+        if not line.startswith(b"data:"):
+            continue
+        payload = bench.parse_json_body(line[5:].strip(), "SSE event")
+        if "finish_reason" in payload:
+            finish = payload["finish_reason"]
+    return {"saw_event": saw_event, "finish_reason": finish}
+
+
+def wait_cancelled(port: int, before: dict, timeout_s: float) -> dict:
+    """Poll /stats (with backoff) until cancelled advances, or time out."""
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    deadline = time.monotonic() + probe_timeout
+    delay = 0.02
+    while True:
+        _, stats = bench.http_json(
+            f"http://127.0.0.1:{port}/stats", probe_timeout)
+        if stats["cancelled"] - before["cancelled"] >= 1:
+            return stats
+        if time.monotonic() >= deadline:
+            return stats
+        time.sleep(delay)
+        delay = min(delay * 2, 0.2)
+
+
+def evaluate_disconnect(probe: dict, stats_before: dict,
+                        stats_after: dict) -> tuple[dict, bool]:
+    # The peer vanished mid-generation: the task started and was cancelled,
+    # not completed, and it was never queued long enough to be abandoned. The
+    # cancelled finish event proves the server noticed via peer_gone while the
+    # client was still reading.
+    deltas, stats_passed = stats_deltas(
+        stats_before, stats_after,
+        {"cancelled": 1, "generations": 1, "completed": 0,
+         "queue_abandoned": 0})
+    passed = (probe["saw_event"]
+              and probe["finish_reason"] == "cancelled"
+              and stats_passed)
+    return {
+        "status": "pass" if passed else "fail",
+        "saw_event": probe["saw_event"],
+        "finish_reason": probe["finish_reason"],
+        "stats": {"status": "pass" if stats_passed else "fail", **deltas},
+    }, passed
+
+
 def error_checks(vocab: int, context_length: int) -> tuple:
     prompt = bench.token_csv([1, 2])
     base = f"/generate?{bench.generate_body(prompt, 1, 1)}"
@@ -837,6 +924,12 @@ def main(argv=None) -> int:
             score_timeout_result, score_timeout_passed = (
                 evaluate_score_timeout(score_timeout, cache_stats,
                                        timeout_stats))
+            disconnect = disconnect_probe(
+                port, tokens_csv, args.request_timeout_s)
+            disconnect_stats = wait_cancelled(
+                port, timeout_stats, args.request_timeout_s)
+            disconnect_result, disconnect_passed = evaluate_disconnect(
+                disconnect, timeout_stats, disconnect_stats)
         finally:
             bench.stop_server(process)
         cli_stream, cli_candidates, cli_group = cli_dumps(
@@ -875,10 +968,11 @@ def main(argv=None) -> int:
             passed = passed and processors_passed
         passed = passed and timeout_passed
         passed = passed and score_timeout_passed
+        passed = passed and disconnect_passed
         passed = passed and error_passed
         passed = passed and cache_passed
         result = {
-            "schema": "instinct-server-parity.v13",
+            "schema": "instinct-server-parity.v14",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -904,6 +998,7 @@ def main(argv=None) -> int:
             result["logit_processors"] = processors_result
         result["timeout"] = timeout_result
         result["score_timeout"] = score_timeout_result
+        result["disconnect"] = disconnect_result
         if samples_result is not None:
             samples_result["scope"] = "truncation-only"
             samples_result["config"] = samples
@@ -953,6 +1048,9 @@ def main(argv=None) -> int:
     for name, case in score_timeout_result["cases"].items():
         print(f"  score_timeout[{name}]: cancelled={case['cancelled']} "
               f"logprobs {len(case['logprobs'])} {case['status']}")
+    print(f"  disconnect: saw_event={disconnect_result['saw_event']} "
+          f"finish={disconnect_result['finish_reason']} "
+          f"{disconnect_result['status']}")
     failed = [name for name, case in error_result["cases"].items()
               if case["status"] == "fail"]
     print(f"  errors: {error_result['status']}"

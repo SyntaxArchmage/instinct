@@ -468,6 +468,83 @@ class EvaluateScoreTimeoutTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class DisconnectProbeTest(unittest.TestCase):
+    class FakeSocket:
+        def __init__(self, chunks):
+            self.chunks = list(chunks)
+            self.sent = b""
+            self.shutdown_how = None
+            self.closed = False
+
+        def sendall(self, data):
+            self.sent = data
+
+        def recv(self, size):
+            return self.chunks.pop(0) if self.chunks else b""
+
+        def shutdown(self, how):
+            self.shutdown_how = how
+
+        def close(self):
+            self.closed = True
+
+    def test_half_close_reads_cancelled_finish(self):
+        fake = self.FakeSocket([
+            b"HTTP/1.1 200 OK\r\n\r\n" + b'data: {"token":1}\n\n',
+            b'data: {"finish_reason":"cancelled","timings":{}}\n\n',
+            b"",
+        ])
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               return_value=fake):
+            probe = server_parity.disconnect_probe(18181, "1,2", 5.0)
+        self.assertTrue(probe["saw_event"])
+        self.assertEqual(probe["finish_reason"], "cancelled")
+        self.assertEqual(fake.shutdown_how, server_parity.socket.SHUT_WR)
+        self.assertTrue(fake.closed)
+        self.assertIn(b"stream=1", fake.sent)
+        self.assertIn(b"max_new_tokens=200", fake.sent)
+
+
+class EvaluateDisconnectTest(unittest.TestCase):
+    BEFORE = {"cancelled": 0, "generations": 0, "completed": 0,
+              "queue_abandoned": 0}
+    PROBE = {"saw_event": True, "finish_reason": "cancelled"}
+
+    def after(self, **changes):
+        stats = dict(self.BEFORE, cancelled=1, generations=1)
+        stats.update(changes)
+        return stats
+
+    def test_cancelled_after_peer_close_passes(self):
+        result, passed = server_parity.evaluate_disconnect(
+            self.PROBE, self.BEFORE, self.after())
+        self.assertTrue(passed)
+        self.assertEqual(result["stats"]["cancelled_delta"], 1)
+        self.assertEqual(result["finish_reason"], "cancelled")
+
+    def test_no_event_fails(self):
+        _, passed = server_parity.evaluate_disconnect(
+            {"saw_event": False, "finish_reason": "cancelled"},
+            self.BEFORE, self.after())
+        self.assertFalse(passed)
+
+    def test_completed_finish_fails(self):
+        _, passed = server_parity.evaluate_disconnect(
+            {"saw_event": True, "finish_reason": "max_tokens"},
+            self.BEFORE, self.after())
+        self.assertFalse(passed)
+
+    def test_completed_generation_fails(self):
+        _, passed = server_parity.evaluate_disconnect(
+            self.PROBE, self.BEFORE, self.after(completed=1))
+        self.assertFalse(passed)
+
+    def test_queued_abandon_fails(self):
+        _, passed = server_parity.evaluate_disconnect(
+            self.PROBE, self.BEFORE, self.after(queue_abandoned=1))
+        self.assertFalse(passed)
+
+
 class EvaluateCacheTest(unittest.TestCase):
     STATS = {"prefill_cache_hits": 7, "prefill_cache_misses": 1,
              "prefill_cache_prefix_hits": 0, "prefill_cache_evictions": 0,

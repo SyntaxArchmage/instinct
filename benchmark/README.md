@@ -300,8 +300,11 @@ CLI 锚定的 greedy 流，同时验证 bias 先于 penalty 生效）。这覆�
 logprobs；`/stats` delta 断言 `scores +2`、`score_completed +1`、
 `score_cancelled +1`。4K prefill 中途取消由上面的 `/generate` probes 覆盖，这里
 验证的是 `/score` 的 cancelled 响应契约与 telemetry。probe 的 cache
-影响不进入前面逐请求的 cache 计数。
-client-disconnect / queue-abandon 路径仍不在该 gate 内。suite entry 配置
+影响不进入前面逐请求的 cache 计数。另做一次 client-disconnect probe：SSE 读到
+第一个 token 后 `shutdown(SHUT_WR)` 并继续读到 EOF，断言最后的 finish 为
+`cancelled`、`/stats` 的 `cancelled +1`、`generations +1`、`completed 0`。
+queue-abandon path 未覆盖；只断言 `queue_abandoned delta 0`，确认这次取消来自
+执行中而不是排队路径。suite entry 配置
 `score` 时要求 ≥2 个 continuation：每个
 parity entry 只起
 一次 CLI（一次 27B model load），同时用 `--tokens-out` 产出 generation reference、
