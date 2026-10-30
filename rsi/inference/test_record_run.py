@@ -29,13 +29,29 @@ def make_run(tmp: Path, *, run_id="run-1") -> tuple[Path, Path, Path]:
     write(run, {
         "schema": "readout-run.v1",
         "run_id": run_id,
+        "created_at": "2026-10-30T00:00:00Z",
+        "manifest_sha256": digest,
+        "producer": {"name": "bench.py", "version": "1"},
         "status": "ok",
         "code": {"commit": "a" * 40, "dirty": False, "diff_sha256": None},
         "suite": {"id": "suite", "version": 1, "tier": "standard",
-                  "sha256": "b" * 64},
-        "model": {"sha256": "c" * 64},
+                  "sha256": "b" * 64, "file_sha256": "9" * 64,
+                  "parity_sha256": "8" * 64},
+        "model": {"path": "model.gguf", "sha256": "c" * 64, "bytes": 1},
         "backend": "cuda",
-        "manifest_sha256": digest,
+        "measurement": {"kind": "cold-process", "reps": 3, "warmup": 0,
+                        "prefill_chunk": 128},
+        "build": {"cli_path": "cli", "cli_sha256": "e" * 64,
+                  "cmake_build_type": "Release", "cuda_arch": "90",
+                  "compiler": "c++"},
+        "hardware": {"cpu": "cpu", "os": "linux",
+                     "cuda_visible_devices": "1", "gpus": []},
+        "purpose": "measure",
+        "gpu_preflight": {"status": "clear", "processes": []},
+        "case_ids": ["ctx-1024"],
+        "cases_expected": ["ctx-1024"],
+        "cases": {},
+        "errors": [],
     })
     gate = tmp / "gate.json"
     write(gate, {
@@ -48,14 +64,23 @@ def make_run(tmp: Path, *, run_id="run-1") -> tuple[Path, Path, Path]:
         "parity": "ok",
         "regressions": [],
         "missing_required": [],
+        "checks": [],
     })
     parity = tmp / "parity.json"
     write(parity, {
         "schema": "readout-parity.v1",
+        "created_at": "2026-10-30T00:00:00Z",
         "status": "ok",
+        "suite": {"id": "suite", "version": 1, "file_sha256": "9" * 64,
+                  "parity_sha256": "8" * 64},
         "model_sha256": "c" * 64,
         "backend": "cuda",
-        "code": {"commit": "a" * 40, "dirty": False},
+        "code": {"commit": "a" * 40, "dirty": False, "diff_sha256": None},
+        "build": {"cli_path": "cli", "cli_sha256": "e" * 64,
+                  "cmake_build_type": "Release", "cuda_arch": "90",
+                  "compiler": "c++"},
+        "bench_build": "build",
+        "entries": [],
     })
     return run, gate, parity
 

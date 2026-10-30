@@ -18,7 +18,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "contract" / "python"))
+from instinct_contract.validator import validate_document  # noqa: E402
+
 DEFAULT_ROOT = Path(os.environ.get("INSTINCT_HOME", ROOT / "var")) / "rsi" / "runs"
+SCHEMA_DIR = ROOT / "contract" / "schema"
 EVAL_SCHEMA = "eval-result.v1"
 RUN_SCHEMA = "readout-run.v1"
 GATE_SCHEMA = "readout-gate.v1"
@@ -54,6 +58,20 @@ def sha256_file(path: Path) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+_SCHEMAS = {}
+
+
+def validate_contract(payload: dict, name: str) -> None:
+    schema = _SCHEMAS.get(name)
+    if schema is None:
+        schema = read_json(SCHEMA_DIR / f"{name}.json")
+        _SCHEMAS[name] = schema
+    errors: list[str] = []
+    validate_document(payload, schema, name, errors)
+    if errors:
+        fail(f"{name} schema errors: " + "; ".join(errors[:5]), EXIT_STALE)
 
 
 def utc_now() -> str:
@@ -102,10 +120,8 @@ def record(run_path: Path, gate_path: Path, parity_path: Path | None,
            force: bool = False) -> Path:
     run = read_json(run_path)
     gate = read_json(gate_path)
-    if run.get("schema") != RUN_SCHEMA:
-        fail("unsupported run schema", EXIT_STALE)
-    if gate.get("schema") != GATE_SCHEMA:
-        fail("unsupported gate schema", EXIT_STALE)
+    validate_contract(run, RUN_SCHEMA)
+    validate_contract(gate, GATE_SCHEMA)
     run_id = run.get("run_id")
     if not isinstance(run_id, str) or not run_id or "/" in run_id or ".." in run_id:
         fail("invalid run_id", EXIT_STALE)
@@ -125,8 +141,7 @@ def record(run_path: Path, gate_path: Path, parity_path: Path | None,
     parity_sha = None
     if parity_path is not None:
         parity = read_json(parity_path)
-        if parity.get("schema") != PARITY_SCHEMA:
-            fail("unsupported parity schema", EXIT_STALE)
+        validate_contract(parity, PARITY_SCHEMA)
         if gate.get("parity") == "ok" and parity.get("status") != "ok":
             fail("gate says parity is ok but the artifact failed", EXIT_STALE)
         if parity.get("model_sha256") != run.get("model", {}).get("sha256"):

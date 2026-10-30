@@ -23,9 +23,11 @@ instinct/
 │   │   ├── adapter.v1.json
 │   │   ├── run-manifest.v1.json
 │   │   ├── eval-result.v1.json
+│   │   ├── readout-run.v1.json
+│   │   ├── readout-gate.v1.json
 │   │   └── readout-parity.v1.json
 │   ├── cpp/include/instinct/contract/   # 生成的 C++ 绑定
-│   └── python/instinct_contract/        # 生成的 Python 绑定
+│   └── python/instinct_contract/        # 共享 draft-07 subset validator；后续放生成绑定
 │
 ├── inference/                     # C++/CUDA，单一 binary
 │   ├── include/{kernel,loader,runtime,scheduler,frontend}/
@@ -98,7 +100,7 @@ instinct/
 | `finetune/` | finetune | `contract/` |
 | `rsi/` | rsi | `contract/`、frontend API、`finetune/` 的 CLI（P1 起）、`harness/` 的 CLI |
 | `harness/` | harness | `contract/`、HTTP（OpenAI / Anthropic 兼容） |
-| `benchmark/` | rsi | 外部二进制（llama.cpp 等）、`ggml`；不 include/link `inference`；readout harness 只以 subprocess 调 engine binary，Python stdlib-only |
+| `benchmark/` | rsi | `contract/`（只读 schema 与 validator）、外部二进制（llama.cpp 等）、`ggml`；不 include/link `inference`；readout harness 只以 subprocess 调 engine binary，Python stdlib-only |
 | `scripts/` | inference | 只写 `$INSTINCT_HOME`，不链接任何模块 |
 | `tools/` | inference | `contract/` |
 | `var/` | 运行期 | — |

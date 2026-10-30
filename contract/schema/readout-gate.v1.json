@@ -1,0 +1,72 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "readout-gate.v1.json",
+  "title": "instinct readout gate v1",
+  "type": "object",
+  "required": ["schema", "status", "checks", "run_id", "baseline_id"],
+  "properties": {
+    "schema": {
+      "const": "readout-gate.v1"
+    },
+    "status": {
+      "enum": ["pass", "regressed", "unstable", "parity-failed", "partial",
+               "stale", "dirty", "noisy", "needs-confirm", "stale-confirm",
+               "partial-confirm"]
+    },
+    "reason": {
+      "type": "string"
+    },
+    "score": {
+      "type": ["number", "null"]
+    },
+    "promotable": {
+      "type": "boolean"
+    },
+    "parity": {
+      "enum": ["ok", "failed", "missing"]
+    },
+    "regressions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "missing_required": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "confirm_regressions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "parity_artifact_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": {
+            "enum": ["ok", "failed", "missing", "regressed", "progress",
+                     "flat"]
+          }
+        }
+      }
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "baseline_id": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

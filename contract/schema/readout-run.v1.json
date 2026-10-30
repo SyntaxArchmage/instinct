@@ -1,0 +1,111 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "readout-run.v1.json",
+  "title": "instinct measurement run v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "run_id",
+    "created_at",
+    "manifest_sha256",
+    "producer",
+    "suite",
+    "code",
+    "model",
+    "backend",
+    "measurement",
+    "build",
+    "hardware",
+    "purpose",
+    "gpu_preflight",
+    "case_ids",
+    "cases_expected",
+    "cases",
+    "status",
+    "errors"
+  ],
+  "properties": {
+    "schema": {
+      "const": "readout-run.v1"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "created_at": {
+      "type": "string",
+      "minLength": 20
+    },
+    "manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "producer": {
+      "type": "object",
+      "required": ["name", "version"]
+    },
+    "suite": {
+      "type": "object",
+      "required": ["id", "version", "tier", "sha256", "file_sha256",
+                   "parity_sha256"]
+    },
+    "code": {
+      "type": "object",
+      "required": ["commit", "dirty"]
+    },
+    "model": {
+      "type": "object",
+      "required": ["path", "sha256", "bytes"]
+    },
+    "backend": {
+      "type": "string",
+      "minLength": 1
+    },
+    "measurement": {
+      "type": "object",
+      "required": ["kind", "reps", "warmup", "prefill_chunk"]
+    },
+    "build": {
+      "type": "object",
+      "required": ["cli_path", "cli_sha256", "cmake_build_type",
+                   "cuda_arch", "compiler"]
+    },
+    "hardware": {
+      "type": "object",
+      "required": ["cpu", "os", "cuda_visible_devices", "gpus"]
+    },
+    "purpose": {
+      "enum": ["measure", "confirm"]
+    },
+    "gpu_preflight": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": {
+          "enum": ["clear", "bypassed"]
+        }
+      }
+    },
+    "case_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "cases_expected": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "cases": {
+      "type": "object"
+    },
+    "status": {
+      "enum": ["ok", "failed"]
+    },
+    "errors": {
+      "type": "array"
+    }
+  }
+}

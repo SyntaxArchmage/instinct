@@ -26,7 +26,6 @@ import json
 import math
 import os
 import platform
-import re
 import secrets
 import socket
 import statistics
@@ -42,6 +41,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "contract" / "python"))
+from instinct_contract.validator import validate_document as _validate  # noqa: E402
+
 DEFAULT_SUITE = ROOT / "benchmark" / "suite" / "suite.v1.json"
 DEFAULT_RESULTS = ROOT / "benchmark" / "results" / "readout"
 DEFAULT_CLI = "build-cuda-release/inference/instinct-cli"
@@ -50,6 +52,8 @@ MODEL_HASH_CACHE = ROOT / "benchmark" / "results" / ".cache" / "model-sha256.jso
 MANIFEST_SCHEMA_PATH = ROOT / "contract" / "schema" / "run-manifest.v1.json"
 BENCH_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-benchmark.v1.json"
 PARITY_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-parity.v1.json"
+RUN_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-run.v1.json"
+GATE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-gate.v1.json"
 
 SUITE_SCHEMA = "readout-suite.v1"
 BENCH_SCHEMA = "instinct-benchmark.v1"
@@ -835,64 +839,6 @@ def make_run_id(commit: str | None) -> str:
     return f"{utc_stamp()}-{(commit or 'nogit')[:12]}-{secrets.token_hex(3)}"
 
 
-def _validate(value, schema: dict, path: str, errors: list[str]) -> None:
-    """Draft-07 subset: type/const/enum/required/properties/items/
-    additionalProperties plus minLength/maxLength/pattern/minimum/minItems/maxItems.
-    """
-    if "const" in schema and value != schema["const"]:
-        errors.append(f"{path}: expected {schema['const']!r}")
-        return
-    if "enum" in schema and value not in schema["enum"]:
-        errors.append(f"{path}: not in {schema['enum']}")
-        return
-    if isinstance(value, str):
-        if len(value) < schema.get("minLength", 0):
-            errors.append(f"{path}: shorter than {schema['minLength']}")
-        if "maxLength" in schema and len(value) > schema["maxLength"]:
-            errors.append(f"{path}: longer than {schema['maxLength']}")
-        if "pattern" in schema and re.fullmatch(schema["pattern"], value) is None:
-            errors.append(f"{path}: does not match {schema['pattern']}")
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if "minimum" in schema and value < schema["minimum"]:
-            errors.append(f"{path}: below minimum {schema['minimum']}")
-    types = schema.get("type")
-    if types is not None:
-        allowed = types if isinstance(types, list) else [types]
-        matches = {
-            "object": isinstance(value, dict),
-            "array": isinstance(value, list),
-            "string": isinstance(value, str),
-            "integer": isinstance(value, int) and not isinstance(value, bool),
-            "boolean": isinstance(value, bool),
-            "number": isinstance(value, (int, float)) and not isinstance(value, bool),
-            "null": value is None,
-        }
-        if not any(matches.get(item, False) for item in allowed):
-            errors.append(f"{path}: expected type {allowed}")
-            return
-    if isinstance(value, dict):
-        required = schema.get("required", [])
-        for key in required:
-            if key not in value:
-                errors.append(f"{path}: missing {key}")
-        properties = schema.get("properties", {})
-        if schema.get("additionalProperties") is False:
-            for key in value:
-                if key not in properties:
-                    errors.append(f"{path}: unexpected {key}")
-        for key, subschema in properties.items():
-            if key in value:
-                _validate(value[key], subschema, f"{path}.{key}", errors)
-    if isinstance(value, list):
-        if len(value) < schema.get("minItems", 0):
-            errors.append(f"{path}: fewer than {schema['minItems']} items")
-        if "maxItems" in schema and len(value) > schema["maxItems"]:
-            errors.append(f"{path}: more than {schema['maxItems']} items")
-        if "items" in schema:
-            for index, item in enumerate(value):
-                _validate(item, schema["items"], f"{path}[{index}]", errors)
-
-
 _SCHEMA_CACHE = {}
 
 
@@ -924,9 +870,23 @@ def validate_parity(payload: dict) -> None:
     _validate_doc(payload, PARITY_SCHEMA_PATH, "parity", EXIT_PARTIAL)
 
 
+def validate_run(payload: dict) -> None:
+    _validate_doc(payload, RUN_SCHEMA_PATH, "run", EXIT_PARTIAL)
+
+
+def validate_gate(payload: dict) -> None:
+    _validate_doc(payload, GATE_SCHEMA_PATH, "gate", EXIT_PARTIAL)
+
+
 def read_parity(path: Path) -> dict:
     payload = read_json(path)
     validate_parity(payload)
+    return payload
+
+
+def read_run(path: Path) -> dict:
+    payload = read_json(path)
+    validate_run(payload)
     return payload
 
 
@@ -1210,6 +1170,7 @@ def _execute_run(args, suite: dict, tier: str, out_root: Path,
         "errors": [case["error"] for case in measured.values() if case["error"]],
     }
     run_path = run_dir / "run.json"
+    validate_run(run)
     write_json(run_path, run)
     print(f"run: {run_path}")
     print(f"manifest: {manifest_path}")
@@ -1320,8 +1281,6 @@ def evaluate_gate(run: dict, baseline: dict, *, allow_dirty: bool = False,
         gate.update(summary)
         return gate, code
 
-    if run.get("schema") != RUN_SCHEMA:
-        return stop("stale", EXIT_STALE, "run schema mismatch")
     if run.get("status") != "ok":
         return stop("partial", EXIT_PARTIAL, "run status is not ok")
     if run.get("purpose", "measure") != "measure":
@@ -1331,8 +1290,6 @@ def evaluate_gate(run: dict, baseline: dict, *, allow_dirty: bool = False,
     if baseline.get("schema") != BASELINE_SCHEMA:
         return stop("stale", EXIT_STALE, "baseline schema mismatch")
     if parity is not None:
-        if parity.get("schema") != PARITY_SCHEMA:
-            return stop("stale", EXIT_STALE, "parity schema mismatch")
         if parity.get("model_sha256") != baseline.get("model_sha256"):
             return stop("stale", EXIT_STALE, "parity model mismatch")
         parity_code = parity.get("code", {})
@@ -1512,6 +1469,7 @@ def _finish_gate(gate: dict, code: int, *, run_id: str, baseline_id,
     if parity_path is not None and gate.get("parity") in ("ok", "failed"):
         gate["parity_artifact_sha256"] = sha256_file(parity_path)
     if out_path is not None:
+        validate_gate(gate)
         write_json(out_path, gate)
         print(f"gate: {out_path}")
     print_gate(gate)
@@ -1539,6 +1497,8 @@ def _verify_manifest(run_path: Path, run: dict) -> None:
 
 def command_run(args) -> int:
     suite = load_suite(args.suite)
+    # Fail before measuring if the contract schema itself is unusable.
+    _schema(RUN_SCHEMA_PATH)
     tier = suite["tiers"].get(args.tier)
     if tier is None:
         fail(f"unknown tier: {args.tier}")
@@ -1594,10 +1554,11 @@ def command_run(args) -> int:
 
 def command_gate(args) -> int:
     run_path = Path(args.run)
-    run = read_json(run_path)
+    _schema(GATE_SCHEMA_PATH)
+    run = read_run(run_path)
     baseline = _load_baseline(Path(args.baseline))
     _verify_manifest(run_path, run)
-    confirm = read_json(Path(args.confirm_run)) if args.confirm_run else None
+    confirm = read_run(Path(args.confirm_run)) if args.confirm_run else None
     if args.confirm_run:
         _verify_manifest(Path(args.confirm_run), confirm)
     parity = read_parity(Path(args.parity)) if args.parity else None
@@ -1677,12 +1638,10 @@ def command_accept(args) -> int:
     paths = [Path(path) for path in args.run]
     if len(paths) != 2:
         fail("accept requires exactly two --run arguments")
-    runs = [read_json(path) for path in paths]
+    runs = [read_run(path) for path in paths]
     if not 0.0 < args.tolerance <= 1.0:
         fail("--tolerance must be in (0, 1]")
     for path, run in zip(paths, runs):
-        if run.get("schema") != RUN_SCHEMA:
-            fail(f"run schema mismatch: {path}", EXIT_STALE)
         _verify_manifest(path, run)
     first, second = runs
     if first.get("run_id") == second.get("run_id"):

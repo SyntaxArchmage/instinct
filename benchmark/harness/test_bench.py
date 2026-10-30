@@ -251,6 +251,40 @@ class ParityArtifactTest(unittest.TestCase):
         self.assertIsNone(error)
 
 
+def make_gate():
+    return {"schema": "readout-gate.v1", "status": "pass",
+            "checks": [{"case": "ctx-1024", "metric": "decode",
+                        "status": "ok"}],
+            "run_id": "run-1", "baseline_id": "baseline-1"}
+
+
+class RunGateSchemaTest(unittest.TestCase):
+    def test_run_fixture_validates(self):
+        bench.validate_run(make_run())
+
+    def test_run_missing_status_fails(self):
+        run = make_run()
+        del run["status"]
+        with self.assertRaises(bench.BenchError):
+            bench.validate_run(run)
+
+    def test_gate_fixture_validates(self):
+        bench.validate_gate(make_gate())
+
+    def test_gate_missing_checks_fails(self):
+        gate = make_gate()
+        del gate["checks"]
+        with self.assertRaises(bench.BenchError):
+            bench.validate_gate(gate)
+
+    def test_read_run_validates(self):
+        run = make_run()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.json"
+            bench.write_json(path, run)
+            self.assertEqual(bench.read_run(path), run)
+
+
 class HttpFailureTest(unittest.TestCase):
     def test_json_transport_error_is_partial(self):
         with mock.patch.object(bench, "_open", side_effect=OSError("down")):
