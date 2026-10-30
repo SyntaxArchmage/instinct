@@ -80,10 +80,27 @@ class CliDumpsTest(unittest.TestCase):
             fake = fake_cli(directory)
             tokens, scores, samples = server_parity.cli_dumps(
                 fake, Path("model.gguf"), "1,2", 2, ["3,4", "5,6"], "cpu", 128,
-                30.0, samples=(2, 1.0, 0))
+                30.0, samples={"n": 2, "temperature": 1.0, "seed": 0})
         self.assertEqual(tokens, [4, 5, 6])
         self.assertEqual(scores, [[-1.5, -2.5], [-3.5, -4.5]])
         self.assertEqual(samples, [[1, 2], [3, 4]])
+
+
+class SamplesCliFlagsTest(unittest.TestCase):
+    def test_base_flags_only(self):
+        self.assertEqual(
+            server_parity.samples_cli_flags(
+                {"n": 2, "temperature": 1.0, "seed": 7}),
+            ["--samples", "2", "--temperature", "1", "--seed", "7"])
+
+    def test_truncation_knobs(self):
+        flags = server_parity.samples_cli_flags(
+            {"n": 2, "temperature": 1.0, "seed": 0, "top_k": 40,
+             "top_p": 0.9, "min_p": 0.05, "typical_p": 0.9})
+        self.assertEqual(flags, [
+            "--samples", "2", "--temperature", "1", "--seed", "0",
+            "--top-k", "40", "--top-p", "0.9", "--min-p", "0.05",
+            "--typical-p", "0.9"])
 
 
 class ServerTokensTest(unittest.TestCase):
@@ -140,12 +157,14 @@ class ServerScoresTest(unittest.TestCase):
 
 
 class ServerSamplesTest(unittest.TestCase):
+    CONFIG = {"n": 2, "temperature": 1.0, "seed": 0}
+
     def test_reads_sample_streams(self):
         payload = {"results": [{"tokens": [1, 2]}, {"tokens": [3, 4]}]}
         with mock.patch.object(bench, "http_json",
                                return_value=(0.1, payload)):
-            streams = server_parity.server_samples(18181, "1,2", 2, 2, 1.0,
-                                                   0, 5.0)
+            streams = server_parity.server_samples(18181, "1,2", 2,
+                                                   self.CONFIG, 5.0)
         self.assertEqual(streams, [[1, 2], [3, 4]])
 
     def test_short_sample_fails(self):
@@ -153,7 +172,7 @@ class ServerSamplesTest(unittest.TestCase):
         with mock.patch.object(bench, "http_json",
                                return_value=(0.1, payload)):
             with self.assertRaises(bench.BenchError):
-                server_parity.server_samples(18181, "1,2", 2, 2, 1.0, 0, 5.0)
+                server_parity.server_samples(18181, "1,2", 2, self.CONFIG, 5.0)
 
 
 class EvaluateCacheTest(unittest.TestCase):

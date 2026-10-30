@@ -19,6 +19,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import json
 import struct
 import subprocess
 import sys
@@ -76,10 +77,19 @@ def run_cli(command: list[str], timeout_s: float) -> None:
                    bench.EXIT_PARTIAL)
 
 
+def samples_cli_flags(samples: dict) -> list[str]:
+    flags = ["--samples", str(samples["n"]),
+             "--temperature", f"{samples['temperature']:g}",
+             "--seed", str(samples["seed"])]
+    for key in bench.SAMPLING_KEYS:
+        if key in samples:
+            flags += [f"--{key.replace('_', '-')}", f"{samples[key]:g}"]
+    return flags
+
+
 def cli_dumps(cli: Path, model: Path, tokens_csv: str, max_new_tokens: int,
               continuation_csvs: list[str], backend: str, prefill_chunk: int,
-              timeout_s: float,
-              samples: tuple[int, float, int] | None = None
+              timeout_s: float, samples: dict | None = None
               ) -> tuple[list[int], list[list[float]], list[list[int]]]:
     want_scores = bool(continuation_csvs)
     with tempfile.TemporaryDirectory() as directory:
@@ -94,10 +104,8 @@ def cli_dumps(cli: Path, model: Path, tokens_csv: str, max_new_tokens: int,
         if want_scores:
             command += ["--score-out", str(scores_path)]
         if samples is not None:
-            group, temperature, seed = samples
-            command += ["--samples", str(group), "--temperature",
-                        str(temperature), "--seed", str(seed),
-                        "--samples-out", str(samples_path)]
+            command += samples_cli_flags(samples)
+            command += ["--samples-out", str(samples_path)]
         # One process/model load serves the greedy reference, the per-candidate
         # score frames, and the group-sampling streams.
         run_cli(command, timeout_s)
@@ -119,7 +127,7 @@ def cli_dumps(cli: Path, model: Path, tokens_csv: str, max_new_tokens: int,
             offset += length
     sample_streams: list[list[int]] = []
     if samples is not None:
-        group = samples[0]
+        group = samples["n"]
         if len(sample_values) != group * max_new_tokens:
             bench.fail(f"instinct-cli wrote {len(sample_values)} sample tokens "
                        f"for {group} x {max_new_tokens}", bench.EXIT_PARTIAL)
@@ -162,16 +170,14 @@ def server_scores(port: int, tokens_csv: str,
 
 
 def server_samples(port: int, tokens_csv: str, max_new_tokens: int,
-                   samples: int, temperature: float, seed: int,
-                   timeout_s: float) -> list[list[int]]:
-    body = bench.parity_samples_body(tokens_csv, max_new_tokens, samples,
-                                     temperature, seed)
+                   samples: dict, timeout_s: float) -> list[list[int]]:
+    body = bench.parity_samples_body(tokens_csv, max_new_tokens, samples)
     _, payload = bench.http_json(
         f"http://127.0.0.1:{port}/generate", timeout_s, body)
     results = payload.get("results") or []
-    if len(results) != samples:
-        bench.fail(f"/generate returned {len(results)} samples for {samples}",
-                   bench.EXIT_PARTIAL)
+    if len(results) != samples["n"]:
+        bench.fail(f"/generate returned {len(results)} samples for "
+                   f"{samples['n']}", bench.EXIT_PARTIAL)
     streams = [result["tokens"] for result in results]
     if any(len(stream) != max_new_tokens for stream in streams):
         bench.fail("/generate sample length differs from max_new_tokens",
@@ -317,10 +323,9 @@ def main(argv=None) -> int:
     parser.add_argument("--prefill-chunk", type=int, default=128)
     parser.add_argument("--score-continuation", action="append", default=[],
                         help="continuation token IDs (repeatable) for /score")
-    parser.add_argument("--samples", type=int, default=0,
-                        help="group sampling n (0 disables)")
-    parser.add_argument("--samples-temperature", type=float, default=1.0)
-    parser.add_argument("--samples-seed", type=int, default=0)
+    parser.add_argument("--samples-config", type=json.loads,
+                        help="group sampling JSON recipe (n/temperature/seed "
+                             "plus optional truncation knobs); omitted disables")
     parser.add_argument("--cache-tokens", type=int, default=32768,
                         help="prompt-cache KV budget (suite parity.server.cache)")
     parser.add_argument("--cache-entries", type=int, default=8,
@@ -335,13 +340,12 @@ def main(argv=None) -> int:
                  "cache_tokens", "cache_entries"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
-    if args.samples != 0:
-        if args.samples < 2:
-            parser.error("--samples must be 0 or >= 2")
-        if args.samples_temperature <= 0:
-            parser.error("--samples-temperature must be positive")
-        if args.samples_seed < 0:
-            parser.error("--samples-seed must be non-negative")
+    if args.samples_config is not None:
+        try:
+            bench.validate_samples("server_parity", args.samples_config)
+        except bench.BenchError as error:
+            parser.error(str(error))
+    samples = args.samples_config
     server_binary = args.engine_build / "inference" / "instinct-server"
     cli_binary = args.engine_build / "inference" / "instinct-cli"
     for binary in (server_binary, cli_binary):
@@ -394,14 +398,22 @@ def main(argv=None) -> int:
                                           args.request_timeout_s)
                             if len(score_csvs) > 1 else None)
             group_streams = (server_samples(
-                port, tokens_csv, args.max_new_tokens, args.samples,
-                args.samples_temperature, args.samples_seed,
-                args.request_timeout_s) if args.samples else None)
+                port, tokens_csv, args.max_new_tokens, samples,
+                args.request_timeout_s) if samples is not None else None)
+            # Positive control that truncation is applied to the sampled leg:
+            # top_k=1 with any positive temperature must replay the greedy
+            # stream. A dropped top_k on both sides would still pass the
+            # server-vs-CLI comparison above but fail here.
+            control_streams = (server_samples(
+                port, tokens_csv, args.max_new_tokens,
+                {"n": samples["n"], "temperature": 1.0,
+                 "seed": samples["seed"], "top_k": 1},
+                args.request_timeout_s) if samples is not None else None)
             _, cache_stats = bench.http_json(
                 f"http://127.0.0.1:{port}/stats", args.request_timeout_s)
             expected_requests = (len(TRANSPORTS) + len(score_csvs)
                                  + (1 if len(score_csvs) > 1 else 0)
-                                 + (1 if args.samples else 0))
+                                 + (2 if samples is not None else 0))
             cache_result, cache_passed = evaluate_cache(
                 cache_stats, len(tokens), args.cache_tokens,
                 args.cache_entries, expected_requests)
@@ -410,9 +422,7 @@ def main(argv=None) -> int:
         cli_stream, cli_candidates, cli_group = cli_dumps(
             cli_binary, args.model, tokens_csv, args.max_new_tokens,
             score_csvs, args.backend, args.prefill_chunk,
-            args.request_timeout_s,
-            samples=((args.samples, args.samples_temperature,
-                      args.samples_seed) if args.samples else None))
+            args.request_timeout_s, samples=samples)
         mtp_modes = {name for name, _, speculative in TRANSPORTS if speculative}
         modes, passed = evaluate_transports(server_streams, cli_stream,
                                             args.max_new_tokens, mtp_modes)
@@ -422,13 +432,18 @@ def main(argv=None) -> int:
                 server_logprobs, server_batch, cli_candidates)
             passed = passed and score_passed
         samples_result = None
-        if args.samples and passed:
+        if samples is not None and passed:
             samples_result, samples_passed = evaluate_samples(
                 group_streams, cli_group)
             passed = passed and samples_passed
+        control_result = None
+        if samples is not None and passed:
+            control_result, control_passed = evaluate_samples(
+                control_streams, [cli_stream] * len(control_streams))
+            passed = passed and control_passed
         passed = passed and cache_passed
         result = {
-            "schema": "instinct-server-parity.v8",
+            "schema": "instinct-server-parity.v9",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -448,9 +463,9 @@ def main(argv=None) -> int:
         if score_result is not None:
             result["score"] = score_result
         if samples_result is not None:
-            samples_result["n"] = args.samples
-            samples_result["temperature"] = args.samples_temperature
-            samples_result["seed"] = args.samples_seed
+            samples_result["scope"] = "truncation-only"
+            samples_result["config"] = samples
+            samples_result["top_k_control"] = control_result
             result["samples"] = samples_result
         out = args.out or (bench.DEFAULT_RESULTS /
                            f"server-parity-{bench.utc_stamp()}.json")
@@ -480,6 +495,8 @@ def main(argv=None) -> int:
             print(f"  sample[{candidate['index']}]: matched_prefix "
                   f"{candidate['matched_prefix']}/{args.max_new_tokens} "
                   f"{candidate['status']}")
+        print(f"  sample top_k=1 control: "
+              f"{samples_result['top_k_control']['status']}")
     print(f"  cache: hits {cache_result['prefill_cache_hits']} "
           f"misses {cache_result['prefill_cache_misses']} "
           f"entries {cache_result['prefill_cache_entries']} "

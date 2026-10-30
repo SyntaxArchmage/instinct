@@ -193,9 +193,14 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   同一次进程里用 `--tokens-out` 产出 generation reference、用重复 `--score` 为
   每个候选输出 headerless f32（按 continuation 长度切分）；每个候选的 single 与
   batch `/score` 都直接对 CLI frame 比较（JSON 值 cast 回 f32 后逐值相等），
-  readout 按候选记录 `single`/`batch`。`samples` 配置让同一次 CLI 调用用
-  `--samples-out` 跑 group sampling、server 用同组 `n/temperature/seed`，逐
-  sample 比较 token 流（与 tokens/score dump 共享进程与 model load）。它作为
+  readout 按候选记录 `single`/`batch`。`samples` recipe（`n`/`temperature`/
+  `seed` 加可选 `top_k`/`top_p`/`min_p`/`typical_p`）经 `--samples-config` 传给
+  harness：同一次 CLI 调用用 `--samples-out` 跑 group sampling、server 用同组
+  参数，逐 sample 比较 token 流（与 tokens/score dump 共享进程与 model load）；
+  另发一次 `top_k=1` positive control，其 sample 必须逐 token 回放 greedy
+  reference，证明 truncation 真的生效；readout 的 `samples.scope` 记为
+  `truncation-only`。penalties/logit_bias 不入该 leg，因为它们会改变 canonical
+  greedy dump。它作为
   parity 的第一个 kind 执行，verdict 汇总进
   `parity.json`；server entry 还嵌入该 readout（若已生成且 status 与 entry
   一致；不一致时 entry 记 error），归因内容随 parity.json 一起进入 hash/store。

@@ -49,8 +49,16 @@ class RequestBodyTest(unittest.TestCase):
             bench.parity_generate_body("1,2,3", 8),
             b"tokens=1,2,3&max_new_tokens=8&temperature=0&n=1&eos=-1")
         self.assertEqual(
-            bench.parity_samples_body("1,2,3", 8, 2, 1.0, 7),
+            bench.parity_samples_body("1,2,3", 8,
+                                      {"n": 2, "temperature": 1.0, "seed": 7}),
             b"tokens=1,2,3&max_new_tokens=8&temperature=1&n=2&seed=7&eos=-1")
+        self.assertEqual(
+            bench.parity_samples_body("1,2,3", 8,
+                                      {"n": 2, "temperature": 1.0, "seed": 7,
+                                       "top_k": 40, "top_p": 0.9,
+                                       "min_p": 0.05, "typical_p": 0.9}),
+            b"tokens=1,2,3&max_new_tokens=8&temperature=1&n=2&seed=7&eos=-1"
+            b"&top_k=40&top_p=0.9&min_p=0.05&typical_p=0.9")
 
     def test_llama_body_requests_greedy_token_ids(self):
         body = json.loads(server_compare.llama_body([1, 2, 3], 8))

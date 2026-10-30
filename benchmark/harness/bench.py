@@ -734,9 +734,20 @@ def validate_score(entry_id, score) -> None:
         validate_prompt(continuation)
 
 
+# Optional truncation knobs for the samples leg. Penalties and logit bias are
+# excluded: --tokens-out applies them to its greedy dump, so sharing the CLI
+# process would change the transport reference. Both encoders (HTTP query and
+# CLI flags) derive their names from this tuple.
+SAMPLING_KEYS = ("top_k", "top_p", "min_p", "typical_p")
+
+
 def validate_samples(entry_id, samples) -> None:
     if not isinstance(samples, dict):
         fail(f"server parity entry {entry_id} has invalid samples")
+    unknown = sorted(set(samples) - {"n", "temperature", "seed", *SAMPLING_KEYS})
+    if unknown:
+        fail(f"server parity entry {entry_id} has unsupported samples keys "
+             f"{unknown}; penalties/logit_bias are not in this leg")
     if not isinstance(samples.get("n"), int) or samples["n"] < 2:
         fail(f"server parity entry {entry_id} needs samples.n >= 2")
     temperature = samples.get("temperature")
@@ -745,6 +756,20 @@ def validate_samples(entry_id, samples) -> None:
         fail(f"server parity entry {entry_id} needs positive temperature")
     if not isinstance(samples.get("seed"), int) or samples["seed"] < 0:
         fail(f"server parity entry {entry_id} needs a non-negative seed")
+    if "top_k" in samples and (not isinstance(samples["top_k"], int)
+                               or isinstance(samples["top_k"], bool)
+                               or samples["top_k"] < 0):
+        fail(f"server parity entry {entry_id} needs samples.top_k >= 0")
+    for key, exclusive_low in (("top_p", True), ("min_p", False),
+                               ("typical_p", False)):
+        if key not in samples:
+            continue
+        value = samples[key]
+        if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                or not 0 <= value <= 1 or (exclusive_low and value == 0)):
+            interval = "(0, 1]" if exclusive_low else "[0, 1]"
+            fail(f"server parity entry {entry_id} needs samples.{key} in "
+                 f"{interval}")
 
 
 # The gate requires the prompt cache to be enabled so its hit path is covered.
@@ -803,7 +828,8 @@ def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
                   eos: int | None = None, stream: bool = False,
                   speculative: bool = False,
                   temperature: float = 0.0,
-                  seed: int | None = None) -> str:
+                  seed: int | None = None,
+                  sampling: dict | None = None) -> str:
     body = (f"tokens={tokens_csv}&max_new_tokens={max_new_tokens}"
             f"&temperature={temperature:g}&n={samples}")
     if seed is not None:
@@ -814,6 +840,10 @@ def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
         body += "&stream=1"
     if speculative:
         body += "&speculative=1"
+    if sampling is not None:
+        for key in SAMPLING_KEYS:
+            if key in sampling:
+                body += f"&{key}={sampling[key]:g}"
     return body
 
 
@@ -828,11 +858,13 @@ def parity_generate_body(tokens_csv: str, max_new_tokens: int,
 
 # Group-sampling parity request. EOS stays disabled so every sample is exactly
 # max_new_tokens long, which is what lets the harness slice the CLI's
-# concatenated dump.
-def parity_samples_body(tokens_csv: str, max_new_tokens: int, samples: int,
-                        temperature: float, seed: int) -> bytes:
-    return generate_body(tokens_csv, max_new_tokens, samples, eos=-1,
-                         temperature=temperature, seed=seed).encode()
+# concatenated dump. `samples` is the suite's samples recipe (n/temperature/
+# seed plus optional truncation knobs).
+def parity_samples_body(tokens_csv: str, max_new_tokens: int,
+                        samples: dict) -> bytes:
+    return generate_body(tokens_csv, max_new_tokens, samples["n"], eos=-1,
+                         temperature=samples["temperature"],
+                         seed=samples["seed"], sampling=samples).encode()
 
 
 def median_mad(values: list[float]) -> dict:
@@ -1854,12 +1886,8 @@ def command_parity(args) -> int:
                             token_csv(prompt_tokens(continuation)),
                         ]
                 if "samples" in entry:
-                    samples = entry["samples"]
-                    command += [
-                        "--samples", str(samples["n"]),
-                        "--samples-temperature", str(samples["temperature"]),
-                        "--samples-seed", str(samples["seed"]),
-                    ]
+                    command += ["--samples-config",
+                                json.dumps(entry["samples"])]
                 if "cache" in entry:
                     cache = entry["cache"]
                     command += [
