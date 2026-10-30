@@ -305,7 +305,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   join（handler 阻塞在 `ResponseWriter::run` 时由 executor 的 `finish()` 放行，因此必须先
   join executor），最后等待所有 handler 结束，以 0 退出。没有总体 deadline：最坏要跑完
   1 个执行中 + 16 个排队 generation，慢速但持续的客户端可延长 writer drain
-  （`SO_SNDTIMEO` 只是单次 send 的上限）。第二个
+  （`SO_SNDTIMEO` 只是单次 send 的上限）。server parity gate 覆盖这条契约的前三件事：
+  信号前 FIFO 里确有排队任务、信号后新连接被拒、每个在途连接收到完整 200 与
+  `max_tokens` finish、进程以 0 退出（见 `benchmark/README.md` 的 server gate 一节）；
+  「关闭后入队返回 503」与 `stop_reads`/`POLLRDHUP` 的细节仍只有手工验证。第二个
   SIGINT/SIGTERM 立即 `_exit(0)`，编排层也可在此之后 SIGKILL。信号在 listen 之后安装，
   模型加载期间收到信号走默认处置。
 - 手工验证：`curl` 对 `/health` 与 `/generate` 各发两次时 “Re-using existing

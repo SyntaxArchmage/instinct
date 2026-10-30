@@ -360,7 +360,13 @@ score_cancelled + queue_depth + active`，并逐项把 `/metrics` 的 sample 与
 不是 `instinct_<key>_total`，ns 字段以 seconds 导出）、类型为 counter/gauge、
 值与 `/stats` 一致（seconds 容差 1e-6），exposition 必须是一个 HELP/TYPE 加一个
 sample。content type 钉在 `text/plain; version=0.0.4; charset=utf-8`，多余或缺失的
-sample 都判失败，因此改名/漏字段会在这条 gate 上暴露。它由 `bench.py parity` 作为
+sample 都判失败，因此改名/漏字段会在这条 gate 上暴露。同一次 server 生命周期的最后
+一步是 shutdown：先发 3 个 `/generate`（FIFO head 128 new tokens，其余 4 个），等
+`queue_depth` 出现排队后再 SIGTERM，断言新连接被拒、3 条连接各收到完整 `200` 与
+`max_tokens` finish、进程 exit 0——即 [16](../docs/design/16-serving-session.md) 的
+「停止接受、drain 已入队任务」契约，而不是把在途请求取消掉。未在信号前形成排队会让
+该 leg 失败（测不到 drain）。这 3 个请求发生在 at-rest `/stats` 快照之后，server 随即
+退出，因此不再有事后对账。它由 `bench.py parity` 作为
 `server` entry 执行，
 verdict 并入 `parity.json`（写出前与读取 `--parity` 时都按
 `contract/schema/readout-parity.v1.json` 校验），因此现有 `--parity` → gate →
@@ -368,7 +374,8 @@ verdict 并入 `parity.json`（写出前与读取 `--parity` 时都按
 策略。readout 写 `status=pass|fail`、`transports`（四路各自 matched_prefix、
 token 流与 speculative counters）、`score.candidates`、`samples.candidates`
 （group sampling 每个 sample 的 actual/expected 与 matched_prefix，另记完整
-`config` recipe）、`telemetry`（对账结果与 `/metrics` 校验的 errors）及 CLI 流，
+`config` recipe）、`telemetry`（对账结果与 `/metrics` 校验的 errors）、
+`shutdown`（信号时排队数、每条连接的 status/finish 与退出码）及 CLI 流，
 单独运行时 mismatch
 返回 `EXIT_REGRESSION`（1）。`parity.json` 的 server entry 额外嵌入该 readout
 （pass entry 必须有且其 `status` 与 entry 一致，否则 entry 记 error；fail entry

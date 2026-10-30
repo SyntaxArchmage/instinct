@@ -652,13 +652,25 @@ def start_server(command: list[str], port: int, startup_timeout_s: float,
     return process, log.name
 
 
-def stop_server(process) -> None:
-    process.terminate()
+# Waits for a server that was already signalled to exit, SIGKILLing it after
+# `timeout_s`. Returns the exit code, or None when it had to be killed.
+def wait_exit(process, timeout_s: float = 30) -> int | None:
     try:
-        process.wait(timeout=30)
+        return process.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
+        return None
+
+
+# Stops a server a harness owns. Returns its exit code (None if killed). Only
+# signals a running process: the server treats a second SIGTERM as "exit now",
+# so a redundant terminate would cut a drain short.
+def stop_server(process, timeout_s: float = 30) -> int | None:
+    if process.poll() is not None:
+        return process.returncode
+    process.terminate()
+    return wait_exit(process, timeout_s)
 
 
 def free_port() -> int:

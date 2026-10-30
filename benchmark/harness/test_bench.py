@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -453,6 +454,40 @@ class BaselineSchemaTest(unittest.TestCase):
         del baseline["updated_at"]
         with self.assertRaises(bench.BenchError):
             bench.validate_baseline(baseline)
+
+
+class ServerStopTest(unittest.TestCase):
+    def process(self):
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+        return process
+
+    def test_running_server_is_signalled_once(self):
+        process = self.process()
+        self.assertEqual(bench.stop_server(process), 0)
+        process.terminate.assert_called_once()
+
+    def test_exited_server_is_not_signalled(self):
+        # A second SIGTERM means "exit now" to the server, which would cut a
+        # drain short; an already-exited process must not be signalled.
+        process = self.process()
+        process.returncode = 0
+        process.poll.return_value = 0
+        self.assertEqual(bench.stop_server(process), 0)
+        process.terminate.assert_not_called()
+
+    def test_wait_exit_kills_a_hung_server(self):
+        process = mock.Mock()
+        process.wait.side_effect = [subprocess.TimeoutExpired("x", 1), 0]
+        self.assertIsNone(bench.wait_exit(process, 1))
+        process.kill.assert_called_once()
+
+    def test_wait_exit_reports_the_exit_code(self):
+        process = mock.Mock()
+        process.wait.return_value = 0
+        self.assertEqual(bench.wait_exit(process, 1), 0)
+        process.kill.assert_not_called()
 
 
 class HttpFailureTest(unittest.TestCase):

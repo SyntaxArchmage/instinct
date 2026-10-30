@@ -992,5 +992,92 @@ class EvaluateTelemetryTest(unittest.TestCase):
                       result["metrics"]["errors"][-1])
 
 
+class EvaluateShutdownTest(unittest.TestCase):
+    PROBE = {"refused": True, "queued": 2,
+             "replies": [{"status": "HTTP/1.1 200 OK",
+                          "finish_reason": "max_tokens"}
+                         for _ in range(server_parity.SHUTDOWN_REQUESTS)],
+             "exit_code": 0}
+
+    def probe(self, **changes):
+        probe = dict(self.PROBE)
+        probe["replies"] = [dict(reply) for reply in probe["replies"]]
+        probe.update(changes)
+        return probe
+
+    def test_drained_and_exited_passes(self):
+        result, passed = server_parity.evaluate_shutdown(self.probe())
+        self.assertTrue(passed)
+        self.assertEqual(result["queued"], 2)
+        self.assertEqual(result["status"], "pass")
+
+    def test_still_accepting_fails(self):
+        _, passed = server_parity.evaluate_shutdown(
+            self.probe(refused=False))
+        self.assertFalse(passed)
+
+    def test_cancelled_reply_fails(self):
+        replies = [dict(reply) for reply in self.PROBE["replies"]]
+        replies[1]["finish_reason"] = "cancelled"
+        _, passed = server_parity.evaluate_shutdown(
+            self.probe(replies=replies))
+        self.assertFalse(passed)
+
+    def test_missing_reply_fails(self):
+        _, passed = server_parity.evaluate_shutdown(
+            self.probe(replies=self.PROBE["replies"][:1]))
+        self.assertFalse(passed)
+
+    def test_nonzero_exit_fails(self):
+        _, passed = server_parity.evaluate_shutdown(
+            self.probe(exit_code=-15))
+        self.assertFalse(passed)
+
+    def test_killed_server_fails(self):
+        # bench.stop_server returns None when SIGTERM did not exit it.
+        _, passed = server_parity.evaluate_shutdown(
+            self.probe(exit_code=None))
+        self.assertFalse(passed)
+
+    def test_nothing_queued_at_signal_fails(self):
+        # Without a queued task the run proves nothing about draining.
+        _, passed = server_parity.evaluate_shutdown(self.probe(queued=0))
+        self.assertFalse(passed)
+
+
+SERVED_RESPONSE = (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                   b'{"tokens":[1],"finish_reason":"max_tokens"}\r\n')
+
+
+class ShutdownProbeTest(unittest.TestCase):
+    def test_signals_only_once_work_is_queued(self):
+        finished = mock.Mock()
+        finished.poll.return_value = None  # still running when the leg starts
+        finished.wait.return_value = 0
+        sockets = [FakeSocket([SERVED_RESPONSE, b""])
+                   for _ in range(server_parity.SHUTDOWN_REQUESTS)]
+        stats = {"queue_depth": 0, "requests": 0, "completed": 0}
+        busy = {"queue_depth": 2, "requests": 3, "completed": 0}
+        with mock.patch.object(server_parity, "connect_generate",
+                               side_effect=sockets) as connect, \
+                mock.patch.object(server_parity, "poll_stats",
+                                  return_value=busy) as poll, \
+                mock.patch.object(server_parity, "wait_refused",
+                                  return_value=True):
+            probe = server_parity.shutdown_probe(18181, finished, "1,2", 5.0,
+                                                 stats)
+        poll.assert_called_once()
+        finished.terminate.assert_called_once()
+        # The drain is expected work, so its connections are not probe-capped.
+        self.assertTrue(all(call.kwargs["cap"] is None
+                            for call in connect.call_args_list))
+        self.assertEqual(probe["queued"], 2)
+        self.assertEqual(probe["exit_code"], 0)
+        self.assertEqual(len(probe["replies"]),
+                         server_parity.SHUTDOWN_REQUESTS)
+        self.assertTrue(all(reply["finish_reason"] == "max_tokens"
+                            for reply in probe["replies"]))
+
+
 if __name__ == "__main__":
     unittest.main()

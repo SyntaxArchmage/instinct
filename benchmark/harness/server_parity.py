@@ -746,11 +746,13 @@ def evaluate_score_timeout(results: dict[str, dict], stats_before: dict,
 DISCONNECT_MAX_NEW_TOKENS = 200
 
 
-def connect_generate(port: int, body: bytes, timeout_s: float) -> socket.socket:
+def connect_generate(port: int, body: bytes, timeout_s: float,
+                     cap: float | None = PROBE_TIMEOUT_S) -> socket.socket:
     """Send a raw /generate request and return the connection for reading.
 
     A raw socket is needed for the abort paths: http_sse can neither half-close
-    nor leave a queued request behind.
+    nor leave a queued request behind. `cap` bounds a probe that must fail
+    fast; a long, expected generation passes None to use `timeout_s` as-is.
     """
     request = (
         b"POST /generate HTTP/1.1\r\n"
@@ -758,8 +760,8 @@ def connect_generate(port: int, body: bytes, timeout_s: float) -> socket.socket:
         b"Content-Type: application/x-www-form-urlencoded\r\n"
         b"Content-Length: " + str(len(body)).encode() + b"\r\n"
         b"Connection: close\r\n\r\n" + body)
-    sock = socket.create_connection(("127.0.0.1", port),
-                                    timeout=min(timeout_s, PROBE_TIMEOUT_S))
+    timeout = timeout_s if cap is None else min(timeout_s, cap)
+    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     sock.sendall(request)
     return sock
 
@@ -813,6 +815,88 @@ def disconnect_probe(port: int, tokens_csv: str, timeout_s: float) -> dict:
 
 
 ABANDON_BLOCKER_TOKENS = 64
+# Shutdown drain: only the FIFO head needs a long generation to keep the
+# window open; the queued ones prove the drain by finishing at all, so they
+# are kept short (the executor is single-sequence, every token is serial).
+SHUTDOWN_REQUESTS = 3
+SHUTDOWN_HEAD_TOKENS = 128
+SHUTDOWN_QUEUED_TOKENS = 4
+SHUTDOWN_ACCEPT_STOP_S = 2.0
+SHUTDOWN_EXIT_S = 120.0
+
+
+def wait_refused(port: int, timeout_s: float) -> bool:
+    """True once the listener stops accepting new connections.
+
+    Until `close(listener)` lands a connect still succeeds, which is a real
+    failure for this leg; other socket errors are transient and just retried.
+    """
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+        except ConnectionRefusedError:
+            return True
+        except OSError:
+            pass
+        time.sleep(0.05)
+    return False
+
+
+def shutdown_probe(port: int, process, tokens_csv: str, timeout_s: float,
+                   stats_before: dict) -> dict:
+    """SIGTERM with one generation running and the rest queued.
+
+    The contract (docs/design/16-serving-session.md) is that shutdown stops
+    accepting, drains what is already queued, and exits 0 -- not that it
+    cancels. Every connection must still receive a complete response. The
+    drain is expected work, so the connections are not capped by the probe
+    timeout.
+    """
+    body = bench.parity_generate_body(tokens_csv, SHUTDOWN_QUEUED_TOKENS)
+    head_body = bench.parity_generate_body(tokens_csv, SHUTDOWN_HEAD_TOKENS)
+    replies = []
+    with contextlib.ExitStack() as stack:
+        # The first connection is the FIFO head; the rest queue behind it.
+        sockets = [stack.enter_context(contextlib.closing(
+            connect_generate(port, head_body, timeout_s, cap=None)))]
+        sockets += [stack.enter_context(contextlib.closing(
+            connect_generate(port, body, timeout_s, cap=None)))
+            for _ in range(SHUTDOWN_REQUESTS - 1)]
+        # Signal only once the FIFO holds work, otherwise the drain has
+        # nothing to prove; queue_depth is the gauge for exactly that.
+        busy = poll_stats(
+            port,
+            lambda stats: stats["queue_depth"] > stats_before["queue_depth"]
+            and (stats["requests"] - stats_before["requests"]
+                 >= SHUTDOWN_REQUESTS),
+            PROBE_TIMEOUT_S)
+        process.terminate()
+        refused = wait_refused(port, SHUTDOWN_ACCEPT_STOP_S)
+        for sock in sockets:
+            received = read_socket(sock)
+            replies.append({"status": received.split(b"\r\n", 1)[0].decode(
+                                "latin-1"),
+                            "finish_reason": json_finish(received)})
+    # A SIGTERM hang is the regression this leg exists to catch, so it must
+    # produce a failing leg rather than abort the whole readout.
+    exit_code = bench.wait_exit(process, SHUTDOWN_EXIT_S)
+    return {"refused": refused, "queued": busy["queue_depth"],
+            "replies": replies, "exit_code": exit_code}
+
+
+def evaluate_shutdown(probe: dict) -> tuple[dict, bool]:
+    replies = probe["replies"]
+    drained = (len(replies) == SHUTDOWN_REQUESTS
+               and all(reply["status"].startswith("HTTP/1.1 200")
+                       and reply["finish_reason"] == "max_tokens"
+                       for reply in replies))
+    # A shutdown that cancels queued work still returns a response, so exit 0
+    # alone is not enough; the status line and finish reason pin the drain.
+    passed = (probe["refused"] and drained and probe["exit_code"] == 0
+              and probe["queued"] > 0)
+    return {"status": "pass" if passed else "fail",
+            "requests": SHUTDOWN_REQUESTS, **probe}, passed
 
 
 def abandon_probe(port: int, tokens_csv: str, timeout_s: float,
@@ -1291,12 +1375,16 @@ def main(argv=None) -> int:
                 port, bench.token_csv(prefix_tokens), args.max_new_tokens,
                 args.request_timeout_s)
             prefix_stats = read_stats(port, args.request_timeout_s)
-            # Last readout of the lifetime: the telemetry balance and its
-            # Prometheus mirror. The prefix snapshot is the first candidate for
-            # "at rest" (only an extra request when it does not balance yet).
+            # The at-rest telemetry readout covers every probe above; the
+            # shutdown leg runs after it (three more requests, no further
+            # /stats, since the server is exiting).
             telemetry_stats = read_stats_at_rest(port, args.request_timeout_s,
                                                  prefix_stats)
             telemetry_metrics = read_metrics(port, args.request_timeout_s)
+            # Destroys this server lifetime: signal with work queued and
+            # require it to stop accepting, drain, and exit 0.
+            shutdown = shutdown_probe(port, process, tokens_csv,
+                                      args.request_timeout_s, telemetry_stats)
         finally:
             bench.stop_server(process)
         cli_stream, cli_candidates, cli_group = cli_dumps(
@@ -1350,8 +1438,10 @@ def main(argv=None) -> int:
         telemetry_result, telemetry_passed = evaluate_telemetry(
             telemetry_stats, telemetry_metrics)
         passed = passed and telemetry_passed
+        shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
+        passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v17",
+            "schema": "instinct-server-parity.v18",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -1381,6 +1471,7 @@ def main(argv=None) -> int:
         result["abandon"] = abandon_result
         result["prefix_hit"] = prefix_result
         result["telemetry"] = telemetry_result
+        result["shutdown"] = shutdown_result
         if samples_result is not None:
             samples_result["scope"] = "truncation-only"
             samples_result["config"] = samples
@@ -1453,6 +1544,10 @@ def main(argv=None) -> int:
           f"accounted {telemetry_result['accounted']} "
           f"metrics {telemetry_result['metrics']['samples']} samples "
           f"{telemetry_result['status']}")
+    print(f"  shutdown: queued {shutdown_result['queued']} "
+          f"replies {len(shutdown_result['replies'])}"
+          f"/{SHUTDOWN_REQUESTS} exit {shutdown_result['exit_code']} "
+          f"{shutdown_result['status']}")
     return bench.EXIT_OK if passed else bench.EXIT_REGRESSION
 
 
