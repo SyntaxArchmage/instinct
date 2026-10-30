@@ -10,6 +10,7 @@
 #      this value; default 0 = any mismatch fails),
 #      KEEP=1 to keep dumps under benchmark/results/logits/; change the tolerance
 #      with `benchmark-tool compare` on the kept files, not by rerunning this.
+#      PARITY_JSON_OUT=<path> additionally writes an instinct-compare.v1 report.
 #
 # Build the reference with -DINSTINCT_WITH_BENCHMARK_E2E=ON so llama-logits
 # exists. The default tolerance and measured baseline live in
@@ -29,6 +30,8 @@ BACKEND=${BACKEND:-cpu}
 # Leave the engine's own prefill default in charge when PREFILL_CHUNK is unset.
 CHUNK_ARGS=()
 if [ -n "${PREFILL_CHUNK:-}" ]; then CHUNK_ARGS=(--prefill-chunk "$PREFILL_CHUNK"); fi
+JSON_ARGS=()
+if [ -n "${PARITY_JSON_OUT:-}" ]; then JSON_ARGS=(--json-out "$PARITY_JSON_OUT"); fi
 
 # Fast-fail before the full reference dump; the CLI validates the value again.
 parity_init "$BACKEND"
@@ -69,4 +72,4 @@ cli_pid=$!
 llama_pid=$!
 parity_wait "$cli_pid" "$llama_pid"
 "$COMPARE" compare "$OURS" "$LLAMA" --atol "$ATOL" --rtol "$RTOL" --top1 \
-    --topk "$TOPK" --top1-margin "$TOP1_MARGIN"
+    --topk "$TOPK" --top1-margin "$TOP1_MARGIN" "${JSON_ARGS[@]}"

@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "instinct-compare.v1.json",
+  "title": "benchmark-tool compare report v1",
+  "description": "Machine-readable result of `benchmark-tool compare` for one f32 dump pair. Turns a parity entry from a pass/fail exit code into a trendable metric. Non-finite numbers (an infinite top-1 margin, a NaN relative error) are reported as null.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "ok", "mismatches", "max_abs", "max_rel",
+               "top1_match", "kl_expected_actual"],
+  "properties": {
+    "schema": {"const": "instinct-compare.v1"},
+    "ok": {"type": "boolean"},
+    "mismatches": {"type": "integer", "minimum": 0},
+    "first_bad": {"type": ["integer", "null"], "minimum": 0},
+    "max_abs": {"type": ["number", "null"], "minimum": 0},
+    "max_rel": {"type": ["number", "null"], "minimum": 0},
+    "top1_actual": {"type": "integer", "minimum": 0},
+    "top1_expected": {"type": "integer", "minimum": 0},
+    "top1_match": {"type": "boolean"},
+    "top1_gated": {"type": ["boolean", "null"]},
+    "margin_actual": {"type": ["number", "null"]},
+    "margin_expected": {"type": ["number", "null"]},
+    "kl_expected_actual": {"type": ["number", "null"], "minimum": 0},
+    "topk": {"type": ["integer", "null"], "minimum": 0},
+    "topk_overlap": {"type": ["integer", "null"], "minimum": 0}
+  }
+}

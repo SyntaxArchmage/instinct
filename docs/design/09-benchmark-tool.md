@@ -206,6 +206,10 @@ BACKEND=cuda benchmark/compare_logits.sh <model.gguf> <token,ids> [atol] [rtol]
    打印 top-1（含 margin）、KL(P_expected || P_actual) 与 top-10 token set 的 overlap，
    并裁决：tolerance 超限或 `--top1` 下 argmax 不一致都返回非零；`--top1-margin V`
    在 ref/expected margin < V 时容忍 argmax mismatch（默认 0 = 不容忍）。
+   `--json-out FILE` 把同一裁决写成 `instinct-compare.v1`
+   （[schema](../../contract/schema/instinct-compare.v1.json)：mismatches /
+   first_bad / max_abs / max_rel / top-1 / margin / KL / top-k overlap，非有限值记
+   `null`），供 readout harness 读取而不解析人读文本。
    脚本输出 model/tokens/backend/llama commit/容差；`KEEP=1` 把两份 dump 留在
    `benchmark/results/logits/<model>_<token-count>_<hash>/`，内含与 backend 无关的
    `llama.f32` 和 `ours.<backend>.f32`；长 token list 不会超过文件名长度限制。换

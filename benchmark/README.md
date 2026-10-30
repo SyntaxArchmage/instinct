@@ -97,6 +97,13 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
   `parity.json` / `baseline.json` 由 `contract/schema/readout-{run,gate,parity,
   baseline}.v1.json` 在写出与决策读取时校验，`record_run.py` 通过同一 contract
   validator 复核。
+- logits parity entry 带结构化 metric：`compare_logits.sh` 把 `PARITY_JSON_OUT`
+  转发给 `benchmark-tool compare --json-out`，产出
+  [`instinct-compare.v1`](../contract/schema/instinct-compare.v1.json)
+  （mismatches / max_abs / max_rel / KL / top-1 margin / top-k overlap）。`bench.py parity`
+  校验后写进 entry 的 `compare`；pass entry 缺报告、schema 不合法或 verdict 与
+  exit code 不一致都让 entry 变 error，而不是静默退回「只看 exit code」（已 fail 的
+  entry 保留原始原因）。
 - harness 自身有 stdlib unit tests：`python3 benchmark/harness/test_bench.py`（也由
   顶层 `ctest` 的 `benchmark.harness` 运行，不依赖 benchmark/llama.cpp build）。
 - B0 baseline 已由两次 clean run accept：`smoke` 与 `standard` 两个 tier 都在

@@ -87,15 +87,6 @@ bool parse_float_option(const char* text, double min, double max, float* out) {
     return true;
 }
 
-bool write_raw(const char* path, const void* data, std::size_t bytes) {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    output.write(static_cast<const char*>(data),
-                 static_cast<std::streamsize>(bytes));
-    output.close();
-    if (!output) std::fprintf(stderr, "error: cannot write %s\n", path);
-    return static_cast<bool>(output);
-}
-
 struct Penalties {
     std::int32_t last_n = 0;
     float repeat = 1.0f;
@@ -138,7 +129,8 @@ bool dump_generation(llama_context* context, const llama_model* model, int32_t v
             return false;
         }
     }
-    if (!write_raw(path, sampled.data(), sampled.size() * sizeof(llama_token))) {
+    if (!benchmark_tool::write_raw(path, sampled.data(),
+                                   sampled.size() * sizeof(llama_token))) {
         return false;
     }
     std::printf("generated: %zu tokens -> %s\n", sampled.size(), path);
@@ -265,8 +257,9 @@ int main(int argc, char** argv) {
         // The logits buffer aliases llama.cpp's decode output, so dump it
         // before any generation step overwrites it.
         if (output_path != nullptr) {
-            if (!write_raw(output_path, logits,
-                           static_cast<std::size_t>(vocab) * sizeof(float))) {
+            if (!benchmark_tool::write_raw(
+                    output_path, logits,
+                    static_cast<std::size_t>(vocab) * sizeof(float))) {
                 return 1;
             }
             std::printf("logits: %d floats -> %s\n", vocab, output_path);

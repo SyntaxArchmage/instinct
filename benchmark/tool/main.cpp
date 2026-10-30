@@ -2,7 +2,7 @@
 //
 //   benchmark-tool compare <actual.f32> <expected.f32>
 //       [--atol V] [--rtol V] [--exact] [--top1] [--top1-margin V]
-//       [--topk N]
+//       [--topk N] [--json-out FILE]
 //   benchmark-tool tokens <actual.i32> <expected.i32>
 //
 // Raw f32 dumps are compared element-wise with |a-b| <= atol + rtol*|b|.
@@ -10,7 +10,9 @@
 // buffers and makes an argmax mismatch fail the comparison;
 // --top1-margin V tolerates a mismatch when the expected margin is below V.
 // KL(P_expected || P_actual) is always reported, and --topk N additionally
-// reports the overlap of the two top-N token sets. `tokens` compares i32 token sequences
+// reports the overlap of the two top-N token sets. --json-out FILE writes the
+// same verdict as an instinct-compare.v1 report for machine consumers.
+// `tokens` compares i32 token sequences
 // and reports their equal leading prefix, so a shorter sequence that hits EOS
 // is not a size error. Exit code 0 means the buffers match, 1 means they do
 // not, 2 means a usage or I/O error.
@@ -35,7 +37,7 @@ void usage() {
     std::fprintf(stderr,
                  "usage: benchmark-tool compare <actual.f32> <expected.f32> "
                  "[--atol V] [--rtol V] [--exact] [--top1] [--top1-margin V] "
-                 "[--topk N]\n"
+                 "[--topk N] [--json-out FILE]\n"
                  "       benchmark-tool tokens <actual.i32> <expected.i32>\n");
 }
 
@@ -84,6 +86,78 @@ void print_diff(const benchmark::Diff& diff) {
         std::printf("first_bad=%zu\n", diff.first_bad);
     }
 }
+
+// JSON has no NaN/Infinity: a value the comparison could not bound (an infinite
+// top-1 margin, a relative error against a zero reference) is reported as null.
+void append_json_number(std::string* out, double value) {
+    if (!std::isfinite(value)) {
+        *out += "null";
+        return;
+    }
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%.17g", value);
+    *out += buffer;
+}
+
+void append_json_uint(std::string* out, std::size_t value) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%zu", value);
+    *out += buffer;
+}
+
+// instinct-compare.v1 (contract/schema/instinct-compare.v1.json). The readout
+// harness reads this instead of parsing the human report, so a parity entry
+// carries the distribution metrics it was decided on.
+std::string compare_report_json(const benchmark::Diff& diff,
+                                const benchmark::DistributionDiff& distribution,
+                                std::size_t top_k, bool check_top1,
+                                bool gated_mismatch, bool ok) {
+    std::string out;
+    out.reserve(512);
+    out += "{\"schema\":\"instinct-compare.v1\",\"ok\":";
+    out += ok ? "true" : "false";
+    out += ",\"mismatches\":";
+    append_json_uint(&out, diff.mismatches);
+    out += ",\"first_bad\":";
+    if (diff.first_bad == benchmark::Diff::npos) {
+        out += "null";
+    } else {
+        append_json_uint(&out, diff.first_bad);
+    }
+    out += ",\"max_abs\":";
+    append_json_number(&out, diff.max_abs);
+    out += ",\"max_rel\":";
+    append_json_number(&out, diff.max_rel);
+    out += ",\"top1_actual\":";
+    append_json_uint(&out, distribution.top1_actual);
+    out += ",\"top1_expected\":";
+    append_json_uint(&out, distribution.top1_expected);
+    out += ",\"top1_match\":";
+    out += distribution.top1_actual == distribution.top1_expected ? "true" : "false";
+    out += ",\"top1_gated\":";
+    out += check_top1 ? (gated_mismatch ? "true" : "false") : "null";
+    out += ",\"margin_actual\":";
+    append_json_number(&out, distribution.margin_actual);
+    out += ",\"margin_expected\":";
+    append_json_number(&out, distribution.margin_expected);
+    out += ",\"kl_expected_actual\":";
+    append_json_number(&out, distribution.kl_expected_actual);
+    out += ",\"topk\":";
+    if (top_k == 0) {
+        out += "null";
+    } else {
+        append_json_uint(&out, distribution.topk_actual.size());
+    }
+    out += ",\"topk_overlap\":";
+    if (top_k == 0) {
+        out += "null";
+    } else {
+        append_json_uint(&out, distribution.topk_overlap);
+    }
+    out += "}\n";
+    return out;
+}
+
 
 // Bound the printed set; the comparison itself clamps to the dump length.
 constexpr long kMaxTopK = 1024;
@@ -146,10 +220,17 @@ int main(int argc, char** argv) {
     bool check_top1 = false;
     double top1_margin = 0.0;
     std::size_t top_k = 0;
+    const char* json_out = nullptr;
 
     for (int i = 4; i < argc; ++i) {
         if (std::strcmp(argv[i], "--exact") == 0) {
             exact = true;
+        } else if (std::strcmp(argv[i], "--json-out") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "error: --json-out requires a path\n");
+                return 2;
+            }
+            json_out = argv[++i];
         } else if (std::strcmp(argv[i], "--top1") == 0) {
             check_top1 = true;
         } else if (std::strcmp(argv[i], "--topk") == 0) {
@@ -243,5 +324,13 @@ int main(int argc, char** argv) {
         print_set("topk_expected", distribution.topk_expected);
     }
     print_diff(diff);
-    return (diff.mismatches == 0 && (!check_top1 || top1_match || gated_mismatch)) ? 0 : 1;
+    const bool ok =
+        diff.mismatches == 0 && (!check_top1 || top1_match || gated_mismatch);
+    if (json_out != nullptr &&
+        !benchmark_tool::write_raw(
+            json_out, compare_report_json(diff, distribution, top_k, check_top1,
+                                          gated_mismatch, ok))) {
+        return 2;
+    }
+    return ok ? 0 : 1;
 }

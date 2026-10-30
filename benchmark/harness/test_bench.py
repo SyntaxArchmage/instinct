@@ -243,6 +243,16 @@ class ParitySchemaTest(unittest.TestCase):
         with self.assertRaises(bench.BenchError):
             bench.validate_parity(payload)
 
+    def test_embedded_compare_report_is_typed(self):
+        payload = make_parity()
+        payload["entries"].append({
+            "id": "logits-4", "kind": "logits", "status": "pass", "log": "log",
+            "compare": make_compare_report()})
+        bench.validate_parity(payload)
+        payload["entries"][-1]["compare"]["top1_match"] = "yes"
+        with self.assertRaises(bench.BenchError):
+            bench.validate_parity(payload)
+
     def test_read_parity_validates(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "parity.json"
@@ -288,6 +298,70 @@ class ParityArtifactTest(unittest.TestCase):
             Path("/nonexistent/parity.json"), "pass")
         self.assertIsNone(artifact)
         self.assertIsNone(error)
+
+
+def make_compare_report(**overrides):
+    report = {
+        "schema": "instinct-compare.v1",
+        "ok": True,
+        "mismatches": 0,
+        "first_bad": None,
+        "max_abs": 0.0,
+        "max_rel": 0.0,
+        "top1_actual": 7,
+        "top1_expected": 7,
+        "top1_match": True,
+        "top1_gated": None,
+        "margin_actual": 1.5,
+        "margin_expected": 1.5,
+        "kl_expected_actual": 0.0,
+        "topk": 10,
+        "topk_overlap": 10,
+    }
+    report.update(overrides)
+    return report
+
+
+class CompareReportTest(unittest.TestCase):
+    def write_report(self, report):
+        path = self.tmp / "compare.json"
+        bench.write_json(path, report)
+        return path
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def test_passing_report_is_recorded(self):
+        report, error = bench.compare_report(self.write_report(make_compare_report()),
+                                             "pass")
+        self.assertEqual(report["schema"], "instinct-compare.v1")
+        self.assertIsNone(error)
+
+    def test_missing_report_fails_a_passing_entry(self):
+        report, error = bench.compare_report(
+            self.tmp / "absent.json", "pass")
+        self.assertIsNone(report)
+        self.assertIn("no compare report", error)
+
+    def test_missing_report_keeps_a_failing_entry_cause(self):
+        report, error = bench.compare_report(
+            self.tmp / "absent.json", "fail")
+        self.assertIsNone(report)
+        self.assertIsNone(error)
+
+    def test_verdict_mismatch_is_an_error(self):
+        path = self.write_report(make_compare_report(ok=False, mismatches=3))
+        report, error = bench.compare_report(path, "pass")
+        self.assertIsNone(report)
+        self.assertIn("verdict differs", error)
+
+    def test_schema_violation_is_an_error(self):
+        path = self.write_report(make_compare_report(top1_match="yes"))
+        report, error = bench.compare_report(path, "pass")
+        self.assertIsNone(report)
+        self.assertIn("schema errors", error)
 
 
 def make_gate():

@@ -103,8 +103,8 @@ model plan/kernel config artifact，`config_sha256` 暂时哈希 backend/measure
 samples/stats、purpose/case subset、errors 与 status。
 
 `contract/schema/` 目前有 `run-manifest.v1`、`instinct-benchmark.v1`、
-`instinct-build.v1`、`eval-result.v1`、`readout-run.v1`、`readout-gate.v1`、
-`readout-parity.v1` 与 `readout-baseline.v1`；`readout-*` 由 bench.py 在写出前和读取
+`instinct-build.v1`、`instinct-compare.v1`、`eval-result.v1`、`readout-run.v1`、
+`readout-gate.v1`、`readout-parity.v1` 与 `readout-baseline.v1`；`readout-*` 由 bench.py 在写出前和读取
 决策输入时校验，`record_run.py` 也通过 `contract/python/instinct_contract` 的
 draft-07 subset validator 校验。bench.py 与 record_run.py 共用这一个 stdlib validator
 （type/const/enum/required/properties/items/additionalProperties、minLength/
@@ -150,8 +150,14 @@ I2 要求的跨边界数据不再靠自定义文本行。
     但永远 non-promotable，RSI 只消费 `promotable`。
   - `--parity` 的结果必须 all pass，且 commit、backend、CLI sha256、suite parity
     digest 与 run 一致；gate JSON 记录 parity artifact sha256。v1 的 parity 由
-    `bench.py parity` 调用既有 `compare_logits.sh` / `compare_generation.sh`，记录
-    exit code + 原始 log。结构化 parity metric 后置。
+    `bench.py parity` 调用既有 `compare_logits.sh` / `compare_generation.sh`。
+    logits entry 额外要求带结构化 metric：脚本把 `PARITY_JSON_OUT` 传给
+    `benchmark-tool compare --json-out`，产出 `instinct-compare.v1`
+    （mismatches/max_abs/max_rel/KL/top-1 margin/top-k overlap）；`bench.py` 用
+    contract validator 复核后写进 entry 的 `compare`（避免与 baseline 的 per-metric
+    `metrics` 混淆）。缺失报告只对 pass entry 是 error，已 fail 的 entry 保留原始
+    exit-code 原因；verdict 与 exit code 不一致或 schema 不合法则一律 error。
+    分布指标因此可 trend，parity 不再只留下 exit code 与原始 log。
 
 ### 5. RSI 可验证 metric（v1）
 
@@ -302,8 +308,8 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   `readout-baseline.v1` 已纳入 `contract/schema/`，bench.py 在写出前校验，
   run/gate/parity/baseline 的决策读取点与 `record_run.py` 使用同一 contract
   validator 校验；schema 是 open 的，新增字段不升版本。
-- parity 的结构化 metric（复用 benchmark-tool 的 KL/top-k/margin），当前只记录
-  exit code + 原始 log。
+- generation（`matched_prefix`）与 server entry 的结构化 metric：目前只有 logits
+  entry 走 `instinct-compare.v1`，这两类仍记 verdict + 原始 log。
 - engine 还没有可哈希的 model plan/kernel config artifact；manifest 的
   `config_sha256` 目前只是 backend/measurement/build 的哈希。
 - candidate 不得修改 benchmark/suite、baseline、tests、contract 的 integrity 检查；

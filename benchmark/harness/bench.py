@@ -56,6 +56,7 @@ RUN_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-run.v1.json"
 GATE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-gate.v1.json"
 BASELINE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-baseline.v1.json"
 BUILD_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-build.v1.json"
+COMPARE_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-compare.v1.json"
 
 SUITE_SCHEMA = "readout-suite.v1"
 BENCH_SCHEMA = "instinct-benchmark.v1"
@@ -434,8 +435,7 @@ def binary_build_info(binary: Path) -> dict:
         payload = json.loads(completed.stdout)
     except json.JSONDecodeError:
         return result
-    errors: list[str] = []
-    _validate(payload, _schema(BUILD_SCHEMA_PATH), "build-info", errors)
+    errors = schema_errors(payload, BUILD_SCHEMA_PATH, "build-info")
     if errors:
         return result
     result["build_commit"] = payload["commit"]
@@ -762,6 +762,27 @@ def parity_artifact(path: Path, status: str):
     return artifact, None
 
 
+# Structured result of one logits entry: the distribution metrics the entry was
+# decided on (max error, KL, top-1 margin, top-k overlap) instead of only an
+# exit code. A passing entry must have one -- otherwise the readout silently
+# degrades to an exit code. A failing entry may lack it (the tool died before
+# comparing), and the exit-code cause must survive.
+def compare_report(path: Path, status: str):
+    if not path.is_file():
+        return None, ("logits entry produced no compare report"
+                      if status == "pass" else None)
+    try:
+        report = read_json(path)
+    except BenchError:
+        return None, f"cannot read compare report {path}"
+    errors = schema_errors(report, COMPARE_SCHEMA_PATH, "compare")
+    if errors:
+        return None, "compare report schema errors: " + "; ".join(errors[:3])
+    if report["ok"] != (status == "pass"):
+        return None, "compare report verdict differs from the entry"
+    return report, None
+
+
 def validate_prompt(prompt: dict) -> None:
     kind = prompt.get("kind")
     if kind == "range":
@@ -984,10 +1005,15 @@ def _schema(path: Path) -> dict:
     return schema
 
 
-def _validate_doc(payload, schema_path: Path, label: str,
-                  code: int = EXIT_USAGE) -> None:
+def schema_errors(payload, schema_path: Path, label: str) -> list[str]:
     errors: list[str] = []
     _validate(payload, _schema(schema_path), label, errors)
+    return errors
+
+
+def _validate_doc(payload, schema_path: Path, label: str,
+                  code: int = EXIT_USAGE) -> None:
+    errors = schema_errors(payload, schema_path, label)
     if errors:
         fail(f"{label} schema errors: " + "; ".join(errors[:5]), code)
 
@@ -1002,6 +1028,17 @@ def validate_manifest(manifest: dict) -> None:
 
 def validate_parity(payload: dict) -> None:
     _validate_doc(payload, PARITY_SCHEMA_PATH, "parity", EXIT_PARTIAL)
+    # The embedded logits report is a versioned contract of its own, so it is
+    # typed at every read of parity.json (the gate and the store), not only
+    # where command_parity writes it.
+    for entry in payload.get("entries", []):
+        report = entry.get("compare")
+        if report is None:
+            continue
+        errors = schema_errors(report, COMPARE_SCHEMA_PATH, "compare")
+        if errors:
+            fail(f"parity {entry.get('id')} compare schema errors: " +
+                 "; ".join(errors[:3]), EXIT_PARTIAL)
 
 
 def validate_run(payload: dict) -> None:
@@ -1941,10 +1978,15 @@ def command_parity(args) -> int:
             break
         for entry in suite.get("parity", {}).get(kind, []):
             tokens = token_csv(prompt_tokens(entry["prompt"]))
+            entry_env = env.copy()
             if kind == "logits":
                 command = [str(ROOT / "benchmark" / "compare_logits.sh"),
                            str(args.model), tokens, str(entry["atol"]),
                            str(entry["rtol"])]
+                # The script forwards this to `benchmark-tool compare`, which
+                # writes the instinct-compare.v1 report recorded below.
+                entry_env["PARITY_JSON_OUT"] = str(
+                    log_dir / f"{entry['id']}.compare.json")
             elif kind == "generation":
                 command = [str(ROOT / "benchmark" / "compare_generation.sh"),
                            str(args.model), tokens, str(entry["n_tokens"])]
@@ -1975,7 +2017,7 @@ def command_parity(args) -> int:
                     ]
             log_path = log_dir / f"{entry['id']}.log"
             try:
-                result = subprocess.run(command, env=env, text=True,
+                result = subprocess.run(command, env=entry_env, text=True,
                                         capture_output=True, timeout=args.timeout_s)
                 log_path.write_text(result.stdout + result.stderr, encoding="utf-8")
                 status = "pass" if result.returncode == 0 else "fail"
@@ -1991,15 +2033,23 @@ def command_parity(args) -> int:
                 record["exit_code"] = exit_code
             if error_text is not None:
                 record["error"] = error_text
+            # Per-entry embedded documents: attached when present, otherwise the
+            # entry is downgraded to an error (each reader owns its requiredness).
             if kind == "server":
-                artifact, artifact_error = parity_artifact(artifact_path,
-                                                           status)
-                if artifact is not None:
-                    record["artifact"] = artifact
-                if artifact_error is not None:
-                    status = "error"
-                    record["status"] = "error"
-                    record["error"] = artifact_error
+                payload, payload_error = parity_artifact(artifact_path, status)
+                key = "artifact"
+            elif kind == "logits":
+                payload, payload_error = compare_report(
+                    log_dir / f"{entry['id']}.compare.json", status)
+                key = "compare"
+            else:
+                payload = payload_error = key = None
+            if payload is not None:
+                record[key] = payload
+            if payload_error is not None:
+                status = "error"
+                record["status"] = "error"
+                record["error"] = payload_error
             entries.append(record)
             if status != "pass":
                 stop = True
