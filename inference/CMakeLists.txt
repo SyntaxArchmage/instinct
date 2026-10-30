@@ -58,6 +58,22 @@ add_library(instinct_frontend INTERFACE)
 target_include_directories(instinct_frontend INTERFACE include)
 target_link_libraries(instinct_frontend INTERFACE instinct_runtime)
 
+# Engine binaries embed the commit they were built from (and whether that tree
+# was clean) so the readout gate can refuse a stale binary instead of
+# attributing its numbers to HEAD. The stamp target runs on every build but
+# only rewrites the header when its content changes, so an unchanged commit
+# does not trigger a recompile.
+set(INSTINCT_BUILD_STAMP_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(INSTINCT_BUILD_STAMP "${INSTINCT_BUILD_STAMP_DIR}/instinct-build-stamp.h")
+add_custom_target(instinct_build_stamp ALL
+  COMMAND "${CMAKE_COMMAND}"
+          "-DREPO_ROOT=${PROJECT_SOURCE_DIR}"
+          "-DOUTPUT=${INSTINCT_BUILD_STAMP}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build-stamp.cmake"
+  BYPRODUCTS "${INSTINCT_BUILD_STAMP}"
+  COMMENT "Stamping engine build commit"
+  VERBATIM)
+
 add_executable(gguf-inspect apps/gguf-inspect/main.cpp)
 target_link_libraries(gguf-inspect PRIVATE instinct_loader instinct_warnings)
 
@@ -68,6 +84,13 @@ target_link_libraries(instinct-cli PRIVATE instinct_frontend instinct_models ins
 add_executable(instinct-server apps/server/main.cpp)
 target_link_libraries(instinct-server PRIVATE instinct_frontend instinct_models
                       instinct_loader instinct_warnings)
+
+foreach(target instinct-cli instinct-server)
+  add_dependencies(${target} instinct_build_stamp)
+  target_include_directories(${target} PRIVATE
+                             "${CMAKE_CURRENT_SOURCE_DIR}/apps"
+                             "${INSTINCT_BUILD_STAMP_DIR}")
+endforeach()
 
 if(INSTINCT_WITH_CUDA)
   foreach(target instinct-cli instinct-server)

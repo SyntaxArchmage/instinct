@@ -1,6 +1,7 @@
 // Minimal token-ID HTTP/SSE server. This is an internal transport until the
 // tokenizer and OpenAI-compatible schema land.
 
+#include "build_info.h"
 #include "frontend/generate.h"
 #include "frontend/http.h"
 #include "frontend/score.h"
@@ -77,6 +78,7 @@ void usage() {
         "  --prefill-chunk N    prompt chunk size (default 128)\n"
         "  --prefill-cache-tokens N  total cached prompt tokens (default 32768; 0 disables)\n"
         "  --prefill-cache-entries N cached prompt entries (default 8; 0 disables)\n"
+        "  --build-info         print the source commit this binary was built from and exit\n"
         "endpoints:\n"
         "  GET /health\n"
         "  GET /stats\n"
@@ -1438,6 +1440,11 @@ int main(int argc, char** argv) {
             }
         } else if (std::strcmp(option, "--help") == 0 || std::strcmp(option, "-h") == 0) {
             usage();
+            return 0;
+        } else if (std::strcmp(option, "--build-info") == 0) {
+            // Answered before the model requirement so the readout harness can
+            // attest a binary without loading weights.
+            print_build_info();
             return 0;
         } else {
             std::fprintf(stderr, "error: unknown option: %s\n", option);

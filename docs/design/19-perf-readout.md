@@ -94,21 +94,24 @@ OPEN 保持 provisional。GPU 0 上常驻外部 `xinfer` 进程，首次 CI 运�
 `<out>/<run-id>/manifest.json`，包含：run_id、created_at、producer、code commit/
 dirty/diff sha、suite id/version/tier/tier digest/file sha/parity digest、model
 path/sha/bytes、backend、measurement、seed、config_sha256、kernel_tier、adapter、
-purpose（measure/confirm）、case_ids、gpu_preflight、build（CLI sha、CMake build type、CUDA arch、
-compiler）、hardware（CPU/OS/GPU name/uuid/driver/memory）、artifacts。I8 的
+purpose（measure/confirm）、case_ids、gpu_preflight、build（CLI sha、binary 自报的
+build commit/dirty、CMake build type、CUDA arch、compiler）、hardware（CPU/OS/GPU
+name/uuid/driver/memory）、artifacts。I8 的
 seed/config/tier 字段即使当前为 `null`/常量也必须显式出现。当前 engine 还没有
 model plan/kernel config artifact，`config_sha256` 暂时哈希 backend/measurement/build；
 真正 plan hash 是后续项。测量后写 `run.json`，记录 `manifest_sha256`、per-case
 samples/stats、purpose/case subset、errors 与 status。
 
 `contract/schema/` 目前有 `run-manifest.v1`、`instinct-benchmark.v1`、
-`eval-result.v1`、`readout-run.v1`、`readout-gate.v1`、`readout-parity.v1` 与
-`readout-baseline.v1`；`readout-*` 由 bench.py 在写出前和读取决策输入时校验，
-`record_run.py` 也通过 `contract/python/instinct_contract` 的 draft-07 subset
-validator 校验。bench.py 与 record_run.py 共用这一个 stdlib validator
+`instinct-build.v1`、`eval-result.v1`、`readout-run.v1`、`readout-gate.v1`、
+`readout-parity.v1` 与 `readout-baseline.v1`；`readout-*` 由 bench.py 在写出前和读取
+决策输入时校验，`record_run.py` 也通过 `contract/python/instinct_contract` 的
+draft-07 subset validator 校验。bench.py 与 record_run.py 共用这一个 stdlib validator
 （type/const/enum/required/properties/items/additionalProperties、minLength/
 maxLength/pattern/minimum/minItems/maxItems），不引入 `jsonschema` 依赖。
 readout schemas 是 open 的（未声明字段允许），与 07 的「同版本只增不改」一致。
+`instinct-build.v1` 是 engine binary `--build-info` 的 JSON 契约（`commit`/`dirty`），
+I2 要求的跨边界数据不再靠自定义文本行。
 
 ### 4. baseline 与 gate
 
@@ -157,7 +160,13 @@ Promotion 判据（机械、可重放）：
 1. hard gates：调用方（运行 `loop.py` 的开发者/agent）先确保 build/ctest 通过；
    `bench.py gate` 返回
    `status=pass` 且 `promotable=true`（已含 parity、无 performance cell REGRESSED、
-   peak VRAM 无 regression 与 required metric 齐全）。bench.py 本身不跑 build/ctest。
+   peak VRAM 无 regression 与 required metric 齐全）。bench.py 本身不跑 build/ctest，
+   但会 attest build：engine binary 用 `--build-info` 自报编译时的 commit 与 tree 是否
+   clean（stamp 由 `inference/cmake/build-stamp.cmake` 在每次 build 时生成，JSON 契约
+   `instinct-build.v1`）。`run`/`parity` 在测量前拒绝 commit 不匹配 HEAD 或 clean tree
+   上 dirty stamp 的 binary；`readout-run.v1`/`readout-parity.v1` 的 `build` 把这两个
+   字段列为 required，决策点（gate/accept）在读取 artifact 时统一复核。build 与实测于是
+   绑定到同一个 commit。
 2. `S = geomean` over promote cells of `run/base`（prefill+decode）。
 3. **PROMOTE** iff hard gates 通过且 `S ≥ 1 + 2%`；否则 REJECT/HOLD。`ctx-131072`
    只能触发 REJECT，不参与 S 或 promote。v1 不做 A/B interleave、A/A calibration、
@@ -298,7 +307,12 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
 - engine 还没有可哈希的 model plan/kernel config artifact；manifest 的
   `config_sha256` 目前只是 backend/measurement/build 的哈希。
 - candidate 不得修改 benchmark/suite、baseline、tests、contract 的 integrity 检查；
-  当前只靠 review 与 dirty flag。
+  当前只靠 review 与 dirty flag。build attestation 只能证明 binary 由某 commit 编译，
+  不能证明该 commit 的源码就是当前 working tree（clean flag 覆盖这一层）。
+- standard/long 的 scheduled workflow、runner 上 model 的稳定路径仍未接入；nightly
+  尚未接入。
+- build stamp 依赖 runner 上有 git 与 `.git`（CI checkout 满足；source tarball 会
+  stamp `unknown` 并因此拒绝测量）。
 - multi-GPU / GPU UUID lock / thermal-throttle 采样；v1 固定
   `CUDA_VISIBLE_DEVICES` 指定的设备（B0 与 CI 用 GPU 1），记录 UUID 与温度。
 - client-disconnect 与 queue-abandon 均已由 parity gate 覆盖（half-close 的

@@ -1,0 +1,13 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "instinct-build.v1.json",
+  "title": "instinct engine build identity v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "commit", "dirty"],
+  "properties": {
+    "schema": {"const": "instinct-build.v1"},
+    "commit": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"},
+    "dirty": {"type": "boolean"}
+  }
+}

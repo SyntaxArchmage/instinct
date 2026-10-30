@@ -47,8 +47,9 @@ def make_code(dirty=False):
     return {"commit": "c" * 40, "dirty": dirty, "diff_sha256": None}
 
 
-def make_build():
+def make_build(commit="c" * 40, dirty=False):
     return {"cli_path": "cli", "cli_sha256": "e" * 64,
+            "build_commit": commit, "build_dirty": dirty,
             "cmake_build_type": "Release", "cuda_arch": "90",
             "compiler": "clang"}
 
@@ -455,7 +456,7 @@ class GateTest(unittest.TestCase):
         parity = {"schema": bench.PARITY_SCHEMA, "status": "ok",
                   "model_sha256": "d" * 64, "backend": "cuda",
                   "code": {"commit": "c" * 40, "dirty": False},
-                  "build": {"cli_sha256": "e" * 64},
+                  "build": make_build(),
                   "suite": {"parity_sha256": "a" * 64}}
         gate, code = bench.evaluate_gate(run, baseline, parity=parity)
         self.assertEqual(code, bench.EXIT_OK)
@@ -484,7 +485,7 @@ class GateTest(unittest.TestCase):
         parity = {"schema": bench.PARITY_SCHEMA, "status": "ok",
                   "model_sha256": "d" * 64, "backend": "cuda",
                   "code": {"commit": "c" * 40, "dirty": False},
-                  "build": {"cli_sha256": "e" * 64},
+                  "build": make_build(),
                   "suite": {"parity_sha256": "a" * 64}}
         gate, code = bench.evaluate_gate(run, baseline, parity=parity)
         self.assertEqual(code, bench.EXIT_OK)
@@ -539,13 +540,91 @@ class GateTest(unittest.TestCase):
         parity = {"schema": bench.PARITY_SCHEMA, "status": "failed",
                   "model_sha256": "d" * 64, "backend": "cuda",
                   "code": {"commit": "c" * 40, "dirty": False},
-                  "build": {"cli_sha256": "e" * 64},
+                  "build": make_build(),
                   "suite": {"parity_sha256": "a" * 64}}
         gate, code = bench.evaluate_gate(make_run(), make_baseline(),
                                          parity=parity)
         self.assertEqual(code, bench.EXIT_REGRESSION)
         self.assertEqual(gate["status"], "parity-failed")
         self.assertFalse(gate["promotable"])
+
+
+class AttestationTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def fake_binary(self, body: str) -> Path:
+        binary = self.tmp / "fake-cli"
+        binary.write_text(f"#!/usr/bin/env python3\n{body}", encoding="utf-8")
+        binary.chmod(0o755)
+        return binary
+
+    def test_attested_build_matches(self):
+        self.assertIsNone(bench.attestation_mismatch(make_build(), make_code()))
+        self.assertIsNone(bench.attestation_mismatch(make_build(dirty=True),
+                                                     make_code(dirty=True)))
+
+    def test_unattested_builds(self):
+        cases = [
+            (make_build(commit=None), "does not report"),
+            (make_build(commit="a" * 40), "built from aaaaaaaaaaaa, not ccc"),
+            (make_build(dirty=True), "dirty tree"),
+        ]
+        for build, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertIn(expected,
+                              bench.attestation_mismatch(build, make_code()))
+
+    def test_reads_refuse_stale_binaries(self):
+        stale = make_build(commit="a" * 40)
+        for name, payload, reader in (
+                ("run", make_run(), bench.read_run),
+                ("parity", make_parity(), bench.read_parity)):
+            with self.subTest(name=name):
+                payload["build"] = stale
+                path = self.tmp / f"{name}.json"
+                bench.write_json(path, payload)
+                with self.assertRaises(bench.BenchError) as caught:
+                    reader(path)
+                self.assertEqual(caught.exception.code, bench.EXIT_STALE)
+                self.assertIn("engine binary is built from", str(caught.exception))
+
+    def test_reads_accept_attested_binaries(self):
+        for name, payload, reader in (("run", make_run(), bench.read_run),
+                                      ("parity", make_parity(), bench.read_parity)):
+            with self.subTest(name=name):
+                path = self.tmp / f"{name}.json"
+                bench.write_json(path, payload)
+                self.assertEqual(reader(path)["build"]["build_commit"],
+                                 "c" * 40)
+
+    def test_binary_reports_its_stamp(self):
+        binary = self.fake_binary(
+            "print('{\"schema\":\"instinct-build.v1\",\"commit\":\""
+            + "a" * 40 + "\",\"dirty\":false}')\n")
+        self.assertEqual(bench.binary_build_info(binary),
+                         {"build_commit": "a" * 40, "build_dirty": False})
+
+    def test_unknown_commit_is_unattested(self):
+        binary = self.fake_binary(
+            "print('{\"schema\":\"instinct-build.v1\",\"commit\":null,"
+            "\"dirty\":true}')\n")
+        self.assertEqual(bench.binary_build_info(binary),
+                         {"build_commit": None, "build_dirty": True})
+
+    def test_malformed_report_answers_nothing(self):
+        binary = self.fake_binary(
+            "print('{\"schema\":\"instinct-build.v1\",\"commit\":\"x\","
+            "\"dirty\":false}')\n")
+        self.assertEqual(bench.binary_build_info(binary),
+                         {"build_commit": None, "build_dirty": None})
+
+    def test_binary_without_stamp_answers_nothing(self):
+        binary = self.fake_binary("import sys\nsys.exit(2)\n")
+        self.assertEqual(bench.binary_build_info(binary),
+                         {"build_commit": None, "build_dirty": None})
 
 
 class AcceptTest(unittest.TestCase):
@@ -598,6 +677,7 @@ class ManifestTest(unittest.TestCase):
             "case_ids": ["ctx-128"],
             "gpu_preflight": {"status": "clear"},
             "build": {"cli_path": "cli", "cli_sha256": "f" * 64,
+                      "build_commit": "c" * 40, "build_dirty": False,
                       "cmake_build_type": "Release", "cuda_arch": "90",
                       "compiler": "clang"},
             "hardware": {"cpu": "cpu", "os": "linux",

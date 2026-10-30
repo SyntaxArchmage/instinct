@@ -80,6 +80,14 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 - `run --baseline` 拒绝 dirty tree、suite/model/backend/build/GPU fingerprint 不匹配的
   run；首次回归自动补一次 confirm run，两次都回归才失败。离线 `gate` 只接受显式
   `--confirm-run`。
+- engine binary 自报 build commit：`inference/cmake/build-stamp.cmake` 在每次 build 时
+  把 `git rev-parse HEAD` 与 tree 是否 clean 写进 generated header，
+  `instinct-cli/instinct-server --build-info` 按
+  [`contract/schema/instinct-build.v1.json`](../contract/schema/instinct-build.v1.json)
+  打印 `commit`/`dirty`，`bench.py` 只读这一份 versioned contract。`run`/`parity` 在
+  测前就拒绝「binary 的 commit 不是当前 HEAD」或「clean tree 上出现 dirty binary」；
+  gate/accept/confirm 在读取 `run.json`/`parity.json` 的边界统一复核。因此忘记
+  rebuild 的旧 build tree 不会被当成 HEAD 的读数入库。
 - CLI `--tokens-file` 读 binary little-endian int32；`--benchmark-json` 按
   [`contract/schema/instinct-benchmark.v1.json`](../contract/schema/instinct-benchmark.v1.json)
   直接写 CLI timing，避免解析文本与长 prompt 的 `MAX_ARG_STRLEN`。

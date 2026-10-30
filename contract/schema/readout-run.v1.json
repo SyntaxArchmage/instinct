@@ -67,8 +67,8 @@
     },
     "build": {
       "type": "object",
-      "required": ["cli_path", "cli_sha256", "cmake_build_type",
-                   "cuda_arch", "compiler"]
+      "required": ["cli_path", "cli_sha256", "build_commit", "build_dirty",
+                   "cmake_build_type", "cuda_arch", "compiler"]
     },
     "hardware": {
       "type": "object",

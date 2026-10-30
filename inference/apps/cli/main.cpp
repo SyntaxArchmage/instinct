@@ -1,6 +1,7 @@
 // Token-id CLI: prefill a prompt, then generate with the frontend loop.
 // Text tokenization is not wired yet; prompt and output are token IDs.
 
+#include "build_info.h"
 #include "frontend/generate.h"
 #include "frontend/parse.h"
 #include "frontend/score.h"
@@ -105,7 +106,8 @@ void usage() {
         "                       (with --speculative: N generated tokens)\n"
         "  --speculative        greedy MTP speculative generation/benchmark\n"
         "  --benchmark-json F   write benchmark timings as JSON\n"
-        "  --prefill-chunk N    chunk for --benchmark/--logits-out/--tokens-out (default 128)\n");
+        "  --prefill-chunk N    chunk for --benchmark/--logits-out/--tokens-out (default 128)\n"
+        "  --build-info         print the source commit this binary was built from and exit\n");
 }
 
 // Writes a raw dump; the parity tools read these files back verbatim.
@@ -600,6 +602,11 @@ int main(int argc, char** argv) {
             }
         } else if (std::strcmp(option, "--help") == 0 || std::strcmp(option, "-h") == 0) {
             usage();
+            return 0;
+        } else if (std::strcmp(option, "--build-info") == 0) {
+            // Answered before the model/tokens requirement so the readout
+            // harness can attest a binary without loading weights.
+            print_build_info();
             return 0;
         } else {
             std::fprintf(stderr, "error: unknown option: %s\n", option);

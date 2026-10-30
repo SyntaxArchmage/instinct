@@ -23,6 +23,8 @@ instinct/
 │   │   ├── adapter.v1.json
 │   │   ├── run-manifest.v1.json
 │   │   ├── eval-result.v1.json
+│   │   ├── instinct-benchmark.v1.json
+│   │   ├── instinct-build.v1.json
 │   │   ├── readout-run.v1.json
 │   │   ├── readout-gate.v1.json
 │   │   ├── readout-parity.v1.json

@@ -55,6 +55,7 @@ PARITY_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-parity.v1.json"
 RUN_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-run.v1.json"
 GATE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-gate.v1.json"
 BASELINE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-baseline.v1.json"
+BUILD_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-build.v1.json"
 
 SUITE_SCHEMA = "readout-suite.v1"
 BENCH_SCHEMA = "instinct-benchmark.v1"
@@ -412,6 +413,36 @@ def process_rss_kb(pid: int) -> int | None:
     return None
 
 
+def binary_build_info(binary: Path) -> dict:
+    """Ask an engine binary which commit it was built from.
+
+    A build tree that was never rebuilt after a commit reports the older
+    commit, which is exactly the stale-binary case the gate must refuse.
+    Binaries that predate the stamp (or a foreign executable) answer nothing;
+    the fields stay null and the gate treats that as unattested.
+    """
+    result = {"build_commit": None, "build_dirty": None}
+    try:
+        completed = subprocess.run(
+            [str(binary), "--build-info"], text=True, capture_output=True,
+            timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return result
+    if completed.returncode != 0:
+        return result
+    try:
+        payload = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        return result
+    errors: list[str] = []
+    _validate(payload, _schema(BUILD_SCHEMA_PATH), "build-info", errors)
+    if errors:
+        return result
+    result["build_commit"] = payload["commit"]
+    result["build_dirty"] = payload["dirty"]
+    return result
+
+
 def build_info(cli: Path, build_dir: Path | None) -> dict:
     info = {
         "cli_path": str(cli),
@@ -420,6 +451,7 @@ def build_info(cli: Path, build_dir: Path | None) -> dict:
         "cuda_arch": None,
         "compiler": None,
     }
+    info.update(binary_build_info(cli))
     cache = (build_dir or cli.resolve().parents[1]) / "CMakeCache.txt"
     if cache.is_file():
         values = {}
@@ -432,6 +464,25 @@ def build_info(cli: Path, build_dir: Path | None) -> dict:
         info["cuda_arch"] = values.get("CMAKE_CUDA_ARCHITECTURES")
         info["compiler"] = values.get("CMAKE_CXX_COMPILER")
     return info
+
+
+def attestation_mismatch(build: dict, code: dict) -> str | None:
+    """Why an engine binary cannot be attributed to the code it measured.
+
+    `build_commit` is what the binary reports it was compiled from, `code` is
+    the tree the readout claims. A build tree that was never rebuilt after a
+    commit reports the older commit; a binary built from uncommitted sources
+    reports dirty. Both are unmeasurable as a candidate for the current tree.
+    """
+    built = build.get("build_commit")
+    if built is None:
+        return "engine binary does not report its build commit"
+    if build.get("build_dirty") and not code.get("dirty"):
+        return "engine binary was built from a dirty tree"
+    if built != code.get("commit"):
+        return f"engine binary is built from {built[:12]}, " \
+               f"not {(code.get('commit') or 'nogit')[:12]}"
+    return None
 
 
 def _open(url: str, timeout: float, body: bytes | None,
@@ -965,18 +1016,25 @@ def validate_baseline(payload: dict) -> None:
     _validate_doc(payload, BASELINE_SCHEMA_PATH, "baseline", EXIT_PARTIAL)
 
 
-def _read_validated(path: Path, validate) -> dict:
+def _read_validated(path: Path, validate, *, attested: bool = False) -> dict:
     payload = read_json(path)
     validate(payload)
+    if attested:
+        unattested = attestation_mismatch(payload.get("build", {}),
+                                          payload.get("code", {}))
+        if unattested is not None:
+            fail(f"{path}: {unattested}", EXIT_STALE)
     return payload
 
 
 def read_parity(path: Path) -> dict:
-    return _read_validated(path, validate_parity)
+    return _read_validated(path, validate_parity, attested=True)
 
 
 def read_run(path: Path) -> dict:
-    return _read_validated(path, validate_run)
+    # The decision points (gate/accept) read artifacts from disk; attesting
+    # here covers them once instead of re-checking in every gate branch.
+    return _read_validated(path, validate_run, attested=True)
 
 
 def read_baseline(path: Path) -> dict:
@@ -1205,10 +1263,17 @@ def _execute_run(args, suite: dict, tier: str, out_root: Path,
         gpu_preflight = {"status": "clear", "processes": []}
     if provenance is None:
         code = git_info()
+        build = build_info(args.cli, args.build_dir)
+        # Refuse before hashing/loading the model: a build tree that was not
+        # rebuilt after this commit would measure an older binary under HEAD's
+        # name.
+        unattested = attestation_mismatch(build, code)
+        if unattested is not None:
+            fail(f"cannot measure this commit: {unattested}; rebuild the "
+                 "engine build tree", EXIT_STALE)
         tier_sha = tier_digest(suite, tier)
         file_sha = sha256_file(args.suite)
         model_sha = model_sha256(args.model)
-        build = build_info(args.cli, args.build_dir)
     else:
         code = provenance["code"]
         tier_sha = provenance["tier_sha"]
@@ -1859,9 +1924,13 @@ def command_parity(args) -> int:
     env["BACKEND"] = args.backend
     env["INFERENCE_BUILD_DIR"] = str(engine_build)
     env["BENCH_BUILD_DIR"] = str(Path(args.bench_build).resolve())
-    model_sha = model_sha256(Path(args.model))
     code = git_info()
     build = build_info(engine, engine_build)
+    unattested = attestation_mismatch(build, code)
+    if unattested is not None:
+        fail(f"cannot attest this commit: {unattested}; rebuild the engine "
+             "build tree", EXIT_STALE)
+    model_sha = model_sha256(Path(args.model))
     env["MODEL_SHA256"] = model_sha
     entries = []
     # Only the aggregate status feeds the gate; stop at the first failure so

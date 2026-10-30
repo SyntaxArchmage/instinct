@@ -178,7 +178,9 @@
       "additionalProperties": false,
       "required": [
         "cli_path",
-        "cli_sha256"
+        "cli_sha256",
+        "build_commit",
+        "build_dirty"
       ],
       "properties": {
         "cli_path": {
@@ -187,6 +189,19 @@
         "cli_sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "build_commit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "build_dirty": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "cmake_build_type": {
           "type": [
