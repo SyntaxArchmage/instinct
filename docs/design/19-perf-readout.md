@@ -186,8 +186,9 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   每个候选输出 headerless f32（按 continuation 长度切分）；每个候选的 single 与
   batch `/score` 都直接对 CLI frame 比较（JSON 值 cast 回 f32 后逐值相等），
   readout 按候选记录 `single`/`batch`。它作为 parity 的第一个 kind 执行，verdict
-  汇总进 `parity.json`；它是 deterministic check，但仍沿用 parity step 的
-  main blocking / PR advisory 策略，不单独定义第二种 blocking class。
+  汇总进 `parity.json`；server entry 还嵌入该 readout（若已生成），归因内容随
+  parity.json 一起进入 hash/store。它是 deterministic check，但仍沿用 parity
+  step 的 main blocking / PR advisory 策略，不单独定义第二种 blocking class。
 - CI 固定 `CUDA_VISIBLE_DEVICES=1`，与 B0 baseline 的 GPU UUID 对齐。27B GGUF 不进
   runner workspace：模型路径从 repo variable `INSTINCT_BENCH_MODEL` 读取；未设置时
   回退到 h800-Sparkle 的 `$HOME/workspace/instinct/var/models/...`；两者都不存在时

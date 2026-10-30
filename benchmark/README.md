@@ -263,8 +263,9 @@ verdict 并入 `parity.json`（`status` 汇总），因此现有 `--parity` → 
 `record_run.py` 链路会消费它；CI 沿用 parity step 的 PR advisory / main blocking
 策略。readout 写 `status=pass|fail`、`transports`（四路各自 matched_prefix、
 token 流与 speculative counters）、`score.candidates`（每个候选的 single/batch
-比较）及 CLI 流，单独运行时 mismatch 返回 `EXIT_REGRESSION`（1）。cross-llama 的
-token 相等仍只作探索性读数，见上一节。
+比较）及 CLI 流，单独运行时 mismatch 返回 `EXIT_REGRESSION`（1）。`parity.json`
+的 server entry 额外嵌入该 readout（若已生成），失败归因随 parity.json 一起
+hash/copy。cross-llama 的 token 相等仍只作探索性读数，见上一节。
 
 ```bash
 python3 benchmark/harness/server_parity.py \

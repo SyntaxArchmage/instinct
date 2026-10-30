@@ -674,6 +674,16 @@ def parity_digest(suite: dict) -> str:
     return sha256_bytes(canonical_json(suite.get("parity", {})))
 
 
+# Opaque server_parity readout for a parity entry. Embedding the artifact keeps
+# parity.json self-contained (and inside its hash); a missing artifact is fine,
+# in which case the process exit code and log remain the verdict.
+def parity_artifact(path: Path):
+    try:
+        return read_json(path)
+    except BenchError:
+        return None
+
+
 def validate_prompt(prompt: dict) -> None:
     kind = prompt.get("kind")
     if kind == "range":
@@ -1798,6 +1808,7 @@ def command_parity(args) -> int:
                 command = [str(ROOT / "benchmark" / "compare_generation.sh"),
                            str(args.model), tokens, str(entry["n_tokens"])]
             else:
+                artifact_path = log_dir / f"{entry['id']}.json"
                 command = [sys.executable, str(server_tool),
                            "--model", str(args.model),
                            "--engine-build", str(engine_build),
@@ -1805,7 +1816,7 @@ def command_parity(args) -> int:
                            "--tokens", tokens,
                            "--max-new-tokens", str(entry["n_tokens"]),
                            "--prefill-chunk", str(entry["prefill_chunk"]),
-                           "--out", str(log_dir / f"{entry['id']}.json")]
+                           "--out", str(artifact_path)]
                 if "score" in entry:
                     for continuation in entry["score"]["continuations"]:
                         command += [
@@ -1818,17 +1829,24 @@ def command_parity(args) -> int:
                                         capture_output=True, timeout=args.timeout_s)
                 log_path.write_text(result.stdout + result.stderr, encoding="utf-8")
                 status = "pass" if result.returncode == 0 else "fail"
-                entries.append({"id": entry["id"], "kind": kind,
-                                "status": status,
-                                "exit_code": result.returncode,
-                                "log": str(log_path)})
-                if status != "pass":
-                    stop = True
-                    break
+                exit_code = result.returncode
+                error_text = None
             except (OSError, subprocess.TimeoutExpired) as error:
-                entries.append({"id": entry["id"], "kind": kind,
-                                "status": "error", "error": str(error),
-                                "log": str(log_path)})
+                status = "error"
+                exit_code = None
+                error_text = str(error)
+            record = {"id": entry["id"], "kind": kind, "status": status,
+                      "log": str(log_path)}
+            if exit_code is not None:
+                record["exit_code"] = exit_code
+            if error_text is not None:
+                record["error"] = error_text
+            if kind == "server":
+                artifact = parity_artifact(artifact_path)
+                if artifact is not None:
+                    record["artifact"] = artifact
+            entries.append(record)
+            if status != "pass":
                 stop = True
                 break
     status = "ok" if entries and all(entry["status"] == "pass"

@@ -157,6 +157,23 @@ class SuiteParityTest(unittest.TestCase):
                 bench.load_suite(path)
 
 
+class ParityArtifactTest(unittest.TestCase):
+    def test_loads_full_artifact(self):
+        data = {
+            "schema": "instinct-server-parity.v6",
+            "status": "fail",
+            "transports": {"stream": {"status": "pass"}},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "artifact.json"
+            bench.write_json(path, data)
+            self.assertEqual(bench.parity_artifact(path), data)
+
+    def test_missing_artifact_returns_none(self):
+        self.assertIsNone(bench.parity_artifact(
+            Path("/nonexistent/parity.json")))
+
+
 class StatsTest(unittest.TestCase):
     def test_median_mad(self):
         result = bench.median_mad([1.0, 2.0, 3.0])
