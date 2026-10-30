@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Server/CLI parity gate (tokens + score) for the token-ID HTTP server.
+"""Server conformance gate for the token-ID HTTP server.
 
 Drives instinct-server and instinct-cli with the same raw token-ID prompt,
 greedy budget, and disabled EOS, and compares JSON/SSE token streams with the
 CLI's raw token dump. When a score continuation is supplied, it also compares
-/score logprobs with the CLI's raw f32 dump. Both sides use the engine's
-generate()/scoring path, so equality is a stable invariant for any backend;
-cross-implementation parity with llama.cpp lives in server_compare.py and
-remains exploratory because it depends on the reference margin.
+/score logprobs with the CLI's raw f32 dump. The same server lifetime covers
+prompt-cache accounting, stop/EOS termination, group-sampling knobs, and the
+HTTP error contract. Both sides use the engine's generate()/scoring path, so
+equality is a stable invariant for any backend; cross-implementation parity
+with llama.cpp lives in server_compare.py and remains exploratory because it
+depends on the reference margin.
 
 Exit 1 on mismatch after writing the readout.
 
@@ -252,8 +254,8 @@ TERMINATION_TRANSPORTS = TRANSPORTS
 
 
 def termination_requests(port: int, tokens_csv: str, timeout_s: float,
-                         prefix: list[int]) -> dict[str, TerminationResult]:
-    vocab = int(server_model_info(port, timeout_s)["vocab_size"])
+                         prefix: list[int], vocab: int
+                         ) -> dict[str, TerminationResult]:
     target = prefix[-1]
     # The stop list carries a second token that never appears in the prefix, so
     # a parser that drops list elements cannot stop at the target.
@@ -288,6 +290,100 @@ def evaluate_termination(results: dict[str, TerminationResult],
             }
     return {"status": "pass" if passed else "fail",
             "expected_tokens": expected_tokens, "cases": cases}, passed
+
+
+def error_checks(vocab: int, context_length: int) -> tuple:
+    prompt = bench.token_csv([1, 2])
+    base = f"/generate?{bench.generate_body(prompt, 1, 1)}"
+    no_temperature = f"/generate?{bench.generate_body(prompt, 1, 2)}"
+    too_many_samples = bench.generate_body(
+        prompt, 1, bench.MAX_GENERATE_SAMPLES + 1, temperature=1.0)
+    non_greedy_speculative = bench.generate_body(
+        prompt, 1, 1, temperature=1.0, speculative=True)
+    too_many_continuations = bench.score_body(
+        "1", ["3,4"] * (bench.MAX_SCORE_CONTINUATIONS + 1))
+    # (case, path, POST body (None = GET), expected status, error substring).
+    # All rejections happen before admission, so they must not disturb the
+    # cache counters.
+    return (
+        *((f"post-{endpoint}", f"/{endpoint}", b"", 405, "use GET")
+          for endpoint in ("health", "model", "stats", "metrics")),
+        ("unknown-path", "/nope", None, 404, "unknown path"),
+        ("empty-tokens", "/generate?tokens=", None, 400, "invalid tokens"),
+        ("zero-max-new-tokens",
+         f"/generate?{bench.generate_body(prompt, 0, 1)}", None, 400,
+         "invalid max_new_tokens"),
+        ("too-many-samples", f"/generate?{too_many_samples}", None, 400,
+         "invalid n"),
+        ("samples-without-temperature", no_temperature, None, 400,
+         "n > 1 requires temperature > 0"),
+        ("stream-with-samples",
+         f"/generate?{bench.generate_body(prompt, 1, 2, temperature=1.0, stream=True)}",
+         None, 400, "stream does not support n > 1"),
+        ("speculative-non-greedy", f"/generate?{non_greedy_speculative}",
+         None, 400, "speculative requires greedy sampling"),
+        ("unknown-query-key", f"{base}&bogus=1", None, 400,
+         "unknown query key"),
+        ("duplicate-tokens", "/generate?tokens=1&tokens=2", None, 400,
+         "duplicate tokens"),
+        ("logit-bias-out-of-vocab", f"{base}&logit_bias={vocab}:1", None, 400,
+         "logit bias token is out of range"),
+        ("stop-out-of-vocab",
+         f"/generate?{bench.generate_body(prompt, 1, 1, stop=str(vocab))}",
+         None, 400, "stop token is out of range"),
+        ("eos-out-of-vocab",
+         f"/generate?{bench.generate_body(prompt, 1, 1, eos=vocab)}", None,
+         400, "eos_token is out of range"),
+        ("prompt-over-context",
+         f"/generate?{bench.generate_body('1', context_length, 1)}", None,
+         400, "prompt + max_new_tokens exceeds context_length"),
+        ("score-too-many-continuations",
+         f"/score?{too_many_continuations}", None, 400,
+         "too many continuations"),
+        ("score-continuation-out-of-vocab",
+         f"/score?{bench.score_body('1', [str(vocab)])}", None, 400,
+         "continuation token is out of range"),
+    )
+
+
+def error_requests(port: int, timeout_s: float, vocab: int,
+                   context_length: int) -> list[dict]:
+    # Rejection probes are parse-path only; a short timeout bounds a probe that
+    # is wrongly admitted instead of hanging the gate for the full request
+    # budget.
+    probe_timeout = min(timeout_s, 10.0)
+    results = []
+    for name, path, body, expected, expected_error in error_checks(
+            vocab, context_length):
+        try:
+            status, response = bench.http_request(
+                f"http://127.0.0.1:{port}{path}", probe_timeout, body)
+            text = response[:160].decode("utf-8", "replace")
+        except OSError as error:
+            status, text = None, f"transport error: {error}"
+        results.append({"name": name, "http_status": status,
+                        "expected": expected,
+                        "expected_error": expected_error, "body": text})
+    return results
+
+
+def evaluate_errors(results: list[dict]) -> tuple[dict, bool]:
+    cases = {}
+    passed = True
+    for result in results:
+        # The status alone could be a broader rejection; the message pins the
+        # specific validation the case is named after.
+        case_passed = (result["http_status"] == result["expected"]
+                       and result["expected_error"] in result["body"])
+        passed = passed and case_passed
+        cases[result["name"]] = {
+            "http_status": result["http_status"],
+            "expected": result["expected"],
+            "expected_error": result["expected_error"],
+            "body": result["body"],
+            "status": "pass" if case_passed else "fail",
+        }
+    return {"status": "pass" if passed else "fail", "cases": cases}, passed
 
 
 def evaluate_samples(server_streams: list[list[int]],
@@ -457,6 +553,9 @@ def main(argv=None) -> int:
         process, log_path = bench.start_server(
             command, port, args.startup_timeout_s, "instinct-server-")
         try:
+            model_info = server_model_info(port, args.request_timeout_s)
+            vocab = int(model_info["vocab_size"])
+            context_length = int(model_info["context_length"])
             server_streams = {
                 name: server_tokens(port, tokens_csv, args.max_new_tokens,
                                     args.request_timeout_s, stream,
@@ -490,7 +589,10 @@ def main(argv=None) -> int:
                 # exercised; cap at the third token to keep the probe cheap.
                 prefix = greedy[:min(3, len(greedy))]
                 termination = termination_requests(
-                    port, tokens_csv, args.request_timeout_s, prefix)
+                    port, tokens_csv, args.request_timeout_s, prefix, vocab)
+            error_result, error_passed = evaluate_errors(
+                error_requests(port, args.request_timeout_s, vocab,
+                               context_length))
             _, cache_stats = bench.http_json(
                 f"http://127.0.0.1:{port}/stats", args.request_timeout_s)
             expected_requests = (len(TRANSPORTS) + len(score_csvs)
@@ -531,6 +633,7 @@ def main(argv=None) -> int:
             termination_result, termination_passed = evaluate_termination(
                 termination, cli_stream[:len(prefix)])
             passed = passed and termination_passed
+        passed = passed and error_passed
         passed = passed and cache_passed
         result = {
             "schema": "instinct-server-parity.v10",
@@ -547,6 +650,7 @@ def main(argv=None) -> int:
             "status": "pass" if passed else "fail",
             "transports": modes,
             "cache": cache_result,
+            "errors": error_result,
             "cli_tokens": cli_stream,
             "server_log": log_path,
         }
@@ -593,6 +697,10 @@ def main(argv=None) -> int:
         for name, case in termination_result["cases"].items():
             print(f"  termination[{name}]: finish={case['finish_reason']} "
                   f"tokens {case['tokens']} {case['status']}")
+    failed = [name for name, case in error_result["cases"].items()
+              if case["status"] == "fail"]
+    print(f"  errors: {error_result['status']}"
+          + (f" (fail: {', '.join(failed)})" if failed else ""))
     print(f"  cache: hits {cache_result['prefill_cache_hits']} "
           f"misses {cache_result['prefill_cache_misses']} "
           f"entries {cache_result['prefill_cache_entries']} "

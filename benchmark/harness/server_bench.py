@@ -27,7 +27,7 @@ MAX_CACHE_TOKENS = 1 << 20  # mirrors --prefill-cache-tokens in the server
 DEFAULT_CACHE_ENTRIES = 8
 MAX_CACHE_ENTRIES = 1024  # mirrors --prefill-cache-entries in the server
 DEFAULT_HOT_PROMPTS = 4
-MAX_SCORE_CONTINUATIONS = 16  # mirrors kMaxScoreContinuations in the server
+MAX_SCORE_CONTINUATIONS = bench.MAX_SCORE_CONTINUATIONS
 CACHE_TAGS = ("hit", "prefix", "miss", "uncached", "ineligible")
 # Cache-skipped samples are pure prompt prefill; a miss is dominated by the
 # fill but still includes clone/store, so its rate is a lower bound.

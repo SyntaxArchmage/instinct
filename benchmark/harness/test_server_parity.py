@@ -206,14 +206,12 @@ class ServerTerminationTest(unittest.TestCase):
 
 class TerminationRequestsTest(unittest.TestCase):
     def test_matrix_and_stop_csv(self):
-        with mock.patch.object(server_parity, "server_model_info",
-                               return_value={"vocab_size": 10}), \
-                mock.patch.object(
-                    server_parity, "server_termination",
-                    return_value=server_parity.TerminationResult([7], "stop")
+        with mock.patch.object(
+                server_parity, "server_termination",
+                return_value=server_parity.TerminationResult([7], "stop")
                 ) as request:
             results = server_parity.termination_requests(
-                18181, "1,2", 5.0, [4, 5, 7])
+                18181, "1,2", 5.0, [4, 5, 7], 10)
         self.assertEqual(len(results), 12)
         self.assertIn("speculative-stream/stop-eos", results)
         # 0 is the first token outside the prefix, used as the never-firing
@@ -299,6 +297,54 @@ class EvaluateCacheTest(unittest.TestCase):
         stats = dict(self.STATS, prefill_cache_capacity_tokens=0)
         _, passed = self.evaluate(stats)
         self.assertFalse(passed)
+
+
+class ErrorChecksTest(unittest.TestCase):
+    def test_case_set_is_stable(self):
+        checks = server_parity.error_checks(100, 4096)
+        names = [check[0] for check in checks]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertIn("post-health", names)
+        self.assertIn("score-too-many-continuations", names)
+        self.assertIn("prompt-over-context", names)
+        for _, _, _, expected, message in checks:
+            self.assertIn(expected, (400, 404, 405))
+            self.assertTrue(message)
+
+
+class ErrorRequestsTest(unittest.TestCase):
+    def test_transport_error_recorded(self):
+        with mock.patch.object(bench, "http_request",
+                               side_effect=TimeoutError("slow")):
+            results = server_parity.error_requests(18181, 600.0, 100, 4096)
+        self.assertEqual(len(results), len(server_parity.error_checks(100,
+                                                                    4096)))
+        self.assertIsNone(results[0]["http_status"])
+        self.assertIn("transport error", results[0]["body"])
+
+    def test_short_probe_timeout(self):
+        with mock.patch.object(bench, "http_request",
+                               return_value=(400, b"x")) as request:
+            server_parity.error_requests(18181, 600.0, 100, 4096)
+        self.assertEqual(request.call_args.args[1], 10.0)
+
+
+class EvaluateErrorsTest(unittest.TestCase):
+    def test_status_and_message_must_match(self):
+        results = [
+            {"name": "a", "http_status": 400, "expected": 400,
+             "expected_error": "bad", "body": "bad request"},
+            {"name": "b", "http_status": 400, "expected": 400,
+             "expected_error": "bad", "body": "something else"},
+            {"name": "c", "http_status": None, "expected": 400,
+             "expected_error": "bad", "body": "transport error"},
+        ]
+        result, passed = server_parity.evaluate_errors(results)
+        self.assertFalse(passed)
+        self.assertEqual(result["cases"]["a"]["status"], "pass")
+        self.assertEqual(result["cases"]["b"]["status"], "fail")
+        self.assertEqual(result["cases"]["c"]["status"], "fail")
+        self.assertEqual(result["cases"]["b"]["body"], "something else")
 
 
 class EvaluateSamplesTest(unittest.TestCase):

@@ -740,6 +740,10 @@ def validate_score(entry_id, score) -> None:
 # CLI flags) derive their names from this tuple.
 SAMPLING_KEYS = ("top_k", "top_p", "min_p", "typical_p")
 
+# Mirrors kMaxGenerateSamples / kMaxScoreContinuations in frontend/types.h.
+MAX_GENERATE_SAMPLES = 16
+MAX_SCORE_CONTINUATIONS = 16
+
 
 def validate_samples(entry_id, samples) -> None:
     if not isinstance(samples, dict):

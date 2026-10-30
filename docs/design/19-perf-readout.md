@@ -191,7 +191,10 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   覆盖（readout 标 `scope: exact-hit`）。四条 transport 上各发 `stop`/`eos`/
   `stop-eos` termination 请求：target 取 greedy prefix 的第 3 个 token，stop 用
   两元素列表，期望流等于 CLI 的同一 prefix、finish reason 为
-  `stop`/`eos`/`eos`（EOS 优先）。
+  `stop`/`eos`/`eos`（EOS 优先）。同一 server 还检查 error contract：405/404 与
+  非法参数的 400；每个 case 同时断言 status 与 error message，响应体写入
+  readout，probe 用 10 s 短 timeout，拒绝发生在 admission 前、不影响 cache
+  counters。
   同一 entry 的 `score` 配置要求 ≥2 个 continuation：每个 entry 只起一次 CLI，
   同一次进程里用 `--tokens-out` 产出 generation reference、用重复 `--score` 为
   每个候选输出 headerless f32（按 continuation 长度切分）；每个候选的 single 与

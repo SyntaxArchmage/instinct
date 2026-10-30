@@ -257,7 +257,7 @@ wall 19.31 s、prefill 1708.3 t/s、decode 61.5 t/s，matched_prefix **7/8**。
 f16 KV/FA 与 engine f32 KV 的数值差导致 token 流可提前分叉，因此长 context 读数
 只作趋势观察（默认 f32/FA-off 口径在 ≥4K prompt 崩溃，原因见上）。
 
-### Server/CLI parity gate (tokens + score)
+### Server/CLI conformance gate (tokens, score, cache, termination, errors)
 
 `benchmark/harness/server_parity.py` 是 server plumbing gate：用同一 raw token-ID
 prompt、`eos=-1` 与 greedy budget（suite `parity.server` 的 64 prompt / 8 new /
@@ -277,7 +277,13 @@ pass。suite entry 的 `cache`（`tokens` / `entries`）显式启用 server prom
 `eos` / `stop-eos` 三条 termination 请求：target 取 greedy prefix 的第 3 个
 token（不足则取最后一个），`stop` 用 `sentinel,target` 两元素列表（sentinel
 不在 prefix 中），期望流等于 CLI 的同一 prefix，`finish_reason` 为
-`stop` / `eos` / `eos`（同一 token 同时命中时 EOS 优先）。suite entry 配置
+`stop` / `eos` / `eos`（同一 token 同时命中时 EOS 优先）。同一 server 还跑
+error contract：`POST /health|/model|/stats|/metrics` → 405、未知路径 → 404，
+以及 `n>16`、`n>1`+`stream`、非 greedy `speculative`、越界 `logit_bias`/`stop`/
+`eos`、context 超限、`/score` continuation 超限等非法请求 → 400。每个 case 同时
+断言 status 与 server 的 error message（避免更宽的 400 掩盖目标校验），响应体
+写入 readout；probe 用 10 s 短 timeout，若被错误受理也不会挂住整个 gate。这些
+拒绝都发生在 admission 之前，不改变 cache counters。suite entry 配置
 `score` 时要求 ≥2 个 continuation：每个
 parity entry 只起
 一次 CLI（一次 27B model load），同时用 `--tokens-out` 产出 generation reference、
