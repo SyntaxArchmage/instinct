@@ -283,7 +283,13 @@ error contract：`POST /health|/model|/stats|/metrics` → 405、未知路径 �
 `eos`、context 超限、`/score` continuation 超限等非法请求 → 400。每个 case 同时
 断言 status 与 server 的 error message（避免更宽的 400 掩盖目标校验），响应体
 写入 readout；probe 用 10 s 短 timeout，若被错误受理也不会挂住整个 gate。这些
-拒绝都发生在 admission 之前，不改变 cache counters。suite entry 配置
+拒绝都发生在 admission 之前，不改变 cache counters。另有两组确定性
+logit-processor 控制（`temperature=1` + `top_k=1`，穿过 truncation/softmax/
+draw）：以 greedy 首 token 为 forced，`logit_bias=<forced>:1000` 必须让两个
+采样 token 都是 forced；同一请求再加 `penalty_last_n=1&penalty_repeat=1e6`
+后第二个 token 必须回到 greedy 的自然第二个 token（自然的第二 token 来自
+CLI 锚定的 greedy 流，同时验证 bias 先于 penalty 生效）。这覆盖了 samples leg
+排除的 processor 路径。suite entry 配置
 `score` 时要求 ≥2 个 continuation：每个
 parity entry 只起
 一次 CLI（一次 27B model load），同时用 `--tokens-out` 产出 generation reference、

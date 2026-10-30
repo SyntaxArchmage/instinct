@@ -186,29 +186,29 @@ class ServerTerminationTest(unittest.TestCase):
                 with mock.patch.object(
                         bench, "http_json",
                         return_value=(0.1, payload)) as request:
-                    result = server_parity.server_termination(
+                    result = server_parity.server_generation(
                         18181, "1,2", 1, 5.0, stream=False,
                         speculative=False, **kwargs)
                 self.assertEqual(
-                    result, server_parity.TerminationResult([7], "stop"))
+                    result, server_parity.GenerateSummary([7], "stop"))
                 self.assertIn(expected, request.call_args.args[2])
 
     def test_stream_request_reads_finish(self):
         stream = bench.StreamResult(0.1, 0.05, [7], "eos", {})
         with mock.patch.object(bench, "instinct_stream",
                                return_value=stream) as request:
-            result = server_parity.server_termination(
+            result = server_parity.server_generation(
                 18181, "1,2", 1, 5.0, stop=None, eos=7, stream=True,
                 speculative=False)
-        self.assertEqual(result, server_parity.TerminationResult([7], "eos"))
+        self.assertEqual(result, server_parity.GenerateSummary([7], "eos"))
         self.assertIn(b"&stream=1", request.call_args.args[2])
 
 
 class TerminationRequestsTest(unittest.TestCase):
     def test_matrix_and_stop_csv(self):
         with mock.patch.object(
-                server_parity, "server_termination",
-                return_value=server_parity.TerminationResult([7], "stop")
+                server_parity, "server_generation",
+                return_value=server_parity.GenerateSummary([7], "stop")
                 ) as request:
             results = server_parity.termination_requests(
                 18181, "1,2", 5.0, [4, 5, 7], 10)
@@ -224,7 +224,7 @@ class EvaluateTerminationTest(unittest.TestCase):
     def make(self, stop_finish="stop", eos_finish="eos",
              stop_eos_finish="eos", tokens=(4, 5, 7)):
         return {
-            f"{transport}/{case}": server_parity.TerminationResult(
+            f"{transport}/{case}": server_parity.GenerateSummary(
                 list(tokens),
                 {"stop": stop_finish, "eos": eos_finish,
                  "stop-eos": stop_eos_finish}[case])
@@ -249,6 +249,78 @@ class EvaluateTerminationTest(unittest.TestCase):
     def test_extra_token_fails(self):
         _, passed = server_parity.evaluate_termination(
             self.make(tokens=(4, 5, 7, 8)), [4, 5, 7])
+        self.assertFalse(passed)
+
+
+class LogitProcessorRequestsTest(unittest.TestCase):
+    def test_queries_carry_processors(self):
+        with mock.patch.object(
+                server_parity, "server_generation",
+                return_value=server_parity.GenerateSummary([7, 7],
+                                                           "max_tokens")
+                ) as request:
+            results = server_parity.logit_processor_requests(
+                18181, "1,2", 5.0, 7)
+        self.assertEqual(sorted(results), ["blocked_by_penalty",
+                                          "forced_by_bias"])
+        bias = request.call_args_list[0].kwargs
+        self.assertIn(f"logit_bias=7:{server_parity.LOGIT_BIAS_FORCE}",
+                      bias["extra"])
+        self.assertEqual(bias["sampling"], {"top_k": 1})
+        self.assertEqual(bias["temperature"], 1.0)
+        penalty = request.call_args_list[1].kwargs["extra"]
+        self.assertIn(f"logit_bias=7:{server_parity.LOGIT_BIAS_FORCE}",
+                      penalty)
+        self.assertIn("penalty_last_n=1", penalty)
+        self.assertIn(f"penalty_repeat={server_parity.PENALTY_REPEAT_BLOCK}",
+                      penalty)
+
+
+class EvaluateLogitProcessorsTest(unittest.TestCase):
+    NATURAL = [7, 8]
+
+    def make(self, bias_tokens=(7, 7), penalty_tokens=(7, 8),
+             bias_finish="max_tokens", penalty_finish="max_tokens"):
+        return {
+            "forced_by_bias": server_parity.GenerateSummary(
+                list(bias_tokens), bias_finish),
+            "blocked_by_penalty": server_parity.GenerateSummary(
+                list(penalty_tokens), penalty_finish),
+        }
+
+    def test_controls_pass(self):
+        result, passed = server_parity.evaluate_logit_processors(
+            self.make(), 7, self.NATURAL)
+        self.assertTrue(passed)
+        self.assertEqual(result["forced_token"], 7)
+        self.assertEqual(result["cases"]["blocked_by_penalty"]["expected"],
+                         self.NATURAL)
+        self.assertEqual(result["cases"]["blocked_by_penalty"]["status"],
+                         "pass")
+
+    def test_bias_not_applied_fails(self):
+        _, passed = server_parity.evaluate_logit_processors(
+            self.make(bias_tokens=(7, 8)), 7, self.NATURAL)
+        self.assertFalse(passed)
+
+    def test_penalty_not_applied_fails(self):
+        _, passed = server_parity.evaluate_logit_processors(
+            self.make(penalty_tokens=(7, 7)), 7, self.NATURAL)
+        self.assertFalse(passed)
+
+    def test_penalty_must_restore_natural_second_token(self):
+        _, passed = server_parity.evaluate_logit_processors(
+            self.make(penalty_tokens=(7, 9)), 7, self.NATURAL)
+        self.assertFalse(passed)
+
+    def test_wrong_finish_fails(self):
+        _, passed = server_parity.evaluate_logit_processors(
+            self.make(bias_finish="eos"), 7, self.NATURAL)
+        self.assertFalse(passed)
+
+    def test_penalty_wrong_finish_fails(self):
+        _, passed = server_parity.evaluate_logit_processors(
+            self.make(penalty_finish="eos"), 7, self.NATURAL)
         self.assertFalse(passed)
 
 

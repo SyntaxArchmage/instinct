@@ -5,8 +5,9 @@ Drives instinct-server and instinct-cli with the same raw token-ID prompt,
 greedy budget, and disabled EOS, and compares JSON/SSE token streams with the
 CLI's raw token dump. When a score continuation is supplied, it also compares
 /score logprobs with the CLI's raw f32 dump. The same server lifetime covers
-prompt-cache accounting, stop/EOS termination, group-sampling knobs, and the
-HTTP error contract. Both sides use the engine's generate()/scoring path, so
+prompt-cache accounting, stop/EOS termination, group-sampling knobs,
+logit-processor controls, and the HTTP error contract. Both sides use the
+engine's generate()/scoring path, so
 equality is a stable invariant for any backend; cross-implementation parity
 with llama.cpp lives in server_compare.py and remains exploratory because it
 depends on the reference margin.
@@ -218,7 +219,9 @@ def evaluate_cache(stats: dict, prompt_len: int, cache_tokens: int,
     return cache, passed
 
 
-class TerminationResult(NamedTuple):
+class GenerateSummary(NamedTuple):
+    """Non-stream /generate response: tokens plus finish reason."""
+
     tokens: list[int]
     finish_reason: str
 
@@ -228,19 +231,24 @@ def server_model_info(port: int, timeout_s: float) -> dict:
     return payload
 
 
-def server_termination(port: int, tokens_csv: str, max_new_tokens: int,
-                       timeout_s: float, stop: str | None, eos: int,
-                       stream: bool, speculative: bool) -> TerminationResult:
-    body = bench.generate_body(tokens_csv, max_new_tokens, 1, eos=eos,
-                               stop=stop, stream=stream,
-                               speculative=speculative).encode()
+def server_generation(port: int, tokens_csv: str, max_new_tokens: int,
+                      timeout_s: float, stop: str | None = None, eos: int = -1,
+                      stream: bool = False, speculative: bool = False,
+                      temperature: float = 0.0, sampling: dict | None = None,
+                      extra: str = "") -> GenerateSummary:
+    body = bench.generate_body(
+        tokens_csv, max_new_tokens, 1, eos=eos, stop=stop, stream=stream,
+        speculative=speculative, temperature=temperature,
+        sampling=sampling).encode()
+    if extra:
+        body += f"&{extra}".encode()
     if stream:
         result = bench.instinct_stream(
             f"http://127.0.0.1:{port}/generate", timeout_s, body)
-        return TerminationResult(result.tokens, result.finish_reason)
+        return GenerateSummary(result.tokens, result.finish_reason)
     _, payload = bench.http_json(
         f"http://127.0.0.1:{port}/generate", timeout_s, body)
-    return TerminationResult(payload["tokens"], payload["finish_reason"])
+    return GenerateSummary(payload["tokens"], payload["finish_reason"])
 
 
 # (readout key, use_stop, use_eos, expected finish reason). The last greedy
@@ -255,7 +263,7 @@ TERMINATION_TRANSPORTS = TRANSPORTS
 
 def termination_requests(port: int, tokens_csv: str, timeout_s: float,
                          prefix: list[int], vocab: int
-                         ) -> dict[str, TerminationResult]:
+                         ) -> dict[str, GenerateSummary]:
     target = prefix[-1]
     # The stop list carries a second token that never appears in the prefix, so
     # a parser that drops list elements cannot stop at the target.
@@ -263,7 +271,7 @@ def termination_requests(port: int, tokens_csv: str, timeout_s: float,
     results = {}
     for transport, stream, speculative in TERMINATION_TRANSPORTS:
         for case, use_stop, use_eos, _ in TERMINATION_CASES:
-            results[f"{transport}/{case}"] = server_termination(
+            results[f"{transport}/{case}"] = server_generation(
                 port, tokens_csv, len(prefix), timeout_s,
                 stop=f"{sentinel},{target}" if use_stop else None,
                 eos=target if use_eos else -1,
@@ -271,7 +279,7 @@ def termination_requests(port: int, tokens_csv: str, timeout_s: float,
     return results
 
 
-def evaluate_termination(results: dict[str, TerminationResult],
+def evaluate_termination(results: dict[str, GenerateSummary],
                          expected_tokens: list[int]) -> tuple[dict, bool]:
     cases = {}
     passed = True
@@ -290,6 +298,56 @@ def evaluate_termination(results: dict[str, TerminationResult],
             }
     return {"status": "pass" if passed else "fail",
             "expected_tokens": expected_tokens, "cases": cases}, passed
+
+
+# Bias dominates any model logit; the repeat penalty then divides the biased
+# logit by a million, so the forced token loses the next step only if the
+# penalty is applied after the bias (the documented sampler order).
+LOGIT_BIAS_FORCE = 1000
+PENALTY_REPEAT_BLOCK = 1000000
+
+
+def logit_processor_requests(port: int, tokens_csv: str, timeout_s: float,
+                             forced: int) -> dict[str, GenerateSummary]:
+    bias = f"logit_bias={forced}:{LOGIT_BIAS_FORCE}"
+
+    # top_k=1 keeps the sampled path (truncation, softmax, draw) deterministic.
+    def probe(extra: str) -> GenerateSummary:
+        return server_generation(
+            port, tokens_csv, 2, timeout_s, temperature=1.0,
+            sampling={"top_k": 1}, extra=extra)
+
+    return {
+        "forced_by_bias": probe(bias),
+        "blocked_by_penalty": probe(
+            f"{bias}&penalty_last_n=1&penalty_repeat={PENALTY_REPEAT_BLOCK}"),
+    }
+
+
+def evaluate_logit_processors(results: dict[str, GenerateSummary],
+                              forced: int,
+                              natural_prefix: list[int]) -> tuple[dict, bool]:
+    # The natural second token (from the CLI-anchored greedy stream) is the
+    # oracle: the bias must override it, the penalty must restore it.
+    expected = {
+        "forced_by_bias": [forced, forced],
+        "blocked_by_penalty": natural_prefix,
+    }
+    cases = {}
+    passed = True
+    for name, tokens in expected.items():
+        result = results[name]
+        case_passed = (result.tokens == tokens
+                       and result.finish_reason == "max_tokens")
+        passed = passed and case_passed
+        cases[name] = {
+            "status": "pass" if case_passed else "fail",
+            "tokens": result.tokens,
+            "expected": tokens,
+            "finish_reason": result.finish_reason,
+        }
+    return {"status": "pass" if passed else "fail",
+            "forced_token": forced, "cases": cases}, passed
 
 
 def error_checks(vocab: int, context_length: int) -> tuple:
@@ -593,12 +651,19 @@ def main(argv=None) -> int:
             error_result, error_passed = evaluate_errors(
                 error_requests(port, args.request_timeout_s, vocab,
                                context_length))
+            # The processor controls use the greedy stream as their oracle, so
+            # they need two distinct leading tokens.
+            processors = None
+            if len(greedy) >= 2 and greedy[0] != greedy[1]:
+                processors = logit_processor_requests(
+                    port, tokens_csv, args.request_timeout_s, greedy[0])
             _, cache_stats = bench.http_json(
                 f"http://127.0.0.1:{port}/stats", args.request_timeout_s)
             expected_requests = (len(TRANSPORTS) + len(score_csvs)
                                  + (1 if len(score_csvs) > 1 else 0)
                                  + (2 if samples is not None else 0)
-                                 + (len(termination) if termination else 0))
+                                 + (len(termination) if termination else 0)
+                                 + (len(processors) if processors else 0))
             cache_result, cache_passed = evaluate_cache(
                 cache_stats, len(tokens), args.cache_tokens,
                 args.cache_entries, expected_requests)
@@ -633,10 +698,15 @@ def main(argv=None) -> int:
             termination_result, termination_passed = evaluate_termination(
                 termination, cli_stream[:len(prefix)])
             passed = passed and termination_passed
+        processors_result = None
+        if processors is not None:
+            processors_result, processors_passed = evaluate_logit_processors(
+                processors, greedy[0], greedy[:2])
+            passed = passed and processors_passed
         passed = passed and error_passed
         passed = passed and cache_passed
         result = {
-            "schema": "instinct-server-parity.v10",
+            "schema": "instinct-server-parity.v11",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -658,6 +728,8 @@ def main(argv=None) -> int:
             result["score"] = score_result
         if termination_result is not None:
             result["termination"] = termination_result
+        if processors_result is not None:
+            result["logit_processors"] = processors_result
         if samples_result is not None:
             samples_result["scope"] = "truncation-only"
             samples_result["config"] = samples
@@ -697,6 +769,10 @@ def main(argv=None) -> int:
         for name, case in termination_result["cases"].items():
             print(f"  termination[{name}]: finish={case['finish_reason']} "
                   f"tokens {case['tokens']} {case['status']}")
+    if processors_result is not None:
+        for name, case in processors_result["cases"].items():
+            print(f"  logit_processors[{name}]: tokens {case['tokens']} "
+                  f"expected {case['expected']} {case['status']}")
     failed = [name for name, case in error_result["cases"].items()
               if case["status"] == "fail"]
     print(f"  errors: {error_result['status']}"

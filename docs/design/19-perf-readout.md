@@ -198,7 +198,11 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   `stop`/`eos`/`eos`（EOS 优先）。同一 server 还检查 error contract：405/404 与
   非法参数的 400；每个 case 同时断言 status 与 error message，响应体写入
   readout，probe 用 10 s 短 timeout，拒绝发生在 admission 前、不影响 cache
-  counters。
+  counters。两组确定性 logit-processor 控制（`temperature=1` + `top_k=1`）
+  覆盖 samples leg 排除的路径：以 greedy 首 token 为 forced，
+  `logit_bias=<forced>:1000` 必须让两个采样 token 都是 forced；再加
+  `penalty_last_n=1&penalty_repeat=1e6` 后第二个 token 必须回到 greedy 的自然
+  第二个 token（同时验证 bias 先于 penalty 生效）。
   同一 entry 的 `score` 配置要求 ≥2 个 continuation：每个 entry 只起一次 CLI，
   同一次进程里用 `--tokens-out` 产出 generation reference、用重复 `--score` 为
   每个候选输出 headerless f32（按 continuation 长度切分）；每个候选的 single 与
