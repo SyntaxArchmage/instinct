@@ -56,7 +56,6 @@ RUN_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-run.v1.json"
 GATE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-gate.v1.json"
 BASELINE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-baseline.v1.json"
 BUILD_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-build.v1.json"
-COMPARE_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-compare.v1.json"
 
 SUITE_SCHEMA = "readout-suite.v1"
 BENCH_SCHEMA = "instinct-benchmark.v1"
@@ -66,6 +65,12 @@ PARITY_SCHEMA = "readout-parity.v1"
 # Cheapest deterministic check first; expensive reference checks stop at the
 # first failure.
 PARITY_KINDS = ("server", "logits", "generation")
+# Contract for each reference kind's embedded compare report (server entries
+# embed the whole server_parity readout under `artifact` instead).
+COMPARE_SCHEMA_BY_KIND = {
+    "logits": ROOT / "contract" / "schema" / "instinct-compare.v1.json",
+    "generation": ROOT / "contract" / "schema" / "instinct-token-compare.v1.json",
+}
 GATE_SCHEMA = "readout-gate.v1"
 MANIFEST_SCHEMA = "run-manifest.v1"
 BENCH_PRODUCER = "bench.py"
@@ -748,13 +753,17 @@ def parity_digest(suite: dict) -> str:
 
 
 # Opaque server_parity readout for a parity entry. Embedding the artifact keeps
-# parity.json self-contained (and inside its hash). A missing artifact is fine;
-# a present one must be an object whose status agrees with the process verdict.
+# parity.json self-contained (and inside its hash). A present artifact must be an
+# object whose status agrees with the process verdict; a passing entry must have
+# one, otherwise the readout silently degrades to an exit code.
 def parity_artifact(path: Path, status: str):
+    if not path.is_file():
+        return None, ("server entry produced no parity artifact"
+                      if status == "pass" else None)
     try:
         artifact = read_json(path)
     except BenchError:
-        return None, None
+        return None, f"cannot read parity artifact {path}"
     if not isinstance(artifact, dict):
         return None, "parity artifact is not an object"
     if artifact.get("status") != status:
@@ -762,20 +771,20 @@ def parity_artifact(path: Path, status: str):
     return artifact, None
 
 
-# Structured result of one logits entry: the distribution metrics the entry was
-# decided on (max error, KL, top-1 margin, top-k overlap) instead of only an
-# exit code. A passing entry must have one -- otherwise the readout silently
-# degrades to an exit code. A failing entry may lack it (the tool died before
-# comparing), and the exit-code cause must survive.
-def compare_report(path: Path, status: str):
+# Structured result of one parity entry: the metrics the entry was decided on
+# (logits: max error, KL, top-1 margin, top-k overlap; tokens: matched prefix)
+# instead of only an exit code. A passing entry must have one -- otherwise the
+# readout silently degrades to an exit code. A failing entry may lack it (the
+# tool died before comparing), and the exit-code cause must survive.
+def compare_report(path: Path, status: str, kind: str):
     if not path.is_file():
-        return None, ("logits entry produced no compare report"
+        return None, (f"{kind} entry produced no compare report"
                       if status == "pass" else None)
     try:
         report = read_json(path)
     except BenchError:
         return None, f"cannot read compare report {path}"
-    errors = schema_errors(report, COMPARE_SCHEMA_PATH, "compare")
+    errors = schema_errors(report, COMPARE_SCHEMA_BY_KIND[kind], "compare")
     if errors:
         return None, "compare report schema errors: " + "; ".join(errors[:3])
     if report["ok"] != (status == "pass"):
@@ -1028,14 +1037,18 @@ def validate_manifest(manifest: dict) -> None:
 
 def validate_parity(payload: dict) -> None:
     _validate_doc(payload, PARITY_SCHEMA_PATH, "parity", EXIT_PARTIAL)
-    # The embedded logits report is a versioned contract of its own, so it is
-    # typed at every read of parity.json (the gate and the store), not only
+    # The embedded compare reports are versioned contracts of their own, so each
+    # is typed at every read of parity.json (the gate and the store), not only
     # where command_parity writes it.
     for entry in payload.get("entries", []):
         report = entry.get("compare")
         if report is None:
             continue
-        errors = schema_errors(report, COMPARE_SCHEMA_PATH, "compare")
+        schema = COMPARE_SCHEMA_BY_KIND.get(entry.get("kind"))
+        if schema is None:
+            fail(f"parity {entry.get('id')} kind {entry.get('kind')!r} has no "
+                 "compare contract", EXIT_PARTIAL)
+        errors = schema_errors(report, schema, "compare")
         if errors:
             fail(f"parity {entry.get('id')} compare schema errors: " +
                  "; ".join(errors[:3]), EXIT_PARTIAL)
@@ -1983,13 +1996,15 @@ def command_parity(args) -> int:
                 command = [str(ROOT / "benchmark" / "compare_logits.sh"),
                            str(args.model), tokens, str(entry["atol"]),
                            str(entry["rtol"])]
-                # The script forwards this to `benchmark-tool compare`, which
-                # writes the instinct-compare.v1 report recorded below.
-                entry_env["PARITY_JSON_OUT"] = str(
-                    log_dir / f"{entry['id']}.compare.json")
+                artifact_path = log_dir / f"{entry['id']}.compare.json"
+                # compare_logits.sh forwards this to `benchmark-tool compare`,
+                # which writes the report recorded in the entry below.
+                entry_env["PARITY_JSON_OUT"] = str(artifact_path)
             elif kind == "generation":
                 command = [str(ROOT / "benchmark" / "compare_generation.sh"),
                            str(args.model), tokens, str(entry["n_tokens"])]
+                artifact_path = log_dir / f"{entry['id']}.compare.json"
+                entry_env["PARITY_JSON_OUT"] = str(artifact_path)
             else:
                 artifact_path = log_dir / f"{entry['id']}.json"
                 command = [sys.executable, str(server_tool),
@@ -2038,12 +2053,10 @@ def command_parity(args) -> int:
             if kind == "server":
                 payload, payload_error = parity_artifact(artifact_path, status)
                 key = "artifact"
-            elif kind == "logits":
-                payload, payload_error = compare_report(
-                    log_dir / f"{entry['id']}.compare.json", status)
-                key = "compare"
             else:
-                payload = payload_error = key = None
+                payload, payload_error = compare_report(artifact_path, status,
+                                                        kind)
+                key = "compare"
             if payload is not None:
                 record[key] = payload
             if payload_error is not None:

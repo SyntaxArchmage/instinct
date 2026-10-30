@@ -1,0 +1,16 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "instinct-token-compare.v1.json",
+  "title": "benchmark-tool tokens report v1",
+  "description": "Machine-readable result of `benchmark-tool tokens` for one i32 token-stream pair. Gives a generation parity entry its matched prefix instead of only an exit code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "ok", "tokens", "expected_tokens", "matched_prefix"],
+  "properties": {
+    "schema": {"const": "instinct-token-compare.v1"},
+    "ok": {"type": "boolean"},
+    "tokens": {"type": "integer", "minimum": 0},
+    "expected_tokens": {"type": "integer", "minimum": 0},
+    "matched_prefix": {"type": "integer", "minimum": 0}
+  }
+}

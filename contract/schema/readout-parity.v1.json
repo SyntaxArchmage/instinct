@@ -131,7 +131,7 @@
           },
           "compare": {
             "type": "object",
-            "description": "instinct-compare.v1 report for a logits entry"
+            "description": "instinct-compare.v1 (logits) or instinct-token-compare.v1 (generation) report for the entry"
           }
         }
       }

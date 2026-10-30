@@ -97,13 +97,15 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
   `parity.json` / `baseline.json` 由 `contract/schema/readout-{run,gate,parity,
   baseline}.v1.json` 在写出与决策读取时校验，`record_run.py` 通过同一 contract
   validator 复核。
-- logits parity entry 带结构化 metric：`compare_logits.sh` 把 `PARITY_JSON_OUT`
-  转发给 `benchmark-tool compare --json-out`，产出
+- logits 与 generation parity entry 都带结构化 metric：两个脚本把
+  `PARITY_JSON_OUT` 转发给 `benchmark-tool`，分别产出
   [`instinct-compare.v1`](../contract/schema/instinct-compare.v1.json)
-  （mismatches / max_abs / max_rel / KL / top-1 margin / top-k overlap）。`bench.py parity`
-  校验后写进 entry 的 `compare`；pass entry 缺报告、schema 不合法或 verdict 与
-  exit code 不一致都让 entry 变 error，而不是静默退回「只看 exit code」（已 fail 的
-  entry 保留原始原因）。
+  （mismatches / max_abs / max_rel / KL / top-1 margin / top-k overlap）与
+  [`instinct-token-compare.v1`](../contract/schema/instinct-token-compare.v1.json)
+  （tokens / expected_tokens / matched_prefix）。`bench.py parity` 按 kind 选
+  schema 校验后写进 entry 的 `compare`；pass entry 缺报告、schema 不合法或 verdict
+  与 exit code 不一致都让 entry 变 error，而不是静默退回「只看 exit code」
+  （已 fail 的 entry 保留原始原因）。
 - harness 自身有 stdlib unit tests：`python3 benchmark/harness/test_bench.py`（也由
   顶层 `ctest` 的 `benchmark.harness` 运行，不依赖 benchmark/llama.cpp build）。
 - B0 baseline 已由两次 clean run accept：`smoke` 与 `standard` 两个 tier 都在
@@ -350,9 +352,9 @@ token 流与 speculative counters）、`score.candidates`、`samples.candidates`
 （group sampling 每个 sample 的 actual/expected 与 matched_prefix，另记完整
 `config` recipe）及 CLI 流，单独运行时 mismatch
 返回 `EXIT_REGRESSION`（1）。`parity.json` 的 server entry 额外嵌入该 readout
-（若已生成，且其 `status` 与 entry 一致；否则 entry 记 error、不嵌入），失败
-归因随 parity.json 一起 hash/copy。cross-llama 的 token 相等仍只作探索性读数，
-见上一节。
+（pass entry 必须有且其 `status` 与 entry 一致，否则 entry 记 error；fail entry
+保留原始原因），失败归因随 parity.json 一起 hash/copy。cross-llama 的 token
+相等仍只作探索性读数，见上一节。
 
 ```bash
 python3 benchmark/harness/server_parity.py \

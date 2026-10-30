@@ -253,6 +253,22 @@ class ParitySchemaTest(unittest.TestCase):
         with self.assertRaises(bench.BenchError):
             bench.validate_parity(payload)
 
+    def test_embedded_token_report_uses_its_own_schema(self):
+        payload = make_parity()
+        report = make_token_compare_report()
+        payload["entries"].append({"id": "gen-8", "kind": "generation",
+                                   "status": "pass", "log": "log",
+                                   "compare": report})
+        bench.validate_parity(payload)
+        payload["entries"][-1]["compare"] = make_compare_report()
+        with self.assertRaises(bench.BenchError):
+            bench.validate_parity(payload)
+        # An unknown kind must not silently fall back to the logits contract.
+        payload["entries"][-1]["kind"] = "server"
+        payload["entries"][-1]["compare"] = report
+        with self.assertRaises(bench.BenchError):
+            bench.validate_parity(payload)
+
     def test_read_parity_validates(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "parity.json"
@@ -293,9 +309,15 @@ class ParityArtifactTest(unittest.TestCase):
         self.assertIsNone(artifact)
         self.assertIn("not an object", error)
 
-    def test_missing_artifact_is_tolerated(self):
+    def test_missing_artifact_fails_a_passing_entry(self):
         artifact, error = bench.parity_artifact(
             Path("/nonexistent/parity.json"), "pass")
+        self.assertIsNone(artifact)
+        self.assertIn("no parity artifact", error)
+
+    def test_missing_artifact_keeps_a_failing_entry_cause(self):
+        artifact, error = bench.parity_artifact(
+            Path("/nonexistent/parity.json"), "fail")
         self.assertIsNone(artifact)
         self.assertIsNone(error)
 
@@ -322,6 +344,13 @@ def make_compare_report(**overrides):
     return report
 
 
+def make_token_compare_report(**overrides):
+    report = {"schema": "instinct-token-compare.v1", "ok": True,
+              "tokens": 8, "expected_tokens": 8, "matched_prefix": 8}
+    report.update(overrides)
+    return report
+
+
 class CompareReportTest(unittest.TestCase):
     def write_report(self, report):
         path = self.tmp / "compare.json"
@@ -335,31 +364,45 @@ class CompareReportTest(unittest.TestCase):
 
     def test_passing_report_is_recorded(self):
         report, error = bench.compare_report(self.write_report(make_compare_report()),
-                                             "pass")
+                                             "pass", "logits")
         self.assertEqual(report["schema"], "instinct-compare.v1")
         self.assertIsNone(error)
 
     def test_missing_report_fails_a_passing_entry(self):
         report, error = bench.compare_report(
-            self.tmp / "absent.json", "pass")
+            self.tmp / "absent.json", "pass", "logits")
         self.assertIsNone(report)
         self.assertIn("no compare report", error)
 
     def test_missing_report_keeps_a_failing_entry_cause(self):
         report, error = bench.compare_report(
-            self.tmp / "absent.json", "fail")
+            self.tmp / "absent.json", "fail", "generation")
         self.assertIsNone(report)
         self.assertIsNone(error)
 
+    def test_generation_report_uses_the_token_schema(self):
+        path = self.tmp / "tokens.json"
+        bench.write_json(path, make_token_compare_report(tokens=16,
+                                                         expected_tokens=16,
+                                                         matched_prefix=16))
+        report, error = bench.compare_report(path, "pass", "generation")
+        self.assertEqual(report["matched_prefix"], 16)
+        self.assertIsNone(error)
+        # A logits-shaped report must not pass as a generation one.
+        report, error = bench.compare_report(
+            self.write_report(make_compare_report()), "pass", "generation")
+        self.assertIsNone(report)
+        self.assertIn("schema errors", error)
+
     def test_verdict_mismatch_is_an_error(self):
         path = self.write_report(make_compare_report(ok=False, mismatches=3))
-        report, error = bench.compare_report(path, "pass")
+        report, error = bench.compare_report(path, "pass", "logits")
         self.assertIsNone(report)
         self.assertIn("verdict differs", error)
 
     def test_schema_violation_is_an_error(self):
         path = self.write_report(make_compare_report(top1_match="yes"))
-        report, error = bench.compare_report(path, "pass")
+        report, error = bench.compare_report(path, "pass", "logits")
         self.assertIsNone(report)
         self.assertIn("schema errors", error)
 

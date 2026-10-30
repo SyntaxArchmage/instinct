@@ -209,7 +209,11 @@ BACKEND=cuda benchmark/compare_logits.sh <model.gguf> <token,ids> [atol] [rtol]
    `--json-out FILE` 把同一裁决写成 `instinct-compare.v1`
    （[schema](../../contract/schema/instinct-compare.v1.json)：mismatches /
    first_bad / max_abs / max_rel / top-1 / margin / KL / top-k overlap，非有限值记
-   `null`），供 readout harness 读取而不解析人读文本。
+   `null`），供 readout harness 读取而不解析人读文本。`benchmark-tool tokens`
+   同样接受 `--json-out`，写出 `instinct-token-compare.v1`
+   （[schema](../../contract/schema/instinct-token-compare.v1.json)：tokens /
+   expected_tokens / matched_prefix / ok），让 generation parity 也带上它的
+   等价性 metric。两个脚本都用 `PARITY_JSON_OUT` 转发这个路径。
    脚本输出 model/tokens/backend/llama commit/容差；`KEEP=1` 把两份 dump 留在
    `benchmark/results/logits/<model>_<token-count>_<hash>/`，内含与 backend 无关的
    `llama.f32` 和 `ours.<backend>.f32`；长 token list 不会超过文件名长度限制。换

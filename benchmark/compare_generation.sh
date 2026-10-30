@@ -7,6 +7,8 @@
 #      PENALTY_LAST_N / PENALTY_REPEAT / PENALTY_FREQ / PENALTY_PRESENT
 #      (unset = no penalties). Both legs use the same values, so a penalized run
 #      compares the penalty implementations as well as the model state.
+#      PARITY_JSON_OUT=<path> additionally writes an instinct-token-compare.v1
+#      report.
 #
 # Both sides decode greedily from the same prompt for n_tokens (the reference
 # stops at EOS), then `benchmark-tool tokens` compares the ID streams. This is
@@ -27,6 +29,8 @@ GEN=${3:?usage: compare_generation.sh <model.gguf> <token,ids> <n_tokens>}
 BACKEND=${BACKEND:-cuda}
 CHUNK_ARGS=()
 if [ -n "${PREFILL_CHUNK:-}" ]; then CHUNK_ARGS=(--prefill-chunk "$PREFILL_CHUNK"); fi
+JSON_ARGS=()
+if [ -n "${PARITY_JSON_OUT:-}" ]; then JSON_ARGS=(--json-out "$PARITY_JSON_OUT"); fi
 # Both tools spell the four penalty flags the same way.
 PENALTY_ARGS=()
 if [ -n "${PENALTY_LAST_N:-}" ]; then PENALTY_ARGS+=(--penalty-last-n "$PENALTY_LAST_N"); fi
@@ -60,4 +64,4 @@ cli_pid=$!
     "${PENALTY_ARGS[@]}" --gen-tokens "$GEN" --gen-out "$LLAMA" &
 llama_pid=$!
 parity_wait "$cli_pid" "$llama_pid"
-"$PARITY_COMPARE" tokens "$OURS" "$LLAMA"
+"$PARITY_COMPARE" tokens "$OURS" "$LLAMA" "${JSON_ARGS[@]}"

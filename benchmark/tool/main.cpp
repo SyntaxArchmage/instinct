@@ -3,7 +3,7 @@
 //   benchmark-tool compare <actual.f32> <expected.f32>
 //       [--atol V] [--rtol V] [--exact] [--top1] [--top1-margin V]
 //       [--topk N] [--json-out FILE]
-//   benchmark-tool tokens <actual.i32> <expected.i32>
+//   benchmark-tool tokens <actual.i32> <expected.i32> [--json-out FILE]
 //
 // Raw f32 dumps are compared element-wise with |a-b| <= atol + rtol*|b|.
 // --exact compares the raw bytes instead. --top1 reports argmax/margin for both
@@ -11,7 +11,8 @@
 // --top1-margin V tolerates a mismatch when the expected margin is below V.
 // KL(P_expected || P_actual) is always reported, and --topk N additionally
 // reports the overlap of the two top-N token sets. --json-out FILE writes the
-// same verdict as an instinct-compare.v1 report for machine consumers.
+// same verdict as an instinct-compare.v1 (compare) or instinct-token-compare.v1
+// (tokens) report for machine consumers.
 // `tokens` compares i32 token sequences
 // and reports their equal leading prefix, so a shorter sequence that hits EOS
 // is not a size error. Exit code 0 means the buffers match, 1 means they do
@@ -38,7 +39,8 @@ void usage() {
                  "usage: benchmark-tool compare <actual.f32> <expected.f32> "
                  "[--atol V] [--rtol V] [--exact] [--top1] [--top1-margin V] "
                  "[--topk N] [--json-out FILE]\n"
-                 "       benchmark-tool tokens <actual.i32> <expected.i32>\n");
+                 "       benchmark-tool tokens <actual.i32> <expected.i32> "
+                 "[--json-out FILE]\n");
 }
 
 bool parse_tolerance(const char* text, double* value) {
@@ -162,7 +164,26 @@ std::string compare_report_json(const benchmark::Diff& diff,
 // Bound the printed set; the comparison itself clamps to the dump length.
 constexpr long kMaxTopK = 1024;
 
-int compare_tokens(const char* actual_path, const char* expected_path) {
+// instinct-token-compare.v1 (contract/schema/instinct-token-compare.v1.json).
+// The token stream's equivalence metric is the equal leading prefix, so that is
+// what a generation parity entry records instead of only an exit code.
+std::string token_report_json(const benchmark::TokenDiff& diff) {
+    std::string out;
+    out.reserve(160);
+    out += "{\"schema\":\"instinct-token-compare.v1\",\"ok\":";
+    out += diff.same ? "true" : "false";
+    out += ",\"tokens\":";
+    append_json_uint(&out, diff.actual_size);
+    out += ",\"expected_tokens\":";
+    append_json_uint(&out, diff.expected_size);
+    out += ",\"matched_prefix\":";
+    append_json_uint(&out, diff.matched_prefix);
+    out += "}\n";
+    return out;
+}
+
+int compare_tokens(const char* actual_path, const char* expected_path,
+                   const char* json_out) {
     std::string error;
     std::vector<std::int32_t> actual;
     std::vector<std::int32_t> expected;
@@ -191,10 +212,24 @@ int compare_tokens(const char* actual_path, const char* expected_path) {
             std::printf("\n");
         }
     }
+    if (json_out != nullptr &&
+        !benchmark_tool::write_raw(json_out, token_report_json(diff))) {
+        return 2;
+    }
     return diff.same ? 0 : 1;
 }
 
 }  // namespace
+
+// Every value-bearing option in this tool is `--flag V`; one reader keeps the
+// missing-value error identical across subcommands.
+const char* option_value(int argc, char** argv, int index) {
+    if (index + 1 >= argc) {
+        std::fprintf(stderr, "error: %s requires a value\n", argv[index]);
+        return nullptr;
+    }
+    return argv[index + 1];
+}
 
 int main(int argc, char** argv) {
     if (argc < 4) {
@@ -204,11 +239,19 @@ int main(int argc, char** argv) {
     const char* actual_path = argv[2];
     const char* expected_path = argv[3];
     if (std::strcmp(argv[1], "tokens") == 0) {
-        if (argc != 4) {
-            usage();
-            return 2;
+        // `tokens` has exactly one option, so anything else is a mistake.
+        const char* json_out = nullptr;
+        for (int i = 4; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--json-out") != 0) {
+                std::fprintf(stderr, "error: unknown option: %s\n", argv[i]);
+                usage();
+                return 2;
+            }
+            json_out = option_value(argc, argv, i);
+            if (json_out == nullptr) return 2;
+            ++i;
         }
-        return compare_tokens(actual_path, expected_path);
+        return compare_tokens(actual_path, expected_path, json_out);
     }
     if (std::strcmp(argv[1], "compare") != 0) {
         usage();
@@ -226,11 +269,10 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--exact") == 0) {
             exact = true;
         } else if (std::strcmp(argv[i], "--json-out") == 0) {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "error: --json-out requires a path\n");
-                return 2;
-            }
-            json_out = argv[++i];
+            json_out = option_value(argc, argv, i);
+            if (json_out == nullptr) return 2;
+            ++i;
+            continue;
         } else if (std::strcmp(argv[i], "--top1") == 0) {
             check_top1 = true;
         } else if (std::strcmp(argv[i], "--topk") == 0) {
