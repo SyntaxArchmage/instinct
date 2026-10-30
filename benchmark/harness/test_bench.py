@@ -1039,6 +1039,64 @@ class PlanVariantsTest(unittest.TestCase):
             [(0, 0), (4096, 4)])
 
 
+def make_server_compare(**overrides):
+    """The smallest server-vs-llama readout the compare contract accepts."""
+    stat = {"median": 1.0, "mad": 0.0, "n": 2}
+    # The row comes from the producer, so the fixture cannot drift from it.
+    sample = bench.server_compare_row(
+        [1, 2], "max_tokens", 0.5, None,
+        {"prompt_n": 64, "prompt_ms": 1.0, "predicted_n": 2,
+         "predicted_ms": 10.0}, 1)
+    leg = {"samples": [sample], "streams_deterministic": True,
+           "wall_s": stat, "ttft_s": dict(stat, median=None),
+           "prefill_tokens_per_s": stat, "decode_tokens_per_s": stat}
+    readout = {
+        "schema": "instinct-server-compare.v1",
+        "created_at": "2026-10-31T00:00:00Z",
+        "code": make_code(),
+        "model": {"path": "model.gguf", "sha256": "d" * 64},
+        "instinct_build": make_build(),
+        "llama_build": {"binary": "llama-server", "sha256": "e" * 64,
+                        "version": "b1", "devices": []},
+        "legs": {"instinct": {"command": ["instinct-server"], "log": "a"},
+                 "llama": {"command": ["llama-server"], "log": "b"}},
+        "prompt_tokens": [64],
+        "max_new_tokens": 2,
+        "prefill_chunk": 128,
+        "llama_batch": 128,
+        "reps": 2,
+        "warmup": 1,
+        "stream": False,
+        "cases": [{"prompt_tokens": 64, "matched_prefix": 2,
+                   "instinct": leg, "llama": leg}],
+    }
+    readout.update(overrides)
+    return readout
+
+
+class ServerCompareContractTest(unittest.TestCase):
+    def test_minimal_readout_is_valid(self):
+        bench.validate_server_compare(make_server_compare())
+
+    def test_missing_cases_rejected(self):
+        readout = make_server_compare()
+        del readout["cases"]
+        with self.assertRaises(bench.BenchError):
+            bench.validate_server_compare(readout)
+
+    def test_unknown_case_field_rejected(self):
+        readout = make_server_compare()
+        readout["cases"][0]["extra"] = 1
+        with self.assertRaises(bench.BenchError):
+            bench.validate_server_compare(readout)
+
+    def test_negative_matched_prefix_rejected(self):
+        readout = make_server_compare()
+        readout["cases"][0]["matched_prefix"] = -1
+        with self.assertRaises(bench.BenchError):
+            bench.validate_server_compare(readout)
+
+
 class ScoreBodyTest(unittest.TestCase):
     def test_score_body_lists_distinct_continuations(self):
         body = server_bench.score_body("1,2", 2, 3)

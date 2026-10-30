@@ -1,0 +1,459 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "instinct-server-compare.v1.json",
+  "title": "server compare readout v1",
+  "description": "exploratory HTTP readout comparing instinct-server with llama-server on the same token-ID prompt: greedy token streams plus prefill/decode throughput. Not a gate; thresholds are an open design question (docs/design/19).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "created_at",
+    "code",
+    "model",
+    "instinct_build",
+    "llama_build",
+    "prompt_tokens",
+    "max_new_tokens",
+    "prefill_chunk",
+    "llama_batch",
+    "reps",
+    "warmup",
+    "stream",
+    "cases"
+  ],
+  "definitions": {
+    "stat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "median",
+        "mad",
+        "n"
+      ],
+      "properties": {
+        "median": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mad": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tokens",
+        "finish_reason",
+        "wall_s",
+        "ttft_s",
+        "prompt_n",
+        "prompt_ms",
+        "predicted_n",
+        "predicted_ms",
+        "decode_steps"
+      ],
+      "properties": {
+        "tokens": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "finish_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wall_s": {
+          "type": "number"
+        },
+        "ttft_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "prompt_n": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "prompt_ms": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "predicted_n": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "predicted_ms": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "decode_steps": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "leg": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "samples",
+        "streams_deterministic",
+        "wall_s",
+        "ttft_s",
+        "prefill_tokens_per_s",
+        "decode_tokens_per_s"
+      ],
+      "properties": {
+        "samples": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/sample"
+          }
+        },
+        "streams_deterministic": {
+          "type": "boolean"
+        },
+        "wall_s": {
+          "$ref": "#/definitions/stat"
+        },
+        "ttft_s": {
+          "$ref": "#/definitions/stat"
+        },
+        "prefill_tokens_per_s": {
+          "$ref": "#/definitions/stat"
+        },
+        "decode_tokens_per_s": {
+          "$ref": "#/definitions/stat"
+        }
+      }
+    },
+    "build_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cli_path",
+        "cli_sha256",
+        "cmake_build_type",
+        "cuda_arch",
+        "compiler",
+        "build_commit",
+        "build_dirty"
+      ],
+      "properties": {
+        "cli_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cli_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "cmake_build_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cuda_arch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compiler": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "build_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "build_dirty": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "hardware": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "null for the cpu backend: probe_hardware only inspects a GPU run",
+      "additionalProperties": false,
+      "required": [
+        "cpu",
+        "os",
+        "cuda_visible_devices",
+        "gpus"
+      ],
+      "properties": {
+        "cpu": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "cuda_visible_devices": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gpus": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "index",
+              "name",
+              "uuid",
+              "driver",
+              "memory_total_mib"
+            ],
+            "properties": {
+              "index": {
+                "$ref": "#/definitions/count"
+              },
+              "name": {
+                "type": "string"
+              },
+              "uuid": {
+                "type": "string"
+              },
+              "driver": {
+                "type": "string"
+              },
+              "memory_total_mib": {
+                "$ref": "#/definitions/count"
+              }
+            }
+          }
+        }
+      }
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "leg_command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "command",
+        "log"
+      ],
+      "properties": {
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "log": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema": {
+      "type": "string",
+      "pattern": "^instinct-server-compare\\.v[1-9][0-9]*$"
+    },
+    "created_at": {
+      "type": "string",
+      "minLength": 20
+    },
+    "code": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commit",
+        "dirty",
+        "diff_sha256"
+      ],
+      "properties": {
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dirty": {
+          "type": "boolean"
+        },
+        "diff_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "hardware": {
+      "$ref": "#/definitions/hardware"
+    },
+    "instinct_build": {
+      "$ref": "#/definitions/build_info"
+    },
+    "llama_build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "binary",
+        "sha256",
+        "version",
+        "devices"
+      ],
+      "properties": {
+        "binary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "devices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "prompt_tokens": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "max_new_tokens": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "prefill_chunk": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "llama_batch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "reps": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "warmup": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "stream": {
+      "type": "boolean"
+    },
+    "legs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instinct",
+        "llama"
+      ],
+      "properties": {
+        "instinct": {
+          "$ref": "#/definitions/leg_command"
+        },
+        "llama": {
+          "$ref": "#/definitions/leg_command"
+        }
+      }
+    },
+    "cases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "prompt_tokens",
+          "matched_prefix",
+          "instinct",
+          "llama"
+        ],
+        "properties": {
+          "prompt_tokens": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "matched_prefix": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "instinct": {
+            "$ref": "#/definitions/leg"
+          },
+          "llama": {
+            "$ref": "#/definitions/leg"
+          }
+        }
+      }
+    }
+  }
+}

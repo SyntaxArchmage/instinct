@@ -226,7 +226,11 @@ rate，不是 token throughput，也不可与 generate 的 decode t/s 直接比�
 
 ### Server parity/throughput vs llama-server
 
-`benchmark/harness/server_compare.py` 是探索性 readout（不是 gate）：依次启动
+`benchmark/harness/server_compare.py` 是探索性 readout（不是 gate；阈值仍未定，
+见 19 的 OPEN），但 readout 形状是 contract：写出前按
+[`contract/schema/instinct-server-compare.v1.json`](../contract/schema/instinct-server-compare.v1.json)
+校验，`schema` 字段接受任意 `instinct-server-compare.vN`，与其它 readout 的版本轴
+一致。依次启动
 `instinct-server` 与 `llama-server`，向两侧发送同一组 raw token ID 的 greedy 请求，
 比较生成 token 流、wall time 与各自的 prefill/decode 读数。协议不经过 tokenizer：
 instinct 走 `POST /generate`（`eos=-1` 关闭 EOS），llama.cpp 走 `POST /completion`

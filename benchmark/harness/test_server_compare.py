@@ -18,17 +18,13 @@ import server_compare  # noqa: E402
 
 def sample(tokens, *, prompt_n=1024, prompt_ms=2.0, predicted_n=4,
            predicted_ms=100.0, wall_s=0.2, ttft_s=None):
-    return {
-        "tokens": tokens,
-        "finish_reason": "max_tokens",
-        "wall_s": wall_s,
-        "ttft_s": ttft_s,
-        "prompt_n": prompt_n,
-        "prompt_ms": prompt_ms,
-        "predicted_n": predicted_n,
-        "predicted_ms": predicted_ms,
-        "decode_steps": predicted_n - 1,
-    }
+    # Same producer as the harness, so the fixture cannot drift from the row
+    # shape the comparison readout writes.
+    return bench.server_compare_row(
+        tokens, "max_tokens", wall_s, ttft_s,
+        {"prompt_n": prompt_n, "prompt_ms": prompt_ms,
+         "predicted_n": predicted_n, "predicted_ms": predicted_ms},
+        predicted_n - 1)
 
 
 class ParseLengthsTest(unittest.TestCase):

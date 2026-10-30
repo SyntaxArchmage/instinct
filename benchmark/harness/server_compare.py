@@ -70,35 +70,25 @@ def llama_decode_steps(predicted_n) -> int | None:
     return max(predicted_n - 1, 0) if predicted_n is not None else None
 
 
-def make_row(tokens: list[int], finish_reason, wall_s: float, ttft_s,
-             timings: dict, decode_steps: int | None) -> dict:
-    return {
-        "tokens": tokens,
-        "finish_reason": finish_reason,
-        "wall_s": wall_s,
-        "ttft_s": ttft_s,
-        "prompt_n": timings.get("prompt_n"),
-        "prompt_ms": timings.get("prompt_ms"),
-        "predicted_n": timings.get("predicted_n"),
-        "predicted_ms": timings.get("predicted_ms"),
-        "decode_steps": decode_steps,
-    }
 
 
 def sample_instinct(port: int, body: bytes, timeout_s: float) -> dict:
     wall_s, payload = bench.http_json(
         f"http://127.0.0.1:{port}/generate", timeout_s, body)
     timings = payload.get("timings") or {}
-    return make_row(payload["tokens"], payload.get("finish_reason"), wall_s,
-                    None, timings, timings.get("decode_steps"))
+    return bench.server_compare_row(payload["tokens"],
+                                    payload.get("finish_reason"), wall_s,
+                                    None, timings,
+                                    timings.get("decode_steps"))
 
 
 def sample_instinct_stream(port: int, body: bytes, timeout_s: float) -> dict:
     result = bench.instinct_stream(
         f"http://127.0.0.1:{port}/generate", timeout_s, body)
-    return make_row(result.tokens, result.finish_reason, result.wall_s,
-                    result.ttft_s, result.timings,
-                    result.timings.get("decode_steps"))
+    return bench.server_compare_row(result.tokens, result.finish_reason,
+                                    result.wall_s, result.ttft_s,
+                                    result.timings,
+                                    result.timings.get("decode_steps"))
 
 
 def sample_llama(port: int, body: bytes, timeout_s: float) -> dict:
@@ -106,9 +96,11 @@ def sample_llama(port: int, body: bytes, timeout_s: float) -> dict:
         f"http://127.0.0.1:{port}/completion", timeout_s, body,
         headers={"Content-Type": "application/json"})
     timings = payload.get("timings") or {}
-    return make_row(payload.get("tokens") or [], payload.get("stop_type"),
-                    wall_s, None, timings,
-                    llama_decode_steps(timings.get("predicted_n")))
+    return bench.server_compare_row(payload.get("tokens") or [],
+                                    payload.get("stop_type"), wall_s, None,
+                                    timings,
+                                    llama_decode_steps(
+                                        timings.get("predicted_n")))
 
 
 def sample_llama_stream(port: int, body: bytes, timeout_s: float) -> dict:
@@ -137,8 +129,10 @@ def sample_llama_stream(port: int, body: bytes, timeout_s: float) -> dict:
     if finish_reason is None or not timings:
         bench.fail("/completion stream ended without stop and timings",
                    bench.EXIT_PARTIAL)
-    return make_row(tokens, finish_reason, last_arrival - started, ttft_s,
-                    timings, llama_decode_steps(timings.get("predicted_n")))
+    return bench.server_compare_row(tokens, finish_reason,
+                                    last_arrival - started, ttft_s, timings,
+                                    llama_decode_steps(
+                                        timings.get("predicted_n")))
 
 
 def summarize(label: str, samples: list[dict],
@@ -327,7 +321,7 @@ def main(argv=None) -> int:
                                    args.max_new_tokens),
             })
         result = {
-            "schema": "instinct-server-compare.v3",
+            "schema": "instinct-server-compare.v1",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -348,6 +342,7 @@ def main(argv=None) -> int:
             "stream": args.stream,
             "cases": cases,
         }
+        bench.validate_server_compare(result)
         out = args.out or (bench.DEFAULT_RESULTS /
                            f"server-compare-{bench.utc_stamp()}.json")
         bench.write_json(out, result)

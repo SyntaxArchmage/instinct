@@ -64,6 +64,10 @@ HANDOFF_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-handoff.v1.json"
 # artifact's own schema string.
 SERVER_PARITY_SCHEMA_PATH = (ROOT / "contract" / "schema" /
                              "instinct-server-parity.v1.json")
+# The exploratory server-vs-llama comparison is stored as a readout too, so its
+# shape is a contract even though no threshold is gated yet.
+SERVER_COMPARE_SCHEMA_PATH = (ROOT / "contract" / "schema" /
+                              "instinct-server-compare.v1.json")
 
 SUITE_SCHEMA = "readout-suite.v1"
 BENCH_SCHEMA = "instinct-benchmark.v1"
@@ -995,6 +999,24 @@ def parity_samples_body(tokens_csv: str, max_new_tokens: int,
                          seed=samples["seed"], sampling=samples).encode()
 
 
+# One sample row of the server-vs-llama comparison readout. The schema and the
+# harness tests both read this shape, so it is produced in one place.
+def server_compare_row(tokens: list[int], finish_reason, wall_s: float,
+                       ttft_s, timings: dict,
+                       decode_steps: int | None) -> dict:
+    return {
+        "tokens": tokens,
+        "finish_reason": finish_reason,
+        "wall_s": wall_s,
+        "ttft_s": ttft_s,
+        "prompt_n": timings.get("prompt_n"),
+        "prompt_ms": timings.get("prompt_ms"),
+        "predicted_n": timings.get("predicted_n"),
+        "predicted_ms": timings.get("predicted_ms"),
+        "decode_steps": decode_steps,
+    }
+
+
 def median_mad(values: list[float]) -> dict:
     clean = [float(value) for value in values if value is not None]
     if not clean:
@@ -1066,6 +1088,11 @@ def _validate_doc(payload, schema_path: Path, label: str,
 
 def validate_benchmark(payload: dict) -> None:
     _validate_doc(payload, BENCH_SCHEMA_PATH, "benchmark")
+
+
+def validate_server_compare(payload: dict) -> None:
+    _validate_doc(payload, SERVER_COMPARE_SCHEMA_PATH, "server compare",
+                  EXIT_PARTIAL)
 
 
 def validate_manifest(manifest: dict) -> None:
