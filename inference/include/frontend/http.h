@@ -81,7 +81,14 @@ struct HttpRequest {
     std::string_view query;
     std::string_view version;
     std::string_view body;
-    std::size_t consumed = 0;  // header bytes + Content-Length body
+    // Length of the whole request frame: header block + Content-Length body.
+    // Set as soon as the headers frame, so a caller that is still reading the
+    // body can count bytes instead of re-parsing the head; 0 until then.
+    std::size_t consumed = 0;
+    // Bytes still missing from the frame, for a caller feeding the parser
+    // incrementally: 0 means the request is complete. Also set as soon as the
+    // headers frame, so the caller never has to know the framing rule.
+    std::size_t bytes_needed = 0;
     bool keep_alive = false;
     // Set once the headers frame, even if the body is still pending, so the
     // caller can send the interim response before the upload starts.
@@ -95,6 +102,13 @@ enum class HttpParseStatus {
     TooLarge,    // header block or body exceeds the caller's limits
     ExpectationFailed,  // Expect other than 100-continue
 };
+
+// True when the framed request is fully buffered. The parser's own completion
+// test, so a caller feeding it incrementally never re-derives the framing rule.
+inline bool request_frame_complete(const HttpRequest& request,
+                                   std::string_view buffer) {
+    return request.consumed != 0 && buffer.size() >= request.consumed;
+}
 
 // Parses one request from the front of `buffer`. Request bodies are framed by
 // an explicit Content-Length only: chunked transfer encoding and header
@@ -113,6 +127,8 @@ inline HttpParseStatus parse_http_request(std::string_view buffer,
         *error = std::string(message);
         return status;
     };
+    request->consumed = 0;
+    request->bytes_needed = 0;
     const std::size_t header_end = buffer.find("\r\n\r\n");
     if (header_end == std::string_view::npos) {
         if (buffer.size() > max_header_bytes) {
@@ -222,12 +238,15 @@ inline HttpParseStatus parse_http_request(std::string_view buffer,
     }
 
     // Header-derived fields are valid as soon as the head frames: a pending
-    // body is the caller's cue to send the interim response, not a framing
-    // error.
+    // body is the caller's cue to send the interim response, not an error.
+    request->consumed = header_size + content_length;
     request->expect_continue = expect_continue;
-    if (buffer.size() < header_size + content_length) {
-        return HttpParseStatus::Incomplete;
-    }
+    // A pipelined buffer can already hold the next request, so the missing
+    // count is clamped rather than computed by subtraction.
+    request->bytes_needed = request->consumed > buffer.size()
+                                ? request->consumed - buffer.size()
+                                : 0;
+    if (request->bytes_needed != 0) return HttpParseStatus::Incomplete;
 
     const std::size_t question = target.find('?');
     request->method = method;
@@ -237,7 +256,6 @@ inline HttpParseStatus parse_http_request(std::string_view buffer,
                                                         : target.substr(question + 1);
     request->version = version;
     request->body = buffer.substr(header_size, content_length);
-    request->consumed = header_size + content_length;
     request->keep_alive = version == "HTTP/1.1"
                               ? !connection_close
                               : connection_keep_alive && !connection_close;

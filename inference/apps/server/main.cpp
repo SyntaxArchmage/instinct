@@ -21,6 +21,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1165,12 +1166,27 @@ void handle_client(ClientConnection& client, const ModelT& model,
                 (void)send_all(fd, status_line(100) + "\r\n\r\n");
                 continue_sent = true;
             }
-            const ssize_t received = recv(fd, chunk, sizeof chunk, 0);
+            // A framed request only needs the bytes still missing, so the
+            // body is read by counting instead of re-parsing the head on
+            // every chunk.
+            if (request.bytes_needed != 0) {
+                buffer.reserve(offset + request.consumed);
+            }
+            const std::size_t want =
+                request.bytes_needed == 0
+                    ? sizeof chunk
+                    : std::min(request.bytes_needed, sizeof chunk);
+            const ssize_t received = recv(fd, chunk, want, 0);
             if (received < 0 && errno == EINTR) continue;
             if (received <= 0) return;  // timeout/EOF
             buffer.append(chunk, static_cast<std::size_t>(received));
-            status = instinct::frontend::parse_http_request(
-                pending(), kMaxHeaderBytes, max_body_bytes, &request, &error);
+            // A head still being read must be re-parsed; a framed one only
+            // once its last byte arrives.
+            if (request.bytes_needed == 0 ||
+                instinct::frontend::request_frame_complete(request, pending())) {
+                status = instinct::frontend::parse_http_request(
+                    pending(), kMaxHeaderBytes, max_body_bytes, &request, &error);
+            }
         }
         if (status == instinct::frontend::HttpParseStatus::ExpectationFailed) {
             send_error(fd, 417, error);

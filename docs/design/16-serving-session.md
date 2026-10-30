@@ -126,6 +126,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   错误返回 400 并关闭连接，不做重同步。该值由 `/model` 的 `max_body_bytes` 回报，
   server parity gate 在 cap+1 上断言 413、在 cap 上断言已进入 token 解析，
   并断言超过旧 1 MiB 的 prompt 仍被接受。
+- parser 在 headers 定帧时就把整帧长度（`HttpRequest::consumed`）与还缺多少字节
+  （`bytes_needed`）交给 caller：读 body 时 server 按 `bytes_needed` 定长 `recv`，
+  只在 header 未定帧或最后一字节到达时重新 parse，不再每 4 KiB 重解析整个 head
+  （接近 body 上限的 prompt 会省掉数百次 head 解析与一次整帧拷贝）。
 - 请求 body 只由显式 `Content-Length` 定帧。带 `Expect: 100-continue` 且 body 尚未到达时，
   parser 报告 `Continue`，server 先发 `HTTP/1.1 100 Continue` 再继续读——这是 RFC 7231
   下 curl 等 client 发送 >1 KB body 的默认路径，不发 interim 会让它们干等一秒。

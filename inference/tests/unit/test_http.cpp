@@ -162,6 +162,8 @@ void check_request_framing() {
     CHECK(request.consumed == post.size());
     CHECK(parse(post.substr(0, post.size() - 1), &request, &error) ==
           HttpParseStatus::Incomplete);
+    CHECK(request.consumed == post.size());
+    CHECK(request.bytes_needed == 1);
 
     // The POST body supplies token-ID parameters only when the target has no
     // non-empty query; GET never falls back to its body.
@@ -173,8 +175,11 @@ void check_request_framing() {
     CHECK(generate_query_text(request) == "tokens=9");
     CHECK(parse(get, &request, &error) == HttpParseStatus::Complete);
     CHECK(generate_query_text(request).empty());
+    // A partial head clears the previous request's frame state.
     const std::string partial_header = "GET /health HTTP/1.1\r\nHost: x\r\n";
     CHECK(parse(partial_header, &request, &error) == HttpParseStatus::Incomplete);
+    CHECK(request.consumed == 0);
+    CHECK(request.bytes_needed == 0);
 
     // `Expect: 100-continue` is visible while the body is pending, so the
     // server can send the interim response before the client uploads.
@@ -202,6 +207,8 @@ void check_request_framing() {
     const std::string pipeline = get + v10;
     CHECK(parse(pipeline, &request, &error) == HttpParseStatus::Complete);
     CHECK(request.consumed == get.size());
+    // A pipelined buffer holding the next request reports no missing bytes.
+    CHECK(request.bytes_needed == 0);
     CHECK(parse(std::string_view(pipeline).substr(request.consumed), &request, &error) ==
           HttpParseStatus::Complete);
     CHECK(request.path == "/generate");
