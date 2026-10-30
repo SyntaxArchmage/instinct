@@ -27,6 +27,7 @@ EVAL_SCHEMA = "eval-result.v1"
 RUN_SCHEMA = "readout-run.v1"
 GATE_SCHEMA = "readout-gate.v1"
 PARITY_SCHEMA = "readout-parity.v1"
+BASELINE_SCHEMA = "readout-baseline.v1"
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_STALE = 4
@@ -156,6 +157,23 @@ def record(run_path: Path, gate_path: Path, parity_path: Path | None,
             fail("parity artifact hash does not match gate", EXIT_STALE)
     if gate.get("parity") == "ok" and parity_path is None:
         fail("gate requires the parity artifact", EXIT_STALE)
+    baseline_data = None
+    if baseline_path is not None:
+        try:
+            baseline_data = baseline_path.read_bytes()
+        except OSError as error:
+            fail(f"cannot read baseline {baseline_path}: {error}", EXIT_STALE)
+        try:
+            baseline = json.loads(baseline_data)
+        except json.JSONDecodeError as error:
+            fail(f"invalid baseline JSON: {error}", EXIT_STALE)
+        validate_contract(baseline, BASELINE_SCHEMA)
+        if baseline.get("baseline_id") != gate.get("baseline_id"):
+            fail("baseline id does not match the gate", EXIT_STALE)
+        if baseline.get("model_sha256") != run.get("model", {}).get("sha256"):
+            fail("baseline model does not match the run", EXIT_STALE)
+        if baseline.get("backend") != run.get("backend"):
+            fail("baseline backend does not match the run", EXIT_STALE)
     if gate.get("promotable") and (
             gate.get("parity") != "ok" or gate.get("regressions") or
             gate.get("missing_required")):
@@ -179,9 +197,11 @@ def record(run_path: Path, gate_path: Path, parity_path: Path | None,
     if parity_path is not None:
         shutil.copy2(parity_path, store / "parity.json")
     artifacts["baseline_sha256"] = None
-    if baseline_path is not None:
-        shutil.copy2(baseline_path, store / "baseline.json")
-        artifacts["baseline_sha256"] = sha256_file(store / "baseline.json")
+    if baseline_data is not None:
+        destination = store / "baseline.json"
+        destination.write_bytes(baseline_data)
+        shutil.copystat(baseline_path, destination)
+        artifacts["baseline_sha256"] = hashlib.sha256(baseline_data).hexdigest()
     suite = run.get("suite", {})
     result = {
         "schema_version": EVAL_SCHEMA,

@@ -25,7 +25,8 @@ instinct/
 │   │   ├── eval-result.v1.json
 │   │   ├── readout-run.v1.json
 │   │   ├── readout-gate.v1.json
-│   │   └── readout-parity.v1.json
+│   │   ├── readout-parity.v1.json
+│   │   └── readout-baseline.v1.json
 │   ├── cpp/include/instinct/contract/   # 生成的 C++ 绑定
 │   └── python/instinct_contract/        # 共享 draft-07 subset validator；后续放生成绑定
 │

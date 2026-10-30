@@ -49,10 +49,15 @@ def validate_document(value, schema: dict, path: str,
             if key not in value:
                 errors.append(f"{path}: missing {key}")
         properties = schema.get("properties", {})
-        if schema.get("additionalProperties") is False:
+        additional = schema.get("additionalProperties")
+        if additional is False:
             for key in value:
                 if key not in properties:
                     errors.append(f"{path}: unexpected {key}")
+        elif isinstance(additional, dict):
+            for key, item in value.items():
+                if key not in properties:
+                    validate_document(item, additional, f"{path}.{key}", errors)
         for key, subschema in properties.items():
             if key in value:
                 validate_document(value[key], subschema, f"{path}.{key}", errors)

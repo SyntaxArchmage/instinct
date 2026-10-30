@@ -54,6 +54,7 @@ BENCH_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-benchmark.v1.json"
 PARITY_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-parity.v1.json"
 RUN_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-run.v1.json"
 GATE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-gate.v1.json"
+BASELINE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-baseline.v1.json"
 
 SUITE_SCHEMA = "readout-suite.v1"
 BENCH_SCHEMA = "instinct-benchmark.v1"
@@ -878,16 +879,26 @@ def validate_gate(payload: dict) -> None:
     _validate_doc(payload, GATE_SCHEMA_PATH, "gate", EXIT_PARTIAL)
 
 
-def read_parity(path: Path) -> dict:
+def validate_baseline(payload: dict) -> None:
+    _validate_doc(payload, BASELINE_SCHEMA_PATH, "baseline", EXIT_PARTIAL)
+
+
+def _read_validated(path: Path, validate) -> dict:
     payload = read_json(path)
-    validate_parity(payload)
+    validate(payload)
     return payload
+
+
+def read_parity(path: Path) -> dict:
+    return _read_validated(path, validate_parity)
 
 
 def read_run(path: Path) -> dict:
-    payload = read_json(path)
-    validate_run(payload)
-    return payload
+    return _read_validated(path, validate_run)
+
+
+def read_baseline(path: Path) -> dict:
+    return _read_validated(path, validate_baseline)
 
 
 def manifest_for(args, suite, tier_sha, file_sha, parity_sha, model, model_sha,
@@ -1287,8 +1298,6 @@ def evaluate_gate(run: dict, baseline: dict, *, allow_dirty: bool = False,
         return stop("stale", EXIT_STALE, "run purpose is not measure")
     if run.get("gpu_preflight", {}).get("status", "clear") != "clear":
         return stop("noisy", EXIT_NOISY, "GPU preflight is not clear")
-    if baseline.get("schema") != BASELINE_SCHEMA:
-        return stop("stale", EXIT_STALE, "baseline schema mismatch")
     if parity is not None:
         if parity.get("model_sha256") != baseline.get("model_sha256"):
             return stop("stale", EXIT_STALE, "parity model mismatch")
@@ -1459,7 +1468,7 @@ def print_gate(gate: dict) -> None:
 def _load_baseline(path: Path) -> dict:
     if not path.is_file():
         fail(f"baseline not found: {path}", EXIT_STALE)
-    return read_json(path)
+    return read_baseline(path)
 
 
 def _finish_gate(gate: dict, code: int, *, run_id: str, baseline_id,
@@ -1687,9 +1696,7 @@ def command_accept(args) -> int:
         suite["promotion"]["min_score"])
     baseline_path = Path(args.out)
     if baseline_path.is_file():
-        baseline = read_json(baseline_path)
-        if baseline.get("schema") != BASELINE_SCHEMA:
-            fail("existing baseline has an unsupported schema", EXIT_STALE)
+        baseline = read_baseline(baseline_path)
         mismatch = _environment_mismatch(first, baseline)
         if mismatch:
             fail(f"existing baseline mismatch: {mismatch}", EXIT_STALE)
@@ -1708,8 +1715,9 @@ def command_accept(args) -> int:
             "hardware": first["hardware"],
             "tiers": {},
         }
-    baseline.setdefault("tiers", {})[tier] = tier_base
+    baseline["tiers"][tier] = tier_base
     baseline["updated_at"] = utc_now()
+    validate_baseline(baseline)
     write_json(baseline_path, baseline)
     print(f"baseline: {baseline_path} tier={tier}")
     for case_id, case in tier_base["cases"].items():
@@ -1721,7 +1729,7 @@ def command_report(args) -> int:
     results = Path(args.results)
     if not results.is_dir():
         fail(f"results directory not found: {results}", EXIT_SKIP)
-    baseline = read_json(Path(args.baseline)) if args.baseline else None
+    baseline = read_baseline(Path(args.baseline)) if args.baseline else None
     rows = []
     for path in sorted(results.glob("*/run.json")):
         try:

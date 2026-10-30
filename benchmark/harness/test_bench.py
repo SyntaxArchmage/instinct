@@ -99,6 +99,7 @@ def make_baseline(case=None, *, tier="smoke"):
         "schema": bench.BASELINE_SCHEMA,
         "baseline_id": "test",
         "created_at": "2026-10-29T00:00:00Z",
+        "updated_at": "2026-10-29T00:00:00Z",
         "producer": {"name": "bench.py", "version": "1"},
         "suite": {"id": "qwen38-27b-q4_0", "version": 1},
         "model_sha256": "d" * 64,
@@ -116,6 +117,7 @@ def make_baseline(case=None, *, tier="smoke"):
             "min_score": 1.02,
             "reps_min": 3,
             "accepted_runs": ["r1", "r2"],
+            "accepted_manifests": ["m1", "m2"],
             "source_commit": "c" * 40,
             "cases": {case["case_id"]: base_case},
         }},
@@ -283,6 +285,17 @@ class RunGateSchemaTest(unittest.TestCase):
             path = Path(directory) / "run.json"
             bench.write_json(path, run)
             self.assertEqual(bench.read_run(path), run)
+
+
+class BaselineSchemaTest(unittest.TestCase):
+    def test_fixture_validates(self):
+        bench.validate_baseline(make_baseline())
+
+    def test_missing_updated_at_fails(self):
+        baseline = make_baseline()
+        del baseline["updated_at"]
+        with self.assertRaises(bench.BenchError):
+            bench.validate_baseline(baseline)
 
 
 class HttpFailureTest(unittest.TestCase):

@@ -86,8 +86,9 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 - run manifest 由
   [`contract/schema/run-manifest.v1.json`](../contract/schema/run-manifest.v1.json)
   校验；accept 只接受覆盖整个 tier 的 measure run。`run.json` / `gate.json` /
-  `parity.json` 由 `contract/schema/readout-{run,gate,parity}.v1.json` 在写出与
-  决策读取时校验，`record_run.py` 通过同一 contract validator 复核。
+  `parity.json` / `baseline.json` 由 `contract/schema/readout-{run,gate,parity,
+  baseline}.v1.json` 在写出与决策读取时校验，`record_run.py` 通过同一 contract
+  validator 复核。
 - harness 自身有 stdlib unit tests：`python3 benchmark/harness/test_bench.py`（也由
   顶层 `ctest` 的 `benchmark.harness` 运行，不依赖 benchmark/llama.cpp build）。
 - B0 baseline 已由两次 clean run accept：`smoke` 与 `standard` 两个 tier 都在

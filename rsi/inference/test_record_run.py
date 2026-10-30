@@ -85,6 +85,27 @@ def make_run(tmp: Path, *, run_id="run-1") -> tuple[Path, Path, Path]:
     return run, gate, parity
 
 
+def make_baseline() -> dict:
+    return {
+        "schema": "readout-baseline.v1",
+        "baseline_id": "baseline-1",
+        "created_at": "2026-10-30T00:00:00Z",
+        "updated_at": "2026-10-30T00:00:00Z",
+        "producer": {"name": "bench.py", "version": "1"},
+        "suite": {"id": "suite", "version": 1},
+        "model_sha256": "c" * 64,
+        "backend": "cuda",
+        "measurement": {"kind": "cold-process", "reps": 3, "warmup": 0,
+                        "prefill_chunk": 128},
+        "build": {"cli_path": "cli", "cli_sha256": "e" * 64,
+                  "cmake_build_type": "Release", "cuda_arch": "90",
+                  "compiler": "c++"},
+        "hardware": {"cpu": "cpu", "os": "linux",
+                     "cuda_visible_devices": "1", "gpus": []},
+        "tiers": {},
+    }
+
+
 class RecordTest(unittest.TestCase):
     def test_promote_and_copy(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -188,7 +209,7 @@ class RecordTest(unittest.TestCase):
             tmp = Path(directory)
             run, gate, parity = make_run(tmp)
             baseline = tmp / "baseline.json"
-            baseline.write_text('{"schema":"readout-baseline.v1"}\n')
+            write(baseline, make_baseline())
             root = tmp / "runs"
             out = record_run.record(run, gate, parity, baseline, root)
             self.assertIsNotNone(json.loads(out.read_text())["artifacts"][
