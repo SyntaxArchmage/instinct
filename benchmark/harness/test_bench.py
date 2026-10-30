@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
@@ -248,6 +249,20 @@ class ParityArtifactTest(unittest.TestCase):
             Path("/nonexistent/parity.json"), "pass")
         self.assertIsNone(artifact)
         self.assertIsNone(error)
+
+
+class HttpFailureTest(unittest.TestCase):
+    def test_json_transport_error_is_partial(self):
+        with mock.patch.object(bench, "_open", side_effect=OSError("down")):
+            with self.assertRaises(bench.BenchError) as caught:
+                bench.http_json("http://x", 1.0, b"")
+        self.assertEqual(caught.exception.code, bench.EXIT_PARTIAL)
+
+    def test_sse_transport_error_is_partial(self):
+        with mock.patch.object(bench, "_open", side_effect=OSError("down")):
+            with self.assertRaises(bench.BenchError) as caught:
+                list(bench.http_sse("http://x", 1.0, b""))
+        self.assertEqual(caught.exception.code, bench.EXIT_PARTIAL)
 
 
 class StatsTest(unittest.TestCase):

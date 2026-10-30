@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -450,7 +451,10 @@ def http_request(url: str, timeout: float, body: bytes | None = None,
 def http_json(url: str, timeout: float, body: bytes,
               headers: dict | None = None) -> tuple[float, dict]:
     started = time.monotonic()
-    status, response = http_request(url, timeout, body, headers)
+    try:
+        status, response = http_request(url, timeout, body, headers)
+    except (OSError, http.client.HTTPException) as error:
+        fail(f"{url} request failed: {error}", EXIT_PARTIAL)
     wall_s = time.monotonic() - started
     if status != 200:
         fail(f"{url} returned {status}: {response[:200]!r}", EXIT_PARTIAL)
@@ -474,6 +478,8 @@ def http_sse(url: str, timeout: float, body: bytes,
     except urllib.error.HTTPError as error:
         fail(f"{url} returned {error.code}: {error.read()[:200]!r}",
              EXIT_PARTIAL)
+    except (OSError, http.client.HTTPException) as error:
+        fail(f"{url} stream failed: {error}", EXIT_PARTIAL)
 
 
 class StreamResult(NamedTuple):

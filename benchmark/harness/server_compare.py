@@ -175,9 +175,8 @@ def run_leg(command: list[str], port: int, cases, sampler,
                 sampler(port, warmup_body, args.request_timeout_s)
             samples.append([sampler(port, body, args.request_timeout_s)
                             for _ in range(args.reps)])
-    except OSError as error:
-        bench.fail(f"{log_prefix} request failed: {error}; "
-                   f"{bench.log_tail(log_path)}", bench.EXIT_PARTIAL)
+    except bench.BenchError as error:
+        bench.fail(f"{error}; {bench.log_tail(log_path)}", error.code)
     finally:
         bench.stop_server(process)
     return samples, log_path
