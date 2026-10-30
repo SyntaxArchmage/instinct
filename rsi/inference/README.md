@@ -66,6 +66,21 @@ v1 measurement foundation 已实现（[analysis 19](../../docs/design/19-perf-re
 使用：
 
 ```bash
+# 单命令跑一轮：parity → run+gate → record（要求 clean tree；candidate = 当前 commit）
+python3 rsi/inference/loop.py --model <gguf> --engine-build build-cuda-release \
+  --bench-build build-bench --tier smoke
+```
+
+`loop.py` 只编排下面三个既有工具，不 build、不改配置；build/ctest 是调用者的
+前置条件。dirty tree 在 parity 之前直接退出；parity 失败但已写出 artifact 时仍会
+measure，让 gate 记 `parity=failed`、record 存 REJECT。artifact 落在
+`benchmark/results/readout/`（`run` 目录保持可直接被 trend report 扫描），
+gate 失败时仍会 record，并用 run 的 exit code 退出。`--skip-parity` 与
+`--parity <path>` 用于调试或复用已有 artifact。
+
+等价的手工步骤：
+
+```bash
 python3 benchmark/harness/bench.py run --tier standard --model <gguf> \
   --cli build-cuda-release/inference/instinct-cli --backend cuda \
   --parity benchmark/results/readout/parity.json \

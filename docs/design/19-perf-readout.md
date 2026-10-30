@@ -154,7 +154,8 @@ readout schemas 是 open 的（未声明字段允许），与 07 的「同版本
 
 Promotion 判据（机械、可重放）：
 
-1. hard gates：调用方（RSI loop）先确保 build/ctest 通过；`bench.py gate` 返回
+1. hard gates：调用方（运行 `loop.py` 的开发者/agent）先确保 build/ctest 通过；
+   `bench.py gate` 返回
    `status=pass` 且 `promotable=true`（已含 parity、无 performance cell REGRESSED、
    peak VRAM 无 regression 与 required metric 齐全）。bench.py 本身不跑 build/ctest。
 2. `S = geomean` over promote cells of `run/base`（prefill+decode）。
@@ -166,7 +167,10 @@ Promotion 判据（机械、可重放）：
 `parity.json` / baseline 复制到 `var/rsi/runs/<run-id>/`，并写 `eval-result.json`
 的 promote/hold/reject 机械判定。gate 的 verdict policy 仍由 benchmark 计算；
 record_run 会复核 dirty、最终 status、parity hash、promotable 一致性，默认拒绝
-覆盖已有 eval-result，并记录 baseline/artifact hashes。自动 propose、
+覆盖已有 eval-result，并记录 baseline/artifact hashes。`rsi/inference/loop.py`
+把 parity → run+gate → record 串成一条命令（candidate 仍是当前 clean commit；
+build/ctest 由调用 loop.py 的一方先完成；parity 失败但 artifact 已写出时仍
+measure 并存 REJECT）。自动 propose、
 promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性能、不改配置。
 
 ### 6. CI
