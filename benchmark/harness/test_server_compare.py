@@ -82,6 +82,11 @@ class RequestBodyTest(unittest.TestCase):
             bench.generate_body("1,2", 8, 1, stop="7,8"),
             "tokens=1,2&max_new_tokens=8&temperature=0&n=1&stop=7,8")
 
+    def test_score_body_timeout(self):
+        self.assertEqual(
+            bench.score_body("1", ["2,3"], timeout_ms=5),
+            "tokens=1&continuation=2,3&timeout_ms=5")
+
 
 class SampleTest(unittest.TestCase):
     def test_instinct_sample_reads_tokens_and_timings(self):

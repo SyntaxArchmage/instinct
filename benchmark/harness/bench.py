@@ -809,9 +809,12 @@ def parse_csv_tokens(text: str) -> list[int]:
 
 
 # Query string shared by /score clients; continuation strings stay plain.
-def score_body(tokens_csv: str, continuations: list[str]) -> str:
+def score_body(tokens_csv: str, continuations: list[str],
+               timeout_ms: int | None = None) -> str:
     parts = [f"tokens={tokens_csv}"]
     parts += [f"continuation={continuation}" for continuation in continuations]
+    if timeout_ms is not None:
+        parts.append(f"timeout_ms={timeout_ms}")
     return "&".join(parts)
 
 

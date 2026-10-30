@@ -396,6 +396,78 @@ class EvaluateTimeoutTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class ScoreTimeoutRequestsTest(unittest.TestCase):
+    def test_deadline_and_control(self):
+        payload = {"logprobs": [], "cancelled": True}
+        with mock.patch.object(server_parity, "score_request",
+                               return_value=payload) as request:
+            results = server_parity.score_timeout_requests(
+                18181, "1,2", 5.0)
+        self.assertEqual(sorted(results), ["cancelled", "not_expired"])
+        self.assertEqual(len(request.call_args_list), 2)
+        cancelled = request.call_args_list[0]
+        self.assertEqual(cancelled.args[1], "1,2")
+        self.assertEqual(cancelled.kwargs["timeout_ms"],
+                         server_parity.TIMEOUT_MS)
+        control = request.call_args_list[1]
+        self.assertEqual(control.args[1], "1,2")
+        self.assertEqual(control.kwargs["timeout_ms"],
+                         server_parity.TIMEOUT_OK_MS)
+
+
+class EvaluateScoreTimeoutTest(unittest.TestCase):
+    BEFORE = {"scores": 0, "score_completed": 0, "score_cancelled": 0}
+    AFTER = {"scores": 2, "score_completed": 1, "score_cancelled": 1}
+
+    def make(self, cancelled=True, cancelled_logprobs=(),
+             control_logprobs=(-1.0, -2.0)):
+        return {
+            "cancelled": {"cancelled": cancelled,
+                          "logprobs": list(cancelled_logprobs),
+                          "timings": {"scored_n": len(cancelled_logprobs)}},
+            "not_expired": {"cancelled": False,
+                            "logprobs": list(control_logprobs),
+                            "timings": {"scored_n": len(control_logprobs)}},
+        }
+
+    def test_cancelled_and_control_pass(self):
+        result, passed = server_parity.evaluate_score_timeout(
+            self.make(), self.BEFORE, self.AFTER)
+        self.assertTrue(passed)
+        self.assertEqual(result["stats"]["score_cancelled_delta"], 1)
+        self.assertEqual(result["cases"]["cancelled"]["status"], "pass")
+
+    def test_completed_deadline_fails(self):
+        _, passed = server_parity.evaluate_score_timeout(
+            self.make(cancelled=False), self.BEFORE, self.AFTER)
+        self.assertFalse(passed)
+
+    def test_control_must_score_every_token(self):
+        _, passed = server_parity.evaluate_score_timeout(
+            self.make(control_logprobs=(-1.0,)), self.BEFORE, self.AFTER)
+        self.assertFalse(passed)
+
+    def test_scored_n_must_match_logprobs(self):
+        results = self.make()
+        results["cancelled"]["timings"]["scored_n"] = 1
+        _, passed = server_parity.evaluate_score_timeout(
+            results, self.BEFORE, self.AFTER)
+        self.assertFalse(passed)
+
+    def test_missing_logprobs_key_fails(self):
+        results = self.make()
+        del results["cancelled"]["logprobs"]
+        _, passed = server_parity.evaluate_score_timeout(
+            results, self.BEFORE, self.AFTER)
+        self.assertFalse(passed)
+
+    def test_missing_cancelled_telemetry_fails(self):
+        after = dict(self.AFTER, score_cancelled=0)
+        _, passed = server_parity.evaluate_score_timeout(
+            self.make(), self.BEFORE, after)
+        self.assertFalse(passed)
+
+
 class EvaluateCacheTest(unittest.TestCase):
     STATS = {"prefill_cache_hits": 7, "prefill_cache_misses": 1,
              "prefill_cache_prefix_hits": 0, "prefill_cache_evictions": 0,

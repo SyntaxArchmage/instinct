@@ -291,11 +291,17 @@ draw）：以 greedy 首 token 为 forced，`logit_bias=<forced>:1000` 必须让
 CLI 锚定的 greedy 流，同时验证 bias 先于 penalty 生效）。这覆盖了 samples leg
 排除的 processor 路径。最后在 `/stats` 快照之后跑 deadline 控制：4K prompt +
 `timeout_ms=1` 的 non-stream/SSE 请求必须 `finish_reason=cancelled` 且少于预算
-（27B 上 deadline 先于 decode 触发，通常是 0 token）；同 prompt 配
+（27B 上 deadline 先于 decode 触发，通常是 0 token）；parity prompt 配
 `timeout_ms=60000` 的 positive control 必须正常生成 8 token；随后再读一次
-`/stats`，断言 `cancelled +2`、`generations +3`、`completed +1`。probe 的 cache
-影响不进入前面逐请求的 cache 计数。`/score` 的 deadline 与 client-disconnect /
-queue-abandon 路径仍不在该 gate 内。suite entry 配置
+`/stats`，断言 `cancelled +2`、`generations +3`、`completed +1`。同一阶段还跑
+`/score` deadline（与 control 同用 cached parity prompt，唯一变量是 deadline）：
+`timeout_ms=1` 必须 `cancelled:true`、logprobs 不完整（通常为 0）且
+`timings.scored_n` 与 logprobs 数量一致；`timeout_ms=60000` 必须返回 2 个
+logprobs；`/stats` delta 断言 `scores +2`、`score_completed +1`、
+`score_cancelled +1`。4K prefill 中途取消由上面的 `/generate` probes 覆盖，这里
+验证的是 `/score` 的 cancelled 响应契约与 telemetry。probe 的 cache
+影响不进入前面逐请求的 cache 计数。
+client-disconnect / queue-abandon 路径仍不在该 gate 内。suite entry 配置
 `score` 时要求 ≥2 个 continuation：每个
 parity entry 只起
 一次 CLI（一次 27B model load），同时用 `--tokens-out` 产出 generation reference、

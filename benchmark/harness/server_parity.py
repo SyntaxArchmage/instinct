@@ -34,6 +34,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 
 DEFAULT_BUILD = bench.ROOT / "build-cuda-release"
+# Rejection and deadline probes are parse-path/quick-fail by design; a short
+# client timeout keeps a buggy server from hanging the whole gate.
+PROBE_TIMEOUT_S = 10.0
 # (readout key, stream, speculative); speculative output must replay the same
 # greedy tokens and must report MTP draft counters.
 TRANSPORTS = (
@@ -156,12 +159,19 @@ def server_tokens(port: int, tokens_csv: str, max_new_tokens: int,
                         payload.get("speculative_accepted"))
 
 
+def score_request(port: int, tokens_csv: str,
+                  continuation_csvs: list[str], timeout_s: float,
+                  timeout_ms: int | None = None) -> dict:
+    body = bench.score_body(tokens_csv, continuation_csvs, timeout_ms)
+    _, payload = bench.http_json(
+        f"http://127.0.0.1:{port}/score", timeout_s, body.encode())
+    return payload
+
+
 def server_scores(port: int, tokens_csv: str,
                   continuation_csvs: list[str],
                   timeout_s: float) -> list[list[float]]:
-    body = bench.score_body(tokens_csv, continuation_csvs).encode()
-    _, payload = bench.http_json(
-        f"http://127.0.0.1:{port}/score", timeout_s, body)
+    payload = score_request(port, tokens_csv, continuation_csvs, timeout_s)
     results = payload["results"] if "results" in payload else [payload]
     if len(results) != len(continuation_csvs):
         bench.fail(f"/score returned {len(results)} results for "
@@ -362,7 +372,7 @@ TIMEOUT_TRANSPORTS = (("nonstream", False), ("stream", True))
 def timeout_requests(port: int, tokens_csv: str, timeout_s: float,
                      context_length: int) -> dict[str, GenerateSummary]:
     # Keep the deadline probes bounded even if the server ignores deadlines.
-    probe_timeout = min(timeout_s, 10.0)
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
     prompt_tokens = min(TIMEOUT_PROMPT_TOKENS,
                         context_length - TIMEOUT_MAX_NEW_TOKENS)
     prompt = bench.token_csv(bench.range_prompt_tokens(1, prompt_tokens))
@@ -378,6 +388,15 @@ def timeout_requests(port: int, tokens_csv: str, timeout_s: float,
         port, tokens_csv, TIMEOUT_MAX_NEW_TOKENS, probe_timeout,
         extra=f"timeout_ms={TIMEOUT_OK_MS}")
     return results
+
+
+def stats_deltas(stats_before: dict, stats_after: dict,
+                 expected: dict[str, int]) -> tuple[dict, bool]:
+    deltas = {f"{key}_delta": stats_after[key] - stats_before[key]
+              for key in expected}
+    passed = all(deltas[f"{key}_delta"] == value
+                 for key, value in expected.items())
+    return deltas, passed
 
 
 def evaluate_timeout(results: dict[str, GenerateSummary],
@@ -408,27 +427,82 @@ def evaluate_timeout(results: dict[str, GenerateSummary],
     }
     # The probes run after the cache snapshot; their telemetry must land in
     # /stats rather than being silently dropped.
-    cancelled_delta = (stats_after["cancelled"]
-                       - stats_before["cancelled"])
-    generations_delta = (stats_after["generations"]
-                         - stats_before["generations"])
-    completed_delta = (stats_after["completed"]
-                       - stats_before["completed"])
-    expected_generations = len(TIMEOUT_TRANSPORTS) + 1
-    stats_passed = (cancelled_delta == len(TIMEOUT_TRANSPORTS)
-                    and generations_delta == expected_generations
-                    and completed_delta == 1)
+    expected_stats = {"cancelled": len(TIMEOUT_TRANSPORTS),
+                      "generations": len(TIMEOUT_TRANSPORTS) + 1,
+                      "completed": 1}
+    deltas, stats_passed = stats_deltas(stats_before, stats_after,
+                                        expected_stats)
     passed = passed and stats_passed
     return {
         "status": "pass" if passed else "fail",
         "cases": cases,
         "stats": {
             "status": "pass" if stats_passed else "fail",
-            "cancelled_delta": cancelled_delta,
-            "generations_delta": generations_delta,
-            "completed_delta": completed_delta,
-            "expected_generations": expected_generations,
+            **deltas,
+            "expected_generations": expected_stats["generations"],
         },
+    }, passed
+
+
+SCORE_TIMEOUT_CONTINUATION = (1, 2)
+SCORE_TIMEOUT_CASES = (("cancelled", TIMEOUT_MS),
+                       ("not_expired", TIMEOUT_OK_MS))
+
+
+def score_timeout_requests(port: int, tokens_csv: str,
+                           timeout_s: float) -> dict[str, dict]:
+    # Both probes reuse the parity prompt (an exact cache hit); only the
+    # deadline differs, so the pair is matched.
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    continuation = bench.token_csv(SCORE_TIMEOUT_CONTINUATION)
+    return {
+        name: score_request(port, tokens_csv, [continuation], probe_timeout,
+                            timeout_ms=deadline_ms)
+        for name, deadline_ms in SCORE_TIMEOUT_CASES
+    }
+
+
+def evaluate_score_timeout(results: dict[str, dict], stats_before: dict,
+                           stats_after: dict) -> tuple[dict, bool]:
+    cancelled = results["cancelled"]
+    control = results["not_expired"]
+    cancelled_logprobs = cancelled.get("logprobs") or []
+    control_logprobs = control.get("logprobs") or []
+    cancelled_timings = cancelled.get("timings") or {}
+    control_timings = control.get("timings") or {}
+    cancelled_ok = (
+        cancelled.get("cancelled") is True
+        and "logprobs" in cancelled
+        and len(cancelled_logprobs) < len(SCORE_TIMEOUT_CONTINUATION)
+        and cancelled_timings.get("scored_n") == len(cancelled_logprobs))
+    control_ok = (
+        control.get("cancelled") is False
+        and "logprobs" in control
+        and len(control_logprobs) == len(SCORE_TIMEOUT_CONTINUATION)
+        and control_timings.get("scored_n") == len(control_logprobs))
+    expected_stats = {"score_cancelled": 1,
+                      "scores": len(SCORE_TIMEOUT_CASES),
+                      "score_completed": len(SCORE_TIMEOUT_CASES) - 1}
+    deltas, stats_passed = stats_deltas(stats_before, stats_after,
+                                        expected_stats)
+    passed = cancelled_ok and control_ok and stats_passed
+    return {
+        "status": "pass" if passed else "fail",
+        "cases": {
+            "cancelled": {
+                "status": "pass" if cancelled_ok else "fail",
+                "cancelled": cancelled.get("cancelled"),
+                "logprobs": cancelled_logprobs,
+                "scored_n": cancelled_timings.get("scored_n"),
+            },
+            "not_expired": {
+                "status": "pass" if control_ok else "fail",
+                "cancelled": control.get("cancelled"),
+                "logprobs": control_logprobs,
+                "scored_n": control_timings.get("scored_n"),
+            },
+        },
+        "stats": {"status": "pass" if stats_passed else "fail", **deltas},
     }, passed
 
 
@@ -491,7 +565,7 @@ def error_requests(port: int, timeout_s: float, vocab: int,
     # Rejection probes are parse-path only; a short timeout bounds a probe that
     # is wrongly admitted instead of hanging the gate for the full request
     # budget.
-    probe_timeout = min(timeout_s, 10.0)
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
     results = []
     for name, path, body, expected, expected_error in error_checks(
             vocab, context_length):
@@ -754,10 +828,15 @@ def main(argv=None) -> int:
             # accounting; their own telemetry is checked by a second snapshot.
             timeout = timeout_requests(
                 port, tokens_csv, args.request_timeout_s, context_length)
+            score_timeout = score_timeout_requests(
+                port, tokens_csv, args.request_timeout_s)
             _, timeout_stats = bench.http_json(
                 f"http://127.0.0.1:{port}/stats", args.request_timeout_s)
             timeout_result, timeout_passed = evaluate_timeout(
                 timeout, cache_stats, timeout_stats)
+            score_timeout_result, score_timeout_passed = (
+                evaluate_score_timeout(score_timeout, cache_stats,
+                                       timeout_stats))
         finally:
             bench.stop_server(process)
         cli_stream, cli_candidates, cli_group = cli_dumps(
@@ -795,10 +874,11 @@ def main(argv=None) -> int:
                 processors, greedy[0], greedy[:2])
             passed = passed and processors_passed
         passed = passed and timeout_passed
+        passed = passed and score_timeout_passed
         passed = passed and error_passed
         passed = passed and cache_passed
         result = {
-            "schema": "instinct-server-parity.v12",
+            "schema": "instinct-server-parity.v13",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -823,6 +903,7 @@ def main(argv=None) -> int:
         if processors_result is not None:
             result["logit_processors"] = processors_result
         result["timeout"] = timeout_result
+        result["score_timeout"] = score_timeout_result
         if samples_result is not None:
             samples_result["scope"] = "truncation-only"
             samples_result["config"] = samples
@@ -869,6 +950,9 @@ def main(argv=None) -> int:
     for name, case in timeout_result["cases"].items():
         print(f"  timeout[{name}]: {case['finish_reason']} "
               f"tokens {len(case['tokens'])} {case['status']}")
+    for name, case in score_timeout_result["cases"].items():
+        print(f"  score_timeout[{name}]: cancelled={case['cancelled']} "
+              f"logprobs {len(case['logprobs'])} {case['status']}")
     failed = [name for name, case in error_result["cases"].items()
               if case["status"] == "fail"]
     print(f"  errors: {error_result['status']}"
