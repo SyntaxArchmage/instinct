@@ -104,8 +104,8 @@ samples/stats、purpose/case subset、errors 与 status。
 
 `contract/schema/` 目前有 `run-manifest.v1`、`instinct-benchmark.v1`、
 `instinct-build.v1`、`instinct-compare.v1`、`instinct-token-compare.v1`、
-`eval-result.v1`、`readout-run.v1`、`readout-gate.v1`、`readout-parity.v1` 与
-`readout-baseline.v1`；`readout-*` 由 bench.py 在写出前和读取
+`instinct-handoff.v1`、`eval-result.v1`、`readout-run.v1`、`readout-gate.v1`、
+`readout-parity.v1` 与 `readout-baseline.v1`；`readout-*` 由 bench.py 在写出前和读取
 决策输入时校验，`record_run.py` 也通过 `contract/python/instinct_contract` 的
 draft-07 subset validator 校验。bench.py 与 record_run.py 共用这一个 stdlib validator
 （type/const/enum/required/properties/items/additionalProperties、minLength/
@@ -188,7 +188,9 @@ record_run 会复核 dirty、最终 status、parity hash、promotable 一致性�
 覆盖已有 eval-result，并记录 baseline/artifact hashes。`rsi/inference/loop.py`
 把 parity → run+gate → record 串成一条命令（candidate 仍是当前 clean commit；
 build/ctest 由调用 loop.py 的一方先完成；parity 失败但 artifact 已写出时仍
-measure 并存 REJECT）。自动 propose、
+measure 并存 REJECT）。三步之间的交接不靠目录 layout：`bench.py run
+--handoff-out` 写 `instinct-handoff.v1`（run/gate 路径与 gate status），loop
+只读它，因此同目录下的并发 run 不会被误认为本次产物。自动 propose、
 promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性能、不改配置。
 
 ### 6. CI

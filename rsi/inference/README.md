@@ -78,13 +78,21 @@ measure，让 gate 记 `parity=failed`、record 存 REJECT。artifact 落在
 gate 失败时仍会 record，并用 run 的 exit code 退出。`--skip-parity` 与
 `--parity <path>` 用于调试或复用已有 artifact。
 
+run 的目录名由 harness 自己决定，所以 driver 不再 glob 结果树：它传
+`--handoff-out`，`bench.py run` 写一份 `instinct-handoff.v1`
+（`contract/schema/instinct-handoff.v1.json`：run/gate 路径、run_id 与
+gate status），driver 只读这一份指针；manifest 路径与 gate 细节仍从 artifact
+本身读取，不重复记录。因此同一个 results root 上并行跑的其它 run 不会被误认成
+本次的产物，缺 gate 时也能区分「测量没跑完」与「没写出 handoff」。
+
 等价的手工步骤：
 
 ```bash
 python3 benchmark/harness/bench.py run --tier standard --model <gguf> \
   --cli build-cuda-release/inference/instinct-cli --backend cuda \
   --parity benchmark/results/readout/parity.json \
-  --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json
+  --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json \
+  --handoff-out /tmp/handoff.json   # 拿 run/gate 路径
 python3 benchmark/harness/bench.py parity --model <gguf> \
   --engine-build build-cuda-release --bench-build build-bench \
   --out benchmark/results/readout/parity.json

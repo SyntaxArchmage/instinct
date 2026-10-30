@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -742,6 +745,40 @@ class AttestationTest(unittest.TestCase):
         binary = self.fake_binary("import sys\nsys.exit(2)\n")
         self.assertEqual(bench.binary_build_info(binary),
                          {"build_commit": None, "build_dirty": None})
+
+
+class HandoffTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.out = self.tmp / "handoff.json"
+
+    def write(self, gate=None):
+        run = make_run()
+        run_path = self.tmp / "results" / run["run_id"] / "run.json"
+        args = SimpleNamespace(handoff_out=self.out)
+        with contextlib.redirect_stdout(io.StringIO()):
+            bench._write_handoff(args, run, run_path, gate)
+        return bench.read_json(self.out)
+
+    def test_pointer_carries_what_a_caller_cannot_derive(self):
+        payload = self.write({"status": "pass"})
+        bench.validate_handoff(payload)
+        self.assertEqual(payload["run_id"], make_run()["run_id"])
+        self.assertTrue(payload["run_path"].endswith("/run.json"))
+        self.assertTrue(payload["gate_path"].endswith("/gate.json"))
+        self.assertEqual(payload["gate_status"], "pass")
+
+    def test_gate_fields_are_null_without_a_gate(self):
+        payload = self.write(None)
+        self.assertIsNone(payload["gate_path"])
+        self.assertIsNone(payload["gate_status"])
+
+    def test_no_flag_writes_nothing(self):
+        args = SimpleNamespace(handoff_out=None)
+        bench._write_handoff(args, make_run(), self.tmp / "run.json", None)
+        self.assertFalse(self.out.exists())
 
 
 class AcceptTest(unittest.TestCase):

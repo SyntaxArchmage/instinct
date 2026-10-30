@@ -16,6 +16,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -46,6 +47,21 @@ def working_tree_clean() -> bool:
     return not status.strip()
 
 
+def read_handoff(path: Path) -> dict | None:
+    """The artifact pointer `bench.py run --handoff-out` wrote, or None.
+
+    A handoff that is absent, unparseable, or not the expected object is treated
+    as a failed measurement step; the harness owns the contract's contents.
+    """
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or "run_path" not in payload:
+        return None
+    return payload
+
+
 def run_step(command: list[str], timeout_s: float) -> int:
     print("+ " + " ".join(str(part) for part in command), file=sys.stderr)
     try:
@@ -67,8 +83,8 @@ def parity_command(args, parity_path: Path) -> list[str]:
     return command
 
 
-def run_command(args, results: Path, cli: Path,
-                parity_path: Path | None) -> list[str]:
+def run_command(args, results: Path, cli: Path, parity_path: Path | None,
+                handoff_path: Path) -> list[str]:
     command = [
         sys.executable, str(BENCH), "run",
         "--tier", args.tier,
@@ -76,6 +92,9 @@ def run_command(args, results: Path, cli: Path,
         "--cli", str(cli),
         "--out", str(results),
         "--baseline", str(args.baseline),
+        # The harness names its own run directory, so it hands back the
+        # artifact paths instead of this driver globbing the results tree.
+        "--handoff-out", str(handoff_path),
     ]
     if parity_path is not None:
         command += ["--parity", str(parity_path)]
@@ -136,11 +155,11 @@ def main(argv=None) -> int:
 
     results = args.out if args.out is not None else DEFAULT_OUT
     results.mkdir(parents=True, exist_ok=True)
-    before = {path.parent for path in results.glob("*/run.json")}
+    stamp = utc_stamp()
 
     parity_path = args.parity
     if parity_path is None and not args.skip_parity:
-        parity_path = results / f"parity-{utc_stamp()}.json"
+        parity_path = results / f"parity-{stamp}.json"
         code = run_step(parity_command(args, parity_path), args.timeout_s)
         if code != 0 and not parity_path.is_file():
             return code
@@ -148,23 +167,22 @@ def main(argv=None) -> int:
             print("warning: parity failed; measuring so the gate can record it",
                   file=sys.stderr)
 
+    handoff_path = results / f"handoff-{stamp}.json"
     run_code = run_step(
-        run_command(args, results, cli, parity_path), args.timeout_s)
-    new_runs = sorted(path for path in results.glob("*/run.json")
-                      if path.parent not in before)
-    gates = [path.parent / "gate.json" for path in new_runs
-             if (path.parent / "gate.json").is_file()]
-    if not gates:
-        print("error: measurement did not reach the gate", file=sys.stderr)
+        run_command(args, results, cli, parity_path, handoff_path),
+        args.timeout_s)
+    handoff = read_handoff(handoff_path)
+    if handoff is None:
+        print("error: measurement wrote no handoff", file=sys.stderr)
         return run_code or EXIT_FAILURE
-    if len(gates) > 1:
-        print(f"error: {len(gates)} gate artifacts from one run",
-              file=sys.stderr)
-        return EXIT_FAILURE
-    gate_path = gates[0]
+    gate_path = Path(handoff["gate_path"]) if handoff.get("gate_path") else None
+    if gate_path is None or not gate_path.is_file():
+        print(f"error: measurement did not reach the gate "
+              f"({handoff.get('gate_status')})", file=sys.stderr)
+        return run_code or EXIT_FAILURE
 
     record_code = run_step(
-        record_command(args, gate_path.parent / "run.json", gate_path,
+        record_command(args, Path(handoff["run_path"]), gate_path,
                        parity_path), args.timeout_s)
     # The store must not hide the gate's verdict: a noisy/partial run keeps
     # its own exit code even when record_run rejects the non-final status.

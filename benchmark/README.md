@@ -106,6 +106,11 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
   schema 校验后写进 entry 的 `compare`；pass entry 缺报告、schema 不合法或 verdict
   与 exit code 不一致都让 entry 变 error，而不是静默退回「只看 exit code」
   （已 fail 的 entry 保留原始原因）。
+- `bench.py run --handoff-out FILE` 写 `instinct-handoff.v1`
+  （[schema](../contract/schema/instinct-handoff.v1.json)）：run/gate 路径、
+  run_id 与 gate status——只记调用方推不出来的东西。`rsi/inference/loop.py` 用它
+  定位本次 run 的产物，不再 glob 结果树，因此同一 results root 上的其它 run 不会
+  被误认。
 - harness 自身有 stdlib unit tests：`python3 benchmark/harness/test_bench.py`（也由
   顶层 `ctest` 的 `benchmark.harness` 运行，不依赖 benchmark/llama.cpp build）。
 - B0 baseline 已由两次 clean run accept：`smoke` 与 `standard` 两个 tier 都在

@@ -1,0 +1,16 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "instinct-handoff.v1.json",
+  "title": "bench.py run handoff v1",
+  "description": "Written by `bench.py run --handoff-out FILE` so an orchestrator (rsi/inference/loop.py) can locate the artifacts of one run without guessing the results-directory layout. Only what a caller cannot derive from the artifacts: `run` names its own directory, and the gate exists only when --baseline was given. Verdict details stay in gate.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "run_id", "run_path", "gate_path"],
+  "properties": {
+    "schema": {"const": "instinct-handoff.v1"},
+    "run_id": {"type": "string", "minLength": 16},
+    "run_path": {"type": "string", "minLength": 1},
+    "gate_path": {"type": ["string", "null"]},
+    "gate_status": {"type": ["string", "null"]}
+  }
+}

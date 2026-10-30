@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import loop  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmark" / "harness"))
+import bench  # noqa: E402
 
 
 def make_args(tmp: Path) -> list[str]:
@@ -32,7 +35,7 @@ def make_args(tmp: Path) -> list[str]:
 
 
 def fake_steps(calls, parity_code=0, run_code=0, record_code=0,
-               write_parity=True, write_gate=True):
+               write_parity=True, write_gate=True, write_handoff=True):
     def fake(command, timeout=None):
         calls.append(command)
         script = Path(command[1]).name
@@ -44,11 +47,27 @@ def fake_steps(calls, parity_code=0, run_code=0, record_code=0,
             return SimpleNamespace(returncode=parity_code)
         if script == "bench.py" and command[2] == "run":
             results = Path(command[command.index("--out") + 1])
+            handoff = Path(command[command.index("--handoff-out") + 1])
             run_dir = results / f"run-{len(list(results.glob('run-*'))) + 1}"
             if write_gate:
                 run_dir.mkdir(parents=True)
                 (run_dir / "run.json").write_text("{}\n", encoding="utf-8")
                 (run_dir / "gate.json").write_text("{}\n", encoding="utf-8")
+            if write_handoff:
+                # The real harness owns this shape; validate it so fixture drift
+                # from instinct-handoff.v1 fails here, not in a live loop.
+                payload = {
+                    "schema": "instinct-handoff.v1",
+                    # The real id is <stamp>-<commit12>-<hex6>; the schema
+                    # requires its length, not its content.
+                    "run_id": run_dir.name.ljust(16, "0"),
+                    "run_path": str(run_dir / "run.json"),
+                    "gate_path": (str(run_dir / "gate.json")
+                                  if write_gate else None),
+                    "gate_status": "pass" if write_gate else None,
+                }
+                bench.validate_handoff(payload)
+                handoff.write_text(json.dumps(payload) + "\n", encoding="utf-8")
             return SimpleNamespace(returncode=run_code)
         return SimpleNamespace(returncode=record_code)
 
@@ -109,6 +128,16 @@ class LoopTest(unittest.TestCase):
         code, calls = self.run_case(run_code=1)
         self.assertEqual(code, 1)
         self.assertEqual(len(calls), 3)
+
+    def test_missing_handoff_stops_without_recording(self):
+        calls = []
+        with mock.patch.object(loop.subprocess, "run",
+                               side_effect=fake_steps(calls,
+                                                      write_handoff=False)):
+            code = loop.main(self.args)
+        self.assertEqual(code, 1)
+        self.assertEqual([Path(call[1]).name for call in calls],
+                         ["bench.py", "bench.py"])
 
     def test_missing_gate_does_not_record(self):
         code, calls = self.run_case(run_code=4, write_gate=False)

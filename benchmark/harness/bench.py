@@ -56,12 +56,14 @@ RUN_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-run.v1.json"
 GATE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-gate.v1.json"
 BASELINE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-baseline.v1.json"
 BUILD_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-build.v1.json"
+HANDOFF_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-handoff.v1.json"
 
 SUITE_SCHEMA = "readout-suite.v1"
 BENCH_SCHEMA = "instinct-benchmark.v1"
 RUN_SCHEMA = "readout-run.v1"
 BASELINE_SCHEMA = "readout-baseline.v1"
 PARITY_SCHEMA = "readout-parity.v1"
+HANDOFF_SCHEMA = "instinct-handoff.v1"
 # Cheapest deterministic check first; expensive reference checks stop at the
 # first failure.
 PARITY_KINDS = ("server", "logits", "generation")
@@ -1701,6 +1703,35 @@ def _verify_manifest(run_path: Path, run: dict) -> None:
         fail("manifest/run mismatch for gpu_preflight", EXIT_STALE)
 
 
+def validate_handoff(payload: dict) -> None:
+    _validate_doc(payload, HANDOFF_SCHEMA_PATH, "handoff", EXIT_PARTIAL)
+
+
+def _write_handoff(args, run: dict, run_path: Path,
+                   gate: dict | None) -> None:
+    """Tell an orchestrator where this run's artifacts are, whatever the exit.
+
+    `run` writes artifacts into a directory whose name it picks, so callers that
+    must feed the gate and the store need this pointer instead of globbing the
+    results tree (and racing with runs they did not start).
+    """
+    if args.handoff_out is None:
+        return
+    # Only what a caller cannot derive: the directory run picked, whether a
+    # gate was written, and its status. Verdict details live in gate.json.
+    payload = {
+        "schema": HANDOFF_SCHEMA,
+        "run_id": run["run_id"],
+        "run_path": str(run_path),
+        "gate_path": (str(run_path.parent / "gate.json")
+                      if gate is not None else None),
+        "gate_status": gate.get("status") if gate else None,
+    }
+    validate_handoff(payload)
+    write_json(args.handoff_out, payload)
+    print(f"handoff: {args.handoff_out}")
+
+
 def command_run(args) -> int:
     suite = load_suite(args.suite)
     # Fail before measuring if the contract schema itself is unusable.
@@ -1730,8 +1761,10 @@ def command_run(args) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     run, run_path = _execute_run(args, suite, args.tier, args.out)
     if run["status"] != "ok":
+        _write_handoff(args, run, run_path, None)
         return EXIT_PARTIAL
     if args.baseline is None:
+        _write_handoff(args, run, run_path, None)
         return EXIT_OK
     baseline = _load_baseline(Path(args.baseline))
     gate, code = evaluate_gate(run, baseline, allow_dirty=args.allow_dirty,
@@ -1747,15 +1780,18 @@ def command_run(args) -> int:
         confirm, _ = _execute_run(args, suite, args.tier, args.out, regressed,
                                   provenance, purpose="confirm")
         if confirm["status"] != "ok":
+            _write_handoff(args, run, run_path, None)
             return EXIT_PARTIAL
         gate, code = evaluate_gate(run, baseline, allow_dirty=args.allow_dirty,
                                    confirm=confirm, parity=parity)
         gate["confirm_run"] = confirm["run_id"]
-    return _finish_gate(
+    result = _finish_gate(
         gate, code, run_id=run["run_id"],
         baseline_id=baseline.get("baseline_id"),
         out_path=run_path.parent / "gate.json",
         parity_path=Path(args.parity) if args.parity else None)
+    _write_handoff(args, run, run_path, gate)
+    return result
 
 
 def command_gate(args) -> int:
@@ -2102,6 +2138,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--out", type=Path, default=DEFAULT_RESULTS)
     run.add_argument("--baseline", type=Path)
     run.add_argument("--parity", type=Path)
+    run.add_argument("--handoff-out", type=Path,
+                     help="write an instinct-handoff.v1 pointer to this run's "
+                          "artifacts (for rsi/inference/loop.py)")
     run.add_argument("--allow-dirty", action="store_true")
     run.add_argument("--allow-busy-gpu", action="store_true")
     run.add_argument("--no-confirm", dest="confirm", action="store_false")
