@@ -468,28 +468,31 @@ class EvaluateScoreTimeoutTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class FakeSocket:
+    """Minimal raw socket: queued reads, sent bytes, and close tracking."""
+
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+        self.sent = b""
+        self.shutdown_how = None
+        self.closed = False
+
+    def sendall(self, data):
+        self.sent = data
+
+    def recv(self, size):
+        return self.chunks.pop(0) if self.chunks else b""
+
+    def shutdown(self, how):
+        self.shutdown_how = how
+
+    def close(self):
+        self.closed = True
+
+
 class DisconnectProbeTest(unittest.TestCase):
-    class FakeSocket:
-        def __init__(self, chunks):
-            self.chunks = list(chunks)
-            self.sent = b""
-            self.shutdown_how = None
-            self.closed = False
-
-        def sendall(self, data):
-            self.sent = data
-
-        def recv(self, size):
-            return self.chunks.pop(0) if self.chunks else b""
-
-        def shutdown(self, how):
-            self.shutdown_how = how
-
-        def close(self):
-            self.closed = True
-
     def test_half_close_reads_cancelled_finish(self):
-        fake = self.FakeSocket([
+        fake = FakeSocket([
             b"HTTP/1.1 200 OK\r\n\r\n" + b'data: {"token":1}\n\n',
             b'data: {"finish_reason":"cancelled","timings":{}}\n\n',
             b"",
@@ -542,6 +545,60 @@ class EvaluateDisconnectTest(unittest.TestCase):
     def test_queued_abandon_fails(self):
         _, passed = server_parity.evaluate_disconnect(
             self.PROBE, self.BEFORE, self.after(queue_abandoned=1))
+        self.assertFalse(passed)
+
+
+class AbandonProbeTest(unittest.TestCase):
+    def test_queued_request_is_dropped(self):
+        before = {"requests": 0, "generations": 0}
+        blocker = FakeSocket([
+            b'HTTP/1.1 200 OK\r\n\r\n{"tokens":[],"finish_reason":'
+            b'"max_tokens"}\n'])
+        queued = FakeSocket([])
+        with mock.patch.object(
+                server_parity.socket, "create_connection",
+                side_effect=[blocker, queued]) as connect, \
+                mock.patch.object(
+                    server_parity, "wait_counter",
+                    side_effect=[{"requests": 1, "generations": 1},
+                                 {"requests": 2, "generations": 1}]):
+            probe = server_parity.abandon_probe(18181, "1,2", 5.0, before)
+        self.assertEqual(connect.call_count, 2)
+        self.assertTrue(queued.closed)
+        self.assertTrue(blocker.closed)
+        self.assertEqual(probe["blocker_finish"], "max_tokens")
+
+
+class EvaluateAbandonTest(unittest.TestCase):
+    BEFORE = {"requests": 0, "queue_abandoned": 0, "generations": 0,
+              "completed": 0, "cancelled": 0}
+    AFTER = {"requests": 2, "queue_abandoned": 1, "generations": 1,
+             "completed": 1, "cancelled": 0}
+    PROBE = {"blocker_finish": "max_tokens"}
+
+    def test_blocker_completed_and_queue_dropped(self):
+        result, passed = server_parity.evaluate_abandon(
+            self.PROBE, self.BEFORE, self.AFTER)
+        self.assertTrue(passed)
+        self.assertEqual(result["stats"]["queue_abandoned_delta"], 1)
+        self.assertEqual(result["stats"]["generations_delta"], 1)
+
+    def test_queued_task_ran_fails(self):
+        after = dict(self.AFTER, generations=2, completed=2)
+        _, passed = server_parity.evaluate_abandon(
+            self.PROBE, self.BEFORE, after)
+        self.assertFalse(passed)
+
+    def test_blocker_cancelled_fails(self):
+        _, passed = server_parity.evaluate_abandon(
+            {"blocker_finish": "cancelled"},
+            self.BEFORE, self.AFTER)
+        self.assertFalse(passed)
+
+    def test_missing_second_request_fails(self):
+        after = dict(self.AFTER, requests=1)
+        _, passed = server_parity.evaluate_abandon(
+            self.PROBE, self.BEFORE, after)
         self.assertFalse(passed)
 
 

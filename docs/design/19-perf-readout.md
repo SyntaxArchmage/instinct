@@ -213,8 +213,10 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   4K prefill 中途取消由 `/generate` probes 覆盖。probe 的 cache
   影响不计入前面的 cache 断言。再做一次 client-disconnect probe：SSE 读到第一个
   token 后 `shutdown(SHUT_WR)` 并读到 EOF，断言最后 finish 为 cancelled、
-  `/stats` 的 cancelled +1、generations +1、completed 0；queue-abandon path 未
-  覆盖，只用 `queue_abandoned delta 0` 确认取消来自执行中。
+  `/stats` 的 cancelled +1、generations +1、completed 0。最后跑 queue-abandon
+  probe：blocker 占住 executor，第二个请求入队并确认已 admission 后关闭客户端，
+  断言 requests +2、queue_abandoned +1、generations +1、completed +1、
+  cancelled 0（排队的 task 被跳过，未执行）。
   同一 entry 的 `score` 配置要求 ≥2 个 continuation：每个 entry 只起一次 CLI，
   同一次进程里用 `--tokens-out` 产出 generation reference、用重复 `--score` 为
   每个候选输出 headerless f32（按 continuation 长度切分）；每个候选的 single 与
@@ -299,5 +301,5 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   当前只靠 review 与 dirty flag。
 - multi-GPU / GPU UUID lock / thermal-throttle 采样；v1 固定
   `CUDA_VISIBLE_DEVICES` 指定的设备（B0 与 CI 用 GPU 1），记录 UUID 与温度。
-- client-disconnect 已由 parity gate 覆盖（half-close 后 cancelled finish 事件）；
-  queue-abandon（排队期间断连被 executor 跳过）路径仍未 gate。
+- client-disconnect 与 queue-abandon 均已由 parity gate 覆盖（half-close 的
+  cancelled finish 事件；blocker 排队后断连的 `queue_abandoned` delta）。
