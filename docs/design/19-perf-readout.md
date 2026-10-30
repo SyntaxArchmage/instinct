@@ -109,8 +109,11 @@ samples/stats、purpose/case subset、errors 与 status。
 决策输入时校验，`record_run.py` 也通过 `contract/python/instinct_contract` 的
 draft-07 subset validator 校验。bench.py 与 record_run.py 共用这一个 stdlib validator
 （type/const/enum/required/properties/items/additionalProperties、minLength/
-maxLength/pattern/minimum/minItems/maxItems），不引入 `jsonschema` 依赖。
-readout schemas 是 open 的（未声明字段允许），与 07 的「同版本只增不改」一致。
+maxLength/pattern/minimum/minItems/maxItems、本地 `$ref`；`$ref` 旁的其它关键字按
+draft-07 会被忽略，validator 直接报错而不是静默丢弃），不引入 `jsonschema` 依赖。
+readout schemas 是 open 的（未声明字段允许），与 07 的「同版本只增不改」一致；
+server parity readout 的 contract 例外地是 closed 的：它描述的是一个调试产物，闭包
+才能让 harness 的形状漂移在这里失败而不是被静默存下。
 `instinct-build.v1` 是 engine binary `--build-info` 的 JSON 契约（`commit`/`dirty`），
 I2 要求的跨边界数据不再靠自定义文本行。
 
@@ -160,7 +163,13 @@ I2 要求的跨边界数据不再靠自定义文本行。
     （避免与 baseline 的 per-metric `metrics` 混淆）。缺失报告只对 pass entry 是
     error，已 fail 的 entry 保留原始 exit-code 原因；verdict 与 exit code 不一致或
     schema 不合法则一律 error。这两类指标因此可 trend，parity 不再只留下 exit code
-    与原始 log。
+    与原始 log。server entry 的整份 readout 同样有自己的 contract
+    （`instinct-server-parity.v1`，后者有自己的版本轴，接受任意
+    `instinct-server-parity.vN` 的 readout）：它覆盖 transports、cache、errors、
+    termination、timeout/score_timeout、disconnect/abandon、prefix_hit、telemetry 与
+    shutdown；`bench.py` 在写 `parity.json` 前与 `read_parity`（gate）时都按它校验，
+    `record_run.py` 在入库前也校验一遍，所以 harness 的形状漂移不会以「看起来正常的
+    嵌入对象」被静默存下来。
 
 ### 5. RSI 可验证 metric（v1）
 
@@ -320,8 +329,10 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   run/gate/parity/baseline 的决策读取点与 `record_run.py` 使用同一 contract
   validator 校验；schema 是 open 的，新增字段不升版本。
 - server entry 的结构化 metric：logits 与 generation 已分别走
-  `instinct-compare.v1` / `instinct-token-compare.v1`，server entry 仍只记录
-  verdict + 嵌入的 server_parity readout。
+  `instinct-compare.v1` / `instinct-token-compare.v1`，server entry 的整份 readout
+  由 `instinct-server-parity.v1` 定型，但它仍是单一嵌入对象而不是逐 leg 的
+  `compare` 摘要；若 gate 将来需要直接对某个 leg 做 trend，需要先决定从中抽取哪些
+  key。
 - engine 还没有可哈希的 model plan/kernel config artifact；manifest 的
   `config_sha256` 目前只是 backend/measurement/build 的哈希。
 - candidate 不得修改 benchmark/suite、baseline、tests、contract 的 integrity 检查；

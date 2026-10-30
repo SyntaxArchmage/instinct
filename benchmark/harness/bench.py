@@ -57,6 +57,13 @@ GATE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-gate.v1.json"
 BASELINE_SCHEMA_PATH = ROOT / "contract" / "schema" / "readout-baseline.v1.json"
 BUILD_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-build.v1.json"
 HANDOFF_SCHEMA_PATH = ROOT / "contract" / "schema" / "instinct-handoff.v1.json"
+# The server entry embeds this harness's whole readout, so its schema lives in
+# contract/ like every other cross-boundary document rather than in the harness.
+# That contract has its own version axis and accepts any
+# `instinct-server-parity.vN` readout, so a harness round bumps only the
+# artifact's own schema string.
+SERVER_PARITY_SCHEMA_PATH = (ROOT / "contract" / "schema" /
+                             "instinct-server-parity.v1.json")
 
 SUITE_SCHEMA = "readout-suite.v1"
 BENCH_SCHEMA = "instinct-benchmark.v1"
@@ -775,10 +782,14 @@ def parity_digest(suite: dict) -> str:
     return sha256_bytes(canonical_json(suite.get("parity", {})))
 
 
-# Opaque server_parity readout for a parity entry. Embedding the artifact keeps
-# parity.json self-contained (and inside its hash). A present artifact must be an
-# object whose status agrees with the process verdict; a passing entry must have
-# one, otherwise the readout silently degrades to an exit code.
+# Embedded server_parity readout for a parity entry. Embedding the artifact
+# keeps parity.json self-contained (and inside its hash), and it is typed by its
+# own contract so shape drift in the harness cannot be stored unread. A present
+# artifact must agree with the process verdict; a passing entry must have one,
+# otherwise the readout silently degrades to an exit code. A failing entry may
+# lack one (the harness died before writing), and the exit-code cause survives.
+# validate_parity re-types embedded documents on every read, so this is the
+# write-time gate for the same contract.
 def parity_artifact(path: Path, status: str):
     if not path.is_file():
         return None, ("server entry produced no parity artifact"
@@ -789,7 +800,10 @@ def parity_artifact(path: Path, status: str):
         return None, f"cannot read parity artifact {path}"
     if not isinstance(artifact, dict):
         return None, "parity artifact is not an object"
-    if artifact.get("status") != status:
+    errors = schema_errors(artifact, SERVER_PARITY_SCHEMA_PATH, "server parity")
+    if errors:
+        return None, "server parity schema errors: " + "; ".join(errors[:3])
+    if artifact["status"] != status:
         return None, "parity artifact status differs from the entry"
     return artifact, None
 
@@ -1060,21 +1074,31 @@ def validate_manifest(manifest: dict) -> None:
 
 def validate_parity(payload: dict) -> None:
     _validate_doc(payload, PARITY_SCHEMA_PATH, "parity", EXIT_PARTIAL)
-    # The embedded compare reports are versioned contracts of their own, so each
-    # is typed at every read of parity.json (the gate and the store), not only
-    # where command_parity writes it.
+    # Each embedded document is a versioned contract of its own, so it is typed
+    # at every read of parity.json (the gate and the store), not only where
+    # command_parity writes it.
     for entry in payload.get("entries", []):
         report = entry.get("compare")
-        if report is None:
+        if report is not None:
+            schema = COMPARE_SCHEMA_BY_KIND.get(entry.get("kind"))
+            if schema is None:
+                fail(f"parity {entry.get('id')} kind {entry.get('kind')!r} has "
+                     "no compare contract", EXIT_PARTIAL)
+            errors = schema_errors(report, schema, "compare")
+            if errors:
+                fail(f"parity {entry.get('id')} compare schema errors: " +
+                     "; ".join(errors[:3]), EXIT_PARTIAL)
+        artifact = entry.get("artifact")
+        if artifact is None:
             continue
-        schema = COMPARE_SCHEMA_BY_KIND.get(entry.get("kind"))
-        if schema is None:
-            fail(f"parity {entry.get('id')} kind {entry.get('kind')!r} has no "
-                 "compare contract", EXIT_PARTIAL)
-        errors = schema_errors(report, schema, "compare")
+        errors = schema_errors(artifact, SERVER_PARITY_SCHEMA_PATH,
+                               "server parity")
         if errors:
-            fail(f"parity {entry.get('id')} compare schema errors: " +
+            fail(f"parity {entry.get('id')} server parity schema errors: " +
                  "; ".join(errors[:3]), EXIT_PARTIAL)
+        if artifact["status"] != entry.get("status"):
+            fail(f"parity {entry.get('id')} artifact status differs from the "
+                 "entry", EXIT_PARTIAL)
 
 
 def validate_run(payload: dict) -> None:

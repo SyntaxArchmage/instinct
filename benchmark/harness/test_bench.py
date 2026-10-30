@@ -207,6 +207,100 @@ class SuiteParityTest(unittest.TestCase):
                 bench.load_suite(path)
 
 
+def make_server_artifact(**overrides):
+    """The smallest readout the server parity contract accepts."""
+    reply = {"status": "HTTP/1.1 200 OK", "finish_reason": "max_tokens"}
+    artifact = {
+        "schema": "instinct-server-parity.v18",
+        "created_at": "2026-10-30T00:00:00Z",
+        "code": make_code(),
+        "model": {"path": "model.gguf", "sha256": "d" * 64},
+        "hardware": None,
+        "server_build": make_build(),
+        "cli_build": make_build(),
+        "backend": "cuda",
+        "prompt_tokens": 64,
+        "max_new_tokens": 8,
+        "prefill_chunk": 128,
+        "status": "pass",
+        "transports": {name: {
+            "status": "pass", "matched_prefix": 8, "tokens": [1, 2],
+            "speculative_drafts": None, "speculative_accepted": None}
+            for name in ("nonstream", "stream", "speculative",
+                         "speculative-stream")},
+        "cache": {
+            "status": "pass", "scope": "exact-hit",
+            **{key: 0 for key in (
+                "prefill_cache_hits", "prefill_cache_prefix_hits",
+                "prefill_cache_misses", "prefill_cache_evictions",
+                "prefill_cache_reused_tokens", "prefill_cache_entries",
+                "prefill_cache_tokens", "prefill_cache_capacity_tokens",
+                "prefill_cache_capacity_entries")},
+        },
+        "errors": {"status": "pass", "cases": {
+            "unknown-path": {"status": "pass", "http_status": 404,
+                             "expected": 404, "expected_error": "unknown path",
+                             "body": "unknown path"}}},
+        "cli_tokens": [1, 2],
+        "server_log": "log",
+        "timeout": {
+            "status": "pass",
+            "cases": {name: {"status": "pass", "finish_reason": "cancelled",
+                             "tokens": []}
+                      for name in ("nonstream", "stream")} | {
+                "not_expired": {"status": "pass", "finish_reason": "max_tokens",
+                                "tokens": [1, 2]}},
+            "stats": {"status": "pass", "cancelled_delta": 2,
+                      "completed_delta": 1, "generations_delta": 3,
+                      "expected_generations": 3},
+        },
+        "score_timeout": {
+            "status": "pass",
+            "cases": {
+                "cancelled": {"status": "pass", "cancelled": True,
+                              "logprobs": [], "scored_n": 0},
+                "not_expired": {"status": "pass", "cancelled": False,
+                                "logprobs": [0.5, 0.25], "scored_n": 2},
+            },
+            "stats": {"status": "pass", "score_cancelled_delta": 1,
+                      "score_completed_delta": 1, "scores_delta": 2},
+        },
+        "disconnect": {
+            "status": "pass", "saw_event": True, "finish_reason": "cancelled",
+            "stats": {"status": "pass", "cancelled_delta": 1,
+                      "completed_delta": 0, "generations_delta": 1,
+                      "queue_abandoned_delta": 0},
+        },
+        "abandon": {
+            "status": "pass", "blocker_finish": "max_tokens",
+            "stats": {"status": "pass", "requests_delta": 2,
+                      "queue_abandoned_delta": 1, "generations_delta": 1,
+                      "completed_delta": 1, "cancelled_delta": 0},
+        },
+        "prefix_hit": {
+            "status": "pass", "prompt_tokens": 96, "reused_tokens": 64,
+            "tokens": [1], "expected_tokens": [1], "matched_prefix": 1,
+            "stats": {"status": "pass", "prefill_cache_prefix_hits_delta": 1,
+                      "prefill_cache_hits_delta": 1,
+                      "prefill_cache_misses_delta": 0,
+                      "prefill_cache_reused_tokens_delta": 64},
+        },
+        "telemetry": {
+            "status": "pass", "requests": 1, "accounted": 1, "queue_depth": 0,
+            "active": 0,
+            "metrics": {"status": "pass",
+                        "content_type": "text/plain; version=0.0.4",
+                        "samples": 31, "errors": []},
+        },
+        "shutdown": {
+            "status": "pass", "requests": 3, "queued": 2, "refused": True,
+            "replies": [reply] * 3, "exit_code": 0,
+        },
+    }
+    artifact.update(overrides)
+    return artifact
+
+
 def make_parity():
     return {
         "schema": "readout-parity.v1",
@@ -221,7 +315,7 @@ def make_parity():
         "status": "ok",
         "entries": [{"id": "server-64", "kind": "server", "status": "pass",
                      "log": "log", "exit_code": 0,
-                     "artifact": {"status": "pass"}}],
+                     "artifact": make_server_artifact()}],
     }
 
 
@@ -233,6 +327,24 @@ class ParitySchemaTest(unittest.TestCase):
         payload = make_parity()
         payload["extra"] = 1
         payload["entries"][0]["extra"] = 1
+        bench.validate_parity(payload)
+
+    def test_embedded_server_artifact_is_typed(self):
+        payload = make_parity()
+        payload["entries"][0]["artifact"]["prompt_tokens"] = "64"
+        with self.assertRaises(bench.BenchError):
+            bench.validate_parity(payload)
+
+    def test_artifact_status_must_agree_with_the_entry(self):
+        payload = make_parity()
+        payload["entries"][0]["status"] = "fail"
+        with self.assertRaises(bench.BenchError):
+            bench.validate_parity(payload)
+
+    def test_artifact_may_be_absent_on_a_failing_entry(self):
+        payload = make_parity()
+        payload["entries"][0]["status"] = "fail"
+        del payload["entries"][0]["artifact"]
         bench.validate_parity(payload)
 
     def test_wrong_type_fails(self):
@@ -285,22 +397,29 @@ class ParitySchemaTest(unittest.TestCase):
 
 class ParityArtifactTest(unittest.TestCase):
     def test_loads_matching_artifact(self):
-        data = {
-            "schema": "instinct-server-parity.v6",
-            "status": "fail",
-            "transports": {"stream": {"status": "pass"}},
-        }
+        data = make_server_artifact()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "artifact.json"
             bench.write_json(path, data)
-            artifact, error = bench.parity_artifact(path, "fail")
+            artifact, error = bench.parity_artifact(path, "pass")
         self.assertEqual(artifact, data)
         self.assertIsNone(error)
 
-    def test_status_mismatch_is_an_error(self):
+    def test_schema_drift_is_an_error(self):
+        data = make_server_artifact()
+        data["transports"]["stream"]["matched_prefix"] = "8"
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "artifact.json"
-            bench.write_json(path, {"status": "pass"})
+            bench.write_json(path, data)
+            artifact, error = bench.parity_artifact(path, "pass")
+        self.assertIsNone(artifact)
+        self.assertIn("schema errors", error)
+
+    def test_status_mismatch_is_an_error(self):
+        data = make_server_artifact()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "artifact.json"
+            bench.write_json(path, data)
             artifact, error = bench.parity_artifact(path, "fail")
         self.assertIsNone(artifact)
         self.assertIn("status differs", error)

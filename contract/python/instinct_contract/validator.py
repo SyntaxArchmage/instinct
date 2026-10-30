@@ -1,8 +1,8 @@
 """Draft-07 subset validator shared by benchmark and RSI tooling.
 
 Supported keywords: type/const/enum/required/properties/items/
-additionalProperties plus minLength/maxLength/pattern/minimum/minItems/maxItems.
-No external dependencies.
+additionalProperties plus minLength/maxLength/pattern/minimum/minItems/maxItems,
+and local `$ref` pointers (`#/definitions/...`). No external dependencies.
 """
 
 from __future__ import annotations
@@ -10,8 +10,34 @@ from __future__ import annotations
 import re
 
 
+def _resolve_ref(root: dict, ref: str) -> dict:
+    """Resolve a local JSON pointer (`#/a/b`); anything else is unsupported."""
+    if not ref.startswith("#/"):
+        raise ValueError(f"unsupported $ref: {ref}")
+    node = root
+    for part in ref[2:].split("/"):
+        node = node[part]
+    return node
+
+
 def validate_document(value, schema: dict, path: str,
                       errors: list[str]) -> None:
+    _validate(value, schema, path, errors, schema)
+
+
+# `root` is the document the schema came from, needed to resolve `$ref`.
+def _validate(value, schema: dict, path: str, errors: list[str],
+              root: dict) -> None:
+    if "$ref" in schema:
+        # Draft-07 ignores keywords next to `$ref`, which makes a mistyped
+        # constraint a silent no-op. Refuse it instead: an author who wants a
+        # narrower type has to repeat the target (as the parity contract does
+        # for its nullable `batch`).
+        siblings = sorted(set(schema) - {"$ref", "description", "definitions"})
+        if siblings:
+            raise ValueError(f"$ref has ignored sibling keywords: {siblings}")
+        _validate(value, _resolve_ref(root, schema["$ref"]), path, errors, root)
+        return
     if "const" in schema and value != schema["const"]:
         errors.append(f"{path}: expected {schema['const']!r}")
         return
@@ -57,10 +83,10 @@ def validate_document(value, schema: dict, path: str,
         elif isinstance(additional, dict):
             for key, item in value.items():
                 if key not in properties:
-                    validate_document(item, additional, f"{path}.{key}", errors)
+                    _validate(item, additional, f"{path}.{key}", errors, root)
         for key, subschema in properties.items():
             if key in value:
-                validate_document(value[key], subschema, f"{path}.{key}", errors)
+                _validate(value[key], subschema, f"{path}.{key}", errors, root)
     if isinstance(value, list):
         if len(value) < schema.get("minItems", 0):
             errors.append(f"{path}: fewer than {schema['minItems']} items")
@@ -68,5 +94,5 @@ def validate_document(value, schema: dict, path: str,
             errors.append(f"{path}: more than {schema['maxItems']} items")
         if "items" in schema:
             for index, item in enumerate(value):
-                validate_document(item, schema["items"], f"{path}[{index}]",
-                                  errors)
+                _validate(item, schema["items"], f"{path}[{index}]", errors,
+                          root)

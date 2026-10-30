@@ -28,6 +28,7 @@ RUN_SCHEMA = "readout-run.v1"
 GATE_SCHEMA = "readout-gate.v1"
 PARITY_SCHEMA = "readout-parity.v1"
 BASELINE_SCHEMA = "readout-baseline.v1"
+SERVER_PARITY_SCHEMA = "instinct-server-parity.v1"
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_STALE = 4
@@ -143,6 +144,16 @@ def record(run_path: Path, gate_path: Path, parity_path: Path | None,
     if parity_path is not None:
         parity = read_json(parity_path)
         validate_contract(parity, PARITY_SCHEMA)
+        # The server entry embeds a versioned readout of its own; a stored
+        # candidate must not carry a shape the contract does not describe.
+        for entry in parity.get("entries", []):
+            artifact = entry.get("artifact")
+            if artifact is None:
+                continue
+            validate_contract(artifact, SERVER_PARITY_SCHEMA)
+            if artifact.get("status") != entry.get("status"):
+                fail(f"parity {entry.get('id')} artifact status differs from the "
+                     "entry", EXIT_STALE)
         if gate.get("parity") == "ok" and parity.get("status") != "ok":
             fail("gate says parity is ok but the artifact failed", EXIT_STALE)
         if parity.get("model_sha256") != run.get("model", {}).get("sha256"):

@@ -207,6 +207,37 @@ class RecordTest(unittest.TestCase):
                 record_run.record(run, gate, parity, None, tmp / "runs")
             self.assertEqual(caught.exception.code, record_run.EXIT_STALE)
 
+    def test_embedded_server_artifact_is_typed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            run, gate, parity = make_run(tmp)
+            value = json.loads(parity.read_text())
+            value["entries"] = [{"id": "server-64", "kind": "server",
+                                 "status": "pass", "log": "log",
+                                 "artifact": {"schema": "instinct-server-parity.v18",
+                                              "status": "pass"}}]
+            write(parity, value)
+            with self.assertRaises(record_run.RecordError) as caught:
+                record_run.record(run, gate, parity, None, tmp / "runs")
+            self.assertEqual(caught.exception.code, record_run.EXIT_STALE)
+            self.assertIn("instinct-server-parity",
+                          str(caught.exception))
+
+    def test_embedded_artifact_status_must_match_the_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            run, gate, parity = make_run(tmp)
+            value = json.loads(parity.read_text())
+            value["entries"] = [{"id": "server-64", "kind": "server",
+                                 "status": "fail", "log": "log",
+                                 "artifact": {"status": "pass"}}]
+            write(parity, value)
+            # A minimal artifact passes the shape check only with the contract
+            # satisfied, so the status agreement is what this asserts.
+            with self.assertRaises(record_run.RecordError) as caught:
+                record_run.record(run, gate, parity, None, tmp / "runs")
+            self.assertEqual(caught.exception.code, record_run.EXIT_STALE)
+
     def test_overwrite_requires_force_and_baseline_is_stored(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)

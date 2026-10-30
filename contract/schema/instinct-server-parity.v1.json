@@ -1,0 +1,541 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "instinct-server-parity.v1.json",
+  "title": "server parity readout contract v1",
+  "description": "Contract for the readout written by benchmark/harness/server_parity.py and embedded in `parity.json`'s server entry. The contract has its own version axis and accepts any readout revision: the artifact's `schema` field (`instinct-server-parity.vN`) tracks the harness, so adding a field means editing this schema, never retirement of freshly written artifacts. Blocks that a suite entry can skip (score, samples, termination, logit_processors) are optional; every block a plain run always writes is required. Objects are closed so shape drift in the harness fails here instead of being stored unread.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "created_at", "code", "model", "hardware", "server_build",
+    "cli_build", "backend", "prompt_tokens", "max_new_tokens", "prefill_chunk",
+    "status", "transports", "cache", "errors", "cli_tokens", "server_log",
+    "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
+    "telemetry", "shutdown"
+  ],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "pattern": "^instinct-server-parity\\.v[1-9][0-9]*$",
+      "description": "Readout revision of the harness, not this contract's version"
+    },
+    "created_at": {"type": "string", "minLength": 20},
+    "code": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit", "dirty", "diff_sha256"],
+      "properties": {
+        "commit": {"type": ["string", "null"]},
+        "dirty": {"type": "boolean"},
+        "diff_sha256": {"type": ["string", "null"]}
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "hardware": {
+      "type": ["object", "null"],
+      "description": "null for the cpu backend: probe_hardware only inspects a GPU run",
+      "additionalProperties": false,
+      "required": ["cpu", "os", "cuda_visible_devices", "gpus"],
+      "properties": {
+        "cpu": {"type": "string"},
+        "os": {"type": "string"},
+        "cuda_visible_devices": {"type": ["string", "null"]},
+        "gpus": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["index", "name", "uuid", "driver", "memory_total_mib"],
+            "properties": {
+              "index": {"$ref": "#/definitions/count"},
+              "name": {"type": "string"},
+              "uuid": {"type": "string"},
+              "driver": {"type": "string"},
+              "memory_total_mib": {"$ref": "#/definitions/count"}
+            }
+          }
+        }
+      }
+    },
+    "server_build": {"$ref": "#/definitions/build_info"},
+    "cli_build": {"$ref": "#/definitions/build_info"},
+    "backend": {"type": "string", "minLength": 1},
+    "prompt_tokens": {"type": "integer", "minimum": 1},
+    "max_new_tokens": {"type": "integer", "minimum": 1},
+    "prefill_chunk": {"type": "integer", "minimum": 1},
+    "status": {"$ref": "#/definitions/status"},
+    "transports": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nonstream", "stream", "speculative", "speculative-stream"],
+      "properties": {
+        "nonstream": {"$ref": "#/definitions/transport"},
+        "stream": {"$ref": "#/definitions/transport"},
+        "speculative": {"$ref": "#/definitions/transport"},
+        "speculative-stream": {"$ref": "#/definitions/transport"}
+      }
+    },
+    "cache": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status", "scope", "prefill_cache_hits", "prefill_cache_prefix_hits",
+        "prefill_cache_misses", "prefill_cache_evictions",
+        "prefill_cache_reused_tokens", "prefill_cache_entries",
+        "prefill_cache_tokens", "prefill_cache_capacity_tokens",
+        "prefill_cache_capacity_entries"
+      ],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "scope": {"const": "exact-hit"},
+        "prefill_cache_hits": {"$ref": "#/definitions/count"},
+        "prefill_cache_prefix_hits": {"$ref": "#/definitions/count"},
+        "prefill_cache_misses": {"$ref": "#/definitions/count"},
+        "prefill_cache_evictions": {"$ref": "#/definitions/count"},
+        "prefill_cache_reused_tokens": {"$ref": "#/definitions/count"},
+        "prefill_cache_entries": {"$ref": "#/definitions/count"},
+        "prefill_cache_tokens": {"$ref": "#/definitions/count"},
+        "prefill_cache_capacity_tokens": {"$ref": "#/definitions/count"},
+        "prefill_cache_capacity_entries": {"$ref": "#/definitions/count"}
+      }
+    },
+    "errors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "cases"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "cases": {
+          "type": "object",
+          "description": "One entry per rejection probe; the probe set is pinned by the harness's own test, so the keys are open here.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "http_status", "expected", "expected_error",
+                         "body"],
+            "properties": {
+              "status": {"$ref": "#/definitions/status"},
+              "http_status": {"type": ["integer", "null"]},
+              "expected": {"type": "integer"},
+              "expected_error": {"type": "string"},
+              "body": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "cli_tokens": {"$ref": "#/definitions/tokens"},
+    "server_log": {"type": "string", "minLength": 1},
+    "timeout": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "cases", "stats"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "cases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["nonstream", "stream", "not_expired"],
+          "properties": {
+            "nonstream": {"$ref": "#/definitions/generation_case"},
+            "stream": {"$ref": "#/definitions/generation_case"},
+            "not_expired": {"$ref": "#/definitions/generation_case"}
+          }
+        },
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "cancelled_delta", "completed_delta",
+                       "generations_delta", "expected_generations"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "cancelled_delta": {"$ref": "#/definitions/delta"},
+            "completed_delta": {"$ref": "#/definitions/delta"},
+            "generations_delta": {"$ref": "#/definitions/delta"},
+            "expected_generations": {"$ref": "#/definitions/count"}
+          }
+        }
+      }
+    },
+    "score_timeout": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "cases", "stats"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "cases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cancelled", "not_expired"],
+          "properties": {
+            "cancelled": {"$ref": "#/definitions/score_case"},
+            "not_expired": {"$ref": "#/definitions/score_case"}
+          }
+        },
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "score_cancelled_delta",
+                       "score_completed_delta", "scores_delta"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "score_cancelled_delta": {"$ref": "#/definitions/delta"},
+            "score_completed_delta": {"$ref": "#/definitions/delta"},
+            "scores_delta": {"$ref": "#/definitions/delta"}
+          }
+        }
+      }
+    },
+    "disconnect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "saw_event", "finish_reason", "stats"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "saw_event": {"type": "boolean"},
+        "finish_reason": {"type": ["string", "null"]},
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "cancelled_delta", "completed_delta",
+                       "generations_delta", "queue_abandoned_delta"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "cancelled_delta": {"$ref": "#/definitions/delta"},
+            "completed_delta": {"$ref": "#/definitions/delta"},
+            "generations_delta": {"$ref": "#/definitions/delta"},
+            "queue_abandoned_delta": {"$ref": "#/definitions/delta"}
+          }
+        }
+      }
+    },
+    "abandon": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "blocker_finish", "stats"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "blocker_finish": {"type": ["string", "null"]},
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "requests_delta", "queue_abandoned_delta",
+                       "generations_delta", "completed_delta", "cancelled_delta"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "requests_delta": {"$ref": "#/definitions/delta"},
+            "queue_abandoned_delta": {"$ref": "#/definitions/delta"},
+            "generations_delta": {"$ref": "#/definitions/delta"},
+            "completed_delta": {"$ref": "#/definitions/delta"},
+            "cancelled_delta": {"$ref": "#/definitions/delta"}
+          }
+        }
+      }
+    },
+    "prefix_hit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "prompt_tokens", "reused_tokens", "tokens",
+                   "expected_tokens", "matched_prefix", "stats"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "prompt_tokens": {"type": "integer", "minimum": 1},
+        "reused_tokens": {"type": "integer", "minimum": 1},
+        "tokens": {"$ref": "#/definitions/tokens"},
+        "expected_tokens": {"$ref": "#/definitions/tokens"},
+        "matched_prefix": {"$ref": "#/definitions/count"},
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "prefill_cache_prefix_hits_delta",
+                       "prefill_cache_hits_delta", "prefill_cache_misses_delta",
+                       "prefill_cache_reused_tokens_delta"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "prefill_cache_prefix_hits_delta": {"$ref": "#/definitions/delta"},
+            "prefill_cache_hits_delta": {"$ref": "#/definitions/delta"},
+            "prefill_cache_misses_delta": {"$ref": "#/definitions/delta"},
+            "prefill_cache_reused_tokens_delta": {"$ref": "#/definitions/delta"}
+          }
+        }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "requests", "accounted", "queue_depth", "active",
+                   "metrics"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "requests": {"$ref": "#/definitions/count"},
+        "accounted": {"$ref": "#/definitions/count"},
+        "queue_depth": {"$ref": "#/definitions/count"},
+        "active": {"$ref": "#/definitions/count"},
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "content_type", "samples", "errors"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "content_type": {"type": "string"},
+            "samples": {"$ref": "#/definitions/count"},
+            "errors": {"type": "array", "items": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "shutdown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "requests", "queued", "refused", "replies",
+                   "exit_code"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "requests": {"type": "integer", "minimum": 1},
+        "queued": {"$ref": "#/definitions/count"},
+        "refused": {"type": "boolean"},
+        "replies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "finish_reason"],
+            "properties": {
+              "status": {"type": "string"},
+              "finish_reason": {"type": ["string", "null"]}
+            }
+          }
+        },
+        "exit_code": {
+          "type": ["integer", "null"],
+          "description": "null when the server had to be killed after the drain timeout"
+        }
+      }
+    },
+    "termination": {
+      "type": "object",
+      "description": "Only present when the greedy reference has tokens",
+      "additionalProperties": false,
+      "required": ["status", "expected_tokens", "cases"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "expected_tokens": {"$ref": "#/definitions/tokens"},
+        "cases": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "tokens", "finish_reason",
+                         "expected_finish_reason"],
+            "properties": {
+              "status": {"$ref": "#/definitions/status"},
+              "tokens": {"$ref": "#/definitions/tokens"},
+              "finish_reason": {"type": ["string", "null"]},
+              "expected_finish_reason": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "logit_processors": {
+      "type": "object",
+      "description": "Only present when the greedy reference has two distinct leading tokens",
+      "additionalProperties": false,
+      "required": ["status", "forced_token", "cases"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "forced_token": {"$ref": "#/definitions/count"},
+        "cases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["forced_by_bias", "blocked_by_penalty"],
+          "properties": {
+            "forced_by_bias": {"$ref": "#/definitions/processor_case"},
+            "blocked_by_penalty": {"$ref": "#/definitions/processor_case"}
+          }
+        }
+      }
+    },
+    "score": {
+      "type": "object",
+      "description": "Only present when the suite entry supplies score continuations",
+      "additionalProperties": false,
+      "required": ["status", "candidates"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["single", "batch"],
+            "properties": {
+              "single": {"$ref": "#/definitions/score_result"},
+              "batch": {
+                "description": "null when the entry supplied a single continuation; otherwise the same shape as `single`. Repeated rather than $ref'd: draft-07 ignores keywords next to a $ref, and the validator rejects that mix outright.",
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "required": ["status", "matched_length", "max_abs_diff",
+                             "actual", "expected"],
+                "properties": {
+                  "status": {"$ref": "#/definitions/status"},
+                  "matched_length": {"type": "boolean"},
+                  "max_abs_diff": {"type": ["number", "null"], "minimum": 0},
+                  "actual": {"type": "array", "items": {"type": "number"}},
+                  "expected": {"type": "array", "items": {"type": "number"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "samples": {
+      "type": "object",
+      "description": "Only present when the suite entry supplies a group-sampling recipe",
+      "additionalProperties": false,
+      "required": ["status", "scope", "config", "candidates", "top_k_control"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "scope": {"const": "truncation-only"},
+        "config": {"$ref": "#/definitions/samples_recipe"},
+        "candidates": {
+          "type": "array",
+          "items": {"$ref": "#/definitions/sample_candidate"}
+        },
+        "top_k_control": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "candidates"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "candidates": {
+              "type": "array",
+              "items": {"$ref": "#/definitions/sample_candidate"}
+            }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "status": {"type": "string", "enum": ["pass", "fail"]},
+    "count": {"type": "integer", "minimum": 0},
+    "delta": {"type": "integer"},
+    "tokens": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+    "build_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cli_path", "cli_sha256", "cmake_build_type", "cuda_arch",
+                   "compiler", "build_commit", "build_dirty"],
+      "properties": {
+        "cli_path": {"type": "string", "minLength": 1},
+        "cli_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "cmake_build_type": {"type": ["string", "null"]},
+        "cuda_arch": {"type": ["string", "null"]},
+        "compiler": {"type": ["string", "null"]},
+        "build_commit": {"type": ["string", "null"]},
+        "build_dirty": {"type": ["boolean", "null"]}
+      }
+    },
+    "transport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "matched_prefix", "tokens", "speculative_drafts",
+                   "speculative_accepted"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "matched_prefix": {"$ref": "#/definitions/count"},
+        "tokens": {"$ref": "#/definitions/tokens"},
+        "speculative_drafts": {
+          "type": ["integer", "null"],
+          "description": "null on the non-speculative transports"
+        },
+        "speculative_accepted": {"type": ["integer", "null"]}
+      }
+    },
+    "generation_case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "finish_reason", "tokens"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "finish_reason": {"type": ["string", "null"]},
+        "tokens": {"$ref": "#/definitions/tokens"}
+      }
+    },
+    "score_case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "cancelled", "logprobs", "scored_n"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "cancelled": {"type": "boolean"},
+        "logprobs": {"type": "array", "items": {"type": "number"}},
+        "scored_n": {"type": ["integer", "null"]}
+      }
+    },
+    "processor_case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "tokens", "expected", "finish_reason"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "tokens": {"$ref": "#/definitions/tokens"},
+        "expected": {"$ref": "#/definitions/tokens"},
+        "finish_reason": {"type": ["string", "null"]}
+      }
+    },
+    "score_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "matched_length", "max_abs_diff", "actual",
+                   "expected"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "matched_length": {"type": "boolean"},
+        "max_abs_diff": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "description": "null when either side is empty"
+        },
+        "actual": {"type": "array", "items": {"type": "number"}},
+        "expected": {"type": "array", "items": {"type": "number"}}
+      }
+    },
+    "sample_candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "matched_prefix", "status", "actual", "expected"],
+      "properties": {
+        "index": {"$ref": "#/definitions/count"},
+        "matched_prefix": {"$ref": "#/definitions/count"},
+        "status": {"$ref": "#/definitions/status"},
+        "actual": {"$ref": "#/definitions/tokens"},
+        "expected": {"$ref": "#/definitions/tokens"}
+      }
+    },
+    "samples_recipe": {
+      "type": "object",
+      "description": "The suite entry's group-sampling recipe, echoed for trendability; bench.validate_samples owns the cross-field rules",
+      "additionalProperties": false,
+      "required": ["n", "temperature", "seed"],
+      "properties": {
+        "n": {"type": "integer", "minimum": 2},
+        "temperature": {"type": "number", "minimum": 0},
+        "seed": {"$ref": "#/definitions/count"},
+        "top_k": {"$ref": "#/definitions/count"},
+        "top_p": {"type": "number"},
+        "min_p": {"type": "number"},
+        "typical_p": {"type": "number"}
+      }
+    }
+  }
+}

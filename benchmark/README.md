@@ -377,10 +377,15 @@ token 流与 speculative counters）、`score.candidates`、`samples.candidates`
 `config` recipe）、`telemetry`（对账结果与 `/metrics` 校验的 errors）、
 `shutdown`（信号时排队数、每条连接的 status/finish 与退出码）及 CLI 流，
 单独运行时 mismatch
-返回 `EXIT_REGRESSION`（1）。`parity.json` 的 server entry 额外嵌入该 readout
-（pass entry 必须有且其 `status` 与 entry 一致，否则 entry 记 error；fail entry
-保留原始原因），失败归因随 parity.json 一起 hash/copy。cross-llama 的 token
-相等仍只作探索性读数，见上一节。
+返回 `EXIT_REGRESSION`（1）。整份 readout 由
+[`contract/schema/instinct-server-parity.v1.json`](../contract/schema/instinct-server-parity.v1.json)
+定型：该 contract 有自己的版本轴，`schema` 字段接受任意
+`instinct-server-parity.vN`（每次 harness 加 field 只改 contract，不回退已写出的
+readout）。`parity.json` 的 server entry 额外嵌入该 readout（harness 写嵌入对象时与
+`bench.py parity` 写出 `parity.json` 前各校验一次；`bench.read_parity` 在 gate 读取
+时再校验；pass entry 必须有且其 `status` 与 entry 一致，否则 entry 记 error；
+fail entry 保留原始原因），失败归因随 parity.json 一起 hash/copy。cross-llama 的
+token 相等仍只作探索性读数，见上一节。
 
 ```bash
 python3 benchmark/harness/server_parity.py \
