@@ -154,7 +154,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   task）、`active`（executor 正在执行的 generation + score task 数量）、
   `prefill_cache_entries` / `prefill_cache_tokens`（当前常驻 cache；两者独立采样，
   可能看到 mid-update）。`prefill_cache_capacity_tokens` /
-  `prefill_cache_capacity_entries` 是启动配置回显，不是 counter。对账等式
+  `prefill_cache_capacity_entries` 是启动配置回显，不是 counter。
+  `connections_rejected` 是达到连接上限时被 503 拒绝的 accept 数（不属于
+  `requests`：`requests` 只计通过校验、尝试 admission 的 task；上限本身由
+  `/model` 的 `max_connections` 回报，不在 `/stats` 重复）。对账等式
   `requests = queue_rejected + queue_abandoned + completed + cancelled + failed +
   score_completed + score_failed + score_cancelled + queue_depth + active` 在静止状态下
   成立（`speculative_generations` 是 `generations` 的子集归因，drafts/accepted 是
@@ -175,9 +178,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   构造请求所必需的字段：`context_length`（prompt + max_new_tokens 的上限）、
   `vocab_size`（token ID 上界）、`eos_token`（未传 `eos` 时的默认值，-1 表示不设
   EOS）、`prefill_chunk`（server 实际使用的分块，决定取消/超时粒度）、`backend`
-  （`cpu` / `cuda`）与 `max_body_bytes`（请求 body 上限，见下文 framing 契约；长
-  prompt 是否能一次发完取决于它）。tokenizer 与 chat template 尚未接入，因此没有
-  文本相关字段；
+  （`cpu` / `cuda`）、`max_body_bytes`（请求 body 上限，见下文 framing 契约；长
+  prompt 是否能一次发完取决于它）；三个 per-request 校验上限：`max_samples`（`n` 的
+  上界，超出即 400 `invalid n`）、`max_score_continuations`（batch `/score` 的
+  candidate 上界）与 `max_timeout_ms`（`timeout_ms` 的上界，超出即 400）；以及
+  transport 容量 `max_connections`（连接上限，超出即 503，不是请求校验）。tokenizer
+  与 chat template 尚未接入，因此没有文本相关字段；
   层数、head、rope 等架构细节对 client 不可行动，不暴露。字段只增不改；
   `POST /model` 返回 405。`/model` 不与 llama.cpp 的 `/props` 重名：后者是
   runtime/slot 配置，不是静态模型信息。
@@ -305,6 +311,13 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   排队期间已断开（FIN/错误）的连接在 executor 取任务时用 `poll` 跳过；运行中的
   generation 通过 `GenerateRequest::cancel`（绑定 `peer_gone()`）在每个 prefill
   chunk 与 decode step 前取消，非 stream 返回 Cancelled 时不写响应。
+- accept loop 有**连接上限** `kMaxConnections`（128，定义在 server 的 listener 常量旁
+  ——它是 transport 容量，不是请求校验）：每个 live connection 一个 handler thread 加
+  一个请求缓冲区，无上限的 accept 就是进程的内存上限。注册与计数在同一次
+  `ConnectionRegistry` 锁内完成，超限的那条 fd 不注册、直接返回
+  `503 too many connections` 并关闭（写超时有 1 s 上限，避免不读响应的 client 卡住
+  accept loop），计入 `connections_rejected`；`/model` 的 `max_connections` 回报该值。
+  keep-alive 空闲连接同样占用一个名额（它们仍持有一个线程）。
 - SIGINT/SIGTERM 通过 self-pipe 唤醒 accept loop：停止接受新连接；已 accept 的请求在
   queue 关闭前入队则会被 drain，关闭后入队返回 503。shutdown 期间把
   `server_stopping` 置位：`stop_reads()` 的本地 `SHUT_RD` 也会让 `poll` 报
@@ -416,5 +429,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   上限：262k context 的模型会强制每连接约 2.9 MB 的 accept 窗口，且 keep-alive 连接
   的缓冲区容量在 `clear()` 后保留。是否需要独立于模型的可配置上限（以及容量回落策略）
   取决于部署侧的连接数预算。
-- 连接线程本身的空闲 keep-alive 数量、`SO_RCVTIMEO` 10 s 与上述缓冲区的乘积是当前的
-  内存上限来源；与上一条一起决定。
+- 连接数上限现在是固定的 128（`kMaxConnections`，`/model` 回报）。上限是否应随
+  内存预算/部署规模可配置、以及 keep-alive 空闲连接是否该单独设更短的回收策略，
+  与上一条一起决定。
+- 连接缓冲区容量在 `clear()` 后保留：一个接近上限的请求会让该连接在 keep-alive
+  期间持续持有约 2.9 MB，是否在超阈值时 `shrink_to_fit` 取决于上两条的结论。

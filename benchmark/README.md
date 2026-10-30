@@ -309,7 +309,9 @@ error contract：`POST /health|/model|/stats|/metrics` → 405、未知路径 �
 body 必须进入 token 解析（→ 400 `invalid tokens`），另外单独发一个十进制 CSV 超过
 旧 1 MiB 固定上限的 prompt（cap 内、context 内、`timeout_ms=1`）断言 200 +
 `finish_reason=cancelled`——即「依 `/model` 能把 context 允许的最长 prompt 一次发完」
-在 gate 上成立。每个 case 同时
+在 gate 上成立。另有一个连接上限 leg：按 `/model` 的 `max_connections` 开满空闲
+连接，再多开一条，断言它拿到 `503 too many connections` 后立即 EOF（不再接受新
+线程），随后释放全部连接，让后面的 telemetry / shutdown leg 从干净状态开始。每个 case 同时
 断言 status 与 server 的 error message（避免更宽的 400 掩盖目标校验），响应体
 写入 readout；probe 用 10 s 短 timeout，若被错误受理也不会挂住整个 gate。这些
 拒绝都发生在 admission 之前，不改变 cache counters。另有两组确定性

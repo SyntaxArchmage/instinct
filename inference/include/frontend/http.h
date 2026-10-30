@@ -336,15 +336,17 @@ inline std::size_t request_body_limit(std::uint64_t vocab_size,
 // Static model/server parameters exposed by GET /model. Token-ID clients pick
 // the tokens themselves, so only fields they must act on are included: prompt
 // length and token-range bounds, the default EOS, the prefill chunk, the
-// backend, and the request body limit a long prompt has to fit (derived from
-// the same two bounds, so it is not stored). Tokenizer and chat template are
-// absent while tokenizer support is blocked. `serve()` fills this once at
-// startup and serializes it once.
+// backend, the request body limit a long prompt has to fit (derived from the
+// same two bounds, so it is not stored), the per-request validation limits, and
+// the transport capacity that answers 503 rather than accepting. Tokenizer and
+// chat template are absent while tokenizer support is blocked. `serve()` fills
+// this once at startup and serializes it once.
 struct ModelInfo {
     std::uint64_t context_length = 0;
     std::uint64_t vocab_size = 0;
     std::int32_t eos_token = -1;  // -1 means no default EOS
     int prefill_chunk = 0;
+    int max_connections = 0;  // transport capacity, not a request bound
     std::string_view backend;
 };
 
@@ -364,6 +366,16 @@ inline std::string json_model_info(const ModelInfo& info) {
     http_detail::append_json_uint(
         out, "max_body_bytes",
         request_body_limit(info.vocab_size, info.context_length));
+    http_detail::append_json_uint(out, "max_samples",
+                                  static_cast<std::uint64_t>(kMaxGenerateSamples));
+    http_detail::append_json_uint(
+        out, "max_score_continuations",
+        static_cast<std::uint64_t>(kMaxScoreContinuations));
+    http_detail::append_json_uint(out, "max_timeout_ms",
+                                  static_cast<std::uint64_t>(kMaxTimeoutMs));
+    http_detail::append_json_uint(
+        out, "max_connections",
+        static_cast<std::uint64_t>(info.max_connections));
     out += '}';
     return out;
 }
@@ -402,6 +414,7 @@ struct StatsSnapshot {
     std::uint64_t score_ns = 0;
     std::uint64_t queue_ns = 0;  // cumulative admission -> executor start
     std::size_t queue_depth = 0;
+    std::uint64_t connections_rejected = 0;  // 503 from the connection cap
     int active = 0;                     // generation + score tasks in the executor
     std::uint64_t prefill_cache_entries = 0;     // gauges
     std::uint64_t prefill_cache_tokens = 0;
@@ -453,7 +466,10 @@ inline std::string json_stats(const StatsSnapshot& stats) {
     http_detail::append_json_uint(out, "generation_ns", stats.generation_ns);
     http_detail::append_json_uint(out, "score_ns", stats.score_ns);
     http_detail::append_json_uint(out, "queue_ns", stats.queue_ns);
-    http_detail::append_json_uint(out, "queue_depth", stats.queue_depth);
+    http_detail::append_json_uint(out, "queue_depth",
+                                  static_cast<std::uint64_t>(stats.queue_depth));
+    http_detail::append_json_uint(out, "connections_rejected",
+                                  stats.connections_rejected);
     http_detail::append_json_uint(out, "active", static_cast<std::uint64_t>(stats.active));
     out += '}';
     return out;
@@ -571,6 +587,9 @@ inline std::string prometheus_metrics(const StatsSnapshot& stats) {
                           "Executor-side score time", stats.score_ns);
     append_metric_seconds(out, "instinct_queue_seconds_total",
                           "Time from admission to executor start", stats.queue_ns);
+    append_counter(out, "instinct_connections_rejected_total",
+                  "Connections refused because the connection cap was reached",
+                  stats.connections_rejected);
     append_gauge(out, "instinct_queue_depth",
                   "Tasks waiting in the executor FIFO", stats.queue_depth);
     append_gauge(out, "instinct_active_requests",

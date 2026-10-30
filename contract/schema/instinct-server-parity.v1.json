@@ -10,7 +10,7 @@
     "cli_build", "backend", "prompt_tokens", "max_new_tokens", "prefill_chunk",
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
-    "telemetry", "shutdown"
+    "telemetry", "shutdown", "connections"
   ],
   "properties": {
     "schema": {
@@ -320,6 +320,19 @@
           "type": ["integer", "null"],
           "description": "null when the server had to be killed after the drain timeout"
         }
+      }
+    },
+    "connections": {
+      "type": "object",
+      "description": "The bounded connection count: one request past the cap must be refused, not accepted",
+      "additionalProperties": false,
+      "required": ["status", "max_connections"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "max_connections": {"type": "integer", "minimum": 1},
+        "http_status": {"type": ["integer", "null"]},
+        "body": {"type": "string"},
+        "error": {"type": "string"}
       }
     },
     "large_prompt": {

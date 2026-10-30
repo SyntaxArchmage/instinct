@@ -297,6 +297,7 @@ METRIC_SPECS = {
     "queue_ns": ("instinct_queue_seconds_total", "counter", 1e9),
     "queue_depth": ("instinct_queue_depth", "gauge", 1),
     "active": ("instinct_active_requests", "gauge", 1),
+    "connections_rejected": ("instinct_connections_rejected_total", "counter", 1),
     "prefill_cache_entries": ("instinct_prefill_cache_entries", "gauge", 1),
     "prefill_cache_tokens": ("instinct_prefill_cache_tokens", "gauge", 1),
     "prefill_cache_capacity_tokens": ("instinct_prefill_cache_capacity_tokens",
@@ -908,6 +909,36 @@ def evaluate_shutdown(probe: dict) -> tuple[dict, bool]:
             "requests": SHUTDOWN_REQUESTS, **probe}, passed
 
 
+def connection_limit_probe(port: int, max_connections: int,
+                           timeout_s: float) -> tuple[dict, bool]:
+    """Fill the connection cap, then require the next connection to be refused.
+
+    The server refuses rather than grows, and releasing every socket here
+    means the next leg starts from a clean connection count.
+    """
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    result = {"max_connections": max_connections}
+    try:
+        with contextlib.ExitStack() as stack:
+            for _ in range(max_connections):
+                stack.enter_context(contextlib.closing(
+                    socket.create_connection(("127.0.0.1", port),
+                                             timeout=probe_timeout)))
+            extra = stack.enter_context(contextlib.closing(
+                socket.create_connection(("127.0.0.1", port),
+                                         timeout=probe_timeout)))
+            received = read_socket(extra)
+    except OSError as error:
+        return {**result, "status": "fail", "http_status": None,
+                "error": transport_error(error)}, False
+    status = response_status(received)
+    passed = status == 503 and b"too many connections" in received
+    result.update(http_status=status,
+                  body=response_text(response_body(received)),
+                  status="pass" if passed else "fail")
+    return result, passed
+
+
 def abandon_probe(port: int, tokens_csv: str, timeout_s: float,
                   stats_before: dict) -> dict:
     """Queue a request behind a running generation, then drop it while queued.
@@ -953,36 +984,27 @@ def at_rest(stats: dict) -> bool:
             and stats["queue_depth"] == 0 and stats["active"] == 0)
 
 
-def read_stats_at_rest(port: int, timeout_s: float,
-                       stats: dict | None = None) -> dict:
+def read_stats_at_rest(port: int, timeout_s: float) -> dict:
     """The /stats snapshot whose tasks are all accounted for.
 
     The stats guard records its outcome in the derived destructor, which runs
     before the base destructor decrements `active`, so an outcome is always
     visible before `active` reaches 0. The one remaining window is pop ->
-    guard construction, where a task is neither queued nor counted; a `stats`
-    snapshot taken right after the last response is normally past it, so the
-    caller can pass it in and save a request. A snapshot that never balances
-    is returned as-is and fails the caller's checks.
+    guard construction, where a task is neither queued nor counted, so a
+    snapshot that never balances is returned as-is and fails the caller's
+    checks.
     """
-    return poll_stats(port, at_rest, min(timeout_s, AT_REST_POLL_S), stats)
+    return poll_stats(port, at_rest, min(timeout_s, AT_REST_POLL_S))
 
 
-def poll_stats(port: int, predicate, timeout_s: float,
-               stats: dict | None = None) -> dict:
-    """Poll /stats until `predicate(snapshot)` or `timeout_s`, return the last.
-
-    A supplied `stats` is tried before the first request, so a caller that
-    already holds a fresh snapshot pays nothing when it is good enough.
-    """
+def poll_stats(port: int, predicate, timeout_s: float) -> dict:
+    """Poll /stats until `predicate(snapshot)` or `timeout_s`, return the last."""
     deadline = time.monotonic() + timeout_s
     backoff = 0.02
     while True:
-        if stats is None:
-            stats = read_stats(port, timeout_s)
+        stats = read_stats(port, timeout_s)
         if predicate(stats) or time.monotonic() >= deadline:
             return stats
-        stats = None
         time.sleep(backoff)
         backoff = min(backoff * 2, 0.2)
 
@@ -1087,9 +1109,19 @@ def error_checks(vocab: int, context_length: int) -> tuple:
     )
 
 
-def response_text(response: bytes, limit: int = 160) -> str:
+def response_text(body: bytes, limit: int = 160) -> str:
     """The leading text of a response body, for the error contract's record."""
-    return response[:limit].decode("utf-8", "replace")
+    return body[:limit].decode("utf-8", "replace")
+
+
+def response_body(response: bytes) -> bytes:
+    """The body of a raw response, after the header block."""
+    return response.split(b"\r\n\r\n", 1)[-1]
+
+
+def transport_error(error: OSError) -> str:
+    """The error-contract text for a probe that never got a response."""
+    return f"transport error: {error}"
 
 
 def error_requests(port: int, timeout_s: float, vocab: int,
@@ -1104,9 +1136,9 @@ def error_requests(port: int, timeout_s: float, vocab: int,
         try:
             status, response = bench.http_request(
                 f"http://127.0.0.1:{port}{path}", probe_timeout, body)
-            text = response[:160].decode("utf-8", "replace")
+            text = response_text(response)
         except OSError as error:
-            status, text = None, f"transport error: {error}"
+            status, text = None, transport_error(error)
         results.append({"name": name, "http_status": status,
                         "expected": expected,
                         "expected_error": expected_error, "body": text})
@@ -1145,9 +1177,9 @@ def body_limit_requests(port: int, max_body_bytes: int,
                 declared_length=max_body_bytes + 1)) as sock:
             received = read_socket(sock)
         status = response_status(received)
-        text = response_text(received.split(b"\r\n\r\n", 1)[-1])
+        text = response_text(response_body(received))
     except OSError as error:
-        status, text = None, f"transport error: {error}"
+        status, text = None, transport_error(error)
     results.append({"name": "body-over-limit", "http_status": status,
                     "expected": 413,
                     "expected_error": "request body too large", "body": text})
@@ -1158,7 +1190,7 @@ def body_limit_requests(port: int, max_body_bytes: int,
             f"http://127.0.0.1:{port}/generate", probe_timeout, junk)
         text = response_text(response)
     except OSError as error:
-        status, text = None, f"transport error: {error}"
+        status, text = None, transport_error(error)
     results.append({"name": "body-at-limit", "http_status": status,
                     "expected": 400, "expected_error": "invalid tokens",
                     "body": text})
@@ -1190,7 +1222,7 @@ def large_prompt_probe(port: int, context_length: int,
         result["finish_reason"] = bench.parse_json_body(
             response, "/generate response").get("finish_reason")
     except OSError as error:
-        result["error"] = f"transport error: {error}"
+        result["error"] = transport_error(error)
     except bench.BenchError as error:
         result["error"] = str(error)
     # The claim is transport: the body crossed the old cap and the server
@@ -1392,6 +1424,7 @@ def main(argv=None) -> int:
             vocab = int(model_info["vocab_size"])
             context_length = int(model_info["context_length"])
             max_body_bytes = int(model_info["max_body_bytes"])
+            max_connections = int(model_info["max_connections"])
             server_streams = {
                 name: server_tokens(port, tokens_csv, args.max_new_tokens,
                                     args.request_timeout_s, stream,
@@ -1491,11 +1524,16 @@ def main(argv=None) -> int:
                 port, bench.token_csv(prefix_tokens), args.max_new_tokens,
                 args.request_timeout_s)
             prefix_stats = read_stats(port, args.request_timeout_s)
+            # The connection cap is the server's memory ceiling; fill it and
+            # require a 503 rather than an accepted thread per client. Runs
+            # before the at-rest snapshot so its rejection is in that readout;
+            # the snapshot cannot reuse prefix_stats, which predates the probe.
+            connections_result, connections_passed = connection_limit_probe(
+                port, max_connections, args.request_timeout_s)
             # The at-rest telemetry readout covers every probe above; the
-            # shutdown leg runs after it (three more requests, no further
-            # /stats, since the server is exiting).
-            telemetry_stats = read_stats_at_rest(port, args.request_timeout_s,
-                                                 prefix_stats)
+            # shutdown leg runs after it, with no further /stats since the
+            # server is exiting.
+            telemetry_stats = read_stats_at_rest(port, args.request_timeout_s)
             telemetry_metrics = read_metrics(port, args.request_timeout_s)
             # Destroys this server lifetime: signal with work queued and
             # require it to stop accepting, drain, and exit 0.
@@ -1554,10 +1592,11 @@ def main(argv=None) -> int:
         telemetry_result, telemetry_passed = evaluate_telemetry(
             telemetry_stats, telemetry_metrics)
         passed = passed and telemetry_passed
+        passed = passed and connections_passed
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v19",
+            "schema": "instinct-server-parity.v20",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -1588,6 +1627,7 @@ def main(argv=None) -> int:
         result["prefix_hit"] = prefix_result
         if large_prompt is not None:
             result["large_prompt"] = large_prompt
+        result["connections"] = connections_result
         result["telemetry"] = telemetry_result
         result["shutdown"] = shutdown_result
         if samples_result is not None:
@@ -1666,6 +1706,9 @@ def main(argv=None) -> int:
               f"{large_prompt['prompt_tokens']} tokens "
               f"finish={large_prompt['finish_reason']} "
               f"{large_prompt['status']}")
+    print(f"  connections: cap {connections_result['max_connections']} "
+          f"over={connections_result['http_status']} "
+          f"{connections_result['status']}")
     print(f"  telemetry: requests {telemetry_result['requests']} = "
           f"accounted {telemetry_result['accounted']} "
           f"metrics {telemetry_result['metrics']['samples']} samples "

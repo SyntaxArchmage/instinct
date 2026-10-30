@@ -263,8 +263,8 @@ void check_metrics_text() {
         if (text[start] != '#') ++sample_lines;
         start = end + 1;
     }
-    CHECK(help_lines == 31);
-    CHECK(sample_lines == 31);
+    CHECK(help_lines == 32);
+    CHECK(sample_lines == 32);
 }
 
 void check_model_json() {
@@ -273,11 +273,18 @@ void check_model_json() {
     info.vocab_size = 248320;
     info.eos_token = 248044;
     info.prefill_chunk = 128;
+    info.max_connections = 128;
     info.backend = "cuda";
     CHECK(instinct::frontend::json_model_info(info) ==
           "{\"context_length\":262144,\"vocab_size\":248320,"
           "\"eos_token\":248044,\"prefill_chunk\":128,"
-          "\"backend\":\"cuda\",\"max_body_bytes\":2883584}");
+          "\"backend\":\"cuda\",\"max_body_bytes\":2883584,"
+          "\"max_samples\":" + std::to_string(
+              instinct::frontend::kMaxGenerateSamples) +
+          ",\"max_score_continuations\":" + std::to_string(
+              kMaxScoreContinuations) +
+          ",\"max_timeout_ms\":" + std::to_string(kMaxTimeoutMs) +
+          ",\"max_connections\":128}");
 }
 
 void check_request_body_limit() {
@@ -310,7 +317,8 @@ void check_stats_json() {
           "\"score_cancelled\":0,"
           "\"prompt_tokens\":0,\"generated_tokens\":0,\"scored_tokens\":0,"
           "\"generation_ns\":0,\"score_ns\":0,\"queue_ns\":0,"
-          "\"queue_depth\":0,\"active\":0}");
+          "\"queue_depth\":0,\"connections_rejected\":0,"
+          "\"active\":0}");
     StatsSnapshot stats;
     stats.requests = 3;
     stats.queue_rejected = 4;
@@ -342,6 +350,7 @@ void check_stats_json() {
     stats.generation_ns = 5000000;
     stats.score_ns = 6000000;
     stats.queue_depth = 10;
+    stats.connections_rejected = 12;
     stats.active = 11;
     CHECK(json_stats(stats) ==
           "{\"requests\":3,\"queue_rejected\":4,\"queue_abandoned\":5,"
@@ -357,7 +366,8 @@ void check_stats_json() {
           "\"score_cancelled\":13,"
           "\"prompt_tokens\":14,\"generated_tokens\":34,\"scored_tokens\":35,"
           "\"generation_ns\":5000000,\"score_ns\":6000000,\"queue_ns\":20,"
-          "\"queue_depth\":10,\"active\":11}");
+          "\"queue_depth\":10,\"connections_rejected\":12,"
+          "\"active\":11}");
 }
 
 void check_score_query() {

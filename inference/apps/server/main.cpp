@@ -48,6 +48,10 @@ namespace {
 // next request gets 503.
 constexpr int kMaxQueuedGenerations = 16;
 constexpr int kListenBacklog = 16;
+// One thread and one request buffer per connection, so this is the server's
+// memory ceiling. Deployment capacity, not a request-validation bound, which
+// is why it lives here beside the other listener constants.
+constexpr int kMaxConnections = 128;
 
 // SIGINT/SIGTERM wake the accept loop through a self-pipe (write is
 // async-signal-safe).
@@ -180,6 +184,7 @@ struct ServerStats {
     std::atomic<std::uint64_t> scored_tokens{0};
     std::atomic<std::uint64_t> generation_ns{0};
     std::atomic<std::uint64_t> score_ns{0};
+    std::atomic<std::uint64_t> connections_rejected{0};
     std::atomic<int> active{0};
 };
 
@@ -220,6 +225,7 @@ instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
     snapshot.generation_ns = stats.generation_ns.load();
     snapshot.score_ns = stats.score_ns.load();
     snapshot.queue_depth = queue_depth;
+    snapshot.connections_rejected = stats.connections_rejected.load();
     snapshot.active = stats.active.load();
     return snapshot;
 }
@@ -1067,10 +1073,16 @@ private:
 // sees a closed descriptor and wait_idle() returns only after every fd closed.
 class ConnectionRegistry {
 public:
-    // Takes ownership and returns a borrowed pointer valid until remove().
-    ClientConnection* add(std::unique_ptr<ClientConnection> connection) {
-        ClientConnection* raw = connection.get();
+    // Registers `fd` and returns a borrowed pointer valid until remove().
+    // Returns null when `capacity` connections are already live, leaving the
+    // fd open so the caller can answer and close it. The bound is enforced
+    // here, by the structure that owns the connections, so no accept path can
+    // grow past it.
+    ClientConnection* add(int fd, std::size_t capacity) {
         const std::lock_guard<std::mutex> lock(mutex_);
+        if (live_.size() >= capacity) return nullptr;
+        auto connection = std::make_unique<ClientConnection>(fd);
+        ClientConnection* raw = connection.get();
         live_.emplace(raw, std::move(connection));
         return raw;
     }
@@ -1315,6 +1327,7 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
     info.vocab_size = model.config().vocab_size;
     info.eos_token = eos_token;
     info.prefill_chunk = prefill_chunk;
+    info.max_connections = kMaxConnections;
     info.backend = backend;
     // The transport enforces the same limit /model reports, so a client can
     // size a prompt without guessing the server's formula.
@@ -1346,8 +1359,21 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
             std::perror("accept");
             break;
         }
-        ClientConnection* connection = connections.add(
-            std::make_unique<ClientConnection>(client));
+        // One thread and one request buffer per connection, so the cap is the
+        // server's memory ceiling; answer and close instead of growing it.
+        // The timer keeps a rejected client that never reads from stalling
+        // the accept loop.
+        ClientConnection* connection = connections.add(client, kMaxConnections);
+        if (connection == nullptr) {
+            ++stats.connections_rejected;
+            timeval timeout{};
+            timeout.tv_sec = 1;
+            (void)setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                             sizeof timeout);
+            send_error(client, 503, "too many connections");
+            close(client);
+            continue;
+        }
         try {
             std::thread([connection, &model, eos_token, prefill_chunk, &model_info,
                          max_body_bytes, &queue, &connections, &stats] {

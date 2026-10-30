@@ -776,6 +776,34 @@ class LargePromptProbeTest(unittest.TestCase):
         self.assertEqual(result["http_status"], 413)
 
 
+class ConnectionLimitProbeTest(unittest.TestCase):
+    def held(self, extra_reply):
+        held = [FakeSocket([]) for _ in range(4)]
+        extra = FakeSocket([extra_reply])
+        return held, extra
+
+    def test_over_cap_is_refused(self):
+        held, extra = self.held(
+            b"HTTP/1.1 503 Service Unavailable\r\n\r\n"
+            b"too many connections\n")
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               side_effect=held + [extra]):
+            result, passed = server_parity.connection_limit_probe(18181, 4, 5.0)
+        self.assertTrue(passed)
+        self.assertEqual(result["http_status"], 503)
+        # Every held connection is released, so the next leg starts clean.
+        self.assertTrue(all(sock.closed for sock in held))
+        self.assertTrue(extra.closed)
+
+    def test_accepted_over_cap_fails(self):
+        held, extra = self.held(b"HTTP/1.1 200 OK\r\n\r\nok\n")
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               side_effect=held + [extra]):
+            result, passed = server_parity.connection_limit_probe(18181, 4, 5.0)
+        self.assertFalse(passed)
+        self.assertEqual(result["max_connections"], 4)
+
+
 class ErrorRequestsTest(unittest.TestCase):
     def test_transport_error_recorded(self):
         with mock.patch.object(bench, "http_request",
