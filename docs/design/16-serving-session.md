@@ -116,7 +116,16 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   带非空 query 时 query 优先、body 仍被消费。该规则由 `generate_query_text` 与 framing
   一起放在 `frontend/http.h`：request line + header 以 CRLF 分行、header 不折行、
   `Content-Length` 至多一个；chunked `Transfer-Encoding` 不支持（400）。上限 header
-  64 KiB、body 1 MiB，超限返回 413；framing 错误返回 400 并关闭连接，不做重同步。
+  64 KiB；body 上限**跟随模型**：`request_body_limit(vocab_size, context_length)` =
+  一个能填满 context 的十进制 token 列表（`context_length × (位数+1)`）+ 1 MiB slack，
+  因此 client 依 `/model` 能把 context 允许的最长 prompt 一次发完（固定的 1 MiB 会把
+  248k vocab / 262k context 的模型卡在约 150k prompt token）。该上限约束的是**单个**
+  token 列表：`kMaxScoreContinuations` 条 continuation 各接近 context 的 batch
+  `/score` 会超过它（旧 1 MiB 同样会拒绝），需要拆批发送；把上限做成 operator 可调
+  的策略见 16 的 OPEN。超限返回 413；framing
+  错误返回 400 并关闭连接，不做重同步。该值由 `/model` 的 `max_body_bytes` 回报，
+  server parity gate 在 cap+1 上断言 413、在 cap 上断言已进入 token 解析，
+  并断言超过旧 1 MiB 的 prompt 仍被接受。
 - `GET /stats` 返回 `200` + `application/json` 的进程级 telemetry（不随 tokenizer /
   OpenAI-compatible schema 迁移消失）。counter 均从进程启动累计：`requests`（通过校验、
   尝试 admission 的 `/generate` + `/score` task 数；400 与线程耗尽的 503 不计）、
@@ -165,8 +174,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - `GET /model` 返回启动时序列化一次的静态 `application/json`，只含 token-ID client
   构造请求所必需的字段：`context_length`（prompt + max_new_tokens 的上限）、
   `vocab_size`（token ID 上界）、`eos_token`（未传 `eos` 时的默认值，-1 表示不设
-  EOS）、`prefill_chunk`（server 实际使用的分块，决定取消/超时粒度）与 `backend`
-  （`cpu` / `cuda`）。tokenizer 与 chat template 尚未接入，因此没有文本相关字段；
+  EOS）、`prefill_chunk`（server 实际使用的分块，决定取消/超时粒度）、`backend`
+  （`cpu` / `cuda`）与 `max_body_bytes`（请求 body 上限，见下文 framing 契约；长
+  prompt 是否能一次发完取决于它）。tokenizer 与 chat template 尚未接入，因此没有
+  文本相关字段；
   层数、head、rope 等架构细节对 client 不可行动，不暴露。字段只增不改；
   `POST /model` 返回 405。`/model` 不与 llama.cpp 的 `/props` 重名：后者是
   runtime/slot 配置，不是静态模型信息。
@@ -401,3 +412,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   按 request 而非 sample 计，最坏会造成 n 倍的 head-of-line blocking。按 sample 准入 /
   调度归 M4 scheduler。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。
+- body 上限目前完全由 model shape 推出（`request_body_limit`），没有 operator 可调的
+  上限：262k context 的模型会强制每连接约 2.9 MB 的 accept 窗口，且 keep-alive 连接
+  的缓冲区容量在 `clear()` 后保留。是否需要独立于模型的可配置上限（以及容量回落策略）
+  取决于部署侧的连接数预算。
+- 连接线程本身的空闲 keep-alive 数量、`SO_RCVTIMEO` 10 s 与上述缓冲区的乘积是当前的
+  内存上限来源；与上一条一起决定。

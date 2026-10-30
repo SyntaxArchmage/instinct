@@ -713,6 +713,69 @@ class ErrorChecksTest(unittest.TestCase):
             self.assertTrue(message)
 
 
+class ResponseStatusTest(unittest.TestCase):
+    def test_reads_the_status_line(self):
+        self.assertEqual(server_parity.response_status(
+            b"HTTP/1.1 413 Payload Too Large\r\n\r\n"), 413)
+
+    def test_garbage_is_none(self):
+        self.assertIsNone(server_parity.response_status(b""))
+
+
+class BodyLimitRequestsTest(unittest.TestCase):
+    def test_above_the_limit_is_refused_on_the_header(self):
+        sock = FakeSocket([b"HTTP/1.1 413 Payload Too Large\r\n\r\n"
+                           b"request body too large\n"])
+        with mock.patch.object(server_parity, "connect_generate",
+                               return_value=sock) as connect, \
+                mock.patch.object(bench, "http_request",
+                                  return_value=(400, b"invalid tokens\n")):
+            results = server_parity.body_limit_requests(18181, 4096, 5.0)
+        # Refused from Content-Length alone: the declared size is over the cap
+        # and no body is sent.
+        self.assertEqual(connect.call_args.kwargs["declared_length"], 4097)
+        self.assertEqual(connect.call_args.args[1], b"")
+        self.assertEqual(results[0]["http_status"], 413)
+
+    def test_at_the_limit_reaches_the_token_parser(self):
+        with mock.patch.object(server_parity, "connect_generate",
+                               return_value=FakeSocket([])), \
+                mock.patch.object(bench, "http_request",
+                                  return_value=(400, b"invalid tokens\n")
+                                  ) as request:
+            results = server_parity.body_limit_requests(18181, 4096, 5.0)
+        # The junk body is exactly at the cap, so framing accepts it and the
+        # token parser answers instead of the 413 path.
+        self.assertEqual(len(request.call_args.args[2]), 4096)
+        self.assertEqual(results[1]["http_status"], 400)
+        self.assertEqual(results[1]["expected_error"], "invalid tokens")
+
+
+class LargePromptProbeTest(unittest.TestCase):
+    def test_admitted_prompt_passes(self):
+        with mock.patch.object(bench, "http_request",
+                               return_value=(200, b'{"tokens":[],'
+                                                  b'"finish_reason":"cancelled"}')
+                               ) as request:
+            result = server_parity.large_prompt_probe(18181, 262144, 5.0)
+        self.assertEqual(result["status"], "pass")
+        self.assertEqual(result["http_status"], 200)
+        self.assertGreater(result["body_bytes"], server_parity.LEGACY_BODY_CAP)
+        self.assertEqual(result["timeout_ms"], server_parity.TIMEOUT_MS)
+        self.assertIn(b"timeout_ms=1", request.call_args.args[2])
+
+    def test_small_context_has_nothing_to_prove(self):
+        self.assertIsNone(
+            server_parity.large_prompt_probe(18181, 4096, 5.0))
+
+    def test_old_cap_or_unserved_request_fails(self):
+        with mock.patch.object(bench, "http_request",
+                               return_value=(413, b"request body too large")):
+            result = server_parity.large_prompt_probe(18181, 262144, 5.0)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["http_status"], 413)
+
+
 class ErrorRequestsTest(unittest.TestCase):
     def test_transport_error_recorded(self):
         with mock.patch.object(bench, "http_request",
@@ -994,8 +1057,7 @@ class EvaluateTelemetryTest(unittest.TestCase):
 
 class EvaluateShutdownTest(unittest.TestCase):
     PROBE = {"refused": True, "queued": 2,
-             "replies": [{"status": "HTTP/1.1 200 OK",
-                          "finish_reason": "max_tokens"}
+             "replies": [{"status": 200, "finish_reason": "max_tokens"}
                          for _ in range(server_parity.SHUTDOWN_REQUESTS)],
              "exit_code": 0}
 

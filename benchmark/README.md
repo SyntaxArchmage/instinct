@@ -304,7 +304,12 @@ token（不足则取最后一个），`stop` 用 `sentinel,target` 两元素列�
 `stop` / `eos` / `eos`（同一 token 同时命中时 EOS 优先）。同一 server 还跑
 error contract：`POST /health|/model|/stats|/metrics` → 405、未知路径 → 404，
 以及 `n>16`、`n>1`+`stream`、非 greedy `speculative`、越界 `logit_bias`/`stop`/
-`eos`、context 超限、`/score` continuation 超限等非法请求 → 400。每个 case 同时
+`eos`、context 超限、`/score` continuation 超限等非法请求 → 400。body 上限跟随模型
+（`/model` 的 `max_body_bytes`）：cap+1 只凭 `Content-Length` 就 413，cap 大小的
+body 必须进入 token 解析（→ 400 `invalid tokens`），另外单独发一个十进制 CSV 超过
+旧 1 MiB 固定上限的 prompt（cap 内、context 内、`timeout_ms=1`）断言 200 +
+`finish_reason=cancelled`——即「依 `/model` 能把 context 允许的最长 prompt 一次发完」
+在 gate 上成立。每个 case 同时
 断言 status 与 server 的 error message（避免更宽的 400 掩盖目标校验），响应体
 写入 readout；probe 用 10 s 短 timeout，若被错误受理也不会挂住整个 gate。这些
 拒绝都发生在 admission 之前，不改变 cache counters。另有两组确定性

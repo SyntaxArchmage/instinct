@@ -64,7 +64,8 @@ void on_stop_signal(int) {
 }
 
 constexpr std::size_t kMaxHeaderBytes = 64 * 1024;
-constexpr std::size_t kMaxBodyBytes = 1 << 20;
+// The body limit follows the model (request_body_limit): one token list that
+// fills its context has to fit, so this is not a fixed transport constant.
 // Compact the connection buffer once its consumed prefix crosses this size.
 constexpr std::size_t kCompactBytes = 64 * 1024;
 
@@ -1110,8 +1111,8 @@ private:
 template <typename ModelT>
 void handle_client(ClientConnection& client, const ModelT& model,
                    std::int32_t eos_token, int prefill_chunk,
-                   std::string_view model_info, TaskQueue* queue,
-                   ServerStats* stats) {
+                   std::string_view model_info, std::size_t max_body_bytes,
+                   TaskQueue* queue, ServerStats* stats) {
     const int fd = client.fd();
     timeval timeout{};
     timeout.tv_sec = 10;
@@ -1132,14 +1133,14 @@ void handle_client(ClientConnection& client, const ModelT& model,
             return std::string_view(buffer).substr(offset);
         };
         auto status = instinct::frontend::parse_http_request(
-            pending(), kMaxHeaderBytes, kMaxBodyBytes, &request, &error);
+            pending(), kMaxHeaderBytes, max_body_bytes, &request, &error);
         while (status == instinct::frontend::HttpParseStatus::Incomplete) {
             const ssize_t received = recv(fd, chunk, sizeof chunk, 0);
             if (received < 0 && errno == EINTR) continue;
             if (received <= 0) return;  // timeout/EOF
             buffer.append(chunk, static_cast<std::size_t>(received));
             status = instinct::frontend::parse_http_request(
-                pending(), kMaxHeaderBytes, kMaxBodyBytes, &request, &error);
+                pending(), kMaxHeaderBytes, max_body_bytes, &request, &error);
         }
         if (status == instinct::frontend::HttpParseStatus::TooLarge) {
             send_error(fd, 413, error);
@@ -1315,6 +1316,10 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
     info.eos_token = eos_token;
     info.prefill_chunk = prefill_chunk;
     info.backend = backend;
+    // The transport enforces the same limit /model reports, so a client can
+    // size a prompt without guessing the server's formula.
+    const std::size_t max_body_bytes = instinct::frontend::request_body_limit(
+        info.vocab_size, info.context_length);
     const std::string model_info = instinct::frontend::json_model_info(info);
     stats.prefill_cache_capacity_tokens.store(cache_max_tokens);
     stats.prefill_cache_capacity_entries.store(cache_max_entries);
@@ -1345,10 +1350,10 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
             std::make_unique<ClientConnection>(client));
         try {
             std::thread([connection, &model, eos_token, prefill_chunk, &model_info,
-                         &queue, &connections, &stats] {
+                         max_body_bytes, &queue, &connections, &stats] {
                 try {
                     handle_client(*connection, model, eos_token, prefill_chunk,
-                                  model_info, &queue, &stats);
+                                  model_info, max_body_bytes, &queue, &stats);
                 } catch (const std::exception& exception) {
                     std::fprintf(stderr, "request failed: %s\n", exception.what());
                     send_error(connection->fd(), 500, "internal error");

@@ -747,23 +747,33 @@ DISCONNECT_MAX_NEW_TOKENS = 200
 
 
 def connect_generate(port: int, body: bytes, timeout_s: float,
-                     cap: float | None = PROBE_TIMEOUT_S) -> socket.socket:
+                     cap: float | None = PROBE_TIMEOUT_S,
+                     declared_length: int | None = None) -> socket.socket:
     """Send a raw /generate request and return the connection for reading.
 
     A raw socket is needed for the abort paths: http_sse can neither half-close
     nor leave a queued request behind. `cap` bounds a probe that must fail
     fast; a long, expected generation passes None to use `timeout_s` as-is.
+    `declared_length` overrides Content-Length, so a body-limit probe can
+    declare an oversized body and send none of it.
     """
+    length = len(body) if declared_length is None else declared_length
     request = (
         b"POST /generate HTTP/1.1\r\n"
         b"Host: 127.0.0.1\r\n"
         b"Content-Type: application/x-www-form-urlencoded\r\n"
-        b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+        b"Content-Length: " + str(length).encode() + b"\r\n"
         b"Connection: close\r\n\r\n" + body)
     timeout = timeout_s if cap is None else min(timeout_s, cap)
     sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     sock.sendall(request)
     return sock
+
+
+def response_status(received: bytes) -> int | None:
+    """The numeric status from a raw response's status line."""
+    parts = received.split(b"\r\n", 1)[0].split(b" ")
+    return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
 
 
 def read_socket(sock: socket.socket, until: bytes | None = None) -> bytes:
@@ -875,8 +885,7 @@ def shutdown_probe(port: int, process, tokens_csv: str, timeout_s: float,
         refused = wait_refused(port, SHUTDOWN_ACCEPT_STOP_S)
         for sock in sockets:
             received = read_socket(sock)
-            replies.append({"status": received.split(b"\r\n", 1)[0].decode(
-                                "latin-1"),
+            replies.append({"status": response_status(received),
                             "finish_reason": json_finish(received)})
     # A SIGTERM hang is the regression this leg exists to catch, so it must
     # produce a failing leg rather than abort the whole readout.
@@ -888,7 +897,7 @@ def shutdown_probe(port: int, process, tokens_csv: str, timeout_s: float,
 def evaluate_shutdown(probe: dict) -> tuple[dict, bool]:
     replies = probe["replies"]
     drained = (len(replies) == SHUTDOWN_REQUESTS
-               and all(reply["status"].startswith("HTTP/1.1 200")
+               and all(reply["status"] == 200
                        and reply["finish_reason"] == "max_tokens"
                        for reply in replies))
     # A shutdown that cancels queued work still returns a response, so exit 0
@@ -1078,6 +1087,11 @@ def error_checks(vocab: int, context_length: int) -> tuple:
     )
 
 
+def response_text(response: bytes, limit: int = 160) -> str:
+    """The leading text of a response body, for the error contract's record."""
+    return response[:limit].decode("utf-8", "replace")
+
+
 def error_requests(port: int, timeout_s: float, vocab: int,
                    context_length: int) -> list[dict]:
     # Rejection probes are parse-path only; a short timeout bounds a probe that
@@ -1097,6 +1111,95 @@ def error_requests(port: int, timeout_s: float, vocab: int,
                         "expected": expected,
                         "expected_error": expected_error, "body": text})
     return results
+
+
+
+
+# The old fixed transport cap. A prompt whose decimal CSV is larger than this
+# could never be sent, whatever the model's context advertised.
+LEGACY_BODY_CAP = 1 << 20
+# A range prompt long enough that its decimal CSV exceeds LEGACY_BODY_CAP on
+# the hot model (180k ids average ~6.4 bytes each, ~1.15 MB) while still
+# fitting both the 262k context and the model-derived cap.
+LARGE_PROMPT_TOKENS = 180000
+
+
+def body_limit_requests(port: int, max_body_bytes: int,
+                        timeout_s: float) -> list[dict]:
+    """The body cap /model reports: 413 above it, framing below it.
+
+    The cap follows the model, so the probes are driven by the reported value
+    instead of a fixed size. Above the limit the server refuses on the
+    Content-Length alone, so that probe sends headers only. At the limit the
+    body must get past framing, so a same-size body of junk is answered by the
+    token parser. The upload is the price of testing the real boundary path
+    once per gate run.
+    """
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    results = []
+    # The header alone declares an oversized body; the server must refuse
+    # before the (unbounded) upload, so nothing follows it on the wire.
+    try:
+        with contextlib.closing(connect_generate(
+                port, b"", probe_timeout,
+                declared_length=max_body_bytes + 1)) as sock:
+            received = read_socket(sock)
+        status = response_status(received)
+        text = response_text(received.split(b"\r\n\r\n", 1)[-1])
+    except OSError as error:
+        status, text = None, f"transport error: {error}"
+    results.append({"name": "body-over-limit", "http_status": status,
+                    "expected": 413,
+                    "expected_error": "request body too large", "body": text})
+
+    junk = b"tokens=" + b"x" * (max_body_bytes - len("tokens="))
+    try:
+        status, response = bench.http_request(
+            f"http://127.0.0.1:{port}/generate", probe_timeout, junk)
+        text = response_text(response)
+    except OSError as error:
+        status, text = None, f"transport error: {error}"
+    results.append({"name": "body-at-limit", "http_status": status,
+                    "expected": 400, "expected_error": "invalid tokens",
+                    "body": text})
+    return results
+
+
+def large_prompt_probe(port: int, context_length: int,
+                       timeout_s: float) -> dict | None:
+    """Admit a prompt whose CSV is larger than the old fixed cap.
+
+    The deadline is one millisecond, so the request is validated and admitted
+    and then cancelled before any prefill work: the point is the transport,
+    not the throughput. Returns None when the model's context is too small for
+    the probe to say anything.
+    """
+    prompt_tokens = min(LARGE_PROMPT_TOKENS, context_length - 1)
+    body = bench.generate_body(
+        bench.token_csv(bench.range_prompt_tokens(1, prompt_tokens)), 1, 1,
+        eos=-1).encode() + f"&timeout_ms={TIMEOUT_MS}".encode()
+    if len(body) <= LEGACY_BODY_CAP:
+        return None
+    result = {"prompt_tokens": prompt_tokens, "body_bytes": len(body),
+              "timeout_ms": TIMEOUT_MS, "http_status": None,
+              "finish_reason": None}
+    try:
+        result["http_status"], response = bench.http_request(
+            f"http://127.0.0.1:{port}/generate",
+            min(timeout_s, PROBE_TIMEOUT_S), body)
+        result["finish_reason"] = bench.parse_json_body(
+            response, "/generate response").get("finish_reason")
+    except OSError as error:
+        result["error"] = f"transport error: {error}"
+    except bench.BenchError as error:
+        result["error"] = str(error)
+    # The claim is transport: the body crossed the old cap and the server
+    # answered. The 1 ms deadline normally wins the race against prefill, but
+    # admission speed must not be able to fail this leg, so that is recorded
+    # rather than asserted.
+    passed = result["http_status"] == 200
+    result["status"] = "pass" if passed else "fail"
+    return result
 
 
 def evaluate_errors(results: list[dict]) -> tuple[dict, bool]:
@@ -1288,6 +1391,7 @@ def main(argv=None) -> int:
             model_info = server_model_info(port, args.request_timeout_s)
             vocab = int(model_info["vocab_size"])
             context_length = int(model_info["context_length"])
+            max_body_bytes = int(model_info["max_body_bytes"])
             server_streams = {
                 name: server_tokens(port, tokens_csv, args.max_new_tokens,
                                     args.request_timeout_s, stream,
@@ -1322,9 +1426,21 @@ def main(argv=None) -> int:
                 prefix = greedy[:min(3, len(greedy))]
                 termination = termination_requests(
                     port, tokens_csv, args.request_timeout_s, prefix, vocab)
+            # The body cap is part of the transport contract: above the value
+            # /model reports the request must be refused, at it framing must
+            # let the token parser answer, and a prompt longer than the old
+            # fixed 1 MiB cap must still be admitted.
+            body_limits = body_limit_requests(port, max_body_bytes,
+                                              args.request_timeout_s)
+            large_prompt = large_prompt_probe(port, context_length,
+                                              args.request_timeout_s)
             error_result, error_passed = evaluate_errors(
                 error_requests(port, args.request_timeout_s, vocab,
-                               context_length))
+                               context_length) + body_limits)
+            if large_prompt is not None:
+                error_passed = (error_passed
+                                and large_prompt["status"] == "pass")
+
             # The processor controls use the greedy stream as their oracle, so
             # they need two distinct leading tokens.
             processors = None
@@ -1441,7 +1557,7 @@ def main(argv=None) -> int:
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v18",
+            "schema": "instinct-server-parity.v19",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -1470,6 +1586,8 @@ def main(argv=None) -> int:
         result["disconnect"] = disconnect_result
         result["abandon"] = abandon_result
         result["prefix_hit"] = prefix_result
+        if large_prompt is not None:
+            result["large_prompt"] = large_prompt
         result["telemetry"] = telemetry_result
         result["shutdown"] = shutdown_result
         if samples_result is not None:
@@ -1540,6 +1658,14 @@ def main(argv=None) -> int:
           f"/{prefix_result['prompt_tokens']} "
           f"matched_prefix {prefix_result['matched_prefix']}"
           f"/{args.max_new_tokens} {prefix_result['status']}")
+    print(f"  body_limit: cap {max_body_bytes} (legacy {LEGACY_BODY_CAP}) "
+          f"over={body_limits[0]['http_status']} "
+          f"at={body_limits[1]['http_status']}")
+    if large_prompt is not None:
+        print(f"  large_prompt: {large_prompt['body_bytes']} bytes "
+              f"{large_prompt['prompt_tokens']} tokens "
+              f"finish={large_prompt['finish_reason']} "
+              f"{large_prompt['status']}")
     print(f"  telemetry: requests {telemetry_result['requests']} = "
           f"accounted {telemetry_result['accounted']} "
           f"metrics {telemetry_result['metrics']['samples']} samples "

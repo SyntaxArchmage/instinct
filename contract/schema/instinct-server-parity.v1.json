@@ -308,7 +308,10 @@
             "additionalProperties": false,
             "required": ["status", "finish_reason"],
             "properties": {
-              "status": {"type": "string"},
+              "status": {
+                "type": ["integer", "null"],
+                "description": "numeric HTTP status from the reply's status line"
+              },
               "finish_reason": {"type": ["string", "null"]}
             }
           }
@@ -317,6 +320,22 @@
           "type": ["integer", "null"],
           "description": "null when the server had to be killed after the drain timeout"
         }
+      }
+    },
+    "large_prompt": {
+      "type": "object",
+      "description": "Only present when the model's context fits a prompt whose decimal CSV exceeds the legacy 1 MiB cap: it must be admitted",
+      "additionalProperties": false,
+      "required": ["status", "prompt_tokens", "body_bytes", "timeout_ms",
+                   "http_status", "finish_reason"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "prompt_tokens": {"type": "integer", "minimum": 1},
+        "body_bytes": {"type": "integer", "minimum": 1},
+        "timeout_ms": {"type": "integer", "minimum": 0},
+        "http_status": {"type": ["integer", "null"]},
+        "finish_reason": {"type": ["string", "null"]},
+        "error": {"type": "string"}
       }
     },
     "termination": {

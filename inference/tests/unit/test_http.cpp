@@ -277,7 +277,19 @@ void check_model_json() {
     CHECK(instinct::frontend::json_model_info(info) ==
           "{\"context_length\":262144,\"vocab_size\":248320,"
           "\"eos_token\":248044,\"prefill_chunk\":128,"
-          "\"backend\":\"cuda\"}");
+          "\"backend\":\"cuda\",\"max_body_bytes\":2883584}");
+}
+
+void check_request_body_limit() {
+    using instinct::frontend::request_body_limit;
+    // 248320 ids need 6 digits; 262144 tokens at 7 bytes each is 1835008,
+    // plus the 1 MiB slack.
+    CHECK(request_body_limit(248320, 262144) == 1835008u + (1u << 20));
+    // Tiny models: the slack dominates, so the limit stays generous.
+    CHECK(request_body_limit(10, 1) == 1u * 2 + (1u << 20));
+    CHECK(request_body_limit(0, 0) == 1u << 20);
+    // The limit always leaves room for more than the CSV of a full context.
+    CHECK(request_body_limit(100000, 4096) > 4096u * 6);
 }
 
 void check_stats_json() {
@@ -608,6 +620,7 @@ int main() {
         check_stats_json();
         check_metrics_text();
         check_model_json();
+        check_request_body_limit();
         check_score_query();
         check_penalty_query();
         check_invalid_queries();

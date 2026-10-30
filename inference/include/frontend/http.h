@@ -315,11 +315,31 @@ inline std::string_view generate_query_text(const HttpRequest& request) {
     return request.body;
 }
 
+// Largest request body a client may send for a model: one decimal
+// comma-separated token list that fills the context, plus 1 MiB of slack for
+// the other query keys (that slack is also what keeps a tiny model's limit
+// sane). It bounds a single token list, so a /score batch can legitimately want
+// more (up to kMaxScoreContinuations lists) and has to be sent in smaller
+// batches. The limit follows the model because a fixed 1 MiB capped a
+// 248k-vocab / 262k-context model at roughly 150k prompt tokens: a client
+// following /model could never send the prompt the context length advertises.
+inline std::size_t request_body_limit(std::uint64_t vocab_size,
+                                      std::uint64_t context_length) {
+    std::uint64_t digits = 1;
+    for (std::uint64_t value = vocab_size > 0 ? vocab_size - 1 : 0; value >= 10;
+         value /= 10) {
+        ++digits;
+    }
+    return static_cast<std::size_t>(context_length * (digits + 1) + (1u << 20));
+}
+
 // Static model/server parameters exposed by GET /model. Token-ID clients pick
 // the tokens themselves, so only fields they must act on are included: prompt
-// length and token-range bounds, the default EOS, the prefill chunk, and the
-// backend. Tokenizer and chat template are absent while tokenizer support is
-// blocked. `serve()` fills this once at startup and serializes it once.
+// length and token-range bounds, the default EOS, the prefill chunk, the
+// backend, and the request body limit a long prompt has to fit (derived from
+// the same two bounds, so it is not stored). Tokenizer and chat template are
+// absent while tokenizer support is blocked. `serve()` fills this once at
+// startup and serializes it once.
 struct ModelInfo {
     std::uint64_t context_length = 0;
     std::uint64_t vocab_size = 0;
@@ -330,7 +350,7 @@ struct ModelInfo {
 
 inline std::string json_model_info(const ModelInfo& info) {
     std::string out;
-    out.reserve(160);
+    out.reserve(200);
     out += "{\"context_length\":";
     out += std::to_string(info.context_length);
     http_detail::append_json_uint(out, "vocab_size", info.vocab_size);
@@ -340,7 +360,11 @@ inline std::string json_model_info(const ModelInfo& info) {
         out, "prefill_chunk", static_cast<std::uint64_t>(info.prefill_chunk));
     out += ",\"backend\":\"";
     out += info.backend;
-    out += "\"}";
+    out += '"';
+    http_detail::append_json_uint(
+        out, "max_body_bytes",
+        request_body_limit(info.vocab_size, info.context_length));
+    out += '}';
     return out;
 }
 
