@@ -304,6 +304,8 @@ void check_model_json() {
     info.prefill_chunk = 128;
     info.max_connections = 128;
     info.backend = "cuda";
+    info.build_commit = "0123456789abcdef";
+    info.build_dirty = false;
     CHECK(instinct::frontend::json_model_info(info) ==
           "{\"context_length\":262144,\"vocab_size\":248320,"
           "\"eos_token\":248044,\"prefill_chunk\":128,"
@@ -313,7 +315,16 @@ void check_model_json() {
           ",\"max_score_continuations\":" + std::to_string(
               kMaxScoreContinuations) +
           ",\"max_timeout_ms\":" + std::to_string(kMaxTimeoutMs) +
-          ",\"max_connections\":128}");
+          ",\"max_connections\":128,"
+          "\"build\":{\"commit\":\"0123456789abcdef\",\"dirty\":false}}");
+
+    // A build without a stamp reports an unknown commit rather than a blank.
+    info.build_commit = std::string_view{};
+    info.build_dirty = true;
+    const std::string unstamped = instinct::frontend::json_model_info(info);
+    const std::string suffix = "\"build\":{\"commit\":null,\"dirty\":true}}";
+    CHECK(unstamped.compare(unstamped.size() - suffix.size(),
+                            suffix.size(), suffix) == 0);
 }
 
 void check_request_body_limit() {

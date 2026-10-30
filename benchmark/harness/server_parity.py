@@ -434,6 +434,26 @@ def server_model_info(port: int, timeout_s: float) -> dict:
     return payload
 
 
+def evaluate_server_identity(model_info: dict,
+                             server_build: dict) -> tuple[dict, bool]:
+    """The running server reports the build the gate measured.
+
+    The gate already attests the binary file itself; this pins that the process
+    answering HTTP is that binary rather than something else on the port.
+    """
+    build = model_info.get("build")
+    result = {"commit": None, "dirty": None}
+    if not isinstance(build, dict):
+        result.update(status="fail", error="missing /model build block")
+        return result, False
+    result["commit"] = build.get("commit")
+    result["dirty"] = build.get("dirty")
+    passed = (result["commit"] == server_build.get("build_commit")
+              and result["dirty"] == server_build.get("build_dirty"))
+    result["status"] = "pass" if passed else "fail"
+    return result, passed
+
+
 # A prompt extension that reuses a stored prefix; the suffix keeps the greedy
 # stream decidable by a second CLI reference (`--tokens-out` on the full prompt).
 PREFIX_EXTRA_TOKENS = 32
@@ -1477,6 +1497,8 @@ def main(argv=None) -> int:
         "--prefill-chunk", str(args.prefill_chunk),
     ]
 
+    code = bench.git_info()
+    server_build = bench.build_info(server_binary, None)
     try:
         hardware = bench.probe_hardware(args.backend)
         model_sha = bench.model_sha256(args.model)
@@ -1665,15 +1687,18 @@ def main(argv=None) -> int:
         passed = passed and telemetry_passed
         passed = passed and connections_passed
         passed = passed and expect_continue_passed
+        identity_result, identity_passed = evaluate_server_identity(
+            model_info, server_build)
+        passed = passed and identity_passed
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v21",
+            "schema": "instinct-server-parity.v22",
             "created_at": bench.utc_now(),
-            "code": bench.git_info(),
+            "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
             "hardware": hardware,
-            "server_build": bench.build_info(server_binary, None),
+            "server_build": server_build,
             "cli_build": bench.build_info(cli_binary, None),
             "backend": args.backend,
             "prompt_tokens": len(tokens),
@@ -1700,6 +1725,7 @@ def main(argv=None) -> int:
         if large_prompt is not None:
             result["large_prompt"] = large_prompt
         result["connections"] = connections_result
+        result["server_identity"] = identity_result
         result["expect_continue"] = expect_continue_result
         result["telemetry"] = telemetry_result
         result["shutdown"] = shutdown_result
@@ -1779,6 +1805,8 @@ def main(argv=None) -> int:
               f"{large_prompt['prompt_tokens']} tokens "
               f"finish={large_prompt['finish_reason']} "
               f"{large_prompt['status']}")
+    print(f"  server_identity: {identity_result['commit']} "
+          f"dirty={identity_result['dirty']} {identity_result['status']}")
     print(f"  expect_continue: interim {expect_continue_result['interim_status']} "
           f"final {expect_continue_result['http_status']} "
           f"unsupported {expect_continue_result['unsupported']} "

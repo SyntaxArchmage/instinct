@@ -192,8 +192,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   prompt 是否能一次发完取决于它）；三个 per-request 校验上限：`max_samples`（`n` 的
   上界，超出即 400 `invalid n`）、`max_score_continuations`（batch `/score` 的
   candidate 上界）与 `max_timeout_ms`（`timeout_ms` 的上界，超出即 400）；以及
-  transport 容量 `max_connections`（连接上限，超出即 503，不是请求校验）。tokenizer
-  与 chat template 尚未接入，因此没有文本相关字段；
+  transport 容量 `max_connections`（连接上限，超出即 503，不是请求校验）；以及
+  `build`（`commit` / `dirty`，运行中 binary 的 build stamp，无 stamp 时 `commit`
+  为 null）。`build` 是 server 身份的 0→1：外部 client 没有该请求的 binary，只能靠它
+  判断是哪个 commit 在服务；server parity gate 断言两个字段与被测 binary 本身的
+  `server_build` 一致（同一进程，不是端口上的另一个进程）。
+  tokenizer 与 chat template 尚未接入，因此没有文本相关字段；
   层数、head、rope 等架构细节对 client 不可行动，不暴露。字段只增不改；
   `POST /model` 返回 405。`/model` 不与 llama.cpp 的 `/props` 重名：后者是
   runtime/slot 配置，不是静态模型信息。

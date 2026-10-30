@@ -14,13 +14,27 @@
 #include <cstdio>
 #include <cstring>
 
+#include <string_view>
+
+// The commit this binary was built from, empty when the build tree has no
+// stamp. Shared by --build-info and the /model identity block so both report
+// the same thing about one binary.
+inline std::string_view build_commit() {
+    return std::strcmp(INSTINCT_BUILD_COMMIT, "unknown") == 0
+               ? std::string_view{}
+               : std::string_view(INSTINCT_BUILD_COMMIT);
+}
+
+inline bool build_dirty() { return INSTINCT_BUILD_DIRTY != 0; }
+
 inline void print_build_info() {
-    if (std::strcmp(INSTINCT_BUILD_COMMIT, "unknown") == 0) {
+    const std::string_view commit = build_commit();
+    if (commit.empty()) {
         std::printf("{\"schema\":\"instinct-build.v1\",\"commit\":null,"
                     "\"dirty\":true}\n");
         return;
     }
     std::printf("{\"schema\":\"instinct-build.v1\",\"commit\":\"%s\","
-                "\"dirty\":%s}\n", INSTINCT_BUILD_COMMIT,
-                INSTINCT_BUILD_DIRTY ? "true" : "false");
+                "\"dirty\":%s}\n", commit.data(),
+                build_dirty() ? "true" : "false");
 }

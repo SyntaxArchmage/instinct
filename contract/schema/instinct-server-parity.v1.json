@@ -10,7 +10,8 @@
     "cli_build", "backend", "prompt_tokens", "max_new_tokens", "prefill_chunk",
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
-    "telemetry", "shutdown", "connections", "expect_continue"
+    "telemetry", "shutdown", "connections", "expect_continue",
+    "server_identity"
   ],
   "properties": {
     "schema": {
@@ -320,6 +321,18 @@
           "type": ["integer", "null"],
           "description": "null when the server had to be killed after the drain timeout"
         }
+      }
+    },
+    "server_identity": {
+      "type": "object",
+      "description": "/model must report the build the gate measured, not another process's",
+      "additionalProperties": false,
+      "required": ["status", "commit", "dirty"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "commit": {"type": ["string", "null"]},
+        "dirty": {"type": ["boolean", "null"]},
+        "error": {"type": "string"}
       }
     },
     "expect_continue": {

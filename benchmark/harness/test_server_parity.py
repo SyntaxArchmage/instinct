@@ -838,6 +838,33 @@ class ExpectContinueProbeTest(unittest.TestCase):
         self.assertEqual(result["unsupported"], 400)
 
 
+class ServerIdentityTest(unittest.TestCase):
+    # What the gate measured from the binary file itself.
+    MEASURED = {"build_commit": "a" * 40, "build_dirty": False}
+
+    def evaluate(self, build):
+        return server_parity.evaluate_server_identity({"build": build},
+                                                      self.MEASURED)
+
+    def test_matching_build_passes(self):
+        self.assertTrue(self.evaluate({"commit": "a" * 40,
+                                       "dirty": False})[1])
+
+    def test_other_commit_fails(self):
+        self.assertFalse(self.evaluate({"commit": "b" * 40,
+                                        "dirty": False})[1])
+
+    def test_dirty_flag_must_match(self):
+        self.assertFalse(self.evaluate({"commit": "a" * 40,
+                                        "dirty": True})[1])
+
+    def test_missing_build_block_fails(self):
+        result, passed = server_parity.evaluate_server_identity({},
+                                                                self.MEASURED)
+        self.assertFalse(passed)
+        self.assertEqual(result["status"], "fail")
+
+
 class ErrorRequestsTest(unittest.TestCase):
     def test_transport_error_recorded(self):
         with mock.patch.object(bench, "http_request",

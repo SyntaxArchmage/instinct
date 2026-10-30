@@ -1367,6 +1367,10 @@ int serve(const ModelT& model, std::int32_t eos_token, int prefill_chunk,
     info.prefill_chunk = prefill_chunk;
     info.max_connections = kMaxConnections;
     info.backend = backend;
+    // The running binary names the commit it was built from, so an operator
+    // can tell which code answers a request without access to the host.
+    info.build_commit = build_commit();
+    info.build_dirty = build_dirty();
     // The transport enforces the same limit /model reports, so a client can
     // size a prompt without guessing the server's formula.
     const std::size_t max_body_bytes = instinct::frontend::request_body_limit(

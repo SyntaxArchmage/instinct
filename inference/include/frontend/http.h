@@ -369,6 +369,19 @@ inline std::size_t request_body_limit(std::uint64_t vocab_size,
     return static_cast<std::size_t>(context_length * (digits + 1) + (1u << 20));
 }
 
+// Appends a JSON string value; an empty view means "unknown" and prints null,
+// so /model and --build-info use one convention for an unstamped build.
+inline void append_json_string_or_null(std::string& out,
+                                       std::string_view value) {
+    if (value.empty()) {
+        out += "null";
+        return;
+    }
+    out += '"';
+    out += value;
+    out += '"';
+}
+
 // Static model/server parameters exposed by GET /model. Token-ID clients pick
 // the tokens themselves, so only fields they must act on are included: prompt
 // length and token-range bounds, the default EOS, the prefill chunk, the
@@ -384,6 +397,10 @@ struct ModelInfo {
     int prefill_chunk = 0;
     int max_connections = 0;  // transport capacity, not a request bound
     std::string_view backend;
+    // Source commit the running binary was built from, empty when unknown.
+    // A client cannot otherwise tell which code answered it.
+    std::string_view build_commit;
+    bool build_dirty = true;  // built from a tree with uncommitted changes
 };
 
 inline std::string json_model_info(const ModelInfo& info) {
@@ -412,6 +429,9 @@ inline std::string json_model_info(const ModelInfo& info) {
     http_detail::append_json_uint(
         out, "max_connections",
         static_cast<std::uint64_t>(info.max_connections));
+    out += ",\"build\":{\"commit\":";
+    append_json_string_or_null(out, info.build_commit);
+    out += info.build_dirty ? ",\"dirty\":true}" : ",\"dirty\":false}";
     out += '}';
     return out;
 }
