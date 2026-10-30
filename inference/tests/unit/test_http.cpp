@@ -176,6 +176,28 @@ void check_request_framing() {
     const std::string partial_header = "GET /health HTTP/1.1\r\nHost: x\r\n";
     CHECK(parse(partial_header, &request, &error) == HttpParseStatus::Incomplete);
 
+    // `Expect: 100-continue` is visible while the body is pending, so the
+    // server can send the interim response before the client uploads.
+    const std::string expects =
+        "POST /generate HTTP/1.1\r\nExpect: 100-continue\r\n"
+        "Content-Length: 10\r\n\r\ntokens=1,2";
+    CHECK(parse(expects.substr(0, expects.size() - 1), &request, &error) ==
+          HttpParseStatus::Incomplete);
+    CHECK(request.expect_continue);
+    CHECK(parse(expects, &request, &error) == HttpParseStatus::Complete);
+    CHECK(request.expect_continue);
+    CHECK(request.body == "tokens=1,2");
+    // Without Content-Length there is no body to wait for.
+    const std::string expect_no_body =
+        "GET /health HTTP/1.1\r\nexpect: 100-CONTINUE\r\n\r\n";
+    CHECK(parse(expect_no_body, &request, &error) == HttpParseStatus::Complete);
+    CHECK(request.expect_continue);
+    // Only 100-continue is a supported expectation.
+    error.clear();
+    CHECK(parse("GET /health HTTP/1.1\r\nExpect: something-else\r\n\r\n",
+                &request, &error) == HttpParseStatus::ExpectationFailed);
+    CHECK(!error.empty());
+
     // Pipelined requests: consumed covers the first frame only.
     const std::string pipeline = get + v10;
     CHECK(parse(pipeline, &request, &error) == HttpParseStatus::Complete);

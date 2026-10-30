@@ -126,6 +126,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   错误返回 400 并关闭连接，不做重同步。该值由 `/model` 的 `max_body_bytes` 回报，
   server parity gate 在 cap+1 上断言 413、在 cap 上断言已进入 token 解析，
   并断言超过旧 1 MiB 的 prompt 仍被接受。
+- 请求 body 只由显式 `Content-Length` 定帧。带 `Expect: 100-continue` 且 body 尚未到达时，
+  parser 报告 `Continue`，server 先发 `HTTP/1.1 100 Continue` 再继续读——这是 RFC 7231
+  下 curl 等 client 发送 >1 KB body 的默认路径，不发 interim 会让它们干等一秒。
+  interim 每请求只发一次（parser 在 body 到达前重复报告 `Continue`）；其他 `Expect` 值
+  不支持，返回 `417` 并关闭连接，不读 body。超限的 Content-Length 仍然在发 interim
+  之前就被 `413` 拒绝，所以 oversized prompt 不需要先上传。
 - `GET /stats` 返回 `200` + `application/json` 的进程级 telemetry（不随 tokenizer /
   OpenAI-compatible schema 迁移消失）。counter 均从进程启动累计：`requests`（通过校验、
   尝试 admission 的 `/generate` + `/score` task 数；400 与线程耗尽的 503 不计）、

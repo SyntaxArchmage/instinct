@@ -747,27 +747,37 @@ def evaluate_score_timeout(results: dict[str, dict], stats_before: dict,
 DISCONNECT_MAX_NEW_TOKENS = 200
 
 
+def generate_request_head(length: int, expect: str | None = None) -> bytes:
+    """The /generate header block for a `length`-byte body."""
+    head = (b"POST /generate HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/x-www-form-urlencoded\r\n"
+            b"Content-Length: " + str(length).encode() + b"\r\n")
+    if expect is not None:
+        head += b"Expect: " + expect.encode() + b"\r\n"
+    return head + b"Connection: close\r\n\r\n"
+
+
 def connect_generate(port: int, body: bytes, timeout_s: float,
                      cap: float | None = PROBE_TIMEOUT_S,
-                     declared_length: int | None = None) -> socket.socket:
+                     declared_length: int | None = None,
+                     expect: str | None = None) -> socket.socket:
     """Send a raw /generate request and return the connection for reading.
 
     A raw socket is needed for the abort paths: http_sse can neither half-close
     nor leave a queued request behind. `cap` bounds a probe that must fail
     fast; a long, expected generation passes None to use `timeout_s` as-is.
     `declared_length` overrides Content-Length, so a body-limit probe can
-    declare an oversized body and send none of it.
+    declare an oversized body and send none of it. `expect` sets the Expect
+    header, so an interim-response probe can wait before sending the body.
     """
     length = len(body) if declared_length is None else declared_length
-    request = (
-        b"POST /generate HTTP/1.1\r\n"
-        b"Host: 127.0.0.1\r\n"
-        b"Content-Type: application/x-www-form-urlencoded\r\n"
-        b"Content-Length: " + str(length).encode() + b"\r\n"
-        b"Connection: close\r\n\r\n" + body)
     timeout = timeout_s if cap is None else min(timeout_s, cap)
     sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-    sock.sendall(request)
+    # Two sends: a body near the cap would otherwise be copied whole once more.
+    sock.sendall(generate_request_head(length, expect))
+    if body:
+        sock.sendall(body)
     return sock
 
 
@@ -1197,6 +1207,59 @@ def body_limit_requests(port: int, max_body_bytes: int,
     return results
 
 
+INTERIM_TIMEOUT_S = 2.0
+
+
+def expect_continue_probe(port: int, tokens_csv: str, max_new_tokens: int,
+                          timeout_s: float) -> tuple[dict, bool]:
+    """The interim-response contract for a client that asks to be told first.
+
+    curl and other RFC 7231 clients send `Expect: 100-continue` for a body over
+    a kilobyte and wait for the interim response; answering it is what keeps a
+    long prompt from stalling. The unsupported-expectation case must be 417.
+    """
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    body = bench.parity_generate_body(tokens_csv, max_new_tokens)
+    result = {"interim_status": None, "http_status": None, "unsupported": None}
+
+    try:
+        # The interim response is read before the body is sent, which is the
+        # claim: the server answers first instead of waiting for the upload.
+        # The interim must be immediate, so it gets a short deadline of its own
+        # rather than the probe's full budget.
+        # Headers only (the declared length is the real body's), so the body
+        # can be withheld until the interim response arrives.
+        with contextlib.closing(connect_generate(
+                port, b"", timeout_s, declared_length=len(body),
+                expect="100-continue")) as sock:
+            sock.settimeout(min(probe_timeout, INTERIM_TIMEOUT_S))
+            interim = read_socket(sock, until=b"\r\n\r\n")
+            sock.settimeout(probe_timeout)
+            sock.sendall(body)
+            final = read_socket(sock)
+        result["interim_status"] = response_status(interim)
+        result["http_status"] = response_status(final)
+        finish = json_finish(final)
+        if finish is not None:
+            result["finish_reason"] = finish
+        # The body is withheld: a server that ignores the expectation still
+        # answers 417, so the status is what is pinned.
+        with contextlib.closing(connect_generate(port, b"", timeout_s,
+                                                 expect="nonsense")) as sock:
+            rejected = read_socket(sock)
+        result["unsupported"] = response_status(rejected)
+        result["unsupported_body"] = response_text(response_body(rejected))
+    except OSError as error:
+        result.update(status="fail", error=transport_error(error))
+        return result, False
+    passed = (result["interim_status"] == 100
+              and result["http_status"] == 200
+              and result["finish_reason"] == "max_tokens"
+              and result["unsupported"] == 417)
+    result["status"] = "pass" if passed else "fail"
+    return result, passed
+
+
 def large_prompt_probe(port: int, context_length: int,
                        timeout_s: float) -> dict | None:
     """Admit a prompt whose CSV is larger than the old fixed cap.
@@ -1524,6 +1587,14 @@ def main(argv=None) -> int:
                 port, bench.token_csv(prefix_tokens), args.max_new_tokens,
                 args.request_timeout_s)
             prefix_stats = read_stats(port, args.request_timeout_s)
+            # The interim-response leg reuses the parity prompt, so it would
+            # count as one more exact cache hit; it runs after the cache and
+            # delta accounting, before the at-rest snapshot.
+            expect_continue_result, expect_continue_passed = (
+                # One token is enough: the leg is about the interim response,
+                # not the decode budget.
+                expect_continue_probe(port, tokens_csv, 1,
+                                      args.request_timeout_s))
             # The connection cap is the server's memory ceiling; fill it and
             # require a 503 rather than an accepted thread per client. Runs
             # before the at-rest snapshot so its rejection is in that readout;
@@ -1593,10 +1664,11 @@ def main(argv=None) -> int:
             telemetry_stats, telemetry_metrics)
         passed = passed and telemetry_passed
         passed = passed and connections_passed
+        passed = passed and expect_continue_passed
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v20",
+            "schema": "instinct-server-parity.v21",
             "created_at": bench.utc_now(),
             "code": bench.git_info(),
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -1628,6 +1700,7 @@ def main(argv=None) -> int:
         if large_prompt is not None:
             result["large_prompt"] = large_prompt
         result["connections"] = connections_result
+        result["expect_continue"] = expect_continue_result
         result["telemetry"] = telemetry_result
         result["shutdown"] = shutdown_result
         if samples_result is not None:
@@ -1706,6 +1779,10 @@ def main(argv=None) -> int:
               f"{large_prompt['prompt_tokens']} tokens "
               f"finish={large_prompt['finish_reason']} "
               f"{large_prompt['status']}")
+    print(f"  expect_continue: interim {expect_continue_result['interim_status']} "
+          f"final {expect_continue_result['http_status']} "
+          f"unsupported {expect_continue_result['unsupported']} "
+          f"{expect_continue_result['status']}")
     print(f"  connections: cap {connections_result['max_connections']} "
           f"over={connections_result['http_status']} "
           f"{connections_result['status']}")

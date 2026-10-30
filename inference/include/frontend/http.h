@@ -83,6 +83,9 @@ struct HttpRequest {
     std::string_view body;
     std::size_t consumed = 0;  // header bytes + Content-Length body
     bool keep_alive = false;
+    // Set once the headers frame, even if the body is still pending, so the
+    // caller can send the interim response before the upload starts.
+    bool expect_continue = false;
 };
 
 enum class HttpParseStatus {
@@ -90,13 +93,17 @@ enum class HttpParseStatus {
     Incomplete,  // headers or body not fully buffered yet
     BadRequest,  // malformed framing; the stream cannot be resynchronized
     TooLarge,    // header block or body exceeds the caller's limits
+    ExpectationFailed,  // Expect other than 100-continue
 };
 
 // Parses one request from the front of `buffer`. Request bodies are framed by
 // an explicit Content-Length only: chunked transfer encoding and header
 // folding are rejected, and a body without Content-Length belongs to the next
 // pipelined request. HTTP/1.1 is keep-alive unless the request says close;
-// HTTP/1.0 closes unless it asks for keep-alive.
+// HTTP/1.0 closes unless it asks for keep-alive. `Expect: 100-continue` marks
+// the request (`expect_continue`) when the headers frame, so the caller can
+// answer the interim response before the body arrives; every other
+// expectation is ExpectationFailed (417) and the body is not read.
 inline HttpParseStatus parse_http_request(std::string_view buffer,
                                           std::size_t max_header_bytes,
                                           std::size_t max_body_bytes,
@@ -156,6 +163,7 @@ inline HttpParseStatus parse_http_request(std::string_view buffer,
     std::size_t content_length = 0;
     bool connection_close = false;
     bool connection_keep_alive = false;
+    bool expect_continue = false;
     std::size_t position =
         line_end == std::string_view::npos ? head.size() : line_end + 2;
     while (position < head.size()) {
@@ -198,6 +206,12 @@ inline HttpParseStatus parse_http_request(std::string_view buffer,
         } else if (http_detail::ascii_iequals(name, "transfer-encoding")) {
             return fail(HttpParseStatus::BadRequest,
                         "chunked request bodies are not supported");
+        } else if (http_detail::ascii_iequals(name, "expect")) {
+            if (!http_detail::ascii_iequals(value, "100-continue")) {
+                return fail(HttpParseStatus::ExpectationFailed,
+                            "unsupported Expect");
+            }
+            expect_continue = true;
         } else if (http_detail::ascii_iequals(name, "connection")) {
             connection_close =
                 connection_close || http_detail::header_has_token(value, "close");
@@ -207,6 +221,10 @@ inline HttpParseStatus parse_http_request(std::string_view buffer,
         position = end == std::string_view::npos ? head.size() : end + 2;
     }
 
+    // Header-derived fields are valid as soon as the head frames: a pending
+    // body is the caller's cue to send the interim response, not a framing
+    // error.
+    request->expect_continue = expect_continue;
     if (buffer.size() < header_size + content_length) {
         return HttpParseStatus::Incomplete;
     }

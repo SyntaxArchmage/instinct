@@ -95,15 +95,26 @@ void usage() {
 
 const char* reason_phrase(int status) {
     switch (status) {
+        case 100: return "Continue";
         case 200: return "OK";
         case 400: return "Bad Request";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
+        case 417: return "Expectation Failed";
         case 500: return "Internal Server Error";
         case 503: return "Service Unavailable";
         default: return "Error";
     }
+}
+
+// The status line on its own, for responses that carry no body (1xx).
+std::string status_line(int status) {
+    std::string line = "HTTP/1.1 ";
+    line += std::to_string(status);
+    line += ' ';
+    line += reason_phrase(status);
+    return line;
 }
 
 bool send_all(int fd, std::string_view data) {
@@ -121,12 +132,8 @@ bool send_all(int fd, std::string_view data) {
 
 std::string make_response(int status, const char* content_type, std::string_view body,
                           bool keep_alive = false) {
-    std::string response;
+    std::string response = status_line(status);
     response.reserve(160 + body.size());
-    response += "HTTP/1.1 ";
-    response += std::to_string(status);
-    response += ' ';
-    response += reason_phrase(status);
     response += "\r\nContent-Type: ";
     response += content_type;
     response += "\r\nContent-Length: ";
@@ -1146,13 +1153,28 @@ void handle_client(ClientConnection& client, const ModelT& model,
         };
         auto status = instinct::frontend::parse_http_request(
             pending(), kMaxHeaderBytes, max_body_bytes, &request, &error);
+        // A client that sent `Expect: 100-continue` waits for the interim
+        // response before uploading; answering it is what keeps a large body
+        // from stalling for a full second. The parser reports the expectation
+        // as soon as the headers frame, so it is sent once per request.
+        bool continue_sent = false;
         while (status == instinct::frontend::HttpParseStatus::Incomplete) {
+            if (request.expect_continue && !continue_sent) {
+                // An interim response is its status line plus an empty
+                // header block and no body.
+                (void)send_all(fd, status_line(100) + "\r\n\r\n");
+                continue_sent = true;
+            }
             const ssize_t received = recv(fd, chunk, sizeof chunk, 0);
             if (received < 0 && errno == EINTR) continue;
             if (received <= 0) return;  // timeout/EOF
             buffer.append(chunk, static_cast<std::size_t>(received));
             status = instinct::frontend::parse_http_request(
                 pending(), kMaxHeaderBytes, max_body_bytes, &request, &error);
+        }
+        if (status == instinct::frontend::HttpParseStatus::ExpectationFailed) {
+            send_error(fd, 417, error);
+            return;
         }
         if (status == instinct::frontend::HttpParseStatus::TooLarge) {
             send_error(fd, 413, error);

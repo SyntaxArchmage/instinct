@@ -478,10 +478,13 @@ class FakeSocket:
         self.closed = False
 
     def sendall(self, data):
-        self.sent = data
+        self.sent += data
 
     def recv(self, size):
         return self.chunks.pop(0) if self.chunks else b""
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
 
     def shutdown(self, how):
         self.shutdown_how = how
@@ -802,6 +805,37 @@ class ConnectionLimitProbeTest(unittest.TestCase):
             result, passed = server_parity.connection_limit_probe(18181, 4, 5.0)
         self.assertFalse(passed)
         self.assertEqual(result["max_connections"], 4)
+
+
+class ExpectContinueProbeTest(unittest.TestCase):
+    def run_probe(self, interim, reply, unsupported):
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               side_effect=[FakeSocket([interim, reply]),
+                                            FakeSocket([unsupported])]):
+            return server_parity.expect_continue_probe(18181, "1,2", 1, 5.0)
+
+    def test_interim_then_result(self):
+        result, passed = self.run_probe(
+            b"HTTP/1.1 100 Continue\r\n\r\n", SERVED_RESPONSE,
+            b"HTTP/1.1 417 Expectation Failed\r\n\r\nunsupported Expect\n")
+        self.assertTrue(passed)
+        self.assertEqual(result["interim_status"], 100)
+        self.assertEqual(result["http_status"], 200)
+        self.assertEqual(result["unsupported"], 417)
+
+    def test_missing_interim_fails(self):
+        result, passed = self.run_probe(
+            b"", SERVED_RESPONSE,
+            b"HTTP/1.1 417 Expectation Failed\r\n\r\nunsupported Expect\n")
+        self.assertFalse(passed)
+        self.assertIsNone(result["interim_status"])
+
+    def test_unsupported_expectation_must_be_417(self):
+        result, passed = self.run_probe(
+            b"HTTP/1.1 100 Continue\r\n\r\n", SERVED_RESPONSE,
+            b"HTTP/1.1 400 Bad Request\r\n\r\nmalformed header\n")
+        self.assertFalse(passed)
+        self.assertEqual(result["unsupported"], 400)
 
 
 class ErrorRequestsTest(unittest.TestCase):
