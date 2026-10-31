@@ -54,10 +54,12 @@ constexpr int kMaxQueuedGenerations = 16;
 // value honest; a second thread must raise both.
 constexpr int kExecutorThreads = 1;
 constexpr int kListenBacklog = 16;
-// One thread and one request buffer per connection, so this is the server's
-// memory ceiling. Deployment capacity, not a request-validation bound, which
-// is why it lives here beside the other listener constants.
-constexpr int kMaxConnections = 128;
+// One thread and one request buffer per connection, so the connection cap is
+// the server's memory ceiling. Deployment capacity, not a request-validation
+// bound: --max-connections sets it, and /model advertises the result. Past a
+// few thousand threads the host's limits bind before the model's memory does.
+constexpr long kDefaultMaxConnections = 128;
+constexpr long kMaxConnectionsOption = 4096;
 // Idle timeout: how long a connection may hold its thread and one of the
 // connection slots without sending a request, before the slot is reclaimed.
 // 0 disables reclamation (the connection waits for the client or the read
@@ -95,6 +97,8 @@ void usage() {
         "  --prefill-chunk N    prompt chunk size (default 128)\n"
         "  --idle-timeout-ms N  reclaim an idle connection after N ms "
         "(default 1000; 0 disables)\n"
+        "  --max-connections N  concurrent connections before 503 "
+        "(default 128)\n"
         "  --prefill-cache-tokens N  total cached prompt tokens (default 32768; 0 disables)\n"
         "  --prefill-cache-entries N cached prompt entries (default 8; 0 disables)\n"
         "  --build-info         print the source commit this binary was built from and exit\n"
@@ -1153,9 +1157,11 @@ public:
     // fd open so the caller can answer and close it. The bound is enforced
     // here, by the structure that owns the connections, so no accept path can
     // grow past it.
-    ClientConnection* add(int fd, std::size_t capacity) {
+    explicit ConnectionRegistry(std::size_t capacity) : capacity_(capacity) {}
+
+    ClientConnection* add(int fd) {
         const std::lock_guard<std::mutex> lock(mutex_);
-        if (live_.size() >= capacity) return nullptr;
+        if (live_.size() >= capacity_) return nullptr;
         auto connection = std::make_unique<ClientConnection>(fd);
         ClientConnection* raw = connection.get();
         live_.emplace(raw, std::move(connection));
@@ -1192,6 +1198,7 @@ public:
 private:
     std::mutex mutex_;
     std::condition_variable idle_;
+    const std::size_t capacity_;
     std::unordered_map<ClientConnection*, std::unique_ptr<ClientConnection>> live_;
 };
 
@@ -1399,12 +1406,31 @@ void handle_client(ClientConnection& client, const ModelT& model,
     }
 }
 
+// Everything the listener and its /model document need. One struct instead of
+// a positional parameter list: the server already has a dozen settings and two
+// adjacent integers in the wrong order would bind silently.
+struct ServeOptions {
+    int prefill_chunk = instinct::frontend::kDefaultPrefillChunk;
+    std::size_t cache_max_tokens = 0;
+    std::size_t cache_max_entries = 0;
+    std::string_view backend = "cpu";
+    const char* host = "127.0.0.1";
+    long port = 8080;
+    int idle_timeout_ms = kDefaultIdleTimeoutMs;
+    int max_connections = static_cast<int>(kDefaultMaxConnections);
+};
+
 template <typename ModelT>
 int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
-          std::int32_t eos_token, int prefill_chunk,
-          std::size_t cache_max_tokens, std::size_t cache_max_entries,
-          std::string_view backend, const char* host, long port,
-          int idle_timeout_ms) {
+          std::int32_t eos_token, const ServeOptions& options) {
+    const int prefill_chunk = options.prefill_chunk;
+    const std::size_t cache_max_tokens = options.cache_max_tokens;
+    const std::size_t cache_max_entries = options.cache_max_entries;
+    const std::string_view backend = options.backend;
+    const char* host = options.host;
+    const long port = options.port;
+    const int idle_timeout_ms = options.idle_timeout_ms;
+    const int max_connections = options.max_connections;
     in_addr address{};
     if (inet_pton(AF_INET, host, &address) != 1) {
         std::fprintf(stderr, "error: invalid IPv4 host: %s\n", host);
@@ -1456,7 +1482,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     info.vocab_size = model.config().vocab_size;
     info.eos_token = eos_token;
     info.prefill_chunk = prefill_chunk;
-    info.max_connections = kMaxConnections;
+    info.max_connections = max_connections;
     info.max_concurrency = kExecutorThreads;
     info.max_queued = kMaxQueuedGenerations;
     info.idle_timeout_ms = idle_timeout_ms;
@@ -1484,7 +1510,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
         run_executor(model, &queue, prefill_chunk, &stats, &server_stopping,
                      cache_max_tokens, cache_max_entries);
     });
-    ConnectionRegistry connections;
+    ConnectionRegistry connections(static_cast<std::size_t>(max_connections));
     while (true) {
         pollfd fds[2] = {{listener, POLLIN, 0}, {stop_pipe[0], POLLIN, 0}};
         const int ready = poll(fds, 2, -1);
@@ -1505,7 +1531,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
         // server's memory ceiling; answer and close instead of growing it.
         // The timer keeps a rejected client that never reads from stalling
         // the accept loop.
-        ClientConnection* connection = connections.add(client, kMaxConnections);
+        ClientConnection* connection = connections.add(client);
         if (connection == nullptr) {
             ++stats.connections_rejected;
             timeval timeout{};
@@ -1564,6 +1590,7 @@ int main(int argc, char** argv) {
     long cache_tokens = static_cast<long>(kDefaultPromptCacheTokens);
     long cache_entries = static_cast<long>(kDefaultPromptCacheEntries);
     long idle_timeout_ms = kDefaultIdleTimeoutMs;
+    long max_connections = kDefaultMaxConnections;
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
@@ -1603,6 +1630,12 @@ int main(int argc, char** argv) {
                 usage();
                 return 2;
             }
+        } else if (std::strcmp(option, "--max-connections") == 0) {
+            if (!parse_long_flag(value(), 1, kMaxConnectionsOption,
+                                 &max_connections)) {
+                usage();
+                return 2;
+            }
         } else if (std::strcmp(option, "--prefill-chunk") == 0) {
             if (!parse_long_flag(value(), 1, 1 << 20, &prefill_chunk)) {
                 usage();
@@ -1639,6 +1672,15 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    const ServeOptions options{
+        static_cast<int>(prefill_chunk),
+        static_cast<std::size_t>(cache_tokens),
+        static_cast<std::size_t>(cache_entries),
+        backend,
+        host,
+        port,
+        static_cast<int>(idle_timeout_ms),
+        static_cast<int>(max_connections)};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;
@@ -1658,11 +1700,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "model: %s\n", error.c_str());
                 return 1;
             }
-            return serve(*model, *gguf, eos_token,
-                         static_cast<int>(prefill_chunk),
-                         static_cast<std::size_t>(cache_tokens),
-                         static_cast<std::size_t>(cache_entries), backend, host,
-                         port, static_cast<int>(idle_timeout_ms));
+            return serve(*model, *gguf, eos_token, options);
 #else
             std::fprintf(stderr, "error: built without CUDA support\n");
             return 2;
@@ -1675,10 +1713,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "model: %s\n", error.c_str());
             return 1;
         }
-        return serve(*model, *gguf, eos_token, static_cast<int>(prefill_chunk),
-                     static_cast<std::size_t>(cache_tokens),
-                     static_cast<std::size_t>(cache_entries), backend, host,
-                     port, static_cast<int>(idle_timeout_ms));
+        return serve(*model, *gguf, eos_token, options);
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "error: %s\n", exception.what());
         return 1;

@@ -1174,7 +1174,39 @@ def connection_limit_probe(port: int, max_connections: int,
     return result, passed
 
 
-def evaluate_rejection(model: dict, fill_depth: int, sampled_active: int,
+# Mirrors the server's own --max-connections bound: the gate opens cap+1
+# sockets and the server spawns a thread per connection, so a value past this
+# would fail on the host's thread limit rather than on the contract.
+MAX_CONNECTIONS_LIMIT = 4096
+
+
+def max_connections_value(text: str) -> int:
+    value = int(text)
+    if not 1 <= value <= MAX_CONNECTIONS_LIMIT:
+        raise argparse.ArgumentTypeError(
+            f"max-connections must be in [1, {MAX_CONNECTIONS_LIMIT}]")
+    return value
+
+
+def advertised_caps(model: dict) -> tuple[dict, list[str]]:
+    """The caps `/model` advertises, split into transport and executor shape.
+
+    They are different things: `max_connections` bounds sockets, while
+    `max_concurrency` and `max_queued` describe how work is scheduled. A
+    malformed value is a contract violation the caller reports on the leg that
+    needs it, not a reason to drop the whole readout.
+    """
+    caps = {"transport": model.get("max_connections"),
+            "executor": {"max_concurrency": model.get("max_concurrency"),
+                         "max_queued": model.get("max_queued")}}
+    errors = [f"/model {key} is not a positive integer"
+              for key, value in (("max_connections", caps["transport"]),
+                                 *caps["executor"].items())
+              if type(value) is not int or value <= 0]
+    return caps, errors
+
+
+def evaluate_rejection(caps: dict, fill_depth: int, sampled_active: int,
                        reply: dict, stats: dict) -> tuple[dict, bool]:
     """The queue cap must refuse, count the refusal, and leave admitted work.
 
@@ -1185,8 +1217,8 @@ def evaluate_rejection(model: dict, fill_depth: int, sampled_active: int,
     `queue_rejected` is an operand of the reconciliation identity, so it also
     has to be the counter a client can account for.
     """
-    capacity = model.get("max_queued")
-    concurrency = model.get("max_concurrency")
+    capacity = caps["max_queued"]
+    concurrency = caps["max_concurrency"]
     result = {"max_queued": capacity,
               "max_concurrency": concurrency,
               "http_status": reply["status"],
@@ -1200,11 +1232,10 @@ def evaluate_rejection(model: dict, fill_depth: int, sampled_active: int,
               # that embeds a `stats_record`.
               "stats": {key: stats[key] for key in
                         ("status", "requests_delta", "queue_rejected_delta")}}
-    passed = (type(capacity) is int and capacity > 0
-              and type(concurrency) is int and concurrency >= 1
-              # The queue fills to the advertised cap, and the executor runs
+    # `caps` was validated (positive integers) when /model was read.
+    passed = (# The queue fills to the advertised cap, and the executor runs
               # exactly the advertised number while it is full.
-              and fill_depth == capacity
+              fill_depth == capacity
               and sampled_active == concurrency
               and reply["status"] == 503
               and "server busy" in reply["body"]
@@ -1217,11 +1248,15 @@ def evaluate_rejection(model: dict, fill_depth: int, sampled_active: int,
     return result, passed
 
 
-def rejection_probe(port: int, tokens_csv: str, model: dict, before: dict,
+def rejection_probe(port: int, tokens_csv: str, caps: dict, before: dict,
                     timeout_s: float) -> tuple[dict, bool]:
     """Fill the FIFO to its advertised depth, then require the next task to be
-    refused without disturbing the tasks already admitted."""
-    capacity = int(model.get("max_queued") or 0)
+    refused without disturbing the tasks already admitted.
+
+    `caps` is the validated executor shape; the caller has already checked
+    that the connection cap leaves room for the head and the refused request.
+    """
+    capacity = caps["max_queued"]
     head = bench.parity_generate_body(tokens_csv, ABANDON_BLOCKER_TOKENS)
     fill = bench.parity_generate_body(tokens_csv, QUEUED_TOKENS)
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
@@ -1255,7 +1290,7 @@ def rejection_probe(port: int, tokens_csv: str, model: dict, before: dict,
              "admitted": admitted, "head": head}
     stats, _ = stats_record(before, after, {"requests": capacity + 2,
                                             "queue_rejected": 1})
-    return evaluate_rejection(model, full["queue_depth"], full["active"],
+    return evaluate_rejection(caps, full["queue_depth"], full["active"],
                               reply, stats)
 
 
@@ -1803,6 +1838,10 @@ def main(argv=None) -> int:
                         help="prompt-cache KV budget (suite parity.server.cache)")
     parser.add_argument("--cache-entries", type=int, default=8,
                         help="prompt-cache entry cap (suite parity.server.cache)")
+    parser.add_argument("--max-connections", type=max_connections_value,
+                        default=None,
+                        help="server --max-connections (default: the "
+                             "server's own); the gate opens cap+1 sockets")
     parser.add_argument("--port", type=int, default=0,
                         help="server port; 0 picks a free port")
     parser.add_argument("--startup-timeout-s", type=float, default=180.0)
@@ -1849,6 +1888,8 @@ def main(argv=None) -> int:
         "--prefill-cache-entries", str(args.cache_entries),
         "--prefill-chunk", str(args.prefill_chunk),
     ]
+    if args.max_connections is not None:
+        command += ["--max-connections", str(args.max_connections)]
 
     code = bench.git_info()
     server_build = bench.build_info(server_binary, None)
@@ -1859,10 +1900,19 @@ def main(argv=None) -> int:
             command, port, args.startup_timeout_s, "instinct-server-")
         try:
             model_info = server_model_info(port, args.request_timeout_s)
+            caps, cap_errors = advertised_caps(model_info)
+            # These are configuration facts, so they are checked once, before
+            # any probe runs; every later request is sized against them.
+            if cap_errors:
+                bench.fail("; ".join(cap_errors), bench.EXIT_REGRESSION)
+            if caps["executor"]["max_queued"] + 2 > caps["transport"]:
+                bench.fail(
+                    f"the gate needs max_connections >= max_queued + 2 "
+                    f"({caps['executor']['max_queued'] + 2}); it is "
+                    f"{caps['transport']}", bench.EXIT_USAGE)
             vocab = int(model_info["vocab_size"])
             context_length = int(model_info["context_length"])
             max_body_bytes = int(model_info["max_body_bytes"])
-            max_connections = int(model_info["max_connections"])
             idle_timeout_ms = int(model_info["idle_timeout_ms"])
             chat_result, chat_passed = evaluate_chat_tokens(
                 model_info.get("chat"), vocab)
@@ -1978,14 +2028,14 @@ def main(argv=None) -> int:
             # before the at-rest snapshot so its rejection is in that readout;
             # the snapshot cannot reuse prefix_stats, which predates the probe.
             connections_result, connections_passed = connection_limit_probe(
-                port, max_connections, args.request_timeout_s)
+                port, caps["transport"], args.request_timeout_s)
             # /model advertises the executor's shape; filling its queue forces
             # both the scheduling readout and the refusal path. It drains every
             # socket it opens, so the at-rest snapshot after it still sees a
             # quiet server.
             rejection_before = read_stats(port, args.request_timeout_s)
             rejection_result, rejection_passed = rejection_probe(
-                port, tokens_csv, model_info, rejection_before,
+                port, tokens_csv, caps["executor"], rejection_before,
                 args.request_timeout_s)
             # Keep-alive framing is independent of the connection cap: several
             # requests on one fd must each be length-delimited. Runs before the

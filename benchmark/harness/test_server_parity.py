@@ -957,8 +957,24 @@ class LiveSnapshotProbeTest(unittest.TestCase):
         self.assertEqual(result["in_flight"], 0)
 
 
+class AdvertisedCapsTest(unittest.TestCase):
+    MODEL = {"max_connections": 128, "max_concurrency": 1, "max_queued": 16}
+
+    def test_transport_and_executor_shape_are_split(self):
+        caps, errors = server_parity.advertised_caps(self.MODEL)
+        self.assertEqual(errors, [])
+        self.assertEqual(caps, {"transport": 128,
+                                "executor": {"max_concurrency": 1,
+                                             "max_queued": 16}})
+
+    def test_malformed_caps_are_reported_not_fatal(self):
+        model = dict(self.MODEL, max_queued=None, max_concurrency=True)
+        _, errors = server_parity.advertised_caps(model)
+        self.assertEqual(len(errors), 2)
+
+
 class RejectionTest(unittest.TestCase):
-    MODEL = {"max_concurrency": 1, "max_queued": 16}
+    CAPS = {"max_concurrency": 1, "max_queued": 16}
 
     @staticmethod
     def reply(status=503, body="server busy\n", admitted=16, head=True):
@@ -974,10 +990,10 @@ class RejectionTest(unittest.TestCase):
             {"requests": 18, "queue_rejected": 1})
         return stats
 
-    def evaluate(self, model=None, fill_depth=16, active=1, reply=None,
+    def evaluate(self, caps=None, fill_depth=16, active=1, reply=None,
                  stats=None):
         return server_parity.evaluate_rejection(
-            self.MODEL if model is None else model, fill_depth, active,
+            self.CAPS if caps is None else caps, fill_depth, active,
             self.reply() if reply is None else reply,
             self.counted() if stats is None else stats)
 
@@ -1016,17 +1032,6 @@ class RejectionTest(unittest.TestCase):
 
     def test_accepting_the_task_past_the_cap_fails(self):
         _, passed = self.evaluate(reply=self.reply(status=200, body=""))
-        self.assertFalse(passed)
-
-    def test_an_unadvertised_cap_fails(self):
-        _, passed = self.evaluate(model={"max_queued": None,
-                                         "max_concurrency": 1})
-        self.assertFalse(passed)
-
-    def test_a_boolean_concurrency_fails(self):
-        # JSON true is an int in Python; the advertisement must be a count.
-        _, passed = self.evaluate(model={"max_queued": 16,
-                                         "max_concurrency": True})
         self.assertFalse(passed)
 
 

@@ -91,7 +91,8 @@ plain decode），并额外打印 `speculative: drafts=/accepted=` 用于归因�
 
 `inference/apps/server/` 提供 `instinct-server --model <gguf> [--backend cpu|cuda]
 [--host 127.0.0.1] [--port 8080] [--prefill-chunk 128]
-[--prefill-cache-tokens 32768] [--prefill-cache-entries 8]`。wire format 在
+[--prefill-cache-tokens 32768] [--prefill-cache-entries 8]
+[--idle-timeout-ms 1000] [--max-connections 128]`。wire format 在
 `frontend/http.h`，socket loop 与
 model binding 在 `apps/server`。这是 **token-ID 内部协议**，不是 OpenAI-compatible
 schema：
@@ -355,8 +356,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   排队期间已断开（FIN/错误）的连接在 executor 取任务时用 `poll` 跳过；运行中的
   generation 通过 `GenerateRequest::cancel`（绑定 `peer_gone()`）在每个 prefill
   chunk 与 decode step 前取消，非 stream 返回 Cancelled 时不写响应。
-- accept loop 有**连接上限** `kMaxConnections`（128，定义在 server 的 listener 常量旁
-  ——它是 transport 容量，不是请求校验）：每个 live connection 一个 handler thread 加
+- accept loop 有**连接上限**（`--max-connections`，默认 128，定义在 server 的
+  listener 常量旁——它是 transport 容量，不是请求校验）：每个 live connection 一个 handler thread 加
   一个请求缓冲区，无上限的 accept 就是进程的内存上限。注册与计数在同一次
   `ConnectionRegistry` 锁内完成，超限的那条 fd 不注册、直接返回
   `503 too many connections` 并关闭（写超时有 1 s 上限，避免不读响应的 client 卡住
@@ -469,8 +470,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - auth/TLS：独立于 tokenizer，何时需要由部署方式决定。
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
 - per-request Session/DeviceModelState 生命周期与复用、CUDA 显存 admission、真正的并发
-  model 执行（batching/scheduler）与 backpressure。连接线程（含空闲 keep-alive 连接）
-  仍不设上限；Batching 归 [11](11-prefill-forward.md)/M4。
+  model 执行（batching/scheduler）与 backpressure。Batching 归
+  [11](11-prefill-forward.md)/M4。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - group sampling（`n>1`）当前整体占 1 个 FIFO slot、由 executor 串行跑完；admission
   按 request 而非 sample 计，最坏会造成 n 倍的 head-of-line blocking。按 sample 准入 /
@@ -480,9 +481,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   上限：262k context 的模型会强制每连接约 2.9 MB 的 accept 窗口，且 keep-alive 连接
   的缓冲区容量在 `clear()` 后保留。是否需要独立于模型的可配置上限（以及容量回落策略）
   取决于部署侧的连接数预算。
-- 连接数上限现在是固定的 128（`kMaxConnections`，`/model` 回报）；空闲回收已有
-  `--idle-timeout-ms`（默认 1 s）。上限本身是否应随内存预算/部署规模可配置，
-  与上一条一起决定。
+- 连接数上限默认 128，可按部署规模用 `--max-connections` 调整（`/model` 回报实际
+  值，gate 在 operator 给了同一档时用它验证 503）；空闲回收已有
+  `--idle-timeout-ms`（默认 1 s）。剩下的 OPEN 是它是否还应随内存预算自动推导，
+  而非由 operator 给定。
 - 空闲连接仍然各自持有一个线程；`idle_timeout_ms` 只是限制它最多占多久。结构性
   解法是把读侧放进单一 poll/epoll 循环、按 fd 记 deadline，请求完整后才交给 handler
   ——那会重写 read 路径与 shutdown drain，属 M4 调度范畴。

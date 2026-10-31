@@ -398,7 +398,11 @@ interim-response leg 先只发 headers（`Expect: 100-continue`），断言
 server 在 body 之前回 `100`，再补发 body 并断言 `200` + `finish_reason=max_tokens`；
 未知 `Expect` 值断言 `417`。另有一个连接上限 leg：按 `/model` 的 `max_connections` 开满空闲
 连接，再多开一条，断言它拿到 `503 too many connections` 后立即 EOF（不再接受新
-线程），随后释放全部连接，让后面的 telemetry / shutdown leg 从干净状态开始。每个 case 同时
+线程），随后释放全部连接，让后面的 telemetry / shutdown leg 从干净状态开始。上限本身可用
+server 的 `--max-connections` 调整，`/model` 回报调整后的值；gate 只在 operator 给了
+`--max-connections` 时才传同一档，并回读 `/model` 校验。`max_connections` 低于
+`max_queued + 2` 时 rejection leg 无法同时持有 head、整条队列与被拒请求，gate 在读完
+`/model` 后就以 usage error 退出，不会先跑完其余 leg 才失败。每个 case 同时
 断言 status 与 server 的 error message（避免更宽的 400 掩盖目标校验），响应体
 写入 readout；probe 用 10 s 短 timeout，若被错误受理也不会挂住整个 gate。这些
 拒绝都发生在 admission 之前，不改变 cache counters。另有两组确定性
