@@ -173,20 +173,29 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `prefill_cache_entries` / `prefill_cache_tokens`（当前常驻 cache；两者独立采样，
   可能看到 mid-update）。`prefill_cache_capacity_tokens` /
   `prefill_cache_capacity_entries` 是启动配置回显，不是 counter。
-  `requests_reused` 是在**同一条连接上**第二个及之后被服务的请求数（keep-alive
-  复用）：它是 `requests` 的子集，不进入对账等式，但 gate 在静止快照上断言
-  `requests_reused <= requests`。
+  `requests_reused` 是在**同一条连接上**第二个及之后经过 admission 的请求数
+  （keep-alive 复用；队列满被拒的也算重用，因为它同样占用了那条连接）：它在
+  admission 处与 `requests` 同时自增，因此 `requests_reused <= requests` 由构造保证，
+  不进入对账等式；gate 在静止快照上仍断言它。
   `connections_rejected` 是达到连接上限时被 503 拒绝的 accept 数（不属于
   `requests`：`requests` 只计通过校验、尝试 admission 的 task；上限本身由
   `/model` 的 `max_connections` 回报，不在 `/stats` 重复）。对账等式
   `requests = queue_rejected + queue_abandoned + completed + cancelled + failed +
-  score_completed + score_failed + score_cancelled + queue_depth + active` 在静止状态下
-  成立（`speculative_generations` 是 `generations` 的子集归因，drafts/accepted 是
-  draft-step 级的独立 counter，均不进入等式）；并发快照在 admission→push 与
-  pop→guard 构造的窗口内会偏差，每个未完成的 task 贡献 1。task 结束时 outcome
-  counter 在其 guard 的派生析构函数里先写，基类析构才减 `active`，因此
-  `active == 0` 时所有 outcome 都已可见。server parity gate 在全部 probe 后读一次
-  静止快照并断言该等式（见 `benchmark/README.md` 的 server gate 一节）。
+  score_completed + score_failed + score_cancelled + queue_depth + active` 不仅在静止
+  状态下成立，在**运行中**也成立，因为三个转换都落在 `TaskQueue` 的同一把锁里：
+  admission（`requests += 1`，被拒时同时 `queue_rejected += 1`）与 `push` 在同一
+  临界区；`pop` 把 task 从 `queue_depth` 移到 `active` 也在同一临界区；
+  `depth_and_active` 用同一把锁同时读两个值。
+  因此 `/stats` 不会看到 task 不在任何 bucket（**deficit**）。唯一的瞬态是
+  **surplus**：guard 的派生析构先写 outcome counter、`ActiveCount` 成员才减
+  `active`——这个顺序是"`active == 0` 蕴含所有 outcome 已可见"的前提——所以一个
+  正在结束的 task 会短暂被计两次（guard 路径和被 abandon 的路径一样）。gate 在
+  一条 generation 运行期间经一条连接反复采样 `/stats`，直到响应可读或 2 s 上限：
+  deficit 零容忍，surplus 只记录在 `max_surplus` 里；并要求至少一个 `active > 0`
+  的样本，否则这条 leg 只是重复静止对账。server parity gate 在全部 probe 后仍读
+  一次静止快照并断言等式（见 `benchmark/README.md` 的 server gate 一节）。
+  `speculative_generations` 是 `generations` 的子集归因，drafts/accepted 是
+  draft-step 级的独立 counter，均不进入等式。
 - `GET /metrics` 返回 `200` + `text/plain; version=0.0.4; charset=utf-8` 的
   Prometheus text exposition，与 `/stats` 使用同一个 `StatsSnapshot`：counter 带
   `_total` 后缀，gauge 为 `instinct_queue_depth` / `instinct_active_requests` /

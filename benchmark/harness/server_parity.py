@@ -25,6 +25,7 @@ import argparse
 import contextlib
 import http.client
 import json
+import select
 import socket
 import struct
 import subprocess
@@ -41,8 +42,8 @@ DEFAULT_BUILD = bench.ROOT / "build-cuda-release"
 # Negative, deadline, and disconnect probes must fail quickly by design; a
 # short client timeout keeps a buggy server from hanging the whole gate.
 PROBE_TIMEOUT_S = 10.0
-# The at-rest balance is only ever missed by the pop -> guard-construction
-# window (microseconds), so a long poll would just delay a real mismatch.
+# A real at-rest mismatch is a bug, not a scheduling artifact, so a long poll
+# would only delay it.
 AT_REST_POLL_S = 0.5
 # (readout key, stream, speculative); speculative output must replay the same
 # greedy tokens and must report MTP draft counters.
@@ -415,7 +416,7 @@ def evaluate_telemetry(stats: dict, metrics: dict) -> tuple[dict, bool]:
         metrics_ok = False
     accounted = accounted_tasks(stats)
     rested = at_rest(stats)
-    passed = stats["requests"] == accounted and rested and metrics_ok
+    passed = reconciliation_deficit(stats) == 0 and rested and metrics_ok
     return {
         "status": "pass" if passed else "fail",
         "requests": stats["requests"],
@@ -503,6 +504,22 @@ def server_model_info(port: int, timeout_s: float) -> dict:
 # An idle slot must be reclaimed within the advertised timeout plus scheduling
 # slack; the read timeout the server falls back to was 10 s.
 IDLE_RECLAIM_SLACK_MS = 1500
+
+
+# The window is an upper bound: sampling ends when the generation's response is
+# readable. The interval keeps the probe's own polling from dominating the load
+# it observes.
+LIVE_SNAPSHOT_TOKENS = 32
+LIVE_SNAPSHOT_WINDOW_S = 2.0
+LIVE_SNAPSHOT_INTERVAL_S = 0.005
+
+
+def read_stats_reused(sock: socket.socket) -> dict:
+    """GET /stats on an already-open connection."""
+    sock.sendall(b"GET /stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    response = http.client.HTTPResponse(sock)
+    response.begin()
+    return bench.parse_json_body(response.read(), "/stats snapshot")
 
 
 def idle_reclaim_probe(port: int, idle_timeout_ms: int,
@@ -1194,8 +1211,72 @@ def accounted_tasks(stats: dict) -> int:
     return sum(stats[key] for key in RECONCILED_TASKS)
 
 
+def reconciliation_deficit(stats: dict) -> int:
+    """How many admitted tasks the buckets have not accounted for yet.
+
+    Positive is a task missing from every bucket; negative is one counted
+    twice (an outcome written before `active` is released).
+    """
+    return stats["requests"] - accounted_tasks(stats)
+
+
+def live_snapshot_probe(port: int, tokens_csv: str,
+                        timeout_s: float) -> tuple[dict, bool]:
+    """The reconciliation identity must hold while work is still running.
+
+    `TaskQueue` admits, hands off, and dequeues a task without ever leaving it
+    out of `requests` or in no bucket: admission and rejection are counted under
+    the same lock that moves a task from queue depth to active. So a sample may
+    only ever show a **surplus**, never a deficit -- a task whose guard wrote
+    its outcome but has not yet released `active` is briefly in two buckets.
+    That surplus is recorded, not failed: it is the price of the invariant
+    "`active == 0` implies every outcome is visible". Sampling must also catch
+    the server with work in flight, otherwise this leg only repeats the at-rest
+    check. All samples share one connection, and sampling stops as soon as the
+    generation's response is readable, so the window is an upper bound rather
+    than a fixed duration.
+    """
+    body = bench.parity_generate_body(tokens_csv, LIVE_SNAPSHOT_TOKENS)
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    result = {"samples": 0, "in_flight": 0, "deficit_samples": 0,
+              "surplus_samples": 0, "max_deficit": 0, "max_surplus": 0}
+    with contextlib.closing(connect_generate(port, body, timeout_s,
+                                             cap=None)) as generation, \
+            contextlib.closing(socket.create_connection(
+                ("127.0.0.1", port), timeout=probe_timeout)) as stats_sock:
+        try:
+            deadline = time.monotonic() + min(probe_timeout,
+                                              LIVE_SNAPSHOT_WINDOW_S)
+            while True:
+                stats = read_stats_reused(stats_sock)
+                deficit = reconciliation_deficit(stats)
+                result["samples"] += 1
+                if stats["active"] > 0:
+                    result["in_flight"] += 1
+                if deficit > 0:
+                    result["deficit_samples"] += 1
+                    result["max_deficit"] = max(result["max_deficit"], deficit)
+                elif deficit < 0:
+                    result["surplus_samples"] += 1
+                    result["max_surplus"] = max(result["max_surplus"], -deficit)
+                # A readable non-stream response means the task is over, so no
+                # further sample can observe the in-flight buckets.
+                if select.select([generation], [], [], 0)[0]:
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(LIVE_SNAPSHOT_INTERVAL_S)
+            read_socket(generation)  # drain so the gate stays in sync
+        except OSError as error:
+            result.update(status="fail", error=transport_error(error))
+            return result, False
+    passed = result["in_flight"] > 0 and result["deficit_samples"] == 0
+    result["status"] = "pass" if passed else "fail"
+    return result, passed
+
+
 def at_rest(stats: dict) -> bool:
-    return (stats["requests"] == accounted_tasks(stats)
+    return (reconciliation_deficit(stats) == 0
             and stats["queue_depth"] == 0 and stats["active"] == 0)
 
 
@@ -1203,11 +1284,10 @@ def read_stats_at_rest(port: int, timeout_s: float) -> dict:
     """The /stats snapshot whose tasks are all accounted for.
 
     The stats guard records its outcome in the derived destructor, which runs
-    before the base destructor decrements `active`, so an outcome is always
-    visible before `active` reaches 0. The one remaining window is pop ->
-    guard construction, where a task is neither queued nor counted, so a
-    snapshot that never balances is returned as-is and fails the caller's
-    checks.
+    before the base destructor releases `active`, so an outcome is always
+    visible before `active` reaches 0. Admission is counted under the queue
+    lock, so nothing can be missing from every bucket; a snapshot that never
+    balances is returned as-is and fails the caller's checks.
     """
     return poll_stats(port, at_rest, min(timeout_s, AT_REST_POLL_S))
 
@@ -1826,6 +1906,11 @@ def main(argv=None) -> int:
             # connection delimits it; urllib hides that from every other leg.
             stream_frame_result, stream_frame_passed = stream_frame_probe(
                 port, tokens_csv, args.request_timeout_s)
+            # Reconciliation must hold while a generation is running, not only
+            # at rest; TaskQueue counts admission, handoff, and dequeue under
+            # one lock, which is what makes it exact.
+            live_result, live_passed = live_snapshot_probe(
+                port, tokens_csv, args.request_timeout_s)
             # Reuse is observed, not inferred from "no error": the server
             # counts each request after the first on a connection, so three
             # requests on one connection leave exactly two behind.
@@ -1900,6 +1985,7 @@ def main(argv=None) -> int:
         passed = passed and idle_passed
         passed = passed and keepalive_passed
         passed = passed and stream_frame_passed
+        passed = passed and live_passed
         passed = passed and expect_continue_passed
         passed = passed and chat_passed
         identity_result, identity_passed = evaluate_server_identity(
@@ -1908,7 +1994,7 @@ def main(argv=None) -> int:
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v27",
+            "schema": "instinct-server-parity.v28",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -1942,6 +2028,7 @@ def main(argv=None) -> int:
         result["connections"] = connections_result
         result["keepalive"] = keepalive_result
         result["stream_frame"] = stream_frame_result
+        result["live_snapshot"] = live_result
         result["idle_reclaim"] = idle_result
         result["chat"] = chat_result
         result["server_identity"] = identity_result
@@ -2035,6 +2122,11 @@ def main(argv=None) -> int:
     print(f"  idle_reclaim: {idle_result['idle_ms']} ms -> silent "
           f"{idle_result['silent_ms']} ms, after request "
           f"{idle_result['after_request_ms']} ms {idle_result['status']}")
+    print(f"  live_snapshot: {live_result['samples']} samples "
+          f"in_flight={live_result['in_flight']} "
+          f"deficit={live_result['deficit_samples']} "
+          f"surplus={live_result['surplus_samples']} "
+          f"{live_result['status']}")
     print(f"  stream_frame: connection={stream_frame_result['connection']} "
           f"length={stream_frame_result['content_length']} "
           f"{stream_frame_result['status']}")

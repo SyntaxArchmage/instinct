@@ -203,13 +203,12 @@ struct ServerStats {
     std::atomic<std::uint64_t> score_ns{0};
     std::atomic<std::uint64_t> connections_rejected{0};
     std::atomic<std::uint64_t> requests_reused{0};
-    std::atomic<int> active{0};
 };
 
 using TaskClock = std::chrono::steady_clock;
 
-instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
-                                             std::size_t queue_depth) {
+instinct::frontend::StatsSnapshot make_stats(
+    const ServerStats& stats, std::size_t queue_depth, int active) {
     instinct::frontend::StatsSnapshot snapshot;
     snapshot.requests = stats.requests.load();
     snapshot.queue_rejected = stats.queue_rejected.load();
@@ -245,7 +244,7 @@ instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
     snapshot.queue_depth = queue_depth;
     snapshot.connections_rejected = stats.connections_rejected.load();
     snapshot.requests_reused = stats.requests_reused.load();
-    snapshot.active = stats.active.load();
+    snapshot.active = active;
     return snapshot;
 }
 
@@ -578,17 +577,47 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
     return stored;
 }
 
+// The executor's share of `TaskQueue`'s active gauge. `pop` takes the count
+// under the queue lock and hands back one of these; whichever scope owns it --
+// a task guard or the abandoned-path branch -- releases it via the destructor,
+// so a `pop` has exactly one matching release site.
+class ActiveCount {
+public:
+    explicit ActiveCount(std::atomic<int>* active) : active_(active) {}
+    ~ActiveCount() {
+        if (active_ != nullptr) {
+            active_->fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+    ActiveCount(const ActiveCount&) = delete;
+    ActiveCount& operator=(const ActiveCount&) = delete;
+    ActiveCount(ActiveCount&& other) noexcept : active_(other.active_) {
+        other.active_ = nullptr;
+    }
+    ActiveCount& operator=(ActiveCount&&) = delete;
+
+private:
+    std::atomic<int>* active_;
+};
+
 // Bounded FIFO between connection threads and the single generation executor.
 class TaskQueue {
 public:
     explicit TaskQueue(std::size_t capacity) : capacity_(capacity) {}
 
+    // Admits and counts the task under the same lock that pop accounts the
+    // handoff, so `requests` and the queue depth can never disagree: a task
+    // that is in `requests` is either queued, active, or in an outcome bucket.
     // Fails when the queue is full or closed (shutdown drains what is queued
     // and rejects anything submitted later).
-    bool push(QueuedTask task) {
+    bool push(QueuedTask task, ServerStats* stats) {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_ || tasks_.size() >= capacity_) return false;
+            stats->requests.fetch_add(1, std::memory_order_relaxed);
+            if (closed_ || tasks_.size() >= capacity_) {
+                stats->queue_rejected.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
             tasks_.push_back(std::move(task));
         }
         ready_.notify_one();
@@ -596,19 +625,30 @@ public:
     }
 
     // Blocks until a task is ready or the queue is closed; nullopt means the
-    // queue is closed and drained.
-    std::optional<QueuedTask> pop() {
+    // queue is closed and drained. The handoff also accounts the task: it
+    // leaves the queue and enters `active` in the same critical section, so a
+    // snapshot can never see it in neither bucket. The count is returned with
+    // the task as `ActiveCount`, whose destructor is the one release site on
+    // every path (including an abandoned task, where no guard is built).
+    std::optional<std::pair<QueuedTask, ActiveCount>> pop() {
         std::unique_lock<std::mutex> lock(mutex_);
         ready_.wait(lock, [this] { return closed_ || !tasks_.empty(); });
         if (tasks_.empty()) return std::nullopt;
         QueuedTask task = std::move(tasks_.front());
         tasks_.pop_front();
-        return task;
+        active_.fetch_add(1, std::memory_order_relaxed);
+        return std::make_pair(std::move(task), ActiveCount(&active_));
     }
 
-    std::size_t depth() const {
+    // Queue depth and active count read in one critical section. `pop()` takes
+    // its count under this same lock, so a snapshot cannot see a task both
+    // queued and active (or in neither). A task ending briefly counts in both
+    // buckets -- the guards write their outcome before releasing `active`, so
+    // that `active == 0` implies every outcome is visible -- and that surplus
+    // is the only deviation left.
+    std::pair<std::size_t, int> depth_and_active() const {
         const std::lock_guard<std::mutex> lock(mutex_);
-        return tasks_.size();
+        return {tasks_.size(), active_.load(std::memory_order_relaxed)};
     }
 
     void close() {
@@ -624,6 +664,7 @@ private:
     std::condition_variable ready_;
     std::deque<QueuedTask> tasks_;
     std::size_t capacity_;
+    std::atomic<int> active_{0};
     bool closed_ = false;
 };
 
@@ -631,13 +672,15 @@ private:
 // executor-side elapsed time. Derived guards add the kind-specific counters.
 class TaskTimer {
 public:
-    TaskTimer(ServerStats* stats, std::atomic<std::uint64_t> ServerStats::* ns)
-        : stats_(stats), ns_(ns), start_(TaskClock::now()) {
-        stats_->active.fetch_add(1, std::memory_order_relaxed);
-    }
+    // `active` was taken by TaskQueue::pop; holding the ActiveCount here makes
+    // the derived guard's destructor (which writes the outcome) the release
+    // point, so `active == 0` implies every outcome counter is visible.
+    TaskTimer(ServerStats* stats, ActiveCount active,
+              std::atomic<std::uint64_t> ServerStats::* ns)
+        : stats_(stats), active_(std::move(active)), ns_(ns),
+          start_(TaskClock::now()) {}
 
     ~TaskTimer() {
-        stats_->active.fetch_sub(1, std::memory_order_relaxed);
         stats_->prompt_tokens.fetch_add(prompt_, std::memory_order_relaxed);
         (stats_->*ns_).fetch_add(instinct::frontend::elapsed_ns(start_),
                                  std::memory_order_relaxed);
@@ -648,6 +691,7 @@ protected:
 
 private:
     ServerStats* stats_;
+    ActiveCount active_;  // released last: after this body and the derived guard
     std::atomic<std::uint64_t> ServerStats::* ns_;
     TaskClock::time_point start_;
     std::size_t prompt_ = 0;
@@ -657,9 +701,10 @@ private:
 // cancellation paths.
 class GenerationStats : private TaskTimer {
 public:
-    GenerationStats(ServerStats* stats, std::size_t prompt_tokens,
-                    bool speculative)
-        : TaskTimer(stats, &ServerStats::generation_ns), stats_(stats) {
+    GenerationStats(ServerStats* stats, ActiveCount active,
+                    std::size_t prompt_tokens, bool speculative)
+        : TaskTimer(stats, std::move(active), &ServerStats::generation_ns),
+          stats_(stats) {
         set_prompt(prompt_tokens);
         stats_->generations.fetch_add(1, std::memory_order_relaxed);
         if (speculative) {
@@ -718,8 +763,10 @@ private:
 // three-state like GenerationStats.
 class ScoringStats : private TaskTimer {
 public:
-    ScoringStats(ServerStats* stats, std::size_t prompt_tokens)
-        : TaskTimer(stats, &ServerStats::score_ns), stats_(stats) {
+    ScoringStats(ServerStats* stats, ActiveCount active,
+                 std::size_t prompt_tokens)
+        : TaskTimer(stats, std::move(active), &ServerStats::score_ns),
+          stats_(stats) {
         set_prompt(prompt_tokens);
         stats_->scores.fetch_add(1, std::memory_order_relaxed);
     }
@@ -844,11 +891,11 @@ inline instinct::frontend::ScoreTimings make_timings(
 template <typename ModelT>
 void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
                const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
-               int prefill_chunk, ServerStats* stats,
+               int prefill_chunk, ServerStats* stats, ActiveCount active,
                const std::atomic<bool>* server_stopping,
                std::optional<TaskClock::time_point> deadline,
                PrefillCache<ModelT>* cache, std::uint64_t queue_ns) {
-    ScoringStats counters(stats, query.tokens.size());
+    ScoringStats counters(stats, std::move(active), query.tokens.size());
     std::vector<instinct::frontend::ScoreContinuation> continuations;
     continuations.reserve(query.continuations.size());
     for (const auto& tokens : query.continuations) {
@@ -904,11 +951,12 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
 template <typename ModelT>
 void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery& query,
                     const std::shared_ptr<ResponseWriter>& writer, bool keep_alive,
-                    int prefill_chunk, ServerStats* stats,
+                    int prefill_chunk, ServerStats* stats, ActiveCount active,
                     const std::atomic<bool>* server_stopping,
                     std::optional<TaskClock::time_point> deadline,
                     PrefillCache<ModelT>* cache, std::uint64_t queue_ns) {
-    GenerationStats counters(stats, query.tokens.size(), query.speculative);
+    GenerationStats counters(stats, std::move(active), query.tokens.size(),
+                             query.speculative);
     using instinct::frontend::StepResult;
     instinct::frontend::GenerateRequest request =
         make_request(query, prefill_chunk);
@@ -1030,29 +1078,33 @@ void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
                   const std::atomic<bool>* server_stopping,
                   std::size_t cache_max_tokens, std::size_t cache_max_entries) {
     PrefillCache<ModelT> cache(cache_max_tokens, cache_max_entries);
-    while (auto task = queue->pop()) {
+    while (auto handoff = queue->pop()) {
+        auto& [task, active] = *handoff;
         // Queue wait ends when the executor picks the task up; abandoned tasks
         // are counted separately and do not add to queue_ns.
         const std::uint64_t queue_ns =
-            instinct::frontend::elapsed_ns(task->enqueued_at);
-        // A client that disconnected while queued would waste a full task.
-        if (peer_abandoned(task->writer, server_stopping)) {
+            instinct::frontend::elapsed_ns(task.enqueued_at);
+        // A client that disconnected while queued would waste a full task. No
+        // guard is built here; `active` releases the count at the end of this
+        // iteration, and the outcome is written before it.
+        if (peer_abandoned(task.writer, server_stopping)) {
             ++stats->queue_abandoned;
-            task->writer->finish();
+            task.writer->finish();
             continue;
         }
         stats->queue_ns.fetch_add(queue_ns, std::memory_order_relaxed);
         if (auto* query =
-                std::get_if<instinct::frontend::GenerateQuery>(&task->payload)) {
-            run_generation(model, *query, task->writer, task->keep_alive,
-                           prefill_chunk, stats, server_stopping, task->deadline,
-                           &cache, queue_ns);
+                std::get_if<instinct::frontend::GenerateQuery>(&task.payload)) {
+            run_generation(model, *query, task.writer, task.keep_alive,
+                           prefill_chunk, stats, std::move(active),
+                           server_stopping, task.deadline, &cache, queue_ns);
         } else {
-            run_score(model, std::get<instinct::frontend::ScoreQuery>(task->payload),
-                      task->writer, task->keep_alive, prefill_chunk, stats,
-                      server_stopping, task->deadline, &cache, queue_ns);
+            run_score(model, std::get<instinct::frontend::ScoreQuery>(task.payload),
+                      task.writer, task.keep_alive, prefill_chunk, stats,
+                      std::move(active), server_stopping, task.deadline, &cache,
+                      queue_ns);
         }
-        task->writer->finish();
+        task.writer->finish();
     }
 }
 
@@ -1235,8 +1287,11 @@ void handle_client(ClientConnection& client, const ModelT& model,
         const auto admit = [&](QueuedTask task, bool response_keep_alive) {
             task.keep_alive = response_keep_alive;
             auto writer = task.writer;
-            if (!queue->push(std::move(task))) {
-                ++stats->queue_rejected;
+            // A task admitted after the first request on this fd is a reuse;
+            // counting it here keeps `requests_reused <= requests` true by
+            // construction (a rejected admission is still a reuse of the slot).
+            if (served) ++stats->requests_reused;
+            if (!queue->push(std::move(task), stats)) {
                 (void)writer->send(
                     make_error(503, "server busy", response_keep_alive));
                 writer->finish();
@@ -1245,20 +1300,25 @@ void handle_client(ClientConnection& client, const ModelT& model,
             return response_keep_alive;
         };
 
+        // Both readouts come from one snapshot taken under the queue lock.
+        const auto stats_snapshot = [&] {
+            const auto [depth, act] = queue->depth_and_active();
+            return make_stats(*stats, depth, act);
+        };
+
         switch (instinct::frontend::route_request(request.path, request.method)) {
             case instinct::frontend::Route::Health:
                 (void)send_response(fd, 200, "text/plain", "ok\n", keep_alive);
                 break;
             case instinct::frontend::Route::Stats: {
-                const auto snapshot = make_stats(*stats, queue->depth());
-                const std::string body = instinct::frontend::json_stats(snapshot);
+                const std::string body =
+                    instinct::frontend::json_stats(stats_snapshot());
                 (void)send_response(fd, 200, "application/json", body, keep_alive);
                 break;
             }
             case instinct::frontend::Route::Metrics: {
-                const auto snapshot = make_stats(*stats, queue->depth());
                 const std::string body =
-                    instinct::frontend::prometheus_metrics(snapshot);
+                    instinct::frontend::prometheus_metrics(stats_snapshot());
                 (void)send_response(fd, 200,
                                     "text/plain; version=0.0.4; charset=utf-8",
                                     body, keep_alive);
@@ -1290,7 +1350,6 @@ void handle_client(ClientConnection& client, const ModelT& model,
                     send_error(fd, 400, error, keep_alive);
                     break;
                 }
-                ++stats->requests;
                 if (!admit(make_task(std::move(*parsed), fd), keep_alive)) return;
                 break;
             }
@@ -1316,7 +1375,6 @@ void handle_client(ClientConnection& client, const ModelT& model,
                     send_error(fd, 400, error, keep_alive);
                     break;
                 }
-                ++stats->requests;
                 const bool response_keep_alive = keep_alive && !parsed->stream;
                 if (!admit(make_task(std::move(*parsed), fd), response_keep_alive)) {
                     return;
@@ -1325,9 +1383,6 @@ void handle_client(ClientConnection& client, const ModelT& model,
             }
         }
         offset += request.consumed;
-        // A request after the first on the same fd is a keep-alive reuse; the
-        // counter makes reuse observable instead of inferred from "no error".
-        if (served) ++stats->requests_reused;
         served = true;
         if (!keep_alive) return;
         if (offset == buffer.size()) {

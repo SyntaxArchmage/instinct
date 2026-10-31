@@ -903,6 +903,60 @@ class KeepaliveStatsTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class LiveSnapshotProbeTest(unittest.TestCase):
+
+    def run_probe(self, stats):
+        # Shrink the sampling window so the unit test does not block for the
+        # production 2 s; the probe reads both constants at call time.
+        with mock.patch.object(server_parity, "connect_generate",
+                               return_value=FakeSocket([b""])), \
+                mock.patch.object(server_parity, "socket"), \
+                mock.patch.object(server_parity, "select") as fake_select, \
+                mock.patch.object(server_parity, "read_stats_reused",
+                                  return_value=stats), \
+                mock.patch.object(server_parity, "read_socket",
+                                  return_value=b""), \
+                mock.patch.object(server_parity, "LIVE_SNAPSHOT_WINDOW_S",
+                                  0.02), \
+                mock.patch.object(server_parity, "LIVE_SNAPSHOT_INTERVAL_S", 0):
+            fake_select.select.return_value = ([], [], [])
+            return server_parity.live_snapshot_probe(18181, "1,2", 5.0)
+
+    @staticmethod
+    def balanced(active=1, completed=1):
+        # completed + queue 1 + active = 3 = requests
+        return telemetry_stats(requests=3, completed=completed, queue_depth=1,
+                               active=active)
+
+    def test_balanced_snapshots_pass(self):
+        result, passed = self.run_probe(self.balanced())
+        self.assertTrue(passed)
+        self.assertGreaterEqual(result["samples"], 3)
+        self.assertGreaterEqual(result["in_flight"], 3)
+        self.assertEqual(result["deficit_samples"], 0)
+
+    def test_surplus_is_recorded_not_failed(self):
+        # An outcome written before `active` is released counts twice; that
+        # ordering is what makes `active == 0` imply every outcome is visible.
+        result, passed = self.run_probe(self.balanced(completed=2))
+        self.assertTrue(passed)
+        self.assertEqual(result["surplus_samples"], result["samples"])
+        self.assertEqual(result["max_surplus"], 1)
+
+    def test_unaccounted_request_fails(self):
+        # requests 3 but only two buckets: the task is in neither queue nor active.
+        result, passed = self.run_probe(self.balanced(active=0))
+        self.assertFalse(passed)
+        self.assertEqual(result["max_deficit"], 1)
+
+    def test_idle_probe_fails(self):
+        # No sample with a task in flight only re-runs the at-rest check.
+        result, passed = self.run_probe(
+            telemetry_stats(requests=3, completed=3, active=0))
+        self.assertFalse(passed)
+        self.assertEqual(result["in_flight"], 0)
+
+
 class StreamFrameProbeTest(unittest.TestCase):
     @staticmethod
     def handler(content_type="text/event-stream", connection="close",

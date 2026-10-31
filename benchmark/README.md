@@ -320,7 +320,13 @@ body 必须进入 token 解析（→ 400 `invalid tokens`），另外单独发�
 测得的 `server_build` 一致——外部 client 无法看到 server 的 binary，这是唯一能从 HTTP 侧确认
 「这个 commit 在服务」的信号。chat leg 断言 `/model.chat` 的 `im_start_token` / `im_end_token` 落在
 `[0, vocab_size)` 内（-1 表示该模型无 chat 面，必须成对）——放不进 vocab 的 id 会让
-client 渲染出的每个 chat 请求都过不了校验。stream-frame leg 完整读一个流式 `/generate` 的响应帧，断言
+client 渲染出的每个 chat 请求都过不了校验。
+live-snapshot leg 起一条 generation，在它运行期间经**同一条连接**反复读 `/stats`，
+直到响应可读或到 2 s 上限。deficit（task 不在任何 bucket）零容忍；surplus
+（outcome 已写、`active` 未减，task 短暂被计两次）只记录、不判失败——它是
+「`active == 0` 蕴含所有 outcome 已可见」必须付的代价。腿还要求 `in_flight > 0`，
+否则只是把静止对账多做几遍；机制见 `docs/design/16-serving-session.md`。
+stream-frame leg 完整读一个流式 `/generate` 的响应帧，断言
 `Content-Type: text/event-stream`、**没有** `Content-Length`、`Connection: close`、
 连接在 finish 事件之后关闭——SSE 只能靠连接关闭定帧，而其它 leg 都经 urllib 读，
 看不到这些 header。token 流本身由 transports leg 钉住，这里只断言帧本身。

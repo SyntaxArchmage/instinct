@@ -11,7 +11,8 @@
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
-    "server_identity", "keepalive", "stream_frame", "idle_reclaim", "chat"
+    "server_identity", "keepalive", "stream_frame", "live_snapshot",
+    "idle_reclaim", "chat"
   ],
   "properties": {
     "schema": {
@@ -347,6 +348,23 @@
         "silent_ms": {"type": ["number", "null"], "minimum": 0},
         "after_request_ms": {"type": ["number", "null"], "minimum": 0},
         "http_status": {"type": ["integer", "null"]},
+        "error": {"type": "string"}
+      }
+    },
+    "live_snapshot": {
+      "type": "object",
+      "description": "Reconciliation sampled while a generation runs: a deficit fails, a surplus (outcome written before active is released) is recorded",
+      "additionalProperties": false,
+      "required": ["status", "samples", "in_flight", "deficit_samples",
+                   "surplus_samples", "max_deficit", "max_surplus"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "samples": {"$ref": "#/definitions/count"},
+        "in_flight": {"$ref": "#/definitions/count"},
+        "deficit_samples": {"$ref": "#/definitions/count"},
+        "surplus_samples": {"$ref": "#/definitions/count"},
+        "max_deficit": {"$ref": "#/definitions/delta"},
+        "max_surplus": {"$ref": "#/definitions/delta"},
         "error": {"type": "string"}
       }
     },
