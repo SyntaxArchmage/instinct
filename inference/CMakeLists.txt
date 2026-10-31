@@ -33,6 +33,13 @@ add_library(instinct_runtime STATIC src/runtime/sampler.cpp)
 target_include_directories(instinct_runtime PUBLIC include)
 target_link_libraries(instinct_runtime PRIVATE instinct_warnings)
 
+# Scheduler bookkeeping (paged KV blocks). Pure CPU and model-agnostic: it
+# owns no KV memory, and a grep test (tests/unit/test_scheduler_boundary.py)
+# keeps it from including kernel/, models/ or frontend/.
+add_library(instinct_scheduler STATIC src/scheduler/kv_blocks.cpp)
+target_include_directories(instinct_scheduler PUBLIC include)
+target_link_libraries(instinct_scheduler PRIVATE instinct_warnings)
+
 add_library(instinct_models STATIC
   models/qwen3.8-27b/config.cpp
   models/qwen3.8-27b/chat_template.cpp
@@ -115,6 +122,15 @@ if(BUILD_TESTING)
   add_executable(test_kernel_ops tests/unit/test_kernel_ops.cpp)
   target_link_libraries(test_kernel_ops PRIVATE instinct_kernel instinct_warnings)
   add_test(NAME kernel.ops COMMAND test_kernel_ops)
+
+  add_executable(test_kv_blocks tests/unit/test_kv_blocks.cpp)
+  target_link_libraries(test_kv_blocks PRIVATE instinct_scheduler instinct_warnings)
+  add_test(NAME scheduler.kv_blocks COMMAND test_kv_blocks)
+
+  # The boundary is only real if something checks it: the scheduler may see
+  # the standard library and its own headers, nothing else in inference/.
+  add_test(NAME scheduler.boundary
+           COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/test_scheduler_boundary.py")
 
   if(INSTINCT_WITH_CUDA)
     foreach(name cuda_rms_norm cuda_linear cuda_rope cuda_attention cuda_gdn_step

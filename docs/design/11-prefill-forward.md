@@ -301,6 +301,11 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   clone 约 64 MiB KV + 159 MB GDN ≈ 223 MB D2D copy，仍然远低于重新 prefill；每次
   clone 会重新分配 per-state buffer 并发约 130 次 blocking copy，arena / async
   reuse 与 snapshot 一起留在 OPEN。prefix cache 可以直接复用该原语。
+- paged KV / block table 的**簿记层**已有 0→1（`inference/src/scheduler/kv_blocks.*`：
+  定长 block 池、引用计数、`share_prefix` 序列分叉与 `truncate` 回退，带单测与
+  scheduler 模块边界检查）；它不持有 KV 内存、不接模型。仍未做：把它接到
+  `DeviceModelState`（block id → 设备地址、每 block 字节数由模型给）、block-level
+  prefix cache 的 hash 索引与 eviction、以及 admission/backpressure。
 - paged KV / block manager、prefix cache、eviction；server 只在 [16](16-serving-session.md)
   实现了 LRU prompt/prefix-extension cache（总 token budget + entry 上限（默认 8），覆盖范围见 16；扩展 prompt 会写回），通用 block-level prefix
   cache 仍 OPEN（group sampling 的
