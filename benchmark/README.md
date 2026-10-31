@@ -379,7 +379,8 @@ executor，再按 `/model.max_queued` 填满队列（每个只 4-token——它�
 五项：`/stats.queue_depth` 恰好等于 `max_queued`、`active` 等于
 `max_concurrency`、多出来的那个拿到 `503 server busy`、`requests_delta` 与
 `queue_rejected_delta` 分别等于 `max_queued + 2` 与 1、且已入队的 `max_queued`
-个全部完成（拒绝不得顺手取消已有 task）。填满后先轮询到
+个与那条正在运行的 head generation 全部完成（拒绝不得顺手取消已入队或正在跑的
+task）。填满后先轮询到
 `queue_depth == max_queued` 再发多余请求，否则"被拒的"可能是某个填充请求。
 `queue_rejected` 是对账等式的一个操作数：没有这条 leg，被拒绝的请求既不在
 `completed` 里，也从未被真正触发过，而 `max_concurrency` / `max_queued` 只是源码里

@@ -961,8 +961,9 @@ class RejectionTest(unittest.TestCase):
     MODEL = {"max_concurrency": 1, "max_queued": 16}
 
     @staticmethod
-    def reply(status=503, body="server busy\n", admitted=16):
-        return {"status": status, "body": body, "admitted": admitted}
+    def reply(status=503, body="server busy\n", admitted=16, head=True):
+        return {"status": status, "body": body, "admitted": admitted,
+                "head": head}
 
     @staticmethod
     def counted(requests=18, rejected=1):
@@ -983,8 +984,8 @@ class RejectionTest(unittest.TestCase):
     def test_a_full_queue_refuses_and_counts(self):
         result, passed = self.evaluate()
         self.assertTrue(passed)
-        self.assertEqual(result["requests_delta"], 18)
-        self.assertEqual(result["queue_rejected_delta"], 1)
+        self.assertEqual(result["stats"]["requests_delta"], 18)
+        self.assertEqual(result["stats"]["queue_rejected_delta"], 1)
 
     def test_a_queue_that_never_filled_fails(self):
         # The extra request would have been the last queued one, not refused.
@@ -999,6 +1000,12 @@ class RejectionTest(unittest.TestCase):
         # The client got its 503 but /stats never counted it: the request
         # would vanish from the reconciliation identity.
         _, passed = self.evaluate(stats=self.counted(rejected=0))
+        self.assertFalse(passed)
+
+    def test_a_cancelled_head_fails(self):
+        # The refusal cancelled the generation that was already running; the
+        # at-rest identity counts cancelled and completed alike.
+        _, passed = self.evaluate(reply=self.reply(head=False))
         self.assertFalse(passed)
 
     def test_a_dropped_admitted_task_fails(self):

@@ -1194,8 +1194,12 @@ def evaluate_rejection(model: dict, fill_depth: int, sampled_active: int,
               "fill_depth": fill_depth,
               "sampled_active": sampled_active,
               "admitted": reply["admitted"],
-              "requests_delta": stats["requests_delta"],
-              "queue_rejected_delta": stats["queue_rejected_delta"]}
+              "head_completed": reply["head"],
+              # The verdict is this leg's own; the stats block carries the
+              # deltas (and their verdict) as a sub-object, like every probe
+              # that embeds a `stats_record`.
+              "stats": {key: stats[key] for key in
+                        ("status", "requests_delta", "queue_rejected_delta")}}
     passed = (type(capacity) is int and capacity > 0
               and type(concurrency) is int and concurrency >= 1
               # The queue fills to the advertised cap, and the executor runs
@@ -1204,8 +1208,10 @@ def evaluate_rejection(model: dict, fill_depth: int, sampled_active: int,
               and sampled_active == concurrency
               and reply["status"] == 503
               and "server busy" in reply["body"]
-              # The admitted tasks all finished; the refused one is counted.
+              # The queued tasks and the running head all finished; the
+              # refused one is counted.
               and reply["admitted"] == capacity
+              and reply["head"]
               and stats["status"] == "pass")
     result["status"] = "pass" if passed else "fail"
     return result, passed
@@ -1224,7 +1230,9 @@ def rejection_probe(port: int, tokens_csv: str, model: dict, before: dict,
             contextlib.ExitStack() as stack:
         # The head must have left the queue for the FIFO to have all the slots
         # to fill; otherwise the extra request would be the last queued one.
-        poll_stats(port, lambda stats: stats["active"] >= 1, probe_timeout)
+        # `generations` advances only when the executor starts, which is
+        # exactly the handoff -- `requests` would advance at admission instead.
+        wait_counter(port, before, "generations", 1, timeout_s)
         queued = [stack.enter_context(contextlib.closing(
             connect_generate(port, fill, timeout_s, cap=None)))
             for _ in range(capacity)]
@@ -1239,10 +1247,12 @@ def rejection_probe(port: int, tokens_csv: str, model: dict, before: dict,
         after = read_stats(port, probe_timeout)
         admitted = sum(completed(conclusion(read_socket(sock)))
                        for sock in queued)
-        read_socket(blocker)  # drain so the next leg starts clean
+        # The refusal must not cancel the task that was already running
+        # either; the at-rest identity cannot tell cancelled from completed.
+        head = completed(conclusion(read_socket(blocker)))
     reply = {"status": response_status(refused),
              "body": response_text(response_body(refused)),
-             "admitted": admitted}
+             "admitted": admitted, "head": head}
     stats, _ = stats_record(before, after, {"requests": capacity + 2,
                                             "queue_rejected": 1})
     return evaluate_rejection(model, full["queue_depth"], full["active"],
@@ -1970,8 +1980,9 @@ def main(argv=None) -> int:
             connections_result, connections_passed = connection_limit_probe(
                 port, max_connections, args.request_timeout_s)
             # /model advertises the executor's shape; filling its queue forces
-            # both the scheduling readout and the refusal path. Runs before the
-            # at-rest snapshot so its admissions and refusal are in that readout.
+            # both the scheduling readout and the refusal path. It drains every
+            # socket it opens, so the at-rest snapshot after it still sees a
+            # quiet server.
             rejection_before = read_stats(port, args.request_timeout_s)
             rejection_result, rejection_passed = rejection_probe(
                 port, tokens_csv, model_info, rejection_before,
@@ -2229,7 +2240,7 @@ def main(argv=None) -> int:
           f"{rejection_result['sampled_active']}/"
           f"{rejection_result['max_concurrency']} -> "
           f"{rejection_result['http_status']} rejected+"
-          f"{rejection_result.get('queue_rejected_delta')} "
+          f"{rejection_result['stats']['queue_rejected_delta']} "
           f"admitted={rejection_result['admitted']} "
           f"{rejection_result['status']}")
     print(f"  telemetry: requests {telemetry_result['requests']} = "
