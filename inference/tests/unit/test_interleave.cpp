@@ -132,6 +132,18 @@ int main() {
         CHECK(short_result->result.logprobs == expected_short->logprobs);
         CHECK(short_result->result.finish_reason == FinishReason::MaxTokens);
 
+        // Timing is attributed per sequence, not per executor call. Exact
+        // steps here, not a comparison against the serial run: a regression in
+        // `generate()` would make both sides 0 and the check pass vacuously.
+        // The last sampled token is never decoded, so 4 output tokens are 3
+        // steps and 3 tokens are 2. The 9-token prompt is 3 chunks (4/4/1) and
+        // the 3-token one is 1, so the long prefill cost more of its own time.
+        CHECK(long_result->result.decode_steps == 3);
+        CHECK(short_result->result.decode_steps == 2);
+        CHECK(long_result->result.prefill_ns > short_result->result.prefill_ns);
+        CHECK(long_result->result.decode_ns > 0);
+        CHECK(short_result->result.decode_ns > 0);
+
         // The short prompt finished first even though it arrived second: that
         // is the interleaving, and it is what a client feels as TTFT.
         CHECK(finished.front().sequence_id == *short_id);

@@ -4,6 +4,7 @@
 
 #include "scheduler/scheduler.h"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -44,6 +45,11 @@ struct InterleavedResult {
 // Tokens must be identical to the serial driver (generate_stream): chunking a
 // prompt does not change the KV it produces, so the logits at the end of the
 // prompt, and every greedy token after them, are the same. The test asserts it.
+// Timings are likewise per sequence: prefill_ns and decode_ns count only the
+// completed calls made for that sequence, so a server can report prompt_ms /
+// predicted_ms unchanged even though other sequences ran in between. Serial's
+// prefill_ns also contains the per-chunk cancel checks; here it is model time
+// only, which is why the two are the same up to a few microseconds, not equal.
 //
 // Not here yet: speculative decode (the MTP driver owns its own loop and is
 // refused at submit), and the prompt/prefix caches -- reusing a cached prefix
@@ -123,8 +129,14 @@ public:
         Slot& slot = entry->second;
         if (item->kind == scheduler::WorkItem::Kind::Prefill) {
             const bool last = item->prompt_offset + item->tokens == slot.prompt_len();
-            if (!slot.session.prefill(slot.prompt() + item->prompt_offset,
-                                      item->tokens, last, error)) {
+            const auto started = std::chrono::steady_clock::now();
+            const bool ok = slot.session.prefill(slot.prompt() + item->prompt_offset,
+                                                 item->tokens, last, error);
+            // Only a completed call is charged, matching the serial driver: it
+            // discards the whole result on a model failure, so a failed chunk's
+            // time is never observable there either.
+            if (ok) slot.prefill_ns += elapsed_ns(started);
+            if (!ok) {
                 drop(entry, FinishReason::Cancelled, finished);
                 return InterleavedEvent::Failed;
             }
@@ -140,10 +152,17 @@ public:
             return InterleavedEvent::Progressed;
         }
         StepResult step;
-        if (!slot.session.step(&step, error)) {
+        const auto started = std::chrono::steady_clock::now();
+        const bool ok = slot.session.step(&step, error);
+        // Same rule as prefill: a failed step contributes no time.
+        if (ok) slot.decode_ns += elapsed_ns(started);
+        if (!ok) {
             drop(entry, FinishReason::Cancelled, finished);
             return InterleavedEvent::Failed;
         }
+        // A terminal token is sampled from the current logits and never
+        // decoded; the serial driver counts steps the same way.
+        if (!step.done) ++slot.decode_steps;
         if (on_token_ && !on_token_(entry->first, step)) {
             drop(entry, FinishReason::Cancelled, finished);
             return InterleavedEvent::Cancelled;
@@ -193,6 +212,9 @@ private:
 
         Session<ModelT> session;
         std::vector<std::int32_t> tokens;  // the prompt, owned: outlives the request
+        std::uint64_t prefill_ns = 0;
+        std::uint64_t decode_ns = 0;
+        std::uint32_t decode_steps = 0;
 
         const std::int32_t* prompt() const { return tokens.data(); }
         int prompt_len() const { return static_cast<int>(tokens.size()); }
@@ -224,6 +246,9 @@ private:
             finished->result.tokens = entry->second.session.tokens();
             finished->result.logprobs = entry->second.session.logprobs();
             finished->result.finish_reason = reason;
+            finished->result.prefill_ns = entry->second.prefill_ns;
+            finished->result.decode_ns = entry->second.decode_ns;
+            finished->result.decode_steps = entry->second.decode_steps;
         }
         sessions_.erase(entry);
     }
