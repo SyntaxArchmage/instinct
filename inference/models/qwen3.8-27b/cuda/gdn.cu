@@ -1,6 +1,7 @@
 #include "qwen3.8-27b/cuda/gdn.h"
 
 #include "qwen3.8-27b/error.h"
+#include "qwen3.8-27b/gdn.h"
 
 #include "kernel/cuda/conv1d.h"
 #include "kernel/cuda/gdn_step.h"
@@ -18,39 +19,17 @@ namespace kc = instinct::kernel::cuda;
 using detail::fail;
 using detail::reject;
 
+// The shape comes from the CPU GDN module so the device path and the CPU
+// reference block cannot disagree about it.
 namespace {
-struct GdnDims {
-    int hidden = 0;
-    int d_inner = 0;
-    int head_k_dim = 0;
-    int n_k_heads = 0;
-    int n_v_heads = 0;
-    int conv_kernel = 0;
-    int head_v_dim = 0;
-    int conv_channels = 0;
-    int q_dim = 0;
-};
+using GdnDims = GdnStateShape;
 
 GdnDims gdn_dims(const Config& config) {
-    GdnDims dims;
-    dims.hidden = static_cast<int>(config.embedding_length);
-    dims.d_inner = static_cast<int>(config.ssm_inner_size);
-    dims.head_k_dim = static_cast<int>(config.ssm_state_size);
-    dims.n_k_heads = static_cast<int>(config.ssm_group_count);
-    dims.n_v_heads = static_cast<int>(config.ssm_time_step_rank);
-    dims.conv_kernel = static_cast<int>(config.ssm_conv_kernel);
-    if (dims.d_inner > 0 && dims.n_v_heads > 0) {
-        dims.head_v_dim = dims.d_inner / dims.n_v_heads;
-    }
-    dims.q_dim = dims.head_k_dim * dims.n_k_heads;
-    dims.conv_channels = dims.d_inner + 2 * dims.q_dim;
-    return dims;
+    return gdn_state_shape(config).value_or(GdnDims{});
 }
 
 bool valid_dims(const GdnDims& dims) {
-    return dims.hidden > 0 && dims.d_inner > 0 && dims.head_k_dim > 0 &&
-           dims.n_k_heads > 0 && dims.n_v_heads > 0 && dims.conv_kernel > 0 &&
-           dims.d_inner % dims.n_v_heads == 0 && dims.n_v_heads % dims.n_k_heads == 0;
+    return dims.hidden > 0 && dims.conv_channels > 0;
 }
 }  // namespace
 

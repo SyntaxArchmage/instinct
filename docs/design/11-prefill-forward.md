@@ -324,23 +324,40 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   加锁。`admission/backpressure` 只到"池装不下就拒绝"，没有抢占。
 - **block-level prefix cache** 的簿记层也有 0→1（`inference/src/scheduler/prefix_cache.*`）：
   按 token 的 64-bit FNV-1a 链索引**满 block**（partial tail 永远不进缓存，它属于还在写
-  的序列），`probe` 只报长度（不取引用、不动 LRU，admission 决策用），`take` 取引用并返回
-  block id gather list，未命中在第一个缺口处截断。key 是「到该 block 末尾为止的全部 token」的
+  的序列），`probe` 只报长度（不取引用、不动 LRU，供 executor 决定这次 prompt 能
+  跳过多少 token），`take` 取引用并返回 block id gather list，未命中在第一个缺口处截断。
+  key 是「到该 block 末尾为止的全部 token」的
   链式哈希，碰撞即意味着把别的 prompt 的 KV 交出去；2^-64 与 llama.cpp 的 block cache
   同一量级，先接受。cache 自己持有一份 reference，LRU 按 block 数淘汰；淘汰只放掉
   cache 的引用，被 sequence 用着的 block 仍由 sequence 的 table 保住，
   `~BlockPrefixCache` 释放全部引用。它与 `BlockTable::share_prefix` 是两种东西：后者
   分叉*活*序列并复制 tail，这里共享*死去*、cache 所有、可按 refcount 淘汰的 block。
-- block-level prefix cache 尚未接线到 executor，接线前有三件事要先定：
+- **KV 预算的 model 侧 0→1**（`inference/models/qwen3.8-27b/kv_geometry.*`）：
+  `KvGeometry` 从 `Config` 推出 per-token KV 字节、MTP 每 token 字节、GDN 固定 state
+  字节，`blocks_for_budget` 把字节预算换成整块数（不满一块即 0，调用方应拒绝而不是
+  收下一个存不住的序列）。27B 实测
+  `bytes_per_token == 128 KiB`（16 层 × 4 kv heads × 256 × 2 × 4 B），
+  `gdn_state_bytes == 151 MiB`（48 层 conv ring + recurrent），
+  262144 context 对上本文件记的 32 GiB。这是 scheduler 拿到 `BlockManager` 所需
+  block 数的唯一来源：scheduler 不能 include models/，所以由 model 侧给出一个纯
+  结构体 + 自由函数，而不是反过来让 scheduler 认识模型。
+  尚未接线：`BlockManager` 的 block 数还没由这个预算驱动，`DeviceModelState` 的
+  per-block 地址也还没用上它。
+- block-level prefix cache 尚未接线到 executor，接线前有四件事要先定：
   1. **KV-only**：48 层 GDN 的 recurrent/conv state 是 per-sequence 且不能按 token
      分页，命中只省下 16 层 attention 的 prefill，matched token 仍要 replay 过 GDN。
      是否把 GDN 前缀状态做成 cache 的附属物，还是接受 replay，未定。
   2. **预算独立**：`max_blocks` 与 pool 大小无关；被淘汰但被 live sequence 持有的 block
      仍占池且不再可索引，admission 看不到这部分可回收量。是按池压力触发淘汰，还是
      改 weak-ref/mark-sweep，未定。
-  3. **insert 的时机**：`insert` retain 的是 owner table 里的 id，所以必须在
-     `Sequence::finish` 之前调用；`Scheduler::step()` 自己结束耗尽序列时更需要一个
-     "release into cache" 的显式契约，否则这些 prompt 的 full blocks 静默回池。
+  3. **insert 的时机与位置**：`insert` retain 的是 owner table 里的 id，所以必须在
+     `Sequence::finish` 之前调用，而且必须在 scheduler 侧（executor 手上只有
+     `WorkItem`，既没有 `Sequence*` 也没有 block id），对每个 sequence 都覆盖，
+     不只是 step() 自己结束的那些。
+  4. **adopt 原语**：现在没有任何东西能把 `take` 返回的 block id 装进 `Sequence` 的
+     `BlockTable`——`share_prefix` 只接受活的 table，`append(int)` 只分配新 block。
+     接线前需要一个接收 id 列表、并说明 `prompt_fed_`/offset 如何回填、未命中 tail
+     怎么处理的原语。
 - 其余仍未做：把 block id 接到 `DeviceModelState`（每 block 字节数由模型给）、
   序列增长 seam（现在 admission 一次性预留 prompt+headroom，per-step 分配才能给
   抢占点），以及把 `Scheduler` 接进 server 的 executor 循环。

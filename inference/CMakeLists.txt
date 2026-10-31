@@ -45,6 +45,7 @@ target_link_libraries(instinct_scheduler PRIVATE instinct_warnings)
 
 add_library(instinct_models STATIC
   models/qwen3.8-27b/config.cpp
+  models/qwen3.8-27b/kv_geometry.cpp
   models/qwen3.8-27b/chat_template.cpp
   models/qwen3.8-27b/full_attention.cpp
   models/qwen3.8-27b/swiglu_mlp.cpp
@@ -191,6 +192,10 @@ if(BUILD_TESTING)
     endforeach()
     target_link_libraries(test_cuda_real_model PRIVATE instinct_frontend)
   endif()
+
+  add_executable(test_kv_geometry tests/unit/test_kv_geometry.cpp)
+  target_link_libraries(test_kv_geometry PRIVATE instinct_models instinct_warnings)
+  add_test(NAME models.kv_geometry COMMAND test_kv_geometry)
 
   add_executable(test_qwen38_config tests/unit/test_qwen38_config.cpp)
   target_link_libraries(test_qwen38_config PRIVATE instinct_models instinct_warnings)

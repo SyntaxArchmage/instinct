@@ -8,7 +8,6 @@ namespace instinct::scheduler {
 namespace {
 using detail::refuse;
 using detail::require;
-
 }  // namespace
 
 Scheduler::Scheduler(BlockManager* manager, int prefill_chunk,

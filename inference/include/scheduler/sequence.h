@@ -57,9 +57,10 @@ public:
 
     // Advances past one decode step that produced a token (or was rejected by
     // a stopping condition). `tokens` is how many tokens this step consumed:
-    // 1 for plain decode, more for a verified speculative step. Returns false
-    // when the step would overrun the token budget or the context; the caller
-    // then finishes with the bound it chose (MaxTokens either way).
+    // 1 for plain decode, more for a verified speculative step. False when the
+    // step would overrun the token budget or the context -- which the scheduler
+    // never hands out, so Scheduler::advance treats a false here as a contract
+    // violation rather than a sequence ending.
     bool advance_decode(int tokens);
 
     // Records how the sequence ended and releases its blocks at once: a

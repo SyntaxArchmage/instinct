@@ -1,12 +1,15 @@
 #include "qwen3.8-27b/gdn.h"
 
+#include "error.h"
 #include "qwen3.8-27b/block_utils.h"
 
 #include "kernel/ops.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace instinct::models::qwen38 {
@@ -19,31 +22,50 @@ using instinct::kernel::sigmoid;
 using instinct::kernel::silu;
 using instinct::kernel::softplus;
 
+std::optional<GdnStateShape> gdn_state_shape(const Config& config,
+                                             std::string* error) {
+    GdnStateShape shape;
+    shape.hidden = static_cast<int>(config.embedding_length);
+    shape.d_inner = static_cast<int>(config.ssm_inner_size);
+    shape.head_k_dim = static_cast<int>(config.ssm_state_size);
+    shape.n_k_heads = static_cast<int>(config.ssm_group_count);
+    shape.n_v_heads = static_cast<int>(config.ssm_time_step_rank);
+    shape.conv_kernel = static_cast<int>(config.ssm_conv_kernel);
+    if (shape.hidden <= 0 || shape.d_inner <= 0 || shape.head_k_dim <= 0 ||
+        shape.n_k_heads <= 0 || shape.n_v_heads <= 0 || shape.conv_kernel <= 0 ||
+        shape.d_inner % shape.n_v_heads != 0 ||
+        shape.n_v_heads % shape.n_k_heads != 0) {
+        return detail::reject(error, "invalid GDN configuration");
+    }
+    shape.head_v_dim = shape.d_inner / shape.n_v_heads;
+    shape.q_dim = shape.head_k_dim * shape.n_k_heads;
+    shape.conv_channels = shape.d_inner + 2 * shape.q_dim;
+    shape.window_values = static_cast<std::size_t>(shape.conv_kernel) *
+                          static_cast<std::size_t>(shape.conv_channels);
+    shape.recurrent_values = static_cast<std::size_t>(shape.n_v_heads) *
+                            static_cast<std::size_t>(shape.head_k_dim) *
+                            static_cast<std::size_t>(shape.head_v_dim);
+    return shape;
+}
+
 void gdn_block(const Config& config, const GdnWeights& weights, const float* x, int seq,
                int past, GdnState& state, float* out) {
-    const int hidden = static_cast<int>(config.embedding_length);
-    const int d_inner = static_cast<int>(config.ssm_inner_size);
-    const int head_k_dim = static_cast<int>(config.ssm_state_size);
-    const int n_k_heads = static_cast<int>(config.ssm_group_count);
-    const int n_v_heads = static_cast<int>(config.ssm_time_step_rank);
-    const int conv_kernel = static_cast<int>(config.ssm_conv_kernel);
-
-    if (seq <= 0 || past < 0 || hidden <= 0 || d_inner <= 0 || head_k_dim <= 0 ||
-        n_k_heads <= 0 || n_v_heads <= 0 || conv_kernel <= 0 ||
-        d_inner % n_v_heads != 0 || n_v_heads % n_k_heads != 0) {
+    const auto shape = gdn_state_shape(config);
+    if (seq <= 0 || past < 0 || !shape) {
         throw std::invalid_argument("invalid GDN configuration");
     }
+    const int hidden = shape->hidden;
+    const int d_inner = shape->d_inner;
+    const int head_k_dim = shape->head_k_dim;
+    const int n_k_heads = shape->n_k_heads;
+    const int n_v_heads = shape->n_v_heads;
+    const int conv_kernel = shape->conv_kernel;
+    const int head_v_dim = shape->head_v_dim;
+    const int conv_channels = shape->conv_channels;
+    const int q_dim = shape->q_dim;
 
-    const int head_v_dim = d_inner / n_v_heads;
-    const int conv_channels = d_inner + 2 * n_k_heads * head_k_dim;
-    const int q_dim = head_k_dim * n_k_heads;
-    const std::size_t window_size =
-        static_cast<std::size_t>(conv_kernel) * conv_channels;
-    const std::size_t state_size =
-        static_cast<std::size_t>(n_v_heads) * head_k_dim * head_v_dim;
-
-    state.window.resize(window_size);
-    state.recurrent.resize(state_size);
+    state.window.resize(shape->window_values);
+    state.recurrent.resize(shape->recurrent_values);
     float* window = state.window.data();
     float* recurrent = state.recurrent.data();
 
