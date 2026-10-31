@@ -254,8 +254,9 @@ instinct 走 `POST /generate`（`eos=-1` 关闭 EOS），llama.cpp 走 `POST /co
 （`prompt=[ids]`、`return_tokens=true`、`samplers=["temperature"]`、`temperature=0`、
 `ignore_eos=true`），两侧都关闭 prompt cache。llama.cpp 用 CLI reference 的数值口径
 （`-fa off -ctk f32 -ctv f32`），`-b/-ub` 默认跟随 `--prefill-chunk`，可用
-`--llama-batch` 单独覆盖；llama 侧固定 `-np 1`（与 engine 单序列对齐，避免默认
-多 slot 把 KV cache 成倍放大）。`--llama-kv f16 --llama-fa on` 切到生产配置：pinned
+`--llama-batch` 单独覆盖；默认 `-np 1`（与 engine 单序列对齐，避免默认多 slot 把
+KV cache 成倍放大），`--concurrency N` 时改为 `-np N` 并把 `-c` 乘以 N——llama.cpp
+按 slot 均分 context，不乘就会让每个 slot 只剩 1/N 的预算。`--llama-kv f16 --llama-fa on` 切到生产配置：pinned
 llama.cpp 的 CUDA f32-KV 路径在 ≥4K prompt 上会 CUDA illegal instruction，长
 context 必须用 f16/FA；此时 matched_prefix 只作 sanity check。GPU 由
 `CUDA_VISIBLE_DEVICES` 选择，测量前检查可见 GPU
@@ -278,8 +279,17 @@ OPEN，CI 不用 cross-llama token 相等做 blocking gate（ref-margin 口径�
 SERVER=1 benchmark/setup_llama_cpp.sh
 CUDA_VISIBLE_DEVICES=1 python3 benchmark/harness/server_compare.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
-  --prompt-tokens 64,1024 --max-new-tokens 16 [--stream]
+  --prompt-tokens 64,1024 --max-new-tokens 16 [--stream] [--concurrency 4]
 ```
+
+`--concurrency N` 在顺序 reps 之后给**两侧**各加一条 concurrent leg：第一个 case 的
+N 个 greedy 请求在一条 barrier 后同时发出，记录每请求 wall（median/max）、整个
+burst 的 wall 与 req/s，以及服务端自己报的调度形状（engine 的 `/stats`
+`queue_depth` / `active`；llama-server 的 `/stats` 没有这两个 gauge，因此记为
+`null` 而不是 0）。burst 的 token 流必须与该 leg 顺序请求的流逐 token 相等——
+并发不能让 decode 结果变，这条比"reps 之间可复现"更强；不相等时 readout 直接失败。这是第一次能把"engine 的
+单 FIFO executor 相对 llama 的 continuous batching 贵多少"直接读出来；阈值仍是
+19 的 OPEN。
 
 2026-10-30 H800 GPU 1 的 smoke（warmup=1，1024 prompt）：8 new、reps=1 时
 matched_prefix **8/8**，instinct wall 2.95 s、prefill 363.9 t/s、decode 56.9 t/s；
@@ -294,6 +304,13 @@ TTFT 2.88 s、llama TTFT 0.70 s。两侧 stream 在各自 reps 内 deterministic
 口径，因此 matched_prefix 只作 stream sanity check，不作 gate。`-b/-ub` 未对齐时
 （llama 默认 2048）1K prompt 在第二个 token 就分叉，batch 配置必须与 prefill chunk
 一起记录。
+
+2026-10-31 H800 GPU 1 的 4 并发 smoke（256 prompt、8 new、reps=1、warmup=1）：
+顺序 leg 两侧 matched **8/8**；burst 两侧都与各自顺序流逐 token 相等。
+instinct 4 请求 wall median 2.03 s / max 3.24 s、burst wall 3.24 s（1.23 req/s），
+`/stats` 峰值 queue_depth 3、active 恒 1；llama（`-np 4`）wall median 1.48 s /
+max 1.53 s、burst wall 1.53 s（2.61 req/s）。即 engine 在 4 并发下聚合吞吐约为
+llama 的 47%，且排队几乎全部压在最后一个请求上。
 
 2026-10-30 的长 context smoke（`--llama-kv f16 --llama-fa on`、8 new、reps=1、
 warmup=0）：4K prompt 时 instinct wall 12.51 s、prefill 331.9 t/s、decode 43.1 t/s，

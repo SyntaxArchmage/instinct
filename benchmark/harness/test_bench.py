@@ -1084,10 +1084,52 @@ def make_server_compare(**overrides):
         "stream": False,
         "cases": [{"prompt_tokens": 64, "matched_prefix": 2,
                    "instinct": leg, "llama": leg}],
+        "burst": None,
     }
     readout["match"] = bench.server_compare_match(readout["cases"], 2)
     readout.update(overrides)
     return readout
+
+
+def burst_leg(*walls, peak_active=1, overlap_samples=0, stats_samples=40):
+    """A leg summary built by the producer, so the fixture cannot drift."""
+    return bench.burst_summary(bench.BurstResult(
+        [{"wall_s": wall, "queue_ms": 0.0, "tokens": [1]} for wall in walls],
+        3.0,
+        {"max_depth": 1, "max_active": peak_active,
+         "overlap": overlap_samples, "samples": stats_samples,
+         "supported": peak_active is not None}))
+
+
+class ServerCompareBurstContractTest(unittest.TestCase):
+    @staticmethod
+    def readout(**overrides):
+        return make_server_compare(
+            burst={"instinct": burst_leg(2.0, 3.0),
+                   "llama": burst_leg(1.0, 2.0, peak_active=None)},
+            **overrides)
+
+    def test_burst_is_valid(self):
+        bench.validate_server_compare(self.readout())
+
+    def test_burst_is_required(self):
+        readout = self.readout()
+        del readout["burst"]
+        with self.assertRaises(bench.BenchError):
+            bench.validate_server_compare(readout)
+
+    def test_gauge_less_leg_is_valid(self):
+        # llama-server's /stats has no executor gauges, so those fields are
+        # null -- not zero, which would claim a measurement that was not made.
+        readout = self.readout()
+        readout["burst"]["llama"] = burst_leg(1.0, peak_active=None)
+        bench.validate_server_compare(readout)
+
+    def test_unknown_burst_leg_field_rejected(self):
+        readout = self.readout()
+        readout["burst"]["llama"]["queue_ms"] = 1.0
+        with self.assertRaises(bench.BenchError):
+            bench.validate_server_compare(readout)
 
 
 class ServerCompareMatchTest(unittest.TestCase):
@@ -1147,16 +1189,17 @@ class BurstTokensTest(unittest.TestCase):
 
 
 class SummarizeBurstTest(unittest.TestCase):
-    NO_OVERLAP = {"max_depth": 2, "max_active": 1, "overlap": 0, "samples": 40}
+    NO_OVERLAP = {"max_depth": 2, "max_active": 1, "overlap": 0, "samples": 40,
+                  "supported": True}
 
     @staticmethod
     def sample(queue_ms, wall_s):
-        return {"queue_ms": queue_ms, "wall_s": wall_s}
+        return {"queue_ms": queue_ms, "wall_s": wall_s, "tokens": [1]}
 
     def test_counts_the_queueing_the_client_saw(self):
-        summary = server_bench.summarize_burst(
+        summary = server_bench.summarize_burst(bench.BurstResult(
             [self.sample(0.0, 1.0), self.sample(3.0, 4.0),
-             self.sample(9.0, 10.0)], self.NO_OVERLAP, 12.0)
+             self.sample(9.0, 10.0)], 12.0, self.NO_OVERLAP))
         self.assertEqual(summary["queued"], 2)
         self.assertEqual(summary["max_queue_ms"], 9.0)
         self.assertEqual(summary["queue_ms"]["median"], 3.0)
@@ -1170,10 +1213,22 @@ class SummarizeBurstTest(unittest.TestCase):
 
     def test_reports_overlap_when_active_exceeds_one(self):
         peaks = dict(self.NO_OVERLAP, max_active=2, overlap=1)
-        summary = server_bench.summarize_burst(
-            [self.sample(1.0, 2.0), self.sample(2.0, 3.0)], peaks, 3.0)
+        summary = server_bench.summarize_burst(bench.BurstResult(
+            [self.sample(1.0, 2.0), self.sample(2.0, 3.0)], 3.0, peaks))
         self.assertEqual(summary["overlap_samples"], 1)
         self.assertEqual(summary["peak_active"], 2)
+
+
+class BurstSummaryTest(unittest.TestCase):
+    def test_gauge_less_server_reports_null_not_zero(self):
+        summary = bench.burst_summary(bench.BurstResult(
+            [{"wall_s": 1.0, "queue_ms": None, "tokens": []}], 1.0,
+            {"max_depth": 0, "max_active": 0, "overlap": 0, "samples": 0,
+             "supported": False}))
+        self.assertEqual(summary["wall_s"]["median"], 1.0)
+        self.assertIsNone(summary["peak_active"])
+        self.assertIsNone(summary["stats_samples"])
+        self.assertIsNone(summary["sample_interval_s"])
 
 
 class ScoreBodyTest(unittest.TestCase):

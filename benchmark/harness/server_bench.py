@@ -14,9 +14,7 @@ Example:
 from __future__ import annotations
 
 import argparse
-import socket
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -35,9 +33,6 @@ BURST_PROMPT_START = 200000
 # Mirrors kMaxQueuedGenerations: the server answers 503 past a 16-entry queue,
 # so a wider burst would mix rejections into the readout.
 BURST_MAX_CONCURRENCY = 16
-# The burst reads /stats from one reused connection at this pace; the quantity
-# is a plateau lasting seconds, so this only has to sample it, not trace it.
-BURST_SAMPLE_INTERVAL_S = 0.05
 MAX_SCORE_CONTINUATIONS = bench.MAX_SCORE_CONTINUATIONS
 CACHE_TAGS = ("hit", "prefix", "miss", "uncached", "ineligible")
 # Cache-skipped samples are pure prompt prefill; a miss is dominated by the
@@ -145,97 +140,17 @@ def burst_tokens(base: int, count: int) -> list[str]:
             for index in range(count)]
 
 
-def summarize_burst(samples: list[dict], peaks: dict,
-                    burst_wall_s: float) -> dict:
-    """What the burst measured: latency per request, aggregate throughput, and
-    the queueing that a batched executor would flatten."""
-    queue_ms = [sample["queue_ms"] for sample in samples]
-    wall_s = [sample["wall_s"] for sample in samples]
+def summarize_burst(result: bench.BurstResult) -> dict:
+    """The server readout's additions to the shared burst measurement: the
+    queueing decomposition, which only the engine reports."""
+    queue_ms = [sample["queue_ms"] for sample in result.samples]
     return {
+        **bench.burst_summary(result),
         "queue_ms": bench.median_mad(queue_ms),
         "max_queue_ms": max(queue_ms),
         "queued": sum(1 for value in queue_ms if value > 0),
-        "wall_s": bench.median_mad(wall_s),
-        "burst_wall_s": burst_wall_s,
-        "requests_per_s": len(samples) / burst_wall_s if burst_wall_s else None,
-        "peak_queue_depth": peaks["max_depth"],
-        "peak_active": peaks["max_active"],
-        "overlap_samples": peaks["overlap"],
-        "stats_samples": peaks["samples"],
-        "sample_interval_s": BURST_SAMPLE_INTERVAL_S,
+        "peak_queue_depth": result.peaks["max_depth"],
     }
-
-
-def run_burst(port: int, args, tokens_list: list[str]) -> dict:
-    """Drive `--concurrency` requests at once and watch the queue behind them.
-
-    The executor is a single FIFO, so the interesting readout is not just
-    throughput but the queueing the client sees: one request starts at once,
-    the rest report `queue_ms` growing by roughly one generation each, and
-    /stats sampled during the burst shows queue depth while active stays at 1.
-    `queue_ms` is a decomposition, not a verdict -- batching can cut it while
-    per-request wall and aggregate throughput move independently, and all three
-    are recorded so they can be compared later.
-    """
-    start = threading.Barrier(len(tokens_list))
-    stop = threading.Event()
-    samples: list[dict] = []
-    peaks = {"max_depth": 0, "max_active": 0, "overlap": 0, "samples": 0}
-    errors: list[str] = []
-
-    def sample(sock: socket.socket) -> None:
-        while not stop.is_set():
-            try:
-                stats = bench.json_get_reused(sock, "/stats")
-            except (OSError, bench.BenchError):
-                return  # the server closed the connection out from under us
-            peaks["max_depth"] = max(peaks["max_depth"], stats["queue_depth"])
-            peaks["max_active"] = max(peaks["max_active"], stats["active"])
-            peaks["overlap"] += stats["active"] > 1
-            peaks["samples"] += 1
-            time.sleep(BURST_SAMPLE_INTERVAL_S)
-
-    def drive(tokens: str) -> None:
-        start.wait()  # every request is in flight at once, not staggered
-        started = time.monotonic()
-        try:
-            wall_s, payload = bench.http_json(
-                f"http://127.0.0.1:{port}/generate", args.request_timeout_s,
-                generate_request(args, tokens))
-        except (OSError, bench.BenchError) as error:
-            # A worker thread cannot fail the run; collect and report once.
-            errors.append(f"burst request: {error}")
-            return
-        timings = payload.get("timings") or {}
-        samples.append({"wall_s": wall_s,
-                        "queue_ms": timings.get("queue_ms") or 0.0})
-        spans.append((started, time.monotonic()))
-
-    spans: list[tuple[float, float]] = []
-    stats_sock = socket.create_connection(("127.0.0.1", port),
-                                          timeout=args.request_timeout_s)
-    watcher = threading.Thread(target=sample, name="burst-stats",
-                               args=(stats_sock,), daemon=True)
-    watcher.start()
-    threads = [threading.Thread(target=drive, name=f"burst-{index}",
-                                args=(tokens,), daemon=True)
-               for index, tokens in enumerate(tokens_list)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    stop.set()
-    watcher.join()
-    stats_sock.close()
-    if errors:
-        bench.fail(errors[0], bench.EXIT_PARTIAL)
-    if len(samples) != len(tokens_list):
-        bench.fail(f"burst completed {len(samples)}/{len(tokens_list)} "
-                   "requests", bench.EXIT_PARTIAL)
-    # Barrier release to last completion: the aggregate the burst achieved.
-    burst_wall_s = max(end for _, end in spans) - min(begin for begin, _ in spans)
-    return {"requests": len(tokens_list),
-            "samples": samples, **summarize_burst(samples, peaks, burst_wall_s)}
 
 
 def run_variant(args, cache_tokens: int, cache_entries: int | None,
@@ -370,10 +285,14 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         # independent and runs on the first variant only.
         burst_result = None
         if burst:
-            burst_result = run_burst(
-                port, args, burst_tokens(args.prompt_tokens, args.concurrency))
+            bodies = [generate_request(args, tokens)
+                      for tokens in burst_tokens(args.prompt_tokens,
+                                                 args.concurrency)]
+            result = bench.run_burst(port, bodies, args.request_timeout_s)
+            burst_result = {**summarize_burst(result),
+                            "samples": result.samples}
             total = read_stats(port)["requests"] - initial["requests"]
-            expected = args.requests + burst_result["requests"]
+            expected = args.requests + len(bodies)
             if total != expected:
                 bench.fail(f"observed {total} requests through the burst, "
                            f"expected {expected}", bench.EXIT_PARTIAL)

@@ -20,7 +20,8 @@
     "warmup",
     "stream",
     "cases",
-    "match"
+    "match",
+    "burst"
   ],
   "definitions": {
     "stat": {
@@ -288,6 +289,69 @@
           "type": "string"
         }
       }
+    },
+    "burst_leg": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requests",
+        "wall_s",
+        "burst_wall_s",
+        "requests_per_s",
+        "max_wall_s",
+        "peak_active",
+        "overlap_samples",
+        "stats_samples",
+        "sample_interval_s"
+      ],
+      "properties": {
+        "requests": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "wall_s": {
+          "$ref": "#/definitions/stat"
+        },
+        "burst_wall_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "barrier release to last completion"
+        },
+        "requests_per_s": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "peak_active": {
+          "$ref": "#/definitions/gauge_count"
+        },
+        "overlap_samples": {
+          "$ref": "#/definitions/gauge_count"
+        },
+        "stats_samples": {
+          "$ref": "#/definitions/gauge_count"
+        },
+        "sample_interval_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0,
+          "description": "null when the server exposes no executor gauges, so nothing was sampled"
+        },
+        "max_wall_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "slowest request: the one queued behind every other"
+        }
+      }
+    },
+    "gauge_count": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "null when the server's /stats reports no queue_depth/active gauges (llama-server)"
     }
   },
   "properties": {
@@ -479,6 +543,26 @@
         },
         "deterministic": {
           "type": "boolean"
+        }
+      }
+    },
+    "burst": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "both legs under the same N-at-once burst: wall, aggregate rate, and the server shape behind it",
+      "additionalProperties": false,
+      "required": [
+        "instinct",
+        "llama"
+      ],
+      "properties": {
+        "instinct": {
+          "$ref": "#/definitions/burst_leg"
+        },
+        "llama": {
+          "$ref": "#/definitions/burst_leg"
         }
       }
     }

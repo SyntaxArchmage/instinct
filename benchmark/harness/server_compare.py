@@ -13,6 +13,11 @@ independently with --llama-batch. With --stream both legs are driven over SSE
 and the readout adds time-to-first-token; generated token IDs are still
 compared. Select the GPU with CUDA_VISIBLE_DEVICES.
 
+With --concurrency both legs are also driven through a burst: the same N
+token-ID prompts are released at once on each server, so the readout can show
+what the engine's single FIFO executor costs against llama-server's continuous
+batching. llama-server is started with -np N so it really has N slots.
+
 This is an exploratory readout, not a gate; see docs/design/19-perf-readout.md.
 
 Example:
@@ -135,6 +140,24 @@ def sample_llama_stream(port: int, body: bytes, timeout_s: float) -> dict:
                                         timings.get("predicted_n")))
 
 
+def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
+                    expected: list[int]) -> dict:
+    """The concurrent leg: latency, aggregate rate, and the queueing behind it.
+
+    Every request carries the same greedy prompt, and `expected` is that
+    prompt's sequential stream, so the burst also proves concurrency does not
+    change what is decoded -- not merely that it is reproducible.
+    """
+    if any(len(sample["tokens"]) != max_new_tokens
+           for sample in result.samples):
+        bench.fail("a burst stream is not max_new_tokens long",
+                   bench.EXIT_PARTIAL)
+    if any(sample["tokens"] != expected for sample in result.samples):
+        bench.fail("a burst stream differs from the sequential one",
+                   bench.EXIT_PARTIAL)
+    return bench.burst_summary(result)
+
+
 def summarize(label: str, samples: list[dict],
               max_new_tokens: int) -> dict:
     streams = [sample["tokens"] for sample in samples]
@@ -158,10 +181,13 @@ def summarize(label: str, samples: list[dict],
     }
 
 
-def run_leg(command: list[str], port: int, cases, sampler,
-            log_prefix: str, args) -> tuple[list[list[dict]], str]:
+def run_leg(command: list[str], port: int, cases, sampler, log_prefix: str,
+            args, burst_bodies: list[bytes] | None = None,
+            burst_path: str = "/generate"
+            ) -> tuple[list[list[dict]], dict | None, str]:
     process, log_path = bench.start_server(command, port,
                                            args.startup_timeout_s, log_prefix)
+    burst = None
     try:
         samples = []
         for _, body, warmup_body in cases:
@@ -169,11 +195,18 @@ def run_leg(command: list[str], port: int, cases, sampler,
                 sampler(port, warmup_body, args.request_timeout_s)
             samples.append([sampler(port, body, args.request_timeout_s)
                             for _ in range(args.reps)])
+        if burst_bodies:
+            result = bench.run_burst(port, burst_bodies,
+                                     args.request_timeout_s, burst_path)
+            # The burst repeats the first case's prompt, so its token stream
+            # must equal that case's sequential stream.
+            burst = summarize_burst(result, args.max_new_tokens,
+                                    samples[0][0]["tokens"])
     except bench.BenchError as error:
         bench.fail(f"{error}; {bench.log_tail(log_path)}", error.code)
     finally:
         bench.stop_server(process)
-    return samples, log_path
+    return samples, burst, log_path
 
 
 def llama_build(path: Path, list_devices: bool) -> dict:
@@ -220,6 +253,9 @@ def main(argv=None) -> int:
                              "(default 1)")
     parser.add_argument("--stream", action="store_true",
                         help="drive both legs over SSE and report TTFT")
+    parser.add_argument("--concurrency", type=int, default=0,
+                        help="after the sequential reps, drive this many "
+                             "requests at once on each leg (0 disables)")
     parser.add_argument("--require-match", action="store_true",
                         help="fail when matched_prefix != max-new-tokens")
     parser.add_argument("--ngl", type=int,
@@ -236,6 +272,10 @@ def main(argv=None) -> int:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if args.warmup < 0:
         parser.error("--warmup must be non-negative")
+    if args.concurrency < 0:
+        parser.error("--concurrency must be non-negative")
+    if args.concurrency and args.stream:
+        parser.error("--concurrency drives non-stream requests only")
     if args.llama_batch is not None and args.llama_batch <= 0:
         parser.error("--llama-batch must be positive")
     ngl = args.ngl if args.ngl is not None else (
@@ -285,27 +325,38 @@ def main(argv=None) -> int:
         ]
         instinct_cases = [(case["length"], case["instinct"],
                            case["instinct_warm"]) for case in case_plan]
-        instinct_samples, instinct_log = run_leg(
+        # The burst repeats the first case's prompt on every request, so its
+        # body is that case's own body.
+        instinct_burst = None
+        if args.concurrency:
+            instinct_burst = [case_plan[0]["instinct"]] * args.concurrency
+        instinct_samples, instinct_burst, instinct_log = run_leg(
             instinct_command, instinct_port, instinct_cases,
             sample_instinct_stream if args.stream else sample_instinct,
-            "instinct-server-", args)
+            "instinct-server-", args, instinct_burst)
 
         llama_port = args.port or bench.free_port()
+        # llama.cpp splits -c across slots, so a burst needs the context
+        # budget scaled by the slot count or each sequence gets a fraction.
+        slots = max(args.concurrency, 1)
         llama_command = [
             str(args.llama_server), "-m", str(args.model),
             "-ngl", str(ngl), "-fa", args.llama_fa,
             "-ctk", args.llama_kv, "-ctv", args.llama_kv,
-            "-c", str(context),
-            "-np", "1",
+            "-c", str(context * slots),
+            "-np", str(slots),
             "-b", str(llama_batch), "-ub", str(llama_batch),
             "--host", "127.0.0.1", "--port", str(llama_port),
         ]
         llama_cases = [(case["length"], case["llama"], case["llama_warm"])
                        for case in case_plan]
-        llama_samples, llama_log = run_leg(
+        llama_burst = None
+        if args.concurrency:
+            llama_burst = [case_plan[0]["llama"]] * args.concurrency
+        llama_samples, llama_burst, llama_log = run_leg(
             llama_command, llama_port, llama_cases,
             sample_llama_stream if args.stream else sample_llama,
-            "llama-server-", args)
+            "llama-server-", args, llama_burst, "/completion")
 
         cases = []
         for plan, instinct_reps, llama_reps in zip(case_plan, instinct_samples,
@@ -339,6 +390,8 @@ def main(argv=None) -> int:
             "warmup": args.warmup,
             "stream": args.stream,
             "cases": cases,
+            "burst": ({"instinct": instinct_burst, "llama": llama_burst}
+                      if args.concurrency else None),
         }
         out = args.out or (bench.DEFAULT_RESULTS /
                            f"server-compare-{bench.utc_stamp()}.json")
@@ -356,6 +409,19 @@ def main(argv=None) -> int:
                 print(f"    {name}: wall={wall:.3f}s{timing} "
                       f"prefill={prefill:.1f} t/s decode={decode:.1f} t/s "
                       f"deterministic={leg['streams_deterministic']}")
+        if args.concurrency:
+            burst = result["burst"]
+            for name in ("instinct", "llama"):
+                leg = burst[name]
+                shape = ("no executor gauges" if leg["peak_active"] is None
+                         else f"peak active={leg['peak_active']}, active>1 in "
+                              f"{leg['overlap_samples']}/"
+                              f"{leg['stats_samples']} samples")
+                print(f"  burst: {leg['requests']} at once on {name}: "
+                      f"wall median={leg['wall_s']['median']:.2f}s "
+                      f"max={leg['max_wall_s']:.2f}s "
+                      f"burst wall={leg['burst_wall_s']:.2f}s "
+                      f"({leg['requests_per_s']:.2f} req/s), {shape}")
         # Recorded even when the flag is off: a readout that does not say how
         # far the two legs agreed is not a comparison.
         result["match"] = bench.server_compare_match(cases, args.max_new_tokens)

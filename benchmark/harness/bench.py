@@ -33,6 +33,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -529,6 +530,53 @@ def http_request(url: str, timeout: float, body: bytes | None = None,
     return status, response
 
 
+# How often a concurrent readout samples /stats through one reused connection.
+# The quantity is a plateau lasting seconds, so the cadence only has to sample
+# it, not trace it.
+CONCURRENCY_SAMPLE_INTERVAL_S = 0.05
+# Firing every request on one barrier needs a moment for the last thread to
+# reach it; a wider spread would turn a burst into a stagger.
+CONCURRENCY_BARRIER_TIMEOUT_S = 60
+
+
+class BurstResult(NamedTuple):
+    samples: list[dict]
+    burst_wall_s: float
+    peaks: dict
+
+    @property
+    def wall_s(self) -> dict:
+        return median_mad([sample["wall_s"] for sample in self.samples])
+
+    @property
+    def max_wall_s(self) -> float:
+        """The request that waited behind every other."""
+        return max(sample["wall_s"] for sample in self.samples)
+
+    @property
+    def requests_per_s(self) -> float:
+        return len(self.samples) / self.burst_wall_s
+
+
+# Every concurrent readout records the same measurement; a module adds only the
+# fields its own server can report. A server whose /stats has no executor
+# gauges (llama-server) reports null there rather than zeros, which would claim
+# a measurement that was never made.
+def burst_summary(result: BurstResult) -> dict:
+    shaped = result.peaks["supported"]
+    return {
+        "requests": len(result.samples),
+        "wall_s": result.wall_s,
+        "max_wall_s": result.max_wall_s,
+        "burst_wall_s": result.burst_wall_s,
+        "requests_per_s": result.requests_per_s,
+        "peak_active": result.peaks["max_active"] if shaped else None,
+        "overlap_samples": result.peaks["overlap"] if shaped else None,
+        "stats_samples": result.peaks["samples"] if shaped else None,
+        "sample_interval_s": CONCURRENCY_SAMPLE_INTERVAL_S if shaped else None,
+    }
+
+
 def json_get_reused(sock: socket.socket, path: str) -> dict:
     """GET `path` on an already-open connection and parse the JSON body.
 
@@ -540,6 +588,80 @@ def json_get_reused(sock: socket.socket, path: str) -> dict:
     response = http.client.HTTPResponse(sock)
     response.begin()
     return parse_json_body(response.read(), f"{path} response")
+
+
+# Launches every request at once and samples /stats from one reused connection
+# while they are in flight. Shared by the server_bench readout and the
+# instinct-vs-llama comparison, so both measure concurrency the same way.
+def run_burst(port: int, bodies: list[bytes], request_timeout_s: float,
+              path: str = "/generate") -> BurstResult:
+    start = threading.Barrier(len(bodies), timeout=CONCURRENCY_BARRIER_TIMEOUT_S)
+    stop = threading.Event()
+    samples: list[dict] = []
+    spans: list[tuple[float, float]] = []
+    peaks = {"max_depth": 0, "max_active": 0, "overlap": 0, "samples": 0,
+             "supported": False}
+    errors: list[str] = []
+
+    def sample(sock: socket.socket) -> None:
+        while not stop.is_set():
+            try:
+                stats = json_get_reused(sock, "/stats")
+            except (OSError, BenchError):
+                return  # the server closed the connection out from under us
+            # Another server's /stats has its own shape; only a snapshot with
+            # both executor gauges says anything about how it schedules.
+            peaks["supported"] = ("queue_depth" in stats and "active" in stats)
+            if not peaks["supported"]:
+                return
+            peaks["max_depth"] = max(peaks["max_depth"], stats["queue_depth"])
+            peaks["max_active"] = max(peaks["max_active"], stats["active"])
+            peaks["overlap"] += stats["active"] > 1
+            peaks["samples"] += 1
+            time.sleep(CONCURRENCY_SAMPLE_INTERVAL_S)
+
+    def drive(body: bytes) -> None:
+        try:
+            start.wait()  # every request is in flight at once, not staggered
+        except threading.BrokenBarrierError as error:
+            errors.append(f"burst barrier: {error}")
+            return
+        started = time.monotonic()
+        try:
+            wall_s, payload = http_json(
+                f"http://127.0.0.1:{port}{path}", request_timeout_s, body)
+        except (OSError, BenchError) as error:
+            # A worker thread cannot fail the run; collect and report once.
+            errors.append(f"burst request: {error}")
+            return
+        timings = payload.get("timings") or {}
+        # llama-server reports no queue_ms; only the engine's own readout has
+        # a server-side decomposition to compare.
+        samples.append({"wall_s": wall_s,
+                        "queue_ms": timings.get("queue_ms"),
+                        "tokens": payload.get("tokens") or []})
+        spans.append((started, time.monotonic()))
+
+    stats_sock = socket.create_connection(("127.0.0.1", port),
+                                          timeout=request_timeout_s)
+    watcher = threading.Thread(target=sample, name="burst-stats",
+                               args=(stats_sock,), daemon=True)
+    watcher.start()
+    threads = [threading.Thread(target=drive, name=f"burst-{index}",
+                                args=(body,), daemon=True)
+               for index, body in enumerate(bodies)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    stop.set()
+    watcher.join()
+    stats_sock.close()
+    if errors:
+        fail(errors[0], EXIT_PARTIAL)
+    # Barrier release to last completion: the aggregate the burst achieved.
+    wall_s = max(end for _, end in spans) - min(begin for begin, _ in spans)
+    return BurstResult(samples, wall_s, peaks)
 
 
 # Sends a request (GET when body is None, POST otherwise), checks the status,
