@@ -230,6 +230,27 @@ int main() {
         CHECK(prefixed.front().result.prefill_ns == 0);
         CHECK(manager.free_blocks() == kBlockCount);
 
+        // A client-driven stop is a cancellation, not a model failure: the two
+        // channels a server answers differently (cancelled result vs 5xx). The
+        // result still carries its tokens and timings, and the slot comes back.
+        BlockManager cancelling_manager(kBlockTokens, kBlockCount);
+        Scheduler cancelling_scheduler(&cancelling_manager, kChunk, limits);
+        InterleavedSessions<Model> cancelling(
+            *model, &cancelling_scheduler,
+            [](int, const instinct::frontend::StepResult&) { return false; });
+        CHECK(cancelling.submit(long_request, &submit_error).has_value());
+        InterleavedResult cancelled;
+        int rounds = 0;
+        while (cancelling.active() > 0 && rounds++ < 64) {
+            CHECK(cancelling.run_once(&cancelled) != InterleavedEvent::Failed);
+        }
+        CHECK(cancelling.active() == 0);
+        CHECK(!cancelled.failed);
+        CHECK(cancelled.error.empty());
+        CHECK(cancelled.result.finish_reason == FinishReason::Cancelled);
+        CHECK(cancelled.result.tokens.size() == 1);  // one token, then the sink stopped
+        CHECK(cancelling_manager.free_blocks() == kBlockCount);
+
         // A speculative request is refused rather than silently driven by the
         // wrong decode loop.
         GenerateRequest speculative = long_request;

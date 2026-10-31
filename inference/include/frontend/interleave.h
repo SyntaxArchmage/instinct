@@ -30,6 +30,12 @@ enum class InterleavedEvent {
 struct InterleavedResult {
     int sequence_id = -1;
     GenerateResult result;
+    // The model call failed rather than the sequence ending on its own. A
+    // server must answer 5xx instead of a truncated result, and the scheduler
+    // still releases the blocks (the outcome it records is Cancelled, which is
+    // all its vocabulary offers).
+    bool failed = false;
+    std::string error;  // the model's reason, when failed
 };
 
 // Runs several sessions through a Scheduler so their prompt chunks interleave:
@@ -280,17 +286,29 @@ private:
     // here is the frontend's, which is what a client reads.
     void drop(SlotIterator entry, FinishReason reason,
               InterleavedResult* finished) {
-        scheduler_->finish(entry->first, outcome_of(reason));
-        if (finished != nullptr) {
-            finished->sequence_id = entry->first;
-            finished->result.tokens = entry->second.session.tokens();
-            finished->result.logprobs = entry->second.session.logprobs();
-            finished->result.finish_reason = reason;
-            finished->result.prefill_ns = entry->second.prefill_ns;
-            finished->result.decode_ns = entry->second.decode_ns;
-            finished->result.decode_steps = entry->second.decode_steps;
-        }
+        // The sequence leaves the driver before the scheduler is told: a caller
+        // that reacts to the result (cancel, submit) must not find it still
+        // live, and a rehash of `sessions_` would invalidate `entry`. The
+        // scheduler still owns the blocks, so nothing can reuse them before
+        // finish() below returns them.
+        const int sequence_id = entry->first;
+        const Session<ModelT>& session = entry->second.session;
+        InterleavedResult result;
+        result.sequence_id = sequence_id;
+        result.result.tokens = session.tokens();
+        result.result.logprobs = session.logprobs();
+        result.result.finish_reason = reason;
+        result.result.prefill_ns = entry->second.prefill_ns;
+        result.result.decode_ns = entry->second.decode_ns;
+        result.result.decode_steps = entry->second.decode_steps;
+        // The session's sticky flag is authoritative: a model failure raises it
+        // whatever the caller passed, and its message is the one that was
+        // recorded when the failure happened.
+        result.failed = session.failed();
+        if (result.failed) result.error = session.error();
         sessions_.erase(entry);
+        scheduler_->finish(sequence_id, outcome_of(reason));
+        if (finished != nullptr) *finished = std::move(result);
     }
 
     // A session that ended by itself already has a terminal reason; the
