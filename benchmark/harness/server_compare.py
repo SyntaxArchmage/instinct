@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import subprocess
 import sys
 import time
@@ -192,7 +193,7 @@ def summarize(label: str, samples: list[dict],
 
 def run_leg(command: list[str], port: int, cases, sampler, log_prefix: str,
             args, burst_bodies: list[bytes] | None = None,
-            burst_path: str = "/generate"
+            burst_path: str = "/generate", gauge: str | None = "stats"
             ) -> tuple[list[list[dict]], dict | None, str]:
     process, log_path = bench.start_server(command, port,
                                            args.startup_timeout_s, log_prefix)
@@ -206,11 +207,12 @@ def run_leg(command: list[str], port: int, cases, sampler, log_prefix: str,
                             for _ in range(args.reps)])
         if burst_bodies:
             result = bench.run_burst(port, burst_bodies,
-                                     args.request_timeout_s, burst_path)
+                                     args.request_timeout_s, burst_path,
+                                     gauge)
             # The burst repeats the first case's prompt, so its token stream
             # must equal that case's sequential stream.
-            serial_wall_s = bench.median_mad(
-                [sample["wall_s"] for sample in samples[0]])["median"]
+            serial_wall_s = statistics.median(
+                [sample["wall_s"] for sample in samples[0]])
             burst = summarize_burst(result, args.max_new_tokens,
                                     samples[0][0]["tokens"], serial_wall_s)
     except bench.BenchError as error:
@@ -358,6 +360,12 @@ def main(argv=None) -> int:
             "-c", str(context * slots),
             "-np", str(slots),
             "-b", str(llama_batch), "-ub", str(llama_batch),
+            # The burst reads the executor gauges from /metrics, which is off
+            # by default. --cache-ram 0 turns off llama's RAM prompt cache:
+            # every request already says cache_prompt=false, so the cache could
+            # only pay for a KV save+restore per request, inside the wall time
+            # the burst compares.
+            "--metrics", "--cache-ram", "0",
             "--host", "127.0.0.1", "--port", str(llama_port),
         ]
         llama_cases = [(case["length"], case["llama"], case["llama_warm"])
@@ -368,7 +376,8 @@ def main(argv=None) -> int:
         llama_samples, llama_burst, llama_log = run_leg(
             llama_command, llama_port, llama_cases,
             sample_llama_stream if args.stream else sample_llama,
-            "llama-server-", args, llama_burst, "/completion")
+            "llama-server-", args, llama_burst, "/completion",
+            gauge="metrics")
 
         cases = []
         for plan, instinct_reps, llama_reps in zip(case_plan, instinct_samples,
@@ -428,7 +437,8 @@ def main(argv=None) -> int:
                 shape = ("no executor gauges" if leg["peak_active"] is None
                          else f"peak active={leg['peak_active']}, active>1 in "
                               f"{leg['overlap_samples']}/"
-                              f"{leg['stats_samples']} samples")
+                              f"{leg['stats_samples']} "
+                              f"({leg['gauge_source']} samples)")
                 print(f"  burst: {leg['requests']} at once on {name}: "
                       f"wall median={leg['wall_s']['median']:.2f}s "
                       f"max={leg['max_wall_s']:.2f}s "

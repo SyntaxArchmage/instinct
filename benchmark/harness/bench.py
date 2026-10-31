@@ -542,6 +542,43 @@ CONCURRENCY_BARRIER_TIMEOUT_S = 60
 CONCURRENCY_MAX = 16
 
 
+# The two servers report their executor shape in different places: the engine's
+# /stats JSON has queue_depth/active, while llama-server exposes the same pair
+# only as Prometheus gauges (and only with --metrics). A burst names the source
+# it can read instead of pretending the other one has no shape at all.
+STATS_QUEUE, STATS_ACTIVE = "queue_depth", "active"
+METRIC_PROCESSING = "llamacpp:requests_processing"
+METRIC_DEFERRED = "llamacpp:requests_deferred"
+
+
+def gauge_snapshot(sock: socket.socket, source: str) -> tuple[int, int] | None:
+    """`(queue depth, active)` from one snapshot on an already-open connection.
+
+    None when the body does not carry both gauges: a server that exposes
+    neither says nothing about how it schedules, and zeros would claim a
+    measurement that was never made.
+    """
+    if source == "stats":
+        stats = json_get_reused(sock, "/stats")
+        if STATS_QUEUE not in stats or STATS_ACTIVE not in stats:
+            return None
+        return int(stats[STATS_QUEUE]), int(stats[STATS_ACTIVE])
+    sock.sendall(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    response = http.client.HTTPResponse(sock)
+    response.begin()
+    values = {}
+    for line in response.read().decode("utf-8", "replace").splitlines():
+        name, _, value = line.partition(" ")
+        if name in (METRIC_PROCESSING, METRIC_DEFERRED):
+            try:
+                values[name] = int(float(value))
+            except ValueError:
+                return None
+    if METRIC_PROCESSING not in values or METRIC_DEFERRED not in values:
+        return None
+    return values[METRIC_DEFERRED], values[METRIC_PROCESSING]
+
+
 class BurstResult(NamedTuple):
     samples: list[dict]
     burst_wall_s: float
@@ -562,11 +599,11 @@ class BurstResult(NamedTuple):
 
 
 # Every concurrent readout records the same measurement; a module adds only the
-# fields its own server can report. A server whose /stats has no executor
-# gauges (llama-server) reports null there rather than zeros, which would claim
-# a measurement that was never made.
+# fields its own server can report. A server that exposes no executor gauges
+# reports null there rather than zeros, which would claim a measurement that
+# was never made.
 def burst_summary(result: BurstResult) -> dict:
-    shaped = result.peaks["supported"]
+    shaped = result.peaks["source"] is not None
     return {
         "requests": len(result.samples),
         "wall_s": result.wall_s,
@@ -577,6 +614,7 @@ def burst_summary(result: BurstResult) -> dict:
         "overlap_samples": result.peaks["overlap"] if shaped else None,
         "stats_samples": result.peaks["samples"] if shaped else None,
         "sample_interval_s": CONCURRENCY_SAMPLE_INTERVAL_S if shaped else None,
+        "gauge_source": result.peaks["source"],
     }
 
 
@@ -597,31 +635,32 @@ def json_get_reused(sock: socket.socket, path: str) -> dict:
 # while they are in flight. Shared by the server_bench readout and the
 # instinct-vs-llama comparison, so both measure concurrency the same way.
 def run_burst(port: int, bodies: list[bytes], request_timeout_s: float,
-              path: str = "/generate") -> BurstResult:
+              path: str = "/generate", gauge: str | None = "stats"
+              ) -> BurstResult:
     start = threading.Barrier(len(bodies), timeout=CONCURRENCY_BARRIER_TIMEOUT_S)
     stop = threading.Event()
     samples: list[dict] = []
     spans: list[tuple[float, float]] = []
     peaks = {"max_depth": 0, "max_active": 0, "overlap": 0, "samples": 0,
-             "supported": False}
+             "source": gauge}
     errors: list[str] = []
 
     def sample(sock: socket.socket) -> None:
         while not stop.is_set():
             try:
-                stats = json_get_reused(sock, "/stats")
+                gauges = gauge_snapshot(sock, gauge)
             except (OSError, BenchError):
                 return  # the server closed the connection out from under us
-            # Another server's /stats has its own shape; only a snapshot with
-            # both executor gauges says anything about how it schedules.
-            peaks["supported"] = ("queue_depth" in stats and "active" in stats)
-            if not peaks["supported"]:
+            if gauges is None:
+                peaks["source"] = None
                 return
-            peaks["max_depth"] = max(peaks["max_depth"], stats["queue_depth"])
-            peaks["max_active"] = max(peaks["max_active"], stats["active"])
-            peaks["overlap"] += stats["active"] > 1
+            depth, active = gauges
+            peaks["max_depth"] = max(peaks["max_depth"], depth)
+            peaks["max_active"] = max(peaks["max_active"], active)
+            peaks["overlap"] += active > 1
             peaks["samples"] += 1
-            time.sleep(CONCURRENCY_SAMPLE_INTERVAL_S)
+            if stop.wait(CONCURRENCY_SAMPLE_INTERVAL_S):
+                return
 
     def drive(body: bytes) -> None:
         try:
@@ -645,11 +684,13 @@ def run_burst(port: int, bodies: list[bytes], request_timeout_s: float,
                         "tokens": payload.get("tokens") or []})
         spans.append((started, time.monotonic()))
 
-    stats_sock = socket.create_connection(("127.0.0.1", port),
-                                          timeout=request_timeout_s)
-    watcher = threading.Thread(target=sample, name="burst-stats",
-                               args=(stats_sock,), daemon=True)
-    watcher.start()
+    watcher = None
+    if gauge is not None:
+        stats_sock = socket.create_connection(("127.0.0.1", port),
+                                              timeout=request_timeout_s)
+        watcher = threading.Thread(target=sample, name="burst-gauges",
+                                   args=(stats_sock,), daemon=True)
+        watcher.start()
     threads = [threading.Thread(target=drive, name=f"burst-{index}",
                                 args=(body,), daemon=True)
                for index, body in enumerate(bodies)]
@@ -658,8 +699,9 @@ def run_burst(port: int, bodies: list[bytes], request_timeout_s: float,
     for thread in threads:
         thread.join()
     stop.set()
-    watcher.join()
-    stats_sock.close()
+    if watcher is not None:
+        watcher.join()
+        stats_sock.close()
     if errors:
         fail(errors[0], EXIT_PARTIAL)
     # Barrier release to last completion: the aggregate the burst achieved.

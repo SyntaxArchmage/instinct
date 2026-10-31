@@ -325,8 +325,11 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
 - `server_compare.py --concurrency N` 已把两条腿放到同一个 burst 下，并按各自的
   单请求代价归一化：27B/256-token/8 new/4 并发，instinct burst wall 3.25 s
   （1.23 req/s、**1.01× vs serial**、`active` 恒 1），llama-server（`-np 4`）
-  1.53–2.06 s（1.94–2.62 req/s、**0.76–1.01× vs serial**）；两侧 token 流都与
-  各自顺序流逐 token 相等。`speedup = N × 顺序 wall / burst wall` 是自参照量，
+  1.53–2.06 s（1.21–2.62 req/s、**0.99–1.07× vs serial**）；两侧 token 流都与
+  各自顺序流逐 token 相等。两侧的调度形状现在同量可比：engine 从 `/stats` 的
+  `queue_depth`/`active` 读，llama-server 从 `--metrics` 的
+  `requests_deferred`/`requests_processing` 读，llama 侧 `active` 峰值 4 证实
+  4 个 slot 确实并行。`speedup = N × 顺序 wall / burst wall` 是自参照量，
   不含两侧单请求 prefill 的 ~2.5× 差距，所以跨引擎的裸 req/s 比（~47%）不能读成
   调度收益。未决：speedup 的阈值、以及 llama 侧同一 burst 的波动是 slot 争用还是
   测量噪声，需要重复与 `-np` 扫描才能回答。

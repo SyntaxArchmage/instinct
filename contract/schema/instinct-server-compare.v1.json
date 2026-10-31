@@ -304,7 +304,8 @@
         "peak_active",
         "overlap_samples",
         "stats_samples",
-        "sample_interval_s"
+        "sample_interval_s",
+        "gauge_source"
       ],
       "properties": {
         "requests": {
@@ -341,6 +342,11 @@
         },
         "stats_samples": {
           "$ref": "#/definitions/gauge_count"
+        },
+        "gauge_source": {
+          "type": ["string", "null"],
+          "enum": ["stats", "metrics", null],
+          "description": "where the executor gauges were read: the engine's /stats JSON or llama-server's Prometheus /metrics; null when neither carries them"
         },
         "sample_interval_s": {
           "type": [

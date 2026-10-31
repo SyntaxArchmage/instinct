@@ -284,9 +284,13 @@ CUDA_VISIBLE_DEVICES=1 python3 benchmark/harness/server_compare.py \
 
 `--concurrency N` 在顺序 reps 之后给**两侧**各加一条 concurrent leg：第一个 case 的
 N 个 greedy 请求在一条 barrier 后同时发出，记录每请求 wall（median/max）、整个
-burst 的 wall 与 req/s，以及服务端自己报的调度形状（engine 的 `/stats`
-`queue_depth` / `active`；llama-server 的 `/stats` 没有这两个 gauge，因此记为
-`null` 而不是 0）。burst 的 token 流必须与该 leg 顺序请求的流逐 token 相等——
+burst 的 wall 与 req/s，以及服务端自己报的调度形状。两侧的 gauge 来源不同但语义
+相同：engine 读 `/stats` 的 JSON `queue_depth` / `active`；llama-server 读
+Prometheus `/metrics` 的 `requests_deferred` / `requests_processing`（该端点默认关闭，
+harness 用 `--metrics` 打开）。`gauge_source` 记录实际读的是哪一个；两侧都没有时记
+`null` 而不是 0——0 会假装测过一个形状。同时给 llama-server 加 `--cache-ram 0`：
+所有请求本来就写 `cache_prompt: false`，RAM prompt cache 在这里只会为每个请求付一次
+KV save+restore，正好落在 burst 比较的 wall 里。burst 的 token 流必须与该 leg 顺序请求的流逐 token 相等——
 并发不能让 decode 结果变。另记 `serial_wall_s = N × 该 leg 顺序 wall` 与
 `speedup = serial_wall_s / burst_wall_s`：**每条 leg 对自己的单请求代价归一化**，
 所以它回答的是"并发在这台 server 上买到多少"，而不是把两侧单请求 prefill 的差距
@@ -311,11 +315,11 @@ TTFT 2.88 s、llama TTFT 0.70 s。两侧 stream 在各自 reps 内 deterministic
 顺序 leg 两侧 matched **8/8**；burst 两侧都与各自顺序流逐 token 相等。
 instinct 4 请求 wall median 2.03 s / max 3.25 s、burst wall 3.25 s（1.23 req/s、
 **1.01× vs serial**），三次重复同值；`/stats` 峰值 queue_depth 3、active 恒 1。
-llama（`-np 4`）burst wall 在 1.53–2.06 s 之间波动（1.94–2.62 req/s，
-**0.76–1.01× vs serial**）——4 个 slot 抢同一张卡的 prefill，收益不稳定。
-所以当前能确定的是：engine 并发买不到任何东西（1.01× 与单 FIFO 的预测一致），
-llama 买到的量随 run 波动；两侧聚合吞吐比（~47%）**不能**直接读成调度差距，
-它同时含 ~2.5× 的单请求 prefill 差距。
+llama（`-np 4`）burst wall 在 1.53–3.29 s 之间波动（1.21–2.62 req/s，
+**0.99–1.07× vs serial**），`/metrics` 显示 `active` 峰值 4、22/25 或 51/56 个样本
+`active > 1`——slot 确实在并行执行，但 4 个 slot 抢同一张卡的 prefill+decode，
+聚合吞吐没有随之增长。所以两侧的结论一致且现在**同量可比**：并发本身不提高这台
+机器上的吞吐。速率差异仍不能读成调度差距——它同时含 ~2.5× 的单请求 prefill 差距。
 
 2026-10-30 的长 context smoke（`--llama-kv f16 --llama-fa on`、8 new、reps=1、
 warmup=0）：4K prompt 时 instinct wall 12.51 s、prefill 331.9 t/s、decode 43.1 t/s，

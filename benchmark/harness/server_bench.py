@@ -287,7 +287,9 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                                                  args.concurrency)]
             result = bench.run_burst(port, bodies, args.request_timeout_s)
             burst_result = {**summarize_burst(result),
-                            "samples": result.samples}
+                            "samples": [{"wall_s": sample["wall_s"],
+                                         "queue_ms": sample["queue_ms"]}
+                                        for sample in result.samples]}
             total = read_stats(port)["requests"] - initial["requests"]
             expected = args.requests + len(bodies)
             if total != expected:

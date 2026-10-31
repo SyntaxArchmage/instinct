@@ -1104,8 +1104,45 @@ def burst_leg(*walls, peak_active=1, overlap_samples=0, stats_samples=40):
         3.0,
         {"max_depth": 1, "max_active": peak_active,
          "overlap": overlap_samples, "samples": stats_samples,
-         "supported": peak_active is not None})
+         "source": "stats" if peak_active is not None else None})
     return server_compare.summarize_burst(result, 1, [1], walls[0])
+
+
+class GaugeSnapshotTest(unittest.TestCase):
+    def test_engine_stats_gauges(self):
+        sock = mock.Mock()
+        with mock.patch.object(bench, "json_get_reused",
+                               return_value={"queue_depth": 3, "active": 1}):
+            self.assertEqual(bench.gauge_snapshot(sock, "stats"), (3, 1))
+
+    def test_stats_without_gauges_is_none(self):
+        with mock.patch.object(bench, "json_get_reused",
+                               return_value={"requests": 3}):
+            self.assertIsNone(bench.gauge_snapshot(mock.Mock(), "stats"))
+
+    @staticmethod
+    def exposition(processing, deferred):
+        return (f"# TYPE llamacpp:requests_processing gauge\n"
+                f"llamacpp:requests_processing {processing}\n"
+                f"# TYPE llamacpp:requests_deferred gauge\n"
+                f"llamacpp:requests_deferred {deferred}\n").encode()
+
+    def test_llama_metrics_map_to_the_same_pair(self):
+        # deferred is the queue, processing is what runs: the same pair the
+        # engine publishes, so both legs' overlap counts mean one thing.
+        response = mock.Mock()
+        response.read.return_value = self.exposition(3, 1)
+        with mock.patch.object(bench.http.client, "HTTPResponse",
+                               return_value=response):
+            self.assertEqual(bench.gauge_snapshot(mock.Mock(), "metrics"),
+                             (1, 3))
+
+    def test_metrics_without_the_gauges_is_none(self):
+        response = mock.Mock()
+        response.read.return_value = b"llamacpp:prompt_tokens_seconds 12.0\n"
+        with mock.patch.object(bench.http.client, "HTTPResponse",
+                               return_value=response):
+            self.assertIsNone(bench.gauge_snapshot(mock.Mock(), "metrics"))
 
 
 class ServerCompareBurstContractTest(unittest.TestCase):
@@ -1197,7 +1234,7 @@ class BurstTokensTest(unittest.TestCase):
 
 class SummarizeBurstTest(unittest.TestCase):
     NO_OVERLAP = {"max_depth": 2, "max_active": 1, "overlap": 0, "samples": 40,
-                  "supported": True}
+                  "source": "stats"}
 
     @staticmethod
     def sample(queue_ms, wall_s):
@@ -1231,7 +1268,7 @@ class BurstSummaryTest(unittest.TestCase):
         summary = bench.burst_summary(bench.BurstResult(
             [{"wall_s": 1.0, "queue_ms": None, "tokens": []}], 1.0,
             {"max_depth": 0, "max_active": 0, "overlap": 0, "samples": 0,
-             "supported": False}))
+             "source": None}))
         self.assertEqual(summary["wall_s"]["median"], 1.0)
         self.assertIsNone(summary["peak_active"])
         self.assertIsNone(summary["stats_samples"])
