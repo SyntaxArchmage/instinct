@@ -1,0 +1,262 @@
+#pragma once
+
+#include "frontend/generate.h"
+
+#include "scheduler/scheduler.h"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace instinct::frontend {
+// What one InterleavedSessions::run_once() did.
+enum class InterleavedEvent {
+    Idle,        // nothing admitted is runnable
+    Progressed,  // a prompt chunk was fed or a token was sampled
+    Finished,    // a sequence ended; its result is in the caller's out-param
+    Cancelled,   // the client's cancel predicate or token sink stopped it
+    Failed,      // a model call failed; that sequence was released
+};
+
+// A sequence that reached its end. Its session is already gone from the driver.
+// The GenerateResult is what the serial driver returns too, so a server can
+// serialize or time this path with the same code.
+struct InterleavedResult {
+    int sequence_id = -1;
+    GenerateResult result;
+};
+
+// Runs several sessions through a Scheduler so their prompt chunks interleave:
+// a long prompt no longer holds the model while short requests wait. This is
+// the executor side of the scheduler -- it owns the Sessions (and therefore
+// each sequence's model state), while the Scheduler owns admission, block
+// bookkeeping and which sequence goes next.
+//
+// The scheduler is not thread-safe, so every call here must come from the
+// executor thread. The driver makes one forward call per run_once(), never a
+// batch: interleaving is what a serial backend can offer today.
+//
+// Tokens must be identical to the serial driver (generate_stream): chunking a
+// prompt does not change the KV it produces, so the logits at the end of the
+// prompt, and every greedy token after them, are the same. The test asserts it.
+//
+// Not here yet: speculative decode (the MTP driver owns its own loop and is
+// refused at submit), and the prompt/prefix caches -- reusing a cached prefix
+// would have to arrive as an already-fed sequence, which needs the
+// block-adoption primitive design 11 still lists as OPEN.
+template <typename ModelT>
+class InterleavedSessions {
+public:
+    // Called after each sampled token; returning false cancels that sequence
+    // (a disconnected client). Exceptions propagate.
+    using TokenSink = std::function<bool(int sequence_id, const StepResult&)>;
+    // Checked before each prompt chunk and each decode step, so a disconnect
+    // stops within one chunk instead of after the whole prompt -- the same
+    // granularity GenerateRequest::cancel promises the serial driver.
+    using CancelCheck = std::function<bool(int sequence_id)>;
+
+    // `scheduler` must outlive the driver and must not be driven by anyone else
+    // while it is used here. Requires a non-null scheduler.
+    InterleavedSessions(const ModelT& model, scheduler::Scheduler* scheduler,
+                        TokenSink on_token = {}, CancelCheck cancel = {})
+        : model_(model),
+          scheduler_(scheduler),
+          on_token_(std::move(on_token)),
+          cancel_(std::move(cancel)) {
+        if (scheduler_ == nullptr) {
+            throw std::invalid_argument("interleaved sessions need a scheduler");
+        }
+    }
+
+    // Admits a request: creates its Session and asks the scheduler for a slot.
+    // Returns the sequence id, or nullopt with `error` set and nothing held.
+    // Speculative requests are refused: the MTP driver owns its own decode loop.
+    std::optional<int> submit(const GenerateRequest& request,
+                              const char** error = nullptr) {
+        if (request.speculative) {
+            return refuse(error, "interleaved sessions do not drive MTP");
+        }
+        // The same request contract the serial driver enforces, so a request
+        // generate_stream accepts is not quietly refused here.
+        const std::string message = rejected(request);
+        if (!message.empty()) return refuse(error, message.c_str());
+        auto id = scheduler_->submit(request.prompt_len, request.max_new_tokens,
+                                     static_cast<int>(model_.config().context_length),
+                                     error);
+        if (!id) return std::nullopt;
+        try {
+            // The prompt is copied, not borrowed: the sequence outlives the
+            // caller's request and its chunks are fed across many steps.
+            sessions_.emplace(std::piecewise_construct,
+                              std::forward_as_tuple(*id),
+                              std::forward_as_tuple(model_, request));
+        } catch (const std::exception& exception) {
+            // No block or slot may be left behind for a session that never ran.
+            scheduler_->finish(*id, SequenceOutcome::Cancelled);
+            if (error != nullptr) *error = exception.what();
+            return std::nullopt;
+        }
+        return id;
+    }
+
+    // Performs one unit of work: the next prompt chunk, one decode token, or the
+    // release of a sequence that has ended. On Finished, the caller's `finished`
+    // out-param holds that sequence's result.
+    InterleavedEvent run_once(InterleavedResult* finished = nullptr,
+                              std::string* error = nullptr) {
+        auto item = scheduler_->step();
+        if (!item) return InterleavedEvent::Idle;
+        const auto entry = sessions_.find(item->sequence_id);
+        if (entry == sessions_.end()) {
+            throw std::invalid_argument(
+                "interleaved sessions: scheduler handed out an unknown sequence");
+        }
+        if (cancel_ && cancel_(entry->first)) {
+            drop(entry, FinishReason::Cancelled, finished);
+            return InterleavedEvent::Cancelled;
+        }
+        Slot& slot = entry->second;
+        if (item->kind == scheduler::WorkItem::Kind::Prefill) {
+            const bool last = item->prompt_offset + item->tokens == slot.prompt_len();
+            if (!slot.session.prefill(slot.prompt() + item->prompt_offset,
+                                      item->tokens, last, error)) {
+                drop(entry, FinishReason::Cancelled, finished);
+                return InterleavedEvent::Failed;
+            }
+            // Normally a prefill step cannot end a sequence, but the contract
+            // allows it (a prompt exactly filling the context), so the outcome
+            // is honoured rather than assumed away: discarding it would leave
+            // the session in the map while the scheduler had already freed its
+            // blocks.
+            if (auto outcome = scheduler_->advance(*item, item->tokens)) {
+                drop(entry, finish_reason_of(*outcome), finished);
+                return InterleavedEvent::Finished;
+            }
+            return InterleavedEvent::Progressed;
+        }
+        StepResult step;
+        if (!slot.session.step(&step, error)) {
+            drop(entry, FinishReason::Cancelled, finished);
+            return InterleavedEvent::Failed;
+        }
+        if (on_token_ && !on_token_(entry->first, step)) {
+            drop(entry, FinishReason::Cancelled, finished);
+            return InterleavedEvent::Cancelled;
+        }
+        // The session's own ending is the reason the client asked for, so it
+        // wins: booking the token through advance() and then letting the
+        // scheduler's budget relabel an EOS as MaxTokens would be a lie.
+        if (slot.session.finished()) {
+            drop(entry, slot.session.finish_reason(), finished);
+            return InterleavedEvent::Finished;
+        }
+        // The scheduler's bound can end a sequence instead; it does so in the
+        // call that booked the last reachable token.
+        if (auto outcome = scheduler_->advance(*item, 1)) {
+            drop(entry, finish_reason_of(*outcome), finished);
+            return InterleavedEvent::Finished;
+        }
+        return InterleavedEvent::Progressed;
+    }
+
+    // Releases a sequence early (a client that went away). Unknown ids are a
+    // no-op: a redundant cancel must not throw on a shutdown path.
+    void cancel(int sequence_id) {
+        const auto entry = sessions_.find(sequence_id);
+        if (entry == sessions_.end()) return;
+        drop(entry, FinishReason::Cancelled, nullptr);
+    }
+
+    int active() const { return scheduler_->active(); }
+    bool holds(int sequence_id) const { return sessions_.count(sequence_id) != 0; }
+    // The sequence's session, for readouts only: the caller must not drive it.
+    const Session<ModelT>* find(int sequence_id) const {
+        const auto entry = sessions_.find(sequence_id);
+        return entry == sessions_.end() ? nullptr : &entry->second.session;
+    }
+
+private:
+    // The scheduler's vocabulary stays private to the mapping helpers below; a
+    // public header of the frontend must not hand it to every includer.
+    using SequenceOutcome = scheduler::SequenceOutcome;
+
+    struct Slot {
+        Slot(const ModelT& model, const GenerateRequest& request)
+            : session(model, request.max_new_tokens, request.eos_token,
+                      request.sampling, request.stop_tokens),
+              tokens(request.prompt, request.prompt + request.prompt_len) {}
+
+        Session<ModelT> session;
+        std::vector<std::int32_t> tokens;  // the prompt, owned: outlives the request
+
+        const std::int32_t* prompt() const { return tokens.data(); }
+        int prompt_len() const { return static_cast<int>(tokens.size()); }
+    };
+    using SlotMap = std::unordered_map<int, Slot>;
+    using SlotIterator = typename SlotMap::iterator;
+
+    // Runs the shared request contract and returns its message, so this driver
+    // cannot invent a different reason for the same refusal.
+    static std::string rejected(const GenerateRequest& request) {
+        std::string message;
+        return validate_request(request, &message) ? std::string() : message;
+    }
+
+    static std::optional<int> refuse(const char** error, const char* message) {
+        if (error != nullptr) *error = message;
+        return std::nullopt;
+    }
+
+    // The one place a sequence leaves the driver: the scheduler releases its
+    // blocks under its own vocabulary, the result is handed out when asked for,
+    // and the session (with its model state) is destroyed. The reason recorded
+    // here is the frontend's, which is what a client reads.
+    void drop(SlotIterator entry, FinishReason reason,
+              InterleavedResult* finished) {
+        scheduler_->finish(entry->first, outcome_of(reason));
+        if (finished != nullptr) {
+            finished->sequence_id = entry->first;
+            finished->result.tokens = entry->second.session.tokens();
+            finished->result.logprobs = entry->second.session.logprobs();
+            finished->result.finish_reason = reason;
+        }
+        sessions_.erase(entry);
+    }
+
+    // A session that ended by itself already has a terminal reason; the
+    // scheduler's vocabulary only needs a terminal outcome to release blocks.
+    static SequenceOutcome outcome_of(FinishReason reason) {
+        switch (reason) {
+            case FinishReason::Eos: return SequenceOutcome::Eos;
+            case FinishReason::Stop: return SequenceOutcome::Stop;
+            case FinishReason::Cancelled: return SequenceOutcome::Cancelled;
+            case FinishReason::MaxTokens:
+            case FinishReason::None: return SequenceOutcome::MaxTokens;
+        }
+        return SequenceOutcome::MaxTokens;
+    }
+
+    // The reverse, for a sequence the scheduler ended with its own bound.
+    static FinishReason finish_reason_of(SequenceOutcome outcome) {
+        switch (outcome) {
+            case SequenceOutcome::Eos: return FinishReason::Eos;
+            case SequenceOutcome::Stop: return FinishReason::Stop;
+            case SequenceOutcome::Cancelled: return FinishReason::Cancelled;
+            case SequenceOutcome::MaxTokens:
+            case SequenceOutcome::Running: return FinishReason::MaxTokens;
+        }
+        return FinishReason::MaxTokens;
+    }
+
+    const ModelT& model_;
+    scheduler::Scheduler* scheduler_;
+    TokenSink on_token_;
+    CancelCheck cancel_;
+    SlotMap sessions_;
+};
+}  // namespace instinct::frontend

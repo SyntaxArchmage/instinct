@@ -1,0 +1,209 @@
+#include "frontend/interleave.h"
+
+#include "gguf_fixture.h"
+#include "qwen38_fixture.h"
+#include "scheduler_fixture.h"
+
+#include "frontend/generate.h"
+#include "loader/file.h"
+#include "loader/gguf.h"
+#include "qwen3.8-27b/model.h"
+#include "scheduler/kv_blocks.h"
+#include "scheduler/scheduler.h"
+
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using instinct::frontend::FinishReason;
+using instinct::frontend::GenerateRequest;
+using instinct::frontend::generate;
+using instinct::frontend::InterleavedEvent;
+using instinct::frontend::InterleavedResult;
+using instinct::frontend::InterleavedSessions;
+using instinct::models::qwen38::Config;
+using instinct::models::qwen38::Model;
+using instinct::scheduler::AdmissionLimits;
+using instinct::scheduler::BlockManager;
+using instinct::scheduler::Scheduler;
+using instinct::test::TensorSpec;
+using instinct::test::TempFile;
+using instinct::test::make_file;
+using instinct::test::qwen38_metadata;
+using instinct::test::tiny_config;
+using instinct::test::tiny_model_specs;
+
+namespace {
+
+// Enough blocks for a handful of tiny sequences; the prompt tokens are what
+// matter here, not pool pressure.
+constexpr int kBlockTokens = 4;
+constexpr int kBlockCount = 256;
+constexpr int kChunk = 4;
+
+GenerateRequest request(const std::vector<std::int32_t>& prompt, int max_new_tokens) {
+    GenerateRequest request{};
+    request.prompt = prompt.data();
+    request.prompt_len = static_cast<int>(prompt.size());
+    request.max_new_tokens = max_new_tokens;
+    request.eos_token = -1;
+    request.sampling = instinct::frontend::kGreedySampling;
+    request.prefill_chunk = kChunk;
+    return request;
+}
+
+// Runs the driver until nothing is left, returning the sequences in the order
+// they ended. The round cap makes a stalled loop fail instead of hanging.
+std::vector<InterleavedResult> drain(InterleavedSessions<Model>& driver,
+                                     int rounds = 400) {
+    std::vector<InterleavedResult> finished;
+    while (driver.active() > 0 && rounds-- > 0) {
+        InterleavedResult result;
+        CHECK(driver.run_once(&result) != InterleavedEvent::Failed);
+        if (result.sequence_id >= 0) finished.push_back(result);
+    }
+    CHECK(driver.active() == 0);
+    return finished;
+}
+}  // namespace
+
+int main() {
+    try {
+        const Config config = tiny_config();
+        const std::vector<TensorSpec> specs = tiny_model_specs(config);
+        TempFile temp(make_file(specs, qwen38_metadata(config)));
+        const auto gguf = instinct::loader::parse_gguf(temp.path);
+        CHECK(gguf.has_value());
+        instinct::loader::MappedFile file(temp.path);
+        std::string error;
+        auto model = Model::load(*gguf, file, &error);
+        CHECK(model.has_value());
+
+        // Interleaved generation must produce exactly what the serial driver
+        // does: same prompt, same greedy tokens, same finish reason. That is the
+        // whole claim of chunked prefill -- it changes who runs when, not what
+        // the model computes.
+        std::vector<std::int32_t> long_prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        std::vector<std::int32_t> short_prompt = {11, 12, 13};
+        const GenerateRequest long_request = request(long_prompt, 4);
+        const GenerateRequest short_request = request(short_prompt, 3);
+
+        const auto expected_long = generate(*model, long_request, &error);
+        CHECK(expected_long.has_value());
+        const auto expected_short = generate(*model, short_request, &error);
+        CHECK(expected_short.has_value());
+
+        BlockManager manager(kBlockTokens, kBlockCount);
+        AdmissionLimits limits;
+        limits.max_sequences = 4;
+        limits.min_decode_headroom = 4;
+        Scheduler scheduler(&manager, kChunk, limits);
+
+        std::vector<std::pair<int, std::int32_t>> streamed;
+        InterleavedSessions<Model> driver(
+            *model, &scheduler,
+            [&](int sequence_id, const instinct::frontend::StepResult& step) {
+                streamed.emplace_back(sequence_id, step.token);
+                return true;
+            });
+        const char* submit_error = nullptr;
+        const auto long_id = driver.submit(long_request, &submit_error);
+        const auto short_id = driver.submit(short_request, &submit_error);
+        CHECK(long_id.has_value() && short_id.has_value());
+        CHECK(driver.active() == 2);
+        CHECK(driver.holds(*long_id) && driver.holds(*short_id));
+
+        const std::vector<InterleavedResult> finished = drain(driver);
+        CHECK(finished.size() == 2);
+
+        const InterleavedResult* long_result = nullptr;
+        const InterleavedResult* short_result = nullptr;
+        for (const InterleavedResult& result : finished) {
+            if (result.sequence_id == *long_id) long_result = &result;
+            if (result.sequence_id == *short_id) short_result = &result;
+        }
+        CHECK(long_result != nullptr && short_result != nullptr);
+        CHECK(long_result->result.tokens == expected_long->tokens);
+        CHECK(long_result->result.logprobs == expected_long->logprobs);
+        CHECK(long_result->result.finish_reason == FinishReason::MaxTokens);
+        CHECK(short_result->result.tokens == expected_short->tokens);
+        CHECK(short_result->result.logprobs == expected_short->logprobs);
+        CHECK(short_result->result.finish_reason == FinishReason::MaxTokens);
+
+        // The short prompt finished first even though it arrived second: that
+        // is the interleaving, and it is what a client feels as TTFT.
+        CHECK(finished.front().sequence_id == *short_id);
+
+        // Every sampled token reached the sink, in the order it was emitted.
+        std::vector<std::int32_t> long_tokens;
+        std::vector<std::int32_t> short_tokens;
+        for (const auto& [sequence_id, token] : streamed) {
+            (sequence_id == *long_id ? long_tokens : short_tokens).push_back(token);
+        }
+        CHECK(long_tokens == expected_long->tokens);
+        CHECK(short_tokens == expected_short->tokens);
+
+        // The pool came back whole: a finished sequence holds no KV.
+        CHECK(manager.free_blocks() == kBlockCount);
+
+        // Cancelling releases a live sequence immediately and is idempotent, so
+        // a redundant cancel on a shutdown path cannot throw.
+        const auto cancelled_id = driver.submit(long_request, &submit_error);
+        CHECK(cancelled_id.has_value());
+        CHECK(driver.active() == 1);
+        CHECK(driver.find(*cancelled_id) != nullptr);
+        driver.cancel(*cancelled_id);
+        CHECK(driver.active() == 0);
+        CHECK(!driver.holds(*cancelled_id));
+        driver.cancel(*cancelled_id);  // no-op
+        CHECK(manager.free_blocks() == kBlockCount);
+
+        // Admission refusal is atomic and surfaces through the error channel.
+        BlockManager tight(kBlockTokens, 2);  // 8 tokens only
+        Scheduler cramped(&tight, kChunk, limits);
+        InterleavedSessions<Model> small(*model, &cramped);
+        const auto refused = small.submit(long_request, &submit_error);
+        CHECK(!refused.has_value());
+        CHECK(std::string(submit_error) == "kv pool exhausted");
+        CHECK(tight.free_blocks() == 2);
+        CHECK(small.active() == 0);
+
+        // The cancel predicate is consulted before each chunk and step, so a
+        // disconnect during a long prefill stops within one chunk.
+        int checked = 0;
+        InterleavedSessions<Model> watching(
+            *model, &scheduler, {},
+            [&checked](int) {
+                ++checked;
+                // Let the first sequence finish, then cancel everything.
+                return checked > 8;
+            });
+        CHECK(watching.submit(long_request, &submit_error).has_value());
+        CHECK(watching.submit(short_request, &submit_error).has_value());
+        std::vector<InterleavedResult> cancelled_results;
+        for (int rounds = 0; watching.active() > 0 && rounds < 200; ++rounds) {
+            InterleavedResult result;
+            watching.run_once(&result);
+            if (result.sequence_id >= 0) cancelled_results.push_back(result);
+        }
+        CHECK(checked > 8);  // the predicate really gated the work
+        CHECK(cancelled_results.size() >= 1);  // at least one ended as cancelled
+        CHECK(watching.active() == 0);
+        CHECK(manager.free_blocks() == kBlockCount);
+
+        // A speculative request is refused rather than silently driven by the
+        // wrong decode loop.
+        GenerateRequest speculative = long_request;
+        speculative.speculative = true;
+        const auto rejected = small.submit(speculative, &submit_error);
+        CHECK(!rejected.has_value());
+        CHECK(std::string(submit_error).find("MTP") != std::string::npos);
+    } catch (const std::exception& failure) {
+        std::cerr << "FAILED: " << failure.what() << '\n';
+        return 1;
+    }
+    std::cout << "interleaved sessions tests passed\n";
+    return 0;
+}

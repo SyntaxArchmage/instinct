@@ -69,6 +69,14 @@ add_library(instinct_frontend INTERFACE)
 target_include_directories(instinct_frontend INTERFACE include)
 target_link_libraries(instinct_frontend INTERFACE instinct_runtime)
 
+# The interleaving executor is frontend code that drives the scheduler
+# (include/frontend/interleave.h). A separate target so the plain frontend
+# library does not drag the scheduler into every consumer: whoever includes the
+# header links this instead.
+add_library(instinct_interleave INTERFACE)
+target_include_directories(instinct_interleave INTERFACE include)
+target_link_libraries(instinct_interleave INTERFACE instinct_frontend instinct_scheduler)
+
 # Engine binaries embed the commit they were built from (and whether that tree
 # was clean) so the readout gate can refuse a stale binary instead of
 # attributing its numbers to HEAD. The stamp target runs on every build but
@@ -233,6 +241,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_generate PRIVATE instinct_frontend instinct_models
                         instinct_warnings)
   add_test(NAME frontend.generate COMMAND test_generate)
+
+  add_executable(test_interleave tests/unit/test_interleave.cpp)
+  target_link_libraries(test_interleave PRIVATE instinct_interleave instinct_models
+                        instinct_warnings)
+  add_test(NAME frontend.interleave COMMAND test_interleave)
 
   add_executable(test_http tests/unit/test_http.cpp)
   target_link_libraries(test_http PRIVATE instinct_frontend instinct_warnings)
