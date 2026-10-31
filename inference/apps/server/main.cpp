@@ -866,11 +866,17 @@ std::function<bool()> make_cancel(std::shared_ptr<ResponseWriter> writer,
 template <typename Timings>
 inline Timings make_prompt_timings(std::size_t prompt_len, std::uint32_t cache_n,
                                    std::uint64_t queue_ns,
-                                   std::uint64_t acquire_ns) {
+                                   std::uint64_t acquire_ns,
+                                   bool forwarded = true) {
     Timings timings;
     timings.cache_n = cache_n;
     timings.queue_ns = queue_ns;
-    timings.prompt_n = static_cast<std::uint32_t>(prompt_len) - cache_n;
+    // A cancelled prompt was never forwarded, and cache_n stays 0 because no
+    // cached prefix was adopted either: both counts describe work that did not
+    // happen, so they report 0 rather than the request's full length.
+    timings.prompt_n = forwarded
+                           ? static_cast<std::uint32_t>(prompt_len) - cache_n
+                           : 0;
     timings.prompt_ns = acquire_ns;
     return timings;
 }
@@ -963,8 +969,15 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
             (void)writer->send(make_error(500, error, keep_alive));
             return;
         }
-        const auto timings = make_timings(query.tokens.size(), acquired.reused_tokens,
-                                          queue_ns, acquire_ns, *results);
+        // Same rule as /generate: a prompt cancelled before it was scored
+        // forwarded nothing, so its timings must not claim the whole prompt.
+        const bool forwarded = !results->empty() && !results->front().cancelled;
+        const auto timings =
+            forwarded
+                ? make_timings(query.tokens.size(), acquired.reused_tokens,
+                               queue_ns, acquire_ns, *results)
+                : make_prompt_timings<instinct::frontend::ScoreTimings>(
+                      query.tokens.size(), 0, queue_ns, acquire_ns, false);
         counters.finish_samples(*results);
         if (peer_abandoned(writer, server_stopping)) return;
         const std::string body =
@@ -1017,7 +1030,9 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     (void)writer->send(make_error(500, error, keep_alive));
                     return;
                 }
-                if (outcome == instinct::frontend::PrefillOutcome::Cancelled) {
+                const bool cancelled_before_prefill =
+                    outcome == instinct::frontend::PrefillOutcome::Cancelled;
+                if (cancelled_before_prefill) {
                     results = std::vector<instinct::frontend::GenerateResult>(
                         static_cast<std::size_t>(query.samples),
                         instinct::frontend::cancelled_result());
@@ -1026,9 +1041,14 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                         model, request, query.samples, &error, source);
                 }
                 if (results) {
-                    timings = make_timings(query.tokens.size(),
-                                           acquired.reused_tokens, queue_ns,
-                                           acquire_ns, *results);
+                    timings = cancelled_before_prefill
+                                  ? make_prompt_timings<
+                                        instinct::frontend::RequestTimings>(
+                                        query.tokens.size(), 0, queue_ns,
+                                        acquire_ns, false)
+                                  : make_timings(query.tokens.size(),
+                                                 acquired.reused_tokens, queue_ns,
+                                                 acquire_ns, *results);
                 }
             } else {
                 results = instinct::frontend::generate_samples(
