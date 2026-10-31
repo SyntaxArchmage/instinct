@@ -154,8 +154,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   执行的 task 数，含尚未结束的）、`speculative_generations`（其中 speculative=1 的
   子集，task 级）、`speculative_drafts` / `speculative_accepted`（已返回 result 中的
   MTP draft 尝试/接受数；当前 K=1，每个 attempt 是一个 draft token，accepted 表示该
-  token 与主模型 argmax 一致，accept rate = accepted/drafts；失败/取消的 task 不贡献，
-  所以它们不是 `generations` 的子集）、`prefill_cache_hits` /
+  token 与主模型 argmax 一致，accept rate = accepted/drafts；失败/取消的 task 不贡献
+  （响应无法投递也同样撤回），所以它们不是 `generations` 的子集）、`prefill_cache_hits` /
   `prefill_cache_prefix_hits`（其中 cached prompt 是请求前缀的子集）、
   `prefill_cache_reused_tokens`（命中的 cached prompt token 数，exact/prefix 都计）、
   `prefill_cache_misses`（`/generate` 与 `/score` 的 prompt cache 尝试，定义见下文；
@@ -348,8 +348,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - 静态响应（health/stats/400/404/405/parse-time 503）由 handler thread 通过 `send_response`
   直接写；generation 的 JSON/SSE 由 per-response `ResponseWriter`（1 MiB 有界输出队列，
   writer 跑在 handler thread 上）发送。慢客户端只阻塞自己的 writer，不阻塞 FIFO 队首；
-  缓冲或单条消息超过 1 MiB 时 `send` 返回 false，generation 记为 cancelled
-  （backpressure）。响应头按 keep-alive 选择 `Connection: keep-alive|close`，SSE 固定
+  缓冲或单条消息超过 1 MiB 时 `send` 返回 false：非流式响应此时回 `413` 并记 `failed`
+  （连同它的 token/draft 计数一并撤回——客户端从未收到那段输出），流式响应本就在逐帧
+  发送，超限停止后续帧并记 cancelled。`send` 的 false 同时覆盖「对端已死」，那种情况
+  客户端已不在，只留 EOF。响应头按 keep-alive 选择 `Connection: keep-alive|close`，SSE 固定
   close。每个 accepted fd 由一个 `ClientConnection` 独占，`ConnectionRegistry` 持有其
   unique_ptr；handler thread 只借用，结束时 `remove()`（析构并 close 在锁外进行），
   `wait_idle()` 返回即所有 fd 已关闭。`SO_SNDTIMEO` 30 s 是单次 send 的上限。
@@ -431,7 +433,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - Session 是 frontend 的 single-sequence facade；M4 scheduler 负责多 sequence 调度与
   block manager，`ModelState` ownership 何时迁移到 runtime allocator 见 OPEN。
 - callback 是同步的；输出先进入 per-connection 队列，慢客户端只会拖住自己的 writer。
-  超过 1 MiB 时 generation 被 cancel（backpressure），不做无限缓冲。
+  超过 1 MiB 时不做无限缓冲：非流式回 `413`/`failed`，流式停止后续帧并记 cancelled。
 - 取消粒度为 prefill chunk 与 decode step：客户端 FIN（`poll` 的 `POLLRDHUP`）通过
   `GenerateRequest::cancel` 在每个 chunk/step 前被检查，长 prompt 最多再跑完当前
   128-token chunk。半关闭（`shutdown(SHUT_WR)`）按断连处理，客户端需保留读端直到

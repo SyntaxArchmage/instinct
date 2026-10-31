@@ -724,6 +724,9 @@ public:
 
     ~GenerationStats() {
         stats_->generated_tokens.fetch_add(generated_, std::memory_order_relaxed);
+        stats_->speculative_drafts.fetch_add(drafts_, std::memory_order_relaxed);
+        stats_->speculative_accepted.fetch_add(accepted_,
+                                               std::memory_order_relaxed);
         switch (outcome_) {
             case Outcome::Completed:
                 stats_->completed.fetch_add(1, std::memory_order_relaxed);
@@ -739,13 +742,13 @@ public:
 
     // Records one result and returns whether it was cancelled. Generated
     // tokens accumulate across group samples; a cancelled sample is sticky.
+    // The counters themselves are published once, from the destructor, so
+    // reject() can still withdraw them.
     bool finish(const instinct::frontend::GenerateResult& result) {
         generated_ += result.tokens.size();
         if (result.speculative) {
-            stats_->speculative_drafts.fetch_add(result.speculative->drafts,
-                                                 std::memory_order_relaxed);
-            stats_->speculative_accepted.fetch_add(result.speculative->accepted,
-                                                   std::memory_order_relaxed);
+            drafts_ += result.speculative->drafts;
+            accepted_ += result.speculative->accepted;
         }
         const bool cancelled =
             result.finish_reason == instinct::frontend::FinishReason::Cancelled;
@@ -757,6 +760,18 @@ public:
         return cancelled;
     }
 
+    // The work finished but its response can never be delivered (a body over
+    // the writer buffer, say). Counting it completed would claim a response the
+    // client never got, and dropping it entirely would remove it from the
+    // reconciliation identity -- so it is counted failed, with the token and
+    // draft counters withdrawn too: they describe work the client never saw.
+    void reject() {
+        generated_ = 0;
+        drafts_ = 0;
+        accepted_ = 0;
+        outcome_ = Outcome::Failed;
+    }
+
     void finish_samples(const std::vector<instinct::frontend::GenerateResult>& results) {
         for (const auto& result : results) (void)finish(result);
     }
@@ -766,6 +781,8 @@ private:
 
     ServerStats* stats_;
     std::size_t generated_ = 0;
+    std::uint64_t drafts_ = 0;
+    std::uint64_t accepted_ = 0;
     Outcome outcome_ = Outcome::Failed;
 };
 
@@ -807,6 +824,9 @@ public:
         scored_ = scored;
         outcome_ = cancelled ? Outcome::Cancelled : Outcome::Completed;
     }
+
+    // The scored work finished but its response can never be delivered.
+    void reject() { outcome_ = Outcome::Failed; }
 
 private:
     enum class Outcome { Completed, Cancelled, Failed };
@@ -951,8 +971,14 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
             results->size() > 1
                 ? instinct::frontend::json_score_results(*results, timings)
                 : instinct::frontend::json_score_result(results->front(), timings);
-        (void)writer->send(
-            make_response(200, "application/json", body, keep_alive));
+        // Same rule as /generate: a body the writer cannot buffer never reaches
+        // the client, so the task is counted failed rather than completed.
+        if (!writer->send(make_response(200, "application/json", body,
+                                        keep_alive))) {
+            counters.reject();
+            (void)writer->send(make_error(
+                413, "response exceeds the connection buffer", keep_alive));
+        }
     } catch (const std::exception& exception) {
         (void)writer->send(make_error(500, exception.what(), keep_alive));
     }
@@ -1022,8 +1048,15 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     ? instinct::frontend::json_generate_results(*results, timings)
                     : instinct::frontend::json_generate_result(results->front(),
                                                                timings);
-            (void)writer->send(make_response(200, "application/json", body,
-                                             keep_alive));
+            // The writer buffer is the response's one chance: a body over it can
+            // never be sent, so the work is counted failed instead of completed
+            // and the client gets a status it can act on.
+            if (!writer->send(make_response(200, "application/json", body,
+                                            keep_alive))) {
+                counters.reject();
+                (void)writer->send(make_error(
+                    413, "response exceeds the connection buffer", keep_alive));
+            }
             return;
         }
 
