@@ -251,6 +251,38 @@ int main() {
         CHECK(cancelled.result.tokens.size() == 1);  // one token, then the sink stopped
         CHECK(cancelling_manager.free_blocks() == kBlockCount);
 
+        // The prompt sink fires exactly once per sequence, at the moment the prompt is
+        // complete and nothing has been generated yet -- the only state a prompt
+        // cache can clone. Firing later would hand it a state with a token in it.
+        BlockManager prompt_manager(kBlockTokens, kBlockCount);
+        Scheduler prompt_scheduler(&prompt_manager, kChunk, limits);
+        std::vector<int> prompt_ids;
+        std::vector<std::pair<int, int>> prompt_shapes;  // id -> generated count
+        InterleavedSessions<Model> prompting(
+            *model, &prompt_scheduler, {}, {},
+            [&](int sequence_id) {
+                prompt_ids.push_back(sequence_id);
+                const auto* session = prompting.find(sequence_id);
+                CHECK(session != nullptr);
+                prompt_shapes.emplace_back(sequence_id, session->generated());
+                CHECK(session->position() > 0);
+            });
+        CHECK(prompting.submit(long_request, &submit_error).has_value());
+        CHECK(prompting.submit(short_request, &submit_error).has_value());
+        int prompt_rounds = 0;
+        while (prompting.active() > 0 && prompt_rounds++ < 400) {
+            InterleavedResult ignored_result;
+            (void)prompting.run_once(&ignored_result);
+        }
+        CHECK(prompt_ids.size() == 2);
+        CHECK(prompt_shapes.size() == 2);
+        for (const auto& [sequence_id, generated] : prompt_shapes) {
+            CHECK(generated == 0);  // a cache-valid source has produced nothing
+            (void)sequence_id;
+        }
+        CHECK(prompt_ids[0] != prompt_ids[1]);
+        CHECK(prompt_manager.free_blocks() == kBlockCount);
+
         // A speculative request is refused rather than silently driven by the
         // wrong decode loop.
         GenerateRequest speculative = long_request;

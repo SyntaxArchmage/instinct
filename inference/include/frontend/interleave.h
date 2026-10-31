@@ -69,6 +69,12 @@ public:
     // Called after each sampled token; returning false cancels that sequence
     // (a disconnected client). Exceptions propagate.
     using TokenSink = std::function<bool(int sequence_id, const StepResult&)>;
+    // Called once, after the sequence's last prompt chunk is fed and before its
+    // first token is sampled. At that instant the session is a completed prompt
+    // with nothing generated -- the only shape a prompt cache accepts -- so the
+    // server clones it into the cache here. Polling cannot do this: the next
+    // step() generates a token and the state stops being a valid source.
+    using PromptSink = std::function<void(int sequence_id)>;
     // Checked before each prompt chunk and each decode step, so a disconnect
     // stops within one chunk instead of after the whole prompt -- the same
     // granularity GenerateRequest::cancel promises the serial driver.
@@ -77,11 +83,13 @@ public:
     // `scheduler` must outlive the driver and must not be driven by anyone else
     // while it is used here. Requires a non-null scheduler.
     InterleavedSessions(const ModelT& model, scheduler::Scheduler* scheduler,
-                        TokenSink on_token = {}, CancelCheck cancel = {})
+                        TokenSink on_token = {}, CancelCheck cancel = {},
+                        PromptSink on_prompt = {})
         : model_(model),
           scheduler_(scheduler),
           on_token_(std::move(on_token)),
-          cancel_(std::move(cancel)) {
+          cancel_(std::move(cancel)),
+          on_prompt_(std::move(on_prompt)) {
         if (scheduler_ == nullptr) {
             throw std::invalid_argument("interleaved sessions need a scheduler");
         }
@@ -198,6 +206,9 @@ public:
                 drop(entry, finish_reason_of(*outcome), finished);
                 return InterleavedEvent::Finished;
             }
+            // The prompt is complete and the sequence is still live: this is
+            // the one instant its state is a cache-valid source.
+            if (last && on_prompt_) on_prompt_(entry->first);
             return InterleavedEvent::Progressed;
         }
         StepResult step;
@@ -340,6 +351,7 @@ private:
     scheduler::Scheduler* scheduler_;
     TokenSink on_token_;
     CancelCheck cancel_;
+    PromptSink on_prompt_;
     SlotMap sessions_;
 };
 }  // namespace instinct::frontend
