@@ -11,19 +11,41 @@ namespace instinct::scheduler {
 // executor feeds prompt tokens for Prefill (`tokens` of them, starting at
 // `prompt_offset`) or runs `tokens` decode steps' worth of KV for Decode, then
 // calls Scheduler::advance(). The scheduler never calls a model itself.
+//
+// A WorkItem describes one sequence, and `step()` returns one at a time: this
+// is a serial chunk scheduler, not a batched one. It decouples a long prompt
+// from the executor (the prompt is sliced, so other sequences take turns), but
+// a forward call still serves one sequence. Batching would make `step()`
+// return a token-budgeted group instead; until a backend can serve a group,
+// the extra shape would only be a lie in the API.
 struct WorkItem {
     enum class Kind { Prefill, Decode };
-    int sequence = 0;
+    int sequence_id = -1;
     Kind kind = Kind::Prefill;
     int tokens = 0;         // prompt tokens to feed, or decode tokens consumed
-    int prompt_offset = 0;  // where the chunk starts within the prompt
+    // Where the chunk starts within the prompt. The caller knows the prompt
+    // length it submitted, so "this chunk completes the prompt" -- and
+    // therefore that it must ask for logits -- is a comparison against that.
+    int prompt_offset = 0;
 };
 
 // Admission, selection and completion for several sequences sharing one block
 // pool. Selection is round-robin over whatever is runnable, so one long prompt
 // cannot hold the executor while short requests wait -- that interleaving is
-// the whole point of chunked prefill, and it is only bookkeeping, so it is
+// what makes chunked prefill worth doing, and it is only bookkeeping, so it is
 // testable without a model.
+//
+// Round-robin equalizes turns, not work: a prefill chunk and a decode step cost
+// very different amounts. That is the right first policy (it is what produces
+// the interleaving above), but it means a decode-only sequence waits a whole
+// prefill chunk when its turn comes after one. A policy seam -- token budget
+// per step, prefill-vs-decode priority -- belongs to the batching change.
+//
+// Thread model: not thread-safe, and every call must happen on the executor
+// thread. Admission happens on the connection thread today; wiring this in
+// means admission has to arrive on the executor too (the server's TaskQueue
+// mutex is where that boundary already lives), not a lock added around this
+// class.
 class Scheduler {
 public:
     // `prefill_chunk` caps how many prompt tokens one step feeds.
@@ -35,17 +57,24 @@ public:
     std::optional<int> submit(int prompt_length, int max_new_tokens,
                               int context_length, const char** error = nullptr);
 
-    // The next unit of work, or nullopt when nothing is runnable. A sequence
-    // admitted with a fully fed prompt decodes; one still prefilling is fed
-    // its next chunk.
+    // The next unit of work, or nullopt when nothing is runnable.
     std::optional<WorkItem> step();
 
-    // Records that the executor did `tokens` for `id` (the WorkItem's count).
-    // False when the step would overrun the sequence's budget or context; the
-    // caller then finishes it.
-    bool advance(int id, int tokens);
+    // Records that the executor did `tokens` for the item step() handed out. The
+    // item is the contract: the scheduler refuses a count larger than the item's
+    // own, and refuses an item whose kind no longer matches the sequence's phase
+    // (a prefill step reported after the prompt already completed, say).
+    //
+    // Returns nullopt while the sequence has work left, and the outcome when
+    // this step was its last -- in which case the sequence is already gone from
+    // the set and its blocks are back in the pool, and the caller only has a
+    // session and a response left to close. A step that would overrun the
+    // budget or the context throws: a caller that reports what step() handed
+    // out never produces one.
+    std::optional<SequenceOutcome> advance(const WorkItem& item, int tokens);
 
-    // Ends a sequence and releases its blocks.
+    // Ends a sequence and releases its blocks. Only a terminal outcome is
+    // accepted (not Running).
     void finish(int id, SequenceOutcome outcome);
 
     // Forks the fully prefed `source` into a new sequence that continues from
@@ -59,6 +88,9 @@ private:
     int index_of(int id) const;
     int add(Sequence sequence);
     std::optional<WorkItem> work_for(Sequence& sequence);
+    // Shared removal: finish the outcome, swap the last one in, clamp the
+    // cursor. Invalidates every Sequence* the caller holds.
+    void remove_at(std::size_t index, SequenceOutcome outcome);
 
     BlockManager* manager_;
     int prefill_chunk_;

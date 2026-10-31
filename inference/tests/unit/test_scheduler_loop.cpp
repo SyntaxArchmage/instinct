@@ -23,14 +23,17 @@ AdmissionLimits limits(int sequences, int headroom = 4) {
     return result;
 }
 
-// Drain every runnable step in the order the executor would run them.
+// Drain every runnable step in the order the executor would run them, stopping
+// when the last sequence reports that it is done.
 std::vector<WorkItem> drain(Scheduler& scheduler, int rounds = 100) {
     std::vector<WorkItem> order;
     while (rounds-- > 0) {
         auto item = scheduler.step();
         if (!item) break;
         order.push_back(*item);
-        CHECK(scheduler.advance(item->sequence, item->tokens));
+        // An ending can only be the last step of one sequence's run.
+        const auto outcome = scheduler.advance(*item, item->tokens);
+        if (outcome) CHECK(scheduler.find(item->sequence_id) == nullptr);
     }
     return order;
 }
@@ -39,7 +42,7 @@ std::vector<WorkItem> drain(Scheduler& scheduler, int rounds = 100) {
 int step_index(const std::vector<WorkItem>& order, int sequence,
                WorkItem::Kind kind) {
     for (std::size_t i = 0; i < order.size(); ++i) {
-        if (order[i].sequence == sequence && order[i].kind == kind) {
+        if (order[i].sequence_id == sequence && order[i].kind == kind) {
             return static_cast<int>(i);
         }
     }
@@ -59,20 +62,30 @@ void check_chunked_prefill_interleaves() {
     const std::vector<WorkItem> order = drain(scheduler);
     // 20-token prompt = 5 chunks, 4-token prompt = 1 chunk, 2 decode steps each.
     CHECK(order.size() == 5 + 1 + 2 + 2);
-    CHECK(order[0].sequence == long_id && order[1].sequence == short_id);
+    CHECK(order[0].sequence_id == long_id && order[1].sequence_id == short_id);
+    // "This chunk completes the prompt" is a comparison against the length the
+    // caller submitted, so each sequence has exactly one chunk that reaches it.
+    int completions = 0;
+    for (const WorkItem& item : order) {
+        if (item.prompt_offset + item.tokens !=
+            (item.sequence_id == long_id ? 20 : 4)) {
+            continue;
+        }
+        ++completions;
+        CHECK(item.kind == WorkItem::Kind::Prefill);
+    }
+    CHECK(completions == 2);
+
     // The short one has already decoded before the long prompt is fully fed:
     // it is not stuck behind the long prefill.
     const int short_decode = step_index(order, short_id, WorkItem::Kind::Decode);
-    const int last_long_prefill = [&] {
-        int last = -1;
-        for (std::size_t i = 0; i < order.size(); ++i) {
-            if (order[i].sequence == long_id &&
-                order[i].kind == WorkItem::Kind::Prefill) {
-                last = static_cast<int>(i);
-            }
+    int last_long_prefill = -1;
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        if (order[i].sequence_id == long_id &&
+            order[i].kind == WorkItem::Kind::Prefill) {
+            last_long_prefill = static_cast<int>(i);
         }
-        return last;
-    }();
+    }
     CHECK(short_decode >= 0 && last_long_prefill >= 0);
     CHECK(short_decode < last_long_prefill);
 }
@@ -88,8 +101,8 @@ void check_round_robin_alternates() {
     const std::vector<WorkItem> order = drain(scheduler);
     CHECK(order.size() >= 4);
     for (std::size_t i = 0; i + 1 < order.size(); ++i) {
-        if (order[i].sequence == first) CHECK(order[i + 1].sequence == second);
-        if (order[i].sequence == second) CHECK(order[i + 1].sequence == first);
+        if (order[i].sequence_id == first) CHECK(order[i + 1].sequence_id == second);
+        if (order[i].sequence_id == second) CHECK(order[i + 1].sequence_id == first);
     }
 }
 
@@ -129,7 +142,7 @@ void check_finish_reclaims_and_keeps_the_loop_valid() {
     CHECK(scheduler.find(first) == nullptr);
     auto item = scheduler.step();
     CHECK(item.has_value());
-    CHECK(item->sequence == second);
+    CHECK(item->sequence_id == second);
     scheduler.finish(second, SequenceOutcome::MaxTokens);
     CHECK(scheduler.active() == 0);
     CHECK(!scheduler.step().has_value());
@@ -149,7 +162,7 @@ void check_fork_starts_at_the_prompt() {
     CHECK(prefill.has_value());
     CHECK(prefill->kind == WorkItem::Kind::Prefill);
     CHECK(prefill->tokens == 6);
-    CHECK(scheduler.advance(source, prefill->tokens));
+    CHECK(!scheduler.advance(*prefill, prefill->tokens).has_value());
 
     const int free_before = manager.free_blocks();
     auto forked = scheduler.fork(source, &error);
@@ -178,7 +191,7 @@ void check_fork_refuses_unprefed_and_unknown() {
     for (int chunks = 0; chunks < 4; ++chunks) {
         auto item = scheduler.step();
         if (!item || item->kind != WorkItem::Kind::Prefill) break;
-        CHECK(scheduler.advance(id, item->tokens));
+        CHECK(!scheduler.advance(*item, item->tokens).has_value());
     }
     CHECK(scheduler.fork(id, &error).has_value());
     CHECK(!scheduler.fork(id, &error).has_value());
@@ -186,27 +199,61 @@ void check_fork_refuses_unprefed_and_unknown() {
 }
 
 // The decode budget and the context each end a sequence; the scheduler must
-// stop handing out work when either is spent.
+// stop handing out work when either is spent, and report the ending on the step
+// that spent it -- the caller still owns a session and a response for that id.
 void check_budget_and_context_end_the_work() {
     BlockManager manager(4, 32);
-    Scheduler scheduler(&manager, 8, limits(4));
+    Scheduler scheduler(&manager, 2, limits(4));
     const char* error = nullptr;
-    const int id = *scheduler.submit(4, 2, 6, &error);  // context allows 2 more
-    CHECK(scheduler.advance(id, 4));
-    CHECK(!scheduler.advance(id, 3));  // past the context
-    const std::vector<WorkItem> order = drain(scheduler);
-    CHECK(order.size() == 2);  // exactly the context's remaining room
+    CHECK(scheduler.submit(4, 2, 6, &error).has_value());  // context allows 2 more
+    std::vector<SequenceOutcome> outcomes;
+    while (auto item = scheduler.step()) {
+        const auto outcome = scheduler.advance(*item, item->tokens);
+        if (outcome) outcomes.push_back(*outcome);
+    }
+    CHECK(outcomes.size() == 1);
+    CHECK(outcomes[0] == SequenceOutcome::MaxTokens);
+    CHECK(scheduler.active() == 0);
+    CHECK(manager.free_blocks() == 32);
+
+    // The token budget ends it the same way: one decode is the whole budget and
+    // the step that produced it reports the ending.
+    Scheduler budget(&manager, 8, limits(4));
+    CHECK(budget.submit(4, 1, 32, &error).has_value());
+    auto prefill = budget.step();
+    CHECK(prefill.has_value() && prefill->kind == WorkItem::Kind::Prefill);
+    CHECK(!budget.advance(*prefill, prefill->tokens).has_value());
+    auto decode = budget.step();
+    CHECK(decode.has_value() && decode->kind == WorkItem::Kind::Decode);
+    CHECK(budget.advance(*decode, decode->tokens) == SequenceOutcome::MaxTokens);
+    CHECK(budget.active() == 0);
+    CHECK(manager.free_blocks() == 32);
 }
 
 void check_argument_errors() {
     BlockManager manager(4, 4);
     expect_invalid_argument([&] { Scheduler bad(nullptr, 4); },
                             "a scheduler without a manager");
-    Scheduler scheduler(&manager, 4, limits(2));
-    expect_invalid_argument([&] { scheduler.advance(7, 1); },
-                            "advance of an unknown id");
+    Scheduler scheduler(&manager, 8, limits(2));
+    const char* error = nullptr;
+    const int id = *scheduler.submit(6, 2, 8, &error);
+    auto item = scheduler.step();
+    CHECK(item.has_value());
+    expect_invalid_argument([&] { scheduler.advance(*item, item->tokens + 1); },
+                            "advance past the handed-out tokens");
+    // A decode item over a sequence that is still prefilling is a caller bug,
+    // not a different phase: refuse it instead of booking prompt tokens as
+    // generated ones.
+    WorkItem mislabelled = *item;
+    mislabelled.kind = WorkItem::Kind::Decode;
+    expect_invalid_argument([&] { scheduler.advance(mislabelled, 1); },
+                            "a work item whose kind contradicts the phase");
+    expect_invalid_argument([&] { scheduler.finish(id, SequenceOutcome::Running); },
+                            "a non-terminal outcome");
     expect_invalid_argument([&] { scheduler.finish(7, SequenceOutcome::Eos); },
                             "finish of an unknown id");
+    expect_invalid_argument([&] { scheduler.advance(*item, -1); },
+                            "a negative token count");
 }
 }  // namespace
 

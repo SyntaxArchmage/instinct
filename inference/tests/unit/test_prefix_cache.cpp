@@ -23,7 +23,7 @@ std::vector<std::int32_t> tokens_from(int count) {
 
 // A prompt's full blocks come back as the same KV: the match is a gather list
 // into the pool, not a copy.
-void check_match_returns_the_cached_blocks() {
+void check_take_returns_the_cached_blocks() {
     BlockManager manager(4, 32);
     BlockPrefixCache cache(&manager, 8);
     BlockTable prompt(&manager);
@@ -31,18 +31,18 @@ void check_match_returns_the_cached_blocks() {
     const std::vector<std::int32_t> tokens = tokens_from(10);
 
     // A miss takes no references: the prompt still owns all three blocks.
-    CHECK(cache.match(tokens.data(), 10, nullptr) == 0);
+    CHECK(cache.probe(tokens.data(), 10) == 0);
     CHECK(manager.free_blocks() == 32 - 3);
 
     // Caching retains; it never allocates. The partial tail is not cached.
     cache.insert(tokens.data(), 10, prompt.block_ids());
     std::vector<int> blocks;
-    CHECK(cache.match(tokens.data(), 10, &blocks) == 2 * 4);
+    CHECK(cache.take(tokens.data(), 10, &blocks) == 2 * 4);
     CHECK(blocks.size() == 2);
     CHECK(blocks[0] == prompt.block_ids()[0]);
     CHECK(blocks[1] == prompt.block_ids()[1]);
 
-    // The match took its own reference, so clearing the prompt frees only the
+    // The take holds its own reference, so clearing the prompt frees only the
     // tail it alone held.
     prompt.clear();
     CHECK(manager.free_blocks() == 32 - 2);
@@ -51,7 +51,7 @@ void check_match_returns_the_cached_blocks() {
 }
 
 // The tail block is whatever the writing sequence still owns; a whole-block
-// match must never include it.
+// prefix must never include it.
 void check_partial_tail_is_not_cached() {
     BlockManager manager(4, 16);
     BlockPrefixCache cache(&manager, 8);
@@ -59,7 +59,7 @@ void check_partial_tail_is_not_cached() {
     CHECK(prompt.append(6));  // 1 full block + 1 partial
     const std::vector<std::int32_t> tokens = tokens_from(6);
     cache.insert(tokens.data(), 6, prompt.block_ids());
-    CHECK(cache.match(tokens.data(), 6, nullptr) == 4);
+    CHECK(cache.probe(tokens.data(), 6) == 4);
 }
 
 // Inserting a prefix the cache already holds must not take a second reference:
@@ -85,7 +85,7 @@ void check_repeated_insert_keeps_one_reference() {
 
 // A miss at one block stops the chain: a later block cannot match a shorter
 // prompt just because its hash happens to exist.
-void check_match_stops_at_the_first_miss() {
+void check_probe_stops_at_the_first_miss() {
     BlockManager manager(4, 16);
     BlockPrefixCache cache(&manager, 8);
     BlockTable prompt(&manager);
@@ -95,8 +95,8 @@ void check_match_stops_at_the_first_miss() {
     const std::vector<int> second_only{prompt.block_ids()[1]};
     cache.insert(tokens.data() + 4, 4, second_only);
     // The full prompt misses at its first block and stops there.
-    CHECK(cache.match(tokens.data(), 8, nullptr) == 0);
-    CHECK(cache.match(tokens.data() + 4, 4, nullptr) == 4);
+    CHECK(cache.probe(tokens.data(), 8) == 0);
+    CHECK(cache.probe(tokens.data() + 4, 4) == 4);
 }
 
 // The cap is on blocks, and eviction drops this cache's reference, not the
@@ -111,13 +111,13 @@ void check_eviction_drops_only_the_cache_reference() {
     const std::vector<std::int32_t> tokens = tokens_from(8);
 
     cache.insert(tokens.data(), 4, first.block_ids());
-    CHECK(cache.match(tokens.data(), 4, nullptr) == 4);
+    CHECK(cache.probe(tokens.data(), 4) == 4);
     cache.insert(tokens.data() + 4, 4, second.block_ids());
     // Both tables still hold their blocks; only the cache's first reference is
     // gone, so nothing returns to the pool.
     CHECK(manager.free_blocks() == 16 - 2);
-    CHECK(cache.match(tokens.data(), 4, nullptr) == 0);
-    CHECK(cache.match(tokens.data() + 4, 4, nullptr) == 4);
+    CHECK(cache.probe(tokens.data(), 4) == 0);
+    CHECK(cache.probe(tokens.data() + 4, 4) == 4);
 
     // Dropping the tables leaves exactly the one cached block alive.
     first.clear();
@@ -143,6 +143,31 @@ void check_destruction_releases_every_reference() {
     CHECK(manager.free_blocks() == 8);
 }
 
+// Probing is a measurement: it must not make the entry look used, or an
+// admission decision would silently reorder the LRU.
+void check_probe_does_not_touch_the_lru() {
+    BlockManager manager(4, 16);
+    BlockPrefixCache cache(&manager, 1);  // one block: the LRU decides the eviction
+    BlockTable first(&manager);
+    CHECK(first.append(4));
+    BlockTable second(&manager);
+    CHECK(second.append(4));
+    const std::vector<std::int32_t> tokens = tokens_from(8);
+
+    cache.insert(tokens.data(), 4, first.block_ids());
+    cache.insert(tokens.data() + 4, 4, second.block_ids());  // evicts first
+    CHECK(cache.probe(tokens.data() + 4, 4) == 4);
+
+    // A probe of the surviving entry must not refresh it: the next insert still
+    // evicts it rather than keeping it.
+    BlockTable third(&manager);
+    CHECK(third.append(4));
+    const std::vector<std::int32_t> other{9, 9, 9, 9};
+    cache.insert(other.data(), 4, third.block_ids());
+    CHECK(cache.probe(tokens.data() + 4, 4) == 0);
+    CHECK(cache.probe(other.data(), 4) == 4);
+}
+
 void check_argument_errors() {
     BlockManager manager(4, 8);
     expect_invalid_argument([&] { BlockPrefixCache bad(nullptr, 4); },
@@ -151,8 +176,10 @@ void check_argument_errors() {
                             "a zero block cap");
     BlockPrefixCache cache(&manager, 4);
     const std::vector<std::int32_t> tokens = tokens_from(4);
-    expect_invalid_argument([&] { cache.match(nullptr, 4, nullptr); },
+    expect_invalid_argument([&] { cache.probe(nullptr, 4); },
                             "a null token buffer");
+    expect_invalid_argument([&] { cache.take(tokens.data(), 4, nullptr); },
+                            "take without a block list");
     expect_invalid_argument([&] { cache.insert(tokens.data(), 4, {}); },
                             "missing block ids");
 }
@@ -160,11 +187,12 @@ void check_argument_errors() {
 
 int main() {
     try {
-        check_match_returns_the_cached_blocks();
+        check_take_returns_the_cached_blocks();
         check_partial_tail_is_not_cached();
         check_repeated_insert_keeps_one_reference();
-        check_match_stops_at_the_first_miss();
+        check_probe_stops_at_the_first_miss();
         check_eviction_drops_only_the_cache_reference();
+        check_probe_does_not_touch_the_lru();
         check_destruction_releases_every_reference();
         check_argument_errors();
     } catch (const std::exception& error) {

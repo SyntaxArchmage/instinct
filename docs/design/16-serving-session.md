@@ -461,7 +461,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 | server 直接持有 Session 跑循环以取得取消控制 | 需要复制 driver 循环并绕过 `GenerateRequest::cancel`；取消改由 request 级 predicate 表达 |
 | speculative 归因只放 `/stats` | 进程级累计 counter 在并发下无法归因到单个 request；响应内 flat counter 才能按请求算 accept rate，且复用 `/stats` 的 key |
 | 不做 prompt cache（每次重新 prefill） | 重复 prompt 的 prefill 是主要固定成本；LRU exact cache 是最小的 0→1 |
-| 直接上通用 block-level prefix cache | 需要 block table、任意 token prefix 指纹与更复杂的 eviction；先做 prompt LRU + n=1 prefix extension，block-level 留给 [11](11-prefill-forward.md)/M4 |
+| 直接上通用 block-level prefix cache | 需要 block table、任意 token prefix 指纹与更复杂的 eviction；先做 prompt LRU + n=1 prefix extension，block-level 的簿记层已在 [11](11-prefill-forward.md) 落地 0→1，接线到 executor 与 GDN state 的处理仍 OPEN |
 | 第一版 cache 覆盖 stream 的 `n>1` | SSE 只支持单序列；`stream=1&n>1` 在解析期 400 |
 
 ## OPEN

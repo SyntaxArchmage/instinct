@@ -306,29 +306,48 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   scheduler 模块边界检查）；它不持有 KV 内存、不接模型。
 - **scheduler loop** 同样已有 0→1（`inference/src/scheduler/scheduler.*`）：
   `submit`（admission 原子性）、`step`（round-robin 选序列，长 prompt 按
-  `prefill_chunk` 切片后让位）、`advance`/`finish`（预算与 context 双上限、结束即回收
-  block）、`fork`（已 prefill 的序列分叉）。交付给 executor 的是 `WorkItem`
-  （`Prefill` 带 `prompt_offset`+`tokens`，或 `Decode`），scheduler 自己不调模型。
-  仍是纯 CPU 簿记，单测覆盖交错顺序与竞态之外的边界；`admission/backpressure`
-  只到"池装不下就拒绝"，没有抢占。
-- **block-level prefix cache** 也有 0→1（`inference/src/scheduler/prefix_cache.*`）：
+  `prefill_chunk` 切片后让位）、`advance(const WorkItem&, tokens)`（校验 token 数与
+  kind/phase 一致；返回 nullopt 表示还有活，返回 `SequenceOutcome` 表示这一步就是
+  最后一步，序列已从集合移除、block 已回池，caller 只剩关 session 与响应的责任）、
+  `finish`、`fork`（已 prefill 的序列分叉）。交付给 executor 的是 `WorkItem`
+  （`Prefill` 带 `prompt_offset`+`tokens`，或 `Decode`），scheduler 自己不调模型；
+  「这一段是否喂完 prompt」由 caller 用自己提交的 `prompt_length` 与
+  `prompt_offset + tokens` 比较得出，不需要额外标志位。
+  has_work（prompt 未喂完，或 budget 与 context 都还有余量）只有一处定义，
+  `work_for` 与结束判定共用，所以不存在占了 slot 却永远不可调度的序列。
+  它是 **serial chunk scheduler**，不是 batched：一次只有一个 sequence 的 forward。
+  这是 M4 当前边界（backend 还不能服务一个 group），但 `step()` 的批量形态是将来
+  continuous batching 的接缝。round-robin 公平的是 turn 不是工作量，prefill chunk
+  与 decode step 代价差很远；priority/budget 参数留给 batching 那次改动。
+  线程模型：全部调用必须在 executor 线程；今天 admission 在 connection 线程，
+  接线时要把它挪进来（server 的 `TaskQueue` 锁已经划出这条边界），不要给 Scheduler
+  加锁。`admission/backpressure` 只到"池装不下就拒绝"，没有抢占。
+- **block-level prefix cache** 的簿记层也有 0→1（`inference/src/scheduler/prefix_cache.*`）：
   按 token 的 64-bit FNV-1a 链索引**满 block**（partial tail 永远不进缓存，它属于还在写
-  的序列），命中返回 block id gather list，未命中在第一个缺口处截断。key 是「到该 block
-  末尾为止的全部 token」的链式哈希，所以碰撞即意味着把别的 prompt 的 KV 交出去；2^-64
-  的概率与 llama.cpp 的 block cache 同一量级，先接受。cache 自己持有一份
-  reference，LRU 按 block 数淘汰；淘汰只放掉 cache 的引用，被 sequence 用着的 block
-  仍由 sequence 的 table 保住，`~BlockPrefixCache` 释放全部引用。它与
-  `BlockTable::share_prefix` 是两种东西：后者分叉*活*序列并复制 tail，这里共享
-  *死去*、cache 所有、可按 refcount 淘汰的 block。尚未接线到 executor（见下）。
-- 仍未做：把 block id 接到 `DeviceModelState`（每 block 字节数由模型给）、
+  的序列），`probe` 只报长度（不取引用、不动 LRU，admission 决策用），`take` 取引用并返回
+  block id gather list，未命中在第一个缺口处截断。key 是「到该 block 末尾为止的全部 token」的
+  链式哈希，碰撞即意味着把别的 prompt 的 KV 交出去；2^-64 与 llama.cpp 的 block cache
+  同一量级，先接受。cache 自己持有一份 reference，LRU 按 block 数淘汰；淘汰只放掉
+  cache 的引用，被 sequence 用着的 block 仍由 sequence 的 table 保住，
+  `~BlockPrefixCache` 释放全部引用。它与 `BlockTable::share_prefix` 是两种东西：后者
+  分叉*活*序列并复制 tail，这里共享*死去*、cache 所有、可按 refcount 淘汰的 block。
+- block-level prefix cache 尚未接线到 executor，接线前有三件事要先定：
+  1. **KV-only**：48 层 GDN 的 recurrent/conv state 是 per-sequence 且不能按 token
+     分页，命中只省下 16 层 attention 的 prefill，matched token 仍要 replay 过 GDN。
+     是否把 GDN 前缀状态做成 cache 的附属物，还是接受 replay，未定。
+  2. **预算独立**：`max_blocks` 与 pool 大小无关；被淘汰但被 live sequence 持有的 block
+     仍占池且不再可索引，admission 看不到这部分可回收量。是按池压力触发淘汰，还是
+     改 weak-ref/mark-sweep，未定。
+  3. **insert 的时机**：`insert` retain 的是 owner table 里的 id，所以必须在
+     `Sequence::finish` 之前调用；`Scheduler::step()` 自己结束耗尽序列时更需要一个
+     "release into cache" 的显式契约，否则这些 prompt 的 full blocks 静默回池。
+- 其余仍未做：把 block id 接到 `DeviceModelState`（每 block 字节数由模型给）、
   序列增长 seam（现在 admission 一次性预留 prompt+headroom，per-step 分配才能给
-  抢占点）、把 `Scheduler` 接进 server 的 executor 循环，以及让 executor 在
-  prefill 后调 `BlockPrefixCache::insert`、在新 request 上先 `match` 再决定跳过多少
-  token 的 forward。
-- paged KV / block manager、prefix cache、eviction；server 只在 [16](16-serving-session.md)
-  实现了 LRU prompt/prefix-extension cache（总 token budget + entry 上限（默认 8），覆盖范围见 16；扩展 prompt 会写回），通用 block-level prefix
-  cache 仍 OPEN（group sampling 的
-  shared-prefill 已通过 `clone_state` 落地）。
+  抢占点），以及把 `Scheduler` 接进 server 的 executor 循环。
+- server 侧的 LRU **prompt** cache（[16](16-serving-session.md)：整条 `Session` 的
+  clone，总 token budget + entry 上限（默认 8））与此 block cache 并存：前者连 GDN
+  state 一起复用，后者只索引 KV 且可跨 prompt 共享 block。两者最终留一个还是分工，
+  等接线时定；group sampling 的 shared-prefill 已由 `clone_state` 落地。
 - binding/residency 策略是否从 `Model::forward` 上移到 runtime driver；CUDA device
   residency 机制见 [08](08-kernel-module.md) OPEN。
 - tied embedding 的支持方式。

@@ -9,11 +9,6 @@
 #include <vector>
 
 namespace instinct::scheduler {
-// FNV-1a. The scheduler may not include frontend's prompt hash (module
-// boundary), so the chain lives here; it starts from 0 because only the block
-// boundaries are keys, not the whole prompt.
-inline constexpr std::uint64_t kPrefixHashPrime = 1099511628211ull;
-
 // A token-hash index over full blocks, so a later request can start from KV it
 // never computed. This is the block-level cache design 11 keeps OPEN, and it is
 // deliberately not `BlockTable::share_prefix`: that forks a *live* sequence and
@@ -29,6 +24,13 @@ inline constexpr std::uint64_t kPrefixHashPrime = 1099511628211ull;
 // module (frontend has its own prompt hash, but the scheduler may not include
 // it).
 //
+// Scope: KV only. The 48 GDN layers of the hot model keep a per-sequence
+// recurrent state that cannot be indexed by token, so a hit saves the
+// attention layers' work and the caller still has to replay the matched tokens
+// through GDN. Budget: `max_blocks` is independent of the pool size; a block
+// the cache evicts stays allocated while a live sequence holds it, and
+// admission cannot see cache-held blocks as reclaimable.
+//
 // The cache holds one reference of its own on every cached block. Eviction
 // drops that reference; a block a sequence still uses stays allocated until the
 // sequence finishes. `manager` must outlive the cache.
@@ -42,15 +44,15 @@ public:
     BlockPrefixCache(const BlockPrefixCache&) = delete;
     BlockPrefixCache& operator=(const BlockPrefixCache&) = delete;
 
-    // Longest cached prefix of `tokens`: appends the matching block ids, in
-    // token order, and returns how many tokens they cover -- always a multiple
-    // of the block size, never the partial tail. Matching stops at the first
-    // block that is not cached, because the chain would diverge there.
-    //
-    // The caller owns one reference to each returned block and must release it
-    // (or hand it to a BlockTable, which releases it on clear). Pass
-    // `blocks == nullptr` to probe the length without taking references.
-    int match(const std::int32_t* tokens, int count, std::vector<int>* blocks);
+    // Length in tokens of the cached prefix of `tokens` -- always a multiple of
+    // the block size, never the partial tail. A probe: it takes no references
+    // and does not touch the LRU, so asking does not make an entry look used.
+    int probe(const std::int32_t* tokens, int count) const;
+
+    // Same match, but takes a reference on each block and marks it used. Block
+    // ids are appended in token order; the caller owns one reference to each
+    // and must release it.
+    int take(const std::int32_t* tokens, int count, std::vector<int>* blocks);
 
     // Caches the full blocks of the first `count` tokens; `block_ids` is the
     // owner's table in token order, so entry i covers tokens
@@ -67,11 +69,6 @@ private:
     using Order = std::list<Node>;               // front = least recently used
     using Slot = Order::iterator;
 
-    // Calls `on_block(key, block_index)` at each full-block boundary, in order,
-    // and stops as soon as it returns false. One walk, so matching and
-    // inserting cannot disagree about a key.
-    template <typename OnBlock>
-    void walk_blocks(const std::int32_t* tokens, int count, OnBlock&& on_block);
     // Marks a hit as most recently used.
     void touch(Slot slot) { order_.splice(order_.end(), order_, slot); }
     // Drops least recently used blocks until the cap holds again.
@@ -82,22 +79,4 @@ private:
     Order order_;
     std::unordered_map<std::uint64_t, Slot> entries_;
 };
-
-template <typename OnBlock>
-void BlockPrefixCache::walk_blocks(const std::int32_t* tokens, int count,
-                                   OnBlock&& on_block) {
-    const auto block_tokens = static_cast<std::size_t>(manager_->block_tokens());
-    const std::size_t whole =
-        static_cast<std::size_t>(manager_->full_blocks(count));
-    std::uint64_t hash = 0;
-    for (std::size_t block = 0; block < whole; ++block) {
-        const std::size_t begin = block * block_tokens;
-        for (std::size_t token = begin; token < begin + block_tokens; ++token) {
-            hash ^= static_cast<std::uint64_t>(
-                static_cast<std::uint32_t>(tokens[token]));
-            hash *= kPrefixHashPrime;
-        }
-        if (!on_block(hash, block)) return;
-    }
-}
 }  // namespace instinct::scheduler

@@ -8,6 +8,7 @@ namespace instinct::scheduler {
 namespace {
 using detail::refuse;
 using detail::require;
+
 }  // namespace
 
 Scheduler::Scheduler(BlockManager* manager, int prefill_chunk,
@@ -16,7 +17,8 @@ Scheduler::Scheduler(BlockManager* manager, int prefill_chunk,
     require(manager != nullptr, "scheduler: Scheduler needs a manager");
     require(prefill_chunk > 0, "scheduler: prefill_chunk must be positive");
     // The cap bounds the vector, so reserving it once keeps every later submit
-    // from reallocating -- which would also invalidate the ids it hands out.
+    // from reallocating -- which would also invalidate the Sequence* that
+    // `find` returns.
     sequences_.reserve(std::max(1, limits_.max_sequences));
 }
 
@@ -50,26 +52,27 @@ const Sequence* Scheduler::find(int id) const {
 
 std::optional<WorkItem> Scheduler::work_for(Sequence& sequence) {
     WorkItem item;
-    item.sequence = sequence.id();
-    if (sequence.prompt_fed() < sequence.prompt_length()) {
-        const int remaining = sequence.prompt_length() - sequence.prompt_fed();
+    item.sequence_id = sequence.id();
+    const int fed = sequence.prompt_fed();
+    if (fed < sequence.prompt_length()) {
         item.kind = WorkItem::Kind::Prefill;
-        item.tokens = std::min(remaining, prefill_chunk_);
-        item.prompt_offset = sequence.prompt_fed();
+        item.tokens = std::min(sequence.prompt_length() - fed, prefill_chunk_);
+        item.prompt_offset = fed;
         return item;
     }
-    if (sequence.generated() < sequence.max_new_tokens()) {
+    if (sequence.has_work()) {
         item.kind = WorkItem::Kind::Decode;
         item.tokens = 1;
         return item;
     }
-    // Nothing left to do: the caller must finish it, not step it again.
+    // Nothing left to do: the prompt is fed and the budget spent. advance()
+    // ends such a sequence on the step that spent it, so this is unreachable
+    // in a well-driven loop.
     return std::nullopt;
 }
 
 std::optional<WorkItem> Scheduler::step() {
     const std::size_t count = sequences_.size();
-    if (count == 0) return std::nullopt;
     // Two straight runs from the cursor instead of `%` per iteration: the
     // modulus is a division, and this is the per-step hot path.
     for (std::size_t index = cursor_; index < count; ++index) {
@@ -87,32 +90,50 @@ std::optional<WorkItem> Scheduler::step() {
     return std::nullopt;
 }
 
-bool Scheduler::advance(int id, int tokens) {
-    const int index = index_of(id);
-    require(index >= 0, "scheduler: advance of an unknown sequence");
-    Sequence* sequence = &sequences_[static_cast<std::size_t>(index)];
-    // A prefill step feeds prompt tokens; once the prompt is complete the same
-    // call path becomes a decode step. Deciding from the sequence state (not
-    // the caller's memory of the work item) keeps the two in step.
-    if (sequence->prompt_fed() < sequence->prompt_length()) {
-        return sequence->advance_prefill(tokens);
+void Scheduler::remove_at(std::size_t index, SequenceOutcome outcome) {
+    sequences_[index].finish(outcome);
+    // Swapping with the last one makes this O(1) -- round-robin needs a set,
+    // not an order -- but it invalidates any Sequence* the caller holds.
+    if (index + 1 != sequences_.size()) {
+        sequences_[index] = std::move(sequences_.back());
     }
-    return sequence->advance_decode(tokens);
+    sequences_.pop_back();
+    if (cursor_ >= sequences_.size()) cursor_ = 0;
+}
+
+std::optional<SequenceOutcome> Scheduler::advance(const WorkItem& item,
+                                                  int tokens) {
+    const int index = index_of(item.sequence_id);
+    require(index >= 0, "scheduler: advance of an unknown sequence");
+    require(tokens >= 0 && tokens <= item.tokens,
+            "scheduler: advance past the work item's token count");
+    const auto slot = static_cast<std::size_t>(index);
+    Sequence& sequence = sequences_[slot];
+    // The scheduler decided this step's phase in step(); trusting the caller's
+    // memory of it instead would let a re-chunked prefill be booked as decode
+    // and quietly corrupt the generated count.
+    const bool prefilling = sequence.prompt_fed() < sequence.prompt_length();
+    require(prefilling == (item.kind == WorkItem::Kind::Prefill),
+            "scheduler: work item kind does not match the sequence's phase");
+    const bool applied = prefilling ? sequence.advance_prefill(tokens)
+                                    : sequence.advance_decode(tokens);
+    // Unreachable for a caller that reports what step() handed out: work_for
+    // never sizes a step past the budget or the context. Anything else is a
+    // contract violation, not a sequence ending.
+    require(applied, "scheduler: the step overruns the budget or the context");
+    // The step this call booked was the last one: the sequence is out of prompt
+    // and budget, and there is nothing to hand out for it again. Ending it here
+    // -- rather than on some later poll -- is what tells the caller, in the one
+    // call that caused it, that its session is done.
+    if (sequence.has_work()) return std::nullopt;
+    remove_at(slot, SequenceOutcome::MaxTokens);
+    return SequenceOutcome::MaxTokens;
 }
 
 void Scheduler::finish(int id, SequenceOutcome outcome) {
     const int index = index_of(id);
     require(index >= 0, "scheduler: finish of an unknown sequence");
-    auto slot = static_cast<std::size_t>(index);
-    sequences_[slot].finish(outcome);
-    // Drop it at once: a finished sequence must not keep a slot or a cursor
-    // position, and holding it would make `active()` a lie. Swapping with the
-    // last one makes this O(1) -- round-robin needs a set, not an order.
-    if (slot + 1 != sequences_.size()) {
-        sequences_[slot] = std::move(sequences_.back());
-    }
-    sequences_.pop_back();
-    if (cursor_ >= sequences_.size()) cursor_ = 0;
+    remove_at(static_cast<std::size_t>(index), outcome);
 }
 
 std::optional<int> Scheduler::fork(int source, const char** error) {

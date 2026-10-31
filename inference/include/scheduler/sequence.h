@@ -7,9 +7,9 @@
 
 namespace instinct::scheduler {
 // What ends a sequence. Eos and Stop are the model's or the request's own
-// stopping condition; MaxTokens is the budget running out; Cancelled is the
-// client's. "Skipped" is not a state: a cancelled sequence frees its blocks
-// immediately, it does not idle waiting for anyone.
+// stopping condition; MaxTokens is the budget or the context running out;
+// Cancelled is the client's. "Skipped" is not a state: a cancelled sequence
+// frees its blocks immediately, it does not idle waiting for anyone.
 enum class SequenceOutcome { Running, Eos, Stop, MaxTokens, Cancelled };
 
 // One request's position in the scheduler: how far its prompt has been fed,
@@ -40,6 +40,15 @@ public:
     int generated() const { return generated_; }
     int context_used() const { return prompt_length_ + generated_; }
     const BlockTable& blocks() const { return table_; }
+
+    // Whether this sequence can be handed more work: its prompt is still being
+    // fed, or afterwards both its token budget and its context leave room for
+    // another token. The one definition -- the scheduler selects by it and ends
+    // by it, so the two cannot disagree about a sequence being finished.
+    bool has_work() const {
+        if (prompt_fed_ < prompt_length_) return true;
+        return generated_ < max_new_tokens_ && context_used() < context_length_;
+    }
 
     // Records that `tokens` prompt tokens were fed; the scheduler sizes the
     // chunk, so this reports what was fed rather than asking for a chunk. False
