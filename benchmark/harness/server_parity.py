@@ -299,6 +299,7 @@ METRIC_SPECS = {
     "queue_depth": ("instinct_queue_depth", "gauge", 1),
     "active": ("instinct_active_requests", "gauge", 1),
     "connections_rejected": ("instinct_connections_rejected_total", "counter", 1),
+    "requests_reused": ("instinct_requests_reused_total", "counter", 1),
     "prefill_cache_entries": ("instinct_prefill_cache_entries", "gauge", 1),
     "prefill_cache_tokens": ("instinct_prefill_cache_tokens", "gauge", 1),
     "prefill_cache_capacity_tokens": ("instinct_prefill_cache_capacity_tokens",
@@ -405,6 +406,13 @@ def evaluate_telemetry(stats: dict, metrics: dict) -> tuple[dict, bool]:
     for name in sorted(set(samples) - names):
         errors.append(f"/metrics has an unaccounted sample {name}")
     metrics_ok = not errors
+    # Reuse counts requests served after the first on a connection, so it is a
+    # subset of the requests that reached admission -- outside the identity,
+    # but bounded by it.
+    if stats["requests_reused"] > stats["requests"]:
+        errors.append(f"requests_reused {stats['requests_reused']} > "
+                      f"requests {stats['requests']}")
+        metrics_ok = False
     accounted = accounted_tasks(stats)
     rested = at_rest(stats)
     passed = stats["requests"] == accounted and rested and metrics_ok
@@ -1769,8 +1777,17 @@ def main(argv=None) -> int:
             # until the read timeout.
             idle_result, idle_passed = idle_reclaim_probe(
                 port, idle_timeout_ms, args.request_timeout_s)
+            reuse_before = read_stats(port, args.request_timeout_s)
             keepalive_result, keepalive_passed = keepalive_probe(
                 port, tokens_csv, args.request_timeout_s)
+            # Reuse is observed, not inferred from "no error": the server
+            # counts each request after the first on a connection, so three
+            # requests on one connection leave exactly two behind.
+            keepalive_stats, stats_passed = stats_record(
+                reuse_before, read_stats(port, args.request_timeout_s),
+                {"requests_reused": len(KEEPALIVE_ROUTES) - 1})
+            keepalive_result["stats"] = keepalive_stats
+            keepalive_passed = keepalive_passed and stats_passed
             # The at-rest telemetry readout covers every probe above; the
             # shutdown leg runs after it, with no further /stats since the
             # server is exiting.
@@ -1844,7 +1861,7 @@ def main(argv=None) -> int:
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v25",
+            "schema": "instinct-server-parity.v26",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -1972,6 +1989,7 @@ def main(argv=None) -> int:
           f"{idle_result['after_request_ms']} ms {idle_result['status']}")
     print(f"  keepalive: {keepalive_result['statuses']} "
           f"content_length={keepalive_result['content_length']} "
+          f"reuses={keepalive_result['stats']['requests_reused_delta']} "
           f"{keepalive_result['status']}")
     print(f"  connections: cap {connections_result['max_connections']} "
           f"over={connections_result['http_status']} "

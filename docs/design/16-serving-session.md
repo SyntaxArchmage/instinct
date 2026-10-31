@@ -171,6 +171,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `prefill_cache_entries` / `prefill_cache_tokens`（当前常驻 cache；两者独立采样，
   可能看到 mid-update）。`prefill_cache_capacity_tokens` /
   `prefill_cache_capacity_entries` 是启动配置回显，不是 counter。
+  `requests_reused` 是在**同一条连接上**第二个及之后被服务的请求数（keep-alive
+  复用）：它是 `requests` 的子集，不进入对账等式，但 gate 在静止快照上断言
+  `requests_reused <= requests`。
   `connections_rejected` 是达到连接上限时被 503 拒绝的 accept 数（不属于
   `requests`：`requests` 只计通过校验、尝试 admission 的 task；上限本身由
   `/model` 的 `max_connections` 回报，不在 `/stats` 重复）。对账等式

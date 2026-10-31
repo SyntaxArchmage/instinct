@@ -493,6 +493,8 @@ struct StatsSnapshot {
     std::uint64_t queue_ns = 0;  // cumulative admission -> executor start
     std::size_t queue_depth = 0;
     std::uint64_t connections_rejected = 0;  // 503 from the connection cap
+    // Requests after the first on the same connection: keep-alive reuse.
+    std::uint64_t requests_reused = 0;
     int active = 0;                     // generation + score tasks in the executor
     std::uint64_t prefill_cache_entries = 0;     // gauges
     std::uint64_t prefill_cache_tokens = 0;
@@ -548,6 +550,8 @@ inline std::string json_stats(const StatsSnapshot& stats) {
                                   static_cast<std::uint64_t>(stats.queue_depth));
     http_detail::append_json_uint(out, "connections_rejected",
                                   stats.connections_rejected);
+    http_detail::append_json_uint(out, "requests_reused",
+                                  stats.requests_reused);
     http_detail::append_json_uint(out, "active", static_cast<std::uint64_t>(stats.active));
     out += '}';
     return out;
@@ -668,6 +672,9 @@ inline std::string prometheus_metrics(const StatsSnapshot& stats) {
     append_counter(out, "instinct_connections_rejected_total",
                   "Connections refused because the connection cap was reached",
                   stats.connections_rejected);
+    append_counter(out, "instinct_requests_reused_total",
+                  "Requests served after the first on the same connection",
+                  stats.requests_reused);
     append_gauge(out, "instinct_queue_depth",
                   "Tasks waiting in the executor FIFO", stats.queue_depth);
     append_gauge(out, "instinct_active_requests",

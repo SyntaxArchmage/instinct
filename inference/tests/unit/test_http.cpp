@@ -292,8 +292,8 @@ void check_metrics_text() {
         if (text[start] != '#') ++sample_lines;
         start = end + 1;
     }
-    CHECK(help_lines == 32);
-    CHECK(sample_lines == 32);
+    CHECK(help_lines == 33);
+    CHECK(sample_lines == 33);
 }
 
 void check_model_json() {
@@ -362,7 +362,7 @@ void check_stats_json() {
           "\"prompt_tokens\":0,\"generated_tokens\":0,\"scored_tokens\":0,"
           "\"generation_ns\":0,\"score_ns\":0,\"queue_ns\":0,"
           "\"queue_depth\":0,\"connections_rejected\":0,"
-          "\"active\":0}");
+          "\"requests_reused\":0,\"active\":0}");
     StatsSnapshot stats;
     stats.requests = 3;
     stats.queue_rejected = 4;
@@ -395,6 +395,7 @@ void check_stats_json() {
     stats.score_ns = 6000000;
     stats.queue_depth = 10;
     stats.connections_rejected = 12;
+    stats.requests_reused = 7;
     stats.active = 11;
     CHECK(json_stats(stats) ==
           "{\"requests\":3,\"queue_rejected\":4,\"queue_abandoned\":5,"
@@ -411,7 +412,7 @@ void check_stats_json() {
           "\"prompt_tokens\":14,\"generated_tokens\":34,\"scored_tokens\":35,"
           "\"generation_ns\":5000000,\"score_ns\":6000000,\"queue_ns\":20,"
           "\"queue_depth\":10,\"connections_rejected\":12,"
-          "\"active\":11}");
+          "\"requests_reused\":7,\"active\":11}");
 }
 
 void check_score_query() {

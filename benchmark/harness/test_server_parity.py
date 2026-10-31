@@ -888,6 +888,21 @@ class KeepaliveProbeTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class KeepaliveStatsTest(unittest.TestCase):
+    def test_reuse_delta_is_pinned(self):
+        record, passed = server_parity.stats_record(
+            {"requests_reused": 4}, {"requests_reused": 6},
+            {"requests_reused": len(server_parity.KEEPALIVE_ROUTES) - 1})
+        self.assertTrue(passed)
+        self.assertEqual(record["requests_reused_delta"], 2)
+
+    def test_missing_reuse_fails(self):
+        _, passed = server_parity.stats_record(
+            {"requests_reused": 4}, {"requests_reused": 4},
+            {"requests_reused": 2})
+        self.assertFalse(passed)
+
+
 class IdleReclaimProbeTest(unittest.TestCase):
     def run_probe(self, silent_chunks, after_chunks, timeout_ms=1000):
         socks = [FakeSocket(silent_chunks), FakeSocket(after_chunks)]

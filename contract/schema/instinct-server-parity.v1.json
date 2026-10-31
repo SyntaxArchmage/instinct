@@ -359,6 +359,16 @@
         "status": {"$ref": "#/definitions/status"},
         "content_length": {"type": "boolean"},
         "statuses": {"type": "array", "items": {"type": "integer"}},
+        "stats": {
+          "type": "object",
+          "description": "Counter delta the leg produced; reuse must be observed, not inferred",
+          "additionalProperties": false,
+          "required": ["status", "requests_reused_delta"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "requests_reused_delta": {"$ref": "#/definitions/delta"}
+          }
+        },
         "error": {"type": "string"}
       }
     },

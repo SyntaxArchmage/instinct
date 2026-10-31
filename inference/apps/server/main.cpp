@@ -202,6 +202,7 @@ struct ServerStats {
     std::atomic<std::uint64_t> generation_ns{0};
     std::atomic<std::uint64_t> score_ns{0};
     std::atomic<std::uint64_t> connections_rejected{0};
+    std::atomic<std::uint64_t> requests_reused{0};
     std::atomic<int> active{0};
 };
 
@@ -243,6 +244,7 @@ instinct::frontend::StatsSnapshot make_stats(const ServerStats& stats,
     snapshot.score_ns = stats.score_ns.load();
     snapshot.queue_depth = queue_depth;
     snapshot.connections_rejected = stats.connections_rejected.load();
+    snapshot.requests_reused = stats.requests_reused.load();
     snapshot.active = stats.active.load();
     return snapshot;
 }
@@ -1154,6 +1156,7 @@ void handle_client(ClientConnection& client, const ModelT& model,
     std::string buffer;
     std::size_t offset = 0;  // bytes of `buffer` already consumed
     char chunk[4096];
+    bool served = false;
     while (true) {
         if (!client.begin_read()) return;
         // Before the first request this bounds how long a client may hold a
@@ -1322,6 +1325,10 @@ void handle_client(ClientConnection& client, const ModelT& model,
             }
         }
         offset += request.consumed;
+        // A request after the first on the same fd is a keep-alive reuse; the
+        // counter makes reuse observable instead of inferred from "no error".
+        if (served) ++stats->requests_reused;
+        served = true;
         if (!keep_alive) return;
         if (offset == buffer.size()) {
             buffer.clear();

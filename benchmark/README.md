@@ -326,7 +326,8 @@ client 渲染出的每个 chat 请求都过不了校验。idle-reclaim leg 发�
 回收，而不是拖到请求路径的 10 s 读超时。keep-alive leg 在同一条连接上按 `/generate → /score → /generate` 交叉发送，
 要求每个响应都带 `Content-Length`（否则下一个请求无法定位）、状态全 200、响应体
 非空——这既覆盖 HTTP/1.1 默认 keep-alive 的定帧，也覆盖「排队的 task 结束后 fd 被
-复用」。顺序是刻意的：**每条 route 后面都必须再跟一个请求**，否则它的 fd 交接根本
+复用」。复用不是靠「没报错」推断的：leg 前后各读一次 `/stats`，按标准 `stats_record`
+区块要求 `requests_reused_delta` 恰好为 2。顺序是刻意的：**每条 route 后面都必须再跟一个请求**，否则它的 fd 交接根本
 没有被检验；`/score` 若排在最后就什么也证明不了。
 interim-response leg 先只发 headers（`Expect: 100-continue`），断言
 server 在 body 之前回 `100`，再补发 body 并断言 `200` + `finish_reason=max_tokens`；
