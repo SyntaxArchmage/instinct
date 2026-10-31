@@ -406,6 +406,7 @@ struct ModelInfo {
     std::int32_t eos_token = -1;  // -1 means no default EOS
     int prefill_chunk = 0;
     int max_connections = 0;  // transport capacity, not a request bound
+    int idle_timeout_ms = 0;  // keep-alive wait for the next request
     std::string_view backend;
     // Chat turn delimiters resolved from the model's vocab; -1 when absent.
     // A token-ID client needs them to render the model's chat format.
@@ -443,6 +444,8 @@ inline std::string json_model_info(const ModelInfo& info) {
     http_detail::append_json_uint(
         out, "max_connections",
         static_cast<std::uint64_t>(info.max_connections));
+    http_detail::append_json_uint(
+        out, "idle_timeout_ms", static_cast<std::uint64_t>(info.idle_timeout_ms));
     // The helpers write a leading comma, so the first key is spelled out.
     out += ",\"chat\":{\"im_start_token\":";
     out += std::to_string(info.im_start_token);

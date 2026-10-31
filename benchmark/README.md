@@ -320,7 +320,10 @@ body 必须进入 token 解析（→ 400 `invalid tokens`），另外单独发�
 测得的 `server_build` 一致——外部 client 无法看到 server 的 binary，这是唯一能从 HTTP 侧确认
 「这个 commit 在服务」的信号。chat leg 断言 `/model.chat` 的 `im_start_token` / `im_end_token` 落在
 `[0, vocab_size)` 内（-1 表示该模型无 chat 面，必须成对）——放不进 vocab 的 id 会让
-client 渲染出的每个 chat 请求都过不了校验。keep-alive leg 在同一条连接上连发 3 个 non-stream `/generate`，要求每个响应都带
+client 渲染出的每个 chat 请求都过不了校验。idle-reclaim leg 发一个 `/health` 后**不再发请求**，要求连接在 `/model` 报告的
+`idle_timeout_ms`（默认 1000，外加 1.5 s slack）内以 EOF 关闭、且不再吐任何响应字节
+——keep-alive 槽位持有线程、请求缓冲区和 `max_connections` 的一个名额，必须按配置
+回收，而不是拖到请求路径的 10 s 读超时。keep-alive leg 在同一条连接上连发 3 个 non-stream `/generate`，要求每个响应都带
 `Content-Length`（否则下一个请求无法定位）、状态全 200、`finish_reason=max_tokens`
 ——这既覆盖 HTTP/1.1 默认 keep-alive 的定帧，也覆盖「排队的 task 结束后 fd 被复用」。
 interim-response leg 先只发 headers（`Expect: 100-continue`），断言

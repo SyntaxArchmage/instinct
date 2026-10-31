@@ -480,6 +480,55 @@ def server_model_info(port: int, timeout_s: float) -> dict:
     return payload
 
 
+# An idle slot must be reclaimed within the advertised timeout plus scheduling
+# slack; the read timeout the server falls back to was 10 s.
+IDLE_RECLAIM_SLACK_MS = 1500
+
+
+def idle_reclaim_probe(port: int, idle_timeout_ms: int,
+                       timeout_s: float) -> tuple[dict, bool]:
+    """A connection that sends nothing is reclaimed at the advertised timeout.
+
+    Two cases, because both park a thread and one of the `max_connections`
+    slots: a client that connects and never sends, and one that completes a
+    request and then goes quiet. Both must close within the timeout plus
+    scheduling slack; the read timeout the request path uses is 10 s.
+    """
+    del timeout_s  # the deadline is the advertised timeout, not the probe cap
+    probe_timeout = (idle_timeout_ms + IDLE_RECLAIM_SLACK_MS) / 1000.0
+    result = {"idle_ms": idle_timeout_ms, "silent_ms": None,
+              "after_request_ms": None, "http_status": None}
+
+    def wait_for_close(sock: socket.socket) -> float:
+        started = time.monotonic()
+        # Any bytes after the advertised timeout would mean the server is
+        # still holding the connection open for another request.
+        trailing = read_socket(sock)
+        if trailing:
+            return float("inf")
+        return (time.monotonic() - started) * 1000.0
+
+    try:
+        with contextlib.closing(socket.create_connection(
+                ("127.0.0.1", port), timeout=probe_timeout)) as sock:
+            result["silent_ms"] = round(wait_for_close(sock), 1)
+        with contextlib.closing(socket.create_connection(
+                ("127.0.0.1", port), timeout=probe_timeout)) as sock:
+            sock.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            head = read_socket(sock, until=b"\r\n\r\n")
+            result["http_status"] = response_status(head)
+            result["after_request_ms"] = round(wait_for_close(sock), 1)
+    except OSError as error:
+        result.update(status="fail", error=transport_error(error))
+        return result, False
+    limit = idle_timeout_ms + IDLE_RECLAIM_SLACK_MS
+    passed = (result["http_status"] == 200
+              and result["silent_ms"] <= limit
+              and result["after_request_ms"] <= limit)
+    result["status"] = "pass" if passed else "fail"
+    return result, passed
+
+
 def evaluate_chat_tokens(chat, vocab: int) -> tuple[dict, bool]:
     """The chat turn delimiters /model reports must address the vocab.
 
@@ -1022,9 +1071,13 @@ def connection_limit_probe(port: int, max_connections: int,
     try:
         with contextlib.ExitStack() as stack:
             for _ in range(max_connections):
-                stack.enter_context(contextlib.closing(
+                held = stack.enter_context(contextlib.closing(
                     socket.create_connection(("127.0.0.1", port),
                                              timeout=probe_timeout)))
+                # A partial request keeps the slot busy: a socket that sends
+                # nothing is reclaimed by the idle timeout, which would free
+                # the slot this probe is trying to occupy.
+                held.sendall(b"GET /health HTTP/1.1\r\n")
             extra = stack.enter_context(contextlib.closing(
                 socket.create_connection(("127.0.0.1", port),
                                          timeout=probe_timeout)))
@@ -1581,6 +1634,7 @@ def main(argv=None) -> int:
             context_length = int(model_info["context_length"])
             max_body_bytes = int(model_info["max_body_bytes"])
             max_connections = int(model_info["max_connections"])
+            idle_timeout_ms = int(model_info["idle_timeout_ms"])
             chat_result, chat_passed = evaluate_chat_tokens(
                 model_info.get("chat"), vocab)
             server_streams = {
@@ -1699,6 +1753,11 @@ def main(argv=None) -> int:
             # Keep-alive framing is independent of the connection cap: several
             # requests on one fd must each be length-delimited. Runs before the
             # at-rest snapshot so its admission is in that readout.
+            # The server must reclaim an idle keep-alive slot at its advertised
+            # timeout; otherwise those slots count against the connection cap
+            # until the read timeout.
+            idle_result, idle_passed = idle_reclaim_probe(
+                port, idle_timeout_ms, args.request_timeout_s)
             keepalive_result, keepalive_passed = keepalive_probe(
                 port, args.request_timeout_s)
             # The at-rest telemetry readout covers every probe above; the
@@ -1764,6 +1823,7 @@ def main(argv=None) -> int:
             telemetry_stats, telemetry_metrics)
         passed = passed and telemetry_passed
         passed = passed and connections_passed
+        passed = passed and idle_passed
         passed = passed and keepalive_passed
         passed = passed and expect_continue_passed
         passed = passed and chat_passed
@@ -1773,7 +1833,7 @@ def main(argv=None) -> int:
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v24",
+            "schema": "instinct-server-parity.v25",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -1806,6 +1866,7 @@ def main(argv=None) -> int:
             result["large_prompt"] = large_prompt
         result["connections"] = connections_result
         result["keepalive"] = keepalive_result
+        result["idle_reclaim"] = idle_result
         result["chat"] = chat_result
         result["server_identity"] = identity_result
         result["expect_continue"] = expect_continue_result
@@ -1895,6 +1956,9 @@ def main(argv=None) -> int:
           f"{expect_continue_result['status']}")
     print(f"  chat: im_start {chat_result['im_start_token']} "
           f"im_end {chat_result['im_end_token']} {chat_result['status']}")
+    print(f"  idle_reclaim: {idle_result['idle_ms']} ms -> silent "
+          f"{idle_result['silent_ms']} ms, after request "
+          f"{idle_result['after_request_ms']} ms {idle_result['status']}")
     print(f"  keepalive: {keepalive_result['requests']} requests "
           f"content_length={keepalive_result['content_length']} "
           f"{keepalive_result['status']}")

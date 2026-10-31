@@ -794,6 +794,9 @@ class ConnectionLimitProbeTest(unittest.TestCase):
             result, passed = server_parity.connection_limit_probe(18181, 4, 5.0)
         self.assertTrue(passed)
         self.assertEqual(result["http_status"], 503)
+        # A silent held socket would be reclaimed by the idle timeout and free
+        # the slot, so the probe occupies each one with a partial request.
+        self.assertTrue(all(sock.sent for sock in held))
         # Every held connection is released, so the next leg starts clean.
         self.assertTrue(all(sock.closed for sock in held))
         self.assertTrue(extra.closed)
@@ -876,6 +879,29 @@ class KeepaliveProbeTest(unittest.TestCase):
         _, passed = self.run_probe(
             [self.handler(status=500)
              for _ in range(server_parity.KEEPALIVE_REQUESTS)])
+        self.assertFalse(passed)
+
+
+class IdleReclaimProbeTest(unittest.TestCase):
+    def run_probe(self, silent_chunks, after_chunks, timeout_ms=1000):
+        socks = [FakeSocket(silent_chunks), FakeSocket(after_chunks)]
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               side_effect=socks):
+            return server_parity.idle_reclaim_probe(18181, timeout_ms, 5.0)
+
+    def test_both_idle_paths_close(self):
+        result, passed = self.run_probe([], [SERVED_RESPONSE, b""])
+        self.assertTrue(passed)
+        self.assertEqual(result["http_status"], 200)
+
+    def test_connection_held_past_timeout_fails(self):
+        # Bytes after the advertised timeout mean the slot is still held.
+        _, passed = self.run_probe([], [SERVED_RESPONSE, b"GET /health"])
+        self.assertFalse(passed)
+
+    def test_silent_socket_with_trailing_bytes_fails(self):
+        _, passed = self.run_probe([b"HTTP/1.1 200 OK\r\n\r\n"],
+                                   [SERVED_RESPONSE, b""])
         self.assertFalse(passed)
 
 

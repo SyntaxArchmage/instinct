@@ -54,6 +54,12 @@ constexpr int kListenBacklog = 16;
 // memory ceiling. Deployment capacity, not a request-validation bound, which
 // is why it lives here beside the other listener constants.
 constexpr int kMaxConnections = 128;
+// Idle timeout: how long a connection may hold its thread and one of the
+// connection slots without sending a request, before the slot is reclaimed.
+// 0 disables reclamation (the connection waits for the client or the read
+// timeout), so a deployment that cares about the slot count must not use it.
+constexpr int kDefaultIdleTimeoutMs = 1000;
+constexpr int kMaxIdleTimeoutMs = 3600000;
 
 // SIGINT/SIGTERM wake the accept loop through a self-pipe (write is
 // async-signal-safe).
@@ -83,6 +89,8 @@ void usage() {
         "  --host ADDR          default 127.0.0.1\n"
         "  --port PORT          default 8080\n"
         "  --prefill-chunk N    prompt chunk size (default 128)\n"
+        "  --idle-timeout-ms N  reclaim an idle connection after N ms "
+        "(default 1000; 0 disables)\n"
         "  --prefill-cache-tokens N  total cached prompt tokens (default 32768; 0 disables)\n"
         "  --prefill-cache-entries N cached prompt entries (default 8; 0 disables)\n"
         "  --build-info         print the source commit this binary was built from and exit\n"
@@ -1133,7 +1141,7 @@ template <typename ModelT>
 void handle_client(ClientConnection& client, const ModelT& model,
                    std::int32_t eos_token, int prefill_chunk,
                    std::string_view model_info, std::size_t max_body_bytes,
-                   TaskQueue* queue, ServerStats* stats) {
+                   int idle_timeout_ms, TaskQueue* queue, ServerStats* stats) {
     const int fd = client.fd();
     timeval timeout{};
     timeout.tv_sec = 10;
@@ -1148,6 +1156,20 @@ void handle_client(ClientConnection& client, const ModelT& model,
     char chunk[4096];
     while (true) {
         if (!client.begin_read()) return;
+        // Before the first request this bounds how long a client may hold a
+        // slot without sending anything; between requests (keep-alive) it
+        // bounds the wait for the next one. Both are idle waits, so both use
+        // the advertised timeout, and a pipelined request already in the
+        // buffer skips it entirely.
+        if (buffer.size() - offset == 0) {
+            pollfd idle{fd, POLLIN, 0};
+            const int ready = poll(&idle, 1, idle_timeout_ms);
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                return;
+            }
+            if (ready == 0) return;  // idle timeout: reclaim the slot
+        }
         std::string error;
         instinct::frontend::HttpRequest request;
         const auto pending = [&] {
@@ -1315,7 +1337,8 @@ template <typename ModelT>
 int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
           std::int32_t eos_token, int prefill_chunk,
           std::size_t cache_max_tokens, std::size_t cache_max_entries,
-          std::string_view backend, const char* host, long port) {
+          std::string_view backend, const char* host, long port,
+          int idle_timeout_ms) {
     in_addr address{};
     if (inet_pton(AF_INET, host, &address) != 1) {
         std::fprintf(stderr, "error: invalid IPv4 host: %s\n", host);
@@ -1368,6 +1391,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     info.eos_token = eos_token;
     info.prefill_chunk = prefill_chunk;
     info.max_connections = kMaxConnections;
+    info.idle_timeout_ms = idle_timeout_ms;
     info.backend = backend;
     instinct::models::qwen38::ChatTokens chat_tokens;
     (void)instinct::models::qwen38::resolve_chat_tokens(gguf, &chat_tokens);
@@ -1424,10 +1448,12 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
         }
         try {
             std::thread([connection, &model, eos_token, prefill_chunk, &model_info,
-                         max_body_bytes, &queue, &connections, &stats] {
+                         max_body_bytes, idle_timeout_ms, &queue, &connections,
+                         &stats] {
                 try {
                     handle_client(*connection, model, eos_token, prefill_chunk,
-                                  model_info, max_body_bytes, &queue, &stats);
+                                  model_info, max_body_bytes, idle_timeout_ms,
+                                  &queue, &stats);
                 } catch (const std::exception& exception) {
                     std::fprintf(stderr, "request failed: %s\n", exception.what());
                     send_error(connection->fd(), 500, "internal error");
@@ -1467,6 +1493,7 @@ int main(int argc, char** argv) {
     long prefill_chunk = instinct::frontend::kDefaultPrefillChunk;
     long cache_tokens = static_cast<long>(kDefaultPromptCacheTokens);
     long cache_entries = static_cast<long>(kDefaultPromptCacheEntries);
+    long idle_timeout_ms = kDefaultIdleTimeoutMs;
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
@@ -1497,6 +1524,12 @@ int main(int argc, char** argv) {
             }
         } else if (std::strcmp(option, "--port") == 0) {
             if (!parse_long_flag(value(), 1, 65535, &port)) {
+                usage();
+                return 2;
+            }
+        } else if (std::strcmp(option, "--idle-timeout-ms") == 0) {
+            if (!parse_long_flag(value(), 0, kMaxIdleTimeoutMs,
+                                 &idle_timeout_ms)) {
                 usage();
                 return 2;
             }
@@ -1559,7 +1592,7 @@ int main(int argc, char** argv) {
                          static_cast<int>(prefill_chunk),
                          static_cast<std::size_t>(cache_tokens),
                          static_cast<std::size_t>(cache_entries), backend, host,
-                         port);
+                         port, static_cast<int>(idle_timeout_ms));
 #else
             std::fprintf(stderr, "error: built without CUDA support\n");
             return 2;
@@ -1575,7 +1608,7 @@ int main(int argc, char** argv) {
         return serve(*model, *gguf, eos_token, static_cast<int>(prefill_chunk),
                      static_cast<std::size_t>(cache_tokens),
                      static_cast<std::size_t>(cache_entries), backend, host,
-                     port);
+                     port, static_cast<int>(idle_timeout_ms));
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "error: %s\n", exception.what());
         return 1;

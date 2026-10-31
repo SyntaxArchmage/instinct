@@ -315,8 +315,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   连接（响应头 `Connection: keep-alive`，除非请求带 `Connection: close`）；HTTP/1.0
   默认 close，只有显式 `Connection: keep-alive` 才复用；SSE 始终 `Connection: close`。
   支持 pipelining：未消费的 buffer 字节直接解析为下一个 request，同一连接上的请求串行
-  处理（不跨连接重排）。空闲 keep-alive 连接占用 handler thread，直到 `SO_RCVTIMEO`
-  10 s 超时或 shutdown。
+  处理（不跨连接重排）。空闲 keep-alive 连接占用 handler thread，直到
+  `idle_timeout_ms` 到期、shutdown，或（关闭回收时）`SO_RCVTIMEO` 10 s。
 - `generate`/`generate_stream` 按 `GenerateRequest::prefill_chunk` 分块 prefill（server
   的 `--prefill-chunk`，默认 128）；每个连接一个 worker thread、每 request 一个 Session。
   请求解析与 `/health` 不经过任务队列；generation 与 score task 进入容量 16 的 FIFO
@@ -341,7 +341,13 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `ConnectionRegistry` 锁内完成，超限的那条 fd 不注册、直接返回
   `503 too many connections` 并关闭（写超时有 1 s 上限，避免不读响应的 client 卡住
   accept loop），计入 `connections_rejected`；`/model` 的 `max_connections` 回报该值。
-  keep-alive 空闲连接同样占用一个名额（它们仍持有一个线程）。
+  keep-alive 空闲连接同样占用一个名额（它们仍持有一个线程）。`--idle-timeout-ms`
+  （默认 1000，0 表示关闭回收）控制"没有请求时最多占着名额多久"：每次等请求前先
+  用 `poll(fd, POLLIN, idle_timeout_ms)`——首个请求同样适用（只连不发也会占名额），
+  缓冲里已有 pipelined 请求时跳过；超时即关闭并回收。`/model` 的
+  `idle_timeout_ms` 回报该值，gate 断言"只连不发"与"请求后静默"两种连接都在
+  `idle_timeout_ms` + 1.5 s 内 EOF 且不再输出。这个超时只是**缓解**：
+  one-thread-per-connection 的结构性解法（单一 poll/epoll 读循环）见 OPEN。
 - SIGINT/SIGTERM 通过 self-pipe 唤醒 accept loop：停止接受新连接；已 accept 的请求在
   queue 关闭前入队则会被 drain，关闭后入队返回 503。shutdown 期间把
   `server_stopping` 置位：`stop_reads()` 的本地 `SHUT_RD` 也会让 `poll` 报
@@ -397,7 +403,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - server 每个连接一个 worker thread（解析后同时充当该响应的 writer），generation 由
   单个 executor 按 FIFO 串行；一个长 prompt 会阻塞队列里后面的 request（慢客户端的
   输出只阻塞它自己的 writer，超过 1 MiB 会取消该 generation）。当前无 auth/TLS，不能
-  直接暴露到公网。连接建立后不发请求不占 generation（`SO_RCVTIMEO` 10 s 回收）。
+  直接暴露到公网。连接建立后不发请求不占 generation，超出 `idle_timeout_ms` 即回收
+  （0 = 关闭回收时退回 `SO_RCVTIMEO` 10 s）。
 - query-only 的 token-ID 协议是内部 transport；OpenAI-compatible schema 需要 tokenizer
   与 JSON request body，后续替换。
 - Session 是 frontend 的 single-sequence facade；M4 scheduler 负责多 sequence 调度与
@@ -453,8 +460,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   上限：262k context 的模型会强制每连接约 2.9 MB 的 accept 窗口，且 keep-alive 连接
   的缓冲区容量在 `clear()` 后保留。是否需要独立于模型的可配置上限（以及容量回落策略）
   取决于部署侧的连接数预算。
-- 连接数上限现在是固定的 128（`kMaxConnections`，`/model` 回报）。上限是否应随
-  内存预算/部署规模可配置、以及 keep-alive 空闲连接是否该单独设更短的回收策略，
+- 连接数上限现在是固定的 128（`kMaxConnections`，`/model` 回报）；空闲回收已有
+  `--idle-timeout-ms`（默认 1 s）。上限本身是否应随内存预算/部署规模可配置，
   与上一条一起决定。
+- 空闲连接仍然各自持有一个线程；`idle_timeout_ms` 只是限制它最多占多久。结构性
+  解法是把读侧放进单一 poll/epoll 循环、按 fd 记 deadline，请求完整后才交给 handler
+  ——那会重写 read 路径与 shutdown drain，属 M4 调度范畴。
 - 连接缓冲区容量在 `clear()` 后保留：一个接近上限的请求会让该连接在 keep-alive
   期间持续持有约 2.9 MB，是否在超阈值时 `shrink_to_fit` 取决于上两条的结论。

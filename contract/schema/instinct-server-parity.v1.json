@@ -11,7 +11,7 @@
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
-    "server_identity", "keepalive", "chat"
+    "server_identity", "keepalive", "idle_reclaim", "chat"
   ],
   "properties": {
     "schema": {
@@ -332,6 +332,21 @@
         "status": {"$ref": "#/definitions/status"},
         "im_start_token": {"type": ["integer", "null"]},
         "im_end_token": {"type": ["integer", "null"]},
+        "error": {"type": "string"}
+      }
+    },
+    "idle_reclaim": {
+      "type": "object",
+      "description": "A connection that sends nothing, and one that goes quiet after a request, must both be reclaimed at the advertised idle timeout",
+      "additionalProperties": false,
+      "required": ["status", "idle_ms", "silent_ms", "after_request_ms",
+                   "http_status"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "idle_ms": {"type": "integer", "minimum": 0},
+        "silent_ms": {"type": ["number", "null"], "minimum": 0},
+        "after_request_ms": {"type": ["number", "null"], "minimum": 0},
+        "http_status": {"type": ["integer", "null"]},
         "error": {"type": "string"}
       }
     },
