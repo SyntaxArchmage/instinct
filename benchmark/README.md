@@ -287,9 +287,11 @@ N 个 greedy 请求在一条 barrier 后同时发出，记录每请求 wall（me
 burst 的 wall 与 req/s，以及服务端自己报的调度形状（engine 的 `/stats`
 `queue_depth` / `active`；llama-server 的 `/stats` 没有这两个 gauge，因此记为
 `null` 而不是 0）。burst 的 token 流必须与该 leg 顺序请求的流逐 token 相等——
-并发不能让 decode 结果变，这条比"reps 之间可复现"更强；不相等时 readout 直接失败。这是第一次能把"engine 的
-单 FIFO executor 相对 llama 的 continuous batching 贵多少"直接读出来；阈值仍是
-19 的 OPEN。
+并发不能让 decode 结果变。另记 `serial_wall_s = N × 该 leg 顺序 wall` 与
+`speedup = serial_wall_s / burst_wall_s`：**每条 leg 对自己的单请求代价归一化**，
+所以它回答的是"并发在这台 server 上买到多少"，而不是把两侧单请求 prefill 的差距
+（~2.5×）混进比值。单 FIFO executor 的预期 speedup 就是 1.00（并发买不到任何东西），
+continuous batching 的则取决于 slot 数与负载。阈值仍属 19 的 OPEN。
 
 2026-10-30 H800 GPU 1 的 smoke（warmup=1，1024 prompt）：8 new、reps=1 时
 matched_prefix **8/8**，instinct wall 2.95 s、prefill 363.9 t/s、decode 56.9 t/s；
@@ -307,10 +309,13 @@ TTFT 2.88 s、llama TTFT 0.70 s。两侧 stream 在各自 reps 内 deterministic
 
 2026-10-31 H800 GPU 1 的 4 并发 smoke（256 prompt、8 new、reps=1、warmup=1）：
 顺序 leg 两侧 matched **8/8**；burst 两侧都与各自顺序流逐 token 相等。
-instinct 4 请求 wall median 2.03 s / max 3.24 s、burst wall 3.24 s（1.23 req/s），
-`/stats` 峰值 queue_depth 3、active 恒 1；llama（`-np 4`）wall median 1.48 s /
-max 1.53 s、burst wall 1.53 s（2.61 req/s）。即 engine 在 4 并发下聚合吞吐约为
-llama 的 47%，且排队几乎全部压在最后一个请求上。
+instinct 4 请求 wall median 2.03 s / max 3.25 s、burst wall 3.25 s（1.23 req/s、
+**1.01× vs serial**），三次重复同值；`/stats` 峰值 queue_depth 3、active 恒 1。
+llama（`-np 4`）burst wall 在 1.53–2.06 s 之间波动（1.94–2.62 req/s，
+**0.76–1.01× vs serial**）——4 个 slot 抢同一张卡的 prefill，收益不稳定。
+所以当前能确定的是：engine 并发买不到任何东西（1.01× 与单 FIFO 的预测一致），
+llama 买到的量随 run 波动；两侧聚合吞吐比（~47%）**不能**直接读成调度差距，
+它同时含 ~2.5× 的单请求 prefill 差距。
 
 2026-10-30 的长 context smoke（`--llama-kv f16 --llama-fa on`、8 new、reps=1、
 warmup=0）：4K prompt 时 instinct wall 12.51 s、prefill 331.9 t/s、decode 43.1 t/s，
@@ -364,7 +369,14 @@ stream-frame leg 完整读一个流式 `/generate` 的响应帧，断言
 `Content-Type: text/event-stream`、**没有** `Content-Length`、`Connection: close`、
 连接在 finish 事件之后关闭——SSE 只能靠连接关闭定帧，而其它 leg 都经 urllib 读，
 看不到这些 header。token 流本身由 transports leg 钉住，这里只断言帧本身。
-idle-reclaim leg 发一个 `/health` 后**不再发请求**，要求连接在 `/model` 报告的
+`/model` 的两个 executor 字段（`max_concurrency` = 1、`max_queued` = 16）也在
+schema 里：saturation leg 在一条 64-token generation 之后叠加 3 个 4-token 请求，
+读一次 `/stats`，要求 `queue_depth` 恰好等于叠加数、`active` 等于 `/model` 报的
+`max_concurrency`、`max_queued` 不小于它。叠加的请求只需在 `queue_depth` 里可见，
+所以故意很短（1.3 s，而不是 3 个 64-token 尾巴的 4.7 s）。`max_concurrency` /
+`max_queued` 是 executor 形状经 HTTP 的唯一出口——没有这条 leg，它们只是源码里的
+常量，改了也不会有任何东西报警。上限本身（第 17 个请求的 503）不在本 leg，属于
+admission 拒绝路径。idle-reclaim leg 发一个 `/health` 后**不再发请求**，要求连接在 `/model` 报告的
 `idle_timeout_ms`（默认 1000，外加 1.5 s slack）内以 EOF 关闭、且不再吐任何响应字节
 ——keep-alive 槽位持有线程、请求缓冲区和 `max_connections` 的一个名额，必须按配置
 回收，而不是拖到请求路径的 10 s 读超时。keep-alive leg 在同一条连接上按 `/generate → /score → /generate` 交叉发送，

@@ -303,6 +303,8 @@ void check_model_json() {
     info.eos_token = 248044;
     info.prefill_chunk = 128;
     info.max_connections = 128;
+    info.max_concurrency = 1;
+    info.max_queued = 16;
     info.idle_timeout_ms = 1000;
     info.backend = "cuda";
     info.im_start_token = 151644;
@@ -318,7 +320,8 @@ void check_model_json() {
           ",\"max_score_continuations\":" + std::to_string(
               kMaxScoreContinuations) +
           ",\"max_timeout_ms\":" + std::to_string(kMaxTimeoutMs) +
-          ",\"max_connections\":128,\"idle_timeout_ms\":1000,"
+          ",\"max_connections\":128,\"max_concurrency\":1,\"max_queued\":16,"
+          "\"idle_timeout_ms\":1000,"
           "\"chat\":{\"im_start_token\":151644,\"im_end_token\":151645},"
           "\"build\":{\"commit\":\"0123456789abcdef\",\"dirty\":false}}");
 

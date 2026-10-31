@@ -213,6 +213,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   上界，超出即 400 `invalid n`）、`max_score_continuations`（batch `/score` 的
   candidate 上界）与 `max_timeout_ms`（`timeout_ms` 的上界，超出即 400）；以及
   transport 容量 `max_connections`（连接上限，超出即 503，不是请求校验）；
+  executor 形状 `max_concurrency`（同时执行的 task 数，当前 1）与 `max_queued`
+  （排在后面的 task 上限，当前 16，超出即 503）：scheduler 常量原本只存在于源码，
+  client 无法据此判断并发请求会被执行还是排队——saturation leg 把这两个值钉在
+  `/stats` 的实际读数上（叠加 N 个请求后 `queue_depth == N` 且
+  `active == max_concurrency`）；
   `chat`（`im_start_token` / `im_end_token`）。两个 id 由 chat template 模块自己
   解析（`resolve_chat_tokens`，按模板 emit 的同一组 literal 在 GGUF vocab 里做精确
   文本匹配），所以模板改动与 `/model` 不可能不一致。vocab 里没有这对 token 时两者

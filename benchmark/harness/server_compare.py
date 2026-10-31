@@ -141,12 +141,18 @@ def sample_llama_stream(port: int, body: bytes, timeout_s: float) -> dict:
 
 
 def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
-                    expected: list[int]) -> dict:
+                    expected: list[int], sequential_wall_s: float) -> dict:
     """The concurrent leg: latency, aggregate rate, and the queueing behind it.
 
     Every request carries the same greedy prompt, and `expected` is that
     prompt's sequential stream, so the burst also proves concurrency does not
     change what is decoded -- not merely that it is reproducible.
+
+    `speedup` compares the burst against running the same requests one at a
+    time on this server (`requests x sequential wall`), so it measures what
+    concurrency bought *this* server. A raw cross-engine req/s ratio would not:
+    the two engines' single-request prefill differs several-fold, which has
+    nothing to do with scheduling.
     """
     if any(len(sample["tokens"]) != max_new_tokens
            for sample in result.samples):
@@ -155,7 +161,10 @@ def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
     if any(sample["tokens"] != expected for sample in result.samples):
         bench.fail("a burst stream differs from the sequential one",
                    bench.EXIT_PARTIAL)
-    return bench.burst_summary(result)
+    serial_wall_s = len(result.samples) * sequential_wall_s
+    return {**bench.burst_summary(result),
+            "serial_wall_s": serial_wall_s,
+            "speedup": serial_wall_s / result.burst_wall_s}
 
 
 def summarize(label: str, samples: list[dict],
@@ -200,8 +209,10 @@ def run_leg(command: list[str], port: int, cases, sampler, log_prefix: str,
                                      args.request_timeout_s, burst_path)
             # The burst repeats the first case's prompt, so its token stream
             # must equal that case's sequential stream.
+            serial_wall_s = bench.median_mad(
+                [sample["wall_s"] for sample in samples[0]])["median"]
             burst = summarize_burst(result, args.max_new_tokens,
-                                    samples[0][0]["tokens"])
+                                    samples[0][0]["tokens"], serial_wall_s)
     except bench.BenchError as error:
         bench.fail(f"{error}; {bench.log_tail(log_path)}", error.code)
     finally:
@@ -255,7 +266,8 @@ def main(argv=None) -> int:
                         help="drive both legs over SSE and report TTFT")
     parser.add_argument("--concurrency", type=int, default=0,
                         help="after the sequential reps, drive this many "
-                             "requests at once on each leg (0 disables)")
+                             f"requests at once on each leg (max "
+                             f"{bench.CONCURRENCY_MAX}, 0 disables)")
     parser.add_argument("--require-match", action="store_true",
                         help="fail when matched_prefix != max-new-tokens")
     parser.add_argument("--ngl", type=int,
@@ -272,8 +284,8 @@ def main(argv=None) -> int:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if args.warmup < 0:
         parser.error("--warmup must be non-negative")
-    if args.concurrency < 0:
-        parser.error("--concurrency must be non-negative")
+    if not 0 <= args.concurrency <= bench.CONCURRENCY_MAX:
+        parser.error(f"--concurrency must be in [0, {bench.CONCURRENCY_MAX}]")
     if args.concurrency and args.stream:
         parser.error("--concurrency drives non-stream requests only")
     if args.llama_batch is not None and args.llama_batch <= 0:
@@ -421,7 +433,8 @@ def main(argv=None) -> int:
                       f"wall median={leg['wall_s']['median']:.2f}s "
                       f"max={leg['max_wall_s']:.2f}s "
                       f"burst wall={leg['burst_wall_s']:.2f}s "
-                      f"({leg['requests_per_s']:.2f} req/s), {shape}")
+                      f"({leg['requests_per_s']:.2f} req/s, "
+                      f"{leg['speedup']:.2f}x vs serial), {shape}")
         # Recorded even when the flag is off: a readout that does not say how
         # far the two legs agreed is not a comparison.
         result["match"] = bench.server_compare_match(cases, args.max_new_tokens)

@@ -957,6 +957,39 @@ class LiveSnapshotProbeTest(unittest.TestCase):
         self.assertEqual(result["in_flight"], 0)
 
 
+class SaturationTest(unittest.TestCase):
+    MODEL = {"max_concurrency": 1, "max_queued": 16}
+
+    def test_advertised_caps_describe_the_observed_queue(self):
+        result, passed = server_parity.evaluate_saturation(
+            self.MODEL, 3, telemetry_stats(active=1, queue_depth=3))
+        self.assertTrue(passed)
+        self.assertEqual(result["pending"], 3)
+        self.assertEqual(result["max_queued"], 16)
+
+    def test_unseen_pending_request_fails(self):
+        # Four stacked requests but only three queued: one is unaccounted.
+        _, passed = server_parity.evaluate_saturation(
+            self.MODEL, 4, telemetry_stats(active=1, queue_depth=3))
+        self.assertFalse(passed)
+
+    def test_concurrency_above_the_advertised_cap_fails(self):
+        _, passed = server_parity.evaluate_saturation(
+            self.MODEL, 3, telemetry_stats(active=2, queue_depth=3))
+        self.assertFalse(passed)
+
+    def test_queue_cap_below_the_pending_count_fails(self):
+        _, passed = server_parity.evaluate_saturation(
+            {"max_concurrency": 1, "max_queued": 2}, 3,
+            telemetry_stats(active=1, queue_depth=3))
+        self.assertFalse(passed)
+
+    def test_missing_caps_fail(self):
+        _, passed = server_parity.evaluate_saturation(
+            {}, 3, telemetry_stats(active=1, queue_depth=3))
+        self.assertFalse(passed)
+
+
 class StreamFrameProbeTest(unittest.TestCase):
     @staticmethod
     def handler(content_type="text/event-stream", connection="close",

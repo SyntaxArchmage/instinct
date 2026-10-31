@@ -16,6 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 import server_bench  # noqa: E402
+import server_compare  # noqa: E402
 
 
 def stats(median, mad=0.0, n=3):
@@ -211,7 +212,7 @@ def make_server_artifact(**overrides):
     """The smallest readout the server parity contract accepts."""
     reply = {"status": 200, "finish_reason": "max_tokens"}
     artifact = {
-        "schema": "instinct-server-parity.v28",
+        "schema": "instinct-server-parity.v29",
         "created_at": "2026-10-30T00:00:00Z",
         "code": make_code(),
         "model": {"path": "model.gguf", "sha256": "d" * 64},
@@ -303,6 +304,9 @@ def make_server_artifact(**overrides):
         "live_snapshot": {"status": "pass", "samples": 12, "in_flight": 9,
                           "deficit_samples": 0, "surplus_samples": 2,
                           "max_deficit": 0, "max_surplus": 1},
+        "saturation": {"status": "pass", "pending": 3, "active": 1,
+                       "queue_depth": 3, "max_concurrency": 1,
+                       "max_queued": 16},
         "stream_frame": {"status": "pass", "http_status": 200,
                          "content_type": "text/event-stream",
                          "connection": "close", "content_length": None,
@@ -1092,13 +1096,14 @@ def make_server_compare(**overrides):
 
 
 def burst_leg(*walls, peak_active=1, overlap_samples=0, stats_samples=40):
-    """A leg summary built by the producer, so the fixture cannot drift."""
-    return bench.burst_summary(bench.BurstResult(
+    """A leg summary built by the producers, so the fixture cannot drift."""
+    result = bench.BurstResult(
         [{"wall_s": wall, "queue_ms": 0.0, "tokens": [1]} for wall in walls],
         3.0,
         {"max_depth": 1, "max_active": peak_active,
          "overlap": overlap_samples, "samples": stats_samples,
-         "supported": peak_active is not None}))
+         "supported": peak_active is not None})
+    return server_compare.summarize_burst(result, 1, [1], walls[0])
 
 
 class ServerCompareBurstContractTest(unittest.TestCase):

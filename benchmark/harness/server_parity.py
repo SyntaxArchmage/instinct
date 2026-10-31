@@ -1045,6 +1045,8 @@ def disconnect_probe(port: int, tokens_csv: str, timeout_s: float) -> dict:
     return {"saw_event": saw_event, "finish_reason": sse_finish(received)}
 
 
+# A long enough non-stream generation that the FIFO head is still running while
+# a probe queues work behind it (abandoned task, stacked saturation requests).
 ABANDON_BLOCKER_TOKENS = 64
 # Shutdown drain: only the FIFO head needs a long generation to keep the
 # window open; the queued ones prove the drain by finishing at all, so they
@@ -1161,6 +1163,64 @@ def connection_limit_probe(port: int, max_connections: int,
                   body=response_text(response_body(received)),
                   status="pass" if passed else "fail")
     return result, passed
+
+
+# The executor runs one task at a time, so a long generation leaves every
+# request behind it pending; the pending count stays well inside the queue cap,
+# because this leg is about the readout agreeing with the work -- the rejection
+# path at capacity is a different claim.
+SATURATION_PENDING = 3
+# The queued requests only have to be visible in queue_depth while the head
+# runs, so they stay tiny; the head alone must outlive the /stats read.
+SATURATION_QUEUED_TOKENS = 4
+
+
+def evaluate_saturation(model: dict, pending: int, stats: dict) -> tuple[dict, bool]:
+    """The advertised concurrency and queue caps must match what /stats shows.
+
+    /model reports `max_concurrency` and `max_queued`; a client that stacks
+    `pending` requests behind the one running generation can check both against
+    the server's own counters, so a drift in either constant is caught by the
+    gate instead of by whoever happened to read main.cpp.
+    """
+    result = {"pending": pending,
+              "max_concurrency": model.get("max_concurrency"),
+              "max_queued": model.get("max_queued"),
+              "active": stats["active"],
+              "queue_depth": stats["queue_depth"]}
+    # The cap must be at least the concurrency it advertises, and a client that
+    # stacked `pending` requests must find exactly those in the queue.
+    passed = (isinstance(result["max_queued"], int)
+              and isinstance(result["max_concurrency"], int)
+              and result["max_queued"] >= max(result["max_concurrency"], pending)
+              and result["active"] == result["max_concurrency"]
+              and result["queue_depth"] == pending)
+    result["status"] = "pass" if passed else "fail"
+    return result, passed
+
+
+def saturation_probe(port: int, tokens_csv: str, model: dict,
+                     timeout_s: float) -> tuple[dict, bool]:
+    """Hold one generation and stack requests behind it, then read /stats: the
+    pending count must be visible and /model's caps must describe it.
+
+    `model` is the /model payload the caller already read: the server
+    serializes it once at startup, so a second read could only repeat it.
+    """
+    head = bench.parity_generate_body(tokens_csv, ABANDON_BLOCKER_TOKENS)
+    tail = bench.parity_generate_body(tokens_csv, SATURATION_QUEUED_TOKENS)
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    with contextlib.closing(connect_generate(port, head, timeout_s,
+                                             cap=None)) as blocker, \
+            contextlib.ExitStack() as stack:
+        queued = [stack.enter_context(contextlib.closing(
+            connect_generate(port, tail, timeout_s, cap=None)))
+            for _ in range(SATURATION_PENDING)]
+        stats = read_stats(port, probe_timeout)
+        read_socket(blocker)  # drain so the next leg starts clean
+        for sock in queued:
+            read_socket(sock)
+    return evaluate_saturation(model, SATURATION_PENDING, stats)
 
 
 def abandon_probe(port: int, tokens_csv: str, timeout_s: float,
@@ -1883,6 +1943,11 @@ def main(argv=None) -> int:
             # the snapshot cannot reuse prefix_stats, which predates the probe.
             connections_result, connections_passed = connection_limit_probe(
                 port, max_connections, args.request_timeout_s)
+            # /model advertises the executor's concurrency and queue limits;
+            # stacking requests behind one generation checks both against the
+            # server's own counters instead of trusting the constants.
+            saturation_result, saturation_passed = saturation_probe(
+                port, tokens_csv, model_info, args.request_timeout_s)
             # Keep-alive framing is independent of the connection cap: several
             # requests on one fd must each be length-delimited. Runs before the
             # at-rest snapshot so its admission is in that readout.
@@ -1978,6 +2043,7 @@ def main(argv=None) -> int:
         passed = passed and keepalive_passed
         passed = passed and stream_frame_passed
         passed = passed and live_passed
+        passed = passed and saturation_passed
         passed = passed and expect_continue_passed
         passed = passed and chat_passed
         identity_result, identity_passed = evaluate_server_identity(
@@ -1986,7 +2052,7 @@ def main(argv=None) -> int:
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v28",
+            "schema": "instinct-server-parity.v29",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -2021,6 +2087,7 @@ def main(argv=None) -> int:
         result["keepalive"] = keepalive_result
         result["stream_frame"] = stream_frame_result
         result["live_snapshot"] = live_result
+        result["saturation"] = saturation_result
         result["idle_reclaim"] = idle_result
         result["chat"] = chat_result
         result["server_identity"] = identity_result
@@ -2129,6 +2196,10 @@ def main(argv=None) -> int:
     print(f"  connections: cap {connections_result['max_connections']} "
           f"over={connections_result['http_status']} "
           f"{connections_result['status']}")
+    print(f"  saturation: active {saturation_result['active']}/"
+          f"{saturation_result['max_concurrency']} queued "
+          f"{saturation_result['queue_depth']}/{saturation_result['max_queued']} "
+          f"{saturation_result['status']}")
     print(f"  telemetry: requests {telemetry_result['requests']} = "
           f"accounted {telemetry_result['accounted']} "
           f"metrics {telemetry_result['metrics']['samples']} samples "

@@ -30,9 +30,6 @@ DEFAULT_HOT_PROMPTS = 4
 # The burst uses its own token range so no burst prompt can hit the sequential
 # leg's prefix cache and turn a cold prefill into a partial one.
 BURST_PROMPT_START = 200000
-# Mirrors kMaxQueuedGenerations: the server answers 503 past a 16-entry queue,
-# so a wider burst would mix rejections into the readout.
-BURST_MAX_CONCURRENCY = 16
 MAX_SCORE_CONTINUATIONS = bench.MAX_SCORE_CONTINUATIONS
 CACHE_TAGS = ("hit", "prefix", "miss", "uncached", "ineligible")
 # Cache-skipped samples are pure prompt prefill; a miss is dominated by the
@@ -339,7 +336,7 @@ def main(argv=None) -> int:
     parser.add_argument("--concurrency", type=int, default=0,
                         help="generate mode: after the sequential leg, drive "
                              f"this many requests at once (max "
-                             f"{BURST_MAX_CONCURRENCY}, 0 disables)")
+                             f"{bench.CONCURRENCY_MAX}, 0 disables)")
     parser.add_argument("--mode", choices=("generate", "score"),
                         default="generate", help="request endpoint to drive")
     parser.add_argument("--continuations", type=int, default=None,
@@ -398,8 +395,8 @@ def main(argv=None) -> int:
         parser.error("requests, prompt-tokens, and prefill-chunk must be positive")
     if args.mode == "score" and args.concurrency:
         parser.error("--concurrency is generate-only")
-    if not 0 <= args.concurrency <= BURST_MAX_CONCURRENCY:
-        parser.error(f"concurrency must be in [0, {BURST_MAX_CONCURRENCY}]")
+    if not 0 <= args.concurrency <= bench.CONCURRENCY_MAX:
+        parser.error(f"concurrency must be in [0, {bench.CONCURRENCY_MAX}]")
     if args.suffix_tokens is not None and args.suffix_tokens <= 0:
         parser.error("suffix-tokens must be positive")
     if args.hot_prompts <= 0:

@@ -298,6 +298,8 @@
         "wall_s",
         "burst_wall_s",
         "requests_per_s",
+        "serial_wall_s",
+        "speedup",
         "max_wall_s",
         "peak_active",
         "overlap_samples",
@@ -320,6 +322,16 @@
         "requests_per_s": {
           "type": "number",
           "exclusiveMinimum": 0
+        },
+        "serial_wall_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "the same requests run one at a time on this server"
+        },
+        "speedup": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "serial_wall_s / burst_wall_s: what concurrency bought this server, with its own single-request cost factored out"
         },
         "peak_active": {
           "$ref": "#/definitions/gauge_count"

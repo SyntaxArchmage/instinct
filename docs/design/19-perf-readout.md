@@ -322,12 +322,14 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   sweep、cycle entry sweep 与 budget×entry matrix（27B、4 个 hot prompts：budget
   2048/entries 2、2048/4、4096/2 全 miss，4096/4 命中 1/3；两个 capacity 必须同时
   足够）；更长 prompt 下的 budget 区分、warmup/repeat 分层与默认值冻结仍未做。
-- `server_compare.py --concurrency N` 已把两条腿放到同一个 burst 下：27B/256-token/
-  8 new/4 并发，instinct burst wall 3.24 s（1.24 req/s、`active` 恒 1），llama-server
-  （`-np 4`）1.53 s（2.62 req/s），两侧 token 流都与各自顺序流逐 token 相等。这一条
-  取代了"两边不可直接比"的旧说法：现在能读，只是还没有阈值。注意两侧的调度面
-  本来不同：engine 是单 FIFO executor（`active` 恒 1），llama 是 `-np N` 的
-  continuous batching；读数记录的是这个差异本身，不构成"谁更对"的结论。
+- `server_compare.py --concurrency N` 已把两条腿放到同一个 burst 下，并按各自的
+  单请求代价归一化：27B/256-token/8 new/4 并发，instinct burst wall 3.25 s
+  （1.23 req/s、**1.01× vs serial**、`active` 恒 1），llama-server（`-np 4`）
+  1.53–2.06 s（1.94–2.62 req/s、**0.76–1.01× vs serial**）；两侧 token 流都与
+  各自顺序流逐 token 相等。`speedup = N × 顺序 wall / burst wall` 是自参照量，
+  不含两侧单请求 prefill 的 ~2.5× 差距，所以跨引擎的裸 req/s 比（~47%）不能读成
+  调度收益。未决：speedup 的阈值、以及 llama 侧同一 burst 的波动是 slot 争用还是
+  测量噪声，需要重复与 `-np` 扫描才能回答。
 - concurrent leg（`server_bench.py`）已记录**排队分解 + 端到端延迟 + 吞吐**：27B/256-token/8 new/6 并发，
   `queue_ms` median 2.0 s、max 4.0 s，wall median 2.8 s，burst wall 4.8 s
   （1.25 req/s），`/stats` 峰值 queue_depth 5、active 恒为 1、`active > 1` 样本

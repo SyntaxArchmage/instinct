@@ -537,6 +537,9 @@ CONCURRENCY_SAMPLE_INTERVAL_S = 0.05
 # Firing every request on one barrier needs a moment for the last thread to
 # reach it; a wider spread would turn a burst into a stagger.
 CONCURRENCY_BARRIER_TIMEOUT_S = 60
+# Mirrors the engine's kMaxQueuedGenerations: past it the server answers 503 and
+# the burst stops measuring queueing, so both readouts refuse the request early.
+CONCURRENCY_MAX = 16
 
 
 class BurstResult(NamedTuple):

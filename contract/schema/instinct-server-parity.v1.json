@@ -12,7 +12,7 @@
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
     "server_identity", "keepalive", "stream_frame", "live_snapshot",
-    "idle_reclaim", "chat"
+    "saturation", "idle_reclaim", "chat"
   ],
   "properties": {
     "schema": {
@@ -365,6 +365,22 @@
         "surplus_samples": {"$ref": "#/definitions/count"},
         "max_deficit": {"$ref": "#/definitions/delta"},
         "max_surplus": {"$ref": "#/definitions/delta"},
+        "error": {"type": "string"}
+      }
+    },
+    "saturation": {
+      "type": "object",
+      "description": "/model's executor caps checked against /stats while requests are stacked behind one generation",
+      "additionalProperties": false,
+      "required": ["status", "pending", "active", "queue_depth",
+                   "max_concurrency", "max_queued"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "pending": {"$ref": "#/definitions/count"},
+        "active": {"$ref": "#/definitions/count"},
+        "queue_depth": {"$ref": "#/definitions/count"},
+        "max_concurrency": {"$ref": "#/definitions/count"},
+        "max_queued": {"$ref": "#/definitions/count"},
         "error": {"type": "string"}
       }
     },
