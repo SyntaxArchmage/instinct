@@ -11,7 +11,7 @@
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
-    "server_identity", "keepalive", "idle_reclaim", "chat"
+    "server_identity", "keepalive", "stream_frame", "idle_reclaim", "chat"
   ],
   "properties": {
     "schema": {
@@ -347,6 +347,23 @@
         "silent_ms": {"type": ["number", "null"], "minimum": 0},
         "after_request_ms": {"type": ["number", "null"], "minimum": 0},
         "http_status": {"type": ["integer", "null"]},
+        "error": {"type": "string"}
+      }
+    },
+    "stream_frame": {
+      "type": "object",
+      "description": "A streamed generation must declare no Content-Length and close the connection to delimit itself",
+      "additionalProperties": false,
+      "required": ["status", "http_status", "content_type", "connection",
+                   "content_length", "closed"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "http_status": {"type": ["integer", "null"]},
+        "content_type": {"type": ["string", "null"]},
+        "connection": {"type": ["string", "null"]},
+        "content_length": {"type": ["string", "null"]},
+        "closed": {"type": "boolean"},
+        "finish_reason": {"type": ["string", "null"]},
         "error": {"type": "string"}
       }
     },

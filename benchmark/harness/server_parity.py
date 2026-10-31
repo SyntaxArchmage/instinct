@@ -434,6 +434,9 @@ def evaluate_telemetry(stats: dict, metrics: dict) -> tuple[dict, bool]:
 # The interleaved order matters: each route must be *followed* by another
 # request, otherwise its fd handback is never exercised.
 KEEPALIVE_ROUTES = ("/generate", "/score", "/generate")
+# A small budget keeps the streamed frame cheap; the token count is not this
+# probe's claim, so it only needs to be non-zero.
+STREAM_FRAME_TOKENS = 3
 
 
 def keepalive_probe(port: int, tokens_csv: str,
@@ -542,6 +545,45 @@ def idle_reclaim_probe(port: int, idle_timeout_ms: int,
     passed = (result["http_status"] == 200
               and result["silent_ms"] <= limit
               and result["after_request_ms"] <= limit)
+    result["status"] = "pass" if passed else "fail"
+    return result, passed
+
+
+def stream_frame_probe(port: int, tokens_csv: str,
+                       timeout_s: float) -> tuple[dict, bool]:
+    """A streamed generation's frame: no length, closed to delimit it.
+
+    An SSE response has no Content-Length, so the closing connection is the
+    only frame boundary. Every other leg reads streams through urllib, which
+    hides both facts; this one reads the frame directly and claims only frame
+    facts -- the token stream itself is pinned by the transports leg.
+    """
+    body = bench.parity_generate_body(tokens_csv, STREAM_FRAME_TOKENS,
+                                      stream=True)
+    result = {"content_type": None, "connection": None,
+              "content_length": None, "closed": False}
+    try:
+        with contextlib.closing(connect_generate(port, body, timeout_s)) as sock:
+            response = http.client.HTTPResponse(sock)
+            response.begin()
+            result.update(http_status=response.status,
+                          content_type=response.getheader("Content-Type"),
+                          connection=response.getheader("Connection"),
+                          content_length=response.getheader("Content-Length"))
+            stream = response.read()  # until the server closes
+    except (OSError, http.client.HTTPException) as error:
+        result.update(status="fail", error=transport_error(error))
+        return result, False
+    # A stream that ends without a finish event has no termination to frame.
+    result["closed"] = stream.endswith(b"\n\n")
+    result["finish_reason"] = sse_finish(stream)
+    passed = (result["http_status"] == 200
+              and (result["content_type"] or "").startswith(
+                  "text/event-stream")
+              and result["content_length"] is None
+              and result["connection"] == "close"
+              and result["closed"]
+              and result["finish_reason"] is not None)  # a finish event ends it
     result["status"] = "pass" if passed else "fail"
     return result, passed
 
@@ -1780,6 +1822,10 @@ def main(argv=None) -> int:
             reuse_before = read_stats(port, args.request_timeout_s)
             keepalive_result, keepalive_passed = keepalive_probe(
                 port, tokens_csv, args.request_timeout_s)
+            # An SSE response has no Content-Length, so only the closing
+            # connection delimits it; urllib hides that from every other leg.
+            stream_frame_result, stream_frame_passed = stream_frame_probe(
+                port, tokens_csv, args.request_timeout_s)
             # Reuse is observed, not inferred from "no error": the server
             # counts each request after the first on a connection, so three
             # requests on one connection leave exactly two behind.
@@ -1853,6 +1899,7 @@ def main(argv=None) -> int:
         passed = passed and connections_passed
         passed = passed and idle_passed
         passed = passed and keepalive_passed
+        passed = passed and stream_frame_passed
         passed = passed and expect_continue_passed
         passed = passed and chat_passed
         identity_result, identity_passed = evaluate_server_identity(
@@ -1861,7 +1908,7 @@ def main(argv=None) -> int:
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v26",
+            "schema": "instinct-server-parity.v27",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -1894,6 +1941,7 @@ def main(argv=None) -> int:
             result["large_prompt"] = large_prompt
         result["connections"] = connections_result
         result["keepalive"] = keepalive_result
+        result["stream_frame"] = stream_frame_result
         result["idle_reclaim"] = idle_result
         result["chat"] = chat_result
         result["server_identity"] = identity_result
@@ -1987,6 +2035,9 @@ def main(argv=None) -> int:
     print(f"  idle_reclaim: {idle_result['idle_ms']} ms -> silent "
           f"{idle_result['silent_ms']} ms, after request "
           f"{idle_result['after_request_ms']} ms {idle_result['status']}")
+    print(f"  stream_frame: connection={stream_frame_result['connection']} "
+          f"length={stream_frame_result['content_length']} "
+          f"{stream_frame_result['status']}")
     print(f"  keepalive: {keepalive_result['statuses']} "
           f"content_length={keepalive_result['content_length']} "
           f"reuses={keepalive_result['stats']['requests_reused_delta']} "

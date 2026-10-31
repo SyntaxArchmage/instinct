@@ -903,6 +903,57 @@ class KeepaliveStatsTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class StreamFrameProbeTest(unittest.TestCase):
+    @staticmethod
+    def handler(content_type="text/event-stream", connection="close",
+                length=None, events=server_parity.STREAM_FRAME_TOKENS,
+                finish="max_tokens"):
+        body = b"".join(b'data: {"token":%d,"done":false}\n\n' % token
+                        for token in range(events))
+        body += (b'data: {"finish_reason":"' + finish.encode() +
+                 b'","timings":{}}\n\n')
+        response = mock.Mock()
+        response.status = 200
+        response.read.return_value = body
+        response.getheader.side_effect = {
+            "Content-Type": content_type,
+            "Connection": connection,
+            "Content-Length": None if length is None else str(length),
+        }.get
+        return response
+
+    def run_probe(self, response):
+        with mock.patch.object(server_parity, "connect_generate",
+                               return_value=FakeSocket([])), \
+                mock.patch.object(server_parity.http.client, "HTTPResponse",
+                                  return_value=response):
+            return server_parity.stream_frame_probe(18181, "1,2", 5.0)
+
+    def test_event_stream_frame_passes(self):
+        result, passed = self.run_probe(self.handler())
+        self.assertTrue(passed)
+        self.assertIsNone(result["content_length"])
+        self.assertEqual(result["connection"], "close")
+
+    def test_content_length_fails(self):
+        _, passed = self.run_probe(self.handler(length=100))
+        self.assertFalse(passed)
+
+    def test_keep_alive_fails(self):
+        _, passed = self.run_probe(self.handler(connection="keep-alive"))
+        self.assertFalse(passed)
+
+    def test_wrong_media_type_fails(self):
+        _, passed = self.run_probe(self.handler(content_type="application/json"))
+        self.assertFalse(passed)
+
+    def test_stream_without_finish_event_fails(self):
+        response = self.handler()
+        response.read.return_value = b'data: {"token":1}\n\n'
+        _, passed = self.run_probe(response)
+        self.assertFalse(passed)
+
+
 class IdleReclaimProbeTest(unittest.TestCase):
     def run_probe(self, silent_chunks, after_chunks, timeout_ms=1000):
         socks = [FakeSocket(silent_chunks), FakeSocket(after_chunks)]
