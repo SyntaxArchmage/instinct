@@ -448,6 +448,31 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   再 clone 一次 full source 给 scorer（共两次），miss 时 source 与 scoring state 也
   各一份。没有 TTL，也没有通用 block-level prefix cache。
 
+### executor 从「一次一个 task 跑到底」改成调度器驱动
+
+上一节的 FIFO executor 一次只跑一个 task：长 prompt 会挡住所有短请求，而
+`frontend/interleave.h` 的 `InterleavedSessions`（0→1 已在 [11](11-prefill-forward.md) 落地）
+已经把 prompt 切片、round-robin 与 per-sequence 计时做好了。接线的形状：
+
+- executor 持有 `scheduler::Scheduler` 与 `InterleavedSessions<ModelT>`，**只有一个线程**
+  驱动它们（两者都不是线程安全的）。connection 线程只入队，不再调用模型。
+- 一个 task 的生命周期在 executor 上分裂成三段：`admit`（把 `GenerateQuery` 变成
+  sequence，命中 prompt cache 时把 `prefix_source` 传给 `submit`）→ `drain`（反复
+  `run_once`）→ `finish`（写响应、放 writer）。**admission 必须在 executor 线程发生**，
+  否则连接线程无法在池满时同步回 503。
+- `max_concurrency` = `AdmissionLimits::max_sequences`，是 operator 的配置而不是源码常量；
+  `/model` 如实上报，server gate 的 rejection leg 按该值填满队列。
+- 「谁现在能跑」由 scheduler 决定，不由 TaskQueue 的 FIFO 顺序决定。TaskQueue 退化为
+  一个 admission 队列：满了就 503，装在里面的 task 等 executor 有空位。
+
+**为什么不是加线程**：模型在单 stream 上跑，多线程只会争同一块设备；交错的价值来自
+切分，不来自并行。这也是 [11](11-prefill-forward.md) 说的 serial chunk scheduler。
+
+**代价**：单个 task 的 `queue_ms` 语义变成「入队 → 第一次被 `step()` 选中」，而
+`prompt_ms` / `predicted_ms` 不再等于整段 wall time（它们现在只算自己那条 sequence 的
+模型时间，见 interleave 的 per-sequence 计时）。读数的可比性由 readout suite 的
+`decode_steps` / token 数保证，不由 wall time 保证。
+
 ## Rejected alternatives
 
 | 方案 | 否决原因 |
@@ -455,7 +480,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 | 只保留 one-shot `generate` | 无法 streaming、chunked prompt 或取消 |
 | 在 Session/streaming 之前先做 HTTP server | 没有可复用的 per-request 状态机与取消语义 |
 | Session 内加锁/线程安全 | state 属于一条 sequence；并发应由每请求一个 Session + scheduler 负责 |
-| server 层 mutex 串行 generation | 无法把 admission 与执行分离，慢客户端会在持锁期间写 SSE；改用 bounded FIFO + 单 executor |
+| server 层 mutex 串行 generation | 无法把 admission 与执行分离，慢客户端会在持锁期间写 SSE；改用 bounded admission 队列 + 单 executor |
 | callback 返回 void | 调用方无法主动停止，serving 无法取消 |
 | 在 sampler 内屏蔽 stop token | stop 是 post-sampling 终止条件；mask 会改变采样分布，终止语义应统一在 Session/driver 层 |
 | server 直接持有 Session 跑循环以取得取消控制 | 需要复制 driver 循环并绕过 `GenerateRequest::cancel`；取消改由 request 级 predicate 表达 |
@@ -463,15 +488,17 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 | 不做 prompt cache（每次重新 prefill） | 重复 prompt 的 prefill 是主要固定成本；LRU exact cache 是最小的 0→1 |
 | 直接上通用 block-level prefix cache | 需要 block table、任意 token prefix 指纹与更复杂的 eviction；先做 prompt LRU + n=1 prefix extension，block-level 的簿记层已在 [11](11-prefill-forward.md) 落地 0→1，接线到 executor 与 GDN state 的处理仍 OPEN |
 | 第一版 cache 覆盖 stream 的 `n>1` | SSE 只支持单序列；`stream=1&n>1` 在解析期 400 |
+| 给 executor 加线程以「并发」 | 模型在单 stream 上跑，多线程只争同一块设备；交错的价值来自 prompt 切片，引擎侧已有 `InterleavedSessions` |
 
 ## OPEN
 
 - OpenAI-compatible schema（JSON request body、文本 prompt）何时接入；依赖 tokenizer。
 - auth/TLS：独立于 tokenizer，何时需要由部署方式决定。
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
-- per-request Session/DeviceModelState 生命周期与复用、CUDA 显存 admission、真正的并发
-  model 执行（batching/scheduler）与 backpressure。Batching 归
-  [11](11-prefill-forward.md)/M4。
+- per-request Session/DeviceModelState 生命周期与复用、CUDA 显存 admission 与
+  backpressure。**串行**的 concurrent model 执行已定形（见上文的调度器驱动 executor）；
+  把多条 sequence 合成一次 forward 的 **batching** 仍归 [11](11-prefill-forward.md)/M4，
+  它要求 backend 能服务一个 group，而现在的 kernel 只能服务一条。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - group sampling（`n>1`）当前整体占 1 个 FIFO slot、由 executor 串行跑完；admission
   按 request 而非 sample 计，最坏会造成 n 倍的 head-of-line blocking。按 sample 准入 /
