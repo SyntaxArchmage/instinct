@@ -529,6 +529,19 @@ def http_request(url: str, timeout: float, body: bytes | None = None,
     return status, response
 
 
+def json_get_reused(sock: socket.socket, path: str) -> dict:
+    """GET `path` on an already-open connection and parse the JSON body.
+
+    Readouts that sample while requests are in flight must not open a
+    connection per sample: each accept costs the server a thread and a
+    `max_connections` slot, which perturbs the queueing being measured.
+    """
+    sock.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+    response = http.client.HTTPResponse(sock)
+    response.begin()
+    return parse_json_body(response.read(), f"{path} response")
+
+
 # Sends a request (GET when body is None, POST otherwise), checks the status,
 # and returns (wall_s, parsed JSON). The wall clock stops before parsing so
 # client work is not charged to the readout.

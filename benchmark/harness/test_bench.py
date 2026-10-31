@@ -1137,6 +1137,45 @@ class ServerCompareContractTest(unittest.TestCase):
             bench.validate_server_compare(readout)
 
 
+class BurstTokensTest(unittest.TestCase):
+    def test_burst_tokens_are_disjoint_from_sequential_ones(self):
+        sequential = {server_bench.make_prompt(1, 64)[0],
+                      server_bench.make_prompt(2, 64)[0]}
+        burst = server_bench.burst_tokens(64, 2)
+        self.assertEqual(len(burst), 2)
+        self.assertTrue(set(burst).isdisjoint(sequential))
+
+
+class SummarizeBurstTest(unittest.TestCase):
+    NO_OVERLAP = {"max_depth": 2, "max_active": 1, "overlap": 0, "samples": 40}
+
+    @staticmethod
+    def sample(queue_ms, wall_s):
+        return {"queue_ms": queue_ms, "wall_s": wall_s}
+
+    def test_counts_the_queueing_the_client_saw(self):
+        summary = server_bench.summarize_burst(
+            [self.sample(0.0, 1.0), self.sample(3.0, 4.0),
+             self.sample(9.0, 10.0)], self.NO_OVERLAP, 12.0)
+        self.assertEqual(summary["queued"], 2)
+        self.assertEqual(summary["max_queue_ms"], 9.0)
+        self.assertEqual(summary["queue_ms"]["median"], 3.0)
+        self.assertEqual(summary["wall_s"]["median"], 4.0)
+        self.assertEqual(summary["burst_wall_s"], 12.0)
+        self.assertEqual(summary["requests_per_s"], 0.25)
+        self.assertEqual(summary["peak_queue_depth"], 2)
+        # A single executor never runs two tasks at once; overlap is what
+        # continuous batching would introduce, so it must stay 0.
+        self.assertEqual(summary["overlap_samples"], 0)
+
+    def test_reports_overlap_when_active_exceeds_one(self):
+        peaks = dict(self.NO_OVERLAP, max_active=2, overlap=1)
+        summary = server_bench.summarize_burst(
+            [self.sample(1.0, 2.0), self.sample(2.0, 3.0)], peaks, 3.0)
+        self.assertEqual(summary["overlap_samples"], 1)
+        self.assertEqual(summary["peak_active"], 2)
+
+
 class ScoreBodyTest(unittest.TestCase):
     def test_score_body_lists_distinct_continuations(self):
         body = server_bench.score_body("1,2", 2, 3)

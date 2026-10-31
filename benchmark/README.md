@@ -140,6 +140,18 @@ budget × entry **matrix**，单值 axis 就是固定一档。`--compare-cache` 
 只记录）。结果写 `benchmark/results/readout/`，不参与 committed baseline；多热
 workload 的 budget 区分仍是初步的。
 
+`--concurrency N`（仅 generate）在顺序 leg 之后加一条 **concurrent leg**：N 个请求
+在同一个 barrier 后同时发出，另起一条连接每 50 ms 采样一次 `/stats`。它同时记录
+三件事：每个请求的 **wall**（端到端延迟）与 **queue_ms**（admission→executor start
+的排队分解）、整个 burst 从 barrier 释放到最后一个完成的 **wall / req/s**，以及
+`/stats` 观察到的峰值 `queue_depth`、`active`、`active > 1` 的样本数。当前单 FIFO
+executor 的预期读数是：一个请求立刻开始，其余 `queue_ms` 按整段 generation 递增，
+`queue_depth = N−1` 而 `active` 恒为 1、`active > 1` 样本为 0。这些是**观察值，不是
+断言**——`queue_ms` 只是分解项，batching 可以压低它而端到端延迟与吞吐各自变动，
+所以三者都记录，别把 queue_ms 当唯一指标。burst 用独立的 token 区间
+（`BURST_PROMPT_START`），保证不会命中顺序 leg 的 prefix cache；`--concurrency` 上限
+16，因为更宽的 burst 会被 503 拒掉，读出来的就不是排队。
+
 ```bash
 python3 benchmark/harness/server_bench.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
@@ -174,6 +186,11 @@ python3 benchmark/harness/server_bench.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
   --prompt-tokens 1024 --requests 4 --max-new-tokens 8 \
   --pattern alternate --compare-cache
+
+# 并发 leg：6 个请求同时发出，读排队（不是吞吐）
+python3 benchmark/harness/server_bench.py \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --prompt-tokens 256 --requests 3 --max-new-tokens 8 --concurrency 6
 
 # verifier 侧：/score（2 个 16-token continuation）
 python3 benchmark/harness/server_bench.py \

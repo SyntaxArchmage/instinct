@@ -322,6 +322,13 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   sweep、cycle entry sweep 与 budget×entry matrix（27B、4 个 hot prompts：budget
   2048/entries 2、2048/4、4096/2 全 miss，4096/4 命中 1/3；两个 capacity 必须同时
   足够）；更长 prompt 下的 budget 区分、warmup/repeat 分层与默认值冻结仍未做。
+- concurrent leg 已记录**排队分解 + 端到端延迟 + 吞吐**：27B/256-token/8 new/6 并发，
+  `queue_ms` median 2.0 s、max 4.0 s，wall median 2.8 s，burst wall 4.8 s
+  （1.25 req/s），`/stats` 峰值 queue_depth 5、active 恒为 1、`active > 1` 样本
+  0/96（50 ms 采样）。这些是观察值而非断言。未决：burst 的 token 长度/并发档位
+  如何固定成一档可比较的 standard recipe（采样间隔已写进 artifact，档位尚未），
+  以及它与 llama-server 的对照方式——llama 侧本来就是 continuous batching，两边
+  现在不可直接比。
 - eval-result 驱动的自动 promote/rollback 状态机、`Eval-Run:` commit trailer，以及
   候选 config 的写入/回滚。
 - `readout-run.v1` / `readout-gate.v1` / `readout-parity.v1` /

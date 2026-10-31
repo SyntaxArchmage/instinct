@@ -14,7 +14,9 @@ Example:
 from __future__ import annotations
 
 import argparse
+import socket
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -27,6 +29,15 @@ MAX_CACHE_TOKENS = 1 << 20  # mirrors --prefill-cache-tokens in the server
 DEFAULT_CACHE_ENTRIES = 8
 MAX_CACHE_ENTRIES = 1024  # mirrors --prefill-cache-entries in the server
 DEFAULT_HOT_PROMPTS = 4
+# The burst uses its own token range so no burst prompt can hit the sequential
+# leg's prefix cache and turn a cold prefill into a partial one.
+BURST_PROMPT_START = 200000
+# Mirrors kMaxQueuedGenerations: the server answers 503 past a 16-entry queue,
+# so a wider burst would mix rejections into the readout.
+BURST_MAX_CONCURRENCY = 16
+# The burst reads /stats from one reused connection at this pace; the quantity
+# is a plateau lasting seconds, so this only has to sample it, not trace it.
+BURST_SAMPLE_INTERVAL_S = 0.05
 MAX_SCORE_CONTINUATIONS = bench.MAX_SCORE_CONTINUATIONS
 CACHE_TAGS = ("hit", "prefix", "miss", "uncached", "ineligible")
 # Cache-skipped samples are pure prompt prefill; a miss is dominated by the
@@ -116,12 +127,120 @@ def score_body(tokens: str, continuations: int, continuation_tokens: int) -> str
     ])
 
 
+def generate_request(args, tokens: str) -> bytes:
+    """The /generate body both legs send; a divergence would invalidate the
+    comparison between them."""
+    return bench.generate_body(
+        tokens, args.max_new_tokens, args.n,
+        temperature=1.0 if args.n > 1 else 0.0).encode()
+
+
 def read_stats(port: int) -> dict:
     return bench.http_json(f"http://127.0.0.1:{port}/stats", 5.0)[1]
 
 
+def burst_tokens(base: int, count: int) -> list[str]:
+    """Prompt token lists for the concurrent leg, disjoint from the others."""
+    return [make_prompt(BURST_PROMPT_START + index * (base + 1), base)[0]
+            for index in range(count)]
+
+
+def summarize_burst(samples: list[dict], peaks: dict,
+                    burst_wall_s: float) -> dict:
+    """What the burst measured: latency per request, aggregate throughput, and
+    the queueing that a batched executor would flatten."""
+    queue_ms = [sample["queue_ms"] for sample in samples]
+    wall_s = [sample["wall_s"] for sample in samples]
+    return {
+        "queue_ms": bench.median_mad(queue_ms),
+        "max_queue_ms": max(queue_ms),
+        "queued": sum(1 for value in queue_ms if value > 0),
+        "wall_s": bench.median_mad(wall_s),
+        "burst_wall_s": burst_wall_s,
+        "requests_per_s": len(samples) / burst_wall_s if burst_wall_s else None,
+        "peak_queue_depth": peaks["max_depth"],
+        "peak_active": peaks["max_active"],
+        "overlap_samples": peaks["overlap"],
+        "stats_samples": peaks["samples"],
+        "sample_interval_s": BURST_SAMPLE_INTERVAL_S,
+    }
+
+
+def run_burst(port: int, args, tokens_list: list[str]) -> dict:
+    """Drive `--concurrency` requests at once and watch the queue behind them.
+
+    The executor is a single FIFO, so the interesting readout is not just
+    throughput but the queueing the client sees: one request starts at once,
+    the rest report `queue_ms` growing by roughly one generation each, and
+    /stats sampled during the burst shows queue depth while active stays at 1.
+    `queue_ms` is a decomposition, not a verdict -- batching can cut it while
+    per-request wall and aggregate throughput move independently, and all three
+    are recorded so they can be compared later.
+    """
+    start = threading.Barrier(len(tokens_list))
+    stop = threading.Event()
+    samples: list[dict] = []
+    peaks = {"max_depth": 0, "max_active": 0, "overlap": 0, "samples": 0}
+    errors: list[str] = []
+
+    def sample(sock: socket.socket) -> None:
+        while not stop.is_set():
+            try:
+                stats = bench.json_get_reused(sock, "/stats")
+            except (OSError, bench.BenchError):
+                return  # the server closed the connection out from under us
+            peaks["max_depth"] = max(peaks["max_depth"], stats["queue_depth"])
+            peaks["max_active"] = max(peaks["max_active"], stats["active"])
+            peaks["overlap"] += stats["active"] > 1
+            peaks["samples"] += 1
+            time.sleep(BURST_SAMPLE_INTERVAL_S)
+
+    def drive(tokens: str) -> None:
+        start.wait()  # every request is in flight at once, not staggered
+        started = time.monotonic()
+        try:
+            wall_s, payload = bench.http_json(
+                f"http://127.0.0.1:{port}/generate", args.request_timeout_s,
+                generate_request(args, tokens))
+        except (OSError, bench.BenchError) as error:
+            # A worker thread cannot fail the run; collect and report once.
+            errors.append(f"burst request: {error}")
+            return
+        timings = payload.get("timings") or {}
+        samples.append({"wall_s": wall_s,
+                        "queue_ms": timings.get("queue_ms") or 0.0})
+        spans.append((started, time.monotonic()))
+
+    spans: list[tuple[float, float]] = []
+    stats_sock = socket.create_connection(("127.0.0.1", port),
+                                          timeout=args.request_timeout_s)
+    watcher = threading.Thread(target=sample, name="burst-stats",
+                               args=(stats_sock,), daemon=True)
+    watcher.start()
+    threads = [threading.Thread(target=drive, name=f"burst-{index}",
+                                args=(tokens,), daemon=True)
+               for index, tokens in enumerate(tokens_list)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    stop.set()
+    watcher.join()
+    stats_sock.close()
+    if errors:
+        bench.fail(errors[0], bench.EXIT_PARTIAL)
+    if len(samples) != len(tokens_list):
+        bench.fail(f"burst completed {len(samples)}/{len(tokens_list)} "
+                   "requests", bench.EXIT_PARTIAL)
+    # Barrier release to last completion: the aggregate the burst achieved.
+    burst_wall_s = max(end for _, end in spans) - min(begin for begin, _ in spans)
+    return {"requests": len(tokens_list),
+            "samples": samples, **summarize_burst(samples, peaks, burst_wall_s)}
+
+
 def run_variant(args, cache_tokens: int, cache_entries: int | None,
-                prompts: list[tuple[str, int]], port: int, hardware: dict) -> dict:
+                prompts: list[tuple[str, int]], port: int, hardware: dict,
+                burst: bool = False) -> dict:
     bench.check_gpu_idle(hardware)
     command = [
         str(args.server), "--model", str(args.model), "--backend", args.backend,
@@ -153,9 +272,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                                   args.continuation_tokens).encode()
             else:
                 path = "/generate"
-                body = bench.generate_body(
-                    tokens, args.max_new_tokens, args.n,
-                    temperature=1.0 if args.n > 1 else 0.0).encode()
+                body = generate_request(args, tokens)
             started = time.monotonic()
             status, response = bench.http_request(
                 f"http://127.0.0.1:{port}{path}", args.request_timeout_s, body)
@@ -248,6 +365,18 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         if observed != args.requests:
             bench.fail(f"observed {observed} requests, expected {args.requests}",
                        bench.EXIT_PARTIAL)
+        # Run after the sequential leg so the cache deltas above stay its own.
+        # The burst's prompts are cold for every variant, so it is cache
+        # independent and runs on the first variant only.
+        burst_result = None
+        if burst:
+            burst_result = run_burst(
+                port, args, burst_tokens(args.prompt_tokens, args.concurrency))
+            total = read_stats(port)["requests"] - initial["requests"]
+            expected = args.requests + burst_result["requests"]
+            if total != expected:
+                bench.fail(f"observed {total} requests through the burst, "
+                           f"expected {expected}", bench.EXIT_PARTIAL)
         rate_stats = {f"{tag}_{rate_key}": bench.median_mad(rates)
                       for tag, rates in rate_rates.items()}
         return {
@@ -267,6 +396,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             "prefill_cache_evictions": evictions,
             "hit_rate": (hits / (hits + misses)) if (hits + misses) else None,
             "requests_observed": observed,
+            "burst": burst_result,
             "log": log_path,
         }
     finally:
@@ -287,6 +417,10 @@ def main(argv=None) -> int:
                         help="generate mode: samples per request (default 1)")
     parser.add_argument("--prefill-chunk", type=int, default=128)
     parser.add_argument("--requests", type=int, default=6)
+    parser.add_argument("--concurrency", type=int, default=0,
+                        help="generate mode: after the sequential leg, drive "
+                             f"this many requests at once (max "
+                             f"{BURST_MAX_CONCURRENCY}, 0 disables)")
     parser.add_argument("--mode", choices=("generate", "score"),
                         default="generate", help="request endpoint to drive")
     parser.add_argument("--continuations", type=int, default=None,
@@ -343,6 +477,10 @@ def main(argv=None) -> int:
     if (args.requests <= 0 or args.prompt_tokens <= 0 or
             args.prefill_chunk <= 0):
         parser.error("requests, prompt-tokens, and prefill-chunk must be positive")
+    if args.mode == "score" and args.concurrency:
+        parser.error("--concurrency is generate-only")
+    if not 0 <= args.concurrency <= BURST_MAX_CONCURRENCY:
+        parser.error(f"concurrency must be in [0, {BURST_MAX_CONCURRENCY}]")
     if args.suffix_tokens is not None and args.suffix_tokens <= 0:
         parser.error("suffix-tokens must be positive")
     if args.hot_prompts <= 0:
@@ -381,7 +519,7 @@ def main(argv=None) -> int:
             prompts = [make_prompt(1, base)] * args.requests
         variants = [
             run_variant(args, budget, entries, prompts, args.port + offset,
-                        hardware)
+                        hardware, burst=offset == 0 and args.concurrency > 0)
             for offset, (budget, entries) in enumerate(specs)
         ]
         if args.mode == "generate":
@@ -413,6 +551,7 @@ def main(argv=None) -> int:
             "suffix_tokens": step if args.pattern == "growth" else None,
             "hot_prompts": args.hot_prompts if args.pattern == "cycle" else None,
             "requests": args.requests,
+            "concurrency": args.concurrency or None,
             "variants": variants,
         }
         out = args.out or (bench.DEFAULT_RESULTS /
@@ -448,6 +587,19 @@ def main(argv=None) -> int:
                     rates.append(f"{tag}:{rate_label}={fmt(rate, '.1f', '')}")
             if rates:
                 print(f"    {rate_header} {' '.join(rates)}")
+            if variant["burst"]:
+                burst = variant["burst"]
+                rate = ("n/a" if burst["requests_per_s"] is None
+                        else f"{burst['requests_per_s']:.2f} req/s")
+                print(f"    concurrent: {burst['requests']} at once, "
+                      f"wall median={fmt(burst['wall_s'], '.2f')} "
+                      f"burst wall={burst['burst_wall_s']:.2f}s ({rate}), "
+                      f"queue median={fmt(burst['queue_ms'], '.1f', 'ms')} "
+                      f"max={burst['max_queue_ms']:.1f}ms"
+                      f" (peak depth {burst['peak_queue_depth']}, peak active "
+                      f"{burst['peak_active']}, active>1 in "
+                      f"{burst['overlap_samples']}/{burst['stats_samples']} "
+                      f"at {burst['sample_interval_s'] * 1000:.0f} ms)")
         return bench.EXIT_OK
     except bench.BenchError as error:
         print(f"error: {error}", file=sys.stderr)

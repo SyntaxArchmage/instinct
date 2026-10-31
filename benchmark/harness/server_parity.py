@@ -514,14 +514,6 @@ LIVE_SNAPSHOT_WINDOW_S = 2.0
 LIVE_SNAPSHOT_INTERVAL_S = 0.005
 
 
-def read_stats_reused(sock: socket.socket) -> dict:
-    """GET /stats on an already-open connection."""
-    sock.sendall(b"GET /stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-    response = http.client.HTTPResponse(sock)
-    response.begin()
-    return bench.parse_json_body(response.read(), "/stats snapshot")
-
-
 def idle_reclaim_probe(port: int, idle_timeout_ms: int,
                        timeout_s: float) -> tuple[dict, bool]:
     """A connection that sends nothing is reclaimed at the advertised timeout.
@@ -1248,7 +1240,7 @@ def live_snapshot_probe(port: int, tokens_csv: str,
             deadline = time.monotonic() + min(probe_timeout,
                                               LIVE_SNAPSHOT_WINDOW_S)
             while True:
-                stats = read_stats_reused(stats_sock)
+                stats = bench.json_get_reused(stats_sock, "/stats")
                 deficit = reconciliation_deficit(stats)
                 result["samples"] += 1
                 if stats["active"] > 0:

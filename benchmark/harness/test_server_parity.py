@@ -912,7 +912,7 @@ class LiveSnapshotProbeTest(unittest.TestCase):
                                return_value=FakeSocket([b""])), \
                 mock.patch.object(server_parity, "socket"), \
                 mock.patch.object(server_parity, "select") as fake_select, \
-                mock.patch.object(server_parity, "read_stats_reused",
+                mock.patch.object(server_parity.bench, "json_get_reused",
                                   return_value=stats), \
                 mock.patch.object(server_parity, "read_socket",
                                   return_value=b""), \
