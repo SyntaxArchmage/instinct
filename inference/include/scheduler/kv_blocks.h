@@ -24,6 +24,12 @@ public:
 
     int block_tokens() const { return block_tokens_; }
     int free_blocks() const { return static_cast<int>(free_list_.size()); }
+    // Blocks needed to hold `tokens` consecutive tokens; 0 for none. The one
+    // place the pool's geometry is turned into a count.
+    int blocks_for(std::int64_t tokens) const {
+        if (tokens <= 0) return 0;
+        return static_cast<int>((tokens + block_tokens_ - 1) / block_tokens_);
+    }
 
     // Allocates one block with a reference count of 1; -1 when the pool is
     // exhausted. Ids stay valid for the manager's lifetime.
@@ -74,7 +80,7 @@ public:
     bool share_prefix(const BlockTable& other);
 
     // Releases every block and resets the length: what a finished sequence or
-    // a table about to be reforked needs.
+    // a table about to be reforked needs. The destructor does the same.
     void clear();
 
     // Rewinds to `length` tokens, releasing the blocks past it. `length` may
@@ -89,8 +95,6 @@ public:
     const std::vector<int>& block_ids() const { return blocks_; }
 
 private:
-    void reset();
-
     BlockManager* manager_;
     std::vector<int> blocks_;
     int length_ = 0;

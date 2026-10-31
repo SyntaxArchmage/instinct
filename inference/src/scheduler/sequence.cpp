@@ -1,19 +1,14 @@
 #include "scheduler/sequence.h"
 
+#include "detail.h"
+
 #include <algorithm>
 #include <optional>
-#include <stdexcept>
 
 namespace instinct::scheduler {
 namespace {
-void require(bool condition, const char* message) {
-    if (!condition) throw std::invalid_argument(message);
-}
-
-std::optional<Sequence> fail(const char** error, const char* message) {
-    if (error != nullptr) *error = message;
-    return std::nullopt;
-}
+using detail::refuse;
+using detail::require;
 }  // namespace
 
 Sequence::Sequence(int id, BlockManager* manager, int prompt_length,
@@ -29,21 +24,21 @@ Sequence::Sequence(int id, BlockManager* manager, int prompt_length,
     require(max_new_tokens >= 0, "scheduler: max_new_tokens must be >= 0");
     require(context_length >= prompt_length,
             "scheduler: context_length cannot be shorter than the prompt");
-    // The pool must already have room: admit() checks before constructing, so
-    // a failure here is a programming error, not a shortage.
+    // The reservation is the total this sequence may ever hold, and the pool
+    // must already have room: the caller checks before constructing, so a
+    // failure here is a programming error, not a shortage.
     if (reserved_tokens_ > 0) {
         require(table_.append(reserved_tokens_),
                 "scheduler: reserved_tokens does not fit the pool");
     }
 }
 
-std::optional<int> Sequence::next_prefill_chunk(int chunk_tokens) {
-    require(chunk_tokens > 0, "scheduler: chunk size must be positive");
-    if (finished() || prompt_fed_ >= prompt_length_) return std::nullopt;
-    const int remaining = prompt_length_ - prompt_fed_;
-    const int chunk = std::min(remaining, chunk_tokens);
-    prompt_fed_ += chunk;
-    return chunk;
+bool Sequence::advance_prefill(int tokens) {
+    require(tokens >= 0, "scheduler: prefill count must be non-negative");
+    if (finished()) return false;
+    if (prompt_fed_ + tokens > prompt_length_) return false;
+    prompt_fed_ += tokens;
+    return true;
 }
 
 bool Sequence::advance_decode(int tokens) {
@@ -65,7 +60,10 @@ bool Sequence::share_prefix(const Sequence& other) {
     // for the shared prefix is what makes the fork cheaper than a re-prefill.
     table_.clear();
     if (!table_.share_prefix(other.table_)) return false;
-    if (!table_.append(reserved_tokens_ - table_.length())) return false;
+    // Top up to the total reservation; a fork whose prefix already covers it
+    // needs nothing more.
+    const int rest = reserved_tokens_ - table_.length();
+    if (rest > 0 && !table_.append(rest)) return false;
     // The forked sequence has the prompt's tokens already; its later chunks
     // continue from there rather than re-feeding them.
     prompt_fed_ = other.prompt_fed_;
@@ -89,13 +87,13 @@ std::optional<Sequence> admit(BlockManager* manager, int id,
     if (manager == nullptr || id < 0 || prompt_length <= 0 ||
         max_new_tokens < 0 || limits.max_sequences <= 0 ||
         limits.min_decode_headroom <= 0) {
-        return fail(error, "invalid admission arguments");
+        return refuse(error, "invalid admission arguments");
     }
-    if (active_sequences >= limits.max_sequences) {
-        return fail(error, "sequence limit reached");
+    if (!limits.allows(active_sequences)) {
+        return refuse(error, "sequence limit reached");
     }
     if (context_length < prompt_length) {
-        return fail(error, "prompt exceeds context_length");
+        return refuse(error, "prompt exceeds context_length");
     }
     // Reserve everything the sequence can ever use: a sequence that runs out
     // of blocks mid-decode has no checkpoint to retreat to.
@@ -104,10 +102,9 @@ std::optional<Sequence> admit(BlockManager* manager, int id,
 
     // Reserve only what the pool can actually hold; the constructor asserts
     // its own reservation, so the shortage is decided here, before it runs.
-    const int block_tokens = manager->block_tokens();
-    const int need = (wanted + block_tokens - 1) / block_tokens;
+    const int need = manager->blocks_for(wanted);
     if (manager->free_blocks() < need) {
-        return fail(error, "kv pool exhausted");
+        return refuse(error, "kv pool exhausted");
     }
     return Sequence(id, manager, prompt_length, max_new_tokens, context_length,
                     wanted);

@@ -34,14 +34,17 @@ public:
     bool finished() const { return outcome_ != SequenceOutcome::Running; }
 
     int prompt_length() const { return prompt_length_; }
+    int max_new_tokens() const { return max_new_tokens_; }
+    int context_length() const { return context_length_; }
     int prompt_fed() const { return prompt_fed_; }
     int generated() const { return generated_; }
     int context_used() const { return prompt_length_ + generated_; }
     const BlockTable& blocks() const { return table_; }
 
-    // The next prefill chunk, capped by `chunk_tokens` and by what is left.
-    // nullopt once the prompt is fully fed or the sequence has ended.
-    std::optional<int> next_prefill_chunk(int chunk_tokens);
+    // Records that `tokens` prompt tokens were fed; the scheduler sizes the
+    // chunk, so this reports what was fed rather than asking for a chunk. False
+    // when the count would run past the prompt.
+    bool advance_prefill(int tokens);
 
     // Advances past one decode step that produced a token (or was rejected by
     // a stopping condition). `tokens` is how many tokens this step consumed:
@@ -81,6 +84,11 @@ struct AdmissionLimits {
     int max_sequences = 1;       // how many run at once
     int min_decode_headroom = 1; // tokens reserved past the prompt; best effort
                                  // when the context leaves less room than this
+
+    // The cap rule, so admission and forking cannot drift apart.
+    bool allows(int active_sequences) const {
+        return active_sequences < max_sequences;
+    }
 };
 
 // Reserves the prompt plus the minimum decode headroom immediately, so a

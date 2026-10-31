@@ -37,12 +37,12 @@ void check_chunked_prefill() {
     auto admitted = admit(&manager, 0, 10, 8, 32, 0, limits(), &error);
     CHECK(admitted.has_value());
     Sequence& sequence = *admitted;
-    CHECK(sequence.next_prefill_chunk(4) == 4);
+    CHECK(sequence.advance_prefill(4));
     CHECK(sequence.prompt_fed() == 4);
-    CHECK(sequence.next_prefill_chunk(4) == 4);
-    CHECK(sequence.next_prefill_chunk(4) == 2);  // the last chunk is short
+    CHECK(sequence.advance_prefill(4));
+    CHECK(sequence.advance_prefill(2));  // the last chunk is short
     CHECK(sequence.prompt_fed() == 10);
-    CHECK(!sequence.next_prefill_chunk(4).has_value());
+    CHECK(!sequence.advance_prefill(1));  // the prompt is already fed
     CHECK(sequence.context_used() == 10);
 }
 
@@ -86,7 +86,7 @@ void check_decode_bounds() {
     auto admitted = admit(&manager, 0, 4, 3, 8, 0, limits(1, 8));
     CHECK(admitted.has_value());
     Sequence& sequence = *admitted;
-    CHECK(sequence.next_prefill_chunk(4) == 4);
+    CHECK(sequence.advance_prefill(4));
     CHECK(sequence.advance_decode(1));
     CHECK(sequence.advance_decode(1));
     CHECK(sequence.advance_decode(1));
@@ -116,7 +116,8 @@ void check_prefix_fork_continues_the_prompt() {
     BlockManager manager(4, 16);
     auto prompt = admit(&manager, 0, 6, 4, 16, 0, limits(4, 4));
     CHECK(prompt.has_value());
-    while (prompt->next_prefill_chunk(4)) {}
+    CHECK(prompt->advance_prefill(4));
+    CHECK(prompt->advance_prefill(2));
     CHECK(prompt->prompt_fed() == 6);
 
     auto sample = admit(&manager, 1, 6, 4, 16, 1, limits(4, 4));
@@ -127,7 +128,7 @@ void check_prefix_fork_continues_the_prompt() {
     // prompt's blocks and shares the full ones.
     CHECK(sample->blocks().blocks() >= prompt->blocks().blocks());
     CHECK(sample->blocks().block_ids()[0] == prompt->blocks().block_ids()[0]);
-    CHECK(!sample->next_prefill_chunk(4).has_value());  // already fed
+    CHECK(!sample->advance_prefill(1));  // already fed
     CHECK(sample->advance_decode(1));
     // The copy's full blocks are shared with the prompt (2 of them); only its
     // own tail and its reserved headroom come out of the pool.
@@ -141,7 +142,7 @@ void check_finished_sequence_holds_no_prefix() {
     BlockManager manager(4, 8);
     auto prompt = admit(&manager, 0, 8, 4, 16, 0, limits(4, 4));
     CHECK(prompt.has_value());
-    while (prompt->next_prefill_chunk(8)) {}
+    CHECK(prompt->advance_prefill(8));
     auto sample = admit(&manager, 1, 8, 4, 16, 1, limits(4, 4));
     CHECK(sample->share_prefix(*prompt));
     sample->finish(SequenceOutcome::Stop);

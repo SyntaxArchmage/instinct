@@ -1,18 +1,12 @@
 #include "scheduler/kv_blocks.h"
 
-#include <stdexcept>
+#include "detail.h"
+
 #include <utility>
 
 namespace instinct::scheduler {
 namespace {
-void require(bool condition, const char* message) {
-    if (!condition) throw std::invalid_argument(message);
-}
-
-int blocks_for_tokens(int block_tokens, std::int64_t tokens) {
-    if (tokens <= 0) return 0;
-    return static_cast<int>((tokens + block_tokens - 1) / block_tokens);
-}
+using detail::require;
 }  // namespace
 
 BlockManager::BlockManager(int block_tokens, int block_count)
@@ -50,7 +44,7 @@ BlockTable::BlockTable(BlockManager* manager) : manager_(manager) {
     require(manager != nullptr, "scheduler: BlockTable needs a manager");
 }
 
-BlockTable::~BlockTable() { reset(); }
+BlockTable::~BlockTable() { clear(); }
 
 BlockTable::BlockTable(BlockTable&& other) noexcept
     : manager_(other.manager_), blocks_(std::move(other.blocks_)),
@@ -61,7 +55,7 @@ BlockTable::BlockTable(BlockTable&& other) noexcept
 
 BlockTable& BlockTable::operator=(BlockTable&& other) noexcept {
     if (this == &other) return *this;
-    reset();
+    clear();
     manager_ = other.manager_;
     blocks_ = std::move(other.blocks_);
     length_ = other.length_;
@@ -74,7 +68,7 @@ bool BlockTable::append(int count) {
     require(count >= 0, "scheduler: token count must be non-negative");
     if (count == 0) return true;
     const int length = length_ + count;
-    const int want = blocks_for_tokens(manager_->block_tokens(), length);
+    const int want = manager_->blocks_for(length);
     const int added = want - static_cast<int>(blocks_.size());
     if (added <= 0) {
         length_ = length;
@@ -99,8 +93,8 @@ bool BlockTable::share_prefix(const BlockTable& other) {
     if (tail_in_use && manager_->free_blocks() < 1) return false;
     const int tail = tail_in_use ? manager_->allocate() : -1;
     if (tail_in_use && tail < 0) return false;
-    reset();
-    // `reset` only touches our own ids, so `other`'s vector is still intact.
+    clear();
+    // `clear` only touches our own ids, so `other`'s vector is still intact.
     blocks_.reserve(static_cast<std::size_t>(whole) + (tail_in_use ? 1 : 0));
     blocks_.assign(other.blocks_.begin(), other.blocks_.begin() + whole);
     for (int block : blocks_) manager_->retain(block);
@@ -112,7 +106,7 @@ bool BlockTable::share_prefix(const BlockTable& other) {
 void BlockTable::truncate(int length) {
     require(length >= 0 && length <= length_,
             "scheduler: truncate past the table length");
-    const int keep = blocks_for_tokens(manager_->block_tokens(), length);
+    const int keep = manager_->blocks_for(length);
     while (static_cast<int>(blocks_.size()) > keep) {
         manager_->release(blocks_.back());
         blocks_.pop_back();
@@ -120,9 +114,7 @@ void BlockTable::truncate(int length) {
     length_ = length;
 }
 
-void BlockTable::clear() { reset(); }
-
-void BlockTable::reset() {
+void BlockTable::clear() {
     if (manager_ == nullptr) return;  // moved from: owns nothing
     for (int block : blocks_) manager_->release(block);
     blocks_.clear();

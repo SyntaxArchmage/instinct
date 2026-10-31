@@ -303,9 +303,18 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   reuse 与 snapshot 一起留在 OPEN。prefix cache 可以直接复用该原语。
 - paged KV / block table 的**簿记层**已有 0→1（`inference/src/scheduler/kv_blocks.*`：
   定长 block 池、引用计数、`share_prefix` 序列分叉与 `truncate` 回退，带单测与
-  scheduler 模块边界检查）；它不持有 KV 内存、不接模型。仍未做：把它接到
-  `DeviceModelState`（block id → 设备地址、每 block 字节数由模型给）、block-level
-  prefix cache 的 hash 索引与 eviction、以及 admission/backpressure。
+  scheduler 模块边界检查）；它不持有 KV 内存、不接模型。
+- **scheduler loop** 同样已有 0→1（`inference/src/scheduler/scheduler.*`）：
+  `submit`（admission 原子性）、`step`（round-robin 选序列，长 prompt 按
+  `prefill_chunk` 切片后让位）、`advance`/`finish`（预算与 context 双上限、结束即回收
+  block）、`fork`（已 prefill 的序列分叉）。交付给 executor 的是 `WorkItem`
+  （`Prefill` 带 `prompt_offset`+`tokens`，或 `Decode`），scheduler 自己不调模型。
+  仍是纯 CPU 簿记，单测覆盖交错顺序与竞态之外的边界；`admission/backpressure`
+  只到"池装不下就拒绝"，没有抢占。
+- 仍未做：把 block id 接到 `DeviceModelState`（每 block 字节数由模型给）、
+  block-level prefix cache 的 hash 索引与 eviction、序列增长 seam
+  （现在 admission 一次性预留 prompt+headroom，per-step 分配才能给抢占点）、
+  以及把 `Scheduler` 接进 server 的 executor 循环。
 - paged KV / block manager、prefix cache、eviction；server 只在 [16](16-serving-session.md)
   实现了 LRU prompt/prefix-extension cache（总 token budget + entry 上限（默认 8），覆盖范围见 16；扩展 prompt 会写回），通用 block-level prefix
   cache 仍 OPEN（group sampling 的
