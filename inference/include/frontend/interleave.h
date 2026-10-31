@@ -52,9 +52,11 @@ struct InterleavedResult {
 // only, which is why the two are the same up to a few microseconds, not equal.
 //
 // Not here yet: speculative decode (the MTP driver owns its own loop and is
-// refused at submit), and the prompt/prefix caches -- reusing a cached prefix
-// would have to arrive as an already-fed sequence, which needs the
-// block-adoption primitive design 11 still lists as OPEN.
+// refused at submit). A prompt-cache hit is supported through submit()'s
+// `prefix_source`: the state is cloned and the scheduler starts after the
+// adopted prefix. What is still missing is the other half of that cache -- the
+// block-level one, whose adoption would have to move pool block ids into the
+// sequence's table (design 11 still lists that primitive as OPEN).
 template <typename ModelT>
 class InterleavedSessions {
 public:
@@ -80,33 +82,74 @@ public:
     }
 
     // Admits a request: creates its Session and asks the scheduler for a slot.
-    // Returns the sequence id, or nullopt with `error` set and nothing held.
+    // Returns the sequence id, or nullptr error set and nothing held.
     // Speculative requests are refused: the MTP driver owns its own decode loop.
+    //
+    // `prefix_source`, when given, is a session whose completed prompt is a
+    // prefix of this request (a prompt-cache hit). Its state is cloned into the
+    // new session and the scheduler starts after the adopted tokens, so the
+    // matched prefix is not re-run. `reused` reports how many tokens came from
+    // it (0 when there was no source); a source that does not match the request
+    // is refused rather than silently re-prefilled.
+    //
+    // The error channel is a std::string because the messages are assembled at
+    // runtime (a rejected request, a model's reason for a failed clone); a
+    // `const char**` would hand out a pointer into a string that dies here.
     std::optional<int> submit(const GenerateRequest& request,
-                              const char** error = nullptr) {
+                              std::string* error = nullptr,
+                              const Session<ModelT>* prefix_source = nullptr,
+                              std::uint32_t* reused = nullptr) {
+        if (reused != nullptr) *reused = 0;
         if (request.speculative) {
             return refuse(error, "interleaved sessions do not drive MTP");
         }
         // The same request contract the serial driver enforces, so a request
         // generate_stream accepts is not quietly refused here.
-        const std::string message = rejected(request);
-        if (!message.empty()) return refuse(error, message.c_str());
-        auto id = scheduler_->submit(request.prompt_len, request.max_new_tokens,
-                                     static_cast<int>(model_.config().context_length),
-                                     error);
-        if (!id) return std::nullopt;
+        if (!validate_request(request, error)) return std::nullopt;
+        const int prefix_len = prefix_source == nullptr ? 0 : prefix_source->position();
+        if (prefix_len > request.prompt_len) {
+            return refuse(error, "cached prompt is not a request prefix");
+        }
+        // The session is built and adopted before admission, so a source that
+        // does not actually match the request never holds a block or a slot:
+        // adopt_prefilled verifies the token fingerprint against the prefix.
+        std::optional<Slot> pending;
         try {
             // The prompt is copied, not borrowed: the sequence outlives the
             // caller's request and its chunks are fed across many steps.
-            sessions_.emplace(std::piecewise_construct,
-                              std::forward_as_tuple(*id),
-                              std::forward_as_tuple(model_, request));
+            pending.emplace(model_, request);
         } catch (const std::exception& exception) {
-            // No block or slot may be left behind for a session that never ran.
-            scheduler_->finish(*id, SequenceOutcome::Cancelled);
             if (error != nullptr) *error = exception.what();
             return std::nullopt;
         }
+        if (prefix_len > 0) {
+            // A source that covers the whole prompt is a completed prompt; a
+            // shorter one is only a prefix the scheduler will finish feeding,
+            // so the session stays open for those chunks.
+            const bool adopted =
+                prefix_len == request.prompt_len
+                    ? pending->session.adopt_prefilled(
+                          *prefix_source, pending->prompt(), prefix_len, error)
+                    : pending->session.adopt_prefix(
+                          *prefix_source, pending->prompt(), prefix_len, error);
+            if (!adopted) return std::nullopt;
+        }
+        // The scheduler's refusals are all literals, so it speaks `const char**`;
+        // the frontend's channel is a std::string, so the message is copied
+        // here rather than handing the caller a pointer into this frame.
+        const char* scheduler_error = nullptr;
+        auto id = scheduler_->submit(
+            {request.prompt_len, prefix_len, request.max_new_tokens,
+             static_cast<int>(model_.config().context_length)},
+            &scheduler_error);
+        if (!id) {
+            if (error != nullptr && scheduler_error != nullptr) {
+                *error = scheduler_error;
+            }
+            return std::nullopt;
+        }
+        sessions_.emplace(*id, std::move(*pending));
+        if (reused != nullptr) *reused = static_cast<std::uint32_t>(prefix_len);
         return id;
     }
 
@@ -222,14 +265,11 @@ private:
     using SlotMap = std::unordered_map<int, Slot>;
     using SlotIterator = typename SlotMap::iterator;
 
-    // Runs the shared request contract and returns its message, so this driver
-    // cannot invent a different reason for the same refusal.
-    static std::string rejected(const GenerateRequest& request) {
-        std::string message;
-        return validate_request(request, &message) ? std::string() : message;
-    }
+    // The request contract is validated once, above, through the same
+    // `validate_request` the serial driver calls -- there is no second copy of
+    // the refusal text here.
 
-    static std::optional<int> refuse(const char** error, const char* message) {
+    static std::optional<int> refuse(std::string* error, const char* message) {
         if (error != nullptr) *error = message;
         return std::nullopt;
     }

@@ -25,9 +25,12 @@ public:
     // `prompt_length` is how many prompt tokens will be fed in total;
     // `reserved_tokens` is what admission sets aside for it, and the
     // constructor reserves that much up front -- a sequence that runs out of
-    // blocks mid-decode has no checkpoint to retreat to. Prefer admit().
+    // blocks mid-decode has no checkpoint to retreat to. `prompt_fed` starts at
+    // 0, or at `prompt_length` for a sequence whose KV the caller already
+    // produced (a cache hit). Prefer admit().
     Sequence(int id, BlockManager* manager, int prompt_length,
-             int max_new_tokens, int context_length, int reserved_tokens = 0);
+             int max_new_tokens, int context_length, int reserved_tokens = 0,
+             int prompt_fed = 0);
 
     int id() const { return id_; }
     SequenceOutcome outcome() const { return outcome_; }
@@ -103,10 +106,13 @@ struct AdmissionLimits {
 
 // Reserves the prompt plus the minimum decode headroom immediately, so a
 // sequence cannot be admitted and then stall for want of one block. Returns
-// nullopt, without side effects, when it does not fit.
+// nullopt, without side effects, when it does not fit, or when a prompt that is
+// already in KV would have nothing left to hand out. `prompt_fed` is the
+// prefix the caller put into KV itself.
 std::optional<Sequence> admit(BlockManager* manager, int id,
                               int prompt_length, int max_new_tokens,
                               int context_length, int active_sequences,
                               const AdmissionLimits& limits,
-                              const char** error = nullptr);
+                              const char** error = nullptr,
+                              int prompt_fed = 0);
 }  // namespace instinct::scheduler

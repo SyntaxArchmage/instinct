@@ -108,7 +108,7 @@ int main() {
                 streamed.emplace_back(sequence_id, step.token);
                 return true;
             });
-        const char* submit_error = nullptr;
+        std::string submit_error;
         const auto long_id = driver.submit(long_request, &submit_error);
         const auto short_id = driver.submit(short_request, &submit_error);
         CHECK(long_id.has_value() && short_id.has_value());
@@ -178,7 +178,7 @@ int main() {
         InterleavedSessions<Model> small(*model, &cramped);
         const auto refused = small.submit(long_request, &submit_error);
         CHECK(!refused.has_value());
-        CHECK(std::string(submit_error) == "kv pool exhausted");
+        CHECK(submit_error == "kv pool exhausted");
         CHECK(tight.free_blocks() == 2);
         CHECK(small.active() == 0);
 
@@ -205,13 +205,38 @@ int main() {
         CHECK(watching.active() == 0);
         CHECK(manager.free_blocks() == kBlockCount);
 
+        // A cache hit: the source's completed prompt is cloned into the new
+        // sequence, which starts after it. Tokens must be identical to the
+        // serial run -- adopting a prefix must not change what is computed.
+        instinct::frontend::PrefillOutcome outcome =
+            instinct::frontend::PrefillOutcome::Failed;
+        auto source = instinct::frontend::prefill_source(*model, long_request,
+                                                         &outcome, &error);
+        CHECK(source.has_value());
+        CHECK(outcome == instinct::frontend::PrefillOutcome::Complete);
+        GenerateRequest prefix_request = request(long_prompt, 2);
+        std::uint32_t reused = 0;
+        const auto prefixed_id =
+            driver.submit(prefix_request, &submit_error, &*source, &reused);
+        CHECK(prefixed_id.has_value());
+        CHECK(reused == static_cast<std::uint32_t>(long_prompt.size()));
+        const std::vector<InterleavedResult> prefixed = drain(driver);
+        CHECK(prefixed.size() == 1);
+        const auto serial = generate(*model, prefix_request, &error);
+        CHECK(serial.has_value());
+        CHECK(prefixed.front().result.tokens == serial->tokens);
+        CHECK(prefixed.front().result.decode_steps == 1);
+        // The prefix was not re-run: a re-prefill would charge prompt time.
+        CHECK(prefixed.front().result.prefill_ns == 0);
+        CHECK(manager.free_blocks() == kBlockCount);
+
         // A speculative request is refused rather than silently driven by the
         // wrong decode loop.
         GenerateRequest speculative = long_request;
         speculative.speculative = true;
         const auto rejected = small.submit(speculative, &submit_error);
         CHECK(!rejected.has_value());
-        CHECK(std::string(submit_error).find("MTP") != std::string::npos);
+        CHECK(submit_error.find("MTP") != std::string::npos);
     } catch (const std::exception& failure) {
         std::cerr << "FAILED: " << failure.what() << '\n';
         return 1;

@@ -10,6 +10,7 @@
 using instinct::scheduler::AdmissionLimits;
 using instinct::scheduler::BlockManager;
 using instinct::scheduler::Scheduler;
+using instinct::scheduler::Sequence;
 using instinct::scheduler::SequenceOutcome;
 using instinct::scheduler::WorkItem;
 
@@ -55,8 +56,8 @@ void check_chunked_prefill_interleaves() {
     BlockManager manager(4, 64);
     Scheduler scheduler(&manager, 4, limits(4));
     const char* error = nullptr;
-    const int long_id = *scheduler.submit(20, 2, 64, &error);
-    const int short_id = *scheduler.submit(4, 2, 64, &error);
+    const int long_id = *scheduler.submit({20, 0, 2, 64}, &error);
+    const int short_id = *scheduler.submit({4, 0, 2, 64}, &error);
     CHECK(scheduler.active() == 2);
 
     const std::vector<WorkItem> order = drain(scheduler);
@@ -96,8 +97,8 @@ void check_round_robin_alternates() {
     BlockManager manager(4, 64);
     Scheduler scheduler(&manager, 4, limits(4));
     const char* error = nullptr;
-    const int first = *scheduler.submit(8, 1, 32, &error);
-    const int second = *scheduler.submit(8, 1, 32, &error);
+    const int first = *scheduler.submit({8, 0, 1, 32}, &error);
+    const int second = *scheduler.submit({8, 0, 1, 32}, &error);
     const std::vector<WorkItem> order = drain(scheduler);
     CHECK(order.size() >= 4);
     for (std::size_t i = 0; i + 1 < order.size(); ++i) {
@@ -111,9 +112,9 @@ void check_admission_is_atomic() {
     BlockManager manager(4, 4);  // 16 tokens
     Scheduler scheduler(&manager, 4, limits(4, 2));
     const char* error = nullptr;
-    CHECK(scheduler.submit(8, 2, 32, &error).has_value());
+    CHECK(scheduler.submit({8, 0, 2, 32}, &error).has_value());
     const int free_after_first = manager.free_blocks();
-    CHECK(!scheduler.submit(8, 2, 32, &error).has_value());
+    CHECK(!scheduler.submit({8, 0, 2, 32}, &error).has_value());
     CHECK(std::string(error) == "kv pool exhausted");
     CHECK(manager.free_blocks() == free_after_first);
     CHECK(scheduler.active() == 1);
@@ -122,9 +123,9 @@ void check_admission_is_atomic() {
     // submission needs 6 of the 16 tokens, so this manager has room for it.
     BlockManager roomy(4, 8);
     Scheduler capped(&roomy, 4, limits(1, 2));
-    CHECK(capped.submit(4, 1, 32, &error).has_value());
+    CHECK(capped.submit({4, 0, 1, 32}, &error).has_value());
     const int free_after_capped = roomy.free_blocks();
-    CHECK(!capped.submit(4, 1, 32, &error).has_value());
+    CHECK(!capped.submit({4, 0, 1, 32}, &error).has_value());
     CHECK(std::string(error) == "sequence limit reached");
     CHECK(roomy.free_blocks() == free_after_capped);
 }
@@ -135,8 +136,8 @@ void check_finish_reclaims_and_keeps_the_loop_valid() {
     BlockManager manager(4, 16);
     Scheduler scheduler(&manager, 2, limits(4));
     const char* error = nullptr;
-    const int first = *scheduler.submit(4, 1, 32, &error);
-    const int second = *scheduler.submit(4, 1, 32, &error);
+    const int first = *scheduler.submit({4, 0, 1, 32}, &error);
+    const int second = *scheduler.submit({4, 0, 1, 32}, &error);
     scheduler.finish(first, SequenceOutcome::Eos);
     CHECK(scheduler.active() == 1);
     CHECK(scheduler.find(first) == nullptr);
@@ -157,7 +158,7 @@ void check_fork_starts_at_the_prompt() {
     const char* error = nullptr;
     // A 6-token prompt leaves a partial tail block, which is exactly the part
     // a fork cannot share.
-    const int source = *scheduler.submit(6, 4, 32, &error);
+    const int source = *scheduler.submit({6, 0, 4, 32}, &error);
     auto prefill = scheduler.step();
     CHECK(prefill.has_value());
     CHECK(prefill->kind == WorkItem::Kind::Prefill);
@@ -178,11 +179,51 @@ void check_fork_starts_at_the_prompt() {
     CHECK(step_index(order, *forked, WorkItem::Kind::Prefill) < 0);
 }
 
+// A prompt-cache hit arrives with its prompt already in KV: the sequence must
+// start at the chunk after the adopted prefix, and still pay for the blocks it
+// reserves (the pool is the caller's claim about memory, not a re-prefill).
+void check_submit_prefilled_starts_after_the_prefix() {
+    BlockManager manager(4, 16);
+    Scheduler scheduler(&manager, 2, limits(4));
+    const char* error = nullptr;
+    const int id = *scheduler.submit({10, 6, 3, 64}, &error);
+    // 10 prompt + 3 of headroom = 13 tokens = 4 blocks (3 full + tail).
+    CHECK(manager.free_blocks() == 16 - 4);
+    const Sequence* sequence = scheduler.find(id);
+    CHECK(sequence != nullptr);
+    CHECK(sequence->prompt_fed() == 6);
+    CHECK(sequence->prompt_length() == 10);
+
+    // The first work item is the chunk after the adopted prefix, not the start.
+    auto item = scheduler.step();
+    CHECK(item.has_value());
+    CHECK(item->kind == WorkItem::Kind::Prefill);
+    CHECK(item->prompt_offset == 6);
+    CHECK(item->tokens == 2);  // 10 - 6, and the chunk cap is 2
+
+    // A sequence with no budget left is refused, not parked with no work.
+    CHECK(!scheduler.submit({10, 10, 0, 64}, &error).has_value());
+    CHECK(std::string(error) == "no room for a decode token");
+
+    // The adopted prefix still has to lie inside the prompt.
+    CHECK(!scheduler.submit({4, 5, 1, 64}, &error).has_value());
+    CHECK(std::string(error) == "invalid admission arguments");
+
+    // A fully adopted prompt has no prefill left: the first item is a decode,
+    // which is the whole point of reusing a cached prompt.
+    BlockManager full_manager(4, 16);
+    Scheduler full(&full_manager, 2, limits(4));
+    CHECK(full.submit({10, 10, 3, 64}, &error).has_value());
+    auto decode_item = full.step();
+    CHECK(decode_item.has_value());
+    CHECK(decode_item->kind == WorkItem::Kind::Decode);
+}
+
 void check_fork_refuses_unprefed_and_unknown() {
     BlockManager manager(4, 32);
     Scheduler scheduler(&manager, 2, limits(2));
     const char* error = nullptr;
-    const int id = *scheduler.submit(4, 2, 32, &error);
+    const int id = *scheduler.submit({4, 0, 2, 32}, &error);
     CHECK(!scheduler.fork(id, &error).has_value());
     CHECK(std::string(error) == "sequence has not finished its prompt");
     CHECK(!scheduler.fork(99, &error).has_value());
@@ -205,7 +246,7 @@ void check_budget_and_context_end_the_work() {
     BlockManager manager(4, 32);
     Scheduler scheduler(&manager, 2, limits(4));
     const char* error = nullptr;
-    CHECK(scheduler.submit(4, 2, 6, &error).has_value());  // context allows 2 more
+    CHECK(scheduler.submit({4, 0, 2, 6}, &error).has_value());  // context allows 2 more
     std::vector<SequenceOutcome> outcomes;
     while (auto item = scheduler.step()) {
         const auto outcome = scheduler.advance(*item, item->tokens);
@@ -219,7 +260,7 @@ void check_budget_and_context_end_the_work() {
     // The token budget ends it the same way: one decode is the whole budget and
     // the step that produced it reports the ending.
     Scheduler budget(&manager, 8, limits(4));
-    CHECK(budget.submit(4, 1, 32, &error).has_value());
+    CHECK(budget.submit({4, 0, 1, 32}, &error).has_value());
     auto prefill = budget.step();
     CHECK(prefill.has_value() && prefill->kind == WorkItem::Kind::Prefill);
     CHECK(!budget.advance(*prefill, prefill->tokens).has_value());
@@ -236,7 +277,7 @@ void check_argument_errors() {
                             "a scheduler without a manager");
     Scheduler scheduler(&manager, 8, limits(2));
     const char* error = nullptr;
-    const int id = *scheduler.submit(6, 2, 8, &error);
+    const int id = *scheduler.submit({6, 0, 2, 8}, &error);
     auto item = scheduler.step();
     CHECK(item.has_value());
     expect_invalid_argument([&] { scheduler.advance(*item, item->tokens + 1); },
@@ -264,6 +305,7 @@ int main() {
         check_admission_is_atomic();
         check_finish_reclaims_and_keeps_the_loop_valid();
         check_fork_starts_at_the_prompt();
+        check_submit_prefilled_starts_after_the_prefix();
         check_fork_refuses_unprefed_and_unknown();
         check_budget_and_context_end_the_work();
         check_argument_errors();

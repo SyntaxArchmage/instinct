@@ -21,12 +21,13 @@ Scheduler::Scheduler(BlockManager* manager, int prefill_chunk,
     sequences_.reserve(std::max(1, limits_.max_sequences));
 }
 
-std::optional<int> Scheduler::submit(int prompt_length, int max_new_tokens,
-                                     int context_length, const char** error) {
+std::optional<int> Scheduler::submit(const AdmissionRequest& request,
+                                     const char** error) {
     // The sequence cap counts live sequences only; a finished one has already
     // given its blocks and its slot back.
-    auto admitted = admit(manager_, next_id_, prompt_length, max_new_tokens,
-                          context_length, active(), limits_, error);
+    auto admitted = admit(manager_, next_id_, request.prompt_length,
+                          request.max_new_tokens, request.context_length, active(),
+                          limits_, error, request.prompt_fed);
     if (!admitted) return std::nullopt;
     return add(std::move(*admitted));
 }

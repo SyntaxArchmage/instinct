@@ -12,16 +12,20 @@ using detail::require;
 }  // namespace
 
 Sequence::Sequence(int id, BlockManager* manager, int prompt_length,
-                   int max_new_tokens, int context_length, int reserved_tokens)
+                   int max_new_tokens, int context_length, int reserved_tokens,
+                   int prompt_fed)
     : id_(id),
       manager_(manager),
       prompt_length_(prompt_length),
+      prompt_fed_(prompt_fed),
       max_new_tokens_(max_new_tokens),
       context_length_(context_length),
       reserved_tokens_(reserved_tokens),
       table_(manager) {
     require(prompt_length > 0, "scheduler: prompt_length must be positive");
     require(max_new_tokens >= 0, "scheduler: max_new_tokens must be >= 0");
+    require(prompt_fed >= 0 && prompt_fed <= prompt_length,
+            "scheduler: prompt_fed must lie within the prompt");
     require(context_length >= prompt_length,
             "scheduler: context_length cannot be shorter than the prompt");
     // The reservation is the total this sequence may ever hold, and the pool
@@ -83,10 +87,11 @@ std::optional<Sequence> admit(BlockManager* manager, int id,
                               int prompt_length, int max_new_tokens,
                               int context_length, int active_sequences,
                               const AdmissionLimits& limits,
-                              const char** error) {
+                              const char** error, int prompt_fed) {
     if (manager == nullptr || id < 0 || prompt_length <= 0 ||
         max_new_tokens < 0 || limits.max_sequences <= 0 ||
-        limits.min_decode_headroom <= 0) {
+        limits.min_decode_headroom <= 0 || prompt_fed < 0 ||
+        prompt_fed > prompt_length) {
         return refuse(error, "invalid admission arguments");
     }
     if (!limits.allows(active_sequences)) {
@@ -99,6 +104,13 @@ std::optional<Sequence> admit(BlockManager* manager, int id,
     // of blocks mid-decode has no checkpoint to retreat to.
     const int headroom = std::min(max_new_tokens, limits.min_decode_headroom);
     const int wanted = std::min(prompt_length + headroom, context_length);
+    // A sequence with nothing left to hand out is not admitted at all: it would
+    // sit in the set forever, invisible to step() and to every bound that ends
+    // a sequence. Only a prompt that is already in KV (a cache hit) can reach
+    // this, with no token budget or no context left for one.
+    if (prompt_fed == prompt_length && wanted <= prompt_length) {
+        return refuse(error, "no room for a decode token");
+    }
 
     // Reserve only what the pool can actually hold; the constructor asserts
     // its own reservation, so the shortage is decided here, before it runs.
@@ -107,6 +119,6 @@ std::optional<Sequence> admit(BlockManager* manager, int id,
         return refuse(error, "kv pool exhausted");
     }
     return Sequence(id, manager, prompt_length, max_new_tokens, context_length,
-                    wanted);
+                    wanted, prompt_fed);
 }
 }  // namespace instinct::scheduler

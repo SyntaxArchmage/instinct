@@ -29,6 +29,20 @@ struct WorkItem {
     int prompt_offset = 0;
 };
 
+// What to admit. Named fields because admission's bounds are adjacent
+// integers, and a swapped pair (prompt length vs max_new_tokens) would be
+// silent until the sequence ran out of room.
+struct AdmissionRequest {
+    int prompt_length = 0;
+    // How many of the prompt's tokens are already in KV: 0 for a fresh prompt,
+    // or a cache-hit prefix the caller cloned its state from. The sequence
+    // starts at the chunk after them, so a fully matched prompt decodes
+    // immediately.
+    int prompt_fed = 0;
+    int max_new_tokens = 0;
+    int context_length = 0;
+};
+
 // Admission, selection and completion for several sequences sharing one block
 // pool. Selection is round-robin over whatever is runnable, so one long prompt
 // cannot hold the executor while short requests wait -- that interleaving is
@@ -53,9 +67,13 @@ public:
               AdmissionLimits limits = {});
 
     // Tries to admit a request. Returns its id, or nullopt with `error` set
-    // and nothing allocated.
-    std::optional<int> submit(int prompt_length, int max_new_tokens,
-                              int context_length, const char** error = nullptr);
+    // and nothing allocated. A request whose prompt is already in KV carries
+    // `prompt_fed`: the sequence then starts at the chunk after it, which is
+    // how a prompt-cache hit skips the work it already paid for. The blocks are
+    // reserved as if the whole prompt had to be fed -- the pool is the caller's
+    // claim about memory, not a record of which tokens were computed.
+    std::optional<int> submit(const AdmissionRequest& request,
+                              const char** error = nullptr);
 
     // The next unit of work, or nullopt when nothing is runnable.
     std::optional<WorkItem> step();

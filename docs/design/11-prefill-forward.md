@@ -305,11 +305,17 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   定长 block 池、引用计数、`share_prefix` 序列分叉与 `truncate` 回退，带单测与
   scheduler 模块边界检查）；它不持有 KV 内存、不接模型。
 - **scheduler loop** 同样已有 0→1（`inference/src/scheduler/scheduler.*`）：
-  `submit`（admission 原子性）、`step`（round-robin 选序列，长 prompt 按
-  `prefill_chunk` 切片后让位）、`advance(const WorkItem&, tokens)`（校验 token 数与
-  kind/phase 一致；返回 nullopt 表示还有活，返回 `SequenceOutcome` 表示这一步就是
-  最后一步，序列已从集合移除、block 已回池，caller 只剩关 session 与响应的责任）、
-  `finish`、`fork`（已 prefill 的序列分叉）。交付给 executor 的是 `WorkItem`
+  `submit(const AdmissionRequest&)`（admission 原子性；`AdmissionRequest` 是具名字段，
+  避免 prompt_length / max_new_tokens 两个相邻 int 换位后静默）、`step`（round-robin
+  选序列，长 prompt 按 `prefill_chunk` 切片后让位）、`advance(const WorkItem&, tokens)`
+  （校验 token 数与 kind/phase 一致；返回 nullopt 表示还有活，返回 `SequenceOutcome`
+  表示这一步就是最后一步，序列已从集合移除、block 已回池，caller 只剩关 session 与
+  响应的责任）、`finish`、`fork`（已 prefill 的序列分叉）。`AdmissionRequest::prompt_fed`
+  表示 caller 已把这部分 prompt 的 KV 放进自己的 state（server 的整条 `Session`
+  prompt cache 命中）；序列从这段之后的 chunk 开始，整段命中则直接 decode，
+  `prompt_fed == prompt_length` 且没有 decode 余量时 `admit` 拒绝而不是留一个永远
+  没有工作的序列。**它不接 block 池**：hit 的 KV 是 caller 的 `Session` 持有的，
+  scheduler 仍按整段 prompt 预留 block。交付给 executor 的是 `WorkItem`
   （`Prefill` 带 `prompt_offset`+`tokens`，或 `Decode`），scheduler 自己不调模型；
   「这一段是否喂完 prompt」由 caller 用自己提交的 `prompt_length` 与
   `prompt_offset + tokens` 比较得出，不需要额外标志位。
