@@ -1,6 +1,7 @@
 #include "scheduler/scheduler.h"
 
-#include <algorithm>
+#include "scheduler_fixture.h"
+
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -13,7 +14,7 @@ using instinct::scheduler::SequenceOutcome;
 using instinct::scheduler::WorkItem;
 
 namespace {
-#define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (0)
+using instinct::test::expect_invalid_argument;
 
 AdmissionLimits limits(int sequences, int headroom = 4) {
     AdmissionLimits result;
@@ -195,16 +196,6 @@ void check_budget_and_context_end_the_work() {
     CHECK(!scheduler.advance(id, 3));  // past the context
     const std::vector<WorkItem> order = drain(scheduler);
     CHECK(order.size() == 2);  // exactly the context's remaining room
-}
-
-template <typename F>
-void expect_invalid_argument(F&& call, const char* what) {
-    try {
-        call();
-    } catch (const std::invalid_argument&) {
-        return;
-    }
-    throw std::runtime_error(std::string("accepted: ") + what);
 }
 
 void check_argument_errors() {

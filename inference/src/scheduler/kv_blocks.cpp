@@ -87,7 +87,7 @@ bool BlockTable::share_prefix(const BlockTable& other) {
     require(&other != this, "scheduler: cannot share a prefix with itself");
     require(other.manager_ == manager_, "scheduler: prefix from another pool");
     const int block_tokens = manager_->block_tokens();
-    const int whole = other.length_ / block_tokens;
+    const int whole = manager_->full_blocks(other.length_);
     const bool tail_in_use = other.length_ % block_tokens != 0;
     // Every full block is retained, only the tail costs a fresh allocation.
     if (tail_in_use && manager_->free_blocks() < 1) return false;

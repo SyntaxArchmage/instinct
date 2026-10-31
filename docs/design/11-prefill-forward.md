@@ -311,10 +311,20 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   （`Prefill` 带 `prompt_offset`+`tokens`，或 `Decode`），scheduler 自己不调模型。
   仍是纯 CPU 簿记，单测覆盖交错顺序与竞态之外的边界；`admission/backpressure`
   只到"池装不下就拒绝"，没有抢占。
+- **block-level prefix cache** 也有 0→1（`inference/src/scheduler/prefix_cache.*`）：
+  按 token 的 64-bit FNV-1a 链索引**满 block**（partial tail 永远不进缓存，它属于还在写
+  的序列），命中返回 block id gather list，未命中在第一个缺口处截断。key 是「到该 block
+  末尾为止的全部 token」的链式哈希，所以碰撞即意味着把别的 prompt 的 KV 交出去；2^-64
+  的概率与 llama.cpp 的 block cache 同一量级，先接受。cache 自己持有一份
+  reference，LRU 按 block 数淘汰；淘汰只放掉 cache 的引用，被 sequence 用着的 block
+  仍由 sequence 的 table 保住，`~BlockPrefixCache` 释放全部引用。它与
+  `BlockTable::share_prefix` 是两种东西：后者分叉*活*序列并复制 tail，这里共享
+  *死去*、cache 所有、可按 refcount 淘汰的 block。尚未接线到 executor（见下）。
 - 仍未做：把 block id 接到 `DeviceModelState`（每 block 字节数由模型给）、
-  block-level prefix cache 的 hash 索引与 eviction、序列增长 seam
-  （现在 admission 一次性预留 prompt+headroom，per-step 分配才能给抢占点）、
-  以及把 `Scheduler` 接进 server 的 executor 循环。
+  序列增长 seam（现在 admission 一次性预留 prompt+headroom，per-step 分配才能给
+  抢占点）、把 `Scheduler` 接进 server 的 executor 循环，以及让 executor 在
+  prefill 后调 `BlockPrefixCache::insert`、在新 request 上先 `match` 再决定跳过多少
+  token 的 forward。
 - paged KV / block manager、prefix cache、eviction；server 只在 [16](16-serving-session.md)
   实现了 LRU prompt/prefix-extension cache（总 token budget + entry 上限（默认 8），覆盖范围见 16；扩展 prompt 会写回），通用 block-level prefix
   cache 仍 OPEN（group sampling 的

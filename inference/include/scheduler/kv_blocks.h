@@ -30,6 +30,13 @@ public:
         if (tokens <= 0) return 0;
         return static_cast<int>((tokens + block_tokens_ - 1) / block_tokens_);
     }
+    // Whole blocks `tokens` fills, ignoring the partial tail. Same geometry as
+    // blocks_for, from the other side: sharing and indexing only ever cover
+    // blocks that are full.
+    int full_blocks(std::int64_t tokens) const {
+        if (tokens <= 0) return 0;
+        return static_cast<int>(tokens / block_tokens_);
+    }
 
     // Allocates one block with a reference count of 1; -1 when the pool is
     // exhausted. Ids stay valid for the manager's lifetime.

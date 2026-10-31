@@ -1,5 +1,7 @@
 #include "scheduler/kv_blocks.h"
 
+#include "scheduler_fixture.h"
+
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -8,17 +10,7 @@ using instinct::scheduler::BlockManager;
 using instinct::scheduler::BlockTable;
 
 namespace {
-#define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (0)
-
-template <typename F>
-void expect_invalid_argument(F&& call, const char* what) {
-    try {
-        call();
-    } catch (const std::invalid_argument&) {
-        return;
-    }
-    throw std::runtime_error(std::string("accepted: ") + what);
-}
+using instinct::test::expect_invalid_argument;
 
 // The tail block is the one a sequence is still writing into; sharing it would
 // let two sequences clobber the same tokens.
