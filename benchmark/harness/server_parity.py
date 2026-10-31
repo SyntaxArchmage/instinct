@@ -997,6 +997,18 @@ def response_status(received: bytes) -> int | None:
     return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
 
 
+def conclusion(received: bytes) -> dict:
+    """How a non-stream generation ended: status plus finish reason."""
+    return {"status": response_status(received),
+            "finish_reason": json_finish(received)}
+
+
+def completed(reply: dict) -> bool:
+    """A generation that ran to its token budget: the server answered 200 and
+    the executor finished it rather than cancelling it."""
+    return reply["status"] == 200 and reply["finish_reason"] == "max_tokens"
+
+
 def read_socket(sock: socket.socket, until: bytes | None = None) -> bytes:
     """Read until EOF, or until `until` appears in the accumulated bytes."""
     received = b""
@@ -1046,14 +1058,15 @@ def disconnect_probe(port: int, tokens_csv: str, timeout_s: float) -> dict:
 
 
 # A long enough non-stream generation that the FIFO head is still running while
-# a probe queues work behind it (abandoned task, stacked saturation requests).
+# a probe queues work behind it (an abandoned task, the rejection fill).
 ABANDON_BLOCKER_TOKENS = 64
+# A queued body only has to be admitted, not decoded: it proves a drain or a
+# full queue by occupying a slot, so every queued request stays this short.
+QUEUED_TOKENS = 4
 # Shutdown drain: only the FIFO head needs a long generation to keep the
-# window open; the queued ones prove the drain by finishing at all, so they
-# are kept short (the executor is single-sequence, every token is serial).
+# window open; the queued ones prove the drain by finishing at all.
 SHUTDOWN_REQUESTS = 3
 SHUTDOWN_HEAD_TOKENS = 128
-SHUTDOWN_QUEUED_TOKENS = 4
 SHUTDOWN_ACCEPT_STOP_S = 2.0
 SHUTDOWN_EXIT_S = 120.0
 
@@ -1086,7 +1099,7 @@ def shutdown_probe(port: int, process, tokens_csv: str, timeout_s: float,
     drain is expected work, so the connections are not capped by the probe
     timeout.
     """
-    body = bench.parity_generate_body(tokens_csv, SHUTDOWN_QUEUED_TOKENS)
+    body = bench.parity_generate_body(tokens_csv, QUEUED_TOKENS)
     head_body = bench.parity_generate_body(tokens_csv, SHUTDOWN_HEAD_TOKENS)
     replies = []
     with contextlib.ExitStack() as stack:
@@ -1107,9 +1120,7 @@ def shutdown_probe(port: int, process, tokens_csv: str, timeout_s: float,
         process.terminate()
         refused = wait_refused(port, SHUTDOWN_ACCEPT_STOP_S)
         for sock in sockets:
-            received = read_socket(sock)
-            replies.append({"status": response_status(received),
-                            "finish_reason": json_finish(received)})
+            replies.append(conclusion(read_socket(sock)))
     # A SIGTERM hang is the regression this leg exists to catch, so it must
     # produce a failing leg rather than abort the whole readout.
     exit_code = bench.wait_exit(process, SHUTDOWN_EXIT_S)
@@ -1119,10 +1130,8 @@ def shutdown_probe(port: int, process, tokens_csv: str, timeout_s: float,
 
 def evaluate_shutdown(probe: dict) -> tuple[dict, bool]:
     replies = probe["replies"]
-    drained = (len(replies) == SHUTDOWN_REQUESTS
-               and all(reply["status"] == 200
-                       and reply["finish_reason"] == "max_tokens"
-                       for reply in replies))
+    drained = len(replies) == SHUTDOWN_REQUESTS and all(
+        completed(reply) for reply in replies)
     # A shutdown that cancels queued work still returns a response, so exit 0
     # alone is not enough; the status line and finish reason pin the drain.
     passed = (probe["refused"] and drained and probe["exit_code"] == 0
@@ -1165,62 +1174,79 @@ def connection_limit_probe(port: int, max_connections: int,
     return result, passed
 
 
-# The executor runs one task at a time, so a long generation leaves every
-# request behind it pending; the pending count stays well inside the queue cap,
-# because this leg is about the readout agreeing with the work -- the rejection
-# path at capacity is a different claim.
-SATURATION_PENDING = 3
-# The queued requests only have to be visible in queue_depth while the head
-# runs, so they stay tiny; the head alone must outlive the /stats read.
-SATURATION_QUEUED_TOKENS = 4
+def evaluate_rejection(model: dict, fill_depth: int, sampled_active: int,
+                       reply: dict, stats: dict) -> tuple[dict, bool]:
+    """The queue cap must refuse, count the refusal, and leave admitted work.
 
-
-def evaluate_saturation(model: dict, pending: int, stats: dict) -> tuple[dict, bool]:
-    """The advertised concurrency and queue caps must match what /stats shows.
-
-    /model reports `max_concurrency` and `max_queued`; a client that stacks
-    `pending` requests behind the one running generation can check both against
-    the server's own counters, so a drift in either constant is caught by the
-    gate instead of by whoever happened to read main.cpp.
+    `/model` advertises `max_queued` and `max_concurrency`. Filling the FIFO to
+    exactly `max_queued` and sending one more task must produce
+    `503 server busy`, advance `queue_rejected` by one, and leave every task
+    already admitted to finish -- a refusal must not cancel queued work.
+    `queue_rejected` is an operand of the reconciliation identity, so it also
+    has to be the counter a client can account for.
     """
-    result = {"pending": pending,
-              "max_concurrency": model.get("max_concurrency"),
-              "max_queued": model.get("max_queued"),
-              "active": stats["active"],
-              "queue_depth": stats["queue_depth"]}
-    # The cap must be at least the concurrency it advertises, and a client that
-    # stacked `pending` requests must find exactly those in the queue.
-    passed = (isinstance(result["max_queued"], int)
-              and isinstance(result["max_concurrency"], int)
-              and result["max_queued"] >= max(result["max_concurrency"], pending)
-              and result["active"] == result["max_concurrency"]
-              and result["queue_depth"] == pending)
+    capacity = model.get("max_queued")
+    concurrency = model.get("max_concurrency")
+    result = {"max_queued": capacity,
+              "max_concurrency": concurrency,
+              "http_status": reply["status"],
+              "body": reply["body"],
+              "fill_depth": fill_depth,
+              "sampled_active": sampled_active,
+              "admitted": reply["admitted"],
+              "requests_delta": stats["requests_delta"],
+              "queue_rejected_delta": stats["queue_rejected_delta"]}
+    passed = (type(capacity) is int and capacity > 0
+              and type(concurrency) is int and concurrency >= 1
+              # The queue fills to the advertised cap, and the executor runs
+              # exactly the advertised number while it is full.
+              and fill_depth == capacity
+              and sampled_active == concurrency
+              and reply["status"] == 503
+              and "server busy" in reply["body"]
+              # The admitted tasks all finished; the refused one is counted.
+              and reply["admitted"] == capacity
+              and stats["status"] == "pass")
     result["status"] = "pass" if passed else "fail"
     return result, passed
 
 
-def saturation_probe(port: int, tokens_csv: str, model: dict,
-                     timeout_s: float) -> tuple[dict, bool]:
-    """Hold one generation and stack requests behind it, then read /stats: the
-    pending count must be visible and /model's caps must describe it.
-
-    `model` is the /model payload the caller already read: the server
-    serializes it once at startup, so a second read could only repeat it.
-    """
+def rejection_probe(port: int, tokens_csv: str, model: dict, before: dict,
+                    timeout_s: float) -> tuple[dict, bool]:
+    """Fill the FIFO to its advertised depth, then require the next task to be
+    refused without disturbing the tasks already admitted."""
+    capacity = int(model.get("max_queued") or 0)
     head = bench.parity_generate_body(tokens_csv, ABANDON_BLOCKER_TOKENS)
-    tail = bench.parity_generate_body(tokens_csv, SATURATION_QUEUED_TOKENS)
+    fill = bench.parity_generate_body(tokens_csv, QUEUED_TOKENS)
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
     with contextlib.closing(connect_generate(port, head, timeout_s,
                                              cap=None)) as blocker, \
             contextlib.ExitStack() as stack:
+        # The head must have left the queue for the FIFO to have all the slots
+        # to fill; otherwise the extra request would be the last queued one.
+        poll_stats(port, lambda stats: stats["active"] >= 1, probe_timeout)
         queued = [stack.enter_context(contextlib.closing(
-            connect_generate(port, tail, timeout_s, cap=None)))
-            for _ in range(SATURATION_PENDING)]
-        stats = read_stats(port, probe_timeout)
+            connect_generate(port, fill, timeout_s, cap=None)))
+            for _ in range(capacity)]
+        # Sending only puts bytes in the kernel; admission is what fills the
+        # queue, and until it lands the next request could be admitted instead.
+        full = poll_stats(port,
+                          lambda stats: stats["queue_depth"] == capacity,
+                          probe_timeout)
+        extra = stack.enter_context(contextlib.closing(
+            connect_generate(port, fill, timeout_s, cap=None)))
+        refused = read_socket(extra)
+        after = read_stats(port, probe_timeout)
+        admitted = sum(completed(conclusion(read_socket(sock)))
+                       for sock in queued)
         read_socket(blocker)  # drain so the next leg starts clean
-        for sock in queued:
-            read_socket(sock)
-    return evaluate_saturation(model, SATURATION_PENDING, stats)
+    reply = {"status": response_status(refused),
+             "body": response_text(response_body(refused)),
+             "admitted": admitted}
+    stats, _ = stats_record(before, after, {"requests": capacity + 2,
+                                            "queue_rejected": 1})
+    return evaluate_rejection(model, full["queue_depth"], full["active"],
+                              reply, stats)
 
 
 def abandon_probe(port: int, tokens_csv: str, timeout_s: float,
@@ -1943,11 +1969,13 @@ def main(argv=None) -> int:
             # the snapshot cannot reuse prefix_stats, which predates the probe.
             connections_result, connections_passed = connection_limit_probe(
                 port, max_connections, args.request_timeout_s)
-            # /model advertises the executor's concurrency and queue limits;
-            # stacking requests behind one generation checks both against the
-            # server's own counters instead of trusting the constants.
-            saturation_result, saturation_passed = saturation_probe(
-                port, tokens_csv, model_info, args.request_timeout_s)
+            # /model advertises the executor's shape; filling its queue forces
+            # both the scheduling readout and the refusal path. Runs before the
+            # at-rest snapshot so its admissions and refusal are in that readout.
+            rejection_before = read_stats(port, args.request_timeout_s)
+            rejection_result, rejection_passed = rejection_probe(
+                port, tokens_csv, model_info, rejection_before,
+                args.request_timeout_s)
             # Keep-alive framing is independent of the connection cap: several
             # requests on one fd must each be length-delimited. Runs before the
             # at-rest snapshot so its admission is in that readout.
@@ -2043,7 +2071,7 @@ def main(argv=None) -> int:
         passed = passed and keepalive_passed
         passed = passed and stream_frame_passed
         passed = passed and live_passed
-        passed = passed and saturation_passed
+        passed = passed and rejection_passed
         passed = passed and expect_continue_passed
         passed = passed and chat_passed
         identity_result, identity_passed = evaluate_server_identity(
@@ -2052,7 +2080,7 @@ def main(argv=None) -> int:
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         result = {
-            "schema": "instinct-server-parity.v29",
+            "schema": "instinct-server-parity.v30",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -2087,7 +2115,7 @@ def main(argv=None) -> int:
         result["keepalive"] = keepalive_result
         result["stream_frame"] = stream_frame_result
         result["live_snapshot"] = live_result
-        result["saturation"] = saturation_result
+        result["rejection"] = rejection_result
         result["idle_reclaim"] = idle_result
         result["chat"] = chat_result
         result["server_identity"] = identity_result
@@ -2196,10 +2224,14 @@ def main(argv=None) -> int:
     print(f"  connections: cap {connections_result['max_connections']} "
           f"over={connections_result['http_status']} "
           f"{connections_result['status']}")
-    print(f"  saturation: active {saturation_result['active']}/"
-          f"{saturation_result['max_concurrency']} queued "
-          f"{saturation_result['queue_depth']}/{saturation_result['max_queued']} "
-          f"{saturation_result['status']}")
+    print(f"  rejection: queued {rejection_result['fill_depth']}/"
+          f"{rejection_result['max_queued']} active "
+          f"{rejection_result['sampled_active']}/"
+          f"{rejection_result['max_concurrency']} -> "
+          f"{rejection_result['http_status']} rejected+"
+          f"{rejection_result.get('queue_rejected_delta')} "
+          f"admitted={rejection_result['admitted']} "
+          f"{rejection_result['status']}")
     print(f"  telemetry: requests {telemetry_result['requests']} = "
           f"accounted {telemetry_result['accounted']} "
           f"metrics {telemetry_result['metrics']['samples']} samples "

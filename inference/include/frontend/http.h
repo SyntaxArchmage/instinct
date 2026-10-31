@@ -407,9 +407,9 @@ struct ModelInfo {
     int prefill_chunk = 0;
     int max_connections = 0;  // transport capacity, not a request bound
     // Executor shape a client can rely on: how many tasks may run at once and
-    // how many may wait behind them. Scheduler constants are otherwise only
+    // how many may wait behind them. These constants are otherwise only
     // readable in the source.
-    int max_concurrency = 1;
+    int max_concurrency = 0;
     int max_queued = 0;
     int idle_timeout_ms = 0;  // keep-alive wait for the next request
     std::string_view backend;

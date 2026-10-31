@@ -12,7 +12,7 @@
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
     "server_identity", "keepalive", "stream_frame", "live_snapshot",
-    "saturation", "idle_reclaim", "chat"
+    "rejection", "idle_reclaim", "chat"
   ],
   "properties": {
     "schema": {
@@ -368,19 +368,24 @@
         "error": {"type": "string"}
       }
     },
-    "saturation": {
+    "rejection": {
       "type": "object",
-      "description": "/model's executor caps checked against /stats while requests are stacked behind one generation",
+      "description": "the advertised executor shape under a full queue: depth and active match /model, the task past the cap is refused and counted, and admitted work is untouched",
       "additionalProperties": false,
-      "required": ["status", "pending", "active", "queue_depth",
-                   "max_concurrency", "max_queued"],
+      "required": ["status", "max_queued", "max_concurrency", "http_status",
+                   "body", "fill_depth", "sampled_active", "admitted",
+                   "requests_delta", "queue_rejected_delta"],
       "properties": {
         "status": {"$ref": "#/definitions/status"},
-        "pending": {"$ref": "#/definitions/count"},
-        "active": {"$ref": "#/definitions/count"},
-        "queue_depth": {"$ref": "#/definitions/count"},
-        "max_concurrency": {"$ref": "#/definitions/count"},
         "max_queued": {"$ref": "#/definitions/count"},
+        "max_concurrency": {"$ref": "#/definitions/count"},
+        "http_status": {"type": ["integer", "null"]},
+        "body": {"type": "string"},
+        "fill_depth": {"$ref": "#/definitions/count"},
+        "sampled_active": {"$ref": "#/definitions/count"},
+        "admitted": {"$ref": "#/definitions/count"},
+        "requests_delta": {"$ref": "#/definitions/delta"},
+        "queue_rejected_delta": {"$ref": "#/definitions/delta"},
         "error": {"type": "string"}
       }
     },

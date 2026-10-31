@@ -957,36 +957,69 @@ class LiveSnapshotProbeTest(unittest.TestCase):
         self.assertEqual(result["in_flight"], 0)
 
 
-class SaturationTest(unittest.TestCase):
+class RejectionTest(unittest.TestCase):
     MODEL = {"max_concurrency": 1, "max_queued": 16}
 
-    def test_advertised_caps_describe_the_observed_queue(self):
-        result, passed = server_parity.evaluate_saturation(
-            self.MODEL, 3, telemetry_stats(active=1, queue_depth=3))
+    @staticmethod
+    def reply(status=503, body="server busy\n", admitted=16):
+        return {"status": status, "body": body, "admitted": admitted}
+
+    @staticmethod
+    def counted(requests=18, rejected=1):
+        # The stats block rejection_probe embeds, from the same producer.
+        stats, _ = server_parity.stats_record(
+            {"requests": 0, "queue_rejected": 0},
+            {"requests": requests, "queue_rejected": rejected},
+            {"requests": 18, "queue_rejected": 1})
+        return stats
+
+    def evaluate(self, model=None, fill_depth=16, active=1, reply=None,
+                 stats=None):
+        return server_parity.evaluate_rejection(
+            self.MODEL if model is None else model, fill_depth, active,
+            self.reply() if reply is None else reply,
+            self.counted() if stats is None else stats)
+
+    def test_a_full_queue_refuses_and_counts(self):
+        result, passed = self.evaluate()
         self.assertTrue(passed)
-        self.assertEqual(result["pending"], 3)
-        self.assertEqual(result["max_queued"], 16)
+        self.assertEqual(result["requests_delta"], 18)
+        self.assertEqual(result["queue_rejected_delta"], 1)
 
-    def test_unseen_pending_request_fails(self):
-        # Four stacked requests but only three queued: one is unaccounted.
-        _, passed = server_parity.evaluate_saturation(
-            self.MODEL, 4, telemetry_stats(active=1, queue_depth=3))
+    def test_a_queue_that_never_filled_fails(self):
+        # The extra request would have been the last queued one, not refused.
+        _, passed = self.evaluate(fill_depth=15)
         self.assertFalse(passed)
 
-    def test_concurrency_above_the_advertised_cap_fails(self):
-        _, passed = server_parity.evaluate_saturation(
-            self.MODEL, 3, telemetry_stats(active=2, queue_depth=3))
+    def test_an_active_count_off_the_cap_fails(self):
+        _, passed = self.evaluate(active=2)
         self.assertFalse(passed)
 
-    def test_queue_cap_below_the_pending_count_fails(self):
-        _, passed = server_parity.evaluate_saturation(
-            {"max_concurrency": 1, "max_queued": 2}, 3,
-            telemetry_stats(active=1, queue_depth=3))
+    def test_an_uncounted_refusal_fails(self):
+        # The client got its 503 but /stats never counted it: the request
+        # would vanish from the reconciliation identity.
+        _, passed = self.evaluate(stats=self.counted(rejected=0))
         self.assertFalse(passed)
 
-    def test_missing_caps_fail(self):
-        _, passed = server_parity.evaluate_saturation(
-            {}, 3, telemetry_stats(active=1, queue_depth=3))
+    def test_a_dropped_admitted_task_fails(self):
+        # A refusal that improperly cancels work already queued is a real
+        # regression even though the 503 itself is correct.
+        _, passed = self.evaluate(reply=self.reply(admitted=15))
+        self.assertFalse(passed)
+
+    def test_accepting_the_task_past_the_cap_fails(self):
+        _, passed = self.evaluate(reply=self.reply(status=200, body=""))
+        self.assertFalse(passed)
+
+    def test_an_unadvertised_cap_fails(self):
+        _, passed = self.evaluate(model={"max_queued": None,
+                                         "max_concurrency": 1})
+        self.assertFalse(passed)
+
+    def test_a_boolean_concurrency_fails(self):
+        # JSON true is an int in Python; the advertisement must be a count.
+        _, passed = self.evaluate(model={"max_queued": 16,
+                                         "max_concurrency": True})
         self.assertFalse(passed)
 
 

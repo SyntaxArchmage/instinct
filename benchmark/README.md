@@ -369,14 +369,18 @@ stream-frame leg 完整读一个流式 `/generate` 的响应帧，断言
 `Content-Type: text/event-stream`、**没有** `Content-Length`、`Connection: close`、
 连接在 finish 事件之后关闭——SSE 只能靠连接关闭定帧，而其它 leg 都经 urllib 读，
 看不到这些 header。token 流本身由 transports leg 钉住，这里只断言帧本身。
-`/model` 的两个 executor 字段（`max_concurrency` = 1、`max_queued` = 16）也在
-schema 里：saturation leg 在一条 64-token generation 之后叠加 3 个 4-token 请求，
-读一次 `/stats`，要求 `queue_depth` 恰好等于叠加数、`active` 等于 `/model` 报的
-`max_concurrency`、`max_queued` 不小于它。叠加的请求只需在 `queue_depth` 里可见，
-所以故意很短（1.3 s，而不是 3 个 64-token 尾巴的 4.7 s）。`max_concurrency` /
-`max_queued` 是 executor 形状经 HTTP 的唯一出口——没有这条 leg，它们只是源码里的
-常量，改了也不会有任何东西报警。上限本身（第 17 个请求的 503）不在本 leg，属于
-admission 拒绝路径。idle-reclaim leg 发一个 `/health` 后**不再发请求**，要求连接在 `/model` 报告的
+rejection leg 是 executor 形状唯一的 HTTP 侧校验：一条 64-token generation 占住
+executor，再按 `/model.max_queued` 填满队列（每个只 4-token——它们只需在
+`queue_depth` 里可见，直到拒绝发生才轮到 executor 跑），然后多发一个。它一次钉住
+五项：`/stats.queue_depth` 恰好等于 `max_queued`、`active` 等于
+`max_concurrency`、多出来的那个拿到 `503 server busy`、`requests_delta` 与
+`queue_rejected_delta` 分别等于 `max_queued + 2` 与 1、且已入队的 `max_queued`
+个全部完成（拒绝不得顺手取消已有 task）。填满后先轮询到
+`queue_depth == max_queued` 再发多余请求，否则"被拒的"可能是某个填充请求。
+`queue_rejected` 是对账等式的一个操作数：没有这条 leg，被拒绝的请求既不在
+`completed` 里，也从未被真正触发过，而 `max_concurrency` / `max_queued` 只是源码里
+两个改了也不会有人知道的常量。
+idle-reclaim leg 发一个 `/health` 后**不再发请求**，要求连接在 `/model` 报告的
 `idle_timeout_ms`（默认 1000，外加 1.5 s slack）内以 EOF 关闭、且不再吐任何响应字节
 ——keep-alive 槽位持有线程、请求缓冲区和 `max_connections` 的一个名额，必须按配置
 回收，而不是拖到请求路径的 10 s 读超时。keep-alive leg 在同一条连接上按 `/generate → /score → /generate` 交叉发送，

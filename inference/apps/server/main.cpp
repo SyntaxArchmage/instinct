@@ -50,8 +50,9 @@ namespace {
 // next request gets 503.
 constexpr int kMaxQueuedGenerations = 16;
 // One executor thread serves the queue, so exactly one task runs and the rest
-// wait. /model advertises this; a second executor thread must raise it too.
-constexpr int kExecutorConcurrency = 1;
+// wait. The static_assert at the executor's construction keeps the advertised
+// value honest; a second thread must raise both.
+constexpr int kExecutorThreads = 1;
 constexpr int kListenBacklog = 16;
 // One thread and one request buffer per connection, so this is the server's
 // memory ceiling. Deployment capacity, not a request-validation bound, which
@@ -1456,7 +1457,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     info.eos_token = eos_token;
     info.prefill_chunk = prefill_chunk;
     info.max_connections = kMaxConnections;
-    info.max_concurrency = kExecutorConcurrency;
+    info.max_concurrency = kExecutorThreads;
     info.max_queued = kMaxQueuedGenerations;
     info.idle_timeout_ms = idle_timeout_ms;
     info.backend = backend;
@@ -1476,7 +1477,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     stats.prefill_cache_capacity_tokens.store(cache_max_tokens);
     stats.prefill_cache_capacity_entries.store(cache_max_entries);
     std::atomic<bool> server_stopping{false};
-    static_assert(kExecutorConcurrency == 1,
+    static_assert(kExecutorThreads == 1,
                   "extra executor threads need a concurrency-throttled queue");
     std::thread executor([&queue, &model, prefill_chunk, cache_max_tokens,
                           cache_max_entries, &stats, &server_stopping] {
