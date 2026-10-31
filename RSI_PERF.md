@@ -17,7 +17,8 @@ Run this prompt as-is to start the loop:
 3. docs/design/19-perf-readout.md（suite、baseline、gate 的机械定义）
 4. rsi/inference/README.md（允许改动的层与不可变的东西）
 5. benchmark/harness/bench.py 的 --help
-6. docs/design/08-kernel-module.md 与 11/13/15/17 的 OPEN / Rejected alternatives 段
+6. `grep -A40 '^## OPEN' docs/design/{08,11,13,15,17}-*.md` 与各 topic 的
+   `Rejected alternatives` / 「明确不做」段（不要整读这些文件）
 7. git log --oneline -10 与 git status
 
 然后严格执行：
@@ -76,14 +77,15 @@ C. 先 profile，再实现
         build-cuda-release/inference/instinct-cli --backend cuda \
         --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
         --tokens-file var/perf/prompt-4096.bin --benchmark 16
-      nsys stats --report cuda_gpu_kern_sum --report cuda_api_sum var/perf/decode.nsys-rep
+      nsys stats --force-export=true --report cuda_gpu_kern_sum --report cuda_api_sum \
+        var/perf/decode.nsys-rep
 
   **`TMPDIR` 必须设**：这台机器的 `/tmp/nvidia` 属于别的用户，nsys 默认在 `/tmp`
   建临时目录会 permission denied（实测）。`TMPDIR` 要指向一个已存在的目录。
 
 - `ncu`：只针对候选 kernel（会 replay，只能做 per-kernel 分析，不能当吞吐）：
 
-      CUDA_VISIBLE_DEVICES=1 ncu --set basic -k regex:linear --launch-count 8 \
+      CUDA_VISIBLE_DEVICES=1 ncu -f --set basic -k regex:linear --launch-count 8 \
         -o var/perf/linear build-cuda-release/inference/instinct-cli --backend cuda \
         --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
         --tokens-file var/perf/prompt-4096.bin --benchmark 16
@@ -112,11 +114,9 @@ D. 实现
 
 E. 验证（A/B，机械判定）
 
-前置：`git status` 必须 clean，且 binary 由当前 HEAD 构建。测前用一条命令自检：
-
-    build-cuda-release/inference/instinct-cli --build-info   # commit 必须等于 git rev-parse HEAD，dirty 必须为 false
-
-`bench.py` 也做同样检查（`instinct-build.v1` 的 `commit`/`dirty`），不匹配直接 `EXIT_STALE`。
+前置：`git status` 必须 clean，且 binary 由当前 HEAD 构建。`bench.py` 已用
+`instinct-build.v1` 的 `commit`/`dirty` 自检，不匹配直接 `EXIT_STALE`；只有在它报
+stale 时才手动看一次 `build-cuda-release/inference/instinct-cli --build-info`。
 
 **顺序（A/B 的陷阱，必须按这个走）**：`run` 要求 clean tree 且 binary 由当前 commit
 构建，所以候选必须先 commit 才能测；但「回归不 commit」又要求测完才知道。解法：
@@ -202,14 +202,17 @@ G. 输出（简短）
 
 - **两个 loop 平行，不分主次。** `RSI.md` 管 MVP/功能，本文件管性能。同一时间只跑一个：
   两个 loop 都会往 main commit 并共用 build tree 与 GPU，并发跑会互相污染测量。
-- **测量预算**（本机实测，每 rep 冷启动加载 16 GB GGUF）：standard ≈ 10 min
-  （`3.3+5.8+15.2+175` s × 3 reps）；parity 与两次 build 才是大头。标准一轮能在 1h
-  内做完，前提是不重跑无关的 tier（smoke 只作 quick sanity，不参与判定）。
+- **测量预算**（本机实测）：standard run 600 s，其中 ctx-32768 占 527 s（88%）；
+  parity ≈ 50–70 s；增量 build ≈ 5 s、ctest ≈ 2 min。一轮 ≈ 13 min 机器时间；
+  唯一能撑爆 1h 的是 gate 触发 confirm（只重跑回归的 case，最坏再 +527 s，仍够）。
+  `--reps 3` 是 baseline `reps_min` 的下限，不能再压。
 - **分支不写在 suite 里**：suite 是 versioned data，分支是 prompt 的语义。加 focus
   不新增 suite、baseline 或 gate 逻辑，也不改 `bench.py`。
 - **本轮不做的事**：不新增 suite case、不改 baseline、不改 gate band、不实现自动
   propose/rollback 状态机（doc 19 的 OPEN）。
-- **profile 与 readout 的 recipe 只在这里**：`bench.py` 没有 profile 子命令，nsys/ncu
-  的可用写法与 `TMPDIR` 约束需要在 loop 里原样出现；它们随环境变化就要改本文件。
+- **profile recipe 只在这里**：`bench.py` 没有 profile 子命令，nsys/ncu 的可用写法与
+  `TMPDIR` 约束要原样出现在 loop 里；它们随环境变化就要改本文件。
+- **ctest 要带真实模型**：不设 `INSTINCT_TEST_MODEL`（绝对路径）时 5 个
+  `cuda_real_*` 会静默 skip，等于没测。
 - **环境**：GPU 1（`CUDA_VISIBLE_DEVICES=1`），GPU 0 常驻外部 `xinfer`；
   `bench.py` 会在有其它 compute process 时直接 exit 5。
