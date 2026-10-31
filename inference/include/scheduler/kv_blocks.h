@@ -53,6 +53,10 @@ public:
     ~BlockTable();
     BlockTable(const BlockTable&) = delete;
     BlockTable& operator=(const BlockTable&) = delete;
+    // Moving hands the blocks over; the moved-from table owns nothing. Needed
+    // only so a table can live inside a movable owner (a sequence).
+    BlockTable(BlockTable&& other) noexcept;
+    BlockTable& operator=(BlockTable&& other) noexcept;
 
     // Appends `count` tokens, allocating blocks as needed. On false the table
     // is unchanged: either nothing is available, or the pool ran out partway
@@ -68,6 +72,10 @@ public:
     // prefix cache shares with dead, cache-owned blocks located by token hash
     // and evictable by refcount, which is a different type (see design 11).
     bool share_prefix(const BlockTable& other);
+
+    // Releases every block and resets the length: what a finished sequence or
+    // a table about to be reforked needs.
+    void clear();
 
     // Rewinds to `length` tokens, releasing the blocks past it. `length` may
     // not exceed the current length. A block still full after the rewind stays

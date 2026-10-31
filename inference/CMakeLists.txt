@@ -36,7 +36,8 @@ target_link_libraries(instinct_runtime PRIVATE instinct_warnings)
 # Scheduler bookkeeping (paged KV blocks). Pure CPU and model-agnostic: it
 # owns no KV memory, and a grep test (tests/unit/test_scheduler_boundary.py)
 # keeps it from including kernel/, models/ or frontend/.
-add_library(instinct_scheduler STATIC src/scheduler/kv_blocks.cpp)
+add_library(instinct_scheduler STATIC src/scheduler/kv_blocks.cpp
+                                      src/scheduler/sequence.cpp)
 target_include_directories(instinct_scheduler PUBLIC include)
 target_link_libraries(instinct_scheduler PRIVATE instinct_warnings)
 
@@ -126,6 +127,10 @@ if(BUILD_TESTING)
   add_executable(test_kv_blocks tests/unit/test_kv_blocks.cpp)
   target_link_libraries(test_kv_blocks PRIVATE instinct_scheduler instinct_warnings)
   add_test(NAME scheduler.kv_blocks COMMAND test_kv_blocks)
+
+  add_executable(test_sequence tests/unit/test_sequence.cpp)
+  target_link_libraries(test_sequence PRIVATE instinct_scheduler instinct_warnings)
+  add_test(NAME scheduler.sequence COMMAND test_sequence)
 
   # The boundary is only real if something checks it: the scheduler may see
   # the standard library and its own headers, nothing else in inference/.

@@ -1,6 +1,7 @@
 #include "scheduler/kv_blocks.h"
 
 #include <stdexcept>
+#include <utility>
 
 namespace instinct::scheduler {
 namespace {
@@ -50,6 +51,24 @@ BlockTable::BlockTable(BlockManager* manager) : manager_(manager) {
 }
 
 BlockTable::~BlockTable() { reset(); }
+
+BlockTable::BlockTable(BlockTable&& other) noexcept
+    : manager_(other.manager_), blocks_(std::move(other.blocks_)),
+      length_(other.length_) {
+    other.manager_ = nullptr;
+    other.length_ = 0;
+}
+
+BlockTable& BlockTable::operator=(BlockTable&& other) noexcept {
+    if (this == &other) return *this;
+    reset();
+    manager_ = other.manager_;
+    blocks_ = std::move(other.blocks_);
+    length_ = other.length_;
+    other.manager_ = nullptr;
+    other.length_ = 0;
+    return *this;
+}
 
 bool BlockTable::append(int count) {
     require(count >= 0, "scheduler: token count must be non-negative");
@@ -101,7 +120,10 @@ void BlockTable::truncate(int length) {
     length_ = length;
 }
 
+void BlockTable::clear() { reset(); }
+
 void BlockTable::reset() {
+    if (manager_ == nullptr) return;  // moved from: owns nothing
     for (int block : blocks_) manager_->release(block);
     blocks_.clear();
     length_ = 0;
