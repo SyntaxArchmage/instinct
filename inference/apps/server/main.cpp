@@ -465,8 +465,11 @@ public:
         return &entries_.back().session;
     }
 
-    // Evicts LRU entries before a miss prefills, so the new state and the
-    // retained states do not overlap beyond the configured entry count.
+    // Evicts LRU entries so the new state and the retained states do not
+    // overlap beyond the configured entry count. Only `store()` calls it: a
+    // request cancelled before it prefilled anything has no entry to make room
+    // for, and evicting for it would let a flood of short deadlines flush the
+    // hot prompt set without ever adding anything.
     void make_room(std::size_t prompt_len) {
         std::size_t evicted = 0;
         while (!entries_.empty() &&
@@ -567,7 +570,6 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
         return source;
     }
     ++stats->prefill_cache_misses;
-    cache->make_room(static_cast<std::size_t>(request.prompt_len));
     auto source = instinct::frontend::prefill_source(model, request, outcome, error);
     publish();
     if (*outcome != instinct::frontend::PrefillOutcome::Complete) return nullptr;
