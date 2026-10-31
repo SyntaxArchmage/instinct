@@ -352,12 +352,11 @@
     },
     "keepalive": {
       "type": "object",
-      "description": "Several requests on one connection: each response must be length-delimited",
+      "description": "A generation and a score on one reused connection: a queued task must hand the fd back, and each response must be length-delimited",
       "additionalProperties": false,
-      "required": ["status", "requests", "content_length", "statuses"],
+      "required": ["status", "content_length", "statuses"],
       "properties": {
         "status": {"$ref": "#/definitions/status"},
-        "requests": {"type": "integer", "minimum": 0},
         "content_length": {"type": "boolean"},
         "statuses": {"type": "array", "items": {"type": "integer"}},
         "error": {"type": "string"}

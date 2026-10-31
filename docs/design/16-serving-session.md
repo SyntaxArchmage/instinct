@@ -129,7 +129,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - HTTP/1.1 默认 keep-alive（`HTTP/1.0` 需显式请求）。同一连接上的每个响应都必须
   带 `Content-Length`，否则 client 无法定位下一个请求；非 stream 的 `/generate`
   结束后 fd 会被同一条连接的下一个请求复用（task 的 writer 在 executor 线程
-  drain，连接线程随即回到读循环）。stream 响应固定 `Connection: close`，每响应用
+  drain，连接线程随即回到读循环）——`/generate` 与 `/score` 都是排队 task，两条路径
+  都必须如此。stream 响应固定 `Connection: close`，每响应用
   一条连接。
 - parser 在 headers 定帧时就把整帧长度（`HttpRequest::consumed`）与还缺多少字节
   （`bytes_needed`）交给 caller：读 body 时 server 按 `bytes_needed` 定长 `recv`，

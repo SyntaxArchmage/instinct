@@ -845,40 +845,46 @@ RESPONSE_BODY = b'{"tokens":[1],"finish_reason":"max_tokens"}'
 
 
 class KeepaliveProbeTest(unittest.TestCase):
+    GENERATE_BODY = b'{"tokens":[1],"finish_reason":"max_tokens"}'
+    SCORE_BODY = b'{"logprobs":[-0.1,-0.2],"total_logprob":-0.3}'
+    BODIES = {"/generate": GENERATE_BODY, "/score": SCORE_BODY}
+
     @staticmethod
-    def handler(length=True, status=200):
+    def handler(body, length=True):
         response = mock.Mock()
-        response.status = status
-        response.getheader.return_value = (
-            str(len(RESPONSE_BODY)) if length else None)
-        response.read.return_value = RESPONSE_BODY
+        response.status = 200
+        response.getheader.return_value = str(len(body)) if length else None
+        response.read.return_value = body
         return response
 
-    def run_probe(self, responses):
+    def run_probe(self, overrides=None, length=True):
+        overrides = overrides or {}
+        responses = [self.handler(overrides.get(path, self.BODIES[path]),
+                                  length)
+                     for path in server_parity.KEEPALIVE_ROUTES]
         with mock.patch.object(server_parity.socket, "create_connection",
                                return_value=FakeSocket([])), \
                 mock.patch.object(server_parity.http.client, "HTTPResponse",
                                   side_effect=responses):
-            return server_parity.keepalive_probe(18181, 5.0)
+            return server_parity.keepalive_probe(18181, "1,2", 5.0)
 
-    def test_three_responses_on_one_connection(self):
-        result, passed = self.run_probe(
-            [self.handler() for _ in range(server_parity.KEEPALIVE_REQUESTS)])
+    def test_routes_reuse_one_connection(self):
+        result, passed = self.run_probe()
         self.assertTrue(passed)
         self.assertEqual(len(result["statuses"]),
-                         server_parity.KEEPALIVE_REQUESTS)
+                         len(server_parity.KEEPALIVE_ROUTES))
 
-    def test_missing_content_length_fails(self):
-        result, passed = self.run_probe(
-            [self.handler(length=False)
-             for _ in range(server_parity.KEEPALIVE_REQUESTS)])
+    def test_unframed_response_fails(self):
+        result, passed = self.run_probe(length=False)
         self.assertFalse(passed)
         self.assertFalse(result["content_length"])
 
-    def test_error_status_fails(self):
-        _, passed = self.run_probe(
-            [self.handler(status=500)
-             for _ in range(server_parity.KEEPALIVE_REQUESTS)])
+    def test_empty_generation_fails(self):
+        _, passed = self.run_probe({"/generate": b'{"tokens":[]}'})
+        self.assertFalse(passed)
+
+    def test_empty_score_fails(self):
+        _, passed = self.run_probe({"/score": b'{"logprobs":[]}'})
         self.assertFalse(passed)
 
 

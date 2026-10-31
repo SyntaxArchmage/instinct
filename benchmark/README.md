@@ -323,9 +323,11 @@ body 必须进入 token 解析（→ 400 `invalid tokens`），另外单独发�
 client 渲染出的每个 chat 请求都过不了校验。idle-reclaim leg 发一个 `/health` 后**不再发请求**，要求连接在 `/model` 报告的
 `idle_timeout_ms`（默认 1000，外加 1.5 s slack）内以 EOF 关闭、且不再吐任何响应字节
 ——keep-alive 槽位持有线程、请求缓冲区和 `max_connections` 的一个名额，必须按配置
-回收，而不是拖到请求路径的 10 s 读超时。keep-alive leg 在同一条连接上连发 3 个 non-stream `/generate`，要求每个响应都带
-`Content-Length`（否则下一个请求无法定位）、状态全 200、`finish_reason=max_tokens`
-——这既覆盖 HTTP/1.1 默认 keep-alive 的定帧，也覆盖「排队的 task 结束后 fd 被复用」。
+回收，而不是拖到请求路径的 10 s 读超时。keep-alive leg 在同一条连接上按 `/generate → /score → /generate` 交叉发送，
+要求每个响应都带 `Content-Length`（否则下一个请求无法定位）、状态全 200、响应体
+非空——这既覆盖 HTTP/1.1 默认 keep-alive 的定帧，也覆盖「排队的 task 结束后 fd 被
+复用」。顺序是刻意的：**每条 route 后面都必须再跟一个请求**，否则它的 fd 交接根本
+没有被检验；`/score` 若排在最后就什么也证明不了。
 interim-response leg 先只发 headers（`Expect: 100-continue`），断言
 server 在 body 之前回 `100`，再补发 body 并断言 `200` + `finish_reason=max_tokens`；
 未知 `Expect` 值断言 `417`。另有一个连接上限 leg：按 `/model` 的 `max_connections` 开满空闲

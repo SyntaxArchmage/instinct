@@ -300,7 +300,7 @@ def make_server_artifact(**overrides):
                         "http_status": 503, "body": "too many connections\n"},
         "server_identity": {"status": "pass", "commit": "e" * 40,
                             "dirty": False},
-        "keepalive": {"status": "pass", "requests": 3, "content_length": True,
+        "keepalive": {"status": "pass", "content_length": True,
                       "statuses": [200, 200, 200]},
         "chat": {"status": "pass", "im_start_token": 10, "im_end_token": 11},
         "idle_reclaim": {"status": "pass", "idle_ms": 1000,

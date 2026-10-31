@@ -423,48 +423,57 @@ def evaluate_telemetry(stats: dict, metrics: dict) -> tuple[dict, bool]:
     }, passed
 
 
-KEEPALIVE_REQUESTS = 3
+# The interleaved order matters: each route must be *followed* by another
+# request, otherwise its fd handback is never exercised.
+KEEPALIVE_ROUTES = ("/generate", "/score", "/generate")
 
 
-def keepalive_probe(port: int, timeout_s: float) -> tuple[dict, bool]:
-    """Several requests on one connection, each framed so the next can follow.
+def keepalive_probe(port: int, tokens_csv: str,
+                    timeout_s: float) -> tuple[dict, bool]:
+    """Generate, score, generate -- all on one reused connection.
 
     Every other probe opens a fresh socket with `Connection: close`, so the
-    reused-fd path (a queued task finishes, the writer drains, the handler loop
-    reads again) is otherwise untested. Keep-alive makes `Content-Length`
-    mandatory: without it a client cannot find the next response.
+    path where a queued task finishes, the writer drains, and the handler reads
+    the next request on the same fd is otherwise untested. Both queued routes
+    are interleaved so each one has a follow-up, which is the only way this leg
+    can observe that route handing the connection back. Keep-alive also makes
+    `Content-Length` mandatory: without it a client cannot find the next
+    response.
     """
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
-    body = bench.parity_generate_body("1,2", 1)
-    request = (b"POST /generate HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-               b"Content-Type: application/x-www-form-urlencoded\r\n"
-               b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" +
-               body)
     statuses: list[int] = []
     framed = True
-    tokens: list[int] = []
+    nonempty = True
     try:
         with contextlib.closing(socket.create_connection(
                 ("127.0.0.1", port), timeout=probe_timeout)) as sock:
-            for _ in range(KEEPALIVE_REQUESTS):
-                sock.sendall(request)
+            for path in KEEPALIVE_ROUTES:
+                if path == "/generate":
+                    body = bench.parity_generate_body("1,2", 1)
+                    field = "tokens"
+                else:
+                    body = bench.score_body(tokens_csv, ["1,2"]).encode()
+                    field = "logprobs"
+                sock.sendall(request_head(path, len(body), keep_alive=True) +
+                             body)
                 response = http.client.HTTPResponse(sock)
                 response.begin()
                 statuses.append(response.status)
                 if response.getheader("Content-Length") is None:
                     framed = False
                 payload = bench.parse_json_body(response.read(),
-                                               "keep-alive response")
-                tokens = payload.get("tokens") or []
+                                                f"keep-alive {path}")
+                # Presence is the framing claim; exact values belong to the
+                # parity legs, which pin them on their own connections.
+                if not payload.get(field):
+                    nonempty = False
     except (OSError, http.client.HTTPException) as error:
-        return {"requests": len(statuses), "statuses": statuses,
-                "content_length": framed, "status": "fail",
-                "error": transport_error(error)}, False
-    passed = (len(statuses) == KEEPALIVE_REQUESTS
+        return {"statuses": statuses, "content_length": framed,
+                "status": "fail", "error": transport_error(error)}, False
+    passed = (len(statuses) == len(KEEPALIVE_ROUTES)
               and all(status == 200 for status in statuses)
-              and framed and len(tokens) == 1)
-    return {"requests": len(statuses), "statuses": statuses,
-            "content_length": framed,
+              and framed and nonempty)
+    return {"statuses": statuses, "content_length": framed,
             "status": "pass" if passed else "fail"}, passed
 
 
@@ -887,15 +896,17 @@ def evaluate_score_timeout(results: dict[str, dict], stats_before: dict,
 DISCONNECT_MAX_NEW_TOKENS = 200
 
 
-def generate_request_head(length: int, expect: str | None = None) -> bytes:
-    """The /generate header block for a `length`-byte body."""
-    head = (b"POST /generate HTTP/1.1\r\n"
+def request_head(path: str, length: int, expect: str | None = None,
+                 keep_alive: bool = False) -> bytes:
+    """The POST header block for a `length`-byte body on `path`."""
+    head = (f"POST {path} HTTP/1.1\r\n".encode() +
             b"Host: 127.0.0.1\r\n"
             b"Content-Type: application/x-www-form-urlencoded\r\n"
             b"Content-Length: " + str(length).encode() + b"\r\n")
     if expect is not None:
         head += b"Expect: " + expect.encode() + b"\r\n"
-    return head + b"Connection: close\r\n\r\n"
+    return head + (b"Connection: keep-alive\r\n\r\n" if keep_alive
+                   else b"Connection: close\r\n\r\n")
 
 
 def connect_generate(port: int, body: bytes, timeout_s: float,
@@ -915,7 +926,7 @@ def connect_generate(port: int, body: bytes, timeout_s: float,
     timeout = timeout_s if cap is None else min(timeout_s, cap)
     sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     # Two sends: a body near the cap would otherwise be copied whole once more.
-    sock.sendall(generate_request_head(length, expect))
+    sock.sendall(request_head("/generate", length, expect))
     if body:
         sock.sendall(body)
     return sock
@@ -1759,7 +1770,7 @@ def main(argv=None) -> int:
             idle_result, idle_passed = idle_reclaim_probe(
                 port, idle_timeout_ms, args.request_timeout_s)
             keepalive_result, keepalive_passed = keepalive_probe(
-                port, args.request_timeout_s)
+                port, tokens_csv, args.request_timeout_s)
             # The at-rest telemetry readout covers every probe above; the
             # shutdown leg runs after it, with no further /stats since the
             # server is exiting.
@@ -1959,7 +1970,7 @@ def main(argv=None) -> int:
     print(f"  idle_reclaim: {idle_result['idle_ms']} ms -> silent "
           f"{idle_result['silent_ms']} ms, after request "
           f"{idle_result['after_request_ms']} ms {idle_result['status']}")
-    print(f"  keepalive: {keepalive_result['requests']} requests "
+    print(f"  keepalive: {keepalive_result['statuses']} "
           f"content_length={keepalive_result['content_length']} "
           f"{keepalive_result['status']}")
     print(f"  connections: cap {connections_result['max_connections']} "
