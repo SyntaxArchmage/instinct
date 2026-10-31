@@ -246,7 +246,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   - `queue_ms` 是 admission→executor start 的排队时间（FIFO 等待），不计入
     `prompt_ms` / `predicted_ms`；单 executor 下它直接反映 head-of-line blocking。
     `/stats` 的 `queue_ns` 均值分母是 `generations + scores`（rejected/abandoned
-    不计）；被 abandoned 的 task 的等待不进入 `queue_ns`，拥塞时均值可能低估 tail。
+    不计）；被 abandoned 的 task、以及在排队期间就已过 deadline 的 task 的等待不进入
+    `queue_ns`——它们不会得到任何模型工作，计入只会抬高被服务请求的均值，拥塞时均值
+    因此可能低估 tail。
   - `cache_n` 是从 cache 复用、未 forward 的 prompt token 数；`prompt_n` 是本 request
     实际 forward 的 prompt token 数（miss 的填充、prefix 的 suffix；exact hit 为 0）。
     正常完成时 `prompt_n + cache_n == prompt_tokens`；prompt 阶段被取消时两者可能为 0。

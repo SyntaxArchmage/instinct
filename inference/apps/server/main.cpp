@@ -1155,7 +1155,16 @@ void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
             task.writer->finish();
             continue;
         }
-        stats->queue_ns.fetch_add(queue_ns, std::memory_order_relaxed);
+        // A deadline that already expired while the task waited means no model
+        // work will be done for it. Its wait is not queue latency of a served
+        // request -- counting it would inflate the mean by exactly the requests
+        // nobody waited for -- so the request still runs (and is counted
+        // cancelled by its driver), but its wait is left out.
+        const bool deadline_expired =
+            task.deadline.has_value() && TaskClock::now() >= *task.deadline;
+        if (!deadline_expired) {
+            stats->queue_ns.fetch_add(queue_ns, std::memory_order_relaxed);
+        }
         if (auto* query =
                 std::get_if<instinct::frontend::GenerateQuery>(&task.payload)) {
             run_generation(model, *query, task.writer, task.keep_alive,
