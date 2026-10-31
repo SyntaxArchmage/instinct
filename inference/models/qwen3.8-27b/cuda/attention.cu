@@ -1,6 +1,7 @@
 #include "qwen3.8-27b/cuda/attention.h"
 
 #include "qwen3.8-27b/error.h"
+#include "qwen3.8-27b/full_attention.h"
 
 #include "kernel/cuda/attention.h"
 #include "kernel/cuda/elementwise.h"
@@ -31,33 +32,15 @@ int decode_splits(int total) {
     if (total >= 256) return 8;
     return 4;
 }
-
-struct AttentionDims {
-    int hidden = 0;
-    int heads = 0;
-    int kv_heads = 0;
-    int head_dim = 0;
-};
-
-AttentionDims attention_dims(const Config& config) {
-    return {static_cast<int>(config.embedding_length),
-            static_cast<int>(config.head_count),
-            static_cast<int>(config.head_count_kv),
-            static_cast<int>(config.key_length)};
-}
-
-bool valid_dims(const AttentionDims& dims) {
-    return dims.hidden > 0 && dims.heads > 0 && dims.kv_heads > 0 &&
-           dims.head_dim > 0 && dims.heads % dims.kv_heads == 0;
-}
 }  // namespace
 
 std::optional<DeviceAttentionWeights> upload_attention_weights(
     const Config& config, const FullAttentionWeights& weights, std::string* error) {
-    const AttentionDims dims = attention_dims(config);
-    if (!valid_dims(dims)) return reject(error, "invalid attention dimensions");
-    const int q_dim = dims.heads * dims.head_dim;
-    const int kv_dim = dims.kv_heads * dims.head_dim;
+    const auto shape = attention_geometry(config, error);
+    if (!shape) return std::nullopt;
+    const AttentionGeometry& dims = *shape;
+    const int q_dim = dims.q_dim;
+    const int kv_dim = dims.kv_dim;
     if (!kc::linear_supports(weights.wq.type) ||
         !kc::linear_supports(weights.wk.type) ||
         !kc::linear_supports(weights.wv.type) ||
@@ -69,7 +52,7 @@ std::optional<DeviceAttentionWeights> upload_attention_weights(
     const std::size_t hidden_bytes =
         static_cast<std::size_t>(dims.hidden) * sizeof(float);
     const std::size_t head_bytes =
-        static_cast<std::size_t>(dims.head_dim) * sizeof(float);
+        static_cast<std::size_t>(dims.key_length) * sizeof(float);
     if (!result.attn_norm.allocate(hidden_bytes) ||
         !result.attn_norm.upload(weights.attn_norm, hidden_bytes)) {
         return reject(error, "cannot upload attn_norm");
@@ -146,13 +129,14 @@ kc::Status full_attention_block(const Config& config,
         seq <= 0 || past < 0) {
         return kc::Status::Error;
     }
-    const AttentionDims dims = attention_dims(config);
+    const auto shape = attention_geometry(config);
     const int rot = static_cast<int>(config.rope_dimension_count);
-    if (!valid_dims(dims) || rot < 0 || rot > dims.head_dim || rot % 2 != 0) {
+    if (!shape || rot < 0 || rot > shape->key_length || rot % 2 != 0) {
         return kc::Status::Error;
     }
-    const int q_dim = dims.heads * dims.head_dim;
-    const int kv_dim = dims.kv_heads * dims.head_dim;
+    const AttentionGeometry& dims = *shape;
+    const int q_dim = dims.q_dim;
+    const int kv_dim = dims.kv_dim;
     const int half_rot = rot / 2;
     const int total = past + seq;
     const int rope_base = position >= 0 ? position : past;
@@ -166,7 +150,7 @@ kc::Status full_attention_block(const Config& config,
     const int splits = split_decode ? decode_splits(total) : 1;
     if (split_decode) {
         const std::size_t partial_bytes =
-            kc::attention_split_scratch(dims.heads, splits, dims.head_dim) *
+            kc::attention_split_scratch(dims.heads, splits, dims.key_length) *
             sizeof(float);
         if (!workspace->split_partials.reserve(partial_bytes)) {
             return kc::Status::Error;
@@ -237,32 +221,32 @@ kc::Status full_attention_block(const Config& config,
     if (status == kc::Status::Ok) {
         status = kc::rms_norm_strided(
             qg, static_cast<const float*>(weights.q_norm.data()), seq * dims.heads,
-            dims.head_dim, 2 * dims.head_dim, dims.head_dim, config.rms_epsilon, q);
+            dims.key_length, 2 * dims.key_length, dims.key_length, config.rms_epsilon, q);
     }
     if (status == kc::Status::Ok) {
         status = kc::rms_norm(k_new, static_cast<const float*>(weights.k_norm.data()),
-                              seq * dims.kv_heads, dims.head_dim, config.rms_epsilon,
+                              seq * dims.kv_heads, dims.key_length, config.rms_epsilon,
                               k_new);
     }
     if (status == kc::Status::Ok) {
-        status = kc::rope(q, seq, dims.heads, dims.head_dim, rot, cos_table, sin_table);
+        status = kc::rope(q, seq, dims.heads, dims.key_length, rot, cos_table, sin_table);
     }
     if (status == kc::Status::Ok) {
-        status = kc::rope(k_new, seq, dims.kv_heads, dims.head_dim, rot, cos_table,
+        status = kc::rope(k_new, seq, dims.kv_heads, dims.key_length, rot, cos_table,
                           sin_table);
     }
     if (status == kc::Status::Ok) {
         status = split_decode
                      ? kc::attention_split(
                            q, k_cache, v_cache, total, dims.heads, dims.kv_heads,
-                           dims.head_dim, splits,
+                           dims.key_length, splits,
                            static_cast<float*>(workspace->split_partials.data()), attn)
                      : kc::attention(q, k_cache, v_cache, seq, total, dims.heads,
-                                     dims.kv_heads, dims.head_dim, attn);
+                                     dims.kv_heads, dims.key_length, attn);
     }
     if (status == kc::Status::Ok) {
-        status = kc::sigmoid_mul_strided(attn, qg + dims.head_dim, seq * dims.heads,
-                                         dims.head_dim, 2 * dims.head_dim, attn);
+        status = kc::sigmoid_mul_strided(attn, qg + dims.key_length, seq * dims.heads,
+                                         dims.key_length, 2 * dims.key_length, attn);
     }
     if (status == kc::Status::Ok) {
         status = kc::linear_residual(weights.wo.data(), weights.wo.type(), attn, seq,

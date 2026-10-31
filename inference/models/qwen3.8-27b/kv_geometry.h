@@ -34,10 +34,26 @@ struct KvGeometry {
 std::optional<KvGeometry> kv_geometry(const Config& config,
                                       std::string* error = nullptr);
 
-// How many blocks of `block_tokens` tokens fit a `bytes_budget` slice of KV, at
-// the main layers only. Blocks are whole, so this rounds down: a budget that
-// cannot hold one block buys none, and the caller must refuse rather than admit
-// a sequence it cannot keep.
-std::int64_t blocks_for_budget(const KvGeometry& geometry, std::int64_t bytes_budget,
-                               int block_tokens);
+// The split of one KV byte budget into what the running sequences need and
+// what the block pool may hold. The two are separate budgets that must add up:
+// the block pool only ever holds paged rows, while every live sequence also
+// owns unpaged fixed state (GDN, and the MTP cache if it drafts).
+struct KvBudget {
+    // What is left for paged KV once the sequence cap's fixed state is set
+    // aside. The caller's budget minus this is the fixed state; it is not a
+    // field because the caller already knows both of its inputs.
+    std::int64_t pool_bytes = 0;
+    // Whole blocks that pool holds. Always at least one, or the budget is
+    // refused: a pool that cannot hold one prompt token is not a budget.
+    std::int64_t blocks = 0;
+};
+
+// nullopt when the budget cannot afford the sequence cap's fixed state plus one
+// block -- the caller must refuse rather than start a server that cannot admit
+// a request. `mtp_tokens` is how many draft tokens a sequence's MTP cache may
+// hold; 0 when the request path never drafts.
+std::optional<KvBudget> kv_budget(const KvGeometry& geometry,
+                                  std::int64_t bytes_budget, int block_tokens,
+                                  std::int32_t max_sequences,
+                                  std::uint32_t mtp_tokens = 0);
 }  // namespace instinct::models::qwen38

@@ -7,6 +7,7 @@
 #include "runtime/cuda/device_buffer.h"
 #include "runtime/cuda/device_matrix.h"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 
@@ -37,7 +38,7 @@ struct DeviceGdnState {
     runtime::cuda::DeviceBuffer window;     // [conv_kernel, conv_channels]
     runtime::cuda::DeviceBuffer recurrent;  // [n_v_heads, key_dim, value_dim]
 
-    bool reserve(int window_values, int state_values);
+    bool reserve(std::size_t window_values, std::size_t state_values);
 };
 
 struct DeviceGdnWorkspace {

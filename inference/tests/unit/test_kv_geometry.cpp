@@ -4,6 +4,7 @@
 
 #include "loader/gguf.h"
 #include "qwen3.8-27b/config.h"
+#include "qwen3.8-27b/full_attention.h"
 #include "qwen3.8-27b/gdn.h"
 
 #include <cstdlib>
@@ -12,9 +13,10 @@
 #include <stdexcept>
 #include <string>
 
-using instinct::models::qwen38::blocks_for_budget;
+using instinct::models::qwen38::attention_geometry;
 using instinct::models::qwen38::Config;
 using instinct::models::qwen38::gdn_state_shape;
+using instinct::models::qwen38::kv_budget;
 using instinct::models::qwen38::KvGeometry;
 using instinct::models::qwen38::kv_geometry;
 using instinct::test::tiny_config;
@@ -28,30 +30,52 @@ namespace {
 void check_tiny_geometry(const KvGeometry& geometry) {
     CHECK(geometry.full_attention_layers == 1);
     CHECK(geometry.gdn_layers == 3);
-    // head_count_kv 1 x key_length 32, K and V at f32.
-    CHECK(geometry.bytes_per_token == 2 * 1 * 32 * sizeof(float));
-    // nextn_predict_layers is 1, so there is one draft layer's cache on top.
-    CHECK(geometry.mtp_bytes_per_token == 2 * 1 * 32 * sizeof(float));
+    // One full-attention main layer and one MTP layer in this fixture, so both
+    // totals equal one layer's row; ask the attention module for it rather than
+    // restating the arithmetic here.
+    const auto attention = attention_geometry(tiny_config(), nullptr);
+    CHECK(attention.has_value());
+    CHECK(geometry.bytes_per_token == attention->kv_bytes_per_token);
+    CHECK(geometry.mtp_bytes_per_token == attention->kv_bytes_per_token);
 
     // The GDN total must be the shape gdn_block allocates, so ask the GDN
     // module rather than restating its formula here.
     const auto shape = gdn_state_shape(tiny_config(), nullptr);
     CHECK(shape.has_value());
-    const std::size_t per_layer =
+    const std::size_t gdn_layer =
         (shape->window_values + shape->recurrent_values) * sizeof(float);
-    CHECK(geometry.gdn_state_bytes == 3 * per_layer);
+    CHECK(geometry.gdn_state_bytes == 3 * gdn_layer);
 }
 
-// Blocks are whole, so a budget that cannot hold one buys none -- the caller
-// must refuse rather than admit a sequence it cannot keep.
-void check_block_arithmetic(const KvGeometry& geometry) {
-    // A 16-token block is 16 tokens of KV, and the budget buys whole blocks.
-    const std::int64_t per_block = static_cast<std::int64_t>(geometry.bytes_per_token) * 16;
-    CHECK(blocks_for_budget(geometry, per_block * 8, 16) == 8);
-    CHECK(blocks_for_budget(geometry, per_block * 8 + per_block - 1, 16) == 8);
-    CHECK(blocks_for_budget(geometry, per_block - 1, 16) == 0);
-    CHECK(blocks_for_budget(geometry, 0, 16) == 0);
-    CHECK(blocks_for_budget(geometry, -1, 16) == 0);
+// The budget sets aside the sequence cap's unpaged state first, then buys whole
+// blocks with what is left; a budget below that floor is refused, not started.
+void check_budget_split(const KvGeometry& geometry) {
+    const std::int64_t per_block =
+        static_cast<std::int64_t>(geometry.bytes_per_token) * 16;
+    const std::int64_t budget = 10 * 1024 * 1024;
+    const std::int64_t fixed = static_cast<std::int64_t>(geometry.gdn_state_bytes);
+
+    // 4 sequences: their GDN state comes out first, the rest is the pool.
+    const auto split = kv_budget(geometry, budget, 16, 4);
+    CHECK(split.has_value());
+    CHECK(split->pool_bytes == budget - 4 * fixed);
+    CHECK(split->blocks * per_block <= split->pool_bytes);
+
+    // The MTP cache a drafting sequence holds comes out too, so the pool shrinks.
+    const auto drafting = kv_budget(geometry, budget, 16, 4, 2);
+    CHECK(drafting.has_value());
+    CHECK(drafting->pool_bytes ==
+          budget - 4 * (fixed + 2 * static_cast<std::int64_t>(geometry.mtp_bytes_per_token)));
+    CHECK(drafting->blocks < split->blocks);
+
+    // A budget that cannot cover the sequence cap's fixed state plus one block
+    // is refused: the caller must not start a server that cannot admit.
+    CHECK(!kv_budget(geometry, 4 * fixed, 16, 4).has_value());
+    CHECK(!kv_budget(geometry, 4 * fixed + per_block - 1, 16, 4).has_value());
+    CHECK(kv_budget(geometry, 4 * fixed + per_block, 16, 4).has_value());
+    CHECK(!kv_budget(geometry, budget, 16, 0).has_value());
+    CHECK(!kv_budget(geometry, budget, 0, 4).has_value());
+    CHECK(!kv_budget(geometry, -1, 16, 4).has_value());
 }
 
 // A config that cannot describe a cache is refused instead of silently sizing
@@ -67,10 +91,13 @@ void check_refusals() {
     no_kv.head_count_kv = 0;
     CHECK(!kv_geometry(no_kv, &error).has_value());
 
+    // The attention row refuses a V of a different width, because the kernel
+    // reads K and V with one head width.
     Config mismatched = tiny_config();
     mismatched.value_length = mismatched.key_length + 1;
-    CHECK(!kv_geometry(mismatched, &error).has_value());
+    CHECK(!attention_geometry(mismatched, &error).has_value());
     CHECK(error.find("value_length") != std::string::npos);
+    CHECK(!kv_geometry(mismatched, &error).has_value());
 
     Config no_gdn = tiny_config();
     no_gdn.ssm_state_size = 0;
@@ -101,6 +128,13 @@ void check_real_model() {
     CHECK(geometry->bytes_per_token == 128 * 1024);
     CHECK(geometry->mtp_bytes_per_token == 8 * 1024);
     CHECK(geometry->gdn_state_bytes / (1024 * 1024) == 151);
+
+    // Fitting this model on an 80 GiB card: 8 sequences' fixed state comes out
+    // first, the rest is the pool. 128K tokens of KV is 16 GiB, so it fits.
+    const std::int64_t budget = 80ll * 1024 * 1024 * 1024;
+    const auto split = kv_budget(*geometry, budget, 16, 8);
+    CHECK(split.has_value());
+    CHECK(split->blocks * 16 >= 128 * 1024);
 }
 }  // namespace
 
@@ -109,7 +143,7 @@ int main() {
         const auto geometry = kv_geometry(tiny_config(), nullptr);
         CHECK(geometry.has_value());
         check_tiny_geometry(*geometry);
-        check_block_arithmetic(*geometry);
+        check_budget_split(*geometry);
         check_refusals();
         check_real_model();
     } catch (const std::exception& error) {

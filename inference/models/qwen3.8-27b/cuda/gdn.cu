@@ -19,25 +19,12 @@ namespace kc = instinct::kernel::cuda;
 using detail::fail;
 using detail::reject;
 
-// The shape comes from the CPU GDN module so the device path and the CPU
-// reference block cannot disagree about it.
-namespace {
-using GdnDims = GdnStateShape;
-
-GdnDims gdn_dims(const Config& config) {
-    return gdn_state_shape(config).value_or(GdnDims{});
-}
-
-bool valid_dims(const GdnDims& dims) {
-    return dims.hidden > 0 && dims.conv_channels > 0;
-}
-}  // namespace
-
 std::optional<DeviceGdnWeights> upload_gdn_weights(const Config& config,
                                                    const GdnWeights& weights,
                                                    std::string* error) {
-    const GdnDims dims = gdn_dims(config);
-    if (!valid_dims(dims)) return reject(error, "invalid GDN dimensions");
+    const auto shape = gdn_state_shape(config, error);
+    if (!shape) return std::nullopt;
+    const GdnStateShape& dims = *shape;
     if (!kc::linear_supports(weights.wqkv.type) ||
         !kc::linear_supports(weights.z.type) ||
         !kc::linear_supports(weights.beta.type) ||
@@ -60,7 +47,7 @@ std::optional<DeviceGdnWeights> upload_gdn_weights(const Config& config,
     if (!upload_vector(&result.attn_norm, weights.attn_norm, dims.hidden, "attn_norm",
                        error) ||
         !upload_vector(&result.conv1d, weights.conv1d,
-                       dims.conv_channels * dims.conv_kernel, "conv1d", error) ||
+                       static_cast<int>(dims.window_values), "conv1d", error) ||
         !upload_vector(&result.dt_bias, weights.dt_bias, dims.n_v_heads, "dt_bias",
                        error) ||
         !upload_vector(&result.a, weights.a, dims.n_v_heads, "a", error) ||
@@ -90,12 +77,10 @@ std::optional<DeviceGdnWeights> upload_gdn_weights(const Config& config,
     return result;
 }
 
-bool DeviceGdnState::reserve(int window_values, int state_values) {
-    if (window_values <= 0 || state_values <= 0) return false;
-    const std::size_t window_bytes =
-        static_cast<std::size_t>(window_values) * sizeof(float);
-    const std::size_t state_bytes =
-        static_cast<std::size_t>(state_values) * sizeof(float);
+bool DeviceGdnState::reserve(std::size_t window_values, std::size_t state_values) {
+    if (window_values == 0 || state_values == 0) return false;
+    const std::size_t window_bytes = window_values * sizeof(float);
+    const std::size_t state_bytes = state_values * sizeof(float);
     if (window.size() >= window_bytes && recurrent.size() >= state_bytes) return true;
     if (window.size() != 0 || recurrent.size() != 0) return false;
     runtime::cuda::DeviceBuffer next_window;
@@ -136,12 +121,12 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
         seq <= 0 || past < 0) {
         return kc::Status::Error;
     }
-    const GdnDims dims = gdn_dims(config);
-    if (!valid_dims(dims)) return kc::Status::Error;
+    const auto shape = gdn_state_shape(config);
+    if (!shape) return kc::Status::Error;
+    const GdnStateShape& dims = *shape;
     if (!workspace->reserve(seq, dims.hidden, dims.conv_channels, dims.d_inner,
                             dims.n_v_heads) ||
-        !state->reserve(dims.conv_kernel * dims.conv_channels,
-                        dims.n_v_heads * dims.head_k_dim * dims.head_v_dim)) {
+        !state->reserve(dims.window_values, dims.recurrent_values)) {
         return kc::Status::Error;
     }
 

@@ -1,11 +1,14 @@
 #include "qwen3.8-27b/full_attention.h"
 
+#include "error.h"
 #include "qwen3.8-27b/block_utils.h"
 
 #include "kernel/ops.h"
 
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace instinct::models::qwen38 {
@@ -17,23 +20,45 @@ using instinct::kernel::rope_inv_freq;
 using instinct::kernel::rope_tables;
 using instinct::kernel::sigmoid;
 
+std::optional<AttentionGeometry> attention_geometry(const Config& config,
+                                                   std::string* error) {
+    AttentionGeometry geometry;
+    geometry.hidden = static_cast<int>(config.embedding_length);
+    geometry.heads = static_cast<int>(config.head_count);
+    geometry.kv_heads = static_cast<int>(config.head_count_kv);
+    geometry.key_length = static_cast<int>(config.key_length);
+    if (geometry.hidden <= 0 || geometry.heads <= 0 || geometry.kv_heads <= 0 ||
+        geometry.key_length <= 0 || geometry.heads % geometry.kv_heads != 0) {
+        return detail::reject(error, "invalid attention configuration");
+    }
+    // kernel::attention reads K and V with one head width, so a V of a different
+    // width would be read as garbage. Refusing here is what keeps the cache
+    // sizing and the block honest about the layout the kernel supports.
+    if (config.value_length != config.key_length) {
+        return detail::reject(error, "value_length differs from key_length");
+    }
+    geometry.q_dim = geometry.heads * geometry.key_length;
+    geometry.kv_dim = geometry.kv_heads * geometry.key_length;
+    geometry.kv_bytes_per_token =
+        2 * static_cast<std::size_t>(geometry.kv_dim) * sizeof(float);
+    return geometry;
+}
+
 void full_attention_block(const Config& config, const FullAttentionWeights& weights,
                           const float* x, int seq, int past, FullAttentionState& state,
                           float* out, int position) {
-    const int hidden = static_cast<int>(config.embedding_length);
-    const int n_heads = static_cast<int>(config.head_count);
-    const int n_kv_heads = static_cast<int>(config.head_count_kv);
-    const int head_dim = static_cast<int>(config.key_length);
+    const auto geometry = attention_geometry(config);
     const int rot = static_cast<int>(config.rope_dimension_count);
-
-    if (seq <= 0 || past < 0 || hidden <= 0 || n_heads <= 0 || n_kv_heads <= 0 ||
-        head_dim <= 0 || n_heads % n_kv_heads != 0 || rot < 0 || rot > head_dim ||
-        rot % 2 != 0) {
+    if (seq <= 0 || past < 0 || !geometry || rot < 0 ||
+        rot > geometry->key_length || rot % 2 != 0) {
         throw std::invalid_argument("invalid attention configuration");
     }
-
-    const int q_dim = n_heads * head_dim;
-    const int kv_dim = n_kv_heads * head_dim;
+    const int hidden = geometry->hidden;
+    const int n_heads = geometry->heads;
+    const int n_kv_heads = geometry->kv_heads;
+    const int head_dim = geometry->key_length;
+    const int q_dim = geometry->q_dim;
+    const int kv_dim = geometry->kv_dim;
     const int total = past + seq;
     const int rope_base = position >= 0 ? position : past;
     const int half_rot = rot / 2;

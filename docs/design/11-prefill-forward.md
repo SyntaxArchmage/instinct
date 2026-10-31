@@ -332,24 +332,31 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   cache 的引用，被 sequence 用着的 block 仍由 sequence 的 table 保住，
   `~BlockPrefixCache` 释放全部引用。它与 `BlockTable::share_prefix` 是两种东西：后者
   分叉*活*序列并复制 tail，这里共享*死去*、cache 所有、可按 refcount 淘汰的 block。
-- **KV 预算的 model 侧 0→1**（`inference/models/qwen3.8-27b/kv_geometry.*`）：
-  `KvGeometry` 从 `Config` 推出 per-token KV 字节、MTP 每 token 字节、GDN 固定 state
-  字节，`blocks_for_budget` 把字节预算换成整块数（不满一块即 0，调用方应拒绝而不是
-  收下一个存不住的序列）。27B 实测
-  `bytes_per_token == 128 KiB`（16 层 × 4 kv heads × 256 × 2 × 4 B），
-  `gdn_state_bytes == 151 MiB`（48 层 conv ring + recurrent），
-  262144 context 对上本文件记的 32 GiB。这是 scheduler 拿到 `BlockManager` 所需
-  block 数的唯一来源：scheduler 不能 include models/，所以由 model 侧给出一个纯
-  结构体 + 自由函数，而不是反过来让 scheduler 认识模型。
-  尚未接线：`BlockManager` 的 block 数还没由这个预算驱动，`DeviceModelState` 的
-  per-block 地址也还没用上它。
+- **KV 几何与预算的 model 侧 0→1**（`inference/models/qwen3.8-27b/kv_geometry.*`）：
+  `KvGeometry` 给出 per-token KV 字节（按层与合计）、MTP 每 token 字节、GDN 固定
+  state 字节；`KvBudget` / `kv_budget` 把**一个**字节预算拆成两块：`max_sequences`
+  条序列的固定 state（GDN + 可选的 MTP draft cache，不可分页）先扣掉，剩下的才是
+  可分页的 block pool。两者相加恒等于预算；装不下"固定 state + 1 个 block"时
+  `kv_budget` 返回 nullopt，调用方应拒绝启动而不是先跑起来再在 admission 上失败。
+  27B 实测 `bytes_per_token == 128 KiB`（16 层 × 4 kv heads × 256 × 2 × 4 B，
+  即每层 8 KiB）、`gdn_state_bytes == 151 MiB`、262144 context 恰为 32 GiB。
+  scheduler 不能 include models/，所以由 model 侧给出纯结构体 + 自由函数。
+  同一次 lift 也把 attention 与 GDN 的**层形状**收到各自模块里：
+  `attention_geometry()`（`full_attention.h`）与 `gdn_state_shape()`（`gdn.h`）分别是
+  K/V 行宽与 conv/recurrent 尺寸的唯一来源，CPU block、CUDA block 与预算都读它，
+  不再各自推导。
+  尚未接线：`BlockManager` 的 block 数还没由 `kv_budget` 驱动，
+  `DeviceModelState` 的 per-block 地址与 block 的**空间布局**（block-major 跨 16 层
+  连续，还是每层一个 arena）仍未定——后一项是 `DeviceAttentionState` 的 doubling
+  buffer 能否被 pool 取代的前提。
 - block-level prefix cache 尚未接线到 executor，接线前有四件事要先定：
   1. **KV-only**：48 层 GDN 的 recurrent/conv state 是 per-sequence 且不能按 token
      分页，命中只省下 16 层 attention 的 prefill，matched token 仍要 replay 过 GDN。
      是否把 GDN 前缀状态做成 cache 的附属物，还是接受 replay，未定。
-  2. **预算独立**：`max_blocks` 与 pool 大小无关；被淘汰但被 live sequence 持有的 block
-     仍占池且不再可索引，admission 看不到这部分可回收量。是按池压力触发淘汰，还是
-     改 weak-ref/mark-sweep，未定。
+  2. **预算口径**：`max_blocks` 与 block pool 是两套口径。`KvBudget` 已经让 pool 与
+     序列固定 state 相加等于 device 预算，但 cache 的 `max_blocks` 还没受它约束；
+     另外被淘汰但被 live sequence 持有的 block 仍占池且不再可索引，admission 看不到
+     这部分可回收量。按池压力触发淘汰，还是改 weak-ref/mark-sweep，未定。
   3. **insert 的时机与位置**：`insert` retain 的是 owner table 里的 id，所以必须在
      `Sequence::finish` 之前调用，而且必须在 scheduler 侧（executor 手上只有
      `WorkItem`，既没有 `Sequence*` 也没有 block id），对每个 sequence 都覆盖，

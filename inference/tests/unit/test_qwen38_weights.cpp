@@ -326,11 +326,10 @@ void check_real_model() {
         auto weights = bind_block(*model, file, *config, 0, &error);
         CHECK(weights.has_value());
         CHECK(!weights->full_attention);
-        const std::uint64_t inner = config->ssm_inner_size;
-        const std::uint64_t conv_channels =
-            inner + 2 * static_cast<std::uint64_t>(config->ssm_group_count) *
-                        config->ssm_state_size;
-        CHECK(weights->conv1d.size() == config->ssm_conv_kernel * conv_channels);
+        // The conv ring's size is the GDN module's, not this test's.
+        const auto shape = instinct::models::qwen38::gdn_state_shape(*config);
+        CHECK(shape.has_value());
+        CHECK(weights->conv1d.size() == shape->window_values);
         for (const float value : weights->attn_norm) CHECK(std::isfinite(value));
         smoke_gdn(*config, *weights);
     }

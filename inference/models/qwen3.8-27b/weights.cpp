@@ -1,6 +1,8 @@
 #include "qwen3.8-27b/weights.h"
 
 #include "error.h"
+#include "qwen3.8-27b/full_attention.h"
+#include "qwen3.8-27b/gdn.h"
 
 #include "kernel/dequant.h"
 #include "loader/file.h"
@@ -186,17 +188,16 @@ bool resolve_block_common(const loader::GgufModel& model, const Config& config,
 bool resolve_attention_block(const loader::GgufModel& model, const Config& config,
                              std::uint32_t layer, BlockTensors* out,
                              std::string* error) {
-    if (config.head_count == 0 || config.head_count_kv == 0 ||
-        config.head_count % config.head_count_kv != 0) {
-        return fail(error, "invalid attention head counts");
-    }
+    // The row widths come from the geometry the allocator uses, so a config
+    // this binding accepts cannot be one the cache layer refuses.
+    const auto geometry = attention_geometry(config, error);
+    if (!geometry) return false;
     out->full_attention = true;
     if (!resolve_block_common(model, config, layer, out, error)) return false;
     const std::uint64_t hidden = config.embedding_length;
-    const std::uint64_t head_dim = config.key_length;
-    const std::uint64_t q_dim = static_cast<std::uint64_t>(config.head_count) * head_dim;
-    const std::uint64_t kv_dim =
-        static_cast<std::uint64_t>(config.head_count_kv) * head_dim;
+    const std::uint64_t head_dim = static_cast<std::uint64_t>(geometry->key_length);
+    const std::uint64_t q_dim = static_cast<std::uint64_t>(geometry->q_dim);
+    const std::uint64_t kv_dim = static_cast<std::uint64_t>(geometry->kv_dim);
     return bind_layer_tensor(model, layer, "attn_q.weight", {hidden, 2 * q_dim},
                              &out->wq, error) &&
            bind_layer_tensor(model, layer, "attn_k.weight", {hidden, kv_dim},
@@ -240,21 +241,15 @@ std::optional<BlockTensors> resolve_block(const loader::GgufModel& model,
     if (!resolve_block_common(model, config, layer, &tensors, error)) {
         return std::nullopt;
     }
-    if (config.ssm_time_step_rank == 0 || config.ssm_group_count == 0 ||
-        config.ssm_time_step_rank % config.ssm_group_count != 0 ||
-        config.ssm_inner_size == 0 ||
-        config.ssm_inner_size % config.ssm_time_step_rank != 0 ||
-        config.ssm_conv_kernel == 0 || config.ssm_state_size == 0) {
-        return reject(error, "invalid GDN dimensions");
-    }
+    // Same rule as the allocator and the KV budget: one GDN shape, one home.
+    const auto shape = gdn_state_shape(config, error);
+    if (!shape) return std::nullopt;
     const std::uint64_t hidden = config.embedding_length;
     const std::uint64_t inner = config.ssm_inner_size;
     const std::uint64_t rank = config.ssm_time_step_rank;
-    const std::uint64_t conv_kernel = config.ssm_conv_kernel;
-    const std::uint64_t conv_channels =
-        inner + 2 * static_cast<std::uint64_t>(config.ssm_group_count) *
-                    config.ssm_state_size;
-    const std::uint64_t head_v_dim = inner / rank;
+    const std::uint64_t conv_kernel = static_cast<std::uint64_t>(shape->conv_kernel);
+    const std::uint64_t conv_channels = static_cast<std::uint64_t>(shape->conv_channels);
+    const std::uint64_t head_v_dim = static_cast<std::uint64_t>(shape->head_v_dim);
     if (!bind_layer_tensor(model, layer, "attn_qkv.weight", {hidden, conv_channels},
                            &tensors.wqkv, error) ||
         !bind_layer_tensor(model, layer, "attn_gate.weight", {hidden, inner},

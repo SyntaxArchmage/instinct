@@ -3,6 +3,9 @@
 #include "qwen3.8-27b/config.h"
 #include "qwen3.8-27b/matrix.h"
 
+#include <cstddef>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace instinct::models::qwen38 {
@@ -26,6 +29,24 @@ struct FullAttentionState {
     std::vector<float> v;
     std::vector<float> scratch;
 };
+
+// The per-layer shape the KV cache is laid out by. `full_attention_block`
+// allocates from it and the scheduler's KV budget is derived from it, so a
+// change to the cache row (a different dtype, a widened V) reaches both.
+struct AttentionGeometry {
+    int hidden = 0;
+    int heads = 0;
+    int kv_heads = 0;
+    int key_length = 0;  // == value_length; a mismatch is refused, see below
+    int q_dim = 0;       // heads * key_length
+    int kv_dim = 0;      // kv_heads * key_length, one K or V row
+    // K plus V for one token in one layer.
+    std::size_t kv_bytes_per_token = 0;
+};
+
+// nullopt with `error` when the config cannot describe an attention cache.
+std::optional<AttentionGeometry> attention_geometry(const Config& config,
+                                                    std::string* error = nullptr);
 
 // Full-attention block: pre-norm, joint Q|gate projection, per-head Q/K RMSNorm,
 // partial NeoX RoPE, causal GQA attention, sigmoid gate, output projection and
