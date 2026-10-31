@@ -11,13 +11,30 @@ Run this prompt as-is to start the loop:
 1. AGENTS.md
 2. docs/design/README.md（index + open questions）
 3. docs/design/05-modules-and-host-language.md 的 "MVP milestone"
-4. docs/design/07-repo-layout.md 的 I1–I10 invariants
+4. docs/design/07-repo-layout.md 的 I1–I11 invariants
 5. .claude/skills/human-dev/SKILL.md
 6. git log --oneline -10 与 git status
 
 然后严格执行：
 
-A. 选 task（只选一个）
+A. 分支选择（先看有没有 --focus）
+developer 可以在 prompt 里带一个 focus，替换默认的选路目标。`--focus=X`、`--focus X`、
+`--focus on X` 都读作「focus 是 X」，例如：
+
+    --focus on making the serving functions complete
+
+- **没有 `--focus`：默认分支。** 目标是「MVP 依赖顺序」里的下一个 0→1 component。
+- **有 `--focus`：focus 分支。** focus 就是本轮唯一 target，它决定 B 节选什么 task、
+  F 节验证什么；「MVP 依赖顺序」让位于 focus 的实际顺序，其余范围规则原样适用。
+- **focus 的语义是性能时，本 loop 不做**：报告「性能 target 走 `RSI_PERF.md`」并结束本轮。
+  判断只看 focus 的语义（某个 kernel / context bucket / metric / 延迟吞吐），不看它写在
+  哪个 prompt 里，所以 `RSI.md --focus=<perf 目标>` 不会落进两个文件之间的缝。
+- focus 由 `/loop` 的 recurring prompt 原样携带，**在本 loop 存续期间**持续有效；重新发起
+  一个不带 focus 的 `/loop` 就回到默认分支。每轮输出要说明推进了 focus 的哪一部分、还剩什么。
+- focus 一句话里混了多个 component（例如同时要 serving 与 benchmark）时，按单一 component
+  规则拆开，只做其中一个，并说明下一轮做哪个。
+
+B. 选 task（只选一个）
 - 目标是 MVP 的某个小 component 的下一步，且必须是 0→1：补上第一个可用版本，或修一个明确缺口。
 - **不按 LOC/文件数裁剪**。判断标准是 component 是否单一：一个 task 只能是一个 component 的 0→1。
   如果候选混杂多个 component，先拆开，只做其中一个。
@@ -25,7 +42,7 @@ A. 选 task（只选一个）
 - 不顺手重构、不新增依赖、不新增 docs topic、不改 design decision。
 - 只有 task 混合多个 component、需要新依赖、新 design decision，或与 05/07 冲突时才停下并报告。
 
-MVP 依赖顺序（从上往下取第一个未完成项，不要跳步）：
+MVP 依赖顺序（仅在**没有** `--focus` 时按此从上往下取第一个未完成项，不要跳步）：
 1. loader：tensor byte 读取、name→tensor 索引
 2. model config：从 GGUF metadata 得到 typed Config
 3. forward：单层 → 整模型（CPU reference 优先，输入 token id，不依赖 tokenizer）
@@ -34,24 +51,29 @@ MVP 依赖顺序（从上往下取第一个未完成项，不要跳步）：
 6. CLI / internal token-ID HTTP/SSE server（OpenAI-compatible schema 待 tokenizer）
 7. benchmark：与 llama.cpp 同文件对照
 
-B. 实现
+C. 实现
 - 只改该 task 必需的文件；match 周边风格；能删就删，能加一个小函数就不要抽象成框架。
 - 遵守模块边界：operator 进 kernel/、I/O 进 loader/、scheduler/、frontend/；不跨 boundary include。
 - 不做 over-design：不加未用参数、不加 config、不做插件系统，除非当前 task 已经需要。
 - **loop 模式授权**：RSI.md 就是 developer 的 pre-approval。不要为每个 task 再问一次；
   按上面的 scope 规则自行选择、实现、简化、commit、push。只有触发停止条件时才报告。
 
-C. 验证
+D. 验证
 - build + 相关 ctest 必须通过；报告实际运行的命令与结果。
 - 若改了 loader/kernel/model，至少跑一次真实 27B GGUF 的相关路径（var/models/...）。
+- 有 `--focus` 时再加一条：focus 自己定义了「这一轮算完成」的证据（某个 test、某条
+  parity、某个 readout 数字）。把它跑出来并在输出里引用；没有证据等于没完成。
+- 性能类改动不进这个 loop：走 `RSI_PERF.md`（要求 A/B 且 gate cell 无 regression）。
 
-D. 收尾（每轮都做）
+E. 收尾（每轮都做）
 - 运行 `/simplify`，应用它的 findings；跳过时说明原因。
 - 通过后 commit 并 push 到 main（一个 logical change 一个 commit，message 用英文）。
-- 失败或未通过验证：不 commit，输出阻塞点。
+  有 `--focus` 时 commit message 加一行 `Focus: <focus>`。
+- 失败或未通过验证：不 commit，输出阻塞点。不要 `git reset --hard` 或 `git checkout -- .`
+  去「恢复 clean」：working tree 里可能有 developer 未提交的工作，丢弃它不在 loop 授权内。
 
-E. 输出（简短）
-- 本轮选了什么、为什么是 0→1
+F. 输出（简短）
+- 本轮选了什么、为什么是 0→1（focus 分支说明它如何落实 focus）
 - 改了哪些文件、测试结果
 - /simplify 修了什么
 - 下一轮的 1–3 个候选（只列，不做）
@@ -64,3 +86,15 @@ E. 输出（简短）
 
 时间盒：每轮实现控制在 ~40 分钟内，剩余时间用于验证与报告。
 ```
+
+## Notes
+
+- **focus 是 prompt 的语义，不是新的 decision。** 加 `--focus` 不新增 docs topic、
+  不改 05/07、不动 `contract/` 与 suite，也不改任何完成判据——它只替换「本轮选哪个
+  task」这一步的输入。没有 focus 时的行为与之前逐字相同。
+- **focus 受同样的范围规则约束**：一个 focus 仍然只能拆出一个单一 component 的 0→1；
+  它不能把 loop 变成一个可以随意重排 MVP 顺序的万能授权。
+- **性能与功能是两个 loop。** 本文件是功能/MVP 分支；性能分支在 `RSI_PERF.md`
+  （profile + A/B + `promotable`）。不要在这里做「顺便优化」。
+- **环境**：GPU 工作用 GPU 1（`CUDA_VISIBLE_DEVICES=1`），GPU 0 常驻外部 `xinfer`；
+  ctest 里 `INSTINCT_TEST_MODEL` 必须是**绝对路径**。

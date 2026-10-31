@@ -16,8 +16,9 @@
   easy to read; then raise one question.
 - Development tasks use the `human-dev` skill: propose candidates, let the developer
   pick, then make the smallest necessary change with approval. Exception: while the
-  autonomous loop in `RSI.md` is running, that file is the pre-approval — select and
-  implement within its scope rules without asking per task.
+  autonomous loop in `RSI.md` (MVP/feature) or `RSI_PERF.md` (performance) is running,
+  that file is the pre-approval — select and implement within its scope rules without
+  asking per task.
 
 ## Commits
 
@@ -32,7 +33,7 @@
 
 ## Repo invariants
 
-- `docs/design/07-repo-layout.md` holds the binding invariants I1–I10. Read them before
+- `docs/design/07-repo-layout.md` holds the binding invariants I1–I11. Read them before
   changing module boundaries, `contract/`, or `var/`.
 
 ## docs/design/

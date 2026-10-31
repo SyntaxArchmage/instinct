@@ -118,7 +118,7 @@ benchmark 永不 include `inference/`。`benchmark/compare_logits.sh` 与
 `compare_generation.sh` 只以 external process 调用 engine binary，不构成 link/include
 依赖边。
 
-### 十条不变量
+### 十一条不变量
 
 | # | 不变量 | 违反后果 |
 |---|---|---|
