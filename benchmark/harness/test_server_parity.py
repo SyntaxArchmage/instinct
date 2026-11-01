@@ -779,35 +779,46 @@ class LargePromptProbeTest(unittest.TestCase):
         self.assertEqual(result["http_status"], 413)
 
 
+REFUSED = (b"HTTP/1.1 503 Service Unavailable\r\n\r\n"
+           b"too many connections\n")
+
+
 class ConnectionLimitProbeTest(unittest.TestCase):
-    def held(self, extra_reply):
+    def run_probe(self, extra_reply, refused_delta=1):
         held = [FakeSocket([]) for _ in range(4)]
         extra = FakeSocket([extra_reply])
-        return held, extra
-
-    def test_over_cap_is_refused(self):
-        held, extra = self.held(
-            b"HTTP/1.1 503 Service Unavailable\r\n\r\n"
-            b"too many connections\n")
+        stats = ({"connections_rejected": 0},
+                 {"connections_rejected": refused_delta})
         with mock.patch.object(server_parity.socket, "create_connection",
-                               side_effect=held + [extra]):
+                               side_effect=held + [extra]), \
+                mock.patch.object(server_parity, "read_stats",
+                                  side_effect=stats):
             result, passed = server_parity.connection_limit_probe(18181, 4, 5.0)
+        return held, result, passed
+
+    def test_over_cap_is_refused_and_counted(self):
+        held, result, passed = self.run_probe(REFUSED)
         self.assertTrue(passed)
-        self.assertEqual(result["http_status"], 503)
+        # The delta is the reason the verdict passes; nothing else in the
+        # readout would show the refusal was recorded.
+        self.assertEqual(result["stats"]["connections_rejected_delta"], 1)
         # A silent held socket would be reclaimed by the idle timeout and free
         # the slot, so the probe occupies each one with a partial request.
         self.assertTrue(all(sock.sent for sock in held))
         # Every held connection is released, so the next leg starts clean.
         self.assertTrue(all(sock.closed for sock in held))
-        self.assertTrue(extra.closed)
 
     def test_accepted_over_cap_fails(self):
-        held, extra = self.held(b"HTTP/1.1 200 OK\r\n\r\nok\n")
-        with mock.patch.object(server_parity.socket, "create_connection",
-                               side_effect=held + [extra]):
-            result, passed = server_parity.connection_limit_probe(18181, 4, 5.0)
+        _, result, passed = self.run_probe(b"HTTP/1.1 200 OK\r\n\r\nok\n")
         self.assertFalse(passed)
         self.assertEqual(result["max_connections"], 4)
+
+    def test_uncounted_refusal_fails(self):
+        # The 503 is there, but the accept loop never recorded it: /stats would
+        # tell an operator nothing was refused.
+        _, result, passed = self.run_probe(REFUSED, refused_delta=0)
+        self.assertFalse(passed)
+        self.assertEqual(result["stats"]["connections_rejected_delta"], 0)
 
 
 class ExpectContinueProbeTest(unittest.TestCase):
@@ -1246,19 +1257,25 @@ class StreamFrameProbeTest(unittest.TestCase):
 
 class PendingRequestProbeTest(unittest.TestCase):
     def run_probe(self, chunks):
+        sleep = mock.patch.object(server_parity.time, "sleep",
+                                  return_value=None)
         with mock.patch.object(server_parity.socket, "create_connection",
-                               return_value=FakeSocket(chunks)), \
-                mock.patch.object(server_parity.time, "sleep", return_value=None):
-            return server_parity.pending_request_probe(18181, 1000, 5.0)
+                               return_value=FakeSocket(chunks)), sleep as slept:
+            result = server_parity.pending_request_probe(18181, 1000, 5.0)
+        return result, slept.call_args.args[0]
 
     def test_a_client_that_waits_is_answered(self):
         # The header block is the frame boundary: the answer is keep-alive.
-        result, _ = self.run_probe([b"HTTP/1.1 200 OK\r\n\r\n"])
+        (result, _), waited = self.run_probe([b"HTTP/1.1 200 OK\r\n\r\n"])
         self.assertEqual(result["http_status"], 200)
+        # The wait is what gives the leg its power: the probe must actually
+        # wait past the advertised timeout it was given, not skip the sleep.
+        self.assertEqual(waited, (1000 + server_parity.PENDING_DELAY_SLACK_MS)
+                         / 1000.0)
 
     def test_a_hang_up_before_the_request_fails(self):
         # What polling with a zero timeout produced: EOF with no response.
-        _, passed = self.run_probe([b""])
+        (_, passed), _ = self.run_probe([b""])
         self.assertFalse(passed)
 
 

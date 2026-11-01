@@ -403,9 +403,11 @@
       "type": "object",
       "description": "The inverse of idle_reclaim: with reclamation off (--idle-timeout-ms 0) a client that waits before sending must be answered, not hung up on",
       "additionalProperties": false,
-      "required": ["status", "http_status"],
+      "required": ["status", "reference_idle_ms", "delay_ms", "http_status"],
       "properties": {
         "status": {"$ref": "#/definitions/status"},
+        "reference_idle_ms": {"type": "integer", "minimum": 0},
+        "delay_ms": {"type": "integer", "minimum": 1},
         "http_status": {"type": ["integer", "null"]},
         "error": {"type": "string"}
       }
@@ -525,14 +527,23 @@
     },
     "connections": {
       "type": "object",
-      "description": "The bounded connection count: one request past the cap must be refused, not accepted",
+      "description": "The bounded connection count: one request past the cap must be refused, not accepted, and the refusal must be counted in connections_rejected",
       "additionalProperties": false,
-      "required": ["status", "max_connections"],
+      "required": ["status", "max_connections", "stats"],
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "max_connections": {"type": "integer", "minimum": 1},
         "http_status": {"type": ["integer", "null"]},
         "body": {"type": "string"},
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "connections_rejected_delta"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "connections_rejected_delta": {"$ref": "#/definitions/delta"}
+          }
+        },
         "error": {"type": "string"}
       }
     },

@@ -358,7 +358,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   默认 close，只有显式 `Connection: keep-alive` 才复用；SSE 始终 `Connection: close`。
   支持 pipelining：未消费的 buffer 字节直接解析为下一个 request，同一连接上的请求串行
   处理（不跨连接重排）。空闲 keep-alive 连接占用 handler thread，直到
-  `idle_timeout_ms` 到期、shutdown，或（关闭回收时）`SO_RCVTIMEO` 10 s。
+  `idle_timeout_ms` 到期、shutdown，或（关闭回收时）`SO_RCVTIMEO`
+  （`kReadTimeoutSeconds`，10 s）。
 - `generate`/`generate_stream` 按 `GenerateRequest::prefill_chunk` 分块 prefill（server
   的 `--prefill-chunk`，默认 128）；每个连接一个 worker thread、每 request 一个 Session。
   请求解析与 `/health` 不经过任务队列；generation 与 score task 进入容量 16 的 FIFO
@@ -385,12 +386,16 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `ConnectionRegistry` 锁内完成，超限的那条 fd 不注册、直接返回
   `503 too many connections` 并关闭（写超时有 1 s 上限，避免不读响应的 client 卡住
   accept loop），计入 `connections_rejected`；`/model` 的 `max_connections` 回报该值。
+  gate 的连接上限 leg 断言多开的那一条拿到 `503` 并立即 EOF，且前后两次 `/stats` 之间
+  `connections_rejected` 恰好 +1（见 `benchmark/README.md` 的 server gate 一节）。两次读数
+  必须在填满配额之前与之后取：配额占满时，连 `/stats` 自己都会被拒。
   keep-alive 空闲连接同样占用一个名额（它们仍持有一个线程）。`--idle-timeout-ms`
   （默认 1000，0 表示关闭回收）控制"没有请求时最多占着名额多久"：`idle_timeout_ms > 0`
   时每次等请求前先 `poll(fd, POLLIN, idle_timeout_ms)`——首个请求同样适用（只连不发
   也会占名额），缓冲里已有 pipelined 请求时跳过，超时即关闭并回收；为 0 时不 poll，
-  等待退回 socket 的 `SO_RCVTIMEO` 10 s。`poll` 的超时 0 语义是"立即返回"，所以关闭
-  回收的唯一正确写法就是不 poll：否则一个还没发字节的 client 会被直接断连。
+  等待退回 socket 的 `SO_RCVTIMEO`（`kReadTimeoutSeconds`，10 s）。`poll` 的超时 0
+  语义是"立即返回"，所以关闭回收的唯一正确写法就是不 poll：否则一个还没发字节的
+  client 会被直接断连。
   `/model` 的 `idle_timeout_ms` 回报该值；gate 的 `idle_reclaim` leg 断言默认配置下
   "只连不发"与"请求后静默"两种连接都在 `idle_timeout_ms` + 1.5 s 内 EOF 且不再输出，
   `pending_request` leg 断言关闭回收时静默超过该值再发的 client 仍收到 `200`。
@@ -403,7 +408,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   随后
   `ConnectionRegistry::stop_reads()` 对每个 live connection 的 read 端调用
   `shutdown(fd, SHUT_RD)`：只关读端，in-flight 响应仍可写，空闲 keep-alive 连接不再等
-  `SO_RCVTIMEO` 的 10 s；之后进入 read 的 handler 直接退出。executor 排空已入队任务后
+  `SO_RCVTIMEO`（`kReadTimeoutSeconds`）的 10 s；之后进入 read 的 handler 直接退出。executor 排空已入队任务后
   join（handler 阻塞在 `ResponseWriter::run` 时由 executor 的 `finish()` 放行，因此必须先
   join executor），最后等待所有 handler 结束，以 0 退出。没有总体 deadline：最坏要跑完
   1 个执行中 + 16 个排队 generation，慢速但持续的客户端可延长 writer drain
@@ -452,7 +457,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   单个 executor 按 FIFO 串行；一个长 prompt 会阻塞队列里后面的 request（慢客户端的
   输出只阻塞它自己的 writer，超过 1 MiB 会取消该 generation）。当前无 auth/TLS，不能
   直接暴露到公网。连接建立后不发请求不占 generation，超出 `idle_timeout_ms` 即回收
-  （0 = 关闭回收时退回 `SO_RCVTIMEO` 10 s）。
+  （0 = 关闭回收时退回 `SO_RCVTIMEO` 的 `kReadTimeoutSeconds`）。
 - query-only 的 token-ID 协议是内部 transport；OpenAI-compatible schema 需要 tokenizer
   与 JSON request body，后续替换。
 - Session 是 frontend 的 single-sequence facade；M4 scheduler 负责多 sequence 调度与

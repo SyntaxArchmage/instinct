@@ -212,7 +212,7 @@ def make_server_artifact(**overrides):
     """The smallest readout the server parity contract accepts."""
     reply = {"status": 200, "finish_reason": "max_tokens"}
     artifact = {
-        "schema": "instinct-server-parity.v32",
+        "schema": "instinct-server-parity.v33",
         "created_at": "2026-10-30T00:00:00Z",
         "code": make_code(),
         "model": {"path": "model.gguf", "sha256": "d" * 64},
@@ -299,7 +299,9 @@ def make_server_artifact(**overrides):
             "replies": [reply] * 3, "exit_code": 0,
         },
         "connections": {"status": "pass", "max_connections": 128,
-                        "http_status": 503, "body": "too many connections\n"},
+                        "http_status": 503, "body": "too many connections\n",
+                        "stats": {"status": "pass",
+                                  "connections_rejected_delta": 1}},
         "server_identity": {"status": "pass", "commit": "e" * 40,
                             "dirty": False},
         "live_snapshot": {"status": "pass", "samples": 12, "in_flight": 9,
@@ -324,7 +326,8 @@ def make_server_artifact(**overrides):
         "idle_reclaim": {"status": "pass", "idle_ms": 1000,
                          "silent_ms": 1010.0, "after_request_ms": 1005.0,
                          "http_status": 200},
-        "pending_request": {"status": "pass", "http_status": 200},
+        "pending_request": {"status": "pass", "reference_idle_ms": 1000,
+                            "delay_ms": 1500, "http_status": 200},
         "mixed_traffic": {
             "status": "pass",
             "queued_kinds": {"plain": 4, "group": 2, "score": 2},

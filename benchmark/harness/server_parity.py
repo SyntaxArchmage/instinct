@@ -583,16 +583,22 @@ def health_head(sock: socket.socket) -> bytes:
 PENDING_DELAY_SLACK_MS = 500
 
 
-def pending_request_probe(port: int, idle_timeout_ms: int,
+def pending_request_probe(port: int, reference_idle_ms: int,
                           timeout_s: float) -> tuple[dict, bool]:
-    """A silent client is waited for, not hung up on, while reclamation is off."""
+    """A silent client is waited for, not hung up on, while reclamation is off.
+
+    `reference_idle_ms` is the timeout the same server advertises with
+    reclamation on: the probe waits past it, so an implementation that ignores
+    the flag and falls back to the default cannot pass.
+    """
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
-    delay_s = (idle_timeout_ms + PENDING_DELAY_SLACK_MS) / 1000.0
-    result = {"http_status": None}
+    delay_ms = reference_idle_ms + PENDING_DELAY_SLACK_MS
+    result = {"reference_idle_ms": reference_idle_ms, "delay_ms": delay_ms,
+              "http_status": None}
     try:
         with contextlib.closing(socket.create_connection(
                 ("127.0.0.1", port), timeout=probe_timeout)) as sock:
-            time.sleep(delay_s)
+            time.sleep(delay_ms / 1000.0)
             response = health_head(sock)
     except OSError as error:
         result.update(status="fail", error=transport_error(error))
@@ -1463,10 +1469,16 @@ def connection_limit_probe(port: int, max_connections: int,
     """Fill the connection cap, then require the next connection to be refused.
 
     The server refuses rather than grows, and releasing every socket here
-    means the next leg starts from a clean connection count.
+    means the next leg starts from a clean connection count. The counters are
+    read around the fill, never during it: with every slot taken, the read
+    itself would be the refusal.
     """
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
-    result = {"max_connections": max_connections}
+    result = {"max_connections": max_connections,
+              # The schema requires this block on every path, a transport
+              # failure included; the verdict below fills it in.
+              "stats": {"status": "fail", "connections_rejected_delta": 0}}
+    before = read_stats(port, probe_timeout)
     try:
         with contextlib.ExitStack() as stack:
             for _ in range(max_connections):
@@ -1484,10 +1496,16 @@ def connection_limit_probe(port: int, max_connections: int,
     except OSError as error:
         return {**result, "status": "fail", "http_status": None,
                 "error": transport_error(error)}, False
+    after = read_stats(port, probe_timeout)
+    stats, stats_passed = stats_record(
+        before, after, {"connections_rejected": 1})
     status = response_status(received)
-    passed = status == 503 and b"too many connections" in received
+    passed = (status == 503
+              and b"too many connections" in received
+              and stats_passed)
     result.update(http_status=status,
                   body=response_text(response_body(received)),
+                  stats=stats,
                   status="pass" if passed else "fail")
     return result, passed
 
@@ -2481,7 +2499,7 @@ def main(argv=None) -> int:
         finally:
             bench.stop_server(pending_process)
         # Interleaving needs two live sequences, which the default lifetime
-        # (max_concurrency 1) deliberately does not have: a second lifetime
+        # (max_concurrency 1) deliberately does not have: another lifetime
         # starts the same binary at 2. One extra model load, and the main
         # lifetime's cache accounting stays untouched.
         interleave_long = bench.token_csv(
@@ -2591,7 +2609,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v32",
+            "schema": "instinct-server-parity.v33",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -2720,9 +2738,10 @@ def main(argv=None) -> int:
           f"{expect_continue_result['status']}")
     print(f"  chat: im_start {chat_result['im_start_token']} "
           f"im_end {chat_result['im_end_token']} {chat_result['status']}")
-    print(f"  pending_request: idle {idle_timeout_ms} ms, waited "
-          f"{(idle_timeout_ms + PENDING_DELAY_SLACK_MS) / 1000.0:.1f} s -> "
-          f"{pending_result['http_status']} {pending_result['status']}")
+    print(f"  pending_request: reclamation off, waited "
+          f"{pending_result['delay_ms']} ms (past the {idle_timeout_ms} ms "
+          f"default) -> {pending_result['http_status']} "
+          f"{pending_result['status']}")
     print(f"  idle_reclaim: {idle_result['idle_ms']} ms -> silent "
           f"{idle_result['silent_ms']} ms, after request "
           f"{idle_result['after_request_ms']} ms {idle_result['status']}")
@@ -2740,6 +2759,8 @@ def main(argv=None) -> int:
           f"{keepalive_result['status']}")
     print(f"  connections: cap {connections_result['max_connections']} "
           f"over={connections_result['http_status']} "
+          f"rejected "
+          f"{connections_result['stats']['connections_rejected_delta']} "
           f"{connections_result['status']}")
     print(f"  rejection: queued {rejection_result['fill_depth']}/"
           f"{rejection_result['max_queued']} active "

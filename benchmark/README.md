@@ -390,7 +390,7 @@ generation 占住**每一个** executor slot（每条 192-token——它们必�
 默认 1）/ `max_queued`（`--max-queued`，默认 16）就只是两个改了也不会有人知道的数。
 gate 自己这两个开关都透传：`--max-concurrency N` 同时决定主生命周期的形状，
 `--max-queued N` 决定填队深度。
-interleaving leg 是「同时跑两条 sequence」的 HTTP 侧校验，需要**第二次 server
+interleaving leg 是「同时跑两条 sequence」的 HTTP 侧校验，需要**另一次 server
 生命周期**：默认 `max_concurrency=1` 故意的没有并发，所以 gate 用同一个 binary 另起
 一个 `--max-concurrency 2`，先发一条 256-token 的 non-stream 请求并等它被
 `step()` 选中，再在旁边发一条 8-token 的 SSE 请求。它同时钉住三件事：短请求的首
@@ -413,7 +413,7 @@ idle-reclaim leg 发一个 `/health` 后**不再发请求**，要求连接在 `/
 ——keep-alive 槽位持有线程、请求缓冲区和 `max_connections` 的一个名额，必须按配置
 回收，而不是拖到请求路径的 10 s 读超时。
 
-它的反面 `pending_request` leg 用第二个 lifetime 起 `--idle-timeout-ms 0`（关闭回收）：
+它的反面 `pending_request` leg 用 `--idle-timeout-ms 0`（关闭回收）的另一个 lifetime 起：
 连接后静默超过 `/model` 报告的 `idle_timeout_ms` 再发 `/health`，必须拿到 `200`。
 把 0 读成「立即回收」（`poll` 超时 0 的语义）的 server 会在这里失败，而不是在每个
 正常 client 上静默断连；等待时间由 `/model` 推导，所以默认值改了它也不会失去判别力。
@@ -428,7 +428,8 @@ interim-response leg 先只发 headers（`Expect: 100-continue`），断言
 server 在 body 之前回 `100`，再补发 body 并断言 `200` + `finish_reason=max_tokens`；
 未知 `Expect` 值断言 `417`。另有一个连接上限 leg：按 `/model` 的 `max_connections` 开满空闲
 连接，再多开一条，断言它拿到 `503 too many connections` 后立即 EOF（不再接受新
-线程），随后释放全部连接，让后面的 telemetry / shutdown leg 从干净状态开始。上限本身可用
+线程），并读 leg 前后的 `/stats` 断言 `connections_rejected` 恰好 +1。随后释放全部
+连接，让后面的 telemetry / shutdown leg 从干净状态开始。上限本身可用
 server 的 `--max-connections` 调整，`/model` 回报调整后的值；gate 只在 operator 给了
 `--max-connections` 时才传同一档，并回读 `/model` 校验。`max_connections` 低于
 `max_queued + max_concurrency + 1` 时 rejection leg 无法同时持有每个 slot 的 head、整条
