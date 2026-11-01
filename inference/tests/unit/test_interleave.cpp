@@ -85,6 +85,12 @@ void check_group_matches(const InterleavedResult& done,
         CHECK(done.results[index].tokens == expected[index].tokens);
     }
 }
+
+// The request's prompt work, as a server reports it: the samples' own counts
+// summed. Only the sample that ran the prefill fed any.
+int prompt_fed_of(const InterleavedResult& done) {
+    return static_cast<int>(instinct::frontend::total_prompt_fed(done.results));
+}
 }  // namespace
 
 int main() {
@@ -168,8 +174,8 @@ int main() {
         // Prompt tokens are attributed the same way: each sequence reports the
         // tokens its own model calls fed, so a server can report prompt_n
         // without knowing what ran in between.
-        CHECK(long_result->prompt_fed == static_cast<int>(long_prompt.size()));
-        CHECK(short_result->prompt_fed == static_cast<int>(short_prompt.size()));
+        CHECK(prompt_fed_of(*long_result) == static_cast<int>(long_prompt.size()));
+        CHECK(prompt_fed_of(*short_result) == static_cast<int>(short_prompt.size()));
 
         // The short prompt finished first even though it arrived second: that
         // is the interleaving, and it is what a client feels as TTFT.
@@ -254,7 +260,7 @@ int main() {
         // The prefix was not re-run: a re-prefill would charge prompt time and
         // claim prompt tokens this sequence never fed.
         CHECK(prefixed.front().results.front().prefill_ns == 0);
-        CHECK(prefixed.front().prompt_fed == 0);
+        CHECK(prompt_fed_of(prefixed.front()) == 0);
         CHECK(manager.free_blocks() == kBlockCount);
 
         // A client-driven stop is a cancellation, not a model failure: the two
@@ -338,7 +344,7 @@ int main() {
             CHECK(grouped.size() == 1);
             check_group_matches(grouped.front(), *expected_group);
             // The prompt was fed once for the whole group, by its first sample.
-            CHECK(grouped.front().prompt_fed ==
+            CHECK(prompt_fed_of(grouped.front()) ==
                   static_cast<int>(long_prompt.size()));
             // A cap of one proves succession: each sample is admitted only
             // after its predecessor's slot came back, so the group never needs
@@ -397,7 +403,8 @@ int main() {
             // last prefill step: the result carries no token.
             CHECK(done.results.front().tokens.empty());
             CHECK(done.results.front().finish_reason == FinishReason::MaxTokens);
-            CHECK(done.prompt_fed == static_cast<int>(config.context_length));
+            CHECK(prompt_fed_of(done) ==
+                  static_cast<int>(config.context_length));
             CHECK(edge_manager.free_blocks() == kBlockCount);
         }
 
@@ -454,8 +461,14 @@ int main() {
                 CHECK(sample.finish_reason == FinishReason::Cancelled);
             }
             CHECK(!result.results.front().tokens.empty());
+            // The cancel check fires during decode, after the prompt was fed:
+            // a cancelled request still reports the prompt work it did. The
+            // padded samples did none.
+            CHECK(result.results.front().prompt_fed ==
+                  static_cast<std::uint32_t>(long_prompt.size()));
             for (std::size_t i = 1; i < result.results.size(); ++i) {
                 CHECK(result.results[i].tokens.empty());
+                CHECK(result.results[i].prompt_fed == 0);
                 CHECK(result.results[i].prefill_ns == 0);
                 CHECK(result.results[i].decode_ns == 0);
                 CHECK(result.results[i].decode_steps == 0);

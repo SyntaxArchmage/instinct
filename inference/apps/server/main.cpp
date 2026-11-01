@@ -458,12 +458,11 @@ inline instinct::frontend::GenerateRequest make_prefill_request(
 
 // A prompt cancelled before it produced anything. A speculative result still
 // owes its flat draft counters -- the response contract says every speculative
-// result carries them, even at zero -- so the two drivers get different shapes.
-inline instinct::frontend::GenerateResult cancelled_prompt(
-    const instinct::frontend::GenerateQuery& query) {
-    return query.speculative
-               ? instinct::frontend::cancelled_speculative_result()
-               : instinct::frontend::cancelled_result();
+// result carries them, even at zero -- so the two shapes differ. Prompt work
+// is not part of the shape: the caller adds what the acquisition forwarded.
+inline instinct::frontend::GenerateResult cancelled_prompt(bool speculative) {
+    return speculative ? instinct::frontend::cancelled_speculative_result()
+                       : instinct::frontend::cancelled_result();
 }
 
 // The SSE response head. A stream has no length, so the closing connection is
@@ -568,10 +567,14 @@ private:
     std::size_t evictions_ = 0;
 };
 
-// Prompt reuse reported by a cache acquisition. The evaluated prompt count is
-// request.prompt_len - reused_tokens.
+// Prompt work reported by a cache acquisition. The serial driver prefills
+// eagerly, before any result exists, so what it forwarded has to come back with
+// the source: `reused_tokens` is the prefix it cloned instead, and `fed_tokens`
+// the tokens its own model calls fed (0 for an exact hit, fewer than the prompt
+// when a cancellation stopped it partway).
 struct AcquiredPrompt {
     std::uint32_t reused_tokens = 0;
+    std::uint32_t fed_tokens = 0;
 };
 
 // The cache side of an acquisition: whether the prompt was eligible at all and,
@@ -625,7 +628,7 @@ template <typename ModelT>
 const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
     const ModelT& model, const instinct::frontend::GenerateRequest& request,
     PrefillCache<ModelT>* cache, ServerStats* stats,
-    instinct::frontend::PrefillOutcome* outcome, AcquiredPrompt* acquired,
+    instinct::frontend::PrefillOutcome* outcome, AcquiredPrompt& acquired,
     std::string* error) {
     const auto publish = [&] { publish_cache_gauges(*cache, stats); };
     const CachedSource<ModelT> found =
@@ -633,7 +636,8 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
     if (found.session != nullptr) {
         if (found.prefix_len < request.prompt_len) {
             auto full = instinct::frontend::prefill_from_prefix(
-                model, request, *found.session, outcome, error);
+                model, request, *found.session, outcome, error,
+                &acquired.fed_tokens);
             publish();
             if (*outcome != instinct::frontend::PrefillOutcome::Complete) {
                 return nullptr;
@@ -647,18 +651,15 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
                 return nullptr;
             }
             *outcome = instinct::frontend::PrefillOutcome::Complete;
-            if (acquired != nullptr) {
-                acquired->reused_tokens = static_cast<std::uint32_t>(found.prefix_len);
-            }
+            acquired.reused_tokens = static_cast<std::uint32_t>(found.prefix_len);
             return stored;
         }
         *outcome = instinct::frontend::PrefillOutcome::Complete;
-        if (acquired != nullptr) {
-            acquired->reused_tokens = static_cast<std::uint32_t>(found.prefix_len);
-        }
+        acquired.reused_tokens = static_cast<std::uint32_t>(found.prefix_len);
         return found.session;
     }
-    auto source = instinct::frontend::prefill_source(model, request, outcome, error);
+    auto source = instinct::frontend::prefill_source(model, request, outcome,
+                                                     error, &acquired.fed_tokens);
     publish();
     if (*outcome != instinct::frontend::PrefillOutcome::Complete) return nullptr;
     const auto* stored = cache->store(std::move(*source), request.prompt,
@@ -668,9 +669,6 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
         *outcome = instinct::frontend::PrefillOutcome::Failed;
         if (error != nullptr) *error = "prompt does not fit cache";
         return nullptr;
-    }
-    if (acquired != nullptr) {
-        acquired->reused_tokens = 0;
     }
     return stored;
 }
@@ -971,85 +969,84 @@ std::function<bool()> make_cancel(std::shared_ptr<ResponseWriter> writer,
 // driver; a group's shared prefill is already attributed to the first result,
 // so summing the results gives the request's prompt time.
 //
-// `prompt_fed` is how many prompt tokens were really forwarded -- 0 for an
-// exact cache hit, the whole prompt minus the adopted prefix for a miss or a
-// prefix hit, and 0 again when a cancellation stopped the prompt partway. The
-// caller knows that number (the serial driver derives it, the interleaving
-// driver reports it per request); the one rule applied here is that a prompt
-// is either forwarded whole or reported as not forwarded at all, so
-// prompt_n + cache_n is never a partial prompt a client cannot account for.
+// `prompt_fed` is how many prompt tokens the request's own model calls
+// forwarded -- 0 for an exact cache hit, the whole prompt minus the adopted
+// prefix for a miss or a prefix hit, and fewer than the prompt when a
+// cancellation stopped it partway. Every result carries its own share and the
+// serial driver reports what it forwarded before any result existed, so the
+// request's number is their sum: one rule, and a cancellation that happened
+// after the prompt was fed still reports the prompt it was. The one rule
+// applied here is that a prompt is either forwarded whole or reported as not
+// forwarded at all, so prompt_n + cache_n is never a partial prompt a client
+// cannot account for.
 template <typename Timings>
 inline Timings make_prompt_timings(std::size_t prompt_len, std::uint32_t cache_n,
                                    std::uint64_t queue_ns,
                                    std::uint64_t acquire_ns,
-                                   std::optional<std::uint32_t> prompt_fed) {
+                                   std::uint32_t prompt_fed) {
     Timings timings;
     timings.queue_ns = queue_ns;
-    const bool whole = prompt_fed.has_value() &&
-                       *prompt_fed == prompt_len - cache_n;
+    const bool whole = prompt_fed == prompt_len - cache_n;
     timings.cache_n = whole ? cache_n : 0;
-    timings.prompt_n = whole ? *prompt_fed : 0;
+    timings.prompt_n = whole ? prompt_fed : 0;
     timings.prompt_ns = acquire_ns;
     return timings;
 }
 
-// The serial driver's form: everything it prefilled (or nothing at all).
-template <typename Timings>
-inline Timings make_prompt_timings(std::size_t prompt_len, std::uint32_t cache_n,
-                                   std::uint64_t queue_ns,
-                                   std::uint64_t acquire_ns,
-                                   bool forwarded = true) {
-    return make_prompt_timings<Timings>(
-        prompt_len, cache_n, queue_ns, acquire_ns,
-        forwarded ? std::optional<std::uint32_t>(
-                        static_cast<std::uint32_t>(prompt_len) - cache_n)
-                  : std::nullopt);
+// Sums one request's prompt work off its results: every sample of a group
+// except the first forwarded nothing, and only the one that ran the prefill
+// fed the prompt.
+using instinct::frontend::total_prompt_fed;
+
+// Adds one result's share to the request totals. Shared by the vector and the
+// single-result overloads, so a timing field cannot be added to one and missed
+// in the other.
+inline void add_generate_timings(instinct::frontend::RequestTimings* timings,
+                                 const instinct::frontend::GenerateResult& result) {
+    timings->prompt_ns += result.prefill_ns;
+    timings->predicted_n += static_cast<std::uint32_t>(result.tokens.size());
+    timings->predicted_ns += result.decode_ns;
+    timings->decode_steps += result.decode_steps;
 }
 
-// One result's timings. `prompt_fed` is how many prompt tokens its own model
-// calls forwarded: the interleaving driver reports it per request, and the
-// serial driver passes nothing (its prompt was either forwarded whole or not at
-// all). Both cases land on the one rule in make_prompt_timings.
-inline instinct::frontend::RequestTimings make_timings(
-    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t queue_ns,
-    std::uint64_t acquire_ns,
-    const instinct::frontend::GenerateResult& result,
-    std::optional<std::uint32_t> prompt_fed = std::nullopt) {
-    auto timings = make_prompt_timings<instinct::frontend::RequestTimings>(
-        prompt_len, cache_n, queue_ns, acquire_ns, prompt_fed);
-    timings.prompt_ns += result.prefill_ns;
-    timings.predicted_n = static_cast<std::uint32_t>(result.tokens.size());
-    timings.predicted_ns = result.decode_ns;
-    timings.decode_steps = result.decode_steps;
-    return timings;
-}
-
-// The interleaving driver's form: one request, every sample's result. The
-// prompt was forwarded by whichever sample ran the prefill, so the count comes
-// from the driver rather than being assumed.
+// One request, every sample's result: the counts and times are the request's,
+// summed. `acquired_fed` is prompt work the serial driver did before the
+// results existed (its cache acquisition prefills eagerly), and is passed
+// explicitly at every call site: a default would silently under-report exactly
+// the work that AcquiredPrompt exists to carry.
 inline instinct::frontend::RequestTimings make_timings(
     std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t queue_ns,
     std::uint64_t acquire_ns,
     const std::vector<instinct::frontend::GenerateResult>& results,
-    std::optional<std::uint32_t> prompt_fed = std::nullopt) {
-    auto timings = make_timings(prompt_len, cache_n, queue_ns, acquire_ns,
-                                results.front(), prompt_fed);
-    for (std::size_t i = 1; i < results.size(); ++i) {
-        timings.prompt_ns += results[i].prefill_ns;
-        timings.predicted_n +=
-            static_cast<std::uint32_t>(results[i].tokens.size());
-        timings.predicted_ns += results[i].decode_ns;
-        timings.decode_steps += results[i].decode_steps;
-    }
+    std::uint32_t acquired_fed) {
+    auto timings = make_prompt_timings<instinct::frontend::RequestTimings>(
+        prompt_len, cache_n, queue_ns, acquire_ns,
+        total_prompt_fed(results) + acquired_fed);
+    for (const auto& result : results) add_generate_timings(&timings, result);
+    return timings;
+}
+
+// One result's timings: a single-sample request, which cannot have cloned it.
+inline instinct::frontend::RequestTimings make_timings(
+    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t queue_ns,
+    std::uint64_t acquire_ns,
+    const instinct::frontend::GenerateResult& result,
+    std::uint32_t acquired_fed) {
+    auto timings = make_prompt_timings<instinct::frontend::RequestTimings>(
+        prompt_len, cache_n, queue_ns, acquire_ns,
+        result.prompt_fed + acquired_fed);
+    add_generate_timings(&timings, result);
     return timings;
 }
 
 inline instinct::frontend::ScoreTimings make_timings(
     std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t queue_ns,
     std::uint64_t acquire_ns,
-    const std::vector<instinct::frontend::ScoreResult>& results) {
+    const std::vector<instinct::frontend::ScoreResult>& results,
+    std::uint32_t acquired_fed) {
     auto timings = make_prompt_timings<instinct::frontend::ScoreTimings>(
-        prompt_len, cache_n, queue_ns, acquire_ns);
+        prompt_len, cache_n, queue_ns, acquire_ns,
+        total_prompt_fed(results) + acquired_fed);
     for (const auto& result : results) {
         timings.prompt_ns += result.prefill_ns;
         timings.scored_n += static_cast<std::uint32_t>(result.logprobs.size());
@@ -1089,7 +1086,7 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
                 instinct::frontend::PrefillOutcome::Failed;
             const auto acquire_started = TaskClock::now();
             source = acquire_prefilled_source(model, acquire, cache, stats,
-                                              &outcome, &acquired, &error);
+                                              &outcome, acquired, &error);
             acquire_ns = instinct::frontend::elapsed_ns(acquire_started);
             if (outcome == instinct::frontend::PrefillOutcome::Failed) {
                 (void)writer->send(make_error(500, error, keep_alive));
@@ -1104,15 +1101,12 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
             (void)writer->send(make_error(500, error, keep_alive));
             return;
         }
-        // Same rule as /generate: a prompt cancelled before it was scored
-        // forwarded nothing, so its timings must not claim the whole prompt.
-        const bool forwarded = !results->empty() && !results->front().cancelled;
-        const auto timings =
-            forwarded
-                ? make_timings(query.tokens.size(), acquired.reused_tokens,
-                               queue_ns, acquire_ns, *results)
-                : make_prompt_timings<instinct::frontend::ScoreTimings>(
-                      query.tokens.size(), 0, queue_ns, acquire_ns, false);
+        // The request's prompt work is what the acquisition fed plus what the
+        // results report; make_prompt_timings applies the whole-or-nothing rule,
+        // so a prompt cancelled partway still reports 0/0 while its time shows.
+        const auto timings = make_timings(
+            query.tokens.size(), acquired.reused_tokens, queue_ns, acquire_ns,
+            *results, acquired.fed_tokens);
         counters.finish_samples(*results);
         if (peer_abandoned(writer, server_stopping)) return;
         const std::string body =
@@ -1161,7 +1155,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                 AcquiredPrompt acquired;
                 const auto acquire_started = TaskClock::now();
                 const auto* source = acquire_prefilled_source(
-                    model, request, cache, stats, &outcome, &acquired, &error);
+                    model, request, cache, stats, &outcome, acquired, &error);
                 const std::uint64_t acquire_ns =
                     instinct::frontend::elapsed_ns(acquire_started);
                 if (outcome == instinct::frontend::PrefillOutcome::Failed) {
@@ -1169,23 +1163,27 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     return;
                 }
                 if (outcome == instinct::frontend::PrefillOutcome::Cancelled) {
-                    result = cancelled_prompt(query);
-                    timings = make_prompt_timings<
-                        instinct::frontend::RequestTimings>(
-                        query.tokens.size(), 0, queue_ns, acquire_ns, false);
+                    result = cancelled_prompt(query.speculative);
+                    timings = make_timings(query.tokens.size(), 0, queue_ns,
+                                           acquire_ns, *result,
+                                           acquired.fed_tokens);
                 } else {
                     result = instinct::frontend::generate_from_prefilled(
                         model, request, *source, &error);
                     if (result) {
                         timings = make_timings(query.tokens.size(),
                                                acquired.reused_tokens, queue_ns,
-                                               acquire_ns, *result);
+                                               acquire_ns, *result,
+                                               acquired.fed_tokens);
                     }
                 }
             } else {
                 result = instinct::frontend::generate(model, request, &error);
                 if (result) {
-                    timings = make_timings(query.tokens.size(), 0, queue_ns, 0, *result);
+                    // No cache path: the driver forwarded the whole prompt
+                    // itself, and its result carries that count.
+                    timings = make_timings(query.tokens.size(), 0, queue_ns, 0,
+                                           *result, 0);
                 }
             }
             if (!result) {
@@ -1216,14 +1214,15 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
             result = instinct::frontend::generate_stream(model, request, on_token,
                                                          &error);
             if (result) {
-                timings = make_timings(query.tokens.size(), 0, queue_ns, 0, *result);
+                timings = make_timings(query.tokens.size(), 0, queue_ns, 0,
+                                       *result, 0);
             }
         } else {
             instinct::frontend::PrefillOutcome outcome;
             AcquiredPrompt acquired;
             const auto acquire_started = TaskClock::now();
             const auto* source = acquire_prefilled_source(
-                model, request, cache, stats, &outcome, &acquired, &error);
+                model, request, cache, stats, &outcome, acquired, &error);
             const std::uint64_t acquire_ns =
                 instinct::frontend::elapsed_ns(acquire_started);
             if (outcome == instinct::frontend::PrefillOutcome::Complete) {
@@ -1231,12 +1230,13 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     model, request, *source, on_token, &error);
             } else if (outcome ==
                        instinct::frontend::PrefillOutcome::Cancelled) {
-                result = cancelled_prompt(query);
+                result = cancelled_prompt(query.speculative);
             }
             if (result) {
                 timings = make_timings(query.tokens.size(),
                                        acquired.reused_tokens, queue_ns,
-                                       acquire_ns, *result);
+                                       acquire_ns, *result,
+                                       acquired.fed_tokens);
             }
         }
         if (!result) {
@@ -1473,9 +1473,11 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         }
         // The request reports what its own model calls forwarded, so one that
         // interleaved with others reports the same numbers as a serial one.
-        const auto timings = make_timings(
-            entry.prompt.size(), entry.cache_n, entry.queue_ns, entry.acquire_ns,
-            done.results, static_cast<std::uint32_t>(done.prompt_fed));
+        // An admitted request's prefix was cloned by the driver, so nothing was
+        // prefilled outside its own results.
+        const auto timings = make_timings(entry.prompt.size(), entry.cache_n,
+                                          entry.queue_ns, entry.acquire_ns,
+                                          done.results, 0);
         (void)entry.counters->finish_samples(done.results);
         if (entry.stream) {
             (void)writer->send(instinct::frontend::sse_finish_event(

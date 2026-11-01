@@ -226,7 +226,8 @@ def make_server_artifact(**overrides):
         "status": "pass",
         "transports": {name: {
             "status": "pass", "matched_prefix": 8, "tokens": [1, 2],
-            "speculative_drafts": None, "speculative_accepted": None}
+            "speculative_drafts": None, "speculative_accepted": None,
+            "prompt_n": 64, "cache_n": 0, "timings_covered": True}
             for name in ("nonstream", "stream", "speculative",
                          "speculative-stream")},
         "cache": {

@@ -330,30 +330,42 @@ void check_prefix_reuse(const Model& model) {
                                          instinct::frontend::kGreedySampling};
     instinct::frontend::PrefillOutcome outcome =
         instinct::frontend::PrefillOutcome::Failed;
+    std::uint32_t fed = 0;
     auto source = instinct::frontend::prefill_source(model, prefix_request,
-                                                     &outcome, &error);
+                                                     &outcome, &error, &fed);
     CHECK(outcome == instinct::frontend::PrefillOutcome::Complete);
     CHECK(source.has_value());
+    // A source prefilled from scratch fed its whole prompt, which is what the
+    // server adds to request.prompt_len - reused_tokens.
+    CHECK(fed == 2);
     const GenerateRequest full_request{prompt, 3, 2, -1,
                                        instinct::frontend::kGreedySampling};
     const auto expected = generate(model, full_request, &error);
     CHECK(expected.has_value());
+    CHECK(expected->prompt_fed == 3);
+    // A strict prefix is adopted, not re-fed: only the suffix token was
+    // forwarded, so a server reports prompt_n=1, cache_n=2.
     const auto reused = instinct::frontend::generate_from_prefilled(
         model, full_request, *source, &error);
     CHECK(reused.has_value());
     CHECK(reused->tokens == expected->tokens);
     CHECK(reused->logprobs == expected->logprobs);
+    CHECK(reused->prompt_fed == 1);
 
     instinct::frontend::PrefillOutcome extended_outcome =
         instinct::frontend::PrefillOutcome::Failed;
+    std::uint32_t extended_fed = 0;
     auto extended = instinct::frontend::prefill_from_prefix(
-        model, full_request, *source, &extended_outcome, &error);
+        model, full_request, *source, &extended_outcome, &error, &extended_fed);
     CHECK(extended_outcome == instinct::frontend::PrefillOutcome::Complete);
     CHECK(extended.has_value());
+    CHECK(extended_fed == 1);
     const auto extended_result = instinct::frontend::generate_from_prefilled(
         model, full_request, *extended, &error);
     CHECK(extended_result.has_value());
     CHECK(extended_result->tokens == expected->tokens);
+    // An exact hit clones the completed prompt and forwards nothing.
+    CHECK(extended_result->prompt_fed == 0);
 
     const std::int32_t wrong[2] = {1, 9};
     auto destination = instinct::frontend::make_session(
@@ -424,6 +436,7 @@ void check_cancel(const Model& model) {
     CHECK(cancelled->prefill_ns == 0);
     CHECK(cancelled->decode_ns == 0);
     CHECK(cancelled->decode_steps == 0);
+    CHECK(cancelled->prompt_fed == 0);
     CHECK(checks == 1);
 
     // Cancel after two tokens: the predicate runs before each step, so exactly
@@ -443,7 +456,26 @@ void check_cancel(const Model& model) {
     CHECK(partial->prefill_ns > 0);
     CHECK(partial->decode_ns > 0);
     CHECK(partial->decode_steps == 2);
+    // The prompt was fed before the decode-phase cancel: a cancelled request
+    // still reports the prefill it paid for.
+    CHECK(partial->prompt_fed == 2);
     CHECK(produced == 2);
+
+    // Cancelled between prompt chunks: only the chunks that ran are reported.
+    // The predicate runs once before the prefill loop, then once per chunk, so
+    // a third check lets one of the four one-token chunks through. This is the
+    // case a caller cannot infer from the finish reason.
+    const std::int32_t long_prompt[4] = {1, 2, 1, 2};
+    GenerateRequest chunked{long_prompt, 4, 2, -1, {0.0f, 0, 1.0f, 7}};
+    chunked.prefill_chunk = 1;
+    int chunk_checks = 0;
+    chunked.cancel = [&chunk_checks] { return ++chunk_checks > 2; };
+    const auto partial_prefill = generate_stream(
+        model, chunked, [](const StepResult&) { return true; }, &error);
+    CHECK(partial_prefill.has_value());
+    CHECK(partial_prefill->finish_reason == FinishReason::Cancelled);
+    CHECK(partial_prefill->prompt_fed == 1);
+    CHECK(partial_prefill->prefill_ns > 0);
 }
 
 void check_stop_tokens(const Model& model) {

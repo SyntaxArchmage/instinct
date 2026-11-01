@@ -125,20 +125,23 @@ inline bool validate_score_request(const ScoreRequest& request, std::int64_t voc
     return validate_score_batch_request(batch, vocab, context, error);
 }
 
-// Optional-source adapter for prepare_prompt_state().
+// Optional-source adapter for prepare_prompt_state(). `fed` is the prompt
+// tokens that were forwarded here, so a caller can report them without
+// re-deriving what a cache hit skipped.
 template <typename ModelT, typename StateT>
 PrefillOutcome prepare_scoring_state(
     const ModelT& model, const std::int32_t* prompt, int prompt_len,
     int prefill_chunk, const Session<ModelT>* source, bool need_state,
     StateT* state, std::vector<float>* logits,
-    const std::function<bool()>& cancel, std::string* error = nullptr) {
+    const std::function<bool()>& cancel, std::string* error = nullptr,
+    std::uint32_t* fed = nullptr) {
     if (source == nullptr) {
         return prepare_prompt_state(model, prompt, prompt_len, prefill_chunk,
-                                    state, logits, cancel, error);
+                                    state, logits, cancel, error, fed);
     }
     return prepare_prompt_state(model, prompt, prompt_len, prefill_chunk,
                                 *source, need_state, state, logits, cancel,
-                                error);
+                                error, fed);
 }
 
 // Scores one continuation from a state positioned after the prompt. Consumes
@@ -216,22 +219,23 @@ std::optional<ScoreResult> score_continuation(
     auto state = model.new_state();
     std::vector<float> logits(static_cast<std::size_t>(vocab));
     const auto prefill_started = std::chrono::steady_clock::now();
+    std::uint32_t fed = 0;
     const auto prefill = prepare_scoring_state(
         model, request.prompt, request.prompt_len, request.prefill_chunk,
         prefilled_source, request.continuation_len > 1, &state, &logits,
-        request.cancel, error);
+        request.cancel, error, &fed);
     const std::uint64_t prefill_ns = elapsed_ns(prefill_started);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
     if (prefill == PrefillOutcome::Cancelled) {
-        return cancelled_score_result(prefill_ns);
+        return cancelled_score_result(prefill_ns, fed);
     }
     const auto prompt_norm = detail::log_softmax_stats(logits.data(), vocab);
     std::vector<float> rows;
-    return with_prefill_ns(
+    return with_prompt_work(
         score_with_state(model, &state, logits.data(), prompt_norm,
                          request.continuation, request.continuation_len, &rows,
                          request.cancel, error),
-        prefill_ns);
+        prefill_ns, fed);
 }
 
 // Batch scoring: one prompt state, then (when any continuation is longer than
@@ -279,16 +283,18 @@ std::optional<std::vector<ScoreResult>> score_continuations(
     auto state = model.new_state();
     std::vector<float> logits(static_cast<std::size_t>(vocab));
     const auto prefill_started = std::chrono::steady_clock::now();
+    std::uint32_t fed = 0;
     const auto prefill = prepare_scoring_state(
         model, request.prompt, request.prompt_len, request.prefill_chunk,
-        prefilled_source, needs_state, &state, &logits, request.cancel, error);
+        prefilled_source, needs_state, &state, &logits, request.cancel, error,
+        &fed);
     const std::uint64_t shared_prefill_ns = elapsed_ns(prefill_started);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
     if (prefill == PrefillOutcome::Cancelled) {
         std::vector<ScoreResult> cancelled(
             static_cast<std::size_t>(request.continuation_count),
             cancelled_score_result());
-        add_shared_prefill(cancelled, shared_prefill_ns);
+        add_shared_prompt_work(cancelled, shared_prefill_ns, fed);
         return cancelled;
     }
     const auto prompt_norm = detail::log_softmax_stats(logits.data(), vocab);
@@ -306,7 +312,7 @@ std::optional<std::vector<ScoreResult>> score_continuations(
                 for (int j = i; j < request.continuation_count; ++j) {
                     results.push_back(cancelled_score_result());
                 }
-                add_shared_prefill(results, shared_prefill_ns);
+                add_shared_prompt_work(results, shared_prefill_ns, fed);
                 return results;
             }
             if (needs_state && !model.restore_state(&state, snapshot)) {
@@ -324,11 +330,11 @@ std::optional<std::vector<ScoreResult>> score_continuations(
             for (int j = i + 1; j < request.continuation_count; ++j) {
                 results.push_back(cancelled_score_result());
             }
-            add_shared_prefill(results, shared_prefill_ns);
+            add_shared_prompt_work(results, shared_prefill_ns, fed);
             return results;
         }
     }
-    add_shared_prefill(results, shared_prefill_ns);
+    add_shared_prompt_work(results, shared_prefill_ns, fed);
     return results;
 }
 }  // namespace instinct::frontend

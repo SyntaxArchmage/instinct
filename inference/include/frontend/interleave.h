@@ -31,12 +31,6 @@ enum class InterleavedEvent {
 struct InterleavedResult {
     int request_id = -1;
     std::vector<GenerateResult> results;
-    // Prompt tokens this request's own model calls fed: 0 for a cache hit that
-    // covered the whole prompt, fewer than the prompt's length when a
-    // cancellation stopped it partway. Only the sample that ran the prefill fed
-    // any, so this is the request's number, not a per-sample average. Reporting
-    // the request's prompt length instead would claim work that never happened.
-    int prompt_fed = 0;
     // A model call failed rather than the request ending on its own. A server
     // must answer 5xx instead of a truncated result, and the scheduler still
     // releases the blocks.
@@ -349,9 +343,8 @@ private:
         GenerateRequest request;  // sampling/bounds only; its prompt is unused
         int id = -1;                       // what submit() returned
         int samples = 1;
-        int next = 0;        // sample index to start next
-        int current = -1;    // sequence id of the running sample, -1 otherwise
-        int prompt_fed = 0;  // what the samples fed, summed
+        int next = 0;      // sample index to start next
+        int current = -1;  // sequence id of the running sample, -1 otherwise
         std::vector<GenerateResult> results;
         // The completed prompt, cloned once per sample after the first. Absent
         // for a single-sample request, which never needs it.
@@ -376,7 +369,7 @@ private:
         std::uint32_t decode_steps = 0;
         // Prompt tokens this sample's own model calls fed, the adopted prefix
         // excluded: what a server reports as prompt_n.
-        int prompt_fed = 0;
+        std::uint32_t prompt_fed = 0;
     };
 
     using SlotMap = std::unordered_map<int, Slot>;
@@ -458,12 +451,12 @@ private:
         result.prefill_ns = slot.prefill_ns;
         result.decode_ns = slot.decode_ns;
         result.decode_steps = slot.decode_steps;
+        result.prompt_fed = slot.prompt_fed;
         // The session's sticky flag is authoritative: a model failure raises it
         // whatever the caller passed, and its message is the one that was
         // recorded when the failure happened.
         request.failed = session.failed();
         if (request.failed) request.error = session.error();
-        request.prompt_fed += slot.prompt_fed;
         // The sequence leaves the driver before the scheduler is told: a caller
         // that reacts to the result (cancel, submit) must not find it still
         // live, and a rehash of `sessions_` would invalidate `slot_entry`.
@@ -550,7 +543,6 @@ private:
         if (finished != nullptr) {
             finished->request_id = id;
             finished->results = std::move(request.results);
-            finished->prompt_fed = request.prompt_fed;
             finished->failed = request.failed;
             finished->error = std::move(request.error);
         }

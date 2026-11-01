@@ -697,7 +697,9 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["status", "matched_prefix", "tokens", "speculative_drafts",
-                   "speculative_accepted"],
+                   "speculative_accepted", "prompt_n", "cache_n",
+                   "timings_covered"],
+      "description": "One transport's leg. `timings_covered` is the check, not the numbers: the response's prompt_n + cache_n must equal the prompt the request carried (0 + N on an exact cache hit), so a driver that stops reporting what it forwarded cannot pass as complete.",
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "matched_prefix": {"$ref": "#/definitions/count"},
@@ -706,7 +708,10 @@
           "type": ["integer", "null"],
           "description": "null on the non-speculative transports"
         },
-        "speculative_accepted": {"type": ["integer", "null"]}
+        "speculative_accepted": {"type": ["integer", "null"]},
+        "prompt_n": {"type": ["integer", "null"]},
+        "cache_n": {"type": ["integer", "null"]},
+        "timings_covered": {"type": "boolean"}
       }
     },
     "generation_case": {

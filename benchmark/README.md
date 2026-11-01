@@ -494,7 +494,9 @@ verdict 并入 `parity.json`（写出前与读取 `--parity` 时都按
 `contract/schema/readout-parity.v1.json` 校验），因此现有 `--parity` → gate →
 `record_run.py` 链路会消费它；CI 沿用 parity step 的 PR advisory / main blocking
 策略。readout 写 `status=pass|fail`、`transports`（四路各自 matched_prefix、
-token 流与 speculative counters）、`score.candidates`、`samples.candidates`
+token 流、speculative counters，以及 prompt 记账 `prompt_n + cache_n == prompt`，
+exact cache hit 为 `0 + N`；这是 gate 里唯一读这两个字段的地方，串行 driver 一度
+全报 0 就是这样漏掉的）、`score.candidates`、`samples.candidates`
 （group sampling 每个 sample 的 actual/expected 与 matched_prefix，另记完整
 `config` recipe）、`telemetry`（对账结果与 `/metrics` 校验的 errors）、
 `shutdown`（信号时排队数、每条连接的 status/finish 与退出码）及 CLI 流，

@@ -1415,40 +1415,70 @@ class EvaluateScoreRunTest(unittest.TestCase):
         self.assertIsNone(result["candidates"][0]["batch"])
 
 
+PROMPT_TOKENS = 4
+
+
+def transport_sample(tokens, *, prompt_n=PROMPT_TOKENS, cache_n=0,
+                     drafts=None, accepted=None) -> server_parity.ServerSample:
+    """One transport's answer to a PROMPT_TOKENS-token request: by default it
+    forwarded the whole prompt, which is what a complete leg reports."""
+    return server_parity.ServerSample(tokens, drafts, accepted, prompt_n, cache_n)
+
+
 class EvaluateTransportsTest(unittest.TestCase):
     def test_both_transports_must_match(self):
         samples = {
-            "nonstream": server_parity.ServerSample([1, 2, 3]),
-            "stream": server_parity.ServerSample([1, 2, 3]),
+            "nonstream": transport_sample([1, 2, 3]),
+            "stream": transport_sample([1, 2, 3]),
         }
         modes, passed = server_parity.evaluate_transports(
-            samples, [1, 2, 3], 3, set())
+            samples, [1, 2, 3], 3, set(), PROMPT_TOKENS)
         self.assertTrue(passed)
         self.assertEqual(modes["stream"]["status"], "pass")
 
     def test_one_mismatch_fails_the_gate(self):
         samples = {
-            "nonstream": server_parity.ServerSample([1, 2, 3]),
-            "stream": server_parity.ServerSample([1, 9, 3]),
+            "nonstream": transport_sample([1, 2, 3]),
+            "stream": transport_sample([1, 9, 3]),
         }
         modes, passed = server_parity.evaluate_transports(
-            samples, [1, 2, 3], 3, set())
+            samples, [1, 2, 3], 3, set(), PROMPT_TOKENS)
         self.assertFalse(passed)
         self.assertEqual(modes["stream"]["matched_prefix"], 1)
         self.assertEqual(modes["stream"]["status"], "fail")
 
     def test_speculative_requires_draft_counters(self):
-        samples = {
-            "speculative": server_parity.ServerSample([1, 2, 3]),
-        }
+        samples = {"speculative": transport_sample([1, 2, 3])}
         _, passed = server_parity.evaluate_transports(
-            samples, [1, 2, 3], 3, {"speculative"})
+            samples, [1, 2, 3], 3, {"speculative"}, PROMPT_TOKENS)
         self.assertFalse(passed)
-        samples["speculative"] = server_parity.ServerSample([1, 2, 3], 4, 2)
+        samples["speculative"] = transport_sample([1, 2, 3], drafts=4,
+                                                  accepted=2)
         modes, passed = server_parity.evaluate_transports(
-            samples, [1, 2, 3], 3, {"speculative"})
+            samples, [1, 2, 3], 3, {"speculative"}, PROMPT_TOKENS)
         self.assertTrue(passed)
         self.assertEqual(modes["speculative"]["speculative_drafts"], 4)
+
+    def test_prompt_counts_must_cover_the_prompt(self):
+        # Both shapes the serial driver used to report: nothing forwarded at
+        # all, and a cache hit that claims tokens no one forwarded.
+        for prompt_n, cache_n in ((0, 0), (0, 9), (2, 0)):
+            samples = {"nonstream": transport_sample(
+                [1, 2, 3], prompt_n=prompt_n, cache_n=cache_n)}
+            modes, passed = server_parity.evaluate_transports(
+                samples, [1, 2, 3], 3, set(), PROMPT_TOKENS)
+            case = (prompt_n, cache_n)
+            self.assertFalse(passed, case)
+            self.assertFalse(modes["nonstream"]["timings_covered"], case)
+            self.assertEqual(modes["nonstream"]["status"], "fail", case)
+
+    def test_an_exact_cache_hit_covers_the_prompt(self):
+        samples = {"nonstream": transport_sample([1, 2, 3], prompt_n=0,
+                                                 cache_n=PROMPT_TOKENS)}
+        modes, passed = server_parity.evaluate_transports(
+            samples, [1, 2, 3], 3, set(), PROMPT_TOKENS)
+        self.assertTrue(passed)
+        self.assertEqual(modes["nonstream"]["cache_n"], PROMPT_TOKENS)
 
 
 def telemetry_stats(**deltas) -> dict:

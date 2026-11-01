@@ -197,6 +197,10 @@ void check_prefilled_source(const Model& model, const Config& config) {
     CHECK(reused->logprobs == expected->logprobs);
     CHECK(reused->prefill_ns > 0);
     CHECK(reused->score_ns > 0);
+    // An exact hit clones the prompt: nothing was forwarded here, which is what
+    // a server reports as cache_n = 2, prompt_n = 0.
+    CHECK(reused->prompt_fed == 0);
+    CHECK(expected->prompt_fed == 2);
     CHECK(source->position() == 2);
     CHECK(source->tokens().empty());
 

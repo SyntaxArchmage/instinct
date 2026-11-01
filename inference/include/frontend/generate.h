@@ -29,24 +29,44 @@ inline std::uint64_t elapsed_ns(std::chrono::steady_clock::time_point start) {
             .count());
 }
 
+// The one tail both chunked-prefill loops end on: report what was accepted and
+// decide the outcome from it. Shared so the rule (a failed chunk reports the
+// chunks before it; anything short of the prompt is a cancellation) cannot be
+// changed in one loop and missed in the other.
+inline PrefillOutcome finish_prefill(int forwarded, int prompt_len, bool failed,
+                                     std::uint32_t* fed) {
+    if (fed != nullptr) *fed = static_cast<std::uint32_t>(forwarded);
+    if (failed) return PrefillOutcome::Failed;
+    return forwarded == prompt_len ? PrefillOutcome::Complete
+                                   : PrefillOutcome::Cancelled;
+}
+
 // Feeds a prompt through chunked prefill; the final chunk computes logits.
 // `cancel` is checked before each chunk, so an abandoned request stops within
-// one chunk instead of after the whole prompt.
+// one chunk instead of after the whole prompt. `fed`, when given, receives the
+// prompt tokens this call forwarded on every return path: the whole prompt on
+// completion, the accepted chunks before a cancellation or a failure.
 template <typename ModelT>
 PrefillOutcome prefill_prompt_cancellable(Session<ModelT>& session,
                                           const std::int32_t* prompt, int prompt_len,
                                           int chunk,
                                           const std::function<bool()>& cancel = {},
-                                          std::string* error = nullptr) {
+                                          std::string* error = nullptr,
+                                          std::uint32_t* fed = nullptr) {
+    const int start = session.position();
+    bool failed = false;
     for (int begin = 0; begin < prompt_len; begin += chunk) {
-        if (cancel && cancel()) return PrefillOutcome::Cancelled;
+        if (cancel && cancel()) break;
         const int count = std::min(chunk, prompt_len - begin);
         const bool last = begin + count == prompt_len;
         if (!session.prefill(prompt + begin, count, last, error)) {
-            return PrefillOutcome::Failed;
+            failed = true;
+            break;
         }
     }
-    return PrefillOutcome::Complete;
+    // The session's own position is what was fed, so the count cannot claim a
+    // chunk the model never accepted.
+    return finish_prefill(session.position() - start, prompt_len, failed, fed);
 }
 
 template <typename ModelT>
@@ -117,32 +137,42 @@ inline SamplingParams sample_params(const GenerateRequest& request, int index) {
     return sampling;
 }
 
-inline GenerateResult cancelled_result(std::uint64_t prefill_ns = 0) {
+inline GenerateResult cancelled_result(std::uint64_t prefill_ns = 0,
+                                       std::uint32_t prompt_fed = 0) {
     GenerateResult result{{}, {}, FinishReason::Cancelled, std::nullopt};
     result.prefill_ns = prefill_ns;
+    result.prompt_fed = prompt_fed;
     return result;
 }
 
-inline GenerateResult cancelled_speculative_result(std::uint64_t prefill_ns = 0) {
-    GenerateResult result = cancelled_result(prefill_ns);
+inline GenerateResult cancelled_speculative_result(std::uint64_t prefill_ns = 0,
+                                                  std::uint32_t prompt_fed = 0) {
+    GenerateResult result = cancelled_result(prefill_ns, prompt_fed);
     result.speculative = SpeculativeCounts{};
     return result;
 }
 
-// Stamps prompt-preparation time onto a decode result, if it has one.
+// Stamps prompt-preparation work onto a decode result, if it has one.
 template <typename Result>
-std::optional<Result> with_prefill_ns(std::optional<Result> result,
-                                      std::uint64_t prefill_ns) {
-    if (result) result->prefill_ns = prefill_ns;
+std::optional<Result> with_prompt_work(std::optional<Result> result,
+                                       std::uint64_t prefill_ns,
+                                       std::uint32_t prompt_fed) {
+    if (result) {
+        result->prefill_ns = prefill_ns;
+        result->prompt_fed = prompt_fed;
+    }
     return result;
 }
 
 // Attributes request-level prompt work (a shared cache fill or group prefill)
-// to the first result; summing results then gives the request's prompt time.
+// to the first result; summing results then gives the request's prompt work.
 template <typename Result>
-void add_shared_prefill(std::vector<Result>& results,
-                        std::uint64_t prefill_ns) {
-    if (!results.empty()) results.front().prefill_ns += prefill_ns;
+void add_shared_prompt_work(std::vector<Result>& results,
+                            std::uint64_t prefill_ns,
+                            std::uint32_t prompt_fed) {
+    if (results.empty()) return;
+    results.front().prefill_ns += prefill_ns;
+    results.front().prompt_fed += prompt_fed;
 }
 
 // Constructs the Session for one sampling configuration, mapping constructor
@@ -163,12 +193,16 @@ std::optional<Session<ModelT>> make_session(const ModelT& model,
 
 // Creates a Session and prefills the request prompt. The returned session has
 // an empty generated history and is reusable as an adopt_prefilled source.
-// `outcome` lets callers distinguish failure from cancellation.
+// `outcome` lets callers distinguish failure from cancellation; `fed` receives
+// the prompt tokens this call forwarded (fewer than the prompt when a
+// cancellation stopped it partway).
 template <typename ModelT>
 std::optional<Session<ModelT>> prefill_source(
     const ModelT& model, const GenerateRequest& request,
-    PrefillOutcome* outcome, std::string* error = nullptr) {
+    PrefillOutcome* outcome, std::string* error = nullptr,
+    std::uint32_t* fed = nullptr) {
     *outcome = PrefillOutcome::Failed;
+    if (fed != nullptr) *fed = 0;
     if (!validate_request(request, error)) return std::nullopt;
     if (request.cancel && request.cancel()) {
         *outcome = PrefillOutcome::Cancelled;
@@ -178,7 +212,7 @@ std::optional<Session<ModelT>> prefill_source(
     if (!session) return std::nullopt;
     const PrefillOutcome prefill = prefill_prompt_cancellable(
         *session, request.prompt, request.prompt_len, request.prefill_chunk,
-        request.cancel, error);
+        request.cancel, error, fed);
     *outcome = prefill;
     if (prefill != PrefillOutcome::Complete) return std::nullopt;
     return session;
@@ -186,13 +220,15 @@ std::optional<Session<ModelT>> prefill_source(
 
 // Clones a cached prompt prefix into a new source session and prefills the
 // request's remaining suffix, returning a full-prompt source. Used by the
-// server to write extended prompts back into its LRU cache.
+// server to write extended prompts back into its LRU cache. `fed` receives the
+// suffix tokens forwarded here (the adopted prefix was not).
 template <typename ModelT>
 std::optional<Session<ModelT>> prefill_from_prefix(
     const ModelT& model, const GenerateRequest& request,
     const Session<ModelT>& source, PrefillOutcome* outcome,
-    std::string* error = nullptr) {
+    std::string* error = nullptr, std::uint32_t* fed = nullptr) {
     *outcome = PrefillOutcome::Failed;
+    if (fed != nullptr) *fed = 0;
     if (!validate_request(request, error)) return std::nullopt;
     const int prefix_len = source.position();
     if (prefix_len <= 0 || prefix_len >= request.prompt_len) {
@@ -210,29 +246,37 @@ std::optional<Session<ModelT>> prefill_from_prefix(
     }
     const PrefillOutcome prefill = prefill_prompt_cancellable(
         *session, request.prompt + prefix_len, request.prompt_len - prefix_len,
-        request.prefill_chunk, request.cancel, error);
+        request.prefill_chunk, request.cancel, error, fed);
     *outcome = prefill;
     if (prefill != PrefillOutcome::Complete) return std::nullopt;
     return session;
 }
 
 // Chunked prefill into a raw model state; only the last chunk computes logits.
+// `fed`, when given, receives the prompt tokens this call forwarded on every
+// return path. The state has no position counter of its own, so the loop keeps
+// one.
 template <typename ModelT, typename StateT>
 PrefillOutcome prefill_forward_cancellable(const ModelT& model, StateT* state,
                                            const std::int32_t* prompt, int prompt_len,
                                            int chunk, float* logits,
                                            const std::function<bool()>& cancel = {},
-                                           std::string* error = nullptr) {
+                                           std::string* error = nullptr,
+                                           std::uint32_t* fed = nullptr) {
+    int forwarded = 0;
+    bool failed = false;
     for (int begin = 0; begin < prompt_len; begin += chunk) {
-        if (cancel && cancel()) return PrefillOutcome::Cancelled;
+        if (cancel && cancel()) break;
         const int count = std::min(chunk, prompt_len - begin);
         const bool last = begin + count == prompt_len;
         if (!model.forward(prompt + begin, count, state, last ? logits : nullptr,
                            error)) {
-            return PrefillOutcome::Failed;
+            failed = true;
+            break;
         }
+        forwarded += count;
     }
-    return PrefillOutcome::Complete;
+    return finish_prefill(forwarded, prompt_len, failed, fed);
 }
 
 template <typename ModelT, typename StateT>
@@ -243,29 +287,35 @@ bool prefill_forward(const ModelT& model, StateT* state, const std::int32_t* pro
                                        {}, error) == PrefillOutcome::Complete;
 }
 
-// Prepares a raw prompt state and its last-token logits by prefilling.
+// Prepares a raw prompt state and its last-token logits by prefilling. `fed`,
+// when given, receives the prompt tokens this call forwarded.
 template <typename ModelT, typename StateT>
 PrefillOutcome prepare_prompt_state(
     const ModelT& model, const std::int32_t* prompt, int prompt_len,
     int prefill_chunk, StateT* state, std::vector<float>* logits,
-    const std::function<bool()>& cancel, std::string* error = nullptr) {
+    const std::function<bool()>& cancel, std::string* error = nullptr,
+    std::uint32_t* fed = nullptr) {
+    if (fed != nullptr) *fed = 0;
     if (cancel && cancel()) return PrefillOutcome::Cancelled;
     logits->resize(static_cast<std::size_t>(model.config().vocab_size));
     return prefill_forward_cancellable(model, state, prompt, prompt_len,
                                        prefill_chunk, logits->data(), cancel,
-                                       error);
+                                       error, fed);
 }
 
 // Same, from a prefilled source: clones an exact prompt's state/logits, or
 // clones the prefix and prefills its suffix. need_state == false skips the
 // clone when an exact source only has to provide logits. `logits` ends up
-// sized to the vocabulary.
+// sized to the vocabulary. `fed` receives the prompt tokens forwarded here, so
+// an exact clone reports 0 and a prefix hit reports its suffix.
 template <typename ModelT, typename StateT>
 PrefillOutcome prepare_prompt_state(
     const ModelT& model, const std::int32_t* prompt, int prompt_len,
     int prefill_chunk, const Session<ModelT>& source, bool need_state,
     StateT* state, std::vector<float>* logits,
-    const std::function<bool()>& cancel, std::string* error = nullptr) {
+    const std::function<bool()>& cancel, std::string* error = nullptr,
+    std::uint32_t* fed = nullptr) {
+    if (fed != nullptr) *fed = 0;
     if (cancel && cancel()) return PrefillOutcome::Cancelled;
     const int prefix_len = source.position();
     if (prefix_len > prompt_len ||
@@ -285,7 +335,7 @@ PrefillOutcome prepare_prompt_state(
     logits->resize(static_cast<std::size_t>(model.config().vocab_size));
     return prefill_forward_cancellable(model, state, prompt + prefix_len,
                                        prompt_len - prefix_len, prefill_chunk,
-                                       logits->data(), cancel, error);
+                                       logits->data(), cancel, error, fed);
 }
 
 // Decode loop shared by generate_stream() and group sampling. The session must
@@ -359,6 +409,7 @@ std::optional<GenerateResult> generate_from_prefilled_stream(
     if (!session) return std::nullopt;
     const auto prefill_started = std::chrono::steady_clock::now();
     PrefillOutcome prefill = PrefillOutcome::Complete;
+    std::uint32_t fed = 0;
     if (prefix_len == request.prompt_len) {
         if (!session->adopt_prefilled(source, request.prompt, prefix_len, error)) {
             return std::nullopt;
@@ -369,15 +420,17 @@ std::optional<GenerateResult> generate_from_prefilled_stream(
         }
         prefill = prefill_prompt_cancellable(
             *session, request.prompt + prefix_len, request.prompt_len - prefix_len,
-            request.prefill_chunk, request.cancel, error);
+            request.prefill_chunk, request.cancel, error, &fed);
         if (prefill == PrefillOutcome::Failed) return std::nullopt;
     }
     const std::uint64_t prefill_ns = elapsed_ns(prefill_started);
-    if (prefill == PrefillOutcome::Cancelled) return cancelled_result(prefill_ns);
-    return with_prefill_ns(
+    if (prefill == PrefillOutcome::Cancelled) {
+        return cancelled_result(prefill_ns, fed);
+    }
+    return with_prompt_work(
         decode_prefilled(*session, request.cancel,
                          std::forward<OnToken>(on_token), error),
-        prefill_ns);
+        prefill_ns, fed);
 }
 
 template <typename ModelT>
@@ -409,16 +462,19 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
     // Intermediate prompt chunks skip the final norm and lm_head. A cancel
     // during prefill returns the (possibly empty) result marked Cancelled.
     const auto prefill_started = std::chrono::steady_clock::now();
+    std::uint32_t fed = 0;
     const auto prefill = prefill_prompt_cancellable(
         *session, request.prompt, request.prompt_len, request.prefill_chunk,
-        request.cancel, error);
+        request.cancel, error, &fed);
     const std::uint64_t prefill_ns = elapsed_ns(prefill_started);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
-    if (prefill == PrefillOutcome::Cancelled) return cancelled_result(prefill_ns);
-    return with_prefill_ns(
+    if (prefill == PrefillOutcome::Cancelled) {
+        return cancelled_result(prefill_ns, fed);
+    }
+    return with_prompt_work(
         decode_prefilled(*session, request.cancel,
                          std::forward<OnToken>(on_token), error),
-        prefill_ns);
+        prefill_ns, fed);
 }
 
 // Validation shared by the raw and cached-prompt MTP entry points. Raw argmax
@@ -542,18 +598,19 @@ std::optional<GenerateResult> generate_speculative_stream(
     auto state = model.new_state();
     std::vector<float> logits;
     const auto prefill_started = std::chrono::steady_clock::now();
+    std::uint32_t fed = 0;
     const auto prefill = prepare_prompt_state(
         model, request.prompt, request.prompt_len, request.prefill_chunk,
-        &state, &logits, request.cancel, error);
+        &state, &logits, request.cancel, error, &fed);
     const std::uint64_t prefill_ns = elapsed_ns(prefill_started);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
     if (prefill == PrefillOutcome::Cancelled) {
-        return cancelled_speculative_result(prefill_ns);
+        return cancelled_speculative_result(prefill_ns, fed);
     }
-    return with_prefill_ns(
+    return with_prompt_work(
         speculative_decode(model, request, &state, logits.data(),
                            std::forward<OnToken>(on_token), error),
-        prefill_ns);
+        prefill_ns, fed);
 }
 
 // Cached-prompt variant: clones the source state/logits and prefills only the
@@ -567,19 +624,20 @@ std::optional<GenerateResult> generate_speculative_stream(
     auto state = model.new_state();
     std::vector<float> logits;
     const auto prefill_started = std::chrono::steady_clock::now();
+    std::uint32_t fed = 0;
     const auto prefill = prepare_prompt_state(
         model, request.prompt, request.prompt_len, request.prefill_chunk,
         source, request.max_new_tokens > 1, &state, &logits, request.cancel,
-        error);
+        error, &fed);
     const std::uint64_t prefill_ns = elapsed_ns(prefill_started);
     if (prefill == PrefillOutcome::Failed) return std::nullopt;
     if (prefill == PrefillOutcome::Cancelled) {
-        return cancelled_speculative_result(prefill_ns);
+        return cancelled_speculative_result(prefill_ns, fed);
     }
-    return with_prefill_ns(
+    return with_prompt_work(
         speculative_decode(model, request, &state, logits.data(),
                            std::forward<OnToken>(on_token), error),
-        prefill_ns);
+        prefill_ns, fed);
 }
 
 template <typename ModelT>
@@ -634,16 +692,18 @@ std::optional<std::vector<GenerateResult>> generate_samples(
     std::optional<Session<ModelT>> local_source;
     const Session<ModelT>* source = prefilled_source;
     std::uint64_t shared_prefill_ns = 0;
+    std::uint32_t shared_prompt_fed = 0;
     if (source == nullptr) {
         PrefillOutcome prefill = PrefillOutcome::Failed;
         const auto prefill_started = std::chrono::steady_clock::now();
-        auto prefilled = prefill_source(model, request, &prefill, error);
+        auto prefilled = prefill_source(model, request, &prefill, error,
+                                        &shared_prompt_fed);
         shared_prefill_ns = elapsed_ns(prefill_started);
         if (prefill == PrefillOutcome::Failed) return std::nullopt;
         if (prefill == PrefillOutcome::Cancelled) {
             std::vector<GenerateResult> cancelled(
                 static_cast<std::size_t>(samples), cancelled_result());
-            add_shared_prefill(cancelled, shared_prefill_ns);
+            add_shared_prompt_work(cancelled, shared_prefill_ns, shared_prompt_fed);
             return cancelled;
         }
         local_source.emplace(std::move(*prefilled));
@@ -664,8 +724,8 @@ std::optional<std::vector<GenerateResult>> generate_samples(
         results.push_back(std::move(*result));
     }
     // The internally shared prefill is request-level work; attribute it to the
-    // first sample so summing results gives the request's prompt time.
-    add_shared_prefill(results, shared_prefill_ns);
+    // first sample so summing results gives the request's prompt work.
+    add_shared_prompt_work(results, shared_prefill_ns, shared_prompt_fed);
     return results;
 }
 }  // namespace instinct::frontend

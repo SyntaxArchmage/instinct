@@ -262,8 +262,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     因此可能低估 tail。
   - `cache_n` 是从 cache 复用、未 forward 的 prompt token 数；`prompt_n` 是本 request
     实际 forward 的 prompt token 数（miss 的填充、prefix 的 suffix；exact hit 为 0）。
-    正常完成时 `prompt_n + cache_n == prompt_tokens`；prompt 阶段被取消时两者都为 0
-    （已 forward 的那部分不报，时间仍计入 `prompt_ms`）。
+    正常完成时 `prompt_n + cache_n == prompt_tokens`；**prompt 阶段**被取消时两者都为 0
+    （已 forward 的那部分不报，时间仍计入 `prompt_ms`）。prompt 已喂完、在 decode 阶段被
+    取消的请求照实报整条——取消发生在 prefill 之后，不改变已经做过的工作。两个数都由
+    `GenerateResult::prompt_fed` / `ScoreResult::prompt_fed` 逐 result 汇总而来，串行
+    driver 在 result 出现前 prefill 的那份（cache source）由 `AcquiredPrompt::fed_tokens`
+    补上，因此两个 driver 走同一条求和规则。
   - `prompt_ms` 是 prompt 准备时间（cache miss 的 source 填充与写回、cache hit 的
     clone/prefix-suffix prefill，或 chunked prefill），`predicted_ms` 是各 sample
     decode step 时间之和；两者都不含 callback、SSE 写与 queue wait。
@@ -527,11 +531,16 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   的 clone 数字），发生在 executor 线程的一次 `run_once` 中间，会顺带推迟其他 live
   sequence 的下一步。这是交错执行换取"不重复 prefill"的必然开销；block-level prefix
   cache 接线后（[11](11-prefill-forward.md) OPEN）才有机会省掉它。
-- `InterleavedResult::prompt_fed` 是这条 request 自己的 model 调用真正 forward 的 prompt
-  token 数；server 用它填 `prompt_n`，adopted 的 prefix 进 `cache_n`。prompt 未喂完就被
-  取消时两者都报 0（`prompt_n + cache_n` 只有"整条"或"零"两种取值），时间照报。
-  group 中途取消时按 `generate_samples` 的契约补齐结果（形状见 HTTP 段的
-  `timings` 说明）。
+- `GenerateResult::prompt_fed` / `ScoreResult::prompt_fed` 是这条 request 自己的 model
+  调用真正 forward 的 prompt token 数，由产生它的那个 driver 就地填写：`Session` 驱动的
+  路径读 `Session::position()`，raw-state 路径由 prefill 循环累加（`prefill_forward_cancellable`
+  的 `fed` 出口），driver 把 slot 的计数搬进 result。于是**两个 driver 用同一份逻辑**，
+  server 只做求和：`prompt_n` 是各 result 的 `prompt_fed` 之和，adopted 的 prefix 进
+  `cache_n`；串行路径在 result 出现之前就 prefill 了 cache source，那份数由
+  `AcquiredPrompt::fed_tokens` 带回来再加进去。prompt 未喂完就被取消时报 0
+  （`prompt_n + cache_n` 只有"整条"或"零"两种取值），prompt 喂完了才在 decode 阶段被取消
+  的请求照实报整条。group 中途取消时按 `generate_samples` 的契约补齐结果（形状见 HTTP 段
+  的 `timings` 说明），补的那些贡献 0。
 - driver 抛异常是唯一的"sequence 无法自己结束"的情况：`abort_live` 给所有活着的请求回
   500 并释放它们，而不是让 executor 带着一张孤儿表继续跑。
 

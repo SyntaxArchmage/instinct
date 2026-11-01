@@ -59,6 +59,10 @@ class ServerSample(NamedTuple):
     tokens: list[int]
     drafts: int | None = None
     accepted: int | None = None
+    # The prompt accounting from the response's `timings`. The prompt they must
+    # cover is the same for every transport, so the evaluator is told it once.
+    prompt_n: int | None = None
+    cache_n: int | None = None
 
 
 def parse_vec(data: bytes, code: str, what: str) -> list:
@@ -185,10 +189,14 @@ def server_tokens(port: int, tokens_csv: str, max_new_tokens: int,
     if stream:
         result = bench.instinct_stream(url, timeout_s, body)
         return ServerSample(result.tokens, result.speculative_drafts,
-                            result.speculative_accepted)
+                            result.speculative_accepted,
+                            result.timings.get("prompt_n"),
+                            result.timings.get("cache_n"))
     _, payload = bench.http_json(url, timeout_s, body)
+    timings = payload.get("timings") or {}
     return ServerSample(payload["tokens"], payload.get("speculative_drafts"),
-                        payload.get("speculative_accepted"))
+                        payload.get("speculative_accepted"),
+                        timings.get("prompt_n"), timings.get("cache_n"))
 
 
 def score_request(port: int, tokens_csv: str,
@@ -2100,7 +2108,8 @@ def evaluate_score_run(singles: list[list[float]],
 
 def evaluate_transports(server_samples: dict[str, ServerSample],
                         cli_stream: list[int], expected: int,
-                        mtp_modes: set[str]) -> tuple[dict, bool]:
+                        mtp_modes: set[str], prompt_tokens: int
+                        ) -> tuple[dict, bool]:
     modes = {}
     passed = True
     for name, sample in server_samples.items():
@@ -2113,6 +2122,18 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
             # draft counters that only the speculative driver reports.
             mode_passed = (mode_passed and sample.drafts is not None
                            and sample.drafts > 0)
+        # Every prompt token is either forwarded (prompt_n) or reused from the
+        # cache (cache_n). A driver that lost track of what it forwarded would
+        # report 0 + 0 and leave a client unable to derive prefill throughput --
+        # which is exactly what happened on the serial driver's path, where
+        # these two fields went unread for a release. server_bench.py states the
+        # same rule more loosely (it also admits a cancelled prompt's 0 + 0);
+        # every transport here completes, so it must cover the prompt exactly.
+        prompt_n = sample.prompt_n
+        cache_n = sample.cache_n
+        timings_covered = (isinstance(prompt_n, int) and isinstance(cache_n, int)
+                           and prompt_n + cache_n == prompt_tokens)
+        mode_passed = mode_passed and timings_covered
         passed = passed and mode_passed
         modes[name] = {
             "matched_prefix": prefix,
@@ -2120,6 +2141,9 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
             "tokens": sample.tokens,
             "speculative_drafts": sample.drafts,
             "speculative_accepted": sample.accepted,
+            "prompt_n": prompt_n,
+            "cache_n": cache_n,
+            "timings_covered": timings_covered,
         }
     return modes, passed
 
@@ -2459,7 +2483,8 @@ def main(argv=None) -> int:
                                 args.prefill_chunk, args.request_timeout_s)
         mtp_modes = {name for name, _, speculative in TRANSPORTS if speculative}
         modes, passed = evaluate_transports(server_streams, cli_stream,
-                                            args.max_new_tokens, mtp_modes)
+                                            args.max_new_tokens, mtp_modes,
+                                            len(tokens))
         score_result = None
         if score_csvs and passed:
             score_result, score_passed = evaluate_score_run(

@@ -126,6 +126,14 @@ struct GenerateResult {
     // Model forward iterations run during decode. One speculative verify step
     // counts once even though it runs MTP plus a two-token verify.
     std::uint32_t decode_steps = 0;
+    // Prompt tokens this result's own model calls forwarded: the whole prompt,
+    // a prefix hit's suffix, or the chunks that ran before a cancellation
+    // stopped the prompt partway. 0 for an exact cache hit, and for a group
+    // sample that cloned its predecessor's completed prompt. Summed over a
+    // request's results it is the prompt work that request did -- which is why
+    // the counter lives here instead of being inferred by the caller, who
+    // cannot see a decode-phase cancellation that still fed the whole prompt.
+    std::uint32_t prompt_fed = 0;
 };
 
 // Request-level timing and token counts for one /generate response. Prompt
@@ -156,6 +164,10 @@ struct ScoreResult {
     // token of each continuation is scored from prompt logits without a
     // forward; chunks that completed before a cancel still count.
     std::uint32_t forwarded_tokens = 0;
+    // Prompt tokens this result's own model calls forwarded, on the same terms
+    // as GenerateResult::prompt_fed. A batch's shared prompt prefill lands on
+    // the first result.
+    std::uint32_t prompt_fed = 0;
 
     // Sum in double, so callers see the same value the scorer accumulated.
     float total_logprob() const {
@@ -181,11 +193,23 @@ struct ScoreTimings {
     std::uint64_t scored_ns = 0;  // forward_all_logits time, no log-softmax
 };
 
-inline ScoreResult cancelled_score_result(std::uint64_t prefill_ns = 0) {
+inline ScoreResult cancelled_score_result(std::uint64_t prefill_ns = 0,
+                                          std::uint32_t prompt_fed = 0) {
     ScoreResult result;
     result.cancelled = true;
     result.prefill_ns = prefill_ns;
+    result.prompt_fed = prompt_fed;
     return result;
+}
+
+// Prompt tokens a request's results forwarded: the samples' own counts summed.
+// A group feeds its prompt once, so only the sample that ran the prefill
+// contributes; the padded results of a cancelled group contribute nothing.
+template <typename Result>
+inline std::uint32_t total_prompt_fed(const std::vector<Result>& results) {
+    std::uint32_t fed = 0;
+    for (const Result& result : results) fed += result.prompt_fed;
+    return fed;
 }
 
 inline const char* finish_reason_name(FinishReason reason) {
