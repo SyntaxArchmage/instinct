@@ -386,12 +386,16 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `503 too many connections` 并关闭（写超时有 1 s 上限，避免不读响应的 client 卡住
   accept loop），计入 `connections_rejected`；`/model` 的 `max_connections` 回报该值。
   keep-alive 空闲连接同样占用一个名额（它们仍持有一个线程）。`--idle-timeout-ms`
-  （默认 1000，0 表示关闭回收）控制"没有请求时最多占着名额多久"：每次等请求前先
-  用 `poll(fd, POLLIN, idle_timeout_ms)`——首个请求同样适用（只连不发也会占名额），
-  缓冲里已有 pipelined 请求时跳过；超时即关闭并回收。`/model` 的
-  `idle_timeout_ms` 回报该值，gate 断言"只连不发"与"请求后静默"两种连接都在
-  `idle_timeout_ms` + 1.5 s 内 EOF 且不再输出。这个超时只是**缓解**：
-  one-thread-per-connection 的结构性解法（单一 poll/epoll 读循环）见 OPEN。
+  （默认 1000，0 表示关闭回收）控制"没有请求时最多占着名额多久"：`idle_timeout_ms > 0`
+  时每次等请求前先 `poll(fd, POLLIN, idle_timeout_ms)`——首个请求同样适用（只连不发
+  也会占名额），缓冲里已有 pipelined 请求时跳过，超时即关闭并回收；为 0 时不 poll，
+  等待退回 socket 的 `SO_RCVTIMEO` 10 s。`poll` 的超时 0 语义是"立即返回"，所以关闭
+  回收的唯一正确写法就是不 poll：否则一个还没发字节的 client 会被直接断连。
+  `/model` 的 `idle_timeout_ms` 回报该值；gate 的 `idle_reclaim` leg 断言默认配置下
+  "只连不发"与"请求后静默"两种连接都在 `idle_timeout_ms` + 1.5 s 内 EOF 且不再输出，
+  `pending_request` leg 断言关闭回收时静默超过该值再发的 client 仍收到 `200`。
+  这个超时只是**缓解**：one-thread-per-connection 的结构性解法（单一 poll/epoll 读循环）
+  见 OPEN。
 - SIGINT/SIGTERM 通过 self-pipe 唤醒 accept loop：停止接受新连接；已 accept 的请求在
   queue 关闭前入队则会被 drain，关闭后入队返回 503。shutdown 期间把
   `server_stopping` 置位：`stop_reads()` 的本地 `SHUT_RD` 也会让 `poll` 报

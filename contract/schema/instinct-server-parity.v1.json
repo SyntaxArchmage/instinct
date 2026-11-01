@@ -12,7 +12,8 @@
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
     "server_identity", "keepalive", "stream_frame", "live_snapshot",
-    "rejection", "idle_reclaim", "chat", "interleaving", "mixed_traffic"
+    "rejection", "idle_reclaim", "pending_request", "chat", "interleaving",
+    "mixed_traffic"
   ],
   "properties": {
     "schema": {
@@ -394,6 +395,17 @@
         "idle_ms": {"type": "integer", "minimum": 0},
         "silent_ms": {"type": ["number", "null"], "minimum": 0},
         "after_request_ms": {"type": ["number", "null"], "minimum": 0},
+        "http_status": {"type": ["integer", "null"]},
+        "error": {"type": "string"}
+      }
+    },
+    "pending_request": {
+      "type": "object",
+      "description": "The inverse of idle_reclaim: with reclamation off (--idle-timeout-ms 0) a client that waits before sending must be answered, not hung up on",
+      "additionalProperties": false,
+      "required": ["status", "http_status"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
         "http_status": {"type": ["integer", "null"]},
         "error": {"type": "string"}
       }

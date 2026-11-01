@@ -1244,6 +1244,24 @@ class StreamFrameProbeTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class PendingRequestProbeTest(unittest.TestCase):
+    def run_probe(self, chunks):
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               return_value=FakeSocket(chunks)), \
+                mock.patch.object(server_parity.time, "sleep", return_value=None):
+            return server_parity.pending_request_probe(18181, 1000, 5.0)
+
+    def test_a_client_that_waits_is_answered(self):
+        # The header block is the frame boundary: the answer is keep-alive.
+        result, _ = self.run_probe([b"HTTP/1.1 200 OK\r\n\r\n"])
+        self.assertEqual(result["http_status"], 200)
+
+    def test_a_hang_up_before_the_request_fails(self):
+        # What polling with a zero timeout produced: EOF with no response.
+        _, passed = self.run_probe([b""])
+        self.assertFalse(passed)
+
+
 class IdleReclaimProbeTest(unittest.TestCase):
     def run_probe(self, silent_chunks, after_chunks, timeout_ms=1000):
         socks = [FakeSocket(silent_chunks), FakeSocket(after_chunks)]

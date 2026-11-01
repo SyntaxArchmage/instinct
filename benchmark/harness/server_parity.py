@@ -551,9 +551,7 @@ def idle_reclaim_probe(port: int, idle_timeout_ms: int,
             result["silent_ms"] = round(wait_for_close(sock), 1)
         with contextlib.closing(socket.create_connection(
                 ("127.0.0.1", port), timeout=probe_timeout)) as sock:
-            sock.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            head = read_socket(sock, until=b"\r\n\r\n")
-            result["http_status"] = response_status(head)
+            result["http_status"] = response_status(health_head(sock))
             result["after_request_ms"] = round(wait_for_close(sock), 1)
     except OSError as error:
         result.update(status="fail", error=transport_error(error))
@@ -562,6 +560,45 @@ def idle_reclaim_probe(port: int, idle_timeout_ms: int,
     passed = (result["http_status"] == 200
               and result["silent_ms"] <= limit
               and result["after_request_ms"] <= limit)
+    result["status"] = "pass" if passed else "fail"
+    return result, passed
+
+
+def health_head(sock: socket.socket) -> bytes:
+    """Send GET /health and read its header block.
+
+    The answer is keep-alive, so the header block is the frame boundary;
+    reading to EOF would wait for a close that never comes.
+    """
+    sock.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    return read_socket(sock, until=b"\r\n\r\n")
+
+
+# A client that connects and then waits before sending: the opposite shape
+# from idle_reclaim, which requires a silent connection to be dropped. The wait
+# outlasts the timeout the same server advertises by default, so an
+# implementation that reads "0" as "reclaim now" -- which polling with a zero
+# timeout does -- cannot pass by luck. Deriving the wait from `/model` rather
+# than a literal keeps that property if the default ever changes.
+PENDING_DELAY_SLACK_MS = 500
+
+
+def pending_request_probe(port: int, idle_timeout_ms: int,
+                          timeout_s: float) -> tuple[dict, bool]:
+    """A silent client is waited for, not hung up on, while reclamation is off."""
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    delay_s = (idle_timeout_ms + PENDING_DELAY_SLACK_MS) / 1000.0
+    result = {"http_status": None}
+    try:
+        with contextlib.closing(socket.create_connection(
+                ("127.0.0.1", port), timeout=probe_timeout)) as sock:
+            time.sleep(delay_s)
+            response = health_head(sock)
+    except OSError as error:
+        result.update(status="fail", error=transport_error(error))
+        return result, False
+    result["http_status"] = response_status(response)
+    passed = result["http_status"] == 200
     result["status"] = "pass" if passed else "fail"
     return result, passed
 
@@ -2431,6 +2468,18 @@ def main(argv=None) -> int:
                                       args.request_timeout_s, telemetry_stats)
         finally:
             bench.stop_server(process)
+        # Reclamation off must still wait for a client that has not sent yet,
+        # and answer it. Its own lifetime: the flag is a startup option, and
+        # the main lifetime's idle_reclaim leg asserts the opposite shape.
+        pending_port = bench.free_port()
+        pending_process, _ = bench.start_server(
+            server_command(pending_port, 1) + ["--idle-timeout-ms", "0"],
+            pending_port, args.startup_timeout_s, "instinct-server-")
+        try:
+            pending_result, pending_passed = pending_request_probe(
+                pending_port, idle_timeout_ms, args.request_timeout_s)
+        finally:
+            bench.stop_server(pending_process)
         # Interleaving needs two live sequences, which the default lifetime
         # (max_concurrency 1) deliberately does not have: a second lifetime
         # starts the same binary at 2. One extra model load, and the main
@@ -2527,6 +2576,7 @@ def main(argv=None) -> int:
         passed = passed and telemetry_passed
         passed = passed and connections_passed
         passed = passed and idle_passed
+        passed = passed and pending_passed
         passed = passed and keepalive_passed
         passed = passed and stream_frame_passed
         passed = passed and live_passed
@@ -2541,7 +2591,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v31",
+            "schema": "instinct-server-parity.v32",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -2578,6 +2628,7 @@ def main(argv=None) -> int:
         result["live_snapshot"] = live_result
         result["rejection"] = rejection_result
         result["idle_reclaim"] = idle_result
+        result["pending_request"] = pending_result
         result["chat"] = chat_result
         result["interleaving"] = interleave_result
         result["mixed_traffic"] = mixed_result
@@ -2669,6 +2720,9 @@ def main(argv=None) -> int:
           f"{expect_continue_result['status']}")
     print(f"  chat: im_start {chat_result['im_start_token']} "
           f"im_end {chat_result['im_end_token']} {chat_result['status']}")
+    print(f"  pending_request: idle {idle_timeout_ms} ms, waited "
+          f"{(idle_timeout_ms + PENDING_DELAY_SLACK_MS) / 1000.0:.1f} s -> "
+          f"{pending_result['http_status']} {pending_result['status']}")
     print(f"  idle_reclaim: {idle_result['idle_ms']} ms -> silent "
           f"{idle_result['silent_ms']} ms, after request "
           f"{idle_result['after_request_ms']} ms {idle_result['status']}")

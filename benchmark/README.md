@@ -411,7 +411,14 @@ kind 掉进别的 bucket 是这条 leg 独有的失败模式，对账等式本�
 idle-reclaim leg 发一个 `/health` 后**不再发请求**，要求连接在 `/model` 报告的
 `idle_timeout_ms`（默认 1000，外加 1.5 s slack）内以 EOF 关闭、且不再吐任何响应字节
 ——keep-alive 槽位持有线程、请求缓冲区和 `max_connections` 的一个名额，必须按配置
-回收，而不是拖到请求路径的 10 s 读超时。keep-alive leg 在同一条连接上按 `/generate → /score → /generate` 交叉发送，
+回收，而不是拖到请求路径的 10 s 读超时。
+
+它的反面 `pending_request` leg 用第二个 lifetime 起 `--idle-timeout-ms 0`（关闭回收）：
+连接后静默超过 `/model` 报告的 `idle_timeout_ms` 再发 `/health`，必须拿到 `200`。
+把 0 读成「立即回收」（`poll` 超时 0 的语义）的 server 会在这里失败，而不是在每个
+正常 client 上静默断连；等待时间由 `/model` 推导，所以默认值改了它也不会失去判别力。
+
+keep-alive leg 在同一条连接上按 `/generate → /score → /generate` 交叉发送，
 要求每个响应都带 `Content-Length`（否则下一个请求无法定位）、状态全 200、响应体
 非空——这既覆盖 HTTP/1.1 默认 keep-alive 的定帧，也覆盖「排队的 task 结束后 fd 被
 复用」。复用不是靠「没报错」推断的：leg 前后各读一次 `/stats`，按标准 `stats_record`

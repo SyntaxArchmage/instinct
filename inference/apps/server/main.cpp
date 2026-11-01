@@ -77,10 +77,15 @@ constexpr long kMaxConnectionsOption = 4096;
 constexpr long kMaxQueuedOption = kMaxConnectionsOption;
 // Idle timeout: how long a connection may hold its thread and one of the
 // connection slots without sending a request, before the slot is reclaimed.
-// 0 disables reclamation (the connection waits for the client or the read
-// timeout), so a deployment that cares about the slot count must not use it.
+// 0 disables reclamation (the connection waits for the client or the socket's
+// own read timeout), so a deployment that cares about the slot count must not
+// use it.
 constexpr int kDefaultIdleTimeoutMs = 1000;
 constexpr int kMaxIdleTimeoutMs = 3600000;
+// The socket read timeout, and the idle fallback when reclamation is off. A
+// silent connection still ends here, so a disabled idle timeout cannot park a
+// thread forever.
+constexpr int kReadTimeoutSeconds = 10;
 
 // SIGINT/SIGTERM wake the accept loop through a self-pipe (write is
 // async-signal-safe).
@@ -1686,7 +1691,7 @@ void handle_client(ClientConnection& client, const ModelT& model,
                    int idle_timeout_ms, TaskQueue* queue, ServerStats* stats) {
     const int fd = client.fd();
     timeval timeout{};
-    timeout.tv_sec = 10;
+    timeout.tv_sec = kReadTimeoutSeconds;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
     timeout.tv_sec = 30;
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
@@ -1703,8 +1708,9 @@ void handle_client(ClientConnection& client, const ModelT& model,
         // slot without sending anything; between requests (keep-alive) it
         // bounds the wait for the next one. Both are idle waits, so both use
         // the advertised timeout, and a pipelined request already in the
-        // buffer skips it entirely.
-        if (buffer.size() - offset == 0) {
+        // buffer skips it entirely. 0 disables reclamation: no poll deadline,
+        // so the socket's own read timeout is the only bound.
+        if (offset == buffer.size() && idle_timeout_ms > 0) {
             pollfd idle{fd, POLLIN, 0};
             const int ready = poll(&idle, 1, idle_timeout_ms);
             if (ready < 0) {
