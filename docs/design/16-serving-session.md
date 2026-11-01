@@ -523,7 +523,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   的 clone 数字），发生在 executor 线程的一次 `run_once` 中间，会顺带推迟其他 live
   sequence 的下一步。这是交错执行换取"不重复 prefill"的必然开销；block-level prefix
   cache 接线后（[11](11-prefill-forward.md) OPEN）才有机会省掉它。
-- `InterleavedResult::prompt_fed` 是这条 sequence 自己的 model 调用真正 forward 的 prompt
+- `InterleavedResult::prompt_fed` 是这条 request 自己的 model 调用真正 forward 的 prompt
   token 数；server 用它填 `prompt_n`，adopted 的 prefix 进 `cache_n`。prompt 未喂完就被
   取消时两者都报 0（`prompt_n + cache_n` 只有"整条"或"零"两种取值），时间照报。
 - driver 抛异常是唯一的"sequence 无法自己结束"的情况：`abort_live` 给所有活着的请求回

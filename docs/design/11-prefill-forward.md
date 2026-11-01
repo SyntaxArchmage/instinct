@@ -301,6 +301,18 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   clone 约 64 MiB KV + 159 MB GDN ≈ 223 MB D2D copy，仍然远低于重新 prefill；每次
   clone 会重新分配 per-state buffer 并发约 130 次 blocking copy，arena / async
   reuse 与 snapshot 一起留在 OPEN。prefix cache 可以直接复用该原语。
+- **prompt 恰好填满 context 时，「从 prompt 末尾 logits 采的那个 token 不占 KV」这条
+  规则有没有表达出来**？`has_work`/`advance_decode` 现在按「`prompt + generated` 必须
+  严格小于 context」判定，于是 `prompt == context` 的序列没有任何 decode 余量：交错
+  driver 在最后一个 prefill step 就以 `MaxTokens` 收尾、不带 token，而串行 driver 会
+  `Session::step` 采样一次（该 token 不 decode）；若这个采样不是终止 token，
+  `Session::step` 随后 `Model::decode` 会被 `Model::run` 以 `sequence exceeds
+  context_length` 拒绝，请求直接失败。也就是说这条边界的语义在两条 driver 上不一致，
+  而且串行侧对 `max_new_tokens > 1` 是硬失败。server 的 `validate_request` 用
+  `prompt_len + max_new_tokens > context` 先把这种请求拒成 400，所以线上看不到差异，
+  但 frontend 的两个入口不一致。正确的一侧应是「采样这一步不要求 KV、只有继续
+  decode 的 token 才要求」，即把上界改成 `prompt + generated + tokens - 1`；这属
+  scheduler 语义改动，M4 一并处理。
 - paged KV / block table 的**簿记层**已有 0→1（`inference/src/scheduler/kv_blocks.*`：
   定长 block 池、引用计数、`share_prefix` 序列分叉与 `truncate` 回退，带单测与
   scheduler 模块边界检查）；它不持有 KV 内存、不接模型。
@@ -321,6 +333,14 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   `prompt_offset + tokens` 比较得出，不需要额外标志位。
   has_work（prompt 未喂完，或 budget 与 context 都还有余量）只有一处定义，
   `work_for` 与结束判定共用，所以不存在占了 slot 却永远不可调度的序列。
+  `advance` 报告 outcome 的那一步顺手移除序列并把 block 回池，caller 只剩关 session
+  与回包；这是刻意的——留一个 finished-but-in-set 的序列对 `step()` 与所有上界都不可见，
+  它会永久占住一个 slot。`find(id)` 因此就是「这条序列还在不在」的唯一真值，caller
+  不需要自己记一遍是否已释放。
+  `advance` 返回 outcome 的那一步顺手把序列移除并把 block 回池，caller 只剩关
+  session 与回包的责任——这是刻意的：留一个 finished-but-in-set 的序列对 `step()`
+  与所有上界都不可见，它会永久占住一个 slot。`.find(id)` 因此也是「这条序列还在不在」
+  的唯一真值来源，caller 不需要自己记一遍是否已释放。
   它是 **serial chunk scheduler**，不是 batched：一次只有一个 sequence 的 forward。
   这是 M4 当前边界（backend 还不能服务一个 group），但 `step()` 的批量形态是将来
   continuous batching 的接缝。round-robin 公平的是 turn 不是工作量，prefill chunk

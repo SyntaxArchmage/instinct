@@ -66,6 +66,10 @@ struct InterleavedResult {
 // Tokens must be identical to the serial driver (generate_stream): chunking a
 // prompt does not change the KV it produces, so the logits at the end of the
 // prompt, and every greedy token after them, are the same. The test asserts it.
+// One request shape is outside that claim: a prompt that exactly fills the
+// context has no decode room in the scheduler, so it ends on its last prefill
+// step with no token, where the serial driver still samples one from the
+// prompt's logits (design 11 lists that divergence as OPEN).
 // Timings are likewise per sequence: prefill_ns and decode_ns count only the
 // completed calls made for that sequence, so a server can report prompt_ms /
 // predicted_ms unchanged even though other sequences ran in between. Serial's
@@ -296,7 +300,8 @@ public:
         // The scheduler's bound can end a sequence instead; it does so in the
         // call that booked the last reachable token.
         if (auto outcome = scheduler_->advance(*item, 1)) {
-            return end_sample(entry, *request, finish_reason_of(*outcome), finished);
+            return end_sample(entry, *request, finish_reason_of(*outcome),
+                              finished);
         }
         return InterleavedEvent::Progressed;
     }
@@ -461,11 +466,16 @@ private:
         request.prompt_fed += slot.prompt_fed;
         // The sequence leaves the driver before the scheduler is told: a caller
         // that reacts to the result (cancel, submit) must not find it still
-        // live, and a rehash of `sessions_` would invalidate `slot_entry`. The
-        // scheduler still owns the blocks, so nothing can reuse them before
-        // finish() below returns them.
+        // live, and a rehash of `sessions_` would invalidate `slot_entry`.
         sessions_.erase(slot_entry);
-        scheduler_->finish(sequence_id, outcome_of(reason));
+        // An `advance()` outcome means the scheduler already removed the
+        // sequence and returned its blocks in that same call, so only a sample
+        // the driver ended itself has anything left to release. Asking the
+        // scheduler is what makes the distinction: a live id is exactly one it
+        // has not released, and ids are never reused.
+        if (scheduler_->find(sequence_id) != nullptr) {
+            scheduler_->finish(sequence_id, outcome_of(reason));
+        }
         request.current = -1;
         request.results.push_back(std::move(result));
         // A cancelled or failed sample ends the request: the samples after it

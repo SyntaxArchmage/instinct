@@ -51,6 +51,7 @@
 - server auth/TLS（见 16）？
 - CPU thread pool 的线程数/affinity、多 Session admission，以及 attention/norm 并行与 SIMD 双路径（见 17）？
 - multi-session scheduler / CUDA admission / streaming backpressure（见 16）？
+- prompt 恰好填满 context 时「最后一次采样不占 KV」的语义（见 11）？
 - tokenizer / chat template 如何包裹 Session（见 16），以及 HF `tokenizers` C ABI +
   `tokenizer.json` 依赖何时批准（见 05）？
 - continuation scoring 的并行 batched scoring（见 18）？
