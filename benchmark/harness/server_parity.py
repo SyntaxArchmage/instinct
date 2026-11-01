@@ -707,6 +707,10 @@ MIXED_QUEUE_DEPTH = 8
 # Its own token range, inside the vocab: a prompt that hit another leg's cache
 # would turn this leg's prefill (and its window) into a clone.
 MIXED_PROMPT_START = 210000
+# The plain prompt is a *different* range: sharing a prefix with the long
+# prompt would make it a cache hit whose prefill is a clone, and the window
+# this leg samples would shrink to the clone.
+MIXED_PLAIN_PROMPT_START = 212000
 
 
 def mixed_traffic_probe(port: int, long_csv: str, plain_csv: str,
@@ -2405,7 +2409,7 @@ def main(argv=None) -> int:
         mixed_long = bench.token_csv(bench.range_prompt_tokens(
             MIXED_PROMPT_START, MIXED_LONG_TOKENS))
         mixed_short = bench.token_csv(bench.range_prompt_tokens(
-            MIXED_PROMPT_START, MIXED_PLAIN_TOKENS))
+            MIXED_PLAIN_PROMPT_START, MIXED_PLAIN_TOKENS))
         interleave_port = bench.free_port()
         interleave_process, _ = bench.start_server(
             server_command(interleave_port, INTERLEAVE_CONCURRENCY),
