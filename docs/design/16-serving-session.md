@@ -228,6 +228,18 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   warning 一次（深度不可达，但不是错误）。两者是静态声明，运行期读数
   只有 `/stats` 的 `queue_depth` / `active` 给得出；server parity gate 用一条把队列填满
   再拒绝的 leg 同时检查声明与读数（见 `benchmark/README.md` 的 server gate 一节）；
+  三个 per-request 上限是 server 的承诺，不是 client 可以自行假定的常数：server parity
+  gate 从 `/model` 读回它们（缺失或非正整数即失败），并用**这些值**构造边界 probe——
+  `n = max_samples + 1`、`continuation` 条数 = `max_score_continuations + 1`、
+  `timeout_ms = max_timeout_ms + 1`（`/generate` 与 `/score` 各一条），每条都要求
+  400 与错误串。同样从 `/model` 推导的还有 timeout leg 的「不会过期」正控制：
+  `min(60000, max_timeout_ms)`，否则一个合法地把 deadline 上限压低的 server 会让
+  `/generate` 与 `/score` 的控制各吃一个 400，而失败原因看起来与 cap 无关。
+  harness 只在 `server_bench` 自己的 CLI 里保留一份 `MAX_SCORE_CONTINUATIONS`
+  副本用于参数校验，gate 不持有这三个 per-request 上限的副本（CLI 侧
+  `MAX_CONNECTIONS_LIMIT` / `SERVER_MAX_QUEUED_LIMIT` 是另一回事：它们是本 harness
+  自己能接受的启动参数范围，不是 server 的承诺）。擅自改 cap 的 engine 会让 gate
+  失败，而不是让 harness 去测一个过期的数字。
   `chat`（`im_start_token` / `im_end_token`）。两个 id 由 chat template 模块自己
   解析（`resolve_chat_tokens`，按模板 emit 的同一组 literal 在 GGUF vocab 里做精确
   文本匹配），所以模板改动与 `/model` 不可能不一致。vocab 里没有这对 token 时两者

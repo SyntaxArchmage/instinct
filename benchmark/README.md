@@ -439,7 +439,11 @@ server 的 `--max-connections` 调整，`/model` 回报调整后的值；gate �
 队列与被拒请求，gate 在读完
 `/model` 后就以 usage error 退出，不会先跑完其余 leg 才失败。每个 case 同时
 断言 status 与 server 的 error message（避免更宽的 400 掩盖目标校验），响应体
-写入 readout；probe 用 10 s 短 timeout，若被错误受理也不会挂住整个 gate。这些
+写入 readout；probe 用 10 s 短 timeout，若被错误受理也不会挂住整个 gate。边界 probe
+的规模取自 `/model` 而不是 harness 里的常量：`n = max_samples + 1`、continuation 条数
+= `max_score_continuations + 1`、以及 `/generate` 与 `/score` 各一条
+`timeout_ms = max_timeout_ms + 1`；三个字段缺失或非正整数会让 gate 在读完 `/model`
+后以 regression 退出，从而钉住"server 承诺的上限就是它真正执行的上限"。这些
 拒绝都发生在 admission 之前，不改变 cache counters。另有两组确定性
 logit-processor 控制（`temperature=1` + `top_k=1`，穿过 truncation/softmax/
 draw）：以 greedy 首 token 为 forced，`logit_bias=<forced>:1000` 必须让两个

@@ -1109,12 +1109,17 @@ def evaluate_logit_processors(results: dict[str, GenerateSummary],
 TIMEOUT_PROMPT_TOKENS = 4096
 TIMEOUT_MAX_NEW_TOKENS = 8
 TIMEOUT_MS = 1
+# A deadline that cannot expire inside the probe, clamped to the server's
+# advertised `max_timeout_ms`: a server that legitimately caps deadlines lower
+# would answer 400 here, and this control would fail for a reason unrelated to
+# cancellation.
 TIMEOUT_OK_MS = 60000
 TIMEOUT_TRANSPORTS = (("nonstream", False), ("stream", True))
 
 
 def timeout_requests(port: int, tokens_csv: str, timeout_s: float,
-                     context_length: int) -> dict[str, GenerateSummary]:
+                     context_length: int,
+                     max_timeout_ms: int) -> dict[str, GenerateSummary]:
     # Keep the deadline probes bounded even if the server ignores deadlines.
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
     prompt_tokens = min(TIMEOUT_PROMPT_TOKENS,
@@ -1130,7 +1135,7 @@ def timeout_requests(port: int, tokens_csv: str, timeout_s: float,
     # reuses the parity prompt, which is already an exact cache hit.
     results["not_expired"] = server_generation(
         port, tokens_csv, TIMEOUT_MAX_NEW_TOKENS, probe_timeout,
-        extra=f"timeout_ms={TIMEOUT_OK_MS}")
+        extra=f"timeout_ms={min(TIMEOUT_OK_MS, max_timeout_ms)}")
     return results
 
 
@@ -1192,12 +1197,17 @@ def evaluate_timeout(results: dict[str, GenerateSummary],
 
 
 SCORE_TIMEOUT_CONTINUATION = (1, 2)
-SCORE_TIMEOUT_CASES = (("cancelled", TIMEOUT_MS),
-                       ("not_expired", TIMEOUT_OK_MS))
+SCORE_TIMEOUT_NAMES = ("cancelled", "not_expired")
 
 
-def score_timeout_requests(port: int, tokens_csv: str,
-                           timeout_s: float) -> dict[str, dict]:
+def score_timeout_cases(max_timeout_ms: int) -> dict[str, int]:
+    """The expired deadline and an unexpiring control under the server's cap."""
+    return dict(zip(SCORE_TIMEOUT_NAMES,
+                    (TIMEOUT_MS, min(TIMEOUT_OK_MS, max_timeout_ms))))
+
+
+def score_timeout_requests(port: int, tokens_csv: str, timeout_s: float,
+                           max_timeout_ms: int) -> dict[str, dict]:
     # Both probes reuse the parity prompt (an exact cache hit); only the
     # deadline differs, so the pair is matched.
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
@@ -1205,7 +1215,7 @@ def score_timeout_requests(port: int, tokens_csv: str,
     return {
         name: score_request(port, tokens_csv, [continuation], probe_timeout,
                             timeout_ms=deadline_ms)
-        for name, deadline_ms in SCORE_TIMEOUT_CASES
+        for name, deadline_ms in score_timeout_cases(max_timeout_ms).items()
     }
 
 
@@ -1228,8 +1238,8 @@ def evaluate_score_timeout(results: dict[str, dict], stats_before: dict,
         and len(control_logprobs) == len(SCORE_TIMEOUT_CONTINUATION)
         and control_timings.get("scored_n") == len(control_logprobs))
     expected_stats = {"score_cancelled": 1,
-                      "scores": len(SCORE_TIMEOUT_CASES),
-                      "score_completed": len(SCORE_TIMEOUT_CASES) - 1}
+                      "scores": len(SCORE_TIMEOUT_NAMES),
+                      "score_completed": len(SCORE_TIMEOUT_NAMES) - 1}
     stats, stats_passed = stats_record(stats_before, stats_after, expected_stats)
     passed = cancelled_ok and control_ok and stats_passed
     return {
@@ -1542,6 +1552,18 @@ def max_connections_value(text: str) -> int:
     return value
 
 
+def positive_cap(model: dict, key: str) -> int | None:
+    """A `/model` cap that must be a positive integer, or None if malformed."""
+    value = model.get(key)
+    return value if type(value) is int and value > 0 else None
+
+
+def malformed_caps(named: dict) -> list[str]:
+    """One message per cap /model did not advertise as a positive integer."""
+    return [f"/model {key} is not a positive integer"
+            for key, value in named.items() if value is None]
+
+
 def advertised_caps(model: dict) -> tuple[dict, list[str]]:
     """The caps `/model` advertises, split into transport and executor shape.
 
@@ -1550,14 +1572,26 @@ def advertised_caps(model: dict) -> tuple[dict, list[str]]:
     malformed value is a contract violation the caller reports on the leg that
     needs it, not a reason to drop the whole readout.
     """
-    caps = {"transport": model.get("max_connections"),
-            "executor": {"max_concurrency": model.get("max_concurrency"),
-                         "max_queued": model.get("max_queued")}}
-    errors = [f"/model {key} is not a positive integer"
-              for key, value in (("max_connections", caps["transport"]),
-                                 *caps["executor"].items())
-              if type(value) is not int or value <= 0]
-    return caps, errors
+    transport = positive_cap(model, "max_connections")
+    executor = {"max_concurrency": positive_cap(model, "max_concurrency"),
+                "max_queued": positive_cap(model, "max_queued")}
+    return ({"transport": transport, "executor": executor},
+            malformed_caps({"max_connections": transport, **executor}))
+
+
+def advertised_limits(model: dict) -> tuple[dict, list[str]]:
+    """The per-request validation limits `/model` advertises.
+
+    Separate from the capacity caps: exceeding one is a 400 on the request, not
+    a 503 or a refused socket. The gate sizes its boundary probes from these
+    numbers, so a server that enforces a limit it does not advertise -- or
+    advertises one it does not enforce -- fails here instead of the harness
+    quietly testing its own copy of the constants.
+    """
+    limits = {key: positive_cap(model, key)
+              for key in ("max_samples", "max_score_continuations",
+                          "max_timeout_ms")}
+    return limits, malformed_caps(limits)
 
 
 def evaluate_rejection(caps: dict, fill_depth: int, sampled_active: int,
@@ -1851,16 +1885,20 @@ def evaluate_disconnect(probe: dict, stats_before: dict,
     }, passed
 
 
-def error_checks(vocab: int, context_length: int) -> tuple:
+def error_checks(vocab: int, context_length: int, limits: dict) -> tuple:
     prompt = bench.token_csv([1, 2])
     base = f"/generate?{bench.generate_body(prompt, 1, 1)}"
     no_temperature = f"/generate?{bench.generate_body(prompt, 1, 2)}"
     too_many_samples = bench.generate_body(
-        prompt, 1, bench.MAX_GENERATE_SAMPLES + 1, temperature=1.0)
+        prompt, 1, limits["max_samples"] + 1, temperature=1.0)
     non_greedy_speculative = bench.generate_body(
         prompt, 1, 1, temperature=1.0, speculative=True)
     too_many_continuations = bench.score_body(
-        "1", ["3,4"] * (bench.MAX_SCORE_CONTINUATIONS + 1))
+        "1", ["3,4"] * (limits["max_score_continuations"] + 1))
+    # One millisecond past the advertised deadline cap: /generate and /score
+    # share the grammar, so both must refuse rather than run with a deadline
+    # the server cannot honour.
+    past_timeout_cap = limits["max_timeout_ms"] + 1
     # (case, path, POST body (None = GET), expected status, error substring).
     # All rejections happen before admission, so they must not disturb the
     # cache counters.
@@ -1902,6 +1940,13 @@ def error_checks(vocab: int, context_length: int) -> tuple:
         ("score-continuation-out-of-vocab",
          f"/score?{bench.score_body('1', [str(vocab)])}", None, 400,
          "continuation token is out of range"),
+        ("timeout-over-cap",
+         "/generate?" + bench.generate_body(prompt, 1, 1,
+                                            timeout_ms=past_timeout_cap),
+         None, 400, "invalid timeout_ms"),
+        ("score-timeout-over-cap",
+         f"/score?{bench.score_body('1', ['2'], timeout_ms=past_timeout_cap)}",
+         None, 400, "invalid timeout_ms"),
     )
 
 
@@ -1921,14 +1966,14 @@ def transport_error(error: OSError) -> str:
 
 
 def error_requests(port: int, timeout_s: float, vocab: int,
-                   context_length: int) -> list[dict]:
+                   context_length: int, limits: dict) -> list[dict]:
     # Rejection probes are parse-path only; a short timeout bounds a probe that
     # is wrongly admitted instead of hanging the gate for the full request
     # budget.
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
     results = []
     for name, path, body, expected, expected_error in error_checks(
-            vocab, context_length):
+            vocab, context_length, limits):
         try:
             status, response = bench.http_request(
                 f"http://127.0.0.1:{port}{path}", probe_timeout, body)
@@ -2311,10 +2356,12 @@ def main(argv=None) -> int:
         try:
             model_info = server_model_info(port, args.request_timeout_s)
             caps, cap_errors = advertised_caps(model_info)
+            limits, limit_errors = advertised_limits(model_info)
             # These are configuration facts, so they are checked once, before
             # any probe runs; every later request is sized against them.
-            if cap_errors:
-                bench.fail("; ".join(cap_errors), bench.EXIT_REGRESSION)
+            if cap_errors or limit_errors:
+                bench.fail("; ".join(cap_errors + limit_errors),
+                           bench.EXIT_REGRESSION)
             # One socket per running sequence, one per queued task, and the
             # one that must be refused.
             needed = (caps["executor"]["max_queued"]
@@ -2374,7 +2421,7 @@ def main(argv=None) -> int:
                                               args.request_timeout_s)
             error_result, error_passed = evaluate_errors(
                 error_requests(port, args.request_timeout_s, vocab,
-                               context_length) + body_limits)
+                               context_length, limits) + body_limits)
             if large_prompt is not None:
                 error_passed = (error_passed
                                 and large_prompt["status"] == "pass")
@@ -2398,9 +2445,11 @@ def main(argv=None) -> int:
             # parity prompt (as a prefix) and must not disturb the cache
             # accounting; their own telemetry is checked by a second snapshot.
             timeout = timeout_requests(
-                port, tokens_csv, args.request_timeout_s, context_length)
+                port, tokens_csv, args.request_timeout_s, context_length,
+                limits["max_timeout_ms"])
             score_timeout = score_timeout_requests(
-                port, tokens_csv, args.request_timeout_s)
+                port, tokens_csv, args.request_timeout_s,
+                limits["max_timeout_ms"])
             timeout_stats = read_stats(port, args.request_timeout_s)
             timeout_result, timeout_passed = evaluate_timeout(
                 timeout, cache_stats, timeout_stats)

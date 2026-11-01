@@ -14,6 +14,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 import server_parity  # noqa: E402
 
+# A complete, valid `/model` limits block. Tests that only care about shape
+# pass this; the boundary-probe tests below pass their own numbers.
+LIMITS = {"max_samples": 16, "max_score_continuations": 16,
+          "max_timeout_ms": 86400000}
+
 
 def fake_cli(directory: str) -> Path:
     path = Path(directory) / "fake-cli"
@@ -338,7 +343,7 @@ class TimeoutRequestsTest(unittest.TestCase):
         with mock.patch.object(server_parity, "server_generation",
                                return_value=result) as request:
             results = server_parity.timeout_requests(
-                18181, "1,2", 5.0, 4096)
+                18181, "1,2", 5.0, 4096, LIMITS["max_timeout_ms"])
         self.assertEqual(sorted(results), ["nonstream", "not_expired",
                                           "stream"])
         self.assertEqual(len(request.call_args_list), 3)
@@ -402,7 +407,7 @@ class ScoreTimeoutRequestsTest(unittest.TestCase):
         with mock.patch.object(server_parity, "score_request",
                                return_value=payload) as request:
             results = server_parity.score_timeout_requests(
-                18181, "1,2", 5.0)
+                18181, "1,2", 5.0, LIMITS["max_timeout_ms"])
         self.assertEqual(sorted(results), ["cancelled", "not_expired"])
         self.assertEqual(len(request.call_args_list), 2)
         cancelled = request.call_args_list[0]
@@ -411,8 +416,17 @@ class ScoreTimeoutRequestsTest(unittest.TestCase):
                          server_parity.TIMEOUT_MS)
         control = request.call_args_list[1]
         self.assertEqual(control.args[1], "1,2")
+        # The unexpiring control never exceeds the advertised deadline cap: a
+        # server that caps deadlines lower must still answer it, or the leg
+        # would fail for a reason unrelated to cancellation.
         self.assertEqual(control.kwargs["timeout_ms"],
                          server_parity.TIMEOUT_OK_MS)
+
+    def test_control_is_clamped_to_the_advertised_cap(self):
+        with mock.patch.object(server_parity, "score_request",
+                               return_value={}) as request:
+            server_parity.score_timeout_requests(18181, "1,2", 5.0, 4000)
+        self.assertEqual(request.call_args_list[1].kwargs["timeout_ms"], 4000)
 
 
 class EvaluateScoreTimeoutTest(unittest.TestCase):
@@ -705,15 +719,47 @@ class PrefixHitTest(unittest.TestCase):
 
 class ErrorChecksTest(unittest.TestCase):
     def test_case_set_is_stable(self):
-        checks = server_parity.error_checks(100, 4096)
+        checks = server_parity.error_checks(100, 4096, LIMITS)
         names = [check[0] for check in checks]
         self.assertEqual(len(names), len(set(names)))
         self.assertIn("post-health", names)
         self.assertIn("score-too-many-continuations", names)
         self.assertIn("prompt-over-context", names)
+        self.assertIn("timeout-over-cap", names)
+        self.assertIn("score-timeout-over-cap", names)
         for _, _, _, expected, message in checks:
             self.assertIn(expected, (400, 404, 405))
             self.assertTrue(message)
+
+    def test_boundary_probes_follow_the_advertised_limits(self):
+        # A server that advertises a different cap must be probed at *its* cap;
+        # sizing them from a constant in this repo would test the harness's
+        # copy of the number instead of the server's promise.
+        checks = {check[0]: check[1] for check in
+                  server_parity.error_checks(100, 4096, {
+                      "max_samples": 3, "max_score_continuations": 2,
+                      "max_timeout_ms": 500})}
+        self.assertIn("&n=4", checks["too-many-samples"])
+        self.assertEqual(checks["score-too-many-continuations"].count(
+            "continuation="), 3)
+        self.assertTrue(checks["timeout-over-cap"].endswith("timeout_ms=501"))
+        self.assertTrue(
+            checks["score-timeout-over-cap"].endswith("timeout_ms=501"))
+
+
+class AdvertisedLimitsTest(unittest.TestCase):
+    def test_limits_are_read_verbatim(self):
+        limits, errors = server_parity.advertised_limits({
+            "max_samples": 16, "max_score_continuations": 16,
+            "max_timeout_ms": 86400000})
+        self.assertEqual(errors, [])
+        self.assertEqual(limits, LIMITS)
+
+    def test_malformed_limits_are_reported(self):
+        limits, errors = server_parity.advertised_limits(
+            {"max_samples": 0, "max_score_continuations": True})
+        self.assertIsNone(limits["max_timeout_ms"])
+        self.assertEqual(len(errors), 3)
 
 
 class ResponseStatusTest(unittest.TestCase):
@@ -1368,16 +1414,17 @@ class ErrorRequestsTest(unittest.TestCase):
     def test_transport_error_recorded(self):
         with mock.patch.object(bench, "http_request",
                                side_effect=TimeoutError("slow")):
-            results = server_parity.error_requests(18181, 600.0, 100, 4096)
-        self.assertEqual(len(results), len(server_parity.error_checks(100,
-                                                                    4096)))
+            results = server_parity.error_requests(18181, 600.0, 100, 4096,
+                                                   LIMITS)
+        self.assertEqual(len(results), len(server_parity.error_checks(
+            100, 4096, LIMITS)))
         self.assertIsNone(results[0]["http_status"])
         self.assertIn("transport error", results[0]["body"])
 
     def test_short_probe_timeout(self):
         with mock.patch.object(bench, "http_request",
                                return_value=(400, b"x")) as request:
-            server_parity.error_requests(18181, 600.0, 100, 4096)
+            server_parity.error_requests(18181, 600.0, 100, 4096, LIMITS)
         self.assertEqual(request.call_args.args[1], 10.0)
 
 

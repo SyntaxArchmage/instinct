@@ -1047,8 +1047,10 @@ def validate_score(entry_id, score) -> None:
 # CLI flags) derive their names from this tuple.
 SAMPLING_KEYS = ("top_k", "top_p", "min_p", "typical_p")
 
-# Mirrors kMaxGenerateSamples / kMaxScoreContinuations in frontend/types.h.
-MAX_GENERATE_SAMPLES = 16
+# Mirrors kMaxScoreContinuations in frontend/types.h for server_bench's own
+# --continuations bound. The server parity gate does not use this copy: it
+# sizes its boundary probes from /model, so an engine that changes the cap
+# fails the gate instead of the harness silently testing a stale number.
 MAX_SCORE_CONTINUATIONS = 16
 
 
@@ -1144,6 +1146,7 @@ def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
                   temperature: float = 0.0,
                   seed: int | None = None,
                   stop: str | None = None,
+                  timeout_ms: int | None = None,
                   sampling: dict | None = None) -> str:
     body = (f"tokens={tokens_csv}&max_new_tokens={max_new_tokens}"
             f"&temperature={temperature:g}&n={samples}")
@@ -1153,6 +1156,8 @@ def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
         body += f"&eos={eos}"
     if stop is not None:
         body += f"&stop={stop}"
+    if timeout_ms is not None:
+        body += f"&timeout_ms={timeout_ms}"
     if stream:
         body += "&stream=1"
     if speculative:
