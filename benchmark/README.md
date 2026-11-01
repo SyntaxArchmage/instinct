@@ -428,7 +428,10 @@ interim-response leg 先只发 headers（`Expect: 100-continue`），断言
 server 在 body 之前回 `100`，再补发 body 并断言 `200` + `finish_reason=max_tokens`；
 未知 `Expect` 值断言 `417`。另有一个连接上限 leg：按 `/model` 的 `max_connections` 开满空闲
 连接，再多开一条，断言它拿到 `503 too many connections` 后立即 EOF（不再接受新
-线程），并读 leg 前后的 `/stats` 断言 `connections_rejected` 恰好 +1。随后释放全部
+线程），并读 leg 前后的 `/stats` 断言 `connections_rejected` 至少 +1。恰好 +1 断言不了：先前
+那条 `/stats` 连接可能仍占着名额（handler thread 在响应后才异步注销），被拒的可能是某条
+fill socket；两种情况 accept loop 都记了这次拒绝。计数在写出 `503` 之前自增，探针返回后
+读一次即可。随后释放全部
 连接，让后面的 telemetry / shutdown leg 从干净状态开始。上限本身可用
 server 的 `--max-connections` 调整，`/model` 回报调整后的值；gate 只在 operator 给了
 `--max-connections` 时才传同一档，并回读 `/model` 校验。`max_connections` 低于

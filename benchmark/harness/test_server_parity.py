@@ -784,24 +784,18 @@ REFUSED = (b"HTTP/1.1 503 Service Unavailable\r\n\r\n"
 
 
 class ConnectionLimitProbeTest(unittest.TestCase):
-    def run_probe(self, extra_reply, refused_delta=1):
+    def run_probe(self, extra_reply):
         held = [FakeSocket([]) for _ in range(4)]
         extra = FakeSocket([extra_reply])
-        stats = ({"connections_rejected": 0},
-                 {"connections_rejected": refused_delta})
         with mock.patch.object(server_parity.socket, "create_connection",
-                               side_effect=held + [extra]), \
-                mock.patch.object(server_parity, "read_stats",
-                                  side_effect=stats):
+                               side_effect=held + [extra]):
             result, passed = server_parity.connection_limit_probe(18181, 4, 5.0)
         return held, result, passed
 
-    def test_over_cap_is_refused_and_counted(self):
+    def test_over_cap_is_refused(self):
         held, result, passed = self.run_probe(REFUSED)
         self.assertTrue(passed)
-        # The delta is the reason the verdict passes; nothing else in the
-        # readout would show the refusal was recorded.
-        self.assertEqual(result["stats"]["connections_rejected_delta"], 1)
+        self.assertEqual(result["http_status"], 503)
         # A silent held socket would be reclaimed by the idle timeout and free
         # the slot, so the probe occupies each one with a partial request.
         self.assertTrue(all(sock.sent for sock in held))
@@ -813,12 +807,30 @@ class ConnectionLimitProbeTest(unittest.TestCase):
         self.assertFalse(passed)
         self.assertEqual(result["max_connections"], 4)
 
+
+class EvaluateConnectionCountTest(unittest.TestCase):
+    def test_the_refusal_is_counted(self):
+        stats, passed = server_parity.evaluate_connection_count(
+            {"connections_rejected": 0}, {"connections_rejected": 1})
+        self.assertTrue(passed)
+        self.assertEqual(stats["connections_rejected_delta"], 1)
+
+    def test_an_extra_rejection_still_counts(self):
+        # A handler thread from before the fill can still hold its slot, so the
+        # refused socket may be a fill socket and the delta two. The leg is
+        # about the count moving at all, not about which socket moved it.
+        stats, passed = server_parity.evaluate_connection_count(
+            {"connections_rejected": 0}, {"connections_rejected": 2})
+        self.assertTrue(passed)
+        self.assertEqual(stats["connections_rejected_delta"], 2)
+
     def test_uncounted_refusal_fails(self):
         # The 503 is there, but the accept loop never recorded it: /stats would
         # tell an operator nothing was refused.
-        _, result, passed = self.run_probe(REFUSED, refused_delta=0)
+        stats, passed = server_parity.evaluate_connection_count(
+            {"connections_rejected": 0}, {"connections_rejected": 0})
         self.assertFalse(passed)
-        self.assertEqual(result["stats"]["connections_rejected_delta"], 0)
+        self.assertEqual(stats["connections_rejected_delta"], 0)
 
 
 class ExpectContinueProbeTest(unittest.TestCase):

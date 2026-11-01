@@ -301,7 +301,9 @@ def make_server_artifact(**overrides):
         "connections": {"status": "pass", "max_connections": 128,
                         "http_status": 503, "body": "too many connections\n",
                         "stats": {"status": "pass",
-                                  "connections_rejected_delta": 1}},
+                                  # The fixture pins the at-least-one claim,
+                                  # not the count the server happens to make.
+                                  "connections_rejected_delta": 2}},
         "server_identity": {"status": "pass", "commit": "e" * 40,
                             "dirty": False},
         "live_snapshot": {"status": "pass", "samples": 12, "in_flight": 9,

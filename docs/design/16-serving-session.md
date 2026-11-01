@@ -387,8 +387,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `503 too many connections` 并关闭（写超时有 1 s 上限，避免不读响应的 client 卡住
   accept loop），计入 `connections_rejected`；`/model` 的 `max_connections` 回报该值。
   gate 的连接上限 leg 断言多开的那一条拿到 `503` 并立即 EOF，且前后两次 `/stats` 之间
-  `connections_rejected` 恰好 +1（见 `benchmark/README.md` 的 server gate 一节）。两次读数
-  必须在填满配额之前与之后取：配额占满时，连 `/stats` 自己都会被拒。
+  `connections_rejected` 至少 +1（见 `benchmark/README.md` 的 server gate 一节）。为什么
+  不是恰好 +1：handler thread 在写完响应后才异步注销自己，所以填满配额时，先前那条读完
+  `/stats` 的连接可能仍占着名额，被拒的可能是某一条 fill socket 而不是超出配额的那一条；
+  两种情况下 accept loop 都记下了这次拒绝，而这正是单独一个 `503` 无法证明的事实。
+  两次读数必须在填满配额之前与之后取：配额占满时，连 `/stats` 自己都会被拒。计数在
+  accept loop 写出 `503` 之前就已自增，所以探针返回后读一次就够，不需要轮询。
   keep-alive 空闲连接同样占用一个名额（它们仍持有一个线程）。`--idle-timeout-ms`
   （默认 1000，0 表示关闭回收）控制"没有请求时最多占着名额多久"：`idle_timeout_ms > 0`
   时每次等请求前先 `poll(fd, POLLIN, idle_timeout_ms)`——首个请求同样适用（只连不发

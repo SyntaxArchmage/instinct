@@ -1469,16 +1469,13 @@ def connection_limit_probe(port: int, max_connections: int,
     """Fill the connection cap, then require the next connection to be refused.
 
     The server refuses rather than grows, and releasing every socket here
-    means the next leg starts from a clean connection count. The counters are
-    read around the fill, never during it: with every slot taken, the read
-    itself would be the refusal.
+    means the next leg starts from a clean connection count. Whether the
+    refusal was *counted* is the caller's measurement: `/stats` can only be
+    read around the fill, never during it, because with every slot taken the
+    read itself would be the refusal.
     """
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
-    result = {"max_connections": max_connections,
-              # The schema requires this block on every path, a transport
-              # failure included; the verdict below fills it in.
-              "stats": {"status": "fail", "connections_rejected_delta": 0}}
-    before = read_stats(port, probe_timeout)
+    result = {"max_connections": max_connections}
     try:
         with contextlib.ExitStack() as stack:
             for _ in range(max_connections):
@@ -1496,18 +1493,27 @@ def connection_limit_probe(port: int, max_connections: int,
     except OSError as error:
         return {**result, "status": "fail", "http_status": None,
                 "error": transport_error(error)}, False
-    after = read_stats(port, probe_timeout)
-    stats, stats_passed = stats_record(
-        before, after, {"connections_rejected": 1})
     status = response_status(received)
-    passed = (status == 503
-              and b"too many connections" in received
-              and stats_passed)
+    passed = status == 503 and b"too many connections" in received
     result.update(http_status=status,
                   body=response_text(response_body(received)),
-                  stats=stats,
                   status="pass" if passed else "fail")
     return result, passed
+
+
+def evaluate_connection_count(before: dict, after: dict) -> tuple[dict, bool]:
+    """The refusal must be counted: at least one rejection in the window.
+
+    Exactly one is not claimed, and could not be: a handler thread from an
+    earlier connection may still hold its slot when the fill starts, so the
+    socket the server refuses can be a fill socket rather than the one past
+    the cap. Either way the accept loop counted the refusal this leg is about,
+    which is the fact a 503 alone cannot establish.
+    """
+    delta = after["connections_rejected"] - before["connections_rejected"]
+    passed = delta >= 1
+    return {"status": "pass" if passed else "fail",
+            "connections_rejected_delta": delta}, passed
 
 
 # Mirrors the server's own --max-connections bound: the gate opens cap+1
@@ -2435,8 +2441,21 @@ def main(argv=None) -> int:
             # require a 503 rather than an accepted thread per client. Runs
             # before the at-rest snapshot so its rejection is in that readout;
             # the snapshot cannot reuse prefix_stats, which predates the probe.
+            connections_before = read_stats(port, args.request_timeout_s)
             connections_result, connections_passed = connection_limit_probe(
                 port, caps["transport"], args.request_timeout_s)
+            # The accept loop counts the refusal before it writes the 503, so
+            # one read after the probe sees it; a rejection that landed on a
+            # fill socket instead is counted earlier still. A transport failure
+            # measured nothing, so no delta is reported.
+            if connections_result["http_status"] is not None:
+                connections_stats, connections_stats_passed = (
+                    evaluate_connection_count(
+                        connections_before,
+                        read_stats(port, args.request_timeout_s)))
+                connections_result["stats"] = connections_stats
+                connections_passed = (connections_passed
+                                      and connections_stats_passed)
             # /model advertises the executor's shape; filling its queue forces
             # both the scheduling readout and the refusal path. It drains every
             # socket it opens, so the at-rest snapshot after it still sees a
@@ -2757,11 +2776,11 @@ def main(argv=None) -> int:
           f"content_length={keepalive_result['content_length']} "
           f"reuses={keepalive_result['stats']['requests_reused_delta']} "
           f"{keepalive_result['status']}")
+    rejected = (connections_result.get("stats") or {}).get(
+        "connections_rejected_delta")
     print(f"  connections: cap {connections_result['max_connections']} "
           f"over={connections_result['http_status']} "
-          f"rejected "
-          f"{connections_result['stats']['connections_rejected_delta']} "
-          f"{connections_result['status']}")
+          f"rejected {rejected} {connections_result['status']}")
     print(f"  rejection: queued {rejection_result['fill_depth']}/"
           f"{rejection_result['max_queued']} active "
           f"{rejection_result['sampled_active']}/"

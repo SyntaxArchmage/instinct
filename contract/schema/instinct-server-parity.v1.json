@@ -529,7 +529,7 @@
       "type": "object",
       "description": "The bounded connection count: one request past the cap must be refused, not accepted, and the refusal must be counted in connections_rejected",
       "additionalProperties": false,
-      "required": ["status", "max_connections", "stats"],
+      "required": ["status", "max_connections"],
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "max_connections": {"type": "integer", "minimum": 1},
@@ -537,6 +537,7 @@
         "body": {"type": "string"},
         "stats": {
           "type": "object",
+          "description": "Counter delta the leg produced: the refusal must be recorded, not merely answered. Absent when the transport failed, since nothing was measured",
           "additionalProperties": false,
           "required": ["status", "connections_rejected_delta"],
           "properties": {
