@@ -1035,6 +1035,74 @@ class RejectionTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class InterleavingTest(unittest.TestCase):
+    """The leg must fail on a serial executor, not just pass on a parallel one."""
+
+    LONG = [11, 12]
+    SHORT = [21, 22]
+
+    @staticmethod
+    def reply(tokens=(), finish="max_tokens"):
+        body = (b'{"tokens":[' + b",".join(str(t).encode() for t in tokens) +
+                b'],"finish_reason":"' + finish.encode() + b'"}')
+        return b"HTTP/1.1 200 OK\r\n\r\n" + body
+
+    @staticmethod
+    def stream(tokens):
+        return b"".join(
+            b'data: {"token":%d,"done":false}\n\n' % token
+            for token in tokens) + b'data: {"finish_reason":"max_tokens"}\n\n'
+
+    def evaluate(self, *, ttft=0.05, peak_active=2, long_tokens=None,
+                 short_tokens=None, concurrency=2):
+        probe = {
+            "streams": {
+                "long": self.reply(self.LONG if long_tokens is None
+                                   else long_tokens),
+                "short": self.stream(self.SHORT if short_tokens is None
+                                     else short_tokens),
+            },
+            "ttft_s": ttft, "peak_active": peak_active, "long_s": 0.9,
+        }
+        return server_parity.evaluate_interleaving(
+            probe, concurrency, {"long": self.LONG, "short": self.SHORT})
+
+    def test_interleaved_streams_pass(self):
+        result, passed = self.evaluate()
+        self.assertTrue(passed)
+        self.assertEqual(result["ttft_ms"], 50.0)
+        self.assertTrue(result["long_still_running"])
+
+    def test_a_short_request_that_never_answered_in_the_window_fails(self):
+        # Serial execution answers the long request first: no first token
+        # inside its lifetime, so the leg must fail even though both streams
+        # match.
+        result, passed = self.evaluate(ttft=None, peak_active=1)
+        self.assertFalse(passed)
+        self.assertFalse(result["long_still_running"])
+        self.assertIsNone(result["ttft_ms"])
+
+    def test_a_queued_short_request_fails_the_gauge(self):
+        # `active` never reaching the cap means only one sequence was live:
+        # the request was queued, not interleaved.
+        _, passed = self.evaluate(peak_active=1)
+        self.assertFalse(passed)
+
+    def test_changed_tokens_fail(self):
+        _, passed = self.evaluate(short_tokens=[21])
+        self.assertFalse(passed)
+
+    def test_a_failed_long_stream_fails(self):
+        probe_reply = (b"HTTP/1.1 500 Internal Server Error\r\n\r\n"
+                       b'{"tokens":[11,12],"finish_reason":"max_tokens"}')
+        probe = {"streams": {"long": probe_reply,
+                             "short": self.stream(self.SHORT)},
+                 "ttft_s": 0.05, "peak_active": 2, "long_s": 0.9}
+        _, passed = server_parity.evaluate_interleaving(
+            probe, 2, {"long": self.LONG, "short": self.SHORT})
+        self.assertFalse(passed)
+
+
 class StreamFrameProbeTest(unittest.TestCase):
     @staticmethod
     def handler(content_type="text/event-stream", connection="close",

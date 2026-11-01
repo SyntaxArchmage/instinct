@@ -385,6 +385,15 @@ task）。填满后先轮询到
 `queue_rejected` 是对账等式的一个操作数：没有这条 leg，被拒绝的请求既不在
 `completed` 里，也从未被真正触发过，而 `max_concurrency`（`--max-concurrency`，默认 1）
 / `max_queued`（源码常量 16）就只是两个改了也不会有人知道的数。
+interleaving leg 是「同时跑两条 sequence」的 HTTP 侧校验，需要**第二次 server
+生命周期**：默认 `max_concurrency=1` 故意的没有并发，所以 gate 用同一个 binary 另起
+一个 `--max-concurrency 2`，先发一条 256-token 的 non-stream 请求并等它被
+`step()` 选中，再在旁边发一条 8-token 的 SSE 请求。它同时钉住三件事：短请求的首
+token 在长请求的响应可读之前到达（串行 executor 永远按到达顺序回包，做不到这一
+点）、这期间 `/stats.active` 达到声明的 cap（`queue_depth` 分不出"排队"和"在跑"）、
+两条流都等于各自 prompt 的 CLI greedy dump（切分 prompt 改变谁先跑，不改变算出来的
+token）。短请求的**总**延迟仍可能长于首 token——round-robin 公平的是 turn 不是
+工作量，这条 leg 只断言这个策略真正承诺的东西。
 idle-reclaim leg 发一个 `/health` 后**不再发请求**，要求连接在 `/model` 报告的
 `idle_timeout_ms`（默认 1000，外加 1.5 s slack）内以 EOF 关闭、且不再吐任何响应字节
 ——keep-alive 槽位持有线程、请求缓冲区和 `max_connections` 的一个名额，必须按配置

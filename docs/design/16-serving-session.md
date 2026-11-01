@@ -468,7 +468,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `run_once`）→ `finish`（写响应、放 writer）。**admission 必须在 executor 线程发生**，
   否则连接线程无法在池满时同步回 503。
 - `max_concurrency` = `AdmissionLimits::max_sequences`，是 operator 的配置而不是源码常量；
-  `/model` 如实上报，server gate 的 rejection leg 按该值填满队列。
+  `/model` 如实上报，server gate 的 rejection leg 按该值填满队列，另有 interleaving
+  leg 用第二次生命周期（`--max-concurrency 2`）断言「短请求的首 token 在长请求还在
+  decode 时到达、`active` 达到 cap、两条流都等于各自的 CLI greedy dump」——这条
+  leg 在 `max_concurrency = 1` 上必失败，所以它钉的是并发本身，不是它的声明。
 - 「谁现在能跑」由 scheduler 决定，不由 TaskQueue 的 FIFO 顺序决定。TaskQueue 退化为
   一个 admission 队列：满了就 503，装在里面的 task 等 executor 有空位。
 

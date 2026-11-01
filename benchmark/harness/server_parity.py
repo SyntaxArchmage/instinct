@@ -597,6 +597,103 @@ def stream_frame_probe(port: int, tokens_csv: str,
     return result, passed
 
 
+def sse_tokens(received: bytes) -> list[int]:
+    """The token IDs a streamed /generate reported, in emission order."""
+    tokens: list[int] = []
+    for line in received.splitlines():
+        if not line.startswith(b"data:"):
+            continue
+        payload = bench.parse_json_body(line[5:].strip(), "SSE event")
+        if "token" in payload:
+            tokens.append(payload["token"])
+    return tokens
+
+
+def interleaving_probe(port: int, long_csv: str, short_csv: str,
+                       timeout_s: float) -> dict:
+    """A short request answers while a long one is still decoding.
+
+    `--max-concurrency` exists so a long prompt stops holding the model while a
+    short request waits. The probe admits the long request, waits for it to be
+    admitted, then streams the short one beside it: the executor's own `active`
+    gauge must reach the cap during the overlap, the short stream's first token
+    must arrive before the long response is readable, and both streams must
+    produce their CLI reference tokens. A serial executor fails the first two
+    -- it answers in arrival order and never has two sequences.
+
+    Round-robin equalizes turns, not work, so the short request's *total*
+    latency still trails long prefill chunks; that is the current policy, and
+    this leg claims only what the policy promises.
+    """
+    long_body = bench.parity_generate_body(long_csv, INTERLEAVE_MAX_NEW_TOKENS)
+    short_body = bench.parity_generate_body(short_csv,
+                                            INTERLEAVE_MAX_NEW_TOKENS,
+                                            stream=True)
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    before = read_stats(port, probe_timeout)
+    with contextlib.closing(connect_generate(port, long_body, timeout_s,
+                                             cap=None)) as long_sock:
+        wait_counter(port, before, "generations", 1, probe_timeout)
+        peak_active = 0
+        with contextlib.closing(socket.create_connection(
+                ("127.0.0.1", port), timeout=probe_timeout)) as stats_sock:
+            long_started = time.monotonic()
+            with contextlib.closing(connect_generate(
+                    port, short_body, timeout_s, cap=None)) as short_sock:
+                ttft_s = None
+                # Both sockets are sampled until the long one answers: the
+                # overlap ends there, and every fact this leg claims is
+                # observable inside it.
+                while not select.select([long_sock], [], [], 0)[0]:
+                    stats = bench.json_get_reused(stats_sock, "/stats")
+                    peak_active = max(peak_active, stats["active"])
+                    if ttft_s is None and select.select([short_sock], [], [],
+                                                        0)[0]:
+                        ttft_s = time.monotonic() - long_started
+                    time.sleep(LIVE_SNAPSHOT_INTERVAL_S)
+                short_bytes = read_socket(short_sock)
+                long_bytes = read_socket(long_sock)
+            long_s = time.monotonic() - long_started
+    # A first token that never arrived before the long answer is a failure,
+    # not a reason to raise: the verdict comes from the comparison below.
+    return {"streams": {"long": long_bytes, "short": short_bytes},
+            "ttft_s": ttft_s, "peak_active": peak_active, "long_s": long_s}
+
+
+def evaluate_interleaving(probe: dict, max_concurrency: int,
+                          references: dict[str, list[int]]
+                          ) -> tuple[dict, bool]:
+    """Two sequences run at once, the short one answers first, tokens hold."""
+    long_reply = generation_reply(probe["streams"]["long"])
+    short_tokens = sse_tokens(probe["streams"]["short"])
+    matched = {"long": (completed(long_reply)
+                        and long_reply["tokens"] == references["long"]),
+               "short": short_tokens == references["short"]}
+    # `active` reaching the configured cap is the server stating that two
+    # sequences were live: the queue depth alone cannot distinguish a queued
+    # request from a running one.
+    concurrent = probe["peak_active"] >= min(2, max_concurrency)
+    ttft = probe["ttft_s"]
+    passed = ttft is not None and concurrent and all(matched.values())
+    return {
+        "status": "pass" if passed else "fail",
+        "max_concurrency": max_concurrency,
+        "peak_active": probe["peak_active"],
+        "ttft_ms": None if ttft is None else round(ttft * 1000, 1),
+        "long_ms": round(probe["long_s"] * 1000, 1),
+        # The serial property this leg exists to refute: a first token inside
+        # the long request's lifetime is what arrival-order execution cannot
+        # produce.
+        "long_still_running": ttft is not None,
+        "long": {"status": "pass" if matched["long"] else "fail",
+                 "tokens": long_reply["tokens"],
+                 "expected_tokens": references["long"]},
+        "short": {"status": "pass" if matched["short"] else "fail",
+                  "tokens": short_tokens,
+                  "expected_tokens": references["short"]},
+    }, passed
+
+
 def evaluate_chat_tokens(chat, vocab: int) -> tuple[dict, bool]:
     """The chat turn delimiters /model reports must address the vocab.
 
@@ -1032,12 +1129,21 @@ def sse_finish(received: bytes) -> str | None:
     return finish
 
 
-def json_finish(received: bytes) -> str | None:
+def json_finish_body(received: bytes) -> dict:
     start = received.find(b"{")
     if start < 0:
-        return None
-    return bench.parse_json_body(received[start:], "generate response").get(
-        "finish_reason")
+        return {}
+    return bench.parse_json_body(received[start:], "generate response")
+
+
+def json_finish(received: bytes) -> str | None:
+    return json_finish_body(received).get("finish_reason")
+
+
+def generation_reply(received: bytes) -> dict:
+    """A non-stream generation's conclusion plus its token stream."""
+    return {**conclusion(received),
+            "tokens": json_finish_body(received).get("tokens") or []}
 
 
 def disconnect_probe(port: int, tokens_csv: str, timeout_s: float) -> dict:
@@ -1063,6 +1169,16 @@ ABANDON_BLOCKER_TOKENS = 64
 # A queued body only has to be admitted, not decoded: it proves a drain or a
 # full queue by occupying a slot, so every queued request stays this short.
 QUEUED_TOKENS = 4
+# The interleaving leg: a long prompt admitted first, a short one beside it.
+INTERLEAVE_LONG_TOKENS = 256
+INTERLEAVE_SHORT_TOKENS = 8
+INTERLEAVE_MAX_NEW_TOKENS = 8
+# Its own token range: a prompt that hit the main lifetime's cache would warm
+# this one's, and the leg would then measure prefix adoption instead.
+INTERLEAVE_PROMPT_START = 200000
+# Two live sequences are the minimum that proves interleaving; more only costs
+# model time on the same stream.
+INTERLEAVE_CONCURRENCY = 2
 # Shutdown drain: only the FIFO head needs a long generation to keep the
 # window open; the queued ones prove the drain by finishing at all.
 SHUTDOWN_REQUESTS = 3
@@ -1880,16 +1996,23 @@ def main(argv=None) -> int:
             score_csvs.append(bench.token_csv(bench.parse_csv_tokens(raw)))
         except ValueError:
             parser.error("invalid --score-continuation")
+    def server_command(port: int, max_concurrency: int | None) -> list[str]:
+        command = [
+            str(server_binary), "--model", str(args.model),
+            "--backend", args.backend, "--host", "127.0.0.1",
+            "--port", str(port),
+            "--prefill-cache-tokens", str(args.cache_tokens),
+            "--prefill-cache-entries", str(args.cache_entries),
+            "--prefill-chunk", str(args.prefill_chunk),
+        ]
+        if args.max_connections is not None:
+            command += ["--max-connections", str(args.max_connections)]
+        if max_concurrency is not None:
+            command += ["--max-concurrency", str(max_concurrency)]
+        return command
+
     port = args.port or bench.free_port()
-    command = [
-        str(server_binary), "--model", str(args.model),
-        "--backend", args.backend, "--host", "127.0.0.1", "--port", str(port),
-        "--prefill-cache-tokens", str(args.cache_tokens),
-        "--prefill-cache-entries", str(args.cache_entries),
-        "--prefill-chunk", str(args.prefill_chunk),
-    ]
-    if args.max_connections is not None:
-        command += ["--max-connections", str(args.max_connections)]
+    command = server_command(port, None)
 
     code = bench.git_info()
     server_build = bench.build_info(server_binary, None)
@@ -2076,6 +2199,36 @@ def main(argv=None) -> int:
                                       args.request_timeout_s, telemetry_stats)
         finally:
             bench.stop_server(process)
+        # Interleaving needs two live sequences, which the default lifetime
+        # (max_concurrency 1) deliberately does not have: a second lifetime
+        # starts the same binary at 2. One extra model load, and the main
+        # lifetime's cache accounting stays untouched.
+        interleave_long = bench.token_csv(
+            bench.range_prompt_tokens(INTERLEAVE_PROMPT_START,
+                                      INTERLEAVE_LONG_TOKENS))
+        interleave_short = bench.token_csv(
+            bench.range_prompt_tokens(INTERLEAVE_PROMPT_START
+                                      + INTERLEAVE_LONG_TOKENS,
+                                      INTERLEAVE_SHORT_TOKENS))
+        interleave_port = bench.free_port()
+        interleave_process, _ = bench.start_server(
+            server_command(interleave_port, INTERLEAVE_CONCURRENCY),
+            interleave_port, args.startup_timeout_s, "instinct-server-")
+        try:
+            interleave_probe_result = interleaving_probe(
+                interleave_port, interleave_long, interleave_short,
+                args.request_timeout_s)
+        finally:
+            bench.stop_server(interleave_process)
+        cli_interleave = {
+            name: cli_tokens(cli_binary, args.model, csv,
+                             INTERLEAVE_MAX_NEW_TOKENS, args.backend,
+                             args.prefill_chunk, args.request_timeout_s)
+            for name, csv in (("long", interleave_long),
+                              ("short", interleave_short))
+        }
+        interleave_result, interleave_passed = evaluate_interleaving(
+            interleave_probe_result, INTERLEAVE_CONCURRENCY, cli_interleave)
         cli_stream, cli_candidates, cli_group = cli_dumps(
             cli_binary, args.model, tokens_csv, args.max_new_tokens,
             score_csvs, args.backend, args.prefill_chunk,
@@ -2140,8 +2293,9 @@ def main(argv=None) -> int:
         passed = passed and identity_passed
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
+        passed = passed and interleave_passed
         result = {
-            "schema": "instinct-server-parity.v30",
+            "schema": "instinct-server-parity.v31",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -2179,6 +2333,7 @@ def main(argv=None) -> int:
         result["rejection"] = rejection_result
         result["idle_reclaim"] = idle_result
         result["chat"] = chat_result
+        result["interleaving"] = interleave_result
         result["server_identity"] = identity_result
         result["expect_continue"] = expect_continue_result
         result["telemetry"] = telemetry_result
@@ -2297,6 +2452,11 @@ def main(argv=None) -> int:
           f"accounted {telemetry_result['accounted']} "
           f"metrics {telemetry_result['metrics']['samples']} samples "
           f"{telemetry_result['status']}")
+    print(f"  interleaving: ttft {interleave_result['ttft_ms']} ms "
+          f"long {interleave_result['long_ms']} ms, peak active "
+          f"{interleave_result['peak_active']}/"
+          f"{interleave_result['max_concurrency']}, "
+          f"{interleave_result['status']}")
     print(f"  shutdown: queued {shutdown_result['queued']} "
           f"replies {len(shutdown_result['replies'])}"
           f"/{SHUTDOWN_REQUESTS} exit {shutdown_result['exit_code']} "

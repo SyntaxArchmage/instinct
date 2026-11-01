@@ -12,7 +12,7 @@
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
     "server_identity", "keepalive", "stream_frame", "live_snapshot",
-    "rejection", "idle_reclaim", "chat"
+    "rejection", "idle_reclaim", "chat", "interleaving"
   ],
   "properties": {
     "schema": {
@@ -336,6 +336,23 @@
         "error": {"type": "string"}
       }
     },
+    "interleaving": {
+      "type": "object",
+      "description": "two live sequences under --max-concurrency 2: the short request's first token arrives while the long one is still decoding, the executor's own `active` gauge reaches the cap, and both streams equal their CLI references; a serial executor fails the still-running and peak-active checks",
+      "additionalProperties": false,
+      "required": ["status", "max_concurrency", "peak_active", "ttft_ms",
+                   "long_ms", "long_still_running", "long", "short"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "max_concurrency": {"$ref": "#/definitions/count"},
+        "peak_active": {"$ref": "#/definitions/count"},
+        "ttft_ms": {"type": ["number", "null"], "minimum": 0},
+        "long_ms": {"type": "number", "minimum": 0},
+        "long_still_running": {"type": "boolean"},
+        "long": {"$ref": "#/definitions/interleave_stream"},
+        "short": {"$ref": "#/definitions/interleave_stream"}
+      }
+    },
     "idle_reclaim": {
       "type": "object",
       "description": "A connection that sends nothing, and one that goes quiet after a request, must both be reclaimed at the advertised idle timeout",
@@ -600,6 +617,16 @@
     }
   },
   "definitions": {
+    "interleave_stream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "tokens", "expected_tokens"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "tokens": {"type": "array", "items": {"type": "integer"}},
+        "expected_tokens": {"type": "array", "items": {"type": "integer"}}
+      }
+    },
     "status": {"type": "string", "enum": ["pass", "fail"]},
     "count": {"type": "integer", "minimum": 0},
     "delta": {"type": "integer"},

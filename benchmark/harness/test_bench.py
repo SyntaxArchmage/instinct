@@ -212,7 +212,7 @@ def make_server_artifact(**overrides):
     """The smallest readout the server parity contract accepts."""
     reply = {"status": 200, "finish_reason": "max_tokens"}
     artifact = {
-        "schema": "instinct-server-parity.v30",
+        "schema": "instinct-server-parity.v31",
         "created_at": "2026-10-30T00:00:00Z",
         "code": make_code(),
         "model": {"path": "model.gguf", "sha256": "d" * 64},
@@ -323,6 +323,14 @@ def make_server_artifact(**overrides):
         "idle_reclaim": {"status": "pass", "idle_ms": 1000,
                          "silent_ms": 1010.0, "after_request_ms": 1005.0,
                          "http_status": 200},
+        "interleaving": {
+            "status": "pass", "max_concurrency": 2,
+            "peak_active": 2, "ttft_ms": 120.0, "long_ms": 900.0,
+            "long_still_running": True,
+            "long": {"status": "pass", "tokens": [1], "expected_tokens": [1]},
+            "short": {"status": "pass", "tokens": [2],
+                      "expected_tokens": [2]},
+        },
         "expect_continue": {"status": "pass", "interim_status": 100,
                             "http_status": 200, "finish_reason": "max_tokens",
                             "unsupported": 417,
