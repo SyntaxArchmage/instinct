@@ -506,10 +506,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   source，之后每个 sample 用 `seed + i` 从这份 source 起跑（与 `generate_samples` 同一
   套语义，逐 token 相等由 `frontend.interleave` 断言）。因此 group **任何时刻只占 1 个
   sequence slot**，不是 n 个：单 stream 上 n 个 sample 的工作量本来就一样，而一次占 n 个
-  slot 只会饿死在它旁边到达的请求。**succession 在同一个调用里完成**：`end_sample` 先
-  `finish` 掉前一个 sample 的 sequence（slot 与 pool 预留即刻归还），紧接着
-  `start_sample` 为下一个 sample 申请 admission，所以 cap 永远拦不住它；唯一可能的拒绝
-  是 pool 装不下 cap 声明的那一份，那时请求以 5xx 失败，而不是等一块没人会释放的 KV。
+  slot 只会饿死在它旁边到达的请求。**succession 在同一个调用里完成**：`end_sample` 结束
+  前一个 sample 的 sequence（slot 立即空出来），紧接着 `start_sample` 为下一个 sample
+  申请 admission，所以 cap 永远拦不住它；唯一可能的拒绝是 pool 装不下 cap 声明的那一份，
+  那时请求以 5xx 失败，而不是等一块没人会释放的 KV。
   **admission 先于 clone**：被拒时不必做一次 27B 全量 `clone_state`（数百 MB）再丢掉。
 - `/score` 与 MTP 仍走串行路径（各自一个 model owner），靠 `DeferredTask` 排队：executor
   一旦持有它就不再从队列取，FIFO 顺序因此保持不变。串行请求只在 `live` 为空时开跑——
@@ -526,6 +526,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - `InterleavedResult::prompt_fed` 是这条 request 自己的 model 调用真正 forward 的 prompt
   token 数；server 用它填 `prompt_n`，adopted 的 prefix 进 `cache_n`。prompt 未喂完就被
   取消时两者都报 0（`prompt_n + cache_n` 只有"整条"或"零"两种取值），时间照报。
+  group 中途取消时，未跑到的 sample 按 `generate_samples` 的契约补成空的
+  `cancelled` 结果（`results.size() == n` 恒定），**它们不参与 `timings` 的累加**：
+  被取消的 sample 生成 0 个 token，所以 `predicted_n` 自然只等于实际跑过的那些。
 - driver 抛异常是唯一的"sequence 无法自己结束"的情况：`abort_live` 给所有活着的请求回
   500 并释放它们，而不是让 executor 带着一张孤儿表继续跑。
 

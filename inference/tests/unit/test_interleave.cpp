@@ -58,13 +58,19 @@ GenerateRequest request(const std::vector<std::int32_t>& prompt, int max_new_tok
 
 // Runs the driver until nothing is left, returning the requests in the order
 // they ended. The round cap makes a stalled loop fail instead of hanging.
+// `stop` names an event that ends the drain instead of being a test failure:
+// a cancellation and a failure each have their own case to assert.
 std::vector<InterleavedResult> drain(InterleavedSessions<Model>& driver,
-                                     int rounds = 400) {
+                                     int rounds = 400,
+                                     std::optional<InterleavedEvent> stop =
+                                         std::nullopt) {
     std::vector<InterleavedResult> finished;
     while (driver.active() > 0 && rounds-- > 0) {
         InterleavedResult result;
-        CHECK(driver.run_once(&result) != InterleavedEvent::Failed);
+        const auto event = driver.run_once(&result);
         if (result.request_id >= 0) finished.push_back(result);
+        if (stop && event == *stop) break;
+        CHECK(event != InterleavedEvent::Failed);
     }
     CHECK(driver.active() == 0);
     return finished;
@@ -414,19 +420,42 @@ int main() {
             // capture a clone source. The second sample therefore asks admission
             // for a slot it cannot use -- the whole prompt is already in KV and
             // the context leaves no room -- and is refused there rather than
-            // dereferencing a source that was never captured. drain() would
-            // treat that failure as the test's own, so the event is read here.
-            InterleavedResult group_done;
-            int rounds = 0;
-            InterleavedEvent event = InterleavedEvent::Idle;
-            while (group_edge.active() > 0 && rounds++ < 400) {
-                event = group_edge.run_once(&group_done);
-                if (event == InterleavedEvent::Failed) break;
-            }
-            CHECK(event == InterleavedEvent::Failed);
-            CHECK(group_done.failed);
-            CHECK(group_done.error == "no room for a decode token");
+            // dereferencing a source that was never captured.
+            const std::vector<InterleavedResult> group_done =
+                drain(group_edge, 400, InterleavedEvent::Failed);
+            CHECK(group_done.size() == 1);
+            CHECK(group_done.front().failed);
+            CHECK(group_done.front().error == "no room for a decode token");
             CHECK(group_edge_manager.free_blocks() == kBlockCount);
+        }
+
+        // A group cancelled between samples reports one result per sample: the
+        // ones that never ran are empty Cancelled results, exactly as
+        // generate_samples reports them.
+        {
+            BlockManager group_cancel_manager(kBlockTokens, kBlockCount);
+            Scheduler group_cancel_scheduler(&group_cancel_manager, kChunk, limits);
+            int checks = 0;
+            InterleavedSessions<Model> group_cancel(
+                *model, &group_cancel_scheduler, {},
+                [&](int) { return ++checks > kChunk; });
+            CHECK(group_cancel
+                      .submit(group_request, &submit_error, {nullptr, 3})
+                      .has_value());
+            const std::vector<InterleavedResult> group_done =
+                drain(group_cancel, 400, InterleavedEvent::Cancelled);
+            CHECK(group_done.size() == 1);
+            const InterleavedResult& result = group_done.front();
+            // Every sample after the one that stopped is the empty cancelled
+            // result, so the vector is always n long.
+            CHECK(result.results.size() == 3);
+            for (const GenerateResult& sample : result.results) {
+                CHECK(sample.finish_reason == FinishReason::Cancelled);
+            }
+            for (std::size_t i = 1; i < result.results.size(); ++i) {
+                CHECK(result.results[i].tokens.empty());
+            }
+            CHECK(group_cancel_manager.free_blocks() == kBlockCount);
         }
 
         // A speculative request is refused rather than silently driven by the
