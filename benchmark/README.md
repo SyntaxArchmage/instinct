@@ -400,9 +400,9 @@ token 在长请求的响应可读之前到达（串行 executor 永远按到达�
 token）。短请求的**总**延迟仍可能长于首 token——round-robin 公平的是 turn 不是
 工作量，这条 leg 只断言这个策略真正承诺的东西。
 mixed-traffic leg 与 interleaving leg 共用同一次 `--max-concurrency 2` 生命周期，
-但问的是另一个问题：executor 现在有两个 owner——能交错的 sequence，与必须独占 model
-的串行 task（`n>1`、`/score`）。它先起一条 96-token 的 SSE 长流，再把 8 个请求
-（4 条普通 generation、2 条 `n=2` group、2 条 `/score`）排队到它后面，然后在队列排空
+但问的是另一个问题：executor 现在有两个 owner——能交错的 sequence（`n` 任意），与
+必须独占 model 的串行 task（`/score`、MTP）。它先起一条 96-token 的 SSE 长流，再把
+8 个请求（4 条普通 generation、2 条 `n=2` group、2 条 `/score`）排队到它后面，然后在队列排空
 之前反复读 `/stats`。断言三件事：`requests` 与 outcome bucket 的差值在**每一次**
 采样都为 0（deficit 零容忍，跨 owner 交接也一样——这正是 live-snapshot leg 在单一
 owner 内验证的同一条等式）、8 个请求全部 200 且各自按自己的 kind 收尾、每种 kind

@@ -331,11 +331,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   会同时驻留，峰值约为缓存 state 的两倍。stream 的 cache lookup/prefill/clone 发生在 200 + SSE header 之后，
   因此 miss 的 prefill/clone 失败是 in-band
   `data: {"error":"generation failed"}`；non-stream 则返回 500。
-- `n=1..16` 是 group sampling（best-of-n / GRPO rollout）：server 调用
-  `generate_samples()` 串行跑 n 个独立 generation，sample i 使用 `seed + i`，因此固定
-  seed 可复现整组。`n>1` 要求 temperature > 0（temperature 0 会重复同一 argmax，
-  返回 400）且必须非 stream（SSE 只表达单序列，`stream=1&n>1` 返回 400）。`n>1`
-  返回 `{"results":[<result>,...]}`，`n=1` 保持单对象 schema（不改既有客户端）。
+- `n=1..16` 是 group sampling（best-of-n / GRPO rollout）：sample i 使用 `seed + i`，
+  因此固定 seed 可复现整组。`n>1` 要求 temperature > 0（temperature 0 会重复同一
+  argmax，返回 400）且必须非 stream（SSE 只表达单序列，`stream=1&n>1` 返回 400）。
+  `n>1` 返回 `{"results":[<result>,...]}`，`n=1` 保持单对象 schema（不改既有客户端）。
   prompt 只 prefill 一次；后续 sample 通过 `Session::adopt_prefilled` 调用
   `clone_state` 复制 prompt 的 KV/GDN state 与 logits，再各自 decode。512-token
   prompt 的 clone 约 64 MiB KV + 159 MB GDN，仍远低于重新 prefill。
@@ -502,11 +501,20 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - stream 头的 200 只在 **admitted 之后**发：被拒的请求还能是一条状态行，而不是一个空
   200。模型调用失败时 stream 已经在客户端手里，错误只能带内发
   （`data: {"error":...}`），非 stream 仍回 500。
-- 能交给 driver 的请求是 `n == 1 && !speculative`。`n>1`、`/score` 与 MTP 仍走串行
-  路径（各自一个 model owner），靠 `DeferredTask` 排队：executor 一旦持有它就不再从
-  队列取，FIFO 顺序因此保持不变。串行请求只在 `live` 为空时开跑——两个 model owner
-  同时存在会互相破坏。server gate 的 mixed-traffic leg 覆盖这条路径：它让两种 owner
-  同时持有 task 并逐次采样对账等式。
+- 能交给 driver 的请求是 `!speculative`，**包括 `n>1`**。`n>1` 是同一个 request、同一条
+  prompt：driver 先跑 sample 0 的 sequence，prompt 喂完的那一刻把它 clone 成 group 的
+  source，之后每个 sample 用 `seed + i` 从这份 source 起跑（与 `generate_samples` 同一
+  套语义，逐 token 相等由 `frontend.interleave` 断言）。因此 group **任何时刻只占 1 个
+  sequence slot**，不是 n 个：单 stream 上 n 个 sample 的工作量本来就一样，而一次占 n 个
+  slot 只会饿死在它旁边到达的请求。**succession 在同一个调用里完成**：`end_sample` 先
+  `finish` 掉前一个 sample 的 sequence（slot 与 pool 预留即刻归还），紧接着
+  `start_sample` 为下一个 sample 申请 admission，所以 cap 永远拦不住它；唯一可能的拒绝
+  是 pool 装不下 cap 声明的那一份，那时请求以 5xx 失败，而不是等一块没人会释放的 KV。
+  **admission 先于 clone**：被拒时不必做一次 27B 全量 `clone_state`（数百 MB）再丢掉。
+- `/score` 与 MTP 仍走串行路径（各自一个 model owner），靠 `DeferredTask` 排队：executor
+  一旦持有它就不再从队列取，FIFO 顺序因此保持不变。串行请求只在 `live` 为空时开跑——
+  两个 model owner 同时存在会互相破坏。server gate 的 mixed-traffic leg 覆盖这条路径：
+  它让两种 owner 同时持有 task 并逐次采样对账等式。
 - prompt cache 的写入点从串行 driver 的 prefill 改成 driver 的 `PromptSink`：prompt 刚
   喂完、还没采样第一个 token 的那个瞬间，用 `adopt_prefilled` 克隆一份进 LRU。exact hit
   不重写（否则同一条 prompt 会占两个 entry 并挤掉仍热的邻居）。**代价**：串行路径是
@@ -558,10 +566,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   **batching** 仍归 [11](11-prefill-forward.md)/M4，它要求 backend 能服务一个 group，
   而现在的 kernel 只能服务一条。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
-- group sampling（`n>1`）当前整体占 1 个 FIFO slot、由 executor 串行跑完；admission
-  按 request 而非 sample 计，最坏会造成 n 倍的 head-of-line blocking。它现在还会挡住
-  已交错的 sequence：串行请求必须独占 model，所以 executor 持有它就不再取队头。按
-  sample 准入 / 调度归 M4 scheduler。
+- group sampling（`n>1`）已在 driver 内推进：一次只跑一个 sample，group 只占 1 个
+  sequence slot，也不再挡住已交错的 sequence（见上文的 executor 段）。剩下的 OPEN 是
+  **按 sample 的 admission 计费**：一个 `n=16` 的请求在最坏情况下占住 1 个 slot 的时间是
+  16 条 generation 之和，旁边排队的请求只能等。基于剩余工作量的 admission/调度（让
+  group 与普通请求按 token 预算公平分享 slot）归 M4 scheduler。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。
 - body 上限目前完全由 model shape 推出（`request_body_limit`），没有 operator 可调的
   上限：262k context 的模型会强制每连接约 2.9 MB 的 accept 窗口，且 keep-alive 连接

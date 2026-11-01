@@ -18,36 +18,46 @@ namespace instinct::frontend {
 // What one InterleavedSessions::run_once() did.
 enum class InterleavedEvent {
     Idle,        // nothing admitted is runnable
-    Progressed,  // a prompt chunk was fed or a token was sampled
-    Finished,    // a sequence ended; its result is in the caller's out-param
+    Progressed,  // a prompt chunk was fed, a token was sampled, or a sample started
+    Finished,    // a request ended; its results are in the caller's out-param
     Cancelled,   // the client's cancel predicate or token sink stopped it
-    Failed,      // a model call failed; that sequence was released
+    Failed,      // a model call failed; that request was released
 };
 
-// A sequence that reached its end. Its session is already gone from the driver.
-// The GenerateResult is what the serial driver returns too, so a server can
-// serialize or time this path with the same code.
+// A request that reached its end: every sample it admitted, in sample order.
+// The id is the one submit() returned -- the driver's unit of ownership is the
+// request, so its unit of completion is too, even though the scheduler works in
+// sequences.
 struct InterleavedResult {
-    int sequence_id = -1;
-    GenerateResult result;
-    // Prompt tokens this sequence actually fed the model: 0 for a cache hit
-    // that covered the whole prompt, fewer than the prompt's length when a
-    // cancellation stopped it partway. Reporting the request's prompt length
-    // instead would claim work that never happened.
+    int request_id = -1;
+    std::vector<GenerateResult> results;
+    // Prompt tokens this request's own model calls fed: 0 for a cache hit that
+    // covered the whole prompt, fewer than the prompt's length when a
+    // cancellation stopped it partway. Only the sample that ran the prefill fed
+    // any, so this is the request's number, not a per-sample average. Reporting
+    // the request's prompt length instead would claim work that never happened.
     int prompt_fed = 0;
-    // The model call failed rather than the sequence ending on its own. A
-    // server must answer 5xx instead of a truncated result, and the scheduler
-    // still releases the blocks (the outcome it records is Cancelled, which is
-    // all its vocabulary offers).
+    // A model call failed rather than the request ending on its own. A server
+    // must answer 5xx instead of a truncated result, and the scheduler still
+    // releases the blocks.
     bool failed = false;
     std::string error;  // the model's reason, when failed
 };
 
-// Runs several sessions through a Scheduler so their prompt chunks interleave:
+// Runs several requests through a Scheduler so their prompt chunks interleave:
 // a long prompt no longer holds the model while short requests wait. This is
 // the executor side of the scheduler -- it owns the Sessions (and therefore
 // each sequence's model state), while the Scheduler owns admission, block
 // bookkeeping and which sequence goes next.
+//
+// A request may ask for several samples (best-of-n / group sampling). They
+// share one prompt: the first sample prefills it, the rest clone its state and
+// sample with seed + i, which is what generate_samples does. The samples run
+// one at a time, so the request holds a single sequence slot rather than n: on
+// a serial backend that is the same work, and holding n slots at once would
+// only starve the requests that arrived beside it. Each sample is admitted into
+// the slot its predecessor released in the same call, so succession cannot be
+// refused and the request never has to wait between samples.
 //
 // The scheduler is not thread-safe, so every call here must come from the
 // executor thread. The driver makes one forward call per run_once(), never a
@@ -63,7 +73,7 @@ struct InterleavedResult {
 // only, which is why the two are the same up to a few microseconds, not equal.
 //
 // Not here yet: speculative decode (the MTP driver owns its own loop and is
-// refused at submit). A prompt-cache hit is supported through submit()'s
+// refused at submit). A prompt-cache hit is supported through Admission's
 // `prefix_source`: the state is cloned and the scheduler starts after the
 // adopted prefix. What is still missing is the other half of that cache -- the
 // block-level one, whose adoption would have to move pool block ids into the
@@ -71,10 +81,10 @@ struct InterleavedResult {
 template <typename ModelT>
 class InterleavedSessions {
 public:
-    // Called after each sampled token; returning false cancels that sequence
-    // (a disconnected client). Exceptions propagate.
-    using TokenSink = std::function<bool(int sequence_id, const StepResult&)>;
-    // Called once, after the sequence's last prompt chunk is fed and before its
+    // Called after each sampled token, with the id submit() returned; returning
+    // false cancels that request (a disconnected client). Exceptions propagate.
+    using TokenSink = std::function<bool(int request_id, const StepResult&)>;
+    // Called once, after the request's last prompt chunk is fed and before its
     // first token is sampled. At that instant the session is a completed prompt
     // with nothing generated -- the only shape a prompt cache accepts -- so the
     // server clones it into the cache here. Polling cannot do this: the next
@@ -82,11 +92,24 @@ public:
     // session is handed over rather than left to be found by id: it is the
     // value the sink needs, and the driver already has it.
     using PromptSink =
-        std::function<void(int sequence_id, const Session<ModelT>& session)>;
+        std::function<void(int request_id, const Session<ModelT>& session)>;
     // Checked before each prompt chunk and each decode step, so a disconnect
     // stops within one chunk instead of after the whole prompt -- the same
     // granularity GenerateRequest::cancel promises the serial driver.
-    using CancelCheck = std::function<bool(int sequence_id)>;
+    using CancelCheck = std::function<bool(int request_id)>;
+
+    // What a submit asks for beyond the request itself.
+    struct Admission {
+        // A session whose completed prompt is a prefix of this request (a
+        // prompt-cache hit). Its state is cloned and the scheduler starts after
+        // the adopted tokens, so the matched prefix is not re-run. A source
+        // that does not match the request is refused rather than silently
+        // re-prefilled.
+        const Session<ModelT>* prefix_source = nullptr;
+        // How many samples to run. Sample i samples with seed + i, so a fixed
+        // seed reproduces the whole group.
+        int samples = 1;
+    };
 
     // `scheduler` must outlive the driver and must not be driven by anyone else
     // while it is used here. Requires a non-null scheduler.
@@ -103,81 +126,96 @@ public:
         }
     }
 
-    // Admits a request: creates its Session and asks the scheduler for a slot.
-    // Returns the sequence id, or nullptr error set and nothing held.
-    // Speculative requests are refused: the MTP driver owns its own decode loop.
-    //
-    // `prefix_source`, when given, is a session whose completed prompt is a
-    // prefix of this request (a prompt-cache hit). Its state is cloned into the
-    // new session and the scheduler starts after the adopted tokens, so the
-    // matched prefix is not re-run. `reused` reports how many tokens came from
-    // it (0 when there was no source); a source that does not match the request
-    // is refused rather than silently re-prefilled.
+    // Admits a request: creates its first sample's Session and asks the
+    // scheduler for a slot. Returns the request id, or nullopt with `error`
+    // set and nothing held. Speculative requests are refused: the MTP driver
+    // owns its own decode loop.
     //
     // The error channel is a std::string because the messages are assembled at
     // runtime (a rejected request, a model's reason for a failed clone); a
     // `const char**` would hand out a pointer into a string that dies here.
     std::optional<int> submit(const GenerateRequest& request,
                               std::string* error = nullptr,
-                              const Session<ModelT>* prefix_source = nullptr,
-                              std::uint32_t* reused = nullptr) {
-        if (reused != nullptr) *reused = 0;
+                              Admission admission = {}) {
         if (request.speculative) {
             return refuse(error, "interleaved sessions do not drive MTP");
         }
         // The same request contract the serial driver enforces, so a request
         // generate_stream accepts is not quietly refused here.
+        if (!validate_samples(request, admission.samples, error)) {
+            return std::nullopt;
+        }
         if (!validate_request(request, error)) return std::nullopt;
-        const int prefix_len = prefix_source == nullptr ? 0 : prefix_source->position();
+        const int prefix_len = admission.prefix_source == nullptr
+                                   ? 0
+                                   : admission.prefix_source->position();
         if (prefix_len > request.prompt_len) {
             return refuse(error, "cached prompt is not a request prefix");
         }
-        // The session is built and adopted before admission, so a source that
-        // does not actually match the request never holds a block or a slot:
-        // adopt_prefilled verifies the token fingerprint against the prefix.
-        std::optional<Slot> pending;
-        try {
-            // The prompt is copied, not borrowed: the sequence outlives the
-            // caller's request and its chunks are fed across many steps.
-            pending.emplace(model_, request);
-        } catch (const std::exception& exception) {
-            if (error != nullptr) *error = exception.what();
-            return std::nullopt;
-        }
+        // The slot is asked for before anything expensive is built: a refused
+        // request must not pay a prompt copy or a state clone that is then
+        // thrown away. What the admission checks (the prompt's length, the
+        // adopted prefix, the budget) it already knows.
+        auto sequence =
+            admit(request.prompt_len, prefix_len, request.max_new_tokens, error);
+        if (!sequence) return std::nullopt;
+        // Everything past this point can fail for the request's own reasons
+        // (an unusable session, a cache source that does not match); the slot
+        // goes back on every such path unless the request is registered.
+        PendingSequence pending(scheduler_, *sequence);
+        // A source that does not actually match the request is refused by
+        // adopt_prefilled here, before the request is registered.
+        std::optional<Session<ModelT>> first = make_session(
+            model_, request, request.sampling, error);
+        if (!first) return std::nullopt;
         if (prefix_len > 0) {
             // A source that covers the whole prompt is a completed prompt; a
             // shorter one is only a prefix the scheduler will finish feeding,
             // so the session stays open for those chunks.
             const bool adopted =
                 prefix_len == request.prompt_len
-                    ? pending->session.adopt_prefilled(
-                          *prefix_source, pending->prompt(), prefix_len, error)
-                    : pending->session.adopt_prefix(
-                          *prefix_source, pending->prompt(), prefix_len, error);
+                    ? first->adopt_prefilled(*admission.prefix_source,
+                                             request.prompt, prefix_len, error)
+                    : first->adopt_prefix(*admission.prefix_source,
+                                          request.prompt, prefix_len, error);
             if (!adopted) return std::nullopt;
         }
-        // The scheduler's refusals are all literals, so it speaks `const char**`;
-        // the frontend's channel is a std::string, so the message is copied
-        // here rather than handing the caller a pointer into this frame.
-        const char* scheduler_error = nullptr;
-        auto id = scheduler_->submit(
-            {request.prompt_len, prefix_len, request.max_new_tokens,
-             static_cast<int>(model_.config().context_length)},
-            &scheduler_error);
-        if (!id) {
-            if (error != nullptr && scheduler_error != nullptr) {
-                *error = scheduler_error;
-            }
+        Request entry;
+        entry.id = next_request_id_++;
+        // The prompt is copied, not borrowed: the sequence outlives the
+        // caller's request and its chunks are fed across many steps.
+        entry.prompt.assign(request.prompt, request.prompt + request.prompt_len);
+        // Only the sampling surface is kept: the prompt a sample is prefilled
+        // with is `Request::prompt`, so `request.prompt` would be a second,
+        // unfollowed pointer into it.
+        entry.request = request;
+        entry.request.prompt = nullptr;
+        entry.request.prompt_len = 0;
+        entry.samples = admission.samples;
+        entry.results.reserve(static_cast<std::size_t>(admission.samples));
+        // A prompt that arrived complete (a full cache hit) never runs a
+        // prefill chunk, so the group's clone source is taken here instead of
+        // on the prompt-complete hook.
+        if (admission.samples > 1 && prefix_len == request.prompt_len &&
+            !capture_source(entry, *first, error)) {
             return std::nullopt;
         }
-        sessions_.emplace(*id, std::move(*pending));
-        if (reused != nullptr) *reused = static_cast<std::uint32_t>(prefix_len);
-        return id;
+        entry.current = *sequence;
+        // Sample 0 is the one just admitted; start_sample() advances the index
+        // as it starts each later one.
+        entry.next = 1;
+        // The request goes in first: its address is what the slot points at,
+        // and an unordered_map keeps element addresses across later inserts.
+        Request& stored = requests_.emplace(entry.id, std::move(entry))
+                              .first->second;
+        sessions_.emplace(*sequence, Slot{std::move(*first), &stored});
+        pending.keep();
+        return stored.id;
     }
 
-    // Performs one unit of work: the next prompt chunk, one decode token, or the
-    // release of a sequence that has ended. On Finished, the caller's `finished`
-    // out-param holds that sequence's result.
+    // Performs one unit of work: the next prompt chunk, one decode token, or
+    // the succession of a sample that has ended. On the request's last sample
+    // finishing, the caller's `finished` out-param holds all of its results.
     InterleavedEvent run_once(InterleavedResult* finished = nullptr,
                               std::string* error = nullptr) {
         auto item = scheduler_->step();
@@ -187,15 +225,21 @@ public:
             throw std::invalid_argument(
                 "interleaved sessions: scheduler handed out an unknown sequence");
         }
-        if (cancel_ && cancel_(entry->first)) {
-            drop(entry, FinishReason::Cancelled, finished);
-            return InterleavedEvent::Cancelled;
+        // The slot's request pointer is never dangling: a request is erased
+        // only after the slot that points at it (deliver() runs after the
+        // sessions_ erase in end_sample), and unordered_map keeps element
+        // addresses stable across inserts.
+        Request* request = entry->second.request;
+        if (cancel_ && cancel_(request->id)) {
+            return end_sample(entry, *request, FinishReason::Cancelled, finished);
         }
         Slot& slot = entry->second;
         if (item->kind == scheduler::WorkItem::Kind::Prefill) {
-            const bool last = item->prompt_offset + item->tokens == slot.prompt_len();
+            const std::int32_t* prompt = request->prompt.data();
+            const int prompt_len = request->prompt_length();
+            const bool last = item->prompt_offset + item->tokens == prompt_len;
             const auto started = std::chrono::steady_clock::now();
-            const bool ok = slot.session.prefill(slot.prompt() + item->prompt_offset,
+            const bool ok = slot.session.prefill(prompt + item->prompt_offset,
                                                  item->tokens, last, error);
             // Only a completed call is charged, matching the serial driver: it
             // discards the whole result on a model failure, so a failed chunk's
@@ -205,8 +249,7 @@ public:
                 slot.prompt_fed += item->tokens;
             }
             if (!ok) {
-                drop(entry, FinishReason::Cancelled, finished);
-                return InterleavedEvent::Failed;
+                return end_sample(entry, *request, FinishReason::Cancelled, finished);
             }
             // Normally a prefill step cannot end a sequence, but the contract
             // allows it (a prompt exactly filling the context), so the outcome
@@ -214,12 +257,20 @@ public:
             // the session in the map while the scheduler had already freed its
             // blocks.
             if (auto outcome = scheduler_->advance(*item, item->tokens)) {
-                drop(entry, finish_reason_of(*outcome), finished);
-                return InterleavedEvent::Finished;
+                return end_sample(entry, *request, finish_reason_of(*outcome),
+                                  finished);
             }
             // The prompt is complete and the sequence is still live: this is
-            // the one instant its state is a cache-valid source.
-            if (last && on_prompt_) on_prompt_(entry->first, slot.session);
+            // the one instant its state is a cache-valid source, and the one
+            // instant a group can clone its remaining samples from.
+            if (last) {
+                if (request->samples > 1 && !request->source &&
+                    !capture_source(*request, slot.session, error)) {
+                    return end_sample(entry, *request, FinishReason::Cancelled,
+                                      finished);
+                }
+                if (on_prompt_) on_prompt_(request->id, slot.session);
+            }
             return InterleavedEvent::Progressed;
         }
         StepResult step;
@@ -228,46 +279,57 @@ public:
         // Same rule as prefill: a failed step contributes no time.
         if (ok) slot.decode_ns += elapsed_ns(started);
         if (!ok) {
-            drop(entry, FinishReason::Cancelled, finished);
-            return InterleavedEvent::Failed;
+            return end_sample(entry, *request, FinishReason::Cancelled, finished);
         }
         // A terminal token is sampled from the current logits and never
         // decoded; the serial driver counts steps the same way.
         if (!step.done) ++slot.decode_steps;
-        if (on_token_ && !on_token_(entry->first, step)) {
-            drop(entry, FinishReason::Cancelled, finished);
-            return InterleavedEvent::Cancelled;
+        if (on_token_ && !on_token_(request->id, step)) {
+            return end_sample(entry, *request, FinishReason::Cancelled, finished);
         }
         // The session's own ending is the reason the client asked for, so it
         // wins: booking the token through advance() and then letting the
         // scheduler's budget relabel an EOS as MaxTokens would be a lie.
         if (slot.session.finished()) {
-            drop(entry, slot.session.finish_reason(), finished);
-            return InterleavedEvent::Finished;
+            return end_sample(entry, *request, slot.session.finish_reason(), finished);
         }
         // The scheduler's bound can end a sequence instead; it does so in the
         // call that booked the last reachable token.
         if (auto outcome = scheduler_->advance(*item, 1)) {
-            drop(entry, finish_reason_of(*outcome), finished);
-            return InterleavedEvent::Finished;
+            return end_sample(entry, *request, finish_reason_of(*outcome), finished);
         }
         return InterleavedEvent::Progressed;
     }
 
-    // Releases a sequence early (a client that went away). Unknown ids are a
-    // no-op: a redundant cancel must not throw on a shutdown path.
-    void cancel(int sequence_id) {
-        const auto entry = sessions_.find(sequence_id);
-        if (entry == sessions_.end()) return;
-        drop(entry, FinishReason::Cancelled, nullptr);
+    // Releases a request early (a client that went away), every sample it has
+    // not run included. Unknown ids are a no-op: a redundant cancel must not
+    // throw on a shutdown path. The caller has already answered; nothing is
+    // delivered.
+    void cancel(int request_id) {
+        const auto request_entry = requests_.find(request_id);
+        if (request_entry == requests_.end()) return;
+        if (const auto slot = sessions_.find(request_entry->second.current);
+            slot != sessions_.end()) {
+            const int sequence_id = slot->first;
+            sessions_.erase(slot);
+            scheduler_->finish(sequence_id, SequenceOutcome::Cancelled);
+        }
+        requests_.erase(request_entry);
     }
 
+    // Live sequences, which is what the executor's admission cap bounds: a
+    // group holds one at a time, not one per sample. A request is always either
+    // holding a sequence or leaving the driver within the same call, so the
+    // scheduler's count is the driver's.
     int active() const { return scheduler_->active(); }
-    bool holds(int sequence_id) const { return sessions_.count(sequence_id) != 0; }
-    // The sequence's session, for readouts only: the caller must not drive it.
-    const Session<ModelT>* find(int sequence_id) const {
-        const auto entry = sessions_.find(sequence_id);
-        return entry == sessions_.end() ? nullptr : &entry->second.session;
+    bool holds(int request_id) const { return requests_.count(request_id) != 0; }
+    // The running sample's session, for readouts only: the caller must not
+    // drive it.
+    const Session<ModelT>* find(int request_id) const {
+        const auto request_entry = requests_.find(request_id);
+        if (request_entry == requests_.end()) return nullptr;
+        const auto slot = sessions_.find(request_entry->second.current);
+        return slot == sessions_.end() ? nullptr : &slot->second.session;
     }
 
 private:
@@ -275,66 +337,214 @@ private:
     // public header of the frontend must not hand it to every includer.
     using SequenceOutcome = scheduler::SequenceOutcome;
 
+    // One admitted request: the prompt every sample shares, the request its
+    // samples were built from, and the samples finished so far.
+    struct Request {
+        std::vector<std::int32_t> prompt;  // the prompt, owned
+        GenerateRequest request;  // sampling/bounds only; its prompt is unused
+        int id = -1;                       // what submit() returned
+        int samples = 1;
+        int next = 0;        // sample index to start next
+        int current = -1;    // sequence id of the running sample, -1 otherwise
+        int prompt_fed = 0;  // what the samples fed, summed
+        std::vector<GenerateResult> results;
+        // The completed prompt, cloned once per sample after the first. Absent
+        // for a single-sample request, which never needs it.
+        std::optional<Session<ModelT>> source;
+        bool failed = false;
+        std::string error;
+
+        int prompt_length() const { return static_cast<int>(prompt.size()); }
+    };
+
     struct Slot {
-        Slot(const ModelT& model, const GenerateRequest& request)
-            : session(model, request.max_new_tokens, request.eos_token,
-                      request.sampling, request.stop_tokens),
-              tokens(request.prompt, request.prompt + request.prompt_len) {}
+        Slot(Session<ModelT> session, Request* request)
+            : session(std::move(session)), request(request) {}
 
         Session<ModelT> session;
-        std::vector<std::int32_t> tokens;  // the prompt, owned: outlives the request
+        // The request this sample belongs to. A pointer, not an id: the map
+        // keeps element addresses stable, so the per-step path is one lookup,
+        // not two.
+        Request* request;
         std::uint64_t prefill_ns = 0;
         std::uint64_t decode_ns = 0;
         std::uint32_t decode_steps = 0;
-        // Prompt tokens this sequence's own model calls fed, the adopted
-        // prefix excluded: what a server reports as prompt_n.
+        // Prompt tokens this sample's own model calls fed, the adopted prefix
+        // excluded: what a server reports as prompt_n.
         int prompt_fed = 0;
-
-        const std::int32_t* prompt() const { return tokens.data(); }
-        int prompt_len() const { return static_cast<int>(tokens.size()); }
     };
+
     using SlotMap = std::unordered_map<int, Slot>;
     using SlotIterator = typename SlotMap::iterator;
+    using RequestMap = std::unordered_map<int, Request>;
 
-    // The request contract is validated once, above, through the same
-    // `validate_request` the serial driver calls -- there is no second copy of
-    // the refusal text here.
+    // An admitted sequence that is not yet owned by a request. Admission comes
+    // first (it is the only expensive thing that can be refused for free), so
+    // every failure between it and registration has to hand the slot back --
+    // this makes that automatic instead of a release() call per early return.
+    struct PendingSequence {
+        PendingSequence(scheduler::Scheduler* scheduler, int id)
+            : scheduler(scheduler), id(id) {}
+        ~PendingSequence() {
+            if (!kept) {
+                scheduler->finish(id, scheduler::SequenceOutcome::Cancelled);
+            }
+        }
+        PendingSequence(const PendingSequence&) = delete;
+        PendingSequence& operator=(const PendingSequence&) = delete;
+
+        void keep() { kept = true; }
+
+        scheduler::Scheduler* scheduler;
+        int id;
+        bool kept = false;
+    };
+
+    // One slot, asked for. The scheduler's refusals are all literals, so it
+    // speaks `const char**`; the frontend's channel is a std::string, so the
+    // message is copied rather than handing the caller a pointer into this
+    // frame.
+    std::optional<int> admit(int prompt_len, int prompt_fed,
+                             int max_new_tokens, std::string* error) {
+        const char* scheduler_error = nullptr;
+        auto sequence = scheduler_->submit(
+            {prompt_len, prompt_fed, max_new_tokens,
+             static_cast<int>(model_.config().context_length)},
+            &scheduler_error);
+        if (!sequence && error != nullptr && scheduler_error != nullptr) {
+            *error = scheduler_error;
+        }
+        return sequence;
+    }
 
     static std::optional<int> refuse(std::string* error, const char* message) {
         if (error != nullptr) *error = message;
         return std::nullopt;
     }
 
-    // The one place a sequence leaves the driver: the scheduler releases its
-    // blocks under its own vocabulary, the result is handed out when asked for,
-    // and the session (with its model state) is destroyed. The reason recorded
-    // here is the frontend's, which is what a client reads.
-    void drop(SlotIterator entry, FinishReason reason,
-              InterleavedResult* finished) {
-        // The sequence leaves the driver before the scheduler is told: a caller
-        // that reacts to the result (cancel, submit) must not find it still
-        // live, and a rehash of `sessions_` would invalidate `entry`. The
-        // scheduler still owns the blocks, so nothing can reuse them before
-        // finish() below returns them.
-        const int sequence_id = entry->first;
-        const Session<ModelT>& session = entry->second.session;
-        InterleavedResult result;
-        result.sequence_id = sequence_id;
-        result.result.tokens = session.tokens();
-        result.result.logprobs = session.logprobs();
-        result.result.finish_reason = reason;
-        result.result.prefill_ns = entry->second.prefill_ns;
-        result.result.decode_ns = entry->second.decode_ns;
-        result.result.decode_steps = entry->second.decode_steps;
-        result.prompt_fed = entry->second.prompt_fed;
+    // Clones a session whose prompt is complete into the group's source. The
+    // session must be exactly that state (nothing generated), which is what a
+    // full cache hit and the prompt-complete hook both guarantee.
+    bool capture_source(Request& request, const Session<ModelT>& session,
+                        std::string* error) {
+        auto source = make_session(model_, request.request,
+                                   request.request.sampling, error);
+        if (!source) return false;
+        if (!source->adopt_prefilled(session, request.prompt.data(),
+                                     request.prompt_length(), error)) {
+            return false;
+        }
+        request.source.emplace(std::move(*source));
+        return true;
+    }
+
+    // Records a finished sample and releases its sequence. Either the request
+    // continues with its next sample or it ends and is delivered.
+    InterleavedEvent end_sample(SlotIterator slot_entry, Request& request,
+                                FinishReason reason,
+                                InterleavedResult* finished) {
+        const int sequence_id = slot_entry->first;
+        Slot& slot = slot_entry->second;
+        const Session<ModelT>& session = slot.session;
+        GenerateResult result;
+        result.tokens = session.tokens();
+        result.logprobs = session.logprobs();
+        result.finish_reason = reason;
+        result.prefill_ns = slot.prefill_ns;
+        result.decode_ns = slot.decode_ns;
+        result.decode_steps = slot.decode_steps;
         // The session's sticky flag is authoritative: a model failure raises it
         // whatever the caller passed, and its message is the one that was
         // recorded when the failure happened.
-        result.failed = session.failed();
-        if (result.failed) result.error = session.error();
-        sessions_.erase(entry);
+        request.failed = session.failed();
+        if (request.failed) request.error = session.error();
+        request.prompt_fed += slot.prompt_fed;
+        // The sequence leaves the driver before the scheduler is told: a caller
+        // that reacts to the result (cancel, submit) must not find it still
+        // live, and a rehash of `sessions_` would invalidate `slot_entry`. The
+        // scheduler still owns the blocks, so nothing can reuse them before
+        // finish() below returns them.
+        sessions_.erase(slot_entry);
         scheduler_->finish(sequence_id, outcome_of(reason));
-        if (finished != nullptr) *finished = std::move(result);
+        request.current = -1;
+        request.results.push_back(std::move(result));
+        // A cancelled or failed sample ends the request: the samples after it
+        // never run. A cancel reports them as cancelled, exactly as
+        // generate_samples does; a failure answers 5xx and needs no results.
+        if (reason == FinishReason::Cancelled && !request.failed) {
+            while (static_cast<int>(request.results.size()) < request.samples) {
+                request.results.push_back(cancelled_result());
+            }
+        }
+        if (request.failed || reason == FinishReason::Cancelled) {
+            // deliver() destroys the request, so the outcome is read first.
+            const bool failed = request.failed;
+            deliver(request, finished);
+            return failed ? InterleavedEvent::Failed
+                          : InterleavedEvent::Cancelled;
+        }
+        if (request.next >= request.samples) {
+            deliver(request, finished);
+            return InterleavedEvent::Finished;
+        }
+        std::string start_error;
+        if (start_sample(request, &start_error)) {
+            return InterleavedEvent::Progressed;
+        }
+        request.failed = true;
+        request.error = start_error;
+        deliver(request, finished);
+        return InterleavedEvent::Failed;
+    }
+
+    // Starts the request's next sample into the slot its predecessor just
+    // released: it is the only caller, and end_sample() is what released the
+    // slot, so the cap cannot refuse it and the pool cannot either (the same
+    // reservation was already held). A refusal is therefore not the request's
+    // own: it means the pool is too small for the cap, and the request fails
+    // instead of waiting for blocks that nothing will free.
+    //
+    // The slot is asked for before the state is cloned, so a refusal costs
+    // nothing -- and the clone is the expensive half (a whole sequence's KV).
+    bool start_sample(Request& request, std::string* error) {
+        const int prompt_len = request.prompt_length();
+        // Its sequence starts with the whole prompt already in KV, so it
+        // decodes immediately instead of re-prefilling what the group paid for.
+        auto sequence = admit(prompt_len, prompt_len,
+                              request.request.max_new_tokens, error);
+        if (!sequence) return false;
+        PendingSequence pending(scheduler_, *sequence);
+        std::optional<Session<ModelT>> session = make_session(
+            model_, request.request, sample_params(request.request, request.next),
+            error);
+        if (!session) return false;
+        if (!session->adopt_prefilled(*request.source, request.prompt.data(),
+                                      prompt_len, error)) {
+            return false;
+        }
+        ++request.next;
+        request.current = *sequence;
+        // The last sample to start is the last one to clone: the source state
+        // (a whole sequence's worth of KV) must not stay resident through its
+        // decode, where nothing reads it again.
+        if (request.next >= request.samples) request.source.reset();
+        sessions_.emplace(*sequence, Slot{std::move(*session), &request});
+        pending.keep();
+        return true;
+    }
+
+    // The one place a request leaves the driver: its results are handed out
+    // when asked for, and every session it held is already gone.
+    void deliver(Request& request, InterleavedResult* finished) {
+        const int id = request.id;
+        if (finished != nullptr) {
+            finished->request_id = id;
+            finished->results = std::move(request.results);
+            finished->prompt_fed = request.prompt_fed;
+            finished->failed = request.failed;
+            finished->error = std::move(request.error);
+        }
+        requests_.erase(id);
     }
 
     // A session that ended by itself already has a terminal reason; the
@@ -368,5 +578,7 @@ private:
     CancelCheck cancel_;
     PromptSink on_prompt_;
     SlotMap sessions_;
+    RequestMap requests_;
+    int next_request_id_ = 0;
 };
 }  // namespace instinct::frontend

@@ -718,9 +718,9 @@ def mixed_traffic_probe(port: int, long_csv: str, plain_csv: str,
     """Interleave every request shape, then read the accounting while it runs.
 
     The executor owns two kinds of request: the ones the interleaving driver
-    runs (n == 1, no drafting) and the ones that keep their serial driver and
-    wait for the model to be free (n > 1, /score). Both kinds are live at the
-    same time only under this mix, and the reconciliation identity has to hold
+    runs (any n, no drafting) and the ones that keep their serial driver and
+    wait for the model to be free (/score). Both kinds are live at the same
+    time only under this mix, and the reconciliation identity has to hold
     across the handoffs -- a task that changes owner must never leave
     `requests` or land in no bucket.
 

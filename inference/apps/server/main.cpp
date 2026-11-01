@@ -968,14 +968,14 @@ std::function<bool()> make_cancel(std::shared_ptr<ResponseWriter> writer,
 
 // Aggregates per-result timing into one request-level timings object. The
 // cache acquisition time is server-side prompt preparation not visible to the
-// driver; for n>1 the shared internal prefill is already attributed to the
-// first result by generate_samples().
+// driver; a group's shared prefill is already attributed to the first result,
+// so summing the results gives the request's prompt time.
 //
 // `prompt_fed` is how many prompt tokens were really forwarded -- 0 for an
 // exact cache hit, the whole prompt minus the adopted prefix for a miss or a
 // prefix hit, and 0 again when a cancellation stopped the prompt partway. The
-// caller knows that number (the serial drivers derive it, the interleaving
-// driver reports it per sequence); the one rule applied here is that a prompt
+// caller knows that number (the serial driver derives it, the interleaving
+// driver reports it per request); the one rule applied here is that a prompt
 // is either forwarded whole or reported as not forwarded at all, so
 // prompt_n + cache_n is never a partial prompt a client cannot account for.
 template <typename Timings>
@@ -993,7 +993,7 @@ inline Timings make_prompt_timings(std::size_t prompt_len, std::uint32_t cache_n
     return timings;
 }
 
-// The serial drivers' form: everything they prefilled (or nothing at all).
+// The serial driver's form: everything it prefilled (or nothing at all).
 template <typename Timings>
 inline Timings make_prompt_timings(std::size_t prompt_len, std::uint32_t cache_n,
                                    std::uint64_t queue_ns,
@@ -1007,9 +1007,9 @@ inline Timings make_prompt_timings(std::size_t prompt_len, std::uint32_t cache_n
 }
 
 // One result's timings. `prompt_fed` is how many prompt tokens its own model
-// calls forwarded: the interleaving driver reports it per sequence, and the
-// serial drivers pass nothing (their prompt was either forwarded whole or
-// not at all). Both cases land on the one rule in make_prompt_timings.
+// calls forwarded: the interleaving driver reports it per request, and the
+// serial driver passes nothing (its prompt was either forwarded whole or not at
+// all). Both cases land on the one rule in make_prompt_timings.
 inline instinct::frontend::RequestTimings make_timings(
     std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t queue_ns,
     std::uint64_t acquire_ns,
@@ -1024,17 +1024,22 @@ inline instinct::frontend::RequestTimings make_timings(
     return timings;
 }
 
+// The interleaving driver's form: one request, every sample's result. The
+// prompt was forwarded by whichever sample ran the prefill, so the count comes
+// from the driver rather than being assumed.
 inline instinct::frontend::RequestTimings make_timings(
     std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t queue_ns,
     std::uint64_t acquire_ns,
-    const std::vector<instinct::frontend::GenerateResult>& results) {
-    auto timings = make_prompt_timings<instinct::frontend::RequestTimings>(
-        prompt_len, cache_n, queue_ns, acquire_ns);
-    for (const auto& result : results) {
-        timings.prompt_ns += result.prefill_ns;
-        timings.predicted_n += static_cast<std::uint32_t>(result.tokens.size());
-        timings.predicted_ns += result.decode_ns;
-        timings.decode_steps += result.decode_steps;
+    const std::vector<instinct::frontend::GenerateResult>& results,
+    std::optional<std::uint32_t> prompt_fed = std::nullopt) {
+    auto timings = make_timings(prompt_len, cache_n, queue_ns, acquire_ns,
+                                results.front(), prompt_fed);
+    for (std::size_t i = 1; i < results.size(); ++i) {
+        timings.prompt_ns += results[i].prefill_ns;
+        timings.predicted_n +=
+            static_cast<std::uint32_t>(results[i].tokens.size());
+        timings.predicted_ns += results[i].decode_ns;
+        timings.decode_steps += results[i].decode_steps;
     }
     return timings;
 }
@@ -1129,6 +1134,17 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     PrefillCache<ModelT>* cache, std::uint64_t queue_ns) {
     GenerationStats counters(stats, std::move(active), query.tokens.size(),
                              query.speculative);
+    // The serial driver is reached only by requests the interleaving driver
+    // refuses (MTP drafting), which are single-sample by construction -- n > 1
+    // is the driver's. Answering one sample of a group here would silently drop
+    // the rest, so the invariant is stated where it is relied on.
+    if (query.samples != 1) {
+        counters.reject();
+        (void)writer->send(make_error(
+            400, "serial generation is single-sample; n > 1 is the driver's",
+            keep_alive));
+        return;
+    }
     using instinct::frontend::StepResult;
     instinct::frontend::GenerateRequest request =
         make_request(query, prefill_chunk);
@@ -1138,7 +1154,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
     bool stream_started = false;
     try {
         if (!query.stream) {
-            std::optional<std::vector<instinct::frontend::GenerateResult>> results;
+            std::optional<instinct::frontend::GenerateResult> result;
             instinct::frontend::RequestTimings timings;
             if (cache_eligible) {
                 instinct::frontend::PrefillOutcome outcome;
@@ -1152,44 +1168,34 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     (void)writer->send(make_error(500, error, keep_alive));
                     return;
                 }
-                const bool cancelled_before_prefill =
-                    outcome == instinct::frontend::PrefillOutcome::Cancelled;
-                if (cancelled_before_prefill) {
-                    results = std::vector<instinct::frontend::GenerateResult>(
-                        static_cast<std::size_t>(query.samples),
-                        cancelled_prompt(query));
+                if (outcome == instinct::frontend::PrefillOutcome::Cancelled) {
+                    result = cancelled_prompt(query);
+                    timings = make_prompt_timings<
+                        instinct::frontend::RequestTimings>(
+                        query.tokens.size(), 0, queue_ns, acquire_ns, false);
                 } else {
-                    results = instinct::frontend::generate_samples(
-                        model, request, query.samples, &error, source);
-                }
-                if (results) {
-                    timings = cancelled_before_prefill
-                                  ? make_prompt_timings<
-                                        instinct::frontend::RequestTimings>(
-                                        query.tokens.size(), 0, queue_ns,
-                                        acquire_ns, false)
-                                  : make_timings(query.tokens.size(),
-                                                 acquired.reused_tokens, queue_ns,
-                                                 acquire_ns, *results);
+                    result = instinct::frontend::generate_from_prefilled(
+                        model, request, *source, &error);
+                    if (result) {
+                        timings = make_timings(query.tokens.size(),
+                                               acquired.reused_tokens, queue_ns,
+                                               acquire_ns, *result);
+                    }
                 }
             } else {
-                results = instinct::frontend::generate_samples(
-                    model, request, query.samples, &error);
-                if (results) {
-                    timings = make_timings(query.tokens.size(), 0, queue_ns, 0, *results);
+                result = instinct::frontend::generate(model, request, &error);
+                if (result) {
+                    timings = make_timings(query.tokens.size(), 0, queue_ns, 0, *result);
                 }
             }
-            if (!results) {
+            if (!result) {
                 (void)writer->send(make_error(500, error, keep_alive));
                 return;
             }
-            counters.finish_samples(*results);
+            (void)counters.finish(*result);
             if (peer_abandoned(writer, server_stopping)) return;
-            const std::string body =
-                results->size() > 1
-                    ? instinct::frontend::json_generate_results(*results, timings)
-                    : instinct::frontend::json_generate_result(results->front(),
-                                                               timings);
+            const std::string body = instinct::frontend::json_generate_result(
+                *result, timings);
             (void)send_json_body(writer, body, keep_alive, &counters);
             return;
         }
@@ -1418,7 +1424,12 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         entry.cache_store = found.eligible && found.prefix_len < prompt_len;
 
         std::string error;
-        const auto admitted = driver.submit(entry.request, &error, found.session);
+        // A group is one request with one prompt: the driver runs its samples
+        // one at a time on a single sequence, cloning the completed prompt
+        // between them (what generate_samples does on the serial path).
+        const auto admitted = driver.submit(
+            entry.request, &error,
+            {found.session, query.samples});
         entry.acquire_ns = instinct::frontend::elapsed_ns(started);
         if (!admitted) {
             // The queue took it but the pool would not: the task still has to
@@ -1443,7 +1454,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     };
 
     const auto finish_generation = [&](InterleavedResult& done) {
-        const auto found = live.find(done.sequence_id);
+        const auto found = live.find(done.request_id);
         if (found == live.end()) return;
         DrivenGeneration<ModelT> entry = std::move(found->second);
         live.erase(found);
@@ -1460,15 +1471,15 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             writer->finish();
             return;
         }
-        // The sequence reports what its own model calls forwarded, so a request
-        // that interleaved with others reports the same numbers as a serial one.
+        // The request reports what its own model calls forwarded, so one that
+        // interleaved with others reports the same numbers as a serial one.
         const auto timings = make_timings(
             entry.prompt.size(), entry.cache_n, entry.queue_ns, entry.acquire_ns,
-            done.result, static_cast<std::uint32_t>(done.prompt_fed));
-        (void)entry.counters->finish(done.result);
+            done.results, static_cast<std::uint32_t>(done.prompt_fed));
+        (void)entry.counters->finish_samples(done.results);
         if (entry.stream) {
-            (void)writer->send(
-                instinct::frontend::sse_finish_event(done.result, timings));
+            (void)writer->send(instinct::frontend::sse_finish_event(
+                done.results.front(), timings));
             writer->finish();
             return;
         }
@@ -1476,8 +1487,11 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             writer->finish();
             return;
         }
-        const std::string body = instinct::frontend::json_generate_result(
-            done.result, timings);
+        const std::string body =
+            done.results.size() > 1
+                ? instinct::frontend::json_generate_results(done.results, timings)
+                : instinct::frontend::json_generate_result(done.results.front(),
+                                                           timings);
         (void)send_json_body(writer, body, entry.keep_alive,
                              entry.counters.get());
         writer->finish();
@@ -1522,10 +1536,10 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     const auto dispatch = [&](QueuedTask& task, ActiveCount active,
                               std::uint64_t queue_ns, bool may_defer) {
         // The requests the driver can own. Everything else (a score batch,
-        // n > 1, MTP drafting) keeps its serial driver and runs when the model
-        // is free: one owner of the model at a time.
+        // MTP drafting) keeps its serial driver and runs when the model is
+        // free: one owner of the model at a time.
         auto* query = std::get_if<instinct::frontend::GenerateQuery>(&task.payload);
-        if (query != nullptr && query->samples == 1 && !query->speculative) {
+        if (query != nullptr && !query->speculative) {
             admit_generation(task, *query, std::move(active), queue_ns);
         } else if (may_defer) {
             deferred.emplace(
@@ -1558,7 +1572,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             } catch (const std::exception& exception) {
                 abort_live(exception.what());
             }
-            if (done.sequence_id >= 0) finish_generation(done);
+            if (done.request_id >= 0) finish_generation(done);
             continue;
         }
         // Nothing is live: the model is free, so the next task may be one the

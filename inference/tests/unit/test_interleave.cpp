@@ -11,6 +11,7 @@
 #include "scheduler/kv_blocks.h"
 #include "scheduler/scheduler.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -18,6 +19,7 @@
 #include <vector>
 
 using instinct::frontend::FinishReason;
+using instinct::frontend::GenerateResult;
 using instinct::frontend::GenerateRequest;
 using instinct::frontend::generate;
 using instinct::frontend::InterleavedEvent;
@@ -54,7 +56,7 @@ GenerateRequest request(const std::vector<std::int32_t>& prompt, int max_new_tok
     return request;
 }
 
-// Runs the driver until nothing is left, returning the sequences in the order
+// Runs the driver until nothing is left, returning the requests in the order
 // they ended. The round cap makes a stalled loop fail instead of hanging.
 std::vector<InterleavedResult> drain(InterleavedSessions<Model>& driver,
                                      int rounds = 400) {
@@ -62,10 +64,20 @@ std::vector<InterleavedResult> drain(InterleavedSessions<Model>& driver,
     while (driver.active() > 0 && rounds-- > 0) {
         InterleavedResult result;
         CHECK(driver.run_once(&result) != InterleavedEvent::Failed);
-        if (result.sequence_id >= 0) finished.push_back(result);
+        if (result.request_id >= 0) finished.push_back(result);
     }
     CHECK(driver.active() == 0);
     return finished;
+}
+
+// A group's samples must reproduce the serial group driver token for token:
+// same prompt, same seed + i, so cloning the prompt cannot change the answer.
+void check_group_matches(const InterleavedResult& done,
+                         const std::vector<GenerateResult>& expected) {
+    CHECK(done.results.size() == expected.size());
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        CHECK(done.results[index].tokens == expected[index].tokens);
+    }
 }
 }  // namespace
 
@@ -121,16 +133,20 @@ int main() {
         const InterleavedResult* long_result = nullptr;
         const InterleavedResult* short_result = nullptr;
         for (const InterleavedResult& result : finished) {
-            if (result.sequence_id == *long_id) long_result = &result;
-            if (result.sequence_id == *short_id) short_result = &result;
+            if (result.request_id == *long_id) long_result = &result;
+            if (result.request_id == *short_id) short_result = &result;
         }
         CHECK(long_result != nullptr && short_result != nullptr);
-        CHECK(long_result->result.tokens == expected_long->tokens);
-        CHECK(long_result->result.logprobs == expected_long->logprobs);
-        CHECK(long_result->result.finish_reason == FinishReason::MaxTokens);
-        CHECK(short_result->result.tokens == expected_short->tokens);
-        CHECK(short_result->result.logprobs == expected_short->logprobs);
-        CHECK(short_result->result.finish_reason == FinishReason::MaxTokens);
+        CHECK(long_result->results.size() == 1);
+        CHECK(short_result->results.size() == 1);
+        const GenerateResult& long_done = long_result->results.front();
+        const GenerateResult& short_done = short_result->results.front();
+        CHECK(long_done.tokens == expected_long->tokens);
+        CHECK(long_done.logprobs == expected_long->logprobs);
+        CHECK(long_done.finish_reason == FinishReason::MaxTokens);
+        CHECK(short_done.tokens == expected_short->tokens);
+        CHECK(short_done.logprobs == expected_short->logprobs);
+        CHECK(short_done.finish_reason == FinishReason::MaxTokens);
 
         // Timing is attributed per sequence, not per executor call. Exact
         // steps here, not a comparison against the serial run: a regression in
@@ -138,11 +154,11 @@ int main() {
         // The last sampled token is never decoded, so 4 output tokens are 3
         // steps and 3 tokens are 2. The 9-token prompt is 3 chunks (4/4/1) and
         // the 3-token one is 1, so the long prefill cost more of its own time.
-        CHECK(long_result->result.decode_steps == 3);
-        CHECK(short_result->result.decode_steps == 2);
-        CHECK(long_result->result.prefill_ns > short_result->result.prefill_ns);
-        CHECK(long_result->result.decode_ns > 0);
-        CHECK(short_result->result.decode_ns > 0);
+        CHECK(long_done.decode_steps == 3);
+        CHECK(short_done.decode_steps == 2);
+        CHECK(long_done.prefill_ns > short_done.prefill_ns);
+        CHECK(long_done.decode_ns > 0);
+        CHECK(short_done.decode_ns > 0);
         // Prompt tokens are attributed the same way: each sequence reports the
         // tokens its own model calls fed, so a server can report prompt_n
         // without knowing what ran in between.
@@ -151,7 +167,7 @@ int main() {
 
         // The short prompt finished first even though it arrived second: that
         // is the interleaving, and it is what a client feels as TTFT.
-        CHECK(finished.front().sequence_id == *short_id);
+        CHECK(finished.front().request_id == *short_id);
 
         // Every sampled token reached the sink, in the order it was emitted.
         std::vector<std::int32_t> long_tokens;
@@ -203,7 +219,7 @@ int main() {
         for (int rounds = 0; watching.active() > 0 && rounds < 200; ++rounds) {
             InterleavedResult result;
             watching.run_once(&result);
-            if (result.sequence_id >= 0) cancelled_results.push_back(result);
+            if (result.request_id >= 0) cancelled_results.push_back(result);
         }
         CHECK(checked > 8);  // the predicate really gated the work
         CHECK(cancelled_results.size() >= 1);  // at least one ended as cancelled
@@ -220,20 +236,18 @@ int main() {
         CHECK(source.has_value());
         CHECK(outcome == instinct::frontend::PrefillOutcome::Complete);
         GenerateRequest prefix_request = request(long_prompt, 2);
-        std::uint32_t reused = 0;
         const auto prefixed_id =
-            driver.submit(prefix_request, &submit_error, &*source, &reused);
+            driver.submit(prefix_request, &submit_error, {&*source, 1});
         CHECK(prefixed_id.has_value());
-        CHECK(reused == static_cast<std::uint32_t>(long_prompt.size()));
         const std::vector<InterleavedResult> prefixed = drain(driver);
         CHECK(prefixed.size() == 1);
         const auto serial = generate(*model, prefix_request, &error);
         CHECK(serial.has_value());
-        CHECK(prefixed.front().result.tokens == serial->tokens);
-        CHECK(prefixed.front().result.decode_steps == 1);
+        CHECK(prefixed.front().results.front().tokens == serial->tokens);
+        CHECK(prefixed.front().results.front().decode_steps == 1);
         // The prefix was not re-run: a re-prefill would charge prompt time and
         // claim prompt tokens this sequence never fed.
-        CHECK(prefixed.front().result.prefill_ns == 0);
+        CHECK(prefixed.front().results.front().prefill_ns == 0);
         CHECK(prefixed.front().prompt_fed == 0);
         CHECK(manager.free_blocks() == kBlockCount);
 
@@ -254,8 +268,9 @@ int main() {
         CHECK(cancelling.active() == 0);
         CHECK(!cancelled.failed);
         CHECK(cancelled.error.empty());
-        CHECK(cancelled.result.finish_reason == FinishReason::Cancelled);
-        CHECK(cancelled.result.tokens.size() == 1);  // one token, then the sink stopped
+        CHECK(cancelled.results.front().finish_reason == FinishReason::Cancelled);
+        // One token, then the sink stopped.
+        CHECK(cancelled.results.front().tokens.size() == 1);
         CHECK(cancelling_manager.free_blocks() == kBlockCount);
 
         // The prompt sink fires exactly once per sequence, at the moment the prompt is
@@ -288,6 +303,74 @@ int main() {
         }
         CHECK(prompt_ids[0] != prompt_ids[1]);
         CHECK(prompt_manager.free_blocks() == kBlockCount);
+
+        // A group request is one request, one sequence at a time: the samples
+        // clone the completed prompt and run one after another, and the tokens
+        // must be exactly what the serial group driver (generate_samples)
+        // produces with the same seeds.
+        instinct::frontend::SamplingParams varied = instinct::frontend::kGreedySampling;
+        varied.temperature = 1.0f;
+        varied.seed = 7;
+        GenerateRequest group_request = request(long_prompt, 3);
+        group_request.sampling = varied;
+        const auto expected_group =
+            instinct::frontend::generate_samples(*model, group_request, 3, &error);
+        CHECK(expected_group.has_value());
+        for (int group_limits : {4, 1}) {
+            BlockManager group_manager(kBlockTokens, kBlockCount);
+            AdmissionLimits group_admission = limits;
+            group_admission.max_sequences = group_limits;
+            Scheduler group_scheduler(&group_manager, kChunk, group_admission);
+            InterleavedSessions<Model> grouping(*model, &group_scheduler);
+            const auto group_id =
+                grouping.submit(group_request, &submit_error, {nullptr, 3});
+            CHECK(group_id.has_value());
+            // One live sequence, never n -- even at a cap of one, where the
+            // samples take turns on the single slot.
+            CHECK(grouping.active() == 1);
+            const std::vector<InterleavedResult> grouped = drain(grouping, 800);
+            CHECK(grouped.size() == 1);
+            check_group_matches(grouped.front(), *expected_group);
+            // The prompt was fed once for the whole group, by its first sample.
+            CHECK(grouped.front().prompt_fed ==
+                  static_cast<int>(long_prompt.size()));
+            // A cap of one proves succession: each sample is admitted only
+            // after its predecessor's slot came back, so the group never needs
+            // more than the one slot it was given.
+            CHECK(group_manager.free_blocks() == kBlockCount);
+        }
+
+        // A group beside another request at a cap of two: the group holds
+        // exactly one slot, which is what lets the plain request be admitted at
+        // all under a cap of two. Both then interleave, and each sees only its
+        // own tokens.
+        {
+            BlockManager shared_manager(kBlockTokens, kBlockCount);
+            AdmissionLimits shared_limits = limits;
+            shared_limits.max_sequences = 2;
+            Scheduler shared_scheduler(&shared_manager, kChunk, shared_limits);
+            InterleavedSessions<Model> sharing(*model, &shared_scheduler);
+            const auto shared_group =
+                sharing.submit(group_request, &submit_error, {nullptr, 3});
+            const auto shared_plain = sharing.submit(short_request, &submit_error);
+            CHECK(shared_group.has_value() && shared_plain.has_value());
+            // Two live sequences under a cap of two: had the group taken one
+            // slot per sample, this would be the third sequence and refused.
+            CHECK(sharing.active() == 2);
+            const std::vector<InterleavedResult> shared_done =
+                drain(sharing, 1200);
+            CHECK(shared_done.size() == 2);
+            for (const InterleavedResult& result : shared_done) {
+                if (result.request_id == *shared_group) {
+                    check_group_matches(result, *expected_group);
+                } else {
+                    CHECK(result.request_id == *shared_plain);
+                    CHECK(result.results.size() == 1);
+                    CHECK(result.results.front().tokens == expected_short->tokens);
+                }
+            }
+            CHECK(shared_manager.free_blocks() == kBlockCount);
+        }
 
         // A speculative request is refused rather than silently driven by the
         // wrong decode loop.

@@ -87,6 +87,36 @@ inline bool validate_request(const GenerateRequest& request, std::string* error)
 
 inline bool always_continue(const StepResult&) { return true; }
 
+// The request contract for n > 1, in one place because both drivers enforce it
+// (generate_samples on the serial path, InterleavedSessions' submit). Refused
+// here rather than at the HTTP layer, so a caller of the frontend gets the same
+// answer as a client of the server.
+inline bool validate_samples(const GenerateRequest& request, int samples,
+                             std::string* error) {
+    const auto refuse = [&](const char* message) {
+        if (error != nullptr) *error = message;
+        return false;
+    };
+    if (samples <= 0) return refuse("samples must be positive");
+    // Temperature 0 would repeat one deterministic output, and speculative
+    // drafting would give every sample the same draft.
+    if (samples > 1 && !supports_group_sampling(request.sampling)) {
+        return refuse("samples > 1 requires temperature > 0");
+    }
+    if (samples > 1 && request.speculative) {
+        return refuse("speculative does not support samples > 1");
+    }
+    return true;
+}
+
+// Sample i's sampling: the group's parameters with the seed offset, so a fixed
+// seed reproduces the whole group and every sample is independent.
+inline SamplingParams sample_params(const GenerateRequest& request, int index) {
+    SamplingParams sampling = request.sampling;
+    sampling.seed += static_cast<std::uint64_t>(index);
+    return sampling;
+}
+
 inline GenerateResult cancelled_result(std::uint64_t prefill_ns = 0) {
     GenerateResult result{{}, {}, FinishReason::Cancelled, std::nullopt};
     result.prefill_ns = prefill_ns;
@@ -585,18 +615,7 @@ std::optional<std::vector<GenerateResult>> generate_samples(
     const ModelT& model, const GenerateRequest& request, int samples,
     std::string* error = nullptr,
     const Session<ModelT>* prefilled_source = nullptr) {
-    if (samples <= 0) {
-        if (error != nullptr) *error = "samples must be positive";
-        return std::nullopt;
-    }
-    if (samples > 1 && !supports_group_sampling(request.sampling)) {
-        if (error != nullptr) *error = "samples > 1 requires temperature > 0";
-        return std::nullopt;
-    }
-    if (samples > 1 && request.speculative) {
-        if (error != nullptr) *error = "speculative does not support samples > 1";
-        return std::nullopt;
-    }
+    if (!validate_samples(request, samples, error)) return std::nullopt;
     if (!validate_request(request, error)) return std::nullopt;
     if (request.cancel && request.cancel()) {
         std::vector<GenerateResult> cancelled(
@@ -635,8 +654,7 @@ std::optional<std::vector<GenerateResult>> generate_samples(
     results.reserve(static_cast<std::size_t>(samples));
     GenerateRequest sample = request;
     for (int i = 0; i < samples; ++i) {
-        sample.sampling.seed =
-            request.sampling.seed + static_cast<std::uint64_t>(i);
+        sample.sampling = sample_params(request, i);
         if (request.cancel && request.cancel()) {
             results.push_back(cancelled_result());
             continue;
