@@ -143,6 +143,11 @@ int main() {
         CHECK(long_result->result.prefill_ns > short_result->result.prefill_ns);
         CHECK(long_result->result.decode_ns > 0);
         CHECK(short_result->result.decode_ns > 0);
+        // Prompt tokens are attributed the same way: each sequence reports the
+        // tokens its own model calls fed, so a server can report prompt_n
+        // without knowing what ran in between.
+        CHECK(long_result->prompt_fed == static_cast<int>(long_prompt.size()));
+        CHECK(short_result->prompt_fed == static_cast<int>(short_prompt.size()));
 
         // The short prompt finished first even though it arrived second: that
         // is the interleaving, and it is what a client feels as TTFT.
@@ -226,8 +231,10 @@ int main() {
         CHECK(serial.has_value());
         CHECK(prefixed.front().result.tokens == serial->tokens);
         CHECK(prefixed.front().result.decode_steps == 1);
-        // The prefix was not re-run: a re-prefill would charge prompt time.
+        // The prefix was not re-run: a re-prefill would charge prompt time and
+        // claim prompt tokens this sequence never fed.
         CHECK(prefixed.front().result.prefill_ns == 0);
+        CHECK(prefixed.front().prompt_fed == 0);
         CHECK(manager.free_blocks() == kBlockCount);
 
         // A client-driven stop is a cancellation, not a model failure: the two
@@ -260,12 +267,11 @@ int main() {
         std::vector<std::pair<int, int>> prompt_shapes;  // id -> generated count
         InterleavedSessions<Model> prompting(
             *model, &prompt_scheduler, {}, {},
-            [&](int sequence_id) {
+            [&](int sequence_id,
+                const instinct::frontend::Session<Model>& session) {
                 prompt_ids.push_back(sequence_id);
-                const auto* session = prompting.find(sequence_id);
-                CHECK(session != nullptr);
-                prompt_shapes.emplace_back(sequence_id, session->generated());
-                CHECK(session->position() > 0);
+                prompt_shapes.emplace_back(sequence_id, session.generated());
+                CHECK(session.position() > 0);
             });
         CHECK(prompting.submit(long_request, &submit_error).has_value());
         CHECK(prompting.submit(short_request, &submit_error).has_value());

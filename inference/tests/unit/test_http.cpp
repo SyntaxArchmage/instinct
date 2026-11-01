@@ -20,6 +20,7 @@ using instinct::frontend::parse_http_request;
 using instinct::frontend::parse_score_query;
 using instinct::frontend::RequestTimings;
 using instinct::frontend::sse_finish_event;
+using instinct::frontend::sse_error_event;
 using instinct::frontend::sse_token_event;
 using instinct::frontend::StepResult;
 
@@ -660,6 +661,10 @@ void check_output_format() {
     step.done = true;
     CHECK(sse_token_event(step) ==
           "data: {\"token\":5,\"logprob\":0.25,\"done\":true}\n\n");
+    // A failure after the head went out has no status line left: the frame is
+    // the client's only signal that the stream did not end on its own.
+    CHECK(sse_error_event("generation failed") ==
+          "data: {\"error\":\"generation failed\"}\n\n");
     GenerateResult eos_result;
     eos_result.finish_reason = FinishReason::Eos;
     const RequestTimings zero;

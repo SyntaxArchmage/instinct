@@ -9,6 +9,11 @@ namespace {
 using detail::require;
 }  // namespace
 
+int blocks_for(int block_tokens, std::int64_t tokens) {
+    if (tokens <= 0 || block_tokens <= 0) return 0;
+    return static_cast<int>((tokens + block_tokens - 1) / block_tokens);
+}
+
 BlockManager::BlockManager(int block_tokens, int block_count)
     : block_tokens_(block_tokens), block_count_(block_count) {
     require(block_tokens > 0, "scheduler: block_tokens must be positive");

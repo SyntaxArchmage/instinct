@@ -383,8 +383,8 @@ executor，再按 `/model.max_queued` 填满队列（每个只 4-token——它�
 task）。填满后先轮询到
 `queue_depth == max_queued` 再发多余请求，否则"被拒的"可能是某个填充请求。
 `queue_rejected` 是对账等式的一个操作数：没有这条 leg，被拒绝的请求既不在
-`completed` 里，也从未被真正触发过，而 `max_concurrency` / `max_queued` 只是源码里
-两个改了也不会有人知道的常量。
+`completed` 里，也从未被真正触发过，而 `max_concurrency`（`--max-concurrency`，默认 1）
+/ `max_queued`（源码常量 16）就只是两个改了也不会有人知道的数。
 idle-reclaim leg 发一个 `/health` 后**不再发请求**，要求连接在 `/model` 报告的
 `idle_timeout_ms`（默认 1000，外加 1.5 s slack）内以 EOF 关闭、且不再吐任何响应字节
 ——keep-alive 槽位持有线程、请求缓冲区和 `max_connections` 的一个名额，必须按配置

@@ -101,7 +101,9 @@ target_link_libraries(instinct-cli PRIVATE instinct_frontend instinct_models ins
                       instinct_warnings)
 
 add_executable(instinct-server apps/server/main.cpp)
-target_link_libraries(instinct-server PRIVATE instinct_frontend instinct_models
+# The executor drives InterleavedSessions over a Scheduler, so the server needs
+# both headers and the scheduler's bookkeeping objects linked in.
+target_link_libraries(instinct-server PRIVATE instinct_interleave instinct_models
                       instinct_loader instinct_warnings)
 
 foreach(target instinct-cli instinct-server)

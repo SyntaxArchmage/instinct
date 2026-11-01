@@ -4,11 +4,14 @@
 #include "build_info.h"
 #include "frontend/generate.h"
 #include "frontend/http.h"
+#include "frontend/interleave.h"
 #include "frontend/score.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
 #include "qwen3.8-27b/chat_template.h"
 #include "qwen3.8-27b/model.h"
+#include "scheduler/kv_blocks.h"
+#include "scheduler/scheduler.h"
 #ifdef INSTINCT_HAVE_CUDA
 #include "qwen3.8-27b/cuda/model.h"
 #endif
@@ -44,15 +47,23 @@
 #include <unordered_map>
 
 namespace {
-// A single executor runs generations in FIFO order (CUDA shares the legacy
-// default stream; the CPU policy is one generation at a time even though the
-// pool tolerates concurrent callers). At most this many may be queued; the
-// next request gets 503.
+// A single executor thread drives the model (CUDA shares the legacy default
+// stream; the CPU pool tolerates concurrent callers, but the executor is
+// serial). Concurrency comes from interleaving prompt chunks, not from
+// threads. At most this many may be queued; the next request gets 503.
 constexpr int kMaxQueuedGenerations = 16;
-// One executor thread serves the queue, so exactly one task runs and the rest
-// wait. The static_assert at the executor's construction keeps the advertised
-// value honest; a second thread must raise both.
-constexpr int kExecutorThreads = 1;
+// One executor thread serves the queue; the number of sequences it drives at
+// once is `--max-concurrency` (one by default: the same one-at-a-time shape the
+// gate and the readout baseline were measured against). A second thread would
+// need its own model stream, so the thread count stays a source constant while
+// the sequence cap is an operator setting.
+constexpr int kDefaultMaxConcurrency = 1;
+constexpr long kMaxConcurrencyOption = 64;
+// The scheduler's block size. A block is the unit admission reserves, and the
+// pool it comes from is bookkeeping today (BlockManager owns no KV memory):
+// what a sequence holds is a claim about memory, not the memory itself. 128
+// keeps a block's bookkeeping within one prefill chunk.
+constexpr int kKvBlockTokens = 128;
 constexpr int kListenBacklog = 16;
 // One thread and one request buffer per connection, so the connection cap is
 // the server's memory ceiling. Deployment capacity, not a request-validation
@@ -99,6 +110,8 @@ void usage() {
         "(default 1000; 0 disables)\n"
         "  --max-connections N  concurrent connections before 503 "
         "(default 128)\n"
+        "  --max-concurrency N  sequences the executor interleaves (default 1;\n"
+        "                       also the scheduler's admission cap)\n"
         "  --prefill-cache-tokens N  total cached prompt tokens (default 32768; 0 disables)\n"
         "  --prefill-cache-entries N cached prompt entries (default 8; 0 disables)\n"
         "  --build-info         print the source commit this binary was built from and exit\n"
@@ -214,6 +227,11 @@ struct ServerStats {
 };
 
 using TaskClock = std::chrono::steady_clock;
+// The executor drives several sequences through one scheduler; these are its
+// vocabulary, not every includer's.
+using instinct::frontend::InterleavedEvent;
+using instinct::frontend::InterleavedResult;
+using instinct::frontend::InterleavedSessions;
 
 instinct::frontend::StatsSnapshot make_stats(
     const ServerStats& stats, std::size_t queue_depth, int active) {
@@ -338,6 +356,23 @@ private:
     bool dead_ = false;
 };
 
+// Sends a JSON body, or answers 413 and counts the task failed when the body
+// cannot be buffered. The writer buffer is the response's one chance: a body
+// over it can never reach the client, so the work must not be counted
+// completed. Every response path that produces a JSON body goes through here,
+// so the rule is applied once.
+template <typename Counters>
+bool send_json_body(const std::shared_ptr<ResponseWriter>& writer,
+                    std::string body, bool keep_alive, Counters* counters) {
+    if (writer->send(make_response(200, "application/json", body, keep_alive))) {
+        return true;
+    }
+    counters->reject();
+    (void)writer->send(
+        make_error(413, "response exceeds the connection buffer", keep_alive));
+    return false;
+}
+
 bool validate_request(const instinct::frontend::GenerateRequest& request,
                       const instinct::models::qwen38::Config& config,
                       std::string* error) {
@@ -413,6 +448,12 @@ inline instinct::frontend::GenerateRequest make_prefill_request(
     return {tokens.data(), static_cast<int>(tokens.size()), 1, -1,
             instinct::frontend::kGreedySampling, prefill_chunk};
 }
+
+// The SSE response head. A stream has no length, so the closing connection is
+// its only frame boundary; the driver's token sink appends events after it.
+constexpr const char* kSseHead =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+    "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
 
 // LRU prompt cache for generation. A cached full prompt can be reused exactly
 // or as a prefix of a longer request; the source sessions are never decoded,
@@ -516,6 +557,49 @@ struct AcquiredPrompt {
     std::uint32_t reused_tokens = 0;
 };
 
+// The cache side of an acquisition: whether the prompt was eligible at all and,
+// when it hit, the source and the prefix it covers. Both executors look up the
+// same way and report the same counters; they differ only in how a missing or
+// partial source gets materialized (the serial driver prefills it eagerly, the
+// interleaving driver fills it the instant its prompt completes).
+template <typename ModelT>
+struct CachedSource {
+    const instinct::frontend::Session<ModelT>* session = nullptr;
+    int prefix_len = 0;  // tokens the source covers; 0 for a miss
+    bool eligible = false;
+};
+
+template <typename ModelT>
+CachedSource<ModelT> lookup_prompt(PrefillCache<ModelT>* cache, ServerStats* stats,
+                                   const std::int32_t* prompt, int prompt_len) {
+    CachedSource<ModelT> found;
+    if (!cache->eligible(static_cast<std::size_t>(prompt_len))) return found;
+    found.eligible = true;
+    found.session = cache->find(prompt, prompt_len, true);
+    if (found.session != nullptr) {
+        found.prefix_len = found.session->position();
+        ++stats->prefill_cache_hits;
+        stats->prefill_cache_reused_tokens.fetch_add(
+            static_cast<std::uint64_t>(found.prefix_len),
+            std::memory_order_relaxed);
+        if (found.prefix_len < prompt_len) ++stats->prefill_cache_prefix_hits;
+    } else {
+        ++stats->prefill_cache_misses;
+    }
+    publish_cache_gauges(*cache, stats);
+    return found;
+}
+
+// The gauges mirror the cache's own state, so every path that can change it
+// (a hit, a store, an eviction) republishes them from one place.
+template <typename ModelT>
+void publish_cache_gauges(const PrefillCache<ModelT>& cache, ServerStats* stats) {
+    stats->prefill_cache_entries.store(cache.entries(), std::memory_order_relaxed);
+    stats->prefill_cache_tokens.store(cache.tokens(), std::memory_order_relaxed);
+    stats->prefill_cache_evictions.store(cache.evictions(),
+                                         std::memory_order_relaxed);
+}
+
 // Returns a prefilled source for cache-eligible requests, storing it on a
 // miss. On a hit the returned source may be shorter than the request; callers
 // use its position as the reused prefix length. `outcome` distinguishes
@@ -523,27 +607,16 @@ struct AcquiredPrompt {
 template <typename ModelT>
 const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
     const ModelT& model, const instinct::frontend::GenerateRequest& request,
-    PrefillCache<ModelT>* cache, ServerStats* stats, bool allow_prefix,
+    PrefillCache<ModelT>* cache, ServerStats* stats,
     instinct::frontend::PrefillOutcome* outcome, AcquiredPrompt* acquired,
     std::string* error) {
-    const auto publish = [&] {
-        stats->prefill_cache_entries.store(cache->entries(),
-                                           std::memory_order_relaxed);
-        stats->prefill_cache_tokens.store(cache->tokens(),
-                                          std::memory_order_relaxed);
-        stats->prefill_cache_evictions.store(cache->evictions(),
-                                             std::memory_order_relaxed);
-    };
-    if (const auto* source = cache->find(request.prompt, request.prompt_len,
-                                         allow_prefix)) {
-        ++stats->prefill_cache_hits;
-        const int prefix_len = source->position();
-        stats->prefill_cache_reused_tokens.fetch_add(prefix_len,
-                                                     std::memory_order_relaxed);
-        if (prefix_len < request.prompt_len) {
-            ++stats->prefill_cache_prefix_hits;
+    const auto publish = [&] { publish_cache_gauges(*cache, stats); };
+    const CachedSource<ModelT> found =
+        lookup_prompt(cache, stats, request.prompt, request.prompt_len);
+    if (found.session != nullptr) {
+        if (found.prefix_len < request.prompt_len) {
             auto full = instinct::frontend::prefill_from_prefix(
-                model, request, *source, outcome, error);
+                model, request, *found.session, outcome, error);
             publish();
             if (*outcome != instinct::frontend::PrefillOutcome::Complete) {
                 return nullptr;
@@ -558,18 +631,16 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
             }
             *outcome = instinct::frontend::PrefillOutcome::Complete;
             if (acquired != nullptr) {
-                acquired->reused_tokens = static_cast<std::uint32_t>(prefix_len);
+                acquired->reused_tokens = static_cast<std::uint32_t>(found.prefix_len);
             }
             return stored;
         }
         *outcome = instinct::frontend::PrefillOutcome::Complete;
         if (acquired != nullptr) {
-            acquired->reused_tokens = static_cast<std::uint32_t>(prefix_len);
+            acquired->reused_tokens = static_cast<std::uint32_t>(found.prefix_len);
         }
-        publish();
-        return source;
+        return found.session;
     }
-    ++stats->prefill_cache_misses;
     auto source = instinct::frontend::prefill_source(model, request, outcome, error);
     publish();
     if (*outcome != instinct::frontend::PrefillOutcome::Complete) return nullptr;
@@ -643,11 +714,17 @@ public:
     std::optional<std::pair<QueuedTask, ActiveCount>> pop() {
         std::unique_lock<std::mutex> lock(mutex_);
         ready_.wait(lock, [this] { return closed_ || !tasks_.empty(); });
-        if (tasks_.empty()) return std::nullopt;
-        QueuedTask task = std::move(tasks_.front());
-        tasks_.pop_front();
-        active_.fetch_add(1, std::memory_order_relaxed);
-        return std::make_pair(std::move(task), ActiveCount(&active_));
+        return take_locked();
+    }
+
+    // The same handoff without waiting. The executor uses it when it has a free
+    // slot: it must never block there, because the sequences it already owns
+    // need driving whether or not another request has arrived. nullopt means
+    // nothing is queued right now (not that the queue is closed -- `pop`
+    // reports that).
+    std::optional<std::pair<QueuedTask, ActiveCount>> try_pop() {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return take_locked();
     }
 
     // Queue depth and active count read in one critical section. `pop()` takes
@@ -670,6 +747,19 @@ public:
     }
 
 private:
+    // One task leaves the queue and enters `active` in the same critical
+    // section, so a snapshot can never see it in neither bucket. The count
+    // travels with the task as `ActiveCount`, whose destructor is the one
+    // release site on every path (including an abandoned task, where no guard
+    // is built).
+    std::optional<std::pair<QueuedTask, ActiveCount>> take_locked() {
+        if (tasks_.empty()) return std::nullopt;
+        QueuedTask task = std::move(tasks_.front());
+        tasks_.pop_front();
+        active_.fetch_add(1, std::memory_order_relaxed);
+        return std::make_pair(std::move(task), ActiveCount(&active_));
+    }
+
     mutable std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<QueuedTask> tasks_;
@@ -863,22 +953,40 @@ std::function<bool()> make_cancel(std::shared_ptr<ResponseWriter> writer,
 // cache acquisition time is server-side prompt preparation not visible to the
 // driver; for n>1 the shared internal prefill is already attributed to the
 // first result by generate_samples().
+//
+// `prompt_fed` is how many prompt tokens were really forwarded -- 0 for an
+// exact cache hit, the whole prompt minus the adopted prefix for a miss or a
+// prefix hit, and 0 again when a cancellation stopped the prompt partway. The
+// caller knows that number (the serial drivers derive it, the interleaving
+// driver reports it per sequence); the one rule applied here is that a prompt
+// is either forwarded whole or reported as not forwarded at all, so
+// prompt_n + cache_n is never a partial prompt a client cannot account for.
+template <typename Timings>
+inline Timings make_prompt_timings(std::size_t prompt_len, std::uint32_t cache_n,
+                                   std::uint64_t queue_ns,
+                                   std::uint64_t acquire_ns,
+                                   std::optional<std::uint32_t> prompt_fed) {
+    Timings timings;
+    timings.queue_ns = queue_ns;
+    const bool whole = prompt_fed.has_value() &&
+                       *prompt_fed == prompt_len - cache_n;
+    timings.cache_n = whole ? cache_n : 0;
+    timings.prompt_n = whole ? *prompt_fed : 0;
+    timings.prompt_ns = acquire_ns;
+    return timings;
+}
+
+// The serial drivers' form: everything they prefilled (or nothing at all).
 template <typename Timings>
 inline Timings make_prompt_timings(std::size_t prompt_len, std::uint32_t cache_n,
                                    std::uint64_t queue_ns,
                                    std::uint64_t acquire_ns,
                                    bool forwarded = true) {
-    Timings timings;
-    timings.cache_n = cache_n;
-    timings.queue_ns = queue_ns;
-    // A cancelled prompt was never forwarded, and cache_n stays 0 because no
-    // cached prefix was adopted either: both counts describe work that did not
-    // happen, so they report 0 rather than the request's full length.
-    timings.prompt_n = forwarded
-                           ? static_cast<std::uint32_t>(prompt_len) - cache_n
-                           : 0;
-    timings.prompt_ns = acquire_ns;
-    return timings;
+    return make_prompt_timings<Timings>(
+        prompt_len, cache_n, queue_ns, acquire_ns,
+        forwarded ? std::optional<std::uint32_t>(
+                        static_cast<std::uint32_t>(prompt_len) - cache_n)
+                  : std::nullopt);
 }
 
 inline instinct::frontend::RequestTimings make_timings(
@@ -887,6 +995,22 @@ inline instinct::frontend::RequestTimings make_timings(
     const instinct::frontend::GenerateResult& result) {
     auto timings = make_prompt_timings<instinct::frontend::RequestTimings>(
         prompt_len, cache_n, queue_ns, acquire_ns);
+    timings.prompt_ns += result.prefill_ns;
+    timings.predicted_n = static_cast<std::uint32_t>(result.tokens.size());
+    timings.predicted_ns = result.decode_ns;
+    timings.decode_steps = result.decode_steps;
+    return timings;
+}
+
+// The interleaving driver's form: prompt tokens are the ones that sequence's
+// own model calls fed, so an adopted prefix is cache_n and a cancellation
+// partway reports no prompt at all.
+inline instinct::frontend::RequestTimings make_timings(
+    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t queue_ns,
+    std::uint64_t acquire_ns, std::uint32_t prompt_fed,
+    const instinct::frontend::GenerateResult& result) {
+    auto timings = make_prompt_timings<instinct::frontend::RequestTimings>(
+        prompt_len, cache_n, queue_ns, acquire_ns, prompt_fed);
     timings.prompt_ns += result.prefill_ns;
     timings.predicted_n = static_cast<std::uint32_t>(result.tokens.size());
     timings.predicted_ns = result.decode_ns;
@@ -953,7 +1077,7 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
             instinct::frontend::PrefillOutcome outcome =
                 instinct::frontend::PrefillOutcome::Failed;
             const auto acquire_started = TaskClock::now();
-            source = acquire_prefilled_source(model, acquire, cache, stats, true,
+            source = acquire_prefilled_source(model, acquire, cache, stats,
                                               &outcome, &acquired, &error);
             acquire_ns = instinct::frontend::elapsed_ns(acquire_started);
             if (outcome == instinct::frontend::PrefillOutcome::Failed) {
@@ -984,14 +1108,7 @@ void run_score(const ModelT& model, const instinct::frontend::ScoreQuery& query,
             results->size() > 1
                 ? instinct::frontend::json_score_results(*results, timings)
                 : instinct::frontend::json_score_result(results->front(), timings);
-        // Same rule as /generate: a body the writer cannot buffer never reaches
-        // the client, so the task is counted failed rather than completed.
-        if (!writer->send(make_response(200, "application/json", body,
-                                        keep_alive))) {
-            counters.reject();
-            (void)writer->send(make_error(
-                413, "response exceeds the connection buffer", keep_alive));
-        }
+        (void)send_json_body(writer, body, keep_alive, &counters);
     } catch (const std::exception& exception) {
         (void)writer->send(make_error(500, exception.what(), keep_alive));
     }
@@ -1022,8 +1139,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                 AcquiredPrompt acquired;
                 const auto acquire_started = TaskClock::now();
                 const auto* source = acquire_prefilled_source(
-                    model, request, cache, stats, true, &outcome, &acquired,
-                    &error);
+                    model, request, cache, stats, &outcome, &acquired, &error);
                 const std::uint64_t acquire_ns =
                     instinct::frontend::elapsed_ns(acquire_started);
                 if (outcome == instinct::frontend::PrefillOutcome::Failed) {
@@ -1035,7 +1151,9 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                 if (cancelled_before_prefill) {
                     results = std::vector<instinct::frontend::GenerateResult>(
                         static_cast<std::size_t>(query.samples),
-                        instinct::frontend::cancelled_result());
+                        query.speculative
+                            ? instinct::frontend::cancelled_speculative_result()
+                            : instinct::frontend::cancelled_result());
                 } else {
                     results = instinct::frontend::generate_samples(
                         model, request, query.samples, &error, source);
@@ -1068,20 +1186,11 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     ? instinct::frontend::json_generate_results(*results, timings)
                     : instinct::frontend::json_generate_result(results->front(),
                                                                timings);
-            // The writer buffer is the response's one chance: a body over it can
-            // never be sent, so the work is counted failed instead of completed
-            // and the client gets a status it can act on.
-            if (!writer->send(make_response(200, "application/json", body,
-                                            keep_alive))) {
-                counters.reject();
-                (void)writer->send(make_error(
-                    413, "response exceeds the connection buffer", keep_alive));
-            }
+            (void)send_json_body(writer, body, keep_alive, &counters);
             return;
         }
 
-        if (!writer->send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                          "Cache-Control: no-cache\r\nConnection: close\r\n\r\n")) {
+        if (!writer->send(kSseHead)) {
             return;
         }
         stream_started = true;
@@ -1104,7 +1213,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
             AcquiredPrompt acquired;
             const auto acquire_started = TaskClock::now();
             const auto* source = acquire_prefilled_source(
-                model, request, cache, stats, true, &outcome, &acquired, &error);
+                model, request, cache, stats, &outcome, &acquired, &error);
             const std::uint64_t acquire_ns =
                 instinct::frontend::elapsed_ns(acquire_started);
             if (outcome == instinct::frontend::PrefillOutcome::Complete) {
@@ -1112,7 +1221,12 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     model, request, *source, on_token, &error);
             } else if (outcome ==
                        instinct::frontend::PrefillOutcome::Cancelled) {
-                result = instinct::frontend::cancelled_result();
+                // A cancelled speculative stream still owes its result the
+                // flat draft counters: the response contract says every
+                // speculative result carries them, even at zero.
+                result = query.speculative
+                             ? instinct::frontend::cancelled_speculative_result()
+                             : instinct::frontend::cancelled_result();
             }
             if (result) {
                 timings = make_timings(query.tokens.size(),
@@ -1122,7 +1236,8 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
         }
         if (!result) {
             std::fprintf(stderr, "stream failed: %s\n", error.c_str());
-            (void)writer->send("data: {\"error\":\"generation failed\"}\n\n");
+            (void)writer->send(
+                instinct::frontend::sse_error_event("generation failed"));
             return;
         }
         (void)counters.finish(*result);
@@ -1130,41 +1245,258 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
             instinct::frontend::sse_finish_event(*result, timings));
     } catch (const std::exception& exception) {
         (void)writer->send(
-            stream_started ? "data: {\"error\":\"internal error\"}\n\n"
-                           : make_error(500, exception.what()));
+            stream_started
+                ? instinct::frontend::sse_error_event("internal error")
+                : make_error(500, exception.what()));
     }
 }
 
+// A generation the interleaving driver owns from admission to response. The
+// writer and its stats guard live here, not in the executor frame, because the
+// sequence finishes on a later run_once() call: the task that was popped cannot
+// be answered at the moment it is admitted.
 template <typename ModelT>
-void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
-                  ServerStats* stats,
-                  const std::atomic<bool>* server_stopping,
-                  std::size_t cache_max_tokens, std::size_t cache_max_entries) {
-    PrefillCache<ModelT> cache(cache_max_tokens, cache_max_entries);
-    while (auto handoff = queue->pop()) {
-        auto& [task, active] = *handoff;
-        // Queue wait ends when the executor picks the task up; abandoned tasks
-        // are counted separately and do not add to queue_ns.
-        const std::uint64_t queue_ns =
-            instinct::frontend::elapsed_ns(task.enqueued_at);
-        // A client that disconnected while queued would waste a full task. No
-        // guard is built here; `active` releases the count at the end of this
-        // iteration, and the outcome is written before it.
+struct DrivenGeneration {
+    std::shared_ptr<ResponseWriter> writer;
+    instinct::frontend::GenerateRequest request;
+    std::vector<std::int32_t> prompt;  // request.prompt points into this
+    std::optional<TaskClock::time_point> deadline;
+    std::unique_ptr<GenerationStats> counters;
+    std::string event;  // one SSE frame, handed to the writer per token
+    std::uint64_t queue_ns = 0;
+    std::uint64_t acquire_ns = 0;  // cache lookup, clone and admission
+    std::uint32_t cache_n = 0;     // prompt tokens adopted instead of fed
+    bool keep_alive = false;
+    bool stream = false;
+    bool stream_started = false;
+    // Store this prompt once the driver reports it complete. An exact hit is
+    // already in the cache; re-storing it would duplicate the entry and evict a
+    // still-hot neighbour.
+    bool cache_store = false;
+};
+
+// The requests the driver can own. Everything else (a score batch, n > 1, MTP
+// drafting) keeps its serial driver and runs when the model is free: one owner
+// of the model at a time, and the driver is the one that interleaves.
+inline bool driven_by_interleave(const instinct::frontend::GenerateQuery& query) {
+    return query.samples == 1 && !query.speculative;
+}
+
+// A task the driver cannot own, held until the model is free. At most one, and
+// the executor stops taking work from the queue behind it, so FIFO order
+// survives.
+struct DeferredTask {
+    QueuedTask task;
+    ActiveCount active;
+    std::uint64_t queue_ns = 0;
+};
+
+// What the executor is configured with. A struct rather than five positional
+// parameters: `prefill_chunk` and `max_concurrency` are adjacent integers, and
+// swapping them would bind silently.
+struct ExecutorOptions {
+    int prefill_chunk = instinct::frontend::kDefaultPrefillChunk;
+    int max_concurrency = kDefaultMaxConcurrency;
+    std::size_t cache_max_tokens = 0;
+    std::size_t cache_max_entries = 0;
+};
+
+template <typename ModelT>
+void run_executor(const ModelT& model, TaskQueue* queue,
+                  const ExecutorOptions& options, ServerStats* stats,
+                  const std::atomic<bool>* server_stopping) {
+    const int prefill_chunk = options.prefill_chunk;
+    const int max_concurrency = options.max_concurrency;
+    PrefillCache<ModelT> cache(options.cache_max_tokens,
+                               options.cache_max_entries);
+    // The pool is admission's claim about how many sequences may hold KV at
+    // once, not KV memory itself (BlockManager owns none). One full context per
+    // concurrent sequence is the widest claim a request can make, so the pool
+    // never refuses a request the cap allows; the device ceiling is the model's
+    // (design 11 leaves block-backed KV residency OPEN).
+    const int context = static_cast<int>(model.config().context_length);
+    const int per_sequence =
+        instinct::scheduler::blocks_for(kKvBlockTokens, context);
+    instinct::scheduler::BlockManager manager(kKvBlockTokens,
+                                              per_sequence * max_concurrency);
+    instinct::scheduler::AdmissionLimits limits;
+    limits.max_sequences = max_concurrency;
+    // Claim the whole sequence, not just the prompt: the pool is the executor's
+    // statement about how much KV a request may use while it runs, and a
+    // sequence decodes until its budget or the context ends it. The pool is
+    // sized for exactly that, so this claim never refuses an admitted request.
+    limits.min_decode_headroom = context;
+    instinct::scheduler::Scheduler scheduler(&manager, prefill_chunk, limits);
+
+    std::unordered_map<int, DrivenGeneration<ModelT>> live;
+    std::optional<InterleavedSessions<ModelT>> driver;
+
+    // The driver's three channels back into the request: a token on its way to
+    // a streamed response, the instant the prompt completes (the only state a
+    // prompt cache may clone), and the cancel check that bounds a disconnect to
+    // one chunk.
+    const auto on_token = [&](int id,
+                              const instinct::frontend::StepResult& step) {
+        const auto entry = live.find(id);
+        if (entry == live.end() || !entry->second.stream) return true;
+        instinct::frontend::append_sse_token_event(entry->second.event, step);
+        return entry->second.writer->send(std::move(entry->second.event));
+    };
+    const auto cancel = [&](int id) {
+        const auto entry = live.find(id);
+        if (entry == live.end()) return false;
+        return task_cancelled(entry->second.writer, server_stopping,
+                              entry->second.deadline);
+    };
+    const auto on_prompt = [&](int id,
+                               const instinct::frontend::Session<ModelT>& session) {
+        const auto entry = live.find(id);
+        if (entry == live.end() || !entry->second.cache_store) return;
+        auto& driven = entry->second;
+        const int prompt_len = static_cast<int>(driven.prompt.size());
+        // A source is a completed prompt with nothing generated -- exactly what
+        // the driver's session is at this instant.
+        std::string error;
+        auto source = instinct::frontend::make_session(
+            model, driven.request, driven.request.sampling, &error);
+        if (!source) return;
+        if (!source->adopt_prefilled(session, driven.prompt.data(), prompt_len,
+                                     &error)) {
+            return;
+        }
+        (void)cache.store(std::move(*source), driven.prompt.data(), prompt_len);
+        publish_cache_gauges(cache, stats);
+    };
+    driver.emplace(model, &scheduler, on_token, cancel, on_prompt);
+
+    // Everything a popped task owes before it runs: the abandoned check, the
+    // queue-latency readout (a wait that expired while queued is not latency of
+    // a served request), and, for the driver, nothing else. nullopt means the
+    // task is gone -- answered here -- and must not be run.
+    const auto account = [&](QueuedTask& task) -> std::optional<std::uint64_t> {
         if (peer_abandoned(task.writer, server_stopping)) {
             ++stats->queue_abandoned;
             task.writer->finish();
-            continue;
+            return std::nullopt;
         }
-        // A deadline that already expired while the task waited means no model
-        // work will be done for it. Its wait is not queue latency of a served
-        // request -- counting it would inflate the mean by exactly the requests
-        // nobody waited for -- so the request still runs (and is counted
-        // cancelled by its driver), but its wait is left out.
+        const std::uint64_t queue_ns =
+            instinct::frontend::elapsed_ns(task.enqueued_at);
         const bool deadline_expired =
             task.deadline.has_value() && TaskClock::now() >= *task.deadline;
         if (!deadline_expired) {
             stats->queue_ns.fetch_add(queue_ns, std::memory_order_relaxed);
         }
+        return queue_ns;
+    };
+
+    // Admission runs here, on the executor thread, so a refusal can be a
+    // synchronous answer. It happens before the task is live: a request that is
+    // not admitted still has its writer.
+    const auto admit_generation = [&](QueuedTask& task,
+                                      instinct::frontend::GenerateQuery& query,
+                                      ActiveCount active, std::uint64_t queue_ns) {
+        DrivenGeneration<ModelT> entry;
+        entry.writer = task.writer;
+        entry.keep_alive = task.keep_alive;
+        entry.stream = query.stream;
+        entry.deadline = task.deadline;
+        entry.queue_ns = queue_ns;
+        // The request is built before the prompt moves: make_request points at the
+        // query's tokens, and the line after re-points it at the buffer the
+        // entry now owns. The query is dead past this point, so the move is the
+        // only copy the prompt gets here (the driver takes its own from the
+        // request it is handed).
+        entry.request = make_request(query, prefill_chunk);
+        entry.prompt = std::move(query.tokens);
+        entry.request.prompt = entry.prompt.data();
+        entry.request.prompt_len = static_cast<int>(entry.prompt.size());
+        // The driver consults its own CancelCheck before each chunk; the
+        // request-level callable belongs to the serial drivers.
+        entry.request.cancel = {};
+        entry.counters = std::make_unique<GenerationStats>(
+            stats, std::move(active), entry.prompt.size(), false);
+
+        const int prompt_len = static_cast<int>(entry.prompt.size());
+        const auto started = TaskClock::now();
+        const CachedSource<ModelT> found =
+            lookup_prompt(&cache, stats, entry.prompt.data(), prompt_len);
+        entry.cache_n = static_cast<std::uint32_t>(found.prefix_len);
+        // An exact hit is already cached; re-storing it would duplicate the
+        // entry and evict a still-hot neighbour. A miss or a prefix hit has to
+        // be stored once the driver's prompt completes.
+        entry.cache_store = found.eligible && found.prefix_len < prompt_len;
+
+        std::string error;
+        const auto admitted = driver->submit(entry.request, &error, found.session);
+        entry.acquire_ns = instinct::frontend::elapsed_ns(started);
+        if (!admitted) {
+            // The queue took it but the pool would not: the task still has to
+            // land in an outcome bucket, and its client has to hear why.
+            entry.counters->reject();
+            (void)entry.writer->send(
+                make_error(503, error.empty() ? "server busy" : error,
+                           entry.keep_alive));
+            entry.writer->finish();
+            return;
+        }
+        // The stream head goes out only once the sequence is admitted: a stream
+        // that starts has something behind it, and a refused one can still be a
+        // status line instead of an empty 200.
+        if (entry.stream && !entry.writer->send(kSseHead)) {
+            entry.counters->reject();
+            driver->cancel(*admitted);
+            entry.writer->finish();
+            return;
+        }
+        entry.stream_started = entry.stream;
+        live.emplace(*admitted, std::move(entry));
+    };
+
+    const auto finish_generation = [&](InterleavedResult& done) {
+        const auto found = live.find(done.sequence_id);
+        if (found == live.end()) return;
+        DrivenGeneration<ModelT> entry = std::move(found->second);
+        live.erase(found);
+        const auto& writer = entry.writer;
+        // A stream that already started has no status line left to send, so
+        // the failure goes in-band; a JSON response still gets its 500.
+        if (done.failed) {
+            // A truncated result is not a result: the client gets the model's
+            // reason.
+            (void)writer->send(
+                entry.stream_started
+                    ? instinct::frontend::sse_error_event("generation failed")
+                    : make_error(500, done.error, entry.keep_alive));
+            writer->finish();
+            return;
+        }
+        // The sequence reports what its own model calls forwarded, so a request
+        // that interleaved with others reports the same numbers as a serial one.
+        const auto timings = make_timings(
+            entry.prompt.size(), entry.cache_n, entry.queue_ns, entry.acquire_ns,
+            static_cast<std::uint32_t>(done.prompt_fed), done.result);
+        (void)entry.counters->finish(done.result);
+        if (entry.stream) {
+            (void)writer->send(
+                instinct::frontend::sse_finish_event(done.result, timings));
+            writer->finish();
+            return;
+        }
+        if (peer_abandoned(writer, server_stopping)) {
+            writer->finish();
+            return;
+        }
+        const std::string body = instinct::frontend::json_generate_result(
+            done.result, timings);
+        (void)send_json_body(writer, body, entry.keep_alive,
+                             entry.counters.get());
+        writer->finish();
+    };
+
+    // Requests the driver cannot own keep their serial driver, run only when no
+    // sequence is live (a second owner of the model would corrupt both).
+    const auto run_serially = [&](QueuedTask& task, ActiveCount active,
+                                  std::uint64_t queue_ns) {
         if (auto* query =
                 std::get_if<instinct::frontend::GenerateQuery>(&task.payload)) {
             run_generation(model, *query, task.writer, task.keep_alive,
@@ -1177,6 +1509,84 @@ void run_executor(const ModelT& model, TaskQueue* queue, int prefill_chunk,
                       queue_ns);
         }
         task.writer->finish();
+    };
+
+    std::optional<DeferredTask> deferred;
+    // Answers every live sequence with 500 and releases it. Used for the
+    // driver's own contract violation (an exception), which is the one case
+    // where the sequences cannot be trusted to finish on their own.
+    const auto abort_live = [&](const char* reason) {
+        std::fprintf(stderr, "executor: %s\n", reason);
+        for (auto& [id, entry] : live) {
+            entry.counters->reject();
+            (void)entry.writer->send(make_error(500, reason, entry.keep_alive));
+            entry.writer->finish();
+            driver->cancel(id);
+        }
+        live.clear();
+    };
+
+    // One handoff's fate, decided in one place so the two loops below cannot
+    // disagree about who owns what: admit it to the driver, hold it until the
+    // model is free (a request the driver cannot own), or run it now.
+    enum class Disposition { Admitted, Deferred, Ran };
+    const auto dispatch = [&](QueuedTask& task, ActiveCount active,
+                              std::uint64_t queue_ns,
+                              bool may_defer) -> Disposition {
+        auto* query = std::get_if<instinct::frontend::GenerateQuery>(&task.payload);
+        if (query != nullptr && driven_by_interleave(*query)) {
+            admit_generation(task, *query, std::move(active), queue_ns);
+            return Disposition::Admitted;
+        }
+        if (may_defer) {
+            deferred.emplace(
+                DeferredTask{std::move(task), std::move(active), queue_ns});
+            return Disposition::Deferred;
+        }
+        run_serially(task, std::move(active), queue_ns);
+        return Disposition::Ran;
+    };
+
+    while (true) {
+        if (!live.empty()) {
+            // Live sequences are driven whether or not anything new arrives, so
+            // a free slot is filled without ever blocking on the queue.
+            while (!deferred && driver->active() < max_concurrency) {
+                auto handoff = queue->try_pop();
+                if (!handoff) break;
+                const auto queue_ns = account(handoff->first);
+                if (!queue_ns) continue;  // abandoned: answered, never run
+                (void)dispatch(handoff->first, std::move(handoff->second),
+                               *queue_ns, true);
+            }
+            InterleavedResult done;
+            try {
+                const auto event = driver->run_once(&done);
+                // Unreachable: an admitted sequence always has work, so step()
+                // always hands one out.
+                if (event == InterleavedEvent::Idle) {
+                    abort_live("driver went idle with work live");
+                }
+            } catch (const std::exception& exception) {
+                abort_live(exception.what());
+            }
+            if (done.sequence_id >= 0) finish_generation(done);
+            continue;
+        }
+        // Nothing is live: the model is free, so the next task may be one the
+        // driver cannot own, and it runs to completion exactly as before.
+        if (deferred) {
+            DeferredTask held = std::move(*deferred);
+            deferred.reset();
+            run_serially(held.task, std::move(held.active), held.queue_ns);
+            continue;
+        }
+        auto handoff = queue->pop();
+        if (!handoff) break;  // closed and drained
+        const auto queue_ns = account(handoff->first);
+        if (!queue_ns) continue;
+        (void)dispatch(handoff->first, std::move(handoff->second), *queue_ns,
+                       false);
     }
 }
 
@@ -1482,6 +1892,7 @@ struct ServeOptions {
     long port = 8080;
     int idle_timeout_ms = kDefaultIdleTimeoutMs;
     int max_connections = static_cast<int>(kDefaultMaxConnections);
+    int max_concurrency = kDefaultMaxConcurrency;
 };
 
 template <typename ModelT>
@@ -1495,6 +1906,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     const long port = options.port;
     const int idle_timeout_ms = options.idle_timeout_ms;
     const int max_connections = options.max_connections;
+    const int max_concurrency = options.max_concurrency;
     in_addr address{};
     if (inet_pton(AF_INET, host, &address) != 1) {
         std::fprintf(stderr, "error: invalid IPv4 host: %s\n", host);
@@ -1547,7 +1959,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     info.eos_token = eos_token;
     info.prefill_chunk = prefill_chunk;
     info.max_connections = max_connections;
-    info.max_concurrency = kExecutorThreads;
+    info.max_concurrency = max_concurrency;
     info.max_queued = kMaxQueuedGenerations;
     info.idle_timeout_ms = idle_timeout_ms;
     info.backend = backend;
@@ -1567,12 +1979,14 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     stats.prefill_cache_capacity_tokens.store(cache_max_tokens);
     stats.prefill_cache_capacity_entries.store(cache_max_entries);
     std::atomic<bool> server_stopping{false};
-    static_assert(kExecutorThreads == 1,
-                  "extra executor threads need a concurrency-throttled queue");
-    std::thread executor([&queue, &model, prefill_chunk, cache_max_tokens,
-                          cache_max_entries, &stats, &server_stopping] {
-        run_executor(model, &queue, prefill_chunk, &stats, &server_stopping,
-                     cache_max_tokens, cache_max_entries);
+    const ExecutorOptions executor_options{prefill_chunk, max_concurrency,
+                                           cache_max_tokens, cache_max_entries};
+    // One thread: the model is one stream, so a second executor would contend
+    // for it rather than add capacity. The queue needs no throttle for that.
+    std::thread executor([&queue, &model, executor_options, &stats,
+                          &server_stopping] {
+        run_executor(model, &queue, executor_options, &stats,
+                     &server_stopping);
     });
     ConnectionRegistry connections(static_cast<std::size_t>(max_connections));
     while (true) {
@@ -1655,6 +2069,7 @@ int main(int argc, char** argv) {
     long cache_entries = static_cast<long>(kDefaultPromptCacheEntries);
     long idle_timeout_ms = kDefaultIdleTimeoutMs;
     long max_connections = kDefaultMaxConnections;
+    long max_concurrency = kDefaultMaxConcurrency;
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
@@ -1697,6 +2112,12 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--max-connections") == 0) {
             if (!parse_long_flag(value(), 1, kMaxConnectionsOption,
                                  &max_connections)) {
+                usage();
+                return 2;
+            }
+        } else if (std::strcmp(option, "--max-concurrency") == 0) {
+            if (!parse_long_flag(value(), 1, kMaxConcurrencyOption,
+                                 &max_concurrency)) {
                 usage();
                 return 2;
             }
@@ -1744,7 +2165,8 @@ int main(int argc, char** argv) {
         host,
         port,
         static_cast<int>(idle_timeout_ms),
-        static_cast<int>(max_connections)};
+        static_cast<int>(max_connections),
+        static_cast<int>(max_concurrency)};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;

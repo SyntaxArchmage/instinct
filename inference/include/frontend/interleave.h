@@ -30,6 +30,11 @@ enum class InterleavedEvent {
 struct InterleavedResult {
     int sequence_id = -1;
     GenerateResult result;
+    // Prompt tokens this sequence actually fed the model: 0 for a cache hit
+    // that covered the whole prompt, fewer than the prompt's length when a
+    // cancellation stopped it partway. Reporting the request's prompt length
+    // instead would claim work that never happened.
+    int prompt_fed = 0;
     // The model call failed rather than the sequence ending on its own. A
     // server must answer 5xx instead of a truncated result, and the scheduler
     // still releases the blocks (the outcome it records is Cancelled, which is
@@ -73,8 +78,11 @@ public:
     // first token is sampled. At that instant the session is a completed prompt
     // with nothing generated -- the only shape a prompt cache accepts -- so the
     // server clones it into the cache here. Polling cannot do this: the next
-    // step() generates a token and the state stops being a valid source.
-    using PromptSink = std::function<void(int sequence_id)>;
+    // step() generates a token and the state stops being a valid source. The
+    // session is handed over rather than left to be found by id: it is the
+    // value the sink needs, and the driver already has it.
+    using PromptSink =
+        std::function<void(int sequence_id, const Session<ModelT>& session)>;
     // Checked before each prompt chunk and each decode step, so a disconnect
     // stops within one chunk instead of after the whole prompt -- the same
     // granularity GenerateRequest::cancel promises the serial driver.
@@ -192,7 +200,10 @@ public:
             // Only a completed call is charged, matching the serial driver: it
             // discards the whole result on a model failure, so a failed chunk's
             // time is never observable there either.
-            if (ok) slot.prefill_ns += elapsed_ns(started);
+            if (ok) {
+                slot.prefill_ns += elapsed_ns(started);
+                slot.prompt_fed += item->tokens;
+            }
             if (!ok) {
                 drop(entry, FinishReason::Cancelled, finished);
                 return InterleavedEvent::Failed;
@@ -208,7 +219,7 @@ public:
             }
             // The prompt is complete and the sequence is still live: this is
             // the one instant its state is a cache-valid source.
-            if (last && on_prompt_) on_prompt_(entry->first);
+            if (last && on_prompt_) on_prompt_(entry->first, slot.session);
             return InterleavedEvent::Progressed;
         }
         StepResult step;
@@ -275,6 +286,9 @@ private:
         std::uint64_t prefill_ns = 0;
         std::uint64_t decode_ns = 0;
         std::uint32_t decode_steps = 0;
+        // Prompt tokens this sequence's own model calls fed, the adopted
+        // prefix excluded: what a server reports as prompt_n.
+        int prompt_fed = 0;
 
         const std::int32_t* prompt() const { return tokens.data(); }
         int prompt_len() const { return static_cast<int>(tokens.size()); }
@@ -312,6 +326,7 @@ private:
         result.result.prefill_ns = entry->second.prefill_ns;
         result.result.decode_ns = entry->second.decode_ns;
         result.result.decode_steps = entry->second.decode_steps;
+        result.prompt_fed = entry->second.prompt_fed;
         // The session's sticky flag is authoritative: a model failure raises it
         // whatever the caller passed, and its message is the one that was
         // recorded when the failure happened.

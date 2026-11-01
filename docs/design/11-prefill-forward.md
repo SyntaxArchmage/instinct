@@ -325,9 +325,10 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   这是 M4 当前边界（backend 还不能服务一个 group），但 `step()` 的批量形态是将来
   continuous batching 的接缝。round-robin 公平的是 turn 不是工作量，prefill chunk
   与 decode step 代价差很远；priority/budget 参数留给 batching 那次改动。
-  线程模型：全部调用必须在 executor 线程；今天 admission 在 connection 线程，
-  接线时要把它挪进来（server 的 `TaskQueue` 锁已经划出这条边界），不要给 Scheduler
-  加锁。`admission/backpressure` 只到"池装不下就拒绝"，没有抢占。
+  线程模型：全部调用必须在 executor 线程；server 接线时 admission 已经从 connection
+  线程挪进来了（`run_executor` 在 executor 上 submit，池满才能同步回 503），见
+  [16](16-serving-session.md)。不要给 Scheduler 加锁。`admission/backpressure` 只到
+  "池装不下就拒绝"，没有抢占。
 - **block-level prefix cache** 的簿记层也有 0→1（`inference/src/scheduler/prefix_cache.*`）：
   按 token 的 64-bit FNV-1a 链索引**满 block**（partial tail 永远不进缓存，它属于还在写
   的序列），`probe` 只报长度（不取引用、不动 LRU，供 executor 决定这次 prompt 能
@@ -372,8 +373,9 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
      接线前需要一个接收 id 列表、并说明 `prompt_fed_`/offset 如何回填、未命中 tail
      怎么处理的原语。
 - 其余仍未做：把 block id 接到 `DeviceModelState`（每 block 字节数由模型给）、
-  序列增长 seam（现在 admission 一次性预留 prompt+headroom，per-step 分配才能给
-  抢占点），以及把 `Scheduler` 接进 server 的 executor 循环。
+  序列增长 seam（现在 admission 一次性预留整条 sequence，per-step 分配才能给
+  抢占点）。`Scheduler` 已接进 server 的 executor 循环（[16](16-serving-session.md)），
+  但 pool 仍只是簿记：它的 block 数按"每序列整段 context × cap"取，不来自 device 预算。
 - server 侧的 LRU **prompt** cache（[16](16-serving-session.md)：整条 `Session` 的
   clone，总 token budget + entry 上限（默认 8））与此 block cache 并存：前者连 GDN
   state 一起复用，后者只索引 KV 且可跨 prompt 共享 block。两者最终留一个还是分工，

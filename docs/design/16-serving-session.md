@@ -214,10 +214,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   上界，超出即 400 `invalid n`）、`max_score_continuations`（batch `/score` 的
   candidate 上界）与 `max_timeout_ms`（`timeout_ms` 的上界，超出即 400）；以及
   transport 容量 `max_connections`（连接上限，超出即 503，不是请求校验）；
-  executor 形状 `max_concurrency`（同时执行的 task 数，当前 1）与 `max_queued`
-  （排在后面的 task 上限，当前 16，超出即 503）：这两个常量原本只存在于源码，
-  client 无法据此判断并发请求会被执行还是排队。两者是静态声明，运行期读数只有
-  `/stats` 的 `queue_depth` / `active` 给得出；server parity gate 用一条把队列填满
+  executor 形状 `max_concurrency`（同时在跑 sequence 的条数，`--max-concurrency`，
+  默认 1）与 `max_queued`（排在后面的 task 上限，当前 16，超出即 503）：这两个数原本只
+  存在于源码，client 无法据此判断并发请求会被执行还是排队。两者是静态声明，运行期读数
+  只有 `/stats` 的 `queue_depth` / `active` 给得出；server parity gate 用一条把队列填满
   再拒绝的 leg 同时检查声明与读数（见 `benchmark/README.md` 的 server gate 一节）；
   `chat`（`im_start_token` / `im_end_token`）。两个 id 由 chat template 模块自己
   解析（`resolve_chat_tokens`，按模板 emit 的同一组 literal 在 GGUF vocab 里做精确
@@ -245,13 +245,16 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `timings` 字段：
   - `queue_ms` 是 admission→executor start 的排队时间（FIFO 等待），不计入
     `prompt_ms` / `predicted_ms`；单 executor 下它直接反映 head-of-line blocking。
-    `/stats` 的 `queue_ns` 均值分母是 `generations + scores`（rejected/abandoned
-    不计）；被 abandoned 的 task、以及在排队期间就已过 deadline 的 task 的等待不进入
+    调度器接管后它的粒度是"入队 → 第一次被 `step()` 选中"：进入 `live` 就算开始，
+    之后与其他 sequence 交错的时间不再计入。`/stats` 的 `queue_ns` 均值分母是
+    `generations + scores`（rejected/abandoned 不计）；被 abandoned 的 task、以及在
+    排队期间就已过 deadline 的 task 的等待不进入
     `queue_ns`——它们不会得到任何模型工作，计入只会抬高被服务请求的均值，拥塞时均值
     因此可能低估 tail。
   - `cache_n` 是从 cache 复用、未 forward 的 prompt token 数；`prompt_n` 是本 request
     实际 forward 的 prompt token 数（miss 的填充、prefix 的 suffix；exact hit 为 0）。
-    正常完成时 `prompt_n + cache_n == prompt_tokens`；prompt 阶段被取消时两者可能为 0。
+    正常完成时 `prompt_n + cache_n == prompt_tokens`；prompt 阶段被取消时两者都为 0
+    （已 forward 的那部分不报，时间仍计入 `prompt_ms`）。
   - `prompt_ms` 是 prompt 准备时间（cache miss 的 source 填充与写回、cache hit 的
     clone/prefix-suffix prefill，或 chunked prefill），`predicted_ms` 是各 sample
     decode step 时间之和；两者都不含 callback、SSE 写与 queue wait。
@@ -288,7 +291,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `forwarded_n / scored_ms` 是 forward-row rate，不是可与 `/generate` 的
   `predicted_n / predicted_ms` 直接比较的 token throughput；多候选时 `timings` 是
   request 总和，共享的 prompt 时间只计一次。prompt 阶段被取消时沿用 `/generate` 的口径：
-  counts 可能为 0，而 `prompt_ms` 仍记录已花时间。打分使用 raw model distribution，不接受 sampling
+  counts 皆为 0，而 `prompt_ms` 仍记录已花时间。打分使用 raw model distribution，不接受 sampling
   参数；每个候选分别按 token 范围与 `prompt_len + continuation_len - 1` 校验，越界返回
   400。score task 没有 SSE；client 断连或 `timeout_ms` 通过 `ScoreRequest::cancel` 在
   prefill chunk、候选之间与 scoring chunk 之间取消，返回 `cancelled=true` 的部分结果。
@@ -469,13 +472,45 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - 「谁现在能跑」由 scheduler 决定，不由 TaskQueue 的 FIFO 顺序决定。TaskQueue 退化为
   一个 admission 队列：满了就 503，装在里面的 task 等 executor 有空位。
 
+**已落地的形状**（`inference/apps/server/main.cpp` 的 `run_executor`）：
+
+- 每个 task 有一个 `DrivenGeneration`（writer、`GenerationStats` guard、prompt 副本、
+  deadline、stream 状态）。它由 `live` 表持有，而不是 executor 的栈帧——sequence 在之后
+  某次 `run_once` 才结束，入队的那个时刻无法回包。
+- block 池由 `BlockManager(kKvBlockTokens, 每序列整段 context × max_concurrency)` 构造，
+  `min_decode_headroom = context_length`：admission 一次性认领**整条 sequence**（prompt +
+  最多 context 的 decode），因为池表达的是"一个请求运行期间可以占多少 KV"，而不是它已经
+  算了多少。池因此永远装得下 cap 允许的请求，`kv pool exhausted` 在 server 上不可达；
+  它只在 device KV 真正按 block 分配（[11](11-prefill-forward.md) OPEN）之后才会成为
+  一个真约束。
+- stream 头的 200 只在 **admitted 之后**发：被拒的请求还能是一条状态行，而不是一个空
+  200。模型调用失败时 stream 已经在客户端手里，错误只能带内发
+  （`data: {"error":...}`），非 stream 仍回 500。
+- 能交给 driver 的请求是 `n == 1 && !speculative`。`n>1` 与 MTP 仍走串行路径（各自一个
+  model owner），靠 `DeferredTask` 排队：executor 一旦持有它就不再从队列取，FIFO 顺序
+  因此保持不变。串行请求只在 `live` 为空时开跑——两个 model owner 同时存在会互相破坏。
+- prompt cache 的写入点从串行 driver 的 prefill 改成 driver 的 `PromptSink`：prompt 刚
+  喂完、还没采样第一个 token 的那个瞬间，用 `adopt_prefilled` 克隆一份进 LRU。exact hit
+  不重写（否则同一条 prompt 会占两个 entry 并挤掉仍热的邻居）。**代价**：串行路径是
+  "prefill 出一条新 session 再 move 进 cache"，零额外拷贝；driver 里那条 session 归
+  driver 所有，进 cache 只能 clone。27B 上约 64 MiB KV + 159 MB GDN 的 D2D copy（[11](11-prefill-forward.md)
+  的 clone 数字），发生在 executor 线程的一次 `run_once` 中间，会顺带推迟其他 live
+  sequence 的下一步。这是交错执行换取"不重复 prefill"的必然开销；block-level prefix
+  cache 接线后（[11](11-prefill-forward.md) OPEN）才有机会省掉它。
+- `InterleavedResult::prompt_fed` 是这条 sequence 自己的 model 调用真正 forward 的 prompt
+  token 数；server 用它填 `prompt_n`，adopted 的 prefix 进 `cache_n`。prompt 未喂完就被
+  取消时两者都报 0（`prompt_n + cache_n` 只有"整条"或"零"两种取值），时间照报。
+- driver 抛异常是唯一的"sequence 无法自己结束"的情况：`abort_live` 给所有活着的请求回
+  500 并释放它们，而不是让 executor 带着一张孤儿表继续跑。
+
 **为什么不是加线程**：模型在单 stream 上跑，多线程只会争同一块设备；交错的价值来自
 切分，不来自并行。这也是 [11](11-prefill-forward.md) 说的 serial chunk scheduler。
 
 **代价**：单个 task 的 `queue_ms` 语义变成「入队 → 第一次被 `step()` 选中」，而
 `prompt_ms` / `predicted_ms` 不再等于整段 wall time（它们现在只算自己那条 sequence 的
 模型时间，见 interleave 的 per-sequence 计时）。读数的可比性由 readout suite 的
-`decode_steps` / token 数保证，不由 wall time 保证。
+`decode_steps` / token 数保证，不由 wall time 保证。`max_concurrency = 1`（默认）时
+`live` 至多一条，行为与之前的 FIFO executor 逐条等价，gate 与 baseline 因此不变。
 
 ## Rejected alternatives
 
@@ -500,13 +535,15 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - auth/TLS：独立于 tokenizer，何时需要由部署方式决定。
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
 - per-request Session/DeviceModelState 生命周期与复用、CUDA 显存 admission 与
-  backpressure。**串行**的 concurrent model 执行已定形（见上文的调度器驱动 executor）；
-  把多条 sequence 合成一次 forward 的 **batching** 仍归 [11](11-prefill-forward.md)/M4，
-  它要求 backend 能服务一个 group，而现在的 kernel 只能服务一条。
+  backpressure。**串行**的 concurrent model 执行已落地（见上文的调度器驱动 executor）：
+  `max_concurrency` 条 sequence 在同一线程上交错；把多条 sequence 合成一次 forward 的
+  **batching** 仍归 [11](11-prefill-forward.md)/M4，它要求 backend 能服务一个 group，
+  而现在的 kernel 只能服务一条。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - group sampling（`n>1`）当前整体占 1 个 FIFO slot、由 executor 串行跑完；admission
-  按 request 而非 sample 计，最坏会造成 n 倍的 head-of-line blocking。按 sample 准入 /
-  调度归 M4 scheduler。
+  按 request 而非 sample 计，最坏会造成 n 倍的 head-of-line blocking。它现在还会挡住
+  已交错的 sequence：串行请求必须独占 model，所以 executor 持有它就不再取队头。按
+  sample 准入 / 调度归 M4 scheduler。
 - continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。
 - body 上限目前完全由 model shape 推出（`request_body_limit`），没有 operator 可调的
   上限：262k context 的模型会强制每连接约 2.9 MB 的 accept 窗口，且 keep-alive 连接

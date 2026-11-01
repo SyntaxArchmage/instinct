@@ -4,6 +4,12 @@
 #include <vector>
 
 namespace instinct::scheduler {
+// Blocks needed to hold `tokens` consecutive tokens at `block_tokens` each; 0
+// for none. Free function as well as a method, because a caller that has not
+// built the pool yet (sizing it from a context length) needs the same geometry
+// -- the rule about a partial tail must live in one place.
+int blocks_for(int block_tokens, std::int64_t tokens);
+
 // Fixed-size KV blocks shared by reference count; the allocation unit the
 // scheduler will hand to a sequence. A block is immutable once full, so a
 // prefix can be shared between sequences. A partial (tail) block belongs to
@@ -27,8 +33,7 @@ public:
     // Blocks needed to hold `tokens` consecutive tokens; 0 for none. The one
     // place the pool's geometry is turned into a count.
     int blocks_for(std::int64_t tokens) const {
-        if (tokens <= 0) return 0;
-        return static_cast<int>((tokens + block_tokens_ - 1) / block_tokens_);
+        return scheduler::blocks_for(block_tokens_, tokens);
     }
     // Whole blocks `tokens` fills, ignoring the partial tail. Same geometry as
     // blocks_for, from the other side: sharing and indexing only ever cover

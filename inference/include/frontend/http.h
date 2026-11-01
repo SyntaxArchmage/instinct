@@ -1159,6 +1159,18 @@ inline std::string sse_token_event(const StepResult& step) {
     return out;
 }
 
+// An error frame for a stream that already sent its head: the status line is
+// spent, so a failure has to arrive in-band or the client reads a truncated
+// stream as a complete one. Both driver paths frame it here, so the frame
+// cannot drift between them.
+inline std::string sse_error_event(std::string_view message) {
+    std::string out = "data: {\"error\":\"";
+    out.reserve(32 + message.size());
+    out.append(message.data(), message.size());
+    out += "\"}\n\n";
+    return out;
+}
+
 inline std::string sse_finish_event(const GenerateResult& result,
                                     const RequestTimings& timings) {
     std::string out;
