@@ -449,6 +449,16 @@ inline instinct::frontend::GenerateRequest make_prefill_request(
             instinct::frontend::kGreedySampling, prefill_chunk};
 }
 
+// A prompt cancelled before it produced anything. A speculative result still
+// owes its flat draft counters -- the response contract says every speculative
+// result carries them, even at zero -- so the two drivers get different shapes.
+inline instinct::frontend::GenerateResult cancelled_prompt(
+    const instinct::frontend::GenerateQuery& query) {
+    return query.speculative
+               ? instinct::frontend::cancelled_speculative_result()
+               : instinct::frontend::cancelled_result();
+}
+
 // The SSE response head. A stream has no length, so the closing connection is
 // its only frame boundary; the driver's token sink appends events after it.
 constexpr const char* kSseHead =
@@ -989,26 +999,15 @@ inline Timings make_prompt_timings(std::size_t prompt_len, std::uint32_t cache_n
                   : std::nullopt);
 }
 
+// One result's timings. `prompt_fed` is how many prompt tokens its own model
+// calls forwarded: the interleaving driver reports it per sequence, and the
+// serial drivers pass nothing (their prompt was either forwarded whole or
+// not at all). Both cases land on the one rule in make_prompt_timings.
 inline instinct::frontend::RequestTimings make_timings(
     std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t queue_ns,
     std::uint64_t acquire_ns,
-    const instinct::frontend::GenerateResult& result) {
-    auto timings = make_prompt_timings<instinct::frontend::RequestTimings>(
-        prompt_len, cache_n, queue_ns, acquire_ns);
-    timings.prompt_ns += result.prefill_ns;
-    timings.predicted_n = static_cast<std::uint32_t>(result.tokens.size());
-    timings.predicted_ns = result.decode_ns;
-    timings.decode_steps = result.decode_steps;
-    return timings;
-}
-
-// The interleaving driver's form: prompt tokens are the ones that sequence's
-// own model calls fed, so an adopted prefix is cache_n and a cancellation
-// partway reports no prompt at all.
-inline instinct::frontend::RequestTimings make_timings(
-    std::size_t prompt_len, std::uint32_t cache_n, std::uint64_t queue_ns,
-    std::uint64_t acquire_ns, std::uint32_t prompt_fed,
-    const instinct::frontend::GenerateResult& result) {
+    const instinct::frontend::GenerateResult& result,
+    std::optional<std::uint32_t> prompt_fed = std::nullopt) {
     auto timings = make_prompt_timings<instinct::frontend::RequestTimings>(
         prompt_len, cache_n, queue_ns, acquire_ns, prompt_fed);
     timings.prompt_ns += result.prefill_ns;
@@ -1151,9 +1150,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                 if (cancelled_before_prefill) {
                     results = std::vector<instinct::frontend::GenerateResult>(
                         static_cast<std::size_t>(query.samples),
-                        query.speculative
-                            ? instinct::frontend::cancelled_speculative_result()
-                            : instinct::frontend::cancelled_result());
+                        cancelled_prompt(query));
                 } else {
                     results = instinct::frontend::generate_samples(
                         model, request, query.samples, &error, source);
@@ -1221,12 +1218,7 @@ void run_generation(const ModelT& model, const instinct::frontend::GenerateQuery
                     model, request, *source, on_token, &error);
             } else if (outcome ==
                        instinct::frontend::PrefillOutcome::Cancelled) {
-                // A cancelled speculative stream still owes its result the
-                // flat draft counters: the response contract says every
-                // speculative result carries them, even at zero.
-                result = query.speculative
-                             ? instinct::frontend::cancelled_speculative_result()
-                             : instinct::frontend::cancelled_result();
+                result = cancelled_prompt(query);
             }
             if (result) {
                 timings = make_timings(query.tokens.size(),
@@ -1268,19 +1260,11 @@ struct DrivenGeneration {
     std::uint32_t cache_n = 0;     // prompt tokens adopted instead of fed
     bool keep_alive = false;
     bool stream = false;
-    bool stream_started = false;
     // Store this prompt once the driver reports it complete. An exact hit is
     // already in the cache; re-storing it would duplicate the entry and evict a
     // still-hot neighbour.
     bool cache_store = false;
 };
-
-// The requests the driver can own. Everything else (a score batch, n > 1, MTP
-// drafting) keeps its serial driver and runs when the model is free: one owner
-// of the model at a time, and the driver is the one that interleaves.
-inline bool driven_by_interleave(const instinct::frontend::GenerateQuery& query) {
-    return query.samples == 1 && !query.speculative;
-}
 
 // A task the driver cannot own, held until the model is free. At most one, and
 // the executor stops taking work from the queue behind it, so FIFO order
@@ -1329,7 +1313,6 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     instinct::scheduler::Scheduler scheduler(&manager, prefill_chunk, limits);
 
     std::unordered_map<int, DrivenGeneration<ModelT>> live;
-    std::optional<InterleavedSessions<ModelT>> driver;
 
     // The driver's three channels back into the request: a token on its way to
     // a streamed response, the instant the prompt completes (the only state a
@@ -1367,7 +1350,8 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         (void)cache.store(std::move(*source), driven.prompt.data(), prompt_len);
         publish_cache_gauges(cache, stats);
     };
-    driver.emplace(model, &scheduler, on_token, cancel, on_prompt);
+    InterleavedSessions<ModelT> driver(model, &scheduler, on_token, cancel,
+                                       on_prompt);
 
     // Everything a popped task owes before it runs: the abandoned check, the
     // queue-latency readout (a wait that expired while queued is not latency of
@@ -1427,7 +1411,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         entry.cache_store = found.eligible && found.prefix_len < prompt_len;
 
         std::string error;
-        const auto admitted = driver->submit(entry.request, &error, found.session);
+        const auto admitted = driver.submit(entry.request, &error, found.session);
         entry.acquire_ns = instinct::frontend::elapsed_ns(started);
         if (!admitted) {
             // The queue took it but the pool would not: the task still has to
@@ -1444,11 +1428,10 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         // status line instead of an empty 200.
         if (entry.stream && !entry.writer->send(kSseHead)) {
             entry.counters->reject();
-            driver->cancel(*admitted);
+            driver.cancel(*admitted);
             entry.writer->finish();
             return;
         }
-        entry.stream_started = entry.stream;
         live.emplace(*admitted, std::move(entry));
     };
 
@@ -1464,7 +1447,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             // A truncated result is not a result: the client gets the model's
             // reason.
             (void)writer->send(
-                entry.stream_started
+                entry.stream
                     ? instinct::frontend::sse_error_event("generation failed")
                     : make_error(500, done.error, entry.keep_alive));
             writer->finish();
@@ -1474,7 +1457,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         // that interleaved with others reports the same numbers as a serial one.
         const auto timings = make_timings(
             entry.prompt.size(), entry.cache_n, entry.queue_ns, entry.acquire_ns,
-            static_cast<std::uint32_t>(done.prompt_fed), done.result);
+            done.result, static_cast<std::uint32_t>(done.prompt_fed));
         (void)entry.counters->finish(done.result);
         if (entry.stream) {
             (void)writer->send(
@@ -1521,7 +1504,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             entry.counters->reject();
             (void)entry.writer->send(make_error(500, reason, entry.keep_alive));
             entry.writer->finish();
-            driver->cancel(id);
+            driver.cancel(id);
         }
         live.clear();
     };
@@ -1529,39 +1512,37 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     // One handoff's fate, decided in one place so the two loops below cannot
     // disagree about who owns what: admit it to the driver, hold it until the
     // model is free (a request the driver cannot own), or run it now.
-    enum class Disposition { Admitted, Deferred, Ran };
     const auto dispatch = [&](QueuedTask& task, ActiveCount active,
-                              std::uint64_t queue_ns,
-                              bool may_defer) -> Disposition {
+                              std::uint64_t queue_ns, bool may_defer) {
+        // The requests the driver can own. Everything else (a score batch,
+        // n > 1, MTP drafting) keeps its serial driver and runs when the model
+        // is free: one owner of the model at a time.
         auto* query = std::get_if<instinct::frontend::GenerateQuery>(&task.payload);
-        if (query != nullptr && driven_by_interleave(*query)) {
+        if (query != nullptr && query->samples == 1 && !query->speculative) {
             admit_generation(task, *query, std::move(active), queue_ns);
-            return Disposition::Admitted;
-        }
-        if (may_defer) {
+        } else if (may_defer) {
             deferred.emplace(
                 DeferredTask{std::move(task), std::move(active), queue_ns});
-            return Disposition::Deferred;
+        } else {
+            run_serially(task, std::move(active), queue_ns);
         }
-        run_serially(task, std::move(active), queue_ns);
-        return Disposition::Ran;
     };
 
     while (true) {
         if (!live.empty()) {
             // Live sequences are driven whether or not anything new arrives, so
             // a free slot is filled without ever blocking on the queue.
-            while (!deferred && driver->active() < max_concurrency) {
+            while (!deferred && driver.active() < max_concurrency) {
                 auto handoff = queue->try_pop();
                 if (!handoff) break;
                 const auto queue_ns = account(handoff->first);
                 if (!queue_ns) continue;  // abandoned: answered, never run
-                (void)dispatch(handoff->first, std::move(handoff->second),
-                               *queue_ns, true);
+                dispatch(handoff->first, std::move(handoff->second),
+                         *queue_ns, true);
             }
             InterleavedResult done;
             try {
-                const auto event = driver->run_once(&done);
+                const auto event = driver.run_once(&done);
                 // Unreachable: an admitted sequence always has work, so step()
                 // always hands one out.
                 if (event == InterleavedEvent::Idle) {
@@ -1585,8 +1566,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         if (!handoff) break;  // closed and drained
         const auto queue_ns = account(handoff->first);
         if (!queue_ns) continue;
-        (void)dispatch(handoff->first, std::move(handoff->second), *queue_ns,
-                       false);
+        dispatch(handoff->first, std::move(handoff->second), *queue_ns, false);
     }
 }
 
