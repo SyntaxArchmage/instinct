@@ -1103,6 +1103,96 @@ class InterleavingTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class MixedTrafficTest(unittest.TestCase):
+    """Every request kind must land in its own bucket, and no handoff may
+    drop a task from the reconciliation identity."""
+
+    @staticmethod
+    def reply(tokens=(1, 2), finish="max_tokens"):
+        body = (b'{"tokens":[' + b",".join(str(t).encode() for t in tokens) +
+                b'],"finish_reason":"' + finish.encode() + b'"}')
+        return b"HTTP/1.1 200 OK\r\n\r\n" + body
+
+    @staticmethod
+    def score(cancelled=False):
+        body = (b'{"logprobs":[0.5],"cancelled":true}'
+                if cancelled else b'{"logprobs":[0.5]}')
+        return b"HTTP/1.1 200 OK\r\n\r\n" + body
+
+    @staticmethod
+    def group(n=2, finish="max_tokens"):
+        rows = b",".join(b'{"tokens":[1],"finish_reason":"' +
+                         finish.encode() + b'"}' for _ in range(n))
+        return b"HTTP/1.1 200 OK\r\n\r\n" + b'{"results":[' + rows + b"]}"
+
+    def probe(self, *, replies=None, statuses=None, deficit_samples=0):
+        bodies = ([b"tokens=1,2&max_new_tokens=8"] * 2
+                  + [b"tokens=1,2&max_new_tokens=8&n=2&temperature=1"]
+                  + [b"tokens=1,2&continuation=3,4"])
+        return {
+            "long": b"".join(b'data: {"token":%d,"done":false}\n\n' % token
+                             for token in
+                             range(server_parity.MIXED_LONG_MAX_NEW_TOKENS))
+                   + b'data: {"finish_reason":"max_tokens"}\n\n',
+            "bodies": bodies,
+            "replies": replies or [self.reply(), self.reply(), self.group(),
+                                   self.score()],
+            "deficit_samples": deficit_samples,
+            "max_deficit": deficit_samples,
+            "peak_active": 2, "peak_queue": 3, "samples": 12,
+            "before": self.counters(0, 0, 0, 0, 0),
+            "after": self.counters(5, 4, 4, 1, 1),
+        }
+
+    @staticmethod
+    def counters(requests, generations, completed, scores, score_completed):
+        return {"requests": requests, "generations": generations,
+                "completed": completed, "scores": scores,
+                "score_completed": score_completed, "cancelled": 0,
+                "failed": 0}
+
+    def test_a_mixed_window_passes(self):
+        result, passed = server_parity.evaluate_mixed_traffic(self.probe())
+        self.assertTrue(passed)
+        self.assertEqual(result["queued_kinds"],
+                         {"plain": 2, "group": 1, "score": 1})
+        self.assertEqual(result["stats"]["generations_delta"], 4)
+
+    def test_a_handoff_that_drops_a_task_fails(self):
+        # A task missing from every bucket is the one thing the identity is
+        # for; only the handoff between the two executors can do it.
+        _, passed = server_parity.evaluate_mixed_traffic(
+            self.probe(deficit_samples=1))
+        self.assertFalse(passed)
+
+    def test_an_unanswered_request_fails(self):
+        _, passed = server_parity.evaluate_mixed_traffic(
+            self.probe(replies=[
+                self.reply(finish="cancelled"), self.reply(),
+                self.group(), self.score()]))
+        self.assertFalse(passed)
+
+    def test_a_cancelled_score_fails(self):
+        _, passed = server_parity.evaluate_mixed_traffic(
+            self.probe(replies=[self.reply(), self.reply(), self.group(),
+                                self.score(cancelled=True)]))
+        self.assertFalse(passed)
+
+    def test_a_group_batch_of_the_wrong_size_fails(self):
+        _, passed = server_parity.evaluate_mixed_traffic(
+            self.probe(replies=[self.reply(), self.reply(),
+                                self.group(n=1), self.score()]))
+        self.assertFalse(passed)
+
+    def test_a_kind_in_the_wrong_bucket_fails(self):
+        # The /score was counted as a generation: every request was answered,
+        # but the accounting no longer says what ran.
+        probe = self.probe()
+        probe["after"] = self.counters(5, 5, 5, 0, 0)
+        _, passed = server_parity.evaluate_mixed_traffic(probe)
+        self.assertFalse(passed)
+
+
 class StreamFrameProbeTest(unittest.TestCase):
     @staticmethod
     def handler(content_type="text/event-stream", connection="close",

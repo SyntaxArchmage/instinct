@@ -472,6 +472,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   leg 用第二次生命周期（`--max-concurrency 2`）断言「短请求的首 token 在长请求还在
   decode 时到达、`active` 达到 cap、两条流都等于各自的 CLI greedy dump」——这条
   leg 在 `max_concurrency = 1` 上必失败，所以它钉的是并发本身，不是它的声明。
+  mixed-traffic leg 用同一个生命周期把两种 owner 同时跑起来：一条长 SSE 流 + 排队的
+  `n>1`、`/score` 与普通 generation。它断言对账等式在**每一次**采样都成立（跨 owner
+  交接也不能丢 task）、每种 kind 落进自己的 bucket——这条是对账等式看不出的失败模式，
+  也是「executor 有两个 owner」这件事唯一可观察的接口。
 - 「谁现在能跑」由 scheduler 决定，不由 TaskQueue 的 FIFO 顺序决定。TaskQueue 退化为
   一个 admission 队列：满了就 503，装在里面的 task 等 executor 有空位。
 
@@ -489,9 +493,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - stream 头的 200 只在 **admitted 之后**发：被拒的请求还能是一条状态行，而不是一个空
   200。模型调用失败时 stream 已经在客户端手里，错误只能带内发
   （`data: {"error":...}`），非 stream 仍回 500。
-- 能交给 driver 的请求是 `n == 1 && !speculative`。`n>1` 与 MTP 仍走串行路径（各自一个
-  model owner），靠 `DeferredTask` 排队：executor 一旦持有它就不再从队列取，FIFO 顺序
-  因此保持不变。串行请求只在 `live` 为空时开跑——两个 model owner 同时存在会互相破坏。
+- 能交给 driver 的请求是 `n == 1 && !speculative`。`n>1`、`/score` 与 MTP 仍走串行
+  路径（各自一个 model owner），靠 `DeferredTask` 排队：executor 一旦持有它就不再从
+  队列取，FIFO 顺序因此保持不变。串行请求只在 `live` 为空时开跑——两个 model owner
+  同时存在会互相破坏。server gate 的 mixed-traffic leg 覆盖这条路径：它让两种 owner
+  同时持有 task 并逐次采样对账等式。
 - prompt cache 的写入点从串行 driver 的 prefill 改成 driver 的 `PromptSink`：prompt 刚
   喂完、还没采样第一个 token 的那个瞬间，用 `adopt_prefilled` 克隆一份进 LRU。exact hit
   不重写（否则同一条 prompt 会占两个 entry 并挤掉仍热的邻居）。**代价**：串行路径是

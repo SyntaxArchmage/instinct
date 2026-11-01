@@ -12,7 +12,7 @@
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
     "server_identity", "keepalive", "stream_frame", "live_snapshot",
-    "rejection", "idle_reclaim", "chat", "interleaving"
+    "rejection", "idle_reclaim", "chat", "interleaving", "mixed_traffic"
   ],
   "properties": {
     "schema": {
@@ -336,6 +336,36 @@
         "error": {"type": "string"}
       }
     },
+    "mixed_traffic": {
+      "type": "object",
+      "description": "every request shape at once under --max-concurrency 2: a long stream runs while plain, group-sampling and /score tasks queue behind it; the reconciliation identity must hold across the handoffs between the interleaved and the serial executor, and each kind must land in its own outcome bucket",
+      "additionalProperties": false,
+      "required": ["status", "queued_kinds", "samples", "deficit_samples",
+                   "max_deficit", "peak_active", "peak_queue", "long_tokens",
+                   "long_finish", "statuses", "stats"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "queued_kinds": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["plain", "group", "score"],
+          "properties": {
+            "plain": {"$ref": "#/definitions/count"},
+            "group": {"$ref": "#/definitions/count"},
+            "score": {"$ref": "#/definitions/count"}
+          }
+        },
+        "samples": {"$ref": "#/definitions/count"},
+        "deficit_samples": {"$ref": "#/definitions/count"},
+        "max_deficit": {"type": "integer"},
+        "peak_active": {"$ref": "#/definitions/count"},
+        "peak_queue": {"$ref": "#/definitions/count"},
+        "long_tokens": {"$ref": "#/definitions/count"},
+        "long_finish": {"type": ["string", "null"]},
+        "statuses": {"type": "array", "items": {"type": ["integer", "null"]}},
+        "stats": {"$ref": "#/definitions/mixed_stats"}
+      }
+    },
     "interleaving": {
       "type": "object",
       "description": "two live sequences under --max-concurrency 2: the short request's first token arrives while the long one is still decoding, the executor's own `active` gauge reaches the cap, and both streams equal their CLI references; a serial executor fails the still-running and peak-active checks",
@@ -617,6 +647,23 @@
     }
   },
   "definitions": {
+    "mixed_stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "requests_delta", "generations_delta",
+                   "completed_delta", "cancelled_delta", "failed_delta",
+                   "scores_delta", "score_completed_delta"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "requests_delta": {"$ref": "#/definitions/delta"},
+        "generations_delta": {"$ref": "#/definitions/delta"},
+        "completed_delta": {"$ref": "#/definitions/delta"},
+        "cancelled_delta": {"$ref": "#/definitions/delta"},
+        "failed_delta": {"$ref": "#/definitions/delta"},
+        "scores_delta": {"$ref": "#/definitions/delta"},
+        "score_completed_delta": {"$ref": "#/definitions/delta"}
+      }
+    },
     "interleave_stream": {
       "type": "object",
       "additionalProperties": false,

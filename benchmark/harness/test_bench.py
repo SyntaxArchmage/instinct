@@ -323,6 +323,18 @@ def make_server_artifact(**overrides):
         "idle_reclaim": {"status": "pass", "idle_ms": 1000,
                          "silent_ms": 1010.0, "after_request_ms": 1005.0,
                          "http_status": 200},
+        "mixed_traffic": {
+            "status": "pass",
+            "queued_kinds": {"plain": 4, "group": 2, "score": 2},
+            "samples": 40, "deficit_samples": 0, "max_deficit": 0,
+            "peak_active": 2, "peak_queue": 7, "long_tokens": 96,
+            "long_finish": "max_tokens",
+            "statuses": [200] * 8,
+            "stats": {"status": "pass", "requests_delta": 9,
+                      "generations_delta": 7, "completed_delta": 7,
+                      "cancelled_delta": 0, "failed_delta": 0,
+                      "scores_delta": 2, "score_completed_delta": 2},
+        },
         "interleaving": {
             "status": "pass", "max_concurrency": 2,
             "peak_active": 2, "ttft_ms": 120.0, "long_ms": 900.0,

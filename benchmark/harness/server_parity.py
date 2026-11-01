@@ -694,6 +694,154 @@ def evaluate_interleaving(probe: dict, max_concurrency: int,
     }, passed
 
 
+# A mixed-traffic leg: one long streaming generation holds the model while a
+# queue of requests of every kind (plain, group sampling, /score) waits behind
+# it. The long budget is what buys a window long enough to sample.
+MIXED_LONG_TOKENS = 256
+MIXED_PLAIN_TOKENS = 32
+MIXED_LONG_MAX_NEW_TOKENS = 96
+MIXED_PLAIN_MAX_NEW_TOKENS = 8
+MIXED_GROUP = 2
+MIXED_SCORE_CONTINUATION = (1, 2)
+MIXED_QUEUE_DEPTH = 8
+# Its own token range, inside the vocab: a prompt that hit another leg's cache
+# would turn this leg's prefill (and its window) into a clone.
+MIXED_PROMPT_START = 210000
+
+
+def mixed_traffic_probe(port: int, long_csv: str, plain_csv: str,
+                        timeout_s: float) -> dict:
+    """Interleave every request shape, then read the accounting while it runs.
+
+    The executor owns two kinds of request: the ones the interleaving driver
+    runs (n == 1, no drafting) and the ones that keep their serial driver and
+    wait for the model to be free (n > 1, /score). Both kinds are live at the
+    same time only under this mix, and the reconciliation identity has to hold
+    across the handoffs -- a task that changes owner must never leave
+    `requests` or land in no bucket.
+
+    The long generation is streamed so it stays live for the whole window; the
+    queued requests are non-stream so each answers with one JSON body that pins
+    its own outcome.
+    """
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    long_body = bench.parity_generate_body(
+        long_csv, MIXED_LONG_MAX_NEW_TOKENS, stream=True)
+    plain_body = bench.parity_generate_body(plain_csv,
+                                            MIXED_PLAIN_MAX_NEW_TOKENS)
+    group_body = bench.generate_body(
+        plain_csv, MIXED_PLAIN_MAX_NEW_TOKENS, MIXED_GROUP, eos=-1,
+        temperature=1.0, seed=0).encode()
+    score_body = bench.score_body(
+        plain_csv, [bench.token_csv(MIXED_SCORE_CONTINUATION)]).encode()
+    queued_paths = ([("/generate", plain_body)] * (MIXED_QUEUE_DEPTH // 2)
+                    + [("/generate", group_body)] * (MIXED_QUEUE_DEPTH // 4)
+                    + [("/score", score_body)] * (MIXED_QUEUE_DEPTH // 4))
+    before = read_stats(port, probe_timeout)
+    with contextlib.closing(connect_generate(port, long_body, timeout_s,
+                                             cap=None)) as long_sock:
+        with contextlib.ExitStack() as stack:
+            # One socket per queued request, each on the path its body
+            # belongs to: /score is a different route, and connect_generate
+            # only frames /generate.
+            queued = [stack.enter_context(contextlib.closing(
+                connect_generate(port, body, timeout_s, cap=None,
+                                 path=path)))
+                for path, body in queued_paths]
+            wait_counter(port, before, "requests", MIXED_QUEUE_DEPTH + 1,
+                         probe_timeout)
+            deficit_samples = 0
+            max_deficit = 0
+            peak_active = 0
+            peak_queue = 0
+            samples = 0
+            with contextlib.closing(socket.create_connection(
+                    ("127.0.0.1", port), timeout=probe_timeout)) as stats_sock:
+                while True:
+                    stats = bench.json_get_reused(stats_sock, "/stats")
+                    samples += 1
+                    deficit = reconciliation_deficit(stats)
+                    if deficit > 0:
+                        deficit_samples += 1
+                        max_deficit = max(max_deficit, deficit)
+                    peak_active = max(peak_active, stats["active"])
+                    peak_queue = max(peak_queue, stats["queue_depth"])
+                    # The window closes once nothing is queued: what is left is
+                    # the long stream draining on its own.
+                    if stats["queue_depth"] == 0:
+                        break
+                    time.sleep(LIVE_SNAPSHOT_INTERVAL_S)
+            replies = [read_socket(sock) for sock in queued]
+            long_bytes = read_socket(long_sock)
+    after = read_stats(port, probe_timeout)
+    return {"long": long_bytes, "replies": replies,
+            "bodies": [body for _, body in queued_paths],
+            "deficit_samples": deficit_samples, "max_deficit": max_deficit,
+            "peak_active": peak_active, "peak_queue": peak_queue,
+            "samples": samples, "before": before, "after": after}
+
+
+def evaluate_mixed_traffic(probe: dict) -> tuple[dict, bool]:
+    """Every kind of task mixes without escaping the accounting.
+
+    Token parity is the transports leg's claim; this leg asks only that the
+    long stream ran to its budget and that each queued request answered in the
+    bucket its kind belongs to.
+    """
+    long_tokens = sse_tokens(probe["long"])
+    statuses = [response_status(reply) for reply in probe["replies"]]
+    outcomes = {"plain": 0, "group": 0, "score": 0}
+    answered = True
+    for body, reply in zip(probe["bodies"], probe["replies"]):
+        payload = json_finish_body(reply)
+        if b"continuation=" in body:
+            outcomes["score"] += 1
+            answered = answered and not any(
+                result.get("cancelled")
+                for result in (payload.get("results") or [payload]))
+        elif b"temperature=1" in body:
+            outcomes["group"] += 1
+            results = payload.get("results") or []
+            answered = (answered and len(results) == MIXED_GROUP
+                        and all(result.get("finish_reason") == "max_tokens"
+                                for result in results))
+        else:
+            outcomes["plain"] += 1
+            answered = answered and payload.get("finish_reason") == "max_tokens"
+    # One bucket per request kind: the long stream and every plain generation
+    # are `generations`, the group request is one more (a batch is one task),
+    # each /score is one `scores`, and `completed` counts generations only.
+    generations = 1 + outcomes["plain"] + outcomes["group"]
+    expected = {"requests": len(probe["replies"]) + 1,
+                "generations": generations,
+                "scores": outcomes["score"],
+                "completed": generations,
+                "cancelled": 0, "failed": 0,
+                "score_completed": outcomes["score"]}
+    deltas, deltas_passed = stats_deltas(probe["before"], probe["after"],
+                                         expected)
+    long_ok = (len(long_tokens) == MIXED_LONG_MAX_NEW_TOKENS
+               and sse_finish(probe["long"]) == "max_tokens")
+    passed = (probe["deficit_samples"] == 0
+              and all(status == 200 for status in statuses)
+              and answered and long_ok and deltas_passed)
+    return {
+        "status": "pass" if passed else "fail",
+        "queued_kinds": outcomes,
+        "samples": probe["samples"],
+        # Zero tolerance here, as in live_snapshot: the identity must hold
+        # across a handoff between the two executors, not only inside one.
+        "deficit_samples": probe["deficit_samples"],
+        "max_deficit": probe["max_deficit"],
+        "peak_active": probe["peak_active"],
+        "peak_queue": probe["peak_queue"],
+        "long_tokens": len(long_tokens),
+        "long_finish": sse_finish(probe["long"]),
+        "statuses": statuses,
+        "stats": {"status": "pass" if deltas_passed else "fail", **deltas},
+    }, passed
+
+
 def evaluate_chat_tokens(chat, vocab: int) -> tuple[dict, bool]:
     """The chat turn delimiters /model reports must address the vocab.
 
@@ -1068,7 +1216,8 @@ def request_head(path: str, length: int, expect: str | None = None,
 def connect_generate(port: int, body: bytes, timeout_s: float,
                      cap: float | None = PROBE_TIMEOUT_S,
                      declared_length: int | None = None,
-                     expect: str | None = None) -> socket.socket:
+                     expect: str | None = None,
+                     path: str = "/generate") -> socket.socket:
     """Send a raw /generate request and return the connection for reading.
 
     A raw socket is needed for the abort paths: http_sse can neither half-close
@@ -1082,7 +1231,7 @@ def connect_generate(port: int, body: bytes, timeout_s: float,
     timeout = timeout_s if cap is None else min(timeout_s, cap)
     sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
     # Two sends: a body near the cap would otherwise be copied whole once more.
-    sock.sendall(request_head("/generate", length, expect))
+    sock.sendall(request_head(path, length, expect))
     if body:
         sock.sendall(body)
     return sock
@@ -1166,6 +1315,10 @@ def disconnect_probe(port: int, tokens_csv: str, timeout_s: float) -> dict:
 # A long enough non-stream generation that the FIFO head is still running while
 # a probe queues work behind it (an abandoned task, the rejection fill).
 ABANDON_BLOCKER_TOKENS = 64
+# The rejection leg's heads must outlive the whole fill. At concurrency 1 the
+# single head only has to survive one queue; with N heads one that finishes
+# mid-fill would drop the executor's active count below the cap.
+REJECTION_HEAD_MAX_NEW_TOKENS = 192
 # A queued body only has to be admitted, not decoded: it proves a drain or a
 # full queue by occupying a slot, so every queued request stays this short.
 QUEUED_TOKENS = 4
@@ -1373,39 +1526,47 @@ def rejection_probe(port: int, tokens_csv: str, caps: dict, before: dict,
     that the connection cap leaves room for the head and the refused request.
     """
     capacity = caps["max_queued"]
-    head = bench.parity_generate_body(tokens_csv, ABANDON_BLOCKER_TOKENS)
+    concurrency = caps["max_concurrency"]
+    head = bench.parity_generate_body(tokens_csv,
+                                      REJECTION_HEAD_MAX_NEW_TOKENS)
     fill = bench.parity_generate_body(tokens_csv, QUEUED_TOKENS)
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
-    with contextlib.closing(connect_generate(port, head, timeout_s,
-                                             cap=None)) as blocker, \
-            contextlib.ExitStack() as stack:
-        # The head must have left the queue for the FIFO to have all the slots
-        # to fill; otherwise the extra request would be the last queued one.
-        # `generations` advances only when the executor starts, which is
-        # exactly the handoff -- `requests` would advance at admission instead.
-        wait_counter(port, before, "generations", 1, timeout_s)
+    with contextlib.ExitStack() as stack:
+        # Every executor slot has to be busy before the queue can fill: with
+        # one head at concurrency 3 the executor would take two of the fill
+        # requests instead of queueing them, and `queue_depth` would never
+        # reach the cap. `generations` advances only when a sequence is
+        # admitted, which is exactly the handoff.
+        heads = [stack.enter_context(contextlib.closing(
+            connect_generate(port, head, timeout_s, cap=None)))
+            for _ in range(concurrency)]
+        wait_counter(port, before, "generations", concurrency, timeout_s)
         queued = [stack.enter_context(contextlib.closing(
             connect_generate(port, fill, timeout_s, cap=None)))
             for _ in range(capacity)]
         # Sending only puts bytes in the kernel; admission is what fills the
         # queue, and until it lands the next request could be admitted instead.
-        full = poll_stats(port,
-                          lambda stats: stats["queue_depth"] == capacity,
-                          probe_timeout)
+        # The peak is taken over the whole fill: a running sequence can finish
+        # mid-fill, so the count at the full point alone would understate what
+        # the executor actually ran.
+        full = poll_peak(port, lambda stats: stats["queue_depth"] == capacity,
+                         probe_timeout)
         extra = stack.enter_context(contextlib.closing(
             connect_generate(port, fill, timeout_s, cap=None)))
         refused = read_socket(extra)
         after = read_stats(port, probe_timeout)
         admitted = sum(completed(conclusion(read_socket(sock)))
                        for sock in queued)
-        # The refusal must not cancel the task that was already running
+        # The refusal must not cancel the sequences that were already running
         # either; the at-rest identity cannot tell cancelled from completed.
-        head = completed(conclusion(read_socket(blocker)))
+        finished = all(completed(conclusion(read_socket(sock)))
+                       for sock in heads)
     reply = {"status": response_status(refused),
              "body": response_text(response_body(refused)),
-             "admitted": admitted, "head": head}
-    stats, _ = stats_record(before, after, {"requests": capacity + 2,
-                                            "queue_rejected": 1})
+             "admitted": admitted, "head": finished}
+    stats, _ = stats_record(before, after,
+                            {"requests": capacity + concurrency + 1,
+                             "queue_rejected": 1})
     return evaluate_rejection(caps, full["queue_depth"], full["active"],
                               reply, stats)
 
@@ -1541,6 +1702,22 @@ def poll_stats(port: int, predicate, timeout_s: float) -> dict:
             return stats
         time.sleep(backoff)
         backoff = min(backoff * 2, 0.2)
+
+
+def poll_peak(port: int, predicate, timeout_s: float) -> dict:
+    """poll_stats, but the snapshot returned carries the peak `active` seen.
+
+    A count sampled only at the moment a predicate turns true understates what
+    a drain did: a sequence can finish while the queue is still filling.
+    """
+    deadline = time.monotonic() + timeout_s
+    peak = 0
+    while True:
+        stats = read_stats(port, timeout_s)
+        peak = max(peak, stats["active"])
+        if predicate(stats) or time.monotonic() >= deadline:
+            return {**stats, "active": peak}
+        time.sleep(LIVE_SNAPSHOT_INTERVAL_S)
 
 
 def wait_counter(port: int, before: dict, key: str, delta: int,
@@ -1954,6 +2131,9 @@ def main(argv=None) -> int:
                         help="prompt-cache KV budget (suite parity.server.cache)")
     parser.add_argument("--cache-entries", type=int, default=8,
                         help="prompt-cache entry cap (suite parity.server.cache)")
+    parser.add_argument("--max-concurrency", type=int, default=1,
+                        help="server --max-concurrency for the main lifetime "
+                             "(default 1: the shipped default)")
     parser.add_argument("--max-connections", type=max_connections_value,
                         default=None,
                         help="server --max-connections (default: the "
@@ -1968,6 +2148,8 @@ def main(argv=None) -> int:
                  "cache_tokens", "cache_entries"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.max_concurrency <= 0:
+        parser.error("--max-concurrency must be positive")
     if args.samples_config is not None:
         try:
             bench.validate_samples("server_parity", args.samples_config)
@@ -1996,7 +2178,7 @@ def main(argv=None) -> int:
             score_csvs.append(bench.token_csv(bench.parse_csv_tokens(raw)))
         except ValueError:
             parser.error("invalid --score-continuation")
-    def server_command(port: int, max_concurrency: int | None) -> list[str]:
+    def server_command(port: int, max_concurrency: int) -> list[str]:
         command = [
             str(server_binary), "--model", str(args.model),
             "--backend", args.backend, "--host", "127.0.0.1",
@@ -2004,15 +2186,14 @@ def main(argv=None) -> int:
             "--prefill-cache-tokens", str(args.cache_tokens),
             "--prefill-cache-entries", str(args.cache_entries),
             "--prefill-chunk", str(args.prefill_chunk),
+            "--max-concurrency", str(max_concurrency),
         ]
         if args.max_connections is not None:
             command += ["--max-connections", str(args.max_connections)]
-        if max_concurrency is not None:
-            command += ["--max-concurrency", str(max_concurrency)]
         return command
 
     port = args.port or bench.free_port()
-    command = server_command(port, None)
+    command = server_command(port, args.max_concurrency)
 
     code = bench.git_info()
     server_build = bench.build_info(server_binary, None)
@@ -2028,10 +2209,14 @@ def main(argv=None) -> int:
             # any probe runs; every later request is sized against them.
             if cap_errors:
                 bench.fail("; ".join(cap_errors), bench.EXIT_REGRESSION)
-            if caps["executor"]["max_queued"] + 2 > caps["transport"]:
+            # One socket per running sequence, one per queued task, and the
+            # one that must be refused.
+            needed = (caps["executor"]["max_queued"]
+                      + caps["executor"]["max_concurrency"] + 1)
+            if needed > caps["transport"]:
                 bench.fail(
-                    f"the gate needs max_connections >= max_queued + 2 "
-                    f"({caps['executor']['max_queued'] + 2}); it is "
+                    f"the gate needs max_connections >= max_queued + "
+                    f"max_concurrency + 1 ({needed}); it is "
                     f"{caps['transport']}", bench.EXIT_USAGE)
             vocab = int(model_info["vocab_size"])
             context_length = int(model_info["context_length"])
@@ -2155,7 +2340,9 @@ def main(argv=None) -> int:
             # /model advertises the executor's shape; filling its queue forces
             # both the scheduling readout and the refusal path. It drains every
             # socket it opens, so the at-rest snapshot after it still sees a
-            # quiet server.
+            # quiet server. The gate's own --max-concurrency is what the
+            # measurement is against: at the default 1 the queue drains one
+            # task at a time, and the sampled active count is 1.
             rejection_before = read_stats(port, args.request_timeout_s)
             rejection_result, rejection_passed = rejection_probe(
                 port, tokens_csv, caps["executor"], rejection_before,
@@ -2210,11 +2397,22 @@ def main(argv=None) -> int:
             bench.range_prompt_tokens(INTERLEAVE_PROMPT_START
                                       + INTERLEAVE_LONG_TOKENS,
                                       INTERLEAVE_SHORT_TOKENS))
+        # The mixed-traffic leg runs in this lifetime too, and on its own
+        # token range: it starts the executor's two owners at once (interleaved
+        # sequences beside a deferred serial task) and reads the reconciliation
+        # identity across every handoff. Its /score and group requests count
+        # only here, where nothing else is watching the counters.
+        mixed_long = bench.token_csv(bench.range_prompt_tokens(
+            MIXED_PROMPT_START, MIXED_LONG_TOKENS))
+        mixed_short = bench.token_csv(bench.range_prompt_tokens(
+            MIXED_PROMPT_START, MIXED_PLAIN_TOKENS))
         interleave_port = bench.free_port()
         interleave_process, _ = bench.start_server(
             server_command(interleave_port, INTERLEAVE_CONCURRENCY),
             interleave_port, args.startup_timeout_s, "instinct-server-")
         try:
+            mixed = mixed_traffic_probe(interleave_port, mixed_long,
+                                        mixed_short, args.request_timeout_s)
             interleave_probe_result = interleaving_probe(
                 interleave_port, interleave_long, interleave_short,
                 args.request_timeout_s)
@@ -2229,6 +2427,7 @@ def main(argv=None) -> int:
         }
         interleave_result, interleave_passed = evaluate_interleaving(
             interleave_probe_result, INTERLEAVE_CONCURRENCY, cli_interleave)
+        mixed_result, mixed_passed = evaluate_mixed_traffic(mixed)
         cli_stream, cli_candidates, cli_group = cli_dumps(
             cli_binary, args.model, tokens_csv, args.max_new_tokens,
             score_csvs, args.backend, args.prefill_chunk,
@@ -2294,6 +2493,7 @@ def main(argv=None) -> int:
         shutdown_result, shutdown_passed = evaluate_shutdown(shutdown)
         passed = passed and shutdown_passed
         passed = passed and interleave_passed
+        passed = passed and mixed_passed
         result = {
             "schema": "instinct-server-parity.v31",
             "created_at": bench.utc_now(),
@@ -2334,6 +2534,7 @@ def main(argv=None) -> int:
         result["idle_reclaim"] = idle_result
         result["chat"] = chat_result
         result["interleaving"] = interleave_result
+        result["mixed_traffic"] = mixed_result
         result["server_identity"] = identity_result
         result["expect_continue"] = expect_continue_result
         result["telemetry"] = telemetry_result
@@ -2457,6 +2658,10 @@ def main(argv=None) -> int:
           f"{interleave_result['peak_active']}/"
           f"{interleave_result['max_concurrency']}, "
           f"{interleave_result['status']}")
+    print(f"  mixed_traffic: {mixed_result['queued_kinds']} peak active "
+          f"{mixed_result['peak_active']} queue {mixed_result['peak_queue']} "
+          f"deficit {mixed_result['deficit_samples']} "
+          f"{mixed_result['status']}")
     print(f"  shutdown: queued {shutdown_result['queued']} "
           f"replies {len(shutdown_result['replies'])}"
           f"/{SHUTDOWN_REQUESTS} exit {shutdown_result['exit_code']} "
