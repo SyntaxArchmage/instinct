@@ -373,18 +373,23 @@ stream-frame leg 完整读一个流式 `/generate` 的响应帧，断言
 `Content-Type: text/event-stream`、**没有** `Content-Length`、`Connection: close`、
 连接在 finish 事件之后关闭——SSE 只能靠连接关闭定帧，而其它 leg 都经 urllib 读，
 看不到这些 header。token 流本身由 transports leg 钉住，这里只断言帧本身。
-rejection leg 是 executor 形状唯一的 HTTP 侧校验：一条 64-token generation 占住
-executor，再按 `/model.max_queued` 填满队列（每个只 4-token——它们只需在
-`queue_depth` 里可见，直到拒绝发生才轮到 executor 跑），然后多发一个。它一次钉住
-五项：`/stats.queue_depth` 恰好等于 `max_queued`、`active` 等于
-`max_concurrency`、多出来的那个拿到 `503 server busy`、`requests_delta` 与
-`queue_rejected_delta` 分别等于 `max_queued + 2` 与 1、且已入队的 `max_queued`
-个与那条正在运行的 head generation 全部完成（拒绝不得顺手取消已入队或正在跑的
-task）。填满后先轮询到
+rejection leg 是 executor 形状唯一的 HTTP 侧校验：先起 `max_concurrency` 条长
+generation 占住**每一个** executor slot（每条 192-token——它们必须活过整个填队过程，
+否则采样到的 active 会掉到 cap 以下），再按 `/model.max_queued` 填满队列（每个只
+4-token——它们只需在 `queue_depth` 里可见，直到拒绝发生才轮到 executor 跑），然后
+多发一个。它一次钉住五项：`/stats.queue_depth` 恰好等于 `max_queued`、填队期间
+`active` 的**峰值**等于 `max_concurrency`（填队中某条跑完时，瞬时值会低于 cap，
+所以取峰值而不是取 `queue_depth` 达标那一刻的读数）、多出来的那个拿到
+`503 server busy`、`requests_delta` 与 `queue_rejected_delta` 分别等于
+`max_queued + max_concurrency + 1` 与 1、且已入队的 `max_queued` 个与那
+`max_concurrency` 条正在运行的 generation 全部完成（拒绝不得顺手取消已入队或正在
+跑的 task）。填满后先轮询到
 `queue_depth == max_queued` 再发多余请求，否则"被拒的"可能是某个填充请求。
 `queue_rejected` 是对账等式的一个操作数：没有这条 leg，被拒绝的请求既不在
-`completed` 里，也从未被真正触发过，而 `max_concurrency`（`--max-concurrency`，默认 1）
-/ `max_queued`（源码常量 16）就只是两个改了也不会有人知道的数。
+`completed` 里，也从未被真正触发过，而 `max_concurrency`（`--max-concurrency`，
+默认 1）/ `max_queued`（`--max-queued`，默认 16）就只是两个改了也不会有人知道的数。
+gate 自己这两个开关都透传：`--max-concurrency N` 同时决定主生命周期的形状，
+`--max-queued N` 决定填队深度。
 interleaving leg 是「同时跑两条 sequence」的 HTTP 侧校验，需要**第二次 server
 生命周期**：默认 `max_concurrency=1` 故意的没有并发，所以 gate 用同一个 binary 另起
 一个 `--max-concurrency 2`，先发一条 256-token 的 non-stream 请求并等它被
@@ -419,7 +424,8 @@ server 在 body 之前回 `100`，再补发 body 并断言 `200` + `finish_reaso
 线程），随后释放全部连接，让后面的 telemetry / shutdown leg 从干净状态开始。上限本身可用
 server 的 `--max-connections` 调整，`/model` 回报调整后的值；gate 只在 operator 给了
 `--max-connections` 时才传同一档，并回读 `/model` 校验。`max_connections` 低于
-`max_queued + 2` 时 rejection leg 无法同时持有 head、整条队列与被拒请求，gate 在读完
+`max_queued + max_concurrency + 1` 时 rejection leg 无法同时持有每个 slot 的 head、整条
+队列与被拒请求，gate 在读完
 `/model` 后就以 usage error 退出，不会先跑完其余 leg 才失败。每个 case 同时
 断言 status 与 server 的 error message（避免更宽的 400 掩盖目标校验），响应体
 写入 readout；probe 用 10 s 短 timeout，若被错误受理也不会挂住整个 gate。这些

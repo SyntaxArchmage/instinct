@@ -55,6 +55,18 @@ def parse_cache_count(text: str, name: str, maximum: int) -> int:
     return value
 
 
+def max_queued_value(text: str) -> int:
+    """Mirror of the server's --max-queued bound (and of server_parity's)."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("max-queued must be an integer")
+    if not 1 <= value <= bench.SERVER_MAX_QUEUED_LIMIT:
+        raise argparse.ArgumentTypeError(
+            f"max-queued must be in [1, {bench.SERVER_MAX_QUEUED_LIMIT}]")
+    return value
+
+
 def parse_cache_budget(text: str) -> int:
     return parse_cache_count(text, "cache budget", MAX_CACHE_TOKENS)
 
@@ -161,6 +173,10 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
     ]
     if cache_entries is not None:
         command += ["--prefill-cache-entries", str(cache_entries)]
+    if args.max_concurrency is not None:
+        command += ["--max-concurrency", str(args.max_concurrency)]
+    if args.max_queued is not None:
+        command += ["--max-queued", str(args.max_queued)]
     process, log_path = bench.start_server(command, port, args.startup_timeout_s,
                                      "instinct-server-")
     try:
@@ -367,6 +383,13 @@ def main(argv=None) -> int:
                         help="comma-separated entry limits to sweep, e.g. "
                              "1,2,4,8 (0 disables); combines with "
                              "--cache-budgets as a matrix")
+    parser.add_argument("--max-concurrency", type=int, default=None,
+                        help="server --max-concurrency (default: the server's "
+                             "own, 1); the sequential leg still sends one "
+                             "request at a time either way")
+    parser.add_argument("--max-queued", type=max_queued_value, default=None,
+                        help="server --max-queued (default: the server's own, "
+                             "16); --concurrency must fit inside it")
     parser.add_argument("--port", type=int, default=18180)
     parser.add_argument("--startup-timeout-s", type=float, default=180.0)
     parser.add_argument("--request-timeout-s", type=float, default=600.0)
@@ -399,10 +422,19 @@ def main(argv=None) -> int:
         parser.error("--concurrency is generate-only")
     if not 0 <= args.concurrency <= bench.CONCURRENCY_MAX:
         parser.error(f"concurrency must be in [0, {bench.CONCURRENCY_MAX}]")
+    # The burst must fit the queue, otherwise the extra requests are refused
+    # and the burst measures shedding instead of queueing.
+    queue = (bench.CONCURRENCY_MAX if args.max_queued is None
+             else args.max_queued)
+    if args.concurrency > queue:
+        parser.error(f"concurrency {args.concurrency} exceeds the server's "
+                     f"queue depth {queue}")
     if args.suffix_tokens is not None and args.suffix_tokens <= 0:
         parser.error("suffix-tokens must be positive")
     if args.hot_prompts <= 0:
         parser.error("hot-prompts must be positive")
+    if args.max_concurrency is not None and args.max_concurrency <= 0:
+        parser.error("max-concurrency must be positive")
     if args.pattern != "cycle" and args.hot_prompts != DEFAULT_HOT_PROMPTS:
         parser.error("--hot-prompts requires --pattern cycle")
     if args.cache_budgets is not None and args.cache_tokens is not None:
@@ -470,6 +502,8 @@ def main(argv=None) -> int:
             "hot_prompts": args.hot_prompts if args.pattern == "cycle" else None,
             "requests": args.requests,
             "concurrency": args.concurrency or None,
+            "server_max_concurrency": args.max_concurrency,
+            "server_max_queued": args.max_queued,
             "variants": variants,
         }
         out = args.out or (bench.DEFAULT_RESULTS /

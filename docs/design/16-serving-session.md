@@ -92,7 +92,8 @@ plain decode），并额外打印 `speculative: drafts=/accepted=` 用于归因�
 `inference/apps/server/` 提供 `instinct-server --model <gguf> [--backend cpu|cuda]
 [--host 127.0.0.1] [--port 8080] [--prefill-chunk 128]
 [--prefill-cache-tokens 32768] [--prefill-cache-entries 8]
-[--idle-timeout-ms 1000] [--max-connections 128]`。wire format 在
+[--idle-timeout-ms 1000] [--max-connections 128] [--max-concurrency 1]
+[--max-queued 16]`。wire format 在
 `frontend/http.h`，socket loop 与
 model binding 在 `apps/server`。这是 **token-ID 内部协议**，不是 OpenAI-compatible
 schema：
@@ -215,8 +216,16 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   candidate 上界）与 `max_timeout_ms`（`timeout_ms` 的上界，超出即 400）；以及
   transport 容量 `max_connections`（连接上限，超出即 503，不是请求校验）；
   executor 形状 `max_concurrency`（同时在跑 sequence 的条数，`--max-concurrency`，
-  默认 1）与 `max_queued`（排在后面的 task 上限，当前 16，超出即 503）：这两个数原本只
-  存在于源码，client 无法据此判断并发请求会被执行还是排队。两者是静态声明，运行期读数
+  默认 1）与 `max_queued`（排在后面的 task 上限，`--max-queued`，默认 16，超出即
+  503）：这两个数原本只存在于源码，client 无法据此判断并发请求会被执行还是排队。
+  三个容量是三层而不是一个：transport `max_connections`（socket 数，含 keep-alive、
+  `/health`、`/stats` 与慢客户端）、active set `max_concurrency`（此刻占用 model 的
+  sequence）、waiting set `max_queued`（等 executor 空位的 task，满了同步回 503）。
+  `max_queued` 是 **policy** 而不是容量：它是「早 shed 还是多吸收」的旋钮，硬上限由
+  connection cap 给出——每连接 handler 在 `writer->run()` 处阻塞到响应写完，任一时刻
+  每个连接至多一个 in-flight task，所以 `queued + active ≤ max_connections`；
+  `--max-queued + --max-concurrency` 不小于 `--max-connections` 时 server 在启动时
+  warning 一次（深度不可达，但不是错误）。两者是静态声明，运行期读数
   只有 `/stats` 的 `queue_depth` / `active` 给得出；server parity gate 用一条把队列填满
   再拒绝的 leg 同时检查声明与读数（见 `benchmark/README.md` 的 server gate 一节）；
   `chat`（`im_start_token` / `im_end_token`）。两个 id 由 chat template 模块自己

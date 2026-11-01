@@ -1453,6 +1453,18 @@ def connection_limit_probe(port: int, max_connections: int,
 MAX_CONNECTIONS_LIMIT = 4096
 
 
+def max_queued_value(text: str) -> int:
+    """The server's --max-queued bound, mirrored so a typo is a usage error."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("max-queued must be an integer")
+    if not 1 <= value <= bench.SERVER_MAX_QUEUED_LIMIT:
+        raise argparse.ArgumentTypeError(
+            f"max-queued must be in [1, {bench.SERVER_MAX_QUEUED_LIMIT}]")
+    return value
+
+
 def max_connections_value(text: str) -> int:
     value = int(text)
     if not 1 <= value <= MAX_CONNECTIONS_LIMIT:
@@ -2138,6 +2150,9 @@ def main(argv=None) -> int:
     parser.add_argument("--max-concurrency", type=int, default=1,
                         help="server --max-concurrency for the main lifetime "
                              "(default 1: the shipped default)")
+    parser.add_argument("--max-queued", type=max_queued_value, default=None,
+                        help="server --max-queued (default: the server's own); "
+                             "the rejection leg fills exactly this depth")
     parser.add_argument("--max-connections", type=max_connections_value,
                         default=None,
                         help="server --max-connections (default: the "
@@ -2192,6 +2207,8 @@ def main(argv=None) -> int:
             "--prefill-chunk", str(args.prefill_chunk),
             "--max-concurrency", str(max_concurrency),
         ]
+        if args.max_queued is not None:
+            command += ["--max-queued", str(args.max_queued)]
         if args.max_connections is not None:
             command += ["--max-connections", str(args.max_connections)]
         return command

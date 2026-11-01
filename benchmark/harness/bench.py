@@ -537,9 +537,14 @@ CONCURRENCY_SAMPLE_INTERVAL_S = 0.05
 # Firing every request on one barrier needs a moment for the last thread to
 # reach it; a wider spread would turn a burst into a stagger.
 CONCURRENCY_BARRIER_TIMEOUT_S = 60
-# Mirrors the engine's kMaxQueuedGenerations: past it the server answers 503 and
-# the burst stops measuring queueing, so both readouts refuse the request early.
+# The burst the readouts drive must fit the server's queue, or the extra
+# requests are refused (503) and the burst measures shedding instead of
+# queueing. This is the engine's default --max-queued; a run that shrinks the
+# queue has to say so (server_bench checks the pair).
 CONCURRENCY_MAX = 16
+# Mirrors the engine's --max-connections bound, which is also its --max-queued
+# bound: one task per connection means a deeper queue can never fill.
+SERVER_MAX_QUEUED_LIMIT = 4096
 
 
 # The two servers report their executor shape in different places: the engine's

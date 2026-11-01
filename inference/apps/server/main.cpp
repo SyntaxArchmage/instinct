@@ -50,8 +50,9 @@ namespace {
 // A single executor thread drives the model (CUDA shares the legacy default
 // stream; the CPU pool tolerates concurrent callers, but the executor is
 // serial). Concurrency comes from interleaving prompt chunks, not from
-// threads. At most this many may be queued; the next request gets 503.
-constexpr int kMaxQueuedGenerations = 16;
+// threads. `--max-queued` bounds how many wait behind the running sequences;
+// the next request gets 503.
+constexpr int kDefaultMaxQueued = 16;
 // One executor thread serves the queue; the number of sequences it drives at
 // once is `--max-concurrency` (one by default: the same one-at-a-time shape the
 // gate and the readout baseline were measured against). A second thread would
@@ -71,6 +72,9 @@ constexpr int kListenBacklog = 16;
 // few thousand threads the host's limits bind before the model's memory does.
 constexpr long kDefaultMaxConnections = 128;
 constexpr long kMaxConnectionsOption = 4096;
+// A queue deeper than the connection cap can never fill (each connection holds
+// one task at a time), so the cap is also the queue's only meaningful bound.
+constexpr long kMaxQueuedOption = kMaxConnectionsOption;
 // Idle timeout: how long a connection may hold its thread and one of the
 // connection slots without sending a request, before the slot is reclaimed.
 // 0 disables reclamation (the connection waits for the client or the read
@@ -112,6 +116,9 @@ void usage() {
         "(default 128)\n"
         "  --max-concurrency N  sequences the executor interleaves (default 1;\n"
         "                       also the scheduler's admission cap)\n"
+        "  --max-queued N       requests that may wait behind them (default "
+        "16; the\n"
+        "                       next one gets 503)\n"
         "  --prefill-cache-tokens N  total cached prompt tokens (default 32768; 0 disables)\n"
         "  --prefill-cache-entries N cached prompt entries (default 8; 0 disables)\n"
         "  --build-info         print the source commit this binary was built from and exit\n"
@@ -1873,6 +1880,7 @@ struct ServeOptions {
     int idle_timeout_ms = kDefaultIdleTimeoutMs;
     int max_connections = static_cast<int>(kDefaultMaxConnections);
     int max_concurrency = kDefaultMaxConcurrency;
+    int max_queued = kDefaultMaxQueued;
 };
 
 template <typename ModelT>
@@ -1887,6 +1895,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     const int idle_timeout_ms = options.idle_timeout_ms;
     const int max_connections = options.max_connections;
     const int max_concurrency = options.max_concurrency;
+    const int max_queued = options.max_queued;
     in_addr address{};
     if (inet_pton(AF_INET, host, &address) != 1) {
         std::fprintf(stderr, "error: invalid IPv4 host: %s\n", host);
@@ -1914,6 +1923,18 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
         return 1;
     }
     std::fprintf(stderr, "instinct-server listening on http://%s:%ld\n", host, port);
+    // One connection holds at most one task at a time (its handler blocks on
+    // the response), so the queue can never be deeper than the sockets that
+    // could fill it. A larger setting is not an error -- the bound is simply
+    // unreachable -- but it is worth saying once at startup rather than
+    // letting an operator size a queue nothing can fill.
+    if (max_queued + max_concurrency >= max_connections) {
+        std::fprintf(stderr,
+                     "warning: --max-queued %d + --max-concurrency %d >= "
+                     "--max-connections %d; the queue cannot reach its depth "
+                     "with one task per connection\n",
+                     max_queued, max_concurrency, max_connections);
+    }
 
     // SIGINT/SIGTERM wake the accept loop through the self-pipe; queued
     // generations drain and active connections finish before returning.
@@ -1930,7 +1951,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
 
     // One connection thread parses the request; generation is queued to a
     // single FIFO executor, so parsing and /health never wait on the model.
-    TaskQueue queue{kMaxQueuedGenerations};
+    TaskQueue queue{static_cast<std::size_t>(max_queued)};
     ServerStats stats;
     // Static, so it is serialized once instead of per request.
     instinct::frontend::ModelInfo info;
@@ -1940,7 +1961,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     info.prefill_chunk = prefill_chunk;
     info.max_connections = max_connections;
     info.max_concurrency = max_concurrency;
-    info.max_queued = kMaxQueuedGenerations;
+    info.max_queued = max_queued;
     info.idle_timeout_ms = idle_timeout_ms;
     info.backend = backend;
     instinct::models::qwen38::ChatTokens chat_tokens;
@@ -2050,6 +2071,7 @@ int main(int argc, char** argv) {
     long idle_timeout_ms = kDefaultIdleTimeoutMs;
     long max_connections = kDefaultMaxConnections;
     long max_concurrency = kDefaultMaxConcurrency;
+    long max_queued = kDefaultMaxQueued;
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
@@ -2101,6 +2123,11 @@ int main(int argc, char** argv) {
                 usage();
                 return 2;
             }
+        } else if (std::strcmp(option, "--max-queued") == 0) {
+            if (!parse_long_flag(value(), 1, kMaxQueuedOption, &max_queued)) {
+                usage();
+                return 2;
+            }
         } else if (std::strcmp(option, "--prefill-chunk") == 0) {
             if (!parse_long_flag(value(), 1, 1 << 20, &prefill_chunk)) {
                 usage();
@@ -2146,7 +2173,8 @@ int main(int argc, char** argv) {
         port,
         static_cast<int>(idle_timeout_ms),
         static_cast<int>(max_connections),
-        static_cast<int>(max_concurrency)};
+        static_cast<int>(max_concurrency),
+        static_cast<int>(max_queued)};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;
