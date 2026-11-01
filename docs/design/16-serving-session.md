@@ -273,7 +273,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   - exact hit 时本实现直接 clone prompt logits，因此 `cache_n = prompt_tokens`、
     `prompt_n = 0`；llama.cpp 会重算最后一个 token（`cache_n = N-1`、`prompt_n = 1`），
     数值会差 1。
-  - `n>1` 的 `timings` 是 request-level 总和，不是第一个 sample 的值。
+  - `n>1` 的 `timings` 是 request-level 总和，不是第一个 sample 的值。取消时未跑到的
+    sample 补成空的 `cancelled` 结果，所以 `results` 在**非失败结束**时仍恒为 n 条；
+    这些空结果贡献 0 个 token、0 个 step、0 ns，因此 `predicted_n` / `decode_steps` 就是
+    「实际跑过的那些」的和，而 `results` 的长度描述请求形状（每条 sample 带自己的
+    `finish_reason`）。失败路径不补：请求回 500，results 只含已跑到的 sample。
 - `timeout_ms` 是 request-level deadline（0 关闭，上限 24 h），从 admission 起算
   （包含 queue wait），所有 task 走同一个 cancel predicate。deadline 只在 executor
   调度到该 task 时检查并返回，排队中的请求不会到点即回包（没有独立 timer）。generation 超时时：非
@@ -526,9 +530,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - `InterleavedResult::prompt_fed` 是这条 request 自己的 model 调用真正 forward 的 prompt
   token 数；server 用它填 `prompt_n`，adopted 的 prefix 进 `cache_n`。prompt 未喂完就被
   取消时两者都报 0（`prompt_n + cache_n` 只有"整条"或"零"两种取值），时间照报。
-  group 中途取消时，未跑到的 sample 按 `generate_samples` 的契约补成空的
-  `cancelled` 结果（`results.size() == n` 恒定），**它们不参与 `timings` 的累加**：
-  被取消的 sample 生成 0 个 token，所以 `predicted_n` 自然只等于实际跑过的那些。
+  group 中途取消时按 `generate_samples` 的契约补齐结果（形状见 HTTP 段的
+  `timings` 说明）。
 - driver 抛异常是唯一的"sequence 无法自己结束"的情况：`abort_live` 给所有活着的请求回
   500 并释放它们，而不是让 executor 带着一张孤儿表继续跑。
 

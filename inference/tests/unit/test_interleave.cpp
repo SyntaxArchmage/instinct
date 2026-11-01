@@ -446,14 +446,19 @@ int main() {
                 drain(group_cancel, 400, InterleavedEvent::Cancelled);
             CHECK(group_done.size() == 1);
             const InterleavedResult& result = group_done.front();
-            // Every sample after the one that stopped is the empty cancelled
-            // result, so the vector is always n long.
+            // One result per sample; the sample that ran keeps what it did and
+            // the padded ones contribute nothing, which is what lets a caller
+            // sum the vector.
             CHECK(result.results.size() == 3);
             for (const GenerateResult& sample : result.results) {
                 CHECK(sample.finish_reason == FinishReason::Cancelled);
             }
+            CHECK(!result.results.front().tokens.empty());
             for (std::size_t i = 1; i < result.results.size(); ++i) {
                 CHECK(result.results[i].tokens.empty());
+                CHECK(result.results[i].prefill_ns == 0);
+                CHECK(result.results[i].decode_ns == 0);
+                CHECK(result.results[i].decode_steps == 0);
             }
             CHECK(group_cancel_manager.free_blocks() == kBlockCount);
         }
