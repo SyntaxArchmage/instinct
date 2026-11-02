@@ -236,11 +236,11 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   400 与错误串。同样从 `/model` 推导的还有 timeout leg 的「不会过期」正控制：
   `min(60000, max_timeout_ms)`，否则一个合法地把 deadline 上限压低的 server 会让
   `/generate` 与 `/score` 的控制各吃一个 400，而失败原因看起来与 cap 无关。
-  harness 只在 `server_bench` 自己的 CLI 里保留一份 `MAX_SCORE_CONTINUATIONS`
-  副本用于参数校验，gate 不持有这三个 per-request 上限的副本（CLI 侧
-  `MAX_CONNECTIONS_LIMIT` / `SERVER_MAX_QUEUED_LIMIT` 是另一回事：它们是本 harness
-  自己能接受的启动参数范围，不是 server 的承诺）。擅自改 cap 的 engine 会让 gate
-  失败，而不是让 harness 去测一个过期的数字。
+  `server_bench` 也不再持有副本：第一个 variant 的 server 起来后先读它的 `/model`，
+  用读回的 `max_score_continuations` 校验 `--continuations`（该上限与 cache 配置无关，
+  所以这个 server 就是权威来源，不必再起一个），两个 harness 都以 server 的承诺为界（CLI 侧 `MAX_CONNECTIONS_LIMIT` / `SERVER_MAX_QUEUED_LIMIT` 是另一回事：
+  它们是本 harness 自己能接受的启动参数范围，不是 server 的承诺）。擅自改 cap 的
+  engine 会让 gate 失败，而不是让 harness 去测一个过期的数字。
   `mtp` 回报该 checkpoint 是否带 MTP draft head（它取自已加载的 MTP 权重，
   而不是 config 字段）：`speculative=1` 能否工作取决于它，client 不该靠"先发一个
   400"来发现；没有 draft head 时 `speculative=1` 在解析期返回 400

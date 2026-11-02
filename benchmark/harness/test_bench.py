@@ -1115,6 +1115,47 @@ class PlanVariantsTest(unittest.TestCase):
             [(0, 0), (4096, 4)])
 
 
+class VariantLimitsTest(unittest.TestCase):
+    """The variant server's own `/model` bounds `--continuations`."""
+
+    ARGS = SimpleNamespace(
+        server=Path("instinct-server"), model=Path("model.gguf"),
+        backend="cuda", prefill_chunk=128, max_concurrency=None,
+        max_queued=None, startup_timeout_s=180.0, request_timeout_s=600.0,
+        mode="score", continuations=2)
+
+    def variant(self, model):
+        """Run one variant far enough to reach the /model read.
+
+        The read happens before any request, so a server that answers /model
+        and then fails the loop still proves the bound was honoured.
+        """
+        with mock.patch.multiple(
+                bench,
+                start_server=mock.Mock(return_value=(mock.Mock(), "log")),
+                stop_server=mock.Mock(), check_gpu_idle=mock.Mock(),
+                http_json=mock.Mock(return_value=(0.1, model))):
+            server_bench.run_variant(self.ARGS, 0, None, [], 1, {})
+
+    def test_reads_the_continuation_bound(self):
+        # A bound that admits the request must not stop it before the loop:
+        # the empty prompt list fails later, on its own bookkeeping.
+        with self.assertRaises(KeyError):
+            self.variant({server_bench.MAX_SCORE_LIMIT_KEY: 16})
+
+    def test_a_bound_it_cannot_read_is_a_usage_error(self):
+        with self.assertRaises(bench.BenchError) as caught:
+            self.variant({server_bench.MAX_SCORE_LIMIT_KEY: None})
+        self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
+        self.assertIn(server_bench.MAX_SCORE_LIMIT_KEY, str(caught.exception))
+
+    def test_a_request_beyond_the_bound_is_refused(self):
+        with self.assertRaises(bench.BenchError) as caught:
+            self.variant({server_bench.MAX_SCORE_LIMIT_KEY: 1})
+        self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
+        self.assertIn("exceeds", str(caught.exception))
+
+
 def make_server_compare(**overrides):
     """The smallest server-vs-llama readout the compare contract accepts."""
     stat = {"median": 1.0, "mad": 0.0, "n": 2}

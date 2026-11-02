@@ -126,7 +126,10 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 ### Server prompt-cache workload readout
 
 `benchmark/harness/server_bench.py` 是探索性 server readout（不是 gate）：启动
-`instinct-server`，用 repeat/alternate/cycle/growth prompt 负载发 HTTP POST
+`instinct-server` 后先读它的 `/model`，`--continuations` 以读回的
+`max_score_continuations` 为界（harness 不再持有副本；该上限与 cache 配置无关，所以
+第一个 variant 的 server 就是权威来源，不为探测再付一次 model load），再用
+repeat/alternate/cycle/growth prompt 负载发 HTTP POST
 `/generate`（`--mode score` 时改发 `/score`，token list 放 body，避开 64 KiB header
 限制），逐请求读取 `/stats` delta 并把样本
 分成 exact hit / prefix hit / miss / uncached / ineligible（ineligible 表示 prompt

@@ -26,11 +26,12 @@ DEFAULT_CACHE_TOKENS = 32768
 MAX_CACHE_TOKENS = 1 << 20  # mirrors --prefill-cache-tokens in the server
 DEFAULT_CACHE_ENTRIES = 8
 MAX_CACHE_ENTRIES = 1024  # mirrors --prefill-cache-entries in the server
+# The key `--continuations` is bounded by; read from `/model`, not copied.
+MAX_SCORE_LIMIT_KEY = "max_score_continuations"
 DEFAULT_HOT_PROMPTS = 4
 # The burst uses its own token range so no burst prompt can hit the sequential
 # leg's prefix cache and turn a cold prefill into a partial one.
 BURST_PROMPT_START = 200000
-MAX_SCORE_CONTINUATIONS = bench.MAX_SCORE_CONTINUATIONS
 CACHE_TAGS = ("hit", "prefix", "miss", "uncached", "ineligible")
 # Cache-skipped samples are pure prompt prefill; a miss is dominated by the
 # fill but still includes clone/store, so its rate is a lower bound.
@@ -162,24 +163,50 @@ def summarize_burst(result: bench.BurstResult) -> dict:
     }
 
 
-def run_variant(args, cache_tokens: int, cache_entries: int | None,
-                prompts: list[tuple[str, int]], port: int, hardware: dict,
-                burst: bool = False) -> dict:
-    bench.check_gpu_idle(hardware)
-    command = [
-        str(args.server), "--model", str(args.model), "--backend", args.backend,
-        "--port", str(port), "--prefill-cache-tokens", str(cache_tokens),
-        "--prefill-chunk", str(args.prefill_chunk),
-    ]
-    if cache_entries is not None:
-        command += ["--prefill-cache-entries", str(cache_entries)]
+def server_command(args, port: int,
+                   cache: tuple[int, int | None] | None = None) -> list[str]:
+    """The server argv every startup in this harness uses.
+
+    One builder so the `/model` probe and the measured variant cannot describe
+    differently configured servers. The probe passes no cache spec: the caps it
+    reads do not depend on the prompt cache.
+    """
+    command = [str(args.server), "--model", str(args.model),
+               "--backend", args.backend, "--port", str(port),
+               "--prefill-chunk", str(args.prefill_chunk)]
+    if cache is not None:
+        cache_tokens, cache_entries = cache
+        command += ["--prefill-cache-tokens", str(cache_tokens)]
+        if cache_entries is not None:
+            command += ["--prefill-cache-entries", str(cache_entries)]
     if args.max_concurrency is not None:
         command += ["--max-concurrency", str(args.max_concurrency)]
     if args.max_queued is not None:
         command += ["--max-queued", str(args.max_queued)]
+    return command
+
+
+def run_variant(args, cache_tokens: int, cache_entries: int | None,
+                prompts: list[tuple[str, int]], port: int, hardware: dict,
+                burst: bool = False) -> dict:
+    bench.check_gpu_idle(hardware)
+    command = server_command(args, port, (cache_tokens, cache_entries))
     process, log_path = bench.start_server(command, port, args.startup_timeout_s,
                                      "instinct-server-")
     try:
+        # The caps are independent of the cache spec, so this server's answer
+        # is authoritative for every variant that follows: read it here rather
+        # than paying a second model load for a probe.
+        _, model = bench.http_json(f"http://127.0.0.1:{port}/model",
+                                   args.request_timeout_s)
+        limit = model.get(MAX_SCORE_LIMIT_KEY)
+        if type(limit) is not int or limit <= 0:
+            bench.fail(f"/model does not advertise {MAX_SCORE_LIMIT_KEY}",
+                       bench.EXIT_USAGE)
+        if args.mode == "score" and args.continuations > limit:
+            bench.fail(f"continuations {args.continuations} exceeds the "
+                       f"server's {MAX_SCORE_LIMIT_KEY} {limit}",
+                       bench.EXIT_USAGE)
         initial = read_stats(port)
         capacity_tokens = int(initial.get("prefill_cache_capacity_tokens",
                                           cache_tokens))
@@ -358,8 +385,9 @@ def main(argv=None) -> int:
     parser.add_argument("--mode", choices=("generate", "score"),
                         default="generate", help="request endpoint to drive")
     parser.add_argument("--continuations", type=int, default=None,
-                        help="score mode: continuation count "
-                             f"(default 2, max {MAX_SCORE_CONTINUATIONS})")
+                        help="score mode: continuation count (default 2, "
+                             "bounded by the server's advertised "
+                             "max_score_continuations)")
     parser.add_argument("--continuation-tokens", type=int, default=None,
                         help="score mode: tokens per continuation (default 16)")
     parser.add_argument("--pattern",
@@ -410,9 +438,8 @@ def main(argv=None) -> int:
                               else args.continuations)
         args.continuation_tokens = (16 if args.continuation_tokens is None
                                     else args.continuation_tokens)
-        if not 1 <= args.continuations <= MAX_SCORE_CONTINUATIONS:
-            parser.error(
-                f"continuations must be in [1, {MAX_SCORE_CONTINUATIONS}]")
+        if args.continuations <= 0:
+            parser.error("continuations must be positive")
         if args.continuation_tokens <= 0:
             parser.error("continuation-tokens must be positive")
     if (args.requests <= 0 or args.prompt_tokens <= 0 or
@@ -451,6 +478,7 @@ def main(argv=None) -> int:
         code = bench.git_info()
         model_sha = bench.model_sha256(args.model)
         build = bench.build_info(args.server, None)
+
         base = args.prompt_tokens
         step = args.suffix_tokens or base
         if args.pattern == "growth":

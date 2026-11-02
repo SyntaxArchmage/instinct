@@ -1047,13 +1047,6 @@ def validate_score(entry_id, score) -> None:
 # CLI flags) derive their names from this tuple.
 SAMPLING_KEYS = ("top_k", "top_p", "min_p", "typical_p")
 
-# Mirrors kMaxScoreContinuations in frontend/types.h for server_bench's own
-# --continuations bound. The server parity gate does not use this copy: it
-# sizes its boundary probes from /model, so an engine that changes the cap
-# fails the gate instead of the harness silently testing a stale number.
-MAX_SCORE_CONTINUATIONS = 16
-
-
 def validate_samples(entry_id, samples) -> None:
     if not isinstance(samples, dict):
         fail(f"server parity entry {entry_id} has invalid samples")
