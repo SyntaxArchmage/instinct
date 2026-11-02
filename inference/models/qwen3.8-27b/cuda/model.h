@@ -110,6 +110,9 @@ public:
     bool mtp_decode(std::int32_t token, DeviceModelState* state, float* logits,
                     std::string* error = nullptr) const;
 
+    // Mirrors Model::has_draft_head; the uploaded weights are the fact.
+    bool has_draft_head() const { return mtp_.has_value(); }
+
     // Per-position logits for speculative verification (host [seq, vocab]).
     bool forward_all_logits(const std::int32_t* tokens, int seq, DeviceModelState* state,
                             float* logits, std::string* error = nullptr) const;

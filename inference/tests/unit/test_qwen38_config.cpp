@@ -162,13 +162,24 @@ int main() {
             "qwen35.ssm.time_step_rank",
             "qwen35.ssm.inner_size",
             "qwen35.full_attention_interval",
-            "qwen35.nextn_predict_layers",
         };
         for (const std::string& key : u32_keys) {
             expect_missing(key.c_str(), "missing " + key);
             expect_metadata_error(key.c_str(), f32_value(1.0f), "wrong type for " + key);
             expect_metadata_error(key.c_str(), u32_value(0), "non-positive " + key);
         }
+
+        // Zero MTP layers is a legal checkpoint: a model without a draft head
+        // is served, just not speculatively. Only the type is checked.
+        expect_metadata_error("qwen35.nextn_predict_layers", f32_value(1.0f),
+                              "wrong type for qwen35.nextn_predict_layers");
+        expect_missing("qwen35.nextn_predict_layers",
+                       "missing qwen35.nextn_predict_layers");
+        GgufModel without_mtp = make_model();
+        without_mtp.metadata["qwen35.nextn_predict_layers"] = u32_value(0);
+        const auto no_mtp = parse_config(without_mtp, nullptr);
+        CHECK(no_mtp.has_value());
+        CHECK(no_mtp->nextn_predict_layers == 0);
 
         const std::string f32_keys[] = {
             "qwen35.attention.layer_norm_rms_epsilon",

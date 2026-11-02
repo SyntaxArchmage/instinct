@@ -392,12 +392,12 @@ inline void append_json_string_or_null(std::string& out,
 }
 
 // Static model/server parameters exposed by GET /model. Token-ID clients pick
-// the tokens themselves, so only fields they must act on are included: prompt
-// length and token-range bounds, the default EOS, the prefill chunk, the
-// backend, the chat turn delimiters, the request body limit a long prompt has
-// to fit (derived from the same two bounds, so it is not stored), the
-// per-request validation limits, and the transport capacity that answers 503
-// rather than accepting. Tokenizer and
+// the tokens they must act on are included: prompt length and token-range
+// bounds, the default EOS, the prefill chunk, whether the checkpoint carries an
+// MTP draft head, the backend, the chat turn delimiters, the request body limit
+// a long prompt has to fit (derived from the same two bounds, so it is not
+// stored), the per-request validation limits, and the transport capacity that
+// answers 503 rather than accepting. Tokenizer and
 // chat template are absent while tokenizer support is blocked. `serve()` fills
 // this once at startup and serializes it once.
 struct ModelInfo {
@@ -412,6 +412,9 @@ struct ModelInfo {
     int max_concurrency = 0;
     int max_queued = 0;
     int idle_timeout_ms = 0;  // keep-alive wait for the next request
+    // The checkpoint carries an MTP draft head, so speculative=1 can run. A
+    // client otherwise learns this only from a 400 on its first request.
+    bool mtp = false;
     std::string_view backend;
     // Chat turn delimiters resolved from the model's vocab; -1 when absent.
     // A token-ID client needs them to render the model's chat format.
@@ -456,6 +459,7 @@ inline std::string json_model_info(const ModelInfo& info) {
         out, "max_queued", static_cast<std::uint64_t>(info.max_queued));
     http_detail::append_json_uint(
         out, "idle_timeout_ms", static_cast<std::uint64_t>(info.idle_timeout_ms));
+    out += info.mtp ? ",\"mtp\":true" : ",\"mtp\":false";
     // The helpers write a leading comma, so the first key is spelled out.
     out += ",\"chat\":{\"im_start_token\":";
     out += std::to_string(info.im_start_token);

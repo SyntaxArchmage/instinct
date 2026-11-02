@@ -2377,6 +2377,18 @@ def main(argv=None) -> int:
             idle_timeout_ms = int(model_info["idle_timeout_ms"])
             chat_result, chat_passed = evaluate_chat_tokens(
                 model_info.get("chat"), vocab)
+            # Both speculative transports are part of this gate's claim, so a
+            # checkpoint without a draft head cannot be gated: the requests
+            # would come back 400 and the transports leg would never run.
+            # A missing or non-boolean field is the server failing its `/model`
+            # contract, not a model without MTP, so the two exit differently.
+            # Supporting MTP-less models is a separate transport set.
+            mtp = model_info.get("mtp")
+            if type(mtp) is not bool:
+                bench.fail("/model mtp is not a boolean", bench.EXIT_REGRESSION)
+            if not mtp:
+                bench.fail("/model reports no MTP draft head; this gate "
+                           "requires speculative transports", bench.EXIT_USAGE)
             server_streams = {
                 name: server_tokens(port, tokens_csv, args.max_new_tokens,
                                     args.request_timeout_s, stream,

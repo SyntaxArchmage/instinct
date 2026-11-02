@@ -385,9 +385,10 @@ bool send_json_body(const std::shared_ptr<ResponseWriter>& writer,
     return false;
 }
 
+template <typename ModelT>
 bool validate_request(const instinct::frontend::GenerateRequest& request,
-                      const instinct::models::qwen38::Config& config,
-                      std::string* error) {
+                      const ModelT& model, std::string* error) {
+    const instinct::models::qwen38::Config& config = model.config();
     const auto vocab = static_cast<std::int64_t>(config.vocab_size);
     const auto context = static_cast<std::int64_t>(config.context_length);
     if (request.eos_token >= vocab) {
@@ -409,6 +410,15 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
     }
     if (!instinct::frontend::logit_bias_in_range(request.sampling.logit_bias, vocab)) {
         *error = "logit bias token is out of range";
+        return false;
+    }
+    // The draft head is a property of the checkpoint, so this belongs with the
+    // other request-vocabulary checks: a client asking for speculative on a
+    // model without MTP gets the 400 (and the exact reason) instead of a 500
+    // from the driver's first decode step. The predicate and the wording are
+    // the frontend's, so this mirror cannot drift from the driver's refusal.
+    if (request.speculative && !model.has_draft_head()) {
+        *error = std::string(instinct::frontend::kNoDraftHeadError);
         return false;
     }
     return true;
@@ -1865,7 +1875,7 @@ void handle_client(ClientConnection& client, const ModelT& model,
                     break;
                 }
                 if (!validate_request(make_request(*parsed, prefill_chunk),
-                                      model.config(), &error)) {
+                                      model, &error)) {
                     send_error(fd, 400, error, keep_alive);
                     break;
                 }
@@ -1985,6 +1995,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     info.max_concurrency = max_concurrency;
     info.max_queued = max_queued;
     info.idle_timeout_ms = idle_timeout_ms;
+    info.mtp = model.has_draft_head();
     info.backend = backend;
     instinct::models::qwen38::ChatTokens chat_tokens;
     const int chat_found =

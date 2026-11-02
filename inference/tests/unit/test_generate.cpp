@@ -599,6 +599,36 @@ void check_errors(const Model& model, const Config& config) {
 
     CHECK(generate(model, valid, &error).has_value());
 }
+
+// A checkpoint without a draft head must refuse the request in validation, not
+// fail inside the first decode: the client can act on a 400, not on a 500.
+void check_speculative_requires_mtp(const Model& model_with_mtp) {
+    CHECK(model_with_mtp.has_draft_head());
+    Config config = tiny_config();
+    config.nextn_predict_layers = 0;
+    config.block_count = 4;
+    const std::vector<TensorSpec> specs = tiny_model_specs(config);
+    TempFile temp(make_file(specs, qwen38_metadata(config)));
+    const auto gguf = instinct::loader::parse_gguf(temp.path);
+    CHECK(gguf.has_value());
+    MappedFile file(temp.path);
+    std::string error;
+    auto model = Model::load(*gguf, file, &error);
+    CHECK(model.has_value());
+    CHECK(model->config().nextn_predict_layers == 0);
+    CHECK(!model->has_draft_head());
+
+    const std::int32_t prompt[2] = {1, 2};
+    instinct::frontend::GenerateRequest request{
+        prompt, 2, 4, -1, instinct::frontend::kGreedySampling};
+    request.speculative = true;
+    CHECK(!instinct::frontend::generate(*model, request, &error));
+    CHECK(error == instinct::frontend::kNoDraftHeadError);
+    // The same request without speculative still runs on the plain path.
+    request.speculative = false;
+    CHECK(instinct::frontend::generate(*model, request, &error).has_value());
+}
+
 void check_speculative_generate(const Model& model) {
     std::string error;
     const std::int32_t prompt[3] = {1, 2, 3};
@@ -783,6 +813,7 @@ int main() {
         check_stop_tokens(*model);
         check_sampling(*model);
         check_speculative_generate(*model);
+        check_speculative_requires_mtp(*model);
         check_errors(*model, config);
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

@@ -322,9 +322,16 @@ void check_model_json() {
               kMaxScoreContinuations) +
           ",\"max_timeout_ms\":" + std::to_string(kMaxTimeoutMs) +
           ",\"max_connections\":128,\"max_concurrency\":1,\"max_queued\":16,"
-          "\"idle_timeout_ms\":1000,"
+          "\"idle_timeout_ms\":1000,\"mtp\":false,"
           "\"chat\":{\"im_start_token\":151644,\"im_end_token\":151645},"
           "\"build\":{\"commit\":\"0123456789abcdef\",\"dirty\":false}}");
+
+    // The draft head is a per-checkpoint fact a client needs before it asks
+    // for speculative decode; it is advertised, not inferred from a 400.
+    info.mtp = true;
+    CHECK(instinct::frontend::json_model_info(info).find("\"mtp\":true") !=
+          std::string::npos);
+    info.mtp = false;
 
     // A build without a stamp reports an unknown commit rather than a blank.
     info.build_commit = std::string_view{};

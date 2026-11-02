@@ -12,14 +12,27 @@ using instinct::loader::GgufModel;
 using instinct::loader::GgufType;
 using instinct::loader::GgufValue;
 
-bool read_u32(const GgufModel& model, const char* key, std::uint32_t& field,
-              std::string* error) {
+// Reads a u32 shape. `positive` is the rule for every field but
+// `nextn_predict_layers`, where zero is a legal "no MTP head" and not a
+// broken shape.
+bool read_u32_value(const GgufModel& model, const char* key,
+                    std::uint32_t& field, bool positive, std::string* error) {
     const GgufValue* value = model.find(key);
     if (value == nullptr) return fail(error, std::string("missing ") + key);
     if (value->type != GgufType::U32) return fail(error, std::string("wrong type for ") + key);
     field = static_cast<std::uint32_t>(std::get<std::uint64_t>(value->scalar));
-    if (field == 0) return fail(error, std::string("non-positive ") + key);
+    if (positive && field == 0) return fail(error, std::string("non-positive ") + key);
     return true;
+}
+
+bool read_u32(const GgufModel& model, const char* key, std::uint32_t& field,
+              std::string* error) {
+    return read_u32_value(model, key, field, true, error);
+}
+
+bool read_u32_allow_zero(const GgufModel& model, const char* key,
+                         std::uint32_t& field, std::string* error) {
+    return read_u32_value(model, key, field, false, error);
 }
 
 bool read_f32(const GgufModel& model, const char* key, float& field, std::string* error) {
@@ -62,7 +75,8 @@ std::optional<Config> parse_config(const GgufModel& model, std::string* error) {
         !read_u32(model, "qwen35.ssm.inner_size", config.ssm_inner_size, error) ||
         !read_u32(model, "qwen35.full_attention_interval", config.full_attention_interval,
                   error) ||
-        !read_u32(model, "qwen35.nextn_predict_layers", config.nextn_predict_layers, error) ||
+        !read_u32_allow_zero(model, "qwen35.nextn_predict_layers",
+                             config.nextn_predict_layers, error) ||
         !read_f32(model, "qwen35.attention.layer_norm_rms_epsilon", config.rms_epsilon,
                   error) ||
         !read_f32(model, "qwen35.rope.freq_base", config.rope_freq_base, error)) {

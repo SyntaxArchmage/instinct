@@ -98,6 +98,10 @@ public:
     bool mtp_decode(std::int32_t token, ModelState* state, float* logits,
                     std::string* error = nullptr) const;
 
+    // Whether this checkpoint carries a draft head. The loaded weights, not the
+    // config field, are what speculative decode actually needs.
+    bool has_draft_head() const { return mtp_.has_value(); }
+
     // Speculative-decode rollback primitive: snapshot the mutable state into a
     // caller-owned buffer (reuse it across steps; a 27B snapshot is ~159 MB of
     // GDN state), then restore it after a verification forward. restore only

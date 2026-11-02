@@ -446,8 +446,12 @@ server 的 `--max-connections` 调整，`/model` 回报调整后的值；gate �
 = `max_score_continuations + 1`、以及 `/generate` 与 `/score` 各一条
 `timeout_ms = max_timeout_ms + 1`；三个字段缺失或非正整数会让 gate 在读完 `/model`
 后以 regression 退出，从而钉住"server 承诺的上限就是它真正执行的上限"。这些
-拒绝都发生在 admission 之前，不改变 cache counters。另有两组确定性
-logit-processor 控制（`temperature=1` + `top_k=1`，穿过 truncation/softmax/
+拒绝都发生在 admission 之前，不改变 cache counters。`/model` 的 `mtp` 也是同一个
+口径：它是 speculative 两条 transport 的前提，缺失或不是 boolean 会以 regression
+退出；显式 `false` 说明模型本身没有 draft head，以 usage error 退出（要支持这类
+模型得换一套 transport 集合）。`mtp` 为 true 时那两条腿仍必须报
+`speculative_drafts > 0`，否则"忽略 speculative=1"会被 token 相等掩盖。另有两组
+确定性 logit-processor 控制（`temperature=1` + `top_k=1`，穿过 truncation/softmax/
 draw）：以 greedy 首 token 为 forced，`logit_bias=<forced>:1000` 必须让两个
 采样 token 都是 forced；同一请求再加 `penalty_last_n=1&penalty_repeat=1e6`
 后第二个 token 必须回到 greedy 的自然第二个 token（自然的第二 token 来自

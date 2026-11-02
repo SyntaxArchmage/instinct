@@ -10,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -477,12 +478,23 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
         prefill_ns, fed);
 }
 
+// The one wording for "this checkpoint has no draft head": the frontend and the
+// server's parse-time mirror both report it, and a client may branch on the
+// text, so the two cannot drift apart.
+inline constexpr std::string_view kNoDraftHeadError = "model has no MTP draft head";
+
 // Validation shared by the raw and cached-prompt MTP entry points. Raw argmax
-// requires the sampler configuration to be exactly greedy.
+// requires the sampler configuration to be exactly greedy. The model must also
+// carry a draft head: without one every step would fail inside the first
+// decode, far past the point where a client could act on it.
 template <typename ModelT>
 bool validate_speculative_request(const ModelT& model, const GenerateRequest& request,
                                   std::string* error) {
     if (!validate_request(request, error)) return false;
+    if (!model.has_draft_head()) {
+        if (error != nullptr) *error = kNoDraftHeadError;
+        return false;
+    }
     if (!is_greedy(request.sampling)) {
         if (error != nullptr) {
             *error =

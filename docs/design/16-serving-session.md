@@ -240,6 +240,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `MAX_CONNECTIONS_LIMIT` / `SERVER_MAX_QUEUED_LIMIT` 是另一回事：它们是本 harness
   自己能接受的启动参数范围，不是 server 的承诺）。擅自改 cap 的 engine 会让 gate
   失败，而不是让 harness 去测一个过期的数字。
+  `mtp` 回报该 checkpoint 是否带 MTP draft head（它取自已加载的 MTP 权重，
+  而不是 config 字段）：`speculative=1` 能否工作取决于它，client 不该靠"先发一个
+  400"来发现；没有 draft head 时 `speculative=1` 在解析期返回 400
+  `model has no MTP draft head`。gate 的 speculative 两条 transport 以它为前提，
+  `mtp` 缺失或不是 boolean 时按 server 违约以 regression 退出，显式 `false` 时按
+  "你指的这个模型不能跑该 gate"以 usage error 退出。
   `chat`（`im_start_token` / `im_end_token`）。两个 id 由 chat template 模块自己
   解析（`resolve_chat_tokens`，按模板 emit 的同一组 literal 在 GGUF vocab 里做精确
   文本匹配），所以模板改动与 `/model` 不可能不一致。这对 id 是**全有或全无**的：
@@ -331,6 +337,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   client 断连时不写响应；deadline 命中且 client 在线时返回部分 `results`，计入
   `score_cancelled`。
 - `speculative=1` 走 §2 的 greedy MTP draft 路径；非 greedy、`n>1` 在解析期返回 400；
+  没有 draft head 的 checkpoint 也在解析期返回 400 `model has no MTP draft head`
+  （`config.nextn_predict_layers == 0`，与其它请求级校验同一层，不是等到第一次
+  decode 才 500）；
   speculative 同样使用 prompt cache：exact/prefix hit 通过 clone source state 与
   logits 跳过 prefill。logprobs 按现有 MTP 接口固定为 0；stream 可与其他 SSE 参数组合。
 - prompt ≤ `--prefill-cache-tokens`（默认 32768，0 关闭；这是
