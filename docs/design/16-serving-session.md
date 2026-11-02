@@ -330,8 +330,14 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     `prompt_n` 是其后缀，gate 的 prefix leg 断言两者覆盖整条 prompt 且 `cache_n`
     等于 `/stats` 里读到的 `prefill_cache_reused_tokens` delta（不是 harness 自己
     算的期望值）。termination 与 logit_processor 两条 leg 回放的也是同一条 cache 过的
-    parity prompt，同样断言 `prompt_n + cache_n == prompt`。只比 token 流的话，一个
-    把整条 prompt 记成 forwarded 的 driver 仍会通过。
+    parity prompt：前者的 12 条探针共用一个窗口，于是按窗口聚合断言——每条 response
+    必须逐条报出这条 cache 过的 prompt 的完整 reuse（`prompt_n = 0`、
+    `cache_n = prompt_tokens`，即 `reuse_covered` 用 prompt 长度做期望值），再叠加一个窗口
+    对账：`cache_n` 之和等于窗口 `/stats` delta（字段 `window_reused_tokens` /
+    `window_reuse_covered`）。两层缺一不可——窗口对账单独会接受「12 条互相一致、但都与
+    cache 不符」的谎话，逐条规则单独则无法证明 cache 记账确实是这些请求动的。后者
+    （logit_processor）每个探针单独一个窗口，按单条比对。只比 token 流的话，一个把整条 prompt 记成
+    forwarded 的 driver 仍会通过。
   - `n>1` 的 `timings` 是 request-level 总和，不是第一个 sample 的值：`prompt_n +
     cache_n` 覆盖 prompt **一次**（不是每 sample 一次），`predicted_n` 是各 sample
     生成数之和。gate 的 samples leg 因此同时断言 token 流与这两个求和——只看 token

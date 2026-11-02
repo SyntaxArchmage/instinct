@@ -353,6 +353,10 @@ pass。suite entry 的 `cache`（`tokens` / `entries`）显式启用 server prom
 `prompt_n / prompt_ms` 给没跑过的 prefill 定价。termination 与 logit_processor 两条 leg
 回放的也是 cache 里的 parity prompt，同样断言 `prompt_n + cache_n == prompt`。
 termination 的 speculative 腿解析的是同一种 response，所以同一条 drafts 规则在那里也生效。
+termination 的 12 条探针回放的也是 cache 过的 parity prompt，所以逐条断言完整 reuse
+（`prompt_n = 0`、`cache_n = prompt`），再叠加窗口对账：`cache_n` 之和须等于窗口 `/stats`
+delta（`window_reused_tokens` / `window_reuse_covered`）。日志 processor 探针各自一个窗口，
+按单条比对。
 四条 transport 与 termination probes 跑完后，gate 再对一次账：这段窗口里只有这些
 speculative 请求会动 `/stats` 的 draft counters，因此
 `speculative_generations` / `speculative_drafts` / `speculative_accepted` 的 delta
@@ -473,7 +477,8 @@ server 的 `--max-connections` 调整，`/model` 回报调整后的值；gate �
 draw）：以 greedy 首 token 为 forced，`logit_bias=<forced>:1000` 必须让两个
 采样 token 都是 forced；同一请求再加 `penalty_last_n=1&penalty_repeat=1e6`
 后第二个 token 必须回到 greedy 的自然第二个 token（自然的第二 token 来自
-CLI 锚定的 greedy 流，同时验证 bias 先于 penalty 生效）。这覆盖了 samples leg
+CLI 锚定的 greedy 流，同时验证 bias 先于 penalty 生效；两条探针各自一个 `/stats` 窗口，
+`cache_n` 须等于该窗口的 reuse delta）。这覆盖了 samples leg
 排除的 processor 路径。最后在 `/stats` 快照之后跑 deadline 控制：4K prompt +
 `timeout_ms=1` 的 non-stream/SSE 请求必须 `finish_reason=cancelled` 且少于预算
 （27B 上 deadline 先于 decode 触发，通常是 0 token）；parity prompt 配

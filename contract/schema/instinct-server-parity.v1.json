@@ -586,22 +586,32 @@
       "type": "object",
       "description": "Only present when the greedy reference has tokens",
       "additionalProperties": false,
-      "required": ["status", "expected_tokens", "cases"],
+      "required": ["status", "expected_tokens", "window_reused_tokens",
+                   "window_reuse_covered", "cases"],
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "expected_tokens": {"$ref": "#/definitions/tokens"},
+        "window_reused_tokens": {
+          "type": "integer",
+          "description": "the reuse the whole probe window moved; the 12 responses must together report this. Prefixed `window_` because, unlike `reuse_covered` elsewhere, this verdict is an aggregate rather than one request's."
+        },
+        "window_reuse_covered": {"type": "boolean"},
         "cases": {
           "type": "object",
           "additionalProperties": {
             "type": "object",
             "additionalProperties": false,
             "required": ["status", "tokens", "finish_reason",
-                         "expected_finish_reason", "decode_steps"],
+                         "expected_finish_reason", "prompt_n", "cache_n",
+                         "reuse_covered", "decode_steps"],
             "properties": {
               "status": {"$ref": "#/definitions/status"},
               "tokens": {"$ref": "#/definitions/tokens"},
               "finish_reason": {"type": ["string", "null"]},
               "expected_finish_reason": {"type": "string"},
+              "prompt_n": {"type": ["integer", "null"]},
+              "cache_n": {"type": ["integer", "null"]},
+              "reuse_covered": {"type": "boolean"},
               "decode_steps": {
                 "type": ["integer", "null"],
                 "description": "the response's own decode counter: a stream that stopped early must not report the full budget. On speculative transports it counts draft attempts, so it is compared with the response's speculative_drafts instead of the token count"
@@ -817,12 +827,17 @@
     "processor_case": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["status", "tokens", "expected", "finish_reason"],
+      "required": ["status", "tokens", "expected", "finish_reason",
+                   "prompt_n", "cache_n", "reused_tokens", "reuse_covered"],
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "tokens": {"$ref": "#/definitions/tokens"},
         "expected": {"$ref": "#/definitions/tokens"},
-        "finish_reason": {"type": ["string", "null"]}
+        "finish_reason": {"type": ["string", "null"]},
+        "prompt_n": {"type": ["integer", "null"]},
+        "cache_n": {"type": ["integer", "null"]},
+        "reused_tokens": {"type": "integer"},
+        "reuse_covered": {"type": "boolean"}
       }
     },
     "speculative_stats": {

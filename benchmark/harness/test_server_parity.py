@@ -288,6 +288,11 @@ def termination_results(tokens, finish=None, decode_steps=None,
     return results
 
 
+def termination_reuse(results):
+    """The window total a termination builder's responses report."""
+    return sum(result.cache_n or 0 for result in results.values())
+
+
 class EvaluateTerminationTest(unittest.TestCase):
     def make(self, stop_finish="stop", eos_finish="eos",
              stop_eos_finish="eos", tokens=(4, 5, 7)):
@@ -295,9 +300,11 @@ class EvaluateTerminationTest(unittest.TestCase):
             tokens, {"stop": stop_finish, "eos": eos_finish,
                      "stop-eos": stop_eos_finish})
 
-    def evaluate(self, results, expected):
+    def evaluate(self, results, expected, reused=None):
+        if reused is None:
+            reused = termination_reuse(results)
         return server_parity.evaluate_termination(
-            results, expected, TERMINATION_PROMPT_N)
+            results, expected, TERMINATION_PROMPT_N, reused)
 
     def test_all_cases_match(self):
         result, passed = self.evaluate(self.make(), [4, 5, 7])
@@ -323,6 +330,19 @@ class EvaluateTerminationTest(unittest.TestCase):
             termination_results((4, 5, 7), prompt_n=0, cache_n=0), [4, 5, 7])
         self.assertFalse(passed)
 
+    def test_a_hit_reported_as_a_prefill_fails_the_case(self):
+        # Each termination probe replays the cached prompt, so its own response
+        # must report the hit -- a full prefill covers the prompt but prices
+        # work the cache skipped.
+        results = termination_results((4, 5, 7))
+        results["stream/stop"] = results["stream/stop"]._replace(
+            prompt_n=TERMINATION_PROMPT_N, cache_n=0)
+        result, passed = self.evaluate(results, [4, 5, 7])
+        self.assertFalse(passed)
+        self.assertEqual(result["cases"]["stream/stop"]["status"], "fail")
+        self.assertFalse(result["cases"]["stream/stop"]["reuse_covered"])
+        self.assertTrue(result["cases"]["nonstream/stop"]["status"] == "pass")
+
     def test_draft_counters_are_checked_here_too(self):
         # The early-stop path parses the same response shape as the transports
         # leg, so it is held to the same rule.
@@ -340,8 +360,11 @@ class LogitProcessorRequestsTest(unittest.TestCase):
                 return_value=server_parity.GenerateSummary([7, 7],
                                                            "max_tokens")
                 ) as request:
-            results = server_parity.logit_processor_requests(
-                18181, "1,2", 5.0, 7)
+            results = {
+                name: server_parity.logit_processor_probe(18181, "1,2", 5.0,
+                                                          extra)
+                for name, extra in
+                server_parity.logit_processor_probes(7).items()}
         self.assertEqual(sorted(results), ["blocked_by_penalty",
                                           "forced_by_bias"])
         bias = request.call_args_list[0].kwargs
@@ -355,6 +378,55 @@ class LogitProcessorRequestsTest(unittest.TestCase):
         self.assertIn("penalty_last_n=1", penalty)
         self.assertIn(f"penalty_repeat={server_parity.PENALTY_REPEAT_BLOCK}",
                       penalty)
+
+
+class ReuseWindowCoveredTest(unittest.TestCase):
+    def make(self, *cache_ns):
+        return [server_parity.GenerateSummary([1], "max_tokens", cache_n=n)
+                for n in cache_ns]
+
+    def test_the_window_total_must_match(self):
+        responses = self.make(4, 4)
+        self.assertTrue(server_parity.reuse_window_covered(responses, 8))
+        # A disagreement in either direction fails: the responses and the
+        # counter must describe the same reuse.
+        self.assertFalse(server_parity.reuse_window_covered(responses, 4))
+        self.assertFalse(server_parity.reuse_window_covered(responses, 9))
+
+    def test_it_is_not_a_per_response_rule(self):
+        # A response that over-reports a hit beside one that under-reports it
+        # sums to the window's total: the ledger half cannot separate them,
+        # which is why every caller pairs it with `reuse_covered`.
+        self.assertTrue(server_parity.reuse_window_covered(self.make(8, 0), 8))
+        self.assertFalse(server_parity.reuse_covered(0, 8, 4, 4))
+        self.assertFalse(server_parity.reuse_covered(4, 0, 4, 4))
+
+    def test_a_missing_counter_cannot_satisfy_a_nonzero_window(self):
+        # `cache_n` defaults to None; reading it as 0 is only sound when the
+        # window moved no reuse, and the per-response rule catches the rest.
+        responses = [server_parity.GenerateSummary([1], "max_tokens")]
+        self.assertFalse(server_parity.reuse_window_covered(responses, 4))
+
+
+class LogitProcessorProbesTest(unittest.TestCase):
+    def test_each_probe_is_one_request(self):
+        # The windows around these probes measure one request each, so the
+        # split must not change what either request asks for.
+        probes = server_parity.logit_processor_probes(7)
+        self.assertEqual(list(probes), ["forced_by_bias", "blocked_by_penalty"])
+        self.assertEqual(probes["forced_by_bias"],
+                         f"logit_bias=7:{server_parity.LOGIT_BIAS_FORCE}")
+        self.assertIn("penalty_last_n=1", probes["blocked_by_penalty"])
+
+        with mock.patch.object(
+                server_parity, "server_generation",
+                return_value=server_parity.GenerateSummary([7, 7],
+                                                           "max_tokens")
+                ) as request:
+            for extra in probes.values():
+                server_parity.logit_processor_probe(18181, "1,2", 5.0, extra)
+        issued = [call.kwargs["extra"] for call in request.call_args_list]
+        self.assertEqual(issued, list(probes.values()))
 
 
 class EvaluateLogitProcessorsTest(unittest.TestCase):
@@ -373,9 +445,14 @@ class EvaluateLogitProcessorsTest(unittest.TestCase):
                 cache_n=cache_n),
         }
 
-    def evaluate(self, results):
+    def evaluate(self, results, reused=None):
+        """By default each probe's window moved the reuse its response reports,
+        so tests about the other rules are not tripped by this one."""
+        if reused is None:
+            reused = {name: result.cache_n
+                      for name, result in results.items()}
         return server_parity.evaluate_logit_processors(
-            results, 7, self.NATURAL, self.PROMPT)
+            results, 7, self.NATURAL, self.PROMPT, reused)
 
     def test_controls_pass(self):
         result, passed = self.evaluate(self.make())
@@ -1586,19 +1663,23 @@ class EvaluateTerminationStepsTest(unittest.TestCase):
 
     TOKENS = [1, 2, 3]
 
+    def evaluate(self, results, expected, reused=None):
+        if reused is None:
+            reused = termination_reuse(results)
+        return server_parity.evaluate_termination(
+            results, expected, TERMINATION_PROMPT_N, reused)
+
     def test_three_tokens_mean_two_decode_steps(self):
-        result, passed = server_parity.evaluate_termination(
-            termination_results(self.TOKENS), self.TOKENS,
-            TERMINATION_PROMPT_N)
+        results = termination_results(self.TOKENS)
+        result, passed = self.evaluate(results, self.TOKENS)
         self.assertTrue(passed)
         self.assertEqual(result["cases"]["stream/stop"]["decode_steps"], 2)
 
     def test_a_full_budget_report_fails(self):
         # The terminal token is sampled, not decoded: reporting the budget
         # would describe one decode the engine never ran.
-        result, passed = server_parity.evaluate_termination(
-            termination_results(self.TOKENS, decode_steps=3), self.TOKENS,
-            TERMINATION_PROMPT_N)
+        results = termination_results(self.TOKENS, decode_steps=3)
+        result, passed = self.evaluate(results, self.TOKENS)
         self.assertFalse(passed)
         self.assertEqual(result["cases"]["stream/stop"]["status"], "fail")
 
@@ -1610,8 +1691,7 @@ class EvaluateTerminationStepsTest(unittest.TestCase):
             for key, reason in ((f"{t}/{c}", r) for t, _, _ in
                                 server_parity.TERMINATION_TRANSPORTS
                                 for c, r in TERMINATION_FINISH.items())}
-        _, passed = server_parity.evaluate_termination(
-            results, self.TOKENS, TERMINATION_PROMPT_N)
+        _, passed = self.evaluate(results, self.TOKENS)
         self.assertFalse(passed)
 
     def test_speculative_counts_its_own_drafts(self):
@@ -1620,8 +1700,7 @@ class EvaluateTerminationStepsTest(unittest.TestCase):
         results = termination_results(self.TOKENS, decode_steps=0)
         results["speculative/stop"] = server_parity.GenerateSummary(
             list(self.TOKENS), "stop", 5, 4, 2, 0, TERMINATION_PROMPT_N)
-        _, passed = server_parity.evaluate_termination(
-            results, self.TOKENS, TERMINATION_PROMPT_N)
+        _, passed = self.evaluate(results, self.TOKENS)
         self.assertFalse(passed)
 
     def test_speculative_agreement_passes(self):
@@ -1637,8 +1716,7 @@ class EvaluateTerminationStepsTest(unittest.TestCase):
                     steps if speculative else None,
                     steps // 2 if speculative else None, 0,
                     TERMINATION_PROMPT_N)
-        _, passed = server_parity.evaluate_termination(
-            results, self.TOKENS, TERMINATION_PROMPT_N)
+        _, passed = self.evaluate(results, self.TOKENS)
         self.assertTrue(passed)
 
 

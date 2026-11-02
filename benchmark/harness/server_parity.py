@@ -463,6 +463,19 @@ def draft_counters_covered(drafts, accepted, speculative: bool) -> bool:
             and drafts > 0 and 0 <= accepted <= drafts)
 
 
+def reuse_window_covered(responses, reused: int) -> bool:
+    """A probe window's responses reported the reuse the window moved.
+
+    A leg that sends several requests takes one snapshot pair around all of
+    them, so the ledger only says how much was reused, not by which request.
+    This is the ledger's half: the reuse the responses report between them must
+    be that total. It is deliberately not a substitute for a per-response rule
+    -- on its own it accepts twelve responses that agree with each other and
+    not with the cache, which is why every caller pairs it with one.
+    """
+    return sum(response.cache_n or 0 for response in responses) == reused
+
+
 def reuse_covered(prompt_n, cache_n, prompt_tokens: int,
                   reused: int | None) -> bool:
     """The prompt was accounted for, and the cache's share matches the cache.
@@ -1172,8 +1185,8 @@ def termination_requests(port: int, tokens_csv: str, timeout_s: float,
 
 
 def evaluate_termination(results: dict[str, GenerateSummary],
-                         expected_tokens: list[int],
-                         prompt_tokens: int) -> tuple[dict, bool]:
+                         expected_tokens: list[int], prompt_tokens: int,
+                         reused: int) -> tuple[dict, bool]:
     cases = {}
     passed = True
     for transport, _, speculative in TERMINATION_TRANSPORTS:
@@ -1187,21 +1200,37 @@ def evaluate_termination(results: dict[str, GenerateSummary],
             drafts_ok = draft_counters_covered(result.speculative_drafts,
                                                result.speculative_accepted,
                                                speculative)
+            # Every termination probe replays the parity prompt, which the
+            # cache ledger above has already filled: each response must report
+            # that reuse exactly, not merely cover the prompt. Without this a
+            # response could report a prefill the cache skipped, and the window
+            # total below could not tell which of the twelve did.
+            reuse_ok = reuse_covered(result.prompt_n, result.cache_n,
+                                     prompt_tokens, prompt_tokens)
             case_passed = (result.tokens == expected_tokens
                            and result.finish_reason == expected_finish
-                           and steps_ok and drafts_ok
-                           and prompt_covered(result.prompt_n, result.cache_n,
-                                              prompt_tokens))
+                           and steps_ok and drafts_ok and reuse_ok)
             passed = passed and case_passed
             cases[key] = {
                 "status": "pass" if case_passed else "fail",
                 "tokens": result.tokens,
                 "finish_reason": result.finish_reason,
                 "expected_finish_reason": expected_finish,
+                "prompt_n": result.prompt_n,
+                "cache_n": result.cache_n,
+                "reuse_covered": reuse_ok,
                 "decode_steps": result.decode_steps,
             }
-    return {"status": "pass" if passed else "fail",
-            "expected_tokens": expected_tokens, "cases": cases}, passed
+    # The per-case rule says each response reported a hit; this says the
+    # ledger agrees that hits are what the window moved. Together they leave no
+    # room for twelve responses to agree with each other while disagreeing with
+    # the cache.
+    window_ok = reuse_window_covered(results.values(), reused)
+    return {"status": "pass" if passed and window_ok else "fail",
+            "expected_tokens": expected_tokens,
+            "window_reused_tokens": reused,
+            "window_reuse_covered": window_ok,
+            "cases": cases}, passed and window_ok
 
 
 # Bias dominates any model logit; the repeat penalty then divides the biased
@@ -1211,26 +1240,32 @@ LOGIT_BIAS_FORCE = 1000
 PENALTY_REPEAT_BLOCK = 1000000
 
 
-def logit_processor_requests(port: int, tokens_csv: str, timeout_s: float,
-                             forced: int) -> dict[str, GenerateSummary]:
+def logit_processor_probes(forced: int) -> dict[str, str]:
+    """The two processor controls as request suffixes, in readout order.
+
+    Named separately from the calls that issue them so a caller measuring a
+    cache window can run exactly one probe between its snapshots.
+    """
     bias = f"logit_bias={forced}:{LOGIT_BIAS_FORCE}"
+    return {"forced_by_bias": bias,
+            "blocked_by_penalty": (f"{bias}&penalty_last_n=1"
+                                   f"&penalty_repeat={PENALTY_REPEAT_BLOCK}")}
 
+
+def logit_processor_probe(port: int, tokens_csv: str, timeout_s: float,
+                          extra: str) -> GenerateSummary:
     # top_k=1 keeps the sampled path (truncation, softmax, draw) deterministic.
-    def probe(extra: str) -> GenerateSummary:
-        return server_generation(
-            port, tokens_csv, 2, timeout_s, temperature=1.0,
-            sampling={"top_k": 1}, extra=extra)
+    return server_generation(port, tokens_csv, 2, timeout_s, temperature=1.0,
+                             sampling={"top_k": 1}, extra=extra)
 
-    return {
-        "forced_by_bias": probe(bias),
-        "blocked_by_penalty": probe(
-            f"{bias}&penalty_last_n=1&penalty_repeat={PENALTY_REPEAT_BLOCK}"),
-    }
+
+
 
 
 def evaluate_logit_processors(results: dict[str, GenerateSummary],
                               forced: int, natural_prefix: list[int],
-                              prompt_tokens: int) -> tuple[dict, bool]:
+                              prompt_tokens: int,
+                              reused: dict[str, int]) -> tuple[dict, bool]:
     # The natural second token (from the CLI-anchored greedy stream) is the
     # oracle: the bias must override it, the penalty must restore it.
     expected = {
@@ -1241,16 +1276,20 @@ def evaluate_logit_processors(results: dict[str, GenerateSummary],
     passed = True
     for name, tokens in expected.items():
         result = results[name]
+        reuse_ok = reuse_covered(result.prompt_n, result.cache_n,
+                                 prompt_tokens, reused[name])
         case_passed = (result.tokens == tokens
-                       and result.finish_reason == "max_tokens"
-                       and prompt_covered(result.prompt_n, result.cache_n,
-                                          prompt_tokens))
+                       and result.finish_reason == "max_tokens" and reuse_ok)
         passed = passed and case_passed
         cases[name] = {
             "status": "pass" if case_passed else "fail",
             "tokens": result.tokens,
             "expected": tokens,
             "finish_reason": result.finish_reason,
+            "prompt_n": result.prompt_n,
+            "cache_n": result.cache_n,
+            "reused_tokens": reused[name],
+            "reuse_covered": reuse_ok,
         }
     return {"status": "pass" if passed else "fail",
             "forced_token": forced, "cases": cases}, passed
@@ -2796,13 +2835,27 @@ def main(argv=None) -> int:
                 # Stop at position k > 0 so the prefix before the stop is
                 # exercised; cap at the third token to keep the probe cheap.
                 prefix = greedy[:min(3, len(greedy))]
-                (termination, _,
+                (termination, termination_reuse,
                  previous) = stats_around(
                     port, args.request_timeout_s, previous,
                     lambda: termination_requests(
                         port, tokens_csv, args.request_timeout_s, prefix,
                         vocab))
             spec_stats_after = previous
+            # The processor controls use the greedy stream as their oracle, so
+            # they need two distinct leading tokens. They run after the window
+            # above closes (they are not speculative) and each probe gets its
+            # own window, since each one is a separate request.
+            processors = None
+            processor_reuse = {}
+            if len(greedy) >= 2 and greedy[0] != greedy[1]:
+                processors = {}
+                for name, extra in logit_processor_probes(greedy[0]).items():
+                    (processors[name], processor_reuse[name],
+                     previous) = stats_around(
+                        port, args.request_timeout_s, previous,
+                        lambda: logit_processor_probe(
+                            port, tokens_csv, args.request_timeout_s, extra))
             spec_stats_result, spec_stats_passed = evaluate_speculative_stats(
                 spec_stats_before, spec_stats_after,
                 [(sample.drafts, sample.accepted)
@@ -2826,12 +2879,6 @@ def main(argv=None) -> int:
                 error_passed = (error_passed
                                 and large_prompt["status"] == "pass")
 
-            # The processor controls use the greedy stream as their oracle, so
-            # they need two distinct leading tokens.
-            processors = None
-            if len(greedy) >= 2 and greedy[0] != greedy[1]:
-                processors = logit_processor_requests(
-                    port, tokens_csv, args.request_timeout_s, greedy[0])
             cache_stats = read_stats(port, args.request_timeout_s)
             expected_requests = (len(TRANSPORTS) + len(score_csvs)
                                  + (1 if len(score_csvs) > 1 else 0)
@@ -3042,12 +3089,14 @@ def main(argv=None) -> int:
             # The termination probes were built from the server's greedy
             # prefix; anchor the expected stream to the CLI reference.
             termination_result, termination_passed = evaluate_termination(
-                termination, cli_stream[:len(prefix)], len(tokens))
+                termination, cli_stream[:len(prefix)], len(tokens),
+                termination_reuse)
             passed = passed and termination_passed
         processors_result = None
         if processors is not None:
             processors_result, processors_passed = evaluate_logit_processors(
-                processors, greedy[0], greedy[:2], len(tokens))
+                processors, greedy[0], greedy[:2], len(tokens),
+                processor_reuse)
             passed = passed and processors_passed
         passed = passed and spec_stats_passed
         passed = passed and timeout_passed
@@ -3080,7 +3129,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v38",
+            "schema": "instinct-server-parity.v40",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
