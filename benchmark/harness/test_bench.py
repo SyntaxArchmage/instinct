@@ -244,6 +244,18 @@ def make_server_artifact(**overrides):
             "unknown-path": {"status": "pass", "http_status": 404,
                              "expected": 404, "expected_error": "unknown path",
                              "body": "unknown path"}}},
+        "score": {
+            "status": "pass",
+            "candidates": [{"single": {"status": "pass", "matched_length": True,
+                                       "max_abs_diff": 0.0, "actual": [-1.0],
+                                       "expected": [-1.0]},
+                            "batch": None,
+                            "counters": {"status": "pass", "prompt_n": 0,
+                                         "cache_n": 64, "scored_n": 1,
+                                         "forwarded_n": 0,
+                                         "continuation_count": 1,
+                                         "returned_n": 1}}],
+        },
         "cli_tokens": [1, 2],
         "server_log": "log",
         "timeout": {

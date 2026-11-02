@@ -488,7 +488,13 @@ parity entry 只起
 用重复 `--score` 对每个候选跑 single-path 打分；`--score-out` 按候选顺序写
 headerless f32，harness 按各 continuation 的 token 数切分。每个候选的 single
 `/score` 与 batch `/score` 结果都直接对该 CLI frame cast 回 f32 后逐值比较，
-readout 的 `score.candidates[i]` 分别记录 `single`/`batch` 归因。两者来自同一个
+readout 的 `score.candidates[i]` 分别记录 `single`/`batch` 归因，并在同一 request 的
+`counters` 里核对 server 自己报的账：`prompt_n + cache_n` 覆盖 prompt 一次、
+`scored_n` 等于该 request 返回的全部 logprob 数、`forwarded_n` 等于
+`scored_n - continuation_count`（每个候选第一个 token 由 prompt logits 直接打分、
+不进 `forward_all_logits`）；batch request 的同一份账记在 `score.batch_counters`。
+只比 logprob 的话，一个账算错的 driver 仍然会通过，而 readout 会按它报的
+`forwarded_n` 给 benchmark 一个 engine 从未付出的 cost。两者来自同一个
 `--engine-build`，不受 cross-implementation reference margin 影响。suite entry
 配置 `samples` 时（`n` / `temperature` / `seed`，可选 `top_k` / `top_p` /
 `min_p` / `typical_p`），`bench.py` 把整份 recipe 以 `--samples-config` JSON 传给
@@ -529,7 +535,8 @@ token 流、speculative counters，prompt 记账 `prompt_n + cache_n == prompt`�
 exact cache hit 为 `0 + N`；transports 与 samples 两条 leg 都读这两个字段，串行
 driver 一度全报 0 就是这样漏掉的），以及四路各自的 `decode_steps_covered`：这些
 探针跑满预算，所以 `decode_steps` 由 token 流决定（termination leg 查的是提前停止的
-另一半，同一条规则）、`score.candidates`、`samples.candidates`
+另一半，同一条规则）、`score.candidates` 与 `score.batch_counters`（logprob 归因与
+request-level 计数核对）、`samples.candidates`
 （group sampling 每个 sample 的 actual/expected 与 matched_prefix，另记完整
 `config` recipe）与 `samples.timings` / `samples.top_k_control.timings`
 （request-level 记账：prompt 只算一次、predicted 与 `decode_steps` 是各 sample 之和——

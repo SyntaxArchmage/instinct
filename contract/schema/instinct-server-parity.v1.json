@@ -631,14 +631,19 @@
       "required": ["status", "candidates"],
       "properties": {
         "status": {"$ref": "#/definitions/status"},
+        "batch_counters": {
+          "$ref": "#/definitions/score_counters",
+          "description": "The batch request's own counters; absent when the entry supplied a single continuation, so no batch request was made."
+        },
         "candidates": {
           "type": "array",
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["single", "batch"],
+            "required": ["single", "batch", "counters"],
             "properties": {
               "single": {"$ref": "#/definitions/score_result"},
+              "counters": {"$ref": "#/definitions/score_counters"},
               "batch": {
                 "description": "null when the entry supplied a single continuation; otherwise the same shape as `single`. Repeated rather than $ref'd: draft-07 ignores keywords next to a $ref, and the validator rejects that mix outright.",
                 "type": ["object", "null"],
@@ -803,6 +808,22 @@
         "tokens": {"$ref": "#/definitions/tokens"},
         "expected": {"$ref": "#/definitions/tokens"},
         "finish_reason": {"type": ["string", "null"]}
+      }
+    },
+    "score_counters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "prompt_n", "cache_n", "scored_n", "forwarded_n",
+                   "continuation_count", "returned_n"],
+      "description": "One /score request's own accounting, checked beside its logprobs. The prompt is covered once by prompt_n + cache_n (0 + N on an exact cache hit). scored_n counts every continuation token the response returned, and forwarded_n the rows actually fed through forward_all_logits: each continuation's first token is scored from the prompt's last-token logits and never forwarded. continuation_count and returned_n are the request's own totals, recorded so a failure shows which number was wrong. One block per request, not per result.",
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "prompt_n": {"type": ["integer", "null"]},
+        "cache_n": {"type": ["integer", "null"]},
+        "scored_n": {"type": ["integer", "null"]},
+        "forwarded_n": {"type": ["integer", "null"]},
+        "continuation_count": {"type": "integer"},
+        "returned_n": {"type": "integer"}
       }
     },
     "score_result": {

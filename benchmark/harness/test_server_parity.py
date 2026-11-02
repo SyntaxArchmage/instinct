@@ -136,11 +136,15 @@ class ServerTokensTest(unittest.TestCase):
 
 class ServerScoresTest(unittest.TestCase):
     def test_reads_score_response(self):
-        payload = {"logprobs": [-1.0, -2.0], "cancelled": False}
+        payload = {"logprobs": [-1.0, -2.0], "cancelled": False,
+                   "timings": {"prompt_n": 0, "cache_n": 2, "scored_n": 2,
+                               "forwarded_n": 1}}
         with mock.patch.object(bench, "http_json",
                                return_value=(0.1, payload)):
             scores = server_parity.server_scores(18181, "1,2", ["3,4"], 5.0)
-        self.assertEqual(scores, [[-1.0, -2.0]])
+        self.assertEqual(scores.logprobs, [[-1.0, -2.0]])
+        self.assertEqual(scores.forwarded_n, 1)
+        self.assertEqual(scores.prompt_n, 0)
 
     def test_cancelled_score_fails(self):
         payload = {"logprobs": [], "cancelled": True}
@@ -153,12 +157,25 @@ class ServerScoresTest(unittest.TestCase):
         payload = {"results": [
             {"logprobs": [-1.0, -2.0], "cancelled": False},
             {"logprobs": [-3.0, -4.0], "cancelled": False},
-        ]}
+        ], "timings": {"prompt_n": 0, "cache_n": 2, "scored_n": 4,
+                       "forwarded_n": 2}}
         with mock.patch.object(bench, "http_json",
                                return_value=(0.1, payload)):
             scores = server_parity.server_scores(
                 18181, "1,2", ["3,4", "5,6"], 5.0)
-        self.assertEqual(scores, [[-1.0, -2.0], [-3.0, -4.0]])
+        self.assertEqual(scores.logprobs, [[-1.0, -2.0], [-3.0, -4.0]])
+        # One request-level block for every continuation it carried.
+        self.assertEqual(scores.scored_n, 4)
+
+    def test_timings_must_be_present(self):
+        # A completed request that reports no counters at all would be read as
+        # honest by a leg that only compared logprobs.
+        payload = {"logprobs": [-1.0], "cancelled": False}
+        with mock.patch.object(bench, "http_json",
+                               return_value=(0.1, payload)):
+            scores = server_parity.server_scores(18181, "1,2", ["3,4"], 5.0)
+        self.assertIsNone(scores.forwarded_n)
+        self.assertFalse(server_parity.score_counters_covered(scores, 2))
 
 
 class ServerSamplesTest(unittest.TestCase):
@@ -1641,42 +1658,100 @@ class EvaluateScoresTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+PROMPT_TOKENS = 4
+
+
+def score_run(logprobs, *, prompt_n=0, cache_n=PROMPT_TOKENS,
+              scored_n=None, forwarded_n=None) -> server_parity.ScoreRun:
+    """One /score request: by default it reports the counters a completed
+    request must report -- every token scored, all but each continuation's
+    first forwarded, the whole prompt served from the cache."""
+    runs = [list(values) for values in logprobs]
+    returned = sum(len(values) for values in runs)
+    return server_parity.ScoreRun(
+        runs, prompt_n, cache_n,
+        returned if scored_n is None else scored_n,
+        returned - len(runs) if forwarded_n is None else forwarded_n)
+
+
+def score_single(logprobs, **overrides) -> server_parity.ScoreRun:
+    return score_run([logprobs], **overrides)
+
+
 class EvaluateScoreRunTest(unittest.TestCase):
+    def evaluate(self, singles, batch, cli):
+        return server_parity.evaluate_score_run(singles, batch, cli,
+                                                PROMPT_TOKENS)
+
     def test_all_candidates_match_cli(self):
-        singles = [[-1.0, -2.0], [-3.0, -4.0]]
+        singles = [score_single([-1.0, -2.0]), score_single([-3.0, -4.0])]
         cli = [[-1.0, -2.0], [-3.0, -4.0]]
-        result, passed = server_parity.evaluate_score_run(
-            singles, [[-1.0, -2.0], [-3.0, -4.0]], cli)
+        result, passed = self.evaluate(
+            singles, score_run([[-1.0, -2.0], [-3.0, -4.0]]), cli)
         self.assertTrue(passed)
         self.assertEqual(result["status"], "pass")
         self.assertEqual(result["candidates"][1]["single"]["status"], "pass")
         self.assertEqual(result["candidates"][1]["batch"]["status"], "pass")
+        # Two continuations of two tokens score four and forward two rows:
+        # each continuation's first token comes from the prompt logits.
+        self.assertEqual(result["batch_counters"]["scored_n"], 4)
+        self.assertEqual(result["batch_counters"]["forwarded_n"], 2)
 
     def test_batch_mismatch_fails(self):
-        singles = [[-1.0, -2.0], [-3.0, -4.0]]
+        singles = [score_single([-1.0, -2.0]), score_single([-3.0, -4.0])]
         cli = [[-1.0, -2.0], [-3.0, -4.0]]
-        result, passed = server_parity.evaluate_score_run(
-            singles, [[-1.0, -2.0], [-3.0, -4.5]], cli)
+        result, passed = self.evaluate(
+            singles, score_run([[-1.0, -2.0], [-3.0, -4.5]]), cli)
         self.assertFalse(passed)
         self.assertEqual(result["candidates"][1]["batch"]["status"], "fail")
 
     def test_single_and_batch_are_both_anchored_to_cli(self):
-        singles = [[-1.0, -2.0], [-3.0, -4.0]]
+        singles = [score_single([-1.0, -2.0]), score_single([-3.0, -4.0])]
         cli = [[-1.0, -2.0], [-3.0, -4.5]]
-        result, passed = server_parity.evaluate_score_run(
-            singles, [[-1.0, -2.0], [-3.0, -4.0]], cli)
+        result, passed = self.evaluate(
+            singles, score_run([[-1.0, -2.0], [-3.0, -4.0]]), cli)
         self.assertFalse(passed)
         self.assertEqual(result["candidates"][1]["single"]["status"], "fail")
         self.assertEqual(result["candidates"][1]["batch"]["status"], "fail")
 
     def test_single_candidate_without_batch(self):
-        result, passed = server_parity.evaluate_score_run(
-            [[-1.0, -2.0]], None, [[-1.0, -2.0]])
+        result, passed = self.evaluate(
+            [score_single([-1.0, -2.0])], None, [[-1.0, -2.0]])
         self.assertTrue(passed)
         self.assertIsNone(result["candidates"][0]["batch"])
 
-
-PROMPT_TOKENS = 4
+    def test_score_counters_must_cover_the_work(self):
+        # Each continuation's first token is scored from the prompt logits and
+        # never forwarded, and the prompt is served once for the whole request.
+        # Each case misreports one counter on one of the two shapes.
+        honest_single = score_single([-1.0, -2.0])
+        honest_batch = score_run([[-1.0, -2.0], [-3.0, -4.0]])
+        cases = (
+            # A single continuation forwards one row, not two.
+            ("single", score_single([-1.0, -2.0], forwarded_n=2),
+             honest_batch),
+            # A batch must not claim a row per continuation's first token.
+            ("batch", honest_single,
+             score_run([[-1.0, -2.0], [-3.0, -4.0]], forwarded_n=4)),
+            # scored_n covers every token it returned, not one candidate's.
+            ("single", score_single([-1.0, -2.0], scored_n=1), honest_batch),
+            ("batch", honest_single,
+             score_run([[-1.0, -2.0], [-3.0, -4.0]], scored_n=2)),
+            # The prompt is covered once, by forwarding or by the cache.
+            ("single", score_single([-1.0, -2.0], cache_n=0), honest_batch),
+            ("batch", honest_single,
+             score_run([[-1.0, -2.0], [-3.0, -4.0]], cache_n=3)),
+            # A response that reports no counters at all is not honest either;
+            # this is the case a cancelled prompt leaves behind, which the leg
+            # must never see because server_scores rejects a cancelled result.
+            ("single", server_parity.ScoreRun([[-1.0, -2.0]]), honest_batch),
+        )
+        for where, singular, batched in cases:
+            result, passed = self.evaluate([singular], batched, [[-1.0, -2.0]])
+            self.assertFalse(passed, where)
+            reported = (result["batch_counters"] if where == "batch"
+                        else result["candidates"][0]["counters"])
+            self.assertEqual(reported["status"], "fail", where)
 
 
 def transport_sample(tokens, *, prompt_n=PROMPT_TOKENS, cache_n=0,

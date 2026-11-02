@@ -347,6 +347,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   参数；每个候选分别按 token 范围与 `prompt_len + continuation_len - 1` 校验，越界返回
   400。score task 没有 SSE；client 断连或 `timeout_ms` 通过 `ScoreRequest::cancel` 在
   prefill chunk、候选之间与 scoring chunk 之间取消，返回 `cancelled=true` 的部分结果。
+  gate 的 score leg 除了逐值比较 logprobs，还核对这份 request-level 账：完成的
+  request 必须满足 `prompt_n + cache_n == prompt_tokens`、
+  `scored_n == 返回的 logprob 总数`、`forwarded_n == scored_n - continuation_count`。
+  取消的 request 由 `server_scores` 在比较之前就判失败，所以 0 + 0 的取消口径不会被
+  这条规则误伤。只比 logprob 的话，一个把两候选共享的 prompt 记成两份、或把
+  `forwarded_n` 报成 `scored_n` 的 driver 仍会通过，而 benchmark 会按这个数定价。
   client 断连时不写响应；deadline 命中且 client 在线时返回部分 `results`，计入
   `score_cancelled`。
 - `speculative=1` 走 §2 的 greedy MTP draft 路径；非 greedy、`n>1` 在解析期返回 400；

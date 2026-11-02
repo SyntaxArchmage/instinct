@@ -214,9 +214,23 @@ def score_request(port: int, tokens_csv: str,
     return payload
 
 
+class ScoreRun(NamedTuple):
+    """One /score request: a logprob list per continuation, plus its `timings`.
+
+    The counters are request-level -- one prompt, every continuation -- so they
+    live on the request rather than being copied onto each result.
+    """
+
+    logprobs: list[list[float]]
+    prompt_n: int | None = None
+    cache_n: int | None = None
+    scored_n: int | None = None
+    forwarded_n: int | None = None
+
+
 def server_scores(port: int, tokens_csv: str,
                   continuation_csvs: list[str],
-                  timeout_s: float) -> list[list[float]]:
+                  timeout_s: float) -> ScoreRun:
     payload = score_request(port, tokens_csv, continuation_csvs, timeout_s)
     results = payload["results"] if "results" in payload else [payload]
     if len(results) != len(continuation_csvs):
@@ -225,7 +239,12 @@ def server_scores(port: int, tokens_csv: str,
                    bench.EXIT_PARTIAL)
     if any(result.get("cancelled") for result in results):
         bench.fail("/score was cancelled", bench.EXIT_PARTIAL)
-    return [result["logprobs"] for result in results]
+    # Both shapes carry one request-level `timings` at the top level: beside
+    # `results` for a batch, inside the only result for a single continuation.
+    timings = payload.get("timings") or {}
+    return ScoreRun([result["logprobs"] for result in results],
+                    timings.get("prompt_n"), timings.get("cache_n"),
+                    timings.get("scored_n"), timings.get("forwarded_n"))
 
 
 class GroupSample(NamedTuple):
@@ -2314,24 +2333,80 @@ def evaluate_scores(actual: list[float],
     }, passed
 
 
-def evaluate_score_run(singles: list[list[float]],
-                       batch: list[list[float]] | None,
-                       cli_candidates: list[list[float]]) -> tuple[dict, bool]:
+def score_counters_covered(run: ScoreRun, prompt_tokens: int) -> bool:
+    """A completed /score request accounted for the work it reported.
+
+    The prompt is either forwarded or reused, never dropped -- the same rule
+    `/generate` follows. `scored_n` covers every continuation token the
+    response returned; `forwarded_n` covers all but each continuation's first,
+    which is scored from the prompt's last-token logits rather than a
+    continuation forward. Both are request-level totals, so a response that
+    reported one result's worth would fail here.
+
+    A response that omits a counter fails too: `None` never equals a total.
+    """
+    returned = sum(len(logprobs) for logprobs in run.logprobs)
+    # The same terminal-token rule the other legs use: each continuation's
+    # first token is scored from the prompt logits, so the rows fed through a
+    # forward are the returned tokens minus one per continuation.
+    forwarded = sum(max(len(logprobs) - 1, 0) for logprobs in run.logprobs)
+    return (prompt_covered(run.prompt_n, run.cache_n, prompt_tokens)
+            and run.scored_n == returned
+            and run.forwarded_n == forwarded)
+
+
+def counters_text(counters: dict) -> str:
+    """One line's worth of a counter verdict, for the run's console summary."""
+    return (f" counters={counters['status']} "
+            f"scored {counters['scored_n']} "
+            f"forwarded {counters['forwarded_n']}")
+
+
+def score_counters(run: ScoreRun, prompt_tokens: int) -> dict:
+    """The request's counters beside the totals they were checked against, so
+    a failing readout says which number was wrong rather than only that one
+    was."""
+    covered = score_counters_covered(run, prompt_tokens)
+    return {
+        "status": "pass" if covered else "fail",
+        "prompt_n": run.prompt_n,
+        "cache_n": run.cache_n,
+        "scored_n": run.scored_n,
+        "forwarded_n": run.forwarded_n,
+        "continuation_count": len(run.logprobs),
+        "returned_n": sum(len(logprobs) for logprobs in run.logprobs),
+    }
+
+
+def evaluate_score_run(singles: list[ScoreRun], batch: ScoreRun | None,
+                       cli_candidates: list[list[float]],
+                       prompt_tokens: int) -> tuple[dict, bool]:
     candidates = []
     passed = True
     for index, (single, expected) in enumerate(zip(singles, cli_candidates)):
-        single_result, single_passed = evaluate_scores(single, expected)
-        passed = passed and single_passed
+        single_result, single_passed = evaluate_scores(
+            single.logprobs[0], expected)
+        single_counters = score_counters(single, prompt_tokens)
+        passed = (passed and single_passed
+                  and single_counters["status"] == "pass")
         batch_result = None
         if batch is not None:
-            batch_result, batch_passed = evaluate_scores(batch[index],
-                                                         expected)
+            batch_result, batch_passed = evaluate_scores(
+                batch.logprobs[index], expected)
             passed = passed and batch_passed
-        candidates.append({"single": single_result, "batch": batch_result})
-    return {
-        "status": "pass" if passed else "fail",
-        "candidates": candidates,
-    }, passed
+        candidates.append({
+            "single": single_result,
+            "batch": batch_result,
+            "counters": single_counters,
+        })
+    result = {"status": "pass" if passed else "fail", "candidates": candidates}
+    if batch is not None:
+        # One block per request, so the batch's own accounting sits at the leg
+        # level rather than repeated on every candidate.
+        result["batch_counters"] = score_counters(batch, prompt_tokens)
+        passed = passed and result["batch_counters"]["status"] == "pass"
+        result["status"] = "pass" if passed else "fail"
+    return result, passed
 
 
 def evaluate_transports(server_samples: dict[str, ServerSample],
@@ -2549,7 +2624,7 @@ def main(argv=None) -> int:
             }
             server_logprobs = [
                 server_scores(port, tokens_csv, [continuation],
-                              args.request_timeout_s)[0]
+                              args.request_timeout_s)
                 for continuation in score_csvs
             ]
             server_batch = (server_scores(port, tokens_csv, score_csvs,
@@ -2787,7 +2862,7 @@ def main(argv=None) -> int:
         score_result = None
         if score_csvs and passed:
             score_result, score_passed = evaluate_score_run(
-                server_logprobs, server_batch, cli_candidates)
+                server_logprobs, server_batch, cli_candidates, len(tokens))
             passed = passed and score_passed
         samples_result = None
         if samples is not None and passed:
@@ -2915,7 +2990,10 @@ def main(argv=None) -> int:
                 batch = candidate["batch"]
                 text += (f" batch={batch['max_abs_diff']} "
                          f"{batch['status']}")
-            print(text)
+            print(text + counters_text(candidate["counters"]))
+        if "batch_counters" in score_result:
+            print("  score batch" +
+                  counters_text(score_result["batch_counters"]))
     if samples_result is not None:
         for candidate in samples_result["candidates"]:
             print(f"  sample[{candidate['index']}]: matched_prefix "
