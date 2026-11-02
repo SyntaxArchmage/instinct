@@ -309,6 +309,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   - exact hit 时本实现直接 clone prompt logits，因此 `cache_n = prompt_tokens`、
     `prompt_n = 0`；llama.cpp 会重算最后一个 token（`cache_n = N-1`、`prompt_n = 1`），
     数值会差 1。
+  - 同一对计数在 prefix hit 上也可判：`cache_n` 就是 cache 报的 reused prefix 长度、
+    `prompt_n` 是其后缀，gate 的 prefix leg 断言两者覆盖整条 prompt 且 `cache_n`
+    等于 `/stats` 里读到的 `prefill_cache_reused_tokens` delta（不是 harness 自己
+    算的期望值）。termination 与 logit_processor 两条 leg 回放的也是同一条 cache 过的
+    parity prompt，同样断言 `prompt_n + cache_n == prompt`。只比 token 流的话，一个
+    把整条 prompt 记成 forwarded 的 driver 仍会通过。
   - `n>1` 的 `timings` 是 request-level 总和，不是第一个 sample 的值：`prompt_n +
     cache_n` 覆盖 prompt **一次**（不是每 sample 一次），`predicted_n` 是各 sample
     生成数之和。gate 的 samples leg 因此同时断言 token 流与这两个求和——只看 token

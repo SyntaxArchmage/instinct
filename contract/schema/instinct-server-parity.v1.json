@@ -246,7 +246,9 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["status", "prompt_tokens", "reused_tokens", "tokens",
-                   "expected_tokens", "matched_prefix", "stats"],
+                   "expected_tokens", "matched_prefix", "prompt_n", "cache_n",
+                   "reuse_covered", "stats"],
+      "description": "One prefix-hit request. `prompt_n`/`cache_n` are what the response says it forwarded and reused; `reuse_covered` says they cover the prompt and that `cache_n` equals the cache's own reused-token delta.",
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "prompt_tokens": {"type": "integer", "minimum": 1},
@@ -254,6 +256,9 @@
         "tokens": {"$ref": "#/definitions/tokens"},
         "expected_tokens": {"$ref": "#/definitions/tokens"},
         "matched_prefix": {"$ref": "#/definitions/count"},
+        "prompt_n": {"type": ["integer", "null"]},
+        "cache_n": {"type": ["integer", "null"]},
+        "reuse_covered": {"type": "boolean"},
         "stats": {
           "type": "object",
           "additionalProperties": false,

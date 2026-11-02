@@ -347,7 +347,12 @@ pass。suite entry 的 `cache`（`tokens` / `entries`）显式启用 server prom
 失败（readout 标 `scope: exact-hit`）。prefix hit 是独立 leg：用「parity prompt +
 32 个 range 外后缀」再发一次 generation，断言 `prefix_hits` / `misses` /
 `reused_tokens` delta、reused 等于 parity prompt 长度，且 token 流与同一完整 prompt
-的 CLI greedy dump 相等。随后在四条 transport（JSON/SSE/MTP）上各发 `stop` /
+的 CLI greedy dump 相等。同一 response 的 prompt 记账也必须对得上（`cache_n` = reused prefix、`prompt_n` = 32-token
+后缀，两者覆盖整条 prompt，且 `cache_n` 等于 `/stats` 报的 reused delta）；只比 token
+的话，一个把整条 prompt 记成 forwarded 的 driver 仍会通过，而 benchmark 会用
+`prompt_n / prompt_ms` 给没跑过的 prefill 定价。termination 与 logit_processor 两条 leg
+回放的也是 cache 里的 parity prompt，同样断言 `prompt_n + cache_n == prompt`。
+随后在四条 transport（JSON/SSE/MTP）上各发 `stop` /
 `eos` / `stop-eos` 三条 termination 请求：target 取 greedy prefix 的第 3 个
 token（不足则取最后一个），`stop` 用 `sentinel,target` 两元素列表（sentinel
 不在 prefix 中），期望流等于 CLI 的同一 prefix，`finish_reason` 为

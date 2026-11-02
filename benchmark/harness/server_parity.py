@@ -447,6 +447,20 @@ def steps_covered(decode_steps, tokens, drafts=None,
     return isinstance(decode_steps, int) and decode_steps == len(tokens) - 1
 
 
+def reuse_covered(prompt_n, cache_n, prompt_tokens: int,
+                  reused: int | None) -> bool:
+    """The prompt was accounted for, and the cache's share matches the cache.
+
+    `prompt_covered` alone cannot tell a prefix hit from a full re-prefill: both
+    cover the prompt, and a driver that reported the whole prompt as forwarded
+    on a hit would price a prefill the engine skipped. Where the leg observed
+    how much the cache reused (`reused`, None when only the sum is decidable),
+    this also requires the cache's share to be exactly that.
+    """
+    return (prompt_covered(prompt_n, cache_n, prompt_tokens)
+            and (reused is None or cache_n == reused))
+
+
 def prompt_covered(prompt_n, cache_n, prompt_tokens: int) -> bool:
     """Every prompt token was either forwarded or reused from the cache.
 
@@ -580,6 +594,11 @@ class GenerateSummary(NamedTuple):
     # reported together and each compared with its own unit.
     decode_steps: int | None = None
     speculative_drafts: int | None = None
+    # The prompt work this response reported: tokens forwarded and tokens
+    # reused from the cache. A request that completes must account for every
+    # prompt token between the two.
+    prompt_n: int | None = None
+    cache_n: int | None = None
 
 
 def server_model_info(port: int, timeout_s: float) -> dict:
@@ -1038,12 +1057,13 @@ def prefix_prompt(tokens: list[int]) -> list[int]:
 def evaluate_prefix_hit(result: GenerateSummary, reference: list[int],
                         prompt: list[int],
                         stats_before: dict, stats_after: dict) -> tuple[dict, bool]:
-    """Assert one prefix reuse: cache counters plus stream equality.
+    """Assert one prefix reuse: cache counters, prompt accounting, and stream.
 
     The stream must equal the CLI reference over the same extended prompt, so
     the adopted prefix has to hold the model state an independent prefill would
     have produced. A mismatch here is broken prefix adoption, not a tolerance
-    question.
+    question. The response's own prompt accounting is checked too, against the
+    reuse the cache reported -- see `reuse_covered`.
     """
     reused_tokens = len(prompt) - PREFIX_EXTRA_TOKENS
     expected_stats = {"prefill_cache_prefix_hits": 1,
@@ -1051,7 +1071,13 @@ def evaluate_prefix_hit(result: GenerateSummary, reference: list[int],
                       "prefill_cache_misses": 0,
                       "prefill_cache_reused_tokens": reused_tokens}
     stats, stats_passed = stats_record(stats_before, stats_after, expected_stats)
-    passed = stats_passed and result.tokens == reference
+    # The response's accounting must describe the same reuse the cache did, so
+    # it is compared with the counter the run actually reported: a disagreement
+    # between the two stays a cache-counter failure, and the response is not
+    # blamed for it.
+    reuse_ok = reuse_covered(result.prompt_n, result.cache_n, len(prompt),
+                             stats.get("prefill_cache_reused_tokens_delta"))
+    passed = stats_passed and reuse_ok and result.tokens == reference
     return {
         "status": "pass" if passed else "fail",
         "prompt_tokens": len(prompt),
@@ -1059,6 +1085,9 @@ def evaluate_prefix_hit(result: GenerateSummary, reference: list[int],
         "tokens": result.tokens,
         "expected_tokens": reference,
         "matched_prefix": bench.matched_prefix(result.tokens, reference),
+        "prompt_n": result.prompt_n,
+        "cache_n": result.cache_n,
+        "reuse_covered": reuse_ok,
         "stats": stats,
     }, passed
 
@@ -1079,13 +1108,16 @@ def server_generation(port: int, tokens_csv: str, max_new_tokens: int,
             f"http://127.0.0.1:{port}/generate", timeout_s, body)
         return GenerateSummary(result.tokens, result.finish_reason,
                                result.timings.get("decode_steps"),
-                               result.speculative_drafts)
+                               result.speculative_drafts,
+                               result.timings.get("prompt_n"),
+                               result.timings.get("cache_n"))
     _, payload = bench.http_json(
         f"http://127.0.0.1:{port}/generate", timeout_s, body)
     timings = payload.get("timings") or {}
     return GenerateSummary(payload["tokens"], payload["finish_reason"],
                            timings.get("decode_steps"),
-                           payload.get("speculative_drafts"))
+                           payload.get("speculative_drafts"),
+                           timings.get("prompt_n"), timings.get("cache_n"))
 
 
 # (readout key, use_stop, use_eos, expected finish reason). The last greedy
@@ -1117,7 +1149,8 @@ def termination_requests(port: int, tokens_csv: str, timeout_s: float,
 
 
 def evaluate_termination(results: dict[str, GenerateSummary],
-                         expected_tokens: list[int]) -> tuple[dict, bool]:
+                         expected_tokens: list[int],
+                         prompt_tokens: int) -> tuple[dict, bool]:
     cases = {}
     passed = True
     for transport, _, speculative in TERMINATION_TRANSPORTS:
@@ -1126,9 +1159,13 @@ def evaluate_termination(results: dict[str, GenerateSummary],
             result = results[key]
             steps_ok = steps_covered(result.decode_steps, result.tokens,
                                      result.speculative_drafts, speculative)
+            # These probes replay the parity prompt; a response that reported
+            # no prompt work at all would describe an engine that ran none.
             case_passed = (result.tokens == expected_tokens
                            and result.finish_reason == expected_finish
-                           and steps_ok)
+                           and steps_ok
+                           and prompt_covered(result.prompt_n, result.cache_n,
+                                              prompt_tokens))
             passed = passed and case_passed
             cases[key] = {
                 "status": "pass" if case_passed else "fail",
@@ -1166,8 +1203,8 @@ def logit_processor_requests(port: int, tokens_csv: str, timeout_s: float,
 
 
 def evaluate_logit_processors(results: dict[str, GenerateSummary],
-                              forced: int,
-                              natural_prefix: list[int]) -> tuple[dict, bool]:
+                              forced: int, natural_prefix: list[int],
+                              prompt_tokens: int) -> tuple[dict, bool]:
     # The natural second token (from the CLI-anchored greedy stream) is the
     # oracle: the bias must override it, the penalty must restore it.
     expected = {
@@ -1179,7 +1216,9 @@ def evaluate_logit_processors(results: dict[str, GenerateSummary],
     for name, tokens in expected.items():
         result = results[name]
         case_passed = (result.tokens == tokens
-                       and result.finish_reason == "max_tokens")
+                       and result.finish_reason == "max_tokens"
+                       and prompt_covered(result.prompt_n, result.cache_n,
+                                          prompt_tokens))
         passed = passed and case_passed
         cases[name] = {
             "status": "pass" if case_passed else "fail",
@@ -2880,12 +2919,12 @@ def main(argv=None) -> int:
             # The termination probes were built from the server's greedy
             # prefix; anchor the expected stream to the CLI reference.
             termination_result, termination_passed = evaluate_termination(
-                termination, cli_stream[:len(prefix)])
+                termination, cli_stream[:len(prefix)], len(tokens))
             passed = passed and termination_passed
         processors_result = None
         if processors is not None:
             processors_result, processors_passed = evaluate_logit_processors(
-                processors, greedy[0], greedy[:2])
+                processors, greedy[0], greedy[:2], len(tokens))
             passed = passed and processors_passed
         passed = passed and timeout_passed
         passed = passed and score_timeout_passed
@@ -2917,7 +2956,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v35",
+            "schema": "instinct-server-parity.v36",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},

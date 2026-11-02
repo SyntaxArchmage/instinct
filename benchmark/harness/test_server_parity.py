@@ -259,7 +259,14 @@ class TerminationRequestsTest(unittest.TestCase):
 TERMINATION_FINISH = {"stop": "stop", "eos": "eos", "stop-eos": "eos"}
 
 
-def termination_results(tokens, finish=None, decode_steps=None):
+# The termination probes replay a prefix of the parity prompt, which the
+# earlier legs left in the cache; by default the builders below report it the
+# way those legs do.
+TERMINATION_PROMPT_N = 3
+
+
+def termination_results(tokens, finish=None, decode_steps=None,
+                        prompt_n=0, cache_n=TERMINATION_PROMPT_N):
     """One summary per (transport, case), with counters valid by construction.
 
     Plain transports report one decode step per returned token but the
@@ -276,7 +283,7 @@ def termination_results(tokens, finish=None, decode_steps=None):
         for case, reason in finish.items():
             results[f"{transport}/{case}"] = server_parity.GenerateSummary(
                 list(tokens), reason, steps if not speculative else drafts,
-                drafts)
+                drafts, prompt_n, cache_n)
     return results
 
 
@@ -287,23 +294,32 @@ class EvaluateTerminationTest(unittest.TestCase):
             tokens, {"stop": stop_finish, "eos": eos_finish,
                      "stop-eos": stop_eos_finish})
 
+    def evaluate(self, results, expected):
+        return server_parity.evaluate_termination(
+            results, expected, TERMINATION_PROMPT_N)
+
     def test_all_cases_match(self):
-        result, passed = server_parity.evaluate_termination(
-            self.make(), [4, 5, 7])
+        result, passed = self.evaluate(self.make(), [4, 5, 7])
         self.assertTrue(passed)
         self.assertEqual(result["cases"]["stream/stop-eos"]["finish_reason"],
                          "eos")
         self.assertEqual(result["expected_tokens"], [4, 5, 7])
 
     def test_wrong_finish_reason_fails(self):
-        result, passed = server_parity.evaluate_termination(
-            self.make(stop_finish="max_tokens"), [4, 5, 7])
+        result, passed = self.evaluate(self.make(stop_finish="max_tokens"),
+                                       [4, 5, 7])
         self.assertFalse(passed)
         self.assertEqual(result["cases"]["nonstream/stop"]["status"], "fail")
 
     def test_extra_token_fails(self):
-        _, passed = server_parity.evaluate_termination(
-            self.make(tokens=(4, 5, 7, 8)), [4, 5, 7])
+        _, passed = self.evaluate(self.make(tokens=(4, 5, 7, 8)), [4, 5, 7])
+        self.assertFalse(passed)
+
+    def test_missing_prompt_accounting_fails(self):
+        # These probes replay the cached parity prompt; a response that claims
+        # no prompt work describes an engine that ran none.
+        _, passed = self.evaluate(
+            termination_results((4, 5, 7), prompt_n=0, cache_n=0), [4, 5, 7])
         self.assertFalse(passed)
 
 
@@ -333,19 +349,26 @@ class LogitProcessorRequestsTest(unittest.TestCase):
 
 class EvaluateLogitProcessorsTest(unittest.TestCase):
     NATURAL = [7, 8]
+    PROMPT = 4
 
     def make(self, bias_tokens=(7, 7), penalty_tokens=(7, 8),
-             bias_finish="max_tokens", penalty_finish="max_tokens"):
+             bias_finish="max_tokens", penalty_finish="max_tokens",
+             prompt_n=0, cache_n=PROMPT):
         return {
             "forced_by_bias": server_parity.GenerateSummary(
-                list(bias_tokens), bias_finish),
+                list(bias_tokens), bias_finish, prompt_n=prompt_n,
+                cache_n=cache_n),
             "blocked_by_penalty": server_parity.GenerateSummary(
-                list(penalty_tokens), penalty_finish),
+                list(penalty_tokens), penalty_finish, prompt_n=prompt_n,
+                cache_n=cache_n),
         }
 
+    def evaluate(self, results):
+        return server_parity.evaluate_logit_processors(
+            results, 7, self.NATURAL, self.PROMPT)
+
     def test_controls_pass(self):
-        result, passed = server_parity.evaluate_logit_processors(
-            self.make(), 7, self.NATURAL)
+        result, passed = self.evaluate(self.make())
         self.assertTrue(passed)
         self.assertEqual(result["forced_token"], 7)
         self.assertEqual(result["cases"]["blocked_by_penalty"]["expected"],
@@ -354,28 +377,27 @@ class EvaluateLogitProcessorsTest(unittest.TestCase):
                          "pass")
 
     def test_bias_not_applied_fails(self):
-        _, passed = server_parity.evaluate_logit_processors(
-            self.make(bias_tokens=(7, 8)), 7, self.NATURAL)
+        _, passed = self.evaluate(self.make(bias_tokens=(7, 8)))
         self.assertFalse(passed)
 
     def test_penalty_not_applied_fails(self):
-        _, passed = server_parity.evaluate_logit_processors(
-            self.make(penalty_tokens=(7, 7)), 7, self.NATURAL)
+        _, passed = self.evaluate(self.make(penalty_tokens=(7, 7)))
         self.assertFalse(passed)
 
     def test_penalty_must_restore_natural_second_token(self):
-        _, passed = server_parity.evaluate_logit_processors(
-            self.make(penalty_tokens=(7, 9)), 7, self.NATURAL)
+        _, passed = self.evaluate(self.make(penalty_tokens=(7, 9)))
         self.assertFalse(passed)
 
     def test_wrong_finish_fails(self):
-        _, passed = server_parity.evaluate_logit_processors(
-            self.make(bias_finish="eos"), 7, self.NATURAL)
+        _, passed = self.evaluate(self.make(bias_finish="eos"))
         self.assertFalse(passed)
 
     def test_penalty_wrong_finish_fails(self):
-        _, passed = server_parity.evaluate_logit_processors(
-            self.make(penalty_finish="eos"), 7, self.NATURAL)
+        _, passed = self.evaluate(self.make(penalty_finish="eos"))
+        self.assertFalse(passed)
+
+    def test_missing_prompt_accounting_fails(self):
+        _, passed = self.evaluate(self.make(prompt_n=0, cache_n=0))
         self.assertFalse(passed)
 
 
@@ -723,11 +745,36 @@ class PrefixHitTest(unittest.TestCase):
         after.update(overrides)
         return after
 
-    def evaluate(self, tokens=(1, 2, 3), stats_after=None):
-        result = server_parity.GenerateSummary(list(tokens), "max_tokens")
+    REUSED = len(PROMPT) - server_parity.PREFIX_EXTRA_TOKENS
+
+    # What a prefix hit must report: the cache covered the stored part and the
+    # suffix was forwarded.
+    COUNTERS = (server_parity.PREFIX_EXTRA_TOKENS,
+                len(PROMPT) - server_parity.PREFIX_EXTRA_TOKENS)
+
+    def evaluate(self, tokens=(1, 2, 3), stats_after=None,
+                 counters=COUNTERS):
+        prompt_n, cache_n = counters
+        result = server_parity.GenerateSummary(
+            list(tokens), "max_tokens", prompt_n=prompt_n, cache_n=cache_n)
         return server_parity.evaluate_prefix_hit(
             result, [1, 2, 3], self.PROMPT, self.STATS_BEFORE,
             stats_after or self.stats_after())
+
+    def test_prompt_accounting_matches_the_reused_prefix(self):
+        for counters in ((0, 0),                  # nothing accounted
+                         (len(self.PROMPT), 0),   # reuse ignored
+                         (0, len(self.PROMPT))):  # suffix skipped
+            record, passed = self.evaluate(counters=counters)
+            self.assertFalse(passed, counters)
+            self.assertFalse(record["reuse_covered"], counters)
+
+    def test_missing_prompt_counters_fail(self):
+        # A response that reports no prompt work at all cannot pass; the leg
+        # only reuses the parity prompt, so its absence is never legitimate.
+        record, passed = self.evaluate(counters=(None, None))
+        self.assertFalse(passed)
+        self.assertFalse(record["reuse_covered"])
 
     def test_prefix_prompt_extends_the_parity_prompt(self):
         prompt = server_parity.prefix_prompt([1, 2, 3, 4])
@@ -1531,7 +1578,8 @@ class EvaluateTerminationStepsTest(unittest.TestCase):
 
     def test_three_tokens_mean_two_decode_steps(self):
         result, passed = server_parity.evaluate_termination(
-            termination_results(self.TOKENS), self.TOKENS)
+            termination_results(self.TOKENS), self.TOKENS,
+            TERMINATION_PROMPT_N)
         self.assertTrue(passed)
         self.assertEqual(result["cases"]["stream/stop"]["decode_steps"], 2)
 
@@ -1539,7 +1587,8 @@ class EvaluateTerminationStepsTest(unittest.TestCase):
         # The terminal token is sampled, not decoded: reporting the budget
         # would describe one decode the engine never ran.
         result, passed = server_parity.evaluate_termination(
-            termination_results(self.TOKENS, decode_steps=3), self.TOKENS)
+            termination_results(self.TOKENS, decode_steps=3), self.TOKENS,
+            TERMINATION_PROMPT_N)
         self.assertFalse(passed)
         self.assertEqual(result["cases"]["stream/stop"]["status"], "fail")
 
@@ -1551,7 +1600,8 @@ class EvaluateTerminationStepsTest(unittest.TestCase):
             for key, reason in ((f"{t}/{c}", r) for t, _, _ in
                                 server_parity.TERMINATION_TRANSPORTS
                                 for c, r in TERMINATION_FINISH.items())}
-        _, passed = server_parity.evaluate_termination(results, self.TOKENS)
+        _, passed = server_parity.evaluate_termination(
+            results, self.TOKENS, TERMINATION_PROMPT_N)
         self.assertFalse(passed)
 
     def test_speculative_counts_its_own_drafts(self):
@@ -1559,8 +1609,9 @@ class EvaluateTerminationStepsTest(unittest.TestCase):
         # that counter separately; the two must agree.
         results = termination_results(self.TOKENS, decode_steps=0)
         results["speculative/stop"] = server_parity.GenerateSummary(
-            list(self.TOKENS), "stop", 5, 4)
-        _, passed = server_parity.evaluate_termination(results, self.TOKENS)
+            list(self.TOKENS), "stop", 5, 4, 0, TERMINATION_PROMPT_N)
+        _, passed = server_parity.evaluate_termination(
+            results, self.TOKENS, TERMINATION_PROMPT_N)
         self.assertFalse(passed)
 
     def test_speculative_agreement_passes(self):
@@ -1573,8 +1624,9 @@ class EvaluateTerminationStepsTest(unittest.TestCase):
             for case, reason in TERMINATION_FINISH.items():
                 results[f"{transport}/{case}"] = server_parity.GenerateSummary(
                     list(self.TOKENS), reason, steps,
-                    steps if speculative else None)
-        _, passed = server_parity.evaluate_termination(results, self.TOKENS)
+                    steps if speculative else None, 0, TERMINATION_PROMPT_N)
+        _, passed = server_parity.evaluate_termination(
+            results, self.TOKENS, TERMINATION_PROMPT_N)
         self.assertTrue(passed)
 
 
