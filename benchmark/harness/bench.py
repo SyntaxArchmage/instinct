@@ -1206,9 +1206,44 @@ def prompt_covered(prompt_n, cache_n, prompt_tokens: int) -> bool:
 
     Counters are type-checked too: `True` is an `int` in Python and would sum
     as 1, but a JSON boolean in a count field is a broken response, not a count.
+
+    `0 + 0` is a broken account here. It is legal only on a response that may
+    be cancelled before its prompt is fed, which is `prompt_accounted`'s rule.
     """
     return (type(prompt_n) is int and type(cache_n) is int
             and prompt_n + cache_n == prompt_tokens)
+
+
+def reuse_accounted(prompt_n, cache_n, prompt_tokens: int, reused: int) -> bool:
+    """`prompt_accounted`, plus the cache's share where the response reported one.
+
+    The account is either `0 + 0` (cancelled before its prompt was fed, so
+    there is no cache share to compare) or the whole prompt -- and then the
+    cache's share must be the reuse the leg's own window moved, exactly as
+    `reuse_covered` requires of a request that completed. Without this half a
+    cancelled response could report a hit as a full prefill.
+    """
+    if (prompt_n, cache_n) == (0, 0):
+        return type(prompt_n) is int and type(cache_n) is int
+    return reuse_covered(prompt_n, cache_n, prompt_tokens, reused)
+
+
+def prompt_accounted(prompt_n, cache_n, prompt_tokens: int) -> bool:
+    """A request reports its prompt either in full or not at all.
+
+    A prompt cancelled before its last chunk was fed reports `0 + 0`: the work
+    it did forward is not counted, only its time is. A prompt that completed --
+    including one adopted wholesale from the cache, or one cancelled after its
+    last chunk -- reports the whole thing. Nothing in between is a legal shape,
+    so a partial count describes work that cannot be justified either way.
+
+    This is the rule for a leg whose response may legitimately be cancelled.
+    Where the leg knows the prompt completed, `prompt_covered` is the stronger
+    check and is what those legs use.
+    """
+    return (type(prompt_n) is int and type(cache_n) is int
+            and ((prompt_n, cache_n) == (0, 0)
+                 or prompt_covered(prompt_n, cache_n, prompt_tokens)))
 
 
 # One sample row of the server-vs-llama comparison readout. The schema and the

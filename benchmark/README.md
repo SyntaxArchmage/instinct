@@ -497,7 +497,14 @@ CLI 锚定的 greedy 流，同时验证 bias 先于 penalty 生效；两条探�
 `timeout_ms=1` 必须 `cancelled:true`、logprobs 不完整（通常为 0）且
 `timings.scored_n` 与 logprobs 数量一致；`timeout_ms=60000` 必须返回 2 个
 logprobs；`/stats` delta 断言 `scores +2`、`score_completed +1`、
-`score_cancelled +1`。4K prefill 中途取消由上面的 `/generate` probes 覆盖，这里
+`score_cancelled +1`。两条 deadline 腿的 prompt 记账按“可能被取消”的规则
+（`bench.reuse_accounted`）单列：prompt 要么整条、要么 `0 + 0`（prefill 中途被取消，
+半份计数两边都解释不通），整条时 `cache_n` 还须等于这条请求自己窗口的 reuse delta。
+4K probe 只被 cache 部分覆盖，可能刚好在死前命中前缀，所以每个 probe 与每个 control
+各占一个 `/stats` 窗口——共享窗口会把 probe 的 reuse 记到 control 头上。两条 positive
+control 回放 cache 过的 parity prompt 并正常完成，按与其他腿相同的
+`reuse_covered` 断言。4K prefill 中途取消由上面的
+`/generate` probes 覆盖，这里
 验证的是 `/score` 的 cancelled 响应契约与 telemetry。probe 的 cache
 影响不进入前面逐请求的 cache 计数。另做一次 client-disconnect probe：SSE 读到
 第一个 token 后 `shutdown(SHUT_WR)` 并继续读到 EOF，断言最后的 finish 为

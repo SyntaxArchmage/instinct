@@ -147,9 +147,9 @@
           "additionalProperties": false,
           "required": ["nonstream", "stream", "not_expired"],
           "properties": {
-            "nonstream": {"$ref": "#/definitions/generation_case"},
-            "stream": {"$ref": "#/definitions/generation_case"},
-            "not_expired": {"$ref": "#/definitions/generation_case"}
+            "nonstream": {"$ref": "#/definitions/cancelled_generation_case"},
+            "stream": {"$ref": "#/definitions/cancelled_generation_case"},
+            "not_expired": {"$ref": "#/definitions/control_generation_case"}
           }
         },
         "stats": {
@@ -178,8 +178,8 @@
           "additionalProperties": false,
           "required": ["cancelled", "not_expired"],
           "properties": {
-            "cancelled": {"$ref": "#/definitions/score_case"},
-            "not_expired": {"$ref": "#/definitions/score_case"}
+            "cancelled": {"$ref": "#/definitions/cancelled_score_case"},
+            "not_expired": {"$ref": "#/definitions/control_score_case"}
           }
         },
         "stats": {
@@ -803,25 +803,70 @@
         "drafts_covered": {"type": "boolean"}
       }
     },
-    "generation_case": {
+    "cancelled_generation_case": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["status", "finish_reason", "tokens"],
+      "required": ["status", "finish_reason", "tokens", "prompt_n", "cache_n",
+                   "reused_tokens", "reuse_accounted"],
+      "description": "An expiring-deadline /generate probe. Its prompt is cancelled at a deadline, so the account is either the whole prompt (adopted from the cache, or cancelled just after its last chunk) or 0 + 0 (cancelled before its last chunk was fed): nothing in between is a legal shape. `reuse_accounted` is the check, and it also holds a reported hit to the reuse the probe's own /stats window moved.",
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "finish_reason": {"type": ["string", "null"]},
-        "tokens": {"$ref": "#/definitions/tokens"}
+        "tokens": {"$ref": "#/definitions/tokens"},
+        "prompt_n": {"type": ["integer", "null"]},
+        "cache_n": {"type": ["integer", "null"]},
+        "reused_tokens": {"type": "integer"},
+        "reuse_accounted": {"type": "boolean"}
       }
     },
-    "score_case": {
+    "control_generation_case": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["status", "cancelled", "logprobs", "scored_n"],
+      "required": ["status", "finish_reason", "tokens", "prompt_n", "cache_n",
+                   "reused_tokens", "reuse_covered"],
+      "description": "The deadline leg's positive control: it replays the cached parity prompt with a deadline that cannot expire, so it completes and its prompt must be accounted whole, with `cache_n` equal to the reuse its own /stats window moved.",
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "finish_reason": {"type": ["string", "null"]},
+        "tokens": {"$ref": "#/definitions/tokens"},
+        "prompt_n": {"type": ["integer", "null"]},
+        "cache_n": {"type": ["integer", "null"]},
+        "reused_tokens": {"type": "integer"},
+        "reuse_covered": {"type": "boolean"}
+      }
+    },
+    "cancelled_score_case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "cancelled", "logprobs", "scored_n", "prompt_n",
+                   "cache_n", "reused_tokens", "reuse_accounted"],
+      "description": "The expiring-deadline /score probe: see `cancelled_generation_case` for the prompt account, plus the scored/returned counter totals this leg already pins.",
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "cancelled": {"type": "boolean"},
         "logprobs": {"type": "array", "items": {"type": "number"}},
-        "scored_n": {"type": ["integer", "null"]}
+        "scored_n": {"type": ["integer", "null"]},
+        "prompt_n": {"type": ["integer", "null"]},
+        "cache_n": {"type": ["integer", "null"]},
+        "reused_tokens": {"type": "integer"},
+        "reuse_accounted": {"type": "boolean"}
+      }
+    },
+    "control_score_case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "cancelled", "logprobs", "scored_n", "prompt_n",
+                   "cache_n", "reused_tokens", "reuse_covered"],
+      "description": "The /score deadline leg's positive control: see `control_generation_case`.",
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "cancelled": {"type": "boolean"},
+        "logprobs": {"type": "array", "items": {"type": "number"}},
+        "scored_n": {"type": ["integer", "null"]},
+        "prompt_n": {"type": ["integer", "null"]},
+        "cache_n": {"type": ["integer", "null"]},
+        "reused_tokens": {"type": "integer"},
+        "reuse_covered": {"type": "boolean"}
       }
     },
     "processor_case": {

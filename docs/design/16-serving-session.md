@@ -242,7 +242,17 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   界（CLI 侧 `MAX_CONNECTIONS_LIMIT` / `SERVER_MAX_QUEUED_LIMIT` 是另一回事：它们是
   本 harness 自己能接受的启动参数范围，不是 server 的承诺）。擅自改 cap 的 engine
   会让 gate 失败，而不是让 harness 去测一个过期的数字。
-- 同一组记账谓词（`bench.prompt_covered` / `bench.reuse_covered`）放在 `bench.py`：
+- 记账谓词是一个家族，都放在 `bench.py`，由「response 是否可能合法 cancelled」选择：
+  - `prompt_covered(prompt_n, cache_n, prompt_tokens)`：prompt 恰好被记一次（整条）。
+    用于确定完成的 response。
+  - `reuse_covered(...)`：在 `prompt_covered` 之上要求 `cache_n` 等于这条请求自己造成
+    的 reuse（`reused`；`None` 表示该腿只看得到总和）。
+  - `prompt_accounted(...)`：response 可能被取消时用——要么整条（prompt 喂完后取消，
+    或整条从 cache adopt），要么 `0 + 0`（prompt 还没喂完就取消），没有半份。
+  - `reuse_accounted(...)`：`prompt_accounted` 加上 reuse 那一半——`0 + 0` 没有
+    cache share 可比，整条时 `cache_n` 仍须等于该腿窗口的 reused delta。会合法取消、
+    又能在自己的窗口里观察到 reuse 的腿用这条（gate 的两条 deadline probe）。
+
   gate 与 `server_bench` 都用它们，后者不再接受 `0 + 0`，也不再只在总和大于 0 时才
   比对 `cache_n` 与 `/stats` 的 reused delta——否则一个什么都没记的 response 会被打上
   cache tag，并用 0 拉低该 tag 的 prefill 中位数。`server_bench` 从不发
@@ -344,6 +354,18 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     cache 不符」的谎话，逐条规则单独则无法证明 cache 记账确实是这些请求动的。后者
     （logit_processor）每个探针单独一个窗口，按单条比对。只比 token 流的话，一个把整条 prompt 记成
     forwarded 的 driver 仍会通过。
+  - 会合法落成 cancelled 的 response 用另一条更宽松、但同样封闭的规则
+    `bench.reuse_accounted`：prompt 要么整条记账（`prompt_n + cache_n ==
+    prompt_tokens`），要么 `0 + 0`——后者就是 prompt 尚未喂完就被取消的形状（已
+    forward 的部分不报，只报时间）。半份计数在任何一侧都解释不通：它既不是「没做完」
+    也不是「做完了」。整条那一半还要加 reuse 的核对：`cache_n` 必须等于该 response
+    自己窗口里 `prefill_cache_reused_tokens` 的 delta，否则一个把整条 prompt 记成
+    forwarded 的 driver 会漏过——这正是 cancelled 请求可能停住的第二种位置（prompt
+    已从 cache adopt、deadline 在打分阶段触发）。
+    两条 deadline 腿都按这条规则各自计一个窗口：`/generate` 的 4K prompt 只被 cache
+    部分覆盖、可能在 prefill 中途取消；`/score` 的 cancelled 可能停在 prompt 阶段
+    （`0 + 0`）或停在打分阶段（整条 prompt 已 adopt）。两条 positive control 正常
+    完成，所以它们仍走更强的 `reuse_covered`，各自一个窗口。
   - `n>1` 的 `timings` 是 request-level 总和，不是第一个 sample 的值：`prompt_n +
     cache_n` 覆盖 prompt **一次**（不是每 sample 一次），`predicted_n` 是各 sample
     生成数之和。gate 的 samples leg 因此同时断言 token 流与这两个求和——只看 token

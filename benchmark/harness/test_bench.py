@@ -212,7 +212,7 @@ def make_server_artifact(**overrides):
     """The smallest readout the server parity contract accepts."""
     reply = {"status": 200, "finish_reason": "max_tokens"}
     artifact = {
-        "schema": "instinct-server-parity.v40",
+        "schema": "instinct-server-parity.v41",
         "created_at": "2026-10-30T00:00:00Z",
         "code": make_code(),
         "model": {"path": "model.gguf", "sha256": "d" * 64},
@@ -271,10 +271,12 @@ def make_server_artifact(**overrides):
         "timeout": {
             "status": "pass",
             "cases": {name: {"status": "pass", "finish_reason": "cancelled",
-                             "tokens": []}
+                             "tokens": [], "prompt_n": 0, "cache_n": 0,
+                             "reused_tokens": 0, "reuse_accounted": True}
                       for name in ("nonstream", "stream")} | {
                 "not_expired": {"status": "pass", "finish_reason": "max_tokens",
-                                "tokens": [1, 2]}},
+                                "tokens": [1, 2], "prompt_n": 0, "cache_n": 64,
+                                "reused_tokens": 64, "reuse_covered": True}},
             "stats": {"status": "pass", "cancelled_delta": 2,
                       "completed_delta": 1, "generations_delta": 3,
                       "expected_generations": 3},
@@ -283,9 +285,13 @@ def make_server_artifact(**overrides):
             "status": "pass",
             "cases": {
                 "cancelled": {"status": "pass", "cancelled": True,
-                              "logprobs": [], "scored_n": 0},
+                              "logprobs": [], "scored_n": 0, "prompt_n": 0,
+                              "cache_n": 0, "reused_tokens": 0,
+                              "reuse_accounted": True},
                 "not_expired": {"status": "pass", "cancelled": False,
-                                "logprobs": [0.5, 0.25], "scored_n": 2},
+                                "logprobs": [0.5, 0.25], "scored_n": 2,
+                                "prompt_n": 0, "cache_n": 64,
+                                "reused_tokens": 64, "reuse_covered": True},
             },
             "stats": {"status": "pass", "score_cancelled_delta": 1,
                       "score_completed_delta": 1, "scores_delta": 2},
@@ -1136,6 +1142,26 @@ class PromptCoveredTest(unittest.TestCase):
         # None means the caller could not observe the reuse (a cancelled
         # prompt leaves 0 + 0 legitimately); the sum rule still applies.
         self.assertTrue(bench.reuse_covered(0, 0, 0, None))
+
+    def test_only_a_cancelled_prompt_may_report_nothing(self):
+        # 0 + 0 is legal on a leg whose response may be cancelled mid-prefill,
+        # and nowhere else; a partial count is legal on neither.
+        self.assertTrue(bench.prompt_accounted(0, 0, 64))
+        self.assertTrue(bench.prompt_accounted(0, 64, 64))
+        self.assertTrue(bench.prompt_accounted(64, 0, 64))
+        for prompt_n, cache_n in ((0, 63), (96, 32), (True, 0), (0, None)):
+            self.assertFalse(bench.prompt_accounted(prompt_n, cache_n, 64),
+                             (prompt_n, cache_n))
+
+    def test_a_cancelled_hit_still_has_to_match_the_cache(self):
+        # The account may be empty, but a hit it does report must be the reuse
+        # the leg's window moved -- the same rule `reuse_covered` applies to a
+        # request that completed.
+        self.assertTrue(bench.reuse_accounted(0, 0, 64, 0))
+        self.assertTrue(bench.reuse_accounted(0, 64, 64, 64))
+        self.assertFalse(bench.reuse_accounted(0, 64, 64, 0))
+        self.assertFalse(bench.reuse_accounted(64, 0, 64, 64))
+        self.assertFalse(bench.reuse_accounted(32, 32, 64, 64))
 
 
 class VariantLimitsTest(unittest.TestCase):

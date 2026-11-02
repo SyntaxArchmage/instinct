@@ -1283,26 +1283,49 @@ TIMEOUT_OK_MS = 60000
 TIMEOUT_TRANSPORTS = (("nonstream", False), ("stream", True))
 
 
-def timeout_requests(port: int, tokens_csv: str, timeout_s: float,
-                     context_length: int,
-                     max_timeout_ms: int) -> dict[str, GenerateSummary]:
+def unexpiring_deadline_ms(max_timeout_ms: int) -> int:
+    """A deadline that cannot expire inside the probe, under the server's cap.
+
+    A server that legitimately caps deadlines lower would answer 400 above its
+    cap, and the control would fail for a reason unrelated to cancellation.
+    """
+    return min(TIMEOUT_OK_MS, max_timeout_ms)
+
+
+def deadline_prompt_tokens(context_length: int) -> int:
+    """The 4K deadline probes' prompt length, clamped to the model's context."""
+    return min(TIMEOUT_PROMPT_TOKENS, context_length - TIMEOUT_MAX_NEW_TOKENS)
+
+
+def deadline_probe(port: int, timeout_s: float, context_length: int,
+                   stream: bool) -> GenerateSummary:
+    """One expiring-deadline probe, on a prompt of its own.
+
+    The prompt is longer than the parity prompt and only partly covered by it,
+    so a probe cancelled mid-prefill reports 0 + 0: its response is checked
+    with `reuse_accounted`, not full coverage. Issued one at a time so each
+    probe can be measured in a `/stats` window of its own.
+    """
     # Keep the deadline probes bounded even if the server ignores deadlines.
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
-    prompt_tokens = min(TIMEOUT_PROMPT_TOKENS,
-                        context_length - TIMEOUT_MAX_NEW_TOKENS)
-    prompt = bench.token_csv(bench.range_prompt_tokens(1, prompt_tokens))
-    results = {
-        name: server_generation(
-            port, prompt, TIMEOUT_MAX_NEW_TOKENS, probe_timeout,
-            stream=stream, extra=f"timeout_ms={TIMEOUT_MS}")
-        for name, stream in TIMEOUT_TRANSPORTS
-    }
-    # Positive control: a deadline that cannot expire must not cancel. It
-    # reuses the parity prompt, which is already an exact cache hit.
-    results["not_expired"] = server_generation(
-        port, tokens_csv, TIMEOUT_MAX_NEW_TOKENS, probe_timeout,
-        extra=f"timeout_ms={min(TIMEOUT_OK_MS, max_timeout_ms)}")
-    return results
+    prompt = bench.token_csv(bench.range_prompt_tokens(
+        1, deadline_prompt_tokens(context_length)))
+    return server_generation(
+        port, prompt, TIMEOUT_MAX_NEW_TOKENS, probe_timeout,
+        stream=stream, extra=f"timeout_ms={TIMEOUT_MS}")
+
+
+def timeout_control_request(port: int, tokens_csv: str, timeout_s: float,
+                            max_timeout_ms: int) -> GenerateSummary:
+    """A deadline that cannot expire must not cancel it.
+
+    It replays the cached parity prompt and completes, so its own cache window
+    decides what it should report -- see `evaluate_timeout`.
+    """
+    return server_generation(
+        port, tokens_csv, TIMEOUT_MAX_NEW_TOKENS,
+        min(timeout_s, PROBE_TIMEOUT_S),
+        extra=f"timeout_ms={unexpiring_deadline_ms(max_timeout_ms)}")
 
 
 def stats_deltas(stats_before: dict, stats_after: dict,
@@ -1321,31 +1344,61 @@ def stats_record(before: dict, after: dict,
     return {"status": "pass" if passed else "fail", **deltas}, passed
 
 
-def evaluate_timeout(results: dict[str, GenerateSummary],
+def evaluate_timeout(deadline: dict[str, GenerateSummary],
+                     probe_prompt_tokens: int,
+                     deadline_reused: dict[str, int],
+                     control: GenerateSummary, control_prompt_tokens: int,
+                     control_reused: int,
                      stats_before: dict, stats_after: dict
                      ) -> tuple[dict, bool]:
+    """The deadline probes, and the control that must not cancel.
+
+    The expiring probes carry a prompt the cache only partly covers and are
+    cancelled mid-prefill, so `0 + 0` is their honest shape; anything else is a
+    partial count, and each probe's window decides whether a reported hit is
+    a hit (`reuse_accounted`). The control replays the cached parity prompt and
+    completes, so its own cache window decides what it should report -- the
+    same per-response rule the other legs use. Both kinds get their own
+    snapshot pair: the probes hit the same cached prefix before they die, so a
+    window shared with the control would credit their reuse to it.
+    """
     cases = {}
     passed = True
     for name, _ in TIMEOUT_TRANSPORTS:
-        result = results[name]
+        result = deadline[name]
         # On this gate the deadline usually fires before decode, so the token
         # list is empty; require cancellation and fewer than the full budget.
+        accounted = bench.reuse_accounted(
+            result.prompt_n, result.cache_n, probe_prompt_tokens,
+            deadline_reused[name])
         case_passed = (result.finish_reason == "cancelled"
-                       and len(result.tokens) < TIMEOUT_MAX_NEW_TOKENS)
+                       and len(result.tokens) < TIMEOUT_MAX_NEW_TOKENS
+                       and accounted)
         passed = passed and case_passed
         cases[name] = {
             "status": "pass" if case_passed else "fail",
             "tokens": result.tokens,
             "finish_reason": result.finish_reason,
+            "prompt_n": result.prompt_n,
+            "cache_n": result.cache_n,
+            "reused_tokens": deadline_reused[name],
+            "reuse_accounted": accounted,
         }
-    control = results["not_expired"]
+    control_reuse_ok = bench.reuse_covered(
+        control.prompt_n, control.cache_n, control_prompt_tokens,
+        control_reused)
     control_passed = (control.finish_reason == "max_tokens"
-                      and len(control.tokens) == TIMEOUT_MAX_NEW_TOKENS)
+                      and len(control.tokens) == TIMEOUT_MAX_NEW_TOKENS
+                      and control_reuse_ok)
     passed = passed and control_passed
     cases["not_expired"] = {
         "status": "pass" if control_passed else "fail",
         "tokens": control.tokens,
         "finish_reason": control.finish_reason,
+        "prompt_n": control.prompt_n,
+        "cache_n": control.cache_n,
+        "reused_tokens": control_reused,
+        "reuse_covered": control_reuse_ok,
     }
     # The probes run after the cache snapshot; their telemetry must land in
     # /stats rather than being silently dropped.
@@ -1363,49 +1416,62 @@ def evaluate_timeout(results: dict[str, GenerateSummary],
 
 
 SCORE_TIMEOUT_CONTINUATION = (1, 2)
-SCORE_TIMEOUT_NAMES = ("cancelled", "not_expired")
+# Both /score deadline probes are single requests, so the telemetry window
+# holds exactly this many tasks.
+SCORE_TIMEOUT_REQUESTS = 2
 
 
-def score_timeout_cases(max_timeout_ms: int) -> dict[str, int]:
-    """The expired deadline and an unexpiring control under the server's cap."""
-    return dict(zip(SCORE_TIMEOUT_NAMES,
-                    (TIMEOUT_MS, min(TIMEOUT_OK_MS, max_timeout_ms))))
+def score_timeout_request(port: int, tokens_csv: str, timeout_s: float,
+                          timeout_ms: int) -> dict:
+    """One /score on the cached parity prompt with the given deadline.
+
+    The deadline is the only difference between the pair: the expiring one
+    may cancel mid-prefill (0 + 0) or during scoring (the whole prompt,
+    adopted from the cache), and both shapes are checked with
+    `reuse_accounted`; the unexpiring one completes and is checked with
+    `reuse_covered`.
+    """
+    return score_request(
+        port, tokens_csv, [bench.token_csv(SCORE_TIMEOUT_CONTINUATION)],
+        min(timeout_s, PROBE_TIMEOUT_S), timeout_ms=timeout_ms)
 
 
-def score_timeout_requests(port: int, tokens_csv: str, timeout_s: float,
-                           max_timeout_ms: int) -> dict[str, dict]:
-    # Both probes reuse the parity prompt (an exact cache hit); only the
-    # deadline differs, so the pair is matched.
-    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
-    continuation = bench.token_csv(SCORE_TIMEOUT_CONTINUATION)
-    return {
-        name: score_request(port, tokens_csv, [continuation], probe_timeout,
-                            timeout_ms=deadline_ms)
-        for name, deadline_ms in score_timeout_cases(max_timeout_ms).items()
-    }
-
-
-def evaluate_score_timeout(results: dict[str, dict], stats_before: dict,
-                           stats_after: dict) -> tuple[dict, bool]:
-    cancelled = results["cancelled"]
-    control = results["not_expired"]
+def evaluate_score_timeout(cancelled: dict, prompt_tokens: int,
+                           cancelled_reused: int, control: dict,
+                           control_reused: int,
+                           stats_before: dict, stats_after: dict
+                           ) -> tuple[dict, bool]:
     cancelled_logprobs = cancelled.get("logprobs") or []
     control_logprobs = control.get("logprobs") or []
     cancelled_timings = cancelled.get("timings") or {}
     control_timings = control.get("timings") or {}
+    # A cancelled score may have adopted the whole prompt from the cache
+    # before its deadline fired, so its own window decides whether a reported
+    # hit is a hit. A prompt cancelled mid-prefill reports 0 + 0 and has no
+    # cache share to compare.
+    cancelled_accounted = bench.reuse_accounted(
+        cancelled_timings.get("prompt_n"), cancelled_timings.get("cache_n"),
+        prompt_tokens, cancelled_reused)
     cancelled_ok = (
         cancelled.get("cancelled") is True
         and "logprobs" in cancelled
         and len(cancelled_logprobs) < len(SCORE_TIMEOUT_CONTINUATION)
-        and cancelled_timings.get("scored_n") == len(cancelled_logprobs))
+        and cancelled_timings.get("scored_n") == len(cancelled_logprobs)
+        and cancelled_accounted)
+    # The control completes, so its prompt work is the whole prompt, and the
+    # cache's share must be the reuse its own lookup moved.
+    control_reuse_ok = bench.reuse_covered(
+        control_timings.get("prompt_n"), control_timings.get("cache_n"),
+        prompt_tokens, control_reused)
     control_ok = (
         control.get("cancelled") is False
         and "logprobs" in control
         and len(control_logprobs) == len(SCORE_TIMEOUT_CONTINUATION)
-        and control_timings.get("scored_n") == len(control_logprobs))
+        and control_timings.get("scored_n") == len(control_logprobs)
+        and control_reuse_ok)
     expected_stats = {"score_cancelled": 1,
-                      "scores": len(SCORE_TIMEOUT_NAMES),
-                      "score_completed": len(SCORE_TIMEOUT_NAMES) - 1}
+                      "scores": SCORE_TIMEOUT_REQUESTS,
+                      "score_completed": SCORE_TIMEOUT_REQUESTS - 1}
     stats, stats_passed = stats_record(stats_before, stats_after, expected_stats)
     passed = cancelled_ok and control_ok and stats_passed
     return {
@@ -1416,12 +1482,20 @@ def evaluate_score_timeout(results: dict[str, dict], stats_before: dict,
                 "cancelled": cancelled.get("cancelled"),
                 "logprobs": cancelled_logprobs,
                 "scored_n": cancelled_timings.get("scored_n"),
+                "prompt_n": cancelled_timings.get("prompt_n"),
+                "cache_n": cancelled_timings.get("cache_n"),
+                "reused_tokens": cancelled_reused,
+                "reuse_accounted": cancelled_accounted,
             },
             "not_expired": {
                 "status": "pass" if control_ok else "fail",
                 "cancelled": control.get("cancelled"),
                 "logprobs": control_logprobs,
                 "scored_n": control_timings.get("scored_n"),
+                "prompt_n": control_timings.get("prompt_n"),
+                "cache_n": control_timings.get("cache_n"),
+                "reused_tokens": control_reused,
+                "reuse_covered": control_reuse_ok,
             },
         },
         "stats": stats,
@@ -2864,20 +2938,42 @@ def main(argv=None) -> int:
             cache_result, cache_passed = evaluate_cache(
                 cache_stats, len(tokens), args.cache_tokens,
                 args.cache_entries, expected_requests)
-            # Run deadline probes after the stats snapshot: they use the
+            # Run deadline probes after the cache snapshot: they use the
             # parity prompt (as a prefix) and must not disturb the cache
-            # accounting; their own telemetry is checked by a second snapshot.
-            timeout = timeout_requests(
-                port, tokens_csv, args.request_timeout_s, context_length,
-                limits["max_timeout_ms"])
-            score_timeout = score_timeout_requests(
-                port, tokens_csv, args.request_timeout_s,
-                limits["max_timeout_ms"])
-            timeout_stats = read_stats(port, args.request_timeout_s)
+            # accounting. Every probe and control gets a window of its own,
+            # because each of them hits that cached prefix.
+            deadline = {}
+            deadline_reuse = {}
+            previous = cache_stats
+            for name, stream in TIMEOUT_TRANSPORTS:
+                (deadline[name], deadline_reuse[name],
+                 previous) = stats_around(
+                    port, args.request_timeout_s, previous,
+                    lambda: deadline_probe(port, args.request_timeout_s,
+                                           context_length, stream))
+            control, control_reused, after_control = stats_around(
+                port, args.request_timeout_s, previous,
+                lambda: timeout_control_request(
+                    port, tokens_csv, args.request_timeout_s,
+                    limits["max_timeout_ms"]))
             timeout_result, timeout_passed = evaluate_timeout(
-                timeout, cache_stats, timeout_stats)
+                deadline, deadline_prompt_tokens(context_length),
+                deadline_reuse, control, len(tokens), control_reused,
+                cache_stats, after_control)
+            score_deadline, score_deadline_reused, score_deadline_stats = (
+                stats_around(
+                    port, args.request_timeout_s, after_control,
+                    lambda: score_timeout_request(
+                        port, tokens_csv, args.request_timeout_s, TIMEOUT_MS)))
+            score_control, score_control_reused, timeout_stats = stats_around(
+                port, args.request_timeout_s, score_deadline_stats,
+                lambda: score_timeout_request(
+                    port, tokens_csv, args.request_timeout_s,
+                    unexpiring_deadline_ms(limits["max_timeout_ms"])))
             score_timeout_result, score_timeout_passed = (
-                evaluate_score_timeout(score_timeout, cache_stats,
+                evaluate_score_timeout(score_deadline, len(tokens),
+                                       score_deadline_reused, score_control,
+                                       score_control_reused, after_control,
                                        timeout_stats))
             disconnect = disconnect_probe(
                 port, tokens_csv, args.request_timeout_s)
@@ -3105,7 +3201,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v40",
+            "schema": "instinct-server-parity.v41",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -3213,10 +3309,12 @@ def main(argv=None) -> int:
                   f"expected {case['expected']} {case['status']}")
     for name, case in timeout_result["cases"].items():
         print(f"  timeout[{name}]: {case['finish_reason']} "
-              f"tokens {len(case['tokens'])} {case['status']}")
+              f"tokens {len(case['tokens'])} prompt {case['prompt_n']}"
+              f"+{case['cache_n']} {case['status']}")
     for name, case in score_timeout_result["cases"].items():
         print(f"  score_timeout[{name}]: cancelled={case['cancelled']} "
-              f"logprobs {len(case['logprobs'])} {case['status']}")
+              f"logprobs {len(case['logprobs'])} prompt {case['prompt_n']}"
+              f"+{case['cache_n']} {case['status']}")
     print(f"  disconnect: saw_event={disconnect_result['saw_event']} "
           f"finish={disconnect_result['finish_reason']} "
           f"{disconnect_result['status']}")

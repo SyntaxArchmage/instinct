@@ -486,67 +486,157 @@ class EvaluateLogitProcessorsTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
-class TimeoutRequestsTest(unittest.TestCase):
-    def test_transports_and_control(self):
+class DeadlineProbeTest(unittest.TestCase):
+    def probe(self, stream, context_length=8192):
         result = server_parity.GenerateSummary([7], "cancelled")
         with mock.patch.object(server_parity, "server_generation",
                                return_value=result) as request:
-            results = server_parity.timeout_requests(
-                18181, "1,2", 5.0, 4096, LIMITS["max_timeout_ms"])
-        self.assertEqual(sorted(results), ["nonstream", "not_expired",
-                                          "stream"])
-        self.assertEqual(len(request.call_args_list), 3)
-        nonstream = request.call_args_list[0].kwargs
-        self.assertFalse(nonstream["stream"])
-        self.assertIn(f"timeout_ms={server_parity.TIMEOUT_MS}",
-                      nonstream["extra"])
-        streaming = request.call_args_list[1].kwargs
-        self.assertTrue(streaming["stream"])
-        control = request.call_args_list[2]
-        self.assertEqual(control.args[1], "1,2")
+            server_parity.deadline_probe(18181, 5.0, context_length, stream)
+        return request.call_args
+
+    def test_the_probe_expires_and_carries_its_own_prompt(self):
+        for stream in (False, True):
+            call = self.probe(stream)
+            self.assertEqual(call.kwargs["stream"], stream)
+            self.assertIn(f"timeout_ms={server_parity.TIMEOUT_MS}",
+                          call.kwargs["extra"])
+
+    def test_prompt_is_clamped_to_the_context(self):
+        # The 4K probe has to leave its budget room between prompt and context.
+        self.assertEqual(
+            server_parity.deadline_prompt_tokens(8192),
+            server_parity.TIMEOUT_PROMPT_TOKENS)
+        self.assertEqual(server_parity.deadline_prompt_tokens(100),
+                         100 - server_parity.TIMEOUT_MAX_NEW_TOKENS)
+        prompt = self.probe(False, context_length=100).args[1]
+        self.assertEqual(len(prompt.split(",")),
+                         server_parity.deadline_prompt_tokens(100))
+
+
+class TimeoutControlRequestTest(unittest.TestCase):
+    def test_control_replays_the_parity_prompt(self):
+        result = server_parity.GenerateSummary([7], "max_tokens")
+        with mock.patch.object(server_parity, "server_generation",
+                               return_value=result) as request:
+            server_parity.timeout_control_request(
+                18181, "1,2", 5.0, LIMITS["max_timeout_ms"])
+        self.assertEqual(request.call_args.args[1], "1,2")
         self.assertIn(f"timeout_ms={server_parity.TIMEOUT_OK_MS}",
-                      control.kwargs["extra"])
+                      request.call_args.kwargs["extra"])
+
+    def test_control_is_clamped_to_the_advertised_cap(self):
+        with mock.patch.object(server_parity, "server_generation",
+                               return_value=server_parity.GenerateSummary(
+                                   [], "max_tokens")) as request:
+            server_parity.timeout_control_request(18181, "1,2", 5.0, 4000)
+        self.assertIn("timeout_ms=4000", request.call_args.kwargs["extra"])
 
 
 class EvaluateTimeoutTest(unittest.TestCase):
     BEFORE = {"cancelled": 0, "generations": 0, "completed": 0}
+    # The window holds the two expiring probes and the one control.
     AFTER = {"cancelled": 2, "generations": 3, "completed": 1}
+    PROMPT = 4096
 
-    def make(self, stream_finish="cancelled", control_finish="max_tokens",
-             control_tokens=(1, 2, 3, 4, 5, 6, 7, 8)):
-        return {
-            "nonstream": server_parity.GenerateSummary([], "cancelled"),
-            "stream": server_parity.GenerateSummary([7], stream_finish),
-            "not_expired": server_parity.GenerateSummary(
-                list(control_tokens), control_finish),
+    def evaluate(self, deadline=None, reused=None, control=None,
+                 before=None, after=None):
+        deadline = deadline or {
+            "nonstream": server_parity.GenerateSummary(
+                [], "cancelled", prompt_n=0, cache_n=0),
+            "stream": server_parity.GenerateSummary(
+                [7], "cancelled", prompt_n=0, cache_n=self.PROMPT),
         }
+        reused = reused or {"nonstream": 0, "stream": self.PROMPT}
+        control = control or server_parity.GenerateSummary(
+            [1, 2, 3, 4, 5, 6, 7, 8], "max_tokens",
+            prompt_n=0, cache_n=64)
+        return server_parity.evaluate_timeout(
+            deadline, self.PROMPT, reused, control, 64, 64,
+            before or self.BEFORE, after or self.AFTER)
 
     def test_cancelled_and_control_pass(self):
-        result, passed = server_parity.evaluate_timeout(
-            self.make(), self.BEFORE, self.AFTER)
+        result, passed = self.evaluate()
         self.assertTrue(passed)
         self.assertEqual(result["stats"]["cancelled_delta"], 2)
         self.assertEqual(result["cases"]["not_expired"]["status"], "pass")
 
+    def test_a_cancelled_probe_reports_its_whole_prompt_or_none(self):
+        # The cancelled prompt is only partly covered by the cache; the honest
+        # shapes are 0 + 0 (cancelled mid-prefill, the nonstream probe) and the
+        # full prompt (cancelled just after its last chunk, the stream one).
+        result, passed = self.evaluate()
+        self.assertTrue(passed)
+        self.assertTrue(result["cases"]["nonstream"]["reuse_accounted"])
+        self.assertTrue(result["cases"]["stream"]["reuse_accounted"])
+
+    def test_a_partial_prompt_account_fails(self):
+        deadline = {
+            "nonstream": server_parity.GenerateSummary(
+                [], "cancelled", prompt_n=0, cache_n=0),
+            "stream": server_parity.GenerateSummary(
+                [7], "cancelled", prompt_n=128, cache_n=0),
+        }
+        result, passed = self.evaluate(deadline=deadline)
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["stream"]["reuse_accounted"])
+
+    def test_a_reported_hit_must_match_the_probe_window(self):
+        # A probe cancelled after adopting the cached prefix reports the whole
+        # prompt; its own window says how much of that was reuse.
+        deadline = {
+            "nonstream": server_parity.GenerateSummary(
+                [], "cancelled", prompt_n=0, cache_n=0),
+            "stream": server_parity.GenerateSummary(
+                [7], "cancelled", prompt_n=0, cache_n=self.PROMPT),
+        }
+        result, passed = self.evaluate(deadline=deadline,
+                                       reused={"nonstream": 0, "stream": 0})
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["stream"]["reuse_accounted"])
+
+    def test_a_missing_prompt_account_fails(self):
+        deadline = {
+            "nonstream": server_parity.GenerateSummary(
+                [], "cancelled", prompt_n=0, cache_n=0),
+            "stream": server_parity.GenerateSummary([7], "cancelled"),
+        }
+        _, passed = self.evaluate(deadline=deadline)
+        self.assertFalse(passed)
+
+    def test_the_control_must_report_the_reuse_it_caused(self):
+        # The control replays the cached parity prompt, so the whole prompt
+        # must be reported as reused -- a full prefill is a miss the cache
+        # ledger above never saw.
+        control = server_parity.GenerateSummary(
+            [1, 2], "max_tokens", prompt_n=64, cache_n=0)
+        result, passed = self.evaluate(control=control)
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["not_expired"]["reuse_covered"])
+
     def test_completed_timeout_fails(self):
-        _, passed = server_parity.evaluate_timeout(
-            self.make(stream_finish="max_tokens"), self.BEFORE, self.AFTER)
+        deadline = {
+            "nonstream": server_parity.GenerateSummary(
+                [], "cancelled", prompt_n=0, cache_n=0),
+            "stream": server_parity.GenerateSummary([7], "max_tokens",
+                                                    prompt_n=0, cache_n=0),
+        }
+        _, passed = self.evaluate(deadline=deadline)
         self.assertFalse(passed)
 
     def test_control_cancelled_fails(self):
-        _, passed = server_parity.evaluate_timeout(
-            self.make(control_finish="cancelled"), self.BEFORE, self.AFTER)
+        control = server_parity.GenerateSummary(
+            [1], "cancelled", prompt_n=0, cache_n=64)
+        _, passed = self.evaluate(control=control)
         self.assertFalse(passed)
 
     def test_control_short_fails(self):
-        _, passed = server_parity.evaluate_timeout(
-            self.make(control_tokens=(1, 2)), self.BEFORE, self.AFTER)
+        control = server_parity.GenerateSummary(
+            [1, 2], "max_tokens", prompt_n=0, cache_n=64)
+        _, passed = self.evaluate(control=control)
         self.assertFalse(passed)
 
     def test_missing_cancelled_telemetry_fails(self):
-        after = dict(self.AFTER, cancelled=1)
-        _, passed = server_parity.evaluate_timeout(
-            self.make(), self.BEFORE, after)
+        _, passed = self.evaluate(after=dict(self.AFTER, cancelled=1))
         self.assertFalse(passed)
 
 
@@ -555,9 +645,11 @@ class ScoreTimeoutRequestsTest(unittest.TestCase):
         payload = {"logprobs": [], "cancelled": True}
         with mock.patch.object(server_parity, "score_request",
                                return_value=payload) as request:
-            results = server_parity.score_timeout_requests(
-                18181, "1,2", 5.0, LIMITS["max_timeout_ms"])
-        self.assertEqual(sorted(results), ["cancelled", "not_expired"])
+            server_parity.score_timeout_request(
+                18181, "1,2", 5.0, server_parity.TIMEOUT_MS)
+            server_parity.score_timeout_request(
+                18181, "1,2", 5.0,
+                server_parity.unexpiring_deadline_ms(LIMITS["max_timeout_ms"]))
         self.assertEqual(len(request.call_args_list), 2)
         cancelled = request.call_args_list[0]
         self.assertEqual(cancelled.args[1], "1,2")
@@ -572,62 +664,110 @@ class ScoreTimeoutRequestsTest(unittest.TestCase):
                          server_parity.TIMEOUT_OK_MS)
 
     def test_control_is_clamped_to_the_advertised_cap(self):
+        self.assertEqual(server_parity.unexpiring_deadline_ms(4000), 4000)
+        self.assertEqual(
+            server_parity.unexpiring_deadline_ms(LIMITS["max_timeout_ms"]),
+            server_parity.TIMEOUT_OK_MS)
+
+    def test_the_builder_sends_the_deadline_it_is_given(self):
+        # The clamp belongs to the caller so a long deadline can never be
+        # silently shortened by the request builder.
         with mock.patch.object(server_parity, "score_request",
                                return_value={}) as request:
-            server_parity.score_timeout_requests(18181, "1,2", 5.0, 4000)
-        self.assertEqual(request.call_args_list[1].kwargs["timeout_ms"], 4000)
+            server_parity.score_timeout_request(18181, "1,2", 5.0, 4000)
+        self.assertEqual(request.call_args.kwargs["timeout_ms"], 4000)
 
 
 class EvaluateScoreTimeoutTest(unittest.TestCase):
     BEFORE = {"scores": 0, "score_completed": 0, "score_cancelled": 0}
     AFTER = {"scores": 2, "score_completed": 1, "score_cancelled": 1}
+    PROMPT = 64
 
     def make(self, cancelled=True, cancelled_logprobs=(),
              control_logprobs=(-1.0, -2.0)):
         return {
             "cancelled": {"cancelled": cancelled,
                           "logprobs": list(cancelled_logprobs),
-                          "timings": {"scored_n": len(cancelled_logprobs)}},
+                          "timings": {"scored_n": len(cancelled_logprobs),
+                                      "prompt_n": 0, "cache_n": 0}},
             "not_expired": {"cancelled": False,
                             "logprobs": list(control_logprobs),
-                            "timings": {"scored_n": len(control_logprobs)}},
+                            "timings": {"scored_n": len(control_logprobs),
+                                        "prompt_n": 0,
+                                        "cache_n": self.PROMPT}},
         }
 
+    def evaluate(self, results=None, cancelled_reused=0, before=None,
+                 after=None):
+        results = results or self.make()
+        return server_parity.evaluate_score_timeout(
+            results["cancelled"], self.PROMPT, cancelled_reused,
+            results["not_expired"], self.PROMPT, before or self.BEFORE,
+            after or self.AFTER)
+
     def test_cancelled_and_control_pass(self):
-        result, passed = server_parity.evaluate_score_timeout(
-            self.make(), self.BEFORE, self.AFTER)
+        result, passed = self.evaluate()
         self.assertTrue(passed)
         self.assertEqual(result["stats"]["score_cancelled_delta"], 1)
         self.assertEqual(result["cases"]["cancelled"]["status"], "pass")
 
     def test_completed_deadline_fails(self):
-        _, passed = server_parity.evaluate_score_timeout(
-            self.make(cancelled=False), self.BEFORE, self.AFTER)
+        _, passed = self.evaluate(self.make(cancelled=False))
         self.assertFalse(passed)
 
     def test_control_must_score_every_token(self):
-        _, passed = server_parity.evaluate_score_timeout(
-            self.make(control_logprobs=(-1.0,)), self.BEFORE, self.AFTER)
+        _, passed = self.evaluate(self.make(control_logprobs=(-1.0,)))
         self.assertFalse(passed)
 
     def test_scored_n_must_match_logprobs(self):
         results = self.make()
         results["cancelled"]["timings"]["scored_n"] = 1
-        _, passed = server_parity.evaluate_score_timeout(
-            results, self.BEFORE, self.AFTER)
+        _, passed = self.evaluate(results)
         self.assertFalse(passed)
 
     def test_missing_logprobs_key_fails(self):
         results = self.make()
         del results["cancelled"]["logprobs"]
-        _, passed = server_parity.evaluate_score_timeout(
-            results, self.BEFORE, self.AFTER)
+        _, passed = self.evaluate(results)
         self.assertFalse(passed)
 
+    def test_a_partial_prompt_account_fails(self):
+        # The cancelled score may report its prompt whole or not at all; half
+        # of it is a count the response cannot justify.
+        results = self.make()
+        results["cancelled"]["timings"].update(prompt_n=32, cache_n=0)
+        result, passed = self.evaluate(results)
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["cancelled"]["reuse_accounted"])
+
+    def test_a_cancelled_score_can_report_its_whole_prompt(self):
+        # Cancelled while scoring: the prompt was adopted from the cache, so
+        # the whole of it is accounted even though the logprobs are partial.
+        results = self.make()
+        results["cancelled"]["timings"].update(prompt_n=0, cache_n=self.PROMPT)
+        result, passed = self.evaluate(results, cancelled_reused=self.PROMPT)
+        self.assertTrue(passed)
+        self.assertTrue(result["cases"]["cancelled"]["reuse_accounted"])
+
+    def test_a_cancelled_hit_must_match_its_own_window(self):
+        # The cancelled request's window moved no reuse, so the hit it reports
+        # is a prefill the cache never performed.
+        results = self.make()
+        results["cancelled"]["timings"].update(prompt_n=0, cache_n=self.PROMPT)
+        result, passed = self.evaluate(results, cancelled_reused=0)
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["cancelled"]["reuse_accounted"])
+
+    def test_the_control_must_report_the_reuse_it_caused(self):
+        results = self.make()
+        results["not_expired"]["timings"].update(prompt_n=self.PROMPT,
+                                                 cache_n=0)
+        result, passed = self.evaluate(results)
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["not_expired"]["reuse_covered"])
+
     def test_missing_cancelled_telemetry_fails(self):
-        after = dict(self.AFTER, score_cancelled=0)
-        _, passed = server_parity.evaluate_score_timeout(
-            self.make(), self.BEFORE, after)
+        _, passed = self.evaluate(after=dict(self.AFTER, score_cancelled=0))
         self.assertFalse(passed)
 
 
