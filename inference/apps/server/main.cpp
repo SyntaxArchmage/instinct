@@ -1987,7 +1987,21 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     info.idle_timeout_ms = idle_timeout_ms;
     info.backend = backend;
     instinct::models::qwen38::ChatTokens chat_tokens;
-    (void)instinct::models::qwen38::resolve_chat_tokens(gguf, &chat_tokens);
+    const int chat_found =
+        instinct::models::qwen38::resolve_chat_tokens(gguf, &chat_tokens);
+    // A vocab with one literal and not the other cannot format a whole turn.
+    // /model still reports the sentinel pair (the resolver never publishes
+    // half of it), and the operator hears about it once at startup rather
+    // than discovering it in a 400 from a client that trusted both ids.
+    if (chat_found == 1) {
+        std::fprintf(stderr,
+                     "warning: the model vocab has only one of %.*s / %.*s; "
+                     "/model reports no chat tokens\n",
+                     static_cast<int>(instinct::models::qwen38::kImStartLiteral.size()),
+                     instinct::models::qwen38::kImStartLiteral.data(),
+                     static_cast<int>(instinct::models::qwen38::kImEndLiteral.size()),
+                     instinct::models::qwen38::kImEndLiteral.data());
+    }
     info.im_start_token = chat_tokens.im_start;
     info.im_end_token = chat_tokens.im_end;
     // The running binary names the commit it was built from, so an operator

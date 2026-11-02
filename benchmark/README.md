@@ -362,8 +362,10 @@ body 必须进入 token 解析（→ 400 `invalid tokens`），另外单独发�
 在 gate 上成立。`/model` 的 `build` block（`commit` / `dirty`）断言与 harness 对该 binary 文件本身
 测得的 `server_build` 一致——外部 client 无法看到 server 的 binary，这是唯一能从 HTTP 侧确认
 「这个 commit 在服务」的信号。chat leg 断言 `/model.chat` 的 `im_start_token` / `im_end_token` 落在
-`[0, vocab_size)` 内（-1 表示该模型无 chat 面，必须成对）——放不进 vocab 的 id 会让
-client 渲染出的每个 chat 请求都过不了校验。
+`[0, vocab_size)` 内且互不相等（-1 表示该模型无 chat 面，必须成对）——放不进 vocab
+的 id 会让 client 渲染出的每个 chat 请求都过不了校验，而 server 侧从 vocab 只解析出一个
+分隔符时不发布半个 pair（`resolve_chat_tokens` 报 `-1` 对并在启动时 warning），
+所以这条 leg 钉的是"要么成对可用、要么明确没有"。
 live-snapshot leg 起一条 generation，在它运行期间经**同一条连接**反复读 `/stats`，
 直到响应可读或到 2 s 上限。deficit（task 不在任何 bucket）零容忍；surplus
 （outcome 已写、`active` 未减，task 短暂被计两次）只记录、不判失败——它是

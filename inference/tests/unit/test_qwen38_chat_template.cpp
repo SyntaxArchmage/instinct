@@ -5,10 +5,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using instinct::models::qwen38::ChatMessage;
@@ -66,6 +68,53 @@ std::uint64_t fnv1a64(std::string_view text) {
     return hash;
 }
 
+// A vocab with only one of the two literals must yield the sentinel pair, not
+// the one id that was found: half a pair renders a turn nothing can close.
+void check_half_configured_vocab() {
+    for (const std::string_view present : {kImStartLiteral, kImEndLiteral}) {
+        instinct::loader::GgufModel model;
+        instinct::loader::GgufValue vocab;
+        vocab.type = instinct::loader::GgufType::Array;
+        for (const std::string_view text : {std::string_view("token"), present}) {
+            instinct::loader::GgufValue element;
+            element.type = instinct::loader::GgufType::String;
+            element.text = std::string(text);
+            vocab.array.push_back(std::move(element));
+        }
+        model.metadata["tokenizer.ggml.tokens"] = std::move(vocab);
+
+        ChatTokens tokens;
+        CHECK(resolve_chat_tokens(model, &tokens) == 1);
+        CHECK(tokens.im_start == -1);
+        CHECK(tokens.im_end == -1);
+    }
+
+    // A duplicated literal must not pass as a complete pair: the scan looks
+    // for one of each, not for two matches.
+    instinct::loader::GgufModel duplicated;
+    instinct::loader::GgufValue vocab;
+    vocab.type = instinct::loader::GgufType::Array;
+    for (const std::string_view text : {std::string_view(kImStartLiteral),
+                                        std::string_view(kImStartLiteral)}) {
+        instinct::loader::GgufValue element;
+        element.type = instinct::loader::GgufType::String;
+        element.text = std::string(text);
+        vocab.array.push_back(std::move(element));
+    }
+    duplicated.metadata["tokenizer.ggml.tokens"] = std::move(vocab);
+    ChatTokens tokens;
+    CHECK(resolve_chat_tokens(duplicated, &tokens) == 1);
+    CHECK(tokens.im_start == -1);
+    CHECK(tokens.im_end == -1);
+
+    // A vocab with no usable array is the "no chat surface" case, not a half
+    // pair; it reports the same sentinel pair.
+    instinct::loader::GgufModel absent;
+    CHECK(resolve_chat_tokens(absent, &tokens) == 0);
+    CHECK(tokens.im_start == -1);
+    CHECK(tokens.im_end == -1);
+}
+
 // The delimiters resolved from a real vocab must address the same literals the
 // renderer emits; a drift here means /model would report ids for a different
 // template.
@@ -110,6 +159,7 @@ void check_template_pin() {
 
 int main() {
     try {
+        check_half_configured_vocab();
         check_chat_tokens();
         const ChatOptions defaults;
         // With no system message the default xhigh instructions still form one.

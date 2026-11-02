@@ -24,9 +24,10 @@ struct ChatTokens {
 inline constexpr std::string_view kImStartLiteral = "<|im_start|>";
 inline constexpr std::string_view kImEndLiteral = "<|im_end|>";
 
-// Resolves both delimiters in one pass over the model's GGUF vocab. Absent
-// tokens stay -1; the return value is how many were found, so a model whose
-// vocab has only one literal can be reported rather than half-configured.
+// Resolves both delimiters in one pass over the model's GGUF vocab. The pair
+// is all-or-nothing: when only one literal is present the struct keeps the
+// sentinel pair and the return value says how many were found, so a caller can
+// warn about a half-configured vocab without ever publishing half a pair.
 int resolve_chat_tokens(const instinct::loader::GgufModel& model,
                         ChatTokens* tokens);
 

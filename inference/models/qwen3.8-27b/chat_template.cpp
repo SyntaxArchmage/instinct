@@ -131,23 +131,27 @@ std::optional<std::string> render_chat(
 int resolve_chat_tokens(const instinct::loader::GgufModel& model,
                         ChatTokens* tokens) {
     const auto* vocab = model.find("tokenizer.ggml.tokens");
-    tokens->im_start = -1;
-    tokens->im_end = -1;
-    if (vocab == nullptr || vocab->type != instinct::loader::GgufType::Array) {
-        return 0;
-    }
-    int found = 0;
-    for (std::size_t index = 0; index < vocab->array.size() && found < 2;
-         ++index) {
-        const std::string& text = vocab->array[index].text;
-        if (text == kImStartLiteral) {
-            tokens->im_start = static_cast<std::int32_t>(index);
-            ++found;
-        } else if (text == kImEndLiteral) {
-            tokens->im_end = static_cast<std::int32_t>(index);
-            ++found;
+    std::int32_t start = -1;
+    std::int32_t end = -1;
+    if (vocab != nullptr && vocab->type == instinct::loader::GgufType::Array) {
+        // Stops at the first occurrence of each literal, so a duplicated
+        // literal early in the vocab cannot hide the other one behind it.
+        for (std::size_t index = 0;
+             index < vocab->array.size() && (start < 0 || end < 0); ++index) {
+            const std::string& text = vocab->array[index].text;
+            if (start < 0 && text == kImStartLiteral) {
+                start = static_cast<std::int32_t>(index);
+            } else if (end < 0 && text == kImEndLiteral) {
+                end = static_cast<std::int32_t>(index);
+            }
         }
     }
+    // The pair is reported whole or not at all: one delimiter can render a
+    // chat request but cannot end the turn it opens, so a client given the
+    // single id it found would send a request the renderer never produces.
+    const int found = (start >= 0 ? 1 : 0) + (end >= 0 ? 1 : 0);
+    tokens->im_start = found == 2 ? start : -1;
+    tokens->im_end = found == 2 ? end : -1;
     return found;
 }
 
