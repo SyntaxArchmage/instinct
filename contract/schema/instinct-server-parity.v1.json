@@ -199,11 +199,17 @@
     "disconnect": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["status", "saw_event", "finish_reason", "stats"],
+      "required": ["status", "saw_event", "finish_reason", "prompt_n",
+                   "cache_n", "reused_tokens", "reuse_accounted", "stats"],
+      "description": "A client that vanished mid-stream. Its terminal event still carries the request's prompt account, so the leg holds it to the cache like the deadline probes do: the prompt whole or 0 + 0, and a reported hit equal to the reuse the probe's own window moved.",
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "saw_event": {"type": "boolean"},
         "finish_reason": {"type": ["string", "null"]},
+        "prompt_n": {"type": ["integer", "null"]},
+        "cache_n": {"type": ["integer", "null"]},
+        "reused_tokens": {"type": "integer"},
+        "reuse_accounted": {"type": "boolean"},
         "stats": {
           "type": "object",
           "additionalProperties": false,

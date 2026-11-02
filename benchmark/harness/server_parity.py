@@ -751,16 +751,24 @@ def stream_frame_probe(port: int, tokens_csv: str,
     return result, passed
 
 
-def sse_tokens(received: bytes) -> list[int]:
-    """The token IDs a streamed /generate reported, in emission order."""
-    tokens: list[int] = []
+def sse_events(received: bytes) -> list[dict]:
+    """Every SSE event payload in a buffered response, in emission order.
+
+    One parsing rule for the legs that read a stream as bytes rather than
+    through `bench.http_sse` (a half-closed connection cannot use urllib).
+    """
+    events = []
     for line in received.splitlines():
         if not line.startswith(b"data:"):
             continue
-        payload = bench.parse_json_body(line[5:].strip(), "SSE event")
-        if "token" in payload:
-            tokens.append(payload["token"])
-    return tokens
+        events.append(bench.parse_json_body(line[5:].strip(), "SSE event"))
+    return events
+
+
+def sse_tokens(received: bytes) -> list[int]:
+    """The token IDs a streamed /generate reported, in emission order."""
+    return [event["token"] for event in sse_events(received)
+            if "token" in event]
 
 
 def interleaving_probe(port: int, long_csv: str, short_csv: str,
@@ -1571,16 +1579,21 @@ def read_socket(sock: socket.socket, until: bytes | None = None) -> bytes:
     return received
 
 
+def sse_finish_event(received: bytes) -> dict:
+    """The last SSE event that reports a finish reason, with its `timings`.
+
+    A stream's terminal event carries the request's finish reason and prompt
+    account together, so a leg that reads a cancelled stream can check both
+    without parsing the frame twice.
+    """
+    finishing = [event for event in sse_events(received)
+                 if "finish_reason" in event]
+    return finishing[-1] if finishing else {}
+
+
 def sse_finish(received: bytes) -> str | None:
     """Finish reason from the last SSE event that reports one."""
-    finish = None
-    for line in received.splitlines():
-        if not line.startswith(b"data:"):
-            continue
-        payload = bench.parse_json_body(line[5:].strip(), "SSE event")
-        if "finish_reason" in payload:
-            finish = payload["finish_reason"]
-    return finish
+    return sse_finish_event(received).get("finish_reason")
 
 
 def json_finish_body(received: bytes) -> dict:
@@ -1605,7 +1618,8 @@ def disconnect_probe(port: int, tokens_csv: str, timeout_s: float) -> dict:
 
     After the first event the write half is shut down while the read half
     stays open, so the server can only notice through peer_gone (not through
-    a failed write).
+    a failed write). The terminal event still carries the request's prompt
+    account, which is what `evaluate_disconnect` holds to the cache.
     """
     body = bench.parity_generate_body(tokens_csv, DISCONNECT_MAX_NEW_TOKENS,
                                       stream=True)
@@ -1614,7 +1628,9 @@ def disconnect_probe(port: int, tokens_csv: str, timeout_s: float) -> dict:
         saw_event = b"data:" in received
         sock.shutdown(socket.SHUT_WR)
         received += read_socket(sock)
-    return {"saw_event": saw_event, "finish_reason": sse_finish(received)}
+    finish = sse_finish_event(received)
+    return {"saw_event": saw_event, "finish_reason": finish.get("finish_reason"),
+            "timings": finish.get("timings") or {}}
 
 
 # A long enough non-stream generation that the FIFO head is still running while
@@ -2140,23 +2156,37 @@ def evaluate_abandon(probe: dict, stats_before: dict,
     }, passed
 
 
-def evaluate_disconnect(probe: dict, stats_before: dict,
+def evaluate_disconnect(probe: dict, prompt_tokens: int, reused: int,
+                        stats_before: dict,
                         stats_after: dict) -> tuple[dict, bool]:
-    # The peer vanished mid-generation: the task started and was cancelled,
-    # not completed, and it was never queued long enough to be abandoned. The
-    # cancelled finish event proves the server noticed via peer_gone while the
-    # client was still reading.
+    """A client that vanished mid-stream, and the prompt the server still owes.
+
+    The peer vanished mid-generation: the task started and was cancelled, not
+    completed, and it was never queued long enough to be abandoned. The
+    cancelled finish event proves the server noticed via peer_gone while the
+    client was still reading; its account proves the request reported the
+    prompt it was given -- and, because it replays the cached parity prompt,
+    that a reported hit is the reuse this request's own window moved.
+    """
+    timings = probe["timings"]
+    accounted = bench.reuse_accounted(timings.get("prompt_n"),
+                                      timings.get("cache_n"),
+                                      prompt_tokens, reused)
     stats, stats_passed = stats_record(
         stats_before, stats_after,
         {"cancelled": 1, "generations": 1, "completed": 0,
          "queue_abandoned": 0})
     passed = (probe["saw_event"]
               and probe["finish_reason"] == "cancelled"
-              and stats_passed)
+              and accounted and stats_passed)
     return {
         "status": "pass" if passed else "fail",
         "saw_event": probe["saw_event"],
         "finish_reason": probe["finish_reason"],
+        "prompt_n": timings.get("prompt_n"),
+        "cache_n": timings.get("cache_n"),
+        "reused_tokens": reused,
+        "reuse_accounted": accounted,
         "stats": stats,
     }, passed
 
@@ -2979,8 +3009,12 @@ def main(argv=None) -> int:
                 port, tokens_csv, args.request_timeout_s)
             disconnect_stats = wait_counter(
                 port, timeout_stats, "cancelled", 1, args.request_timeout_s)
+            disconnect_reused = (
+                disconnect_stats["prefill_cache_reused_tokens"]
+                - timeout_stats["prefill_cache_reused_tokens"])
             disconnect_result, disconnect_passed = evaluate_disconnect(
-                disconnect, timeout_stats, disconnect_stats)
+                disconnect, len(tokens), disconnect_reused,
+                timeout_stats, disconnect_stats)
             # A queued request only becomes an abandon if the executor is busy
             # right up to the pop; run it after every other probe.
             abandon = abandon_probe(port, tokens_csv, args.request_timeout_s,
@@ -3201,7 +3235,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v41",
+            "schema": "instinct-server-parity.v42",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -3317,7 +3351,8 @@ def main(argv=None) -> int:
               f"+{case['cache_n']} {case['status']}")
     print(f"  disconnect: saw_event={disconnect_result['saw_event']} "
           f"finish={disconnect_result['finish_reason']} "
-          f"{disconnect_result['status']}")
+          f"prompt {disconnect_result['prompt_n']}"
+          f"+{disconnect_result['cache_n']} {disconnect_result['status']}")
     print(f"  abandon: "
           f"abandoned={abandon_result['stats']['queue_abandoned_delta']} "
           f"finish={abandon_result['blocker_finish']} "

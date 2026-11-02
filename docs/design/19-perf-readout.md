@@ -247,7 +247,9 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   4K prefill 中途取消由 `/generate` probes 覆盖。probe 的 cache
   影响不计入前面的 cache 断言。再做一次 client-disconnect probe：SSE 读到第一个
   token 后 `shutdown(SHUT_WR)` 并读到 EOF，断言最后 finish 为 cancelled、
-  `/stats` 的 cancelled +1、generations +1、completed 0。最后跑 queue-abandon
+  `/stats` 的 cancelled +1、generations +1、completed 0；它的 terminal event 同样
+  带 prompt 记账，按 [16](16-serving-session.md) 的 `reuse_accounted` 核对。最后跑
+  queue-abandon
   probe：blocker 占住 executor，第二个请求入队并确认已 admission 后关闭客户端，
   断言 requests +2、queue_abandoned +1、generations +1、completed +1、
   cancelled 0（排队的 task 被跳过，未执行）。

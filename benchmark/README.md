@@ -508,7 +508,9 @@ control 回放 cache 过的 parity prompt 并正常完成，按与其他腿相�
 验证的是 `/score` 的 cancelled 响应契约与 telemetry。probe 的 cache
 影响不进入前面逐请求的 cache 计数。另做一次 client-disconnect probe：SSE 读到
 第一个 token 后 `shutdown(SHUT_WR)` 并继续读到 EOF，断言最后的 finish 为
-`cancelled`、`/stats` 的 `cancelled +1`、`generations +1`、`completed 0`。
+`cancelled`、`/stats` 的 `cancelled +1`、`generations +1`、`completed 0`；它的
+terminal event 仍带 prompt 记账，因此按 deadline probe 同一条 `reuse_accounted`
+核对（prompt 整条或 `0 + 0`，且报出的 hit 等于该 probe 自己窗口的 reuse delta）。
 最后跑 queue-abandon probe：先发一个 64-token 的 blocker 占住 executor，等
 `generations` 前进后把第二个请求入队，等 `requests` 前进（已 admission）再关闭
 客户端；断言 `requests +2`、`queue_abandoned +1`、`generations +1`、

@@ -800,7 +800,8 @@ class DisconnectProbeTest(unittest.TestCase):
     def test_half_close_reads_cancelled_finish(self):
         fake = FakeSocket([
             b"HTTP/1.1 200 OK\r\n\r\n" + b'data: {"token":1}\n\n',
-            b'data: {"finish_reason":"cancelled","timings":{}}\n\n',
+            b'data: {"finish_reason":"cancelled","timings":'
+            b'{"prompt_n":0,"cache_n":64}}\n\n',
             b"",
         ])
         with mock.patch.object(server_parity.socket, "create_connection",
@@ -808,6 +809,9 @@ class DisconnectProbeTest(unittest.TestCase):
             probe = server_parity.disconnect_probe(18181, "1,2", 5.0)
         self.assertTrue(probe["saw_event"])
         self.assertEqual(probe["finish_reason"], "cancelled")
+        # The terminal event's account travels with the probe, so the leg can
+        # hold it to the cache instead of dropping it.
+        self.assertEqual(probe["timings"], {"prompt_n": 0, "cache_n": 64})
         self.assertEqual(fake.shutdown_how, server_parity.socket.SHUT_WR)
         self.assertTrue(fake.closed)
         self.assertIn(b"stream=1", fake.sent)
@@ -817,40 +821,62 @@ class DisconnectProbeTest(unittest.TestCase):
 class EvaluateDisconnectTest(unittest.TestCase):
     BEFORE = {"cancelled": 0, "generations": 0, "completed": 0,
               "queue_abandoned": 0}
-    PROBE = {"saw_event": True, "finish_reason": "cancelled"}
+    PROBE = {"saw_event": True, "finish_reason": "cancelled",
+             "timings": {"prompt_n": 0, "cache_n": 64}}
+    PROMPT = 64
 
     def after(self, **changes):
         stats = dict(self.BEFORE, cancelled=1, generations=1)
         stats.update(changes)
         return stats
 
+    def evaluate(self, probe=None, reused=None, after=None):
+        probe = probe or self.PROBE
+        return server_parity.evaluate_disconnect(
+            probe, self.PROMPT,
+            probe["timings"]["cache_n"] if reused is None else reused,
+            self.BEFORE, after or self.after())
+
     def test_cancelled_after_peer_close_passes(self):
-        result, passed = server_parity.evaluate_disconnect(
-            self.PROBE, self.BEFORE, self.after())
+        result, passed = self.evaluate()
         self.assertTrue(passed)
         self.assertEqual(result["stats"]["cancelled_delta"], 1)
         self.assertEqual(result["finish_reason"], "cancelled")
 
     def test_no_event_fails(self):
-        _, passed = server_parity.evaluate_disconnect(
-            {"saw_event": False, "finish_reason": "cancelled"},
-            self.BEFORE, self.after())
+        _, passed = self.evaluate(dict(self.PROBE, saw_event=False))
         self.assertFalse(passed)
 
     def test_completed_finish_fails(self):
-        _, passed = server_parity.evaluate_disconnect(
-            {"saw_event": True, "finish_reason": "max_tokens"},
-            self.BEFORE, self.after())
+        _, passed = self.evaluate(dict(self.PROBE, finish_reason="max_tokens"))
         self.assertFalse(passed)
 
+    def test_a_partial_prompt_account_fails(self):
+        # The stream was cancelled after its prompt, so the account must be
+        # the whole prompt; half of it is a count nothing justifies.
+        _, passed = self.evaluate(dict(
+            self.PROBE, timings={"prompt_n": 32, "cache_n": 0}))
+        self.assertFalse(passed)
+
+    def test_a_reported_hit_must_match_the_window(self):
+        _, passed = self.evaluate(reused=0)
+        self.assertFalse(passed)
+
+    def test_a_cancelled_prompt_may_report_nothing(self):
+        # Client gone before the prompt finished: 0 + 0 is the only other
+        # honest shape, and it has no cache share to compare.
+        result, passed = self.evaluate(
+            dict(self.PROBE, timings={"prompt_n": 0, "cache_n": 0}),
+            reused=0)
+        self.assertTrue(passed)
+        self.assertTrue(result["reuse_accounted"])
+
     def test_completed_generation_fails(self):
-        _, passed = server_parity.evaluate_disconnect(
-            self.PROBE, self.BEFORE, self.after(completed=1))
+        _, passed = self.evaluate(after=self.after(completed=1))
         self.assertFalse(passed)
 
     def test_queued_abandon_fails(self):
-        _, passed = server_parity.evaluate_disconnect(
-            self.PROBE, self.BEFORE, self.after(queue_abandoned=1))
+        _, passed = self.evaluate(after=self.after(queue_abandoned=1))
         self.assertFalse(passed)
 
 

@@ -366,6 +366,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     部分覆盖、可能在 prefill 中途取消；`/score` 的 cancelled 可能停在 prompt 阶段
     （`0 + 0`）或停在打分阶段（整条 prompt 已 adopt）。两条 positive control 正常
     完成，所以它们仍走更强的 `reuse_covered`，各自一个窗口。
+    `/generate` 的 client-disconnect 腿同理：半关闭后收到的 terminal event 仍带
+    request-level `timings`，所以它按 `reuse_accounted` 核对——断连可能发生在 prompt
+    喂完前后，两种形状都必须成立，而报出的 hit 仍须等于该 probe 窗口的 reuse。
   - `n>1` 的 `timings` 是 request-level 总和，不是第一个 sample 的值：`prompt_n +
     cache_n` 覆盖 prompt **一次**（不是每 sample 一次），`predicted_n` 是各 sample
     生成数之和。gate 的 samples leg 因此同时断言 token 流与这两个求和——只看 token

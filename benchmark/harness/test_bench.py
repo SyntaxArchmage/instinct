@@ -212,7 +212,7 @@ def make_server_artifact(**overrides):
     """The smallest readout the server parity contract accepts."""
     reply = {"status": 200, "finish_reason": "max_tokens"}
     artifact = {
-        "schema": "instinct-server-parity.v41",
+        "schema": "instinct-server-parity.v42",
         "created_at": "2026-10-30T00:00:00Z",
         "code": make_code(),
         "model": {"path": "model.gguf", "sha256": "d" * 64},
@@ -298,6 +298,8 @@ def make_server_artifact(**overrides):
         },
         "disconnect": {
             "status": "pass", "saw_event": True, "finish_reason": "cancelled",
+            "prompt_n": 0, "cache_n": 64, "reused_tokens": 64,
+            "reuse_accounted": True,
             "stats": {"status": "pass", "cancelled_delta": 1,
                       "completed_delta": 0, "generations_delta": 1,
                       "queue_abandoned_delta": 0},
