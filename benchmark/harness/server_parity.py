@@ -401,6 +401,17 @@ def parse_metrics(text: str) -> tuple[dict, list[str]]:
     return samples, errors
 
 
+def steps_covered(decode_steps, tokens) -> bool:
+    """The response's decode counter matches the tokens it returned.
+
+    The terminal token is sampled from the current logits, not decoded, so a
+    completed stream forwarded one step per token but the last. A server that
+    reports its budget instead describes decodes it never ran, which a
+    benchmark would read as cheaper work than really happened.
+    """
+    return isinstance(decode_steps, int) and decode_steps == len(tokens) - 1
+
+
 def prompt_covered(prompt_n, cache_n, prompt_tokens: int) -> bool:
     """Every prompt token was either forwarded or reused from the cache.
 
@@ -525,10 +536,15 @@ def keepalive_probe(port: int, tokens_csv: str,
 
 
 class GenerateSummary(NamedTuple):
-    """Non-stream /generate response: tokens plus finish reason."""
+    """One /generate response: tokens, finish reason, and its `timings`."""
 
     tokens: list[int]
     finish_reason: str
+    # What the response claims the engine forwarded. On plain transports this
+    # is decode steps; on speculative ones it is draft attempts, so the two are
+    # reported together and each compared with its own unit.
+    decode_steps: int | None = None
+    speculative_drafts: int | None = None
 
 
 def server_model_info(port: int, timeout_s: float) -> dict:
@@ -1026,10 +1042,15 @@ def server_generation(port: int, tokens_csv: str, max_new_tokens: int,
     if stream:
         result = bench.instinct_stream(
             f"http://127.0.0.1:{port}/generate", timeout_s, body)
-        return GenerateSummary(result.tokens, result.finish_reason)
+        return GenerateSummary(result.tokens, result.finish_reason,
+                               result.timings.get("decode_steps"),
+                               result.speculative_drafts)
     _, payload = bench.http_json(
         f"http://127.0.0.1:{port}/generate", timeout_s, body)
-    return GenerateSummary(payload["tokens"], payload["finish_reason"])
+    timings = payload.get("timings") or {}
+    return GenerateSummary(payload["tokens"], payload["finish_reason"],
+                           timings.get("decode_steps"),
+                           payload.get("speculative_drafts"))
 
 
 # (readout key, use_stop, use_eos, expected finish reason). The last greedy
@@ -1064,18 +1085,26 @@ def evaluate_termination(results: dict[str, GenerateSummary],
                          expected_tokens: list[int]) -> tuple[dict, bool]:
     cases = {}
     passed = True
-    for transport, _, _ in TERMINATION_TRANSPORTS:
+    for transport, _, speculative in TERMINATION_TRANSPORTS:
         for case, _, _, expected_finish in TERMINATION_CASES:
             key = f"{transport}/{case}"
             result = results[key]
+            # A plain transport counts decoded tokens; speculative decode
+            # counts draft attempts, which the response reports separately, so
+            # each counter is checked against its own unit rather than skipped.
+            steps_ok = (result.decode_steps == result.speculative_drafts
+                        if speculative
+                        else steps_covered(result.decode_steps, result.tokens))
             case_passed = (result.tokens == expected_tokens
-                           and result.finish_reason == expected_finish)
+                           and result.finish_reason == expected_finish
+                           and steps_ok)
             passed = passed and case_passed
             cases[key] = {
                 "status": "pass" if case_passed else "fail",
                 "tokens": result.tokens,
                 "finish_reason": result.finish_reason,
                 "expected_finish_reason": expected_finish,
+                "decode_steps": result.decode_steps,
             }
     return {"status": "pass" if passed else "fail",
             "expected_tokens": expected_tokens, "cases": cases}, passed

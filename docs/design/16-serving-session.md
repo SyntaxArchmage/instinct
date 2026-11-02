@@ -296,7 +296,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     decode step 时间之和；两者都不含 callback、SSE 写与 queue wait。
   - `predicted_n` 是各 sample 生成 token 数之和；`decode_steps` 是 decode 期间的
     model forward iteration 数（正常结束的最后一个采样 token 不计；speculative 一次
-    verify 记 1 step，即使内部跑了 MTP + 2-token verify）。
+    verify 记 1 step，即使内部跑了 MTP + 2-token verify）。非 speculative 的流提前停止
+    时恒有 `decode_steps = predicted_n - 1`；gate 的 termination leg 断言的正是这一条，
+    报满预算的 response 会被判失败。speculative 的 `decode_steps` 是 draft attempt
+    数，gate 改为断言它等于同一 response 的 `speculative_drafts`，而不是跳过。
   - exact hit 时本实现直接 clone prompt logits，因此 `cache_n = prompt_tokens`、
     `prompt_n = 0`；llama.cpp 会重算最后一个 token（`cache_n = N-1`、`prompt_n = 1`），
     数值会差 1。

@@ -351,7 +351,11 @@ pass。suite entry 的 `cache`（`tokens` / `entries`）显式启用 server prom
 `eos` / `stop-eos` 三条 termination 请求：target 取 greedy prefix 的第 3 个
 token（不足则取最后一个），`stop` 用 `sentinel,target` 两元素列表（sentinel
 不在 prefix 中），期望流等于 CLI 的同一 prefix，`finish_reason` 为
-`stop` / `eos` / `eos`（同一 token 同时命中时 EOS 优先）。同一 server 还跑
+`stop` / `eos` / `eos`（同一 token 同时命中时 EOS 优先），并要求 response 里的
+`decode_steps` 等于 `tokens - 1`：提前停止的流没有跑满预算，报满预算就是在描述
+engine 从未执行的 decode。speculative 两条腿的 `decode_steps` 口径是 draft attempt，
+不是 decode token，所以改为断言它等于同一 response 的 `speculative_drafts`——半张
+矩阵不该因为单位不同就完全不查。同一 server 还跑
 error contract：`POST /health|/model|/stats|/metrics` → 405、未知路径 → 404，
 以及 `n>16`、`n>1`+`stream`、非 greedy `speculative`、越界 `logit_bias`/`stop`/
 `eos`、context 超限、`/score` continuation 超限等非法请求 → 400。body 上限跟随模型

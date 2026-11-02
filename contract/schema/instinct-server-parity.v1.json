@@ -590,12 +590,16 @@
             "type": "object",
             "additionalProperties": false,
             "required": ["status", "tokens", "finish_reason",
-                         "expected_finish_reason"],
+                         "expected_finish_reason", "decode_steps"],
             "properties": {
               "status": {"$ref": "#/definitions/status"},
               "tokens": {"$ref": "#/definitions/tokens"},
               "finish_reason": {"type": ["string", "null"]},
-              "expected_finish_reason": {"type": "string"}
+              "expected_finish_reason": {"type": "string"},
+              "decode_steps": {
+                "type": ["integer", "null"],
+                "description": "the response's own decode counter: a stream that stopped early must not report the full budget. On speculative transports it counts draft attempts, so it is compared with the response's speculative_drafts instead of the token count"
+              }
             }
           }
         }

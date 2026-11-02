@@ -237,17 +237,38 @@ class TerminationRequestsTest(unittest.TestCase):
         self.assertEqual(request.call_args_list[0].args[2], 3)
 
 
+# The finish reason each termination case must report; EOS wins when the same
+# token is both. Shared so a new case cannot be added to one test only.
+TERMINATION_FINISH = {"stop": "stop", "eos": "eos", "stop-eos": "eos"}
+
+
+def termination_results(tokens, finish=None, decode_steps=None):
+    """One summary per (transport, case), with counters valid by construction.
+
+    Plain transports report one decode step per returned token but the
+    terminal one; speculative transports report draft attempts, so their
+    counter is its own value and must equal `speculative_drafts`.
+    """
+    finish = dict(TERMINATION_FINISH, **(finish or {}))
+    results = {}
+    for transport, _, speculative in server_parity.TERMINATION_TRANSPORTS:
+        steps = decode_steps
+        if steps is None:
+            steps = len(tokens) - 1
+        drafts = steps if speculative else None
+        for case, reason in finish.items():
+            results[f"{transport}/{case}"] = server_parity.GenerateSummary(
+                list(tokens), reason, steps if not speculative else drafts,
+                drafts)
+    return results
+
+
 class EvaluateTerminationTest(unittest.TestCase):
     def make(self, stop_finish="stop", eos_finish="eos",
              stop_eos_finish="eos", tokens=(4, 5, 7)):
-        return {
-            f"{transport}/{case}": server_parity.GenerateSummary(
-                list(tokens),
-                {"stop": stop_finish, "eos": eos_finish,
-                 "stop-eos": stop_eos_finish}[case])
-            for transport, _, _ in server_parity.TERMINATION_TRANSPORTS
-            for case in ("stop", "eos", "stop-eos")
-        }
+        return termination_results(
+            tokens, {"stop": stop_finish, "eos": eos_finish,
+                     "stop-eos": stop_eos_finish})
 
     def test_all_cases_match(self):
         result, passed = server_parity.evaluate_termination(
@@ -1484,6 +1505,60 @@ class EvaluateErrorsTest(unittest.TestCase):
         self.assertEqual(result["cases"]["b"]["status"], "fail")
         self.assertEqual(result["cases"]["c"]["status"], "fail")
         self.assertEqual(result["cases"]["b"]["body"], "something else")
+
+
+class EvaluateTerminationStepsTest(unittest.TestCase):
+    """The response's decode counter must match the tokens it returned."""
+
+    TOKENS = [1, 2, 3]
+
+    def test_three_tokens_mean_two_decode_steps(self):
+        result, passed = server_parity.evaluate_termination(
+            termination_results(self.TOKENS), self.TOKENS)
+        self.assertTrue(passed)
+        self.assertEqual(result["cases"]["stream/stop"]["decode_steps"], 2)
+
+    def test_a_full_budget_report_fails(self):
+        # The terminal token is sampled, not decoded: reporting the budget
+        # would describe one decode the engine never ran.
+        result, passed = server_parity.evaluate_termination(
+            termination_results(self.TOKENS, decode_steps=3), self.TOKENS)
+        self.assertFalse(passed)
+        self.assertEqual(result["cases"]["stream/stop"]["status"], "fail")
+
+    def test_a_missing_counter_fails(self):
+        # `timings` is part of every response; dropping the counter is a
+        # violation, not something to skip the comparison for.
+        results = {
+            key: server_parity.GenerateSummary(list(self.TOKENS), reason)
+            for key, reason in ((f"{t}/{c}", r) for t, _, _ in
+                                server_parity.TERMINATION_TRANSPORTS
+                                for c, r in TERMINATION_FINISH.items())}
+        _, passed = server_parity.evaluate_termination(results, self.TOKENS)
+        self.assertFalse(passed)
+
+    def test_speculative_counts_its_own_drafts(self):
+        # Speculative decode reports draft attempts, and the response carries
+        # that counter separately; the two must agree.
+        results = termination_results(self.TOKENS, decode_steps=0)
+        results["speculative/stop"] = server_parity.GenerateSummary(
+            list(self.TOKENS), "stop", 5, 4)
+        _, passed = server_parity.evaluate_termination(results, self.TOKENS)
+        self.assertFalse(passed)
+
+    def test_speculative_agreement_passes(self):
+        # A different unit is fine as long as the response agrees with itself:
+        # plain transports still match their tokens, speculative ones match
+        # their own draft counter.
+        results = {}
+        for transport, _, speculative in server_parity.TERMINATION_TRANSPORTS:
+            steps = 5 if speculative else len(self.TOKENS) - 1
+            for case, reason in TERMINATION_FINISH.items():
+                results[f"{transport}/{case}"] = server_parity.GenerateSummary(
+                    list(self.TOKENS), reason, steps,
+                    steps if speculative else None)
+        _, passed = server_parity.evaluate_termination(results, self.TOKENS)
+        self.assertTrue(passed)
 
 
 class EvaluateSamplesTest(unittest.TestCase):
