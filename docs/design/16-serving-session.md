@@ -300,6 +300,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     时恒有 `decode_steps = predicted_n - 1`；gate 的 termination leg 断言的正是这一条，
     报满预算的 response 会被判失败。speculative 的 `decode_steps` 是 draft attempt
     数，gate 改为断言它等于同一 response 的 `speculative_drafts`，而不是跳过。
+    四条 transport 的 `transports` leg 跑满预算（`eos=-1`），所以同一条规则在那里
+    也可判：`decode_steps` 由 token 流决定，`decode_steps_covered` 记的就是它。
+    termination leg 只覆盖提前停止的一半；没有这一条，满预算那一半可以报任意数字。
+    samples leg 的两组探针同样跑满预算，因此断言 `decode_steps` 等于各 sample
+    `len(tokens) - 1` 之和——弱化为 `0 <= decode_steps <= predicted_n` 会漏掉
+    少报。
   - exact hit 时本实现直接 clone prompt logits，因此 `cache_n = prompt_tokens`、
     `prompt_n = 0`；llama.cpp 会重算最后一个 token（`cache_n = N-1`、`prompt_n = 1`），
     数值会差 1。

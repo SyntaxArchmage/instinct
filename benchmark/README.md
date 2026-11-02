@@ -525,12 +525,15 @@ verdict 并入 `parity.json`（写出前与读取 `--parity` 时都按
 `contract/schema/readout-parity.v1.json` 校验），因此现有 `--parity` → gate →
 `record_run.py` 链路会消费它；CI 沿用 parity step 的 PR advisory / main blocking
 策略。readout 写 `status=pass|fail`、`transports`（四路各自 matched_prefix、
-token 流、speculative counters，以及 prompt 记账 `prompt_n + cache_n == prompt`，
+token 流、speculative counters，prompt 记账 `prompt_n + cache_n == prompt`，
 exact cache hit 为 `0 + N`；transports 与 samples 两条 leg 都读这两个字段，串行
-driver 一度全报 0 就是这样漏掉的）、`score.candidates`、`samples.candidates`
+driver 一度全报 0 就是这样漏掉的），以及四路各自的 `decode_steps_covered`：这些
+探针跑满预算，所以 `decode_steps` 由 token 流决定（termination leg 查的是提前停止的
+另一半，同一条规则）、`score.candidates`、`samples.candidates`
 （group sampling 每个 sample 的 actual/expected 与 matched_prefix，另记完整
 `config` recipe）与 `samples.timings` / `samples.top_k_control.timings`
-（request-level 记账：prompt 只算一次、predicted 是各 sample 之和）、`telemetry`（对账结果与 `/metrics` 校验的 errors）、
+（request-level 记账：prompt 只算一次、predicted 与 `decode_steps` 是各 sample 之和——
+每条 sample 的最后一枚 token 是采样不是 decode）、`telemetry`（对账结果与 `/metrics` 校验的 errors）、
 `shutdown`（信号时排队数、每条连接的 status/finish 与退出码）及 CLI 流，
 单独运行时 mismatch
 返回 `EXIT_REGRESSION`（1）。整份 readout 由

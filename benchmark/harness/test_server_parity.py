@@ -1682,8 +1682,12 @@ PROMPT_TOKENS = 4
 def transport_sample(tokens, *, prompt_n=PROMPT_TOKENS, cache_n=0,
                      drafts=None, accepted=None) -> server_parity.ServerSample:
     """One transport's answer to a PROMPT_TOKENS-token request: by default it
-    forwarded the whole prompt, which is what a complete leg reports."""
-    return server_parity.ServerSample(tokens, drafts, accepted, prompt_n, cache_n)
+    forwarded the whole prompt and reported a counter consistent with its own
+    tokens (or, when speculative, with its draft count), which is what a
+    complete leg reports."""
+    return server_parity.ServerSample(
+        tokens, drafts, accepted, prompt_n, cache_n,
+        len(tokens) - 1 if drafts is None else drafts)
 
 
 class EvaluateTransportsTest(unittest.TestCase):
@@ -1732,6 +1736,37 @@ class EvaluateTransportsTest(unittest.TestCase):
             self.assertFalse(passed, case)
             self.assertFalse(modes["nonstream"]["timings_covered"], case)
             self.assertEqual(modes["nonstream"]["status"], "fail", case)
+
+    def test_decode_counters_must_match_the_tokens(self):
+        # The terminal token is sampled, not decoded, so a transport that ran
+        # the full budget has decoded one token fewer than it returned. A
+        # reported count that disagrees in either direction is a lie the gate
+        # can catch here because the budget, unlike eos, is the harness's.
+        honest = transport_sample([1, 2, 3])
+        self.assertEqual(honest.decode_steps, 2)
+        for decode_steps in (3, 1, 0, None):  # over, under, absent
+            samples = {"nonstream": honest._replace(decode_steps=decode_steps)}
+            modes, passed = server_parity.evaluate_transports(
+                samples, [1, 2, 3], 3, set(), PROMPT_TOKENS)
+            self.assertFalse(passed, decode_steps)
+            self.assertFalse(modes["nonstream"]["decode_steps_covered"],
+                             decode_steps)
+            self.assertEqual(modes["nonstream"]["status"], "fail",
+                             decode_steps)
+
+    def test_a_drafted_answer_counts_its_own_attempts(self):
+        # Speculative decode packs several tokens per step, so the counter is
+        # not derivable from the stream; it must agree with the draft counter
+        # the same response reported.
+        honest = transport_sample([1, 2, 3], drafts=2, accepted=1)
+        self.assertEqual(honest.decode_steps, 2)
+        for decode_steps in (1, 3, None):
+            samples = {"speculative": honest._replace(decode_steps=decode_steps)}
+            modes, passed = server_parity.evaluate_transports(
+                samples, [1, 2, 3], 3, {"speculative"}, PROMPT_TOKENS)
+            self.assertFalse(passed, decode_steps)
+            self.assertFalse(modes["speculative"]["decode_steps_covered"],
+                             decode_steps)
 
     def test_an_exact_cache_hit_covers_the_prompt(self):
         samples = {"nonstream": transport_sample([1, 2, 3], prompt_n=0,

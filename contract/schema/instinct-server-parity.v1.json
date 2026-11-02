@@ -755,8 +755,8 @@
       "additionalProperties": false,
       "required": ["status", "matched_prefix", "tokens", "speculative_drafts",
                    "speculative_accepted", "prompt_n", "cache_n",
-                   "timings_covered"],
-      "description": "One transport's leg. `timings_covered` is the check, not the numbers: the response's prompt_n + cache_n must equal the prompt the request carried (0 + N on an exact cache hit), so a driver that stops reporting what it forwarded cannot pass as complete.",
+                   "timings_covered", "decode_steps", "decode_steps_covered"],
+      "description": "One transport's leg. `timings_covered` is the check, not the numbers: the response's prompt_n + cache_n must equal the prompt the request carried (0 + N on an exact cache hit), so a driver that stops reporting what it forwarded cannot pass as complete. `decode_steps_covered` is the same kind of check for the decode counter: these probes spend the full token budget, so the stream decides the count, and the terminal token is sampled rather than decoded. A speculative probe instead compares the count with its own speculative_drafts, since draft steps pack several tokens.",
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "matched_prefix": {"$ref": "#/definitions/count"},
@@ -768,7 +768,9 @@
         "speculative_accepted": {"type": ["integer", "null"]},
         "prompt_n": {"type": ["integer", "null"]},
         "cache_n": {"type": ["integer", "null"]},
-        "timings_covered": {"type": "boolean"}
+        "timings_covered": {"type": "boolean"},
+        "decode_steps": {"type": ["integer", "null"]},
+        "decode_steps_covered": {"type": "boolean"}
       }
     },
     "generation_case": {

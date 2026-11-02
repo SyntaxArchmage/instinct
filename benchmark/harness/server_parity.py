@@ -63,6 +63,10 @@ class ServerSample(NamedTuple):
     # cover is the same for every transport, so the evaluator is told it once.
     prompt_n: int | None = None
     cache_n: int | None = None
+    # What the response says the engine forwarded: decode steps on a plain
+    # transport, draft attempts on a speculative one. Each transport's probe
+    # runs the full token budget, so the plain value is decided by the tokens.
+    decode_steps: int | None = None
 
 
 def parse_vec(data: bytes, code: str, what: str) -> list:
@@ -191,12 +195,14 @@ def server_tokens(port: int, tokens_csv: str, max_new_tokens: int,
         return ServerSample(result.tokens, result.speculative_drafts,
                             result.speculative_accepted,
                             result.timings.get("prompt_n"),
-                            result.timings.get("cache_n"))
+                            result.timings.get("cache_n"),
+                            result.timings.get("decode_steps"))
     _, payload = bench.http_json(url, timeout_s, body)
     timings = payload.get("timings") or {}
     return ServerSample(payload["tokens"], payload.get("speculative_drafts"),
                         payload.get("speculative_accepted"),
-                        timings.get("prompt_n"), timings.get("cache_n"))
+                        timings.get("prompt_n"), timings.get("cache_n"),
+                        timings.get("decode_steps"))
 
 
 def score_request(port: int, tokens_csv: str,
@@ -401,14 +407,24 @@ def parse_metrics(text: str) -> tuple[dict, list[str]]:
     return samples, errors
 
 
-def steps_covered(decode_steps, tokens) -> bool:
-    """The response's decode counter matches the tokens it returned.
+def steps_covered(decode_steps, tokens, drafts=None,
+                  speculative: bool = False) -> bool:
+    """The response's decode counter agrees with the work it described.
 
     The terminal token is sampled from the current logits, not decoded, so a
     completed stream forwarded one step per token but the last. A server that
     reports its budget instead describes decodes it never ran, which a
     benchmark would read as cheaper work than really happened.
+
+    Speculative decode reports draft attempts instead, which the same response
+    counts separately; `speculative` selects that unit, and a response that
+    omits the count it was supposed to report fails rather than falling back
+    to the plain rule -- the two counters come from the same loop, so they can
+    only agree or be absent together.
     """
+    if speculative:
+        return (isinstance(decode_steps, int) and isinstance(drafts, int)
+                and decode_steps == drafts)
     return isinstance(decode_steps, int) and decode_steps == len(tokens) - 1
 
 
@@ -1089,12 +1105,8 @@ def evaluate_termination(results: dict[str, GenerateSummary],
         for case, _, _, expected_finish in TERMINATION_CASES:
             key = f"{transport}/{case}"
             result = results[key]
-            # A plain transport counts decoded tokens; speculative decode
-            # counts draft attempts, which the response reports separately, so
-            # each counter is checked against its own unit rather than skipped.
-            steps_ok = (result.decode_steps == result.speculative_drafts
-                        if speculative
-                        else steps_covered(result.decode_steps, result.tokens))
+            steps_ok = steps_covered(result.decode_steps, result.tokens,
+                                     result.speculative_drafts, speculative)
             case_passed = (result.tokens == expected_tokens
                            and result.finish_reason == expected_finish
                            and steps_ok)
@@ -2253,11 +2265,17 @@ def evaluate_samples(group: GroupSample, cli_streams: list[list[int]],
     # One prompt, n samples: the prompt is accounted once (a per-sample
     # prefill reports n times the prompt), and the predicted counters sum the
     # samples that ran.
+    #
+    # Each sample's last token ends its stream from the previous step's
+    # logits, so a sample that returned L tokens ran L - 1 steps and the
+    # request's counter is their sum. These probes run the full budget, so the
+    # counter is decided by the streams just as it is on the transports leg;
+    # a sample that never ran contributes neither tokens nor steps.
+    expected_steps = sum(max(len(stream) - 1, 0) for stream in group.streams)
     timings_passed = (prompt_covered(group.prompt_n, group.cache_n,
                                      prompt_tokens)
                       and group.predicted_n == counters
-                      and isinstance(group.decode_steps, int)
-                      and 0 <= group.decode_steps <= counters)
+                      and group.decode_steps == expected_steps)
     passed = passed and timings_passed
     return {
         "status": "pass" if passed else "fail",
@@ -2320,6 +2338,11 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
                         cli_stream: list[int], expected: int,
                         mtp_modes: set[str], prompt_tokens: int
                         ) -> tuple[dict, bool]:
+    """Every transport returns the reference stream and honest counters.
+
+    These probes run the full token budget, so the stream itself decides the
+    decode counter; see `steps_covered` for the rule.
+    """
     modes = {}
     passed = True
     for name, sample in server_samples.items():
@@ -2343,6 +2366,11 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
         cache_n = sample.cache_n
         timings_covered = prompt_covered(prompt_n, cache_n, prompt_tokens)
         mode_passed = mode_passed and timings_covered
+        # The transport asked for decides the counter's unit: a speculative
+        # request reports draft attempts, which the same response counts.
+        steps_ok = steps_covered(sample.decode_steps, sample.tokens,
+                                 sample.drafts, name in mtp_modes)
+        mode_passed = mode_passed and steps_ok
         passed = passed and mode_passed
         modes[name] = {
             "matched_prefix": prefix,
@@ -2353,6 +2381,8 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
             "prompt_n": prompt_n,
             "cache_n": cache_n,
             "timings_covered": timings_covered,
+            "decode_steps": sample.decode_steps,
+            "decode_steps_covered": steps_ok,
         }
     return modes, passed
 
@@ -2812,7 +2842,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v34",
+            "schema": "instinct-server-parity.v35",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
