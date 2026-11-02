@@ -1885,6 +1885,20 @@ def abandon_probe(port: int, tokens_csv: str, timeout_s: float,
     return {"blocker_finish": finish}
 
 
+def stats_around(port: int, timeout_s: float, previous: dict, request):
+    """Run one request between two /stats snapshots.
+
+    Returns what the request produced, the reuse its own cache lookup moved, and
+    the snapshot to hand the next call. Chaining the snapshots means a leg costs
+    one read per request rather than two.
+    """
+    result = request()
+    current = read_stats(port, timeout_s)
+    reused = (current["prefill_cache_reused_tokens"]
+              - previous["prefill_cache_reused_tokens"])
+    return result, reused, current
+
+
 def read_stats(port: int, timeout_s: float) -> dict:
     _, stats = bench.http_json(
         "http://127.0.0.1:%d/stats" % port, min(timeout_s, PROBE_TIMEOUT_S))
@@ -2322,7 +2336,8 @@ def evaluate_errors(results: list[dict]) -> tuple[dict, bool]:
 
 
 def evaluate_samples(group: GroupSample, cli_streams: list[list[int]],
-                     prompt_tokens: int) -> tuple[dict, bool]:
+                     prompt_tokens: int,
+                     reused: int) -> tuple[dict, bool]:
     """Sample streams against the CLI, and the group's request-level timings.
 
     A group is one request with one prompt. Tokens alone cannot catch a driver
@@ -2356,8 +2371,11 @@ def evaluate_samples(group: GroupSample, cli_streams: list[list[int]],
     # counter is decided by the streams just as it is on the transports leg;
     # a sample that never ran contributes neither tokens nor steps.
     expected_steps = sum(max(len(stream) - 1, 0) for stream in group.streams)
-    timings_passed = (prompt_covered(group.prompt_n, group.cache_n,
-                                     prompt_tokens)
+    # A group is one request: its prompt work is accounted once, and the reuse
+    # in that account must be what the request's own cache lookup moved.
+    reuse_ok = reuse_covered(group.prompt_n, group.cache_n, prompt_tokens,
+                             reused)
+    timings_passed = (reuse_ok
                       and group.predicted_n == counters
                       and group.decode_steps == expected_steps)
     passed = passed and timings_passed
@@ -2368,6 +2386,8 @@ def evaluate_samples(group: GroupSample, cli_streams: list[list[int]],
             "status": "pass" if timings_passed else "fail",
             "prompt_n": group.prompt_n,
             "cache_n": group.cache_n,
+            "reused_tokens": reused,
+            "reuse_covered": reuse_ok,
             "predicted_n": group.predicted_n,
             "decode_steps": group.decode_steps,
         },
@@ -2398,7 +2418,8 @@ def evaluate_scores(actual: list[float],
     }, passed
 
 
-def score_counters_covered(run: ScoreRun, prompt_tokens: int) -> bool:
+def score_counters_covered(run: ScoreRun, prompt_tokens: int,
+                           reused: int) -> bool:
     """A completed /score request accounted for the work it reported.
 
     The prompt is either forwarded or reused, never dropped -- the same rule
@@ -2415,7 +2436,7 @@ def score_counters_covered(run: ScoreRun, prompt_tokens: int) -> bool:
     # first token is scored from the prompt logits, so the rows fed through a
     # forward are the returned tokens minus one per continuation.
     forwarded = sum(max(len(logprobs) - 1, 0) for logprobs in run.logprobs)
-    return (prompt_covered(run.prompt_n, run.cache_n, prompt_tokens)
+    return (reuse_covered(run.prompt_n, run.cache_n, prompt_tokens, reused)
             and run.scored_n == returned
             and run.forwarded_n == forwarded)
 
@@ -2427,15 +2448,19 @@ def counters_text(counters: dict) -> str:
             f"forwarded {counters['forwarded_n']}")
 
 
-def score_counters(run: ScoreRun, prompt_tokens: int) -> dict:
+def score_counters(run: ScoreRun, prompt_tokens: int, reused: int) -> dict:
     """The request's counters beside the totals they were checked against, so
     a failing readout says which number was wrong rather than only that one
     was."""
-    covered = score_counters_covered(run, prompt_tokens)
+    covered = score_counters_covered(run, prompt_tokens, reused)
     return {
         "status": "pass" if covered else "fail",
         "prompt_n": run.prompt_n,
         "cache_n": run.cache_n,
+        "reused_tokens": reused,
+        # The reuse half of the verdict, so a failure says which rule broke.
+        "reuse_covered": reuse_covered(run.prompt_n, run.cache_n,
+                                       prompt_tokens, reused),
         "scored_n": run.scored_n,
         "forwarded_n": run.forwarded_n,
         "continuation_count": len(run.logprobs),
@@ -2444,14 +2469,15 @@ def score_counters(run: ScoreRun, prompt_tokens: int) -> dict:
 
 
 def evaluate_score_run(singles: list[ScoreRun], batch: ScoreRun | None,
-                       cli_candidates: list[list[float]],
-                       prompt_tokens: int) -> tuple[dict, bool]:
+                       cli_candidates: list[list[float]], prompt_tokens: int,
+                       reused: dict[int, int],
+                       batch_reused: int | None) -> tuple[dict, bool]:
     candidates = []
     passed = True
     for index, (single, expected) in enumerate(zip(singles, cli_candidates)):
         single_result, single_passed = evaluate_scores(
             single.logprobs[0], expected)
-        single_counters = score_counters(single, prompt_tokens)
+        single_counters = score_counters(single, prompt_tokens, reused[index])
         passed = (passed and single_passed
                   and single_counters["status"] == "pass")
         batch_result = None
@@ -2468,7 +2494,8 @@ def evaluate_score_run(singles: list[ScoreRun], batch: ScoreRun | None,
     if batch is not None:
         # One block per request, so the batch's own accounting sits at the leg
         # level rather than repeated on every candidate.
-        result["batch_counters"] = score_counters(batch, prompt_tokens)
+        result["batch_counters"] = score_counters(batch, prompt_tokens,
+                                                  batch_reused)
         passed = passed and result["batch_counters"]["status"] == "pass"
         result["status"] = "pass" if passed else "fail"
     return result, passed
@@ -2708,51 +2735,74 @@ def main(argv=None) -> int:
             # move the draft counters, so the process accounting below is a
             # continuation of these responses rather than a wider guess.
             spec_stats_before = read_stats(port, args.request_timeout_s)
+            previous = spec_stats_before
+            # Every request below re-sends the parity prompt, so the cache
+            # reuse its own lookup moved is what its response must report. The
+            # snapshots chain: one read per request, and the window's endpoints
+            # are the speculative counters' before/after.
             server_streams = {}
             transport_reuse = {}
-            previous = spec_stats_before
             for name, stream, speculative in TRANSPORTS:
-                server_streams[name] = server_tokens(
-                    port, tokens_csv, args.max_new_tokens,
-                    args.request_timeout_s, stream, speculative)
-                # What this request's own lookup moved: the first fills the cache
-                # and the rest reuse it. Consecutive snapshots, so the seed above
-                # and each `current` also serve as the next request's `before`.
-                current = read_stats(port, args.request_timeout_s)
-                deltas, _ = stats_deltas(
-                    previous, current, {"prefill_cache_reused_tokens": 0})
-                transport_reuse[name] = deltas[
-                    "prefill_cache_reused_tokens_delta"]
-                previous = current
-            server_logprobs = [
-                server_scores(port, tokens_csv, [continuation],
-                              args.request_timeout_s)
-                for continuation in score_csvs
-            ]
-            server_batch = (server_scores(port, tokens_csv, score_csvs,
-                                          args.request_timeout_s)
-                            if len(score_csvs) > 1 else None)
-            group_streams = (server_samples(
-                port, tokens_csv, args.max_new_tokens, samples,
-                args.request_timeout_s) if samples is not None else None)
-            # Positive control that truncation is applied to the sampled leg:
-            # top_k=1 with any positive temperature must replay the greedy
-            # stream. A dropped top_k on both sides would still pass the
-            # server-vs-CLI comparison above but fail here.
-            control_streams = (server_samples(
-                port, tokens_csv, args.max_new_tokens,
-                {"n": samples["n"], "temperature": 1.0,
-                 "seed": samples["seed"], "top_k": 1},
-                args.request_timeout_s) if samples is not None else None)
+                (server_streams[name], transport_reuse[name],
+                 previous) = stats_around(
+                    port, args.request_timeout_s, previous,
+                    lambda: server_tokens(port, tokens_csv,
+                                          args.max_new_tokens,
+                                          args.request_timeout_s, stream,
+                                          speculative))
+            score_reuse = {}
+            server_logprobs = []
+            for index, continuation in enumerate(score_csvs):
+                (sample, score_reuse[index],
+                 previous) = stats_around(
+                    port, args.request_timeout_s, previous,
+                    lambda: server_scores(port, tokens_csv, [continuation],
+                                          args.request_timeout_s))
+                server_logprobs.append(sample)
+            server_batch = None
+            batch_reuse = None
+            if len(score_csvs) > 1:
+                (server_batch, batch_reuse,
+                 previous) = stats_around(
+                    port, args.request_timeout_s, previous,
+                    lambda: server_scores(port, tokens_csv, score_csvs,
+                                          args.request_timeout_s))
+            group_streams = None
+            group_reuse = None
+            control_streams = None
+            control_reuse = None
+            if samples is not None:
+                (group_streams, group_reuse,
+                 previous) = stats_around(
+                    port, args.request_timeout_s, previous,
+                    lambda: server_samples(port, tokens_csv,
+                                           args.max_new_tokens, samples,
+                                           args.request_timeout_s))
+                # Positive control that truncation is applied to the sampled
+                # leg: top_k=1 with any positive temperature must replay the
+                # greedy stream. A dropped top_k on both sides would still pass
+                # the server-vs-CLI comparison but fail here.
+                (control_streams, control_reuse,
+                 previous) = stats_around(
+                    port, args.request_timeout_s, previous,
+                    lambda: server_samples(
+                        port, tokens_csv, args.max_new_tokens,
+                        {"n": samples["n"], "temperature": 1.0,
+                         "seed": samples["seed"], "top_k": 1},
+                        args.request_timeout_s))
             greedy = server_streams["nonstream"].tokens
             termination = None
             if greedy:
                 # Stop at position k > 0 so the prefix before the stop is
                 # exercised; cap at the third token to keep the probe cheap.
                 prefix = greedy[:min(3, len(greedy))]
-                termination = termination_requests(
-                    port, tokens_csv, args.request_timeout_s, prefix, vocab)
-            spec_stats_after = read_stats(port, args.request_timeout_s)
+                (termination, _,
+                 previous) = stats_around(
+                    port, args.request_timeout_s, previous,
+                    lambda: termination_requests(
+                        port, tokens_csv, args.request_timeout_s, prefix,
+                        vocab))
+            spec_stats_after = previous
             spec_stats_result, spec_stats_passed = evaluate_speculative_stats(
                 spec_stats_before, spec_stats_after,
                 [(sample.drafts, sample.accepted)
@@ -2973,18 +3023,19 @@ def main(argv=None) -> int:
         score_result = None
         if score_csvs and passed:
             score_result, score_passed = evaluate_score_run(
-                server_logprobs, server_batch, cli_candidates, len(tokens))
+                server_logprobs, server_batch, cli_candidates, len(tokens),
+                score_reuse, batch_reuse)
             passed = passed and score_passed
         samples_result = None
         if samples is not None and passed:
             samples_result, samples_passed = evaluate_samples(
-                group_streams, cli_group, len(tokens))
+                group_streams, cli_group, len(tokens), group_reuse)
             passed = passed and samples_passed
         control_result = None
         if samples is not None and passed:
             control_result, control_passed = evaluate_samples(
                 control_streams, [cli_stream] * len(control_streams.streams),
-                len(tokens))
+                len(tokens), control_reuse)
             passed = passed and control_passed
         termination_result = None
         if termination is not None:
@@ -3029,7 +3080,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v37",
+            "schema": "instinct-server-parity.v38",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},

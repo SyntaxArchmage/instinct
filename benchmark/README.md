@@ -549,11 +549,12 @@ token 流、speculative counters（只有被要求 speculative 的腿必须报 d
 全报 0 就是这样漏掉的），以及四路各自的 `decode_steps_covered`：这些
 探针跑满预算，所以 `decode_steps` 由 token 流决定（termination leg 查的是提前停止的
 另一半，同一条规则）、`score.candidates` 与 `score.batch_counters`（logprob 归因与
-request-level 计数核对）、`samples.candidates`
+request-level 计数核对，含每条请求自己的 prompt reuse）、`samples.candidates`
 （group sampling 每个 sample 的 actual/expected 与 matched_prefix，另记完整
 `config` recipe）与 `samples.timings` / `samples.top_k_control.timings`
-（request-level 记账：prompt 只算一次、predicted 与 `decode_steps` 是各 sample 之和——
-每条 sample 的最后一枚 token 是采样不是 decode）、`telemetry`（对账结果与 `/metrics` 校验的 errors）、
+（request-level 记账：prompt 只算一次且 `cache_n` 等于这条请求自己造成的 reuse、
+predicted 与 `decode_steps` 是各 sample 之和——每条 sample 的最后一枚 token 是采样
+不是 decode）、`telemetry`（对账结果与 `/metrics` 校验的 errors）、
 `shutdown`（信号时排队数、每条连接的 status/finish 与退出码）及 CLI 流，
 单独运行时 mismatch
 返回 `EXIT_REGRESSION`（1）。整份 readout 由

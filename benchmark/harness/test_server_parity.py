@@ -175,7 +175,7 @@ class ServerScoresTest(unittest.TestCase):
                                return_value=(0.1, payload)):
             scores = server_parity.server_scores(18181, "1,2", ["3,4"], 5.0)
         self.assertIsNone(scores.forwarded_n)
-        self.assertFalse(server_parity.score_counters_covered(scores, 2))
+        self.assertFalse(server_parity.score_counters_covered(scores, 2, 0))
 
 
 class ServerSamplesTest(unittest.TestCase):
@@ -1656,9 +1656,12 @@ class EvaluateSamplesTest(unittest.TestCase):
             predicted_n if predicted_n is not None
             else len(streams) * cls.MAX_NEW, decode_steps)
 
-    def evaluate(self, group, cli=None):
+    def evaluate(self, group, cli=None, reused=None):
+        """By default the request's cache lookup moved the reuse its response
+        reports, so tests about the other rules are not tripped by this one."""
         return server_parity.evaluate_samples(
-            group, cli if cli is not None else group.streams, self.PROMPT)
+            group, cli if cli is not None else group.streams, self.PROMPT,
+            group.cache_n if reused is None else reused)
 
     def test_all_samples_must_match(self):
         result, passed = self.evaluate(self.group([[1, 2], [3, 4]]))
@@ -1700,6 +1703,20 @@ class EvaluateSamplesTest(unittest.TestCase):
             self.group([[1, 2], [3, 4]], predicted_n=self.MAX_NEW))
         self.assertFalse(passed)
         self.assertEqual(result["timings"]["status"], "fail")
+
+    def test_the_prompt_reuse_must_be_the_one_this_request_moved(self):
+        # The group re-sends the cached parity prompt, so a response reporting
+        # the whole prompt as forwarded covers the sum while describing a
+        # prefill the cache skipped.
+        group = self.group([[1, 2], [3, 4]], cache_n=self.PROMPT)
+        result, passed = self.evaluate(group, reused=0)
+        self.assertFalse(passed)
+        self.assertFalse(result["timings"]["reuse_covered"])
+        result, passed = self.evaluate(
+            self.group([[1, 2], [3, 4]], prompt_n=self.PROMPT, cache_n=0),
+            reused=self.PROMPT)
+        self.assertFalse(passed)
+        self.assertFalse(result["timings"]["reuse_covered"])
 
     def test_a_missing_decode_step_count_fails(self):
         result, passed = self.evaluate(
@@ -1743,9 +1760,17 @@ def score_single(logprobs, **overrides) -> server_parity.ScoreRun:
 
 
 class EvaluateScoreRunTest(unittest.TestCase):
-    def evaluate(self, singles, batch, cli):
+    def evaluate(self, singles, batch, cli, reused=None, batch_reused=None):
+        """By default each request's cache lookup moved the reuse its response
+        reports, so tests about the other rules are not tripped by this one."""
+        if reused is None:
+            reused = {index: sample.cache_n
+                      for index, sample in enumerate(singles)}
+        if batch_reused is None and batch is not None:
+            batch_reused = batch.cache_n
         return server_parity.evaluate_score_run(singles, batch, cli,
-                                                PROMPT_TOKENS)
+                                                PROMPT_TOKENS, reused,
+                                                batch_reused)
 
     def test_all_candidates_match_cli(self):
         singles = [score_single([-1.0, -2.0]), score_single([-3.0, -4.0])]
@@ -1777,6 +1802,15 @@ class EvaluateScoreRunTest(unittest.TestCase):
         self.assertFalse(passed)
         self.assertEqual(result["candidates"][1]["single"]["status"], "fail")
         self.assertEqual(result["candidates"][1]["batch"]["status"], "fail")
+
+    def test_the_prompt_reuse_must_be_the_one_this_request_moved(self):
+        # Each /score re-sends the cached parity prompt; a response reporting a
+        # full prefill covers the sum while describing work the cache skipped.
+        lied = score_single([-1.0, -2.0], prompt_n=PROMPT_TOKENS, cache_n=0)
+        result, passed = self.evaluate([lied], None, [[-1.0, -2.0]],
+                                       reused={0: PROMPT_TOKENS})
+        self.assertFalse(passed)
+        self.assertFalse(result["candidates"][0]["counters"]["reuse_covered"])
 
     def test_single_candidate_without_batch(self):
         result, passed = self.evaluate(
@@ -1827,6 +1861,20 @@ def transport_sample(tokens, *, prompt_n=PROMPT_TOKENS, cache_n=0,
     return server_parity.ServerSample(
         tokens, drafts, accepted, prompt_n, cache_n,
         len(tokens) - 1 if drafts is None else drafts)
+
+
+class StatsAroundTest(unittest.TestCase):
+    def test_reports_the_reuse_the_request_moved(self):
+        before = {"prefill_cache_reused_tokens": 64}
+        after = {"prefill_cache_reused_tokens": 128, "other": 9}
+        with mock.patch.object(server_parity, "read_stats",
+                               return_value=after):
+            result, reused, cursor = server_parity.stats_around(
+                18181, 5.0, before, lambda: "answer")
+        self.assertEqual(result, "answer")
+        self.assertEqual(reused, 64)
+        # The snapshot is handed on, so the next probe needs no read of its own.
+        self.assertIs(cursor, after)
 
 
 class EvaluateSpeculativeStatsTest(unittest.TestCase):

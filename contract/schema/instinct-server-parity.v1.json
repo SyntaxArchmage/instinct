@@ -706,12 +706,14 @@
       "type": "object",
       "description": "The request-level timings of a group request: prompt_n + cache_n covers the one prompt once, predicted_n is the sum of the sample token counts",
       "additionalProperties": false,
-      "required": ["status", "prompt_n", "cache_n", "predicted_n",
-                   "decode_steps"],
+      "required": ["status", "prompt_n", "cache_n", "reused_tokens",
+                   "reuse_covered", "predicted_n", "decode_steps"],
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "prompt_n": {"type": ["integer", "null"]},
         "cache_n": {"type": ["integer", "null"]},
+        "reused_tokens": {"type": "integer"},
+        "reuse_covered": {"type": "boolean"},
         "predicted_n": {"type": ["integer", "null"]},
         "decode_steps": {"type": ["integer", "null"]}
       }
@@ -843,13 +845,16 @@
     "score_counters": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["status", "prompt_n", "cache_n", "scored_n", "forwarded_n",
+      "required": ["status", "prompt_n", "cache_n", "reused_tokens",
+                   "reuse_covered", "scored_n", "forwarded_n",
                    "continuation_count", "returned_n"],
       "description": "One /score request's own accounting, checked beside its logprobs. The prompt is covered once by prompt_n + cache_n (0 + N on an exact cache hit). scored_n counts every continuation token the response returned, and forwarded_n the rows actually fed through forward_all_logits: each continuation's first token is scored from the prompt's last-token logits and never forwarded. continuation_count and returned_n are the request's own totals, recorded so a failure shows which number was wrong. One block per request, not per result.",
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "prompt_n": {"type": ["integer", "null"]},
         "cache_n": {"type": ["integer", "null"]},
+        "reused_tokens": {"type": "integer"},
+        "reuse_covered": {"type": "boolean"},
         "scored_n": {"type": ["integer", "null"]},
         "forwarded_n": {"type": ["integer", "null"]},
         "continuation_count": {"type": "integer"},

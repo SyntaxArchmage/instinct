@@ -324,6 +324,8 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     （`cache_n = prompt_tokens`）；每条 response 的 `cache_n` 都比对这条请求自己造成的
     reuse（前后两次 `/stats` 的 `prefill_cache_reused_tokens` 差），所以只报总和成立
     不够——把 hit 记成整条 forwarded 会被判失败。
+  - `samples` 与 `/score` 两条 leg 的探针同样重发 cache 过的 parity prompt，所以它们
+    也断言 `cache_n` 等于该请求自己造成的 reuse（其它规则依旧成立），读法同 transports。
   - 同一对计数在 prefix hit 上也可判：`cache_n` 就是 cache 报的 reused prefix 长度、
     `prompt_n` 是其后缀，gate 的 prefix leg 断言两者覆盖整条 prompt 且 `cache_n`
     等于 `/stats` 里读到的 `prefill_cache_reused_tokens` delta（不是 harness 自己
