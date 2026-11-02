@@ -436,7 +436,10 @@ fill socket；两种情况 accept loop 都记了这次拒绝。计数在写出 `
 读一次即可。随后释放全部
 连接，让后面的 telemetry / shutdown leg 从干净状态开始。上限本身可用
 server 的 `--max-connections` 调整，`/model` 回报调整后的值；gate 只在 operator 给了
-`--max-connections` 时才传同一档，并回读 `/model` 校验。`max_connections` 低于
+`--max-connections` 时才传同一档，并回读 `/model` 校验：`backend` / `prefill_chunk` /
+`max_concurrency` 恒比对、`max_connections` 与 `max_queued` 只在 operator 显式给出时
+比对（没给就是 server 自己的默认值，gate 不该假装钉住了它），不符即 regression 退出，
+结果写进 `config_echo` 区块。`max_connections` 低于
 `max_queued + max_concurrency + 1` 时 rejection leg 无法同时持有每个 slot 的 head、整条
 队列与被拒请求，gate 在读完
 `/model` 后就以 usage error 退出，不会先跑完其余 leg 才失败。每个 case 同时

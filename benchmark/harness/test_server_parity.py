@@ -1042,6 +1042,42 @@ class AdvertisedCapsTest(unittest.TestCase):
         self.assertEqual(len(errors), 2)
 
 
+class ConfigEchoTest(unittest.TestCase):
+    LAUNCHED = {"backend": "cpu", "prefill_chunk": 128,
+                "max_concurrency": 1, "max_connections": 64}
+
+    def test_matching_echo_passes(self):
+        result, passed = server_parity.evaluate_config_echo(
+            dict(self.LAUNCHED), self.LAUNCHED)
+        self.assertTrue(passed)
+        self.assertEqual(result["errors"], [])
+
+    def test_a_dropped_flag_is_named(self):
+        # The server started with --prefill-chunk 128 but reports 256: every
+        # later cancellation probe would be sized against a chunk it does not
+        # use, and nothing else in the readout would say so.
+        model = dict(self.LAUNCHED, prefill_chunk=256)
+        result, passed = server_parity.evaluate_config_echo(model,
+                                                           self.LAUNCHED)
+        self.assertFalse(passed)
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn("prefill_chunk", result["errors"][0])
+
+    def test_a_missing_field_is_a_mismatch(self):
+        model = {key: value for key, value in self.LAUNCHED.items()
+                 if key != "backend"}
+        _, passed = server_parity.evaluate_config_echo(model, self.LAUNCHED)
+        self.assertFalse(passed)
+
+    def test_a_boolean_does_not_pass_as_one(self):
+        # JSON `true == 1` in Python, so a server echoing `"prefill_chunk": true`
+        # would otherwise look like the launched `1`.
+        _, passed = server_parity.evaluate_config_echo(
+            dict(self.LAUNCHED, prefill_chunk=True),
+            dict(self.LAUNCHED, prefill_chunk=1))
+        self.assertFalse(passed)
+
+
 class RejectionTest(unittest.TestCase):
     CAPS = {"max_concurrency": 1, "max_queued": 16}
 

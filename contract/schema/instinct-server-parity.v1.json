@@ -11,7 +11,7 @@
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
-    "server_identity", "keepalive", "stream_frame", "live_snapshot",
+    "server_identity", "config_echo", "keepalive", "stream_frame", "live_snapshot",
     "rejection", "idle_reclaim", "pending_request", "chat", "interleaving",
     "mixed_traffic"
   ],
@@ -496,6 +496,18 @@
           }
         },
         "error": {"type": "string"}
+      }
+    },
+    "config_echo": {
+      "type": "object",
+      "description": "The startup options /model advertises back, against the values the gate launched the server with: every probe is sized from the echo, so a dropped flag has to be visible",
+      "additionalProperties": false,
+      "required": ["status", "expected", "echo", "errors"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "expected": {"type": "object"},
+        "echo": {"type": "object"},
+        "errors": {"type": "array", "items": {"type": "string"}}
       }
     },
     "server_identity": {

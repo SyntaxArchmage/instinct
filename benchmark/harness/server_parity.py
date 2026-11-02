@@ -1594,6 +1594,28 @@ def advertised_limits(model: dict) -> tuple[dict, list[str]]:
     return limits, malformed_caps(limits)
 
 
+def evaluate_config_echo(model: dict, expected: dict) -> tuple[dict, bool]:
+    """`/model` echoes the configuration the gate started the server with.
+
+    Every flag in `expected` is advertised back, and the gate's own probes are
+    sized from what it reads. A server that ignored a flag would still answer
+    every request; the readout would then describe a shape the process never
+    ran, and no probe would notice. Reading the values back is the only place a
+    dropped flag is visible on the HTTP side; it does not replace the behaviour
+    probes, it makes their sizes accountable.
+
+    Integer keys are compared with their type, so a JSON `true` cannot pass as
+    a launched `1` (the cap validators reject booleans for the same reason).
+    """
+    echo = {key: model.get(key) for key in expected}
+    errors = [f"/model {key} is {echo[key]!r}, not the launched {value!r}"
+              for key, value in expected.items()
+              if type(echo[key]) is not type(value) or echo[key] != value]
+    passed = not errors
+    return {"status": "pass" if passed else "fail",
+            "expected": expected, "echo": echo, "errors": errors}, passed
+
+
 def evaluate_rejection(caps: dict, fill_depth: int, sampled_active: int,
                        reply: dict, stats: dict) -> tuple[dict, bool]:
     """The queue cap must refuse, count the refusal, and leave admitted work.
@@ -2327,20 +2349,30 @@ def main(argv=None) -> int:
             score_csvs.append(bench.token_csv(bench.parse_csv_tokens(raw)))
         except ValueError:
             parser.error("invalid --score-continuation")
+    def server_config(max_concurrency: int) -> dict:
+        """The startup options whose values `/model` advertises back.
+
+        One dict feeds both the argv and the echo check, so a flag added to
+        the command cannot be silently missing from what the gate verifies.
+        """
+        config = {"backend": args.backend,
+                  "prefill_chunk": args.prefill_chunk,
+                  "max_concurrency": max_concurrency}
+        if args.max_queued is not None:
+            config["max_queued"] = args.max_queued
+        if args.max_connections is not None:
+            config["max_connections"] = args.max_connections
+        return config
+
     def server_command(port: int, max_concurrency: int) -> list[str]:
         command = [
             str(server_binary), "--model", str(args.model),
-            "--backend", args.backend, "--host", "127.0.0.1",
-            "--port", str(port),
+            "--host", "127.0.0.1", "--port", str(port),
             "--prefill-cache-tokens", str(args.cache_tokens),
             "--prefill-cache-entries", str(args.cache_entries),
-            "--prefill-chunk", str(args.prefill_chunk),
-            "--max-concurrency", str(max_concurrency),
         ]
-        if args.max_queued is not None:
-            command += ["--max-queued", str(args.max_queued)]
-        if args.max_connections is not None:
-            command += ["--max-connections", str(args.max_connections)]
+        for key, value in server_config(max_concurrency).items():
+            command += ["--" + key.replace("_", "-"), str(value)]
         return command
 
     port = args.port or bench.free_port()
@@ -2371,6 +2403,15 @@ def main(argv=None) -> int:
                     f"the gate needs max_connections >= max_queued + "
                     f"max_concurrency + 1 ({needed}); it is "
                     f"{caps['transport']}", bench.EXIT_USAGE)
+            # What the gate asked the server to be, against what it says it is.
+            # A wrong shape makes every later measurement meaningless, so this
+            # stops the run -- but the block is written into the readout below
+            # first, since the abort path writes no artifact of its own.
+            echo_result, echo_passed = evaluate_config_echo(
+                model_info, server_config(args.max_concurrency))
+            if not echo_passed:
+                bench.fail("; ".join(echo_result["errors"]),
+                           bench.EXIT_REGRESSION)
             vocab = int(model_info["vocab_size"])
             context_length = int(model_info["context_length"])
             max_body_bytes = int(model_info["max_body_bytes"])
@@ -2689,7 +2730,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v33",
+            "schema": "instinct-server-parity.v34",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -2731,6 +2772,7 @@ def main(argv=None) -> int:
         result["interleaving"] = interleave_result
         result["mixed_traffic"] = mixed_result
         result["server_identity"] = identity_result
+        result["config_echo"] = echo_result
         result["expect_continue"] = expect_continue_result
         result["telemetry"] = telemetry_result
         result["shutdown"] = shutdown_result
@@ -2812,6 +2854,8 @@ def main(argv=None) -> int:
               f"{large_prompt['status']}")
     print(f"  server_identity: {identity_result['commit']} "
           f"dirty={identity_result['dirty']} {identity_result['status']}")
+    print(f"  config_echo: {len(echo_result['echo'])} fields "
+          f"{echo_result['status']}")
     print(f"  expect_continue: interim {expect_continue_result['interim_status']} "
           f"final {expect_continue_result['http_status']} "
           f"unsupported {expect_continue_result['unsupported']} "

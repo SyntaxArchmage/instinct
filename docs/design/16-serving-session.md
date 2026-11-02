@@ -207,13 +207,14 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `POST /metrics` 返回 405。metric name 是稳定的监控契约：新增字段只加新 metric，
   不改已有名字；改名需要按 Prometheus 迁移约定保留旧名。
 - `GET /model` 返回启动时序列化一次的静态 `application/json`，只含 token-ID client
-  构造请求所必需的字段：`context_length`（prompt + max_new_tokens 的上限）、
-  `vocab_size`（token ID 上界）、`eos_token`（未传 `eos` 时的默认值，-1 表示不设
-  EOS）、`prefill_chunk`（server 实际使用的分块，决定取消/超时粒度）、`backend`
-  （`cpu` / `cuda`）、`max_body_bytes`（请求 body 上限，见下文 framing 契约；长
-  prompt 是否能一次发完取决于它）；三个 per-request 校验上限：`max_samples`（`n` 的
-  上界，超出即 400 `invalid n`）、`max_score_continuations`（batch `/score` 的
-  candidate 上界）与 `max_timeout_ms`（`timeout_ms` 的上界，超出即 400）；以及
+  构造请求所必需的字段（配置类字段是启动参数的回声，client 可以据此核对）：
+  `context_length`（prompt + max_new_tokens 的上限）、`vocab_size`（token ID 上界）、
+  `eos_token`（未传 `eos` 时的默认值，-1 表示不设 EOS）、`prefill_chunk`（server 实际
+  使用的分块，决定取消/超时粒度）、`backend`（`cpu` / `cuda`）、`max_body_bytes`（请求
+  body 上限，见下文 framing 契约；长 prompt 是否能一次发完取决于它）；三个 per-request
+  校验上限：`max_samples`（`n` 的上界，超出即 400 `invalid n`）、
+  `max_score_continuations`（batch `/score` 的 candidate 上界）与
+  `max_timeout_ms`（`timeout_ms` 的上界，超出即 400）；以及
   transport 容量 `max_connections`（连接上限，超出即 503，不是请求校验）；
   executor 形状 `max_concurrency`（同时在跑 sequence 的条数，`--max-concurrency`，
   默认 1）与 `max_queued`（排在后面的 task 上限，`--max-queued`，默认 16，超出即
