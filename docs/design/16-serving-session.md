@@ -306,6 +306,17 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     samples leg 的两组探针同样跑满预算，因此断言 `decode_steps` 等于各 sample
     `len(tokens) - 1` 之和——弱化为 `0 <= decode_steps <= predicted_n` 会漏掉
     少报。
+  - `speculative_drafts` / `speculative_accepted` 只由 MTP driver 写出：被要求
+    `speculative=1` 的 response 必须同时报两者，`drafts > 0` 且
+    `0 <= accepted <= drafts`（accepted 来自产生它的 attempts，不可能更多）；普通
+    response 报出这两个字段，说明 server 跑了不该跑的 driver。transports 与
+    termination 两条 leg 共用这条规则（它们解析的是同一种 response）。
+  - 进程侧对账：transport 与 termination probes 的窗口里只有 speculative 请求会动
+    `/stats` 的 draft counters，所以 `speculative_generations` /
+    `speculative_drafts` / `speculative_accepted` 的 delta 必须等于这些 response
+    报出的请求数 / drafts 之和 / accepted 之和。per-response 规则证明单个 response
+    自证一致，这一步证明过程计数记的是同一份工作——任一侧漏记或被计成别的请求都会
+    在这里暴露。
   - exact hit 时本实现直接 clone prompt logits，因此 `cache_n = prompt_tokens`、
     `prompt_n = 0`；llama.cpp 会重算最后一个 token（`cache_n = N-1`、`prompt_n = 1`），
     数值会差 1。

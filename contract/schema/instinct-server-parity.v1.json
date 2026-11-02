@@ -13,7 +13,7 @@
     "telemetry", "shutdown", "connections", "expect_continue",
     "server_identity", "config_echo", "keepalive", "stream_frame", "live_snapshot",
     "rejection", "idle_reclaim", "pending_request", "chat", "interleaving",
-    "mixed_traffic"
+    "mixed_traffic", "speculative_stats"
   ],
   "properties": {
     "schema": {
@@ -358,7 +358,8 @@
           "properties": {
             "plain": {"$ref": "#/definitions/count"},
             "group": {"$ref": "#/definitions/count"},
-            "score": {"$ref": "#/definitions/count"}
+            "speculative_stats": {"$ref": "#/definitions/speculative_stats"},
+    "score": {"$ref": "#/definitions/count"}
           }
         },
         "samples": {"$ref": "#/definitions/count"},
@@ -629,6 +630,7 @@
         }
       }
     },
+    "speculative_stats": {"$ref": "#/definitions/speculative_stats"},
     "score": {
       "type": "object",
       "description": "Only present when the suite entry supplies score continuations",
@@ -765,8 +767,9 @@
       "additionalProperties": false,
       "required": ["status", "matched_prefix", "tokens", "speculative_drafts",
                    "speculative_accepted", "prompt_n", "cache_n",
-                   "timings_covered", "decode_steps", "decode_steps_covered"],
-      "description": "One transport's leg. `timings_covered` is the check, not the numbers: the response's prompt_n + cache_n must equal the prompt the request carried (0 + N on an exact cache hit), so a driver that stops reporting what it forwarded cannot pass as complete. `decode_steps_covered` is the same kind of check for the decode counter: these probes spend the full token budget, so the stream decides the count, and the terminal token is sampled rather than decoded. A speculative probe instead compares the count with its own speculative_drafts, since draft steps pack several tokens.",
+                   "timings_covered", "decode_steps", "decode_steps_covered",
+                   "drafts_covered"],
+      "description": "One transport's leg. `timings_covered` is the check, not the numbers: the response's prompt_n + cache_n must equal the prompt the request carried (0 + N on an exact cache hit), so a driver that stops reporting what it forwarded cannot pass as complete. `decode_steps_covered` is the same kind of check for the decode counter: these probes spend the full token budget, so the stream decides the count, and the terminal token is sampled rather than decoded; a speculative probe compares the count with its own speculative_drafts instead. `drafts_covered` says the draft counters belong to the driver that was asked for: only the MTP driver publishes them, and its accepted count cannot exceed its attempts.",
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "matched_prefix": {"$ref": "#/definitions/count"},
@@ -780,7 +783,8 @@
         "cache_n": {"type": ["integer", "null"]},
         "timings_covered": {"type": "boolean"},
         "decode_steps": {"type": ["integer", "null"]},
-        "decode_steps_covered": {"type": "boolean"}
+        "decode_steps_covered": {"type": "boolean"},
+        "drafts_covered": {"type": "boolean"}
       }
     },
     "generation_case": {
@@ -813,6 +817,23 @@
         "tokens": {"$ref": "#/definitions/tokens"},
         "expected": {"$ref": "#/definitions/tokens"},
         "finish_reason": {"type": ["string", "null"]}
+      }
+    },
+    "speculative_stats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "expected_generations", "expected_drafts",
+                   "expected_accepted", "speculative_generations_delta",
+                   "speculative_drafts_delta", "speculative_accepted_delta"],
+      "description": "The process counters against what the responses reported. The gate's speculative requests are the only ones that move these counters in the snapshot window, so /stats must agree with them request for request: a counter that drops an attempt, or one that counts a run the driver never made, disagrees with itself here.",
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "expected_generations": {"$ref": "#/definitions/count"},
+        "expected_drafts": {"$ref": "#/definitions/count"},
+        "expected_accepted": {"$ref": "#/definitions/count"},
+        "speculative_generations_delta": {"$ref": "#/definitions/delta"},
+        "speculative_drafts_delta": {"$ref": "#/definitions/delta"},
+        "speculative_accepted_delta": {"$ref": "#/definitions/delta"}
       }
     },
     "score_counters": {

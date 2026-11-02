@@ -283,7 +283,8 @@ def termination_results(tokens, finish=None, decode_steps=None,
         for case, reason in finish.items():
             results[f"{transport}/{case}"] = server_parity.GenerateSummary(
                 list(tokens), reason, steps if not speculative else drafts,
-                drafts, prompt_n, cache_n)
+                drafts, steps // 2 if speculative else None, prompt_n,
+                cache_n)
     return results
 
 
@@ -320,6 +321,15 @@ class EvaluateTerminationTest(unittest.TestCase):
         # no prompt work describes an engine that ran none.
         _, passed = self.evaluate(
             termination_results((4, 5, 7), prompt_n=0, cache_n=0), [4, 5, 7])
+        self.assertFalse(passed)
+
+    def test_draft_counters_are_checked_here_too(self):
+        # The early-stop path parses the same response shape as the transports
+        # leg, so it is held to the same rule.
+        results = termination_results((4, 5, 7))
+        results["speculative/stop"] = results["speculative/stop"]._replace(
+            speculative_accepted=9)
+        _, passed = self.evaluate(results, [4, 5, 7])
         self.assertFalse(passed)
 
 
@@ -1609,7 +1619,7 @@ class EvaluateTerminationStepsTest(unittest.TestCase):
         # that counter separately; the two must agree.
         results = termination_results(self.TOKENS, decode_steps=0)
         results["speculative/stop"] = server_parity.GenerateSummary(
-            list(self.TOKENS), "stop", 5, 4, 0, TERMINATION_PROMPT_N)
+            list(self.TOKENS), "stop", 5, 4, 2, 0, TERMINATION_PROMPT_N)
         _, passed = server_parity.evaluate_termination(
             results, self.TOKENS, TERMINATION_PROMPT_N)
         self.assertFalse(passed)
@@ -1624,7 +1634,9 @@ class EvaluateTerminationStepsTest(unittest.TestCase):
             for case, reason in TERMINATION_FINISH.items():
                 results[f"{transport}/{case}"] = server_parity.GenerateSummary(
                     list(self.TOKENS), reason, steps,
-                    steps if speculative else None, 0, TERMINATION_PROMPT_N)
+                    steps if speculative else None,
+                    steps // 2 if speculative else None, 0,
+                    TERMINATION_PROMPT_N)
         _, passed = server_parity.evaluate_termination(
             results, self.TOKENS, TERMINATION_PROMPT_N)
         self.assertTrue(passed)
@@ -1817,6 +1829,41 @@ def transport_sample(tokens, *, prompt_n=PROMPT_TOKENS, cache_n=0,
         len(tokens) - 1 if drafts is None else drafts)
 
 
+class EvaluateSpeculativeStatsTest(unittest.TestCase):
+    BEFORE = {"speculative_generations": 1, "speculative_drafts": 3,
+              "speculative_accepted": 1}
+    REPORTED = [(3, 1), (2, 1)]
+
+    def make(self, **overrides):
+        after = dict(self.BEFORE)
+        expected = {"speculative_generations": len(self.REPORTED),
+                    "speculative_drafts": 5, "speculative_accepted": 2}
+        after.update({key: after[key] + value
+                      for key, value in expected.items()})
+        after.update(overrides)
+        return after
+
+    def test_the_counters_must_match_the_responses(self):
+        result, passed = server_parity.evaluate_speculative_stats(
+            self.BEFORE, self.make(), self.REPORTED)
+        self.assertTrue(passed)
+        self.assertEqual(result["expected_drafts"], 5)
+        self.assertEqual(result["speculative_drafts_delta"], 5)
+
+    def test_a_data_driven_mismatch_fails(self):
+        # Each counter is checked against the responses, not just against /stats
+        # being self-consistent: a dropped attempt, a phantom run, and an
+        # accepted count the driver never reported each fail on their own.
+        expected = {"speculative_generations": 2, "speculative_drafts": 5,
+                    "speculative_accepted": 2}
+        for key, delta in expected.items():
+            after = self.make()
+            after[key] = self.BEFORE[key] + delta + 1
+            _, passed = server_parity.evaluate_speculative_stats(
+                self.BEFORE, after, self.REPORTED)
+            self.assertFalse(passed, key)
+
+
 class EvaluateTransportsTest(unittest.TestCase):
     def test_both_transports_must_match(self):
         samples = {
@@ -1850,6 +1897,26 @@ class EvaluateTransportsTest(unittest.TestCase):
             samples, [1, 2, 3], 3, {"speculative"}, PROMPT_TOKENS)
         self.assertTrue(passed)
         self.assertEqual(modes["speculative"]["speculative_drafts"], 4)
+
+    def test_a_plain_transport_must_not_report_drafts(self):
+        # The draft counters exist only on the MTP driver's path; a plain
+        # response carrying them means the server ran the wrong driver.
+        samples = {"nonstream": transport_sample([1, 2, 3], drafts=2,
+                                                 accepted=1)}
+        modes, passed = server_parity.evaluate_transports(
+            samples, [1, 2, 3], 3, set(), PROMPT_TOKENS)
+        self.assertFalse(passed)
+        self.assertFalse(modes["nonstream"]["drafts_covered"])
+
+    def test_a_drafted_answer_cannot_accept_more_than_it_drafted(self):
+        # accepted comes from the attempts that produced them.
+        for accepted in (3, None):
+            samples = {"speculative": transport_sample(
+                [1, 2, 3], drafts=2, accepted=accepted)}
+            modes, passed = server_parity.evaluate_transports(
+                samples, [1, 2, 3], 3, {"speculative"}, PROMPT_TOKENS)
+            self.assertFalse(passed, accepted)
+            self.assertFalse(modes["speculative"]["drafts_covered"], accepted)
 
     def test_prompt_counts_must_cover_the_prompt(self):
         # Both shapes the serial driver used to report: nothing forwarded at

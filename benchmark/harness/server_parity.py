@@ -447,6 +447,22 @@ def steps_covered(decode_steps, tokens, drafts=None,
     return isinstance(decode_steps, int) and decode_steps == len(tokens) - 1
 
 
+def draft_counters_covered(drafts, accepted, speculative: bool) -> bool:
+    """The draft counters belong to the driver that was asked for, and are sane.
+
+    Only the MTP driver publishes them, so a plain request that reports either
+    ran the wrong one; token equality alone cannot prove it ran the right one,
+    since a server that ignored `speculative=1` would also replay greedy. A
+    speculative request must therefore report both, with at least one attempt
+    (a zero-attempt run describes work the driver never did) and no more
+    accepted drafts than the attempts that produced them.
+    """
+    if not speculative:
+        return drafts is None and accepted is None
+    return (isinstance(drafts, int) and isinstance(accepted, int)
+            and drafts > 0 and 0 <= accepted <= drafts)
+
+
 def reuse_covered(prompt_n, cache_n, prompt_tokens: int,
                   reused: int | None) -> bool:
     """The prompt was accounted for, and the cache's share matches the cache.
@@ -593,7 +609,10 @@ class GenerateSummary(NamedTuple):
     # is decode steps; on speculative ones it is draft attempts, so the two are
     # reported together and each compared with its own unit.
     decode_steps: int | None = None
+    # Draft attempts and the subset the main model accepted. Only the MTP
+    # driver reports them; accepted never exceeds the attempts that produced it.
     speculative_drafts: int | None = None
+    speculative_accepted: int | None = None
     # The prompt work this response reported: tokens forwarded and tokens
     # reused from the cache. A request that completes must account for every
     # prompt token between the two.
@@ -1106,18 +1125,22 @@ def server_generation(port: int, tokens_csv: str, max_new_tokens: int,
     if stream:
         result = bench.instinct_stream(
             f"http://127.0.0.1:{port}/generate", timeout_s, body)
-        return GenerateSummary(result.tokens, result.finish_reason,
-                               result.timings.get("decode_steps"),
-                               result.speculative_drafts,
-                               result.timings.get("prompt_n"),
-                               result.timings.get("cache_n"))
+        return GenerateSummary(
+            result.tokens, result.finish_reason,
+            decode_steps=result.timings.get("decode_steps"),
+            speculative_drafts=result.speculative_drafts,
+            speculative_accepted=result.speculative_accepted,
+            prompt_n=result.timings.get("prompt_n"),
+            cache_n=result.timings.get("cache_n"))
     _, payload = bench.http_json(
         f"http://127.0.0.1:{port}/generate", timeout_s, body)
     timings = payload.get("timings") or {}
-    return GenerateSummary(payload["tokens"], payload["finish_reason"],
-                           timings.get("decode_steps"),
-                           payload.get("speculative_drafts"),
-                           timings.get("prompt_n"), timings.get("cache_n"))
+    return GenerateSummary(
+        payload["tokens"], payload["finish_reason"],
+        decode_steps=timings.get("decode_steps"),
+        speculative_drafts=payload.get("speculative_drafts"),
+        speculative_accepted=payload.get("speculative_accepted"),
+        prompt_n=timings.get("prompt_n"), cache_n=timings.get("cache_n"))
 
 
 # (readout key, use_stop, use_eos, expected finish reason). The last greedy
@@ -1161,9 +1184,12 @@ def evaluate_termination(results: dict[str, GenerateSummary],
                                      result.speculative_drafts, speculative)
             # These probes replay the parity prompt; a response that reported
             # no prompt work at all would describe an engine that ran none.
+            drafts_ok = draft_counters_covered(result.speculative_drafts,
+                                               result.speculative_accepted,
+                                               speculative)
             case_passed = (result.tokens == expected_tokens
                            and result.finish_reason == expected_finish
-                           and steps_ok
+                           and steps_ok and drafts_ok
                            and prompt_covered(result.prompt_n, result.cache_n,
                                               prompt_tokens))
             passed = passed and case_passed
@@ -2448,6 +2474,27 @@ def evaluate_score_run(singles: list[ScoreRun], batch: ScoreRun | None,
     return result, passed
 
 
+def evaluate_speculative_stats(stats_before: dict, stats_after: dict,
+                               reported: list[tuple[int, int]]
+                               ) -> tuple[dict, bool]:
+    """The process counters must agree with what the responses reported.
+
+    A speculative response's draft counters are its own; `/stats` records the
+    same work from the driver's side. Comparing the two catches the two ways
+    either recorder can lie alone: a counter that drops an attempt, or one
+    that counts a request the driver never ran. `reported` is one
+    (drafts, accepted) pair per speculative request the gate made.
+    """
+    expected = {"speculative_generations": len(reported),
+                "speculative_drafts": sum(drafts for drafts, _ in reported),
+                "speculative_accepted": sum(a for _, a in reported)}
+    stats, passed = stats_record(stats_before, stats_after, expected)
+    return {"expected_generations": len(reported),
+            "expected_drafts": expected["speculative_drafts"],
+            "expected_accepted": expected["speculative_accepted"],
+            **stats}, passed
+
+
 def evaluate_transports(server_samples: dict[str, ServerSample],
                         cli_stream: list[int], expected: int,
                         mtp_modes: set[str], prompt_tokens: int
@@ -2463,12 +2510,9 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
         prefix = bench.matched_prefix(sample.tokens, cli_stream)
         mode_passed = (sample.tokens == cli_stream
                        and len(sample.tokens) == expected)
-        if name in mtp_modes:
-            # Token equality alone cannot prove the MTP driver ran: a server
-            # that ignored speculative=1 would also match greedy. Require the
-            # draft counters that only the speculative driver reports.
-            mode_passed = (mode_passed and sample.drafts is not None
-                           and sample.drafts > 0)
+        drafts_ok = draft_counters_covered(sample.drafts, sample.accepted,
+                                           name in mtp_modes)
+        mode_passed = mode_passed and drafts_ok
         # Every prompt token is either forwarded (prompt_n) or reused from the
         # cache (cache_n). A driver that lost track of what it forwarded would
         # report 0 + 0 and leave a client unable to derive prefill throughput --
@@ -2497,6 +2541,7 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
             "timings_covered": timings_covered,
             "decode_steps": sample.decode_steps,
             "decode_steps_covered": steps_ok,
+            "drafts_covered": drafts_ok,
         }
     return modes, passed
 
@@ -2655,6 +2700,10 @@ def main(argv=None) -> int:
             if not mtp:
                 bench.fail("/model reports no MTP draft head; this gate "
                            "requires speculative transports", bench.EXIT_USAGE)
+            # The speculative requests in this window are the only ones that
+            # move the draft counters, so the process accounting below is a
+            # continuation of these responses rather than a wider guess.
+            spec_stats_before = read_stats(port, args.request_timeout_s)
             server_streams = {
                 name: server_tokens(port, tokens_csv, args.max_new_tokens,
                                     args.request_timeout_s, stream,
@@ -2689,6 +2738,15 @@ def main(argv=None) -> int:
                 prefix = greedy[:min(3, len(greedy))]
                 termination = termination_requests(
                     port, tokens_csv, args.request_timeout_s, prefix, vocab)
+            spec_stats_after = read_stats(port, args.request_timeout_s)
+            spec_stats_result, spec_stats_passed = evaluate_speculative_stats(
+                spec_stats_before, spec_stats_after,
+                [(sample.drafts, sample.accepted)
+                 for sample in server_streams.values()
+                 if sample.drafts is not None]
+                + [(result.speculative_drafts, result.speculative_accepted)
+                   for result in (termination or {}).values()
+                   if result.speculative_drafts is not None])
             # The body cap is part of the transport contract: above the value
             # /model reports the request must be refused, at it framing must
             # let the token parser answer, and a prompt longer than the old
@@ -2926,6 +2984,7 @@ def main(argv=None) -> int:
             processors_result, processors_passed = evaluate_logit_processors(
                 processors, greedy[0], greedy[:2], len(tokens))
             passed = passed and processors_passed
+        passed = passed and spec_stats_passed
         passed = passed and timeout_passed
         passed = passed and score_timeout_passed
         passed = passed and disconnect_passed
@@ -2976,6 +3035,7 @@ def main(argv=None) -> int:
         }
         if score_result is not None:
             result["score"] = score_result
+        result["speculative_stats"] = spec_stats_result
         if termination_result is not None:
             result["termination"] = termination_result
         if processors_result is not None:
@@ -3016,6 +3076,13 @@ def main(argv=None) -> int:
 
     print(f"readout: {out}")
     print(f"status={'pass' if passed else 'fail'}")
+    print(f"  speculative counters: {spec_stats_result['status']} "
+          f"generations {spec_stats_result['speculative_generations_delta']}"
+          f"/{spec_stats_result['expected_generations']} "
+          f"drafts {spec_stats_result['speculative_drafts_delta']}"
+          f"/{spec_stats_result['expected_drafts']} "
+          f"accepted {spec_stats_result['speculative_accepted_delta']}"
+          f"/{spec_stats_result['expected_accepted']}")
     for name, mode in modes.items():
         print(f"  {name}: matched_prefix "
               f"{mode['matched_prefix']}/{args.max_new_tokens} "

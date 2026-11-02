@@ -228,7 +228,8 @@ def make_server_artifact(**overrides):
             "status": "pass", "matched_prefix": 8, "tokens": [1, 2],
             "speculative_drafts": None, "speculative_accepted": None,
             "prompt_n": 64, "cache_n": 0, "timings_covered": True,
-            "decode_steps": 1, "decode_steps_covered": True}
+            "decode_steps": 1, "decode_steps_covered": True,
+            "drafts_covered": True}
             for name in ("nonstream", "stream", "speculative",
                          "speculative-stream")},
         "cache": {
@@ -255,6 +256,13 @@ def make_server_artifact(**overrides):
                                          "forwarded_n": 0,
                                          "continuation_count": 1,
                                          "returned_n": 1}}],
+        },
+        "speculative_stats": {
+            "status": "pass", "expected_generations": 2,
+            "expected_drafts": 8, "expected_accepted": 4,
+            "speculative_generations_delta": 2,
+            "speculative_drafts_delta": 8,
+            "speculative_accepted_delta": 4,
         },
         "cli_tokens": [1, 2],
         "server_log": "log",

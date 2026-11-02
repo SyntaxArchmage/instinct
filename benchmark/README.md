@@ -352,6 +352,12 @@ pass。suite entry 的 `cache`（`tokens` / `entries`）显式启用 server prom
 的话，一个把整条 prompt 记成 forwarded 的 driver 仍会通过，而 benchmark 会用
 `prompt_n / prompt_ms` 给没跑过的 prefill 定价。termination 与 logit_processor 两条 leg
 回放的也是 cache 里的 parity prompt，同样断言 `prompt_n + cache_n == prompt`。
+termination 的 speculative 腿解析的是同一种 response，所以同一条 drafts 规则在那里也生效。
+四条 transport 与 termination probes 跑完后，gate 再对一次账：这段窗口里只有这些
+speculative 请求会动 `/stats` 的 draft counters，因此
+`speculative_generations` / `speculative_drafts` / `speculative_accepted` 的 delta
+必须等于各 response 报出的请求数 / drafts 之和 / accepted 之和——per-response 检查
+证明 response 自证一致，这一步证明 process 侧记的是同一份工作。
 随后在四条 transport（JSON/SSE/MTP）上各发 `stop` /
 `eos` / `stop-eos` 三条 termination 请求：target 取 greedy prefix 的第 3 个
 token（不足则取最后一个），`stop` 用 `sentinel,target` 两元素列表（sentinel
@@ -536,7 +542,8 @@ verdict 并入 `parity.json`（写出前与读取 `--parity` 时都按
 `contract/schema/readout-parity.v1.json` 校验），因此现有 `--parity` → gate →
 `record_run.py` 链路会消费它；CI 沿用 parity step 的 PR advisory / main blocking
 策略。readout 写 `status=pass|fail`、`transports`（四路各自 matched_prefix、
-token 流、speculative counters，prompt 记账 `prompt_n + cache_n == prompt`，
+token 流、speculative counters（只有被要求 speculative 的腿必须报 drafts/accepted，
+`drafts > 0` 且 `accepted <= drafts`；普通腿报出它们就是跑错了 driver），prompt 记账 `prompt_n + cache_n == prompt`，
 exact cache hit 为 `0 + N`；transports 与 samples 两条 leg 都读这两个字段，串行
 driver 一度全报 0 就是这样漏掉的），以及四路各自的 `decode_steps_covered`：这些
 探针跑满预算，所以 `decode_steps` 由 token 流决定（termination leg 查的是提前停止的
