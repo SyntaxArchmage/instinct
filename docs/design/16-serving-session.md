@@ -300,7 +300,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   - exact hit 时本实现直接 clone prompt logits，因此 `cache_n = prompt_tokens`、
     `prompt_n = 0`；llama.cpp 会重算最后一个 token（`cache_n = N-1`、`prompt_n = 1`），
     数值会差 1。
-  - `n>1` 的 `timings` 是 request-level 总和，不是第一个 sample 的值。取消时未跑到的
+  - `n>1` 的 `timings` 是 request-level 总和，不是第一个 sample 的值：`prompt_n +
+    cache_n` 覆盖 prompt **一次**（不是每 sample 一次），`predicted_n` 是各 sample
+    生成数之和。gate 的 samples leg 因此同时断言 token 流与这两个求和——只看 token
+    相等的话，一个给每个 sample 重复 prefill 的 driver 仍会通过。取消时未跑到的
     sample 补成空的 `cancelled` 结果，所以 `results` 在**非失败结束**时仍恒为 n 条；
     这些空结果贡献 0 个 token、0 个 step、0 ns，因此 `predicted_n` / `decode_steps` 就是
     「实际跑过的那些」的和，而 `results` 的长度描述请求形状（每条 sample 带自己的

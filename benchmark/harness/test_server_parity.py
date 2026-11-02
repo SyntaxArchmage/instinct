@@ -168,9 +168,13 @@ class ServerSamplesTest(unittest.TestCase):
         payload = {"results": [{"tokens": [1, 2]}, {"tokens": [3, 4]}]}
         with mock.patch.object(bench, "http_json",
                                return_value=(0.1, payload)):
-            streams = server_parity.server_samples(18181, "1,2", 2,
-                                                   self.CONFIG, 5.0)
-        self.assertEqual(streams, [[1, 2], [3, 4]])
+            group = server_parity.server_samples(18181, "1,2", 2,
+                                                 self.CONFIG, 5.0)
+        self.assertEqual(group.streams, [[1, 2], [3, 4]])
+        # A missing timings block is reported as None, not as zero: the
+        # evaluator must be able to tell "not measured" from "measured zero".
+        self.assertIsNone(group.prompt_n)
+        self.assertIsNone(group.predicted_n)
 
     def test_short_sample_fails(self):
         payload = {"results": [{"tokens": [1]}, {"tokens": [3, 4]}]}
@@ -1483,17 +1487,69 @@ class EvaluateErrorsTest(unittest.TestCase):
 
 
 class EvaluateSamplesTest(unittest.TestCase):
+    PROMPT = 4
+    MAX_NEW = 2
+
+    @classmethod
+    def group(cls, streams, prompt_n=0, cache_n=4, predicted_n=None,
+              decode_steps=2):
+        # Same number the evaluator derives from the streams, so a case that
+        # means to test the prompt rule does not fail on the counter rule first.
+        return server_parity.GroupSample(
+            streams, prompt_n, cache_n,
+            predicted_n if predicted_n is not None
+            else len(streams) * cls.MAX_NEW, decode_steps)
+
+    def evaluate(self, group, cli=None):
+        return server_parity.evaluate_samples(
+            group, cli if cli is not None else group.streams, self.PROMPT)
+
     def test_all_samples_must_match(self):
-        result, passed = server_parity.evaluate_samples(
-            [[1, 2], [3, 4]], [[1, 2], [3, 4]])
+        result, passed = self.evaluate(self.group([[1, 2], [3, 4]]))
         self.assertTrue(passed)
         self.assertEqual(result["candidates"][1]["status"], "pass")
 
     def test_mismatch_fails(self):
-        result, passed = server_parity.evaluate_samples(
-            [[1, 2], [3, 4]], [[1, 2], [3, 9]])
+        result, passed = self.evaluate(self.group([[1, 2], [3, 4]]),
+                                       [[1, 2], [3, 9]])
         self.assertFalse(passed)
         self.assertEqual(result["candidates"][1]["matched_prefix"], 1)
+
+    def test_prompt_work_is_reported_once_not_per_sample(self):
+        # A driver that re-prefilled the prompt for each sample would report
+        # n * the prompt; the group is one request with one prompt.
+        result, passed = self.evaluate(self.group([[1, 2], [3, 4]],
+                                                  cache_n=self.PROMPT * 2))
+        self.assertFalse(passed)
+        self.assertEqual(result["timings"]["status"], "fail")
+
+    def test_a_per_sample_prefill_reports_n_copies(self):
+        # cache_n alone covered the prompt, so the extra copy is prompt_n.
+        result, passed = self.evaluate(self.group([[1, 2], [3, 4]],
+                                                  prompt_n=self.PROMPT * 2,
+                                                  cache_n=0))
+        self.assertFalse(passed)
+        self.assertEqual(result["timings"]["status"], "fail")
+
+    def test_missing_prompt_counts_fail(self):
+        result, passed = self.evaluate(
+            server_parity.GroupSample([[1, 2], [3, 4]]))
+        self.assertFalse(passed)
+        self.assertEqual(result["timings"]["status"], "fail")
+
+    def test_predicted_counts_must_sum_every_sample(self):
+        # predicted_n is documented as "each sample's token count, summed";
+        # reporting one sample's worth hides a dropped sample's decode.
+        result, passed = self.evaluate(
+            self.group([[1, 2], [3, 4]], predicted_n=self.MAX_NEW))
+        self.assertFalse(passed)
+        self.assertEqual(result["timings"]["status"], "fail")
+
+    def test_a_missing_decode_step_count_fails(self):
+        result, passed = self.evaluate(
+            self.group([[1, 2], [3, 4]], decode_steps=None))
+        self.assertFalse(passed)
+        self.assertEqual(result["timings"]["status"], "fail")
 
 
 class EvaluateScoresTest(unittest.TestCase):

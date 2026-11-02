@@ -491,7 +491,10 @@ readout 的 `score.candidates[i]` 分别记录 `single`/`batch` 归因。两者�
 harness；同一次 CLI 调用再加 `--samples N --temperature T --seed S` 与对应
 truncation flags 和 `--samples-out`，在同一个进程里跑 group sampling（`--eos -1`
 固定每 sample 长度，`--tokens-out` 的 canonical dump 仍强制 greedy），server 用
-同一组参数请求 `/generate`，逐个 sample 比较 token 流；CLI model load 不增加。
+同一组参数请求 `/generate`，逐个 sample 比较 token 流，并校验 request-level
+`timings`（`prompt_n + cache_n` 只覆盖 prompt 一次、`predicted_n` 是各 sample 之和——
+只看 token 相等的话，一个每 sample 重复 prefill 的 driver 仍会通过）；CLI model load
+不增加。
 另发一次 `top_k=1` 的 positive control：任何正 temperature 下它的 sample 必须逐
 token 回放 greedy reference，证明 truncation 没有被两侧一起丢掉。readout 的
 `samples.scope` 记为 `truncation-only`。penalties/logit_bias 不进该 leg：它们会
@@ -519,10 +522,11 @@ verdict 并入 `parity.json`（写出前与读取 `--parity` 时都按
 `record_run.py` 链路会消费它；CI 沿用 parity step 的 PR advisory / main blocking
 策略。readout 写 `status=pass|fail`、`transports`（四路各自 matched_prefix、
 token 流、speculative counters，以及 prompt 记账 `prompt_n + cache_n == prompt`，
-exact cache hit 为 `0 + N`；这是 gate 里唯一读这两个字段的地方，串行 driver 一度
-全报 0 就是这样漏掉的）、`score.candidates`、`samples.candidates`
+exact cache hit 为 `0 + N`；transports 与 samples 两条 leg 都读这两个字段，串行
+driver 一度全报 0 就是这样漏掉的）、`score.candidates`、`samples.candidates`
 （group sampling 每个 sample 的 actual/expected 与 matched_prefix，另记完整
-`config` recipe）、`telemetry`（对账结果与 `/metrics` 校验的 errors）、
+`config` recipe）与 `samples.timings` / `samples.top_k_control.timings`
+（request-level 记账：prompt 只算一次、predicted 是各 sample 之和）、`telemetry`（对账结果与 `/metrics` 校验的 errors）、
 `shutdown`（信号时排队数、每条连接的 status/finish 与退出码）及 CLI 流，
 单独运行时 mismatch
 返回 `EXIT_REGRESSION`（1）。整份 readout 由

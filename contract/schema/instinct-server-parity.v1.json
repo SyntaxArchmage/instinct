@@ -658,7 +658,8 @@
       "type": "object",
       "description": "Only present when the suite entry supplies a group-sampling recipe",
       "additionalProperties": false,
-      "required": ["status", "scope", "config", "candidates", "top_k_control"],
+      "required": ["status", "scope", "config", "candidates", "top_k_control",
+                   "timings"],
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "scope": {"const": "truncation-only"},
@@ -670,19 +671,35 @@
         "top_k_control": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["status", "candidates"],
+          "required": ["status", "candidates", "timings"],
           "properties": {
             "status": {"$ref": "#/definitions/status"},
             "candidates": {
               "type": "array",
               "items": {"$ref": "#/definitions/sample_candidate"}
-            }
+            },
+            "timings": {"$ref": "#/definitions/group_timings"}
           }
-        }
+        },
+        "timings": {"$ref": "#/definitions/group_timings"}
       }
     }
   },
   "definitions": {
+    "group_timings": {
+      "type": "object",
+      "description": "The request-level timings of a group request: prompt_n + cache_n covers the one prompt once, predicted_n is the sum of the sample token counts",
+      "additionalProperties": false,
+      "required": ["status", "prompt_n", "cache_n", "predicted_n",
+                   "decode_steps"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "prompt_n": {"type": ["integer", "null"]},
+        "cache_n": {"type": ["integer", "null"]},
+        "predicted_n": {"type": ["integer", "null"]},
+        "decode_steps": {"type": ["integer", "null"]}
+      }
+    },
     "mixed_stats": {
       "type": "object",
       "additionalProperties": false,

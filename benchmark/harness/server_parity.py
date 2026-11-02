@@ -222,8 +222,20 @@ def server_scores(port: int, tokens_csv: str,
     return [result["logprobs"] for result in results]
 
 
+class GroupSample(NamedTuple):
+    """A group request's sample streams plus the request-level `timings`."""
+
+    streams: list[list[int]]
+    # The request's shared prompt work is reported once, not per sample, and
+    # predicted_n/decode_steps are sums over the samples that actually ran.
+    prompt_n: int | None = None
+    cache_n: int | None = None
+    predicted_n: int | None = None
+    decode_steps: int | None = None
+
+
 def server_samples(port: int, tokens_csv: str, max_new_tokens: int,
-                   samples: dict, timeout_s: float) -> list[list[int]]:
+                   samples: dict, timeout_s: float) -> GroupSample:
     body = bench.parity_samples_body(tokens_csv, max_new_tokens, samples)
     _, payload = bench.http_json(
         f"http://127.0.0.1:{port}/generate", timeout_s, body)
@@ -235,7 +247,10 @@ def server_samples(port: int, tokens_csv: str, max_new_tokens: int,
     if any(len(stream) != max_new_tokens for stream in streams):
         bench.fail("/generate sample length differs from max_new_tokens",
                    bench.EXIT_PARTIAL)
-    return streams
+    timings = payload.get("timings") or {}
+    return GroupSample(streams, timings.get("prompt_n"), timings.get("cache_n"),
+                       timings.get("predicted_n"),
+                       timings.get("decode_steps"))
 
 
 # Counters and gauges recorded from /stats; the capacity pair is the server's
@@ -384,6 +399,18 @@ def parse_metrics(text: str) -> tuple[dict, list[str]]:
     for name in sorted(set(types) - set(samples)):
         errors.append(f"TYPE without a sample: {name}")
     return samples, errors
+
+
+def prompt_covered(prompt_n, cache_n, prompt_tokens: int) -> bool:
+    """Every prompt token was either forwarded or reused from the cache.
+
+    A driver that lost track of what it forwarded reports 0 + 0 and leaves a
+    client unable to derive prefill throughput; a group that reports its one
+    prompt once per sample overshoots instead. Both are the same rule: the
+    numbers must account for the prompt exactly once.
+    """
+    return (isinstance(prompt_n, int) and isinstance(cache_n, int)
+            and prompt_n + cache_n == prompt_tokens)
 
 
 def evaluate_telemetry(stats: dict, metrics: dict) -> tuple[dict, bool]:
@@ -2169,11 +2196,20 @@ def evaluate_errors(results: list[dict]) -> tuple[dict, bool]:
     return {"status": "pass" if passed else "fail", "cases": cases}, passed
 
 
-def evaluate_samples(server_streams: list[list[int]],
-                     cli_streams: list[list[int]]) -> tuple[dict, bool]:
+def evaluate_samples(group: GroupSample, cli_streams: list[list[int]],
+                     prompt_tokens: int) -> tuple[dict, bool]:
+    """Sample streams against the CLI, and the group's request-level timings.
+
+    A group is one request with one prompt. Tokens alone cannot catch a driver
+    that re-prefilled that prompt for every sample: the streams would still
+    match while the reported prompt work was n copies of the truth. The
+    timings claim is therefore checked beside the streams, against the streams
+    themselves -- `predicted_n` must be the tokens the server actually sent,
+    not a number the harness recomputes from its own request.
+    """
     candidates = []
     passed = True
-    for index, (server, cli) in enumerate(zip(server_streams, cli_streams)):
+    for index, (server, cli) in enumerate(zip(group.streams, cli_streams)):
         prefix = bench.matched_prefix(server, cli)
         candidate_passed = server == cli
         passed = passed and candidate_passed
@@ -2184,9 +2220,26 @@ def evaluate_samples(server_streams: list[list[int]],
             "actual": server,
             "expected": cli,
         })
+    counters = sum(len(stream) for stream in group.streams)
+    # One prompt, n samples: the prompt is accounted once (a per-sample
+    # prefill reports n times the prompt), and the predicted counters sum the
+    # samples that ran.
+    timings_passed = (prompt_covered(group.prompt_n, group.cache_n,
+                                     prompt_tokens)
+                      and group.predicted_n == counters
+                      and isinstance(group.decode_steps, int)
+                      and 0 <= group.decode_steps <= counters)
+    passed = passed and timings_passed
     return {
         "status": "pass" if passed else "fail",
         "candidates": candidates,
+        "timings": {
+            "status": "pass" if timings_passed else "fail",
+            "prompt_n": group.prompt_n,
+            "cache_n": group.cache_n,
+            "predicted_n": group.predicted_n,
+            "decode_steps": group.decode_steps,
+        },
     }, passed
 
 
@@ -2259,8 +2312,7 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
         # every transport here completes, so it must cover the prompt exactly.
         prompt_n = sample.prompt_n
         cache_n = sample.cache_n
-        timings_covered = (isinstance(prompt_n, int) and isinstance(cache_n, int)
-                           and prompt_n + cache_n == prompt_tokens)
+        timings_covered = prompt_covered(prompt_n, cache_n, prompt_tokens)
         mode_passed = mode_passed and timings_covered
         passed = passed and mode_passed
         modes[name] = {
@@ -2681,12 +2733,13 @@ def main(argv=None) -> int:
         samples_result = None
         if samples is not None and passed:
             samples_result, samples_passed = evaluate_samples(
-                group_streams, cli_group)
+                group_streams, cli_group, len(tokens))
             passed = passed and samples_passed
         control_result = None
         if samples is not None and passed:
             control_result, control_passed = evaluate_samples(
-                control_streams, [cli_stream] * len(control_streams))
+                control_streams, [cli_stream] * len(control_streams.streams),
+                len(tokens))
             passed = passed and control_passed
         termination_result = None
         if termination is not None:
@@ -2811,6 +2864,12 @@ def main(argv=None) -> int:
                   f"{candidate['status']}")
         print(f"  sample top_k=1 control: "
               f"{samples_result['top_k_control']['status']}")
+        # The timings claim is separate from token equality, so a run that
+        # fails only here must not print nothing but `pass` lines.
+        print(f"  sample timings: prompt {samples_result['timings']['prompt_n']}"
+              f"+{samples_result['timings']['cache_n']}"
+              f" predicted {samples_result['timings']['predicted_n']} "
+              f"{samples_result['timings']['status']}")
     if termination_result is not None:
         for name, case in termination_result["cases"].items():
             print(f"  termination[{name}]: finish={case['finish_reason']} "
