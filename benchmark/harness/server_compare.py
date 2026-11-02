@@ -168,6 +168,28 @@ def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
             "speedup": serial_wall_s / result.burst_wall_s}
 
 
+def require_prompt_accounting(label: str, samples: list[dict],
+                              prompt_tokens: int) -> None:
+    """Every sample of a cache-off leg accounts for the prompt it sent.
+
+    Both legs run with the prompt cache off, so nothing may be reported as
+    reused; the prefill rate prices `prompt_n` alone and cannot tell a lost
+    counter from a cheap prefill. Checked as each case finishes, so a broken
+    leg fails before the other one pays a model load and a full rep set.
+    """
+    for sample in samples:
+        if not bench.reuse_covered(sample["prompt_n"], sample["cache_n"],
+                                   prompt_tokens, 0):
+            # Both halves of the expected shape are spelled out: the numbers
+            # alone leave a reader to work out whether the sum or the reuse
+            # was the one that moved.
+            bench.fail(f"{label} prompt_n={sample['prompt_n']} "
+                       f"cache_n={sample['cache_n']} does not account for "
+                       f"prompt {prompt_tokens} with the cache off (expected "
+                       f"prompt_n={prompt_tokens}, cache_n=0)",
+                       bench.EXIT_PARTIAL)
+
+
 def summarize(label: str, samples: list[dict],
               max_new_tokens: int) -> dict:
     streams = [sample["tokens"] for sample in samples]
@@ -191,8 +213,8 @@ def summarize(label: str, samples: list[dict],
     }
 
 
-def run_leg(command: list[str], port: int, cases, sampler, log_prefix: str,
-            args, burst_bodies: list[bytes] | None = None,
+def run_leg(label: str, command: list[str], port: int, cases, sampler,
+            log_prefix: str, args, burst_bodies: list[bytes] | None = None,
             burst_path: str = "/generate", gauge: str | None = "stats"
             ) -> tuple[list[list[dict]], dict | None, str]:
     process, log_path = bench.start_server(command, port,
@@ -200,11 +222,13 @@ def run_leg(command: list[str], port: int, cases, sampler, log_prefix: str,
     burst = None
     try:
         samples = []
-        for _, body, warmup_body in cases:
+        for length, body, warmup_body in cases:
             for _ in range(args.warmup):
                 sampler(port, warmup_body, args.request_timeout_s)
-            samples.append([sampler(port, body, args.request_timeout_s)
-                            for _ in range(args.reps)])
+            reps = [sampler(port, body, args.request_timeout_s)
+                    for _ in range(args.reps)]
+            require_prompt_accounting(label, reps, length)
+            samples.append(reps)
         if burst_bodies:
             result = bench.run_burst(port, burst_bodies,
                                      args.request_timeout_s, burst_path,
@@ -345,7 +369,7 @@ def main(argv=None) -> int:
         if args.concurrency:
             instinct_burst = [case_plan[0]["instinct"]] * args.concurrency
         instinct_samples, instinct_burst, instinct_log = run_leg(
-            instinct_command, instinct_port, instinct_cases,
+            "instinct", instinct_command, instinct_port, instinct_cases,
             sample_instinct_stream if args.stream else sample_instinct,
             "instinct-server-", args, instinct_burst)
 
@@ -374,7 +398,7 @@ def main(argv=None) -> int:
         if args.concurrency:
             llama_burst = [case_plan[0]["llama"]] * args.concurrency
         llama_samples, llama_burst, llama_log = run_leg(
-            llama_command, llama_port, llama_cases,
+            "llama", llama_command, llama_port, llama_cases,
             sample_llama_stream if args.stream else sample_llama,
             "llama-server-", args, llama_burst, "/completion",
             gauge="metrics")

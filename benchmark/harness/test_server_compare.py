@@ -16,13 +16,13 @@ import bench  # noqa: E402
 import server_compare  # noqa: E402
 
 
-def sample(tokens, *, prompt_n=1024, prompt_ms=2.0, predicted_n=4,
+def sample(tokens, *, prompt_n=1024, cache_n=0, prompt_ms=2.0, predicted_n=4,
            predicted_ms=100.0, wall_s=0.2, ttft_s=None):
     # Same producer as the harness, so the fixture cannot drift from the row
     # shape the comparison readout writes.
     return bench.server_compare_row(
         tokens, "max_tokens", wall_s, ttft_s,
-        {"prompt_n": prompt_n, "prompt_ms": prompt_ms,
+        {"prompt_n": prompt_n, "cache_n": cache_n, "prompt_ms": prompt_ms,
          "predicted_n": predicted_n, "predicted_ms": predicted_ms},
         predicted_n - 1)
 
@@ -173,6 +173,31 @@ class SummarizeTest(unittest.TestCase):
     def test_short_stream_fails(self):
         with self.assertRaises(bench.BenchError):
             server_compare.summarize("llama", [sample([1, 2])], 4)
+
+
+class RequirePromptAccountingTest(unittest.TestCase):
+    """A cache-off leg must report the whole prompt as forwarded.
+
+    The rule itself (and its truth table) belongs to `bench.reuse_covered`;
+    what this leg owns is that it applies it with `reused = 0` to every rep.
+    """
+
+    def test_a_full_prefill_passes(self):
+        server_compare.require_prompt_accounting(
+            "instinct", [sample([1, 2, 3, 4])], 1024)
+
+    def test_a_prompt_the_sample_does_not_account_for_fails(self):
+        # A split prefill that lost the rest reports less than the prompt, and
+        # reuse with the cache off is a leg that was not configured as claimed.
+        for prompt_n, cache_n in ((1000, 0), (None, 0),
+                                  (1000, 24),    # sums, but reports reuse
+                                  (1024, 24)):   # sums, every token reused
+            with self.subTest(prompt_n=prompt_n, cache_n=cache_n):
+                with self.assertRaises(bench.BenchError):
+                    server_compare.require_prompt_accounting(
+                        "instinct",
+                        [sample([1, 2, 3, 4], prompt_n=prompt_n,
+                                cache_n=cache_n)], 1024)
 
 
 if __name__ == "__main__":

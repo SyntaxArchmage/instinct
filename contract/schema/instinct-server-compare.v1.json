@@ -94,6 +94,13 @@
             "null"
           ]
         },
+        "cache_n": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "prompt tokens the server reused instead of forwarding; both legs run with the cache off"
+        },
         "prompt_ms": {
           "type": [
             "number",

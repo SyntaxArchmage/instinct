@@ -279,6 +279,10 @@ CUDA device 直接失败，避免静默退回 CPU 让读数不可比。`--requir
 `deterministic`）——一份对照读数如果连"两侧在哪些 prompt 上一致"都没有记，就等于
 没对照。这里是 measurement 而不是 verdict：是否该拿 token 相等做门槛仍属 19 的
 OPEN，CI 不用 cross-llama token 相等做 blocking gate（ref-margin 口径见 09 §7）。
+两侧都关闭 prompt cache，所以每条 sample 也必须把 prompt 交代清楚：
+`prompt_n + cache_n == prompt_tokens` 且 `cache_n == 0`（`bench.reuse_covered`，与
+parity gate 同一条规则；每个 case 跑完立即校验，不会让另一条 leg 白跑）。sample 因此
+记录 `cache_n`。
 
 ```bash
 SERVER=1 benchmark/setup_llama_cpp.sh

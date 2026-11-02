@@ -1185,7 +1185,7 @@ def make_server_compare(**overrides):
     # The row comes from the producer, so the fixture cannot drift from it.
     sample = bench.server_compare_row(
         [1, 2], "max_tokens", 0.5, None,
-        {"prompt_n": 64, "prompt_ms": 1.0, "predicted_n": 2,
+        {"prompt_n": 64, "cache_n": 0, "prompt_ms": 1.0, "predicted_n": 2,
          "predicted_ms": 10.0}, 1)
     leg = {"samples": [sample], "streams_deterministic": True,
            "wall_s": stat, "ttft_s": dict(stat, median=None),

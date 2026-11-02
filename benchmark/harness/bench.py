@@ -1212,7 +1212,9 @@ def prompt_covered(prompt_n, cache_n, prompt_tokens: int) -> bool:
 
 
 # One sample row of the server-vs-llama comparison readout. The schema and the
-# harness tests both read this shape, so it is produced in one place.
+# harness tests both read this shape, so it is produced in one place. `cache_n`
+# is kept beside `prompt_n` so the comparison can hold each sample to
+# `reuse_covered`: its prefill rate prices `prompt_n` alone.
 def server_compare_row(tokens: list[int], finish_reason, wall_s: float,
                        ttft_s, timings: dict,
                        decode_steps: int | None) -> dict:
@@ -1222,6 +1224,7 @@ def server_compare_row(tokens: list[int], finish_reason, wall_s: float,
         "wall_s": wall_s,
         "ttft_s": ttft_s,
         "prompt_n": timings.get("prompt_n"),
+        "cache_n": timings.get("cache_n"),
         "prompt_ms": timings.get("prompt_ms"),
         "predicted_n": timings.get("predicted_n"),
         "predicted_ms": timings.get("predicted_ms"),
