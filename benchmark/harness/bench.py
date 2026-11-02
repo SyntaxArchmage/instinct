@@ -1182,6 +1182,35 @@ def parity_samples_body(tokens_csv: str, max_new_tokens: int,
                          seed=samples["seed"], sampling=samples).encode()
 
 
+def reuse_covered(prompt_n, cache_n, prompt_tokens: int,
+                  reused: int | None) -> bool:
+    """The prompt was accounted for, and the cache's share matches the cache.
+
+    `prompt_covered` alone cannot tell a prefix hit from a full re-prefill: both
+    cover the prompt, and a driver that reported the whole prompt as forwarded
+    on a hit would price a prefill the engine skipped. Where the leg observed
+    how much the cache reused (`reused`, None when only the sum is decidable),
+    this also requires the cache's share to be exactly that.
+    """
+    return (prompt_covered(prompt_n, cache_n, prompt_tokens)
+            and (reused is None or cache_n == reused))
+
+
+def prompt_covered(prompt_n, cache_n, prompt_tokens: int) -> bool:
+    """Every prompt token was either forwarded or reused from the cache.
+
+    A driver that lost track of what it forwarded reports 0 + 0 and leaves a
+    client unable to derive prefill throughput; a group that reports its one
+    prompt once per sample overshoots instead. Both are the same rule: the
+    numbers must account for the prompt exactly once.
+
+    Counters are type-checked too: `True` is an `int` in Python and would sum
+    as 1, but a JSON boolean in a count field is a broken response, not a count.
+    """
+    return (type(prompt_n) is int and type(cache_n) is int
+            and prompt_n + cache_n == prompt_tokens)
+
+
 # One sample row of the server-vs-llama comparison readout. The schema and the
 # harness tests both read this shape, so it is produced in one place.
 def server_compare_row(tokens: list[int], finish_reason, wall_s: float,

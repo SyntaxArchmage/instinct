@@ -131,7 +131,9 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 第一个 variant 的 server 就是权威来源，不为探测再付一次 model load），再用
 repeat/alternate/cycle/growth prompt 负载发 HTTP POST
 `/generate`（`--mode score` 时改发 `/score`，token list 放 body，避开 64 KiB header
-限制），逐请求读取 `/stats` delta 并把样本
+限制），逐请求读取 `/stats` delta，并按 gate 同一条规则
+（`bench.reuse_covered`）校验 response 的 `prompt_n + cache_n` 与这条请求自己造成的
+reuse——`0 + 0` 不再合法，否则该 sample 会被打上 tag 并用 0 拉低 prefill 中位数。样本
 分成 exact hit / prefix hit / miss / uncached / ineligible（ineligible 表示 prompt
 超过 effective cache budget，服务器不尝试缓存）。cache 分辨率：budget axis 来自
 `--cache-budgets`，否则 `--cache-tokens`（默认 32768），两者不能同时给出；entry

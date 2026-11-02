@@ -396,10 +396,8 @@ class ReuseWindowCoveredTest(unittest.TestCase):
     def test_it_is_not_a_per_response_rule(self):
         # A response that over-reports a hit beside one that under-reports it
         # sums to the window's total: the ledger half cannot separate them,
-        # which is why every caller pairs it with `reuse_covered`.
+        # which is why every caller pairs it with `bench.reuse_covered`.
         self.assertTrue(server_parity.reuse_window_covered(self.make(8, 0), 8))
-        self.assertFalse(server_parity.reuse_covered(0, 8, 4, 4))
-        self.assertFalse(server_parity.reuse_covered(4, 0, 4, 4))
 
     def test_a_missing_counter_cannot_satisfy_a_nonzero_window(self):
         # `cache_n` defaults to None; reading it as 0 is only sound when the

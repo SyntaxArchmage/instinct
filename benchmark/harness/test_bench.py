@@ -1115,6 +1115,29 @@ class PlanVariantsTest(unittest.TestCase):
             [(0, 0), (4096, 4)])
 
 
+class PromptCoveredTest(unittest.TestCase):
+    def test_the_prompt_is_accounted_once(self):
+        self.assertTrue(bench.prompt_covered(0, 64, 64))     # exact hit
+        self.assertTrue(bench.prompt_covered(64, 0, 64))     # full prefill
+        self.assertTrue(bench.prompt_covered(32, 32, 64))    # prefix hit
+        for prompt_n, cache_n in ((0, 0),            # nothing reported
+                                  (0, 63),           # a token lost
+                                  (64, 64),          # prompt counted twice
+                                  (None, 64),        # missing field
+                                  (True, 63)):       # bool is not a count
+            self.assertFalse(bench.prompt_covered(prompt_n, cache_n, 64),
+                             (prompt_n, cache_n))
+
+    def test_the_reused_share_must_match_the_cache(self):
+        # A cover-valid response can still misdescribe the cache: 64 + 0 on an
+        # exact hit covers the prompt and prices a prefill the cache skipped.
+        self.assertTrue(bench.reuse_covered(0, 64, 64, 64))
+        self.assertFalse(bench.reuse_covered(64, 0, 64, 64))
+        # None means the caller could not observe the reuse (a cancelled
+        # prompt leaves 0 + 0 legitimately); the sum rule still applies.
+        self.assertTrue(bench.reuse_covered(0, 0, 0, None))
+
+
 class VariantLimitsTest(unittest.TestCase):
     """The variant server's own `/model` bounds `--continuations`."""
 

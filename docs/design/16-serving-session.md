@@ -238,10 +238,16 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `/generate` 与 `/score` 的控制各吃一个 400，而失败原因看起来与 cap 无关。
   `server_bench` 也不再持有副本：第一个 variant 的 server 起来后先读它的 `/model`，
   用读回的 `max_score_continuations` 校验 `--continuations`（该上限与 cache 配置无关，
-  所以这个 server 就是权威来源，不必再起一个），两个 harness 都以 server 的承诺为界（CLI 侧 `MAX_CONNECTIONS_LIMIT` / `SERVER_MAX_QUEUED_LIMIT` 是另一回事：
-  它们是本 harness 自己能接受的启动参数范围，不是 server 的承诺）。擅自改 cap 的
-  engine 会让 gate 失败，而不是让 harness 去测一个过期的数字。
-  `mtp` 回报该 checkpoint 是否带 MTP draft head（它取自已加载的 MTP 权重，
+  所以这个 server 就是权威来源，不必再起一个），两个 harness 都以 server 的承诺为
+  界（CLI 侧 `MAX_CONNECTIONS_LIMIT` / `SERVER_MAX_QUEUED_LIMIT` 是另一回事：它们是
+  本 harness 自己能接受的启动参数范围，不是 server 的承诺）。擅自改 cap 的 engine
+  会让 gate 失败，而不是让 harness 去测一个过期的数字。
+- 同一组记账谓词（`bench.prompt_covered` / `bench.reuse_covered`）放在 `bench.py`：
+  gate 与 `server_bench` 都用它们，后者不再接受 `0 + 0`，也不再只在总和大于 0 时才
+  比对 `cache_n` 与 `/stats` 的 reused delta——否则一个什么都没记的 response 会被打上
+  cache tag，并用 0 拉低该 tag 的 prefill 中位数。`server_bench` 从不发
+  `timeout_ms`，所以它这里看到的完成请求不会是合法取消的 0 + 0。
+- `mtp` 回报该 checkpoint 是否带 MTP draft head（它取自已加载的 MTP 权重，
   而不是 config 字段）：`speculative=1` 能否工作取决于它，client 不该靠"先发一个
   400"来发现；没有 draft head 时 `speculative=1` 在解析期返回 400
   `model has no MTP draft head`。gate 的 speculative 两条 transport 以它为前提，

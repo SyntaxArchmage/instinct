@@ -245,10 +245,6 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             except (KeyError, TypeError) as error:
                 bench.fail(f"request {index} response missing timings: {error}",
                            bench.EXIT_PARTIAL)
-            if prompt_n + cache_n not in (0, prompt_len):
-                bench.fail(
-                    f"request {index} prompt_n={prompt_n} + cache_n={cache_n} "
-                    f"does not cover prompt {prompt_len}", bench.EXIT_PARTIAL)
             current = read_stats(port)
             hits = current["prefill_cache_hits"] - previous["prefill_cache_hits"]
             misses = (current["prefill_cache_misses"] -
@@ -266,10 +262,16 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             else:
                 bench.fail(f"request {index} cache delta hits={hits} misses={misses}",
                            bench.EXIT_PARTIAL)
-            if prompt_n + cache_n > 0 and cache_n != reused:
+            # Same rule as the parity gate: the prompt is accounted once, and
+            # the reused share is exactly what this request's lookup caused.
+            # 0 + 0 is not a valid account.
+            # No timeout_ms is ever sent, so a request that completes here
+            # cannot be a legitimately cancelled 0 + 0.
+            if not bench.reuse_covered(prompt_n, cache_n, prompt_len, reused):
                 bench.fail(
-                    f"request {index} cache_n={cache_n} but /stats reused={reused}",
-                    bench.EXIT_PARTIAL)
+                    f"request {index} prompt_n={prompt_n} cache_n={cache_n} "
+                    f"does not account for prompt {prompt_len} (reused "
+                    f"{reused})", bench.EXIT_PARTIAL)
             if args.pattern == "growth" and tag == "prefix":
                 expected = prompts[index - 1][1]
                 if cache_n != expected:

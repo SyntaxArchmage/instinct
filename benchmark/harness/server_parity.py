@@ -476,32 +476,6 @@ def reuse_window_covered(responses, reused: int) -> bool:
     return sum(response.cache_n or 0 for response in responses) == reused
 
 
-def reuse_covered(prompt_n, cache_n, prompt_tokens: int,
-                  reused: int | None) -> bool:
-    """The prompt was accounted for, and the cache's share matches the cache.
-
-    `prompt_covered` alone cannot tell a prefix hit from a full re-prefill: both
-    cover the prompt, and a driver that reported the whole prompt as forwarded
-    on a hit would price a prefill the engine skipped. Where the leg observed
-    how much the cache reused (`reused`, None when only the sum is decidable),
-    this also requires the cache's share to be exactly that.
-    """
-    return (prompt_covered(prompt_n, cache_n, prompt_tokens)
-            and (reused is None or cache_n == reused))
-
-
-def prompt_covered(prompt_n, cache_n, prompt_tokens: int) -> bool:
-    """Every prompt token was either forwarded or reused from the cache.
-
-    A driver that lost track of what it forwarded reports 0 + 0 and leaves a
-    client unable to derive prefill throughput; a group that reports its one
-    prompt once per sample overshoots instead. Both are the same rule: the
-    numbers must account for the prompt exactly once.
-    """
-    return (isinstance(prompt_n, int) and isinstance(cache_n, int)
-            and prompt_n + cache_n == prompt_tokens)
-
-
 def evaluate_telemetry(stats: dict, metrics: dict) -> tuple[dict, bool]:
     """At-rest /stats balance plus its /metrics mirror.
 
@@ -1107,8 +1081,9 @@ def evaluate_prefix_hit(result: GenerateSummary, reference: list[int],
     # it is compared with the counter the run actually reported: a disagreement
     # between the two stays a cache-counter failure, and the response is not
     # blamed for it.
-    reuse_ok = reuse_covered(result.prompt_n, result.cache_n, len(prompt),
-                             stats.get("prefill_cache_reused_tokens_delta"))
+    reuse_ok = bench.reuse_covered(result.prompt_n, result.cache_n,
+                                   len(prompt),
+                                   stats.get("prefill_cache_reused_tokens_delta"))
     passed = stats_passed and reuse_ok and result.tokens == reference
     return {
         "status": "pass" if passed else "fail",
@@ -1205,7 +1180,7 @@ def evaluate_termination(results: dict[str, GenerateSummary],
             # that reuse exactly, not merely cover the prompt. Without this a
             # response could report a prefill the cache skipped, and the window
             # total below could not tell which of the twelve did.
-            reuse_ok = reuse_covered(result.prompt_n, result.cache_n,
+            reuse_ok = bench.reuse_covered(result.prompt_n, result.cache_n,
                                      prompt_tokens, prompt_tokens)
             case_passed = (result.tokens == expected_tokens
                            and result.finish_reason == expected_finish
@@ -1276,7 +1251,7 @@ def evaluate_logit_processors(results: dict[str, GenerateSummary],
     passed = True
     for name, tokens in expected.items():
         result = results[name]
-        reuse_ok = reuse_covered(result.prompt_n, result.cache_n,
+        reuse_ok = bench.reuse_covered(result.prompt_n, result.cache_n,
                                  prompt_tokens, reused[name])
         case_passed = (result.tokens == tokens
                        and result.finish_reason == "max_tokens" and reuse_ok)
@@ -2412,8 +2387,8 @@ def evaluate_samples(group: GroupSample, cli_streams: list[list[int]],
     expected_steps = sum(max(len(stream) - 1, 0) for stream in group.streams)
     # A group is one request: its prompt work is accounted once, and the reuse
     # in that account must be what the request's own cache lookup moved.
-    reuse_ok = reuse_covered(group.prompt_n, group.cache_n, prompt_tokens,
-                             reused)
+    reuse_ok = bench.reuse_covered(group.prompt_n, group.cache_n,
+                                   prompt_tokens, reused)
     timings_passed = (reuse_ok
                       and group.predicted_n == counters
                       and group.decode_steps == expected_steps)
@@ -2475,7 +2450,8 @@ def score_counters_covered(run: ScoreRun, prompt_tokens: int,
     # first token is scored from the prompt logits, so the rows fed through a
     # forward are the returned tokens minus one per continuation.
     forwarded = sum(max(len(logprobs) - 1, 0) for logprobs in run.logprobs)
-    return (reuse_covered(run.prompt_n, run.cache_n, prompt_tokens, reused)
+    return (bench.reuse_covered(run.prompt_n, run.cache_n, prompt_tokens,
+                                reused)
             and run.scored_n == returned
             and run.forwarded_n == forwarded)
 
@@ -2498,8 +2474,8 @@ def score_counters(run: ScoreRun, prompt_tokens: int, reused: int) -> dict:
         "cache_n": run.cache_n,
         "reused_tokens": reused,
         # The reuse half of the verdict, so a failure says which rule broke.
-        "reuse_covered": reuse_covered(run.prompt_n, run.cache_n,
-                                       prompt_tokens, reused),
+        "reuse_covered": bench.reuse_covered(run.prompt_n, run.cache_n,
+                                            prompt_tokens, reused),
         "scored_n": run.scored_n,
         "forwarded_n": run.forwarded_n,
         "continuation_count": len(run.logprobs),
@@ -2590,8 +2566,8 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
         # alone would also admit a hit reported as a full prefill.
         prompt_n = sample.prompt_n
         cache_n = sample.cache_n
-        reuse_ok = reuse_covered(prompt_n, cache_n, prompt_tokens,
-                                 reused[name])
+        reuse_ok = bench.reuse_covered(prompt_n, cache_n, prompt_tokens,
+                                       reused[name])
         mode_passed = mode_passed and reuse_ok
         # The transport asked for decides the counter's unit: a speculative
         # request reports draft attempts, which the same response counts.
