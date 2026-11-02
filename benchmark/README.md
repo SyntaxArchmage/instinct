@@ -543,9 +543,10 @@ verdict 并入 `parity.json`（写出前与读取 `--parity` 时都按
 `record_run.py` 链路会消费它；CI 沿用 parity step 的 PR advisory / main blocking
 策略。readout 写 `status=pass|fail`、`transports`（四路各自 matched_prefix、
 token 流、speculative counters（只有被要求 speculative 的腿必须报 drafts/accepted，
-`drafts > 0` 且 `accepted <= drafts`；普通腿报出它们就是跑错了 driver），prompt 记账 `prompt_n + cache_n == prompt`，
-exact cache hit 为 `0 + N`；transports 与 samples 两条 leg 都读这两个字段，串行
-driver 一度全报 0 就是这样漏掉的），以及四路各自的 `decode_steps_covered`：这些
+`drafts > 0` 且 `accepted <= drafts`；普通腿报出它们就是跑错了 driver），prompt 记账 `prompt_n + cache_n == prompt`
+且 `cache_n` 等于该请求自己造成的 reuse（首条 miss 为 0、exact hit 为 `N`，见
+`reuse_covered`）；transports 与 samples 两条 leg 都读这两个字段，串行 driver 一度
+全报 0 就是这样漏掉的），以及四路各自的 `decode_steps_covered`：这些
 探针跑满预算，所以 `decode_steps` 由 token 流决定（termination leg 查的是提前停止的
 另一半，同一条规则）、`score.candidates` 与 `score.batch_counters`（logprob 归因与
 request-level 计数核对）、`samples.candidates`

@@ -212,7 +212,7 @@ def make_server_artifact(**overrides):
     """The smallest readout the server parity contract accepts."""
     reply = {"status": 200, "finish_reason": "max_tokens"}
     artifact = {
-        "schema": "instinct-server-parity.v36",
+        "schema": "instinct-server-parity.v37",
         "created_at": "2026-10-30T00:00:00Z",
         "code": make_code(),
         "model": {"path": "model.gguf", "sha256": "d" * 64},
@@ -227,7 +227,8 @@ def make_server_artifact(**overrides):
         "transports": {name: {
             "status": "pass", "matched_prefix": 8, "tokens": [1, 2],
             "speculative_drafts": None, "speculative_accepted": None,
-            "prompt_n": 64, "cache_n": 0, "timings_covered": True,
+            "prompt_n": 64, "cache_n": 0, "reuse_covered": True,
+            "reused_tokens": 0,
             "decode_steps": 1, "decode_steps_covered": True,
             "drafts_covered": True}
             for name in ("nonstream", "stream", "speculative",

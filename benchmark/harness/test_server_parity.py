@@ -1865,13 +1865,21 @@ class EvaluateSpeculativeStatsTest(unittest.TestCase):
 
 
 class EvaluateTransportsTest(unittest.TestCase):
+    def evaluate(self, samples, mtp_modes=set(), reused=None):
+        """By default each request's cache counter is the reuse its response
+        reports, so tests about the other rules are not tripped by this one;
+        the reuse tests pass the counter the run actually moved."""
+        if reused is None:
+            reused = {name: sample.cache_n for name, sample in samples.items()}
+        return server_parity.evaluate_transports(
+            samples, [1, 2, 3], 3, mtp_modes, PROMPT_TOKENS, reused)
+
     def test_both_transports_must_match(self):
         samples = {
             "nonstream": transport_sample([1, 2, 3]),
             "stream": transport_sample([1, 2, 3]),
         }
-        modes, passed = server_parity.evaluate_transports(
-            samples, [1, 2, 3], 3, set(), PROMPT_TOKENS)
+        modes, passed = self.evaluate(samples)
         self.assertTrue(passed)
         self.assertEqual(modes["stream"]["status"], "pass")
 
@@ -1880,21 +1888,18 @@ class EvaluateTransportsTest(unittest.TestCase):
             "nonstream": transport_sample([1, 2, 3]),
             "stream": transport_sample([1, 9, 3]),
         }
-        modes, passed = server_parity.evaluate_transports(
-            samples, [1, 2, 3], 3, set(), PROMPT_TOKENS)
+        modes, passed = self.evaluate(samples)
         self.assertFalse(passed)
         self.assertEqual(modes["stream"]["matched_prefix"], 1)
         self.assertEqual(modes["stream"]["status"], "fail")
 
     def test_speculative_requires_draft_counters(self):
         samples = {"speculative": transport_sample([1, 2, 3])}
-        _, passed = server_parity.evaluate_transports(
-            samples, [1, 2, 3], 3, {"speculative"}, PROMPT_TOKENS)
+        _, passed = self.evaluate(samples, {"speculative"})
         self.assertFalse(passed)
         samples["speculative"] = transport_sample([1, 2, 3], drafts=4,
                                                   accepted=2)
-        modes, passed = server_parity.evaluate_transports(
-            samples, [1, 2, 3], 3, {"speculative"}, PROMPT_TOKENS)
+        modes, passed = self.evaluate(samples, {"speculative"})
         self.assertTrue(passed)
         self.assertEqual(modes["speculative"]["speculative_drafts"], 4)
 
@@ -1903,8 +1908,7 @@ class EvaluateTransportsTest(unittest.TestCase):
         # response carrying them means the server ran the wrong driver.
         samples = {"nonstream": transport_sample([1, 2, 3], drafts=2,
                                                  accepted=1)}
-        modes, passed = server_parity.evaluate_transports(
-            samples, [1, 2, 3], 3, set(), PROMPT_TOKENS)
+        modes, passed = self.evaluate(samples)
         self.assertFalse(passed)
         self.assertFalse(modes["nonstream"]["drafts_covered"])
 
@@ -1913,22 +1917,21 @@ class EvaluateTransportsTest(unittest.TestCase):
         for accepted in (3, None):
             samples = {"speculative": transport_sample(
                 [1, 2, 3], drafts=2, accepted=accepted)}
-            modes, passed = server_parity.evaluate_transports(
-                samples, [1, 2, 3], 3, {"speculative"}, PROMPT_TOKENS)
+            modes, passed = self.evaluate(samples, {"speculative"})
             self.assertFalse(passed, accepted)
             self.assertFalse(modes["speculative"]["drafts_covered"], accepted)
 
     def test_prompt_counts_must_cover_the_prompt(self):
         # Both shapes the serial driver used to report: nothing forwarded at
-        # all, and a cache hit that claims tokens no one forwarded.
+        # all, and a cache hit that claims tokens no one forwarded. The reuse
+        # map matches the response here, so only the sum rule can fail.
         for prompt_n, cache_n in ((0, 0), (0, 9), (2, 0)):
             samples = {"nonstream": transport_sample(
                 [1, 2, 3], prompt_n=prompt_n, cache_n=cache_n)}
-            modes, passed = server_parity.evaluate_transports(
-                samples, [1, 2, 3], 3, set(), PROMPT_TOKENS)
+            modes, passed = self.evaluate(samples)
             case = (prompt_n, cache_n)
             self.assertFalse(passed, case)
-            self.assertFalse(modes["nonstream"]["timings_covered"], case)
+            self.assertFalse(modes["nonstream"]["reuse_covered"], case)
             self.assertEqual(modes["nonstream"]["status"], "fail", case)
 
     def test_decode_counters_must_match_the_tokens(self):
@@ -1940,8 +1943,7 @@ class EvaluateTransportsTest(unittest.TestCase):
         self.assertEqual(honest.decode_steps, 2)
         for decode_steps in (3, 1, 0, None):  # over, under, absent
             samples = {"nonstream": honest._replace(decode_steps=decode_steps)}
-            modes, passed = server_parity.evaluate_transports(
-                samples, [1, 2, 3], 3, set(), PROMPT_TOKENS)
+            modes, passed = self.evaluate(samples)
             self.assertFalse(passed, decode_steps)
             self.assertFalse(modes["nonstream"]["decode_steps_covered"],
                              decode_steps)
@@ -1956,17 +1958,34 @@ class EvaluateTransportsTest(unittest.TestCase):
         self.assertEqual(honest.decode_steps, 2)
         for decode_steps in (1, 3, None):
             samples = {"speculative": honest._replace(decode_steps=decode_steps)}
-            modes, passed = server_parity.evaluate_transports(
-                samples, [1, 2, 3], 3, {"speculative"}, PROMPT_TOKENS)
+            modes, passed = self.evaluate(samples, {"speculative"})
             self.assertFalse(passed, decode_steps)
             self.assertFalse(modes["speculative"]["decode_steps_covered"],
                              decode_steps)
 
+    def test_a_hit_must_report_the_reuse_it_caused(self):
+        # The first transport fills the cache and the rest hit it. Response
+        # accounting must match the counter each request moved: a driver that
+        # reported the whole prompt as forwarded on a hit covers the sum but
+        # prices a prefill the cache skipped.
+        miss = transport_sample([1, 2, 3], prompt_n=PROMPT_TOKENS, cache_n=0)
+        hit = transport_sample([1, 2, 3], prompt_n=0, cache_n=PROMPT_TOKENS)
+        reused = {"nonstream": 0, "stream": PROMPT_TOKENS}
+        _, passed = self.evaluate({"nonstream": miss, "stream": hit},
+                                  reused=reused)
+        self.assertTrue(passed)
+        # The same hit, reported as a full prefill: the sum still holds.
+        lied = hit._replace(prompt_n=PROMPT_TOKENS, cache_n=0)
+        modes, passed = self.evaluate({"nonstream": miss, "stream": lied},
+                                      reused=reused)
+        self.assertFalse(passed)
+        self.assertFalse(modes["stream"]["reuse_covered"])
+        self.assertTrue(modes["nonstream"]["reuse_covered"])
+
     def test_an_exact_cache_hit_covers_the_prompt(self):
         samples = {"nonstream": transport_sample([1, 2, 3], prompt_n=0,
                                                  cache_n=PROMPT_TOKENS)}
-        modes, passed = server_parity.evaluate_transports(
-            samples, [1, 2, 3], 3, set(), PROMPT_TOKENS)
+        modes, passed = self.evaluate(samples)
         self.assertTrue(passed)
         self.assertEqual(modes["nonstream"]["cache_n"], PROMPT_TOKENS)
 

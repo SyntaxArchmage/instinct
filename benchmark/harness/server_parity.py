@@ -2497,12 +2497,14 @@ def evaluate_speculative_stats(stats_before: dict, stats_after: dict,
 
 def evaluate_transports(server_samples: dict[str, ServerSample],
                         cli_stream: list[int], expected: int,
-                        mtp_modes: set[str], prompt_tokens: int
-                        ) -> tuple[dict, bool]:
+                        mtp_modes: set[str], prompt_tokens: int,
+                        reused: dict[str, int]) -> tuple[dict, bool]:
     """Every transport returns the reference stream and honest counters.
 
     These probes run the full token budget, so the stream itself decides the
-    decode counter; see `steps_covered` for the rule.
+    decode counter; see `steps_covered` for the rule. The first request fills
+    the cache and the rest hit it, so each response's prompt accounting is
+    compared with the reuse its own request moved -- see `reuse_covered`.
     """
     modes = {}
     passed = True
@@ -2514,16 +2516,17 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
                                            name in mtp_modes)
         mode_passed = mode_passed and drafts_ok
         # Every prompt token is either forwarded (prompt_n) or reused from the
-        # cache (cache_n). A driver that lost track of what it forwarded would
-        # report 0 + 0 and leave a client unable to derive prefill throughput --
-        # which is exactly what happened on the serial driver's path, where
-        # these two fields went unread for a release. server_bench.py states the
-        # same rule more loosely (it also admits a cancelled prompt's 0 + 0);
-        # every transport here completes, so it must cover the prompt exactly.
+        # cache (cache_n), and the reused share must be the reuse this request
+        # itself caused -- see `reuse_covered`. A driver that lost track of what
+        # it forwarded would report 0 + 0 and leave a client unable to derive
+        # prefill throughput, which is exactly what happened on the serial
+        # driver's path where these fields went unread for a release; the sum
+        # alone would also admit a hit reported as a full prefill.
         prompt_n = sample.prompt_n
         cache_n = sample.cache_n
-        timings_covered = prompt_covered(prompt_n, cache_n, prompt_tokens)
-        mode_passed = mode_passed and timings_covered
+        reuse_ok = reuse_covered(prompt_n, cache_n, prompt_tokens,
+                                 reused[name])
+        mode_passed = mode_passed and reuse_ok
         # The transport asked for decides the counter's unit: a speculative
         # request reports draft attempts, which the same response counts.
         steps_ok = steps_covered(sample.decode_steps, sample.tokens,
@@ -2538,7 +2541,8 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
             "speculative_accepted": sample.accepted,
             "prompt_n": prompt_n,
             "cache_n": cache_n,
-            "timings_covered": timings_covered,
+            "reused_tokens": reused[name],
+            "reuse_covered": reuse_ok,
             "decode_steps": sample.decode_steps,
             "decode_steps_covered": steps_ok,
             "drafts_covered": drafts_ok,
@@ -2704,12 +2708,22 @@ def main(argv=None) -> int:
             # move the draft counters, so the process accounting below is a
             # continuation of these responses rather than a wider guess.
             spec_stats_before = read_stats(port, args.request_timeout_s)
-            server_streams = {
-                name: server_tokens(port, tokens_csv, args.max_new_tokens,
-                                    args.request_timeout_s, stream,
-                                    speculative)
-                for name, stream, speculative in TRANSPORTS
-            }
+            server_streams = {}
+            transport_reuse = {}
+            previous = spec_stats_before
+            for name, stream, speculative in TRANSPORTS:
+                server_streams[name] = server_tokens(
+                    port, tokens_csv, args.max_new_tokens,
+                    args.request_timeout_s, stream, speculative)
+                # What this request's own lookup moved: the first fills the cache
+                # and the rest reuse it. Consecutive snapshots, so the seed above
+                # and each `current` also serve as the next request's `before`.
+                current = read_stats(port, args.request_timeout_s)
+                deltas, _ = stats_deltas(
+                    previous, current, {"prefill_cache_reused_tokens": 0})
+                transport_reuse[name] = deltas[
+                    "prefill_cache_reused_tokens_delta"]
+                previous = current
             server_logprobs = [
                 server_scores(port, tokens_csv, [continuation],
                               args.request_timeout_s)
@@ -2955,7 +2969,7 @@ def main(argv=None) -> int:
         mtp_modes = {name for name, _, speculative in TRANSPORTS if speculative}
         modes, passed = evaluate_transports(server_streams, cli_stream,
                                             args.max_new_tokens, mtp_modes,
-                                            len(tokens))
+                                            len(tokens), transport_reuse)
         score_result = None
         if score_csvs and passed:
             score_result, score_passed = evaluate_score_run(
@@ -3015,7 +3029,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v36",
+            "schema": "instinct-server-parity.v37",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},

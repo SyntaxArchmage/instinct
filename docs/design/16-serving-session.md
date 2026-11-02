@@ -320,6 +320,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   - exact hit 时本实现直接 clone prompt logits，因此 `cache_n = prompt_tokens`、
     `prompt_n = 0`；llama.cpp 会重算最后一个 token（`cache_n = N-1`、`prompt_n = 1`），
     数值会差 1。
+  - transports leg 的首条请求 fill cache（`cache_n = 0`），其余四条 exact hit
+    （`cache_n = prompt_tokens`）；每条 response 的 `cache_n` 都比对这条请求自己造成的
+    reuse（前后两次 `/stats` 的 `prefill_cache_reused_tokens` 差），所以只报总和成立
+    不够——把 hit 记成整条 forwarded 会被判失败。
   - 同一对计数在 prefix hit 上也可判：`cache_n` 就是 cache 报的 reused prefix 长度、
     `prompt_n` 是其后缀，gate 的 prefix leg 断言两者覆盖整条 prompt 且 `cache_n`
     等于 `/stats` 里读到的 `prefill_cache_reused_tokens` delta（不是 harness 自己

@@ -767,9 +767,9 @@
       "additionalProperties": false,
       "required": ["status", "matched_prefix", "tokens", "speculative_drafts",
                    "speculative_accepted", "prompt_n", "cache_n",
-                   "timings_covered", "decode_steps", "decode_steps_covered",
-                   "drafts_covered"],
-      "description": "One transport's leg. `timings_covered` is the check, not the numbers: the response's prompt_n + cache_n must equal the prompt the request carried (0 + N on an exact cache hit), so a driver that stops reporting what it forwarded cannot pass as complete. `decode_steps_covered` is the same kind of check for the decode counter: these probes spend the full token budget, so the stream decides the count, and the terminal token is sampled rather than decoded; a speculative probe compares the count with its own speculative_drafts instead. `drafts_covered` says the draft counters belong to the driver that was asked for: only the MTP driver publishes them, and its accepted count cannot exceed its attempts.",
+                   "reuse_covered", "reused_tokens", "decode_steps",
+                   "decode_steps_covered", "drafts_covered"],
+      "description": "One transport's leg. `reuse_covered` is the check, not the numbers: the response's prompt_n + cache_n must cover the prompt the request carried, and its cache_n must equal the reuse that request caused (0 on the first, N on an exact hit), so a driver that stops reporting what it forwarded -- or reports a prefill the cache skipped -- cannot pass as complete. `decode_steps_covered` is the same kind of check for the decode counter: these probes spend the full token budget, so the stream decides the count, and the terminal token is sampled rather than decoded; a speculative probe compares the count with its own speculative_drafts instead. `drafts_covered` says the draft counters belong to the driver that was asked for: only the MTP driver publishes them, and its accepted count cannot exceed its attempts.",
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "matched_prefix": {"$ref": "#/definitions/count"},
@@ -781,7 +781,11 @@
         "speculative_accepted": {"type": ["integer", "null"]},
         "prompt_n": {"type": ["integer", "null"]},
         "cache_n": {"type": ["integer", "null"]},
-        "timings_covered": {"type": "boolean"},
+        "reuse_covered": {"type": "boolean"},
+        "reused_tokens": {
+          "type": "integer",
+          "description": "the reuse this request's own lookup moved, read from /stats either side of it; the value cache_n is checked against"
+        },
         "decode_steps": {"type": ["integer", "null"]},
         "decode_steps_covered": {"type": "boolean"},
         "drafts_covered": {"type": "boolean"}
