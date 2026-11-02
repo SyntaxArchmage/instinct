@@ -473,18 +473,27 @@
     },
     "stream_frame": {
       "type": "object",
-      "description": "A streamed generation must declare no Content-Length and close the connection to delimit itself",
+      "description": "A streamed generation must declare no Content-Length and close the connection to delimit itself, and the framed stream must account for its prompt like any completed generation",
       "additionalProperties": false,
-      "required": ["status", "http_status", "content_type", "connection",
-                   "content_length", "closed"],
+      "required": ["status", "frame_passed", "http_status", "content_type",
+                   "connection", "content_length", "closed", "prompt_n",
+                   "cache_n", "reused_tokens", "reuse_covered"],
       "properties": {
         "status": {"$ref": "#/definitions/status"},
+        "frame_passed": {
+          "type": "boolean",
+          "description": "the framing claim alone: 200 and completed (finish_reason max_tokens), text/event-stream, no Content-Length, Connection: close, closed to delimit itself"
+        },
         "http_status": {"type": ["integer", "null"]},
         "content_type": {"type": ["string", "null"]},
         "connection": {"type": ["string", "null"]},
         "content_length": {"type": ["string", "null"]},
         "closed": {"type": "boolean"},
         "finish_reason": {"type": ["string", "null"]},
+        "prompt_n": {"type": ["integer", "null"]},
+        "cache_n": {"type": ["integer", "null"]},
+        "reused_tokens": {"type": "integer"},
+        "reuse_covered": {"type": "boolean"},
         "error": {"type": "string"}
       }
     },

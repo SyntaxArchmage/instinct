@@ -712,19 +712,23 @@ def pending_request_probe(port: int, reference_idle_ms: int,
     return result, passed
 
 
-def stream_frame_probe(port: int, tokens_csv: str,
-                       timeout_s: float) -> tuple[dict, bool]:
+def stream_frame_probe(port: int, tokens_csv: str, timeout_s: float) -> dict:
     """A streamed generation's frame: no length, closed to delimit it.
 
     An SSE response has no Content-Length, so the closing connection is the
     only frame boundary. Every other leg reads streams through urllib, which
     hides both facts; this one reads the frame directly and claims only frame
-    facts -- the token stream itself is pinned by the transports leg.
+    facts -- the token stream itself is pinned by the transports leg. The
+    terminal event's prompt account travels with the frame, so the leg can
+    hold it to the cache.
     """
     body = bench.parity_generate_body(tokens_csv, STREAM_FRAME_TOKENS,
                                       stream=True)
-    result = {"content_type": None, "connection": None,
-              "content_length": None, "closed": False}
+    # Every fact the readout carries starts null: a transport failure must
+    # still produce the shape the contract requires.
+    result = {"http_status": None, "content_type": None, "connection": None,
+              "content_length": None, "closed": False, "finish_reason": None,
+              "timings": {}}
     try:
         with contextlib.closing(connect_generate(port, body, timeout_s)) as sock:
             response = http.client.HTTPResponse(sock)
@@ -735,19 +739,49 @@ def stream_frame_probe(port: int, tokens_csv: str,
                           content_length=response.getheader("Content-Length"))
             stream = response.read()  # until the server closes
     except (OSError, http.client.HTTPException) as error:
-        result.update(status="fail", error=transport_error(error))
-        return result, False
+        result["error"] = transport_error(error)
+        return result
+    finish = sse_finish_event(stream)
     # A stream that ends without a finish event has no termination to frame.
     result["closed"] = stream.endswith(b"\n\n")
-    result["finish_reason"] = sse_finish(stream)
-    passed = (result["http_status"] == 200
-              and (result["content_type"] or "").startswith(
-                  "text/event-stream")
-              and result["content_length"] is None
-              and result["connection"] == "close"
-              and result["closed"]
-              and result["finish_reason"] is not None)  # a finish event ends it
-    result["status"] = "pass" if passed else "fail"
+    result["finish_reason"] = finish.get("finish_reason")
+    result["timings"] = finish.get("timings") or {}
+    return result
+
+
+def evaluate_stream_frame(probe: dict, prompt_tokens: int,
+                          reused: int) -> tuple[dict, bool]:
+    """The frame contract, plus the account the framed stream reported.
+
+    `frame_passed` is the leg's framing claim -- `text/event-stream`, no
+    length, closed to delimit itself -- plus `completed`, the same rule the
+    other legs use for "the executor ran this one to its budget" (a stream
+    with a deadline could end cancelled and still be correctly framed). The
+    prompt account is likewise the completed-leg rule: the stream ran to its
+    budget, so its prompt must be covered whole and its cache share must be
+    the reuse this request's own window moved.
+    """
+    reply = {"status": probe["http_status"],
+             "finish_reason": probe["finish_reason"]}
+    frame_passed = ((probe["content_type"] or "").startswith("text/event-stream")
+                    and probe["content_length"] is None
+                    and probe["connection"] == "close"
+                    and probe["closed"]
+                    and completed(reply))
+    timings = probe["timings"]
+    reuse_ok = bench.reuse_covered(timings.get("prompt_n"),
+                                   timings.get("cache_n"),
+                                   prompt_tokens, reused)
+    passed = frame_passed and reuse_ok
+    result = {key: value for key, value in probe.items() if key != "timings"}
+    result.update({
+        "frame_passed": frame_passed,
+        "prompt_n": timings.get("prompt_n"),
+        "cache_n": timings.get("cache_n"),
+        "reused_tokens": reused,
+        "reuse_covered": reuse_ok,
+        "status": "pass" if passed else "fail",
+    })
     return result, passed
 
 
@@ -3077,12 +3111,24 @@ def main(argv=None) -> int:
             idle_result, idle_passed = idle_reclaim_probe(
                 port, idle_timeout_ms, args.request_timeout_s)
             reuse_before = read_stats(port, args.request_timeout_s)
-            keepalive_result, keepalive_passed = keepalive_probe(
-                port, tokens_csv, args.request_timeout_s)
+            # Each leg owns its /stats window: keep-alive's reuse claim covers
+            # its own three requests, and the snapshot that closes it opens the
+            # stream frame's, so neither leg's delta can absorb the other's.
+            (keepalive_result, keepalive_passed), _, after_keepalive = (
+                stats_around(
+                    port, args.request_timeout_s, reuse_before,
+                    lambda: keepalive_probe(
+                        port, tokens_csv, args.request_timeout_s)))
             # An SSE response has no Content-Length, so only the closing
             # connection delimits it; urllib hides that from every other leg.
-            stream_frame_result, stream_frame_passed = stream_frame_probe(
-                port, tokens_csv, args.request_timeout_s)
+            # The probe replays the cached parity prompt, so the window it runs
+            # in is also the reuse its account must report.
+            stream_frame_raw, stream_frame_reused, _ = stats_around(
+                port, args.request_timeout_s, after_keepalive,
+                lambda: stream_frame_probe(
+                    port, tokens_csv, args.request_timeout_s))
+            stream_frame_result, stream_frame_passed = evaluate_stream_frame(
+                stream_frame_raw, len(tokens), stream_frame_reused)
             # Reconciliation must hold while a generation is running, not only
             # at rest; TaskQueue counts admission, handoff, and dequeue under
             # one lock, which is what makes it exact.
@@ -3092,7 +3138,7 @@ def main(argv=None) -> int:
             # counts each request after the first on a connection, so three
             # requests on one connection leave exactly two behind.
             keepalive_stats, stats_passed = stats_record(
-                reuse_before, read_stats(port, args.request_timeout_s),
+                reuse_before, after_keepalive,
                 {"requests_reused": len(KEEPALIVE_ROUTES) - 1})
             keepalive_result["stats"] = keepalive_stats
             keepalive_passed = keepalive_passed and stats_passed
@@ -3235,7 +3281,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v42",
+            "schema": "instinct-server-parity.v43",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import struct
 import sys
 import tempfile
@@ -1639,14 +1640,17 @@ class MixedTrafficTest(unittest.TestCase):
 
 
 class StreamFrameProbeTest(unittest.TestCase):
-    @staticmethod
-    def handler(content_type="text/event-stream", connection="close",
+    PROMPT = 64
+
+    def handler(self, content_type="text/event-stream", connection="close",
                 length=None, events=server_parity.STREAM_FRAME_TOKENS,
-                finish="max_tokens"):
+                finish="max_tokens", timings=None):
+        if timings is None:
+            timings = {"prompt_n": 0, "cache_n": self.PROMPT}
         body = b"".join(b'data: {"token":%d,"done":false}\n\n' % token
                         for token in range(events))
         body += (b'data: {"finish_reason":"' + finish.encode() +
-                 b'","timings":{}}\n\n')
+                 b'","timings":' + json.dumps(timings).encode() + b'}\n\n')
         response = mock.Mock()
         response.status = 200
         response.read.return_value = body
@@ -1657,36 +1661,79 @@ class StreamFrameProbeTest(unittest.TestCase):
         }.get
         return response
 
-    def run_probe(self, response):
+    def run_probe(self, response, reused=None):
+        if reused is None:
+            reused = self.PROMPT
         with mock.patch.object(server_parity, "connect_generate",
                                return_value=FakeSocket([])), \
                 mock.patch.object(server_parity.http.client, "HTTPResponse",
                                   return_value=response):
-            return server_parity.stream_frame_probe(18181, "1,2", 5.0)
+            raw = server_parity.stream_frame_probe(18181, "1,2", 5.0)
+        return server_parity.evaluate_stream_frame(raw, self.PROMPT, reused)
 
     def test_event_stream_frame_passes(self):
         result, passed = self.run_probe(self.handler())
         self.assertTrue(passed)
         self.assertIsNone(result["content_length"])
         self.assertEqual(result["connection"], "close")
+        self.assertTrue(result["reuse_covered"])
 
     def test_content_length_fails(self):
-        _, passed = self.run_probe(self.handler(length=100))
+        result, passed = self.run_probe(self.handler(length=100))
         self.assertFalse(passed)
+        self.assertFalse(result["frame_passed"])
 
     def test_keep_alive_fails(self):
-        _, passed = self.run_probe(self.handler(connection="keep-alive"))
+        result, passed = self.run_probe(self.handler(connection="keep-alive"))
         self.assertFalse(passed)
+        self.assertFalse(result["frame_passed"])
 
     def test_wrong_media_type_fails(self):
-        _, passed = self.run_probe(self.handler(content_type="application/json"))
+        result, passed = self.run_probe(
+            self.handler(content_type="application/json"))
         self.assertFalse(passed)
+        self.assertFalse(result["frame_passed"])
 
     def test_stream_without_finish_event_fails(self):
         response = self.handler()
         response.read.return_value = b'data: {"token":1}\n\n'
-        _, passed = self.run_probe(response)
+        result, passed = self.run_probe(response)
         self.assertFalse(passed)
+        self.assertFalse(result["frame_passed"])
+
+    def test_a_stream_that_ends_cancelled_is_not_a_completed_frame(self):
+        # The probe sends no deadline, so a cancelled finish means the request
+        # did not run to its budget; a correctly framed, truncated stream is
+        # still a failing leg.
+        result, passed = self.run_probe(self.handler(finish="cancelled"))
+        self.assertFalse(passed)
+        self.assertFalse(result["frame_passed"])
+
+    def test_a_partial_prompt_account_fails(self):
+        # The stream runs to its budget, so the prompt must be accounted whole.
+        result, passed = self.run_probe(
+            self.handler(timings={"prompt_n": 32, "cache_n": 0}))
+        self.assertFalse(passed)
+        self.assertTrue(result["frame_passed"])
+        self.assertFalse(result["reuse_covered"])
+
+    def test_a_reported_hit_must_match_the_window(self):
+        _, passed = self.run_probe(self.handler(), reused=0)
+        self.assertFalse(passed)
+
+    def test_a_transport_failure_still_reports_the_shape(self):
+        # The readout must keep every fact the contract requires, and carry
+        # the transport's reason rather than a null one.
+        with mock.patch.object(server_parity, "connect_generate",
+                               side_effect=ConnectionResetError("reset")):
+            raw = server_parity.stream_frame_probe(18181, "1,2", 5.0)
+        result, passed = server_parity.evaluate_stream_frame(
+            raw, self.PROMPT, self.PROMPT)
+        self.assertFalse(passed)
+        self.assertIsNotNone(result["error"])
+        self.assertIsNone(result["http_status"])
+        self.assertFalse(result["frame_passed"])
+        self.assertFalse(result["reuse_covered"])
 
 
 class PendingRequestProbeTest(unittest.TestCase):

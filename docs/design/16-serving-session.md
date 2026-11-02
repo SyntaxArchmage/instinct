@@ -135,7 +135,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   都必须如此。stream 响应固定 `Connection: close`，每响应用一条连接：SSE 没有
   `Content-Length`，唯一的定帧方式就是连接关闭，因此 gate 断言流响应的
   `Content-Type: text/event-stream`、无 `Content-Length`、`Connection: close`，
-  且连接在最后一条 finish 事件之后结束（token 流本身由 transports leg 钉住）。
+  且连接在最后一条 finish 事件之后结束、终态为 `completed`（token 流本身由
+  transports leg 钉住）。被框住的那条流是正常完成的 generation，所以它的 terminal
+  event 也按完成腿的 `reuse_covered` 核对 prompt 记账。
 - parser 在 headers 定帧时就把整帧长度（`HttpRequest::consumed`）与还缺多少字节
   （`bytes_needed`）交给 caller：读 body 时 server 按 `bytes_needed` 定长 `recv`，
   只在 header 未定帧或最后一字节到达时重新 parse，不再每 4 KiB 重解析整个 head

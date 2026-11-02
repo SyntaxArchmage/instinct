@@ -401,8 +401,11 @@ live-snapshot leg 起一条 generation，在它运行期间经**同一条连接*
 否则只是把静止对账多做几遍；机制见 `docs/design/16-serving-session.md`。
 stream-frame leg 完整读一个流式 `/generate` 的响应帧，断言
 `Content-Type: text/event-stream`、**没有** `Content-Length`、`Connection: close`、
-连接在 finish 事件之后关闭——SSE 只能靠连接关闭定帧，而其它 leg 都经 urllib 读，
-看不到这些 header。token 流本身由 transports leg 钉住，这里只断言帧本身。
+连接在 finish 事件之后关闭，且终态是 `completed`（`max_tokens`——probe 不带
+deadline，帧完整但流被取消同样是失败）——SSE 只能靠连接关闭定帧，而其它 leg 都经
+urllib 读，看不到这些 header。token 流本身由 transports leg 钉住，这里只断言帧本身；
+被框住的那条流仍要交代 prompt（`prompt_n + cache_n == prompt`，且 `cache_n` 等于它
+自己窗口的 reuse delta），与其它完成腿同一条 `reuse_covered`。
 rejection leg 是 executor 形状唯一的 HTTP 侧校验：先起 `max_concurrency` 条长
 generation 占住**每一个** executor slot（每条 192-token——它们必须活过整个填队过程，
 否则采样到的 active 会掉到 cap 以下），再按 `/model.max_queued` 填满队列（每个只
