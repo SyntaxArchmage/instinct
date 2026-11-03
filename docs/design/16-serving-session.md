@@ -374,9 +374,10 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     与 speculative 也各自一个窗口（speculative 的 JSON 与 SSE 各一个，因为两个
     serializer 是不同代码）。两条 positive control 正常完成，所以它们仍走更强的
     `reuse_covered`，各自一个窗口。
-    `/generate` 的 client-disconnect 腿同理：半关闭后收到的 terminal event 仍带
-    request-level `timings`，所以它按 `reuse_accounted` 核对——断连可能发生在 prompt
-    喂完前后，两种形状都必须成立，而报出的 hit 仍须等于该 probe 窗口的 reuse。
+    `/generate` 的 client-disconnect 腿不同：probe 在 `shutdown(SHUT_WR)` 之前已经
+    读到第一个 token，而 token 只从 decode 分支写出，所以 prompt 必然已经喂完；
+    terminal event 的 `timings` 因此按 `reuse_covered` 核对（整条记账，报出的 hit
+    等于该 probe 窗口的 reuse），`0 + 0` 不再合法。
   - `n>1` 的 `timings` 是 request-level 总和，不是第一个 sample 的值：`prompt_n +
     cache_n` 覆盖 prompt **一次**（不是每 sample 一次），`predicted_n` 是各 sample
     生成数之和。gate 的 samples leg 因此同时断言 token 流与这两个求和——只看 token

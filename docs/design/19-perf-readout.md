@@ -256,8 +256,9 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   draft counters。probe 的 cache
   影响不计入前面的 cache 断言。再做一次 client-disconnect probe：SSE 读到第一个
   token 后 `shutdown(SHUT_WR)` 并读到 EOF，断言最后 finish 为 cancelled、
-  `/stats` 的 cancelled +1、generations +1、completed 0；它的 terminal event 同样
-  带 prompt 记账，按 [16](16-serving-session.md) 的 `reuse_accounted` 核对。最后跑
+  `/stats` 的 cancelled +1、generations +1、completed 0；token 只从 decode 分支写出，
+  读到首个 token 已证明 prompt 喂完，terminal event 的记账按
+  [16](16-serving-session.md) 的 `reuse_covered` 核对。最后跑
   queue-abandon
   probe：blocker 占住 executor，第二个请求入队并确认已 admission 后关闭客户端，
   断言 requests +2、queue_abandoned +1、generations +1、completed +1、

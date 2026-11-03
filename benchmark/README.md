@@ -528,9 +528,10 @@ control 回放 cache 过的 parity prompt 并正常完成，按与其他腿相�
 验证的是 `/score` 的 cancelled 响应契约与 telemetry。probe 的 cache
 影响不进入前面逐请求的 cache 计数。另做一次 client-disconnect probe：SSE 读到
 第一个 token 后 `shutdown(SHUT_WR)` 并继续读到 EOF，断言最后的 finish 为
-`cancelled`、`/stats` 的 `cancelled +1`、`generations +1`、`completed 0`；它的
-terminal event 仍带 prompt 记账，因此按 deadline probe 同一条 `reuse_accounted`
-核对（prompt 整条或 `0 + 0`，且报出的 hit 等于该 probe 自己窗口的 reuse delta）。
+`cancelled`、`/stats` 的 `cancelled +1`、`generations +1`、`completed 0`；token 只从
+decode 分支写出，所以读到首个 token 已证明 prompt 喂完——terminal event 的记账按更强
+的 `reuse_covered` 核对：prompt 必须整条记账，且报出的 hit 等于该 probe 自己窗口的
+reuse delta（`0 + 0` 在这里不合法）。
 
 group-timeout leg 用同一段 4K deadline prompt 发一个 `n=2` 的 group，断言被 deadline
 杀死的 group 仍保住请求形状（两条 result，没跑到的那条补成空 `cancelled`）、request-level

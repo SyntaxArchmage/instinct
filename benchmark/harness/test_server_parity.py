@@ -1074,7 +1074,7 @@ class DisconnectProbeTest(unittest.TestCase):
         with mock.patch.object(server_parity.socket, "create_connection",
                                return_value=fake):
             probe = server_parity.disconnect_probe(18181, "1,2", 5.0)
-        self.assertTrue(probe["saw_event"])
+        self.assertTrue(probe["saw_token"])
         self.assertEqual(probe["finish_reason"], "cancelled")
         # The terminal event's account travels with the probe, so the leg can
         # hold it to the cache instead of dropping it.
@@ -1084,11 +1084,25 @@ class DisconnectProbeTest(unittest.TestCase):
         self.assertIn(b"stream=1", fake.sent)
         self.assertIn(b"max_new_tokens=200", fake.sent)
 
+    def test_a_finish_without_a_token_is_not_a_token(self):
+        # The premise of the whole-prompt rule: only a token event proves the
+        # prompt completed, so a stream that ended before one did not.
+        fake = FakeSocket([
+            b"HTTP/1.1 200 OK\r\n\r\n" + b'data: {"finish_reason":"cancelled",'
+            b'"timings":{"prompt_n":0,"cache_n":0}}\n\n',
+            b"",
+        ])
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               return_value=fake):
+            probe = server_parity.disconnect_probe(18181, "1,2", 5.0)
+        self.assertFalse(probe["saw_token"])
+        self.assertEqual(probe["finish_reason"], "cancelled")
+
 
 class EvaluateDisconnectTest(unittest.TestCase):
     BEFORE = {"cancelled": 0, "generations": 0, "completed": 0,
               "queue_abandoned": 0}
-    PROBE = {"saw_event": True, "finish_reason": "cancelled",
+    PROBE = {"saw_token": True, "finish_reason": "cancelled",
              "timings": {"prompt_n": 0, "cache_n": 64}}
     PROMPT = 64
 
@@ -1110,8 +1124,8 @@ class EvaluateDisconnectTest(unittest.TestCase):
         self.assertEqual(result["stats"]["cancelled_delta"], 1)
         self.assertEqual(result["finish_reason"], "cancelled")
 
-    def test_no_event_fails(self):
-        _, passed = self.evaluate(dict(self.PROBE, saw_event=False))
+    def test_no_token_fails(self):
+        _, passed = self.evaluate(dict(self.PROBE, saw_token=False))
         self.assertFalse(passed)
 
     def test_completed_finish_fails(self):
@@ -1129,14 +1143,13 @@ class EvaluateDisconnectTest(unittest.TestCase):
         _, passed = self.evaluate(reused=0)
         self.assertFalse(passed)
 
-    def test_a_cancelled_prompt_may_report_nothing(self):
-        # Client gone before the prompt finished: 0 + 0 is the only other
-        # honest shape, and it has no cache share to compare.
-        result, passed = self.evaluate(
-            dict(self.PROBE, timings={"prompt_n": 0, "cache_n": 0}),
-            reused=0)
-        self.assertTrue(passed)
-        self.assertTrue(result["reuse_accounted"])
+    def test_a_zero_account_fails(self):
+        # The probe read a token before it half-closed, and tokens are written
+        # only after the prompt completes, so "cancelled before prefill" cannot
+        # describe this response.
+        _, passed = self.evaluate(
+            dict(self.PROBE, timings={"prompt_n": 0, "cache_n": 0}))
+        self.assertFalse(passed)
 
     def test_completed_generation_fails(self):
         _, passed = self.evaluate(after=self.after(completed=1))

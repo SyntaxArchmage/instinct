@@ -2082,18 +2082,20 @@ def disconnect_probe(port: int, tokens_csv: str, timeout_s: float) -> dict:
 
     After the first event the write half is shut down while the read half
     stays open, so the server can only notice through peer_gone (not through
-    a failed write). The terminal event still carries the request's prompt
-    account, which is what `evaluate_disconnect` holds to the cache.
+    a failed write). `saw_token` proves the prompt completed -- a token event
+    is written only from the decode branch -- and the terminal event still
+    carries the request's prompt account, which is what `evaluate_disconnect`
+    holds to the cache.
     """
     body = bench.parity_generate_body(tokens_csv, DISCONNECT_MAX_NEW_TOKENS,
                                       stream=True)
     with contextlib.closing(connect_generate(port, body, timeout_s)) as sock:
         received = read_socket(sock, until=b"data:")
-        saw_event = b"data:" in received
         sock.shutdown(socket.SHUT_WR)
         received += read_socket(sock)
     finish = sse_finish_event(received)
-    return {"saw_event": saw_event, "finish_reason": finish.get("finish_reason"),
+    saw_token = bool(sse_tokens(received))
+    return {"saw_token": saw_token, "finish_reason": finish.get("finish_reason"),
             "timings": finish.get("timings") or {}}
 
 
@@ -2626,29 +2628,31 @@ def evaluate_disconnect(probe: dict, prompt_tokens: int, reused: int,
     """A client that vanished mid-stream, and the prompt the server still owes.
 
     The peer vanished mid-generation: the task started and was cancelled, not
-    completed, and it was never queued long enough to be abandoned. The
-    cancelled finish event proves the server noticed via peer_gone while the
-    client was still reading; its account proves the request reported the
-    prompt it was given -- and, because it replays the cached parity prompt,
-    that a reported hit is the reuse this request's own window moved.
+    completed, and it was never queued long enough to be abandoned. The first
+    token reached the client before it half-closed, and tokens are written only
+    from the decode branch -- so the prompt had completed, and `0 + 0` is not a
+    legal account here. The prompt must be accounted whole and the reported hit
+    must be the reuse this request's own window moved.
     """
     timings = probe["timings"]
-    accounted = timings_accounted(timings, prompt_tokens, reused)
+    covered = bench.reuse_covered(timings.get("prompt_n"),
+                                  timings.get("cache_n"),
+                                  prompt_tokens, reused)
     stats, stats_passed = stats_record(
         stats_before, stats_after,
         {"cancelled": 1, "generations": 1, "completed": 0,
          "queue_abandoned": 0})
-    passed = (probe["saw_event"]
+    passed = (probe["saw_token"]
               and probe["finish_reason"] == "cancelled"
-              and accounted and stats_passed)
+              and covered and stats_passed)
     return {
         "status": "pass" if passed else "fail",
-        "saw_event": probe["saw_event"],
+        "saw_token": probe["saw_token"],
         "finish_reason": probe["finish_reason"],
         "prompt_n": timings.get("prompt_n"),
         "cache_n": timings.get("cache_n"),
         "reused_tokens": reused,
-        "reuse_accounted": accounted,
+        "reuse_covered": covered,
         "stats": stats,
     }, passed
 
@@ -3778,7 +3782,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v48",
+            "schema": "instinct-server-parity.v49",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -3904,7 +3908,7 @@ def main(argv=None) -> int:
               f"finish={case['finish_reason']} "
               f"drafts={case['speculative_drafts']} "
               f"accepted={case['speculative_accepted']} {case['status']}")
-    print(f"  disconnect: saw_event={disconnect_result['saw_event']} "
+    print(f"  disconnect: saw_token={disconnect_result['saw_token']} "
           f"finish={disconnect_result['finish_reason']} "
           f"prompt {disconnect_result['prompt_n']}"
           f"+{disconnect_result['cache_n']} {disconnect_result['status']}")
