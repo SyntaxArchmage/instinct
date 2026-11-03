@@ -14,7 +14,7 @@
 | `compare_throughput.sh` | matched-protocol engine vs llama.cpp throughput 对比 |
 | `suite/suite.v1.json` | versioned readout suite（smoke/standard/long、parity prompt） |
 | `harness/bench.py` | 单文件 stdlib readout：run / accept / gate / report / parity |
-| `harness/server_bench.py` | exploratory HTTP server readout（generate/score、stream/TTFT、cache sweep、timing/rate） |
+| `harness/server_bench.py` | exploratory HTTP server readout（generate/score、stream/TTFT、MTP、cache sweep、timing/rate） |
 | `harness/server_compare.py` | exploratory server parity/throughput vs `llama-server`（token-ID、greedy） |
 | `harness/server_parity.py` | CI gate：server `/generate`（JSON/SSE/speculative±SSE）与 `/score` 对 CLI raw dump 的 parity |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
@@ -154,6 +154,16 @@ sample 额外记录 `ttft_s`，variant 汇总增加各 tag 的 `ttft_ms`（media
 限制：服务端不支持 `stream` + `n>1`，burst leg 走 JSON client，所以 `--stream` 只允许
 `--n 1` 且不能与 `--concurrency` 同用；`--mode score` 没有 stream。
 
+`--speculative` 让 generate workload 走 MTP（`speculative=1`，要求 greedy
+`--n 1` 且 `--max-new-tokens >= 2`——单 token 预算不会进入 draft loop）。server 是否带
+draft head 由 `/model` 的 `mtp` 决定：缺失或不是 boolean 以 regression 退出，显式
+false 以 usage error 退出（与 gate 同一读法）。每个 sample 记录
+`speculative_drafts` / `speculative_accepted`，variant 汇总两者之和与
+`speculative_accept_rate`（accepted/drafts），并校验 `decode_steps == drafts`。decode
+rate 统一用 `predicted_n / predicted_ms`（token 速率，跨 mode 可比；MTP 的 attempt
+数单独记录）。不能与 `--concurrency` 同用（burst 的 readout 没有 draft 归因）；可与
+`--stream` 同用（speculative-stream）。
+
 `--concurrency N`（仅 generate）在顺序 leg 之后加一条 **concurrent leg**：N 个请求
 在同一个 barrier 后同时发出，另起一条连接每 50 ms 采样一次 `/stats`。它同时记录
 三件事：每个请求的 **wall**（端到端延迟）与 **queue_ms**（admission→executor start
@@ -206,6 +216,12 @@ python3 benchmark/harness/server_bench.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
   --prompt-tokens 1024 --requests 4 --max-new-tokens 8 \
   --pattern alternate --compare-cache --stream
+
+# MTP leg：draft attempts / accepted / accept rate（greedy n=1）
+python3 benchmark/harness/server_bench.py \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --prompt-tokens 1024 --requests 4 --max-new-tokens 8 \
+  --pattern alternate --compare-cache --speculative
 
 # 并发 leg：6 个请求同时发出，读排队（不是吞吐）
 python3 benchmark/harness/server_bench.py \

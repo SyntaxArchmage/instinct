@@ -139,7 +139,7 @@ def generate_request(args, tokens: str, stream: bool = False) -> bytes:
     return bench.generate_body(
         tokens, args.max_new_tokens, args.n, eos=-1,
         temperature=1.0 if args.n > 1 else 0.0,
-        stream=stream).encode()
+        speculative=args.speculative, stream=stream).encode()
 
 
 def read_stats(port: int) -> dict:
@@ -205,6 +205,16 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         if type(limit) is not int or limit <= 0:
             bench.fail(f"/model does not advertise {MAX_SCORE_LIMIT_KEY}",
                        bench.EXIT_USAGE)
+        # The server's own advertisement decides whether MTP exists; a copied
+        # flag would let the harness run one model's workload against another.
+        if args.speculative:
+            mtp = bench.mtp_reported(model)
+            if mtp is None:
+                bench.fail("/model mtp is not a boolean",
+                           bench.EXIT_REGRESSION)
+            if not mtp:
+                bench.fail("--speculative requires a model whose /model "
+                           "reports mtp", bench.EXIT_USAGE)
         if args.mode == "score" and args.continuations > limit:
             bench.fail(f"continuations {args.continuations} exceeds the "
                        f"server's {MAX_SCORE_LIMIT_KEY} {limit}",
@@ -241,6 +251,8 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                 elapsed = streamed.wall_s
                 ttft_s = streamed.ttft_s
                 payload = {"timings": streamed.timings}
+                drafts = streamed.speculative_drafts
+                accepted = streamed.speculative_accepted
                 # EOS is disabled, so a completed request spends the whole
                 # budget; anything else would price a different workload.
                 if (streamed.finish_reason != "max_tokens"
@@ -260,6 +272,16 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                                f"{response[:200]!r}", bench.EXIT_PARTIAL)
                 payload = bench.parse_json_body(
                     response, f"request {index} response")
+                drafts = payload.get("speculative_drafts")
+                accepted = payload.get("speculative_accepted")
+            # A speculative request must report the driver's attempt counters,
+            # and a plain one must not: a zero-attempt speculative run is a
+            # plain generation the benchmark would misprice.
+            if not bench.draft_counters_covered(drafts, accepted,
+                                                args.speculative):
+                bench.fail(f"request {index} draft counters drafts={drafts} "
+                           f"accepted={accepted} do not match speculative="
+                           f"{args.speculative}", bench.EXIT_PARTIAL)
             try:
                 timings = payload["timings"]
                 prompt_n = timings["prompt_n"]
@@ -276,6 +298,15 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                 bench.fail(
                     f"request {index} generated {timings.get('predicted_n')} "
                     f"tokens, expected {args.max_new_tokens * args.n}",
+                    bench.EXIT_PARTIAL)
+            # The response's own decode counter must agree with the draft
+            # attempts it reported; the readout prices that counter.
+            if args.speculative and not bench.steps_covered(
+                    timings.get("decode_steps"), None, drafts,
+                    speculative=True):
+                bench.fail(
+                    f"request {index} decode_steps "
+                    f"{timings.get('decode_steps')} != drafts {drafts}",
                     bench.EXIT_PARTIAL)
             current = read_stats(port)
             hits = current["prefill_cache_hits"] - previous["prefill_cache_hits"]
@@ -325,6 +356,8 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                         f"for {args.hot_prompts} hot prompts",
                         bench.EXIT_PARTIAL)
             samples.append({"time_s": elapsed, "ttft_s": ttft_s,
+                            "speculative_drafts": drafts,
+                            "speculative_accepted": accepted,
                             "cache": tag,
                             "prompt_n": prompt_n, "cache_n": cache_n,
                             "prompt_ms": prompt_ms, **extra})
@@ -334,9 +367,13 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         prefill_rates = {tag: [] for tag in PREFILL_RATE_TAGS}
         rate_rates = {tag: [] for tag in CACHE_TAGS}
         ttfts_by_tag = {tag: [] for tag in CACHE_TAGS}
+        drafts_total = 0
+        accepted_total = 0
         for sample in samples:
             tag = sample["cache"]
             times_by_tag[tag].append(sample["time_s"])
+            drafts_total += sample["speculative_drafts"] or 0
+            accepted_total += sample["speculative_accepted"] or 0
             if sample["ttft_s"] is not None:
                 ttfts_by_tag[tag].append(sample["ttft_s"] * 1000.0)
             # Cache-skipped samples are pure prefill; a miss still includes
@@ -347,7 +384,9 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             if score:
                 forward, forward_ms = sample["forwarded_n"], sample["scored_ms"]
             else:
-                forward, forward_ms = sample["decode_steps"], sample["predicted_ms"]
+                # Tokens over decode time, so the rate is comparable across
+                # transports; the MTP attempt count is recorded separately.
+                forward, forward_ms = sample["predicted_n"], sample["predicted_ms"]
             if forward > 0 and forward_ms > 0:
                 rate_rates[tag].append(bench.tokens_per_s(forward, forward_ms))
         hits = after["prefill_cache_hits"] - initial["prefill_cache_hits"]
@@ -397,6 +436,11 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             "prefill_cache_evictions": evictions,
             "hit_rate": (hits / (hits + misses)) if (hits + misses) else None,
             "requests_observed": observed,
+            "speculative_drafts": drafts_total if args.speculative else None,
+            "speculative_accepted": (accepted_total if args.speculative
+                                     else None),
+            "speculative_accept_rate": (
+                accepted_total / drafts_total if args.speculative else None),
             "burst": burst_result,
             "log": log_path,
         }
@@ -427,6 +471,9 @@ def main(argv=None) -> int:
     parser.add_argument("--stream", action="store_true",
                         help="generate mode: drive the sequential leg over "
                              "SSE and record time-to-first-token (n=1 only)")
+    parser.add_argument("--speculative", action="store_true",
+                        help="generate mode: drive MTP drafting (greedy n=1 "
+                             "only; requires a model whose /model reports mtp)")
     parser.add_argument("--continuations", type=int, default=None,
                         help="score mode: continuation count (default 2, "
                              "bounded by the server's advertised "
@@ -481,11 +528,23 @@ def main(argv=None) -> int:
             parser.error("--stream does not support n > 1")
         if args.stream and args.concurrency:
             parser.error("--concurrency drives non-stream requests only")
+        if args.speculative and args.n > 1:
+            parser.error("--speculative requires greedy sampling (n=1)")
+        # A one-token budget never enters the draft loop, so the run would
+        # fail on counters the server is right not to report.
+        if args.speculative and args.max_new_tokens < 2:
+            parser.error("--speculative needs max-new-tokens >= 2")
+        # The burst runs through the JSON client and its readout has no draft
+        # attribution; MTP on the serial driver would only measure queueing.
+        if args.speculative and args.concurrency:
+            parser.error("--concurrency does not record MTP work")
     else:
         if args.max_new_tokens is not None or args.n is not None:
             parser.error("--max-new-tokens/--n are generate-only")
         if args.stream:
             parser.error("--stream is generate-only")
+        if args.speculative:
+            parser.error("--speculative is generate-only")
         args.continuations = (2 if args.continuations is None
                               else args.continuations)
         args.continuation_tokens = (16 if args.continuation_tokens is None
@@ -558,6 +617,7 @@ def main(argv=None) -> int:
                 "n": args.n,
                 "temperature": 1 if args.n > 1 else 0,
                 "seed": 0,
+                "speculative": args.speculative,
             }
         else:
             request_params = {
@@ -625,6 +685,11 @@ def main(argv=None) -> int:
                          if variant[f"{tag}_ttft_ms"]["median"] is not None]
                 if ttfts:
                     print(f"    ttft {' '.join(ttfts)}")
+            if args.speculative:
+                accept = variant["speculative_accept_rate"]
+                print(f"    speculative: drafts={variant['speculative_drafts']}"
+                      f" accepted={variant['speculative_accepted']}"
+                      f" accept={accept:.2f}")
             if variant["burst"]:
                 burst = variant["burst"]
                 rate = ("n/a" if burst["requests_per_s"] is None

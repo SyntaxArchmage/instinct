@@ -1257,6 +1257,60 @@ def reuse_accounted(prompt_n, cache_n, prompt_tokens: int, reused: int,
     return reuse_covered(prompt_n, cache_n, prompt_tokens, reused)
 
 
+def steps_covered(decode_steps, tokens, drafts=None,
+                  speculative: bool = False) -> bool:
+    """The response's decode counter agrees with the work it described.
+
+    The terminal token is sampled from the current logits, not decoded, so a
+    completed stream forwarded one step per token but the last. A server that
+    reports its budget instead describes decodes it never ran, which a
+    benchmark would read as cheaper work than really happened.
+
+    Speculative decode reports draft attempts instead, which the same response
+    counts separately; `speculative` selects that unit, and a response that
+    omits the count it was supposed to report fails rather than falling back
+    to the plain rule -- the two counters come from the same loop, so they can
+    only agree or be absent together.
+    """
+    if speculative:
+        return (isinstance(decode_steps, int) and isinstance(drafts, int)
+                and decode_steps == drafts)
+    return isinstance(decode_steps, int) and decode_steps == len(tokens) - 1
+
+
+def draft_counters_covered(drafts, accepted, speculative: bool,
+                           attempts_expected: bool = True) -> bool:
+    """The draft counters belong to the driver that was asked for, and are sane.
+
+    Only the MTP driver publishes them, so a plain request that reports either
+    ran the wrong one; token equality alone cannot prove it ran the right one,
+    since a server that ignored `speculative=1` would also replay greedy. A
+    speculative request must therefore report both, with no more accepted
+    drafts than the attempts that produced them, and at least one attempt --
+    a zero-attempt run describes work the driver never did. `attempts_expected`
+    is false for a response that ended before its first attempt (a deadline
+    firing inside prefill), where zero attempts is the only honest count.
+    """
+    if not speculative:
+        return drafts is None and accepted is None
+    if type(drafts) is not int or type(accepted) is not int:
+        return False
+    if not attempts_expected:
+        return drafts == 0 and accepted == 0
+    return drafts > 0 and 0 <= accepted <= drafts
+
+
+def mtp_reported(model: dict) -> bool | None:
+    """The `/model` MTP claim, or None when the field is not a boolean.
+
+    A missing or non-boolean field is the server failing its `/model` contract,
+    while an explicit false is a model without a draft head; the callers report
+    the two differently.
+    """
+    mtp = model.get("mtp")
+    return mtp if type(mtp) is bool else None
+
+
 # One sample row of the server-vs-llama comparison readout. The schema and the
 # harness tests both read this shape, so it is produced in one place. `cache_n`
 # is kept beside `prompt_n` so the comparison can hold each sample to

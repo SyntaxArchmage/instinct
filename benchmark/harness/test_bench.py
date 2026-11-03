@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -1182,32 +1183,38 @@ class PlanVariantsTest(unittest.TestCase):
 
 
 class ServerBenchStreamTest(unittest.TestCase):
-    ARGS = SimpleNamespace(
-        server=Path("instinct-server"), model=Path("model.gguf"),
-        backend="cuda", prefill_chunk=128, max_concurrency=None,
-        max_queued=None, startup_timeout_s=180.0, request_timeout_s=600.0,
-        mode="generate", stream=True, max_new_tokens=4, n=1,
-        requests=1, prompt_tokens=4, pattern="alternate", hot_prompts=4,
-        suffix_tokens=None, continuations=None, continuation_tokens=None,
-        concurrency=0)
     STATS = {"prefill_cache_hits": 0, "prefill_cache_misses": 0,
              "prefill_cache_prefix_hits": 0, "prefill_cache_reused_tokens": 0,
              "prefill_cache_evictions": 0, "requests": 0,
              "prefill_cache_capacity_tokens": 32768,
              "prefill_cache_capacity_entries": 8}
 
-    def streamed(self, tokens=(1, 2, 3, 4), finish="max_tokens"):
+    def args(self, speculative=False, stream=True):
+        return SimpleNamespace(
+            server=Path("instinct-server"), model=Path("model.gguf"),
+            backend="cuda", prefill_chunk=128, max_concurrency=None,
+            max_queued=None, startup_timeout_s=180.0, request_timeout_s=600.0,
+            mode="generate", stream=stream, max_new_tokens=4, n=1,
+            requests=1, prompt_tokens=4, pattern="alternate", hot_prompts=4,
+            suffix_tokens=None, continuations=None, continuation_tokens=None,
+            concurrency=0, speculative=speculative)
+
+    def streamed(self, tokens=(1, 2, 3, 4), finish="max_tokens",
+                 drafts=None, accepted=None):
         return bench.StreamResult(
             wall_s=0.5, ttft_s=0.1, tokens=list(tokens),
             finish_reason=finish,
             timings={"queue_ms": 0.0, "prompt_n": 0, "cache_n": 4,
                      "prompt_ms": 0.0, "predicted_n": len(tokens),
-                     "predicted_ms": 0.2, "decode_steps": len(tokens) - 1})
+                     "predicted_ms": 0.2,
+                     "decode_steps": (drafts if drafts is not None
+                                      else len(tokens) - 1)},
+            speculative_drafts=drafts, speculative_accepted=accepted)
 
-    def run_variant(self, streamed):
+    def run_variant(self, streamed, speculative=False, mtp=True, stream=True):
         after = dict(self.STATS, prefill_cache_hits=1,
                      prefill_cache_reused_tokens=4, requests=1)
-        model = {server_bench.MAX_SCORE_LIMIT_KEY: 16,
+        model = {server_bench.MAX_SCORE_LIMIT_KEY: 16, "mtp": mtp,
                  "prefill_cache_capacity_tokens": 32768,
                  "prefill_cache_capacity_entries": 8}
         with mock.patch.multiple(
@@ -1218,17 +1225,24 @@ class ServerBenchStreamTest(unittest.TestCase):
                 instinct_stream=mock.Mock(return_value=streamed)), \
                 mock.patch.object(server_bench, "read_stats",
                                   side_effect=[self.STATS, after]):
-            return server_bench.run_variant(self.ARGS, 32768, None,
-                                            [("1,2,3,4", 4)], 1, {"gpus": []})
+            return server_bench.run_variant(
+                self.args(speculative, stream), 32768, None, [("1,2,3,4", 4)],
+                1, {"gpus": []})
 
     def test_the_stream_flag_rides_on_the_generate_body(self):
-        body = server_bench.generate_request(self.ARGS, "1,2", stream=True)
+        body = server_bench.generate_request(self.args(), "1,2", stream=True)
         self.assertIn(b"stream=1", body)
         # EOS off is what makes the full-budget check below constructive.
         self.assertIn(b"eos=-1", body)
         # The default body is the JSON client's; the burst leg relies on it.
         self.assertNotIn(b"stream=1",
-                         server_bench.generate_request(self.ARGS, "1,2"))
+                         server_bench.generate_request(self.args(), "1,2"))
+
+    def test_the_speculative_flag_rides_on_the_generate_body(self):
+        self.assertIn(b"speculative=1", server_bench.generate_request(
+            self.args(speculative=True), "1,2"))
+        self.assertNotIn(b"speculative=1",
+                         server_bench.generate_request(self.args(), "1,2"))
 
     def test_ttft_is_recorded_per_sample_and_tagged(self):
         variant = self.run_variant(self.streamed())
@@ -1242,6 +1256,59 @@ class ServerBenchStreamTest(unittest.TestCase):
             self.run_variant(self.streamed(tokens=(1, 2), finish="eos"))
         self.assertEqual(caught.exception.code, bench.EXIT_PARTIAL)
         self.assertIn("max_tokens", str(caught.exception))
+
+    def test_draft_counters_are_recorded_and_summarized(self):
+        variant = self.run_variant(self.streamed(drafts=2, accepted=1),
+                                   speculative=True)
+        sample = variant["samples"][0]
+        self.assertEqual(sample["speculative_drafts"], 2)
+        self.assertEqual(sample["speculative_accepted"], 1)
+        self.assertEqual(variant["speculative_drafts"], 2)
+        self.assertEqual(variant["speculative_accepted"], 1)
+        self.assertEqual(variant["speculative_accept_rate"], 0.5)
+
+    def test_a_speculative_run_needs_an_mtp_model(self):
+        with self.assertRaises(bench.BenchError) as caught:
+            self.run_variant(self.streamed(), speculative=True, mtp=False)
+        self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
+        self.assertIn("mtp", str(caught.exception))
+
+    def test_a_missing_mtp_report_is_a_regression(self):
+        with self.assertRaises(bench.BenchError) as caught:
+            self.run_variant(self.streamed(), speculative=True, mtp=None)
+        self.assertEqual(caught.exception.code, bench.EXIT_REGRESSION)
+
+    def test_decode_steps_must_match_the_draft_attempts(self):
+        streamed = self.streamed(drafts=2, accepted=1)
+        streamed = streamed._replace(
+            timings=dict(streamed.timings, decode_steps=3))
+        with self.assertRaises(bench.BenchError) as caught:
+            self.run_variant(streamed, speculative=True)
+        self.assertEqual(caught.exception.code, bench.EXIT_PARTIAL)
+        self.assertIn("decode_steps", str(caught.exception))
+
+    def test_the_json_leg_records_the_same_counters(self):
+        payload = {"tokens": [1, 2, 3, 4], "finish_reason": "max_tokens",
+                   "speculative_drafts": 2, "speculative_accepted": 1,
+                   "timings": {"queue_ms": 0.0, "prompt_n": 0, "cache_n": 4,
+                               "prompt_ms": 0.0, "predicted_n": 4,
+                               "predicted_ms": 0.2, "decode_steps": 2}}
+        with mock.patch.object(server_bench.bench, "http_request",
+                               return_value=(200,
+                                             json.dumps(payload).encode())):
+            variant = self.run_variant(self.streamed(), speculative=True,
+                                       stream=False)
+        sample = variant["samples"][0]
+        self.assertEqual(sample["speculative_drafts"], 2)
+        self.assertEqual(sample["speculative_accepted"], 1)
+        self.assertEqual(variant["speculative_accept_rate"], 0.5)
+
+    def test_a_speculative_request_without_attempts_fails(self):
+        with self.assertRaises(bench.BenchError) as caught:
+            self.run_variant(self.streamed(drafts=0, accepted=0),
+                             speculative=True)
+        self.assertEqual(caught.exception.code, bench.EXIT_PARTIAL)
+        self.assertIn("draft counters", str(caught.exception))
 
 
 class PromptCoveredTest(unittest.TestCase):
@@ -1293,6 +1360,39 @@ class PromptCoveredTest(unittest.TestCase):
         self.assertTrue(bench.reuse_accounted(0, 64, 64, 64, emitted=True))
 
 
+class DraftCountersCoveredTest(unittest.TestCase):
+    def test_the_counters_belong_to_the_driver_that_was_asked_for(self):
+        self.assertTrue(bench.draft_counters_covered(None, None, False))
+        self.assertFalse(bench.draft_counters_covered(2, 1, False))
+        self.assertTrue(bench.draft_counters_covered(2, 1, True))
+        self.assertFalse(bench.draft_counters_covered(0, 0, True))
+        self.assertFalse(bench.draft_counters_covered(2, 3, True))
+        self.assertFalse(bench.draft_counters_covered(True, False, True))
+
+    def test_a_pre_attempt_cancel_may_report_zero_attempts(self):
+        self.assertTrue(bench.draft_counters_covered(
+            0, 0, True, attempts_expected=False))
+        self.assertFalse(bench.draft_counters_covered(
+            1, 0, True, attempts_expected=False))
+
+
+class StepsCoveredTest(unittest.TestCase):
+    def test_the_decode_counter_agrees_with_the_work(self):
+        self.assertTrue(bench.steps_covered(3, [1, 2, 3, 4]))
+        self.assertFalse(bench.steps_covered(4, [1, 2, 3, 4]))
+        self.assertFalse(bench.steps_covered(None, [1, 2, 3, 4]))
+        self.assertTrue(bench.steps_covered(2, None, 2, speculative=True))
+        self.assertFalse(bench.steps_covered(3, None, 2, speculative=True))
+
+
+class MtpReportedTest(unittest.TestCase):
+    def test_only_a_boolean_is_a_report(self):
+        self.assertIs(bench.mtp_reported({"mtp": True}), True)
+        self.assertIs(bench.mtp_reported({"mtp": False}), False)
+        self.assertIsNone(bench.mtp_reported({}))
+        self.assertIsNone(bench.mtp_reported({"mtp": 1}))
+
+
 class VariantLimitsTest(unittest.TestCase):
     """The variant server's own `/model` bounds `--continuations`."""
 
@@ -1300,7 +1400,7 @@ class VariantLimitsTest(unittest.TestCase):
         server=Path("instinct-server"), model=Path("model.gguf"),
         backend="cuda", prefill_chunk=128, max_concurrency=None,
         max_queued=None, startup_timeout_s=180.0, request_timeout_s=600.0,
-        mode="score", continuations=2)
+        mode="score", continuations=2, speculative=False)
 
     def variant(self, model):
         """Run one variant far enough to reach the /model read.

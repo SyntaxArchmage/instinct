@@ -427,49 +427,6 @@ def parse_metrics(text: str) -> tuple[dict, list[str]]:
     return samples, errors
 
 
-def steps_covered(decode_steps, tokens, drafts=None,
-                  speculative: bool = False) -> bool:
-    """The response's decode counter agrees with the work it described.
-
-    The terminal token is sampled from the current logits, not decoded, so a
-    completed stream forwarded one step per token but the last. A server that
-    reports its budget instead describes decodes it never ran, which a
-    benchmark would read as cheaper work than really happened.
-
-    Speculative decode reports draft attempts instead, which the same response
-    counts separately; `speculative` selects that unit, and a response that
-    omits the count it was supposed to report fails rather than falling back
-    to the plain rule -- the two counters come from the same loop, so they can
-    only agree or be absent together.
-    """
-    if speculative:
-        return (isinstance(decode_steps, int) and isinstance(drafts, int)
-                and decode_steps == drafts)
-    return isinstance(decode_steps, int) and decode_steps == len(tokens) - 1
-
-
-def draft_counters_covered(drafts, accepted, speculative: bool,
-                           attempts_expected: bool = True) -> bool:
-    """The draft counters belong to the driver that was asked for, and are sane.
-
-    Only the MTP driver publishes them, so a plain request that reports either
-    ran the wrong one; token equality alone cannot prove it ran the right one,
-    since a server that ignored `speculative=1` would also replay greedy. A
-    speculative request must therefore report both, with no more accepted
-    drafts than the attempts that produced them, and at least one attempt --
-    a zero-attempt run describes work the driver never did. `attempts_expected`
-    is false for a response that ended before its first attempt (a deadline
-    firing inside prefill), where zero attempts is the only honest count.
-    """
-    if not speculative:
-        return drafts is None and accepted is None
-    if type(drafts) is not int or type(accepted) is not int:
-        return False
-    if not attempts_expected:
-        return drafts == 0 and accepted == 0
-    return drafts > 0 and 0 <= accepted <= drafts
-
-
 def reuse_window_covered(responses, reused: int) -> bool:
     """A probe window's responses reported the reuse the window moved.
 
@@ -705,7 +662,7 @@ def evaluate_pipeline(probe: dict, reference: list[int], prompt_tokens: int,
         # this leg; the same idiom as the termination and processor legs.
         case_passed = (summary.finish_reason == "max_tokens"
                        and summary.tokens == reference
-                       and steps_covered(summary.decode_steps, summary.tokens)
+                       and bench.steps_covered(summary.decode_steps, summary.tokens)
                        and reuse_ok)
         passed = passed and case_passed
         cases[f"generate{index}"] = {
@@ -1428,13 +1385,13 @@ def evaluate_termination(results: dict[str, GenerateSummary],
         for case, _, _, expected_finish in TERMINATION_CASES:
             key = f"{transport}/{case}"
             result = results[key]
-            steps_ok = steps_covered(result.decode_steps, result.tokens,
+            steps_ok = bench.steps_covered(result.decode_steps, result.tokens,
                                      result.speculative_drafts, speculative)
             # These probes replay the parity prompt; a response that reported
             # no prompt work at all would describe an engine that ran none.
-            drafts_ok = draft_counters_covered(result.speculative_drafts,
-                                               result.speculative_accepted,
-                                               speculative)
+            drafts_ok = bench.draft_counters_covered(
+                result.speculative_drafts, result.speculative_accepted,
+                speculative)
             # Every termination probe replays the parity prompt, which the
             # cache ledger above has already filled: each response must report
             # that reuse exactly, not merely cover the prompt. Without this a
@@ -1916,10 +1873,10 @@ def evaluate_speculative_timeout(
         accounted = bench.reuse_accounted(
             result.prompt_n, result.cache_n, prompt_tokens, reused[name],
             emitted=bool(result.tokens))
-        counters_ok = draft_counters_covered(
+        counters_ok = bench.draft_counters_covered(
             result.speculative_drafts, result.speculative_accepted, True,
             attempts_expected=False)
-        steps_ok = steps_covered(result.decode_steps, result.tokens,
+        steps_ok = bench.steps_covered(result.decode_steps, result.tokens,
                                  result.speculative_drafts, speculative=True)
         case_passed = (cancelled_within_budget(result) and accounted
                        and counters_ok and steps_ok)
@@ -3194,8 +3151,8 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
         prefix = bench.matched_prefix(sample.tokens, cli_stream)
         mode_passed = (sample.tokens == cli_stream
                        and len(sample.tokens) == expected)
-        drafts_ok = draft_counters_covered(sample.drafts, sample.accepted,
-                                           name in mtp_modes)
+        drafts_ok = bench.draft_counters_covered(
+            sample.drafts, sample.accepted, name in mtp_modes)
         mode_passed = mode_passed and drafts_ok
         # Every prompt token is either forwarded (prompt_n) or reused from the
         # cache (cache_n), and the reused share must be the reuse this request
@@ -3211,7 +3168,7 @@ def evaluate_transports(server_samples: dict[str, ServerSample],
         mode_passed = mode_passed and reuse_ok
         # The transport asked for decides the counter's unit: a speculative
         # request reports draft attempts, which the same response counts.
-        steps_ok = steps_covered(sample.decode_steps, sample.tokens,
+        steps_ok = bench.steps_covered(sample.decode_steps, sample.tokens,
                                  sample.drafts, name in mtp_modes)
         mode_passed = mode_passed and steps_ok
         passed = passed and mode_passed
@@ -3380,8 +3337,8 @@ def main(argv=None) -> int:
             # A missing or non-boolean field is the server failing its `/model`
             # contract, not a model without MTP, so the two exit differently.
             # Supporting MTP-less models is a separate transport set.
-            mtp = model_info.get("mtp")
-            if type(mtp) is not bool:
+            mtp = bench.mtp_reported(model_info)
+            if mtp is None:
                 bench.fail("/model mtp is not a boolean", bench.EXIT_REGRESSION)
             if not mtp:
                 bench.fail("/model reports no MTP draft head; this gate "
