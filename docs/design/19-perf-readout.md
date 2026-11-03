@@ -166,7 +166,8 @@ I2 要求的跨边界数据不再靠自定义文本行。
     与原始 log。server entry 的整份 readout 同样有自己的 contract
     （`instinct-server-parity.v1`，后者有自己的版本轴，接受任意
     `instinct-server-parity.vN` 的 readout）：它覆盖 transports、cache、errors、
-    termination、timeout/score_timeout、disconnect/abandon、
+    termination、timeout/score_timeout/group_timeout、speculative_timeout（serial
+    driver 的取消路径）、disconnect/abandon、
     prefix_hit/score_prefix_hit（driver 与 serial acquisition 各自的前缀 adoption）、
     telemetry、keepalive/pipeline（同一条连接上的复用与 pipelining 顺序）与
     shutdown；`bench.py` 在写 `parity.json` 前与 `read_parity`（gate）时都按它校验，
@@ -250,7 +251,9 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   `timeout_ms=1` 必须 cancelled 且 logprobs 不完整、`scored_n` 与 logprobs 一致，
   `timeout_ms=60000` 必须完整，stats 断言 scores/score_completed/
   score_cancelled delta）。`/score` 这里覆盖的是 cancelled 响应契约与 telemetry；
-  4K prefill 中途取消由 `/generate` probes 覆盖。probe 的 cache
+  4K prefill 中途取消由 `/generate` probes 覆盖；group 被杀与 speculative 被杀
+  （后者走 serial driver 的 cancellation 路径）各有独立 leg，分别核对请求形状与
+  draft counters。probe 的 cache
   影响不计入前面的 cache 断言。再做一次 client-disconnect probe：SSE 读到第一个
   token 后 `shutdown(SHUT_WR)` 并读到 EOF，断言最后 finish 为 cancelled、
   `/stats` 的 cancelled +1、generations +1、completed 0；它的 terminal event 同样

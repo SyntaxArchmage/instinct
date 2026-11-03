@@ -516,7 +516,8 @@ CLI 锚定的 greedy 流，同时验证 bias 先于 penalty 生效；两条探�
 `timeout_ms=1` 必须 `cancelled:true`、logprobs 不完整（通常为 0）且
 `timings.scored_n` 与 logprobs 数量一致；`timeout_ms=60000` 必须返回 2 个
 logprobs；`/stats` delta 断言 `scores +2`、`score_completed +1`、
-`score_cancelled +1`。两条 deadline 腿的 prompt 记账按“可能被取消”的规则
+`score_cancelled +1`。所有可能被取消的 deadline 腿（`/generate`、`/score`、
+group、speculative）的 prompt 记账按“可能被取消”的规则
 （`bench.reuse_accounted`）单列：prompt 要么整条、要么 `0 + 0`（prefill 中途被取消，
 半份计数两边都解释不通），整条时 `cache_n` 还须等于这条请求自己窗口的 reuse delta。
 4K probe 只被 cache 部分覆盖，可能刚好在死前命中前缀，所以每个 probe 与每个 control
@@ -535,6 +536,17 @@ group-timeout leg 用同一段 4K deadline prompt 发一个 `n=2` 的 group，�
 杀死的 group 仍保住请求形状（两条 result，没跑到的那条补成空 `cancelled`）、request-level
 求和只覆盖实际跑过的 sample、`/stats` 只记一个 `cancelled`。规则本身见
 `docs/design/16-serving-session.md` 的 `n>1` timings 段。
+
+speculative-timeout leg 用同一段 4K deadline prompt 发 non-stream 与 SSE 各一个
+`speculative=1` 请求（两个 serializer 是不同代码），每个各占一个 `/stats` 窗口。
+speculative 请求走 serial driver（interleaving driver 不接受 MTP drafting），是唯一
+进入其 cancellation 路径的 deadline probe。每条 response 断言
+`finish_reason=cancelled`、token 少于预算、两个 flat draft counter 都存在且都为 0
+（deadline 在 4K prompt 的 prefill 内触发，没有任何 draft attempt）、`decode_steps`
+与 `speculative_drafts` 一致、prompt 记账按 `reuse_accounted`；窗口 `/stats` 断言
+`generations +2`、`cancelled +2`、`completed 0`、`speculative_generations +2`，而
+`speculative_drafts` / `speculative_accepted` delta 为 0——被取消的 speculative 请求
+仍必须给出它承诺过的 counters。规则见 `docs/design/16-serving-session.md`。
 
 最后跑 queue-abandon probe：先发一个 64-token 的 blocker 占住 executor，等
 `generations` 前进后把第二个请求入队，等 `requests` 前进（已 admission）再关闭

@@ -488,20 +488,29 @@ class EvaluateLogitProcessorsTest(unittest.TestCase):
 
 
 class DeadlineProbeTest(unittest.TestCase):
-    def probe(self, stream, context_length=8192):
+    def probe(self, stream, context_length=8192, speculative=False):
         result = server_parity.GenerateSummary([7], "cancelled")
         prompt = server_parity.deadline_prompt(context_length)
         with mock.patch.object(server_parity, "server_generation",
                                return_value=result) as request:
-            server_parity.deadline_probe(18181, 5.0, prompt, stream)
+            server_parity.deadline_probe(18181, 5.0, prompt, stream,
+                                         speculative=speculative)
         return request.call_args
 
     def test_the_probe_expires_and_carries_its_own_prompt(self):
         for stream in (False, True):
             call = self.probe(stream)
             self.assertEqual(call.kwargs["stream"], stream)
+            self.assertFalse(call.kwargs["speculative"])
             self.assertIn(f"timeout_ms={server_parity.TIMEOUT_MS}",
                           call.kwargs["extra"])
+
+    def test_a_speculative_probe_uses_the_serial_driver(self):
+        call = self.probe(False, speculative=True)
+        self.assertTrue(call.kwargs["speculative"])
+        self.assertFalse(call.kwargs["stream"])
+        self.assertIn(f"timeout_ms={server_parity.TIMEOUT_MS}",
+                      call.kwargs["extra"])
 
     def test_prompt_is_clamped_to_the_context(self):
         # The 4K probe has to leave its budget room between prompt and context.
@@ -766,6 +775,118 @@ class EvaluateGroupTimeoutTest(unittest.TestCase):
     def test_a_group_counts_once_not_per_sample(self):
         _, passed = self.evaluate(
             after=dict(self.AFTER, cancelled=2))
+        self.assertFalse(passed)
+
+
+class EvaluateSpeculativeTimeoutTest(unittest.TestCase):
+    BEFORE = {"cancelled": 0, "generations": 0, "completed": 0,
+              "speculative_generations": 0, "speculative_drafts": 0,
+              "speculative_accepted": 0}
+    AFTER = {"cancelled": 2, "generations": 2, "completed": 0,
+             "speculative_generations": 2, "speculative_drafts": 0,
+             "speculative_accepted": 0}
+    PROMPT = server_parity.TIMEOUT_PROMPT_TOKENS
+    BUDGET = server_parity.TIMEOUT_MAX_NEW_TOKENS
+
+    @staticmethod
+    def summary(tokens=(), finish="cancelled", drafts=0, accepted=0,
+                decode_steps=0, prompt_n=0, cache_n=0):
+        return server_parity.GenerateSummary(
+            list(tokens), finish, decode_steps=decode_steps,
+            speculative_drafts=drafts, speculative_accepted=accepted,
+            prompt_n=prompt_n, cache_n=cache_n)
+
+    def evaluate(self, nonstream=None, stream=None, reused=None, after=None):
+        deadline = {"nonstream": nonstream or self.summary(),
+                    "stream": stream or self.summary()}
+        reused = reused or {"nonstream": 0, "stream": 0}
+        return server_parity.evaluate_speculative_timeout(
+            deadline, self.PROMPT, reused, self.BEFORE, after or self.AFTER)
+
+    def test_both_transports_carry_their_zero_counters(self):
+        result, passed = self.evaluate()
+        self.assertTrue(passed, result)
+        for name in ("nonstream", "stream"):
+            case = result["cases"][name]
+            self.assertEqual(case["speculative_drafts"], 0)
+            self.assertEqual(case["speculative_accepted"], 0)
+            self.assertTrue(case["decode_steps_covered"])
+        self.assertEqual(result["stats"]["speculative_generations_delta"], 2)
+
+    def test_a_response_without_the_draft_counters_fails(self):
+        # The contract says every speculative result carries both, even at
+        # zero: a plain result shape cannot pass for a speculative one.
+        result, passed = self.evaluate(
+            stream=self.summary(drafts=None, accepted=None))
+        self.assertFalse(passed)
+        self.assertEqual(result["cases"]["stream"]["status"], "fail")
+
+    def test_a_draft_count_that_claims_an_attempt_fails(self):
+        # The deadline fires during the 4K prompt's prefill, so no attempt can
+        # have run; a non-zero count claims work the response never reported.
+        _, passed = self.evaluate(stream=self.summary(drafts=1))
+        self.assertFalse(passed)
+
+    def test_a_boolean_counter_is_not_a_count(self):
+        _, passed = self.evaluate(
+            stream=self.summary(drafts=False, accepted=False))
+        self.assertFalse(passed)
+
+    def test_decode_steps_must_agree_with_the_drafts(self):
+        result, passed = self.evaluate(stream=self.summary(decode_steps=1))
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["stream"]["decode_steps_covered"])
+
+    def test_an_unexpiring_response_fails(self):
+        _, passed = self.evaluate(stream=self.summary(
+            tokens=[7], finish="max_tokens", drafts=1, accepted=1,
+            decode_steps=1, prompt_n=self.PROMPT))
+        self.assertFalse(passed)
+
+    def test_the_token_list_must_stay_inside_the_budget(self):
+        _, passed = self.evaluate(
+            stream=self.summary(tokens=[7] * self.BUDGET))
+        self.assertFalse(passed)
+
+    def test_a_partial_prompt_account_fails(self):
+        result, passed = self.evaluate(nonstream=self.summary(prompt_n=128))
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["nonstream"]["reuse_accounted"])
+
+    def test_a_reported_hit_must_match_the_window(self):
+        # The 4K prompt is adopted whole from the cache and then cancelled:
+        # the report is legal, but the cache's share must be this window's.
+        result, passed = self.evaluate(
+            nonstream=self.summary(cache_n=self.PROMPT))
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["nonstream"]["reuse_accounted"])
+
+    def test_each_transport_is_held_to_its_own_window(self):
+        # Both probes hit the cached parity prefix; the window each moved is
+        # its own, so one transport's reuse cannot excuse the other's report.
+        probe = self.summary(cache_n=self.PROMPT)
+        result, passed = self.evaluate(
+            nonstream=probe, stream=probe,
+            reused={"nonstream": self.PROMPT, "stream": self.PROMPT})
+        self.assertTrue(passed, result)
+        _, passed = self.evaluate(
+            nonstream=probe, stream=probe,
+            reused={"nonstream": self.PROMPT, "stream": 0})
+        self.assertFalse(passed)
+
+    def test_a_whole_prompt_cancelled_after_its_last_chunk_passes(self):
+        result, passed = self.evaluate(
+            nonstream=self.summary(prompt_n=self.PROMPT))
+        self.assertTrue(passed, result)
+        self.assertTrue(result["cases"]["nonstream"]["reuse_accounted"])
+
+    def test_the_task_is_attributed_to_the_speculative_counter(self):
+        _, passed = self.evaluate(
+            after=dict(self.AFTER, speculative_generations=0))
+        self.assertFalse(passed)
+
+    def test_each_cancelled_probe_is_one_generation(self):
+        _, passed = self.evaluate(after=dict(self.AFTER, generations=1))
         self.assertFalse(passed)
 
 

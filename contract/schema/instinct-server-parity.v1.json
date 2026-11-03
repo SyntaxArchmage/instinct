@@ -9,7 +9,8 @@
     "schema", "created_at", "code", "model", "hardware", "server_build",
     "cli_build", "backend", "prompt_tokens", "max_new_tokens", "prefill_chunk",
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
-    "timeout", "score_timeout", "group_timeout", "disconnect", "abandon",
+    "timeout", "score_timeout", "group_timeout", "speculative_timeout",
+    "disconnect", "abandon",
     "prefix_hit", "score_prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
     "server_identity", "config_echo", "keepalive", "pipeline", "stream_frame",
@@ -227,6 +228,41 @@
             "cancelled_delta": {"$ref": "#/definitions/delta"},
             "generations_delta": {"$ref": "#/definitions/delta"},
             "completed_delta": {"$ref": "#/definitions/delta"}
+          }
+        }
+      }
+    },
+    "speculative_timeout": {
+      "type": "object",
+      "description": "A speculative generation killed by its deadline, probed on both response serializers. Speculative requests run on the serial driver, which the interleaving driver's deadline probes never touch; every cancelled response must still carry the two flat draft counters (zero here, because the deadline fires during prefill) and a decode counter equal to them, plus the cancelled probe's prompt account and one task in the speculative counters",
+      "additionalProperties": false,
+      "required": ["status", "cases", "stats"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "cases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["nonstream", "stream"],
+          "properties": {
+            "nonstream": {"$ref": "#/definitions/cancelled_speculative_case"},
+            "stream": {"$ref": "#/definitions/cancelled_speculative_case"}
+          }
+        },
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "cancelled_delta", "generations_delta",
+                       "completed_delta", "speculative_generations_delta",
+                       "speculative_drafts_delta",
+                       "speculative_accepted_delta"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "cancelled_delta": {"$ref": "#/definitions/delta"},
+            "generations_delta": {"$ref": "#/definitions/delta"},
+            "completed_delta": {"$ref": "#/definitions/delta"},
+            "speculative_generations_delta": {"$ref": "#/definitions/delta"},
+            "speculative_drafts_delta": {"$ref": "#/definitions/delta"},
+            "speculative_accepted_delta": {"$ref": "#/definitions/delta"}
           }
         }
       }
@@ -978,6 +1014,28 @@
         "status": {"$ref": "#/definitions/status"},
         "finish_reason": {"type": ["string", "null"]},
         "tokens": {"$ref": "#/definitions/tokens"},
+        "prompt_n": {"type": ["integer", "null"]},
+        "cache_n": {"type": ["integer", "null"]},
+        "reused_tokens": {"type": "integer"},
+        "reuse_accounted": {"type": "boolean"}
+      }
+    },
+    "cancelled_speculative_case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "tokens", "finish_reason", "speculative_drafts",
+                   "speculative_accepted", "decode_steps",
+                   "decode_steps_covered", "prompt_n", "cache_n",
+                   "reused_tokens", "reuse_accounted"],
+      "description": "One transport's cancelled speculative deadline probe. The deadline fires inside the 4K prompt's prefill, so no draft attempt ran: both draft counters must be present and zero, `decode_steps` must agree with them, and the prompt account is the cancelled shape (`reuse_accounted`).",
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "tokens": {"$ref": "#/definitions/tokens"},
+        "finish_reason": {"type": ["string", "null"]},
+        "speculative_drafts": {"type": ["integer", "null"]},
+        "speculative_accepted": {"type": ["integer", "null"]},
+        "decode_steps": {"type": ["integer", "null"]},
+        "decode_steps_covered": {"type": "boolean"},
         "prompt_n": {"type": ["integer", "null"]},
         "cache_n": {"type": ["integer", "null"]},
         "reused_tokens": {"type": "integer"},

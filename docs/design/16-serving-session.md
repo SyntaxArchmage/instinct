@@ -325,12 +325,16 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     `len(tokens) - 1` 之和——弱化为 `0 <= decode_steps <= predicted_n` 会漏掉
     少报。
   - `speculative_drafts` / `speculative_accepted` 只由 MTP driver 写出：被要求
-    `speculative=1` 的 response 必须同时报两者，`drafts > 0` 且
-    `0 <= accepted <= drafts`（accepted 来自产生它的 attempts，不可能更多）；普通
-    response 报出这两个字段，说明 server 跑了不该跑的 driver。transports 与
-    termination 两条 leg 共用这条规则（它们解析的是同一种 response）。
-  - 进程侧对账：transport 与 termination probes 的窗口里只有 speculative 请求会动
-    `/stats` 的 draft counters，所以 `speculative_generations` /
+    `speculative=1` 的 response 必须同时报两者，且 `0 <= accepted <= drafts`
+    （accepted 来自产生它的 attempts，不可能更多）。首个 attempt 之前就结束的
+    response——deadline 在 prefill 内触发，`cancelled_speculative_result` 报
+    `0/0`——是唯一允许 `drafts == 0` 的情况；其余 speculative response 必须
+    `drafts > 0`，否则就是一个「零 attempt 的 MTP run」，描述了 driver 没做过的
+    工作。普通 response 报出这两个字段，说明 server 跑了不该跑的 driver。
+    transports、termination 与 speculative_timeout 三条 leg 共用
+    `draft_counters_covered`（`attempts_expected=False` 选零 attempt 分支）。
+  - 进程侧对账：transport、termination 与 speculative_timeout probes 的窗口里只有
+    speculative 请求会动 `/stats` 的 draft counters，所以 `speculative_generations` /
     `speculative_drafts` / `speculative_accepted` 的 delta 必须等于这些 response
     报出的请求数 / drafts 之和 / accepted 之和。per-response 规则证明单个 response
     自证一致，这一步证明过程计数记的是同一份工作——任一侧漏记或被计成别的请求都会
@@ -364,10 +368,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     自己窗口里 `prefill_cache_reused_tokens` 的 delta，否则一个把整条 prompt 记成
     forwarded 的 driver 会漏过——这正是 cancelled 请求可能停住的第二种位置（prompt
     已从 cache adopt、deadline 在打分阶段触发）。
-    两条 deadline 腿都按这条规则各自计一个窗口：`/generate` 的 4K prompt 只被 cache
-    部分覆盖、可能在 prefill 中途取消；`/score` 的 cancelled 可能停在 prompt 阶段
-    （`0 + 0`）或停在打分阶段（整条 prompt 已 adopt）。两条 positive control 正常
-    完成，所以它们仍走更强的 `reuse_covered`，各自一个窗口。
+    所有可能被取消的 deadline 腿都按这条规则各自计一个窗口：`/generate` 的 4K
+    prompt 只被 cache 部分覆盖、可能在 prefill 中途取消；`/score` 的 cancelled
+    可能停在 prompt 阶段（`0 + 0`）或停在打分阶段（整条 prompt 已 adopt）；group
+    与 speculative 也各自一个窗口（speculative 的 JSON 与 SSE 各一个，因为两个
+    serializer 是不同代码）。两条 positive control 正常完成，所以它们仍走更强的
+    `reuse_covered`，各自一个窗口。
     `/generate` 的 client-disconnect 腿同理：半关闭后收到的 terminal event 仍带
     request-level `timings`，所以它按 `reuse_accounted` 核对——断连可能发生在 prompt
     喂完前后，两种形状都必须成立，而报出的 hit 仍须等于该 probe 窗口的 reuse。

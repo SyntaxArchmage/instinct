@@ -448,20 +448,26 @@ def steps_covered(decode_steps, tokens, drafts=None,
     return isinstance(decode_steps, int) and decode_steps == len(tokens) - 1
 
 
-def draft_counters_covered(drafts, accepted, speculative: bool) -> bool:
+def draft_counters_covered(drafts, accepted, speculative: bool,
+                           attempts_expected: bool = True) -> bool:
     """The draft counters belong to the driver that was asked for, and are sane.
 
     Only the MTP driver publishes them, so a plain request that reports either
     ran the wrong one; token equality alone cannot prove it ran the right one,
     since a server that ignored `speculative=1` would also replay greedy. A
-    speculative request must therefore report both, with at least one attempt
-    (a zero-attempt run describes work the driver never did) and no more
-    accepted drafts than the attempts that produced them.
+    speculative request must therefore report both, with no more accepted
+    drafts than the attempts that produced them, and at least one attempt --
+    a zero-attempt run describes work the driver never did. `attempts_expected`
+    is false for a response that ended before its first attempt (a deadline
+    firing inside prefill), where zero attempts is the only honest count.
     """
     if not speculative:
         return drafts is None and accepted is None
-    return (isinstance(drafts, int) and isinstance(accepted, int)
-            and drafts > 0 and 0 <= accepted <= drafts)
+    if type(drafts) is not int or type(accepted) is not int:
+        return False
+    if not attempts_expected:
+        return drafts == 0 and accepted == 0
+    return drafts > 0 and 0 <= accepted <= drafts
 
 
 def reuse_window_covered(responses, reused: int) -> bool:
@@ -1562,19 +1568,21 @@ def deadline_prompt(context_length: int) -> str:
 
 
 def deadline_probe(port: int, timeout_s: float, prompt: str,
-                   stream: bool) -> GenerateSummary:
+                   stream: bool, speculative: bool = False) -> GenerateSummary:
     """One expiring-deadline probe, on a prompt of its own.
 
     The prompt is longer than the parity prompt and only partly covered by it,
     so a probe cancelled mid-prefill reports 0 + 0: its response is checked
     with `reuse_accounted`, not full coverage. Issued one at a time so each
-    probe can be measured in a `/stats` window of its own.
+    probe can be measured in a `/stats` window of its own. A speculative probe
+    reaches the serial driver, the one cancellation path the interleaving
+    driver's probes never take.
     """
     # Keep the deadline probes bounded even if the server ignores deadlines.
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
     return server_generation(
         port, prompt, TIMEOUT_MAX_NEW_TOKENS, probe_timeout, stream=stream,
-        extra=f"timeout_ms={TIMEOUT_MS}")
+        speculative=speculative, extra=f"timeout_ms={TIMEOUT_MS}")
 
 
 def timeout_control_request(port: int, tokens_csv: str, timeout_s: float,
@@ -1588,6 +1596,12 @@ def timeout_control_request(port: int, tokens_csv: str, timeout_s: float,
         port, tokens_csv, TIMEOUT_MAX_NEW_TOKENS,
         min(timeout_s, PROBE_TIMEOUT_S),
         extra=f"timeout_ms={unexpiring_deadline_ms(max_timeout_ms)}")
+
+
+def cancelled_within_budget(result: GenerateSummary) -> bool:
+    """A deadline probe ended cancelled and short of its token budget."""
+    return (result.finish_reason == "cancelled"
+            and len(result.tokens) < TIMEOUT_MAX_NEW_TOKENS)
 
 
 def stats_deltas(stats_before: dict, stats_after: dict,
@@ -1633,9 +1647,7 @@ def evaluate_timeout(deadline: dict[str, GenerateSummary],
         accounted = bench.reuse_accounted(
             result.prompt_n, result.cache_n, probe_prompt_tokens,
             deadline_reused[name])
-        case_passed = (result.finish_reason == "cancelled"
-                       and len(result.tokens) < TIMEOUT_MAX_NEW_TOKENS
-                       and accounted)
+        case_passed = (cancelled_within_budget(result) and accounted)
         passed = passed and case_passed
         cases[name] = {
             "status": "pass" if case_passed else "fail",
@@ -1870,6 +1882,62 @@ def evaluate_group_timeout(probe: dict, probe_prompt_tokens: int, reused: int,
                 "sums_covered": sums_matched,
             },
         },
+        "stats": stats,
+    }, passed
+
+
+def evaluate_speculative_timeout(
+        deadline: dict[str, GenerateSummary], prompt_tokens: int,
+        reused: dict[str, int], stats_before: dict,
+        stats_after: dict) -> tuple[dict, bool]:
+    """Cancelled speculative generations still owe their counters.
+
+    Every response asked for speculative=1 carries the two flat draft
+    counters, cancellation included; a client that cannot tell a cancelled MTP
+    request from a plain one has nothing to attribute it to. The deadline
+    fires during the 4K prompt's prefill, so no attempt ran: both counters and
+    `decode_steps` are zero, the cancelled prompt reports 0 + 0
+    (`reuse_accounted`), and the task is still attributed to
+    `speculative_generations`. Both transports are probed because JSON and SSE
+    serialize the result through different code.
+    """
+    cases = {}
+    passed = True
+    for name, _ in TIMEOUT_TRANSPORTS:
+        result = deadline[name]
+        accounted = bench.reuse_accounted(
+            result.prompt_n, result.cache_n, prompt_tokens, reused[name])
+        counters_ok = draft_counters_covered(
+            result.speculative_drafts, result.speculative_accepted, True,
+            attempts_expected=False)
+        steps_ok = steps_covered(result.decode_steps, result.tokens,
+                                 result.speculative_drafts, speculative=True)
+        case_passed = (cancelled_within_budget(result) and accounted
+                       and counters_ok and steps_ok)
+        passed = passed and case_passed
+        cases[name] = {
+            "status": "pass" if case_passed else "fail",
+            "tokens": result.tokens,
+            "finish_reason": result.finish_reason,
+            "speculative_drafts": result.speculative_drafts,
+            "speculative_accepted": result.speculative_accepted,
+            "decode_steps": result.decode_steps,
+            "decode_steps_covered": steps_ok,
+            "prompt_n": result.prompt_n,
+            "cache_n": result.cache_n,
+            "reused_tokens": reused[name],
+            "reuse_accounted": accounted,
+        }
+    stats, stats_passed = stats_record(
+        stats_before, stats_after,
+        {"cancelled": len(TIMEOUT_TRANSPORTS),
+         "generations": len(TIMEOUT_TRANSPORTS), "completed": 0,
+         "speculative_generations": len(TIMEOUT_TRANSPORTS),
+         "speculative_drafts": 0, "speculative_accepted": 0})
+    passed = passed and stats_passed
+    return {
+        "status": "pass" if passed else "fail",
+        "cases": cases,
         "stats": stats,
     }, passed
 
@@ -3410,17 +3478,33 @@ def main(argv=None) -> int:
                 evaluate_group_timeout(
                     group_deadline, deadline_tokens, group_deadline_reused,
                     timeout_stats, group_deadline_stats))
+            # Speculative requests run on the serial driver; both transports
+            # probe its cancellation path, each in a window of its own.
+            spec_deadline = {}
+            spec_deadline_reuse = {}
+            spec_deadline_stats = group_deadline_stats
+            for name, stream in TIMEOUT_TRANSPORTS:
+                (spec_deadline[name], spec_deadline_reuse[name],
+                 spec_deadline_stats) = stats_around(
+                    port, args.request_timeout_s, spec_deadline_stats,
+                    lambda: deadline_probe(
+                        port, args.request_timeout_s, deadline_tokens_csv,
+                        stream=stream, speculative=True))
+            spec_timeout_result, spec_timeout_passed = (
+                evaluate_speculative_timeout(
+                    spec_deadline, deadline_tokens, spec_deadline_reuse,
+                    group_deadline_stats, spec_deadline_stats))
             disconnect = disconnect_probe(
                 port, tokens_csv, args.request_timeout_s)
             disconnect_stats = wait_counter(
-                port, group_deadline_stats, "cancelled", 1,
+                port, spec_deadline_stats, "cancelled", 1,
                 args.request_timeout_s)
             disconnect_reused = (
                 disconnect_stats["prefill_cache_reused_tokens"]
-                - group_deadline_stats["prefill_cache_reused_tokens"])
+                - spec_deadline_stats["prefill_cache_reused_tokens"])
             disconnect_result, disconnect_passed = evaluate_disconnect(
                 disconnect, len(tokens), disconnect_reused,
-                group_deadline_stats, disconnect_stats)
+                spec_deadline_stats, disconnect_stats)
             # A queued request only becomes an abandon if the executor is busy
             # right up to the pop; run it after every other probe.
             abandon = abandon_probe(port, tokens_csv, args.request_timeout_s,
@@ -3660,6 +3744,7 @@ def main(argv=None) -> int:
         passed = passed and timeout_passed
         passed = passed and score_timeout_passed
         passed = passed and group_timeout_passed
+        passed = passed and spec_timeout_passed
         passed = passed and disconnect_passed
         passed = passed and abandon_passed
         passed = passed and error_passed
@@ -3693,7 +3778,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v47",
+            "schema": "instinct-server-parity.v48",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -3721,6 +3806,7 @@ def main(argv=None) -> int:
         result["timeout"] = timeout_result
         result["score_timeout"] = score_timeout_result
         result["group_timeout"] = group_timeout_result
+        result["speculative_timeout"] = spec_timeout_result
         result["disconnect"] = disconnect_result
         result["abandon"] = abandon_result
         result["prefix_hit"] = prefix_result
@@ -3813,6 +3899,11 @@ def main(argv=None) -> int:
     shape = group_timeout_result["cases"]["shape"]
     print(f"  group_timeout: samples={shape['results']}/"
           f"{shape['expected_results']} {group_timeout_result['status']}")
+    for name, case in spec_timeout_result["cases"].items():
+        print(f"  speculative_timeout[{name}]: "
+              f"finish={case['finish_reason']} "
+              f"drafts={case['speculative_drafts']} "
+              f"accepted={case['speculative_accepted']} {case['status']}")
     print(f"  disconnect: saw_event={disconnect_result['saw_event']} "
           f"finish={disconnect_result['finish_reason']} "
           f"prompt {disconnect_result['prompt_n']}"
