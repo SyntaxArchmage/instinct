@@ -1214,21 +1214,8 @@ def prompt_covered(prompt_n, cache_n, prompt_tokens: int) -> bool:
             and prompt_n + cache_n == prompt_tokens)
 
 
-def reuse_accounted(prompt_n, cache_n, prompt_tokens: int, reused: int) -> bool:
-    """`prompt_accounted`, plus the cache's share where the response reported one.
-
-    The account is either `0 + 0` (cancelled before its prompt was fed, so
-    there is no cache share to compare) or the whole prompt -- and then the
-    cache's share must be the reuse the leg's own window moved, exactly as
-    `reuse_covered` requires of a request that completed. Without this half a
-    cancelled response could report a hit as a full prefill.
-    """
-    if (prompt_n, cache_n) == (0, 0):
-        return type(prompt_n) is int and type(cache_n) is int
-    return reuse_covered(prompt_n, cache_n, prompt_tokens, reused)
-
-
-def prompt_accounted(prompt_n, cache_n, prompt_tokens: int) -> bool:
+def prompt_accounted(prompt_n, cache_n, prompt_tokens: int,
+                     emitted: bool = False) -> bool:
     """A request reports its prompt either in full or not at all.
 
     A prompt cancelled before its last chunk was fed reports `0 + 0`: the work
@@ -1237,13 +1224,37 @@ def prompt_accounted(prompt_n, cache_n, prompt_tokens: int) -> bool:
     last chunk -- reports the whole thing. Nothing in between is a legal shape,
     so a partial count describes work that cannot be justified either way.
 
+    `emitted` says the response produced output before it was cancelled (a
+    token, a logprob, a sample). Output is only produced after the prompt has
+    completed, so `0 + 0` is not an honest account then: the whole-prompt
+    branch is the only legal shape.
+
     This is the rule for a leg whose response may legitimately be cancelled.
     Where the leg knows the prompt completed, `prompt_covered` is the stronger
     check and is what those legs use.
     """
-    return (type(prompt_n) is int and type(cache_n) is int
-            and ((prompt_n, cache_n) == (0, 0)
-                 or prompt_covered(prompt_n, cache_n, prompt_tokens)))
+    if type(prompt_n) is not int or type(cache_n) is not int:
+        return False
+    if (prompt_n, cache_n) == (0, 0) and not emitted:
+        return True
+    return prompt_covered(prompt_n, cache_n, prompt_tokens)
+
+
+def reuse_accounted(prompt_n, cache_n, prompt_tokens: int, reused: int,
+                    emitted: bool = False) -> bool:
+    """`prompt_accounted`, plus the cache's share where the response reported one.
+
+    The account is either `0 + 0` (cancelled before its prompt was fed, so
+    there is no cache share to compare) or the whole prompt -- and then the
+    cache's share must be the reuse the leg's own window moved, exactly as
+    `reuse_covered` requires of a request that completed. Without this half a
+    cancelled response could report a hit as a full prefill.
+    """
+    if not prompt_accounted(prompt_n, cache_n, prompt_tokens, emitted):
+        return False
+    if (prompt_n, cache_n) == (0, 0):
+        return True
+    return reuse_covered(prompt_n, cache_n, prompt_tokens, reused)
 
 
 # One sample row of the server-vs-llama comparison readout. The schema and the

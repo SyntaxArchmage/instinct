@@ -172,7 +172,7 @@
     },
     "group_timeout": {
       "type": "object",
-      "description": "A `n>1` generation killed by its deadline must still describe the request it was given: one result per sample (the ones that never ran padded empty and cancelled), request-level sums over the samples that ran, and one cancelled task in the counters",
+      "description": "A `n>1` generation killed by its deadline must still describe the request it was given: one result per sample (the ones that never ran padded empty and cancelled), request-level sums over the samples that ran, and one cancelled task in the counters. Its prompt account is the whole prompt or 0 + 0, but a sample that emitted a token proves the prompt completed, leaving only the whole-prompt shape",
       "additionalProperties": false,
       "required": ["status", "cases", "stats"],
       "properties": {
@@ -1009,7 +1009,7 @@
       "additionalProperties": false,
       "required": ["status", "finish_reason", "tokens", "prompt_n", "cache_n",
                    "reused_tokens", "reuse_accounted"],
-      "description": "An expiring-deadline /generate probe. Its prompt is cancelled at a deadline, so the account is either the whole prompt (adopted from the cache, or cancelled just after its last chunk) or 0 + 0 (cancelled before its last chunk was fed): nothing in between is a legal shape. `reuse_accounted` is the check, and it also holds a reported hit to the reuse the probe's own /stats window moved.",
+      "description": "An expiring-deadline /generate probe. Its prompt is cancelled at a deadline, so the account is either the whole prompt (adopted from the cache, or cancelled just after its last chunk) or 0 + 0 (cancelled before its last chunk was fed): nothing in between is a legal shape. Once the response emitted output (a token, a logprob, a sample), the prompt must have completed, so 0 + 0 stops being legal too. `reuse_accounted` is the check, and it also holds a reported hit to the reuse the probe's own /stats window moved.",
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "finish_reason": {"type": ["string", "null"]},
@@ -1027,7 +1027,7 @@
                    "speculative_accepted", "decode_steps",
                    "decode_steps_covered", "prompt_n", "cache_n",
                    "reused_tokens", "reuse_accounted"],
-      "description": "One transport's cancelled speculative deadline probe. The deadline fires inside the 4K prompt's prefill, so no draft attempt ran: both draft counters must be present and zero, `decode_steps` must agree with them, and the prompt account is the cancelled shape (`reuse_accounted`).",
+      "description": "One transport's cancelled speculative deadline probe. The deadline fires inside the 4K prompt's prefill, so no draft attempt ran: both draft counters must be present and zero, `decode_steps` must agree with them, and the prompt account is the cancelled shape (`reuse_accounted`) -- an emitted token would rule the 0 + 0 shape out.",
       "properties": {
         "status": {"$ref": "#/definitions/status"},
         "tokens": {"$ref": "#/definitions/tokens"},

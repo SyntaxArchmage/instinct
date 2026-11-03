@@ -614,6 +614,20 @@ class EvaluateTimeoutTest(unittest.TestCase):
         _, passed = self.evaluate(deadline=deadline)
         self.assertFalse(passed)
 
+    def test_a_token_rules_out_an_empty_prompt_account(self):
+        # The stream probe emitted a token, so its prompt completed and 0 + 0
+        # is not a shape it can report; the tokenless probe may still.
+        deadline = {
+            "nonstream": server_parity.GenerateSummary(
+                [], "cancelled", prompt_n=0, cache_n=0),
+            "stream": server_parity.GenerateSummary(
+                [7], "cancelled", prompt_n=0, cache_n=0),
+        }
+        result, passed = self.evaluate(deadline=deadline)
+        self.assertFalse(passed)
+        self.assertTrue(result["cases"]["nonstream"]["reuse_accounted"])
+        self.assertFalse(result["cases"]["stream"]["reuse_accounted"])
+
     def test_the_control_must_report_the_reuse_it_caused(self):
         # The control replays the cached parity prompt, so the whole prompt
         # must be reported as reused -- a full prefill is a miss the cache
@@ -625,11 +639,13 @@ class EvaluateTimeoutTest(unittest.TestCase):
         self.assertFalse(result["cases"]["not_expired"]["reuse_covered"])
 
     def test_completed_timeout_fails(self):
+        # The account is legal (whole prompt, hit matching the window), so only
+        # the finish reason can fail this case.
         deadline = {
             "nonstream": server_parity.GenerateSummary(
                 [], "cancelled", prompt_n=0, cache_n=0),
-            "stream": server_parity.GenerateSummary([7], "max_tokens",
-                                                    prompt_n=0, cache_n=0),
+            "stream": server_parity.GenerateSummary(
+                [7], "max_tokens", prompt_n=0, cache_n=self.PROMPT),
         }
         _, passed = self.evaluate(deadline=deadline)
         self.assertFalse(passed)
@@ -715,11 +731,19 @@ class EvaluateGroupTimeoutTest(unittest.TestCase):
             after or self.AFTER)
 
     def test_a_cancelled_group_keeps_its_shape(self):
-        result, passed = self.evaluate(self.make(streams=[2, 0]))
+        result, passed = self.evaluate(
+            self.make(streams=[2, 0], prompt_n=self.PROMPT))
         self.assertTrue(passed, result)
         self.assertEqual(result["cases"]["shape"]["results"], self.N)
         self.assertTrue(result["cases"]["shape"]["short_of_budget"])
         self.assertEqual(result["stats"]["cancelled_delta"], 1)
+
+    def test_a_sample_token_rules_out_an_empty_account(self):
+        # One sample returned a token, so the group's prompt completed and the
+        # request-level account cannot be 0 + 0.
+        result, passed = self.evaluate(self.make(streams=[2, 0]))
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["timings"]["reuse_accounted"])
 
     def test_a_cancel_that_never_ran_a_sample_still_passes(self):
         # The 4K deadline usually fires during prefill, before any sample.
@@ -734,22 +758,26 @@ class EvaluateGroupTimeoutTest(unittest.TestCase):
         self.assertFalse(passed)
 
     def test_a_completed_sample_inside_a_cancelled_group_fails(self):
-        probe = self.make(streams=[2, 0])
+        # The account is legal, so only the shape can fail this probe.
+        probe = self.make(streams=[2, 0], prompt_n=self.PROMPT)
         probe["results"][1]["finish_reason"] = "max_tokens"
         _, passed = self.evaluate(probe)
         self.assertFalse(passed)
 
     def test_a_group_that_ran_to_budget_is_not_a_cancel(self):
-        probe = self.make(streams=[self.BUDGET] * self.N)
+        probe = self.make(streams=[self.BUDGET] * self.N,
+                          prompt_n=self.PROMPT)
         _, passed = self.evaluate(probe)
         self.assertFalse(passed)
 
     def test_predicted_n_must_sum_the_samples(self):
-        _, passed = self.evaluate(self.make(streams=[2, 0], predicted_n=4))
+        _, passed = self.evaluate(self.make(streams=[2, 0], predicted_n=4,
+                                            prompt_n=self.PROMPT))
         self.assertFalse(passed)
 
     def test_decode_steps_must_sum_the_samples(self):
-        _, passed = self.evaluate(self.make(streams=[2, 0], decode_steps=2))
+        _, passed = self.evaluate(self.make(streams=[2, 0], decode_steps=2,
+                                            prompt_n=self.PROMPT))
         self.assertFalse(passed)
 
     def test_a_reported_hit_must_match_the_window(self):
@@ -844,14 +872,25 @@ class EvaluateSpeculativeTimeoutTest(unittest.TestCase):
         self.assertFalse(passed)
 
     def test_the_token_list_must_stay_inside_the_budget(self):
-        _, passed = self.evaluate(
-            stream=self.summary(tokens=[7] * self.BUDGET))
+        # The account is legal, so only the budget can fail this probe.
+        _, passed = self.evaluate(stream=self.summary(
+            tokens=[7] * self.BUDGET, prompt_n=self.PROMPT))
         self.assertFalse(passed)
 
     def test_a_partial_prompt_account_fails(self):
         result, passed = self.evaluate(nonstream=self.summary(prompt_n=128))
         self.assertFalse(passed)
         self.assertFalse(result["cases"]["nonstream"]["reuse_accounted"])
+
+    def test_a_token_rules_out_an_empty_prompt_account(self):
+        # A token can only come from the speculative decode loop, which runs
+        # after the prompt completed. (A real prefill cancel emits neither
+        # drafts nor tokens; this fixture isolates the accounting rule from
+        # the counters so removing `emitted` here cannot go unnoticed.)
+        result, passed = self.evaluate(
+            stream=self.summary(tokens=[7], prompt_n=0, cache_n=0))
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["stream"]["reuse_accounted"])
 
     def test_a_reported_hit_must_match_the_window(self):
         # The 4K prompt is adopted whole from the cache and then cancelled:
@@ -1022,6 +1061,14 @@ class EvaluateScoreTimeoutTest(unittest.TestCase):
         results = self.make()
         results["cancelled"]["timings"].update(prompt_n=0, cache_n=self.PROMPT)
         result, passed = self.evaluate(results, cancelled_reused=0)
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["cancelled"]["reuse_accounted"])
+
+    def test_a_logprob_rules_out_an_empty_prompt_account(self):
+        # A returned logprob proves scoring began, which requires the prompt to
+        # have been fed, so the cancelled score cannot report 0 + 0.
+        results = self.make(cancelled_logprobs=(-0.5,))
+        result, passed = self.evaluate(results)
         self.assertFalse(passed)
         self.assertFalse(result["cases"]["cancelled"]["reuse_accounted"])
 

@@ -1630,7 +1630,9 @@ def evaluate_timeout(deadline: dict[str, GenerateSummary],
     """The deadline probes, and the control that must not cancel.
 
     The expiring probes carry a prompt the cache only partly covers and are
-    cancelled mid-prefill, so `0 + 0` is their honest shape; anything else is a
+    cancelled mid-prefill, so `0 + 0` is their honest shape -- unless one
+    emitted a token before it died, which proves the prompt completed and
+    leaves the whole prompt as the only legal account. Anything else is a
     partial count, and each probe's window decides whether a reported hit is
     a hit (`reuse_accounted`). The control replays the cached parity prompt and
     completes, so its own cache window decides what it should report -- the
@@ -1646,7 +1648,7 @@ def evaluate_timeout(deadline: dict[str, GenerateSummary],
         # list is empty; require cancellation and fewer than the full budget.
         accounted = bench.reuse_accounted(
             result.prompt_n, result.cache_n, probe_prompt_tokens,
-            deadline_reused[name])
+            deadline_reused[name], emitted=bool(result.tokens))
         case_passed = (cancelled_within_budget(result) and accounted)
         passed = passed and case_passed
         cases[name] = {
@@ -1722,9 +1724,11 @@ def evaluate_score_timeout(cancelled: dict, prompt_tokens: int,
     # A cancelled score may have adopted the whole prompt from the cache
     # before its deadline fired, so its own window decides whether a reported
     # hit is a hit. A prompt cancelled mid-prefill reports 0 + 0 and has no
-    # cache share to compare.
+    # cache share to compare -- unless a logprob already came back, which
+    # proves the prompt completed.
     cancelled_accounted = timings_accounted(cancelled_timings, prompt_tokens,
-                                            cancelled_reused)
+                                            cancelled_reused,
+                                            emitted=bool(cancelled_logprobs))
     cancelled_ok = (
         cancelled.get("cancelled") is True
         and "logprobs" in cancelled
@@ -1814,14 +1818,16 @@ def group_counters(streams: list[list[int]]) -> tuple[int, int]:
             sum(max(len(stream) - 1, 0) for stream in streams))
 
 
-def timings_accounted(timings: dict, prompt_tokens: int, reused: int) -> bool:
+def timings_accounted(timings: dict, prompt_tokens: int, reused: int,
+                      emitted: bool) -> bool:
     """`bench.reuse_accounted` for a response's request-level `timings`.
 
     A cancelled response may report `0 + 0`; one that reports its whole prompt
-    must also report the reuse its own window moved.
+    must also report the reuse its own window moved. `emitted` rules out the
+    `0 + 0` shape for a response that produced output before it died.
     """
     return bench.reuse_accounted(timings.get("prompt_n"), timings.get("cache_n"),
-                                 prompt_tokens, reused)
+                                 prompt_tokens, reused, emitted)
 
 
 def evaluate_group_timeout(probe: dict, probe_prompt_tokens: int, reused: int,
@@ -1848,8 +1854,10 @@ def evaluate_group_timeout(probe: dict, probe_prompt_tokens: int, reused: int,
     shape_passed = shape_ok and short
     # The prompt is the deadline leg's own 4K prompt, only partly covered by
     # the cached parity prompt: a cancel mid-prefill reports 0 + 0, and a
-    # report that claims a whole prompt must match this window's reuse.
-    accounted = timings_accounted(timings, probe_prompt_tokens, reused)
+    # report that claims a whole prompt must match this window's reuse. A
+    # sample that emitted a token proves the prompt completed.
+    accounted = timings_accounted(timings, probe_prompt_tokens, reused,
+                                  emitted=any(streams))
     counters, expected_steps = group_counters(streams)
     sums_matched = (timings.get("predicted_n") == counters
                     and timings.get("decode_steps") == expected_steps)
@@ -1897,16 +1905,17 @@ def evaluate_speculative_timeout(
     request from a plain one has nothing to attribute it to. The deadline
     fires during the 4K prompt's prefill, so no attempt ran: both counters and
     `decode_steps` are zero, the cancelled prompt reports 0 + 0
-    (`reuse_accounted`), and the task is still attributed to
-    `speculative_generations`. Both transports are probed because JSON and SSE
-    serialize the result through different code.
+    (`reuse_accounted`, which an emitted token would rule out), and the task
+    is still attributed to `speculative_generations`. Both transports are
+    probed because JSON and SSE serialize the result through different code.
     """
     cases = {}
     passed = True
     for name, _ in TIMEOUT_TRANSPORTS:
         result = deadline[name]
         accounted = bench.reuse_accounted(
-            result.prompt_n, result.cache_n, prompt_tokens, reused[name])
+            result.prompt_n, result.cache_n, prompt_tokens, reused[name],
+            emitted=bool(result.tokens))
         counters_ok = draft_counters_covered(
             result.speculative_drafts, result.speculative_accepted, True,
             attempts_expected=False)
@@ -3782,7 +3791,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v49",
+            "schema": "instinct-server-parity.v50",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},

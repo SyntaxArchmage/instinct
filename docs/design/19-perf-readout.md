@@ -253,7 +253,9 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   score_cancelled delta）。`/score` 这里覆盖的是 cancelled 响应契约与 telemetry；
   4K prefill 中途取消由 `/generate` probes 覆盖；group 被杀与 speculative 被杀
   （后者走 serial driver 的 cancellation 路径）各有独立 leg，分别核对请求形状与
-  draft counters。probe 的 cache
+  draft counters。cancelled 响应的 prompt 记账按
+  [16](16-serving-session.md) 的 `reuse_accounted`：整条或 `0+0`，而一旦已经产出过
+  token / logprob / sample，`0+0` 不再合法。probe 的 cache
   影响不计入前面的 cache 断言。再做一次 client-disconnect probe：SSE 读到第一个
   token 后 `shutdown(SHUT_WR)` 并读到 EOF，断言最后 finish 为 cancelled、
   `/stats` 的 cancelled +1、generations +1、completed 0；token 只从 decode 分支写出，

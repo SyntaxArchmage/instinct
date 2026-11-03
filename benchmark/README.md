@@ -519,7 +519,10 @@ logprobs；`/stats` delta 断言 `scores +2`、`score_completed +1`、
 `score_cancelled +1`。所有可能被取消的 deadline 腿（`/generate`、`/score`、
 group、speculative）的 prompt 记账按“可能被取消”的规则
 （`bench.reuse_accounted`）单列：prompt 要么整条、要么 `0 + 0`（prefill 中途被取消，
-半份计数两边都解释不通），整条时 `cache_n` 还须等于这条请求自己窗口的 reuse delta。
+半份计数两边都解释不通），整条时 `cache_n` 还须等于这条请求自己窗口的 reuse delta；
+一旦 response 已经产出过 token / logprob / sample，prompt 必然已完成（本请求
+prefill 完，或整条从 cache adopt），`0 + 0` 不再合法（evaluator 把是否已产出输出
+作为 `emitted` 传入）。
 4K probe 只被 cache 部分覆盖，可能刚好在死前命中前缀，所以每个 probe 与每个 control
 各占一个 `/stats` 窗口——共享窗口会把 probe 的 reuse 记到 control 头上。两条 positive
 control 回放 cache 过的 parity prompt 并正常完成，按与其他腿相同的

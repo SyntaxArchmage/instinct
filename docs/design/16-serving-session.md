@@ -249,11 +249,15 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     用于确定完成的 response。
   - `reuse_covered(...)`：在 `prompt_covered` 之上要求 `cache_n` 等于这条请求自己造成
     的 reuse（`reused`；`None` 表示该腿只看得到总和）。
-  - `prompt_accounted(...)`：response 可能被取消时用——要么整条（prompt 喂完后取消，
-    或整条从 cache adopt），要么 `0 + 0`（prompt 还没喂完就取消），没有半份。
-  - `reuse_accounted(...)`：`prompt_accounted` 加上 reuse 那一半——`0 + 0` 没有
-    cache share 可比，整条时 `cache_n` 仍须等于该腿窗口的 reused delta。会合法取消、
-    又能在自己的窗口里观察到 reuse 的腿用这条（gate 的两条 deadline probe）。
+  - `prompt_accounted(..., emitted=False)`：response 可能被取消时用——要么整条
+    （prompt 完成后取消，或整条从 cache adopt），要么 `0 + 0`（prompt 还没喂完就
+    取消），没有半份。`emitted` 表示 response 在取消前已经产出过输出（token、
+    logprob、sample）：输出只可能在 prompt 完成之后产生，所以此时 `0 + 0` 不合法，
+    只剩整条分支。
+  - `reuse_accounted(..., emitted=False)`：`prompt_accounted` 加上 reuse 那一半——
+    `0 + 0` 没有 cache share 可比，整条时 `cache_n` 仍须等于该腿窗口的 reused
+    delta。会合法取消、又能在自己的窗口里观察到 reuse 的腿用这条（gate 的各条
+    deadline probe 与 group leg）；`emitted` 原样传给 `prompt_accounted`。
 
   gate 与 `server_bench` 都用它们，后者不再接受 `0 + 0`，也不再只在总和大于 0 时才
   比对 `cache_n` 与 `/stats` 的 reused delta——否则一个什么都没记的 response 会被打上
@@ -364,7 +368,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     `bench.reuse_accounted`：prompt 要么整条记账（`prompt_n + cache_n ==
     prompt_tokens`），要么 `0 + 0`——后者就是 prompt 尚未喂完就被取消的形状（已
     forward 的部分不报，只报时间）。半份计数在任何一侧都解释不通：它既不是「没做完」
-    也不是「做完了」。整条那一半还要加 reuse 的核对：`cache_n` 必须等于该 response
+    也不是「做完了」。一旦 response 已经产出过输出（token / logprob / sample），
+    prompt 必然已经完成（本请求 prefill 完，或整条从 cache adopt），`0 + 0` 不再
+    合法——gate 把是否已产出输出作为 `emitted` 传入 `reuse_accounted`。整条那一半还要加 reuse 的核对：`cache_n` 必须等于该 response
     自己窗口里 `prefill_cache_reused_tokens` 的 delta，否则一个把整条 prompt 记成
     forwarded 的 driver 会漏过——这正是 cancelled 请求可能停住的第二种位置（prompt
     已从 cache adopt、deadline 在打分阶段触发）。
@@ -374,10 +380,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     与 speculative 也各自一个窗口（speculative 的 JSON 与 SSE 各一个，因为两个
     serializer 是不同代码）。两条 positive control 正常完成，所以它们仍走更强的
     `reuse_covered`，各自一个窗口。
-    `/generate` 的 client-disconnect 腿不同：probe 在 `shutdown(SHUT_WR)` 之前已经
-    读到第一个 token，而 token 只从 decode 分支写出，所以 prompt 必然已经喂完；
-    terminal event 的 `timings` 因此按 `reuse_covered` 核对（整条记账，报出的 hit
-    等于该 probe 窗口的 reuse），`0 + 0` 不再合法。
+    `/generate` 的 client-disconnect 腿更直接：probe 在 `shutdown(SHUT_WR)` 之前
+    已经读到第一个 token（probe 自己解析并记为 `saw_token`），所以它不需要
+    `emitted` 参数，直接按 `reuse_covered` 核对。
   - `n>1` 的 `timings` 是 request-level 总和，不是第一个 sample 的值：`prompt_n +
     cache_n` 覆盖 prompt **一次**（不是每 sample 一次），`predicted_n` 是各 sample
     生成数之和。gate 的 samples leg 因此同时断言 token 流与这两个求和——只看 token
