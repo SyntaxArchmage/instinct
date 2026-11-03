@@ -1234,7 +1234,7 @@ class ServerBenchStreamTest(unittest.TestCase):
         self.assertIn(b"stream=1", body)
         # EOS off is what makes the full-budget check below constructive.
         self.assertIn(b"eos=-1", body)
-        # The default body is the JSON client's; the burst leg relies on it.
+        # The default body is the JSON client's; stream is opt-in.
         self.assertNotIn(b"stream=1",
                          server_bench.generate_request(self.args(), "1,2"))
 
@@ -1617,7 +1617,7 @@ class SummarizeBurstTest(unittest.TestCase):
     def test_counts_the_queueing_the_client_saw(self):
         summary = server_bench.summarize_burst(bench.BurstResult(
             [self.sample(0.0, 1.0), self.sample(3.0, 4.0),
-             self.sample(9.0, 10.0)], 12.0, self.NO_OVERLAP))
+             self.sample(9.0, 10.0)], 12.0, self.NO_OVERLAP), 1)
         self.assertEqual(summary["queued"], 2)
         self.assertEqual(summary["max_queue_ms"], 9.0)
         self.assertEqual(summary["queue_ms"]["median"], 3.0)
@@ -1632,9 +1632,18 @@ class SummarizeBurstTest(unittest.TestCase):
     def test_reports_overlap_when_active_exceeds_one(self):
         peaks = dict(self.NO_OVERLAP, max_active=2, overlap=1)
         summary = server_bench.summarize_burst(bench.BurstResult(
-            [self.sample(1.0, 2.0), self.sample(2.0, 3.0)], 3.0, peaks))
+            [self.sample(1.0, 2.0), self.sample(2.0, 3.0)], 3.0, peaks), 1)
         self.assertEqual(summary["overlap_samples"], 1)
         self.assertEqual(summary["peak_active"], 2)
+
+    def test_a_burst_reply_short_of_the_budget_fails(self):
+        # A streamed burst reports its tokens; one that ended early would
+        # silently lower wall, TTFT and req/s.
+        with self.assertRaises(bench.BenchError) as caught:
+            server_bench.summarize_burst(bench.BurstResult(
+                [self.sample(0.0, 1.0)], 1.0, self.NO_OVERLAP), 4)
+        self.assertEqual(caught.exception.code, bench.EXIT_PARTIAL)
+        self.assertIn("not 4 long", str(caught.exception))
 
 
 class BurstSummaryTest(unittest.TestCase):
@@ -1647,6 +1656,38 @@ class BurstSummaryTest(unittest.TestCase):
         self.assertIsNone(summary["peak_active"])
         self.assertIsNone(summary["stats_samples"])
         self.assertIsNone(summary["sample_interval_s"])
+        # A JSON burst has no arrival clock: the stat stays present, with n=0,
+        # rather than claiming a measurement that was never made.
+        self.assertEqual(summary["ttft_s"], {"median": None, "mad": None,
+                                             "n": 0})
+
+    def test_a_streamed_burst_summarizes_its_ttfts(self):
+        summary = bench.burst_summary(bench.BurstResult(
+            [{"wall_s": 1.0, "ttft_s": 0.25, "queue_ms": None, "tokens": []},
+             {"wall_s": 2.0, "ttft_s": 0.75, "queue_ms": None, "tokens": []}],
+            2.0, {"max_depth": 0, "max_active": 0, "overlap": 0, "samples": 0,
+                  "source": "stats"}))
+        self.assertEqual(summary["ttft_s"]["median"], 0.5)
+        self.assertEqual(summary["ttft_s"]["n"], 2)
+
+
+class BurstClientTest(unittest.TestCase):
+    def test_the_json_client_reports_the_engine_decomposition(self):
+        with mock.patch.object(bench, "http_json", return_value=(
+                0.5, {"tokens": [1, 2],
+                      "timings": {"queue_ms": 3.0}})):
+            sample = bench.burst_json_sample("http://x/generate", 5.0, b"")
+        self.assertEqual(sample, {"wall_s": 0.5, "queue_ms": 3.0,
+                                  "tokens": [1, 2]})
+
+    def test_the_stream_client_carries_its_arrival_clock(self):
+        streamed = bench.StreamResult(
+            0.5, 0.1, [1, 2], "max_tokens", {"queue_ms": 3.0})
+        with mock.patch.object(bench, "instinct_stream",
+                               return_value=streamed):
+            sample = bench.burst_stream_sample("http://x/generate", 5.0, b"")
+        self.assertEqual(sample, {"wall_s": 0.5, "ttft_s": 0.1, "queue_ms": 3.0,
+                                  "tokens": [1, 2]})
 
 
 class ScoreBodyTest(unittest.TestCase):

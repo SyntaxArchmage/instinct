@@ -152,9 +152,18 @@ def burst_tokens(base: int, count: int) -> list[str]:
             for index in range(count)]
 
 
-def summarize_burst(result: bench.BurstResult) -> dict:
+def summarize_burst(result: bench.BurstResult, max_new_tokens: int) -> dict:
     """The server readout's additions to the shared burst measurement: the
-    queueing decomposition, which only the engine reports."""
+    queueing decomposition, which only the engine reports.
+
+    The burst replays the sequential workload, so a reply that did not spend
+    the whole budget (possible only on the SSE client, which reports its
+    tokens) would silently lower wall, TTFT and req/s; it is refused here.
+    """
+    if any(len(sample["tokens"]) != max_new_tokens
+           for sample in result.samples):
+        bench.fail(f"a burst stream is not {max_new_tokens} long",
+                   bench.EXIT_PARTIAL)
     queue_ms = [sample["queue_ms"] for sample in result.samples]
     return {
         **bench.burst_summary(result),
@@ -402,12 +411,16 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         # independent and runs on the first variant only.
         burst_result = None
         if burst:
-            bodies = [generate_request(args, tokens)
+            bodies = [generate_request(args, tokens, stream=args.stream)
                       for tokens in burst_tokens(args.prompt_tokens,
                                                  args.concurrency)]
-            result = bench.run_burst(port, bodies, args.request_timeout_s)
-            burst_result = {**summarize_burst(result),
+            result = bench.run_burst(
+                port, bodies, args.request_timeout_s,
+                client=(bench.burst_stream_sample if args.stream
+                        else bench.burst_json_sample))
+            burst_result = {**summarize_burst(result, args.max_new_tokens),
                             "samples": [{"wall_s": sample["wall_s"],
+                                         "ttft_s": sample.get("ttft_s"),
                                          "queue_ms": sample["queue_ms"]}
                                         for sample in result.samples]}
             total = read_stats(port)["requests"] - initial["requests"]
@@ -465,12 +478,14 @@ def main(argv=None) -> int:
     parser.add_argument("--concurrency", type=int, default=0,
                         help="generate mode: after the sequential leg, drive "
                              f"this many requests at once (max "
-                             f"{bench.CONCURRENCY_MAX}, 0 disables)")
+                             f"{bench.CONCURRENCY_MAX}, 0 disables); follows "
+                             "--stream")
     parser.add_argument("--mode", choices=("generate", "score"),
                         default="generate", help="request endpoint to drive")
     parser.add_argument("--stream", action="store_true",
-                        help="generate mode: drive the sequential leg over "
-                             "SSE and record time-to-first-token (n=1 only)")
+                        help="generate mode: drive the sequential and "
+                             "concurrent legs over SSE and record "
+                             "time-to-first-token (n=1 only)")
     parser.add_argument("--speculative", action="store_true",
                         help="generate mode: drive MTP drafting (greedy n=1 "
                              "only; requires a model whose /model reports mtp)")
@@ -521,21 +536,17 @@ def main(argv=None) -> int:
         args.n = 1 if args.n is None else args.n
         if args.max_new_tokens <= 0 or args.n <= 0:
             parser.error("max-new-tokens and n must be positive")
-        # The server refuses streamed groups; the burst runs through the JSON
-        # client, and the readout has one transport flag, so a mixed run could
-        # not say which leg streamed. Streamed bursts are a later leg.
+        # The server refuses streamed groups.
         if args.stream and args.n > 1:
             parser.error("--stream does not support n > 1")
-        if args.stream and args.concurrency:
-            parser.error("--concurrency drives non-stream requests only")
         if args.speculative and args.n > 1:
             parser.error("--speculative requires greedy sampling (n=1)")
         # A one-token budget never enters the draft loop, so the run would
         # fail on counters the server is right not to report.
         if args.speculative and args.max_new_tokens < 2:
             parser.error("--speculative needs max-new-tokens >= 2")
-        # The burst runs through the JSON client and its readout has no draft
-        # attribution; MTP on the serial driver would only measure queueing.
+        # The burst readout carries no draft attribution, and MTP runs on the
+        # serial driver, where a burst would only measure queueing.
         if args.speculative and args.concurrency:
             parser.error("--concurrency does not record MTP work")
     else:
@@ -694,13 +705,17 @@ def main(argv=None) -> int:
                 burst = variant["burst"]
                 rate = ("n/a" if burst["requests_per_s"] is None
                         else f"{burst['requests_per_s']:.2f} req/s")
+                ttft = ""
+                if burst["ttft_s"]["median"] is not None:
+                    ttft = (f" ttft median="
+                            f"{fmt(burst['ttft_s'], '.1f', 's')}")
                 print(f"    concurrent: {burst['requests']} at once, "
                       f"wall median={fmt(burst['wall_s'], '.2f')} "
                       f"burst wall={burst['burst_wall_s']:.2f}s ({rate}), "
                       f"queue median={fmt(burst['queue_ms'], '.1f', 'ms')} "
                       f"max={burst['max_queue_ms']:.1f}ms"
-                      f" (peak depth {burst['peak_queue_depth']}, peak active "
-                      f"{burst['peak_active']}, active>1 in "
+                      f"{ttft} (peak depth {burst['peak_queue_depth']}, "
+                      f"peak active {burst['peak_active']}, active>1 in "
                       f"{burst['overlap_samples']}/{burst['stats_samples']} "
                       f"at {burst['sample_interval_s'] * 1000:.0f} ms)")
         return bench.EXIT_OK

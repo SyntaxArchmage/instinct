@@ -356,8 +356,10 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   以及它与 llama-server 的对照方式——llama 侧本来就是 continuous batching，两边
   现在不可直接比（其余仍是 [19] 的 OPEN）。
 - stream leg（`server_bench.py`）：generate 顺序 leg 可换到 SSE 并记录各 cache tag
-  的 `ttft_ms`，cache/rate 账与 JSON leg 共用同一份 terminal `timings`（用法细节见
-  `benchmark/README.md`）。未决：TTFT 与 JSON wall 如何放进同一条 standard recipe。
+  的 `ttft_ms`，cache/rate 账与 JSON leg 共用同一份 terminal `timings`；concurrent
+  leg 也跟随同一 transport，burst summary 的 `ttft_s` 因此只在流式 burst 上有 n>0
+  （用法细节见 `benchmark/README.md`）。未决：TTFT 与 JSON wall 如何放进同一条
+  standard recipe。
 - MTP leg（`server_bench.py`）：`--speculative` 让 generate workload 走 draft head；
   decode rate 统一为 `predicted_n / predicted_ms`，draft attempt 数与接受率另行记录
   （与 gate 的 `decode_steps` / `speculative_*` 定义一致；用法细节见

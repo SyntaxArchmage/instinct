@@ -615,6 +615,10 @@ def burst_summary(result: BurstResult) -> dict:
         "max_wall_s": result.max_wall_s,
         "burst_wall_s": result.burst_wall_s,
         "requests_per_s": result.requests_per_s,
+        # A JSON burst has no arrival clock: `median_mad` drops the missing
+        # samples and reports n=0 rather than a measurement never made.
+        "ttft_s": median_mad([sample.get("ttft_s")
+                               for sample in result.samples]),
         "peak_active": result.peaks["max_active"] if shaped else None,
         "overlap_samples": result.peaks["overlap"] if shaped else None,
         "stats_samples": result.peaks["samples"] if shaped else None,
@@ -636,12 +640,34 @@ def json_get_reused(sock: socket.socket, path: str) -> dict:
     return parse_json_body(response.read(), f"{path} response")
 
 
-# Launches every request at once and samples /stats from one reused connection
-# while they are in flight. Shared by the server_bench readout and the
-# instinct-vs-llama comparison, so both measure concurrency the same way.
+def burst_json_sample(url: str, timeout_s: float, body: bytes) -> dict:
+    """One burst request over the JSON client."""
+    wall_s, payload = http_json(url, timeout_s, body)
+    timings = payload.get("timings") or {}
+    # llama-server reports no queue_ms; only the engine's own readout has a
+    # server-side decomposition to compare.
+    return {"wall_s": wall_s, "queue_ms": timings.get("queue_ms"),
+            "tokens": payload.get("tokens") or []}
+
+
+def burst_stream_sample(url: str, timeout_s: float, body: bytes) -> dict:
+    """One burst request over SSE, with the token-arrival clock it carries."""
+    result = instinct_stream(url, timeout_s, body)
+    return {"wall_s": result.wall_s, "ttft_s": result.ttft_s,
+            "queue_ms": result.timings.get("queue_ms"),
+            "tokens": result.tokens}
+
+
 def run_burst(port: int, bodies: list[bytes], request_timeout_s: float,
-              path: str = "/generate", gauge: str | None = "stats"
-              ) -> BurstResult:
+              path: str = "/generate", gauge: str | None = "stats",
+              client=burst_json_sample) -> BurstResult:
+    """Launch every request at once and sample the executor while they run.
+
+    Shared by the server_bench readout and the instinct-vs-llama comparison, so
+    both measure concurrency the same way. `client` decides the transport: the
+    JSON sampler and the SSE one return the same sample fields, so the burst
+    measurement is shared rather than duplicated per transport.
+    """
     start = threading.Barrier(len(bodies), timeout=CONCURRENCY_BARRIER_TIMEOUT_S)
     stop = threading.Event()
     samples: list[dict] = []
@@ -675,18 +701,13 @@ def run_burst(port: int, bodies: list[bytes], request_timeout_s: float,
             return
         started = time.monotonic()
         try:
-            wall_s, payload = http_json(
-                f"http://127.0.0.1:{port}{path}", request_timeout_s, body)
+            sample_row = client(f"http://127.0.0.1:{port}{path}",
+                                request_timeout_s, body)
         except (OSError, BenchError) as error:
             # A worker thread cannot fail the run; collect and report once.
             errors.append(f"burst request: {error}")
             return
-        timings = payload.get("timings") or {}
-        # llama-server reports no queue_ms; only the engine's own readout has
-        # a server-side decomposition to compare.
-        samples.append({"wall_s": wall_s,
-                        "queue_ms": timings.get("queue_ms"),
-                        "tokens": payload.get("tokens") or []})
+        samples.append(sample_row)
         spans.append((started, time.monotonic()))
 
     watcher = None

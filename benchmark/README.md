@@ -145,14 +145,15 @@ budget × entry **matrix**，单值 axis 就是固定一档。`--compare-cache` 
 只记录）。结果写 `benchmark/results/readout/`，不参与 committed baseline；多热
 workload 的 budget 区分仍是初步的。
 
-`--stream` 把 generate 顺序 leg 换到 SSE（`bench.instinct_stream`）：terminal
-event 带同一份 `timings`，所以 cache tag 与 rate 计算和 JSON leg 完全共用；每个
-sample 额外记录 `ttft_s`，variant 汇总增加各 tag 的 `ttft_ms`（median/MAD），readout
+`--stream` 把 generate 的两条 leg（顺序与并发）都换到 SSE（`bench.instinct_stream`）：
+terminal event 带同一份 `timings`，所以 cache tag 与 rate 计算和 JSON leg 完全共用；
+每个 sample 额外记录 `ttft_s`，variant 汇总增加各 tag 的 `ttft_ms`（median/MAD），readout
 顶层 `stream` 字段随之为 true。两条 leg 都发 `eos=-1`，所以每条 generate response 必须
 恰好跑满 `max_new_tokens × n`（timings 的 `predicted_n`），stream 的 finish 还必须是
-`max_tokens`，否则该 sample 描述的是另一个 workload。
-限制：服务端不支持 `stream` + `n>1`，burst leg 走 JSON client，所以 `--stream` 只允许
-`--n 1` 且不能与 `--concurrency` 同用；`--mode score` 没有 stream。
+`max_tokens`，否则该 sample 描述的是另一个 workload。burst 的 TTFT 见下面的
+concurrent leg 段。
+限制：服务端不支持 `stream` + `n>1`，所以 `--stream` 只允许 `--n 1`；`--mode score`
+没有 stream。
 
 `--speculative` 让 generate workload 走 MTP（`speculative=1`，要求 greedy
 `--n 1` 且 `--max-new-tokens >= 2`——单 token 预算不会进入 draft loop）。server 是否带
@@ -161,14 +162,18 @@ false 以 usage error 退出（与 gate 同一读法）。每个 sample 记录
 `speculative_drafts` / `speculative_accepted`，variant 汇总两者之和与
 `speculative_accept_rate`（accepted/drafts），并校验 `decode_steps == drafts`。decode
 rate 统一用 `predicted_n / predicted_ms`（token 速率，跨 mode 可比；MTP 的 attempt
-数单独记录）。不能与 `--concurrency` 同用（burst 的 readout 没有 draft 归因）；可与
-`--stream` 同用（speculative-stream）。
+数单独记录）。不能与 `--concurrency` 同用（burst readout 不记录 draft 工作，而 MTP 走
+serial driver，并发只会测到排队）；可与 `--stream` 同用（speculative-stream）。
 
 `--concurrency N`（仅 generate）在顺序 leg 之后加一条 **concurrent leg**：N 个请求
 在同一个 barrier 后同时发出，另起一条连接每 50 ms 采样一次 `/stats`。它同时记录
 三件事：每个请求的 **wall**（端到端延迟）与 **queue_ms**（admission→executor start
 的排队分解）、整个 burst 从 barrier 释放到最后一个完成的 **wall / req/s**，以及
-`/stats` 观察到的峰值 `queue_depth`、`active`、`active > 1` 的样本数。当前单 FIFO
+`/stats` 观察到的峰值 `queue_depth`、`active`、`active > 1` 的样本数。`--stream` 时
+burst 走 SSE，因此多记一项 burst **TTFT**（`ttft_s`，`median/MAD/n`；JSON burst 无
+到达时钟，记 `n=0` 而不是编一个数——但它是 client 侧到达时钟，多个 SSE 线程共享 GIL，
+与顺序 leg 的 `{tag}_ttft_ms` 只宜同 transport 内比较）。每条 burst reply 的 token 数
+必须等于预算，否则该 burst 描述的是另一个 workload。当前单 FIFO
 executor 的预期读数是：一个请求立刻开始，其余 `queue_ms` 按整段 generation 递增，
 `queue_depth = N−1` 而 `active` 恒为 1、`active > 1` 样本为 0。这些是**观察值，不是
 断言**——`queue_ms` 只是分解项，batching 可以压低它而端到端延迟与吞吐各自变动，
@@ -211,7 +216,7 @@ python3 benchmark/harness/server_bench.py \
   --prompt-tokens 1024 --requests 4 --max-new-tokens 8 \
   --pattern alternate --compare-cache
 
-# stream leg：TTFT + decode rate（n=1，不能与 --concurrency 同用）
+# stream leg：TTFT + decode rate（n=1）
 python3 benchmark/harness/server_bench.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
   --prompt-tokens 1024 --requests 4 --max-new-tokens 8 \
@@ -227,6 +232,12 @@ python3 benchmark/harness/server_bench.py \
 python3 benchmark/harness/server_bench.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
   --prompt-tokens 256 --requests 3 --max-new-tokens 8 --concurrency 6
+
+# streamed burst：并发请求同样走 SSE，readout 多记 burst TTFT
+python3 benchmark/harness/server_bench.py \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --prompt-tokens 256 --requests 3 --max-new-tokens 8 --concurrency 6 \
+  --stream
 
 # verifier 侧：/score（2 个 16-token continuation）
 python3 benchmark/harness/server_bench.py \
@@ -321,6 +332,9 @@ CUDA_VISIBLE_DEVICES=1 python3 benchmark/harness/server_compare.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
   --prompt-tokens 64,1024 --max-new-tokens 16 [--stream] [--concurrency 4]
 ```
+
+compare 的 concurrent leg 只走 JSON client（`--stream` 只切换顺序 reps，且两者不能
+同用）；它的 `burst_leg.ttft_s` 因此恒为 `n=0`。
 
 `--concurrency N` 在顺序 reps 之后给**两侧**各加一条 concurrent leg：第一个 case 的
 N 个 greedy 请求在一条 barrier 后同时发出，记录每请求 wall（median/max）、整个

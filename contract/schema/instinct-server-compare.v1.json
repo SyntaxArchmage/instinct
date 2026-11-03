@@ -312,7 +312,8 @@
         "overlap_samples",
         "stats_samples",
         "sample_interval_s",
-        "gauge_source"
+        "gauge_source",
+        "ttft_s"
       ],
       "properties": {
         "requests": {
@@ -367,6 +368,10 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "description": "slowest request: the one queued behind every other"
+        },
+        "ttft_s": {
+          "$ref": "#/definitions/stat",
+          "description": "burst time-to-first-token; n=0 when the burst ran over the JSON client, which carries no arrival clock"
         }
       }
     },
