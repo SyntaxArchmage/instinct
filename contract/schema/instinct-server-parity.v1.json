@@ -11,7 +11,8 @@
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
     "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
-    "server_identity", "config_echo", "keepalive", "stream_frame", "live_snapshot",
+    "server_identity", "config_echo", "keepalive", "pipeline", "stream_frame",
+    "live_snapshot",
     "rejection", "idle_reclaim", "pending_request", "chat", "interleaving",
     "mixed_traffic", "speculative_stats"
   ],
@@ -514,6 +515,74 @@
           "properties": {
             "status": {"$ref": "#/definitions/status"},
             "requests_reused_delta": {"$ref": "#/definitions/delta"}
+          }
+        },
+        "error": {"type": "string"}
+      }
+    },
+    "pipeline": {
+      "type": "object",
+      "description": "Three requests in one write: the handler must answer them in request order from the bytes already in its buffer, and both cached generations must account for the prompt the window's ledger says they reused",
+      "additionalProperties": false,
+      "required": ["status", "expected_order", "window_reused_tokens",
+                   "window_reuse_covered", "cases", "stats"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "expected_order": {"type": "array", "items": {"type": "string"}},
+        "reason": {"type": "string"},
+        "window_reused_tokens": {"type": "integer"},
+        "window_reuse_covered": {"type": "boolean"},
+        "cases": {
+          "type": "object",
+          "description": "One entry per pipelined generation, keyed by its write index",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "tokens", "expected_tokens", "prompt_n",
+                         "cache_n", "reuse_covered"],
+            "properties": {
+              "status": {"$ref": "#/definitions/status"},
+              "tokens": {"type": "array", "items": {"type": "integer"}},
+              "expected_tokens": {"type": "array",
+                                  "items": {"type": "integer"}},
+              "prompt_n": {"type": ["integer", "null"]},
+              "cache_n": {"type": ["integer", "null"]},
+              "reuse_covered": {"type": "boolean"}
+            }
+          }
+        },
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "requests_delta", "requests_reused_delta",
+                       "generations_delta", "completed_delta",
+                       "cancelled_delta", "failed_delta",
+                       "prefill_cache_hits_delta",
+                       "prefill_cache_misses_delta"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "requests_delta": {"$ref": "#/definitions/delta"},
+            "requests_reused_delta": {"$ref": "#/definitions/delta"},
+            "generations_delta": {"$ref": "#/definitions/delta"},
+            "completed_delta": {"$ref": "#/definitions/delta"},
+            "cancelled_delta": {"$ref": "#/definitions/delta"},
+            "failed_delta": {"$ref": "#/definitions/delta"},
+            "prefill_cache_hits_delta": {"$ref": "#/definitions/delta"},
+            "prefill_cache_misses_delta": {"$ref": "#/definitions/delta"}
+          }
+        },
+        "responses": {
+          "type": "array",
+          "description": "What arrived, in order, when the leg failed: status and framing only, never the bodies",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "content_length", "connection"],
+            "properties": {
+              "status": {"type": ["integer", "null"]},
+              "content_length": {"type": ["integer", "null"]},
+              "connection": {"type": ["string", "null"]}
+            }
           }
         },
         "error": {"type": "string"}

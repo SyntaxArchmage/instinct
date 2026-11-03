@@ -212,7 +212,7 @@ def make_server_artifact(**overrides):
     """The smallest readout the server parity contract accepts."""
     reply = {"status": 200, "finish_reason": "max_tokens"}
     artifact = {
-        "schema": "instinct-server-parity.v43",
+        "schema": "instinct-server-parity.v45",
         "created_at": "2026-10-30T00:00:00Z",
         "code": make_code(),
         "model": {"path": "model.gguf", "sha256": "d" * 64},
@@ -361,6 +361,22 @@ def make_server_artifact(**overrides):
                       "statuses": [200, 200, 200],
                       "stats": {"status": "pass",
                                 "requests_reused_delta": 2}},
+        "pipeline": {
+            "status": "pass",
+            "expected_order": ["generate", "health", "generate"],
+            "window_reused_tokens": 128, "window_reuse_covered": True,
+            "cases": {
+                "generate0": {"status": "pass", "tokens": [1, 2],
+                              "expected_tokens": [1, 2], "prompt_n": 0,
+                              "cache_n": 64, "reuse_covered": True},
+                "generate2": {"status": "pass", "tokens": [1, 2],
+                              "expected_tokens": [1, 2], "prompt_n": 0,
+                              "cache_n": 64, "reuse_covered": True}},
+            "stats": {"status": "pass", "requests_delta": 2,
+                      "requests_reused_delta": 1, "generations_delta": 2,
+                      "completed_delta": 2, "cancelled_delta": 0,
+                      "failed_delta": 0, "prefill_cache_hits_delta": 2,
+                      "prefill_cache_misses_delta": 0}},
         "chat": {"status": "pass", "im_start_token": 10, "im_end_token": 11},
         "idle_reclaim": {"status": "pass", "idle_ms": 1000,
                          "silent_ms": 1010.0, "after_request_ms": 1005.0,

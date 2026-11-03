@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import http.client
+import io
 import json
 import select
 import socket
@@ -536,6 +537,20 @@ KEEPALIVE_ROUTES = ("/generate", "/score", "/generate")
 # A small budget keeps the streamed frame cheap; the token count is not this
 # probe's claim, so it only needs to be non-zero.
 STREAM_FRAME_TOKENS = 3
+# Pipelining: the three requests leave in ONE write, so the handler's buffer
+# already holds the next request when it answers the first. Both generations
+# replay the parity prompt the rest of the lifetime has already cached, so the
+# window's reuse delta is theirs and each reply's share is predictable. The
+# order is one fact: the probe sends exactly this sequence and the evaluator
+# reads the replies against it.
+PIPELINE_ORDER = ("generate", "health", "generate")
+# The facts one reply is localised by; the body is never written to the readout.
+FRAME_KEYS = ("status", "content_length", "connection")
+# What the window must see: two requests on one connection (one reuse), two
+# completed generations, both answered from the cache the parity prompt filled.
+PIPELINE_STATS = {"requests": 2, "requests_reused": 1, "generations": 2,
+                  "completed": 2, "cancelled": 0, "failed": 0,
+                  "prefill_cache_hits": 2, "prefill_cache_misses": 0}
 
 
 def keepalive_probe(port: int, tokens_csv: str,
@@ -585,6 +600,150 @@ def keepalive_probe(port: int, tokens_csv: str,
               and framed and nonempty)
     return {"statuses": statuses, "content_length": framed,
             "status": "pass" if passed else "fail"}, passed
+
+
+def pipeline_probe(port: int, tokens_csv: str, max_new_tokens: int,
+                   timeout_s: float) -> dict:
+    """Three requests in one write: the buffer already holds the next ones.
+
+    The handler parses a request, answers it, then parses whatever the buffer
+    still holds. Sending all three at once is the only way to observe that,
+    and it costs nothing extra: the replies are separated by
+    `Content-Length`, which is exactly the framing claim the leg makes. If the
+    server waited for a second request before answering the first -- or
+    dropped the bytes it had already read -- the second and third responses
+    would never arrive.
+
+    The budget is the gate's own `--max-new-tokens`, so the CLI dump the
+    transports leg already paid for is a reference for these replies too.
+    """
+    body = bench.parity_generate_body(tokens_csv, max_new_tokens)
+    generate = request_head("/generate", len(body), keep_alive=True) + body
+    writes = {"generate": generate, "health": HEALTH_REQUEST}
+    result = {"responses": []}
+    try:
+        with contextlib.closing(socket.create_connection(
+                ("127.0.0.1", port),
+                timeout=min(timeout_s, PROBE_TIMEOUT_S))) as sock:
+            sock.sendall(b"".join(writes[kind] for kind in PIPELINE_ORDER))
+            buffer = bytearray()
+            for _ in PIPELINE_ORDER:
+                facts, payload = read_frame(sock, buffer)
+                result["responses"].append({**facts, "payload": payload})
+                # An unframed reply has no boundary, so the next one cannot be
+                # located: reading on would only block until the socket
+                # timeout. The replies that did arrive are the readout.
+                if payload is None:
+                    break
+    except OSError as error:
+        result["error"] = transport_error(error)
+        return result
+    return result
+
+
+def evaluate_pipeline(probe: dict, reference: list[int], prompt_tokens: int,
+                      reused: int, stats_before: dict, stats_after: dict
+                      ) -> tuple[dict, bool]:
+    """Three pipelined replies, framed and answered in request order.
+
+    The discriminating fact is that all three frames arrive at all, cut off the
+    same buffer by `Content-Length`: an implementation that discards the bytes
+    it already read, or waits for another write before answering, never
+    delivers the second and third. The middle reply being the health body is a
+    cheap consistency check on top, not an ordering proof -- this server
+    answers on its own handler thread, so it could not reorder if it tried.
+
+    Both generations replay the already-cached parity prompt, so each must
+    report `0 + prompt` (`reuse_covered`) and replay the CLI reference. That
+    reference is the point: comparing the two replies with each other would
+    accept a broken adoption that returned the same wrong stream twice.
+    """
+    replies = probe["responses"]
+    if len(replies) != len(PIPELINE_ORDER):
+        return _pipeline_failure(probe, "missing replies", reused,
+                                 stats_before, stats_after)
+    if any(reply["content_length"] is None
+           or reply["connection"] != "keep-alive" for reply in replies):
+        return _pipeline_failure(probe, "a reply is not framed for reuse",
+                                 reused, stats_before, stats_after)
+    if any(reply["status"] != 200 for reply in replies):
+        return _pipeline_failure(probe, "a reply is not 200", reused,
+                                 stats_before, stats_after)
+    if replies[PIPELINE_ORDER.index("health")]["payload"] != HEALTH_BODY:
+        return _pipeline_failure(probe, "the health reply is out of order",
+                                 reused, stats_before, stats_after)
+    generations = [index for index, kind in enumerate(PIPELINE_ORDER)
+                   if kind == "generate"]
+    summaries = []
+    for index in generations:
+        try:
+            payload = bench.parse_json_body(replies[index]["payload"],
+                                            "pipelined generate")
+        except bench.BenchError:
+            return _pipeline_failure(probe, "a generation is not JSON",
+                                     reused, stats_before, stats_after)
+        timings = payload.get("timings") or {}
+        summaries.append(GenerateSummary(
+            payload.get("tokens") or [], payload.get("finish_reason"),
+            decode_steps=timings.get("decode_steps"),
+            prompt_n=timings.get("prompt_n"), cache_n=timings.get("cache_n")))
+    cases = {}
+    passed = True
+    for index, summary in zip(generations, summaries):
+        # Both replay the parity prompt, which the cache ledger above already
+        # filled: each response must report that whole reuse, not merely cover
+        # the prompt, or a prefill the cache skipped would be priced as work.
+        reuse_ok = bench.reuse_covered(summary.prompt_n, summary.cache_n,
+                                       prompt_tokens, prompt_tokens)
+        # Every reply's status is 200 above, so this is `completed`'s rule for
+        # this leg; the same idiom as the termination and processor legs.
+        case_passed = (summary.finish_reason == "max_tokens"
+                       and summary.tokens == reference
+                       and steps_covered(summary.decode_steps, summary.tokens)
+                       and reuse_ok)
+        passed = passed and case_passed
+        cases[f"generate{index}"] = {
+            "status": "pass" if case_passed else "fail",
+            "tokens": summary.tokens,
+            "expected_tokens": reference,
+            "prompt_n": summary.prompt_n,
+            "cache_n": summary.cache_n,
+            "reuse_covered": reuse_ok,
+        }
+    # Each response already pins its own share to the whole prompt, so this
+    # window check is an idiom shared with the termination and processor legs
+    # rather than the claim that decides here.
+    window_ok = reuse_window_covered(summaries, reused)
+    stats, stats_passed = stats_record(stats_before, stats_after,
+                                       PIPELINE_STATS)
+    passed = passed and window_ok and stats_passed
+    return {"status": "pass" if passed else "fail",
+            "expected_order": list(PIPELINE_ORDER),
+            "window_reused_tokens": reused,
+            "window_reuse_covered": window_ok,
+            "cases": cases,
+            "stats": stats}, passed
+
+
+def _pipeline_failure(probe: dict, reason: str, reused: int,
+                      stats_before: dict, stats_after: dict
+                      ) -> tuple[dict, bool]:
+    """A failed leg still writes every field the contract requires.
+
+    The bodies are dropped: what arrived is the status and framing of each
+    reply, which is what localises a framing or ordering failure. The window
+    and counter blocks are still written, with what the ledger says, so a leg
+    that failed before it could check them is not also missing from them.
+    """
+    stats, _ = stats_record(stats_before, stats_after, PIPELINE_STATS)
+    failure = {"status": "fail", "expected_order": list(PIPELINE_ORDER),
+               "reason": reason, "window_reused_tokens": reused,
+               "window_reuse_covered": False, "cases": {}, "stats": stats,
+               "responses": [{key: reply[key] for key in FRAME_KEYS}
+                             for reply in probe["responses"]]}
+    if "error" in probe:
+        failure["error"] = probe["error"]
+    return failure, False
 
 
 class GenerateSummary(NamedTuple):
@@ -667,13 +826,17 @@ def idle_reclaim_probe(port: int, idle_timeout_ms: int,
     return result, passed
 
 
+HEALTH_REQUEST = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+HEALTH_BODY = b"ok\n"
+
+
 def health_head(sock: socket.socket) -> bytes:
     """Send GET /health and read its header block.
 
     The answer is keep-alive, so the header block is the frame boundary;
     reading to EOF would wait for a close that never comes.
     """
-    sock.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    sock.sendall(HEALTH_REQUEST)
     return read_socket(sock, until=b"\r\n\r\n")
 
 
@@ -1600,6 +1763,41 @@ def completed(reply: dict) -> bool:
     """A generation that ran to its token budget: the server answered 200 and
     the executor finished it rather than cancelling it."""
     return reply["status"] == 200 and reply["finish_reason"] == "max_tokens"
+
+
+def read_frame(sock: socket.socket,
+               buffer: bytearray) -> tuple[dict, bytes | None]:
+    """One response from `buffer`, refilled from `sock`, plus what follows it.
+
+    The buffer is the point: a pipelined connection hands back several
+    responses' bytes in one read, and `Content-Length` is what says where the
+    next one starts. A head without it returns no body rather than reading to
+    EOF, because the close that would delimit it never comes on a keep-alive
+    connection. The status and framing facts come back with the body, parsed
+    from the same head once.
+    """
+    while b"\r\n\r\n" not in buffer:
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise ConnectionError("connection closed before a response head")
+        buffer += chunk
+    head, _, rest = buffer.partition(b"\r\n\r\n")
+    headers = http.client.parse_headers(io.BytesIO(head.partition(b"\r\n")[2]))
+    try:
+        length = int(headers["Content-Length"])
+    except (KeyError, ValueError):
+        length = None
+    facts = {"status": response_status(head), "content_length": length,
+             "connection": headers.get("Connection")}
+    if length is None:
+        return facts, None
+    while len(rest) < length:
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise ConnectionError("connection closed inside a response body")
+        rest += chunk
+    buffer[:] = rest[length:]
+    return facts, bytes(rest[:length])
 
 
 def read_socket(sock: socket.socket, until: bytes | None = None) -> bytes:
@@ -3123,12 +3321,21 @@ def main(argv=None) -> int:
             # connection delimits it; urllib hides that from every other leg.
             # The probe replays the cached parity prompt, so the window it runs
             # in is also the reuse its account must report.
-            stream_frame_raw, stream_frame_reused, _ = stats_around(
+            stream_frame_raw, stream_frame_reused, after_frame = stats_around(
                 port, args.request_timeout_s, after_keepalive,
                 lambda: stream_frame_probe(
                     port, tokens_csv, args.request_timeout_s))
             stream_frame_result, stream_frame_passed = evaluate_stream_frame(
                 stream_frame_raw, len(tokens), stream_frame_reused)
+            # Three requests leave in one write, so the handler's buffer holds
+            # the next one when it answers the current. Both generations replay
+            # the cached parity prompt, so this window's reuse is theirs.
+            pipeline_raw, pipeline_reused, after_pipeline = stats_around(
+                port, args.request_timeout_s, after_frame,
+                lambda: pipeline_probe(port, tokens_csv, args.max_new_tokens,
+                                       args.request_timeout_s))
+            # The verdict waits for the CLI dump below: the two replies must
+            # replay the reference, not merely agree with each other.
             # Reconciliation must hold while a generation is running, not only
             # at rest; TaskQueue counts admission, handoff, and dequeue under
             # one lock, which is what makes it exact.
@@ -3219,6 +3426,9 @@ def main(argv=None) -> int:
         modes, passed = evaluate_transports(server_streams, cli_stream,
                                             args.max_new_tokens, mtp_modes,
                                             len(tokens), transport_reuse)
+        pipeline_result, pipeline_passed = evaluate_pipeline(
+            pipeline_raw, cli_stream, len(tokens), pipeline_reused,
+            after_frame, after_pipeline)
         score_result = None
         if score_csvs and passed:
             score_result, score_passed = evaluate_score_run(
@@ -3269,6 +3479,7 @@ def main(argv=None) -> int:
         passed = passed and pending_passed
         passed = passed and keepalive_passed
         passed = passed and stream_frame_passed
+        passed = passed and pipeline_passed
         passed = passed and live_passed
         passed = passed and rejection_passed
         passed = passed and expect_continue_passed
@@ -3281,7 +3492,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v43",
+            "schema": "instinct-server-parity.v45",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -3316,6 +3527,7 @@ def main(argv=None) -> int:
         result["connections"] = connections_result
         result["keepalive"] = keepalive_result
         result["stream_frame"] = stream_frame_result
+        result["pipeline"] = pipeline_result
         result["live_snapshot"] = live_result
         result["rejection"] = rejection_result
         result["idle_reclaim"] = idle_result
@@ -3448,6 +3660,9 @@ def main(argv=None) -> int:
     print(f"  stream_frame: connection={stream_frame_result['connection']} "
           f"length={stream_frame_result['content_length']} "
           f"{stream_frame_result['status']}")
+    print(f"  pipeline: order={pipeline_result['expected_order']} "
+          f"reuse={pipeline_result.get('window_reused_tokens')} "
+          f"{pipeline_result['status']}")
     print(f"  keepalive: {keepalive_result['statuses']} "
           f"content_length={keepalive_result['content_length']} "
           f"reuses={keepalive_result['stats']['requests_reused_delta']} "

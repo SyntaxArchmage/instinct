@@ -463,8 +463,12 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   连接（响应头 `Connection: keep-alive`，除非请求带 `Connection: close`）；HTTP/1.0
   默认 close，只有显式 `Connection: keep-alive` 才复用；SSE 始终 `Connection: close`。
   支持 pipelining：未消费的 buffer 字节直接解析为下一个 request，同一连接上的请求串行
-  处理（不跨连接重排）。空闲 keep-alive 连接占用 handler thread，直到
-  `idle_timeout_ms` 到期、shutdown，或（关闭回收时）`SO_RCVTIMEO`
+  处理（不跨连接重排）。gate 的 `pipeline` leg 把两个 `/generate` 夹一个 `/health`
+  写在一次 `send` 里，按 `Content-Length` 切帧：判别力是「三个帧都到达」——丢弃已读
+  字节或在回答前等待下一次 write 的实现送不出后两个；中间那个 `ok\n` 框只是一致性
+  检查（这个 server 在自己的 handler 线程上依次作答，结构上无法重排）。空闲
+  keep-alive 连接占用 handler
+  thread，直到 `idle_timeout_ms` 到期、shutdown，或（关闭回收时）`SO_RCVTIMEO`
   （`kReadTimeoutSeconds`，10 s）。
 - `generate`/`generate_stream` 按 `GenerateRequest::prefill_chunk` 分块 prefill（server
   的 `--prefill-chunk`，默认 128）；每个连接一个 worker thread、每 request 一个 Session。
@@ -543,9 +547,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `POST /stats` 返回 405；`GET /model` 的 `context_length` / `vocab_size` /
   `eos_token` 与 GGUF 配置及 `/generate` 默认 EOS 一致，`POST /model` 返回 405；2048-token prompt 在第一个 prefill chunk 期间 close，
   下一个请求约 0.10 s 内完成（prefill chunk 边界取消）；50 个独立请求
-  连接全部关闭后 server 的 fd 数回到 baseline（41→41）；单次 write 里的
-  两个 pipelined `/health` 都 200，`/health` + POST body `/generate` + `/health` 按序
-  返回且连接保持，拆成两次 write 的 request 正常拼帧；HTTP/1.0 响应 `Connection: close`
+  连接全部关闭后 server 的 fd 数回到 baseline（41→41）；拆成两次 write 的 request
+  正常拼帧（单次 write 内的 pipelining 由 gate 的 `pipeline` leg 覆盖）；
+  HTTP/1.0 响应 `Connection: close`
   后 EOF；`HTTP/2.0` 返回 400、`Content-Length: 1048577` 返回 413，均随后关闭连接；
   两次相同 1024-token prompt 的 stream/non-stream 请求，第二次 `prefill_cache_hits+1`
   且输出一致；两次相同 prompt 的 `n=2` 请求，第二次同样 hit 且 results 一致；先请求

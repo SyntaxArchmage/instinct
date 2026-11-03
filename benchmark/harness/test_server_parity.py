@@ -1736,6 +1736,125 @@ class StreamFrameProbeTest(unittest.TestCase):
         self.assertFalse(result["reuse_covered"])
 
 
+class PipelineProbeTest(unittest.TestCase):
+    PROMPT = 64
+    TOKENS = [7, 8, 9, 10]
+
+    @staticmethod
+    def head(length):
+        return ("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n"
+                "Connection: keep-alive\r\n\r\n" % length).encode()
+
+    def generate(self, prompt_n=0, cache_n=None, tokens=None):
+        tokens = self.TOKENS if tokens is None else tokens
+        payload = {"tokens": tokens, "finish_reason": "max_tokens",
+                   "timings": {"prompt_n": prompt_n,
+                               "cache_n": self.PROMPT if cache_n is None
+                               else cache_n,
+                               "decode_steps": len(tokens) - 1}}
+        return json.dumps(payload).encode()
+
+    def body(self, payload):
+        return self.head(len(payload)) + payload
+
+    def probe(self, generate=None, middle=server_parity.HEALTH_BODY,
+              third=None):
+        generate = self.generate() if generate is None else generate
+        return {"responses": [self.reply(payload) for payload in (
+            generate, middle, generate if third is None else third)]}
+
+    @staticmethod
+    def reply(payload):
+        return {"status": 200, "content_length": len(payload),
+                "connection": "keep-alive", "payload": payload}
+
+    def before(self):
+        return {key: 0 for key in self.AFTER}
+
+    def after(self, **changes):
+        return dict(self.AFTER, **changes)
+
+    AFTER = {"requests": 2, "requests_reused": 1, "generations": 2,
+             "completed": 2, "cancelled": 0, "failed": 0,
+             "prefill_cache_hits": 2, "prefill_cache_misses": 0}
+
+    def evaluate(self, probe, reused=None, after=None, reference=None):
+        # Both requests replay one cached prompt, so the window moved the reuse
+        # of two prompts -- not one.
+        return server_parity.evaluate_pipeline(
+            probe, self.TOKENS if reference is None else reference,
+            self.PROMPT, 2 * self.PROMPT if reused is None else reused,
+            self.before(), after or self.after())
+
+    def test_three_replies_are_split_by_length(self):
+        # The replies arrive in one read, split only by Content-Length, and
+        # the second request is in the buffer before the first is answered.
+        generate = self.body(self.generate())
+        sock = FakeSocket([generate + self.body(server_parity.HEALTH_BODY)
+                           + generate[:40],
+                           generate[40:]])
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               return_value=sock):
+            probe = server_parity.pipeline_probe(18181, "1,2", 4, 5.0)
+        result, passed = self.evaluate(probe)
+        self.assertTrue(passed, result)
+        self.assertEqual(len(probe["responses"]), 3)
+        self.assertEqual(sock.sent.count(b"POST /generate"), 2)
+        self.assertIn(server_parity.HEALTH_REQUEST, sock.sent)
+
+    def test_a_reordered_health_reply_fails(self):
+        _, passed = self.evaluate(self.probe(middle=b"no\n"))
+        self.assertFalse(passed)
+
+    def test_an_unframed_reply_fails(self):
+        probe = self.probe()
+        probe["responses"][1]["content_length"] = None
+        _, passed = self.evaluate(probe)
+        self.assertFalse(passed)
+
+    def test_a_closing_reply_fails(self):
+        probe = self.probe()
+        probe["responses"][2]["connection"] = "close"
+        _, passed = self.evaluate(probe)
+        self.assertFalse(passed)
+
+    def test_a_forwarded_prompt_on_a_cached_replay_fails(self):
+        # The parity prompt is in the cache; reporting it as forwarded prices a
+        # prefill the engine skipped.
+        result, passed = self.evaluate(self.probe(
+            generate=self.generate(prompt_n=self.PROMPT, cache_n=0)))
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["generate0"]["reuse_covered"])
+
+    def test_a_window_that_did_not_move_the_report_fails(self):
+        _, passed = self.evaluate(self.probe(), reused=0)
+        self.assertFalse(passed)
+
+    def test_streams_are_held_to_the_cli_reference(self):
+        # Comparing the two replies with each other would accept one broken
+        # adoption that answered the same wrong stream twice.
+        _, passed = self.evaluate(self.probe(), reference=[7, 8, 9, 1])
+        self.assertFalse(passed)
+
+    def test_one_reply_differing_from_the_other_fails(self):
+        _, passed = self.evaluate(self.probe(
+            third=self.generate(tokens=[7, 8, 9])))
+        self.assertFalse(passed)
+
+    def test_an_uncounted_request_fails(self):
+        _, passed = self.evaluate(self.probe(), after=self.after(requests=3))
+        self.assertFalse(passed)
+
+    def test_a_transport_failure_still_reports_the_shape(self):
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               side_effect=ConnectionResetError("gone")):
+            probe = server_parity.pipeline_probe(18181, "1,2", 4, 5.0)
+        result, passed = self.evaluate(probe)
+        self.assertFalse(passed)
+        self.assertIsNotNone(result["error"])
+        self.assertEqual(result["responses"], [])
+
+
 class PendingRequestProbeTest(unittest.TestCase):
     def run_probe(self, chunks):
         sleep = mock.patch.object(server_parity.time, "sleep",

@@ -457,6 +457,16 @@ keep-alive leg 在同一条连接上按 `/generate → /score → /generate` 交
 复用」。复用不是靠「没报错」推断的：leg 前后各读一次 `/stats`，按标准 `stats_record`
 区块要求 `requests_reused_delta` 恰好为 2。顺序是刻意的：**每条 route 后面都必须再跟一个请求**，否则它的 fd 交接根本
 没有被检验；`/score` 若排在最后就什么也证明不了。
+
+pipelining leg 把 `POST /generate` + `GET /health` + `POST /generate` 三个请求写在
+**一次** `send` 里，再按 `Content-Length` 依次切出三个响应。判别力来自「三个帧都到达」
+本身：一个丢弃已读字节、或在回答前等待下一次 write 的实现根本送不出第二、三个响应。
+中间那个响应体是 `ok\n` 只是一致性检查，不是顺序证明——这个 server 在自己的 handler
+线程上作答，结构上就无法重排。两条 generation 都回放已 cache 的 parity prompt，各自
+必须报 `0 + prompt`（`reuse_covered`）并逐 token 等于 CLI 参考流（与其它 leg 同一个
+oracle；只比较这两个响应彼此会放过「同一个错流答两次」）；窗口的 `/stats` 断言
+`requests +2`、`requests_reused +1`、`generations +2`、`completed +2`、
+`prefill_cache_hits +2`、`prefill_cache_misses +0`，且 reuse delta 恰好等于两次 prompt。
 interim-response leg 先只发 headers（`Expect: 100-continue`），断言
 server 在 body 之前回 `100`，再补发 body 并断言 `200` + `finish_reason=max_tokens`；
 未知 `Expect` 值断言 `417`。另有一个连接上限 leg：按 `/model` 的 `max_connections` 开满空闲
