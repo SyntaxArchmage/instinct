@@ -132,12 +132,14 @@ def score_body(tokens: str, continuations: int, continuation_tokens: int) -> str
     ])
 
 
-def generate_request(args, tokens: str) -> bytes:
-    """The /generate body both legs send; a divergence would invalidate the
-    comparison between them."""
+def generate_request(args, tokens: str, stream: bool = False) -> bytes:
+    """The /generate body the sequential and burst legs send; a divergence
+    would invalidate the comparison between them. EOS is disabled so every
+    request spends its whole budget, whatever the model's default is."""
     return bench.generate_body(
-        tokens, args.max_new_tokens, args.n,
-        temperature=1.0 if args.n > 1 else 0.0).encode()
+        tokens, args.max_new_tokens, args.n, eos=-1,
+        temperature=1.0 if args.n > 1 else 0.0,
+        stream=stream).encode()
 
 
 def read_stats(port: int) -> dict:
@@ -227,15 +229,37 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                                   args.continuation_tokens).encode()
             else:
                 path = "/generate"
-                body = generate_request(args, tokens)
-            started = time.monotonic()
-            status, response = bench.http_request(
-                f"http://127.0.0.1:{port}{path}", args.request_timeout_s, body)
-            elapsed = time.monotonic() - started
-            if status != 200:
-                bench.fail(f"request {index} returned {status}: {response[:200]!r}",
-                           bench.EXIT_PARTIAL)
-            payload = bench.parse_json_body(response, f"request {index} response")
+                body = generate_request(args, tokens, stream=args.stream)
+            url = f"http://127.0.0.1:{port}{path}"
+            ttft_s = None
+            if args.stream:
+                # The SSE leg reads its own wall time and first-token time;
+                # the terminal event carries the same `timings` the JSON
+                # response does, so the cache and rate math below is shared.
+                streamed = bench.instinct_stream(url, args.request_timeout_s,
+                                                 body)
+                elapsed = streamed.wall_s
+                ttft_s = streamed.ttft_s
+                payload = {"timings": streamed.timings}
+                # EOS is disabled, so a completed request spends the whole
+                # budget; anything else would price a different workload.
+                if (streamed.finish_reason != "max_tokens"
+                        or len(streamed.tokens) != args.max_new_tokens):
+                    bench.fail(f"request {index} streamed "
+                               f"{len(streamed.tokens)} tokens "
+                               f"({streamed.finish_reason!r}), expected "
+                               f"{args.max_new_tokens} max_tokens",
+                               bench.EXIT_PARTIAL)
+            else:
+                started = time.monotonic()
+                status, response = bench.http_request(
+                    url, args.request_timeout_s, body)
+                elapsed = time.monotonic() - started
+                if status != 200:
+                    bench.fail(f"request {index} returned {status}: "
+                               f"{response[:200]!r}", bench.EXIT_PARTIAL)
+                payload = bench.parse_json_body(
+                    response, f"request {index} response")
             try:
                 timings = payload["timings"]
                 prompt_n = timings["prompt_n"]
@@ -245,6 +269,14 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             except (KeyError, TypeError) as error:
                 bench.fail(f"request {index} response missing timings: {error}",
                            bench.EXIT_PARTIAL)
+            # EOS is disabled for the generate legs, so every sample spends
+            # the whole budget; a short response prices another workload.
+            if not score and timings.get("predicted_n") != (args.max_new_tokens
+                                                            * args.n):
+                bench.fail(
+                    f"request {index} generated {timings.get('predicted_n')} "
+                    f"tokens, expected {args.max_new_tokens * args.n}",
+                    bench.EXIT_PARTIAL)
             current = read_stats(port)
             hits = current["prefill_cache_hits"] - previous["prefill_cache_hits"]
             misses = (current["prefill_cache_misses"] -
@@ -292,7 +324,8 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                         f"{capacity_entries} entries / {capacity_tokens} tokens "
                         f"for {args.hot_prompts} hot prompts",
                         bench.EXIT_PARTIAL)
-            samples.append({"time_s": elapsed, "cache": tag,
+            samples.append({"time_s": elapsed, "ttft_s": ttft_s,
+                            "cache": tag,
                             "prompt_n": prompt_n, "cache_n": cache_n,
                             "prompt_ms": prompt_ms, **extra})
             previous = current
@@ -300,9 +333,12 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         times_by_tag = {tag: [] for tag in CACHE_TAGS}
         prefill_rates = {tag: [] for tag in PREFILL_RATE_TAGS}
         rate_rates = {tag: [] for tag in CACHE_TAGS}
+        ttfts_by_tag = {tag: [] for tag in CACHE_TAGS}
         for sample in samples:
             tag = sample["cache"]
             times_by_tag[tag].append(sample["time_s"])
+            if sample["ttft_s"] is not None:
+                ttfts_by_tag[tag].append(sample["ttft_s"] * 1000.0)
             # Cache-skipped samples are pure prefill; a miss still includes
             # cache fill/clone/store, so its rate is a lower bound.
             if tag in PREFILL_RATE_TAGS and sample["prompt_ms"] > 0:
@@ -351,6 +387,8 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             "samples": samples,
             **{f"{tag}_wall_s": bench.median_mad(times)
                for tag, times in times_by_tag.items()},
+            **{f"{tag}_ttft_ms": bench.median_mad(values)
+               for tag, values in ttfts_by_tag.items()},
             **{f"{tag}_prefill_tokens_per_s": bench.median_mad(rates)
                for tag, rates in prefill_rates.items()},
             **rate_stats,
@@ -386,6 +424,9 @@ def main(argv=None) -> int:
                              f"{bench.CONCURRENCY_MAX}, 0 disables)")
     parser.add_argument("--mode", choices=("generate", "score"),
                         default="generate", help="request endpoint to drive")
+    parser.add_argument("--stream", action="store_true",
+                        help="generate mode: drive the sequential leg over "
+                             "SSE and record time-to-first-token (n=1 only)")
     parser.add_argument("--continuations", type=int, default=None,
                         help="score mode: continuation count (default 2, "
                              "bounded by the server's advertised "
@@ -433,9 +474,18 @@ def main(argv=None) -> int:
         args.n = 1 if args.n is None else args.n
         if args.max_new_tokens <= 0 or args.n <= 0:
             parser.error("max-new-tokens and n must be positive")
+        # The server refuses streamed groups; the burst runs through the JSON
+        # client, and the readout has one transport flag, so a mixed run could
+        # not say which leg streamed. Streamed bursts are a later leg.
+        if args.stream and args.n > 1:
+            parser.error("--stream does not support n > 1")
+        if args.stream and args.concurrency:
+            parser.error("--concurrency drives non-stream requests only")
     else:
         if args.max_new_tokens is not None or args.n is not None:
             parser.error("--max-new-tokens/--n are generate-only")
+        if args.stream:
+            parser.error("--stream is generate-only")
         args.continuations = (2 if args.continuations is None
                               else args.continuations)
         args.continuation_tokens = (16 if args.continuation_tokens is None
@@ -526,7 +576,7 @@ def main(argv=None) -> int:
             "mode": args.mode,
             **request_params,
             "prefill_chunk": args.prefill_chunk,
-            "stream": False,
+            "stream": args.stream,
             "pattern": args.pattern,
             "suffix_tokens": step if args.pattern == "growth" else None,
             "hot_prompts": args.hot_prompts if args.pattern == "cycle" else None,
@@ -569,6 +619,12 @@ def main(argv=None) -> int:
                     rates.append(f"{tag}:{rate_label}={fmt(rate, '.1f', '')}")
             if rates:
                 print(f"    {rate_header} {' '.join(rates)}")
+            if args.stream:
+                ttfts = [f"{tag}={fmt(variant[f'{tag}_ttft_ms'], '.1f', 'ms')}"
+                         for tag in CACHE_TAGS
+                         if variant[f"{tag}_ttft_ms"]["median"] is not None]
+                if ttfts:
+                    print(f"    ttft {' '.join(ttfts)}")
             if variant["burst"]:
                 burst = variant["burst"]
                 rate = ("n/a" if burst["requests_per_s"] is None

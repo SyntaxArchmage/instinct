@@ -1181,6 +1181,69 @@ class PlanVariantsTest(unittest.TestCase):
             [(0, 0), (4096, 4)])
 
 
+class ServerBenchStreamTest(unittest.TestCase):
+    ARGS = SimpleNamespace(
+        server=Path("instinct-server"), model=Path("model.gguf"),
+        backend="cuda", prefill_chunk=128, max_concurrency=None,
+        max_queued=None, startup_timeout_s=180.0, request_timeout_s=600.0,
+        mode="generate", stream=True, max_new_tokens=4, n=1,
+        requests=1, prompt_tokens=4, pattern="alternate", hot_prompts=4,
+        suffix_tokens=None, continuations=None, continuation_tokens=None,
+        concurrency=0)
+    STATS = {"prefill_cache_hits": 0, "prefill_cache_misses": 0,
+             "prefill_cache_prefix_hits": 0, "prefill_cache_reused_tokens": 0,
+             "prefill_cache_evictions": 0, "requests": 0,
+             "prefill_cache_capacity_tokens": 32768,
+             "prefill_cache_capacity_entries": 8}
+
+    def streamed(self, tokens=(1, 2, 3, 4), finish="max_tokens"):
+        return bench.StreamResult(
+            wall_s=0.5, ttft_s=0.1, tokens=list(tokens),
+            finish_reason=finish,
+            timings={"queue_ms": 0.0, "prompt_n": 0, "cache_n": 4,
+                     "prompt_ms": 0.0, "predicted_n": len(tokens),
+                     "predicted_ms": 0.2, "decode_steps": len(tokens) - 1})
+
+    def run_variant(self, streamed):
+        after = dict(self.STATS, prefill_cache_hits=1,
+                     prefill_cache_reused_tokens=4, requests=1)
+        model = {server_bench.MAX_SCORE_LIMIT_KEY: 16,
+                 "prefill_cache_capacity_tokens": 32768,
+                 "prefill_cache_capacity_entries": 8}
+        with mock.patch.multiple(
+                server_bench.bench,
+                start_server=mock.Mock(return_value=(mock.Mock(), "log")),
+                stop_server=mock.Mock(), check_gpu_idle=mock.Mock(),
+                http_json=mock.Mock(return_value=(0.1, model)),
+                instinct_stream=mock.Mock(return_value=streamed)), \
+                mock.patch.object(server_bench, "read_stats",
+                                  side_effect=[self.STATS, after]):
+            return server_bench.run_variant(self.ARGS, 32768, None,
+                                            [("1,2,3,4", 4)], 1, {"gpus": []})
+
+    def test_the_stream_flag_rides_on_the_generate_body(self):
+        body = server_bench.generate_request(self.ARGS, "1,2", stream=True)
+        self.assertIn(b"stream=1", body)
+        # EOS off is what makes the full-budget check below constructive.
+        self.assertIn(b"eos=-1", body)
+        # The default body is the JSON client's; the burst leg relies on it.
+        self.assertNotIn(b"stream=1",
+                         server_bench.generate_request(self.ARGS, "1,2"))
+
+    def test_ttft_is_recorded_per_sample_and_tagged(self):
+        variant = self.run_variant(self.streamed())
+        self.assertEqual(variant["samples"][0]["ttft_s"], 0.1)
+        self.assertEqual(variant["samples"][0]["cache"], "hit")
+        self.assertEqual(variant["hit_ttft_ms"],
+                         {"median": 100.0, "mad": 0.0, "n": 1})
+
+    def test_a_stream_that_does_not_spend_its_budget_fails(self):
+        with self.assertRaises(bench.BenchError) as caught:
+            self.run_variant(self.streamed(tokens=(1, 2), finish="eos"))
+        self.assertEqual(caught.exception.code, bench.EXIT_PARTIAL)
+        self.assertIn("max_tokens", str(caught.exception))
+
+
 class PromptCoveredTest(unittest.TestCase):
     def test_the_prompt_is_accounted_once(self):
         self.assertTrue(bench.prompt_covered(0, 64, 64))     # exact hit

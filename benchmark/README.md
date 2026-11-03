@@ -14,7 +14,7 @@
 | `compare_throughput.sh` | matched-protocol engine vs llama.cpp throughput 对比 |
 | `suite/suite.v1.json` | versioned readout suite（smoke/standard/long、parity prompt） |
 | `harness/bench.py` | 单文件 stdlib readout：run / accept / gate / report / parity |
-| `harness/server_bench.py` | exploratory HTTP server readout（generate/score、cache sweep、timing/rate） |
+| `harness/server_bench.py` | exploratory HTTP server readout（generate/score、stream/TTFT、cache sweep、timing/rate） |
 | `harness/server_compare.py` | exploratory server parity/throughput vs `llama-server`（token-ID、greedy） |
 | `harness/server_parity.py` | CI gate：server `/generate`（JSON/SSE/speculative±SSE）与 `/score` 对 CLI raw dump 的 parity |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
@@ -131,7 +131,7 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
 第一个 variant 的 server 就是权威来源，不为探测再付一次 model load），再用
 repeat/alternate/cycle/growth prompt 负载发 HTTP POST
 `/generate`（`--mode score` 时改发 `/score`，token list 放 body，避开 64 KiB header
-限制），逐请求读取 `/stats` delta，并按 gate 同一条规则
+限制；`--stream` 时 generate 顺序 leg 改走 SSE，见下），逐请求读取 `/stats` delta，并按 gate 同一条规则
 （`bench.reuse_covered`）校验 response 的 `prompt_n + cache_n` 与这条请求自己造成的
 reuse——`0 + 0` 不再合法，否则该 sample 会被打上 tag 并用 0 拉低 prefill 中位数。样本
 分成 exact hit / prefix hit / miss / uncached / ineligible（ineligible 表示 prompt
@@ -144,6 +144,15 @@ budget × entry **matrix**，单值 axis 就是固定一档。`--compare-cache` 
 （`min(entries, budget / prompt_len)` 决定能否同时放下所有 hot prompts；evictions
 只记录）。结果写 `benchmark/results/readout/`，不参与 committed baseline；多热
 workload 的 budget 区分仍是初步的。
+
+`--stream` 把 generate 顺序 leg 换到 SSE（`bench.instinct_stream`）：terminal
+event 带同一份 `timings`，所以 cache tag 与 rate 计算和 JSON leg 完全共用；每个
+sample 额外记录 `ttft_s`，variant 汇总增加各 tag 的 `ttft_ms`（median/MAD），readout
+顶层 `stream` 字段随之为 true。两条 leg 都发 `eos=-1`，所以每条 generate response 必须
+恰好跑满 `max_new_tokens × n`（timings 的 `predicted_n`），stream 的 finish 还必须是
+`max_tokens`，否则该 sample 描述的是另一个 workload。
+限制：服务端不支持 `stream` + `n>1`，burst leg 走 JSON client，所以 `--stream` 只允许
+`--n 1` 且不能与 `--concurrency` 同用；`--mode score` 没有 stream。
 
 `--concurrency N`（仅 generate）在顺序 leg 之后加一条 **concurrent leg**：N 个请求
 在同一个 barrier 后同时发出，另起一条连接每 50 ms 采样一次 `/stats`。它同时记录
@@ -191,6 +200,12 @@ python3 benchmark/harness/server_bench.py \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
   --prompt-tokens 1024 --requests 4 --max-new-tokens 8 \
   --pattern alternate --compare-cache
+
+# stream leg：TTFT + decode rate（n=1，不能与 --concurrency 同用）
+python3 benchmark/harness/server_bench.py \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --prompt-tokens 1024 --requests 4 --max-new-tokens 8 \
+  --pattern alternate --compare-cache --stream
 
 # 并发 leg：6 个请求同时发出，读排队（不是吞吐）
 python3 benchmark/harness/server_bench.py \

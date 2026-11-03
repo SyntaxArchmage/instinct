@@ -355,6 +355,9 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   如何固定成一档可比较的 standard recipe（采样间隔已写进 artifact，档位尚未），
   以及它与 llama-server 的对照方式——llama 侧本来就是 continuous batching，两边
   现在不可直接比（其余仍是 [19] 的 OPEN）。
+- stream leg（`server_bench.py`）：generate 顺序 leg 可换到 SSE 并记录各 cache tag
+  的 `ttft_ms`，cache/rate 账与 JSON leg 共用同一份 terminal `timings`（用法细节见
+  `benchmark/README.md`）。未决：TTFT 与 JSON wall 如何放进同一条 standard recipe。
 - eval-result 驱动的自动 promote/rollback 状态机、`Eval-Run:` commit trailer，以及
   候选 config 的写入/回滚。
 - `readout-run.v1` / `readout-gate.v1` / `readout-parity.v1` /
