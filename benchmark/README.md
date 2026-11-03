@@ -524,6 +524,12 @@ control 回放 cache 过的 parity prompt 并正常完成，按与其他腿相�
 `cancelled`、`/stats` 的 `cancelled +1`、`generations +1`、`completed 0`；它的
 terminal event 仍带 prompt 记账，因此按 deadline probe 同一条 `reuse_accounted`
 核对（prompt 整条或 `0 + 0`，且报出的 hit 等于该 probe 自己窗口的 reuse delta）。
+
+group-timeout leg 用同一段 4K deadline prompt 发一个 `n=2` 的 group，断言被 deadline
+杀死的 group 仍保住请求形状（两条 result，没跑到的那条补成空 `cancelled`）、request-level
+求和只覆盖实际跑过的 sample、`/stats` 只记一个 `cancelled`。规则本身见
+`docs/design/16-serving-session.md` 的 `n>1` timings 段。
+
 最后跑 queue-abandon probe：先发一个 64-token 的 blocker 占住 executor，等
 `generations` 前进后把第二个请求入队，等 `requests` 前进（已 admission）再关闭
 客户端；断言 `requests +2`、`queue_abandoned +1`、`generations +1`、

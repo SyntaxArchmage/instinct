@@ -9,7 +9,8 @@
     "schema", "created_at", "code", "model", "hardware", "server_build",
     "cli_build", "backend", "prompt_tokens", "max_new_tokens", "prefill_chunk",
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
-    "timeout", "score_timeout", "disconnect", "abandon", "prefix_hit",
+    "timeout", "score_timeout", "group_timeout", "disconnect", "abandon",
+    "prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
     "server_identity", "config_echo", "keepalive", "pipeline", "stream_frame",
     "live_snapshot",
@@ -164,6 +165,68 @@
             "completed_delta": {"$ref": "#/definitions/delta"},
             "generations_delta": {"$ref": "#/definitions/delta"},
             "expected_generations": {"$ref": "#/definitions/count"}
+          }
+        }
+      }
+    },
+    "group_timeout": {
+      "type": "object",
+      "description": "A `n>1` generation killed by its deadline must still describe the request it was given: one result per sample (the ones that never ran padded empty and cancelled), request-level sums over the samples that ran, and one cancelled task in the counters",
+      "additionalProperties": false,
+      "required": ["status", "cases", "stats"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "cases": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["shape", "timings"],
+          "properties": {
+            "shape": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["status", "results", "expected_results",
+                           "finish_reasons", "sample_tokens",
+                           "short_of_budget"],
+              "properties": {
+                "status": {"$ref": "#/definitions/status"},
+                "results": {"type": ["integer", "null"]},
+                "expected_results": {"$ref": "#/definitions/count"},
+                "finish_reasons": {"type": "array",
+                                   "items": {"type": ["string", "null"]}},
+                "sample_tokens": {"type": "array",
+                                  "items": {"$ref": "#/definitions/count"}},
+                "short_of_budget": {"type": "boolean"}
+              }
+            },
+            "timings": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["status", "prompt_n", "cache_n", "reused_tokens",
+                           "reuse_accounted", "predicted_n", "decode_steps",
+                           "sums_covered"],
+              "properties": {
+                "status": {"$ref": "#/definitions/status"},
+                "prompt_n": {"type": ["integer", "null"]},
+                "cache_n": {"type": ["integer", "null"]},
+                "reused_tokens": {"type": "integer"},
+                "reuse_accounted": {"type": "boolean"},
+                "predicted_n": {"type": ["integer", "null"]},
+                "decode_steps": {"type": ["integer", "null"]},
+                "sums_covered": {"type": "boolean"}
+              }
+            }
+          }
+        },
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "cancelled_delta", "generations_delta",
+                       "completed_delta"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "cancelled_delta": {"$ref": "#/definitions/delta"},
+            "generations_delta": {"$ref": "#/definitions/delta"},
+            "completed_delta": {"$ref": "#/definitions/delta"}
           }
         }
       }

@@ -1502,7 +1502,17 @@ def deadline_prompt_tokens(context_length: int) -> int:
     return min(TIMEOUT_PROMPT_TOKENS, context_length - TIMEOUT_MAX_NEW_TOKENS)
 
 
-def deadline_probe(port: int, timeout_s: float, context_length: int,
+def deadline_prompt(context_length: int) -> str:
+    """The prompt every expiring-deadline probe is sent, group or single.
+
+    One builder so the group leg really does replay the deadline prompt
+    rather than an identical-looking one of its own.
+    """
+    return bench.token_csv(bench.range_prompt_tokens(
+        1, deadline_prompt_tokens(context_length)))
+
+
+def deadline_probe(port: int, timeout_s: float, prompt: str,
                    stream: bool) -> GenerateSummary:
     """One expiring-deadline probe, on a prompt of its own.
 
@@ -1513,11 +1523,9 @@ def deadline_probe(port: int, timeout_s: float, context_length: int,
     """
     # Keep the deadline probes bounded even if the server ignores deadlines.
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
-    prompt = bench.token_csv(bench.range_prompt_tokens(
-        1, deadline_prompt_tokens(context_length)))
     return server_generation(
-        port, prompt, TIMEOUT_MAX_NEW_TOKENS, probe_timeout,
-        stream=stream, extra=f"timeout_ms={TIMEOUT_MS}")
+        port, prompt, TIMEOUT_MAX_NEW_TOKENS, probe_timeout, stream=stream,
+        extra=f"timeout_ms={TIMEOUT_MS}")
 
 
 def timeout_control_request(port: int, tokens_csv: str, timeout_s: float,
@@ -1654,9 +1662,8 @@ def evaluate_score_timeout(cancelled: dict, prompt_tokens: int,
     # before its deadline fired, so its own window decides whether a reported
     # hit is a hit. A prompt cancelled mid-prefill reports 0 + 0 and has no
     # cache share to compare.
-    cancelled_accounted = bench.reuse_accounted(
-        cancelled_timings.get("prompt_n"), cancelled_timings.get("cache_n"),
-        prompt_tokens, cancelled_reused)
+    cancelled_accounted = timings_accounted(cancelled_timings, prompt_tokens,
+                                            cancelled_reused)
     cancelled_ok = (
         cancelled.get("cancelled") is True
         and "logprobs" in cancelled
@@ -1708,6 +1715,114 @@ def evaluate_score_timeout(cancelled: dict, prompt_tokens: int,
 
 
 DISCONNECT_MAX_NEW_TOKENS = 200
+
+
+# A group that dies at a deadline: the request contract says the samples that
+# never ran are still reported (as empty cancelled results), so `results` keeps
+# its length and the request-level sums stay those of the samples that ran.
+GROUP_TIMEOUT_N = 2
+
+
+def group_timeout_request(port: int, prompt: str, timeout_s: float) -> dict:
+    """A `n>1` generation on the 4K deadline prompt, cancelled by its deadline.
+
+    The group shares one sample slot, so the deadline fires before the second
+    sample can even be cloned: the response must still describe two samples.
+    `timings` is request-level, so its sums are over the samples that ran. The
+    budget is the deadline legs' own, so the same deadline kills it the same
+    way.
+    """
+    body = bench.generate_body(
+        prompt, TIMEOUT_MAX_NEW_TOKENS, GROUP_TIMEOUT_N, eos=-1,
+        temperature=1.0, seed=0, timeout_ms=TIMEOUT_MS).encode()
+    _, payload = bench.http_json(
+        f"http://127.0.0.1:{port}/generate", min(timeout_s, PROBE_TIMEOUT_S),
+        body)
+    return payload
+
+
+def group_counters(streams: list[list[int]]) -> tuple[int, int]:
+    """A group's generated tokens and decode steps, summed over its samples.
+
+    The last token of a sample ends its stream from the previous step's
+    logits, so a sample that returned L tokens ran L - 1 steps. A sample that
+    never ran contributes neither. Completed and cancelled groups obey the same
+    arithmetic; only their finish reasons differ.
+    """
+    return (sum(len(stream) for stream in streams),
+            sum(max(len(stream) - 1, 0) for stream in streams))
+
+
+def timings_accounted(timings: dict, prompt_tokens: int, reused: int) -> bool:
+    """`bench.reuse_accounted` for a response's request-level `timings`.
+
+    A cancelled response may report `0 + 0`; one that reports its whole prompt
+    must also report the reuse its own window moved.
+    """
+    return bench.reuse_accounted(timings.get("prompt_n"), timings.get("cache_n"),
+                                 prompt_tokens, reused)
+
+
+def evaluate_group_timeout(probe: dict, probe_prompt_tokens: int, reused: int,
+                           stats_before: dict, stats_after: dict
+                           ) -> tuple[dict, bool]:
+    """A cancelled group keeps its shape, and its sums cover what ran.
+
+    The rule lives in docs/design/16-serving-session.md (`n>1` timings); this
+    is its gate.
+    """
+    raw = probe.get("results")
+    results = raw if isinstance(raw, list) else []
+    timings = probe.get("timings") or {}
+    streams = [result.get("tokens") or [] for result in results]
+    # One result per sample is the request's shape, and every one of them was
+    # cancelled: the sample that died and the ones after it that never ran.
+    shape_ok = (len(results) == GROUP_TIMEOUT_N and all(
+        result.get("finish_reason") == "cancelled" for result in results))
+    # A sample stops inside the budget, and at least one never started -- the
+    # empty result the padding exists for. A group that ran its samples to the
+    # budget was not cancelled at all.
+    short = (all(len(stream) <= TIMEOUT_MAX_NEW_TOKENS for stream in streams)
+             and any(not stream for stream in streams))
+    shape_passed = shape_ok and short
+    # The prompt is the deadline leg's own 4K prompt, only partly covered by
+    # the cached parity prompt: a cancel mid-prefill reports 0 + 0, and a
+    # report that claims a whole prompt must match this window's reuse.
+    accounted = timings_accounted(timings, probe_prompt_tokens, reused)
+    counters, expected_steps = group_counters(streams)
+    sums_matched = (timings.get("predicted_n") == counters
+                    and timings.get("decode_steps") == expected_steps)
+    timings_passed = accounted and sums_matched
+    stats, stats_passed = stats_record(
+        stats_before, stats_after,
+        {"cancelled": 1, "generations": 1, "completed": 0})
+    # A group is one task: it lands in `cancelled` once, not once per sample.
+    passed = shape_passed and timings_passed and stats_passed
+    return {
+        "status": "pass" if passed else "fail",
+        "cases": {
+            "shape": {
+                "status": "pass" if shape_passed else "fail",
+                "results": len(results),
+                "expected_results": GROUP_TIMEOUT_N,
+                "finish_reasons": [result.get("finish_reason")
+                                   for result in results],
+                "sample_tokens": [len(stream) for stream in streams],
+                "short_of_budget": short,
+            },
+            "timings": {
+                "status": "pass" if timings_passed else "fail",
+                "prompt_n": timings.get("prompt_n"),
+                "cache_n": timings.get("cache_n"),
+                "reused_tokens": reused,
+                "reuse_accounted": accounted,
+                "predicted_n": timings.get("predicted_n"),
+                "decode_steps": timings.get("decode_steps"),
+                "sums_covered": sums_matched,
+            },
+        },
+        "stats": stats,
+    }, passed
 
 
 def request_head(path: str, length: int, expect: str | None = None,
@@ -2401,9 +2516,7 @@ def evaluate_disconnect(probe: dict, prompt_tokens: int, reused: int,
     that a reported hit is the reuse this request's own window moved.
     """
     timings = probe["timings"]
-    accounted = bench.reuse_accounted(timings.get("prompt_n"),
-                                      timings.get("cache_n"),
-                                      prompt_tokens, reused)
+    accounted = timings_accounted(timings, prompt_tokens, reused)
     stats, stats_passed = stats_record(
         stats_before, stats_after,
         {"cancelled": 1, "generations": 1, "completed": 0,
@@ -2710,19 +2823,13 @@ def evaluate_samples(group: GroupSample, cli_streams: list[list[int]],
             "actual": server,
             "expected": cli,
         })
-    counters = sum(len(stream) for stream in group.streams)
+    counters, expected_steps = group_counters(group.streams)
     # One prompt, n samples: the prompt is accounted once (a per-sample
-    # prefill reports n times the prompt), and the predicted counters sum the
-    # samples that ran.
-    #
-    # Each sample's last token ends its stream from the previous step's
-    # logits, so a sample that returned L tokens ran L - 1 steps and the
-    # request's counter is their sum. These probes run the full budget, so the
-    # counter is decided by the streams just as it is on the transports leg;
-    # a sample that never ran contributes neither tokens nor steps.
-    expected_steps = sum(max(len(stream) - 1, 0) for stream in group.streams)
-    # A group is one request: its prompt work is accounted once, and the reuse
-    # in that account must be what the request's own cache lookup moved.
+    # prefill reports n times the prompt), and the counters are sums over the
+    # samples that ran -- see `group_counters`. These probes run the full
+    # budget, so the counter is decided by the streams just as it is on the
+    # transports leg, and the reuse in the account must be what the request's
+    # own cache lookup moved.
     reuse_ok = bench.reuse_covered(group.prompt_n, group.cache_n,
                                    prompt_tokens, reused)
     timings_passed = (reuse_ok
@@ -3204,6 +3311,10 @@ def main(argv=None) -> int:
             # parity prompt (as a prefix) and must not disturb the cache
             # accounting. Every probe and control gets a window of its own,
             # because each of them hits that cached prefix.
+            # One prompt for every expiring-deadline probe, so the group leg
+            # really does replay the prompt the others were given.
+            deadline_tokens = deadline_prompt_tokens(context_length)
+            deadline_tokens_csv = deadline_prompt(context_length)
             deadline = {}
             deadline_reuse = {}
             previous = cache_stats
@@ -3211,17 +3322,17 @@ def main(argv=None) -> int:
                 (deadline[name], deadline_reuse[name],
                  previous) = stats_around(
                     port, args.request_timeout_s, previous,
-                    lambda: deadline_probe(port, args.request_timeout_s,
-                                           context_length, stream))
+                    lambda: deadline_probe(
+                        port, args.request_timeout_s, deadline_tokens_csv,
+                        stream))
             control, control_reused, after_control = stats_around(
                 port, args.request_timeout_s, previous,
                 lambda: timeout_control_request(
                     port, tokens_csv, args.request_timeout_s,
                     limits["max_timeout_ms"]))
             timeout_result, timeout_passed = evaluate_timeout(
-                deadline, deadline_prompt_tokens(context_length),
-                deadline_reuse, control, len(tokens), control_reused,
-                cache_stats, after_control)
+                deadline, deadline_tokens, deadline_reuse, control,
+                len(tokens), control_reused, cache_stats, after_control)
             score_deadline, score_deadline_reused, score_deadline_stats = (
                 stats_around(
                     port, args.request_timeout_s, after_control,
@@ -3237,16 +3348,30 @@ def main(argv=None) -> int:
                                        score_deadline_reused, score_control,
                                        score_control_reused, after_control,
                                        timeout_stats))
+            # A cancelled group is a request-shape claim the deadline legs
+            # above cannot make: they send one sample, so nothing verifies that
+            # a group which dies keeps reporting the samples it never ran.
+            group_deadline, group_deadline_reused, group_deadline_stats = (
+                stats_around(
+                    port, args.request_timeout_s, timeout_stats,
+                    lambda: group_timeout_request(
+                        port, deadline_tokens_csv,
+                        args.request_timeout_s)))
+            group_timeout_result, group_timeout_passed = (
+                evaluate_group_timeout(
+                    group_deadline, deadline_tokens, group_deadline_reused,
+                    timeout_stats, group_deadline_stats))
             disconnect = disconnect_probe(
                 port, tokens_csv, args.request_timeout_s)
             disconnect_stats = wait_counter(
-                port, timeout_stats, "cancelled", 1, args.request_timeout_s)
+                port, group_deadline_stats, "cancelled", 1,
+                args.request_timeout_s)
             disconnect_reused = (
                 disconnect_stats["prefill_cache_reused_tokens"]
-                - timeout_stats["prefill_cache_reused_tokens"])
+                - group_deadline_stats["prefill_cache_reused_tokens"])
             disconnect_result, disconnect_passed = evaluate_disconnect(
                 disconnect, len(tokens), disconnect_reused,
-                timeout_stats, disconnect_stats)
+                group_deadline_stats, disconnect_stats)
             # A queued request only becomes an abandon if the executor is busy
             # right up to the pop; run it after every other probe.
             abandon = abandon_probe(port, tokens_csv, args.request_timeout_s,
@@ -3463,6 +3588,7 @@ def main(argv=None) -> int:
         passed = passed and spec_stats_passed
         passed = passed and timeout_passed
         passed = passed and score_timeout_passed
+        passed = passed and group_timeout_passed
         passed = passed and disconnect_passed
         passed = passed and abandon_passed
         passed = passed and error_passed
@@ -3492,7 +3618,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v45",
+            "schema": "instinct-server-parity.v46",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -3519,6 +3645,7 @@ def main(argv=None) -> int:
             result["logit_processors"] = processors_result
         result["timeout"] = timeout_result
         result["score_timeout"] = score_timeout_result
+        result["group_timeout"] = group_timeout_result
         result["disconnect"] = disconnect_result
         result["abandon"] = abandon_result
         result["prefix_hit"] = prefix_result
@@ -3607,6 +3734,9 @@ def main(argv=None) -> int:
         print(f"  score_timeout[{name}]: cancelled={case['cancelled']} "
               f"logprobs {len(case['logprobs'])} prompt {case['prompt_n']}"
               f"+{case['cache_n']} {case['status']}")
+    shape = group_timeout_result["cases"]["shape"]
+    print(f"  group_timeout: samples={shape['results']}/"
+          f"{shape['expected_results']} {group_timeout_result['status']}")
     print(f"  disconnect: saw_event={disconnect_result['saw_event']} "
           f"finish={disconnect_result['finish_reason']} "
           f"prompt {disconnect_result['prompt_n']}"

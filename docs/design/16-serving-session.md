@@ -379,6 +379,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     这些空结果贡献 0 个 token、0 个 step、0 ns，因此 `predicted_n` / `decode_steps` 就是
     「实际跑过的那些」的和，而 `results` 的长度描述请求形状（每条 sample 带自己的
     `finish_reason`）。失败路径不补：请求回 500，results 只含已跑到的 sample。
+    gate 的 group_timeout leg 钉住这条取消路径：4K deadline prompt 上的 `n=2`
+    必须返回两条 result、两处 `cancelled`（其中一个从未开始），求和覆盖实际跑过的
+    token/step，`/stats` 只记一个 `cancelled`。
 - `timeout_ms` 是 request-level deadline（0 关闭，上限 24 h），从 admission 起算
   （包含 queue wait），所有 task 走同一个 cancel predicate。deadline 只在 executor
   调度到该 task 时检查并返回，排队中的请求不会到点即回包（没有独立 timer）。generation 超时时：非

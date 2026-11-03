@@ -490,9 +490,10 @@ class EvaluateLogitProcessorsTest(unittest.TestCase):
 class DeadlineProbeTest(unittest.TestCase):
     def probe(self, stream, context_length=8192):
         result = server_parity.GenerateSummary([7], "cancelled")
+        prompt = server_parity.deadline_prompt(context_length)
         with mock.patch.object(server_parity, "server_generation",
                                return_value=result) as request:
-            server_parity.deadline_probe(18181, 5.0, context_length, stream)
+            server_parity.deadline_probe(18181, 5.0, prompt, stream)
         return request.call_args
 
     def test_the_probe_expires_and_carries_its_own_prompt(self):
@@ -537,7 +538,7 @@ class EvaluateTimeoutTest(unittest.TestCase):
     BEFORE = {"cancelled": 0, "generations": 0, "completed": 0}
     # The window holds the two expiring probes and the one control.
     AFTER = {"cancelled": 2, "generations": 3, "completed": 1}
-    PROMPT = 4096
+    PROMPT = server_parity.TIMEOUT_PROMPT_TOKENS
 
     def evaluate(self, deadline=None, reused=None, control=None,
                  before=None, after=None):
@@ -677,6 +678,95 @@ class ScoreTimeoutRequestsTest(unittest.TestCase):
                                return_value={}) as request:
             server_parity.score_timeout_request(18181, "1,2", 5.0, 4000)
         self.assertEqual(request.call_args.kwargs["timeout_ms"], 4000)
+
+
+class EvaluateGroupTimeoutTest(unittest.TestCase):
+    BEFORE = {"cancelled": 0, "generations": 0, "completed": 0}
+    AFTER = {"cancelled": 1, "generations": 1, "completed": 0}
+    PROMPT = server_parity.TIMEOUT_PROMPT_TOKENS
+    N = server_parity.GROUP_TIMEOUT_N
+    BUDGET = server_parity.TIMEOUT_MAX_NEW_TOKENS
+
+    def make(self, streams=None, prompt_n=0, cache_n=0,
+             predicted_n=None, decode_steps=None):
+        counts = [0] * self.N if streams is None else streams
+        samples = [[7] * count for count in counts]
+        counters, steps = server_parity.group_counters(samples)
+        return {"results": [{"tokens": sample, "finish_reason": "cancelled"}
+                            for sample in samples],
+                "timings": {"prompt_n": prompt_n, "cache_n": cache_n,
+                            "predicted_n": (counters if predicted_n is None
+                                            else predicted_n),
+                            "decode_steps": (steps if decode_steps is None
+                                             else decode_steps)}}
+
+    def evaluate(self, probe=None, reused=0, after=None):
+        return server_parity.evaluate_group_timeout(
+            probe or self.make(), self.PROMPT, reused, self.BEFORE,
+            after or self.AFTER)
+
+    def test_a_cancelled_group_keeps_its_shape(self):
+        result, passed = self.evaluate(self.make(streams=[2, 0]))
+        self.assertTrue(passed, result)
+        self.assertEqual(result["cases"]["shape"]["results"], self.N)
+        self.assertTrue(result["cases"]["shape"]["short_of_budget"])
+        self.assertEqual(result["stats"]["cancelled_delta"], 1)
+
+    def test_a_cancel_that_never_ran_a_sample_still_passes(self):
+        # The 4K deadline usually fires during prefill, before any sample.
+        result, passed = self.evaluate()
+        self.assertTrue(passed)
+        self.assertEqual(result["cases"]["shape"]["sample_tokens"], [0, 0])
+
+    def test_a_short_results_list_fails(self):
+        probe = self.make()
+        probe["results"].pop()
+        _, passed = self.evaluate(probe)
+        self.assertFalse(passed)
+
+    def test_a_completed_sample_inside_a_cancelled_group_fails(self):
+        probe = self.make(streams=[2, 0])
+        probe["results"][1]["finish_reason"] = "max_tokens"
+        _, passed = self.evaluate(probe)
+        self.assertFalse(passed)
+
+    def test_a_group_that_ran_to_budget_is_not_a_cancel(self):
+        probe = self.make(streams=[self.BUDGET] * self.N)
+        _, passed = self.evaluate(probe)
+        self.assertFalse(passed)
+
+    def test_predicted_n_must_sum_the_samples(self):
+        _, passed = self.evaluate(self.make(streams=[2, 0], predicted_n=4))
+        self.assertFalse(passed)
+
+    def test_decode_steps_must_sum_the_samples(self):
+        _, passed = self.evaluate(self.make(streams=[2, 0], decode_steps=2))
+        self.assertFalse(passed)
+
+    def test_a_reported_hit_must_match_the_window(self):
+        # The 4K prompt is adopted whole from the cache and then cancelled: the
+        # report is legal, but the cache's share must be what this window moved.
+        result, passed = self.evaluate(
+            self.make(cache_n=self.PROMPT), reused=9)
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["timings"]["reuse_accounted"])
+
+    def test_a_whole_prompt_cancelled_after_its_last_chunk_passes(self):
+        result, passed = self.evaluate(
+            self.make(prompt_n=self.PROMPT), reused=0)
+        self.assertTrue(passed, result)
+        self.assertTrue(result["cases"]["timings"]["reuse_accounted"])
+
+    def test_over_reporting_the_prompt_fails(self):
+        # Both samples cannot have forwarded the one prompt they share.
+        _, passed = self.evaluate(
+            self.make(prompt_n=self.PROMPT, cache_n=self.PROMPT), reused=0)
+        self.assertFalse(passed)
+
+    def test_a_group_counts_once_not_per_sample(self):
+        _, passed = self.evaluate(
+            after=dict(self.AFTER, cancelled=2))
+        self.assertFalse(passed)
 
 
 class EvaluateScoreTimeoutTest(unittest.TestCase):
