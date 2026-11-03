@@ -595,7 +595,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   才划算。代价是 KV budget + 最多 entry 上限份固定 GDN state 常驻、miss/prefix 的 clone，以及
   热 prompt 超过 entry 上限时 thrash；`/score` 的 prefix hit 在写回 extended source 后还要
   再 clone 一次 full source 给 scorer（共两次），miss 时 source 与 scoring state 也
-  各一份。没有 TTL，也没有通用 block-level prefix cache。
+  各一份。gate 的 `prefix_hit` leg 只覆盖 `/generate`；`/score` 的 prefix adoption 由
+  `score_prefix_hit` 单独断言：自己的后缀与窗口，logprobs 必须等于 CLI 对同一完整
+  prompt 的独立 prefill。没有 TTL，也没有通用 block-level prefix cache。
 
 ### executor 从「一次一个 task 跑到底」改成调度器驱动
 

@@ -10,7 +10,7 @@
     "cli_build", "backend", "prompt_tokens", "max_new_tokens", "prefill_chunk",
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
     "timeout", "score_timeout", "group_timeout", "disconnect", "abandon",
-    "prefix_hit",
+    "prefix_hit", "score_prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
     "server_identity", "config_echo", "keepalive", "pipeline", "stream_frame",
     "live_snapshot",
@@ -312,6 +312,21 @@
         }
       }
     },
+    "score_prefix_hit": {
+      "type": "object",
+      "description": "A /score on a longer prompt whose stored prefix is adopted: the counters must show one prefix hit, and the logprobs must equal the CLI's independent prefill of the same extended prompt",
+      "additionalProperties": false,
+      "required": ["status", "prompt_tokens", "reused_tokens", "scores",
+                   "counters", "stats"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "prompt_tokens": {"$ref": "#/definitions/count"},
+        "reused_tokens": {"$ref": "#/definitions/count"},
+        "scores": {"$ref": "#/definitions/score_result"},
+        "counters": {"$ref": "#/definitions/score_counters"},
+        "stats": {"$ref": "#/definitions/prefix_cache_stats"}
+      }
+    },
     "prefix_hit": {
       "type": "object",
       "additionalProperties": false,
@@ -329,20 +344,7 @@
         "prompt_n": {"type": ["integer", "null"]},
         "cache_n": {"type": ["integer", "null"]},
         "reuse_covered": {"type": "boolean"},
-        "stats": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["status", "prefill_cache_prefix_hits_delta",
-                       "prefill_cache_hits_delta", "prefill_cache_misses_delta",
-                       "prefill_cache_reused_tokens_delta"],
-          "properties": {
-            "status": {"$ref": "#/definitions/status"},
-            "prefill_cache_prefix_hits_delta": {"$ref": "#/definitions/delta"},
-            "prefill_cache_hits_delta": {"$ref": "#/definitions/delta"},
-            "prefill_cache_misses_delta": {"$ref": "#/definitions/delta"},
-            "prefill_cache_reused_tokens_delta": {"$ref": "#/definitions/delta"}
-          }
-        }
+        "stats": {"$ref": "#/definitions/prefix_cache_stats"}
       }
     },
     "telemetry": {
@@ -905,6 +907,22 @@
     "status": {"type": "string", "enum": ["pass", "fail"]},
     "count": {"type": "integer", "minimum": 0},
     "delta": {"type": "integer"},
+    "prefix_cache_stats": {
+      "type": "object",
+      "description": "One prefix adoption's /stats window: exactly one prefix hit, no miss, and the stored prompt's tokens reused",
+      "additionalProperties": false,
+      "required": ["status", "prefill_cache_prefix_hits_delta",
+                   "prefill_cache_hits_delta",
+                   "prefill_cache_misses_delta",
+                   "prefill_cache_reused_tokens_delta"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "prefill_cache_prefix_hits_delta": {"$ref": "#/definitions/delta"},
+        "prefill_cache_hits_delta": {"$ref": "#/definitions/delta"},
+        "prefill_cache_misses_delta": {"$ref": "#/definitions/delta"},
+        "prefill_cache_reused_tokens_delta": {"$ref": "#/definitions/delta"}
+      }
+    },
     "tokens": {"type": "array", "items": {"type": "integer", "minimum": 0}},
     "build_info": {
       "type": "object",

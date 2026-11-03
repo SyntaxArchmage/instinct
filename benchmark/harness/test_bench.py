@@ -211,8 +211,12 @@ class SuiteParityTest(unittest.TestCase):
 def make_server_artifact(**overrides):
     """The smallest readout the server parity contract accepts."""
     reply = {"status": 200, "finish_reason": "max_tokens"}
+    prefix_stats = {"status": "pass", "prefill_cache_prefix_hits_delta": 1,
+                    "prefill_cache_hits_delta": 1,
+                    "prefill_cache_misses_delta": 0,
+                    "prefill_cache_reused_tokens_delta": 64}
     artifact = {
-        "schema": "instinct-server-parity.v46",
+        "schema": "instinct-server-parity.v47",
         "created_at": "2026-10-30T00:00:00Z",
         "code": make_code(),
         "model": {"path": "model.gguf", "sha256": "d" * 64},
@@ -328,11 +332,17 @@ def make_server_artifact(**overrides):
             "status": "pass", "prompt_tokens": 96, "reused_tokens": 64,
             "tokens": [1], "expected_tokens": [1], "matched_prefix": 1,
             "prompt_n": 32, "cache_n": 64, "reuse_covered": True,
-            "stats": {"status": "pass", "prefill_cache_prefix_hits_delta": 1,
-                      "prefill_cache_hits_delta": 1,
-                      "prefill_cache_misses_delta": 0,
-                      "prefill_cache_reused_tokens_delta": 64},
+            "stats": prefix_stats,
         },
+        "score_prefix_hit": {
+            "status": "pass", "prompt_tokens": 96, "reused_tokens": 64,
+            "scores": {"status": "pass", "matched_length": True,
+                       "max_abs_diff": 0.0, "actual": [-0.5], "expected": [-0.5]},
+            "counters": {"status": "pass", "prompt_n": 32, "cache_n": 64,
+                         "reused_tokens": 64, "reuse_covered": True,
+                         "scored_n": 1, "forwarded_n": 0,
+                         "continuation_count": 1, "returned_n": 1},
+            "stats": prefix_stats},
         "telemetry": {
             "status": "pass", "requests": 1, "accounted": 1, "queue_depth": 0,
             "active": 0,

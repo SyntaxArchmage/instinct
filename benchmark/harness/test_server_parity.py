@@ -769,6 +769,61 @@ class EvaluateGroupTimeoutTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class EvaluateScorePrefixHitTest(unittest.TestCase):
+    PROMPT = server_parity.PREFIX_EXTRA_TOKENS + 64
+    REUSED = PROMPT - server_parity.PREFIX_EXTRA_TOKENS
+    COUNTERS = (server_parity.PREFIX_EXTRA_TOKENS, REUSED)
+    BEFORE = {"prefill_cache_prefix_hits": 0, "prefill_cache_hits": 0,
+              "prefill_cache_misses": 0, "prefill_cache_reused_tokens": 0}
+
+    def after(self, **changes):
+        stats = {"prefill_cache_prefix_hits": 1, "prefill_cache_hits": 1,
+                 "prefill_cache_misses": 0,
+                 "prefill_cache_reused_tokens": self.REUSED}
+        stats.update(changes)
+        return stats
+
+    def evaluate(self, logprobs=(-0.5, -1.5), counters=None,
+                 reference=(-0.5, -1.5), after=None):
+        prompt_n, cache_n = counters or self.COUNTERS
+        run = score_run([logprobs], prompt_n=prompt_n, cache_n=cache_n)
+        return server_parity.evaluate_score_prefix_hit(
+            run, list(reference), list(range(self.PROMPT)),
+            self.BEFORE, after or self.after())
+
+    def test_an_adopted_prefix_scores_like_an_independent_prefill(self):
+        result, passed = self.evaluate()
+        self.assertTrue(passed, result)
+        self.assertEqual(result["reused_tokens"], self.REUSED)
+        self.assertEqual(result["counters"]["cache_n"], self.REUSED)
+
+    def test_a_full_prefill_on_a_cached_prompt_fails(self):
+        # The counters say the prefix was reused; an account that claims the
+        # whole prompt was forwarded prices a prefill that never ran.
+        result, passed = self.evaluate(counters=(self.PROMPT, 0))
+        self.assertFalse(passed)
+        self.assertFalse(result["counters"]["reuse_covered"])
+
+    def test_a_cache_share_that_misses_the_window_fails(self):
+        result, passed = self.evaluate(
+            counters=(self.PROMPT - (self.REUSED - 1), self.REUSED - 1))
+        self.assertFalse(passed)
+
+    def test_logprobs_that_differ_from_the_cli_fail(self):
+        _, passed = self.evaluate(reference=(-0.5, -2.5))
+        self.assertFalse(passed)
+
+    def test_a_miss_instead_of_a_prefix_hit_fails(self):
+        _, passed = self.evaluate(after=self.after(prefill_cache_prefix_hits=0,
+                                              prefill_cache_misses=1))
+        self.assertFalse(passed)
+
+    def test_a_window_that_reused_more_than_the_prompt_fails(self):
+        _, passed = self.evaluate(after=self.after(
+            prefill_cache_reused_tokens=self.REUSED + 32))
+        self.assertFalse(passed)
+
+
 class EvaluateScoreTimeoutTest(unittest.TestCase):
     BEFORE = {"scores": 0, "score_completed": 0, "score_cancelled": 0}
     AFTER = {"scores": 2, "score_completed": 1, "score_cancelled": 1}

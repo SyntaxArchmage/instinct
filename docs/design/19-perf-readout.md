@@ -166,8 +166,9 @@ I2 要求的跨边界数据不再靠自定义文本行。
     与原始 log。server entry 的整份 readout 同样有自己的 contract
     （`instinct-server-parity.v1`，后者有自己的版本轴，接受任意
     `instinct-server-parity.vN` 的 readout）：它覆盖 transports、cache、errors、
-    termination、timeout/score_timeout、disconnect/abandon、prefix_hit、telemetry、
-    keepalive/pipeline（同一条连接上的复用与 pipelining 顺序）与
+    termination、timeout/score_timeout、disconnect/abandon、
+    prefix_hit/score_prefix_hit（driver 与 serial acquisition 各自的前缀 adoption）、
+    telemetry、keepalive/pipeline（同一条连接上的复用与 pipelining 顺序）与
     shutdown；`bench.py` 在写 `parity.json` 前与 `read_parity`（gate）时都按它校验，
     `record_run.py` 在入库前也校验一遍，所以 harness 的形状漂移不会以「看起来正常的
     嵌入对象」被静默存下来。
@@ -222,12 +223,16 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   transport/score/samples 走 exact-hit clone/adopt，readout 记录 `/stats`
   counters 与 capacity echo，并按请求数 N 断言 hits == N-1、misses == 1、
   reused == (N-1)×prompt；任何路径绕过 cache 都会让 gate 失败（readout 标
-  `scope: exact-hit`）。prefix hit 是单独一条 leg：在 exact-hit 统计之后，用
-  「parity prompt + 32 个 range 之外的后缀 token」再发一次 generation，断言
-  prefix_hits/misses/reused_tokens 的 delta、reused == parity prompt 长度，且 token
-  流与同一完整 prompt 的 CLI greedy dump 逐 token 相等——adopt 出来的
-  prefix state 必须与独立 prefill 一致。它最后执行，且复用同一次 CLI 进程
-  dump 第二份 reference，不额外付 model load。四条 transport 上各发 `stop`/`eos`/
+  `scope: exact-hit`）。prefix adoption 按**acquisition 实现**分两条 leg，而不是按
+  route 抽样：非 speculative `/generate`（含 stream 与 n>1）由 interleaving driver
+  克隆 source，`/score` 与 speculative 走 serial 的 `acquire_prefilled_source`。两条
+  leg 各自用「parity prompt + 32 个 range 之外的后缀 token」发一次请求，断言
+  prefix_hits/misses/reused_tokens 的 delta、reused == parity prompt 长度，且结果与
+  同一完整 prompt 的 CLI 独立 prefill 逐值相等——adopt 出来的 prefix state 必须与
+  独立 prefill 一致（generate 比 token 流，score 比 f32 logprobs）。它们各用自己的
+  后缀与 `/stats` 窗口：先跑的 leg 会把 extended prompt 写回 cache，第二条若共用同一
+  prompt 就变成 exact hit，而共享窗口则失去归因。两条 reference 各付一次 CLI
+  model load。四条 transport 上各发 `stop`/`eos`/
   `stop-eos` termination 请求：target 取 greedy prefix 的第 3 个 token，stop 用
   两元素列表，期望流等于 CLI 的同一 prefix、finish reason 为
   `stop`/`eos`/`eos`（EOS 优先）。同一 server 还检查 error contract：405/404 与

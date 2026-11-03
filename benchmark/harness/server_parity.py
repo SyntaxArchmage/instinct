@@ -1255,14 +1255,34 @@ def evaluate_server_identity(model_info: dict,
 PREFIX_EXTRA_TOKENS = 32
 
 
-def prefix_prompt(tokens: list[int]) -> list[int]:
+def prefix_prompt(tokens: list[int], suffix_start: int | None = None
+                  ) -> list[int]:
     """The parity prompt plus a suffix, so the stored prompt is its prefix.
 
     The suffix starts past the parity range so it shares no block with it under
     a chunked prefill, which is where a broken prefix adoption would show.
+    `suffix_start` lets a second leg extend the same prompt with a different
+    tail: two adoptions of one stored prefix must not share the entry their
+    first store writes back.
     """
-    return tokens + bench.range_prompt_tokens(max(tokens) + 1,
-                                              PREFIX_EXTRA_TOKENS)
+    start = max(tokens) + 1 if suffix_start is None else suffix_start
+    return tokens + bench.range_prompt_tokens(start, PREFIX_EXTRA_TOKENS)
+
+
+def prefix_hit_stats(prompt: list[int], stats_before: dict, stats_after: dict
+                     ) -> tuple[int, dict, bool]:
+    """The cache window one prefix adoption must produce, whatever its route.
+
+    The stored prompt is reused whole and the request's suffix is forwarded, so
+    every prefix leg expects the same four counters.
+    """
+    reused_tokens = len(prompt) - PREFIX_EXTRA_TOKENS
+    stats, passed = stats_record(
+        stats_before, stats_after,
+        {"prefill_cache_prefix_hits": 1, "prefill_cache_hits": 1,
+         "prefill_cache_misses": 0,
+         "prefill_cache_reused_tokens": reused_tokens})
+    return reused_tokens, stats, passed
 
 
 def evaluate_prefix_hit(result: GenerateSummary, reference: list[int],
@@ -1276,12 +1296,8 @@ def evaluate_prefix_hit(result: GenerateSummary, reference: list[int],
     question. The response's own prompt accounting is checked too, against the
     reuse the cache reported -- see `reuse_covered`.
     """
-    reused_tokens = len(prompt) - PREFIX_EXTRA_TOKENS
-    expected_stats = {"prefill_cache_prefix_hits": 1,
-                      "prefill_cache_hits": 1,
-                      "prefill_cache_misses": 0,
-                      "prefill_cache_reused_tokens": reused_tokens}
-    stats, stats_passed = stats_record(stats_before, stats_after, expected_stats)
+    reused_tokens, stats, stats_passed = prefix_hit_stats(
+        prompt, stats_before, stats_after)
     # The response's accounting must describe the same reuse the cache did, so
     # it is compared with the counter the run actually reported: a disagreement
     # between the two stays a cache-counter failure, and the response is not
@@ -1300,6 +1316,39 @@ def evaluate_prefix_hit(result: GenerateSummary, reference: list[int],
         "prompt_n": result.prompt_n,
         "cache_n": result.cache_n,
         "reuse_covered": reuse_ok,
+        "stats": stats,
+    }, passed
+
+
+# One continuation keeps the probe cheap: four tokens already exercise the
+# scorer's teacher forcing over the adopted state.
+SCORE_PREFIX_CONTINUATION = (1, 2, 3, 4)
+
+
+def evaluate_score_prefix_hit(run: ScoreRun, reference: list[float],
+                              prompt: list[int], stats_before: dict,
+                              stats_after: dict) -> tuple[dict, bool]:
+    """A `/score` on an extended prompt adopts the stored prefix.
+
+    The same two halves the `/generate` prefix leg checks, on the scoring
+    route: the cache counters must show one prefix hit reusing exactly the
+    stored prompt, and the logprobs must equal the CLI's independent prefill of
+    the extended prompt -- scoring from an adopted prefix has to produce the
+    logits an independent prefill would, or every continuation scored through
+    the cache is priced against the wrong distribution.
+    """
+    reused_tokens, stats, stats_passed = prefix_hit_stats(
+        prompt, stats_before, stats_after)
+    scores, scores_passed = evaluate_scores(run.logprobs[0], reference)
+    counters = score_counters(run, len(prompt),
+                              stats.get("prefill_cache_reused_tokens_delta"))
+    passed = stats_passed and scores_passed and counters["status"] == "pass"
+    return {
+        "status": "pass" if passed else "fail",
+        "prompt_tokens": len(prompt),
+        "reused_tokens": reused_tokens,
+        "scores": scores,
+        "counters": counters,
         "stats": stats,
     }, passed
 
@@ -3388,6 +3437,22 @@ def main(argv=None) -> int:
                 port, bench.token_csv(prefix_tokens), args.max_new_tokens,
                 args.request_timeout_s)
             prefix_stats = read_stats(port, args.request_timeout_s)
+            # Prefix adoption has two implementations: the interleaving driver
+            # clones a source (non-speculative /generate, stream and n>1 ride
+            # it), and the serial acquire path prefills from a prefix and
+            # writes the extended prompt back (/score, speculative). The leg
+            # above covers the first; this one covers the second, or the
+            # scorer's adoption would be unpriced. Its suffix starts after the
+            # generate leg's, so the entry that leg stored is not an exact hit:
+            # each adopts the parity prompt through its own acquire.
+            score_prefix_tokens = prefix_prompt(tokens,
+                                                max(prefix_tokens) + 1)
+            score_prefix_raw, _, score_prefix_stats = stats_around(
+                port, args.request_timeout_s, prefix_stats,
+                lambda: server_scores(
+                    port, bench.token_csv(score_prefix_tokens),
+                    [bench.token_csv(SCORE_PREFIX_CONTINUATION)],
+                    args.request_timeout_s))
             # The interim-response leg reuses the parity prompt, so it would
             # count as one more exact cache hit; it runs after the cache and
             # delta accounting, before the at-rest snapshot.
@@ -3547,6 +3612,12 @@ def main(argv=None) -> int:
                                 bench.token_csv(prefix_tokens),
                                 args.max_new_tokens, args.backend,
                                 args.prefill_chunk, args.request_timeout_s)
+        # The CLI's frames for the scoring prompt; the one-token greedy dump it
+        # also writes is a byproduct this leg ignores.
+        _, [cli_score_prefix], _ = cli_dumps(
+            cli_binary, args.model, bench.token_csv(score_prefix_tokens), 1,
+            [bench.token_csv(SCORE_PREFIX_CONTINUATION)], args.backend,
+            args.prefill_chunk, args.request_timeout_s)
         mtp_modes = {name for name, _, speculative in TRANSPORTS if speculative}
         modes, passed = evaluate_transports(server_streams, cli_stream,
                                             args.max_new_tokens, mtp_modes,
@@ -3597,6 +3668,10 @@ def main(argv=None) -> int:
             prefix_result_raw, cli_prefix, prefix_tokens, abandon_stats,
             prefix_stats)
         passed = passed and prefix_passed
+        score_prefix_result, score_prefix_passed = evaluate_score_prefix_hit(
+            score_prefix_raw, cli_score_prefix, score_prefix_tokens,
+            prefix_stats, score_prefix_stats)
+        passed = passed and score_prefix_passed
         telemetry_result, telemetry_passed = evaluate_telemetry(
             telemetry_stats, telemetry_metrics)
         passed = passed and telemetry_passed
@@ -3618,7 +3693,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v46",
+            "schema": "instinct-server-parity.v47",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -3649,6 +3724,7 @@ def main(argv=None) -> int:
         result["disconnect"] = disconnect_result
         result["abandon"] = abandon_result
         result["prefix_hit"] = prefix_result
+        result["score_prefix_hit"] = score_prefix_result
         if large_prompt is not None:
             result["large_prompt"] = large_prompt
         result["connections"] = connections_result
@@ -3757,6 +3833,10 @@ def main(argv=None) -> int:
           f"/{prefix_result['prompt_tokens']} "
           f"matched_prefix {prefix_result['matched_prefix']}"
           f"/{args.max_new_tokens} {prefix_result['status']}")
+    print(f"  score_prefix_hit: reused {score_prefix_result['reused_tokens']}"
+          f"/{score_prefix_result['prompt_tokens']} "
+          f"{score_prefix_result['counters']['status']} "
+          f"{score_prefix_result['status']}")
     print(f"  body_limit: cap {max_body_bytes} (legacy {LEGACY_BODY_CAP}) "
           f"over={body_limits[0]['http_status']} "
           f"at={body_limits[1]['http_status']}")

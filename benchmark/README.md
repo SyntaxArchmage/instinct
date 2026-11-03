@@ -359,7 +359,13 @@ pass。suite entry 的 `cache`（`tokens` / `entries`）显式启用 server prom
 的 CLI greedy dump 相等。同一 response 的 prompt 记账也必须对得上（`cache_n` = reused prefix、`prompt_n` = 32-token
 后缀，两者覆盖整条 prompt，且 `cache_n` 等于 `/stats` 报的 reused delta）；只比 token
 的话，一个把整条 prompt 记成 forwarded 的 driver 仍会通过，而 benchmark 会用
-`prompt_n / prompt_ms` 给没跑过的 prefill 定价。termination 与 logit_processor 两条 leg
+`prompt_n / prompt_ms` 给没跑过的 prefill 定价。`/score` 的 prefix hit 是另一条独立
+leg（不同后缀、自己的 `/stats` 窗口）——两条 leg 的分界是 **acquisition 实现**：
+`/generate` 走 interleaving driver 的 clone，`/score` 与 speculative 走 serial 的
+`prefill_from_prefix` + write-back。同一套 cache 断言之外，它的 logprobs 必须等于
+CLI 对同一完整 prompt 的独立 prefill 结果——从 adopt 出来的 prefix 打分必须产生
+独立 prefill 相同的 logits，否则所有走 cache 打分的 continuation 都会按错误的分布定价；
+request-level `scored_n`/`forwarded_n` 也照常核对。termination 与 logit_processor 两条 leg
 回放的也是 cache 里的 parity prompt，同样断言 `prompt_n + cache_n == prompt`。
 termination 的 speculative 腿解析的是同一种 response，所以同一条 drafts 规则在那里也生效。
 termination 的 12 条探针回放的也是 cache 过的 parity prompt，所以逐条断言完整 reuse
