@@ -393,7 +393,9 @@ error contract：`POST /health|/model|/stats|/metrics` → 405、未知路径 �
 body 必须进入 token 解析（→ 400 `invalid tokens`），另外单独发一个十进制 CSV 超过
 旧 1 MiB 固定上限的 prompt（cap 内、context 内、`timeout_ms=1`）断言 200 +
 `finish_reason=cancelled`——即「依 `/model` 能把 context 允许的最长 prompt 一次发完」
-在 gate 上成立。`/model` 的 `build` block（`commit` / `dirty`）断言与 harness 对该 binary 文件本身
+在 gate 上成立。请求 framing 也是 error contract 的一部分：重复 `Content-Length`、
+`Transfer-Encoding: chunked`、折行 header 三种原始请求各自断言 400 + 对应错误文本，
+并读到 EOF 证明连接已关闭。`/model` 的 `build` block（`commit` / `dirty`）断言与 harness 对该 binary 文件本身
 测得的 `server_build` 一致——外部 client 无法看到 server 的 binary，这是唯一能从 HTTP 侧确认
 「这个 commit 在服务」的信号。chat leg 断言 `/model.chat` 的 `im_start_token` / `im_end_token` 落在
 `[0, vocab_size)` 内且互不相等（-1 表示该模型无 chat 面，必须成对）——放不进 vocab

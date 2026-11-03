@@ -1467,6 +1467,56 @@ class BodyLimitRequestsTest(unittest.TestCase):
         self.assertEqual(results[1]["expected_error"], "invalid tokens")
 
 
+class FramingRequestsTest(unittest.TestCase):
+    def run_probe(self):
+        socks = [FakeSocket([b"HTTP/1.1 400 Bad Request\r\n\r\n"
+                             + message.encode() + b"\n"])
+                 for _, _, _, message in server_parity.FRAMING_CASES]
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               side_effect=socks):
+            results = server_parity.framing_requests(18181, 5.0)
+        return results, socks
+
+    def test_each_violation_is_refused_with_its_message(self):
+        results, socks = self.run_probe()
+        self.assertEqual([result["http_status"] for result in results],
+                         [400, 400, 400])
+        for result, sock, (_, headers, body, _) in zip(
+                results, socks, server_parity.FRAMING_CASES):
+            self.assertIn(headers, sock.sent)
+            self.assertTrue(sock.sent.endswith(body))
+            self.assertTrue(sock.closed)
+            self.assertTrue(result["expected_error"] in result["body"])
+
+    def test_an_accepted_frame_is_reported_as_answered(self):
+        # The probe reports what arrived; the status/message mismatch is the
+        # error leg's verdict (pinned by `EvaluateErrorsTest`).
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               return_value=FakeSocket([
+                                   b"HTTP/1.1 200 OK\r\n\r\n{}\n"])):
+            results = server_parity.framing_requests(18181, 5.0)
+        self.assertEqual(results[0]["http_status"], 200)
+
+    def test_an_answer_without_a_close_is_reported_with_its_reply(self):
+        # The close is part of the contract: a server that sends the 400 and
+        # keeps the connection open must fail, and the readout should still
+        # show what it answered.
+        class StallingSocket(FakeSocket):
+            def recv(self, size):
+                if self.chunks:
+                    return self.chunks.pop(0)
+                raise server_parity.socket.timeout("timed out")
+
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               return_value=StallingSocket([
+                                   b"HTTP/1.1 400 Bad Request\r\n\r\n"
+                                   b"duplicate Content-Length\n"])):
+            results = server_parity.framing_requests(18181, 5.0)
+        self.assertIsNone(results[0]["http_status"])
+        self.assertIn("connection not closed", results[0]["body"])
+        self.assertIn("duplicate Content-Length", results[0]["body"])
+
+
 class LargePromptProbeTest(unittest.TestCase):
     def test_admitted_prompt_passes(self):
         with mock.patch.object(bench, "http_request",

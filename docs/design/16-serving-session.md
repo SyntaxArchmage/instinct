@@ -127,7 +127,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   的策略见 16 的 OPEN。超限返回 413；framing
   错误返回 400 并关闭连接，不做重同步。该值由 `/model` 的 `max_body_bytes` 回报，
   server parity gate 在 cap+1 上断言 413、在 cap 上断言已进入 token 解析，
-  并断言超过旧 1 MiB 的 prompt 仍被接受。
+  并断言超过旧 1 MiB 的 prompt 仍被接受。gate 对三类 framing 违例（重复
+  `Content-Length`、chunked `Transfer-Encoding`、折行 header）各用原始字节发一次，
+  断言 400、对应的错误文本，以及读到 EOF 证明连接已关闭。
 - HTTP/1.1 默认 keep-alive（`HTTP/1.0` 需显式请求）。同一连接上的每个响应都必须
   带 `Content-Length`，否则 client 无法定位下一个请求；非 stream 的 `/generate`
   结束后 fd 会被同一条连接的下一个请求复用（task 的 writer 在 executor 线程

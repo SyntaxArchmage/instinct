@@ -216,7 +216,7 @@ def make_server_artifact(**overrides):
                     "prefill_cache_misses_delta": 0,
                     "prefill_cache_reused_tokens_delta": 64}
     artifact = {
-        "schema": "instinct-server-parity.v50",
+        "schema": "instinct-server-parity.v51",
         "created_at": "2026-10-30T00:00:00Z",
         "code": make_code(),
         "model": {"path": "model.gguf", "sha256": "d" * 64},

@@ -2052,6 +2052,27 @@ def read_socket(sock: socket.socket, until: bytes | None = None) -> bytes:
     return received
 
 
+def read_http_reply(sock: socket.socket) -> tuple[int | None, str]:
+    """One raw reply: its status and leading body.
+
+    Unlike `read_socket`, a stalled read is not a transport error by itself:
+    the reply may already be complete, and the caller is often probing whether
+    the connection closed. A timeout is reported as "not closed" with whatever
+    arrived, so the diagnosis keeps the status line and body it did get.
+    """
+    received = b""
+    try:
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            received += chunk
+    except socket.timeout:
+        return None, ("connection not closed after: "
+                      + response_text(response_body(received)))
+    return response_status(received), response_text(response_body(received))
+
+
 def sse_finish_event(received: bytes) -> dict:
     """The last SSE event that reports a finish reason, with its `timings`.
 
@@ -2797,9 +2818,7 @@ def body_limit_requests(port: int, max_body_bytes: int,
         with contextlib.closing(connect_generate(
                 port, b"", probe_timeout,
                 declared_length=max_body_bytes + 1)) as sock:
-            received = read_socket(sock)
-        status = response_status(received)
-        text = response_text(response_body(received))
+            status, text = read_http_reply(sock)
     except OSError as error:
         status, text = None, transport_error(error)
     results.append({"name": "body-over-limit", "http_status": status,
@@ -2870,6 +2889,54 @@ def expect_continue_probe(port: int, tokens_csv: str, max_new_tokens: int,
               and result["unsupported"] == 417)
     result["status"] = "pass" if passed else "fail"
     return result, passed
+
+
+# The parser accepts CRLF-delimited headers with at most one Content-Length and
+# no Transfer-Encoding, and rejects a folded header line. It cannot
+# resynchronize a stream it mis-framed, so each violation is a 400 that closes
+# the connection. An HTTP client library will not produce these frames; the
+# bytes are the probe.
+FRAMING_CASES = (
+    ("duplicate-content-length",
+     b"Content-Length: 3\r\nContent-Length: 3\r\n", b"1,2,3",
+     "duplicate Content-Length"),
+    ("chunked-body",
+     b"Transfer-Encoding: chunked\r\n", b"0\r\n\r\n",
+     "chunked request bodies are not supported"),
+    ("folded-header",
+     b"Content-Length: 3\r\n X-Folded: 1\r\n", b"1,2,3",
+     "malformed header"),
+)
+
+
+def framing_requests(port: int, timeout_s: float) -> list[dict]:
+    """The framing violations the parser must refuse, and close after.
+
+    Each request carries a complete body, so a parser that accepted the frame
+    would answer with something else instead of stalling. The reply is read to
+    the close, which is part of the contract: `read_http_reply` reports a
+    server that answered but kept the connection open as a timeout, status
+    null, with the reply it received.
+    """
+    # A parse refusal is immediate like the interim response, so it gets the
+    # same short deadline instead of the request budget: a server that answers
+    # 400 but leaves the connection open fails in seconds, not minutes.
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S, INTERIM_TIMEOUT_S)
+    results = []
+    for name, headers, body, expected_error in FRAMING_CASES:
+        payload = (b"POST /generate HTTP/1.1\r\n"
+                   b"Host: 127.0.0.1\r\n" + headers + b"\r\n" + body)
+        try:
+            with contextlib.closing(socket.create_connection(
+                    ("127.0.0.1", port), timeout=probe_timeout)) as sock:
+                sock.sendall(payload)
+                status, text = read_http_reply(sock)
+        except OSError as error:
+            status, text = None, transport_error(error)
+        results.append({"name": name, "http_status": status,
+                        "expected": 400, "expected_error": expected_error,
+                        "body": text})
+    return results
 
 
 def large_prompt_probe(port: int, context_length: int,
@@ -3417,13 +3484,15 @@ def main(argv=None) -> int:
             # /model reports the request must be refused, at it framing must
             # let the token parser answer, and a prompt longer than the old
             # fixed 1 MiB cap must still be admitted.
+            # Request framing violations join the same error contract.
             body_limits = body_limit_requests(port, max_body_bytes,
                                               args.request_timeout_s)
+            framing = framing_requests(port, args.request_timeout_s)
             large_prompt = large_prompt_probe(port, context_length,
                                               args.request_timeout_s)
             error_result, error_passed = evaluate_errors(
                 error_requests(port, args.request_timeout_s, vocab,
-                               context_length, limits) + body_limits)
+                               context_length, limits) + body_limits + framing)
             if large_prompt is not None:
                 error_passed = (error_passed
                                 and large_prompt["status"] == "pass")
@@ -3791,7 +3860,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v50",
+            "schema": "instinct-server-parity.v51",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
