@@ -85,7 +85,11 @@ finish reason。`--backend cpu|cuda` 同样适用于 `--logits-out`。`--stop-id
 `--benchmark N` 在 prefill 后计时 N 个 decode step，输出 `prefill_s` 与
 `decode_tokens_per_s`，供性能 baseline 使用。`--speculative` 切到 greedy MTP
 draft；此时 `--benchmark N` 计时 N 个生成 token（两 token/step，奇数 N 补一个
-plain decode），并额外打印 `speculative: drafts=/accepted=` 用于归因。
+plain decode），并额外打印 `speculative: drafts=/accepted=` 用于归因。两条
+`--benchmark` 路径都在 prefill 前用 frontend 的共享契约校验
+`prompt + N <= context_length`，超出即 usage error；测量形状固定为 greedy、无 EOS
+（baseline 可重复性的一部分），`--max-new-tokens` 描述的是同一个生成预算，静默
+忽略会让用户以为它生效，所以在 benchmark 模式下被拒绝而不是忽略。
 
 ### 4. HTTP/SSE server
 

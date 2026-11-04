@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -200,6 +201,29 @@ bool write_benchmark_json(const char* path, std::size_t prompt_tokens, int chunk
     return write_raw(path, text.data(), text.size());
 }
 
+// The benchmark workload is N measured decodes, so its KV budget is prompt + N.
+// Validate it -- and, for MTP, the draft head -- with the shared frontend
+// contract before paying for the prefill, and return the request it accepted.
+template <typename ModelT>
+std::optional<instinct::frontend::GenerateRequest> validated_benchmark_request(
+    const ModelT& model, const std::vector<std::int32_t>& tokens, int budget,
+    int prefill_chunk, bool speculative) {
+    const instinct::frontend::GenerateRequest request{
+        tokens.data(), static_cast<int>(tokens.size()), budget, -1,
+        instinct::frontend::kGreedySampling, prefill_chunk};
+    std::string error;
+    const bool ok =
+        speculative
+            ? instinct::frontend::validate_speculative_request(model, request,
+                                                               &error)
+            : instinct::frontend::validate_request(model, request, &error);
+    if (!ok) {
+        std::fprintf(stderr, "error: %s\n", error.c_str());
+        return std::nullopt;
+    }
+    return request;
+}
+
 template <typename ModelT>
 int benchmark_speculative_cli(const ModelT& model,
                               const std::vector<std::int32_t>& tokens,
@@ -207,6 +231,11 @@ int benchmark_speculative_cli(const ModelT& model,
                               const char* json_path) {
     using Clock = std::chrono::steady_clock;
     if (decode_steps <= 0 || prefill_chunk <= 0) return 2;
+    if (!validated_benchmark_request(model, tokens,
+                                     static_cast<int>(decode_steps),
+                                     prefill_chunk, true)) {
+        return 2;
+    }
     std::string error;
     auto state = model.new_state();
     typename ModelT::Snapshot scratch;
@@ -267,23 +296,32 @@ int benchmark_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
     using Clock = std::chrono::steady_clock;
     if (decode_steps <= 0 || prefill_chunk <= 0) return 2;
     // max_new_tokens = N + 1 so all N measured steps include a model decode.
-    instinct::frontend::Session<ModelT> session(
-        model, static_cast<int>(decode_steps) + 1, -1,
-        instinct::frontend::kGreedySampling);
+    auto request = validated_benchmark_request(
+        model, tokens, static_cast<int>(decode_steps), prefill_chunk, false);
+    if (!request) return 2;
+    // The measured tokens are N; the session horizon is one past them because
+    // the last sampled token is never decoded.
+    ++request->max_new_tokens;
     std::string error;
+    auto session = instinct::frontend::make_session(
+        model, *request, request->sampling, &error);
+    if (!session) {
+        std::fprintf(stderr, "benchmark: %s\n", error.c_str());
+        return 1;
+    }
     const auto prefill_start = Clock::now();
     if (!instinct::frontend::prefill_prompt(
-            session, tokens.data(), static_cast<int>(tokens.size()), prefill_chunk,
-            &error)) {
+            *session, tokens.data(), static_cast<int>(tokens.size()),
+            prefill_chunk, &error)) {
         std::fprintf(stderr, "benchmark prefill failed: %s\n", error.c_str());
         return 1;
     }
     const auto prefill_end = Clock::now();
     for (long step = 0; step < decode_steps; ++step) {
         instinct::frontend::StepResult result;
-        if (!session.step(&result)) {
+        if (!session->step(&result)) {
             std::fprintf(stderr, "benchmark decode failed: %s\n",
-                         session.error().c_str());
+                         session->error().c_str());
             return 1;
         }
     }
@@ -355,6 +393,16 @@ int run_cli(const ModelT& model, const std::vector<std::int32_t>& tokens,
     if (options.logits_out != nullptr) {
         // Same chunked-prefill path as generation, so parity runs cover the
         // KV/GDN state continuation. Only the final chunk computes logits.
+        // A parity dump never decodes, so the prompt-only contract applies.
+        const instinct::frontend::GenerateRequest request{
+            tokens.data(), static_cast<int>(tokens.size()), 1, -1,
+            instinct::frontend::kGreedySampling,
+            static_cast<int>(options.prefill_chunk)};
+        if (!instinct::frontend::validate_prefill_request(model, request,
+                                                          &error)) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 2;
+        }
         instinct::frontend::Session<ModelT> session(model, 1, -1,
                                                     instinct::frontend::kGreedySampling);
         if (!instinct::frontend::prefill_prompt(
@@ -485,6 +533,7 @@ int main(int argc, char** argv) {
     bool tokens_set = false;
     RunOptions options;
     bool eos_set = false;
+    bool max_new_tokens_set = false;
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
@@ -526,6 +575,7 @@ int main(int argc, char** argv) {
                             &options.max_new_tokens)) {
                 return invalid();
             }
+            max_new_tokens_set = true;
         } else if (std::strcmp(option, "--samples") == 0) {
             if (!parse_long(value(), 1, instinct::frontend::kMaxGenerateSamples,
                             &options.samples)) {
@@ -631,6 +681,14 @@ int main(int argc, char** argv) {
     }
     if (options.benchmark_json != nullptr && options.benchmark_steps <= 0) {
         std::fprintf(stderr, "error: --benchmark-json requires --benchmark\n");
+        return 2;
+    }
+    // The benchmark derives its budget from --benchmark; a separate token
+    // budget would be silently ignored, so reject it instead.
+    if (options.benchmark_steps > 0 && max_new_tokens_set) {
+        std::fprintf(stderr,
+                     "error: --benchmark sets its own token budget; "
+                     "--max-new-tokens does not apply\n");
         return 2;
     }
     if (options.benchmark_steps > 0 &&
