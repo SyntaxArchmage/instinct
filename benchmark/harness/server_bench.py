@@ -156,6 +156,54 @@ def consistent_model(runs: list[tuple[dict, dict]]) -> dict:
     return model
 
 
+def preflight(args, model: dict, prompts: list[tuple[str, int]]) -> None:
+    """Refuse a workload the server's advertised request bounds cannot accept.
+
+    The server rejects these at parse time (400 for a request field, 413 for
+    the body); without the preflight the readout would fail request by request
+    after the model load. The checks mirror the server's contract: prompt plus
+    budget fits the context (n is per-sample, the last score continuation token
+    is never consumed), n fits max_samples, and a score batch body fits
+    max_body_bytes. A generate body needs no separate check: its cap is derived
+    from the context, so a prompt that fits the context also fits the body.
+    """
+    if not prompts:
+        return
+
+    def advertised(key: str) -> int:
+        value = bench.positive_cap(model, key)
+        if value is None:
+            bench.fail(f"/model does not advertise {key}",
+                       bench.EXIT_REGRESSION)
+        return value
+
+    context = advertised("context_length")
+    longest_csv, longest = max(prompts, key=lambda prompt: prompt[1])
+    if args.mode == "score":
+        # The last continuation token is scored but never consumed.
+        needed = longest + args.continuation_tokens - 1
+        if needed > context:
+            bench.fail(f"prompt {longest} + continuation "
+                       f"{args.continuation_tokens} - 1 = {needed} exceeds "
+                       f"context_length {context}", bench.EXIT_USAGE)
+        body = score_body(longest_csv, args.continuations,
+                          args.continuation_tokens).encode()
+        max_body = advertised("max_body_bytes")
+        if len(body) > max_body:
+            bench.fail(f"score request body {len(body)} bytes exceeds "
+                       f"max_body_bytes {max_body}", bench.EXIT_USAGE)
+        return
+    needed = longest + args.max_new_tokens
+    if needed > context:
+        bench.fail(f"prompt {longest} + max_new_tokens "
+                   f"{args.max_new_tokens} = {needed} exceeds context_length "
+                   f"{context}", bench.EXIT_USAGE)
+    max_samples = advertised("max_samples")
+    if args.n > max_samples:
+        bench.fail(f"n {args.n} exceeds the server's max_samples "
+                   f"{max_samples}", bench.EXIT_USAGE)
+
+
 CONTINUATION_START = 100000
 
 
@@ -184,9 +232,9 @@ def read_stats(port: int) -> dict:
     return bench.http_json(f"http://127.0.0.1:{port}/stats", 5.0)[1]
 
 
-def burst_tokens(base: int, count: int) -> list[str]:
+def burst_tokens(base: int, count: int) -> list[tuple[str, int]]:
     """Prompt token lists for the concurrent leg, disjoint from the others."""
-    return [make_prompt(BURST_PROMPT_START + index * (base + 1), base)[0]
+    return [make_prompt(BURST_PROMPT_START + index * (base + 1), base)
             for index in range(count)]
 
 
@@ -252,10 +300,6 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         # is authoritative for every variant that follows: read it here rather
         # than paying a second model load for a probe.
         model = bench.server_model_info(port, args.request_timeout_s)
-        limit = model.get(MAX_SCORE_LIMIT_KEY)
-        if type(limit) is not int or limit <= 0:
-            bench.fail(f"/model does not advertise {MAX_SCORE_LIMIT_KEY}",
-                       bench.EXIT_USAGE)
         # The server's own advertisement decides whether MTP exists; a copied
         # flag would let the harness run one model's workload against another.
         if args.speculative:
@@ -266,10 +310,18 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             if not mtp:
                 bench.fail("--speculative requires a model whose /model "
                            "reports mtp", bench.EXIT_USAGE)
-        if args.mode == "score" and args.continuations > limit:
-            bench.fail(f"continuations {args.continuations} exceeds the "
-                       f"server's {MAX_SCORE_LIMIT_KEY} {limit}",
-                       bench.EXIT_USAGE)
+        if args.mode == "score":
+            limit = bench.positive_cap(model, MAX_SCORE_LIMIT_KEY)
+            if limit is None:
+                bench.fail(f"/model does not advertise {MAX_SCORE_LIMIT_KEY}",
+                           bench.EXIT_REGRESSION)
+            if args.continuations > limit:
+                bench.fail(f"continuations {args.continuations} exceeds the "
+                           f"server's {MAX_SCORE_LIMIT_KEY} {limit}",
+                           bench.EXIT_USAGE)
+        burst_prompts = (burst_tokens(args.prompt_tokens, args.concurrency)
+                         if burst else [])
+        preflight(args, model, prompts + burst_prompts)
         initial = read_stats(port)
         capacity_tokens = int(initial.get("prefill_cache_capacity_tokens",
                                           cache_tokens))
@@ -456,8 +508,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         burst_result = None
         if burst:
             bodies = [generate_request(args, tokens, stream=args.stream)
-                      for tokens in burst_tokens(args.prompt_tokens,
-                                                 args.concurrency)]
+                      for tokens, _ in burst_prompts]
             result = bench.run_burst(
                 port, bodies, args.request_timeout_s,
                 client=(bench.burst_stream_sample if args.stream

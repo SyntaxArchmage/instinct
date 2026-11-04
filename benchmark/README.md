@@ -146,7 +146,12 @@ budget × entry **matrix**，单值 axis 就是固定一档。`--compare-cache` 
 workload 的 budget 区分仍是初步的。readout 顶层的 `server_model` 是第一个 variant 的
 server 在测量时回报的 `/model` 原文（context/vocab、caps、mtp、chat、build），readout
 因此自描述它所测量的 serving shape：跨模型、跨 serving mode 的读数可以回查 workload
-是否落在当时声明的范围内。各 variant 的 `/model` 必须一致（cache spec 是唯一的
+是否落在当时声明的范围内。跑 workload 前按 `/model` 的 request bounds 预检：generate
+校验最长 prompt + `max_new_tokens`（`n` 逐 sample 独立，不乘）与 `n <= max_samples`，
+score 校验 prompt + continuation - 1（最后一个 token 不消费）与 batch body 的
+`max_body_bytes`；超出即 usage error，不会先发出请求再逐条收到 400/413。`/model` 缺
+这些字段（含 `context_length`、`max_score_continuations`）按 regression 退出，因为
+它们是 server 的契约。各 variant 的 `/model` 必须一致（cache spec 是唯一的
 per-variant argv 差异，且 `/model` 不含 cache 字段），显式传入的 `backend`/
 `prefill_chunk`/`max_concurrency`/`max_queued` 必须与回报一致，否则以 regression 退出。
 

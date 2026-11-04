@@ -2502,12 +2502,6 @@ def max_connections_value(text: str) -> int:
     return value
 
 
-def positive_cap(model: dict, key: str) -> int | None:
-    """A `/model` cap that must be a positive integer, or None if malformed."""
-    value = model.get(key)
-    return value if type(value) is int and value > 0 else None
-
-
 def malformed_caps(named: dict) -> list[str]:
     """One message per cap /model did not advertise as a positive integer."""
     return [f"/model {key} is not a positive integer"
@@ -2522,13 +2516,13 @@ def advertised_caps(model: dict) -> tuple[dict, list[str]]:
     malformed value is a contract violation the caller reports on the leg that
     needs it, not a reason to drop the whole readout.
     """
-    transport = positive_cap(model, "max_connections")
-    executor = {"max_concurrency": positive_cap(model, "max_concurrency"),
-                "max_queued": positive_cap(model, "max_queued")}
+    transport = bench.positive_cap(model, "max_connections")
+    executor = {"max_concurrency": bench.positive_cap(model, "max_concurrency"),
+                "max_queued": bench.positive_cap(model, "max_queued")}
     # The head cap is transport too, but a fixed one rather than a configured
     # one: it still belongs to this group because exceeding it refuses the
     # socket's request rather than a request field.
-    frame = {"max_header_bytes": positive_cap(model, "max_header_bytes")}
+    frame = {"max_header_bytes": bench.positive_cap(model, "max_header_bytes")}
     return ({"transport": transport, "executor": executor, "frame": frame},
             malformed_caps({"max_connections": transport, **executor, **frame}))
 
@@ -2542,7 +2536,7 @@ def advertised_limits(model: dict) -> tuple[dict, list[str]]:
     advertises one it does not enforce -- fails here instead of the harness
     quietly testing its own copy of the constants.
     """
-    limits = {key: positive_cap(model, key)
+    limits = {key: bench.positive_cap(model, key)
               for key in ("max_samples", "max_score_continuations",
                           "max_timeout_ms")}
     return limits, malformed_caps(limits)

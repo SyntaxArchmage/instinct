@@ -1251,6 +1251,66 @@ class ConsistentModelTest(unittest.TestCase):
         self.assertIn("variant 1", str(caught.exception))
 
 
+class PreflightTest(unittest.TestCase):
+    MODEL = {"context_length": 16, "max_samples": 16,
+             "max_body_bytes": 1 << 20}
+
+    def args(self, mode="generate", **overrides):
+        values = dict(mode=mode, prompt_tokens=16, max_new_tokens=8, n=1,
+                      continuation_tokens=16, continuations=2,
+                      stream=False, speculative=False, concurrency=0)
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def test_a_fitting_generate_workload_passes(self):
+        server_bench.preflight(self.args(), self.MODEL, [("1,2", 8)])
+
+    def test_generate_context_overflow_names_the_numbers(self):
+        with self.assertRaises(bench.BenchError) as caught:
+            server_bench.preflight(
+                self.args(), {**self.MODEL, "context_length": 15},
+                [("1,2", 8)])
+        self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
+        self.assertIn("prompt 8 + max_new_tokens 8 = 16",
+                      str(caught.exception))
+
+    def test_score_does_not_consume_the_last_continuation_token(self):
+        args = self.args(mode="score")
+        server_bench.preflight(
+            args, {**self.MODEL, "context_length": 23}, [("1,2", 8)])
+        with self.assertRaises(bench.BenchError) as caught:
+            server_bench.preflight(
+                args, {**self.MODEL, "context_length": 22}, [("1,2", 8)])
+        self.assertIn("continuation 16 - 1", str(caught.exception))
+
+    def test_n_past_max_samples_is_refused(self):
+        with self.assertRaises(bench.BenchError) as caught:
+            server_bench.preflight(
+                self.args(n=17), {**self.MODEL, "max_samples": 16},
+                [("1,2", 8)])
+        self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
+        self.assertIn("max_samples 16", str(caught.exception))
+
+    def test_an_oversized_score_body_is_refused(self):
+        with self.assertRaises(bench.BenchError) as caught:
+            server_bench.preflight(
+                self.args(mode="score"),
+                {**self.MODEL, "context_length": 64, "max_body_bytes": 16},
+                [("1,2", 8)])
+        self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
+        self.assertIn("max_body_bytes", str(caught.exception))
+
+    def test_a_missing_advertised_bound_is_a_regression(self):
+        model = {"max_samples": 16, "max_body_bytes": 1 << 20}
+        with self.assertRaises(bench.BenchError) as caught:
+            server_bench.preflight(self.args(), model, [("1,2", 8)])
+        self.assertEqual(caught.exception.code, bench.EXIT_REGRESSION)
+        self.assertIn("context_length", str(caught.exception))
+
+    def test_no_prompts_means_nothing_to_check(self):
+        server_bench.preflight(self.args(), {}, [])
+
+
 class ServerBenchStreamTest(unittest.TestCase):
     STATS = {"prefill_cache_hits": 0, "prefill_cache_misses": 0,
              "prefill_cache_prefix_hits": 0, "prefill_cache_reused_tokens": 0,
@@ -1258,15 +1318,17 @@ class ServerBenchStreamTest(unittest.TestCase):
              "prefill_cache_capacity_tokens": 32768,
              "prefill_cache_capacity_entries": 8}
 
-    def args(self, speculative=False, stream=True):
+    def args(self, speculative=False, stream=True, concurrency=0,
+             prompt_tokens=4):
         return SimpleNamespace(
             server=Path("instinct-server"), model=Path("model.gguf"),
             backend="cuda", prefill_chunk=128, max_concurrency=None,
             max_queued=None, startup_timeout_s=180.0, request_timeout_s=600.0,
             mode="generate", stream=stream, max_new_tokens=4, n=1,
-            requests=1, prompt_tokens=4, pattern="alternate", hot_prompts=4,
-            suffix_tokens=None, continuations=None, continuation_tokens=None,
-            concurrency=0, speculative=speculative)
+            requests=1, prompt_tokens=prompt_tokens, pattern="alternate",
+            hot_prompts=4, suffix_tokens=None, continuations=None,
+            continuation_tokens=None, concurrency=concurrency,
+            speculative=speculative)
 
     def streamed(self, tokens=(1, 2, 3, 4), finish="max_tokens",
                  drafts=None, accepted=None):
@@ -1284,10 +1346,12 @@ class ServerBenchStreamTest(unittest.TestCase):
         return self.run_variant_pair(streamed, speculative, mtp, stream)[0]
 
     def run_variant_pair(self, streamed, speculative=False, mtp=True,
-                         stream=True):
+                         stream=True, context=64, concurrency=0,
+                         prompt_tokens=4, burst=False):
         after = dict(self.STATS, prefill_cache_hits=1,
                      prefill_cache_reused_tokens=4, requests=1)
         model = {server_bench.MAX_SCORE_LIMIT_KEY: 16, "mtp": mtp,
+                 "context_length": context, "max_samples": 16,
                  "prefill_cache_capacity_tokens": 32768,
                  "prefill_cache_capacity_entries": 8}
         with mock.patch.multiple(
@@ -1299,8 +1363,9 @@ class ServerBenchStreamTest(unittest.TestCase):
                 mock.patch.object(server_bench, "read_stats",
                                   side_effect=[self.STATS, after]):
             return server_bench.run_variant(
-                self.args(speculative, stream), 32768, None, [("1,2,3,4", 4)],
-                1, {"gpus": []})
+                self.args(speculative, stream, concurrency, prompt_tokens),
+                32768, None, [("1,2,3,4", 4)], 1, {"gpus": []},
+                burst=burst)
 
     def test_the_advertised_model_is_returned_with_the_variant(self):
         variant, model = self.run_variant_pair(self.streamed())
@@ -1309,6 +1374,21 @@ class ServerBenchStreamTest(unittest.TestCase):
         # The variant block is the measurement; the advertised shape is the
         # run's, so it is not repeated inside every variant.
         self.assertNotIn("server_model", variant)
+
+    def test_an_over_context_workload_is_a_usage_error(self):
+        with self.assertRaises(bench.BenchError) as caught:
+            self.run_variant_pair(self.streamed(), context=4)
+        self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
+        self.assertIn("context_length", str(caught.exception))
+
+    def test_an_over_context_burst_prompt_is_refused(self):
+        # The sequential prompt (4) fits; the burst prompts use prompt_tokens
+        # (8), so only including them in the preflight makes this fail.
+        with self.assertRaises(bench.BenchError) as caught:
+            self.run_variant_pair(self.streamed(), context=10, prompt_tokens=8,
+                                  concurrency=2, burst=True)
+        self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
+        self.assertIn("prompt 8", str(caught.exception))
 
     def test_the_stream_flag_rides_on_the_generate_body(self):
         body = server_bench.generate_request(self.args(), "1,2", stream=True)
@@ -1500,17 +1580,20 @@ class VariantLimitsTest(unittest.TestCase):
         # A bound that admits the request must not stop it before the loop:
         # the empty prompt list fails later, on its own bookkeeping.
         with self.assertRaises(KeyError):
-            self.variant({server_bench.MAX_SCORE_LIMIT_KEY: 16})
+            self.variant({server_bench.MAX_SCORE_LIMIT_KEY: 16,
+                          "context_length": 64})
 
-    def test_a_bound_it_cannot_read_is_a_usage_error(self):
+    def test_a_bound_it_cannot_read_is_a_regression(self):
         with self.assertRaises(bench.BenchError) as caught:
-            self.variant({server_bench.MAX_SCORE_LIMIT_KEY: None})
-        self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
+            self.variant({server_bench.MAX_SCORE_LIMIT_KEY: None,
+                          "context_length": 64})
+        self.assertEqual(caught.exception.code, bench.EXIT_REGRESSION)
         self.assertIn(server_bench.MAX_SCORE_LIMIT_KEY, str(caught.exception))
 
     def test_a_request_beyond_the_bound_is_refused(self):
         with self.assertRaises(bench.BenchError) as caught:
-            self.variant({server_bench.MAX_SCORE_LIMIT_KEY: 1})
+            self.variant({server_bench.MAX_SCORE_LIMIT_KEY: 1,
+                          "context_length": 64})
         self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
         self.assertIn("exceeds", str(caught.exception))
 
@@ -1682,7 +1765,7 @@ class BurstTokensTest(unittest.TestCase):
     def test_burst_tokens_are_disjoint_from_sequential_ones(self):
         sequential = {server_bench.make_prompt(1, 64)[0],
                       server_bench.make_prompt(2, 64)[0]}
-        burst = server_bench.burst_tokens(64, 2)
+        burst = [tokens for tokens, _ in server_bench.burst_tokens(64, 2)]
         self.assertEqual(len(burst), 2)
         self.assertTrue(set(burst).isdisjoint(sequential))
 

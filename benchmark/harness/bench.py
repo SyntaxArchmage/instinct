@@ -778,6 +778,12 @@ def server_model_info(port: int, timeout_s: float) -> dict:
     return payload
 
 
+def positive_cap(model: dict, key: str) -> int | None:
+    """A `/model` cap that must be a positive integer, or None if malformed."""
+    value = model.get(key)
+    return value if type(value) is int and value > 0 else None
+
+
 # Yields (arrival, payload) for each server-sent event. The arrival timestamp
 # is taken before JSON decoding so TTFT/wall are not charged client parse time.
 # Both the token-ID server and llama.cpp use `data:` lines.
