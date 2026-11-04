@@ -370,10 +370,13 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   arrival-gap ITL 中位数（每个 sample 的 `itl_ms`；variant 按 cache tag 对**每请求**
   中位数做 median/MAD）。它是 client 口径（含 SSE write/read 与调度），不是 server
   侧 decode time；`--speculative` 下一次 verify 连发两个 token，arrival gap 测的是
-  emission cadence，所以 readout 不记录（step-level 看 `predicted_ms/decode_steps`）。
-  burst leg 的流式样本也记录每请求 ITL 中位数并汇总进 burst summary 的 `itl_ms`
-  （JSON burst 无时钟，n=0）。未决：是否引入 server 侧 step-level ITL、是否为 MTP
-  单独定义，以及 ITL 是否进入 standard recipe/gate。
+  emission cadence，所以 readout 不记录（`{tag}_itl_ms` 仍写出，只是 n=0）。server
+  侧的 step-level 指标不新增字段：`predicted_ms / decode_steps` 是 per-request 的
+  ms/step 均值（plain decode 的 step = forward iteration，MTP 的 step = verify
+  attempt），可直接从 sample 算出，不是 step-level series。burst leg 的流式样本也记录
+  每请求 ITL 中位数并汇总进 burst summary 的 `itl_ms`（JSON burst 无时钟，n=0）。
+  未决：ITL 与 MTP 的 step-level 数字是否进入 standard recipe/gate（与下面 MTP leg
+  的 standard recipe OPEN 一并决定）。
 - group burst：`--n > 1` 与 `--concurrency` 组合（此前测不出——JSON burst client 只读
   单 sample 的 `tokens`，group reply 是 `results` 数组，于是 budget 检查拿到 0 个
   token）。现在 `bench.request_results` 统一这两种 shape，burst sample 按 result 保留

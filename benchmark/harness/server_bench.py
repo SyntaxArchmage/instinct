@@ -801,6 +801,13 @@ def main(argv=None) -> int:
             return ("n/a" if stats["median"] is None
                     else f"{stats['median']:{spec}}{suffix}")
 
+        def tag_line(variant, label, key):
+            values = [f"{tag}={fmt(variant[f'{tag}_{key}'], '.1f', 'ms')}"
+                      for tag in CACHE_TAGS
+                      if variant[f"{tag}_{key}"]["median"] is not None]
+            if values:
+                print(f"    {label} {' '.join(values)}")
+
         rate_key, rate_label = RATE_METRICS[args.mode]
         rate_header = "rows/s" if args.mode == "score" else "t/s"
         for variant in variants:
@@ -826,11 +833,10 @@ def main(argv=None) -> int:
             if rates:
                 print(f"    {rate_header} {' '.join(rates)}")
             if args.stream:
-                ttfts = [f"{tag}={fmt(variant[f'{tag}_ttft_ms'], '.1f', 'ms')}"
-                         for tag in CACHE_TAGS
-                         if variant[f"{tag}_ttft_ms"]["median"] is not None]
-                if ttfts:
-                    print(f"    ttft {' '.join(ttfts)}")
+                tag_line(variant, "ttft", "ttft_ms")
+                # Speculative runs record no arrival-gap ITL, so the line
+                # simply disappears for them.
+                tag_line(variant, "itl", "itl_ms")
             if args.speculative:
                 accept = variant["speculative_accept_rate"]
                 print(f"    speculative: drafts={variant['speculative_drafts']}"
