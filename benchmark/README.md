@@ -173,7 +173,10 @@ serial driver，并发只会测到排队）；可与 `--stream` 同用（specula
 burst 走 SSE，因此多记一项 burst **TTFT**（`ttft_s`，`median/MAD/n`；JSON burst 无
 到达时钟，记 `n=0` 而不是编一个数——但它是 client 侧到达时钟，多个 SSE 线程共享 GIL，
 与顺序 leg 的 `{tag}_ttft_ms` 只宜同 transport 内比较）。每条 burst reply 的 token 数
-必须等于预算，否则该 burst 描述的是另一个 workload。当前单 FIFO
+必须等于该请求的预算，否则该 burst 描述的是另一个 workload。预算按 **result** 校验：
+plain 请求 1 条 `max_new_tokens`，`n > 1` 的 group 必须回 `n` 条、每条 `max_new_tokens`
+（`bench.request_results` 同时认单 result 与 `results` 两种 shape；只比总和会让"少一条
+sample、另一条更长"混过去）。当前单 FIFO
 executor 的预期读数是：一个请求立刻开始，其余 `queue_ms` 按整段 generation 递增，
 `queue_depth = N−1` 而 `active` 恒为 1、`active > 1` 样本为 0。这些是**观察值，不是
 断言**——`queue_ms` 只是分解项，batching 可以压低它而端到端延迟与吞吐各自变动，

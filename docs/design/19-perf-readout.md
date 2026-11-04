@@ -361,6 +361,12 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   leg 也跟随同一 transport，burst summary 的 `ttft_s` 因此只在流式 burst 上有 n>0
   （用法细节见 `benchmark/README.md`）。未决：TTFT 与 JSON wall 如何放进同一条
   standard recipe。
+- group burst：`--n > 1` 与 `--concurrency` 组合（此前测不出——JSON burst client 只读
+  单 sample 的 `tokens`，group reply 是 `results` 数组，于是 budget 检查拿到 0 个
+  token）。现在 `bench.request_results` 统一这两种 shape，burst sample 按 result 保留
+  per-sample 流，`summarize_burst` 按 `n` 条 × `max_new_tokens` 逐条校验；只比总和会
+  让「少一条 sample、另一条更长」蒙混过关。group 并发场景与 plain 共用同一套 burst
+  读数。
 - MTP leg（`server_bench.py`）：`--speculative` 让 generate workload 走 draft head；
   decode rate 统一为 `predicted_n / predicted_ms`，draft attempt 数与接受率另行记录
   （与 gate 的 `decode_steps` / `speculative_*` 定义一致；用法细节见

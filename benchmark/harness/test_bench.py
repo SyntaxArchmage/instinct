@@ -1474,7 +1474,7 @@ def make_server_compare(**overrides):
 def burst_leg(*walls, peak_active=1, overlap_samples=0, stats_samples=40):
     """A leg summary built by the producers, so the fixture cannot drift."""
     result = bench.BurstResult(
-        [{"wall_s": wall, "queue_ms": 0.0, "tokens": [1]} for wall in walls],
+        [{"wall_s": wall, "queue_ms": 0.0, "streams": [[1]]} for wall in walls],
         3.0,
         {"max_depth": 1, "max_active": peak_active,
          "overlap": overlap_samples, "samples": stats_samples,
@@ -1611,13 +1611,14 @@ class SummarizeBurstTest(unittest.TestCase):
                   "source": "stats"}
 
     @staticmethod
-    def sample(queue_ms, wall_s):
-        return {"queue_ms": queue_ms, "wall_s": wall_s, "tokens": [1]}
+    def sample(queue_ms, wall_s, streams=None):
+        return {"queue_ms": queue_ms, "wall_s": wall_s,
+                "streams": [[1]] if streams is None else streams}
 
     def test_counts_the_queueing_the_client_saw(self):
         summary = server_bench.summarize_burst(bench.BurstResult(
             [self.sample(0.0, 1.0), self.sample(3.0, 4.0),
-             self.sample(9.0, 10.0)], 12.0, self.NO_OVERLAP), 1)
+             self.sample(9.0, 10.0)], 12.0, self.NO_OVERLAP), 1, 1)
         self.assertEqual(summary["queued"], 2)
         self.assertEqual(summary["max_queue_ms"], 9.0)
         self.assertEqual(summary["queue_ms"]["median"], 3.0)
@@ -1632,18 +1633,36 @@ class SummarizeBurstTest(unittest.TestCase):
     def test_reports_overlap_when_active_exceeds_one(self):
         peaks = dict(self.NO_OVERLAP, max_active=2, overlap=1)
         summary = server_bench.summarize_burst(bench.BurstResult(
-            [self.sample(1.0, 2.0), self.sample(2.0, 3.0)], 3.0, peaks), 1)
+            [self.sample(1.0, 2.0), self.sample(2.0, 3.0)], 3.0, peaks), 1, 1)
         self.assertEqual(summary["overlap_samples"], 1)
         self.assertEqual(summary["peak_active"], 2)
 
     def test_a_burst_reply_short_of_the_budget_fails(self):
-        # A streamed burst reports its tokens; one that ended early would
-        # silently lower wall, TTFT and req/s.
+        # A burst reply reports its tokens; one that ended early would silently
+        # lower wall, TTFT and req/s.
         with self.assertRaises(bench.BenchError) as caught:
             server_bench.summarize_burst(bench.BurstResult(
-                [self.sample(0.0, 1.0)], 1.0, self.NO_OVERLAP), 4)
+                [self.sample(0.0, 1.0)], 1.0, self.NO_OVERLAP), 4, 1)
         self.assertEqual(caught.exception.code, bench.EXIT_PARTIAL)
-        self.assertIn("not 4 long", str(caught.exception))
+        self.assertIn("expected [4]", str(caught.exception))
+
+    def test_a_group_burst_is_checked_per_sample(self):
+        # One request, two samples of four tokens, is what the group contract
+        # asks for.
+        group = self.sample(0.0, 1.0, streams=[[1, 2, 3, 4], [5, 6, 7, 8]])
+        summary = server_bench.summarize_burst(
+            bench.BurstResult([group], 1.0, self.NO_OVERLAP), 4, 2)
+        self.assertEqual(summary["requests"], 1)
+
+    def test_a_group_burst_with_a_missing_sample_fails(self):
+        # The total can be right while the shape is not: a reply that answers
+        # one sample twice, or drops one, is a different workload.
+        group = self.sample(0.0, 1.0, streams=[[1, 2, 3, 4]])
+        with self.assertRaises(bench.BenchError) as caught:
+            server_bench.summarize_burst(
+                bench.BurstResult([group], 1.0, self.NO_OVERLAP), 4, 2)
+        self.assertEqual(caught.exception.code, bench.EXIT_PARTIAL)
+        self.assertIn("expected [4, 4]", str(caught.exception))
 
 
 class BurstSummaryTest(unittest.TestCase):
@@ -1678,7 +1697,16 @@ class BurstClientTest(unittest.TestCase):
                       "timings": {"queue_ms": 3.0}})):
             sample = bench.burst_json_sample("http://x/generate", 5.0, b"")
         self.assertEqual(sample, {"wall_s": 0.5, "queue_ms": 3.0,
-                                  "tokens": [1, 2]})
+                                  "streams": [[1, 2]]})
+
+    def test_the_json_client_keeps_a_group_reply_per_sample(self):
+        # n>1 answers with one result per sample; a flattened sum could hide a
+        # short or missing sample behind a long one.
+        with mock.patch.object(bench, "http_json", return_value=(
+                0.5, {"results": [{"tokens": [1, 2]}, {"tokens": [3, 4]}],
+                      "timings": {"queue_ms": 3.0}})):
+            sample = bench.burst_json_sample("http://x/generate", 5.0, b"")
+        self.assertEqual(sample["streams"], [[1, 2], [3, 4]])
 
     def test_the_stream_client_carries_its_arrival_clock(self):
         streamed = bench.StreamResult(
@@ -1687,7 +1715,7 @@ class BurstClientTest(unittest.TestCase):
                                return_value=streamed):
             sample = bench.burst_stream_sample("http://x/generate", 5.0, b"")
         self.assertEqual(sample, {"wall_s": 0.5, "ttft_s": 0.1, "queue_ms": 3.0,
-                                  "tokens": [1, 2]})
+                                  "streams": [[1, 2]]})
 
 
 class ScoreBodyTest(unittest.TestCase):

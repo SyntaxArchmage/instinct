@@ -233,7 +233,7 @@ def server_scores(port: int, tokens_csv: str,
                   continuation_csvs: list[str],
                   timeout_s: float) -> ScoreRun:
     payload = score_request(port, tokens_csv, continuation_csvs, timeout_s)
-    results = payload["results"] if "results" in payload else [payload]
+    results = bench.request_results(payload)
     if len(results) != len(continuation_csvs):
         bench.fail(f"/score returned {len(results)} results for "
                    f"{len(continuation_csvs)} continuations",

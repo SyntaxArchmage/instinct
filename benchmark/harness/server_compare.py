@@ -155,11 +155,12 @@ def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
     the two engines' single-request prefill differs several-fold, which has
     nothing to do with scheduling.
     """
-    if any(len(sample["tokens"]) != max_new_tokens
+    if any(len(sample["streams"]) != 1
+           or len(sample["streams"][0]) != max_new_tokens
            for sample in result.samples):
         bench.fail("a burst stream is not max_new_tokens long",
                    bench.EXIT_PARTIAL)
-    if any(sample["tokens"] != expected for sample in result.samples):
+    if any(sample["streams"] != [expected] for sample in result.samples):
         bench.fail("a burst stream differs from the sequential one",
                    bench.EXIT_PARTIAL)
     serial_wall_s = len(result.samples) * sequential_wall_s

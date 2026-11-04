@@ -152,18 +152,23 @@ def burst_tokens(base: int, count: int) -> list[str]:
             for index in range(count)]
 
 
-def summarize_burst(result: bench.BurstResult, max_new_tokens: int) -> dict:
+def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
+                    samples: int) -> dict:
     """The server readout's additions to the shared burst measurement: the
     queueing decomposition, which only the engine reports.
 
     The burst replays the sequential workload, so a reply that did not spend
-    the whole budget (possible only on the SSE client, which reports its
-    tokens) would silently lower wall, TTFT and req/s; it is refused here.
+    the whole budget would silently lower wall, TTFT and req/s; it is refused
+    here. The check is per result, not on the total: a group (`n > 1`) must
+    answer with `samples` streams of `max_new_tokens` each, and a sum could
+    hide a short or missing sample behind a long one.
     """
-    if any(len(sample["tokens"]) != max_new_tokens
-           for sample in result.samples):
-        bench.fail(f"a burst stream is not {max_new_tokens} long",
-                   bench.EXIT_PARTIAL)
+    lengths = [[len(stream) for stream in sample["streams"]]
+               for sample in result.samples]
+    expected = [max_new_tokens] * samples
+    if any(length != expected for length in lengths):
+        bench.fail(f"a burst reply generated {lengths} tokens per sample, "
+                   f"expected {expected}", bench.EXIT_PARTIAL)
     queue_ms = [sample["queue_ms"] for sample in result.samples]
     return {
         **bench.burst_summary(result),
@@ -239,6 +244,10 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         previous = initial
         samples = []
         score = args.mode == "score"
+        # One request's whole output, shared by the sequential and burst legs so
+        # the two cannot price the same workload with different budgets. A
+        # score variant has no token budget.
+        budget = None if score else args.max_new_tokens * args.n
         rate_key, _ = RATE_METRICS[args.mode]
         timing_keys = TIMING_KEYS[args.mode]
         for index, (tokens, prompt_len) in enumerate(prompts):
@@ -302,12 +311,10 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                            bench.EXIT_PARTIAL)
             # EOS is disabled for the generate legs, so every sample spends
             # the whole budget; a short response prices another workload.
-            if not score and timings.get("predicted_n") != (args.max_new_tokens
-                                                            * args.n):
+            if not score and timings.get("predicted_n") != budget:
                 bench.fail(
                     f"request {index} generated {timings.get('predicted_n')} "
-                    f"tokens, expected {args.max_new_tokens * args.n}",
-                    bench.EXIT_PARTIAL)
+                    f"tokens, expected {budget}", bench.EXIT_PARTIAL)
             # The response's own decode counter must agree with the draft
             # attempts it reported; the readout prices that counter.
             if args.speculative and not bench.steps_covered(
@@ -418,11 +425,12 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                 port, bodies, args.request_timeout_s,
                 client=(bench.burst_stream_sample if args.stream
                         else bench.burst_json_sample))
-            burst_result = {**summarize_burst(result, args.max_new_tokens),
-                            "samples": [{"wall_s": sample["wall_s"],
-                                         "ttft_s": sample.get("ttft_s"),
-                                         "queue_ms": sample["queue_ms"]}
-                                        for sample in result.samples]}
+            burst_result = {
+                **summarize_burst(result, args.max_new_tokens, args.n),
+                "samples": [{"wall_s": sample["wall_s"],
+                             "ttft_s": sample.get("ttft_s"),
+                             "queue_ms": sample["queue_ms"]}
+                            for sample in result.samples]}
             total = read_stats(port)["requests"] - initial["requests"]
             expected = args.requests + len(bodies)
             if total != expected:

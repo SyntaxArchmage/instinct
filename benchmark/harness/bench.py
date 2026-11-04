@@ -627,6 +627,17 @@ def burst_summary(result: BurstResult) -> dict:
     }
 
 
+def request_results(payload: dict) -> list[dict]:
+    """The per-result objects of a request that may answer with one or many.
+
+    `/generate` answers with one result object, or `{"results": [...]}` once
+    `n > 1`; a batch `/score` always wraps its continuations. One reader for
+    both shapes: a caller that needs the samples must not care which it got.
+    """
+    results = payload.get("results")
+    return results if results is not None else [payload]
+
+
 def json_get_reused(sock: socket.socket, path: str) -> dict:
     """GET `path` on an already-open connection and parse the JSON body.
 
@@ -641,13 +652,19 @@ def json_get_reused(sock: socket.socket, path: str) -> dict:
 
 
 def burst_json_sample(url: str, timeout_s: float, body: bytes) -> dict:
-    """One burst request over the JSON client."""
+    """One burst request over the JSON client.
+
+    `streams` holds one token list per result, so a group request (`n>1`) is
+    priced sample by sample instead of by a sum that could hide a short or
+    missing sample.
+    """
     wall_s, payload = http_json(url, timeout_s, body)
     timings = payload.get("timings") or {}
     # llama-server reports no queue_ms; only the engine's own readout has a
     # server-side decomposition to compare.
     return {"wall_s": wall_s, "queue_ms": timings.get("queue_ms"),
-            "tokens": payload.get("tokens") or []}
+            "streams": [result.get("tokens") or []
+                        for result in request_results(payload)]}
 
 
 def burst_stream_sample(url: str, timeout_s: float, body: bytes) -> dict:
@@ -655,7 +672,7 @@ def burst_stream_sample(url: str, timeout_s: float, body: bytes) -> dict:
     result = instinct_stream(url, timeout_s, body)
     return {"wall_s": result.wall_s, "ttft_s": result.ttft_s,
             "queue_ms": result.timings.get("queue_ms"),
-            "tokens": result.tokens}
+            "streams": [result.tokens]}
 
 
 def run_burst(port: int, bodies: list[bytes], request_timeout_s: float,
