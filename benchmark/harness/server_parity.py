@@ -565,6 +565,107 @@ def keepalive_probe(port: int, tokens_csv: str,
             "status": "pass" if passed else "fail"}, passed
 
 
+# One HTTP version's connection policy: whether an ordinary request keeps the
+# connection alive. HTTP/1.1 keeps it by default and HTTP/1.0 closes it; each
+# can be overridden by `Connection: close` / `Connection: keep-alive`.
+#
+# The first four are static: `/health` is answered inline on the handler
+# thread, so the reply's header and the socket's lifetime are the whole claim.
+# The last one is a queued route, and its job is the carrier: the parser's
+# verdict has to travel `admit()` -> `QueuedTask::keep_alive` -> the writer,
+# or a client that spoke HTTP/1.0 is told the connection stays open while the
+# handler closes it.
+HTTP_VERSION_CASES = (
+    ("http10-default", b"/health", b"HTTP/1.0", None, False),
+    ("http10-keep-alive", b"/health", b"HTTP/1.0", b"keep-alive", True),
+    ("http11-default", b"/health", b"HTTP/1.1", None, True),
+    ("http11-close", b"/health", b"HTTP/1.1", b"close", False),
+    ("generate-http10-default", b"/generate", b"HTTP/1.0", None, False),
+)
+
+
+def version_health_head(version: bytes, connection: bytes | None) -> bytes:
+    """`GET /health` on `version`, with an optional Connection header.
+
+    Derived from `HEALTH_REQUEST`, so the request line and Host stay the ones
+    every other health probe sends.
+    """
+    head = HEALTH_REQUEST.replace(b"HTTP/1.1", version, 1)
+    if connection is None:
+        return head
+    return head.replace(b"\r\n\r\n",
+                        b"\r\nConnection: " + connection + b"\r\n\r\n", 1)
+
+
+def version_case_head(path: bytes, version: bytes,
+                      connection: bytes | None) -> bytes:
+    """The request a version case sends: a health probe or a generation."""
+    if path == b"/health":
+        return version_health_head(version, connection)
+    body = b"tokens=1,2&max_new_tokens=1&temperature=0&n=1&eos=-1"
+    return request_head("/generate", len(body), version=version.decode(),
+                        connection=(connection.decode() if connection else None),
+                        omit_connection=connection is None) + body
+
+
+def http_version_probe(port: int, timeout_s: float) -> tuple[dict, bool]:
+    """Each version's default connection policy, and the explicit override.
+
+    A client that guesses the wrong policy either loses a reusable connection
+    or waits on one the server already closed -- and neither shows up in the
+    status code. The probe therefore reads the reply's own `Connection` header
+    and then tests the consequence on the wire: a keeping connection must
+    answer a second request, a closing one must end at EOF after the first.
+
+    The static cases use `GET /health` because it touches no task; the queued
+    case exists precisely because `/generate` does go through a task, and the
+    request's keep-alive verdict must survive that hand-off.
+    """
+    probe_timeout = min(timeout_s, PROBE_TIMEOUT_S)
+    cases = {}
+    passed = True
+    for name, path, version, connection, stays_open in HTTP_VERSION_CASES:
+        request = version_case_head(path, version, connection)
+        case = {}
+        answered = False
+        try:
+            with contextlib.closing(socket.create_connection(
+                    ("127.0.0.1", port), timeout=probe_timeout)) as sock:
+                buffer = bytearray()
+                sock.sendall(request)
+                facts, body = read_frame(sock, buffer)
+                case["http_status"] = facts["status"]
+                case["connection"] = facts["connection"]
+                answered = (body == HEALTH_BODY if path == b"/health"
+                            else facts["status"] == 200 and bool(body))
+                if stays_open:
+                    # The second request proves the connection survived the
+                    # first reply; its own answer says the reuse worked.
+                    sock.sendall(request)
+                    second, _ = read_frame(sock, buffer)
+                    case["reused_status"] = second["status"]
+                else:
+                    # A healthy server closes right after the framed reply;
+                    # the grace only bounds a server that wrongly keeps it.
+                    sock.settimeout(min(probe_timeout, INTERIM_TIMEOUT_S))
+                    try:
+                        case["closed"] = sock.recv(1) == b""
+                    except socket.timeout:
+                        case["closed"] = False
+        except OSError as error:
+            case["error"] = transport_error(error)
+        expected_connection = "keep-alive" if stays_open else "close"
+        declared = (case.get("connection") or "").lower() == expected_connection
+        followed = (case.get("reused_status") == 200 if stays_open
+                     else case.get("closed") is True)
+        case_passed = answered and declared and followed
+        case["expected"] = expected_connection
+        case["status"] = "pass" if case_passed else "fail"
+        passed = passed and case_passed
+        cases[name] = case
+    return {"status": "pass" if passed else "fail", "cases": cases}, passed
+
+
 def pipeline_probe(port: int, tokens_csv: str, max_new_tokens: int,
                    timeout_s: float) -> dict:
     """Three requests in one write: the buffer already holds the next ones.
@@ -1909,14 +2010,25 @@ def evaluate_speculative_timeout(
 
 
 def request_head(path: str, length: int, expect: str | None = None,
-                 keep_alive: bool = False) -> bytes:
-    """The POST header block for a `length`-byte body on `path`."""
-    head = (f"POST {path} HTTP/1.1\r\n".encode() +
+                 keep_alive: bool = False, version: str = "HTTP/1.1",
+                 connection: str | None = None,
+                 omit_connection: bool = False) -> bytes:
+    """The POST header block for a `length`-byte body on `path`.
+
+    `version`, `connection` and `omit_connection` exist for the version-policy
+    probe, which sends the same queued request under HTTP/1.0 and with no
+    Connection header at all. The defaults are what every other probe sends.
+    """
+    head = (f"POST {path} {version}\r\n".encode() +
             b"Host: 127.0.0.1\r\n"
             b"Content-Type: application/x-www-form-urlencoded\r\n"
             b"Content-Length: " + str(length).encode() + b"\r\n")
     if expect is not None:
         head += b"Expect: " + expect.encode() + b"\r\n"
+    if omit_connection:
+        return head + b"\r\n"
+    if connection is not None:
+        return head + b"Connection: " + connection.encode() + b"\r\n\r\n"
     return head + (b"Connection: keep-alive\r\n\r\n" if keep_alive
                    else b"Connection: close\r\n\r\n")
 
@@ -3720,6 +3832,12 @@ def main(argv=None) -> int:
                 {"requests_reused": len(KEEPALIVE_ROUTES) - 1})
             keepalive_result["stats"] = keepalive_stats
             keepalive_passed = keepalive_passed and stats_passed
+            # The version's default policy, and that an explicit Connection
+            # header overrides it. Taught without a task: /health answers on
+            # the connection thread, so a keeping connection is reusable and a
+            # closing one ends at EOF regardless of what the executor is doing.
+            version_result, version_passed = http_version_probe(
+                port, args.request_timeout_s)
             # The at-rest telemetry readout covers every probe above; the
             # shutdown leg runs after it, with no further /stats since the
             # server is exiting.
@@ -3861,6 +3979,7 @@ def main(argv=None) -> int:
         passed = passed and idle_passed
         passed = passed and pending_passed
         passed = passed and keepalive_passed
+        passed = passed and version_passed
         passed = passed and stream_frame_passed
         passed = passed and pipeline_passed
         passed = passed and live_passed
@@ -3875,7 +3994,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v52",
+            "schema": "instinct-server-parity.v53",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -3912,6 +4031,7 @@ def main(argv=None) -> int:
             result["large_prompt"] = large_prompt
         result["connections"] = connections_result
         result["keepalive"] = keepalive_result
+        result["http_version"] = version_result
         result["stream_frame"] = stream_frame_result
         result["pipeline"] = pipeline_result
         result["live_snapshot"] = live_result
@@ -4069,6 +4189,10 @@ def main(argv=None) -> int:
           f"content_length={keepalive_result['content_length']} "
           f"reuses={keepalive_result['stats']['requests_reused_delta']} "
           f"{keepalive_result['status']}")
+    print(f"  http_version: "
+          + ", ".join(f"{name}={case['status']}"
+                      for name, case in version_result["cases"].items())
+          + f" {version_result['status']}")
     rejected = (connections_result.get("stats") or {}).get(
         "connections_rejected_delta")
     print(f"  connections: cap {connections_result['max_connections']} "

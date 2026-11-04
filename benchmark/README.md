@@ -519,6 +519,15 @@ keep-alive leg 在同一条连接上按 `/generate → /score → /generate` 交
 区块要求 `requests_reused_delta` 恰好为 2。顺序是刻意的：**每条 route 后面都必须再跟一个请求**，否则它的 fd 交接根本
 没有被检验；`/score` 若排在最后就什么也证明不了。
 
+`http_version` leg 用五种组合钉住版本策略：`HTTP/1.0` 默认、`1.0` + `Connection:
+keep-alive`、`HTTP/1.1` 默认、`1.1` + `Connection: close`，以及一条 1.0 默认的
+**`/generate`**。每种组合除了读响应头里的 `Connection`，还要验证线上后果——声称复用
+就必须再答一个请求（并读到 200），声称关闭就必须在首个响应后读到 EOF。错误的一侧不会
+体现在状态码上：client 要么丢掉一条可复用连接，要么等一个永远不会来的关闭。前四种用
+`GET /health`（inline 作答，不经过队列）；最后一种必须走 `/generate`，因为
+`parse.keep_alive → QueuedTask::keep_alive → writer` 这段 carrier 只有排队路由会经过，
+少了它，把 `response_keep_alive` 恒置 true 的实现仍能通过全部 probe。
+
 pipelining leg 把 `POST /generate` + `GET /health` + `POST /generate` 三个请求写在
 **一次** `send` 里，再按 `Content-Length` 依次切出三个响应。判别力来自「三个帧都到达」
 本身：一个丢弃已读字节、或在回答前等待下一次 write 的实现根本送不出第二、三个响应。

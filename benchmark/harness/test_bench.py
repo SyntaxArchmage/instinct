@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 import server_bench  # noqa: E402
 import server_compare  # noqa: E402
+import server_parity  # noqa: E402
 
 
 def stats(median, mad=0.0, n=3):
@@ -217,7 +218,7 @@ def make_server_artifact(**overrides):
                     "prefill_cache_misses_delta": 0,
                     "prefill_cache_reused_tokens_delta": 64}
     artifact = {
-        "schema": "instinct-server-parity.v52",
+        "schema": "instinct-server-parity.v53",
         "created_at": "2026-10-30T00:00:00Z",
         "code": make_code(),
         "model": {"path": "model.gguf", "sha256": "d" * 64},
@@ -401,6 +402,18 @@ def make_server_artifact(**overrides):
                       "statuses": [200, 200, 200],
                       "stats": {"status": "pass",
                                 "requests_reused_delta": 2}},
+        "http_version": {
+            "status": "pass",
+            "cases": {
+                name: {"status": "pass",
+                       "expected": "keep-alive" if stays_open else "close",
+                       "http_status": 200,
+                       "connection": "keep-alive" if stays_open else "close",
+                       "reused_status": 200 if stays_open else None,
+                       "closed": None if stays_open else True}
+                for name, _, _, _, stays_open
+                in server_parity.HTTP_VERSION_CASES},
+        },
         "pipeline": {
             "status": "pass",
             "expected_order": ["generate", "health", "generate"],

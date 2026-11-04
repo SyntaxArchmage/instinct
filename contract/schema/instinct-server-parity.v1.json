@@ -13,7 +13,8 @@
     "disconnect", "abandon",
     "prefix_hit", "score_prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
-    "server_identity", "config_echo", "keepalive", "pipeline", "stream_frame",
+    "server_identity", "config_echo", "keepalive", "http_version", "pipeline",
+    "stream_frame",
     "live_snapshot",
     "rejection", "idle_reclaim", "pending_request", "chat", "interleaving",
     "mixed_traffic", "speculative_stats"
@@ -619,6 +620,33 @@
           }
         },
         "error": {"type": "string"}
+      }
+    },
+    "http_version": {
+      "type": "object",
+      "description": "Each HTTP version's default connection policy and its explicit override: the reply's own Connection header, and the consequence on the wire (a second request answered, or EOF after the first)",
+      "additionalProperties": false,
+      "required": ["status", "cases"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "cases": {
+          "type": "object",
+          "description": "One entry per version/override combination; the probe set is pinned by the harness's own test, so the keys are open here.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "expected"],
+            "properties": {
+              "status": {"$ref": "#/definitions/status"},
+              "expected": {"type": "string"},
+              "http_status": {"type": ["integer", "null"]},
+              "connection": {"type": ["string", "null"]},
+              "reused_status": {"type": ["integer", "null"]},
+              "closed": {"type": ["boolean", "null"]},
+              "error": {"type": "string"}
+            }
+          }
+        }
       }
     },
     "pipeline": {

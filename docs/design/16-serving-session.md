@@ -146,7 +146,16 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   带 `Content-Length`，否则 client 无法定位下一个请求；非 stream 的 `/generate`
   结束后 fd 会被同一条连接的下一个请求复用（task 的 writer 在 executor 线程
   drain，连接线程随即回到读循环）——`/generate` 与 `/score` 都是排队 task，两条路径
-  都必须如此。stream 响应固定 `Connection: close`，每响应用一条连接：SSE 没有
+  都必须如此。版本的默认策略和显式覆盖由 gate 的 `http_version` leg 用五种组合钉住
+  （1.0 默认 close、1.0 + `keep-alive`、1.1 默认复用、1.1 + `close`，以及一条
+  **排队路由**的 1.0 默认 close）：不只读响应头里的 `Connection`，还要验证后果——
+  声称复用就必须再答一个请求，声称关闭就必须在首个响应后读到 EOF。错误的一侧要么让
+  client 丢掉可复用连接，要么让它等一个永远不来的关闭，两者都不会体现在状态码上。
+  前四种发在 `/health` 上（handler 线程 inline 作答，只考 transport）；最后一种必须
+  发 `/generate`，因为 `parse.keep_alive → QueuedTask::keep_alive → writer` 这段
+  carrier 只有排队路由会经过——少了它，把 `response_keep_alive` 恒置 true 的实现
+  仍能通过全部 probe。stream 响应固定 `Connection: close`，
+  每响应用一条连接：SSE 没有
   `Content-Length`，唯一的定帧方式就是连接关闭，因此 gate 断言流响应的
   `Content-Type: text/event-stream`、无 `Content-Length`、`Connection: close`，
   且连接在最后一条 finish 事件之后结束、终态为 `completed`（token 流本身由

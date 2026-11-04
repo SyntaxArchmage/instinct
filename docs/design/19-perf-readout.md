@@ -169,7 +169,8 @@ I2 要求的跨边界数据不再靠自定义文本行。
     termination、timeout/score_timeout/group_timeout、speculative_timeout（serial
     driver 的取消路径）、disconnect/abandon、
     prefix_hit/score_prefix_hit（driver 与 serial acquisition 各自的前缀 adoption）、
-    telemetry、keepalive/pipeline（同一条连接上的复用与 pipelining 顺序）与
+    telemetry、keepalive/pipeline（同一条连接上的复用与 pipelining 顺序）、
+    http_version（1.0/1.1 的默认连接策略与显式覆盖，按响应头 + 二次请求/EOF 验证）与
     shutdown；`bench.py` 在写 `parity.json` 前与 `read_parity`（gate）时都按它校验，
     `record_run.py` 在入库前也校验一遍，所以 harness 的形状漂移不会以「看起来正常的
     嵌入对象」被静默存下来。

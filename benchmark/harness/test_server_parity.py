@@ -1754,6 +1754,80 @@ class KeepaliveProbeTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class HttpVersionProbeTest(unittest.TestCase):
+    # The contract, written out independently of HTTP_VERSION_CASES: a case
+    # dropping out or flipping its policy must fail this table, not just pass
+    # the probe against a fake server derived from the same constant.
+    CONTRACT = {
+        "http10-default": (b"HTTP/1.0", None, "close"),
+        "http10-keep-alive": (b"HTTP/1.0", b"keep-alive", "keep-alive"),
+        "http11-default": (b"HTTP/1.1", None, "keep-alive"),
+        "http11-close": (b"HTTP/1.1", b"close", "close"),
+        "generate-http10-default": (b"HTTP/1.0", None, "close"),
+    }
+
+    @staticmethod
+    def reply(connection):
+        return (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                b"Content-Length: 3\r\nConnection: " + connection +
+                b"\r\n\r\nok\n")
+
+    def run_probe(self, policies):
+        # One socket per case, in HTTP_VERSION_CASES order; FakeSocket returns
+        # EOF once its chunks are drained, which is the close case's check.
+        socks = []
+        for connection, stays_open in policies:
+            chunks = [self.reply(connection)]
+            if stays_open:
+                chunks.append(self.reply(b"close"))
+            socks.append(FakeSocket(chunks))
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               side_effect=socks):
+            return server_parity.http_version_probe(18181, 5.0)
+
+    def faithful(self):
+        return [(b"keep-alive" if stays_open else b"close", stays_open)
+                for *_, stays_open in server_parity.HTTP_VERSION_CASES]
+
+    def test_the_case_table_matches_the_published_contract(self):
+        published = {
+            name: (version, connection,
+                   "keep-alive" if stays_open else "close")
+            for name, _, version, connection, stays_open
+            in server_parity.HTTP_VERSION_CASES}
+        self.assertEqual(published, self.CONTRACT)
+
+    def test_each_version_keeps_its_policy_and_the_header_overrides_it(self):
+        result, passed = self.run_probe(self.faithful())
+        self.assertTrue(passed)
+        self.assertEqual(set(result["cases"]), set(self.CONTRACT))
+
+    def test_a_wrong_connection_header_fails(self):
+        # HTTP/1.0 without an explicit keep-alive must say close; claiming
+        # keep-alive is the client-visible half of the same mistake.
+        policies = self.faithful()
+        policies[0] = (b"keep-alive", False)
+        result, passed = self.run_probe(policies)
+        self.assertFalse(passed)
+        self.assertEqual(result["cases"]["http10-default"]["status"], "fail")
+
+    def test_a_connection_the_server_keeps_open_fails_the_close_case(self):
+        # The header says close but the socket stays open: a client that
+        # believes the header waits for an EOF that never comes.
+        policies = self.faithful()
+        policies[0] = (b"close", True)
+        result, passed = self.run_probe(policies)
+        self.assertFalse(passed)
+        self.assertFalse(result["cases"]["http10-default"]["closed"])
+
+    def test_a_closed_connection_that_should_have_been_reused_fails(self):
+        policies = self.faithful()
+        policies[1] = (b"keep-alive", False)  # HTTP/1.0 + keep-alive
+        result, passed = self.run_probe(policies)
+        self.assertFalse(passed)
+        self.assertEqual(result["cases"]["http10-keep-alive"]["status"], "fail")
+
+
 class KeepaliveStatsTest(unittest.TestCase):
     def test_reuse_delta_is_pinned(self):
         record, passed = server_parity.stats_record(
