@@ -29,7 +29,8 @@ namespace {
 
 HttpParseStatus parse(std::string_view buffer, HttpRequest* request,
                       std::string* error) {
-    return parse_http_request(buffer, 64 * 1024, 1 << 20, request, error);
+    return parse_http_request(buffer, instinct::frontend::kMaxHeaderBytes,
+                              1 << 20, request, error);
 }
 
 void check_valid_query() {
@@ -236,10 +237,29 @@ void check_request_framing() {
         CHECK(!error.empty());
     }
 
+    constexpr std::size_t kCap = instinct::frontend::kMaxHeaderBytes;
     error.clear();
     std::string large_header = "GET /health HTTP/1.1\r\nX: ";
-    large_header.append(64 * 1024, 'a');
+    large_header.append(kCap, 'a');
     CHECK(parse(large_header, &request, &error) == HttpParseStatus::TooLarge);
+    // At the cap with no terminator the head can no longer be completed, so
+    // the parser refuses instead of waiting for a byte that cannot help.
+    error.clear();
+    std::string head_at_cap(kCap, 'a');
+    CHECK(parse(head_at_cap, &request, &error) == HttpParseStatus::TooLarge);
+    // One byte short of the cap, an unterminated head is still only incomplete:
+    // the terminator could still arrive and end the head at the cap.
+    error.clear();
+    std::string head_below_cap(kCap - 1, 'a');
+    CHECK(parse(head_below_cap, &request, &error) ==
+          HttpParseStatus::Incomplete);
+    // A head that ends exactly at the cap is read and parsed.
+    error.clear();
+    std::string at_cap = "GET /health HTTP/1.1\r\nX-Pad: ";
+    at_cap.append(kCap - at_cap.size() - 4, 'a');
+    at_cap += "\r\n\r\n";
+    CHECK(parse(at_cap, &request, &error) == HttpParseStatus::Complete);
+    CHECK(request.path == "/health");
     error.clear();
     const std::string large_body =
         "POST /generate HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n";
@@ -316,6 +336,8 @@ void check_model_json() {
           "{\"context_length\":262144,\"vocab_size\":248320,"
           "\"eos_token\":248044,\"prefill_chunk\":128,"
           "\"backend\":\"cuda\",\"max_body_bytes\":2883584,"
+          "\"max_header_bytes\":" +
+              std::to_string(instinct::frontend::kMaxHeaderBytes) + ","
           "\"max_samples\":" + std::to_string(
               instinct::frontend::kMaxGenerateSamples) +
           ",\"max_score_continuations\":" + std::to_string(

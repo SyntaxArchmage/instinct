@@ -2284,8 +2284,12 @@ def advertised_caps(model: dict) -> tuple[dict, list[str]]:
     transport = positive_cap(model, "max_connections")
     executor = {"max_concurrency": positive_cap(model, "max_concurrency"),
                 "max_queued": positive_cap(model, "max_queued")}
-    return ({"transport": transport, "executor": executor},
-            malformed_caps({"max_connections": transport, **executor}))
+    # The head cap is transport too, but a fixed one rather than a configured
+    # one: it still belongs to this group because exceeding it refuses the
+    # socket's request rather than a request field.
+    frame = {"max_header_bytes": positive_cap(model, "max_header_bytes")}
+    return ({"transport": transport, "executor": executor, "frame": frame},
+            malformed_caps({"max_connections": transport, **executor, **frame}))
 
 
 def advertised_limits(model: dict) -> tuple[dict, list[str]]:
@@ -2866,23 +2870,19 @@ FRAMING_CASES = (
 )
 
 
-def framing_requests(port: int, timeout_s: float) -> list[dict]:
-    """The framing violations the parser must refuse, and close after.
+def raw_requests(port: int, timeout_s: float, cases) -> list[dict]:
+    """Send raw request bytes and record how the server answered each one.
 
-    Each request carries a complete body, so a parser that accepted the frame
-    would answer with something else instead of stalling. The reply is read to
-    the close, which is part of the contract: `read_http_reply` reports a
-    server that answered but kept the connection open as a timeout, status
-    null, with the reply it received.
+    `cases` is `(name, payload, expected status, expected message)`. The reply
+    is read to the close, which is part of the contract: `read_http_reply`
+    reports a server that answered but kept the connection open as a timeout,
+    status null, with the reply it received. A parse refusal is immediate like
+    the interim response, so the probes get the short deadline instead of the
+    request budget: a server that never closes fails in seconds, not minutes.
     """
-    # A parse refusal is immediate like the interim response, so it gets the
-    # same short deadline instead of the request budget: a server that answers
-    # 400 but leaves the connection open fails in seconds, not minutes.
     probe_timeout = min(timeout_s, PROBE_TIMEOUT_S, INTERIM_TIMEOUT_S)
     results = []
-    for name, headers, body, expected_error in FRAMING_CASES:
-        payload = (b"POST /generate HTTP/1.1\r\n"
-                   b"Host: 127.0.0.1\r\n" + headers + b"\r\n" + body)
+    for name, payload, expected, expected_error in cases:
         try:
             with contextlib.closing(socket.create_connection(
                     ("127.0.0.1", port), timeout=probe_timeout)) as sock:
@@ -2891,9 +2891,63 @@ def framing_requests(port: int, timeout_s: float) -> list[dict]:
         except OSError as error:
             status, text = None, transport_error(error)
         results.append({"name": name, "http_status": status,
-                        "expected": 400, "expected_error": expected_error,
+                        "expected": expected, "expected_error": expected_error,
                         "body": text})
     return results
+
+
+def framing_requests(port: int, timeout_s: float) -> list[dict]:
+    """The framing violations the parser must refuse, and close after.
+
+    Each request carries a complete body, so a parser that accepted the frame
+    would answer with something else instead of stalling.
+    """
+    return raw_requests(port, timeout_s, (
+        (name, b"POST /generate HTTP/1.1\r\nHost: 127.0.0.1\r\n" + headers
+         + b"\r\n" + body, 400, message)
+        for name, headers, body, message in FRAMING_CASES))
+
+
+# The head this probe pads out to whatever `max_header_bytes` advertises. It is
+# the health request with the keep-alive turned off (the reply is read to EOF)
+# and a padding header appended, so the cap is measured on the same request
+# line and host every other health probe uses.
+TOO_LARGE_HEAD = "request header too large"
+HEADER_PREFIX = HEALTH_REQUEST.replace(b"\r\n\r\n", b"\r\n") + (
+    b"Connection: close\r\nX-Pad: ")
+
+
+def padded_head(total: int) -> bytes:
+    """A GET /health head of exactly `total` bytes, terminator included."""
+    return HEADER_PREFIX + b"a" * (total - len(HEADER_PREFIX) - 4) + b"\r\n\r\n"
+
+
+def unterminated_head(total: int) -> bytes:
+    """`total` bytes of head with no terminator: it can never be completed."""
+    return HEADER_PREFIX + b"a" * (total - len(HEADER_PREFIX))
+
+
+def header_limit_requests(port: int, timeout_s: float,
+                          max_header_bytes: int) -> list[dict]:
+    """The header block's cap: a request at it is answered, over it is 413.
+
+    A server that grew lenient would answer an over-cap header; one that shrank
+    its cap would refuse a request it promises to read. Both are invisible to
+    an HTTP client library, which never sends headers anywhere near the cap, so
+    the probe sends raw bytes and is sized by what `/model` advertises.
+
+    The unterminated case is the one that used to stall: at the cap with no
+    `\\r\\n\\r\\n` the head cannot be completed, so the parser must refuse
+    instead of waiting for a byte that cannot help. Whether it does is decided
+    per TCP segment for the complete over-cap head, so only this case pins it.
+    """
+    return raw_requests(port, timeout_s, (
+        ("header-at-cap", padded_head(max_header_bytes), 200,
+         HEALTH_BODY.decode()),
+        ("header-over-cap", padded_head(max_header_bytes + 1), 413,
+         TOO_LARGE_HEAD),
+        ("header-unterminated-at-cap", unterminated_head(max_header_bytes), 413,
+         TOO_LARGE_HEAD)))
 
 
 def large_prompt_probe(port: int, context_length: int,
@@ -3328,6 +3382,7 @@ def main(argv=None) -> int:
             vocab = int(model_info["vocab_size"])
             context_length = int(model_info["context_length"])
             max_body_bytes = int(model_info["max_body_bytes"])
+            max_header_bytes = caps["frame"]["max_header_bytes"]
             idle_timeout_ms = int(model_info["idle_timeout_ms"])
             chat_result, chat_passed = evaluate_chat_tokens(
                 model_info.get("chat"), vocab)
@@ -3445,11 +3500,14 @@ def main(argv=None) -> int:
             body_limits = body_limit_requests(port, max_body_bytes,
                                               args.request_timeout_s)
             framing = framing_requests(port, args.request_timeout_s)
+            header_limits = header_limit_requests(port, args.request_timeout_s,
+                                                  max_header_bytes)
             large_prompt = large_prompt_probe(port, context_length,
                                               args.request_timeout_s)
             error_result, error_passed = evaluate_errors(
                 error_requests(port, args.request_timeout_s, vocab,
-                               context_length, limits) + body_limits + framing)
+                               context_length, limits) + body_limits + framing
+                + header_limits)
             if large_prompt is not None:
                 error_passed = (error_passed
                                 and large_prompt["status"] == "pass")
@@ -3817,7 +3875,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v51",
+            "schema": "instinct-server-parity.v52",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -3970,6 +4028,10 @@ def main(argv=None) -> int:
     print(f"  body_limit: cap {max_body_bytes} (legacy {LEGACY_BODY_CAP}) "
           f"over={body_limits[0]['http_status']} "
           f"at={body_limits[1]['http_status']}")
+    print(f"  header_limit: cap {max_header_bytes} "
+          f"at={header_limits[0]['http_status']} "
+          f"over={header_limits[1]['http_status']} "
+          f"unterminated={header_limits[2]['http_status']}")
     if large_prompt is not None:
         print(f"  large_prompt: {large_prompt['body_bytes']} bytes "
               f"{large_prompt['prompt_tokens']} tokens "

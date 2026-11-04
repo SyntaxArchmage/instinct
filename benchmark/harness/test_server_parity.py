@@ -1517,6 +1517,86 @@ class FramingRequestsTest(unittest.TestCase):
         self.assertIn("duplicate Content-Length", results[0]["body"])
 
 
+class HeaderLimitRequestsTest(unittest.TestCase):
+    OK = (200, b"ok\n")
+    REFUSED = (413, b"request header too large\n")
+
+    def run_probe(self, replies, cap=65536):
+        # `replies` is one (status, body) per probe, in the order the probes run:
+        # at-cap, over-cap, unterminated-at-cap. A None status means the server
+        # never answered and the connection closed.
+        socks = [FakeSocket([] if status is None
+                            else [b"HTTP/1.1 %d X\r\n\r\n" % status, body])
+                 for (status, body) in replies]
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               side_effect=socks):
+            return (server_parity.header_limit_requests(18181, 5.0, cap),
+                    socks)
+
+    def test_the_cap_is_probed_at_and_over(self):
+        results, socks = self.run_probe(
+            [self.OK, self.REFUSED, self.REFUSED])
+        self.assertEqual([len(sock.sent) for sock in socks],
+                         [65536, 65537, 65536])
+        # The third probe is the same head with no terminator at all, exactly
+        # at the cap -- the state that used to wait for a byte that never helps.
+        self.assertFalse(socks[2].sent.endswith(b"\r\n\r\n"))
+        _, passed = server_parity.evaluate_errors(results)
+        self.assertTrue(passed)
+
+    def test_the_probe_pads_the_standard_health_request(self):
+        # The cap is measured on the same request line and host as every other
+        # health probe, with keep-alive off so the reply ends at the close.
+        _, socks = self.run_probe([self.OK, self.REFUSED, self.REFUSED])
+        self.assertTrue(socks[0].sent.startswith(server_parity.HEALTH_REQUEST
+                                                 .split(b"\r\n")[0] + b"\r\n"))
+        self.assertIn(b"Connection: close\r\n", socks[0].sent)
+        self.assertIn(b"X-Pad: ", socks[0].sent)
+
+    def test_the_at_cap_answer_is_the_health_body(self):
+        # A 200 whose body is something else is not the health answer the cap
+        # probe promises.
+        results, _ = self.run_probe(
+            [(200, b"broken\n"), self.REFUSED, self.REFUSED])
+        case, passed = server_parity.evaluate_errors(results)
+        self.assertFalse(passed)
+        self.assertEqual(case["cases"]["header-at-cap"]["status"], "fail")
+
+    def test_an_unterminated_cap_head_is_refused_not_waited_on(self):
+        # A parser that keeps waiting for the terminator times out instead of
+        # answering; the probe's short deadline turns that into a failed case.
+        results, _ = self.run_probe([self.OK, self.REFUSED, (None, b"")])
+        case, passed = server_parity.evaluate_errors(results)
+        self.assertFalse(passed)
+        self.assertEqual(case["cases"]["header-unterminated-at-cap"]["status"],
+                         "fail")
+
+    def test_the_probe_follows_the_advertised_cap(self):
+        # A server that advertises a different cap is probed at that value;
+        # the harness keeps no copy of the constant.
+        results, socks = self.run_probe(
+            [self.OK, self.REFUSED, self.REFUSED], cap=8192)
+        self.assertEqual([len(sock.sent) for sock in socks],
+                         [8192, 8193, 8192])
+        _, passed = server_parity.evaluate_errors(results)
+        self.assertTrue(passed)
+
+    def test_a_lenient_server_fails_the_over_cap_probe(self):
+        results, _ = self.run_probe([self.OK, self.OK, self.OK])
+        case, passed = server_parity.evaluate_errors(results)
+        self.assertFalse(passed)
+        self.assertEqual(case["cases"]["header-over-cap"]["status"], "fail")
+
+    def test_the_probe_uses_the_short_parse_budget(self):
+        # A parse answer is immediate; a stalled read must fail in seconds
+        # rather than consuming the request budget.
+        with mock.patch.object(server_parity.socket, "create_connection",
+                               return_value=FakeSocket([])) as connect:
+            server_parity.header_limit_requests(18181, 600.0, 65536)
+        self.assertEqual(connect.call_args.kwargs["timeout"],
+                         server_parity.INTERIM_TIMEOUT_S)
+
+
 class LargePromptProbeTest(unittest.TestCase):
     def test_admitted_prompt_passes(self):
         with mock.patch.object(bench, "http_request",
@@ -1744,19 +1824,23 @@ class LiveSnapshotProbeTest(unittest.TestCase):
 
 
 class AdvertisedCapsTest(unittest.TestCase):
-    MODEL = {"max_connections": 128, "max_concurrency": 1, "max_queued": 16}
+    MODEL = {"max_connections": 128, "max_concurrency": 1, "max_queued": 16,
+             "max_header_bytes": 65536}
 
-    def test_transport_and_executor_shape_are_split(self):
+    def test_transport_executor_and_frame_are_split(self):
         caps, errors = server_parity.advertised_caps(self.MODEL)
         self.assertEqual(errors, [])
         self.assertEqual(caps, {"transport": 128,
                                 "executor": {"max_concurrency": 1,
-                                             "max_queued": 16}})
+                                             "max_queued": 16},
+                                "frame": {"max_header_bytes": 65536}})
 
     def test_malformed_caps_are_reported_not_fatal(self):
-        model = dict(self.MODEL, max_queued=None, max_concurrency=True)
-        _, errors = server_parity.advertised_caps(model)
-        self.assertEqual(len(errors), 2)
+        model = dict(self.MODEL, max_queued=None, max_concurrency=True,
+                     max_header_bytes="64k")
+        caps, errors = server_parity.advertised_caps(model)
+        self.assertEqual(len(errors), 3)
+        self.assertIsNone(caps["frame"]["max_header_bytes"])
 
 
 class ConfigEchoTest(unittest.TestCase):

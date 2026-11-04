@@ -117,7 +117,7 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   为空时（包括 `/generate?`）作为 query string 使用（`Content-Length` 界定），target
   带非空 query 时 query 优先、body 仍被消费。该规则由 `generate_query_text` 与 framing
   一起放在 `frontend/http.h`：request line + header 以 CRLF 分行、header 不折行、
-  `Content-Length` 至多一个；chunked `Transfer-Encoding` 不支持（400）。上限 header
+  `Content-Length` 至多一个；chunked `Transfer-Encoding` 不支持（400）。header 上限
   64 KiB；body 上限**跟随模型**：`request_body_limit(vocab_size, context_length)` =
   一个能填满 context 的十进制 token 列表（`context_length × (位数+1)`）+ 1 MiB slack，
   因此 client 依 `/model` 能把 context 允许的最长 prompt 一次发完（固定的 1 MiB 会把
@@ -129,7 +129,19 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   server parity gate 在 cap+1 上断言 413、在 cap 上断言已进入 token 解析，
   并断言超过旧 1 MiB 的 prompt 仍被接受。gate 对三类 framing 违例（重复
   `Content-Length`、chunked `Transfer-Encoding`、折行 header）各用原始字节发一次，
-  断言 400、对应的错误文本，以及读到 EOF 证明连接已关闭。
+  断言 400、对应的错误文本，以及读到 EOF 证明连接已关闭。header 上限是固定
+  transport 常量 `frontend::kMaxHeaderBytes`（64 KiB，含结尾 `\r\n\r\n`），和
+  `max_body_bytes` 一样由 `/model` 的 `max_header_bytes` 回报（直接 emit 该常量，
+  不经过 `ModelInfo`，所以 advertise 的值不可能与 parser 执行的值分叉），gate 用
+  **读回的值**在它两侧各发一次原始请求：head 恰好在该上限必须被读取并应答，
+  多 1 byte 必须 413 `request header too large`；另外再发一次**恰好 cap 且没有
+  terminator** 的 head，必须在同一个短 deadline 内被 413 拒绝。未收到 terminator
+  时，buffer 已达 cap 即拒绝——此时任何后续字节都无法使 head 在 cap 内完结，继续等
+  只会拖到 socket timeout；带完整 terminator 的 over-cap head 是否命中这条分支取决于
+  TCP 分段，所以只有这条无 terminator 的 probe 能钉住它。带着未读数据 `close()` 会让 kernel 发 RST，client 会在读到响应之前就收到
+  transport error，所以**每个** owned connection 都由 `close_gracefully` 关闭：先
+  `shutdown(SHUT_WR)` 再在 100 ms 内读掉残留字节；队列本就为空时 `poll(0, 0)` 直接
+  返回，正常路径没有等待。
 - HTTP/1.1 默认 keep-alive（`HTTP/1.0` 需显式请求）。同一连接上的每个响应都必须
   带 `Content-Length`，否则 client 无法定位下一个请求；非 stream 的 `/generate`
   结束后 fd 会被同一条连接的下一个请求复用（task 的 writer 在 executor 线程
@@ -215,7 +227,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   `context_length`（prompt + max_new_tokens 的上限）、`vocab_size`（token ID 上界）、
   `eos_token`（未传 `eos` 时的默认值，-1 表示不设 EOS）、`prefill_chunk`（server 实际
   使用的分块，决定取消/超时粒度）、`backend`（`cpu` / `cuda`）、`max_body_bytes`（请求
-  body 上限，见下文 framing 契约；长 prompt 是否能一次发完取决于它）；三个 per-request
+  body 上限，见下文 framing 契约；长 prompt 是否能一次发完取决于它）、
+  `max_header_bytes`（head 上限，含 terminator；固定 transport 常量，缘由见上文
+  framing 契约）；三个 per-request
   校验上限：`max_samples`（`n` 的上界，超出即 400 `invalid n`）、
   `max_score_continuations`（batch `/score` 的 candidate 上界）与
   `max_timeout_ms`（`timeout_ms` 的上界，超出即 400）；以及
@@ -602,6 +616,9 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - `position()` 由 Session 自己维护：prefill 加 seq，成功 decode 加 1；EOS、stop token
   或 max_new_tokens 结束时最后采样的 token 没有 decode，因此比 prompt+generated 少 1。
 - 只支持 token-ID；tokenizer/chat template 接入前，外部客户端不能直接给文本。
+- head 上限固定 64 KiB，不随模型推导（body 上限才随模型）。代价是一个把长 token
+  列表放进 GET query 而非 POST body 的客户端会先撞 head 上限；收益是解析器有一块
+  确定的缓冲预算，不随 context 增长，且该值与 `/model` 回报的是同一个常量。
 - LRU prompt cache（总 token budget 默认 32768，entry 上限默认 8）覆盖 n=1
   stream/non-stream、speculative、`/score` 与 n>1 non-stream，均含前缀扩展：prefix hit 只
   prefill suffix 并把 extended prompt 写回（额外一次 clone），n>1 每个 sample 仍各自

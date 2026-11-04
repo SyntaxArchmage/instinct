@@ -140,7 +140,11 @@ inline HttpParseStatus parse_http_request(std::string_view buffer,
     request->bytes_needed = 0;
     const std::size_t header_end = buffer.find("\r\n\r\n");
     if (header_end == std::string_view::npos) {
-        if (buffer.size() > max_header_bytes) {
+        // No terminator yet: the head can still arrive only while it still
+        // fits. Every terminator ending at or before the cap would already be
+        // inside `buffer`, so at the cap with none found no further byte can
+        // complete the head -- waiting would stall until the socket timeout.
+        if (buffer.size() >= max_header_bytes) {
             return fail(HttpParseStatus::TooLarge, "request header too large");
         }
         return HttpParseStatus::Incomplete;
@@ -396,8 +400,8 @@ inline void append_json_string_or_null(std::string& out,
 // bounds, the default EOS, the prefill chunk, whether the checkpoint carries an
 // MTP draft head, the backend, the chat turn delimiters, the request body limit
 // a long prompt has to fit (derived from the same two bounds, so it is not
-// stored), the per-request validation limits, and the transport capacity that
-// answers 503 rather than accepting. Tokenizer and
+// stored), the fixed head cap, the per-request validation limits, and the
+// capacity that answers 503 rather than accepting. Tokenizer and
 // chat template are absent while tokenizer support is blocked. `serve()` fills
 // this once at startup and serializes it once.
 struct ModelInfo {
@@ -442,6 +446,7 @@ inline std::string json_model_info(const ModelInfo& info) {
     http_detail::append_json_uint(
         out, "max_body_bytes",
         request_body_limit(info.vocab_size, info.context_length));
+    http_detail::append_json_uint(out, "max_header_bytes", kMaxHeaderBytes);
     http_detail::append_json_uint(out, "max_samples",
                                   static_cast<std::uint64_t>(kMaxGenerateSamples));
     http_detail::append_json_uint(

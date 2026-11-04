@@ -120,7 +120,7 @@
         "status": {"$ref": "#/definitions/status"},
         "cases": {
           "type": "object",
-          "description": "One entry per rejection probe; the probe set is pinned by the harness's own test, so the keys are open here.",
+          "description": "One entry per error-contract probe, including the at-cap probes that must be answered; the probe set is pinned by the harness's own test, so the keys are open here.",
           "additionalProperties": {
             "type": "object",
             "additionalProperties": false,

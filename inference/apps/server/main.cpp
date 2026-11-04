@@ -101,7 +101,6 @@ void on_stop_signal(int) {
     }
 }
 
-constexpr std::size_t kMaxHeaderBytes = 64 * 1024;
 // The body limit follows the model (request_body_limit): one token list that
 // fills its context has to fit, so this is not a fixed transport constant.
 // Compact the connection buffer once its consumed prefix crosses this size.
@@ -200,6 +199,42 @@ bool send_response(int fd, int status, const char* content_type, std::string_vie
 
 void send_error(int fd, int status, std::string_view message, bool keep_alive = false) {
     (void)send_all(fd, make_error(status, message, keep_alive));
+}
+
+// How long a close may spend reading out a peer that is still mid-send.
+// Smaller than the keep-alive idle timeout, which already parks a thread per
+// connection for far longer, so this window adds no new capacity bound.
+constexpr int kCloseDrainMs = 100;
+
+// Half-close, read out what the peer had already sent, then close.
+//
+// `close()` on a socket with unread bytes queued makes the kernel send RST
+// instead of FIN, and a client that gets RST loses the response it was about to
+// read -- a refusal then reaches it as a transport error instead of a 413. That
+// is exactly the state a refused request leaves behind: the peer sent its whole
+// head before it started reading. Every close of an owned connection goes
+// through here, so no response path has to remember it. The shutdown tells the
+// peer to stop, and the peer's FIN ends the drain at once; only a peer that is
+// still sending has to be waited on, so the wait is bounded.
+void close_gracefully(int fd) {
+    (void)shutdown(fd, SHUT_WR);
+    pollfd pending{fd, POLLIN, 0};
+    if (poll(&pending, 1, 0) <= 0) {  // nothing queued: no RST to avoid
+        (void)close(fd);
+        return;
+    }
+    const auto deadline = std::chrono::steady_clock::now()
+                          + std::chrono::milliseconds(kCloseDrainMs);
+    char sink[4096];
+    while (true) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) break;
+        pollfd ready{fd, POLLIN, 0};
+        if (poll(&ready, 1, static_cast<int>(left)) <= 0) break;
+        if (recv(fd, sink, sizeof sink, 0) <= 0) break;
+    }
+    (void)close(fd);
 }
 
 // Counters exposed by GET /stats and GET /metrics. requests/queue_* count tasks; generation and
@@ -1614,7 +1649,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
 class ClientConnection {
 public:
     explicit ClientConnection(int fd) : fd_(fd) {}
-    ~ClientConnection() { (void)close(fd_); }
+    ~ClientConnection() { close_gracefully(fd_); }
     ClientConnection(const ClientConnection&) = delete;
     ClientConnection& operator=(const ClientConnection&) = delete;
 
@@ -1735,7 +1770,8 @@ void handle_client(ClientConnection& client, const ModelT& model,
             return std::string_view(buffer).substr(offset);
         };
         auto status = instinct::frontend::parse_http_request(
-            pending(), kMaxHeaderBytes, max_body_bytes, &request, &error);
+            pending(), instinct::frontend::kMaxHeaderBytes, max_body_bytes,
+            &request, &error);
         // A client that sent `Expect: 100-continue` waits for the interim
         // response before uploading; answering it is what keeps a large body
         // from stalling for a full second. The parser reports the expectation
@@ -1767,7 +1803,8 @@ void handle_client(ClientConnection& client, const ModelT& model,
             if (request.bytes_needed == 0 ||
                 instinct::frontend::request_frame_complete(request, pending())) {
                 status = instinct::frontend::parse_http_request(
-                    pending(), kMaxHeaderBytes, max_body_bytes, &request, &error);
+                    pending(), instinct::frontend::kMaxHeaderBytes,
+                    max_body_bytes, &request, &error);
             }
         }
         if (status == instinct::frontend::HttpParseStatus::ExpectationFailed) {
@@ -2065,7 +2102,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
             (void)setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout,
                              sizeof timeout);
             send_error(client, 503, "too many connections");
-            close(client);
+            close_gracefully(client);
             continue;
         }
         try {

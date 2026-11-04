@@ -440,7 +440,12 @@ body 必须进入 token 解析（→ 400 `invalid tokens`），另外单独发�
 `finish_reason=cancelled`——即「依 `/model` 能把 context 允许的最长 prompt 一次发完」
 在 gate 上成立。请求 framing 也是 error contract 的一部分：重复 `Content-Length`、
 `Transfer-Encoding: chunked`、折行 header 三种原始请求各自断言 400 + 对应错误文本，
-并读到 EOF 证明连接已关闭。`/model` 的 `build` block（`commit` / `dirty`）断言与 harness 对该 binary 文件本身
+并读到 EOF 证明连接已关闭；header 上限（`/model` 的 `max_header_bytes`）两侧各发一次
+原始请求——恰好在该上限必须被应答，多 1 byte 必须 413 `request header too large`；
+再来一次恰好 cap、但没有 terminator 的 head，必须同样 413（否则 server 会等到
+socket timeout）。被拒绝的流必须能被 client 读到响应再收到 EOF（缘由见
+[16](../docs/design/16-serving-session.md) 的 framing 契约）。
+`/model` 的 `build` block（`commit` / `dirty`）断言与 harness 对该 binary 文件本身
 测得的 `server_build` 一致——外部 client 无法看到 server 的 binary，这是唯一能从 HTTP 侧确认
 「这个 commit 在服务」的信号。chat leg 断言 `/model.chat` 的 `im_start_token` / `im_end_token` 落在
 `[0, vocab_size)` 内且互不相等（-1 表示该模型无 chat 面，必须成对）——放不进 vocab

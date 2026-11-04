@@ -240,7 +240,8 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   非法参数的 400；每个 case 同时断言 status 与 error message，响应体写入
   readout，probe 用 10 s 短 timeout，拒绝发生在 admission 前、不影响 cache
   counters。其中 framing 违例（规则见 [16](16-serving-session.md)）只能用原始
-  字节发送，并额外断言连接关闭。两组确定性 logit-processor 控制（`temperature=1` + `top_k=1`）
+  字节发送，并额外断言连接关闭；header 上限两侧（`max_header_bytes` 与 +1，值由
+  `/model` 回报）同理。两组确定性 logit-processor 控制（`temperature=1` + `top_k=1`）
   覆盖 samples leg 排除的路径：以 greedy 首 token 为 forced，
   `logit_bias=<forced>:1000` 必须让两个采样 token 都是 forced；再加
   `penalty_last_n=1&penalty_repeat=1e6` 后第二个 token 必须回到 greedy 的自然

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -13,6 +14,12 @@ inline constexpr int kMaxGenerateSamples = 16;
 inline constexpr int kMaxScoreContinuations = 16;
 // Upper bound on request-level timeouts (24 hours); 0 disables.
 inline constexpr int kMaxTimeoutMs = 86400000;
+// The request-head cap, terminator included. Fixed for the transport rather
+// than derived from the model: the parser needs one bounded buffer whatever the
+// context length, and a client reads the number from /model instead of guessing
+// it. It bounds the head only -- a token list belongs in a POST body, which is
+// capped separately by request_body_limit.
+inline constexpr std::size_t kMaxHeaderBytes = 64 * 1024;
 
 struct SamplingParams {
     float temperature = 1.0f;
