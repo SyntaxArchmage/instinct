@@ -16,6 +16,7 @@
 | `harness/bench.py` | 单文件 stdlib readout：run / accept / gate / report / parity |
 | `harness/server_bench.py` | exploratory HTTP server readout（generate/score、stream/TTFT、MTP、cache sweep、timing/rate） |
 | `harness/server_matrix.sh` | 用 `server_bench.py` 一次跑一组 serving-mode 场景（json/stream/group/speculative/score，可选并发） |
+| `harness/server_matrix_report.py` | 把 matrix artifacts 按 set/scenario/cache 汇总成一张跨模型对比表 |
 | `harness/server_compare.py` | exploratory server parity/throughput vs `llama-server`（token-ID、greedy） |
 | `harness/server_parity.py` | CI gate：server `/generate`（JSON/SSE/speculative±SSE）与 `/score` 对 CLI raw dump 的 parity |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
@@ -328,7 +329,15 @@ interleaved executor；否则只有顺序请求（`CONCURRENCY = 0`）或 FIFO �
 prefill/cache 段，换取 per-mode 的 cache 对照）。`<prefix>.meta.json` 只记录 set-level
 knobs 与 `running`/`complete`/`failed` 状态（含信号中断），partial 矩阵不会被误读成
 完整数据；生效的尺寸、cache 档位与请求形状以各 artifact 为准，env 见脚本头部。它不是
-baseline（没有 committed 期望值）。mixed traffic（generate 与 score 同时排队）用该脚本
+baseline（没有 committed 期望值）。`benchmark/harness/server_matrix_report.py
+<prefix.meta.json> ...` 把一组（可跨模型/commit 的）矩阵 artifact 汇总成一张表：每行是
+一个 (set, scenario, cache variant)，`set` 带模型名，`commit` 列给短 sha（dirty 以 `+`
+标记）；rate 列按 `RATE_METRICS` 的 label 区分 `decode:`（tokens/s）与 `scored-fwd:`
+（forward rows/s），per-tag 中位数保留为 `tag=value`；burst 列只出现在该 scenario 的
+第一个 variant 行（burst 是 cold workload，与该 variant 的 cache 配置无关），给出
+req/s、queue、ITL 与 `continuations_per_s`。非 complete 的 set、complete 但缺 artifact
+的 set，以及跨 set workload shape 不一致都会打 warning。mixed traffic（generate 与
+score 同时排队）用该脚本
 表达不了：gate 的 `mixed_traffic` leg 只保正确性，mixed 的 throughput/queueing 仍无
 readout。
 

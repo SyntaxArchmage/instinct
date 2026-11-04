@@ -34,6 +34,8 @@ DEFAULT_HOT_PROMPTS = 4
 # leg's prefix cache and turn a cold prefill into a partial one.
 BURST_PROMPT_START = 200000
 CACHE_TAGS = ("hit", "prefix", "miss", "uncached", "ineligible")
+# The exploratory readout's schema id; the matrix report reads the same id.
+READOUT_SCHEMA = "instinct-server-readout.v3"
 # Cache-skipped samples are pure prompt prefill; a miss is dominated by the
 # fill but still includes clone/store, so its rate is a lower bound.
 PREFILL_RATE_TAGS = ("miss", "uncached", "ineligible")
@@ -814,7 +816,7 @@ def main(argv=None) -> int:
                 "continuation_tokens": args.continuation_tokens,
             }
         result = {
-            "schema": "instinct-server-readout.v3",
+            "schema": READOUT_SCHEMA,
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
