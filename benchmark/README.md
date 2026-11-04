@@ -164,7 +164,8 @@ variant 按 cache tag 对**每请求**的中位数做 median/MAD（`{tag}_itl_ms
 请求数），与其它 per-tag 统计同口径。ITL 是 client 观测值（含 SSE write/read 与调度），
 不等于 server 侧 decode time；`--speculative` 一次 verify 连发两个 token，arrival gap
 测到的是 emission cadence，因此不记录（step-level 看 sample 里的
-`predicted_ms/decode_steps`）。burst leg 只保留 wall/TTFT/queue，丢弃逐 token 时钟。两条 leg 都发 `eos=-1`，所以每条 generate response 必须
+`predicted_ms/decode_steps`）。burst leg 的流式样本也记录每请求 ITL 中位数并汇总进
+burst summary 的 `itl_ms`（JSON burst 无时钟，n=0）；burst 不保留逐 token 时钟本身。两条 leg 都发 `eos=-1`，所以每条 generate response 必须
 恰好跑满 `max_new_tokens × n`（timings 的 `predicted_n`），stream 的 finish 还必须是
 `max_tokens`，否则该 sample 描述的是另一个 workload。burst 的 TTFT 见下面的
 concurrent leg 段。
@@ -188,7 +189,11 @@ serial driver，并发只会测到排队）；可与 `--stream` 同用（specula
 `/stats` 观察到的峰值 `queue_depth`、`active`、`active > 1` 的样本数。`--stream` 时
 burst 走 SSE，因此多记一项 burst **TTFT**（`ttft_s`，`median/MAD/n`；JSON burst 无
 到达时钟，记 `n=0` 而不是编一个数——但它是 client 侧到达时钟，多个 SSE 线程共享 GIL，
-与顺序 leg 的 `{tag}_ttft_ms` 只宜同 transport 内比较）。每条 burst reply 的 token 数
+与顺序 leg 的 `{tag}_ttft_ms` 只宜同 transport 内比较）。同一 transport 下每个 burst
+sample 还记录请求内 arrival-gap ITL 中位数，burst summary 汇总为 `itl_ms`（每请求
+一个观测，`median/MAD/n`；JSON burst `n=0`）。它测的是 N 个请求排队/交错期间该请求的
+token 到达节奏，不是 server 侧 decode time；与 TTFT 一样，只在相同 `--concurrency`
+与 transport 下可比。每条 burst reply 的 token 数
 必须等于该请求的预算，否则该 burst 描述的是另一个 workload。预算按 **result** 校验：
 plain 请求 1 条 `max_new_tokens`，`n > 1` 的 group 必须回 `n` 条、每条 `max_new_tokens`
 （`bench.request_results` 同时认单 result 与 `results` 两种 shape；只比总和会让"少一条

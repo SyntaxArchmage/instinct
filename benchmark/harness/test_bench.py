@@ -1796,8 +1796,8 @@ class SummarizeBurstTest(unittest.TestCase):
                   "source": "stats"}
 
     @staticmethod
-    def sample(queue_ms, wall_s, streams=None):
-        return {"queue_ms": queue_ms, "wall_s": wall_s,
+    def sample(queue_ms, wall_s, streams=None, itl_ms=None):
+        return {"queue_ms": queue_ms, "wall_s": wall_s, "itl_ms": itl_ms,
                 "streams": [[1]] if streams is None else streams}
 
     def test_counts_the_queueing_the_client_saw(self):
@@ -1811,9 +1811,19 @@ class SummarizeBurstTest(unittest.TestCase):
         self.assertEqual(summary["burst_wall_s"], 12.0)
         self.assertEqual(summary["requests_per_s"], 0.25)
         self.assertEqual(summary["peak_queue_depth"], 2)
+        # A JSON burst carries no arrival clock; the key stays with n=0.
+        self.assertEqual(summary["itl_ms"], {"median": None, "mad": None,
+                                             "n": 0})
         # A single executor never runs two tasks at once; overlap is what
         # continuous batching would introduce, so it must stay 0.
         self.assertEqual(summary["overlap_samples"], 0)
+
+    def test_a_streamed_burst_pools_one_itl_per_request(self):
+        summary = server_bench.summarize_burst(bench.BurstResult(
+            [self.sample(0.0, 1.0, itl_ms=12.0),
+             self.sample(0.0, 1.0, itl_ms=18.0)], 2.0, self.NO_OVERLAP), 1, 1)
+        self.assertEqual(summary["itl_ms"]["median"], 15.0)
+        self.assertEqual(summary["itl_ms"]["n"], 2)
 
     def test_reports_overlap_when_active_exceeds_one(self):
         peaks = dict(self.NO_OVERLAP, max_active=2, overlap=1)
@@ -1895,12 +1905,18 @@ class BurstClientTest(unittest.TestCase):
 
     def test_the_stream_client_carries_its_arrival_clock(self):
         streamed = bench.StreamResult(
-            0.5, 0.1, [1, 2], "max_tokens", {"queue_ms": 3.0})
-        with mock.patch.object(bench, "instinct_stream",
-                               return_value=streamed):
+            0.5, 0.1, [1, 2], "max_tokens", {"queue_ms": 3.0},
+            token_times=(0.1, 0.3))
+        with mock.patch.object(bench, "instinct_stream", autospec=True,
+                               return_value=streamed) as stream:
             sample = bench.burst_stream_sample("http://x/generate", 5.0, b"")
-        self.assertEqual(sample, {"wall_s": 0.5, "ttft_s": 0.1, "queue_ms": 3.0,
-                                  "streams": [[1, 2]]})
+        # The call shape is part of the seam: a bare Mock would accept a
+        # keyword instinct_stream no longer takes.
+        stream.assert_called_once_with("http://x/generate", 5.0, b"")
+        itl_ms = sample.pop("itl_ms")
+        self.assertEqual(sample, {"wall_s": 0.5, "ttft_s": 0.1,
+                                  "queue_ms": 3.0, "streams": [[1, 2]]})
+        self.assertAlmostEqual(itl_ms, 200.0)
 
 
 class StreamClockTest(unittest.TestCase):

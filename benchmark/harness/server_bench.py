@@ -14,7 +14,6 @@ Example:
 from __future__ import annotations
 
 import argparse
-import itertools
 import sys
 import time
 from pathlib import Path
@@ -241,8 +240,13 @@ def burst_tokens(base: int, count: int) -> list[tuple[str, int]]:
 
 def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
                     samples: int) -> dict:
-    """The server readout's additions to the shared burst measurement: the
-    queueing decomposition, which only the engine reports.
+    """The server readout's additions to the shared burst measurement.
+
+    The queueing decomposition is engine-only, and the per-request ITL stays
+    here rather than in `bench.burst_summary`: server_compare validates its
+    (JSON-only) burst against a closed schema, where the field would always be
+    n=0. Only the per-request median is kept, matching the sequential leg; the
+    within-request jitter is not part of this exploratory readout.
 
     The burst replays the sequential workload, so a reply that did not spend
     the whole budget would silently lower wall, TTFT and req/s; it is refused
@@ -259,6 +263,10 @@ def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
     queue_ms = [sample["queue_ms"] for sample in result.samples]
     return {
         **bench.burst_summary(result),
+        # One observation per request, like the sequential stream readout.
+        # A JSON burst carries none; median_mad then reports n=0.
+        "itl_ms": bench.median_mad([sample.get("itl_ms")
+                                    for sample in result.samples]),
         "queue_ms": bench.median_mad(queue_ms),
         "max_queue_ms": max(queue_ms),
         "queued": sum(1 for value in queue_ms if value > 0),
@@ -367,9 +375,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                 # gap measures emission cadence, not decode latency; the
                 # server-side predicted_ms/decode_steps is the step figure.
                 itl_gaps_ms = ([] if args.speculative else
-                               [(later - earlier) * 1000.0
-                                for earlier, later in itertools.pairwise(
-                                    streamed.token_times)])
+                               bench.token_gaps_ms(streamed.token_times))
                 # EOS is disabled, so a completed request spends the whole
                 # budget; anything else would price a different workload.
                 if (streamed.finish_reason != "max_tokens"
@@ -535,6 +541,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                 **summarize_burst(result, args.max_new_tokens, args.n),
                 "samples": [{"wall_s": sample["wall_s"],
                              "ttft_s": sample.get("ttft_s"),
+                             "itl_ms": sample.get("itl_ms"),
                              "queue_ms": sample["queue_ms"]}
                             for sample in result.samples]}
             total = read_stats(port)["requests"] - initial["requests"]
@@ -837,12 +844,16 @@ def main(argv=None) -> int:
                 if burst["ttft_s"]["median"] is not None:
                     ttft = (f" ttft median="
                             f"{fmt(burst['ttft_s'], '.1f', 's')}")
+                itl = ""
+                if burst["itl_ms"]["median"] is not None:
+                    itl = (f" itl median="
+                           f"{fmt(burst['itl_ms'], '.1f', 'ms')}")
                 print(f"    concurrent: {burst['requests']} at once, "
                       f"wall median={fmt(burst['wall_s'], '.2f')} "
                       f"burst wall={burst['burst_wall_s']:.2f}s ({rate}), "
                       f"queue median={fmt(burst['queue_ms'], '.1f', 'ms')} "
                       f"max={burst['max_queue_ms']:.1f}ms"
-                      f"{ttft} (peak depth {burst['peak_queue_depth']}, "
+                      f"{ttft}{itl} (peak depth {burst['peak_queue_depth']}, "
                       f"peak active {burst['peak_active']}, active>1 in "
                       f"{burst['overlap_samples']}/{burst['stats_samples']} "
                       f"at {burst['sample_interval_s'] * 1000:.0f} ms)")

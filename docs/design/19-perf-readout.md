@@ -354,7 +354,10 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
 - concurrent leg（`server_bench.py`）已记录**排队分解 + 端到端延迟 + 吞吐**：27B/256-token/8 new/6 并发，
   `queue_ms` median 2.0 s、max 4.0 s，wall median 2.8 s，burst wall 4.8 s
   （1.25 req/s），`/stats` 峰值 queue_depth 5、active 恒为 1、`active > 1` 样本
-  0/96（50 ms 采样）。这些是观察值而非断言。未决：burst 的 token 长度/并发档位
+  0/96（50 ms 采样）。这些是观察值而非断言。流式 burst 还记录每请求的 arrival-gap
+  ITL 中位数（`itl_ms`，每请求一个观测，JSON burst 为 n=0）；它测的是并发排队/交错
+  期间该请求的 token 到达节奏，只在相同并发档位与 transport 下可比。未决：burst 的
+  token 长度/并发档位
   如何固定成一档可比较的 standard recipe（采样间隔已写进 artifact，档位尚未），
   以及它与 llama-server 的对照方式——llama 侧本来就是 continuous batching，两边
   现在不可直接比（其余仍是 [19] 的 OPEN）。
@@ -368,8 +371,9 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   中位数做 median/MAD）。它是 client 口径（含 SSE write/read 与调度），不是 server
   侧 decode time；`--speculative` 下一次 verify 连发两个 token，arrival gap 测的是
   emission cadence，所以 readout 不记录（step-level 看 `predicted_ms/decode_steps`）。
-  未决：是否引入 server 侧 step-level ITL、是否为 MTP 单独定义、burst leg 是否记录
-  逐 token 时钟，以及 ITL 是否进入 standard recipe/gate。
+  burst leg 的流式样本也记录每请求 ITL 中位数并汇总进 burst summary 的 `itl_ms`
+  （JSON burst 无时钟，n=0）。未决：是否引入 server 侧 step-level ITL、是否为 MTP
+  单独定义，以及 ITL 是否进入 standard recipe/gate。
 - group burst：`--n > 1` 与 `--concurrency` 组合（此前测不出——JSON burst client 只读
   单 sample 的 `tokens`，group reply 是 `results` 数组，于是 budget 检查拿到 0 个
   token）。现在 `bench.request_results` 统一这两种 shape，burst sample 按 result 保留

@@ -22,6 +22,7 @@ import argparse
 import ctypes
 import hashlib
 import http.client
+import itertools
 import json
 import math
 import os
@@ -669,9 +670,13 @@ def burst_json_sample(url: str, timeout_s: float, body: bytes) -> dict:
 
 def burst_stream_sample(url: str, timeout_s: float, body: bytes) -> dict:
     """One burst request over SSE, with the token-arrival clock it carries."""
-    result = instinct_stream(url, timeout_s, body, keep_token_times=False)
+    result = instinct_stream(url, timeout_s, body)
+    gaps = token_gaps_ms(result.token_times)
     return {"wall_s": result.wall_s, "ttft_s": result.ttft_s,
             "queue_ms": result.timings.get("queue_ms"),
+            # Only the median crosses into the artifact; the request runs on
+            # the burst's critical path, so skip median_mad's extra passes.
+            "itl_ms": statistics.median(gaps) if gaps else None,
             "streams": [result.tokens]}
 
 
@@ -848,6 +853,12 @@ def instinct_stream(url: str, timeout: float, body: bytes) -> StreamResult:
         fail("stream ended without finish and timings", EXIT_PARTIAL)
     return StreamResult(last_arrival - started, ttft_s, tokens, finish_reason,
                         timings, drafts, accepted, tuple(token_times))
+
+
+def token_gaps_ms(token_times) -> list[float]:
+    """Arrival gaps between consecutive tokens, in milliseconds."""
+    return [(later - earlier) * 1000.0
+            for earlier, later in itertools.pairwise(token_times)]
 
 
 def log_tail(log_path, limit: int = 800) -> str:
