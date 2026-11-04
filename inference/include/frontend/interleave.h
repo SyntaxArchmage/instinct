@@ -60,10 +60,9 @@ struct InterleavedResult {
 // Tokens must be identical to the serial driver (generate_stream): chunking a
 // prompt does not change the KV it produces, so the logits at the end of the
 // prompt, and every greedy token after them, are the same. The test asserts it.
-// One request shape is outside that claim: a prompt that exactly fills the
-// context has no decode room in the scheduler, so it ends on its last prefill
-// step with no token, where the serial driver still samples one from the
-// prompt's logits (design 11 lists that divergence as OPEN).
+// The one shape that used to diverge -- a prompt that exactly fills the
+// context -- is now refused by the shared request contract before submit, so
+// the scheduler's token-less ending is not reachable from this driver.
 // Timings are likewise per sequence: prefill_ns and decode_ns count only the
 // completed calls made for that sequence, so a server can report prompt_ms /
 // predicted_ms unchanged even though other sequences ran in between. Serial's
@@ -143,7 +142,7 @@ public:
         if (!validate_samples(request, admission.samples, error)) {
             return std::nullopt;
         }
-        if (!validate_request(request, error)) return std::nullopt;
+        if (!validate_request(model_, request, error)) return std::nullopt;
         const int prefix_len = admission.prefix_source == nullptr
                                    ? 0
                                    : admission.prefix_source->position();
@@ -249,11 +248,12 @@ public:
             if (!ok) {
                 return end_sample(entry, *request, FinishReason::Cancelled, finished);
             }
-            // Normally a prefill step cannot end a sequence, but the contract
-            // allows it (a prompt exactly filling the context), so the outcome
-            // is honoured rather than assumed away: discarding it would leave
-            // the session in the map while the scheduler had already freed its
-            // blocks.
+            // A frontend-admitted request leaves decode room, so a prefill step
+            // normally cannot end a sequence -- but the scheduler contract
+            // allows it for a direct caller (a prompt exactly filling the
+            // context), so the outcome is honoured rather than assumed away:
+            // discarding it would leave the session in the map while the
+            // scheduler had already freed its blocks.
             if (auto outcome = scheduler_->advance(*item, item->tokens)) {
                 return end_sample(entry, *request, finish_reason_of(*outcome),
                                   finished);

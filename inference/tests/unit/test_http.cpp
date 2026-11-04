@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -101,6 +102,14 @@ void check_valid_query() {
     CHECK(defaults->timeout_ms == 0);
     CHECK(defaults->sampling.seed == 0);
     CHECK(!defaults->stream);
+
+    // The largest int parses; the frontend, not the parser, bounds the budget.
+    const auto largest = parse_generate_query(
+        "tokens=5&max_new_tokens=" +
+            std::to_string(std::numeric_limits<int>::max()),
+        11, &error);
+    CHECK(largest.has_value());
+    CHECK(largest->max_new_tokens == std::numeric_limits<int>::max());
 }
 
 void check_routing() {
@@ -568,7 +577,6 @@ void check_invalid_queries() {
         "tokens=1,2&tokens=3",
         "tokens=1&unknown=2",
         "tokens=1&max_new_tokens=0",
-        "tokens=1&max_new_tokens=1048577",
         "tokens=1&temperature=-1",
         "tokens=1&temperature=nan",
         "tokens=1&temperature=inf",
@@ -625,6 +633,11 @@ void check_invalid_queries() {
         "tokens=1&timeout_ms=" + std::to_string(kMaxTimeoutMs + 1);
     std::string error;
     CHECK(!parse_generate_query(over_timeout, 7, &error).has_value());
+    CHECK(!error.empty());
+    const std::string over_max_new_tokens =
+        "tokens=1&max_new_tokens=" +
+        std::to_string(static_cast<long long>(std::numeric_limits<int>::max()) + 1);
+    CHECK(!parse_generate_query(over_max_new_tokens, 7, &error).has_value());
     CHECK(!error.empty());
 }
 

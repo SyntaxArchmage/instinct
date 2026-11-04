@@ -521,7 +521,9 @@ int main(int argc, char** argv) {
             options.score_out = value();
             if (options.score_out == nullptr) return invalid();
         } else if (std::strcmp(option, "--max-new-tokens") == 0) {
-            if (!parse_long(value(), 1, 1 << 20, &options.max_new_tokens)) {
+            // Type bound only; generate() enforces the model's context.
+            if (!parse_long(value(), 1, std::numeric_limits<int>::max(),
+                            &options.max_new_tokens)) {
                 return invalid();
             }
         } else if (std::strcmp(option, "--samples") == 0) {

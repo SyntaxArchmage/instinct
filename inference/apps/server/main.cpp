@@ -425,13 +425,13 @@ bool validate_request(const instinct::frontend::GenerateRequest& request,
                       const ModelT& model, std::string* error) {
     const instinct::models::qwen38::Config& config = model.config();
     const auto vocab = static_cast<std::int64_t>(config.vocab_size);
-    const auto context = static_cast<std::int64_t>(config.context_length);
     if (request.eos_token >= vocab) {
         *error = "eos_token is out of range";
         return false;
     }
-    if (static_cast<std::int64_t>(request.prompt_len) + request.max_new_tokens > context) {
-        *error = "prompt + max_new_tokens exceeds context_length";
+    // The field and context contract is the frontend's; calling it here keeps
+    // the early 400 and the driver's own refusal from drifting apart.
+    if (!instinct::frontend::validate_request(model, request, error)) {
         return false;
     }
     if (!instinct::frontend::token_ids_in_range(request.prompt, request.prompt_len,

@@ -97,10 +97,43 @@ struct GenerateRequest {
     bool speculative = false;
 };
 
-inline bool validate_request(const GenerateRequest& request, std::string* error) {
+// The request contract: fields that must be present and positive, and the
+// prompt plus generation budget fitting the model's context -- that is what a
+// session reserves and the KV cache grows into. The generation drivers take the
+// model, so the budget bound lives with them rather than in each front door;
+// the CLI's generate paths therefore refuse exactly what a server client does.
+template <typename ModelT>
+bool validate_request(const ModelT& model, const GenerateRequest& request,
+                      std::string* error = nullptr) {
     if (request.prompt == nullptr || request.prompt_len <= 0 ||
         request.max_new_tokens <= 0 || request.prefill_chunk <= 0) {
         if (error != nullptr) *error = "invalid prompt, max_new_tokens, or prefill_chunk";
+        return false;
+    }
+    if (static_cast<std::int64_t>(request.prompt_len) + request.max_new_tokens >
+        static_cast<std::int64_t>(model.config().context_length)) {
+        if (error != nullptr) *error = "prompt + max_new_tokens exceeds context_length";
+        return false;
+    }
+    return true;
+}
+
+// Prompt-only entry points (a cache fill whose source is never decoded) have no
+// generation budget: only the prompt itself must fit. Score legitimately fills
+// the whole context, so the bound is `prompt <= context`, not
+// `prompt + max_new_tokens <= context`.
+template <typename ModelT>
+bool validate_prefill_request(const ModelT& model,
+                              const GenerateRequest& request,
+                              std::string* error = nullptr) {
+    if (request.prompt == nullptr || request.prompt_len <= 0 ||
+        request.prefill_chunk <= 0) {
+        if (error != nullptr) *error = "invalid prompt or prefill_chunk";
+        return false;
+    }
+    if (static_cast<std::int64_t>(request.prompt_len) >
+        static_cast<std::int64_t>(model.config().context_length)) {
+        if (error != nullptr) *error = "prompt exceeds context_length";
         return false;
     }
     return true;
@@ -204,7 +237,7 @@ std::optional<Session<ModelT>> prefill_source(
     std::uint32_t* fed = nullptr) {
     *outcome = PrefillOutcome::Failed;
     if (fed != nullptr) *fed = 0;
-    if (!validate_request(request, error)) return std::nullopt;
+    if (!validate_prefill_request(model, request, error)) return std::nullopt;
     if (request.cancel && request.cancel()) {
         *outcome = PrefillOutcome::Cancelled;
         return std::nullopt;
@@ -230,7 +263,7 @@ std::optional<Session<ModelT>> prefill_from_prefix(
     std::string* error = nullptr, std::uint32_t* fed = nullptr) {
     *outcome = PrefillOutcome::Failed;
     if (fed != nullptr) *fed = 0;
-    if (!validate_request(request, error)) return std::nullopt;
+    if (!validate_prefill_request(model, request, error)) return std::nullopt;
     const int prefix_len = source.position();
     if (prefix_len <= 0 || prefix_len >= request.prompt_len) {
         if (error != nullptr) *error = "cached prompt is not a strict prefix";
@@ -399,7 +432,7 @@ std::optional<GenerateResult> generate_from_prefilled_stream(
         return generate_speculative_stream(
             model, request, source, std::forward<OnToken>(on_token), error);
     }
-    if (!validate_request(request, error)) return std::nullopt;
+    if (!validate_request(model, request, error)) return std::nullopt;
     const int prefix_len = source.position();
     if (prefix_len <= 0 || prefix_len > request.prompt_len) {
         if (error != nullptr) *error = "cached prompt is not a request prefix";
@@ -456,7 +489,7 @@ std::optional<GenerateResult> generate_stream(const ModelT& model,
         return generate_speculative_stream(
             model, request, std::forward<OnToken>(on_token), error);
     }
-    if (!validate_request(request, error)) return std::nullopt;
+    if (!validate_request(model, request, error)) return std::nullopt;
     if (request.cancel && request.cancel()) return cancelled_result();
     auto session = make_session(model, request, request.sampling, error);
     if (!session) return std::nullopt;
@@ -490,7 +523,7 @@ inline constexpr std::string_view kNoDraftHeadError = "model has no MTP draft he
 template <typename ModelT>
 bool validate_speculative_request(const ModelT& model, const GenerateRequest& request,
                                   std::string* error) {
-    if (!validate_request(request, error)) return false;
+    if (!validate_request(model, request, error)) return false;
     if (!model.has_draft_head()) {
         if (error != nullptr) *error = kNoDraftHeadError;
         return false;
@@ -686,7 +719,7 @@ std::optional<std::vector<GenerateResult>> generate_samples(
     std::string* error = nullptr,
     const Session<ModelT>* prefilled_source = nullptr) {
     if (!validate_samples(request, samples, error)) return std::nullopt;
-    if (!validate_request(request, error)) return std::nullopt;
+    if (!validate_request(model, request, error)) return std::nullopt;
     if (request.cancel && request.cancel()) {
         std::vector<GenerateResult> cancelled(
             static_cast<std::size_t>(samples), cancelled_result());

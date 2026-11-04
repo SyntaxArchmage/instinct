@@ -312,7 +312,10 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
   `prompt_len + max_new_tokens > context` 先把这种请求拒成 400，所以线上看不到差异，
   但 frontend 的两个入口不一致。正确的一侧应是「采样这一步不要求 KV、只有继续
   decode 的 token 才要求」，即把上界改成 `prompt + generated + tokens - 1`；这属
-  scheduler 语义改动，M4 一并处理。
+  scheduler 语义改动，M4 一并处理。现在 frontend 的共享校验（`generate.h` 的
+  `validate_request(model, request)`）也执行同一条
+  `prompt_len + max_new_tokens > context` 检查，两个入口因此一致；这条 OPEN 剩下的是
+  scheduler 自身的上界语义。
 - paged KV / block table 的**簿记层**已有 0→1（`inference/src/scheduler/kv_blocks.*`：
   定长 block 池、引用计数、`share_prefix` 序列分叉与 `truncate` 回退，带单测与
   scheduler 模块边界检查）；它不持有 KV 内存、不接模型。

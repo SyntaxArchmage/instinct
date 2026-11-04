@@ -142,6 +142,14 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
   transport error，所以**每个** owned connection 都由 `close_gracefully` 关闭：先
   `shutdown(SHUT_WR)` 再在 100 ms 内读掉残留字节；队列本就为空时 `poll(0, 0)` 直接
   返回，正常路径没有等待。
+- `max_new_tokens` 的预算上限和 body 上限一样跟随模型：parser 只做 `int` 类型校验
+  （超出 `INT_MAX` 即 400 `invalid max_new_tokens`），`prompt + max_new_tokens` 超过
+  `context_length` 由 frontend 的共享请求校验拒绝（`generate.h` 的
+  `validate_request(model, request)`；score 的 `validate_score_batch_request` 也把
+  context 作为契约参数，所以 CLI 的 generate 路径与 server 得到同一个答案）；只生成
+  prompt 的 cache 填充走 `validate_prefill_request`（`prompt <= context`，score
+  允许 prompt 填满 context）。server 在 admit 前保留同一检查以返回早 400。parser
+  不持有固定预算常量——它会把 context 更大的模型上的合法预算误拒。
 - HTTP/1.1 默认 keep-alive（`HTTP/1.0` 需显式请求）。同一连接上的每个响应都必须
   带 `Content-Length`，否则 client 无法定位下一个请求；非 stream 的 `/generate`
   结束后 fd 会被同一条连接的下一个请求复用（task 的 writer 在 executor 线程

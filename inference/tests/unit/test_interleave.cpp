@@ -384,55 +384,33 @@ int main() {
             CHECK(shared_manager.free_blocks() == kBlockCount);
         }
 
-        // A prompt that exactly fills the context ends on its last prefill step:
-        // the scheduler frees the sequence in that call and reports the outcome,
-        // so the driver must not ask for the same release again.
+        // A prompt that leaves no room for the requested budget is refused by
+        // the shared frontend contract at submit, before the scheduler sees it.
+        const std::vector<std::int32_t> full_prompt(
+            static_cast<std::size_t>(config.context_length), 3);
+        const GenerateRequest full_request = request(full_prompt, 1);
         {
             BlockManager edge_manager(kBlockTokens, kBlockCount);
             Scheduler edge_scheduler(&edge_manager, kChunk, limits);
             InterleavedSessions<Model> edge(*model, &edge_scheduler);
-            std::vector<std::int32_t> full_prompt(
-                static_cast<std::size_t>(config.context_length), 3);
-            const GenerateRequest full_request = request(full_prompt, 1);
-            CHECK(edge.submit(full_request, &submit_error).has_value());
-            const std::vector<InterleavedResult> edge_done = drain(edge);
-            CHECK(edge_done.size() == 1);
-            const InterleavedResult& done = edge_done.front();
-            CHECK(done.results.size() == 1);
-            // No decode room is left, so the scheduler ends the sequence on its
-            // last prefill step: the result carries no token.
-            CHECK(done.results.front().tokens.empty());
-            CHECK(done.results.front().finish_reason == FinishReason::MaxTokens);
-            CHECK(prompt_fed_of(done) ==
-                  static_cast<int>(config.context_length));
+            CHECK(!edge.submit(full_request, &submit_error).has_value());
+            CHECK(submit_error.find("exceeds context_length") !=
+                  std::string::npos);
             CHECK(edge_manager.free_blocks() == kBlockCount);
         }
 
-        // A group whose prompt fills the context has no state to start its
-        // later samples from, and says so instead of dereferencing nothing.
+        // A group whose prompt fills the context is refused for the same
+        // reason, with no sample admitted and no blocks held.
         {
             BlockManager group_edge_manager(kBlockTokens, kBlockCount);
             Scheduler group_edge_scheduler(&group_edge_manager, kChunk, limits);
             InterleavedSessions<Model> group_edge(*model, &group_edge_scheduler);
-            std::vector<std::int32_t> full_prompt(
-                static_cast<std::size_t>(config.context_length), 3);
-            GenerateRequest group_full = request(full_prompt, 1);
+            GenerateRequest group_full = full_request;
             group_full.sampling = varied;
             std::string group_error;
             const auto id = group_edge.submit(group_full, &group_error, {nullptr, 2});
-            CHECK(id.has_value());
-            // The prompt is admitted (not a cache hit, so admission reserved a
-            // decode token). Its prefill then ends the sequence, because the
-            // prompt is the whole context, before the prompt-complete hook can
-            // capture a clone source. The second sample therefore asks admission
-            // for a slot it cannot use -- the whole prompt is already in KV and
-            // the context leaves no room -- and is refused there rather than
-            // dereferencing a source that was never captured.
-            const std::vector<InterleavedResult> group_done =
-                drain(group_edge, 400, InterleavedEvent::Failed);
-            CHECK(group_done.size() == 1);
-            CHECK(group_done.front().failed);
-            CHECK(group_done.front().error == "no room for a decode token");
+            CHECK(!id.has_value());
+            CHECK(group_error.find("exceeds context_length") != std::string::npos);
             CHECK(group_edge_manager.free_blocks() == kBlockCount);
         }
 

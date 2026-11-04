@@ -1475,6 +1475,7 @@ class ErrorChecksTest(unittest.TestCase):
         self.assertIn("post-health", names)
         self.assertIn("score-too-many-continuations", names)
         self.assertIn("prompt-over-context", names)
+        self.assertIn("max-new-tokens-over-context", names)
         self.assertIn("timeout-over-cap", names)
         self.assertIn("score-timeout-over-cap", names)
         for _, _, _, expected, message in checks:

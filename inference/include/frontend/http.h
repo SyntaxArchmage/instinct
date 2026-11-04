@@ -778,7 +778,9 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
                     if (max_seen) return fail("duplicate max_new_tokens");
                     max_seen = true;
                     long parsed = 0;
-                    if (!parse_integer(value, 1, 1 << 20, &parsed)) {
+                    // Type bound only; context_length is the semantic limit.
+                    if (!parse_integer(value, 1,
+                                       std::numeric_limits<int>::max(), &parsed)) {
                         return fail("invalid max_new_tokens");
                     }
                     result.max_new_tokens = static_cast<int>(parsed);

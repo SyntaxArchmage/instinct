@@ -2900,6 +2900,10 @@ def error_checks(vocab: int, context_length: int, limits: dict) -> tuple:
     no_temperature = f"/generate?{bench.generate_body(prompt, 1, 2)}"
     too_many_samples = bench.generate_body(
         prompt, 1, limits["max_samples"] + 1, temperature=1.0)
+    # A budget past the old 1<<20 parser guard and past this model's context:
+    # the parser accepts it and the context check must refuse it.
+    over_context = bench.generate_body(
+        prompt, max(1 << 20, context_length) + 1, 1)
     non_greedy_speculative = bench.generate_body(
         prompt, 1, 1, temperature=1.0, speculative=True)
     too_many_continuations = bench.score_body(
@@ -2943,6 +2947,8 @@ def error_checks(vocab: int, context_length: int, limits: dict) -> tuple:
         ("prompt-over-context",
          f"/generate?{bench.generate_body('1', context_length, 1)}", None,
          400, "prompt + max_new_tokens exceeds context_length"),
+        ("max-new-tokens-over-context", f"/generate?{over_context}", None, 400,
+         "prompt + max_new_tokens exceeds context_length"),
         ("score-too-many-continuations",
          f"/score?{too_many_continuations}", None, 400,
          "too many continuations"),
@@ -4169,7 +4175,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v54",
+            "schema": "instinct-server-parity.v55",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},

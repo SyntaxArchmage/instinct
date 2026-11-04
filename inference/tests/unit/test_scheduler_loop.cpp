@@ -269,6 +269,21 @@ void check_budget_and_context_end_the_work() {
     CHECK(budget.advance(*decode, decode->tokens) == SequenceOutcome::MaxTokens);
     CHECK(budget.active() == 0);
     CHECK(manager.free_blocks() == 32);
+
+    // A prompt that fills the context ends on its last prefill step: the ending
+    // is reported there and the sequence is freed. The frontend refuses this
+    // shape, but a direct scheduler caller can still ask for it.
+    Scheduler filling(&manager, 4, limits(4));
+    CHECK(filling.submit({8, 0, 1, 8}, &error).has_value());
+    std::vector<SequenceOutcome> fill_outcomes;
+    while (auto item = filling.step()) {
+        const auto outcome = filling.advance(*item, item->tokens);
+        if (outcome) fill_outcomes.push_back(*outcome);
+    }
+    CHECK(fill_outcomes.size() == 1);
+    CHECK(fill_outcomes[0] == SequenceOutcome::MaxTokens);
+    CHECK(filling.active() == 0);
+    CHECK(manager.free_blocks() == 32);
 }
 
 void check_argument_errors() {

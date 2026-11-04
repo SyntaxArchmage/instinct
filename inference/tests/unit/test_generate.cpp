@@ -571,6 +571,21 @@ void check_sampling(const Model& model) {
     CHECK(!instinct::frontend::is_greedy_truncation(typical));
 }
 
+// A prompt-only source (a cache fill for /score) is never decoded, so it may
+// fill the whole context: the generation budget does not apply to it. This is
+// the split that keeps a full-context score request legal on a cache miss.
+void check_prefill_contract(const Model& model, const Config& config) {
+    std::vector<std::int32_t> tokens(
+        static_cast<std::size_t>(config.context_length), 0);
+    const GenerateRequest request{tokens.data(),
+                                 static_cast<int>(tokens.size()), 1, -1,
+                                 instinct::frontend::kGreedySampling, 1};
+    std::string error;
+    CHECK(instinct::frontend::validate_prefill_request(model, request, &error));
+    CHECK(!instinct::frontend::validate_request(model, request, &error));
+    CHECK(error.find("exceeds context_length") != std::string::npos);
+}
+
 void check_errors(const Model& model, const Config& config) {
     const std::int32_t prompt[2] = {1, 2};
     const GenerateRequest valid{prompt, 2, 1, -1, {1.0f, 0, 1.0f, 0}};
@@ -584,6 +599,14 @@ void check_errors(const Model& model, const Config& config) {
     CHECK(!generate(model, GenerateRequest{prompt, 2, 1, -1, instinct::frontend::kGreedySampling, 0},
                     &error));
     CHECK(error.find("prefill_chunk") != std::string::npos);
+
+    // The context bound is part of the shared frontend contract, checked
+    // before a Session reserves for the budget.
+    CHECK(!generate(model, GenerateRequest{prompt, 2,
+                                           static_cast<int>(config.context_length),
+                                           -1, {1.0f, 0, 1.0f, 0}},
+                    &error));
+    CHECK(error.find("exceeds context_length") != std::string::npos);
 
     const std::int32_t bad_prompt[2] = {1, static_cast<std::int32_t>(config.vocab_size)};
     CHECK(!generate(model, GenerateRequest{bad_prompt, 2, 1, -1, {1.0f, 0, 1.0f, 0}},
@@ -815,6 +838,7 @@ int main() {
         check_speculative_generate(*model);
         check_speculative_requires_mtp(*model);
         check_errors(*model, config);
+        check_prefill_contract(*model, config);
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;
