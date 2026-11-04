@@ -768,6 +768,16 @@ def http_json(url: str, timeout: float, body: bytes | None = None,
     return wall_s, parse_json_body(response, url)
 
 
+def server_model_info(port: int, timeout_s: float) -> dict:
+    """The server's own `/model` answer: what it serves and the caps it advertises.
+
+    One reader for the gate and the readout, so both describe the server from
+    the same payload instead of each deciding how to fetch it.
+    """
+    _, payload = http_json(f"http://127.0.0.1:{port}/model", timeout_s)
+    return payload
+
+
 # Yields (arrival, payload) for each server-sent event. The arrival timestamp
 # is taken before JSON decoding so TTFT/wall are not charged client parse time.
 # Both the token-ID server and llama.cpp use `data:` lines.

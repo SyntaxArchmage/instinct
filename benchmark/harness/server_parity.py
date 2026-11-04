@@ -830,11 +830,6 @@ class GenerateSummary(NamedTuple):
     cache_n: int | None = None
 
 
-def server_model_info(port: int, timeout_s: float) -> dict:
-    _, payload = bench.http_json(f"http://127.0.0.1:{port}/model", timeout_s)
-    return payload
-
-
 # An idle slot must be reclaimed within the advertised timeout plus scheduling
 # slack; the read timeout the server falls back to was 10 s.
 IDLE_RECLAIM_SLACK_MS = 1500
@@ -3605,7 +3600,7 @@ def main(argv=None) -> int:
         process, log_path = bench.start_server(
             command, port, args.startup_timeout_s, "instinct-server-")
         try:
-            model_info = server_model_info(port, args.request_timeout_s)
+            model_info = bench.server_model_info(port, args.request_timeout_s)
             caps, cap_errors = advertised_caps(model_info)
             limits, limit_errors = advertised_limits(model_info)
             # These are configuration facts, so they are checked once, before

@@ -118,6 +118,44 @@ def make_prompt(start: int, count: int) -> tuple[str, int]:
     return bench.token_csv(tokens), count
 
 
+def launched_shape(args) -> dict:
+    """The flags the readout labels the run with; None means the server default.
+
+    An unset flag is not compared: the server's own value is the effective
+    default, and the `/model` snapshot is what records it.
+    """
+    shape = {"backend": args.backend, "prefill_chunk": args.prefill_chunk}
+    for key in ("max_concurrency", "max_queued"):
+        value = getattr(args, key)
+        if value is not None:
+            shape[key] = value
+    return shape
+
+
+def echo_errors(server_model: dict, launched: dict) -> list[str]:
+    """Where the server's `/model` disagrees with the shape the run launched."""
+    return [f"{key}: launched {value!r}, /model says "
+            f"{server_model.get(key)!r}"
+            for key, value in launched.items()
+            if server_model.get(key) != value]
+
+
+def consistent_model(runs: list[tuple[dict, dict]]) -> dict:
+    """The run-wide `/model`; every variant's server must have seen the same one.
+
+    The cache spec is the only per-variant argv difference today, and `/model`
+    has no cache field. Checking the premise instead of trusting a comment keeps
+    a future per-variant field from making the top-level snapshot describe only
+    the first server.
+    """
+    model = runs[0][1]
+    for offset, (_, other) in enumerate(runs[1:], start=1):
+        if other != model:
+            bench.fail(f"variant {offset} advertises a different /model shape "
+                       f"than variant 0", bench.EXIT_REGRESSION)
+    return model
+
+
 CONTINUATION_START = 100000
 
 
@@ -180,21 +218,21 @@ def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
 
 
 def server_command(args, port: int,
-                   cache: tuple[int, int | None] | None = None) -> list[str]:
+                   cache: tuple[int, int | None]) -> list[str]:
     """The server argv every startup in this harness uses.
 
-    One builder so the `/model` probe and the measured variant cannot describe
-    differently configured servers. The probe passes no cache spec: the caps it
-    reads do not depend on the prompt cache.
+    One builder so the `/model` read and the measured variant cannot describe
+    differently configured servers. The cache spec is the only per-variant
+    difference, and `/model` carries no cache field, which is what lets one
+    capture describe the whole run.
     """
     command = [str(args.server), "--model", str(args.model),
                "--backend", args.backend, "--port", str(port),
                "--prefill-chunk", str(args.prefill_chunk)]
-    if cache is not None:
-        cache_tokens, cache_entries = cache
-        command += ["--prefill-cache-tokens", str(cache_tokens)]
-        if cache_entries is not None:
-            command += ["--prefill-cache-entries", str(cache_entries)]
+    cache_tokens, cache_entries = cache
+    command += ["--prefill-cache-tokens", str(cache_tokens)]
+    if cache_entries is not None:
+        command += ["--prefill-cache-entries", str(cache_entries)]
     if args.max_concurrency is not None:
         command += ["--max-concurrency", str(args.max_concurrency)]
     if args.max_queued is not None:
@@ -204,7 +242,7 @@ def server_command(args, port: int,
 
 def run_variant(args, cache_tokens: int, cache_entries: int | None,
                 prompts: list[tuple[str, int]], port: int, hardware: dict,
-                burst: bool = False) -> dict:
+                burst: bool = False) -> tuple[dict, dict]:
     bench.check_gpu_idle(hardware)
     command = server_command(args, port, (cache_tokens, cache_entries))
     process, log_path = bench.start_server(command, port, args.startup_timeout_s,
@@ -213,8 +251,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         # The caps are independent of the cache spec, so this server's answer
         # is authoritative for every variant that follows: read it here rather
         # than paying a second model load for a probe.
-        _, model = bench.http_json(f"http://127.0.0.1:{port}/model",
-                                   args.request_timeout_s)
+        model = bench.server_model_info(port, args.request_timeout_s)
         limit = model.get(MAX_SCORE_LIMIT_KEY)
         if type(limit) is not int or limit <= 0:
             bench.fail(f"/model does not advertise {MAX_SCORE_LIMIT_KEY}",
@@ -438,7 +475,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                            f"expected {expected}", bench.EXIT_PARTIAL)
         rate_stats = {f"{tag}_{rate_key}": bench.median_mad(rates)
                       for tag, rates in rate_rates.items()}
-        return {
+        variant = {
             "cache_tokens": cache_tokens,
             "cache_capacity_tokens": capacity_tokens,
             "cache_entries": cache_entries,
@@ -465,6 +502,9 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             "burst": burst_result,
             "log": log_path,
         }
+        # The model file's hash says what was loaded; the server's own answer
+        # says what it advertised (context, caps, mtp) while being measured.
+        return variant, model
     finally:
         bench.stop_server(process)
 
@@ -625,11 +665,17 @@ def main(argv=None) -> int:
                        for index in range(args.requests)]
         else:
             prompts = [make_prompt(1, base)] * args.requests
-        variants = [
+        runs = [
             run_variant(args, budget, entries, prompts, args.port + offset,
                         hardware, burst=offset == 0 and args.concurrency > 0)
             for offset, (budget, entries) in enumerate(specs)
         ]
+        variants = [variant for variant, _ in runs]
+        server_model = consistent_model(runs)
+        errors = echo_errors(server_model, launched_shape(args))
+        if errors:
+            bench.fail("/model does not echo the launched shape: " +
+                       "; ".join(errors), bench.EXIT_REGRESSION)
         if args.mode == "generate":
             request_params = {
                 "max_new_tokens": args.max_new_tokens,
@@ -648,6 +694,7 @@ def main(argv=None) -> int:
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
+            "server_model": server_model,
             "backend": args.backend,
             "build": build,
             "hardware": hardware,

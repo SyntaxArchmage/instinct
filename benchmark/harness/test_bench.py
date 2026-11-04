@@ -1210,6 +1210,47 @@ class PlanVariantsTest(unittest.TestCase):
             [(0, 0), (4096, 4)])
 
 
+class LaunchedShapeTest(unittest.TestCase):
+    def test_unset_flags_are_not_compared(self):
+        args = SimpleNamespace(backend="cuda", prefill_chunk=128,
+                               max_concurrency=None, max_queued=None)
+        self.assertEqual(server_bench.launched_shape(args),
+                         {"backend": "cuda", "prefill_chunk": 128})
+
+    def test_explicit_flags_are_compared(self):
+        args = SimpleNamespace(backend="cuda", prefill_chunk=128,
+                               max_concurrency=2, max_queued=8)
+        self.assertEqual(server_bench.launched_shape(args),
+                         {"backend": "cuda", "prefill_chunk": 128,
+                          "max_concurrency": 2, "max_queued": 8})
+
+    def test_echo_mismatch_names_the_field(self):
+        error, = server_bench.echo_errors(
+            {"backend": "cpu", "prefill_chunk": 128},
+            {"backend": "cuda", "prefill_chunk": 128})
+        self.assertIn("backend", error)
+        self.assertIn("cpu", error)
+
+    def test_a_matching_echo_has_no_errors(self):
+        self.assertEqual(server_bench.echo_errors(
+            {"backend": "cuda", "prefill_chunk": 128},
+            {"backend": "cuda", "prefill_chunk": 128}), [])
+
+
+class ConsistentModelTest(unittest.TestCase):
+    def test_one_shape_is_returned(self):
+        model = {"context_length": 8, "mtp": True}
+        self.assertEqual(server_bench.consistent_model(
+            [({}, model), ({}, dict(model))]), model)
+
+    def test_a_different_variant_shape_fails(self):
+        with self.assertRaises(bench.BenchError) as caught:
+            server_bench.consistent_model([({}, {"mtp": True}),
+                                           ({}, {"mtp": False})])
+        self.assertEqual(caught.exception.code, bench.EXIT_REGRESSION)
+        self.assertIn("variant 1", str(caught.exception))
+
+
 class ServerBenchStreamTest(unittest.TestCase):
     STATS = {"prefill_cache_hits": 0, "prefill_cache_misses": 0,
              "prefill_cache_prefix_hits": 0, "prefill_cache_reused_tokens": 0,
@@ -1240,6 +1281,10 @@ class ServerBenchStreamTest(unittest.TestCase):
             speculative_drafts=drafts, speculative_accepted=accepted)
 
     def run_variant(self, streamed, speculative=False, mtp=True, stream=True):
+        return self.run_variant_pair(streamed, speculative, mtp, stream)[0]
+
+    def run_variant_pair(self, streamed, speculative=False, mtp=True,
+                         stream=True):
         after = dict(self.STATS, prefill_cache_hits=1,
                      prefill_cache_reused_tokens=4, requests=1)
         model = {server_bench.MAX_SCORE_LIMIT_KEY: 16, "mtp": mtp,
@@ -1256,6 +1301,14 @@ class ServerBenchStreamTest(unittest.TestCase):
             return server_bench.run_variant(
                 self.args(speculative, stream), 32768, None, [("1,2,3,4", 4)],
                 1, {"gpus": []})
+
+    def test_the_advertised_model_is_returned_with_the_variant(self):
+        variant, model = self.run_variant_pair(self.streamed())
+        self.assertIs(model["mtp"], True)
+        self.assertEqual(model[server_bench.MAX_SCORE_LIMIT_KEY], 16)
+        # The variant block is the measurement; the advertised shape is the
+        # run's, so it is not repeated inside every variant.
+        self.assertNotIn("server_model", variant)
 
     def test_the_stream_flag_rides_on_the_generate_body(self):
         body = server_bench.generate_request(self.args(), "1,2", stream=True)

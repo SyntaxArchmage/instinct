@@ -143,7 +143,12 @@ budget × entry **matrix**，单值 axis 就是固定一档。`--compare-cache` 
 `--hot-prompts` 个不同 prompt 循环，校验每个请求的 hit/miss tag
 （`min(entries, budget / prompt_len)` 决定能否同时放下所有 hot prompts；evictions
 只记录）。结果写 `benchmark/results/readout/`，不参与 committed baseline；多热
-workload 的 budget 区分仍是初步的。
+workload 的 budget 区分仍是初步的。readout 顶层的 `server_model` 是第一个 variant 的
+server 在测量时回报的 `/model` 原文（context/vocab、caps、mtp、chat、build），readout
+因此自描述它所测量的 serving shape：跨模型、跨 serving mode 的读数可以回查 workload
+是否落在当时声明的范围内。各 variant 的 `/model` 必须一致（cache spec 是唯一的
+per-variant argv 差异，且 `/model` 不含 cache 字段），显式传入的 `backend`/
+`prefill_chunk`/`max_concurrency`/`max_queued` 必须与回报一致，否则以 regression 退出。
 
 `--stream` 把 generate 的两条 leg（顺序与并发）都换到 SSE（`bench.instinct_stream`）：
 terminal event 带同一份 `timings`，所以 cache tag 与 rate 计算和 JSON leg 完全共用；
