@@ -1849,6 +1849,18 @@ class SummarizeBurstTest(unittest.TestCase):
             bench.BurstResult([group], 1.0, self.NO_OVERLAP), 4, 2)
         self.assertEqual(summary["requests"], 1)
 
+    def test_a_score_burst_is_checked_per_row(self):
+        rows = self.sample(0.0, 1.0, streams=[[0.1, 0.2], [0.3, 0.4]])
+        summary = server_bench.summarize_burst(
+            bench.BurstResult([rows], 1.0, self.NO_OVERLAP), 2, 2)
+        self.assertEqual(summary["requests"], 1)
+        with self.assertRaises(bench.BenchError) as caught:
+            server_bench.summarize_burst(
+                bench.BurstResult([self.sample(0.0, 1.0, streams=[[0.1]])],
+                                  1.0, self.NO_OVERLAP), 2, 2)
+        self.assertIn("per-sample lengths [[1]], expected [2, 2]",
+                      str(caught.exception))
+
     def test_a_group_burst_with_a_missing_sample_fails(self):
         # The total can be right while the shape is not: a reply that answers
         # one sample twice, or drops one, is a different workload.
@@ -1894,14 +1906,17 @@ class BurstClientTest(unittest.TestCase):
         self.assertEqual(sample, {"wall_s": 0.5, "queue_ms": 3.0,
                                   "streams": [[1, 2]]})
 
-    def test_the_json_client_keeps_a_group_reply_per_sample(self):
-        # n>1 answers with one result per sample; a flattened sum could hide a
-        # short or missing sample behind a long one.
-        with mock.patch.object(bench, "http_json", return_value=(
-                0.5, {"results": [{"tokens": [1, 2]}, {"tokens": [3, 4]}],
-                      "timings": {"queue_ms": 3.0}})):
-            sample = bench.burst_json_sample("http://x/generate", 5.0, b"")
-        self.assertEqual(sample["streams"], [[1, 2], [3, 4]])
+    def test_the_json_client_keeps_one_list_per_result(self):
+        # n>1 answers with one result per sample, and /score answers one result
+        # per row; a flattened sum could hide a short or missing one.
+        for field in ("tokens", "logprobs"):
+            with self.subTest(field=field):
+                with mock.patch.object(bench, "http_json", return_value=(
+                        0.5, {"results": [{field: [1, 2]}, {field: [3, 4]}],
+                              "timings": {"queue_ms": 3.0}})):
+                    sample = bench.burst_json_sample(
+                        "http://x/generate", 5.0, b"", field=field)
+                self.assertEqual(sample["streams"], [[1, 2], [3, 4]])
 
     def test_the_stream_client_carries_its_arrival_clock(self):
         streamed = bench.StreamResult(

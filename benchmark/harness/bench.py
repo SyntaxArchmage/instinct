@@ -652,19 +652,21 @@ def json_get_reused(sock: socket.socket, path: str) -> dict:
     return parse_json_body(response.read(), f"{path} response")
 
 
-def burst_json_sample(url: str, timeout_s: float, body: bytes) -> dict:
+def burst_json_sample(url: str, timeout_s: float, body: bytes,
+                      field: str = "tokens") -> dict:
     """One burst request over the JSON client.
 
-    `streams` holds one token list per result, so a group request (`n>1`) is
-    priced sample by sample instead of by a sum that could hide a short or
-    missing sample.
+    `field` names the per-result array the client keeps: generated tokens for
+    /generate, logprobs (one list per scored row) for /score. `streams` then
+    holds one such list per result, so a group request (`n>1`) is priced sample
+    by sample instead of by a sum that could hide a short or missing sample.
     """
     wall_s, payload = http_json(url, timeout_s, body)
     timings = payload.get("timings") or {}
     # llama-server reports no queue_ms; only the engine's own readout has a
     # server-side decomposition to compare.
     return {"wall_s": wall_s, "queue_ms": timings.get("queue_ms"),
-            "streams": [result.get("tokens") or []
+            "streams": [result.get(field) or []
                         for result in request_results(payload)]}
 
 
@@ -686,9 +688,10 @@ def run_burst(port: int, bodies: list[bytes], request_timeout_s: float,
     """Launch every request at once and sample the executor while they run.
 
     Shared by the server_bench readout and the instinct-vs-llama comparison, so
-    both measure concurrency the same way. `client` decides the transport: the
-    JSON sampler and the SSE one return the same sample fields, so the burst
-    measurement is shared rather than duplicated per transport.
+    both measure concurrency the same way. `client` decides the transport and
+    which per-result field a sample keeps (tokens for /generate, logprobs for
+    /score); the JSON and SSE samplers return the same sample fields, so the
+    burst measurement is shared rather than duplicated per transport.
     """
     start = threading.Barrier(len(bodies), timeout=CONCURRENCY_BARRIER_TIMEOUT_S)
     stop = threading.Event()

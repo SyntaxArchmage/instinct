@@ -182,11 +182,16 @@ rate 统一用 `predicted_n / predicted_ms`（token 速率，跨 mode 可比；M
 数单独记录）。不能与 `--concurrency` 同用（burst readout 不记录 draft 工作，而 MTP 走
 serial driver，并发只会测到排队）；可与 `--stream` 同用（speculative-stream）。
 
-`--concurrency N`（仅 generate）在顺序 leg 之后加一条 **concurrent leg**：N 个请求
+`--concurrency N`（generate 或 score）在顺序 leg 之后加一条 **concurrent leg**：N 个请求
 在同一个 barrier 后同时发出，另起一条连接每 50 ms 采样一次 `/stats`。它同时记录
 三件事：每个请求的 **wall**（端到端延迟）与 **queue_ms**（admission→executor start
 的排队分解）、整个 burst 从 barrier 释放到最后一个完成的 **wall / req/s**，以及
-`/stats` 观察到的峰值 `queue_depth`、`active`、`active > 1` 的样本数。`--stream` 时
+`/stats` 观察到的峰值 `queue_depth`、`active`、`active > 1` 的样本数。`--mode score`
+时 burst 走 `/score`（JSON），每个 result 是一条 continuation（含
+`--continuation-tokens` 个 scored row），逐 result 校验其 logprob 数，并记录
+`continuations` / `continuations_per_s`（请求级 continuation 速率，包含排队；与顺序
+leg 的 scored-fwd forward-row 速率口径不同）；score 没有 SSE，因此 burst
+无 TTFT/ITL（n=0）。`--stream` 时
 burst 走 SSE，因此多记一项 burst **TTFT**（`ttft_s`，`median/MAD/n`；JSON burst 无
 到达时钟，记 `n=0` 而不是编一个数——但它是 client 侧到达时钟，多个 SSE 线程共享 GIL，
 与顺序 leg 的 `{tag}_ttft_ms` 只宜同 transport 内比较）。同一 transport 下每个 burst

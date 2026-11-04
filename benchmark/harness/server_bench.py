@@ -14,6 +14,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import functools
 import sys
 import time
 from pathlib import Path
@@ -238,7 +239,20 @@ def burst_tokens(base: int, count: int) -> list[tuple[str, int]]:
             for index in range(count)]
 
 
-def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
+def leg_request(args, tokens: str) -> tuple[str, bytes]:
+    """The request both legs send for one prompt, keyed by mode.
+
+    One builder so a per-mode knob cannot change the burst's workload without
+    the sequential leg's (and vice versa). `generate_request` already carries
+    the same guarantee inside /generate.
+    """
+    if args.mode == "score":
+        return "/score", score_body(tokens, args.continuations,
+                                    args.continuation_tokens).encode()
+    return "/generate", generate_request(args, tokens, stream=args.stream)
+
+
+def summarize_burst(result: bench.BurstResult, expected_length: int,
                     samples: int) -> dict:
     """The server readout's additions to the shared burst measurement.
 
@@ -250,15 +264,16 @@ def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
 
     The burst replays the sequential workload, so a reply that did not spend
     the whole budget would silently lower wall, TTFT and req/s; it is refused
-    here. The check is per result, not on the total: a group (`n > 1`) must
-    answer with `samples` streams of `max_new_tokens` each, and a sum could
-    hide a short or missing sample behind a long one.
+    here. The check is per result, not on the total: a group (`n > 1`) or a
+    score batch must answer with `samples` per-result lists of
+    `expected_length` each, and a sum could hide a short or missing sample
+    behind a long one.
     """
     lengths = [[len(stream) for stream in sample["streams"]]
                for sample in result.samples]
-    expected = [max_new_tokens] * samples
+    expected = [expected_length] * samples
     if any(length != expected for length in lengths):
-        bench.fail(f"a burst reply generated {lengths} tokens per sample, "
+        bench.fail(f"a burst reply has per-sample lengths {lengths}, "
                    f"expected {expected}", bench.EXIT_PARTIAL)
     queue_ms = [sample["queue_ms"] for sample in result.samples]
     return {
@@ -350,13 +365,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         rate_key, _ = RATE_METRICS[args.mode]
         timing_keys = TIMING_KEYS[args.mode]
         for index, (tokens, prompt_len) in enumerate(prompts):
-            if score:
-                path = "/score"
-                body = score_body(tokens, args.continuations,
-                                  args.continuation_tokens).encode()
-            else:
-                path = "/generate"
-                body = generate_request(args, tokens, stream=args.stream)
+            path, body = leg_request(args, tokens)
             url = f"http://127.0.0.1:{port}{path}"
             ttft_s = None
             itl_gaps_ms: list[float] = []
@@ -397,6 +406,17 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                     response, f"request {index} response")
                 drafts = payload.get("speculative_drafts")
                 accepted = payload.get("speculative_accepted")
+            if score:
+                # The burst replays this leg, so a silently short scored row
+                # must fail here before the burst quotes a different workload.
+                scored = [len(result.get("logprobs") or [])
+                          for result in bench.request_results(payload)]
+                expected_scored = [args.continuation_tokens] * args.continuations
+                if scored != expected_scored:
+                    bench.fail(
+                        f"request {index} scored {scored} logprobs per "
+                        f"continuation, expected {expected_scored}",
+                        bench.EXIT_PARTIAL)
             # A speculative request must report the driver's attempt counters,
             # and a plain one must not: a zero-attempt speculative run is a
             # plain generation the benchmark would misprice.
@@ -531,19 +551,45 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         # independent and runs on the first variant only.
         burst_result = None
         if burst:
-            bodies = [generate_request(args, tokens, stream=args.stream)
-                      for tokens, _ in burst_prompts]
-            result = bench.run_burst(
-                port, bodies, args.request_timeout_s,
-                client=(bench.burst_stream_sample if args.stream
-                        else bench.burst_json_sample))
+            requests = [leg_request(args, tokens)
+                        for tokens, _ in burst_prompts]
+            path = requests[0][0]
+            if score:
+                client = functools.partial(bench.burst_json_sample,
+                                           field="logprobs")
+                expected_length = args.continuation_tokens
+                per_request = args.continuations
+            else:
+                client = (bench.burst_stream_sample if args.stream
+                          else bench.burst_json_sample)
+                expected_length = args.max_new_tokens
+                per_request = args.n
+            bodies = [body for _, body in requests]
+            if score:
+                # The preflight checks the longest-token prompt; burst ids are
+                # wider, so check the bodies actually about to be sent.
+                max_body = bench.positive_cap(model, "max_body_bytes")
+                oversized = max(len(body) for body in bodies)
+                if oversized > max_body:
+                    bench.fail(f"score burst body {oversized} bytes exceeds "
+                               f"max_body_bytes {max_body}", bench.EXIT_USAGE)
+            result = bench.run_burst(port, bodies, args.request_timeout_s,
+                                     path, client=client)
             burst_result = {
-                **summarize_burst(result, args.max_new_tokens, args.n),
+                **summarize_burst(result, expected_length, per_request),
                 "samples": [{"wall_s": sample["wall_s"],
                              "ttft_s": sample.get("ttft_s"),
                              "itl_ms": sample.get("itl_ms"),
                              "queue_ms": sample["queue_ms"]}
                             for sample in result.samples]}
+            if score:
+                # A score result is one continuation. This is a continuation
+                # rate, not the sequential leg's forward-row rate (that one
+                # divides model time, this one includes the queue).
+                burst_result["continuations"] = (burst_result["requests"]
+                                                 * per_request)
+                burst_result["continuations_per_s"] = (
+                    burst_result["requests_per_s"] * per_request)
             total = read_stats(port)["requests"] - initial["requests"]
             expected = args.requests + len(bodies)
             if total != expected:
@@ -604,10 +650,10 @@ def main(argv=None) -> int:
     parser.add_argument("--prefill-chunk", type=int, default=128)
     parser.add_argument("--requests", type=int, default=6)
     parser.add_argument("--concurrency", type=int, default=0,
-                        help="generate mode: after the sequential leg, drive "
-                             f"this many requests at once (max "
-                             f"{bench.CONCURRENCY_MAX}, 0 disables); follows "
-                             "--stream")
+                        help="after the sequential leg, drive this many "
+                             f"requests at once (max {bench.CONCURRENCY_MAX}, "
+                             "0 disables); generate follows --stream, score "
+                             "stays on JSON")
     parser.add_argument("--mode", choices=("generate", "score"),
                         default="generate", help="request endpoint to drive")
     parser.add_argument("--stream", action="store_true",
@@ -695,8 +741,6 @@ def main(argv=None) -> int:
     if (args.requests <= 0 or args.prompt_tokens <= 0 or
             args.prefill_chunk <= 0):
         parser.error("requests, prompt-tokens, and prefill-chunk must be positive")
-    if args.mode == "score" and args.concurrency:
-        parser.error("--concurrency is generate-only")
     if not 0 <= args.concurrency <= bench.CONCURRENCY_MAX:
         parser.error(f"concurrency must be in [0, {bench.CONCURRENCY_MAX}]")
     # The burst must fit the queue, otherwise the extra requests are refused
@@ -846,6 +890,11 @@ def main(argv=None) -> int:
                 burst = variant["burst"]
                 rate = ("n/a" if burst["requests_per_s"] is None
                         else f"{burst['requests_per_s']:.2f} req/s")
+                continuations = ""
+                if "continuations_per_s" in burst:
+                    continuations = (
+                        f", {burst['continuations']} continuations "
+                        f"({burst['continuations_per_s']:.1f} cont/s)")
                 ttft = ""
                 if burst["ttft_s"]["median"] is not None:
                     ttft = (f" ttft median="
@@ -856,7 +905,8 @@ def main(argv=None) -> int:
                            f"{fmt(burst['itl_ms'], '.1f', 'ms')}")
                 print(f"    concurrent: {burst['requests']} at once, "
                       f"wall median={fmt(burst['wall_s'], '.2f')} "
-                      f"burst wall={burst['burst_wall_s']:.2f}s ({rate}), "
+                      f"burst wall={burst['burst_wall_s']:.2f}s ({rate})"
+                      f"{continuations}, "
                       f"queue median={fmt(burst['queue_ms'], '.1f', 'ms')} "
                       f"max={burst['max_queue_ms']:.1f}ms"
                       f"{ttft}{itl} (peak depth {burst['peak_queue_depth']}, "
