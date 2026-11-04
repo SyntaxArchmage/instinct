@@ -15,6 +15,7 @@
 | `suite/suite.v1.json` | versioned readout suite（smoke/standard/long、parity prompt） |
 | `harness/bench.py` | 单文件 stdlib readout：run / accept / gate / report / parity |
 | `harness/server_bench.py` | exploratory HTTP server readout（generate/score、stream/TTFT、MTP、cache sweep、timing/rate） |
+| `harness/server_matrix.sh` | 用 `server_bench.py` 一次跑一组 serving-mode 场景（json/stream/group/speculative/score，可选并发） |
 | `harness/server_compare.py` | exploratory server parity/throughput vs `llama-server`（token-ID、greedy） |
 | `harness/server_parity.py` | CI gate：server `/generate`（JSON/SSE/speculative±SSE）与 `/score` 对 CLI raw dump 的 parity |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
@@ -316,6 +317,20 @@ cache=32768 miss prefill **360.2 t/s**、scored-fwd 124.4 t/s，hit scored-fwd
 是实际送进 `forward_all_logits` 的 row 数；`scored_n` 含每个候选第一个直接由
 prompt logits 打分的 token；`scored_ms` 不含 logsumexp），因此它是 forward-row
 rate，不是 token throughput，也不可与 generate 的 decode t/s 直接比较。
+
+`benchmark/harness/server_matrix.sh <model.gguf>` 把上面的 readout 跑成一组
+serving-mode 场景：speculative（先跑，模型没有 draft head 时只付一次 load）、
+generate（JSON）、generate（SSE）、group（`n=2`）与 score。`CONCURRENCY > 0` 时四个
+可并发的场景各带 burst leg（speculative 除外），再配合 `MAX_CONCURRENCY > 1` 才会测到
+interleaved executor；否则只有顺序请求（`CONCURRENCY = 0`）或 FIFO 排队
+（`CONCURRENCY > 0`、`MAX_CONCURRENCY = 1`）。每个场景写一个
+`instinct-server-readout.v3` artifact，并各自带完整的 cache 档位（重复测量
+prefill/cache 段，换取 per-mode 的 cache 对照）。`<prefix>.meta.json` 只记录 set-level
+knobs 与 `running`/`complete`/`failed` 状态（含信号中断），partial 矩阵不会被误读成
+完整数据；生效的尺寸、cache 档位与请求形状以各 artifact 为准，env 见脚本头部。它不是
+baseline（没有 committed 期望值）。mixed traffic（generate 与 score 同时排队）用该脚本
+表达不了：gate 的 `mixed_traffic` leg 只保正确性，mixed 的 throughput/queueing 仍无
+readout。
 
 ### Server parity/throughput vs llama-server
 

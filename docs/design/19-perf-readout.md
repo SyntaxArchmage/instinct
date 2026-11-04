@@ -354,7 +354,9 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
 - concurrent leg（`server_bench.py`）已记录**排队分解 + 端到端延迟 + 吞吐**：27B/256-token/8 new/6 并发，
   `queue_ms` median 2.0 s、max 4.0 s，wall median 2.8 s，burst wall 4.8 s
   （1.25 req/s），`/stats` 峰值 queue_depth 5、active 恒为 1、`active > 1` 样本
-  0/96（50 ms 采样）。这些是观察值而非断言。score 模式同样支持 concurrent leg：
+  0/96（50 ms 采样）。这些是观察值而非断言。mixed traffic（generate 与 score 在同一
+  队列里交错）目前只有 gate 的正确性 leg，没有 throughput/queueing readout。score
+  模式同样支持 concurrent leg：
   burst 走 `/score`，每个 result 是一条 continuation（含多个 scored row），逐 result
   校验 logprob 数，并记录 `continuations` / `continuations_per_s`（请求级
   continuation 速率，含排队，与顺序 leg 的 forward-row 速率不可直接比）；score 没有
