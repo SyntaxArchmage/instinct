@@ -1840,6 +1840,140 @@ def evaluate_score_timeout(cancelled: dict, prompt_tokens: int,
 DISCONNECT_MAX_NEW_TOKENS = 200
 
 
+# A group's samples are separate sequences, so a stop token ends only the
+# samples that emit it: the others run to the budget. The n=1 termination leg
+# cannot see that -- it has one stream to cut.
+GROUP_TERMINATION_N = 2
+GROUP_TERMINATION_TEMPERATURE = 1.0
+GROUP_TERMINATION_RECIPE = {"n": GROUP_TERMINATION_N,
+                            "temperature": GROUP_TERMINATION_TEMPERATURE,
+                            "seed": 0}
+
+
+def group_termination_reference(port: int, tokens_csv: str,
+                                max_new_tokens: int, timeout_s: float
+                                ) -> GroupSample:
+    """The group without `stop`, when the suite configured no samples leg.
+
+    `server_samples` checks the sample count and the budget, so the streams
+    this returns are the same shape the stop run must produce.
+    """
+    return server_samples(port, tokens_csv, max_new_tokens,
+                          GROUP_TERMINATION_RECIPE, timeout_s)
+
+
+def group_termination_request(port: int, tokens_csv: str, max_new_tokens: int,
+                              target: int, timeout_s: float,
+                              recipe: dict | None = None) -> dict:
+    """The group stopped on a token only one sample emits.
+
+    `recipe` is the sampling recipe the reference streams were drawn with; the
+    stop is post-sampling, so the stopped run must use the same one or its
+    streams would not be comparable. A generation, so it gets the request
+    budget like every other generation probe: `PROBE_TIMEOUT_S` bounds the
+    probes that must fail fast, not work that is supposed to run.
+    """
+    recipe = GROUP_TERMINATION_RECIPE if recipe is None else recipe
+    body = bench.generate_body(
+        tokens_csv, max_new_tokens, recipe["n"], eos=-1, stop=str(target),
+        temperature=recipe["temperature"], seed=recipe["seed"],
+        sampling=recipe).encode()
+    _, payload = bench.http_json(
+        f"http://127.0.0.1:{port}/generate", timeout_s, body)
+    return payload
+
+
+def group_termination_target(reference: list[list[int]]) -> int:
+    """The first token of sample 0 that no other sample emits.
+
+    A token every sample emits would cut the group at the same place whether
+    the stop is per sample or per request; only a divergent one makes the
+    stopped run discriminate.
+    """
+    target = next((token for token in reference[0][1:]
+                   if all(token not in stream for stream in reference[1:])),
+                  None)
+    if target is None:
+        # Without a divergent token the leg cannot tell a per-sample stop from
+        # a group-wide one; refusing is honest, and a sampling recipe that
+        # always produces identical samples is not one this gate can use.
+        bench.fail("group termination needs a token emitted by exactly one "
+                   "sample; the draws are identical across samples",
+                   bench.EXIT_PARTIAL)
+    return target
+
+
+def evaluate_group_termination(reference: list[list[int]], stopped: dict,
+                               target: int, prompt_tokens: int, reused: int,
+                               stats_before: dict, stats_after: dict
+                               ) -> tuple[dict, bool]:
+    """Only the samples that emitted the stop token end there.
+
+    The reference streams decide what each sample was going to emit, so the
+    stop run is checked sample by sample: the stream must end on the target
+    (inclusive) with `finish_reason: stop`, or run to the budget with
+    `max_tokens`. The request-level sums follow the streams, not the budget --
+    a response that reported `n * max_new_tokens` here would price work the
+    group never did.
+    """
+    stopped_results = stopped.get("results") or []
+    timings = stopped.get("timings") or {}
+    cases = []
+    passed = True
+    for index, result in enumerate(stopped_results):
+        reference_stream = reference[index]
+        has_target = target in reference_stream
+        cut = reference_stream.index(target) + 1 if has_target \
+            else len(reference_stream)
+        expected = reference_stream[:cut]
+        expected_finish = "stop" if has_target else "max_tokens"
+        actual = result.get("tokens") or []
+        case_passed = (actual == expected
+                       and result.get("finish_reason") == expected_finish)
+        passed = passed and case_passed
+        cases.append({"index": index,
+                      "status": "pass" if case_passed else "fail",
+                      "tokens": actual, "expected_tokens": expected,
+                      "finish_reason": result.get("finish_reason"),
+                      "expected_finish": expected_finish})
+    counters, expected_steps = group_counters(
+        [case["tokens"] for case in cases])
+    sums_matched = (timings.get("predicted_n") == counters
+                    and timings.get("decode_steps") == expected_steps)
+    # A completed group: the prompt is accounted once, and the reuse is what
+    # this request's own lookup moved -- the same rule the samples leg uses.
+    reuse_ok = bench.reuse_covered(timings.get("prompt_n"),
+                                   timings.get("cache_n"), prompt_tokens,
+                                   reused)
+    timings_passed = sums_matched and reuse_ok
+    passed = passed and timings_passed
+    # The stop cut exactly the sample that emitted it: the per-case checks
+    # above already force that shape, so this count is the readout's summary
+    # of it, not a second verdict.
+    stopped_samples = sum(1 for case in cases
+                          if case["finish_reason"] == "stop")
+    stats, stats_passed = stats_record(
+        stats_before, stats_after,
+        {"requests": 1, "generations": 1, "completed": 1})
+    passed = passed and stats_passed
+    return {
+        "status": "pass" if passed else "fail",
+        "target": target,
+        "stopped_samples": stopped_samples,
+        "cases": cases,
+        "timings": {
+            "status": "pass" if timings_passed else "fail",
+            "prompt_n": timings.get("prompt_n"),
+            "cache_n": timings.get("cache_n"),
+            "reused_tokens": reused,
+            "reuse_covered": reuse_ok,
+            "predicted_n": timings.get("predicted_n"),
+            "decode_steps": timings.get("decode_steps"),
+        },
+        "stats": stats,
+    }, passed
+
+
 # A group that dies at a deadline: the request contract says the samples that
 # never ran are still reported (as empty cancelled results), so `results` keeps
 # its length and the request-level sums stay those of the samples that ran.
@@ -3582,6 +3716,41 @@ def main(argv=None) -> int:
                         port, tokens_csv, args.request_timeout_s, prefix,
                         vocab))
             spec_stats_after = previous
+            # A group's samples terminate independently: a stop token ends the
+            # samples that emit it and the others run to the budget. The n=1
+            # termination leg above has one stream, so it cannot see the
+            # difference. The reference streams come from the samples leg when
+            # the suite configured one: those are already pinned against the
+            # CLI, so the expected cuts below are too. Without that config the
+            # leg runs its own reference and says so in the readout.
+            group_term_reference_source = ("samples" if group_streams is not None
+                                           else "self")
+            group_term_recipe = (samples if group_streams is not None
+                                 else GROUP_TERMINATION_RECIPE)
+            if group_streams is not None:
+                group_term_reference = group_streams.streams
+            else:
+                (group_term_reference_sample, _,
+                 previous) = stats_around(
+                    port, args.request_timeout_s, previous,
+                    lambda: group_termination_reference(
+                        port, tokens_csv, args.max_new_tokens,
+                        args.request_timeout_s))
+                group_term_reference = group_term_reference_sample.streams
+            group_term_target = group_termination_target(group_term_reference)
+            before_group_term = previous
+            (group_term_stopped, group_term_reuse,
+             after_group_term) = stats_around(
+                port, args.request_timeout_s, previous,
+                lambda: group_termination_request(
+                    port, tokens_csv, args.max_new_tokens, group_term_target,
+                    args.request_timeout_s, group_term_recipe))
+            group_term_result, group_term_passed = evaluate_group_termination(
+                group_term_reference, group_term_stopped, group_term_target,
+                len(tokens), group_term_reuse, before_group_term,
+                after_group_term)
+            group_term_result["reference"] = group_term_reference_source
+            previous = after_group_term
             # The processor controls use the greedy stream as their oracle, so
             # they need two distinct leading tokens. They run after the window
             # above closes (they are not speculative) and each probe gets its
@@ -3629,7 +3798,12 @@ def main(argv=None) -> int:
                                  + (1 if len(score_csvs) > 1 else 0)
                                  + (2 if samples is not None else 0)
                                  + (len(termination) if termination else 0)
-                                 + (len(processors) if processors else 0))
+                                 + (len(processors) if processors else 0)
+                                 # The group-termination leg's stopped run,
+                                 # plus its own reference when the suite
+                                 # configured no samples leg to borrow one
+                                 # from: both replay the parity prompt.
+                                 + (1 if samples is not None else 2))
             cache_result, cache_passed = evaluate_cache(
                 cache_stats, len(tokens), args.cache_tokens,
                 args.cache_entries, expected_requests)
@@ -3959,6 +4133,7 @@ def main(argv=None) -> int:
         passed = passed and timeout_passed
         passed = passed and score_timeout_passed
         passed = passed and group_timeout_passed
+        passed = passed and group_term_passed
         passed = passed and spec_timeout_passed
         passed = passed and disconnect_passed
         passed = passed and abandon_passed
@@ -3994,7 +4169,7 @@ def main(argv=None) -> int:
         passed = passed and interleave_passed
         passed = passed and mixed_passed
         result = {
-            "schema": "instinct-server-parity.v53",
+            "schema": "instinct-server-parity.v54",
             "created_at": bench.utc_now(),
             "code": code,
             "model": {"path": str(args.model), "sha256": model_sha},
@@ -4022,6 +4197,7 @@ def main(argv=None) -> int:
         result["timeout"] = timeout_result
         result["score_timeout"] = score_timeout_result
         result["group_timeout"] = group_timeout_result
+        result["group_termination"] = group_term_result
         result["speculative_timeout"] = spec_timeout_result
         result["disconnect"] = disconnect_result
         result["abandon"] = abandon_result
@@ -4116,6 +4292,11 @@ def main(argv=None) -> int:
     shape = group_timeout_result["cases"]["shape"]
     print(f"  group_timeout: samples={shape['results']}/"
           f"{shape['expected_results']} {group_timeout_result['status']}")
+    print(f"  group_termination: stopped {group_term_result['stopped_samples']}"
+          f"/{len(group_term_result['cases'])} on token "
+          f"{group_term_result['target']} "
+          f"(reference {group_term_result['reference']}) "
+          f"{group_term_result['status']}")
     for name, case in spec_timeout_result["cases"].items():
         print(f"  speculative_timeout[{name}]: "
               f"finish={case['finish_reason']} "

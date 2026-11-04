@@ -605,6 +605,15 @@ group-timeout leg 用同一段 4K deadline prompt 发一个 `n=2` 的 group，�
 求和只覆盖实际跑过的 sample、`/stats` 只记一个 `cancelled`。规则本身见
 `docs/design/16-serving-session.md` 的 `n>1` timings 段。
 
+group-termination leg 钉住另一件事：**stop 按 sample 生效**。reference streams 取自
+samples leg（它的 group 流已被 CLI pin 住；`--samples-config` 缺席时 leg 自己用同一
+recipe 跑一次，readout 的 `reference` 字段写明是 `samples` 还是 `self`）。从 reference
+里挑一个**只有一条 sample 会发出**的 token 作为 stop，再发一次同一个 group（同 recipe，
+stop 是 post-sampling）逐条样本比对——命中者必须在该 token 处（含）结束、
+`finish_reason: stop`；未命中的必须跑满预算、`max_tokens`。单 emitter 的 target 就是
+判别条件：能通过它，per-sample stop 与 group-wide stop 就被分开了。`predicted_n` /
+`decode_steps` 按实际流求和，不是 `n × budget`。
+
 speculative-timeout leg 用同一段 4K deadline prompt 发 non-stream 与 SSE 各一个
 `speculative=1` 请求（两个 serializer 是不同代码），每个各占一个 `/stats` 窗口。
 speculative 请求走 serial driver（interleaving driver 不接受 MTP drafting），是唯一

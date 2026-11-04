@@ -806,6 +806,89 @@ class EvaluateGroupTimeoutTest(unittest.TestCase):
         self.assertFalse(passed)
 
 
+class GroupTerminationTest(unittest.TestCase):
+    BEFORE = {"requests": 3, "generations": 3, "completed": 3}
+    AFTER = {"requests": 4, "generations": 4, "completed": 4}
+    PROMPT = 64
+    BUDGET = 4
+    TARGET = 7
+
+    def stopped(self, results, predicted_n=None):
+        streams = [result["tokens"] for result in results]
+        counters, steps = server_parity.group_counters(streams)
+        return {"results": results,
+                "timings": {"prompt_n": 0, "cache_n": self.PROMPT,
+                            "predicted_n": (counters if predicted_n is None
+                                            else predicted_n),
+                            "decode_steps": steps}}
+
+    def evaluate(self, reference=None, stopped=None, target=None, reused=None):
+        return server_parity.evaluate_group_termination(
+            reference or [[self.TARGET, 8], [9, 10, 11, 12]],
+            stopped or self.stopped([
+                {"tokens": [self.TARGET], "finish_reason": "stop"},
+                {"tokens": [9, 10, 11, 12], "finish_reason": "max_tokens"}]),
+            self.TARGET if target is None else target,
+            self.PROMPT, self.PROMPT if reused is None else reused,
+            self.BEFORE, self.AFTER)
+
+    def test_only_the_sample_that_emitted_the_token_stops(self):
+        result, passed = self.evaluate()
+        self.assertTrue(passed, result)
+        self.assertEqual(result["stopped_samples"], 1)
+
+    def test_a_group_wide_stop_fails(self):
+        # Both samples end on the target: the per-sample expectations come
+        # from a reference where only one sample emits it, so the second
+        # sample's cut is wrong even though its finish reason says stop.
+        stopped = self.stopped([
+            {"tokens": [self.TARGET], "finish_reason": "stop"},
+            {"tokens": [self.TARGET], "finish_reason": "stop"}])
+        result, passed = self.evaluate(stopped=stopped)
+        self.assertFalse(passed)
+        self.assertEqual(result["cases"][1]["status"], "fail")
+
+    def test_the_stop_ends_the_stream_on_the_token(self):
+        # Stopping one short of the target is a different stream, not a
+        # different reason.
+        stopped = self.stopped([
+            {"tokens": [], "finish_reason": "stop"},
+            {"tokens": [9, 10, 11, 12], "finish_reason": "max_tokens"}])
+        result, passed = self.evaluate(stopped=stopped)
+        self.assertFalse(passed)
+        self.assertEqual(result["cases"][0]["expected_tokens"], [self.TARGET])
+
+    def test_a_sibling_that_should_have_run_to_budget_fails(self):
+        stopped = self.stopped([
+            {"tokens": [self.TARGET], "finish_reason": "stop"},
+            {"tokens": [9], "finish_reason": "max_tokens"}])
+        result, passed = self.evaluate(reference=[[self.TARGET, 8], [9, 10]],
+                                       stopped=stopped)
+        self.assertFalse(passed)
+        self.assertEqual(result["cases"][1]["status"], "fail")
+
+    def test_the_sums_follow_what_ran_not_the_budget(self):
+        # A response that priced n x budget would report the full group.
+        _, passed = self.evaluate(stopped=self.stopped([
+            {"tokens": [self.TARGET], "finish_reason": "stop"},
+            {"tokens": [9, 10, 11, 12], "finish_reason": "max_tokens"}],
+            predicted_n=self.BUDGET * 2))
+        self.assertFalse(passed)
+
+    def test_the_response_must_account_for_the_prompt(self):
+        # The stop run replays the cached parity prompt: reporting the whole
+        # prompt as cache is legal only if this window moved that much reuse.
+        result, passed = self.evaluate(reused=9)
+        self.assertFalse(passed)
+        self.assertFalse(result["timings"]["reuse_covered"])
+
+    def test_the_task_is_counted_once(self):
+        result, passed = self.evaluate()
+        self.assertTrue(passed)
+        self.assertEqual(result["stats"]["requests_delta"], 1)
+        self.assertEqual(result["stats"]["completed_delta"], 1)
+
+
 class EvaluateSpeculativeTimeoutTest(unittest.TestCase):
     BEFORE = {"cancelled": 0, "generations": 0, "completed": 0,
               "speculative_generations": 0, "speculative_drafts": 0,

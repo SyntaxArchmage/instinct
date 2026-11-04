@@ -9,7 +9,8 @@
     "schema", "created_at", "code", "model", "hardware", "server_build",
     "cli_build", "backend", "prompt_tokens", "max_new_tokens", "prefill_chunk",
     "status", "transports", "cache", "errors", "cli_tokens", "server_log",
-    "timeout", "score_timeout", "group_timeout", "speculative_timeout",
+    "timeout", "score_timeout", "group_timeout", "group_termination",
+    "speculative_timeout",
     "disconnect", "abandon",
     "prefix_hit", "score_prefix_hit",
     "telemetry", "shutdown", "connections", "expect_continue",
@@ -227,6 +228,54 @@
           "properties": {
             "status": {"$ref": "#/definitions/status"},
             "cancelled_delta": {"$ref": "#/definitions/delta"},
+            "generations_delta": {"$ref": "#/definitions/delta"},
+            "completed_delta": {"$ref": "#/definitions/delta"}
+          }
+        }
+      }
+    },
+    "group_termination": {
+      "type": "object",
+      "description": "A group's samples terminate independently: a stop token emitted by one sample ends that sample and leaves the others running to the budget. The reference streams -- the samples leg's when the suite configured one, else a run of the same recipe -- decide what each sample was going to emit, and the stopped run is checked sample by sample; the request-level sums follow what ran, not n x budget",
+      "additionalProperties": false,
+      "required": ["status", "target", "stopped_samples", "reference", "cases",
+                   "timings", "stats"],
+      "properties": {
+        "status": {"$ref": "#/definitions/status"},
+        "target": {"$ref": "#/definitions/count"},
+        "stopped_samples": {"$ref": "#/definitions/count"},
+        "reference": {
+          "type": "string",
+          "enum": ["samples", "self"],
+          "description": "Where the expected streams came from: the samples leg, whose streams are pinned against the CLI, or this leg's own run of the same recipe (no --samples-config)"
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["index", "status", "tokens", "expected_tokens",
+                         "finish_reason", "expected_finish"],
+            "properties": {
+              "index": {"$ref": "#/definitions/count"},
+              "status": {"$ref": "#/definitions/status"},
+              "tokens": {"type": "array", "items": {"type": "integer"}},
+              "expected_tokens": {"type": "array",
+                                  "items": {"type": "integer"}},
+              "finish_reason": {"type": ["string", "null"]},
+              "expected_finish": {"type": "string"}
+            }
+          }
+        },
+        "timings": {"$ref": "#/definitions/group_timings"},
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "requests_delta", "generations_delta",
+                       "completed_delta"],
+          "properties": {
+            "status": {"$ref": "#/definitions/status"},
+            "requests_delta": {"$ref": "#/definitions/delta"},
             "generations_delta": {"$ref": "#/definitions/delta"},
             "completed_delta": {"$ref": "#/definitions/delta"}
           }

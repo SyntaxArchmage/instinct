@@ -419,6 +419,15 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
     gate 的 group_timeout leg 钉住这条取消路径：4K deadline prompt 上的 `n=2`
     必须返回两条 result、两处 `cancelled`（其中一个从未开始），求和覆盖实际跑过的
     token/step，`/stats` 只记一个 `cancelled`。
+  - sample 是各自独立的 sequence，**termination 也按 sample 生效**：`stop` 命中哪条
+    sample 就只结束哪条，其余样本继续跑到预算。`generate_samples` 因此不能把 stop
+    当成 group 级的 cancel。gate 的 group_termination leg 钉住这条：reference streams
+    取自 samples leg（已被 CLI pin 住；没有 `--samples-config` 时 leg 自己用同一 recipe
+    跑一次，readout 的 `reference` 字段写明来源），从里面挑一个**只有一条 sample 会
+    发出的 token** 作为 stop，再按样本逐条比对——命中者必须在该 token 处（含）结束且
+    `finish_reason: stop`，未命中的必须跑满预算且为 `max_tokens`。单 emitter 的 target
+    就是判别条件：能过它，per-sample 与 group-wide stop 就被区分开了。`predicted_n` /
+    `decode_steps` 仍按实际流求和，不是 `n × budget`。
 - `timeout_ms` 是 request-level deadline（0 关闭，上限 24 h），从 admission 起算
   （包含 queue wait），所有 task 走同一个 cancel predicate。deadline 只在 executor
   调度到该 task 时检查并返回，排队中的请求不会到点即回包（没有独立 timer）。generation 超时时：非

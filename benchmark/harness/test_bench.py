@@ -218,7 +218,7 @@ def make_server_artifact(**overrides):
                     "prefill_cache_misses_delta": 0,
                     "prefill_cache_reused_tokens_delta": 64}
     artifact = {
-        "schema": "instinct-server-parity.v53",
+        "schema": "instinct-server-parity.v54",
         "created_at": "2026-10-30T00:00:00Z",
         "code": make_code(),
         "model": {"path": "model.gguf", "sha256": "d" * 64},
@@ -316,6 +316,21 @@ def make_server_artifact(**overrides):
                             "sums_covered": True}},
             "stats": {"status": "pass", "cancelled_delta": 1,
                       "generations_delta": 1, "completed_delta": 0}},
+        "group_termination": {
+            "status": "pass", "target": 7, "stopped_samples": 1,
+            "reference": "samples",
+            "cases": [
+                {"index": 0, "status": "pass", "tokens": [7],
+                 "expected_tokens": [7], "finish_reason": "stop",
+                 "expected_finish": "stop"},
+                {"index": 1, "status": "pass", "tokens": [8, 9],
+                 "expected_tokens": [8, 9], "finish_reason": "max_tokens",
+                 "expected_finish": "max_tokens"}],
+            "timings": {"status": "pass", "prompt_n": 0, "cache_n": 64,
+                        "reused_tokens": 64, "reuse_covered": True,
+                        "predicted_n": 3, "decode_steps": 1},
+            "stats": {"status": "pass", "requests_delta": 1,
+                      "generations_delta": 1, "completed_delta": 1}},
         "speculative_timeout": {
             "status": "pass",
             "cases": {name: {

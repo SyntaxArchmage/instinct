@@ -166,7 +166,8 @@ I2 要求的跨边界数据不再靠自定义文本行。
     与原始 log。server entry 的整份 readout 同样有自己的 contract
     （`instinct-server-parity.v1`，后者有自己的版本轴，接受任意
     `instinct-server-parity.vN` 的 readout）：它覆盖 transports、cache、errors、
-    termination、timeout/score_timeout/group_timeout、speculative_timeout（serial
+    termination、timeout/score_timeout/group_timeout、
+    group_termination（`n>1` 的 stop 按 sample 生效）、speculative_timeout（serial
     driver 的取消路径）、disconnect/abandon、
     prefix_hit/score_prefix_hit（driver 与 serial acquisition 各自的前缀 adoption）、
     telemetry、keepalive/pipeline（同一条连接上的复用与 pipelining 顺序）、
