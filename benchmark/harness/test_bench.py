@@ -1331,7 +1331,7 @@ class ServerBenchStreamTest(unittest.TestCase):
             speculative=speculative)
 
     def streamed(self, tokens=(1, 2, 3, 4), finish="max_tokens",
-                 drafts=None, accepted=None):
+                 drafts=None, accepted=None, token_times=None):
         return bench.StreamResult(
             wall_s=0.5, ttft_s=0.1, tokens=list(tokens),
             finish_reason=finish,
@@ -1340,7 +1340,8 @@ class ServerBenchStreamTest(unittest.TestCase):
                      "predicted_ms": 0.2,
                      "decode_steps": (drafts if drafts is not None
                                       else len(tokens) - 1)},
-            speculative_drafts=drafts, speculative_accepted=accepted)
+            speculative_drafts=drafts, speculative_accepted=accepted,
+            token_times=tuple(token_times or ()))
 
     def run_variant(self, streamed, speculative=False, mtp=True, stream=True):
         return self.run_variant_pair(streamed, speculative, mtp, stream)[0]
@@ -1411,6 +1412,26 @@ class ServerBenchStreamTest(unittest.TestCase):
         self.assertEqual(variant["samples"][0]["cache"], "hit")
         self.assertEqual(variant["hit_ttft_ms"],
                          {"median": 100.0, "mad": 0.0, "n": 1})
+
+    def test_inter_token_latency_rides_on_the_token_clock(self):
+        variant = self.run_variant(self.streamed(
+            token_times=(0.0, 0.1, 0.3, 0.6)))
+        # Per-request median of the 100/200/300 ms gaps.
+        self.assertAlmostEqual(variant["samples"][0]["itl_ms"], 200.0)
+        # The variant pools one observation per request, like the other stats.
+        self.assertEqual(variant["hit_itl_ms"]["n"], 1)
+        self.assertAlmostEqual(variant["hit_itl_ms"]["median"], 200.0)
+
+    def test_speculative_arrival_gaps_are_not_decode_latency(self):
+        # A verified MTP pair is emitted back to back, so its arrival gap is
+        # emission cadence; the readout leaves the step figure to
+        # predicted_ms/decode_steps instead.
+        variant = self.run_variant(
+            self.streamed(drafts=2, accepted=1,
+                          token_times=(0.0, 0.01, 0.3, 0.31)),
+            speculative=True)
+        self.assertIsNone(variant["samples"][0]["itl_ms"])
+        self.assertEqual(variant["hit_itl_ms"]["n"], 0)
 
     def test_a_stream_that_does_not_spend_its_budget_fails(self):
         with self.assertRaises(bench.BenchError) as caught:
@@ -1880,6 +1901,23 @@ class BurstClientTest(unittest.TestCase):
             sample = bench.burst_stream_sample("http://x/generate", 5.0, b"")
         self.assertEqual(sample, {"wall_s": 0.5, "ttft_s": 0.1, "queue_ms": 3.0,
                                   "streams": [[1, 2]]})
+
+
+class StreamClockTest(unittest.TestCase):
+    def test_each_token_arrival_is_recorded_from_the_request_start(self):
+        events = [(100.1, {"token": 1}),
+                  (100.3, {"token": 2}),
+                  (100.4, {"finish_reason": "max_tokens",
+                           "timings": {"queue_ms": 0.0}})]
+        with mock.patch.object(bench, "http_sse",
+                               return_value=iter(events)), \
+                mock.patch.object(bench.time, "monotonic", return_value=100.0):
+            streamed = bench.instinct_stream("http://x/generate", 5.0, b"")
+        self.assertEqual(streamed.tokens, [1, 2])
+        self.assertAlmostEqual(streamed.ttft_s, 0.1)
+        self.assertEqual(len(streamed.token_times), 2)
+        self.assertAlmostEqual(streamed.token_times[0], 0.1)
+        self.assertAlmostEqual(streamed.token_times[1], 0.3)
 
 
 class ScoreBodyTest(unittest.TestCase):

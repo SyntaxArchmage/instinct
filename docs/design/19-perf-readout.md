@@ -363,6 +363,13 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   leg 也跟随同一 transport，burst summary 的 `ttft_s` 因此只在流式 burst 上有 n>0
   （用法细节见 `benchmark/README.md`）。未决：TTFT 与 JSON wall 如何放进同一条
   standard recipe。
+- stream leg 的 ITL（`server_bench.py --stream`）：顺序 leg 记录 client 观测的
+  arrival-gap ITL 中位数（每个 sample 的 `itl_ms`；variant 按 cache tag 对**每请求**
+  中位数做 median/MAD）。它是 client 口径（含 SSE write/read 与调度），不是 server
+  侧 decode time；`--speculative` 下一次 verify 连发两个 token，arrival gap 测的是
+  emission cadence，所以 readout 不记录（step-level 看 `predicted_ms/decode_steps`）。
+  未决：是否引入 server 侧 step-level ITL、是否为 MTP 单独定义、burst leg 是否记录
+  逐 token 时钟，以及 ITL 是否进入 standard recipe/gate。
 - group burst：`--n > 1` 与 `--concurrency` 组合（此前测不出——JSON burst client 只读
   单 sample 的 `tokens`，group reply 是 `results` 数组，于是 budget 检查拿到 0 个
   token）。现在 `bench.request_results` 统一这两种 shape，burst sample 按 result 保留

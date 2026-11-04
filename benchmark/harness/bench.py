@@ -669,7 +669,7 @@ def burst_json_sample(url: str, timeout_s: float, body: bytes) -> dict:
 
 def burst_stream_sample(url: str, timeout_s: float, body: bytes) -> dict:
     """One burst request over SSE, with the token-arrival clock it carries."""
-    result = instinct_stream(url, timeout_s, body)
+    result = instinct_stream(url, timeout_s, body, keep_token_times=False)
     return {"wall_s": result.wall_s, "ttft_s": result.ttft_s,
             "queue_ms": result.timings.get("queue_ms"),
             "streams": [result.tokens]}
@@ -813,6 +813,9 @@ class StreamResult(NamedTuple):
     timings: dict
     speculative_drafts: int | None = None
     speculative_accepted: int | None = None
+    # Arrival time of each token from the request start, so a caller can price
+    # inter-token latency without re-reading the transport.
+    token_times: tuple[float, ...] = ()
 
 
 # Folds the token-ID server's /generate SSE stream into one request result.
@@ -820,6 +823,7 @@ def instinct_stream(url: str, timeout: float, body: bytes) -> StreamResult:
     started = time.monotonic()
     last_arrival = started
     tokens = []
+    token_times = []
     ttft_s = None
     finish_reason = None
     timings = {}
@@ -830,9 +834,11 @@ def instinct_stream(url: str, timeout: float, body: bytes) -> StreamResult:
         if "error" in payload:
             fail(f"stream error: {payload['error']}", EXIT_PARTIAL)
         if "token" in payload:
+            elapsed = arrival - started
             if ttft_s is None:
-                ttft_s = arrival - started
+                ttft_s = elapsed
             tokens.append(payload["token"])
+            token_times.append(elapsed)
         if "finish_reason" in payload:
             finish_reason = payload["finish_reason"]
             timings = payload.get("timings") or {}
@@ -841,7 +847,7 @@ def instinct_stream(url: str, timeout: float, body: bytes) -> StreamResult:
     if finish_reason is None or not timings:
         fail("stream ended without finish and timings", EXIT_PARTIAL)
     return StreamResult(last_arrival - started, ttft_s, tokens, finish_reason,
-                        timings, drafts, accepted)
+                        timings, drafts, accepted, tuple(token_times))
 
 
 def log_tail(log_path, limit: int = 800) -> str:

@@ -158,7 +158,13 @@ per-variant argv 差异，且 `/model` 不含 cache 字段），显式传入的 
 `--stream` 把 generate 的两条 leg（顺序与并发）都换到 SSE（`bench.instinct_stream`）：
 terminal event 带同一份 `timings`，所以 cache tag 与 rate 计算和 JSON leg 完全共用；
 每个 sample 额外记录 `ttft_s`，variant 汇总增加各 tag 的 `ttft_ms`（median/MAD），readout
-顶层 `stream` 字段随之为 true。两条 leg 都发 `eos=-1`，所以每条 generate response 必须
+顶层 `stream` 字段随之为 true。SSE client 还记录每个 token 的到达时刻
+（`token_times`），顺序 leg 的每个 sample 记录请求内 arrival-gap ITL 中位数（`itl_ms`），
+variant 按 cache tag 对**每请求**的中位数做 median/MAD（`{tag}_itl_ms`，n = 有该测量的
+请求数），与其它 per-tag 统计同口径。ITL 是 client 观测值（含 SSE write/read 与调度），
+不等于 server 侧 decode time；`--speculative` 一次 verify 连发两个 token，arrival gap
+测到的是 emission cadence，因此不记录（step-level 看 sample 里的
+`predicted_ms/decode_steps`）。burst leg 只保留 wall/TTFT/queue，丢弃逐 token 时钟。两条 leg 都发 `eos=-1`，所以每条 generate response 必须
 恰好跑满 `max_new_tokens × n`（timings 的 `predicted_n`），stream 的 finish 还必须是
 `max_tokens`，否则该 sample 描述的是另一个 workload。burst 的 TTFT 见下面的
 concurrent leg 段。

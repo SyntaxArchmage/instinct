@@ -14,6 +14,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import itertools
 import sys
 import time
 from pathlib import Path
@@ -332,6 +333,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         cache_enabled = not cache_disabled(capacity_tokens, capacity_entries)
         previous = initial
         samples = []
+        itls_by_tag = {tag: [] for tag in CACHE_TAGS}
         score = args.mode == "score"
         # One request's whole output, shared by the sequential and burst legs so
         # the two cannot price the same workload with different budgets. A
@@ -349,6 +351,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                 body = generate_request(args, tokens, stream=args.stream)
             url = f"http://127.0.0.1:{port}{path}"
             ttft_s = None
+            itl_gaps_ms: list[float] = []
             if args.stream:
                 # The SSE leg reads its own wall time and first-token time;
                 # the terminal event carries the same `timings` the JSON
@@ -360,6 +363,13 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                 payload = {"timings": streamed.timings}
                 drafts = streamed.speculative_drafts
                 accepted = streamed.speculative_accepted
+                # A verified MTP pair is emitted back to back, so an arrival
+                # gap measures emission cadence, not decode latency; the
+                # server-side predicted_ms/decode_steps is the step figure.
+                itl_gaps_ms = ([] if args.speculative else
+                               [(later - earlier) * 1000.0
+                                for earlier, later in itertools.pairwise(
+                                    streamed.token_times)])
                 # EOS is disabled, so a completed request spends the whole
                 # budget; anything else would price a different workload.
                 if (streamed.finish_reason != "max_tokens"
@@ -460,7 +470,11 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                         f"{capacity_entries} entries / {capacity_tokens} tokens "
                         f"for {args.hot_prompts} hot prompts",
                         bench.EXIT_PARTIAL)
+            itl_ms = None
+            if itl_gaps_ms:
+                itl_ms = bench.median_mad(itl_gaps_ms)["median"]
             samples.append({"time_s": elapsed, "ttft_s": ttft_s,
+                            "itl_ms": itl_ms,
                             "speculative_drafts": drafts,
                             "speculative_accepted": accepted,
                             "cache": tag,
@@ -481,6 +495,10 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
             accepted_total += sample["speculative_accepted"] or 0
             if sample["ttft_s"] is not None:
                 ttfts_by_tag[tag].append(sample["ttft_s"] * 1000.0)
+            # One observation per request, matching every other per-tag stat;
+            # the request's own median is already in the sample.
+            if sample["itl_ms"] is not None:
+                itls_by_tag[tag].append(sample["itl_ms"])
             # Cache-skipped samples are pure prefill; a miss still includes
             # cache fill/clone/store, so its rate is a lower bound.
             if tag in PREFILL_RATE_TAGS and sample["prompt_ms"] > 0:
@@ -537,6 +555,10 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                for tag, times in times_by_tag.items()},
             **{f"{tag}_ttft_ms": bench.median_mad(values)
                for tag, values in ttfts_by_tag.items()},
+            # JSON legs never fill it, and median_mad reports n=0, matching the
+            # TTFT keys instead of making the key set depend on --stream.
+            **{f"{tag}_itl_ms": bench.median_mad(values)
+               for tag, values in itls_by_tag.items()},
             **{f"{tag}_prefill_tokens_per_s": bench.median_mad(rates)
                for tag, rates in prefill_rates.items()},
             **rate_stats,
