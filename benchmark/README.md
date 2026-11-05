@@ -319,6 +319,20 @@ cache=32768 miss prefill **360.2 t/s**、scored-fwd 124.4 t/s，hit scored-fwd
 prompt logits 打分的 token；`scored_ms` 不含 logsumexp），因此它是 forward-row
 rate，不是 token throughput，也不可与 generate 的 decode t/s 直接比较。
 
+2026-11-05 的 serving matrix（27B Q4_0、CUDA、H800 PCIe / `CUDA_VISIBLE_DEVICES=1`、
+repo commit `0f7181bc`、server build `e5cda879`、`PROMPT=1024`、`CONCURRENCY=4`、
+`MAX_CONCURRENCY=2`，其余走 `server_matrix.sh` 默认；exploratory 快照，非 baseline）：
+- generate JSON/SSE：decode **64.4–64.7 t/s**（各 cache tag），uncached prefill
+  **359.8 / 356.0 t/s**，SSE ITL 顺序 **17.1 ms** / burst **34.2 ms**；TTFT miss
+  **2.9 s** / hit **28 ms**；burst **0.33 req/s**，queue median **3.0–3.2 s**，
+  peak active **2**。
+- group（`n=2`）：decode **60.1–60.5 t/s**；burst **0.31 req/s**，queue median **3.4 s**。
+- speculative（greedy MTP）：decode **23.6 t/s**（对照 plain 64.4 t/s；结论见
+  [11](../docs/design/11-prefill-forward.md)）。
+- score（2×16-token continuations）：scored-fwd **124.0–124.8 t/s**；burst **0.31 req/s**、
+  **0.6 continuations/s**，queue median **4.8 s**，peak active **1**。
+- cache：alternate 请求下 hit rate **0.5**；hit 只省 prefill（TTFT 见上），decode 不变。
+
 `benchmark/harness/server_matrix.sh <model.gguf>` 把上面的 readout 跑成一组
 serving-mode 场景：speculative（先跑，模型没有 draft head 时只付一次 load）、
 generate（JSON）、generate（SSE）、group（`n=2`）与 score。`CONCURRENCY > 0` 时四个
