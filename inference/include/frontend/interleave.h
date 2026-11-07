@@ -4,6 +4,7 @@
 
 #include "scheduler/scheduler.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -15,7 +16,9 @@
 #include <vector>
 
 namespace instinct::frontend {
-// What one InterleavedSessions::run_once() did.
+// What one driver call did. run_once() can return Finished/Cancelled for its
+// single item; run_batch()/run() fold those into the finished vector and only
+// report Idle/Progressed/Failed.
 enum class InterleavedEvent {
     Idle,        // nothing admitted is runnable
     Progressed,  // a prompt chunk was fed, a token was sampled, or a sample started
@@ -54,8 +57,12 @@ struct InterleavedResult {
 // refused and the request never has to wait between samples.
 //
 // The scheduler is not thread-safe, so every call here must come from the
-// executor thread. The driver makes one forward call per run_once(), never a
-// batch: interleaving is what a serial backend can offer today.
+// executor thread. run_once() makes one forward call for one sequence;
+// run_batch() hands out a scheduler group (one prefill chunk when present, then
+// decode items) and calls ModelT::decode_batch once for the decode set. Both
+// use the same Sessions. In a batch, decode_ns is the group's wall time
+// attributed to every sequence in it: an upper bound on that sequence's own
+// model time.
 //
 // Tokens must be identical to the serial driver (generate_stream): chunking a
 // prompt does not change the KV it produces, so the logits at the end of the
@@ -109,15 +116,18 @@ public:
     };
 
     // `scheduler` must outlive the driver and must not be driven by anyone else
-    // while it is used here. Requires a non-null scheduler.
+    // while it is used here. Requires a non-null scheduler. `max_batch` caps
+    // one run_batch() group; 1 degenerates to one item per call.
     InterleavedSessions(const ModelT& model, scheduler::Scheduler* scheduler,
                         TokenSink on_token = {}, CancelCheck cancel = {},
-                        PromptSink on_prompt = {})
+                        PromptSink on_prompt = {}, int max_batch = 1)
         : model_(model),
           scheduler_(scheduler),
           on_token_(std::move(on_token)),
           cancel_(std::move(cancel)),
-          on_prompt_(std::move(on_prompt)) {
+          on_prompt_(std::move(on_prompt)),
+          max_batch_(max_batch < 1 ? 1 : max_batch),
+          vocab_(static_cast<int>(model.config().vocab_size)) {
         if (scheduler_ == nullptr) {
             throw std::invalid_argument("interleaved sessions need a scheduler");
         }
@@ -210,94 +220,165 @@ public:
         return stored.id;
     }
 
-    // Performs one unit of work: the next prompt chunk, one decode token, or
-    // the succession of a sample that has ended. On the request's last sample
-    // finishing, the caller's `finished` out-param holds all of its results.
+    // Performs one unit of work on the serial path: the next prompt chunk, one
+    // decode token, or the succession of a sample that has ended. On the
+    // request's last sample finishing, the caller's `finished` out-param holds
+    // all of its results.
     InterleavedEvent run_once(InterleavedResult* finished = nullptr,
                               std::string* error = nullptr) {
         auto item = scheduler_->step();
         if (!item) return InterleavedEvent::Idle;
-        const auto entry = sessions_.find(item->sequence_id);
-        if (entry == sessions_.end()) {
-            throw std::invalid_argument(
-                "interleaved sessions: scheduler handed out an unknown sequence");
-        }
-        // The slot's request pointer is never dangling: a request is erased
-        // only after the slot that points at it (deliver() runs after the
-        // sessions_ erase in end_sample), and unordered_map keeps element
-        // addresses stable across inserts.
-        Request* request = entry->second.request;
-        if (cancel_ && cancel_(request->id)) {
-            return end_sample(entry, *request, FinishReason::Cancelled, finished);
-        }
-        Slot& slot = entry->second;
+        auto entry = slot_for(item->sequence_id);
         if (item->kind == scheduler::WorkItem::Kind::Prefill) {
-            const std::int32_t* prompt = request->prompt.data();
-            const int prompt_len = request->prompt_length();
-            const bool last = item->prompt_offset + item->tokens == prompt_len;
-            const auto started = std::chrono::steady_clock::now();
-            const bool ok = slot.session.prefill(prompt + item->prompt_offset,
-                                                 item->tokens, last, error);
-            // Only a completed call is charged, matching the serial driver: it
-            // discards the whole result on a model failure, so a failed chunk's
-            // time is never observable there either.
-            if (ok) {
-                slot.prefill_ns += elapsed_ns(started);
-                slot.prompt_fed += item->tokens;
-            }
-            if (!ok) {
-                return end_sample(entry, *request, FinishReason::Cancelled, finished);
-            }
-            // A frontend-admitted request leaves decode room, so a prefill step
-            // normally cannot end a sequence -- but the scheduler contract
-            // allows it for a direct caller (a prompt exactly filling the
-            // context), so the outcome is honoured rather than assumed away:
-            // discarding it would leave the session in the map while the
-            // scheduler had already freed its blocks.
-            if (auto outcome = scheduler_->advance(*item, item->tokens)) {
-                return end_sample(entry, *request, finish_reason_of(*outcome),
-                                  finished);
-            }
-            // The prompt is complete and the sequence is still live: this is
-            // the one instant its state is a cache-valid source, and the one
-            // instant a group can clone its remaining samples from.
-            if (last) {
-                if (request->samples > 1 && !request->source &&
-                    !capture_source(*request, slot.session, error)) {
-                    return end_sample(entry, *request, FinishReason::Cancelled,
-                                      finished);
-                }
-                if (on_prompt_) on_prompt_(request->id, slot.session);
-            }
-            return InterleavedEvent::Progressed;
+            return finish_once(feed_prefill(*item, error), finished);
+        }
+        Request& request = *entry->second.request;
+        if (cancel_ && cancel_(request.id)) {
+            return finish_once(end_item(entry, request, FinishReason::Cancelled),
+                               finished);
         }
         StepResult step;
         const auto started = std::chrono::steady_clock::now();
-        const bool ok = slot.session.step(&step, error);
+        const bool ok = entry->second.session.step(&step, error);
         // Same rule as prefill: a failed step contributes no time.
-        if (ok) slot.decode_ns += elapsed_ns(started);
+        if (ok) entry->second.decode_ns += elapsed_ns(started);
         if (!ok) {
-            return end_sample(entry, *request, FinishReason::Cancelled, finished);
+            return finish_once(end_item(entry, request, FinishReason::Cancelled),
+                               finished);
         }
-        // A terminal token is sampled from the current logits and never
-        // decoded; the serial driver counts steps the same way.
-        if (!step.done) ++slot.decode_steps;
-        if (on_token_ && !on_token_(request->id, step)) {
-            return end_sample(entry, *request, FinishReason::Cancelled, finished);
+        return finish_once(post_token(entry, *item, step), finished);
+    }
+
+    // Processes one scheduler group: its prefill chunk (if any) runs one at a
+    // time, then every decode item samples, the decode set runs one
+    // ModelT::decode_batch, and each row is installed and emitted. Finished
+    // requests are appended to `finished`; drain until Idle. A token sink may
+    // cancel another session in the group, so later rows are re-found by id.
+    InterleavedEvent run_batch(
+        std::vector<InterleavedResult>* finished = nullptr,
+        std::string* error = nullptr) {
+        scheduler_->step_batch(max_batch_, group_);
+        if (group_.empty()) return InterleavedEvent::Idle;
+        bool failed = false;
+        const auto collect = [&](ItemOutcome outcome) {
+            if (outcome.event == InterleavedEvent::Failed) failed = true;
+            if (outcome.finished && finished != nullptr) {
+                finished->push_back(std::move(*outcome.finished));
+            }
+        };
+
+        for (const scheduler::WorkItem& item : group_) {
+            if (item.kind != scheduler::WorkItem::Kind::Prefill) continue;
+            collect(feed_prefill(item, error));
         }
-        // The session's own ending is the reason the client asked for, so it
-        // wins: booking the token through advance() and then letting the
-        // scheduler's budget relabel an EOS as MaxTokens would be a lie.
-        if (slot.session.finished()) {
-            return end_sample(entry, *request, slot.session.finish_reason(), finished);
+
+        pending_.clear();
+        for (const scheduler::WorkItem& item : group_) {
+            if (item.kind != scheduler::WorkItem::Kind::Decode) continue;
+            auto entry = sessions_.find(item.sequence_id);
+            if (entry == sessions_.end()) continue;  // a callback cancelled it
+            Request& request = *entry->second.request;
+            if (cancel_ && cancel_(request.id)) {
+                collect(end_item(entry, request, FinishReason::Cancelled));
+                continue;
+            }
+            StepResult step;
+            const auto started = std::chrono::steady_clock::now();
+            const bool ok = entry->second.session.sample_next(&step, error);
+            if (ok) entry->second.decode_ns += elapsed_ns(started);
+            if (!ok) {
+                collect(end_item(entry, request, FinishReason::Cancelled));
+                continue;
+            }
+            if (step.done) {
+                collect(post_token(entry, item, step));
+                continue;
+            }
+            pending_.push_back({item, step});
         }
-        // The scheduler's bound can end a sequence instead; it does so in the
-        // call that booked the last reachable token.
-        if (auto outcome = scheduler_->advance(*item, 1)) {
-            return end_sample(entry, *request, finish_reason_of(*outcome),
-                              finished);
+        if (pending_.empty()) {
+            return failed ? InterleavedEvent::Failed
+                          : InterleavedEvent::Progressed;
         }
-        return InterleavedEvent::Progressed;
+        // A terminal token's sink may have cancelled a later session; compact
+        // those rows so batch index and pending index stay aligned.
+        pending_.erase(
+            std::remove_if(
+                pending_.begin(), pending_.end(),
+                [&](const PendingDecode& pending) {
+                    return sessions_.find(pending.item.sequence_id) ==
+                           sessions_.end();
+                }),
+            pending_.end());
+        if (pending_.empty()) {
+            return failed ? InterleavedEvent::Failed
+                          : InterleavedEvent::Progressed;
+        }
+
+        batch_tokens_.clear();
+        batch_states_.clear();
+        for (const PendingDecode& pending : pending_) {
+            auto entry = slot_for(pending.item.sequence_id);
+            batch_tokens_.push_back(pending.step.token);
+            batch_states_.push_back(entry->second.session.state());
+        }
+        if (batch_states_.empty()) {
+            return failed ? InterleavedEvent::Failed
+                          : InterleavedEvent::Progressed;
+        }
+        const int batch = static_cast<int>(batch_states_.size());
+        const std::size_t needed =
+            static_cast<std::size_t>(batch) * static_cast<std::size_t>(vocab_);
+        if (batch_logits_.size() < needed) batch_logits_.resize(needed);
+        const auto batch_started = std::chrono::steady_clock::now();
+        const bool ok = model_.decode_batch(
+            batch_tokens_.data(), batch, batch_states_.data(),
+            &batch_scratch_, batch_logits_.data(), error);
+        const std::uint64_t batch_ns = elapsed_ns(batch_started);
+        if (!ok) {
+            const std::string message =
+                message_of(error, "batch decode failed");
+            for (const PendingDecode& pending : pending_) {
+                auto entry = sessions_.find(pending.item.sequence_id);
+                if (entry == sessions_.end()) continue;
+                Request& request = *entry->second.request;
+                (void)entry->second.session.reject_decoded(message);
+                collect(end_item(entry, request, FinishReason::Cancelled));
+            }
+            return InterleavedEvent::Failed;
+        }
+        for (std::size_t row = 0; row < pending_.size(); ++row) {
+            auto entry = sessions_.find(pending_[row].item.sequence_id);
+            if (entry == sessions_.end()) continue;  // cancelled in between
+            Slot& slot = entry->second;
+            slot.decode_ns += batch_ns;
+            const float* logits_row =
+                batch_logits_.data() + row * static_cast<std::size_t>(vocab_);
+            if (!slot.session.accept_decoded(logits_row, error)) {
+                const std::string message =
+                    message_of(error, "accept_decoded failed");
+                (void)slot.session.reject_decoded(message);
+                collect(end_item(entry, *slot.request,
+                                 FinishReason::Cancelled));
+                continue;
+            }
+            collect(post_token(entry, pending_[row].item, pending_[row].step));
+        }
+        return failed ? InterleavedEvent::Failed
+                      : InterleavedEvent::Progressed;
+    }
+
+    // One executor step: the serial path at max_batch == 1, a scheduler group
+    // otherwise. Both append finished requests to `finished`.
+    InterleavedEvent run(std::vector<InterleavedResult>* finished = nullptr,
+                         std::string* error = nullptr) {
+        if (max_batch_ > 1) return run_batch(finished, error);
+        InterleavedResult one;
+        const auto event = run_once(&one, error);
+        if (finished != nullptr && one.request_id >= 0) {
+            finished->push_back(std::move(one));
+        }
+        return event;
     }
 
     // Releases a request early (a client that went away), every sample it has
@@ -500,6 +581,110 @@ private:
         return InterleavedEvent::Failed;
     }
 
+    // One item's result: the driver event and, when the item ended the
+    // request, the delivered result.
+    struct ItemOutcome {
+        InterleavedEvent event = InterleavedEvent::Progressed;
+        std::optional<InterleavedResult> finished;
+    };
+
+    SlotIterator slot_for(int sequence_id) {
+        auto entry = sessions_.find(sequence_id);
+        if (entry == sessions_.end()) {
+            throw std::invalid_argument(
+                "interleaved sessions: scheduler handed out an unknown sequence");
+        }
+        return entry;
+    }
+
+    static std::string message_of(std::string* error, const char* fallback) {
+        return error != nullptr && !error->empty() ? *error : fallback;
+    }
+
+    ItemOutcome end_item(SlotIterator entry, Request& request,
+                         FinishReason reason) {
+        InterleavedResult result;
+        const auto event = end_sample(entry, request, reason, &result);
+        ItemOutcome outcome;
+        outcome.event = event;
+        if (result.request_id >= 0) {
+            outcome.finished.emplace(std::move(result));
+        }
+        return outcome;
+    }
+
+    static InterleavedEvent finish_once(ItemOutcome outcome,
+                                        InterleavedResult* finished) {
+        if (outcome.finished && finished != nullptr) {
+            *finished = std::move(*outcome.finished);
+        }
+        return outcome.event;
+    }
+
+    // Feed one prefill chunk; shared by the serial and group paths.
+    ItemOutcome feed_prefill(const scheduler::WorkItem& item,
+                             std::string* error) {
+        auto entry = slot_for(item.sequence_id);
+        Request& request = *entry->second.request;
+        if (cancel_ && cancel_(request.id)) {
+            return end_item(entry, request, FinishReason::Cancelled);
+        }
+        Slot& slot = entry->second;
+        const int prompt_len = request.prompt_length();
+        const bool last = item.prompt_offset + item.tokens == prompt_len;
+        const auto started = std::chrono::steady_clock::now();
+        const bool ok = slot.session.prefill(
+            request.prompt.data() + item.prompt_offset, item.tokens, last,
+            error);
+        // Only a completed call is charged: a failed chunk is discarded, so its
+        // time must not be observable.
+        if (ok) {
+            slot.prefill_ns += elapsed_ns(started);
+            slot.prompt_fed += item.tokens;
+        }
+        if (!ok) {
+            return end_item(entry, request, FinishReason::Cancelled);
+        }
+        // A prefill step can end a sequence only for a direct caller whose
+        // prompt exactly fills the context; honour the outcome.
+        if (auto outcome = scheduler_->advance(item, item.tokens)) {
+            return end_item(entry, request, finish_reason_of(*outcome));
+        }
+        // The completed prompt is the one instant its state is a cache-valid
+        // source and a group can clone its remaining samples from.
+        if (last) {
+            if (request.samples > 1 && !request.source &&
+                !capture_source(request, slot.session, error)) {
+                return end_item(entry, request, FinishReason::Cancelled);
+            }
+            if (on_prompt_) on_prompt_(request.id, slot.session);
+        }
+        return ItemOutcome{};
+    }
+
+    // Emit a sampled/decoded token and advance or finish its sequence. Shared
+    // by the serial and group paths; the caller has already installed logits.
+    ItemOutcome post_token(SlotIterator entry, const scheduler::WorkItem& item,
+                           const StepResult& step) {
+        Request& request = *entry->second.request;
+        Slot& slot = entry->second;
+        // A terminal token is sampled from the current logits and never
+        // decoded; both paths count steps the same way.
+        if (!step.done) ++slot.decode_steps;
+        if (on_token_ && !on_token_(request.id, step)) {
+            return end_item(entry, request, FinishReason::Cancelled);
+        }
+        // The session's own ending wins over the scheduler's budget: relabelling
+        // an EOS as MaxTokens would be a lie.
+        if (slot.session.finished()) {
+            return end_item(entry, request, slot.session.finish_reason());
+        }
+        if (auto outcome = scheduler_->advance(item, 1)) {
+            return end_item(entry, request, finish_reason_of(*outcome));
+        }
+        return ItemOutcome{};
+    }
+
     // Starts the request's next sample into the slot its predecessor just
     // released: it is the only caller, and end_sample() is what released the
     // slot, so the cap cannot refuse it and the pool cannot either (the same
@@ -582,5 +767,17 @@ private:
     SlotMap sessions_;
     RequestMap requests_;
     int next_request_id_ = 0;
+    int max_batch_;
+    int vocab_;
+    typename ModelT::BatchState batch_scratch_;
+    std::vector<float> batch_logits_;
+    std::vector<std::int32_t> batch_tokens_;
+    std::vector<typename Session<ModelT>::State*> batch_states_;
+    std::vector<scheduler::WorkItem> group_;
+    struct PendingDecode {
+        scheduler::WorkItem item;
+        StepResult step;
+    };
+    std::vector<PendingDecode> pending_;
 };
 }  // namespace instinct::frontend

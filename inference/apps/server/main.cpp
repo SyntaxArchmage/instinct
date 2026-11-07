@@ -1414,7 +1414,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         publish_cache_gauges(cache, stats);
     };
     InterleavedSessions<ModelT> driver(model, &scheduler, on_token, cancel,
-                                       on_prompt);
+                                       on_prompt, max_concurrency);
 
     // Everything a popped task owes before it runs: the abandoned check, the
     // queue-latency readout (a wait that expired while queued is not latency of
@@ -1601,6 +1601,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         }
     };
 
+    std::vector<InterleavedResult> done;
     while (true) {
         if (!live.empty()) {
             // Live sequences are driven whether or not anything new arrives, so
@@ -1613,18 +1614,20 @@ void run_executor(const ModelT& model, TaskQueue* queue,
                 dispatch(handoff->first, std::move(handoff->second),
                          *queue_ns, true);
             }
-            InterleavedResult done;
+            done.clear();
             try {
-                const auto event = driver.run_once(&done);
-                // Unreachable: an admitted sequence always has work, so step()
-                // always hands one out.
+                // max_batch == 1 keeps the serial step() path; a larger cap
+                // hands out a scheduler group and runs one decode_batch.
+                const auto event = driver.run(&done);
+                // Unreachable: an admitted sequence always has work, so the
+                // driver always hands one out.
                 if (event == InterleavedEvent::Idle) {
                     abort_live("driver went idle with work live");
                 }
             } catch (const std::exception& exception) {
                 abort_live(exception.what());
             }
-            if (done.request_id >= 0) finish_generation(done);
+            for (InterleavedResult& finished : done) finish_generation(finished);
             continue;
         }
         // Nothing is live: the model is free, so the next task may be one the

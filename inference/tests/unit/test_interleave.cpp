@@ -27,6 +27,7 @@ using instinct::frontend::InterleavedResult;
 using instinct::frontend::InterleavedSessions;
 using instinct::models::qwen38::Config;
 using instinct::models::qwen38::Model;
+using instinct::models::qwen38::ModelState;
 using instinct::scheduler::AdmissionLimits;
 using instinct::scheduler::BlockManager;
 using instinct::scheduler::Scheduler;
@@ -76,6 +77,20 @@ std::vector<InterleavedResult> drain(InterleavedSessions<Model>& driver,
     return finished;
 }
 
+// Drains a group driver; run() appends finished requests in place.
+template <typename ModelT>
+std::vector<InterleavedResult> drain_batch(InterleavedSessions<ModelT>& driver,
+                                           int rounds = 400) {
+    std::vector<InterleavedResult> finished;
+    while (driver.active() > 0 && rounds-- > 0) {
+        const auto event = driver.run(&finished);
+        CHECK(event != InterleavedEvent::Failed);
+        if (event == InterleavedEvent::Idle) break;
+    }
+    CHECK(driver.active() == 0);
+    return finished;
+}
+
 // A group's samples must reproduce the serial group driver token for token:
 // same prompt, same seed + i, so cloning the prompt cannot change the answer.
 void check_group_matches(const InterleavedResult& done,
@@ -91,6 +106,43 @@ void check_group_matches(const InterleavedResult& done,
 int prompt_fed_of(const InterleavedResult& done) {
     return static_cast<int>(instinct::frontend::total_prompt_fed(done.results));
 }
+// Wraps Model to record the largest decode_batch width. The CPU fallback loops
+// decode(), so without this a driver that never groups would still pass the
+// token-parity test.
+class RecordingModel {
+public:
+    using State = ModelState;
+    using BatchState = Model::BatchState;
+
+    RecordingModel(const Model& model, int* max_batch)
+        : model_(model), max_batch_(max_batch) {}
+
+    const Config& config() const { return model_.config(); }
+    State new_state() const { return model_.new_state(); }
+    bool forward(const std::int32_t* tokens, int seq, State* state, float* logits,
+                 std::string* error) const {
+        return model_.forward(tokens, seq, state, logits, error);
+    }
+    bool decode(std::int32_t token, State* state, float* logits,
+                std::string* error) const {
+        return model_.decode(token, state, logits, error);
+    }
+    bool clone_state(const State& source, State* destination) const {
+        return model_.clone_state(source, destination);
+    }
+    bool decode_batch(const std::int32_t* tokens, int batch,
+                      State* const* states, BatchState* scratch, float* logits,
+                      std::string* error) const {
+        if (batch > *max_batch_) *max_batch_ = batch;
+        return model_.decode_batch(tokens, batch, states, scratch, logits,
+                                   error);
+    }
+
+private:
+    const Model& model_;
+    int* max_batch_;
+};
+
 }  // namespace
 
 int main() {
@@ -452,6 +504,57 @@ int main() {
                 CHECK(result.results[i].decode_steps == 0);
             }
             CHECK(group_cancel_manager.free_blocks() == kBlockCount);
+        }
+
+        // One run_batch group must reproduce the serial driver. The tiny CPU
+        // model's decode_batch loops decode(); the driver samples every decode
+        // session first, then installs the group's rows.
+        {
+            // Longer budgets than the first block: the short prompt starts
+            // decoding while the long prompt is still prefilling, so both must
+            // be alive for one two-wide batch.
+            const GenerateRequest batch_long_request = request(long_prompt, 8);
+            const GenerateRequest batch_short_request = request(short_prompt, 8);
+            const auto batch_expected_long =
+                generate(*model, batch_long_request, &error);
+            const auto batch_expected_short =
+                generate(*model, batch_short_request, &error);
+            CHECK(batch_expected_long.has_value() &&
+                  batch_expected_short.has_value());
+            BlockManager batch_manager(kBlockTokens, kBlockCount);
+            AdmissionLimits batch_limits;
+            batch_limits.max_sequences = 4;
+            batch_limits.min_decode_headroom = 4;
+            Scheduler batch_scheduler(&batch_manager, kChunk, batch_limits);
+            int max_batch = 0;
+            RecordingModel recording(*model, &max_batch);
+            InterleavedSessions<RecordingModel> batched(
+                recording, &batch_scheduler, {}, {}, {}, 2);
+            const auto batched_long =
+                batched.submit(batch_long_request, &error);
+            const auto batched_short =
+                batched.submit(batch_short_request, &error);
+            CHECK(batched_long.has_value() && batched_short.has_value());
+            const std::vector<InterleavedResult> done = drain_batch(batched);
+            CHECK(done.size() == 2);
+            // The CPU fallback loops decode(), so record the width to prove the
+            // group actually formed rather than passing with batch == 1.
+            CHECK(max_batch >= 2);
+            for (const InterleavedResult& result : done) {
+                const GenerateResult* expected = nullptr;
+                if (result.request_id == *batched_long) {
+                    expected = &*batch_expected_long;
+                } else if (result.request_id == *batched_short) {
+                    expected = &*batch_expected_short;
+                }
+                CHECK(expected != nullptr);
+                CHECK(result.results.size() == 1);
+                CHECK(result.results.front().tokens == expected->tokens);
+                CHECK(result.results.front().logprobs == expected->logprobs);
+                CHECK(result.results.front().finish_reason ==
+                      expected->finish_reason);
+            }
+            CHECK(batch_manager.free_blocks() == kBlockCount);
         }
 
         // A speculative request is refused rather than silently driven by the

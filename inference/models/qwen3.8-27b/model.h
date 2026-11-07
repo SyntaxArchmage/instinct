@@ -68,6 +68,9 @@ class Model {
 public:
     using Snapshot = ModelSnapshot;
 
+    // The CPU fallback has no batch scratch; decode_batch loops decode().
+    struct BatchState {};
+
     static std::optional<Model> load(const loader::GgufModel& model,
                                      const loader::MappedFile& file,
                                      std::string* error = nullptr);
@@ -88,6 +91,13 @@ public:
     // Appends one token to `state`.
     bool decode(std::int32_t token, ModelState* state, float* logits,
                 std::string* error = nullptr) const;
+
+    // Batched decode fallback: loops decode() per sequence. The CUDA model
+    // shares one MLP/lm_head pass across the batch; the frontend driver is the
+    // same for both. `logits` is host [batch, vocab].
+    bool decode_batch(const std::int32_t* tokens, int batch,
+                      ModelState* const* states, BatchState* scratch,
+                      float* logits, std::string* error = nullptr) const;
 
     // One MTP draft step: given the main model's h_nextn at the last processed
     // token and `token` (the next token, not yet fed to the main model), write

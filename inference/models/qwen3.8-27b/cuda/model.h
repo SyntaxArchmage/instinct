@@ -89,6 +89,7 @@ struct DeviceModelState {
 class DeviceModel {
 public:
     using Snapshot = DeviceSnapshot;
+    using BatchState = DeviceBatchState;
 
     static std::optional<DeviceModel> load(const loader::GgufModel& model,
                                            const loader::MappedFile& file,

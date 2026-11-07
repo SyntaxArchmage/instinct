@@ -157,6 +157,13 @@ KV capacity 和 roofline utilization 作为 exit criteria。
 - Exit criteria：B4 aggregate ≥3×、B8 ≥6×；per-session p99 ITL 不超过 B1 的 2×；
   每条 sequence 与串行 greedy 流逐 token parity。
 
+**2026-11-08 实测（27B Q4_0，prompt 32 / new 32，cache off）**：`run_batch` 接通后
+c=2/4/8 的 `peak_active = C`、`active>1` 占比高，但 burst aggregate 约
+62/64/70 tok/s，per-step 时间随 C 近似线性增长——`linear_q4_dp4a` 在 batch>1 已从
+memory-bound 转为 compute-bound，weight read 不再是共享瓶颈。driver/scheduler 已不是
+瓶颈；下一步必须是 batch-aware tensor-core/MMQ decode GEMM（以及 prefill 路径），
+batching 才能兑现 exit criteria。
+
 ### Phase 2 — prefill 与 KV
 
 - Prefill 走 tensor-core/MMQ 路径（sm_89/sm_120 上 FP8/FP4 优先于 dp4a），
@@ -267,3 +274,6 @@ KV capacity 和 roofline utilization 作为 exit criteria。
 - Apple Silicon / AMD 在 v1 是否只做 conventional fallback、不做性能承诺。
 - MTP/DFlash 在真实 coding/agent workload 的 acceptance rate，以及 24–32 GB 能否
   同时放下 target、draft 与 KV。
+- batch path 的 per-request `decode_ns` 当前是 group wall time 的上界；readout 的
+  aggregate 必须用 burst/executor wall，不能 sum per-request `predicted_ms`。
+  group stats 从 executor 边界出口后，再冻结 batch readout 的计时口径。

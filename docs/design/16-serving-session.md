@@ -766,16 +766,19 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 - tokenizer / chat template 如何包裹 Session（token-ID 边界不变）。
 - per-request Session/DeviceModelState 生命周期与复用、CUDA 显存 admission 与
   backpressure。**串行**的 concurrent model 执行已落地（见上文的调度器驱动 executor）：
-  `max_concurrency` 条 sequence 在同一线程上交错；把多条 sequence 合成一次 forward 的
-  **batching** 仍归 [11](11-prefill-forward.md)/M4，它要求 backend 能服务一个 group，
-  而现在的 kernel 只能服务一条。
+  `max_concurrency` 条 sequence 在同一线程上交错。executor 侧的 **batching seam** 也已
+  落地：`Scheduler::step_batch` 的 mixed group + `InterleavedSessions::run_batch` +
+  `ModelT::decode_batch`（27B c=2/4/8 readout `peak_active = C`）；真正让 batch 兑现的
+  batch-aware GEMM/prefill 与 group timing 仍归 [11](11-prefill-forward.md)/
+  [20](20-serving-ceiling.md)。
 - M4 scheduler 落地后，`ModelState` 的 ownership 是否从 Session 迁移到 runtime allocator。
 - group sampling（`n>1`）已在 driver 内推进：一次只跑一个 sample，group 只占 1 个
   sequence slot，也不再挡住已交错的 sequence（见上文的 executor 段）。剩下的 OPEN 是
   **按 sample 的 admission 计费**：一个 `n=16` 的请求在最坏情况下占住 1 个 slot 的时间是
   16 条 generation 之和，旁边排队的请求只能等。基于剩余工作量的 admission/调度（让
   group 与普通请求按 token 预算公平分享 slot）归 M4 scheduler。
-- continuous batching 归 [11](11-prefill-forward.md) OPEN，不在本 topic 重复。
+- continuous batching 的 kernel/prefill 侧归 [11](11-prefill-forward.md) OPEN；
+  executor seam 已落地（见上条），不在本 topic 重复。
 - body 上限目前完全由 model shape 推出（`request_body_limit`），没有 operator 可调的
   上限：262k context 的模型会强制每连接约 2.9 MB 的 accept 窗口，且 keep-alive 连接
   的缓冲区容量在 `clear()` 后保留。是否需要独立于模型的可配置上限（以及容量回落策略）

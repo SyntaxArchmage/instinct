@@ -267,6 +267,27 @@ bool Model::decode(std::int32_t token, ModelState* state, float* logits,
     return forward(&token, 1, state, logits, error);
 }
 
+bool Model::decode_batch(const std::int32_t* tokens, int batch,
+                         ModelState* const* states, BatchState* scratch,
+                         float* logits, std::string* error) const {
+    (void)scratch;
+    if (tokens == nullptr || states == nullptr || logits == nullptr ||
+        batch <= 0) {
+        return fail(error, "invalid tokens, states, logits, or batch");
+    }
+    const int vocab = static_cast<int>(config_.vocab_size);
+    for (int index = 0; index < batch; ++index) {
+        if (states[index] == nullptr) return fail(error, "null state");
+    }
+    for (int index = 0; index < batch; ++index) {
+        if (!decode(tokens[index], states[index], logits + index * vocab,
+                    error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Model::mtp_decode(std::int32_t token, ModelState* state, float* logits,
                        std::string* error) const {
     if (!mtp_) return fail(error, "MTP weights are not loaded");
