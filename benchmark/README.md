@@ -350,26 +350,36 @@ cache 对照）；artifact 在 `--spec-digest` 下记录它实际执行的 resol
 digest。set-level provenance（code/hardware/build）只探测一次，写入
 `<prefix>.provenance.json` 并由每个 child 复用。`<prefix>.meta.json` 是
 `contract/schema/server-matrix.v1.json` 描述的 closed manifest：记录 suite
-id/version/schema/file_sha256、`tier_digest`（workload + resolved scenarios 的
+id/version/schema/file_sha256、`tier_digest`（该 tier 有序 scenario digest 的
 canonical digest）、tier、workload、attempted scenarios 与每个 scenario 的 digest、
 provenance 与 `running`/`complete`/`failed`（含信号中断），partial 矩阵不会被误读成
 完整数据。suite 形状由 `contract/schema/server-suite.v1.json` 校验（含
 `minProperties`/`uniqueItems`），mode 语义由 `server_suite.request_shape_errors` 与
-`server_bench` CLI 共用同一实现；JSON 读取统一拒绝 duplicate key。格式选择记录在
-[19](../docs/design/19-perf-readout.md)。它不是 baseline（没有 committed 期望值）。
+`server_bench` CLI 共用同一实现；JSON 读取统一拒绝 duplicate key。每个 scenario
+digest 只覆盖它实际执行的 workload 字段（mixed burst 不含 sequential leg 的
+`requests`/cache sweep/pattern），所以未被消费的 knob 不会改动 digest。matrix 只向
+child 传 `--suite/--tier/--scenario` 与 infra（model/server/out/provenance/
+`--spec-digest`）；`server_bench` 自己从同一 catalog 解析 recipe，并对传入的
+`spec_digest` 做 cross-check——catalog 是测量语义的唯一来源，driver 不再翻译第二套
+argv。格式选择记录在 [19](../docs/design/19-perf-readout.md)。它不是 baseline（没有
+committed 期望值）。
 
 `benchmark/harness/server_matrix_report.py <prefix.meta.json> ...` 把一组（可跨
 模型/commit 的）矩阵 artifact 汇总成一张表：每行是
-一个 (set, tier, scenario, cache variant)，`set` 带模型名，`tier`、`digest` 与
+一个 (set, tier, scenario, class, cache variant)，`set` 带模型名，`tier`、`digest` 与
 `commit` 列分别记录档位、`tier_digest` 前 8 位和短 sha（dirty 以 `+` 标记）；rate
-列按 `RATE_METRICS` 的 label 区分 `decode:`（tokens/s）与 `scored-fwd:`
-（forward rows/s），per-tag 中位数保留为 `tag=value`；burst 列只出现在该 scenario 的
-第一个 variant 行（burst 是 cold workload，与该 variant 的 cache 配置无关），给出
-req/s、queue、ITL 与 `continuations_per_s`。非 complete 的 set、complete 但缺
-artifact 的 set、跨 set 的 `tier_digest` 不一致，以及 artifact 的 `spec_digest` 与
-manifest 记录不一致都会打 warning。mixed traffic（generate 与
-score 同时排队）用该 catalog 表达不了：gate 的 `mixed_traffic` leg 只保正确性，mixed
-的 throughput/queueing 仍无 readout。
+列读 artifact 自带的 metric descriptor（`rate_key`/`rate_label`/`unit`），区分
+`decode:`（tokens/s）与 `scored-fwd:`（forward rows/s），per-tag 中位数保留为
+`tag=value`；burst 列只出现在该 scenario 的第一个 variant 行（burst 是 cold
+workload，与该 variant 的 cache 配置无关），给出 req/s、queue、ITL 与
+`continuations_per_s`。非 complete 的 set、complete 但缺 artifact 的 set、跨 set 的
+`tier_digest` 不一致，以及 artifact 的 `spec_digest` 与 manifest 记录不一致都会打
+warning。`mixed-burst` scenario 是 phase 1 的 mixed readout：closed-loop burst 的
+每个 request 属于 catalog 声明的 traffic class（`name`/`kind`/`share`/
+`prompt_start`），`sequence: weighted` 的 smooth weighted round-robin 把 class
+展开成 `dispatch` 并写进 artifact，artifact 按 class 报 n/median/MAD/queue 与该
+class 自己的 counter，report 的 `class` 列对单 class scenario 就是其 mode、对
+mixed 就是 class name；weights、open-loop arrival 与 SLO/goodput 仍未做。
 
 ### Server parity/throughput vs llama-server
 

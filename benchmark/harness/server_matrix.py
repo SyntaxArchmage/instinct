@@ -46,42 +46,23 @@ def collect_provenance(run: Run) -> dict:
             "build": bench.build_info(server, None)}
 
 
-def scenario_argv(scenario, workload: server_suite.Workload, digest: str,
-                  provenance_path: Path, run: Run,
-                  out_path: Path) -> list[str]:
-    argv = [run.python, str(BENCH), "--model", str(run.model)]
+def scenario_argv(scenario: str, digest: str, provenance_path: Path,
+                  run: Run, out_path: Path, suite_path: Path,
+                  tier: str) -> list[str]:
+    """Infrastructure plus a catalog reference; the executor resolves the rest.
+
+    The catalog is the measurement authority, so the driver does not translate
+    workload knobs into flags: a second translation would be a second place to
+    drift from the digest the manifest attests.
+    """
+    argv = [run.python, str(BENCH), "--model", str(run.model),
+            "--suite", str(suite_path), "--tier", tier,
+            "--scenario", scenario,
+            "--spec-digest", digest,
+            "--provenance", str(provenance_path),
+            "--out", str(out_path)]
     if run.server is not None:
         argv += ["--server", str(run.server)]
-    argv += ["--prompt-tokens", str(workload.prompt_tokens),
-             "--requests", str(workload.requests),
-             "--cache-budgets",
-             ",".join(str(value) for value in workload.cache_budgets),
-             "--cache-entries",
-             ",".join(str(value) for value in workload.cache_entries),
-             "--max-concurrency", str(workload.max_concurrency),
-             "--max-queued", str(workload.max_queued),
-             "--prefill-chunk", str(workload.prefill_chunk),
-             "--pattern", workload.pattern]
-    if workload.hot_prompts is not None:
-        argv += ["--hot-prompts", str(workload.hot_prompts)]
-    if workload.suffix_tokens is not None:
-        argv += ["--suffix-tokens", str(workload.suffix_tokens)]
-    if isinstance(scenario, server_suite.ScoreScenario):
-        argv += ["--mode", "score",
-                 "--continuations", str(scenario.continuations),
-                 "--continuation-tokens", str(scenario.continuation_tokens)]
-    else:
-        argv += ["--max-new-tokens", str(workload.max_new_tokens)]
-        if scenario.n > 1:
-            argv += ["--n", str(scenario.n)]
-        if scenario.stream:
-            argv += ["--stream"]
-        if scenario.speculative:
-            argv += ["--speculative"]
-    if scenario.burst_concurrency > 0:
-        argv += ["--concurrency", str(scenario.burst_concurrency)]
-    argv += ["--provenance", str(provenance_path), "--spec-digest", digest,
-             "--out", str(out_path)]
     return argv
 
 
@@ -131,13 +112,13 @@ def _run(args, suite: server_suite.Suite, tier_name: str, execute,
               prefix=args.out_dir / f"server_{args.model.stem}_{stamp}")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     meta_path = Path(str(run.prefix) + ".meta.json")
+    scenario_digests = {
+        name: server_suite.scenario_digest(suite, tier_name, name)
+        for name in tier.scenarios}
     suite_info = {"id": suite.id, "version": suite.version,
                   "schema": suite.schema, "path": str(args.suite),
                   "tier_digest": server_suite.recipe_digest(suite, tier_name),
                   "file_sha256": suite.file_sha256}
-    scenario_digests = {
-        name: server_suite.scenario_digest(suite, tier_name, name)
-        for name in tier.scenarios}
     provenance = collect(run)
     provenance_path = Path(str(run.prefix) + ".provenance.json")
     bench.write_json(provenance_path, provenance)
@@ -147,13 +128,14 @@ def _run(args, suite: server_suite.Suite, tier_name: str, execute,
     attempted: list[str] = []
     write_manifest(meta_path, "running", suite_info, scenario_digests, run,
                    tier_name, tier.workload, attempted, provenance)
+    suite_path = Path(args.suite).resolve()
     try:
         for name in tier.scenarios:
             attempted.append(name)
             out_path = Path(f"{run.prefix}_{name}.json")
-            argv = scenario_argv(suite.scenarios[name], tier.workload,
-                                 scenario_digests[name], provenance_path,
-                                 run, out_path)
+            argv = scenario_argv(name, scenario_digests[name],
+                                 provenance_path, run, out_path,
+                                 suite_path, tier_name)
             execute(argv, check=True)
     except subprocess.CalledProcessError as error:
         write_manifest(meta_path, "failed", suite_info, scenario_digests, run,

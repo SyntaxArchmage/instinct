@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "server-suite.v1.json",
   "title": "serving benchmark scenario catalog v1",
-  "description": "Versioned catalog for the HTTP serving readout: scenarios name a request shape, tiers name the complete measurement recipe and the scenarios to run. Shape is closed here; mode-dependent semantics (score has no stream/n/speculative, speculative needs two tokens and no burst, tiers reference defined scenarios, pattern-specific knobs) live in server_suite.py's typed loader.",
+  "description": "Versioned catalog for the HTTP serving readout: scenarios name a request shape, tiers name the complete measurement recipe and the scenarios to run. Shape is closed here; mode-dependent semantics (score has no stream/n/speculative, speculative needs two tokens and no burst, mixed classes have kind-specific fields and disjoint prompt ranges, tiers reference defined scenarios, pattern-specific knobs) live in server_suite.py's typed loader.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "id", "version", "default_tier", "scenarios", "tiers"],
@@ -28,13 +28,35 @@
       "additionalProperties": false,
       "required": ["mode"],
       "properties": {
-        "mode": {"enum": ["generate", "score"]},
+        "mode": {"enum": ["generate", "score", "mixed"]},
         "stream": {"type": "boolean"},
         "n": {"type": "integer", "minimum": 1},
         "speculative": {"type": "boolean"},
         "continuations": {"type": "integer", "minimum": 1},
         "continuation_tokens": {"type": "integer", "minimum": 1},
-        "burst_concurrency": {"type": "integer", "minimum": 0}
+        "burst_concurrency": {"type": "integer", "minimum": 0},
+        "sequence": {"enum": ["weighted"]},
+        "cache_tokens": {"type": "integer", "minimum": 0},
+        "classes": {
+          "type": "array",
+          "minItems": 2,
+          "items": {"$ref": "#/definitions/mixed_class"}
+        }
+      }
+    },
+    "mixed_class": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "share", "prompt_start"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1,
+                 "pattern": "[a-z][a-z0-9-]*"},
+        "kind": {"enum": ["generate", "score"]},
+        "share": {"type": "integer", "minimum": 1},
+        "prompt_start": {"type": "integer", "minimum": 1},
+        "stream": {"type": "boolean"},
+        "continuations": {"type": "integer", "minimum": 1},
+        "continuation_tokens": {"type": "integer", "minimum": 1}
       }
     },
     "workload": {

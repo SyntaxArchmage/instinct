@@ -28,6 +28,8 @@ class MatrixReportTest(unittest.TestCase):
         stream = {
             "schema": "instinct-server-readout.v3", "mode": "generate",
             "stream": True, "code": {"commit": "abcdef1234", "dirty": False},
+            "metric": {"rate_key": "decode_tokens_per_s",
+                       "rate_label": "decode", "unit": "t/s"},
             "variants": [{
                 "cache_tokens": 0, "hit_rate": None,
                 "uncached_decode_tokens_per_s": stats(85.0),
@@ -44,6 +46,8 @@ class MatrixReportTest(unittest.TestCase):
         score = {
             "schema": "instinct-server-readout.v3", "mode": "score",
             "code": {"commit": "abcdef1234", "dirty": False},
+            "metric": {"rate_key": "scored_forward_tokens_per_s",
+                       "rate_label": "scored-fwd", "unit": "rows/s"},
             "variants": [{
                 "cache_tokens": 4096, "hit_rate": 0.5,
                 "hit_scored_forward_tokens_per_s": stats(125.0),
@@ -70,10 +74,12 @@ class MatrixReportTest(unittest.TestCase):
         self.assertEqual(rows[0]["digest"], "aaaaaaaa")
         self.assertEqual(rows[0]["commit"], "abcdef12")
         stream = rows[0]
+        self.assertEqual(stream["class"], "generate")
         self.assertEqual(stream["rate"], "decode: uncached=85.0")
         self.assertEqual(stream["ttft"], "uncached=76.0")
         self.assertIn("itl=15.5ms", stream["burst"])
         score = rows[1]
+        self.assertEqual(score["class"], "score")
         self.assertEqual(score["cache"], 4096)
         self.assertEqual(score["rate"], "scored-fwd: hit=125.0")
         self.assertIn("cont=6.5/s", score["burst"])
@@ -119,6 +125,67 @@ class MatrixReportTest(unittest.TestCase):
             path.write_text(json.dumps({"matrix": "other"}))
             with self.assertRaises(SystemExit):
                 server_matrix_report.rows_for_set(path)
+
+    def test_a_mixed_artifact_renders_one_row_per_class(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory) / "server_model_stamp"
+            (Path(directory) / "server_model_stamp.meta.json").write_text(
+                json.dumps({"matrix": "server", "status": "complete",
+                            "stamp": "stamp", "model": "/models/qwen.gguf",
+                            "prefix": str(prefix),
+                            "scenarios": ["mixed-burst"]}))
+            artifact = {
+                "schema": "instinct-server-readout.v3", "mode": "mixed",
+                "cache_tokens": 0,
+                "code": {"commit": "abcdef1234", "dirty": False},
+                "burst": {
+                    "sequence": "weighted",
+                    "dispatch": ["generate", "score"],
+                    "classes": [
+                        {"name": "generate", "kind": "generate",
+                         "rate_key": "decode_tokens_per_s",
+                         "rate_label": "decode", "unit": "t/s",
+                         "n": 2, "queue_ms": stats(0.0),
+                         "prefill_tokens_per_s": stats(300.0),
+                         "ttft_s": stats(0.05), "itl_ms": stats(12.0),
+                         "decode_tokens_per_s": stats(100.0)},
+                        {"name": "score", "kind": "score",
+                         "rate_key": "scored_forward_tokens_per_s",
+                         "rate_label": "scored-fwd", "unit": "rows/s",
+                         "n": 2, "queue_ms": stats(1.0),
+                         "prefill_tokens_per_s": stats(300.0),
+                         "scored_forward_tokens_per_s": stats(1500.0),
+                         "continuations_per_s": 10.0},
+                    ],
+                    "overall": {"peak_active": 2},
+                },
+            }
+            (Path(directory) / "server_model_stamp_mixed-burst.json"
+             ).write_text(json.dumps(artifact))
+            _, rows = server_matrix_report.rows_for_set(
+                Path(directory) / "server_model_stamp.meta.json")
+        self.assertEqual([row["class"] for row in rows],
+                         ["generate", "score"])
+        self.assertEqual(rows[0]["rate"], "decode: 100.0")
+        self.assertEqual(rows[0]["ttft"], "50.0")
+        self.assertEqual(rows[1]["rate"], "scored-fwd: 1500.0")
+        self.assertIn("cont=10.0/s", rows[1]["burst"])
+
+    def test_a_burst_artifact_without_classes_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory) / "server_model_stamp"
+            (Path(directory) / "server_model_stamp.meta.json").write_text(
+                json.dumps({"matrix": "server", "status": "complete",
+                            "stamp": "stamp", "model": "/models/qwen.gguf",
+                            "prefix": str(prefix),
+                            "scenarios": ["mixed-burst"]}))
+            (Path(directory) / "server_model_stamp_mixed-burst.json"
+             ).write_text(json.dumps({
+                 "schema": "instinct-server-readout.v3",
+                 "mode": "mixed", "burst": {}}))
+            with self.assertRaises(SystemExit):
+                server_matrix_report.rows_for_set(
+                    Path(directory) / "server_model_stamp.meta.json")
 
     def test_a_malformed_matrix_manifest_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

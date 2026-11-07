@@ -93,7 +93,9 @@ OPEN 保持 provisional。GPU 0 上常驻外部 `xinfer` 进程，首次 CI 运�
 HTTP server 的 serving 矩阵用同一套"catalog 是版本化数据"的结构：
 `benchmark/suite/server-suite.v1.json`（schema `server-suite.v1`，typed model 在
 `benchmark/harness/server_suite.py`）里，`scenarios` 定义请求形状（`mode`、`stream`、
-`n`、`speculative`、`continuations`、`continuation_tokens`、`burst_concurrency`），
+`n`、`speculative`、`continuations`、`continuation_tokens`、`burst_concurrency`；
+mixed scenario 用 `classes` 列表声明每个 traffic class 的 `name`/`kind`/`share`/
+`prompt_start` 与 kind-specific 参数，并显式带 `cache_tokens`），
 `tiers` 给每档**完整 measurement recipe**（`prompt_tokens`、`max_new_tokens`、
 `requests`、`cache_budgets`、`cache_entries`、`max_concurrency`、`max_queued`、
 `prefill_chunk`、`pattern`，以及 pattern-specific 的 `hot_prompts`/`suffix_tokens`）
@@ -102,7 +104,10 @@ HTTP server 的 serving 矩阵用同一套"catalog 是版本化数据"的结构�
 在内存里展开，避免隐式优先级。`benchmark/harness/server_matrix.py --model <gguf>
 [--tier <name>]` 只接受 infra（model/server/suite/out-dir/stamp/python/`--list`）；
 workload 语义不从环境变量读取（`CUDA_VISIBLE_DEVICES` 只作为 device visibility 与
-hardware fingerprint 记录）。`--list` 不需要 `--model`。
+hardware fingerprint 记录）。`--list` 不需要 `--model`。matrix 对每个 scenario 只
+传 `--suite/--tier/--scenario` 与 infra；`server_bench.py` 从同一 catalog 解析完整
+namespace，并拒绝任何与 `--scenario` 同时出现的 measurement flag——catalog 是测量
+语义的唯一来源，driver 不再维护第二套 argv 翻译。
 
 校验的 authority 在 `server_suite.py`：`contract/schema/server-suite.v1.json` 是
 closed schema（额外给 `instinct_contract` validator 加了 `minProperties` /
@@ -116,14 +121,17 @@ schema 表达不了的跨字段语义，并调用与 `server_bench.py` CLI **同
 provenance 是 set-level 事实，只探测一次：runner 在启动任何 scenario 前算
 `code/hardware/build`，写入 `<prefix>.provenance.json` 并让每个 child 用
 `--provenance` 复用；每个 scenario child 还接收 `--spec-digest`（resolved workload +
-scenario 的 canonical digest），artifact 把它记成 `spec_digest`。manifest 是
-`contract/schema/server-matrix.v1.json` 描述的 closed artifact（writer 写前校验、
-report 读时校验），记录 `suite.{id,version,schema,path,file_sha256,tier_digest}`、
-tier、resolved workload、attempted scenarios、每个 scenario 的 digest 与那份
-provenance 快照；`tier_digest = sha256(canonical_json({workload, resolved
-scenarios}))`。report 以 `tier_digest` 作为唯一的 comparability key（legacy manifest
-才回退到 workload/flat knobs），并逐 artifact 核对 `spec_digest` 与 manifest 的
-scenario digest；不一致时 warning，不做 silent compare。
+scenario 的 canonical digest），`server_bench` 从同一 catalog 重算并核对，artifact
+把它记成 `spec_digest`。每个 scenario digest 只覆盖它实际执行的 workload 字段：
+mixed burst 不跑 sequential leg，因此 `requests`/`cache_budgets`/`cache_entries`/
+`pattern`/`hot_prompts`/`suffix_tokens` 不进入它的 digest；`tier_digest` 是该 tier
+有序 scenario digest 的 canonical digest，未被任何 scenario 消费的 knob 不会改动
+comparability key。manifest 是 `contract/schema/server-matrix.v1.json` 描述的 closed
+artifact（writer 写前校验、report 读时校验），记录 `suite.{id,version,schema,path,
+file_sha256,tier_digest}`、tier、resolved workload、attempted scenarios、每个 scenario
+的 digest 与那份 provenance 快照。report 以 `tier_digest` 作为唯一的 comparability
+key（legacy manifest 才回退到 workload/flat knobs），并逐 artifact 核对
+`spec_digest` 与 manifest 的 scenario digest；不一致时 warning，不做 silent compare。
 
 格式选择记录（2026-11-08，5-agent 调研）：
 
@@ -150,6 +158,26 @@ HELM [RunSpec](https://github.com/stanford-crfm/helm)，ClusterLoader2
 [perf-tests](https://github.com/kubernetes/perf-tests)，以及
 [PEP 680 tomllib](https://peps.python.org/pep-0680/) 与
 [PyYAML docs](https://pyyaml.org/wiki/PyYAMLDocumentation)。
+
+#### mixed traffic burst（phase 1，decided）
+
+`mixed-burst` 是 closed-loop burst：一个 server、一次 barrier 同时释放
+`burst_concurrency` 个请求；每个请求属于 catalog `classes` 声明的一个 traffic class
+（generate 或 score），`share` 决定 class 比例，发送顺序由 `sequence: weighted`
+（当前唯一 policy）的 smooth weighted round-robin 展开（equal share 交替，2:1 得
+G,S,G,G），并作为 `dispatch` 写进 artifact。每个 class 的所有请求复用同一 prompt
+range；因此 catalog 必须显式声明
+`cache_tokens: 0`——cache 开启时同 class 先到的请求会给后到的请求制造 prefix hit，
+burst 就不再测独立请求之间的 queueing 干扰。class 的 prompt range 必须互不重叠，
+preflight 按 `vocab_size`/`context_length`/`max_body_bytes` 逐 class 检查，score
+class 还受 `/model` 的 `max_score_continuations` 约束。
+
+artifact 的 `burst` 记录 `sequence`、`dispatch`、每个 class 的 `name`/`kind`/rate
+descriptor/`n`/median/MAD/queue/TTFT/ITL/该 mode 自己的 counter，以及 burst 级
+`overall`；只有该 class 真正测过的 counter 才出现（generate 不写 `scored_n=0`）。
+report 对每个 class 输出一行，`class` 列在单 class scenario 就是其 mode、在 mixed
+就是 class name。class 的请求形状复用 `request_shape_errors`；mixed 只额外加
+sequence、disjoint-range 与 cache-off 规则。
 
 ### 3. run manifest 与结果
 
@@ -417,9 +445,12 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
 - concurrent leg（`server_bench.py`）已记录**排队分解 + 端到端延迟 + 吞吐**：27B/256-token/8 new/6 并发，
   `queue_ms` median 2.0 s、max 4.0 s，wall median 2.8 s，burst wall 4.8 s
   （1.25 req/s），`/stats` 峰值 queue_depth 5、active 恒为 1、`active > 1` 样本
-  0/96（50 ms 采样）。这些是观察值而非断言。mixed traffic（generate 与 score 在同一
-  队列里交错）目前只有 gate 的正确性 leg，没有 throughput/queueing readout。score
-  模式同样支持 concurrent leg：
+  0/96（50 ms 采样）。这些是观察值而非断言。mixed traffic 的 phase 1 形状已固定在
+`mixed-burst`（见「mixed traffic burst」）；未决：standard recipe 是否需要非
+50/50 的 class share 与另一种 sequence policy、open-loop Poisson/gamma rate sweep
+与 SLO/goodput、group/MTP 是否作为独立 class，以及 solo-vs-mixed 的 `mix_penalty`
+是否进 standard recipe。score
+模式同样支持 concurrent leg：
   burst 走 `/score`，每个 result 是一条 continuation（含多个 scored row），逐 result
   校验 logprob 数，并记录 `continuations` / `continuations_per_s`（请求级
   continuation 速率，含排队，与顺序 leg 的 forward-row 速率不可直接比）；score 没有

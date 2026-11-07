@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Cross-set table over server_matrix.py artifacts.
 
-One row per (set, scenario, cache variant). Per-tag medians stay joined as
-`tag=value` so a cache-state difference remains visible; burst columns come
-from the variant that ran the concurrent leg. Read-only: this tool never
-measures, it only formats what the matrix already wrote.
+One row per (set, scenario, class, cache variant). A workload artifact's class
+is its mode; a burst artifact contributes one row per declared traffic class.
+Per-tag medians stay joined as `tag=value` so a cache-state difference remains
+visible; burst columns come from the variant that ran the concurrent leg.
+Read-only: this tool never measures, it only formats what the matrix already
+wrote.
 
 Usage: server_matrix_report.py <prefix.meta.json> [<more manifests> ...]
 """
@@ -35,15 +37,37 @@ def tag_metric(variant: dict, key: str) -> str:
     return " ".join(parts) or "-"
 
 
+def single_metric(stats: dict | None, scale: float = 1.0) -> str:
+    """One untagged median (a mixed-class row), or `-`."""
+    if not isinstance(stats, dict) or stats.get("median") is None:
+        return "-"
+    return f"{stats['median'] * scale:.1f}"
+
+
+def burst_extras(source: dict) -> list[str]:
+    """The queue/continuation parts shared by variant and class burst rows."""
+    parts = []
+    queue = source.get("queue_ms") or {}
+    if queue.get("median") is not None:
+        parts.append(f"q={queue['median']:.1f}ms")
+    if source.get("continuations_per_s") is not None:
+        parts.append(f"cont={source['continuations_per_s']:.1f}/s")
+    return parts
+
+
+def class_burst_text(entry: dict, overall: dict) -> str:
+    """A class row's share of the burst; descriptor-driven, not name-driven."""
+    parts = [f"n={entry.get('n')}", *burst_extras(entry)]
+    if overall.get("peak_active") is not None:
+        parts.append(f"active={overall['peak_active']}")
+    return " ".join(parts)
+
+
 def burst_text(burst: dict | None) -> str:
     if not burst:
         return "-"
-    parts = [f"{burst['requests']}@{burst['requests_per_s']:.2f}req/s"]
-    queue = burst.get("queue_ms") or {}
-    if queue.get("median") is not None:
-        parts.append(f"q={queue['median']:.1f}ms")
-    if burst.get("continuations_per_s") is not None:
-        parts.append(f"cont={burst['continuations_per_s']:.1f}/s")
+    parts = [f"{burst['requests']}@{burst['requests_per_s']:.2f}req/s",
+             *burst_extras(burst)]
     itl = burst.get("itl_ms") or {}
     if itl.get("median") is not None:
         parts.append(f"itl={itl['median']:.1f}ms")
@@ -96,13 +120,45 @@ def rows_for_set(manifest: Path) -> tuple[dict, list[dict]]:
             print(f"warning: {path}: spec digest {actual[:8]} does not match "
                   f"the manifest's {expected[:8]}", file=sys.stderr)
         mode = artifact.get("mode")
-        rate = server_bench.RATE_METRICS.get(mode)
-        if rate is None:
-            raise SystemExit(f"{path}: unknown mode {mode!r}")
         code = artifact.get("code") or {}
         commit = (code.get("commit") or "unknown")[:8]
         if code.get("dirty"):
             commit += "+"
+        if mode == "mixed":
+            burst = artifact.get("burst") or {}
+            classes = burst.get("classes") or []
+            if not classes:
+                raise SystemExit(f"{path}: burst artifact has no classes")
+            overall = burst.get("overall") or {}
+            for entry in classes:
+                rows.append({
+                    "set": label,
+                    "tier": meta.get("tier"),
+                    "digest": digest,
+                    "commit": commit,
+                    "status": meta.get("status"),
+                    "scenario": scenario,
+                    "class": entry.get("name"),
+                    "cache": artifact.get("cache_tokens"),
+                    "hit_rate": None,
+                    "rate": f"{entry.get('rate_label')}: "
+                            f"{single_metric(entry.get(entry.get('rate_key')))}",
+                    "prefill":
+                        single_metric(entry.get("prefill_tokens_per_s")),
+                    # Per-class TTFT is stored in seconds.
+                    "ttft": single_metric(entry.get("ttft_s"), 1000.0),
+                    "itl": single_metric(entry.get("itl_ms")),
+                    "burst": class_burst_text(entry, overall),
+                })
+            continue
+        metric = artifact.get("metric") or {}
+        rate_key = metric.get("rate_key")
+        rate_label = metric.get("rate_label")
+        if rate_key is None:
+            spec = server_bench.MODE_SPECS.get(mode)
+            if spec is None:
+                raise SystemExit(f"{path}: unknown mode {mode!r}")
+            rate_key, rate_label = spec.rate_key, spec.rate_label
         for index, variant in enumerate(artifact.get("variants") or []):
             rows.append({
                 "set": label,
@@ -111,11 +167,12 @@ def rows_for_set(manifest: Path) -> tuple[dict, list[dict]]:
                 "commit": commit,
                 "status": meta.get("status"),
                 "scenario": scenario,
+                "class": mode,
                 "cache": variant.get("cache_tokens"),
                 "hit_rate": variant.get("hit_rate"),
                 # The label keeps tokens/s and forward-rows/s from reading as
                 # the same unit across scenarios.
-                "rate": f"{rate[1]}: {tag_metric(variant, rate[0])}",
+                "rate": f"{rate_label}: {tag_metric(variant, rate_key)}",
                 "prefill": tag_metric(variant, "prefill_tokens_per_s"),
                 "ttft": tag_metric(variant, "ttft_ms"),
                 "itl": tag_metric(variant, "itl_ms"),
@@ -130,7 +187,8 @@ def rows_for_set(manifest: Path) -> tuple[dict, list[dict]]:
 def format_rows(rows: list[dict]) -> str:
     columns = (("set", "set"), ("tier", "tier"), ("digest", "digest"),
                ("commit", "commit"), ("status", "status"),
-               ("scenario", "scenario"), ("cache", "cache"),
+               ("scenario", "scenario"), ("class", "class"),
+               ("cache", "cache"),
                ("hit_rate", "hit_rate"), ("rate", "rate"),
                ("prefill", "prefill t/s"), ("ttft", "ttft ms"),
                ("itl", "itl ms"), ("burst", "burst"))

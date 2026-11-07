@@ -19,6 +19,7 @@ import bench  # noqa: E402
 import server_bench  # noqa: E402
 import server_compare  # noqa: E402
 import server_parity  # noqa: E402
+import server_suite  # noqa: E402
 
 
 def stats(median, mad=0.0, n=3):
@@ -1253,62 +1254,70 @@ class ConsistentModelTest(unittest.TestCase):
 
 class PreflightTest(unittest.TestCase):
     MODEL = {"context_length": 16, "max_samples": 16,
-             "max_body_bytes": 1 << 20}
+             "max_body_bytes": 1 << 20, "vocab_size": 1000}
 
-    def args(self, mode="generate", **overrides):
-        values = dict(mode=mode, prompt_tokens=16, max_new_tokens=8, n=1,
-                      continuation_tokens=16, continuations=2,
-                      stream=False, speculative=False, concurrency=0)
-        values.update(overrides)
-        return SimpleNamespace(**values)
+    @staticmethod
+    def plan(mode="generate", prompt_len=8, body=b"1,2", samples=1,
+             output=None, start=1):
+        output = (8 if mode == "generate" else 15) if output is None else output
+        return [server_bench.PlannedRequest(
+            "/generate" if mode == "generate" else "/score", body,
+            prompt_len, output, samples, mode, "", start)]
 
     def test_a_fitting_generate_workload_passes(self):
-        server_bench.preflight(self.args(), self.MODEL, [("1,2", 8)])
+        server_bench.preflight(self.MODEL, self.plan())
 
     def test_generate_context_overflow_names_the_numbers(self):
         with self.assertRaises(bench.BenchError) as caught:
-            server_bench.preflight(
-                self.args(), {**self.MODEL, "context_length": 15},
-                [("1,2", 8)])
+            server_bench.preflight({**self.MODEL, "context_length": 15},
+                                   self.plan())
         self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
-        self.assertIn("prompt 8 + max_new_tokens 8 = 16",
-                      str(caught.exception))
+        self.assertIn("prompt 8 + output 8 = 16", str(caught.exception))
 
     def test_score_does_not_consume_the_last_continuation_token(self):
-        args = self.args(mode="score")
-        server_bench.preflight(
-            args, {**self.MODEL, "context_length": 23}, [("1,2", 8)])
+        plan = self.plan(mode="score")
+        server_bench.preflight({**self.MODEL, "context_length": 23}, plan)
         with self.assertRaises(bench.BenchError) as caught:
-            server_bench.preflight(
-                args, {**self.MODEL, "context_length": 22}, [("1,2", 8)])
-        self.assertIn("continuation 16 - 1", str(caught.exception))
+            server_bench.preflight({**self.MODEL, "context_length": 22}, plan)
+        self.assertIn("output 15", str(caught.exception))
 
     def test_n_past_max_samples_is_refused(self):
         with self.assertRaises(bench.BenchError) as caught:
-            server_bench.preflight(
-                self.args(n=17), {**self.MODEL, "max_samples": 16},
-                [("1,2", 8)])
+            server_bench.preflight({**self.MODEL, "max_samples": 16},
+                                   self.plan(samples=17))
         self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
         self.assertIn("max_samples 16", str(caught.exception))
 
     def test_an_oversized_score_body_is_refused(self):
         with self.assertRaises(bench.BenchError) as caught:
             server_bench.preflight(
-                self.args(mode="score"),
                 {**self.MODEL, "context_length": 64, "max_body_bytes": 16},
-                [("1,2", 8)])
+                self.plan(mode="score", body=b"x" * 32))
         self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
         self.assertIn("max_body_bytes", str(caught.exception))
+
+    def test_a_high_range_prompt_is_checked_against_vocab(self):
+        plan = self.plan(start=995)
+        with self.assertRaises(bench.BenchError) as caught:
+            server_bench.preflight({**self.MODEL, "vocab_size": 1000}, plan)
+        self.assertEqual(caught.exception.code, bench.EXIT_USAGE)
+        self.assertIn("vocab_size 1000", str(caught.exception))
+        # A server that does not advertise the bound cannot be preflighted.
+        with self.assertRaises(bench.BenchError) as caught:
+            server_bench.preflight(
+                {k: v for k, v in self.MODEL.items() if k != "vocab_size"},
+                plan)
+        self.assertEqual(caught.exception.code, bench.EXIT_REGRESSION)
 
     def test_a_missing_advertised_bound_is_a_regression(self):
         model = {"max_samples": 16, "max_body_bytes": 1 << 20}
         with self.assertRaises(bench.BenchError) as caught:
-            server_bench.preflight(self.args(), model, [("1,2", 8)])
+            server_bench.preflight(model, self.plan())
         self.assertEqual(caught.exception.code, bench.EXIT_REGRESSION)
         self.assertIn("context_length", str(caught.exception))
 
-    def test_no_prompts_means_nothing_to_check(self):
-        server_bench.preflight(self.args(), {}, [])
+    def test_no_requests_means_nothing_to_check(self):
+        server_bench.preflight({}, [])
 
 
 class ServerBenchStreamTest(unittest.TestCase):
@@ -1352,7 +1361,9 @@ class ServerBenchStreamTest(unittest.TestCase):
         after = dict(self.STATS, prefill_cache_hits=1,
                      prefill_cache_reused_tokens=4, requests=1)
         model = {server_bench.MAX_SCORE_LIMIT_KEY: 16, "mtp": mtp,
+                 "backend": "cuda", "prefill_chunk": 128,
                  "context_length": context, "max_samples": 16,
+                 "max_body_bytes": 1 << 20, "vocab_size": 300000,
                  "prefill_cache_capacity_tokens": 32768,
                  "prefill_cache_capacity_entries": 8}
         with mock.patch.multiple(
@@ -1363,10 +1374,11 @@ class ServerBenchStreamTest(unittest.TestCase):
                 instinct_stream=mock.Mock(return_value=streamed)), \
                 mock.patch.object(server_bench, "read_stats",
                                   side_effect=[self.STATS, after]):
+            args = self.args(speculative, stream, concurrency, prompt_tokens)
+            plan = server_bench.sequential_plan(args, [("1,2,3,4", 4)])
+            burst = server_bench.burst_plan(args) if burst else []
             return server_bench.run_variant(
-                self.args(speculative, stream, concurrency, prompt_tokens),
-                32768, None, [("1,2,3,4", 4)], 1, {"gpus": []},
-                burst=burst)
+                args, 32768, None, plan, burst, 1, {"gpus": []})
 
     def test_the_advertised_model_is_returned_with_the_variant(self):
         variant, model = self.run_variant_pair(self.streamed())
@@ -1590,12 +1602,13 @@ class VariantLimitsTest(unittest.TestCase):
         The read happens before any request, so a server that answers /model
         and then fails the loop still proves the bound was honoured.
         """
+        model = {"backend": "cuda", "prefill_chunk": 128, **model}
         with mock.patch.multiple(
                 bench,
                 start_server=mock.Mock(return_value=(mock.Mock(), "log")),
                 stop_server=mock.Mock(), check_gpu_idle=mock.Mock(),
                 http_json=mock.Mock(return_value=(0.1, model))):
-            server_bench.run_variant(self.ARGS, 0, None, [], 1, {})
+            server_bench.run_variant(self.ARGS, 0, None, [], [], 1, {})
 
     def test_reads_the_continuation_bound(self):
         # A bound that admits the request must not stop it before the loop:
@@ -1786,7 +1799,7 @@ class BurstTokensTest(unittest.TestCase):
     def test_burst_tokens_are_disjoint_from_sequential_ones(self):
         sequential = {server_bench.make_prompt(1, 64)[0],
                       server_bench.make_prompt(2, 64)[0]}
-        burst = [tokens for tokens, _ in server_bench.burst_tokens(64, 2)]
+        burst = [tokens for tokens, _, _ in server_bench.burst_tokens(64, 2)]
         self.assertEqual(len(burst), 2)
         self.assertTrue(set(burst).isdisjoint(sequential))
 
@@ -1797,7 +1810,8 @@ class SummarizeBurstTest(unittest.TestCase):
 
     @staticmethod
     def sample(queue_ms, wall_s, streams=None, itl_ms=None):
-        return {"queue_ms": queue_ms, "wall_s": wall_s, "itl_ms": itl_ms,
+        return {"timings": {"queue_ms": queue_ms}, "wall_s": wall_s,
+                "itl_ms": itl_ms,
                 "streams": [[1]] if streams is None else streams}
 
     def test_counts_the_queueing_the_client_saw(self):
@@ -1875,7 +1889,8 @@ class SummarizeBurstTest(unittest.TestCase):
 class BurstSummaryTest(unittest.TestCase):
     def test_gauge_less_server_reports_null_not_zero(self):
         summary = bench.burst_summary(bench.BurstResult(
-            [{"wall_s": 1.0, "queue_ms": None, "tokens": []}], 1.0,
+            [{"wall_s": 1.0, "timings": {"queue_ms": None},
+              "tokens": []}], 1.0,
             {"max_depth": 0, "max_active": 0, "overlap": 0, "samples": 0,
              "source": None}))
         self.assertEqual(summary["wall_s"]["median"], 1.0)
@@ -1889,12 +1904,82 @@ class BurstSummaryTest(unittest.TestCase):
 
     def test_a_streamed_burst_summarizes_its_ttfts(self):
         summary = bench.burst_summary(bench.BurstResult(
-            [{"wall_s": 1.0, "ttft_s": 0.25, "queue_ms": None, "tokens": []},
-             {"wall_s": 2.0, "ttft_s": 0.75, "queue_ms": None, "tokens": []}],
+            [{"wall_s": 1.0, "ttft_s": 0.25,
+              "timings": {"queue_ms": None}, "tokens": []},
+             {"wall_s": 2.0, "ttft_s": 0.75,
+              "timings": {"queue_ms": None}, "tokens": []}],
             2.0, {"max_depth": 0, "max_active": 0, "overlap": 0, "samples": 0,
                   "source": "stats"}))
         self.assertEqual(summary["ttft_s"]["median"], 0.5)
         self.assertEqual(summary["ttft_s"]["n"], 2)
+
+
+class SummarizeMixedTest(unittest.TestCase):
+    ARGS = SimpleNamespace(
+        mix_generate_stream=True, max_new_tokens=4, continuations=2,
+        continuation_tokens=16, concurrency=2, mix_sequence="weighted",
+        prompt_tokens=4, n=1, speculative=False,
+        mix_classes=(
+            server_suite.GenerateClass("generate", 1, True, 220000),
+            server_suite.ScoreClass("score", 1, 2, 16, 230000)))
+    PEAKS = {"max_depth": 1, "max_active": 2, "overlap": 1, "samples": 3,
+             "source": "stats"}
+
+    @staticmethod
+    def generate_sample():
+        return {"label": "generate", "wall_s": 0.2,
+                "ttft_s": 0.05, "itl_ms": 12.0,
+                "finish_reason": "max_tokens", "streams": [[1, 2, 3, 4]],
+                "timings": {"queue_ms": 0.0, "prompt_n": 64,
+                            "prompt_ms": 10.0,
+                            "predicted_n": 4, "predicted_ms": 40.0}}
+
+    @staticmethod
+    def score_sample(lengths=(16, 16)):
+        return {"label": "score", "wall_s": 0.25,
+                "streams": [[0.0] * length for length in lengths],
+                "timings": {"queue_ms": 1.0, "prompt_n": 64,
+                            "prompt_ms": 10.0,
+                            "scored_n": 32, "forwarded_n": 30,
+                            "scored_ms": 20.0}}
+
+    def summary(self, score=None):
+        plan = server_bench.mixed_plan(self.ARGS)
+        result = bench.BurstResult(
+            [self.generate_sample(), score or self.score_sample()], 0.2,
+            self.PEAKS)
+        return server_bench.summarize_mixed(plan, result)
+
+    @staticmethod
+    def classes(summary):
+        return {entry["name"]: entry for entry in summary["classes"]}
+
+    def test_each_class_is_priced_with_its_own_unit(self):
+        summary = self.summary()
+        classes = self.classes(summary)
+        self.assertEqual(summary["dispatch"], ["generate", "score"])
+        self.assertEqual(classes["generate"]["n"], 1)
+        self.assertEqual(classes["generate"]["decode_tokens_per_s"]["median"],
+                         100.0)
+        self.assertEqual(classes["generate"]["predicted_n"], 4)
+        self.assertEqual(classes["score"]["n"], 1)
+        self.assertEqual(
+            classes["score"]["scored_forward_tokens_per_s"]["median"], 1500.0)
+        self.assertEqual(classes["score"]["continuations_per_s"], 10.0)
+        self.assertEqual(summary["overall"]["requests"], 2)
+        self.assertEqual(summary["overall"]["peak_active"], 2)
+
+    def test_a_class_does_not_claim_counters_it_never_measured(self):
+        classes = self.classes(self.summary())
+        for key in ("scored_n", "forwarded_n", "scored_forward_tokens_per_s"):
+            self.assertNotIn(key, classes["generate"])
+        for key in ("predicted_n", "decode_tokens_per_s"):
+            self.assertNotIn(key, classes["score"])
+
+    def test_a_short_score_row_fails_the_class_contract(self):
+        with self.assertRaises(bench.BenchError) as caught:
+            self.summary(self.score_sample(lengths=(16,)))
+        self.assertEqual(caught.exception.code, bench.EXIT_PARTIAL)
 
 
 class BurstClientTest(unittest.TestCase):
@@ -1903,7 +1988,8 @@ class BurstClientTest(unittest.TestCase):
                 0.5, {"tokens": [1, 2],
                       "timings": {"queue_ms": 3.0}})):
             sample = bench.burst_json_sample("http://x/generate", 5.0, b"")
-        self.assertEqual(sample, {"wall_s": 0.5, "queue_ms": 3.0,
+        self.assertEqual(sample, {"wall_s": 0.5,
+                                  "timings": {"queue_ms": 3.0},
                                   "streams": [[1, 2]]})
 
     def test_the_json_client_keeps_one_list_per_result(self):
@@ -1930,7 +2016,9 @@ class BurstClientTest(unittest.TestCase):
         stream.assert_called_once_with("http://x/generate", 5.0, b"")
         itl_ms = sample.pop("itl_ms")
         self.assertEqual(sample, {"wall_s": 0.5, "ttft_s": 0.1,
-                                  "queue_ms": 3.0, "streams": [[1, 2]]})
+                                  "timings": {"queue_ms": 3.0},
+                                  "finish_reason": "max_tokens",
+                                  "streams": [[1, 2]]})
         self.assertAlmostEqual(itl_ms, 200.0)
 
 

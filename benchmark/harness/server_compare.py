@@ -231,9 +231,10 @@ def run_leg(label: str, command: list[str], port: int, cases, sampler,
             require_prompt_accounting(label, reps, length)
             samples.append(reps)
         if burst_bodies:
-            result = bench.run_burst(port, burst_bodies,
-                                     args.request_timeout_s, burst_path,
-                                     gauge)
+            result = bench.run_burst(
+                port, [bench.BurstRequest(burst_path, body)
+                       for body in burst_bodies],
+                args.request_timeout_s, gauge)
             # The burst repeats the first case's prompt, so its token stream
             # must equal that case's sequential stream.
             serial_wall_s = statistics.median(

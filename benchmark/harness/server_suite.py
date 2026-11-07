@@ -22,7 +22,6 @@ ROOT = bench.ROOT
 SUITE_SCHEMAS = {
     "server-suite.v1": ROOT / "contract" / "schema" / "server-suite.v1.json",
 }
-PATTERNS = ("repeat", "alternate", "growth", "cycle")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -38,6 +37,69 @@ class ScoreScenario:
     continuations: int
     continuation_tokens: int
     burst_concurrency: int
+
+
+@dataclasses.dataclass(frozen=True)
+class GenerateClass:
+    """One generate traffic class inside a mixed burst."""
+    name: str
+    share: int
+    stream: bool
+    prompt_start: int
+
+
+@dataclasses.dataclass(frozen=True)
+class ScoreClass:
+    """One score traffic class inside a mixed burst."""
+    name: str
+    share: int
+    continuations: int
+    continuation_tokens: int
+    prompt_start: int
+
+
+BurstClass = GenerateClass | ScoreClass
+
+
+def dispatch_order(classes: tuple[BurstClass, ...],
+                   concurrency: int) -> tuple[str, ...]:
+    """Class names in send order: smooth weighted round-robin by share.
+
+    Equal shares alternate (G, S, G, S, ...); a 2:1 share produces G, S, G, G.
+    The order is deterministic and part of the artifact, so a readout can be
+    replayed and the queueing it measured stays attributable to an arrival
+    order rather than to an implicit scheduler.
+    """
+    total = sum(cls.share for cls in classes)
+    current = [0] * len(classes)
+    order: list[str] = []
+    for _ in range(concurrency):
+        for index, cls in enumerate(classes):
+            current[index] += cls.share
+        best = max(range(len(classes)), key=lambda index: (current[index],
+                                                           -index))
+        order.append(classes[best].name)
+        current[best] -= total
+    return tuple(order)
+
+
+@dataclasses.dataclass(frozen=True)
+class MixedScenario:
+    """One closed-loop burst whose requests belong to declared traffic classes.
+
+    Each class owns its endpoint shape and a prompt range; classes repeat one
+    prompt each, so the server's prefix cache must stay disabled (the loader
+    enforces `cache_tokens = 0`): with it on, the first request in a class would
+    warm every later request in the same class and the burst would no longer
+    measure independent requests queueing against each other.
+    """
+    sequence: str
+    burst_concurrency: int
+    cache_tokens: int
+    classes: tuple[BurstClass, ...]
+
+
+Scenario = GenerateScenario | ScoreScenario | MixedScenario
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,7 +129,7 @@ class Suite:
     id: str
     version: int
     default_tier: str
-    scenarios: dict[str, GenerateScenario | ScoreScenario]
+    scenarios: dict[str, Scenario]
     tiers: dict[str, Tier]
     file_sha256: str
 
@@ -117,42 +179,119 @@ def request_shape_errors(*, mode: str, stream: bool, n: int,
     return errors
 
 
-def _scenario(name: str, raw: dict) -> GenerateScenario | ScoreScenario:
+def mixed_errors(*, sequence: str, burst_concurrency: int, cache_tokens: int,
+                 classes: tuple[BurstClass, ...],
+                 prompt_tokens: int | None = None,
+                 max_new_tokens: int | None = None) -> list[str]:
+    """Cross-field rules for a mixed-class burst."""
+    errors: list[str] = []
+    if sequence != "weighted":
+        errors.append(f"unsupported mixed sequence {sequence!r}")
+    if burst_concurrency < 2:
+        errors.append("mixed burst needs at least two requests")
+    if len(classes) < 2:
+        errors.append("mixed burst needs at least two traffic classes")
+    names = [cls.name for cls in classes]
+    if len(set(names)) != len(names):
+        errors.append(f"mixed class names are not unique: {names}")
+    if cache_tokens != 0:
+        errors.append("mixed classes repeat one prompt each; the prefix cache "
+                      "must stay disabled (cache_tokens 0)")
+    for cls in classes:
+        if isinstance(cls, GenerateClass):
+            errors += [f"class {cls.name}: {error}" for error in
+                       request_shape_errors(
+                           mode="generate", stream=cls.stream, n=1,
+                           speculative=False, continuations=None,
+                           continuation_tokens=None,
+                           max_new_tokens=max_new_tokens,
+                           burst_concurrency=0)]
+        else:
+            errors += [f"class {cls.name}: {error}" for error in
+                       request_shape_errors(
+                           mode="score", stream=False, n=1, speculative=False,
+                           continuations=cls.continuations,
+                           continuation_tokens=cls.continuation_tokens,
+                           max_new_tokens=None, burst_concurrency=0)]
+    if prompt_tokens is not None:
+        for index, first in enumerate(classes):
+            for second in classes[index + 1:]:
+                first_end = first.prompt_start + prompt_tokens
+                second_end = second.prompt_start + prompt_tokens
+                if (first.prompt_start < second_end
+                        and second.prompt_start < first_end):
+                    errors.append(
+                        f"classes {first.name!r} and {second.name!r} need "
+                        "disjoint prompt ranges")
+    return errors
+
+
+def _burst_class(scenario: str, raw: dict) -> BurstClass:
+    """Parse one traffic class; the schema owns types, this owns kind shape."""
+    kind = raw["kind"]
+    if kind == "generate":
+        missing = {"stream"} - set(raw)
+        if missing:
+            fail(f"scenario {scenario}: generate class needs {sorted(missing)}")
+        extra = {"continuations", "continuation_tokens"} & set(raw)
+        if extra:
+            fail(f"scenario {scenario}: generate class has no {sorted(extra)}")
+        return GenerateClass(name=raw["name"], share=raw["share"],
+                             stream=raw["stream"],
+                             prompt_start=raw["prompt_start"])
+    extra = {"stream"} & set(raw)
+    if extra:
+        fail(f"scenario {scenario}: score class has no {sorted(extra)}")
+    missing = {"continuations", "continuation_tokens"} - set(raw)
+    if missing:
+        fail(f"scenario {scenario}: score class needs {sorted(missing)}")
+    return ScoreClass(name=raw["name"], share=raw["share"],
+                      continuations=raw["continuations"],
+                      continuation_tokens=raw["continuation_tokens"],
+                      prompt_start=raw["prompt_start"])
+
+
+def _scenario(name: str, raw: dict) -> Scenario:
     mode = raw["mode"]
+    if mode == "mixed":
+        extra = {"stream", "n", "speculative", "continuations",
+                 "continuation_tokens"} & set(raw)
+        if extra:
+            fail(f"scenario {name}: mixed has no {sorted(extra)}")
+        missing = {"sequence", "burst_concurrency", "cache_tokens",
+                   "classes"} - set(raw)
+        if missing:
+            fail(f"scenario {name}: mixed needs {sorted(missing)}")
+        return MixedScenario(
+            sequence=raw["sequence"],
+            burst_concurrency=raw["burst_concurrency"],
+            cache_tokens=raw["cache_tokens"],
+            classes=tuple(_burst_class(name, spec)
+                          for spec in raw["classes"]))
     if mode == "generate":
-        missing = {"stream", "n", "speculative", "burst_concurrency"} - set(raw)
+        extra = {"sequence", "classes", "cache_tokens"} & set(raw)
+        if extra:
+            fail(f"scenario {name}: generate has no {sorted(extra)}")
+        missing = {"stream", "n", "speculative",
+                   "burst_concurrency"} - set(raw)
         if missing:
             fail(f"scenario {name}: generate needs {sorted(missing)}")
-        scenario = GenerateScenario(
+        return GenerateScenario(
             stream=raw["stream"], n=raw["n"],
             speculative=raw["speculative"],
             burst_concurrency=raw["burst_concurrency"])
-        errors = request_shape_errors(
-            mode=mode, stream=scenario.stream, n=scenario.n,
-            speculative=scenario.speculative, continuations=None,
-            continuation_tokens=None, max_new_tokens=None,
-            burst_concurrency=scenario.burst_concurrency)
-    else:
-        extra = {"stream", "n", "speculative"} & set(raw)
-        if extra:
-            fail(f"scenario {name}: score has no {sorted(extra)}")
-        missing = {"continuations", "continuation_tokens",
-                   "burst_concurrency"} - set(raw)
-        if missing:
-            fail(f"scenario {name}: score needs {sorted(missing)}")
-        scenario = ScoreScenario(
-            continuations=raw["continuations"],
-            continuation_tokens=raw["continuation_tokens"],
-            burst_concurrency=raw["burst_concurrency"])
-        errors = request_shape_errors(
-            mode=mode, stream=False, n=1, speculative=False,
-            continuations=scenario.continuations,
-            continuation_tokens=scenario.continuation_tokens,
-            max_new_tokens=None,
-            burst_concurrency=scenario.burst_concurrency)
-    if errors:
-        fail(f"scenario {name}: " + "; ".join(errors))
-    return scenario
+    extra = {"stream", "n", "speculative", "sequence", "classes",
+             "cache_tokens"} & set(raw)
+    if extra:
+        fail(f"scenario {name}: score has no {sorted(extra)}")
+    missing = {"continuations", "continuation_tokens",
+               "burst_concurrency"} - set(raw)
+    if missing:
+        fail(f"scenario {name}: score needs {sorted(missing)}")
+    return ScoreScenario(
+        continuations=raw["continuations"],
+        continuation_tokens=raw["continuation_tokens"],
+        burst_concurrency=raw["burst_concurrency"])
 
 
 def _workload(tier: str, raw: dict) -> Workload:
@@ -185,15 +324,25 @@ def _workload(tier: str, raw: dict) -> Workload:
         suffix_tokens=suffix_tokens)
 
 
-def _tier(name: str, raw: dict,
-          scenarios: dict[str, GenerateScenario | ScoreScenario]) -> Tier:
+def _tier(name: str, raw: dict, scenarios: dict[str, Scenario]) -> Tier:
     workload = _workload(name, raw["workload"])
     names = tuple(raw["scenarios"])
     for scenario_name in names:
         scenario = scenarios.get(scenario_name)
         if scenario is None:
             fail(f"tier {name} names unknown scenario {scenario_name!r}")
-        if isinstance(scenario, GenerateScenario):
+        # The one semantic validation point: the catalog loader and the CLI
+        # share these functions, and a scenario is judged against the workload
+        # it will actually run with.
+        if isinstance(scenario, MixedScenario):
+            errors = mixed_errors(
+                sequence=scenario.sequence,
+                burst_concurrency=scenario.burst_concurrency,
+                cache_tokens=scenario.cache_tokens,
+                classes=scenario.classes,
+                prompt_tokens=workload.prompt_tokens,
+                max_new_tokens=workload.max_new_tokens)
+        elif isinstance(scenario, GenerateScenario):
             errors = request_shape_errors(
                 mode="generate", stream=scenario.stream, n=scenario.n,
                 speculative=scenario.speculative, continuations=None,
@@ -237,26 +386,56 @@ def load_suite(path: Path) -> Suite:
                  tiers=tiers, file_sha256=bench.sha256_bytes(data))
 
 
-def _scenario_dict(scenario: GenerateScenario | ScoreScenario) -> dict:
+def _class_dict(cls: BurstClass) -> dict:
+    kind = "generate" if isinstance(cls, GenerateClass) else "score"
+    return {"kind": kind, **dataclasses.asdict(cls)}
+
+
+def _scenario_dict(scenario: Scenario) -> dict:
+    if isinstance(scenario, MixedScenario):
+        return {"mode": "mixed",
+                "sequence": scenario.sequence,
+                "burst_concurrency": scenario.burst_concurrency,
+                "cache_tokens": scenario.cache_tokens,
+                "classes": [_class_dict(cls) for cls in scenario.classes]}
     mode = "generate" if isinstance(scenario, GenerateScenario) else "score"
     return {"mode": mode, **dataclasses.asdict(scenario)}
 
 
-def recipe_digest(suite: Suite, tier_name: str) -> str:
-    """Canonical digest of what one tier actually measures."""
-    tier = suite.tiers[tier_name]
+def consumed_workload(scenario: Scenario, workload: Workload) -> dict:
+    """Only the workload fields a scenario actually executes.
+
+    A mixed burst does not run the sequential leg, so its `requests`, cache
+    sweep, and pattern knobs cannot change the measurement; including them in
+    its digest would make the artifact claim a recipe it did not run.
+    """
+    payload = dataclasses.asdict(workload)
+    if isinstance(scenario, MixedScenario):
+        for key in ("requests", "cache_budgets", "cache_entries", "pattern",
+                    "hot_prompts", "suffix_tokens"):
+            payload.pop(key)
+    return payload
+
+
+def scenario_digest(suite: Suite, tier_name: str, scenario_name: str) -> str:
+    """Canonical digest of one resolved (consumed workload, scenario) pair."""
     payload = {
-        "workload": dataclasses.asdict(tier.workload),
-        "scenarios": [_scenario_dict(suite.scenarios[name])
-                      for name in tier.scenarios],
+        "workload": consumed_workload(suite.scenarios[scenario_name],
+                                      suite.tiers[tier_name].workload),
+        "scenario": _scenario_dict(suite.scenarios[scenario_name]),
     }
     return bench.sha256_bytes(bench.canonical_json(payload))
 
 
-def scenario_digest(suite: Suite, tier_name: str, scenario_name: str) -> str:
-    """Canonical digest of one resolved (workload, scenario) pair."""
-    payload = {
-        "workload": dataclasses.asdict(suite.tiers[tier_name].workload),
-        "scenario": _scenario_dict(suite.scenarios[scenario_name]),
-    }
+def recipe_digest(suite: Suite, tier_name: str) -> str:
+    """Canonical digest of what one tier actually measures.
+
+    Built from the ordered scenario digests rather than the raw tier block: a
+    knob no scenario consumes cannot change the digest, so two tiers that run
+    the same measurements compare as one recipe.
+    """
+    tier = suite.tiers[tier_name]
+    payload = {"scenarios": [
+        {"name": name, "digest": scenario_digest(suite, tier_name, name)}
+        for name in tier.scenarios]}
     return bench.sha256_bytes(bench.canonical_json(payload))

@@ -6,8 +6,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bench  # noqa: E402
+import server_bench  # noqa: E402
 import server_matrix  # noqa: E402
 import server_suite  # noqa: E402
 
@@ -29,6 +32,17 @@ def suite_dict():
                       "speculative": False, "burst_concurrency": 2},
             "score": {"mode": "score", "continuations": 2,
                       "continuation_tokens": 16, "burst_concurrency": 2},
+            "mixed-burst": {"mode": "mixed", "sequence": "weighted",
+                            "burst_concurrency": 2, "cache_tokens": 0,
+                            "classes": [
+                                {"name": "generate", "kind": "generate",
+                                 "share": 1, "stream": True,
+                                 "prompt_start": 220000},
+                                {"name": "score", "kind": "score", "share": 1,
+                                 "continuations": 2,
+                                 "continuation_tokens": 16,
+                                 "prompt_start": 230000},
+                            ]},
         },
         "tiers": {
             "smoke": {
@@ -37,7 +51,7 @@ def suite_dict():
                              "cache_entries": [8], "max_concurrency": 2,
                              "max_queued": 16, "prefill_chunk": 4,
                              "pattern": "alternate"},
-                "scenarios": ["speculative", "generate-json", "score"],
+                "scenarios": ["speculative", "generate-json", "score", "mixed-burst"],
             },
         },
     }
@@ -113,9 +127,11 @@ class SuiteValidationTest(unittest.TestCase):
                 {"burst_concurrency": 2}))
 
     def test_stream_cannot_use_a_group(self):
+        def mutate(s):
+            s["scenarios"]["generate-json"].update(
+                {"stream": True, "n": 2})
         with self.assertRaises(Exception):
-            self.load(lambda s: s["scenarios"]["generate-stream"].update(
-                {"n": 2}))
+            self.load(mutate)
 
     def test_speculative_needs_two_tokens(self):
         def mutate(s):
@@ -140,6 +156,47 @@ class SuiteValidationTest(unittest.TestCase):
         with self.assertRaises(Exception):
             self.load(mutate)
 
+    def test_mixed_classes_need_disjoint_prompt_ranges(self):
+        def mutate(s):
+            s["scenarios"]["mixed-burst"]["classes"][1]["prompt_start"] = 220001
+        with self.assertRaises(Exception):
+            self.load(mutate)
+
+    def test_mixed_needs_two_classes(self):
+        def mutate(s):
+            s["scenarios"]["mixed-burst"]["classes"].pop()
+        with self.assertRaises(Exception):
+            self.load(mutate)
+
+    def test_mixed_class_names_are_unique(self):
+        def mutate(s):
+            s["scenarios"]["mixed-burst"]["classes"][1]["name"] = "generate"
+        with self.assertRaises(Exception):
+            self.load(mutate)
+
+    def test_mixed_cache_must_stay_disabled(self):
+        def mutate(s):
+            s["scenarios"]["mixed-burst"]["cache_tokens"] = 32768
+        with self.assertRaises(Exception):
+            self.load(mutate)
+
+    def test_a_generate_class_has_no_score_shape(self):
+        def mutate(s):
+            s["scenarios"]["mixed-burst"]["classes"][0]["continuations"] = 2
+        with self.assertRaises(Exception):
+            self.load(mutate)
+
+    def test_a_score_class_needs_its_continuation_shape(self):
+        def mutate(s):
+            s["scenarios"]["mixed-burst"]["classes"][1].pop("continuations")
+        with self.assertRaises(Exception):
+            self.load(mutate)
+
+    def test_mixed_sequence_is_weighted_only(self):
+        with self.assertRaises(Exception):
+            self.load(lambda s: s["scenarios"]["mixed-burst"].update(
+                {"sequence": "alternate"}))
+
     def test_the_default_tier_must_exist(self):
         with self.assertRaises(Exception):
             self.load(lambda s: s.update({"default_tier": "long"}))
@@ -151,6 +208,28 @@ class SuiteValidationTest(unittest.TestCase):
         suite = self.load(lambda s: s["tiers"]["smoke"]["workload"].update(
             {"prompt_tokens": 65}))
         self.assertNotEqual(first, server_suite.recipe_digest(suite, "smoke"))
+
+    def test_a_mixed_digest_ignores_knobs_it_does_not_run(self):
+        before = self.load(lambda s: None)
+        after = self.load(lambda s: s["tiers"]["smoke"]["workload"].update(
+            {"requests": 9, "cache_budgets": [32768], "pattern": "repeat"}))
+        self.assertEqual(
+            server_suite.scenario_digest(before, "smoke", "mixed-burst"),
+            server_suite.scenario_digest(after, "smoke", "mixed-burst"))
+        # The sequential leg does consume them, so its digest must move.
+        self.assertNotEqual(
+            server_suite.scenario_digest(before, "smoke", "generate-json"),
+            server_suite.scenario_digest(after, "smoke", "generate-json"))
+
+    def test_dispatch_order_is_weighted_and_deterministic(self):
+        equal = (server_suite.GenerateClass("g", 1, False, 1),
+                 server_suite.ScoreClass("s", 1, 1, 2, 3))
+        self.assertEqual(server_suite.dispatch_order(equal, 4),
+                         ("g", "s", "g", "s"))
+        weighted = (server_suite.GenerateClass("g", 2, False, 1),
+                    server_suite.ScoreClass("s", 1, 1, 2, 3))
+        self.assertEqual(server_suite.dispatch_order(weighted, 4),
+                         ("g", "s", "g", "g"))
 
 
 class RequestShapeTest(unittest.TestCase):
@@ -188,32 +267,92 @@ class ScenarioArgvTest(unittest.TestCase):
 
     def argv(self, scenario):
         return server_matrix.scenario_argv(
-            self.loaded.scenarios[scenario],
-            self.loaded.tiers["smoke"].workload, "d" * 64,
-            Path("/out/provenance.json"), self.run, Path("/out/x.json"))
+            scenario, "d" * 64, Path("/out/provenance.json"), self.run,
+            Path("/out/x.json"), Path("/suite.json"), "smoke")
 
-    def test_the_recipe_knobs_ride_on_every_invocation(self):
+    def test_the_catalog_reference_carries_no_measurement_knobs(self):
         argv = self.argv("generate-stream")
-        self.assertIn("--prefill-chunk", argv)
-        self.assertIn("--pattern", argv)
-        self.assertIn("--cache-entries", argv)
-        self.assertIn("--max-queued", argv)
-        self.assertIn("--provenance", argv)
-        self.assertIn("--spec-digest", argv)
-        self.assertIn("--stream", argv)
-        self.assertIn("--concurrency", argv)
+        for flag in ("--suite", "--tier", "--scenario", "--spec-digest",
+                     "--provenance", "--out"):
+            self.assertIn(flag, argv)
+        for flag in ("--mode", "--stream", "--concurrency", "--pattern",
+                     "--cache-budgets", "--prompt-tokens"):
+            self.assertNotIn(flag, argv)
 
-    def test_score_carries_continuation_knobs_only(self):
-        argv = self.argv("score")
-        self.assertIn("--mode", argv)
-        self.assertIn("--continuations", argv)
-        self.assertNotIn("--max-new-tokens", argv)
-        self.assertNotIn("--stream", argv)
+    def test_every_scenario_is_named_verbatim(self):
+        for name in ("speculative", "generate-stream", "score",
+                     "mixed-burst"):
+            argv = self.argv(name)
+            self.assertEqual(argv[argv.index("--scenario") + 1], name)
 
-    def test_speculative_has_no_burst_flag(self):
-        argv = self.argv("speculative")
-        self.assertIn("--speculative", argv)
-        self.assertNotIn("--concurrency", argv)
+    def test_the_digest_is_attested_not_recomputed_silently(self):
+        argv = self.argv("generate-stream")
+        self.assertEqual(argv[argv.index("--spec-digest") + 1], "d" * 64)
+
+
+class ErrorParser:
+    def error(self, message):
+        raise SystemExit(message)
+
+
+class SuiteResolutionTest(unittest.TestCase):
+    def setUp(self):
+        self.suite = SuiteFile()
+        self.addCleanup(self.suite.cleanup)
+        self.path = self.suite.write(suite_dict())
+        self.loaded = server_suite.load_suite(self.path)
+
+    def test_a_generate_scenario_resolves_the_workload(self):
+        resolution = server_bench.resolve_scenario(
+            self.loaded, "smoke", "generate-json")
+        self.assertEqual(resolution["mode"], "generate")
+        self.assertEqual(resolution["prompt_tokens"], 64)
+        self.assertEqual(resolution["cache_budgets"], [0])
+        self.assertEqual(resolution["concurrency"], 2)
+        self.assertIsNone(resolution["cache_tokens"])
+        self.assertIsNone(resolution["continuations"])
+
+    def test_a_mixed_scenario_resolves_classes_and_cache_policy(self):
+        resolution = server_bench.resolve_scenario(
+            self.loaded, "smoke", "mixed-burst")
+        self.assertEqual(resolution["mode"], "mixed")
+        self.assertEqual(resolution["cache_tokens"], 0)
+        self.assertEqual(resolution["concurrency"], 2)
+        self.assertEqual(
+            [cls.name for cls in resolution["mix_classes"]],
+            ["generate", "score"])
+        # Continuations belong to the score class, not the run.
+        self.assertNotIn("continuations", resolution)
+
+    def test_apply_suite_writes_the_resolved_namespace(self):
+        args = SimpleNamespace(scenario="score", suite=self.path, tier=None,
+                               spec_digest=None)
+        server_bench.apply_suite(
+            args, ["--suite", str(self.path), "--scenario", "score"],
+            ErrorParser())
+        self.assertEqual(args.mode, "score")
+        self.assertEqual(args.continuations, 2)
+        self.assertEqual(args.cache_budgets, [0])
+        self.assertEqual(args.spec_digest,
+                         server_suite.scenario_digest(
+                             self.loaded, "smoke", "score"))
+
+    def test_measurement_overrides_are_refused(self):
+        args = SimpleNamespace(scenario="score", suite=self.path, tier=None,
+                               spec_digest=None)
+        with self.assertRaises(SystemExit):
+            server_bench.apply_suite(
+                args, ["--suite", str(self.path), "--scenario", "score",
+                       "--prompt-tokens", "1"], ErrorParser())
+
+    def test_a_foreign_spec_digest_is_a_regression(self):
+        args = SimpleNamespace(scenario="score", suite=self.path, tier=None,
+                               spec_digest="0" * 64)
+        with self.assertRaises(bench.BenchError) as caught:
+            server_bench.apply_suite(
+                args, ["--suite", str(self.path), "--scenario", "score"],
+                ErrorParser())
+        self.assertEqual(caught.exception.code, bench.EXIT_REGRESSION)
 
 
 class Recorder:
@@ -253,21 +392,25 @@ class MatrixRunTest(unittest.TestCase):
         recorder = Recorder()
         code, meta, suite, out = self.run_matrix(recorder)
         self.assertEqual(code, 0)
-        self.assertEqual(len(recorder.calls), 3)
+        self.assertEqual(len(recorder.calls), 4)
         self.assertEqual(meta["schema"], "server-matrix.v1")
         self.assertEqual(meta["status"], "complete")
         self.assertEqual(meta["tier"], "smoke")
         self.assertEqual(meta["scenarios"],
-                         ["speculative", "generate-json", "score"])
+                         ["speculative", "generate-json", "score",
+                          "mixed-burst"])
         self.assertEqual(len(meta["suite"]["tier_digest"]), 64)
         self.assertEqual(len(meta["suite"]["file_sha256"]), 64)
         self.assertEqual(set(meta["scenario_digests"]),
-                         {"speculative", "generate-json", "score"})
+                         {"speculative", "generate-json", "score",
+                          "mixed-burst"})
         self.assertEqual(meta["workload"]["prompt_tokens"], 64)
         self.assertEqual(meta["code"]["commit"], "c" * 40)
         first = recorder.calls[0]
         self.assertTrue(
             first[first.index("--model") + 1].endswith("model.gguf"))
+        self.assertEqual(first[first.index("--scenario") + 1], "speculative")
+        self.assertEqual(first[first.index("--tier") + 1], "smoke")
         self.assertTrue(first[-1].startswith(str(out)))
 
     def test_a_failing_scenario_marks_the_set_failed(self):
@@ -285,8 +428,9 @@ class MatrixRunTest(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 code = server_matrix.main(["--suite", str(suite), "--list"])
         self.assertEqual(code, 0)
-        self.assertIn("smoke (default): speculative, generate-json, score",
-                      output.getvalue())
+        self.assertIn(
+            "smoke (default): speculative, generate-json, score, mixed-burst",
+            output.getvalue())
 
 
 if __name__ == "__main__":

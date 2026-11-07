@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import dataclasses
 import hashlib
 import http.client
 import itertools
@@ -38,6 +39,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -615,35 +617,48 @@ class BurstResult(NamedTuple):
     peaks: dict
 
     @property
-    def wall_s(self) -> dict:
-        return median_mad([sample["wall_s"] for sample in self.samples])
-
-    @property
-    def max_wall_s(self) -> float:
-        """The request that waited behind every other."""
-        return max(sample["wall_s"] for sample in self.samples)
-
-    @property
     def requests_per_s(self) -> float:
         return len(self.samples) / self.burst_wall_s
+
+
+def latency_stats(rows: list[dict]) -> dict:
+    """The per-request latency decomposition every burst summary builds on.
+
+    A quantity the transport did not carry stays present with n=0 (median_mad's
+    null), never a fabricated zero. `max_queue_ms` is null only when no row has
+    a queue measurement; `queued` counts the measured rows that actually waited.
+    """
+    queues = [(row.get("timings") or {}).get("queue_ms") for row in rows]
+    measured = [value for value in queues if value is not None]
+    return {
+        "wall_s": median_mad([row["wall_s"] for row in rows]),
+        "max_wall_s": max((row["wall_s"] for row in rows), default=None),
+        # A JSON burst has no arrival clock: `median_mad` drops the missing
+        # samples and reports n=0 rather than a measurement never made.
+        "ttft_s": median_mad([row.get("ttft_s") for row in rows]),
+        "itl_ms": median_mad([row.get("itl_ms") for row in rows]),
+        "queue_ms": median_mad(measured),
+        "max_queue_ms": max(measured) if measured else None,
+        "queued": sum(1 for value in measured if value > 0),
+    }
 
 
 # Every concurrent readout records the same measurement; a module adds only the
 # fields its own server can report. A server that exposes no executor gauges
 # reports null there rather than zeros, which would claim a measurement that
 # was never made.
-def burst_summary(result: BurstResult) -> dict:
+def burst_summary(result: BurstResult, stats: dict | None = None) -> dict:
+    """The shared burst record; callers that already priced the samples pass
+    their `latency_stats` so the decomposition is not computed twice."""
+    stats = latency_stats(result.samples) if stats is None else stats
     shaped = result.peaks["source"] is not None
     return {
         "requests": len(result.samples),
-        "wall_s": result.wall_s,
-        "max_wall_s": result.max_wall_s,
+        "wall_s": stats["wall_s"],
+        "max_wall_s": stats["max_wall_s"],
         "burst_wall_s": result.burst_wall_s,
         "requests_per_s": result.requests_per_s,
-        # A JSON burst has no arrival clock: `median_mad` drops the missing
-        # samples and reports n=0 rather than a measurement never made.
-        "ttft_s": median_mad([sample.get("ttft_s")
-                               for sample in result.samples]),
+        "ttft_s": stats["ttft_s"],
         "peak_active": result.peaks["max_active"] if shaped else None,
         "overlap_samples": result.peaks["overlap"] if shaped else None,
         "stats_samples": result.peaks["samples"] if shaped else None,
@@ -684,12 +699,13 @@ def burst_json_sample(url: str, timeout_s: float, body: bytes,
     /generate, logprobs (one list per scored row) for /score. `streams` then
     holds one such list per result, so a group request (`n>1`) is priced sample
     by sample instead of by a sum that could hide a short or missing sample.
+    The server timings ride along so a mixed-class summary can price work.
     """
     wall_s, payload = http_json(url, timeout_s, body)
     timings = payload.get("timings") or {}
     # llama-server reports no queue_ms; only the engine's own readout has a
     # server-side decomposition to compare.
-    return {"wall_s": wall_s, "queue_ms": timings.get("queue_ms"),
+    return {"wall_s": wall_s, "timings": timings,
             "streams": [result.get(field) or []
                         for result in request_results(payload)]}
 
@@ -699,25 +715,40 @@ def burst_stream_sample(url: str, timeout_s: float, body: bytes) -> dict:
     result = instinct_stream(url, timeout_s, body)
     gaps = token_gaps_ms(result.token_times)
     return {"wall_s": result.wall_s, "ttft_s": result.ttft_s,
-            "queue_ms": result.timings.get("queue_ms"),
+            "finish_reason": result.finish_reason,
+            "timings": result.timings,
             # Only the median crosses into the artifact; the request runs on
             # the burst's critical path, so skip median_mad's extra passes.
             "itl_ms": statistics.median(gaps) if gaps else None,
             "streams": [result.tokens]}
 
 
-def run_burst(port: int, bodies: list[bytes], request_timeout_s: float,
-              path: str = "/generate", gauge: str | None = "stats",
-              client=burst_json_sample) -> BurstResult:
+@dataclasses.dataclass(frozen=True)
+class BurstRequest:
+    """One request in a burst: its endpoint, payload and result reader.
+
+    `label` travels to the sample instead of being inferred from list position:
+    samples finish in completion order, so a caller that attributes per traffic
+    class after the fact would zip the wrong request to the wrong row.
+    """
+    path: str
+    body: bytes
+    client: Callable = burst_json_sample
+    label: str = ""
+
+
+def run_burst(port: int, requests: list[BurstRequest],
+              request_timeout_s: float,
+              gauge: str | None = "stats") -> BurstResult:
     """Launch every request at once and sample the executor while they run.
 
     Shared by the server_bench readout and the instinct-vs-llama comparison, so
-    both measure concurrency the same way. `client` decides the transport and
-    which per-result field a sample keeps (tokens for /generate, logprobs for
-    /score); the JSON and SSE samplers return the same sample fields, so the
-    burst measurement is shared rather than duplicated per transport.
+    both measure concurrency the same way. Each request carries its own client:
+    a burst may mix transports and endpoints (a streamed /generate next to a
+    JSON /score), and the sample keeps the request's traffic-class label.
     """
-    start = threading.Barrier(len(bodies), timeout=CONCURRENCY_BARRIER_TIMEOUT_S)
+    start = threading.Barrier(len(requests),
+                              timeout=CONCURRENCY_BARRIER_TIMEOUT_S)
     stop = threading.Event()
     samples: list[dict] = []
     spans: list[tuple[float, float]] = []
@@ -742,7 +773,7 @@ def run_burst(port: int, bodies: list[bytes], request_timeout_s: float,
             if stop.wait(CONCURRENCY_SAMPLE_INTERVAL_S):
                 return
 
-    def drive(body: bytes) -> None:
+    def drive(request: BurstRequest) -> None:
         try:
             start.wait()  # every request is in flight at once, not staggered
         except threading.BrokenBarrierError as error:
@@ -750,13 +781,14 @@ def run_burst(port: int, bodies: list[bytes], request_timeout_s: float,
             return
         started = time.monotonic()
         try:
-            sample_row = client(f"http://127.0.0.1:{port}{path}",
-                                request_timeout_s, body)
+            sample_row = request.client(
+                f"http://127.0.0.1:{port}{request.path}", request_timeout_s,
+                request.body)
         except (OSError, BenchError) as error:
             # A worker thread cannot fail the run; collect and report once.
             errors.append(f"burst request: {error}")
             return
-        samples.append(sample_row)
+        samples.append({**sample_row, "label": request.label})
         spans.append((started, time.monotonic()))
 
     watcher = None
@@ -767,8 +799,8 @@ def run_burst(port: int, bodies: list[bytes], request_timeout_s: float,
                                    args=(stats_sock,), daemon=True)
         watcher.start()
     threads = [threading.Thread(target=drive, name=f"burst-{index}",
-                                args=(body,), daemon=True)
-               for index, body in enumerate(bodies)]
+                                args=(request,), daemon=True)
+               for index, request in enumerate(requests)]
     for thread in threads:
         thread.start()
     for thread in threads:
