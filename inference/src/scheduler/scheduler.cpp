@@ -71,6 +71,10 @@ std::optional<WorkItem> Scheduler::work_for(Sequence& sequence) {
     return std::nullopt;
 }
 
+std::size_t Scheduler::next_cursor(std::size_t index) const {
+    return index + 1 == sequences_.size() ? 0 : index + 1;
+}
+
 std::optional<WorkItem> Scheduler::step() {
     const std::size_t count = sequences_.size();
     // Two straight runs from the cursor instead of `%` per iteration: the
@@ -78,16 +82,53 @@ std::optional<WorkItem> Scheduler::step() {
     for (std::size_t index = cursor_; index < count; ++index) {
         auto item = work_for(sequences_[index]);
         if (!item) continue;
-        cursor_ = index + 1 == count ? 0 : index + 1;
+        cursor_ = next_cursor(index);
         return item;
     }
     for (std::size_t index = 0; index < cursor_; ++index) {
         auto item = work_for(sequences_[index]);
         if (!item) continue;
-        cursor_ = index + 1;
+        cursor_ = next_cursor(index);
         return item;
     }
     return std::nullopt;
+}
+
+void Scheduler::step_batch(int max, std::vector<WorkItem>& out) {
+    out.clear();
+    if (max <= 0) return;
+    const std::size_t count = sequences_.size();
+    if (count == 0) return;
+    const std::size_t limit = static_cast<std::size_t>(max);
+    out.reserve(std::min(limit, count));
+
+    // One prefill chunk gets a slot whenever prefill work exists, so a
+    // decode-only stream cannot starve a new request. The scan starts at the
+    // cursor, so the oldest turn wins; the decode fill starts after it.
+    std::size_t index = cursor_;
+    for (std::size_t visited = 0; visited < count; ++visited) {
+        if (auto item = work_for(sequences_[index]);
+            item && item->kind == WorkItem::Kind::Prefill) {
+            out.push_back(*item);
+            cursor_ = next_cursor(index);
+            break;
+        }
+        index = next_cursor(index);
+    }
+    if (out.size() >= limit) return;
+
+    index = cursor_;
+    for (std::size_t visited = 0;
+         visited < count && out.size() < limit; ++visited) {
+        // Reuse work_for so a decode item's shape has one builder; prefill
+        // items are filtered out and already represented by the slot above.
+        if (auto item = work_for(sequences_[index]);
+            item && item->kind == WorkItem::Kind::Decode) {
+            out.push_back(*item);
+        }
+        index = next_cursor(index);
+    }
+    cursor_ = index;
 }
 
 void Scheduler::remove_at(std::size_t index, SequenceOutcome outcome) {

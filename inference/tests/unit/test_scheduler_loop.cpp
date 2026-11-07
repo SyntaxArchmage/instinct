@@ -2,6 +2,7 @@
 
 #include "scheduler_fixture.h"
 
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -311,6 +312,69 @@ void check_argument_errors() {
     expect_invalid_argument([&] { scheduler.advance(*item, -1); },
                             "a negative token count");
 }
+// A group holds one prefill chunk when prefill work exists, then decodes;
+// prefill cannot be starved by a decode-only stream.
+void check_step_batch_prioritizes_prefill_and_batches_decode() {
+    BlockManager manager(4, 64);
+    Scheduler scheduler(&manager, 4, limits(8));
+    const char* error = nullptr;
+    // A 20-token prompt = five 4-token chunks, alongside three decode-ready
+    // sequences (prompt_fed == prompt_length, a cache-hit shape).
+    const int long_id = *scheduler.submit({20, 0, 4, 64}, &error);
+    *scheduler.submit({4, 4, 4, 32}, &error);
+    *scheduler.submit({4, 4, 4, 32}, &error);
+    *scheduler.submit({4, 4, 4, 32}, &error);
+
+    std::vector<WorkItem> group;
+    int prefill_chunks = 0;
+    int decode_items = 0;
+    while (prefill_chunks < 5 || decode_items == 0) {
+        scheduler.step_batch(2, group);
+        CHECK(!group.empty());
+        CHECK(group.size() <= 2);
+        std::vector<int> ids;
+        for (const WorkItem& item : group) {
+            ids.push_back(item.sequence_id);
+            if (item.kind == WorkItem::Kind::Prefill) {
+                CHECK(item.sequence_id == long_id);
+                ++prefill_chunks;
+            } else {
+                CHECK(item.kind == WorkItem::Kind::Decode);
+                ++decode_items;
+            }
+            // A decode sequence may spend its budget inside this group; the
+            // outcome is legitimate, and the sequence must then be gone.
+            if (scheduler.advance(item, item.tokens)) {
+                CHECK(scheduler.find(item.sequence_id) == nullptr);
+            }
+        }
+        std::sort(ids.begin(), ids.end());
+        CHECK(std::unique(ids.begin(), ids.end()) == ids.end());
+        // While the long prompt is prefilling, every group starts with its
+        // chunk: the decode stream cannot starve it.
+        if (prefill_chunks < 5) {
+            CHECK(group.front().kind == WorkItem::Kind::Prefill);
+            CHECK(group.front().sequence_id == long_id);
+        }
+        CHECK(prefill_chunks <= 5);
+    }
+    CHECK(prefill_chunks == 5);
+    CHECK(decode_items > 0);
+
+    // A decode-only pool yields a decode-only group.
+    BlockManager decode_manager(4, 16);
+    Scheduler decode_scheduler(&decode_manager, 8, limits(4));
+    const int only = *decode_scheduler.submit({4, 4, 2, 32}, &error);
+    decode_scheduler.step_batch(8, group);
+    CHECK(group.size() == 1);
+    CHECK(group[0].sequence_id == only);
+    CHECK(group[0].kind == WorkItem::Kind::Decode);
+
+    // max <= 0 is a no-op.
+    decode_scheduler.step_batch(0, group);
+    CHECK(group.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -323,6 +387,7 @@ int main() {
         check_submit_prefilled_starts_after_the_prefix();
         check_fork_refuses_unprefed_and_unknown();
         check_budget_and_context_end_the_work();
+        check_step_batch_prioritizes_prefill_and_batches_decode();
         check_argument_errors();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

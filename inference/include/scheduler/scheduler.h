@@ -12,12 +12,11 @@ namespace instinct::scheduler {
 // `prompt_offset`) or runs `tokens` decode steps' worth of KV for Decode, then
 // calls Scheduler::advance(). The scheduler never calls a model itself.
 //
-// A WorkItem describes one sequence, and `step()` returns one at a time: this
-// is a serial chunk scheduler, not a batched one. It decouples a long prompt
-// from the executor (the prompt is sliced, so other sequences take turns), but
-// a forward call still serves one sequence. Batching would make `step()`
-// return a token-budgeted group instead; until a backend can serve a group,
-// the extra shape would only be a lie in the API.
+// A WorkItem describes one sequence. step() returns one at a time; step_batch()
+// returns a small round-robin group (one prefill chunk first when prefill work
+// exists, then decodes) for one executor step. The executor advances every item
+// in the group; prefill items run one at a time, decodes may run as one
+// group forward.
 struct WorkItem {
     enum class Kind { Prefill, Decode };
     int sequence_id = -1;
@@ -52,8 +51,9 @@ struct AdmissionRequest {
 // Round-robin equalizes turns, not work: a prefill chunk and a decode step cost
 // very different amounts. That is the right first policy (it is what produces
 // the interleaving above), but it means a decode-only sequence waits a whole
-// prefill chunk when its turn comes after one. A policy seam -- token budget
-// per step, prefill-vs-decode priority -- belongs to the batching change.
+// prefill chunk when its turn comes after one. step_batch() gives every group
+// one prefill chunk when prefill work exists, then decodes; token-budget
+// fairness is the next policy seam.
 //
 // Thread model: not thread-safe, and every call must happen on the executor
 // thread. Admission happens on the connection thread today; wiring this in
@@ -78,10 +78,20 @@ public:
     // The next unit of work, or nullopt when nothing is runnable.
     std::optional<WorkItem> step();
 
-    // Records that the executor did `tokens` for the item step() handed out. The
-    // item is the contract: the scheduler refuses a count larger than the item's
-    // own, and refuses an item whose kind no longer matches the sequence's phase
-    // (a prefill step reported after the prompt already completed, say).
+    // Hands out up to `max` work items for one executor step, in round-robin
+    // order: one prefill chunk first when any sequence is still prefilling,
+    // then decode items. Prefill gets a slot every group, so a decode-only
+    // stream cannot starve a new request; with max == 1 it degenerates to
+    // prefill-first. At most one item per sequence. `out` is cleared first;
+    // the caller must advance() every item before the next call (a group is
+    // one in-flight hand-out window).
+    void step_batch(int max, std::vector<WorkItem>& out);
+
+    // Records that the executor did `tokens` for the item step()/step_batch()
+    // handed out. The item is the contract: the scheduler refuses a count
+    // larger than the item's own, and refuses an item whose kind no longer
+    // matches the sequence's phase (a prefill step reported after the prompt
+    // already completed, say).
     //
     // Returns nullopt while the sequence has work left, and the outcome when
     // this step was its last -- in which case the sequence is already gone from
@@ -106,6 +116,7 @@ private:
     int index_of(int id) const;
     int add(Sequence sequence);
     std::optional<WorkItem> work_for(Sequence& sequence);
+    std::size_t next_cursor(std::size_t index) const;
     // Shared removal: finish the outcome, swap the last one in, clamp the
     // cursor. Invalidates every Sequence* the caller holds.
     void remove_at(std::size_t index, SequenceOutcome outcome);
