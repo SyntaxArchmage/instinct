@@ -59,6 +59,7 @@ if(INSTINCT_WITH_CUDA)
   add_library(instinct_models_cuda STATIC models/qwen3.8-27b/cuda/swiglu_mlp.cu
                                           models/qwen3.8-27b/cuda/attention.cu
                                           models/qwen3.8-27b/cuda/gdn.cu
+                                          models/qwen3.8-27b/cuda/batch/batch.cu
                                           models/qwen3.8-27b/cuda/model.cu)
   target_include_directories(instinct_models_cuda PUBLIC src PRIVATE models include)
   target_link_libraries(instinct_models_cuda PUBLIC instinct_models instinct_kernel_cuda

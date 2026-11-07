@@ -2,6 +2,7 @@
 
 #include "qwen3.8-27b/config.h"
 #include "qwen3.8-27b/cuda/attention.h"
+#include "qwen3.8-27b/cuda/batch/batch.h"
 #include "qwen3.8-27b/cuda/gdn.h"
 #include "qwen3.8-27b/cuda/swiglu_mlp.h"
 
@@ -103,6 +104,16 @@ public:
                  float* logits, std::string* error = nullptr) const;
     bool decode(std::int32_t token, DeviceModelState* state, float* logits,
                 std::string* error = nullptr) const;
+
+    // One decode step for `batch` independent sequences. Attention/GDN run per
+    // sequence; the row-wise MLP and lm_head run once over the batch, so the
+    // shared weights are read once per step. `logits` is host [batch, vocab].
+    // Every state must be live, match this model, and have room for one more
+    // token. MTP/snapshot replay is not part of this path yet.
+    bool decode_batch(const std::int32_t* tokens, int batch,
+                      DeviceModelState* const* states,
+                      DeviceBatchState* scratch, float* logits,
+                      std::string* error = nullptr) const;
 
     // One MTP draft step; mirrors the host Model::mtp_decode. Requires the
     // hidden state of the immediately preceding forward/decode. Draft tokens do

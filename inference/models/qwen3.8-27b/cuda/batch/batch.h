@@ -1,0 +1,30 @@
+#pragma once
+
+#include "qwen3.8-27b/cuda/swiglu_mlp.h"
+
+#include "runtime/cuda/device_buffer.h"
+
+#include <cstdint>
+
+namespace instinct::models::qwen38::cuda {
+
+struct DeviceModelState;
+
+// Per-batch scratch for one decode step over independent sequences.
+//
+// Attention/GDN still run per sequence (their KV/GDN state lives in each
+// DeviceModelState); the row-wise MLP and lm_head see one [batch, hidden]
+// activation, so their weights are read once per step instead of once per
+// sequence. This is the first serving-batching path: it removes the repeated
+// weight pass that dominates multi-session decode without requiring a fused
+// whole-model kernel.
+struct DeviceBatchState {
+    runtime::cuda::DeviceBuffer tokens;     // [batch] int32
+    runtime::cuda::DeviceBuffer hidden;     // [batch, hidden]
+    runtime::cuda::DeviceBuffer post_attn;  // [batch, hidden]
+    runtime::cuda::DeviceBuffer normed;     // [batch, hidden]
+    runtime::cuda::DeviceBuffer logits;     // [batch, vocab]
+    DeviceMlpWorkspace mlp_workspace;
+};
+
+}  // namespace instinct::models::qwen38::cuda

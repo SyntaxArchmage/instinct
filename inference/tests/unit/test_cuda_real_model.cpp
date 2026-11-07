@@ -217,6 +217,57 @@ void check_real_model() {
         std::printf("real CUDA clone_state: speculative step ok\n");
     }
 
+    // Batched decode: two independent sequences at different past lengths must
+    // reproduce their single-sequence logits row by row.
+    {
+        const std::vector<std::int32_t> prompt_a = {2000, 2001, 2002, 2003,
+                                                    2004, 2005, 2006, 2007};
+        const std::vector<std::int32_t> prompt_b = {3000, 3001, 3002, 3003,
+                                                    3004};
+        auto batch_a = device_model->new_state();
+        auto batch_b = device_model->new_state();
+        CHECK(device_model->forward(prompt_a.data(),
+                                    static_cast<int>(prompt_a.size()), &batch_a,
+                                    nullptr, &error));
+        CHECK(device_model->forward(prompt_b.data(),
+                                    static_cast<int>(prompt_b.size()), &batch_b,
+                                    nullptr, &error));
+        auto ref_a = device_model->new_state();
+        auto ref_b = device_model->new_state();
+        CHECK(device_model->clone_state(batch_a, &ref_a));
+        CHECK(device_model->clone_state(batch_b, &ref_b));
+        const std::int32_t token_a = 4000;
+        const std::int32_t token_b = 4001;
+        std::vector<float> ref_logits_a(vocab);
+        std::vector<float> ref_logits_b(vocab);
+        CHECK(device_model->decode(token_a, &ref_a, ref_logits_a.data(), &error));
+        CHECK(device_model->decode(token_b, &ref_b, ref_logits_b.data(), &error));
+
+        std::int32_t batch_tokens[2] = {token_a, token_b};
+        instinct::models::qwen38::cuda::DeviceModelState* batch_states[2] = {
+            &batch_a, &batch_b};
+        instinct::models::qwen38::cuda::DeviceBatchState batch_scratch;
+        std::vector<float> batch_logits(2 * vocab);
+        CHECK(device_model->decode_batch(batch_tokens, 2, batch_states,
+                                         &batch_scratch, batch_logits.data(),
+                                         &error));
+        std::vector<float> actual_a(batch_logits.begin(),
+                                    batch_logits.begin() + vocab);
+        std::vector<float> actual_b(batch_logits.begin() + vocab,
+                                    batch_logits.end());
+        const auto diff_a = logits_diff(actual_a, ref_logits_a);
+        const auto diff_b = logits_diff(actual_b, ref_logits_b);
+        std::printf("real CUDA batch decode: row0 max_abs=%.6g max_rel=%.6g "
+                    "row1 max_abs=%.6g max_rel=%.6g\n",
+                    diff_a.first, diff_a.second, diff_b.first, diff_b.second);
+        instinct::test::expect_close(actual_a, ref_logits_a,
+                                     "cuda batch decode row 0", 1e-3, 1e-3);
+        instinct::test::expect_close(actual_b, ref_logits_b,
+                                     "cuda batch decode row 1", 1e-3, 1e-3);
+        CHECK(batch_a.length == ref_a.length);
+        CHECK(batch_b.length == ref_b.length);
+    }
+
     // Session<DeviceModel> integration: greedy sampling must match the CPU argmax.
     const instinct::frontend::GenerateRequest request{
         tokens.data(), seq, 1, -1, {0.0f, 0, 1.0f, 0}};
