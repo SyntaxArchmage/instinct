@@ -114,31 +114,23 @@ bool DeviceGdnWorkspace::reserve(int seq, int hidden, int conv_channels, int d_i
            o.reserve(inner_bytes);
 }
 
-kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
-                     const float* x, int seq, int past, DeviceGdnState* state,
-                     DeviceGdnWorkspace* workspace, float* out) {
-    if (x == nullptr || out == nullptr || state == nullptr || workspace == nullptr ||
-        seq <= 0 || past < 0) {
+kc::Status gdn_project(const Config& config, const DeviceGdnWeights& weights,
+                       const float* x, int seq, DeviceGdnWorkspace* workspace) {
+    if (x == nullptr || workspace == nullptr || seq <= 0) {
         return kc::Status::Error;
     }
     const auto shape = gdn_state_shape(config);
     if (!shape) return kc::Status::Error;
     const GdnStateShape& dims = *shape;
     if (!workspace->reserve(seq, dims.hidden, dims.conv_channels, dims.d_inner,
-                            dims.n_v_heads) ||
-        !state->reserve(dims.window_values, dims.recurrent_values)) {
+                            dims.n_v_heads)) {
         return kc::Status::Error;
     }
-
     float* normed = static_cast<float*>(workspace->normed.data());
     float* qkv = static_cast<float*>(workspace->qkv.data());
-    float* convolved = static_cast<float*>(workspace->convolved.data());
     float* gated = static_cast<float*>(workspace->gated.data());
     float* beta = static_cast<float*>(workspace->beta.data());
     float* alpha = static_cast<float*>(workspace->alpha.data());
-    float* o = static_cast<float*>(workspace->o.data());
-    float* window = static_cast<float*>(state->window.data());
-    float* recurrent = static_cast<float*>(state->recurrent.data());
 
     kc::DeferSync defer;
     // wqkv/z/beta/alpha share `normed`; one fused norm+quantization feeds all.
@@ -175,12 +167,34 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
                                             dims.n_v_heads, dims.hidden, dt_bias, a,
                                             alpha, q4_shared ? &q4 : nullptr);
     }
-    if (status == kc::Status::Ok) {
-        status = kc::conv1d_silu(qkv, window,
-                                 static_cast<const float*>(weights.conv1d.data()), seq,
-                                 dims.conv_channels, dims.conv_kernel, past,
-                                 convolved);
+    return defer.finish(status);
+}
+
+kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
+                    const float* qkv, const float* gated, const float* beta,
+                    const float* alpha, int seq, int past, DeviceGdnState* state,
+                    DeviceGdnWorkspace* workspace, float* o) {
+    if (qkv == nullptr || gated == nullptr || beta == nullptr ||
+        alpha == nullptr || o == nullptr || state == nullptr ||
+        workspace == nullptr || seq <= 0 || past < 0) {
+        return kc::Status::Error;
     }
+    const auto shape = gdn_state_shape(config);
+    if (!shape) return kc::Status::Error;
+    const GdnStateShape& dims = *shape;
+    if (!workspace->reserve(seq, dims.hidden, dims.conv_channels, dims.d_inner,
+                            dims.n_v_heads) ||
+        !state->reserve(dims.window_values, dims.recurrent_values)) {
+        return kc::Status::Error;
+    }
+    float* convolved = static_cast<float*>(workspace->convolved.data());
+    float* window = static_cast<float*>(state->window.data());
+    float* recurrent = static_cast<float*>(state->recurrent.data());
+
+    kc::DeferSync defer;
+    kc::Status status = kc::conv1d_silu(
+        qkv, window, static_cast<const float*>(weights.conv1d.data()), seq,
+        dims.conv_channels, dims.conv_kernel, past, convolved);
     if (status == kc::Status::Ok) {
         // Rows are [Q | K | V]; Q and K are contiguous head groups.
         status = kc::l2_normalize_heads(convolved, seq, 2 * dims.n_k_heads,
@@ -199,10 +213,41 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
             o, static_cast<const float*>(weights.ssm_norm.data()), gated,
             seq * dims.n_v_heads, dims.head_v_dim, config.rms_epsilon, o);
     }
-    if (status == kc::Status::Ok) {
-        status = kc::linear_residual(weights.ssm_out.data(), weights.ssm_out.type(), o,
-                                     seq, dims.hidden, dims.d_inner, x, out);
-    }
     return defer.finish(status);
+}
+
+kc::Status gdn_out(const Config& config, const DeviceGdnWeights& weights,
+                   const float* o, int seq, const float* x, float* out) {
+    if (o == nullptr || x == nullptr || out == nullptr || seq <= 0) {
+        return kc::Status::Error;
+    }
+    const auto shape = gdn_state_shape(config);
+    if (!shape) return kc::Status::Error;
+    const GdnStateShape& dims = *shape;
+    kc::DeferSync defer;
+    const kc::Status status =
+        kc::linear_residual(weights.ssm_out.data(), weights.ssm_out.type(), o, seq,
+                            dims.hidden, dims.d_inner, x, out);
+    return defer.finish(status);
+}
+
+kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
+                     const float* x, int seq, int past, DeviceGdnState* state,
+                     DeviceGdnWorkspace* workspace, float* out) {
+    if (x == nullptr || out == nullptr || state == nullptr || workspace == nullptr ||
+        seq <= 0 || past < 0) {
+        return kc::Status::Error;
+    }
+    kc::Status status = gdn_project(config, weights, x, seq, workspace);
+    if (status != kc::Status::Ok) return status;
+    const float* qkv = static_cast<const float*>(workspace->qkv.data());
+    const float* gated = static_cast<const float*>(workspace->gated.data());
+    const float* beta = static_cast<const float*>(workspace->beta.data());
+    const float* alpha = static_cast<const float*>(workspace->alpha.data());
+    float* o = static_cast<float*>(workspace->o.data());
+    status = gdn_core(config, weights, qkv, gated, beta, alpha, seq, past, state,
+                      workspace, o);
+    if (status != kc::Status::Ok) return status;
+    return gdn_out(config, weights, o, seq, x, out);
 }
 }  // namespace instinct::models::qwen38::cuda

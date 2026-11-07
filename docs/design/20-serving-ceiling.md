@@ -182,6 +182,16 @@ MLP 的 row-wise linear **已经在共享 weight read**（8× row 只花 2.15× 
 core（flash-decoding 的 per-sequence KV、GDN scan）；tensor-core MLP 不是当前 blocker，
 降级为后续单 kernel roofline 的一部分。
 
+**GDN 批量投影的 parity 反证（2026-11-08）**：把 `gdn_block` 拆成
+`gdn_project`/`gdn_core`/`gdn_out` 后，尝试在 group 内用 `seq = batch` 批量四个
+projection 与 `ssm_out`：batch 与 single decode 的 logits `max_abs ≈ 0.089`，
+**greedy argmax 翻转**；只 batch `ssm_out` 也复现。MLP 的批量 linear 是 bitwise 的，
+GDN 的小 out_dim projection / `ssm_out` 形状不是——row tiling 的 accumulation order
+不同。当前 batch decode 回到 per-seq `gdn_block`，真实 27B 的 batch vs single 恢复
+bitwise；下一步必须先把 batch linear 对这些形状做成**逐行 bitwise**（或明确 top-k
+parity contract），再 batch GDN，最后 attention。`gdn_project`/`gdn_core`/`gdn_out`
+的拆分保留，作为该路径的 seam。
+
 ### Phase 2 — prefill 与 KV
 
 - Prefill 走 tensor-core/MMQ 路径（sm_89/sm_120 上 FP8/FP4 优先于 dp4a），

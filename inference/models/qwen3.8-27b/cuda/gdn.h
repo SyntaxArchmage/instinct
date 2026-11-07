@@ -55,6 +55,25 @@ struct DeviceGdnWorkspace {
     bool reserve(int seq, int hidden, int conv_channels, int d_inner, int n_v_heads);
 };
 
+// Projections: the shared norm + wqkv/z/beta/alpha over `seq` rows. The
+// workspace's normed/qkv/gated/beta/alpha buffers are written; a batched
+// caller may pass seq = group width. The recurrent core stays per sequence.
+instinct::kernel::cuda::Status gdn_project(
+    const Config& config, const DeviceGdnWeights& weights, const float* x,
+    int seq, DeviceGdnWorkspace* workspace);
+
+// Per-sequence recurrent core: conv1d + scan + ssm norm. Reads the projection
+// rows (which may live in a batch workspace) and writes `o` [seq * d_inner].
+instinct::kernel::cuda::Status gdn_core(
+    const Config& config, const DeviceGdnWeights& weights, const float* qkv,
+    const float* gated, const float* beta, const float* alpha, int seq,
+    int past, DeviceGdnState* state, DeviceGdnWorkspace* workspace, float* o);
+
+// Output projection + residual: [seq, d_inner] -> [seq, hidden], adding x.
+instinct::kernel::cuda::Status gdn_out(
+    const Config& config, const DeviceGdnWeights& weights, const float* o,
+    int seq, const float* x, float* out);
+
 // x/out are device [seq, hidden]; out may alias x. `past` continues the conv
 // ring and must match the number of tokens already in state. Synchronous.
 instinct::kernel::cuda::Status gdn_block(const Config& config,

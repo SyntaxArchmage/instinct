@@ -260,6 +260,13 @@ void check_real_model() {
         std::printf("real CUDA batch decode: row0 max_abs=%.6g max_rel=%.6g "
                     "row1 max_abs=%.6g max_rel=%.6g\n",
                     diff_a.first, diff_a.second, diff_b.first, diff_b.second);
+        // The GDN/attention blocks still run per sequence, so the batch rows
+        // must reproduce the single-sequence decode exactly (the MLP is the
+        // only batched pass).
+        CHECK(instinct::test::argmax(actual_a) ==
+              instinct::test::argmax(ref_logits_a));
+        CHECK(instinct::test::argmax(actual_b) ==
+              instinct::test::argmax(ref_logits_b));
         instinct::test::expect_close(actual_a, ref_logits_a,
                                      "cuda batch decode row 0", 1e-3, 1e-3);
         instinct::test::expect_close(actual_b, ref_logits_b,
