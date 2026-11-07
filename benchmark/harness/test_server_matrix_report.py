@@ -20,6 +20,10 @@ class MatrixReportTest(unittest.TestCase):
         (Path(directory) / f"server_model_{stamp}.meta.json").write_text(
             json.dumps({"matrix": "server", "status": status, "stamp": stamp,
                         "model": "/models/qwen.gguf", "prefix": str(prefix),
+                        "tier": "smoke",
+                        "suite": {"id": "serving-matrix", "version": 1,
+                                  "tier_digest": "a" * 64,
+                                  "file_sha256": "b" * 64},
                         "scenarios": ["generate-stream", "score"]}))
         stream = {
             "schema": "instinct-server-readout.v3", "mode": "generate",
@@ -62,6 +66,8 @@ class MatrixReportTest(unittest.TestCase):
         self.assertEqual([row["scenario"] for row in rows],
                          ["generate-stream", "score"])
         self.assertEqual(rows[0]["set"], "qwen@stamp")
+        self.assertEqual(rows[0]["tier"], "smoke")
+        self.assertEqual(rows[0]["digest"], "aaaaaaaa")
         self.assertEqual(rows[0]["commit"], "abcdef12")
         stream = rows[0]
         self.assertEqual(stream["rate"], "decode: uncached=85.0")
@@ -112,6 +118,14 @@ class MatrixReportTest(unittest.TestCase):
             path = Path(directory) / "x.meta.json"
             path.write_text(json.dumps({"matrix": "other"}))
             with self.assertRaises(SystemExit):
+                server_matrix_report.rows_for_set(path)
+
+    def test_a_malformed_matrix_manifest_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "x.meta.json"
+            path.write_text(json.dumps({"schema": "server-matrix.v1",
+                                        "status": "complete"}))
+            with self.assertRaises(bench.BenchError):
                 server_matrix_report.rows_for_set(path)
 
     def test_unreadable_json_is_a_bench_error(self):

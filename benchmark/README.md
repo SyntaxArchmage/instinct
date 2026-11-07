@@ -13,9 +13,11 @@
 | `parity_common.sh` | 两个 parity workflow 的共享 preamble |
 | `compare_throughput.sh` | matched-protocol engine vs llama.cpp throughput 对比 |
 | `suite/suite.v1.json` | versioned readout suite（smoke/standard/long、parity prompt） |
+| `suite/server-suite.v1.json` | serving scenario catalog（scenarios + named tiers，workload 数据化） |
 | `harness/bench.py` | 单文件 stdlib readout：run / accept / gate / report / parity |
 | `harness/server_bench.py` | exploratory HTTP server readout（generate/score、stream/TTFT、MTP、cache sweep、timing/rate） |
-| `harness/server_matrix.sh` | 用 `server_bench.py` 一次跑一组 serving-mode 场景（json/stream/group/speculative/score，可选并发） |
+| `harness/server_suite.py` | serving catalog 的 typed model/loader 与共享 request-shape 规则 |
+| `harness/server_matrix.py` | 按 `server-suite.v1.json` 的 tier 跑一组 serving-mode 场景（json/stream/group/speculative/score，可选并发） |
 | `harness/server_matrix_report.py` | 把 matrix artifacts 按 set/scenario/cache 汇总成一张跨模型对比表 |
 | `harness/server_compare.py` | exploratory server parity/throughput vs `llama-server`（token-ID、greedy） |
 | `harness/server_parity.py` | CI gate：server `/generate`（JSON/SSE/speculative±SSE）与 `/score` 对 CLI raw dump 的 parity |
@@ -320,8 +322,9 @@ prompt logits 打分的 token；`scored_ms` 不含 logsumexp），因此它是 f
 rate，不是 token throughput，也不可与 generate 的 decode t/s 直接比较。
 
 2026-11-05 的 serving matrix（27B Q4_0、CUDA、H800 PCIe / `CUDA_VISIBLE_DEVICES=1`、
-repo commit `0f7181bc`、server build `e5cda879`、`PROMPT=1024`、`CONCURRENCY=4`、
-`MAX_CONCURRENCY=2`，其余走 `server_matrix.sh` 默认；exploratory 快照，非 baseline）：
+repo commit `0f7181bc`、server build `e5cda879`；workload 为 1024 prompt / 8 new /
+4 requests、cache 0+32768、每场景 `CONCURRENCY=4`、`MAX_CONCURRENCY=2`——即后来固化的
+`server-suite.v1.json` standard tier；exploratory 快照，非 baseline）：
 - generate JSON/SSE：decode **64.4–64.7 t/s**（各 cache tag），uncached prefill
   **359.8 / 356.0 t/s**，SSE ITL 顺序 **17.1 ms** / burst **34.2 ms**；TTFT miss
   **2.9 s** / hit **28 ms**；burst **0.33 req/s**，queue median **3.0–3.2 s**，
@@ -333,27 +336,40 @@ repo commit `0f7181bc`、server build `e5cda879`、`PROMPT=1024`、`CONCURRENCY=
   **0.6 continuations/s**，queue median **4.8 s**，peak active **1**。
 - cache：alternate 请求下 hit rate **0.5**；hit 只省 prefill（TTFT 见上），decode 不变。
 
-`benchmark/harness/server_matrix.sh <model.gguf>` 把上面的 readout 跑成一组
-serving-mode 场景：speculative（先跑，模型没有 draft head 时只付一次 load）、
-generate（JSON）、generate（SSE）、group（`n=2`）与 score。`CONCURRENCY > 0` 时四个
-可并发的场景各带 burst leg（speculative 除外），再配合 `MAX_CONCURRENCY > 1` 才会测到
-interleaved executor；否则只有顺序请求（`CONCURRENCY = 0`）或 FIFO 排队
-（`CONCURRENCY > 0`、`MAX_CONCURRENCY = 1`）。每个场景写一个
-`instinct-server-readout.v3` artifact，并各自带完整的 cache 档位（重复测量
-prefill/cache 段，换取 per-mode 的 cache 对照）。`<prefix>.meta.json` 只记录 set-level
-knobs 与 `running`/`complete`/`failed` 状态（含信号中断），partial 矩阵不会被误读成
-完整数据；生效的尺寸、cache 档位与请求形状以各 artifact 为准，env 见脚本头部。它不是
-baseline（没有 committed 期望值）。`benchmark/harness/server_matrix_report.py
-<prefix.meta.json> ...` 把一组（可跨模型/commit 的）矩阵 artifact 汇总成一张表：每行是
-一个 (set, scenario, cache variant)，`set` 带模型名，`commit` 列给短 sha（dirty 以 `+`
-标记）；rate 列按 `RATE_METRICS` 的 label 区分 `decode:`（tokens/s）与 `scored-fwd:`
+`benchmark/suite/server-suite.v1.json` 是 serving readout 的版本化 scenario catalog：
+`scenarios` 定义每个场景的请求形状（mode、stream、`n`、speculative、continuations、
+burst concurrency），`tiers` 给每档**完整 measurement recipe**（prompt/new-token/
+requests/cache budgets/cache entries/max concurrency/max queued/prefill chunk/
+pattern，以及 cycle/growth 的参数）与要跑的场景列表；`default_tier` 也在 catalog
+里。`benchmark/harness/server_matrix.py --model <gguf> [--tier <name>] [--list]` 按
+catalog 执行；CLI 只传 infra（model/server/suite/out-dir/stamp/python），workload
+语义全部来自 suite 数据，`--list` 不需要 `--model`。speculative 排在每个 tier 的最前，
+模型没有 draft head 时只付一次 load。每个场景写一个 `instinct-server-readout.v3`
+artifact，并各自带完整的 cache 档位（重复测量 prefill/cache 段，换取 per-mode 的
+cache 对照）；artifact 在 `--spec-digest` 下记录它实际执行的 resolved recipe
+digest。set-level provenance（code/hardware/build）只探测一次，写入
+`<prefix>.provenance.json` 并由每个 child 复用。`<prefix>.meta.json` 是
+`contract/schema/server-matrix.v1.json` 描述的 closed manifest：记录 suite
+id/version/schema/file_sha256、`tier_digest`（workload + resolved scenarios 的
+canonical digest）、tier、workload、attempted scenarios 与每个 scenario 的 digest、
+provenance 与 `running`/`complete`/`failed`（含信号中断），partial 矩阵不会被误读成
+完整数据。suite 形状由 `contract/schema/server-suite.v1.json` 校验（含
+`minProperties`/`uniqueItems`），mode 语义由 `server_suite.request_shape_errors` 与
+`server_bench` CLI 共用同一实现；JSON 读取统一拒绝 duplicate key。格式选择记录在
+[19](../docs/design/19-perf-readout.md)。它不是 baseline（没有 committed 期望值）。
+
+`benchmark/harness/server_matrix_report.py <prefix.meta.json> ...` 把一组（可跨
+模型/commit 的）矩阵 artifact 汇总成一张表：每行是
+一个 (set, tier, scenario, cache variant)，`set` 带模型名，`tier`、`digest` 与
+`commit` 列分别记录档位、`tier_digest` 前 8 位和短 sha（dirty 以 `+` 标记）；rate
+列按 `RATE_METRICS` 的 label 区分 `decode:`（tokens/s）与 `scored-fwd:`
 （forward rows/s），per-tag 中位数保留为 `tag=value`；burst 列只出现在该 scenario 的
 第一个 variant 行（burst 是 cold workload，与该 variant 的 cache 配置无关），给出
-req/s、queue、ITL 与 `continuations_per_s`。非 complete 的 set、complete 但缺 artifact
-的 set，以及跨 set workload shape 不一致都会打 warning。mixed traffic（generate 与
-score 同时排队）用该脚本
-表达不了：gate 的 `mixed_traffic` leg 只保正确性，mixed 的 throughput/queueing 仍无
-readout。
+req/s、queue、ITL 与 `continuations_per_s`。非 complete 的 set、complete 但缺
+artifact 的 set、跨 set 的 `tier_digest` 不一致，以及 artifact 的 `spec_digest` 与
+manifest 记录不一致都会打 warning。mixed traffic（generate 与
+score 同时排队）用该 catalog 表达不了：gate 的 `mixed_traffic` leg 只保正确性，mixed
+的 throughput/queueing 仍无 readout。
 
 ### Server parity/throughput vs llama-server
 

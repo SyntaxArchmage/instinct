@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-set table over server_matrix.sh artifacts.
+"""Cross-set table over server_matrix.py artifacts.
 
 One row per (set, scenario, cache variant). Per-tag medians stay joined as
 `tag=value` so a cache-state difference remains visible; burst columns come
@@ -18,6 +18,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 import server_bench  # noqa: E402
+
+MANIFEST_SCHEMA_PATH = (bench.ROOT / "contract" / "schema" /
+                        "server-matrix.v1.json")
+LEGACY_SHAPE_KEYS = ("prompt_tokens", "max_new_tokens", "requests",
+                     "concurrency", "max_concurrency", "cache_budgets")
 
 
 def tag_metric(variant: dict, key: str) -> str:
@@ -49,10 +54,18 @@ def burst_text(burst: dict | None) -> str:
 
 def rows_for_set(manifest: Path) -> tuple[dict, list[dict]]:
     meta = bench.read_json(manifest)
-    if meta.get("matrix") != "server" or not isinstance(meta.get("prefix"), str):
+    if meta.get("schema") is not None:
+        errors = bench.schema_errors(meta, MANIFEST_SCHEMA_PATH,
+                                     "matrix manifest")
+        if errors:
+            bench.fail(f"{manifest}: " + "; ".join(errors[:5]),
+                       bench.EXIT_PARTIAL)
+    elif meta.get("matrix") != "server":
         raise SystemExit(f"{manifest}: not a server matrix manifest")
     prefix = Path(meta["prefix"]).name
     label = f"{Path(meta.get('model', 'unknown')).stem}@{meta.get('stamp', 'unknown')}"
+    suite = meta.get("suite") or {}
+    digest = str(suite.get("tier_digest") or "?")[:8]
     # A completed manifest lists every scenario it wrote, so exact paths avoid
     # rescanning the shared OUT_DIR. A running/failed manifest may list a
     # scenario before its file exists (skipped) or, if written by an older
@@ -77,6 +90,11 @@ def rows_for_set(manifest: Path) -> tuple[dict, list[dict]]:
         if artifact.get("schema") != server_bench.READOUT_SCHEMA:
             raise SystemExit(
                 f"{path}: unsupported schema {artifact.get('schema')}")
+        expected = (meta.get("scenario_digests") or {}).get(scenario)
+        actual = artifact.get("spec_digest")
+        if expected is not None and actual is not None and expected != actual:
+            print(f"warning: {path}: spec digest {actual[:8]} does not match "
+                  f"the manifest's {expected[:8]}", file=sys.stderr)
         mode = artifact.get("mode")
         rate = server_bench.RATE_METRICS.get(mode)
         if rate is None:
@@ -88,6 +106,8 @@ def rows_for_set(manifest: Path) -> tuple[dict, list[dict]]:
         for index, variant in enumerate(artifact.get("variants") or []):
             rows.append({
                 "set": label,
+                "tier": meta.get("tier"),
+                "digest": digest,
                 "commit": commit,
                 "status": meta.get("status"),
                 "scenario": scenario,
@@ -108,7 +128,8 @@ def rows_for_set(manifest: Path) -> tuple[dict, list[dict]]:
 
 
 def format_rows(rows: list[dict]) -> str:
-    columns = (("set", "set"), ("commit", "commit"), ("status", "status"),
+    columns = (("set", "set"), ("tier", "tier"), ("digest", "digest"),
+               ("commit", "commit"), ("status", "status"),
                ("scenario", "scenario"), ("cache", "cache"),
                ("hit_rate", "hit_rate"), ("rate", "rate"),
                ("prefill", "prefill t/s"), ("ttft", "ttft ms"),
@@ -126,29 +147,43 @@ def format_rows(rows: list[dict]) -> str:
     return "\n".join(out)
 
 
+def comparability_key(meta: dict) -> tuple[str, str]:
+    """One identity per set: the same digest means the same measured recipe.
+
+    A catalog digest covers workload and resolved scenarios. Older manifests
+    have no digest; they fall back to their workload (or flat knobs) so legacy
+    sets still compare instead of silently merging.
+    """
+    suite = meta.get("suite") or {}
+    if suite.get("tier_digest"):
+        return ("suite", str(suite["tier_digest"]))
+    if meta.get("workload"):
+        return ("workload", bench.sha256_bytes(
+            bench.canonical_json(meta["workload"])))
+    legacy = {key: meta.get(key) for key in LEGACY_SHAPE_KEYS}
+    return ("legacy", bench.sha256_bytes(bench.canonical_json(legacy)))
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifests", nargs="+", type=Path,
-                        help="<prefix>.meta.json files written by server_matrix.sh")
+                        help="<prefix>.meta.json files written by server_matrix.py")
     args = parser.parse_args(argv)
     rows = []
-    shapes = set()
+    identities = set()
     try:
         for manifest in args.manifests:
             meta, set_rows = rows_for_set(manifest)
             rows.extend(set_rows)
-            shapes.add((meta.get("prompt_tokens"), meta.get("max_new_tokens"),
-                        meta.get("requests"), meta.get("concurrency"),
-                        meta.get("max_concurrency"),
-                        str(meta.get("cache_budgets"))))
+            identities.add(comparability_key(meta))
             if meta.get("status") != "complete":
                 print(f"warning: {manifest}: status={meta.get('status')}",
                       file=sys.stderr)
     except bench.BenchError as error:
         print(f"error: {error}", file=sys.stderr)
         return error.code
-    if len(shapes) > 1:
-        print("warning: sets were measured with different workload shapes; "
+    if len(identities) > 1:
+        print("warning: sets were measured with different recipes; "
               "rows are not directly comparable", file=sys.stderr)
     print(format_rows(rows))
     return 0

@@ -175,9 +175,33 @@ def write_json(path: Path, value) -> None:
 
 
 def read_json(path: Path):
+    return read_json_bytes(path)[0]
+
+
+def read_json_bytes(path: Path) -> tuple[object, bytes]:
+    """Parse a JSON document and return it with the exact bytes read.
+
+    Duplicate keys are a malformed document, not a last-wins override: every
+    checked-in catalog and artifact is hashed, and a silent overwrite would
+    make the digest cover a document the reader never saw.
+    """
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+        data = path.read_bytes()
+    except OSError as error:
+        fail(f"cannot read JSON {path}: {error}", EXIT_USAGE)
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                fail(f"{path}: duplicate JSON key {key!r}", EXIT_USAGE)
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(data.decode("utf-8"),
+                          object_pairs_hook=unique_object), data
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
         fail(f"cannot read JSON {path}: {error}", EXIT_USAGE)
 
 

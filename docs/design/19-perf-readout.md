@@ -88,6 +88,69 @@ OPEN 保持 provisional。GPU 0 上常驻外部 `xinfer` 进程，首次 CI 运�
   normal-consistency factor），保留 per-rep samples。对 GPU 偶发 outlier 比
   mean/stddev 稳健；MAD 为 0 时用相对 floor；gate 不再二次乘 1.4826。
 
+#### serving readout suite
+
+HTTP server 的 serving 矩阵用同一套"catalog 是版本化数据"的结构：
+`benchmark/suite/server-suite.v1.json`（schema `server-suite.v1`，typed model 在
+`benchmark/harness/server_suite.py`）里，`scenarios` 定义请求形状（`mode`、`stream`、
+`n`、`speculative`、`continuations`、`continuation_tokens`、`burst_concurrency`），
+`tiers` 给每档**完整 measurement recipe**（`prompt_tokens`、`max_new_tokens`、
+`requests`、`cache_budgets`、`cache_entries`、`max_concurrency`、`max_queued`、
+`prefill_chunk`、`pattern`，以及 pattern-specific 的 `hot_prompts`/`suffix_tokens`）
+与有序 scenario ID 列表；`default_tier` 也在 catalog 里。v1 不做 `defaults`/`include`
+继承——tier 的 workload 是完整对象（不允许 null 表示 server 默认值），矩阵由 runner
+在内存里展开，避免隐式优先级。`benchmark/harness/server_matrix.py --model <gguf>
+[--tier <name>]` 只接受 infra（model/server/suite/out-dir/stamp/python/`--list`）；
+workload 语义不从环境变量读取（`CUDA_VISIBLE_DEVICES` 只作为 device visibility 与
+hardware fingerprint 记录）。`--list` 不需要 `--model`。
+
+校验的 authority 在 `server_suite.py`：`contract/schema/server-suite.v1.json` 是
+closed schema（额外给 `instinct_contract` validator 加了 `minProperties` /
+`uniqueItems`），检查未知 key、类型、范围、非空与 tier 内不重复；`load_suite` 只补
+schema 表达不了的跨字段语义，并调用与 `server_bench.py` CLI **同一个**
+`request_shape_errors`（score 不能 stream/group/speculative、必须给 continuation
+参数；speculative 要求 `n = 1`、`max_new_tokens >= 2`、不驱动 burst；burst 必须 ≤
+`max_queued`；pattern 与 `hot_prompts`/`suffix_tokens` 必须匹配）。JSON 读取统一走
+`bench.read_json_bytes`，duplicate key 对所有 JSON 文档 fail closed。
+
+provenance 是 set-level 事实，只探测一次：runner 在启动任何 scenario 前算
+`code/hardware/build`，写入 `<prefix>.provenance.json` 并让每个 child 用
+`--provenance` 复用；每个 scenario child 还接收 `--spec-digest`（resolved workload +
+scenario 的 canonical digest），artifact 把它记成 `spec_digest`。manifest 是
+`contract/schema/server-matrix.v1.json` 描述的 closed artifact（writer 写前校验、
+report 读时校验），记录 `suite.{id,version,schema,path,file_sha256,tier_digest}`、
+tier、resolved workload、attempted scenarios、每个 scenario 的 digest 与那份
+provenance 快照；`tier_digest = sha256(canonical_json({workload, resolved
+scenarios}))`。report 以 `tier_digest` 作为唯一的 comparability key（legacy manifest
+才回退到 workload/flat knobs），并逐 artifact 核对 `spec_digest` 与 manifest 的
+scenario digest；不一致时 warning，不做 silent compare。
+
+格式选择记录（2026-11-08，5-agent 调研）：
+
+| 格式 | 使用先例 | 结论 |
+|---|---|---|
+| JSON | vLLM serving-tests.json、MLPerf `system_desc/measurements.json`、本 repo `suite.v1.json` / `contract/schema/*.json` | **选定**：stdlib `json`、零依赖；inert data；`bench.canonical_json` 直接给 digest；现有 draft-07 subset validator 足够 |
+| YAML | lm-evaluation-harness task YAML、ClusterLoader2 | 拒绝：需要 PyYAML（harness 是 stdlib-only，I9）；YAML 1.1 把 `on/off/NO` 变 bool；duplicate key 静默 last-wins；`include`/`!function` 让 catalog 变成 code |
+| TOML | pyperformance `bm_*.toml`、`pyproject.toml` | v1 拒绝：`tomllib` 是 3.11+ stdlib（当前 3.10.12）；无 null；JSON Schema 生态弱。只有 interpreter floor ≥ 3.11 且 catalog 变成人手编辑的 flat config 时才做一次 v2 migration |
+| INI / flat `key = value` | MLPerf `mlperf.conf` | 拒绝：无嵌套/数组/类型/schema；值得借鉴的是显式 precedence + fail fast |
+| Python registry/DSL | HELM `@run_spec_function`、MLPerf reference run.py | 拒绝：catalog 变 code，inspect 要执行、不可信 config 变 RCE、无法独立做 canonical digest |
+| YAML + env overlays | ClusterLoader2 | 明确 anti-pattern：effective config 散在 YAML/override/env 三层，provenance 断裂 |
+| JSONL payload | vLLM/SGLang custom dataset、TensorRT-LLM prepare-dataset | 只作为大 prompt 语料层（catalog 存 `{path, sha256, bytes}` 并在计时前校验），不承载 scenario 定义 |
+
+版本策略：`schema` 字符串 + integer `version` 是 catalog release；scenario/tier ID 是
+stable 主键，发布后不改语义、不复用；v1 只允许 additive optional field；breaking
+change 写 `server-suite.v2.json`，旧文件原样保留，loader 对已知旧 version 做 in-memory
+upcast、未知 schema fail closed。调研来源：vLLM
+[serving-tests.json](https://github.com/vllm-project/vllm/blob/main/.buildkite/performance-benchmarks/tests/serving-tests.json)，
+MLPerf [mlperf.conf](https://github.com/mlcommons/inference/blob/master/loadgen/mlperf.conf)
+与 [inference rules](https://github.com/mlcommons/inference_policies/blob/master/inference_rules.adoc)，
+lm-evaluation-harness [task YAML](https://github.com/EleutherAI/lm-evaluation-harness/tree/main/lm_eval/tasks)，
+pyperformance [TOML benchmarks](https://github.com/python/pyperformance)，
+HELM [RunSpec](https://github.com/stanford-crfm/helm)，ClusterLoader2
+[perf-tests](https://github.com/kubernetes/perf-tests)，以及
+[PEP 680 tomllib](https://peps.python.org/pep-0680/) 与
+[PyYAML docs](https://pyyaml.org/wiki/PyYAMLDocumentation)。
+
 ### 3. run manifest 与结果
 
 测量前写 `run-manifest.v1`（[schema](../../contract/schema/run-manifest.v1.json)）到

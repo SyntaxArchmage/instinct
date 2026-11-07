@@ -21,6 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
+import server_suite  # noqa: E402
 
 DEFAULT_SERVER = bench.DEFAULT_SERVER
 DEFAULT_CACHE_TOKENS = 32768
@@ -703,7 +704,15 @@ def main(argv=None) -> int:
     parser.add_argument("--startup-timeout-s", type=float, default=180.0)
     parser.add_argument("--request-timeout-s", type=float, default=600.0)
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--provenance", type=Path,
+                        help="reuse a set-level code/hardware/build snapshot "
+                             "instead of probing them again")
+    parser.add_argument("--spec-digest",
+                        help="canonical digest of the resolved recipe to "
+                             "attest in the artifact")
     args = parser.parse_args(argv)
+    # Resolve mode defaults, then let the shared request contract decide the
+    # cross-field rules; the catalog loader calls the same function.
     if args.mode == "generate":
         if args.continuations is not None or args.continuation_tokens is not None:
             parser.error("--continuations/--continuation-tokens are score-only")
@@ -712,26 +721,9 @@ def main(argv=None) -> int:
         args.n = 1 if args.n is None else args.n
         if args.max_new_tokens <= 0 or args.n <= 0:
             parser.error("max-new-tokens and n must be positive")
-        # The server refuses streamed groups.
-        if args.stream and args.n > 1:
-            parser.error("--stream does not support n > 1")
-        if args.speculative and args.n > 1:
-            parser.error("--speculative requires greedy sampling (n=1)")
-        # A one-token budget never enters the draft loop, so the run would
-        # fail on counters the server is right not to report.
-        if args.speculative and args.max_new_tokens < 2:
-            parser.error("--speculative needs max-new-tokens >= 2")
-        # The burst readout carries no draft attribution, and MTP runs on the
-        # serial driver, where a burst would only measure queueing.
-        if args.speculative and args.concurrency:
-            parser.error("--concurrency does not record MTP work")
     else:
         if args.max_new_tokens is not None or args.n is not None:
             parser.error("--max-new-tokens/--n are generate-only")
-        if args.stream:
-            parser.error("--stream is generate-only")
-        if args.speculative:
-            parser.error("--speculative is generate-only")
         args.continuations = (2 if args.continuations is None
                               else args.continuations)
         args.continuation_tokens = (16 if args.continuation_tokens is None
@@ -740,6 +732,15 @@ def main(argv=None) -> int:
             parser.error("continuations must be positive")
         if args.continuation_tokens <= 0:
             parser.error("continuation-tokens must be positive")
+    shape_errors = server_suite.request_shape_errors(
+        mode=args.mode, stream=args.stream,
+        n=args.n if args.n is not None else 1,
+        speculative=args.speculative, continuations=args.continuations,
+        continuation_tokens=args.continuation_tokens,
+        max_new_tokens=args.max_new_tokens,
+        burst_concurrency=args.concurrency)
+    if shape_errors:
+        parser.error(shape_errors[0])
     if (args.requests <= 0 or args.prompt_tokens <= 0 or
             args.prefill_chunk <= 0):
         parser.error("requests, prompt-tokens, and prefill-chunk must be positive")
@@ -770,10 +771,19 @@ def main(argv=None) -> int:
         parser.error(f"model not found: {args.model}")
 
     try:
-        hardware = bench.hardware_info()
-        code = bench.git_info()
+        if args.provenance is not None:
+            provenance = bench.read_json(args.provenance)
+            missing = {"code", "hardware", "build"} - set(provenance)
+            if missing:
+                parser.error(f"--provenance is missing {sorted(missing)}")
+            code = provenance["code"]
+            hardware = provenance["hardware"]
+            build = provenance["build"]
+        else:
+            hardware = bench.hardware_info()
+            code = bench.git_info()
+            build = bench.build_info(args.server, None)
         model_sha = bench.model_sha256(args.model)
-        build = bench.build_info(args.server, None)
 
         base = args.prompt_tokens
         step = args.suffix_tokens or base
@@ -838,6 +848,11 @@ def main(argv=None) -> int:
             "server_max_queued": args.max_queued,
             "variants": variants,
         }
+        if args.spec_digest is not None:
+            # The resolved recipe this artifact executed; the matrix manifest
+            # records the same digest for the scenario, so a mismatch between
+            # what was planned and what ran is visible after the fact.
+            result["spec_digest"] = args.spec_digest
         out = args.out or (bench.DEFAULT_RESULTS /
                            f"server-{bench.utc_stamp()}.json")
         bench.write_json(out, result)

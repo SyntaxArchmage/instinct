@@ -1,0 +1,84 @@
+{
+  "schema": "server-suite.v1",
+  "id": "serving-matrix",
+  "version": 1,
+  "default_tier": "smoke",
+  "scenarios": {
+    "speculative": {
+      "mode": "generate",
+      "stream": false,
+      "n": 1,
+      "speculative": true,
+      "burst_concurrency": 0
+    },
+    "generate-json": {
+      "mode": "generate",
+      "stream": false,
+      "n": 1,
+      "speculative": false,
+      "burst_concurrency": 4
+    },
+    "generate-stream": {
+      "mode": "generate",
+      "stream": true,
+      "n": 1,
+      "speculative": false,
+      "burst_concurrency": 4
+    },
+    "group": {
+      "mode": "generate",
+      "stream": false,
+      "n": 2,
+      "speculative": false,
+      "burst_concurrency": 4
+    },
+    "score": {
+      "mode": "score",
+      "continuations": 2,
+      "continuation_tokens": 16,
+      "burst_concurrency": 4
+    }
+  },
+  "tiers": {
+    "smoke": {
+      "workload": {
+        "prompt_tokens": 128,
+        "max_new_tokens": 4,
+        "requests": 2,
+        "cache_budgets": [0, 32768],
+        "cache_entries": [8],
+        "max_concurrency": 1,
+        "max_queued": 16,
+        "prefill_chunk": 128,
+        "pattern": "alternate"
+      },
+      "scenarios": [
+        "speculative",
+        "generate-json",
+        "generate-stream",
+        "group",
+        "score"
+      ]
+    },
+    "standard": {
+      "workload": {
+        "prompt_tokens": 1024,
+        "max_new_tokens": 8,
+        "requests": 4,
+        "cache_budgets": [0, 32768],
+        "cache_entries": [8],
+        "max_concurrency": 2,
+        "max_queued": 16,
+        "prefill_chunk": 128,
+        "pattern": "alternate"
+      },
+      "scenarios": [
+        "speculative",
+        "generate-json",
+        "generate-stream",
+        "group",
+        "score"
+      ]
+    }
+  }
+}

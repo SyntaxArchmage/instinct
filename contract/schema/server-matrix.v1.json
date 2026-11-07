@@ -1,0 +1,105 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "server-matrix.v1.json",
+  "title": "serving matrix manifest v1",
+  "description": "Set-level manifest for one serving-matrix run: the catalog identity and tier digest that were measured, the resolved workload, the attempted scenarios with their per-scenario digests, and the single provenance snapshot every scenario's artifact attests.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "status",
+    "stamp",
+    "prefix",
+    "model",
+    "server",
+    "suite",
+    "tier",
+    "workload",
+    "scenarios",
+    "scenario_digests",
+    "code",
+    "hardware",
+    "build"
+  ],
+  "properties": {
+    "schema": {"const": "server-matrix.v1"},
+    "status": {"enum": ["running", "complete", "failed"]},
+    "stamp": {"type": "string", "minLength": 1},
+    "prefix": {"type": "string", "minLength": 1},
+    "model": {"type": "string", "minLength": 1},
+    "server": {"type": ["string", "null"]},
+    "suite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "schema", "tier_digest", "file_sha256", "path"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "version": {"type": "integer", "minimum": 1},
+        "schema": {"type": "string", "minLength": 1},
+        "tier_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "file_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "path": {"type": "string", "minLength": 1}
+      }
+    },
+    "tier": {"type": "string", "minLength": 1},
+    "workload": {"$ref": "#/definitions/workload"},
+    "scenarios": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "scenario_digests": {
+      "type": "object",
+      "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    },
+    "code": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit", "dirty", "diff_sha256"],
+      "properties": {
+        "commit": {"type": ["string", "null"]},
+        "dirty": {"type": "boolean"},
+        "diff_sha256": {"type": ["string", "null"]}
+      }
+    },
+    "hardware": {"type": "object"},
+    "build": {"type": "object"}
+  },
+  "definitions": {
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "prompt_tokens",
+        "max_new_tokens",
+        "requests",
+        "cache_budgets",
+        "cache_entries",
+        "max_concurrency",
+        "max_queued",
+        "prefill_chunk",
+        "pattern"
+      ],
+      "properties": {
+        "prompt_tokens": {"type": "integer", "minimum": 1},
+        "max_new_tokens": {"type": "integer", "minimum": 1},
+        "requests": {"type": "integer", "minimum": 1},
+        "cache_budgets": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "integer", "minimum": 0}
+        },
+        "cache_entries": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "integer", "minimum": 1}
+        },
+        "max_concurrency": {"type": "integer", "minimum": 1},
+        "max_queued": {"type": "integer", "minimum": 1},
+        "prefill_chunk": {"type": "integer", "minimum": 1},
+        "pattern": {"enum": ["repeat", "alternate", "growth", "cycle"]},
+        "hot_prompts": {"type": ["integer", "null"], "minimum": 1},
+        "suffix_tokens": {"type": ["integer", "null"], "minimum": 1}
+      }
+    }
+  }
+}

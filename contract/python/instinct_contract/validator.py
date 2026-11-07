@@ -70,6 +70,9 @@ def _validate(value, schema: dict, path: str, errors: list[str],
             errors.append(f"{path}: expected type {allowed}")
             return
     if isinstance(value, dict):
+        if len(value) < schema.get("minProperties", 0):
+            errors.append(
+                f"{path}: fewer than {schema['minProperties']} properties")
         required = schema.get("required", [])
         for key in required:
             if key not in value:
@@ -92,6 +95,10 @@ def _validate(value, schema: dict, path: str, errors: list[str],
             errors.append(f"{path}: fewer than {schema['minItems']} items")
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             errors.append(f"{path}: more than {schema['maxItems']} items")
+        if schema.get("uniqueItems"):
+            for index, item in enumerate(value):
+                if item in value[:index]:
+                    errors.append(f"{path}: duplicate item at {index}")
         if "items" in schema:
             for index, item in enumerate(value):
                 _validate(item, schema["items"], f"{path}[{index}]", errors,
