@@ -1,0 +1,269 @@
+# 20 — 个人单卡 compact model 的 serving 性能天花板
+
+## Context
+
+产品目标：个人电脑、单 GPU、compact model（约 1B–30B）、一个用户但可能有多个并发
+session（chat / coding / agent）。问题是：要摸到这类 serving 的性能天花板，是否应该
+把主要工程投入到 **whole-model megakernel**（把整个 decode 模型 fuse 成一个
+persistent kernel）？
+
+2026-11-08 用 5 个独立 lens（megakernel 现状、serving systems、roofline、硬件可移植性、
+反证）+ 一份 synthesis + 一轮 adversarial review 做了调研。本文件记录结论与决策；
+具体数字均标注口径，未标来源的为估算。
+
+## Decision
+
+**不是。whole-model megakernel 不作为主线，也不作为第一优先。**
+
+对「个人电脑、单卡、compact model、多 session serving」这个产品形态，性能天花板由三层
+决定，按杠杆从大到小：
+
+1. **bytes/token**：weight quantization、KV precision。decode 每 token 的硬上限是
+   `BW_eff / (W + B·KV)`；megakernel 不改变分子，也不抬高 roofline。
+2. **多 session 共享一次 weight read**：true batched forward + continuous batching +
+   paged KV。B 条 sequence 共享一次权重读取，aggregate 近似随 B 增长到 compute/KV-bound。
+3. **BW utilization**：kernel 内部效率（quantized GEMM 的 tiling/occupancy/指令数）、
+   CUDA graph/PDL/layer fusion、以及最后的 region/whole-model megakernel。
+
+megakernel 只作用于第 3 层，而且只在 batch 小、模型小、launch/tail 占比较大时显著。
+把它当主线，会先锁死 batch=1 的 shape，再回头补 batching 就要重写架构。
+
+**正确顺序**：Tier A 先做成真正的 serving core（batched forward + continuous batching +
+paged KV + prefill 独立路径 + CUDA graph/fused kernels），Tier B 的 region megakernel
+只作为 hot model、低 batch 的 last-mile 加速器，并永久保留 Tier A fallback。
+
+## Evidence
+
+### 1. Roofline 先钉死上限
+
+- Decode 每 token 必须流过全部 active weights：`tokens/s ≤ BW_eff / bytes_per_token`。
+  27B Q4_0 约 16.0 GiB；H800 PCIe 实测 HBM 约 1.9 TB/s，理论约 **111 tok/s**。
+- instinct 当前实测（[19](19-perf-readout.md) 的 27B Q4_0 表）：ctx-128 decode 62.14
+  tok/s（**55.8% roofline**）、ctx-32768 decode 13.48 tok/s（约 14%）；ctx-128 prefill
+  371.9 tok/s、ctx-32768 prefill 190.9–191.6 tok/s。
+- 27B 的 megakernel 账必须拆成三行，不能把 56→78% 都算成 MK 的收益：
+  - 当前 62.14 = 55.8% of 111；78% = **86 t/s（+39%）**；
+  - 若 Tier A 先把 kernel 做到 70% = **77 t/s**，MK 再推到 78% 只剩 **+11.6%**；
+  - 若 MK 只回收 launch/tail gap（decode window 约 9%），则约 **1.05–1.10×**。
+- Consumer：RTX 5090 HBM 约 1.79 TB/s、RTX 4090 约 1.01 TB/s。27B Q4 在 4090 的
+  100% roofline 约 **58.7 tok/s**，60–70% BW 是 **35–41 tok/s**；5090 的 100% 约
+  **104 tok/s**。30B Q4 的 94–105/53–59 tok/s 是 100% roofline，不是可承诺的实测。
+  llama.cpp 在消费卡上已能到 55–82% roofline（1B/4B 档更高）。
+- 结论：**megakernel 只能把 achieved BW 推向 roofline，不能突破 roofline。**
+  在 27B dense 上，它只能回收 utilization gap；如果 Tier A 已经把 BW 做到 70%，
+  MK 的 last-mile 空间约 1.1×，不是小模型 demo 的 2–3×。
+
+### 2. 多 session 的一阶杠杆是 batching，不是 fusion
+
+- Public sweep：A10G 4B FP16 从 B1 49 tok/s 到 B16 549 tok/s（11.2×），median ITL 仅
+  从 20.0 ms 升到 24.3 ms；公开 8B 档约 198→1020 tok/s（约 5.2×）；27B Q4 在 24 GB
+  上 4K prompt 的 4 session 约 3.5×、8 session 约 4–5×，16 session 只在 short ctx
+  可行（modeled，非实测）。对个人 2–4 session，现实预期先按 **2–4× aggregate**，
+  8–16 session 按 5–8×；不要按 11× 承诺。
+- instinct 目前 `max_concurrency` 默认 1，scheduler 是 serial chunk scheduler，一次
+  forward 只服务一条 sequence。Oct 31 的 cap=1 compare run 实测 `active` 恒为 1、
+  burst 约 1.01× vs serial；Nov 5 的 matrix（max_concurrency=2）peak active=2，但
+  仍是 **interleaved**（同一线程交错 step），不是一次 forward 的多 sequence
+  batching。**这是当前 serving 的第一缺口，不是 kernel boundary。**
+  （[16](16-serving-session.md) 的 OPEN 已明确：batching 归 [11](11-prefill-forward.md)/M4。）
+- 注意：batching 不是只改 scheduler。当前 `linear_q4_dp4a` 是 GEMV 形状
+  （ncu：24.4% occupancy、52.6% memory throughput、67.7% SM throughput）；B8–16
+  需要 batch-aware GEMM/tensor-core/MMQ 与 batch-aware KV，否则 batching 收益会停在
+  kernel 形状上。这一项与 Phase 1 同时做。
+
+### 3. megakernel 的收益随模型变大、batch 变大快速衰减
+
+- Hazy Llama-1B on H100（baseline 是 CUDA-graph + torch.compile 的 vLLM）：
+  78% BW、<1 ms/forward，约 2.5× vLLM / >1.5× SGLang。
+- Cohere 30B MoE（3.3B active，baseline vLLM）：B1 292 vs 185 tok/s（1.58×）；
+  B8 只剩 1.32×（真实 routing）/1.14×（uniform）；端到端 1.25–1.41×。
+  它本身支持 continuous batching + paged KV，BS 1–8，prefill 仍是 PyTorch 且会暂停
+  decode——所以「MK 与 batching 不兼容」不成立，真正的限制是 shape specialization
+  / occupancy / batch bucket。
+- Hazy 70B / 8×H100 TP megakernel 对 SGLang 仅 +22%；Photon 2.6 Qwen3.5-27B FP8
+  on B200 对 vLLM c=1/2/4/8 为 1.19/1.23/1.16/1.11×（双方都用 DFlash，不能把 absolute
+  411 tok/s 当纯 MK 收益）；MPK Qwen3-8B on A100 14.5→12.5 ms/token（1.16×，
+  baseline 是 vLLM）。
+- 「0–4 个 megakernel/region」的组合常优于单个 monolith；CUDA graph + PDL 已能吃掉
+  大部分 launch 收益：81-kernel PDL chain 达到 matched persistent megakernel 的
+  97.4%（983.1 vs 1,009.7 µs）。PDL 需要 sm_90+；4090 是 sm_89，只能用 CUDA graph。
+- 结论：MK 的强证据区间是 **1B–8B、batch 1–4、baseline 未接近 roofline**；
+  8B 级别的同 baseline 实测约 1.16×，1B/0.8B 的 1.55–2.5× 分别对 llama.cpp BF16 /
+  vLLM，不能直接外推到 4B/8B 的 graph-enabled baseline。27B dense + batch≥8
+  约 1.1×；MoE 30B 的 B8 仍有 1.14–1.32×，不能把 dense 的衰减套到 MoE 上。
+
+### 4. 当前 instinct 的瓶颈在 kernel 内部和 prefill，不在 launch boundary
+
+- `var/perf/decode.sqlite`（4K prompt + 2 decode steps）：约 1,003 kernels/token，
+  decode window 369.8 ms，GPU busy 90.98%，gap 33.34 ms（9.0%），mean gap 2.08 µs、
+  p50 1.34 µs；kernel 分布 `linear_q4` 66.5%、`attention` 10.9%、`gdn_scan` 7.5%；
+  ncu 对 `linear_q4_dp4a` 报 24.4% occupancy、52.6% memory throughput、67.7% SM
+  throughput。**瓶颈在 kernel 内部，不在 kernel boundary；whole-model fusion 只能
+  回收那 9% 的 gap 加上 activation/tail 的小项。**
+- Prefill 是 compute-bound 大 GEMM，megakernel 无收益。repo matched 的 instinct vs
+  llama.cpp Q4：1K 1485 t/s（4.0×）、4K 1760（5.3×）、32K 1708（8.9×）；instinct
+  32K 约 191.6 t/s。32K 匹配 llama 约 19.2 s，不是 34 s；1,909 t/s 是外部/warm 数，
+  不在 repo matched run。
+- Prefill 占 wall 的比例取决于 decode budget：suite 的 16-step case 约 99.7%，
+  ~500-token 生成约 82%，4K 生成约 98.6%。不要把 82% 当默认。
+- MTP 当前在 Nov 5 matrix 是 23.6 vs plain 64.4 tok/s（0.37×）；旧的 f32 lane 读数
+  是 31.8 vs 48.9。MTP K=1 的 break-even acceptance 随 plain decode 变快而更高
+  （>84%），即使修好 verify/replay，MTP K=1 也到不了 1.5–2.5×；那个区间属于
+  EAGLE-3/DFlash（DFlash 3090 27B 2.55–3.43×，带 3.46 GB draft + DDTree）。
+
+### 5. 硬件与工程成本把 whole-model MK 锁在 NVIDIA CUDA
+
+- Consumer 带宽跨度约 7×：RTX 5090 ~1.79 TB/s、4090 ~1.01 TB/s、RX 7900 XTX ~960
+  GB/s、M3 Ultra ~819 GB/s、M4 Max ~546 GB/s、Strix Halo ~256 GB/s。
+- Apple：public Metal 无 grid barrier。MacPaw 的通用 MoE megakernel 原型在 M4 Pro 上
+  174 vs 96 µs（1.8× slower），但作者明确说这是 exploratory diagnostic，不能证明
+  Metal MK 不可行；27B whole-model 受 register/threadgroup/forward-progress 约束。
+  Lithos 的 >200 tok/s 是 layer-wise MK + ICB replay **加上 DSpark speculative
+  decoding**，不是纯 MK；M5 Max plain decode 的带宽 ceiling 约 38 t/s。Apple 是
+  capacity tier，不是 whole-model MK 的战场。
+- AMD/ROCm 对新架构有滞后，Strix Halo 256 GB/s 已接近带宽 ceiling；定位为更晚的
+  value tier。
+- 工程成本：手写 whole-model MK 约 1,200 行/0.6B 模型；换模型/量化/架构要数天到数周；
+  TensorRT-LLM 式 compile tax 约 10–60 min/model。模型 churn 周级、hybrid attention
+  / MoE / KDA 仍在演化。只有 codegen + parity gate + 永久 fallback 才可持续。
+- 27B on H800（sm_90）的数字不能直接外推到 consumer sm_89/sm_120。CUDA graph 可用，
+  PDL 只有 sm_90+；4090 只能用 graph + layer fusion。
+
+## 决策与路线
+
+### 目标
+
+先用 Tier A 把 **多 session serving** 做真，再把单 stream decode 推到 roofline，
+最后才评估 Tier B。每个阶段都以 readout 的 p50/p99 TTFT、ITL、aggregate tok/s、
+KV capacity 和 roofline utilization 作为 exit criteria。
+
+### Phase 0 — 测量与 gate
+
+- 在目标 consumer 卡上跑 27B Q4 与 8B Q4 的 c=1/2/4/8/16 sweep；同时报 TTFT
+  p50/p99、ITL p50/p99、aggregate tok/s、KV precision 与 ctx length。
+- Baseline 用 llama.cpp Q4（当前 instinct decode 已是它的 0.61–0.86×，prefill 才
+  0.19×），不要拿 naively-configured vLLM 当唯一 baseline。
+- 用 nsys/ncu 复测 batch-1 decode BW utilization 与 per-token gap，
+  算 `gap / weight-memory-time` 比值；这是 Tier B ROI 的第一个 gate。
+- 低风险早期收益：decode 的 CUDA graph capture（固定 position/workspace 地址）。
+
+### Phase 1 — serving core（最高优先）
+
+- Backend 增加 group forward：一次 forward 服务一个 batch 的多条 sequence。
+- Scheduler 的 `step()` 批量化；接上 paged KV allocator 与 chunked prefill。
+- 同时把 decode GEMM 从 GEMV 形状升级到 batch-aware/tensor-core/MMQ；否则 B8–16
+  的 batching 收益会停在当前 `linear_q4_dp4a` 的 occupancy/指令形状上。
+- 保持 `max_concurrency = 1` 的串行路径作为 fallback；batching 只作为默认路径。
+- Exit criteria：B4 aggregate ≥3×、B8 ≥6×；per-session p99 ITL 不超过 B1 的 2×；
+  每条 sequence 与串行 greedy 流逐 token parity。
+
+### Phase 2 — prefill 与 KV
+
+- Prefill 走 tensor-core/MMQ 路径（sm_89/sm_120 上 FP8/FP4 优先于 dp4a），
+  与 decode 分离；chunked prefill 消除 head-of-line blocking。
+- **这是一个 hypothesis，不是已证实的目标**：repo 已实测否决 shared-memory block
+  GEMM、Q5_K row reuse 等路径；tensor-core/MMQ + activation quant 需要先做
+  prototype，再承诺绝对 t/s。
+- Prefix cache 接进默认调度（含 prefix extension 与 GDN state）。
+- KV 先 f16 再 q8；长上下文上 flash-decoding/split-KV。
+- Exit criteria：prefill 达到 repo matched 的 llama.cpp Q4 同级（先以 1K/4K/32K 的
+  4.0×/5.3×/8.9× 缺口收敛为目标）；32K decode ≥2×（当前 13.48）；24 GB 上至少
+  4 个 8K session 或 2 个 32K session（以 block allocator/arena 实测为准）。
+
+### Phase 3 — decode kernel roofline + Tier A 收尾
+
+- `linear_q4_dp4a` 的 occupancy/指令路径、attention/GDN kernel、CUDA graph + PDL +
+  per-layer/epilogue fusion 一起推进。
+- Exit criteria：27B 短 ctx decode ≥70% roofline（约 75–80 tok/s），剩余
+  launch/tail 成本 <10–15%；若仍 >20–30%，才进入 Phase 5。
+
+### Phase 4 — spec decode（gate 后）
+
+- 先修 MTP 的 verify/replay 到 acceptance ≥84% 的 break-even 以上；再评估
+  DFlash/EAGLE 轻量 draft 在 24–32 GB 的可行性。
+- Exit criteria：B1 ≥1.5× 且端到端不亏，B8–16 仍 ≥1.1×；达不到就永久关闭。
+
+### Phase 5 — 可选 Tier B：region megakernel
+
+- 只对 top 1–3 hot model、decode-only、0–4 个 region、batch buckets 1/2/4/8，
+  支持 paged KV/prefix cache，prefill 保持独立路径。
+- 优先 1–4B（ROI 最高），27B 最后；先复现第三方 81-kernel PDL 的 97.4% 对照。
+- **产品形态决定它是不是主线**：如果 sweet spot 是 1B–8B、2–4 session、batch≤4，
+  region MK 可以升为 decode 主线，而不是永远 Tier B；如果主打 27B dense + 4–8
+  session，它只是 +10–20% 的 last mile。
+- 必须带 parity suite、逐 bucket 数值校验、永久 Tier A fallback；未覆盖
+  arch/batch/seq bucket 时自动降级。
+- 五个 precondition 同时成立才做：(a) Tier A + batched forward/paged KV 已上线且
+  27B decode 达约 70–78% roofline；(b) per-token gap+straggler 与 weight memory time
+  同量级（≤2–3×）；(c) 1–3 个 hot model 架构稳定 6–12 个月；(d) target batch ≤4
+  （最多 8）；(e) codegen + parity + fallback 的维护预算。
+
+### Phase 6 — 平台
+
+- NVIDIA 走 CUDA；Apple 只做 conventional MLX/Metal（layer-wise fusion + ICB replay，
+  不做 whole-model）；AMD/ROCm 更晚，只做 HIP/Vulkan fallback 与 Strix Halo 容量 tier。
+- MoE/active-parameter 路径是 30B 级 quality-per-token 的后续结构性杠杆，排在
+  dense serving core 稳定之后。
+
+## Tradeoffs
+
+- **先 batching 后 fusion**：batching 的 aggregate 收益（2–8×）远大于 27B 上
+  megakernel 的 1.1–1.2×；代价是 scheduler/KV 的工程量，但它是所有 batch-aware
+  decode kernel 的前置条件。
+- **Tier A 永远可用**：CUDA graph + fused kernels + 全模型 fallback 可调试、可覆盖
+  全部模型；代价是错过 hot model 的最后 10–30%。Tier B 只在 gate 后作为加速器。
+- **NVIDIA 先打**：RTX 4090/5090 desktop 是 CUDA、带宽和容量的最优点；Apple 是
+  capacity tier，AMD 更晚。代价是暂时放弃一部分个人电脑市场。
+- **codegen 而非手写 monolith**：只有 per-model 生成 + fallback 才能覆盖模型矩阵；
+  代价是编译/验证基础设施。
+
+## Rejected alternatives
+
+| 方案 | 否决原因 |
+|---|---|
+| whole-model megakernel 作为 27B dense + 多 session 的主线 | 27B dense + 多 session 只剩约 1.1×；锁 batch=1 的 shape；模型 churn 维护成本高。若产品 sweet spot 是 1B–8B + 2–4 session，MK 可以升为 decode 主线，见 Phase 5 |
+| 手写 per-model megakernel | 约 1,200 行/0.6B 模型，换模型/量化/arch 数天到数周，不可持续 |
+| 先做 MK 再补 batching | 会把 batch=1 的 shape 锁进架构；Cohere 的 decode MK 也是建在 continuous batching/paged KV 之上 |
+| CUDA-only 作为唯一产品路径 | Apple/AMD 是个人电脑的重要容量 tier；whole-model MK 在 Metal 上无 grid barrier，通用原型反而更慢 |
+| 用 naively-configured vLLM 当唯一 baseline | 会高估 MK 收益、低估 instinct 的 prefill 4–9× 缺口；baseline 必须逐条标 llama.cpp/vLLM |
+| 单卡上做 PD 物理分离 | 单卡没有独立 prefill/decode 资源；用 chunked prefill + priority 代替 |
+| 把 MTP K=1 修复当成 1.5–2.5× 的 spec decode 杠杆 | MTP K=1 的 break-even acceptance >84%，修复后最多约 1.1–1.2×；1.5–2.5× 属于 EAGLE/DFlash 的量级 |
+
+## Deferred alternatives
+
+下面这些不是否决项，而是在 Phase 1–3 之后再评估的结构性杠杆；当前不排进主线：
+
+- **CPU offload / weight streaming / MoE expert offload**：个人机 64–128 GB RAM +
+  PCIe 4.0 x16 可承载超过 VRAM 的 30B–70B dense 或 30B-A3B 冷 expert；这是容量杠杆，
+  不是速度 ceiling。llama.cpp mmap 是先例。
+- **2×GPU TP/PP**：个人工作站真实 tier；consumer 无 NVLink，但 2-way TP/PP 仍可扩
+  容量/吞吐；2-GPU PD（一卡 prefill、一卡 decode）也属于这一档。
+- **单卡 SM partitioning / dual-stream prefill-decode overlap**：单卡不能物理 PD，
+  但可以预留 SM 给 decode、其余跑 prefill，或双 stream 重叠，比只做 chunked prefill
+  更保护 ITL。
+- **KV eviction/compression beyond quantization**：H2O/SnapKV/StreamingLLM、sparse
+  attention、KV offload；24–32 GB 长上下文的容量墙可能先于 compute 到来。
+- **Distillation / 更小模型 + RAG**：4B/8B + 更好的 data/RAG 可能比 27B at 13 t/s
+  更好的产品；最大的 ceiling 可能是模型选择而不是 engine。
+- **Model architecture choice**：hybrid GDN/full attention 比例、MoE active params；
+  这是 product lever，不是 engine optimization。
+- **Batch-aware decode GEMM/tensor-core path**：已并入 Phase 1，但它是 batching 能否
+  兑现的前提，不是可选项。
+
+## OPEN
+
+- 产品主战场是哪一档：1B–8B / 1–4 session（MK ROI 上升，甚至可做 decode 主线），
+  还是 27B dense / 4–8 session（MK 只是 +10–20% 的 last mile）？这个产品定义会翻转
+  Tier B 的优先级。
+- 目标硬件 reference：RTX 5090 32 GB、4090 24 GB，还是 Apple Silicon 容量 tier？
+  当前默认按 4090/5090 desktop 设计，24 GB 的 KV 容量墙需要单独定义 SLO。
+- KV 默认精度 f16 还是 q8；产品 SLO 是「24 GB 上 4 个 8K session」还是「2 个 32K
+  session」？不同选择把容量与长上下文优先级拉开 2–4×。
+- hot model 架构稳定期能否有 6–12 个月？是否只对 1–4B 的稳定 dense 模型做 Tier B？
+- CUDA graph 的固定地址与 paged KV 动态分配、variable batch 如何共存；graph 的
+  bucket 策略与数量上限。
+- Tier B 用哪条 codegen 路线（croqtile、MPK-style compiler、Triton/CuTe DSL），
+  以及每模型/每 quant 的 parity suite 成本。
+- Apple Silicon / AMD 在 v1 是否只做 conventional fallback、不做性能承诺。
+- MTP/DFlash 在真实 coding/agent workload 的 acceptance rate，以及 24–32 GB 能否
+  同时放下 target、draft 与 KV。

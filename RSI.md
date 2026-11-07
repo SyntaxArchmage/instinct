@@ -15,6 +15,34 @@ Run this prompt as-is to start the loop:
 5. .claude/skills/human-dev/SKILL.md
 6. git log --oneline -10 与 git status
 
+## 当前阶段（2026-11-08 起）：personal single-GPU serving ceiling
+
+MVP 的默认依赖顺序（loader → config → forward → sampler → tokenizer → server →
+benchmark）已完成；本 loop 进入
+[docs/design/20-serving-ceiling.md](docs/design/20-serving-ceiling.md) 的 serving 阶段。
+本阶段按 Phase 1→3 推进，**Phase 1 是当前唯一 target**：
+
+1. **Phase 1 — true batched decode 成为默认 serving 路径**
+   - 先拆 `Session::step` 的 sample/decode：一个 batch 的 sequence 先各自 sample，
+     再调 `DeviceModel::decode_batch`；batching 的 row-wise MLP + lm_head 已在
+     `inference/models/qwen3.8-27b/cuda/batch/` 落地并 bitwise parity。
+   - `Scheduler::step_batch` 一次发多个 decode WorkItem；
+     `InterleavedSessions::run_batch` 调 batch decode、逐 session sample/advance；
+     `max_concurrency = 1` 保留为 fallback。
+   - 证据：2/4/8 条 sequence 的 greedy 流与串行逐 token parity；readout 的
+     aggregate tok/s、p50/p99 TTFT/ITL；B4 ≥3×、B8 ≥6× 是方向性 exit criteria，
+     不要求单轮达成。每轮必须给出该轮自己的可验证证据（test/parity/readout）。
+2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache；KV 先 f16
+   再 q8；长上下文 flash-decoding/split-KV。
+3. **Phase 3** — decode kernel roofline + CUDA graph/layer fusion。
+4. **Tier B megakernel** 只有 20 的五个 gate 同时成立才进入；不要提前做。
+   `DeviceModel::decode_batch` 的 MLP/lm_head batching 不是 megakernel，不要把它
+   扩成 whole-model monolith。
+
+本阶段是 serving 架构阶段，允许在本 loop 做性能验证；`RSI_PERF.md` 仍用于纯 kernel
+A/B 与 baseline/gate 调优。两边都用 [19](docs/design/19-perf-readout.md) 的 suite，
+不另起指标。每轮仍只做一个单一 component 的 0→1，不按 LOC 裁剪。
+
 然后严格执行：
 
 A. 分支选择（先看有没有 --focus）
@@ -29,6 +57,9 @@ developer 可以在 prompt 里带一个 focus，替换默认的选路目标。`-
 - **focus 的语义是性能时，本 loop 不做**：报告「性能 target 走 `RSI_PERF.md`」并结束本轮。
   判断只看 focus 的语义（某个 kernel / context bucket / metric / 延迟吞吐），不看它写在
   哪个 prompt 里，所以 `RSI.md --focus=<perf 目标>` 不会落进两个文件之间的缝。
+  **例外**：当前 serving-ceiling 阶段的 Phase 1–3 是架构 component（batching/paged KV/
+  prefill path/kernel roofline），按上面的「当前阶段」执行；纯 kernel A/B 与 baseline
+  gate 仍走 `RSI_PERF.md`。
 - focus 由 `/loop` 的 recurring prompt 原样携带，**在本 loop 存续期间**持续有效；重新发起
   一个不带 focus 的 `/loop` 就回到默认分支。每轮输出要说明推进了 focus 的哪一部分、还剩什么。
 - focus 一句话里混了多个 component（例如同时要 serving 与 benchmark）时，按单一 component
@@ -64,6 +95,8 @@ D. 验证
 - 有 `--focus` 时再加一条：focus 自己定义了「这一轮算完成」的证据（某个 test、某条
   parity、某个 readout 数字）。把它跑出来并在输出里引用；没有证据等于没完成。
 - 性能类改动不进这个 loop：走 `RSI_PERF.md`（要求 A/B 且 gate cell 无 regression）。
+  例外：serving-ceiling 阶段的 readout/parity 验证（见「当前阶段」），不要求 A/B gate；
+  纯 kernel 调优仍走 `RSI_PERF.md`。
 
 E. 收尾（每轮都做）
 - 运行 `/simplify`，应用它的 findings；跳过时说明原因。
@@ -95,6 +128,7 @@ F. 输出（简短）
 - **focus 受同样的范围规则约束**：一个 focus 仍然只能拆出一个单一 component 的 0→1；
   它不能把 loop 变成一个可以随意重排 MVP 顺序的万能授权。
 - **性能与功能是两个 loop。** 本文件是功能/MVP 分支；性能分支在 `RSI_PERF.md`
-  （profile + A/B + `promotable`）。不要在这里做「顺便优化」。
+  （profile + A/B + `promotable`）。不要在这里做「顺便优化」。serving-ceiling 阶段
+  的 Phase 1–3 例外：它们是 serving 架构 component，按上面「当前阶段」执行。
 - **环境**：GPU 工作用 GPU 1（`CUDA_VISIBLE_DEVICES=1`），GPU 0 常驻外部 `xinfer`；
   ctest 里 `INSTINCT_TEST_MODEL` 必须是**绝对路径**。

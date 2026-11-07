@@ -26,6 +26,7 @@
 | [17-parallel-linear.md](17-parallel-linear.md) | kernel 内部 thread pool；linear 按 output row 并行，bitwise 不变 | decided |
 | [18-continuation-scoring.md](18-continuation-scoring.md) | continuation scoring：teacher-forced raw logprob；token-ID CLI + HTTP `/score` | decided |
 | [19-perf-readout.md](19-perf-readout.md) | performance readout：versioned suite、committed baseline、gate 与 RSI 可验证 metric | analysis |
+| [20-serving-ceiling.md](20-serving-ceiling.md) | 个人单卡 compact model serving 天花板：batching/prefill/KV 优先，whole-model megakernel 仅作 Tier B last mile | decided |
 
 ## Open questions
 
@@ -59,3 +60,5 @@
 - performance readout 的阈值冻结、confirm/A-A calibration、VRAM 测量、server
   prompt-cache workload sweep 与 scheduled standard/long（见 19）？
 - RSI 的 eval-result 驱动自动 promote/rollback 状态机与候选 config 回滚（见 19）？
+- 个人单卡 serving 的产品主战场（1B–8B 还是 27B dense）、reference GPU（4090 24 GB
+  还是 5090 32 GB）、KV 精度/SLO 与 Tier B 的 ROI gate（见 20）？
