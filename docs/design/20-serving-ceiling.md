@@ -151,8 +151,9 @@ KV capacity 和 roofline utilization 作为 exit criteria。
 
 - Backend 增加 group forward：一次 forward 服务一个 batch 的多条 sequence。
 - Scheduler 的 `step()` 批量化；接上 paged KV allocator 与 chunked prefill。
-- 同时把 decode GEMM 从 GEMV 形状升级到 batch-aware/tensor-core/MMQ；否则 B8–16
-  的 batching 收益会停在当前 `linear_q4_dp4a` 的 occupancy/指令形状上。
+- 同时把 decode GEMM 从 GEMV 形状升级到 batch-aware/tensor-core/MMQ；MLP 的 batch
+  linear 已证明能共享 weight read（见下），所以先 batch attention/GDN 的 row-wise
+  投影与 core，再评估 tensor-core MLP。
 - 保持 `max_concurrency = 1` 的串行路径作为 fallback；batching 只作为默认路径。
 - Exit criteria：B4 aggregate ≥3×、B8 ≥6×；per-session p99 ITL 不超过 B1 的 2×；
   每条 sequence 与串行 greedy 流逐 token parity。
@@ -160,11 +161,26 @@ KV capacity 和 roofline utilization 作为 exit criteria。
 **2026-11-08 实测（27B Q4_0，`--tier batch`，prompt 32 / new 32，cache off）**：
 `run_batch` 接通后 c=2/4/8 的 `peak_active = 2/4/8`、`active>1` 占比高，burst
 1.91/1.98/2.17 req/s（约 61/63/70 tok/s），sequential decode 63.7 t/s。aggregate
-几乎不随 C 增长，per-step 时间随 C 近似线性增长——`linear_q4_dp4a` 在 batch>1 已从
-memory-bound 转为 compute-bound，weight read 不再是共享瓶颈。driver/scheduler 已不是
-瓶颈；下一步必须是 batch-aware tensor-core/MMQ decode GEMM（以及 prefill 路径），
-batching 才能兑现 exit criteria。单 sequence 的 group 走 `Session::decode_pending`
-的 serial fast path，不再为 `decode_batch(1)` 付 row copy。
+几乎不随 C 增长，per-step 时间随 C 近似线性增长。单 sequence 的 group 走
+`Session::decode_pending` 的 serial fast path，不再为 `decode_batch(1)` 付 row copy。
+
+**kernel-level 读数是本轮的关键反证**（`test_cuda_linear` 的 `check_batch_scaling`，
+Qwen3.8-27B 的 gate 形状 `[17408, 5120]` Q4_0）：
+
+| batch | ms/call | ms/row | rows/s |
+|---|---|---|---|
+| 1 | 0.040 | 0.040 | 24,988 |
+| 2 | 0.047 | 0.023 | 42,598 |
+| 4 | 0.071 | 0.018 | 56,049 |
+| 8 | 0.086 | 0.011 | 93,287 |
+
+MLP 的 row-wise linear **已经在共享 weight read**（8× row 只花 2.15× time，per-row
+3.6× better），所以 full-model 的 flat aggregate 不是 MLP linear 的 compute-bound；
+大头是 **per-sequence 的 attention/GDN**：`decode_batch` 目前对每条 sequence 单独跑
+`full_attention_block`/`gdn_block`，它们的 q/k/v/o 投影、conv/scan 和 attention core
+仍是 seq=1，随 C 线性放大。下一步是 batch attention/GDN 的 row-wise 投影，再 batch
+core（flash-decoding 的 per-sequence KV、GDN scan）；tensor-core MLP 不是当前 blocker，
+降级为后续单 kernel roofline 的一部分。
 
 ### Phase 2 — prefill 与 KV
 

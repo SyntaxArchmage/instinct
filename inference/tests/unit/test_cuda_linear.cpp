@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 
 namespace {
@@ -389,11 +390,67 @@ void check_linear() {
               Status::Error);
     }
 }
+// The batch decode path is only as good as the linear kernel's scaling. Time
+// the 27B MLP gate shape at the batch widths the serving sweep uses; this is a
+// readout, not a gate (no performance assert). A flat per-call time means the
+// weight read is shared; a linear one means the kernel is compute-bound and
+// needs a tensor-core/MMQ path.
+void check_batch_scaling() {
+    constexpr int out_dim = 17408;  // Qwen3.8-27B feed_forward_length
+    constexpr int in_dim = 5120;    // embedding_length
+    const auto weight =
+        instinct::test::q4_0_data(static_cast<std::size_t>(out_dim) * in_dim);
+    instinct::test::DeviceBuffer device_weight;
+    CHECK(device_weight.allocate(weight.size()));
+    CHECK(device_weight.upload(weight.data(), weight.size()));
+    cudaEvent_t start;
+    cudaEvent_t stop;
+    CHECK(cudaEventCreate(&start) == cudaSuccess);
+    CHECK(cudaEventCreate(&stop) == cudaSuccess);
+    const int batches[] = {1, 2, 4, 8};
+    for (const int batch : batches) {
+        const std::vector<float> x =
+            instinct::test::pattern(static_cast<std::size_t>(batch) * in_dim);
+        instinct::test::DeviceBuffer device_x;
+        instinct::test::DeviceBuffer device_y;
+        CHECK(device_x.allocate(x.size() * sizeof(float)));
+        CHECK(device_y.allocate(static_cast<std::size_t>(batch) * out_dim *
+                                sizeof(float)));
+        CHECK(device_x.upload(x.data(), x.size() * sizeof(float)));
+        for (int warmup = 0; warmup < 2; ++warmup) {
+            CHECK(instinct::kernel::cuda::linear(
+                      device_weight.data(), instinct::test::kQ4_0,
+                      static_cast<const float*>(device_x.data()), batch, out_dim,
+                      in_dim, static_cast<float*>(device_y.data())) ==
+                  instinct::kernel::cuda::Status::Ok);
+        }
+        CHECK(cudaEventRecord(start) == cudaSuccess);
+        constexpr int kReps = 10;
+        for (int rep = 0; rep < kReps; ++rep) {
+            CHECK(instinct::kernel::cuda::linear(
+                      device_weight.data(), instinct::test::kQ4_0,
+                      static_cast<const float*>(device_x.data()), batch, out_dim,
+                      in_dim, static_cast<float*>(device_y.data())) ==
+                  instinct::kernel::cuda::Status::Ok);
+        }
+        CHECK(cudaEventRecord(stop) == cudaSuccess);
+        CHECK(cudaEventSynchronize(stop) == cudaSuccess);
+        float elapsed_ms = 0.0f;
+        CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop) == cudaSuccess);
+        const double per_call_ms = elapsed_ms / kReps;
+        std::printf("linear q4 batch=%d: %.3f ms/call, %.3f ms/row, %.1f rows/s\n",
+                    batch, per_call_ms, per_call_ms / batch,
+                    batch * 1000.0 / per_call_ms);
+    }
+    CHECK(cudaEventDestroy(start) == cudaSuccess);
+    CHECK(cudaEventDestroy(stop) == cudaSuccess);
+}
 }  // namespace
 
 int main() {
     return instinct::test::run_cuda_test("CUDA linear", [] {
         check_linear();
         check_rms_norm_q4();
+        check_batch_scaling();
     });
 }
