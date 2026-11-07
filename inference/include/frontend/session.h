@@ -44,13 +44,16 @@ inline runtime::SamplerConfig sampler_config(const SamplingParams& sampling) {
 
 // One token-ID generation sequence. Prompt chunks are appended with prefill(),
 // then each step() samples one token and advances the model until EOS, a
-// request stop token, or max_new_tokens. The model must outlive the Session. The session is not
-// thread-safe and must not be copied.
+// request stop token, or max_new_tokens. A batched driver may split that into
+// sample_next() for the group, one ModelT::decode_batch(), and
+// accept_decoded()/reject_decoded() per session. The model must outlive the
+// Session. The session is not thread-safe and must not be copied.
 //
 // Construction throws std::invalid_argument for invalid max_new_tokens,
-// vocab_size, EOS, or sampling parameters. prefill()/step() return false with
-// a sticky error() after a model failure; caller misuse (wrong order, finished
-// session) is rejected without marking the session failed.
+// vocab_size, EOS, or sampling parameters. prefill()/step()/sample_next()
+// return false with a sticky error() after a model failure; caller misuse
+// (wrong order, finished session) is rejected without marking the session
+// failed.
 //
 // ModelT must provide:
 //   config().vocab_size
@@ -102,8 +105,7 @@ public:
         try {
             if (!model_.forward(tokens, seq, &state_,
                                 end_of_prompt ? logits_.data() : nullptr, error)) {
-                return fail(error, error != nullptr && !error->empty() ? *error
-                                                                       : "prefill failed");
+                return fail_model(error, "prefill failed");
             }
             // Prompt tokens occupy the repetition-penalty window just like
             // generated ones; llama.cpp's server does the same.
@@ -132,9 +134,7 @@ public:
             return reject(error, "prompt does not match source");
         }
         if (!source.clone_prefilled(&state_, &logits_, error)) {
-            return fail(error, error != nullptr && !error->empty()
-                                  ? *error
-                                  : "clone_state failed");
+            return fail_model(error, "clone_state failed");
         }
         try {
             sampler_.accept_prompt(prompt, prompt_len);
@@ -159,10 +159,37 @@ public:
 
     // Samples the next token. On success result describes it and whether it
     // terminated generation. The session must have received its final prompt
-    // chunk.
+    // chunk. A batched driver may instead call sample_next() for every session,
+    // run one ModelT::decode_batch(), and install each row with
+    // accept_decoded().
     bool step(StepResult* result, std::string* error = nullptr) {
+        StepResult sampled;
+        if (!sample_next(&sampled, error)) return false;
+        if (!sampled.done) {
+            try {
+                if (!model_.decode(sampled.token, &state_, logits_.data(), error)) {
+                    return fail_model(error, "decode failed");
+                }
+                commit_decoded();
+            } catch (const std::exception& exception) {
+                return fail(error, exception.what());
+            }
+        }
+        *result = sampled;
+        return true;
+    }
+
+    // Samples the next token without advancing the model. A terminal token
+    // (`result->done`) is never decoded; otherwise the caller must run a model
+    // decode for `result->token` and hand the resulting logits row back through
+    // accept_decoded(). A batched driver uses this to sample every session
+    // first and then decode the group once.
+    bool sample_next(StepResult* result, std::string* error = nullptr) {
         if (result == nullptr) return reject(error, "null step result");
         if (finished_) return reject(error, "session is finished");
+        if (pending_decode_) {
+            return reject(error, "previous token has not been decoded");
+        }
         if (!prompt_complete_) return reject(error, "prompt is not complete");
 
         StepResult sampled;
@@ -185,11 +212,7 @@ public:
                                 : (hit_stop ? FinishReason::Stop
                                             : FinishReason::MaxTokens);
             } else {
-                if (!model_.decode(sample.token, &state_, logits_.data(), error)) {
-                    return fail(error, error != nullptr && !error->empty() ? *error
-                                                                           : "decode failed");
-                }
-                ++position_;
+                pending_decode_ = true;
             }
         } catch (const std::exception& exception) {
             return fail(error, exception.what());
@@ -197,6 +220,35 @@ public:
         *result = sampled;
         return true;
     }
+
+    // Installs the logits row produced for the token sample_next() returned and
+    // advances the session's position. `logits_row` is a caller-owned
+    // [vocab_] row; the batch scratch may be reused after this call.
+    bool accept_decoded(const float* logits_row, std::string* error = nullptr) {
+        if (logits_row == nullptr) return reject(error, "null logits row");
+        if (!pending_decode_) {
+            return reject(error, "no sampled token to decode");
+        }
+        std::copy(logits_row, logits_row + vocab_, logits_.begin());
+        commit_decoded();
+        return true;
+    }
+
+    // Marks this session failed after a caller-run batch decode failed. The
+    // pending token is cleared; the session is sticky-failed like a model
+    // failure, so the driver can report the same failure as the serial path.
+    bool reject_decoded(const std::string& message,
+                        std::string* error = nullptr) {
+        if (!pending_decode_) return reject(error, "no sampled token to reject");
+        pending_decode_ = false;
+        (void)fail(error, message);
+        return true;
+    }
+
+    // The model state a batched driver passes to ModelT::decode_batch. Returns
+    // nullptr unless a sampled token is waiting for its decode, so the
+    // sample/state/decode window is the only way to reach it.
+    State* state() { return pending_decode_ ? &state_ : nullptr; }
 
     bool finished() const { return finished_; }
     bool failed() const { return failed_; }
@@ -210,7 +262,8 @@ public:
     const std::vector<std::int32_t>& tokens() const { return tokens_; }
     const std::vector<float>& logprobs() const { return logprobs_; }
     // Logits of the last forward()/decode(): the final prompt chunk's last-token
-    // logits until step() decodes, then the newest token's.
+    // logits until step()/accept_decoded() installs the next row, then the
+    // newest token's.
     const std::vector<float>& logits() const { return logits_; }
     // True when `tokens` is exactly the completed prompt this session was
     // prefilled with and no token has been generated.
@@ -256,6 +309,16 @@ private:
         return false;
     }
 
+    bool fail_model(std::string* error, const char* fallback) {
+        return fail(error, error != nullptr && !error->empty() ? *error
+                                                               : fallback);
+    }
+
+    void commit_decoded() {
+        ++position_;
+        pending_decode_ = false;
+    }
+
     const ModelT& model_;
     runtime::Sampler sampler_;
     int max_new_tokens_;
@@ -270,6 +333,7 @@ private:
     std::string error_;
     int position_ = 0;
     bool prompt_complete_ = false;
+    bool pending_decode_ = false;
     bool finished_ = false;
     bool failed_ = false;
     FinishReason terminal_ = FinishReason::None;

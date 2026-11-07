@@ -810,6 +810,74 @@ void check_speculative_generate(const Model& model) {
     CHECK(cancelled->finish_reason == instinct::frontend::FinishReason::Cancelled);
 }
 
+// The batched step splits sampling from the model decode; a driver that
+// samples a group and decodes it together must reproduce the serial step token
+// for token and logits for logits.
+void check_batched_step(const Model& model, const Config& config) {
+    const std::int32_t prompt_a[3] = {1, 2, 3};
+    const std::int32_t prompt_b[3] = {4, 5, 6};
+    std::string error;
+    Session<Model> batched_a(model, 4, -1, instinct::frontend::kGreedySampling);
+    Session<Model> batched_b(model, 4, -1, instinct::frontend::kGreedySampling);
+    Session<Model> serial_a(model, 4, -1, instinct::frontend::kGreedySampling);
+    Session<Model> serial_b(model, 4, -1, instinct::frontend::kGreedySampling);
+    CHECK(batched_a.prefill(prompt_a, 3, true, &error));
+    CHECK(batched_b.prefill(prompt_b, 3, true, &error));
+    CHECK(serial_a.prefill(prompt_a, 3, true, &error));
+    CHECK(serial_b.prefill(prompt_b, 3, true, &error));
+    std::vector<float> rows(2 * static_cast<std::size_t>(config.vocab_size));
+    for (int step = 0; step < 4; ++step) {
+        StepResult a;
+        StepResult b;
+        StepResult expected_a;
+        StepResult expected_b;
+        CHECK(batched_a.sample_next(&a, &error));
+        CHECK(batched_b.sample_next(&b, &error));
+        CHECK(serial_a.step(&expected_a, &error));
+        CHECK(serial_b.step(&expected_b, &error));
+        CHECK(a.token == expected_a.token);
+        CHECK(b.token == expected_b.token);
+        CHECK(a.logprob == expected_a.logprob);
+        CHECK(b.logprob == expected_b.logprob);
+        CHECK(a.done == expected_a.done);
+        CHECK(b.done == expected_b.done);
+        if (!a.done) {
+            CHECK(batched_a.state() != nullptr);
+            CHECK(model.decode(a.token, batched_a.state(), rows.data(), &error));
+            CHECK(batched_a.accept_decoded(rows.data(), &error));
+        }
+        if (!b.done) {
+            CHECK(batched_b.state() != nullptr);
+            CHECK(model.decode(b.token, batched_b.state(),
+                               rows.data() + config.vocab_size, &error));
+            CHECK(batched_b.accept_decoded(rows.data() + config.vocab_size,
+                                           &error));
+        }
+        CHECK(batched_a.tokens() == serial_a.tokens());
+        CHECK(batched_b.tokens() == serial_b.tokens());
+        CHECK(batched_a.logits() == serial_a.logits());
+        CHECK(batched_b.logits() == serial_b.logits());
+        if (a.done && b.done) break;
+    }
+
+    // The split API refuses an unpaired accept and a second sample before the
+    // first token's decode, and a failed batch decode marks the session failed.
+    Session<Model> strict(model, 2, -1, instinct::frontend::kGreedySampling);
+    CHECK(strict.prefill(prompt_a, 3, true, &error));
+    CHECK(strict.state() == nullptr);
+    CHECK(!strict.accept_decoded(rows.data(), &error));
+    StepResult first;
+    CHECK(strict.sample_next(&first, &error));
+    CHECK(!first.done);
+    CHECK(strict.state() != nullptr);
+    CHECK(!strict.sample_next(&first, &error));
+    CHECK(strict.reject_decoded("batch decode failed", &error));
+    CHECK(strict.failed());
+    CHECK(strict.error() == "batch decode failed");
+    CHECK(strict.state() == nullptr);
+    CHECK(!strict.accept_decoded(rows.data(), &error));
+}
+
 }  // namespace
 
 int main() {
@@ -829,6 +897,7 @@ int main() {
         check_chunked_prefill(*model, config);
         check_penalized_decode_oracle(*model, config);
         check_session(*model);
+        check_batched_step(*model, config);
         check_samples(*model);
         check_prefix_reuse(*model);
         check_stream(*model);
