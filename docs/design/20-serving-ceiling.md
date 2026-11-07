@@ -157,12 +157,14 @@ KV capacity 和 roofline utilization 作为 exit criteria。
 - Exit criteria：B4 aggregate ≥3×、B8 ≥6×；per-session p99 ITL 不超过 B1 的 2×；
   每条 sequence 与串行 greedy 流逐 token parity。
 
-**2026-11-08 实测（27B Q4_0，prompt 32 / new 32，cache off）**：`run_batch` 接通后
-c=2/4/8 的 `peak_active = C`、`active>1` 占比高，但 burst aggregate 约
-62/64/70 tok/s，per-step 时间随 C 近似线性增长——`linear_q4_dp4a` 在 batch>1 已从
+**2026-11-08 实测（27B Q4_0，`--tier batch`，prompt 32 / new 32，cache off）**：
+`run_batch` 接通后 c=2/4/8 的 `peak_active = 2/4/8`、`active>1` 占比高，burst
+1.91/1.98/2.17 req/s（约 61/63/70 tok/s），sequential decode 63.7 t/s。aggregate
+几乎不随 C 增长，per-step 时间随 C 近似线性增长——`linear_q4_dp4a` 在 batch>1 已从
 memory-bound 转为 compute-bound，weight read 不再是共享瓶颈。driver/scheduler 已不是
 瓶颈；下一步必须是 batch-aware tensor-core/MMQ decode GEMM（以及 prefill 路径），
-batching 才能兑现 exit criteria。
+batching 才能兑现 exit criteria。单 sequence 的 group 走 `Session::decode_pending`
+的 serial fast path，不再为 `decode_batch(1)` 付 row copy。
 
 ### Phase 2 — prefill 与 KV
 

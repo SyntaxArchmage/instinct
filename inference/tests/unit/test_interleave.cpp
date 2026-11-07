@@ -506,6 +506,25 @@ int main() {
             CHECK(group_cancel_manager.free_blocks() == kBlockCount);
         }
 
+        // A one-sequence group takes the serial decode path; it must match the
+        // serial driver token for token.
+        {
+            BlockManager single_manager(kBlockTokens, kBlockCount);
+            AdmissionLimits single_limits;
+            single_limits.max_sequences = 4;
+            single_limits.min_decode_headroom = 4;
+            Scheduler single_scheduler(&single_manager, kChunk, single_limits);
+            InterleavedSessions<Model> single(
+                *model, &single_scheduler, {}, {}, {}, 2);
+            const auto id = single.submit(long_request, &error);
+            CHECK(id.has_value());
+            const std::vector<InterleavedResult> done = drain_batch(single);
+            CHECK(done.size() == 1);
+            CHECK(done.front().results.size() == 1);
+            CHECK(done.front().results.front().tokens == expected_long->tokens);
+            CHECK(single_manager.free_blocks() == kBlockCount);
+        }
+
         // One run_batch group must reproduce the serial driver. The tiny CPU
         // model's decode_batch loops decode(); the driver samples every decode
         // session first, then installs the group's rows.

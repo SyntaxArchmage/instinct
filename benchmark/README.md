@@ -381,6 +381,12 @@ warning。`mixed-burst` scenario 是 phase 1 的 mixed readout：closed-loop bur
 class 自己的 counter，report 的 `class` 列对单 class scenario 就是其 mode、对
 mixed 就是 class name；weights、open-loop arrival 与 SLO/goodput 仍未做。
 
+`--tier batch` 是固定的 c=2/4/8 decode 读数：32 prompt / 32 new、cache off、
+server `max_concurrency=8`，scenarios `generate-burst-2/4/8` 的
+`burst_concurrency` 分别为 2/4/8；report 的 burst 列直接比较 group width 下的
+req/s 与 `peak_active`。它测的是 batching 的**执行**收益，不替代 standard 的
+cache/pattern 读数。
+
 ### Server parity/throughput vs llama-server
 
 `benchmark/harness/server_compare.py` 是探索性 readout（不是 gate；阈值仍未定，

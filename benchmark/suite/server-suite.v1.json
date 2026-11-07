@@ -25,6 +25,27 @@
       "speculative": false,
       "burst_concurrency": 4
     },
+    "generate-burst-2": {
+      "mode": "generate",
+      "stream": false,
+      "n": 1,
+      "speculative": false,
+      "burst_concurrency": 2
+    },
+    "generate-burst-4": {
+      "mode": "generate",
+      "stream": false,
+      "n": 1,
+      "speculative": false,
+      "burst_concurrency": 4
+    },
+    "generate-burst-8": {
+      "mode": "generate",
+      "stream": false,
+      "n": 1,
+      "speculative": false,
+      "burst_concurrency": 8
+    },
     "group": {
       "mode": "generate",
       "stream": false,
@@ -103,6 +124,24 @@
         "group",
         "score",
         "mixed-burst"
+      ]
+    },
+    "batch": {
+      "workload": {
+        "prompt_tokens": 32,
+        "max_new_tokens": 32,
+        "requests": 2,
+        "cache_budgets": [0],
+        "cache_entries": [8],
+        "max_concurrency": 8,
+        "max_queued": 16,
+        "prefill_chunk": 128,
+        "pattern": "alternate"
+      },
+      "scenarios": [
+        "generate-burst-2",
+        "generate-burst-4",
+        "generate-burst-8"
       ]
     }
   }

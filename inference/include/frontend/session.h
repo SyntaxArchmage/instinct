@@ -165,25 +165,32 @@ public:
     bool step(StepResult* result, std::string* error = nullptr) {
         StepResult sampled;
         if (!sample_next(&sampled, error)) return false;
-        if (!sampled.done) {
-            try {
-                if (!model_.decode(sampled.token, &state_, logits_.data(), error)) {
-                    return fail_model(error, "decode failed");
-                }
-                commit_decoded();
-            } catch (const std::exception& exception) {
-                return fail(error, exception.what());
-            }
-        }
+        if (!sampled.done && !decode_pending(error)) return false;
         *result = sampled;
         return true;
     }
 
+    // Decodes the token sample_next() returned into this session's own logits.
+    // This is the one-sequence fast path; a batched driver uses
+    // ModelT::decode_batch and accept_decoded() instead.
+    bool decode_pending(std::string* error = nullptr) {
+        if (!pending_decode_) return reject(error, "no sampled token to decode");
+        try {
+            if (!model_.decode(tokens_.back(), &state_, logits_.data(), error)) {
+                return fail_model(error, "decode failed");
+            }
+            commit_decoded();
+        } catch (const std::exception& exception) {
+            return fail(error, exception.what());
+        }
+        return true;
+    }
+
     // Samples the next token without advancing the model. A terminal token
-    // (`result->done`) is never decoded; otherwise the caller must run a model
-    // decode for `result->token` and hand the resulting logits row back through
-    // accept_decoded(). A batched driver uses this to sample every session
-    // first and then decode the group once.
+    // (`result->done`) is never decoded; otherwise the caller must decode it
+    // with decode_pending() (one sequence) or ModelT::decode_batch() plus
+    // accept_decoded() (a group). A batched driver samples every session first
+    // and then decodes the group once.
     bool sample_next(StepResult* result, std::string* error = nullptr) {
         if (result == nullptr) return reject(error, "null step result");
         if (finished_) return reject(error, "session is finished");

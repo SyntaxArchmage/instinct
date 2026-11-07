@@ -315,6 +315,25 @@ public:
                           : InterleavedEvent::Progressed;
         }
 
+        // One pending sequence uses the serial decode path: decode_batch(1)
+        // would add the row copy and batch-scratch overhead for no sharing.
+        if (pending_.size() == 1) {
+            const PendingDecode& pending = pending_.front();
+            auto entry = slot_for(pending.item.sequence_id);
+            Request& request = *entry->second.request;
+            Slot& slot = entry->second;
+            const auto started = std::chrono::steady_clock::now();
+            const bool ok = slot.session.decode_pending(error);
+            if (ok) slot.decode_ns += elapsed_ns(started);
+            if (!ok) {
+                collect(end_item(entry, request, FinishReason::Cancelled));
+                return InterleavedEvent::Failed;
+            }
+            collect(post_token(entry, pending.item, pending.step));
+            return failed ? InterleavedEvent::Failed
+                          : InterleavedEvent::Progressed;
+        }
+
         batch_tokens_.clear();
         batch_states_.clear();
         for (const PendingDecode& pending : pending_) {

@@ -109,6 +109,12 @@ hardware fingerprint 记录）。`--list` 不需要 `--model`。matrix 对每个
 namespace，并拒绝任何与 `--scenario` 同时出现的 measurement flag——catalog 是测量
 语义的唯一来源，driver 不再维护第二套 argv 翻译。
 
+`batch` tier 是 c=2/4/8 的 decode-heavy 读数：workload 32 prompt / 32 new、
+`max_concurrency = 8`、cache off，scenarios `generate-burst-2/4/8` 的
+`burst_concurrency` 分别为 2/4/8。一次 matrix 在同一 recipe 下比较 group width
+（`peak_active` 与 burst req/s），而不是三份不同 tier 的 manifest；`max_concurrency=8`
+只设 server 上限，实际 group 宽度由 burst 的 live sequence 数决定。
+
 校验的 authority 在 `server_suite.py`：`contract/schema/server-suite.v1.json` 是
 closed schema（额外给 `instinct_contract` validator 加了 `minProperties` /
 `uniqueItems`），检查未知 key、类型、范围、非空与 tier 内不重复；`load_suite` 只补
