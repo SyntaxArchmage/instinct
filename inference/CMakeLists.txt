@@ -14,7 +14,8 @@ if(INSTINCT_WITH_CUDA)
                                         src/kernel/cuda/elementwise.cu
                                         src/kernel/cuda/conv1d.cu
                                         src/kernel/cuda/l2_normalize.cu
-                                        src/kernel/cuda/embedding.cu)
+                                        src/kernel/cuda/embedding.cu
+                                        src/kernel/cuda/argmax.cu)
   target_include_directories(instinct_kernel_cuda PRIVATE src include)
   target_link_libraries(instinct_kernel_cuda PUBLIC CUDA::cudart PRIVATE instinct_warnings)
 
@@ -161,7 +162,8 @@ if(BUILD_TESTING)
 
   if(INSTINCT_WITH_CUDA)
     foreach(name cuda_rms_norm cuda_linear cuda_rope cuda_attention cuda_gdn_step
-                 cuda_elementwise cuda_conv1d cuda_l2_normalize cuda_embedding)
+                 cuda_elementwise cuda_conv1d cuda_l2_normalize cuda_embedding
+                 cuda_argmax)
       set(target test_${name})
       add_executable(${target} tests/unit/${target}.cpp)
       target_include_directories(${target} PRIVATE src)

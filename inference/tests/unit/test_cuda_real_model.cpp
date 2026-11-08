@@ -228,8 +228,10 @@ void check_real_model() {
             const int count = static_cast<int>(prompts.size());
             std::vector<DeviceModelState> batch_states;
             std::vector<DeviceModelState> ref_states;
+            std::vector<DeviceModelState> argmax_states;
             batch_states.reserve(static_cast<std::size_t>(count));
             ref_states.reserve(static_cast<std::size_t>(count));
+            argmax_states.reserve(static_cast<std::size_t>(count));
             for (int index = 0; index < count; ++index) {
                 DeviceModelState state = device_model->new_state();
                 CHECK(device_model->forward(
@@ -241,6 +243,10 @@ void check_real_model() {
                 CHECK(device_model->clone_state(
                     batch_states[static_cast<std::size_t>(index)],
                     &ref_states[static_cast<std::size_t>(index)]));
+                argmax_states.push_back(device_model->new_state());
+                CHECK(device_model->clone_state(
+                    batch_states[static_cast<std::size_t>(index)],
+                    &argmax_states[static_cast<std::size_t>(index)]));
             }
             std::vector<std::int32_t> batch_tokens(
                 static_cast<std::size_t>(count));
@@ -277,6 +283,27 @@ void check_real_model() {
                 CHECK(actual == ref_logits[static_cast<std::size_t>(index)]);
                 CHECK(batch_states[static_cast<std::size_t>(index)].length ==
                       ref_states[static_cast<std::size_t>(index)].length);
+            }
+
+            // The device greedy tail must pick the same id the host sampler
+            // would: the first maximum of the bitwise-equal logits. The states
+            // were cloned before the batch decode advanced them.
+            std::vector<DeviceModelState*> argmax_ptrs(
+                static_cast<std::size_t>(count));
+            for (int index = 0; index < count; ++index) {
+                argmax_ptrs[static_cast<std::size_t>(index)] =
+                    &argmax_states[static_cast<std::size_t>(index)];
+            }
+            std::vector<std::int32_t> argmax_ids(static_cast<std::size_t>(count));
+            CHECK(device_model->decode_batch_argmax(
+                batch_tokens.data(), count, argmax_ptrs.data(), &batch_scratch,
+                argmax_ids.data(), &error));
+            for (int index = 0; index < count; ++index) {
+                const int first = instinct::test::argmax(
+                    ref_logits[static_cast<std::size_t>(index)]);
+                std::printf("real CUDA batch argmax (%s): row%d id=%d\n", label,
+                            index, argmax_ids[static_cast<std::size_t>(index)]);
+                CHECK(argmax_ids[static_cast<std::size_t>(index)] == first);
             }
         };
     const auto make_prompt = [](int length, int seed, int step) {

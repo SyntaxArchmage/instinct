@@ -510,6 +510,14 @@ trig/H2D 全部删除。同步返回。
   `Unsupported`，hidden 不整除 unit 返回 `Error`。Q8_0 只由 synthetic parity 覆盖
   （真实 `token_embd` 是 Q4_0）。`test_cuda_embedding` 覆盖六种类型、重复 token、
   invalid/unsupported。
+- `argmax_rows(logits, rows, vocab, ids)`：device `[rows, vocab]` → 每行第一个最大值
+  （与 host sampler 的 tie-break 相同），one block per row；某行任一 logit 非有限时
+  该行写 **-1**（caller 只让该行失败，与 host sampler 的逐 row 语义一致）。batch
+  decode 的 greedy tail 用它把 argmax 留在 device，只回传 `[batch]` ids；非 greedy
+  的 batch 仍回传完整 logits，single-pending/serial decode 仍走 host logits（未接
+  device tail，是已记录的 follow-up）。`test_cuda_argmax` 覆盖并列（取第一个）、负
+  最大值、多行、Inf/NaN→-1 与 invalid args；`test_cuda_real_model` 对 5 个 batch
+  场景逐行比对 device id 与 host argmax，`test_interleave` 走 CPU fallback。
 - `models/qwen3.8-27b/cuda/swiglu_mlp`：device SwiGLU MLP block。`DeviceMlpWeights`
   上传 gate/up/down 三个 `DeviceMatrix` 与 post-attention norm；`DeviceMlpWorkspace`
   在首次 forward 时按 seq lazy reserve（grow-only，更小 seq 复用大 buffer）。组合

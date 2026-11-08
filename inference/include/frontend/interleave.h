@@ -11,11 +11,27 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace instinct::frontend {
+namespace detail {
+// A model may expose a device-side greedy tail for the group decode; the
+// driver uses it when every pending session is a plain greedy sampler.
+template <typename M, typename = void>
+struct has_batch_argmax : std::false_type {};
+template <typename M>
+struct has_batch_argmax<
+    M, std::void_t<decltype(std::declval<const M&>().decode_batch_argmax(
+           std::declval<const std::int32_t*>(), 0,
+           std::declval<typename Session<M>::State* const*>(),
+           std::declval<typename M::BatchState*>(),
+           std::declval<std::int32_t*>(), std::declval<std::string*>()))>>
+    : std::true_type {};
+}  // namespace detail
+
 // What one driver call did. run_once() can return Finished/Cancelled for its
 // single item; run_batch()/run() fold those into the finished vector and only
 // report Idle/Progressed/Failed.
@@ -336,23 +352,44 @@ public:
 
         batch_tokens_.clear();
         batch_states_.clear();
+        // A plain greedy group can take the device argmax tail: the host only
+        // sees token ids instead of [batch, vocab] logits.
+        bool all_greedy = true;
         for (const PendingDecode& pending : pending_) {
             auto entry = slot_for(pending.item.sequence_id);
             batch_tokens_.push_back(pending.step.token);
             batch_states_.push_back(entry->second.session.state());
+            all_greedy = all_greedy && entry->second.session.greedy_sampling();
         }
         if (batch_states_.empty()) {
             return failed ? InterleavedEvent::Failed
                           : InterleavedEvent::Progressed;
         }
         const int batch = static_cast<int>(batch_states_.size());
+        const bool use_argmax =
+            all_greedy && detail::has_batch_argmax<ModelT>::value;
         const std::size_t needed =
             static_cast<std::size_t>(batch) * static_cast<std::size_t>(vocab_);
-        if (batch_logits_.size() < needed) batch_logits_.resize(needed);
+        if (!use_argmax && batch_logits_.size() < needed) {
+            batch_logits_.resize(needed);
+        }
+        if (use_argmax && batch_ids_.size() < static_cast<std::size_t>(batch)) {
+            batch_ids_.resize(static_cast<std::size_t>(batch));
+        }
         const auto batch_started = std::chrono::steady_clock::now();
-        const bool ok = model_.decode_batch(
-            batch_tokens_.data(), batch, batch_states_.data(),
-            &batch_scratch_, batch_logits_.data(), error);
+        bool ok = false;
+        if constexpr (detail::has_batch_argmax<ModelT>::value) {
+            if (use_argmax) {
+                ok = model_.decode_batch_argmax(
+                    batch_tokens_.data(), batch, batch_states_.data(),
+                    &batch_scratch_, batch_ids_.data(), error);
+            }
+        }
+        if (!ok && !use_argmax) {
+            ok = model_.decode_batch(
+                batch_tokens_.data(), batch, batch_states_.data(),
+                &batch_scratch_, batch_logits_.data(), error);
+        }
         const std::uint64_t batch_ns = elapsed_ns(batch_started);
         if (!ok) {
             const std::string message =
@@ -371,9 +408,14 @@ public:
             if (entry == sessions_.end()) continue;  // cancelled in between
             Slot& slot = entry->second;
             slot.decode_ns += batch_ns;
-            const float* logits_row =
-                batch_logits_.data() + row * static_cast<std::size_t>(vocab_);
-            if (!slot.session.accept_decoded(logits_row, error)) {
+            const bool accepted =
+                use_argmax
+                    ? slot.session.accept_sampled(batch_ids_[row], error)
+                    : slot.session.accept_decoded(
+                          batch_logits_.data() +
+                              row * static_cast<std::size_t>(vocab_),
+                          error);
+            if (!accepted) {
                 const std::string message =
                     message_of(error, "accept_decoded failed");
                 (void)slot.session.reject_decoded(message);
@@ -790,6 +832,7 @@ private:
     int vocab_;
     typename ModelT::BatchState batch_scratch_;
     std::vector<float> batch_logits_;
+    std::vector<std::int32_t> batch_ids_;
     std::vector<std::int32_t> batch_tokens_;
     std::vector<typename Session<ModelT>::State*> batch_states_;
     std::vector<scheduler::WorkItem> group_;

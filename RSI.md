@@ -52,9 +52,10 @@ benchmark）已完成；本 loop 进入
      readout 分辨不出时要补 A/B：serial 路径（B=1 decode/prefill）用 RSI_PERF
      的 standard tier；batch kernel 用 server `batch` tier + `test_cuda_gdn_step`/
      `test_cuda_attention` 台架（standard tier 对它是 vacuous）。欠账：上述
-     attention prefetch 与 GDN scan（cell+k cache + warp-per-chunk/resident cells）
-     的 paired serving A/B（同 session、保存 run 目录；台架 A/B 已在 08 §10，
-     不要重复），不把 readout 的“噪声内”当 gate；每轮只补其中一项的 A/B。
+     attention prefetch、GDN scan（cell+k cache + warp-per-chunk/resident cells）与
+     device-side argmax 的 paired serving A/B（同 session、保存 run 目录；attention/GDN
+     的台架 A/B 已在 08 §10，不要重复；argmax 目前只有 `test_cuda_argmax` 与
+     real-model parity），不把 readout 的“噪声内”当 gate；每轮只补其中一项的 A/B。
 2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache（tensor-core
    见 08 §11：int8 mma.sync 已 deferred）；KV 先 f16 再 q8；长上下文
    flash-decoding/split-KV。

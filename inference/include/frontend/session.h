@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -157,6 +158,10 @@ public:
         return true;
     }
 
+    // True when this session's sampler is a plain greedy argmax, so a batched
+    // driver can source the token from the device instead of host logits.
+    bool greedy_sampling() const { return sampler_.greedy(); }
+
     // Samples the next token. On success result describes it and whether it
     // terminated generation. The session must have received its final prompt
     // chunk. A batched driver may instead call sample_next() for every session,
@@ -201,8 +206,14 @@ public:
 
         StepResult sampled;
         try {
-            const runtime::SampleResult sample =
-                sampler_.sample(logits_.data(), vocab_);
+            runtime::SampleResult sample;
+            if (prefetched_token_) {
+                sample.token = *prefetched_token_;
+                sample.logprob = 0.0f;
+                prefetched_token_.reset();
+            } else {
+                sample = sampler_.sample(logits_.data(), vocab_);
+            }
             sampled.token = sample.token;
             sampled.logprob = sample.logprob;
             sampled.hit_eos = eos_token_ >= 0 && sample.token == eos_token_;
@@ -228,6 +239,22 @@ public:
         return true;
     }
 
+    // Installs the device-computed greedy token for the row the group decode
+    // just produced; the next sample_next() returns it without host logits.
+    // A negative token is the device argmax's non-finite-row marker.
+    bool accept_sampled(std::int32_t token, std::string* error = nullptr) {
+        if (!pending_decode_) {
+            return reject(error, "no sampled token to decode");
+        }
+        if (!sampler_.greedy()) {
+            return reject(error, "accept_sampled requires a greedy sampler");
+        }
+        if (token < 0) return reject(error, "non-finite logits in greedy decode");
+        prefetched_token_ = token;
+        commit_decoded();
+        return true;
+    }
+
     // Installs the logits row produced for the token sample_next() returned and
     // advances the session's position. `logits_row` is a caller-owned
     // [vocab_] row; the batch scratch may be reused after this call.
@@ -238,6 +265,7 @@ public:
         }
         std::copy(logits_row, logits_row + vocab_, logits_.begin());
         commit_decoded();
+        prefetched_token_.reset();
         return true;
     }
 
@@ -334,6 +362,9 @@ private:
     int vocab_;
     State state_;
     std::vector<float> logits_;
+    // Greedy group decode's device argmax for the next sample; empty when the
+    // next token must come from the host sampler.
+    std::optional<std::int32_t> prefetched_token_;
     std::vector<std::int32_t> tokens_;
     std::vector<float> logprobs_;
     std::uint64_t prompt_hash_;

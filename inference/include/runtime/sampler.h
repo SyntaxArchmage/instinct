@@ -72,6 +72,16 @@ public:
     // is moved, not copied.
     SampleResult sample(const float* logits, int vocab);
 
+    // True when sample() is a plain argmax: greedy temperature with no logit
+    // bias and no penalties. Such a session can take a device-computed token
+    // instead of sampling on the host. This is narrower than
+    // frontend::is_greedy (which also checks the truncation knobs that never
+    // run when temperature is 0).
+    bool greedy() const {
+        return config_.temperature == 0.0f && !penalized() &&
+               config_.logit_bias.empty();
+    }
+
     Sampler(Sampler&&) noexcept = default;
     Sampler& operator=(Sampler&&) noexcept = default;
     Sampler(const Sampler&) = delete;

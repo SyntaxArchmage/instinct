@@ -27,6 +27,8 @@ struct DeviceBatchState {
     runtime::cuda::DeviceBuffer post_attn;  // [batch, hidden]
     runtime::cuda::DeviceBuffer normed;     // [batch, hidden]
     runtime::cuda::DeviceBuffer logits;     // [batch, vocab]
+    // Greedy-tail output: [batch] token ids (-1 for a non-finite row).
+    runtime::cuda::DeviceBuffer argmax;
     DeviceMlpWorkspace mlp_workspace;
     // GDN row-wise projections for the whole group; the recurrent core and
     // ssm_out run as group kernels, bitwise with per-sequence calls.

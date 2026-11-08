@@ -116,6 +116,15 @@ public:
                       DeviceBatchState* scratch, float* logits,
                       std::string* error = nullptr) const;
 
+    // Same batch decode, but the greedy argmax runs on the device and only the
+    // ids come back (host [batch]); the full logits never leave the GPU. The
+    // first maximum wins ties, matching the host sampler, and non-finite logits
+    // fail the call like the sampler's check.
+    bool decode_batch_argmax(const std::int32_t* tokens, int batch,
+                             DeviceModelState* const* states,
+                             DeviceBatchState* scratch, std::int32_t* ids,
+                             std::string* error = nullptr) const;
+
     // One MTP draft step; mirrors the host Model::mtp_decode. Requires the
     // hidden state of the immediately preceding forward/decode. Draft tokens do
     // not advance the main sequence.
@@ -159,6 +168,12 @@ public:
     DeviceModel& operator=(const DeviceModel&) = delete;
 
 private:
+    // The batch forward up to lm_head; the tail either downloads the logits or
+    // runs the device argmax and downloads ids (exactly one is set).
+    bool decode_batch_impl(const std::int32_t* tokens, int batch,
+                           DeviceModelState* const* states,
+                           DeviceBatchState* scratch, float* logits,
+                           std::int32_t* ids, std::string* error) const;
     // logit_rows: 0 = none, 1 = the last token, seq = every position.
     bool run(const std::int32_t* tokens, int seq, DeviceModelState* state,
              int logit_rows, float* logits, std::string* error) const;

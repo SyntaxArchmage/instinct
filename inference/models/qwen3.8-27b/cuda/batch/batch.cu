@@ -3,6 +3,8 @@
 #include "qwen3.8-27b/cuda/model.h"
 #include "qwen3.8-27b/error.h"
 
+#include "kernel/cuda/argmax.h"
+#include "kernel/cuda/batch_limits.h"
 #include "kernel/cuda/embedding.h"
 #include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/rms_norm.h"
@@ -10,18 +12,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace instinct::models::qwen38::cuda {
 namespace kc = instinct::kernel::cuda;
 using detail::fail;
 
-bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,
-                               DeviceModelState* const* states,
-                               DeviceBatchState* scratch, float* logits,
-                               std::string* error) const {
+bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
+                                    DeviceModelState* const* states,
+                                    DeviceBatchState* scratch, float* logits,
+                                    std::int32_t* ids,
+                                    std::string* error) const {
     if (tokens == nullptr || states == nullptr || scratch == nullptr ||
-        logits == nullptr || batch <= 0) {
-        return fail(error, "invalid tokens, states, scratch, logits, or batch");
+        (logits == nullptr) == (ids == nullptr) || batch <= 0) {
+        return fail(error, "invalid tokens, states, scratch, output, or batch");
     }
     if (layers_.empty()) return fail(error, "model has no layers");
 
@@ -197,14 +201,48 @@ bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,
     if (status != kc::Status::Ok) return fail_batch("output norm failed");
     status = lm_head(normed, batch, logits_dev);
     if (status != kc::Status::Ok) return fail_batch("lm_head failed");
+    std::size_t id_bytes = 0;
+    if (ids != nullptr) {
+        if (batch > kc::kBatchKernelMax) {
+            return fail_batch("batch exceeds the greedy tail cap");
+        }
+        id_bytes = static_cast<std::size_t>(batch) * sizeof(std::int32_t);
+        if (!scratch->argmax.reserve(id_bytes)) {
+            return fail_batch("cannot reserve the argmax output");
+        }
+        auto* ids_dev = static_cast<std::int32_t*>(scratch->argmax.data());
+        status = kc::argmax_rows(logits_dev, batch, vocab, ids_dev);
+        if (status != kc::Status::Ok) return fail_batch("argmax failed");
+    }
     status = defer.finish(status);
     if (status != kc::Status::Ok) return fail_batch("CUDA execution failed");
-    if (!scratch->logits.download(logits, logits_bytes)) {
-        for (int index = 0; index < batch; ++index) states[index]->failed = true;
-        return fail(error, "cannot download batch logits");
+    if (ids != nullptr) {
+        std::int32_t host[kc::kBatchKernelMax];
+        if (!scratch->argmax.download(host, id_bytes)) {
+            return fail_batch("cannot download batch argmax");
+        }
+        for (int index = 0; index < batch; ++index) ids[index] = host[index];
+    } else if (!scratch->logits.download(logits, logits_bytes)) {
+        return fail_batch("cannot download batch logits");
     }
     for (int index = 0; index < batch; ++index) ++states[index]->length;
     return true;
+}
+bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,
+                               DeviceModelState* const* states,
+                               DeviceBatchState* scratch, float* logits,
+                               std::string* error) const {
+    return decode_batch_impl(tokens, batch, states, scratch, logits, nullptr,
+                             error);
+}
+
+bool DeviceModel::decode_batch_argmax(const std::int32_t* tokens, int batch,
+                                      DeviceModelState* const* states,
+                                      DeviceBatchState* scratch,
+                                      std::int32_t* ids,
+                                      std::string* error) const {
+    return decode_batch_impl(tokens, batch, states, scratch, nullptr, ids,
+                             error);
 }
 
 }  // namespace instinct::models::qwen38::cuda
