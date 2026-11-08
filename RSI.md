@@ -44,7 +44,8 @@ benchmark）已完成；本 loop 进入
      的 cell+k cache、warp-per-chunk 映射与 `__grid_constant__` 已落地（08 §10；
      serving readout 见 20 Phase 1）；decode split attention 的 G=2/G=3 per
      warp 已落地（08 §10，门控在 768 pair / 4096 triple warps；与 single
-     bitwise，parity 同时覆盖 G=2 与 G=3）。
+     bitwise，parity 同时覆盖 G=2 与 G=3，部署格 8 seq × 8192 keys 另有真实权重的
+     group-vs-serial 逐位守卫，见 08 §10）。
      下一步按
      收益顺序：①（done）GDN alpha/beta 的 narrow-out_dim tile policy（08 §10 的
      `full_tile_rows`；serving readout 见 20 Phase 1）；② prefill 的
@@ -57,7 +58,8 @@ benchmark）已完成；本 loop 进入
      做法按 ladder 预留或 paged KV，未定；⑤ pair-path 的 split ladder 重调，受
      “splits 只依赖 kv_len” 的 bitwise 约束；更深 GQA 摊薄（>2 q-heads/warp）的
      G=6 已实测否决（unique-KV 32K 1582.8 vs 1393.3 µs，register 预算，见 08 §10），
-     1× K/V 改走 block 级 shared staging / cp.async，保持 G=3 的 register 预算。
+     1× K/V 的 co-residency 已由 unit-minor 映射落地（32K 1393.3 → 1355.6 µs），
+     shared-memory staging 实测 +76% 否决，见 08 §10。
      alpha/beta 的合并与 split-K 见 08 §10 的剩余修法。Q6_K
      lm_head 按 [13] 已否决两条替代路径，不再投入。单 kernel 微优化在 serving
      readout 分辨不出时要补 A/B：serial 路径（B=1 decode/prefill）用 RSI_PERF

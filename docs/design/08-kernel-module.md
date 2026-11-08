@@ -518,6 +518,26 @@ trig/H2D 全部删除。同步返回。
   `check_split_group_parity` 覆盖三个 crossing：4-sequence group（G=2）、16-sequence
   × 32 splits（边界，G=2）与 × 64 splits（G=3），都与同 splits 的单序列结果
   bitwise 相等；真实 27B 的 batch-vs-single 测试保持通过。
+  **unit-minor co-location 与 staging 的实测（2026-11-09，4dec633）**：flat group
+  grid 改为 unit-minor（`head_base = (local % units) * G`、`split = local / units`），
+  同一 kv_head 的两个 G=3 warp 成为同一 8-warp block 的相邻 warp，重复的 K/V 读取
+  共享同一 L1；warp 数、split 划分（bitwise 结果）与 128-register 足迹不变。
+  unique-KV 32K/64/b8 1393.3 → 1355.6 µs（-2.7%），16K 733.4 → 716.5、8K 400.5 →
+  392.1 µs，shared-KV 行中性到略快，无行回退。同轮实测并否决了 shared-memory
+  K/V staging tile：把 K/V chunk 搬进 shared 需要 per-key barrier、24 q-heads 的
+  LSU 工作翻倍，pinned 行 +76%；去掉 tile、只留 dedup 的探针只有 ~3%，说明这一行
+  是 warp-latency bound 而非 K/V-bandwidth bound，别再按“省 K/V 带宽”加 tile。
+  **部署格的 real-weight parity（2026-11-09）**：上面那些 crossing 都是 pattern 数据，
+  真实权重此前最深只到一层 seq=2 prefill 加 1 个 append/decode。
+  `models.cuda_real_attention` 现在补上部署格本身：8 条 sequence、8191 行
+  pattern-filled KV、一个 decode step 走 layer seam（`attention_project` +
+  `attention_core_batch` + `attention_out`），与 8 次串行 `full_attention_block`
+  逐位比较（memcmp 语义，不是 tolerance）。同一深度下单序列只到 G=2（24×64
+  single-head warps → 768 pair warps），8 条序列才到 G=3（24×64×8 = 12288），
+  所以这条 case 同时断言 `attention_split_heads_per_warp(...)` 的 3 与 2——G=3
+  路径真的被跑到了。守卫有效性用一次 mutation 验过：只对 `HeadsPerWarp == 3` 的
+  partial 加 1e-4 相对扰动，新 case 立刻报 not bitwise，旧的 prefill/append 两条
+  不受影响。整条 case 约 1.1 GB KV 加 0.3 s，随普通 suite 跑。
   **分派门**（`attention_split_heads_per_warp`，`kAttentionPairMinWarps = 768`）：
   pair 把 warp 数减半，只有 group 缩小后仍有 ≥768 pair warps（96 个 8-warp block）
   时才用 pair。依据（pair vs single 同批测得）：768 pair warps 已中性到更快
@@ -852,16 +872,19 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
 - CUDA attention 的 prefill K/V 复用：warp-per-(query, head) 在 `q_len>1` 时重复读
   K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode 的 per-key 延迟已用
   KV prefetch 与 split 档位压低（§10）；自适应 split 未做，2 q-heads per warp 已落地
-  （§10，门控在 ≥768 pair warps），block 级 shared KV staging + cp.async 未做。27B
+  （§10，门控在 ≥768 pair warps），block 级 shared KV staging + cp.async 已实测
+  否决（共享内存版 pinned 行 +76%，见 §10 的 unit-minor 段；co-residency 已由
+  unit-minor 映射落地）。27B
   的 GQA 是 24 q-heads / 4 kv-heads：G=3 之后同一 kv_head 的 K/V 仍被 2 个 warp 各读
   一份（2×）。**G=6 已实测并否决（2026-11-09）**：整个 kv_head（6 q-heads）一个
   warp 在 head_dim 256 下需要 134 个 live float/thread（48 acc + 48 q + 32 K/V
   prefetch + 6 scores），超过 2 blocks/SM 的 128-register 预算，nvcc 出 178 regs、
   occupancy 由 16 降到 8 warps/SM；unique-KV 32K/64/b8 为 1582.8 µs（同 session
   G=3 对照 1394.3 µs，慢 13.5%），shared-KV 行慢 40–57%，没有 gate 格获胜（tier 与
-  parity crossing 都实现后回退，无代码落地）。1× K/V 必须保持 G=3 的 register 预算，
-  即让同一 kv_head 的两个 co-resident G=3 warp 共享 K/V chunk（block 级 shared
-  staging / cp.async），而不是加大 G。split ladder 也需要按
+  parity crossing 都实现后回退，无代码落地）。1× K/V 不能再靠加大 G 或 shared-memory
+  staging：co-residency 已由 unit-minor 映射落地（§10），去重本身只值 ~3%，这一行是
+  warp-latency bound；若要继续追，需要不增加 barrier/LSU 重复的形态（warp 间寄存器
+  reuse 或 copy 与计算重叠），是否值得未定。split ladder 也需要按
   pair/triple 路径重调（更少的 split 更快，见 §10），而重调与 “splits 只依赖 kv_len”
   的 batch-vs-single bitwise 约束冲突，两者如何取舍 OPEN。更深的接缝是 (splits, G)
   这个 tuple 目前由两层各自贪心：model 按深度定 splits、kernel 按 group 形状定 G，
