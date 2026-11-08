@@ -363,9 +363,20 @@ kc::Status attention_core_batch(const Config& config,
                                cos_table, sin_table);
     if (status != kc::Status::Ok) return defer.finish(status);
 
-    const std::size_t row_bytes =
-        static_cast<std::size_t>(dims.kv_dim) * sizeof(float);
     float* partials = static_cast<float*>(workspace->split_partials.data());
+    float* k_caches[kc::kBatchKernelMax];
+    float* v_caches[kc::kBatchKernelMax];
+    for (int index = 0; index < batch; ++index) {
+        DeviceAttentionState* state = states[index];
+        if (!state->reserve(positions[index] + 1, dims.kv_dim, positions[index])) {
+            return defer.finish(kc::Status::Error);
+        }
+        k_caches[index] = static_cast<float*>(state->k.data());
+        v_caches[index] = static_cast<float*>(state->v.data());
+    }
+    status = kc::attention_kv_append(k, v, k_caches, v_caches, positions, batch,
+                                     dims.kv_dim);
+    if (status != kc::Status::Ok) return defer.finish(status);
     const float* q_ptrs[kc::kBatchKernelMax];
     const float* k_ptrs[kc::kBatchKernelMax];
     const float* v_ptrs[kc::kBatchKernelMax];
@@ -382,22 +393,8 @@ kc::Status attention_core_batch(const Config& config,
     int deep = 0;
     for (int index = 0; index < batch; ++index) {
         const int past = positions[index];
-        DeviceAttentionState* state = states[index];
-        if (!state->reserve(past + 1, dims.kv_dim, past)) {
-            return defer.finish(kc::Status::Error);
-        }
-        float* k_cache = static_cast<float*>(state->k.data());
-        float* v_cache = static_cast<float*>(state->v.data());
-        if (cudaMemcpyAsync(
-                k_cache + static_cast<std::size_t>(past) * dims.kv_dim,
-                k + static_cast<std::size_t>(index) * dims.kv_dim, row_bytes,
-                cudaMemcpyDeviceToDevice) != cudaSuccess ||
-            cudaMemcpyAsync(
-                v_cache + static_cast<std::size_t>(past) * dims.kv_dim,
-                v + static_cast<std::size_t>(index) * dims.kv_dim, row_bytes,
-                cudaMemcpyDeviceToDevice) != cudaSuccess) {
-            return defer.finish(kc::Status::Error);
-        }
+        float* k_cache = k_caches[index];
+        float* v_cache = v_caches[index];
         // Each sequence uses the attention partition its serial core would:
         // shallow rows in one group launch, deep rows in one group
         // split/combine launch.

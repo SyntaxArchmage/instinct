@@ -3,6 +3,7 @@
 #include "cuda_fixture.h"
 #include "kernel/ops.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <vector>
 
@@ -231,6 +232,83 @@ void check_batch(bool split) {
     }
 }
 
+void check_kv_append() {
+    using instinct::kernel::cuda::Status;
+    constexpr int kBatch = 3;
+    constexpr int kCapacity = 8;
+    const int positions[kBatch] = {2, 5, 0};
+    for (const int kv_dim : {96, 30}) {
+        const auto k = instinct::test::pattern(
+            static_cast<std::size_t>(kBatch) * kv_dim, 5, 7, 13);
+        const auto v = instinct::test::pattern(
+            static_cast<std::size_t>(kBatch) * kv_dim, 7, 2, 19);
+        const std::vector<float> sentinel(
+            static_cast<std::size_t>(kCapacity) * kv_dim, -12345.0f);
+        instinct::test::DeviceBuffer device_k;
+        instinct::test::DeviceBuffer device_v;
+        instinct::test::DeviceBuffer k_caches[kBatch];
+        instinct::test::DeviceBuffer v_caches[kBatch];
+        float* k_ptrs[kBatch];
+        float* v_ptrs[kBatch];
+        CHECK(device_k.allocate(k.size() * sizeof(float)));
+        CHECK(device_v.allocate(v.size() * sizeof(float)));
+        CHECK(device_k.upload(k.data(), k.size() * sizeof(float)));
+        CHECK(device_v.upload(v.data(), v.size() * sizeof(float)));
+        for (int index = 0; index < kBatch; ++index) {
+            CHECK(k_caches[index].allocate(sentinel.size() * sizeof(float)));
+            CHECK(v_caches[index].allocate(sentinel.size() * sizeof(float)));
+            CHECK(k_caches[index].upload(sentinel.data(),
+                                         sentinel.size() * sizeof(float)));
+            CHECK(v_caches[index].upload(sentinel.data(),
+                                         sentinel.size() * sizeof(float)));
+            k_ptrs[index] = static_cast<float*>(k_caches[index].data());
+            v_ptrs[index] = static_cast<float*>(v_caches[index].data());
+        }
+        CHECK(instinct::kernel::cuda::attention_kv_append(
+                  static_cast<const float*>(device_k.data()),
+                  static_cast<const float*>(device_v.data()), k_ptrs, v_ptrs,
+                  positions, kBatch, kv_dim) == Status::Ok);
+        for (int index = 0; index < kBatch; ++index) {
+            const auto row_begin = static_cast<std::ptrdiff_t>(index) * kv_dim;
+            std::vector<float> expected = sentinel;
+            std::copy_n(k.begin() + row_begin, kv_dim,
+                        expected.begin() +
+                            static_cast<std::ptrdiff_t>(positions[index]) * kv_dim);
+            expect_out(k_caches[index], expected, "cuda attention kv append k");
+            expected = sentinel;
+            std::copy_n(v.begin() + row_begin, kv_dim,
+                        expected.begin() +
+                            static_cast<std::ptrdiff_t>(positions[index]) * kv_dim);
+            expect_out(v_caches[index], expected, "cuda attention kv append v");
+        }
+    }
+
+    instinct::test::DeviceBuffer device_once;
+    CHECK(device_once.allocate(4 * sizeof(float)));
+    float* pointer = static_cast<float*>(device_once.data());
+    float* caches_one[1] = {pointer};
+    float* null_cache[1] = {nullptr};
+    const int position_one[1] = {1};
+    const int position_negative[1] = {-1};
+    const auto expect_error = [&](const float* k, const float* v,
+                                  float** k_caches, float** v_caches,
+                                  const int* positions, int batch, int kv_dim) {
+        CHECK(instinct::kernel::cuda::attention_kv_append(
+                  k, v, k_caches, v_caches, positions, batch, kv_dim) ==
+              Status::Error);
+    };
+    expect_error(nullptr, pointer, caches_one, caches_one, position_one, 1, 4);
+    expect_error(pointer, pointer, nullptr, caches_one, position_one, 1, 4);
+    expect_error(pointer, pointer, caches_one, nullptr, position_one, 1, 4);
+    expect_error(pointer, pointer, caches_one, caches_one, nullptr, 1, 4);
+    expect_error(pointer, pointer, null_cache, caches_one, position_one, 1, 4);
+    expect_error(pointer, pointer, caches_one, caches_one, position_negative, 1,
+                 4);
+    expect_error(pointer, pointer, caches_one, caches_one, position_one, 0, 4);
+    expect_error(pointer, pointer, caches_one, caches_one, position_one, 17, 4);
+    expect_error(pointer, pointer, caches_one, caches_one, position_one, 1, 0);
+}
+
 void check_attention() {
     instinct::test::DeviceBuffer device_q;
     instinct::test::DeviceBuffer device_k;
@@ -260,6 +338,7 @@ void check_attention() {
     }
     check_batch(false);
     check_batch(true);
+    check_kv_append();
 
     const float* pointer = static_cast<const float*>(device_q.data());
     float* out = static_cast<float*>(device_out.data());

@@ -49,4 +49,12 @@ Status attention_split_batch(const float* const* q, const float* const* k,
                              const int* splits, float* const* partials,
                              float* const* out, int batch, int heads,
                              int kv_heads, int head_dim);
+
+// Append the group's new KV rows: row `index` of k/v [batch, kv_dim] is copied
+// into k_caches[index]/v_caches[index] at token position positions[index]. One
+// launch replaces the 2*batch row copies a decode step would otherwise issue.
+// Synchronous; no caller scratch.
+Status attention_kv_append(const float* k, const float* v, float* const* k_caches,
+                           float* const* v_caches, const int* positions, int batch,
+                           int kv_dim);
 }  // namespace instinct::kernel::cuda

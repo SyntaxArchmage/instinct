@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace instinct::kernel::cuda {
 namespace {
@@ -233,6 +234,42 @@ __global__ void attention_combine_batch_kernel(AttentionPointers pointers,
                                pointers.out[sequence]);
 }
 
+// Group KV append: one block row per sequence, one thread per column (or
+// float4 for aligned rows). Caches and cursors ride in a by-value record so
+// the kernel never dereferences host arrays.
+struct KvAppendPointers {
+    float* k[kBatchKernelMax];
+    float* v[kBatchKernelMax];
+    int position[kBatchKernelMax];
+};
+
+template <bool Vector>
+__device__ __forceinline__ void copy_column(float* destination,
+                                            const float* source, int column) {
+    if constexpr (Vector) {
+        reinterpret_cast<float4*>(destination)[column] =
+            reinterpret_cast<const float4*>(source)[column];
+    } else {
+        destination[column] = source[column];
+    }
+}
+
+template <bool Vector>
+__global__ void kv_append_kernel(const float* __restrict__ k,
+                                 const float* __restrict__ v,
+                                 KvAppendPointers caches, int kv_dim) {
+    const int sequence = static_cast<int>(blockIdx.y);
+    const int column = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                       static_cast<int>(threadIdx.x);
+    const int width = Vector ? kv_dim / 4 : kv_dim;
+    if (column >= width) return;
+    const std::size_t source = static_cast<std::size_t>(sequence) * kv_dim;
+    const std::size_t destination =
+        static_cast<std::size_t>(caches.position[sequence]) * kv_dim;
+    copy_column<Vector>(caches.k[sequence] + destination, k + source, column);
+    copy_column<Vector>(caches.v[sequence] + destination, v + source, column);
+}
+
 bool valid_shape(int heads, int kv_heads, int head_dim) {
     return heads > 0 && kv_heads > 0 && heads % kv_heads == 0 && head_dim > 0;
 }
@@ -400,6 +437,42 @@ Status attention_split_batch(const float* const* q, const float* const* k,
     kSplitBatchLaunchers[values - 1](
         pointers, heads, kv_heads, max_splits, batch,
         warp_block_count(heads * max_splits), warp_block_count(heads));
+    return finish_launch();
+}
+
+Status attention_kv_append(const float* k, const float* v, float* const* k_caches,
+                           float* const* v_caches, const int* positions, int batch,
+                           int kv_dim) {
+    if (k == nullptr || v == nullptr || k_caches == nullptr ||
+        v_caches == nullptr || positions == nullptr || batch <= 0 ||
+        batch > kBatchKernelMax || kv_dim <= 0) {
+        return Status::Error;
+    }
+    KvAppendPointers caches{};
+    bool aligned = reinterpret_cast<std::uintptr_t>(k) % 16 == 0 &&
+                   reinterpret_cast<std::uintptr_t>(v) % 16 == 0;
+    for (int index = 0; index < batch; ++index) {
+        if (k_caches[index] == nullptr || v_caches[index] == nullptr ||
+            positions[index] < 0) {
+            return Status::Error;
+        }
+        aligned = aligned &&
+                  reinterpret_cast<std::uintptr_t>(k_caches[index]) % 16 == 0 &&
+                  reinterpret_cast<std::uintptr_t>(v_caches[index]) % 16 == 0;
+        caches.k[index] = k_caches[index];
+        caches.v[index] = v_caches[index];
+        caches.position[index] = positions[index];
+    }
+    if (kv_dim % 4 == 0 && aligned) {
+        const int vectors = kv_dim / 4;
+        kv_append_kernel<true>
+            <<<dim3(block_count(vectors), static_cast<unsigned>(batch)),
+               warp_threads(vectors)>>>(k, v, caches, kv_dim);
+    } else {
+        kv_append_kernel<false>
+            <<<dim3(block_count(kv_dim), static_cast<unsigned>(batch)),
+               warp_threads(kv_dim)>>>(k, v, caches, kv_dim);
+    }
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

@@ -209,7 +209,8 @@ attention 走 **multi-sequence 单 kernel**（grid `z=batch`，per-seq KV cache 
 （per-seq splits/partials），sigmoid gate 与 `wo` 都按 group 行。真实 27B batch vs
 single **四场景 bitwise**（短上下文；70+5 混合；70+255 的 4 vs 8 splits；8-wide
 mixed depth，最后一个 step 同时覆盖 full tile、split 分派与 Q5_K lane tile）。
-`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到 **2.29/2.57/3.04 req/s**（GDN
+`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到 **2.25–2.30 / 2.42–2.59 /
+2.84–3.04 req/s**（两次重复；GDN
 projections +16.6%，GDN core L2/RMS +5.9%，batched conv/scan +4.5%，attention
 q/k/v +0.4%，attention core +3.2%/+6.7%/+7.5%，output projections
 +0.9%/+0.0%/+3.2%）。masked tail 让 3/5/6/7-token group 的每个 weight row 只读
@@ -234,9 +235,15 @@ tile 保持无 guard；Q5_K 的 K-lane Tokens>1 instantiation 用 4 blocks/SM �
 8-token tail 对 3/5/6/7 的绝对收益尚未单独 benchmark（readout recipe 只覆盖
 2/4/8）。
 
-下一步：masked T=8 lane tile 与 spill 修复、KV row scatter（消掉 attention 每层
-2×B 次小 D2D copy）、rope 表的常驻 position 索引、split grid flatten（group 内
-split 档位不齐时消除空转 warp），然后重新评估 MLP/tensor-core。
+KV row append 现在是一层一次 scatter launch（`attention_kv_append`，per-seq cache
+指针与 position 用 by-value record 传参），替代每层 2×B 次小 `cudaMemcpyAsync`；
+它是 Phase 2 KV pool 之前的临时 seam：f16/q8 KV 或 block table 到来时推广成带
+dtype/stride 的 generic `scatter_rows`，不要把 KV 形状写进 C ABI；
+readout 在 recipe 内持平（launch 数收益被 memcpy 的异步 enqueue 掩盖）。下一轮：
+masked Q5_K lane instantiation 的 spill（ptxas：`<Q5_K,8,1,true>` 33 条循环内
+local op；可改 compile-time 宽度 3/5/6/7 或折中）、masked F32/Q4_1/Q8_0 tail 的
+5 blocks/SM occupancy、rope 表的常驻 position 索引、split grid flatten，然后重新
+评估 MLP/tensor-core。
 
 ### Phase 2 — prefill 与 KV
 
