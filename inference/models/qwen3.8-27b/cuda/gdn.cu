@@ -216,6 +216,74 @@ kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
     return defer.finish(status);
 }
 
+kc::Status gdn_core_batch(const Config& config, const DeviceGdnWeights& weights,
+                          DeviceGdnWorkspace* workspace,
+                          DeviceGdnState* const* states, const int* pasts,
+                          int batch) {
+    if (workspace == nullptr || states == nullptr || pasts == nullptr ||
+        batch <= 0) {
+        return kc::Status::Error;
+    }
+    const auto shape = gdn_state_shape(config);
+    if (!shape) return kc::Status::Error;
+    const GdnStateShape& dims = *shape;
+    if (!workspace->reserve(batch, dims.hidden, dims.conv_channels,
+                            dims.d_inner, dims.n_v_heads)) {
+        return kc::Status::Error;
+    }
+    float* qkv = static_cast<float*>(workspace->qkv.data());
+    float* convolved = static_cast<float*>(workspace->convolved.data());
+    float* gated = static_cast<float*>(workspace->gated.data());
+    float* beta = static_cast<float*>(workspace->beta.data());
+    float* alpha = static_cast<float*>(workspace->alpha.data());
+    float* o = static_cast<float*>(workspace->o.data());
+
+    kc::DeferSync defer;
+    // The conv ring and recurrent state are per sequence; the remaining
+    // row-wise norms have no cross-sequence term and run once over the group.
+    kc::Status status = kc::Status::Ok;
+    for (int index = 0; index < batch; ++index) {
+        const std::size_t qkv_offset =
+            static_cast<std::size_t>(index) * dims.conv_channels;
+        const std::size_t o_offset =
+            static_cast<std::size_t>(index) * dims.d_inner;
+        if (states[index] == nullptr) return kc::Status::Error;
+        status = kc::conv1d_silu(
+            qkv + qkv_offset,
+            static_cast<float*>(states[index]->window.data()),
+            static_cast<const float*>(weights.conv1d.data()), 1,
+            dims.conv_channels, dims.conv_kernel, pasts[index],
+            convolved + qkv_offset);
+        if (status != kc::Status::Ok) break;
+    }
+    if (status == kc::Status::Ok) {
+        status = kc::l2_normalize_heads(convolved, batch, 2 * dims.n_k_heads,
+                                        dims.head_k_dim, dims.conv_channels,
+                                        config.rms_epsilon);
+    }
+    for (int index = 0; status == kc::Status::Ok && index < batch; ++index) {
+        const std::size_t qkv_offset =
+            static_cast<std::size_t>(index) * dims.conv_channels;
+        const std::size_t o_offset =
+            static_cast<std::size_t>(index) * dims.d_inner;
+        const std::size_t head_offset =
+            static_cast<std::size_t>(index) * dims.n_v_heads;
+        status = kc::gdn_scan(
+            static_cast<float*>(states[index]->recurrent.data()),
+            convolved + qkv_offset, convolved + qkv_offset + dims.q_dim,
+            convolved + qkv_offset + 2 * dims.q_dim, alpha + head_offset,
+            beta + head_offset, 1, dims.n_v_heads, dims.n_k_heads,
+            dims.head_k_dim, dims.head_v_dim, dims.conv_channels,
+            dims.conv_channels, dims.d_inner, o + o_offset);
+    }
+    if (status == kc::Status::Ok) {
+        status = kc::rms_norm_silu_mul(
+            o, static_cast<const float*>(weights.ssm_norm.data()), gated,
+            batch * dims.n_v_heads, dims.head_v_dim, config.rms_epsilon, o);
+    }
+    return defer.finish(status);
+}
+
 kc::Status gdn_out(const Config& config, const DeviceGdnWeights& weights,
                    const float* o, int seq, const float* x, float* out) {
     if (o == nullptr || x == nullptr || out == nullptr || seq <= 0) {

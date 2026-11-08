@@ -200,14 +200,17 @@ ulp 级差异，足以让 greedy argmax 翻转。把 `ssm_out` 改回 per-seq �
 projection + per-seq core/out 在 block 和 full model 上都恢复 **bitwise**。
 
 **当前已启用**：`decode_batch` 对 48 个 GDN 层的四个 projection 做 group 批量
-（`gdn_project(seq=B)`），conv/scan 与 `ssm_out` 保持 per-seq；MLP 批量；16 个
-full-attention 层的 **q/k/v projection** 也做 group 批量（`attention_project`），
-RoPE/attention/gate 与输出投影保持 per-seq。真实 27B batch vs single bitwise。
-`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到 **2.10/2.26/2.54 req/s**
-（GDN projections c=8 +16.6%，attention q/k/v 再 +0.4%）。attention 的 q/k/v
-权重占比在 c=8 很小，下一步的大头是 **per-sequence 的 attention/GDN core**（RoPE/
-attention/scan）与 **output projections**（需要 batched `linear_residual` 对实际值
-bitwise，才能把 `ssm_out`/`wo` 也批量掉）。
+（`gdn_project(seq=B)`），conv/scan 与 `ssm_out` 保持 per-seq；GDN core 的
+**L2/RMS 已经按 group 行批量**（`gdn_core_batch`，per-seq state pointer + past
+数组），只剩 conv1d/gdn_scan 和 `ssm_out` per-seq；MLP 批量；16 个 full-attention
+层的 q/k/v projection 也批量，RoPE/attention/gate 与输出投影 per-seq。真实 27B
+batch vs single bitwise。`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到
+**2.12/2.30/2.69 req/s**（GDN projections +16.6%，GDN core L2/RMS +5.9%，
+attention q/k/v +0.4%）。对照 llama.cpp 同一 recipe 的 leverage
+1.49/1.92/2.19×，当前 instinct 是 **1.06/1.15/1.35×**；下一步的大头是
+**batched conv1d/gdn_scan**（per-seq window/recurrent pointer 数组），再 batch
+attention core；output projections 需要 batched `linear_residual` 对实际值
+bitwise 后才能批量。
 
 ### Phase 2 — prefill 与 KV
 

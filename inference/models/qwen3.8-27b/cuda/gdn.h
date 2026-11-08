@@ -69,6 +69,15 @@ instinct::kernel::cuda::Status gdn_core(
     const float* gated, const float* beta, const float* alpha, int seq,
     int past, DeviceGdnState* state, DeviceGdnWorkspace* workspace, float* o);
 
+// Group core: the conv/scan still run per sequence (their window/recurrent
+// state is per sequence), but L2-norm and gated RMS run once over the batch
+// rows. `workspace` holds the group projections and receives convolved/o;
+// `states[i]`/`pasts[i]` belong to sequence i.
+instinct::kernel::cuda::Status gdn_core_batch(
+    const Config& config, const DeviceGdnWeights& weights,
+    DeviceGdnWorkspace* workspace, DeviceGdnState* const* states,
+    const int* pasts, int batch);
+
 // Output projection + residual: [seq, d_inner] -> [seq, hidden], adding x.
 instinct::kernel::cuda::Status gdn_out(
     const Config& config, const DeviceGdnWeights& weights, const float* o,

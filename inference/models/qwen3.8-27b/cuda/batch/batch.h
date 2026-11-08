@@ -7,6 +7,7 @@
 #include "runtime/cuda/device_buffer.h"
 
 #include <cstdint>
+#include <vector>
 
 namespace instinct::models::qwen38::cuda {
 
@@ -30,6 +31,9 @@ struct DeviceBatchState {
     // GDN row-wise projections for the whole group; the recurrent core and
     // ssm_out stay per sequence so greedy parity is preserved.
     DeviceGdnWorkspace gdn_workspace;
+    // Per-layer state pointers and the run-wide past cursors for gdn_core_batch.
+    std::vector<DeviceGdnState*> gdn_states;
+    std::vector<int> gdn_pasts;
     // Full-attention q/k/v projections for the group; the RoPE/attention core
     // and output projection stay per sequence.
     DeviceAttentionWorkspace attention_workspace;

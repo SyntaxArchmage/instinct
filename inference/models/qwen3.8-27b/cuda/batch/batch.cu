@@ -91,6 +91,12 @@ bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,
 
     std::optional<GdnStateShape> gdn_shape;
     std::optional<AttentionGeometry> attention_shape;
+    scratch->gdn_states.resize(static_cast<std::size_t>(batch));
+    scratch->gdn_pasts.resize(static_cast<std::size_t>(batch));
+    for (int index = 0; index < batch; ++index) {
+        scratch->gdn_pasts[static_cast<std::size_t>(index)] =
+            states[index]->length;
+    }
     for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
         if (layers_[layer].attention.has_value()) {
             if (!attention_shape) {
@@ -168,8 +174,9 @@ bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,
             }
         } else {
             // The four GDN projections are row-wise and bitwise across the
-            // group; the recurrent core and ssm_out stay per sequence (their
-            // batched forms change token parity).
+            // group; conv/scan and ssm_out stay per sequence (their batched
+            // forms change token parity). L2/RMS have no cross-sequence term
+            // and run once over the group rows.
             if (!gdn_shape) {
                 gdn_shape = gdn_state_shape(config_);
                 if (!gdn_shape) return fail_batch("invalid GDN shape");
@@ -181,32 +188,23 @@ bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,
                 return fail_batch("gdn project layer " +
                                   std::to_string(layer) + " failed");
             }
-            const float* qkv =
-                static_cast<const float*>(scratch->gdn_workspace.qkv.data());
-            const float* gated =
-                static_cast<const float*>(scratch->gdn_workspace.gated.data());
-            const float* beta =
-                static_cast<const float*>(scratch->gdn_workspace.beta.data());
-            const float* alpha =
-                static_cast<const float*>(scratch->gdn_workspace.alpha.data());
+            std::vector<DeviceGdnState*>& gdn_states = scratch->gdn_states;
+            for (int index = 0; index < batch; ++index) {
+                gdn_states[static_cast<std::size_t>(index)] =
+                    &states[index]->layers[layer].gdn;
+            }
+            status = gdn_core_batch(config_, *layers_[layer].gdn,
+                                    &scratch->gdn_workspace,
+                                    gdn_states.data(),
+                                    scratch->gdn_pasts.data(), batch);
+            if (status != kc::Status::Ok) {
+                return fail_batch("gdn core layer " +
+                                  std::to_string(layer) + " failed");
+            }
             float* o_batch =
                 static_cast<float*>(scratch->gdn_workspace.o.data());
             for (int index = 0; index < batch; ++index) {
                 DeviceModelState* state = states[index];
-                status = gdn_core(
-                    config_, *layers_[layer].gdn,
-                    qkv + static_cast<std::size_t>(index) * gdn.conv_channels,
-                    gated + static_cast<std::size_t>(index) * gdn.d_inner,
-                    beta + static_cast<std::size_t>(index) * gdn.n_v_heads,
-                    alpha + static_cast<std::size_t>(index) * gdn.n_v_heads,
-                    1, state->length, &state->layers[layer].gdn,
-                    &state->gdn_workspace,
-                    o_batch + static_cast<std::size_t>(index) * gdn.d_inner);
-                if (status != kc::Status::Ok) {
-                    return fail_batch("gdn core layer " +
-                                      std::to_string(layer) + " sequence " +
-                                      std::to_string(index) + " failed");
-                }
                 status = gdn_out(
                     config_, *layers_[layer].gdn,
                     o_batch + static_cast<std::size_t>(index) * gdn.d_inner, 1,
