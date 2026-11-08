@@ -308,6 +308,12 @@ void check_batch(bool split) {
         CHECK(instinct::kernel::cuda::attention_split_batch(
                   q_one, k_one, v_one, len_one, splits_one, out_one, out_one, 1,
                   1, 1, 33) == Status::Unsupported);
+        // The split kernel stages K/V with 16-byte cp.async copies.
+        const float* k_misaligned[1] = {reinterpret_cast<const float*>(
+            reinterpret_cast<const char*>(pointer) + 4)};
+        CHECK(instinct::kernel::cuda::attention_split_batch(
+                  q_one, k_misaligned, v_one, len_one, splits_one, out_one,
+                  out_one, 1, 1, 1, 32) == Status::Unsupported);
     } else {
         CHECK(instinct::kernel::cuda::attention_batch(
                   nullptr, k_one, v_one, len_one, out_one, 1, 1, 1, 32) ==

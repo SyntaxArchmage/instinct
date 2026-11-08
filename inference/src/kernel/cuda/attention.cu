@@ -4,6 +4,7 @@
 #include "launch.cuh"
 #include "reduction.cuh"
 
+#include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -12,6 +13,14 @@
 namespace instinct::kernel::cuda {
 namespace {
 constexpr float kLog2E = 1.4426950408889634f;
+// The split kernel's block shape. The warps of a block own private K/V tiles
+// and are register-bound, so a narrow block lets the register file hold more of
+// them: 4 warps keeps the 128-register footprint at the same 16 warps/SM and
+// lets a lower footprint reach 20.
+constexpr int kSplitWarpsPerBlock = 4;
+constexpr int split_block_count(int warps) {
+    return (warps + kSplitWarpsPerBlock - 1) / kSplitWarpsPerBlock;
+}
 
 // Loads this lane's Values-element span at `offset` out of `base`.
 template <int Values>
@@ -65,6 +74,34 @@ __device__ __forceinline__ void softmax_update(float score,
     }
 }
 
+// One key's contribution to every head of the unit: all dots are reduced
+// before any softmax update, so nvcc pipelines the independent shuffle chains
+// into one block instead of serializing H dependent 5-step reductions. The
+// register and the cp.async paths both call this, which keeps their per-key
+// arithmetic bitwise-identical.
+template <int Values, int HeadsPerWarp>
+__device__ __forceinline__ void attend_key_update(
+    const float (&q_values)[HeadsPerWarp][Values],
+    const float (&current_k)[Values], const float (&current_v)[Values],
+    float (&acc)[HeadsPerWarp][Values],
+    float (&running_max)[HeadsPerWarp], float (&running_sum)[HeadsPerWarp]) {
+    float scores[HeadsPerWarp];
+#pragma unroll
+    for (int h = 0; h < HeadsPerWarp; ++h) {
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < Values; ++i) {
+            dot += q_values[h][i] * current_k[i];
+        }
+        scores[h] = warp_sum(dot);
+    }
+#pragma unroll
+    for (int h = 0; h < HeadsPerWarp; ++h) {
+        softmax_update<Values>(scores[h], current_v, acc[h], running_max[h],
+                               running_sum[h]);
+    }
+}
+
 // Online softmax over keys [begin, end) for a warp's HeadsPerWarp q-heads.
 // Each lane owns Values value positions and every head of the warp reads the
 // same K/V; q is pre-scaled by 1/sqrt(d)*log2(e), so scores and the running
@@ -98,24 +135,8 @@ __device__ __forceinline__ void attend_range(
             load_span<Values>(k, lane, offset + span, next_k);
             load_span<Values>(v, lane, offset + span, next_v);
         }
-        // Reduce every head's dot product before any update: the shuffle
-        // chains are independent, and nvcc pipelines them into one block
-        // instead of serializing H dependent 5-step reductions.
-        float scores[HeadsPerWarp];
-#pragma unroll
-        for (int h = 0; h < HeadsPerWarp; ++h) {
-            float dot = 0.0f;
-#pragma unroll
-            for (int i = 0; i < Values; ++i) {
-                dot += q_values[h][i] * current_k[i];
-            }
-            scores[h] = warp_sum(dot);
-        }
-#pragma unroll
-        for (int h = 0; h < HeadsPerWarp; ++h) {
-            softmax_update<Values>(scores[h], current_v, acc[h],
-                                   running_max[h], running_sum[h]);
-        }
+        attend_key_update<Values, HeadsPerWarp>(q_values, current_k, current_v,
+                                                acc, running_max, running_sum);
         if (has_next) {
 #pragma unroll
             for (int i = 0; i < Values; ++i) {
@@ -124,6 +145,82 @@ __device__ __forceinline__ void attend_range(
             }
             offset += span;
         }
+    }
+}
+
+// Copies one key's K and V rows (kHeadDim floats each) into the warp's private
+// shared tile with cp.async: 16 bytes per lane, one group per key. The rows are
+// staged without touching registers, which is what keeps the register footprint
+// (and the occupancy floor) below the in-register prefetch. Callers guarantee
+// 16-byte aligned k/v pointers, and every row offset is a multiple of head_dim
+// (>= 32 floats), so all source and tile addresses are 16-byte aligned.
+template <int Values>
+__device__ __forceinline__ void stage_key_async(const float* k, const float* v,
+                                                std::size_t offset,
+                                                float* staged) {
+    constexpr int kHeadDim = Values * 32;
+    float* staged_k = staged;
+    float* staged_v = staged + kHeadDim;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    for (int base = lane * 4; base < kHeadDim; base += 128) {
+        __pipeline_memcpy_async(staged_k + base, k + offset + base, 16);
+        __pipeline_memcpy_async(staged_v + base, v + offset + base, 16);
+    }
+}
+
+// attend_range over a private double-buffered shared tile: each warp stages its
+// own K/V key stream with cp.async, so no register holds the next key and no
+// block barrier is needed. The buffers are warp-private, so __syncwarp is
+// enough: it publishes one lane's completed copies to the others, and it orders
+// the refill of a slot after every lane has read it. The per-head arithmetic and
+// its order are attend_range's, so the two are bitwise interchangeable.
+template <int Values, int HeadsPerWarp>
+__device__ __forceinline__ void attend_range_async(
+    const float (&q_values)[HeadsPerWarp][Values], const float* k, const float* v,
+    int kv_head, int kv_heads, int begin, int end, float* stage,
+    float (&acc)[HeadsPerWarp][Values],
+    float (&running_max)[HeadsPerWarp], float (&running_sum)[HeadsPerWarp]) {
+    constexpr int kHeadDim = Values * 32;
+    constexpr int kTile = 2 * kHeadDim;  // k then v of one key
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const std::size_t span = static_cast<std::size_t>(kv_heads) * kHeadDim;
+    std::size_t offset =
+        static_cast<std::size_t>(begin) * span + kv_head * kHeadDim;
+    if (begin >= end) return;
+    stage_key_async<Values>(k, v, offset, stage);
+    __pipeline_commit();
+    if (begin + 1 < end) {
+        stage_key_async<Values>(k, v, offset + span, stage + kTile);
+    }
+    __pipeline_commit();
+    for (int j = begin; j < end; ++j) {
+        const int slot = (j - begin) & 1;
+        // The newest group is the key after this one, so allowing one group in
+        // flight completes exactly this key's copies.
+        __pipeline_wait_prior(1);
+        __syncwarp();
+        const float* tile_k = stage + slot * kTile;
+        const float* tile_v = tile_k + kHeadDim;
+        float current_k[Values];
+        float current_v[Values];
+#pragma unroll
+        for (int i = 0; i < Values; ++i) {
+            current_k[i] = tile_k[lane + 32 * i];
+            current_v[i] = tile_v[lane + 32 * i];
+        }
+        // Every lane has read the slot before any lane refills it: cp.async
+        // stores land without regard to the other lanes' program order, so the
+        // barrier (not the issue order) is what keeps the read safe.
+        __syncwarp();
+        // Refill the slot just consumed with the key two ahead; the commit is
+        // unconditional so every iteration adds exactly one group.
+        if (j + 2 < end) {
+            stage_key_async<Values>(k, v, offset + 2 * span, stage + slot * kTile);
+        }
+        __pipeline_commit();
+        attend_key_update<Values, HeadsPerWarp>(q_values, current_k, current_v,
+                                                acc, running_max, running_sum);
+        offset += span;
     }
 }
 
@@ -227,10 +324,12 @@ __device__ __forceinline__ void store_split_partial(float* partials, int head,
 // with (max, sum) in the trailing stats block of `partials`. The unit is
 // HeadsPerWarp adjacent q-heads of one kv_head; all of them share the K/V
 // range, and each writes its own (head, split) slot in the single-head layout.
+// `stage` is this warp's private K/V tile (see attend_range_async).
 template <int Values, int HeadsPerWarp>
 __device__ __forceinline__ void attend_split_heads(
     const float* q, const float* k, const float* v, int head_base, int heads,
-    int kv_heads, int splits, int split, int kv_len, float* partials) {
+    int kv_heads, int splits, int split, int kv_len, float* partials,
+    float* stage) {
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
     const int kv_head = head_base / (heads / kv_heads);
@@ -254,8 +353,9 @@ __device__ __forceinline__ void attend_split_heads(
         running_max[h] = -INFINITY;
         running_sum[h] = 0.0f;
     }
-    attend_range<Values, HeadsPerWarp>(q_values, k, v, kv_head, kv_heads, begin,
-                                       end, acc, running_max, running_sum);
+    attend_range_async<Values, HeadsPerWarp>(q_values, k, v, kv_head, kv_heads,
+                                             begin, end, stage, acc, running_max,
+                                             running_sum);
 #pragma unroll
     for (int h = 0; h < HeadsPerWarp; ++h) {
         store_split_partial<Values>(partials, head_base + h, heads, splits,
@@ -300,12 +400,19 @@ __device__ __forceinline__ void combine_split_head(const float* partials, int he
 
 // Group split-KV decode: one flat grid over all (sequence, warp unit, split)
 // warps; a unit is HeadsPerWarp adjacent heads of one kv_head, so sequence i
-// owns (heads/HeadsPerWarp)*splits[i] consecutive warps.
+// owns (heads/HeadsPerWarp)*splits[i] consecutive warps. Each warp owns one
+// private K/V tile, and the launch is kSplitWarpsPerBlock wide so the smaller
+// register footprint can turn into resident warps (see the launcher).
 template <int Values, int HeadsPerWarp>
 __global__ void attention_split_batch_kernel(AttentionPointers pointers, int heads,
                                              int kv_heads, int total_warps) {
+    // Two keys in flight per warp, K and V rows for each; see
+    // attend_range_async.
+    constexpr int kStageFloats = 2 * 2 * Values * 32;
+    __shared__ __align__(16) float stage[kSplitWarpsPerBlock][kStageFloats];
     const int warp = threadIdx.x >> 5;
-    const int warp_id = static_cast<int>(blockIdx.x) * kMaxWarps + warp;
+    const int warp_id =
+        static_cast<int>(blockIdx.x) * kSplitWarpsPerBlock + warp;
     if (warp_id >= total_warps) return;
     // Strip whole sequences off the front; warp_id < sum(units*splits)
     // guarantees the loop terminates.
@@ -327,7 +434,7 @@ __global__ void attention_split_batch_kernel(AttentionPointers pointers, int hea
     attend_split_heads<Values, HeadsPerWarp>(
         pointers.q[sequence], pointers.k[sequence], pointers.v[sequence],
         head_base, heads, kv_heads, splits, split, pointers.kv_len[sequence],
-        pointers.partials[sequence]);
+        pointers.partials[sequence], &stage[warp][0]);
 }
 
 template <int Values>
@@ -426,8 +533,8 @@ void launch_attention_split_batch(AttentionPointers pointers, int heads,
                                   int kv_heads, int batch, int total_warps,
                                   int split_blocks, int combine_blocks) {
     attention_split_batch_kernel<Values, HeadsPerWarp>
-        <<<dim3(split_blocks, 1, 1), kMaxBlockThreads>>>(pointers, heads,
-                                                         kv_heads, total_warps);
+        <<<dim3(split_blocks, 1, 1), 32 * kSplitWarpsPerBlock>>>(
+            pointers, heads, kv_heads, total_warps);
     attention_combine_batch_kernel<Values>
         <<<dim3(combine_blocks, 1, batch), kMaxBlockThreads>>>(pointers, heads);
 }
@@ -532,6 +639,12 @@ Status attention_split_batch(const float* const* q, const float* const* k,
             kv_len[index] <= 0 || splits[index] <= 0) {
             return Status::Error;
         }
+        // The split kernel stages each warp's K/V rows with 16-byte cp.async
+        // copies; every row base inherits this alignment.
+        if (reinterpret_cast<std::uintptr_t>(k[index]) % 16 != 0 ||
+            reinterpret_cast<std::uintptr_t>(v[index]) % 16 != 0) {
+            return Status::Unsupported;
+        }
         pointers.q[index] = q[index];
         pointers.k[index] = k[index];
         pointers.v[index] = v[index];
@@ -550,7 +663,7 @@ Status attention_split_batch(const float* const* q, const float* const* k,
         heads, kv_heads, total_warps, min_splits);
     const int warps = static_cast<int>(total_warps / heads_per_warp);
     kSplitTierLaunchers[heads_per_warp - 1][values - 1](
-        pointers, heads, kv_heads, batch, warps, warp_block_count(warps),
+        pointers, heads, kv_heads, batch, warps, split_block_count(warps),
         warp_block_count(heads));
     return finish_launch();
 }

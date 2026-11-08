@@ -527,6 +527,26 @@ trig/H2D 全部删除。同步返回。
   K/V staging tile：把 K/V chunk 搬进 shared 需要 per-key barrier、24 q-heads 的
   LSU 工作翻倍，pinned 行 +76%；去掉 tile、只留 dedup 的探针只有 ~3%，说明这一行
   是 warp-latency bound 而非 K/V-bandwidth bound，别再按“省 K/V 带宽”加 tile。
+  **deep split 路径的 per-warp cp.async K/V pipeline（2026-11-09）**：G=3 的
+  register 预算是 128（54 head-state + 32 K/V prefetch + 寻址），128×256 恰好把
+  kernel 钉在 2 blocks/SM = 16 warps/SM，而这一行是延迟受限、收益随 warps/SM 走
+  （G=6 把 warps/SM 降到 8 就丢了 13.5%，尽管 K/V 流量减半）。现在每个 warp 把自己的
+  K/V 流搬进**私有**的 double-buffered shared tile，用 16-byte cp.async 逐 key 填充
+  （每 key 一个 group、`__pipeline_wait_prior(1)` + `__syncwarp()`；没有跨 warp 共享、
+  没有 `__syncthreads`，与上面被否决的 dedup tile 是两回事），per-head 运算顺序与
+  `attend_range` 完全一致，所以仍 bitwise。register 128 → **96**、无 spill，block 形状
+  从 8 warp 改成 4 warp，于是 5 CTAs/SM = **20 warps/SM**（ncu 对
+  `attention_split_batch_kernel<8, 3>` 的实测：96 registers/thread、register 限
+  5 blocks 而 shared 限 7 blocks、grid 2048×128）。实测（idle GPU 1，同 session A/B，
+  各两次）：unique-KV
+  32K/64/b8 **1355.0/1354.8 → 1199.7/1199.0 µs（-11.5%）**、16K 716.6 → 626.7/629.2
+  （-12.5%）、8K 391.9 → 347.5/345.7（-11.4%），shared-KV 32K 993 → 758 µs；无回退行。
+  同一份 pipeline 也服务 G=1/G=2 的 split 档（batch/prefill kernel 仍用寄存器预取，
+  shallow 行不受影响）。代价是 k/v 必须 16-byte 对齐（split kernel 用 16-byte
+  cp.async，`attention_split_batch` 对未对齐指针 fail closed 回 `Unsupported`；
+  device 分配的 KV cache 天然满足）。serving readout 分辨不出这个 kernel 收益：
+  `deep` 的 decode 59.7 t/s、`deep-8k` 的 34.2 t/s 与之前同一噪声带（1K/8K 的 decode
+  step 由 projection 主导），所以证据是本节的 kernel 台架 A/B。
   **部署格的 real-weight parity（2026-11-09）**：上面那些 crossing 都是 pattern 数据，
   真实权重此前最深只到一层 seq=2 prefill 加 1 个 append/decode。
   `models.cuda_real_attention` 现在补上部署格本身：8 条 sequence、8191 行

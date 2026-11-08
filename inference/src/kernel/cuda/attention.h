@@ -37,6 +37,9 @@ constexpr std::size_t attention_split_scratch(int heads, int splits, int head_di
 // bitwise parity is verified by test_cuda_attention. `single_head_warps` is
 // heads * sum(splits) and `min_splits` the smallest split count over the deep
 // group; the split counts are the model's ladder, not this header's.
+// The split kernel stages every warp's K/V stream through a private shared tile
+// with 16-byte cp.async copies, so k/v must be 16-byte aligned (device
+// allocations are); a misaligned cache fails closed with Unsupported.
 constexpr int kAttentionPairMinWarps = 768;
 constexpr int kAttentionTripleMinWarps = 4096;
 constexpr int kAttentionTripleMinSequenceWarps = 512;
