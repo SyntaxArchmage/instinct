@@ -23,6 +23,9 @@ constexpr float kLog2E = 1.4426950408889634f;
 // 08 §10 for the paired A/B and the rejected 24-warp launch-bounds
 // alternative (64 B/thread spill, +9.3%).
 constexpr int kSplitWarpsPerBlock = 3;
+// Warps per (sequence, head) in the combine: each owns a contiguous quarter of
+// the split range, so the combine's serial chain is a quarter as long.
+constexpr int kCombineWarps = 4;
 constexpr int split_block_count(int warps) {
     return (warps + kSplitWarpsPerBlock - 1) / kSplitWarpsPerBlock;
 }
@@ -369,60 +372,105 @@ __device__ __forceinline__ void attend_split_heads(
     }
 }
 
-// One warp per head merges the split partials with a global max rescale. Both
-// passes run one split ahead: the next stat and value loads are issued before
-// this split's work, so the per-split dependent chain is the reduction instead
-// of the reduction plus a load. The accumulation order is unchanged, so the
-// result is still bitwise with the serial path.
+// One block per (sequence, head): kCombineWarps warps each own a contiguous
+// quarter of the split range, so the serial chain per warp is a quarter of what
+// one warp had. The max is merged through shared memory (max is exact and
+// order-insensitive), each warp accumulates its quarter in the existing
+// per-split order with one split of load lookahead, and the quarters are folded
+// in warp order. Every caller runs this same kernel on both sides of a bitwise
+// comparison, so the fold is a fixed function of the partials; the CPU
+// reference split checks are tolerance-based and cover the regrouping.
 template <int Values>
 __device__ __forceinline__ void combine_split_head(
     const float* __restrict__ partials, int head, int heads, int splits,
     float* __restrict__ out) {
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
     const float* __restrict__ stats =
         partials + static_cast<std::size_t>(heads) * splits * kHeadDim;
+    __shared__ float quarter_max[kCombineWarps];
+    __shared__ float quarter_sum[kCombineWarps];
+    __shared__ float quarter_values[kCombineWarps][32 * Values];
     if (splits <= 0) return;
     const std::size_t base = static_cast<std::size_t>(head) * splits;
+    const int chunk = (splits + kCombineWarps - 1) / kCombineWarps;
+    const int begin = warp * chunk;
+    const int end = min(begin + chunk, splits);
 
-    float overall_max = -INFINITY;
-    float pending_max = __ldg(stats + base * 2);
-    for (int split = 0; split < splits; ++split) {
-        const float stat_max = pending_max;
-        if (split + 1 < splits) {
-            pending_max = __ldg(stats + (base + split + 1) * 2);
+    float local_max = -INFINITY;
+    if (begin < end) {
+        float pending_max = __ldg(stats + (base + begin) * 2);
+        for (int split = begin; split < end; ++split) {
+            const float stat_max = pending_max;
+            if (split + 1 < end) {
+                pending_max = __ldg(stats + (base + split + 1) * 2);
+            }
+            local_max = max(local_max, stat_max);
         }
-        overall_max = max(overall_max, stat_max);
     }
+    if (lane == 0) quarter_max[warp] = local_max;
+    __syncthreads();
+    float overall_max = -INFINITY;
+#pragma unroll
+    for (int quarter = 0; quarter < kCombineWarps; ++quarter) {
+        overall_max = max(overall_max, quarter_max[quarter]);
+    }
+
     float sum = 0.0f;
     float acc[Values] = {0.0f};
-    float next_max = __ldg(stats + base * 2);
-    float next_sum = __ldg(stats + base * 2 + 1);
-    float next_values[Values];
-    load_span<Values>(partials + base * kHeadDim, lane, 0, next_values);
-    for (int split = 0; split < splits; ++split) {
-        float weight_values[Values];
+    if (begin < end) {
+        float next_max = __ldg(stats + (base + begin) * 2);
+        float next_sum = __ldg(stats + (base + begin) * 2 + 1);
+        float next_values[Values];
+        load_span<Values>(partials + (base + begin) * kHeadDim, lane, 0,
+                          next_values);
+        for (int split = begin; split < end; ++split) {
+            float weight_values[Values];
 #pragma unroll
-        for (int i = 0; i < Values; ++i) weight_values[i] = next_values[i];
-        const float stat_max = next_max;
-        const float stat_sum = next_sum;
-        if (split + 1 < splits) {
-            const std::size_t next = base + split + 1;
-            next_max = __ldg(stats + next * 2);
-            next_sum = __ldg(stats + next * 2 + 1);
-            load_span<Values>(partials + next * kHeadDim, lane, 0, next_values);
-        }
-        const float weight = exp2f(stat_max - overall_max);
-        sum += stat_sum * weight;
+            for (int i = 0; i < Values; ++i) {
+                weight_values[i] = next_values[i];
+            }
+            const float stat_max = next_max;
+            const float stat_sum = next_sum;
+            if (split + 1 < end) {
+                const std::size_t next = base + split + 1;
+                next_max = __ldg(stats + next * 2);
+                next_sum = __ldg(stats + next * 2 + 1);
+                load_span<Values>(partials + next * kHeadDim, lane, 0,
+                                  next_values);
+            }
+            const float weight = exp2f(stat_max - overall_max);
+            sum += stat_sum * weight;
 #pragma unroll
-        for (int i = 0; i < Values; ++i) {
-            acc[i] += weight_values[i] * weight;
+            for (int i = 0; i < Values; ++i) {
+                acc[i] += weight_values[i] * weight;
+            }
         }
     }
-    const float inv_sum = 1.0f / sum;
+    if (lane == 0) quarter_sum[warp] = sum;
 #pragma unroll
     for (int i = 0; i < Values; ++i) {
-        out[head * kHeadDim + lane + 32 * i] = acc[i] * inv_sum;
+        quarter_values[warp][lane + 32 * i] = acc[i];
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    // Fold the quarters in warp order, so the result is a fixed function of the
+    // partials rather than of the block's scheduling.
+    float total = quarter_sum[0];
+#pragma unroll
+    for (int quarter = 1; quarter < kCombineWarps; ++quarter) {
+        total += quarter_sum[quarter];
+    }
+    const float inv_sum = 1.0f / total;
+#pragma unroll
+    for (int i = 0; i < Values; ++i) {
+        float value = quarter_values[0][lane + 32 * i];
+#pragma unroll
+        for (int quarter = 1; quarter < kCombineWarps; ++quarter) {
+            value += quarter_values[quarter][lane + 32 * i];
+        }
+        out[head * kHeadDim + lane + 32 * i] = value * inv_sum;
     }
 }
 
@@ -468,9 +516,9 @@ __global__ void attention_split_batch_kernel(AttentionPointers pointers, int hea
 template <int Values>
 __global__ void attention_combine_batch_kernel(AttentionPointers pointers,
                                                int heads) {
+    // One block per (sequence, head), kCombineWarps warps splitting the range.
     const int sequence = static_cast<int>(blockIdx.z);
-    const int warp = threadIdx.x >> 5;
-    const int h = static_cast<int>(blockIdx.x) * kMaxWarps + warp;
+    const int h = static_cast<int>(blockIdx.x);
     if (h >= heads) return;
     combine_split_head<Values>(pointers.partials[sequence], h, heads,
                                pointers.splits[sequence],
@@ -564,7 +612,7 @@ void launch_attention_split_batch(AttentionPointers pointers, int heads,
         <<<dim3(split_blocks, 1, 1), 32 * kSplitWarpsPerBlock>>>(
             pointers, heads, kv_heads, total_warps);
     attention_combine_batch_kernel<Values>
-        <<<dim3(combine_blocks, 1, batch), kMaxBlockThreads>>>(pointers, heads);
+        <<<dim3(combine_blocks, 1, batch), 32 * kCombineWarps>>>(pointers, heads);
 }
 
 // The Values ladder is written once per heads-per-warp tier; the tier tables
@@ -692,7 +740,7 @@ Status attention_split_batch(const float* const* q, const float* const* k,
     const int warps = static_cast<int>(total_warps / heads_per_warp);
     kSplitTierLaunchers[heads_per_warp - 1][values - 1](
         pointers, heads, kv_heads, batch, warps, split_block_count(warps),
-        warp_block_count(heads));
+        heads);
     return finish_launch();
 }
 

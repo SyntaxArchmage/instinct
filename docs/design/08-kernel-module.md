@@ -573,6 +573,19 @@ trig/H2D 全部删除。同步返回。
   可走的两条路（都保持累加序 ⇒ bitwise 不变）：把每条 head 拆给两个 warp（串行
   深度减半、warp 数 384），或比“提前一 split”更深的预取（combine 没有寄存器压力
   可花）。
+  **combine 的 4-warp 分块（2026-11-09）**：上一段证明 combine 是**链受限**而非带宽/
+  占用率受限（64 步依赖链，每个 split 一次 `exp2f` + 8 个累加 FMA 压在 partials load
+  之后），且加 SM 无用。现在改成**一个 128-thread block 管一个 (sequence, head)**、
+  `kCombineWarps = 4` 个 warp 各拥有连续的 1/4 split 区间：max 通过 shared 合并
+  （max 精确、与顺序无关），每个 warp 在自己 1/4 内按原有 per-split 顺序累加（仍带
+  一 split 的取数提前量），最后四个 (sum, acc) 按 warp 序折叠并由 warp 0 写出。所有
+  bitwise 契约两侧跑的是同一个 kernel，所以折叠在一个固定函数下（CPU 容差的 split
+  检查覆盖重新分组）。实测（idle GPU 1，3 轮 interleaved A/B，每次跑前确认无
+  compute apps）：combine 自身 `gpu__time_duration` **11.49/10.85 → 7.23/7.10 µs**；
+  端到端 unique-KV 8K/64/b8（部署 deep-8k 格）**336.8 → 313.9 µs（-6.8%）**、
+  16K 621.1 → 596.0（-4.0%）、32K 1187.4 → 1166.7（-2.1%），三条都省下约
+  **24 µs 的同一绝对量**——即这笔 depth-independent 成本被削掉了约三分之一（端到端
+  收益大于 combine 自身时长差，说明旧几何下它在 split 尾部之后的排空也不便宜）。
   **split kernel 的 block 宽度（2026-11-09）**：私有的 per-warp K/V tile 让每个
   warp 的 register 足迹固定为 96，于是 block 宽度决定这 2048/96 = 21.3 warp 的
   register 尾巴能吃到多少。4 warp/block × 5 CTAs = 20 warps/SM；改成 3 warp 后，
