@@ -441,6 +441,15 @@ trig/H2D 全部删除。同步返回。
   更慢，留到 token 维度并行化时再评估。`test_cuda_gdn_step` 覆盖
   partial block、partial column group、grouped key heads、value_dim cap 与 27B 形状
   （48 value / 16 key heads，128×128），同时对比 state 与 out（atol/rtol 1e-5）。
+  **batch scan 的 state cell 缓存（2026-11-08）**：delta-rule 必须先算完 dot 再更新
+  cell，两遍都读 state；把每 lane 的 `key_dim/kChunks` 个 cell（27B：32）保留在
+  每 lane 的数组里，第二遍不再读 state。算术顺序不变（`delta_cell` 由
+  serial/batch 共用），batch-vs-single 仍逐位。同 27B 形状、batch 8 的台架
+  （`DeferSync`）**56.5 → 47–49 µs/call**；`cells[]` 在 sm_90 上落 local memory
+  （128 regs + 128 B stack，0 spill），所以只拿到 ~1.2×。更彻底的做法是 block 级
+  shared state tile（16 KB，state 一读一写）并在尝试前先测 `kChunks=8`
+  （每 lane 16 cell、64 B），见 OPEN。serving readout 见
+  [20](20-serving-ceiling.md)。
 - `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素
   （block 链已改用 linear/rms_norm 的 epilogue；这些 shim 保留为通用 op 并由 test
   覆盖）；
@@ -687,6 +696,11 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode 的 per-key 延迟已用
   KV prefetch 压低（§10）；split 数仍是固定档 4/8/16（`total>=64` 启用），自适应
   split、2 q-heads per warp 与 block 级 shared KV staging + cp.async 未做。
+- GDN batch scan 的 next step：block 级 shared state tile（每个 head 的 32-column
+  slice，约 16 KB）要先解决 bank 布局（现有 thread 映射是 8 columns × 4 chunks/
+  warp，`[key][column]` 自然布局有 4-way conflict，需要 padding/swizzle），并按
+  local-memory round-trip 而不是 state traffic 估收益（cached 路径已是 state 一读
+  一写）；先测 `kChunks=8`（每 lane 16 cell）再决定是否值得上 tile。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行。`gdn_scan` 的
   local 变体（更宽 key split、列数、per-warp 广播）已实测出局（128-token prefill 的
   8.5%）；token 维度的 chunked/WY delta rule 或 parallel scan 是下一个改动，但排在

@@ -1,9 +1,12 @@
 #include "kernel/cuda/gdn_step.h"
 
+#include "kernel/cuda/launch.cuh"
+
 #include "cuda_fixture.h"
 #include "kernel/ops.h"
 
 #include <cstddef>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -115,6 +118,92 @@ void check_gdn_step() {
     expect_error(state, pointer, pointer, pointer, pointer, pointer, 1, 1, 0, 8, out);
     expect_error(state, pointer, pointer, pointer, pointer, pointer, 1, 1, 4, 0, out);
 }
+
+// Warm-cache group-scan timing at the 27B decode shape: 48 value heads, 16 key
+// heads, key_dim/value_dim 128, 8 sequences, one token per scan. Without the
+// cell cache each state row is read twice (dot product, then delta update) and
+// written once; the cached path reads it once.
+void time_gdn_scan_batch() {
+    constexpr int heads = 48;
+    constexpr int key_heads = 16;
+    constexpr int key_dim = 128;
+    constexpr int value_dim = 128;
+    constexpr int batch = 8;
+    const auto q = instinct::test::pattern(batch * key_heads * key_dim, 3, 1, 11);
+    const auto k = instinct::test::pattern(batch * key_heads * key_dim, 7, 5, 17);
+    const auto v = instinct::test::pattern(batch * heads * value_dim, 2, 9, 19);
+    const auto gate = instinct::test::pattern(batch * heads, 1, 3, 7);
+    const auto beta = instinct::test::pattern(batch * heads, 3, 2, 5);
+    const auto state =
+        instinct::test::pattern(static_cast<std::size_t>(heads) * key_dim * value_dim,
+                                5, 7, 13);
+    instinct::test::DeviceBuffer device_q;
+    instinct::test::DeviceBuffer device_k;
+    instinct::test::DeviceBuffer device_v;
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_beta;
+    instinct::test::DeviceBuffer device_out;
+    instinct::test::DeviceBuffer device_state[batch];
+    float* state_ptrs[batch];
+    CHECK(device_q.allocate(q.size() * sizeof(float)));
+    CHECK(device_k.allocate(k.size() * sizeof(float)));
+    CHECK(device_v.allocate(v.size() * sizeof(float)));
+    CHECK(device_gate.allocate(gate.size() * sizeof(float)));
+    CHECK(device_beta.allocate(beta.size() * sizeof(float)));
+    CHECK(device_out.allocate(v.size() * sizeof(float)));
+    CHECK(device_q.upload(q.data(), q.size() * sizeof(float)));
+    CHECK(device_k.upload(k.data(), k.size() * sizeof(float)));
+    CHECK(device_v.upload(v.data(), v.size() * sizeof(float)));
+    CHECK(device_gate.upload(gate.data(), gate.size() * sizeof(float)));
+    CHECK(device_beta.upload(beta.data(), beta.size() * sizeof(float)));
+    for (int index = 0; index < batch; ++index) {
+        CHECK(device_state[index].allocate(state.size() * sizeof(float)));
+        CHECK(device_state[index].upload(state.data(), state.size() * sizeof(float)));
+        state_ptrs[index] = static_cast<float*>(device_state[index].data());
+    }
+    const auto* q_ptr = static_cast<const float*>(device_q.data());
+    const auto* k_ptr = static_cast<const float*>(device_k.data());
+    const auto* v_ptr = static_cast<const float*>(device_v.data());
+    const auto* gate_ptr = static_cast<const float*>(device_gate.data());
+    const auto* beta_ptr = static_cast<const float*>(device_beta.data());
+    auto* out_ptr = static_cast<float*>(device_out.data());
+    const auto run = [&] {
+        return instinct::kernel::cuda::gdn_scan_batch(
+            state_ptrs, q_ptr, k_ptr, v_ptr, gate_ptr, beta_ptr, batch, 1, heads,
+            key_heads, key_dim, value_dim, key_heads * key_dim,
+            heads * value_dim, heads * value_dim, out_ptr);
+    };
+    // DeferSync: the shim otherwise synchronizes inside the timed window.
+    instinct::kernel::cuda::DeferSync defer;
+    instinct::kernel::cuda::Status status = instinct::kernel::cuda::Status::Ok;
+    for (int warmup = 0; warmup < 2; ++warmup) {
+        CHECK(run() == instinct::kernel::cuda::Status::Ok);
+    }
+    cudaEvent_t start;
+    cudaEvent_t stop;
+    CHECK(cudaEventCreate(&start) == cudaSuccess);
+    CHECK(cudaEventCreate(&stop) == cudaSuccess);
+    CHECK(cudaEventRecord(start) == cudaSuccess);
+    constexpr int kReps = 10;
+    for (int rep = 0; rep < kReps; ++rep) {
+        CHECK(run() == instinct::kernel::cuda::Status::Ok);
+    }
+    CHECK(cudaEventRecord(stop) == cudaSuccess);
+    CHECK(cudaEventSynchronize(stop) == cudaSuccess);
+    CHECK(defer.finish(instinct::kernel::cuda::Status::Ok) ==
+          instinct::kernel::cuda::Status::Ok);
+    float elapsed_ms = 0.0f;
+    CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop) == cudaSuccess);
+    std::printf("gdn scan batch 27B: %.1f us/call\n",
+                elapsed_ms * 1000.0f / kReps);
+    CHECK(cudaEventDestroy(start) == cudaSuccess);
+    CHECK(cudaEventDestroy(stop) == cudaSuccess);
+}
 }  // namespace
 
-int main() { return instinct::test::run_cuda_test("CUDA gdn_step", check_gdn_step); }
+int main() {
+    return instinct::test::run_cuda_test("CUDA gdn_step", [] {
+        check_gdn_step();
+        time_gdn_scan_batch();
+    });
+}

@@ -17,9 +17,23 @@ namespace {
 constexpr int kChunks = 4;
 constexpr int kColumns = 32;
 constexpr int kBlockThreads = kChunks * kColumns;
+// Key-dim cells per lane kept across the delta-rule passes. The update needs
+// the full dot product before it can rescale a cell, so the two passes are
+// inherent; retaining the cells keeps the second pass off the state array.
+// The array lives in local memory on sm_90 (128 B stack), which is why the win
+// is partial; larger key_dim keeps the two-pass path.
+constexpr int kCachedCells = 128 / kChunks;
+static_assert(kCachedCells * kChunks >= 128, "cache must cover the 27B key_dim");
 static_assert(32 % kChunks == 0, "lane groups must divide a warp");
 static_assert((kChunks & (kChunks - 1)) == 0, "lane groups must be a power of two");
 static_assert(kBlockThreads % 32 == 0, "block must be a whole number of warps");
+
+// One decayed delta-rule cell update; shared by the scan kernels so their
+// arithmetic stays identical (batch-vs-single parity is bitwise).
+__device__ __forceinline__ float delta_cell(float cell, float key, float decay,
+                                            float scratch) {
+    return cell * decay + key * scratch;
+}
 
 // One block per (head, 32-column group); tokens are processed in order so the
 // recurrent state advances by one step each.
@@ -77,7 +91,8 @@ __global__ void gdn_scan_kernel(float* __restrict__ state,
         if (valid) {
             for (int i = begin; i < end; ++i) {
                 const std::size_t index = static_cast<std::size_t>(i) * value_dim;
-                const float cell = column_state[index] * decay + k_head[i] * scratch;
+                const float cell =
+                    delta_cell(column_state[index], k_head[i], decay, scratch);
                 column_state[index] = cell;
                 sum += cell * q_head[i];
             }
@@ -131,8 +146,20 @@ __global__ void gdn_scan_batch_kernel(StatePointers states,
             row * qk_stride + static_cast<std::size_t>(key_head) * key_dim;
         const float* q_head = q + qk_offset;
         const float* k_head = k + qk_offset;
+        const int count = end - begin;
+        const bool cached = valid && count <= kCachedCells;
+        float cells[kCachedCells];
         float partial = 0.0f;
-        if (valid) {
+        if (cached) {
+#pragma unroll
+            for (int i = 0; i < kCachedCells; ++i) {
+                if (i < count) {
+                    cells[i] = column_state[static_cast<std::size_t>(begin + i) *
+                                            value_dim];
+                    partial += cells[i] * k_head[begin + i];
+                }
+            }
+        } else if (valid) {
             for (int i = begin; i < end; ++i) {
                 partial += column_state[static_cast<std::size_t>(i) * value_dim] *
                            k_head[i];
@@ -148,10 +175,23 @@ __global__ void gdn_scan_batch_kernel(StatePointers states,
                       update;
         }
         float sum = 0.0f;
-        if (valid) {
+        if (cached) {
+#pragma unroll
+            for (int i = 0; i < kCachedCells; ++i) {
+                if (i < count) {
+                    const std::size_t index =
+                        static_cast<std::size_t>(begin + i) * value_dim;
+                    const float cell =
+                        delta_cell(cells[i], k_head[begin + i], decay, scratch);
+                    column_state[index] = cell;
+                    sum += cell * q_head[begin + i];
+                }
+            }
+        } else if (valid) {
             for (int i = begin; i < end; ++i) {
                 const std::size_t index = static_cast<std::size_t>(i) * value_dim;
-                const float cell = column_state[index] * decay + k_head[i] * scratch;
+                const float cell =
+                    delta_cell(column_state[index], k_head[i], decay, scratch);
                 column_state[index] = cell;
                 sum += cell * q_head[i];
             }
