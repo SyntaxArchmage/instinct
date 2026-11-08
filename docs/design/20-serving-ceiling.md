@@ -266,9 +266,9 @@ HBM）与 dp4a full tile 的 latency tiling。
 
 **prefill linear 的 tile 上限（2026-11-08）**：Q4_0 gate shape `17408×5120` 在
 T=8..128 的 per-call 时间与有效带宽见 `test_cuda_linear` 的 `check_batch_scaling`
-输出；kernel 按 8-token tile 重读 weight，当前是 tile 效率（约 30% HBM）而非
-weight 复用受限。100% HBM 的理论上限约 3.3×，对应 Phase 2 的 tensor-core/MMQ
-原型；数字与 decision gate 见 [08](08-kernel-module.md) §11。
+输出；kernel 按 8-token tile 重读 weight，限制在 tile 效率而非 weight 复用
+（microbenchmark 的 weight 落在 L2 内，不能读成 HBM 利用率）。tile 上限与
+MMQ decision gate 见 [08](08-kernel-module.md) §11。
 
 - Prefill 走 tensor-core/MMQ 路径（sm_89/sm_120 上 FP8/FP4 优先于 dp4a），
   与 decode 分离；chunked prefill 消除 head-of-line blocking。

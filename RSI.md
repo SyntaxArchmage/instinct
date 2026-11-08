@@ -38,7 +38,7 @@ benchmark）已完成；本 loop 进入
      staging-bound，慢 4×）；Q5_K 已统一到 dp4a（B=8 的 ssm_out 快 2.5×，
      lane decode path 删除）；split grid 已展平、rope 表已改为 model-load 常量
      （position-indexed）。prefill linear 的 tile 上限与 MMQ decision gate 见
-     08 §11（gate shape 约 30% HBM，上限约 3.3×）。下一步按收益顺序：① tensor-core/MMQ 原型（Phase 2，先过 08 的 gate）；② dp4a
+     08 §11（microbenchmark 受 L2 影响，见文中的阅读注意）。下一步按收益顺序：① tensor-core/MMQ 原型（Phase 2，先过 08 的 gate）；② dp4a
      full tile 的 latency tiling（Rows/unroll/WMMA 已试且无收益）；③ 重新评估
      MLP/tensor-core。Q6_K lm_head 按 [13] 已否决两条替代路径，不再投入。每轮
      只做其中一块的 0→1。

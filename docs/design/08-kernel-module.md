@@ -556,21 +556,37 @@ trig/H2D 全部删除。同步返回。
 
 ### 11. MMQ / tensor-core linear（decision gate，2026-11-08）
 
-prefill 的 gate shape（Q4_0 `17408×5120`，`test_cuda_linear` 的
-`check_batch_scaling`）显示 dp4a tile 的有效 weight 带宽只有 **575 GB/s
-（T=8，30% HBM）**，且 per-token 成本从 T=8 到 T=128 只有 0.011→0.008 ms 的轻微
-下降（kernel 按 8-token tile 重读 weight）；到 100% HBM 的理论上限约 **3.3×**。
-decode 侧同一 tile 的 B=8 读数见 [20](20-serving-ceiling.md)。因此剩余空间在
-**tile 的 instruction/带宽效率**，不在 weight 复用。
+`test_cuda_linear` 的 `check_batch_scaling` 对 gate shape（Q4_0 `17408×5120`）扫
+T=1..128（commit 3b0f168 的基线）：
 
-决策：下一阶段单独开一个 MMQ/tensor-core GEMM 原型，先不接生产。gate：
-(a) 对 gate shape 的 T=8 与 T=128 都要 ≥1.5× 现有 dp4a tile；(b) decode 的
-per-token 结果与 seq=1 逐位一致（同一 MMA 路径覆盖 serial/batch；CPU 参考保持
-tolerance）；(c) 保留 dp4a fallback。设计要点（从上次 WMMA negative result 得到）：
-per-32-block scale 必须在 **register 里**对每个 unit 的 int32 dot 做一次 fmaf，
-不能每 unit 走 shared round-trip；A/B 用 K-chunk（≥128）共享 staging，减少
-barrier；tile 至少 M=16 rows × N=8 tokens，M 方向由 block 内多 warp 共享 B。
-未通过 gate 就把 MMQ 记为 rejected，不再投入。
+| T | ms/call | 有效带宽（每 call 读一遍 weight） | ms/token |
+|---|---|---|---|
+| 1 | 0.039 | 1271 GB/s | 0.039 |
+| 8 | 0.086 | 584 GB/s | 0.011 |
+| 16 | 0.152 | 331 GB/s | 0.009 |
+| 32 | 0.284 | 176 GB/s | 0.009 |
+| 64 | 0.536 | 94 GB/s | 0.008 |
+| 128 | 1.047 | 48 GB/s | 0.008 |
+
+阅读注意：(a) 这块 weight 约 48 MiB，落在 H800 的 ~50 MB L2 内，因此上表的 GB/s
+**不是 HBM 读数**，可能 L2-fed/instruction-bound；生产里每个 layer 的 weight 远大于
+L2。相对 gate 仍在同一 harness 上比较，但不能把「30% HBM」或「3.3× 到 HBM」当结论；
+按同一 weight traffic 的口径，T=128 的上限约 **2.5×**（T=8 的 3.3× 只是单点外推）。
+(b) prefill 的 per-call 时间随 tile 数线性增长：kernel 按 8-token tile 重读 weight。
+
+这条路径此前有两次 negative result：上面 WMMA 的 per-unit shared round-trip（慢
+4×），以及更早的 16-token `mma.sync` prefill tile（0.420 s vs dp4a 0.397 s）。本
+gate 只在设计形态不同时才重开：per-32-block scale 必须在 **register** 里对每个 unit
+的 int32 dot 做一次 fmaf（不做 shared round-trip）；A/B 用 K-chunk（≥128）共享
+staging 减少 barrier；tile 至少 M=16 rows × N=8 tokens，B 由 block 内多 warp 共享。
+验收：
+
+- (a) 在同一个 `check_batch_scaling` harness 上，T=8 与 T=128 都 ≥ **1.5×** 基线
+  （基线 = 上表）；decode B=1/2/4/8 不得回退（≥1.0×）。
+- (b) 接进 `linear` 的 Q4_0 路径后，`check_gdn_batch_bitwise` 的 seq=2..8 逐位一致、
+  27B batch-vs-single 逐位一致；CPU 参考仍走 tolerance。
+- (c) 用编译期开关选择 MMA/dp4a，保留 dp4a fallback；不做运行时 autotune。
+  任一条不过就把 MMQ 记为 rejected，不再投入。
 
 ## 明确不做（结构简化）
 
