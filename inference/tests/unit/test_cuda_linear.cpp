@@ -318,6 +318,43 @@ void check_q5k_scaling() {
                  });
 }
 
+// The attention wq/wv shape [1024, 5120] is Q4_0 and the smallest wide shape
+// in the 27B (32 row blocks), so it is the guard point that keeps the 4-row
+// tile above the narrow threshold.
+void check_q4_narrow_scaling() {
+    constexpr int out_dim = 1024;
+    constexpr int in_dim = 5120;
+    const auto weight =
+        instinct::test::q4_0_data(static_cast<std::size_t>(out_dim) * in_dim);
+    time_batches("q4 narrow", weight, out_dim, in_dim, {8},
+                 /*with_extra=*/false,
+                 [&](const void* w, const float* x, int batch, const float*,
+                     float* y) {
+                     return instinct::kernel::cuda::linear(
+                         w, instinct::test::kQ4_0, x, batch, out_dim, in_dim, y);
+                 });
+}
+
+// GDN beta/alpha [48, 5120] are the only narrow-out_dim linears in the 27B
+// GGUF, and they are F32. Time the full-tile widths (1..4 run the tail kernels
+// that the bitwise gate already covers); the two row blocks of the 4-row tile
+// are what the narrow policy replaces.
+void check_alpha_beta_scaling() {
+    constexpr int out_dim = 48;    // n_v_heads
+    constexpr int in_dim = 5120;   // embedding_length
+    const auto weight =
+        instinct::test::f32_data(static_cast<std::size_t>(out_dim) * in_dim, 7, 3);
+    time_batches("f32 alpha/beta", weight, out_dim, in_dim,
+                 {8, 32, 64, 128},
+                 /*with_extra=*/false,
+                 [&](const void* w, const float* x, int batch, const float*,
+                     float* y) {
+                     return instinct::kernel::cuda::linear_sigmoid(
+                         w, instinct::kernel::kTypeF32, x, batch, out_dim, in_dim,
+                         y);
+                 });
+}
+
 // The batched GDN path needs seq=group to be bitwise identical to B seq=1
 // calls, otherwise greedy tokens change with concurrency. Gate the GDN
 // projection shapes at the 27B dimensions: wqkv 10240x5120, z 6144x5120,
@@ -334,11 +371,14 @@ void check_gdn_batch_bitwise() {
     };
     constexpr std::int32_t kQ4 = instinct::kernel::kTypeQ4_0;
     constexpr std::int32_t kQ5K = instinct::kernel::kTypeQ5_K;
+    constexpr std::int32_t kF32 = instinct::kernel::kTypeF32;
     const Case cases[] = {
         {10240, 5120, kQ4, true, EpilogueMode::Sigmoid, "gdn wqkv"},
         {6144, 5120, kQ4, true, EpilogueMode::Sigmoid, "gdn z"},
         {48, 5120, kQ4, false, EpilogueMode::Sigmoid, "gdn beta"},
         {48, 5120, kQ4, false, EpilogueMode::SoftplusAffine, "gdn alpha"},
+        {48, 5120, kF32, false, EpilogueMode::Sigmoid, "gdn beta f32"},
+        {48, 5120, kF32, false, EpilogueMode::SoftplusAffine, "gdn alpha f32"},
         {5120, 6144, kQ4, false, EpilogueMode::Residual, "gdn ssm_out"},
         {5120, 6144, kQ5K, false, EpilogueMode::Residual,
          "gdn ssm_out q5_k"},
@@ -346,9 +386,16 @@ void check_gdn_batch_bitwise() {
     for (const Case& c : cases) {
         const std::size_t weight_values =
             static_cast<std::size_t>(c.out_dim) * c.in_dim;
-        const auto weight = c.type == kQ5K
-                                ? instinct::test::q5_k_data(weight_values)
-                                : instinct::test::q4_0_data(weight_values);
+        const auto weight = [&] {
+            switch (c.type) {
+                case kQ5K:
+                    return instinct::test::q5_k_data(weight_values);
+                case kF32:
+                    return instinct::test::f32_data(weight_values, 7, 3);
+                default:
+                    return instinct::test::q4_0_data(weight_values);
+            }
+        }();
         const auto x =
             instinct::test::pattern(static_cast<std::size_t>(batch) * c.in_dim);
         const auto extra = instinct::test::pattern(
@@ -620,6 +667,8 @@ int main() {
         check_rms_norm_q4();
         check_batch_scaling();
         check_q5k_scaling();
+        check_q4_narrow_scaling();
+        check_alpha_beta_scaling();
         check_gdn_batch_bitwise();
     });
 }

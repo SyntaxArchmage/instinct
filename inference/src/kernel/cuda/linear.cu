@@ -447,6 +447,19 @@ dim3 tile_grid(int tokens, int out_dim) {
         static_cast<unsigned>(tokens / Tokens));
 }
 
+// The 4-row full tile amortizes the activation read over four output rows but
+// needs at least kMinFullTileBlocks row blocks to pay off; below that the
+// padded 32-row blocks repeat the last weight row and leave too few blocks
+// (08 section 10). The one-row fallback keeps the per-row reduction order, so
+// the switch stays bitwise.
+constexpr int kMinFullTileBlocks = 16;
+
+int full_tile_rows(int out_dim) {
+    const dim3 grid =
+        tile_grid<kTokensPerWarp, kRowsPerWarp>(kTokensPerWarp, out_dim);
+    return grid.x < kMinFullTileBlocks ? 1 : kRowsPerWarp;
+}
+
 template <int Tokens, int Rows>
 void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xscale,
                          int tokens, int out_dim, int in_dim, EpilogueArgs epilogue,
@@ -535,9 +548,15 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
         constexpr int kFullRows =
             kTokensPerWarp <= Unit::kLaneMaxTokens ? kRowsPerWarp : 1;
         if (full > 0) {
-            launch_segment<Unit, kTokensPerWarp, kFullRows>(
-                weight, chunk_x, q8_workspace.values, q8_workspace.scales,
-                q8_base, full, out_dim, in_dim, chunk_args, chunk_y);
+            if (kFullRows > 1 && full_tile_rows(out_dim) == 1) {
+                launch_segment<Unit, kTokensPerWarp, 1>(
+                    weight, chunk_x, q8_workspace.values, q8_workspace.scales,
+                    q8_base, full, out_dim, in_dim, chunk_args, chunk_y);
+            } else {
+                launch_segment<Unit, kTokensPerWarp, kFullRows>(
+                    weight, chunk_x, q8_workspace.values, q8_workspace.scales,
+                    q8_base, full, out_dim, in_dim, chunk_args, chunk_y);
+            }
         }
         // One compile-time width per remainder: each weight row is read once
         // and the tile needs no runtime token guard.

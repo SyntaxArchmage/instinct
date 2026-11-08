@@ -254,7 +254,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   load/store 都向量化（8 个 float4 / 2 个 int4）。q8 缓冲是 thread-local workspace
   （按需 `cudaMalloc`，容量翻倍增长），与 `DeferSync` 的单 stream/单 forward 契约
   一致；这是 §6「算子内部不分配内存」的唯一例外。每次 call 先按 token 行量化整个
-  chunk（full tile 与 tail 共用同一份 q8 layout），full tile 用 Rows=4 dp4a，tail 与
+  chunk（full tile 与 tail 共用同一份 q8 layout），full tile 用 Rows=4 dp4a（窄
+  out_dim 按下面的 tile policy 退到 Rows=1），tail 与
   decode（seq=1）用 Rows=1、5 blocks/SM——Rows=1 保住了 decode 的 occupancy；quantize
   kernel 用 64-thread block，让 decode 的 ~160 个 block 摊到多个 SM。整模型 decode
   52.9 → 61.3 t/s（3 × 32-step runs，中位；per-call quantize launch 的开销已计入）。量化按 32-element block 独立，因此同一 token 的结果与它和多少 token 共享
@@ -357,19 +358,26 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   在 accumulation loop 外，smoke 无回归。辅助载体最多是
   一个 `[seq, out_dim]` 数据 + 两个 `[out_dim]` 向量；新增 epilogue 若超出它要先改
   参数，而不是逐个加 ad-hoc 指针。
-  **F32 narrow-out（2026-11-08）**：27B 里唯一的 F32 2D 权重是 GDN 的
-  `ssm_alpha` / `ssm_beta`（`[5120, 48]`，每层各约 1 MiB；48 层 → 96
+  **F32 narrow-out（2026-11-08，tile policy 已落地）**：27B 里唯一的 F32 2D 权重是
+  GDN 的 `ssm_alpha` / `ssm_beta`（`[5120, 48]`，每层各约 1 MiB；48 层 → 96
   launches/step；profile share 见 [20](20-serving-ceiling.md) 的 forward-width
   复读）。`<Tokens=8, Rows=4>` 的 `tile_grid` 是
-  `ceil(out_dim / (8 warps × Rows))`，out_dim=48 时 grid=(2,1,1)：每 call
-  40 µs（约 25 GB/s）。generic 根因是 tile policy 不看 out_dim：宽 out_dim 用
-  Rows=4/8 warps 摊销 x 读取，窄 out_dim 下 block 数不足（2/132 SM）。修法顺序：
-  (1) 按 block 预算选 Rows/每 block 的 warp 数，必要时 split-K；(2) model 层把
-  beta+alpha 合成一个 96-row 输出（一次 launch、一次 x pass）。注意 beta 是
-  `Sigmoid`、alpha 是 `SoftplusAffine`，合成会超出上面「epilogue 最多一个
-  `[seq, out_dim]` + 两个 `[out_dim]` 向量」的辅助载体约定，需要 segmented
-  epilogue 或分两次写回。weight bytes 下限 94 MB/step ÷ 2 TB/s ≈ 47 µs/step；
-  当前 3.9 ms/step，差距在并行度不在带宽。
+  `ceil(out_dim / (8 warps × Rows))`，out_dim=48 时 grid=(2,1,1)。
+  **tile policy（`full_tile_rows`）**：full tile 的行块数
+  `ceil(out_dim / 32)` 低于 `kMinFullTileBlocks = 16` 时改用 `Rows=1`；每行的
+  归约顺序不变，batch-vs-single 仍逐位。policy 对 lane path 的所有 unit 生效
+  （Q4_0/Q4_1 同样），27B 里只有 F32 alpha/beta（2 个行块）触发；Q4_0 的
+  `[1024, 5120]`（32 个行块）是保持 `Rows=4` 的 guard 点（实测 32 vs 37 µs），
+  out_dim ≥ 512 不会触发。实测（`test_cuda_linear`，`[48, 5120]` F32）：
+  B=8 39 → 25 µs/call，seq=32/64/128 40 → 26 µs/call；宽形状不变（见 §11 的
+  gate-shape 表）。token 数不参与判定；校准范围是这张 27B 表和 H800，若
+  prefill chunk 远大于 128 需要重测（`Rows=1` 的 block 数会超过一轮 wave）。
+  剩余修法：(1) model 层把 beta+alpha 合成一个 96-row 输出（一次 launch、一次
+  x pass）；beta 是 `Sigmoid`、alpha 是 `SoftplusAffine`，合成会超出上面
+  「epilogue 最多一个 `[seq, out_dim]` + 两个 `[out_dim]` 向量」的辅助载体约定，
+  需要 segmented epilogue 或分两次写回；(2) 到 bandwidth 下限还要 split-K +
+  归约。weight bytes 下限 94 MB/step ÷ 2 TB/s ≈ 47 µs/step；当前 2.4 ms/step，
+  差距在每 block 的 x-load 指令流（Rows=1 时 x:weight ≈ 8:1），不在带宽。
 - `rope(v, tokens, heads, head_dim, rot, cos_table, sin_table)`：in-place NeoX-style，
   pair i 与 i+rot/2，tail 不变；cos/sin 是 device `[tokens, rot/2]` per-call 表；
   rot=0 为 no-op。等价于 `rope_positioned(..., first_position=0)`。

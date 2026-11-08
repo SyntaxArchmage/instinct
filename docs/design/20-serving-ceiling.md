@@ -284,8 +284,10 @@ prefill（seq=32）。逐项：
 - **F32 linear 占 trace kernel time 6.5%**（上一段只数了 `<8,4>` 的 130.8 ms
   ≈4%；加上 `T=1` 51.4 ms 与 tail 25.7 ms 共 207.9 ms = 6.5%），全部是 GDN 的
   `ssm_alpha` / `ssm_beta`（96 launches/step）；B=8 的 96 个 call 合计
-  3.9 ms/step（step 内 10%）。narrow-out_dim 的根因与修法见
-  [08](08-kernel-module.md) §10；这是下一轮 GDN 路径的 0→1。
+  3.9 ms/step（step 内 10%）。tile policy 已按
+  [08](08-kernel-module.md) §10 落地；改后的 batch-tier readout 为
+  2.31/2.73/3.50 req/s，与 2.31/2.72/3.35–3.47 同一噪声带（增益在 step 内部，
+  被 weight 读取淹没；旧 trace 是 nsys 下的读数，也不与该 readout 直接比）。
 - 其余：`rms_norm_q8` 62 ms（1.9%）、serial `attention_kernel` 72 ms（2.2%，
   B=1 路径）、`kv_append` 0.8 ms（576 次，scatter 已不是成本项）、embedding
   0.2 ms。
