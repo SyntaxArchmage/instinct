@@ -9,6 +9,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace instinct::models::qwen38::cuda {
 // Device-resident full-attention weights. wq/wk/wv/wo keep their GGUF types;
@@ -50,9 +51,9 @@ struct DeviceAttentionWorkspace {
     runtime::cuda::DeviceBuffer sin_table;
     // Decode split-KV online-softmax partials; grow-only scratch.
     runtime::cuda::DeviceBuffer split_partials;
-    // Cache key for the per-forward rope tables shared across layers.
-    int rope_position = -1;
-    int rope_tokens = 0;
+    // Cache key for the rope tables shared across layers: the positions the
+    // tables were built for.
+    std::vector<int> rope_positions;
     int rope_rot = 0;
     float rope_freq_base = 0.0f;
 
@@ -62,7 +63,7 @@ struct DeviceAttentionWorkspace {
 // Row-wise projections: pre-norm + wq/wk/wv over `seq` rows. The projected qg
 // lands in workspace->qg; k/v are [seq, kv_dim] (a serial block points them at
 // the state's new KV rows, a batch caller at scratch). A group caller may use
-// seq = group width; the core stays per sequence.
+// seq = group width and follow with attention_core_batch.
 instinct::kernel::cuda::Status attention_project(
     const Config& config, const DeviceAttentionWeights& weights, const float* x,
     int seq, DeviceAttentionWorkspace* workspace, float* k, float* v);
@@ -74,6 +75,18 @@ instinct::kernel::cuda::Status attention_core(
     const Config& config, const DeviceAttentionWeights& weights,
     const float* qg, int seq, int past, int position, DeviceAttentionState* state,
     DeviceAttentionWorkspace* workspace, float* attn);
+
+// Group core for a decode step: q/k norm and RoPE over the group rows, one
+// batched attention launch over the sequences still below split-KV depth, the
+// split path per deeper sequence, and one group sigmoid gate. qg is
+// [batch, 2*q_dim] and k/v are the group's newly projected [batch, kv_dim]
+// rows, copied into each sequence's cache at its position cursor. Writes
+// workspace->attn [batch, q_dim]. Each sequence uses the same attention path
+// its serial core would, so batch and serial stay bitwise.
+instinct::kernel::cuda::Status attention_core_batch(
+    const Config& config, const DeviceAttentionWeights& weights, const float* qg,
+    float* k, const float* v, DeviceAttentionState* const* states,
+    const int* positions, int batch, DeviceAttentionWorkspace* workspace);
 
 // Output projection + residual: [seq, q_dim] -> [seq, hidden], adding x.
 instinct::kernel::cuda::Status attention_out(

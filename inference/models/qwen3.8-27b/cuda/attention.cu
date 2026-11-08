@@ -4,6 +4,7 @@
 #include "qwen3.8-27b/full_attention.h"
 
 #include "kernel/cuda/attention.h"
+#include "kernel/cuda/batch_limits.h"
 #include "kernel/cuda/elementwise.h"
 #include "kernel/cuda/linear.h"
 #include "kernel/cuda/rms_norm.h"
@@ -31,6 +32,68 @@ int decode_splits(int total) {
     if (total >= 1024) return 16;
     if (total >= 256) return 8;
     return 4;
+}
+
+// One decode-depth policy for both cores: batch and serial must pick the same
+// attention partition at the same depth to stay bitwise.
+bool uses_split_decode(int total) { return total >= kDecodeSplitMinKeys; }
+
+// Build and upload the [count, rot/2] rope tables for `positions`, reusing the
+// previous upload when the same positions were the last ones.
+kc::Status ensure_rope_tables(DeviceAttentionWorkspace* workspace,
+                              const int* positions, int count, int rot,
+                              float freq_base) {
+    if (rot <= 0) return kc::Status::Ok;
+    const int half_rot = rot / 2;
+    const bool cached =
+        workspace->rope_positions.size() == static_cast<std::size_t>(count) &&
+        std::equal(workspace->rope_positions.begin(),
+                   workspace->rope_positions.end(), positions) &&
+        workspace->rope_rot == rot && workspace->rope_freq_base == freq_base;
+    if (cached) return kc::Status::Ok;
+    std::vector<float> inv_freq(static_cast<std::size_t>(half_rot));
+    std::vector<float> cos_table(static_cast<std::size_t>(count) * half_rot);
+    std::vector<float> sin_table(cos_table.size());
+    instinct::kernel::rope_inv_freq(rot, freq_base, inv_freq.data());
+    for (int row = 0; row < count; ++row) {
+        instinct::kernel::rope_tables(
+            inv_freq.data(), rot, positions[row],
+            cos_table.data() + static_cast<std::size_t>(row) * half_rot,
+            sin_table.data() + static_cast<std::size_t>(row) * half_rot);
+    }
+    const std::size_t table_bytes = cos_table.size() * sizeof(float);
+    if (!workspace->cos_table.upload(cos_table.data(), table_bytes) ||
+        !workspace->sin_table.upload(sin_table.data(), table_bytes)) {
+        return kc::Status::Error;
+    }
+    workspace->rope_positions.assign(positions, positions + count);
+    workspace->rope_rot = rot;
+    workspace->rope_freq_base = freq_base;
+    return kc::Status::Ok;
+}
+
+// q/k RMS norm and RoPE for `rows` tokens: qg is [rows, heads, 2*head_dim], k
+// rows are [rows, kv_heads, head_dim] and are normalized in place, and q_out
+// receives [rows, heads, head_dim].
+kc::Status attention_qk_rope(const DeviceAttentionWeights& weights,
+                             const float* qg, float* k, float* q_out, int rows,
+                             int heads, int kv_heads, int head_dim, int rot,
+                             float eps, const float* cos_table,
+                             const float* sin_table) {
+    kc::Status status = kc::rms_norm_strided(
+        qg, static_cast<const float*>(weights.q_norm.data()), rows * heads,
+        head_dim, 2 * head_dim, head_dim, eps, q_out);
+    if (status == kc::Status::Ok) {
+        status = kc::rms_norm(k, static_cast<const float*>(weights.k_norm.data()),
+                              rows * kv_heads, head_dim, eps, k);
+    }
+    if (status == kc::Status::Ok) {
+        status = kc::rope(q_out, rows, heads, head_dim, rot, cos_table, sin_table);
+    }
+    if (status == kc::Status::Ok) {
+        status = kc::rope(k, rows, kv_heads, head_dim, rot, cos_table, sin_table);
+    }
+    return status;
 }
 }  // namespace
 
@@ -194,7 +257,7 @@ kc::Status attention_core(const Config& config,
     }
     // Decode at depth is latency-bound on the serial KV loop; split it across
     // warps and combine the online-softmax partials.
-    const bool split_decode = seq == 1 && total >= kDecodeSplitMinKeys;
+    const bool split_decode = seq == 1 && uses_split_decode(total);
     const int splits = split_decode ? decode_splits(total) : 1;
     if (split_decode) {
         const std::size_t partial_bytes =
@@ -205,31 +268,13 @@ kc::Status attention_core(const Config& config,
         }
     }
 
-    const bool tables_cached =
-        half_rot > 0 && workspace->rope_position == rope_base &&
-        workspace->rope_tokens == seq && workspace->rope_rot == rot &&
-        workspace->rope_freq_base == config.rope_freq_base;
-    if (half_rot > 0 && !tables_cached) {
-        std::vector<float> inv_freq(static_cast<std::size_t>(half_rot));
-        std::vector<float> cos_table(static_cast<std::size_t>(seq) * half_rot);
-        std::vector<float> sin_table(cos_table.size());
-        instinct::kernel::rope_inv_freq(rot, config.rope_freq_base, inv_freq.data());
-        for (int t = 0; t < seq; ++t) {
-            instinct::kernel::rope_tables(
-                inv_freq.data(), rot, rope_base + t,
-                cos_table.data() + static_cast<std::size_t>(t) * half_rot,
-                sin_table.data() + static_cast<std::size_t>(t) * half_rot);
-        }
-        const std::size_t table_bytes = cos_table.size() * sizeof(float);
-        if (!workspace->cos_table.upload(cos_table.data(), table_bytes) ||
-            !workspace->sin_table.upload(sin_table.data(), table_bytes)) {
-            return kc::Status::Error;
-        }
-        workspace->rope_position = rope_base;
-        workspace->rope_tokens = seq;
-        workspace->rope_rot = rot;
-        workspace->rope_freq_base = config.rope_freq_base;
+    std::vector<int> positions(static_cast<std::size_t>(seq));
+    for (int t = 0; t < seq; ++t) {
+        positions[static_cast<std::size_t>(t)] = rope_base + t;
     }
+    kc::Status status = ensure_rope_tables(workspace, positions.data(), seq, rot,
+                                           config.rope_freq_base);
+    if (status != kc::Status::Ok) return status;
 
     float* q = static_cast<float*>(workspace->q.data());
     float* k_cache = static_cast<float*>(state->k.data());
@@ -239,22 +284,9 @@ kc::Status attention_core(const Config& config,
     float* k_new = k_cache + static_cast<std::size_t>(past) * dims.kv_dim;
 
     kc::DeferSync defer;
-    kc::Status status = kc::rms_norm_strided(
-        qg, static_cast<const float*>(weights.q_norm.data()), seq * dims.heads,
-        dims.key_length, 2 * dims.key_length, dims.key_length, config.rms_epsilon, q);
-    if (status == kc::Status::Ok) {
-        status = kc::rms_norm(k_new, static_cast<const float*>(weights.k_norm.data()),
-                              seq * dims.kv_heads, dims.key_length,
-                              config.rms_epsilon, k_new);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::rope(q, seq, dims.heads, dims.key_length, rot, cos_table,
-                          sin_table);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::rope(k_new, seq, dims.kv_heads, dims.key_length, rot,
-                          cos_table, sin_table);
-    }
+    status = attention_qk_rope(weights, qg, k_new, q, seq, dims.heads,
+                               dims.kv_heads, dims.key_length, rot,
+                               config.rms_epsilon, cos_table, sin_table);
     if (status == kc::Status::Ok) {
         status = split_decode
                      ? kc::attention_split(
@@ -268,6 +300,131 @@ kc::Status attention_core(const Config& config,
     if (status == kc::Status::Ok) {
         status = kc::sigmoid_mul_strided(attn, qg + dims.key_length,
                                          seq * dims.heads, dims.key_length,
+                                         2 * dims.key_length, attn);
+    }
+    return defer.finish(status);
+}
+
+kc::Status attention_core_batch(const Config& config,
+                                const DeviceAttentionWeights& weights,
+                                const float* qg, float* k, const float* v,
+                                DeviceAttentionState* const* states,
+                                const int* positions, int batch,
+                                DeviceAttentionWorkspace* workspace) {
+    if (qg == nullptr || k == nullptr || v == nullptr || states == nullptr ||
+        positions == nullptr || workspace == nullptr || batch <= 0 ||
+        batch > kc::kBatchKernelMax) {
+        return kc::Status::Error;
+    }
+    const auto shape = attention_geometry(config);
+    const int rot = static_cast<int>(config.rope_dimension_count);
+    if (!shape || rot < 0 || rot > shape->key_length || rot % 2 != 0) {
+        return kc::Status::Error;
+    }
+    const AttentionGeometry& dims = *shape;
+    const int half_rot = rot / 2;
+    int split_sequences = 0;
+    int max_splits = 0;
+    for (int index = 0; index < batch; ++index) {
+        if (states[index] == nullptr || positions[index] < 0) {
+            return kc::Status::Error;
+        }
+        // Decode rows have q_len 1, so a sequence's total depth is past + 1.
+        const int total = positions[index] + 1;
+        if (uses_split_decode(total)) {
+            ++split_sequences;
+            max_splits = std::max(max_splits, decode_splits(total));
+        }
+    }
+    if (!workspace->reserve(batch, dims.hidden, dims.q_dim, half_rot)) {
+        return kc::Status::Error;
+    }
+    std::size_t split_stride = 0;
+    if (split_sequences > 0) {
+        split_stride =
+            kc::attention_split_scratch(dims.heads, max_splits, dims.key_length);
+        if (!workspace->split_partials.reserve(split_stride * batch *
+                                               sizeof(float))) {
+            return kc::Status::Error;
+        }
+    }
+    kc::Status status = ensure_rope_tables(workspace, positions, batch, rot,
+                                           config.rope_freq_base);
+    if (status != kc::Status::Ok) return status;
+
+    float* q = static_cast<float*>(workspace->q.data());
+    float* attn = static_cast<float*>(workspace->attn.data());
+    const float* cos_table = static_cast<const float*>(workspace->cos_table.data());
+    const float* sin_table = static_cast<const float*>(workspace->sin_table.data());
+
+    kc::DeferSync defer;
+    status = attention_qk_rope(weights, qg, k, q, batch, dims.heads, dims.kv_heads,
+                               dims.key_length, rot, config.rms_epsilon,
+                               cos_table, sin_table);
+    if (status != kc::Status::Ok) return defer.finish(status);
+
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(dims.kv_dim) * sizeof(float);
+    const float* q_ptrs[kc::kBatchKernelMax];
+    const float* k_ptrs[kc::kBatchKernelMax];
+    const float* v_ptrs[kc::kBatchKernelMax];
+    float* out_ptrs[kc::kBatchKernelMax];
+    int kv_len[kc::kBatchKernelMax];
+    float* k_caches[kc::kBatchKernelMax];
+    float* v_caches[kc::kBatchKernelMax];
+    int grouped = 0;
+    for (int index = 0; index < batch; ++index) {
+        const int past = positions[index];
+        DeviceAttentionState* state = states[index];
+        if (!state->reserve(past + 1, dims.kv_dim, past)) {
+            return defer.finish(kc::Status::Error);
+        }
+        float* k_cache = static_cast<float*>(state->k.data());
+        float* v_cache = static_cast<float*>(state->v.data());
+        if (cudaMemcpyAsync(
+                k_cache + static_cast<std::size_t>(past) * dims.kv_dim,
+                k + static_cast<std::size_t>(index) * dims.kv_dim, row_bytes,
+                cudaMemcpyDeviceToDevice) != cudaSuccess ||
+            cudaMemcpyAsync(
+                v_cache + static_cast<std::size_t>(past) * dims.kv_dim,
+                v + static_cast<std::size_t>(index) * dims.kv_dim, row_bytes,
+                cudaMemcpyDeviceToDevice) != cudaSuccess) {
+            return defer.finish(kc::Status::Error);
+        }
+        k_caches[index] = k_cache;
+        v_caches[index] = v_cache;
+        // Each sequence uses the attention partition its serial core would:
+        // shallow rows in one group launch, deep rows split across warps.
+        if (!uses_split_decode(past + 1)) {
+            q_ptrs[grouped] = q + static_cast<std::size_t>(index) * dims.q_dim;
+            k_ptrs[grouped] = k_cache;
+            v_ptrs[grouped] = v_cache;
+            out_ptrs[grouped] = attn + static_cast<std::size_t>(index) * dims.q_dim;
+            kv_len[grouped] = past + 1;
+            ++grouped;
+        }
+    }
+    if (grouped > 0) {
+        status = kc::attention_batch(q_ptrs, k_ptrs, v_ptrs, kv_len, out_ptrs,
+                                     grouped, dims.heads, dims.kv_heads,
+                                     dims.key_length);
+    }
+    if (status == kc::Status::Ok && split_sequences > 0) {
+        float* partials = static_cast<float*>(workspace->split_partials.data());
+        for (int index = 0; index < batch && status == kc::Status::Ok; ++index) {
+            const int total = positions[index] + 1;
+            if (!uses_split_decode(total)) continue;
+            status = kc::attention_split(
+                q + static_cast<std::size_t>(index) * dims.q_dim, k_caches[index],
+                v_caches[index], total, dims.heads, dims.kv_heads,
+                dims.key_length, decode_splits(total),
+                partials + static_cast<std::size_t>(index) * split_stride,
+                attn + static_cast<std::size_t>(index) * dims.q_dim);
+        }
+    }
+    if (status == kc::Status::Ok) {
+        status = kc::sigmoid_mul_strided(attn, qg + dims.key_length,
+                                         batch * dims.heads, dims.key_length,
                                          2 * dims.key_length, attn);
     }
     return defer.finish(status);

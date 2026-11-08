@@ -217,13 +217,13 @@ void check_real_model() {
         std::printf("real CUDA clone_state: speculative step ok\n");
     }
 
-    // Batched decode: two independent sequences at different past lengths must
-    // reproduce their single-sequence logits row by row.
-    {
-        const std::vector<std::int32_t> prompt_a = {2000, 2001, 2002, 2003,
-                                                    2004, 2005, 2006, 2007};
-        const std::vector<std::int32_t> prompt_b = {3000, 3001, 3002, 3003,
-                                                    3004};
+    // Batched decode: rows must reproduce the single-sequence logits bitwise.
+    // The short case stays below the split-KV decode depth, so the group cores
+    // run; the long/short case crosses that depth for one row and exercises the
+    // per-sequence fallback inside the same group.
+    const auto check_batch_decode = [&](const std::vector<std::int32_t>& prompt_a,
+                                        const std::vector<std::int32_t>& prompt_b,
+                                        const char* label) {
         auto batch_a = device_model->new_state();
         auto batch_b = device_model->new_state();
         CHECK(device_model->forward(prompt_a.data(),
@@ -257,23 +257,26 @@ void check_real_model() {
                                     batch_logits.end());
         const auto diff_a = logits_diff(actual_a, ref_logits_a);
         const auto diff_b = logits_diff(actual_b, ref_logits_b);
-        std::printf("real CUDA batch decode: row0 max_abs=%.6g max_rel=%.6g "
-                    "row1 max_abs=%.6g max_rel=%.6g\n",
-                    diff_a.first, diff_a.second, diff_b.first, diff_b.second);
-        // The GDN/attention blocks still run per sequence, so the batch rows
-        // must reproduce the single-sequence decode exactly (the MLP is the
-        // only batched pass).
-        CHECK(instinct::test::argmax(actual_a) ==
-              instinct::test::argmax(ref_logits_a));
-        CHECK(instinct::test::argmax(actual_b) ==
-              instinct::test::argmax(ref_logits_b));
-        instinct::test::expect_close(actual_a, ref_logits_a,
-                                     "cuda batch decode row 0", 1e-3, 1e-3);
-        instinct::test::expect_close(actual_b, ref_logits_b,
-                                     "cuda batch decode row 1", 1e-3, 1e-3);
+        std::printf("real CUDA batch decode (%s): row0 max_abs=%.6g "
+                    "max_rel=%.6g row1 max_abs=%.6g max_rel=%.6g\n",
+                    label, diff_a.first, diff_a.second, diff_b.first,
+                    diff_b.second);
+        // Every group core is bitwise with the serial path, so greedy tokens
+        // cannot diverge between batch and single-sequence serving.
+        CHECK(actual_a == ref_logits_a);
+        CHECK(actual_b == ref_logits_b);
         CHECK(batch_a.length == ref_a.length);
         CHECK(batch_b.length == ref_b.length);
+    };
+    check_batch_decode({2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007},
+                       {3000, 3001, 3002, 3003, 3004}, "below split");
+    std::vector<std::int32_t> long_prompt;
+    long_prompt.reserve(70);
+    for (int i = 0; i < 70; ++i) {
+        long_prompt.push_back(1000 + (i * 37) % 20000);
     }
+    check_batch_decode(long_prompt, {3000, 3001, 3002, 3003, 3004},
+                       "split depth");
 
     // Session<DeviceModel> integration: greedy sampling must match the CPU argmax.
     const instinct::frontend::GenerateRequest request{

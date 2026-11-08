@@ -27,4 +27,13 @@ constexpr std::size_t attention_split_scratch(int heads, int splits, int head_di
 Status attention_split(const float* q, const float* k, const float* v, int kv_len,
                        int heads, int kv_heads, int head_dim, int splits,
                        float* partials, float* out);
+
+// Group decode attention: one q/k/v/out pointer and KV length per sequence.
+// Every sequence has q_len 1, so the entry `index` of each array is that
+// sequence's [heads, head_dim] q/out and [kv_len, kv_heads, head_dim] KV cache.
+// One launch covers every (sequence, head), so a decode step's attention is one
+// kernel for the whole group. Synchronous; no caller scratch.
+Status attention_batch(const float* const* q, const float* const* k,
+                       const float* const* v, const int* kv_len, float* const* out,
+                       int batch, int heads, int kv_heads, int head_dim);
 }  // namespace instinct::kernel::cuda

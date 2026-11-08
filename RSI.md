@@ -5,7 +5,7 @@ Run this prompt as-is to start the loop:
 ```
 /loop 10m
 
-你在这个 repo 的根目录里跑一个每小时一次的 dev loop。每次只推进 MVP 的一小块，不扩 scope。
+你在这个 repo 的根目录里跑一个每 10 分钟一次的 dev loop。每次只推进 MVP 的一小块，不扩 scope。
 
 开始前必读（按顺序）：
 1. AGENTS.md
@@ -32,12 +32,14 @@ benchmark）已完成；本 loop 进入
    - 证据：2/4/8 条 sequence 的 greedy 流与串行逐 token parity；readout 的
      aggregate tok/s、p50/p99 TTFT/ITL；B4 ≥3×、B8 ≥6× 是方向性 exit criteria，
      不要求单轮达成。每轮必须给出该轮自己的可验证证据（test/parity/readout）。
-   - **当前 target（2026-11-08 起，developer 选定 A）**：projection batching 已完成
-     （MLP、GDN 四个 projection、attention q/k/v）；剩余大头是 per-sequence core。
-     按收益顺序：① batch GDN core（conv1d/gdn_scan 的 per-seq state pointer 数组；
-     l2/rms row-wise 用 seq=B）；② batch attention core（multi-sequence
-     flash-decoding，per-seq KV）；③ 修 batched `linear_residual` 的 ulp 后 batch
-     `ssm_out`/`wo`。不要回到 projection 微优化；每轮只做其中一块的 0→1。
+   - **当前 target（2026-11-08 起，developer 选定 A）**：projection batching、
+     GDN core（conv1d/gdn_scan group kernel）与 attention core（multi-sequence
+     kernel，per-seq KV；split 深度按 per-seq 分派）都已完成并 bitwise。下一步按
+     收益顺序：① 查清 batched `linear_residual` 对实际激活值的 ulp，然后 batch
+     `ssm_out`/`wo`（64 个 output projection 仍是 per-seq）；② batched
+     split/combine kernel（deep sequence 现在在 group core 内按 per-seq launch）；
+     ③ KV row scatter（消掉每层 2×B 次小 D2D copy）；④ 重新评估 MLP/tensor-core。
+     不要回到 projection 微优化；每轮只做其中一块的 0→1。
 2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache；KV 先 f16
    再 q8；长上下文 flash-decoding/split-KV。
 3. **Phase 3** — decode kernel roofline + CUDA graph/layer fusion。

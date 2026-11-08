@@ -15,9 +15,9 @@ struct DeviceModelState;
 
 // Per-batch scratch for one decode step over independent sequences.
 //
-// Attention/GDN still run per sequence (their KV/GDN state lives in each
-// DeviceModelState); the row-wise MLP and lm_head see one [batch, hidden]
-// activation, so their weights are read once per step instead of once per
+// Attention/GDN state (KV cache, recurrent state) lives in each
+// DeviceModelState; the row-wise projections and the group cores consume the
+// whole batch so each weight is read once per step instead of once per
 // sequence. This is the first serving-batching path: it removes the repeated
 // weight pass that dominates multi-session decode without requiring a fused
 // whole-model kernel.
@@ -28,14 +28,16 @@ struct DeviceBatchState {
     runtime::cuda::DeviceBuffer normed;     // [batch, hidden]
     runtime::cuda::DeviceBuffer logits;     // [batch, vocab]
     DeviceMlpWorkspace mlp_workspace;
-    // GDN row-wise projections for the whole group; the recurrent core and
-    // ssm_out stay per sequence so greedy parity is preserved.
+    // GDN row-wise projections for the whole group; the recurrent core runs as
+    // one group kernel and ssm_out stays per sequence so greedy parity holds.
     DeviceGdnWorkspace gdn_workspace;
-    // Per-layer state pointers and the run-wide past cursors for gdn_core_batch.
+    // Per-layer state pointers and the run-wide position cursors for the group
+    // GDN/attention cores.
     std::vector<DeviceGdnState*> gdn_states;
-    std::vector<int> gdn_pasts;
-    // Full-attention q/k/v projections for the group; the RoPE/attention core
-    // and output projection stay per sequence.
+    std::vector<DeviceAttentionState*> attention_states;
+    std::vector<int> pasts;
+    // Full-attention q/k/v projections and group core for the batch; q, rope
+    // tables and attn land in attention_workspace.
     DeviceAttentionWorkspace attention_workspace;
     runtime::cuda::DeviceBuffer attention_k;
     runtime::cuda::DeviceBuffer attention_v;

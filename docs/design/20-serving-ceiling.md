@@ -202,14 +202,22 @@ projection + per-seq core/out 在 block 和 full model 上都恢复 **bitwise**�
 **当前已启用**：`decode_batch` 对 48 个 GDN 层的四个 projection 做 group 批量
 （`gdn_project(seq=B)`）；GDN core 的 **conv1d + gdn_scan 一次 group kernel**
 （per-seq window/recurrent pointer 数组），L2/RMS 按 group 行批量；只剩 `ssm_out`
-per-seq。MLP 批量；16 个 full-attention 层的 q/k/v projection 也批量，
-RoPE/attention/gate 与输出投影 per-seq（attention core 还未 batch）。真实 27B
-batch vs single bitwise。`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到
-**2.16/2.39/2.81 req/s**（GDN projections +16.6%，GDN core L2/RMS +5.9%，
-batched conv/scan +4.5%，attention q/k/v +0.4%）。对照 llama.cpp 同一 recipe 的
-leverage 1.49/1.92/2.19×，当前 instinct 是 **1.08/1.20/1.41×**；下一步的大头是
-**batched attention core**（multi-sequence flash-decoding，per-seq KV），然后
-output projections 需要 batched `linear_residual` 对实际值 bitwise 后才能批量。
+per-seq。MLP 批量。16 个 full-attention 层的 q/k/v projection 也批量，q/k norm 与
+RoPE 按 group 行一次完成（group 的 [B, half_rot] position 表），attention 走
+**multi-sequence 单 kernel**（grid `z=batch`，per-seq KV cache 与 `kv_len`），
+sigmoid gate 按 group 行；只剩 `attention_out` per-seq。total ≥ 64 的 split-KV
+sequence 在 group core 内部走 per-sequence split/combine launch，浅层 sequence 仍走一次
+batched kernel，q/k norm、RoPE、gate 始终按 group 行；跨阈值的混合 group 也 bitwise。真实
+27B batch vs single **双场景 bitwise**（短上下文全走 group kernel；70-token + 5-token 的
+混合 group 同时覆盖 batch attention 与 split 分派，greedy 流都不翻转）。`--tier batch`
+c=2/4/8 从 1.91/1.98/2.17 提升到 **2.22/2.54/3.07 req/s**（三次重复
+2.22–2.23 / 2.54–2.55 / 3.02–3.09；GDN projections +16.6%，GDN core L2/RMS +5.9%，
+batched conv/scan +4.5%，attention q/k/v +0.4%，attention core +3.2%/+6.7%/+7.5%）。
+对照 llama.cpp 同一 recipe 的 leverage 1.49/1.92/2.19×，当前 instinct 是
+**1.12/1.28/1.54×**。下一步的大头是 output projections（`attention_out`/`gdn_out`）：
+它们要等 batched `linear_residual` 对实际激活值 bitwise 之后才能批量。batched
+split/combine kernel（把 deep sequence 也收回一次 launch）与 KV row scatter（消掉每层
+2×B 次小 D2D copy）是随后的一步。
 
 ### Phase 2 — prefill 与 KV
 

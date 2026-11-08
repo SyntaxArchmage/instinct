@@ -90,6 +90,97 @@ void check_split(int kv_len, int heads, int kv_heads, int head_dim, int splits,
     expect_out(device_out, c.expected, name);
 }
 
+void check_batch() {
+    constexpr int kBatch = 3;
+    constexpr int kHeads = 4;
+    constexpr int kKvHeads = 2;
+    const int kv_lens[kBatch] = {2, 5, 9};
+    using instinct::kernel::cuda::Status;
+    for (int values = 1; values <= 8; ++values) {
+        const int head_dim = 32 * values;
+        instinct::test::DeviceBuffer device_q[kBatch];
+        instinct::test::DeviceBuffer device_k[kBatch];
+        instinct::test::DeviceBuffer device_v[kBatch];
+        instinct::test::DeviceBuffer device_out[kBatch];
+        const float* q_ptrs[kBatch];
+        const float* k_ptrs[kBatch];
+        const float* v_ptrs[kBatch];
+        float* out_ptrs[kBatch];
+        std::vector<float> expected[kBatch];
+        for (int index = 0; index < kBatch; ++index) {
+            const Case c = make_case(1, kv_lens[index], kHeads, kKvHeads, head_dim);
+            const std::size_t q_bytes = c.q.size() * sizeof(float);
+            const std::size_t kv_bytes = c.k.size() * sizeof(float);
+            CHECK(device_q[index].allocate(q_bytes));
+            CHECK(device_k[index].allocate(kv_bytes));
+            CHECK(device_v[index].allocate(kv_bytes));
+            CHECK(device_out[index].allocate(q_bytes));
+            CHECK(device_q[index].upload(c.q.data(), q_bytes));
+            CHECK(device_k[index].upload(c.k.data(), kv_bytes));
+            CHECK(device_v[index].upload(c.v.data(), kv_bytes));
+            q_ptrs[index] = static_cast<const float*>(device_q[index].data());
+            k_ptrs[index] = static_cast<const float*>(device_k[index].data());
+            v_ptrs[index] = static_cast<const float*>(device_v[index].data());
+            out_ptrs[index] = static_cast<float*>(device_out[index].data());
+            expected[index] = c.expected;
+        }
+        CHECK(instinct::kernel::cuda::attention_batch(
+                  q_ptrs, k_ptrs, v_ptrs, kv_lens, out_ptrs, kBatch, kHeads,
+                  kKvHeads, head_dim) == Status::Ok);
+        for (int index = 0; index < kBatch; ++index) {
+            expect_out(device_out[index], expected[index],
+                       "cuda attention batch head_dim sweep");
+        }
+    }
+
+    instinct::test::DeviceBuffer device_q_once;
+    instinct::test::DeviceBuffer device_out_once;
+    CHECK(device_q_once.allocate(4 * sizeof(float)));
+    CHECK(device_out_once.allocate(4 * sizeof(float)));
+    const float* pointer = static_cast<const float*>(device_q_once.data());
+    float* out = static_cast<float*>(device_out_once.data());
+    const float* q_one[1] = {pointer};
+    const float* k_one[1] = {pointer};
+    const float* v_one[1] = {pointer};
+    const float* null_one[1] = {nullptr};
+    float* out_one[1] = {out};
+    const int len_one[1] = {4};
+    const int len_zero[1] = {0};
+    CHECK(instinct::kernel::cuda::attention_batch(nullptr, k_one, v_one, len_one,
+                                                  out_one, 1, 1, 1, 32) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_batch(q_one, nullptr, v_one, len_one,
+                                                  out_one, 1, 1, 1, 32) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_batch(q_one, k_one, nullptr, len_one,
+                                                  out_one, 1, 1, 1, 32) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_batch(q_one, k_one, v_one, nullptr,
+                                                  out_one, 1, 1, 1, 32) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_batch(q_one, k_one, v_one, len_one,
+                                                  nullptr, 1, 1, 1, 32) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_batch(q_one, k_one, v_one, len_one,
+                                                  out_one, 0, 1, 1, 32) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_batch(q_one, k_one, v_one, len_one,
+                                                  out_one, 17, 1, 1, 32) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_batch(q_one, k_one, v_one, len_zero,
+                                                  out_one, 1, 1, 1, 32) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_batch(null_one, k_one, v_one, len_one,
+                                                  out_one, 1, 1, 1, 32) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_batch(q_one, k_one, v_one, len_one,
+                                                  out_one, 1, 3, 2, 32) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_batch(q_one, k_one, v_one, len_one,
+                                                  out_one, 1, 1, 1, 33) ==
+          Status::Unsupported);
+}
+
 void check_attention() {
     instinct::test::DeviceBuffer device_q;
     instinct::test::DeviceBuffer device_k;
@@ -117,6 +208,7 @@ void check_attention() {
     for (int values = 1; values <= 8; ++values) {
         check_split(9, 1, 1, 32 * values, 2, "cuda attention split head_dim sweep");
     }
+    check_batch();
 
     const float* pointer = static_cast<const float*>(device_q.data());
     float* out = static_cast<float*>(device_out.data());
