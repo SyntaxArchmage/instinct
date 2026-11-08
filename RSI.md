@@ -1,9 +1,9 @@
-# RSI.md — hourly dev loop prompt
+# RSI.md — 10-minute dev loop prompt
 
 Run this prompt as-is to start the loop:
 
 ```
-/loop 1h
+/loop 10m
 
 你在这个 repo 的根目录里跑一个每小时一次的 dev loop。每次只推进 MVP 的一小块，不扩 scope。
 
@@ -117,7 +117,8 @@ F. 输出（简短）
 - 与 05/07 的既定 decision 冲突。
 遇到以上情况只报告，不自行扩大范围。
 
-时间盒：每轮实现控制在 ~40 分钟内，剩余时间用于验证与报告。
+时间盒：每轮实现尽量控制在 ~8 分钟内，剩余时间用于验证与报告；超过 10m 的 round
+顺延到下一次 tick。
 ```
 
 ## Notes
