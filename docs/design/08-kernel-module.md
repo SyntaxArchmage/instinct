@@ -357,6 +357,19 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   在 accumulation loop 外，smoke 无回归。辅助载体最多是
   一个 `[seq, out_dim]` 数据 + 两个 `[out_dim]` 向量；新增 epilogue 若超出它要先改
   参数，而不是逐个加 ad-hoc 指针。
+  **F32 narrow-out（2026-11-08）**：27B 里唯一的 F32 2D 权重是 GDN 的
+  `ssm_alpha` / `ssm_beta`（`[5120, 48]`，每层各约 1 MiB；48 层 → 96
+  launches/step；profile share 见 [20](20-serving-ceiling.md) 的 forward-width
+  复读）。`<Tokens=8, Rows=4>` 的 `tile_grid` 是
+  `ceil(out_dim / (8 warps × Rows))`，out_dim=48 时 grid=(2,1,1)：每 call
+  40 µs（约 25 GB/s）。generic 根因是 tile policy 不看 out_dim：宽 out_dim 用
+  Rows=4/8 warps 摊销 x 读取，窄 out_dim 下 block 数不足（2/132 SM）。修法顺序：
+  (1) 按 block 预算选 Rows/每 block 的 warp 数，必要时 split-K；(2) model 层把
+  beta+alpha 合成一个 96-row 输出（一次 launch、一次 x pass）。注意 beta 是
+  `Sigmoid`、alpha 是 `SoftplusAffine`，合成会超出上面「epilogue 最多一个
+  `[seq, out_dim]` + 两个 `[out_dim]` 向量」的辅助载体约定，需要 segmented
+  epilogue 或分两次写回。weight bytes 下限 94 MB/step ÷ 2 TB/s ≈ 47 µs/step；
+  当前 3.9 ms/step，差距在并行度不在带宽。
 - `rope(v, tokens, heads, head_dim, rot, cos_table, sin_table)`：in-place NeoX-style，
   pair i 与 i+rot/2，tail 不变；cos/sin 是 device `[tokens, rot/2]` per-call 表；
   rot=0 为 no-op。等价于 `rope_positioned(..., first_position=0)`。
@@ -586,7 +599,15 @@ staging 减少 barrier；tile 至少 M=16 rows × N=8 tokens，B 由 block 内�
 - (b) 接进 `linear` 的 Q4_0 路径后，`check_gdn_batch_bitwise` 的 seq=2..8 逐位一致、
   27B batch-vs-single 逐位一致；CPU 参考仍走 tolerance。
 - (c) 用编译期开关选择 MMA/dp4a，保留 dp4a fallback；不做运行时 autotune。
-  任一条不过就把 MMQ 记为 rejected，不再投入。
+- 任一条不过就把 MMQ 记为 rejected，不再投入。
+
+**评估（2026-11-08，gate 未执行）**：§10 (c) 已用同一 `mma.sync.m16n8k32`
+形态给出上限；本 gate 的三项改动只回收那版原型的 staging 开销，不改变
+sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。结论：
+**MMQ 以 mma.sync 形态 deferred**，限于本 H800/sm_90 target；sm_89/sm_120
+没有 wgmma、mma.sync 是它们的满速路径，若要在那些 target 上做，必须在各自
+硬件上重跑同一 gate。sm_90a 的 wgmma 是唯一能上数倍的路，Hopper-only，
+属 [20](20-serving-ceiling.md) Phase 5 的 Tier B/平台决策，不在当前 target 内。
 
 ## 明确不做（结构简化）
 

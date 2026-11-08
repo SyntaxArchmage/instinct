@@ -38,12 +38,16 @@ benchmark）已完成；本 loop 进入
      staging-bound，慢 4×）；Q5_K 已统一到 dp4a（B=8 的 ssm_out 快 2.5×，
      lane decode path 删除）；split grid 已展平、rope 表已改为 model-load 常量
      （position-indexed）。prefill linear 的 tile 上限与 MMQ decision gate 见
-     08 §11（microbenchmark 受 L2 影响，见文中的阅读注意）。下一步按收益顺序：① tensor-core/MMQ 原型（Phase 2，先过 08 的 gate）；② dp4a
-     full tile 的 latency tiling（Rows/unroll/WMMA 已试且无收益）；③ 重新评估
-     MLP/tensor-core。Q6_K lm_head 按 [13] 已否决两条替代路径，不再投入。每轮
-     只做其中一块的 0→1。
-2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache；KV 先 f16
-   再 q8；长上下文 flash-decoding/split-KV。
+     08 §11（microbenchmark 受 L2 影响，见文中的阅读注意）。MMQ 以 mma.sync 形态
+     已 deferred（08 §11，限于本 sm_90 target）；batch-tier 的 nsys 复读与 F32
+     alpha/beta 的定位见 20 的 Phase 1。下一步按收益顺序：① GDN alpha/beta 所在
+     的 narrow-out_dim linear tile policy（08 §10；当前 `<8,4>` 在 out_dim=48 上
+     只发 2 个 block）；② prefill 的 chunked/continuous 调度与 tile；③ Phase 3
+     的 launch/fusion audit（burst-only 窗口量化 gap）。Q6_K lm_head 按 [13] 已
+     否决两条替代路径，不再投入。每轮只做其中一块的 0→1。
+2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache（tensor-core
+   见 08 §11：int8 mma.sync 已 deferred）；KV 先 f16 再 q8；长上下文
+   flash-decoding/split-KV。
 3. **Phase 3** — decode kernel roofline + CUDA graph/layer fusion。
 4. **Tier B megakernel** 只有 20 的五个 gate 同时成立才进入；不要提前做。
    `DeviceModel::decode_batch` 的 MLP/lm_head batching 不是 megakernel，不要把它

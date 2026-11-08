@@ -262,6 +262,34 @@ tiling/latency（约 30% HBM）。尝试过 **int8 WMMA**（m16n16k16，per-unit
 `accumulate_k_lane` 一起删除。下一个剩余项是 Q6_K lm_head（0.87 TB/s，46%
 HBM）与 dp4a full tile 的 latency tiling。
 
+**同一 trace 按 forward 宽度复读（2026-11-08 15:07；trace 存于
+`var/perf/batch-tier-20261108.nsys-rep`）**：114,426 kernels、3.199 s kernel
+time；runtime span 5.77 s 还含模型 upload（cudaMemcpy API 1.79 s），扣除这两项
+后的 0.78 s 是 launch gap + API/同步的上界，不可归因，burst-only 窗口留给
+Phase 3。110 个 forward = 64 个 B=1（sequential leg 62 + burst ramp 2）+ 24 个
+B=8 + 12 个 B=2..7（burst 请求错开到达/离开的 ramp-up/drain）+ 10 个
+prefill（seq=32）。逐项：
+
+- **batch-8 的单个 step 约 37–38 ms GPU 时间**：Q4_0 dp4a `<8,4>`
+  22.1 ms（59%）、F32 linear 3.9 ms（10%）、Q6_K lm_head 2.7 ms（7%）、
+  `gdn_scan_batch` 2.7 ms（7%）、Q5_K dp4a 2.5 ms（7%）、`attention_batch`
+  1.5 ms（4%）、Q4_1 `ffn_down` 1.1 ms（3%），其余 conv1d_batch/rope/norm/
+  quant ≈1.4 ms（4%）。Q4_0/Q5_K/Q4_1 dp4a + lm_head ≈29 ms/step 仍是 weight
+  读取；按每 step 读一遍 16 GiB 模型算约 30% HBM，剩余是 tiling/latency（见上）。
+- **prefill 占 trace kernel time 约 28%**：10 个 32-token prefill 共约 0.90 s
+  （Q4_0 `<8,4>` 的 gridY=4 部分 696 ms、Q5_K 79 ms、Q4_1 34 ms、F32 38 ms、
+  lm_head 10 ms）。8-token tile 每次重读 weight（[08](08-kernel-module.md) §11
+  阅读注意 b）；这是 Phase 2 的 chunked prefill / tile 的收益来源，不是 decode
+  的问题。
+- **F32 linear 占 trace kernel time 6.5%**（上一段只数了 `<8,4>` 的 130.8 ms
+  ≈4%；加上 `T=1` 51.4 ms 与 tail 25.7 ms 共 207.9 ms = 6.5%），全部是 GDN 的
+  `ssm_alpha` / `ssm_beta`（96 launches/step）；B=8 的 96 个 call 合计
+  3.9 ms/step（step 内 10%）。narrow-out_dim 的根因与修法见
+  [08](08-kernel-module.md) §10；这是下一轮 GDN 路径的 0→1。
+- 其余：`rms_norm_q8` 62 ms（1.9%）、serial `attention_kernel` 72 ms（2.2%，
+  B=1 路径）、`kv_append` 0.8 ms（576 次，scatter 已不是成本项）、embedding
+  0.2 ms。
+
 ### Phase 2 — prefill 与 KV
 
 **prefill linear 的 tile 上限（2026-11-08）**：Q4_0 gate shape `17408×5120` 在
@@ -271,7 +299,9 @@ T=8..128 的 per-call 时间与有效带宽见 `test_cuda_linear` 的 `check_bat
 MMQ decision gate 见 [08](08-kernel-module.md) §11。
 
 - Prefill 走 tensor-core/MMQ 路径（sm_89/sm_120 上 FP8/FP4 优先于 dp4a），
-  与 decode 分离；chunked prefill 消除 head-of-line blocking。
+  与 decode 分离；chunked prefill 消除 head-of-line blocking。int8 `mma.sync`
+  形态在本 target 上已按 [08](08-kernel-module.md) §11 deferred；sm_89/sm_120
+  的 tensor-core 路线要在各自硬件上重跑同一 gate。
 - **这是一个 hypothesis，不是已证实的目标**：repo 已实测否决 shared-memory block
   GEMM、Q5_K row reuse 等路径；tensor-core/MMQ + activation quant 需要先做
   prototype，再承诺绝对 t/s。

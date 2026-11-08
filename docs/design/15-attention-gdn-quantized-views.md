@@ -44,4 +44,7 @@ linear 决定仍然有效。
   `seq` 分配）。
 - block matrix view lifetime：是否由 Model-owned plan 持有 `bind_block` 结果，避免悬空。
 - batched linear 的 tile 大小（当前 8）的统一调优；FFN/attention/GDN 共用同一条路径。
+  out_dim 窄时（GDN `ssm_alpha`/`ssm_beta` 48 行）`<8,4>` 只剩 2 个 block，tile
+  policy 需要按 block 预算选 Rows；根因与修法见 [08](08-kernel-module.md) §10
+  的 F32 narrow-out。
 - block cache / prefetch 策略见 [10](10-weight-binding.md) OPEN。
