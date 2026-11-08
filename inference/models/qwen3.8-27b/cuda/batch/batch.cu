@@ -7,6 +7,8 @@
 #include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/rms_norm.h"
 
+#include <cuda_runtime.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -88,22 +90,80 @@ bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,
     if (status != kc::Status::Ok) return fail_batch("embedding lookup failed");
 
     std::optional<GdnStateShape> gdn_shape;
+    std::optional<AttentionGeometry> attention_shape;
     for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
         if (layers_[layer].attention.has_value()) {
+            if (!attention_shape) {
+                attention_shape = attention_geometry(config_);
+                if (!attention_shape) {
+                    return fail_batch("invalid attention shape");
+                }
+            }
+            const AttentionGeometry& dims = *attention_shape;
+            const std::size_t kv_bytes =
+                static_cast<std::size_t>(batch) *
+                static_cast<std::size_t>(dims.kv_dim) * sizeof(float);
+            if (!scratch->attention_k.reserve(kv_bytes) ||
+                !scratch->attention_v.reserve(kv_bytes)) {
+                return fail_batch("cannot reserve attention KV batch");
+            }
+            float* k_batch = static_cast<float*>(scratch->attention_k.data());
+            float* v_batch = static_cast<float*>(scratch->attention_v.data());
+            status = attention_project(config_, *layers_[layer].attention,
+                                       hidden_rows, batch,
+                                       &scratch->attention_workspace, k_batch,
+                                       v_batch);
+            if (status != kc::Status::Ok) {
+                return fail_batch("attention project layer " +
+                                  std::to_string(layer) + " failed");
+            }
+            const float* qg =
+                static_cast<const float*>(scratch->attention_workspace.qg.data());
             for (int index = 0; index < batch; ++index) {
                 DeviceModelState* state = states[index];
-                float* row =
-                    hidden_rows + static_cast<std::size_t>(index) * hidden;
-                float* out =
-                    post_attn + static_cast<std::size_t>(index) * hidden;
-                status = full_attention_block(
-                    config_, *layers_[layer].attention, row, 1,
-                    state->length, &state->layers[layer].attention,
-                    &state->attention_workspace, out);
+                const int past = state->length;
+                DeviceAttentionState* attention =
+                    &state->layers[layer].attention;
+                if (!attention->reserve(past + 1, dims.kv_dim, past)) {
+                    return fail_batch("attention state reserve layer " +
+                                      std::to_string(layer) + " sequence " +
+                                      std::to_string(index) + " failed");
+                }
+                float* k_cache = static_cast<float*>(attention->k.data());
+                float* v_cache = static_cast<float*>(attention->v.data());
+                const std::size_t row_bytes =
+                    static_cast<std::size_t>(dims.kv_dim) * sizeof(float);
+                if (cudaMemcpyAsync(
+                        k_cache + static_cast<std::size_t>(past) * dims.kv_dim,
+                        k_batch + static_cast<std::size_t>(index) * dims.kv_dim,
+                        row_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                    cudaMemcpyAsync(
+                        v_cache + static_cast<std::size_t>(past) * dims.kv_dim,
+                        v_batch + static_cast<std::size_t>(index) * dims.kv_dim,
+                        row_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                    return fail_batch("attention KV copy layer " +
+                                      std::to_string(layer) + " sequence " +
+                                      std::to_string(index) + " failed");
+                }
+                float* attn = static_cast<float*>(
+                    state->attention_workspace.attn.data());
+                status = attention_core(
+                    config_, *layers_[layer].attention,
+                    qg + static_cast<std::size_t>(index) * 2 * dims.q_dim, 1,
+                    past, -1, attention, &state->attention_workspace, attn);
                 if (status != kc::Status::Ok) {
-                    return fail_batch("layer " + std::to_string(layer) +
-                                      " sequence " + std::to_string(index) +
-                                      " failed");
+                    return fail_batch("attention core layer " +
+                                      std::to_string(layer) + " sequence " +
+                                      std::to_string(index) + " failed");
+                }
+                status = attention_out(
+                    config_, *layers_[layer].attention, attn, 1,
+                    hidden_rows + static_cast<std::size_t>(index) * hidden,
+                    post_attn + static_cast<std::size_t>(index) * hidden);
+                if (status != kc::Status::Ok) {
+                    return fail_batch("attention out layer " +
+                                      std::to_string(layer) + " sequence " +
+                                      std::to_string(index) + " failed");
                 }
             }
         } else {

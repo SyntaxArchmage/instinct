@@ -59,6 +59,27 @@ struct DeviceAttentionWorkspace {
     bool reserve(int seq, int hidden, int q_dim, int half_rot);
 };
 
+// Row-wise projections: pre-norm + wq/wk/wv over `seq` rows. The projected qg
+// lands in workspace->qg; k/v are [seq, kv_dim] (a serial block points them at
+// the state's new KV rows, a batch caller at scratch). A group caller may use
+// seq = group width; the core stays per sequence.
+instinct::kernel::cuda::Status attention_project(
+    const Config& config, const DeviceAttentionWeights& weights, const float* x,
+    int seq, DeviceAttentionWorkspace* workspace, float* k, float* v);
+
+// Per-sequence core: q/k norm, RoPE, attention, sigmoid gate. k/v must already
+// contain the new rows at `past`; qg is one sequence's [2*q_dim]. Writes attn
+// [seq, q_dim].
+instinct::kernel::cuda::Status attention_core(
+    const Config& config, const DeviceAttentionWeights& weights,
+    const float* qg, int seq, int past, int position, DeviceAttentionState* state,
+    DeviceAttentionWorkspace* workspace, float* attn);
+
+// Output projection + residual: [seq, q_dim] -> [seq, hidden], adding x.
+instinct::kernel::cuda::Status attention_out(
+    const Config& config, const DeviceAttentionWeights& weights,
+    const float* attn, int seq, const float* x, float* out);
+
 // x/out are device [seq, hidden]; out may alias x. `past` is the KV cursor of
 // the first new token; RoPE uses `position` (absolute, defaults to past) so an
 // MTP draft cache can hold only draft tokens while keeping main-sequence

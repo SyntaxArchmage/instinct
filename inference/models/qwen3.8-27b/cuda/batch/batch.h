@@ -1,5 +1,6 @@
 #pragma once
 
+#include "qwen3.8-27b/cuda/attention.h"
 #include "qwen3.8-27b/cuda/gdn.h"
 #include "qwen3.8-27b/cuda/swiglu_mlp.h"
 
@@ -29,6 +30,11 @@ struct DeviceBatchState {
     // GDN row-wise projections for the whole group; the recurrent core and
     // ssm_out stay per sequence so greedy parity is preserved.
     DeviceGdnWorkspace gdn_workspace;
+    // Full-attention q/k/v projections for the group; the RoPE/attention core
+    // and output projection stay per sequence.
+    DeviceAttentionWorkspace attention_workspace;
+    runtime::cuda::DeviceBuffer attention_k;
+    runtime::cuda::DeviceBuffer attention_v;
 };
 
 }  // namespace instinct::models::qwen38::cuda

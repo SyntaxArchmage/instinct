@@ -200,12 +200,14 @@ ulp 级差异，足以让 greedy argmax 翻转。把 `ssm_out` 改回 per-seq �
 projection + per-seq core/out 在 block 和 full model 上都恢复 **bitwise**。
 
 **当前已启用**：`decode_batch` 对 48 个 GDN 层的四个 projection 做 group 批量
-（`gdn_project(seq=B)`），conv/scan 与 `ssm_out` 保持 per-seq；MLP 批量；attention
-仍 per-seq。真实 27B batch vs single bitwise。`--tier batch` c=2/4/8 从
-1.91/1.98/2.17 提升到 **2.07/2.21/2.53 req/s**（c=8 +16.6%）。下一步是 attention
-的 q/k/v/o projection batching（同样先做 block parity），以及让 batched
-`linear_residual` 对 GDN/attention 的实际值也 bitwise，从而把 `ssm_out` 与
-attention 的输出投影也批量掉。
+（`gdn_project(seq=B)`），conv/scan 与 `ssm_out` 保持 per-seq；MLP 批量；16 个
+full-attention 层的 **q/k/v projection** 也做 group 批量（`attention_project`），
+RoPE/attention/gate 与输出投影保持 per-seq。真实 27B batch vs single bitwise。
+`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到 **2.10/2.26/2.54 req/s**
+（GDN projections c=8 +16.6%，attention q/k/v 再 +0.4%）。attention 的 q/k/v
+权重占比在 c=8 很小，下一步的大头是 **per-sequence 的 attention/GDN core**（RoPE/
+attention/scan）与 **output projections**（需要 batched `linear_residual` 对实际值
+bitwise，才能把 `ssm_out`/`wo` 也批量掉）。
 
 ### Phase 2 — prefill 与 KV
 

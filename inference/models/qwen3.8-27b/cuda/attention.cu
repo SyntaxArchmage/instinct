@@ -120,13 +120,12 @@ bool DeviceAttentionWorkspace::reserve(int seq, int hidden, int q_dim, int half_
     return true;
 }
 
-kc::Status full_attention_block(const Config& config,
-                                const DeviceAttentionWeights& weights, const float* x,
-                                int seq, int past, DeviceAttentionState* state,
-                                DeviceAttentionWorkspace* workspace, float* out,
-                                int position) {
-    if (x == nullptr || out == nullptr || state == nullptr || workspace == nullptr ||
-        seq <= 0 || past < 0) {
+kc::Status attention_project(const Config& config,
+                             const DeviceAttentionWeights& weights, const float* x,
+                             int seq, DeviceAttentionWorkspace* workspace, float* k,
+                             float* v) {
+    if (x == nullptr || workspace == nullptr || k == nullptr || v == nullptr ||
+        seq <= 0) {
         return kc::Status::Error;
     }
     const auto shape = attention_geometry(config);
@@ -135,13 +134,62 @@ kc::Status full_attention_block(const Config& config,
         return kc::Status::Error;
     }
     const AttentionGeometry& dims = *shape;
-    const int q_dim = dims.q_dim;
-    const int kv_dim = dims.kv_dim;
+    const int half_rot = rot / 2;
+    if (!workspace->reserve(seq, dims.hidden, dims.q_dim, half_rot)) {
+        return kc::Status::Error;
+    }
+    float* normed = static_cast<float*>(workspace->normed.data());
+    float* qg = static_cast<float*>(workspace->qg.data());
+
+    kc::DeferSync defer;
+    // q/k/v share `normed`; one fused norm+quantization feeds all three.
+    const bool q4_shared =
+        weights.wq.type() == instinct::kernel::kTypeQ4_0 ||
+        weights.wk.type() == instinct::kernel::kTypeQ4_0 ||
+        weights.wv.type() == instinct::kernel::kTypeQ4_0;
+    kc::Q4Activation q4;
+    const float* attn_norm = static_cast<const float*>(weights.attn_norm.data());
+    kc::Status status = kc::rms_norm_q4(x, attn_norm, seq, dims.hidden,
+                                       config.rms_epsilon, normed,
+                                       q4_shared ? &q4 : nullptr);
+    if (status == kc::Status::Ok) {
+        status = kc::linear(weights.wq.data(), weights.wq.type(), normed, seq,
+                            2 * dims.q_dim, dims.hidden, qg,
+                            q4_shared ? &q4 : nullptr);
+    }
+    if (status == kc::Status::Ok) {
+        status = kc::linear(weights.wk.data(), weights.wk.type(), normed, seq,
+                            dims.kv_dim, dims.hidden, k,
+                            q4_shared ? &q4 : nullptr);
+    }
+    if (status == kc::Status::Ok) {
+        status = kc::linear(weights.wv.data(), weights.wv.type(), normed, seq,
+                            dims.kv_dim, dims.hidden, v,
+                            q4_shared ? &q4 : nullptr);
+    }
+    return defer.finish(status);
+}
+
+kc::Status attention_core(const Config& config,
+                          const DeviceAttentionWeights& weights, const float* qg,
+                          int seq, int past, int position,
+                          DeviceAttentionState* state,
+                          DeviceAttentionWorkspace* workspace, float* attn) {
+    if (qg == nullptr || attn == nullptr || state == nullptr ||
+        workspace == nullptr || seq <= 0 || past < 0) {
+        return kc::Status::Error;
+    }
+    const auto shape = attention_geometry(config);
+    const int rot = static_cast<int>(config.rope_dimension_count);
+    if (!shape || rot < 0 || rot > shape->key_length || rot % 2 != 0) {
+        return kc::Status::Error;
+    }
+    const AttentionGeometry& dims = *shape;
     const int half_rot = rot / 2;
     const int total = past + seq;
     const int rope_base = position >= 0 ? position : past;
-    if (!workspace->reserve(seq, dims.hidden, q_dim, half_rot) ||
-        !state->reserve(total, kv_dim, past)) {
+    if (!workspace->reserve(seq, dims.hidden, dims.q_dim, half_rot) ||
+        !state->reserve(total, dims.kv_dim, past)) {
         return kc::Status::Error;
     }
     // Decode at depth is latency-bound on the serial KV loop; split it across
@@ -183,75 +231,94 @@ kc::Status full_attention_block(const Config& config,
         workspace->rope_freq_base = config.rope_freq_base;
     }
 
-    float* normed = static_cast<float*>(workspace->normed.data());
-    float* qg = static_cast<float*>(workspace->qg.data());
     float* q = static_cast<float*>(workspace->q.data());
-    float* attn = static_cast<float*>(workspace->attn.data());
     float* k_cache = static_cast<float*>(state->k.data());
     float* v_cache = static_cast<float*>(state->v.data());
     const float* cos_table = static_cast<const float*>(workspace->cos_table.data());
     const float* sin_table = static_cast<const float*>(workspace->sin_table.data());
+    float* k_new = k_cache + static_cast<std::size_t>(past) * dims.kv_dim;
 
     kc::DeferSync defer;
-    // q/k/v share `normed`; one fused norm+quantization feeds all three.
-    const bool q4_shared =
-        weights.wq.type() == instinct::kernel::kTypeQ4_0 ||
-        weights.wk.type() == instinct::kernel::kTypeQ4_0 ||
-        weights.wv.type() == instinct::kernel::kTypeQ4_0;
-    kc::Q4Activation q4;
-    const float* attn_norm = static_cast<const float*>(weights.attn_norm.data());
-    kc::Status status = kc::rms_norm_q4(x, attn_norm, seq, dims.hidden,
-                                       config.rms_epsilon, normed,
-                                       q4_shared ? &q4 : nullptr);
-    if (status == kc::Status::Ok) {
-        status = kc::linear(weights.wq.data(), weights.wq.type(), normed, seq,
-                            2 * q_dim, dims.hidden, qg,
-                            q4_shared ? &q4 : nullptr);
-    }
-    float* k_new = k_cache + static_cast<std::size_t>(past) * kv_dim;
-    float* v_new = v_cache + static_cast<std::size_t>(past) * kv_dim;
-    if (status == kc::Status::Ok) {
-        status = kc::linear(weights.wk.data(), weights.wk.type(), normed, seq,
-                            kv_dim, dims.hidden, k_new, q4_shared ? &q4 : nullptr);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::linear(weights.wv.data(), weights.wv.type(), normed, seq,
-                            kv_dim, dims.hidden, v_new, q4_shared ? &q4 : nullptr);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::rms_norm_strided(
-            qg, static_cast<const float*>(weights.q_norm.data()), seq * dims.heads,
-            dims.key_length, 2 * dims.key_length, dims.key_length, config.rms_epsilon, q);
-    }
+    kc::Status status = kc::rms_norm_strided(
+        qg, static_cast<const float*>(weights.q_norm.data()), seq * dims.heads,
+        dims.key_length, 2 * dims.key_length, dims.key_length, config.rms_epsilon, q);
     if (status == kc::Status::Ok) {
         status = kc::rms_norm(k_new, static_cast<const float*>(weights.k_norm.data()),
-                              seq * dims.kv_heads, dims.key_length, config.rms_epsilon,
-                              k_new);
+                              seq * dims.kv_heads, dims.key_length,
+                              config.rms_epsilon, k_new);
     }
     if (status == kc::Status::Ok) {
-        status = kc::rope(q, seq, dims.heads, dims.key_length, rot, cos_table, sin_table);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::rope(k_new, seq, dims.kv_heads, dims.key_length, rot, cos_table,
+        status = kc::rope(q, seq, dims.heads, dims.key_length, rot, cos_table,
                           sin_table);
+    }
+    if (status == kc::Status::Ok) {
+        status = kc::rope(k_new, seq, dims.kv_heads, dims.key_length, rot,
+                          cos_table, sin_table);
     }
     if (status == kc::Status::Ok) {
         status = split_decode
                      ? kc::attention_split(
                            q, k_cache, v_cache, total, dims.heads, dims.kv_heads,
                            dims.key_length, splits,
-                           static_cast<float*>(workspace->split_partials.data()), attn)
+                           static_cast<float*>(workspace->split_partials.data()),
+                           attn)
                      : kc::attention(q, k_cache, v_cache, seq, total, dims.heads,
                                      dims.kv_heads, dims.key_length, attn);
     }
     if (status == kc::Status::Ok) {
-        status = kc::sigmoid_mul_strided(attn, qg + dims.key_length, seq * dims.heads,
-                                         dims.key_length, 2 * dims.key_length, attn);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::linear_residual(weights.wo.data(), weights.wo.type(), attn, seq,
-                                     dims.hidden, q_dim, x, out);
+        status = kc::sigmoid_mul_strided(attn, qg + dims.key_length,
+                                         seq * dims.heads, dims.key_length,
+                                         2 * dims.key_length, attn);
     }
     return defer.finish(status);
+}
+
+kc::Status attention_out(const Config& config,
+                         const DeviceAttentionWeights& weights, const float* attn,
+                         int seq, const float* x, float* out) {
+    if (attn == nullptr || x == nullptr || out == nullptr || seq <= 0) {
+        return kc::Status::Error;
+    }
+    const auto shape = attention_geometry(config);
+    if (!shape) return kc::Status::Error;
+    const AttentionGeometry& dims = *shape;
+    kc::DeferSync defer;
+    const kc::Status status = kc::linear_residual(
+        weights.wo.data(), weights.wo.type(), attn, seq, dims.hidden, dims.q_dim,
+        x, out);
+    return defer.finish(status);
+}
+
+kc::Status full_attention_block(const Config& config,
+                                const DeviceAttentionWeights& weights, const float* x,
+                                int seq, int past, DeviceAttentionState* state,
+                                DeviceAttentionWorkspace* workspace, float* out,
+                                int position) {
+    if (x == nullptr || out == nullptr || state == nullptr ||
+        workspace == nullptr || seq <= 0 || past < 0) {
+        return kc::Status::Error;
+    }
+    const auto shape = attention_geometry(config);
+    if (!shape) return kc::Status::Error;
+    const AttentionGeometry& dims = *shape;
+    const int total = past + seq;
+    if (!state->reserve(total, dims.kv_dim, past)) {
+        return kc::Status::Error;
+    }
+    float* k_cache = static_cast<float*>(state->k.data());
+    float* v_cache = static_cast<float*>(state->v.data());
+    float* k_new = k_cache + static_cast<std::size_t>(past) * dims.kv_dim;
+    float* v_new = v_cache + static_cast<std::size_t>(past) * dims.kv_dim;
+    kc::Status status = attention_project(config, weights, x, seq, workspace,
+                                          k_new, v_new);
+    if (status != kc::Status::Ok) return status;
+    status = attention_core(
+        config, weights, static_cast<const float*>(workspace->qg.data()), seq,
+        past, position, state, workspace,
+        static_cast<float*>(workspace->attn.data()));
+    if (status != kc::Status::Ok) return status;
+    return attention_out(config, weights,
+                         static_cast<const float*>(workspace->attn.data()), seq,
+                         x, out);
 }
 }  // namespace instinct::models::qwen38::cuda
