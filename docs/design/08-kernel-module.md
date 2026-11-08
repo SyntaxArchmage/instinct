@@ -586,6 +586,15 @@ trig/H2D 全部删除。同步返回。
   16K 621.1 → 596.0（-4.0%）、32K 1187.4 → 1166.7（-2.1%），三条都省下约
   **24 µs 的同一绝对量**——即这笔 depth-independent 成本被削掉了约三分之一（端到端
   收益大于 combine 自身时长差，说明旧几何下它在 split 尾部之后的排空也不便宜）。
+  **combine 再切一刀：8 warp/head（2026-11-09）**：结构本就对 `kCombineWarps` 通用，
+  把它从 4 提到 8（每 warp 8 splits，block 256 threads、merge state 8 slots/8 KB），
+  每 warp 的链再减半。实测（idle GPU 1，3 轮 interleaved A/B，每次跑前确认无
+  compute apps）：combine 自身 `gpu__time_duration` **7.23/7.10 → 7.04/6.82 µs**，
+  unique-KV 8K/64/b8 **313.8 → 311.1 µs（-0.86%，3/3 轮排序一致）**、16K 597.0 →
+  594.1（-0.5%）、32K 1160.1 → 1157.9（-0.2%）。收益只有 4-warp 那一轮的十分之一量级，
+  说明**链这条杠杆已经用尽**：剩下 ~6.9 µs 基本是 12.3 MB partials 往返的流量加折叠，
+  离 ~4-5 µs 的地板不远；再加 warp 只会摊薄流量而不再缩短等待。结论：combine 到此
+  为止，除非改 partials 的字节数（例如把 partials 存成 f16 或合并 stats）。
   **split kernel 的 block 宽度（2026-11-09）**：私有的 per-warp K/V tile 让每个
   warp 的 register 足迹固定为 96，于是 block 宽度决定这 2048/96 = 21.3 warp 的
   register 尾巴能吃到多少。4 warp/block × 5 CTAs = 20 warps/SM；改成 3 warp 后，

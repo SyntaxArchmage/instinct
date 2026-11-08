@@ -73,8 +73,10 @@ benchmark）已完成；本 loop 进入
      6-9 µs（8K 344.3 → 336.8 µs，-2.2%）；combine 的 one-warp-per-block 摊开实测
      无效（kernel 时长不变，1.1 TB/s 远离 roof），确认瓶颈是 64 步依赖链；随后按
      这条结论把 combine 改成每 (sequence, head) 一个 4-warp block、每 warp 管 1/4
-     split 区间（max 走 shared 合并、四份 (sum, acc) 按 warp 序折叠），combine 自身
-     11.5 → 7.2 µs、8K 行 336.8 → 313.9 µs（-6.8%，三条 deep 行各省 ~24 µs），见 08 §10。
+     split 区间（max 走 shared 合并、(sum, acc) 按 warp 序折叠），combine 自身
+     11.5 → 7.2 µs、8K 行 336.8 → 313.9 µs（-6.8%，三条 deep 行各省 ~24 µs）；再把
+     `kCombineWarps` 提到 8（链 16 → 8 步）只再省 0.86%（8K 313.8 → 311.1 µs，
+     combine 7.0/6.8 µs），链这条杠杆用尽，见 08 §10。
      alpha/beta 的合并与 split-K 见 08 §10 的剩余修法。Q6_K
      lm_head 按 [13] 已否决两条替代路径，不再投入。单 kernel 微优化在 serving
      readout 分辨不出时要补 A/B：serial 路径（B=1 decode/prefill）用 RSI_PERF

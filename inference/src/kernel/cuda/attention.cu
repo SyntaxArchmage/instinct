@@ -23,9 +23,10 @@ constexpr float kLog2E = 1.4426950408889634f;
 // 08 §10 for the paired A/B and the rejected 24-warp launch-bounds
 // alternative (64 B/thread spill, +9.3%).
 constexpr int kSplitWarpsPerBlock = 3;
-// Warps per (sequence, head) in the combine: each owns a contiguous quarter of
-// the split range, so the combine's serial chain is a quarter as long.
-constexpr int kCombineWarps = 4;
+// Warps per (sequence, head) in the combine: each owns a contiguous slice of the
+// split range, so the combine's serial chain is that much shorter (eight warps
+// give each one 8 splits of the 27B's 64-split head).
+constexpr int kCombineWarps = 8;
 constexpr int split_block_count(int warps) {
     return (warps + kSplitWarpsPerBlock - 1) / kSplitWarpsPerBlock;
 }
