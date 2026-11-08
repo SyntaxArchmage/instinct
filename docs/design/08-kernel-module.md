@@ -611,6 +611,18 @@ trig/H2D 全部删除。同步返回。
   `__launch_bounds__(128, 6)`**：它把 4-warp kernel 压到 80 registers 但带
   **64 B/thread 的 spill**，pinned 行 1315.1/1319.2 µs（+9.3%），spill 的代价远大于
   多出的 4 warps。
+  **block 宽度这条杠杆用尽（2026-11-09 实测）**：把 `kSplitWarpsPerBlock` 从 3 提到
+  6（192-thread block）后，几何完全按算术落地（REG:96、shared 25,600 B、register 限
+  3 CTAs = 18 warps/SM、每 block 3 个完整 kv_head pair），但 pinned 8192/64/b8 unique
+  只动 −0.4%（311.0 → 309.8，落在 0.6% 的 session spread 内，没到 1% 的门）；计划
+  指定的 fallback（2 warp/block，10 CTAs = 20 warps）反而 314.3/315.4（+1.2%）。
+  把四轮数据并排：2/3/4/6 warp = 314.8/311.0/313.8/309.8 µs，总共只差 1.3%，且与
+  warp 数、block 数都不单调——block 形状不再是杠杆，这一行已经坐在 memory roof 上
+  （与本节早先的判断一致），所以 3-warp 保持。剩下的 depth-independent ~30 µs 不是
+  几何问题：combine 已在 ~7 µs 的地板附近，要回答“这些 kernel 优化值多少端到端”
+  只能做一次 8K/64/b8 调用的时间线拆解（ncu/nsys 的 per-step 账：split、combine、
+  launch 间隙与模型侧其它 kernel），而不是再猜一个 launch 形状；serving readout 仍然
+  分辨不出这些 kernel 收益（projection 主导）。
   **lane-contiguous 值所有权被 2-way bank conflict 抵消（2026-11-09 实测并否决）**：
   把 split 路径的值维度改成 lane 连续（lane L 持有 dims [Values*L, Values*(L+1))）
   后，q、warp 私有 K/V tile、per-head partial 写、combine 的读与 out 写都变成
