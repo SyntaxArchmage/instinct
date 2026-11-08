@@ -54,9 +54,11 @@ benchmark）已完成；本 loop 进入
      `DeviceAttentionState::reserve` 在 8192→16384 边界对每层整份 K/V 做同步
      cudaMemcpy（~8192 × 1024 × 4 B × 2 × 16 层 ≈ 1.07 GB/seq；batch 同步跨越
      ~8.6 GB），是 split scratch（~6 MB）的 100–200×，优先于纯 kernel 微优化；
-     做法按 ladder 预留或 paged KV，未定；⑤ pair-path 的 split ladder 重调与更深
-     GQA 摊薄（>2 q-heads/warp），受 “splits 只依赖 kv_len” 的 bitwise 约束，见
-     08 §10 的 OPEN。alpha/beta 的合并与 split-K 见 08 §10 的剩余修法。Q6_K
+     做法按 ladder 预留或 paged KV，未定；⑤ pair-path 的 split ladder 重调，受
+     “splits 只依赖 kv_len” 的 bitwise 约束；更深 GQA 摊薄（>2 q-heads/warp）的
+     G=6 已实测否决（unique-KV 32K 1582.8 vs 1393.3 µs，register 预算，见 08 §10），
+     1× K/V 改走 block 级 shared staging / cp.async，保持 G=3 的 register 预算。
+     alpha/beta 的合并与 split-K 见 08 §10 的剩余修法。Q6_K
      lm_head 按 [13] 已否决两条替代路径，不再投入。单 kernel 微优化在 serving
      readout 分辨不出时要补 A/B：serial 路径（B=1 decode/prefill）用 RSI_PERF
      的 standard tier；batch kernel 用 server `batch` tier + `test_cuda_gdn_step`/

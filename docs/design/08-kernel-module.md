@@ -852,7 +852,14 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   KV prefetch 与 split 档位压低（§10）；自适应 split 未做，2 q-heads per warp 已落地
   （§10，门控在 ≥768 pair warps），block 级 shared KV staging + cp.async 未做。27B
   的 GQA 是 24 q-heads / 4 kv-heads：G=3 之后同一 kv_head 的 K/V 仍被 2 个 warp 各读
-  一份（2×），G=6 可到 1×但 register/occupancy 更紧，尚未测；split ladder 也需要按
+  一份（2×）。**G=6 已实测并否决（2026-11-09）**：整个 kv_head（6 q-heads）一个
+  warp 在 head_dim 256 下需要 134 个 live float/thread（48 acc + 48 q + 32 K/V
+  prefetch + 6 scores），超过 2 blocks/SM 的 128-register 预算，nvcc 出 178 regs、
+  occupancy 由 16 降到 8 warps/SM；unique-KV 32K/64/b8 为 1582.8 µs（同 session
+  G=3 对照 1394.3 µs，慢 13.5%），shared-KV 行慢 40–57%，没有 gate 格获胜（tier 与
+  parity crossing 都实现后回退，无代码落地）。1× K/V 必须保持 G=3 的 register 预算，
+  即让同一 kv_head 的两个 co-resident G=3 warp 共享 K/V chunk（block 级 shared
+  staging / cp.async），而不是加大 G。split ladder 也需要按
   pair/triple 路径重调（更少的 split 更快，见 §10），而重调与 “splits 只依赖 kv_len”
   的 batch-vs-single bitwise 约束冲突，两者如何取舍 OPEN。更深的接缝是 (splits, G)
   这个 tuple 目前由两层各自贪心：model 按深度定 splits、kernel 按 group 形状定 G，
