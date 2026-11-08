@@ -542,7 +542,8 @@ trig/H2D 全部删除。同步返回。
   （total ≤64 → splits 4），1K-context 的 `deep` tier（首读见
   [19](19-perf-readout.md)）在 c=2/4/8 停在 splits 16 → G=2，G=3 的生产格
   （≥8192 keys、batch 8）还没有 readout 场景，deep decode 的收益目前只有 kernel
-  台架证据。
+  台架证据；8K 档的尝试与 token-range 限制见 [19](19-perf-readout.md) 的
+  8K 读数段。
 - `gdn_step(state, q, k, v, gate, beta, heads, key_heads, key_dim, value_dim, out)`：
   batched delta-rule step；value head h 使用 key head `h % key_heads`（匹配 CPU GDN 的
   grouped q/k）；state 是 device `[heads, key_dim, value_dim]` 并原地更新，q/k 是

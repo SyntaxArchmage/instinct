@@ -129,6 +129,22 @@ c=4/8 的 pair warps = 768/1536 跨过 pair 门（≥768），c=2 仍在门下�
 掉到 115 t/s，decode 也从 67.8 降到 42.2（split attention 的 group 宽度效应）。
 这组数字是 `deep` tier 的基线，不是 gate。
 
+**8K context 的 c=2/4/8 读数（未落地，2026-11-09）**：部署的 G=3 64-split 格需要
+total warps ≥ 24×64×8 = 12288，只有 c=8、8193-key 起点能到；`deep` 是 1K
+（splits 16 → G=2），所以 G=3 的生产格至今没有 serving 读数。加 `deep-8k`
+（8192 prompt / 32 new、同三个 burst）被 token range 布局挡住：
+`server_bench.burst_tokens` 把第 i 条 burst prompt 放在
+`BURST_PROMPT_START + i*(prompt_tokens+1)` = 200000 + i×8193，8 条需要 65544 token
+的跨度，而 27B 的 `vocab_size` 248320 在 200000 以上只剩 48320——第 6 条（leg 5）
+结束在 token 249156，preflight 按设计 fail closed。c=8 能容纳的最大 prompt 是
+6039，到不了 8192 keys/64 splits；c=2/c=4 两条 leg 能跑（8193-key 起点，prefill
+298.5/299.6 t/s、decode 34.1/34.3 t/s），但它们停在 G=2，测不到目标格。
+unblock 两条路，都是 contract/design 变更、本轮未做：(a) tier workload 增加可选
+burst prompt 起点（只影响新 tier，现有四档 digest 逐字节不变；需改
+`contract/schema/server-suite.v1.json` 与 `server_suite`/`server_bench` 接线）；
+(b) 改 burst 布局规则、在 vocab 内向下打包（例如从 200000 向下），会改掉所有现有
+tier 的 prompt id，与本节的读数不再逐 id 可比。
+
 校验的 authority 在 `server_suite.py`：`contract/schema/server-suite.v1.json` 是
 closed schema（额外给 `instinct_contract` validator 加了 `minProperties` /
 `uniqueItems`），检查未知 key、类型、范围、非空与 tier 内不重复；`load_suite` 只补
