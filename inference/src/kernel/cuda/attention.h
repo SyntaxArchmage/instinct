@@ -26,12 +26,13 @@ constexpr std::size_t attention_split_scratch(int heads, int splits, int head_di
 
 // The group split kernel runs one warp per (warp unit, split) and `splits`
 // partial writes keep the single-head layout, so the choice below never
-// changes results: a unit is either one q-head or a pair of adjacent q-heads
-// that share one kv_head (halving the K/V loads). Pairing needs an even GQA
-// ratio and halves the warp count, so it is only selected when the shrunken
-// group still fills the device. The threshold is the measured crossover:
-// 768 pair warps (96 blocks) is neutral to ~9% better, 576 and below is
-// 3-19% worse. `single_head_warps` is heads * sum(splits) over the group.
+// changes results: a unit is one q-head or G adjacent q-heads of one kv_head,
+// which share every K/V load (the K/V traffic scales as 1/G). More heads per
+// warp means fewer warps, so G only grows while the shrunken group still fills
+// the device. Pairing (G=2) is neutral to ~9% better from 768 pair warps (96
+// blocks) and 3-19% worse at 576 and below. G=3 is measured but not enabled:
+// it needs its own parity run first (see docs/design/08 OPEN). `single_head_
+// warps` is heads * sum(splits) over the group.
 constexpr int kAttentionPairMinWarps = 768;
 constexpr int attention_split_heads_per_warp(int heads, int kv_heads,
                                              long long single_head_warps) {

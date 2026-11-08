@@ -43,7 +43,8 @@ benchmark）已完成；本 loop 进入
      alpha/beta 的定位见 20 的 Phase 1；attention KV prefetch 与 GDN batch scan
      的 cell+k cache、warp-per-chunk 映射与 `__grid_constant__` 已落地（08 §10；
      serving readout 见 20 Phase 1）；decode split attention 的 two q-heads per
-     warp 已落地（08 §10，门控在 ≥768 pair warps；pair 与 single bitwise）。
+     warp 已落地（08 §10，门控在 768 pair warps；与 single bitwise；G=3 已实测、
+     待 parity 验证后启用）。
      下一步按
      收益顺序：①（done）GDN alpha/beta 的 narrow-out_dim tile policy（08 §10 的
      `full_tile_rows`；serving readout 见 20 Phase 1）；② prefill 的

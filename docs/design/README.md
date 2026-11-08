@@ -32,9 +32,9 @@
 
 - CUDA backend 的 allocator/stream、weight streaming 与 `DeferSync` stream ownership（见 08）？
 - CUDA kernel 模块的 q8 workspace ownership/生命周期，以及随 CUDA graph capture 的迁移（见 08）？
-- CUDA attention 的 prefill K/V 复用、decode 侧 GQA 剩余 K/V 重复的继续摊薄与
-  pair-path 的 split ladder 重调，以及 GDN token-serial prefill cross-forward
-  cache（见 08）？
+- CUDA attention 的 prefill K/V 复用、decode 侧 GQA 剩余 K/V 重复的继续摊薄
+  （G=3 已实测、待启用）与 pair-path 的 split ladder 重调，以及 GDN token-serial
+  prefill cross-forward cache（见 08）？
 - attention/gdn_step 的 C ABI 形状（见 08）？
 - strided CUDA shim 与 contiguous C ABI 的映射（见 08）？
 - C ABI 版本化：符号前缀 `ik_v1_*`，还是单独的版本查询符号？

@@ -96,23 +96,23 @@ void check_split(int kv_len, int heads, int kv_heads, int head_dim, int splits,
     expect_out(device_out, c.expected, name);
 }
 
-// The pair split kernel must agree bitwise with the single-head kernel: both
-// run the same per-head update sequence over the same (head, split) chunk. A
-// 4-sequence group with the 27B shape selects the pair kernel while the
-// single-sequence call stays below the warp gate, so one shared q/k/v feeds
-// both kernels; the policy assertions keep that crossing observable.
+// The pair split kernel must agree bitwise with the single-head kernel: every
+// head runs the same per-head update sequence over the same (head, split)
+// chunk. A 4-sequence group with the 27B shape selects G=2 while the
+// single-sequence call stays below the gate, so one shared q/k/v feeds both
+// kernels; the policy assertions keep that crossing observable.
 void check_split_pair_parity() {
     constexpr int kHeads = 24;
     constexpr int kKvHeads = 4;
     constexpr int kHeadDim = 256;
     constexpr int kKvLen = 1024;
     constexpr int kSplits = 32;
-    constexpr int kBatch = 4;
+    constexpr int kMaxBatch = instinct::kernel::cuda::kBatchKernelMax;
     const long long single_warps = static_cast<long long>(kHeads) * kSplits;
     CHECK(instinct::kernel::cuda::attention_split_heads_per_warp(
               kHeads, kKvHeads, single_warps) == 1);
     CHECK(instinct::kernel::cuda::attention_split_heads_per_warp(
-              kHeads, kKvHeads, single_warps * kBatch) == 2);
+              kHeads, kKvHeads, single_warps * kMaxBatch) == 2);
 
     const auto q = instinct::test::pattern(kHeads * kHeadDim, 5, 7, 13);
     const auto k = instinct::test::pattern(kKvLen * kKvHeads * kHeadDim, 3, 11, 17);
@@ -146,19 +146,21 @@ void check_split_pair_parity() {
               static_cast<float*>(single_partials.data()),
               static_cast<float*>(single_out.data())) ==
           instinct::kernel::cuda::Status::Ok);
+    std::vector<float> single_values(q.size());
+    CHECK(single_out.download(single_values.data(), q_bytes));
 
-    // Group call: four sequences share the same input, so sequence 0 must
+    // Group calls: every sequence shares the same input, so each one must
     // reproduce the single-sequence run exactly.
-    instinct::test::DeviceBuffer group_partials[kBatch];
-    instinct::test::DeviceBuffer group_out[kBatch];
-    const float* q_ptrs[kBatch];
-    const float* k_ptrs[kBatch];
-    const float* v_ptrs[kBatch];
-    float* partial_ptrs[kBatch];
-    float* out_ptrs[kBatch];
-    int lens[kBatch];
-    int splits[kBatch];
-    for (int index = 0; index < kBatch; ++index) {
+    instinct::test::DeviceBuffer group_partials[kMaxBatch];
+    instinct::test::DeviceBuffer group_out[kMaxBatch];
+    const float* q_ptrs[kMaxBatch];
+    const float* k_ptrs[kMaxBatch];
+    const float* v_ptrs[kMaxBatch];
+    float* partial_ptrs[kMaxBatch];
+    float* out_ptrs[kMaxBatch];
+    int lens[kMaxBatch];
+    int splits[kMaxBatch];
+    for (int index = 0; index < kMaxBatch; ++index) {
         CHECK(group_partials[index].allocate(partial_bytes));
         CHECK(group_out[index].allocate(q_bytes));
         q_ptrs[index] = q_ptr;
@@ -169,14 +171,12 @@ void check_split_pair_parity() {
         lens[index] = kKvLen;
         splits[index] = kSplits;
     }
+    std::vector<float> group_values(q.size());
+    constexpr int kBatch = 4;
     CHECK(instinct::kernel::cuda::attention_split_batch(
               q_ptrs, k_ptrs, v_ptrs, lens, splits, partial_ptrs, out_ptrs,
               kBatch, kHeads, kKvHeads, kHeadDim) ==
           instinct::kernel::cuda::Status::Ok);
-
-    std::vector<float> single_values(q.size());
-    std::vector<float> group_values(q.size());
-    CHECK(single_out.download(single_values.data(), q_bytes));
     for (int index = 0; index < kBatch; ++index) {
         CHECK(group_out[index].download(group_values.data(), q_bytes));
         CHECK(single_values == group_values);
@@ -471,7 +471,8 @@ void check_attention() {
 // head_dim 256, 8 sequences. One warp per (sequence, head) walks keys in
 // order, so the per-warp latency chain bounds the kernel; `splits` > 0 times
 // the deployed split-KV path (split + combine) used from depth 64 on.
-void time_attention_group(int kv_len, int splits, int batch = 8) {
+void time_attention_group(int kv_len, int splits, int batch = 8,
+                          bool unique_kv = false) {
     CHECK(batch <= instinct::kernel::cuda::kBatchKernelMax);
     constexpr int heads = 24;
     constexpr int kv_heads = 4;
@@ -501,6 +502,8 @@ void time_attention_group(int kv_len, int splits, int batch = 8) {
     const auto* shared_v_ptr = static_cast<const float*>(shared_v.data());
     instinct::test::DeviceBuffer device_out[instinct::kernel::cuda::kBatchKernelMax];
     instinct::test::DeviceBuffer device_partials[instinct::kernel::cuda::kBatchKernelMax];
+    instinct::test::DeviceBuffer device_k[instinct::kernel::cuda::kBatchKernelMax];
+    instinct::test::DeviceBuffer device_v[instinct::kernel::cuda::kBatchKernelMax];
     const float* q_ptrs[instinct::kernel::cuda::kBatchKernelMax];
     const float* k_ptrs[instinct::kernel::cuda::kBatchKernelMax];
     const float* v_ptrs[instinct::kernel::cuda::kBatchKernelMax];
@@ -514,8 +517,20 @@ void time_attention_group(int kv_len, int splits, int batch = 8) {
             CHECK(device_partials[index].allocate(partial_values * sizeof(float)));
         }
         q_ptrs[index] = shared_q_ptr;
-        k_ptrs[index] = shared_k_ptr;
-        v_ptrs[index] = shared_v_ptr;
+        if (unique_kv) {
+            // Serving gives every sequence its own KV cache; the shared-KV
+            // rows above let L2 dedupe the reads, so this mode is the
+            // bandwidth-bound regime the gate's benefit must survive.
+            CHECK(device_k[index].allocate(k.size() * sizeof(float)));
+            CHECK(device_v[index].allocate(v.size() * sizeof(float)));
+            CHECK(device_k[index].upload(k.data(), k.size() * sizeof(float)));
+            CHECK(device_v[index].upload(v.data(), v.size() * sizeof(float)));
+            k_ptrs[index] = static_cast<const float*>(device_k[index].data());
+            v_ptrs[index] = static_cast<const float*>(device_v[index].data());
+        } else {
+            k_ptrs[index] = shared_k_ptr;
+            v_ptrs[index] = shared_v_ptr;
+        }
         out_ptrs[index] = static_cast<float*>(device_out[index].data());
         partial_ptrs[index] = static_cast<float*>(device_partials[index].data());
         lens[index] = kv_len;
@@ -558,13 +573,63 @@ void time_attention_group(int kv_len, int splits, int batch = 8) {
                          static_cast<long long>(heads) * splits * batch)
                    : 1;
     std::printf(
-        "attention group kv_len=%d splits=%d batch=%d heads_per_warp=%d: "
-        "%.1f us/call\n",
-        kv_len, splits, batch, heads_per_warp, elapsed_ms * 1000.0f / kReps);
+        "attention group kv_len=%d splits=%d batch=%d heads_per_warp=%d"
+        "%s: %.1f us/call\n",
+        kv_len, splits, batch, heads_per_warp, unique_kv ? " unique_kv" : "",
+        elapsed_ms * 1000.0f / kReps);
     CHECK(cudaEventDestroy(start) == cudaSuccess);
     CHECK(cudaEventDestroy(stop) == cudaSuccess);
 }
 }  // namespace
+
+// Prefill attention: q_len query rows over kv_len keys at the 27B shape, one
+// layer. The deployed kernel runs one warp per (query, head) and re-reads the
+// whole key prefix per query row.
+void time_attention_prefill(int q_len, int kv_len) {
+    constexpr int heads = 24;
+    constexpr int kv_heads = 4;
+    constexpr int head_dim = 256;
+    const auto q = instinct::test::pattern(q_len * heads * head_dim, 5, 7, 13);
+    const auto k = instinct::test::pattern(kv_len * kv_heads * head_dim, 3, 11, 17);
+    const auto v = instinct::test::pattern(kv_len * kv_heads * head_dim, 7, 2, 19);
+    instinct::test::DeviceBuffer device_q;
+    instinct::test::DeviceBuffer device_k;
+    instinct::test::DeviceBuffer device_v;
+    instinct::test::DeviceBuffer device_out;
+    CHECK(device_q.allocate(q.size() * sizeof(float)));
+    CHECK(device_k.allocate(k.size() * sizeof(float)));
+    CHECK(device_v.allocate(v.size() * sizeof(float)));
+    CHECK(device_out.allocate(q.size() * sizeof(float)));
+    CHECK(device_q.upload(q.data(), q.size() * sizeof(float)));
+    CHECK(device_k.upload(k.data(), k.size() * sizeof(float)));
+    CHECK(device_v.upload(v.data(), v.size() * sizeof(float)));
+    const auto run = [&] {
+        return instinct::kernel::cuda::attention(
+            static_cast<const float*>(device_q.data()),
+            static_cast<const float*>(device_k.data()),
+            static_cast<const float*>(device_v.data()), q_len, kv_len, heads,
+            kv_heads, head_dim, static_cast<float*>(device_out.data()));
+    };
+    instinct::kernel::cuda::DeferSync defer;
+    instinct::kernel::cuda::Status status = instinct::kernel::cuda::Status::Ok;
+    for (int warmup = 0; warmup < 1; ++warmup) status = run();
+    cudaEvent_t start;
+    cudaEvent_t stop;
+    CHECK(cudaEventCreate(&start) == cudaSuccess);
+    CHECK(cudaEventCreate(&stop) == cudaSuccess);
+    CHECK(cudaEventRecord(start) == cudaSuccess);
+    constexpr int kReps = 3;
+    for (int rep = 0; rep < kReps; ++rep) status = run();
+    CHECK(cudaEventRecord(stop) == cudaSuccess);
+    CHECK(cudaEventSynchronize(stop) == cudaSuccess);
+    CHECK(defer.finish(status) == instinct::kernel::cuda::Status::Ok);
+    float elapsed_ms = 0.0f;
+    CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop) == cudaSuccess);
+    std::printf("attention prefill q_len=%d kv_len=%d: %.1f us/call\n", q_len,
+                kv_len, elapsed_ms * 1000.0f / kReps);
+    CHECK(cudaEventDestroy(start) == cudaSuccess);
+    CHECK(cudaEventDestroy(stop) == cudaSuccess);
+}
 
 int main() {
     return instinct::test::run_cuda_test("CUDA attention", [] {
@@ -592,6 +657,18 @@ int main() {
             for (const auto& entry : serving_cases) {
                 time_attention_group(entry[0], entry[1], batch);
             }
+        }
+        // Serving-like traffic: every sequence owns its KV cache, so the
+        // kernel reads 8x the unique bytes the shared-KV rows above touch.
+        const int unique_cases[][2] = {{8192, 64}, {16384, 64}, {32768, 64}};
+        for (const auto& entry : unique_cases) {
+            time_attention_group(entry[0], entry[1], 8, true);
+        }
+        // Prefill chunks: 128-token chunks (the server default) against the
+        // key prefixes a long prompt actually reaches.
+        const int prefill_cases[][2] = {{32, 512}, {128, 1024}, {128, 8192}, {128, 32768}};
+        for (const auto& entry : prefill_cases) {
+            time_attention_prefill(entry[0], entry[1]);
         }
     });
 }

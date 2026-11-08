@@ -480,6 +480,18 @@ trig/H2D 全部删除。同步返回。
   “先 reduce 全部 head、再 update”后 nvcc 把两条独立链 pipeline 起来，同一份
   bitwise 语义下 1024/16 b8 46.2 → 41.8、2048/16 78.3 → 70.2 µs，register 96
   （single 72），occupancy 2 vs 3 blocks/SM，无 spill。
+  **G=3（2026-11-08 实测，未启用）**：同一模板实例化 `HeadsPerWarp = 3`（8 warps
+  per split，K/V 读取降到每 kv_head 2×，register 128、无 spill、2 blocks/SM 不变）。
+  shared-KV 台架：只有 batch 8 的 64-split 档受益（8192 365.1 → 304.5、16384 651.2
+  → 533.7、32768 1234.0 → 991.0 µs，−17~−20%），32-split 档反而慢 10%（16384 570.7
+  → 634.1、32768 1105.1 → 1215.0），batch 1/2 的 64-split 档慢 ~3%。新增的
+  unique-KV 台架（每 sequence 独立 KV，serving 的真实带宽形态：batch 8、64 splits）
+  确认 G 的收益是真实的且 shared-KV 台架会高估它：G=1 → G=2 → G=3 为 492.5 → 432.3
+  → 400.2（8K）、924.6 → 790.3 → 732.9（16K）、1806.0 → 1499.4 → 1389.2（32K）µs。
+  因此 G=3 若启用，门应是 4096 triple warps（只有 batch 8 的 64-split 档达到），
+  其余仍按 G=2 的 768 pair warps 门。**本轮没有启用**：G=3 与 G=1 的 bitwise parity
+  测试尚未跑通（模板与台架已就位，`HeadsPerWarp=3` 的 kernel 在台架里跑过），
+  补上 parity 后再启用（见 OPEN）。
   **分派门**（`attention_split_heads_per_warp`，`kAttentionPairMinWarps = 768`）：
   pair 把 warp 数减半，只有 group 缩小后仍有 ≥768 pair warps（96 个 8-warp block）
   时才用 pair。依据（pair vs single 同批测得）：768 pair warps 已中性到更快
@@ -812,8 +824,9 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   KV prefetch 与 split 档位压低（§10）；自适应 split 未做，2 q-heads per warp 已落地
   （§10，门控在 ≥768 pair warps），block 级 shared KV staging + cp.async 未做。27B
   的 GQA 是 24 q-heads / 4 kv-heads：pair 之后同一 kv_head 的 K/V 仍被 3 个 warp 各读
-  一份（3×），把 3 个或 6 个 q-head 合到一个 warp 可继续摊薄，但寄存器/occupancy 会
-  更紧；split ladder 也需要按 pair 路径重调（pair 下更少的 split 更快，见 §10），而
+  一份（3×），G=3 已实测（§10：深 batch 8 的 64-split 档比 G=2 再快 17~20% shared /
+  7~8% unique KV）但因 parity 未验证而暂未启用，G=6 可到 1×但 register/occupancy
+  更紧，尚未测；split ladder 也需要按 pair 路径重调（pair 下更少的 split 更快，见 §10），而
   重调与 “splits 只依赖 kv_len” 的 batch-vs-single bitwise 约束冲突，两者如何取舍
   OPEN。32K 档 64 对 32 的 ≤1% 差异是在共享 K/V 台架上测的，
   serving 的 8× unique KV 下是否仍成立未测（差异本身在噪声内，ladder 不依赖它）。
