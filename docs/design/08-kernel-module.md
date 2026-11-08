@@ -465,6 +465,44 @@ trig/H2D 全部删除。同步返回。
   覆盖多 splits（含 32）、空 split、head_dim 全档位与 invalid/unsupported；block test
   覆盖 `total>=64` 的真实 dispatch；真实 27B 的 `decode_batch` 用 2050-token prompt
   覆盖 32-split 档（batch-vs-single bitwise）。
+- **decode split attention 的 two q-heads per warp（2026-11-08）**：27B 的 GQA 是
+  24 q-heads / 4 kv-heads，同一 kv_head 的 6 个 q-head 各自加载同一份 K/V（6× 重复）。
+  新 kernel 让同一 kv_head 的**两个相邻 q-head 共用一个 warp**：每个 key 的 K/V load
+  同时喂两个 dot product，K/V 读取量按 head 减半；两个 head 仍各跑自己的 online
+  softmax，且与单 head kernel 共享同一个 `softmax_update`，per-head 的加法顺序不变，
+  所以 **pair 与 single 的结果 bitwise 一致**。`test_cuda_attention` 新增
+  `check_split_pair_parity`：4-sequence group（4×12×32 = 1536 pair warps，走 pair）
+  与单序列调用（24×32 = 768 single-head warps，走 single）共享同一份 q/k/v，
+  输出 memcmp 相等；这使 batch 与 serial 即使选中不同 kernel 也保持 bitwise。
+  **pair 路径的 reduction 调度（2026-11-08）**：每个 key 的所有 head 先各自算
+  dot 并做 `warp_sum`，再统一跑 `softmax_update`。最初的实现把每个 head 的
+  dot→reduce→update 串行放完，SASS 里两个 head 的 5 级 shuffle 链前后相随；拆成
+  “先 reduce 全部 head、再 update”后 nvcc 把两条独立链 pipeline 起来，同一份
+  bitwise 语义下 1024/16 b8 46.2 → 41.8、2048/16 78.3 → 70.2 µs，register 96
+  （single 72），occupancy 2 vs 3 blocks/SM，无 spill。
+  **分派门**（`attention_split_heads_per_warp`，`kAttentionPairMinWarps = 768`）：
+  pair 把 warp 数减半，只有 group 缩小后仍有 ≥768 pair warps（96 个 8-warp block）
+  时才用 pair。依据（pair vs single 同批测得）：768 pair warps 已中性到更快
+  （8192/64 b1 110.2 vs 110.2、16384/64 b1 184.9 vs 187.0、32768/64 b1 335.8 vs
+  336.4、2048/32 b2 40.7 vs 44.5、1024/16 b4 35.4 vs 37.3、256/8 b8 21.7 vs 22.2、
+  512/8 b8 33.0 vs 34.6 µs）；576 及以下开始变慢（1024/16 b3 35.6 vs 34.5、
+  2048/32 b1 40.9 vs 35.4、1024/16 b1 34.8 vs 29.3、128/4 b8 19.7 vs 17.5 µs），
+  即 384–576 pair warps 明显亏。batch 8 台架（single → pair）：2048/16 122.9 →
+  70.2、2048/32 122.9 → 79.9、4096/32 251.3 → 175.8、4096/16 290.7 → 150.7、
+  8192/16 570.1 → 281.0、8192/64 451.2 → 365.1、16384/64 849.3 → 651.2、32768/32
+  1673.8 → 1105.1、32768/64 1614.0 → 1234.0 µs。serving 形状：batch 2 / 32K 611.3 →
+  340.1（−44%）、16K 330.8 → 188.9（−43%）、8K 181.6 → 112.1（−38%）；batch 1 在
+  ≥8192 刚好到门（24×64 single warps = 768 pair），实测中性（32K 335.8 vs 336.4），
+  1K/2K 仍在门以下（192–384 pair warps），保持 single。
+  **ladder 未随 pair 重调**：pair 路径下更少的 split 更快（4096：16 档 150.7 < 32
+  档 175.8 < 64 档 217.7；8192：16 档 281.0 < 32 档 311.0 < 64 档 365.1 µs），但
+  splits 只能依赖 kv_len 才能保住 batch-vs-single bitwise，而 ladder 是按 single
+  路径定的，pair-path 的重调见 OPEN。readout：batch tier c=2/4/8 为
+  **2.54/2.96/3.88 req/s、decode 68.7/68.7/68.7 t/s、prefill 341.8–342.2 t/s**，
+  与上一组 2.49–2.54/2.92–2.96/3.85–3.88 同一噪声带；该 tier 是 32-token burst
+  （total ≤ 64 → splits 4 → c=8 时仅 384 pair warps），在门以下，所以 readout 只
+  证明无回归，deep decode 的收益目前只有 kernel 台架证据，suite 还没有 deep-context
+  scenario。
 - `gdn_step(state, q, k, v, gate, beta, heads, key_heads, key_dim, value_dim, out)`：
   batched delta-rule step；value head h 使用 key head `h % key_heads`（匹配 CPU GDN 的
   grouped q/k）；state 是 device `[heads, key_dim, value_dim]` 并原地更新，q/k 是
@@ -771,11 +809,13 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   迁移（CUDA graph capture 需要固定地址）未定。
 - CUDA attention 的 prefill K/V 复用：warp-per-(query, head) 在 `q_len>1` 时重复读
   K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode 的 per-key 延迟已用
-  KV prefetch 与 split 档位压低（§10）；自适应 split、2 q-heads per warp 与 block 级
-  shared KV staging + cp.async 未做。27B 的 GQA 是 24 q-heads / 4 kv-heads：同一
-  kv_head 的 6 个 q-head 各自加载同一份 K/V（6× 重复），把 2 个 q-head 合到一个 warp
-  可让 K/V load 按 head 摊薄一半（split 路径 warp 数仍足够），是 decode 侧的首要结构
-  候选（预期收益，尚未 A/B）。32K 档 64 对 32 的 ≤1% 差异是在共享 K/V 台架上测的，
+  KV prefetch 与 split 档位压低（§10）；自适应 split 未做，2 q-heads per warp 已落地
+  （§10，门控在 ≥768 pair warps），block 级 shared KV staging + cp.async 未做。27B
+  的 GQA 是 24 q-heads / 4 kv-heads：pair 之后同一 kv_head 的 K/V 仍被 3 个 warp 各读
+  一份（3×），把 3 个或 6 个 q-head 合到一个 warp 可继续摊薄，但寄存器/occupancy 会
+  更紧；split ladder 也需要按 pair 路径重调（pair 下更少的 split 更快，见 §10），而
+  重调与 “splits 只依赖 kv_len” 的 batch-vs-single bitwise 约束冲突，两者如何取舍
+  OPEN。32K 档 64 对 32 的 ≤1% 差异是在共享 K/V 台架上测的，
   serving 的 8× unique KV 下是否仍成立未测（差异本身在噪声内，ladder 不依赖它）。
   split partials 的 grow 仍走 `reserve` 的 D2D copy（scratch 内容已死）；若 admission
   resize 在 serving 可测，可改成不保内容的 allocate。KV f16 已实测否决（§10 的死路
