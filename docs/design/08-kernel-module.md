@@ -557,9 +557,22 @@ trig/H2D 全部删除。同步返回。
   一槽又把私有 tile 翻倍（4 槽 33,792 B/block，ncu 的 shared 上限只有 4 个 block，
   5 个需要 168,960 B）。决定性的对照是把 3 槽用 `__launch_bounds__(128, 5)` 压回
   96 regs（8 B spill）恢复 5 CTAs/20 warps，仍是 1216.5（慢 1%）：这一行不是 1-key
-  lookahead 卡住的，加深度不换时间。别再试更深的 ring；下一步要么用 ncu 的
-  stall/issue 采样定位 ~2× issue bound 的真正原因，要么按 candidate-b 把 q 搬进 tile
-  换第 6 个 CTA（24 warps/SM），先测再改。
+  lookahead 卡住的，加深度不换时间。别再试更深的 ring；~2× issue bound 的根因要
+  用 ncu 的 stall/issue 采样定位（把 q 搬进 tile 换第 6 个 CTA 的尝试见下一段，
+  同样被否决）。
+  **q 搬进 tile 不能换第 6 个 CTA（2026-11-09 实测）**：把每 warp 的 q 从寄存器
+  搬进私有 tile（lane-private packed 切片，每个 (unit, split) 填一次，per-key 用
+  LDS.128 读；累加顺序不变所以仍 bitwise）后：ptxas 没有把腾出的寄存器还回来
+  （REG 仍是 96，ncu 的 register 限仍是 5 CTAs/20 warps），而 q slab 自己占 3 KB/warp
+  ——shared 从 17,408 涨到 29,696 B/block，ncu 的 shared 限从 7 掉到 5，绑定约束换了
+  位置。per-key q 读是真的：同一次 launch 的 shared-load wavefronts 2.10M → 8.46M
+  （4.0×），指令 +2.4%。实测 pinned 行 1257.9（+4.5%）、16K 645.1（+2.6%）、8K 351.2
+  （+1.3%），全为退步。结构原因与 block 形状无关：每 lane 24 个 float 正好是
+  96 B/thread，即它在 shared 里也正好 3 KB/warp；6 个 4-warp CTA 需要 ≤27.3 KB/block，
+  而 2 槽 tile + q slab 已是 29.7 KB。靠省寄存器换占用率到此为止（q 是唯一
+  loop-invariant 的 state）；96 regs 下把 block 改成 3-warp 是 65,536/(96×96) =
+  7 CTAs = 21 warps/SM（+5%）的一行改动，作为保底候选，而 ~2× issue bound 的根因
+  仍需 ncu stall/issue 采样。
   **部署格的 real-weight parity（2026-11-09）**：上面那些 crossing 都是 pattern 数据，
   真实权重此前最深只到一层 seq=2 prefill 加 1 个 append/decode。
   `models.cuda_real_attention` 现在补上部署格本身：8 条 sequence、8191 行
