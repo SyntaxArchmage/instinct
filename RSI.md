@@ -70,7 +70,8 @@ benchmark）已完成；本 loop 进入
      浅行 -1~3%），12-float padding follow-up 虽消除冲突但 staging 延迟使各行
      1.5–1.7× 变慢（32K 1194→2041）；combine kernel 的两遍 per-split 循环改成提前
      一 split 取数（`__restrict__` + `__ldg`，累加序不变），8K/16K/32K unique 各改善
-     6-9 µs（8K 344.3 → 336.8 µs，-2.2%），见 08 §10。
+     6-9 µs（8K 344.3 → 336.8 µs，-2.2%）；combine 的 one-warp-per-block 摊开实测
+     无效（kernel 时长不变，1.1 TB/s 远离 roof），瓶颈是 64 步依赖链，见 08 §10。
      alpha/beta 的合并与 split-K 见 08 §10 的剩余修法。Q6_K
      lm_head 按 [13] 已否决两条替代路径，不再投入。单 kernel 微优化在 serving
      readout 分辨不出时要补 A/B：serial 路径（B=1 decode/prefill）用 RSI_PERF

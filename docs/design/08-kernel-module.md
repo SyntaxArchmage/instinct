@@ -560,6 +560,19 @@ trig/H2D 全部删除。同步返回。
   该 launch 的 `gpu__time_duration` 从 12.7-13.1 降到 10.9-11.5 µs；端到端收益比
   kernel 时长差更大，因为相邻 rep 的 split/combine 会彼此搭接。这是这条 split
   路径上第一笔不靠牺牲任何东西换来的收益。
+  **combine 的 SM 摊开不换时间（2026-11-09 实测并否决）**：把 combine launch 从
+  24 个 256-thread block（每序列一个 8-warp block，24 个 SM）改成 grid
+  `(heads, 1, batch)` = 192 个 32-thread block（一个 warp 一个 SM），ncu 确认
+  `launch__grid_size 192`、`launch__block_size 32`，门也全绿。但 kernel 自己的
+  `gpu__time_duration` 一模一样（11.49/10.94 vs 11.49/10.85 µs），8K/16K/32K
+  每一行也都不动（8K 336.9/337.5/336.9 vs 337.0/336.3/336.4）。计划的模型
+  “24 个 SM 各拉 ~0.5 MB、~25 GB/s” 被证伪：12.3 MB / 11 µs = 1.1 TB/s，远离
+  3.35 TB/s 的 roof，5.5× 的 SM 数一分钱没换。两种几何都落在同一个 stall-dominated
+  时间上（1.5 vs 8 warps/SM），说明 combine 卡在它自己的 64 步依赖链上（每 split
+  一次 exp2f + 8 个累加 FMA，都排在 partials load 之后），摊开 warp 不能修它。
+  可走的两条路（都保持累加序 ⇒ bitwise 不变）：把每条 head 拆给两个 warp（串行
+  深度减半、warp 数 384），或比“提前一 split”更深的预取（combine 没有寄存器压力
+  可花）。
   **split kernel 的 block 宽度（2026-11-09）**：私有的 per-warp K/V tile 让每个
   warp 的 register 足迹固定为 96，于是 block 宽度决定这 2048/96 = 21.3 warp 的
   register 尾巴能吃到多少。4 warp/block × 5 CTAs = 20 warps/SM；改成 3 warp 后，
