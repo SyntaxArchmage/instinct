@@ -41,16 +41,18 @@ benchmark）已完成；本 loop 进入
      08 §11（microbenchmark 受 L2 影响，见文中的阅读注意）。MMQ 以 mma.sync 形态
      已 deferred（08 §11，限于本 sm_90 target）；batch-tier 的 nsys 复读与 F32
      alpha/beta 的定位见 20 的 Phase 1；attention KV prefetch 与 GDN batch scan
-     的 state cache 与 `__grid_constant__` 已落地（08 §10；serving readout 见
-     20 Phase 1）。下一步按
+     的 state cache（batch 与 serial）与 `__grid_constant__` 已落地（08 §10；
+     serving readout 见 20 Phase 1）。下一步按
      收益顺序：①（done）GDN alpha/beta 的 narrow-out_dim tile policy（08 §10 的
      `full_tile_rows`；serving readout 见 20 Phase 1）；② prefill 的
      chunked/continuous 调度与 tile；③ Phase 3 的 launch/fusion audit（burst-only
      窗口量化 gap）；alpha/beta 的合并与 split-K 见 08 §10 的剩余修法。Q6_K
-     lm_head 按 [13] 已否决两条替代路径，不再投入。单 kernel 微优化在 batch
-     readout 分辨不出时要在 RSI_PERF.md 补 standard-tier A/B（attention KV
-     prefetch 与 GDN cell cache 待补），不要把 readout 的“噪声内”当 gate。
-     每轮只做其中一块的 0→1。
+     lm_head 按 [13] 已否决两条替代路径，不再投入。单 kernel 微优化在 serving
+     readout 分辨不出时要补 A/B：batch kernel 用 server `batch` tier 与
+     `test_cuda_gdn_step`/`test_cuda_attention` 的台架（standard tier 只覆盖
+     B=1 路径，对 batch kernel 是 vacuous）；attention KV prefetch 与 GDN
+     cell 缓存两项待补。不要把 readout 的“噪声内”当 gate。每轮只做其中一块的
+     0→1。
 2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache（tensor-core
    见 08 §11：int8 mma.sync 已 deferred）；KV 先 f16 再 q8；长上下文
    flash-decoding/split-KV。

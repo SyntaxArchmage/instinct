@@ -442,15 +442,17 @@ trig/H2D 全部删除。同步返回。
   partial block、partial column group、grouped key heads、value_dim cap 与 27B 形状
   （48 value / 16 key heads，128×128），同时对比 state 与 out（atol/rtol 1e-5）。
   **batch scan 的 cell 缓存与 kernel parameter（2026-11-08）**：delta-rule 两遍都
-  读 state，把每 lane 的 `key_dim/kChunks` 个 cell（27B：32）保留在 register 数组
-  里，第二遍不再读 state。三项合起来（cell cache；`StatePointers` 按值传参落
-  local memory，改 `__grid_constant__` 后 stack 归零；`count == kCachedCells` 走
-  无 guard 的 unrolled 体）把同 27B 形状、batch 8 的台架从
-  **56.5 → 29.6 µs/call**；cell 数组一直在 register，`delta_cell` 与 serial/batch
-  的算术相同，batch-vs-single 仍逐位。`kChunks=8`（batch 64.6 µs；prefill 32/128
-  token 236.9/837.6 vs 154.3/594.3）与 block 级 shared state tile（global traffic
-  不降，state 访存 192 vs 64 次/thread-token，且自然布局有 4-way bank conflict）
-  均否决。serving readout 见 [20](20-serving-ceiling.md)。
+  读 state，把每 lane 的 `key_dim/kChunks` 个 cell（27B：32）和对应的 k 值保留在
+  register 数组里，第二遍不再读 state 或 k。cached 路径只在 chunk 恰好满
+  （`end - begin == kCachedCells`）时启用、无 per-cell guard；其他 key_dim 走原来
+  的两遍 loop。四项合起来（cell+k 保留、`StatePointers` 按值传参落 local memory
+  改 `__grid_constant__`、无 guard 的 unrolled 体）把同 27B 形状、batch 8 的台架
+  从 **56.5 → 24.5 µs/call**；serial kernel（prefill 与 B=1 decode）同结构后
+  32/128 token **154.3/594.0 → 95.6/366.8 µs**（1.6×）；两者都是 168 regs、
+  0 stack、0 spill，`delta_cell` 与算术次序相同，batch-vs-single 仍逐位。
+  `kChunks=8`（batch 37.9 µs，32/128 token 141.3/546.3）与 block 级 shared state
+  tile（global traffic 不降，state 访存 192 vs 64 次/thread-token，自然布局
+  4-way bank conflict）均否决。serving readout 见 [20](20-serving-ceiling.md)。
 - `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素
   （block 链已改用 linear/rms_norm 的 epilogue；这些 shim 保留为通用 op 并由 test
   覆盖）；
