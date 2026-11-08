@@ -239,11 +239,12 @@ void check_rms_norm_q4() {
 
 // Shared timing harness for a batch-width sweep: one weight, 10 timed calls
 // per width, reporting per-call time, effective weight bandwidth, and per-row
-// time. `launch` receives the device weight and the batch's x/residual/y.
+// time. `launch` receives the device weight and the batch's x/residual/y;
+// with_extra=false skips the residual tensor for epilogue-free linears.
 template <typename Launch>
 void time_batches(const char* label, const instinct::test::Bytes& weight,
                   int out_dim, int in_dim, const std::vector<int>& batches,
-                  Launch launch) {
+                  bool with_extra, Launch launch) {
     instinct::test::DeviceBuffer device_weight;
     CHECK(device_weight.allocate(weight.size()));
     CHECK(device_weight.upload(weight.data(), weight.size()));
@@ -254,18 +255,27 @@ void time_batches(const char* label, const instinct::test::Bytes& weight,
     for (const int batch : batches) {
         const auto x = instinct::test::pattern(
             static_cast<std::size_t>(batch) * in_dim, 9, 4, 17);
-        const auto extra = instinct::test::pattern(
-            static_cast<std::size_t>(batch) * out_dim, 3, 5, 17);
+        const std::vector<float> extra =
+            with_extra
+                ? instinct::test::pattern(
+                      static_cast<std::size_t>(batch) * out_dim, 3, 5, 17)
+                : std::vector<float>();
         instinct::test::DeviceBuffer device_x;
         instinct::test::DeviceBuffer device_extra;
         instinct::test::DeviceBuffer device_y;
         CHECK(device_x.allocate(x.size() * sizeof(float)));
-        CHECK(device_extra.allocate(extra.size() * sizeof(float)));
-        CHECK(device_y.allocate(extra.size() * sizeof(float)));
+        if (with_extra) {
+            CHECK(device_extra.allocate(extra.size() * sizeof(float)));
+        }
+        CHECK(device_y.allocate(static_cast<std::size_t>(batch) * out_dim *
+                                sizeof(float)));
         CHECK(device_x.upload(x.data(), x.size() * sizeof(float)));
-        CHECK(device_extra.upload(extra.data(), extra.size() * sizeof(float)));
+        if (with_extra) {
+            CHECK(device_extra.upload(extra.data(), extra.size() * sizeof(float)));
+        }
         const auto* x_ptr = static_cast<const float*>(device_x.data());
-        const auto* extra_ptr = static_cast<const float*>(device_extra.data());
+        const float* extra_ptr =
+            with_extra ? static_cast<const float*>(device_extra.data()) : nullptr;
         auto* y_ptr = static_cast<float*>(device_y.data());
         for (int warmup = 0; warmup < 2; ++warmup) {
             CHECK(launch(device_weight.data(), x_ptr, batch, extra_ptr, y_ptr) ==
@@ -299,6 +309,7 @@ void check_q5k_scaling() {
     const auto weight =
         instinct::test::q5_k_data(static_cast<std::size_t>(out_dim) * in_dim);
     time_batches("q5_k ssm_out", weight, out_dim, in_dim, {1, 2, 4, 8},
+                 /*with_extra=*/true,
                  [&](const void* w, const float* x, int batch, const float* extra,
                      float* y) {
                      return instinct::kernel::cuda::linear_residual(
@@ -583,17 +594,17 @@ void check_linear() {
               Status::Error);
     }
 }
-// The batch decode path is only as good as the linear kernel's scaling. Time
-// the 27B MLP gate shape at the batch widths the serving sweep uses; this is a
-// readout, not a gate (no performance assert). A flat per-call time means the
-// weight read is shared; a linear one means the kernel is compute-bound and
-// needs a tensor-core/MMQ path.
+// Time the 27B MLP gate shape at the serving sweep's decode widths and at
+// prefill chunk widths; this is a readout, not a gate (no performance assert).
+// Prefill re-reads the weight once per 8-token tile, so the per-token cost
+// and effective bandwidth bound the upside of a different linear tile.
 void check_batch_scaling() {
     constexpr int out_dim = 17408;  // Qwen3.8-27B feed_forward_length
     constexpr int in_dim = 5120;    // embedding_length
     const auto weight =
         instinct::test::q4_0_data(static_cast<std::size_t>(out_dim) * in_dim);
-    time_batches("linear q4", weight, out_dim, in_dim, {1, 2, 4, 8},
+    time_batches("linear q4", weight, out_dim, in_dim,
+                 {1, 2, 4, 8, 16, 32, 64, 128}, /*with_extra=*/false,
                  [&](const void* w, const float* x, int batch, const float*,
                      float* y) {
                      return instinct::kernel::cuda::linear(

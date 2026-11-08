@@ -244,7 +244,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   int 装载后仍慢 4×。根因：Q4_0 的 per-32-block scale 要求每 32 K 做一次 float
   rescale + shared round-trip，wmma 的 K-tile 优势无法摊销，staging/同步主导。
   结论：per-block scale 的格式与 dp4a 的 lane 结构匹配，MMA 只在**全局/按 channel
-  scale**（或离线重量化）时才有意义；不要在没有重新量化决策前再试 WMMA。
+  scale**（或离线重量化）时才有意义；不要按 per-unit shared round-trip 的旧形态
+  重试 WMMA，per-block scale 下的正确形态与验收 gate 见 Decision §11。
   **Q4_0 的所有 activation 行走 int8 dp4a**（已决定的量化 activation 路径）：
   chunk 的 activation 先按 32-element block 量化成 int8（每 block 一个 float
   scale，`quantize_q8_kernel`），权重 nibble 用 `__vsub4` 一次减 8 变成 signed
@@ -552,6 +553,24 @@ trig/H2D 全部删除。同步返回。
    [11](11-prefill-forward.md) §4），真实 `nextn.eh_proj` 由 `test_cuda_real_model`
    的 MTP parity 覆盖（CPU↔CUDA max_abs 0.054）。主层 `linear` 类型覆盖完整。
 4. 多 session/scheduler 与 device state 的 admission 策略（frontend topic）。
+
+### 11. MMQ / tensor-core linear（decision gate，2026-11-08）
+
+prefill 的 gate shape（Q4_0 `17408×5120`，`test_cuda_linear` 的
+`check_batch_scaling`）显示 dp4a tile 的有效 weight 带宽只有 **575 GB/s
+（T=8，30% HBM）**，且 per-token 成本从 T=8 到 T=128 只有 0.011→0.008 ms 的轻微
+下降（kernel 按 8-token tile 重读 weight）；到 100% HBM 的理论上限约 **3.3×**。
+decode 侧同一 tile 的 B=8 读数见 [20](20-serving-ceiling.md)。因此剩余空间在
+**tile 的 instruction/带宽效率**，不在 weight 复用。
+
+决策：下一阶段单独开一个 MMQ/tensor-core GEMM 原型，先不接生产。gate：
+(a) 对 gate shape 的 T=8 与 T=128 都要 ≥1.5× 现有 dp4a tile；(b) decode 的
+per-token 结果与 seq=1 逐位一致（同一 MMA 路径覆盖 serial/batch；CPU 参考保持
+tolerance）；(c) 保留 dp4a fallback。设计要点（从上次 WMMA negative result 得到）：
+per-32-block scale 必须在 **register 里**对每个 unit 的 int32 dot 做一次 fmaf，
+不能每 unit 走 shared round-trip；A/B 用 K-chunk（≥128）共享 staging，减少
+barrier；tile 至少 M=16 rows × N=8 tokens，M 方向由 block 内多 warp 共享 B。
+未通过 gate 就把 MMQ 记为 rejected，不再投入。
 
 ## 明确不做（结构简化）
 
