@@ -244,6 +244,121 @@ void check_rms_norm_q4() {
               static_cast<float*>(device_y2.data()), &activation) == Status::Error);
 }
 
+// The batched GDN path needs seq=group to be bitwise identical to B seq=1
+// calls, otherwise greedy tokens change with concurrency. Report (do not gate
+// yet) the GDN projection shapes at the 27B dimensions: wqkv 10240x5120,
+// z 6144x5120, beta/alpha 48x5120, ssm_out 5120x6144.
+void report_gdn_batch_bitwise() {
+    constexpr int batch = 8;
+    struct Case {
+        int out_dim;
+        int in_dim;
+        bool plain;
+        EpilogueMode mode;
+        const char* name;
+    };
+    const Case cases[] = {
+        {10240, 5120, true, EpilogueMode::Sigmoid, "gdn wqkv"},
+        {6144, 5120, true, EpilogueMode::Sigmoid, "gdn z"},
+        {48, 5120, false, EpilogueMode::Sigmoid, "gdn beta"},
+        {48, 5120, false, EpilogueMode::SoftplusAffine, "gdn alpha"},
+        {5120, 6144, false, EpilogueMode::Residual, "gdn ssm_out"},
+    };
+    for (const Case& c : cases) {
+        const auto weight =
+            instinct::test::q4_0_data(static_cast<std::size_t>(c.out_dim) * c.in_dim);
+        const auto x =
+            instinct::test::pattern(static_cast<std::size_t>(batch) * c.in_dim);
+        const auto extra = instinct::test::pattern(
+            static_cast<std::size_t>(batch) * c.out_dim, 3, 5, 17);
+        const auto bias =
+            instinct::test::pattern(static_cast<std::size_t>(c.out_dim), 2, 3, 7);
+        const auto scale =
+            instinct::test::pattern(static_cast<std::size_t>(c.out_dim), 5, 2, 11);
+        instinct::test::DeviceBuffer dw;
+        instinct::test::DeviceBuffer dx;
+        instinct::test::DeviceBuffer dextra;
+        instinct::test::DeviceBuffer dbias;
+        instinct::test::DeviceBuffer dscale;
+        instinct::test::DeviceBuffer dbatch;
+        instinct::test::DeviceBuffer dsingle;
+        CHECK(dw.allocate(weight.size()));
+        CHECK(dw.upload(weight.data(), weight.size()));
+        CHECK(dx.allocate(x.size() * sizeof(float)));
+        CHECK(dx.upload(x.data(), x.size() * sizeof(float)));
+        CHECK(dextra.allocate(extra.size() * sizeof(float)));
+        CHECK(dextra.upload(extra.data(), extra.size() * sizeof(float)));
+        CHECK(dbias.allocate(bias.size() * sizeof(float)));
+        CHECK(dbias.upload(bias.data(), bias.size() * sizeof(float)));
+        CHECK(dscale.allocate(scale.size() * sizeof(float)));
+        CHECK(dscale.upload(scale.data(), scale.size() * sizeof(float)));
+        CHECK(dbatch.allocate(static_cast<std::size_t>(batch) * c.out_dim *
+                              sizeof(float)));
+        CHECK(dsingle.allocate(static_cast<std::size_t>(batch) * c.out_dim *
+                               sizeof(float)));
+        const auto* x_ptr = static_cast<const float*>(dx.data());
+        const auto* extra_ptr = static_cast<const float*>(dextra.data());
+        auto* batch_ptr = static_cast<float*>(dbatch.data());
+        auto* single_ptr = static_cast<float*>(dsingle.data());
+        const EpilogueMode mode = c.mode;
+        auto call = [&](const float* row_x, int seq, const float* row_extra,
+                        float* out) {
+            switch (mode) {
+                case EpilogueMode::Residual:
+                    return instinct::kernel::cuda::linear_residual(
+                        dw.data(), instinct::test::kQ4_0, row_x, seq, c.out_dim,
+                        c.in_dim, row_extra, out);
+                case EpilogueMode::Sigmoid:
+                    return instinct::kernel::cuda::linear_sigmoid(
+                        dw.data(), instinct::test::kQ4_0, row_x, seq, c.out_dim,
+                        c.in_dim, out);
+                case EpilogueMode::SoftplusAffine:
+                    return instinct::kernel::cuda::linear_softplus_affine(
+                        dw.data(), instinct::test::kQ4_0, row_x, seq, c.out_dim,
+                        c.in_dim, static_cast<const float*>(dbias.data()),
+                        static_cast<const float*>(dscale.data()), out);
+                case EpilogueMode::SiluMul:
+                    return instinct::kernel::cuda::linear_silu_mul(
+                        dw.data(), instinct::test::kQ4_0, row_x, seq, c.out_dim,
+                        c.in_dim, row_extra, out);
+            }
+            return instinct::kernel::cuda::Status::Error;
+        };
+        auto invoke = [&](const float* row_x, int seq, const float* row_extra,
+                          float* out) {
+            if (c.plain) {
+                return instinct::kernel::cuda::linear(
+                    dw.data(), instinct::test::kQ4_0, row_x, seq, c.out_dim,
+                    c.in_dim, out);
+            }
+            return call(row_x, seq, row_extra, out);
+        };
+        CHECK(invoke(x_ptr, batch, extra_ptr, batch_ptr) ==
+              instinct::kernel::cuda::Status::Ok);
+        for (int row = 0; row < batch; ++row) {
+            CHECK(invoke(x_ptr + static_cast<std::size_t>(row) * c.in_dim, 1,
+                         extra_ptr + static_cast<std::size_t>(row) * c.out_dim,
+                         single_ptr + static_cast<std::size_t>(row) * c.out_dim) ==
+                  instinct::kernel::cuda::Status::Ok);
+        }
+        std::vector<float> got(static_cast<std::size_t>(batch) * c.out_dim);
+        std::vector<float> want(got.size());
+        CHECK(dbatch.download(got.data(), got.size() * sizeof(float)));
+        CHECK(dsingle.download(want.data(), want.size() * sizeof(float)));
+        double max_abs = 0.0;
+        std::size_t first = got.size();
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            const double diff = std::fabs(static_cast<double>(got[i]) - want[i]);
+            if (diff > 0.0 && first == got.size()) first = i;
+            max_abs = std::max(max_abs, diff);
+        }
+        std::printf("%s batch-vs-single: %s max_abs=%.9g first=%zu\n", c.name,
+                    first == got.size() ? "bitwise" : "DIFF", max_abs, first);
+    }
+}
+
+void check_gdn_batch_bitwise() { report_gdn_batch_bitwise(); }
+
 void check_linear() {
     constexpr int out_dim = 64;
     constexpr int in_dim = 256;
@@ -452,5 +567,6 @@ int main() {
         check_linear();
         check_rms_norm_q4();
         check_batch_scaling();
+        check_gdn_batch_bitwise();
     });
 }

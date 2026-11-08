@@ -185,12 +185,18 @@ core（flash-decoding 的 per-sequence KV、GDN scan）；tensor-core MLP 不是
 **GDN 批量投影的 parity 反证（2026-11-08）**：把 `gdn_block` 拆成
 `gdn_project`/`gdn_core`/`gdn_out` 后，尝试在 group 内用 `seq = batch` 批量四个
 projection 与 `ssm_out`：batch 与 single decode 的 logits `max_abs ≈ 0.089`，
-**greedy argmax 翻转**；只 batch `ssm_out` 也复现。MLP 的批量 linear 是 bitwise 的，
-GDN 的小 out_dim projection / `ssm_out` 形状不是——row tiling 的 accumulation order
-不同。当前 batch decode 回到 per-seq `gdn_block`，真实 27B 的 batch vs single 恢复
-bitwise；下一步必须先把 batch linear 对这些形状做成**逐行 bitwise**（或明确 top-k
-parity contract），再 batch GDN，最后 attention。`gdn_project`/`gdn_core`/`gdn_out`
-的拆分保留，作为该路径的 seam。
+**greedy argmax 翻转**；只 batch `ssm_out` 也复现。当前 batch decode 回到 per-seq
+`gdn_block`，真实 27B 的 batch vs single 恢复 bitwise；下一步必须先把 batch linear
+对这些形状做成**逐行 bitwise**（或明确 top-k parity contract），再 batch GDN，最后
+attention。`gdn_project`/`gdn_core`/`gdn_out` 的拆分保留，作为该路径的 seam。
+
+**但隔离后的 linear 形状是 bitwise 的**（`test_cuda_linear` 的
+`report_gdn_batch_bitwise`，27B GDN 维度、batch=8 vs 8 次 seq=1）：
+`wqkv 10240×5120`、`z 6144×5120`、`beta/alpha 48×5120`、`ssm_out 5120×6144`
+全部 `max_abs=0`。所以 GDN 批量路径的 token 漂移不在 `linear`/`linear_residual`
+的 row tiling，而在 **block composition**：`rms_norm_q4` 的 batch activation
+（或 `gdn_core` 的 `o` row 路由）与 per-seq 的差异。下一轮先做 **GDN block 级**
+batch-vs-single parity test，定位后再重试 projection batching。
 
 ### Phase 2 — prefill 与 KV
 
