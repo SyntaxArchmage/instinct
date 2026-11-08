@@ -208,37 +208,35 @@ attention 走 **multi-sequence 单 kernel**（grid `z=batch`，per-seq KV cache 
 `kv_len`），total ≥ 64 的 split-KV sequence 走一次 **group split/combine launch**
 （per-seq splits/partials），sigmoid gate 与 `wo` 都按 group 行。真实 27B batch vs
 single **四场景 bitwise**（短上下文；70+5 混合；70+255 的 4 vs 8 splits；8-wide
-mixed depth，最后一个 step 同时覆盖 full tile、split 分派与 Q5_K lane tile）。
-`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到 **2.25/2.63/3.30 req/s**（GDN
+mixed depth，最后一个 step 同时覆盖 full tile、split 分派与 Q5_K dp4a tile）。
+`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到 **2.27/2.70/3.29 req/s**（GDN
 projections +16.6%，GDN core L2/RMS +5.9%，batched conv/scan +4.5%，attention
 q/k/v +0.4%，attention core +3.2%/+6.7%/+7.5%，output projections
 +0.9%/+0.0%/+3.2%）。tail 改为每个 remainder 宽度 1..7 一个 compile-time tile
 （每个 weight row 只读一次；masked 8-token 版本在 Q5_K 上循环内 33 条 local op，
 已删除）。对照 llama.cpp 同一 recipe 的 leverage 1.49/1.92/2.19×，当前 instinct
-是 **1.13/1.32/1.65×**。
+是 **1.14/1.35/1.65×**。
 
-**output projection 的 ulp 根因（2026-11-08）**：`ssm_out` 在 27B Q4_0 GGUF 里是
-**Q5_K**（48 层，其余 projection 是 Q4_0）。Q5_K 的 1-token decode 走 f32 K-lane
-kernel，2/4-token tail 走 `warp_value` scalar kernel，8-token full tile 走 dp4a
-（activation 先量化成 int8）——三种算法，所以 batched `ssm_out` 与 per-seq 有
-4.8e-7 级差异并会翻转 greedy。修复不是改 `linear_residual` 的归约：row-exact 的
-Q5_K 调用（≤ `kRowExactMaxTokens`=16，覆盖 serving decode group）统一按 8-token
-chunk 走 f32 K-lane path（每行与 seq=1 bitwise），更宽的 prefill call 仍走 dp4a
-full tiles；Q4_0 的 `wo` 本来就在 1/2/4/8 形状间 bitwise。kernel 单测对 Q5_K
-ssm_out 形状 gate 了 seq=2/4/8 的 bitwise，27B real-model 的 8-wide case 覆盖
-端到端。
+**output projection 的 ulp 根因（2026-11-08，已被同日晚些时候的统一 dp4a 取代）**：
+`ssm_out` 在 27B Q4_0 GGUF 里是 **Q5_K**（48 层，其余 projection 是 Q4_0）。Q5_K
+当时有 1-token lane、2/4-token warp_value、8-token dp4a 三种算法，batched
+`ssm_out` 与 per-seq 有 4.8e-7 级差异并会翻转 greedy。先按 row-exact lane 修复；
+随后测量发现 dp4a Q5_K 在 B=8 快 2.5×（0.135 → 0.054 ms），于是 **Q5_K 统一到
+dp4a**（decode 与 prefill 同一 kernel，per-token 精确、batch-vs-single bitwise），
+lane decode path 与 `kRowExactMaxTokens` 一起删除。Q4_0 的 `wo` 本来就在 1/2/4/8
+形状间 bitwise。kernel 单测对 Q5_K ssm_out 形状 gate 了 seq=2/4/8 的 bitwise，27B
+real-model 的 8-wide case 覆盖端到端。
 
 已知代价（下一轮）：3/5/6/7 的 compile-time tile 绝对收益仍未被 readout recipe
-覆盖（recipe 只有 2/4/8）；Q5_K 的 `<8,1>` full tile 仍有少量 spill（21 条、7 条
-在 unit 循环内）。
+覆盖（recipe 只有 2/4/8）。
 
 KV row append 现在是一层一次 scatter launch（`attention_kv_append`，per-seq cache
 指针与 position 用 by-value record 传参），替代每层 2×B 次小 `cudaMemcpyAsync`；
 它是 Phase 2 KV pool 之前的临时 seam：f16/q8 KV 或 block table 到来时推广成带
 dtype/stride 的 generic `scatter_rows`，不要把 KV 形状写进 C ABI；
 readout 在 recipe 内持平（launch 数收益被 memcpy 的异步 enqueue 掩盖）。下一轮：
-rope 表的常驻 position 索引、split grid flatten、Q5_K `<8,1>` full tile 的剩余
-spill，然后重新评估 MLP/tensor-core。
+Q6_K lm_head 带宽、rope 表的常驻 position 索引、split grid flatten，然后重新
+评估 MLP/tensor-core。
 
 **nsys profile（2026-11-08，`--tier batch` 的 burst-8 server run）**：kernel 总时间
 的最大项是 **Q4_0 dp4a full tile `<Tokens=8, Rows=4>`（约 37%，11,696 次，avg
@@ -250,10 +248,11 @@ lane `<8,1>`（ssm_out decode，约 5%，avg 138 µs）、F32 linears（约 4%�
 weight read 仍是每 group 一遍（~8.4 ms 理论），kernel 已经不在 weight-bound，而是
 tiling/latency（约 30% HBM）。尝试过 **int8 WMMA**（m16n16k16，per-unit exact int dot + fmaf）：parity
 契约成立，但 Q4_0 的 per-32-block scale 让 staging/同步主导，gate shape 在 B=8
-慢 4×（0.350 vs 0.087 ms），已回退；详见 [08](08-kernel-module.md)。因此下一步
-不是 MMA，而是：Q5_K lane `<8,1>` 的 ssm_out decode（profile 里 avg 138 µs、
-约 156 GB/s，疑似 spill/issue-bound，c=8 时约 6.6 ms/step）与 Q6_K lm_head
-（0.87 TB/s）的带宽修复。
+慢 4×（0.350 vs 0.087 ms），已回退；详见 [08](08-kernel-module.md)。随后把
+**Q5_K 统一到 dp4a**（decode 与 prefill 同一 kernel）：ssm_out 在 B=8 从 lane
+0.135 ms 降到 0.054 ms（2.5×），K-lane 的 spill 与 `kRowExactMaxTokens`/
+`accumulate_k_lane` 一起删除。下一个剩余项是 Q6_K lm_head（0.87 TB/s，46%
+HBM）与 dp4a full tile 的 latency tiling。
 
 ### Phase 2 — prefill 与 KV
 
@@ -304,6 +303,12 @@ tiling/latency（约 30% HBM）。尝试过 **int8 WMMA**（m16n16k16，per-unit
   dense serving core 稳定之后。
 
 ## Tradeoffs
+
+- **Q5_K decode 的 int8 activation 量化**：`ssm_out`（48 层）的 decode 从 f32
+  lane 改为 dp4a（activation per-32-block int8）。收益是 B=8 快 2.5×、decode 与
+  prefill 单一数值路径；代价是 decode logits 与旧 f32 路径有量化误差（CPU
+  tolerance 仍过，batch-vs-single 仍 bitwise）。这是既有「int8 dp4a 主路径、
+  tolerance parity」决策的延伸，不是新的精度契约。
 
 - **先 batching 后 fusion**：batching 的 aggregate 收益（2–8×）远大于 27B 上
   megakernel 的 1.1–1.2×；代价是 scheduler/KV 的工程量，但它是所有 batch-aware

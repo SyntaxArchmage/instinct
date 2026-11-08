@@ -35,6 +35,11 @@ constexpr int kTokensPerWarp = 8;
 // once instead of once per 2/1 tail. The tail switch assumes this width.
 static_assert(kTokensPerWarp == 8, "tail widths assume an 8-token tile");
 constexpr int kMaxSeqChunk = kMaxGridY * kTokensPerWarp;
+// Units whose linear path runs the int8 dp4a kernels and therefore needs the
+// q8 activation workspace.
+template <typename Unit>
+constexpr bool kQ8Dp4a = std::is_same_v<Unit, Q4_0Block> ||
+                         std::is_same_v<Unit, Q5_KBlock>;
 static_assert(kTokensPerWarp <= F32Tile::kLaneMaxTokens, "tile exceeds lane path");
 static_assert(kTokensPerWarp <= Q4_0Block::kLaneMaxTokens, "tile exceeds lane path");
 static_assert(kTokensPerWarp <= Q4_1Block::kLaneMaxTokens, "tile exceeds lane path");
@@ -58,7 +63,6 @@ __device__ __forceinline__ void accumulate_rows(const std::uint8_t* row_base,
                                                 int unit_index, int lane_in_unit,
                                                 const float* source, int in_dim,
                                                 float (&sums)[Rows][Tokens]) {
-    static_assert(!Unit::kLaneContiguous, "row tiling needs the lane mapping");
     float4 low_values[Rows];
     float4 high_values[Rows];
 #pragma unroll
@@ -76,34 +80,6 @@ __device__ __forceinline__ void accumulate_rows(const std::uint8_t* row_base,
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
             sums[r][t] += dot8(low_values[r], high_values[r], low, high);
-        }
-    }
-}
-
-// K-quant lane path: same eight units per warp / four lanes per unit, but a
-// lane owns kLaneStride contiguous elements of every 32-element group.
-template <typename Unit, int Tokens>
-__device__ __forceinline__ void accumulate_k_lane(const std::uint8_t* unit, int lane,
-                                                  const float* source, int in_dim,
-                                                  float (&sums)[Tokens]) {
-    constexpr int kGroups = Unit::kSize / 32;
-    float alpha[kGroups];
-    float beta[kGroups];
-    Unit::lane_group_scales(unit, alpha, beta);
-    const uint2 qh = Unit::lane_qh(unit, lane);
-#pragma unroll
-    for (int group = 0; group < kGroups; ++group) {
-        float4 low_values;
-        float4 high_values;
-        Unit::lane_group_values(unit, qh, lane, group, alpha[group], beta[group],
-                                low_values, high_values);
-        const float* row = source + group * 32;
-#pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
-            const float* values = row + static_cast<std::size_t>(t) * in_dim;
-            const float4 low = *reinterpret_cast<const float4*>(values);
-            const float4 high = *reinterpret_cast<const float4*>(values + 4);
-            sums[t] += dot8(low_values, high_values, low, high);
         }
     }
 }
@@ -302,7 +278,7 @@ bool quantize_q8_rows(const float* x, int rows, int in_dim) {
 // Q5_K x int8 activations, dp4a: one lane group (4 lanes) owns one 32-element
 // sub-block of a 256-element block. The 5-bit weight becomes int8 (0..31); the
 // block formula d*s*q - dmin*m splits into an int dot and a quantized-activation
-// sum term scaled by the per-sub-block min. Only full prefill tiles use it.
+// sum term scaled by the per-sub-block min. Decode and prefill both use it.
 template <int Tokens>
 __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
     linear_q5k_dp4a_kernel(const std::uint8_t* __restrict__ weight,
@@ -311,6 +287,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
                            EpilogueArgs epilogue, float* y) {
     const WarpTile<1, Tokens> tile = warp_tile<1, Tokens>();
     if (tile.o >= out_dim) return;
+    static_assert(kUnitsPerWarp == Q5_KBlock::kSubBlocks,
+                  "Q5_K sub-blocks must match the warp unit stride");
     const int units = in_dim / Q5_KBlock::kSize;
     const int units32 = in_dim / kQ8BlockValues;
     const std::size_t row_bytes =
@@ -348,7 +326,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
             const int block32 =
-                (tile.first + t) * units32 + b * Q5_KBlock::kLaneGroups + group;
+                (tile.first + t) * units32 + b * Q5_KBlock::kSubBlocks + group;
             const int8_t* act = xq + static_cast<std::size_t>(block32) * 32;
             const int act_low = *reinterpret_cast<const int*>(act + lane_offset);
             const int act_high =
@@ -379,18 +357,15 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
 // on the 27B prefill shapes. That costs 128 registers, so those tiles run two
 // blocks per SM; decode tiles (Tokens=1) keep one row per warp and five blocks
 // per SM, where the kernel is weight-bandwidth bound and occupancy matters more
-// than x reuse. K-lane decode widths 2..8 instead take the 64-register budget:
-// the lane layout spills at five blocks per SM. The epilogue is a
+// than x reuse. The epilogue is a
 // runtime value applied once per warp in the lane-0 store, outside the
 // accumulation loop.
-// Register budget per launch shape: full tiles and wide K-lane decode widths
-// take 4 blocks/SM (64 regs, the K lane layout spills at five); other tails
-// keep 5 blocks/SM; row-tiled prefill tiles take 2.
+// Register budget per launch shape: full tiles take 4 blocks/SM, tails keep
+// 5, and row-tiled prefill tiles take 2.
 template <typename Unit, int Tokens, int Rows>
 constexpr int warp_blocks_per_sm() {
     if constexpr (Rows > 1) return kBlocksPerSmRows;
     if constexpr (Tokens == kTokensPerWarp) return kBlocksPerSm;
-    if constexpr (Unit::kLaneContiguous && Tokens >= 2) return kBlocksPerSm;
     return kBlocksPerSmDecode;
 }
 
@@ -412,7 +387,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
 
     float sums[Rows][Tokens] = {};
     // The f32 lane path covers token tiles up to kLaneMaxTokens; wider tiles
-    // (Q5_K prefill) run as dp4a tiles chosen by the launcher instead.
+    // (Q6_K/Q8_0) use the warp_value branch below.
     if constexpr (Tokens <= Unit::kLaneMaxTokens) {
         const float* first_token_row =
             x + static_cast<std::size_t>(tile.first) * in_dim;
@@ -420,30 +395,17 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
             weight + static_cast<std::size_t>(tile.o) * row_bytes;
         // Unroll only the Rows=1, Tokens=1 decode shape, where one row per warp
         // leaves too few outstanding weight loads to cover HBM latency. Prefill
-        // Rows=4 tiles sit at their 128-register budget and the K lane path
-        // already issues eight loads per iteration; unrolling those spills.
-#pragma unroll(Rows == 1 && Tokens == 1 && !Unit::kLaneContiguous ? 4 : 1)
+        // Rows=4 tiles sit at their 128-register budget.
+#pragma unroll(Rows == 1 && Tokens == 1 ? 4 : 1)
         for (int unit_index = tile.unit_slot; unit_index < units;
              unit_index += kUnitsPerWarp) {
             const std::size_t offset =
                 static_cast<std::size_t>(unit_index) * Unit::kSize +
                 Unit::kLaneStride * tile.lane_in_unit;
-            if constexpr (Unit::kLaneContiguous) {
-                // The K lane layout reads across the whole unit, so it never
-                // shares one load between output rows.
-                static_assert(Rows == 1, "K lane path cannot row-tile");
-                static_assert(Unit::kBytes % 8 == 0,
-                              "K lane path needs 8-byte aligned loads");
-                accumulate_k_lane<Unit, Tokens>(
-                    row_base + static_cast<std::size_t>(unit_index) * Unit::kBytes,
-                    tile.lane_in_unit, first_token_row + offset, in_dim,
-                    sums[0]);
-            } else {
-                static_assert(Unit::kBytes % 2 == 0, "lane path needs aligned qs words");
-                accumulate_rows<Unit, Tokens, Rows>(
-                    row_base, row_bytes, out_dim - tile.o, unit_index,
-                    tile.lane_in_unit, first_token_row + offset, in_dim, sums);
-            }
+            static_assert(Unit::kBytes % 2 == 0, "lane path needs aligned qs words");
+            accumulate_rows<Unit, Tokens, Rows>(
+                row_base, row_bytes, out_dim - tile.o, unit_index,
+                tile.lane_in_unit, first_token_row + offset, in_dim, sums);
         }
     } else {
         const std::uint8_t* row =
@@ -510,18 +472,24 @@ void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
             y);
 }
 
-// Launches one token segment through the Q4_0 dp4a kernel or the unit's f32
-// lane kernel, advancing the activation and epilogue pointers by `done` tokens.
+// Launches one token segment through the Q4_0/Q5_K dp4a kernels or the unit's
+// f32 lane kernel, advancing the activation and epilogue pointers by `done`
+// tokens.
 template <typename Unit, int Tokens, int Rows = 1>
 void launch_segment(const void* weight, const float* chunk_x, const int8_t* q8_values,
                     const float* q8_scales, int done, int tokens, int out_dim,
                     int in_dim, EpilogueArgs epilogue, float* y) {
+    const int q8_units = in_dim / kQ8BlockValues;
+    const int8_t* q8 =
+        q8_values + static_cast<std::size_t>(done) * in_dim;
+    const float* scales =
+        q8_scales + static_cast<std::size_t>(done) * q8_units;
     if constexpr (std::is_same_v<Unit, Q4_0Block>) {
-        const int units = in_dim / Q4_0Block::kSize;
-        launch_q4_dp4a_tile<Tokens, Rows>(
-            weight, q8_values + static_cast<std::size_t>(done) * in_dim,
-            q8_scales + static_cast<std::size_t>(done) * units, tokens, out_dim,
-            in_dim, epilogue, y);
+        launch_q4_dp4a_tile<Tokens, Rows>(weight, q8, scales, tokens, out_dim,
+                                          in_dim, epilogue, y);
+    } else if constexpr (kQ8Dp4a<Unit>) {
+        launch_q5k_dp4a_tile<Tokens>(weight, q8, scales, tokens, out_dim, in_dim,
+                                     epilogue, y);
     } else {
         launch_tile<Unit, Tokens, Rows>(
             weight, chunk_x + static_cast<std::size_t>(done) * in_dim, tokens, out_dim,
@@ -533,20 +501,14 @@ template <typename Unit>
 bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int in_dim,
                  EpilogueArgs epilogue, float* y, bool reuse_prepared = false) {
     if (in_dim % Unit::kSize != 0) return false;
-    // Q4_0 quantizes every activation row to int8 once per call, then runs full
-    // and masked tiles through the dp4a kernel. Quantization is per 32-element
-    // block, so a token's linear result is independent of how many other tokens
-    // share the launch.
-    constexpr bool kQuantized = std::is_same_v<Unit, Q4_0Block>;
-    // A row-exact Q5_K call (at most a serving decode group's width) keeps the
-    // f32 lane path and is chunked at the 8-token lane tile, so every row is
-    // computed exactly like a seq=1 call. Wider calls (prefill) take the dp4a
-    // full tiles.
-    const bool lane_decode =
-        std::is_same_v<Unit, Q5_KBlock> && seq <= kRowExactMaxTokens;
-    const int chunk_limit = lane_decode ? kTokensPerWarp : kMaxSeqChunk;
-    for (int begin = 0; begin < seq; begin += chunk_limit) {
-        const int count = std::min(chunk_limit, seq - begin);
+    // Q4_0 and Q5_K quantize every activation row to int8 once per call, so a
+    // token's linear result is independent of how many tokens share the launch.
+    // A prepared Q4Activation handle stays valid across these fills only while
+    // the caller keeps feeding the same activation (the model's projection
+    // blocks do); a different activation must refill through rms_norm_q4.
+    constexpr bool kQuantized = kQ8Dp4a<Unit>;
+    for (int begin = 0; begin < seq; begin += kMaxSeqChunk) {
+        const int count = std::min(kMaxSeqChunk, seq - begin);
         const int full = count - count % kTokensPerWarp;
         const float* chunk_x =
             reuse_prepared ? nullptr : x + static_cast<std::size_t>(begin) * in_dim;
@@ -567,27 +529,11 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             }
         }
         constexpr int kFullRows =
-            kTokensPerWarp <= Unit::kLaneMaxTokens && !Unit::kLaneContiguous
-                ? kRowsPerWarp
-                : 1;
+            kTokensPerWarp <= Unit::kLaneMaxTokens ? kRowsPerWarp : 1;
         if (full > 0) {
-            // Q5_K prefill full tiles use int8 dp4a (per-lane activation sums
-            // for the min term). This re-quantizes the shared q8 workspace,
-            // which is safe as long as prepared Q4_0 handles only span the
-            // same activation.
-            if constexpr (std::is_same_v<Unit, Q5_KBlock>) {
-                if (!lane_decode) {
-                    if (!quantize_q8_rows(chunk_x, full, in_dim)) return false;
-                    launch_q5k_dp4a_tile<kTokensPerWarp>(
-                        weight, q8_workspace.values, q8_workspace.scales, full,
-                        out_dim, in_dim, chunk_args, chunk_y);
-                }
-            }
-            if (std::is_same_v<Unit, Q5_KBlock> ? lane_decode : true) {
-                launch_segment<Unit, kTokensPerWarp, kFullRows>(
-                    weight, chunk_x, q8_workspace.values, q8_workspace.scales,
-                    q8_base, full, out_dim, in_dim, chunk_args, chunk_y);
-            }
+            launch_segment<Unit, kTokensPerWarp, kFullRows>(
+                weight, chunk_x, q8_workspace.values, q8_workspace.scales,
+                q8_base, full, out_dim, in_dim, chunk_args, chunk_y);
         }
         // One compile-time width per remainder: each weight row is read once
         // and the tile needs no runtime token guard.
@@ -713,6 +659,10 @@ bool linear_supports(std::int32_t w_type) {
         default:
             return false;
     }
+}
+
+bool linear_quantizes_activation(std::int32_t w_type) {
+    return w_type == kTypeQ4_0 || w_type == kTypeQ5_K;
 }
 
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,

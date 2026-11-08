@@ -72,7 +72,6 @@ struct F32Tile {
     static constexpr int kSize = 32;
     static constexpr int kBytes = kSize * static_cast<int>(sizeof(float));
     static constexpr int kLaneStride = kSize / 2 / kLinearLanesPerUnit;
-    static constexpr bool kLaneContiguous = false;
     static constexpr int kLaneMaxTokens = 8;
     static_assert(kLaneStride == 4, "lane_values assumes four elements per half");
 
@@ -88,7 +87,6 @@ struct Q4_0Block {
     static constexpr int kSize = static_cast<int>(kQ4_0BlockSize);
     static constexpr int kBytes = static_cast<int>(kQ4_0BlockBytes);
     static constexpr int kLaneStride = kSize / 2 / kLinearLanesPerUnit;
-    static constexpr bool kLaneContiguous = false;
     static constexpr int kLaneMaxTokens = 8;
     static_assert(kSize == 32, "warp_value assumes one 32-element group");
     static_assert(kLaneStride == 4, "lane_values assumes four qs bytes per lane");
@@ -119,7 +117,6 @@ struct Q4_1Block {
     static constexpr int kSize = static_cast<int>(kQ4_1BlockSize);
     static constexpr int kBytes = static_cast<int>(kQ4_1BlockBytes);
     static constexpr int kLaneStride = kSize / 2 / kLinearLanesPerUnit;
-    static constexpr bool kLaneContiguous = false;
     static constexpr int kLaneMaxTokens = 8;
     static_assert(kSize == 32, "warp_value assumes one 32-element group");
     static_assert(kLaneStride == 4, "lane_values assumes four qs bytes per lane");
@@ -142,7 +139,6 @@ struct Q8_0Block {
     static constexpr int kSize = static_cast<int>(kQ8_0BlockSize);
     static constexpr int kBytes = static_cast<int>(kQ8_0BlockBytes);
     static constexpr int kLaneMaxTokens = 0;  // no lane path; eh_proj is decode-only
-    static constexpr bool kLaneContiguous = false;
     static_assert(kSize == 32, "warp_value assumes one 32-element group");
 
     __device__ static float warp_value(const std::uint8_t* block, int lane, int) {
@@ -155,14 +151,9 @@ struct Q8_0Block {
 struct Q5_KBlock {
     static constexpr int kSize = static_cast<int>(kQ5_KBlockSize);
     static constexpr int kBytes = static_cast<int>(kQ5_KBlockBytes);
-    static constexpr int kLaneGroups = kSize / 32;
-    static constexpr int kLaneStride = 32 / kLinearLanesPerUnit;
-    static constexpr bool kLaneContiguous = true;
-    // Every token tile up to the lane-path width uses the f32 lane decode, so
-    // a decode group's per-row sums stay bitwise with a seq=1 call. Prefill
-    // tokens still take the Q5_K dp4a tile.
-    static constexpr int kLaneMaxTokens = 8;
-    static_assert(kLaneStride == 8, "lane path assumes eight elements per group");
+    static constexpr int kSubBlocks = kSize / 32;
+    // Q5_K has one numeric path for decode and prefill: the int8 dp4a tile.
+    static constexpr int kLaneMaxTokens = 0;
     static_assert(kSize == 8 * 32, "warp_value assumes eight 32-element groups");
 
     // High half (index >= 4) of the packed 6-bit scale/min pair.
@@ -197,71 +188,12 @@ struct Q5_KBlock {
                minimum_scale * static_cast<float>(minimum);
     }
 
-    // Lane path: four lanes per unit, lane owns elements 8*lane..8*lane+7 of
-    // every group. The 12 packed scale bytes decode once per unit.
-    __device__ static void lane_group_scales(const std::uint8_t* block,
-                                             float (&alpha)[kLaneGroups],
-                                             float (&beta)[kLaneGroups]) {
-        const float d = load_f16(block);
-        const float minimum_scale = load_f16(block + 2);
-        const std::uint32_t low_bytes =
-            *reinterpret_cast<const std::uint32_t*>(block + 4);
-        const std::uint32_t high_bytes =
-            *reinterpret_cast<const std::uint32_t*>(block + 8);
-        const std::uint32_t top_bytes =
-            *reinterpret_cast<const std::uint32_t*>(block + 12);
-        int scale = 0;
-        int minimum = 0;
-#pragma unroll
-        for (int g = 0; g < kLaneGroups / 2; ++g) {
-            const int shift = 8 * g;
-            const int low = static_cast<int>((low_bytes >> shift) & 0xFFu);
-            const int high = static_cast<int>((high_bytes >> shift) & 0xFFu);
-            const int top = static_cast<int>((top_bytes >> shift) & 0xFFu);
-            scale = low & 0x3F;
-            minimum = high & 0x3F;
-            alpha[g] = d * static_cast<float>(scale);
-            beta[g] = minimum_scale * static_cast<float>(minimum);
-            scale_min_packed(low, high, top, scale, minimum);
-            alpha[g + 4] = d * static_cast<float>(scale);
-            beta[g + 4] = minimum_scale * static_cast<float>(minimum);
-        }
-    }
-
-    // The qh bits are shared by every group of a unit, so load them once.
-    __device__ static uint2 lane_qh(const std::uint8_t* block, int lane) {
-        return *reinterpret_cast<const uint2*>(block + 16 + kLaneStride * lane);
-    }
-
-    __device__ static void lane_group_values(const std::uint8_t* block,
-                                             const uint2& qh, int lane, int group,
-                                             float alpha, float beta, float4& low,
-                                             float4& high) {
-        const uint2 ql = *reinterpret_cast<const uint2*>(
-            block + 48 + (group >> 1) * 32 + kLaneStride * lane);
-        const int nibble_shift = (group & 1) ? 4 : 0;
-        float values[kLaneStride];
-#pragma unroll
-        for (int j = 0; j < kLaneStride; ++j) {
-            const std::uint32_t ql_word = (j < 4) ? ql.x : ql.y;
-            const std::uint32_t qh_word = (j < 4) ? qh.x : qh.y;
-            const int shift = 8 * (j & 3);
-            const int ql_byte = static_cast<int>((ql_word >> shift) & 0xFFu);
-            const int qh_byte = static_cast<int>((qh_word >> shift) & 0xFFu);
-            const int q = ((ql_byte >> nibble_shift) & 0x0F) |
-                          (((qh_byte >> group) & 1) << 4);
-            values[j] = alpha * static_cast<float>(q) - beta;
-        }
-        low = make_float4(values[0], values[1], values[2], values[3]);
-        high = make_float4(values[4], values[5], values[6], values[7]);
-    }
 };
 
 struct Q6_KBlock {
     static constexpr int kSize = static_cast<int>(kQ6_KBlockSize);
     static constexpr int kBytes = static_cast<int>(kQ6_KBlockBytes);
     static constexpr int kLaneMaxTokens = 0;  // no lane path; lm_head is at bandwidth
-    static constexpr bool kLaneContiguous = false;
     static_assert(kSize == 8 * 32, "warp_value assumes eight 32-element groups");
 
     __device__ static float warp_value(const std::uint8_t* block, int lane, int group) {

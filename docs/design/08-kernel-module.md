@@ -187,17 +187,13 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   一个 CUDA block 8 warps。32-element unit（F32/Q4_0/Q4_1）用 lane mapping：8 个 unit
   共享一个 warp、每 unit 4 lane，quant unit 的 lane 读两个 2-byte 对齐的 qs word
   （8 个元素），F32 的 lane 读 tile 内的两条 float4；activation 都用两条 float4
-  （低位半区 + 高位半区）。Q5_K 在 Tokens=1 走 K lane mapping：每 lane 每 group
-  拥有 8 个连续元素，ql 一次 uint2、qh 每 unit 读一次、12 字节 scale 每 unit 解码
-  一次；Tokens>1 在 prefill tile（8 token、4 blocks/SM、64-register 上限）下会
-  spill，因此 trait 用 `kLaneMaxTokens` 限制 K lane path 的宽度（2026-11-08 起为
-  8，见下面的 update block）。Q5_K 的 row-exact decode（≤16 token）按 8-token
-  chunk 走该 lane path，tail 1..7 也是该路径；更宽的 prefill full tile 走 int8
-  dp4a（见 §5）。Q6_K 保持 lane-per-element。
+  （低位半区 + 高位半区）。Q5_K 在 2026-11-08 统一走 int8 dp4a：decode 与
+  prefill 用同一个 kernel，K lane mapping 与 `kLaneMaxTokens` 已删除（见下面的
+  update block 与 §10 的 batched-decode 复测）。Q6_K 保持 lane-per-element。
   `warp_value` 仍供 embedding（Q4_0/Q4_1/Q5_K/Q6_K/Q8_0 的 quant unit）、
   Q6_K prefill 与 Q8_0 linear 使用；32-element unit 的
-  `lane_values` 覆盖 F32/Q4_0/Q4_1 的所有 Tokens，Q5_K 的
-  `lane_group_scales`/`lane_qh`/`lane_group_values` 覆盖 Tokens≤8。Q8_0 的唯一
+  `lane_values` 覆盖 F32/Q4_0/Q4_1 的所有 Tokens（Q5_K 的 lane helpers 已随 K
+  lane path 删除）。Q8_0 的唯一
   真实用户是 MTP 的 `nextn.eh_proj`（decode 形状），因此 `kLaneMaxTokens=0`，全部
   走 lane-per-element。
   prefill tile 为 8 token：32-element lane path 在 `(256, 4)` launch bounds 下用满
@@ -217,9 +213,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   decode（Tokens=1）仍 Rows=1 五 blocks/SM：该形状是 weight-bandwidth bound，
   收 row 复用没有收益且会降 occupancy（实测 Rows=2 单 kernel 1.06x，但 registers
   45→55 把占用从 5 blocks/SM 压到 4，整模型 decode 49.2 → 49.1 t/s，净收益为零，
-  未采纳）。Q5_K prefill full tile 走 int8 dp4a（§5）；其 decode 走 K lane path、
-  2/4-token tail 与 Q6_K 保持 lane-per-element（旧 lane path 的行复用实测无收益，
-  见下 (f)）。decode 的 lane
+  未采纳）。Q5_K 的 decode 与 prefill 都走 int8 dp4a（2026-11-08 统一，§5）；
+  Q6_K 保持 lane-per-element（旧 lane path 的行复用实测无收益，见下 (f)）。
+  decode 的 lane
   loop 只在 `Rows == 1 && Tokens == 1` 且非 K-contiguous 时加
   `#pragma unroll(... ? 4 : 1)`：一个 warp 只服务一行时每次迭代只有一条 144 B 的
   weight load，unroll 提高 outstanding load 数以覆盖 HBM latency；整模型 decode
@@ -228,18 +224,17 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   显示不 guard 时 Rows=4 prefill tile（Q4_1）从 128 regs/0 spill 变成 88 B spill，
   K-quant decode lane path 增加 20 B spill；guard 后两者恢复 baseline，prefill 复测
   0.376 s（340 t/s）不变。unroll 不改变每个 output row 的累加顺序。
-  **2026-11-08 tail 宽度 / row-exact decode（更新上面 4 → 2 → 1 与
-  `kLaneMaxTokens=1` 的描述）**：chunk 余量改为每个宽度 1..7 一个 **compile-time
+  **2026-11-08 tail 宽度 / Q5_K 统一 dp4a（更新上面 4 → 2 → 1、Q5_K lane 与
+  `kLaneMaxTokens` 的描述）**：chunk 余量改为每个宽度 1..7 一个 **compile-time
   tile**（`launch_segment<Unit, remainder>`），每个 weight row 只读一次、无
   runtime token guard，`tile_grid` 保持整除。中间试过 runtime-masked 8-token
   tile：它在 `<Q5_K,8,1,true>` 上产生 33 条循环内 local op（spill），且 2/4 宽度
-  也走 masked 时 c=2 burst 从 2.29 掉到 1.29 req/s，已删除。Q5_K 的
-  `kLaneMaxTokens` 从 1 改为 8：row-exact 的 decode 调用（≤ `kRowExactMaxTokens`=16，
-  覆盖 serving decode group）按 8-token chunk 走 f32 K-lane path，每行与 seq=1
-  **bitwise**；更宽的 prefill 调用 full tile 仍走 int8 dp4a。K-lane 的
-  `Tokens >= 2` instantiation 用 4 blocks/SM（64 regs）减少 spill，Tokens=1 保持
-  5 blocks/SM（ptxas：pair tile 在 5 blocks/SM 下 loop 内 3 条 local op，4 blocks
-  下 0 条）。
+  也走 masked 时 c=2 burst 从 2.29 掉到 1.29 req/s，已删除。Q5_K 随后**统一到
+  int8 dp4a**：decode 与 prefill 用同一个 kernel（per-token 精确、batch-vs-single
+  bitwise），f32 K-lane decode path、`kLaneMaxTokens=8`/`kRowExactMaxTokens` 与
+  `accumulate_k_lane`/`lane_group_*` 全部删除。ssm_out 5120×6144 Q5_K 在 B=8 由
+  lane 0.135 ms 降到 dp4a 0.054 ms（2.5×，400 GB/s），B=1 持平（0.027 ms）；
+  K-lane 的 spill 问题随之消失。
   **2026-11-08 int8 WMMA 尝试（negative result）**：为 batched decode linear 加入
   warp-level `mma.m16n16k16` Q4_0 路径（16 rows × 16 tokens，每 32-element unit 两次
   MMA，per-unit exact int dot 后按 unit 顺序 fmaf；per-row bitwise 契约成立，linear
@@ -290,7 +285,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   kernel 由 1.18 ms 降到 ~0.9 ms）。Q5_K tail 与 decode 仍是 f32 lane path；activation
   量化误差把 real-model prefill 的 CPU↔CUDA `max_abs` 从 0.113 提到 0.159（tolerance
   0.3），tail 与 decode 的对比不变。该分支复用 q8 workspace，因此 prepared Q4_0
-  handle 只能覆盖同一 activation 内的 consumer。dp4a kernel 也试过 Rows=2（microbench
+  handle 只能覆盖同一 activation 内的 consumer。**2026-11-08 复测**：该 §10 的
+  “Q5_K dp4a 扩到 decode 无收益”只对单 stream（Tokens=1）成立；batched decode
+  （B=8）下 dp4a 比 lane 快 2.5×（ssm_out 0.135 → 0.054 ms），Q5_K 因此统一到
+  dp4a。dp4a kernel 也试过 Rows=2（microbench
   预期 loop body −13%/row、64 regs、0 spill），实际 128-token prefill 0.3497 s，
   慢于 Rows=1 的 0.3444 s；full tile 固定 Rows=1。把 Q5_K dp4a 扩到 decode
   （Tokens=1）也实测无收益（3 × 32-step runs，中位：64.85 → 64.4 t/s，−0.7% 在
@@ -342,8 +340,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   不在 tile。
   Q4_1 的 quant block 只有一个 32-element group；F32 的 dequant geometry 是
   1 element/block，改用 CUDA-local 的 32-element tile（`F32Tile`）。通用机制的约束是
-  unit trait 的 `warp_value` / `lane_values`（K-quant 为 `lane_qh` +
-  `lane_group_scales` + `lane_group_values`）覆盖对应元素，row stride 为
+  unit trait 的 `warp_value` / `lane_values` 覆盖对应元素（Q5_K 走 dp4a，无 lane
+  trait），row stride 为
   `in_dim/kSize*kBytes`。seq 超过 `kMaxGridY * kTokensPerWarp` 时内部拆分；in_dim 不是类型 unit（32 或
   256）的倍数时返回 `Error`（不是 `Unsupported`，不会回退 CPU）。同步返回，
   `test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4），覆盖 unit 数不是
@@ -592,9 +590,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   pass），3-token = 2+1。speculative 仍未转正，吞吐与归因见
   [11](11-prefill-forward.md) §4；CPU linear tile 见
   [15](15-attention-gdn-quantized-views.md) OPEN。
-- CUDA dp4a 的覆盖面：Q4_0 的 prefill 与 decode、Q5_K 的 prefill full tile 已走
-  dp4a；Q5_K 的 tail/decode 与 Q4_1 仍是 f32。Q5_K tail/decode 的 int8 化已实测否决
-  （见 §10）；把 Q4_1 的 min 项（`d*q + m` 需要每 block 的 `Σa`）接进 dp4a，未定。
+- CUDA dp4a 的覆盖面：Q4_0 与 Q5_K 的 prefill/decode 全部走 dp4a（Q5_K 于
+  2026-11-08 统一，见 §10 复测）；Q4_1 仍是 f32。把 Q4_1 的 min 项（`d*q + m`
+  需要每 block 的 `Σa`）接进 dp4a，未定。
   Q6_K/lm_head 的 int8 activation 与 padded weight repack 都已实测并否决（见
   [13](13-lm-head-quantized.md)）。
 - q8 workspace 的所有权/生命周期：目前是 kernel 模块内的 thread-local scratch

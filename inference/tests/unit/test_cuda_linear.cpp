@@ -13,29 +13,20 @@
 #include <vector>
 
 namespace {
-// Q4_0 quantizes every activation row to int8 with one scale per 32-element
-// block (tails and decode included); Q5_K does so only for the full 8-token
-// prefill tiles, while decode-sized calls (at most the serving batch cap) and
-// tails keep the f32 lane path. The CPU reference therefore sees quantized
-// rows where the dp4a path runs, while the device gets the raw input, so the
-// kernel's own quantizer is part of what the comparison checks.
+// Q4_0 and Q5_K quantize every activation row to int8 with one scale per
+// 32-element block, so the CPU reference sees quantized rows while the device
+// gets the raw input; the kernel's own quantizer is part of what the
+// comparison checks.
 constexpr int kQ8Block = static_cast<int>(instinct::kernel::kQ8_0BlockSize);
-constexpr int kFullTile = 8;
 
 // Rounds half to even, matching __float2int_rn in the kernel.
-std::vector<float> effective_input(std::int32_t type, int seq, int in_dim,
+std::vector<float> effective_input(std::int32_t type,
                                    const std::vector<float>& raw) {
     std::vector<float> x = raw;
-    std::size_t values = 0;
-    if (type == instinct::test::kQ4_0) {
-        values = x.size();
-    } else if (type == instinct::kernel::kTypeQ5_K &&
-               seq > instinct::kernel::cuda::kRowExactMaxTokens) {
-        values = static_cast<std::size_t>(seq - seq % kFullTile) * in_dim;
-    } else {
+    if (!instinct::kernel::cuda::linear_quantizes_activation(type)) {
         return x;
     }
-    for (std::size_t block = 0; block < values; block += kQ8Block) {
+    for (std::size_t block = 0; block < x.size(); block += kQ8Block) {
         float max_abs = 0.0f;
         for (int i = 0; i < kQ8Block; ++i) {
             max_abs = std::max(max_abs, std::fabs(x[block + i]));
@@ -53,7 +44,7 @@ void check_parity(const instinct::test::Bytes& weight, std::int32_t type, int ou
                   int in_dim, int seq, const char* name) {
     const std::vector<float> x =
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
-    const std::vector<float> reference = effective_input(type, seq, in_dim, x);
+    const std::vector<float> reference = effective_input(type, x);
     std::vector<float> expected(static_cast<std::size_t>(seq) * out_dim);
     CHECK(instinct::kernel::linear(weight.data(), type, reference.data(), seq, out_dim,
                                    in_dim, expected.data()));
@@ -83,7 +74,7 @@ void check_epilogue(const instinct::test::Bytes& weight, std::int32_t type, int 
                     int in_dim, int seq, EpilogueMode mode, const char* name) {
     const std::vector<float> x =
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
-    const std::vector<float> reference = effective_input(type, seq, in_dim, x);
+    const std::vector<float> reference = effective_input(type, x);
     const std::vector<float> extra =
         instinct::test::pattern(static_cast<std::size_t>(seq) * out_dim, 3, 5, 17);
     const std::vector<float> bias =
@@ -244,6 +235,76 @@ void check_rms_norm_q4() {
               device_weight.data(), instinct::test::kQ4_0,
               static_cast<const float*>(device_out2.data()), rows, out_dim, size,
               static_cast<float*>(device_y2.data()), &activation) == Status::Error);
+}
+
+// Shared timing harness for a batch-width sweep: one weight, 10 timed calls
+// per width, reporting per-call time, effective weight bandwidth, and per-row
+// time. `launch` receives the device weight and the batch's x/residual/y.
+template <typename Launch>
+void time_batches(const char* label, const instinct::test::Bytes& weight,
+                  int out_dim, int in_dim, const std::vector<int>& batches,
+                  Launch launch) {
+    instinct::test::DeviceBuffer device_weight;
+    CHECK(device_weight.allocate(weight.size()));
+    CHECK(device_weight.upload(weight.data(), weight.size()));
+    cudaEvent_t start;
+    cudaEvent_t stop;
+    CHECK(cudaEventCreate(&start) == cudaSuccess);
+    CHECK(cudaEventCreate(&stop) == cudaSuccess);
+    for (const int batch : batches) {
+        const auto x = instinct::test::pattern(
+            static_cast<std::size_t>(batch) * in_dim, 9, 4, 17);
+        const auto extra = instinct::test::pattern(
+            static_cast<std::size_t>(batch) * out_dim, 3, 5, 17);
+        instinct::test::DeviceBuffer device_x;
+        instinct::test::DeviceBuffer device_extra;
+        instinct::test::DeviceBuffer device_y;
+        CHECK(device_x.allocate(x.size() * sizeof(float)));
+        CHECK(device_extra.allocate(extra.size() * sizeof(float)));
+        CHECK(device_y.allocate(extra.size() * sizeof(float)));
+        CHECK(device_x.upload(x.data(), x.size() * sizeof(float)));
+        CHECK(device_extra.upload(extra.data(), extra.size() * sizeof(float)));
+        const auto* x_ptr = static_cast<const float*>(device_x.data());
+        const auto* extra_ptr = static_cast<const float*>(device_extra.data());
+        auto* y_ptr = static_cast<float*>(device_y.data());
+        for (int warmup = 0; warmup < 2; ++warmup) {
+            CHECK(launch(device_weight.data(), x_ptr, batch, extra_ptr, y_ptr) ==
+                  instinct::kernel::cuda::Status::Ok);
+        }
+        CHECK(cudaEventRecord(start) == cudaSuccess);
+        constexpr int kReps = 10;
+        for (int rep = 0; rep < kReps; ++rep) {
+            CHECK(launch(device_weight.data(), x_ptr, batch, extra_ptr, y_ptr) ==
+                  instinct::kernel::cuda::Status::Ok);
+        }
+        CHECK(cudaEventRecord(stop) == cudaSuccess);
+        CHECK(cudaEventSynchronize(stop) == cudaSuccess);
+        float elapsed_ms = 0.0f;
+        CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop) == cudaSuccess);
+        const double per_call_ms = elapsed_ms / kReps;
+        const double bandwidth = weight.size() / (per_call_ms * 1e6);
+        std::printf("%s batch=%d: %.3f ms/call, %.1f GB/s, %.3f ms/row\n", label,
+                    batch, per_call_ms, bandwidth, per_call_ms / batch);
+    }
+    CHECK(cudaEventDestroy(start) == cudaSuccess);
+    CHECK(cudaEventDestroy(stop) == cudaSuccess);
+}
+
+// Q5_K ssm_out [5120, 6144] decode scaling: the 27B ssm_out is Q5_K and now
+// runs the same int8 dp4a tile for decode and prefill. Report per-call time
+// and effective weight bandwidth for each decode group width.
+void check_q5k_scaling() {
+    constexpr int out_dim = 5120;
+    constexpr int in_dim = 6144;
+    const auto weight =
+        instinct::test::q5_k_data(static_cast<std::size_t>(out_dim) * in_dim);
+    time_batches("q5_k ssm_out", weight, out_dim, in_dim, {1, 2, 4, 8},
+                 [&](const void* w, const float* x, int batch, const float* extra,
+                     float* y) {
+                     return instinct::kernel::cuda::linear_residual(
+                         w, instinct::kernel::kTypeQ5_K, x, batch, out_dim,
+                         in_dim, extra, y);
+                 });
 }
 
 // The batched GDN path needs seq=group to be bitwise identical to B seq=1
@@ -467,7 +528,7 @@ void check_linear() {
     check_parity(instinct::test::q5_k_data(
                      static_cast<std::size_t>(8) * 2048),
                  instinct::kernel::kTypeQ5_K, 8, 2048, 1,
-                 "cuda linear q5_k lane full warp");
+                 "cuda linear q5_k decode full warp");
     check_parity(instinct::test::q8_0_data(
                      static_cast<std::size_t>(32) * 512),
                  instinct::kernel::kTypeQ8_0, 32, 512, 13,
@@ -495,10 +556,10 @@ void check_linear() {
                    "cuda linear residual q5_k full tile");
     check_epilogue(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
                    instinct::kernel::kTypeQ5_K, 8, 2048, 1, EpilogueMode::Residual,
-                   "cuda linear residual q5_k lane");
+                   "cuda linear residual q5_k decode");
     check_epilogue(instinct::test::q5_k_data(static_cast<std::size_t>(8) * 2048),
                    instinct::kernel::kTypeQ5_K, 8, 2048, 1, EpilogueMode::SiluMul,
-                   "cuda linear silu_mul q5_k lane");
+                   "cuda linear silu_mul q5_k decode");
 
     {
         instinct::test::DeviceBuffer device_x;
@@ -532,51 +593,14 @@ void check_batch_scaling() {
     constexpr int in_dim = 5120;    // embedding_length
     const auto weight =
         instinct::test::q4_0_data(static_cast<std::size_t>(out_dim) * in_dim);
-    instinct::test::DeviceBuffer device_weight;
-    CHECK(device_weight.allocate(weight.size()));
-    CHECK(device_weight.upload(weight.data(), weight.size()));
-    cudaEvent_t start;
-    cudaEvent_t stop;
-    CHECK(cudaEventCreate(&start) == cudaSuccess);
-    CHECK(cudaEventCreate(&stop) == cudaSuccess);
-    const int batches[] = {1, 2, 4, 8};
-    for (const int batch : batches) {
-        const std::vector<float> x =
-            instinct::test::pattern(static_cast<std::size_t>(batch) * in_dim);
-        instinct::test::DeviceBuffer device_x;
-        instinct::test::DeviceBuffer device_y;
-        CHECK(device_x.allocate(x.size() * sizeof(float)));
-        CHECK(device_y.allocate(static_cast<std::size_t>(batch) * out_dim *
-                                sizeof(float)));
-        CHECK(device_x.upload(x.data(), x.size() * sizeof(float)));
-        for (int warmup = 0; warmup < 2; ++warmup) {
-            CHECK(instinct::kernel::cuda::linear(
-                      device_weight.data(), instinct::test::kQ4_0,
-                      static_cast<const float*>(device_x.data()), batch, out_dim,
-                      in_dim, static_cast<float*>(device_y.data())) ==
-                  instinct::kernel::cuda::Status::Ok);
-        }
-        CHECK(cudaEventRecord(start) == cudaSuccess);
-        constexpr int kReps = 10;
-        for (int rep = 0; rep < kReps; ++rep) {
-            CHECK(instinct::kernel::cuda::linear(
-                      device_weight.data(), instinct::test::kQ4_0,
-                      static_cast<const float*>(device_x.data()), batch, out_dim,
-                      in_dim, static_cast<float*>(device_y.data())) ==
-                  instinct::kernel::cuda::Status::Ok);
-        }
-        CHECK(cudaEventRecord(stop) == cudaSuccess);
-        CHECK(cudaEventSynchronize(stop) == cudaSuccess);
-        float elapsed_ms = 0.0f;
-        CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop) == cudaSuccess);
-        const double per_call_ms = elapsed_ms / kReps;
-        std::printf("linear q4 batch=%d: %.3f ms/call, %.3f ms/row, %.1f rows/s\n",
-                    batch, per_call_ms, per_call_ms / batch,
-                    batch * 1000.0 / per_call_ms);
-    }
-    CHECK(cudaEventDestroy(start) == cudaSuccess);
-    CHECK(cudaEventDestroy(stop) == cudaSuccess);
+    time_batches("linear q4", weight, out_dim, in_dim, {1, 2, 4, 8},
+                 [&](const void* w, const float* x, int batch, const float*,
+                     float* y) {
+                     return instinct::kernel::cuda::linear(
+                         w, instinct::test::kQ4_0, x, batch, out_dim, in_dim, y);
+                 });
 }
+
 }  // namespace
 
 int main() {
@@ -584,6 +608,7 @@ int main() {
         check_linear();
         check_rms_norm_q4();
         check_batch_scaling();
+        check_q5k_scaling();
         check_gdn_batch_bitwise();
     });
 }
