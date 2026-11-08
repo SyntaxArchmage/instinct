@@ -240,6 +240,18 @@ readout 在 recipe 内持平（launch 数收益被 memcpy 的异步 enqueue 掩�
 rope 表的常驻 position 索引、split grid flatten、Q5_K `<8,1>` full tile 的剩余
 spill，然后重新评估 MLP/tensor-core。
 
+**nsys profile（2026-11-08，`--tier batch` 的 burst-8 server run）**：kernel 总时间
+的最大项是 **Q4_0 dp4a full tile `<Tokens=8, Rows=4>`（约 37%，11,696 次，avg
+105 µs）**；其次是 sequential leg 的 seq=1 dp4a（约 16%，avg 24 µs）；之后是 Q5_K
+lane `<8,1>`（ssm_out decode，约 5%，avg 138 µs）、F32 linears（约 4%）、
+`gdn_scan`（seq + batch 合计约 6%）、Q5_K dp4a prefill（约 2%）、Q6_K lm_head（约
+2%，avg 1.0–2.7 ms）。结论：**batched step 已经由 linear kernels 主导**，而
+`test_cuda_linear` 的 gate shape 在 B=8 时是 0.086 ms vs B=1 0.040 ms（2.15×）——
+weight read 仍是每 group 一遍（~8.4 ms 理论），kernel 已经不在 weight-bound，而是
+tiling/latency（约 30% HBM）。下一个结构性杠杆是 **batched decode linear 的
+tensor-core/MMQ（int8 MMA）路径**，不是继续 micro-tune 现有 dp4a tile；Q6_K
+lm_head（0.87 TB/s）是第二项。
+
 ### Phase 2 — prefill 与 KV
 
 - Prefill 走 tensor-core/MMQ 路径（sm_89/sm_120 上 FP8/FP4 优先于 dp4a），

@@ -32,13 +32,14 @@ benchmark）已完成；本 loop 进入
    - 证据：2/4/8 条 sequence 的 greedy 流与串行逐 token parity；readout 的
      aggregate tok/s、p50/p99 TTFT/ITL；B4 ≥3×、B8 ≥6× 是方向性 exit criteria，
      不要求单轮达成。每轮必须给出该轮自己的可验证证据（test/parity/readout）。
-   - **当前 target（2026-11-08 起，developer 选定 A）**：projection batching、
-     GDN core、attention core（batched + group split/combine）、output
-     projections、compile-time tail 宽度与 KV row scatter 都已完成并 bitwise。
-     下一步按收益顺序：① rope 表的常驻 position 索引；② split grid flatten
-     （group 内 split 档位不齐时消除空转 warp）；③ Q5_K `<8,1>` full tile 的
-     剩余 spill；④ 重新评估 MLP/tensor-core。不要回到 projection 微优化；每轮
-     只做其中一块的 0→1。
+   - **当前 target（2026-11-08 起，developer 选定 A）**：per-sequence 的
+     projection/GDN core/attention core/output projection/KV scatter 已全部
+     group 化并 bitwise；nsys 显示 batched step 已由 linear kernels 主导（Q4_0
+     full tile 约 37%，B=8 时 2.15× B=1、约 30% HBM）。下一步按收益顺序：
+     ① batched decode linear 的 tensor-core/MMQ（int8 MMA）路径；② Q6_K
+     lm_head（0.87 TB/s）；③ micro：rope 常驻表、split grid flatten、Q5_K
+     `<8,1>` 剩余 spill。不要继续 micro-tune 现有 dp4a tile；每轮只做其中
+     一块的 0→1。
 2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache；KV 先 f16
    再 q8；长上下文 flash-decoding/split-KV。
 3. **Phase 3** — decode kernel roofline + CUDA graph/layer fusion。
