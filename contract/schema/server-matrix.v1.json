@@ -98,7 +98,8 @@
         "prefill_chunk": {"type": "integer", "minimum": 1},
         "pattern": {"enum": ["repeat", "alternate", "growth", "cycle"]},
         "hot_prompts": {"type": ["integer", "null"], "minimum": 1},
-        "suffix_tokens": {"type": ["integer", "null"], "minimum": 1}
+        "suffix_tokens": {"type": ["integer", "null"], "minimum": 1},
+        "burst_prompt_start": {"type": ["integer", "null"], "minimum": 1}
       }
     }
   }

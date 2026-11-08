@@ -161,6 +161,25 @@
         "generate-burst-4",
         "generate-burst-8"
       ]
+    },
+    "deep-8k": {
+      "workload": {
+        "prompt_tokens": 8192,
+        "max_new_tokens": 32,
+        "requests": 2,
+        "cache_budgets": [0],
+        "cache_entries": [8],
+        "max_concurrency": 8,
+        "max_queued": 16,
+        "prefill_chunk": 128,
+        "pattern": "alternate",
+        "burst_prompt_start": 180000
+      },
+      "scenarios": [
+        "generate-burst-2",
+        "generate-burst-4",
+        "generate-burst-8"
+      ]
     }
   }
 }

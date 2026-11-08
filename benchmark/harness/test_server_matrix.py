@@ -97,6 +97,53 @@ class SuiteValidationTest(unittest.TestCase):
         self.assertEqual(deep.workload.prompt_tokens, 1024)
         self.assertEqual(deep.workload.max_new_tokens, 32)
 
+    def test_shipped_deep_8k_tier_measures_the_deployed_split_cell(self):
+        # Same c=2/4/8 recipe as deep, one rung deeper: decoding starts at
+        # 8193 keys, so burst-8 runs the 64-split rung (24 heads x 64 splits
+        # x 8 sequences = 12288 single-head warps). Its burst prompts start
+        # below the default range because eight 8193-token prompts do not fit
+        # above BURST_PROMPT_START inside the 27B vocabulary.
+        shipped = server_suite.load_suite(server_matrix.DEFAULT_SUITE)
+        deep = shipped.tiers["deep"]
+        deep_8k = shipped.tiers["deep-8k"]
+        self.assertEqual(deep_8k.scenarios, deep.scenarios)
+        self.assertEqual(deep_8k.workload.prompt_tokens, 8192)
+        self.assertEqual(deep_8k.workload.max_new_tokens, 32)
+        self.assertEqual(deep_8k.workload.max_concurrency, 8)
+        self.assertEqual(deep_8k.workload.cache_budgets, (0,))
+        self.assertEqual(deep_8k.workload.burst_prompt_start, 180000)
+        self.assertEqual(
+            [name for name, tier in shipped.tiers.items()
+             if tier.workload.burst_prompt_start is not None], ["deep-8k"])
+
+    def test_a_burst_range_needs_a_scenario_that_runs_a_burst(self):
+        # Nothing would consume the knob on a tier whose scenarios run no
+        # concurrent leg, so the catalog refuses it instead of recording a
+        # range the artifact never used.
+        with self.assertRaises(Exception):
+            self.load(lambda s: (
+                s["tiers"]["smoke"].update({"scenarios": ["speculative"]}),
+                s["tiers"]["smoke"]["workload"].update(
+                    {"burst_prompt_start": 180000})))
+        with self.assertRaises(Exception):
+            self.load(lambda s: s["tiers"]["smoke"]["workload"].update(
+                {"burst_prompt_start": "180000"}))
+
+    def test_an_unset_burst_range_stays_out_of_the_recipe(self):
+        # consumed_workload is built with asdict, so an unset knob must be
+        # dropped: a null in the payload would move the recipe digest of every
+        # tier that never names a range (all four that ship today).
+        suite = server_suite.load_suite(self.suite.write(suite_dict()))
+        workload = suite.tiers["smoke"].workload
+        scenario = suite.scenarios["generate-json"]
+        self.assertNotIn("burst_prompt_start",
+                         server_suite.consumed_workload(scenario, workload))
+        named = self.load(lambda s: s["tiers"]["smoke"]["workload"].update(
+            {"burst_prompt_start": 180000}))
+        consumed = server_suite.consumed_workload(
+            named.scenarios["generate-json"], named.tiers["smoke"].workload)
+        self.assertEqual(consumed["burst_prompt_start"], 180000)
+
     def test_unknown_scenario_key_is_rejected_by_the_schema(self):
         with self.assertRaises(Exception):
             self.load(lambda s: s["scenarios"]["generate-json"].update(
@@ -322,6 +369,20 @@ class SuiteResolutionTest(unittest.TestCase):
         self.assertEqual(resolution["concurrency"], 2)
         self.assertIsNone(resolution["cache_tokens"])
         self.assertIsNone(resolution["continuations"])
+
+    def test_a_tier_that_names_a_burst_range_resolves_it(self):
+        # The tier's own value overrides the parser default; a tier that names
+        # none keeps it, so it resolves the namespace it did before the knob.
+        payload = suite_dict()
+        payload["tiers"]["smoke"]["workload"]["burst_prompt_start"] = 180000
+        named = server_suite.load_suite(self.suite.write(payload))
+        resolved = server_bench.resolve_scenario(named, "smoke",
+                                                 "generate-json")
+        self.assertEqual(resolved["burst_prompt_start"], 180000)
+        self.assertNotIn(
+            "burst_prompt_start",
+            server_bench.resolve_scenario(self.loaded, "smoke",
+                                          "generate-json"))
 
     def test_a_mixed_scenario_resolves_classes_and_cache_policy(self):
         resolution = server_bench.resolve_scenario(

@@ -129,21 +129,36 @@ c=4/8 的 pair warps = 768/1536 跨过 pair 门（≥768），c=2 仍在门下�
 掉到 115 t/s，decode 也从 67.8 降到 42.2（split attention 的 group 宽度效应）。
 这组数字是 `deep` tier 的基线，不是 gate。
 
-**8K context 的 c=2/4/8 读数（未落地，2026-11-09）**：部署的 G=3 64-split 格需要
-total warps ≥ 24×64×8 = 12288，只有 c=8、8193-key 起点能到；`deep` 是 1K
-（splits 16 → G=2），所以 G=3 的生产格至今没有 serving 读数。加 `deep-8k`
-（8192 prompt / 32 new、同三个 burst）被 token range 布局挡住：
+**8K context 的 c=2/4/8 读数（`deep-8k`，2026-11-09）**：部署的 G=3 64-split 格需要
+total warps ≥ 24×64×8 = 12288，只有 c=8、8193-key 起点能到，而 `deep` 是 1K
+（splits 16 → G=2），该格此前只有 kernel 台架读数。新 tier `deep-8k` 用同一组
+c=2/4/8 burst、workload 8192 prompt / 32 new、`max_concurrency = 8`、cache off，
+并带一个 per-tier 的 burst prompt 起点 `burst_prompt_start: 180000`：
 `server_bench.burst_tokens` 把第 i 条 burst prompt 放在
-`BURST_PROMPT_START + i*(prompt_tokens+1)` = 200000 + i×8193，8 条需要 65544 token
-的跨度，而 27B 的 `vocab_size` 248320 在 200000 以上只剩 48320——第 6 条（leg 5）
-结束在 token 249156，preflight 按设计 fail closed。c=8 能容纳的最大 prompt 是
-6039，到不了 8192 keys/64 splits；c=2/c=4 两条 leg 能跑（8193-key 起点，prefill
-298.5/299.6 t/s、decode 34.1/34.3 t/s），但它们停在 G=2，测不到目标格。
-unblock 两条路，都是 contract/design 变更、本轮未做：(a) tier workload 增加可选
-burst prompt 起点（只影响新 tier，现有四档 digest 逐字节不变；需改
-`contract/schema/server-suite.v1.json` 与 `server_suite`/`server_bench` 接线）；
-(b) 改 burst 布局规则、在 vocab 内向下打包（例如从 200000 向下），会改掉所有现有
-tier 的 prompt id，与本节的读数不再逐 id 可比。
+`start + i*(prompt_tokens+1)`，默认起点 200000 以上只剩 48320 token（27B
+`vocab_size` 248320），8×8193 需要 65544 的跨度，第 6 条就结束在 249156 之外；
+从 180000 起最后一条落在 token 245542（余量 2777）。这是 workload 的可选字段
+（`contract/schema/server-suite.v1.json` 与 `server-matrix.v1.json` 的 workload 各
+一个可选 integer，manifest 里未设置时为 null），默认仍是 `BURST_PROMPT_START`；
+`consumed_workload` 在未设置时把该 key 整个丢掉，所以 smoke/standard/batch/deep
+四档 digest 逐字节不变（be668f0b/4e665f36/8a8e6548/7b653760），`load_suite` 另外
+拒绝“scenario 不跑 burst 却给了起点”的 tier（mixed burst 用各 class 自己的
+`prompt_start`，不消耗这个字段）。180000 与 mixed class 的 220000/230000 有重叠，
+但没有 tier 同时跑 burst 与 mixed，不冲突；把全局布局改成向下打包的方案未采用，
+那会改掉所有现有 tier 的 prompt id，与本节的既有读数不再逐 id 可比。
+
+2026-11-09 首读（27B Q4_0，`--tier deep-8k`，cache off）：c=2/4/8 的 burst req/s 为
+0.03/0.04/0.04，decode 34.1/34.2/34.2 t/s，per-request prefill
+290.7/300.8/299.2 t/s，burst wall 57.2/113.4/227.4 s。同一天 verify 的独立复读
+（同 recipe，三份 artifact 的 `spec_digest` 与 shipped suite 的 `scenario_digest`
+逐条相同）为 decode 64.7/64.4/64.2 t/s、prefill 330.4/323.6/321.1 t/s、burst wall
+50.7/103.3/206.6 s：整体 wall 两次 session 差 ~10%，但 server 侧 decode 读数差
+~2×——8K 下每步 decode 很短、对 session 状态敏感，跨 session 只比较 burst
+wall/prefill 更稳。8K context 下 wall 基本按 c 线性增长（每请求 ~26–28 s），单请求
+prefill 稳定在 ~300–330 t/s，decode 34–65 t/s（session 相关），与 group 宽度无关；
+c=8 从 8193 keys 起 decode（splits 64 × 24 heads × 8 sequences = 12288 single-head
+warps），即 G=3 的生产格终于有了 serving 读数。这组数字是 `deep-8k` 的基线，不是
+gate。
 
 校验的 authority 在 `server_suite.py`：`contract/schema/server-suite.v1.json` 是
 closed schema（额外给 `instinct_contract` validator 加了 `minProperties` /

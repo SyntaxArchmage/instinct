@@ -212,7 +212,10 @@ executor 的预期读数是：一个请求立刻开始，其余 `queue_ms` 按�
 断言**——`queue_ms` 只是分解项，batching 可以压低它而端到端延迟与吞吐各自变动，
 所以三者都记录，别把 queue_ms 当唯一指标。burst 用独立的 token 区间
 （`BURST_PROMPT_START`），保证不会命中顺序 leg 的 prefix cache；`--concurrency` 上限
-16，因为更宽的 burst 会被 503 拒掉，读出来的就不是排队。
+16，因为更宽的 burst 会被 503 拒掉，读出来的就不是排队。区间起点可用
+`--burst-prompt-start` 覆盖（suite 里是 tier workload 的可选 `burst_prompt_start`），
+给 prompt 深到默认区间装不下的 tier 用：N 条 prompt 需要
+`N*(prompt_tokens+1)` token 的跨度，跨过 `vocab_size` 的 preflight 会 fail closed。
 
 ```bash
 python3 benchmark/harness/server_bench.py \

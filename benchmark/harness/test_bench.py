@@ -1337,6 +1337,7 @@ class ServerBenchStreamTest(unittest.TestCase):
             requests=1, prompt_tokens=prompt_tokens, pattern="alternate",
             hot_prompts=4, suffix_tokens=None, continuations=None,
             continuation_tokens=None, concurrency=concurrency,
+            burst_prompt_start=server_bench.BURST_PROMPT_START,
             speculative=speculative)
 
     def streamed(self, tokens=(1, 2, 3, 4), finish="max_tokens",
@@ -1802,6 +1803,16 @@ class BurstTokensTest(unittest.TestCase):
         burst = [tokens for tokens, _, _ in server_bench.burst_tokens(64, 2)]
         self.assertEqual(len(burst), 2)
         self.assertTrue(set(burst).isdisjoint(sequential))
+
+    def test_a_named_range_moves_the_concurrent_prompts(self):
+        # A tier deep enough that its prompts do not fit above the default
+        # names its own start; it moves every leg and nothing else.
+        starts = [start for _, _, start in server_bench.burst_tokens(8, 2, 180000)]
+        self.assertEqual(starts, [180000, 180009])
+        self.assertEqual([start for _, _, start in
+                          server_bench.burst_tokens(8, 2)],
+                         [server_bench.BURST_PROMPT_START,
+                          server_bench.BURST_PROMPT_START + 9])
 
 
 class SummarizeBurstTest(unittest.TestCase):

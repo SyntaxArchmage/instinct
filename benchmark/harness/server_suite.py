@@ -115,6 +115,10 @@ class Workload:
     pattern: str
     hot_prompts: int | None = None
     suffix_tokens: int | None = None
+    # The concurrent leg's first prompt token; None keeps the harness default
+    # (BURST_PROMPT_START). A tier deep enough that its burst prompts no longer
+    # fit the model vocabulary above that default names its own window.
+    burst_prompt_start: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -321,7 +325,18 @@ def _workload(tier: str, raw: dict) -> Workload:
         prefill_chunk=raw["prefill_chunk"],
         pattern=pattern,
         hot_prompts=hot_prompts,
-        suffix_tokens=suffix_tokens)
+        suffix_tokens=suffix_tokens,
+        burst_prompt_start=raw.get("burst_prompt_start"))
+
+
+def _draws_burst_prompts(scenario: Scenario) -> bool:
+    """Whether `scenario` places concurrent-leg prompts from the burst range.
+
+    A mixed burst draws every class's prompts from that class's own
+    `prompt_start`, so the workload's burst range is not its to consume.
+    """
+    return (not isinstance(scenario, MixedScenario)
+            and scenario.burst_concurrency > 0)
 
 
 def _tier(name: str, raw: dict, scenarios: dict[str, Scenario]) -> Tier:
@@ -363,6 +378,11 @@ def _tier(name: str, raw: dict, scenarios: dict[str, Scenario]) -> Tier:
             fail(f"tier {name}, scenario {scenario_name}: burst "
                  f"{scenario.burst_concurrency} exceeds max_queued "
                  f"{workload.max_queued}")
+    if (workload.burst_prompt_start is not None
+            and not any(_draws_burst_prompts(scenarios[scenario_name])
+                        for scenario_name in names)):
+        fail(f"tier {name}: burst_prompt_start needs a scenario that runs a "
+             f"burst")
     return Tier(workload=workload, scenarios=names)
 
 
@@ -410,10 +430,14 @@ def consumed_workload(scenario: Scenario, workload: Workload) -> dict:
     its digest would make the artifact claim a recipe it did not run.
     """
     payload = dataclasses.asdict(workload)
+    # An unset optional knob is not part of the recipe: a null in the payload
+    # would move the digest of every tier that never set it.
+    if payload["burst_prompt_start"] is None:
+        payload.pop("burst_prompt_start")
     if isinstance(scenario, MixedScenario):
         for key in ("requests", "cache_budgets", "cache_entries", "pattern",
-                    "hot_prompts", "suffix_tokens"):
-            payload.pop(key)
+                    "hot_prompts", "suffix_tokens", "burst_prompt_start"):
+            payload.pop(key, None)
     return payload
 
 

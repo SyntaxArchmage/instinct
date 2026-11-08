@@ -63,7 +63,8 @@ benchmark）已完成；本 loop 进入
      readout 分辨不出时要补 A/B：serial 路径（B=1 decode/prefill）用 RSI_PERF
      的 standard tier；batch kernel 用 server `batch` tier + `test_cuda_gdn_step`/
      `test_cuda_attention` 台架（standard tier 对它是 vacuous）；deep decode 的
-     split/pair attention 用 server `deep` tier（1K context 的 c=2/4/8）。欠账：上述
+     split/pair attention 用 server `deep` tier（1K context 的 c=2/4/8）与
+     `deep-8k`（8192 prompt，c=8 从 8193 keys 起落在 G=3 的 64-split 生产格）。欠账：上述
      attention prefetch、GDN scan（cell+k cache + warp-per-chunk/resident cells）与
      device-side argmax 的 paired serving A/B（同 session、保存 run 目录；attention/GDN
      的台架 A/B 已在 08 §10，不要重复；argmax 目前只有 `test_cuda_argmax` 与

@@ -300,11 +300,12 @@ def read_stats(port: int) -> dict:
     return bench.http_json(f"http://127.0.0.1:{port}/stats", 5.0)[1]
 
 
-def burst_tokens(base: int, count: int) -> list[tuple[str, int, int]]:
+def burst_tokens(base: int, count: int,
+                 start: int = BURST_PROMPT_START) -> list[tuple[str, int, int]]:
     """Prompt tokens and their start IDs for the concurrent leg."""
-    return [(make_prompt(start, base)[0], base, start)
-            for start in (BURST_PROMPT_START + index * (base + 1)
-                          for index in range(count))]
+    return [(make_prompt(offset, base)[0], base, offset)
+            for offset in (start + index * (base + 1)
+                           for index in range(count))]
 
 
 def leg_request(args, tokens: str, *, mode: str | None = None,
@@ -437,7 +438,8 @@ def burst_plan(args) -> list[PlannedRequest]:
                 continuation_tokens=args.continuation_tokens,
                 label="burst", output=output, samples=samples)
             for tokens, prompt_len, start in
-            burst_tokens(args.prompt_tokens, args.concurrency)]
+            burst_tokens(args.prompt_tokens, args.concurrency,
+                         args.burst_prompt_start)]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -981,6 +983,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
 MEASUREMENT_FLAGS = frozenset({
     "--mode", "--prompt-tokens", "--max-new-tokens", "--n", "--stream",
     "--speculative", "--requests", "--concurrency", "--pattern",
+    "--burst-prompt-start",
     "--hot-prompts", "--suffix-tokens", "--cache-tokens", "--compare-cache",
     "--cache-budgets", "--cache-entries", "--continuations",
     "--continuation-tokens", "--prefill-chunk", "--max-concurrency",
@@ -1025,6 +1028,11 @@ def resolve_scenario(suite, tier_name: str, scenario_name: str) -> dict:
         "cache_entries": None,
         "compare_cache": False,
     }
+    # Only a tier that names its own burst range overrides the parser default,
+    # so a tier that never sets it resolves to the same measurement as before
+    # the knob existed.
+    if consumed.get("burst_prompt_start") is not None:
+        resolution["burst_prompt_start"] = consumed["burst_prompt_start"]
     if isinstance(scenario, server_suite.MixedScenario):
         resolution.update({
             "mode": "mixed",
@@ -1130,6 +1138,11 @@ def main(argv=None) -> int:
                         help="generate mode: samples per request (default 1)")
     parser.add_argument("--prefill-chunk", type=int, default=128)
     parser.add_argument("--requests", type=int, default=6)
+    parser.add_argument("--burst-prompt-start", type=int,
+                        default=BURST_PROMPT_START,
+                        help="first token ID of the concurrent leg's prompt "
+                             "range; its last prompt must stay inside the "
+                             f"model vocabulary (default {BURST_PROMPT_START})")
     parser.add_argument("--concurrency", type=int, default=0,
                         help="after the sequential leg, drive this many "
                              f"requests at once (max {bench.CONCURRENCY_MAX}, "

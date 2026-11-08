@@ -538,12 +538,13 @@ trig/H2D 全部删除。同步返回。
   路径定的，pair-path 的重调见 OPEN。readout：batch tier c=2/4/8 为
   **2.44–2.57/2.97–2.98/3.90–3.91 req/s（两次 run 的范围）、decode 69.8–70.0 t/s、
   prefill 342.5–344.5 t/s**，与 G=2 时代的 2.49–2.54/2.92–2.96/3.85–3.88 同一噪声
-  带（decode 略高）。两个 tier 都够不到 G=3：batch tier 是 32-token burst
-  （total ≤64 → splits 4），1K-context 的 `deep` tier（首读见
-  [19](19-perf-readout.md)）在 c=2/4/8 停在 splits 16 → G=2，G=3 的生产格
-  （≥8192 keys、batch 8）还没有 readout 场景，deep decode 的收益目前只有 kernel
-  台架证据；8K 档的尝试与 token-range 限制见 [19](19-perf-readout.md) 的
-  8K 读数段。
+  带（decode 略高）。`batch` tier 是 32-token burst（total ≤64 → splits 4）、1K 的
+  `deep` tier 在 c=2/4/8 停在 splits 16 → G=2，两个都够不到 G=3；G=3 的生产格
+  （≥8192 keys、batch 8）改由 `deep-8k` 读出（c=8 从 8193 keys 起 decode =
+  64 splits × 24 heads × 8 sequences，首读 decode 34.1/34.2/34.2 t/s、prefill
+  290.7/300.8/299.2 t/s，见 [19](19-perf-readout.md) 的 8K 读数段），但 decode 的
+  group 宽度收益本身仍只有 kernel 台架证据：同一 recipe 下 readout 分辨不出 kernel
+  选择（见 [19](19-perf-readout.md) 的 8K 读数段与本节的分派门）。
 - `gdn_step(state, q, k, v, gate, beta, heads, key_heads, key_dim, value_dim, out)`：
   batched delta-rule step；value head h 使用 key head `h % key_heads`（匹配 CPU GDN 的
   grouped q/k）；state 是 device `[heads, key_dim, value_dim]` 并原地更新，q/k 是
