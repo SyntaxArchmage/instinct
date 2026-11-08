@@ -13,11 +13,16 @@
 namespace instinct::kernel::cuda {
 namespace {
 constexpr float kLog2E = 1.4426950408889634f;
-// The split kernel's block shape. The warps of a block own private K/V tiles
-// and are register-bound, so a narrow block lets the register file hold more of
-// them: 4 warps keeps the 128-register footprint at the same 16 warps/SM and
-// lets a lower footprint reach 20.
-constexpr int kSplitWarpsPerBlock = 4;
+// The split kernel's block shape. Each warp owns a private K/V tile and the
+// warps are register-bound (96), so the block width sets how much of the
+// register tail the launch reaches: three warps fit six CTAs (18 warps/SM)
+// where four fit five (20). Measured on the deep row, the narrower block is
+// consistently faster even with two warps fewer resident — the register
+// quantizer caps three-warp blocks at six CTAs, so this is not an occupancy
+// win, but less per-SM pipe contention at the same 4 KB tile per warp; see
+// 08 §10 for the paired A/B and the rejected 24-warp launch-bounds
+// alternative (64 B/thread spill, +9.3%).
+constexpr int kSplitWarpsPerBlock = 3;
 constexpr int split_block_count(int warps) {
     return (warps + kSplitWarpsPerBlock - 1) / kSplitWarpsPerBlock;
 }

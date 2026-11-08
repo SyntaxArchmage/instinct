@@ -547,6 +547,22 @@ trig/H2D 全部删除。同步返回。
   device 分配的 KV cache 天然满足）。serving readout 分辨不出这个 kernel 收益：
   `deep` 的 decode 59.7 t/s、`deep-8k` 的 34.2 t/s 与之前同一噪声带（1K/8K 的 decode
   step 由 projection 主导），所以证据是本节的 kernel 台架 A/B。
+  **split kernel 的 block 宽度（2026-11-09）**：私有的 per-warp K/V tile 让每个
+  warp 的 register 足迹固定为 96，于是 block 宽度决定这 2048/96 = 21.3 warp 的
+  register 尾巴能吃到多少。4 warp/block × 5 CTAs = 20 warps/SM；改成 3 warp 后，
+  register 分配粒度把上限压在 **6 CTAs = 18 warps/SM**（不是算术前者的 7 CTAs /
+  21 warps），shared 也从 17,408 降到 13,312 B/block。**实测（idle GPU 1，6 轮
+  interleaved A/B，每轮换 binary、跑前确认无 compute apps）**：unique-KV
+  32K/64/b8 4-warp 1203.0/1203.2/1203.5/1205.2/1207.5（中位 1203.4）→ 3-warp
+  1193.4/1194.0/1194.3/1194.4/1195.5/1196.1（中位 1194.2），**-0.76%、6/6 轮排序
+  一致**；8K 347.8 → 344.2 µs（-1.0%，5/5）、16K 629.9 → 628.4（-0.24%）。所以这是
+  一个稳定但很小的收益，**不是**计划所设想的 occupancy 提升（warps/SM 实际下降
+  2），更像是同一 4 KB/warp tile 下每 SM 的 pipe 竞争变小——按实测记录，不按理论
+  归因。代价是 8 units 的序列只剩 3/4 的 kv_head pair 同块（co-location 原本值
+  ~2.7%），所以这里是扣掉该损失后的净收益。同一轮还否决了 **24 warps 的
+  `__launch_bounds__(128, 6)`**：它把 4-warp kernel 压到 80 registers 但带
+  **64 B/thread 的 spill**，pinned 行 1315.1/1319.2 µs（+9.3%），spill 的代价远大于
+  多出的 4 warps。
   **ring 深度不是杠杆（2026-11-09 实测）**：把上面的 double-buffer 泛化成 N 槽 ring
   （prologue 预填 N-1 个 key、`__pipeline_wait_prior(N-2)`、用 ring cursor 替掉 buffer
   swap）后逐档实测（idle GPU 1，同 session，pinned 行 32768/64/b8 unique）：已提交的

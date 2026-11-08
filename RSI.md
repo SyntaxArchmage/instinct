@@ -63,7 +63,9 @@ benchmark）已完成；本 loop 进入
      per-warp 私有 cp.async shared tile（register 128 → 96、16 → 20 warps/SM，
      32K/64/b8 unique 1355.0 → 1199.0 µs，-11.5%；ring 深度 3/4/5 槽实测为负，
      等占用率下仍慢 1%；q 搬进 tile 换第 6 个 CTA 也实测为负——register 不还、
-     shared 成绑定，+4.5%），见 08 §10。
+     shared 成绑定，+4.5%）；block 宽度改成 3 warp/block 已落地：6 CTAs / 18
+     warps/SM，pinned 行 1203.4 → 1194.2 µs（-0.8%，6/6 轮 interleaved A/B 一致），
+     24 warps 的 launch-bounds 因 64 B/thread spill +9.3% 否决，见 08 §10。
      alpha/beta 的合并与 split-K 见 08 §10 的剩余修法。Q6_K
      lm_head 按 [13] 已否决两条替代路径，不再投入。单 kernel 微优化在 serving
      readout 分辨不出时要补 A/B：serial 路径（B=1 decode/prefill）用 RSI_PERF
