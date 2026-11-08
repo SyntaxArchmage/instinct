@@ -369,31 +369,54 @@ __device__ __forceinline__ void attend_split_heads(
     }
 }
 
-// One warp per head merges the split partials with a global max rescale.
+// One warp per head merges the split partials with a global max rescale. Both
+// passes run one split ahead: the next stat and value loads are issued before
+// this split's work, so the per-split dependent chain is the reduction instead
+// of the reduction plus a load. The accumulation order is unchanged, so the
+// result is still bitwise with the serial path.
 template <int Values>
-__device__ __forceinline__ void combine_split_head(const float* partials, int head,
-                                                   int heads, int splits,
-                                                   float* out) {
+__device__ __forceinline__ void combine_split_head(
+    const float* __restrict__ partials, int head, int heads, int splits,
+    float* __restrict__ out) {
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
-    const float* stats = partials +
-                         static_cast<std::size_t>(heads) * splits * kHeadDim;
+    const float* __restrict__ stats =
+        partials + static_cast<std::size_t>(heads) * splits * kHeadDim;
+    if (splits <= 0) return;
+    const std::size_t base = static_cast<std::size_t>(head) * splits;
 
     float overall_max = -INFINITY;
+    float pending_max = __ldg(stats + base * 2);
     for (int split = 0; split < splits; ++split) {
-        overall_max =
-            max(overall_max, stats[(static_cast<std::size_t>(head) * splits + split) * 2]);
+        const float stat_max = pending_max;
+        if (split + 1 < splits) {
+            pending_max = __ldg(stats + (base + split + 1) * 2);
+        }
+        overall_max = max(overall_max, stat_max);
     }
     float sum = 0.0f;
     float acc[Values] = {0.0f};
+    float next_max = __ldg(stats + base * 2);
+    float next_sum = __ldg(stats + base * 2 + 1);
+    float next_values[Values];
+    load_span<Values>(partials + base * kHeadDim, lane, 0, next_values);
     for (int split = 0; split < splits; ++split) {
-        const std::size_t index = static_cast<std::size_t>(head) * splits + split;
-        const float weight = exp2f(stats[index * 2] - overall_max);
-        sum += stats[index * 2 + 1] * weight;
-        const float* partial_values = partials + index * kHeadDim;
+        float weight_values[Values];
+#pragma unroll
+        for (int i = 0; i < Values; ++i) weight_values[i] = next_values[i];
+        const float stat_max = next_max;
+        const float stat_sum = next_sum;
+        if (split + 1 < splits) {
+            const std::size_t next = base + split + 1;
+            next_max = __ldg(stats + next * 2);
+            next_sum = __ldg(stats + next * 2 + 1);
+            load_span<Values>(partials + next * kHeadDim, lane, 0, next_values);
+        }
+        const float weight = exp2f(stat_max - overall_max);
+        sum += stat_sum * weight;
 #pragma unroll
         for (int i = 0; i < Values; ++i) {
-            acc[i] += partial_values[lane + 32 * i] * weight;
+            acc[i] += weight_values[i] * weight;
         }
     }
     const float inv_sum = 1.0f / sum;

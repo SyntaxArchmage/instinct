@@ -547,6 +547,19 @@ trig/H2D 全部删除。同步返回。
   device 分配的 KV cache 天然满足）。serving readout 分辨不出这个 kernel 收益：
   `deep` 的 decode 59.7 t/s、`deep-8k` 的 34.2 t/s 与之前同一噪声带（1K/8K 的 decode
   step 由 projection 主导），所以证据是本节的 kernel 台架 A/B。
+  **combine kernel 的 per-split 流水（2026-11-09）**：`attention_combine_batch_kernel`
+  一个 warp 管一个 (sequence, head)，对每个 head 跑两遍**完全串行**的 64 步循环——先
+  扫 max（依赖 stat load），再做 weighted sum（依赖 partial load），两步之间没有任何
+  prefetch。现在两遍都提前一个 split 发下一轮的 load（`__restrict__` + stat 走
+  `__ldg`），每 split 的依赖链从“load + 归约”缩到只剩归约；累加顺序未动，所以结果
+  仍与串行路径 bitwise（部署格 real-weight 门、group-vs-single、CPU 容差全绿）。
+  实测（idle GPU 1，warm，三次）：部署 `deep-8k` 的 8192/64/b8 unique
+  **344.1-344.5 → 336.5-337.2 µs（-2.2%）**，16384 626.7-628.3 → 620.2-621.3
+  （-1.1%）、32768/64/b8 1193.2-1195.8 → 1184.7-1185.8（-0.7%）——三条都改善约
+  **同一个绝对量（6-9 µs）**，符合 combine 是 depth-independent 成本的判断。ncu 对
+  该 launch 的 `gpu__time_duration` 从 12.7-13.1 降到 10.9-11.5 µs；端到端收益比
+  kernel 时长差更大，因为相邻 rep 的 split/combine 会彼此搭接。这是这条 split
+  路径上第一笔不靠牺牲任何东西换来的收益。
   **split kernel 的 block 宽度（2026-11-09）**：私有的 per-warp K/V tile 让每个
   warp 的 register 足迹固定为 96，于是 block 宽度决定这 2048/96 = 21.3 warp 的
   register 尾巴能吃到多少。4 warp/block × 5 CTAs = 20 warps/SM；改成 3 warp 后，
