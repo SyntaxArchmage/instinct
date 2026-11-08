@@ -98,10 +98,9 @@ void check_split(int kv_len, int heads, int kv_heads, int head_dim, int splits,
 
 // The multi-head split kernel must agree bitwise with the single-head kernel:
 // every head runs the same per-head update sequence over the same (head,
-// split) chunk. The cases below cross both tier gates with shared q/k/v; the
-// policy assertions keep the crossings observable, including the boundary the
-// per-sequence G=3 gate must reject (batch 16 at 32 splits has 4096 triple
-// warps but only 256 per sequence).
+// split) chunk. The cases below cross both tier gates with shared q/k/v, and
+// the policy assertions keep the crossings observable, including a cell below
+// the aggregate triple-warp gate (32 splits at batch 1 stays below 1024).
 void check_split_group_parity() {
     constexpr int kHeads = 24;
     constexpr int kKvHeads = 4;
@@ -117,8 +116,8 @@ void check_split_group_parity() {
     };
     const GroupCase cases[] = {
         {1, 32, 1, kKvLen},
-        {4, 32, 2, kKvLen},
-        {kMaxBatch, 32, 2, kKvLen},
+        {4, 32, 3, kKvLen},
+        {kMaxBatch, 32, 3, kKvLen},
         {kMaxBatch, 64, 3, kKvLen},
         // 9 keys over 64 splits leaves most chunks empty: the unit-minor warp
         // mapping must still write the empty online-softmax partial.

@@ -65,7 +65,10 @@ benchmark）已完成；本 loop 进入
      等占用率下仍慢 1%；q 搬进 tile 换第 6 个 CTA 也实测为负——register 不还、
      shared 成绑定，+4.5%）；block 宽度改成 3 warp/block 已落地：6 CTAs / 18
      warps/SM，pinned 行 1203.4 → 1194.2 µs（-0.8%，6/6 轮 interleaved A/B 一致），
-     24 warps 的 launch-bounds 因 64 B/thread spill +9.3% 否决；lane-contiguous
+     24 warps 的 launch-bounds 因 64 B/thread spill +9.3% 否决；G=3 的门按 cp.async
+     kernel 重测（128/1024）后部署的 16-split c=8 格终于走上 G=3：1024/16/b8
+     41.7 → 37.2 µs（-11.3%），32-split b8 档 -40~49%、64-split b2 档 -13~15%，
+     无回退，见 08 §10；lane-contiguous
      128-bit 化实测被 2-way bank conflict 抵消（pinned 持平、深行 +2.9~5.5%，
      浅行 -1~3%），12-float padding follow-up 虽消除冲突但 staging 延迟使各行
      1.5–1.7× 变慢（32K 1194→2041）；combine kernel 的两遍 per-split 循环改成提前

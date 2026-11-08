@@ -31,18 +31,22 @@ constexpr std::size_t attention_split_scratch(int heads, int splits, int head_di
 // warp means fewer warps, so G only grows while the shrunken group still fills
 // the device. Pairing (G=2) is neutral to ~9% better from 768 pair warps (96
 // blocks) and 3-19% worse at 576 and below. G=3 shrinks the pair warp count to
-// 2/3; its measured win is a per-sequence cell — a sequence needs at least 512
-// triple warps (64 splits at the 27B geometry) and the group at least 4096 —
-// because the 32-split rows (256 per sequence) lose ~10%. The G=3-vs-G=1
-// bitwise parity is verified by test_cuda_attention. `single_head_warps` is
-// heads * sum(splits) and `min_splits` the smallest split count over the deep
-// group; the split counts are the model's ladder, not this header's.
+// 2/3 for a third less K/V traffic; its gates were re-measured on the cp.async
+// kernel (2026-11-09): 128 triple warps per sequence and 1024 in the group. The
+// old 512/4096 pair was measured on the pre-cp.async kernel when the shallow
+// rungs were warp-starved and it excluded the deployed 16-split cell; on the
+// current kernel every cell the new gates admit gains (the deployed 1024/16/b8
+// row 41.7 -> 37.2 us, the 32-split batch-8 rows 40-49%, the 64-split batch-2
+// rows 13-15%) and nothing regresses. The G=3-vs-G=1 bitwise parity is verified
+// by test_cuda_attention. `single_head_warps` is heads * sum(splits) and
+// `min_splits` the smallest split count over the deep group; the split counts
+// are the model's ladder, not this header's.
 // The split kernel stages every warp's K/V stream through a private shared tile
 // with 16-byte cp.async copies, so k/v must be 16-byte aligned (device
 // allocations are); a misaligned cache fails closed with Unsupported.
 constexpr int kAttentionPairMinWarps = 768;
-constexpr int kAttentionTripleMinWarps = 4096;
-constexpr int kAttentionTripleMinSequenceWarps = 512;
+constexpr int kAttentionTripleMinWarps = 1024;
+constexpr int kAttentionTripleMinSequenceWarps = 128;
 constexpr int attention_split_heads_per_warp(int heads, int kv_heads,
                                              long long single_head_warps,
                                              int min_splits) {
