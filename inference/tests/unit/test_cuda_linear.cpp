@@ -249,7 +249,7 @@ void check_rms_norm_q4() {
 // The batched GDN path needs seq=group to be bitwise identical to B seq=1
 // calls, otherwise greedy tokens change with concurrency. Gate the GDN
 // projection shapes at the 27B dimensions: wqkv 10240x5120, z 6144x5120,
-// beta/alpha 48x5120, ssm_out 5120x6144, for the 2/4/8 token tiles decode uses.
+// beta/alpha 48x5120, ssm_out 5120x6144, for every 2..8-token group width.
 void check_gdn_batch_bitwise() {
     constexpr int batch = 8;
     struct Case {
@@ -343,7 +343,7 @@ void check_gdn_batch_bitwise() {
             }
             return call(row_x, seq, row_extra, out);
         };
-        for (const int seq : {2, 4, batch}) {
+        for (int seq = 2; seq <= batch; ++seq) {
             CHECK(invoke(x_ptr, seq, extra_ptr, batch_ptr) ==
                   instinct::kernel::cuda::Status::Ok);
             for (int row = 0; row < seq; ++row) {

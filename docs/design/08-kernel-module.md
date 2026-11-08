@@ -228,6 +228,20 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   显示不 guard 时 Rows=4 prefill tile（Q4_1）从 128 regs/0 spill 变成 88 B spill，
   K-quant decode lane path 增加 20 B spill；guard 后两者恢复 baseline，prefill 复测
   0.376 s（340 t/s）不变。unroll 不改变每个 output row 的累加顺序。
+  **2026-11-08 masked tail / row-exact decode（更新上面 4 → 2 → 1 与
+  `kLaneMaxTokens=1` 的描述）**：chunk 余量改为 `remainder == 1/2/4` 保留窄 tile、
+  3/5/6/7 走一个 **Masked** 8-token tile（kernel 带 runtime token count，只在
+  `Masked=true` 的实例里跳过无效列；full tile 仍编译成无 guard 的 unmasked 实例），
+  这样 3/5/6/7 的每个 weight row 只读一次而不是按 2/1 拆成两次 launch。`tile_grid`
+  的 y 维改为 ceil，partial tile 由 Masked kernel 处理。Q5_K 的 `kLaneMaxTokens`
+  从 1 改为 8：row-exact 的 decode 调用（≤ `kRowExactMaxTokens`=16，覆盖 serving
+  decode group）按 8-token chunk 走 f32 K-lane path，每行与 seq=1 **bitwise**；
+  更宽的 prefill 调用 full tile 仍走 int8 dp4a，余量按上面的 masked/narrow 规则。
+  K-lane 的 Tokens>1 instantiation 用 4 blocks/SM（64 regs）减少 spill，Tokens=1
+  保持 5 blocks/SM。决策动机：serving batch 的 ssm_out/wo 在任意 group 宽度都要与
+  seq=1 逐 token parity；readout（c=2/4/8）在 masked 全量替换 2/4 窄 tile 时实测
+  c=2 burst 从 2.29 掉到 1.29 req/s，因此 1/2/4 保留窄 tile，masked 只服务
+  3/5/6/7。
   **Q4_0 的所有 activation 行走 int8 dp4a**（已决定的量化 activation 路径）：
   chunk 的 activation 先按 32-element block 量化成 int8（每 block 一个 float
   scale，`quantize_q8_kernel`），权重 nibble 用 `__vsub4` 一次减 8 变成 signed

@@ -209,11 +209,13 @@ attention 走 **multi-sequence 单 kernel**（grid `z=batch`，per-seq KV cache 
 （per-seq splits/partials），sigmoid gate 与 `wo` 都按 group 行。真实 27B batch vs
 single **四场景 bitwise**（短上下文；70+5 混合；70+255 的 4 vs 8 splits；8-wide
 mixed depth，最后一个 step 同时覆盖 full tile、split 分派与 Q5_K lane tile）。
-`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到 **2.25/2.55/3.19 req/s**（GDN
+`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到 **2.29/2.57/3.04 req/s**（GDN
 projections +16.6%，GDN core L2/RMS +5.9%，batched conv/scan +4.5%，attention
 q/k/v +0.4%，attention core +3.2%/+6.7%/+7.5%，output projections
-+0.9%/+0.0%/+3.2%）。对照 llama.cpp 同一 recipe 的 leverage 1.49/1.92/2.19×，
-当前 instinct 是 **1.12/1.28/1.60×**。
++0.9%/+0.0%/+3.2%）。masked tail 让 3/5/6/7-token group 的每个 weight row 只读
+一次；把 2/4-token 也换成 masked tile 会把 c=2 burst 从 2.29 拉到 1.29 req/s，
+因此 1/2/4 保留窄 tile。对照 llama.cpp 同一 recipe 的 leverage 1.49/1.92/2.19×，
+当前 instinct 是 **1.15/1.29/1.52×**。
 
 **output projection 的 ulp 根因（2026-11-08）**：`ssm_out` 在 27B Q4_0 GGUF 里是
 **Q5_K**（48 层，其余 projection 是 Q4_0）。Q5_K 的 1-token decode 走 f32 K-lane
@@ -226,12 +228,11 @@ full tiles；Q4_0 的 `wo` 本来就在 1/2/4/8 形状间 bitwise。kernel 单�
 ssm_out 形状 gate 了 seq=2/4/8 的 bitwise，27B real-model 的 8-wide case 覆盖
 端到端。
 
-已知代价（下一轮）：非 8 倍数的 group（3/5/6/7/9..15）仍按 4→2→1 拆 tail，每个
-tail 重读整个 weight matrix（batch=7 时 ssm_out/wo 各 3 遍）；Q5_K 的 2/4-token
-lane instantiation 在 5 blocks/SM 的 register bound 下有明显 spill（ptxas 实测
-`<Q5_K,4,1>` 147 条 spill，119 条在 unit 循环内）。更便宜的形态是带 runtime token
-count 的 masked T=8 tile（越界 token clamp、只写回有效行），一次 launch 覆盖
-1..8 token，并把 lane instantiation 的 launch bound 放到 4 blocks/SM。
+已知代价（下一轮）：masked tile 只在 `Masked=true` 的实例里带 token 检查，full
+tile 保持无 guard；Q5_K 的 K-lane Tokens>1 instantiation 用 4 blocks/SM 后仍有
+少量 spill（ptxas 实测 `<Q5_K,8,1>` 21 条、7 条在 unit 循环内），且 masked
+8-token tail 对 3/5/6/7 的绝对收益尚未单独 benchmark（readout recipe 只覆盖
+2/4/8）。
 
 下一步：masked T=8 lane tile 与 spill 修复、KV row scatter（消掉 attention 每层
 2×B 次小 D2D copy）、rope 表的常驻 position 索引、split grid flatten（group 内

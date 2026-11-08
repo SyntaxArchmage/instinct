@@ -279,30 +279,31 @@ void check_real_model() {
                       ref_states[static_cast<std::size_t>(index)].length);
             }
         };
-    check_batch_decode({{2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007},
-                        {3000, 3001, 3002, 3003, 3004}},
+    const auto make_prompt = [](int length, int seed, int step) {
+        std::vector<std::int32_t> prompt;
+        prompt.reserve(static_cast<std::size_t>(length));
+        for (int i = 0; i < length; ++i) {
+            prompt.push_back(seed + (i * step) % 20000);
+        }
+        return prompt;
+    };
+    check_batch_decode({make_prompt(8, 2000, 1), make_prompt(5, 3000, 1)},
                        "below split");
-    std::vector<std::int32_t> long_prompt;
-    long_prompt.reserve(70);
-    for (int i = 0; i < 70; ++i) {
-        long_prompt.push_back(1000 + (i * 37) % 20000);
-    }
-    check_batch_decode({long_prompt, {3000, 3001, 3002, 3003, 3004}},
-                       "split depth");
-    std::vector<std::int32_t> deep_prompt;
-    deep_prompt.reserve(255);
-    for (int i = 0; i < 255; ++i) {
-        deep_prompt.push_back(2000 + (i * 53) % 20000);
-    }
-    check_batch_decode({long_prompt, deep_prompt}, "4 vs 8 splits");
+    const std::vector<std::int32_t> long_prompt = make_prompt(70, 1000, 37);
+    check_batch_decode({long_prompt, make_prompt(5, 3000, 1)}, "split depth");
+    check_batch_decode({long_prompt, make_prompt(255, 2000, 53)},
+                       "4 vs 8 splits");
     std::vector<std::vector<std::int32_t>> wide_prompts;
     wide_prompts.push_back(long_prompt);
     for (int index = 0; index < 7; ++index) {
-        wide_prompts.push_back({3000 + index, 3001 + index, 3002 + index,
-                                3003 + index, 3004 + index, 3005 + index,
-                                3006 + index, 3007 + index});
+        wide_prompts.push_back(make_prompt(8, 3000 + index, 1));
     }
     check_batch_decode(wide_prompts, "8-wide mixed depth");
+    std::vector<std::vector<std::int32_t>> mid_prompts;
+    for (int index = 0; index < 5; ++index) {
+        mid_prompts.push_back(make_prompt(5 + index, 4000 + index * 97, 53));
+    }
+    check_batch_decode(mid_prompts, "5-wide masked tile");
 
     // Session<DeviceModel> integration: greedy sampling must match the CPU argmax.
     const instinct::frontend::GenerateRequest request{
