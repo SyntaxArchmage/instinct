@@ -285,8 +285,8 @@ prefill（seq=32）。逐项：
 - **prefill 占 trace kernel time 约 28%**：10 个 32-token prefill 共约 0.90 s
   （Q4_0 `<8,4>` 的 gridY=4 部分 696 ms、Q5_K 79 ms、Q4_1 34 ms、F32 38 ms、
   lm_head 10 ms）。8-token tile 每次重读 weight（[08](08-kernel-module.md) §11
-  阅读注意 b）；这是 Phase 2 的 chunked prefill / tile 的收益来源，不是 decode
-  的问题。
+  阅读注意 b），而 16-token tile 已按 §10 的死路 (g) 否决；Phase 2 的收益来源是
+  chunked prefill 调度，不是 token tile，也不是 decode 的问题。
 - **F32 linear 占 trace kernel time 6.5%**（上一段只数了 `<8,4>` 的 130.8 ms
   ≈4%；加上 `T=1` 51.4 ms 与 tail 25.7 ms 共 207.9 ms = 6.5%），全部是 GDN 的
   `ssm_alpha` / `ssm_beta`（96 launches/step）；B=8 的 96 个 call 合计

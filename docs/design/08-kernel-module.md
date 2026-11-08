@@ -338,9 +338,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   int→float + scale/bias FMA，约 3 条/元素）才是瓶颈，继续加复用没有收益。
   (g) 16-token dp4a full tile（2026-11-08 复测）：gate shape 的 `<16,4>` 在
   T=16/32/64/128 为 0.178/0.300/0.573/1.106 ms（`<16,1>` 0.259/0.508/1.007/
-  1.985），均慢于 8-token 同 T（上表）；weight 读减半没有兑现，这条路径不在
-  weight-traffic bound（与 (c) 的 0.433 s 一致）。prefill 的下一步不在 token
-  tile。
+  1.985），均慢于 8-token 同 T 的 §11 gate-shape 表；weight 读减半没有兑现，
+  这条路径不在 weight-traffic bound（与 (c) 的 0.433 s、§10:202-206 的
+  0.418/0.399/0.444 vs 0.362 s 一致）。prefill 的下一步不在 token tile。
   decode 的 profile（128-token prompt，nsys，每 token，unroll 与 decode dp4a 之前）：Q4_0 linear 12.5 ms、Q5_K
   1.2、Q6_K lm_head 1.1、attention 1.1、rms_norm 0.9、F32 linear 0.8、GDN 0.6、Q4_1
   0.34、conv1d 0.14，合计约 18.6 ms kernel + 约 1.7 ms launch 间隙 ≈ 20.3 ms/token
@@ -717,7 +717,8 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   （2 barriers/token）。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行。`gdn_scan` 的
   local 变体（更宽 key split、列数、per-warp 广播）已实测出局；cell cache 之后
-  `gdn_scan` 在 128-token prefill 的 share 约 5–6%（cache 前 8.5%）。token
+  `gdn_scan` 在 128-token prefill 的 share 按台架折算约 5–6%（cache 前 8.5%；
+  不是 trace 复读，与 20 的 trace share 分母不同）。token
   维度的 chunked/WY delta rule 或 parallel scan 是下一个改动，但排在 linear/MMQ
   之后，且会改变浮点结合顺序、需重跑 `test_cuda_gdn_step` 的 atol/rtol。
   conv1d 的 token 并行是独立且更简单的改动。elementwise `softplus_affine` shim 仅

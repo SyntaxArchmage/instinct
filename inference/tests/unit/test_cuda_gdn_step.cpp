@@ -121,7 +121,8 @@ void check_gdn_step() {
 
 // Warm-cache scan timing at the 27B shape (48 value heads, 16 key heads,
 // key_dim/value_dim 128): batch > 1 times the group decode kernel (one token
-// per sequence), batch == 1 times the serial prefill scan over `tokens`.
+// per sequence); batch == 1 times the serial kernel, tokens=1 being B=1 decode
+// and tokens>1 a prefill chunk.
 void time_gdn_scan(int tokens, int batch) {
     constexpr int heads = 48;
     constexpr int key_heads = 16;
