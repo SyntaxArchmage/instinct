@@ -240,6 +240,16 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `Tokens >= 2` instantiation 用 4 blocks/SM（64 regs）减少 spill，Tokens=1 保持
   5 blocks/SM（ptxas：pair tile 在 5 blocks/SM 下 loop 内 3 条 local op，4 blocks
   下 0 条）。
+  **2026-11-08 int8 WMMA 尝试（negative result）**：为 batched decode linear 加入
+  warp-level `mma.m16n16k16` Q4_0 路径（16 rows × 16 tokens，每 32-element unit 两次
+  MMA，per-unit exact int dot 后按 unit 顺序 fmaf；per-row bitwise 契约成立，linear
+  gate 在 seq 2..8 全部 bitwise）。性能上失败：gate shape `17408x5120` 在 B=8 为
+  0.350 ms vs dp4a 0.087 ms（B=1/2/4/8 = 0.218/0.230/0.256/0.350 vs
+  0.041/0.048/0.073/0.087）；第一版 byte-wise staging 更差（0.85 ms），改用 packed
+  int 装载后仍慢 4×。根因：Q4_0 的 per-32-block scale 要求每 32 K 做一次 float
+  rescale + shared round-trip，wmma 的 K-tile 优势无法摊销，staging/同步主导。
+  结论：per-block scale 的格式与 dp4a 的 lane 结构匹配，MMA 只在**全局/按 channel
+  scale**（或离线重量化）时才有意义；不要在没有重新量化决策前再试 WMMA。
   **Q4_0 的所有 activation 行走 int8 dp4a**（已决定的量化 activation 路径）：
   chunk 的 activation 先按 32-element block 量化成 int8（每 block 一个 float
   scale，`quantize_q8_kernel`），权重 nibble 用 `__vsub4` 一次减 8 变成 signed

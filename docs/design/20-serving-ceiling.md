@@ -248,9 +248,12 @@ lane `<8,1>`（ssm_out decode，约 5%，avg 138 µs）、F32 linears（约 4%�
 2%，avg 1.0–2.7 ms）。结论：**batched step 已经由 linear kernels 主导**，而
 `test_cuda_linear` 的 gate shape 在 B=8 时是 0.086 ms vs B=1 0.040 ms（2.15×）——
 weight read 仍是每 group 一遍（~8.4 ms 理论），kernel 已经不在 weight-bound，而是
-tiling/latency（约 30% HBM）。下一个结构性杠杆是 **batched decode linear 的
-tensor-core/MMQ（int8 MMA）路径**，不是继续 micro-tune 现有 dp4a tile；Q6_K
-lm_head（0.87 TB/s）是第二项。
+tiling/latency（约 30% HBM）。尝试过 **int8 WMMA**（m16n16k16，per-unit exact int dot + fmaf）：parity
+契约成立，但 Q4_0 的 per-32-block scale 让 staging/同步主导，gate shape 在 B=8
+慢 4×（0.350 vs 0.087 ms），已回退；详见 [08](08-kernel-module.md)。因此下一步
+不是 MMA，而是：Q5_K lane `<8,1>` 的 ssm_out decode（profile 里 avg 138 µs、
+约 156 GB/s，疑似 spill/issue-bound，c=8 时约 6.6 ms/step）与 Q6_K lm_head
+（0.87 TB/s）的带宽修复。
 
 ### Phase 2 — prefill 与 KV
 
