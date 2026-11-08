@@ -193,10 +193,19 @@ attention。`gdn_project`/`gdn_core`/`gdn_out` 的拆分保留，作为该路径
 **但隔离后的 linear 形状是 bitwise 的**（`test_cuda_linear` 的
 `report_gdn_batch_bitwise`，27B GDN 维度、batch=8 vs 8 次 seq=1）：
 `wqkv 10240×5120`、`z 6144×5120`、`beta/alpha 48×5120`、`ssm_out 5120×6144`
-全部 `max_abs=0`。所以 GDN 批量路径的 token 漂移不在 `linear`/`linear_residual`
-的 row tiling，而在 **block composition**：`rms_norm_q4` 的 batch activation
-（或 `gdn_core` 的 `o` row 路由）与 per-seq 的差异。下一轮先做 **GDN block 级**
-batch-vs-single parity test，定位后再重试 projection batching。
+全部 `max_abs=0`。**block-level 隔离**（`test_cuda_real_gdn` 的
+`check_batch_composition`）进一步定位：batch 的四个 projection 与 per-seq `gdn_block`
+逐行 bitwise；batch 的 `ssm_out`（`linear_residual`）对实际 o 值有 **4.8e-7** 的单
+ulp 级差异，足以让 greedy argmax 翻转。把 `ssm_out` 改回 per-seq 后，batch 的
+projection + per-seq core/out 在 block 和 full model 上都恢复 **bitwise**。
+
+**当前已启用**：`decode_batch` 对 48 个 GDN 层的四个 projection 做 group 批量
+（`gdn_project(seq=B)`），conv/scan 与 `ssm_out` 保持 per-seq；MLP 批量；attention
+仍 per-seq。真实 27B batch vs single bitwise。`--tier batch` c=2/4/8 从
+1.91/1.98/2.17 提升到 **2.07/2.21/2.53 req/s**（c=8 +16.6%）。下一步是 attention
+的 q/k/v/o projection batching（同样先做 block parity），以及让 batched
+`linear_residual` 对 GDN/attention 的实际值也 bitwise，从而把 `ssm_out` 与
+attention 的输出投影也批量掉。
 
 ### Phase 2 — prefill 与 KV
 

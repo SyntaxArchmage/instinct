@@ -16,6 +16,163 @@
 #include <vector>
 
 namespace {
+bool copy_gdn_state(const instinct::models::qwen38::cuda::DeviceGdnState& source,
+                    instinct::models::qwen38::cuda::DeviceGdnState* destination) {
+    return destination->window.copy_from(source.window) &&
+           destination->recurrent.copy_from(source.recurrent);
+}
+
+void compare_rows(const char* name, const instinct::test::DeviceBuffer& batch,
+                  const instinct::test::DeviceBuffer& row0,
+                  const instinct::test::DeviceBuffer& row1, int elements) {
+    std::vector<float> got(static_cast<std::size_t>(elements) * 2);
+    std::vector<float> want(static_cast<std::size_t>(elements) * 2);
+    CHECK(batch.download(got.data(), got.size() * sizeof(float)));
+    CHECK(row0.download(want.data(), static_cast<std::size_t>(elements) *
+                                         sizeof(float)));
+    CHECK(row1.download(want.data() + elements,
+                        static_cast<std::size_t>(elements) * sizeof(float)));
+    double max_abs = 0.0;
+    std::size_t first = got.size();
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const double diff = std::fabs(static_cast<double>(got[i]) - want[i]);
+        if (diff > 0.0 && first == got.size()) first = i;
+        max_abs = std::max(max_abs, diff);
+    }
+    std::printf("%s batch-vs-single: %s max_abs=%.9g first=%zu\n", name,
+                first == got.size() ? "bitwise" : "DIFF", max_abs, first);
+}
+
+// The full-model GDN batch drift was not in the linear shapes (those are
+// bitwise). Compare the block composition itself: batch project/core/out on
+// two clones vs two per-sequence gdn_block calls, then the projections alone.
+void compare_buffers(const char* name, const instinct::test::DeviceBuffer& batch,
+                     const instinct::test::DeviceBuffer& reference,
+                     std::size_t elements) {
+    std::vector<float> got(elements);
+    std::vector<float> want(elements);
+    CHECK(batch.download(got.data(), got.size() * sizeof(float)));
+    CHECK(reference.download(want.data(), want.size() * sizeof(float)));
+    double max_abs = 0.0;
+    std::size_t first = got.size();
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const double diff = std::fabs(static_cast<double>(got[i]) - want[i]);
+        if (diff > 0.0 && first == got.size()) first = i;
+        max_abs = std::max(max_abs, diff);
+    }
+    std::printf("%s batch-vs-single: %s max_abs=%.9g first=%zu\n", name,
+                first == got.size() ? "bitwise" : "DIFF", max_abs, first);
+}
+
+void check_batch_composition(const instinct::models::qwen38::Config& config,
+                             const instinct::models::qwen38::cuda::DeviceGdnWeights& weights) {
+    const auto shape = instinct::models::qwen38::gdn_state_shape(config);
+    CHECK(shape.has_value());
+    const int hidden = shape->hidden;
+    const int conv = shape->conv_channels;
+    const int inner = shape->d_inner;
+    const int heads = shape->n_v_heads;
+    const int past = 2;
+    const std::vector<float> prefill = instinct::test::pattern(
+        static_cast<std::size_t>(past) * hidden, 5, 7, 13);
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_out;
+    CHECK(device_x.allocate(prefill.size() * sizeof(float)));
+    CHECK(device_out.allocate(prefill.size() * sizeof(float)));
+    CHECK(device_x.upload(prefill.data(), prefill.size() * sizeof(float)));
+    using instinct::models::qwen38::cuda::DeviceGdnState;
+    using instinct::models::qwen38::cuda::DeviceGdnWorkspace;
+    DeviceGdnState base0;
+    DeviceGdnState base1;
+    DeviceGdnWorkspace base_ws0;
+    DeviceGdnWorkspace base_ws1;
+    CHECK(instinct::models::qwen38::cuda::gdn_block(
+              config, weights, static_cast<const float*>(device_x.data()), past, 0,
+              &base0, &base_ws0, static_cast<float*>(device_out.data())) ==
+          instinct::kernel::cuda::Status::Ok);
+    CHECK(instinct::models::qwen38::cuda::gdn_block(
+              config, weights, static_cast<const float*>(device_x.data()), past, 0,
+              &base1, &base_ws1, static_cast<float*>(device_out.data())) ==
+          instinct::kernel::cuda::Status::Ok);
+
+    const std::vector<float> x = instinct::test::pattern(
+        static_cast<std::size_t>(2) * hidden, 9, 4, 17);
+    instinct::test::DeviceBuffer device_xb;
+    CHECK(device_xb.allocate(x.size() * sizeof(float)));
+    CHECK(device_xb.upload(x.data(), x.size() * sizeof(float)));
+    const float* xb = static_cast<const float*>(device_xb.data());
+    const float* x0 = xb;
+    const float* x1 = xb + hidden;
+
+    // Per-sequence reference.
+    DeviceGdnState ref0;
+    DeviceGdnState ref1;
+    CHECK(copy_gdn_state(base0, &ref0));
+    CHECK(copy_gdn_state(base1, &ref1));
+    DeviceGdnWorkspace ref_ws0;
+    DeviceGdnWorkspace ref_ws1;
+    instinct::test::DeviceBuffer device_ref;
+    CHECK(device_ref.allocate(x.size() * sizeof(float)));
+    float* ref = static_cast<float*>(device_ref.data());
+    CHECK(instinct::models::qwen38::cuda::gdn_block(config, weights, x0, 1, past,
+                                                    &ref0, &ref_ws0, ref) ==
+          instinct::kernel::cuda::Status::Ok);
+    CHECK(instinct::models::qwen38::cuda::gdn_block(config, weights, x1, 1, past,
+                                                    &ref1, &ref_ws1,
+                                                    ref + hidden) ==
+          instinct::kernel::cuda::Status::Ok);
+
+    // Batched projections, per-sequence core, batched output.
+    DeviceGdnWorkspace batch_ws;
+    CHECK(instinct::models::qwen38::cuda::gdn_project(config, weights, xb, 2,
+                                                      &batch_ws) ==
+          instinct::kernel::cuda::Status::Ok);
+    DeviceGdnWorkspace p0;
+    DeviceGdnWorkspace p1;
+    CHECK(instinct::models::qwen38::cuda::gdn_project(config, weights, x0, 1,
+                                                      &p0) ==
+          instinct::kernel::cuda::Status::Ok);
+    CHECK(instinct::models::qwen38::cuda::gdn_project(config, weights, x1, 1,
+                                                      &p1) ==
+          instinct::kernel::cuda::Status::Ok);
+    compare_rows("gdn qkv", batch_ws.qkv, p0.qkv, p1.qkv, conv);
+    compare_rows("gdn gated", batch_ws.gated, p0.gated, p1.gated, inner);
+    compare_rows("gdn beta", batch_ws.beta, p0.beta, p1.beta, heads);
+    compare_rows("gdn alpha", batch_ws.alpha, p0.alpha, p1.alpha, heads);
+
+    DeviceGdnState batch0;
+    DeviceGdnState batch1;
+    CHECK(copy_gdn_state(base0, &batch0));
+    CHECK(copy_gdn_state(base1, &batch1));
+    DeviceGdnWorkspace core_ws0;
+    DeviceGdnWorkspace core_ws1;
+    instinct::test::DeviceBuffer device_o;
+    CHECK(device_o.allocate(static_cast<std::size_t>(2) * inner * sizeof(float)));
+    float* o_batch = static_cast<float*>(device_o.data());
+    const float* qkv = static_cast<const float*>(batch_ws.qkv.data());
+    const float* gated = static_cast<const float*>(batch_ws.gated.data());
+    const float* beta = static_cast<const float*>(batch_ws.beta.data());
+    const float* alpha = static_cast<const float*>(batch_ws.alpha.data());
+    CHECK(instinct::models::qwen38::cuda::gdn_core(
+              config, weights, qkv, gated, beta, alpha, 1, past, &batch0,
+              &core_ws0, o_batch) == instinct::kernel::cuda::Status::Ok);
+    CHECK(instinct::models::qwen38::cuda::gdn_core(
+              config, weights, qkv + conv, gated + inner, beta + heads,
+              alpha + heads, 1, past, &batch1, &core_ws1, o_batch + inner) ==
+          instinct::kernel::cuda::Status::Ok);
+    instinct::test::DeviceBuffer device_batch_out;
+    CHECK(device_batch_out.allocate(x.size() * sizeof(float)));
+    // The batched ssm_out projection is not bitwise for the actual o values
+    // (4.8e-7 here); run it per sequence, like the core, to keep greedy parity.
+    float* batch_out = static_cast<float*>(device_batch_out.data());
+    CHECK(instinct::models::qwen38::cuda::gdn_out(
+              config, weights, o_batch, 1, x0, batch_out) ==
+          instinct::kernel::cuda::Status::Ok);
+    CHECK(instinct::models::qwen38::cuda::gdn_out(
+              config, weights, o_batch + inner, 1, x1, batch_out + hidden) ==
+          instinct::kernel::cuda::Status::Ok);
+    compare_buffers("gdn block out", device_batch_out, device_ref, x.size());
+}
 void check_real_gdn() {
     const char* path = std::getenv("INSTINCT_TEST_MODEL");
     instinct::loader::GgufError gguf_error;
@@ -78,6 +235,7 @@ void check_real_gdn() {
     CHECK(device_out.download(actual2.data(), x2.size() * sizeof(float)));
     instinct::test::expect_close(actual2, expected2, "cuda real GDN append", 0.1,
                                  0.1);
+    check_batch_composition(*config, *weights);
 }
 }  // namespace
 

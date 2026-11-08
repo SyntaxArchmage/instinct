@@ -87,25 +87,76 @@ bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,
         hidden_rows);
     if (status != kc::Status::Ok) return fail_batch("embedding lookup failed");
 
+    std::optional<GdnStateShape> gdn_shape;
     for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
-        for (int index = 0; index < batch; ++index) {
-            DeviceModelState* state = states[index];
-            float* row =
-                hidden_rows + static_cast<std::size_t>(index) * hidden;
-            float* out = post_attn + static_cast<std::size_t>(index) * hidden;
-            status = layers_[layer].attention.has_value()
-                         ? full_attention_block(
-                               config_, *layers_[layer].attention, row, 1,
-                               state->length,
-                               &state->layers[layer].attention,
-                               &state->attention_workspace, out)
-                         : gdn_block(config_, *layers_[layer].gdn, row, 1,
-                                     state->length, &state->layers[layer].gdn,
-                                     &state->gdn_workspace, out);
+        if (layers_[layer].attention.has_value()) {
+            for (int index = 0; index < batch; ++index) {
+                DeviceModelState* state = states[index];
+                float* row =
+                    hidden_rows + static_cast<std::size_t>(index) * hidden;
+                float* out =
+                    post_attn + static_cast<std::size_t>(index) * hidden;
+                status = full_attention_block(
+                    config_, *layers_[layer].attention, row, 1,
+                    state->length, &state->layers[layer].attention,
+                    &state->attention_workspace, out);
+                if (status != kc::Status::Ok) {
+                    return fail_batch("layer " + std::to_string(layer) +
+                                      " sequence " + std::to_string(index) +
+                                      " failed");
+                }
+            }
+        } else {
+            // The four GDN projections are row-wise and bitwise across the
+            // group; the recurrent core and ssm_out stay per sequence (their
+            // batched forms change token parity).
+            if (!gdn_shape) {
+                gdn_shape = gdn_state_shape(config_);
+                if (!gdn_shape) return fail_batch("invalid GDN shape");
+            }
+            const GdnStateShape& gdn = *gdn_shape;
+            status = gdn_project(config_, *layers_[layer].gdn, hidden_rows,
+                                 batch, &scratch->gdn_workspace);
             if (status != kc::Status::Ok) {
-                return fail_batch("layer " + std::to_string(layer) +
-                                  " sequence " + std::to_string(index) +
-                                  " failed");
+                return fail_batch("gdn project layer " +
+                                  std::to_string(layer) + " failed");
+            }
+            const float* qkv =
+                static_cast<const float*>(scratch->gdn_workspace.qkv.data());
+            const float* gated =
+                static_cast<const float*>(scratch->gdn_workspace.gated.data());
+            const float* beta =
+                static_cast<const float*>(scratch->gdn_workspace.beta.data());
+            const float* alpha =
+                static_cast<const float*>(scratch->gdn_workspace.alpha.data());
+            float* o_batch =
+                static_cast<float*>(scratch->gdn_workspace.o.data());
+            for (int index = 0; index < batch; ++index) {
+                DeviceModelState* state = states[index];
+                status = gdn_core(
+                    config_, *layers_[layer].gdn,
+                    qkv + static_cast<std::size_t>(index) * gdn.conv_channels,
+                    gated + static_cast<std::size_t>(index) * gdn.d_inner,
+                    beta + static_cast<std::size_t>(index) * gdn.n_v_heads,
+                    alpha + static_cast<std::size_t>(index) * gdn.n_v_heads,
+                    1, state->length, &state->layers[layer].gdn,
+                    &state->gdn_workspace,
+                    o_batch + static_cast<std::size_t>(index) * gdn.d_inner);
+                if (status != kc::Status::Ok) {
+                    return fail_batch("gdn core layer " +
+                                      std::to_string(layer) + " sequence " +
+                                      std::to_string(index) + " failed");
+                }
+                status = gdn_out(
+                    config_, *layers_[layer].gdn,
+                    o_batch + static_cast<std::size_t>(index) * gdn.d_inner, 1,
+                    hidden_rows + static_cast<std::size_t>(index) * hidden,
+                    post_attn + static_cast<std::size_t>(index) * hidden);
+                if (status != kc::Status::Ok) {
+                    return fail_batch("gdn out layer " +
+                                      std::to_string(layer) + " sequence " +
+                                      std::to_string(index) + " failed");
+                }
             }
         }
         // One weight pass serves the whole batch: the row-wise MLP is where

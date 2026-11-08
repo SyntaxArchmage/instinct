@@ -1,5 +1,6 @@
 #pragma once
 
+#include "qwen3.8-27b/cuda/gdn.h"
 #include "qwen3.8-27b/cuda/swiglu_mlp.h"
 
 #include "runtime/cuda/device_buffer.h"
@@ -25,6 +26,9 @@ struct DeviceBatchState {
     runtime::cuda::DeviceBuffer normed;     // [batch, hidden]
     runtime::cuda::DeviceBuffer logits;     // [batch, vocab]
     DeviceMlpWorkspace mlp_workspace;
+    // GDN row-wise projections for the whole group; the recurrent core and
+    // ssm_out stay per sequence so greedy parity is preserved.
+    DeviceGdnWorkspace gdn_workspace;
 };
 
 }  // namespace instinct::models::qwen38::cuda
