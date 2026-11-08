@@ -122,6 +122,13 @@ namespace，并拒绝任何与 `--scenario` 同时出现的 measurement flag—�
 c=4/8 的 pair warps = 768/1536 跨过 pair 门（≥768），c=2 仍在门下——同一 recipe 下
 就能读出 group width 对 split/pair 路径的影响（08 §10）。
 
+2026-11-08 首读（27B Q4_0，`--tier deep`，cache off）：c=2/4/8 的 burst req/s 为
+0.34/0.33/0.35，decode 67.8/63.2/42.2 t/s，per-request prefill 383.0/379.6/115.0 t/s。
+1K context 下每个请求的 wall 约 6/12/23 s，aggregate req/s 被 prefill 主导；c=8 时
+8 个 1K prefill 与 decode 组在 step 级串行交错，单请求 prefill 的有效速率从 ~380
+掉到 115 t/s，decode 也从 67.8 降到 42.2（split attention 的 group 宽度效应）。
+这组数字是 `deep` tier 的基线，不是 gate。
+
 校验的 authority 在 `server_suite.py`：`contract/schema/server-suite.v1.json` 是
 closed schema（额外给 `instinct_contract` validator 加了 `minProperties` /
 `uniqueItems`），检查未知 key、类型、范围、非空与 tier 内不重复；`load_suite` 只补

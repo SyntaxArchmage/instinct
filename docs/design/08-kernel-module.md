@@ -470,28 +470,31 @@ trig/H2D 全部删除。同步返回。
   新 kernel 让同一 kv_head 的**两个相邻 q-head 共用一个 warp**：每个 key 的 K/V load
   同时喂两个 dot product，K/V 读取量按 head 减半；两个 head 仍各跑自己的 online
   softmax，且与单 head kernel 共享同一个 `softmax_update`，per-head 的加法顺序不变，
-  所以 **pair 与 single 的结果 bitwise 一致**。`test_cuda_attention` 新增
-  `check_split_pair_parity`：4-sequence group（4×12×32 = 1536 pair warps，走 pair）
-  与单序列调用（24×32 = 768 single-head warps，走 single）共享同一份 q/k/v，
-  输出 memcmp 相等；这使 batch 与 serial 即使选中不同 kernel 也保持 bitwise。
+  所以 **pair 与 single 的结果 bitwise 一致**。`test_cuda_attention` 的
+  `check_split_group_parity` 用同一份 q/k/v 让 group 调用（G=2/G=3 各自的 crossing）
+  与同 splits 的单序列调用比较，输出 memcmp 相等；这使 batch 与 serial 即使选中
+  不同 kernel 也保持 bitwise。
   **pair 路径的 reduction 调度（2026-11-08）**：每个 key 的所有 head 先各自算
   dot 并做 `warp_sum`，再统一跑 `softmax_update`。最初的实现把每个 head 的
   dot→reduce→update 串行放完，SASS 里两个 head 的 5 级 shuffle 链前后相随；拆成
   “先 reduce 全部 head、再 update”后 nvcc 把两条独立链 pipeline 起来，同一份
   bitwise 语义下 1024/16 b8 46.2 → 41.8、2048/16 78.3 → 70.2 µs，register 96
   （single 72），occupancy 2 vs 3 blocks/SM，无 spill。
-  **G=3（2026-11-08 实测，未启用）**：同一模板实例化 `HeadsPerWarp = 3`（8 warps
-  per split，K/V 读取降到每 kv_head 2×，register 128、无 spill、2 blocks/SM 不变）。
-  shared-KV 台架：只有 batch 8 的 64-split 档受益（8192 365.1 → 304.5、16384 651.2
-  → 533.7、32768 1234.0 → 991.0 µs，−17~−20%），32-split 档反而慢 10%（16384 570.7
-  → 634.1、32768 1105.1 → 1215.0），batch 1/2 的 64-split 档慢 ~3%。新增的
-  unique-KV 台架（每 sequence 独立 KV，serving 的真实带宽形态：batch 8、64 splits）
-  确认 G 的收益是真实的且 shared-KV 台架会高估它：G=1 → G=2 → G=3 为 492.5 → 432.3
-  → 400.2（8K）、924.6 → 790.3 → 732.9（16K）、1806.0 → 1499.4 → 1389.2（32K）µs。
-  因此 G=3 若启用，门应是 4096 triple warps（只有 batch 8 的 64-split 档达到），
-  其余仍按 G=2 的 768 pair warps 门。**本轮没有启用**：G=3 与 G=1 的 bitwise parity
-  测试尚未跑通（模板与台架已就位，`HeadsPerWarp=3` 的 kernel 在台架里跑过），
-  补上 parity 后再启用（见 OPEN）。
+  **G=3（2026-11-08 启用）**：同一模板实例化 `HeadsPerWarp = 3`（8 warps per
+  split，K/V 读取降到每 kv_head 2×，register 128、无 spill、2 blocks/SM 不变）。
+  门是两层（`attention_split_heads_per_warp`）：每个 deep sequence 的 triple
+  warps = (heads/3)×splits 必须 ≥512（27B 即 64-split 档），且 group 总计 ≥4096
+  triple warps——测量表明 32-split 档（每 sequence 256 triple warps）慢 ~10%，所以
+  “总 warps 够、单序列不够”的格（如 batch 16 × 32 splits）仍走 G=2。依据：
+  shared-KV 台架在 batch 8 的 64-split 档比 G=2 快 12~20%（2048/64 117.4 → 103.5、
+  4096/64 217.7 → 187.1、8192/64 365.1 → 303.9、16384/64 651.2 → 534.3、32768/64
+  1234.0 → 992.8 µs；2048/64 与 4096/64 只是诊断格，部署 ladder 在 total<8192 用
+  32 splits，不会触发 G=3）；32-split 档慢 ~10%，batch 1/2 的 64-split 档慢 ~3%。
+  unique-KV 台架确认收益真实且 shared-KV 会高估：G=1 → G=2 → G=3 为 492.5 → 432.3
+  → 400.2（8K）、924.6 → 790.3 → 733.1（16K）、1806.0 → 1499.4 → 1393.3（32K）µs。
+  `check_split_group_parity` 覆盖三个 crossing：4-sequence group（G=2）、16-sequence
+  × 32 splits（边界，G=2）与 × 64 splits（G=3），都与同 splits 的单序列结果
+  bitwise 相等；真实 27B 的 batch-vs-single 测试保持通过。
   **分派门**（`attention_split_heads_per_warp`，`kAttentionPairMinWarps = 768`）：
   pair 把 warp 数减半，只有 group 缩小后仍有 ≥768 pair warps（96 个 8-warp block）
   时才用 pair。依据（pair vs single 同批测得）：768 pair warps 已中性到更快
@@ -510,11 +513,13 @@ trig/H2D 全部删除。同步返回。
   档 175.8 < 64 档 217.7；8192：16 档 281.0 < 32 档 311.0 < 64 档 365.1 µs），但
   splits 只能依赖 kv_len 才能保住 batch-vs-single bitwise，而 ladder 是按 single
   路径定的，pair-path 的重调见 OPEN。readout：batch tier c=2/4/8 为
-  **2.54/2.96/3.88 req/s、decode 68.7/68.7/68.7 t/s、prefill 341.8–342.2 t/s**，
-  与上一组 2.49–2.54/2.92–2.96/3.85–3.88 同一噪声带；该 tier 是 32-token burst
-  （total ≤ 64 → splits 4 → c=8 时仅 384 pair warps），在门以下，所以 readout 只
-  证明无回归，deep decode 的收益目前只有 kernel 台架证据，suite 还没有 deep-context
-  scenario。
+  **2.44–2.57/2.97–2.98/3.90–3.91 req/s（两次 run 的范围）、decode 69.8–70.0 t/s、
+  prefill 342.5–344.5 t/s**，与 G=2 时代的 2.49–2.54/2.92–2.96/3.85–3.88 同一噪声
+  带（decode 略高）。两个 tier 都够不到 G=3：batch tier 是 32-token burst
+  （total ≤64 → splits 4），1K-context 的 `deep` tier（首读见
+  [19](19-perf-readout.md)）在 c=2/4/8 停在 splits 16 → G=2，G=3 的生产格
+  （≥8192 keys、batch 8）还没有 readout 场景，deep decode 的收益目前只有 kernel
+  台架证据。
 - `gdn_step(state, q, k, v, gate, beta, heads, key_heads, key_dim, value_dim, out)`：
   batched delta-rule step；value head h 使用 key head `h % key_heads`（匹配 CPU GDN 的
   grouped q/k）；state 是 device `[heads, key_dim, value_dim]` 并原地更新，q/k 是
@@ -823,12 +828,13 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode 的 per-key 延迟已用
   KV prefetch 与 split 档位压低（§10）；自适应 split 未做，2 q-heads per warp 已落地
   （§10，门控在 ≥768 pair warps），block 级 shared KV staging + cp.async 未做。27B
-  的 GQA 是 24 q-heads / 4 kv-heads：pair 之后同一 kv_head 的 K/V 仍被 3 个 warp 各读
-  一份（3×），G=3 已实测（§10：深 batch 8 的 64-split 档比 G=2 再快 17~20% shared /
-  7~8% unique KV）但因 parity 未验证而暂未启用，G=6 可到 1×但 register/occupancy
-  更紧，尚未测；split ladder 也需要按 pair 路径重调（pair 下更少的 split 更快，见 §10），而
-  重调与 “splits 只依赖 kv_len” 的 batch-vs-single bitwise 约束冲突，两者如何取舍
-  OPEN。32K 档 64 对 32 的 ≤1% 差异是在共享 K/V 台架上测的，
+  的 GQA 是 24 q-heads / 4 kv-heads：G=3 之后同一 kv_head 的 K/V 仍被 2 个 warp 各读
+  一份（2×），G=6 可到 1×但 register/occupancy 更紧，尚未测；split ladder 也需要按
+  pair/triple 路径重调（更少的 split 更快，见 §10），而重调与 “splits 只依赖 kv_len”
+  的 batch-vs-single bitwise 约束冲突，两者如何取舍 OPEN。更深的接缝是 (splits, G)
+  这个 tuple 目前由两层各自贪心：model 按深度定 splits、kernel 按 group 形状定 G，
+  而 G 不影响结果、splits 才影响 bitwise，所以把两者收进同一个 decode-plan 函数
+  （kernel 侧接收 rung hint，或 model 侧传 G hint）是下一步的可行方向。32K 档 64 对 32 的 ≤1% 差异是在共享 K/V 台架上测的，
   serving 的 8× unique KV 下是否仍成立未测（差异本身在噪声内，ladder 不依赖它）。
   split partials 的 grow 仍走 `reserve` 的 D2D copy（scratch 内容已死）；若 admission
   resize 在 serving 可测，可改成不保内容的 allocate。KV f16 已实测否决（§10 的死路

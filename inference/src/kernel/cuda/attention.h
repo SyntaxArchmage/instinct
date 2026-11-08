@@ -30,14 +30,30 @@ constexpr std::size_t attention_split_scratch(int heads, int splits, int head_di
 // which share every K/V load (the K/V traffic scales as 1/G). More heads per
 // warp means fewer warps, so G only grows while the shrunken group still fills
 // the device. Pairing (G=2) is neutral to ~9% better from 768 pair warps (96
-// blocks) and 3-19% worse at 576 and below. G=3 is measured but not enabled:
-// it needs its own parity run first (see docs/design/08 OPEN). `single_head_
-// warps` is heads * sum(splits) over the group.
+// blocks) and 3-19% worse at 576 and below. G=3 shrinks the pair warp count to
+// 2/3; its measured win is a per-sequence cell — a sequence needs at least 512
+// triple warps (64 splits at the 27B geometry) and the group at least 4096 —
+// because the 32-split rows (256 per sequence) lose ~10%. The G=3-vs-G=1
+// bitwise parity is verified by test_cuda_attention. `single_head_warps` is
+// heads * sum(splits) and `min_splits` the smallest split count over the deep
+// group; the split counts are the model's ladder, not this header's.
 constexpr int kAttentionPairMinWarps = 768;
+constexpr int kAttentionTripleMinWarps = 4096;
+constexpr int kAttentionTripleMinSequenceWarps = 512;
 constexpr int attention_split_heads_per_warp(int heads, int kv_heads,
-                                             long long single_head_warps) {
-    if ((heads / kv_heads) % 2 != 0) return 1;
-    return single_head_warps / 2 >= kAttentionPairMinWarps ? 2 : 1;
+                                             long long single_head_warps,
+                                             int min_splits) {
+    const long long ratio = heads / kv_heads;
+    if (ratio % 3 == 0 &&
+        static_cast<long long>(min_splits) * (heads / 3) >=
+            kAttentionTripleMinSequenceWarps &&
+        single_head_warps / 3 >= kAttentionTripleMinWarps) {
+        return 3;
+    }
+    if (ratio % 2 == 0 && single_head_warps / 2 >= kAttentionPairMinWarps) {
+        return 2;
+    }
+    return 1;
 }
 
 Status attention_split(const float* q, const float* k, const float* v, int kv_len,

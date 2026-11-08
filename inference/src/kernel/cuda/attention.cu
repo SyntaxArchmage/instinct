@@ -429,18 +429,23 @@ void launch_attention_split_batch(AttentionPointers pointers, int heads,
         <<<dim3(combine_blocks, 1, batch), kMaxBlockThreads>>>(pointers, heads);
 }
 
-constexpr SplitBatchLauncher kSplitBatchLaunchers[] = {
-    launch_attention_split_batch<1, 1>, launch_attention_split_batch<2, 1>,
-    launch_attention_split_batch<3, 1>, launch_attention_split_batch<4, 1>,
-    launch_attention_split_batch<5, 1>, launch_attention_split_batch<6, 1>,
-    launch_attention_split_batch<7, 1>, launch_attention_split_batch<8, 1>,
+// The Values ladder is written once per heads-per-warp tier; the tier tables
+// therefore cannot drift in length, and supports_values validates any of them.
+template <int HeadsPerWarp>
+constexpr SplitBatchLauncher kSplitLaunchers[] = {
+    launch_attention_split_batch<1, HeadsPerWarp>,
+    launch_attention_split_batch<2, HeadsPerWarp>,
+    launch_attention_split_batch<3, HeadsPerWarp>,
+    launch_attention_split_batch<4, HeadsPerWarp>,
+    launch_attention_split_batch<5, HeadsPerWarp>,
+    launch_attention_split_batch<6, HeadsPerWarp>,
+    launch_attention_split_batch<7, HeadsPerWarp>,
+    launch_attention_split_batch<8, HeadsPerWarp>,
 };
-constexpr SplitBatchLauncher kSplitPairLaunchers[] = {
-    launch_attention_split_batch<1, 2>, launch_attention_split_batch<2, 2>,
-    launch_attention_split_batch<3, 2>, launch_attention_split_batch<4, 2>,
-    launch_attention_split_batch<5, 2>, launch_attention_split_batch<6, 2>,
-    launch_attention_split_batch<7, 2>, launch_attention_split_batch<8, 2>,
-};
+// One table indexed by (heads per warp - 1, Values - 1); adding a G tier is
+// one more row here, not another dispatch arm.
+constexpr const SplitBatchLauncher* kSplitTierLaunchers[] = {
+    kSplitLaunchers<1>, kSplitLaunchers<2>, kSplitLaunchers<3>};
 }  // namespace
 
 Status attention(const float* q, const float* k, const float* v, int q_len, int kv_len,
@@ -514,9 +519,10 @@ Status attention_split_batch(const float* const* q, const float* const* k,
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
     const int values = head_dim / 32;
-    if (!supports_values(values, kSplitBatchLaunchers)) return Status::Unsupported;
+    if (!supports_values(values, kSplitLaunchers<1>)) return Status::Unsupported;
     AttentionPointers pointers{};
     long long total_warps = 0;
+    int min_splits = splits[0];
     for (int index = 0; index < batch; ++index) {
         if (q[index] == nullptr || k[index] == nullptr || v[index] == nullptr ||
             partials[index] == nullptr || out[index] == nullptr ||
@@ -531,18 +537,18 @@ Status attention_split_batch(const float* const* q, const float* const* k,
         pointers.kv_len[index] = kv_len[index];
         pointers.splits[index] = splits[index];
         total_warps += static_cast<long long>(heads) * splits[index];
+        if (splits[index] < min_splits) min_splits = splits[index];
     }
     if (total_warps > 0x7fffffffLL) return Status::Error;
-    // Adjacent q-heads of one kv_head share every K/V load; the pair kernel
-    // halves the group's warp count, so the header policy only selects it when
-    // the shrunken group still fills the device.
-    const int heads_per_warp =
-        attention_split_heads_per_warp(heads, kv_heads, total_warps);
+    // Adjacent q-heads of one kv_head share every K/V load; the header policy
+    // only grows G while the shrunken group still fills the device (and, for
+    // G=3, while each sequence keeps the measured per-sequence work).
+    const int heads_per_warp = attention_split_heads_per_warp(
+        heads, kv_heads, total_warps, min_splits);
     const int warps = static_cast<int>(total_warps / heads_per_warp);
-    const SplitBatchLauncher* launchers =
-        heads_per_warp == 2 ? kSplitPairLaunchers : kSplitBatchLaunchers;
-    launchers[values - 1](pointers, heads, kv_heads, batch, warps,
-                          warp_block_count(warps), warp_block_count(heads));
+    kSplitTierLaunchers[heads_per_warp - 1][values - 1](
+        pointers, heads, kv_heads, batch, warps, warp_block_count(warps),
+        warp_block_count(heads));
     return finish_launch();
 }
 
