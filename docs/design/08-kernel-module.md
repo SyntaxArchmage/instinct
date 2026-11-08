@@ -288,7 +288,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   handle 只能覆盖同一 activation 内的 consumer。**2026-11-08 复测**：该 §10 的
   “Q5_K dp4a 扩到 decode 无收益”只对单 stream（Tokens=1）成立；batched decode
   （B=8）下 dp4a 比 lane 快 2.5×（ssm_out 0.135 → 0.054 ms），Q5_K 因此统一到
-  dp4a。dp4a kernel 也试过 Rows=2（microbench
+  dp4a。窄 tile（Tokens≤4）随后加 `#pragma unroll 4`：ssm_out 在 B=2/3/4 再快
+  17%/12%/11%（0.035/0.040/0.043 → 0.029/0.035/0.038 ms）；full tile 保持
+  rolled，unroll 4 会让 B=8 慢 13%。dp4a kernel 也试过 Rows=2（microbench
   预期 loop body −13%/row、64 regs、0 spill），实际 128-token prefill 0.3497 s，
   慢于 Rows=1 的 0.3444 s；full tile 固定 Rows=1。把 Q5_K dp4a 扩到 decode
   （Tokens=1）也实测无收益（3 × 32-step runs，中位：64.85 → 64.4 t/s，−0.7% 在
