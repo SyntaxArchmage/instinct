@@ -119,21 +119,20 @@ void check_gdn_step() {
     expect_error(state, pointer, pointer, pointer, pointer, pointer, 1, 1, 4, 0, out);
 }
 
-// Warm-cache group-scan timing at the 27B decode shape: 48 value heads, 16 key
-// heads, key_dim/value_dim 128, 8 sequences, one token per scan. Without the
-// cell cache each state row is read twice (dot product, then delta update) and
-// written once; the cached path reads it once.
-void time_gdn_scan_batch() {
+// Warm-cache scan timing at the 27B shape (48 value heads, 16 key heads,
+// key_dim/value_dim 128): batch > 1 times the group decode kernel (one token
+// per sequence), batch == 1 times the serial prefill scan over `tokens`.
+void time_gdn_scan(int tokens, int batch) {
     constexpr int heads = 48;
     constexpr int key_heads = 16;
     constexpr int key_dim = 128;
     constexpr int value_dim = 128;
-    constexpr int batch = 8;
-    const auto q = instinct::test::pattern(batch * key_heads * key_dim, 3, 1, 11);
-    const auto k = instinct::test::pattern(batch * key_heads * key_dim, 7, 5, 17);
-    const auto v = instinct::test::pattern(batch * heads * value_dim, 2, 9, 19);
-    const auto gate = instinct::test::pattern(batch * heads, 1, 3, 7);
-    const auto beta = instinct::test::pattern(batch * heads, 3, 2, 5);
+    const std::size_t rows = static_cast<std::size_t>(batch) * tokens;
+    const auto q = instinct::test::pattern(rows * key_heads * key_dim, 3, 1, 11);
+    const auto k = instinct::test::pattern(rows * key_heads * key_dim, 7, 5, 17);
+    const auto v = instinct::test::pattern(rows * heads * value_dim, 2, 9, 19);
+    const auto gate = instinct::test::pattern(rows * heads, 1, 3, 7);
+    const auto beta = instinct::test::pattern(rows * heads, 3, 2, 5);
     const auto state =
         instinct::test::pattern(static_cast<std::size_t>(heads) * key_dim * value_dim,
                                 5, 7, 13);
@@ -168,14 +167,20 @@ void time_gdn_scan_batch() {
     const auto* beta_ptr = static_cast<const float*>(device_beta.data());
     auto* out_ptr = static_cast<float*>(device_out.data());
     const auto run = [&] {
-        return instinct::kernel::cuda::gdn_scan_batch(
-            state_ptrs, q_ptr, k_ptr, v_ptr, gate_ptr, beta_ptr, batch, 1, heads,
-            key_heads, key_dim, value_dim, key_heads * key_dim,
+        if (batch > 1) {
+            return instinct::kernel::cuda::gdn_scan_batch(
+                state_ptrs, q_ptr, k_ptr, v_ptr, gate_ptr, beta_ptr, batch,
+                tokens, heads, key_heads, key_dim, value_dim,
+                key_heads * key_dim, heads * value_dim, heads * value_dim,
+                out_ptr);
+        }
+        return instinct::kernel::cuda::gdn_scan(
+            state_ptrs[0], q_ptr, k_ptr, v_ptr, gate_ptr, beta_ptr, tokens,
+            heads, key_heads, key_dim, value_dim, key_heads * key_dim,
             heads * value_dim, heads * value_dim, out_ptr);
     };
     // DeferSync: the shim otherwise synchronizes inside the timed window.
     instinct::kernel::cuda::DeferSync defer;
-    instinct::kernel::cuda::Status status = instinct::kernel::cuda::Status::Ok;
     for (int warmup = 0; warmup < 2; ++warmup) {
         CHECK(run() == instinct::kernel::cuda::Status::Ok);
     }
@@ -194,7 +199,7 @@ void time_gdn_scan_batch() {
           instinct::kernel::cuda::Status::Ok);
     float elapsed_ms = 0.0f;
     CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop) == cudaSuccess);
-    std::printf("gdn scan batch 27B: %.1f us/call\n",
+    std::printf("gdn scan 27B tokens=%d batch=%d: %.1f us/call\n", tokens, batch,
                 elapsed_ms * 1000.0f / kReps);
     CHECK(cudaEventDestroy(start) == cudaSuccess);
     CHECK(cudaEventDestroy(stop) == cudaSuccess);
@@ -204,6 +209,8 @@ void time_gdn_scan_batch() {
 int main() {
     return instinct::test::run_cuda_test("CUDA gdn_step", [] {
         check_gdn_step();
-        time_gdn_scan_batch();
+        time_gdn_scan(1, 8);
+        time_gdn_scan(32, 1);
+        time_gdn_scan(128, 1);
     });
 }

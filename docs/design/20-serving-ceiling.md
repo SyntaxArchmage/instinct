@@ -277,11 +277,10 @@ prefill（seq=32）。逐项：
   quant ≈1.4 ms（4%）。Q4_0/Q5_K/Q4_1 dp4a + lm_head ≈29 ms/step 仍是 weight
   读取；按每 step 读一遍 16 GiB 模型算约 30% HBM，剩余是 tiling/latency（见上）。
   attention 的 KV prefetch（[08](08-kernel-module.md) §10）按台架的 ~2.5× 估计把这
-  1.5 ms 约减半（trace 未复读）；batch-tier decode 63.8 → 65.4–66.4 t/s，req/s
-  从上一组再推到 2.40/2.80/3.60。上面的 step 分解里 `gdn_scan_batch`（2.7 ms）
-  经 [08](08-kernel-module.md) §10 的 state cell cache 按台架 1.2× 外推为
-  ~2.3 ms/step；batch-tier readout 2.39–2.41/2.73–2.79/3.45–3.60 req/s、decode
-  ~66 t/s（多轮），分辨率 ±3% 左右，1% 的预期增益分辨不出。
+  1.5 ms 约减半（trace 未复读）。上面的 step 分解里 `gdn_scan_batch`（2.7 ms）经
+  [08](08-kernel-module.md) §10 的 cell 缓存 + `__grid_constant__` + exact 循环
+  按台架 1.9× 外推为 ~1.4 ms/step。两处改动后的 batch-tier readout
+  2.34–2.41/2.73–2.82/3.45–3.65 req/s、decode 66.6 t/s（多轮），分辨率约 ±3%。
 - **prefill 占 trace kernel time 约 28%**：10 个 32-token prefill 共约 0.90 s
   （Q4_0 `<8,4>` 的 gridY=4 部分 696 ms、Q5_K 79 ms、Q4_1 34 ms、F32 38 ms、
   lm_head 10 ms）。8-token tile 每次重读 weight（[08](08-kernel-module.md) §11
