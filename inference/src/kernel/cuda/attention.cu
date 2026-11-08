@@ -203,19 +203,27 @@ __device__ __forceinline__ void combine_split_head(const float* partials, int he
     }
 }
 
-// Group split-KV decode: one grid covers every (sequence, head, split); extra
-// splits above a sequence's own count are not part of its combine.
+// Group split-KV decode: one flat grid over all (sequence, head, split) warps;
+// sequence i owns exactly heads*splits[i] consecutive warps.
 template <int Values>
 __global__ void attention_split_batch_kernel(AttentionPointers pointers, int heads,
-                                             int kv_heads, int max_splits) {
-    const int sequence = static_cast<int>(blockIdx.z);
+                                             int kv_heads, int total_warps) {
     const int warp = threadIdx.x >> 5;
-    const long long warp_id = static_cast<long long>(blockIdx.x) * kMaxWarps + warp;
-    if (warp_id >= static_cast<long long>(heads) * max_splits) return;
-    const int h = static_cast<int>(warp_id / max_splits);
-    const int split = static_cast<int>(warp_id % max_splits);
+    const int warp_id = static_cast<int>(blockIdx.x) * kMaxWarps + warp;
+    if (warp_id >= total_warps) return;
+    // Strip whole sequences off the front; warp_id < sum(heads*splits)
+    // guarantees the loop terminates.
+    int sequence = 0;
+    int local = warp_id;
+    int warps = heads * pointers.splits[0];
+    while (local >= warps) {
+        local -= warps;
+        ++sequence;
+        warps = heads * pointers.splits[sequence];
+    }
     const int splits = pointers.splits[sequence];
-    if (split >= splits) return;
+    const int h = local / splits;
+    const int split = local % splits;
     attend_split_head<Values>(pointers.q[sequence], pointers.k[sequence],
                               pointers.v[sequence], h, heads, kv_heads, splits,
                               split, pointers.kv_len[sequence],
@@ -310,13 +318,16 @@ constexpr AttentionBatchLauncher kBatchLaunchers[] = {
 };
 
 using SplitBatchLauncher = void (*)(AttentionPointers, int, int, int, int, int, int);
+// The split kernel packs exactly sum(heads*splits) warps into one flat grid;
+// the combine kernel keeps grid.z = batch because its work unit is
+// (sequence, head) with no ragged padding to remove.
 template <int Values>
 void launch_attention_split_batch(AttentionPointers pointers, int heads,
-                                  int kv_heads, int max_splits, int batch,
+                                  int kv_heads, int batch, int total_warps,
                                   int split_blocks, int combine_blocks) {
     attention_split_batch_kernel<Values>
-        <<<dim3(split_blocks, 1, batch), kMaxBlockThreads>>>(pointers, heads,
-                                                             kv_heads, max_splits);
+        <<<dim3(split_blocks, 1, 1), kMaxBlockThreads>>>(pointers, heads,
+                                                         kv_heads, total_warps);
     attention_combine_batch_kernel<Values>
         <<<dim3(combine_blocks, 1, batch), kMaxBlockThreads>>>(pointers, heads);
 }
@@ -348,29 +359,16 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
 Status attention_split(const float* q, const float* k, const float* v, int kv_len,
                        int heads, int kv_heads, int head_dim, int splits,
                        float* partials, float* out) {
-    if (q == nullptr || k == nullptr || v == nullptr || partials == nullptr ||
-        out == nullptr || kv_len <= 0 || splits <= 0 ||
-        !valid_shape(heads, kv_heads, head_dim)) {
-        return Status::Error;
-    }
-    if (head_dim % 32 != 0) return Status::Unsupported;
-    const int values = head_dim / 32;
-    if (!supports_values(values, kSplitBatchLaunchers)) return Status::Unsupported;
-    const long long warps = static_cast<long long>(heads) * splits;
-    if (warps > 0x7fffffffLL) return Status::Error;
     // A single sequence is the group path with one entry.
-    AttentionPointers pointers{};
-    pointers.q[0] = q;
-    pointers.k[0] = k;
-    pointers.v[0] = v;
-    pointers.out[0] = out;
-    pointers.partials[0] = partials;
-    pointers.kv_len[0] = kv_len;
-    pointers.splits[0] = splits;
-    kSplitBatchLaunchers[values - 1](pointers, heads, kv_heads, splits, 1,
-                                     warp_block_count(static_cast<int>(warps)),
-                                     warp_block_count(heads));
-    return finish_launch();
+    const float* qs[1] = {q};
+    const float* ks[1] = {k};
+    const float* vs[1] = {v};
+    const int lens[1] = {kv_len};
+    const int counts[1] = {splits};
+    float* partial_arrays[1] = {partials};
+    float* outs[1] = {out};
+    return attention_split_batch(qs, ks, vs, lens, counts, partial_arrays, outs, 1,
+                                 heads, kv_heads, head_dim);
 }
 
 Status attention_batch(const float* const* q, const float* const* k,
@@ -415,7 +413,7 @@ Status attention_split_batch(const float* const* q, const float* const* k,
     const int values = head_dim / 32;
     if (!supports_values(values, kSplitBatchLaunchers)) return Status::Unsupported;
     AttentionPointers pointers{};
-    int max_splits = 0;
+    long long total_warps = 0;
     for (int index = 0; index < batch; ++index) {
         if (q[index] == nullptr || k[index] == nullptr || v[index] == nullptr ||
             partials[index] == nullptr || out[index] == nullptr ||
@@ -429,14 +427,12 @@ Status attention_split_batch(const float* const* q, const float* const* k,
         pointers.partials[index] = partials[index];
         pointers.kv_len[index] = kv_len[index];
         pointers.splits[index] = splits[index];
-        if (splits[index] > max_splits) max_splits = splits[index];
+        total_warps += static_cast<long long>(heads) * splits[index];
     }
-    if (static_cast<long long>(heads) * max_splits > 0x7fffffffLL) {
-        return Status::Error;
-    }
+    if (total_warps > 0x7fffffffLL) return Status::Error;
     kSplitBatchLaunchers[values - 1](
-        pointers, heads, kv_heads, max_splits, batch,
-        warp_block_count(heads * max_splits), warp_block_count(heads));
+        pointers, heads, kv_heads, batch, static_cast<int>(total_warps),
+        warp_block_count(static_cast<int>(total_warps)), warp_block_count(heads));
     return finish_launch();
 }
 

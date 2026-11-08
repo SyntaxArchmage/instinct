@@ -206,7 +206,9 @@ group 一次 `linear_residual`。MLP 批量。16 个 full-attention 层的 q/k/v
 也批量，q/k norm 与 RoPE 按 group 行一次完成（group 的 [B, half_rot] position 表），
 attention 走 **multi-sequence 单 kernel**（grid `z=batch`，per-seq KV cache 与
 `kv_len`），total ≥ 64 的 split-KV sequence 走一次 **group split/combine launch**
-（per-seq splits/partials），sigmoid gate 与 `wo` 都按 group 行。真实 27B batch vs
+（per-seq splits/partials；split kernel 的 warp 网格按 Σ heads·splits 展平，
+split 档位不齐时没有空转 warp；combine 的 work unit 是 (sequence, head)，保持
+`grid.z=batch`），sigmoid gate 与 `wo` 都按 group 行。真实 27B batch vs
 single **四场景 bitwise**（短上下文；70+5 混合；70+255 的 4 vs 8 splits；8-wide
 mixed depth，最后一个 step 同时覆盖 full tile、split 分派与 Q5_K dp4a tile）。
 `--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到 **2.31/2.72/3.47 req/s**（GDN
@@ -215,7 +217,7 @@ q/k/v +0.4%，attention core +3.2%/+6.7%/+7.5%，output projections
 +0.9%/+0.0%/+3.2%）。tail 改为每个 remainder 宽度 1..7 一个 compile-time tile
 （每个 weight row 只读一次；masked 8-token 版本在 Q5_K 上循环内 33 条 local op，
 已删除）。对照 llama.cpp 同一 recipe 的 leverage 1.49/1.92/2.19×，当前 instinct
-是 **1.15/1.36/1.68×**。
+是 **1.16/1.36/1.74×**。
 
 **output projection 的 ulp 根因（2026-11-08，已被同日晚些时候的统一 dp4a 取代）**：
 `ssm_out` 在 27B Q4_0 GGUF 里是 **Q5_K**（48 层，其余 projection 是 Q4_0）。Q5_K
@@ -240,9 +242,9 @@ step 内最后一次 H2D（rope 表）也已改为 enqueued upload：staging 是
 结束时 stream 已 drain，因此下一次 rebuild 不会覆盖在飞的 copy；两个 tier 都走
 enqueued（pageable 源在 CUDA 上可能被 driver 先同步+staging，pinned staging 或
 device 端 table kernel 是后续）。readout c=2/4/8 2.27/2.70/3.29 →
-**2.30/2.72/3.34 req/s**（重复 c=8 在 3.29–3.47）。下一轮：split grid flatten、rope 常量表（model-load
-时按 absolute position 预生成，消掉 per-step rebuild；docs/08 仍有 OPEN）、
-prefill 的 tensor-core/MMQ 原型。Q6_K lm_head 按 [13] 视为 dead end。
+**2.31/2.72/3.47 req/s**（c=8 重复在 3.29–3.47）。下一轮：rope 常量 position 表
+（model-load 时按 absolute position 预生成，消掉 per-step rebuild；docs/08 仍有
+OPEN）、prefill 的 tensor-core/MMQ 原型。Q6_K lm_head 按 [13] 视为 dead end。
 
 **nsys profile（2026-11-08，`--tier batch` 的 burst-8 server run）**：kernel 总时间
 的最大项是 **Q4_0 dp4a full tile `<Tokens=8, Rows=4>`（约 37%，11,696 次，avg
