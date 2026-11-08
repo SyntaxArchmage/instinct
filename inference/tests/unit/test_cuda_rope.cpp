@@ -61,6 +61,51 @@ void check_rope() {
     instinct::test::expect_close(actual, expected, "cuda rope", 1e-6, 1e-6);
 
     using instinct::kernel::cuda::Status;
+    // Absolute-position variants: a full-context table indexed by position.
+    constexpr int context = 32;
+    const int positions[tokens] = {17, 0, 31};
+    std::vector<float> cos_full(static_cast<std::size_t>(context) * half);
+    std::vector<float> sin_full(cos_full.size());
+    for (int p = 0; p < context; ++p) {
+        instinct::kernel::rope_tables(inv.data(), rot, p,
+                                      cos_full.data() + p * half,
+                                      sin_full.data() + p * half);
+    }
+    std::vector<float> expected_rows = base;
+    for (int t = 0; t < tokens; ++t) {
+        for (int h = 0; h < heads; ++h) {
+            instinct::kernel::apply_rope(
+                expected_rows.data() + (t * heads + h) * head_dim, rot,
+                cos_full.data() + positions[t] * half,
+                sin_full.data() + positions[t] * half);
+        }
+    }
+    instinct::test::DeviceBuffer device_cos_full;
+    instinct::test::DeviceBuffer device_sin_full;
+    const std::size_t full_bytes = cos_full.size() * sizeof(float);
+    CHECK(device_cos_full.allocate(full_bytes));
+    CHECK(device_sin_full.allocate(full_bytes));
+    CHECK(device_cos_full.upload(cos_full.data(), full_bytes));
+    CHECK(device_sin_full.upload(sin_full.data(), full_bytes));
+    instinct::kernel::cuda::RopeBatchPositions rows{};
+    for (int t = 0; t < tokens; ++t) rows.value[t] = positions[t];
+    CHECK(device_v.upload(base.data(), v_bytes));
+    CHECK(instinct::kernel::cuda::rope_positioned_rows(
+              v, tokens, heads, head_dim, rot,
+              static_cast<const float*>(device_cos_full.data()),
+              static_cast<const float*>(device_sin_full.data()),
+              rows) == Status::Ok);
+    CHECK(device_v.download(actual.data(), v_bytes));
+    instinct::test::expect_close(actual, expected_rows, "cuda rope rows", 1e-6,
+                                 1e-6);
+    // Offset variant: the per-call table is the base-0 slice of positions
+    // 17..19, so first_position=0 reproduces rope.
+    CHECK(device_v.upload(base.data(), v_bytes));
+    CHECK(instinct::kernel::cuda::rope_positioned(v, tokens, heads, head_dim, rot,
+                                                  cos, sin, 0) == Status::Ok);
+    CHECK(device_v.download(actual.data(), v_bytes));
+    instinct::test::expect_close(actual, expected, "cuda rope positioned", 1e-6,
+                                 1e-6);
     CHECK(instinct::kernel::cuda::rope(nullptr, tokens, heads, head_dim, rot, cos, sin) ==
           Status::Error);
     CHECK(instinct::kernel::cuda::rope(v, 0, heads, head_dim, rot, cos, sin) ==
