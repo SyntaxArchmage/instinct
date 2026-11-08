@@ -23,4 +23,14 @@ Status gdn_scan(float* state, const float* q, const float* k, const float* v,
                 const float* gate, const float* beta, int tokens, int heads,
                 int key_heads, int key_dim, int value_dim, int qk_stride,
                 int v_stride, int out_stride, float* out);
+
+// Group scan over a decode batch: one state pointer per sequence; q/k/v are
+// [batch, tokens, ...] with the same qk/v/out strides, gate/beta are
+// [batch, tokens, heads], and out is [batch, tokens, ...]. One grid covers all
+// sequences, so a decode step's scan is one launch per layer.
+Status gdn_scan_batch(float* const* states, const float* q, const float* k,
+                      const float* v, const float* gate, const float* beta,
+                      int batch, int tokens, int heads, int key_heads,
+                      int key_dim, int value_dim, int qk_stride, int v_stride,
+                      int out_stride, float* out);
 }  // namespace instinct::kernel::cuda

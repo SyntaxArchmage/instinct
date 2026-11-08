@@ -1,5 +1,6 @@
 #include "gdn_step.h"
 
+#include "batch_limits.h"
 #include "launch.cuh"
 #include "reduction.cuh"
 
@@ -88,6 +89,80 @@ __global__ void gdn_scan_kernel(float* __restrict__ state,
         }
     }
 }
+
+struct StatePointers {
+    float* state[kBatchKernelMax];
+};
+
+// One block per (head, 32-column group, sequence); tokens are processed in
+// order so each sequence's recurrent state advances by one step each.
+__global__ void gdn_scan_batch_kernel(StatePointers states,
+                                      const float* __restrict__ q,
+                                      const float* __restrict__ k,
+                                      const float* __restrict__ v,
+                                      const float* __restrict__ gate,
+                                      const float* __restrict__ beta, int tokens,
+                                      int heads, int key_heads, int key_dim,
+                                      int value_dim, int qk_stride,
+                                      int v_stride, int out_stride,
+                                      float* __restrict__ out) {
+    const int sequence = static_cast<int>(blockIdx.z);
+    const int head = static_cast<int>(blockIdx.y);
+    const int column_base = static_cast<int>(blockIdx.x) * kColumns;
+    const int column = column_base + static_cast<int>(threadIdx.x) / kChunks;
+    const int chunk = static_cast<int>(threadIdx.x) % kChunks;
+    const bool valid = column < value_dim;
+    const int key_head = head % key_heads;
+    float* state = states.state[sequence];
+    float* column_state = state +
+                          static_cast<std::size_t>(head) * key_dim * value_dim +
+                          (valid ? column : 0);
+    const int chunk_size = (key_dim + kChunks - 1) / kChunks;
+    const int begin = chunk * chunk_size;
+    const int end = min(begin + chunk_size, key_dim);
+    const float scale = 1.0f / sqrtf(static_cast<float>(key_dim));
+    const std::size_t batch_base = static_cast<std::size_t>(sequence) * tokens;
+    for (int t = 0; t < tokens; ++t) {
+        const std::size_t row = batch_base + static_cast<std::size_t>(t);
+        const std::size_t head_offset = row * heads + head;
+        const float decay = expf(gate[head_offset]);
+        const float update = beta[head_offset];
+        const std::size_t qk_offset =
+            row * qk_stride + static_cast<std::size_t>(key_head) * key_dim;
+        const float* q_head = q + qk_offset;
+        const float* k_head = k + qk_offset;
+        float partial = 0.0f;
+        if (valid) {
+            for (int i = begin; i < end; ++i) {
+                partial += column_state[static_cast<std::size_t>(i) * value_dim] *
+                           k_head[i];
+            }
+        }
+        // Both reductions run for every lane: the shuffles use the full mask.
+        partial = warp_sum<kChunks>(partial);
+        float scratch = 0.0f;
+        if (valid) {
+            scratch = (v[row * v_stride +
+                         static_cast<std::size_t>(head) * value_dim + column] -
+                       decay * partial) *
+                      update;
+        }
+        float sum = 0.0f;
+        if (valid) {
+            for (int i = begin; i < end; ++i) {
+                const std::size_t index = static_cast<std::size_t>(i) * value_dim;
+                const float cell = column_state[index] * decay + k_head[i] * scratch;
+                column_state[index] = cell;
+                sum += cell * q_head[i];
+            }
+        }
+        sum = warp_sum<kChunks>(sum);
+        if (chunk == 0 && valid) {
+            out[row * out_stride + static_cast<std::size_t>(head) * value_dim +
+                column] = sum * scale;
+        }
+    }
+}
 }  // namespace
 
 Status gdn_step(float* state, const float* q, const float* k, const float* v,
@@ -115,6 +190,33 @@ Status gdn_scan(float* state, const float* q, const float* k, const float* v,
     gdn_scan_kernel<<<grid, kBlockThreads>>>(
         state, q, k, v, gate, beta, tokens, heads, key_heads, key_dim, value_dim,
         qk_stride, v_stride, out_stride, out);
+    return finish_launch();
+}
+
+Status gdn_scan_batch(float* const* states, const float* q, const float* k,
+                      const float* v, const float* gate, const float* beta,
+                      int batch, int tokens, int heads, int key_heads,
+                      int key_dim, int value_dim, int qk_stride, int v_stride,
+                      int out_stride, float* out) {
+    if (states == nullptr || q == nullptr || k == nullptr || v == nullptr ||
+        gate == nullptr || beta == nullptr || out == nullptr || batch <= 0 ||
+        batch > kBatchKernelMax || tokens <= 0 || heads <= 0 || key_heads <= 0 ||
+        heads % key_heads != 0 || key_dim <= 0 || value_dim <= 0 ||
+        qk_stride < key_heads * key_dim || v_stride < heads * value_dim ||
+        out_stride < heads * value_dim) {
+        return Status::Error;
+    }
+    StatePointers pointers{};
+    for (int index = 0; index < batch; ++index) {
+        pointers.state[index] = states[index];
+    }
+    const int blocks_per_head = (value_dim + kColumns - 1) / kColumns;
+    const dim3 grid(static_cast<unsigned>(blocks_per_head),
+                    static_cast<unsigned>(heads),
+                    static_cast<unsigned>(batch));
+    gdn_scan_batch_kernel<<<grid, kBlockThreads>>>(
+        pointers, q, k, v, gate, beta, tokens, heads, key_heads, key_dim,
+        value_dim, qk_stride, v_stride, out_stride, out);
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda
