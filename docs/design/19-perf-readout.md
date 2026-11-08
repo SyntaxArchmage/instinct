@@ -448,6 +448,18 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   不含两侧单请求 prefill 的 ~2.5× 差距，所以跨引擎的裸 req/s 比（~47%）不能读成
   调度收益。未决：speedup 的阈值、以及 llama 侧同一 burst 的波动是 slot 争用还是
   测量噪声，需要重复与 `-np` 扫描才能回答。
+- **llama.cpp batching leverage（2026-11-08，27B Q4_0，32 prompt / 32 new，cache
+  off，`-np N`，`-fa off -ctk f32 -ctv f32 -b/-ub 128 --cache-ram 0`）**：
+  n=1 单请求 57.1 tok/s；c=2/4/8 的 `speedup = N × serial / burst` 为
+  **1.49/1.92/2.19×**，aggregate **83.3/107.2/121.2 tok/s**，per-session
+  41.6/26.8/15.1 tok/s。同一 recipe 的 instinct batch tier 是
+  **1.05/1.13/1.27×**、aggregate **67.2/72.3/81.3 tok/s**；单请求 instinct
+  63.8 vs llama 57.1（1.12×），但 llama 的 continuous batching leverage 明显更高，
+  差距在 per-sequence attention/GDN core。`server_compare.py --concurrency 4
+  --max-new-tokens 32` 的 llama burst stream 与它自己的 sequential stream 不等
+  （batching 下的 near-tie 翻转），strict parity 会拒绝；这条读数是
+  throughput-only，不是 parity gate。下一步的 per-sequence core batching 就是要把
+  这个 leverage 补上。
 - concurrent leg（`server_bench.py`）已记录**排队分解 + 端到端延迟 + 吞吐**：27B/256-token/8 new/6 并发，
   `queue_ms` median 2.0 s、max 4.0 s，wall median 2.8 s，burst wall 4.8 s
   （1.25 req/s），`/stats` 峰值 queue_depth 5、active 恒为 1、`active > 1` 样本
