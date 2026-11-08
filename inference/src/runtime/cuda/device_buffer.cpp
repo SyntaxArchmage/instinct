@@ -69,9 +69,12 @@ bool DeviceBuffer::zero() {
     return cudaMemset(data_, 0, bytes_) == cudaSuccess;
 }
 
-bool DeviceBuffer::upload(const void* source, std::size_t bytes) {
+bool DeviceBuffer::upload(const void* source, std::size_t bytes, bool async) {
     if (!range_ok(source, bytes)) return false;
-    return cudaMemcpy(data_, source, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    return (async ? cudaMemcpyAsync(data_, source, bytes, cudaMemcpyHostToDevice,
+                                    nullptr)
+                  : cudaMemcpy(data_, source, bytes, cudaMemcpyHostToDevice)) ==
+           cudaSuccess;
 }
 
 bool DeviceBuffer::download(void* destination, std::size_t bytes) const {

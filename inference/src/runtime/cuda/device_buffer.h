@@ -3,7 +3,8 @@
 #include <cstddef>
 
 namespace instinct::runtime::cuda {
-// Owning device buffer for the synchronous CUDA bring-up. Internal until the
+// Owning device buffer on the legacy default stream: upload() drains the
+// stream, upload(..., async=true) enqueues (the source must outlive the copy). Internal until the
 // allocator/stream design is decided; kernels only receive raw device pointers.
 // Move-only; copies use the legacy default stream.
 class DeviceBuffer {
@@ -31,7 +32,10 @@ public:
     // least `bytes`.
     bool copy_range_from(const DeviceBuffer& source, std::size_t source_offset,
                          std::size_t bytes);
-    bool upload(const void* source, std::size_t bytes);
+    // Host-to-device copy on the legacy default stream. `async` enqueues it
+    // instead of draining the stream; the source must then stay valid until
+    // the stream reaches the copy.
+    bool upload(const void* source, std::size_t bytes, bool async = false);
     bool download(void* destination, std::size_t bytes) const;
     void* data() { return data_; }
     const void* data() const { return data_; }

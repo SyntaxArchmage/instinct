@@ -36,9 +36,11 @@ benchmark）已完成；本 loop 进入
      projection/GDN core/attention core/output projection/KV scatter 已全部
      group 化并 bitwise。int8 WMMA 已试过并否决（per-32 Q4_0 scale 下
      staging-bound，慢 4×）；Q5_K 已统一到 dp4a（B=8 的 ssm_out 快 2.5×，
-     lane decode path 删除）。下一步按收益顺序：① Q6_K lm_head（0.87 TB/s，
-     46% HBM）；② dp4a full tile 的 latency tiling（B=8 约 30% HBM）；
-     ③ micro：rope 常驻表、split grid flatten。每轮只做其中一块的 0→1。
+     lane decode path 删除）；rope 表 upload 已改为 enqueued（c=8 +5.5%，仍有
+     常量 position 表的 OPEN）。下一步按收益顺序：① split grid flatten；②
+     prefill 的 tensor-core/MMQ 原型（Phase 2 的 hypothesis）；③ dp4a full
+     tile 的 latency tiling（Rows/unroll/WMMA 已试且无收益）。Q6_K lm_head 按
+     [13] 已否决两条替代路径，不再投入。每轮只做其中一块的 0→1。
 2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache；KV 先 f16
    再 q8；长上下文 flash-decoding/split-KV。
 3. **Phase 3** — decode kernel roofline + CUDA graph/layer fusion。

@@ -49,6 +49,10 @@ struct DeviceAttentionWorkspace {
     runtime::cuda::DeviceBuffer attn;
     runtime::cuda::DeviceBuffer cos_table;
     runtime::cuda::DeviceBuffer sin_table;
+    // Staging for the enqueued table uploads over the reserved rows; it is
+    // overwritten only by a later rebuild, after the previous chain's sync.
+    std::vector<float> cos_host;
+    std::vector<float> sin_host;
     // Decode split-KV online-softmax partials; grow-only scratch.
     runtime::cuda::DeviceBuffer split_partials;
     // Cache key for the rope tables shared across layers: the positions the

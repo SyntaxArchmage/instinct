@@ -52,18 +52,25 @@ kc::Status ensure_rope_tables(DeviceAttentionWorkspace* workspace,
         workspace->rope_rot == rot && workspace->rope_freq_base == freq_base;
     if (cached) return kc::Status::Ok;
     std::vector<float> inv_freq(static_cast<std::size_t>(half_rot));
-    std::vector<float> cos_table(static_cast<std::size_t>(count) * half_rot);
-    std::vector<float> sin_table(cos_table.size());
     instinct::kernel::rope_inv_freq(rot, freq_base, inv_freq.data());
     for (int row = 0; row < count; ++row) {
         instinct::kernel::rope_tables(
             inv_freq.data(), rot, positions[row],
-            cos_table.data() + static_cast<std::size_t>(row) * half_rot,
-            sin_table.data() + static_cast<std::size_t>(row) * half_rot);
+            workspace->cos_host.data() +
+                static_cast<std::size_t>(row) * half_rot,
+            workspace->sin_host.data() +
+                static_cast<std::size_t>(row) * half_rot);
     }
-    const std::size_t table_bytes = cos_table.size() * sizeof(float);
-    if (!workspace->cos_table.upload(cos_table.data(), table_bytes) ||
-        !workspace->sin_table.upload(sin_table.data(), table_bytes)) {
+    const std::size_t table_bytes =
+        static_cast<std::size_t>(count) * half_rot * sizeof(float);
+    // The staging vectors are workspace members. Each rebuild happens on the
+    // first attention layer of a DeferSync chain, whose finish drains the
+    // stream, so a later rebuild cannot overwrite staging still being read by
+    // an enqueued copy.
+    if (!workspace->cos_table.upload(workspace->cos_host.data(), table_bytes,
+                                     /*async=*/true) ||
+        !workspace->sin_table.upload(workspace->sin_host.data(), table_bytes,
+                                     /*async=*/true)) {
         return kc::Status::Error;
     }
     workspace->rope_positions.assign(positions, positions + count);
@@ -179,6 +186,8 @@ bool DeviceAttentionWorkspace::reserve(int seq, int hidden, int q_dim, int half_
         if (!cos_table.reserve(table_bytes) || !sin_table.reserve(table_bytes)) {
             return false;
         }
+        cos_host.resize(static_cast<std::size_t>(seq) * half_rot);
+        sin_host.resize(cos_host.size());
     }
     return true;
 }
