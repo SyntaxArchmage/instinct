@@ -129,7 +129,7 @@ bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,
                     &states[index]->layers[layer].attention;
             }
             status = attention_core_batch(
-                config_, *layers_[layer].attention, qg, k_batch, v_batch,
+                config_, *layers_[layer].attention, rope_, qg, k_batch, v_batch,
                 attention_states.data(), scratch->pasts.data(), batch,
                 &scratch->attention_workspace);
             if (status != kc::Status::Ok) {

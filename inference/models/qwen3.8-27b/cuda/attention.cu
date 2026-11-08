@@ -20,6 +20,7 @@
 
 namespace instinct::models::qwen38::cuda {
 namespace kc = instinct::kernel::cuda;
+using detail::fail;
 using detail::reject;
 
 namespace {
@@ -38,55 +39,13 @@ int decode_splits(int total) {
 // attention partition at the same depth to stay bitwise.
 bool uses_split_decode(int total) { return total >= kDecodeSplitMinKeys; }
 
-// Build and upload the [count, rot/2] rope tables for `positions`, reusing the
-// previous upload when the same positions were the last ones.
-kc::Status ensure_rope_tables(DeviceAttentionWorkspace* workspace,
-                              const int* positions, int count, int rot,
-                              float freq_base) {
-    if (rot <= 0) return kc::Status::Ok;
-    const int half_rot = rot / 2;
-    const bool cached =
-        workspace->rope_positions.size() == static_cast<std::size_t>(count) &&
-        std::equal(workspace->rope_positions.begin(),
-                   workspace->rope_positions.end(), positions) &&
-        workspace->rope_rot == rot && workspace->rope_freq_base == freq_base;
-    if (cached) return kc::Status::Ok;
-    std::vector<float> inv_freq(static_cast<std::size_t>(half_rot));
-    instinct::kernel::rope_inv_freq(rot, freq_base, inv_freq.data());
-    for (int row = 0; row < count; ++row) {
-        instinct::kernel::rope_tables(
-            inv_freq.data(), rot, positions[row],
-            workspace->cos_host.data() +
-                static_cast<std::size_t>(row) * half_rot,
-            workspace->sin_host.data() +
-                static_cast<std::size_t>(row) * half_rot);
-    }
-    const std::size_t table_bytes =
-        static_cast<std::size_t>(count) * half_rot * sizeof(float);
-    // The staging vectors are workspace members. Each rebuild happens on the
-    // first attention layer of a DeferSync chain, whose finish drains the
-    // stream, so a later rebuild cannot overwrite staging still being read by
-    // an enqueued copy.
-    if (!workspace->cos_table.upload(workspace->cos_host.data(), table_bytes,
-                                     /*async=*/true) ||
-        !workspace->sin_table.upload(workspace->sin_host.data(), table_bytes,
-                                     /*async=*/true)) {
-        return kc::Status::Error;
-    }
-    workspace->rope_positions.assign(positions, positions + count);
-    workspace->rope_rot = rot;
-    workspace->rope_freq_base = freq_base;
-    return kc::Status::Ok;
-}
 
-// q/k RMS norm and RoPE for `rows` tokens: qg is [rows, heads, 2*head_dim], k
-// rows are [rows, kv_heads, head_dim] and are normalized in place, and q_out
-// receives [rows, heads, head_dim].
-kc::Status attention_qk_rope(const DeviceAttentionWeights& weights,
+// q/k RMS norm for `rows` tokens: qg is [rows, heads, 2*head_dim], k rows are
+// [rows, kv_heads, head_dim] and are normalized in place, and q_out receives
+// [rows, heads, head_dim].
+kc::Status attention_qk_norm(const DeviceAttentionWeights& weights,
                              const float* qg, float* k, float* q_out, int rows,
-                             int heads, int kv_heads, int head_dim, int rot,
-                             float eps, const float* cos_table,
-                             const float* sin_table) {
+                             int heads, int kv_heads, int head_dim, float eps) {
     kc::Status status = kc::rms_norm_strided(
         qg, static_cast<const float*>(weights.q_norm.data()), rows * heads,
         head_dim, 2 * head_dim, head_dim, eps, q_out);
@@ -94,15 +53,39 @@ kc::Status attention_qk_rope(const DeviceAttentionWeights& weights,
         status = kc::rms_norm(k, static_cast<const float*>(weights.k_norm.data()),
                               rows * kv_heads, head_dim, eps, k);
     }
-    if (status == kc::Status::Ok) {
-        status = kc::rope(q_out, rows, heads, head_dim, rot, cos_table, sin_table);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::rope(k, rows, kv_heads, head_dim, rot, cos_table, sin_table);
-    }
     return status;
 }
 }  // namespace
+
+bool upload_rope_tables(const Config& config, DeviceRopeTables* tables,
+                        std::string* error) {
+    const int rot = static_cast<int>(config.rope_dimension_count);
+    const int context = static_cast<int>(config.context_length);
+    if (tables == nullptr) return fail(error, "invalid rope table target");
+    if (rot < 0 || rot % 2 != 0) return fail(error, "invalid rope dimension");
+    if (context <= 0) return fail(error, "invalid context length");
+    tables->rot = rot;
+    if (rot == 0) return true;
+    const int half_rot = rot / 2;
+    std::vector<float> inv_freq(static_cast<std::size_t>(half_rot));
+    std::vector<float> cos_table(static_cast<std::size_t>(context) * half_rot);
+    std::vector<float> sin_table(cos_table.size());
+    instinct::kernel::rope_inv_freq(rot, config.rope_freq_base, inv_freq.data());
+    for (int position = 0; position < context; ++position) {
+        instinct::kernel::rope_tables(
+            inv_freq.data(), rot, position,
+            cos_table.data() + static_cast<std::size_t>(position) * half_rot,
+            sin_table.data() + static_cast<std::size_t>(position) * half_rot);
+    }
+    const std::size_t table_bytes = cos_table.size() * sizeof(float);
+    if (!tables->cos.allocate(table_bytes) ||
+        !tables->cos.upload(cos_table.data(), table_bytes) ||
+        !tables->sin.allocate(table_bytes) ||
+        !tables->sin.upload(sin_table.data(), table_bytes)) {
+        return fail(error, "cannot upload rope tables");
+    }
+    return true;
+}
 
 std::optional<DeviceAttentionWeights> upload_attention_weights(
     const Config& config, const FullAttentionWeights& weights, std::string* error) {
@@ -171,25 +154,13 @@ bool DeviceAttentionState::reserve(int total, int kv_dim, int past) {
     return true;
 }
 
-bool DeviceAttentionWorkspace::reserve(int seq, int hidden, int q_dim, int half_rot) {
-    if (seq <= 0 || hidden <= 0 || q_dim <= 0 || half_rot < 0) return false;
+bool DeviceAttentionWorkspace::reserve(int seq, int hidden, int q_dim) {
+    if (seq <= 0 || hidden <= 0 || q_dim <= 0) return false;
     const std::size_t hidden_bytes =
         static_cast<std::size_t>(seq) * hidden * sizeof(float);
     const std::size_t q_bytes = static_cast<std::size_t>(seq) * q_dim * sizeof(float);
-    if (!normed.reserve(hidden_bytes) || !qg.reserve(2 * q_bytes) ||
-        !q.reserve(q_bytes) || !attn.reserve(q_bytes)) {
-        return false;
-    }
-    if (half_rot > 0) {
-        const std::size_t table_bytes =
-            static_cast<std::size_t>(seq) * half_rot * sizeof(float);
-        if (!cos_table.reserve(table_bytes) || !sin_table.reserve(table_bytes)) {
-            return false;
-        }
-        cos_host.resize(static_cast<std::size_t>(seq) * half_rot);
-        sin_host.resize(cos_host.size());
-    }
-    return true;
+    return normed.reserve(hidden_bytes) && qg.reserve(2 * q_bytes) &&
+           q.reserve(q_bytes) && attn.reserve(q_bytes);
 }
 
 kc::Status attention_project(const Config& config,
@@ -201,13 +172,9 @@ kc::Status attention_project(const Config& config,
         return kc::Status::Error;
     }
     const auto shape = attention_geometry(config);
-    const int rot = static_cast<int>(config.rope_dimension_count);
-    if (!shape || rot < 0 || rot > shape->key_length || rot % 2 != 0) {
-        return kc::Status::Error;
-    }
+    if (!shape) return kc::Status::Error;
     const AttentionGeometry& dims = *shape;
-    const int half_rot = rot / 2;
-    if (!workspace->reserve(seq, dims.hidden, dims.q_dim, half_rot)) {
+    if (!workspace->reserve(seq, dims.hidden, dims.q_dim)) {
         return kc::Status::Error;
     }
     float* normed = static_cast<float*>(workspace->normed.data());
@@ -243,7 +210,8 @@ kc::Status attention_project(const Config& config,
 }
 
 kc::Status attention_core(const Config& config,
-                          const DeviceAttentionWeights& weights, const float* qg,
+                          const DeviceAttentionWeights& weights,
+                          const DeviceRopeTables& rope, const float* qg,
                           int seq, int past, int position,
                           DeviceAttentionState* state,
                           DeviceAttentionWorkspace* workspace, float* attn) {
@@ -256,11 +224,11 @@ kc::Status attention_core(const Config& config,
     if (!shape || rot < 0 || rot > shape->key_length || rot % 2 != 0) {
         return kc::Status::Error;
     }
+    if (!rope.covers(rot)) return kc::Status::Error;
     const AttentionGeometry& dims = *shape;
-    const int half_rot = rot / 2;
     const int total = past + seq;
     const int rope_base = position >= 0 ? position : past;
-    if (!workspace->reserve(seq, dims.hidden, dims.q_dim, half_rot) ||
+    if (!workspace->reserve(seq, dims.hidden, dims.q_dim) ||
         !state->reserve(total, dims.kv_dim, past)) {
         return kc::Status::Error;
     }
@@ -277,25 +245,25 @@ kc::Status attention_core(const Config& config,
         }
     }
 
-    std::vector<int> positions(static_cast<std::size_t>(seq));
-    for (int t = 0; t < seq; ++t) {
-        positions[static_cast<std::size_t>(t)] = rope_base + t;
-    }
-    kc::Status status = ensure_rope_tables(workspace, positions.data(), seq, rot,
-                                           config.rope_freq_base);
-    if (status != kc::Status::Ok) return status;
-
     float* q = static_cast<float*>(workspace->q.data());
     float* k_cache = static_cast<float*>(state->k.data());
     float* v_cache = static_cast<float*>(state->v.data());
-    const float* cos_table = static_cast<const float*>(workspace->cos_table.data());
-    const float* sin_table = static_cast<const float*>(workspace->sin_table.data());
+    const float* cos_table = static_cast<const float*>(rope.cos.data());
+    const float* sin_table = static_cast<const float*>(rope.sin.data());
     float* k_new = k_cache + static_cast<std::size_t>(past) * dims.kv_dim;
 
     kc::DeferSync defer;
-    status = attention_qk_rope(weights, qg, k_new, q, seq, dims.heads,
-                               dims.kv_heads, dims.key_length, rot,
-                               config.rms_epsilon, cos_table, sin_table);
+    kc::Status status = attention_qk_norm(weights, qg, k_new, q, seq,
+                                          dims.heads, dims.kv_heads,
+                                          dims.key_length, config.rms_epsilon);
+    if (status == kc::Status::Ok) {
+        status = kc::rope_positioned(q, seq, dims.heads, dims.key_length, rot,
+                                     cos_table, sin_table, rope_base);
+    }
+    if (status == kc::Status::Ok) {
+        status = kc::rope_positioned(k_new, seq, dims.kv_heads, dims.key_length,
+                                     rot, cos_table, sin_table, rope_base);
+    }
     if (status == kc::Status::Ok) {
         status = split_decode
                      ? kc::attention_split(
@@ -316,7 +284,8 @@ kc::Status attention_core(const Config& config,
 
 kc::Status attention_core_batch(const Config& config,
                                 const DeviceAttentionWeights& weights,
-                                const float* qg, float* k, const float* v,
+                                const DeviceRopeTables& rope, const float* qg,
+                                float* k, const float* v,
                                 DeviceAttentionState* const* states,
                                 const int* positions, int batch,
                                 DeviceAttentionWorkspace* workspace) {
@@ -330,8 +299,8 @@ kc::Status attention_core_batch(const Config& config,
     if (!shape || rot < 0 || rot > shape->key_length || rot % 2 != 0) {
         return kc::Status::Error;
     }
+    if (!rope.covers(rot)) return kc::Status::Error;
     const AttentionGeometry& dims = *shape;
-    const int half_rot = rot / 2;
     int split_sequences = 0;
     int max_splits = 0;
     for (int index = 0; index < batch; ++index) {
@@ -345,7 +314,7 @@ kc::Status attention_core_batch(const Config& config,
             max_splits = std::max(max_splits, decode_splits(total));
         }
     }
-    if (!workspace->reserve(batch, dims.hidden, dims.q_dim, half_rot)) {
+    if (!workspace->reserve(batch, dims.hidden, dims.q_dim)) {
         return kc::Status::Error;
     }
     std::size_t split_stride = 0;
@@ -357,19 +326,30 @@ kc::Status attention_core_batch(const Config& config,
             return kc::Status::Error;
         }
     }
-    kc::Status status = ensure_rope_tables(workspace, positions, batch, rot,
-                                           config.rope_freq_base);
-    if (status != kc::Status::Ok) return status;
+    kc::RopeBatchPositions rope_positions{};
+    for (int index = 0; index < batch; ++index) {
+        rope_positions.value[index] = positions[index];
+    }
 
     float* q = static_cast<float*>(workspace->q.data());
     float* attn = static_cast<float*>(workspace->attn.data());
-    const float* cos_table = static_cast<const float*>(workspace->cos_table.data());
-    const float* sin_table = static_cast<const float*>(workspace->sin_table.data());
+    const float* cos_table = static_cast<const float*>(rope.cos.data());
+    const float* sin_table = static_cast<const float*>(rope.sin.data());
 
     kc::DeferSync defer;
-    status = attention_qk_rope(weights, qg, k, q, batch, dims.heads, dims.kv_heads,
-                               dims.key_length, rot, config.rms_epsilon,
-                               cos_table, sin_table);
+    kc::Status status = attention_qk_norm(
+        weights, qg, k, q, batch, dims.heads, dims.kv_heads, dims.key_length,
+        config.rms_epsilon);
+    if (status == kc::Status::Ok) {
+        status = kc::rope_positioned_rows(q, batch, dims.heads,
+                                          dims.key_length, rot, cos_table,
+                                          sin_table, rope_positions);
+    }
+    if (status == kc::Status::Ok) {
+        status = kc::rope_positioned_rows(k, batch, dims.kv_heads,
+                                          dims.key_length, rot, cos_table,
+                                          sin_table, rope_positions);
+    }
     if (status != kc::Status::Ok) return defer.finish(status);
 
     float* partials = static_cast<float*>(workspace->split_partials.data());
@@ -463,7 +443,8 @@ kc::Status attention_out(const Config& config,
 }
 
 kc::Status full_attention_block(const Config& config,
-                                const DeviceAttentionWeights& weights, const float* x,
+                                const DeviceAttentionWeights& weights,
+                                const DeviceRopeTables& rope, const float* x,
                                 int seq, int past, DeviceAttentionState* state,
                                 DeviceAttentionWorkspace* workspace, float* out,
                                 int position) {
@@ -486,8 +467,8 @@ kc::Status full_attention_block(const Config& config,
                                           k_new, v_new);
     if (status != kc::Status::Ok) return status;
     status = attention_core(
-        config, weights, static_cast<const float*>(workspace->qg.data()), seq,
-        past, position, state, workspace,
+        config, weights, rope, static_cast<const float*>(workspace->qg.data()),
+        seq, past, position, state, workspace,
         static_cast<float*>(workspace->attn.data()));
     if (status != kc::Status::Ok) return status;
     return attention_out(config, weights,

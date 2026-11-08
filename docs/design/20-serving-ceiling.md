@@ -203,7 +203,8 @@ projection + per-seq core/out 在 block 和 full model 上都恢复 **bitwise**�
 （`gdn_project(seq=B)`）；GDN core 的 **conv1d + gdn_scan 一次 group kernel**
 （per-seq window/recurrent pointer 数组），L2/RMS 按 group 行批量；`ssm_out` 也按
 group 一次 `linear_residual`。MLP 批量。16 个 full-attention 层的 q/k/v projection
-也批量，q/k norm 与 RoPE 按 group 行一次完成（group 的 [B, half_rot] position 表），
+也批量，q/k norm 与 RoPE 按 group 行一次完成（absolute-position 常量表 + per-seq
+positions），
 attention 走 **multi-sequence 单 kernel**（grid `z=batch`，per-seq KV cache 与
 `kv_len`），total ≥ 64 的 split-KV sequence 走一次 **group split/combine launch**
 （per-seq splits/partials；split kernel 的 warp 网格按 Σ heads·splits 展平，
@@ -237,14 +238,13 @@ KV row append 现在是一层一次 scatter launch（`attention_kv_append`，per
 它是 Phase 2 KV pool 之前的临时 seam：f16/q8 KV 或 block table 到来时推广成带
 dtype/stride 的 generic `scatter_rows`，不要把 KV 形状写进 C ABI；
 readout 在 recipe 内持平（launch 数收益被 memcpy 的异步 enqueue 掩盖）。
-step 内最后一次 H2D（rope 表）也已改为 enqueued upload：staging 是 workspace
-成员，每次 rebuild 发生在某条 DeferSync chain 的首个 attention layer，chain
-结束时 stream 已 drain，因此下一次 rebuild 不会覆盖在飞的 copy；两个 tier 都走
-enqueued（pageable 源在 CUDA 上可能被 driver 先同步+staging，pinned staging 或
-device 端 table kernel 是后续）。readout c=2/4/8 2.27/2.70/3.29 →
-**2.31/2.72/3.47 req/s**（c=8 重复在 3.29–3.47）。下一轮：rope 常量 position 表
-（model-load 时按 absolute position 预生成，消掉 per-step rebuild；docs/08 仍有
-OPEN）、prefill 的 tensor-core/MMQ 原型。Q6_K lm_head 按 [13] 视为 dead end。
+rope 表改为 **model-load 时常量生成**：`[context_length, rot/2]` 的 f32 cos/sin
+（27B：262144×32，67 MB）一次 upload，kernel 按 absolute position 索引（serial
+传 base offset，batch 用 by-value `RopeBatchPositions` record）。per-step 的 host
+trig、rope table H2D 与 workspace table cache 全部删除；表与 layer/session 无关，
+不再是会话状态。readout c=2/4/8 **2.31/2.72/3.35–3.47 req/s**。下一轮：prefill 的
+tensor-core/MMQ 原型（Phase 2 的 hypothesis）；dp4a full tile 的 latency
+tiling（Rows/unroll/WMMA 已试且无收益）。Q6_K lm_head 按 [13] 视为 dead end。
 
 **nsys profile（2026-11-08，`--tier batch` 的 burst-8 server run）**：kernel 总时间
 的最大项是 **Q4_0 dp4a full tile `<Tokens=8, Rows=4>`（约 37%，11,696 次，avg

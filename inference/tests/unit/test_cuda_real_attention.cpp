@@ -59,6 +59,8 @@ void check_real_attention() {
     if (!weights) throw std::runtime_error("upload_attention_weights: " + error);
     instinct::models::qwen38::cuda::DeviceAttentionState state;
     instinct::models::qwen38::cuda::DeviceAttentionWorkspace workspace;
+    instinct::models::qwen38::cuda::DeviceRopeTables rope;
+    CHECK(instinct::models::qwen38::cuda::upload_rope_tables(*config, &rope));
     instinct::test::DeviceBuffer device_x;
     instinct::test::DeviceBuffer device_out;
     const std::size_t bytes = x.size() * sizeof(float);
@@ -66,8 +68,9 @@ void check_real_attention() {
     CHECK(device_out.allocate(bytes));
     CHECK(device_x.upload(x.data(), bytes));
     CHECK(instinct::models::qwen38::cuda::full_attention_block(
-              *config, *weights, static_cast<const float*>(device_x.data()), seq, 0,
-              &state, &workspace, static_cast<float*>(device_out.data())) ==
+              *config, *weights, rope,
+              static_cast<const float*>(device_x.data()), seq, 0, &state,
+              &workspace, static_cast<float*>(device_out.data())) ==
           instinct::kernel::cuda::Status::Ok);
     std::vector<float> actual(x.size());
     CHECK(device_out.download(actual.data(), bytes));
@@ -87,8 +90,9 @@ void check_real_attention() {
                                                    host_state, expected2.data());
     CHECK(device_x.upload(x2.data(), x2.size() * sizeof(float)));
     CHECK(instinct::models::qwen38::cuda::full_attention_block(
-              *config, *weights, static_cast<const float*>(device_x.data()), 1, seq,
-              &state, &workspace, static_cast<float*>(device_out.data())) ==
+              *config, *weights, rope,
+              static_cast<const float*>(device_x.data()), 1, seq, &state,
+              &workspace, static_cast<float*>(device_out.data())) ==
           instinct::kernel::cuda::Status::Ok);
     std::vector<float> actual2(x2.size());
     CHECK(device_out.download(actual2.data(), x2.size() * sizeof(float)));

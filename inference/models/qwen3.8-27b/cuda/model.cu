@@ -45,14 +45,15 @@ std::optional<DeviceLayerWeights> upload_layer_weights(const Config& config,
 // Attention/GDN block plus the SwiGLU MLP; `position` separates the RoPE
 // position from the KV cursor (see the host run_layer).
 kc::Status run_device_layer(const Config& config, const DeviceLayerWeights& weights,
-                            const float* x, int seq, int past, DeviceLayerState* state,
+                            const DeviceRopeTables& rope, const float* x, int seq,
+                            int past, DeviceLayerState* state,
                             DeviceAttentionWorkspace* attention_workspace,
                             DeviceGdnWorkspace* gdn_workspace,
                             DeviceMlpWorkspace* mlp_workspace, float* scratch,
                             float* out, int position = -1) {
     kc::Status status =
         weights.attention.has_value()
-            ? full_attention_block(config, *weights.attention, x, seq, past,
+            ? full_attention_block(config, *weights.attention, rope, x, seq, past,
                                    &state->attention, attention_workspace, scratch,
                                    position)
             : gdn_block(config, *weights.gdn, x, seq, past, &state->gdn, gdn_workspace,
@@ -116,6 +117,9 @@ std::optional<DeviceModel> DeviceModel::load(const loader::GgufModel& model,
     const int hidden = static_cast<int>(result.config_.embedding_length);
     const int vocab = static_cast<int>(result.config_.vocab_size);
     if (hidden <= 0 || vocab <= 0) return reject(error, "invalid model dimensions");
+    if (!upload_rope_tables(result.config_, &result.rope_, error)) {
+        return std::nullopt;
+    }
     if (!result.embedding_.upload(embedding->data, tensors->token_embd->type, vocab,
                                   hidden)) {
         return reject(error, "cannot upload embedding");
@@ -222,7 +226,8 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
 
     for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
         status = run_device_layer(
-            config_, layers_[layer], current, seq, state->length, &state->layers[layer],
+            config_, layers_[layer], rope_, current, seq, state->length,
+            &state->layers[layer],
             &state->attention_workspace, &state->gdn_workspace,
             &state->mlp_workspace, temporary, current);
         if (status != kc::Status::Ok) {
@@ -469,7 +474,8 @@ bool DeviceModel::mtp_decode(std::int32_t token, DeviceModelState* state, float*
     status = kc::linear(mtp_->eh_proj.data(), mtp_->eh_proj.type(), concat, 1, hidden,
                         2 * hidden, embedding);
     if (status != kc::Status::Ok) return failed_mtp("MTP eh_proj failed");
-    status = run_device_layer(config_, mtp_->block, embedding, 1, state->mtp_length,
+    status = run_device_layer(config_, mtp_->block, rope_, embedding, 1,
+                              state->mtp_length,
                               &state->mtp, &state->attention_workspace,
                               &state->gdn_workspace, &state->mlp_workspace, embedding,
                               embedding, state->length);

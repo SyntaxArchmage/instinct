@@ -357,11 +357,17 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   一个 `[seq, out_dim]` 数据 + 两个 `[out_dim]` 向量；新增 epilogue 若超出它要先改
   参数，而不是逐个加 ad-hoc 指针。
 - `rope(v, tokens, heads, head_dim, rot, cos_table, sin_table)`：in-place NeoX-style，
-  pair i 与 i+rot/2，tail 不变；cos/sin 是 device `[tokens, rot/2]`；rot=0 为 no-op；
-  当前 shim 只做 rotate，`rope_inv_freq`/`rope_tables` 仍在 host，cos/sin 由 host 按
-  chunk 生成并 upload，不做 device table cache。同步返回。`test_cuda_rope` 与 CPU
-  `apply_rope` 对比（atol/rtol 1e-6），并测多 block / partial block 与 invalid
-  arguments。
+  pair i 与 i+rot/2，tail 不变；cos/sin 是 device `[tokens, rot/2]` per-call 表；
+  rot=0 为 no-op。等价于 `rope_positioned(..., first_position=0)`。
+  **2026-11-08 起的生产路径**是 absolute-position 变体：
+  `rope_positioned(..., first_position)` 用 `first_position+t` 索引常量表，
+  `rope_positioned_rows(..., RopeBatchPositions)` 用 per-token position（by-value
+  kernel record）。常量表由 model load 时按 `context_length` 生成一次
+  （`[context, rot/2]` f32，与 host `rope_tables` 同一函数 → 与旧 per-call 表逐位
+  一致；27B 67 MB，单线程 build 实测 ~0.1 s；可并行化到 ~10 ms），per-step 的 host
+trig/H2D 全部删除。同步返回。
+  `test_cuda_rope` 与 CPU `apply_rope` 对比（atol/rtol 1e-6），并测多 block /
+  partial block 与 invalid arguments。
 - `attention(...)`：causal GQA，warp-per-(query, head)，online softmax；shape/position
   contract 见 `attention.h`。prefill（`q_len>1`）与浅层 decode（`total<64`）用它；
   `total>=64` 的 decode 走 `attention_split`。dense device KV cache 见 §10 的
@@ -567,8 +573,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   的 partials 由 block workspace 提供；warp-per-(query, head) 不复用 K/V：prefill 的
   K/V 读取量随 q tile 放大。
 - device block composition 的 sync 代价：`DeviceModel::forward` 用外层 `DeferSync`
-  把整个 forward 收敛为一次 stream sync；仍有一次 token H2D、每 chunk 一次 rope
-  table H2D 与 logits D2H。stream policy 仍 OPEN。
+  把整个 forward 收敛为一次 stream sync；仍有一次 token H2D 与 logits D2H
+  （rope 常量表只在 model load upload 一次）。stream policy 仍 OPEN。
 
 ## Rejected alternatives
 
@@ -609,10 +615,6 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   linear/MMQ 之后，且会改变浮点结合顺序、需重跑 `test_cuda_gdn_step` 的 atol/rtol。
   conv1d 的 token 并行是独立且更简单的改动。elementwise `softplus_affine` shim 仅
   保留为通用 op（GDN 已用 linear epilogue）。
-- RoPE table 的跨 forward cache/ownership：当前每个 chunk 生成一次 cos/sin，并在
-  该 chunk 的 16 个 full-attention layer 间复用，decode 每 token `past` 变化仍会重新
-  生成；按 `context_length` 预生成整表 + offset 寻址，以及 table 与 stream/context
-  的 ownership（当前依赖单 default stream、单 session 串行 forward）仍 OPEN。
 - strided shim（`rms_norm_strided` / `sigmoid_mul_strided` / `gdn_scan`）与已决定的
   contiguous `ik_*` ABI 的映射：ABI 落地时加 view/stride，还是 block 侧 compact。
 - attention/gdn_step/gdn_scan 的 C ABI 形状：CPU attention 需要 kv_len scratch、

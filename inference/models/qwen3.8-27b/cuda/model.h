@@ -168,6 +168,8 @@ private:
     DeviceModel() = default;
 
     Config config_;
+    // Constant absolute-position rope tables shared by every layer/session.
+    DeviceRopeTables rope_;
     runtime::cuda::DeviceMatrix embedding_;
     runtime::cuda::DeviceMatrix output_;
     runtime::cuda::DeviceBuffer output_norm_;

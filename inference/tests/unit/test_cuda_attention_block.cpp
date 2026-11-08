@@ -42,6 +42,8 @@ void check_attention_block() {
     CHECK(weights.has_value());
     instinct::models::qwen38::cuda::DeviceAttentionState state;
     instinct::models::qwen38::cuda::DeviceAttentionWorkspace workspace;
+    instinct::models::qwen38::cuda::DeviceRopeTables rope;
+    CHECK(instinct::models::qwen38::cuda::upload_rope_tables(config, &rope));
     instinct::test::DeviceBuffer device_x;
     instinct::test::DeviceBuffer device_out;
     constexpr int kMaxTokens = 64;
@@ -61,8 +63,9 @@ void check_attention_block() {
         float* out = alias ? static_cast<float*>(device_x.data())
                            : static_cast<float*>(device_out.data());
         CHECK(instinct::models::qwen38::cuda::full_attention_block(
-                  config, *weights, static_cast<const float*>(device_x.data()), seq,
-                  past, &state, &workspace, out, position) ==
+                  config, *weights, rope,
+                  static_cast<const float*>(device_x.data()), seq, past, &state,
+                  &workspace, out, position) ==
               instinct::kernel::cuda::Status::Ok);
         std::vector<float> actual(x.size());
         if (alias) {
@@ -113,20 +116,23 @@ void check_attention_block() {
     CHECK(!instinct::models::qwen38::cuda::upload_attention_weights(config, missing,
                                                                     &error));
     CHECK(instinct::models::qwen38::cuda::full_attention_block(
-              config, *weights, nullptr, 1, 6, &state, &workspace,
+              config, *weights, rope, nullptr, 1, 6, &state, &workspace,
               static_cast<float*>(device_out.data())) ==
           instinct::kernel::cuda::Status::Error);
     CHECK(instinct::models::qwen38::cuda::full_attention_block(
-              config, *weights, static_cast<const float*>(device_x.data()), 1, -1,
+              config, *weights, rope,
+              static_cast<const float*>(device_x.data()), 1, -1,
               &state, &workspace, static_cast<float*>(device_out.data())) ==
           instinct::kernel::cuda::Status::Error);
     CHECK(instinct::models::qwen38::cuda::full_attention_block(
-              config, *weights, static_cast<const float*>(device_x.data()), 1, 6,
-              nullptr, &workspace, static_cast<float*>(device_out.data())) ==
+              config, *weights, rope,
+              static_cast<const float*>(device_x.data()), 1, 6, nullptr,
+              &workspace, static_cast<float*>(device_out.data())) ==
           instinct::kernel::cuda::Status::Error);
     CHECK(instinct::models::qwen38::cuda::full_attention_block(
-              config, *weights, static_cast<const float*>(device_x.data()), 1, 6,
-              &state, nullptr, static_cast<float*>(device_out.data())) ==
+              config, *weights, rope,
+              static_cast<const float*>(device_x.data()), 1, 6, &state,
+              nullptr, static_cast<float*>(device_out.data())) ==
           instinct::kernel::cuda::Status::Error);
 }
 }  // namespace

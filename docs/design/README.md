@@ -32,7 +32,7 @@
 
 - CUDA backend 的 allocator/stream、weight streaming 与 `DeferSync` stream ownership（见 08）？
 - CUDA kernel 模块的 q8 workspace ownership/生命周期，以及随 CUDA graph capture 的迁移（见 08）？
-- CUDA attention 的 prefill K/V 复用、GDN token-serial prefill 与 RoPE table
+- CUDA attention 的 prefill K/V 复用与 GDN token-serial prefill
   cross-forward cache（见 08）？
 - attention/gdn_step 的 C ABI 形状（见 08）？
 - strided CUDA shim 与 contiguous C ABI 的映射（见 08）？

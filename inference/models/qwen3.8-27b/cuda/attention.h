@@ -39,29 +39,35 @@ struct DeviceAttentionState {
     bool reserve(int total, int kv_dim, int past);
 };
 
-// Reusable per-call buffers. The rope table cache is cross-call state owned by
-// this workspace; it assumes a single default stream and a single session
-// driving forward at a time.
+// Constant absolute-position rope tables, [context_length, rot/2], built once
+// at model load. Shared by every layer and session of the model.
+struct DeviceRopeTables {
+    runtime::cuda::DeviceBuffer cos;
+    runtime::cuda::DeviceBuffer sin;
+    int rot = 0;
+
+    // True when the tables cover `rope_dim` (rot 0 is a no-op).
+    bool covers(int rope_dim) const {
+        return rope_dim == 0 ||
+               (rot == rope_dim && cos.data() != nullptr &&
+                sin.data() != nullptr);
+    }
+};
+
+bool upload_rope_tables(const Config& config, DeviceRopeTables* tables,
+                        std::string* error = nullptr);
+
+// Reusable per-call buffers. Assumes a single default stream and a single
+// session driving forward at a time.
 struct DeviceAttentionWorkspace {
     runtime::cuda::DeviceBuffer normed;
     runtime::cuda::DeviceBuffer qg;
     runtime::cuda::DeviceBuffer q;
     runtime::cuda::DeviceBuffer attn;
-    runtime::cuda::DeviceBuffer cos_table;
-    runtime::cuda::DeviceBuffer sin_table;
-    // Staging for the enqueued table uploads over the reserved rows; it is
-    // overwritten only by a later rebuild, after the previous chain's sync.
-    std::vector<float> cos_host;
-    std::vector<float> sin_host;
     // Decode split-KV online-softmax partials; grow-only scratch.
     runtime::cuda::DeviceBuffer split_partials;
-    // Cache key for the rope tables shared across layers: the positions the
-    // tables were built for.
-    std::vector<int> rope_positions;
-    int rope_rot = 0;
-    float rope_freq_base = 0.0f;
 
-    bool reserve(int seq, int hidden, int q_dim, int half_rot);
+    bool reserve(int seq, int hidden, int q_dim);
 };
 
 // Row-wise projections: pre-norm + wq/wk/wv over `seq` rows. The projected qg
@@ -77,7 +83,8 @@ instinct::kernel::cuda::Status attention_project(
 // [seq, q_dim].
 instinct::kernel::cuda::Status attention_core(
     const Config& config, const DeviceAttentionWeights& weights,
-    const float* qg, int seq, int past, int position, DeviceAttentionState* state,
+    const DeviceRopeTables& rope, const float* qg, int seq, int past,
+    int position, DeviceAttentionState* state,
     DeviceAttentionWorkspace* workspace, float* attn);
 
 // Group core for a decode step: q/k norm and RoPE over the group rows, one
@@ -88,9 +95,10 @@ instinct::kernel::cuda::Status attention_core(
 // workspace->attn [batch, q_dim]. Each sequence uses the same attention path
 // its serial core would, so batch and serial stay bitwise.
 instinct::kernel::cuda::Status attention_core_batch(
-    const Config& config, const DeviceAttentionWeights& weights, const float* qg,
-    float* k, const float* v, DeviceAttentionState* const* states,
-    const int* positions, int batch, DeviceAttentionWorkspace* workspace);
+    const Config& config, const DeviceAttentionWeights& weights,
+    const DeviceRopeTables& rope, const float* qg, float* k, const float* v,
+    DeviceAttentionState* const* states, const int* positions, int batch,
+    DeviceAttentionWorkspace* workspace);
 
 // Output projection + residual: [seq, q_dim] -> [seq, hidden], adding x.
 instinct::kernel::cuda::Status attention_out(
@@ -102,7 +110,8 @@ instinct::kernel::cuda::Status attention_out(
 // MTP draft cache can hold only draft tokens while keeping main-sequence
 // positions. Synchronous.
 instinct::kernel::cuda::Status full_attention_block(
-    const Config& config, const DeviceAttentionWeights& weights, const float* x,
-    int seq, int past, DeviceAttentionState* state,
-    DeviceAttentionWorkspace* workspace, float* out, int position = -1);
+    const Config& config, const DeviceAttentionWeights& weights,
+    const DeviceRopeTables& rope, const float* x, int seq, int past,
+    DeviceAttentionState* state, DeviceAttentionWorkspace* workspace, float* out,
+    int position = -1);
 }  // namespace instinct::models::qwen38::cuda
