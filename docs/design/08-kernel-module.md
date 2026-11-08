@@ -547,6 +547,19 @@ trig/H2D 全部删除。同步返回。
   device 分配的 KV cache 天然满足）。serving readout 分辨不出这个 kernel 收益：
   `deep` 的 decode 59.7 t/s、`deep-8k` 的 34.2 t/s 与之前同一噪声带（1K/8K 的 decode
   step 由 projection 主导），所以证据是本节的 kernel 台架 A/B。
+  **ring 深度不是杠杆（2026-11-09 实测）**：把上面的 double-buffer 泛化成 N 槽 ring
+  （prologue 预填 N-1 个 key、`__pipeline_wait_prior(N-2)`、用 ring cursor 替掉 buffer
+  swap）后逐档实测（idle GPU 1，同 session，pinned 行 32768/64/b8 unique）：已提交的
+  2 槽 1203.8/1203.9；3 槽 1261.4（110 regs → 4 CTAs/16 warps）；4 槽 1214.0（counter
+  cursor，109 regs）与 1229.5（modulo cursor，108 regs）；5 槽 1222.3（41,984 B/block
+  → 3 CTAs/12 warps）。每档都更慢，两个结构性原因：ring cursor 多占 ~13 registers
+  （96 → 108-110），96×128 的 5 CTAs（65,536/12,288）在 108-110 下掉到 4 CTAs；每加
+  一槽又把私有 tile 翻倍（4 槽 33,792 B/block，ncu 的 shared 上限只有 4 个 block，
+  5 个需要 168,960 B）。决定性的对照是把 3 槽用 `__launch_bounds__(128, 5)` 压回
+  96 regs（8 B spill）恢复 5 CTAs/20 warps，仍是 1216.5（慢 1%）：这一行不是 1-key
+  lookahead 卡住的，加深度不换时间。别再试更深的 ring；下一步要么用 ncu 的
+  stall/issue 采样定位 ~2× issue bound 的真正原因，要么按 candidate-b 把 q 搬进 tile
+  换第 6 个 CTA（24 warps/SM），先测再改。
   **部署格的 real-weight parity（2026-11-09）**：上面那些 crossing 都是 pattern 数据，
   真实权重此前最深只到一层 seq=2 prefill 加 1 个 append/decode。
   `models.cuda_real_attention` 现在补上部署格本身：8 条 sequence、8191 行

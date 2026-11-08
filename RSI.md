@@ -61,7 +61,8 @@ benchmark）已完成；本 loop 进入
      1× K/V 的 co-residency 已由 unit-minor 映射落地（32K 1393.3 → 1355.6 µs），
      shared-memory staging 实测 +76% 否决；deep split 路径的 K/V prefetch 已改走
      per-warp 私有 cp.async shared tile（register 128 → 96、16 → 20 warps/SM，
-     32K/64/b8 unique 1355.0 → 1199.0 µs，-11.5%），见 08 §10。
+     32K/64/b8 unique 1355.0 → 1199.0 µs，-11.5%；ring 深度 3/4/5 槽实测为负，
+     等占用率下仍慢 1%），见 08 §10。
      alpha/beta 的合并与 split-K 见 08 §10 的剩余修法。Q6_K
      lm_head 按 [13] 已否决两条替代路径，不再投入。单 kernel 微优化在 serving
      readout 分辨不出时要补 A/B：serial 路径（B=1 decode/prefill）用 RSI_PERF
