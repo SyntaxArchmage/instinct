@@ -386,12 +386,34 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   B=8 39 → 25 µs/call，seq=32/64/128 40 → 26 µs/call；宽形状不变（见 §11 的
   gate-shape 表）。token 数不参与判定；校准范围是这张 27B 表和 H800，若
   prefill chunk 远大于 128 需要重测（`Rows=1` 的 block 数会超过一轮 wave）。
-  剩余修法：(1) model 层把 beta+alpha 合成一个 96-row 输出（一次 launch、一次
-  x pass）；beta 是 `Sigmoid`、alpha 是 `SoftplusAffine`，合成会超出上面
-  「epilogue 最多一个 `[seq, out_dim]` + 两个 `[out_dim]` 向量」的辅助载体约定，
-  需要 segmented epilogue 或分两次写回；(2) 到 bandwidth 下限还要 split-K +
-  归约。weight bytes 下限 94 MB/step ÷ 2 TB/s ≈ 47 µs/step；当前 2.4 ms/step，
-  差距在每 block 的 x-load 指令流（Rows=1 时 x:weight ≈ 8:1），不在带宽。
+  **行块归约（2026-11-09）**：`kRowSplitLanePath`（当前只有 F32Tile）且
+  out_dim ≤ `kNarrowRowMaxOutDim`（64）的 narrow-out 改走
+  `linear_row_split_kernel`——每个输出行一个 block（grid = out_dim × token
+  tiles），8 个 warp 把 5120 的 reduction 拆开（lane group stride 64），
+  每个 warp 用 `warp_sum` 把 8 个 unit group 折成 1 份 partial，shared
+  256 B，warp 0 每 token 加 8 份后写 epilogue（`store_epilogue` 与
+  warp tile 共用）。原 tile 在 out_dim=48 只有 6 个 block、每行一个 warp
+  串行归约，是 latency-bound；新 kernel 是 48 个 block × 8 warps = 384 warps
+  in flight（旧 tile 48 warps；48 blocks 约占 114 SM 的 42%，收益来自并发
+  warp 与短链，不是占满 SM）。实测 `[48, 5120]` F32：**25 → 11–12 µs/call
+  （2.1×，83–87 GB/s 仅按 weight bytes 计）**，seq=32/64/128 同步下降；
+  归约顺序变化只在 f32 tolerance 内（CPU reference 测试通过），
+  batch-vs-single 仍逐位（同一 kernel/顺序）。部署 readout（batch tier，
+  c=2/4/8）对比本节 pair 段的基线（2.44–2.57/2.97–2.98/3.90–3.91 req/s、
+  decode 69.8–70.0、prefill 342.5–344.5 t/s，两次 run 范围）：**后测
+  2.63/3.06/4.04 req/s、decode 70.8–71.0 t/s、prefill 347.4–348.3 t/s**
+  （两次独立 run 一致，三个并发档同向）。
+  剩余修法：(1) model 层把 beta+alpha 合成一个 96-row 输出；beta 是
+  `Sigmoid`、alpha 是 `SoftplusAffine`，合成会超出上面「epilogue 最多一个
+  `[seq, out_dim]` + 两个 `[out_dim]` 向量」的辅助载体约定，需要 segmented
+  epilogue 或分两次写回——`store_epilogue` 已是单点扩展处。注意合并本身只省
+  一次 launch，**不会减少 x-load**：要兑现“一次 x pass”必须让 row-split
+  kernel 带上 `Rows>1`（同一 lane 的一次 x load 服务多行），所以合并要把
+  `kNarrowRowMaxOutDim` 抬到 ≥96 并加 Rows 参数。(2) 到 bandwidth 下限还要压
+  x-load 指令流：Tokens=8 的 loop body 20 条 128-bit load 里 16 条是 x
+  （x:weight ≈ 8:1，一次 call 读 x ≈ 48×160 KB），weight bytes 下限
+  94 MB/step ÷ 2 TB/s ≈ 47 µs/step；行块归约后 96 calls ≈ 1.1–1.2 ms/step，
+  差距在 x-load 而非权重带宽。
 - `rope(v, tokens, heads, head_dim, rot, cos_table, sin_table)`：in-place NeoX-style，
   pair i 与 i+rot/2，tail 不变；cos/sin 是 device `[tokens, rot/2]` per-call 表；
   rot=0 为 no-op。等价于 `rope_positioned(..., first_position=0)`。

@@ -95,6 +95,33 @@ struct EpilogueArgs {
     const float* scale = nullptr;
 };
 
+// Applies the epilogue to one (token, row) result and stores it. The carrier's
+// semantics live here once; the warp tile and the narrow row-split kernel both
+// call it, so a new Epilogue kind cannot drift between the two paths.
+__device__ __forceinline__ void store_epilogue(float total, std::size_t index,
+                                               int row, EpilogueArgs epilogue,
+                                               float* y) {
+    float value = total;
+    switch (epilogue.kind) {
+        case Epilogue::None:
+            break;
+        case Epilogue::Residual:
+            value += epilogue.data[index];
+            break;
+        case Epilogue::SiluMul:
+            value *= silu_value(epilogue.data[index]);
+            break;
+        case Epilogue::Sigmoid:
+            value = sigmoid_value(value);
+            break;
+        case Epilogue::SoftplusAffine:
+            value = softplus_value(value + epilogue.bias[row]) *
+                    epilogue.scale[row];
+            break;
+    }
+    y[index] = value;
+}
+
 // Writes the epilogue for one warp's [Rows, Tokens] tile. Every lane calls it
 // because warp_sum is a shuffle reduction; only lane 0 stores.
 template <int Rows, int Tokens>
@@ -111,25 +138,7 @@ __device__ __forceinline__ void write_tile(const float (&sums)[Rows][Tokens], in
             if (lane == 0 && in_range) {
                 const std::size_t index =
                     static_cast<std::size_t>(first + t) * out_dim + row;
-                float value = total;
-                switch (epilogue.kind) {
-                    case Epilogue::None:
-                        break;
-                    case Epilogue::Residual:
-                        value += epilogue.data[index];
-                        break;
-                    case Epilogue::SiluMul:
-                        value *= silu_value(epilogue.data[index]);
-                        break;
-                    case Epilogue::Sigmoid:
-                        value = sigmoid_value(value);
-                        break;
-                    case Epilogue::SoftplusAffine:
-                        value = softplus_value(value + epilogue.bias[row]) *
-                                epilogue.scale[row];
-                        break;
-                }
-                y[index] = value;
+                store_epilogue(total, index, row, epilogue, y);
             }
         }
     }
@@ -480,9 +489,91 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
             epilogue, y);
 }
 
+// Row-split lane path: one block per output row with every warp splitting the
+// reduction. The warp-per-row tile leaves out_dim=48 with only six blocks and
+// one warp per row, so the row's 5120-element reduction is a serial latency
+// chain; this keeps the four-lane unit mapping but puts 8x the warps in flight.
+// The reduction order differs from the warp tile, so results move within the
+// f32 tolerance, not bitwise, against the old kernel; batch and single calls
+// use the same order and stay bitwise with each other.
+//
+// The path is a capability (a lane unit with the 32-element mapping), not a
+// shape: Q4_1 could use it too. The out_dim envelope is the measured one; the
+// planned 96-row beta+alpha merge must widen it AND add Rows>1 to actually cut
+// the x-load stream (one block per row re-reads the same x tile per row; the
+// 08 §10 entry records this).
+template <typename Unit>
+constexpr bool kRowSplitLanePath = std::is_same_v<Unit, F32Tile>;
+constexpr int kNarrowRowMaxOutDim = 64;
+
+template <typename Unit>
+constexpr bool row_split_lane_path(int out_dim) {
+    return kRowSplitLanePath<Unit> && out_dim <= kNarrowRowMaxOutDim;
+}
+
+template <typename Unit, int Tokens>
+__global__ void __launch_bounds__(kThreadsPerBlock)
+    linear_row_split_kernel(const std::uint8_t* __restrict__ weight,
+                            const float* __restrict__ x, int out_dim, int in_dim,
+                            EpilogueArgs epilogue, float* __restrict__ y) {
+    constexpr int kWarps = kThreadsPerBlock / 32;
+    const int row = static_cast<int>(blockIdx.x);
+    const int first = static_cast<int>(blockIdx.y) * Tokens;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane_in_unit = lane % kLinearLanesPerUnit;
+    const int unit_group = lane / kLinearLanesPerUnit;
+    const int units = in_dim / Unit::kSize;
+    const std::size_t row_bytes = static_cast<std::size_t>(units) * Unit::kBytes;
+    const std::uint8_t* row_base = weight + static_cast<std::size_t>(row) * row_bytes;
+    __shared__ float partial[kWarps][Tokens];
+    float sums[1][Tokens] = {};
+    // Out_dim=48 leaves each lane group only 2-3 unit iterations; the decode
+    // shapes (<=2 tokens) unroll a pair so the loop exposes two rounds of load
+    // latency instead of one. Wide token tiles already carry 20 loads per unit.
+#pragma unroll(Tokens <= 2 ? 2 : 1)
+    for (int unit_index = unit_group + kUnitsPerWarp * warp; unit_index < units;
+         unit_index += kUnitsPerWarp * kWarps) {
+        const std::size_t offset =
+            static_cast<std::size_t>(unit_index) * Unit::kSize +
+            Unit::kLaneStride * lane_in_unit;
+        accumulate_rows<Unit, Tokens, 1>(
+            row_base, row_bytes, 1, unit_index, lane_in_unit,
+            x + static_cast<std::size_t>(first) * in_dim + offset, in_dim, sums);
+    }
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        const float total = warp_sum(sums[0][t]);
+        if (lane == 0) partial[warp][t] = total;
+    }
+    __syncthreads();
+    // One thread per token combines the kWarps warp partials and writes the
+    // epilogue for (token, row).
+    if (warp == 0 && lane < Tokens) {
+        float total = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            total += partial[w][lane];
+        }
+        const std::size_t index =
+            static_cast<std::size_t>(first + lane) * out_dim + row;
+        store_epilogue(total, index, row, epilogue, y);
+    }
+}
+
 template <typename Unit, int Tokens, int Rows = 1>
 void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
                  int in_dim, EpilogueArgs epilogue, float* y) {
+    if constexpr (kRowSplitLanePath<Unit> && Rows == 1) {
+        if (row_split_lane_path<Unit>(out_dim)) {
+            linear_row_split_kernel<Unit, Tokens>
+                <<<dim3(static_cast<unsigned>(out_dim),
+                        static_cast<unsigned>(tokens / Tokens)), kThreadsPerBlock>>>(
+                    static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim,
+                    epilogue, y);
+            return;
+        }
+    }
     linear_warp_kernel<Unit, Tokens, Rows>
         <<<tile_grid<Tokens, Rows>(tokens, out_dim), kThreadsPerBlock>>>(
             static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim, epilogue,
