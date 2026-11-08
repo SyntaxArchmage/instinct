@@ -45,14 +45,15 @@ benchmark）已完成；本 loop 进入
      serving readout 见 20 Phase 1）。下一步按
      收益顺序：①（done）GDN alpha/beta 的 narrow-out_dim tile policy（08 §10 的
      `full_tile_rows`；serving readout 见 20 Phase 1）；② prefill 的
-     chunked/continuous 调度（token tile 已否决，见 08 §10(g)）；③ Phase 3 的
-     launch/fusion audit（burst-only
-     窗口量化 gap）；alpha/beta 的合并与 split-K 见 08 §10 的剩余修法。Q6_K
+     chunked/continuous 调度（token tile 已否决，见 08 §10(g)）；③（done）burst 窗口审计：
+     GPU idle 7.8%（kernel 间隙 ~4.1% + 每 step 一次 ~1.56 ms host gap），CUDA graph
+     上限 ~4%，已在 exit bar 内；alpha/beta 的合并与 split-K 见 08 §10 的剩余修法。Q6_K
      lm_head 按 [13] 已否决两条替代路径，不再投入。单 kernel 微优化在 serving
      readout 分辨不出时要补 A/B：serial 路径（B=1 decode/prefill）用 RSI_PERF
      的 standard tier；batch kernel 用 server `batch` tier + `test_cuda_gdn_step`/
      `test_cuda_attention` 台架（standard tier 对它是 vacuous）。欠账：上述
-     attention prefetch 与 GDN scan cache 各补 A/B，不把 readout 的“噪声内”当
+     attention prefetch 与 GDN scan cache 的 paired serving A/B（同 session、保存
+     run 目录；台架 A/B 已在 08 §10，不要重复），不把 readout 的“噪声内”当
      gate；每轮只补其中一项的 A/B。
 2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache（tensor-core
    见 08 §11：int8 mma.sync 已 deferred）；KV 先 f16 再 q8；长上下文

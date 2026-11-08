@@ -340,7 +340,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   T=16/32/64/128 为 0.178/0.300/0.573/1.106 ms（`<16,1>` 0.259/0.508/1.007/
   1.985），均慢于 8-token 同 T 的 §11 gate-shape 表；weight 读减半没有兑现，
   这条路径不在 weight-traffic bound（与 (c) 的 0.433 s、§10:202-206 的
-  0.418/0.399/0.444 vs 0.362 s 一致）。prefill 的下一步不在 token tile。
+  0.418/0.399/0.444 vs 0.362 s 一致）。microbench 的 5–7% 差值在单次 10-rep
+  harness 的波动内，T=16 的 +17% 与整模型原型才是明确信号；结论以整模型数字为准。
+  prefill 的下一步不在 token tile。
   decode 的 profile（128-token prompt，nsys，每 token，unroll 与 decode dp4a 之前）：Q4_0 linear 12.5 ms、Q5_K
   1.2、Q6_K lm_head 1.1、attention 1.1、rms_norm 0.9、F32 linear 0.8、GDN 0.6、Q4_1
   0.34、conv1d 0.14，合计约 18.6 ms kernel + 约 1.7 ms launch 间隙 ≈ 20.3 ms/token
@@ -710,7 +712,9 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
 - GDN state 的布局：`[heads, key_dim, value_dim]` 下，一个 warp 的每次 state
   load/store 跨 4 条 128B line（4 个 chunk lane 相距 key_dim 行）；ncu 显示 L1
   wavefront 数是限制资源（DRAM 1.4%）。临时变体改成 `[head][i2][column][chunk]`
-  后 wavefronts −36%，batch-8 23.5 → 18.7 µs、serial 32/128 token 96 → 79/299 µs；
+  后 wavefronts −36%，batch-8 ~24 → 18.7 µs、serial 32/128 token ~95 → 79/299 µs
+  （单次 kernel-only 变体，未过 state parity gate；基线以 §10 的 23.6–24.5 与
+  94.9/363.3 µs 为准）；
   但布局是 `gdn_step.h` 的 contract，要同时改两个 kernel、uncached 路径与
   CPU reference/test 的 state 比对，未做。另一个不改布局的方向：每 warp 一个
   chunk（state 128B 连续、k/q 全 broadcast），需要 4-warp shared reduction

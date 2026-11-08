@@ -280,8 +280,9 @@ prefill（seq=32）。逐项：
   1.5 ms 约减半（trace 未复读）。上面的 step 分解里 `gdn_scan_batch`（2.7 ms）经
   [08](08-kernel-module.md) §10 的两项机制（batch 与 serial 两个 kernel）按台架
   2.3× 外推为 ~1.2 ms/step。两处改动后的 batch-tier readout **2.46/2.85/3.72
-  req/s、decode 68.1 t/s、prefill 333 t/s**（分辨率约 ±3%，增量在带内；上一组
-  2.39–2.41/2.73–2.79/3.45–3.60、66 t/s、323 t/s）。
+  req/s、decode 68.1 t/s、prefill 333 t/s**（上一组 2.39–2.41/2.73–2.79/
+  3.45–3.60、66 t/s、323 t/s；与台架外推的 −2.25 ms/step（~6%）和 serial 的
+  ~2.8% 一致。单次 readout 未保存 run artifact，paired A/B 仍欠）。
 - **prefill 占 trace kernel time 约 28%**：10 个 32-token prefill 共约 0.90 s
   （Q4_0 `<8,4>` 的 gridY=4 部分 696 ms、Q5_K 79 ms、Q4_1 34 ms、F32 38 ms、
   lm_head 10 ms）。8-token tile 每次重读 weight（[08](08-kernel-module.md) §11
@@ -320,6 +321,16 @@ MMQ decision gate 见 [08](08-kernel-module.md) §11。
   4 个 8K session 或 2 个 32K session（以 block allocator/arena 实测为准）。
 
 ### Phase 3 — decode kernel roofline + Tier A 收尾
+
+**burst 窗口的 launch-gap 审计（2026-11-08，`var/perf/batch-tier-20261108.nsys-rep`
+的 c=8 段）**：24 个 B=8 step、0.99 s wall；kernel+memcpy 的 union busy 913 ms
+（92.2%），idle 76.8 ms（7.8%）。idle 由两部分组成：(a) 25,234 个 kernel 间隙合计
+40.9 ms（median 1.4 µs、p90 2.05 µs，约 1.7 ms/step）；(b) 23 个 >1 ms 的空档，
+median 1.56 ms，恰好每 step 一个——step 边界的 sync/logits download/sampling，
+合计 35.9 ms。结论：**CUDA graph 这类 launch/fusion 最多回收 ~4% 的 decode wall**
+（(a) 部分），已在 Phase 3 的 <10–15% exit bar 之内；剩下的 (b) 是 host 侧 step
+记账，单独处理。CUPTI 开销会略微放大 kernel 间隙；审计用的是 attention prefetch /
+GDN cache 之前的 trace，kernel 数不变、间隙可能略高估。
 
 - `linear_q4_dp4a` 的 occupancy/指令路径、attention/GDN kernel、CUDA graph + PDL +
   per-layer/epilogue fusion 一起推进。
