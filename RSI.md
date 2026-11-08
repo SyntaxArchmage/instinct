@@ -45,6 +45,26 @@ A/B 与 baseline/gate 调优。两边都用 [19](docs/design/19-perf-readout.md)
 
 然后严格执行：
 
+0. **Round lock（防重叠）**：tick 可能在上轮还没收尾时到达；此时不能开始新 task。
+   在选 task 前先运行：
+
+       python3 scripts/loop_lock.py check
+
+   - 退出码 0：存在未过期的 round。**不要选新 task**；把脚本打印的 task 当作本轮
+     target 继续（先看 `git status` / `git diff` 里未提交的进度）。如果该 task 已经
+     commit 且 working tree clean，说明上一轮只是忘了 clear：清掉 lock 并报告完成。
+   - 退出码 1：没有 active round，按 A/B 正常选路。
+   - 选定 task 后立刻写入 lock（如果本轮是 resume，不要重写）：
+
+         python3 scripts/loop_lock.py start --focus "<focus>" --task "<one-line task>"
+
+   - E 节正常收尾（commit/push 或按停止条件报告）后清除：
+
+         python3 scripts/loop_lock.py clear
+
+   - 只有在本轮被上下文/工具异常打断、没走到 E 时保留 lock；下一 tick 会优先 resume
+     同一 task。lock 超过 60 min 会被 `check` 当 stale 清掉，避免永久卡住。
+
 A. 分支选择（先看有没有 --focus）
 developer 可以在 prompt 里带一个 focus，替换默认的选路目标。`--focus=X`、`--focus X`、
 `--focus on X` 都读作「focus 是 X」，例如：
@@ -104,6 +124,8 @@ E. 收尾（每轮都做）
   有 `--focus` 时 commit message 加一行 `Focus: <focus>`。
 - 失败或未通过验证：不 commit，输出阻塞点。不要 `git reset --hard` 或 `git checkout -- .`
   去「恢复 clean」：working tree 里可能有 developer 未提交的工作，丢弃它不在 loop 授权内。
+- 正常收尾后运行 `python3 scripts/loop_lock.py clear`（commit/push 成功，或按停止条件
+  报告阻塞点；只有被上下文/工具异常打断、没走到本节时才保留 lock 给下一 tick resume）。
 
 F. 输出（简短）
 - 本轮选了什么、为什么是 0→1（focus 分支说明它如何落实 focus）
