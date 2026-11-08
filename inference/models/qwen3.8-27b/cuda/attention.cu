@@ -24,12 +24,13 @@ using detail::fail;
 using detail::reject;
 
 namespace {
-// H800-tuned: decode at depth splits the KV range so each warp owns at most
-// ~128 keys. The thresholds are a one-off smoke choice; adaptive splits are
-// tracked in the design OPEN.
+// Decode at depth splits the KV range across warps. The ladder is H800-measured
+// (27B group harness; numbers and thresholds live in 08 §10).
 constexpr int kDecodeSplitMinKeys = 64;
 
 int decode_splits(int total) {
+    if (total >= 8192) return 64;
+    if (total >= 2048) return 32;
     if (total >= 1024) return 16;
     if (total >= 256) return 8;
     return 4;

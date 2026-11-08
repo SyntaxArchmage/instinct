@@ -343,6 +343,13 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   0.418/0.399/0.444 vs 0.362 s 的结论一致）。microbench 的 5–7% 差值在单次
   10-rep harness 的波动内，T=16 的 +17% 与整模型原型才是明确信号；token width
   不再单独尝试，prefill 的下一步不在 token tile。
+  (h) KV cache f16（2026-11-08）：把 `DeviceAttentionState` 改存 half 后，在当时的
+  split 配置下（32/256 non-split、4096/32768 splits=16）台架从
+  11.8/71.4/287.8/2168.7 µs 变成 17.4/119.6/278.7/2931 µs——短上下文因每元素多一条
+  half→float 转换而变慢，4K 略快 3%，32K 反而慢 35%；没有在 split 32/64 档位重测。
+  结论：现 attention 是 instruction/latency-bound（f32 也只跑到 ~1 TB/s），KV 字节
+  减半不能自动换来时间；要拿 f16 的容量收益，先做 half2 加载/FMA 的 per-key 路径，
+  再和 q8 一起按同一台架重测。
   decode 的 profile（128-token prompt，nsys，每 token，unroll 与 decode dp4a 之前）：Q4_0 linear 12.5 ms、Q5_K
   1.2、Q6_K lm_head 1.1、attention 1.1、rms_norm 0.9、F32 linear 0.8、GDN 0.6、Q4_1
   0.34、conv1d 0.14，合计约 18.6 ms kernel + 约 1.7 ms launch 间隙 ≈ 20.3 ms/token
@@ -424,9 +431,26 @@ trig/H2D 全部删除。同步返回。
   combine kernel 用
   全局 max 重标定后写出。partials 由 caller（attention block workspace）提供。
   27B、depth 128 下每层从 227.6 µs 降到 61.4 µs split + 3.3 µs combine（H800 nsys
-  一次性 profile）。split 数按 `total` 取 4/8/16（`total>=64` 启用；阈值与档位是
-  H800 smoke 值）。`test_cuda_attention` 的 split cases 覆盖多 splits、空 split、
-  head_dim 全档位与 invalid/unsupported；block test 覆盖 `total>=64` 的真实 dispatch。
+  一次性 profile）。split 档位按 `total` 取 4/8/16/32/64（`total>=64` 启用），
+  2026-11-08 的 27B group 台架（8 seq，`DeferSync`，split+combine 合计）重定：
+
+  | total | 选用 | µs | 对照档 | µs |
+  |---|---|---|---|---|
+  | 256 | 8 | 22.2 | 16 | 26.9 |
+  | 512 | 8 | 34.5 | 16 | 39.9 |
+  | 1024 | 16 | 66.2 | 32 | 69.2 |
+  | 2048 | 32 | 118.1 | 16 | 120.3 |
+  | 4096 | 32 | 250.1 | 64 | 258.9 |
+  | 8192 | 64 | 445.9 | 32 | 457.3 |
+  | 16384 | 64 | 858.2 | 32 | 870.4 |
+  | 32768 | 64 | 1691.0 | 32 | 1702.6 |
+
+  阈值：≥8192 用 64、≥2048 用 32、≥1024 用 16、≥256 用 8、否则 4（原 “≥1024 用 16”
+  只在 1024–2047 仍最优）。64 的 partials 是 32 的两倍（24 heads × splits × 258 ×
+  4 B × 8 seq ≈ 12.7 MB），只在 ≥8192 才划算。`test_cuda_attention` 的 split cases
+  覆盖多 splits（含 32）、空 split、head_dim 全档位与 invalid/unsupported；block test
+  覆盖 `total>=64` 的真实 dispatch；真实 27B 的 `decode_batch` 用 2050-token prompt
+  覆盖 32-split 档（batch-vs-single bitwise）。
 - `gdn_step(state, q, k, v, gate, beta, heads, key_heads, key_dim, value_dim, out)`：
   batched delta-rule step；value head h 使用 key head `h % key_heads`（匹配 CPU GDN 的
   grouped q/k）；state 是 device `[heads, key_dim, value_dim]` 并原地更新，q/k 是
@@ -540,8 +564,8 @@ trig/H2D 全部删除。同步返回。
   cursor 用自己的 `mtp_length`。
   组合 rms_norm → Q|gate projection → K/V 写入 cache → Q strided norm / K contiguous
   norm → RoPE → causal GQA → sigmoid gate → wo `linear_residual`。decode（`seq==1` 且
-  `total>=64`）走 4-way split-KV，partials 在 workspace；prefill 仍用 warp-per-
-  (query, head)。synthetic
+  `total>=64`）走 split-KV（档位见 `attention_split` 条），partials 在 workspace；
+  prefill 仍用 warp-per-(query, head)。synthetic
   seq=3 → append 2 → decode 1（out alias x）与真实 27B full-attention layer=3
   （seq=2）parity 均为 atol/rtol 1e-4；真实 test 是 manual/local（`INSTINCT_TEST_MODEL`
   未设置时 skip 77）。
@@ -732,8 +756,9 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   迁移（CUDA graph capture 需要固定地址）未定。
 - CUDA attention 的 prefill K/V 复用：warp-per-(query, head) 在 `q_len>1` 时重复读
   K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode 的 per-key 延迟已用
-  KV prefetch 压低（§10）；split 数仍是固定档 4/8/16（`total>=64` 启用），自适应
-  split、2 q-heads per warp 与 block 级 shared KV staging + cp.async 未做。
+  KV prefetch 与 split 档位压低（§10）；自适应 split、2 q-heads per warp 与 block 级
+  shared KV staging + cp.async 未做。KV f16 已实测否决（§10 的死路 (h)）：容量收益
+  要等 half2 per-key 路径落地后再评估，q8 同理需先证明 bandwidth-bound。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行。`gdn_scan` 的
   local 变体（更宽 key split、列数、per-warp 广播）已实测出局；cell cache 之后
   `gdn_scan` 在 128-token prefill 的 share 按台架折算约 5–6%（cache 前 8.5%；

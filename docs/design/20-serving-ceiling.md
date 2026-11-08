@@ -316,7 +316,9 @@ MMQ decision gate 见 [08](08-kernel-module.md) §11。
   GEMM、Q5_K row reuse 等路径；tensor-core/MMQ + activation quant 需要先做
   prototype，再承诺绝对 t/s。
 - Prefix cache 接进默认调度（含 prefix extension 与 GDN state）。
-- KV 先 f16 再 q8；长上下文上 flash-decoding/split-KV。
+- KV 精度：f16 缓存已实测否决（[08](08-kernel-module.md) §10 的死路 (h)；容量收益
+  要等 half2 per-key 路径之后再评估），q8 同理需先证明 bandwidth-bound。长上下文的
+  split 档位已按台架重定（4/8/16/32/64，阈值见 08 §10）。
 - Exit criteria：prefill 达到 repo matched 的 llama.cpp Q4 同级（先以 1K/4K/32K 的
   4.0×/5.3×/8.9× 缺口收敛为目标）；32K decode ≥2×（当前 13.48）；24 GB 上至少
   4 个 8K session 或 2 个 32K session（以 block allocator/arena 实测为准）。
@@ -434,8 +436,9 @@ decode **67.5–68.7 t/s**（多次 run 的范围；c=8 的 +2.4%…+8.2% 与每
   Tier B 的优先级。
 - 目标硬件 reference：RTX 5090 32 GB、4090 24 GB，还是 Apple Silicon 容量 tier？
   当前默认按 4090/5090 desktop 设计，24 GB 的 KV 容量墙需要单独定义 SLO。
-- KV 默认精度 f16 还是 q8；产品 SLO 是「24 GB 上 4 个 8K session」还是「2 个 32K
-  session」？不同选择把容量与长上下文优先级拉开 2–4×。
+- KV 精度：f16 已按现 kernel 否决（08 §10 死路 (h)），q8 以及 half2 per-key 改造后
+  的 f16 重测待定；产品 SLO 是「24 GB 上 4 个 8K session」还是「2 个 32K session」？
+  不同选择把容量与长上下文优先级拉开 2–4×。
 - hot model 架构稳定期能否有 6–12 个月？是否只对 1–4B 的稳定 dense 模型做 Tier B？
 - CUDA graph 的固定地址与 paged KV 动态分配、variable batch 如何共存；graph 的
   bucket 策略与数量上限。

@@ -321,6 +321,9 @@ void check_real_model() {
     check_batch_decode({long_prompt, make_prompt(5, 3000, 1)}, "split depth");
     check_batch_decode({long_prompt, make_prompt(255, 2000, 53)},
                        "4 vs 8 splits");
+    // 2050 prompt tokens put the decode at total 2051, the 32-split rung.
+    check_batch_decode({make_prompt(2050, 6000, 7), make_prompt(5, 3000, 1)},
+                       "32 splits depth");
     std::vector<std::vector<std::int32_t>> wide_prompts;
     wide_prompts.push_back(long_prompt);
     for (int index = 0; index < 7; ++index) {

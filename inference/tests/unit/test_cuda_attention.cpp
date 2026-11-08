@@ -334,6 +334,7 @@ void check_attention() {
     check_case(2, 2, 2, 2, 256, "cuda attention full head_dim", device_q, device_k,
                device_v, device_out);
     check_split(67, 4, 2, 64, 4, "cuda attention split 4");
+    check_split(4096, 4, 2, 64, 32, "cuda attention split 32 deep");
     check_split(130, 2, 2, 256, 3, "cuda attention split 3 wide");
     check_split(5, 2, 1, 32, 4, "cuda attention split short");
     for (int values = 1; values <= 8; ++values) {
@@ -471,9 +472,16 @@ void time_attention_group(int kv_len, int splits) {
 int main() {
     return instinct::test::run_cuda_test("CUDA attention", [] {
         check_attention();
-        time_attention_group(32, 0);
-        time_attention_group(256, 0);
-        time_attention_group(128, 4);
-        time_attention_group(512, 8);
+        // Baseline (non-split) and the split ladder: {kv_len, splits}.
+        const int cases[][2] = {
+            {32, 0},   {256, 0},  {128, 4},  {256, 8},  {256, 16},
+            {512, 8},  {512, 16}, {1024, 16}, {1024, 32}, {2048, 16},
+            {2048, 32}, {2048, 64}, {4096, 16}, {4096, 32}, {4096, 64},
+            {8192, 16}, {8192, 32}, {8192, 64}, {16384, 32}, {16384, 64},
+            {32768, 16}, {32768, 32}, {32768, 64},
+        };
+        for (const auto& entry : cases) {
+            time_attention_group(entry[0], entry[1]);
+        }
     });
 }

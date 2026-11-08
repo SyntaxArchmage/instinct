@@ -57,8 +57,8 @@ benchmark）已完成；本 loop 进入
      的台架 A/B 已在 08 §10，不要重复；argmax 目前只有 `test_cuda_argmax` 与
      real-model parity），不把 readout 的“噪声内”当 gate；每轮只补其中一项的 A/B。
 2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache（tensor-core
-   见 08 §11：int8 mma.sync 已 deferred）；KV 先 f16 再 q8；长上下文
-   flash-decoding/split-KV。
+   见 08 §11：int8 mma.sync 已 deferred）；KV f16 已实测否决、长上下文 split 档位已
+   重定（均见 08 §10）；q8 需先证 bandwidth-bound。
 3. **Phase 3** — decode kernel roofline + CUDA graph/layer fusion。
 4. **Tier B megakernel** 只有 20 的五个 gate 同时成立才进入；不要提前做。
    `DeviceModel::decode_batch` 的 MLP/lm_head batching 不是 megakernel，不要把它
