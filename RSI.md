@@ -40,7 +40,8 @@ benchmark）已完成；本 loop 进入
      （position-indexed）。prefill linear 的 tile 上限与 MMQ decision gate 见
      08 §11（microbenchmark 受 L2 影响，见文中的阅读注意）。MMQ 以 mma.sync 形态
      已 deferred（08 §11，限于本 sm_90 target）；batch-tier 的 nsys 复读与 F32
-     alpha/beta 的定位见 20 的 Phase 1。下一步按收益顺序：①（本轮 done）GDN
+     alpha/beta 的定位见 20 的 Phase 1；attention core 的 KV prefetch 已落地
+     （08 §10；serving readout 见 20 Phase 1）。下一步按收益顺序：①（done）GDN
      alpha/beta 的 narrow-out_dim tile policy（08 §10 的 `full_tile_rows`；serving
      readout 见 20 Phase 1）；② prefill 的 chunked/continuous 调度与 tile；③
      Phase 3 的 launch/fusion audit（burst-only 窗口量化 gap）；alpha/beta 的

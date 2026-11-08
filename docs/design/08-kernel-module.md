@@ -398,6 +398,19 @@ trig/H2D 全部删除。同步返回。
   scratch；CPU reference 的 kv_len scratch 在本 shim 中不使用。`test_cuda_attention`
   覆盖 prefill+past、decode、全部 head_dim 档位与 invalid/unsupported，与 CPU
   `attention` 对比（atol/rtol 1e-4）。
+  **KV prefetch（2026-11-08）**：原先每个 key 的 K/V load 都在 `warp_sum` 归约链之后，
+  一个 warp 的串行链约 0.95 µs/key；group decode 的台架用 27B shape（24 heads /
+  4 kv_heads / head_dim 256 / batch 8，24 blocks，`DeferSync` 下只计 kernel）。
+  把下一个 key 的 K/V 在**当前 key 的 dot reduction 之前**载入寄存器
+  （online-softmax 的更新顺序不变，parity 不受影响），非 split 路径的链降到
+  ~0.4 µs/key：kv_len=32 **30.4 → 12.5 µs**、kv_len=256 **223.1 → 71.4 µs**
+  （后者只是同一 kernel 的深度伸缩，serving 在 total≥64 走 split）。部署的 split
+  路径同样受益：depth 128 / splits=4 的 split+combine **35.5 → 17.1 µs**、depth
+  512 / splits=8 **65.0 → 34.7 µs**；split<8> 的 register 48 → 72、occupancy
+  5 → 3 blocks/SM，但链缩短的收益更大。2-deep 预取更慢（18.1 / 86.8 µs），不采用；
+  每 key 的 `current = next` 仍编译成 16 个 FSEL（95 条指令里约 17%），ping-pong
+  展开可去掉但延迟受限下没有 wall-clock 收益。更深的选项（2 q-heads per warp、
+  block 级 shared KV staging + cp.async、自适应 split）见 OPEN。
 - `attention_split(..., splits, partials, out)`：decode（`q_len=1`）的 split-KV。
   每个 head 的 key range 切成 `splits` 段，一个 warp 算一段的 online-softmax partial
   （values 连续块 + 末尾 `(max, sum)` stats，总大小 `heads*splits*(head_dim+2)`），
@@ -671,8 +684,9 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   （`q8_workspace.cuh`），rms_norm 的 fusion 与 per-call 路径共用；随 runtime allocator
   迁移（CUDA graph capture 需要固定地址）未定。
 - CUDA attention 的 prefill K/V 复用：warp-per-(query, head) 在 `q_len>1` 时重复读
-  K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode split-KV 的 split
-  数当前固定 4（`total>=64` 启用），自适应 split 未做。
+  K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode 的 per-key 延迟已用
+  KV prefetch 压低（§10）；split 数仍是固定档 4/8/16（`total>=64` 启用），自适应
+  split、2 q-heads per warp 与 block 级 shared KV staging + cp.async 未做。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行。`gdn_scan` 的
   local 变体（更宽 key split、列数、per-warp 广播）已实测出局（128-token prefill 的
   8.5%）；token 维度的 chunked/WY delta rule 或 parallel scan 是下一个改动，但排在

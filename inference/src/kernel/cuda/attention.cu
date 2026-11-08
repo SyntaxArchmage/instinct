@@ -13,9 +13,23 @@ namespace instinct::kernel::cuda {
 namespace {
 constexpr float kLog2E = 1.4426950408889634f;
 
+// Loads this lane's Values-element span at `offset` out of `base`.
+template <int Values>
+__device__ __forceinline__ void load_span(const float* base, int lane,
+                                          std::size_t offset,
+                                          float (&values)[Values]) {
+#pragma unroll
+    for (int i = 0; i < Values; ++i) {
+        values[i] = base[offset + lane + 32 * i];
+    }
+}
+
 // Online softmax over keys [begin, end) for one (query row, head). Each lane
 // owns Values value positions; q_values are pre-scaled by 1/sqrt(d)*log2(e),
 // so scores and the running max live in log2 units and exp2f is a single MUFU.
+// The next key's K/V are loaded before the current key's dot reduction, so the
+// dependent shuffle chain hides that load latency; the per-key update order is
+// unchanged.
 template <int Values>
 __device__ __forceinline__ void attend_range(const float* q_values, const float* k,
                                              const float* v, int kv_head,
@@ -24,13 +38,28 @@ __device__ __forceinline__ void attend_range(const float* q_values, const float*
                                              float& running_max,
                                              float& running_sum) {
     const int lane = threadIdx.x & 31;
+    constexpr int kHeadDim = Values * 32;
+    const std::size_t span = static_cast<std::size_t>(kv_heads) * kHeadDim;
+    std::size_t offset =
+        static_cast<std::size_t>(begin) * span + kv_head * kHeadDim;
+    float current_k[Values];
+    float current_v[Values];
+    float next_k[Values];
+    float next_v[Values];
+    if (begin < end) {
+        load_span<Values>(k, lane, offset, current_k);
+        load_span<Values>(v, lane, offset, current_v);
+    }
     for (int j = begin; j < end; ++j) {
-        const std::size_t kv_offset =
-            (static_cast<std::size_t>(j) * kv_heads + kv_head) * (Values * 32);
+        const bool has_next = j + 1 < end;
+        if (has_next) {
+            load_span<Values>(k, lane, offset + span, next_k);
+            load_span<Values>(v, lane, offset + span, next_v);
+        }
         float dot = 0.0f;
 #pragma unroll
         for (int i = 0; i < Values; ++i) {
-            dot += q_values[i] * k[kv_offset + lane + 32 * i];
+            dot += q_values[i] * current_k[i];
         }
         const float score = warp_sum(dot);
         if (score > running_max) {
@@ -42,15 +71,23 @@ __device__ __forceinline__ void attend_range(const float* q_values, const float*
             running_sum += 1.0f;
 #pragma unroll
             for (int i = 0; i < Values; ++i) {
-                acc[i] += v[kv_offset + lane + 32 * i];
+                acc[i] += current_v[i];
             }
         } else {
             const float weight = exp2f(score - running_max);
             running_sum += weight;
 #pragma unroll
             for (int i = 0; i < Values; ++i) {
-                acc[i] += weight * v[kv_offset + lane + 32 * i];
+                acc[i] += weight * current_v[i];
             }
+        }
+        if (has_next) {
+#pragma unroll
+            for (int i = 0; i < Values; ++i) {
+                current_k[i] = next_k[i];
+                current_v[i] = next_v[i];
+            }
+            offset += span;
         }
     }
 }

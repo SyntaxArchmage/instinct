@@ -1,10 +1,13 @@
 #include "kernel/cuda/attention.h"
 
+#include "kernel/cuda/launch.cuh"
+
 #include "cuda_fixture.h"
 #include "kernel/ops.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <vector>
 
 namespace {
@@ -372,6 +375,105 @@ void check_attention() {
                                                   33, 2, out, out) ==
           Status::Unsupported);
 }
+
+// Warm-cache group-decode timing at the 27B shape: 24 heads, 4 KV heads,
+// head_dim 256, 8 sequences. One warp per (sequence, head) walks keys in
+// order, so the per-warp latency chain bounds the kernel; `splits` > 0 times
+// the deployed split-KV path (split + combine) used from depth 64 on.
+void time_attention_group(int kv_len, int splits) {
+    constexpr int heads = 24;
+    constexpr int kv_heads = 4;
+    constexpr int head_dim = 256;
+    constexpr int batch = 8;
+    const auto q = instinct::test::pattern(heads * head_dim, 5, 7, 13);
+    const auto k =
+        instinct::test::pattern(kv_len * kv_heads * head_dim, 3, 11, 17);
+    const auto v =
+        instinct::test::pattern(kv_len * kv_heads * head_dim, 7, 2, 19);
+    const std::size_t partial_values =
+        splits > 0 ? instinct::kernel::cuda::attention_split_scratch(
+                         heads, splits, head_dim)
+                   : 0;
+    // q/k/v are read-only: one shared allocation each keeps the setup small;
+    // only out (and the split scratch) differ per sequence.
+    instinct::test::DeviceBuffer shared_q;
+    instinct::test::DeviceBuffer shared_k;
+    instinct::test::DeviceBuffer shared_v;
+    CHECK(shared_q.allocate(q.size() * sizeof(float)));
+    CHECK(shared_k.allocate(k.size() * sizeof(float)));
+    CHECK(shared_v.allocate(v.size() * sizeof(float)));
+    CHECK(shared_q.upload(q.data(), q.size() * sizeof(float)));
+    CHECK(shared_k.upload(k.data(), k.size() * sizeof(float)));
+    CHECK(shared_v.upload(v.data(), v.size() * sizeof(float)));
+    const auto* shared_q_ptr = static_cast<const float*>(shared_q.data());
+    const auto* shared_k_ptr = static_cast<const float*>(shared_k.data());
+    const auto* shared_v_ptr = static_cast<const float*>(shared_v.data());
+    instinct::test::DeviceBuffer device_out[batch];
+    instinct::test::DeviceBuffer device_partials[batch];
+    const float* q_ptrs[batch];
+    const float* k_ptrs[batch];
+    const float* v_ptrs[batch];
+    float* out_ptrs[batch];
+    float* partial_ptrs[batch];
+    int lens[batch];
+    int split_counts[batch];
+    for (int index = 0; index < batch; ++index) {
+        CHECK(device_out[index].allocate(q.size() * sizeof(float)));
+        if (partial_values > 0) {
+            CHECK(device_partials[index].allocate(partial_values * sizeof(float)));
+        }
+        q_ptrs[index] = shared_q_ptr;
+        k_ptrs[index] = shared_k_ptr;
+        v_ptrs[index] = shared_v_ptr;
+        out_ptrs[index] = static_cast<float*>(device_out[index].data());
+        partial_ptrs[index] = static_cast<float*>(device_partials[index].data());
+        lens[index] = kv_len;
+        split_counts[index] = splits;
+    }
+    cudaEvent_t start;
+    cudaEvent_t stop;
+    CHECK(cudaEventCreate(&start) == cudaSuccess);
+    CHECK(cudaEventCreate(&stop) == cudaSuccess);
+    const auto run = [&] {
+        if (splits > 0) {
+            return instinct::kernel::cuda::attention_split_batch(
+                q_ptrs, k_ptrs, v_ptrs, lens, split_counts, partial_ptrs,
+                out_ptrs, batch, heads, kv_heads, head_dim);
+        }
+        return instinct::kernel::cuda::attention_batch(
+            q_ptrs, k_ptrs, v_ptrs, lens, out_ptrs, batch, heads, kv_heads,
+            head_dim);
+    };
+    // The shims synchronize the stream on return unless a DeferSync is live;
+    // defer so the event window measures the kernel, not the host round-trip.
+    instinct::kernel::cuda::DeferSync defer;
+    instinct::kernel::cuda::Status status = instinct::kernel::cuda::Status::Ok;
+    for (int warmup = 0; warmup < 2; ++warmup) {
+        status = run();
+    }
+    CHECK(cudaEventRecord(start) == cudaSuccess);
+    constexpr int kReps = 10;
+    for (int rep = 0; rep < kReps; ++rep) {
+        status = run();
+    }
+    CHECK(cudaEventRecord(stop) == cudaSuccess);
+    CHECK(cudaEventSynchronize(stop) == cudaSuccess);
+    CHECK(defer.finish(status) == instinct::kernel::cuda::Status::Ok);
+    float elapsed_ms = 0.0f;
+    CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop) == cudaSuccess);
+    std::printf("attention group kv_len=%d splits=%d: %.1f us/call\n", kv_len,
+                splits, elapsed_ms * 1000.0f / kReps);
+    CHECK(cudaEventDestroy(start) == cudaSuccess);
+    CHECK(cudaEventDestroy(stop) == cudaSuccess);
+}
 }  // namespace
 
-int main() { return instinct::test::run_cuda_test("CUDA attention", check_attention); }
+int main() {
+    return instinct::test::run_cuda_test("CUDA attention", [] {
+        check_attention();
+        time_attention_group(32, 0);
+        time_attention_group(256, 0);
+        time_attention_group(128, 4);
+        time_attention_group(512, 8);
+    });
+}
