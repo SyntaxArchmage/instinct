@@ -32,6 +32,12 @@ benchmark）已完成；本 loop 进入
    - 证据：2/4/8 条 sequence 的 greedy 流与串行逐 token parity；readout 的
      aggregate tok/s、p50/p99 TTFT/ITL；B4 ≥3×、B8 ≥6× 是方向性 exit criteria，
      不要求单轮达成。每轮必须给出该轮自己的可验证证据（test/parity/readout）。
+   - **当前 target（2026-11-08 起，developer 选定 A）**：projection batching 已完成
+     （MLP、GDN 四个 projection、attention q/k/v）；剩余大头是 per-sequence core。
+     按收益顺序：① batch GDN core（conv1d/gdn_scan 的 per-seq state pointer 数组；
+     l2/rms row-wise 用 seq=B）；② batch attention core（multi-sequence
+     flash-decoding，per-seq KV）；③ 修 batched `linear_residual` 的 ulp 后 batch
+     `ssm_out`/`wo`。不要回到 projection 微优化；每轮只做其中一块的 0→1。
 2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache；KV 先 f16
    再 q8；长上下文 flash-decoding/split-KV。
 3. **Phase 3** — decode kernel roofline + CUDA graph/layer fusion。
