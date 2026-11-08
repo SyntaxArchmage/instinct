@@ -190,19 +190,19 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   （低位半区 + 高位半区）。Q5_K 在 Tokens=1 走 K lane mapping：每 lane 每 group
   拥有 8 个连续元素，ql 一次 uint2、qh 每 unit 读一次、12 字节 scale 每 unit 解码
   一次；Tokens>1 在 prefill tile（8 token、4 blocks/SM、64-register 上限）下会
-  spill，因此 trait 用 `kLaneMaxTokens=1` 把 K lane path 限制在 Tokens=1。Q5_K 的
-  decode（Tokens=1）走该 lane path，2/4-token tail 走 `warp_value`
-  lane-per-element；prefill full tile 改走 int8 dp4a（见 §5）。Q6_K 保持
-  lane-per-element。
+  spill，因此 trait 用 `kLaneMaxTokens` 限制 K lane path 的宽度（2026-11-08 起为
+  8，见下面的 update block）。Q5_K 的 row-exact decode（≤16 token）按 8-token
+  chunk 走该 lane path，tail 1..7 也是该路径；更宽的 prefill full tile 走 int8
+  dp4a（见 §5）。Q6_K 保持 lane-per-element。
   `warp_value` 仍供 embedding（Q4_0/Q4_1/Q5_K/Q6_K/Q8_0 的 quant unit）、
-  Q5_K 的 2/4-token tail 与 Q6_K prefill、Q8_0 linear 使用；32-element unit 的
+  Q6_K prefill 与 Q8_0 linear 使用；32-element unit 的
   `lane_values` 覆盖 F32/Q4_0/Q4_1 的所有 Tokens，Q5_K 的
-  `lane_group_scales`/`lane_qh`/`lane_group_values` 只覆盖 Tokens=1。Q8_0 的唯一
+  `lane_group_scales`/`lane_qh`/`lane_group_values` 覆盖 Tokens≤8。Q8_0 的唯一
   真实用户是 MTP 的 `nextn.eh_proj`（decode 形状），因此 `kLaneMaxTokens=0`，全部
   走 lane-per-element。
   prefill tile 为 8 token：32-element lane path 在 `(256, 4)` launch bounds 下用满
-  64 registers（T=8 全部 0 spill），weight traffic 比 T=4 减半；sub-tile（T=1/2/4
-  的 tail）仍用 `(256, 5)`/48 regs。H800 128-token prefill 110.3 → 116.8 t/s，
+  64 registers（T=8 全部 0 spill），weight traffic 比 T=4 减半；其他 tail 宽度
+  （T=1..7）仍用 `(256, 5)`/48 regs，K-lane 的 T≥3 用 `(256,4)`/64 regs。H800 128-token prefill 110.3 → 116.8 t/s，
   T=16 在 `(256,2)` 下实测更慢。dp4a 阶段在 27B Q4_0 上复测了三个 T=16 变体
   （128-token prompt、chunk 64）：T=16/Rows=4/2 blocks 0.418 s、T=16/Rows=2/
   2 blocks 0.399 s、T=16/Rows=4/1 block 0.444 s，均慢于 T=8 的 0.362 s；
@@ -228,20 +228,17 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   显示不 guard 时 Rows=4 prefill tile（Q4_1）从 128 regs/0 spill 变成 88 B spill，
   K-quant decode lane path 增加 20 B spill；guard 后两者恢复 baseline，prefill 复测
   0.376 s（340 t/s）不变。unroll 不改变每个 output row 的累加顺序。
-  **2026-11-08 masked tail / row-exact decode（更新上面 4 → 2 → 1 与
-  `kLaneMaxTokens=1` 的描述）**：chunk 余量改为 `remainder == 1/2/4` 保留窄 tile、
-  3/5/6/7 走一个 **Masked** 8-token tile（kernel 带 runtime token count，只在
-  `Masked=true` 的实例里跳过无效列；full tile 仍编译成无 guard 的 unmasked 实例），
-  这样 3/5/6/7 的每个 weight row 只读一次而不是按 2/1 拆成两次 launch。`tile_grid`
-  的 y 维改为 ceil，partial tile 由 Masked kernel 处理。Q5_K 的 `kLaneMaxTokens`
-  从 1 改为 8：row-exact 的 decode 调用（≤ `kRowExactMaxTokens`=16，覆盖 serving
-  decode group）按 8-token chunk 走 f32 K-lane path，每行与 seq=1 **bitwise**；
-  更宽的 prefill 调用 full tile 仍走 int8 dp4a，余量按上面的 masked/narrow 规则。
-  K-lane 的 Tokens>1 instantiation 用 4 blocks/SM（64 regs）减少 spill，Tokens=1
-  保持 5 blocks/SM。决策动机：serving batch 的 ssm_out/wo 在任意 group 宽度都要与
-  seq=1 逐 token parity；readout（c=2/4/8）在 masked 全量替换 2/4 窄 tile 时实测
-  c=2 burst 从 2.29 掉到 1.29 req/s，因此 1/2/4 保留窄 tile，masked 只服务
-  3/5/6/7。
+  **2026-11-08 tail 宽度 / row-exact decode（更新上面 4 → 2 → 1 与
+  `kLaneMaxTokens=1` 的描述）**：chunk 余量改为每个宽度 1..7 一个 **compile-time
+  tile**（`launch_segment<Unit, remainder>`），每个 weight row 只读一次、无
+  runtime token guard，`tile_grid` 保持整除。中间试过 runtime-masked 8-token
+  tile：它在 `<Q5_K,8,1,true>` 上产生 33 条循环内 local op（spill），且 2/4 宽度
+  也走 masked 时 c=2 burst 从 2.29 掉到 1.29 req/s，已删除。Q5_K 的
+  `kLaneMaxTokens` 从 1 改为 8：row-exact 的 decode 调用（≤ `kRowExactMaxTokens`=16，
+  覆盖 serving decode group）按 8-token chunk 走 f32 K-lane path，每行与 seq=1
+  **bitwise**；更宽的 prefill 调用 full tile 仍走 int8 dp4a。K-lane 的
+  `Tokens > 2` instantiation 用 4 blocks/SM（64 regs）减少 spill，Tokens=1/2 保持
+  5 blocks/SM。
   **Q4_0 的所有 activation 行走 int8 dp4a**（已决定的量化 activation 路径）：
   chunk 的 activation 先按 32-element block 量化成 int8（每 block 一个 float
   scale，`quantize_q8_kernel`），权重 nibble 用 `__vsub4` 一次减 8 变成 signed

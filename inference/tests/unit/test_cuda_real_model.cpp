@@ -303,7 +303,7 @@ void check_real_model() {
     for (int index = 0; index < 5; ++index) {
         mid_prompts.push_back(make_prompt(5 + index, 4000 + index * 97, 53));
     }
-    check_batch_decode(mid_prompts, "5-wide masked tile");
+    check_batch_decode(mid_prompts, "5-wide tail tile");
 
     // Session<DeviceModel> integration: greedy sampling must match the CPU argmax.
     const instinct::frontend::GenerateRequest request{

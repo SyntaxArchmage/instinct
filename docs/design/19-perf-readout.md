@@ -453,7 +453,7 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   n=1 单请求 57.1 tok/s；c=2/4/8 的 `speedup = N × serial / burst` 为
   **1.49/1.92/2.19×**，aggregate **83.3/107.2/121.2 tok/s**，per-session
   41.6/26.8/15.1 tok/s。同一 recipe 的 instinct batch tier 是
-  **1.15/1.29/1.52×**、aggregate **73.2/82.2/97.3 tok/s**；单请求 instinct
+  **1.13/1.32/1.65×**、aggregate **71.8/83.9/105.2 tok/s**；单请求 instinct
   63.8 vs llama 57.1（1.12×），但 llama 的 continuous batching leverage 明显更高，
   差距在 per-token 的 attention/GDN core 效率与 prefill（两侧 prefill 仍有 ~2.5×
   差距）；GDN/attention core 与 output projection 已经从 per-seq 改成 group

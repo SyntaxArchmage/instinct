@@ -209,14 +209,13 @@ attention 走 **multi-sequence 单 kernel**（grid `z=batch`，per-seq KV cache 
 （per-seq splits/partials），sigmoid gate 与 `wo` 都按 group 行。真实 27B batch vs
 single **四场景 bitwise**（短上下文；70+5 混合；70+255 的 4 vs 8 splits；8-wide
 mixed depth，最后一个 step 同时覆盖 full tile、split 分派与 Q5_K lane tile）。
-`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到 **2.25–2.30 / 2.42–2.59 /
-2.84–3.04 req/s**（两次重复；GDN
+`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到 **2.25/2.63/3.30 req/s**（GDN
 projections +16.6%，GDN core L2/RMS +5.9%，batched conv/scan +4.5%，attention
 q/k/v +0.4%，attention core +3.2%/+6.7%/+7.5%，output projections
-+0.9%/+0.0%/+3.2%）。masked tail 让 3/5/6/7-token group 的每个 weight row 只读
-一次；把 2/4-token 也换成 masked tile 会把 c=2 burst 从 2.29 拉到 1.29 req/s，
-因此 1/2/4 保留窄 tile。对照 llama.cpp 同一 recipe 的 leverage 1.49/1.92/2.19×，
-当前 instinct 是 **1.15/1.29/1.52×**。
++0.9%/+0.0%/+3.2%）。tail 改为每个 remainder 宽度 1..7 一个 compile-time tile
+（每个 weight row 只读一次；masked 8-token 版本在 Q5_K 上循环内 33 条 local op，
+已删除）。对照 llama.cpp 同一 recipe 的 leverage 1.49/1.92/2.19×，当前 instinct
+是 **1.13/1.32/1.65×**。
 
 **output projection 的 ulp 根因（2026-11-08）**：`ssm_out` 在 27B Q4_0 GGUF 里是
 **Q5_K**（48 层，其余 projection 是 Q4_0）。Q5_K 的 1-token decode 走 f32 K-lane
@@ -229,21 +228,17 @@ full tiles；Q4_0 的 `wo` 本来就在 1/2/4/8 形状间 bitwise。kernel 单�
 ssm_out 形状 gate 了 seq=2/4/8 的 bitwise，27B real-model 的 8-wide case 覆盖
 端到端。
 
-已知代价（下一轮）：masked tile 只在 `Masked=true` 的实例里带 token 检查，full
-tile 保持无 guard；Q5_K 的 K-lane Tokens>1 instantiation 用 4 blocks/SM 后仍有
-少量 spill（ptxas 实测 `<Q5_K,8,1>` 21 条、7 条在 unit 循环内），且 masked
-8-token tail 对 3/5/6/7 的绝对收益尚未单独 benchmark（readout recipe 只覆盖
-2/4/8）。
+已知代价（下一轮）：3/5/6/7 的 compile-time tile 绝对收益仍未被 readout recipe
+覆盖（recipe 只有 2/4/8）；Q5_K 的 `<8,1>` full tile 仍有少量 spill（21 条、7 条
+在 unit 循环内）。
 
 KV row append 现在是一层一次 scatter launch（`attention_kv_append`，per-seq cache
 指针与 position 用 by-value record 传参），替代每层 2×B 次小 `cudaMemcpyAsync`；
 它是 Phase 2 KV pool 之前的临时 seam：f16/q8 KV 或 block table 到来时推广成带
 dtype/stride 的 generic `scatter_rows`，不要把 KV 形状写进 C ABI；
 readout 在 recipe 内持平（launch 数收益被 memcpy 的异步 enqueue 掩盖）。下一轮：
-masked Q5_K lane instantiation 的 spill（ptxas：`<Q5_K,8,1,true>` 33 条循环内
-local op；可改 compile-time 宽度 3/5/6/7 或折中）、masked F32/Q4_1/Q8_0 tail 的
-5 blocks/SM occupancy、rope 表的常驻 position 索引、split grid flatten，然后重新
-评估 MLP/tensor-core。
+rope 表的常驻 position 索引、split grid flatten、Q5_K `<8,1>` full tile 的剩余
+spill，然后重新评估 MLP/tensor-core。
 
 ### Phase 2 — prefill 与 KV
 

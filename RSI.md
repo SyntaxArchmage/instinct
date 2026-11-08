@@ -34,12 +34,11 @@ benchmark）已完成；本 loop 进入
      不要求单轮达成。每轮必须给出该轮自己的可验证证据（test/parity/readout）。
    - **当前 target（2026-11-08 起，developer 选定 A）**：projection batching、
      GDN core、attention core（batched + group split/combine）、output
-     projections、masked tile 与 KV row scatter 都已完成并 bitwise。下一步按收益
-     顺序：① masked Q5_K lane instantiation 的 spill（compile-time 3/5/6/7 宽度
-     或折中）与 masked F32/Q4_1/Q8_0 tail 的 5 blocks/SM occupancy；② rope 表的
-     常驻 position 索引；③ split grid flatten（group 内 split 档位不齐时消除空转
-     warp）；④ 重新评估 MLP/tensor-core。不要回到 projection 微优化；每轮只做
-     其中一块的 0→1。
+     projections、compile-time tail 宽度与 KV row scatter 都已完成并 bitwise。
+     下一步按收益顺序：① rope 表的常驻 position 索引；② split grid flatten
+     （group 内 split 档位不齐时消除空转 warp）；③ Q5_K `<8,1>` full tile 的
+     剩余 spill；④ 重新评估 MLP/tensor-core。不要回到 projection 微优化；每轮
+     只做其中一块的 0→1。
 2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache；KV 先 f16
    再 q8；长上下文 flash-decoding/split-KV。
 3. **Phase 3** — decode kernel roofline + CUDA graph/layer fusion。
