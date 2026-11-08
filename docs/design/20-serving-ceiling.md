@@ -280,9 +280,9 @@ prefill（seq=32）。逐项：
   1.5 ms 约减半（trace 未复读）。上面的 step 分解里 `gdn_scan_batch`（2.7 ms）经
   [08](08-kernel-module.md) §10 的两项机制（batch 与 serial 两个 kernel）按台架
   2.3× 外推为 ~1.2 ms/step。两处改动后的 batch-tier readout **2.46/2.85/3.72
-  req/s、decode 68.1 t/s、prefill 333 t/s**（上一组 2.39–2.41/2.73–2.79/
-  3.45–3.60、66 t/s、323 t/s；与台架外推的 −2.25 ms/step（~6%）和 serial 的
-  ~2.8% 一致。单次 readout 未保存 run artifact，paired A/B 仍欠）。
+  req/s、decode 68.1 t/s、prefill 333 t/s**（对照 attention prefetch 后的
+  2.40/2.80/3.60、decode 65.4–66.4 t/s，与台架外推的 −2.25 ms/step（~6%）和
+  serial 的 ~2.8% 一致。单次 readout 未保存 run artifact，paired A/B 仍欠）。
 - **prefill 占 trace kernel time 约 28%**：10 个 32-token prefill 共约 0.90 s
   （Q4_0 `<8,4>` 的 gridY=4 部分 696 ms、Q5_K 79 ms、Q4_1 34 ms、F32 38 ms、
   lm_head 10 ms）。8-token tile 每次重读 weight（[08](08-kernel-module.md) §11

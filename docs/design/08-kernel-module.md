@@ -338,11 +338,11 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   int→float + scale/bias FMA，约 3 条/元素）才是瓶颈，继续加复用没有收益。
   (g) 16-token dp4a full tile（2026-11-08 复测）：gate shape 的 `<16,4>` 在
   T=16/32/64/128 为 0.178/0.300/0.573/1.106 ms（`<16,1>` 0.259/0.508/1.007/
-  1.985），均慢于 8-token 同 T 的 §11 gate-shape 表；weight 读减半没有兑现，
-  这条路径不在 weight-traffic bound（与 (c) 的 0.433 s、§10:202-206 的
-  0.418/0.399/0.444 vs 0.362 s 一致）。microbench 的 5–7% 差值在单次 10-rep
-  harness 的波动内，T=16 的 +17% 与整模型原型才是明确信号；结论以整模型数字为准。
-  prefill 的下一步不在 token tile。
+  1.985），均慢于 8-token 同 T 的 §11 gate-shape 表；weight 读减半没有兑现
+  （指令/occupancy 代价吃掉了它，与 (c) 的 0.433 s、§10 的 27B T=16 复测
+  0.418/0.399/0.444 vs 0.362 s 的结论一致）。microbench 的 5–7% 差值在单次
+  10-rep harness 的波动内，T=16 的 +17% 与整模型原型才是明确信号；token width
+  不再单独尝试，prefill 的下一步不在 token tile。
   decode 的 profile（128-token prompt，nsys，每 token，unroll 与 decode dp4a 之前）：Q4_0 linear 12.5 ms、Q5_K
   1.2、Q6_K lm_head 1.1、attention 1.1、rms_norm 0.9、F32 linear 0.8、GDN 0.6、Q4_1
   0.34、conv1d 0.14，合计约 18.6 ms kernel + 约 1.7 ms launch 间隙 ≈ 20.3 ms/token
@@ -452,13 +452,14 @@ trig/H2D 全部删除。同步返回。
   读 state，把每 lane 的 `key_dim/kChunks` 个 cell（27B：32）和对应的 k 值保留在
   register 数组里，第二遍不再读 state 或 k。cached 路径只在 chunk 恰好满
   （`end - begin == kCachedCells`）时启用、无 per-cell guard；其他 key_dim 走原来
-  的两遍 loop。两项机制（cell+k 缓存；`StatePointers` 按值传参落 local memory，
-  改 `__grid_constant__`）用在 batch 与 serial 两个 kernel 上。27B、`DeferSync`
-  台架：**batch8 56.5 → 23.6–24.5 µs；serial tokens=1 12.8 → 5.9 µs；32/128 token
-  154.3/594.0 → 94.9/363.3 µs**。两个 kernel 都是 168 regs、0 stack、0 spill，
-  `delta_cell` 与算术次序相同，batch-vs-single 仍逐位；batch kernel 用
-  `__launch_bounds__(kBlockThreads, 3)` 钉住 168-reg 的 3 CTAs/SM 档（只差 1 个
-  register 就会掉到 2）。
+  的两遍 loop。cell+k 缓存由 batch 与 serial 两个 kernel 共用；`StatePointers`
+  按值传参落 local memory 的问题只在 batch kernel，`__grid_constant__` 也只作用于
+  它。27B、`DeferSync` 台架（shape 为 (tokens, batch)）：**(1,8) 56.5 → 23.6–24.5
+  µs；(1,1) B=1 decode 5.9 µs（旧 nsys 的 12.8 是跨 harness，不可直接比）；
+  (32,1)/(128,1) prefill chunk 154.3/594.0 → 94.9/363.3 µs**。两个 kernel 都是
+  168 regs、0 stack、0 spill，`delta_cell` 与算术次序相同，batch-vs-single 仍
+  逐位；batch kernel 用 `__launch_bounds__(kBlockThreads, 3)` 钉住 168-reg 的
+  3 CTAs/SM 档（只差 1 个 register 就会掉到 2）。
   `kChunks=8`（batch 37.9 µs，32/128 token 141.3/546.3）与 block 级 shared state
   tile（global traffic 不降，state 访存 192 vs 64 次/thread-token，自然布局
   4-way bank conflict）均否决。serving readout 见 [20](20-serving-ceiling.md)。
