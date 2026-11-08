@@ -115,6 +115,13 @@ namespace，并拒绝任何与 `--scenario` 同时出现的 measurement flag—�
 （`peak_active` 与 burst req/s），而不是三份不同 tier 的 manifest；`max_concurrency=8`
 只设 server 上限，实际 group 宽度由 burst 的 live sequence 数决定。
 
+`deep` tier 把同一组 c=2/4/8 burst 移到 1K context：workload 1024 prompt / 32 new、
+`max_concurrency = 8`、cache off，scenarios 同 `generate-burst-2/4/8`。`batch` 的
+32-token burst 只到 split ladder 的最低档（total ≤ 64 → splits 4、pair warps ≤ 384），
+看不到 split attention 的 kernel 选择；`deep` 的 decode 从 total≈1025 起（splits 16），
+c=4/8 的 pair warps = 768/1536 跨过 pair 门（≥768），c=2 仍在门下——同一 recipe 下
+就能读出 group width 对 split/pair 路径的影响（08 §10）。
+
 校验的 authority 在 `server_suite.py`：`contract/schema/server-suite.v1.json` 是
 closed schema（额外给 `instinct_contract` validator 加了 `minProperties` /
 `uniqueItems`），检查未知 key、类型、范围、非空与 tier 内不重复；`load_suite` 只补

@@ -86,6 +86,17 @@ class SuiteValidationTest(unittest.TestCase):
         self.assertEqual(shipped.id, "serving-matrix")
         self.assertEqual(shipped.default_tier, "smoke")
 
+    def test_shipped_deep_tier_measures_deep_decode(self):
+        # The batch tier's 32-token bursts stay below the split pair gate;
+        # this tier is the c=2/4/8 readout that crosses it.
+        shipped = server_suite.load_suite(server_matrix.DEFAULT_SUITE)
+        deep = shipped.tiers["deep"]
+        self.assertEqual(deep.scenarios,
+                         ("generate-burst-2", "generate-burst-4",
+                          "generate-burst-8"))
+        self.assertEqual(deep.workload.prompt_tokens, 1024)
+        self.assertEqual(deep.workload.max_new_tokens, 32)
+
     def test_unknown_scenario_key_is_rejected_by_the_schema(self):
         with self.assertRaises(Exception):
             self.load(lambda s: s["scenarios"]["generate-json"].update(
