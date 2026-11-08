@@ -36,4 +36,17 @@ Status attention_split(const float* q, const float* k, const float* v, int kv_le
 Status attention_batch(const float* const* q, const float* const* k,
                        const float* const* v, const int* kv_len, float* const* out,
                        int batch, int heads, int kv_heads, int head_dim);
+
+// Group split-KV decode: index `index` of each array is one sequence's
+// [heads, head_dim] q/out, [kv_len, kv_heads, head_dim] KV cache, split count,
+// and scratch of at least attention_split_scratch(heads, splits[index],
+// head_dim) floats. Each sequence keeps the partition its attention_split call
+// would use (same chunk boundaries and combine order), so results are bitwise
+// with the single-sequence path. One split launch and one combine launch cover
+// the whole group. Synchronous.
+Status attention_split_batch(const float* const* q, const float* const* k,
+                             const float* const* v, const int* kv_len,
+                             const int* splits, float* const* partials,
+                             float* const* out, int batch, int heads,
+                             int kv_heads, int head_dim);
 }  // namespace instinct::kernel::cuda

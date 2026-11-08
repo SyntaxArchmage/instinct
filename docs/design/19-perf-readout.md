@@ -453,10 +453,10 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   n=1 单请求 57.1 tok/s；c=2/4/8 的 `speedup = N × serial / burst` 为
   **1.49/1.92/2.19×**，aggregate **83.3/107.2/121.2 tok/s**，per-session
   41.6/26.8/15.1 tok/s。同一 recipe 的 instinct batch tier 是
-  **1.12/1.28/1.54×**、aggregate **71.0/81.3/98.3 tok/s**；单请求 instinct
+  **1.12/1.28/1.55×**、aggregate **71.3/81.6/98.9 tok/s**；单请求 instinct
   63.8 vs llama 57.1（1.12×），但 llama 的 continuous batching leverage 明显更高，
-  差距在 output projection（`attention_out`/`ssm_out` 仍是 per-seq）与 split-KV
-  decode；GDN/attention core 已经从 per-seq 改成 group kernel。`server_compare.py
+  差距在 output projection（`attention_out`/`ssm_out` 仍是 per-seq）；GDN 与
+  attention core（含 split-KV）已经从 per-seq 改成 group kernel。`server_compare.py
   --concurrency 4 --max-new-tokens 32` 的 llama burst stream 与它自己的 sequential
   stream 不等（batching 下的 near-tie 翻转），strict parity 会拒绝；这条读数是
   throughput-only，不是 parity gate。

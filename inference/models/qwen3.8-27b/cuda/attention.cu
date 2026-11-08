@@ -343,7 +343,7 @@ kc::Status attention_core_batch(const Config& config,
     if (split_sequences > 0) {
         split_stride =
             kc::attention_split_scratch(dims.heads, max_splits, dims.key_length);
-        if (!workspace->split_partials.reserve(split_stride * batch *
+        if (!workspace->split_partials.reserve(split_stride * split_sequences *
                                                sizeof(float))) {
             return kc::Status::Error;
         }
@@ -365,14 +365,21 @@ kc::Status attention_core_batch(const Config& config,
 
     const std::size_t row_bytes =
         static_cast<std::size_t>(dims.kv_dim) * sizeof(float);
+    float* partials = static_cast<float*>(workspace->split_partials.data());
     const float* q_ptrs[kc::kBatchKernelMax];
     const float* k_ptrs[kc::kBatchKernelMax];
     const float* v_ptrs[kc::kBatchKernelMax];
     float* out_ptrs[kc::kBatchKernelMax];
     int kv_len[kc::kBatchKernelMax];
-    float* k_caches[kc::kBatchKernelMax];
-    float* v_caches[kc::kBatchKernelMax];
+    const float* split_q[kc::kBatchKernelMax];
+    const float* split_k[kc::kBatchKernelMax];
+    const float* split_v[kc::kBatchKernelMax];
+    float* split_partials[kc::kBatchKernelMax];
+    float* split_out[kc::kBatchKernelMax];
+    int split_lens[kc::kBatchKernelMax];
+    int split_counts[kc::kBatchKernelMax];
     int grouped = 0;
+    int deep = 0;
     for (int index = 0; index < batch; ++index) {
         const int past = positions[index];
         DeviceAttentionState* state = states[index];
@@ -391,16 +398,27 @@ kc::Status attention_core_batch(const Config& config,
                 cudaMemcpyDeviceToDevice) != cudaSuccess) {
             return defer.finish(kc::Status::Error);
         }
-        k_caches[index] = k_cache;
-        v_caches[index] = v_cache;
         // Each sequence uses the attention partition its serial core would:
-        // shallow rows in one group launch, deep rows split across warps.
-        if (!uses_split_decode(past + 1)) {
-            q_ptrs[grouped] = q + static_cast<std::size_t>(index) * dims.q_dim;
+        // shallow rows in one group launch, deep rows in one group
+        // split/combine launch.
+        const std::size_t offset = static_cast<std::size_t>(index) * dims.q_dim;
+        const int total = past + 1;
+        if (uses_split_decode(total)) {
+            split_q[deep] = q + offset;
+            split_k[deep] = k_cache;
+            split_v[deep] = v_cache;
+            split_partials[deep] =
+                partials + static_cast<std::size_t>(deep) * split_stride;
+            split_out[deep] = attn + offset;
+            split_lens[deep] = total;
+            split_counts[deep] = decode_splits(total);
+            ++deep;
+        } else {
+            q_ptrs[grouped] = q + offset;
             k_ptrs[grouped] = k_cache;
             v_ptrs[grouped] = v_cache;
-            out_ptrs[grouped] = attn + static_cast<std::size_t>(index) * dims.q_dim;
-            kv_len[grouped] = past + 1;
+            out_ptrs[grouped] = attn + offset;
+            kv_len[grouped] = total;
             ++grouped;
         }
     }
@@ -409,18 +427,10 @@ kc::Status attention_core_batch(const Config& config,
                                      grouped, dims.heads, dims.kv_heads,
                                      dims.key_length);
     }
-    if (status == kc::Status::Ok && split_sequences > 0) {
-        float* partials = static_cast<float*>(workspace->split_partials.data());
-        for (int index = 0; index < batch && status == kc::Status::Ok; ++index) {
-            const int total = positions[index] + 1;
-            if (!uses_split_decode(total)) continue;
-            status = kc::attention_split(
-                q + static_cast<std::size_t>(index) * dims.q_dim, k_caches[index],
-                v_caches[index], total, dims.heads, dims.kv_heads,
-                dims.key_length, decode_splits(total),
-                partials + static_cast<std::size_t>(index) * split_stride,
-                attn + static_cast<std::size_t>(index) * dims.q_dim);
-        }
+    if (status == kc::Status::Ok && deep > 0) {
+        status = kc::attention_split_batch(
+            split_q, split_k, split_v, split_lens, split_counts, split_partials,
+            split_out, deep, dims.heads, dims.kv_heads, dims.key_length);
     }
     if (status == kc::Status::Ok) {
         status = kc::sigmoid_mul_strided(attn, qg + dims.key_length,

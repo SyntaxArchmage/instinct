@@ -206,18 +206,18 @@ per-seq。MLP 批量。16 个 full-attention 层的 q/k/v projection 也批量�
 RoPE 按 group 行一次完成（group 的 [B, half_rot] position 表），attention 走
 **multi-sequence 单 kernel**（grid `z=batch`，per-seq KV cache 与 `kv_len`），
 sigmoid gate 按 group 行；只剩 `attention_out` per-seq。total ≥ 64 的 split-KV
-sequence 在 group core 内部走 per-sequence split/combine launch，浅层 sequence 仍走一次
-batched kernel，q/k norm、RoPE、gate 始终按 group 行；跨阈值的混合 group 也 bitwise。真实
-27B batch vs single **双场景 bitwise**（短上下文全走 group kernel；70-token + 5-token 的
-混合 group 同时覆盖 batch attention 与 split 分派，greedy 流都不翻转）。`--tier batch`
-c=2/4/8 从 1.91/1.98/2.17 提升到 **2.22/2.54/3.07 req/s**（三次重复
-2.22–2.23 / 2.54–2.55 / 3.02–3.09；GDN projections +16.6%，GDN core L2/RMS +5.9%，
-batched conv/scan +4.5%，attention q/k/v +0.4%，attention core +3.2%/+6.7%/+7.5%）。
-对照 llama.cpp 同一 recipe 的 leverage 1.49/1.92/2.19×，当前 instinct 是
-**1.12/1.28/1.54×**。下一步的大头是 output projections（`attention_out`/`gdn_out`）：
-它们要等 batched `linear_residual` 对实际激活值 bitwise 之后才能批量。batched
-split/combine kernel（把 deep sequence 也收回一次 launch）与 KV row scatter（消掉每层
-2×B 次小 D2D copy）是随后的一步。
+sequence 走一次 **group split/combine launch**（per-seq splits/partials），浅层
+sequence 仍走一次 batched kernel，q/k norm、RoPE、gate 始终按 group 行；跨阈值的混合
+group 也 bitwise。真实 27B batch vs single **三场景 bitwise**（短上下文全走 group
+kernel；70-token + 5-token 的混合 group；70-token + 90-token 的全 split group），
+greedy 流都不翻转。`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到
+**2.23/2.55/3.09 req/s**（干净重复 2.22–2.23 / 2.54–2.55 / 3.02–3.09；GDN
+projections +16.6%，GDN core L2/RMS +5.9%，batched conv/scan +4.5%，attention
+q/k/v +0.4%，attention core +3.2%/+6.7%/+7.5%）。对照 llama.cpp 同一 recipe 的
+leverage 1.49/1.92/2.19×，当前 instinct 是 **1.12/1.28/1.55×**。下一步的大头是
+output projections（`attention_out`/`gdn_out`）：它们要等 batched `linear_residual`
+对实际激活值 bitwise 之后才能批量。KV row scatter（消掉每层 2×B 次小 D2D copy）与
+rope 表的常驻 position 索引是随后的一步。
 
 ### Phase 2 — prefill 与 KV
 

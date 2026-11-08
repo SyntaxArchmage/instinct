@@ -58,10 +58,11 @@ __device__ __forceinline__ void attend_range(const float* q_values, const float*
 // decode kernels.
 template <int Values>
 __device__ __forceinline__ void attend_head(const float* q, const float* k,
-                                            const float* v, int head, int kv_head,
+                                            const float* v, int head, int heads,
                                             int kv_heads, int keys, float* out) {
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
+    const int kv_head = head / (heads / kv_heads);
     const std::size_t offset = static_cast<std::size_t>(head) * kHeadDim;
     const float scale = kLog2E / sqrtf(static_cast<float>(kHeadDim));
 
@@ -97,12 +98,10 @@ __global__ void attention_kernel(const float* __restrict__ q,
 
     const int t = static_cast<int>(warp_id / heads);
     const int h = static_cast<int>(warp_id % heads);
-    const int group = heads / kv_heads;
-    const int kv_head = h / group;
     const int keys = kv_len - q_len + t + 1;
     const std::size_t row_offset =
         static_cast<std::size_t>(t) * heads * kHeadDim;
-    attend_head<Values>(q + row_offset, k, v, h, kv_head, kv_heads, keys,
+    attend_head<Values>(q + row_offset, k, v, h, heads, kv_heads, keys,
                         out + row_offset);
 }
 
@@ -112,65 +111,32 @@ struct AttentionPointers {
     const float* k[kBatchKernelMax];
     const float* v[kBatchKernelMax];
     float* out[kBatchKernelMax];
+    float* partials[kBatchKernelMax];
     int kv_len[kBatchKernelMax];
+    int splits[kBatchKernelMax];
 };
 
 template <int Values>
 __global__ void attention_batch_kernel(AttentionPointers pointers, int heads,
                                        int kv_heads) {
-    constexpr int kHeadDim = Values * 32;
     const int sequence = static_cast<int>(blockIdx.z);
-    const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int h = static_cast<int>(blockIdx.x) * kMaxWarps + warp;
     if (h >= heads) return;
-
-    const int group = heads / kv_heads;
-    const int kv_head = h / group;
-    const int keys = pointers.kv_len[sequence];
-    const float scale = kLog2E / sqrtf(static_cast<float>(kHeadDim));
-    const float* q = pointers.q[sequence];
-    const float* k = pointers.k[sequence];
-    const float* v = pointers.v[sequence];
-    float* out = pointers.out[sequence];
-
-    const std::size_t offset = static_cast<std::size_t>(h) * kHeadDim;
-    float q_values[Values];
-    float acc[Values] = {0.0f};
-#pragma unroll
-    for (int i = 0; i < Values; ++i) {
-        q_values[i] = q[offset + lane + 32 * i] * scale;
-    }
-
-    float running_max = -INFINITY;
-    float running_sum = 0.0f;
-    attend_range<Values>(q_values, k, v, kv_head, kv_heads, 0, keys, acc,
-                         running_max, running_sum);
-
-    const float inv_sum = 1.0f / running_sum;
-#pragma unroll
-    for (int i = 0; i < Values; ++i) {
-        out[offset + lane + 32 * i] = acc[i] * inv_sum;
-    }
+    attend_head<Values>(pointers.q[sequence], pointers.k[sequence],
+                        pointers.v[sequence], h, heads, kv_heads,
+                        pointers.kv_len[sequence], pointers.out[sequence]);
 }
 
-// Decode split-KV: one warp per (head, split) writes its partial into the
-// values block, with (max, sum) in the trailing stats block.
+// One (head, split) warp: an online-softmax partial over [begin, end), with
+// (max, sum) in the trailing stats block of `partials`.
 template <int Values>
-__global__ void attention_split_kernel(const float* __restrict__ q,
-                                       const float* __restrict__ k,
-                                       const float* __restrict__ v, int kv_len,
-                                       int heads, int kv_heads, int splits,
-                                       float* __restrict__ partials) {
+__device__ __forceinline__ void attend_split_head(
+    const float* q, const float* k, const float* v, int head, int heads,
+    int kv_heads, int splits, int split, int kv_len, float* partials) {
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const long long warp_id = static_cast<long long>(blockIdx.x) * kMaxWarps + warp;
-    if (warp_id >= static_cast<long long>(heads) * splits) return;
-    const int h = static_cast<int>(warp_id / splits);
-    const int split = static_cast<int>(warp_id % splits);
-    const int group = heads / kv_heads;
-    const int kv_head = h / group;
+    const int kv_head = head / (heads / kv_heads);
     const int chunk = (kv_len + splits - 1) / splits;
     const int begin = split * chunk;
     const int end = min(begin + chunk, kv_len);
@@ -180,14 +146,14 @@ __global__ void attention_split_kernel(const float* __restrict__ q,
     float acc[Values] = {0.0f};
 #pragma unroll
     for (int i = 0; i < Values; ++i) {
-        q_values[i] = q[h * kHeadDim + lane + 32 * i] * scale;
+        q_values[i] = q[head * kHeadDim + lane + 32 * i] * scale;
     }
     float running_max = -INFINITY;
     float running_sum = 0.0f;
     attend_range<Values>(q_values, k, v, kv_head, kv_heads, begin, end, acc,
                          running_max, running_sum);
 
-    const std::size_t index = static_cast<std::size_t>(h) * splits + split;
+    const std::size_t index = static_cast<std::size_t>(head) * splits + split;
     float* partial_values = partials + index * kHeadDim;
     float* partial_stats = partials +
                            static_cast<std::size_t>(heads) * splits * kHeadDim +
@@ -204,26 +170,23 @@ __global__ void attention_split_kernel(const float* __restrict__ q,
 
 // One warp per head merges the split partials with a global max rescale.
 template <int Values>
-__global__ void attention_combine_kernel(const float* __restrict__ partials,
-                                         int heads, int splits,
-                                         float* __restrict__ out) {
+__device__ __forceinline__ void combine_split_head(const float* partials, int head,
+                                                   int heads, int splits,
+                                                   float* out) {
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int h = static_cast<int>(blockIdx.x) * kMaxWarps + warp;
-    if (h >= heads) return;
     const float* stats = partials +
                          static_cast<std::size_t>(heads) * splits * kHeadDim;
 
     float overall_max = -INFINITY;
     for (int split = 0; split < splits; ++split) {
         overall_max =
-            max(overall_max, stats[(static_cast<std::size_t>(h) * splits + split) * 2]);
+            max(overall_max, stats[(static_cast<std::size_t>(head) * splits + split) * 2]);
     }
     float sum = 0.0f;
     float acc[Values] = {0.0f};
     for (int split = 0; split < splits; ++split) {
-        const std::size_t index = static_cast<std::size_t>(h) * splits + split;
+        const std::size_t index = static_cast<std::size_t>(head) * splits + split;
         const float weight = exp2f(stats[index * 2] - overall_max);
         sum += stats[index * 2 + 1] * weight;
         const float* partial_values = partials + index * kHeadDim;
@@ -235,12 +198,48 @@ __global__ void attention_combine_kernel(const float* __restrict__ partials,
     const float inv_sum = 1.0f / sum;
 #pragma unroll
     for (int i = 0; i < Values; ++i) {
-        out[h * kHeadDim + lane + 32 * i] = acc[i] * inv_sum;
+        out[head * kHeadDim + lane + 32 * i] = acc[i] * inv_sum;
     }
+}
+
+// Group split-KV decode: one grid covers every (sequence, head, split); extra
+// splits above a sequence's own count are not part of its combine.
+template <int Values>
+__global__ void attention_split_batch_kernel(AttentionPointers pointers, int heads,
+                                             int kv_heads, int max_splits) {
+    const int sequence = static_cast<int>(blockIdx.z);
+    const int warp = threadIdx.x >> 5;
+    const long long warp_id = static_cast<long long>(blockIdx.x) * kMaxWarps + warp;
+    if (warp_id >= static_cast<long long>(heads) * max_splits) return;
+    const int h = static_cast<int>(warp_id / max_splits);
+    const int split = static_cast<int>(warp_id % max_splits);
+    const int splits = pointers.splits[sequence];
+    if (split >= splits) return;
+    attend_split_head<Values>(pointers.q[sequence], pointers.k[sequence],
+                              pointers.v[sequence], h, heads, kv_heads, splits,
+                              split, pointers.kv_len[sequence],
+                              pointers.partials[sequence]);
+}
+
+template <int Values>
+__global__ void attention_combine_batch_kernel(AttentionPointers pointers,
+                                               int heads) {
+    const int sequence = static_cast<int>(blockIdx.z);
+    const int warp = threadIdx.x >> 5;
+    const int h = static_cast<int>(blockIdx.x) * kMaxWarps + warp;
+    if (h >= heads) return;
+    combine_split_head<Values>(pointers.partials[sequence], h, heads,
+                               pointers.splits[sequence],
+                               pointers.out[sequence]);
 }
 
 bool valid_shape(int heads, int kv_heads, int head_dim) {
     return heads > 0 && kv_heads > 0 && heads % kv_heads == 0 && head_dim > 0;
+}
+
+template <typename Launcher, std::size_t Count>
+constexpr bool supports_values(int values, const Launcher (&)[Count]) {
+    return values >= 1 && values <= static_cast<int>(Count);
 }
 
 using AttentionLauncher = void (*)(const float*, const float*, const float*, int, int,
@@ -251,18 +250,6 @@ void launch_attention(const float* q, const float* k, const float* v, int q_len,
                       int kv_len, int heads, int kv_heads, float* out, int blocks) {
     attention_kernel<Values><<<blocks, kMaxBlockThreads>>>(q, k, v, q_len, kv_len,
                                                            heads, kv_heads, out);
-}
-
-using SplitLauncher = void (*)(const float*, const float*, const float*, int, int,
-                               int, int, float*, float*, int, int);
-template <int Values>
-void launch_attention_split(const float* q, const float* k, const float* v, int kv_len,
-                            int heads, int kv_heads, int splits, float* partials,
-                            float* out, int split_blocks, int combine_blocks) {
-    attention_split_kernel<Values><<<split_blocks, kMaxBlockThreads>>>(
-        q, k, v, kv_len, heads, kv_heads, splits, partials);
-    attention_combine_kernel<Values><<<combine_blocks, kMaxBlockThreads>>>(
-        partials, heads, splits, out);
 }
 
 using AttentionBatchLauncher = void (*)(AttentionPointers, int, int, int, int);
@@ -278,16 +265,30 @@ constexpr AttentionLauncher kLaunchers[] = {
     launch_attention<4>, launch_attention<5>, launch_attention<6>,
     launch_attention<7>, launch_attention<8>,
 };
-constexpr SplitLauncher kSplitLaunchers[] = {
-    launch_attention_split<1>, launch_attention_split<2>, launch_attention_split<3>,
-    launch_attention_split<4>, launch_attention_split<5>, launch_attention_split<6>,
-    launch_attention_split<7>, launch_attention_split<8>,
-};
 constexpr AttentionBatchLauncher kBatchLaunchers[] = {
     launch_attention_batch<1>, launch_attention_batch<2>,
     launch_attention_batch<3>, launch_attention_batch<4>,
     launch_attention_batch<5>, launch_attention_batch<6>,
     launch_attention_batch<7>, launch_attention_batch<8>,
+};
+
+using SplitBatchLauncher = void (*)(AttentionPointers, int, int, int, int, int, int);
+template <int Values>
+void launch_attention_split_batch(AttentionPointers pointers, int heads,
+                                  int kv_heads, int max_splits, int batch,
+                                  int split_blocks, int combine_blocks) {
+    attention_split_batch_kernel<Values>
+        <<<dim3(split_blocks, 1, batch), kMaxBlockThreads>>>(pointers, heads,
+                                                             kv_heads, max_splits);
+    attention_combine_batch_kernel<Values>
+        <<<dim3(combine_blocks, 1, batch), kMaxBlockThreads>>>(pointers, heads);
+}
+
+constexpr SplitBatchLauncher kSplitBatchLaunchers[] = {
+    launch_attention_split_batch<1>, launch_attention_split_batch<2>,
+    launch_attention_split_batch<3>, launch_attention_split_batch<4>,
+    launch_attention_split_batch<5>, launch_attention_split_batch<6>,
+    launch_attention_split_batch<7>, launch_attention_split_batch<8>,
 };
 }  // namespace
 
@@ -299,9 +300,7 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
     const int values = head_dim / 32;
-    if (values > static_cast<int>(sizeof(kLaunchers) / sizeof(kLaunchers[0]))) {
-        return Status::Unsupported;
-    }
+    if (!supports_values(values, kLaunchers)) return Status::Unsupported;
     const long long warps = static_cast<long long>(q_len) * heads;
     if (warps > 0x7fffffffLL) return Status::Error;
     kLaunchers[values - 1](q, k, v, q_len, kv_len, heads, kv_heads, out,
@@ -319,14 +318,21 @@ Status attention_split(const float* q, const float* k, const float* v, int kv_le
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
     const int values = head_dim / 32;
-    if (values > static_cast<int>(sizeof(kSplitLaunchers) / sizeof(kSplitLaunchers[0]))) {
-        return Status::Unsupported;
-    }
+    if (!supports_values(values, kSplitBatchLaunchers)) return Status::Unsupported;
     const long long warps = static_cast<long long>(heads) * splits;
     if (warps > 0x7fffffffLL) return Status::Error;
-    kSplitLaunchers[values - 1](q, k, v, kv_len, heads, kv_heads, splits, partials,
-                                out, warp_block_count(static_cast<int>(warps)),
-                                warp_block_count(heads));
+    // A single sequence is the group path with one entry.
+    AttentionPointers pointers{};
+    pointers.q[0] = q;
+    pointers.k[0] = k;
+    pointers.v[0] = v;
+    pointers.out[0] = out;
+    pointers.partials[0] = partials;
+    pointers.kv_len[0] = kv_len;
+    pointers.splits[0] = splits;
+    kSplitBatchLaunchers[values - 1](pointers, heads, kv_heads, splits, 1,
+                                     warp_block_count(static_cast<int>(warps)),
+                                     warp_block_count(heads));
     return finish_launch();
 }
 
@@ -340,9 +346,7 @@ Status attention_batch(const float* const* q, const float* const* k,
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
     const int values = head_dim / 32;
-    if (values > static_cast<int>(sizeof(kBatchLaunchers) / sizeof(kBatchLaunchers[0]))) {
-        return Status::Unsupported;
-    }
+    if (!supports_values(values, kBatchLaunchers)) return Status::Unsupported;
     AttentionPointers pointers{};
     for (int index = 0; index < batch; ++index) {
         if (q[index] == nullptr || k[index] == nullptr || v[index] == nullptr ||
@@ -357,6 +361,45 @@ Status attention_batch(const float* const* q, const float* const* k,
     }
     kBatchLaunchers[values - 1](pointers, heads, kv_heads,
                                 warp_block_count(heads), batch);
+    return finish_launch();
+}
+
+Status attention_split_batch(const float* const* q, const float* const* k,
+                             const float* const* v, const int* kv_len,
+                             const int* splits, float* const* partials,
+                             float* const* out, int batch, int heads,
+                             int kv_heads, int head_dim) {
+    if (q == nullptr || k == nullptr || v == nullptr || kv_len == nullptr ||
+        splits == nullptr || partials == nullptr || out == nullptr || batch <= 0 ||
+        batch > kBatchKernelMax || !valid_shape(heads, kv_heads, head_dim)) {
+        return Status::Error;
+    }
+    if (head_dim % 32 != 0) return Status::Unsupported;
+    const int values = head_dim / 32;
+    if (!supports_values(values, kSplitBatchLaunchers)) return Status::Unsupported;
+    AttentionPointers pointers{};
+    int max_splits = 0;
+    for (int index = 0; index < batch; ++index) {
+        if (q[index] == nullptr || k[index] == nullptr || v[index] == nullptr ||
+            partials[index] == nullptr || out[index] == nullptr ||
+            kv_len[index] <= 0 || splits[index] <= 0) {
+            return Status::Error;
+        }
+        pointers.q[index] = q[index];
+        pointers.k[index] = k[index];
+        pointers.v[index] = v[index];
+        pointers.out[index] = out[index];
+        pointers.partials[index] = partials[index];
+        pointers.kv_len[index] = kv_len[index];
+        pointers.splits[index] = splits[index];
+        if (splits[index] > max_splits) max_splits = splits[index];
+    }
+    if (static_cast<long long>(heads) * max_splits > 0x7fffffffLL) {
+        return Status::Error;
+    }
+    kSplitBatchLaunchers[values - 1](
+        pointers, heads, kv_heads, max_splits, batch,
+        warp_block_count(heads * max_splits), warp_block_count(heads));
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

@@ -277,6 +277,12 @@ void check_real_model() {
     }
     check_batch_decode(long_prompt, {3000, 3001, 3002, 3003, 3004},
                        "split depth");
+    std::vector<std::int32_t> deep_prompt;
+    deep_prompt.reserve(255);
+    for (int i = 0; i < 255; ++i) {
+        deep_prompt.push_back(2000 + (i * 53) % 20000);
+    }
+    check_batch_decode(long_prompt, deep_prompt, "4 vs 8 splits");
 
     // Session<DeviceModel> integration: greedy sampling must match the CPU argmax.
     const instinct::frontend::GenerateRequest request{
