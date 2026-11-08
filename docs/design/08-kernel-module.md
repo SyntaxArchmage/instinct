@@ -563,6 +563,22 @@ trig/H2D 全部删除。同步返回。
   `__launch_bounds__(128, 6)`**：它把 4-warp kernel 压到 80 registers 但带
   **64 B/thread 的 spill**，pinned 行 1315.1/1319.2 µs（+9.3%），spill 的代价远大于
   多出的 4 warps。
+  **lane-contiguous 值所有权被 2-way bank conflict 抵消（2026-11-09 实测并否决）**：
+  把 split 路径的值维度改成 lane 连续（lane L 持有 dims [Values*L, Values*(L+1))）
+  后，q、warp 私有 K/V tile、per-head partial 写、combine 的读与 out 写都变成
+  128-bit（tile 每 key 16 → 4 LSU op，partials/out 8 → 2）；几何不变（REG:96 /
+  SHARED:13,312 / LOCAL:0），所有 bitwise 门仍绿。但 8-float 的 lane run 是 32 B
+  stride，每个 128-bit shared 读让 lane 0/4 落在同一组 4 个 bank：ncu 同一次
+  launch 的 bank conflicts 5,218 → 2,105,227、shared-load wavefronts 2.10M →
+  4.20M，正好抵消 tile 的指令收益。实测（3 轮 interleaved 配对）：pinned
+  32K/64/b8 unique 1194.0 → 1193.3（0.06%，在 spread 内，门未过）；8K 344.4 →
+  333.1（-3.3%）、16K 627.5 → 619.3（-1.3%，各 3/3）；深层 shared-KV 行回归
+  32K/64 747.0 → 768.7（+2.9%）、32K/32 1319.1 → 1391.9（+5.5%）、16K/32 +1.9%、
+  8K/32 +1.3%。所以 128-bit 收益只在 L2 驻留、指令受限的浅行成立，compute-bound
+  深行被 wavefront 翻倍吃掉。**下一步（未做）**：只给 staged tile 的 lane run 做
+  12-float（48 B）padding——8-lane 组内 32 个 bank 恰好铺满、无冲突，且仍 16-B
+  对齐（cp.async 拷贝条数不变）；把 tile 布局与 q/partials/out 解耦，而不是强迫
+  所有访问共用 8-float stride。
   **ring 深度不是杠杆（2026-11-09 实测）**：把上面的 double-buffer 泛化成 N 槽 ring
   （prologue 预填 N-1 个 key、`__pipeline_wait_prior(N-2)`、用 ring cursor 替掉 buffer
   swap）后逐档实测（idle GPU 1，同 session，pinned 行 32768/64/b8 unique）：已提交的
