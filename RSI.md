@@ -33,13 +33,13 @@ benchmark）已完成；本 loop 进入
      aggregate tok/s、p50/p99 TTFT/ITL；B4 ≥3×、B8 ≥6× 是方向性 exit criteria，
      不要求单轮达成。每轮必须给出该轮自己的可验证证据（test/parity/readout）。
    - **当前 target（2026-11-08 起，developer 选定 A）**：projection batching、
-     GDN core（conv1d/gdn_scan group kernel）与 attention core（浅层一次 batched
-     kernel，deep 一次 group split/combine）都已完成并 bitwise，focus 的「一个
-     kernel pass」已闭合。下一步按收益顺序：① 查清 batched `linear_residual` 对
-     实际激活值的 ulp，然后 batch `ssm_out`/`wo`（64 个 output projection 仍是
-     per-seq）；② KV row scatter（消掉每层 2×B 次小 D2D copy）；③ rope 表的常驻
-     position 索引；④ 重新评估 MLP/tensor-core。不要回到 projection 微优化；每轮
-     只做其中一块的 0→1。
+     GDN core（conv1d/gdn_scan group kernel）、attention core（batched + group
+     split/combine）与 output projections（`ssm_out`/`wo` group linear）都已完成
+     并 bitwise。下一步按收益顺序：① masked T=8 lane tile（一次 launch 覆盖 1..8
+     token，消掉 Q5_K/wo 的 4→2→1 tail 多次 weight pass）与 Q5_K lane
+     instantiation 的 spill 修复；② KV row scatter（消掉 attention 每层 2×B 次
+     小 D2D copy）；③ rope 表的常驻 position 索引；④ split grid flatten；⑤ 重新
+     评估 MLP/tensor-core。不要回到 projection 微优化；每轮只做其中一块的 0→1。
 2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache；KV 先 f16
    再 q8；长上下文 flash-decoding/split-KV。
 3. **Phase 3** — decode kernel roofline + CUDA graph/layer fusion。

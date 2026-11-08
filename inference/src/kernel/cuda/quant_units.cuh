@@ -142,6 +142,7 @@ struct Q8_0Block {
     static constexpr int kSize = static_cast<int>(kQ8_0BlockSize);
     static constexpr int kBytes = static_cast<int>(kQ8_0BlockBytes);
     static constexpr int kLaneMaxTokens = 0;  // no lane path; eh_proj is decode-only
+    static constexpr bool kLaneContiguous = false;
     static_assert(kSize == 32, "warp_value assumes one 32-element group");
 
     __device__ static float warp_value(const std::uint8_t* block, int lane, int) {
@@ -157,7 +158,10 @@ struct Q5_KBlock {
     static constexpr int kLaneGroups = kSize / 32;
     static constexpr int kLaneStride = 32 / kLinearLanesPerUnit;
     static constexpr bool kLaneContiguous = true;
-    static constexpr int kLaneMaxTokens = 1;
+    // Every token tile up to the lane-path width uses the f32 lane decode, so
+    // a decode group's per-row sums stay bitwise with a seq=1 call. Prefill
+    // tokens still take the Q5_K dp4a tile.
+    static constexpr int kLaneMaxTokens = 8;
     static_assert(kLaneStride == 8, "lane path assumes eight elements per group");
     static_assert(kSize == 8 * 32, "warp_value assumes eight 32-element groups");
 
@@ -257,6 +261,7 @@ struct Q6_KBlock {
     static constexpr int kSize = static_cast<int>(kQ6_KBlockSize);
     static constexpr int kBytes = static_cast<int>(kQ6_KBlockBytes);
     static constexpr int kLaneMaxTokens = 0;  // no lane path; lm_head is at bandwidth
+    static constexpr bool kLaneContiguous = false;
     static_assert(kSize == 8 * 32, "warp_value assumes eight 32-element groups");
 
     __device__ static float warp_value(const std::uint8_t* block, int lane, int group) {

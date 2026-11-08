@@ -401,8 +401,8 @@ __global__ void __launch_bounds__(
     const std::size_t row_bytes = static_cast<std::size_t>(units) * Unit::kBytes;
 
     float sums[Rows][Tokens] = {};
-    // kLaneMaxTokens caps the K-quant path at Tokens=1: the K lane layout
-    // spills at the prefill tile's four-blocks/SM (64-register) bound.
+    // The f32 lane path covers token tiles up to kLaneMaxTokens; wider tiles
+    // (Q5_K prefill) run as dp4a tiles chosen by the launcher instead.
     if constexpr (Tokens <= Unit::kLaneMaxTokens) {
         const float* first_token_row =
             x + static_cast<std::size_t>(tile.first) * in_dim;
@@ -526,8 +526,15 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
     // one. Quantization is per 32-element block, so a token's linear result is
     // independent of how many other tokens share the launch.
     constexpr bool kQuantized = std::is_same_v<Unit, Q4_0Block>;
-    for (int begin = 0; begin < seq; begin += kMaxSeqChunk) {
-        const int count = std::min(kMaxSeqChunk, seq - begin);
+    // A row-exact Q5_K call (at most a serving decode group's width) keeps the
+    // f32 lane path and is chunked at the 8-token lane tile, so every row is
+    // computed exactly like a seq=1 call. Wider calls (prefill) take the dp4a
+    // full tiles.
+    const bool lane_decode =
+        std::is_same_v<Unit, Q5_KBlock> && seq <= kRowExactMaxTokens;
+    const int chunk_limit = lane_decode ? kTokensPerWarp : kMaxSeqChunk;
+    for (int begin = 0; begin < seq; begin += chunk_limit) {
+        const int count = std::min(chunk_limit, seq - begin);
         const int full = count - count % kTokensPerWarp;
         int tail = count - full;
         int half_tail = 0;
@@ -559,18 +566,23 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             }
         }
         constexpr int kFullRows =
-            kTokensPerWarp <= Unit::kLaneMaxTokens ? kRowsPerWarp : 1;
+            kTokensPerWarp <= Unit::kLaneMaxTokens && !Unit::kLaneContiguous
+                ? kRowsPerWarp
+                : 1;
         if (full > 0) {
+            // Q5_K prefill full tiles use int8 dp4a (per-lane activation sums
+            // for the min term). This re-quantizes the shared q8 workspace,
+            // which is safe as long as prepared Q4_0 handles only span the
+            // same activation.
             if constexpr (std::is_same_v<Unit, Q5_KBlock>) {
-                // Q5_K prefill full tiles use int8 dp4a (per-lane activation
-                // sums for the min term); tails keep the f32 lane path. This
-                // re-quantizes the shared q8 workspace, which is safe as long
-                // as prepared Q4_0 handles only span the same activation.
-                if (!quantize_q8_rows(chunk_x, full, in_dim)) return false;
-                launch_q5k_dp4a_tile<kTokensPerWarp>(
-                    weight, q8_workspace.values, q8_workspace.scales, full, out_dim,
-                    in_dim, chunk_args, chunk_y);
-            } else {
+                if (!lane_decode) {
+                    if (!quantize_q8_rows(chunk_x, full, in_dim)) return false;
+                    launch_q5k_dp4a_tile<kTokensPerWarp>(
+                        weight, q8_workspace.values, q8_workspace.scales, full,
+                        out_dim, in_dim, chunk_args, chunk_y);
+                }
+            }
+            if (std::is_same_v<Unit, Q5_KBlock> ? lane_decode : true) {
                 launch_segment<Unit, kTokensPerWarp, kFullRows>(
                     weight, chunk_x, q8_workspace.values, q8_workspace.scales,
                     q8_base, full, out_dim, in_dim, chunk_args, chunk_y);

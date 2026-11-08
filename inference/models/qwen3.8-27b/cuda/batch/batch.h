@@ -28,8 +28,8 @@ struct DeviceBatchState {
     runtime::cuda::DeviceBuffer normed;     // [batch, hidden]
     runtime::cuda::DeviceBuffer logits;     // [batch, vocab]
     DeviceMlpWorkspace mlp_workspace;
-    // GDN row-wise projections for the whole group; the recurrent core runs as
-    // one group kernel and ssm_out stays per sequence so greedy parity holds.
+    // GDN row-wise projections for the whole group; the recurrent core and
+    // ssm_out run as group kernels, bitwise with per-sequence calls.
     DeviceGdnWorkspace gdn_workspace;
     // Per-layer state pointers and the run-wide position cursors for the group
     // GDN/attention cores.

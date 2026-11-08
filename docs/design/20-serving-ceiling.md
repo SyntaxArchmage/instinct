@@ -201,23 +201,41 @@ projection + per-seq core/out 在 block 和 full model 上都恢复 **bitwise**�
 
 **当前已启用**：`decode_batch` 对 48 个 GDN 层的四个 projection 做 group 批量
 （`gdn_project(seq=B)`）；GDN core 的 **conv1d + gdn_scan 一次 group kernel**
-（per-seq window/recurrent pointer 数组），L2/RMS 按 group 行批量；只剩 `ssm_out`
-per-seq。MLP 批量。16 个 full-attention 层的 q/k/v projection 也批量，q/k norm 与
-RoPE 按 group 行一次完成（group 的 [B, half_rot] position 表），attention 走
-**multi-sequence 单 kernel**（grid `z=batch`，per-seq KV cache 与 `kv_len`），
-sigmoid gate 按 group 行；只剩 `attention_out` per-seq。total ≥ 64 的 split-KV
-sequence 走一次 **group split/combine launch**（per-seq splits/partials），浅层
-sequence 仍走一次 batched kernel，q/k norm、RoPE、gate 始终按 group 行；跨阈值的混合
-group 也 bitwise。真实 27B batch vs single **三场景 bitwise**（短上下文全走 group
-kernel；70-token + 5-token 的混合 group；70-token + 90-token 的全 split group），
-greedy 流都不翻转。`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到
-**2.23/2.55/3.09 req/s**（干净重复 2.22–2.23 / 2.54–2.55 / 3.02–3.09；GDN
+（per-seq window/recurrent pointer 数组），L2/RMS 按 group 行批量；`ssm_out` 也按
+group 一次 `linear_residual`。MLP 批量。16 个 full-attention 层的 q/k/v projection
+也批量，q/k norm 与 RoPE 按 group 行一次完成（group 的 [B, half_rot] position 表），
+attention 走 **multi-sequence 单 kernel**（grid `z=batch`，per-seq KV cache 与
+`kv_len`），total ≥ 64 的 split-KV sequence 走一次 **group split/combine launch**
+（per-seq splits/partials），sigmoid gate 与 `wo` 都按 group 行。真实 27B batch vs
+single **四场景 bitwise**（短上下文；70+5 混合；70+255 的 4 vs 8 splits；8-wide
+mixed depth，最后一个 step 同时覆盖 full tile、split 分派与 Q5_K lane tile）。
+`--tier batch` c=2/4/8 从 1.91/1.98/2.17 提升到 **2.25/2.55/3.19 req/s**（GDN
 projections +16.6%，GDN core L2/RMS +5.9%，batched conv/scan +4.5%，attention
-q/k/v +0.4%，attention core +3.2%/+6.7%/+7.5%）。对照 llama.cpp 同一 recipe 的
-leverage 1.49/1.92/2.19×，当前 instinct 是 **1.12/1.28/1.55×**。下一步的大头是
-output projections（`attention_out`/`gdn_out`）：它们要等 batched `linear_residual`
-对实际激活值 bitwise 之后才能批量。KV row scatter（消掉每层 2×B 次小 D2D copy）与
-rope 表的常驻 position 索引是随后的一步。
+q/k/v +0.4%，attention core +3.2%/+6.7%/+7.5%，output projections
++0.9%/+0.0%/+3.2%）。对照 llama.cpp 同一 recipe 的 leverage 1.49/1.92/2.19×，
+当前 instinct 是 **1.12/1.28/1.60×**。
+
+**output projection 的 ulp 根因（2026-11-08）**：`ssm_out` 在 27B Q4_0 GGUF 里是
+**Q5_K**（48 层，其余 projection 是 Q4_0）。Q5_K 的 1-token decode 走 f32 K-lane
+kernel，2/4-token tail 走 `warp_value` scalar kernel，8-token full tile 走 dp4a
+（activation 先量化成 int8）——三种算法，所以 batched `ssm_out` 与 per-seq 有
+4.8e-7 级差异并会翻转 greedy。修复不是改 `linear_residual` 的归约：row-exact 的
+Q5_K 调用（≤ `kRowExactMaxTokens`=16，覆盖 serving decode group）统一按 8-token
+chunk 走 f32 K-lane path（每行与 seq=1 bitwise），更宽的 prefill call 仍走 dp4a
+full tiles；Q4_0 的 `wo` 本来就在 1/2/4/8 形状间 bitwise。kernel 单测对 Q5_K
+ssm_out 形状 gate 了 seq=2/4/8 的 bitwise，27B real-model 的 8-wide case 覆盖
+端到端。
+
+已知代价（下一轮）：非 8 倍数的 group（3/5/6/7/9..15）仍按 4→2→1 拆 tail，每个
+tail 重读整个 weight matrix（batch=7 时 ssm_out/wo 各 3 遍）；Q5_K 的 2/4-token
+lane instantiation 在 5 blocks/SM 的 register bound 下有明显 spill（ptxas 实测
+`<Q5_K,4,1>` 147 条 spill，119 条在 unit 循环内）。更便宜的形态是带 runtime token
+count 的 masked T=8 tile（越界 token clamp、只写回有效行），一次 launch 覆盖
+1..8 token，并把 lane instantiation 的 launch bound 放到 4 blocks/SM。
+
+下一步：masked T=8 lane tile 与 spill 修复、KV row scatter（消掉 attention 每层
+2×B 次小 D2D copy）、rope 表的常驻 position 索引、split grid flatten（group 内
+split 档位不齐时消除空转 warp），然后重新评估 MLP/tensor-core。
 
 ### Phase 2 — prefill 与 KV
 

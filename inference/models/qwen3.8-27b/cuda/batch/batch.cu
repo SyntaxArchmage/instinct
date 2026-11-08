@@ -87,7 +87,6 @@ bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,
         hidden_rows);
     if (status != kc::Status::Ok) return fail_batch("embedding lookup failed");
 
-    std::optional<GdnStateShape> gdn_shape;
     std::optional<AttentionGeometry> attention_shape;
     scratch->gdn_states.resize(static_cast<std::size_t>(batch));
     scratch->attention_states.resize(static_cast<std::size_t>(batch));
@@ -139,29 +138,19 @@ bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,
             }
             float* attn_batch = static_cast<float*>(
                 scratch->attention_workspace.attn.data());
-            for (int index = 0; index < batch; ++index) {
-                status = attention_out(
-                    config_, *layers_[layer].attention,
-                    attn_batch + static_cast<std::size_t>(index) * dims.q_dim, 1,
-                    hidden_rows + static_cast<std::size_t>(index) * hidden,
-                    post_attn + static_cast<std::size_t>(index) * hidden);
-                if (status != kc::Status::Ok) {
-                    return fail_batch("attention out layer " +
-                                      std::to_string(layer) + " sequence " +
-                                      std::to_string(index) + " failed");
-                }
+            // wo is one group linear; rows are bitwise with per-sequence
+            // calls, so the batch shares one weight read.
+            status = attention_out(config_, *layers_[layer].attention, attn_batch,
+                                   batch, hidden_rows, post_attn);
+            if (status != kc::Status::Ok) {
+                return fail_batch("attention out layer " +
+                                  std::to_string(layer) + " failed");
             }
         } else {
             // The four GDN projections are row-wise and bitwise across the
-            // group; the conv/scan core runs as one group kernel and only
-            // ssm_out stays per sequence (its batched form changes token
-            // parity). L2/RMS have no cross-sequence term and run once over
-            // the group rows.
-            if (!gdn_shape) {
-                gdn_shape = gdn_state_shape(config_);
-                if (!gdn_shape) return fail_batch("invalid GDN shape");
-            }
-            const GdnStateShape& gdn = *gdn_shape;
+            // group; the conv/scan core and ssm_out run as group kernels.
+            // L2/RMS have no cross-sequence term and run once over the group
+            // rows.
             status = gdn_project(config_, *layers_[layer].gdn, hidden_rows,
                                  batch, &scratch->gdn_workspace);
             if (status != kc::Status::Ok) {
@@ -183,17 +172,14 @@ bool DeviceModel::decode_batch(const std::int32_t* tokens, int batch,
             }
             float* o_batch =
                 static_cast<float*>(scratch->gdn_workspace.o.data());
-            for (int index = 0; index < batch; ++index) {
-                status = gdn_out(
-                    config_, *layers_[layer].gdn,
-                    o_batch + static_cast<std::size_t>(index) * gdn.d_inner, 1,
-                    hidden_rows + static_cast<std::size_t>(index) * hidden,
-                    post_attn + static_cast<std::size_t>(index) * hidden);
-                if (status != kc::Status::Ok) {
-                    return fail_batch("gdn out layer " +
-                                      std::to_string(layer) + " sequence " +
-                                      std::to_string(index) + " failed");
-                }
+            // ssm_out is one group linear; every row is bitwise with a
+            // per-sequence call (the Q5_K decode path stays on the lane
+            // kernel), so the whole batch shares one weight read.
+            status = gdn_out(config_, *layers_[layer].gdn, o_batch, batch,
+                             hidden_rows, post_attn);
+            if (status != kc::Status::Ok) {
+                return fail_batch("gdn out layer " +
+                                  std::to_string(layer) + " failed");
             }
         }
         // One weight pass serves the whole batch: the row-wise MLP is where

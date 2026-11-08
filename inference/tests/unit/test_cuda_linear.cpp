@@ -14,10 +14,11 @@
 
 namespace {
 // Q4_0 quantizes every activation row to int8 with one scale per 32-element
-// block (tails and decode included); Q5_K does so for the full 8-token prefill
-// tiles and keeps the f32 lane path for tails. The CPU reference therefore
-// sees quantized rows where the dp4a path runs, while the device gets the raw
-// input, so the kernel's own quantizer is part of what the comparison checks.
+// block (tails and decode included); Q5_K does so only for the full 8-token
+// prefill tiles, while decode-sized calls (at most the serving batch cap) and
+// tails keep the f32 lane path. The CPU reference therefore sees quantized
+// rows where the dp4a path runs, while the device gets the raw input, so the
+// kernel's own quantizer is part of what the comparison checks.
 constexpr int kQ8Block = static_cast<int>(instinct::kernel::kQ8_0BlockSize);
 constexpr int kFullTile = 8;
 
@@ -28,7 +29,8 @@ std::vector<float> effective_input(std::int32_t type, int seq, int in_dim,
     std::size_t values = 0;
     if (type == instinct::test::kQ4_0) {
         values = x.size();
-    } else if (type == instinct::kernel::kTypeQ5_K) {
+    } else if (type == instinct::kernel::kTypeQ5_K &&
+               seq > instinct::kernel::cuda::kRowExactMaxTokens) {
         values = static_cast<std::size_t>(seq - seq % kFullTile) * in_dim;
     } else {
         return x;
@@ -245,28 +247,36 @@ void check_rms_norm_q4() {
 }
 
 // The batched GDN path needs seq=group to be bitwise identical to B seq=1
-// calls, otherwise greedy tokens change with concurrency. Report (do not gate
-// yet) the GDN projection shapes at the 27B dimensions: wqkv 10240x5120,
-// z 6144x5120, beta/alpha 48x5120, ssm_out 5120x6144.
-void report_gdn_batch_bitwise() {
+// calls, otherwise greedy tokens change with concurrency. Gate the GDN
+// projection shapes at the 27B dimensions: wqkv 10240x5120, z 6144x5120,
+// beta/alpha 48x5120, ssm_out 5120x6144, for the 2/4/8 token tiles decode uses.
+void check_gdn_batch_bitwise() {
     constexpr int batch = 8;
     struct Case {
         int out_dim;
         int in_dim;
+        std::int32_t type;
         bool plain;
         EpilogueMode mode;
         const char* name;
     };
+    constexpr std::int32_t kQ4 = instinct::kernel::kTypeQ4_0;
+    constexpr std::int32_t kQ5K = instinct::kernel::kTypeQ5_K;
     const Case cases[] = {
-        {10240, 5120, true, EpilogueMode::Sigmoid, "gdn wqkv"},
-        {6144, 5120, true, EpilogueMode::Sigmoid, "gdn z"},
-        {48, 5120, false, EpilogueMode::Sigmoid, "gdn beta"},
-        {48, 5120, false, EpilogueMode::SoftplusAffine, "gdn alpha"},
-        {5120, 6144, false, EpilogueMode::Residual, "gdn ssm_out"},
+        {10240, 5120, kQ4, true, EpilogueMode::Sigmoid, "gdn wqkv"},
+        {6144, 5120, kQ4, true, EpilogueMode::Sigmoid, "gdn z"},
+        {48, 5120, kQ4, false, EpilogueMode::Sigmoid, "gdn beta"},
+        {48, 5120, kQ4, false, EpilogueMode::SoftplusAffine, "gdn alpha"},
+        {5120, 6144, kQ4, false, EpilogueMode::Residual, "gdn ssm_out"},
+        {5120, 6144, kQ5K, false, EpilogueMode::Residual,
+         "gdn ssm_out q5_k"},
     };
     for (const Case& c : cases) {
-        const auto weight =
-            instinct::test::q4_0_data(static_cast<std::size_t>(c.out_dim) * c.in_dim);
+        const std::size_t weight_values =
+            static_cast<std::size_t>(c.out_dim) * c.in_dim;
+        const auto weight = c.type == kQ5K
+                                ? instinct::test::q5_k_data(weight_values)
+                                : instinct::test::q4_0_data(weight_values);
         const auto x =
             instinct::test::pattern(static_cast<std::size_t>(batch) * c.in_dim);
         const auto extra = instinct::test::pattern(
@@ -306,20 +316,20 @@ void report_gdn_batch_bitwise() {
             switch (mode) {
                 case EpilogueMode::Residual:
                     return instinct::kernel::cuda::linear_residual(
-                        dw.data(), instinct::test::kQ4_0, row_x, seq, c.out_dim,
+                        dw.data(), c.type, row_x, seq, c.out_dim,
                         c.in_dim, row_extra, out);
                 case EpilogueMode::Sigmoid:
                     return instinct::kernel::cuda::linear_sigmoid(
-                        dw.data(), instinct::test::kQ4_0, row_x, seq, c.out_dim,
+                        dw.data(), c.type, row_x, seq, c.out_dim,
                         c.in_dim, out);
                 case EpilogueMode::SoftplusAffine:
                     return instinct::kernel::cuda::linear_softplus_affine(
-                        dw.data(), instinct::test::kQ4_0, row_x, seq, c.out_dim,
+                        dw.data(), c.type, row_x, seq, c.out_dim,
                         c.in_dim, static_cast<const float*>(dbias.data()),
                         static_cast<const float*>(dscale.data()), out);
                 case EpilogueMode::SiluMul:
                     return instinct::kernel::cuda::linear_silu_mul(
-                        dw.data(), instinct::test::kQ4_0, row_x, seq, c.out_dim,
+                        dw.data(), c.type, row_x, seq, c.out_dim,
                         c.in_dim, row_extra, out);
             }
             return instinct::kernel::cuda::Status::Error;
@@ -328,36 +338,43 @@ void report_gdn_batch_bitwise() {
                           float* out) {
             if (c.plain) {
                 return instinct::kernel::cuda::linear(
-                    dw.data(), instinct::test::kQ4_0, row_x, seq, c.out_dim,
+                    dw.data(), c.type, row_x, seq, c.out_dim,
                     c.in_dim, out);
             }
             return call(row_x, seq, row_extra, out);
         };
-        CHECK(invoke(x_ptr, batch, extra_ptr, batch_ptr) ==
-              instinct::kernel::cuda::Status::Ok);
-        for (int row = 0; row < batch; ++row) {
-            CHECK(invoke(x_ptr + static_cast<std::size_t>(row) * c.in_dim, 1,
-                         extra_ptr + static_cast<std::size_t>(row) * c.out_dim,
-                         single_ptr + static_cast<std::size_t>(row) * c.out_dim) ==
+        for (const int seq : {2, 4, batch}) {
+            CHECK(invoke(x_ptr, seq, extra_ptr, batch_ptr) ==
                   instinct::kernel::cuda::Status::Ok);
+            for (int row = 0; row < seq; ++row) {
+                CHECK(invoke(x_ptr + static_cast<std::size_t>(row) * c.in_dim, 1,
+                             extra_ptr +
+                                 static_cast<std::size_t>(row) * c.out_dim,
+                             single_ptr +
+                                 static_cast<std::size_t>(row) * c.out_dim) ==
+                      instinct::kernel::cuda::Status::Ok);
+            }
+            const std::size_t elements =
+                static_cast<std::size_t>(seq) * c.out_dim;
+            std::vector<float> got(elements);
+            std::vector<float> want(elements);
+            CHECK(dbatch.download(got.data(), elements * sizeof(float)));
+            CHECK(dsingle.download(want.data(), elements * sizeof(float)));
+            double max_abs = 0.0;
+            std::size_t first = elements;
+            for (std::size_t i = 0; i < elements; ++i) {
+                const double diff =
+                    std::fabs(static_cast<double>(got[i]) - want[i]);
+                if (diff > 0.0 && first == elements) first = i;
+                max_abs = std::max(max_abs, diff);
+            }
+            std::printf("%s seq=%d batch-vs-single: %s max_abs=%.9g first=%zu\n",
+                        c.name, seq, first == elements ? "bitwise" : "DIFF",
+                        max_abs, first);
+            CHECK(max_abs == 0.0);
         }
-        std::vector<float> got(static_cast<std::size_t>(batch) * c.out_dim);
-        std::vector<float> want(got.size());
-        CHECK(dbatch.download(got.data(), got.size() * sizeof(float)));
-        CHECK(dsingle.download(want.data(), want.size() * sizeof(float)));
-        double max_abs = 0.0;
-        std::size_t first = got.size();
-        for (std::size_t i = 0; i < got.size(); ++i) {
-            const double diff = std::fabs(static_cast<double>(got[i]) - want[i]);
-            if (diff > 0.0 && first == got.size()) first = i;
-            max_abs = std::max(max_abs, diff);
-        }
-        std::printf("%s batch-vs-single: %s max_abs=%.9g first=%zu\n", c.name,
-                    first == got.size() ? "bitwise" : "DIFF", max_abs, first);
     }
 }
-
-void check_gdn_batch_bitwise() { report_gdn_batch_bitwise(); }
 
 void check_linear() {
     constexpr int out_dim = 64;

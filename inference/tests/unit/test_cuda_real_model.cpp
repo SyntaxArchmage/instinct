@@ -217,72 +217,92 @@ void check_real_model() {
         std::printf("real CUDA clone_state: speculative step ok\n");
     }
 
-    // Batched decode: rows must reproduce the single-sequence logits bitwise.
-    // The short case stays below the split-KV decode depth, so the group cores
-    // run; the long/short case crosses that depth for one row and exercises the
-    // per-sequence fallback inside the same group.
-    const auto check_batch_decode = [&](const std::vector<std::int32_t>& prompt_a,
-                                        const std::vector<std::int32_t>& prompt_b,
-                                        const char* label) {
-        auto batch_a = device_model->new_state();
-        auto batch_b = device_model->new_state();
-        CHECK(device_model->forward(prompt_a.data(),
-                                    static_cast<int>(prompt_a.size()), &batch_a,
-                                    nullptr, &error));
-        CHECK(device_model->forward(prompt_b.data(),
-                                    static_cast<int>(prompt_b.size()), &batch_b,
-                                    nullptr, &error));
-        auto ref_a = device_model->new_state();
-        auto ref_b = device_model->new_state();
-        CHECK(device_model->clone_state(batch_a, &ref_a));
-        CHECK(device_model->clone_state(batch_b, &ref_b));
-        const std::int32_t token_a = 4000;
-        const std::int32_t token_b = 4001;
-        std::vector<float> ref_logits_a(vocab);
-        std::vector<float> ref_logits_b(vocab);
-        CHECK(device_model->decode(token_a, &ref_a, ref_logits_a.data(), &error));
-        CHECK(device_model->decode(token_b, &ref_b, ref_logits_b.data(), &error));
-
-        std::int32_t batch_tokens[2] = {token_a, token_b};
-        instinct::models::qwen38::cuda::DeviceModelState* batch_states[2] = {
-            &batch_a, &batch_b};
-        instinct::models::qwen38::cuda::DeviceBatchState batch_scratch;
-        std::vector<float> batch_logits(2 * vocab);
-        CHECK(device_model->decode_batch(batch_tokens, 2, batch_states,
-                                         &batch_scratch, batch_logits.data(),
-                                         &error));
-        std::vector<float> actual_a(batch_logits.begin(),
-                                    batch_logits.begin() + vocab);
-        std::vector<float> actual_b(batch_logits.begin() + vocab,
-                                    batch_logits.end());
-        const auto diff_a = logits_diff(actual_a, ref_logits_a);
-        const auto diff_b = logits_diff(actual_b, ref_logits_b);
-        std::printf("real CUDA batch decode (%s): row0 max_abs=%.6g "
-                    "max_rel=%.6g row1 max_abs=%.6g max_rel=%.6g\n",
-                    label, diff_a.first, diff_a.second, diff_b.first,
-                    diff_b.second);
-        // Every group core is bitwise with the serial path, so greedy tokens
-        // cannot diverge between batch and single-sequence serving.
-        CHECK(actual_a == ref_logits_a);
-        CHECK(actual_b == ref_logits_b);
-        CHECK(batch_a.length == ref_a.length);
-        CHECK(batch_b.length == ref_b.length);
-    };
-    check_batch_decode({2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007},
-                       {3000, 3001, 3002, 3003, 3004}, "below split");
+    // Batched decode: every row must reproduce the single-sequence logits
+    // bitwise. The cases cover the group cores below split depth, a mixed group
+    // crossing it, and the full 8-wide decode tile.
+    const auto check_batch_decode =
+        [&](const std::vector<std::vector<std::int32_t>>& prompts,
+            const char* label) {
+            using instinct::models::qwen38::cuda::DeviceBatchState;
+            using instinct::models::qwen38::cuda::DeviceModelState;
+            const int count = static_cast<int>(prompts.size());
+            std::vector<DeviceModelState> batch_states;
+            std::vector<DeviceModelState> ref_states;
+            batch_states.reserve(static_cast<std::size_t>(count));
+            ref_states.reserve(static_cast<std::size_t>(count));
+            for (int index = 0; index < count; ++index) {
+                DeviceModelState state = device_model->new_state();
+                CHECK(device_model->forward(
+                    prompts[static_cast<std::size_t>(index)].data(),
+                    static_cast<int>(prompts[static_cast<std::size_t>(index)].size()),
+                    &state, nullptr, &error));
+                batch_states.push_back(std::move(state));
+                ref_states.push_back(device_model->new_state());
+                CHECK(device_model->clone_state(
+                    batch_states[static_cast<std::size_t>(index)],
+                    &ref_states[static_cast<std::size_t>(index)]));
+            }
+            std::vector<std::int32_t> batch_tokens(
+                static_cast<std::size_t>(count));
+            std::vector<std::vector<float>> ref_logits(
+                static_cast<std::size_t>(count), std::vector<float>(vocab));
+            for (int index = 0; index < count; ++index) {
+                batch_tokens[static_cast<std::size_t>(index)] = 4000 + index;
+                CHECK(device_model->decode(
+                    batch_tokens[static_cast<std::size_t>(index)],
+                    &ref_states[static_cast<std::size_t>(index)],
+                    ref_logits[static_cast<std::size_t>(index)].data(), &error));
+            }
+            std::vector<DeviceModelState*> state_ptrs(
+                static_cast<std::size_t>(count));
+            for (int index = 0; index < count; ++index) {
+                state_ptrs[static_cast<std::size_t>(index)] =
+                    &batch_states[static_cast<std::size_t>(index)];
+            }
+            DeviceBatchState batch_scratch;
+            std::vector<float> batch_logits(static_cast<std::size_t>(count) * vocab);
+            CHECK(device_model->decode_batch(
+                batch_tokens.data(), count, state_ptrs.data(), &batch_scratch,
+                batch_logits.data(), &error));
+            for (int index = 0; index < count; ++index) {
+                const auto begin = batch_logits.begin() + index * vocab;
+                const std::vector<float> actual(begin, begin + vocab);
+                const auto diff =
+                    logits_diff(actual, ref_logits[static_cast<std::size_t>(index)]);
+                std::printf("real CUDA batch decode (%s): row%d max_abs=%.6g "
+                            "max_rel=%.6g\n",
+                            label, index, diff.first, diff.second);
+                // Every group core is bitwise with the serial path, so greedy
+                // tokens cannot diverge between batch and single serving.
+                CHECK(actual == ref_logits[static_cast<std::size_t>(index)]);
+                CHECK(batch_states[static_cast<std::size_t>(index)].length ==
+                      ref_states[static_cast<std::size_t>(index)].length);
+            }
+        };
+    check_batch_decode({{2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007},
+                        {3000, 3001, 3002, 3003, 3004}},
+                       "below split");
     std::vector<std::int32_t> long_prompt;
     long_prompt.reserve(70);
     for (int i = 0; i < 70; ++i) {
         long_prompt.push_back(1000 + (i * 37) % 20000);
     }
-    check_batch_decode(long_prompt, {3000, 3001, 3002, 3003, 3004},
+    check_batch_decode({long_prompt, {3000, 3001, 3002, 3003, 3004}},
                        "split depth");
     std::vector<std::int32_t> deep_prompt;
     deep_prompt.reserve(255);
     for (int i = 0; i < 255; ++i) {
         deep_prompt.push_back(2000 + (i * 53) % 20000);
     }
-    check_batch_decode(long_prompt, deep_prompt, "4 vs 8 splits");
+    check_batch_decode({long_prompt, deep_prompt}, "4 vs 8 splits");
+    std::vector<std::vector<std::int32_t>> wide_prompts;
+    wide_prompts.push_back(long_prompt);
+    for (int index = 0; index < 7; ++index) {
+        wide_prompts.push_back({3000 + index, 3001 + index, 3002 + index,
+                                3003 + index, 3004 + index, 3005 + index,
+                                3006 + index, 3007 + index});
+    }
+    check_batch_decode(wide_prompts, "8-wide mixed depth");
 
     // Session<DeviceModel> integration: greedy sampling must match the CPU argmax.
     const instinct::frontend::GenerateRequest request{

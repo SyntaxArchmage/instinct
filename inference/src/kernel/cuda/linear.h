@@ -6,6 +6,11 @@
 #include <cstdint>
 
 namespace instinct::kernel::cuda {
+// Largest row count whose Q5_K result stays on the f32 lane path, so every
+// output row is bitwise with a seq=1 call. Serving decode groups are at most
+// this wide; wider calls (prefill) take the dp4a full tiles.
+inline constexpr int kRowExactMaxTokens = 16;
+
 // True when CUDA linear has a fused kernel for w_type.
 bool linear_supports(std::int32_t w_type);
 

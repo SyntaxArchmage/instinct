@@ -46,9 +46,9 @@ void compare_rows(const char* name, const instinct::test::DeviceBuffer& batch,
 // The full-model GDN batch drift was not in the linear shapes (those are
 // bitwise). Compare the block composition itself: batch project/core/out on
 // two clones vs two per-sequence gdn_block calls, then the projections alone.
-void compare_buffers(const char* name, const instinct::test::DeviceBuffer& batch,
-                     const instinct::test::DeviceBuffer& reference,
-                     std::size_t elements) {
+double compare_buffers(const char* name, const instinct::test::DeviceBuffer& batch,
+                       const instinct::test::DeviceBuffer& reference,
+                       std::size_t elements) {
     std::vector<float> got(elements);
     std::vector<float> want(elements);
     CHECK(batch.download(got.data(), got.size() * sizeof(float)));
@@ -62,6 +62,7 @@ void compare_buffers(const char* name, const instinct::test::DeviceBuffer& batch
     }
     std::printf("%s batch-vs-single: %s max_abs=%.9g first=%zu\n", name,
                 first == got.size() ? "bitwise" : "DIFF", max_abs, first);
+    return max_abs;
 }
 
 void check_batch_composition(const instinct::models::qwen38::Config& config,
@@ -162,8 +163,6 @@ void check_batch_composition(const instinct::models::qwen38::Config& config,
           instinct::kernel::cuda::Status::Ok);
     instinct::test::DeviceBuffer device_batch_out;
     CHECK(device_batch_out.allocate(x.size() * sizeof(float)));
-    // The batched ssm_out projection is not bitwise for the actual o values
-    // (4.8e-7 here); run it per sequence, like the core, to keep greedy parity.
     float* batch_out = static_cast<float*>(device_batch_out.data());
     CHECK(instinct::models::qwen38::cuda::gdn_out(
               config, weights, o_batch, 1, x0, batch_out) ==
@@ -171,7 +170,19 @@ void check_batch_composition(const instinct::models::qwen38::Config& config,
     CHECK(instinct::models::qwen38::cuda::gdn_out(
               config, weights, o_batch + inner, 1, x1, batch_out + hidden) ==
           instinct::kernel::cuda::Status::Ok);
-    compare_buffers("gdn block out", device_batch_out, device_ref, x.size());
+    CHECK(compare_buffers("gdn block out", device_batch_out, device_ref,
+                          x.size()) == 0.0);
+
+    // Batched output projection from the same o values: the gate for batching
+    // ssm_out/wo in decode_batch.
+    instinct::test::DeviceBuffer device_batch_out_all;
+    CHECK(device_batch_out_all.allocate(x.size() * sizeof(float)));
+    CHECK(instinct::models::qwen38::cuda::gdn_out(
+              config, weights, o_batch, 2, xb,
+              static_cast<float*>(device_batch_out_all.data())) ==
+          instinct::kernel::cuda::Status::Ok);
+    CHECK(compare_buffers("gdn block out batch", device_batch_out_all, device_ref,
+                          x.size()) == 0.0);
 }
 void check_real_gdn() {
     const char* path = std::getenv("INSTINCT_TEST_MODEL");
