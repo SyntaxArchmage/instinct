@@ -314,8 +314,9 @@ void check_real_model() {
         }
         return prompt;
     };
-    check_batch_decode({make_prompt(8, 2000, 1), make_prompt(5, 3000, 1)},
-                       "below split");
+    const std::vector<std::int32_t> short_prompt = make_prompt(8, 2000, 1);
+    check_batch_decode({short_prompt}, "single sequence");
+    check_batch_decode({short_prompt, make_prompt(5, 3000, 1)}, "below split");
     const std::vector<std::int32_t> long_prompt = make_prompt(70, 1000, 37);
     check_batch_decode({long_prompt, make_prompt(5, 3000, 1)}, "split depth");
     check_batch_decode({long_prompt, make_prompt(255, 2000, 53)},

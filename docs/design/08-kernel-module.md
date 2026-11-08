@@ -511,13 +511,17 @@ trig/H2D 全部删除。同步返回。
   （真实 `token_embd` 是 Q4_0）。`test_cuda_embedding` 覆盖六种类型、重复 token、
   invalid/unsupported。
 - `argmax_rows(logits, rows, vocab, ids)`：device `[rows, vocab]` → 每行第一个最大值
-  （与 host sampler 的 tie-break 相同），one block per row；某行任一 logit 非有限时
-  该行写 **-1**（caller 只让该行失败，与 host sampler 的逐 row 语义一致）。batch
-  decode 的 greedy tail 用它把 argmax 留在 device，只回传 `[batch]` ids；非 greedy
-  的 batch 仍回传完整 logits，single-pending/serial decode 仍走 host logits（未接
-  device tail，是已记录的 follow-up）。`test_cuda_argmax` 覆盖并列（取第一个）、负
-  最大值、多行、Inf/NaN→-1 与 invalid args；`test_cuda_real_model` 对 5 个 batch
-  场景逐行比对 device id 与 host argmax，`test_interleave` 走 CPU fallback。
+  （与 host sampler 的 tie-break 相同；`-0.0` 先归一成 `+0.0`，否则 ordered-float 会
+  把两个相等的零按大小分开）。每行按 `vocab/(4*threads)` 切成至多 64 个 block 并行
+  扫，partial 按 packed key（ordered-float | ~index）用 `max` 归约，再一个 block
+  收尾 unpack——一个 block 独占一行的版本台架 220 µs，拆开后
+  **13 µs**（8×248320；rows=1 13 µs）。某行任一 logit 非有限时该行写 **-1**
+  （caller 只让该行失败，与 host sampler 的逐 row 语义一致）；rows ≤ 256。
+  batch decode 与 single-pending 的 greedy tail 都用它把 argmax 留在 device，只回传
+  ids；非 greedy 的 batch 仍回传完整 logits。`test_cuda_argmax` 覆盖并列（取第一
+  个）、signed zero、负最大值、多行、Inf/NaN→-1 与 invalid args；`test_cuda_real_model`
+  对 6 个 batch 场景（single-sequence 即 batch(1)）逐行比对 device id、host argmax 与
+  bitwise logits，`test_interleave` 走 CPU fallback。
 - `models/qwen3.8-27b/cuda/swiglu_mlp`：device SwiGLU MLP block。`DeviceMlpWeights`
   上传 gate/up/down 三个 `DeviceMatrix` 与 post-attention norm；`DeviceMlpWorkspace`
   在首次 forward 时按 seq lazy reserve（grow-only，更小 seq 复用大 buffer）。组合
@@ -709,6 +713,11 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   全部主层权重，更大模型/多 session 的 weight streaming 与 upload 时机仍未定。
   `DeferSync` 的 stream ownership 也是 OPEN：当前 thread-local + legacy default
   stream，multi-session/stream policy 落地时要显式传 stream/context。
+- greedy decode tail 的剩余 host 路径：库级 `Session::step()`/`run_once`
+  （max_batch=1）仍回传 logits 并在 host sampling；prefill 的最后一个 logits row
+  也仍走 host（每请求一次）。driver 的 `run_batch` 已全部接 device argmax。
+  `argmax_rows` 的 partials 是 kernel 内的 thread-local workspace（同 q8 workspace），
+  未纳入 runtime allocator / CUDA graph 的固定地址迁移。
 - CUDA `linear` 的 tail 已按 4 → 2 → 1 拆分：2-token tail 走一个 tile（一次 weight
   pass），3-token = 2+1。speculative 仍未转正，吞吐与归因见
   [11](11-prefill-forward.md) §4；CPU linear tile 见

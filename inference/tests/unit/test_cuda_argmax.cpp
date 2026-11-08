@@ -52,6 +52,12 @@ void check_argmax() {
     expect_ids(negative, 1, vocab, {731}, "cuda argmax negative");
 
     // Two rows with independent maxima.
+    // -0.0 and +0.0 compare equal in the sampler; the first one still wins.
+    std::vector<float> zeros(static_cast<std::size_t>(vocab), -1.0f);
+    zeros[100] = -0.0f;
+    zeros[900] = 0.0f;
+    expect_ids(zeros, 1, vocab, {100}, "cuda argmax signed zero");
+
     std::vector<float> rows_logits(2 * static_cast<std::size_t>(vocab), 0.0f);
     rows_logits[17] = 1.0f;
     rows_logits[vocab + 993] = 2.0f;
@@ -73,10 +79,9 @@ void check_argmax() {
     CHECK(instinct::kernel::cuda::argmax_rows(&value, 1, 0, &id) == Status::Error);
 }
 
-// Readout: the batch decode tail scans [8, vocab] per step; the kernel is
-// latency-bound at one block per row, so track it across changes.
-void time_argmax() {
-    constexpr int rows = 8;
+// Readout: the batch decode tail scans [rows, vocab] per step; track it across
+// changes. rows=1 is the single-pending path, rows=8 the full decode group.
+void time_argmax(int rows) {
     constexpr int vocab = 248320;
     const std::size_t count = static_cast<std::size_t>(rows) * vocab;
     std::vector<float> logits(count);
@@ -113,6 +118,7 @@ void time_argmax() {
 int main() {
     return instinct::test::run_cuda_test("CUDA argmax", [] {
         check_argmax();
-        time_argmax();
+        time_argmax(8);
+        time_argmax(1);
     });
 }

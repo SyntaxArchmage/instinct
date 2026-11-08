@@ -334,13 +334,14 @@ median 1.56 ms，恰好每 step 一个——step 边界的 sync/logits download/
 GDN cache 之前的 trace，kernel 数不变、间隙可能略高估。下一步的 host 侧目标是
 这个 step gap：host greedy scan 实测 **204 µs/row**（`test_sampler`，248320 vocab），
 B=8 一步的 sampling 约 1.6 ms，再加 7.9 MB 的 logits D2H——**device-side argmax 已
-落地**（[08](08-kernel-module.md) §10 的 `argmax_rows`；batch decode 的 greedy tail
-只回传 token ids，非 greedy 仍回传 logits；single-pending/serial decode 仍走 host
-logits，是 follow-up）。readout 从上一组 2.46–2.49/2.85–2.89/3.56–3.76 到
-2.49–2.52/2.92–2.95/3.85–3.88 req/s（两次 run 的范围；c=8 的 +2.4%…+8.2% 与每 step
-去掉 ~1.4 ms 的 host scan 与 7.9 MB D2H 一致，paired A/B 仍欠）。`argmax_rows` 台架
-（8×248320）**220 µs/call**——one block per row 只有 8 个 SM 在扫 7.9 MB；
-per-row 多 block + packed `atomicMax` 还能再压一个量级，列入 follow-up。
+落地**（[08](08-kernel-module.md) §10 的 `argmax_rows`；batch decode 与
+single-pending 的 greedy tail 只回传 token ids，非 greedy 仍回传 logits；库级
+`Session::step()`/`run_once` 仍走 host logits，是 follow-up）。`argmax_rows` 每行拆
+16 个 block（kernel 台架见 08 §10）。readout 从上一组
+2.46–2.49/2.85–2.89/3.56–3.76 到 **2.49–2.54/2.92–2.96/3.85–3.88 req/s**、
+decode **67.5–68.7 t/s**（多次 run 的范围；c=8 的 +2.4%…+8.2% 与每 step 去掉 ~1.4 ms
+的 host scan 与 7.9 MB D2H 一致，decode 与 c=8 增量都在自报的 ±4% 带内；paired A/B
+仍欠）。
 
 - `linear_q4_dp4a` 的 occupancy/指令路径、attention/GDN kernel、CUDA graph + PDL +
   per-layer/epilogue fusion 一起推进。

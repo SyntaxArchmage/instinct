@@ -331,17 +331,36 @@ public:
                           : InterleavedEvent::Progressed;
         }
 
-        // One pending sequence uses the serial decode path: decode_batch(1)
-        // would add the row copy and batch-scratch overhead for no sharing.
+        // One pending sequence normally takes the serial decode path:
+        // decode_batch(1) would add the row copy and batch-scratch overhead
+        // for no sharing. A greedy token is the exception: the device argmax
+        // tail costs one setup pass and saves the 1 MB logits D2H plus the
+        // host scan, so it goes through decode_batch_argmax(1) instead.
         if (pending_.size() == 1) {
             const PendingDecode& pending = pending_.front();
             auto entry = slot_for(pending.item.sequence_id);
             Request& request = *entry->second.request;
             Slot& slot = entry->second;
             const auto started = std::chrono::steady_clock::now();
-            const bool ok = slot.session.decode_pending(error);
+            // A single greedy sequence takes the same device tail as a group:
+            // the host never sees the logits row.
+            bool ok = false;
+            bool argmax_done = false;
+            if constexpr (detail::has_batch_argmax<ModelT>::value) {
+                if (slot.session.greedy_sampling()) {
+                    typename Session<ModelT>::State* state = slot.session.state();
+                    std::int32_t id = -1;
+                    ok = model_.decode_batch_argmax(&pending.step.token, 1, &state,
+                                                    &batch_scratch_, &id, error);
+                    if (ok) ok = slot.session.accept_sampled(id, error);
+                    argmax_done = true;
+                }
+            }
+            if (!argmax_done) ok = slot.session.decode_pending(error);
             if (ok) slot.decode_ns += elapsed_ns(started);
             if (!ok) {
+                const std::string message = message_of(error, "decode failed");
+                (void)slot.session.reject_decoded(message);
                 collect(end_item(entry, request, FinishReason::Cancelled));
                 return InterleavedEvent::Failed;
             }
