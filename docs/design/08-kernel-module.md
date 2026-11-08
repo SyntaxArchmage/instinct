@@ -442,24 +442,27 @@ trig/H2D 全部删除。同步返回。
   prefetch 按 barrier 成本推断仍更慢（未单独测）。把 `expf` 前移到
   `softplus_affine` epilogue 可再省约 3% kernel time（≈0.26% prefill），低于噪声，
   不在本 diff 做。kChunks=8（prefill 0.380 s）与 kColumns=16（0.375–0.377 s）也
-  更慢。当前 grid 是 one block per (head, 32-column group)、每列 4 lane 切 key_dim，
-  两次归约用 4-lane shuffle；27B 下为 192 blocks × 128 threads（decode tokens=1 的
-  中位 21.8 → 12.8 µs）。8-way key split 在 decode kernel-time 实测持平、在 prefill
-  更慢，留到 token 维度并行化时再评估。`test_cuda_gdn_step` 覆盖
+  更慢。当时是每列 4 lane 切 key_dim、两次归约用 4-lane shuffle；27B 下 192
+  blocks × 128 threads。8-way key split 在 decode kernel-time 实测持平、在 prefill
+  更慢；这条 mapping 已被下一条的 warp-per-chunk 取代。`test_cuda_gdn_step` 覆盖
   partial block、partial column group、grouped key heads、value_dim cap 与 27B 形状
   （48 value / 16 key heads，128×128），同时对比 state 与 out（atol/rtol 1e-5）。
-  **scan 的 cell+k 缓存与 kernel parameter（2026-11-08）**：delta-rule 两遍都
-  读 state，把每 lane 的 `key_dim/kChunks` 个 cell（27B：32）和对应的 k 值保留在
-  register 数组里，第二遍不再读 state 或 k。cached 路径只在 chunk 恰好满
-  （`end - begin == kCachedCells`）时启用、无 per-cell guard；其他 key_dim 走原来
-  的两遍 loop。cell+k 缓存由 batch 与 serial 两个 kernel 共用；`StatePointers`
-  按值传参落 local memory 的问题只在 batch kernel，`__grid_constant__` 也只作用于
-  它。27B、`DeferSync` 台架（shape 为 (tokens, batch)）：**(1,8) 56.5 → 23.6–24.5
-  µs；(1,1) B=1 decode 5.9 µs（旧 nsys 的 12.8 是跨 harness，不可直接比）；
-  (32,1)/(128,1) prefill chunk 154.3/594.0 → 94.9/363.3 µs**。两个 kernel 都是
-  168 regs、0 stack、0 spill，`delta_cell` 与算术次序相同，batch-vs-single 仍
-  逐位；batch kernel 用 `__launch_bounds__(kBlockThreads, 3)` 钉住 168-reg 的
-  3 CTAs/SM 档（只差 1 个 register 就会掉到 2）。
+  **scan 的 cell+k 缓存、warp-per-chunk 映射与 kernel parameter（2026-11-08）**：
+  delta-rule 两遍都读 state，把每 lane 的 `key_dim/kChunks` 个 cell（27B：32）和
+  对应的 k 值保留在 register 数组里，第二遍不再读 state 或 k。cached 路径只在
+  chunk 恰好满时启用、无 per-cell guard；其他 key_dim 走两遍 loop。两个 kernel
+  改成 **warp = key chunk、lane = column**：state 访存从每指令 4 条 128B line
+  变成 1 条，k/q 变成广播；跨 warp 的两处归约走 shared（每 token 2 次 barrier；
+  去掉中间那次后，下一次 partials 写由 sums 后的 barrier 排序），加法树与旧的
+  4-lane shuffle 相同（`(p0+p2)+(p1+p3)`，集中在一个 `sum4`），所以与旧结果逐位
+  一致；两个 kernel 的 token 体也合成一个 `scan_head` 共用。cell+k 缓存由两个
+  kernel 共用；`StatePointers` 按值传参落 local memory 的问题只在 batch kernel，
+  `__grid_constant__` 也只作用于它。27B、`DeferSync` 台架（shape 为
+  (tokens, batch)）：**(1,8) 56.5 → 15.9–16.0 µs；(1,1) B=1 decode 6.0 → 4.8–5.0
+  µs；(32,1)/(128,1) prefill chunk 154.3/594.0 → 54.7–54.9/205.5–206.0 µs**
+  （serial 约 2.8×）。batch kernel 168 regs / 1024 B smem、serial 206 regs，
+  0 stack、0 spill；batch-vs-single 仍逐位；batch kernel 用
+  `__launch_bounds__(kBlockThreads, 3)` 钉住 3 CTAs/SM 档。
   `kChunks=8`（batch 37.9 µs，32/128 token 141.3/546.3）与 block 级 shared state
   tile（global traffic 不降，state 访存 192 vs 64 次/thread-token，自然布局
   4-way bank conflict）均否决。serving readout 见 [20](20-serving-ceiling.md)。
@@ -687,6 +690,7 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
 | 把 CPU reference 放到 `models/` 或 tests | 违反 I11，且 parity oracle 应属于 kernel |
 | decode split-KV 用 intra-block shared-memory combine | 每个 head 的 split warp 必须同 block，split 数受 blockDim 限制；cross-block 保留独立 combine kernel，split 数可随 context 增长，代价是每层一次 ~3 µs 的 combine launch |
 | 把 `attention_split` 并入 `attention(..., splits, partials)` | decode-only 约束会退化成注释；C ABI 形状未定，保留两个 shim 让约束留在签名里 |
+| GDN state 布局改成 `[head][i2][column][chunk]` | warp-per-chunk mapping 用同样的 warp 内 128B 连续性达到（台架 batch 16.0 µs vs 布局变体的 18.7 µs）；改布局要动 `gdn_step.h` contract 与 CPU reference/state 比对 |
 
 ## OPEN
 
@@ -710,16 +714,6 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode 的 per-key 延迟已用
   KV prefetch 压低（§10）；split 数仍是固定档 4/8/16（`total>=64` 启用），自适应
   split、2 q-heads per warp 与 block 级 shared KV staging + cp.async 未做。
-- GDN state 的布局：`[heads, key_dim, value_dim]` 下，一个 warp 的每次 state
-  load/store 跨 4 条 128B line（4 个 chunk lane 相距 key_dim 行）；ncu 显示 L1
-  wavefront 数是限制资源（DRAM 1.4%）。临时变体改成 `[head][i2][column][chunk]`
-  后 wavefronts −36%，batch-8 ~24 → 18.7 µs、serial 32/128 token ~95 → 79/299 µs
-  （单次 kernel-only 变体，未过 state parity gate；基线以 §10 的 23.6–24.5 与
-  94.9/363.3 µs 为准）；
-  但布局是 `gdn_step.h` 的 contract，要同时改两个 kernel、uncached 路径与
-  CPU reference/test 的 state 比对，未做。另一个不改布局的方向：每 warp 一个
-  chunk（state 128B 连续、k/q 全 broadcast），需要 4-warp shared reduction
-  （2 barriers/token）。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行。`gdn_scan` 的
   local 变体（更宽 key split、列数、per-warp 广播）已实测出局；cell cache 之后
   `gdn_scan` 在 128-token prefill 的 share 按台架折算约 5–6%（cache 前 8.5%；
