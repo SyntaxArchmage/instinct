@@ -379,7 +379,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
 // on the 27B prefill shapes. That costs 128 registers, so those tiles run two
 // blocks per SM; decode tiles (Tokens=1) keep one row per warp and five blocks
 // per SM, where the kernel is weight-bandwidth bound and occupancy matters more
-// than x reuse. K-lane decode widths 3..8 instead take the 64-register budget:
+// than x reuse. K-lane decode widths 2..8 instead take the 64-register budget:
 // the lane layout spills at five blocks per SM. The epilogue is a
 // runtime value applied once per warp in the lane-0 store, outside the
 // accumulation loop.
@@ -390,7 +390,7 @@ template <typename Unit, int Tokens, int Rows>
 constexpr int warp_blocks_per_sm() {
     if constexpr (Rows > 1) return kBlocksPerSmRows;
     if constexpr (Tokens == kTokensPerWarp) return kBlocksPerSm;
-    if constexpr (Unit::kLaneContiguous && Tokens >= 3) return kBlocksPerSm;
+    if constexpr (Unit::kLaneContiguous && Tokens >= 2) return kBlocksPerSm;
     return kBlocksPerSmDecode;
 }
 

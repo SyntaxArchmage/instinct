@@ -237,8 +237,9 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   `kLaneMaxTokens` 从 1 改为 8：row-exact 的 decode 调用（≤ `kRowExactMaxTokens`=16，
   覆盖 serving decode group）按 8-token chunk 走 f32 K-lane path，每行与 seq=1
   **bitwise**；更宽的 prefill 调用 full tile 仍走 int8 dp4a。K-lane 的
-  `Tokens > 2` instantiation 用 4 blocks/SM（64 regs）减少 spill，Tokens=1/2 保持
-  5 blocks/SM。
+  `Tokens >= 2` instantiation 用 4 blocks/SM（64 regs）减少 spill，Tokens=1 保持
+  5 blocks/SM（ptxas：pair tile 在 5 blocks/SM 下 loop 内 3 条 local op，4 blocks
+  下 0 条）。
   **Q4_0 的所有 activation 行走 int8 dp4a**（已决定的量化 activation 路径）：
   chunk 的 activation 先按 32-element block 量化成 int8（每 block 一个 float
   scale，`quantize_q8_kernel`），权重 nibble 用 `__vsub4` 一次减 8 变成 signed
