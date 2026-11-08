@@ -113,9 +113,16 @@ void check_split_group_parity() {
         int batch;
         int splits;
         int heads_per_warp;
+        int kv_len;
     };
     const GroupCase cases[] = {
-        {1, 32, 1}, {4, 32, 2}, {kMaxBatch, 32, 2}, {kMaxBatch, 64, 3}};
+        {1, 32, 1, kKvLen},
+        {4, 32, 2, kKvLen},
+        {kMaxBatch, 32, 2, kKvLen},
+        {kMaxBatch, 64, 3, kKvLen},
+        // 9 keys over 64 splits leaves most chunks empty: the unit-minor warp
+        // mapping must still write the empty online-softmax partial.
+        {kMaxBatch, 64, 3, 9}};
 
     const auto q = instinct::test::pattern(kHeads * kHeadDim, 5, 7, 13);
     const auto k = instinct::test::pattern(kKvLen * kKvHeads * kHeadDim, 3, 11, 17);
@@ -165,8 +172,6 @@ void check_split_group_parity() {
         v_ptrs[index] = v_ptr;
         partial_ptrs[index] = static_cast<float*>(group_partials[index].data());
         out_ptrs[index] = static_cast<float*>(group_out[index].data());
-        lens[index] = kKvLen;
-        splits[index] = cases[0].splits;  // overwritten per case
     }
     std::vector<float> single_values(q.size());
     std::vector<float> group_values(q.size());
@@ -179,13 +184,14 @@ void check_split_group_parity() {
         if (probe.batch == 1) continue;
         // Same split partition as the group, so the combine order is the same.
         CHECK(instinct::kernel::cuda::attention_split(
-                  q_ptr, k_ptr, v_ptr, kKvLen, kHeads, kKvHeads, kHeadDim,
+                  q_ptr, k_ptr, v_ptr, probe.kv_len, kHeads, kKvHeads, kHeadDim,
                   probe.splits, static_cast<float*>(single_partials.data()),
                   static_cast<float*>(single_out.data())) ==
               instinct::kernel::cuda::Status::Ok);
         CHECK(single_out.download(single_values.data(), q_bytes));
         for (int index = 0; index < kMaxBatch; ++index) {
             splits[index] = probe.splits;
+            lens[index] = probe.kv_len;
         }
         CHECK(instinct::kernel::cuda::attention_split_batch(
                   q_ptrs, k_ptrs, v_ptrs, lens, splits, partial_ptrs, out_ptrs,

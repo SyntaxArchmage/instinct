@@ -319,8 +319,11 @@ __global__ void attention_split_batch_kernel(AttentionPointers pointers, int hea
         warps = units * pointers.splits[sequence];
     }
     const int splits = pointers.splits[sequence];
-    const int head_base = (local / splits) * HeadsPerWarp;
-    const int split = local % splits;
+    // Unit-minor: one split's units are adjacent warps, so a kv_head's units
+    // share a block (and one L1) instead of sitting `splits` warps apart on
+    // different SMs, where each unit issues its own copy of the K/V reads.
+    const int head_base = (local % units) * HeadsPerWarp;
+    const int split = local / units;
     attend_split_heads<Values, HeadsPerWarp>(
         pointers.q[sequence], pointers.k[sequence], pointers.v[sequence],
         head_base, heads, kv_heads, splits, split, pointers.kv_len[sequence],
