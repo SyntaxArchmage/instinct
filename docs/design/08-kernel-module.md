@@ -400,9 +400,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   归约顺序变化只在 f32 tolerance 内（CPU reference 测试通过），
   batch-vs-single 仍逐位（同一 kernel/顺序）。部署 readout（batch tier，
   c=2/4/8）对比本节 pair 段的基线（2.44–2.57/2.97–2.98/3.90–3.91 req/s、
-  decode 69.8–70.0、prefill 342.5–344.5 t/s，两次 run 范围）：**后测
-  2.63/3.06/4.04 req/s、decode 70.8–71.0 t/s、prefill 347.4–348.3 t/s**
-  （两次独立 run 一致，三个并发档同向）。
+  decode 69.8–70.0、prefill 342.5–344.5 t/s，两次 run 范围）：后测 3 次 run
+  的范围为 **c=2/4/8 = 2.62–2.63/2.98–3.06/4.02–4.04 req/s、decode
+  70.8–71.0 t/s、prefill 344.6–348.3 t/s**；c=2、c=8 与 decode/prefill
+  三次同向，c=4 两次 3.06、一次 2.98（落在基线 range 内）。
   剩余修法：(1) model 层把 beta+alpha 合成一个 96-row 输出；beta 是
   `Sigmoid`、alpha 是 `SoftplusAffine`，合成会超出上面「epilogue 最多一个
   `[seq, out_dim]` + 两个 `[out_dim]` 向量」的辅助载体约定，需要 segmented
