@@ -415,6 +415,9 @@ trig/H2D 全部删除。同步返回。
   **KV prefetch（2026-11-08）**：原先每个 key 的 K/V load 都在 `warp_sum` 归约链之后，
   一个 warp 的串行链约 0.95 µs/key；group decode 的台架用 27B shape（24 heads /
   4 kv_heads / head_dim 256 / batch 8，24 blocks，`DeferSync` 下只计 kernel）。
+  台架里 8 个 sequence 共享同一份 K/V（32K 时 unique 268 MB，serving 是 2.15 GB），
+  所以本节 group 台架的绝对 µs 都是 serving 的下界，相对档位也只在差距大于噪声时
+  可外推（32K 的 ≤1% 见 OPEN）。
   把下一个 key 的 K/V 在**当前 key 的 dot reduction 之前**载入寄存器
   （online-softmax 的更新顺序不变，parity 不受影响），非 split 路径的链降到
   ~0.4 µs/key：kv_len=32 **30.4 → 12.5 µs**、kv_len=256 **223.1 → 71.4 µs**
@@ -449,12 +452,16 @@ trig/H2D 全部删除。同步返回。
   | 32768 | 64 | 1691.0 | 32 | 1702.6 |
 
   阈值：≥8192 用 64、≥2048 用 32、≥1024 用 16、≥256 用 8、否则 4（原 “≥1024 用 16”
-  只在 1024–2047 仍最优）。2048 的 32 挡主要由 4096 支撑（32 vs 16 287.9 → −13%，
-  2048 本身只有 −2%）。64 的收益集中在 8–16K（约 2%），32K 只有 ≤1%（在 run-to-run
-  噪声内）；
-  它的 partials 是 32 的两倍（24 heads × splits × 258 × 4 B × 8 seq ≈ 12.7 MB），
-  若要省内存可在 ≥16384 退回 32。台架里 8 个 sequence 共享同一份 K/V（32K 时 unique
-  268 MB，serving 是 2.15 GB），绝对 µs 是 serving 的下界。`test_cuda_attention` 的 split cases
+  只在 1024–2047 仍最优）。表中的“对照档”取同一 total 下未选用档中最快的一档；4096 的
+  16 档为 287.9 µs（换 32 后 −13%，是 ≥2048 阈值的主证据；2048 本身 32 只比 16 快 2%），
+  64 档为 258.9 µs（比 32 慢 3.5%，是 64 档在 4K 的成本）。64 的收益集中在 8–16K（约
+  2%），32K 只有 ≤1%（在 run-to-run 噪声内）；64 档的 partials 是 32 的两倍（24 heads ×
+  64 splits × 258 × 4 B ≈ 1.58 MB/seq），serial/batch core 一次按 64-split stride 预留
+  （serial 1.58 MB；batch 按当前 deep 序列数，8 deep ≈ 12.7 MB、`kBatchKernelMax=16`
+  上限 ≈ 25.4 MB）。这是刻意的 allocation 设计：ladder 随上下文加深时不再在 decode 步内
+  做 cudaMalloc + D2D copy；admission 新 deep 序列时仍可能 grow 一次（按 deep 数而非
+  batch capacity 预留，用较小的常驻换掉 admission 的一次性 alloc）。台架共享 K/V 的
+  下界说明见 harness 定义处。`test_cuda_attention` 的 split cases
   覆盖多 splits（含 32）、空 split、head_dim 全档位与 invalid/unsupported；block test
   覆盖 `total>=64` 的真实 dispatch；真实 27B 的 `decode_batch` 用 2050-token prompt
   覆盖 32-split 档（batch-vs-single bitwise）。
@@ -737,6 +744,7 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
 | decode split-KV 用 intra-block shared-memory combine | 每个 head 的 split warp 必须同 block，split 数受 blockDim 限制；cross-block 保留独立 combine kernel，split 数可随 context 增长，代价是每层一次 ~3 µs 的 combine launch |
 | 把 `attention_split` 并入 `attention(..., splits, partials)` | decode-only 约束会退化成注释；C ABI 形状未定，保留两个 shim 让约束留在签名里 |
 | GDN state 布局改成 `[head][i2][column][chunk]` | warp-per-chunk mapping 用同样的 warp 内 128B 连续性达到（台架 batch 16.0 µs vs 布局变体的 18.7 µs）；改布局要动 `gdn_step.h` contract 与 CPU reference/state 比对 |
+| split attention 去掉 KV prefetch（靠 occupancy 隐藏 load 延迟） | 每个档位都慢于 prefetch（§10：256/8 37.4 vs 22.2、1024/16 70.3 vs 66.2、4096/32 457 vs 250、32768/64 2547 vs 1691 µs） |
 
 ## OPEN
 
@@ -766,8 +774,13 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   KV prefetch 与 split 档位压低（§10）；自适应 split、2 q-heads per warp 与 block 级
   shared KV staging + cp.async 未做。27B 的 GQA 是 24 q-heads / 4 kv-heads：同一
   kv_head 的 6 个 q-head 各自加载同一份 K/V（6× 重复），把 2 个 q-head 合到一个 warp
-  可让 K/V load 按 head 摊薄一半（split 路径 warp 数仍足够），是下一步的首选结构改动。KV f16 已实测否决（§10 的死路 (h)）：容量收益
-  要等 half2 per-key 路径落地后再评估，q8 同理需先证明 bandwidth-bound。
+  可让 K/V load 按 head 摊薄一半（split 路径 warp 数仍足够），是 decode 侧的首要结构
+  候选（预期收益，尚未 A/B）。32K 档 64 对 32 的 ≤1% 差异是在共享 K/V 台架上测的，
+  serving 的 8× unique KV 下是否仍成立未测（差异本身在噪声内，ladder 不依赖它）。
+  split partials 的 grow 仍走 `reserve` 的 D2D copy（scratch 内容已死）；若 admission
+  resize 在 serving 可测，可改成不保内容的 allocate。KV f16 已实测否决（§10 的死路
+  (h)）：容量收益要等 half2 per-key 路径落地后再评估，q8 同理需先证明
+  bandwidth-bound。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行。`gdn_scan` 的
   local 变体（更宽 key split、列数、per-warp 广播）已实测出局；cell cache 之后
   `gdn_scan` 在 128-token prefill 的 share 按台架折算约 5–6%（cache 前 8.5%；

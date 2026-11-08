@@ -472,7 +472,10 @@ void time_attention_group(int kv_len, int splits) {
 int main() {
     return instinct::test::run_cuda_test("CUDA attention", [] {
         check_attention();
-        // Baseline (non-split) and the split ladder: {kv_len, splits}.
+        // Baseline (non-split) and the split ladder: {kv_len, splits}. Each
+        // depth keeps the chosen rung plus its fastest adjacent alternative;
+        // 32K/16 was dropped once 64 won there (16 is neither the pick nor an
+        // adjacent rung).
         const int cases[][2] = {
             {32, 0},   {256, 0},  {128, 4},  {256, 8},  {256, 16},
             {512, 8},  {512, 16}, {1024, 16}, {1024, 32}, {2048, 16},
