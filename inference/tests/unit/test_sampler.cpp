@@ -1,5 +1,6 @@
 #include "runtime/sampler.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -495,6 +496,26 @@ void test_large_vocab() {
     CHECK(count_token(sampler, logits.data(), static_cast<int>(logits.size()), 12345, 10) ==
           10);
 }
+// Greedy scan cost over the 27B vocab: a batched decode step samples one row
+// per session on the host, and that scan sits in the per-step host gap.
+void time_greedy_scan() {
+    constexpr int vocab = 248320;
+    std::vector<float> logits(vocab);
+    for (int i = 0; i < vocab; ++i) {
+        logits[static_cast<std::size_t>(i)] =
+            static_cast<float>((i * 37) % 1009) / 1009.0f;
+    }
+    Sampler sampler({0.0f, 0, 1.0f, 0});
+    const auto start = std::chrono::steady_clock::now();
+    constexpr int kReps = 10;
+    for (int rep = 0; rep < kReps; ++rep) {
+        (void)sampler.sample(logits.data(), vocab);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start);
+    std::cout << "greedy scan " << vocab << ": "
+              << elapsed.count() / 1000.0 / kReps << " us/call\n";
+}
 }  // namespace
 
 int main() {
@@ -511,6 +532,7 @@ int main() {
         test_penalties();
         test_invalid();
         test_large_vocab();
+        time_greedy_scan();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;

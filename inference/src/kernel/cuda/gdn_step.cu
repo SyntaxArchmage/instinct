@@ -34,8 +34,21 @@ __device__ __forceinline__ float delta_cell(float cell, float key, float decay,
     return cell * decay + key * scratch;
 }
 
-// Cached pass 1: load this lane's cells and key values, and accumulate the dot
-// product. Keeping the key values saves the second pass its k re-read.
+// Loads this lane's cells from the state array (the resident scan does this
+// once, before its token loop).
+__device__ __forceinline__ void load_state_cells(float (&cells)[kCachedCells],
+                                                 const float* state,
+                                                 int value_dim) {
+#pragma unroll
+    for (int i = 0; i < kCachedCells; ++i) {
+        cells[i] = state[static_cast<std::size_t>(i) * value_dim];
+    }
+}
+
+// Cached pass 1: load the key values and accumulate the dot product. A
+// non-resident scan also loads the cells here; a resident scan (serial
+// prefill) keeps them in registers across tokens.
+template <bool kResident>
 __device__ __forceinline__ float load_cells(float (&cells)[kCachedCells],
                                             float (&keys)[kCachedCells],
                                             const float* state, const float* key,
@@ -43,15 +56,20 @@ __device__ __forceinline__ float load_cells(float (&cells)[kCachedCells],
     float partial = 0.0f;
 #pragma unroll
     for (int i = 0; i < kCachedCells; ++i) {
-        cells[i] = state[static_cast<std::size_t>(i) * value_dim];
+        if constexpr (!kResident) {
+            cells[i] = state[static_cast<std::size_t>(i) * value_dim];
+        }
         keys[i] = key[i];
         partial += cells[i] * keys[i];
     }
     return partial;
 }
 
-// Cached pass 2: rescale each cell, write it back, and accumulate the output.
-__device__ __forceinline__ float update_cells(const float (&cells)[kCachedCells],
+// Cached pass 2: rescale each cell and accumulate the output. A non-resident
+// scan writes the cell back at once; a resident scan keeps it for the next
+// token and writes the whole slice once after its token loop.
+template <bool kResident>
+__device__ __forceinline__ float update_cells(float (&cells)[kCachedCells],
                                               const float (&keys)[kCachedCells],
                                               float* state, const float* query,
                                               int value_dim, float decay,
@@ -60,10 +78,23 @@ __device__ __forceinline__ float update_cells(const float (&cells)[kCachedCells]
 #pragma unroll
     for (int i = 0; i < kCachedCells; ++i) {
         const float cell = delta_cell(cells[i], keys[i], decay, scratch);
-        state[static_cast<std::size_t>(i) * value_dim] = cell;
+        if constexpr (kResident) {
+            cells[i] = cell;
+        } else {
+            state[static_cast<std::size_t>(i) * value_dim] = cell;
+        }
         sum += cell * query[i];
     }
     return sum;
+}
+
+// Writes a resident scan's cells back after its token loop.
+__device__ __forceinline__ void store_cells(const float (&cells)[kCachedCells],
+                                            float* state, int value_dim) {
+#pragma unroll
+    for (int i = 0; i < kCachedCells; ++i) {
+        state[static_cast<std::size_t>(i) * value_dim] = cells[i];
+    }
 }
 
 // Cross-warp reduction of the four key chunks. The add order matches the old
@@ -78,6 +109,10 @@ __device__ __forceinline__ float sum4(const float (&values)[kChunks][kColumns],
 // `row_base` is the first token's index in q/k/v/gate/beta/out (a serial scan
 // passes 0, a batch sequence passes its row offset). Shared by the serial and
 // batch kernels so their arithmetic cannot drift: batch-vs-single is bitwise.
+// `kResident` keeps the cells in registers across tokens (a serial prefill
+// chunk owns its state slice for the whole launch); a batch sequence scans one
+// token, so it writes each cell back at once.
+template <bool kResident>
 __device__ __forceinline__ void scan_head(
     float* state, std::size_t row_base, const float* q, const float* k,
     const float* v, const float* gate, const float* beta, int tokens, int heads,
@@ -94,6 +129,11 @@ __device__ __forceinline__ void scan_head(
     float* const state_begin =
         column_state + static_cast<std::size_t>(begin) * value_dim;
     const float scale = 1.0f / sqrtf(static_cast<float>(key_dim));
+    float cells[kCachedCells];
+    float keys[kCachedCells];
+    if constexpr (kResident) {
+        if (cached) load_state_cells(cells, state_begin, value_dim);
+    }
     __shared__ float partials[kChunks][kColumns];
     __shared__ float sums[kChunks][kColumns];
     for (int t = 0; t < tokens; ++t) {
@@ -105,12 +145,10 @@ __device__ __forceinline__ void scan_head(
             row * qk_stride + static_cast<std::size_t>(key_head) * key_dim;
         const float* q_head = q + qk_offset;
         const float* k_head = k + qk_offset;
-        float cells[kCachedCells];
-        float keys[kCachedCells];
         float partial = 0.0f;
         if (cached) {
-            partial =
-                load_cells(cells, keys, state_begin, k_head + begin, value_dim);
+            partial = load_cells<kResident>(cells, keys, state_begin,
+                                            k_head + begin, value_dim);
         } else if (valid) {
             for (int i = begin; i < end; ++i) {
                 partial += column_state[static_cast<std::size_t>(i) * value_dim] *
@@ -128,8 +166,9 @@ __device__ __forceinline__ void scan_head(
         }
         float sum = 0.0f;
         if (cached) {
-            sum = update_cells(cells, keys, state_begin, q_head + begin, value_dim,
-                               decay, scratch);
+            sum = update_cells<kResident>(cells, keys, state_begin,
+                                          q_head + begin, value_dim, decay,
+                                          scratch);
         } else if (valid) {
             for (int i = begin; i < end; ++i) {
                 const std::size_t index = static_cast<std::size_t>(i) * value_dim;
@@ -146,10 +185,14 @@ __device__ __forceinline__ void scan_head(
                 column] = sum4(sums, lane) * scale;
         }
     }
+    if constexpr (kResident) {
+        if (cached) store_cells(cells, state_begin, value_dim);
+    }
 }
 
-// One block per (head, 32-column group). The cached path sits at ~164
-// registers (rounded by the allocator), i.e. three CTAs per SM.
+// One block per (head, 32-column group). A serial scan owns its state slice
+// for the whole launch, so it keeps the cells resident (128 registers, four
+// CTAs per SM).
 __global__ void gdn_scan_kernel(float* __restrict__ state,
                                 const float* __restrict__ q,
                                 const float* __restrict__ k,
@@ -161,7 +204,7 @@ __global__ void gdn_scan_kernel(float* __restrict__ state,
                                 float* __restrict__ out) {
     const int column = static_cast<int>(blockIdx.x) * kColumns +
                        (static_cast<int>(threadIdx.x) & 31);
-    scan_head(state, 0, q, k, v, gate, beta, tokens, heads,
+    scan_head<true>(state, 0, q, k, v, gate, beta, tokens, heads,
               static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.y) % key_heads,
               key_dim, value_dim, qk_stride, v_stride, out_stride, out, column,
               static_cast<int>(threadIdx.x) >> 5,
@@ -183,8 +226,8 @@ __global__ void __launch_bounds__(kBlockThreads, 3) gdn_scan_batch_kernel(
     const int sequence = static_cast<int>(blockIdx.z);
     const int column = static_cast<int>(blockIdx.x) * kColumns +
                        (static_cast<int>(threadIdx.x) & 31);
-    scan_head(states.state[sequence],
-              static_cast<std::size_t>(sequence) * tokens, q, k, v, gate, beta,
+    scan_head<false>(states.state[sequence],
+                     static_cast<std::size_t>(sequence) * tokens, q, k, v, gate, beta,
               tokens, heads, static_cast<int>(blockIdx.y),
               static_cast<int>(blockIdx.y) % key_heads, key_dim, value_dim,
               qk_stride, v_stride, out_stride, out, column,

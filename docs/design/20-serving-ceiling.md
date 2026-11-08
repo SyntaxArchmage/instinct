@@ -280,8 +280,8 @@ prefill（seq=32）。逐项：
   1.5 ms 约减半（trace 未复读）。上面的 step 分解里 `gdn_scan_batch`（2.7 ms）经
   [08](08-kernel-module.md) §10 的 cell+k 缓存与 warp-per-chunk 映射按台架 3.5×
   外推为 ~0.8 ms/step（serial 同结构，prefill 同样受益）。两处改动后的
-  batch-tier readout **2.46–2.47/2.85–2.88/3.56–3.75 req/s、decode 67.5–68.2 t/s、
-  prefill 338–340 t/s**（三次 run 的范围，c=8 的 run-to-run 波动约 ±4%；对照
+  batch-tier readout **2.46–2.49/2.85–2.89/3.56–3.76 req/s、decode 67.5–68.2 t/s、
+  prefill 338–342 t/s**（多次 run 的范围，c=8 的 run-to-run 波动约 ±4%；对照
   attention prefetch 后的 2.40/2.80/3.60、65.4–66.4 t/s、323 t/s。单次 readout 未
   保存 run artifact，paired A/B 仍欠）。
 - **prefill 占 trace kernel time 约 28%**：10 个 32-token prefill 共约 0.90 s
@@ -331,7 +331,10 @@ median 1.56 ms，恰好每 step 一个——step 边界的 sync/logits download/
 合计 35.9 ms。结论：**CUDA graph 这类 launch/fusion 最多回收 ~4% 的 decode wall**
 （(a) 部分），已在 Phase 3 的 <10–15% exit bar 之内；剩下的 (b) 是 host 侧 step
 记账，单独处理。CUPTI 开销会略微放大 kernel 间隙；审计用的是 attention prefetch /
-GDN cache 之前的 trace，kernel 数不变、间隙可能略高估。
+GDN cache 之前的 trace，kernel 数不变、间隙可能略高估。下一步的 host 侧目标是
+这个 step gap：host greedy scan 实测 **204 µs/row**（`test_sampler`，248320 vocab），
+B=8 一步的 sampling 约 1.6 ms，再加 7.9 MB 的 logits D2H——device-side argmax
+（只回传 token id）是下一步的候选。
 
 - `linear_q4_dp4a` 的 occupancy/指令路径、attention/GDN kernel、CUDA graph + PDL +
   per-layer/epilogue fusion 一起推进。

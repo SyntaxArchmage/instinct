@@ -455,17 +455,20 @@ trig/H2D 全部删除。同步返回。
   变成 1 条，k/q 变成广播；跨 warp 的两处归约走 shared（每 token 2 次 barrier；
   去掉中间那次后，下一次 partials 写由 sums 后的 barrier 排序），加法树与旧的
   4-lane shuffle 相同（`(p0+p2)+(p1+p3)`，集中在一个 `sum4`），所以与旧结果逐位
-  一致；两个 kernel 的 token 体也合成一个 `scan_head` 共用。cell+k 缓存由两个
-  kernel 共用；`StatePointers` 按值传参落 local memory 的问题只在 batch kernel，
+  一致；两个 kernel 的 token 体也合成一个 `scan_head` 共用。serial 实例额外把
+  cells 常驻 register（一次 prefill chunk 独占自己的 state 切片，循环结束才写回，
+  32/128-token 的 state round-trip 从每 token 一次降到每 launch 一次；batch 实例
+  只扫 1 个 token，保持逐 token 写回）。cell+k 缓存由两个 kernel 共用；
+  `StatePointers` 按值传参落 local memory 的问题只在 batch kernel，
   `__grid_constant__` 也只作用于它。27B、`DeferSync` 台架（shape 为
-  (tokens, batch)）：**(1,8) 56.5 → 15.9–16.0 µs；(1,1) B=1 decode 6.0 → 4.8–5.0
-  µs；(32,1)/(128,1) prefill chunk 154.3/594.0 → 54.7–54.9/205.5–206.0 µs**
-  （serial 约 2.8×）。batch kernel 168 regs / 1024 B smem、serial 206 regs，
-  0 stack、0 spill；batch-vs-single 仍逐位；batch kernel 用
-  `__launch_bounds__(kBlockThreads, 3)` 钉住 3 CTAs/SM 档。
-  `kChunks=8`（batch 37.9 µs，32/128 token 141.3/546.3）与 block 级 shared state
-  tile（global traffic 不降，state 访存 192 vs 64 次/thread-token，自然布局
-  4-way bank conflict）均否决。serving readout 见 [20](20-serving-ceiling.md)。
+  (tokens, batch)）：**(1,8) 56.5 → 15.9–16.1 µs；(1,1) B=1 decode 6.0 → 4.9 µs；
+  (32,1)/(128,1) prefill chunk 154.3/594.0 → 41.4/157 µs**（serial 约 3.7×）。
+  batch kernel 168 regs / 1024 B smem、serial 128 regs，0 stack、0 spill；
+  batch-vs-single 仍逐位；batch kernel 用 `__launch_bounds__(kBlockThreads, 3)`
+  钉住 3 CTAs/SM 档。
+  `kChunks=8` 与 block 级 shared state tile 在旧 mapping 下测过且更慢；现 mapping
+  固定 `kChunks == 4`（归约是 4-way 树），这两项不再适用。serving readout 见
+  [20](20-serving-ceiling.md)。
 - `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素
   （block 链已改用 linear/rms_norm 的 epilogue；这些 shim 保留为通用 op 并由 test
   覆盖）；
