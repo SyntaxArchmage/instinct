@@ -336,6 +336,11 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   已实测否决（见 [13](13-lm-head-quantized.md)）。不再尝试 tile 行复用。
   结论：当前 tile 的数据复用已经用尽，instruction 数（每 weight 的 nibble 解包 +
   int→float + scale/bias FMA，约 3 条/元素）才是瓶颈，继续加复用没有收益。
+  (g) 16-token dp4a full tile（2026-11-08 复测）：gate shape 的 `<16,4>` 在
+  T=16/32/64/128 为 0.178/0.300/0.573/1.106 ms（`<16,1>` 0.259/0.508/1.007/
+  1.985），均慢于 8-token 同 T（上表）；weight 读减半没有兑现，这条路径不在
+  weight-traffic bound（与 (c) 的 0.433 s 一致）。prefill 的下一步不在 token
+  tile。
   decode 的 profile（128-token prompt，nsys，每 token，unroll 与 decode dp4a 之前）：Q4_0 linear 12.5 ms、Q5_K
   1.2、Q6_K lm_head 1.1、attention 1.1、rms_norm 0.9、F32 linear 0.8、GDN 0.6、Q4_1
   0.34、conv1d 0.14，合计约 18.6 ms kernel + 约 1.7 ms launch 间隙 ≈ 20.3 ms/token
@@ -441,15 +446,17 @@ trig/H2D 全部删除。同步返回。
   更慢，留到 token 维度并行化时再评估。`test_cuda_gdn_step` 覆盖
   partial block、partial column group、grouped key heads、value_dim cap 与 27B 形状
   （48 value / 16 key heads，128×128），同时对比 state 与 out（atol/rtol 1e-5）。
-  **batch scan 的 cell 缓存与 kernel parameter（2026-11-08）**：delta-rule 两遍都
+  **scan 的 cell+k 缓存与 kernel parameter（2026-11-08）**：delta-rule 两遍都
   读 state，把每 lane 的 `key_dim/kChunks` 个 cell（27B：32）和对应的 k 值保留在
   register 数组里，第二遍不再读 state 或 k。cached 路径只在 chunk 恰好满
   （`end - begin == kCachedCells`）时启用、无 per-cell guard；其他 key_dim 走原来
-  的两遍 loop。四项合起来（cell+k 保留、`StatePointers` 按值传参落 local memory
-  改 `__grid_constant__`、无 guard 的 unrolled 体）把同 27B 形状、batch 8 的台架
-  从 **56.5 → 24.5 µs/call**；serial kernel（prefill 与 B=1 decode）同结构后
-  32/128 token **154.3/594.0 → 95.6/366.8 µs**（1.6×）；两者都是 168 regs、
-  0 stack、0 spill，`delta_cell` 与算术次序相同，batch-vs-single 仍逐位。
+  的两遍 loop。两项机制（cell+k 缓存；`StatePointers` 按值传参落 local memory，
+  改 `__grid_constant__`）用在 batch 与 serial 两个 kernel 上。27B、`DeferSync`
+  台架：**batch8 56.5 → 23.6–24.5 µs；serial tokens=1 12.8 → 5.9 µs；32/128 token
+  154.3/594.0 → 94.9/363.3 µs**。两个 kernel 都是 168 regs、0 stack、0 spill，
+  `delta_cell` 与算术次序相同，batch-vs-single 仍逐位；batch kernel 用
+  `__launch_bounds__(kBlockThreads, 3)` 钉住 168-reg 的 3 CTAs/SM 档（只差 1 个
+  register 就会掉到 2）。
   `kChunks=8`（batch 37.9 µs，32/128 token 141.3/546.3）与 block 级 shared state
   tile（global traffic 不降，state 访存 192 vs 64 次/thread-token，自然布局
   4-way bank conflict）均否决。serving readout 见 [20](20-serving-ceiling.md)。
@@ -618,7 +625,8 @@ T=1..128（commit 3b0f168 的基线）：
 **不是 HBM 读数**，可能 L2-fed/instruction-bound；生产里每个 layer 的 weight 远大于
 L2。相对 gate 仍在同一 harness 上比较，但不能把「30% HBM」或「3.3× 到 HBM」当结论；
 按同一 weight traffic 的口径，T=128 的上限约 **2.5×**（T=8 的 3.3× 只是单点外推）。
-(b) prefill 的 per-call 时间随 tile 数线性增长：kernel 按 8-token tile 重读 weight。
+(b) prefill 的 per-call 时间随 tile 数线性增长：kernel 按 8-token tile 重读 weight；
+16-token dp4a tile 已复测否决（见 §10 的死路 (g)）。
 
 这条路径此前有两次 negative result：上面 WMMA 的 per-unit shared round-trip（慢
 4×），以及更早的 16-token `mma.sync` prefill tile（0.420 s vs dp4a 0.397 s）。本
@@ -699,10 +707,19 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode 的 per-key 延迟已用
   KV prefetch 压低（§10）；split 数仍是固定档 4/8/16（`total>=64` 启用），自适应
   split、2 q-heads per warp 与 block 级 shared KV staging + cp.async 未做。
+- GDN state 的布局：`[heads, key_dim, value_dim]` 下，一个 warp 的每次 state
+  load/store 跨 4 条 128B line（4 个 chunk lane 相距 key_dim 行）；ncu 显示 L1
+  wavefront 数是限制资源（DRAM 1.4%）。临时变体改成 `[head][i2][column][chunk]`
+  后 wavefronts −36%，batch-8 23.5 → 18.7 µs、serial 32/128 token 96 → 79/299 µs；
+  但布局是 `gdn_step.h` 的 contract，要同时改两个 kernel、uncached 路径与
+  CPU reference/test 的 state 比对，未做。另一个不改布局的方向：每 warp 一个
+  chunk（state 128B 连续、k/q 全 broadcast），需要 4-warp shared reduction
+  （2 barriers/token）。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行。`gdn_scan` 的
-  local 变体（更宽 key split、列数、per-warp 广播）已实测出局（128-token prefill 的
-  8.5%）；token 维度的 chunked/WY delta rule 或 parallel scan 是下一个改动，但排在
-  linear/MMQ 之后，且会改变浮点结合顺序、需重跑 `test_cuda_gdn_step` 的 atol/rtol。
+  local 变体（更宽 key split、列数、per-warp 广播）已实测出局；cell cache 之后
+  `gdn_scan` 在 128-token prefill 的 share 约 5–6%（cache 前 8.5%）。token
+  维度的 chunked/WY delta rule 或 parallel scan 是下一个改动，但排在 linear/MMQ
+  之后，且会改变浮点结合顺序、需重跑 `test_cuda_gdn_step` 的 atol/rtol。
   conv1d 的 token 并行是独立且更简单的改动。elementwise `softplus_affine` shim 仅
   保留为通用 op（GDN 已用 linear epilogue）。
 - strided shim（`rms_norm_strided` / `sigmoid_mul_strided` / `gdn_scan`）与已决定的

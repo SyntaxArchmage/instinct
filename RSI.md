@@ -48,11 +48,11 @@ benchmark）已完成；本 loop 进入
      chunked/continuous 调度与 tile；③ Phase 3 的 launch/fusion audit（burst-only
      窗口量化 gap）；alpha/beta 的合并与 split-K 见 08 §10 的剩余修法。Q6_K
      lm_head 按 [13] 已否决两条替代路径，不再投入。单 kernel 微优化在 serving
-     readout 分辨不出时要补 A/B：batch kernel 用 server `batch` tier 与
-     `test_cuda_gdn_step`/`test_cuda_attention` 的台架（standard tier 只覆盖
-     B=1 路径，对 batch kernel 是 vacuous）；attention KV prefetch 与 GDN
-     cell 缓存两项待补。不要把 readout 的“噪声内”当 gate。每轮只做其中一块的
-     0→1。
+     readout 分辨不出时要补 A/B：serial 路径（B=1 decode/prefill）用 RSI_PERF
+     的 standard tier；batch kernel 用 server `batch` tier + `test_cuda_gdn_step`/
+     `test_cuda_attention` 台架（standard tier 对它是 vacuous）。欠账：上述
+     attention prefetch 与 GDN scan cache 各补 A/B，不把 readout 的“噪声内”当
+     gate。每轮只做其中一块的 0→1。
 2. **Phase 2** — prefill tensor-core/MMQ + chunked prefill + prefix cache（tensor-core
    见 08 §11：int8 mma.sync 已 deferred）；KV 先 f16 再 q8；长上下文
    flash-decoding/split-KV。

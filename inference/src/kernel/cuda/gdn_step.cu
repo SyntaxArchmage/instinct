@@ -20,7 +20,8 @@ constexpr int kBlockThreads = kChunks * kColumns;
 // Key-dim cells per lane kept across the delta-rule passes. The update needs
 // the full dot product before it can rescale a cell, so the two passes are
 // inherent; retaining the cells keeps the second pass off the state array.
-// The array stays in registers; larger key_dim keeps the two-pass path.
+// The cached path applies only when a lane's key slice is exactly
+// kCachedCells wide; other key_dim keeps the two-pass loop.
 constexpr int kCachedCells = 128 / kChunks;
 static_assert(kCachedCells * kChunks >= 128, "cache must cover the 27B key_dim");
 static_assert(32 % kChunks == 0, "lane groups must divide a warp");
@@ -152,8 +153,10 @@ struct StatePointers {
 };
 
 // One block per (head, 32-column group, sequence); tokens are processed in
-// order so each sequence's recurrent state advances by one step each.
-__global__ void gdn_scan_batch_kernel(
+// order so each sequence's recurrent state advances by one step each. The
+// cached path sits at 168 registers, exactly three CTAs per SM; the launch
+// bound keeps a later register bump from silently halving occupancy.
+__global__ void __launch_bounds__(kBlockThreads, 3) gdn_scan_batch_kernel(
     const __grid_constant__ StatePointers states, const float* __restrict__ q,
     const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ gate, const float* __restrict__ beta, int tokens,

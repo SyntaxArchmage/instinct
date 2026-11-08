@@ -210,6 +210,7 @@ int main() {
     return instinct::test::run_cuda_test("CUDA gdn_step", [] {
         check_gdn_step();
         time_gdn_scan(1, 8);
+        time_gdn_scan(1, 1);
         time_gdn_scan(32, 1);
         time_gdn_scan(128, 1);
     });
