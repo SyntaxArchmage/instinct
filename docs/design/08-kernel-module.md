@@ -423,8 +423,11 @@ trig/H2D 全部删除。同步返回。
   512 / splits=8 **65.0 → 34.7 µs**；split<8> 的 register 48 → 72、occupancy
   5 → 3 blocks/SM，但链缩短的收益更大。2-deep 预取更慢（18.1 / 86.8 µs），不采用；
   每 key 的 `current = next` 仍编译成 16 个 FSEL（95 条指令里约 17%），ping-pong
-  展开可去掉但延迟受限下没有 wall-clock 收益。更深的选项（2 q-heads per warp、
-  block 级 shared KV staging + cp.async、自适应 split）见 OPEN。
+  展开可去掉但延迟受限下没有 wall-clock 收益。**no-prefetch 变体（靠 occupancy
+  隐藏 load 延迟）在 split 路径上每个档位都慢于表中选用档**（2026-11-08：256/8
+  37.4、1024/16 70.3、4096/32 457、32768/64 2547 µs），prefetch 保留。
+  更深的选项（2 q-heads per warp、block 级 shared KV staging + cp.async、自适应
+  split）见 OPEN。
 - `attention_split(..., splits, partials, out)`：decode（`q_len=1`）的 split-KV。
   每个 head 的 key range 切成 `splits` 段，一个 warp 算一段的 online-softmax partial
   （values 连续块 + 末尾 `(max, sum)` stats，总大小 `heads*splits*(head_dim+2)`），
@@ -446,8 +449,12 @@ trig/H2D 全部删除。同步返回。
   | 32768 | 64 | 1691.0 | 32 | 1702.6 |
 
   阈值：≥8192 用 64、≥2048 用 32、≥1024 用 16、≥256 用 8、否则 4（原 “≥1024 用 16”
-  只在 1024–2047 仍最优）。64 的 partials 是 32 的两倍（24 heads × splits × 258 ×
-  4 B × 8 seq ≈ 12.7 MB），只在 ≥8192 才划算。`test_cuda_attention` 的 split cases
+  只在 1024–2047 仍最优）。2048 的 32 挡主要由 4096 支撑（32 vs 16 287.9 → −13%，
+  2048 本身只有 −2%）。64 的收益集中在 8–16K（约 2%），32K 只有 ≤1%（在 run-to-run
+  噪声内）；
+  它的 partials 是 32 的两倍（24 heads × splits × 258 × 4 B × 8 seq ≈ 12.7 MB），
+  若要省内存可在 ≥16384 退回 32。台架里 8 个 sequence 共享同一份 K/V（32K 时 unique
+  268 MB，serving 是 2.15 GB），绝对 µs 是 serving 的下界。`test_cuda_attention` 的 split cases
   覆盖多 splits（含 32）、空 split、head_dim 全档位与 invalid/unsupported；block test
   覆盖 `total>=64` 的真实 dispatch；真实 27B 的 `decode_batch` 用 2050-token prompt
   覆盖 32-split 档（batch-vs-single bitwise）。
@@ -757,7 +764,9 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
 - CUDA attention 的 prefill K/V 复用：warp-per-(query, head) 在 `q_len>1` 时重复读
   K/V；长 prompt 的 flash-attention style tiling 仍 OPEN。decode 的 per-key 延迟已用
   KV prefetch 与 split 档位压低（§10）；自适应 split、2 q-heads per warp 与 block 级
-  shared KV staging + cp.async 未做。KV f16 已实测否决（§10 的死路 (h)）：容量收益
+  shared KV staging + cp.async 未做。27B 的 GQA 是 24 q-heads / 4 kv-heads：同一
+  kv_head 的 6 个 q-head 各自加载同一份 K/V（6× 重复），把 2 个 q-head 合到一个 warp
+  可让 K/V load 按 head 摊薄一半（split 路径 warp 数仍足够），是下一步的首选结构改动。KV f16 已实测否决（§10 的死路 (h)）：容量收益
   要等 half2 per-key 路径落地后再评估，q8 同理需先证明 bandwidth-bound。
 - GDN prefill 形状：`gdn_scan` 与 batched `conv1d` 都按 token 串行。`gdn_scan` 的
   local 变体（更宽 key split、列数、per-warp 广播）已实测出局；cell cache 之后

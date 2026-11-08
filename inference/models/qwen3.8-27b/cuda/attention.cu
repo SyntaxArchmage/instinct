@@ -27,9 +27,12 @@ namespace {
 // Decode at depth splits the KV range across warps. The ladder is H800-measured
 // (27B group harness; numbers and thresholds live in 08 §10).
 constexpr int kDecodeSplitMinKeys = 64;
+// Widest ladder rung; the split scratch is reserved for it once so a decode
+// step crossing 2048/8192 keys never resizes it mid-flight.
+constexpr int kMaxDecodeSplits = 64;
 
 int decode_splits(int total) {
-    if (total >= 8192) return 64;
+    if (total >= 8192) return kMaxDecodeSplits;
     if (total >= 2048) return 32;
     if (total >= 1024) return 16;
     if (total >= 256) return 8;
@@ -39,6 +42,14 @@ int decode_splits(int total) {
 // One decode-depth policy for both cores: batch and serial must pick the same
 // attention partition at the same depth to stay bitwise.
 bool uses_split_decode(int total) { return total >= kDecodeSplitMinKeys; }
+
+// Widest-rung scratch for `sequences` deep sequences; reserving the maximum once
+// keeps the grow-only buffer from resizing when the ladder climbs mid-session.
+std::size_t split_scratch_bytes(const AttentionGeometry& dims, int sequences) {
+    return kc::attention_split_scratch(dims.heads, kMaxDecodeSplits,
+                                       dims.key_length) *
+           static_cast<std::size_t>(sequences) * sizeof(float);
+}
 
 
 // q/k RMS norm for `rows` tokens: qg is [rows, heads, 2*head_dim], k rows are
@@ -238,10 +249,7 @@ kc::Status attention_core(const Config& config,
     const bool split_decode = seq == 1 && uses_split_decode(total);
     const int splits = split_decode ? decode_splits(total) : 1;
     if (split_decode) {
-        const std::size_t partial_bytes =
-            kc::attention_split_scratch(dims.heads, splits, dims.key_length) *
-            sizeof(float);
-        if (!workspace->split_partials.reserve(partial_bytes)) {
+        if (!workspace->split_partials.reserve(split_scratch_bytes(dims, 1))) {
             return kc::Status::Error;
         }
     }
@@ -303,17 +311,12 @@ kc::Status attention_core_batch(const Config& config,
     if (!rope.covers(rot)) return kc::Status::Error;
     const AttentionGeometry& dims = *shape;
     int split_sequences = 0;
-    int max_splits = 0;
     for (int index = 0; index < batch; ++index) {
         if (states[index] == nullptr || positions[index] < 0) {
             return kc::Status::Error;
         }
         // Decode rows have q_len 1, so a sequence's total depth is past + 1.
-        const int total = positions[index] + 1;
-        if (uses_split_decode(total)) {
-            ++split_sequences;
-            max_splits = std::max(max_splits, decode_splits(total));
-        }
+        if (uses_split_decode(positions[index] + 1)) ++split_sequences;
     }
     if (!workspace->reserve(batch, dims.hidden, dims.q_dim)) {
         return kc::Status::Error;
@@ -321,9 +324,10 @@ kc::Status attention_core_batch(const Config& config,
     std::size_t split_stride = 0;
     if (split_sequences > 0) {
         split_stride =
-            kc::attention_split_scratch(dims.heads, max_splits, dims.key_length);
-        if (!workspace->split_partials.reserve(split_stride * split_sequences *
-                                               sizeof(float))) {
+            kc::attention_split_scratch(dims.heads, kMaxDecodeSplits,
+                                        dims.key_length);
+        if (!workspace->split_partials.reserve(split_scratch_bytes(
+                dims, split_sequences))) {
             return kc::Status::Error;
         }
     }
