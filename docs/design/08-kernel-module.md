@@ -579,6 +579,24 @@ trig/H2D 全部删除。同步返回。
   12-float（48 B）padding——8-lane 组内 32 个 bank 恰好铺满、无冲突，且仍 16-B
   对齐（cp.async 拷贝条数不变）；把 tile 布局与 q/partials/out 解耦，而不是强迫
   所有访问共用 8-float stride。
+  **12-float padded tile 消除了冲突但输在 staging 延迟（2026-11-09 实测并否决）**：
+  按上一段的 follow-up，只给 staged tile 的 lane run 做 12-float（48 B）padding，
+  q/partials/out 保持 8-float lane-contiguous：`12*L mod 32`（L=0..7）为
+  0/12/24/4/16/28/8/20，8-lane 组铺满 32 个 bank；tile 仍 16-B 对齐，每 lane 仍是
+  两个 16 B cp.async 拷贝。冲突确实消失：ncu 的 bank conflicts 7,135（strided 基线
+  5,218；被否决的 lane-contiguous 是 2,105,227）、shared-load wavefronts 2,104,287
+  （基线 2,102,370）；几何 REG:96 / STACK:0 / SHARED:19,456 B/block（18,432 tile +
+  1,024）/ 6 CTAs，所有 bitwise 门绿。但每条 split 行都退步 1.5–1.7×：
+  32K/64/b8 unique 1194 → 2041.6/2038.6/2044.1、16K 629 → 1016.8/1017.1/1018.4、
+  8K 344 → 527.0/527.2/525.8（128/4 17.4 → 33.2、2048/64 92.5 → 148.3），非 split
+  行不变。计数器排除了“多干活”：指令 25.56M → 23.21M、shared wavefronts 与
+  achieved warps 持平，所以损失是**延迟**——每个 warp 的 cp.async 目标被打散到
+  48 B 跨度的槽位，每 key 的拷贝完成变慢，而 `wait_prior(1)` 正是等它；padding 还
+  把 tile 的 shared 足迹翻倍（13,312 → 19,456 B/block）没有换回任何东西。这证伪了
+  计划的前提“每 lane 仍发同样两个 16 B 拷贝，所以 staging 免费”：条数不变，但落点
+  不再跨 lane 合并。结论：staged tile 的 lane run 必须保持连续落点；128-bit 化只能
+  用在全局侧（q/partials/out），或接受共享读的冲突；shared tile 的宽访问这条线
+  到此为止。
   **ring 深度不是杠杆（2026-11-09 实测）**：把上面的 double-buffer 泛化成 N 槽 ring
   （prologue 预填 N-1 个 key、`__pipeline_wait_prior(N-2)`、用 ring cursor 替掉 buffer
   swap）后逐档实测（idle GPU 1，同 session，pinned 行 32768/64/b8 unique）：已提交的
