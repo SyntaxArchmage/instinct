@@ -107,7 +107,7 @@ void report_envelope(const std::vector<float>& actual,
 // The serial scan over `tokens` steps on the shape families the chunked form must
 // cover, against the CPU reference applied once per token.
 void check_scan_envelope(int heads, int key_heads, int key_dim, int value_dim,
-                         int tokens, const char* name) {
+                         int tokens, const char* name, bool assert_close) {
     const std::size_t state_values =
         static_cast<std::size_t>(heads) * key_dim * value_dim;
     const std::size_t qk_values =
@@ -182,6 +182,16 @@ void check_scan_envelope(int heads, int key_heads, int key_dim, int value_dim,
                     (std::string(name) + " state").c_str());
     report_envelope(actual_out, expected_out,
                     (std::string(name) + " out").c_str());
+    // The small shapes hold the tight envelope (the 27B shape has no tight
+    // target, so it is only reported and generation parity decides it).
+    if (assert_close) {
+        instinct::test::expect_close(actual_state, expected_state,
+                                     (std::string(name) + " state").c_str(), 1e-5,
+                                     1e-5);
+        instinct::test::expect_close(actual_out, expected_out,
+                                     (std::string(name) + " out").c_str(), 1e-5,
+                                     1e-5);
+    }
 }
 
 // The chunked WY form of the same recurrence, written as executable algebra so
@@ -298,13 +308,34 @@ void check_gdn_step() {
     check_case(2, 2, 8, 100, "cuda gdn_step partial column group");
     check_case(48, 16, 128, 128, "cuda gdn_step 27B shape");
 
-    // The envelope the chunked scan must converge inside (08 section 10).
-    constexpr int kAuditTokens = 8;
-    check_scan_envelope(2, 2, 4, 8, kAuditTokens, "partial block");
-    check_scan_envelope(6, 2, 4, 8, kAuditTokens, "grouped key heads");
-    check_scan_envelope(2, 2, 2, 512, kAuditTokens, "value_dim cap");
-    check_scan_envelope(2, 2, 8, 100, kAuditTokens, "partial column group");
-    check_scan_envelope(48, 16, 128, 128, kAuditTokens, "27B shape");
+    // Token matrix: 2 and 8 are pure pairs, 3/5/7 exercise the odd tail the
+    // chunked path hands to its serial step (and the pair/tail interleaving).
+    const int audit_tokens[] = {2, 3, 5, 7, 8};
+    struct AuditShape {
+        int heads;
+        int key_heads;
+        int key_dim;
+        int value_dim;
+        const char* name;
+    };
+    const AuditShape shapes[] = {
+        {2, 2, 4, 8, "partial block"},
+        {6, 2, 4, 8, "grouped key heads"},
+        {2, 2, 2, 512, "value_dim cap"},
+        {2, 2, 8, 100, "partial column group"},
+    };
+    for (const auto& shape : shapes) {
+        for (const int tokens : audit_tokens) {
+            check_scan_envelope(shape.heads, shape.key_heads, shape.key_dim,
+                                shape.value_dim, tokens,
+                                (std::string(shape.name) + " tokens " +
+                                 std::to_string(tokens)).c_str(), true);
+        }
+    }
+    // The 27B shape reports both a pure-pair run and one that ends in the odd
+    // tail; its envelope is recorded, not asserted.
+    check_scan_envelope(48, 16, 128, 128, 8, "27B shape tokens 8", false);
+    check_scan_envelope(48, 16, 128, 128, 3, "27B shape tokens 3", false);
 
     // The executable chunked-WY reference the CUDA slice will be held to.
     check_chunked_reference();

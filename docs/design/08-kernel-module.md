@@ -688,6 +688,15 @@ trig/H2D 全部删除。同步返回。
   （`CUDA gdn_step tests passed`）。所以下一步的 CUDA 切片是机械移植，不再是"抱着希望"：
   剩下的是把 L 的 28 个内积用 warp reduce 算出来、每列做 8×8 前代、以及把状态推进写回
   寄存器 cell。
+  **odd-token 尾的覆盖（2026-11-09）**：C=2 chunked 路径 `while (t + 1 < tokens)`
+  之后把最后一个奇数 token 交给一段"手抄"的 serial 步骤，而此前**没有任何 test 或 bench
+  到达它**（`check_scan_envelope` 固定 8 token = 四个 pair；台架行是 1/32/128，全偶数）。
+  `test_cuda_gdn_step` 现在跑 **token 矩阵**：四个小形状 × {2,3,5,7,8}（按既有 1e-5 断言）
+  与 27B 形状 × {8,3}（只报告）。结果：**44 条包络全部通过，尾步没有故障**——27B 的
+  tokens=3（1 pair + 1 tail）state 1.221e-04 / 2.545e-02、out 1.907e-05 / 1.444e-02，
+  比 tokens=8 的 5.664e-02 / 1.242e-01 **更小**（积累步数更少），小形状的偶数行与改动前
+  逐位相同（partial block tokens 8 state 1.192e-07）。所以按 plan 的约定**不改 kernel**，
+  只把覆盖补上；尾步从"手抄且无人测"变成"矩阵里每条形状都有的断言/报告项"。
   **serial GDN scan 的 CPU-vs-GPU 误差包络（2026-11-09，blocked 轮的第一步）**：chunked
   WY form 按构造改变浮点结合顺序，所以在动 kernel 之前先把**当前 serial scan** 的包络量出来
   （`test_cuda_gdn_step` 新增 `check_scan_envelope`：五类形状各跑 8 token，逐 token 与 CPU
