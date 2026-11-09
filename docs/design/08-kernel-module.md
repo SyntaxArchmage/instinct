@@ -622,6 +622,20 @@ trig/H2D 全部删除。同步返回。
   Chunk=4 并跑同一套门（四个非守卫形状逐字节、27B 包络重报、`check_chunked_reference`
   2e-5、`models.cuda_real_model` 的 greedy parity、suite 48/49）。算术本身已在树内
   验证（`check_chunked_reference` 的 C=4 参考），C=2 也证明了机制。
+  **C=4 实测输给 C=2，加宽 chunk 这条线关闭（2026-11-09）**：重新对位后把 C=2 泛化成
+  templated `scan_chunk<Chunk>`（`kChunkPartials = 2·Chunk + Chunk²` 个 shared
+  partial、三角 `chunk_kk`/`chunk_kq` 索引、一次 barrier 服务全部归约、展开的前代、
+  out 折叠与 `S_C = P_C(S₀ + Σ_t k_t g_tᵀ)`、tail 4 → 2 → 1）；**Chunk=2 检查点与
+  已接受的 `scan_pairs` 逐位一致**（同样的 residual 与 correction 结合序），128
+  tokens 129.9-133.1 µs、测试全绿 ✓。然后 C=4 的实测是明确的负结果：**143.0/143.3
+  µs（+7.5%）**、32 tokens 38.2/38.4（+7.0%），one-token 行不动。机制：一个 chunk
+  需要 `2C + C²` 个 block 归约系数（C=2 是 8、C=4 是 24），每 cell 每 token 的算术从
+  **4 → 6 个 FMA**，而 **barrier 预算在两者都是“每 chunk 一对”**——C=2 已经把可拿的
+  barrier 收益拿完了，再加 token 只是纯系数成本。所以 C=4/C=8 方向在本 kernel 上
+  关闭：chunk 宽度不能再加，除非先把系数本身降下来。**唯一没试过的轴**：现在是每个
+  列组各自重算同一批 `k_s·q_t` 系数（一个 head 内 4 个 block 各算一遍）——把这些跨
+  列组共享（按 head 级缓存到 shared，或让一个 block 拥有整个 value_dim）才是降低
+  系数成本的方向，不是继续加宽 chunk。
 
   **chunked WY 形式的代数（2026-11-09，以可执行参考先行验证）**：四轮都卡在"代数没写下来"，
   这轮把它写成可执行代码并验证：单 head、C 个 token，令 P_t 为累计 decay（P_0 = 1）、
