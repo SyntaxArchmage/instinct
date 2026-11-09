@@ -904,6 +904,18 @@ trig/H2D 全部删除。同步返回。
   `blk.0.ssm_alpha.weight`（F32，约 1 MiB）；weight 走 runtime `DeviceMatrix`，与 CPU
   typed `linear` 做 parity。另从 `token_embd.weight` 取 3 个真实 row（Q4_0）组成紧凑
   device table 做 embedding parity，避免整表 682 MiB upload。
+  **ladder 按当前 kernel 重测（2026-11-09）**：与 G=3 门同一类陈旧——这张表也是在旧
+  kernel 上定的。逐格实测后只动一档：**1024–2047 从 16 改成 32**（部署 `deep` tier 的
+  整个 decode 区间）：batch 8 的 1024 行 **37.5 → 30.0 µs（-20%）**，batch 1/2/4 同格
+  23.7 → 17.1、25.4 → 21.0、32.8 → 23.6（**-17~-28%**），全档都赢。**8192+ 保持 64**：
+  32 splits 在 batch 8 的 unique-KV 行确实更快（8192 310.7 → 301.9、16384 594.5 →
+  584.0、32768 1158.0 → 1146.5，-1~-3%），但 batch 1/2/4 下 32 splits 会**掉一档
+  共享**（8192 b2：69.5 → 109.0；32768 b1：211.9 → 334.8；b2 249.7 → 410.8，**+35~+64%**），
+  超过“任何格回退不得超过 3%”的约束，所以那一档不动。ladder 仍是 **纯 kv_len 函数**
+  （≥8192 → 64、≥1024 → 32、≥256 → 8、否则 4），因此 serial/group 两条路径仍选同一
+  划分、batch-vs-single 保持 bitwise。实现上把 `decode_splits` 与 `kMaxDecodeSplits`
+  移进 `qwen3.8-27b/cuda/attention.h`（单一来源，模型两个 core 与模型级测试共用），
+  并在 `models.cuda_real_attention` 里钉住 1025 → 32、8193 → 64。
 
 有序 next steps：
 

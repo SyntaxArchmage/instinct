@@ -677,8 +677,9 @@ int main() {
         // Serving-shaped groups: c=1..4 at 1K-32K. The pair gate turns on at
         // 768 pair warps, so these rows exercise both split kernels (the
         // batch tier's 32-token bursts stay below it).
-        const int serving_cases[][2] = {{1024, 16},  {2048, 32},  {8192, 64},
-                                        {16384, 64}, {32768, 64}};
+        const int serving_cases[][2] = {{1024, 16},  {1024, 32},  {2048, 32},
+                                        {8192, 64},  {8192, 32},  {16384, 64},
+                                        {32768, 64}, {32768, 32}};
         for (int batch = 1; batch <= 4; ++batch) {
             for (const auto& entry : serving_cases) {
                 time_attention_group(entry[0], entry[1], batch);
@@ -686,7 +687,10 @@ int main() {
         }
         // Serving-like traffic: every sequence owns its KV cache, so the
         // kernel reads 8x the unique bytes the shared-KV rows above touch.
-        const int unique_cases[][2] = {{8192, 64}, {16384, 64}, {32768, 64}};
+        // The 32-split rows decide whether the deep rung should leave 64.
+        const int unique_cases[][2] = {{8192, 64},  {8192, 32},
+                                       {16384, 64}, {16384, 32},
+                                       {32768, 64}, {32768, 32}};
         for (const auto& entry : unique_cases) {
             time_attention_group(entry[0], entry[1], 8, true);
         }

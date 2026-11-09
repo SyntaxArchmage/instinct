@@ -245,6 +245,12 @@ void check_real_attention() {
     // The deployed deep cell: the group seam must match the serial block
     // bitwise at 8K depth, where only the group path reaches the G=3 tier.
     check_deep_group_decode(*config, *weights, rope);
+
+    // Pin the ladder the readouts exercise: the deployed deep tier (1K context
+    // -> 1025 keys) runs 32 splits, the deep-8k tier (8193 keys) stays at 64.
+    CHECK(instinct::models::qwen38::cuda::decode_splits(1025) == 32);
+    CHECK(instinct::models::qwen38::cuda::decode_splits(2048) == 32);
+    CHECK(instinct::models::qwen38::cuda::decode_splits(8193) == 64);
 }
 }  // namespace
 

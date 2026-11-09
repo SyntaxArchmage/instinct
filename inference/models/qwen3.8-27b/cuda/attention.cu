@@ -27,17 +27,10 @@ namespace {
 // Decode at depth splits the KV range across warps. The ladder is H800-measured
 // (27B group harness; numbers and thresholds live in 08 §10).
 constexpr int kDecodeSplitMinKeys = 64;
-// Widest ladder rung; the split scratch is reserved for it once so a decode
-// step crossing 2048/8192 keys never resizes it mid-flight.
-constexpr int kMaxDecodeSplits = 64;
-
-int decode_splits(int total) {
-    if (total >= 8192) return kMaxDecodeSplits;
-    if (total >= 2048) return 32;
-    if (total >= 1024) return 16;
-    if (total >= 256) return 8;
-    return 4;
-}
+// The ladder itself (and its widest rung, which the split scratch is reserved
+// for once so a decode step crossing 8192 keys never resizes it mid-flight)
+// lives in the header, so the readout, the serial core and the group core cannot
+// drift.
 
 // One decode-depth policy for both cores: batch and serial must pick the same
 // attention partition at the same depth to stay bitwise.
