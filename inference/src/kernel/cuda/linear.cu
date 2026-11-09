@@ -798,6 +798,38 @@ bool prepared_is_live(const Q4Activation* prepared, int seq, int in_dim) {
             prepared->seq == seq && prepared->in_dim == in_dim);
 }
 
+// The token width both pair shims fuse with: the largest tile that divides seq,
+// so every batch width fuses (the tail widths the single path already carries
+// cover the c=1/2/4 legs and the serial step). Shared so the two pairs can
+// never pick different widths for the same seq; each pair's contract is
+// bitwise with the singles per width, so a divergence would fail there.
+constexpr int pair_width(int seq) {
+    return seq % kTokensPerWarp == 0 ? kTokensPerWarp
+           : seq % 4 == 0            ? 4
+           : seq % 2 == 0            ? 2
+                                     : 1;
+}
+
+// Expands the width onto the matching compile-time tile. Each shim keeps its
+// own kernel launch and fallback; only the width -> arm mapping is shared.
+template <typename Launch>
+void dispatch_pair_width(int width, Launch&& launch) {
+    switch (width) {
+        case kTokensPerWarp:
+            launch(std::integral_constant<int, kTokensPerWarp>{});
+            break;
+        case 4:
+            launch(std::integral_constant<int, 4>{});
+            break;
+        case 2:
+            launch(std::integral_constant<int, 2>{});
+            break;
+        default:
+            launch(std::integral_constant<int, 1>{});
+            break;
+    }
+}
+
 bool valid_epilogue(const EpilogueArgs& epilogue) {
     switch (epilogue.kind) {
         case Epilogue::None:
@@ -888,9 +920,7 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
     const bool reusable = prepared_is_live(prepared, seq, in_dim);
     if (type0 == kTypeQ4_0 && type1 == kTypeQ4_0 && seq <= kMaxSeqChunk &&
         in_dim % Q4_0Block::kSize == 0 && reusable) {
-        const int width = seq % kTokensPerWarp == 0
-                              ? kTokensPerWarp
-                              : seq % 4 == 0 ? 4 : seq % 2 == 0 ? 2 : 1;
+        const int width = pair_width(seq);
         if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
             return Status::Error;
         }
@@ -912,20 +942,7 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
                     out_dim, in_dim, y0, y1);
             }
         };
-        switch (width) {
-            case 8:
-                launch(std::integral_constant<int, 8>{});
-                break;
-            case 4:
-                launch(std::integral_constant<int, 4>{});
-                break;
-            case 2:
-                launch(std::integral_constant<int, 2>{});
-                break;
-            default:
-                launch(std::integral_constant<int, 1>{});
-                break;
-        }
+        dispatch_pair_width(width, launch);
         if (cudaGetLastError() != cudaSuccess) return Status::Error;
         return finish_launch();
     }
@@ -985,13 +1002,9 @@ Status linear_sigmoid_softplus_pair(
         softplus_weight != nullptr && x != nullptr && sigmoid_y != nullptr &&
         softplus_y != nullptr && bias != nullptr && scale != nullptr &&
         prepared_is_live(prepared, seq, in_dim)) {
-        // The largest token tile that divides seq, so every batch width fuses:
-        // the tail widths the single path already carries (4/2/1) cover the
-        // c=2/c=4 decode legs and the serial step, which otherwise pay two
-        // dispatches because they miss the full tile.
-        const int width = seq % kTokensPerWarp == 0
-                              ? kTokensPerWarp
-                              : seq % 4 == 0 ? 4 : seq % 2 == 0 ? 2 : 1;
+        // The width ladder is shared with the Q4 pair, so both shims fuse the
+        // same widths for the same seq.
+        const int width = pair_width(seq);
         const auto launch_pair = [&](auto tokens_constant) {
             linear_row_split_pair_kernel<F32Tile, decltype(tokens_constant)::value>
                 <<<dim3(static_cast<unsigned>(out_dim), 2u,
@@ -1001,20 +1014,7 @@ Status linear_sigmoid_softplus_pair(
                     static_cast<const std::uint8_t*>(softplus_weight), x, out_dim,
                     in_dim, sigmoid_args, softplus_args, sigmoid_y, softplus_y);
         };
-        switch (width) {
-            case 8:
-                launch_pair(std::integral_constant<int, 8>{});
-                break;
-            case 4:
-                launch_pair(std::integral_constant<int, 4>{});
-                break;
-            case 2:
-                launch_pair(std::integral_constant<int, 2>{});
-                break;
-            default:
-                launch_pair(std::integral_constant<int, 1>{});
-                break;
-        }
+        dispatch_pair_width(width, launch_pair);
         return to_status(cudaGetLastError() == cudaSuccess);
     }
     Status status = dispatch_linear(sigmoid_weight, w_type, x, seq, out_dim, in_dim,

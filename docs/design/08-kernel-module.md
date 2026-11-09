@@ -623,6 +623,10 @@ trig/H2D 全部删除。同步返回。
   0.015/0.023/0.039 不变；单次行也不变（0.011/0.014/0.019/0.029）。
   memcmp 契约现在跑**四档 tile 全部**，每次打印 `sigmoid=bitwise softplus=bitwise` ✓；
   `gdn beta/alpha` 的 batch-vs-single 行仍 `max_abs=0` ✓；suite 48/49 ✓。
+  （batch tier 的 readout 在 implement session 读数比记录基线低约 1.6×，与本次改动无关
+  ——CI runner 整轮在抢宿主 CPU/总线；verify 在 idle 窗口复读 c=2/4/8 =
+  2.69/3.13/4.08 req/s、decode 73.2-73.4、prefill 347.3-348.0，在带内或更好；按 plan 的
+  约定仍以 kernel 行为门。）
   **成对契约铺到 prefill 宽度（seq 128，多 tile grid，2026-11-09）**：此前 memcmp 契约
   一个宽度只覆盖四档 decode tile（8/4/2/1），而**所有 >8 的宽度——包括 server 的
   默认 prefill chunk（`--prefill-chunk` default 128）——走的是同一个融合 kernel 的
@@ -707,10 +711,21 @@ trig/H2D 全部删除。同步返回。
   退出行、以及全部时间行都不动（q4 narrow 0.033、q4 pair 0.028、f32 单次
   0.011/0.014/0.020/0.028、f32 pair 0.004/0.004/0.006/0.008），
   suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。
-  （batch tier 的 readout 在 implement session 读数比记录基线低约 1.6×，与本次改动无关
-  ——CI runner 整轮在抢宿主 CPU/总线；verify 在 idle 窗口复读 c=2/4/8 =
-  2.69/3.13/4.08 req/s、decode 73.2-73.4、prefill 347.3-348.0，在带内或更好；按 plan 的
-  约定仍以 kernel 行为门。）
+  **成对 token-width ladder 单一化（2026-11-09）**：同一个“能整除 seq 的最大 tile”
+  阶梯（8 → 4 → 2 → 1）和它的四臂 compile-time switch 此前在两个成对 shim 里各写一遍
+  （`linear_pair`、`linear_sigmoid_softplus_pair`）。它**决定哪个 kernel arm 运行**，
+  所以两个 shim 对同一个 seq 必须选出同一个宽度，否则各自的 pair-vs-singles 逐位契约
+  就会失败。现在阶梯是 `linear.cu` 里的一对内部函数：`pair_width(seq)`（纯选择：
+  `seq % 8 == 0 → 8`，否则 `% 4 → 4`，否则 `% 2 → 2`，否则 1）与
+  `dispatch_pair_width(width, launch)`（把宽度展开到 `std::integral_constant` 臂，
+  统一调用传入的 launch lambda）；两个 shim 只保留**自己的 kernel launch 与回退**。
+  现在才做的原因与上一段相同：两个成对的宽度矩阵此时才把阶梯能选的每个宽度都覆盖
+  （Q4 对的七档 128/8/4/2/9/7/1 与 alpha/beta 对的四档 + prefill 128），于是 dedupe
+  的每一步选择都有契约兜底。纯 host 侧选择、kernel 与 GPU 代码零改动：18 条
+  `arm0=bitwise arm1=bitwise`、7 条 `sigmoid=bitwise softplus=bitwise`、两个 stale
+  handle 都仍 `rejected as the singles do`，全部时间行不动（q4 narrow 0.033、
+  q4 pair 0.028、f32 单次 0.011/0.014/0.020/0.028、f32 pair
+  0.004/0.004/0.006/0.008），suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。
   **wqkv/z 两臂 pair：已定价、未实现（2026-11-09）**：GDN core 的另外两个投影
   （wqkv 10240×5120、z 6144×5120，都是宽 Q4_0 dp4a、plain epilogue）是 focus 里最后
   一对可合的 linear。两个阻塞事实本轮确认：(1) **bench 里根本没有这两臂的计时行**——
