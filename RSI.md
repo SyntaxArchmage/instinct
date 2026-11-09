@@ -97,7 +97,8 @@ benchmark）已完成；本 loop 进入
      combine 7.0/6.8 µs），链这条杠杆用尽；split block 宽度 2/3/4/6 warp 实测只差
      1.3% 且非单调（309.8-314.8 µs），该杠杆也用尽，下一步做 8K/64/b8 的 ncu/nsys
      时间线拆解，见 08 §10。
-     alpha/beta 的合并与 split-K 见 08 §10 的剩余修法。Q6_K
+     alpha/beta 的合并（成对 dispatch，落点与 0.011 ms/call 基线已在 08 §10）待写
+     实现；split-K 见 08 §10 的剩余修法。Q6_K
      lm_head 按 [13] 已否决两条替代路径，不再投入。单 kernel 微优化在 serving
      readout 分辨不出时要补 A/B：serial 路径（B=1 decode/prefill）用 RSI_PERF
      的 standard tier；batch kernel 用 server `batch` tier + `test_cuda_gdn_step`/

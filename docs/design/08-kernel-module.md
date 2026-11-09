@@ -415,6 +415,24 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   （x:weight ≈ 8:1，一次 call 读 x ≈ 48×160 KB），weight bytes 下限
   94 MB/step ÷ 2 TB/s ≈ 47 µs/step；行块归约后 96 calls ≈ 1.1–1.2 ms/step，
   差距在 x-load 而非权重带宽。
+  **alpha/beta 融合的落点（2026-11-09，待写实现）**：GDN core body 里这一对是
+  `beta = linear_sigmoid(weights.beta, F32, normed, seq, 48, 5120, beta, q4)` 与
+  `alpha = linear_softplus_affine(weights.alpha, F32, normed, seq, 48, 5120,
+  dt_bias, a, alpha, q4)`——同一个 x、同一 shape、同一个 prepared Q4Activation，
+  只有 weight 指针与 epilogue 不同。两者都走
+  `dispatch_linear(weight, w_type, x, seq, out_dim, in_dim, {Epilogue, gate, bias,
+  scale}, y, prepared)`，所以融合入口做成**成对 dispatch**：grid 带一个两路的矩阵
+  选择器（例如 `blockIdx.y`），每个 block 按它选 weight/epilogue/输出，**每 block 的
+  算术一字不动 ⇒ 每路输出都与今天逐位相同**（因此不走上面“96-row 合并”那条需要
+  segmented epilogue 的路线）。实测（idle GPU 1，clean 三次）：`f32 alpha/beta
+  batch=8` = 0.011 ms/call（87–88 GB/s），一对 ≈ 0.022 ms/layer（96 calls/step ≈
+  1.06 ms，约 37 ms step 的 2.9%），目标是把成对行压到 ≤0.0176 ms；一次 2.438 ms
+  的样本是在外部 CI runner 占 16.7 GB/100% 时取的，按污染丢弃。台架钩子已存在
+  （`check_alpha_beta_scaling` 在 48×5120 F32 上按 batch {8,32,64,128} 计单次
+  `linear_sigmoid`）；`gdn beta/alpha`（Q4 与 F32、seq 2..8）的 batch-vs-single
+  行目前是 bitwise max_abs=0，融合必须保持。剩余就是一个写入循环：`linear.cu` 的
+  成对 dispatch、`linear.h` 声明、`gdn.cu` core body 的两处替换（batch core 共用
+  同一 body）、`test_cuda_linear` 的成对行，然后跑 parity + 48/49。
 - `rope(v, tokens, heads, head_dim, rot, cos_table, sin_table)`：in-place NeoX-style，
   pair i 与 i+rot/2，tail 不变；cos/sin 是 device `[tokens, rot/2]` per-call 表；
   rot=0 为 no-op。等价于 `rope_positioned(..., first_position=0)`。
