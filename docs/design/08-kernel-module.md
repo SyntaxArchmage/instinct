@@ -691,6 +691,22 @@ trig/H2D 全部删除。同步返回。
   本轮**无改动**（退出路径本来就是对的），14 例正向契约与全部时间行不动
   （pair batch8 0.027–0.028、single 0.032、f32 pair 0.004/0.004/0.006/0.008），
   suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。
+  **prepared-handle 活性判据单一化（2026-11-09）**：同一份四字段条件（`generation != 0`、
+  `generation == q8_workspace.generation`、`seq`、`in_dim`）此前在三个入口各写一遍——
+  两个成对 shim（`linear_pair`、`linear_sigmoid_softplus_pair`）的正向形式，以及
+  `dispatch_linear` 的反向形式。现在它只存在于 `linear.cu` 匿名命名空间的一个函数
+  `prepared_is_live(prepared, seq, in_dim)`：null handle 视为 live、零 generation 视为
+  dead、其余三项必须匹配；两个 shim 把它折进融合条件（`reusable` /
+  `prepared_is_live(...)`），`dispatch_linear` 则以 `!prepared_is_live(...)` 拒绝。
+  语义逐位等价——null → live/不报错；generation 0 → dead/`Status::Error`；generation
+  不匹配、seq 或 in_dim 不符 → dead/`Status::Error`，与改造前三处真值表一一对应。
+  现在才做的原因：两个成对的**正向与退出**契约是最近三轮才凑齐的（a5e36fb 的 F32
+  三退出、a7e3c94 的 Q4 正例、上一轮的 Q4 guard 退出），在那之前 dedupe 没有防漂移
+  的护栏，`/simplify` 也因此推迟过这项合并。纯 host 侧条件、kernel 与 GPU 代码零改动：
+  18 条 `arm0=bitwise arm1=bitwise`（14 正例 + 4 个类型退出）、Q4 与 alpha/beta 的全部
+  退出行、以及全部时间行都不动（q4 narrow 0.033、q4 pair 0.028、f32 单次
+  0.011/0.014/0.020/0.028、f32 pair 0.004/0.004/0.006/0.008），
+  suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。
   （batch tier 的 readout 在 implement session 读数比记录基线低约 1.6×，与本次改动无关
   ——CI runner 整轮在抢宿主 CPU/总线；verify 在 idle 窗口复读 c=2/4/8 =
   2.69/3.13/4.08 req/s、decode 73.2-73.4、prefill 347.3-348.0，在带内或更好；按 plan 的

@@ -785,6 +785,19 @@ bool valid_linear_args(const void* weight, const float* x, const float* y, int s
            out_dim > 0 && in_dim > 0;
 }
 
+// The prepared-activation liveness contract, shared by every entry that can
+// reuse a Q4 activation so the condition cannot drift between them: a null
+// handle is live (nothing to validate), a zero generation is dead (never handed
+// out), and a live handle must carry the current workspace generation plus this
+// call's seq and in_dim. The pair shims fold it into their fuse condition and
+// the dispatches reject on `!prepared_is_live`.
+bool prepared_is_live(const Q4Activation* prepared, int seq, int in_dim) {
+    return prepared == nullptr ||
+           (prepared->generation != 0 &&
+            prepared->generation == q8_workspace.generation &&
+            prepared->seq == seq && prepared->in_dim == in_dim);
+}
+
 bool valid_epilogue(const EpilogueArgs& epilogue) {
     switch (epilogue.kind) {
         case Epilogue::None:
@@ -803,12 +816,7 @@ Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim, EpilogueArgs epilogue,
                        float* y, const Q4Activation* prepared = nullptr) {
     if (!valid_epilogue(epilogue)) return Status::Error;
-    if (prepared != nullptr &&
-        (prepared->generation == 0 ||
-         prepared->generation != q8_workspace.generation ||
-         prepared->seq != seq || prepared->in_dim != in_dim)) {
-        return Status::Error;
-    }
+    if (!prepared_is_live(prepared, seq, in_dim)) return Status::Error;
     switch (w_type) {
         case kTypeF32:
             return to_status(launch_warp<F32Tile>(weight, x, seq, out_dim, in_dim,
@@ -877,11 +885,7 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
         y1 == nullptr || seq <= 0 || out_dim <= 0 || in_dim <= 0) {
         return Status::Error;
     }
-    const bool reusable =
-        prepared == nullptr ||
-        (prepared->generation != 0 &&
-         prepared->generation == q8_workspace.generation && prepared->seq == seq &&
-         prepared->in_dim == in_dim);
+    const bool reusable = prepared_is_live(prepared, seq, in_dim);
     if (type0 == kTypeQ4_0 && type1 == kTypeQ4_0 && seq <= kMaxSeqChunk &&
         in_dim % Q4_0Block::kSize == 0 && reusable) {
         const int width = seq % kTokensPerWarp == 0
@@ -980,10 +984,7 @@ Status linear_sigmoid_softplus_pair(
         seq > 0 && seq <= kMaxSeqChunk && sigmoid_weight != nullptr &&
         softplus_weight != nullptr && x != nullptr && sigmoid_y != nullptr &&
         softplus_y != nullptr && bias != nullptr && scale != nullptr &&
-        (prepared == nullptr || (prepared->generation != 0 &&
-                                 prepared->generation == q8_workspace.generation &&
-                                 prepared->seq == seq &&
-                                 prepared->in_dim == in_dim))) {
+        prepared_is_live(prepared, seq, in_dim)) {
         // The largest token tile that divides seq, so every batch width fuses:
         // the tail widths the single path already carries (4/2/1) cover the
         // c=2/c=4 decode legs and the serial step, which otherwise pay two
