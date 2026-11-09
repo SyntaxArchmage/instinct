@@ -78,10 +78,13 @@ void check_tensor(const instinct::loader::GgufModel& gguf,
                 tensor->name.c_str(), tensor->type, out_dim, in_dim,
                 static_cast<double>(view->bytes) / (1u << 20), cpu_seconds,
                 upload_seconds, gpu_seconds);
-    // Q4_0 quantizes its activations before dp4a, so that type carries
-    // activation-quantization error (measured 0.0028 absolute here); the other
-    // layouts keep the tight comparison.
-    const bool quantized = device_weight.type() == instinct::kernel::kTypeQ4_0;
+    // Q4_0 and Q5_K quantize their activations before dp4a, so those types
+    // carry activation-quantization error (measured 0.0028 and 0.0016 absolute
+    // here); the exact f32 and Q4_1 lanes keep the tight comparison. The
+    // Q5_K decode path moved to dp4a in c0f9938, which updated test_cuda_linear
+    // but not this CPU-vs-GPU comparison.
+    const bool quantized = instinct::kernel::cuda::linear_quantizes_activation(
+        device_weight.type());
     instinct::test::expect_close(actual, expected, "cuda real matrix",
                                  quantized ? 0.02 : 1e-3, quantized ? 0.02 : 1e-4);
 }
