@@ -383,8 +383,11 @@ void check_alpha_beta_pair() {
     const auto* scale_ptr = static_cast<const float*>(device_scale.data());
     auto* second_y = static_cast<float*>(device_second_y.data());
     // Direct bitwise contract: the paired launch must reproduce the two single
-    // calls exactly (same block body and epilogues), not only time well.
-    for (const int kBatch : {8, 4, 2, 1}) {
+    // calls exactly (same block body and epilogues), not only time well. The
+    // four tile widths cover the ladder's fixed-width launches; 128 is the
+    // deployed prefill chunk and runs the multi-tile grid (16 token tiles per
+    // arm), so a launch-shape defect in the grid assignment is caught here.
+    for (const int kBatch : {128, 8, 4, 2, 1}) {
         const auto x = instinct::test::pattern(
             static_cast<std::size_t>(kBatch) * in_dim, 9, 4, 17);
         const std::size_t y_bytes =
@@ -428,8 +431,9 @@ void check_alpha_beta_pair() {
             std::memcmp(fused_sigmoid.data(), lone_sigmoid.data(), y_bytes) == 0;
         const bool softplus_bitwise =
             std::memcmp(fused_softplus.data(), lone_softplus.data(), y_bytes) == 0;
-        std::printf("fused alpha/beta pair vs singles: sigmoid=%s softplus=%s\n",
-                    sigmoid_bitwise ? "bitwise" : "DIFF",
+        std::printf("fused alpha/beta pair (batch %d) vs singles: "
+                    "sigmoid=%s softplus=%s\n",
+                    kBatch, sigmoid_bitwise ? "bitwise" : "DIFF",
                     softplus_bitwise ? "bitwise" : "DIFF");
         CHECK(sigmoid_bitwise);
         CHECK(softplus_bitwise);

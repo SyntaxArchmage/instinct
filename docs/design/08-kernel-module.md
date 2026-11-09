@@ -623,6 +623,19 @@ trig/H2D 全部删除。同步返回。
   0.015/0.023/0.039 不变；单次行也不变（0.011/0.014/0.019/0.029）。
   memcmp 契约现在跑**四档 tile 全部**，每次打印 `sigmoid=bitwise softplus=bitwise` ✓；
   `gdn beta/alpha` 的 batch-vs-single 行仍 `max_abs=0` ✓；suite 48/49 ✓。
+  **成对契约铺到 prefill 宽度（seq 128，多 tile grid，2026-11-09）**：此前 memcmp 契约
+  一个宽度只覆盖四档 decode tile（8/4/2/1），而**所有 >8 的宽度——包括 server 的
+  默认 prefill chunk（`--prefill-chunk` default 128）——走的是同一个融合 kernel 的
+  多 tile grid**（`grid.z = seq / width` = 每臂 16 个 token tile，guard 最多到
+  `kMaxSeqChunk` = 524,280）：这条 launch 形状此前只被模型层的 1e-3 容差与 generation
+  parity 间接约束，多 tile 的 grid 分配若有一处 off-by-one，会悄悄污染 chunk 里
+  一部分位置的 alpha/beta 而**仍然通过全部现有门**。`check_alpha_beta_pair` 的契约循环
+  因此加上 seq 128 一档（tile ladder 取 width 8 ⇒ 16 tiles × 2 臂），buffer、pattern 与
+  memcmp 长度全部由 kBatch 缩放，逐位比较的断言不变。实测：五档全打印
+  `sigmoid=bitwise softplus=bitwise` ✓；时间行三次复读不动（pair batch1/2/4/8 =
+  0.004/0.004/0.006/0.008，single = 0.011/0.014/0.020/0.028，128 档 0.039）✓；三条
+  guard 退出不变 ✓；suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。kernel 无
+  改动，本次是纯契约补齐——multi-tile 路径本来就是对的。
   （batch tier 的 readout 在 implement session 读数比记录基线低约 1.6×，与本次改动无关
   ——CI runner 整轮在抢宿主 CPU/总线；verify 在 idle 窗口复读 c=2/4/8 =
   2.69/3.13/4.08 req/s、decode 73.2-73.4、prefill 347.3-348.0，在带内或更好；按 plan 的
