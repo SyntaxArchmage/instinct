@@ -855,13 +855,22 @@ trig/H2D 全部删除。同步返回。
   量出当前 serial scan 的 CPU-vs-GPU 误差包络，再用 C=8 的 WY 变换对着这个包络
   收敛，最后跑 27B 的 greedy parity（任一 token 漂移即 measured negative 回退）。
   第一轮只完成 scoping、第二轮落地了容差审计（`091698f`：五类形状的 state/out
-  max_abs/max_rel 表，27B 状态包络已是 6.45e-2/1.22e-1），而整块 C=8 重写在三轮里
-  都未能在预算内落地——同一个 task 已消耗三轮，所以下一轮**换携带方式**：先只给
-  **resident + whole-column-group** 情形写 chunked 路径（正是 27B 128-token 的 metric
-  行），其余形状、non-resident 路径与 batch 孪生全部回退今天的 serial scan；正确性面
-  最小且能移动 metric，之后再扩到 non-resident/partial 形状，最后把 greedy gate 作为
-  单独一轮的 gated step。一个未验证的、改结合顺序的扫描比不落地更糟，这一点三轮都
-  成立。
+  max_abs/max_rel 表，27B 状态包络已是 6.45e-2/1.22e-1）、第四轮把代数变成了可执行
+  的 2e-5 reference（`16900e5`，`check_chunked_reference`）；第三、第五轮仍未写出
+  kernel，同一个 task 已消耗五轮。第五轮把移植的规格读成了数字：resident scan 的一个
+  block 是 `kChunks = 4` warps × `kColumns = 32` lanes（128 threads），拥有一个
+  (head, 完整 32 列组)；每 lane 持 32 个 resident cell 与该 warp 的 k 值，现有
+  `kChunks × kColumns` 的 shared partials + `sum4` 正是 chunk 形式需要的一次 block
+  归约。所以一个 **C=8** chunk 每 block 的成本是：8 KB shared（8 key 的 k+q）、28 次
+  warp 归约（`k_s·k_t`）、8 次 block 归约（`S0ᵀk_t`，走现有 sum4）、36 次输出系数
+  （`k_s·q_t`）、每 lane 一次 8×8 前代，最后 out 写回与 resident 折叠
+  `S_C = P_C(S0 + Σ_t k_t g_t^T)`——约 70 次归约/chunk，对 serial 的 16 次。所以下一
+  轮**先落刻意最小的 C=4 版本**（reference 自己的 chunk 尺寸：6 个 `k·k` + 10 个
+  `k·q` 系数走现有 partials/sum4，每 lane 一次 4×4 前代），C=8 作为后续扩展；guard
+  只放 **resident + whole-column-group + tokens > 1**（该条件恰是 27B 形状，会选中
+  每一个部署 prefill chunk），其余形状、non-resident 路径与 batch 孪生保持 serial
+  fallback，generation gate 单独一轮跑。一个未验证的、改结合顺序的扫描比不落地更糟，
+  这一点五轮都成立。
 - `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素
   （block 链已改用 linear/rms_norm 的 epilogue；这些 shim 保留为通用 op 并由 test
   覆盖）；
