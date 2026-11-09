@@ -856,8 +856,9 @@ trig/H2D 全部删除。同步返回。
   收敛，最后跑 27B 的 greedy parity（任一 token 漂移即 measured negative 回退）。
   第一轮只完成 scoping、第二轮落地了容差审计（`091698f`：五类形状的 state/out
   max_abs/max_rel 表，27B 状态包络已是 6.45e-2/1.22e-1）、第四轮把代数变成了可执行
-  的 2e-5 reference（`16900e5`，`check_chunked_reference`）；第三、第五轮仍未写出
-  kernel，同一个 task 已消耗五轮。第五轮把移植的规格读成了数字：resident scan 的一个
+  的 2e-5 reference（`16900e5`，`check_chunked_reference`）；第三、第五、第六轮仍未
+  写出 kernel，同一个 task 已消耗六轮。第五轮把移植的规格读成了数字：resident scan
+  的一个
   block 是 `kChunks = 4` warps × `kColumns = 32` lanes（128 threads），拥有一个
   (head, 完整 32 列组)；每 lane 持 32 个 resident cell 与该 warp 的 k 值，现有
   `kChunks × kColumns` 的 shared partials + `sum4` 正是 chunk 形式需要的一次 block
@@ -869,8 +870,19 @@ trig/H2D 全部删除。同步返回。
   `k·q` 系数走现有 partials/sum4，每 lane 一次 4×4 前代），C=8 作为后续扩展；guard
   只放 **resident + whole-column-group + tokens > 1**（该条件恰是 27B 形状，会选中
   每一个部署 prefill chunk），其余形状、non-resident 路径与 batch 孪生保持 serial
-  fallback，generation gate 单独一轮跑。一个未验证的、改结合顺序的扫描比不落地更糟，
-  这一点五轮都成立。
+  fallback，generation gate 单独一轮跑。第六轮仍未写出 C=4，但把**最小的 C=2 目标
+  写成了算术**：P_1 = d_0、P_2 = d_0 d_1、v̂_t = v_t/P_t，两个 token 的整块是
+  a = k_0·k_1、b_t = β_t(v̂_t − S0ᵀk_t)、g_0 = b_0、g_1 = b_1 − β_1 a g_0、
+  out_t = (P_t/√K)(S0ᵀq_t + (k_0·q_t)g_0 + [t=1](k_1·q_1)g_1)、
+  S_2 = P_2(S0 + k_0 g_0ᵀ + k_1 g_1ᵀ)——每两个 token **8 次 block 归约 + 1 对
+  barrier**（走 resident 路径已有的 partials/sum4），对 serial 的每两 token 4 次
+  归约 + 4 个 barrier。所以下一轮必须**二选一**、而不是第七次原样 resume：**(1)**
+  专门一轮只写 C=2（算术已在上面完整给出），generation parity 作门；**(2)** 由
+  developer 授权把这个 task 从 focus 移出、作为独立未来任务归档——focus 文本明确
+  包含 GDN scan，所以 (2) 只能由 developer 决定，不能由 loop 自行降级（focus 的
+  其余部分已收敛：decode split 1355 → 310 µs、prefill −49%、两个 readout 在带内）。
+  六轮的结论是：缺的不是知识，而是一整轮不被切碎的预算。一个未验证的、改结合顺序的
+  扫描比不落地更糟，这一点六轮都成立。
 - `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素
   （block 链已改用 linear/rms_norm 的 epilogue；这些 shim 保留为通用 op 并由 test
   覆盖）；

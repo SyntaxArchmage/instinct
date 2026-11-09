@@ -44,7 +44,8 @@ benchmark）已完成；本 loop 进入
      的 cell+k cache、warp-per-chunk 映射与 `__grid_constant__` 已落地（08 §10；
      serving readout 见 20 Phase 1）；prefill scan 仍 token-serial；容差审计与可执行
      reference 已落地（27B 包络 6.4e-2/12%、algebra 2e-5 验证，只有 greedy parity
-     能当门），整块 C=8 五轮未落地，下一轮先落最小的 C=4 resident 切片（见 08 §10）；
+     能当门），整块 C=4/C=8 六轮未落地，C=2 算术已完整给出；下一轮必须二选一：专门
+     一轮写 C=2，或由 developer 授权把该 task 移出 focus（见 08 §10）；
      decode split attention 的
      G=2/G=3 per warp 已落地（08 §10，门控在 768 pair / 4096 triple warps；
      与 single bitwise，parity 同时覆盖 G=2 与 G=3，部署格 8 seq × 8192 keys
