@@ -632,7 +632,7 @@ trig/H2D 全部删除。同步返回。
   value_dim = 128 = 2×64 不受影响 ✓。二是 `scan_head` 的 serial 循环里那对
   `partials[kChunks][kColumns]` / `sums[kChunks][kColumns]` 也要加 group 维——否则同一
   block 里两组的 warp 会用相同的 `(chunk, lane)` 互相覆写 ✓。
-这两条加上一轮的三处落点，再加那套便宜门（五形状数字不变、27B 行不变、48/49）就是这条线的完整实现清单；C=2 切片已满足 focus 的 scan 批处理，所以本轮把它作为记录在案的 follow-up 收线（lock 清除，不再默认 resume）。
+  这两条加上一轮的三处落点，再加那套便宜门（五形状数字不变、27B 行不变、48/49）就是这条线的完整实现清单；C=2 切片已满足 focus 的 scan 批处理，所以本轮把它作为记录在案的 follow-up 收线（lock 清除，不再默认 resume）。
   **C=2 chunked scan 落地（2026-11-09）**：`scan_pairs` 在守卫
   `kResident && cached && tokens > 1`（恰为 27B 形状的 resident 路径）下把两个 token
   当作一个 chunk：每个 lane 一次算出 8 个 partial（`S₀ᵀk_0`、`S₀ᵀk_1`、`k_0·k_1`、
