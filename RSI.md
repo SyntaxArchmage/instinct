@@ -42,10 +42,11 @@ benchmark）已完成；本 loop 进入
      已 deferred（08 §11，限于本 sm_90 target）；batch-tier 的 nsys 复读与 F32
      alpha/beta 的定位见 20 的 Phase 1；attention KV prefetch 与 GDN batch scan
      的 cell+k cache、warp-per-chunk 映射与 `__grid_constant__` 已落地（08 §10；
-     serving readout 见 20 Phase 1）；decode split attention 的 G=2/G=3 per
-     warp 已落地（08 §10，门控在 768 pair / 4096 triple warps；与 single
-     bitwise，parity 同时覆盖 G=2 与 G=3，部署格 8 seq × 8192 keys 另有真实权重的
-     group-vs-serial 逐位守卫，见 08 §10）。
+     serving readout 见 20 Phase 1）；prefill scan 仍 token-serial，chunked WY 已
+     scoping 未落地，下一步先做容差审计（见 08 §10）；decode split attention 的
+     G=2/G=3 per warp 已落地（08 §10，门控在 768 pair / 4096 triple warps；
+     与 single bitwise，parity 同时覆盖 G=2 与 G=3，部署格 8 seq × 8192 keys
+     另有真实权重的 group-vs-serial 逐位守卫，见 08 §10）。
      下一步按
      收益顺序：①（done）GDN alpha/beta 的 narrow-out_dim tile policy（08 §10 的
      `full_tile_rows`；serving readout 见 20 Phase 1）；② prefill 的

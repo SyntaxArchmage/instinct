@@ -816,6 +816,17 @@ trig/H2D 全部删除。同步返回。
   `kChunks=8` 与 block 级 shared state tile 在旧 mapping 下测过且更慢；现 mapping
   固定 `kChunks == 4`（归约是 4-way 树），这两项不再适用。serving readout 见
   [20](20-serving-ceiling.md)。
+  **chunked WY prefill scan：已 scoping、未落地（2026-11-09）**：`gdn_scan` 仍是
+  token-serial（每 token 两次 `__syncthreads`），是 focus 的核心里最后一处 token
+  串行；本次复测 27B (128,1) 156.6-157.2 µs、(32,1) 41.1-41.2、(1,8) 15.7-15.9、
+  (1,1) 4.6-4.7 µs（plan baseline 155.6/40.8/15.6/4.5-4.8）。chunked WY delta-rule
+  按构造改变浮点结合顺序，而验收门要求：先在 `test_cuda_gdn_step` 的五类形状
+  （partial block、partial column group、grouped key heads、value_dim cap、27B）上
+  量出当前 serial scan 的 CPU-vs-GPU 误差包络，再用 C=8 的 WY 变换对着这个包络
+  收敛，最后跑 27B 的 greedy parity（任一 token 漂移即 measured negative 回退）。
+  本轮只完成 scoping（递推、resident/non-resident 两条路径、四类形状），没有落任何
+  kernel——一个未验证的、改结合顺序的扫描比不落地更糟。下一轮按上面顺序：容差审计
+  → C=8 WY → greedy gate。
 - `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素
   （block 链已改用 linear/rms_norm 的 epilogue；这些 shim 保留为通用 op 并由 test
   覆盖）；
