@@ -69,7 +69,10 @@ benchmark）已完成；本 loop 进入
      kernel 重测（128/1024）后部署的 16-split c=8 格终于走上 G=3：1024/16/b8
      41.7 → 37.2 µs（-11.3%），32-split b8 档 -40~49%、64-split b2 档 -13~15%，
      无回退；prefill 改成 2-row query tile（每 key 的 K/V 只读一次，逐行顺序不变 ⇒
-     bitwise，128/8192 -49%、128/32768 -47%、32/512 经 fill 门保持中性），见 08 §10；
+     bitwise，128/8192 -49%、128/32768 -47%、32/512 经 fill 门保持中性；verify 复读
+     deep-8k prefill 354/344/340 t/s、wall 47.8/97.1/195.3 s，收益首次在 serving
+     可见；该 tile 的寄存器预算也已到顶——cp.async staging 只省 4 regs 且 +7.3%，
+     launch-bounds 80 regs + 32 B/thread spill +73%，见 08 §10）；
      split ladder 同批重测后只把 1024-2047 档 16 → 32（部署 deep tier 的整个
      decode 区间，b8 37.5 → 30.0 µs、b1/2/4 -17~-28%），8192+ 保持 64（32 splits 在
      b1/2/4 会掉档共享、+35~64%），ladder 仍是纯 kv_len 函数，见 08 §10；lane-contiguous

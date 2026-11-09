@@ -606,9 +606,23 @@ trig/H2D 全部删除。同步返回。
   -47%、128/1024 538.5 vs 630 = -15%）但浅行 32/512 因 warp 数腰斩而 +66%，所以按
   与 decode 门同样的“只在不饿死设备时才加深”规则加门：tiled warps ≥ 768 才用 tile，
   否则走保留的 `attention_rowwise_kernel`（REG 70）——32/512 回到 142.6（基线
-  142.7-143.0，中性）。serving 侧 `deep-8k` 的 per-request prefill 仍是 299-300 t/s、
-  decode 34.5 t/s（与之前几次 run 一致）——prefill attention 在真实前向里的占比远小于
-  台架外推的 4-5 s，所以这项 kernel 收益在 readout 上不可见（与 decode 侧同因）。
+  142.7-143.0，中性）。serving 侧：implement session 的 `deep-8k` per-request prefill
+  原读 299-300 t/s，但 verify 在提交树上复读为 **354.4/344.4/339.7 t/s、decode
+  68.5/67.5/67.0 t/s、burst wall 47.8/97.1/195.3 s**（上一 session 51.3/103.3/
+  206.2 s）——这块 kernel 收益首次在 serving readout 上可见（prefill +6~9%、wall
+  -5~8%），与 decode 侧“台架赢、readout 不见”不同。
+  **prefill tile 的寄存器预算也已到顶（2026-11-09 实测并否决）**：按 split 路径的
+  经验，把 tiled prefill 的 current/next K/V 从寄存器搬进 per-warp 私有 cp.async
+  tile（每 key 一个 group、`wait_prior(1)`、双槽）后：只省 **4 个寄存器**（96 → 92，
+  仍是 2 CTAs / 16 warps），shared 却加 33 KB，pinned 行 **4548.3 µs（+7.3%）**、
+  32K +7.3%、1K +6%；计划的 fallback `__launch_bounds__(256, 3)` 强压到 80 regs
+  但带 **32 B/thread 的 spill**，pinned 行 **7351.9 µs（+73%）**。机制为何不迁移：
+  split 路径每个 key 的循环体很长（6 次 dot/shuffle + 3 次 softmax 更新），四个
+  prefetch 数组被迫同时存活，所以 staging 能拿回 32 个 float；prefill tile 的每 key
+  体只有两行的活，编译器本来就能把 `current = next` 的拷贝重命名掉——计划想回收的
+  32 个 float 从来不是 32 个活寄存器，可回收的 4 个不值 staging 的代价。**prefill
+  tile 在 96 寄存器 / 2 CTAs 就是它的最优**；剩下的方向只有更宽的行（寄存器已否决）
+  或跨 warp 共享 K/V tile（split 路径已测死），都不是预算问题。
   **split kernel 的 block 宽度（2026-11-09）**：私有的 per-warp K/V tile 让每个
   warp 的 register 足迹固定为 96，于是 block 宽度决定这 2048/96 = 21.3 warp 的
   register 尾巴能吃到多少。4 warp/block × 5 CTAs = 20 warps/SM；改成 3 warp 后，
