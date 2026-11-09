@@ -748,6 +748,19 @@ trig/H2D 全部删除。同步返回。
   该 round 的 decode 本身已经只剩未完成的 session。kernel/模型
   代码无改动，无 timing 行或 readout 重跑；suite 49/50（仅 baseline
   `kernel.cuda_real_matrix`，其余含上一轮加入的 server conformance entry）✓。
+  **两个 core 的 per-step 组调用计数（2026-11-09）**：宽度 trace 只覆盖 attention
+  半边，GDN 半边此前**不可观测**——`decode_batch_impl` 每层调一次 `gdn_core_batch`，
+  没有任何记录，所以“逐序列调用 per-sequence block”（focus 本要消除的结构）会产出
+  相同的 logits、相同的宽度序列、相同的流，从而通过全部既有门。`DeviceBatchState`
+  现在带两个计数器（`gdn_group_calls`、`attention_group_calls`）：每个 decode step
+  开始时清零、每层 core 调用成功后 +1；组合用例对**每一个** batch step（ramp/drain
+  也算）断言它们等于模型的层拆分（由 `main_layer_count` + `is_full_attention_layer`
+  推出，27B 为 **48 GDN + 16 attention**；逐序列回退若走 per-sequence block 读 0、
+  若每个序列各调一次 group 函数读 batch×层数，两者都不等于层数）。实测
+  c=2/4/8 的每个 step 都是 48/16 ✓。计数器是纯观测：host 侧每层一次自增，无 kernel
+  启动变化，故时间行与 readout 均未重跑。观察：一次整套 suite 里 server conformance
+  entry 曾在设备 1 被外部 ~17 GB 模型进程占用的窗口内失败；同一 entry 单独跑与第二次
+  整套运行在 idle 设备上都通过（~45 s），按污染记录，未改其断言。
   **server 端到端 conformance 进 ctest（2026-11-09）**：`benchmark/harness/server_parity.py`
   此前只以 unit-test 形式挂在 `benchmark.server-parity`（不加载模型、不起 server），
   端到端模式是手工跑的，所以 focus 的 greedy parity 在**部署的 HTTP 层**没有门。

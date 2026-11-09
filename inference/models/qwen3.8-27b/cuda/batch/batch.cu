@@ -98,6 +98,11 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
     for (int index = 0; index < batch; ++index) {
         scratch->pasts[static_cast<std::size_t>(index)] = states[index]->length;
     }
+    // The counters describe this step only; the composed parity case asserts
+    // them so a per-sequence fallback inside a layer cannot hide behind
+    // identical logits.
+    scratch->gdn_group_calls = 0;
+    scratch->attention_group_calls = 0;
     for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
         if (layers_[layer].attention.has_value()) {
             if (!attention_shape) {
@@ -140,6 +145,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
                 return fail_batch("attention core layer " +
                                   std::to_string(layer) + " failed");
             }
+            ++scratch->attention_group_calls;
             float* attn_batch = static_cast<float*>(
                 scratch->attention_workspace.attn.data());
             // wo is one group linear; rows are bitwise with per-sequence
@@ -174,6 +180,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
                 return fail_batch("gdn core layer " +
                                   std::to_string(layer) + " failed");
             }
+            ++scratch->gdn_group_calls;
             float* o_batch =
                 static_cast<float*>(scratch->gdn_workspace.o.data());
             // ssm_out is one group linear; every row is bitwise with a

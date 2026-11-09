@@ -782,7 +782,13 @@ chunk 之后的每个 round、直到第一个 session 完成被上报”期间�
 ramp 与右侧 drain 的收窄分别来自“每轮一个 prefill chunk”和 session 按开始顺序结束，
 **所有 session 都活着时没有任何一步收窄**。完成后的收窄之所以合法，是因为 finished
 结果比 session 最后一次 decode 晚一个 round 上报，所以窗口右端取在“上报完成的 round”
-之前，那一 round 的 decode 已只剩未完成的 session。同一 seam 的**部署 HTTP
+之前，那一 round 的 decode 已只剩未完成的 session。**两个 core 的组调用计数
+（2026-11-09）**：宽度 trace 只覆盖 attention 半边，GDN 半边此前不可观测——
+`decode_batch_impl` 每层调一次 `gdn_core_batch` 而没有记录，于是“逐序列调用
+per-sequence block”这一被 focus 消除的结构会产出相同的 logits/宽度/流而通过全部门。
+`DeviceBatchState` 现在带 `gdn_group_calls`/`attention_group_calls`：每个 step 清零、
+每层 core 成功后 +1，组合用例对每一个 batch step 断言其等于模型的层拆分
+（27B：48 GDN + 16 attention）；纯观测、无 kernel 变化。同一 seam 的**部署 HTTP
 层**现在也有门：顶层 ctest 的 `benchmark.server-parity-e2e` 用被测 build 树的
 server/CLI 跑 `server_parity.py` 的完整一致性门（server-vs-CLI greedy 流 JSON/SSE、
 prompt-cache 记账、stop/EOS、group sampling、logit processor、HTTP 错误契约，以及

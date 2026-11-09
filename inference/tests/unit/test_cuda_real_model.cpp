@@ -5,6 +5,7 @@
 #include "frontend/generate.h"
 #include "frontend/interleave.h"
 #include "qwen3.8-27b/model.h"
+#include "qwen3.8-27b/weights.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
 #include "scheduler/kv_blocks.h"
@@ -43,7 +44,10 @@ std::pair<double, double> logits_diff(const std::vector<float>& actual,
 struct GroupTrace {
     struct Step {
         bool prefill = false;
-        int batch = 0;  // decode rows; 0 for a prompt chunk
+        bool group = false;       // a batch decode call, not the serial fallback
+        int batch = 0;            // decode rows; 0 for a prompt chunk
+        int gdn_calls = 0;        // group GDN core calls in this step
+        int attention_calls = 0;  // group attention core calls in this step
     };
     std::vector<Step> steps;
 
@@ -80,14 +84,15 @@ public:
     bool has_draft_head() const { return model_.has_draft_head(); }
     bool forward(const std::int32_t* tokens, int seq, State* state, float* logits,
                  std::string* error) const {
-        trace_->steps.push_back({true, 0});
+        trace_->steps.push_back({true, false, 0, 0, 0});
         return model_.forward(tokens, seq, state, logits, error);
     }
     bool decode(std::int32_t token, State* state, float* logits,
                 std::string* error) const {
         // A serial decode is a one-row group: record it too, so a fallback to
-        // this path inside a batch cannot hide a narrow step.
-        trace_->steps.push_back({false, 1});
+        // this path inside a batch cannot hide a narrow step. It has no batch
+        // scratch, so it carries no group-core counts.
+        trace_->steps.push_back({false, false, 1, 0, 0});
         return model_.decode(token, state, logits, error);
     }
     bool clone_state(const State& source, State* destination) const {
@@ -96,15 +101,20 @@ public:
     bool decode_batch(const std::int32_t* tokens, int batch, State* const* states,
                       BatchState* scratch, float* logits,
                       std::string* error) const {
-        trace_->steps.push_back({false, batch});
-        return model_.decode_batch(tokens, batch, states, scratch, logits, error);
+        const bool ok =
+            model_.decode_batch(tokens, batch, states, scratch, logits, error);
+        trace_->steps.push_back({false, true, batch, scratch->gdn_group_calls,
+                                 scratch->attention_group_calls});
+        return ok;
     }
     bool decode_batch_argmax(const std::int32_t* tokens, int batch,
                              State* const* states, BatchState* scratch,
                              std::int32_t* ids, std::string* error) const {
-        trace_->steps.push_back({false, batch});
-        return model_.decode_batch_argmax(tokens, batch, states, scratch, ids,
-                                          error);
+        const bool ok = model_.decode_batch_argmax(tokens, batch, states, scratch,
+                                                   ids, error);
+        trace_->steps.push_back({false, true, batch, scratch->gdn_group_calls,
+                                 scratch->attention_group_calls});
+        return ok;
     }
 
 private:
@@ -129,6 +139,22 @@ void check_interleaved_streams(
     constexpr int kNewTokens = 12;
     constexpr int kRounds = 400;
     std::string error;
+    // The step's group-core call count is the model's layer split: one group
+    // GDN call per GDN layer and one group attention call per full-attention
+    // layer, whatever the group width.
+    const instinct::models::qwen38::Config& config = model.config();
+    const std::uint32_t main_layers =
+        instinct::models::qwen38::main_layer_count(config);
+    int expected_attention_layers = 0;
+    for (std::uint32_t layer = 0; layer < main_layers; ++layer) {
+        if (instinct::models::qwen38::is_full_attention_layer(config, layer)) {
+            ++expected_attention_layers;
+        }
+    }
+    const int expected_gdn_layers =
+        static_cast<int>(main_layers) - expected_attention_layers;
+    CHECK(expected_attention_layers > 0);
+    CHECK(expected_gdn_layers > 0);
     for (const int concurrency : {2, 4, 8}) {
         const int block_count = 8 * concurrency;
         std::vector<std::vector<std::int32_t>> prompts(
@@ -252,11 +278,29 @@ void check_interleaved_streams(
             if (!sequence.empty()) sequence += ' ';
             sequence += std::to_string(width);
         }
+        // Both cores' one-pass contract, per step: every GDN layer and every
+        // full-attention layer must run its group core exactly once, whatever
+        // the width. A regression that looped over sequences with the
+        // per-sequence block would report batch times the layer count -- and
+        // would otherwise produce identical logits, widths and streams.
+        int group_steps = 0;
+        int observed_gdn = 0;
+        int observed_attention = 0;
+        for (const GroupTrace::Step& step : trace.steps) {
+            if (!step.group) continue;
+            ++group_steps;
+            CHECK(step.gdn_calls == expected_gdn_layers);
+            CHECK(step.attention_calls == expected_attention_layers);
+            observed_gdn = step.gdn_calls;
+            observed_attention = step.attention_calls;
+        }
+        CHECK(group_steps > 0);
         std::printf(
             "interleaved greedy c=%d: group width %d, decode widths [%s], "
-            "%zu full-width steps after the last prompt chunk, pool %d/%d free\n",
+            "%zu full-width steps after the last prompt chunk, %d GDN + %d "
+            "attention group calls per step, pool %d/%d free\n",
             concurrency, trace.max_decode(), sequence.c_str(), full_window.size(),
-            manager.free_blocks(), block_count);
+            observed_gdn, observed_attention, manager.free_blocks(), block_count);
         // The group must actually form at width c, and it must stay there
         // until a session legitimately finishes -- a maximum-only assertion
         // would let a driver narrow on later steps.
