@@ -612,6 +612,17 @@ trig/H2D 全部删除。同步返回。
   映射：`group = threadIdx.x >> 7`、`warp_in_group = (threadIdx.x >> 5) & 3`、
   `lane = threadIdx.x & 31`；grid.x 由 `heads × 4` 改为 `heads × 2`，`kBlockThreads`
   128 → 256。这是 C=4 被否决后记录里唯一剩下的轴（C=2 已把 barrier 收益拿完）。
+  **该设计的落点与一个有利事实（2026-11-09 实现轮补充）**：代码落点是三处——
+  `gdn_scan_kernel` 的 thread 映射（现在 `column = blockIdx.x * kColumns + lane`、
+  `warp = threadIdx.x >> 5`，改为 `group = threadIdx.x >> 7`、
+  `warp = (threadIdx.x >> 5) & 3`、`column = (blockIdx.x * 2 + group) * kColumns + lane`）、
+  `gdn_scan` 的 `grid.x`（`blocks_per_head` → `(blocks_per_head + 1) / 2`，`kBlockThreads`
+  128 → 256）与 `scan_head`/`scan_pairs` 的 shared 布局（列和加 group 维、系数单独一槽）。
+  **关键有利事实：这次改动按构造是 bitwise 保持的**——系数由同样的 partial 与同样的
+  `sum4` 加法顺序算出，共享只是"少算几遍"而不是"换个算法"，列和本来就按列各算各的；
+  所以 group 1 用 group 0 发布的系数与它自己算出来的值**逐位相同**，不需要像 C=2/C=4
+  那样重定容差、也不会动 generation parity。这让它的门序列比前几轮便宜：验证等价于
+  "test_cuda_gdn_step 的五形状数字与 `4c5a329` 完全相同 + 27B 行包络不变 + suite 48/49"。
   **C=2 chunked scan 落地（2026-11-09）**：`scan_pairs` 在守卫
   `kResident && cached && tokens > 1`（恰为 27B 形状的 resident 路径）下把两个 token
   当作一个 chunk：每个 lane 一次算出 8 个 partial（`S₀ᵀk_0`、`S₀ᵀk_1`、`k_0·k_1`、
