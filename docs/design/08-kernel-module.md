@@ -595,6 +595,23 @@ trig/H2D 全部删除。同步返回。
   说明**链这条杠杆已经用尽**：剩下 ~6.9 µs 基本是 12.3 MB partials 往返的流量加折叠，
   离 ~4-5 µs 的地板不远；再加 warp 只会摊薄流量而不再缩短等待。结论：combine 到此
   为止，除非改 partials 的字节数（例如把 partials 存成 f16 或合并 stats）。
+  **把 chunk 系数跨列组共享的设计（2026-11-09，下一步的唯一开口）**：`k_s·k_t` 与
+  `k_s·q_t` 与列无关，但一个 head 的四个 32-列组 block 各算一遍（四份重复归约、各自
+  付一对 barrier 才能发布）。做法：**把一个 head 的两个列组塞进同一个 256-thread
+  block**（8 warps = 2 × 4），于是
+  - 列相关的 4 个 partial（`S₀ᵀk_t`、`S₀ᵀq_t`）各由自己的列组按 64 列写成
+    `column_sums[2][4][kChunks][32]`；
+  - 列无关的 4 个系数 partial（C=2 时是 `k_0·k_1` 与三个 `k_s·q_t`）**只由 group 0 的
+    lane 计算**、写进独立的 `shared` 槽；
+  - **关键点：不需要额外 barrier** —— 现有的一次 `__syncthreads` 之后，每个 lane 自己
+    从 shared 里对 4 个 warp 的系数 partial 做一次 `sum4`（3 次加法）即可，所以两个
+    group 共用同一对 barrier，而 group 1 完全省掉那 4 个系数 per-cell FMA；
+  - 每 cell 每 token 的算术从 4 → 3 个 FMA（group 0 仍 4、group 1 只 2），shared 从
+    4 KB（128-thread block）增至 6 KB（256-thread block），占用率不变（128 regs ×
+    256 threads = 32,768 → 2 CTAs = 16 warps，与今天 4 CTAs × 4 warps 相同）。
+  映射：`group = threadIdx.x >> 7`、`warp_in_group = (threadIdx.x >> 5) & 3`、
+  `lane = threadIdx.x & 31`；grid.x 由 `heads × 4` 改为 `heads × 2`，`kBlockThreads`
+  128 → 256。这是 C=4 被否决后记录里唯一剩下的轴（C=2 已把 barrier 收益拿完）。
   **C=2 chunked scan 落地（2026-11-09）**：`scan_pairs` 在守卫
   `kResident && cached && tokens > 1`（恰为 27B 形状的 resident 路径）下把两个 token
   当作一个 chunk：每个 lane 一次算出 8 个 partial（`S₀ᵀk_0`、`S₀ᵀk_1`、`k_0·k_1`、
