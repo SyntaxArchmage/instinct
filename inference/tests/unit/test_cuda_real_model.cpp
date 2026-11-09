@@ -3,9 +3,12 @@
 #include "cuda_fixture.h"
 #include "gguf_fixture.h"
 #include "frontend/generate.h"
+#include "frontend/interleave.h"
 #include "qwen3.8-27b/model.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
+#include "scheduler/kv_blocks.h"
+#include "scheduler/scheduler.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +34,150 @@ std::pair<double, double> logits_diff(const std::vector<float>& actual,
         max_rel = std::max(max_rel, diff / (1.0 + std::fabs(expected[i])));
     }
     return {max_abs, max_rel};
+}
+
+// Wraps DeviceModel to record the widest decode group the frontend issued.
+// The scheduler hands the driver the per-session state pointers, `pasts` and
+// scratch that decode_batch consumes; without this the stream parity would also
+// pass if the driver decoded one session at a time.
+class RecordingDeviceModel {
+public:
+    using State = instinct::models::qwen38::cuda::DeviceModelState;
+    using BatchState = instinct::models::qwen38::cuda::DeviceBatchState;
+
+    RecordingDeviceModel(const instinct::models::qwen38::cuda::DeviceModel& model,
+                         int* max_batch)
+        : model_(model), max_batch_(max_batch) {}
+
+    const instinct::models::qwen38::Config& config() const { return model_.config(); }
+    State new_state() const { return model_.new_state(); }
+    bool has_draft_head() const { return model_.has_draft_head(); }
+    bool forward(const std::int32_t* tokens, int seq, State* state, float* logits,
+                 std::string* error) const {
+        return model_.forward(tokens, seq, state, logits, error);
+    }
+    bool decode(std::int32_t token, State* state, float* logits,
+                std::string* error) const {
+        return model_.decode(token, state, logits, error);
+    }
+    bool clone_state(const State& source, State* destination) const {
+        return model_.clone_state(source, destination);
+    }
+    bool decode_batch(const std::int32_t* tokens, int batch, State* const* states,
+                      BatchState* scratch, float* logits,
+                      std::string* error) const {
+        if (batch > *max_batch_) *max_batch_ = batch;
+        return model_.decode_batch(tokens, batch, states, scratch, logits, error);
+    }
+    bool decode_batch_argmax(const std::int32_t* tokens, int batch,
+                             State* const* states, BatchState* scratch,
+                             std::int32_t* ids, std::string* error) const {
+        if (batch > *max_batch_) *max_batch_ = batch;
+        return model_.decode_batch_argmax(tokens, batch, states, scratch, ids,
+                                          error);
+    }
+
+private:
+    const instinct::models::qwen38::cuda::DeviceModel& model_;
+    int* max_batch_;
+};
+
+// The deployed c=2/4/8 path end to end: the scheduler builds the per-session
+// state pointers, pasts and scratch that decode_batch consumes, so an ordering
+// or bookkeeping mistake there would pass every model-level gate. Every
+// session's greedy stream must equal a serial single-session run of the same
+// prompt, and the group must actually form at width c.
+void check_interleaved_streams(
+    const instinct::models::qwen38::cuda::DeviceModel& model) {
+    constexpr int kChunk = 4;  // one prefill round per session, so they overlap
+    constexpr int kBlockTokens = 16;
+    // The scheduler feeds one prefill chunk per round, so a session prefilled
+    // in round j decodes while the later ones are still prefilling. The decode
+    // budget must outlast the last prefill round, or the group never reaches
+    // width c and the stream comparison would pass without ever grouping.
+    constexpr int kNewTokens = 12;
+    constexpr int kRounds = 400;
+    std::string error;
+    for (const int concurrency : {2, 4, 8}) {
+        const int block_count = 8 * concurrency;
+        std::vector<std::vector<std::int32_t>> prompts(
+            static_cast<std::size_t>(concurrency));
+        std::vector<instinct::frontend::GenerateRequest> requests(
+            static_cast<std::size_t>(concurrency));
+        for (int index = 0; index < concurrency; ++index) {
+            // Length 4 = exactly one chunk, distinct per session: a state or
+            // pointer mix-up shows up as a different stream, not a coincidence.
+            std::vector<std::int32_t> prompt;
+            for (int i = 0; i < kChunk; ++i) {
+                prompt.push_back(2000 + 137 * index + i * (3 + 2 * (index % 2)));
+            }
+            prompts[static_cast<std::size_t>(index)] = prompt;
+            requests[static_cast<std::size_t>(index)] =
+                instinct::frontend::GenerateRequest{
+                    prompts[static_cast<std::size_t>(index)].data(), kChunk,
+                    kNewTokens, -1, {0.0f, 0, 1.0f, 0}};
+            requests[static_cast<std::size_t>(index)].prefill_chunk = kChunk;
+        }
+        // Serial references through the same frontend: one session per prompt.
+        std::vector<std::vector<std::int32_t>> expected(
+            static_cast<std::size_t>(concurrency));
+        for (int index = 0; index < concurrency; ++index) {
+            const auto serial = instinct::frontend::generate(
+                model, requests[static_cast<std::size_t>(index)], &error);
+            if (!serial) {
+                throw std::runtime_error("interleaved serial reference: " + error);
+            }
+            expected[static_cast<std::size_t>(index)] = serial->tokens;
+        }
+        int max_batch = 0;
+        RecordingDeviceModel recording(model, &max_batch);
+        instinct::scheduler::BlockManager manager(kBlockTokens, block_count);
+        instinct::scheduler::AdmissionLimits limits;
+        limits.max_sequences = concurrency;
+        limits.min_decode_headroom = kNewTokens + 1;
+        instinct::scheduler::Scheduler scheduler(&manager, kChunk, limits);
+        instinct::frontend::InterleavedSessions<RecordingDeviceModel> driver(
+            recording, &scheduler, {}, {}, {}, concurrency);
+        std::vector<int> ids(static_cast<std::size_t>(concurrency));
+        for (int index = 0; index < concurrency; ++index) {
+            const auto id = driver.submit(
+                requests[static_cast<std::size_t>(index)], &error);
+            if (!id) throw std::runtime_error("interleaved submit: " + error);
+            ids[static_cast<std::size_t>(index)] = *id;
+        }
+        std::vector<instinct::frontend::InterleavedResult> finished;
+        for (int rounds = 0; driver.active() > 0 && rounds < kRounds; ++rounds) {
+            const auto event = driver.run(&finished, &error);
+            if (event == instinct::frontend::InterleavedEvent::Failed) {
+                throw std::runtime_error("interleaved run: " + error);
+            }
+            if (event == instinct::frontend::InterleavedEvent::Idle) break;
+        }
+        CHECK(driver.active() == 0);
+        CHECK(finished.size() == static_cast<std::size_t>(concurrency));
+        for (const instinct::frontend::InterleavedResult& done : finished) {
+            int index = -1;
+            for (int candidate = 0; candidate < concurrency; ++candidate) {
+                if (ids[static_cast<std::size_t>(candidate)] == done.request_id) {
+                    index = candidate;
+                }
+            }
+            CHECK(index >= 0);
+            CHECK(done.results.size() == 1);
+            const std::vector<std::int32_t>& stream = done.results.front().tokens;
+            const bool same =
+                stream == expected[static_cast<std::size_t>(index)];
+            std::printf(
+                "interleaved greedy c=%d session=%d: %s (%zu tokens)\n",
+                concurrency, index, same ? "matches serial" : "DIVERGED",
+                stream.size());
+            CHECK(same);
+        }
+        std::printf("interleaved greedy c=%d: group width %d, pool %d/%d free\n",
+                    concurrency, max_batch, manager.free_blocks(), block_count);
+        CHECK(max_batch == concurrency);
+        CHECK(manager.free_blocks() == block_count);
+    }
 }
 
 void check_real_model() {
@@ -343,6 +490,10 @@ void check_real_model() {
     if (!generated) throw std::runtime_error("device generate: " + error);
     CHECK(generated->tokens.size() == 1);
     CHECK(generated->tokens[0] == expected_token);
+
+    // The composed deployed path: the scheduler's interleaved sessions over the
+    // group cores at c=2/4/8.
+    check_interleaved_streams(*device_model);
 }
 }  // namespace
 

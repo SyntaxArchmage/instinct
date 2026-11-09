@@ -86,7 +86,9 @@ benchmark）已完成；本 loop 进入
      类型不同/非 Q4_0 回退且逐位），见 08 §10；prepared-handle 活性判据已单点化
      （`prepared_is_live`，两个 pair shim 与 `dispatch_linear` 共用、真值表逐条等价），
      成对 token-width ladder 也已单点化（`pair_width` + `dispatch_pair_width`，两个
-     shim 各留自己的 launch 与回退），见 08 §10；wqkv/z 两臂
+     shim 各留自己的 launch 与回退），见 08 §10；调度器 + group cores 的组合 greedy
+     parity 已有端到端断言（真实 27B，c=2/4/8 的 group 宽度恰为 2/4/8、每 session 逐
+     token 等于串行参照，未发现 fault），见 08 §10 与 16；wqkv/z 两臂
      pair 已定价（bench 尚无计时行、两臂 out_dim 不同需 per-block arm select，预期收益
      仅 step 的 ~0.2-0.4%）并作为 follow-up 收线，见 08 §10；GDN prefill scan
      的 C=2 chunked WY 切片落地（每两 token 一对 barrier，

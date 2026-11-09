@@ -759,6 +759,22 @@ GET|POST /generate?tokens=1,2,3[&max_new_tokens=1][&temperature=0][&top_k=0]
 | 第一版 cache 覆盖 stream 的 `n>1` | SSE 只支持单序列；`stream=1&n>1` 在解析期 400 |
 | 给 executor 加线程以「并发」 | 模型在单 stream 上跑，多线程只争同一块设备；交错的价值来自 prompt 切片，引擎侧已有 `InterleavedSessions` |
 
+**组合路径的端到端断言（2026-11-09）**：`Scheduler::step_batch` →
+`InterleavedSessions::run_batch` → `ModelT::decode_batch` 这条 seam 此前只被分段覆盖：
+`frontend.interleave` 用 CPU fallback（其 group 用例靠 `RecordingModel` 记录 batch
+宽度）；`models.cuda_real_model` 的 batch 用例**自己构造** per-session state 数组；
+server parity harness 的 ctest 只跑它自己的单测、默认 `max-concurrency 1`。也就是
+「调度器构造 state 指针、pasts 与 scratch」这一步没有任何端到端断言——那里的顺序或
+记账错误能通过全部既有门。现在 `test_cuda_real_model` 的 `check_interleaved_streams`
+在真实 27B 上跑 c=2/4/8：每个 session 一段 4-token prompt（恰一个 chunk）与 12 个
+greedy token，串行参照是同一个 frontend 对同一 prompt 的 `generate()`；断言每个
+session 的 token 流**逐 token 相等**，并且包装后的 `decode_batch_argmax` 记录到的
+**最大 group 宽度恰为 c**（否则「一次只跑一个 session」也能通过这条 parity）。
+实测：c=2/4/8 的 group 宽度就是 2/4/8，全部 session 匹配串行流，block 池整份归还，
+**未发现 fault**。一个必要条件：调度器每轮只喂一个 prefill chunk，所以 decode 预算
+必须长于最后一个 prefill 轮次，否则 group 永远到不了宽度 c（首版 8–10 token prompt +
+6 token 预算在 c=4 上只到宽度 3，正是这条断言把它暴露出来）。
+
 ## OPEN
 
 - OpenAI-compatible schema（JSON request body、文本 prompt）何时接入；依赖 tokenizer。

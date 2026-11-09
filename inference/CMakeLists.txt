@@ -203,7 +203,8 @@ if(BUILD_TESTING)
       add_test(NAME models.${name} COMMAND ${target})
       set_tests_properties(models.${name} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
-    target_link_libraries(test_cuda_real_model PRIVATE instinct_frontend)
+    target_link_libraries(test_cuda_real_model PRIVATE instinct_frontend
+                                                  instinct_interleave)
   endif()
 
   add_executable(test_kv_geometry tests/unit/test_kv_geometry.cpp)

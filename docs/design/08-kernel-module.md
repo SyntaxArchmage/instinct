@@ -726,6 +726,18 @@ trig/H2D 全部删除。同步返回。
   handle 都仍 `rejected as the singles do`，全部时间行不动（q4 narrow 0.033、
   q4 pair 0.028、f32 单次 0.011/0.014/0.020/0.028、f32 pair
   0.004/0.004/0.006/0.008），suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。
+  **组合路径（调度器 + group cores）的端到端 guard（2026-11-09）**：focus 的门
+  “greedy parity + c=2/4/8 readout” 的两个半边各自有覆盖——`models.cuda_real_model`
+  证明 `decode_batch` 与串行 `decode` 逐位、`frontend.interleave` 证明交错 driver 的
+  token 流等于串行——但**两者的接缝**（调度器为 `decode_batch` 构造 per-session state
+  指针、`pasts` 与 scratch）没有任何断言：模型级用例自己建数组，driver 级用例跑 CPU
+  fallback。新增 `check_interleaved_streams`：真实 27B 上 c=2/4/8 各跑一个
+  `InterleavedSessions<RecordingDeviceModel>` group（单 chunk 的 4-token prompt、
+  12 个 greedy token），每 session 的流与同一 prompt 的串行 `generate()` 逐 token
+  相等，且记录到的最大 `decode_batch_argmax` 宽度恰为 c。实测 2/4/8 全绿，未发现
+  fault（细节与“decode 预算必须长于最后一个 prefill 轮次”的标定见
+  [16](16-serving-session.md)）；test 目标因此链接 `instinct_interleave`。kernel/模型
+  代码无改动，suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。
   **wqkv/z 两臂 pair：已定价、未实现（2026-11-09）**：GDN core 的另外两个投影
   （wqkv 10240×5120、z 6144×5120，都是宽 Q4_0 dp4a、plain epilogue）是 focus 里最后
   一对可合的 linear。两个阻塞事实本轮确认：(1) **bench 里根本没有这两臂的计时行**——
