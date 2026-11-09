@@ -623,6 +623,16 @@ trig/H2D 全部删除。同步返回。
   所以 group 1 用 group 0 发布的系数与它自己算出来的值**逐位相同**，不需要像 C=2/C=4
   那样重定容差、也不会动 generation parity。这让它的门序列比前几轮便宜：验证等价于
   "test_cuda_gdn_step 的五形状数字与 `4c5a329` 完全相同 + 27B 行包络不变 + suite 48/49"。
+  **实现前必须处理的两个细节（2026-11-09，读代码后补充）**：一是 **barrier 必须
+  block-uniform**——`valid` 是 `column < value_dim`，两组合并后若一个 block 的 64 列里
+  只有前 32 列有效（value_dim 不是 64 的倍数），那么 group 0 的 lane 会进 `scan_pairs`
+  （带 `__syncthreads`）、group 1 的 lane 会进 serial 循环（也带 `__syncthreads`），同一
+  block 里两组 barrier 分叉 ⇒ **死锁**。所以 pair/chunk 路径必须用**块级**条件门控
+  （例如 `(blockIdx.x + 1) * kScanGroups * kColumns <= value_dim` 才走），27B 的
+  value_dim = 128 = 2×64 不受影响 ✓。二是 `scan_head` 的 serial 循环里那对
+  `partials[kChunks][kColumns]` / `sums[kChunks][kColumns]` 也要加 group 维——否则同一
+  block 里两组的 warp 会用相同的 `(chunk, lane)` 互相覆写 ✓。
+这两条加上一轮的三处落点，再加那套便宜门（五形状数字不变、27B 行不变、48/49）就是这条线的完整实现清单；C=2 切片已满足 focus 的 scan 批处理，所以本轮把它作为记录在案的 follow-up 收线（lock 清除，不再默认 resume）。
   **C=2 chunked scan 落地（2026-11-09）**：`scan_pairs` 在守卫
   `kResident && cached && tokens > 1`（恰为 27B 形状的 resident 路径）下把两个 token
   当作一个 chunk：每个 lane 一次算出 8 个 partial（`S₀ᵀk_0`、`S₀ᵀk_1`、`k_0·k_1`、
