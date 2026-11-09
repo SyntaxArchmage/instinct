@@ -32,6 +32,17 @@ Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
               int out_dim, int in_dim, float* y,
               const Q4Activation* prepared = nullptr);
 
+// Two plain matrices of identical shape over one activation in a single
+// launch: y0 = weight0 * x and y1 = weight1 * x. Each block runs the
+// single-matrix path's arithmetic for one arm, so both outputs are bitwise
+// with the two separate calls. Only the Q4_0 dp4a path fuses; any other
+// type, type pair, or seq outside one launch chunk falls back to two
+// dispatches (still bitwise).
+Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
+                   std::int32_t type1, const float* x, int seq, int out_dim,
+                   int in_dim, float* y0, float* y1,
+                   const Q4Activation* prepared = nullptr);
+
 // Fused epilogue: y = residual + weight * x, with residual [seq, out_dim].
 // Same type/alignment contract as linear. y may alias residual but not x;
 // saves a separate residual_add launch and pass over y in the block chains.

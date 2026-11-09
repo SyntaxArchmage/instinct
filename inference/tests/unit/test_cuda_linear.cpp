@@ -336,6 +336,116 @@ void check_q4_narrow_scaling() {
                  });
 }
 
+// The attention's wk/wv pair: two [1024, 5120] Q4_0 matrices over the same
+// prepared activation, the shape where a single call is still 38x off the
+// weight roof. Time the fused call beside the single-call row above, and pin
+// that each arm is bitwise with its separate dispatch -- both with the
+// prepared handle the attention passes and with the in-call quantization.
+void check_q4_pair() {
+    constexpr int out_dim = 1024;
+    constexpr int in_dim = 5120;
+    constexpr int kMaxBatch = 128;
+    const auto weight =
+        instinct::test::q4_0_data(static_cast<std::size_t>(out_dim) * in_dim);
+    const auto norm = instinct::test::pattern(in_dim, 5, 2, 13);
+    instinct::test::DeviceBuffer device_first;
+    instinct::test::DeviceBuffer device_second;
+    instinct::test::DeviceBuffer device_second_y;
+    instinct::test::DeviceBuffer device_norm;
+    CHECK(device_first.allocate(weight.size()));
+    CHECK(device_first.upload(weight.data(), weight.size()));
+    CHECK(device_second.allocate(weight.size()));
+    CHECK(device_second.upload(weight.data(), weight.size()));
+    CHECK(device_second_y.allocate(static_cast<std::size_t>(kMaxBatch) * out_dim *
+                                   sizeof(float)));
+    CHECK(device_norm.allocate(norm.size() * sizeof(float)));
+    CHECK(device_norm.upload(norm.data(), norm.size() * sizeof(float)));
+    const auto* first = static_cast<const void*>(device_first.data());
+    const auto* second = static_cast<const void*>(device_second.data());
+    const auto* norm_ptr = static_cast<const float*>(device_norm.data());
+    auto* second_y = static_cast<float*>(device_second_y.data());
+    // Direct bitwise contract on the shape the attention issues. 128 is the
+    // deployed prefill chunk (16 full-width tiles per arm); 9 and 7 run the
+    // pair's single-token ladder against a single call that splits into a full
+    // tile plus a tail (9) or one width-7 tail (7), so the tile split itself is
+    // exercised rather than only the shared widths.
+    for (const int kBatch : {128, 8, 4, 2, 9, 7, 1}) {
+        const auto x = instinct::test::pattern(
+            static_cast<std::size_t>(kBatch) * in_dim, 9, 4, 17);
+        const std::size_t y_bytes =
+            static_cast<std::size_t>(kBatch) * out_dim * sizeof(float);
+        instinct::test::DeviceBuffer device_x;
+        instinct::test::DeviceBuffer device_normed;
+        instinct::test::DeviceBuffer pair_first;
+        instinct::test::DeviceBuffer pair_second;
+        instinct::test::DeviceBuffer single_first;
+        instinct::test::DeviceBuffer single_second;
+        CHECK(device_x.allocate(x.size() * sizeof(float)));
+        CHECK(device_normed.allocate(x.size() * sizeof(float)));
+        CHECK(pair_first.allocate(y_bytes));
+        CHECK(pair_second.allocate(y_bytes));
+        CHECK(single_first.allocate(y_bytes));
+        CHECK(single_second.allocate(y_bytes));
+        CHECK(device_x.upload(x.data(), x.size() * sizeof(float)));
+        const auto* x_ptr = static_cast<const float*>(device_x.data());
+        for (const int prepared : {0, 1}) {
+            instinct::kernel::cuda::Q4Activation handle;
+            const instinct::kernel::cuda::Q4Activation* q4 = nullptr;
+            if (prepared == 1) {
+                CHECK(instinct::kernel::cuda::rms_norm_q4(
+                          x_ptr, norm_ptr, kBatch, in_dim, 1e-5f,
+                          static_cast<float*>(device_normed.data()),
+                          &handle) == instinct::kernel::cuda::Status::Ok);
+                q4 = &handle;
+            }
+            const auto* input =
+                prepared == 1 ? static_cast<const float*>(device_normed.data())
+                              : x_ptr;
+            CHECK(instinct::kernel::cuda::linear_pair(
+                      first, second, instinct::test::kQ4_0,
+                      instinct::test::kQ4_0, input, kBatch, out_dim, in_dim,
+                      static_cast<float*>(pair_first.data()),
+                      static_cast<float*>(pair_second.data()), q4) ==
+                  instinct::kernel::cuda::Status::Ok);
+            CHECK(instinct::kernel::cuda::linear(
+                      first, instinct::test::kQ4_0, input, kBatch, out_dim, in_dim,
+                      static_cast<float*>(single_first.data()), q4) ==
+                  instinct::kernel::cuda::Status::Ok);
+            CHECK(instinct::kernel::cuda::linear(
+                      second, instinct::test::kQ4_0, input, kBatch, out_dim, in_dim,
+                      static_cast<float*>(single_second.data()), q4) ==
+                  instinct::kernel::cuda::Status::Ok);
+            std::vector<float> fused_first(kBatch * out_dim);
+            std::vector<float> fused_second(kBatch * out_dim);
+            std::vector<float> lone_first(kBatch * out_dim);
+            std::vector<float> lone_second(kBatch * out_dim);
+            CHECK(pair_first.download(fused_first.data(), y_bytes));
+            CHECK(pair_second.download(fused_second.data(), y_bytes));
+            CHECK(single_first.download(lone_first.data(), y_bytes));
+            CHECK(single_second.download(lone_second.data(), y_bytes));
+            const bool first_bitwise =
+                std::memcmp(fused_first.data(), lone_first.data(), y_bytes) == 0;
+            const bool second_bitwise =
+                std::memcmp(fused_second.data(), lone_second.data(), y_bytes) == 0;
+            std::printf(
+                "fused q4 pair (batch %d, %s): arm0=%s arm1=%s\n", kBatch,
+                prepared == 1 ? "prepared" : "quantized",
+                first_bitwise ? "bitwise" : "DIFF",
+                second_bitwise ? "bitwise" : "DIFF");
+            CHECK(first_bitwise);
+            CHECK(second_bitwise);
+        }
+    }
+    time_batches("q4 narrow pair", weight, out_dim, in_dim, {8},
+                 /*with_extra=*/false,
+                 [&](const void* w, const float* x, int batch, const float*,
+                     float* y) {
+                     return instinct::kernel::cuda::linear_pair(
+                         w, second, instinct::test::kQ4_0, instinct::test::kQ4_0,
+                         x, batch, out_dim, in_dim, y, second_y);
+                 });
+}
+
 // GDN beta/alpha [48, 5120] are the only narrow-out_dim linears in the 27B
 // GGUF, and they are F32. Time the full-tile widths (1..4 run the tail kernels
 // that the bitwise gate already covers); the two row blocks of the 4-row tile
@@ -870,9 +980,10 @@ int main() {
         check_batch_scaling();
         check_q5k_scaling();
         check_q4_narrow_scaling();
+        check_q4_pair();
         check_alpha_beta_scaling();
-    check_alpha_beta_pair();
-    check_alpha_beta_pair_guard();
+        check_alpha_beta_pair();
+        check_alpha_beta_pair_guard();
         check_gdn_batch_bitwise();
     });
 }

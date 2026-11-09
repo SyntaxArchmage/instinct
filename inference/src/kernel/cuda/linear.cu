@@ -218,14 +218,15 @@ __global__ void quantize_q8_kernel(const float* __restrict__ x, int blocks,
 
 // dp4a variant of the Q4_0 lane path. Same tile/row mapping as
 // linear_warp_kernel; `xq`/`xscale` cover the whole chunk (token row major,
-// in_dim/32 scales per token row).
+// in_dim/32 scales per token row). One block's share of the output tile is
+// factored out so the single-matrix kernel and the paired kernel run the same
+// arithmetic and cannot drift.
 template <int Tokens, int Rows>
-__global__ void __launch_bounds__(kThreadsPerBlock,
-                                 Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows)
-    linear_q4_dp4a_kernel(const std::uint8_t* __restrict__ weight,
-                          const int8_t* __restrict__ xq,
-                          const float* __restrict__ xscale, int out_dim, int in_dim,
-                          EpilogueArgs epilogue, float* y) {
+__device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weight,
+                                          const int8_t* __restrict__ xq,
+                                          const float* __restrict__ xscale,
+                                          int out_dim, int in_dim,
+                                          EpilogueArgs epilogue, float* __restrict__ y) {
     const WarpTile<Rows, Tokens> tile = warp_tile<Rows, Tokens>();
     if (tile.o >= out_dim) return;
     const int units = in_dim / Q4_0Block::kSize;
@@ -271,6 +272,33 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
     }
     write_tile<Rows, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,
                              tile.lane, y);
+}
+
+template <int Tokens, int Rows>
+__global__ void __launch_bounds__(kThreadsPerBlock,
+                                 Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows)
+    linear_q4_dp4a_kernel(const std::uint8_t* __restrict__ weight,
+                          const int8_t* __restrict__ xq,
+                          const float* __restrict__ xscale, int out_dim, int in_dim,
+                          EpilogueArgs epilogue, float* y) {
+    dp4a_tile<Tokens, Rows>(weight, xq, xscale, out_dim, in_dim, epilogue, y);
+}
+
+// Two plain Q4_0 matrices of one shape over a shared q8 activation: blockIdx.z
+// picks the (weight, output) arm and both run the identical tile body, so each
+// output is bitwise with its single-matrix kernel.
+template <int Tokens, int Rows>
+__global__ void __launch_bounds__(kThreadsPerBlock,
+                                 Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows)
+    linear_q4_dp4a_pair_kernel(const std::uint8_t* __restrict__ weight0,
+                               const std::uint8_t* __restrict__ weight1,
+                               const int8_t* __restrict__ xq,
+                               const float* __restrict__ xscale, int out_dim,
+                               int in_dim, float* __restrict__ y0,
+                               float* __restrict__ y1) {
+    const bool second = blockIdx.z != 0;
+    dp4a_tile<Tokens, Rows>(second ? weight1 : weight0, xq, xscale, out_dim,
+                            in_dim, {}, second ? y1 : y0);
 }
 
 // Quantizes `rows` activation rows into the shared q8 workspace.
@@ -477,6 +505,18 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
         <<<tile_grid<Tokens, Rows>(tokens, out_dim), kThreadsPerBlock>>>(
             static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
             epilogue, y);
+}
+
+template <int Tokens, int Rows>
+void launch_q4_dp4a_pair_tile(const void* weight0, const void* weight1,
+                              const int8_t* xq, const float* xscale, int tokens,
+                              int out_dim, int in_dim, float* y0, float* y1) {
+    const dim3 grid = tile_grid<Tokens, Rows>(tokens, out_dim);
+    linear_q4_dp4a_pair_kernel<Tokens, Rows>
+        <<<dim3(grid.x, grid.y, 2u), kThreadsPerBlock>>>(
+            static_cast<const std::uint8_t*>(weight0),
+            static_cast<const std::uint8_t*>(weight1), xq, xscale, out_dim, in_dim,
+            y0, y1);
 }
 
 template <int Tokens>
@@ -820,6 +860,78 @@ Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
         return Status::Error;
     }
     return dispatch_linear(weight, w_type, x, seq, out_dim, in_dim, {}, y, prepared);
+}
+
+// The plain two-arm pair: both matrices are Q4_0 dp4a, so the fused launch
+// quantizes the shared activation once and puts each arm on blockIdx.z. The
+// ladder picks the largest token tile that divides seq, so the fused launch
+// reproduces the single path's arithmetic for widths 8/4/2/1 (8 keeps the
+// prefill row tile when out_dim earns it); odd remainders run single-token
+// tiles, whose per-element reduction order is the same, so the outputs stay
+// bitwise with the separate calls either way.
+Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
+                   std::int32_t type1, const float* x, int seq, int out_dim,
+                   int in_dim, float* y0, float* y1,
+                   const Q4Activation* prepared) {
+    if (weight0 == nullptr || weight1 == nullptr || x == nullptr || y0 == nullptr ||
+        y1 == nullptr || seq <= 0 || out_dim <= 0 || in_dim <= 0) {
+        return Status::Error;
+    }
+    const bool reusable =
+        prepared == nullptr ||
+        (prepared->generation != 0 &&
+         prepared->generation == q8_workspace.generation && prepared->seq == seq &&
+         prepared->in_dim == in_dim);
+    if (type0 == kTypeQ4_0 && type1 == kTypeQ4_0 && seq <= kMaxSeqChunk &&
+        in_dim % Q4_0Block::kSize == 0 && reusable) {
+        const int width = seq % kTokensPerWarp == 0
+                              ? kTokensPerWarp
+                              : seq % 4 == 0 ? 4 : seq % 2 == 0 ? 2 : 1;
+        if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
+            return Status::Error;
+        }
+        const auto launch = [&](auto tokens_constant) {
+            constexpr int kTokens = decltype(tokens_constant)::value;
+            if constexpr (kTokens == kTokensPerWarp) {
+                if (full_tile_rows(out_dim) == 1) {
+                    launch_q4_dp4a_pair_tile<kTokens, 1>(
+                        weight0, weight1, q8_workspace.values, q8_workspace.scales,
+                        seq, out_dim, in_dim, y0, y1);
+                } else {
+                    launch_q4_dp4a_pair_tile<kTokens, kRowsPerWarp>(
+                        weight0, weight1, q8_workspace.values, q8_workspace.scales,
+                        seq, out_dim, in_dim, y0, y1);
+                }
+            } else {
+                launch_q4_dp4a_pair_tile<kTokens, 1>(
+                    weight0, weight1, q8_workspace.values, q8_workspace.scales, seq,
+                    out_dim, in_dim, y0, y1);
+            }
+        };
+        switch (width) {
+            case 8:
+                launch(std::integral_constant<int, 8>{});
+                break;
+            case 4:
+                launch(std::integral_constant<int, 4>{});
+                break;
+            case 2:
+                launch(std::integral_constant<int, 2>{});
+                break;
+            default:
+                launch(std::integral_constant<int, 1>{});
+                break;
+        }
+        if (cudaGetLastError() != cudaSuccess) return Status::Error;
+        return finish_launch();
+    }
+    // Every other shape or type pair runs the two dispatches, so the pair
+    // entry is a drop-in for the two calls (including their stale-handle and
+    // unsupported-type errors).
+    Status status = dispatch_linear(weight0, type0, x, seq, out_dim, in_dim, {}, y0,
+                                    prepared);
+    if (status != Status::Ok) return status;
+    return dispatch_linear(weight1, type1, x, seq, out_dim, in_dim, {}, y1, prepared);
 }
 
 Status linear_residual(const void* weight, std::int32_t w_type, const float* x,

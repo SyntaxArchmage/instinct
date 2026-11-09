@@ -636,6 +636,41 @@ trig/H2D 全部删除。同步返回。
   0.004/0.004/0.006/0.008，single = 0.011/0.014/0.020/0.028，128 档 0.039）✓；三条
   guard 退出不变 ✓；suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。kernel 无
   改动，本次是纯契约补齐——multi-tile 路径本来就是对的。
+  **attention 的 wk/wv 成对 launch（2026-11-09）**：`attention_project` 的三个投影里，
+  wk 与 wv 同 shape（GGUF 实读：17 个 attention block 的 `attn_k`/`attn_v` 都是
+  Q4_0 [5120, 1024]，即 out_dim=1024、in_dim=5120）、同 prepared `normed`、都无
+  epilogue，所以是 alpha/beta 那套论证在 dp4a 路径上的复制。新入口
+  `linear_pair(w0, w1, type0, type1, x, seq, out_dim, in_dim, y0, y1, prepared)`
+  把 Q4_0 dp4a 的 block body 抽成 `dp4a_tile<Tokens, Rows>`（`__forceinline__`，
+  单矩阵 kernel 与成对新 kernel 共用），成对 kernel 用 `blockIdx.z` 选
+  (weight, output) 臂、`blockIdx.y` 仍是 token tile，每个 block 的算术与单矩阵
+  kernel 逐指令相同 ⇒ 两路输出逐位。token tile 仍取能整除 seq 的最大档
+  （8/4/2/1，8 档保留 prefill 的 4-row tile 选择；奇数余数走单 token tile，
+  每元素的累加序不变，所以逐位）；非 Q4_0、两臂类型不同、或 seq 超过一个 chunk
+  时回退两次 `dispatch_linear`（包括 stale prepared handle 的拒绝行为）。
+  `attention_project` 因此每次调用只发一个 wk/wv launch（序列与 batch 路径同一处），
+  每个 attention 层 3 次 projection launch → 2 次，16 层一步省 16 次 launch。
+  实测（idle GPU 1，`test_cuda_linear`）：**`q4 narrow pair batch=8` =
+  0.028–0.029 ms/call（~103 GB/s）**，而两次单调用是 2×0.033–0.035 = 0.066–0.070
+  ⇒ **-56%（门是 -25%）**，比单次调用还快。机制：batch 8 的 8-token 满 tile 只有
+  32 个 row block（8 warps/block ⇒ 4 warps/SM），单调用在 ~88 GB/s 上是欠占用而非
+  带宽受限；`grid.z=2` 把 block 数翻倍、每 block 的算术不变，第二臂几乎免费。
+  单次 `q4 narrow` 行 0.034–0.035 vs 记录基线 0.033：把 `linear_q4_dp4a_kernel<8,4>`
+  的 SASS 与 HEAD 逐指令比对**完全一致**（`<8,1>` 同指令数、同 48 寄存器，只有
+  寄存器改名与分支偏移），加上当时 `nvidia-smi` 报 SM 345/1755 MHz 的空闲时钟态，
+  可判定是时钟态而非代码回归。
+  契约：`check_q4_pair` 在 6 个宽度（128 = prefill chunk、8/4/2/1、7 = 单 token
+  ladder）× {prepared, 现场 quantize} 共 12 例上 `arm0=bitwise arm1=bitwise` 全绿；
+  suite 48/49（仅 baseline `kernel.cuda_real_matrix`），`models.cuda_real_attention`
+  的部署格真实权重守卫与 `models.cuda_real_model` 的 greedy/generation/batch-vs-single
+  parity 全绿。readout（**注意：harness 默认跑 `build-cuda-release`，本次发现该
+  binary 是 8 天前（11-01，commit 8895107）留下的，前两次 batch 读数 1.67 req/s、
+  decode 64.7 全部来自旧 binary，不是本树读数；`ninja -C build-cuda-release` 之后
+  同一 tier 重读为**）：batch c=2/4/8 = 2.71/3.16/4.13 req/s、decode 73.7、
+  prefill 348.4–348.9（基线 2.688/3.129/4.084、73.2–73.4、347.3–348.0）；
+  deep = 0.34/0.35/0.35、decode 73.4–73.9、prefill 385–391（基线 0.34/0.33/0.35）；
+  deep-8k = 0.04/0.04/0.04、decode 68.4–69.1、prefill 346–354、wall
+  47.4/95.3/191.6 s（基线 wall 50.7/103.3/206.6）——三档全部在带内或更好。
   （batch tier 的 readout 在 implement session 读数比记录基线低约 1.6×，与本次改动无关
   ——CI runner 整轮在抢宿主 CPU/总线；verify 在 idle 窗口复读 c=2/4/8 =
   2.69/3.13/4.08 req/s、decode 73.2-73.4、prefill 347.3-348.0，在带内或更好；按 plan 的

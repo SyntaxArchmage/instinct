@@ -202,14 +202,13 @@ kc::Status attention_project(const Config& config,
                             q4_shared ? &q4 : nullptr);
     }
     if (status == kc::Status::Ok) {
-        status = kc::linear(weights.wk.data(), weights.wk.type(), normed, seq,
-                            dims.kv_dim, dims.hidden, k,
-                            q4_shared ? &q4 : nullptr);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::linear(weights.wv.data(), weights.wv.type(), normed, seq,
-                            dims.kv_dim, dims.hidden, v,
-                            q4_shared ? &q4 : nullptr);
+        // wk and wv share one shape and one prepared activation, so the pair
+        // entry issues a single launch for both (two dispatches if the types
+        // differ or the path does not fuse).
+        status = kc::linear_pair(weights.wk.data(), weights.wv.data(),
+                                 weights.wk.type(), weights.wv.type(), normed, seq,
+                                 dims.kv_dim, dims.hidden, k, v,
+                                 q4_shared ? &q4 : nullptr);
     }
     return defer.finish(status);
 }
