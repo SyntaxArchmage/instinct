@@ -73,8 +73,11 @@ benchmark）已完成；本 loop 进入
      kernel 重测（128/1024）后部署的 16-split c=8 格终于走上 G=3：1024/16/b8
      41.7 → 37.2 µs（-11.3%），32-split b8 档 -40~49%、64-split b2 档 -13~15%，
      无回退；alpha/beta 成对入口的三个 guard 退出（stale handle 拒绝、非 F32 与非窄
-     out_dim 回退且逐位）已有断言；alpha/beta 成对 launch 落地（一次 launch 出两个矩阵，`f32 alpha+beta
-     pair batch=8` 0.024 → 0.008 ms，逐位与分别调用相同），见 08 §10；GDN prefill scan
+     out_dim 回退且逐位）已有断言；alpha/beta 成对 launch 落地（一次 launch 出两个
+     矩阵，`f32 alpha+beta pair batch=8` 0.024 → 0.008 ms，逐位与分别调用相同；成对
+     launch 已铺到 1/2/4/8 全档，batch-4 pair 0.022 → 0.006），见 08 §10；wqkv/z 两臂
+     pair 已定价（bench 尚无计时行、两臂 out_dim 不同需 per-block arm select，预期收益
+     仅 step 的 ~0.2-0.4%）并作为 follow-up 收线，见 08 §10；GDN prefill scan
      的 C=2 chunked WY 切片落地（每两 token 一对 barrier，
      128 tokens 156.6 → 132.0 µs、32 tokens 41.2 → 35.5，greedy 门通过），见 08 §10；
      prefill 两个 launcher 改 128-thread block（96 regs → 5 CTAs/20 warps，但

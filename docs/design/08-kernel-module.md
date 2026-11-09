@@ -627,6 +627,21 @@ trig/H2D 全部删除。同步返回。
   ——CI runner 整轮在抢宿主 CPU/总线；verify 在 idle 窗口复读 c=2/4/8 =
   2.69/3.13/4.08 req/s、decode 73.2-73.4、prefill 347.3-348.0，在带内或更好；按 plan 的
   约定仍以 kernel 行为门。）
+  **wqkv/z 两臂 pair：已定价、未实现（2026-11-09）**：GDN core 的另外两个投影
+  （wqkv 10240×5120、z 6144×5120，都是宽 Q4_0 dp4a、plain epilogue）是 focus 里最后
+  一对可合的 linear。两个阻塞事实本轮确认：(1) **bench 里根本没有这两臂的计时行**——
+  `test_cuda_linear` 的 `gdn wqkv` / `gdn z` 只是 batch-vs-single 的 parity 行（bitwise
+  max_abs=0），所以 plan 的 ~0.083 ms/layer 只是从 dp4a gate 行（0.088 ms / 17408 行）
+  按 out_dim 折算的估计，≤0.080 的门在补出行之前无法评估；(2) **两臂的 out_dim 不同**
+  （10240 vs 6144），alpha/beta 那套“同 out_dim 共 grid”的机制不能照搬：单 launch 需要
+  按较大臂铺 grid、跳过小臂多余 block（或平坦 block 索引切分），再加 per-block 的
+  (weight, out_dim, output) 选择器；两臂都是 plain epilogue，所以 epilogue 处理简单，
+  每 block 算术仍是 dp4a tile ⇒ 两路输出逐位。正确顺序（plan 自己也写）：先补 wqkv/z 的
+  单臂与成对计时行、钉住真实 pre-change 值，再写两臂 launch，最后跑 parity + suite。
+  **本 issue 到此收线**：focus 的核心 batching 目标已达成（split/combine/prefill
+  attention、GDN scan chunked、alpha/beta 融合，readout 在带内或更好），而 wqkv/z 的
+  预期收益在扣掉 launch 与 shared 读节省后只有 step 的 ~0.2-0.4%；把它作为记录在案的
+  follow-up（上面的两个事实 + 顺序），不再默认 resume。
   **alpha/beta 成对 launch 落地（2026-11-09）**：GDN core body 里 beta 的
   `linear_sigmoid` 与 alpha 的 `linear_softplus_affine` 读同一份 `normed`、同 shape
   (48×5120)、同 prepared `Q4Activation`，只差权重与 epilogue。新增
