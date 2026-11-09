@@ -68,7 +68,9 @@ benchmark）已完成；本 loop 进入
      24 warps 的 launch-bounds 因 64 B/thread spill +9.3% 否决；G=3 的门按 cp.async
      kernel 重测（128/1024）后部署的 16-split c=8 格终于走上 G=3：1024/16/b8
      41.7 → 37.2 µs（-11.3%），32-split b8 档 -40~49%、64-split b2 档 -13~15%，
-     无回退；split ladder 同批重测后只把 1024-2047 档 16 → 32（部署 deep tier 的整个
+     无回退；prefill 改成 2-row query tile（每 key 的 K/V 只读一次，逐行顺序不变 ⇒
+     bitwise，128/8192 -49%、128/32768 -47%、32/512 经 fill 门保持中性），见 08 §10；
+     split ladder 同批重测后只把 1024-2047 档 16 → 32（部署 deep tier 的整个
      decode 区间，b8 37.5 → 30.0 µs、b1/2/4 -17~-28%），8192+ 保持 64（32 splits 在
      b1/2/4 会掉档共享、+35~64%），ladder 仍是纯 kv_len 函数，见 08 §10；lane-contiguous
      128-bit 化实测被 2-way bank conflict 抵消（pinned 持平、深行 +2.9~5.5%，

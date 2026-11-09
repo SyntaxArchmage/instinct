@@ -595,6 +595,20 @@ trig/H2D 全部删除。同步返回。
   说明**链这条杠杆已经用尽**：剩下 ~6.9 µs 基本是 12.3 MB partials 往返的流量加折叠，
   离 ~4-5 µs 的地板不远；再加 warp 只会摊薄流量而不再缩短等待。结论：combine 到此
   为止，除非改 partials 的字节数（例如把 partials 存成 f16 或合并 stats）。
+  **prefill 的 2-row query tile（2026-11-09）**：`attention_kernel` 原本一个 warp 管
+  一个 (query row, head)，每行都把整段 K/V 重读一遍。新 kernel 让一个 warp 管
+  `kPrefillRows` 行连续的 query（同一 head）：每个 key 的 K/V 只 load 一次，喂给因果
+  边界仍允许的每一行，每行仍按 key 顺序跑自己的 dot→`softmax_update`，所以 tiled 输出
+  与逐行 kernel **bitwise 相等**（`test_cuda_attention` 用 memcmp 对新旧两条路径断言）。
+  4 行 tile 实测否决：REG 137 → 14 warps/SM，prefill 行全退（128/8192 9756.8 vs
+  8380.8-8519.6、128/1024 +56%、32/512 +247%）；**2 行 tile**（REG 96）在深行大赢
+  （**128/8192 4240.6 vs 8380.8-8519.6 = -49%**、128/32768 16914.0 vs 32200-32400 =
+  -47%、128/1024 538.5 vs 630 = -15%）但浅行 32/512 因 warp 数腰斩而 +66%，所以按
+  与 decode 门同样的“只在不饿死设备时才加深”规则加门：tiled warps ≥ 768 才用 tile，
+  否则走保留的 `attention_rowwise_kernel`（REG 70）——32/512 回到 142.6（基线
+  142.7-143.0，中性）。serving 侧 `deep-8k` 的 per-request prefill 仍是 299-300 t/s、
+  decode 34.5 t/s（与之前几次 run 一致）——prefill attention 在真实前向里的占比远小于
+  台架外推的 4-5 s，所以这项 kernel 收益在 readout 上不可见（与 decode 侧同因）。
   **split kernel 的 block 宽度（2026-11-09）**：私有的 per-warp K/V tile 让每个
   warp 的 register 足迹固定为 96，于是 block 宽度决定这 2048/96 = 21.3 warp 的
   register 尾巴能吃到多少。4 warp/block × 5 CTAs = 20 warps/SM；改成 3 warp 后，

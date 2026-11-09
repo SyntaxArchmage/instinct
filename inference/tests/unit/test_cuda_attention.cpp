@@ -8,6 +8,7 @@
 #include "kernel/ops.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <vector>
@@ -444,6 +445,56 @@ void check_attention() {
     }
     check_case(3, 5, 4, 2, 64, "cuda attention prefill+past", device_q, device_k,
                device_v, device_out);
+    // The tiled prefill must be bitwise with the row-at-a-time path it replaced.
+    {
+        constexpr int kRows = 4;
+        // Enough warps that the tile's fill gate selects the tiled path
+        // (17*96/2 = 816 tiled warps >= 768), and not a multiple of the tile so
+        // the partial tail is covered too.
+        constexpr int kQ = 4 * kRows + 1;
+        constexpr int kKv = kQ + 7;
+        const Case c = make_case(kQ, kKv, 96, 1, 32);
+        const std::size_t bytes = c.q.size() * sizeof(float);
+        instinct::test::DeviceBuffer tiled;
+        instinct::test::DeviceBuffer rowwise;
+        instinct::test::DeviceBuffer big_q;
+        instinct::test::DeviceBuffer big_k;
+        instinct::test::DeviceBuffer big_v;
+        CHECK(tiled.allocate(bytes));
+        CHECK(rowwise.allocate(bytes));
+        CHECK(big_q.allocate(bytes));
+        CHECK(big_k.allocate(c.k.size() * sizeof(float)));
+        CHECK(big_v.allocate(c.v.size() * sizeof(float)));
+        CHECK(big_q.upload(c.q.data(), bytes));
+        CHECK(big_k.upload(c.k.data(), c.k.size() * sizeof(float)));
+        CHECK(big_v.upload(c.v.data(), c.v.size() * sizeof(float)));
+        const auto* q_ptr = static_cast<const float*>(big_q.data());
+        const auto* k_ptr = static_cast<const float*>(big_k.data());
+        const auto* v_ptr = static_cast<const float*>(big_v.data());
+        CHECK(instinct::kernel::cuda::attention(
+                  q_ptr, k_ptr, v_ptr, kQ, kKv, 96, 1, 32,
+                  static_cast<float*>(tiled.data())) ==
+              instinct::kernel::cuda::Status::Ok);
+        CHECK(instinct::kernel::cuda::attention_rows(
+                  q_ptr, k_ptr, v_ptr, kQ, kKv, 96, 1, 32,
+                  static_cast<float*>(rowwise.data())) ==
+              instinct::kernel::cuda::Status::Ok);
+        std::vector<float> a(c.q.size());
+        std::vector<float> b(c.q.size());
+        CHECK(tiled.download(a.data(), bytes));
+        CHECK(rowwise.download(b.data(), bytes));
+        std::size_t first_diff = a.size();
+        double max_abs = 0.0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const double diff = std::fabs(static_cast<double>(a[i]) - b[i]);
+            if (diff > 0.0 && first_diff == a.size()) first_diff = i;
+            if (diff > max_abs) max_abs = diff;
+        }
+        std::printf("tiled-vs-rowwise: %s first_diff=%zu max_abs=%.9g\n",
+                    first_diff == a.size() ? "bitwise" : "DIFF", first_diff,
+                    max_abs);
+        CHECK(a == b);
+    }
     check_case(1, 4, 4, 1, 32, "cuda attention decode", device_q, device_k, device_v,
                device_out);
     check_case(2, 2, 2, 2, 256, "cuda attention full head_dim", device_q, device_k,

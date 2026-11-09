@@ -261,16 +261,29 @@ __device__ __forceinline__ void attend_head(const float* q, const float* k,
 }
 
 // One warp per (query row, head); Values = head_dim / 32 per lane.
+// Prefill: one warp per (Rows consecutive query rows, head). Every key's K and
+// V are loaded once and feed each row whose causal bound still admits it, while
+// each row keeps its own online-softmax sequence in key order -- the same
+// dot-then-update order the row-at-a-time path uses, so Rows > 1 is bitwise
+// with Rows == 1 and the K/V traffic drops by a factor of Rows. A tile doubles
+// a warp's register state (72 -> 96 at two rows), so it is only worth its
+// halved occupancy while the shrunken grid still fills the device; below that
+// the row-at-a-time kernel keeps the shallow rows.
+constexpr int kPrefillRows = 2;
+constexpr int kPrefillTileMinWarps = 768;
+
+// Row-at-a-time prefill: one warp per (query row, head), the shape the tiled
+// kernel replaces where the grid can afford the tile.
 template <int Values>
-__global__ void attention_kernel(const float* __restrict__ q,
-                                 const float* __restrict__ k,
-                                 const float* __restrict__ v, int q_len, int kv_len,
-                                 int heads, int kv_heads, float* __restrict__ out) {
+__global__ void attention_rowwise_kernel(const float* __restrict__ q,
+                                         const float* __restrict__ k,
+                                         const float* __restrict__ v, int q_len,
+                                         int kv_len, int heads, int kv_heads,
+                                         float* __restrict__ out) {
     constexpr int kHeadDim = Values * 32;
     const int warp = threadIdx.x >> 5;
     const long long warp_id = static_cast<long long>(blockIdx.x) * kMaxWarps + warp;
     if (warp_id >= static_cast<long long>(q_len) * heads) return;
-
     const int t = static_cast<int>(warp_id / heads);
     const int h = static_cast<int>(warp_id % heads);
     const int keys = kv_len - q_len + t + 1;
@@ -278,6 +291,95 @@ __global__ void attention_kernel(const float* __restrict__ q,
         static_cast<std::size_t>(t) * heads * kHeadDim;
     attend_head<Values>(q + row_offset, k, v, h, heads, kv_heads, keys,
                         out + row_offset);
+}
+
+template <int Values, int Rows>
+__global__ void attention_kernel(const float* __restrict__ q,
+                                 const float* __restrict__ k,
+                                 const float* __restrict__ v, int q_len, int kv_len,
+                                 int heads, int kv_heads, float* __restrict__ out) {
+    constexpr int kHeadDim = Values * 32;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int tiles = (q_len + Rows - 1) / Rows;
+    const long long warp_id = static_cast<long long>(blockIdx.x) * kMaxWarps + warp;
+    if (warp_id >= static_cast<long long>(tiles) * heads) return;
+    const int tile = static_cast<int>(warp_id / heads);
+    const int h = static_cast<int>(warp_id % heads);
+    const int first = tile * Rows;
+    const int rows = min(Rows, q_len - first);
+    const int kv_head = h / (heads / kv_heads);
+    const float scale = kLog2E / sqrtf(static_cast<float>(kHeadDim));
+
+    float q_values[Rows][Values];
+    float acc[Rows][Values] = {};
+    float running_max[Rows];
+    float running_sum[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        running_max[r] = -INFINITY;
+        running_sum[r] = 0.0f;
+        if (r < rows) {
+            load_span_scaled<Values>(
+                q + static_cast<std::size_t>(first + r) * heads * kHeadDim, lane,
+                static_cast<std::size_t>(h) * kHeadDim, scale, q_values[r]);
+        }
+    }
+    // Row r sits at absolute position kv_len - q_len + first + r, so it attends
+    // keys [0, base_keys + r + 1); the tile walks keys up to the last row's bound
+    // and stops updating a row once its own bound is passed.
+    const int base_keys = kv_len - q_len + first;
+    const int last_keys = base_keys + rows;
+    const std::size_t span = static_cast<std::size_t>(kv_heads) * kHeadDim;
+    std::size_t offset = static_cast<std::size_t>(kv_head) * kHeadDim;
+    float current_k[Values];
+    float current_v[Values];
+    float next_k[Values];
+    float next_v[Values];
+    if (last_keys > 0) {
+        load_span<Values>(k, lane, offset, current_k);
+        load_span<Values>(v, lane, offset, current_v);
+    }
+    for (int j = 0; j < last_keys; ++j) {
+        const bool has_next = j + 1 < last_keys;
+        if (has_next) {
+            load_span<Values>(k, lane, offset + span, next_k);
+            load_span<Values>(v, lane, offset + span, next_v);
+        }
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            if (r < rows && j <= base_keys + r) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < Values; ++i) {
+                    dot += q_values[r][i] * current_k[i];
+                }
+                softmax_update<Values>(warp_sum(dot), current_v, acc[r],
+                                       running_max[r], running_sum[r]);
+            }
+        }
+        if (has_next) {
+#pragma unroll
+            for (int i = 0; i < Values; ++i) {
+                current_k[i] = next_k[i];
+                current_v[i] = next_v[i];
+            }
+            offset += span;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        if (r < rows) {
+            const float inv_sum = 1.0f / running_sum[r];
+            float* row_out =
+                out + static_cast<std::size_t>(first + r) * heads * kHeadDim +
+                static_cast<std::size_t>(h) * kHeadDim;
+#pragma unroll
+            for (int i = 0; i < Values; ++i) {
+                row_out[lane + 32 * i] = acc[r][i] * inv_sum;
+            }
+        }
+    }
 }
 
 // Group decode: one warp per (sequence, head); Values = head_dim / 32 per lane.
@@ -574,11 +676,19 @@ constexpr bool supports_values(int values, const Launcher (&)[Count]) {
 using AttentionLauncher = void (*)(const float*, const float*, const float*, int, int,
                                    int, int, float*, int);
 
-template <int Values>
+template <int Values, int Rows = kPrefillRows>
 void launch_attention(const float* q, const float* k, const float* v, int q_len,
                       int kv_len, int heads, int kv_heads, float* out, int blocks) {
-    attention_kernel<Values><<<blocks, kMaxBlockThreads>>>(q, k, v, q_len, kv_len,
-                                                           heads, kv_heads, out);
+    attention_kernel<Values, Rows><<<blocks, kMaxBlockThreads>>>(
+        q, k, v, q_len, kv_len, heads, kv_heads, out);
+}
+
+template <int Values>
+void launch_attention_rowwise(const float* q, const float* k, const float* v,
+                              int q_len, int kv_len, int heads, int kv_heads,
+                              float* out, int blocks) {
+    attention_rowwise_kernel<Values><<<blocks, kMaxBlockThreads>>>(
+        q, k, v, q_len, kv_len, heads, kv_heads, out);
 }
 
 using AttentionBatchLauncher = void (*)(AttentionPointers, int, int, int, int);
@@ -593,6 +703,14 @@ constexpr AttentionLauncher kLaunchers[] = {
     launch_attention<1>, launch_attention<2>, launch_attention<3>,
     launch_attention<4>, launch_attention<5>, launch_attention<6>,
     launch_attention<7>, launch_attention<8>,
+};
+// Row-at-a-time prefill for the shallow rows the tile cannot fill; see
+// attention_rows in the header.
+constexpr AttentionLauncher kRowwiseLaunchers[] = {
+    launch_attention_rowwise<1>, launch_attention_rowwise<2>,
+    launch_attention_rowwise<3>, launch_attention_rowwise<4>,
+    launch_attention_rowwise<5>, launch_attention_rowwise<6>,
+    launch_attention_rowwise<7>, launch_attention_rowwise<8>,
 };
 constexpr AttentionBatchLauncher kBatchLaunchers[] = {
     launch_attention_batch<1>, launch_attention_batch<2>,
@@ -644,10 +762,40 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
     if (head_dim % 32 != 0) return Status::Unsupported;
     const int values = head_dim / 32;
     if (!supports_values(values, kLaunchers)) return Status::Unsupported;
+    const long long rowwise_warps = static_cast<long long>(q_len) * heads;
+    // The tiled launch is one warp per (tile, head), so its grid must be sized
+    // by ceil(q_len / Rows) * heads, not by q_len * heads / Rows: the latter
+    // drops the partial tail tile's high heads when q_len is not a multiple of
+    // Rows.
+    const long long tiled_warps =
+        static_cast<long long>((q_len + kPrefillRows - 1) / kPrefillRows) * heads;
+    if (rowwise_warps > 0x7fffffffLL) return Status::Error;
+    if (tiled_warps >= kPrefillTileMinWarps) {
+        kLaunchers[values - 1](q, k, v, q_len, kv_len, heads, kv_heads, out,
+                               warp_block_count(static_cast<int>(tiled_warps)));
+    } else {
+        kRowwiseLaunchers[values - 1](q, k, v, q_len, kv_len, heads, kv_heads,
+                                      out,
+                                      warp_block_count(static_cast<int>(
+                                          rowwise_warps)));
+    }
+    return finish_launch();
+}
+
+Status attention_rows(const float* q, const float* k, const float* v, int q_len,
+                      int kv_len, int heads, int kv_heads, int head_dim,
+                      float* out) {
+    if (q == nullptr || k == nullptr || v == nullptr || out == nullptr || q_len <= 0 ||
+        kv_len < q_len || !valid_shape(heads, kv_heads, head_dim)) {
+        return Status::Error;
+    }
+    if (head_dim % 32 != 0) return Status::Unsupported;
+    const int values = head_dim / 32;
+    if (!supports_values(values, kRowwiseLaunchers)) return Status::Unsupported;
     const long long warps = static_cast<long long>(q_len) * heads;
     if (warps > 0x7fffffffLL) return Status::Error;
-    kLaunchers[values - 1](q, k, v, q_len, kv_len, heads, kv_heads, out,
-                           warp_block_count(static_cast<int>(warps)));
+    kRowwiseLaunchers[values - 1](q, k, v, q_len, kv_len, heads, kv_heads, out,
+                                  warp_block_count(static_cast<int>(warps)));
     return finish_launch();
 }
 

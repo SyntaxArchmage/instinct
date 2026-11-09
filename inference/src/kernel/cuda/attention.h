@@ -63,6 +63,12 @@ constexpr int attention_split_heads_per_warp(int heads, int kv_heads,
     return 1;
 }
 
+// Row-at-a-time prefill, used for the shallow rows whose warp count cannot
+// afford the tiled kernel; the tiled path is bitwise with it.
+Status attention_rows(const float* q, const float* k, const float* v, int q_len,
+                      int kv_len, int heads, int kv_heads, int head_dim,
+                      float* out);
+
 Status attention_split(const float* q, const float* k, const float* v, int kv_len,
                        int heads, int kv_heads, int head_dim, int splits,
                        float* partials, float* out);
