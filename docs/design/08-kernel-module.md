@@ -738,6 +738,19 @@ trig/H2D 全部删除。同步返回。
   fault（细节与“decode 预算必须长于最后一个 prefill 轮次”的标定见
   [16](16-serving-session.md)）；test 目标因此链接 `instinct_interleave`。kernel/模型
   代码无改动，suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。
+  **server 端到端 conformance 进 ctest（2026-11-09）**：`benchmark/harness/server_parity.py`
+  此前只以 unit-test 形式挂在 `benchmark.server-parity`（不加载模型、不起 server），
+  端到端模式是手工跑的，所以 focus 的 greedy parity 在**部署的 HTTP 层**没有门。
+  新增 ctest entry `benchmark.server-parity-e2e`：用**被测 build 树**
+  （`${CMAKE_BINARY_DIR}`）的 server/CLI 跑完整一致性门——server-vs-CLI greedy 流
+  （JSON 与 SSE）、prompt-cache 记账、stop/EOS、group sampling、logit processor、
+  HTTP 错误契约，以及 interleaving、rejection、telemetry、shutdown 等 leg；ephemeral
+  port、`--backend cuda`、`--prompt-tokens 16 --max-new-tokens 8`。实测 **43–47 s**
+  （三次运行，含模型加载与数个 server lifetime/CLI 调用），全部 leg pass。`INSTINCT_TEST_MODEL`
+  未设置时 harness 自身打印跳过原因并 exit 77（`SKIP_RETURN_CODE 77`），无模型 CI
+  保持绿；原 unit 入口不变（0.37 s）。suite 现在 50 项：**49 pass + 唯一 baseline
+  `kernel.cuda_real_matrix` 失败**。kernel/模型代码零改动，无 timing 行或 readout
+  重跑。
   **wqkv/z 两臂 pair：已定价、未实现（2026-11-09）**：GDN core 的另外两个投影
   （wqkv 10240×5120、z 6144×5120，都是宽 Q4_0 dp4a、plain epilogue）是 focus 里最后
   一对可合的 linear。两个阻塞事实本轮确认：(1) **bench 里根本没有这两臂的计时行**——

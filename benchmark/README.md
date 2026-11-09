@@ -117,6 +117,12 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
   被误认。
 - harness 自身有 stdlib unit tests：`python3 benchmark/harness/test_bench.py`（也由
   顶层 `ctest` 的 `benchmark.harness` 运行，不依赖 benchmark/llama.cpp build）。
+- 同一份 harness 的**端到端**模式也已进顶层 `ctest`：`benchmark.server-parity-e2e`
+  跑 `server_parity.py --engine-build <build-dir> --backend cuda --prompt-tokens 16
+  --max-new-tokens 8`（ephemeral port、短 greedy 预算；实测 43–47 s 含模型加载），
+  `INSTINCT_TEST_MODEL` 未设置时 harness 自己打印跳过原因并 exit 77（suite 的
+  skip code），无模型 CI 保持绿。它跑的是**被测 build 树**里的 server/CLI，因此不会
+  读到另一份陈旧 binary（这正是 `--engine-build` 默认值 `build-cuda-release` 的陷阱）。
 - B0 baseline 已由两次 clean run accept：`smoke` 与 `standard` 两个 tier 都在
   `baseline/expected-h800-qwen38-q4_0.json`（H800 GPU 1，2026-10-29；GPU 0 常驻外部
   `xinfer`）。

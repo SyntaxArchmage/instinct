@@ -773,7 +773,13 @@ session 的 token 流**逐 token 相等**，并且包装后的 `decode_batch_arg
 实测：c=2/4/8 的 group 宽度就是 2/4/8，全部 session 匹配串行流，block 池整份归还，
 **未发现 fault**。一个必要条件：调度器每轮只喂一个 prefill chunk，所以 decode 预算
 必须长于最后一个 prefill 轮次，否则 group 永远到不了宽度 c（首版 8–10 token prompt +
-6 token 预算在 c=4 上只到宽度 3，正是这条断言把它暴露出来）。
+6 token 预算在 c=4 上只到宽度 3，正是这条断言把它暴露出来）。同一 seam 的**部署 HTTP
+层**现在也有门：顶层 ctest 的 `benchmark.server-parity-e2e` 用被测 build 树的
+server/CLI 跑 `server_parity.py` 的完整一致性门（server-vs-CLI greedy 流 JSON/SSE、
+prompt-cache 记账、stop/EOS、group sampling、logit processor、HTTP 错误契约，以及
+interleaving/rejection/telemetry/shutdown leg），短预算（16 prompt / 8 new token、
+ephemeral port）下实测 43–47 s；`INSTINCT_TEST_MODEL` 未设置时 harness 自己 exit 77，
+无模型 CI 保持绿。此前它只是 `benchmark.server-parity` 这个只跑 harness 单测的入口。
 
 ## OPEN
 

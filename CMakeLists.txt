@@ -21,6 +21,17 @@ if(BUILD_TESTING)
     add_test(NAME benchmark.server-parity
              COMMAND Python3::Interpreter
                      "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/harness/test_server_parity.py")
+    # The end-to-end gate: the real server and CLI over the build under test,
+    # short greedy budget, ephemeral port. It self-skips (77) without a model.
+    add_test(NAME benchmark.server-parity-e2e
+             COMMAND Python3::Interpreter
+                     "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/harness/server_parity.py"
+                     --engine-build "${CMAKE_BINARY_DIR}"
+                     --backend cuda
+                     --prompt-tokens 16
+                     --max-new-tokens 8)
+    set_tests_properties(benchmark.server-parity-e2e PROPERTIES
+                         SKIP_RETURN_CODE 77)
     add_test(NAME benchmark.server-matrix
              COMMAND Python3::Interpreter
                      "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/harness/test_server_matrix.py")

@@ -12,7 +12,9 @@ equality is a stable invariant for any backend; cross-implementation parity
 with llama.cpp lives in server_compare.py and remains exploratory because it
 depends on the reference margin.
 
-Exit 1 on mismatch after writing the readout.
+Exit 1 on mismatch after writing the readout. With no --model and no
+$INSTINCT_TEST_MODEL it prints that it needs a model and exits 77, the ctest
+skip code, so a suite without the model stays green.
 
 Example:
   python3 benchmark/harness/server_parity.py --model <gguf> \\
@@ -26,6 +28,7 @@ import contextlib
 import http.client
 import io
 import json
+import os
 import select
 import socket
 import struct
@@ -3488,7 +3491,9 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--model", type=Path,
+                        default=os.environ.get("INSTINCT_TEST_MODEL"),
+                        help="model path (default: $INSTINCT_TEST_MODEL)")
     parser.add_argument("--engine-build", type=Path, default=DEFAULT_BUILD,
                         help="build tree holding inference/instinct-{server,cli}")
     parser.add_argument("--backend", default="cuda", choices=("cpu", "cuda"))
@@ -3523,6 +3528,9 @@ def main(argv=None) -> int:
     parser.add_argument("--request-timeout-s", type=float, default=600.0)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
+    if args.model is None:
+        print("server parity skipped (set INSTINCT_TEST_MODEL)")
+        return 77
     for name in ("prompt_tokens", "max_new_tokens", "prefill_chunk",
                  "cache_tokens", "cache_entries"):
         if getattr(args, name) <= 0:
