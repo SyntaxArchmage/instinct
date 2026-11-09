@@ -70,6 +70,7 @@ void check_conv1d() {
     check_case(3, 10, 4, 2, false, "cuda conv1d wrapped ring");
     check_case(3, 10, 4, 2, true, "cuda conv1d_silu wrapped ring");
     check_case(5, 1000, 3, 1, false, "cuda conv1d multi-block ring reuse");
+    check_case(130, 200, 4, 3, true, "cuda conv1d token-parallel strides");
     check_case(1, 7, 2, 0, false, "cuda conv1d single row");
 
     instinct::test::DeviceBuffer device;
