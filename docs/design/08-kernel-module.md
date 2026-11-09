@@ -611,6 +611,17 @@ trig/H2D 全部删除。同步返回。
   batch-vs-single 逐位 decode）与 `models.cuda_real_gdn` 全绿，全量 27B suite 48/49
   （唯一失败仍是既有 Q5_K `ssm_out`）。C=4/C=8 的扩展仍按记录中的顺序（先小形状包络、
   再 greedy 门）。
+  **C=4 扩展的一次空转（2026-11-09，未落地）**：下一轮把 C=2 泛化成 templated
+  `scan_chunk<Chunk>`（C=4 时 `kChunkPartials = 2·Chunk + Chunk² = 24` 个 shared
+  partial、12 KB/block，`chunk_kk`/`chunk_kq` 三角索引，一次 barrier 服务全部 24 次
+  归约，展开的 4×4 前代、out 折叠与 `S_C = P_C(S₀ + Σ k_t g_tᵀ)`，tail 4 → 2 → 1）
+  的草稿已写出，但没有干净套用：上一轮 verify 的 `/simplify` 删掉了 `scan_pairs` 的
+  未用参数 `state_begin`，草稿的锚点因此失配，本轮没有预算重新对位并跑完门序，于是
+  什么都没落。教训不是“别做那次 cleanup”（参数确实该删），而是**草稿必须对着提交后的
+  签名**：下一轮先重读 `a07915f` 的 `scan_pairs`，按现在的签名重新锚定，再实例化
+  Chunk=4 并跑同一套门（四个非守卫形状逐字节、27B 包络重报、`check_chunked_reference`
+  2e-5、`models.cuda_real_model` 的 greedy parity、suite 48/49）。算术本身已在树内
+  验证（`check_chunked_reference` 的 C=4 参考），C=2 也证明了机制。
 
   **chunked WY 形式的代数（2026-11-09，以可执行参考先行验证）**：四轮都卡在"代数没写下来"，
   这轮把它写成可执行代码并验证：单 head、C 个 token，令 P_t 为累计 decay（P_0 = 1）、
