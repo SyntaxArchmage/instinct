@@ -511,14 +511,15 @@ constexpr bool row_split_lane_path(int out_dim) {
     return kRowSplitLanePath<Unit> && out_dim <= kNarrowRowMaxOutDim;
 }
 
+// One narrow-out_dim block: `row` of the weight matrix over the token tile that
+// starts at `first`. Shared by the single-matrix kernel and the paired kernel,
+// so their per-block arithmetic cannot drift.
 template <typename Unit, int Tokens>
-__global__ void __launch_bounds__(kThreadsPerBlock)
-    linear_row_split_kernel(const std::uint8_t* __restrict__ weight,
-                            const float* __restrict__ x, int out_dim, int in_dim,
-                            EpilogueArgs epilogue, float* __restrict__ y) {
+__device__ __forceinline__ void row_split_block(
+    const std::uint8_t* __restrict__ weight, const float* __restrict__ x,
+    int out_dim, int in_dim, EpilogueArgs epilogue, float* __restrict__ y,
+    int row, int first) {
     constexpr int kWarps = kThreadsPerBlock / 32;
-    const int row = static_cast<int>(blockIdx.x);
-    const int first = static_cast<int>(blockIdx.y) * Tokens;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane_in_unit = lane % kLinearLanesPerUnit;
@@ -558,6 +559,39 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
         const std::size_t index =
             static_cast<std::size_t>(first + lane) * out_dim + row;
         store_epilogue(total, index, row, epilogue, y);
+    }
+}
+
+template <typename Unit, int Tokens>
+__global__ void __launch_bounds__(kThreadsPerBlock)
+    linear_row_split_kernel(const std::uint8_t* __restrict__ weight,
+                            const float* __restrict__ x, int out_dim, int in_dim,
+                            EpilogueArgs epilogue, float* __restrict__ y) {
+    row_split_block<Unit, Tokens>(weight, x, out_dim, in_dim, epilogue, y,
+                                  static_cast<int>(blockIdx.x),
+                                  static_cast<int>(blockIdx.y) * Tokens);
+}
+
+// Two matrices of the same shape over one token tile in a single launch:
+// blockIdx.y picks the (weight, epilogue, output) triple, blockIdx.z the tile.
+// Both branches run the identical block body, so each output is bitwise with
+// the single-matrix kernel.
+template <typename Unit, int Tokens>
+__global__ void __launch_bounds__(kThreadsPerBlock)
+    linear_row_split_pair_kernel(const std::uint8_t* __restrict__ weight0,
+                                 const std::uint8_t* __restrict__ weight1,
+                                 const float* __restrict__ x, int out_dim,
+                                 int in_dim, EpilogueArgs epilogue0,
+                                 EpilogueArgs epilogue1, float* __restrict__ y0,
+                                 float* __restrict__ y1) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int first = static_cast<int>(blockIdx.z) * Tokens;
+    if (blockIdx.y == 0) {
+        row_split_block<Unit, Tokens>(weight0, x, out_dim, in_dim, epilogue0, y0,
+                                      row, first);
+    } else {
+        row_split_block<Unit, Tokens>(weight1, x, out_dim, in_dim, epilogue1, y1,
+                                      row, first);
     }
 }
 
@@ -816,6 +850,43 @@ Status linear_sigmoid(const void* weight, std::int32_t w_type, const float* x,
     }
     return dispatch_linear(weight, w_type, x, seq, out_dim, in_dim,
                            {Epilogue::Sigmoid, nullptr, nullptr, nullptr}, y, prepared);
+}
+
+// Two narrow F32 matrices over the same activation in one launch: the sigmoid
+// matrix lands in `sigmoid_y` and the softplus-affine matrix (bias/scale) in
+// `softplus_y`. Shapes outside the narrow row-split path (or a seq that does
+// not fill a token tile) fall back to the two separate dispatches, which keeps
+// the result bitwise either way.
+Status linear_sigmoid_softplus_pair(
+    const void* sigmoid_weight, const void* softplus_weight, std::int32_t w_type,
+    const float* x, int seq, int out_dim, int in_dim, const float* bias,
+    const float* scale, float* sigmoid_y, float* softplus_y,
+    const Q4Activation* prepared) {
+    const EpilogueArgs sigmoid_args{Epilogue::Sigmoid, nullptr, nullptr, nullptr};
+    const EpilogueArgs softplus_args{Epilogue::SoftplusAffine, nullptr, bias, scale};
+    if (w_type == kTypeF32 && row_split_lane_path<F32Tile>(out_dim) &&
+        seq > 0 && seq <= kMaxSeqChunk && seq % kTokensPerWarp == 0 &&
+        sigmoid_weight != nullptr && softplus_weight != nullptr && x != nullptr &&
+        sigmoid_y != nullptr && softplus_y != nullptr && bias != nullptr &&
+        scale != nullptr &&
+        (prepared == nullptr || (prepared->generation != 0 &&
+                                 prepared->generation == q8_workspace.generation &&
+                                 prepared->seq == seq &&
+                                 prepared->in_dim == in_dim))) {
+        linear_row_split_pair_kernel<F32Tile, kTokensPerWarp>
+            <<<dim3(static_cast<unsigned>(out_dim), 2u,
+                    static_cast<unsigned>(seq / kTokensPerWarp)),
+               kThreadsPerBlock>>>(
+                static_cast<const std::uint8_t*>(sigmoid_weight),
+                static_cast<const std::uint8_t*>(softplus_weight), x, out_dim,
+                in_dim, sigmoid_args, softplus_args, sigmoid_y, softplus_y);
+        return to_status(cudaGetLastError() == cudaSuccess);
+    }
+    Status status = dispatch_linear(sigmoid_weight, w_type, x, seq, out_dim, in_dim,
+                                    sigmoid_args, sigmoid_y, prepared);
+    if (status != Status::Ok) return status;
+    return dispatch_linear(softplus_weight, w_type, x, seq, out_dim, in_dim,
+                           softplus_args, softplus_y, prepared);
 }
 
 Status linear_softplus_affine(const void* weight, std::int32_t w_type, const float* x,

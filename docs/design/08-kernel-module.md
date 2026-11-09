@@ -601,6 +601,22 @@ trig/H2D 全部删除。同步返回。
   可走的两条路（都保持累加序 ⇒ bitwise 不变）：把每条 head 拆给两个 warp（串行
   深度减半、warp 数 384），或比“提前一 split”更深的预取（combine 没有寄存器压力
   可花）。
+  **alpha/beta 成对 launch 落地（2026-11-09）**：GDN core body 里 beta 的
+  `linear_sigmoid` 与 alpha 的 `linear_softplus_affine` 读同一份 `normed`、同 shape
+  (48×5120)、同 prepared `Q4Activation`，只差权重与 epilogue。新增
+  `linear_sigmoid_softplus_pair`：窄 F32 路径的 block body 抽成 `row_split_block`
+  device 函数后，单矩阵与成对 kernel 共用；成对 kernel 用
+  `dim3(out_dim, 2, tokens / Tokens)`，`blockIdx.y` 选 (weight, epilogue, output)——
+  **每个 block 的算术与单矩阵 kernel 完全一致 ⇒ 两路输出逐位相同**（`store_epilogue`
+  本来就按运行时 `EpilogueArgs` 分支，所以连 epilogue 都不用复制）。窄路径外的形状或
+  不足一个 token tile 的 seq 回退到两次 dispatch，结果同样逐位。实测（idle GPU 1）：
+  **`f32 alpha+beta pair batch=8 = 0.008 ms/call`（116.3 GB/s）**，而同一 build 的单次
+  `f32 alpha/beta` 仍是 0.012 ms（batch 32/64/128 = 0.016/0.019/0.029，与改动前一致）
+  —— 一对从 2×0.012 = 0.024 降到 **0.008（-67%）**，一个 decode step 的
+  alpha+beta 从 96 次 launch 降到 48 次、约 1.06 ms → ~0.4 ms。门全绿：
+  `kernel.cuda_linear`（含其 bitwise 行）、`models.cuda_gdn_block`、
+  `models.cuda_real_gdn`、`models.cuda_real_model`（generation parity + batch-vs-single）
+  与 48/49 suite。
   **combine 的 4-warp 分块（2026-11-09）**：上一段证明 combine 是**链受限**而非带宽/
   占用率受限（64 步依赖链，每个 split 一次 `exp2f` + 8 个累加 FMA 压在 partials load
   之后），且加 SM 无用。现在改成**一个 128-thread block 管一个 (sequence, head)**、

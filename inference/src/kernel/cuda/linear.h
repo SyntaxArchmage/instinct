@@ -51,6 +51,17 @@ Status linear_sigmoid(const void* weight, std::int32_t w_type, const float* x,
                       int seq, int out_dim, int in_dim, float* y,
                       const Q4Activation* prepared = nullptr);
 
+// Two narrow F32 matrices over one activation in a single launch:
+// sigmoid_y = sigmoid(sigmoid_weight * x), softplus_y =
+// softplus(softplus_weight * x + bias) * scale. Each block's arithmetic is the
+// single-matrix path's, so both outputs are bitwise with the separate calls;
+// shapes outside the narrow row-split path fall back to two dispatches.
+Status linear_sigmoid_softplus_pair(
+    const void* sigmoid_weight, const void* softplus_weight, std::int32_t w_type,
+    const float* x, int seq, int out_dim, int in_dim, const float* bias,
+    const float* scale, float* sigmoid_y, float* softplus_y,
+    const Q4Activation* prepared = nullptr);
+
 // Fused epilogue: y[r,o] = softplus((weight * x)[r,o] + bias[o]) * scale[o],
 // with bias/scale [out_dim]. Same type/alignment contract as linear.
 Status linear_softplus_affine(const void* weight, std::int32_t w_type, const float* x,

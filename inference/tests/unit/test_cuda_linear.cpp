@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -355,6 +356,95 @@ void check_alpha_beta_scaling() {
                  });
 }
 
+// The fused pair: one launch for the two narrow F32 matrices the GDN core reads
+// off the same activation. Its row is timed beside the single-call row above.
+void check_alpha_beta_pair() {
+    constexpr int out_dim = 48;
+    constexpr int in_dim = 5120;
+    constexpr int kMaxBatch = 128;
+    const auto weight =
+        instinct::test::f32_data(static_cast<std::size_t>(out_dim) * in_dim, 7, 3);
+    const auto bias = instinct::test::pattern(out_dim, 3, 5, 17);
+    const auto scale = instinct::test::pattern(out_dim, 7, 2, 11);
+    instinct::test::DeviceBuffer device_second;
+    instinct::test::DeviceBuffer device_bias;
+    instinct::test::DeviceBuffer device_scale;
+    instinct::test::DeviceBuffer device_second_y;
+    CHECK(device_second.allocate(weight.size()));
+    CHECK(device_second.upload(weight.data(), weight.size()));
+    CHECK(device_bias.allocate(bias.size() * sizeof(float)));
+    CHECK(device_bias.upload(bias.data(), bias.size() * sizeof(float)));
+    CHECK(device_scale.allocate(scale.size() * sizeof(float)));
+    CHECK(device_scale.upload(scale.data(), scale.size() * sizeof(float)));
+    CHECK(device_second_y.allocate(static_cast<std::size_t>(kMaxBatch) * out_dim *
+                                   sizeof(float)));
+    const auto* second = static_cast<const void*>(device_second.data());
+    const auto* bias_ptr = static_cast<const float*>(device_bias.data());
+    const auto* scale_ptr = static_cast<const float*>(device_scale.data());
+    auto* second_y = static_cast<float*>(device_second_y.data());
+    // Direct bitwise contract: the paired launch must reproduce the two single
+    // calls exactly (same block body and epilogues), not only time well.
+    {
+        constexpr int kBatch = 8;
+        const auto x = instinct::test::pattern(
+            static_cast<std::size_t>(kBatch) * in_dim, 9, 4, 17);
+        const std::size_t y_bytes =
+            static_cast<std::size_t>(kBatch) * out_dim * sizeof(float);
+        instinct::test::DeviceBuffer device_x;
+        instinct::test::DeviceBuffer pair_sigmoid;
+        instinct::test::DeviceBuffer pair_softplus;
+        instinct::test::DeviceBuffer single_sigmoid;
+        instinct::test::DeviceBuffer single_softplus;
+        CHECK(device_x.allocate(x.size() * sizeof(float)));
+        CHECK(pair_sigmoid.allocate(y_bytes));
+        CHECK(pair_softplus.allocate(y_bytes));
+        CHECK(single_sigmoid.allocate(y_bytes));
+        CHECK(single_softplus.allocate(y_bytes));
+        CHECK(device_x.upload(x.data(), x.size() * sizeof(float)));
+        const auto* x_ptr = static_cast<const float*>(device_x.data());
+        CHECK(instinct::kernel::cuda::linear_sigmoid_softplus_pair(
+                  second, second, instinct::kernel::kTypeF32, x_ptr, kBatch,
+                  out_dim, in_dim, bias_ptr, scale_ptr,
+                  static_cast<float*>(pair_sigmoid.data()),
+                  static_cast<float*>(pair_softplus.data())) ==
+              instinct::kernel::cuda::Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_sigmoid(
+                  second, instinct::kernel::kTypeF32, x_ptr, kBatch, out_dim,
+                  in_dim, static_cast<float*>(single_sigmoid.data())) ==
+              instinct::kernel::cuda::Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_softplus_affine(
+                  second, instinct::kernel::kTypeF32, x_ptr, kBatch, out_dim,
+                  in_dim, bias_ptr, scale_ptr,
+                  static_cast<float*>(single_softplus.data())) ==
+              instinct::kernel::cuda::Status::Ok);
+        std::vector<float> fused_sigmoid(kBatch * out_dim);
+        std::vector<float> fused_softplus(kBatch * out_dim);
+        std::vector<float> lone_sigmoid(kBatch * out_dim);
+        std::vector<float> lone_softplus(kBatch * out_dim);
+        CHECK(pair_sigmoid.download(fused_sigmoid.data(), y_bytes));
+        CHECK(pair_softplus.download(fused_softplus.data(), y_bytes));
+        CHECK(single_sigmoid.download(lone_sigmoid.data(), y_bytes));
+        CHECK(single_softplus.download(lone_softplus.data(), y_bytes));
+        const bool sigmoid_bitwise =
+            std::memcmp(fused_sigmoid.data(), lone_sigmoid.data(), y_bytes) == 0;
+        const bool softplus_bitwise =
+            std::memcmp(fused_softplus.data(), lone_softplus.data(), y_bytes) == 0;
+        std::printf("fused alpha/beta pair vs singles: sigmoid=%s softplus=%s\n",
+                    sigmoid_bitwise ? "bitwise" : "DIFF",
+                    softplus_bitwise ? "bitwise" : "DIFF");
+        CHECK(sigmoid_bitwise);
+        CHECK(softplus_bitwise);
+    }
+    time_batches("f32 alpha+beta pair", weight, out_dim, in_dim, {8, 32, 64, 128},
+                 /*with_extra=*/false,
+                 [&](const void* w, const float* x, int batch, const float*,
+                     float* y) {
+                     return instinct::kernel::cuda::linear_sigmoid_softplus_pair(
+                         w, second, instinct::kernel::kTypeF32, x, batch, out_dim,
+                         in_dim, bias_ptr, scale_ptr, y, second_y);
+                 });
+}
+
 // The batched GDN path needs seq=group to be bitwise identical to B seq=1
 // calls, otherwise greedy tokens change with concurrency. Gate the GDN
 // projection shapes at the 27B dimensions: wqkv 10240x5120, z 6144x5120,
@@ -669,6 +759,7 @@ int main() {
         check_q5k_scaling();
         check_q4_narrow_scaling();
         check_alpha_beta_scaling();
+    check_alpha_beta_pair();
         check_gdn_batch_bitwise();
     });
 }

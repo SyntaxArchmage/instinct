@@ -72,7 +72,9 @@ benchmark）已完成；本 loop 进入
      24 warps 的 launch-bounds 因 64 B/thread spill +9.3% 否决；G=3 的门按 cp.async
      kernel 重测（128/1024）后部署的 16-split c=8 格终于走上 G=3：1024/16/b8
      41.7 → 37.2 µs（-11.3%），32-split b8 档 -40~49%、64-split b2 档 -13~15%，
-     无回退；GDN prefill scan 的 C=2 chunked WY 切片落地（每两 token 一对 barrier，
+     无回退；alpha/beta 成对 launch 落地（一次 launch 出两个矩阵，`f32 alpha+beta
+     pair batch=8` 0.024 → 0.008 ms，逐位与分别调用相同），见 08 §10；GDN prefill scan
+     的 C=2 chunked WY 切片落地（每两 token 一对 barrier，
      128 tokens 156.6 → 132.0 µs、32 tokens 41.2 → 35.5，greedy 门通过），见 08 §10；
      prefill 两个 launcher 改 128-thread block（96 regs → 5 CTAs/20 warps，但
      pinned 行只 -1.15%，说明该行不是 occupancy 受限；全部 prefill 行与 q_len=1 串行

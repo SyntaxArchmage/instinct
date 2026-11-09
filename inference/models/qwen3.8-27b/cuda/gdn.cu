@@ -156,17 +156,14 @@ kc::Status gdn_project(const Config& config, const DeviceGdnWeights& weights,
                             q4_shared ? &q4 : nullptr);
     }
     if (status == kc::Status::Ok) {
-        status = kc::linear_sigmoid(weights.beta.data(), weights.beta.type(), normed,
-                                    seq, dims.n_v_heads, dims.hidden, beta,
-                                    q4_shared ? &q4 : nullptr);
-    }
-    if (status == kc::Status::Ok) {
+        // beta and alpha share the activation and shape, so both matrices ride
+        // one launch (the pair matches the separate calls bitwise).
         const float* dt_bias = static_cast<const float*>(weights.dt_bias.data());
         const float* a = static_cast<const float*>(weights.a.data());
-        status = kc::linear_softplus_affine(weights.alpha.data(),
-                                            weights.alpha.type(), normed, seq,
-                                            dims.n_v_heads, dims.hidden, dt_bias, a,
-                                            alpha, q4_shared ? &q4 : nullptr);
+        status = kc::linear_sigmoid_softplus_pair(
+            weights.beta.data(), weights.alpha.data(), weights.beta.type(), normed,
+            seq, dims.n_v_heads, dims.hidden, dt_bias, a, beta, alpha,
+            q4_shared ? &q4 : nullptr);
     }
     return defer.finish(status);
 }
