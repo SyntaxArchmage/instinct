@@ -82,7 +82,8 @@ benchmark）已完成；本 loop 进入
      attention 的 wk/wv 已成对 launch（`linear_pair`，dp4a body 与单矩阵共享 ⇒
      两路逐位；`q4 narrow pair batch=8` 0.066–0.070 → 0.028–0.029 ms，-56%，每
      attention 层 3 次 projection launch → 2 次），12 例 memcmp + 三档 readout 在带内
-     或更好，见 08 §10；wqkv/z 两臂
+     或更好，见 08 §10；其 guard 退出也已断言（stale handle 与单次调用同样被拒、
+     类型不同/非 Q4_0 回退且逐位），见 08 §10；wqkv/z 两臂
      pair 已定价（bench 尚无计时行、两臂 out_dim 不同需 per-block arm select，预期收益
      仅 step 的 ~0.2-0.4%）并作为 follow-up 收线，见 08 §10；GDN prefill scan
      的 C=2 chunked WY 切片落地（每两 token 一对 barrier，

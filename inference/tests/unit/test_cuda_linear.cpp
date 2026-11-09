@@ -446,6 +446,157 @@ void check_q4_pair() {
                  });
 }
 
+// The pair fuses only while both arms are Q4_0 and the prepared handle carries
+// the live workspace generation. Each exit has to behave exactly like the two
+// separate dispatches -- or reject exactly as they do -- so a stale activation
+// or a future dtype cannot slip through the fused launch. A stale handle is
+// rejected rather than silently re-quantized: the fallback dispatches re-validate
+// it, which is the same contract the F32 alpha/beta pair's guard round pinned.
+void check_q4_pair_guard() {
+    using instinct::kernel::cuda::Status;
+    constexpr int out_dim = 1024;
+    constexpr int in_dim = 5120;
+    constexpr int kBatch = 8;
+    const auto q4_weight =
+        instinct::test::q4_0_data(static_cast<std::size_t>(out_dim) * in_dim);
+    const auto q5_weight =
+        instinct::test::q5_k_data(static_cast<std::size_t>(out_dim) * in_dim);
+    const auto f32_weight =
+        instinct::test::f32_data(static_cast<std::size_t>(out_dim) * in_dim, 7, 3);
+    const auto x = instinct::test::pattern(static_cast<std::size_t>(kBatch) * in_dim,
+                                           9, 4, 17);
+    const auto norm = instinct::test::pattern(in_dim, 5, 2, 13);
+    const std::size_t y_bytes =
+        static_cast<std::size_t>(kBatch) * out_dim * sizeof(float);
+    instinct::test::DeviceBuffer device_q4;
+    instinct::test::DeviceBuffer device_q5;
+    instinct::test::DeviceBuffer device_f32;
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_norm;
+    instinct::test::DeviceBuffer device_normed;
+    instinct::test::DeviceBuffer pair_first;
+    instinct::test::DeviceBuffer pair_second;
+    instinct::test::DeviceBuffer single_first;
+    instinct::test::DeviceBuffer single_second;
+    CHECK(device_q4.allocate(q4_weight.size()));
+    CHECK(device_q4.upload(q4_weight.data(), q4_weight.size()));
+    CHECK(device_q5.allocate(q5_weight.size()));
+    CHECK(device_q5.upload(q5_weight.data(), q5_weight.size()));
+    CHECK(device_f32.allocate(f32_weight.size()));
+    CHECK(device_f32.upload(f32_weight.data(), f32_weight.size()));
+    CHECK(device_x.allocate(x.size() * sizeof(float)));
+    CHECK(device_x.upload(x.data(), x.size() * sizeof(float)));
+    CHECK(device_norm.allocate(norm.size() * sizeof(float)));
+    CHECK(device_norm.upload(norm.data(), norm.size() * sizeof(float)));
+    CHECK(device_normed.allocate(x.size() * sizeof(float)));
+    CHECK(pair_first.allocate(y_bytes));
+    CHECK(pair_second.allocate(y_bytes));
+    CHECK(single_first.allocate(y_bytes));
+    CHECK(single_second.allocate(y_bytes));
+    const auto* q4 = static_cast<const void*>(device_q4.data());
+    const auto* q5 = static_cast<const void*>(device_q5.data());
+    const auto* f32 = static_cast<const void*>(device_f32.data());
+    const auto* x_ptr = static_cast<const float*>(device_x.data());
+    const auto* norm_ptr = static_cast<const float*>(device_norm.data());
+    auto* normed = static_cast<float*>(device_normed.data());
+    auto* fused_first = static_cast<float*>(pair_first.data());
+
+    // (a) Stale prepared activation: a second quantize bumps the generation, so
+    // the pair must reject the saved handle exactly as the single calls do.
+    instinct::kernel::cuda::Q4Activation stale;
+    instinct::kernel::cuda::Q4Activation fresh;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kBatch, in_dim,
+                                              1e-5f, normed, &stale) == Status::Ok);
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kBatch, in_dim,
+                                              1e-5f, normed, &fresh) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_pair(
+              q4, q4, instinct::test::kQ4_0, instinct::test::kQ4_0, normed, kBatch,
+              out_dim, in_dim, fused_first,
+              static_cast<float*>(pair_second.data()), &stale) == Status::Error);
+    CHECK(instinct::kernel::cuda::linear(
+              q4, instinct::test::kQ4_0, normed, kBatch, out_dim, in_dim,
+              static_cast<float*>(single_first.data()), &stale) == Status::Error);
+    // The rejection must leave the live handle usable: the fresh pair still
+    // fuses and stays bitwise with the fresh singles.
+    CHECK(instinct::kernel::cuda::linear_pair(
+              q4, q4, instinct::test::kQ4_0, instinct::test::kQ4_0, normed, kBatch,
+              out_dim, in_dim, fused_first,
+              static_cast<float*>(pair_second.data()), &fresh) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              q4, instinct::test::kQ4_0, normed, kBatch, out_dim, in_dim,
+              static_cast<float*>(single_first.data()), &fresh) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              q4, instinct::test::kQ4_0, normed, kBatch, out_dim, in_dim,
+              static_cast<float*>(single_second.data()), &fresh) == Status::Ok);
+    {
+        std::vector<float> a(kBatch * out_dim);
+        std::vector<float> b(kBatch * out_dim);
+        std::vector<float> c(kBatch * out_dim);
+        std::vector<float> d(kBatch * out_dim);
+        CHECK(pair_first.download(a.data(), y_bytes));
+        CHECK(pair_second.download(b.data(), y_bytes));
+        CHECK(single_first.download(c.data(), y_bytes));
+        CHECK(single_second.download(d.data(), y_bytes));
+        CHECK(std::memcmp(a.data(), c.data(), y_bytes) == 0);
+        CHECK(std::memcmp(b.data(), d.data(), y_bytes) == 0);
+    }
+    std::printf("q4 pair guard exit %-16s rejected as the singles do\n", "stale handle");
+
+    // (b) Differing weight types (Q4_0 + Q5_K, both dp4a) and (c) a non-Q4_0
+    // type on both arms must leave the fused path; each reproduces the two
+    // separate dispatches bitwise, with and without a prepared activation.
+    for (const int prepared : {0, 1}) {
+        instinct::kernel::cuda::Q4Activation handle;
+        const instinct::kernel::cuda::Q4Activation* q4_handle = nullptr;
+        const float* input = x_ptr;
+        if (prepared == 1) {
+            CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kBatch, in_dim,
+                                                      1e-5f, normed,
+                                                      &handle) == Status::Ok);
+            q4_handle = &handle;
+            input = normed;
+        }
+        for (const int mixed : {0, 1}) {
+            const void* first = mixed == 1 ? q4 : f32;
+            const void* second = mixed == 1 ? q5 : f32;
+            const std::int32_t first_type =
+                mixed == 1 ? instinct::test::kQ4_0 : instinct::kernel::kTypeF32;
+            const std::int32_t second_type =
+                mixed == 1 ? instinct::kernel::kTypeQ5_K
+                           : instinct::kernel::kTypeF32;
+            CHECK(instinct::kernel::cuda::linear_pair(
+                      first, second, first_type, second_type, input, kBatch, out_dim,
+                      in_dim, fused_first,
+                      static_cast<float*>(pair_second.data()), q4_handle) ==
+                  Status::Ok);
+            CHECK(instinct::kernel::cuda::linear(
+                      first, first_type, input, kBatch, out_dim, in_dim,
+                      static_cast<float*>(single_first.data()), q4_handle) ==
+                  Status::Ok);
+            CHECK(instinct::kernel::cuda::linear(
+                      second, second_type, input, kBatch, out_dim, in_dim,
+                      static_cast<float*>(single_second.data()), q4_handle) ==
+                  Status::Ok);
+            std::vector<float> a(kBatch * out_dim);
+            std::vector<float> b(kBatch * out_dim);
+            std::vector<float> c(kBatch * out_dim);
+            std::vector<float> d(kBatch * out_dim);
+            CHECK(pair_first.download(a.data(), y_bytes));
+            CHECK(pair_second.download(b.data(), y_bytes));
+            CHECK(single_first.download(c.data(), y_bytes));
+            CHECK(single_second.download(d.data(), y_bytes));
+            const bool first_bitwise = std::memcmp(a.data(), c.data(), y_bytes) == 0;
+            const bool second_bitwise = std::memcmp(b.data(), d.data(), y_bytes) == 0;
+            std::printf("q4 pair guard exit %-16s arm0=%s arm1=%s\n",
+                        mixed == 1 ? "mixed types" : "non-Q4_0 type",
+                        first_bitwise ? "bitwise" : "DIFF",
+                        second_bitwise ? "bitwise" : "DIFF");
+            CHECK(first_bitwise);
+            CHECK(second_bitwise);
+        }
+    }
+}
+
 // GDN beta/alpha [48, 5120] are the only narrow-out_dim linears in the 27B
 // GGUF, and they are F32. Time the full-tile widths (1..4 run the tail kernels
 // that the bitwise gate already covers); the two row blocks of the 4-row tile
@@ -981,6 +1132,7 @@ int main() {
         check_q5k_scaling();
         check_q4_narrow_scaling();
         check_q4_pair();
+        check_q4_pair_guard();
         check_alpha_beta_scaling();
         check_alpha_beta_pair();
         check_alpha_beta_pair_guard();

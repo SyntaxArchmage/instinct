@@ -671,6 +671,26 @@ trig/H2D 全部删除。同步返回。
   deep = 0.34/0.35/0.35、decode 73.4–73.9、prefill 385–391（基线 0.34/0.33/0.35）；
   deep-8k = 0.04/0.04/0.04、decode 68.4–69.1、prefill 346–354、wall
   47.4/95.3/191.6 s（基线 wall 50.7/103.3/206.6）——三档全部在带内或更好。
+  **Q4 成对入口的 guard 契约（2026-11-09）**：`linear_pair` 只在两臂都是 Q4_0、seq
+  不超过一个 chunk、且 prepared handle 携带**当前** workspace generation 时融合；
+  三条退出路径此前没有任何断言（正向前一节的 14 例只覆盖融合路径）。新增
+  `check_q4_pair_guard`：**(a) stale generation**——连做两次 `rms_norm_q4` 顶掉
+  generation 后用保存的旧 handle 调成对入口，必须**与单次调用同样被拒**
+  （`Status::Error`），并且**拒绝之后 live handle 仍可用**（用 fresh handle 再调，
+  两路都与单次调用逐位相同）；**(b) 两臂类型不同**（Q4_0 + Q5_K，两者都是 dp4a，
+  是“宽松 guard 会误融合”的最强形态）与 **(c) 两臂都不是 Q4_0**（F32/F32）都必须
+  回退到两次 `dispatch_linear`，两路输出都与分别调用 **memcmp 逐位相同**；
+  (b)(c) 各在 prepared handle 与现场 quantize 两种入口下各跑一遍。实测打印
+  `stale handle = rejected as the singles do`、`mixed types / non-Q4_0 type =
+  arm0=bitwise arm1=bitwise`（4 例）✓。
+  一处与 plan 措辞的差异要记清：plan 预期 stale handle “回退到会重新量化的 dispatch
+  从而与 fresh pair 逐位”，但实现（与 alpha/beta 那轮 a5e36fb 的契约）是**拒绝**——
+  成对入口把 handle 原样交给回退 dispatch，dispatch 校验 generation 后返回
+  `Status::Error`，单次入口行为完全相同；这样调用方的 bug 不会被静默掩盖，而
+  “stale activation 绝不进入融合 launch”这一真实要求已由拒绝满足。kernel/模型代码
+  本轮**无改动**（退出路径本来就是对的），14 例正向契约与全部时间行不动
+  （pair batch8 0.027–0.028、single 0.032、f32 pair 0.004/0.004/0.006/0.008），
+  suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。
   （batch tier 的 readout 在 implement session 读数比记录基线低约 1.6×，与本次改动无关
   ——CI runner 整轮在抢宿主 CPU/总线；verify 在 idle 窗口复读 c=2/4/8 =
   2.69/3.13/4.08 req/s、decode 73.2-73.4、prefill 347.3-348.0，在带内或更好；按 plan 的
