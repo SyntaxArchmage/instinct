@@ -601,6 +601,20 @@ trig/H2D 全部删除。同步返回。
   可走的两条路（都保持累加序 ⇒ bitwise 不变）：把每条 head 拆给两个 warp（串行
   深度减半、warp 数 384），或比“提前一 split”更深的预取（combine 没有寄存器压力
   可花）。
+  **成对 launch 铺到所有 batch 宽度（2026-11-09）**：原来的 fast path 要求
+  `seq % kTokensPerWarp == 0`（8），所以只有 c=8 与 prefill 融合，c=2/c=4 与串行 decode
+  仍走两次 dispatch。现在 `linear_sigmoid_softplus_pair` 取**能整除 seq 的最大 tile**
+  （8 → 4 → 2 → 1，正是单矩阵路径已经为此实例化的尾宽），成对 kernel 对四档 tile 各实例化
+  一次，每个 block 仍调用同一个 `row_split_block` ⇒ 每档都逐位。实测（idle GPU 1）：
+  **pair batch=4 = 0.006 ms/call（171.8 GB/s，改前是两次 dispatch 的 0.022 → -73%）**、
+  batch=1/2 = 0.004/0.004（改前 ~0.022 → -82%）、batch=8 = 0.008 不变、32/64/128 =
+  0.015/0.023/0.039 不变；单次行也不变（0.011/0.014/0.019/0.029）。
+  memcmp 契约现在跑**四档 tile 全部**，每次打印 `sigmoid=bitwise softplus=bitwise` ✓；
+  `gdn beta/alpha` 的 batch-vs-single 行仍 `max_abs=0` ✓；suite 48/49 ✓。
+  （batch tier 的 readout 在 implement session 读数比记录基线低约 1.6×，与本次改动无关
+  ——CI runner 整轮在抢宿主 CPU/总线；verify 在 idle 窗口复读 c=2/4/8 =
+  2.69/3.13/4.08 req/s、decode 73.2-73.4、prefill 347.3-348.0，在带内或更好；按 plan 的
+  约定仍以 kernel 行为门。）
   **alpha/beta 成对 launch 落地（2026-11-09）**：GDN core body 里 beta 的
   `linear_sigmoid` 与 alpha 的 `linear_softplus_affine` 读同一份 `normed`、同 shape
   (48×5120)、同 prepared `Q4Activation`，只差权重与 epilogue。新增

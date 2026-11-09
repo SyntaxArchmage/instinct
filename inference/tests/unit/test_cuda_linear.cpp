@@ -384,8 +384,7 @@ void check_alpha_beta_pair() {
     auto* second_y = static_cast<float*>(device_second_y.data());
     // Direct bitwise contract: the paired launch must reproduce the two single
     // calls exactly (same block body and epilogues), not only time well.
-    {
-        constexpr int kBatch = 8;
+    for (const int kBatch : {8, 4, 2, 1}) {
         const auto x = instinct::test::pattern(
             static_cast<std::size_t>(kBatch) * in_dim, 9, 4, 17);
         const std::size_t y_bytes =
@@ -435,7 +434,8 @@ void check_alpha_beta_pair() {
         CHECK(sigmoid_bitwise);
         CHECK(softplus_bitwise);
     }
-    time_batches("f32 alpha+beta pair", weight, out_dim, in_dim, {8, 32, 64, 128},
+    time_batches("f32 alpha+beta pair", weight, out_dim, in_dim,
+                 {1, 2, 4, 8, 32, 64, 128},
                  /*with_extra=*/false,
                  [&](const void* w, const float* x, int batch, const float*,
                      float* y) {

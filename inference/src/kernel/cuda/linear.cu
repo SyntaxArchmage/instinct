@@ -865,21 +865,43 @@ Status linear_sigmoid_softplus_pair(
     const EpilogueArgs sigmoid_args{Epilogue::Sigmoid, nullptr, nullptr, nullptr};
     const EpilogueArgs softplus_args{Epilogue::SoftplusAffine, nullptr, bias, scale};
     if (w_type == kTypeF32 && row_split_lane_path<F32Tile>(out_dim) &&
-        seq > 0 && seq <= kMaxSeqChunk && seq % kTokensPerWarp == 0 &&
-        sigmoid_weight != nullptr && softplus_weight != nullptr && x != nullptr &&
-        sigmoid_y != nullptr && softplus_y != nullptr && bias != nullptr &&
-        scale != nullptr &&
+        seq > 0 && seq <= kMaxSeqChunk && sigmoid_weight != nullptr &&
+        softplus_weight != nullptr && x != nullptr && sigmoid_y != nullptr &&
+        softplus_y != nullptr && bias != nullptr && scale != nullptr &&
         (prepared == nullptr || (prepared->generation != 0 &&
                                  prepared->generation == q8_workspace.generation &&
                                  prepared->seq == seq &&
                                  prepared->in_dim == in_dim))) {
-        linear_row_split_pair_kernel<F32Tile, kTokensPerWarp>
-            <<<dim3(static_cast<unsigned>(out_dim), 2u,
-                    static_cast<unsigned>(seq / kTokensPerWarp)),
-               kThreadsPerBlock>>>(
-                static_cast<const std::uint8_t*>(sigmoid_weight),
-                static_cast<const std::uint8_t*>(softplus_weight), x, out_dim,
-                in_dim, sigmoid_args, softplus_args, sigmoid_y, softplus_y);
+        // The largest token tile that divides seq, so every batch width fuses:
+        // the tail widths the single path already carries (4/2/1) cover the
+        // c=2/c=4 decode legs and the serial step, which otherwise pay two
+        // dispatches because they miss the full tile.
+        const int width = seq % kTokensPerWarp == 0
+                              ? kTokensPerWarp
+                              : seq % 4 == 0 ? 4 : seq % 2 == 0 ? 2 : 1;
+        const auto launch_pair = [&](auto tokens_constant) {
+            linear_row_split_pair_kernel<F32Tile, decltype(tokens_constant)::value>
+                <<<dim3(static_cast<unsigned>(out_dim), 2u,
+                        static_cast<unsigned>(seq / tokens_constant.value)),
+                   kThreadsPerBlock>>>(
+                    static_cast<const std::uint8_t*>(sigmoid_weight),
+                    static_cast<const std::uint8_t*>(softplus_weight), x, out_dim,
+                    in_dim, sigmoid_args, softplus_args, sigmoid_y, softplus_y);
+        };
+        switch (width) {
+            case 8:
+                launch_pair(std::integral_constant<int, 8>{});
+                break;
+            case 4:
+                launch_pair(std::integral_constant<int, 4>{});
+                break;
+            case 2:
+                launch_pair(std::integral_constant<int, 2>{});
+                break;
+            default:
+                launch_pair(std::integral_constant<int, 1>{});
+                break;
+        }
         return to_status(cudaGetLastError() == cudaSuccess);
     }
     Status status = dispatch_linear(sigmoid_weight, w_type, x, seq, out_dim, in_dim,
