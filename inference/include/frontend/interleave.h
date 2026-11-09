@@ -255,7 +255,30 @@ public:
         }
         StepResult step;
         const auto started = std::chrono::steady_clock::now();
-        const bool ok = entry->second.session.step(&step, error);
+        // A single greedy sequence takes the same device argmax tail as a group:
+        // one ids-only decode per step, so the host never sees a logits row. The
+        // terminal token is not decoded, and every other sampling mode (and
+        // models without the tail) keeps Session::step's host path.
+        bool ok = false;
+        bool argmax_done = false;
+        if constexpr (detail::has_batch_argmax<ModelT>::value) {
+            Slot& slot = entry->second;
+            if (slot.session.greedy_sampling()) {
+                argmax_done = true;
+                if (!slot.session.sample_next(&step, error)) {
+                    ok = false;
+                } else if (step.done) {
+                    ok = true;
+                } else {
+                    typename Session<ModelT>::State* state = slot.session.state();
+                    std::int32_t id = -1;
+                    ok = model_.decode_batch_argmax(&step.token, 1, &state,
+                                                    &batch_scratch_, &id, error);
+                    if (ok) ok = slot.session.accept_sampled(id, error);
+                }
+            }
+        }
+        if (!argmax_done) ok = entry->second.session.step(&step, error);
         // Same rule as prefill: a failed step contributes no time.
         if (ok) entry->second.decode_ns += elapsed_ns(started);
         if (!ok) {

@@ -773,6 +773,22 @@ trig/H2D 全部删除。同步返回。
   参照），`check_batch_decode` 的每个宽度（含 batch 1）也断言 48/16 且 logits 仍
   bitwise。纯观测、无 kernel/模型改动，suite 49/50（仅 baseline
   `kernel.cuda_real_matrix`）✓。
+  **默认 driver 的 greedy 单序列改走设备 argmax（2026-11-09）**：上一段记录的
+  `max_batch = 1`（shipped 默认，即 `max_concurrency 1`）此前对 greedy 也走
+  `Session::step` → 串行 `decode`，于是每 token 一次 ~1 MB logits 的 D2H 加一次 host
+  argmax——这是 focus 部署配置里最后一段 host 路径。`run_once` 现在对 greedy session
+  走 `decode_batch_argmax(1)`：host 的 `sample_next` 只在首个 decode 步消费 prefill
+  的末行 logits，之后 `accept_sampled` 把设备 id 预取给下一步，每一步都是 ids-only；
+  非 greedy（采样）仍走 `Session::decode_pending`（host sampler 需要 logits），
+  prefill 的末行 logits 也照旧写出、供首个采样步使用。实测（idle GPU 1）：
+  greedy 在 `max_batch` 1 与 2 上都是 **5 个 argmax 步 × batch 1 × 48/16、0 个
+  host-logits group 步、0 个串行步**，流与串行 `generate()` 逐 token 相同；
+  sampled 仍 5 个串行步、0 个 group 步。server conformance gate（HTTP 层的
+  server-vs-CLI greedy 流加 cache/stop/group/logit-processor/错误契约/interleaving
+  等 leg）在 idle 设备上 45.05 s 通过；suite 49/50（仅 baseline
+  `kernel.cuda_real_matrix`）。一次整套 suite 中该 gate 因自身保护
+  “GPU is busy: gpu 1 pid …” 而失败（外部进程占用设备 1），与本次改动无关，
+  idle 重跑即通过。
   **server 端到端 conformance 进 ctest（2026-11-09）**：`benchmark/harness/server_parity.py`
   此前只以 unit-test 形式挂在 `benchmark.server-parity`（不加载模型、不起 server），
   端到端模式是手工跑的，所以 focus 的 greedy parity 在**部署的 HTTP 层**没有门。

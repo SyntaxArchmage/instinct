@@ -45,6 +45,7 @@ struct GroupTrace {
     struct Step {
         bool prefill = false;
         bool group = false;       // a batch decode call, not the serial fallback
+        bool argmax = false;      // the ids-only tail, not the host-logits entry
         int batch = 0;            // decode rows; 0 for a prompt chunk
         int gdn_calls = 0;        // group GDN core calls in this step
         int attention_calls = 0;  // group attention core calls in this step
@@ -84,7 +85,7 @@ public:
     bool has_draft_head() const { return model_.has_draft_head(); }
     bool forward(const std::int32_t* tokens, int seq, State* state, float* logits,
                  std::string* error) const {
-        trace_->steps.push_back({true, false, 0, 0, 0});
+        trace_->steps.push_back({true, false, false, 0, 0, 0});
         return model_.forward(tokens, seq, state, logits, error);
     }
     bool decode(std::int32_t token, State* state, float* logits,
@@ -92,7 +93,7 @@ public:
         // A serial decode is a one-row group: record it too, so a fallback to
         // this path inside a batch cannot hide a narrow step. It has no batch
         // scratch, so it carries no group-core counts.
-        trace_->steps.push_back({false, false, 1, 0, 0});
+        trace_->steps.push_back({false, false, false, 1, 0, 0});
         return model_.decode(token, state, logits, error);
     }
     bool clone_state(const State& source, State* destination) const {
@@ -103,7 +104,8 @@ public:
                       std::string* error) const {
         const bool ok =
             model_.decode_batch(tokens, batch, states, scratch, logits, error);
-        trace_->steps.push_back({false, true, batch, scratch->gdn_group_calls,
+        trace_->steps.push_back({false, true, false, batch,
+                                 scratch->gdn_group_calls,
                                  scratch->attention_group_calls});
         return ok;
     }
@@ -112,7 +114,8 @@ public:
                              std::int32_t* ids, std::string* error) const {
         const bool ok = model_.decode_batch_argmax(tokens, batch, states, scratch,
                                                    ids, error);
-        trace_->steps.push_back({false, true, batch, scratch->gdn_group_calls,
+        trace_->steps.push_back({false, true, true, batch,
+                                 scratch->gdn_group_calls,
                                  scratch->attention_group_calls});
         return ok;
     }
@@ -319,14 +322,12 @@ void check_interleaved_streams(
     }
 }
 
-// The B=1 side of the same seam, pinned by the group-call counters. Two routes
-// serve a single sequence by design: the shipped default driver (max_batch 1)
-// runs Session::decode_pending's serial path -- no group call at all, so the
-// batch scratch never ticks -- while a batch driver (max_batch > 1) with one
-// pending greedy session takes the device argmax tail,
-// decode_batch_argmax(1), which does run both group cores once per layer. The
-// two produce the same stream as the serial driver, so only the counters can
-// tell a regression that routed the default path through decode_batch.
+// The B=1 side of the same seam, pinned by the group-call counters. A greedy
+// single sequence now takes the device argmax tail on both driver settings --
+// one ids-only decode per step, so the host never sees a logits row and never
+// scans it -- while a sampled sequence keeps Session::decode_pending's serial
+// path, whose logits the host sampler needs. Both produce the serial driver's
+// stream, so only the counters and the argmax flag can tell the routes apart.
 void check_single_sequence_paths(
     const instinct::models::qwen38::cuda::DeviceModel& model) {
     constexpr int kChunk = 4;
@@ -336,15 +337,22 @@ void check_single_sequence_paths(
     const LayerSplit split = layer_split(model.config());
     std::string error;
     const std::vector<std::int32_t> prompt = {2100, 2110, 2120, 2130};
-    const auto run_single = [&](int max_batch, const char* label,
-                                bool expect_group) {
+    const auto run_single = [&](const instinct::frontend::SamplingParams& sampling,
+                                int max_batch, const char* label,
+                                bool expect_tail) {
         instinct::frontend::GenerateRequest request{
             prompt.data(), static_cast<int>(prompt.size()), kNewTokens, -1,
-            instinct::frontend::kGreedySampling};
+            sampling};
         request.prefill_chunk = kChunk;
-        const auto serial = instinct::frontend::generate(model, request, &error);
-        if (!serial) {
-            throw std::runtime_error("single-sequence reference: " + error);
+        std::vector<std::int32_t> expected;
+        if (expect_tail) {
+            // Greedy: the serial driver is a deterministic reference, and it
+            // keeps the host sampler this route is compared against.
+            const auto serial = instinct::frontend::generate(model, request, &error);
+            if (!serial) {
+                throw std::runtime_error("single-sequence reference: " + error);
+            }
+            expected = serial->tokens;
         }
         GroupTrace trace;
         RecordingDeviceModel recording(model, &trace);
@@ -371,6 +379,8 @@ void check_single_sequence_paths(
         const std::vector<std::int32_t>& stream =
             finished.front().results.front().tokens;
         int group_steps = 0;
+        int argmax_steps = 0;
+        int logits_steps = 0;
         int serial_steps = 0;
         for (const GroupTrace::Step& step : trace.steps) {
             if (step.prefill) continue;
@@ -379,31 +389,40 @@ void check_single_sequence_paths(
                 continue;
             }
             ++group_steps;
+            (step.argmax ? argmax_steps : logits_steps) += 1;
             CHECK(step.batch == 1);
             CHECK(step.gdn_calls == split.gdn);
             CHECK(step.attention_calls == split.attention);
         }
-        if (expect_group) {
-            // The device tail: one group call per decode step, never the
-            // serial entry, so the host never sees a logits row.
+        if (expect_tail) {
+            // The ids-only tail: every step is an argmax decode, nothing goes
+            // through the host-logits entry or the serial decode.
             CHECK(group_steps > 0);
+            CHECK(argmax_steps == group_steps);
+            CHECK(logits_steps == 0);
             CHECK(serial_steps == 0);
         } else {
-            // The serial fast path: no group call at all, so both counters
-            // stay at zero and no batch row copy is paid.
+            // A sampled sequence needs its logits on the host: no group call.
             CHECK(serial_steps > 0);
             CHECK(group_steps == 0);
         }
-        CHECK(stream == serial->tokens);
+        if (!expected.empty()) CHECK(stream == expected);
         std::printf(
-            "single sequence %-24s: %zu tokens, %d group steps (batch 1, "
-            "%d GDN + %d attention calls each), %d serial steps, %s\n",
-            label, stream.size(), group_steps, split.gdn, split.attention,
-            serial_steps,
-            stream == serial->tokens ? "matches serial" : "DIVERGED");
+            "single sequence %-24s: %zu tokens, %d argmax steps (batch 1, "
+            "%d GDN + %d attention calls each), %d host-logits group steps, "
+            "%d serial steps, %s\n",
+            label, stream.size(), argmax_steps, split.gdn, split.attention,
+            logits_steps, serial_steps,
+            expected.empty() ? "sampled"
+                             : (stream == expected ? "matches serial"
+                                                   : "DIVERGED"));
     };
-    run_single(1, "serial path (max_batch 1)", false);
-    run_single(2, "argmax tail (max_batch 2)", true);
+    run_single(instinct::frontend::kGreedySampling, 1, "greedy (max_batch 1)",
+               true);
+    run_single(instinct::frontend::kGreedySampling, 2, "greedy (max_batch 2)",
+               true);
+    run_single(instinct::frontend::SamplingParams{0.8f, 0, 1.0f, 7}, 1,
+               "sampled (max_batch 1)", false);
 }
 
 void check_real_model() {
