@@ -950,6 +950,18 @@ trig/H2D 全部删除。同步返回。
   340.1（−44%）、16K 330.8 → 188.9（−43%）、8K 181.6 → 112.1（−38%）；batch 1 在
   ≥8192 刚好到门（24×64 single warps = 768 pair），实测中性（32K 335.8 vs 336.4），
   1K/2K 仍在门以下（192–384 pair warps），保持 single。
+  **ladder 与门的边界表（2026-11-09）**：这两项是 workflow 里**收益最大的两次改动**
+  （都是 policy retune 而非 kernel）：1024–2047 档 16 → 32 splits（deep tier 的整个 decode
+  区间 −20%）与 G=3 门重测到 128/1024。但此前只 pinned 三个**档内**点（1025/2048/8193）
+  与四个门的 crossing，**没有任何档边界或门阈值 ±1**。现在：
+  `models.cuda_real_attention` 用表钉住 `decode_splits` 的每个档边界与其邻居——
+  63/64→4、255→4、**256→8**、1023→8、**1024→32**、2047/2048→32、8191→32、
+  **8192→64**、8193→64（2048 与 64 都是**档内**点，明确不是 rung）；
+  `kernel.cuda_attention` 的 `check_split_policy_table` 钉住 24/4 形状的三层门：
+  pair 门槛 1536 single-head warps（=768 pair，1535→G=1、1536/1537→G=2）、triple 的
+  聚合门槛 3072（=1024 triple，3071→G=2、3072/3073→G=3）、triple 的每 sequence 门槛
+  16 splits（15→G=2、16/17→G=3），外加部署格 {16,3072}/{32,6144}/{64,12288}→G=3 与
+  {64,1536}→G=2。全套 suite 48/49、两处 attention 测试均通过，且**没有 kernel 改动**。
   **G=3 的门按 cp.async kernel 重测（2026-11-09）**：原来的 512（每 sequence）/
   4096（group）是在 **cp.async 之前的 kernel** 上测的，那时浅档是 warp-starved，
   结果把**部署 deep tier 的 c=8 格**（1K decode 起 16 splits → 24·16·8 = 3072

@@ -72,7 +72,8 @@ benchmark）已完成；本 loop 进入
      24 warps 的 launch-bounds 因 64 B/thread spill +9.3% 否决；G=3 的门按 cp.async
      kernel 重测（128/1024）后部署的 16-split c=8 格终于走上 G=3：1024/16/b8
      41.7 → 37.2 µs（-11.3%），32-split b8 档 -40~49%、64-split b2 档 -13~15%，
-     无回退；alpha/beta 成对入口的三个 guard 退出（stale handle 拒绝、非 F32 与非窄
+     无回退；ladder 与 G=3/pair 门的边界表已 pin（每个档边界与阈值 ±1，含 24/4 部署形状）；
+     alpha/beta 成对入口的三个 guard 退出（stale handle 拒绝、非 F32 与非窄
      out_dim 回退且逐位）已有断言；alpha/beta 成对 launch 落地（一次 launch 出两个
      矩阵，`f32 alpha+beta pair batch=8` 0.024 → 0.008 ms，逐位与分别调用相同；成对
      launch 已铺到 1/2/4/8 全档，batch-4 pair 0.022 → 0.006），见 08 §10；wqkv/z 两臂

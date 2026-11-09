@@ -246,11 +246,22 @@ void check_real_attention() {
     // bitwise at 8K depth, where only the group path reaches the G=3 tier.
     check_deep_group_decode(*config, *weights, rope);
 
-    // Pin the ladder the readouts exercise: the deployed deep tier (1K context
-    // -> 1025 keys) runs 32 splits, the deep-8k tier (8193 keys) stays at 64.
-    CHECK(instinct::models::qwen38::cuda::decode_splits(1025) == 32);
-    CHECK(instinct::models::qwen38::cuda::decode_splits(2048) == 32);
-    CHECK(instinct::models::qwen38::cuda::decode_splits(8193) == 64);
+    // The decode split ladder, pinned at every rung boundary and its neighbours:
+    // the boundaries are 256 (4 -> 8), 1024 (8 -> 32) and 8192 (32 -> 64), and
+    // 64/2048/8193 are interior points that a re-constant must not turn into a
+    // rung. Dropping the 1024 rung back to 16 re-costs 20% across the deployed
+    // deep tier's whole decode range, so the table is the regression guard.
+    struct RungPin {
+        int total;
+        int splits;
+    };
+    const RungPin rungs[] = {{63, 4},   {64, 4},   {255, 4},  {256, 8},
+                            {1023, 8}, {1024, 32}, {2047, 32}, {2048, 32},
+                            {8191, 32}, {8192, 64}, {8193, 64}};
+    for (const RungPin& pin : rungs) {
+        CHECK(instinct::models::qwen38::cuda::decode_splits(pin.total) ==
+              pin.splits);
+    }
 }
 }  // namespace
 

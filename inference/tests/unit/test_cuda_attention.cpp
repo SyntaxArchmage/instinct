@@ -204,6 +204,36 @@ void check_split_group_parity() {
     }
 }
 
+// The tier gate pinned at its thresholds: the triple gate needs 16 splits per
+// sequence (8 units x 16 = 128 triple warps) and 3072 single-head warps in the
+// group (1024 triple), the pair gate needs 1536 single-head warps (768 pair).
+// One step below each threshold must fall to the shallower tier, so a later
+// re-constant cannot silently re-tier a deployed cell.
+void check_split_policy_table() {
+    using instinct::kernel::cuda::attention_split_heads_per_warp;
+    constexpr int kHeads = 24;
+    constexpr int kKvHeads = 4;
+    struct GatePin {
+        int splits;
+        long long single_warps;
+        int heads_per_warp;
+    };
+    const GatePin gates[] = {
+        // Pair gate: 1536 single-head warps is 768 pair warps.
+        {16, 1535, 1}, {16, 1536, 2}, {16, 1537, 2},
+        // Triple gate, aggregate side: 3072 single-head warps is 1024 triple.
+        {16, 3071, 2}, {16, 3072, 3}, {16, 3073, 3},
+        // Triple gate, per-sequence side: 15 splits give 120 triple warps.
+        {15, 8192, 2}, {16, 8192, 3}, {17, 8192, 3},
+        // The deployed cells the record measured.
+        {16, 3072, 3}, {32, 6144, 3}, {64, 12288, 3}, {64, 1536, 2}};
+    for (const GatePin& gate : gates) {
+        CHECK(attention_split_heads_per_warp(kHeads, kKvHeads, gate.single_warps,
+                                             gate.splits) ==
+              gate.heads_per_warp);
+    }
+}
+
 void check_batch(bool split) {
     constexpr int kBatch = 3;
     constexpr int kHeads = 4;
@@ -507,6 +537,7 @@ void check_attention() {
     for (int values = 1; values <= 8; ++values) {
         check_split(9, 1, 1, 32 * values, 2, "cuda attention split head_dim sweep");
     }
+    check_split_policy_table();
     check_batch(false);
     check_batch(true);
     check_kv_append();
