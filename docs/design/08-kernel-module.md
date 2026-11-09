@@ -595,6 +595,23 @@ trig/H2D 全部删除。同步返回。
   说明**链这条杠杆已经用尽**：剩下 ~6.9 µs 基本是 12.3 MB partials 往返的流量加折叠，
   离 ~4-5 µs 的地板不远；再加 warp 只会摊薄流量而不再缩短等待。结论：combine 到此
   为止，除非改 partials 的字节数（例如把 partials 存成 f16 或合并 stats）。
+  **serial GDN scan 的 CPU-vs-GPU 误差包络（2026-11-09，blocked 轮的第一步）**：chunked
+  WY form 按构造改变浮点结合顺序，所以在动 kernel 之前先把**当前 serial scan** 的包络量出来
+  （`test_cuda_gdn_step` 新增 `check_scan_envelope`：五类形状各跑 8 token，逐 token 与 CPU
+  `gdn_step` 参考对照，打印 state/out 的 max_abs 与 max_rel）：
+
+  | 形状 | state max_abs / max_rel | out max_abs / max_rel |
+  |---|---|---|
+  | partial block | 1.19e-07 / 1.90e-06 | 5.96e-08 / 2.66e-06 |
+  | grouped key heads | 1.12e-07 / 9.19e-06 | 8.94e-08 / 1.10e-05 |
+  | value_dim cap | 1.19e-07 / 7.03e-05 | 1.19e-07 / 2.85e-03 |
+  | partial column group | 2.98e-07 / 3.64e-04 | 1.79e-07 / 2.00e-04 |
+  | **27B shape** | **6.45e-02 / 1.22e-01** | **7.94e-03 / 9.46e-03** |
+
+  小形状都在 1e-6 量级，而**部署形状（48 heads / key_dim 128 / value_dim 128）的包络本身
+  就已经到 6.4e-2 绝对 / 12% 相对（state）与 7.9e-3 / 0.95%（out）**——也就是说 27B 上
+  chunked 形式没有“紧容差”可守，能当门的就是 greedy parity。这张表是下一步 C=8 WY
+  transform 的收敛目标（记录，不为它放宽测试），也是本轮唯一落地的东西。
   **prefill 改成 4-warp block（2026-11-09）**：prefill 两个 launcher（tiled 与 rowwise）
   都从 256-thread 改成 **128-thread**（`kPrefillWarpsPerBlock = 4`）：96 registers 下
   128×96 = 12,288 让 **5 CTAs = 20 warps/SM**（256-thread 是 2 CTAs = 16）。但实测

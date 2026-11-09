@@ -86,12 +86,118 @@ void check_case(int heads, int key_heads, int key_dim, int value_dim,
                                  (std::string(name) + " out").c_str(), 1e-5, 1e-5);
 }
 
+// Prints the scan's CPU-vs-GPU error envelope. The chunked WY form changes the
+// floating-point association by construction, so it has to converge inside these
+// measured numbers instead of having the tolerances loosened for it; the table is
+// recorded in 08 section 10.
+void report_envelope(const std::vector<float>& actual,
+                     const std::vector<float>& expected, const char* label) {
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        const double diff = std::fabs(static_cast<double>(actual[i]) - expected[i]);
+        if (diff > max_abs) max_abs = diff;
+        const double denom = std::fabs(static_cast<double>(expected[i]));
+        if (denom > 0.0 && diff / denom > max_rel) max_rel = diff / denom;
+    }
+    std::printf("scan envelope %-30s max_abs=%.3e max_rel=%.3e\n", label, max_abs,
+                max_rel);
+}
+
+// The serial scan over `tokens` steps on the shape families the chunked form must
+// cover, against the CPU reference applied once per token.
+void check_scan_envelope(int heads, int key_heads, int key_dim, int value_dim,
+                         int tokens, const char* name) {
+    const std::size_t state_values =
+        static_cast<std::size_t>(heads) * key_dim * value_dim;
+    const std::size_t qk_values =
+        static_cast<std::size_t>(tokens) * key_heads * key_dim;
+    const std::size_t v_values =
+        static_cast<std::size_t>(tokens) * heads * value_dim;
+    std::vector<float> state = instinct::test::pattern(state_values, 5, 7, 13);
+    const std::vector<float> q = instinct::test::pattern(qk_values, 3, 1, 11);
+    const std::vector<float> k = instinct::test::pattern(qk_values, 7, 5, 17);
+    const std::vector<float> v = instinct::test::pattern(v_values, 2, 9, 19);
+    const std::vector<float> gate =
+        instinct::test::pattern(static_cast<std::size_t>(tokens) * heads, 1, 3, 7);
+    const std::vector<float> beta =
+        instinct::test::pattern(static_cast<std::size_t>(tokens) * heads, 3, 2, 5);
+
+    std::vector<float> expected_state = state;
+    std::vector<float> expected_out(v_values);
+    std::vector<float> scratch(static_cast<std::size_t>(value_dim));
+    for (int t = 0; t < tokens; ++t) {
+        for (int h = 0; h < heads; ++h) {
+            const int kh = h % key_heads;
+            const std::size_t qk_row =
+                (static_cast<std::size_t>(t) * key_heads + kh) * key_dim;
+            const std::size_t v_row =
+                (static_cast<std::size_t>(t) * heads + h) * value_dim;
+            instinct::kernel::gdn_step(
+                expected_state.data() +
+                    static_cast<std::size_t>(h) * key_dim * value_dim,
+                q.data() + qk_row, k.data() + qk_row, v.data() + v_row,
+                gate[static_cast<std::size_t>(t) * heads + h],
+                beta[static_cast<std::size_t>(t) * heads + h], key_dim, value_dim,
+                scratch.data(), expected_out.data() + v_row);
+        }
+    }
+
+    instinct::test::DeviceBuffer device_state;
+    instinct::test::DeviceBuffer device_q;
+    instinct::test::DeviceBuffer device_k;
+    instinct::test::DeviceBuffer device_v;
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_beta;
+    instinct::test::DeviceBuffer device_out;
+    CHECK(device_state.allocate(state.size() * sizeof(float)));
+    CHECK(device_q.allocate(q.size() * sizeof(float)));
+    CHECK(device_k.allocate(k.size() * sizeof(float)));
+    CHECK(device_v.allocate(v.size() * sizeof(float)));
+    CHECK(device_gate.allocate(gate.size() * sizeof(float)));
+    CHECK(device_beta.allocate(beta.size() * sizeof(float)));
+    CHECK(device_out.allocate(v.size() * sizeof(float)));
+    CHECK(device_state.upload(state.data(), state.size() * sizeof(float)));
+    CHECK(device_q.upload(q.data(), q.size() * sizeof(float)));
+    CHECK(device_k.upload(k.data(), k.size() * sizeof(float)));
+    CHECK(device_v.upload(v.data(), v.size() * sizeof(float)));
+    CHECK(device_gate.upload(gate.data(), gate.size() * sizeof(float)));
+    CHECK(device_beta.upload(beta.data(), beta.size() * sizeof(float)));
+    CHECK(instinct::kernel::cuda::gdn_scan(
+              static_cast<float*>(device_state.data()),
+              static_cast<const float*>(device_q.data()),
+              static_cast<const float*>(device_k.data()),
+              static_cast<const float*>(device_v.data()),
+              static_cast<const float*>(device_gate.data()),
+              static_cast<const float*>(device_beta.data()), tokens, heads,
+              key_heads, key_dim, value_dim, key_heads * key_dim,
+              heads * value_dim, heads * value_dim,
+              static_cast<float*>(device_out.data())) ==
+          instinct::kernel::cuda::Status::Ok);
+    std::vector<float> actual_state(state.size());
+    std::vector<float> actual_out(v_values);
+    CHECK(device_state.download(actual_state.data(), state.size() * sizeof(float)));
+    CHECK(device_out.download(actual_out.data(), v_values * sizeof(float)));
+    report_envelope(actual_state, expected_state,
+                    (std::string(name) + " state").c_str());
+    report_envelope(actual_out, expected_out,
+                    (std::string(name) + " out").c_str());
+}
+
 void check_gdn_step() {
     check_case(2, 2, 4, 8, "cuda gdn_step partial block");
     check_case(6, 2, 4, 8, "cuda gdn_step grouped key heads");
     check_case(2, 2, 2, 512, "cuda gdn_step value_dim cap");
     check_case(2, 2, 8, 100, "cuda gdn_step partial column group");
     check_case(48, 16, 128, 128, "cuda gdn_step 27B shape");
+
+    // The envelope the chunked scan must converge inside (08 section 10).
+    constexpr int kAuditTokens = 8;
+    check_scan_envelope(2, 2, 4, 8, kAuditTokens, "partial block");
+    check_scan_envelope(6, 2, 4, 8, kAuditTokens, "grouped key heads");
+    check_scan_envelope(2, 2, 2, 512, kAuditTokens, "value_dim cap");
+    check_scan_envelope(2, 2, 8, 100, kAuditTokens, "partial column group");
+    check_scan_envelope(48, 16, 128, 128, kAuditTokens, "27B shape");
 
     instinct::test::DeviceBuffer device;
     CHECK(device.allocate(32 * sizeof(float)));
