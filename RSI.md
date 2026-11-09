@@ -42,8 +42,9 @@ benchmark）已完成；本 loop 进入
      已 deferred（08 §11，限于本 sm_90 target）；batch-tier 的 nsys 复读与 F32
      alpha/beta 的定位见 20 的 Phase 1；attention KV prefetch 与 GDN batch scan
      的 cell+k cache、warp-per-chunk 映射与 `__grid_constant__` 已落地（08 §10；
-     serving readout 见 20 Phase 1）；prefill scan 仍 token-serial，chunked WY 已
-     scoping 未落地，下一步先做容差审计（见 08 §10）；decode split attention 的
+     serving readout 见 20 Phase 1）；prefill scan 仍 token-serial；容差审计已落地
+     （27B 状态包络 6.4e-2/12%，只有 greedy parity 能当门），整块 C=8 三轮未落地，
+     下一轮先落 resident+whole-column-group 切片（见 08 §10）；decode split attention 的
      G=2/G=3 per warp 已落地（08 §10，门控在 768 pair / 4096 triple warps；
      与 single bitwise，parity 同时覆盖 G=2 与 G=3，部署格 8 seq × 8192 keys
      另有真实权重的 group-vs-serial 逐位守卫，见 08 §10）。

@@ -841,9 +841,14 @@ trig/H2D 全部删除。同步返回。
   （partial block、partial column group、grouped key heads、value_dim cap、27B）上
   量出当前 serial scan 的 CPU-vs-GPU 误差包络，再用 C=8 的 WY 变换对着这个包络
   收敛，最后跑 27B 的 greedy parity（任一 token 漂移即 measured negative 回退）。
-  本轮只完成 scoping（递推、resident/non-resident 两条路径、四类形状），没有落任何
-  kernel——一个未验证的、改结合顺序的扫描比不落地更糟。下一轮按上面顺序：容差审计
-  → C=8 WY → greedy gate。
+  第一轮只完成 scoping、第二轮落地了容差审计（`091698f`：五类形状的 state/out
+  max_abs/max_rel 表，27B 状态包络已是 6.45e-2/1.22e-1），而整块 C=8 重写在三轮里
+  都未能在预算内落地——同一个 task 已消耗三轮，所以下一轮**换携带方式**：先只给
+  **resident + whole-column-group** 情形写 chunked 路径（正是 27B 128-token 的 metric
+  行），其余形状、non-resident 路径与 batch 孪生全部回退今天的 serial scan；正确性面
+  最小且能移动 metric，之后再扩到 non-resident/partial 形状，最后把 greedy gate 作为
+  单独一轮的 gated step。一个未验证的、改结合顺序的扫描比不落地更糟，这一点三轮都
+  成立。
 - `sigmoid`/`silu`/`softplus`/`mul`/`residual_add`：device 向量 op，一 thread 一元素
   （block 链已改用 linear/rms_norm 的 epilogue；这些 shim 保留为通用 op 并由 test
   覆盖）；
