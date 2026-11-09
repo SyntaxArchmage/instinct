@@ -601,6 +601,18 @@ trig/H2D 全部删除。同步返回。
   可走的两条路（都保持累加序 ⇒ bitwise 不变）：把每条 head 拆给两个 warp（串行
   深度减半、warp 数 384），或比“提前一 split”更深的预取（combine 没有寄存器压力
   可花）。
+  **成对入口的 guard 契约（2026-11-09）**：`linear_sigmoid_softplus_pair` 只在
+  权重是 F32、out_dim 落在窄 lane 路径、seq 在范围内、bias/scale 齐备、且 prepared
+  handle 携带**当前** workspace generation 时才融合。三个退出路径此前没有任何断言，
+  而**stale generation 是真实风险**（q8 generation 每次 re-prefill 都变，guard 写错就会
+  让融合 launch 读到已经不匹配的 activation）。`test_cuda_linear` 新增
+  `check_alpha_beta_pair_guard`：**(a)** 连做两次 `rms_norm_q4` 顶掉 generation 后，
+  用保存下来的旧 handle 调成对入口必须**与单次调用同样被拒**（`Status::Error`）；
+  **(b)** 非 F32 类型与 **(c)** 非窄 out_dim（128）必须**回退到两次 dispatch**，
+  且 sigmoid 与 softplus 两路都与分别调用 **memcmp 逐位相同**。三条全部通过打印
+  `pair guard exit non-F32 type / non-narrow out = bitwise`、`stale handle = rejected as
+  the singles do`；四档正向 tile 的 `sigmoid=bitwise softplus=bitwise` 与时间行
+  （pair batch4 0.006、batch8 0.008、single 0.012/0.015）均保持不变，suite 48/49。
   **成对 launch 铺到所有 batch 宽度（2026-11-09）**：原来的 fast path 要求
   `seq % kTokensPerWarp == 0`（8），所以只有 c=8 与 prefill 融合，c=2/c=4 与串行 decode
   仍走两次 dispatch。现在 `linear_sigmoid_softplus_pair` 取**能整除 seq 的最大 tile**

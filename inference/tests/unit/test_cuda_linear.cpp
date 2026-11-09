@@ -445,6 +445,114 @@ void check_alpha_beta_pair() {
                  });
 }
 
+// The fused pair fuses only while every guard holds (F32 weights, the narrow
+// lane path, a seq inside the range, bias/scale present, and a prepared handle
+// carrying the live workspace generation). Each exit has to behave exactly like
+// the two separate dispatches -- or reject exactly as they do -- so a future
+// shape or dtype cannot slip through the fused launch with the wrong layout.
+void check_alpha_beta_pair_guard() {
+    using instinct::kernel::cuda::Status;
+    constexpr int out_dim = 48;
+    constexpr int in_dim = 5120;
+    constexpr int kBatch = 4;
+    constexpr int kWideOutDim = 128;  // beyond the narrow row-split path
+    const auto weight =
+        instinct::test::f32_data(static_cast<std::size_t>(kWideOutDim) * in_dim, 7, 3);
+    const auto bias = instinct::test::pattern(kWideOutDim, 3, 5, 17);
+    const auto scale = instinct::test::pattern(kWideOutDim, 7, 2, 11);
+    const auto x = instinct::test::pattern(static_cast<std::size_t>(kBatch) * in_dim,
+                                           9, 4, 17);
+    const auto norm = instinct::test::pattern(in_dim, 5, 2, 13);
+    instinct::test::DeviceBuffer device_weight;
+    instinct::test::DeviceBuffer device_bias;
+    instinct::test::DeviceBuffer device_scale;
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_norm;
+    instinct::test::DeviceBuffer device_normed;
+    instinct::test::DeviceBuffer pair_sigmoid;
+    instinct::test::DeviceBuffer pair_softplus;
+    instinct::test::DeviceBuffer single_sigmoid;
+    instinct::test::DeviceBuffer single_softplus;
+    const std::size_t wide_bytes =
+        static_cast<std::size_t>(kBatch) * kWideOutDim * sizeof(float);
+    CHECK(device_weight.allocate(weight.size()));
+    CHECK(device_weight.upload(weight.data(), weight.size()));
+    CHECK(device_bias.allocate(bias.size() * sizeof(float)));
+    CHECK(device_bias.upload(bias.data(), bias.size() * sizeof(float)));
+    CHECK(device_scale.allocate(scale.size() * sizeof(float)));
+    CHECK(device_scale.upload(scale.data(), scale.size() * sizeof(float)));
+    CHECK(device_x.allocate(x.size() * sizeof(float)));
+    CHECK(device_x.upload(x.data(), x.size() * sizeof(float)));
+    CHECK(device_norm.allocate(norm.size() * sizeof(float)));
+    CHECK(device_norm.upload(norm.data(), norm.size() * sizeof(float)));
+    CHECK(device_normed.allocate(x.size() * sizeof(float)));
+    CHECK(pair_sigmoid.allocate(wide_bytes));
+    CHECK(pair_softplus.allocate(wide_bytes));
+    CHECK(single_sigmoid.allocate(wide_bytes));
+    CHECK(single_softplus.allocate(wide_bytes));
+    const auto* w = static_cast<const void*>(device_weight.data());
+    const auto* bias_ptr = static_cast<const float*>(device_bias.data());
+    const auto* scale_ptr = static_cast<const float*>(device_scale.data());
+    const auto* x_ptr = static_cast<const float*>(device_x.data());
+    const auto* norm_ptr = static_cast<const float*>(device_norm.data());
+
+    // (a) Stale prepared activation: a second quantize bumps the generation, so
+    // the pair must reject the saved handle exactly as the single call does --
+    // the guard may never let a mismatched activation reach the fused launch.
+    instinct::kernel::cuda::Q4Activation stale;
+    instinct::kernel::cuda::Q4Activation fresh;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(
+              x_ptr, norm_ptr, kBatch, in_dim, 1e-5f,
+              static_cast<float*>(device_normed.data()), &stale) == Status::Ok);
+    CHECK(instinct::kernel::cuda::rms_norm_q4(
+              x_ptr, norm_ptr, kBatch, in_dim, 1e-5f,
+              static_cast<float*>(device_normed.data()), &fresh) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_sigmoid_softplus_pair(
+              w, w, instinct::test::kQ4_0,
+              static_cast<const float*>(device_normed.data()), kBatch, out_dim,
+              in_dim, bias_ptr, scale_ptr,
+              static_cast<float*>(pair_sigmoid.data()),
+              static_cast<float*>(pair_softplus.data()), &stale) == Status::Error);
+    CHECK(instinct::kernel::cuda::linear_sigmoid(
+              w, instinct::test::kQ4_0,
+              static_cast<const float*>(device_normed.data()), kBatch, out_dim,
+              in_dim, static_cast<float*>(single_sigmoid.data()), &stale) ==
+          Status::Error);
+
+    // (b) Non-F32 weights and (c) a non-narrow out_dim both leave the fused
+    // path; each must reproduce the two separate dispatches bitwise.
+    for (const int wide : {0, 1}) {
+        const std::int32_t type =
+            wide == 1 ? instinct::kernel::kTypeF32 : instinct::test::kQ4_0;
+        const int rows = wide == 1 ? kWideOutDim : out_dim;
+        const std::size_t bytes = static_cast<std::size_t>(kBatch) * rows * sizeof(float);
+        CHECK(instinct::kernel::cuda::linear_sigmoid_softplus_pair(
+                  w, w, type, x_ptr, kBatch, rows, in_dim, bias_ptr, scale_ptr,
+                  static_cast<float*>(pair_sigmoid.data()),
+                  static_cast<float*>(pair_softplus.data()), nullptr) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_sigmoid(
+                  w, type, x_ptr, kBatch, rows, in_dim,
+                  static_cast<float*>(single_sigmoid.data())) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_softplus_affine(
+                  w, type, x_ptr, kBatch, rows, in_dim, bias_ptr, scale_ptr,
+                  static_cast<float*>(single_softplus.data())) == Status::Ok);
+        std::vector<float> fused_sigmoid(static_cast<std::size_t>(kBatch) * rows);
+        std::vector<float> fused_softplus(fused_sigmoid.size());
+        std::vector<float> lone_sigmoid(fused_sigmoid.size());
+        std::vector<float> lone_softplus(fused_sigmoid.size());
+        CHECK(pair_sigmoid.download(fused_sigmoid.data(), bytes));
+        CHECK(pair_softplus.download(fused_softplus.data(), bytes));
+        CHECK(single_sigmoid.download(lone_sigmoid.data(), bytes));
+        CHECK(single_softplus.download(lone_softplus.data(), bytes));
+        CHECK(std::memcmp(fused_sigmoid.data(), lone_sigmoid.data(), bytes) == 0);
+        CHECK(std::memcmp(fused_softplus.data(), lone_softplus.data(), bytes) == 0);
+        std::printf("pair guard exit %-14s sigmoid=bitwise softplus=bitwise\n",
+                    wide == 1 ? "non-narrow out" : "non-F32 type");
+    }
+    std::printf("pair guard exit %-14s rejected as the singles do\n",
+                "stale handle");
+}
+
 // The batched GDN path needs seq=group to be bitwise identical to B seq=1
 // calls, otherwise greedy tokens change with concurrency. Gate the GDN
 // projection shapes at the 27B dimensions: wqkv 10240x5120, z 6144x5120,
@@ -760,6 +868,7 @@ int main() {
         check_q4_narrow_scaling();
         check_alpha_beta_scaling();
     check_alpha_beta_pair();
+    check_alpha_beta_pair_guard();
         check_gdn_batch_bitwise();
     });
 }
