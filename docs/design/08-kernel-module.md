@@ -433,6 +433,16 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   行目前是 bitwise max_abs=0，融合必须保持。剩余就是一个写入循环：`linear.cu` 的
   成对 dispatch、`linear.h` 声明、`gdn.cu` core body 的两处替换（batch core 共用
   同一 body）、`test_cuda_linear` 的成对行，然后跑 parity + 48/49。
+  **实现轮把落点读到指令级（2026-11-09，仍未写）**：窄 F32 路径是
+  `linear_row_split_kernel<Unit, Tokens>`，以 `dim3(out_dim, tokens / Tokens)` 启动，
+  epilogue 以**按值传递的 `EpilogueArgs`** 携带，`store_epilogue` 本来就按
+  `Epilogue::kind` 在运行时分支；所以成对版本是一个 sibling kernel，grid 为
+  `dim3(out_dim, 2, tokens / Tokens)`，`blockIdx.y` 选 (weight, epilogue, output)，
+  block body 抽成一个 device 函数由单/成对 kernel 共用——每 block 算术不变，两路输出
+  都 bitwise。目标仍是把成对行压到 ≤0.0176 ms（当前 0.022；单 call 0.011-0.012 ms /
+  85-88 GB/s）。**下一轮需要一整轮不被打断的写入循环**：linear.cu 的 body 抽取 + 成对
+  kernel、linear.h 的 shim、gdn.cu core body 的两处替换、test_cuda_linear 的成对行，
+  然后 parity + 48/49——上面四次 focus 收益都来自"整轮只做一次写入+验证"的轮次。
 - `rope(v, tokens, heads, head_dim, rot, cos_table, sin_table)`：in-place NeoX-style，
   pair i 与 i+rot/2，tail 不变；cos/sin 是 device `[tokens, rot/2]` per-call 表；
   rot=0 为 no-op。等价于 `rope_positioned(..., first_position=0)`。
