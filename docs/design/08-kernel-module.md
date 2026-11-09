@@ -595,6 +595,19 @@ trig/H2D 全部删除。同步返回。
   说明**链这条杠杆已经用尽**：剩下 ~6.9 µs 基本是 12.3 MB partials 往返的流量加折叠，
   离 ~4-5 µs 的地板不远；再加 warp 只会摊薄流量而不再缩短等待。结论：combine 到此
   为止，除非改 partials 的字节数（例如把 partials 存成 f16 或合并 stats）。
+  **chunked WY 形式的代数（2026-11-09，以可执行参考先行验证）**：四轮都卡在"代数没写下来"，
+  这轮把它写成可执行代码并验证：单 head、C 个 token，令 P_t 为累计 decay（P_0 = 1）、
+  v̂_t = v_t/P_t，则归一化状态 Ŝ_t = S_t/P_t 服从**去 decay 的** delta rule
+  Ŝ_t = Ŝ_{t-1} + k_t g_tᵀ、g_t = β_t(v̂_t − Ŝ_{t-1}ᵀk_t)，于是整块只需解一个 C×C
+  单位下三角系统 (I+L)g = b，L[t][s] = β_t(k_s·k_t)、b_t = β_t(v̂_t − S₀ᵀk_t)，然后
+  out_t = (P_t/√K)(S₀ᵀq_t + Σ_{s≤t}(k_s·q_t)g_s)、S_C = P_C(S₀ + Σ_t k_t g_tᵀ)。
+  **L 与输出系数矩阵与列无关**，所以 kernel 里每个 (head, chunk) 只需算一次、所有
+  32 列共用——这正是切片可以按列组并行化的原因。
+  `test_cuda_gdn_step` 新增 `check_chunked_reference`：在最小形状（key_dim 4 / value_dim 8 /
+  C=4）上把上面五步写成 host 代码，与逐 token CPU `gdn_step` 参考比对，**2e-5 容差下通过**
+  （`CUDA gdn_step tests passed`）。所以下一步的 CUDA 切片是机械移植，不再是"抱着希望"：
+  剩下的是把 L 的 28 个内积用 warp reduce 算出来、每列做 8×8 前代、以及把状态推进写回
+  寄存器 cell。
   **serial GDN scan 的 CPU-vs-GPU 误差包络（2026-11-09，blocked 轮的第一步）**：chunked
   WY form 按构造改变浮点结合顺序，所以在动 kernel 之前先把**当前 serial scan** 的包络量出来
   （`test_cuda_gdn_step` 新增 `check_scan_envelope`：五类形状各跑 8 token，逐 token 与 CPU

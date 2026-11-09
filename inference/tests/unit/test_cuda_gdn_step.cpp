@@ -184,6 +184,113 @@ void check_scan_envelope(int heads, int key_heads, int key_dim, int value_dim,
                     (std::string(name) + " out").c_str());
 }
 
+// The chunked WY form of the same recurrence, written as executable algebra so
+// the CUDA slice has a validated target rather than a prose description. For one
+// head over C tokens, with P_t the cumulative decay (P_0 = 1) and sv_t = v_t/P_t,
+// the normalised state Sh_t = S_t/P_t follows the decay-free delta rule
+//   Sh_t = Sh_{t-1} + k_t g_t^T,   g_t = beta_t (sv_t - Sh_{t-1}^T k_t),
+// so the chunk solves one C x C unit-lower-triangular system
+//   (I + L) g = b,  L[t][s] = beta_t (k_s . k_t),  b_t = beta_t (sv_t - S0^T k_t),
+// and then
+//   out_t = (P_t / sqrt(K)) (S0^T q_t + sum_{s<=t} (k_s . q_t) g_s),
+//   S_C   = P_C (S0 + sum_t k_t g_t^T).
+// L and the coefficient matrix are column-independent, which is why the kernel
+// slices can solve them once per (head, chunk) and run every column through them.
+void check_chunked_reference() {
+    constexpr int kKeyDim = 4;
+    constexpr int kValueDim = 8;
+    constexpr int kTokens = 4;
+    const std::size_t state_values =
+        static_cast<std::size_t>(kKeyDim) * kValueDim;
+    std::vector<float> state = instinct::test::pattern(state_values, 5, 7, 13);
+    const std::vector<float> q =
+        instinct::test::pattern(static_cast<std::size_t>(kTokens) * kKeyDim, 3, 1, 11);
+    const std::vector<float> k =
+        instinct::test::pattern(static_cast<std::size_t>(kTokens) * kKeyDim, 7, 5, 17);
+    const std::vector<float> v =
+        instinct::test::pattern(static_cast<std::size_t>(kTokens) * kValueDim, 2, 9, 19);
+    const std::vector<float> gate = instinct::test::pattern(kTokens, 1, 3, 7);
+    const std::vector<float> beta = instinct::test::pattern(kTokens, 3, 2, 5);
+
+    // Reference: the per-token CPU recurrence, one call per token.
+    std::vector<float> ref_state = state;
+    std::vector<float> ref_out(static_cast<std::size_t>(kTokens) * kValueDim);
+    std::vector<float> scratch(kValueDim);
+    for (int t = 0; t < kTokens; ++t) {
+        instinct::kernel::gdn_step(
+            ref_state.data(), q.data() + static_cast<std::size_t>(t) * kKeyDim,
+            k.data() + static_cast<std::size_t>(t) * kKeyDim,
+            v.data() + static_cast<std::size_t>(t) * kValueDim, gate[t], beta[t],
+            kKeyDim, kValueDim, scratch.data(),
+            ref_out.data() + static_cast<std::size_t>(t) * kValueDim);
+    }
+
+    // Chunked: cumulative decay, the triangular solve, then outputs and state.
+    std::vector<float> P(kTokens);
+    std::vector<float> sv(static_cast<std::size_t>(kTokens) * kValueDim);
+    float running = 1.0f;
+    for (int t = 0; t < kTokens; ++t) {
+        running *= std::exp(gate[t]);
+        P[t] = running;
+    }
+    std::vector<float> g(static_cast<std::size_t>(kTokens) * kValueDim, 0.0f);
+    std::vector<float> chunk_state = state;
+    std::vector<float> chunk_out(static_cast<std::size_t>(kTokens) * kValueDim);
+    for (int j = 0; j < kValueDim; ++j) {
+        for (int t = 0; t < kTokens; ++t) sv[t * kValueDim + j] = v[t * kValueDim + j] / P[t];
+        float rhs[kTokens];
+        for (int t = 0; t < kTokens; ++t) {
+            float u = 0.0f;
+            for (int i = 0; i < kKeyDim; ++i) u += state[i * kValueDim + j] * k[t * kKeyDim + i];
+            rhs[t] = beta[t] * (sv[t * kValueDim + j] - u);
+        }
+        float solution[kTokens];
+        for (int t = 0; t < kTokens; ++t) {
+            float value = rhs[t];
+            for (int s = 0; s < t; ++s) {
+                float dot = 0.0f;
+                for (int i = 0; i < kKeyDim; ++i) {
+                    dot += k[s * kKeyDim + i] * k[t * kKeyDim + i];
+                }
+                value -= beta[t] * dot * solution[s];
+            }
+            solution[t] = value;
+        }
+        for (int t = 0; t < kTokens; ++t) g[t * kValueDim + j] = solution[t];
+    }
+    for (int t = 0; t < kTokens; ++t) {
+        const float scale =
+            P[t] / std::sqrt(static_cast<float>(kKeyDim));
+        for (int j = 0; j < kValueDim; ++j) {
+            float acc = 0.0f;
+            for (int i = 0; i < kKeyDim; ++i) acc += state[i * kValueDim + j] * q[t * kKeyDim + i];
+            for (int s = 0; s <= t; ++s) {
+                float dot = 0.0f;
+                for (int i = 0; i < kKeyDim; ++i) {
+                    dot += k[s * kKeyDim + i] * q[t * kKeyDim + i];
+                }
+                acc += dot * g[s * kValueDim + j];
+            }
+            chunk_out[t * kValueDim + j] = acc * scale;
+        }
+    }
+    for (int i = 0; i < kKeyDim; ++i) {
+        for (int j = 0; j < kValueDim; ++j) {
+            float acc = state[i * kValueDim + j];
+            for (int t = 0; t < kTokens; ++t) {
+                acc += k[t * kKeyDim + i] * g[t * kValueDim + j];
+            }
+            chunk_state[i * kValueDim + j] = acc * P[kTokens - 1];
+        }
+    }
+
+    // Compare the chunked form with the per-token reference: this is the numeric
+    // contract the CUDA slice will be held to on the small shapes.
+    instinct::test::expect_close(chunk_state, ref_state, "chunked wy state", 2e-5,
+                                 2e-5);
+    instinct::test::expect_close(chunk_out, ref_out, "chunked wy out", 2e-5, 2e-5);
+}
+
 void check_gdn_step() {
     check_case(2, 2, 4, 8, "cuda gdn_step partial block");
     check_case(6, 2, 4, 8, "cuda gdn_step grouped key heads");
@@ -198,6 +305,9 @@ void check_gdn_step() {
     check_scan_envelope(2, 2, 2, 512, kAuditTokens, "value_dim cap");
     check_scan_envelope(2, 2, 8, 100, kAuditTokens, "partial column group");
     check_scan_envelope(48, 16, 128, 128, kAuditTokens, "27B shape");
+
+    // The executable chunked-WY reference the CUDA slice will be held to.
+    check_chunked_reference();
 
     instinct::test::DeviceBuffer device;
     CHECK(device.allocate(32 * sizeof(float)));
