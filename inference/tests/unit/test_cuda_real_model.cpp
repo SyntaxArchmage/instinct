@@ -36,28 +36,58 @@ std::pair<double, double> logits_diff(const std::vector<float>& actual,
     return {max_abs, max_rel};
 }
 
-// Wraps DeviceModel to record the widest decode group the frontend issued.
-// The scheduler hands the driver the per-session state pointers, `pasts` and
-// scratch that decode_batch consumes; without this the stream parity would also
-// pass if the driver decoded one session at a time.
+// One entry per model call the frontend made, in order: a prompt chunk or a
+// decode step with its group width. The composed case asserts the whole width
+// sequence, not just its maximum -- a driver that formed the full group once
+// and narrowed afterwards would pass a maximum-only assertion.
+struct GroupTrace {
+    struct Step {
+        bool prefill = false;
+        int batch = 0;  // decode rows; 0 for a prompt chunk
+    };
+    std::vector<Step> steps;
+
+    int max_decode() const {
+        int widest = 0;
+        for (const Step& step : steps) {
+            if (!step.prefill && step.batch > widest) widest = step.batch;
+        }
+        return widest;
+    }
+    // Decode widths in call order.
+    std::vector<int> decode_widths() const {
+        std::vector<int> widths;
+        for (const Step& step : steps) {
+            if (!step.prefill) widths.push_back(step.batch);
+        }
+        return widths;
+    }
+};
+
+// The model the composed case drives: every call lands in the trace, so the
+// assertions can see each decode step's width, not only the widest one.
 class RecordingDeviceModel {
 public:
     using State = instinct::models::qwen38::cuda::DeviceModelState;
     using BatchState = instinct::models::qwen38::cuda::DeviceBatchState;
 
     RecordingDeviceModel(const instinct::models::qwen38::cuda::DeviceModel& model,
-                         int* max_batch)
-        : model_(model), max_batch_(max_batch) {}
+                         GroupTrace* trace)
+        : model_(model), trace_(trace) {}
 
     const instinct::models::qwen38::Config& config() const { return model_.config(); }
     State new_state() const { return model_.new_state(); }
     bool has_draft_head() const { return model_.has_draft_head(); }
     bool forward(const std::int32_t* tokens, int seq, State* state, float* logits,
                  std::string* error) const {
+        trace_->steps.push_back({true, 0});
         return model_.forward(tokens, seq, state, logits, error);
     }
     bool decode(std::int32_t token, State* state, float* logits,
                 std::string* error) const {
+        // A serial decode is a one-row group: record it too, so a fallback to
+        // this path inside a batch cannot hide a narrow step.
+        trace_->steps.push_back({false, 1});
         return model_.decode(token, state, logits, error);
     }
     bool clone_state(const State& source, State* destination) const {
@@ -66,27 +96,28 @@ public:
     bool decode_batch(const std::int32_t* tokens, int batch, State* const* states,
                       BatchState* scratch, float* logits,
                       std::string* error) const {
-        if (batch > *max_batch_) *max_batch_ = batch;
+        trace_->steps.push_back({false, batch});
         return model_.decode_batch(tokens, batch, states, scratch, logits, error);
     }
     bool decode_batch_argmax(const std::int32_t* tokens, int batch,
                              State* const* states, BatchState* scratch,
                              std::int32_t* ids, std::string* error) const {
-        if (batch > *max_batch_) *max_batch_ = batch;
+        trace_->steps.push_back({false, batch});
         return model_.decode_batch_argmax(tokens, batch, states, scratch, ids,
                                           error);
     }
 
 private:
     const instinct::models::qwen38::cuda::DeviceModel& model_;
-    int* max_batch_;
+    GroupTrace* trace_;
 };
 
 // The deployed c=2/4/8 path end to end: the scheduler builds the per-session
 // state pointers, pasts and scratch that decode_batch consumes, so an ordering
 // or bookkeeping mistake there would pass every model-level gate. Every
 // session's greedy stream must equal a serial single-session run of the same
-// prompt, and the group must actually form at width c.
+// prompt, the group must form at width c, and it must stay at width c on every
+// decode step until a session legitimately finishes.
 void check_interleaved_streams(
     const instinct::models::qwen38::cuda::DeviceModel& model) {
     constexpr int kChunk = 4;  // one prefill round per session, so they overlap
@@ -129,8 +160,8 @@ void check_interleaved_streams(
             }
             expected[static_cast<std::size_t>(index)] = serial->tokens;
         }
-        int max_batch = 0;
-        RecordingDeviceModel recording(model, &max_batch);
+        GroupTrace trace;
+        RecordingDeviceModel recording(model, &trace);
         instinct::scheduler::BlockManager manager(kBlockTokens, block_count);
         instinct::scheduler::AdmissionLimits limits;
         limits.max_sequences = concurrency;
@@ -146,8 +177,31 @@ void check_interleaved_streams(
             ids[static_cast<std::size_t>(index)] = *id;
         }
         std::vector<instinct::frontend::InterleavedResult> finished;
+        // Round boundaries, as ranges into trace.steps: the scheduler feeds one
+        // prompt chunk per round and the driver batches that round's decode set,
+        // so a round is at most one prompt chunk plus one decode call. The
+        // full-width window is bounded by the last round that fed a prompt chunk
+        // and the round that first reported a finished session -- that session's
+        // result is appended one round after its last decode, so the reporting
+        // round's decode is already narrow.
+        std::vector<std::pair<int, int>> round_calls;
+        int last_prefill_round = -1;
+        int first_completion_round = -1;
         for (int rounds = 0; driver.active() > 0 && rounds < kRounds; ++rounds) {
+            const std::size_t round_start = trace.steps.size();
+            const std::size_t before = finished.size();
             const auto event = driver.run(&finished, &error);
+            bool prefilled = false;
+            for (std::size_t index = round_start; index < trace.steps.size();
+                 ++index) {
+                if (trace.steps[index].prefill) prefilled = true;
+            }
+            if (prefilled) last_prefill_round = rounds;
+            if (first_completion_round < 0 && finished.size() > before) {
+                first_completion_round = rounds;
+            }
+            round_calls.emplace_back(static_cast<int>(round_start),
+                                     static_cast<int>(trace.steps.size()));
             if (event == instinct::frontend::InterleavedEvent::Failed) {
                 throw std::runtime_error("interleaved run: " + error);
             }
@@ -173,9 +227,42 @@ void check_interleaved_streams(
                 stream.size());
             CHECK(same);
         }
-        std::printf("interleaved greedy c=%d: group width %d, pool %d/%d free\n",
-                    concurrency, max_batch, manager.free_blocks(), block_count);
-        CHECK(max_batch == concurrency);
+        // Per-step invariant: in every round after the last prompt chunk and
+        // before the first session's completion is reported, each decode step
+        // must carry all `concurrency` rows. A maximum-only assertion would let
+        // a driver that formed the full group once and narrowed later pass; the
+        // prompt-phase prefix and the draining tail are printed with the widths
+        // so the two legitimate narrow ends stay visible.
+        const std::vector<int> widths = trace.decode_widths();
+        CHECK(last_prefill_round >= 0);
+        CHECK(first_completion_round > last_prefill_round);
+        std::vector<int> full_window;
+        for (int round = last_prefill_round + 1; round < first_completion_round;
+             ++round) {
+            for (int index = round_calls[static_cast<std::size_t>(round)].first;
+                 index < round_calls[static_cast<std::size_t>(round)].second;
+                 ++index) {
+                CHECK(!trace.steps[static_cast<std::size_t>(index)].prefill);
+                full_window.push_back(
+                    trace.steps[static_cast<std::size_t>(index)].batch);
+            }
+        }
+        std::string sequence;
+        for (const int width : widths) {
+            if (!sequence.empty()) sequence += ' ';
+            sequence += std::to_string(width);
+        }
+        std::printf(
+            "interleaved greedy c=%d: group width %d, decode widths [%s], "
+            "%zu full-width steps after the last prompt chunk, pool %d/%d free\n",
+            concurrency, trace.max_decode(), sequence.c_str(), full_window.size(),
+            manager.free_blocks(), block_count);
+        // The group must actually form at width c, and it must stay there
+        // until a session legitimately finishes -- a maximum-only assertion
+        // would let a driver narrow on later steps.
+        CHECK(trace.max_decode() == concurrency);
+        CHECK(!full_window.empty());
+        for (const int width : full_window) CHECK(width == concurrency);
         CHECK(manager.free_blocks() == block_count);
     }
 }

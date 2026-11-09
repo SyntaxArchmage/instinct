@@ -734,10 +734,20 @@ trig/H2D 全部删除。同步返回。
   fallback。新增 `check_interleaved_streams`：真实 27B 上 c=2/4/8 各跑一个
   `InterleavedSessions<RecordingDeviceModel>` group（单 chunk 的 4-token prompt、
   12 个 greedy token），每 session 的流与同一 prompt 的串行 `generate()` 逐 token
-  相等，且记录到的最大 `decode_batch_argmax` 宽度恰为 c。实测 2/4/8 全绿，未发现
-  fault（细节与“decode 预算必须长于最后一个 prefill 轮次”的标定见
-  [16](16-serving-session.md)）；test 目标因此链接 `instinct_interleave`。kernel/模型
-  代码无改动，suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。
+  相等，且记录到的最大 `decode_batch_argmax` 宽度恰为 c。**随后把“最宽”断言换成
+  逐步断言**：recorder 现在记录每一次 model call（prompt chunk 或 decode step 及其
+  batch），用例断言在“最后一个 prompt chunk 之后的每个 round”直到“第一个 session
+  完成被上报”为止，每一步的宽度都**恰为 c**——只在一次 step 上凑出整组、之后收窄的
+  driver 会在这里失败，而只记最大值的断言放它过去。实测的宽度序列把三段都打出来了
+  （idle GPU 1）：c=2 `1 2 2 2 2 2 2 2 2 2 2 1`（plateau 10 步）、c=4
+  `1 2 3 4 4 4 4 4 4 4 4 3 2 1`（8 步）、c=8 `1 2 3 4 5 6 7 8 8 8 8 7 6 5 4 3 2 1`
+  （4 步）——左边是“每轮一个 prefill chunk”造成的 ramp，右边是 session 按开始顺序
+  逐个结束造成的 drain，**所有 session 都活着期间没有任何一步收窄**，所以没有
+  driver fault。一个细节让“完成后的收窄”成为合法：finished 结果比 session 的最后
+  一次 decode 晚**一个 round** 才被上报，因此窗口的右端取“上报完成的那个 round 之前”，
+  该 round 的 decode 本身已经只剩未完成的 session。kernel/模型
+  代码无改动，无 timing 行或 readout 重跑；suite 49/50（仅 baseline
+  `kernel.cuda_real_matrix`，其余含上一轮加入的 server conformance entry）✓。
   **server 端到端 conformance 进 ctest（2026-11-09）**：`benchmark/harness/server_parity.py`
   此前只以 unit-test 形式挂在 `benchmark.server-parity`（不加载模型、不起 server），
   端到端模式是手工跑的，所以 focus 的 greedy parity 在**部署的 HTTP 层**没有门。

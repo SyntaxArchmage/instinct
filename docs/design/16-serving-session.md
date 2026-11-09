@@ -773,7 +773,16 @@ session 的 token 流**逐 token 相等**，并且包装后的 `decode_batch_arg
 实测：c=2/4/8 的 group 宽度就是 2/4/8，全部 session 匹配串行流，block 池整份归还，
 **未发现 fault**。一个必要条件：调度器每轮只喂一个 prefill chunk，所以 decode 预算
 必须长于最后一个 prefill 轮次，否则 group 永远到不了宽度 c（首版 8–10 token prompt +
-6 token 预算在 c=4 上只到宽度 3，正是这条断言把它暴露出来）。同一 seam 的**部署 HTTP
+6 token 预算在 c=4 上只到宽度 3，正是这条断言把它暴露出来）。**“最宽”之后又换成
+逐步断言（2026-11-09）**：recorder 记录每一次 model call，用例要求“最后一个 prompt
+chunk 之后的每个 round、直到第一个 session 完成被上报”期间每一步的宽度恰为 c——
+只在一次 step 上凑满整组、之后收窄的 driver 会失败。实测宽度序列（c=2
+`1 2 2 2 2 2 2 2 2 2 2 1`；c=4 `1 2 3 4 4 4 4 4 4 4 4 3 2 1`；c=8
+`1 2 3 4 5 6 7 8 8 8 8 7 6 5 4 3 2 1`）把 ramp/plateau/drain 三段都显式打出来：左侧
+ramp 与右侧 drain 的收窄分别来自“每轮一个 prefill chunk”和 session 按开始顺序结束，
+**所有 session 都活着时没有任何一步收窄**。完成后的收窄之所以合法，是因为 finished
+结果比 session 最后一次 decode 晚一个 round 上报，所以窗口右端取在“上报完成的 round”
+之前，那一 round 的 decode 已只剩未完成的 session。同一 seam 的**部署 HTTP
 层**现在也有门：顶层 ctest 的 `benchmark.server-parity-e2e` 用被测 build 树的
 server/CLI 跑 `server_parity.py` 的完整一致性门（server-vs-CLI greedy 流 JSON/SSE、
 prompt-cache 记账、stop/EOS、group sampling、logit processor、HTTP 错误契约，以及

@@ -87,8 +87,9 @@ benchmark）已完成；本 loop 进入
      （`prepared_is_live`，两个 pair shim 与 `dispatch_linear` 共用、真值表逐条等价），
      成对 token-width ladder 也已单点化（`pair_width` + `dispatch_pair_width`，两个
      shim 各留自己的 launch 与回退），见 08 §10；调度器 + group cores 的组合 greedy
-     parity 已有端到端断言（真实 27B，c=2/4/8 的 group 宽度恰为 2/4/8、每 session 逐
-     token 等于串行参照，未发现 fault），见 08 §10 与 16；server 端到端 conformance
+     parity 已有端到端断言（真实 27B，c=2/4/8 的**每一步** decode 宽度都断言：整组
+     形成后、首个 session 结束前每一步恰为 c，每 session 逐 token 等于串行参照；宽度
+     序列的 ramp/plateau/drain 三段都打出来，未发现 fault），见 08 §10 与 16；server 端到端 conformance
      也进了 ctest（`benchmark.server-parity-e2e`，跑被测 build 树的 server/CLI，短预算
      43–47 s，无模型时 exit 77 跳过），见 08 §10 与 16；wqkv/z 两臂
      pair 已定价（bench 尚无计时行、两臂 out_dim 不同需 per-block arm select，预期收益
