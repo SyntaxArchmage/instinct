@@ -493,6 +493,13 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   不含两侧单请求 prefill 的 ~2.5× 差距，所以跨引擎的裸 req/s 比（~47%）不能读成
   调度收益。未决：speedup 的阈值、以及 llama 侧同一 burst 的波动是 slot 争用还是
   测量噪声，需要重复与 `-np` 扫描才能回答。
+- **instinct 复测（2026-11-09，当前 tree，GPU 0）**：single-request decode
+  **72.0 t/s**、prefill 339.2 t/s；batch tier c=2/4/8 burst **2.66/3.10/3.97
+  req/s**（aggregate 85.1/99.2/127.0 tok/s，`aggregate = req/s × 32`），decode
+  72.3–72.6 t/s、prefill 346.7–348.1 t/s。对照同 recipe 的 llama.cpp aggregate
+  83.3/107.2/121.2 tok/s，instinct 现在是 **1.02×/0.93×/1.05×**（batched decode
+  基本持平，c=4 略低）；single-request 72.0 vs 57.1 = **1.26×**。prefill 仍是
+  llama 的 ~0.19–0.25×（4–9× slower，见 20 §4 的 matched run）。
 - **llama.cpp batching leverage（2026-11-08，27B Q4_0，32 prompt / 32 new，cache
   off，`-np N`，`-fa off -ctk f32 -ctv f32 -b/-ub 128 --cache-ram 0`）**：
   n=1 单请求 57.1 tok/s；c=2/4/8 的 `speedup = N × serial / burst` 为
