@@ -339,15 +339,17 @@ void check_single_sequence_paths(
     const std::vector<std::int32_t> prompt = {2100, 2110, 2120, 2130};
     const auto run_single = [&](const instinct::frontend::SamplingParams& sampling,
                                 int max_batch, const char* label,
-                                bool expect_tail) {
+                                bool expect_tail) -> std::vector<std::int32_t> {
         instinct::frontend::GenerateRequest request{
             prompt.data(), static_cast<int>(prompt.size()), kNewTokens, -1,
             sampling};
         request.prefill_chunk = kChunk;
         std::vector<std::int32_t> expected;
-        if (expect_tail) {
-            // Greedy: the serial driver is a deterministic reference, and it
-            // keeps the host sampler this route is compared against.
+        if (sampling.temperature == 0.0f) {
+            // Every temperature-0 request is deterministic (penalties and the
+            // logit bias are, and the seed is unused), so the serial driver is
+            // a reference for the boundary cases too -- and it is the host
+            // sampler the device tail must match.
             const auto serial = instinct::frontend::generate(model, request, &error);
             if (!serial) {
                 throw std::runtime_error("single-sequence reference: " + error);
@@ -416,13 +418,38 @@ void check_single_sequence_paths(
             expected.empty() ? "sampled"
                              : (stream == expected ? "matches serial"
                                                    : "DIVERGED"));
+            return stream;
     };
-    run_single(instinct::frontend::kGreedySampling, 1, "greedy (max_batch 1)",
-               true);
+    const std::vector<std::int32_t> plain = run_single(
+        instinct::frontend::kGreedySampling, 1, "greedy (max_batch 1)", true);
+    CHECK(!plain.empty());
     run_single(instinct::frontend::kGreedySampling, 2, "greedy (max_batch 2)",
                true);
     run_single(instinct::frontend::SamplingParams{0.8f, 0, 1.0f, 7}, 1,
                "sampled (max_batch 1)", false);
+
+    // The tail's exactness gate is Sampler::greedy(): temperature 0 with no
+    // penalties and no logit bias. A temperature-0 request carrying either term
+    // is NOT greedy -- it must take the host path, or the device argmax would
+    // emit tokens the sampler would not have chosen, silently and
+    // self-consistently (the route assertions below would also pass if the
+    // sampler merely ignored the term, so each case proves the term binds).
+    instinct::frontend::SamplingParams penalized;
+    penalized.temperature = 0.0f;
+    penalized.penalty_last_n = 8;
+    penalized.penalty_repeat = 2.0f;
+    const std::vector<std::int32_t> penalized_stream =
+        run_single(penalized, 1, "temperature 0 + penalty", false);
+    CHECK(plain.size() == penalized_stream.size());
+    CHECK(penalized_stream != plain);
+
+    instinct::frontend::SamplingParams biased;
+    biased.temperature = 0.0f;
+    biased.logit_bias.push_back({plain.front(), -1e4f});
+    const std::vector<std::int32_t> biased_stream =
+        run_single(biased, 1, "temperature 0 + logit bias", false);
+    CHECK(biased_stream != plain);
+    CHECK(biased_stream.front() != plain.front());
 }
 
 void check_real_model() {

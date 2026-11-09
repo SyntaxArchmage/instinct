@@ -796,7 +796,12 @@ per-sequence block”这一被 focus 消除的结构会产出相同的 logits/�
   `sample_next` 只在首个 decode 步用 prefill 的末行 logits。采样（非 greedy）序列仍走
   `Session::decode_pending` 的串行 `decode`（host sampler 需要 logits）。实测 greedy
   在 `max_batch` 1/2 上都是 5 个 argmax 步 × batch 1 × 48/16、0 个 host-logits 步、
-  0 个串行步，流与 `generate()` 逐 token 相同；sampled 仍 0 个 group 步。同一 seam 的**部署 HTTP
+  0 个串行步，流与 `generate()` 逐 token 相同；sampled 仍 0 个 group 步。
+  **边界**（同日）：设备尾依赖 `Sampler::greedy()`（温度 0、无 penalty、无 logit
+  bias）——温度 0 但带 repetition penalty 或 logit bias 的请求必须走 host 路径，否则
+  设备 argmax 会静默产出 sampler 不会选的 token；测试对两种边界都断言 0 group 步 /
+  5 串行步、与串行 driver 逐 token 相同，且与 plain greedy 的流不同（证明词项真的
+  生效）。同一 seam 的**部署 HTTP
 层**现在也有门：顶层 ctest 的 `benchmark.server-parity-e2e` 用被测 build 树的
 server/CLI 跑 `server_parity.py` 的完整一致性门（server-vs-CLI greedy 流 JSON/SSE、
 prompt-cache 记账、stop/EOS、group sampling、logit processor、HTTP 错误契约，以及

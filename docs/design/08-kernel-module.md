@@ -789,6 +789,17 @@ trig/H2D 全部删除。同步返回。
   `kernel.cuda_real_matrix`）。一次整套 suite 中该 gate 因自身保护
   “GPU is busy: gpu 1 pid …” 而失败（外部进程占用设备 1），与本次改动无关，
   idle 重跑即通过。
+  **温度 0 的 guard 边界（2026-11-09）**：设备尾的正确性完全压在 `Sampler::greedy()`
+  一个谓词上——温度 0 **且** `penalty_last_n == 0` **且** `logit_bias` 为空。温度 0
+  但带 repetition penalty 或 logit bias 的请求**不是** greedy：它必须走 host 路径，
+  否则设备 argmax 会静默产出 sampler 不会选的 token，而所有流比较仍然自洽。
+  `check_single_sequence_paths` 现在钉住这两条边界：**温度 0 + penalty**
+  （`penalty_last_n = 8`、`penalty_repeat = 2.0`）与**温度 0 + logit bias**
+  （对 plain greedy 的首 token 加 −1e4）都必须 **0 个 group 步、5 个串行步**，且流与
+  串行 `generate()` 相同；同时各自与 plain greedy 的流**不同**（penalty 确实让采样
+  结果偏离、bias 翻转首 token），所以“sampler 忽略该词项”这种失败也会被抓到。两条
+  边界都因 temperature 0 而确定，因此可以拿串行 driver 当参照。无 kernel/模型改动，
+  suite 49/50（仅 baseline `kernel.cuda_real_matrix`）✓。
   **server 端到端 conformance 进 ctest（2026-11-09）**：`benchmark/harness/server_parity.py`
   此前只以 unit-test 形式挂在 `benchmark.server-parity`（不加载模型、不起 server），
   端到端模式是手工跑的，所以 focus 的 greedy parity 在**部署的 HTTP 层**没有门。
