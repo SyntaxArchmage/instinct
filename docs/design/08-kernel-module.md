@@ -595,6 +595,16 @@ trig/H2D 全部删除。同步返回。
   说明**链这条杠杆已经用尽**：剩下 ~6.9 µs 基本是 12.3 MB partials 往返的流量加折叠，
   离 ~4-5 µs 的地板不远；再加 warp 只会摊薄流量而不再缩短等待。结论：combine 到此
   为止，除非改 partials 的字节数（例如把 partials 存成 f16 或合并 stats）。
+  **prefill 改成 4-warp block（2026-11-09）**：prefill 两个 launcher（tiled 与 rowwise）
+  都从 256-thread 改成 **128-thread**（`kPrefillWarpsPerBlock = 4`）：96 registers 下
+  128×96 = 12,288 让 **5 CTAs = 20 warps/SM**（256-thread 是 2 CTAs = 16）。但实测
+  （idle GPU 1，两轮 interleaved A/B）**只拿到 1.15%**：pinned 128/8192 4237.6/4236.5 →
+  **4188.0/4189.5 µs**，128/32768 16902 → 16717（-1.1%）、128/1024 538.9 → 518.2
+  （-3.9%）、32/512 143.1 → 139.0（-2.4%）、新增的 q_len=1/8192（串行 decode 形状，
+  共用同一个 launcher）4435.3 → 4375.2/4376.4（-1.3%）。也就是说 16 → 20 warps 只换来
+  1%：prefill 这一行**不是 resident warps 受限**——它是 1536× 的 L1/L2 重复读、已被
+  cache 与每 warp 的串行链决定，plan 的“25% 占用率提升”模型不成立。全部行都略降、
+  没有一行回退，所以按“严格 Pareto 改善”保留。
   **prefill 的 2-row query tile（2026-11-09）**：`attention_kernel` 原本一个 warp 管
   一个 (query row, head)，每行都把整段 K/V 重读一遍。新 kernel 让一个 warp 管
   `kPrefillRows` 行连续的 query（同一 head）：每个 key 的 K/V 只 load 一次，喂给因果

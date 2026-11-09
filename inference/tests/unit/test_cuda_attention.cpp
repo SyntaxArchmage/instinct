@@ -747,7 +747,10 @@ int main() {
         }
         // Prefill chunks: 128-token chunks (the server default) against the
         // key prefixes a long prompt actually reaches.
-        const int prefill_cases[][2] = {{32, 512}, {128, 1024}, {128, 8192}, {128, 32768}};
+        // The last row is the serial single-token decode shape: it shares the
+        // prefill launcher, so the block-width change must not regress it.
+        const int prefill_cases[][2] = {{32, 512},  {128, 1024}, {128, 8192},
+                                        {128, 32768}, {1, 8192}};
         for (const auto& entry : prefill_cases) {
             time_attention_prefill(entry[0], entry[1]);
         }

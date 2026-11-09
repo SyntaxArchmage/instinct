@@ -271,6 +271,15 @@ __device__ __forceinline__ void attend_head(const float* q, const float* k,
 // the row-at-a-time kernel keeps the shallow rows.
 constexpr int kPrefillRows = 2;
 constexpr int kPrefillTileMinWarps = 768;
+// Prefill block shape. The prefill kernels are register-bound at 96, so a
+// 128-thread block puts five CTAs (20 warps/SM) on the SM against the 256-thread
+// launch's two (16). Measured, that occupancy gain is worth only ~1%: the row is
+// not resident-warp limited. Every prefill row and the serial q_len=1 shape
+// that shares the launcher still improve slightly, so the narrower block stays.
+constexpr int kPrefillWarpsPerBlock = 4;
+constexpr int prefill_block_count(int warps) {
+    return (warps + kPrefillWarpsPerBlock - 1) / kPrefillWarpsPerBlock;
+}
 
 // Row-at-a-time prefill: one warp per (query row, head), the shape the tiled
 // kernel replaces where the grid can afford the tile.
@@ -282,7 +291,8 @@ __global__ void attention_rowwise_kernel(const float* __restrict__ q,
                                          float* __restrict__ out) {
     constexpr int kHeadDim = Values * 32;
     const int warp = threadIdx.x >> 5;
-    const long long warp_id = static_cast<long long>(blockIdx.x) * kMaxWarps + warp;
+    const long long warp_id =
+        static_cast<long long>(blockIdx.x) * kPrefillWarpsPerBlock + warp;
     if (warp_id >= static_cast<long long>(q_len) * heads) return;
     const int t = static_cast<int>(warp_id / heads);
     const int h = static_cast<int>(warp_id % heads);
@@ -302,7 +312,8 @@ __global__ void attention_kernel(const float* __restrict__ q,
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int tiles = (q_len + Rows - 1) / Rows;
-    const long long warp_id = static_cast<long long>(blockIdx.x) * kMaxWarps + warp;
+    const long long warp_id =
+        static_cast<long long>(blockIdx.x) * kPrefillWarpsPerBlock + warp;
     if (warp_id >= static_cast<long long>(tiles) * heads) return;
     const int tile = static_cast<int>(warp_id / heads);
     const int h = static_cast<int>(warp_id % heads);
@@ -679,7 +690,7 @@ using AttentionLauncher = void (*)(const float*, const float*, const float*, int
 template <int Values, int Rows = kPrefillRows>
 void launch_attention(const float* q, const float* k, const float* v, int q_len,
                       int kv_len, int heads, int kv_heads, float* out, int blocks) {
-    attention_kernel<Values, Rows><<<blocks, kMaxBlockThreads>>>(
+    attention_kernel<Values, Rows><<<blocks, 32 * kPrefillWarpsPerBlock>>>(
         q, k, v, q_len, kv_len, heads, kv_heads, out);
 }
 
@@ -687,7 +698,7 @@ template <int Values>
 void launch_attention_rowwise(const float* q, const float* k, const float* v,
                               int q_len, int kv_len, int heads, int kv_heads,
                               float* out, int blocks) {
-    attention_rowwise_kernel<Values><<<blocks, kMaxBlockThreads>>>(
+    attention_rowwise_kernel<Values><<<blocks, 32 * kPrefillWarpsPerBlock>>>(
         q, k, v, q_len, kv_len, heads, kv_heads, out);
 }
 
@@ -772,12 +783,12 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
     if (rowwise_warps > 0x7fffffffLL) return Status::Error;
     if (tiled_warps >= kPrefillTileMinWarps) {
         kLaunchers[values - 1](q, k, v, q_len, kv_len, heads, kv_heads, out,
-                               warp_block_count(static_cast<int>(tiled_warps)));
+                               prefill_block_count(
+                                   static_cast<int>(tiled_warps)));
     } else {
-        kRowwiseLaunchers[values - 1](q, k, v, q_len, kv_len, heads, kv_heads,
-                                      out,
-                                      warp_block_count(static_cast<int>(
-                                          rowwise_warps)));
+        kRowwiseLaunchers[values - 1](
+            q, k, v, q_len, kv_len, heads, kv_heads, out,
+            prefill_block_count(static_cast<int>(rowwise_warps)));
     }
     return finish_launch();
 }
@@ -795,7 +806,7 @@ Status attention_rows(const float* q, const float* k, const float* v, int q_len,
     const long long warps = static_cast<long long>(q_len) * heads;
     if (warps > 0x7fffffffLL) return Status::Error;
     kRowwiseLaunchers[values - 1](q, k, v, q_len, kv_len, heads, kv_heads, out,
-                                  warp_block_count(static_cast<int>(warps)));
+                                  prefill_block_count(static_cast<int>(warps)));
     return finish_launch();
 }
 
