@@ -122,6 +122,27 @@ private:
     GroupTrace* trace_;
 };
 
+// The model's layer split, which is also a decode step's group-call count: one
+// group GDN call per GDN layer and one group attention call per full-attention
+// layer, whatever the group width.
+struct LayerSplit {
+    int gdn = 0;
+    int attention = 0;
+};
+
+LayerSplit layer_split(const instinct::models::qwen38::Config& config) {
+    const std::uint32_t main_layers =
+        instinct::models::qwen38::main_layer_count(config);
+    LayerSplit split;
+    for (std::uint32_t layer = 0; layer < main_layers; ++layer) {
+        if (instinct::models::qwen38::is_full_attention_layer(config, layer)) {
+            ++split.attention;
+        }
+    }
+    split.gdn = static_cast<int>(main_layers) - split.attention;
+    return split;
+}
+
 // The deployed c=2/4/8 path end to end: the scheduler builds the per-session
 // state pointers, pasts and scratch that decode_batch consumes, so an ordering
 // or bookkeeping mistake there would pass every model-level gate. Every
@@ -139,22 +160,9 @@ void check_interleaved_streams(
     constexpr int kNewTokens = 12;
     constexpr int kRounds = 400;
     std::string error;
-    // The step's group-core call count is the model's layer split: one group
-    // GDN call per GDN layer and one group attention call per full-attention
-    // layer, whatever the group width.
-    const instinct::models::qwen38::Config& config = model.config();
-    const std::uint32_t main_layers =
-        instinct::models::qwen38::main_layer_count(config);
-    int expected_attention_layers = 0;
-    for (std::uint32_t layer = 0; layer < main_layers; ++layer) {
-        if (instinct::models::qwen38::is_full_attention_layer(config, layer)) {
-            ++expected_attention_layers;
-        }
-    }
-    const int expected_gdn_layers =
-        static_cast<int>(main_layers) - expected_attention_layers;
-    CHECK(expected_attention_layers > 0);
-    CHECK(expected_gdn_layers > 0);
+    const LayerSplit split = layer_split(model.config());
+    CHECK(split.attention > 0);
+    CHECK(split.gdn > 0);
     for (const int concurrency : {2, 4, 8}) {
         const int block_count = 8 * concurrency;
         std::vector<std::vector<std::int32_t>> prompts(
@@ -289,8 +297,8 @@ void check_interleaved_streams(
         for (const GroupTrace::Step& step : trace.steps) {
             if (!step.group) continue;
             ++group_steps;
-            CHECK(step.gdn_calls == expected_gdn_layers);
-            CHECK(step.attention_calls == expected_attention_layers);
+            CHECK(step.gdn_calls == split.gdn);
+            CHECK(step.attention_calls == split.attention);
             observed_gdn = step.gdn_calls;
             observed_attention = step.attention_calls;
         }
@@ -309,6 +317,93 @@ void check_interleaved_streams(
         for (const int width : full_window) CHECK(width == concurrency);
         CHECK(manager.free_blocks() == block_count);
     }
+}
+
+// The B=1 side of the same seam, pinned by the group-call counters. Two routes
+// serve a single sequence by design: the shipped default driver (max_batch 1)
+// runs Session::decode_pending's serial path -- no group call at all, so the
+// batch scratch never ticks -- while a batch driver (max_batch > 1) with one
+// pending greedy session takes the device argmax tail,
+// decode_batch_argmax(1), which does run both group cores once per layer. The
+// two produce the same stream as the serial driver, so only the counters can
+// tell a regression that routed the default path through decode_batch.
+void check_single_sequence_paths(
+    const instinct::models::qwen38::cuda::DeviceModel& model) {
+    constexpr int kChunk = 4;
+    constexpr int kBlockTokens = 16;
+    constexpr int kNewTokens = 6;
+    constexpr int kRounds = 200;
+    const LayerSplit split = layer_split(model.config());
+    std::string error;
+    const std::vector<std::int32_t> prompt = {2100, 2110, 2120, 2130};
+    const auto run_single = [&](int max_batch, const char* label,
+                                bool expect_group) {
+        instinct::frontend::GenerateRequest request{
+            prompt.data(), static_cast<int>(prompt.size()), kNewTokens, -1,
+            instinct::frontend::kGreedySampling};
+        request.prefill_chunk = kChunk;
+        const auto serial = instinct::frontend::generate(model, request, &error);
+        if (!serial) {
+            throw std::runtime_error("single-sequence reference: " + error);
+        }
+        GroupTrace trace;
+        RecordingDeviceModel recording(model, &trace);
+        instinct::scheduler::BlockManager manager(kBlockTokens, 8);
+        instinct::scheduler::AdmissionLimits limits;
+        limits.max_sequences = 1;
+        limits.min_decode_headroom = kNewTokens + 1;
+        instinct::scheduler::Scheduler scheduler(&manager, kChunk, limits);
+        instinct::frontend::InterleavedSessions<RecordingDeviceModel> driver(
+            recording, &scheduler, {}, {}, {}, max_batch);
+        const auto id = driver.submit(request, &error);
+        if (!id) throw std::runtime_error("single-sequence submit: " + error);
+        std::vector<instinct::frontend::InterleavedResult> finished;
+        for (int rounds = 0; driver.active() > 0 && rounds < kRounds; ++rounds) {
+            const auto event = driver.run(&finished, &error);
+            if (event == instinct::frontend::InterleavedEvent::Failed) {
+                throw std::runtime_error("single-sequence run: " + error);
+            }
+            if (event == instinct::frontend::InterleavedEvent::Idle) break;
+        }
+        CHECK(driver.active() == 0);
+        CHECK(finished.size() == 1);
+        CHECK(finished.front().results.size() == 1);
+        const std::vector<std::int32_t>& stream =
+            finished.front().results.front().tokens;
+        int group_steps = 0;
+        int serial_steps = 0;
+        for (const GroupTrace::Step& step : trace.steps) {
+            if (step.prefill) continue;
+            if (!step.group) {
+                ++serial_steps;
+                continue;
+            }
+            ++group_steps;
+            CHECK(step.batch == 1);
+            CHECK(step.gdn_calls == split.gdn);
+            CHECK(step.attention_calls == split.attention);
+        }
+        if (expect_group) {
+            // The device tail: one group call per decode step, never the
+            // serial entry, so the host never sees a logits row.
+            CHECK(group_steps > 0);
+            CHECK(serial_steps == 0);
+        } else {
+            // The serial fast path: no group call at all, so both counters
+            // stay at zero and no batch row copy is paid.
+            CHECK(serial_steps > 0);
+            CHECK(group_steps == 0);
+        }
+        CHECK(stream == serial->tokens);
+        std::printf(
+            "single sequence %-24s: %zu tokens, %d group steps (batch 1, "
+            "%d GDN + %d attention calls each), %d serial steps, %s\n",
+            label, stream.size(), group_steps, split.gdn, split.attention,
+            serial_steps,
+            stream == serial->tokens ? "matches serial" : "DIVERGED");
+    };
+    run_single(1, "serial path (max_batch 1)", false);
+    run_single(2, "argmax tail (max_batch 2)", true);
 }
 
 void check_real_model() {
@@ -498,6 +593,7 @@ void check_real_model() {
     // Batched decode: every row must reproduce the single-sequence logits
     // bitwise. The cases cover the group cores below split depth, a mixed group
     // crossing it, and the full 8-wide decode tile.
+    const LayerSplit split = layer_split(device_model->config());
     const auto check_batch_decode =
         [&](const std::vector<std::vector<std::int32_t>>& prompts,
             const char* label) {
@@ -548,6 +644,11 @@ void check_real_model() {
             CHECK(device_model->decode_batch(
                 batch_tokens.data(), count, state_ptrs.data(), &batch_scratch,
                 batch_logits.data(), &error));
+            // The batch entry runs both group cores once per layer whatever the
+            // width (batch 1 included), which is the other side of the B=1
+            // invariant: the serial path must skip these calls entirely.
+            CHECK(batch_scratch.gdn_group_calls == split.gdn);
+            CHECK(batch_scratch.attention_group_calls == split.attention);
             for (int index = 0; index < count; ++index) {
                 const auto begin = batch_logits.begin() + index * vocab;
                 const std::vector<float> actual(begin, begin + vocab);
@@ -576,6 +677,8 @@ void check_real_model() {
             CHECK(device_model->decode_batch_argmax(
                 batch_tokens.data(), count, argmax_ptrs.data(), &batch_scratch,
                 argmax_ids.data(), &error));
+            CHECK(batch_scratch.gdn_group_calls == split.gdn);
+            CHECK(batch_scratch.attention_group_calls == split.attention);
             for (int index = 0; index < count; ++index) {
                 const int first = instinct::test::argmax(
                     ref_logits[static_cast<std::size_t>(index)]);
@@ -625,6 +728,9 @@ void check_real_model() {
     // The composed deployed path: the scheduler's interleaved sessions over the
     // group cores at c=2/4/8.
     check_interleaved_streams(*device_model);
+    // The B=1 side: which entry a single sequence takes, pinned by the
+    // group-call counters.
+    check_single_sequence_paths(*device_model);
 }
 }  // namespace
 

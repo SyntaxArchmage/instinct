@@ -91,7 +91,10 @@ benchmark）已完成；本 loop 进入
      形成后、首个 session 结束前每一步恰为 c，每 session 逐 token 等于串行参照；宽度
      序列的 ramp/plateau/drain 三段都打出来，未发现 fault）；两个 core 的 per-step
      组调用计数也已断言（`DeviceBatchState` 的 `gdn_group_calls`/`attention_group_calls`，
-     27B 每步 48 GDN + 16 attention，逐序列回退读 0 或 batch×层数、都不等于层数），见 08 §10 与 16；server 端到端 conformance
+     27B 每步 48 GDN + 16 attention，逐序列回退读 0 或 batch×层数、都不等于层数）；
+     B=1 的两条部署路径也已断言（默认 driver 的串行 decode = 0 group calls，batch
+     driver 的单会话 = `decode_batch_argmax(1)` 每步 48/16、batch 1，两侧流都等于
+     串行参照），见 08 §10 与 16；server 端到端 conformance
      也进了 ctest（`benchmark.server-parity-e2e`，跑被测 build 树的 server/CLI，短预算
      43–47 s，无模型时 exit 77 跳过），见 08 §10 与 16；wqkv/z 两臂
      pair 已定价（bench 尚无计时行、两臂 out_dim 不同需 per-block arm select，预期收益

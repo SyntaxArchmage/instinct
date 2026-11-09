@@ -761,6 +761,18 @@ trig/H2D 全部删除。同步返回。
   启动变化，故时间行与 readout 均未重跑。观察：一次整套 suite 里 server conformance
   entry 曾在设备 1 被外部 ~17 GB 模型进程占用的窗口内失败；同一 entry 单独跑与第二次
   整套运行在 idle 设备上都通过（~45 s），按污染记录，未改其断言。
+  **B=1 的两条部署路径（2026-11-09）**：同一组计数器也把“单序列”的两条路径变可观测。
+  shipped 默认 driver（`max_batch = 1`，即 `max_concurrency 1`）对单序列走
+  `Session::decode_pending` 的**串行** `decode`：**0 GDN / 0 attention group calls**，
+  batch scratch 一次都不 tick；而 batch driver（`max_batch > 1`）遇到单个 pending 的
+  greedy session 时走 `decode_batch_argmax(1)`（设备端 argmax 尾巴，省掉 1 MB logits
+  的 D2H 与 host 扫描），于是**每步仍是 48/16、batch = 1**。两条路径的 token 流都与
+  串行 `generate()` 逐 token 相同，所以只有计数器能发现“把默认路径改回 decode_batch”
+  这类回归。新用例 `check_single_sequence_paths` 断言两端（串行侧 0 个 group 步、5 个
+  串行步；batch driver 侧 5 个 group 步 × batch 1 × 48/16、0 串行步，两侧流都等于串行
+  参照），`check_batch_decode` 的每个宽度（含 batch 1）也断言 48/16 且 logits 仍
+  bitwise。纯观测、无 kernel/模型改动，suite 49/50（仅 baseline
+  `kernel.cuda_real_matrix`）✓。
   **server 端到端 conformance 进 ctest（2026-11-09）**：`benchmark/harness/server_parity.py`
   此前只以 unit-test 形式挂在 `benchmark.server-parity`（不加载模型、不起 server），
   端到端模式是手工跑的，所以 focus 的 greedy parity 在**部署的 HTTP 层**没有门。

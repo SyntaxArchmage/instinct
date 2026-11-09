@@ -788,7 +788,13 @@ ramp 与右侧 drain 的收窄分别来自“每轮一个 prefill chunk”和 se
 per-sequence block”这一被 focus 消除的结构会产出相同的 logits/宽度/流而通过全部门。
 `DeviceBatchState` 现在带 `gdn_group_calls`/`attention_group_calls`：每个 step 清零、
 每层 core 成功后 +1，组合用例对每一个 batch step 断言其等于模型的层拆分
-（27B：48 GDN + 16 attention）；纯观测、无 kernel 变化。同一 seam 的**部署 HTTP
+（27B：48 GDN + 16 attention）；纯观测、无 kernel 变化。**B=1 的两条路径**
+  （2026-11-09）：同一组计数器把“单序列”也变可观测——shipped 默认 driver
+  （`max_batch = 1`，即 `max_concurrency 1`）走 `Session::decode_pending` 的串行
+  `decode`（0 group calls，不付 batch 行拷贝），而 batch driver（`max_batch > 1`）对
+  单个 pending 的 greedy session 走 `decode_batch_argmax(1)`（每步 48/16、batch = 1，
+  设备端 argmax 省掉 logits D2H）；两者流都与 `generate()` 逐 token 相同，所以只有
+  计数器能发现默认路径被改回 `decode_batch` 的回归。同一 seam 的**部署 HTTP
 层**现在也有门：顶层 ctest 的 `benchmark.server-parity-e2e` 用被测 build 树的
 server/CLI 跑 `server_parity.py` 的完整一致性门（server-vs-CLI greedy 流 JSON/SSE、
 prompt-cache 记账、stop/EOS、group sampling、logit processor、HTTP 错误契约，以及
