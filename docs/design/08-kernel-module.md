@@ -595,6 +595,23 @@ trig/H2D 全部删除。同步返回。
   说明**链这条杠杆已经用尽**：剩下 ~6.9 µs 基本是 12.3 MB partials 往返的流量加折叠，
   离 ~4-5 µs 的地板不远；再加 warp 只会摊薄流量而不再缩短等待。结论：combine 到此
   为止，除非改 partials 的字节数（例如把 partials 存成 f16 或合并 stats）。
+  **C=2 chunked scan 落地（2026-11-09）**：`scan_pairs` 在守卫
+  `kResident && cached && tokens > 1`（恰为 27B 形状的 resident 路径）下把两个 token
+  当作一个 chunk：每个 lane 一次算出 8 个 partial（`S₀ᵀk_0`、`S₀ᵀk_1`、`k_0·k_1`、
+  `S₀ᵀq_0`、`S₀ᵀq_1`、`k_0·q_0`、`k_0·q_1`、`k_1·q_1`），**共用一次 `__syncthreads`**
+  后再 8 次 `sum4`，然后闭式代换 `g_0 = b_0`、`g_1 = b_1 − β_1·a·g_0`（C=2 没有矩阵求解）、
+  写两个 out、并按 `S_2 = P_2(S₀ + k_0g_0ᵀ + k_1g_1ᵀ)` 推进 resident cells——**每两个
+  token 一对 barrier**，对照 serial 的每 token 两个。奇数尾 token 走原 serial 单步；
+  非 resident、非 cached 与全部小形状**仍走原 serial 循环且逐字节不变**（`test_cuda_gdn_step`
+  的包络表五形状数字与 `091698f` 完全一致）。实测（idle GPU 1，三次运行）：**128 tokens
+  156.5-156.8 → 131.9-132.0 µs（-15.8%）**、**32 tokens 41.1-41.3 → 35.5-35.6（-13.8%）**、
+  one-token 行 15.8 / 4.7 不动（走 batch 路径）。27B 形状的包络从 serial 的
+  state 6.45e-02 / out 7.94e-03 移到 5.66e-02 / 9.28e-03（同量级，符合"改变结合顺序"的
+  预期）。**绑定的 greedy 门通过**：`models.cuda_real_model`（device-vs-CPU 贪心生成 +
+  batch-vs-single 逐位 decode）与 `models.cuda_real_gdn` 全绿，全量 27B suite 48/49
+  （唯一失败仍是既有 Q5_K `ssm_out`）。C=4/C=8 的扩展仍按记录中的顺序（先小形状包络、
+  再 greedy 门）。
+
   **chunked WY 形式的代数（2026-11-09，以可执行参考先行验证）**：四轮都卡在"代数没写下来"，
   这轮把它写成可执行代码并验证：单 head、C 个 token，令 P_t 为累计 decay（P_0 = 1）、
   v̂_t = v_t/P_t，则归一化状态 Ŝ_t = S_t/P_t 服从**去 decay 的** delta rule
