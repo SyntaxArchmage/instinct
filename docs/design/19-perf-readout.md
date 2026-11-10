@@ -504,23 +504,28 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   **1973.2/1892.6/1855.8/1709.4 t/s**、decode **72.71/72.60/71.91/66.99
   t/s**（`benchmark/results/llama-bench-{prefill,decode}-20261110.json`，
   gitignored）；README 表格给出 ratio，roofline 常量与推导见 20 §1。batch
-  tier（32 prompt / 32 new，cache off，`max_concurrency=8`）c=2/4/8 的两次
-  matrix 中位数为 **2.76/3.20/4.28 req/s**；llama-server（`-np N`，同 f16/FA
-  配置，三次 burst 中位数）为 **2.79/3.85/4.18 req/s**；artifact
+  tier（32 prompt / 32 new，cache off，`max_concurrency=8`）：c=1 的 matched
+  server 端到端 wall 为 instinct 0.529 s / llama 0.565 s（aggregate
+  60.5/56.6 tok/s，1.07×）；c=2/4/8 的两次 matrix 中位数为
+  **2.76/3.20/4.28 req/s**，llama-server（`-np N`，同 f16/FA 配置，三次
+  burst 中位数）为 **2.79/3.85/4.18 req/s**；artifact
   `benchmark/results/readout/server_*_generate-burst-*.json` 与
   `benchmark/results/llama-batch-20261110-run{1,2,3}.json`（gitignored）。
   c=4 是唯一明显落后的 batch 档（`N × serial / burst` 1.72× vs llama
   2.16×）；32-token burst 的 total ≤ 64，splits 4 / pair warps ≤ 384 仍在
   pair 门（≥768）以下，因此 split attention 只能是 candidate，要 `deep`/
-  `deep-8k` 才能观察。本次 run 未 accept 进 committed B0 baseline；B0 仍是
-  10-29 的两轮 clean run。
+  `deep-8k` 才能观察。注意 c=1 aggregate 含 prefill + 31 decode steps，
+  低于上面的 decode rate；旧 57.1 就是这个 c=1 aggregate，旧 1.26× 是
+  aggregate 对 decode-rate 的混比。本次 run 未 accept 进 committed B0
+  baseline；B0 仍是 10-29 的两轮 clean run。
 - **2026-11-10 recipe 变更与 parity 状态**：旧的 11-08/11-09 表用 llama
   f32 KV/no-FA parity recipe；pinned build 的 `llama-bench` 已拒绝 `f32` KV，
   `llama-server` 在 4K 上触发 CUDA illegal instruction（见
   [`benchmark/README.md`](../../benchmark/README.md) 的 server_compare 节），
-  因此本表改用 llama.cpp 标准配置。旧 57.1 t/s 来自 llama-server 32/32
-  f32/no-FA，新 ~72 t/s 来自 llama-bench f16/FA；recipe、harness（warm bench
-  vs server）与 build 口径同时变化，跨 recipe 不可直接比。parity 状态：
+  因此本表改用 llama.cpp 标准配置。旧 57.1 tok/s 是 llama-server 32/32
+  f32/no-FA 的 c=1 aggregate，新 ~72 t/s 来自 llama-bench f16/FA（decode
+  rate）；recipe、harness（warm bench vs server）与 metric 口径同时变化，
+  跨 recipe 不可直接比。parity 状态：
   `server-64`、`logits-4` pass；CPU engine 对 llama 的 128-token greedy
   16-token 流 16/16 MATCH；CUDA 在第二个 token 翻转一个 near-tie（llama
   top-1 margin 0.112、CPU 0.083、CUDA 0.090），`logits-128` 有 411 个元素

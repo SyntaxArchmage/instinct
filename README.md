@@ -35,18 +35,25 @@ and 48% at 32K. Prefill remains the serving-ceiling bottleneck.
 
 32 prompt tokens / 32 new tokens per request, N requests released at once,
 prompt cache off. instinct uses the `batch` tier (group forward,
-`max_concurrency=8`, medians of two matrix runs); llama.cpp uses
-`llama-server -np N` with the same f16-KV/FA-on setup (medians of three
-bursts).
+`max_concurrency=8`, medians of two matrix runs; c=1 from the matched server
+run); llama.cpp uses `llama-server -np N` with the same f16-KV/FA-on setup
+(medians of three bursts; c=1 from the matched server run). Aggregate =
+N × 32 / end-to-end request wall, so it includes prefill and is lower than the
+decode-rate columns above.
 
-| Concurrency | llama.cpp | instinct | Ratio |
-|---|---|---|---|
-| c=2 | 89.3 tok/s | 88.3 tok/s | 0.99× |
-| c=4 | 123.2 tok/s | 102.2 tok/s | 0.83× |
-| c=8 | 133.7 tok/s | 137.0 tok/s | 1.02× |
+| Concurrency | llama.cpp | instinct | Ratio | per-request wall (llama / instinct) |
+|---|---|---|---|---|
+| c=1 | 56.6 tok/s (1.77 req/s) | 60.5 tok/s (1.89 req/s) | 1.07× | 0.565 / 0.529 s |
+| c=2 | 89.3 tok/s (2.79 req/s) | 88.3 tok/s (2.76 req/s) | 0.99× | 0.708 / 0.724 s |
+| c=4 | 123.2 tok/s (3.85 req/s) | 102.2 tok/s (3.20 req/s) | 0.83× | 1.037 / 1.238 s |
+| c=8 | 133.7 tok/s (4.18 req/s) | 137.0 tok/s (4.28 req/s) | 1.02× | 1.893 / 1.811 s |
 
-Batched aggregate is at parity except at c=4, where instinct leaves the only
-clear gap ([19](docs/design/19-perf-readout.md)).
+c=1/c=2/c=8 are at or slightly above parity; c=4 is the only clear gap
+([19](docs/design/19-perf-readout.md)). At c=1 the same 32/32 request measures
+prefill 382.6/257.6 t/s and decode 70.4/70.2 t/s. The old table's
+"single-request decode 57.1" was this c=1 aggregate, not a decode rate;
+comparing it with instinct's decode rate is one reason the old 1.26× was not
+like-for-like.
 
 ### Notes
 
