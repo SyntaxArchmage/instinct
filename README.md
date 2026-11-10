@@ -7,27 +7,54 @@ Status: MVP milestone in progress. Design decisions live in [`docs/design/`](doc
 
 ## Performance
 
-One Qwen3.8-27B Q4_0 model (16 GiB) on a single H800 PCIe 80 GB, greedy, prompt cache
-off. The llama.cpp column is the matched run recorded in
-[`docs/design/19-perf-readout.md`](docs/design/19-perf-readout.md) (2026-11-08,
-`-fa off -ctk f32 -ctv f32 -b/-ub 128 --cache-ram 0`); the instinct column was
-re-measured on the current tree (2026-11-09) with the same recipe.
+One Qwen3.8-27B Q4_0 model (16 GiB) on a single H800 PCIe 80 GB, measured from
+`51db317`, greedy, prompt cache off. All ratios are instinct / llama.cpp. Full
+recipe, artifacts, and caveats:
+[`docs/design/19-perf-readout.md`](docs/design/19-perf-readout.md).
 
-| Workload | llama.cpp | instinct | instinct / llama.cpp |
+### Single request
+
+instinct numbers are the readout suite's standard tier (cold-process medians).
+llama.cpp numbers are `llama-bench` averages on the pinned `fa3645fe` build
+with its standard CUDA configuration (`-fa on -ctk f16 -ctv f16 -b/-ub 128`);
+llama.cpp uses a synthetic prompt of the same length, instinct token IDs
+`1..N`.
+
+| Prompt | Prefill llama.cpp | Prefill instinct | Ratio | Decode llama.cpp | Decode instinct | Ratio |
+|---|---|---|---|---|---|---|
+| 128 | 1973.2 t/s | 422.8 t/s | 0.21× | 72.7 t/s | 70.1 t/s | 0.96× |
+| 1K | 1892.6 t/s | 411.3 t/s | 0.22× | 72.6 t/s | 68.7 t/s | 0.95× |
+| 4K | 1855.8 t/s | 391.4 t/s | 0.21× | 71.9 t/s | 66.1 t/s | 0.92× |
+| 32K | 1709.4 t/s | 280.6 t/s | 0.16× | 67.0 t/s | 53.0 t/s | 0.79× |
+
+Decode is weight-bandwidth bound: ~111 t/s at 16 GiB and ~1.9 TB/s
+([20](docs/design/20-serving-ceiling.md)); instinct reaches 63% at 128 tokens
+and 48% at 32K. Prefill remains the serving-ceiling bottleneck.
+
+### Batched serving
+
+32 prompt tokens / 32 new tokens per request, N requests released at once,
+prompt cache off. instinct uses the `batch` tier (group forward,
+`max_concurrency=8`, medians of two matrix runs); llama.cpp uses
+`llama-server -np N` with the same f16-KV/FA-on setup (medians of three
+bursts).
+
+| Concurrency | llama.cpp | instinct | Ratio |
 |---|---|---|---|
-| Single-request decode | 57.1 t/s | **72.0 t/s** | **1.26×** |
-| Batched c=2 (32 prompt / 32 new) | 83.3 tok/s (2.60 req/s) | **85.1 tok/s** (2.66 req/s) | **1.02×** |
-| Batched c=4 | 107.2 tok/s (3.35 req/s) | **99.2 tok/s** (3.10 req/s) | **0.93×** |
-| Batched c=8 | 121.2 tok/s (3.79 req/s) | **127.0 tok/s** (3.97 req/s) | **1.05×** |
-| Prefill 1K | 1485 t/s | ~371 t/s | ~0.25× |
-| Prefill 4K | 1760 t/s | ~332 t/s | ~0.19× |
-| Prefill 32K | 1708 t/s | ~192 t/s | ~0.11× |
+| c=2 | 89.3 tok/s | 88.3 tok/s | 0.99× |
+| c=4 | 123.2 tok/s | 102.2 tok/s | 0.83× |
+| c=8 | 133.7 tok/s | 137.0 tok/s | 1.02× |
 
-The batched rows are aggregate output tokens per second over one burst of N
-requests (`aggregate = req/s × 32`); per-request wall time at c=2/4/8 is
-0.75/1.29/2.02 s. The prefill rows are the matched run in
-[`docs/design/20-serving-ceiling.md`](docs/design/20-serving-ceiling.md) §4
-(instinct 32K ≈ 191.6 t/s; the 1K/4K instinct values follow from the recorded
-4.0×/5.3×/8.9× ratios). Batched decode is now at parity with llama.cpp
-(0.93–1.05×); single-request decode is 1.26× llama.cpp; prefill is still
-4–9× behind and is the current serving-ceiling bottleneck.
+Batched aggregate is at parity except at c=4, where instinct leaves the only
+clear gap ([19](docs/design/19-perf-readout.md)).
+
+### Notes
+
+llama.cpp runs f16 KV while instinct runs f32 KV, so the long-context decode
+gap includes KV bandwidth. The 2026-11-08 table used llama.cpp's f32-KV/no-FA
+parity recipe on llama-server; the pinned build can no longer run that recipe
+at 4K, so this readout uses llama.cpp's standard CUDA configuration. Throughput
+only: CUDA currently flips a near-tie at 128 tokens and `logits-128` is red;
+parity details and the recipe change are in
+[19](docs/design/19-perf-readout.md) and
+[`benchmark/README.md`](benchmark/README.md).

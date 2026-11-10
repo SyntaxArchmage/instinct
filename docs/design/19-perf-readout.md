@@ -493,15 +493,54 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   不含两侧单请求 prefill 的 ~2.5× 差距，所以跨引擎的裸 req/s 比（~47%）不能读成
   调度收益。未决：speedup 的阈值、以及 llama 侧同一 burst 的波动是 slot 争用还是
   测量噪声，需要重复与 `-np` 扫描才能回答。
-- **instinct 复测（2026-11-09，当前 tree，GPU 0）**：single-request decode
-  **72.0 t/s**、prefill 339.2 t/s；batch tier c=2/4/8 burst **2.66/3.10/3.97
-  req/s**（aggregate 85.1/99.2/127.0 tok/s，`aggregate = req/s × 32`），decode
-  72.3–72.6 t/s、prefill 346.7–348.1 t/s。对照同 recipe 的 llama.cpp aggregate
-  83.3/107.2/121.2 tok/s，instinct 现在是 **1.02×/0.93×/1.05×**（batched decode
-  基本持平，c=4 略低）；single-request 72.0 vs 57.1 = **1.26×**。prefill 仍是
-  llama 的 ~0.19–0.25×（4–9× slower，见 20 §4 的 matched run）。
+- **2026-11-10 readout（HEAD `51db317`，GPU 0，Qwen3.8-27B Q4_0，cold process）**：
+  standard tier 中位数 prefill **422.8/411.3/391.4/280.6 t/s**、decode
+  **70.14/68.70/66.10/53.03 t/s**（ctx-128/1024/4096/32768；peak device
+  16.08/16.30/17.05/24.05 GiB），run 在
+  `benchmark/results/readout/20261110T152816Z-51db3171bf47-5aa693/run.json`
+  （gitignored，measuring host）。llama.cpp 同长度 prompt 的 `llama-bench`
+  读数（pinned `fa3645fe`，标准 CUDA 配置 `-fa on -ctk f16 -ctv f16
+  -b/-ub 128`，`avg_ts`，2 reps）为 prefill
+  **1973.2/1892.6/1855.8/1709.4 t/s**、decode **72.71/72.60/71.91/66.99
+  t/s**（`benchmark/results/llama-bench-{prefill,decode}-20261110.json`，
+  gitignored）；README 表格给出 ratio，roofline 常量与推导见 20 §1。batch
+  tier（32 prompt / 32 new，cache off，`max_concurrency=8`）c=2/4/8 的两次
+  matrix 中位数为 **2.76/3.20/4.28 req/s**；llama-server（`-np N`，同 f16/FA
+  配置，三次 burst 中位数）为 **2.79/3.85/4.18 req/s**；artifact
+  `benchmark/results/readout/server_*_generate-burst-*.json` 与
+  `benchmark/results/llama-batch-20261110-run{1,2,3}.json`（gitignored）。
+  c=4 是唯一明显落后的 batch 档（`N × serial / burst` 1.72× vs llama
+  2.16×）；32-token burst 的 total ≤ 64，splits 4 / pair warps ≤ 384 仍在
+  pair 门（≥768）以下，因此 split attention 只能是 candidate，要 `deep`/
+  `deep-8k` 才能观察。本次 run 未 accept 进 committed B0 baseline；B0 仍是
+  10-29 的两轮 clean run。
+- **2026-11-10 recipe 变更与 parity 状态**：旧的 11-08/11-09 表用 llama
+  f32 KV/no-FA parity recipe；pinned build 的 `llama-bench` 已拒绝 `f32` KV，
+  `llama-server` 在 4K 上触发 CUDA illegal instruction（见
+  [`benchmark/README.md`](../../benchmark/README.md) 的 server_compare 节），
+  因此本表改用 llama.cpp 标准配置。旧 57.1 t/s 来自 llama-server 32/32
+  f32/no-FA，新 ~72 t/s 来自 llama-bench f16/FA；recipe、harness（warm bench
+  vs server）与 build 口径同时变化，跨 recipe 不可直接比。parity 状态：
+  `server-64`、`logits-4` pass；CPU engine 对 llama 的 128-token greedy
+  16-token 流 16/16 MATCH；CUDA 在第二个 token 翻转一个 near-tie（llama
+  top-1 margin 0.112、CPU 0.083、CUDA 0.090），`logits-128` 有 411 个元素
+  超 atol=0.3（max_abs 0.448、top-1 与 top-10 一致、KL 2.9e-4），完整
+  artifact 在 `benchmark/results/readout/parity-20261110T-perfreadout.json`。
+  上一 commit `2b00343` 的同一 parity 为 pass（logits-128 max_abs 0.269、
+  generation MATCH）；drift 与 `c33d4c8`/`51db317` 的 association 改变一致，
+  按 [09 §6](09-benchmark-tool.md) 的 top-1 硬判据不是 token 流 regression。
+- `logits-128` 的 atol=0.3 在 2026-11-10 readout 上红（max_abs 0.448，
+  top-1/top-10 一致）；是重定 per-prompt tolerance baseline，还是先给
+  128-token 的 quad/full-tile 路径补一个对 CPU/serial 的直接 parity test？
+  后者能区分 association drift 与 kernel 缺陷；在定之前 gate 保持现状，
+  不放宽 suite。
+- `server_compare.py` 的默认 `--llama-kv f32 --llama-fa off` 在 pinned build
+  的 ≥4K GPU prompt 上不可用（f32 KV 被 `llama-bench` 拒绝；`llama-server`
+  崩溃）；是否把默认改成 f16/FA on，并把 `baseline/llama_cpp.sh` 的
+  `-ctk/-ctv f32` 一并改掉？这会改 compare 的默认语义与历史数字，需单独一轮。
 - **llama.cpp batching leverage（2026-11-08，27B Q4_0，32 prompt / 32 new，cache
-  off，`-np N`，`-fa off -ctk f32 -ctv f32 -b/-ub 128 --cache-ram 0`）**：
+  off，`-np N`，`-fa off -ctk f32 -ctv f32 -b/-ub 128 --cache-ram 0`；历史读数，
+  已被上面的 2026-11-10 标准 f16/FA readout 取代）**：
   n=1 单请求 57.1 tok/s；c=2/4/8 的 `speedup = N × serial / burst` 为
   **1.49/1.92/2.19×**，aggregate **83.3/107.2/121.2 tok/s**，per-session
   41.6/26.8/15.1 tok/s。同一 recipe 的 instinct batch tier 是
