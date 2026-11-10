@@ -219,6 +219,129 @@ __device__ __forceinline__ void scan_pairs(
     }
 }
 
+// The C=4 chunked delta rule, the resident cached path's outer step: a quad of
+// tokens is evaluated from the quad's carried state, so the block reduction runs
+// once per quad instead of once per token. With P_t = d_0 ... d_t (the cumulative
+// decay) and v-hat_t = v_t / P_t the normalised state obeys the decay-free delta
+// rule, so the quad solves one 4x4 unit-lower-triangular system in closed form:
+//   b_t = beta_t (v-hat_t - S0^T k_t);  g_0 = b_0;
+//   g_1 = b_1 - beta_1 a_01 g_0;
+//   g_2 = b_2 - beta_2 (a_02 g_0 + a_12 g_1);
+//   g_3 = b_3 - beta_3 (a_03 g_0 + a_13 g_1 + a_23 g_2);
+// with a_st = k_s . k_t, and then
+//   out_t = (P_t / sqrt(K)) (S0^T q_t + sum_{s<=t} (k_s . q_t) g_s),
+//   S_4   = P_3 (S0 + sum_t k_t g_t^T).
+// Folding q_t into the running cell value c_i = S0_i + sum_{s<=t} k_s,i g_s gives
+// out_t = (P_t / sqrt(K)) sum_i q_t,i c_i, so one per-cell pass produces the four
+// outputs and the new state together: ten reductions (the four S0^T k_t and the
+// six a_st) before it, four per-chunk output sums after it, and two barriers per
+// quad where C = 2 needed four. All arithmetic is derived from the same per-cell
+// sums as the serial path; only the association of the state advance differs.
+// Returns the number of tokens consumed (a multiple of four) so the caller hands
+// a 2/3-token remainder to scan_pairs and its serial tail.
+__device__ __forceinline__ int scan_quads(
+    float (&cells)[kCachedCells], std::size_t row_base, const float* q,
+    const float* k, const float* v, const float* gate,
+    const float* beta, int tokens, int heads, int head, int key_head, int begin,
+    int key_dim, int value_dim, int qk_stride, int v_stride, int out_stride,
+    float* out, int chunk, int column, int lane) {
+    // index 0..3: S0^T k_t; 4..9: a_01, a_02, a_03, a_12, a_13, a_23.
+    __shared__ float partials[10][kChunks][kColumns];
+    // index 0..3: the per-chunk part of S_t^T q_t.
+    __shared__ float outputs[4][kChunks][kColumns];
+    const float scale = 1.0f / sqrtf(static_cast<float>(key_dim));
+    int t = 0;
+    while (t + 4 <= tokens) {
+        const std::size_t row = row_base + static_cast<std::size_t>(t);
+        const std::size_t qk0 = row * static_cast<std::size_t>(qk_stride) +
+                                static_cast<std::size_t>(key_head) * key_dim +
+                                begin;
+        const std::size_t qk1 = qk0 + qk_stride;
+        const std::size_t qk2 = qk1 + qk_stride;
+        const std::size_t qk3 = qk2 + qk_stride;
+        const std::size_t v0 = row * static_cast<std::size_t>(v_stride) +
+                               static_cast<std::size_t>(head) * value_dim + column;
+        const std::size_t head_row = row * heads + head;
+        const float d0 = expf(gate[head_row]);
+        const float d1 = expf(gate[head_row + heads]);
+        const float d2 = expf(gate[head_row + 2 * heads]);
+        const float d3 = expf(gate[head_row + 3 * heads]);
+        const float p1 = d0;
+        const float p2 = p1 * d1;
+        const float p3 = p2 * d2;
+        const float p4 = p3 * d3;
+        float sums[10];
+#pragma unroll
+        for (int r = 0; r < 10; ++r) sums[r] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kCachedCells; ++i) {
+            const float k0 = k[qk0 + i];
+            const float k1 = k[qk1 + i];
+            const float k2 = k[qk2 + i];
+            const float k3 = k[qk3 + i];
+            sums[0] += cells[i] * k0;
+            sums[1] += cells[i] * k1;
+            sums[2] += cells[i] * k2;
+            sums[3] += cells[i] * k3;
+            sums[4] += k0 * k1;
+            sums[5] += k0 * k2;
+            sums[6] += k0 * k3;
+            sums[7] += k1 * k2;
+            sums[8] += k1 * k3;
+            sums[9] += k2 * k3;
+        }
+#pragma unroll
+        for (int r = 0; r < 10; ++r) partials[r][chunk][lane] = sums[r];
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < 10; ++r) sums[r] = sum4(partials[r], lane);
+        const float beta0 = beta[head_row];
+        const float beta1 = beta[head_row + heads];
+        const float beta2 = beta[head_row + 2 * heads];
+        const float beta3 = beta[head_row + 3 * heads];
+        const float b0 = beta0 * (v[v0] / p1 - sums[0]);
+        const float b1 = beta1 * (v[v0 + v_stride] / p2 - sums[1]);
+        const float b2 = beta2 * (v[v0 + 2 * v_stride] / p3 - sums[2]);
+        const float b3 = beta3 * (v[v0 + 3 * v_stride] / p4 - sums[3]);
+        const float g0 = b0;
+        const float g1 = b1 - beta1 * sums[4] * g0;
+        const float g2 = b2 - beta2 * (sums[5] * g0 + sums[7] * g1);
+        const float g3 =
+            b3 - beta3 * (sums[6] * g0 + sums[8] * g1 + sums[9] * g2);
+        float out0 = 0.0f;
+        float out1 = 0.0f;
+        float out2 = 0.0f;
+        float out3 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kCachedCells; ++i) {
+            float cell = cells[i];
+            cell += k[qk0 + i] * g0;
+            out0 += q[qk0 + i] * cell;
+            cell += k[qk1 + i] * g1;
+            out1 += q[qk1 + i] * cell;
+            cell += k[qk2 + i] * g2;
+            out2 += q[qk2 + i] * cell;
+            cell += k[qk3 + i] * g3;
+            out3 += q[qk3 + i] * cell;
+            cells[i] = p4 * cell;
+        }
+        outputs[0][chunk][lane] = out0;
+        outputs[1][chunk][lane] = out1;
+        outputs[2][chunk][lane] = out2;
+        outputs[3][chunk][lane] = out3;
+        __syncthreads();
+        float* const out_row = out + row * static_cast<std::size_t>(out_stride) +
+                               static_cast<std::size_t>(head) * value_dim + column;
+        out_row[0] = (p1 * scale) * sum4(outputs[0], lane);
+        out_row[out_stride] = (p2 * scale) * sum4(outputs[1], lane);
+        out_row[2 * out_stride] = (p3 * scale) * sum4(outputs[2], lane);
+        out_row[3 * out_stride] = (p4 * scale) * sum4(outputs[3], lane);
+        __syncthreads();
+        t += 4;
+    }
+    return t;
+}
+
 // Delta-rule scan for one head's 32-column block over `tokens` positions;
 // `row_base` is the first token's index in q/k/v/gate/beta/out (a serial scan
 // passes 0, a batch sequence passes its row offset). Shared by the serial and
@@ -250,9 +373,16 @@ __device__ __forceinline__ void scan_head(
     }
     if constexpr (kResident) {
         if (cached && tokens > 1) {
-            scan_pairs(cells, row_base, q, k, v, gate, beta, tokens, heads, head,
-                       key_head, begin, key_dim, value_dim, qk_stride, v_stride,
-                       out_stride, out, chunk, column, lane);
+            const int quads = scan_quads(cells, row_base, q, k, v, gate, beta,
+                                         tokens, heads, head, key_head, begin,
+                                         key_dim, value_dim, qk_stride, v_stride,
+                                         out_stride, out, chunk, column, lane);
+            if (const int rest = tokens - quads; rest > 0) {
+                scan_pairs(cells, row_base + static_cast<std::size_t>(quads), q, k,
+                           v, gate, beta, rest, heads, head, key_head, begin,
+                           key_dim, value_dim, qk_stride, v_stride, out_stride,
+                           out, chunk, column, lane);
+            }
             store_cells(cells, state_begin, value_dim);
             return;
         }
@@ -314,8 +444,7 @@ __device__ __forceinline__ void scan_head(
 }
 
 // One block per (head, 32-column group). A serial scan owns its state slice
-// for the whole launch, so it keeps the cells resident (128 registers, four
-// CTAs per SM).
+// for the whole launch, so it keeps the cells resident across tokens.
 __global__ void gdn_scan_kernel(float* __restrict__ state,
                                 const float* __restrict__ q,
                                 const float* __restrict__ k,

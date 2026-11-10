@@ -104,6 +104,9 @@ benchmark）已完成；本 loop 进入
      仅 step 的 ~0.2-0.4%）并作为 follow-up 收线，见 08 §10；GDN prefill scan
      的 C=2 chunked WY 切片落地（每两 token 一对 barrier，
      128 tokens 156.6 → 132.0 µs、32 tokens 41.2 → 35.5，greedy 门通过），见 08 §10；
+     其 C=4 的系数无关写法也落地（q 折进 per-cell 运行值，block 归约 24 → 10 个，
+     每 4 token 两对 barrier；128 tokens 132.1 → 122.9 µs、32 tokens 35.5 → 33.5，
+     全量 27B suite 50/50），见 08 §10；
      prefill 两个 launcher 改 128-thread block（96 regs → 5 CTAs/20 warps，但
      pinned 行只 -1.15%，说明该行不是 occupancy 受限；全部 prefill 行与 q_len=1 串行
      形状都略降、无回退），见 08 §10；prefill 改成 2-row query tile（每 key 的 K/V

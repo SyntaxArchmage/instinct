@@ -945,6 +945,18 @@ trig/H2D 全部删除。同步返回。
   列组各自重算同一批 `k_s·q_t` 系数（一个 head 内 4 个 block 各算一遍）——把这些跨
   列组共享（按 head 级缓存到 shared，或让一个 block 拥有整个 value_dim）才是降低
   系数成本的方向，不是继续加宽 chunk。
+  **C=4 的系数无关写法落地（2026-11-10）**：上一段关闭的是"照搬 C=2 的
+  `2C + C²` 个系数"的 C=4；这次先降系数再加宽——把 q_t 折进逐 cell 的运行值
+  `c_i = S₀,i + Σ_{s≤t} k_s,i g_s`，于是 `out_t = (P_t/√K)·Σ_i q_t,i c_i` 由同一次
+  per-cell pass 顺带算出，block 归约从 C=4 的 24 个降到 **10 个**（4 个 `S₀ᵀk_t` +
+  6 个 `k_s·k_t`），尾部只剩 4 个 per-chunk out 求和。`scan_quads` 每 4 token 两对
+  barrier（C=2 是每 2 token 两对），2/3-token 尾回落到 `scan_pairs` 与它的串行尾，
+  `tokens==1` 路径不动，batch 内核与其逐位契约不碰。实测（idle GPU 1，3 次运行）：
+  **128 tokens 132.1 → 122.8-123.0 µs（-7.0%）**、32 tokens 35.5 → 33.5（-5.6%）、
+  one-token 行不动（4.7 / 15.7-15.9）；全量 27B suite 50/50（`models.cuda_real_gdn`
+  与 `models.cuda_real_model` 的 greedy parity、batch-vs-single 全绿）。结论：加宽
+  chunk 不是被"必须付 `2C + C²` 个系数"封死的，先降系数、再加宽是可行的一步；
+  C=8 在这个写法下未测。
 
   **chunked WY 形式的代数（2026-11-09，以可执行参考先行验证）**：四轮都卡在"代数没写下来"，
   这轮把它写成可执行代码并验证：单 head、C 个 token，令 P_t 为累计 decay（P_0 = 1）、
