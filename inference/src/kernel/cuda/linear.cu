@@ -235,16 +235,25 @@ __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weigh
     float sums[Rows][Tokens] = {};
     const std::uint8_t* row_base =
         weight + static_cast<std::size_t>(tile.o) * row_bytes;
-    for (int unit_index = tile.unit_slot; unit_index < units;
-         unit_index += kUnitsPerWarp) {
+    // The clamped row of each row step does not move with the unit index.
+    std::size_t row_offset[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        row_offset[r] =
+            static_cast<std::size_t>(min(r, out_dim - 1 - tile.o)) * row_bytes;
+    }
+    // One unit iteration of the tile. Kept separate so the full tile can ask the
+    // compiler for a two-deep unit loop while the decode tile is left to the
+    // unroller it already chooses; pinning the decode tile to one iteration
+    // costs it a fifth of its bandwidth.
+    const auto accumulate_unit = [&](int unit_index) {
         int packed_low[Rows];
         int packed_high[Rows];
         float weight_scale[Rows];
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
-            const int row = min(r, out_dim - 1 - tile.o);
             const std::uint8_t* unit =
-                row_base + static_cast<std::size_t>(row) * row_bytes +
+                row_base + row_offset[r] +
                 static_cast<std::size_t>(unit_index) * Q4_0Block::kBytes;
             Q4_0Block::lane_int8(unit, tile.lane_in_unit, packed_low[r],
                                  packed_high[r]);
@@ -268,6 +277,23 @@ __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weigh
                 sums[r][t] = fmaf(static_cast<float>(dot), weight_scale[r] * act_scale,
                                   sums[r][t]);
             }
+        }
+    };
+    if constexpr (Rows > 1) {
+        // The full tile is the tile that lacks memory-level parallelism, so it
+        // runs two unit iterations deep: the second iteration's weight and
+        // activation loads issue while the first one's dp4a chain is still in
+        // flight. The registers that fit under the two-block launch bound are
+        // exactly what one extra iteration in flight needs.
+#pragma unroll 2
+        for (int unit_index = tile.unit_slot; unit_index < units;
+             unit_index += kUnitsPerWarp) {
+            accumulate_unit(unit_index);
+        }
+    } else {
+        for (int unit_index = tile.unit_slot; unit_index < units;
+             unit_index += kUnitsPerWarp) {
+            accumulate_unit(unit_index);
         }
     }
     write_tile<Rows, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,

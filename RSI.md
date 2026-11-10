@@ -107,6 +107,9 @@ benchmark）已完成；本 loop 进入
      其 C=4 的系数无关写法也落地（q 折进 per-cell 运行值，block 归约 24 → 10 个，
      每 4 token 两对 barrier；128 tokens 132.1 → 122.9 µs、32 tokens 35.5 → 33.5，
      全量 27B suite 50/50），见 08 §10；
+     Q4_0 full tile 的 unit loop 改成两深（行偏移提到 loop 外 + `accumulate_unit()`
+     收口，只给 Rows=4 加 `#pragma unroll 2`；`linear q4 batch=128` 1.059 → 0.956 ms、
+     -9.7%，112 → 128 regs/0 spill，decode 行不动），见 08 §10；
      prefill 两个 launcher 改 128-thread block（96 regs → 5 CTAs/20 warps，但
      pinned 行只 -1.15%，说明该行不是 occupancy 受限；全部 prefill 行与 q_len=1 串行
      形状都略降、无回退），见 08 §10；prefill 改成 2-row query tile（每 key 的 K/V

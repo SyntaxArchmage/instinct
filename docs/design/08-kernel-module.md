@@ -300,6 +300,18 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   dp4a 仍要逐 weight 解包 5-bit，只替换 dot/FMA，另加 per-call activation 量化与
   per-lane sum；Q4_0 decode 的 dp4a 收益来自替换 f32 dequant+FMA lane path，而
   Q5_K 在 Tokens=1 已有 K lane path（uint2 load、每 lane 8 个连续元素）。
+  **Q4_0 full tile 的 unit loop 两深即可（2026-11-10）**：此前 Q4_0 `<Tokens=8,
+  Rows=4>` 的 unit loop 一直是 rolled，记录里的 unroll 实测都在别处（decode 路径
+  是 unroll 4 优于 2/8，Q5_K 是窄 tile 吃 unroll 4、full tile unroll 4 掉 13%），
+  Q4_0 full tile 的深度本身没有量过。这轮把每行的 clamped weight 偏移提出 loop
+  （它不随 unit index 变）再把 unit body 收成 `accumulate_unit()`，只给 Rows=4
+  加 `#pragma unroll 2`、decode tile（Rows=1）保持无注解：`linear q4 batch=128`
+  **1.059 → 0.956 ms/call（-9.7%，4 次中位，range 0.954-0.956）**、batch=64
+  0.545 → 0.493、batch=32 0.287 → 0.261、batch=8 0.088 → 0.081、decode 行 0.040
+  不动；`<8,4>` 112 → **128 regs / 0 spill**（2 blocks/SM 的预算正好用满，让多一个
+  unit 在飞），`<1,1>` 仍 40 regs，全部 Q4_0 batch-vs-single / pair-arm /
+  tail 行 bitwise，27B 全量 50/50。也就是说 full tile 缺的是"多一个 unit 的
+  memory-level parallelism"，再深（4）就过寄存器预算。
   **已测的死路**（避免重复投入）：(a) 把 8-token activation tile 预载进 shared
   memory、让 block 内 8 warp 共享，实测 0.88–0.94x——x 虽然重复读，但 L2 能吸收，
   瓶颈不在这里；(b) Q5_K 的 K lane path 提到 Tokens=8（2 blocks/SM、128 regs）
