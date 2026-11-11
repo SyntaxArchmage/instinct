@@ -493,11 +493,11 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   不含两侧单请求 prefill 的 ~2.5× 差距，所以跨引擎的裸 req/s 比（~47%）不能读成
   调度收益。未决：speedup 的阈值、以及 llama 侧同一 burst 的波动是 slot 争用还是
   测量噪声，需要重复与 `-np` 扫描才能回答。
-- **2026-11-10 readout（HEAD `51db317`，GPU 0，Qwen3.8-27B Q4_0，cold process）**：
-  standard tier 中位数 prefill **422.8/411.3/391.4/280.6 t/s**、decode
-  **70.14/68.70/66.10/53.03 t/s**（ctx-128/1024/4096/32768；peak device
+- **2026-11-10 readout（HEAD `5975179`，代码同 `51db317`，GPU 1，Qwen3.8-27B Q4_0，cold process）**：
+  standard tier 中位数 prefill **420.3/407.4/388.1/283.2 t/s**、decode
+  **71.09/69.88/66.89/53.71 t/s**（ctx-128/1024/4096/32768；peak device
   16.08/16.30/17.05/24.05 GiB），run 在
-  `benchmark/results/readout/20261110T152816Z-51db3171bf47-5aa693/run.json`
+  `benchmark/results/readout/20261110T175027Z-59751795e9dc-42c150/run.json`
   （gitignored，measuring host）。llama.cpp 同长度 prompt 的 `llama-bench`
   读数（pinned `fa3645fe`，标准 CUDA 配置 `-fa on -ctk f16 -ctv f16
   -b/-ub 128`，`avg_ts`，2 reps）为 prefill

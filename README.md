@@ -8,7 +8,7 @@ Status: MVP milestone in progress. Design decisions live in [`docs/design/`](doc
 ## Performance
 
 One Qwen3.8-27B Q4_0 model (16 GiB) on a single H800 PCIe 80 GB, measured from
-`51db317`, greedy, prompt cache off. All ratios are instinct / llama.cpp. Full
+`5975179`, greedy, prompt cache off. All ratios are instinct / llama.cpp. Full
 recipe, artifacts, and caveats:
 [`docs/design/19-perf-readout.md`](docs/design/19-perf-readout.md).
 
@@ -22,13 +22,13 @@ llama.cpp uses a synthetic prompt of the same length, instinct token IDs
 
 | Prompt | Prefill llama.cpp | Prefill instinct | Ratio | Decode llama.cpp | Decode instinct | Ratio |
 |---|---|---|---|---|---|---|
-| 128 | 1973.2 t/s | 422.8 t/s | 0.21× | 72.7 t/s | 70.1 t/s | 0.96× |
-| 1K | 1892.6 t/s | 411.3 t/s | 0.22× | 72.6 t/s | 68.7 t/s | 0.95× |
-| 4K | 1855.8 t/s | 391.4 t/s | 0.21× | 71.9 t/s | 66.1 t/s | 0.92× |
-| 32K | 1709.4 t/s | 280.6 t/s | 0.16× | 67.0 t/s | 53.0 t/s | 0.79× |
+| 128 | 1973.2 t/s | 420.3 t/s | 0.21× | 72.7 t/s | 71.1 t/s | 0.98× |
+| 1K | 1892.6 t/s | 407.4 t/s | 0.22× | 72.6 t/s | 69.9 t/s | 0.96× |
+| 4K | 1855.8 t/s | 388.1 t/s | 0.21× | 71.9 t/s | 66.9 t/s | 0.93× |
+| 32K | 1709.4 t/s | 283.2 t/s | 0.17× | 67.0 t/s | 53.7 t/s | 0.80× |
 
 Decode is weight-bandwidth bound: ~111 t/s at 16 GiB and ~1.9 TB/s
-([20](docs/design/20-serving-ceiling.md)); instinct reaches 63% at 128 tokens
+([20](docs/design/20-serving-ceiling.md)); instinct reaches 64% at 128 tokens
 and 48% at 32K. Prefill remains the serving-ceiling bottleneck.
 
 ### Batched serving
