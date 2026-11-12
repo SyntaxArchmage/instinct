@@ -12,6 +12,16 @@ One Qwen3.8-27B Q4_0 model (16 GiB) on a single H800 PCIe 80 GB, measured from
 recipe, artifacts, and caveats:
 [`docs/design/19-perf-readout.md`](docs/design/19-perf-readout.md).
 
+Every recorded run is also exported as one row of
+[`perf-read-out.csv`](perf-read-out.csv) (filter `dirty=false` and `status=ok`
+for clean measurements):
+
+```bash
+python3 benchmark/harness/bench.py report \
+  --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json \
+  --csv perf-read-out.csv
+```
+
 ### Single request
 
 instinct numbers are the readout suite's standard tier (cold-process medians).

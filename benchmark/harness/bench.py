@@ -19,6 +19,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import csv
 import ctypes
 import dataclasses
 import hashlib
@@ -130,6 +131,10 @@ METRICS = {
         "gate": False, "required_for_promotion": False, "scored": False,
     },
 }
+
+# The CSV projection is the gate metrics, in the table's order, so a gate
+# metric added to METRICS above is exported without a second list.
+GATE_METRICS = tuple(metric for metric, spec in METRICS.items() if spec["gate"])
 
 
 class BenchError(Exception):
@@ -2490,6 +2495,80 @@ def command_accept(args) -> int:
     return EXIT_OK
 
 
+def _case_order(case_id: str) -> tuple:
+    """Sort ctx buckets numerically, with unknown ids last and stable."""
+    prefix, _, size = case_id.partition("-")
+    try:
+        return (0, int(size), prefix)
+    except ValueError:
+        return (1, 0, case_id)
+
+
+def _gate_for_run(run_path: Path, run_id: str) -> dict | None:
+    """The gate verdict stored beside a run, when it names that same run.
+
+    `gate.json` is optional (a run without --baseline has none) and this
+    diagnostic export reads it leniently: a missing or malformed verdict
+    blanks the CSV's gate columns instead of failing the whole report.
+    """
+    if not run_id:
+        return None
+    path = run_path.with_name("gate.json")
+    if not path.is_file():
+        return None
+    try:
+        gate = read_json(path)
+    except BenchError:
+        return None
+    if not isinstance(gate, dict) or gate.get("run_id") != run_id:
+        return None
+    return gate
+
+
+def _write_report_csv(path: Path, rows: list[tuple]) -> None:
+    """Write one wide row per recorded run, with the per-case gate metrics.
+
+    Every run in the report is exported, including dirty and failed ones; the
+    `dirty` / `status` columns let a consumer select clean measurements.
+    """
+    case_ids = sorted(
+        {case_id for _, run, _, _ in rows for case_id in run.get("cases", {})},
+        key=_case_order)
+    header = ["created_at", "run_id", "tier", "commit", "dirty", "status",
+              "score", "gate_status", "gate_baseline_id", "promotable",
+              "parity"]
+    for case_id in case_ids:
+        header += [f"{case_id}_{metric}" for metric in GATE_METRICS]
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(header)
+        for _, run, score, gate in rows:
+            gate = gate or {}
+            code = run.get("code", {})
+            values = [
+                run.get("created_at", ""),
+                run.get("run_id", ""),
+                run.get("suite", {}).get("tier", ""),
+                code.get("commit") or "",
+                str(bool(code.get("dirty"))).lower(),
+                run.get("status", ""),
+                "" if score is None else f"{score:.6f}",
+                gate.get("status", ""),
+                gate.get("baseline_id", ""),
+                "" if "promotable" not in gate else str(
+                    bool(gate["promotable"])).lower(),
+                gate.get("parity", ""),
+            ]
+            for case_id in case_ids:
+                stats = run.get("cases", {}).get(case_id, {}).get("stats", {})
+                for metric in GATE_METRICS:
+                    median = stats.get(metric, {}).get("median")
+                    if isinstance(median, float) and median.is_integer():
+                        median = int(median)
+                    values.append(median)
+            writer.writerow(values)
+
+
 def command_report(args) -> int:
     results = Path(args.results)
     if not results.is_dir():
@@ -2508,14 +2587,18 @@ def command_report(args) -> int:
         score = None
         if baseline is not None and _tier_mismatch(run, baseline) is None:
             score = _score(baseline["tiers"][run["suite"]["tier"]], run)
-        rows.append((run.get("created_at", ""), run, score))
+        gate = _gate_for_run(path, run.get("run_id")) if args.csv else None
+        rows.append((run.get("created_at", ""), run, score, gate))
     rows.sort(key=lambda row: row[0])
     print("created_at            tier      commit     dirty  score   status")
-    for created, run, score in rows:
+    for created, run, score, _ in rows:
         commit = (run.get("code", {}).get("commit") or "nogit")[:8]
         score_text = "n/a" if score is None else f"{score:.4f}"
         print(f"{created:20s} {run['suite']['tier']:9s} {commit:10s} "
               f"{str(run['code']['dirty']):5s} {score_text:7s} {run.get('status')}")
+    if args.csv:
+        _write_report_csv(Path(args.csv), rows)
+        print(f"csv: {args.csv}", file=sys.stderr)
     return EXIT_OK
 
 
@@ -2699,6 +2782,7 @@ def build_parser() -> argparse.ArgumentParser:
     report = sub.add_parser("report", help="print recorded run history")
     report.add_argument("--results", default=str(DEFAULT_RESULTS))
     report.add_argument("--baseline")
+    report.add_argument("--csv", help="also write a wide CSV, one row per run")
     report.set_defaults(func=command_report)
 
     parity = sub.add_parser("parity", help="run suite parity workflows")

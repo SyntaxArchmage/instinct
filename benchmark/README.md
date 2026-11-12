@@ -62,9 +62,10 @@ python3 benchmark/harness/bench.py accept \
   --baseline-id h800-gpu1-qwen38-q4_0 \
   --out benchmark/baseline/expected-h800-qwen38-q4_0.json
 
-# 历史趋势
+# 历史趋势；--csv 另存一份 wide CSV（每 run 一行，gate 字段来自同目录 gate.json）
 python3 benchmark/harness/bench.py report \
-  --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json
+  --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json \
+  --csv perf-read-out.csv
 
 # parity（需要 build-bench E2E + engine build；RSI promotion 必跑）
 python3 benchmark/harness/bench.py parity --model <gguf> \

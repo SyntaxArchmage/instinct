@@ -242,7 +242,13 @@ name/uuid/driver/memory）、artifacts。I8 的
 seed/config/tier 字段即使当前为 `null`/常量也必须显式出现。当前 engine 还没有
 model plan/kernel config artifact，`config_sha256` 暂时哈希 backend/measurement/build；
 真正 plan hash 是后续项。测量后写 `run.json`，记录 `manifest_sha256`、per-case
-samples/stats、purpose/case subset、errors 与 status。
+samples/stats、purpose/case subset、errors 与 status。`bench.py report --csv <path>`
+把 `benchmark/results/readout/` 里的 measure run 导出成 wide CSV：每 run 一行，
+metric 列固定为 gate 的 prefill/decode/peak_device_bytes，gate 列来自同目录
+`gate.json`；CSV 含 dirty/failed run，用 `dirty`/`status` 列过滤。repo root 的
+`perf-read-out.csv` 是人工重生成后提交的文档快照：输入目录 gitignored，clean
+clone 无法重建，所以它是对 I6「生成物不入库」的显式文档例外，变更由人重新生成并
+review。I4 仍要求 measurement 只写 `benchmark/results/`（gitignored）。
 
 `contract/schema/` 目前有 `run-manifest.v1`、`instinct-benchmark.v1`、
 `instinct-build.v1`、`instinct-compare.v1`、`instinct-token-compare.v1`、

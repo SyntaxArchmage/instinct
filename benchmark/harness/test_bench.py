@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import csv
 import io
 import json
 import subprocess
@@ -2068,6 +2069,80 @@ class ScoreBodyTest(unittest.TestCase):
         self.assertTrue(body.startswith("tokens=1&continuation="))
         self.assertNotIn("max_new_tokens", body)
         self.assertNotIn("temperature", body)
+
+
+class ReportCsvTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.results = self.tmp / "results"
+        self.results.mkdir()
+
+    def write_run(self, name, run, gate=None):
+        run_dir = self.results / name
+        run_dir.mkdir()
+        bench.write_json(run_dir / "run.json", run)
+        if gate is not None:
+            bench.write_json(run_dir / "gate.json", gate)
+
+    def report(self):
+        baseline_path = self.tmp / "baseline.json"
+        bench.write_json(baseline_path, make_baseline())
+        csv_path = self.tmp / "report.csv"
+        args = SimpleNamespace(results=str(self.results),
+                               baseline=str(baseline_path),
+                               csv=str(csv_path))
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(bench.command_report(args), bench.EXIT_OK)
+        with csv_path.open(newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            return reader.fieldnames, list(reader)
+
+    def test_wide_row_joins_the_matching_gate(self):
+        smoke = make_run(tier="smoke")
+        gate = make_gate()
+        gate.update(run_id=smoke["run_id"], status="pass", promotable=True,
+                    parity="ok")
+        self.write_run("smoke", smoke, gate)
+        standard = make_run(
+            case=make_case("ctx-4096", prefill=2000.0, decode=50.0,
+                           memory=2_000_000),
+            tier="standard", run_id="20261030T000000Z-abc123def456-aabbcc")
+        standard["created_at"] = "2026-10-30T00:00:00Z"
+        self.write_run("standard", standard)
+
+        fields, rows = self.report()
+
+        self.assertLess(fields.index("ctx-1024_prefill_tokens_per_s"),
+                        fields.index("ctx-4096_prefill_tokens_per_s"))
+        self.assertEqual(rows[0]["tier"], "smoke")
+        self.assertEqual(rows[0]["commit"], "c" * 40)
+        self.assertEqual(rows[0]["dirty"], "false")
+        self.assertEqual(rows[0]["score"], "1.000000")
+        self.assertEqual(rows[0]["gate_status"], "pass")
+        self.assertEqual(rows[0]["gate_baseline_id"], "baseline-1")
+        self.assertEqual(rows[0]["promotable"], "true")
+        self.assertEqual(rows[0]["parity"], "ok")
+        self.assertEqual(rows[0]["ctx-1024_prefill_tokens_per_s"], "1000")
+        self.assertEqual(rows[1]["tier"], "standard")
+        self.assertEqual(rows[1]["score"], "")
+        self.assertEqual(rows[1]["gate_status"], "")
+        self.assertEqual(rows[1]["ctx-4096_prefill_tokens_per_s"], "2000")
+
+    def test_stale_gate_is_not_attributed_to_a_run(self):
+        run = make_run(tier="smoke")
+        gate = make_gate()
+        gate.update(run_id="some-other-run", promotable=True, parity="ok")
+        self.write_run("smoke", run, gate)
+
+        _, rows = self.report()
+
+        self.assertEqual(rows[0]["gate_status"], "")
+        self.assertEqual(rows[0]["gate_baseline_id"], "")
+        self.assertEqual(rows[0]["promotable"], "")
+        self.assertEqual(rows[0]["parity"], "")
 
 
 if __name__ == "__main__":
