@@ -11,6 +11,21 @@
 namespace instinct::kernel::cuda {
 constexpr int kQ8BlockValues = static_cast<int>(kQ8_0BlockSize);
 
+// A 32-value int8 block is stored lane-major: the block's eight 4-value words
+// are written in the order the dp4a tiles of linear.cu read them, so lane L of
+// a four-lane unit fetches its two words as one aligned int2 at byte 8L instead
+// of two 4-byte words 16 bytes apart inside the same 32-byte sector. `group` is
+// the canonical group index, i.e. elements 4g..4g+3 of the block.
+constexpr int kQ8LaneBytes = 8;
+static_assert(kQ8BlockValues == 4 * kQ8LaneBytes,
+              "the lane-major layout assumes eight 4-value words per block");
+__device__ __forceinline__ int q8_group_offset(int group) {
+    return (group & 3) * kQ8LaneBytes + (group >> 2) * 4;
+}
+__device__ __forceinline__ int q8_lane_offset(int lane) {
+    return lane * kQ8LaneBytes;
+}
+
 // The Q4_0 activation-quantization rule shared by the standalone quantizer and
 // the fused rms_norm kernel: one float scale per 32-element block.
 __device__ __forceinline__ float q8_scale(float max_abs) {

@@ -65,7 +65,9 @@ __global__ void rms_norm_q8_kernel(const float* x, const float* __restrict__ wei
         rsqrtf(block_sum_sq(row_x, size) / static_cast<float>(size) + eps);
     // Eight lanes per 32-element block, four contiguous elements each: float4
     // loads/stores, a three-step fmax shuffle tree, and one packed 4-byte int8
-    // store per lane. The max and per-value rounding match quantize_q8_kernel.
+    // store per lane, placed at the lane-major offset the dp4a tiles read
+    // (q8_workspace.cuh) while the f32 row keeps the canonical order. The max
+    // and per-value rounding match quantize_q8_kernel.
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int subgroup = lane >> 3;
     const int lane_in_block = lane & 7;
@@ -75,7 +77,8 @@ __global__ void rms_norm_q8_kernel(const float* x, const float* __restrict__ wei
     for (int base = warp * 4; base < units; base += warps * 4) {
         const int unit = base + subgroup;
         const int safe_unit = unit < units ? unit : units - 1;
-        const int index = safe_unit * kQ8BlockValues + lane_in_block * 4;
+        const int unit_base = safe_unit * kQ8BlockValues;
+        const int index = unit_base + lane_in_block * 4;
         const float4 xv = *reinterpret_cast<const float4*>(row_x + index);
         const float4 wv = *reinterpret_cast<const float4*>(weight + index);
         const float4 normalized = {xv.x * scale * wv.x, xv.y * scale * wv.y,
@@ -97,7 +100,8 @@ __global__ void rms_norm_q8_kernel(const float* x, const float* __restrict__ wei
                            ((q8_value(normalized.z, inv) & 0xFF) << 16) |
                            ((q8_value(normalized.w, inv) & 0xFF) << 24);
         if (unit < units) {
-            *reinterpret_cast<int*>(row_q8 + index) = packed;
+            *reinterpret_cast<int*>(row_q8 + unit_base +
+                                    q8_group_offset(lane_in_block)) = packed;
             if (lane_in_block == 0) row_scales[safe_unit] = qscale;
         }
     }

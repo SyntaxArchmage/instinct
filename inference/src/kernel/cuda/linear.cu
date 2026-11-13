@@ -208,7 +208,9 @@ __device__ __forceinline__ int pack_q8_quad(const float4& values, float inv) {
 // One thread per 32-element block, vectorized on both sides: a block is eight
 // float4 loads and two int4 stores, so a warp touches contiguous 128-byte spans
 // instead of 32 scattered sectors. Small blocks spread a decode token's ~160
-// blocks over several SMs instead of one.
+// blocks over several SMs instead of one. The stores carry the lane-major word
+// order the dp4a tiles read (q8_workspace.cuh): groups 0, 4, 1, 5 and then
+// 2, 6, 3, 7, which keeps both stores full-width.
 constexpr int kQuantizeThreads = 64;
 
 __global__ void quantize_q8_kernel(const float* __restrict__ x, int blocks,
@@ -230,13 +232,10 @@ __global__ void quantize_q8_kernel(const float* __restrict__ x, int blocks,
     const float inv = q8_inv_scale(scale);
     int4* dst = reinterpret_cast<int4*>(
         q + static_cast<std::size_t>(block) * kQ8BlockValues);
-#pragma unroll
-    for (int i = 0; i < kQ8BlockValues / 16; ++i) {
-        const int j = i * 4;
-        dst[i] = make_int4(
-            pack_q8_quad(values[j], inv), pack_q8_quad(values[j + 1], inv),
-            pack_q8_quad(values[j + 2], inv), pack_q8_quad(values[j + 3], inv));
-    }
+    dst[0] = make_int4(pack_q8_quad(values[0], inv), pack_q8_quad(values[4], inv),
+                       pack_q8_quad(values[1], inv), pack_q8_quad(values[5], inv));
+    dst[1] = make_int4(pack_q8_quad(values[2], inv), pack_q8_quad(values[6], inv),
+                       pack_q8_quad(values[3], inv), pack_q8_quad(values[7], inv));
     scales[block] = scale;
 }
 
@@ -285,19 +284,19 @@ __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weigh
         }
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
-                const std::size_t base =
+            const std::size_t base =
                 static_cast<std::size_t>(tile.first + t) * in_dim +
                 static_cast<std::size_t>(unit_index) * Q4_0Block::kSize +
-                Q4_0Block::kLaneStride * tile.lane_in_unit;
-            const int act_low = *reinterpret_cast<const int*>(xq + base);
-            const int act_high =
-                *reinterpret_cast<const int*>(xq + base + Q4_0Block::kSize / 2);
+                q8_lane_offset(tile.lane_in_unit);
+            // Both of the lane's activation words arrive as one load; the
+            // workspace stores them adjacent (q8_workspace.cuh).
+            const int2 act = *reinterpret_cast<const int2*>(xq + base);
             const float act_scale =
                 xscale[static_cast<std::size_t>(tile.first + t) * units + unit_index];
 #pragma unroll
             for (int r = 0; r < Rows; ++r) {
-                const int dot = __dp4a(packed_low[r], act_low,
-                                       __dp4a(packed_high[r], act_high, 0));
+                const int dot = __dp4a(packed_low[r], act.x,
+                                       __dp4a(packed_high[r], act.y, 0));
                 sums[r][t] = fmaf(static_cast<float>(dot), weight_scale[r] * act_scale,
                                   sums[r][t]);
             }
@@ -382,7 +381,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
         static_cast<std::size_t>(units) * Q5_KBlock::kBytes;
     const int group = tile.unit_slot;  // 0..7: sub-block inside the 256 block
     const int nibble_shift = (group & 1) ? 4 : 0;
-    const int lane_offset = 4 * tile.lane_in_unit;
+    const int weight_offset = 4 * tile.lane_in_unit;
     const std::uint8_t* row =
         weight + static_cast<std::size_t>(tile.o) * row_bytes;
 
@@ -401,13 +400,13 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
         const float beta = load_f16(block + 2) * static_cast<float>(minimum);
         const std::uint8_t* ql = block + 48 + (group >> 1) * 32;
         const std::uint32_t ql_low =
-            *reinterpret_cast<const std::uint32_t*>(ql + lane_offset);
+            *reinterpret_cast<const std::uint32_t*>(ql + weight_offset);
         const std::uint32_t ql_high =
-            *reinterpret_cast<const std::uint32_t*>(ql + 16 + lane_offset);
+            *reinterpret_cast<const std::uint32_t*>(ql + 16 + weight_offset);
         const std::uint32_t qh_low =
-            *reinterpret_cast<const std::uint32_t*>(block + 16 + lane_offset);
+            *reinterpret_cast<const std::uint32_t*>(block + 16 + weight_offset);
         const std::uint32_t qh_high =
-            *reinterpret_cast<const std::uint32_t*>(block + 32 + lane_offset);
+            *reinterpret_cast<const std::uint32_t*>(block + 32 + weight_offset);
         const int packed_low =
             static_cast<int>((ql_low >> nibble_shift) & 0x0F0F0F0Fu) |
             static_cast<int>(((qh_low >> group) & 0x01010101u) << 4);
@@ -419,15 +418,16 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
             const int block32 =
                 (tile.first + t) * units32 + b * Q5_KBlock::kSubBlocks + group;
             const int8_t* act = xq + static_cast<std::size_t>(block32) * 32;
-            const int act_low = *reinterpret_cast<const int*>(act + lane_offset);
-            const int act_high =
-                *reinterpret_cast<const int*>(act + 16 + lane_offset);
+            // The lane's two activation words are adjacent, so they are one
+            // load (q8_workspace.cuh).
+            const int2 pair = *reinterpret_cast<const int2*>(
+                act + q8_lane_offset(tile.lane_in_unit));
             const float ascale = xscale[block32];
             // The min term is per lane: sum only this lane's 8 int8 values.
-            const int lane_sum = __dp4a(act_low, 0x01010101,
-                                        __dp4a(act_high, 0x01010101, 0));
-            const int dot = __dp4a(packed_low, act_low,
-                                   __dp4a(packed_high, act_high, 0));
+            const int lane_sum = __dp4a(pair.x, 0x01010101,
+                                        __dp4a(pair.y, 0x01010101, 0));
+            const int dot = __dp4a(packed_low, pair.x,
+                                   __dp4a(packed_high, pair.y, 0));
             sums[0][t] +=
                 (alpha * static_cast<float>(dot) -
                  beta * static_cast<float>(lane_sum)) *
