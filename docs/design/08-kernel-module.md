@@ -374,8 +374,10 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   trait），row stride 为
   `in_dim/kSize*kBytes`。seq 超过 `kMaxGridY * kTokensPerWarp` 时内部拆分；in_dim 不是类型 unit（32 或
   256）的倍数时返回 `Error`（不是 `Unsupported`，不会回退 CPU）。同步返回，
-  `test_cuda_linear` 与 CPU typed `linear` 对比（atol/rtol 1e-4），覆盖 unit 数不是
-  8 的倍数、以及不足一轮 lane mapping 的 tail。`linear` 的写回支持运行时
+  `test_cuda_linear` 与 CPU typed `linear` 对比（exact lane atol/rtol 1e-4；
+  quantized-activation 的 128-token prefill case 用 0.02 band），覆盖 unit 数不是
+  8 的倍数、不足一轮 lane mapping 的 tail、以及 128-token 的 Rows=4 full tile 与
+  residual/silu_mul epilogue。`linear` 的写回支持运行时
   `Epilogue`：`None` / `Residual`（加 `[seq, out_dim]` residual，y 可 alias）/
   `SiluMul`（乘 `silu(gate)`，y 可 alias gate）/ `Sigmoid` / `SoftplusAffine`
   （`softplus(total + bias[o]) * scale[o]`，bias/scale 为 `[out_dim]`）。epilogue 在
@@ -1219,7 +1221,9 @@ trig/H2D 全部删除。同步返回。
   blocks × 128 threads。8-way key split 在 decode kernel-time 实测持平、在 prefill
   更慢；这条 mapping 已被下一条的 warp-per-chunk 取代。`test_cuda_gdn_step` 覆盖
   partial block、partial column group、grouped key heads、value_dim cap 与 27B 形状
-  （48 value / 16 key heads，128×128），同时对比 state 与 out（atol/rtol 1e-5）。
+  （48 value / 16 key heads，128×128），同时对比 state 与 out（atol/rtol 1e-5）；
+  128-token 的 deployed-regime envelope（normalized k、positive beta、长记忆）
+  还会打印 max_abs/max_rel 并检查有限性。
   **scan 的 cell+k 缓存、warp-per-chunk 映射与 kernel parameter（2026-11-08）**：
   delta-rule 两遍都读 state，把每 lane 的 `key_dim/kChunks` 个 cell（27B：32）和
   对应的 k 值保留在 register 数组里，第二遍不再读 state 或 k。cached 路径只在

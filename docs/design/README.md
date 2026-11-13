@@ -60,7 +60,6 @@
 - 非 stream generation 的 timeout partial 响应是否加 per-sample `cancelled` 字段（见 18）？
 - performance readout 的阈值冻结、confirm/A-A calibration、VRAM 测量、server
   prompt-cache workload sweep 与 scheduled standard/long（见 19）？
-- `logits-128` 的 atol 重定基线，还是给 128-token quad/full-tile 补直接 parity test（见 19）？
 - `server_compare.py` / `baseline/llama_cpp.sh` 的 llama KV/FA 默认值（见 19）？
 - RSI 的 eval-result 驱动自动 promote/rollback 状态机与候选 config 回滚（见 19）？
 - 个人单卡 serving 的产品主战场（1B–8B 还是 27B dense）、reference GPU（4090 24 GB

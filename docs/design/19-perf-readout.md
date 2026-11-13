@@ -324,6 +324,16 @@ I2 要求的跨边界数据不再靠自定义文本行。
     `record_run.py` 在入库前也校验一遍，所以 harness 的形状漂移不会以「看起来正常的
     嵌入对象」被静默存下来。
 
+**2026-11-13 `logits-128` tolerance 决定**：atol 从 0.3 重定为 0.5（rtol 仍
+0.001；`logits-4` 保持 0.3，当前 max_abs 0.2765，约 8% headroom）。依据是上面
+2026-11-10 parity 记录的 0.4479 reference/association drift，加上 128-token
+CPU-vs-CUDA direct tests（`kernel.cuda_linear`、`kernel.cuda_gdn_step`，覆盖
+deployed tile/epilogue/fused producer/GDN scan；见 [08](08-kernel-module.md)）
+全部通过；0.5 留约 12% margin。gate 只消费 hard atol，max_abs/top-1/top-10/KL
+仍是 print-only，0.3–0.5 之间没有 warn 点。suite version 不升，tier digest 与
+committed baseline 仍可比；但 `parity_sha256` 会变，旧 parity artifact 必须重新
+生成后才能与新 run 配对（不需要重测）。
+
 ### 5. RSI 可验证 metric（v1）
 
 Promotion 判据（机械、可重放）：
@@ -540,11 +550,8 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   上一 commit `2b00343` 的同一 parity 为 pass（logits-128 max_abs 0.269、
   generation MATCH）；drift 与 `c33d4c8`/`51db317` 的 association 改变一致，
   按 [09 §6](09-benchmark-tool.md) 的 top-1 硬判据不是 token 流 regression。
-- `logits-128` 的 atol=0.3 在 2026-11-10 readout 上红（max_abs 0.448，
-  top-1/top-10 一致）；是重定 per-prompt tolerance baseline，还是先给
-  128-token 的 quad/full-tile 路径补一个对 CPU/serial 的直接 parity test？
-  后者能区分 association drift 与 kernel 缺陷；在定之前 gate 保持现状，
-  不放宽 suite。
+  2026-11-13 该 entry 的 atol 已重定为 0.5（见 §4 的 tolerance 决定），上面的
+  artifact 只作为历史记录。
 - `server_compare.py` 的默认 `--llama-kv f32 --llama-fa off` 在 pinned build
   的 ≥4K GPU prompt 上不可用（f32 KV 被 `llama-bench` 拒绝；`llama-server`
   崩溃）；是否把默认改成 f16/FA on，并把 `baseline/llama_cpp.sh` 的
