@@ -123,23 +123,47 @@ __device__ __forceinline__ void store_epilogue(float total, std::size_t index,
 }
 
 // Writes the epilogue for one warp's [Rows, Tokens] tile. Every lane calls it
-// because warp_sum is a shuffle reduction; only lane 0 stores.
+// because warp_sum is a shuffle reduction, and the butterfly leaves every
+// total in every lane, so only the store needs redistributing: a lane-0 store
+// runs Rows*Tokens serialized load -> epilogue -> store chains and pays a full
+// sector request per 4 B store. The totals are staged through a per-warp shared
+// row instead, and lane v then owns value v = row + Rows * token, so the
+// epilogue runs once with the whole warp active and the warp store covers Rows
+// adjacent floats per token. Staging keeps the store index a compile-time
+// constant and holds no value across it, unlike selecting out of the register
+// tile. A one-value tile is the decode shape, where the round trip would be
+// pure overhead, so it keeps the lane-0 store.
 template <int Rows, int Tokens>
 __device__ __forceinline__ void write_tile(const float (&sums)[Rows][Tokens], int o,
                                            int first, int out_dim,
                                            EpilogueArgs epilogue, int lane, float* y) {
+    constexpr int kValues = Rows * Tokens;
+    static_assert(kValues <= 32, "a warp tile holds at most one value per lane");
+    if constexpr (kValues == 1) {
+        const float total = warp_sum(sums[0][0]);
+        if (lane == 0 && o < out_dim) {
+            const std::size_t index = static_cast<std::size_t>(first) * out_dim + o;
+            store_epilogue(total, index, o, epilogue, y);
+        }
+        return;
+    }
+    __shared__ float staged[kMaxWarps][kValues];
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
-        const int row = o + r;
-        const bool in_range = row < out_dim;
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
             const float total = warp_sum(sums[r][t]);
-            if (lane == 0 && in_range) {
-                const std::size_t index =
-                    static_cast<std::size_t>(first + t) * out_dim + row;
-                store_epilogue(total, index, row, epilogue, y);
-            }
+            if (lane == 0) staged[warp][r + Rows * t] = total;
+        }
+    }
+    __syncwarp();
+    if (lane < kValues) {
+        const int row = o + lane % Rows;
+        if (row < out_dim) {
+            const std::size_t index =
+                static_cast<std::size_t>(first + lane / Rows) * out_dim + row;
+            store_epilogue(staged[warp][lane], index, row, epilogue, y);
         }
     }
 }
@@ -424,9 +448,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
 // on the 27B prefill shapes. That costs 128 registers, so those tiles run two
 // blocks per SM; decode tiles (Tokens=1) keep one row per warp and five blocks
 // per SM, where the kernel is weight-bandwidth bound and occupancy matters more
-// than x reuse. The epilogue is a
-// runtime value applied once per warp in the lane-0 store, outside the
-// accumulation loop.
+// than x reuse. The epilogue is a runtime value applied once per value by the
+// lane that owns it in the cooperative store, outside the accumulation loop.
 // Register budget per launch shape: full tiles take 4 blocks/SM, tails keep
 // 5, and row-tiled prefill tiles take 2.
 template <typename Unit, int Tokens, int Rows>

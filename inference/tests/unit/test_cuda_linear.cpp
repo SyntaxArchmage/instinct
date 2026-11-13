@@ -1040,6 +1040,12 @@ void check_linear() {
     check_parity(instinct::test::q4_1_data(static_cast<std::size_t>(13) * 32),
                  instinct::kernel::kTypeQ4_1, 13, 32, 8,
                  "cuda linear q4_1 row tail");
+    // Same guard on the Rows=4 tile: out_dim crosses full_tile_rows()'s
+    // threshold but its last row block keeps only one of the four rows, which
+    // the cooperative store masks per lane instead of per lane 0.
+    check_parity(instinct::test::q4_0_data(static_cast<std::size_t>(517) * 512),
+                 instinct::test::kQ4_0, 517, 512, 8,
+                 "cuda linear q4_0 row tail full tile");
     const auto f32_weight =
         instinct::test::f32_data(static_cast<std::size_t>(32) * 512, 7, 3);
     check_parity(f32_weight, instinct::kernel::kTypeF32, 32, 512, 2,
