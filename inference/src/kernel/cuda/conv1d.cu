@@ -5,6 +5,7 @@
 #include "launch.cuh"
 
 #include <cstddef>
+#include <type_traits>
 
 namespace instinct::kernel::cuda {
 namespace {
@@ -19,8 +20,16 @@ struct WindowPointers {
 // because a 6144-channel prefill chunk is latency bound and measured ~25%
 // faster than at the 256-thread cap; the token lanes only grow as far as the
 // call is wide, so a decode step still runs the whole channel tile in one wave.
+// The channel-quad stencil carries four channels per channel lane, so its lane
+// count is chosen per call width (below) to keep the same channels per block
+// and the same block count as the one-channel path.
 constexpr int kConvChannelLanes = 64;
 constexpr int kConvMaxTokenLanes = 16;
+// Channel lanes of the quad stencil. A multi-token launch trades channel lanes
+// for token lanes so a block still spans 64 channels and the launch keeps the
+// 160-block grid its waves were tuned with; a single-token launch has only one
+// token lane and keeps the 64 channel lanes, so its block spans 256 channels.
+constexpr int kConvQuadChannelLanes = 16;
 
 // Output row t is the same K-tap dot product as the serial walk: tap j reads
 // token t + 1 + j - kernel_size, from the pre-chunk ring rows while that index
@@ -99,6 +108,99 @@ __device__ __forceinline__ void conv1d_block(const float* __restrict__ input,
     }
 }
 
+// Channel-quad stencil: four consecutive channels per thread, so the quad's
+// taps are 16-byte words on both sides. The Taps*4 weights are one run of
+// consecutive floats in the [channel][tap] layout and are hoisted into
+// registers before the token walk (the generic path re-gathers them per token
+// and per channel), and a tap of the four channels is one float4 load because a
+// channel row is contiguous. The caller only takes this path when the channel
+// count is a multiple of four, which is what keeps every input row, ring row and
+// output row 16-byte aligned, and when the tap count is one of the compile-time
+// stencils below. Per channel the tap order, the f32 accumulator and the silu
+// are the generic path's, so the result is bitwise with it.
+template <bool Silu, int Taps>
+__device__ __forceinline__ void conv1d_quad_block(
+    const float* __restrict__ input, float* __restrict__ window,
+    const float* __restrict__ kernel, int tokens, int channels, int past,
+    float* __restrict__ out) {
+    const int channel = 4 * static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int token_lanes = static_cast<int>(blockDim.y);
+    const bool active = channel < channels;
+    if (active) {
+        float weight[4][Taps];
+        const float* taps = kernel + static_cast<std::size_t>(channel) * Taps;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+#pragma unroll
+            for (int j = 0; j < Taps; ++j) {
+                weight[c][j] = taps[c * Taps + j];
+            }
+        }
+        for (int t = static_cast<int>(threadIdx.y); t < tokens; t += token_lanes) {
+            float sums[4] = {};
+            if (t + 1 >= Taps) {
+                // Every tap lands in the input, in rows t+1-Taps .. t.
+                const float* source =
+                    input + static_cast<std::size_t>(t + 1 - Taps) * channels +
+                    channel;
+#pragma unroll
+                for (int j = 0; j < Taps; ++j) {
+                    const float4 values = *reinterpret_cast<const float4*>(
+                        source + static_cast<std::size_t>(j) * channels);
+                    const float quad[4] = {values.x, values.y, values.z, values.w};
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        sums[c] += weight[c][j] * quad[c];
+                    }
+                }
+            } else {
+                // The leading tokens still read the pre-chunk ring rows the walk
+                // saw; only they need the ring row of this token, so it is
+                // derived here exactly as the generic path derives it.
+                int tap = (past + t) % Taps + 1;
+                if (tap == Taps) tap = 0;
+#pragma unroll
+                for (int j = 0; j < Taps; ++j) {
+                    const int index = t + 1 + j - Taps;
+                    const float* row =
+                        index >= 0
+                            ? input + static_cast<std::size_t>(index) * channels
+                            : window + static_cast<std::size_t>(tap) * channels;
+                    const float4 values =
+                        *reinterpret_cast<const float4*>(row + channel);
+                    const float quad[4] = {values.x, values.y, values.z, values.w};
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        sums[c] += weight[c][j] * quad[c];
+                    }
+                    if (++tap == Taps) tap = 0;
+                }
+            }
+            float4 result = {sums[0], sums[1], sums[2], sums[3]};
+            if constexpr (Silu) {
+                result = {silu_value(sums[0]), silu_value(sums[1]),
+                          silu_value(sums[2]), silu_value(sums[3])};
+            }
+            *reinterpret_cast<float4*>(
+                out + static_cast<std::size_t>(t) * channels + channel) = result;
+        }
+    }
+    // Same barrier and trailing ring rewrite as the generic block; the quad's
+    // four channels are one 16-byte copy.
+    __syncthreads();
+    const int first = tokens > Taps ? tokens - Taps : 0;
+    if (active) {
+        for (int s = first + static_cast<int>(threadIdx.y); s < tokens;
+             s += token_lanes) {
+            const int row = (past + s) % Taps;
+            *reinterpret_cast<float4*>(
+                window + static_cast<std::size_t>(row) * channels + channel) =
+                *reinterpret_cast<const float4*>(
+                    input + static_cast<std::size_t>(s) * channels + channel);
+        }
+    }
+}
+
 template <bool Silu>
 __global__ void conv1d_kernel(const float* __restrict__ input,
                               float* __restrict__ window,
@@ -107,6 +209,16 @@ __global__ void conv1d_kernel(const float* __restrict__ input,
                               float* __restrict__ out) {
     conv1d_block<Silu>(input, window, kernel, tokens, channels, kernel_size, past,
                        out);
+}
+
+template <bool Silu, int Taps>
+__global__ void conv1d_quad_kernel(const float* __restrict__ input,
+                                   float* __restrict__ window,
+                                   const float* __restrict__ kernel, int tokens,
+                                   int channels, int past,
+                                   float* __restrict__ out) {
+    conv1d_quad_block<Silu, Taps>(input, window, kernel, tokens, channels, past,
+                                  out);
 }
 
 template <bool Silu>
@@ -123,6 +235,33 @@ __global__ void conv1d_batch_kernel(const float* __restrict__ input,
                        out + row_base);
 }
 
+template <int Taps>
+__global__ void conv1d_quad_batch_kernel(const float* __restrict__ input,
+                                         WindowPointers windows,
+                                         const float* __restrict__ kernel,
+                                         int tokens, int channels,
+                                         float* __restrict__ out) {
+    const int sequence = static_cast<int>(blockIdx.y);
+    const std::size_t row_base =
+        static_cast<std::size_t>(sequence) * tokens * channels;
+    conv1d_quad_block<true, Taps>(input + row_base, windows.window[sequence],
+                                  kernel, tokens, channels,
+                                  windows.past[sequence], out + row_base);
+}
+
+// Channels one channel lane of the quad stencil covers: four. The block's
+// channel span is that times the lane count, which is chosen by the call width.
+constexpr int kConvQuadChannelsPerLane = 4;
+
+int conv_quad_lanes(int tokens) {
+    return tokens > 1 ? kConvQuadChannelLanes : kConvChannelLanes;
+}
+
+int conv_quad_block_count(int channels, int tokens) {
+    const int span = kConvQuadChannelsPerLane * conv_quad_lanes(tokens);
+    return (channels + span - 1) / span;
+}
+
 dim3 conv_block(int tokens) {
     int token_lanes = 1;
     while (token_lanes < kConvMaxTokenLanes && token_lanes < tokens) {
@@ -131,8 +270,39 @@ dim3 conv_block(int tokens) {
     return dim3(kConvChannelLanes, static_cast<unsigned>(token_lanes));
 }
 
+// The quad stencil's block: the same token-lane ladder, over the channel lanes
+// its call width gets.
+dim3 conv_quad_block(int tokens) {
+    return dim3(static_cast<unsigned>(conv_quad_lanes(tokens)),
+                conv_block(tokens).y);
+}
+
 int conv_block_count(int channels) {
     return (channels + kConvChannelLanes - 1) / kConvChannelLanes;
+}
+
+// Dispatches the channel-quad stencil when the shape admits it and reports
+// whether it ran. It needs the tap count as a compile-time constant (that is
+// what keeps the hoisted weights in registers) and 16-byte-aligned channel
+// rows, so it serves the two, three and four-tap stencils on channel counts that
+// are multiples of four; every other shape keeps the generic walk. `launch` is
+// called with the tap count as an integral_constant.
+template <typename Launch>
+bool dispatch_conv1d_quad(Launch&& launch, int channels, int kernel_size) {
+    if (channels % 4 != 0) return false;
+    switch (kernel_size) {
+        case 2:
+            launch(std::integral_constant<int, 2>{});
+            return true;
+        case 3:
+            launch(std::integral_constant<int, 3>{});
+            return true;
+        case 4:
+            launch(std::integral_constant<int, 4>{});
+            return true;
+        default:
+            return false;
+    }
 }
 
 template <bool Silu>
@@ -142,8 +312,18 @@ Status launch_conv1d(const float* input, float* window, const float* kernel,
         tokens <= 0 || channels <= 0 || kernel_size <= 0 || past < 0) {
         return Status::Error;
     }
-    conv1d_kernel<Silu><<<conv_block_count(channels), conv_block(tokens)>>>(
-        input, window, kernel, tokens, channels, kernel_size, past, out);
+    const dim3 block = conv_quad_block(tokens);
+    const bool quad = dispatch_conv1d_quad(
+        [&](auto taps) {
+            conv1d_quad_kernel<Silu, decltype(taps)::value>
+                <<<conv_quad_block_count(channels, tokens), block>>>(
+                    input, window, kernel, tokens, channels, past, out);
+        },
+        channels, kernel_size);
+    if (!quad) {
+        conv1d_kernel<Silu><<<conv_block_count(channels), conv_block(tokens)>>>(
+            input, window, kernel, tokens, channels, kernel_size, past, out);
+    }
     return finish_launch();
 }
 }  // namespace
@@ -174,11 +354,23 @@ Status conv1d_silu_batch(const float* input, float* const* windows,
         pointers.window[index] = windows[index];
         pointers.past[index] = pasts[index];
     }
-    conv1d_batch_kernel<true>
-        <<<dim3(static_cast<unsigned>(conv_block_count(channels)),
-                static_cast<unsigned>(batch)),
-           conv_block(tokens)>>>(input, pointers, kernel, tokens, channels,
-                                 kernel_size, out);
+    const dim3 block = conv_quad_block(tokens);
+    const unsigned sequences = static_cast<unsigned>(batch);
+    const bool quad = dispatch_conv1d_quad(
+        [&](auto taps) {
+            conv1d_quad_batch_kernel<decltype(taps)::value>
+                <<<dim3(static_cast<unsigned>(
+                            conv_quad_block_count(channels, tokens)),
+                        sequences),
+                   block>>>(input, pointers, kernel, tokens, channels, out);
+        },
+        channels, kernel_size);
+    if (!quad) {
+        conv1d_batch_kernel<true>
+            <<<dim3(static_cast<unsigned>(conv_block_count(channels)), sequences),
+               conv_block(tokens)>>>(input, pointers, kernel, tokens, channels,
+                                     kernel_size, out);
+    }
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda
