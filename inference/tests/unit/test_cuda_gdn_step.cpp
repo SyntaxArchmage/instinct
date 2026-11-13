@@ -90,24 +90,30 @@ void check_case(int heads, int key_heads, int key_dim, int value_dim,
 // floating-point association by construction, so it has to converge inside these
 // measured numbers instead of having the tolerances loosened for it; the table is
 // recorded in 08 section 10.
-void report_envelope(const std::vector<float>& actual,
+bool report_envelope(const std::vector<float>& actual,
                      const std::vector<float>& expected, const char* label) {
     double max_abs = 0.0;
     double max_rel = 0.0;
+    bool finite = true;
     for (std::size_t i = 0; i < actual.size(); ++i) {
+        if (!std::isfinite(actual[i]) || !std::isfinite(expected[i])) {
+            finite = false;
+        }
         const double diff = std::fabs(static_cast<double>(actual[i]) - expected[i]);
         if (diff > max_abs) max_abs = diff;
         const double denom = std::fabs(static_cast<double>(expected[i]));
         if (denom > 0.0 && diff / denom > max_rel) max_rel = diff / denom;
     }
-    std::printf("scan envelope %-30s max_abs=%.3e max_rel=%.3e\n", label, max_abs,
-                max_rel);
+    std::printf("scan envelope %-30s max_abs=%.3e max_rel=%.3e finite=%s\n", label,
+                max_abs, max_rel, finite ? "yes" : "no");
+    return finite;
 }
 
 // The serial scan over `tokens` steps on the shape families the chunked form must
 // cover, against the CPU reference applied once per token.
 void check_scan_envelope(int heads, int key_heads, int key_dim, int value_dim,
-                         int tokens, const char* name, bool assert_close) {
+                         int tokens, const char* name, bool assert_close,
+                         bool deployed_inputs = false) {
     const std::size_t state_values =
         static_cast<std::size_t>(heads) * key_dim * value_dim;
     const std::size_t qk_values =
@@ -116,12 +122,25 @@ void check_scan_envelope(int heads, int key_heads, int key_dim, int value_dim,
         static_cast<std::size_t>(tokens) * heads * value_dim;
     std::vector<float> state = instinct::test::pattern(state_values, 5, 7, 13);
     const std::vector<float> q = instinct::test::pattern(qk_values, 3, 1, 11);
-    const std::vector<float> k = instinct::test::pattern(qk_values, 7, 5, 17);
+    std::vector<float> k = instinct::test::pattern(qk_values, 7, 5, 17);
     const std::vector<float> v = instinct::test::pattern(v_values, 2, 9, 19);
-    const std::vector<float> gate =
-        instinct::test::pattern(static_cast<std::size_t>(tokens) * heads, 1, 3, 7);
-    const std::vector<float> beta =
+    std::vector<float> gate = instinct::test::pattern(
+        static_cast<std::size_t>(tokens) * heads, 1, 3, 7);
+    std::vector<float> beta =
         instinct::test::pattern(static_cast<std::size_t>(tokens) * heads, 3, 2, 5);
+    if (deployed_inputs) {
+        // The deployed GDN l2-normalizes k per key head, gates with positive
+        // sigmoid beta, and keeps state across the window. Mirror that here so
+        // the long audit is stable and measures accumulation, not a sawtooth
+        // pattern's anti-contractive stress trajectory.
+        for (int t = 0; t < tokens; ++t) {
+            instinct::kernel::l2_normalize_heads(
+                k.data() + static_cast<std::size_t>(t) * key_heads * key_dim,
+                key_heads, key_dim, 1e-6f);
+        }
+        for (float& value : beta) value = 0.25f - 0.25f * value;
+        for (float& value : gate) value *= 0.1f;
+    }
 
     std::vector<float> expected_state = state;
     std::vector<float> expected_out(v_values);
@@ -178,10 +197,10 @@ void check_scan_envelope(int heads, int key_heads, int key_dim, int value_dim,
     std::vector<float> actual_out(v_values);
     CHECK(device_state.download(actual_state.data(), state.size() * sizeof(float)));
     CHECK(device_out.download(actual_out.data(), v_values * sizeof(float)));
-    report_envelope(actual_state, expected_state,
-                    (std::string(name) + " state").c_str());
-    report_envelope(actual_out, expected_out,
-                    (std::string(name) + " out").c_str());
+    CHECK(report_envelope(actual_state, expected_state,
+                          (std::string(name) + " state").c_str()));
+    CHECK(report_envelope(actual_out, expected_out,
+                          (std::string(name) + " out").c_str()));
     // The small shapes hold the tight envelope (the 27B shape has no tight
     // target, so it is only reported and generation parity decides it).
     if (assert_close) {
@@ -336,6 +355,10 @@ void check_gdn_step() {
     // tail; its envelope is recorded, not asserted.
     check_scan_envelope(48, 16, 128, 128, 8, "27B shape tokens 8", false);
     check_scan_envelope(48, 16, 128, 128, 3, "27B shape tokens 3", false);
+    // Deployed-regime audit: normalized k, positive beta and long state memory
+    // over the whole 128-token prefill chunk; the report must stay finite.
+    check_scan_envelope(48, 16, 128, 128, 128, "27B shape tokens 128", false,
+                        /*deployed_inputs=*/true);
 
     // The executable chunked-WY reference the CUDA slice will be held to.
     check_chunked_reference();

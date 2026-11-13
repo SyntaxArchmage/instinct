@@ -21,6 +21,9 @@ namespace {
 constexpr int kQ8Block = static_cast<int>(instinct::kernel::kQ8_0BlockSize);
 // The deployed prefill chunk: 128 tokens = 16 full-width tile launches.
 constexpr int kPrefillChunk = 128;
+// out_dim that meets full_tile_rows()'s 16-block threshold, so a linear call
+// takes the Rows=4 full tile instead of the one-row fallback.
+constexpr int kFullTileOutDim = 512;
 
 // Rounds half to even, matching __float2int_rn in the kernel.
 std::vector<float> effective_input(std::int32_t type,
@@ -175,16 +178,12 @@ void check_epilogue(const instinct::test::Bytes& weight, std::int32_t type, int 
     }
 }
 
-void check_rms_norm_q4() {
-    constexpr int rows = 2;
+void check_rms_norm_q4_rows(const instinct::test::Bytes& weight,
+                            const std::vector<float>& norm_weight, int rows) {
     constexpr int size = 5120;
-    constexpr int out_dim = 64;
+    constexpr int out_dim = kFullTileOutDim;
     const std::vector<float> x =
         instinct::test::pattern(static_cast<std::size_t>(rows) * size);
-    const std::vector<float> norm_weight =
-        instinct::test::pattern(static_cast<std::size_t>(size), 3, 1, 5);
-    const auto weight =
-        instinct::test::q4_0_data(static_cast<std::size_t>(out_dim) * size);
     instinct::test::DeviceBuffer device_x;
     instinct::test::DeviceBuffer device_norm;
     instinct::test::DeviceBuffer device_out1;
@@ -244,6 +243,18 @@ void check_rms_norm_q4() {
               device_weight.data(), instinct::test::kQ4_0,
               static_cast<const float*>(device_out2.data()), rows, out_dim, size,
               static_cast<float*>(device_y2.data()), &activation) == Status::Error);
+}
+
+void check_rms_norm_q4() {
+    constexpr int size = 5120;
+    const auto weight = instinct::test::q4_0_data(
+        static_cast<std::size_t>(kFullTileOutDim) * size);
+    const auto norm_weight = instinct::test::pattern(
+        static_cast<std::size_t>(size), 3, 1, 5);
+    // The fused producer's row mapping at decode and at the deployed prefill
+    // chunk; rows=128 with out_dim 512 takes the Rows=4 full tile.
+    check_rms_norm_q4_rows(weight, norm_weight, 2);
+    check_rms_norm_q4_rows(weight, norm_weight, kPrefillChunk);
 }
 
 // Shared timing harness for a batch-width sweep: one weight, 10 timed calls
@@ -1067,7 +1078,6 @@ void check_linear() {
     // Rows=4 full tile (not the one-row fallback) that the prefill matrices use.
     // Direct CPU-vs-CUDA parity here keeps a tile-split/epilogue defect from
     // being mistaken for reference/association drift.
-    constexpr int kPrefillDim = 512;
     const auto prefill = [&](const instinct::test::Bytes& w, std::int32_t type,
                              const char* name) {
         // Q4_0/Q5_K quantize activations before dp4a, so they carry the same
@@ -1075,31 +1085,31 @@ void check_linear() {
         const double tolerance =
             instinct::kernel::cuda::linear_quantizes_activation(type) ? 0.02
                                                                       : 1e-4;
-        check_parity(w, type, kPrefillDim, kPrefillDim, kPrefillChunk, name,
+        check_parity(w, type, kFullTileOutDim, kFullTileOutDim, kPrefillChunk, name,
                      /*report_max_abs=*/true, tolerance, tolerance);
     };
     const auto wide_q4_0 = instinct::test::q4_0_data(
-        static_cast<std::size_t>(kPrefillDim) * kPrefillDim);
+        static_cast<std::size_t>(kFullTileOutDim) * kFullTileOutDim);
     prefill(wide_q4_0, instinct::test::kQ4_0, "cuda linear q4_0 prefill chunk");
     prefill(instinct::test::q4_1_data(
-                static_cast<std::size_t>(kPrefillDim) * kPrefillDim),
+                static_cast<std::size_t>(kFullTileOutDim) * kFullTileOutDim),
             instinct::kernel::kTypeQ4_1, "cuda linear q4_1 prefill chunk");
     prefill(instinct::test::q5_k_data(
-                static_cast<std::size_t>(kPrefillDim) * kPrefillDim),
+                static_cast<std::size_t>(kFullTileOutDim) * kFullTileOutDim),
             instinct::kernel::kTypeQ5_K, "cuda linear q5_k prefill chunk");
     prefill(instinct::test::q6_k_data(
-                static_cast<std::size_t>(kPrefillDim) * kPrefillDim),
+                static_cast<std::size_t>(kFullTileOutDim) * kFullTileOutDim),
             instinct::kernel::kTypeQ6_K, "cuda linear q6_k prefill chunk");
     prefill(instinct::test::q8_0_data(
-                static_cast<std::size_t>(kPrefillDim) * kPrefillDim),
+                static_cast<std::size_t>(kFullTileOutDim) * kFullTileOutDim),
             instinct::kernel::kTypeQ8_0, "cuda linear q8_0 prefill chunk");
     prefill(instinct::test::f32_data(
-                static_cast<std::size_t>(kPrefillDim) * kPrefillDim, 7, 3),
+                static_cast<std::size_t>(kFullTileOutDim) * kFullTileOutDim, 7, 3),
             instinct::kernel::kTypeF32, "cuda linear f32 prefill chunk");
-    check_epilogue(wide_q4_0, instinct::test::kQ4_0, kPrefillDim, kPrefillDim,
+    check_epilogue(wide_q4_0, instinct::test::kQ4_0, kFullTileOutDim, kFullTileOutDim,
                    kPrefillChunk, EpilogueMode::Residual,
                    "cuda linear residual q4_0 prefill chunk");
-    check_epilogue(wide_q4_0, instinct::test::kQ4_0, kPrefillDim, kPrefillDim,
+    check_epilogue(wide_q4_0, instinct::test::kQ4_0, kFullTileOutDim, kFullTileOutDim,
                    kPrefillChunk, EpilogueMode::SiluMul,
                    "cuda linear silu_mul q4_0 prefill chunk");
     check_epilogue(weight, instinct::test::kQ4_0, out_dim, in_dim, seq,
