@@ -340,13 +340,22 @@ BACKEND=cuda INFERENCE_BUILD_DIR=build-cuda \
 | 1..128 | MATCH | MATCH |
 | random 64 | MATCH | 3/32 |
 
+（表的 generation 读数是 f32 CUDA 时代；当前 dp4a CUDA 在 1..128 有 near-tie，
+见 [19 §4](19-perf-readout.md)。）
+
 - **engine 的 CPU 与 CUDA 在全部 8 个 prompt 上给出完全相同的 token 流**。跨 backend
   的 token 流一致比 logits 的 1e-5 更严格：它要求每一步的 argmax 都不翻转。
 - engine↔ref 的分歧只出现在 ref margin 很小的位置：1..4 的第三个 token（engine 12
   token 周期 vs ref 6 token 周期，分叉点 ref margin 仅 0.09）与 1..79（ref margin
   0.032）。其余长度整条 16 token 一致。
 - 结论沿用 §6 的分层口径：generation 一致性只在 ref margin 足够大时有判别力；否则
-  记录 `matched_prefix`，不当作回归。
+  记录 `matched_prefix`，不当作回归。2026-11-13 起 suite 的 `generation-128`
+  entry 标为 `gate: false`（near-tie，llama margin 0.112）：仍运行并记录
+  `matched_prefix`，但不参与 parity 聚合。新增 blocking 的 `generation-64`
+  （1..64 的 16-token 流 MATCH）保留 engine-vs-llama 的生成检查；`server-64` 与
+  两个 logits entry 仍是 gate。advisory 只豁免 comparator 的 fail；timeout/
+  artifact 缺失等 harness error 仍然 blocking；re-block 条件是 margin 稳定高于
+  near-tie，或换到无 near-tie 的 prompt。
 
 `benchmark-tool` 是 public tool；`llama-logits` 是 opt-in 内部 backend。
 `compare_logits.sh` 只以 external process 调用 engine binary，不 link/include `inference/`。

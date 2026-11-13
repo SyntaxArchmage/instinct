@@ -300,7 +300,8 @@ I2 要求的跨边界数据不再靠自定义文本行。
     在 tier promotion=true、parity=ok、无 regression、无 missing required、且
     `score >= suite.promotion.min_score`（v1=1.02）时为 true；CI smoke 可以是 pass
     但永远 non-promotable，RSI 只消费 `promotable`。
-  - `--parity` 的结果必须 all pass，且 commit、backend、CLI sha256、suite parity
+  - `--parity` 的 gate entries 必须 all pass（suite 里 `gate: false` 的 advisory
+    entry 仍记录但不参与聚合），且 commit、backend、CLI sha256、suite parity
     digest 与 run 一致；gate JSON 记录 parity artifact sha256。v1 的 parity 由
     `bench.py parity` 调用既有 `compare_logits.sh` / `compare_generation.sh`。
     两条确定性 reference entry 都要求带结构化 metric：脚本把 `PARITY_JSON_OUT`
@@ -333,6 +334,14 @@ deployed tile/epilogue/fused producer/GDN scan；见 [08](08-kernel-module.md)�
 仍是 print-only，0.3–0.5 之间没有 warn 点。suite version 不升，tier digest 与
 committed baseline 仍可比；但 `parity_sha256` 会变，旧 parity artifact 必须重新
 生成后才能与新 run 配对（不需要重测）。
+
+**2026-11-13 `generation-128` 改为 advisory，新增 blocking 的 `generation-64`**：
+CUDA 的 128-token greedy 流在第二个 token 翻转一个 near-tie（llama top-1 margin 仅
+0.112），而 `logits-128` 的 top-1/top-10 一致；1..64 prompt 的 16-token 流仍是
+MATCH，因此新增它作为 blocking 的 engine-vs-llama 生成检查。`generation-128` 标为
+`gate: false`：仍运行并记录 mismatch，但不参与 parity 聚合；harness error
+（timeout/缺 artifact）不受该豁免，仍然 blocking。机制见
+[09 §7](09-benchmark-tool.md)。
 
 ### 5. RSI 可验证 metric（v1）
 
@@ -443,8 +452,9 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   `parity.json`；server entry 还嵌入该 readout（pass entry 必须有且 status 与
   entry 一致；不一致或缺失时 entry 记 error，fail entry 保留原始原因），归因内容随
   parity.json 一起进入 hash/store。
-  它是 deterministic check，但仍沿用 parity step 的 main blocking / PR advisory
-  策略，不单独定义第二种 blocking class。
+  它是 deterministic check，沿用 parity step 的 main blocking / PR advisory
+  策略；suite 的 `gate: false` 只豁免单个 advisory entry（见 §4 的
+  `generation-128` 决定），harness error 不受豁免。
 - CI 固定 `CUDA_VISIBLE_DEVICES=1`，与 B0 baseline 的 GPU UUID 对齐。27B GGUF 不进
   runner workspace：模型路径从 repo variable `INSTINCT_BENCH_MODEL` 读取；未设置时
   回退到 h800-Sparkle 的 `$HOME/workspace/instinct/var/models/...`；两者都不存在时

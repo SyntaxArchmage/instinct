@@ -524,9 +524,16 @@ class ParitySchemaTest(unittest.TestCase):
 
     def test_artifact_may_be_absent_on_a_failing_entry(self):
         payload = make_parity()
+        payload["status"] = "failed"
         payload["entries"][0]["status"] = "fail"
         del payload["entries"][0]["artifact"]
         bench.validate_parity(payload)
+
+    def test_status_must_match_the_entries(self):
+        payload = make_parity()
+        payload["status"] = "failed"
+        with self.assertRaises(bench.BenchError):
+            bench.validate_parity(payload)
 
     def test_wrong_type_fails(self):
         payload = make_parity()
@@ -2143,6 +2150,31 @@ class ReportCsvTest(unittest.TestCase):
         self.assertEqual(rows[0]["gate_baseline_id"], "")
         self.assertEqual(rows[0]["promotable"], "")
         self.assertEqual(rows[0]["parity"], "")
+
+
+class ParityStatusTest(unittest.TestCase):
+    def test_advisory_failure_stays_out_of_the_gate(self):
+        entries = [{"status": "pass"}, {"status": "fail", "gate": False}]
+        self.assertEqual(bench.parity_status(entries), "ok")
+
+    def test_gate_failure_fails_the_gate(self):
+        self.assertEqual(bench.parity_status([{"status": "fail"}]), "failed")
+
+    def test_all_advisory_entries_fail_closed(self):
+        self.assertEqual(
+            bench.parity_status([{"status": "fail", "gate": False}]),
+            "failed")
+
+
+class ParityEntryGateTest(unittest.TestCase):
+    def test_advisory_waives_a_comparator_failure(self):
+        self.assertFalse(bench.parity_entry_gate({"gate": False}, "fail"))
+
+    def test_advisory_does_not_waive_a_harness_error(self):
+        self.assertTrue(bench.parity_entry_gate({"gate": False}, "error"))
+
+    def test_absent_gate_blocks(self):
+        self.assertTrue(bench.parity_entry_gate({}, "fail"))
 
 
 if __name__ == "__main__":

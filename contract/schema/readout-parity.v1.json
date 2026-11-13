@@ -117,6 +117,10 @@
             "type": "string",
             "description": "pass | fail | error"
           },
+          "gate": {
+            "type": "boolean",
+            "description": "false for advisory entries; absent means true"
+          },
           "exit_code": {
             "type": "integer"
           },

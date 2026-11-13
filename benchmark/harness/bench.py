@@ -1059,6 +1059,8 @@ def load_suite(path: Path) -> dict:
             if not isinstance(entry, dict) or "prompt" not in entry:
                 fail(f"{kind} parity entry {entry.get('id')} is missing prompt")
             validate_prompt(entry["prompt"])
+            if not isinstance(entry.get("gate", True), bool):
+                fail(f"{kind} parity entry {entry.get('id')} has invalid gate")
             if kind in ("generation", "server"):
                 if (not isinstance(entry.get("n_tokens"), int)
                         or entry["n_tokens"] <= 0):
@@ -1075,6 +1077,8 @@ def load_suite(path: Path) -> dict:
                     validate_samples(entry.get("id"), entry["samples"])
                 if "cache" in entry:
                     validate_cache(entry.get("id"), entry["cache"])
+        if entries and not any(entry.get("gate", True) for entry in entries):
+            fail(f"{kind} parity has no gate entry")
     return data
 
 
@@ -1591,6 +1595,10 @@ def validate_parity(payload: dict) -> None:
         if artifact["status"] != entry.get("status"):
             fail(f"parity {entry.get('id')} artifact status differs from the "
                  "entry", EXIT_PARTIAL)
+    status = parity_status(payload.get("entries", []))
+    if payload.get("status") != status:
+        fail(f"parity status {payload.get('status')!r} does not match its "
+             f"entries ({status})", EXIT_PARTIAL)
 
 
 def validate_run(payload: dict) -> None:
@@ -2602,6 +2610,18 @@ def command_report(args) -> int:
     return EXIT_OK
 
 
+def parity_entry_gate(entry: dict, status: str) -> bool:
+    """Advisory entries waive comparator failures, never harness errors."""
+    return entry.get("gate", True) or status == "error"
+
+
+def parity_status(entries: list[dict]) -> str:
+    """Aggregate the gate entries; an all-advisory suite fails closed."""
+    gating = [entry for entry in entries if entry.get("gate", True)]
+    return ("ok" if gating and all(entry["status"] == "pass"
+                                   for entry in gating) else "failed")
+
+
 def command_parity(args) -> int:
     suite = load_suite(args.suite)
     engine_build = Path(args.engine_build).resolve()
@@ -2634,8 +2654,8 @@ def command_parity(args) -> int:
     model_sha = model_sha256(Path(args.model))
     env["MODEL_SHA256"] = model_sha
     entries = []
-    # Only the aggregate status feeds the gate; stop at the first failure so
-    # CI does not load the 27B model for the remaining entries.
+    # Only the aggregate status feeds the gate; stop at the first gate failure
+    # so CI does not load the 27B model for the remaining entries.
     stop = False
     for kind in PARITY_KINDS:
         if stop:
@@ -2714,12 +2734,13 @@ def command_parity(args) -> int:
                 status = "error"
                 record["status"] = "error"
                 record["error"] = payload_error
+            gate = parity_entry_gate(entry, status)
+            record["gate"] = gate
             entries.append(record)
-            if status != "pass":
+            if status != "pass" and gate:
                 stop = True
                 break
-    status = "ok" if entries and all(entry["status"] == "pass"
-                                     for entry in entries) else "failed"
+    status = parity_status(entries)
     parity = {"schema": PARITY_SCHEMA, "created_at": utc_now(),
               "suite": {"id": suite["id"], "version": suite["version"],
                         "file_sha256": sha256_file(args.suite),

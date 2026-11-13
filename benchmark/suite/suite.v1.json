@@ -116,13 +116,23 @@
     ],
     "generation": [
       {
+        "id": "generation-64",
+        "prompt": {
+          "kind": "range",
+          "start": 1,
+          "count": 64
+        },
+        "n_tokens": 16
+      },
+      {
         "id": "generation-128",
         "prompt": {
           "kind": "range",
           "start": 1,
           "count": 128
         },
-        "n_tokens": 16
+        "n_tokens": 16,
+        "gate": false
       }
     ],
     "server": [
