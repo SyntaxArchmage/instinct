@@ -239,6 +239,34 @@ __global__ void quantize_q8_kernel(const float* __restrict__ x, int blocks,
     scales[block] = scale;
 }
 
+// One thread per 32-value block of the q8 workspace: the block's activation sum
+// for the Q5_K min term, in .y, next to a copy of the block's q8 scale in .x.
+// The prefill tile would otherwise recompute that integer in every output row's
+// warp (two dp4a per lane span), and it loads the scale for the dot term
+// anyway, so one 8-byte load per (token, block) replaces a scale load plus the
+// two dp4a the sum costs. The sum is exact in f32 (|sum| <= 127 * 32).
+constexpr int kMinTermThreads = 64;
+
+__global__ void q5k_min_terms_kernel(const int8_t* __restrict__ xq,
+                                     const float* __restrict__ xscale, int blocks,
+                                     float2* __restrict__ terms) {
+    const int block = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                      static_cast<int>(threadIdx.x);
+    if (block >= blocks) return;
+    // The block is four lane-major spans of eight int8, so two int4 loads cover
+    // it and the four span sums add up to the block sum.
+    const int4* spans = reinterpret_cast<const int4*>(
+        xq + static_cast<std::size_t>(block) * kQ8BlockValues);
+    const int4 low = spans[0];
+    const int4 high = spans[1];
+    const int ones = 0x01010101;
+    const int sum = __dp4a(low.x, ones, __dp4a(low.y, ones, 0)) +
+                    __dp4a(low.z, ones, __dp4a(low.w, ones, 0)) +
+                    __dp4a(high.x, ones, __dp4a(high.y, ones, 0)) +
+                    __dp4a(high.z, ones, __dp4a(high.w, ones, 0));
+    terms[block] = make_float2(xscale[block], static_cast<float>(sum));
+}
+
 // dp4a variant of the Q4_0 lane path. Same tile/row mapping as
 // linear_warp_kernel; `xq`/`xscale` cover the whole chunk (token row major,
 // in_dim/32 scales per token row). One block's share of the output tile is
@@ -364,13 +392,18 @@ bool quantize_q8_rows(const float* x, int rows, int in_dim) {
 // Q5_K x int8 activations, dp4a: one lane group (4 lanes) owns one 32-element
 // sub-block of a 256-element block. The 5-bit weight becomes int8 (0..31); the
 // block formula d*s*q - dmin*m splits into an int dot and a quantized-activation
-// sum term scaled by the per-sub-block min. Decode and prefill both use it.
+// sum term scaled by the per-sub-block min. Decode and prefill both use it; the
+// prefill tile reads the min term's activation sums from the workspace plane
+// (q5k_min_terms_kernel) because every output row would otherwise recompute
+// them for the same activation, while the decode tile recomputes them inline
+// where the extra pass costs more than it saves.
 template <int Tokens>
 __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
     linear_q5k_dp4a_kernel(const std::uint8_t* __restrict__ weight,
                            const int8_t* __restrict__ xq,
-                           const float* __restrict__ xscale, int out_dim, int in_dim,
-                           EpilogueArgs epilogue, float* y) {
+                           const float* __restrict__ xscale,
+                           const float2* __restrict__ min_terms, int out_dim,
+                           int in_dim, EpilogueArgs epilogue, float* y) {
     const WarpTile<1, Tokens> tile = warp_tile<1, Tokens>();
     if (tile.o >= out_dim) return;
     static_assert(kUnitsPerWarp == Q5_KBlock::kSubBlocks,
@@ -422,16 +455,35 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
             // load (q8_workspace.cuh).
             const int2 pair = *reinterpret_cast<const int2*>(
                 act + q8_lane_offset(tile.lane_in_unit));
-            const float ascale = xscale[block32];
-            // The min term is per lane: sum only this lane's 8 int8 values.
-            const int lane_sum = __dp4a(pair.x, 0x01010101,
-                                        __dp4a(pair.y, 0x01010101, 0));
+            // The min term needs the whole 32-value block's activation sum and
+            // pays it once per unit, so lane 0 of the unit carries it. The
+            // prefill widths read the plane the pass built, which also carries
+            // the block's q8 scale, so one 8-byte load replaces the scale load
+            // and the sums every output row would otherwise recompute; the
+            // one-token width loads the scale and sums the block inline, where a
+            // launch would cost more than the two dp4a it saves. Both paths end
+            // up with the same sum and scale, so a batched call and a one-token
+            // call stay bitwise.
+            float ascale = 0.0f;
+            float block_sum = 0.0f;
+            if constexpr (Tokens > 1) {
+                const float2 term = min_terms[block32];
+                ascale = term.x;
+                block_sum = term.y;
+            } else {
+                int sum =
+                    __dp4a(pair.x, 0x01010101, __dp4a(pair.y, 0x01010101, 0));
+                sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+                sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+                ascale = xscale[block32];
+                block_sum = static_cast<float>(sum);
+            }
             const int dot = __dp4a(packed_low, pair.x,
                                    __dp4a(packed_high, pair.y, 0));
+            // Lanes 1-3 add exactly zero, so the block sum is counted once.
+            const float min_term = tile.lane_in_unit == 0 ? -beta : 0.0f;
             sums[0][t] +=
-                (alpha * static_cast<float>(dot) -
-                 beta * static_cast<float>(lane_sum)) *
-                ascale;
+                (alpha * static_cast<float>(dot) + min_term * block_sum) * ascale;
         }
     }
     write_tile<1, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,
@@ -572,10 +624,19 @@ template <int Tokens>
 void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xscale,
                           int tokens, int out_dim, int in_dim,
                           EpilogueArgs epilogue, float* y) {
+    // Only the prefill widths amortize the pass: the full tile reads each
+    // token's block sums once per output row, while a one-token tile reads them
+    // once per call and sums them inline instead.
+    if constexpr (Tokens > 1) {
+        const int blocks = tokens * (in_dim / kQ8BlockValues);
+        q5k_min_terms_kernel<<<(blocks + kMinTermThreads - 1) / kMinTermThreads,
+                               kMinTermThreads>>>(xq, xscale, blocks,
+                                                  q8_workspace.min_terms);
+    }
     linear_q5k_dp4a_kernel<Tokens>
         <<<tile_grid<Tokens, 1>(tokens, out_dim), kThreadsPerBlock>>>(
-            static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
-            epilogue, y);
+            static_cast<const std::uint8_t*>(weight), xq, xscale,
+            q8_workspace.min_terms, out_dim, in_dim, epilogue, y);
 }
 
 // Row-split lane path: one block per output row with every warp splitting the

@@ -42,13 +42,20 @@ __device__ __forceinline__ std::int8_t q8_value(float value, float inv_scale) {
 
 // Thread-local int8 activation workspace, grown on demand. The engine runs one
 // stream and one forward at a time (the DeferSync contract), so a per-host-
-// thread buffer matches the existing ownership model. Values and scales share
-// one allocation, and growth doubles the capacity so a model's sequence of
-// per-layer shapes reallocates O(log max) times instead of once per maximum.
+// thread buffer matches the existing ownership model. Values, scales and the
+// min-term plane share one allocation, and growth doubles the capacity so a
+// model's sequence of per-layer shapes reallocates O(log max) times instead of
+// once per maximum.
 struct Q8Workspace {
     void* buffer = nullptr;
     int8_t* values = nullptr;
     float* scales = nullptr;
+    // One entry per 32-value block, indexed by the block's position in the
+    // fill: the block's activation sum (for the Q5_K min term) next to a copy of
+    // its q8 scale, so a prefill tile fetches both with one load instead of
+    // recomputing the sum in every output row's warp. The pass that fills it is
+    // in linear.cu; a quarter byte per activation value on top of the values.
+    float2* min_terms = nullptr;
     std::size_t elements = 0;
     // Any fill (the standalone quantizer or the fused rms_norm kernel)
     // overwrites values/scales; only advance_q8_generation() invalidates
@@ -64,16 +71,21 @@ inline bool ensure_q8_workspace(std::size_t elements) {
         (std::max(elements, q8_workspace.elements * 2) + kQ8BlockValues - 1) /
         kQ8BlockValues * kQ8BlockValues;
     const std::size_t scale_offset = (capacity + 3) & ~std::size_t{3};
+    // The min-term plane holds float2 and is read as one 8-byte load per block.
+    const std::size_t term_offset =
+        (scale_offset + capacity / kQ8BlockValues * sizeof(float) + 7) &
+        ~std::size_t{7};
     const std::size_t bytes =
-        scale_offset + capacity / kQ8BlockValues * sizeof(float);
+        term_offset + capacity / kQ8BlockValues * sizeof(float2);
     if (q8_workspace.buffer != nullptr) (void)cudaFree(q8_workspace.buffer);
     q8_workspace = {};
     void* buffer = nullptr;
     if (cudaMalloc(&buffer, bytes) != cudaSuccess) return false;
+    std::uint8_t* base = static_cast<std::uint8_t*>(buffer);
     q8_workspace.buffer = buffer;
     q8_workspace.values = static_cast<int8_t*>(buffer);
-    q8_workspace.scales =
-        reinterpret_cast<float*>(static_cast<std::uint8_t*>(buffer) + scale_offset);
+    q8_workspace.scales = reinterpret_cast<float*>(base + scale_offset);
+    q8_workspace.min_terms = reinterpret_cast<float2*>(base + term_offset);
     q8_workspace.elements = capacity;
     return true;
 }
