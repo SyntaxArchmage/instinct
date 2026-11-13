@@ -475,15 +475,18 @@ void check_attention() {
     }
     check_case(3, 5, 4, 2, 64, "cuda attention prefill+past", device_q, device_k,
                device_v, device_out);
-    // The tiled prefill must be bitwise with the row-at-a-time path it replaced.
-    {
+    // The tiled prefill must be bitwise with the row-at-a-time path it replaced,
+    // in both value-span layouts: head dim 32 keeps the lane-strided one, and
+    // head dim 256 (a multiple of the 128-float half) is the wide one both
+    // prefill kernels move V spans and the output row with.
+    for (const int head_dim : {32, 256}) {
         constexpr int kRows = 4;
         // Enough warps that the tile's fill gate selects the tiled path
         // (17*96/2 = 816 tiled warps >= 768), and not a multiple of the tile so
         // the partial tail is covered too.
         constexpr int kQ = 4 * kRows + 1;
         constexpr int kKv = kQ + 7;
-        const Case c = make_case(kQ, kKv, 96, 1, 32);
+        const Case c = make_case(kQ, kKv, 96, 1, head_dim);
         const std::size_t bytes = c.q.size() * sizeof(float);
         instinct::test::DeviceBuffer tiled;
         instinct::test::DeviceBuffer rowwise;
@@ -502,17 +505,21 @@ void check_attention() {
         const auto* k_ptr = static_cast<const float*>(big_k.data());
         const auto* v_ptr = static_cast<const float*>(big_v.data());
         CHECK(instinct::kernel::cuda::attention(
-                  q_ptr, k_ptr, v_ptr, kQ, kKv, 96, 1, 32,
+                  q_ptr, k_ptr, v_ptr, kQ, kKv, 96, 1, head_dim,
                   static_cast<float*>(tiled.data())) ==
               instinct::kernel::cuda::Status::Ok);
         CHECK(instinct::kernel::cuda::attention_rows(
-                  q_ptr, k_ptr, v_ptr, kQ, kKv, 96, 1, 32,
+                  q_ptr, k_ptr, v_ptr, kQ, kKv, 96, 1, head_dim,
                   static_cast<float*>(rowwise.data())) ==
               instinct::kernel::cuda::Status::Ok);
+        // The tiled path against the float reference as well: it is the deployed
+        // prefill kernel, and this is the only case that reaches its wide
+        // value-span layout.
         std::vector<float> a(c.q.size());
         std::vector<float> b(c.q.size());
         CHECK(tiled.download(a.data(), bytes));
         CHECK(rowwise.download(b.data(), bytes));
+        expect_out(tiled, c.expected, "cuda attention tiled prefill");
         std::size_t first_diff = a.size();
         double max_abs = 0.0;
         for (std::size_t i = 0; i < a.size(); ++i) {
@@ -520,9 +527,9 @@ void check_attention() {
             if (diff > 0.0 && first_diff == a.size()) first_diff = i;
             if (diff > max_abs) max_abs = diff;
         }
-        std::printf("tiled-vs-rowwise: %s first_diff=%zu max_abs=%.9g\n",
-                    first_diff == a.size() ? "bitwise" : "DIFF", first_diff,
-                    max_abs);
+        std::printf("tiled-vs-rowwise head_dim=%d: %s first_diff=%zu max_abs=%.9g\n",
+                    head_dim, first_diff == a.size() ? "bitwise" : "DIFF",
+                    first_diff, max_abs);
         CHECK(a == b);
     }
     check_case(1, 4, 4, 1, 32, "cuda attention decode", device_q, device_k, device_v,

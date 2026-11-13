@@ -31,19 +31,43 @@ constexpr int split_block_count(int warps) {
     return (warps + kSplitWarpsPerBlock - 1) / kSplitWarpsPerBlock;
 }
 
-// Loads this lane's Values-element span at `offset` out of `base`.
-template <int Values>
+// Loads this lane's Values-element span at `offset` out of `base`. The default
+// layout is lane-strided: element 32*i + lane. Wide is the prefill *value-side*
+// layout: one float4 per 128-element half of the head dim, i.e. lane L owns
+// elements 4L..4L+3 of each half, so a V span is Values/4 16-byte loads instead
+// of Values 4-byte ones. Values must be a multiple of 4 for that, which also
+// keeps every span offset a multiple of 128 floats, so the float4 accesses are
+// aligned for any 16-byte-aligned base. It is only ever used for V and for the
+// output store: K and q keep the strided layout, because those feed the
+// cross-lane dot and are what fixes the per-key reduction order. Each V
+// accumulator element still sums one value position over the keys in key order,
+// and the store writes it back to the same address, so the wide layout is
+// bitwise with the strided one.
+template <int Values, bool Wide = false>
 __device__ __forceinline__ void load_span(const float* base, int lane,
                                           std::size_t offset,
                                           float (&values)[Values]) {
+    if constexpr (Wide) {
+        static_assert(Values % 4 == 0, "the wide span layout needs whole float4s");
 #pragma unroll
-    for (int i = 0; i < Values; ++i) {
-        values[i] = base[offset + lane + 32 * i];
+        for (int half = 0; half < Values / 4; ++half) {
+            const float4 group = *reinterpret_cast<const float4*>(
+                base + offset + 128 * half + 4 * lane);
+            values[4 * half + 0] = group.x;
+            values[4 * half + 1] = group.y;
+            values[4 * half + 2] = group.z;
+            values[4 * half + 3] = group.w;
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < Values; ++i) {
+            values[i] = base[offset + lane + 32 * i];
+        }
     }
 }
 
-// Same load, pre-scaled: q uses the lane-strided K/V layout but is scaled by
-// 1/sqrt(d)*log2(e) once on the way into the online softmax.
+// Same load, pre-scaled: q is scaled by 1/sqrt(d)*log2(e) once on the way into
+// the online softmax. q keeps the strided layout (see load_span).
 template <int Values>
 __device__ __forceinline__ void load_span_scaled(const float* base, int lane,
                                                  std::size_t offset, float scale,
@@ -51,6 +75,28 @@ __device__ __forceinline__ void load_span_scaled(const float* base, int lane,
 #pragma unroll
     for (int i = 0; i < Values; ++i) {
         values[i] = base[offset + lane + 32 * i] * scale;
+    }
+}
+
+// Writes this lane's span back, scaled once on the way out. Mirrors load_span,
+// including the wide layout.
+template <int Values, bool Wide = false>
+__device__ __forceinline__ void store_span(float* base, int lane,
+                                           std::size_t offset, float scale,
+                                           const float (&values)[Values]) {
+    if constexpr (Wide) {
+        static_assert(Values % 4 == 0, "the wide span layout needs whole float4s");
+#pragma unroll
+        for (int half = 0; half < Values / 4; ++half) {
+            *reinterpret_cast<float4*>(base + offset + 128 * half + 4 * lane) =
+                make_float4(values[4 * half + 0] * scale, values[4 * half + 1] * scale,
+                            values[4 * half + 2] * scale, values[4 * half + 3] * scale);
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < Values; ++i) {
+            base[offset + lane + 32 * i] = values[i] * scale;
+        }
     }
 }
 
@@ -119,7 +165,7 @@ __device__ __forceinline__ void attend_key_update(
 // so a multi-head warp is bitwise with HeadsPerWarp = 1. The next key's K/V
 // are loaded before the current key's dot reduction, so the dependent shuffle
 // chain hides that load latency.
-template <int Values, int HeadsPerWarp>
+template <int Values, int HeadsPerWarp, bool Wide = false>
 __device__ __forceinline__ void attend_range(
     const float (&q_values)[HeadsPerWarp][Values], const float* k, const float* v,
     int kv_head, int kv_heads, int begin, int end,
@@ -136,13 +182,13 @@ __device__ __forceinline__ void attend_range(
     float next_v[Values];
     if (begin < end) {
         load_span<Values>(k, lane, offset, current_k);
-        load_span<Values>(v, lane, offset, current_v);
+        load_span<Values, Wide>(v, lane, offset, current_v);
     }
     for (int j = begin; j < end; ++j) {
         const bool has_next = j + 1 < end;
         if (has_next) {
             load_span<Values>(k, lane, offset + span, next_k);
-            load_span<Values>(v, lane, offset + span, next_v);
+            load_span<Values, Wide>(v, lane, offset + span, next_v);
         }
         attend_key_update<Values, HeadsPerWarp>(q_values, current_k, current_v,
                                                 acc, running_max, running_sum);
@@ -233,9 +279,10 @@ __device__ __forceinline__ void attend_range_async(
     }
 }
 
-// One (query row, head) decode step; shared by the single- and multi-sequence
-// decode kernels.
-template <int Values>
+// One (query row, head) step; the body the single- and multi-sequence decode
+// kernels and the row-at-a-time prefill kernel share. Wide selects the prefill
+// span layout (see load_span); the decode kernels take the default.
+template <int Values, bool Wide = false>
 __device__ __forceinline__ void attend_head(const float* q, const float* k,
                                             const float* v, int head, int heads,
                                             int kv_heads, int keys, float* out) {
@@ -250,19 +297,18 @@ __device__ __forceinline__ void attend_head(const float* q, const float* k,
     load_span_scaled<Values>(q, lane, offset, scale, q_values[0]);
     float running_max[1] = {-INFINITY};
     float running_sum[1] = {0.0f};
-    attend_range<Values, 1>(q_values, k, v, kv_head, kv_heads, 0, keys, acc,
-                            running_max, running_sum);
+    attend_range<Values, 1, Wide>(q_values, k, v, kv_head, kv_heads, 0, keys, acc,
+                                  running_max, running_sum);
 
     const float inv_sum = 1.0f / running_sum[0];
-#pragma unroll
-    for (int i = 0; i < Values; ++i) {
-        out[offset + lane + 32 * i] = acc[0][i] * inv_sum;
-    }
+    store_span<Values, Wide>(out, lane, offset, inv_sum, acc[0]);
 }
 
 // One warp per (query row, head); Values = head_dim / 32 per lane.
-// Prefill: one warp per (Rows consecutive query rows, head). Every key's K and
-// V are loaded once and feed each row whose causal bound still admits it, while
+// Prefill: one warp per (Rows consecutive query rows, head), with the wide
+// value-side span layout wherever the head dim is a multiple of 128 floats.
+// Every key's K and V are loaded once and feed each row whose causal bound
+// still admits it, while
 // each row keeps its own online-softmax sequence in key order -- the same
 // dot-then-update order the row-at-a-time path uses, so Rows > 1 is bitwise
 // with Rows == 1 and the K/V traffic drops by a factor of Rows. A tile doubles
@@ -282,8 +328,11 @@ constexpr int prefill_block_count(int warps) {
 }
 
 // Row-at-a-time prefill: one warp per (query row, head), the shape the tiled
-// kernel replaces where the grid can afford the tile.
-template <int Values>
+// kernel replaces where the grid can afford the tile. Wide selects the same
+// prefill span layout the tiled kernel uses, so the two prefill paths stay
+// bitwise; the one-row call is the decode shape and keeps the lane-strided
+// layout its cells were tuned with.
+template <int Values, bool Wide>
 __global__ void attention_rowwise_kernel(const float* __restrict__ q,
                                          const float* __restrict__ k,
                                          const float* __restrict__ v, int q_len,
@@ -299,8 +348,8 @@ __global__ void attention_rowwise_kernel(const float* __restrict__ q,
     const int keys = kv_len - q_len + t + 1;
     const std::size_t row_offset =
         static_cast<std::size_t>(t) * heads * kHeadDim;
-    attend_head<Values>(q + row_offset, k, v, h, heads, kv_heads, keys,
-                        out + row_offset);
+    attend_head<Values, Wide>(q + row_offset, k, v, h, heads, kv_heads, keys,
+                              out + row_offset);
 }
 
 template <int Values, int Rows>
@@ -309,6 +358,11 @@ __global__ void attention_kernel(const float* __restrict__ q,
                                  const float* __restrict__ v, int q_len, int kv_len,
                                  int heads, int kv_heads, float* __restrict__ out) {
     constexpr int kHeadDim = Values * 32;
+    // The prefill value-side layout: four consecutive value-dim floats per lane
+    // per 128-element half, so a V span is Values/4 16-byte loads and the row's
+    // output Values/4 16-byte stores instead of Values 4-byte ones each. K keeps
+    // the strided layout, so the dot and its reduction order do not move.
+    constexpr bool kWide = Values % 4 == 0;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int tiles = (q_len + Rows - 1) / Rows;
@@ -349,13 +403,13 @@ __global__ void attention_kernel(const float* __restrict__ q,
     float next_v[Values];
     if (last_keys > 0) {
         load_span<Values>(k, lane, offset, current_k);
-        load_span<Values>(v, lane, offset, current_v);
+        load_span<Values, kWide>(v, lane, offset, current_v);
     }
     for (int j = 0; j < last_keys; ++j) {
         const bool has_next = j + 1 < last_keys;
         if (has_next) {
             load_span<Values>(k, lane, offset + span, next_k);
-            load_span<Values>(v, lane, offset + span, next_v);
+            load_span<Values, kWide>(v, lane, offset + span, next_v);
         }
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
@@ -385,10 +439,7 @@ __global__ void attention_kernel(const float* __restrict__ q,
             float* row_out =
                 out + static_cast<std::size_t>(first + r) * heads * kHeadDim +
                 static_cast<std::size_t>(h) * kHeadDim;
-#pragma unroll
-            for (int i = 0; i < Values; ++i) {
-                row_out[lane + 32 * i] = acc[r][i] * inv_sum;
-            }
+            store_span<Values, kWide>(row_out, lane, 0, inv_sum, acc[r]);
         }
     }
 }
@@ -698,7 +749,15 @@ template <int Values>
 void launch_attention_rowwise(const float* q, const float* k, const float* v,
                               int q_len, int kv_len, int heads, int kv_heads,
                               float* out, int blocks) {
-    attention_rowwise_kernel<Values><<<blocks, 32 * kPrefillWarpsPerBlock>>>(
+    if constexpr (Values % 4 == 0) {
+        if (q_len > 1) {
+            attention_rowwise_kernel<Values, true>
+                <<<blocks, 32 * kPrefillWarpsPerBlock>>>(q, k, v, q_len, kv_len,
+                                                         heads, kv_heads, out);
+            return;
+        }
+    }
+    attention_rowwise_kernel<Values, false><<<blocks, 32 * kPrefillWarpsPerBlock>>>(
         q, k, v, q_len, kv_len, heads, kv_heads, out);
 }
 
