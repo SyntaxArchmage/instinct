@@ -661,14 +661,19 @@ constexpr bool row_split_lane_path(int out_dim) {
     return kRowSplitLanePath<Unit> && out_dim <= kNarrowRowMaxOutDim;
 }
 
-// One narrow-out_dim block: `row` of the weight matrix over the token tile that
-// starts at `first`. Shared by the single-matrix kernel and the paired kernel,
-// so their per-block arithmetic cannot drift.
-template <typename Unit, int Tokens>
+// One narrow-out_dim block: `Rows` consecutive rows of the weight matrix over
+// the token tile that starts at `first`. Each lane loads a unit of the
+// activation once and multiplies it into every row's accumulator (the
+// accumulate_rows pattern the warp-tile kernels use), so one x pass serves Rows
+// rows and the dominant stream is paid once; each row still owns kWarps warp
+// partials and the same sequential combine, so the result is bitwise with the
+// one-row block. Shared by the single-matrix kernel (Rows = 1) and the paired
+// kernel, so their per-block arithmetic cannot drift.
+template <typename Unit, int Tokens, int Rows>
 __device__ __forceinline__ void row_split_block(
     const std::uint8_t* __restrict__ weight, const float* __restrict__ x,
     int out_dim, int in_dim, EpilogueArgs epilogue, float* __restrict__ y,
-    int row, int first) {
+    int row_block, int first) {
     constexpr int kWarps = kThreadsPerBlock / 32;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -676,9 +681,10 @@ __device__ __forceinline__ void row_split_block(
     const int unit_group = lane / kLinearLanesPerUnit;
     const int units = in_dim / Unit::kSize;
     const std::size_t row_bytes = static_cast<std::size_t>(units) * Unit::kBytes;
-    const std::uint8_t* row_base = weight + static_cast<std::size_t>(row) * row_bytes;
-    __shared__ float partial[kWarps][Tokens];
-    float sums[1][Tokens] = {};
+    const std::uint8_t* row_base =
+        weight + static_cast<std::size_t>(row_block) * row_bytes;
+    __shared__ float partial[Rows][kWarps][Tokens];
+    float sums[Rows][Tokens] = {};
     // Out_dim=48 leaves each lane group only 2-3 unit iterations; the decode
     // shapes (<=2 tokens) unroll a pair so the loop exposes two rounds of load
     // latency instead of one. Wide token tiles already carry 20 loads per unit.
@@ -688,27 +694,38 @@ __device__ __forceinline__ void row_split_block(
         const std::size_t offset =
             static_cast<std::size_t>(unit_index) * Unit::kSize +
             Unit::kLaneStride * lane_in_unit;
-        accumulate_rows<Unit, Tokens, 1>(
-            row_base, row_bytes, 1, unit_index, lane_in_unit,
+        accumulate_rows<Unit, Tokens, Rows>(
+            row_base, row_bytes, out_dim - row_block, unit_index, lane_in_unit,
             x + static_cast<std::size_t>(first) * in_dim + offset, in_dim, sums);
     }
 #pragma unroll
-    for (int t = 0; t < Tokens; ++t) {
-        const float total = warp_sum(sums[0][t]);
-        if (lane == 0) partial[warp][t] = total;
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const float total = warp_sum(sums[r][t]);
+            if (lane == 0) partial[r][warp][t] = total;
+        }
     }
     __syncthreads();
-    // One thread per token combines the kWarps warp partials and writes the
-    // epilogue for (token, row).
-    if (warp == 0 && lane < Tokens) {
-        float total = 0.0f;
+    // One thread per (row, token) of the block combines that row's kWarps warp
+    // partials and writes the epilogue; Rows * Tokens fits one warp.
+    constexpr int kResults = Rows * Tokens;
+    static_assert(kResults <= 32, "one warp combines the block's results");
+    if (warp == 0 && lane < kResults) {
+        // Lane = token * Rows + row, so both indices are shifts (or folds).
+        const int r = lane % Rows;
+        const int t = lane / Rows;
+        const int row = row_block + r;
+        if (row < out_dim) {
+            float total = 0.0f;
 #pragma unroll
-        for (int w = 0; w < kWarps; ++w) {
-            total += partial[w][lane];
+            for (int w = 0; w < kWarps; ++w) {
+                total += partial[r][w][t];
+            }
+            const std::size_t index =
+                static_cast<std::size_t>(first + t) * out_dim + row;
+            store_epilogue(total, index, row, epilogue, y);
         }
-        const std::size_t index =
-            static_cast<std::size_t>(first + lane) * out_dim + row;
-        store_epilogue(total, index, row, epilogue, y);
     }
 }
 
@@ -717,16 +734,18 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     linear_row_split_kernel(const std::uint8_t* __restrict__ weight,
                             const float* __restrict__ x, int out_dim, int in_dim,
                             EpilogueArgs epilogue, float* __restrict__ y) {
-    row_split_block<Unit, Tokens>(weight, x, out_dim, in_dim, epilogue, y,
-                                  static_cast<int>(blockIdx.x),
-                                  static_cast<int>(blockIdx.y) * Tokens);
+    row_split_block<Unit, Tokens, 1>(weight, x, out_dim, in_dim, epilogue, y,
+                                     static_cast<int>(blockIdx.x),
+                                     static_cast<int>(blockIdx.y) * Tokens);
 }
 
 // Two matrices of the same shape over one token tile in a single launch:
 // blockIdx.y picks the (weight, epilogue, output) triple, blockIdx.z the tile.
 // Both branches run the identical block body, so each output is bitwise with
-// the single-matrix kernel.
-template <typename Unit, int Tokens>
+// the single-matrix kernel. A block carries Rows rows of one matrix at the
+// single-row block's 256 threads, so the block shape and its barrier are the
+// ones the one-row path was tuned with and only the rows per block change.
+template <typename Unit, int Tokens, int Rows>
 __global__ void __launch_bounds__(kThreadsPerBlock)
     linear_row_split_pair_kernel(const std::uint8_t* __restrict__ weight0,
                                  const std::uint8_t* __restrict__ weight1,
@@ -734,15 +753,28 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                  int in_dim, EpilogueArgs epilogue0,
                                  EpilogueArgs epilogue1, float* __restrict__ y0,
                                  float* __restrict__ y1) {
-    const int row = static_cast<int>(blockIdx.x);
+    const int row_block = static_cast<int>(blockIdx.x) * Rows;
     const int first = static_cast<int>(blockIdx.z) * Tokens;
     if (blockIdx.y == 0) {
-        row_split_block<Unit, Tokens>(weight0, x, out_dim, in_dim, epilogue0, y0,
-                                      row, first);
+        row_split_block<Unit, Tokens, Rows>(weight0, x, out_dim, in_dim, epilogue0,
+                                            y0, row_block, first);
     } else {
-        row_split_block<Unit, Tokens>(weight1, x, out_dim, in_dim, epilogue1, y1,
-                                      row, first);
+        row_split_block<Unit, Tokens, Rows>(weight1, x, out_dim, in_dim, epilogue1,
+                                            y1, row_block, first);
     }
+}
+
+template <int Tokens, int Rows>
+void launch_row_split_pair(const void* weight0, const void* weight1, const float* x,
+                           int out_dim, int in_dim, EpilogueArgs epilogue0,
+                           EpilogueArgs epilogue1, float* y0, float* y1,
+                           int row_blocks, int tiles) {
+    linear_row_split_pair_kernel<F32Tile, Tokens, Rows>
+        <<<dim3(static_cast<unsigned>(row_blocks), 2u,
+                static_cast<unsigned>(tiles)),
+           kThreadsPerBlock>>>(static_cast<const std::uint8_t*>(weight0),
+                               static_cast<const std::uint8_t*>(weight1), x, out_dim,
+                               in_dim, epilogue0, epilogue1, y0, y1);
 }
 
 template <typename Unit, int Tokens, int Rows = 1>
@@ -1115,14 +1147,29 @@ Status linear_sigmoid_softplus_pair(
         // The width ladder is shared with the Q4 pair, so both shims fuse the
         // same widths for the same seq.
         const int width = pair_width(seq);
+        // The in-lane two-row tile pays only where the launch spans more than
+        // one token tile: it halves the x stream on the prefill widths (the pair
+        // launch 41.5 -> 31.3 us) but on a single-tile (decode) width it also
+        // halves the row blocks, from out_dim to out_dim / 2, and that costs
+        // more parallelism than the shared load saves (3.87 -> 5.22 us, 08 §10).
+        // Same shape-gated policy as full_tile_rows' row threshold.
+        const int tiles = seq / width;
         const auto launch_pair = [&](auto tokens_constant) {
-            linear_row_split_pair_kernel<F32Tile, decltype(tokens_constant)::value>
-                <<<dim3(static_cast<unsigned>(out_dim), 2u,
-                        static_cast<unsigned>(seq / tokens_constant.value)),
-                   kThreadsPerBlock>>>(
-                    static_cast<const std::uint8_t*>(sigmoid_weight),
-                    static_cast<const std::uint8_t*>(softplus_weight), x, out_dim,
-                    in_dim, sigmoid_args, softplus_args, sigmoid_y, softplus_y);
+            constexpr int kTokens = decltype(tokens_constant)::value;
+            // Two rows per block (and half the row blocks) where the launch
+            // spans more than one token tile, one row per block otherwise so the
+            // decode width keeps its out_dim row blocks.
+            if (tiles > 1) {
+                launch_row_split_pair<kTokens, 2>(
+                    sigmoid_weight, softplus_weight, x, out_dim, in_dim,
+                    sigmoid_args, softplus_args, sigmoid_y, softplus_y,
+                    (out_dim + 1) / 2, tiles);
+            } else {
+                launch_row_split_pair<kTokens, 1>(
+                    sigmoid_weight, softplus_weight, x, out_dim, in_dim,
+                    sigmoid_args, softplus_args, sigmoid_y, softplus_y, out_dim,
+                    tiles);
+            }
         };
         dispatch_pair_width(width, launch_pair);
         return to_status(cudaGetLastError() == cudaSuccess);
