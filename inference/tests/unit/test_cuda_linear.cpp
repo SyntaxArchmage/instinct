@@ -19,6 +19,8 @@ namespace {
 // gets the raw input; the kernel's own quantizer is part of what the
 // comparison checks.
 constexpr int kQ8Block = static_cast<int>(instinct::kernel::kQ8_0BlockSize);
+// The deployed prefill chunk: 128 tokens = 16 full-width tile launches.
+constexpr int kPrefillChunk = 128;
 
 // Rounds half to even, matching __float2int_rn in the kernel.
 std::vector<float> effective_input(std::int32_t type,
@@ -42,7 +44,9 @@ std::vector<float> effective_input(std::int32_t type,
 }
 
 void check_parity(const instinct::test::Bytes& weight, std::int32_t type, int out_dim,
-                  int in_dim, int seq, const char* name) {
+                  int in_dim, int seq, const char* name,
+                  bool report_max_abs = false, double atol = 1e-4,
+                  double rtol = 1e-4) {
     const std::vector<float> x =
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
     const std::vector<float> reference = effective_input(type, x);
@@ -66,7 +70,11 @@ void check_parity(const instinct::test::Bytes& weight, std::int32_t type, int ou
           instinct::kernel::cuda::Status::Ok);
     std::vector<float> actual(expected.size());
     CHECK(device_y.download(actual.data(), y_bytes));
-    instinct::test::expect_close(actual, expected, name);
+    if (report_max_abs) {
+        std::printf("%s: max_abs=%.9g\n", name,
+                    instinct::test::max_abs_diff(actual, expected));
+    }
+    instinct::test::expect_close(actual, expected, name, atol, rtol);
 }
 
 enum class EpilogueMode { Residual, SiluMul, Sigmoid, SoftplusAffine };
@@ -1054,6 +1062,46 @@ void check_linear() {
                      static_cast<std::size_t>(32) * 512),
                  instinct::kernel::kTypeQ8_0, 32, 512, 13,
                  "cuda linear q8_0 full plus tails");
+    // The deployed prefill chunk: 128 tokens run 16 full-width tiles. out_dim
+    // 512 crosses full_tile_rows()'s 16-block threshold, so these cases run the
+    // Rows=4 full tile (not the one-row fallback) that the prefill matrices use.
+    // Direct CPU-vs-CUDA parity here keeps a tile-split/epilogue defect from
+    // being mistaken for reference/association drift.
+    constexpr int kPrefillDim = 512;
+    const auto prefill = [&](const instinct::test::Bytes& w, std::int32_t type,
+                             const char* name) {
+        // Q4_0/Q5_K quantize activations before dp4a, so they carry the same
+        // ~2e-3 band as test_cuda_real_matrix; the exact lanes keep 1e-4.
+        const double tolerance =
+            instinct::kernel::cuda::linear_quantizes_activation(type) ? 0.02
+                                                                      : 1e-4;
+        check_parity(w, type, kPrefillDim, kPrefillDim, kPrefillChunk, name,
+                     /*report_max_abs=*/true, tolerance, tolerance);
+    };
+    const auto wide_q4_0 = instinct::test::q4_0_data(
+        static_cast<std::size_t>(kPrefillDim) * kPrefillDim);
+    prefill(wide_q4_0, instinct::test::kQ4_0, "cuda linear q4_0 prefill chunk");
+    prefill(instinct::test::q4_1_data(
+                static_cast<std::size_t>(kPrefillDim) * kPrefillDim),
+            instinct::kernel::kTypeQ4_1, "cuda linear q4_1 prefill chunk");
+    prefill(instinct::test::q5_k_data(
+                static_cast<std::size_t>(kPrefillDim) * kPrefillDim),
+            instinct::kernel::kTypeQ5_K, "cuda linear q5_k prefill chunk");
+    prefill(instinct::test::q6_k_data(
+                static_cast<std::size_t>(kPrefillDim) * kPrefillDim),
+            instinct::kernel::kTypeQ6_K, "cuda linear q6_k prefill chunk");
+    prefill(instinct::test::q8_0_data(
+                static_cast<std::size_t>(kPrefillDim) * kPrefillDim),
+            instinct::kernel::kTypeQ8_0, "cuda linear q8_0 prefill chunk");
+    prefill(instinct::test::f32_data(
+                static_cast<std::size_t>(kPrefillDim) * kPrefillDim, 7, 3),
+            instinct::kernel::kTypeF32, "cuda linear f32 prefill chunk");
+    check_epilogue(wide_q4_0, instinct::test::kQ4_0, kPrefillDim, kPrefillDim,
+                   kPrefillChunk, EpilogueMode::Residual,
+                   "cuda linear residual q4_0 prefill chunk");
+    check_epilogue(wide_q4_0, instinct::test::kQ4_0, kPrefillDim, kPrefillDim,
+                   kPrefillChunk, EpilogueMode::SiluMul,
+                   "cuda linear silu_mul q4_0 prefill chunk");
     check_epilogue(weight, instinct::test::kQ4_0, out_dim, in_dim, seq,
                    EpilogueMode::Residual, "cuda linear residual q4_0");
     check_epilogue(weight, instinct::test::kQ4_0, out_dim, in_dim, 13,

@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <iostream>
@@ -33,6 +34,17 @@ inline std::vector<float> pattern(std::size_t size, int mul = 7, int add = 3,
                     8.0f;
     }
     return values;
+}
+
+inline double max_abs_diff(const std::vector<float>& actual,
+                           const std::vector<float>& expected) {
+    CHECK(actual.size() == expected.size());
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        max_abs = std::max(
+            max_abs, std::fabs(static_cast<double>(actual[i]) - expected[i]));
+    }
+    return max_abs;
 }
 
 inline void expect_close(const std::vector<float>& actual,
