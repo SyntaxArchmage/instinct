@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["schema", "build", "measured_at", "source",
+               "prefill_tokens_per_s", "decode_tokens_per_s"],
+  "properties": {
+    "schema": {"const": "instinct-llama-reference.v1"},
+    "build": {"type": "string", "minLength": 1},
+    "measured_at": {"type": "string", "minLength": 1},
+    "source": {"type": "string", "minLength": 1},
+    "prefill_tokens_per_s": {"$ref": "#/definitions/cases"},
+    "decode_tokens_per_s": {"$ref": "#/definitions/cases"}
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "cases": {
+      "type": "object",
+      "required": ["ctx-128", "ctx-1024", "ctx-4096", "ctx-32768"],
+      "properties": {
+        "ctx-128": {"type": "number", "minimum": 0},
+        "ctx-1024": {"type": "number", "minimum": 0},
+        "ctx-4096": {"type": "number", "minimum": 0},
+        "ctx-32768": {"type": "number", "minimum": 0}
+      },
+      "additionalProperties": false
+    }
+  }
+}

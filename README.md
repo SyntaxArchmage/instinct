@@ -8,33 +8,38 @@ Status: MVP milestone in progress. Design decisions live in [`docs/design/`](doc
 ## Performance
 
 One Qwen3.8-27B Q4_0 model (16 GiB) on a single H800 PCIe 80 GB, greedy, prompt
-cache off. Single-request instinct numbers are from `750b123`; the llama.cpp
-reference and batched-serving numbers are unchanged from the `5975179` readout
-(not re-run since). All ratios are instinct / llama.cpp. Full recipe, artifacts,
-and caveats:
+cache off. All ratios are instinct / llama.cpp. Full recipe, artifacts, and
+caveats:
 [`docs/design/19-perf-readout.md`](docs/design/19-perf-readout.md).
 
 Every recorded standard/smoke run is also exported as one row of
-[`perf-read-out.csv`](perf-read-out.csv) (filter `dirty=false`, `status=ok`, and
-`gate_status=pass` for the clean gate-pass measurement):
+[`perf-read-out.csv`](perf-read-out.csv) (filter `dirty=false`, `status=ok`,
+`gate_status=pass`, and `parity=ok` for the clean gate-pass measurement):
 
 ```bash
 python3 benchmark/harness/bench.py report \
   --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json \
-  --csv perf-read-out.csv
+  --csv perf-read-out.csv \
+  --readme README.md
 ```
 
-This regenerates only the CSV on the measuring host, from the gitignored
-`benchmark/results/readout`; the single-request table below is curated from
-`750b123`'s gate-pass row plus the llama.cpp artifacts.
+This regenerates the CSV and the marked single-request table below on the
+measuring host, from the gitignored `benchmark/results/readout` plus the
+committed llama.cpp reference. The table uses the latest clean standard run
+with `gate_status=pass` and `parity=ok`; with `--baseline` it also requires the
+gate's `baseline_id` and the run's tier digest to match that baseline.
 
 ### Single request
 
 instinct numbers are the readout suite's standard tier (cold-process medians).
-llama.cpp numbers are `llama-bench` averages on the pinned `fa3645fe` build
-with its standard CUDA configuration (`-fa on -ctk f16 -ctv f16 -b/-ub 128`);
-llama.cpp uses a synthetic prompt of the same length, instinct token IDs
-`1..N`.
+llama.cpp numbers are `llama-bench` averages with its standard CUDA
+configuration (`-fa on -ctk f16 -ctv f16 -b/-ub 128`); llama.cpp uses a
+synthetic prompt of the same length, instinct token IDs `1..N`.
+
+<!-- perf-readout:begin -->
+Single-request instinct numbers are from `750b123` (2026-11-17,
+standard tier, cold-process medians); the llama.cpp reference is the
+pinned `fa3645fe` build (2026-11-10).
 
 | Prompt | Prefill llama.cpp | Prefill instinct | Ratio | Decode llama.cpp | Decode instinct | Ratio |
 |---|---|---|---|---|---|---|
@@ -42,6 +47,7 @@ llama.cpp uses a synthetic prompt of the same length, instinct token IDs
 | 1K | 1892.6 t/s | 496.6 t/s | 0.26× | 72.6 t/s | 69.9 t/s | 0.96× |
 | 4K | 1855.8 t/s | 468.2 t/s | 0.25× | 71.9 t/s | 67.5 t/s | 0.94× |
 | 32K | 1709.4 t/s | 329.2 t/s | 0.19× | 67.0 t/s | 54.0 t/s | 0.81× |
+<!-- perf-readout:end -->
 
 Decode is weight-bandwidth bound: ~111 t/s at 16 GiB and ~1.9 TB/s
 ([20](docs/design/20-serving-ceiling.md)); instinct reaches ~65% at 128 tokens
@@ -49,7 +55,8 @@ and ~49% at 32K. Prefill remains the serving-ceiling bottleneck.
 
 ### Batched serving
 
-32 prompt tokens / 32 new tokens per request, N requests released at once,
+These rows are from the `5975179` readout (not re-run since). 32 prompt tokens /
+32 new tokens per request, N requests released at once,
 prompt cache off. instinct uses the `batch` tier (group forward,
 `max_concurrency=8`, medians of two matrix runs; c=1 from the matched server
 run); llama.cpp uses `llama-server -np N` with the same f16-KV/FA-on setup

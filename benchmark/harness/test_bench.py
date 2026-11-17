@@ -725,6 +725,40 @@ def make_gate():
             "run_id": "run-1", "baseline_id": "baseline-1"}
 
 
+def pass_gate(run_id, *, baseline_id="baseline-1"):
+    gate = make_gate()
+    gate.update(run_id=run_id, status="pass", promotable=True, parity="ok",
+                baseline_id=baseline_id)
+    return gate
+
+
+def standard_readout_run():
+    run = make_run(tier="standard")
+    run["code"]["commit"] = "a" * 40
+    cases = {}
+    for case_id, prefill, decode in (
+            ("ctx-128", 518.0, 71.8), ("ctx-1024", 496.6, 69.9),
+            ("ctx-4096", 468.2, 67.5), ("ctx-32768", 329.2, 54.0)):
+        cases[case_id] = make_case(case_id, prefill=prefill, decode=decode)
+    run["cases"] = cases
+    run["case_ids"] = list(cases)
+    run["cases_expected"] = list(cases)
+    return run
+
+
+def llama_reference():
+    return {
+        "schema": "instinct-llama-reference.v1",
+        "build": "fa3645fe",
+        "measured_at": "2026-11-10",
+        "source": "test",
+        "prefill_tokens_per_s": {"ctx-128": 1973.2, "ctx-1024": 1892.6,
+                                 "ctx-4096": 1855.8, "ctx-32768": 1709.4},
+        "decode_tokens_per_s": {"ctx-128": 72.71, "ctx-1024": 72.60,
+                                "ctx-4096": 71.91, "ctx-32768": 66.99},
+    }
+
+
 class RunGateSchemaTest(unittest.TestCase):
     def test_run_fixture_validates(self):
         bench.validate_run(make_run())
@@ -2099,7 +2133,9 @@ class ReportCsvTest(unittest.TestCase):
         csv_path = self.tmp / "report.csv"
         args = SimpleNamespace(results=str(self.results),
                                baseline=str(baseline_path),
-                               csv=str(csv_path))
+                               csv=str(csv_path), readme=None,
+                               readme_run=None,
+                               llama_reference=str(bench.DEFAULT_LLAMA_REFERENCE))
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(bench.command_report(args), bench.EXIT_OK)
@@ -2175,6 +2211,144 @@ class ParityEntryGateTest(unittest.TestCase):
 
     def test_absent_gate_blocks(self):
         self.assertTrue(bench.parity_entry_gate({}, "fail"))
+
+
+class ReadoutMarkdownTest(unittest.TestCase):
+    def test_rows_ratios_and_commit(self):
+        block = bench.readout_markdown(standard_readout_run(), llama_reference())
+        self.assertIn("from `aaaaaaa`", block)
+        self.assertIn(
+            "| 128 | 1973.2 t/s | 518.0 t/s | 0.26× | 72.7 t/s | 71.8 t/s | 0.99× |",
+            block)
+        self.assertIn(
+            "| 32K | 1709.4 t/s | 329.2 t/s | 0.19× | 67.0 t/s | 54.0 t/s | 0.81× |",
+            block)
+
+    def test_committed_reference_validates(self):
+        reference = bench.load_llama_reference(bench.DEFAULT_LLAMA_REFERENCE)
+        self.assertTrue(reference["build"].startswith("fa3645fe"))
+
+
+class ReadmeBlockTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / "README.md"
+
+    def test_replaces_only_the_marked_block(self):
+        self.path.write_text(
+            "before\n<!-- perf-readout:begin -->\nold\n"
+            "<!-- perf-readout:end -->\nafter\n", encoding="utf-8")
+        bench.update_readme(self.path, "new\n")
+        self.assertEqual(
+            self.path.read_text(encoding="utf-8"),
+            "before\n<!-- perf-readout:begin -->\nnew\n"
+            "<!-- perf-readout:end -->\nafter\n")
+
+    def test_missing_markers_fail(self):
+        self.path.write_text("no markers\n", encoding="utf-8")
+        with self.assertRaises(bench.BenchError):
+            bench.update_readme(self.path, "new\n")
+
+    def test_duplicate_markers_fail(self):
+        self.path.write_text(
+            "<!-- perf-readout:begin -->\n<!-- perf-readout:end -->\n"
+            "<!-- perf-readout:begin -->\n<!-- perf-readout:end -->\n",
+            encoding="utf-8")
+        with self.assertRaises(bench.BenchError):
+            bench.update_readme(self.path, "new\n")
+
+    def test_misordered_markers_fail(self):
+        self.path.write_text(
+            "<!-- perf-readout:end -->\n<!-- perf-readout:begin -->\n",
+            encoding="utf-8")
+        with self.assertRaises(bench.BenchError):
+            bench.update_readme(self.path, "new\n")
+
+
+class ReadoutRowTest(unittest.TestCase):
+    def row(self, run, created, gate=None):
+        return (created, run, None, gate)
+
+    def test_picks_the_latest_clean_gate_pass_run(self):
+        older = standard_readout_run()
+        older["run_id"] = "old"
+        newer = standard_readout_run()
+        newer["run_id"] = "new"
+        rows = [self.row(older, "2026-11-16T00:00:00Z", pass_gate("old")),
+                self.row(newer, "2026-11-17T00:00:00Z", pass_gate("new"))]
+        self.assertEqual(bench.readout_row(rows)["run_id"], "new")
+
+    def test_skips_dirty_and_non_pass_gates(self):
+        good = standard_readout_run()
+        good["run_id"] = "good"
+        dirty = standard_readout_run()
+        dirty["run_id"] = "dirty"
+        dirty["code"]["dirty"] = True
+        parity = standard_readout_run()
+        parity["run_id"] = "parity"
+        bad_gate = pass_gate("parity")
+        bad_gate["parity"] = "failed"
+        rows = [self.row(dirty, "2026-11-16T00:00:00Z", pass_gate("dirty")),
+                self.row(parity, "2026-11-17T00:00:00Z", bad_gate),
+                self.row(good, "2026-11-15T00:00:00Z", pass_gate("good"))]
+        self.assertEqual(bench.readout_row(rows)["run_id"], "good")
+
+    def test_explicit_run_id_must_be_eligible(self):
+        good = standard_readout_run()
+        good["run_id"] = "good"
+        rows = [self.row(good, "2026-11-15T00:00:00Z", pass_gate("good"))]
+        self.assertEqual(bench.readout_row(rows, run_id="good")["run_id"],
+                         "good")
+        with self.assertRaises(bench.BenchError):
+            bench.readout_row(rows, run_id="missing")
+
+    def test_baseline_identity_is_checked(self):
+        run = standard_readout_run()
+        run["run_id"] = "run"
+        baseline = {"baseline_id": "baseline-1",
+                    "tiers": {"standard": {"sha256": run["suite"]["sha256"]}}}
+        rows = [self.row(run, "2026-11-17T00:00:00Z", pass_gate("run"))]
+        self.assertEqual(bench.readout_row(rows, baseline)["run_id"], "run")
+        other = {"baseline_id": "other",
+                 "tiers": {"standard": {"sha256": run["suite"]["sha256"]}}}
+        with self.assertRaises(bench.BenchError):
+            bench.readout_row(rows, other)
+
+    def test_no_candidates_fails(self):
+        with self.assertRaises(bench.BenchError):
+            bench.readout_row([])
+
+
+class ReportReadmeTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.results = self.tmp / "results"
+        run_dir = self.results / "run"
+        run_dir.mkdir(parents=True)
+        run = standard_readout_run()
+        bench.write_json(run_dir / "run.json", run)
+        bench.write_json(run_dir / "gate.json", pass_gate(run["run_id"]))
+        self.reference = self.tmp / "llama.json"
+        bench.write_json(self.reference, llama_reference())
+        self.readme = self.tmp / "README.md"
+        self.readme.write_text(
+            "<!-- perf-readout:begin -->\nold\n<!-- perf-readout:end -->\n",
+            encoding="utf-8")
+
+    def test_generates_the_table_from_the_gate_pass_run(self):
+        args = SimpleNamespace(results=str(self.results), baseline=None,
+                               csv=None, readme=str(self.readme),
+                               readme_run=None,
+                               llama_reference=str(self.reference))
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(bench.command_report(args), bench.EXIT_OK)
+        text = self.readme.read_text(encoding="utf-8")
+        self.assertIn("| 128 | 1973.2 t/s | 518.0 t/s | 0.26× |", text)
+        self.assertNotIn("\nold\n", text)
 
 
 if __name__ == "__main__":

@@ -51,6 +51,14 @@ from instinct_contract.validator import validate_document as _validate  # noqa: 
 
 DEFAULT_SUITE = ROOT / "benchmark" / "suite" / "suite.v1.json"
 DEFAULT_RESULTS = ROOT / "benchmark" / "results" / "readout"
+DEFAULT_LLAMA_REFERENCE = ROOT / "benchmark" / "baseline" / "llama-bench-reference.json"
+LLAMA_REFERENCE_SCHEMA_PATH = (ROOT / "contract" / "schema" /
+                               "instinct-llama-reference.v1.json")
+README_BEGIN = "<!-- perf-readout:begin -->"
+README_END = "<!-- perf-readout:end -->"
+# The README table's rows, in prompt order, mapped from suite case ids.
+README_CASES = (("ctx-128", "128"), ("ctx-1024", "1K"),
+                ("ctx-4096", "4K"), ("ctx-32768", "32K"))
 DEFAULT_CLI = "build-cuda-release/inference/instinct-cli"
 DEFAULT_SERVER = ROOT / "build-cuda-release" / "inference" / "instinct-server"
 MODEL_HASH_CACHE = ROOT / "benchmark" / "results" / ".cache" / "model-sha256.json"
@@ -135,6 +143,9 @@ METRICS = {
 # The CSV projection is the gate metrics, in the table's order, so a gate
 # metric added to METRICS above is exported without a second list.
 GATE_METRICS = tuple(metric for metric, spec in METRICS.items() if spec["gate"])
+# The README table's scored metrics, in policy order.
+README_METRICS = tuple(metric for metric, spec in METRICS.items()
+                       if spec["scored"])
 
 
 class BenchError(Exception):
@@ -2533,6 +2544,96 @@ def _gate_for_run(run_path: Path, run_id: str) -> dict | None:
     return gate
 
 
+def load_llama_reference(path: Path) -> dict:
+    """The pinned llama.cpp reference numbers used by the README table."""
+    data = read_json(path)
+    _validate_doc(data, LLAMA_REFERENCE_SCHEMA_PATH, "llama reference",
+                  EXIT_PARTIAL)
+    return data
+
+
+def readout_row(rows: list[tuple], baseline: dict | None = None,
+                run_id: str | None = None) -> dict:
+    """The clean, publishable standard run the README table should show.
+
+    A candidate is clean (not dirty, status ok), standard tier, covers all four
+    table cases, and has a passing parity gate. When `baseline` is supplied,
+    the gate and the run's tier digest must also match that committed baseline.
+    An explicit run id only narrows this eligible set; it cannot publish a run
+    the gate did not pass.
+    """
+    candidates = []
+    tier_base = (baseline or {}).get("tiers", {}).get("standard", {})
+    for _, run, _, gate in rows:
+        if run.get("suite", {}).get("tier") != "standard":
+            continue
+        code = run.get("code", {})
+        if code.get("dirty") or run.get("status") != "ok":
+            continue
+        if not all(case_id in run.get("cases", {})
+                   for case_id, _ in README_CASES):
+            continue
+        gate = gate or {}
+        if gate.get("status") != "pass" or gate.get("parity") != "ok":
+            continue
+        if baseline is not None and (
+                gate.get("baseline_id") != baseline.get("baseline_id")
+                or run["suite"].get("sha256") != tier_base.get("sha256")):
+            continue
+        candidates.append(run)
+    if run_id is not None:
+        candidates = [run for run in candidates
+                      if run.get("run_id") == run_id]
+        if not candidates:
+            fail(f"readout run not found: {run_id}")
+    if not candidates:
+        fail("no clean gate-pass standard run found for --readme",
+             EXIT_SKIP)
+    return candidates[-1]
+
+
+def readout_markdown(run: dict, reference: dict) -> str:
+    """The README single-request table for one recorded standard run."""
+    commit = (run.get("code", {}).get("commit") or "nogit")[:7]
+    created = (run.get("created_at") or "")[:10]
+    measured = reference.get("measured_at", "")
+    prefill_metric, decode_metric = README_METRICS
+    lines = [
+        f"Single-request instinct numbers are from `{commit}` ({created},",
+        "standard tier, cold-process medians); the llama.cpp reference is the",
+        f"pinned `{reference['build']}` build ({measured}).",
+        "",
+        "| Prompt | Prefill llama.cpp | Prefill instinct | Ratio | Decode "
+        "llama.cpp | Decode instinct | Ratio |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for case_id, label in README_CASES:
+        stats = run["cases"][case_id]["stats"]
+        prefill = stats[prefill_metric]["median"]
+        decode = stats[decode_metric]["median"]
+        ref_prefill = reference["prefill_tokens_per_s"][case_id]
+        ref_decode = reference["decode_tokens_per_s"][case_id]
+        lines.append(
+            f"| {label} | {ref_prefill:.1f} t/s | {prefill:.1f} t/s | "
+            f"{prefill / ref_prefill:.2f}× | {ref_decode:.1f} t/s | "
+            f"{decode:.1f} t/s | {decode / ref_decode:.2f}× |")
+    return "\n".join(lines) + "\n"
+
+
+def update_readme(path: Path, block: str) -> None:
+    """Replace the marked readout block in the README."""
+    text = path.read_text(encoding="utf-8")
+    begin = text.find(README_BEGIN)
+    end = text.find(README_END)
+    if begin < 0 or end < begin:
+        fail(f"README markers missing or misordered in {path}")
+    if (text.find(README_BEGIN, begin + 1) >= 0
+            or text.find(README_END, end + 1) >= 0):
+        fail(f"README markers are duplicated in {path}")
+    start = begin + len(README_BEGIN)
+    path.write_text(text[:start] + "\n" + block + text[end:], encoding="utf-8")
+
+
 def _write_report_csv(path: Path, rows: list[tuple]) -> None:
     """Write one wide row per recorded run, with the per-case gate metrics.
 
@@ -2595,7 +2696,8 @@ def command_report(args) -> int:
         score = None
         if baseline is not None and _tier_mismatch(run, baseline) is None:
             score = _score(baseline["tiers"][run["suite"]["tier"]], run)
-        gate = _gate_for_run(path, run.get("run_id")) if args.csv else None
+        gate = (_gate_for_run(path, run.get("run_id"))
+                if args.csv or args.readme else None)
         rows.append((run.get("created_at", ""), run, score, gate))
     rows.sort(key=lambda row: row[0])
     print("created_at            tier      commit     dirty  score   status")
@@ -2607,6 +2709,14 @@ def command_report(args) -> int:
     if args.csv:
         _write_report_csv(Path(args.csv), rows)
         print(f"csv: {args.csv}", file=sys.stderr)
+    if args.readme:
+        reference = load_llama_reference(Path(args.llama_reference))
+        run = readout_row(rows, baseline, args.readme_run)
+        update_readme(Path(args.readme), readout_markdown(run, reference))
+        commit = (run.get("code", {}).get("commit") or "nogit")[:7]
+        print(f"readme: {args.readme} run={run.get('run_id')} "
+              f"commit={commit} created={run.get('created_at')}",
+              file=sys.stderr)
     return EXIT_OK
 
 
@@ -2804,6 +2914,14 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--results", default=str(DEFAULT_RESULTS))
     report.add_argument("--baseline")
     report.add_argument("--csv", help="also write a wide CSV, one row per run")
+    report.add_argument("--readme",
+                        help="rewrite the marked readout table in this README")
+    report.add_argument("--readme-run",
+                        help="run id for --readme (default: latest clean "
+                             "gate-pass standard run)")
+    report.add_argument("--llama-reference",
+                        default=str(DEFAULT_LLAMA_REFERENCE),
+                        help="pinned llama.cpp reference JSON for --readme")
     report.set_defaults(func=command_report)
 
     parity = sub.add_parser("parity", help="run suite parity workflows")

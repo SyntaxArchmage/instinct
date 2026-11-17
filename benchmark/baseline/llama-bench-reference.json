@@ -1,0 +1,18 @@
+{
+  "schema": "instinct-llama-reference.v1",
+  "build": "fa3645fe",
+  "measured_at": "2026-11-10",
+  "source": "docs/design/19-perf-readout.md; benchmark/results/llama-bench-{prefill,decode}-20261110.json (gitignored)",
+  "prefill_tokens_per_s": {
+    "ctx-128": 1973.2,
+    "ctx-1024": 1892.6,
+    "ctx-4096": 1855.8,
+    "ctx-32768": 1709.4
+  },
+  "decode_tokens_per_s": {
+    "ctx-128": 72.71,
+    "ctx-1024": 72.60,
+    "ctx-4096": 71.91,
+    "ctx-32768": 66.99
+  }
+}

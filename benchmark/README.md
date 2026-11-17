@@ -62,10 +62,16 @@ python3 benchmark/harness/bench.py accept \
   --baseline-id h800-gpu1-qwen38-q4_0 \
   --out benchmark/baseline/expected-h800-qwen38-q4_0.json
 
-# 历史趋势；--csv 另存一份 wide CSV（每 run 一行，gate 字段来自同目录 gate.json）
+# 历史趋势；--csv 另存 wide CSV（每 run 一行），--readme 用最新 clean
+# gate-pass standard 行 + committed llama reference 重写 README 的 marked 表
 python3 benchmark/harness/bench.py report \
   --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json \
-  --csv perf-read-out.csv
+  --csv perf-read-out.csv \
+  --readme README.md
+# 选择规则：最新 clean（dirty=false/status=ok）standard run + gate pass +
+# parity ok；带 --baseline 时还要求 baseline_id/tier digest 匹配。
+# --readme-run <run_id> 只在该集合里指定 run；--llama-reference 换参考 JSON
+# （默认 benchmark/baseline/llama-bench-reference.json）
 
 # parity（需要 build-bench E2E + engine build；RSI promotion 必跑）
 python3 benchmark/harness/bench.py parity --model <gguf> \

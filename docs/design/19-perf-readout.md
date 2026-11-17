@@ -245,10 +245,19 @@ model plan/kernel config artifact，`config_sha256` 暂时哈希 backend/measure
 samples/stats、purpose/case subset、errors 与 status。`bench.py report --csv <path>`
 把 `benchmark/results/readout/` 里的 measure run 导出成 wide CSV：每 run 一行，
 metric 列固定为 gate 的 prefill/decode/peak_device_bytes，gate 列来自同目录
-`gate.json`；CSV 含 dirty/failed run，用 `dirty`/`status` 列过滤。repo root 的
-`perf-read-out.csv` 是人工重生成后提交的文档快照：输入目录 gitignored，clean
-clone 无法重建，所以它是对 I6「生成物不入库」的显式文档例外，变更由人重新生成并
-review。I4 仍要求 measurement 只写 `benchmark/results/`（gitignored）。
+`gate.json`；CSV 含 dirty/failed run，用 `dirty`/`status` 列过滤。
+`bench.py report --readme README.md` 从同一批 run 里选最新的 clean
+（dirty=false/status=ok）standard 行，要求四个 table case 齐全、gate
+status=pass、parity=ok；传 `--baseline` 时还要求 gate 的 `baseline_id` 与 run
+的 tier digest 匹配该 committed baseline。它配
+`benchmark/baseline/llama-bench-reference.json`（pinned llama.cpp 读数，按
+`contract/schema/instinct-llama-reference.v1.json` 校验）重写 README 的
+`<!-- perf-readout:begin/end -->` 块；`--readme-run <run_id>` 只在这个合格集合
+里指定 run，不能发布 gate 未通过的 run。repo root 的 `perf-read-out.csv` 与
+README 的 marked 单请求表都是人工在 measuring host 重生成后提交的文档快照：
+输入目录 gitignored，clean clone 无法重建，所以它们是对 I6「生成物不入库」的
+显式文档例外，变更由人重新生成并 review。I4 仍要求 measurement 只写
+`benchmark/results/`（gitignored）。
 
 `contract/schema/` 目前有 `run-manifest.v1`、`instinct-benchmark.v1`、
 `instinct-build.v1`、`instinct-compare.v1`、`instinct-token-compare.v1`、
@@ -536,8 +545,9 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   decode **71.8/69.9/67.5/54.0 t/s**（ctx-128/1024/4096/32768），gate pass、
   score 1.7095、parity ok、regressions []。run 在
   `benchmark/results/readout/20261117T033539Z-750b1231284b-f27e48/run.json`
-  （gitignored，measuring host）；README 的单请求 instinct 列来自这一行，llama.cpp
-  列仍是 2026-11-10 的 `llama-bench` artifact。
+  （gitignored，measuring host）；README 的单请求表由 `report --readme` 从当时的
+  clean gate-pass 行生成（本次为这一行），llama.cpp 列来自
+  `benchmark/baseline/llama-bench-reference.json`。
 - **2026-11-10 readout（HEAD `5975179`，代码同 `51db317`，GPU 1，Qwen3.8-27B Q4_0，cold process）**：
   standard tier 中位数 prefill **420.3/407.4/388.1/283.2 t/s**、decode
   **71.09/69.88/66.89/53.71 t/s**（ctx-128/1024/4096/32768；peak device
