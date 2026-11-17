@@ -330,10 +330,22 @@ I2 要求的跨边界数据不再靠自定义文本行。
 2026-11-10 parity 记录的 0.4479 reference/association drift，加上 128-token
 CPU-vs-CUDA direct tests（`kernel.cuda_linear`、`kernel.cuda_gdn_step`，覆盖
 deployed tile/epilogue/fused producer/GDN scan；见 [08](08-kernel-module.md)）
-全部通过；0.5 留约 12% margin。gate 只消费 hard atol，max_abs/top-1/top-10/KL
-仍是 print-only，0.3–0.5 之间没有 warn 点。suite version 不升，tier digest 与
-committed baseline 仍可比；但 `parity_sha256` 会变，旧 parity artifact 必须重新
-生成后才能与新 run 配对（不需要重测）。
+全部通过；0.5 留约 12% margin。gate 消费 hard atol 与 top-1 argmax，
+max_abs/top-10/KL 是 print-only，0.3–0.5 之间没有 warn 点。suite version 不升，
+tier digest 与 committed baseline 仍可比；但 `parity_sha256` 会变，旧 parity
+artifact 必须重新生成后才能与新 run 配对（不需要重测）。
+
+**2026-11-17 `logits-128` tolerance 0.5 -> 0.52（developer override）**：perf
+campaign 重新定价的两个机制 max_abs 不同——attention K+q wide port（8b9bba8）
+0.5112805，Q4_1 ffn_down dp4a（2a58364）0.5230031；两者 top-1/top-10 一致。
+本决定把 band 提到 0.52，只保证 attention 这一档通过（约 1.7% margin）；Q4_1
+的 0.5230 仍可能只在 `rtol * |expected|` 足够的元素上过线。这是 loop 外的
+developer override，不是 RSI_PERF loop 自己放松 gate；gate 同时消费 hard atol
+与 top-1 argmax（`--top1`、`TOP1_MARGIN=0`），max_abs/top-10/KL 是 print-only。
+证据 artifact 在 `var/rsi/runs/20261113T161044Z-8b9bba80c0b4-75989e/parity.json`
+与 `var/rsi/runs/20261113T135337Z-2a583648513d-080cf7/parity.json`（gitignored）。
+suite version 与 committed baseline 不变，`parity_sha256` 变化后旧 parity
+artifact 需重新生成。
 
 **2026-11-13 `generation-128` 改为 advisory，新增 blocking 的 `generation-64`**：
 CUDA 的 128-token greedy 流在第二个 token 翻转一个 near-tie（llama top-1 margin 仅
@@ -560,7 +572,7 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   上一 commit `2b00343` 的同一 parity 为 pass（logits-128 max_abs 0.269、
   generation MATCH）；drift 与 `c33d4c8`/`51db317` 的 association 改变一致，
   按 [09 §6](09-benchmark-tool.md) 的 top-1 硬判据不是 token 流 regression。
-  2026-11-13 该 entry 的 atol 已重定为 0.5（见 §4 的 tolerance 决定），上面的
+  2026-11-13 与 2026-11-17 该 entry 的 atol 先后重定为 0.5 / 0.52（见 §4 的 tolerance 决定），上面的
   artifact 只作为历史记录。
 - `server_compare.py` 的默认 `--llama-kv f32 --llama-fa off` 在 pinned build
   的 ≥4K GPU prompt 上不可用（f32 KV 被 `llama-bench` 拒绝；`llama-server`

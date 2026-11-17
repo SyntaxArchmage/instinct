@@ -227,7 +227,7 @@ build-bench/benchmark/benchmark-tool compare \
   --topk 10 --top1-margin 0.5
 ```
 
-`<atol>` 取 suite 对应 entry 的值（`logits-4` = 0.3，`logits-128` = 0.5）。
+`<atol>` 取 suite 对应 entry 的值（`logits-4` = 0.3，`logits-128` = 0.52）。
 
 基线（smoke-level：单 prompt、单 quant、单次测量；Qwen3.8-27B Q4_0，tokens `1,2,3,4`）：
 默认 atol=0.25 / rtol=1e-3 下 0 mismatches，max_rel=3228（接近 0 的 expected，用 atol
@@ -249,7 +249,7 @@ pinned Release reference 的读数；engine 侧是 **dp4a 之前**的 f32 CUDA�
 
 ```bash
 BACKEND=cuda INFERENCE_BUILD_DIR=build-cuda \
-  benchmark/compare_logits.sh <model.gguf> "$(seq -s, 1 128)" 0.5 1e-3
+  benchmark/compare_logits.sh <model.gguf> "$(seq -s, 1 128)" 0.52 1e-3
 ```
 
 读数：

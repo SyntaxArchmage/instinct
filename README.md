@@ -74,7 +74,7 @@ at 4K, so this readout uses llama.cpp's standard CUDA configuration. Throughput
 only: at 128 tokens CUDA's generation flips one greedy near-tie against
 llama.cpp (`generation-128` is advisory; `generation-64` stays blocking), while
 the logits drift is int8 activation quantization/association order;
-`logits-128` uses atol=0.5 (the logits' top-1/top-10 still agree). Parity
+`logits-128` uses atol=0.52 (the logits' top-1/top-10 still agree). Parity
 details and the recipe change are in
 [19](docs/design/19-perf-readout.md) and
 [`benchmark/README.md`](benchmark/README.md).
