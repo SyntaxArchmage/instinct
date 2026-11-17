@@ -1,0 +1,20 @@
+{
+  "schema": "instinct-serving-readout.v1",
+  "measured_at": "2026-11-10",
+  "engine_commit": "5975179",
+  "source": "docs/design/19-perf-readout.md; server matrix and llama-server burst artifacts (gitignored)",
+  "rows": [
+    {"concurrency": 1, "llama_tokens_per_s": 56.6, "instinct_tokens_per_s": 60.5,
+     "llama_requests_per_s": 1.77, "instinct_requests_per_s": 1.89,
+     "llama_wall_s": 0.565, "instinct_wall_s": 0.529},
+    {"concurrency": 2, "llama_tokens_per_s": 89.3, "instinct_tokens_per_s": 88.3,
+     "llama_requests_per_s": 2.79, "instinct_requests_per_s": 2.76,
+     "llama_wall_s": 0.708, "instinct_wall_s": 0.724},
+    {"concurrency": 4, "llama_tokens_per_s": 123.2, "instinct_tokens_per_s": 102.2,
+     "llama_requests_per_s": 3.85, "instinct_requests_per_s": 3.20,
+     "llama_wall_s": 1.037, "instinct_wall_s": 1.238},
+    {"concurrency": 8, "llama_tokens_per_s": 133.7, "instinct_tokens_per_s": 137.0,
+     "llama_requests_per_s": 4.18, "instinct_requests_per_s": 4.28,
+     "llama_wall_s": 1.893, "instinct_wall_s": 1.811}
+  ]
+}

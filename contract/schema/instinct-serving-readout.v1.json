@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["schema", "measured_at", "engine_commit", "source", "rows"],
+  "properties": {
+    "schema": {"const": "instinct-serving-readout.v1"},
+    "measured_at": {"type": "string", "minLength": 1},
+    "engine_commit": {"type": "string", "minLength": 1},
+    "source": {"type": "string", "minLength": 1},
+    "rows": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/definitions/row"}
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "row": {
+      "type": "object",
+      "required": ["concurrency", "llama_tokens_per_s", "instinct_tokens_per_s",
+                   "llama_requests_per_s", "instinct_requests_per_s",
+                   "llama_wall_s", "instinct_wall_s"],
+      "properties": {
+        "concurrency": {"type": "integer", "minimum": 1},
+        "llama_tokens_per_s": {"type": "number", "minimum": 0},
+        "instinct_tokens_per_s": {"type": "number", "minimum": 0},
+        "llama_requests_per_s": {"type": "number", "minimum": 0},
+        "instinct_requests_per_s": {"type": "number", "minimum": 0},
+        "llama_wall_s": {"type": "number", "minimum": 0},
+        "instinct_wall_s": {"type": "number", "minimum": 0}
+      },
+      "additionalProperties": false
+    }
+  }
+}

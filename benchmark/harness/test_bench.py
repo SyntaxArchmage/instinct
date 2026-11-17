@@ -759,6 +759,25 @@ def llama_reference():
     }
 
 
+def serving_reference():
+    return {
+        "schema": "instinct-serving-readout.v1",
+        "measured_at": "2026-11-10",
+        "engine_commit": "5975179",
+        "source": "test",
+        "rows": [
+            {"concurrency": 1, "llama_tokens_per_s": 56.6,
+             "instinct_tokens_per_s": 60.5, "llama_requests_per_s": 1.77,
+             "instinct_requests_per_s": 1.89, "llama_wall_s": 0.565,
+             "instinct_wall_s": 0.529},
+            {"concurrency": 8, "llama_tokens_per_s": 133.7,
+             "instinct_tokens_per_s": 137.0, "llama_requests_per_s": 4.18,
+             "instinct_requests_per_s": 4.28, "llama_wall_s": 1.893,
+             "instinct_wall_s": 1.811},
+        ],
+    }
+
+
 class RunGateSchemaTest(unittest.TestCase):
     def test_run_fixture_validates(self):
         bench.validate_run(make_run())
@@ -2135,7 +2154,9 @@ class ReportCsvTest(unittest.TestCase):
                                baseline=str(baseline_path),
                                csv=str(csv_path), readme=None,
                                readme_run=None,
-                               llama_reference=str(bench.DEFAULT_LLAMA_REFERENCE))
+                               llama_reference=str(bench.DEFAULT_LLAMA_REFERENCE),
+                               serving_reference=str(
+                                   bench.DEFAULT_SERVING_REFERENCE))
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(bench.command_report(args), bench.EXIT_OK)
@@ -2229,6 +2250,20 @@ class ReadoutMarkdownTest(unittest.TestCase):
         self.assertTrue(reference["build"].startswith("fa3645fe"))
 
 
+class ServingMarkdownTest(unittest.TestCase):
+    def test_rows_and_ratios(self):
+        block = bench.serving_markdown(serving_reference())
+        self.assertIn(
+            "| c=1 | 56.6 tok/s (1.77 req/s) | 60.5 tok/s (1.89 req/s) | "
+            "1.07× | 0.565 / 0.529 s |", block)
+        self.assertIn("from the `5975179` readout", block)
+
+    def test_committed_reference_validates(self):
+        reference = bench.load_serving_reference(
+            bench.DEFAULT_SERVING_REFERENCE)
+        self.assertEqual(reference["engine_commit"], "5975179")
+
+
 class ReadmeBlockTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -2239,7 +2274,8 @@ class ReadmeBlockTest(unittest.TestCase):
         self.path.write_text(
             "before\n<!-- perf-readout:begin -->\nold\n"
             "<!-- perf-readout:end -->\nafter\n", encoding="utf-8")
-        bench.update_readme(self.path, "new\n")
+        bench.update_marked_block(self.path, bench.README_BEGIN,
+                                  bench.README_END, "new\n")
         self.assertEqual(
             self.path.read_text(encoding="utf-8"),
             "before\n<!-- perf-readout:begin -->\nnew\n"
@@ -2248,7 +2284,8 @@ class ReadmeBlockTest(unittest.TestCase):
     def test_missing_markers_fail(self):
         self.path.write_text("no markers\n", encoding="utf-8")
         with self.assertRaises(bench.BenchError):
-            bench.update_readme(self.path, "new\n")
+            bench.update_marked_block(self.path, bench.README_BEGIN,
+                                  bench.README_END, "new\n")
 
     def test_duplicate_markers_fail(self):
         self.path.write_text(
@@ -2256,14 +2293,16 @@ class ReadmeBlockTest(unittest.TestCase):
             "<!-- perf-readout:begin -->\n<!-- perf-readout:end -->\n",
             encoding="utf-8")
         with self.assertRaises(bench.BenchError):
-            bench.update_readme(self.path, "new\n")
+            bench.update_marked_block(self.path, bench.README_BEGIN,
+                                  bench.README_END, "new\n")
 
     def test_misordered_markers_fail(self):
         self.path.write_text(
             "<!-- perf-readout:end -->\n<!-- perf-readout:begin -->\n",
             encoding="utf-8")
         with self.assertRaises(bench.BenchError):
-            bench.update_readme(self.path, "new\n")
+            bench.update_marked_block(self.path, bench.README_BEGIN,
+                                  bench.README_END, "new\n")
 
 
 class ReadoutRowTest(unittest.TestCase):
@@ -2333,22 +2372,28 @@ class ReportReadmeTest(unittest.TestCase):
         bench.write_json(run_dir / "gate.json", pass_gate(run["run_id"]))
         self.reference = self.tmp / "llama.json"
         bench.write_json(self.reference, llama_reference())
+        self.serving = self.tmp / "serving.json"
+        bench.write_json(self.serving, serving_reference())
         self.readme = self.tmp / "README.md"
         self.readme.write_text(
-            "<!-- perf-readout:begin -->\nold\n<!-- perf-readout:end -->\n",
-            encoding="utf-8")
+            "<!-- perf-readout:begin -->\nold\n<!-- perf-readout:end -->\n"
+            "<!-- perf-serving:begin -->\nold serving\n"
+            "<!-- perf-serving:end -->\n", encoding="utf-8")
 
-    def test_generates_the_table_from_the_gate_pass_run(self):
+    def test_generates_the_tables_from_the_gate_pass_run(self):
         args = SimpleNamespace(results=str(self.results), baseline=None,
                                csv=None, readme=str(self.readme),
                                readme_run=None,
-                               llama_reference=str(self.reference))
+                               llama_reference=str(self.reference),
+                               serving_reference=str(self.serving))
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(bench.command_report(args), bench.EXIT_OK)
         text = self.readme.read_text(encoding="utf-8")
         self.assertIn("| 128 | 1973.2 t/s | 518.0 t/s | 0.26× |", text)
+        self.assertIn("| c=1 | 56.6 tok/s", text)
         self.assertNotIn("\nold\n", text)
+        self.assertNotIn("old serving", text)
 
 
 if __name__ == "__main__":

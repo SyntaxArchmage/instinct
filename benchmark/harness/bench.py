@@ -52,10 +52,15 @@ from instinct_contract.validator import validate_document as _validate  # noqa: 
 DEFAULT_SUITE = ROOT / "benchmark" / "suite" / "suite.v1.json"
 DEFAULT_RESULTS = ROOT / "benchmark" / "results" / "readout"
 DEFAULT_LLAMA_REFERENCE = ROOT / "benchmark" / "baseline" / "llama-bench-reference.json"
+DEFAULT_SERVING_REFERENCE = ROOT / "benchmark" / "baseline" / "serving-readout.json"
 LLAMA_REFERENCE_SCHEMA_PATH = (ROOT / "contract" / "schema" /
                                "instinct-llama-reference.v1.json")
+SERVING_REFERENCE_SCHEMA_PATH = (ROOT / "contract" / "schema" /
+                                 "instinct-serving-readout.v1.json")
 README_BEGIN = "<!-- perf-readout:begin -->"
 README_END = "<!-- perf-readout:end -->"
+SERVING_BEGIN = "<!-- perf-serving:begin -->"
+SERVING_END = "<!-- perf-serving:end -->"
 # The README table's rows, in prompt order, mapped from suite case ids.
 README_CASES = (("ctx-128", "128"), ("ctx-1024", "1K"),
                 ("ctx-4096", "4K"), ("ctx-32768", "32K"))
@@ -2544,12 +2549,15 @@ def _gate_for_run(run_path: Path, run_id: str) -> dict | None:
     return gate
 
 
+def _load_reference(path: Path, schema_path: Path, label: str) -> dict:
+    data = read_json(path)
+    _validate_doc(data, schema_path, label, EXIT_PARTIAL)
+    return data
+
+
 def load_llama_reference(path: Path) -> dict:
     """The pinned llama.cpp reference numbers used by the README table."""
-    data = read_json(path)
-    _validate_doc(data, LLAMA_REFERENCE_SCHEMA_PATH, "llama reference",
-                  EXIT_PARTIAL)
-    return data
+    return _load_reference(path, LLAMA_REFERENCE_SCHEMA_PATH, "llama reference")
 
 
 def readout_row(rows: list[tuple], baseline: dict | None = None,
@@ -2620,18 +2628,60 @@ def readout_markdown(run: dict, reference: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def update_readme(path: Path, block: str) -> None:
-    """Replace the marked readout block in the README."""
-    text = path.read_text(encoding="utf-8")
-    begin = text.find(README_BEGIN)
-    end = text.find(README_END)
+def load_serving_reference(path: Path) -> dict:
+    """The committed batched-serving readout used by the README table."""
+    return _load_reference(path, SERVING_REFERENCE_SCHEMA_PATH,
+                           "serving readout")
+
+
+def serving_markdown(reference: dict) -> str:
+    """The README batched-serving table."""
+    lines = [
+        f"Batched-serving numbers are from the `{reference['engine_commit']}` "
+        f"readout ({reference['measured_at']}, not re-run since).",
+        "",
+        "| Concurrency | llama.cpp | instinct | Ratio | per-request wall "
+        "(llama / instinct) |",
+        "|---|---|---|---|---|",
+    ]
+    for row in reference["rows"]:
+        ratio = (row["instinct_tokens_per_s"] / row["llama_tokens_per_s"])
+        lines.append(
+            f"| c={row['concurrency']} | "
+            f"{row['llama_tokens_per_s']:.1f} tok/s "
+            f"({row['llama_requests_per_s']:.2f} req/s) | "
+            f"{row['instinct_tokens_per_s']:.1f} tok/s "
+            f"({row['instinct_requests_per_s']:.2f} req/s) | {ratio:.2f}× | "
+            f"{row['llama_wall_s']:.3f} / {row['instinct_wall_s']:.3f} s |")
+    return "\n".join(lines) + "\n"
+
+
+def _replace_marked_block(text: str, begin_marker: str, end_marker: str,
+                          block: str, path: Path) -> str:
+    begin = text.find(begin_marker)
+    end = text.find(end_marker)
     if begin < 0 or end < begin:
         fail(f"README markers missing or misordered in {path}")
-    if (text.find(README_BEGIN, begin + 1) >= 0
-            or text.find(README_END, end + 1) >= 0):
+    if (text.find(begin_marker, begin + 1) >= 0
+            or text.find(end_marker, end + 1) >= 0):
         fail(f"README markers are duplicated in {path}")
-    start = begin + len(README_BEGIN)
-    path.write_text(text[:start] + "\n" + block + text[end:], encoding="utf-8")
+    start = begin + len(begin_marker)
+    return text[:start] + "\n" + block + text[end:]
+
+
+def update_marked_blocks(path: Path, blocks: list[tuple]) -> None:
+    """Replace the marked README blocks in one read/write."""
+    text = path.read_text(encoding="utf-8")
+    for begin_marker, end_marker, block in blocks:
+        text = _replace_marked_block(text, begin_marker, end_marker, block,
+                                     path)
+    path.write_text(text, encoding="utf-8")
+
+
+def update_marked_block(path: Path, begin_marker: str, end_marker: str,
+                        block: str) -> None:
+    """Replace one marked block in the README."""
+    update_marked_blocks(path, [(begin_marker, end_marker, block)])
 
 
 def _write_report_csv(path: Path, rows: list[tuple]) -> None:
@@ -2711,8 +2761,13 @@ def command_report(args) -> int:
         print(f"csv: {args.csv}", file=sys.stderr)
     if args.readme:
         reference = load_llama_reference(Path(args.llama_reference))
+        serving = load_serving_reference(Path(args.serving_reference))
         run = readout_row(rows, baseline, args.readme_run)
-        update_readme(Path(args.readme), readout_markdown(run, reference))
+        readme = Path(args.readme)
+        update_marked_blocks(readme, [
+            (README_BEGIN, README_END, readout_markdown(run, reference)),
+            (SERVING_BEGIN, SERVING_END, serving_markdown(serving)),
+        ])
         commit = (run.get("code", {}).get("commit") or "nogit")[:7]
         print(f"readme: {args.readme} run={run.get('run_id')} "
               f"commit={commit} created={run.get('created_at')}",
@@ -2922,6 +2977,10 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--llama-reference",
                         default=str(DEFAULT_LLAMA_REFERENCE),
                         help="pinned llama.cpp reference JSON for --readme")
+    report.add_argument("--serving-reference",
+                        default=str(DEFAULT_SERVING_REFERENCE),
+                        help="committed batched-serving readout JSON for "
+                             "--readme")
     report.set_defaults(func=command_report)
 
     parity = sub.add_parser("parity", help="run suite parity workflows")

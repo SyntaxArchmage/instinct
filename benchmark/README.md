@@ -70,8 +70,8 @@ python3 benchmark/harness/bench.py report \
   --readme README.md
 # 选择规则：最新 clean（dirty=false/status=ok）standard run + gate pass +
 # parity ok；带 --baseline 时还要求 baseline_id/tier digest 匹配。
-# --readme-run <run_id> 只在该集合里指定 run；--llama-reference 换参考 JSON
-# （默认 benchmark/baseline/llama-bench-reference.json）
+# --readme-run <run_id> 只在该集合里指定 run；--llama-reference / --serving-reference
+# 换参考 JSON（默认 benchmark/baseline/{llama-bench-reference,serving-readout}.json）
 
 # parity（需要 build-bench E2E + engine build；RSI promotion 必跑）
 python3 benchmark/harness/bench.py parity --model <gguf> \

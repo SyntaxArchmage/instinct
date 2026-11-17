@@ -252,9 +252,12 @@ status=pass、parity=ok；传 `--baseline` 时还要求 gate 的 `baseline_id` �
 的 tier digest 匹配该 committed baseline。它配
 `benchmark/baseline/llama-bench-reference.json`（pinned llama.cpp 读数，按
 `contract/schema/instinct-llama-reference.v1.json` 校验）重写 README 的
-`<!-- perf-readout:begin/end -->` 块；`--readme-run <run_id>` 只在这个合格集合
-里指定 run，不能发布 gate 未通过的 run。repo root 的 `perf-read-out.csv` 与
-README 的 marked 单请求表都是人工在 measuring host 重生成后提交的文档快照：
+`<!-- perf-readout:begin/end -->` 块；`benchmark/baseline/serving-readout.json`
+（按 `contract/schema/instinct-serving-readout.v1.json` 校验）重写
+`<!-- perf-serving:begin/end -->` 的 batched-serving 表。`--readme-run <run_id>`
+只在这个合格集合里指定 run，不能发布 gate 未通过的 run。repo root 的
+`perf-read-out.csv` 与 README 的两个 marked 表都是人工在 measuring host 重生成
+后提交的文档快照：
 输入目录 gitignored，clean clone 无法重建，所以它们是对 I6「生成物不入库」的
 显式文档例外，变更由人重新生成并 review。I4 仍要求 measurement 只写
 `benchmark/results/`（gitignored）。

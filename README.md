@@ -23,10 +23,11 @@ python3 benchmark/harness/bench.py report \
   --readme README.md
 ```
 
-This regenerates the CSV and the marked single-request table below on the
-measuring host, from the gitignored `benchmark/results/readout` plus the
-committed llama.cpp reference. The table uses the latest clean standard run
-with `gate_status=pass` and `parity=ok`; with `--baseline` it also requires the
+This regenerates the CSV and the marked single-request and batched-serving
+tables below on the measuring host, from the gitignored
+`benchmark/results/readout` plus the committed llama.cpp and serving references.
+The single-request table uses the latest clean standard run with
+`gate_status=pass` and `parity=ok`; with `--baseline` it also requires the
 gate's `baseline_id` and the run's tier digest to match that baseline.
 
 ### Single request
@@ -55,8 +56,7 @@ and ~49% at 32K. Prefill remains the serving-ceiling bottleneck.
 
 ### Batched serving
 
-These rows are from the `5975179` readout (not re-run since). 32 prompt tokens /
-32 new tokens per request, N requests released at once,
+32 prompt tokens / 32 new tokens per request, N requests released at once,
 prompt cache off. instinct uses the `batch` tier (group forward,
 `max_concurrency=8`, medians of two matrix runs; c=1 from the matched server
 run); llama.cpp uses `llama-server -np N` with the same f16-KV/FA-on setup
@@ -64,12 +64,16 @@ run); llama.cpp uses `llama-server -np N` with the same f16-KV/FA-on setup
 N × 32 / end-to-end request wall, so it includes prefill and is lower than the
 decode-rate columns above.
 
+<!-- perf-serving:begin -->
+Batched-serving numbers are from the `5975179` readout (2026-11-10, not re-run since).
+
 | Concurrency | llama.cpp | instinct | Ratio | per-request wall (llama / instinct) |
 |---|---|---|---|---|
 | c=1 | 56.6 tok/s (1.77 req/s) | 60.5 tok/s (1.89 req/s) | 1.07× | 0.565 / 0.529 s |
 | c=2 | 89.3 tok/s (2.79 req/s) | 88.3 tok/s (2.76 req/s) | 0.99× | 0.708 / 0.724 s |
 | c=4 | 123.2 tok/s (3.85 req/s) | 102.2 tok/s (3.20 req/s) | 0.83× | 1.037 / 1.238 s |
 | c=8 | 133.7 tok/s (4.18 req/s) | 137.0 tok/s (4.28 req/s) | 1.02× | 1.893 / 1.811 s |
+<!-- perf-serving:end -->
 
 c=1/c=2/c=8 are at or slightly above parity; c=4 is the only clear gap
 ([19](docs/design/19-perf-readout.md)). At c=1 the same 32/32 request measures
