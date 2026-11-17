@@ -543,13 +543,23 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   不含两侧单请求 prefill 的 ~2.5× 差距，所以跨引擎的裸 req/s 比（~47%）不能读成
   调度收益。未决：speedup 的阈值、以及 llama 侧同一 burst 的波动是 slot 争用还是
   测量噪声，需要重复与 `-np` 扫描才能回答。
+- **2026-11-17 readout（HEAD `cd2fd74`，Qwen3.8-27B Q4_0，GPU 1，cold
+  process）**：standard tier 中位数 prefill **780.3/779.4/731.4/448.4 t/s**、
+  decode **72.2/70.9/68.0/55.9 t/s**（ctx-128/1024/4096/32768），gate pass、
+  score 2.1100、parity ok。这是 kernel plan 的 CroqTile Q4_0 WGMMA arm（MLP
+  gate/up/down，seq=128）接入后的首个 readout：相对 `750b123` 的 prefill
+  496.6/468.2/329.2，1K/4K/32K 分别 +57%/+56%/+36%；decode 不变（arm 不接
+  decode 的 seq≤8）。run 在
+  `benchmark/results/readout/20261117T180609Z-cd2fd742cec2-e30d78/run.json`
+  （gitignored，measuring host）；README 的单请求 instinct 列来自这一行，llama.cpp
+  列来自 `benchmark/baseline/llama-bench-reference.json`。
 - **2026-11-17 readout（HEAD `750b123`，Qwen3.8-27B Q4_0，GPU 1，cold
   process）**：standard tier 中位数 prefill **518.0/496.6/468.2/329.2 t/s**、
   decode **71.8/69.9/67.5/54.0 t/s**（ctx-128/1024/4096/32768），gate pass、
   score 1.7095、parity ok、regressions []。run 在
   `benchmark/results/readout/20261117T033539Z-750b1231284b-f27e48/run.json`
   （gitignored，measuring host）；README 的单请求表由 `report --readme` 从当时的
-  clean gate-pass 行生成（本次为这一行），llama.cpp 列来自
+  clean gate-pass 行生成（当时为这一行），llama.cpp 列来自
   `benchmark/baseline/llama-bench-reference.json`。
 - **2026-11-10 readout（HEAD `5975179`，代码同 `51db317`，GPU 1，Qwen3.8-27B Q4_0，cold process）**：
   standard tier 中位数 prefill **420.3/407.4/388.1/283.2 t/s**、decode
