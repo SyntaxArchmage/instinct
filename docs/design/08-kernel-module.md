@@ -484,6 +484,12 @@ trig/H2D 全部删除。同步返回。
   scratch；CPU reference 的 kv_len scratch 在本 shim 中不使用。`test_cuda_attention`
   覆盖 prefill+past、decode、全部 head_dim 档位与 invalid/unsupported，与 CPU
   `attention` 对比（atol/rtol 1e-4）。
+  **prefill span 布局（2026-11-17）**：prefill 的 q/K/V span 统一用 wide 布局
+  （每个 128-element half 上每 lane 4 个连续 float，16-byte load/store），decode
+  保持 lane-strided；`load_span<Values, Wide>` 是唯一实现，tiled 与 rowwise
+  prefill 共享同一布局选择。wide 改变 lane 持有的 element，per-key dot 的跨 lane
+  归约被重新分组；同树 parity（Q4_1 port 已在树上）max_abs 0.41998、top-1/top-10
+  一致，tiled-vs-rowwise 在 head_dim 256 下仍 bitwise。
   **KV prefetch（2026-11-08）**：原先每个 key 的 K/V load 都在 `warp_sum` 归约链之后，
   一个 warp 的串行链约 0.95 µs/key；group decode 的台架用 27B shape（24 heads /
   4 kv_heads / head_dim 256 / batch 8，24 blocks，`DeferSync` 下只计 kernel）。

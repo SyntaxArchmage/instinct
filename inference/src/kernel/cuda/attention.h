@@ -9,7 +9,10 @@ namespace instinct::kernel::cuda {
 // [kv_len, kv_heads, head_dim] device; out is [q_len, heads, head_dim].
 // Query t sits at absolute position kv_len - q_len + t and attends to keys
 // 0..position. heads must be a multiple of kv_heads, and head_dim must be a
-// multiple of 32 and at most 256. Synchronous; no caller scratch.
+// multiple of 32 and at most 256. The prefill span layout loads/stores 16-byte
+// float4 spans, so q, k, v, and out must be 16-byte aligned (device allocations
+// are); the decode/strided paths have no such requirement. Synchronous; no
+// caller scratch.
 Status attention(const float* q, const float* k, const float* v, int q_len, int kv_len,
                  int heads, int kv_heads, int head_dim, float* out);
 
@@ -64,7 +67,7 @@ constexpr int attention_split_heads_per_warp(int heads, int kv_heads,
 }
 
 // Row-at-a-time prefill, used for the shallow rows whose warp count cannot
-// afford the tiled kernel; the tiled path is bitwise with it.
+// afford the tiled kernel; for q_len > 1 the tiled path is bitwise with it.
 Status attention_rows(const float* q, const float* k, const float* v, int q_len,
                       int kv_len, int heads, int kv_heads, int head_dim,
                       float* out);

@@ -476,9 +476,9 @@ void check_attention() {
     check_case(3, 5, 4, 2, 64, "cuda attention prefill+past", device_q, device_k,
                device_v, device_out);
     // The tiled prefill must be bitwise with the row-at-a-time path it replaced,
-    // in both value-span layouts: head dim 32 keeps the lane-strided one, and
-    // head dim 256 (a multiple of the 128-float half) is the wide one both
-    // prefill kernels move V spans and the output row with.
+    // in both span layouts: head dim 32 keeps the lane-strided one, and head dim
+    // 256 (a multiple of the 128-float half) is the wide one the tiled kernel and
+    // the prefill rows of the row-at-a-time kernel move float4 spans with.
     for (const int head_dim : {32, 256}) {
         constexpr int kRows = 4;
         // Enough warps that the tile's fill gate selects the tiled path
@@ -513,8 +513,7 @@ void check_attention() {
                   static_cast<float*>(rowwise.data())) ==
               instinct::kernel::cuda::Status::Ok);
         // The tiled path against the float reference as well: it is the deployed
-        // prefill kernel, and this is the only case that reaches its wide
-        // value-span layout.
+        // prefill kernel, and the wide layout regroups each lane's dot partial.
         std::vector<float> a(c.q.size());
         std::vector<float> b(c.q.size());
         CHECK(tiled.download(a.data(), bytes));
