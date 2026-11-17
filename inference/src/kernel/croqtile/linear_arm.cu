@@ -3,6 +3,7 @@
 #include "kernel/cuda/epilogue.cuh"
 #include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/q8_workspace.cuh"
+#include "kernel/cuda/quant_units.cuh"
 
 #include <cuda_fp16.h>
 
@@ -19,21 +20,25 @@
 #include "generated/q4_0_wgmma_5120_split8.cu"
 #include "generated/q4_0_wgmma_6144.cu"
 #include "generated/q4_0_wgmma_6144_split4.cu"
+#include "generated/f16_gemm_6144_split4.cu"
 
 namespace instinct::kernel::croqtile {
 namespace {
 // The arm's intermediate tensors: f16 activations [seq, in_dim], the unsplit
-// WGMMA output [out_dim, seq] before the transpose into y, and the split-K
-// partials [splits, out_dim, seq] the combine pass reduces. Owned per host
-// thread, matching the engine's one-stream/one-forward-at-a-time contract; the
-// buffers grow once to the largest routed shape and are then reused.
+// WGMMA output [out_dim, seq] before the transpose into y, the split-K partials
+// [splits, out_dim, seq] the combine pass reduces, and the f16 staging buffer
+// for Q5_K weights [out_dim, in_dim]. Owned per host thread, matching the
+// engine's one-stream/one-forward-at-a-time contract; the buffers grow once to
+// the largest routed shape and are then reused.
 struct Workspace {
     void* act = nullptr;
     void* out = nullptr;
     void* partials = nullptr;
+    void* weights = nullptr;
     std::size_t act_capacity = 0;
     std::size_t out_capacity = 0;
     std::size_t partial_capacity = 0;
+    std::size_t weights_capacity = 0;
 };
 thread_local Workspace workspace;
 
@@ -95,6 +100,22 @@ __global__ void q8_to_f16_kernel(const std::int8_t* values, const float* scales,
         static_cast<float>(values[block * cuda::kQ8BlockValues + offset]));
 }
 
+// Packed Q5_K [out_dim, in_dim] -> f16, one thread per value. Q5_KBlock owns
+// the 176-byte block layout (d, dmin, 12 packed scale/min bytes, 32 high-bit
+// bytes, 128 nibble bytes), so the staging pass reuses the same decoder the
+// dp4a path uses. Staging once per call keeps the dequant out of the MMA
+// fragment: ssm_out pays 21.6 MB read + 63 MB write here, and the GEMM then
+// streams the f16 copy once.
+__global__ void q5_k_to_f16_kernel(const std::uint8_t* weights, __half* out,
+                                   long elements) {
+    const long e = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (e >= elements) return;
+    const long block = e / cuda::Q5_KBlock::kSize;
+    const int within = static_cast<int>(e - block * cuda::Q5_KBlock::kSize);
+    out[e] = __float2half(cuda::Q5_KBlock::warp_value(
+        weights + block * cuda::Q5_KBlock::kBytes, within % 32, within / 32));
+}
+
 // [rows, cols] -> [cols, rows], 32x32 shared tiles, with the linear epilogue
 // applied on the way out. The epilogue's data tensor is [cols, rows] (token,
 // out), matching dst, so it is indexed by the destination coordinate.
@@ -142,6 +163,26 @@ __global__ void combine_epilogue_kernel(const float* partials, float* dst, int r
     }
 }
 
+// q8 workspace -> f16 activations, shared by the Q4_0 and Q5_K paths.
+void stage_activation(int seq, int in_dim) {
+    const long elements = static_cast<long>(seq) * in_dim;
+    constexpr int kThreads = 256;
+    const long blocks = (elements + kThreads - 1) / kThreads;
+    q8_to_f16_kernel<<<blocks, kThreads>>>(
+        cuda::q8_workspace.values, cuda::q8_workspace.scales,
+        static_cast<__half*>(workspace.act), elements);
+}
+
+// Split partials -> y with the transpose and epilogue, shared by the split
+// Q4_0 and Q5_K paths.
+void combine_to_output(int seq, int out_dim, int splits,
+                       cuda::EpilogueArgs epilogue, float* y) {
+    const dim3 tgrid((seq + 31) / 32, (out_dim + 31) / 32);
+    combine_epilogue_kernel<<<tgrid, dim3(32, 32)>>>(
+        static_cast<const float*>(workspace.partials), y, out_dim, seq, splits,
+        epilogue);
+}
+
 bool wgmma_device() {
     static const bool ok = [] {
         int device = 0;
@@ -160,14 +201,61 @@ bool wgmma_device() {
     }();
     return ok;
 }
+
+// Q5_K shares the split-K geometry with the Q4_0 arm but not the weight path:
+// the packed weights are staged to f16 once per call and the plain f16 GEMM
+// runs on them. The plan registers only the ssm_out shape (in_dim 6144,
+// out_dim 5120, seq 128, Residual), so everything else stays on Default.
+cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_dim,
+                         int in_dim, cuda::EpilogueArgs epilogue, float* y,
+                         const cuda::Q4Activation* prepared) {
+    constexpr int kSplits = 4;
+    if (in_dim != 6144 || seq != kSplitSeq || out_dim % 64 != 0) {
+        return cuda::Status::Unsupported;
+    }
+    if (!wgmma_device()) return cuda::Status::Unsupported;
+
+    if (prepared == nullptr && !cuda::quantize_activation_q8(x, seq, in_dim)) {
+        return cuda::Status::Error;
+    }
+    const std::size_t out_bytes =
+        static_cast<std::size_t>(out_dim) * seq * sizeof(float);
+    if (!reserve(workspace.act, workspace.act_capacity,
+                 static_cast<std::size_t>(seq) * in_dim * sizeof(__half)) ||
+        !reserve(workspace.partials, workspace.partial_capacity,
+                 static_cast<std::size_t>(kSplits) * out_bytes) ||
+        !reserve(workspace.weights, workspace.weights_capacity,
+                 static_cast<std::size_t>(out_dim) * in_dim * sizeof(__half))) {
+        return cuda::Status::Error;
+    }
+
+    stage_activation(seq, in_dim);
+    const long weight_elements = static_cast<long>(out_dim) * in_dim;
+    constexpr int kThreads = 256;
+    q5_k_to_f16_kernel<<<(weight_elements + kThreads - 1) / kThreads, kThreads>>>(
+        static_cast<const std::uint8_t*>(weight),
+        static_cast<__half*>(workspace.weights), weight_elements);
+
+    const int out_blocks = (out_dim + 63) / 64;
+    const dim3 grid(out_blocks, (seq + 127) / 128, kSplits);
+    __choreo_device_f16_gemm_6144_split4<<<grid, 128>>>(
+        static_cast<f16*>(workspace.weights), static_cast<f16*>(workspace.act),
+        static_cast<float*>(workspace.partials), static_cast<unsigned>(in_dim),
+        static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
+    combine_to_output(seq, out_dim, kSplits, epilogue, y);
+    return cuda::finish_launch();
+}
 }  // namespace
 
-cuda::Status linear_q4_0(const void* weight, std::int32_t w_type, const float* x,
+cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                          int seq, int out_dim, int in_dim,
                          cuda::EpilogueArgs epilogue, float* y,
                          const cuda::Q4Activation* prepared) {
     if (!cuda::valid_linear_args(weight, x, y, seq, out_dim, in_dim)) {
         return cuda::Status::Error;
+    }
+    if (w_type == instinct::kernel::kTypeQ5_K) {
+        return linear_q5_k(weight, x, seq, out_dim, in_dim, epilogue, y, prepared);
     }
     if (w_type != instinct::kernel::kTypeQ4_0) {
         return cuda::Status::Unsupported;
@@ -200,12 +288,7 @@ cuda::Status linear_q4_0(const void* weight, std::int32_t w_type, const float* x
         return cuda::Status::Error;
     }
 
-    const long elements = static_cast<long>(seq) * in_dim;
-    constexpr int kThreads = 256;
-    const long blocks = (elements + kThreads - 1) / kThreads;
-    q8_to_f16_kernel<<<blocks, kThreads>>>(
-        cuda::q8_workspace.values, cuda::q8_workspace.scales,
-        static_cast<__half*>(workspace.act), elements);
+    stage_activation(seq, in_dim);
 
     // The packed Q4_0 buffer is viewed as qs bytes and as f16 scale words; both
     // views alias the same model weight storage.
@@ -240,10 +323,7 @@ cuda::Status linear_q4_0(const void* weight, std::int32_t w_type, const float* x
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(seq));
         }
-        const dim3 tgrid((seq + 31) / 32, (out_dim + 31) / 32);
-        combine_epilogue_kernel<<<tgrid, dim3(32, 32)>>>(
-            static_cast<const float*>(workspace.partials), y, out_dim, seq,
-            splits, epilogue);
+        combine_to_output(seq, out_dim, splits, epilogue, y);
         return cuda::finish_launch();
     }
     if (in_dim == 5120) {

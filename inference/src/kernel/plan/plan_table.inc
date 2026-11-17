@@ -37,3 +37,8 @@ PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 5120, 6144, kEpilogueResidual,
 // (1.10x).
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 1024, 5120, kEpilogueNone,
          Arm::CroqTileQ4Wgmma)
+// 2026-11-18: 5120x6144 GDN ssm_out (48 layers); Q5_K staged to f16 then the
+// 4-way split f16 GEMM: 0.228 ms vs dp4a 0.512 ms (2.25x), rel 9.6e-4 (the
+// dp4a arm quantizes the staged weights to int8, so parity is not tighter).
+PLAN_ROW(Op::Linear, kTypeQ5_K, 128, 5120, 6144, kEpilogueResidual,
+         Arm::CroqTileQ4Wgmma)

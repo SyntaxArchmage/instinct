@@ -18,6 +18,7 @@ namespace {
 using instinct::kernel::cuda::Epilogue;
 using instinct::kernel::cuda::Status;
 using instinct::kernel::kTypeQ4_0;
+using instinct::kernel::kTypeQ5_K;
 using instinct::kernel::plan::Arm;
 using instinct::kernel::plan::Key;
 using instinct::kernel::plan::Op;
@@ -101,21 +102,21 @@ void check_dispatch_counters() {
 }
 
 #if defined(INSTINCT_WITH_CROQTILE)
-Status call_case(Epilogue kind, int out_dim, int in_dim, int seq,
-                 const void* weight, const float* x, const float* extra,
+Status call_case(Epilogue kind, std::int32_t dtype, int out_dim, int in_dim,
+                 int seq, const void* weight, const float* x, const float* extra,
                  float* y) {
     using namespace instinct::kernel::cuda;
     switch (kind) {
         case Epilogue::None:
-            return linear(weight, kTypeQ4_0, x, seq, out_dim, in_dim, y);
+            return linear(weight, dtype, x, seq, out_dim, in_dim, y);
         case Epilogue::Residual:
-            return linear_residual(weight, kTypeQ4_0, x, seq, out_dim, in_dim,
-                                   extra, y);
+            return linear_residual(weight, dtype, x, seq, out_dim, in_dim, extra,
+                                   y);
         case Epilogue::SiluMul:
-            return linear_silu_mul(weight, kTypeQ4_0, x, seq, out_dim, in_dim,
-                                   extra, y);
+            return linear_silu_mul(weight, dtype, x, seq, out_dim, in_dim, extra,
+                                   y);
         case Epilogue::Sigmoid:
-            return linear_sigmoid(weight, kTypeQ4_0, x, seq, out_dim, in_dim, y);
+            return linear_sigmoid(weight, dtype, x, seq, out_dim, in_dim, y);
         case Epilogue::SoftplusAffine:
             break;
     }
@@ -296,14 +297,17 @@ void run_pair_row() {
 void run_row(const Row& row) {
     using namespace instinct::kernel;
     CHECK(row.key.op == Op::Linear);
-    CHECK(row.key.dtype == kTypeQ4_0);
+    CHECK(row.key.dtype == kTypeQ4_0 || row.key.dtype == kTypeQ5_K);
     const int seq = static_cast<int>(row.key.s0);
     const int out_dim = static_cast<int>(row.key.s1);
     const int in_dim = static_cast<int>(row.key.s2);
     const Epilogue kind = static_cast<Epilogue>(row.key.flags);
 
-    const auto weight = instinct::test::q4_0_data(
-        static_cast<std::size_t>(out_dim) * in_dim);
+    const std::size_t weight_elements =
+        static_cast<std::size_t>(out_dim) * in_dim;
+    const auto weight = row.key.dtype == kTypeQ4_0
+                            ? instinct::test::q4_0_data(weight_elements)
+                            : instinct::test::q5_k_data(weight_elements);
     const auto x =
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
     const auto extra =
@@ -325,7 +329,7 @@ void run_row(const Row& row) {
     CHECK(dy_arm.allocate(out_bytes));
 
     auto call = [&](float* y) {
-        return call_case(kind, out_dim, in_dim, seq, dw.data(),
+        return call_case(kind, row.key.dtype, out_dim, in_dim, seq, dw.data(),
                          static_cast<const float*>(dx.data()),
                          static_cast<const float*>(dextra.data()), y);
     };

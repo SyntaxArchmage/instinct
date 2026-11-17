@@ -172,10 +172,11 @@ void check_prefill_plan_routing(
         const auto block =
             instinct::models::qwen38::resolve_block(gguf, config, layer, &error);
         if (!block) throw std::runtime_error("resolve_block: " + error);
-        // The Q4_0 projections whose (out, in, epilogue) key is registered:
-        // MLP gate/up on every block, wq, the wk/wv pair (one arm call per
-        // side) and wo on full-attention blocks, wqkv/z on GDN blocks, and
-        // ffn_down wherever that tensor is Q4_0.
+        // The projections whose (dtype, out, in, epilogue) key is registered:
+        // Q4_0 MLP gate/up on every block, wq, the wk/wv pair (one arm call per
+        // side) and wo on full-attention blocks, wqkv/z on GDN blocks, the
+        // Q5_K ssm_out on GDN blocks, and ffn_down wherever that tensor is
+        // Q4_0.
         if (is_q4_0(block->ffn_gate)) expected += 1;
         if (is_q4_0(block->ffn_up)) expected += 1;
         if (is_q4_0(block->ffn_down)) expected += 1;
@@ -187,6 +188,7 @@ void check_prefill_plan_routing(
         } else {
             if (is_q4_0(block->wqkv)) expected += 1;
             if (is_q4_0(block->z)) expected += 1;
+            if (block->ssm_out->type == instinct::kernel::kTypeQ5_K) expected += 1;
         }
     }
 

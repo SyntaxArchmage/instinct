@@ -993,8 +993,8 @@ Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
                       static_cast<std::int32_t>(epilogue.kind)});
     if (arm == plan::Arm::CroqTileQ4Wgmma) {
         const Status status =
-            croqtile::linear_q4_0(weight, w_type, x, seq, out_dim, in_dim,
-                                  epilogue, y, prepared);
+            croqtile::linear_arm(weight, w_type, x, seq, out_dim, in_dim,
+                                 epilogue, y, prepared);
         // Unsupported means the arm does not cover this shape/device; fall
         // through to Default. Error is a real failure and must not be hidden.
         if (status != Status::Unsupported) {

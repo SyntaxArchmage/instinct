@@ -50,10 +50,11 @@ struct Key {
 ```
 
 - `Linear`：`s0=seq, s1=out_dim, s2=in_dim`，`flags` = epilogue kind。v1 登记
-  MLP 三行（`Epilogue::None` gate、`SiluMul` up、`Residual` down）、以及 27B
-  Q4_0 的 attention wq/wk/wv/wo（12288×5120、1024×5120、5120×6144）和 GDN
-  wqkv/z（10240/6144×5120）（wq/wk/wv/wqkv/z 为 `Epilogue::None`，wo 为
-  `Residual`，seq=128）；`Sigmoid` / `SoftplusAffine` 不路由。`linear_pair` 两侧
+  MLP 三行（`Epilogue::None` gate、`SiluMul` up、`Residual` down）、27B Q4_0 的
+  attention wq/wk/wv/wo（12288×5120、1024×5120、5120×6144）、GDN wqkv/z
+  （10240/6144×5120），以及 Q5_K 的 GDN ssm_out（5120×6144，`Residual`）
+  （wq/wk/wv/wqkv/z 为 `Epilogue::None`，wo/ssm_out 为 `Residual`，seq=128）；
+  `Sigmoid` / `SoftplusAffine` 不路由。`linear_pair` 两侧
   命中同一 arm 时走两次 arm 调用（wk/wv 共用一行 key），否则保持 fused dp4a 路径
   （batch/decode 宽度的逐位契约不变）。
 - `Attention`：`s0=q_len, s1=kv_len, s2=(n_heads, n_kv_heads, head_dim)` 打包（后续）。
@@ -98,8 +99,9 @@ struct Key {
   `instinct_kernel_cuda`，默认 OFF。v1 通过 `CROQTILE_ROOT`/`CUTLASS_ROOT`
   指向外部 checkout；vendored 子集见 OPEN。License 合规：CroqTile 是
   Apache-2.0 with CHOREO exceptions，CUTLASS 是 BSD-3-Clause。
-- 权重：直接使用现有 packed Q4_0 buffer，两个 typed view（每 32-block 的第 0 个
-  u16 是 scale，qs 从第 2 字节开始）；不 repack、不复制权重。
+- 权重：Q4_0 直接使用现有 packed buffer，两个 typed view（每 32-block 的第 0 个
+  u16 是 scale，qs 从第 2 字节开始）；不 repack、不复制权重。Q5_K 例外地每次调用
+  把权重 dequant 到 f16（见下）。
 - kernel 按 in_dim 特化（`q4_0_wgmma_5120.co`、`q4_0_wgmma_6144.co`、
   `q4_0_wgmma_17408.co`）：weight 行 stride 必须是编译期常量，否则 qs 的 dma copy
   退化成标量拷贝，实测慢 3×。5120 覆盖 gate/up 以及 attention wq、GDN wqkv/z；
@@ -123,7 +125,16 @@ struct Key {
   grow-only scratch（约 12.75 MiB/thread），与 08 §6 的「op 内不分配」例外不一致；
   后续并入 q8 workspace 或改为 caller workspace（见 OPEN）。
 - seq 门槛：只登记 ≥64（实测阈值）的 key；decode 小 seq 留 default。
-- v1 只接 Q4_0；Q4_1/Q5_K 按同样方式追加。
+- Q5_K：arm 不把 6-bit 的 scale/min 拆进 MMA fragment（fragment 内 dequant 是
+  ALU 瓶颈），而是每次调用先用一个 staging kernel 把 packed Q5_K 权重 dequant 成
+  f16 `[out_dim, in_dim]`，再跑一个普通的 f16 WGMMA（`f16_gemm_6144_split4.co`，
+  split4 + 现有 combine pass）。staging buffer 是 thread-local grow-only
+  scratch（ssm_out 为 63 MB），不是常驻权重副本，也不 repack 进模型存储；每层
+  代价是 21.6 MB 读 + 63 MB 写 + GEMM 读，仍明显低于 dp4a 的 16 次重读。实测
+  ssm_out 5120×6144 Residual：0.228 ms vs dp4a 0.512 ms（2.25×）；dp4a 把 staged
+  权重再量化成 int8，所以 parity 是 rel 9.6e-4 而不是 Q4_0 行的 1e-5 量级，仍在
+  5e-3 的注册门槛内。v1 只登记 ssm_out 这一个 Q5_K key，其余 Q5_K shape 留 default。
+- Q4_1 仍按同样方式追加（未接）。
 
 ### 7. 目录
 
