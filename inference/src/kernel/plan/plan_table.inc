@@ -26,3 +26,7 @@ PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 10240, 5120, kEpilogueNone,
 // rel 3.7e-5.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 6144, 5120, kEpilogueNone,
          Arm::CroqTileQ4Wgmma)
+// 2026-11-18: 5120x6144 attention output projection (16 layers); 0.212 ms vs
+// dp4a 0.258 ms (1.22x), rel 4.4e-5.
+PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 5120, 6144, kEpilogueResidual,
+         Arm::CroqTileQ4Wgmma)

@@ -51,8 +51,9 @@ struct Key {
 
 - `Linear`：`s0=seq, s1=out_dim, s2=in_dim`，`flags` = epilogue kind。v1 登记
   MLP 三行（`Epilogue::None` gate、`SiluMul` up、`Residual` down）、以及 27B
-  Q4_0 的 attention wq（12288×5120）和 GDN wqkv/z（10240/6144×5120）（均为
-  `Epilogue::None`，seq=128）；`Sigmoid` / `SoftplusAffine` 和 pair 路径先不路由。
+  Q4_0 的 attention wq/wo（12288×5120 / 5120×6144）和 GDN wqkv/z
+  （10240/6144×5120）（wq/wqkv/z 为 `Epilogue::None`，wo 为 `Residual`，seq=128）；
+  `Sigmoid` / `SoftplusAffine` 和 pair 路径先不路由。
 - `Attention`：`s0=q_len, s1=kv_len, s2=(n_heads, n_kv_heads, head_dim)` 打包（后续）。
 - **exact match**，不取整、不分桶。登记项只覆盖模型实际会产生的层 shape × 实际 seq
   档位；未登记 shape 一律回 default，正确性不受影响。
@@ -97,9 +98,10 @@ struct Key {
   Apache-2.0 with CHOREO exceptions，CUTLASS 是 BSD-3-Clause。
 - 权重：直接使用现有 packed Q4_0 buffer，两个 typed view（每 32-block 的第 0 个
   u16 是 scale，qs 从第 2 字节开始）；不 repack、不复制权重。
-- kernel 按 in_dim 特化（`q4_0_wgmma_5120.co`、`q4_0_wgmma_17408.co`）：weight 行
-  stride 必须是编译期常量，否则 qs 的 dma copy 退化成标量拷贝，实测慢 3×。5120 覆盖
-  gate/up 以及 attention wq、GDN wqkv/z；17408 覆盖 down；其他 in_dim 返回 Unsupported。
+- kernel 按 in_dim 特化（`q4_0_wgmma_5120.co`、`q4_0_wgmma_6144.co`、
+  `q4_0_wgmma_17408.co`）：weight 行 stride 必须是编译期常量，否则 qs 的 dma copy
+  退化成标量拷贝，实测慢 3×。5120 覆盖 gate/up 以及 attention wq、GDN wqkv/z；
+  6144 覆盖 attention wo（5120×6144）；17408 覆盖 down；其他 in_dim 返回 Unsupported。
 - epilogue（None / Residual / SiluMul / Sigmoid / SoftplusAffine）折进 transpose
   kernel，不增加一次 pass；语义与 `linear.cu` 的 `store_epilogue` 一致。
 - 生成代码里的 `f16` 必须用 `__USE_CUDA_TYPE__`（原生 `__half`）；若用

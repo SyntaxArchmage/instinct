@@ -14,6 +14,7 @@
 // `using namespace choreo;`, so keep them last and qualify cuda:: names.
 #include "generated/q4_0_wgmma_17408.cu"
 #include "generated/q4_0_wgmma_5120.cu"
+#include "generated/q4_0_wgmma_6144.cu"
 
 namespace instinct::kernel::croqtile {
 namespace {
@@ -117,11 +118,12 @@ cuda::Status linear_q4_0(const void* weight, std::int32_t w_type, const float* x
         return cuda::Status::Unsupported;
     }
     // The generated kernels are specialized per in_dim (5120 for the MLP
-    // gate/up, 17408 for the MLP down): constant weight strides are what keep
-    // the qs copy vectorized. They also run at most one 128-token tile per
-    // block. The plan registers only keys inside this envelope; everything
-    // else falls back to Default.
-    if ((in_dim != 5120 && in_dim != 17408) || seq > 128) {
+    // gate/up and the attention/GDN input projections, 6144 for the attention
+    // output projection, 17408 for the MLP down): constant weight strides are
+    // what keep the qs copy vectorized. They also run at most one 128-token
+    // tile per block. The plan registers only keys inside this envelope;
+    // everything else falls back to Default.
+    if ((in_dim != 5120 && in_dim != 6144 && in_dim != 17408) || seq > 128) {
         return cuda::Status::Unsupported;
     }
     if (!wgmma_device()) return cuda::Status::Unsupported;
@@ -146,6 +148,11 @@ cuda::Status linear_q4_0(const void* weight, std::int32_t w_type, const float* x
     auto* wd = reinterpret_cast<f16*>(const_cast<void*>(weight));
     if (in_dim == 5120) {
         __choreo_device_q4_0_wgmma_5120<<<grid, 128>>>(
+            wq, wd, static_cast<f16*>(workspace.act),
+            static_cast<float*>(workspace.out), static_cast<unsigned>(in_dim),
+            static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
+    } else if (in_dim == 6144) {
+        __choreo_device_q4_0_wgmma_6144<<<grid, 128>>>(
             wq, wd, static_cast<f16*>(workspace.act),
             static_cast<float*>(workspace.out), static_cast<unsigned>(in_dim),
             static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
