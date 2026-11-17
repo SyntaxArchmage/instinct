@@ -7,20 +7,26 @@ Status: MVP milestone in progress. Design decisions live in [`docs/design/`](doc
 
 ## Performance
 
-One Qwen3.8-27B Q4_0 model (16 GiB) on a single H800 PCIe 80 GB, measured from
-`5975179`, greedy, prompt cache off. All ratios are instinct / llama.cpp. Full
-recipe, artifacts, and caveats:
+One Qwen3.8-27B Q4_0 model (16 GiB) on a single H800 PCIe 80 GB, greedy, prompt
+cache off. Single-request instinct numbers are from `750b123`; the llama.cpp
+reference and batched-serving numbers are unchanged from the `5975179` readout
+(not re-run since). All ratios are instinct / llama.cpp. Full recipe, artifacts,
+and caveats:
 [`docs/design/19-perf-readout.md`](docs/design/19-perf-readout.md).
 
-Every recorded run is also exported as one row of
-[`perf-read-out.csv`](perf-read-out.csv) (filter `dirty=false` and `status=ok`
-for clean measurements):
+Every recorded standard/smoke run is also exported as one row of
+[`perf-read-out.csv`](perf-read-out.csv) (filter `dirty=false`, `status=ok`, and
+`gate_status=pass` for the clean gate-pass measurement):
 
 ```bash
 python3 benchmark/harness/bench.py report \
   --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json \
   --csv perf-read-out.csv
 ```
+
+This regenerates only the CSV on the measuring host, from the gitignored
+`benchmark/results/readout`; the single-request table below is curated from
+`750b123`'s gate-pass row plus the llama.cpp artifacts.
 
 ### Single request
 
@@ -32,14 +38,14 @@ llama.cpp uses a synthetic prompt of the same length, instinct token IDs
 
 | Prompt | Prefill llama.cpp | Prefill instinct | Ratio | Decode llama.cpp | Decode instinct | Ratio |
 |---|---|---|---|---|---|---|
-| 128 | 1973.2 t/s | 420.3 t/s | 0.21× | 72.7 t/s | 71.1 t/s | 0.98× |
-| 1K | 1892.6 t/s | 407.4 t/s | 0.22× | 72.6 t/s | 69.9 t/s | 0.96× |
-| 4K | 1855.8 t/s | 388.1 t/s | 0.21× | 71.9 t/s | 66.9 t/s | 0.93× |
-| 32K | 1709.4 t/s | 283.2 t/s | 0.17× | 67.0 t/s | 53.7 t/s | 0.80× |
+| 128 | 1973.2 t/s | 518.0 t/s | 0.26× | 72.7 t/s | 71.8 t/s | 0.99× |
+| 1K | 1892.6 t/s | 496.6 t/s | 0.26× | 72.6 t/s | 69.9 t/s | 0.96× |
+| 4K | 1855.8 t/s | 468.2 t/s | 0.25× | 71.9 t/s | 67.5 t/s | 0.94× |
+| 32K | 1709.4 t/s | 329.2 t/s | 0.19× | 67.0 t/s | 54.0 t/s | 0.81× |
 
 Decode is weight-bandwidth bound: ~111 t/s at 16 GiB and ~1.9 TB/s
-([20](docs/design/20-serving-ceiling.md)); instinct reaches 64% at 128 tokens
-and 48% at 32K. Prefill remains the serving-ceiling bottleneck.
+([20](docs/design/20-serving-ceiling.md)); instinct reaches ~65% at 128 tokens
+and ~49% at 32K. Prefill remains the serving-ceiling bottleneck.
 
 ### Batched serving
 

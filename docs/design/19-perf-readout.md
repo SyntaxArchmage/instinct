@@ -531,6 +531,13 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   不含两侧单请求 prefill 的 ~2.5× 差距，所以跨引擎的裸 req/s 比（~47%）不能读成
   调度收益。未决：speedup 的阈值、以及 llama 侧同一 burst 的波动是 slot 争用还是
   测量噪声，需要重复与 `-np` 扫描才能回答。
+- **2026-11-17 readout（HEAD `750b123`，Qwen3.8-27B Q4_0，GPU 1，cold
+  process）**：standard tier 中位数 prefill **518.0/496.6/468.2/329.2 t/s**、
+  decode **71.8/69.9/67.5/54.0 t/s**（ctx-128/1024/4096/32768），gate pass、
+  score 1.7095、parity ok、regressions []。run 在
+  `benchmark/results/readout/20261117T033539Z-750b1231284b-f27e48/run.json`
+  （gitignored，measuring host）；README 的单请求 instinct 列来自这一行，llama.cpp
+  列仍是 2026-11-10 的 `llama-bench` artifact。
 - **2026-11-10 readout（HEAD `5975179`，代码同 `51db317`，GPU 1，Qwen3.8-27B Q4_0，cold process）**：
   standard tier 中位数 prefill **420.3/407.4/388.1/283.2 t/s**、decode
   **71.09/69.88/66.89/53.71 t/s**（ctx-128/1024/4096/32768；peak device
@@ -541,7 +548,7 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   -b/-ub 128`，`avg_ts`，2 reps）为 prefill
   **1973.2/1892.6/1855.8/1709.4 t/s**、decode **72.71/72.60/71.91/66.99
   t/s**（`benchmark/results/llama-bench-{prefill,decode}-20261110.json`，
-  gitignored）；README 表格给出 ratio，roofline 常量与推导见 20 §1。batch
+  gitignored）；当时的 README 表格给出 ratio，roofline 常量与推导见 20 §1。batch
   tier（32 prompt / 32 new，cache off，`max_concurrency=8`）：c=1 的 matched
   server 端到端 wall 为 instinct 0.529 s / llama 0.565 s（aggregate
   60.5/56.6 tok/s，1.07×）；c=2/4/8 的两次 matrix 中位数为
