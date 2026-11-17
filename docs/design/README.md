@@ -27,6 +27,7 @@
 | [18-continuation-scoring.md](18-continuation-scoring.md) | continuation scoring：teacher-forced raw logprob；token-ID CLI + HTTP `/score` | decided |
 | [19-perf-readout.md](19-perf-readout.md) | performance readout：versioned suite、committed baseline、gate 与 RSI 可验证 metric | analysis |
 | [20-serving-ceiling.md](20-serving-ceiling.md) | 个人单卡 compact model serving 天花板：batching/prefill/KV 优先，whole-model megakernel 仅作 Tier B last mile | decided |
+| [21-kernel-dispatch.md](21-kernel-dispatch.md) | kernel plan：按 (op, dtype, shape) 选择 CroqTile/手写 CUDA 实现；实测表 + perf 校验 | decided |
 
 ## Open questions
 
@@ -64,3 +65,6 @@
 - RSI 的 eval-result 驱动自动 promote/rollback 状态机与候选 config 回滚（见 19）？
 - 个人单卡 serving 的产品主战场（1B–8B 还是 27B dense）、reference GPU（4090 24 GB
   还是 5090 32 GB）、KV 精度/SLO 与 Tier B 的 ROI gate（见 20）？
+- kernel plan 的 CroqTile 依赖头 vendored vs 外部 checkout、激活 dequant 位置、
+  arm workspace 归属、seq 的登记粒度、表生成方式，以及 generated `.cu` 对 I6 的
+  例外校验（见 21）？

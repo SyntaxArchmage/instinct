@@ -15,9 +15,42 @@ if(INSTINCT_WITH_CUDA)
                                         src/kernel/cuda/conv1d.cu
                                         src/kernel/cuda/l2_normalize.cu
                                         src/kernel/cuda/embedding.cu
-                                        src/kernel/cuda/argmax.cu)
+                                        src/kernel/cuda/argmax.cu
+                                        src/kernel/plan/plan.cpp)
   target_include_directories(instinct_kernel_cuda PRIVATE src include)
   target_link_libraries(instinct_kernel_cuda PUBLIC CUDA::cudart PRIVATE instinct_warnings)
+
+  if(INSTINCT_WITH_CROQTILE)
+    set(CROQTILE_ROOT "" CACHE PATH "CroqTile checkout (contains runtime/choreo.h)")
+    if(NOT EXISTS "${CROQTILE_ROOT}/runtime/choreo.h")
+      message(FATAL_ERROR
+              "INSTINCT_WITH_CROQTILE requires CROQTILE_ROOT to a CroqTile checkout "
+              "(got '${CROQTILE_ROOT}')")
+    endif()
+    set(CUTLASS_ROOT "${CROQTILE_ROOT}/extern/cutlass" CACHE PATH "CUTLASS checkout")
+    if(NOT EXISTS "${CUTLASS_ROOT}/include/cute/tensor.hpp")
+      message(FATAL_ERROR
+              "INSTINCT_WITH_CROQTILE requires CUTLASS_ROOT with cute headers "
+              "(got '${CUTLASS_ROOT}')")
+    endif()
+    # The generated kernel is SM90a-only. Build the arm as its own object
+    # library so the rest of the CUDA backend keeps the configured
+    # CUDA_ARCHITECTURES, then link the objects into the backend.
+    add_library(instinct_kernel_croqtile OBJECT src/kernel/croqtile/linear_arm.cu)
+    target_include_directories(instinct_kernel_croqtile PRIVATE
+                               src include "${CROQTILE_ROOT}/runtime"
+                               "${CUTLASS_ROOT}/include")
+    target_compile_definitions(instinct_kernel_croqtile PRIVATE
+                               CUTLASS_ENABLE_TENSOR_CORE_MMA=1
+                               __CHOREO_TARGET_CUTE__ __USE_CUDA_TYPE__)
+    target_compile_options(instinct_kernel_croqtile PRIVATE
+                           $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+    set_target_properties(instinct_kernel_croqtile PROPERTIES
+                          CUDA_ARCHITECTURES 90a)
+    target_sources(instinct_kernel_cuda PRIVATE
+                   $<TARGET_OBJECTS:instinct_kernel_croqtile>)
+    target_compile_definitions(instinct_kernel_cuda PUBLIC INSTINCT_WITH_CROQTILE=1)
+  endif()
 
   add_library(instinct_runtime_cuda STATIC src/runtime/cuda/device_buffer.cpp
                                           src/runtime/cuda/device_matrix.cpp)
@@ -172,6 +205,14 @@ if(BUILD_TESTING)
       add_test(NAME kernel.${name} COMMAND ${target})
       set_tests_properties(kernel.${name} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
+
+    add_executable(test_kernel_plan tests/unit/test_kernel_plan.cpp)
+    target_include_directories(test_kernel_plan PRIVATE src)
+    target_link_libraries(test_kernel_plan PRIVATE instinct_kernel_cuda
+                          instinct_kernel instinct_runtime_cuda CUDA::cudart
+                          instinct_warnings)
+    add_test(NAME kernel.plan COMMAND test_kernel_plan)
+    set_tests_properties(kernel.plan PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(test_cuda_device_buffer tests/unit/test_cuda_device_buffer.cpp)
     target_include_directories(test_cuda_device_buffer PRIVATE src)

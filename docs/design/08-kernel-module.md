@@ -1,5 +1,8 @@
 # 08 — kernel module 设计
 
+> 2026-11-18: §3 的「启动时选一次、无 per-call 查找」策略由
+> [21](21-kernel-dispatch.md) 的 kernel plan 取代；边界、ABI、目录与算子集仍有效。
+
 ## Context
 
 `kernel` 是 operator 的唯一归属（[07](07-repo-layout.md) I11）。最终目标是**把业内最前沿的

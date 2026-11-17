@@ -53,6 +53,12 @@ option(INSTINCT_WITH_BENCHMARK "Build the ggml-backed benchmark reference and to
 option(INSTINCT_WITH_BENCHMARK_E2E
        "Also build the llama.cpp logits reference (requires model weights)" OFF)
 option(INSTINCT_WITH_CUDA "Build the CUDA kernel backend" OFF)
+option(INSTINCT_WITH_CROQTILE
+       "Build the CroqTile-generated kernel arms (requires CROQTILE_ROOT)" OFF)
+
+if(INSTINCT_WITH_CROQTILE AND NOT INSTINCT_WITH_CUDA)
+  message(FATAL_ERROR "INSTINCT_WITH_CROQTILE requires INSTINCT_WITH_CUDA=ON")
+endif()
 
 if(INSTINCT_WITH_CUDA)
   if(CMAKE_VERSION VERSION_LESS 3.18)

@@ -6,6 +6,22 @@
 #include <cstdint>
 
 namespace instinct::kernel::cuda {
+// The epilogue carrier: one optional [seq, out_dim] tensor plus optional
+// [out_dim] bias/scale vectors. Passed by value to the launch chain and to
+// alternate linear arms (which must reproduce the same semantics).
+enum class Epilogue { None, Residual, SiluMul, Sigmoid, SoftplusAffine };
+
+struct EpilogueArgs {
+    Epilogue kind = Epilogue::None;
+    const float* data = nullptr;
+    const float* bias = nullptr;
+    const float* scale = nullptr;
+};
+
+// The generic linear argument contract shared by every entry and arm.
+bool valid_linear_args(const void* weight, const float* x, const float* y, int seq,
+                       int out_dim, int in_dim);
+
 // True when CUDA linear has a fused kernel for w_type.
 bool linear_supports(std::int32_t w_type);
 
@@ -13,6 +29,11 @@ bool linear_supports(std::int32_t w_type);
 // the dp4a kernel (Q4_0, Q4_1, and Q5_K). Callers comparing against a float
 // reference must apply the same block quantization first.
 bool linear_quantizes_activation(std::int32_t w_type);
+
+// Fills the thread-local q8 workspace from x (whole seq, no chunking) for
+// alternate linear arms that need the quantized activation. Returns false on an
+// invalid shape or when the workspace cannot grow.
+bool quantize_activation_q8(const float* x, int seq, int in_dim);
 
 // Device-resident matrix [out_dim, in_dim] times x [seq, in_dim], writing
 // y [seq, out_dim]. All pointers are device pointers; synchronous.

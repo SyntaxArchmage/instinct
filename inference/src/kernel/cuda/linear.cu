@@ -1,11 +1,17 @@
 #include "linear.h"
 
+#include "kernel/plan.h"
 #include "kernel/quant.h"
 #include "activation.cuh"
+#include "epilogue.cuh"
 #include "launch.cuh"
 #include "q8_workspace.cuh"
 #include "quant_units.cuh"
 #include "reduction.cuh"
+
+#if defined(INSTINCT_WITH_CROQTILE)
+#include "kernel/croqtile/linear_arm.h"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -87,44 +93,6 @@ __device__ __forceinline__ void accumulate_rows(const std::uint8_t* row_base,
             sums[r][t] += dot8(low_values[r], high_values[r], low, high);
         }
     }
-}
-
-enum class Epilogue { None, Residual, SiluMul, Sigmoid, SoftplusAffine };
-
-// The epilogue carrier: one optional [seq, out_dim] tensor plus optional
-// [out_dim] bias/scale vectors. Passed by value to the launch chain.
-struct EpilogueArgs {
-    Epilogue kind = Epilogue::None;
-    const float* data = nullptr;
-    const float* bias = nullptr;
-    const float* scale = nullptr;
-};
-
-// Applies the epilogue to one (token, row) result and stores it. The carrier's
-// semantics live here once; the warp tile and the narrow row-split kernel both
-// call it, so a new Epilogue kind cannot drift between the two paths.
-__device__ __forceinline__ void store_epilogue(float total, std::size_t index,
-                                               int row, EpilogueArgs epilogue,
-                                               float* y) {
-    float value = total;
-    switch (epilogue.kind) {
-        case Epilogue::None:
-            break;
-        case Epilogue::Residual:
-            value += epilogue.data[index];
-            break;
-        case Epilogue::SiluMul:
-            value *= silu_value(epilogue.data[index]);
-            break;
-        case Epilogue::Sigmoid:
-            value = sigmoid_value(value);
-            break;
-        case Epilogue::SoftplusAffine:
-            value = softplus_value(value + epilogue.bias[row]) *
-                    epilogue.scale[row];
-            break;
-    }
-    y[index] = value;
 }
 
 // Writes the epilogue for one warp's [Rows, Tokens] tile. Every lane calls it
@@ -955,12 +923,6 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
     return launch_ok();
 }
 
-bool valid_linear_args(const void* weight, const float* x, const float* y, int seq,
-                       int out_dim, int in_dim) {
-    return weight != nullptr && x != nullptr && y != nullptr && seq > 0 &&
-           out_dim > 0 && in_dim > 0;
-}
-
 // The prepared-activation liveness contract, shared by every entry that can
 // reuse a Q4 activation so the condition cannot drift between them: a null
 // handle is live (nothing to validate), a zero generation is dead (never handed
@@ -1025,6 +987,23 @@ Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
                        float* y, const Q4Activation* prepared = nullptr) {
     if (!valid_epilogue(epilogue)) return Status::Error;
     if (!prepared_is_live(prepared, seq, in_dim)) return Status::Error;
+#if defined(INSTINCT_WITH_CROQTILE)
+    const plan::Arm arm =
+        plan::lookup({plan::Op::Linear, w_type, seq, out_dim, in_dim,
+                      static_cast<std::int32_t>(epilogue.kind)});
+    if (arm == plan::Arm::CroqTileQ4Wgmma) {
+        const Status status =
+            croqtile::linear_q4_0(weight, w_type, x, seq, out_dim, in_dim,
+                                  epilogue, y, prepared);
+        // Unsupported means the arm does not cover this shape/device; fall
+        // through to Default. Error is a real failure and must not be hidden.
+        if (status != Status::Unsupported) {
+            plan::note(arm);
+            return status;
+        }
+    }
+#endif
+    plan::note(plan::Arm::Default);
     switch (w_type) {
         case kTypeF32:
             return to_status(launch_warp<F32Tile>(weight, x, seq, out_dim, in_dim,
@@ -1051,6 +1030,20 @@ Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
     }
 }
 }  // namespace
+
+bool valid_linear_args(const void* weight, const float* x, const float* y, int seq,
+                       int out_dim, int in_dim) {
+    return weight != nullptr && x != nullptr && y != nullptr && seq > 0 &&
+           out_dim > 0 && in_dim > 0;
+}
+
+bool quantize_activation_q8(const float* x, int seq, int in_dim) {
+    if (x == nullptr || seq <= 0 || in_dim <= 0 ||
+        in_dim % kQ8BlockValues != 0) {
+        return false;
+    }
+    return quantize_q8_rows(x, seq, in_dim);
+}
 
 bool linear_supports(std::int32_t w_type) {
     switch (w_type) {

@@ -1,0 +1,158 @@
+# 21 — kernel dispatch：按 workload 性能选实现
+
+## Context
+
+同一个 op 现在有多套实现，而且最优实现随 workload 变化：
+
+- 手写 CUDA：Q4_0/Q4_1/Q5_K 的 dp4a tile、f32 warp tile；decode 和小 prefill 的现状基线。
+- CroqTile 生成的 CUDA：Q4_0 RS WGMMA arm 在 27B MLP gate shape（17408×5120，
+  T=128）读现有 packed 权重布局，集成后 gate/up/down 三个 key 实测：
+  gate 0.260 vs 0.740 ms（2.85×）、up 0.267 vs 0.747 ms（2.79×，SiluMul）、
+  down 0.586 vs 0.772 ms（1.32×，in_dim=17408，80 CTA）。down 的 WARP_N=64
+  试过无收益（每 tile 的 dequant 不变、权重读翻倍），下一步是 split-K；
+  只对 seq=128 注册。T≤8 时 WARP_N=128 的 MMA 大部分是 padding，dp4a 更快。
+- 未来 vendor kernel（llama.cpp MMQ、CUTLASS 等）。
+
+因此「哪个实现」不能由 dtype 或 link-time 决定，必须由 **(op, dtype, shape) 这个
+concrete workload** 决定。现状是三层选择，都不够：
+
+1. link-time 选 CPU 或 CUDA 实现（同一组 `instinct::kernel::*` 符号，链接哪个库用哪个）。
+2. `dispatch_linear`（`src/kernel/cuda/linear.cu`）只按 `w_type` switch，shape 的影响
+   藏在 tile 模板里，不可配置。
+3. attention 的 shape→config 选择是 CUDA backend 内部硬编码。
+
+[08](08-kernel-module.md) §2B/§3 定的是「启动时选一次 backend，没有 per-call map、
+不做运行时 kernel 自动调优」。本 topic 取代其中 **§3 的选择策略**：device backend
+仍然启动时选一次，但 CUDA backend 内部新增一层按 workload 查表的 kernel plan。
+[08](08-kernel-module.md) 的边界、ABI、目录与算子集不变。
+
+## Decision
+
+### 1. 两层选择
+
+- **Device backend**：启动时选一次（CUDA / CPU），沿用 08。
+- **Kernel plan**：每次 op 调用按 `(op, dtype, shape)` 查静态表，选 arm（实现函数指针）。
+  表 miss 时落到该 op/dtype 的 **default arm**，即现有手写 kernel。
+- 模型调用层不变：`kc::linear(...)` 的签名与调用点不动，plan 在
+  `dispatch_linear`（各 op 已有的单一 funnel）内部生效。
+
+### 2. Key
+
+```cpp
+enum class Op : uint8_t { Linear = 0 };  // epilogue 在 flags 里，不算独立 op
+
+struct Key {
+    Op op;
+    int32_t dtype;      // w_type，kTypeF32 / kTypeQ4_0 / ...
+    int64_t s0, s1, s2; // op-specific shape fields
+    int32_t flags;      // op-specific variant; for Linear: epilogue kind
+};
+```
+
+- `Linear`：`s0=seq, s1=out_dim, s2=in_dim`，`flags` = epilogue kind。v1 登记
+  `Epilogue::None`（gate）、`SiluMul`（up）、`Residual`（down）；`Sigmoid` /
+  `SoftplusAffine` 和 pair 路径先不路由。
+- `Attention`：`s0=q_len, s1=kv_len, s2=(n_heads, n_kv_heads, head_dim)` 打包（后续）。
+- **exact match**，不取整、不分桶。登记项只覆盖模型实际会产生的层 shape × 实际 seq
+  档位；未登记 shape 一律回 default，正确性不受影响。
+
+### 3. 表
+
+- 编译期常量数组，按 op 分组、按 key 排序；行数预期 <100，二分或短线性扫描。
+  查找目标 <10 ns，相对 kernel launch ~3 µs 可忽略。
+- 每行：`{key, arm}`；测量来源（readout run id / commit）写在 row 上方的注释里。
+- **只有实测赢才登记**：同一 key 下新 arm 比 default 快 ≥5%，且 parity 通过。与
+  RSI_PERF 的 promote 规则同源；没有测量数据的 shape 不登记。
+- v1 手写表 + 强制 perf test 校验；后续可由 `benchmark/` 的 measurement 生成。
+
+### 4. Arm 契约
+
+- v1 的 arm 用 `Arm` id 表示，`dispatch_linear` 按 id 分派；arm 签名与入口一致，
+  带 `w_type`，不支持的 dtype/shape 返回 `Unsupported`，plan 落回 default；
+  `Error` 向上传播，不静默回退（沿用 08 §3）。第二个 op/arm 落地时再升级成
+  function-pointer registry，现在不引入这层间接。
+- 未编译进当前 build 的 arm 在表里标 unavailable，lookup 直接落回 default；
+  rows 本身在所有 build 都存在。
+- arm 不得改变语义：epilogue、别名规则、fused 行为必须一致。CroqTile arm 允许和
+  现有 dp4a 一样的 numerical tolerance，parity 走 suite。
+- 每个 arm 有名字与 per-arm 调用计数，供日志/readout 归因。
+
+### 5. 性能校验（“按性能选”的强制条件）
+
+- `test_kernel_plan`（GPU only）：遍历表里每个 key，用同一 microbench harness 分别
+  计所有可用 arm，断言选中的 arm 是最快（2% 噪声带）。失败信息要求重新生成表。
+- 同一测试测量 dispatch 查找开销，设回归线（<0.1 µs）。
+- CroqTile 未编译时表项标 unavailable，测试只验证 default；self-hosted GPU 的
+  release job 必须开 CroqTile，否则测试跳过并显式报 skip。
+
+### 6. CroqTile 接入
+
+- `.co` 源文件放 `inference/src/kernel/croqtile/`；生成的 `.cu` 一并入库，头注释带
+  choreo 版本、生成命令、`.co` sha；默认构建不依赖 choreo compiler。这是对
+  [07](07-repo-layout.md) I6「生成物不入库」的显式例外，manifest/CI 校验见 OPEN。
+- 依赖头：`choreo.h` + CUTLASS 子集。`INSTINCT_WITH_CROQTILE=ON` 时编译进
+  `instinct_kernel_cuda`，默认 OFF。v1 通过 `CROQTILE_ROOT`/`CUTLASS_ROOT`
+  指向外部 checkout；vendored 子集见 OPEN。License 合规：CroqTile 是
+  Apache-2.0 with CHOREO exceptions，CUTLASS 是 BSD-3-Clause。
+- 权重：直接使用现有 packed Q4_0 buffer，两个 typed view（每 32-block 的第 0 个
+  u16 是 scale，qs 从第 2 字节开始）；不 repack、不复制权重。
+- kernel 按 in_dim 特化（`q4_0_wgmma_5120.co`、`q4_0_wgmma_17408.co`）：weight 行
+  stride 必须是编译期常量，否则 qs 的 dma copy 退化成标量拷贝，实测慢 3×。5120 覆盖
+  gate/up，17408 覆盖 down；其他 in_dim 返回 Unsupported。
+- epilogue（None / Residual / SiluMul / Sigmoid / SoftplusAffine）折进 transpose
+  kernel，不增加一次 pass；语义与 `linear.cu` 的 `store_epilogue` 一致。
+- 生成代码里的 `f16` 必须用 `__USE_CUDA_TYPE__`（原生 `__half`）；若用
+  `__USE_CUTE_TYPE__`（`cutlass::half_t`），dequant 的 f16 运算被编译成软件转换，
+  SASS 指令数 5064 vs 2928，同样慢 3×。
+- 激活：复用现有 `Q4Activation`（q8 + per-block scale），arm 内用一个小 dequant
+  kernel 写入 f16 `[seq, in_dim]`，再跑 WGMMA。v1 的 f16/中间输出用 thread-local
+  grow-only scratch（约 12.75 MiB/thread），与 08 §6 的「op 内不分配」例外不一致；
+  后续并入 q8 workspace 或改为 caller workspace（见 OPEN）。
+- seq 门槛：只登记 ≥64（实测阈值）的 key；decode 小 seq 留 default。
+- v1 只接 Q4_0；Q4_1/Q5_K 按同样方式追加。
+
+### 7. 目录
+
+```
+inference/include/kernel/plan.h               # Key/Op/查询 API + 统计
+inference/src/kernel/plan/plan.cpp            # 表 + 查找 + counters
+inference/src/kernel/plan/plan_table.inc      # 表（生成或手写）
+inference/src/kernel/croqtile/*.co            # arm 源（v1: q4_0_wgmma_5120.co）
+inference/src/kernel/croqtile/generated/*.cu  # 生成产物（入库，带 provenance 头）
+inference/src/kernel/croqtile/linear_arm.cu   # host wrapper + activation dequant + transpose
+inference/src/kernel/croqtile/linear_arm.h
+inference/tests/unit/test_kernel_plan.cpp
+```
+
+## Tradeoffs
+
+- **exact shape 表**：命中少、可审计、零猜测；代价是表要随模型/shape 更新，未登记
+  shape 回 default（正确但不一定最快）。
+- **静态表 vs 运行时 autotune**：牺牲新 shape 的自适应，换取 determinism、无 warmup、
+  CI 可验证；也避免把测量噪声带进服务路径。
+- **生成的 `.cu` 入库**：默认构建不依赖 choreo/NVPTX 编译器，代价是 generated code
+  的 review 成本；用 provenance 头 + 重新生成脚本缓解。
+- **路由放在 `kernel::cuda::*` 内部**：模型代码零改动、blast radius 小；代价是 CPU
+  backend 没有 plan（也不需要）。
+
+## Rejected alternatives
+
+- 每次调用跑 microbenchmark 选 arm：warmup 抖动、不可复现，违反 08 的 no runtime tuning。
+- 解析成本模型（按 FLOPs/带宽估算）：dp4a 与 WGMMA 的瓶颈形态不同（ALU vs tensor
+  core + dequant pipeline），模型误差会选错；实测表更直接。
+- 全局 `std::map<std::string, fn>` / plugin registry：热路径开销、字符串、动态初始化
+  顺序问题；08 已拒绝。
+- 把 CroqTile 作为整个 CUDA backend 替换：同一 forward 里 decode 仍需 dp4a，必须
+  逐 op/逐 shape 混合，backend 粒度太粗。
+- 所有 shape 都走 tensor core：小 seq 的 MMA 利用率极低，实测会输给 dp4a。
+
+## OPEN
+
+- CroqTile 依赖头的落地方式：vendored 子集，还是外部 checkout（`CROQTILE_ROOT`）。
+- 激活 dequant 是否并入现有 `rms_norm_q4` 顺带产出 f16，还是 arm 内单独 kernel；
+  arm 的 f16/中间 buffer 是并入 q8 workspace 还是改为 caller workspace（08 §6）。
+- generated `.cu` 入库对 I6 的例外：是否加 manifest + CI 的 `.co`/`.cu` 一致性校验，
+  或改为 build 时生成。
+- seq 的登记粒度：exact seq 还是 2 的幂桶（取决于 prefill chunk 策略）。
+- 表由脚本从 measurement 生成，还是手写 + test 校验（v1 倾向前者落地前的后者）。
+- attention / conv1d / gdn_step 的 plan 化顺序。
