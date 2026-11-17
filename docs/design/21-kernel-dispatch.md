@@ -51,9 +51,11 @@ struct Key {
 
 - `Linear`：`s0=seq, s1=out_dim, s2=in_dim`，`flags` = epilogue kind。v1 登记
   MLP 三行（`Epilogue::None` gate、`SiluMul` up、`Residual` down）、以及 27B
-  Q4_0 的 attention wq/wo（12288×5120 / 5120×6144）和 GDN wqkv/z
-  （10240/6144×5120）（wq/wqkv/z 为 `Epilogue::None`，wo 为 `Residual`，seq=128）；
-  `Sigmoid` / `SoftplusAffine` 和 pair 路径先不路由。
+  Q4_0 的 attention wq/wk/wv/wo（12288×5120、1024×5120、5120×6144）和 GDN
+  wqkv/z（10240/6144×5120）（wq/wk/wv/wqkv/z 为 `Epilogue::None`，wo 为
+  `Residual`，seq=128）；`Sigmoid` / `SoftplusAffine` 不路由。`linear_pair` 两侧
+  命中同一 arm 时走两次 arm 调用（wk/wv 共用一行 key），否则保持 fused dp4a 路径
+  （batch/decode 宽度的逐位契约不变）。
 - `Attention`：`s0=q_len, s1=kv_len, s2=(n_heads, n_kv_heads, head_dim)` 打包（后续）。
 - **exact match**，不取整、不分桶。登记项只覆盖模型实际会产生的层 shape × 实际 seq
   档位；未登记 shape 一律回 default，正确性不受影响。
@@ -102,6 +104,15 @@ struct Key {
   `q4_0_wgmma_17408.co`）：weight 行 stride 必须是编译期常量，否则 qs 的 dma copy
   退化成标量拷贝，实测慢 3×。5120 覆盖 gate/up 以及 attention wq、GDN wqkv/z；
   6144 覆盖 attention wo（5120×6144）；17408 覆盖 down；其他 in_dim 返回 Unsupported。
+- split-K：输出 CTA 数 < 128 的行（down、z、wo、wk/wv pair）用对应 in_dim 的
+  `*_split4.co` / `*_split2.co` 变体（5120/6144 四路、17408 两路）；wk/wv pair
+  只有 16 个输出 CTA，5120 另带一个 8 路变体（`q4_0_wgmma_5120_split8.co`）把
+  128 个 block 填进机器。split 是 grid 的第三维，每个 block 只扫自己的 K tile
+  区间，结果写入 `[splits, out_dim, seq]` 的 f32 partials；combine pass 按固定
+  顺序求和、转置并应用 epilogue，替代原来的 transpose pass，因此重复调用逐位
+  一致。K 循环的 bound 仍是 cdiv(K, 64)（用 guard 限定区间），若按 split 的 tile
+  数收紧 bound，activation chunk stride 会变成 K / 收紧后的 tile 数而错位。宽行
+  （gate/up、wq、wqkv）已在 ≥128 个输出 block，保持非 split kernel。
 - epilogue（None / Residual / SiluMul / Sigmoid / SoftplusAffine）折进 transpose
   kernel，不增加一次 pass；语义与 `linear.cu` 的 `store_epilogue` 一致。
 - 生成代码里的 `f16` 必须用 `__USE_CUDA_TYPE__`（原生 `__half`）；若用

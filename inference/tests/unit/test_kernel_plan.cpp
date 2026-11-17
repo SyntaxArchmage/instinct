@@ -1,4 +1,5 @@
 #include "kernel/cuda/launch.cuh"
+#include "kernel/cuda/rms_norm.h"
 #include "kernel/cuda/linear.h"
 #include "kernel/plan.h"
 #include "kernel/plan/plan_table.h"
@@ -153,6 +154,145 @@ double time_call(Call&& call, Arm arm) {
     return ms / kReps;
 }
 
+// The wk/wv row is also the only key served through linear_pair. The fused
+// dp4a launch, not the single-call default arm, is what the deployed pair
+// competes against at this key, so time the pair entry too: once with the
+// activation quantized inside each call and once with the rms_norm_q4-prepared
+// handle the model actually passes.
+bool is_pair_key(const Key& key) {
+    return key.op == Op::Linear && key.dtype == kTypeQ4_0 && key.s0 == 128 &&
+           key.s1 == 1024 && key.s2 == 5120 && key.flags == kEpilogueNone;
+}
+
+void run_pair_row() {
+    using namespace instinct::kernel;
+    const Row* row = nullptr;
+    for (const Row& candidate : kRows) {
+        if (is_pair_key(candidate.key)) row = &candidate;
+    }
+    CHECK(row != nullptr);
+    CHECK(row->arm == Arm::CroqTileQ4Wgmma);
+    const int seq = static_cast<int>(row->key.s0);
+    const int out_dim = static_cast<int>(row->key.s1);
+    const int in_dim = static_cast<int>(row->key.s2);
+
+    const auto weight = instinct::test::q4_0_data(
+        static_cast<std::size_t>(out_dim) * in_dim);
+    const auto x =
+        instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
+    instinct::test::DeviceBuffer dw0;
+    instinct::test::DeviceBuffer dw1;
+    instinct::test::DeviceBuffer dx;
+    CHECK(dw0.allocate(weight.size()));
+    CHECK(dw0.upload(weight.data(), weight.size()));
+    CHECK(dw1.allocate(weight.size()));
+    CHECK(dw1.upload(weight.data(), weight.size()));
+    CHECK(dx.allocate(x.size() * sizeof(float)));
+    CHECK(dx.upload(x.data(), x.size() * sizeof(float)));
+    const std::size_t out_bytes =
+        static_cast<std::size_t>(seq) * out_dim * sizeof(float);
+    instinct::test::DeviceBuffer dy_default0;
+    instinct::test::DeviceBuffer dy_default1;
+    instinct::test::DeviceBuffer dy_arm0;
+    instinct::test::DeviceBuffer dy_arm1;
+    CHECK(dy_default0.allocate(out_bytes));
+    CHECK(dy_default1.allocate(out_bytes));
+    CHECK(dy_arm0.allocate(out_bytes));
+    CHECK(dy_arm1.allocate(out_bytes));
+
+    auto call = [&](float* y0, float* y1) {
+        return cuda::linear_pair(dw0.data(), dw1.data(), kTypeQ4_0, kTypeQ4_0,
+                                 static_cast<const float*>(dx.data()), seq,
+                                 out_dim, in_dim, y0, y1);
+    };
+
+    plan::set_forced_arm(Arm::Default);
+    CHECK(call(static_cast<float*>(dy_default0.data()),
+               static_cast<float*>(dy_default1.data())) == cuda::Status::Ok);
+    plan::set_forced_arm(Arm::CroqTileQ4Wgmma);
+    const std::uint64_t arm_calls = plan::invocations(Arm::CroqTileQ4Wgmma);
+    CHECK(call(static_cast<float*>(dy_arm0.data()),
+               static_cast<float*>(dy_arm1.data())) == cuda::Status::Ok);
+    plan::clear_forced_arm();
+    // The pair entry issues one arm call per side.
+    CHECK(plan::invocations(Arm::CroqTileQ4Wgmma) == arm_calls + 2);
+
+    std::vector<float> y_default0(static_cast<std::size_t>(seq) * out_dim);
+    std::vector<float> y_default1(y_default0.size());
+    std::vector<float> y_arm0(y_default0.size());
+    std::vector<float> y_arm1(y_default0.size());
+    CHECK(dy_default0.download(y_default0.data(), out_bytes));
+    CHECK(dy_default1.download(y_default1.data(), out_bytes));
+    CHECK(dy_arm0.download(y_arm0.data(), out_bytes));
+    CHECK(dy_arm1.download(y_arm1.data(), out_bytes));
+    const double diff =
+        std::max(instinct::test::max_abs_diff(y_arm0, y_default0),
+                 instinct::test::max_abs_diff(y_arm1, y_default1));
+    const double scale = std::max(
+        *std::max_element(y_default0.begin(), y_default0.end(),
+                          [](float a, float b) { return std::fabs(a) < std::fabs(b); }),
+        *std::max_element(y_default1.begin(), y_default1.end(),
+                          [](float a, float b) { return std::fabs(a) < std::fabs(b); }));
+    const double magnitude = std::fabs(scale);
+    std::printf("plan pair %d/%d/%d/%d: max_abs_diff=%.6g max_abs=%.6g\n", seq,
+                out_dim, in_dim, row->key.flags, diff, magnitude);
+    CHECK(diff <= 5e-3 * std::max(magnitude, 1.0));
+
+    const double arm_ms = time_call(
+        [&] {
+            return call(static_cast<float*>(dy_arm0.data()),
+                        static_cast<float*>(dy_arm1.data()));
+        },
+        Arm::CroqTileQ4Wgmma);
+    const double default_ms = time_call(
+        [&] {
+            return call(static_cast<float*>(dy_default0.data()),
+                        static_cast<float*>(dy_default1.data()));
+        },
+        Arm::Default);
+    std::printf("plan pair %d/%d/%d/%d: default=%.3f ms croqtile=%.3f ms "
+                "speedup=%.2fx\n",
+                seq, out_dim, in_dim, row->key.flags, default_ms, arm_ms,
+                default_ms / arm_ms);
+    CHECK(arm_ms <= default_ms * 1.02);
+
+    // The deployed pair receives the shared activation from rms_norm_q4, so
+    // neither side quantizes inside the timed calls.
+    instinct::test::DeviceBuffer dnorm;
+    instinct::test::DeviceBuffer dnormed;
+    const auto norm = instinct::test::pattern(static_cast<std::size_t>(in_dim));
+    CHECK(dnorm.allocate(norm.size() * sizeof(float)));
+    CHECK(dnorm.upload(norm.data(), norm.size() * sizeof(float)));
+    CHECK(dnormed.allocate(x.size() * sizeof(float)));
+    instinct::kernel::cuda::Q4Activation prepared;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(
+              static_cast<const float*>(dx.data()),
+              static_cast<const float*>(dnorm.data()), seq, in_dim, 1e-5f,
+              static_cast<float*>(dnormed.data()), &prepared) == cuda::Status::Ok);
+    auto call_prepared = [&](float* y0, float* y1) {
+        return cuda::linear_pair(dw0.data(), dw1.data(), kTypeQ4_0, kTypeQ4_0,
+                                 static_cast<const float*>(dnormed.data()), seq,
+                                 out_dim, in_dim, y0, y1, &prepared);
+    };
+    const double prepared_arm_ms = time_call(
+        [&] {
+            return call_prepared(static_cast<float*>(dy_arm0.data()),
+                                 static_cast<float*>(dy_arm1.data()));
+        },
+        Arm::CroqTileQ4Wgmma);
+    const double prepared_default_ms = time_call(
+        [&] {
+            return call_prepared(static_cast<float*>(dy_default0.data()),
+                                 static_cast<float*>(dy_default1.data()));
+        },
+        Arm::Default);
+    std::printf("plan pair prepared %d/%d/%d/%d: default=%.3f ms croqtile=%.3f ms "
+                "speedup=%.2fx\n",
+                seq, out_dim, in_dim, row->key.flags, prepared_default_ms,
+                prepared_arm_ms, prepared_default_ms / prepared_arm_ms);
+    CHECK(prepared_arm_ms <= prepared_default_ms * 1.02);
+}
+
 void run_row(const Row& row) {
     using namespace instinct::kernel;
     CHECK(row.key.op == Op::Linear);
@@ -239,6 +379,7 @@ int main() {
         check_dispatch_counters();
 #if defined(INSTINCT_WITH_CROQTILE)
         for (const Row& row : kRows) run_row(row);
+        run_pair_row();
 #endif
     });
 }

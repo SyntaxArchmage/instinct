@@ -1,0 +1,46 @@
+// Q4_0 linear, WGMMA arm specialized to in_dim = 5120 with an 8-way
+// split-K, used for the 27B attention/GDN input projections.
+// Each block_k owns one cdiv(cdiv(K, TILE_K), SPLIT)-tile range of K and
+// accumulates into its own f32 partials slice. The loop bound stays
+// cdiv(K, TILE_K), so the activation chunk stride K / cdiv(K, TILE_K) stays 64;
+// the per-split range is a guard rather than a loop bound, because bounding the
+// loop by the split tile count changes that stride. linear_arm.cu launches the
+// grid once and its combine pass sums the slices in a fixed order, transposes
+// and applies the epilogue, so repeated calls are identical.
+// Reads the engine's packed Q4_0 layout through two typed views of the same
+// buffer (f16 scales at every 9th word, qs bytes from byte 2 of each 18-byte
+// block), stages qs bytes in shared, dequantizes into a register fragment, and
+// writes f32 partials in [split, out_dim, tokens] order. Kernel-only:
+// linear_arm.cu owns the launch, workspace and combine. Regenerate with choreo
+// (see generated/q4_0_wgmma_5120_split8.cu's provenance header).
+#define GK 5120
+#define BK 32
+#define KH (GK * 18 / BK)
+#define S9 (GK * 9 / BK)
+
+__co__ void q4_0_wgmma_5120_split8(global u8 [M, KH] wq, global f16 [M, S9] wd,
+                        global f16 [N, K] act, global f32 [8, M, N] output) {
+  int WARP_M = 64, WARP_N = 128, TILE_K = 64, SPLIT = 8;
+
+  parallel {block_m, block_n, block_k} by [cdiv(M, WARP_M), cdiv(N, WARP_N), SPLIT] : block {
+    shared u8 [WARP_M, 18 * TILE_K / BK] wq_s;
+    shared f16 [WARP_N, TILE_K] rhs_s;
+    parallel by 1 : group-4 {
+      acc = mma.fill.f32 0.0f;
+      frag f16 [WARP_M, TILE_K] lhs_f;
+      foreach {iv_k} in [cdiv(K, TILE_K)] {
+        if (iv_k >= block_k * cdiv(cdiv(K, TILE_K), SPLIT) && iv_k < (block_k + 1) * cdiv(cdiv(K, TILE_K), SPLIT)) {
+          dma.copy wq.subspan(WARP_M, 18 * TILE_K / BK).at(block_m, iv_k) => wq_s;
+          dma.copy.swiz<128> act.chunkat(block_n, iv_k) => rhs_s;
+          apply {i, j} in lhs_f.span {
+            lhs_f.at(i, j) = wd.at(block_m * WARP_M + i, (iv_k * (TILE_K / BK) + j / BK) * 9) * __to<f16>((j % BK < 16 ? __to<s32>(wq_s.at(i, (j / BK) * 18 + 2 + (j % BK) % 16)) % 16 : __to<s32>(wq_s.at(i, (j / BK) * 18 + 2 + (j % BK) % 16)) / 16) - 8);
+          }
+          mma.row.row acc, lhs_f, rhs_s;
+        }
+      }
+      shared f32 [WARP_M, WARP_N] output_s;
+      mma.store acc, output_s;
+      dma.copy output_s => output.chunkat(block_k, block_m, block_n).span_as(WARP_M, WARP_N);
+    }
+  }
+}

@@ -13,20 +13,27 @@
 // adds them only when INSTINCT_WITH_CROQTILE is on. They also bring in
 // `using namespace choreo;`, so keep them last and qualify cuda:: names.
 #include "generated/q4_0_wgmma_17408.cu"
+#include "generated/q4_0_wgmma_17408_split2.cu"
 #include "generated/q4_0_wgmma_5120.cu"
+#include "generated/q4_0_wgmma_5120_split4.cu"
+#include "generated/q4_0_wgmma_5120_split8.cu"
 #include "generated/q4_0_wgmma_6144.cu"
+#include "generated/q4_0_wgmma_6144_split4.cu"
 
 namespace instinct::kernel::croqtile {
 namespace {
-// The arm's intermediate tensors: f16 activations [seq, in_dim] and the WGMMA
-// output [out_dim, seq] before the transpose into y. Owned per host thread,
-// matching the engine's one-stream/one-forward-at-a-time contract; the buffers
-// grow once to the largest routed shape and are then reused.
+// The arm's intermediate tensors: f16 activations [seq, in_dim], the unsplit
+// WGMMA output [out_dim, seq] before the transpose into y, and the split-K
+// partials [splits, out_dim, seq] the combine pass reduces. Owned per host
+// thread, matching the engine's one-stream/one-forward-at-a-time contract; the
+// buffers grow once to the largest routed shape and are then reused.
 struct Workspace {
     void* act = nullptr;
     void* out = nullptr;
+    void* partials = nullptr;
     std::size_t act_capacity = 0;
     std::size_t out_capacity = 0;
+    std::size_t partial_capacity = 0;
 };
 thread_local Workspace workspace;
 
@@ -43,13 +50,35 @@ bool reserve(void*& pointer, std::size_t& capacity, std::size_t bytes) {
     return true;
 }
 
-bool ensure_workspace(int seq, int out_dim, int in_dim) {
+// The split count is a property of the generated kernel; 0 means the unsplit
+// arm. The wide rows (gate/up, wq, wqkv) already fill the machine at 128 or more
+// output blocks and keep the unsplit kernel.
+constexpr int kSplitSeq = 128;         // the registered prefill width
+constexpr int kSplitBlockLimit = 128;  // output blocks below one full wave
+
+int split_count(int in_dim, int out_blocks) {
+    // The wk/wv pair is the only launch at 16 output blocks; four splits leave
+    // it at 64 blocks, so the 5120 arm carries a deeper variant for it.
+    if (in_dim == 5120 && out_blocks <= 16) return 8;
+    switch (in_dim) {
+        case 5120: return 4;
+        case 6144: return 4;
+        case 17408: return 2;
+        default: return 0;
+    }
+}
+
+bool ensure_workspace(int seq, int out_dim, int in_dim, int splits) {
     const std::size_t act_bytes =
         static_cast<std::size_t>(seq) * in_dim * sizeof(__half);
+    if (!reserve(workspace.act, workspace.act_capacity, act_bytes)) return false;
     const std::size_t out_bytes =
         static_cast<std::size_t>(out_dim) * seq * sizeof(float);
-    return reserve(workspace.act, workspace.act_capacity, act_bytes) &&
-           reserve(workspace.out, workspace.out_capacity, out_bytes);
+    if (splits > 0) {
+        return reserve(workspace.partials, workspace.partial_capacity,
+                       static_cast<std::size_t>(splits) * out_bytes);
+    }
+    return reserve(workspace.out, workspace.out_capacity, out_bytes);
 }
 
 // q8 workspace (lane-major 32-value blocks) -> f16 activations. The block
@@ -76,6 +105,32 @@ __global__ void transpose_epilogue_kernel(const float* src, float* dst, int rows
     const int sy = blockIdx.y * 32 + threadIdx.y;
     if (sx < cols && sy < rows) {
         tile[threadIdx.y][threadIdx.x] = src[static_cast<long>(sy) * cols + sx];
+    }
+    __syncthreads();
+    const int dy = blockIdx.x * 32 + threadIdx.y;
+    const int dx = blockIdx.y * 32 + threadIdx.x;
+    if (dy < cols && dx < rows) {
+        const long index = static_cast<long>(dy) * rows + dx;
+        cuda::store_epilogue(tile[threadIdx.x][threadIdx.y], index, dx, epilogue,
+                             dst);
+    }
+}
+
+// Split-K partials [splits, rows, cols] -> [cols, rows]: the sum goes in a
+// fixed split order, so repeated calls are bitwise identical, and the transpose
+// plus epilogue is the same store the unsplit path's transpose uses.
+__global__ void combine_epilogue_kernel(const float* partials, float* dst, int rows,
+                                        int cols, int splits,
+                                        cuda::EpilogueArgs epilogue) {
+    __shared__ float tile[32][33];
+    const int sx = blockIdx.x * 32 + threadIdx.x;
+    const int sy = blockIdx.y * 32 + threadIdx.y;
+    if (sx < cols && sy < rows) {
+        float value = 0.0f;
+        for (int split = 0; split < splits; ++split) {
+            value += partials[(static_cast<long>(split) * rows + sy) * cols + sx];
+        }
+        tile[threadIdx.y][threadIdx.x] = value;
     }
     __syncthreads();
     const int dy = blockIdx.x * 32 + threadIdx.y;
@@ -131,7 +186,19 @@ cuda::Status linear_q4_0(const void* weight, std::int32_t w_type, const float* x
     if (prepared == nullptr && !cuda::quantize_activation_q8(x, seq, in_dim)) {
         return cuda::Status::Error;
     }
-    if (!ensure_workspace(seq, out_dim, in_dim)) return cuda::Status::Error;
+    // Split-K geometry: the arm's per-block cost is one serial K loop, so a
+    // launch whose output blocks fit inside a wave leaves that loop on the
+    // critical path for every block. Splitting K across output-block-sized
+    // slices fills the machine; the combine pass reduces the fixed-order
+    // partials. The generated kernels assume exact 64-row/128-token tiles.
+    const int out_blocks = (out_dim + 63) / 64;
+    const int splits =
+        seq == kSplitSeq && out_dim % 64 == 0 && out_blocks < kSplitBlockLimit
+            ? split_count(in_dim, out_blocks)
+            : 0;
+    if (!ensure_workspace(seq, out_dim, in_dim, splits)) {
+        return cuda::Status::Error;
+    }
 
     const long elements = static_cast<long>(seq) * in_dim;
     constexpr int kThreads = 256;
@@ -146,6 +213,39 @@ cuda::Status linear_q4_0(const void* weight, std::int32_t w_type, const float* x
     auto* wq =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(weight));
     auto* wd = reinterpret_cast<f16*>(const_cast<void*>(weight));
+    if (splits > 0) {
+        const dim3 sgrid(out_blocks, (seq + 127) / 128, splits);
+        if (splits == 8) {
+            __choreo_device_q4_0_wgmma_5120_split8<<<sgrid, 128>>>(
+                wq, wd, static_cast<f16*>(workspace.act),
+                static_cast<float*>(workspace.partials),
+                static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+                static_cast<unsigned>(seq));
+        } else if (in_dim == 5120) {
+            __choreo_device_q4_0_wgmma_5120_split4<<<sgrid, 128>>>(
+                wq, wd, static_cast<f16*>(workspace.act),
+                static_cast<float*>(workspace.partials),
+                static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+                static_cast<unsigned>(seq));
+        } else if (in_dim == 6144) {
+            __choreo_device_q4_0_wgmma_6144_split4<<<sgrid, 128>>>(
+                wq, wd, static_cast<f16*>(workspace.act),
+                static_cast<float*>(workspace.partials),
+                static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+                static_cast<unsigned>(seq));
+        } else {
+            __choreo_device_q4_0_wgmma_17408_split2<<<sgrid, 128>>>(
+                wq, wd, static_cast<f16*>(workspace.act),
+                static_cast<float*>(workspace.partials),
+                static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+                static_cast<unsigned>(seq));
+        }
+        const dim3 tgrid((seq + 31) / 32, (out_dim + 31) / 32);
+        combine_epilogue_kernel<<<tgrid, dim3(32, 32)>>>(
+            static_cast<const float*>(workspace.partials), y, out_dim, seq,
+            splits, epilogue);
+        return cuda::finish_launch();
+    }
     if (in_dim == 5120) {
         __choreo_device_q4_0_wgmma_5120<<<grid, 128>>>(
             wq, wd, static_cast<f16*>(workspace.act),

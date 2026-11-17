@@ -11,7 +11,8 @@ PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 17408, 5120, kEpilogueNone,
 // 2026-11-18: 0.267 ms vs dp4a 0.747 ms (2.79x), SiluMul in the transpose.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 17408, 5120, kEpilogueSiluMul,
          Arm::CroqTileQ4Wgmma)
-// 2026-11-18: 0.586 ms vs dp4a 0.772 ms (1.32x); 80 CTAs, split-K is next.
+// 2026-11-18: 0.376 ms vs dp4a 0.775 ms (2.06x); 80 CTAs, 2-way split-K,
+// rel 8.0e-5.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 5120, 17408, kEpilogueResidual,
          Arm::CroqTileQ4Wgmma)
 // 2026-11-18: 12288x5120 full-attention wq (16 layers); 0.207 ms vs dp4a
@@ -22,11 +23,17 @@ PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 12288, 5120, kEpilogueNone,
 // (2.05x), rel 3.7e-5.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 10240, 5120, kEpilogueNone,
          Arm::CroqTileQ4Wgmma)
-// 2026-11-18: 6144x5120 GDN z (48 layers); 0.161 ms vs dp4a 0.254 ms (1.58x),
-// rel 3.7e-5.
+// 2026-11-18: 6144x5120 GDN z (48 layers); 96 CTAs, 4-way split-K: 0.132 ms
+// vs dp4a 0.254 ms (1.92x), rel 3.7e-5.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 6144, 5120, kEpilogueNone,
          Arm::CroqTileQ4Wgmma)
-// 2026-11-18: 5120x6144 attention output projection (16 layers); 0.212 ms vs
-// dp4a 0.258 ms (1.22x), rel 4.4e-5.
+// 2026-11-18: 5120x6144 attention output projection (16 layers); 80 CTAs,
+// 4-way split-K: 0.110 ms vs dp4a 0.258 ms (2.35x), rel 4.4e-5.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 5120, 6144, kEpilogueResidual,
+         Arm::CroqTileQ4Wgmma)
+// 2026-11-18: 1024x5120 attention k/v pair (16 layers), one arm call per side;
+// the 16-block launch uses the 8-way split: single 0.045 ms vs dp4a 0.055 ms
+// (1.23x), rel 3.7e-5; the deployed pair 0.082 ms vs the fused dp4a 0.090 ms
+// (1.10x).
+PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 1024, 5120, kEpilogueNone,
          Arm::CroqTileQ4Wgmma)

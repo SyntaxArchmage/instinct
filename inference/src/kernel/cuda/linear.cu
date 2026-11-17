@@ -1088,8 +1088,19 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
         return Status::Error;
     }
     const bool reusable = prepared_is_live(prepared, seq, in_dim);
-    if (type0 == kTypeQ4_0 && type1 == kTypeQ4_0 && seq <= kMaxSeqChunk &&
-        in_dim % Q4_0Block::kSize == 0 && reusable) {
+    // When the plan routes this key to the CroqTile arm, the two arm calls beat
+    // the fused dp4a pair: the fuse only wins while both sides are Default. Both
+    // matrices share one key, so a single lookup decides it; widths the plan does
+    // not register (batch and decode) keep the bitwise fused launch.
+    bool plan_pair = false;
+#if defined(INSTINCT_WITH_CROQTILE)
+    plan_pair =
+        plan::lookup({plan::Op::Linear, kTypeQ4_0, seq, out_dim, in_dim,
+                      static_cast<std::int32_t>(Epilogue::None)}) ==
+        plan::Arm::CroqTileQ4Wgmma;
+#endif
+    if (!plan_pair && type0 == kTypeQ4_0 && type1 == kTypeQ4_0 &&
+        seq <= kMaxSeqChunk && in_dim % Q4_0Block::kSize == 0 && reusable) {
         const int width = pair_width(seq);
         if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
             return Status::Error;
