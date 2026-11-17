@@ -27,9 +27,8 @@ __device__ __forceinline__ int unpack_q4(const std::uint8_t* qs, int lane) {
 // those as low/high, already scaled.
 constexpr int kLinearLanesPerUnit = 4;
 
-// Decodes four qs bytes (eight nibbles) as scale * q + bias. Q4_0 passes
-// (d, -8 * d). The aligned form is for units whose qs starts are 4-byte
-// aligned (Q4_1); Q4_0's 18-byte block stride only guarantees 2-byte alignment.
+// Decodes four qs bytes (eight nibbles) as scale * q + bias; Q4_0 passes
+// (d, -8 * d).
 __device__ __forceinline__ void decode_q4_values(std::uint32_t bytes, float scale,
                                                  float bias, float4& low,
                                                  float4& high) {
@@ -59,13 +58,6 @@ __device__ __forceinline__ std::uint32_t load_q4_span(const std::uint8_t* span) 
 __device__ __forceinline__ void decode_q4_span(const std::uint8_t* span, float scale,
                                                float bias, float4& low, float4& high) {
     decode_q4_values(load_q4_span(span), scale, bias, low, high);
-}
-
-__device__ __forceinline__ void decode_q4_span_aligned(const std::uint8_t* span,
-                                                       float scale, float bias,
-                                                       float4& low, float4& high) {
-    decode_q4_values(*reinterpret_cast<const std::uint32_t*>(span), scale, bias, low,
-                     high);
 }
 
 struct F32Tile {
@@ -102,6 +94,10 @@ struct Q4_0Block {
         decode_q4_span(block + 2 + kLaneStride * lane, d, -8.0f * d, low, high);
     }
 
+    // w = d * (q - 8): the signed lane pack is already the whole product, so
+    // the dp4a tile needs no min term for this unit.
+    static constexpr bool kDp4aMin = false;
+
     // The same lane span as signed int8, for dp4a: nibbles are 0..15 with an
     // implicit -8, which __vsub4 subtracts per byte without the borrow that a
     // packed integer subtract would carry.
@@ -117,9 +113,13 @@ struct Q4_1Block {
     static constexpr int kSize = static_cast<int>(kQ4_1BlockSize);
     static constexpr int kBytes = static_cast<int>(kQ4_1BlockBytes);
     static constexpr int kLaneStride = kSize / 2 / kLinearLanesPerUnit;
-    static constexpr int kLaneMaxTokens = 8;
+    // Q4_1 has one numeric path for decode and prefill: the int8 dp4a tile.
+    static constexpr int kLaneMaxTokens = 0;
+    // w = d * q + m: the nibbles stay unsigned, and the tile adds the per-block
+    // min term m * sum(a) from the same int8 activation.
+    static constexpr bool kDp4aMin = true;
     static_assert(kSize == 32, "warp_value assumes one 32-element group");
-    static_assert(kLaneStride == 4, "lane_values assumes four qs bytes per lane");
+    static_assert(kLaneStride == 4, "lane_int8_min assumes four qs bytes per lane");
 
     __device__ static float warp_value(const std::uint8_t* block, int lane, int) {
         // Block strides are multiples of 4 bytes, so d/m load as one half2.
@@ -128,10 +128,19 @@ struct Q4_1Block {
         return dm.x * static_cast<float>(q) + dm.y;
     }
 
-    __device__ static void lane_values(const std::uint8_t* block, int lane,
-                                       float4& low, float4& high) {
+    // The same lane span for dp4a: nibbles 0..15 are non-negative as int8, with
+    // the block's (d, m) pair riding along for the min term. The 20-byte block
+    // stride keeps the span 4-byte aligned, so it is one word load.
+    __device__ static void lane_int8_min(const std::uint8_t* block, int lane,
+                                         int& low, int& high, float& scale,
+                                         float& minimum) {
+        const std::uint32_t qs =
+            *reinterpret_cast<const std::uint32_t*>(block + 4 + kLaneStride * lane);
+        low = static_cast<int>(qs & 0x0F0F0F0Fu);
+        high = static_cast<int>((qs >> 4) & 0x0F0F0F0Fu);
         const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(block));
-        decode_q4_span_aligned(block + 4 + kLaneStride * lane, dm.x, dm.y, low, high);
+        scale = dm.x;
+        minimum = dm.y;
     }
 };
 

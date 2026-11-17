@@ -21,7 +21,7 @@ constexpr int kWarpRowsPerBlock = 8;
 constexpr int kThreadsPerBlock = kWarpRowsPerBlock * 32;
 constexpr int kBlocksPerSm = 4;
 // Decode tiles are weight-bandwidth bound and care more about occupancy than
-// about activation reuse; both Q4_0 kernels use the same register budget.
+// about activation reuse; both q4 dp4a kernels use the same register budget.
 constexpr int kBlocksPerSmDecode = 5;
 // Row-tiled prefill tiles need 128 registers; two blocks per SM is the most
 // occupancy that fits.
@@ -39,10 +39,15 @@ constexpr int kMaxSeqChunk = kMaxGridY * kTokensPerWarp;
 // q8 activation workspace.
 template <typename Unit>
 constexpr bool kQ8Dp4a = std::is_same_v<Unit, Q4_0Block> ||
+                         std::is_same_v<Unit, Q4_1Block> ||
                          std::is_same_v<Unit, Q5_KBlock>;
+// Units that run the row-tiled q4 dp4a kernel; Q5_K's kernel is fixed at one
+// row, so its capability lives with the unit rather than this predicate.
+template <typename Unit>
+constexpr bool kQ4Dp4a = std::is_same_v<Unit, Q4_0Block> ||
+                         std::is_same_v<Unit, Q4_1Block>;
 static_assert(kTokensPerWarp <= F32Tile::kLaneMaxTokens, "tile exceeds lane path");
 static_assert(kTokensPerWarp <= Q4_0Block::kLaneMaxTokens, "tile exceeds lane path");
-static_assert(kTokensPerWarp <= Q4_1Block::kLaneMaxTokens, "tile exceeds lane path");
 
 __device__ __forceinline__ float dot8(const float4& wl, const float4& wh,
                                       const float4& al, const float4& ah) {
@@ -190,10 +195,11 @@ __device__ __forceinline__ WarpTile<Rows, Tokens> warp_tile() {
             static_cast<int>(blockIdx.y) * Tokens};
 }
 
-// Q4_0 x quantized-int8 activation: the llama.cpp-style path. Activations are
-// quantized per 32-element block to int8 with one float scale per block; the
-// weight nibbles become signed int8 (q - 8) in registers, so the inner loop is
-// two dp4a per output row per token instead of eight dequantize+FMA steps.
+// The q4 dp4a path: activations are quantized per 32-element block to int8 with
+// one float scale per block; the weight nibbles become int8 in registers, so the
+// inner loop is two dp4a per output row per token instead of eight
+// dequantize+FMA steps. Q4_0 packs them signed (q - 8) and the dot is the whole
+// product; Q4_1 keeps them unsigned and pays the per-block min term.
 // Numerics differ from the f32 path by the activation quantization step
 // (<= block_max / 254 per element); the tests pin a tolerance instead of
 // bitwise equality.
@@ -267,12 +273,15 @@ __global__ void q5k_min_terms_kernel(const int8_t* __restrict__ xq,
     terms[block] = make_float2(xscale[block], static_cast<float>(sum));
 }
 
-// dp4a variant of the Q4_0 lane path. Same tile/row mapping as
+// The dp4a tile both q4 units share. Same tile/row mapping as
 // linear_warp_kernel; `xq`/`xscale` cover the whole chunk (token row major,
 // in_dim/32 scales per token row). One block's share of the output tile is
-// factored out so the single-matrix kernel and the paired kernel run the same
-// arithmetic and cannot drift.
-template <int Tokens, int Rows>
+// factored out so the single-matrix kernel, the paired kernel and the fused
+// arms kernel run the same arithmetic and cannot drift. The unit supplies the
+// lane's weight pack: signed for Q4_0 (w = d * (q - 8), the dot is the product)
+// or unsigned plus the block's (d, m) for Q4_1 (w = d * q + m, so the tile adds
+// m * sum(a), the same int8 activation summed against ones).
+template <typename Unit, int Tokens, int Rows>
 __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weight,
                                           const int8_t* __restrict__ xq,
                                           const float* __restrict__ xscale,
@@ -280,8 +289,8 @@ __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weigh
                                           EpilogueArgs epilogue, float* __restrict__ y) {
     const WarpTile<Rows, Tokens> tile = warp_tile<Rows, Tokens>();
     if (tile.o >= out_dim) return;
-    const int units = in_dim / Q4_0Block::kSize;
-    const std::size_t row_bytes = static_cast<std::size_t>(units) * Q4_0Block::kBytes;
+    const int units = in_dim / Unit::kSize;
+    const std::size_t row_bytes = static_cast<std::size_t>(units) * Unit::kBytes;
 
     float sums[Rows][Tokens] = {};
     const std::uint8_t* row_base =
@@ -301,32 +310,52 @@ __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weigh
         int packed_low[Rows];
         int packed_high[Rows];
         float weight_scale[Rows];
+        float weight_min[Rows];
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
             const std::uint8_t* unit =
                 row_base + row_offset[r] +
-                static_cast<std::size_t>(unit_index) * Q4_0Block::kBytes;
-            Q4_0Block::lane_int8(unit, tile.lane_in_unit, packed_low[r],
-                                 packed_high[r]);
-            weight_scale[r] = load_f16(unit);
+                static_cast<std::size_t>(unit_index) * Unit::kBytes;
+            if constexpr (Unit::kDp4aMin) {
+                Unit::lane_int8_min(unit, tile.lane_in_unit, packed_low[r],
+                                    packed_high[r], weight_scale[r], weight_min[r]);
+            } else {
+                Unit::lane_int8(unit, tile.lane_in_unit, packed_low[r],
+                                packed_high[r]);
+                weight_scale[r] = load_f16(unit);
+            }
         }
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
             const std::size_t base =
                 static_cast<std::size_t>(tile.first + t) * in_dim +
-                static_cast<std::size_t>(unit_index) * Q4_0Block::kSize +
+                static_cast<std::size_t>(unit_index) * Unit::kSize +
                 q8_lane_offset(tile.lane_in_unit);
             // Both of the lane's activation words arrive as one load; the
             // workspace stores them adjacent (q8_workspace.cuh).
             const int2 act = *reinterpret_cast<const int2*>(xq + base);
             const float act_scale =
                 xscale[static_cast<std::size_t>(tile.first + t) * units + unit_index];
+            // The min term needs this lane's activation sum, and it does not
+            // depend on the output row, so it is one dp4a pair per (unit, token)
+            // amortized over Rows.
+            int lane_sum = 0;
+            if constexpr (Unit::kDp4aMin) {
+                lane_sum = __dp4a(act.x, 0x01010101,
+                                  __dp4a(act.y, 0x01010101, 0));
+            }
 #pragma unroll
             for (int r = 0; r < Rows; ++r) {
                 const int dot = __dp4a(packed_low[r], act.x,
                                        __dp4a(packed_high[r], act.y, 0));
-                sums[r][t] = fmaf(static_cast<float>(dot), weight_scale[r] * act_scale,
-                                  sums[r][t]);
+                if constexpr (Unit::kDp4aMin) {
+                    sums[r][t] = fmaf(static_cast<float>(dot) * weight_scale[r] +
+                                          static_cast<float>(lane_sum) * weight_min[r],
+                                      act_scale, sums[r][t]);
+                } else {
+                    sums[r][t] = fmaf(static_cast<float>(dot), weight_scale[r] * act_scale,
+                                      sums[r][t]);
+                }
             }
         }
     };
@@ -351,14 +380,14 @@ __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weigh
                              tile.lane, y);
 }
 
-template <int Tokens, int Rows>
+template <typename Unit, int Tokens, int Rows>
 __global__ void __launch_bounds__(kThreadsPerBlock,
                                  Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows)
     linear_q4_dp4a_kernel(const std::uint8_t* __restrict__ weight,
                           const int8_t* __restrict__ xq,
                           const float* __restrict__ xscale, int out_dim, int in_dim,
                           EpilogueArgs epilogue, float* y) {
-    dp4a_tile<Tokens, Rows>(weight, xq, xscale, out_dim, in_dim, epilogue, y);
+    dp4a_tile<Unit, Tokens, Rows>(weight, xq, xscale, out_dim, in_dim, epilogue, y);
 }
 
 // Two plain Q4_0 matrices of one shape over a shared q8 activation: blockIdx.z
@@ -374,8 +403,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
                                int in_dim, float* __restrict__ y0,
                                float* __restrict__ y1) {
     const bool second = blockIdx.z != 0;
-    dp4a_tile<Tokens, Rows>(second ? weight1 : weight0, xq, xscale, out_dim,
-                            in_dim, {}, second ? y1 : y0);
+    dp4a_tile<Q4_0Block, Tokens, Rows>(second ? weight1 : weight0, xq, xscale,
+                                       out_dim, in_dim, {}, second ? y1 : y0);
 }
 
 // Quantizes `rows` activation rows into the shared q8 workspace.
@@ -598,11 +627,11 @@ int full_tile_rows(int out_dim) {
     return grid.x < kMinFullTileBlocks ? 1 : kRowsPerWarp;
 }
 
-template <int Tokens, int Rows>
+template <typename Unit, int Tokens, int Rows>
 void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xscale,
                          int tokens, int out_dim, int in_dim, EpilogueArgs epilogue,
                          float* y) {
-    linear_q4_dp4a_kernel<Tokens, Rows>
+    linear_q4_dp4a_kernel<Unit, Tokens, Rows>
         <<<tile_grid<Tokens, Rows>(tokens, out_dim), kThreadsPerBlock>>>(
             static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
             epilogue, y);
@@ -648,7 +677,7 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
 // use the same order and stay bitwise with each other.
 //
 // The path is a capability (a lane unit with the 32-element mapping), not a
-// shape: Q4_1 could use it too. The out_dim envelope is the measured one; the
+// shape; Q4_1 now rides the dp4a tile instead. The out_dim envelope is the measured one; the
 // planned 96-row beta+alpha merge must widen it AND add Rows>1 to actually cut
 // the x-load stream (one block per row re-reads the same x tile per row; the
 // 08 §10 entry records this).
@@ -796,7 +825,7 @@ void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
             y);
 }
 
-// Launches one token segment through the Q4_0/Q5_K dp4a kernels or the unit's
+// Launches one token segment through the q4/Q5_K dp4a kernels or the unit's
 // f32 lane kernel, advancing the activation and epilogue pointers by `done`
 // tokens.
 template <typename Unit, int Tokens, int Rows = 1>
@@ -808,12 +837,12 @@ void launch_segment(const void* weight, const float* chunk_x, const int8_t* q8_v
         q8_values + static_cast<std::size_t>(done) * in_dim;
     const float* scales =
         q8_scales + static_cast<std::size_t>(done) * q8_units;
-    if constexpr (std::is_same_v<Unit, Q4_0Block>) {
-        launch_q4_dp4a_tile<Tokens, Rows>(weight, q8, scales, tokens, out_dim,
-                                          in_dim, epilogue, y);
-    } else if constexpr (kQ8Dp4a<Unit>) {
+    if constexpr (std::is_same_v<Unit, Q5_KBlock>) {
         launch_q5k_dp4a_tile<Tokens>(weight, q8, scales, tokens, out_dim, in_dim,
                                      epilogue, y);
+    } else if constexpr (kQ4Dp4a<Unit>) {
+        launch_q4_dp4a_tile<Unit, Tokens, Rows>(weight, q8, scales, tokens, out_dim,
+                                                in_dim, epilogue, y);
     } else {
         launch_tile<Unit, Tokens, Rows>(
             weight, chunk_x + static_cast<std::size_t>(done) * in_dim, tokens, out_dim,
@@ -825,7 +854,7 @@ template <typename Unit>
 bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int in_dim,
                  EpilogueArgs epilogue, float* y, bool reuse_prepared = false) {
     if (in_dim % Unit::kSize != 0) return false;
-    // Q4_0 and Q5_K quantize every activation row to int8 once per call, so a
+    // Q4_0, Q4_1 and Q5_K quantize every activation row to int8 once per call, so a
     // token's linear result is independent of how many tokens share the launch.
     // A prepared Q4Activation handle stays valid across these fills only while
     // the caller keeps feeding the same activation (the model's projection
@@ -852,8 +881,13 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
                 return false;
             }
         }
+        // Row tiling needs a unit whose activation read is shared across the
+        // rows it computes: the q4 dp4a tiles read the q8 workspace and always
+        // can; Q5_K's tile is fixed at one row; the lane path can when its
+        // token tile fits the lane registers.
         constexpr int kFullRows =
-            kTokensPerWarp <= Unit::kLaneMaxTokens ? kRowsPerWarp : 1;
+            (kQ4Dp4a<Unit> || kTokensPerWarp <= Unit::kLaneMaxTokens) ? kRowsPerWarp
+                                                                      : 1;
         if (full > 0) {
             if (kFullRows > 1 && full_tile_rows(out_dim) == 1) {
                 launch_segment<Unit, kTokensPerWarp, 1>(
@@ -1001,7 +1035,8 @@ Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
                                                     prepared != nullptr));
         case kTypeQ4_1:
             return to_status(launch_warp<Q4_1Block>(weight, x, seq, out_dim, in_dim,
-                                                    epilogue, y));
+                                                    epilogue, y,
+                                                    prepared != nullptr));
         case kTypeQ5_K:
             return to_status(launch_warp<Q5_KBlock>(weight, x, seq, out_dim, in_dim,
                                                     epilogue, y));
@@ -1032,7 +1067,7 @@ bool linear_supports(std::int32_t w_type) {
 }
 
 bool linear_quantizes_activation(std::int32_t w_type) {
-    return w_type == kTypeQ4_0 || w_type == kTypeQ5_K;
+    return w_type == kTypeQ4_0 || w_type == kTypeQ4_1 || w_type == kTypeQ5_K;
 }
 
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,

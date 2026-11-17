@@ -14,7 +14,7 @@
 #include <vector>
 
 namespace {
-// Q4_0 and Q5_K quantize every activation row to int8 with one scale per
+// Q4_0, Q4_1 and Q5_K quantize every activation row to int8 with one scale per
 // 32-element block, so the CPU reference sees quantized rows while the device
 // gets the raw input; the kernel's own quantizer is part of what the
 // comparison checks.

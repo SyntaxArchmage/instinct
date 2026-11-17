@@ -300,6 +300,13 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   dp4a 仍要逐 weight 解包 5-bit，只替换 dot/FMA，另加 per-call activation 量化与
   per-lane sum；Q4_0 decode 的 dp4a 收益来自替换 f32 dequant+FMA lane path，而
   Q5_K 在 Tokens=1 已有 K lane path（uint2 load、每 lane 8 个连续元素）。
+  **Q4_1 接入 shared q4 dp4a tile（2026-11-17）**：Q4_1 的 block 公式
+  `w = d*q + m` 分解成 `d*Σ(q·a) + m*Σa`，所以它能复用 Q4_0 的 Rows=4 tile：
+  trait 里保持 nibble unsigned，并在每个 (unit, token) 用一对 dp4a 求 lane 的
+  activation sum（在 Rows 上 amortize），min 项每 row/token 一个 FFMA。128-token
+  parity max_abs 0.4385（top-1/top-10 一致）；4K cell 的 Q4_1 ffn_down 8 层由
+  1652 → 1217 us/call。min-terms plane 复用（Q5_K 的 pattern）尚未做，预估只有
+  ~3% tile 指令，留作后续。
   **Q4_0 full tile 的 unit loop 两深即可（2026-11-10）**：此前 Q4_0 `<Tokens=8,
   Rows=4>` 的 unit loop 一直是 rolled，记录里的 unroll 实测都在别处（decode 路径
   是 unroll 4 优于 2/8，Q5_K 是窄 tile 吃 unroll 4、full tile unroll 4 掉 13%），
@@ -1549,9 +1556,9 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   pass），3-token = 2+1。speculative 仍未转正，吞吐与归因见
   [11](11-prefill-forward.md) §4；CPU linear tile 见
   [15](15-attention-gdn-quantized-views.md) OPEN。
-- CUDA dp4a 的覆盖面：Q4_0 与 Q5_K 的 prefill/decode 全部走 dp4a（Q5_K 于
-  2026-11-08 统一，见 §10 复测）；Q4_1 仍是 f32。把 Q4_1 的 min 项（`d*q + m`
-  需要每 block 的 `Σa`）接进 dp4a，未定。
+- CUDA dp4a 的覆盖面：Q4_0、Q4_1 与 Q5_K 的 prefill/decode 全部走 dp4a
+  （Q5_K 于 2026-11-08 统一，Q4_1 于 2026-11-17 通过 shared q4 tile + min term
+  接入，128-token parity max_abs 0.4385；见 §10 复测）。
   Q6_K/lm_head 的 int8 activation 与 padded weight repack 都已实测并否决（见
   [13](13-lm-head-quantized.md)）。
 - q8 workspace 的所有权/生命周期：目前是 kernel 模块内的 thread-local scratch
