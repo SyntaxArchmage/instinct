@@ -4,6 +4,8 @@
 #include "gguf_fixture.h"
 #include "frontend/generate.h"
 #include "frontend/interleave.h"
+#include "kernel/plan.h"
+#include "kernel/quant.h"
 #include "qwen3.8-27b/model.h"
 #include "qwen3.8-27b/weights.h"
 #include "loader/file.h"
@@ -145,6 +147,66 @@ LayerSplit layer_split(const instinct::models::qwen38::Config& config) {
     split.gdn = static_cast<int>(main_layers) - split.attention;
     return split;
 }
+
+#if defined(INSTINCT_WITH_CROQTILE)
+// The deployed prefill chunk must take the registered rows end to end, not
+// only through test_kernel_plan's synthetic shapes: one 128-token forward
+// issues this round's attention/GDN projections on top of the MLP rows, and
+// the per-arm counter is the plan's only deployed-path evidence (design 21
+// §4). The expectation is derived from the loaded file's block tensors, so a
+// projection whose shape falls out of the table shows up as a count mismatch
+// instead of a silent fallback.
+void check_prefill_plan_routing(
+    const instinct::loader::GgufModel& gguf,
+    const instinct::models::qwen38::cuda::DeviceModel& model) {
+    using instinct::kernel::plan::Arm;
+    const instinct::models::qwen38::Config& config = model.config();
+    const std::uint32_t layers =
+        instinct::models::qwen38::main_layer_count(config);
+    std::uint64_t expected = 0;
+    const auto is_q4_0 = [](const instinct::loader::GgufTensor* tensor) {
+        return tensor->type == instinct::kernel::kTypeQ4_0;
+    };
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        std::string error;
+        const auto block =
+            instinct::models::qwen38::resolve_block(gguf, config, layer, &error);
+        if (!block) throw std::runtime_error("resolve_block: " + error);
+        // The Q4_0 projections whose (out, in, epilogue) key is registered:
+        // MLP gate/up on every block, wq on full-attention blocks, wqkv/z on
+        // GDN blocks, and ffn_down wherever that tensor is Q4_0.
+        if (is_q4_0(block->ffn_gate)) expected += 1;
+        if (is_q4_0(block->ffn_up)) expected += 1;
+        if (is_q4_0(block->ffn_down)) expected += 1;
+        if (block->full_attention) {
+            if (is_q4_0(block->wq)) expected += 1;
+        } else {
+            if (is_q4_0(block->wqkv)) expected += 1;
+            if (is_q4_0(block->z)) expected += 1;
+        }
+    }
+
+    const int seq = instinct::frontend::kDefaultPrefillChunk;
+    std::vector<std::int32_t> tokens(static_cast<std::size_t>(seq));
+    for (int i = 0; i < seq; ++i) {
+        tokens[static_cast<std::size_t>(i)] = 1000 + (i * 37) % 20000;
+    }
+    auto state = model.new_state();
+    std::vector<float> logits(config.vocab_size);
+    std::string error;
+    const std::uint64_t before =
+        instinct::kernel::plan::invocations(Arm::CroqTileQ4Wgmma);
+    if (!model.forward(tokens.data(), seq, &state, logits.data(), &error)) {
+        throw std::runtime_error("prefill plan routing forward: " + error);
+    }
+    const std::uint64_t routed =
+        instinct::kernel::plan::invocations(Arm::CroqTileQ4Wgmma) - before;
+    std::printf("real CUDA prefill plan routing: seq=%d routed=%llu expected=%llu\n",
+                seq, static_cast<unsigned long long>(routed),
+                static_cast<unsigned long long>(expected));
+    CHECK(routed == expected);
+}
+#endif
 
 // The deployed c=2/4/8 path end to end: the scheduler builds the per-session
 // state pointers, pasts and scratch that decode_batch consumes, so an ordering
@@ -468,6 +530,9 @@ void check_real_model() {
     if (!device_model) throw std::runtime_error("DeviceModel::load: " + error);
     CHECK(device_model->config().vocab_size == cpu_model->config().vocab_size);
     const int vocab = static_cast<int>(device_model->config().vocab_size);
+#if defined(INSTINCT_WITH_CROQTILE)
+    check_prefill_plan_routing(*gguf, *device_model);
+#endif
 
     // Nine tokens: one full 8-token prefill tile plus a one-token tail.
     const std::vector<std::int32_t> tokens = {1000, 1001, 1002, 1003, 1004,
