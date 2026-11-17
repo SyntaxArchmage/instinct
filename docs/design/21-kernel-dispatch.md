@@ -52,8 +52,9 @@ struct Key {
 - `Linear`：`s0=seq, s1=out_dim, s2=in_dim`，`flags` = epilogue kind。v1 登记
   MLP 三行（`Epilogue::None` gate、`SiluMul` up、`Residual` down）、27B Q4_0 的
   attention wq/wk/wv/wo（12288×5120、1024×5120、5120×6144）、GDN wqkv/z
-  （10240/6144×5120），以及 Q5_K 的 GDN ssm_out（5120×6144，`Residual`）
-  （wq/wk/wv/wqkv/z 为 `Epilogue::None`，wo/ssm_out 为 `Residual`，seq=128）；
+  （10240/6144×5120）、Q5_K 的 GDN ssm_out（5120×6144，`Residual`），以及 Q4_1
+  的 8 个 ffn_down 层（5120×17408，`Residual`）（wq/wk/wv/wqkv/z 为
+  `Epilogue::None`，wo/ssm_out/ffn_down 为 `Residual`，seq=128）；
   `Sigmoid` / `SoftplusAffine` 不路由。`linear_pair` 两侧
   命中同一 arm 时走两次 arm 调用（wk/wv 共用一行 key），否则保持 fused dp4a 路径
   （batch/decode 宽度的逐位契约不变）。
@@ -134,7 +135,13 @@ struct Key {
   ssm_out 5120×6144 Residual：0.228 ms vs dp4a 0.512 ms（2.25×）；dp4a 把 staged
   权重再量化成 int8，所以 parity 是 rel 9.6e-4 而不是 Q4_0 行的 1e-5 量级，仍在
   5e-3 的注册门槛内。v1 只登记 ssm_out 这一个 Q5_K key，其余 Q5_K shape 留 default。
-- Q4_1 仍按同样方式追加（未接）。
+- Q4_1：block 是 Q4_0 布局加一个 per-block min（20 B：`d`、`m`、16 B nibbles），
+  因此不需要权重拷贝：`q4_1_wgmma_17408_split2.co` 用三个 view（qs 的 u8、`d` 和
+  `m` 各一个 f16，`m` 比 `d` 晚一个 word）直接在 fragment 里算 `d*q + m`，走与
+  Q4_0 相同的 2-way split + combine pass。实测 8 个 Q4_1 ffn_down（5120×17408
+  Residual）：0.372 ms vs dp4a 1.178 ms（3.16×），parity rel 3.4e-5；Q4_1 的 dp4a
+  tile 要为每个 block 付 min 项，所以 baseline 比 Q4_0 down 的 0.775 ms 慢，但两个
+  格式的 arm 时间是同一档（0.372/0.377 ms）。
 
 ### 7. 目录
 

@@ -15,6 +15,7 @@
 // `using namespace choreo;`, so keep them last and qualify cuda:: names.
 #include "generated/q4_0_wgmma_17408.cu"
 #include "generated/q4_0_wgmma_17408_split2.cu"
+#include "generated/q4_1_wgmma_17408_split2.cu"
 #include "generated/q4_0_wgmma_5120.cu"
 #include "generated/q4_0_wgmma_5120_split4.cu"
 #include "generated/q4_0_wgmma_5120_split8.cu"
@@ -245,6 +246,47 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
     combine_to_output(seq, out_dim, kSplits, epilogue, y);
     return cuda::finish_launch();
 }
+
+// Q4_1 keeps the packed weights: its 20-byte block is the Q4_0 layout plus a
+// per-block min, so the split kernel dequantizes in the fragment as d*q + m
+// from two f16 views one word apart. The plan registers only the 8 Q4_1
+// ffn_down blocks (in_dim 17408, out_dim 5120, seq 128, Residual).
+cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_dim,
+                         int in_dim, cuda::EpilogueArgs epilogue, float* y,
+                         const cuda::Q4Activation* prepared) {
+    constexpr int kSplits = 2;
+    if (in_dim != 17408 || seq != kSplitSeq || out_dim % 64 != 0) {
+        return cuda::Status::Unsupported;
+    }
+    if (!wgmma_device()) return cuda::Status::Unsupported;
+
+    if (prepared == nullptr && !cuda::quantize_activation_q8(x, seq, in_dim)) {
+        return cuda::Status::Error;
+    }
+    const std::size_t out_bytes =
+        static_cast<std::size_t>(out_dim) * seq * sizeof(float);
+    if (!reserve(workspace.act, workspace.act_capacity,
+                 static_cast<std::size_t>(seq) * in_dim * sizeof(__half)) ||
+        !reserve(workspace.partials, workspace.partial_capacity,
+                 static_cast<std::size_t>(kSplits) * out_bytes)) {
+        return cuda::Status::Error;
+    }
+
+    stage_activation(seq, in_dim);
+    // The packed Q4_1 buffer is viewed as qs bytes and as the two f16 words of
+    // each block: d at the block's first word, m at the next one.
+    const int out_blocks = (out_dim + 63) / 64;
+    const dim3 grid(out_blocks, (seq + 127) / 128, kSplits);
+    auto* wq =
+        const_cast<unsigned char*>(static_cast<const unsigned char*>(weight));
+    auto* wd = reinterpret_cast<f16*>(const_cast<void*>(weight));
+    __choreo_device_q4_1_wgmma_17408_split2<<<grid, 128>>>(
+        wq, wd, wd + 1, static_cast<f16*>(workspace.act),
+        static_cast<float*>(workspace.partials), static_cast<unsigned>(in_dim),
+        static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
+    combine_to_output(seq, out_dim, kSplits, epilogue, y);
+    return cuda::finish_launch();
+}
 }  // namespace
 
 cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
@@ -256,6 +298,9 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     }
     if (w_type == instinct::kernel::kTypeQ5_K) {
         return linear_q5_k(weight, x, seq, out_dim, in_dim, epilogue, y, prepared);
+    }
+    if (w_type == instinct::kernel::kTypeQ4_1) {
+        return linear_q4_1(weight, x, seq, out_dim, in_dim, epilogue, y, prepared);
     }
     if (w_type != instinct::kernel::kTypeQ4_0) {
         return cuda::Status::Unsupported;

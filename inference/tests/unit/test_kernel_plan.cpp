@@ -18,6 +18,7 @@ namespace {
 using instinct::kernel::cuda::Epilogue;
 using instinct::kernel::cuda::Status;
 using instinct::kernel::kTypeQ4_0;
+using instinct::kernel::kTypeQ4_1;
 using instinct::kernel::kTypeQ5_K;
 using instinct::kernel::plan::Arm;
 using instinct::kernel::plan::Key;
@@ -297,7 +298,8 @@ void run_pair_row() {
 void run_row(const Row& row) {
     using namespace instinct::kernel;
     CHECK(row.key.op == Op::Linear);
-    CHECK(row.key.dtype == kTypeQ4_0 || row.key.dtype == kTypeQ5_K);
+    CHECK(row.key.dtype == kTypeQ4_0 || row.key.dtype == kTypeQ4_1 ||
+          row.key.dtype == kTypeQ5_K);
     const int seq = static_cast<int>(row.key.s0);
     const int out_dim = static_cast<int>(row.key.s1);
     const int in_dim = static_cast<int>(row.key.s2);
@@ -305,9 +307,15 @@ void run_row(const Row& row) {
 
     const std::size_t weight_elements =
         static_cast<std::size_t>(out_dim) * in_dim;
-    const auto weight = row.key.dtype == kTypeQ4_0
-                            ? instinct::test::q4_0_data(weight_elements)
-                            : instinct::test::q5_k_data(weight_elements);
+    const auto weight = [&] {
+        if (row.key.dtype == kTypeQ4_0) {
+            return instinct::test::q4_0_data(weight_elements);
+        }
+        if (row.key.dtype == kTypeQ4_1) {
+            return instinct::test::q4_1_data(weight_elements);
+        }
+        return instinct::test::q5_k_data(weight_elements);
+    }();
     const auto x =
         instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
     const auto extra =

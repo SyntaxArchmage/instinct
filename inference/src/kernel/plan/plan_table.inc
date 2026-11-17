@@ -42,3 +42,7 @@ PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 1024, 5120, kEpilogueNone,
 // dp4a arm quantizes the staged weights to int8, so parity is not tighter).
 PLAN_ROW(Op::Linear, kTypeQ5_K, 128, 5120, 6144, kEpilogueResidual,
          Arm::CroqTileQ4Wgmma)
+// 2026-11-18: 5120x17408 ffn_down on the 8 Q4_1 blocks; in-fragment d*q + m,
+// 2-way split-K: 0.372 ms vs dp4a 1.178 ms (3.16x), rel 3.4e-5.
+PLAN_ROW(Op::Linear, kTypeQ4_1, 128, 5120, 17408, kEpilogueResidual,
+         Arm::CroqTileQ4Wgmma)
