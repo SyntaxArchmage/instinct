@@ -66,5 +66,4 @@
 - 个人单卡 serving 的产品主战场（1B–8B 还是 27B dense）、reference GPU（4090 24 GB
   还是 5090 32 GB）、KV 精度/SLO 与 Tier B 的 ROI gate（见 20）？
 - kernel plan 的 CroqTile 依赖头 vendored vs 外部 checkout、激活 dequant 位置、
-  arm workspace 归属、seq 的登记粒度、表生成方式，以及 generated `.cu` 对 I6 的
-  例外校验（见 21）？
+  arm workspace 归属、表生成方式，以及 generated `.cu` 对 I6 的例外校验（见 21）？

@@ -4,8 +4,11 @@
 
 namespace instinct::kernel::plan {
 // Per-workload kernel selection: a static table maps (op, dtype, shape) to the
-// implementation that measured fastest on that concrete workload. A table miss
-// means the op's hand-written CUDA arm. See docs/design/21-kernel-dispatch.md.
+// implementation that measured fastest on that concrete workload. Rows cover a
+// seq interval: the arm's cost is flat up to its 128-token tile while the
+// default's grows, so a row measured at one seq is valid up to the tile. A
+// table miss means the op's hand-written CUDA arm. See
+// docs/design/21-kernel-dispatch.md.
 
 enum class Op : std::uint8_t {
     Linear = 0,
@@ -35,7 +38,8 @@ constexpr bool operator==(const Key& a, const Key& b) {
            a.s2 == b.s2 && a.flags == b.flags;
 }
 
-// Returns the arm registered for this exact key, or Arm::Default.
+// Returns the arm whose row covers this key (exact on every field but s0,
+// which must lie inside the row's inclusive seq interval), or Arm::Default.
 Arm lookup(const Key& key);
 
 // Testing/bench only: forces every lookup to return `arm` (including

@@ -37,8 +37,8 @@ constexpr Arm kRegisteredArm = Arm::Default;
 // The same rows plan.cpp compiles; the lookup and timing checks below are
 // derived from this list, so a new row gets coverage automatically.
 constexpr Row kRows[] = {
-#define PLAN_ROW(op, dtype, s0, s1, s2, flags, arm) \
-    Row{{op, dtype, s0, s1, s2, flags}, arm},
+#define PLAN_ROW(op, dtype, s0, s0_hi, s1, s2, flags, arm) \
+    Row{{op, dtype, s0, s1, s2, flags}, s0_hi, arm},
 #include "kernel/plan/plan_table.inc"
 #undef PLAN_ROW
 };
@@ -55,7 +55,9 @@ void check_lookup() {
         CHECK(lookup(row.key) == kRegisteredArm);
     }
 
-    const Key miss_width = linear_key(kTypeQ4_0, 64, 17408, 5120);
+    // One token below the widest row's interval, and a shape/dtype/epilogue
+    // that no row lists.
+    const Key miss_width = linear_key(kTypeQ4_0, 32, 17408, 5120);
     const Key miss_dtype = linear_key(instinct::kernel::kTypeQ4_1, 128, 17408, 5120);
     const Key miss_epilogue = linear_key(
         kTypeQ4_0, 128, 17408, 5120, static_cast<int>(Epilogue::Sigmoid));
@@ -162,21 +164,19 @@ double time_call(Call&& call, Arm arm) {
 // activation quantized inside each call and once with the rms_norm_q4-prepared
 // handle the model actually passes.
 bool is_pair_key(const Key& key) {
-    return key.op == Op::Linear && key.dtype == kTypeQ4_0 && key.s0 == 128 &&
-           key.s1 == 1024 && key.s2 == 5120 && key.flags == kEpilogueNone;
+    return key.op == Op::Linear && key.dtype == kTypeQ4_0 && key.s1 == 1024 &&
+           key.s2 == 5120 && key.flags == kEpilogueNone;
 }
 
-void run_pair_row() {
+// One measurement of the wk/wv row at `seq`. The deployed pair receives the
+// shared activation from rms_norm_q4, so both the fused dp4a launch and the two
+// arm calls skip quantization inside the timed calls; the unprepared shape is
+// timed too because it covers the pair's own dispatch fallback.
+void run_pair_at(const Row& row, int seq, bool require_win = true) {
     using namespace instinct::kernel;
-    const Row* row = nullptr;
-    for (const Row& candidate : kRows) {
-        if (is_pair_key(candidate.key)) row = &candidate;
-    }
-    CHECK(row != nullptr);
-    CHECK(row->arm == Arm::CroqTileQ4Wgmma);
-    const int seq = static_cast<int>(row->key.s0);
-    const int out_dim = static_cast<int>(row->key.s1);
-    const int in_dim = static_cast<int>(row->key.s2);
+    CHECK(row.arm == Arm::CroqTileQ4Wgmma);
+    const int out_dim = static_cast<int>(row.key.s1);
+    const int in_dim = static_cast<int>(row.key.s2);
 
     const auto weight = instinct::test::q4_0_data(
         static_cast<std::size_t>(out_dim) * in_dim);
@@ -237,7 +237,7 @@ void run_pair_row() {
                           [](float a, float b) { return std::fabs(a) < std::fabs(b); }));
     const double magnitude = std::fabs(scale);
     std::printf("plan pair %d/%d/%d/%d: max_abs_diff=%.6g max_abs=%.6g\n", seq,
-                out_dim, in_dim, row->key.flags, diff, magnitude);
+                out_dim, in_dim, row.key.flags, diff, magnitude);
     CHECK(diff <= 5e-3 * std::max(magnitude, 1.0));
 
     const double arm_ms = time_call(
@@ -254,9 +254,9 @@ void run_pair_row() {
         Arm::Default);
     std::printf("plan pair %d/%d/%d/%d: default=%.3f ms croqtile=%.3f ms "
                 "speedup=%.2fx\n",
-                seq, out_dim, in_dim, row->key.flags, default_ms, arm_ms,
+                seq, out_dim, in_dim, row.key.flags, default_ms, arm_ms,
                 default_ms / arm_ms);
-    CHECK(arm_ms <= default_ms * 1.02);
+    if (require_win) CHECK(arm_ms <= default_ms * 1.02);
 
     // The deployed pair receives the shared activation from rms_norm_q4, so
     // neither side quantizes inside the timed calls.
@@ -288,19 +288,42 @@ void run_pair_row() {
                                  static_cast<float*>(dy_default1.data()));
         },
         Arm::Default);
-    std::printf("plan pair prepared %d/%d/%d/%d: default=%.3f ms croqtile=%.3f ms "
-                "speedup=%.2fx\n",
-                seq, out_dim, in_dim, row->key.flags, prepared_default_ms,
+    std::printf("plan pair prepared %d/%d/%d/%d: default=%.3f ms croqtile=%.3f "
+                "ms speedup=%.2fx\n",
+                seq, out_dim, in_dim, row.key.flags, prepared_default_ms,
                 prepared_arm_ms, prepared_default_ms / prepared_arm_ms);
-    CHECK(prepared_arm_ms <= prepared_default_ms * 1.02);
+    // The model's pair call gets the shared prepared activation, so this is the
+    // comparison the row's registration rests on.
+    if (require_win) CHECK(prepared_arm_ms <= prepared_default_ms * 1.02);
 }
 
-void run_row(const Row& row) {
+// The pair row is timed at both ends of its interval, and one seq below it must
+// miss so the pair falls back to the fused dp4a launch.
+void run_pair_row() {
+    const Row* row = nullptr;
+    for (const Row& candidate : kRows) {
+        if (is_pair_key(candidate.key)) row = &candidate;
+    }
+    CHECK(row != nullptr);
+    const int lo = static_cast<int>(row->key.s0);
+    const int hi = static_cast<int>(row->s0_hi);
+    CHECK(lo <= hi);
+    run_pair_at(*row, lo);
+    if (hi != lo) run_pair_at(*row, hi);
+    if (lo > 1) {
+        Key below = row->key;
+        below.s0 = lo - 1;
+        CHECK(instinct::kernel::plan::lookup(below) == Arm::Default);
+    }
+}
+
+// One measurement of a row at `seq`: allocates the row's shape at that width,
+// checks parity against the default arm and times both arms.
+void run_case_at(const Row& row, int seq, bool require_win = true) {
     using namespace instinct::kernel;
     CHECK(row.key.op == Op::Linear);
     CHECK(row.key.dtype == kTypeQ4_0 || row.key.dtype == kTypeQ4_1 ||
           row.key.dtype == kTypeQ5_K);
-    const int seq = static_cast<int>(row.key.s0);
     const int out_dim = static_cast<int>(row.key.s1);
     const int in_dim = static_cast<int>(row.key.s2);
     const Epilogue kind = static_cast<Epilogue>(row.key.flags);
@@ -372,15 +395,34 @@ void run_row(const Row& row) {
     std::printf("plan %d/%d/%d/%d: default=%.3f ms croqtile=%.3f ms speedup=%.2fx\n",
                 seq, out_dim, in_dim, row.key.flags, default_ms, arm_ms,
                 default_ms / arm_ms);
-    // The table row exists because this arm measured faster; a 2% band keeps
-    // noise from failing the check without letting a regression through.
-    CHECK(arm_ms <= default_ms * 1.02);
-
-    // With no override, the exact key must route to the arm in a real call.
-    const std::uint64_t routed = plan::invocations(Arm::CroqTileQ4Wgmma);
-    CHECK(call(static_cast<float*>(dy_arm.data())) == cuda::Status::Ok);
-    CHECK(plan::invocations(Arm::CroqTileQ4Wgmma) == routed + 1);
+    if (require_win) {
+        // The row exists because the arm measured faster inside this interval;
+        // a 2% band keeps noise from failing the check without letting a
+        // regression through. With no override, this seq must also route to the
+        // arm in a real call.
+        CHECK(arm_ms <= default_ms * 1.02);
+        const std::uint64_t routed = plan::invocations(Arm::CroqTileQ4Wgmma);
+        CHECK(call(static_cast<float*>(dy_arm.data())) == cuda::Status::Ok);
+        CHECK(plan::invocations(Arm::CroqTileQ4Wgmma) == routed + 1);
+    }
 }
+
+// Every row is timed at both ends of its interval; the seq below the interval
+// must miss so the dispatcher falls back to Default there.
+void run_row(const Row& row) {
+    const int lo = static_cast<int>(row.key.s0);
+    const int hi = static_cast<int>(row.s0_hi);
+    CHECK(lo <= hi);
+    CHECK(lo >= 1);
+    run_case_at(row, lo);
+    if (hi != lo) run_case_at(row, hi);
+    if (lo > 1) {
+        Key below = row.key;
+        below.s0 = lo - 1;
+        CHECK(instinct::kernel::plan::lookup(below) == Arm::Default);
+    }
+}
+
 #endif
 
 }  // namespace

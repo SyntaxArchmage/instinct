@@ -59,8 +59,15 @@ struct Key {
   命中同一 arm 时走两次 arm 调用（wk/wv 共用一行 key），否则保持 fused dp4a 路径
   （batch/decode 宽度的逐位契约不变）。
 - `Attention`：`s0=q_len, s1=kv_len, s2=(n_heads, n_kv_heads, head_dim)` 打包（后续）。
-- **exact match**，不取整、不分桶。登记项只覆盖模型实际会产生的层 shape × 实际 seq
-  档位；未登记 shape 一律回 default，正确性不受影响。
+- **seq 区间匹配**：每行登记 `[s0_lo, s0_hi]`，`s0_hi` 是 arm 的 128-token tile，
+  `s0_lo` 是该行实测的 crossover（两端都必须 ≥5%）；lookup 对 `s0` 落在区间内即命中，
+  其余字段仍 exact。arm 的代价在 tile 内与 seq 无关，而 dp4a 随 `ceil(seq/8)` 增长，
+  所以区间内更大的 seq 赢得更多。未登记 shape 与低于下界的 seq 一律回 default，
+  正确性不受影响；长度超过各行下界的 prompt tail 因此不再落到 dp4a。
+- arm 仍按 **chunk width** 选择，因此同一个 token 在跨过某行下界的两种 chunking 下
+  可能走不同实现，数值差在注册容差内（3.4e-5-9.6e-4）。prefix cache 的 store 与
+  adopt 两条 leg 若跨过某行下界，adopt 的 stream 可能与独立 prefill 不同；当前下界
+  都 ≥56（suite 的 prefix 用例是 48 store / 32 adopt），因此该用例不受影响。
 
 ### 3. 表
 
@@ -125,7 +132,10 @@ struct Key {
   kernel 写入 f16 `[seq, in_dim]`，再跑 WGMMA。v1 的 f16/中间输出用 thread-local
   grow-only scratch（约 12.75 MiB/thread），与 08 §6 的「op 内不分配」例外不一致；
   后续并入 q8 workspace 或改为 caller workspace（见 OPEN）。
-- seq 门槛：只登记 ≥64（实测阈值）的 key；decode 小 seq 留 default。
+- seq 区间：每行的下界是实测 crossover（当前 56-113），decode 与低于下界的 seq 留
+  default。partial chunk 走 split arm 时 activation 按 128-token tile 补齐（尾部
+  置零）、partials 按 128 列分配，combine 只读前 `seq` 列，因此 tail chunk 的代价
+  与整 chunk 相同；宽行在 partial chunk 仍用非 split kernel（其 store 有边界检查）。
 - Q5_K：arm 不把 6-bit 的 scale/min 拆进 MMA fragment（fragment 内 dequant 是
   ALU 瓶颈），而是每次调用先用一个 staging kernel 把 packed Q5_K 权重 dequant 成
   f16 `[out_dim, in_dim]`，再跑一个普通的 f16 WGMMA（`f16_gemm_6144_split4.co`，
@@ -158,8 +168,8 @@ inference/tests/unit/test_kernel_plan.cpp
 
 ## Tradeoffs
 
-- **exact shape 表**：命中少、可审计、零猜测；代价是表要随模型/shape 更新，未登记
-  shape 回 default（正确但不一定最快）。
+- **shape × seq 区间表**：命中多、可审计（每行的下界由 test 两端的实测守住）；代价
+  是表要随模型/shape 更新，未登记 shape 与区间外 seq 回 default（正确但不一定最快）。
 - **静态表 vs 运行时 autotune**：牺牲新 shape 的自适应，换取 determinism、无 warmup、
   CI 可验证；也避免把测量噪声带进服务路径。
 - **生成的 `.cu` 入库**：默认构建不依赖 choreo/NVPTX 编译器，代价是 generated code
@@ -185,6 +195,5 @@ inference/tests/unit/test_kernel_plan.cpp
   arm 的 f16/中间 buffer 是并入 q8 workspace 还是改为 caller workspace（08 §6）。
 - generated `.cu` 入库对 I6 的例外：是否加 manifest + CI 的 `.co`/`.cu` 一致性校验，
   或改为 build 时生成。
-- seq 的登记粒度：exact seq 还是 2 的幂桶（取决于 prefill chunk 策略）。
 - 表由脚本从 measurement 生成，还是手写 + test 校验（v1 倾向前者落地前的后者）。
 - attention / conv1d / gdn_step 的 plan 化顺序。

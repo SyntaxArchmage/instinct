@@ -75,24 +75,34 @@ int split_count(int in_dim, int out_blocks) {
 }
 
 bool ensure_workspace(int seq, int out_dim, int in_dim, int splits) {
+    // Split arms stage a full 128-token activation tile and pad the partials to
+    // it, so a partial chunk costs and stores exactly like a full one.
+    const int act_rows = splits > 0 ? kSplitSeq : seq;
     const std::size_t act_bytes =
-        static_cast<std::size_t>(seq) * in_dim * sizeof(__half);
+        static_cast<std::size_t>(act_rows) * in_dim * sizeof(__half);
     if (!reserve(workspace.act, workspace.act_capacity, act_bytes)) return false;
+    if (splits > 0) {
+        const std::size_t partial_bytes = static_cast<std::size_t>(splits) *
+                                          out_dim * kSplitSeq * sizeof(float);
+        return reserve(workspace.partials, workspace.partial_capacity,
+                       partial_bytes);
+    }
     const std::size_t out_bytes =
         static_cast<std::size_t>(out_dim) * seq * sizeof(float);
-    if (splits > 0) {
-        return reserve(workspace.partials, workspace.partial_capacity,
-                       static_cast<std::size_t>(splits) * out_bytes);
-    }
     return reserve(workspace.out, workspace.out_capacity, out_bytes);
 }
 
 // q8 workspace (lane-major 32-value blocks) -> f16 activations. The block
 // geometry and lane-major offset come from the shared q8_workspace helpers.
+// Rows past `valid` are zeroed: split arms stage a full 128-token tile.
 __global__ void q8_to_f16_kernel(const std::int8_t* values, const float* scales,
-                                 __half* out, long elements) {
+                                 __half* out, long elements, long valid) {
     const long e = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (e >= elements) return;
+    if (e >= valid) {
+        out[e] = __float2half(0.0f);
+        return;
+    }
     const long block = e / cuda::kQ8BlockValues;
     const int within = static_cast<int>(e - block * cuda::kQ8BlockValues);
     const int offset = cuda::q8_group_offset(within >> 2) + (within & 3);
@@ -142,7 +152,7 @@ __global__ void transpose_epilogue_kernel(const float* src, float* dst, int rows
 // fixed split order, so repeated calls are bitwise identical, and the transpose
 // plus epilogue is the same store the unsplit path's transpose uses.
 __global__ void combine_epilogue_kernel(const float* partials, float* dst, int rows,
-                                        int cols, int splits,
+                                        int cols, int partial_stride, int splits,
                                         cuda::EpilogueArgs epilogue) {
     __shared__ float tile[32][33];
     const int sx = blockIdx.x * 32 + threadIdx.x;
@@ -150,7 +160,9 @@ __global__ void combine_epilogue_kernel(const float* partials, float* dst, int r
     if (sx < cols && sy < rows) {
         float value = 0.0f;
         for (int split = 0; split < splits; ++split) {
-            value += partials[(static_cast<long>(split) * rows + sy) * cols + sx];
+            value +=
+                partials[(static_cast<long>(split) * rows + sy) * partial_stride +
+                         sx];
         }
         tile[threadIdx.y][threadIdx.x] = value;
     }
@@ -164,14 +176,17 @@ __global__ void combine_epilogue_kernel(const float* partials, float* dst, int r
     }
 }
 
-// q8 workspace -> f16 activations, shared by the Q4_0 and Q5_K paths.
-void stage_activation(int seq, int in_dim) {
-    const long elements = static_cast<long>(seq) * in_dim;
+// q8 workspace -> f16 activations, shared by the Q4_0, Q4_1 and Q5_K paths.
+// Split arms pass pad_to_split so the activation tile is always 128 rows.
+void stage_activation(int seq, int in_dim, bool pad_to_split) {
+    const long valid = static_cast<long>(seq) * in_dim;
+    const long elements =
+        static_cast<long>(pad_to_split ? kSplitSeq : seq) * in_dim;
     constexpr int kThreads = 256;
     const long blocks = (elements + kThreads - 1) / kThreads;
     q8_to_f16_kernel<<<blocks, kThreads>>>(
         cuda::q8_workspace.values, cuda::q8_workspace.scales,
-        static_cast<__half*>(workspace.act), elements);
+        static_cast<__half*>(workspace.act), elements, valid);
 }
 
 // Split partials -> y with the transpose and epilogue, shared by the split
@@ -180,8 +195,8 @@ void combine_to_output(int seq, int out_dim, int splits,
                        cuda::EpilogueArgs epilogue, float* y) {
     const dim3 tgrid((seq + 31) / 32, (out_dim + 31) / 32);
     combine_epilogue_kernel<<<tgrid, dim3(32, 32)>>>(
-        static_cast<const float*>(workspace.partials), y, out_dim, seq, splits,
-        epilogue);
+        static_cast<const float*>(workspace.partials), y, out_dim, seq, kSplitSeq,
+        splits, epilogue);
 }
 
 bool wgmma_device() {
@@ -211,7 +226,7 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
                          int in_dim, cuda::EpilogueArgs epilogue, float* y,
                          const cuda::Q4Activation* prepared) {
     constexpr int kSplits = 4;
-    if (in_dim != 6144 || seq != kSplitSeq || out_dim % 64 != 0) {
+    if (in_dim != 6144 || seq > kSplitSeq || out_dim % 64 != 0) {
         return cuda::Status::Unsupported;
     }
     if (!wgmma_device()) return cuda::Status::Unsupported;
@@ -219,18 +234,17 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
     if (prepared == nullptr && !cuda::quantize_activation_q8(x, seq, in_dim)) {
         return cuda::Status::Error;
     }
-    const std::size_t out_bytes =
-        static_cast<std::size_t>(out_dim) * seq * sizeof(float);
     if (!reserve(workspace.act, workspace.act_capacity,
-                 static_cast<std::size_t>(seq) * in_dim * sizeof(__half)) ||
+                 static_cast<std::size_t>(kSplitSeq) * in_dim * sizeof(__half)) ||
         !reserve(workspace.partials, workspace.partial_capacity,
-                 static_cast<std::size_t>(kSplits) * out_bytes) ||
+                 static_cast<std::size_t>(kSplits) * out_dim * kSplitSeq *
+                     sizeof(float)) ||
         !reserve(workspace.weights, workspace.weights_capacity,
                  static_cast<std::size_t>(out_dim) * in_dim * sizeof(__half))) {
         return cuda::Status::Error;
     }
 
-    stage_activation(seq, in_dim);
+    stage_activation(seq, in_dim, true);
     const long weight_elements = static_cast<long>(out_dim) * in_dim;
     constexpr int kThreads = 256;
     q5_k_to_f16_kernel<<<(weight_elements + kThreads - 1) / kThreads, kThreads>>>(
@@ -238,11 +252,11 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
         static_cast<__half*>(workspace.weights), weight_elements);
 
     const int out_blocks = (out_dim + 63) / 64;
-    const dim3 grid(out_blocks, (seq + 127) / 128, kSplits);
+    const dim3 grid(out_blocks, 1, kSplits);
     __choreo_device_f16_gemm_6144_split4<<<grid, 128>>>(
         static_cast<f16*>(workspace.weights), static_cast<f16*>(workspace.act),
         static_cast<float*>(workspace.partials), static_cast<unsigned>(in_dim),
-        static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
+        static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq));
     combine_to_output(seq, out_dim, kSplits, epilogue, y);
     return cuda::finish_launch();
 }
@@ -255,7 +269,7 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
                          int in_dim, cuda::EpilogueArgs epilogue, float* y,
                          const cuda::Q4Activation* prepared) {
     constexpr int kSplits = 2;
-    if (in_dim != 17408 || seq != kSplitSeq || out_dim % 64 != 0) {
+    if (in_dim != 17408 || seq > kSplitSeq || out_dim % 64 != 0) {
         return cuda::Status::Unsupported;
     }
     if (!wgmma_device()) return cuda::Status::Unsupported;
@@ -263,27 +277,26 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
     if (prepared == nullptr && !cuda::quantize_activation_q8(x, seq, in_dim)) {
         return cuda::Status::Error;
     }
-    const std::size_t out_bytes =
-        static_cast<std::size_t>(out_dim) * seq * sizeof(float);
     if (!reserve(workspace.act, workspace.act_capacity,
-                 static_cast<std::size_t>(seq) * in_dim * sizeof(__half)) ||
+                 static_cast<std::size_t>(kSplitSeq) * in_dim * sizeof(__half)) ||
         !reserve(workspace.partials, workspace.partial_capacity,
-                 static_cast<std::size_t>(kSplits) * out_bytes)) {
+                 static_cast<std::size_t>(kSplits) * out_dim * kSplitSeq *
+                     sizeof(float))) {
         return cuda::Status::Error;
     }
 
-    stage_activation(seq, in_dim);
+    stage_activation(seq, in_dim, true);
     // The packed Q4_1 buffer is viewed as qs bytes and as the two f16 words of
     // each block: d at the block's first word, m at the next one.
     const int out_blocks = (out_dim + 63) / 64;
-    const dim3 grid(out_blocks, (seq + 127) / 128, kSplits);
+    const dim3 grid(out_blocks, 1, kSplits);
     auto* wq =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(weight));
     auto* wd = reinterpret_cast<f16*>(const_cast<void*>(weight));
     __choreo_device_q4_1_wgmma_17408_split2<<<grid, 128>>>(
         wq, wd, wd + 1, static_cast<f16*>(workspace.act),
         static_cast<float*>(workspace.partials), static_cast<unsigned>(in_dim),
-        static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
+        static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq));
     combine_to_output(seq, out_dim, kSplits, epilogue, y);
     return cuda::finish_launch();
 }
@@ -323,17 +336,19 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     // launch whose output blocks fit inside a wave leaves that loop on the
     // critical path for every block. Splitting K across output-block-sized
     // slices fills the machine; the combine pass reduces the fixed-order
-    // partials. The generated kernels assume exact 64-row/128-token tiles.
+    // partials. The split kernels assume exact 64-row/128-token tiles, so a
+    // partial chunk stages a padded 128-token activation and the combine reads
+    // only its first `seq` columns.
     const int out_blocks = (out_dim + 63) / 64;
     const int splits =
-        seq == kSplitSeq && out_dim % 64 == 0 && out_blocks < kSplitBlockLimit
+        out_dim % 64 == 0 && out_blocks < kSplitBlockLimit
             ? split_count(in_dim, out_blocks)
             : 0;
     if (!ensure_workspace(seq, out_dim, in_dim, splits)) {
         return cuda::Status::Error;
     }
 
-    stage_activation(seq, in_dim);
+    stage_activation(seq, in_dim, splits > 0);
 
     // The packed Q4_0 buffer is viewed as qs bytes and as f16 scale words; both
     // views alias the same model weight storage.
@@ -342,31 +357,31 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         const_cast<unsigned char*>(static_cast<const unsigned char*>(weight));
     auto* wd = reinterpret_cast<f16*>(const_cast<void*>(weight));
     if (splits > 0) {
-        const dim3 sgrid(out_blocks, (seq + 127) / 128, splits);
+        const dim3 sgrid(out_blocks, 1, splits);
         if (splits == 8) {
             __choreo_device_q4_0_wgmma_5120_split8<<<sgrid, 128>>>(
                 wq, wd, static_cast<f16*>(workspace.act),
                 static_cast<float*>(workspace.partials),
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
-                static_cast<unsigned>(seq));
+                static_cast<unsigned>(kSplitSeq));
         } else if (in_dim == 5120) {
             __choreo_device_q4_0_wgmma_5120_split4<<<sgrid, 128>>>(
                 wq, wd, static_cast<f16*>(workspace.act),
                 static_cast<float*>(workspace.partials),
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
-                static_cast<unsigned>(seq));
+                static_cast<unsigned>(kSplitSeq));
         } else if (in_dim == 6144) {
             __choreo_device_q4_0_wgmma_6144_split4<<<sgrid, 128>>>(
                 wq, wd, static_cast<f16*>(workspace.act),
                 static_cast<float*>(workspace.partials),
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
-                static_cast<unsigned>(seq));
+                static_cast<unsigned>(kSplitSeq));
         } else {
             __choreo_device_q4_0_wgmma_17408_split2<<<sgrid, 128>>>(
                 wq, wd, static_cast<f16*>(workspace.act),
                 static_cast<float*>(workspace.partials),
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
-                static_cast<unsigned>(seq));
+                static_cast<unsigned>(kSplitSeq));
         }
         combine_to_output(seq, out_dim, splits, epilogue, y);
         return cuda::finish_launch();

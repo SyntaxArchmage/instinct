@@ -5,6 +5,7 @@
 #include "frontend/generate.h"
 #include "frontend/interleave.h"
 #include "kernel/plan.h"
+#include "kernel/plan/plan_table.h"
 #include "kernel/quant.h"
 #include "qwen3.8-27b/model.h"
 #include "qwen3.8-27b/weights.h"
@@ -149,71 +150,112 @@ LayerSplit layer_split(const instinct::models::qwen38::Config& config) {
 }
 
 #if defined(INSTINCT_WITH_CROQTILE)
-// The deployed prefill chunk must take the registered rows end to end, not
-// only through test_kernel_plan's synthetic shapes: one 128-token forward
-// issues this round's attention/GDN projections on top of the MLP rows, and
-// the per-arm counter is the plan's only deployed-path evidence (design 21
-// §4). The expectation is derived from the loaded file's block tensors, so a
-// projection whose shape falls out of the table shows up as a count mismatch
-// instead of a silent fallback.
-void check_prefill_plan_routing(
-    const instinct::loader::GgufModel& gguf,
-    const instinct::models::qwen38::cuda::DeviceModel& model) {
-    using instinct::kernel::plan::Arm;
-    const instinct::models::qwen38::Config& config = model.config();
+using instinct::kernel::kTypeQ4_0;
+using instinct::kernel::kTypeQ4_1;
+using instinct::kernel::kTypeQ5_K;
+using instinct::kernel::plan::Arm;
+using instinct::kernel::plan::Op;
+using instinct::kernel::plan::kEpilogueNone;
+using instinct::kernel::plan::kEpilogueResidual;
+using instinct::kernel::plan::kEpilogueSiluMul;
+
+// The table's rows, re-included here so the routing expectation follows the
+// same measured seq intervals the dispatcher serves.
+constexpr instinct::kernel::plan::Row kPlanRows[] = {
+#define PLAN_ROW(op, dtype, s0_lo, s0_hi, s1, s2, flags, arm) \
+    instinct::kernel::plan::Row{{op, dtype, s0_lo, s1, s2, flags}, s0_hi, arm},
+#include "kernel/plan/plan_table.inc"
+#undef PLAN_ROW
+};
+
+// Number of arm calls one `seq`-token chunk should issue: one per model
+// projection whose (dtype, out, in, epilogue) key a table row covers at that
+// width, derived from the loaded file's block tensors.
+std::uint64_t registered_calls(const instinct::loader::GgufModel& gguf,
+                               const instinct::models::qwen38::Config& config,
+                               int seq) {
+    const auto covered = [&](const instinct::loader::GgufTensor* tensor,
+                             std::int32_t flags) -> std::uint64_t {
+        if (tensor == nullptr) return 0;
+        const instinct::kernel::plan::Key key{
+            instinct::kernel::plan::Op::Linear,
+            tensor->type,
+            seq,
+            static_cast<std::int64_t>(tensor->ne[1]),
+            static_cast<std::int64_t>(tensor->ne[0]),
+            flags};
+        for (const instinct::kernel::plan::Row& row : kPlanRows) {
+            if (instinct::kernel::plan::row_covers(row, key) &&
+                row.arm == instinct::kernel::plan::Arm::CroqTileQ4Wgmma) {
+                return 1;
+            }
+        }
+        return 0;
+    };
     const std::uint32_t layers =
         instinct::models::qwen38::main_layer_count(config);
-    std::uint64_t expected = 0;
-    const auto is_q4_0 = [](const instinct::loader::GgufTensor* tensor) {
-        return tensor->type == instinct::kernel::kTypeQ4_0;
-    };
+    std::uint64_t calls = 0;
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
         std::string error;
         const auto block =
             instinct::models::qwen38::resolve_block(gguf, config, layer, &error);
         if (!block) throw std::runtime_error("resolve_block: " + error);
-        // The projections whose (dtype, out, in, epilogue) key is registered:
-        // MLP gate/up on every block, wq, the wk/wv pair (one arm call per
-        // side) and wo on full-attention blocks, wqkv/z on GDN blocks, the
-        // Q5_K ssm_out on GDN blocks, and ffn_down wherever that tensor is
-        // Q4_0 or Q4_1.
-        if (is_q4_0(block->ffn_gate)) expected += 1;
-        if (is_q4_0(block->ffn_up)) expected += 1;
-        if (block->ffn_down->type == instinct::kernel::kTypeQ4_0 ||
-            block->ffn_down->type == instinct::kernel::kTypeQ4_1) {
-            expected += 1;
-        }
+        calls += covered(block->ffn_gate, kEpilogueNone);
+        calls += covered(block->ffn_up, kEpilogueSiluMul);
+        calls += covered(block->ffn_down, kEpilogueResidual);
         if (block->full_attention) {
-            if (is_q4_0(block->wq)) expected += 1;
-            if (is_q4_0(block->wk)) expected += 1;
-            if (is_q4_0(block->wv)) expected += 1;
-            if (is_q4_0(block->wo)) expected += 1;
+            calls += covered(block->wq, kEpilogueNone);
+            calls += covered(block->wk, kEpilogueNone);
+            calls += covered(block->wv, kEpilogueNone);
+            calls += covered(block->wo, kEpilogueResidual);
         } else {
-            if (is_q4_0(block->wqkv)) expected += 1;
-            if (is_q4_0(block->z)) expected += 1;
-            if (block->ssm_out->type == instinct::kernel::kTypeQ5_K) expected += 1;
+            calls += covered(block->wqkv, kEpilogueNone);
+            calls += covered(block->z, kEpilogueNone);
+            calls += covered(block->ssm_out, kEpilogueResidual);
         }
     }
+    return calls;
+}
 
-    const int seq = instinct::frontend::kDefaultPrefillChunk;
-    std::vector<std::int32_t> tokens(static_cast<std::size_t>(seq));
-    for (int i = 0; i < seq; ++i) {
-        tokens[static_cast<std::size_t>(i)] = 1000 + (i * 37) % 20000;
+// The deployed prefill chunks must take the registered rows end to end, not
+// only through test_kernel_plan's synthetic shapes: a full 128-token chunk
+// issues every row, and a partial (96-token) chunk issues only the rows whose
+// measured interval covers it. The per-arm counter is the plan's only
+// deployed-path evidence (design 21 §4); the expectation comes from the loaded
+// file's block tensors plus the same table, so a wrong shape or interval shows
+// up as a count mismatch instead of a silent fallback.
+void check_prefill_plan_routing(
+    const instinct::loader::GgufModel& gguf,
+    const instinct::models::qwen38::cuda::DeviceModel& model) {
+    using instinct::kernel::plan::Arm;
+    const instinct::models::qwen38::Config& config = model.config();
+    // 128 is the deployed chunk; 96 is the tail a 1000-token prompt ends on.
+    for (const int seq : {instinct::frontend::kDefaultPrefillChunk, 96}) {
+        std::vector<std::int32_t> tokens(static_cast<std::size_t>(seq));
+        for (int i = 0; i < seq; ++i) {
+            tokens[static_cast<std::size_t>(i)] = 1000 + (i * 37) % 20000;
+        }
+        auto state = model.new_state();
+        std::vector<float> logits(config.vocab_size);
+        std::string error;
+        const std::uint64_t before =
+            instinct::kernel::plan::invocations(Arm::CroqTileQ4Wgmma);
+        if (!model.forward(tokens.data(), seq, &state, logits.data(), &error)) {
+            throw std::runtime_error("prefill plan routing forward: " + error);
+        }
+        const std::uint64_t routed =
+            instinct::kernel::plan::invocations(Arm::CroqTileQ4Wgmma) - before;
+        const std::uint64_t expected = registered_calls(gguf, config, seq);
+        std::printf(
+            "real CUDA prefill plan routing: seq=%d routed=%llu expected=%llu\n",
+            seq, static_cast<unsigned long long>(routed),
+            static_cast<unsigned long long>(expected));
+        CHECK(routed == expected);
     }
-    auto state = model.new_state();
-    std::vector<float> logits(config.vocab_size);
-    std::string error;
-    const std::uint64_t before =
-        instinct::kernel::plan::invocations(Arm::CroqTileQ4Wgmma);
-    if (!model.forward(tokens.data(), seq, &state, logits.data(), &error)) {
-        throw std::runtime_error("prefill plan routing forward: " + error);
-    }
-    const std::uint64_t routed =
-        instinct::kernel::plan::invocations(Arm::CroqTileQ4Wgmma) - before;
-    std::printf("real CUDA prefill plan routing: seq=%d routed=%llu expected=%llu\n",
-                seq, static_cast<unsigned long long>(routed),
-                static_cast<unsigned long long>(expected));
-    CHECK(routed == expected);
+    // The partial chunk sits below the pair row's interval, so it must route
+    // strictly fewer calls than the full chunk.
+    CHECK(registered_calls(gguf, config, 96) <
+          registered_calls(gguf, config, instinct::frontend::kDefaultPrefillChunk));
 }
 #endif
 

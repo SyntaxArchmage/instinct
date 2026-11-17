@@ -8,8 +8,8 @@
 namespace instinct::kernel::plan {
 namespace {
 constexpr Row kRows[] = {
-#define PLAN_ROW(op, dtype, s0, s1, s2, flags, arm) \
-    Row{{op, dtype, s0, s1, s2, flags}, arm},
+#define PLAN_ROW(op, dtype, s0, s0_hi, s1, s2, flags, arm) \
+    Row{{op, dtype, s0, s1, s2, flags}, s0_hi, arm},
 #include "plan_table.inc"
 #undef PLAN_ROW
 };
@@ -37,7 +37,7 @@ Arm lookup(const Key& key) {
     const Arm forced = forced_arm.load(std::memory_order_relaxed);
     if (forced != Arm::Count) return forced;
     for (int i = 0; i < kRowCount; ++i) {
-        if (kRows[i].key == key && arm_available(kRows[i].arm)) {
+        if (row_covers(kRows[i], key) && arm_available(kRows[i].arm)) {
             return kRows[i].arm;
         }
     }
