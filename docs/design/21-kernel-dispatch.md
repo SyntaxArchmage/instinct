@@ -86,6 +86,9 @@ struct Key {
   function-pointer registry，现在不引入这层间接。
 - 未编译进当前 build 的 arm 在表里标 unavailable，lookup 直接落回 default；
   rows 本身在所有 build 都存在。
+- rows 只登记 exact seq=128；partial chunk 先留在 default。server 的
+  prefix-cache store/adopt/recompute legs 若对同一批 token 走不同 arm，会让
+  server-64 的 `score_prefix_hit` 出现 logprob 漂移（实测 max_abs_diff 0.081）。
 - arm 不得改变语义：epilogue、别名规则、fused 行为必须一致。CroqTile arm 允许和
   现有 dp4a 一样的 numerical tolerance，parity 走 suite。
 - 每个 arm 有名字与 per-arm 调用计数，供日志/readout 归因。
