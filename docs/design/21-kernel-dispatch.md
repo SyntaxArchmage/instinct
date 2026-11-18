@@ -135,6 +135,19 @@ struct Key {
   的非 split 路由：attention wq（192 block）保持非 split kernel，GDN wqkv
   （10240，160 block）与 MLP gate/up（17408，272 block）在整 128-token tile
   走 5120 的 2-way split（见下）。
+- wk/wv pair（1024×5120，16 output block）的 8 路 split 现在也走 pipeline +
+  f16 partials（`q4_0_wgmma_5120_split8_f16p_pipe`，NP = 5 个 128-K pair；
+  serial 版 `_f16p` 作逐位参照与 partial-chunk 路径）：两段 64-K 的 qs/act
+  cp.async 轮转、首尾 pair peel、per-warp ring repair（`32+127`），不加 launch
+  bound（16 × 8 = 128 block 在自然 190 registers / 2 block per SM 下是一波）。
+  `mma.store` 落到 shared f16 tile（stmatrix lowering），global partials 减半。
+  只在整 128-token tile 且 combine 走 float4 时路由；partial chunk 保持 serial
+  split8。实测 single pair 行 0.044 → 0.034 ms、prepared pair 0.080 → 0.060 ms
+  （-25%，bar 0.076），pair sentinel 从 0.00143623 移到 0.0167313（max_abs
+  38.52，rel 4.3e-4，仍在带内）；kernel-only f16p pipe vs serial split8
+  0.023 vs 0.033-0.034 ms（1.43-1.45×）。f16p pipe vs serial 在 1024×5120 的
+  seq 128 与 60-token tail 上逐位一致。pinned ctx-4096 median 1565.31 →
+  1574.44 / 1573.93 t/s（+0.58% / +0.55%，两次运行）。
 - 5120 的宽行另有 pipeline 变体（`q4_0_wgmma_5120_pipe`）：qs 与 activation 各
   两段 128-K 的 cp.async 轮转，首尾 stage peel，dequant + WGMMA 与下一段拷贝
   重叠。只在整 128-token tile、`out_dim % 64 == 0`、输出 block ≥128 且不是

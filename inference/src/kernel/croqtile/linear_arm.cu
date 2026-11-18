@@ -28,6 +28,7 @@
 #include "generated/q4_0_wgmma_5120_split4.cu"
 #include "generated/q4_0_wgmma_5120_split4_pipe.cu"
 #include "generated/q4_0_wgmma_5120_split8.cu"
+#include "generated/q4_0_wgmma_5120_split8_f16p_pipe.cu"
 #include "generated/q4_0_wgmma_6144.cu"
 #include "generated/q4_0_wgmma_6144_split4.cu"
 #include "generated/q4_0_wgmma_6144_split4_pipe.cu"
@@ -842,13 +843,15 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
 
     // The split rows whose store and combine dominate take f16 partials at the
     // full tile when the combine's float4 path applies: the 5120 rows (GDN z,
-    // GDN wqkv and MLP gate/up, 2-way split) and the 17408 Q4_0 down row
-    // (4-way split) store half the bytes and the combine reads half. The wq
-    // row, the Q4_1 split4 row and the other split rows keep f32 partials, and
-    // an epilogue outside the float4 combine keeps the matching f32 kernel.
+    // GDN wqkv and MLP gate/up, 2-way split), the 17408 Q4_0 down row (4-way)
+    // and the attention wk/wv pair (8-way) store half the bytes and the combine
+    // reads half. The wq row, the Q4_1 split4 row and the other split rows keep
+    // f32 partials, and an epilogue outside the float4 combine keeps the
+    // matching f32 kernel.
     const bool f16_partials =
         seq == kSplitSeq && float4_epilogue_route(seq, out_dim, epilogue) &&
-        ((splits == 2 && in_dim == 5120) || (splits == 4 && in_dim == 17408));
+        ((splits == 2 && in_dim == 5120) || (splits == 4 && in_dim == 17408) ||
+         (splits == 8 && in_dim == 5120));
 
     // The packed Q4_0 buffer is viewed as qs bytes and as f16 scale words; both
     // views alias the same model weight storage.
@@ -859,11 +862,25 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     if (splits > 0) {
         const dim3 sgrid(out_blocks, 1, splits);
         if (splits == 8) {
-            __choreo_device_q4_0_wgmma_5120_split8<<<sgrid, 128>>>(
-                wq, wd, act,
-                static_cast<float*>(workspace.partials),
-                static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
-                static_cast<unsigned>(kSplitSeq));
+            // The wk/wv pair takes the pipelined f16-partials split8 when the
+            // combine's float4 path applies; partial chunks keep the serial
+            // split8 kernel (they only pad the activation).
+            if (f16_partials) {
+                __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<
+                    sgrid, 128, kPipeRingShared>>>(
+                    wq, wd, act,
+                    static_cast<__half*>(workspace.partials),
+                    static_cast<unsigned>(in_dim),
+                    static_cast<unsigned>(out_dim),
+                    static_cast<unsigned>(kSplitSeq));
+            } else {
+                __choreo_device_q4_0_wgmma_5120_split8<<<sgrid, 128>>>(
+                    wq, wd, act,
+                    static_cast<float*>(workspace.partials),
+                    static_cast<unsigned>(in_dim),
+                    static_cast<unsigned>(out_dim),
+                    static_cast<unsigned>(kSplitSeq));
+            }
         } else if (in_dim == 5120) {
             // The z row is 96 output blocks x 2 splits = 192 blocks, the wide
             // wqkv row 160 x 2 = 320 and gate/up 272 x 2 = 544; all three take
