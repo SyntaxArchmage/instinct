@@ -9,22 +9,29 @@ namespace instinct::kernel::croqtile {
 // fragment kernel, Q5_K weights are staged to f16 once per call and run the
 // plain f16 GEMM. f32 activations in, f32 out to `y` [seq, out_dim]. The linear
 // epilogue (None, Residual, SiluMul, Sigmoid, SoftplusAffine) is folded into the
-// transpose/combine pass. Returns Unsupported for dtypes, shapes or devices the
-// arm does not cover, so the plan falls back to Default.
+// transpose/combine pass. A live `prepared_f16` (from a fused gate/up call)
+// replaces the Q4_0 activation quantize + stage with the arm's f16 tile; other
+// dtypes and dead handles stage as usual. Returns Unsupported for dtypes,
+// shapes or devices the arm does not cover, so the plan falls back to Default.
 cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                         int seq, int out_dim, int in_dim,
                         cuda::EpilogueArgs epilogue, float* y,
-                        const cuda::Q4Activation* prepared);
+                        const cuda::Q4Activation* prepared,
+                        const cuda::F16Activation* prepared_f16);
 
 // The fused MLP gate/up pair: gate_y = gate_weight * x and
 // up_y = (up_weight * x) * silu(gate_y), bitwise with the two linear_arm
 // calls. One activation staging and one paired combine replace the two calls'
 // staging and the up combine's re-read of the gate output. Only the plan's
 // exact Q4_0 17408x5120 b3 route fuses at seq 128; anything else returns
-// Unsupported so the caller falls back to the two bitwise calls.
+// Unsupported so the caller falls back to the two bitwise calls. `gate_y` may
+// be null (the fused route then skips the gate store); `swiglu` optionally
+// receives the f16 swiglu tile the down row can consume as a prepared
+// activation.
 cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
                             std::int32_t gate_type, std::int32_t up_type,
                             const float* x, int seq, int out_dim, int in_dim,
                             float* gate_y, float* up_y,
-                            const cuda::Q4Activation* prepared);
+                            const cuda::Q4Activation* prepared,
+                            cuda::F16Activation* swiglu);
 }  // namespace instinct::kernel::croqtile

@@ -42,15 +42,18 @@ namespace {
 // the largest routed shape and are then reused.
 struct Workspace {
     void* act = nullptr;
+    void* act_swiglu = nullptr;
     void* out = nullptr;
     void* partials = nullptr;
     void* partials_up = nullptr;
     void* weights = nullptr;
     std::size_t act_capacity = 0;
+    std::size_t act_swiglu_capacity = 0;
     std::size_t out_capacity = 0;
     std::size_t partial_capacity = 0;
     std::size_t partial_up_capacity = 0;
     std::size_t weights_capacity = 0;
+    std::uint64_t swiglu_generation = 0;
 };
 thread_local Workspace workspace;
 
@@ -414,18 +417,21 @@ __global__ void combine_epilogue_float4_kernel(const float* partials, float* dst
 }
 
 // The fused MLP gate/up pair's combine: two split-K partial sets reduced in
-// one pass that writes gate_y (the gate sum, the None epilogue's float4 store)
-// and up_y (the up sum times silu of the in-register gate value). The sums
-// take the same fixed split order and float4 lane shape as the separate
-// combine_epilogue_float4_kernel calls, and the up multiply is the same
-// silu_value expression float4_epilogue applies to its data tensor, so both
-// outputs are bitwise with the two single-row combines. Full 32x32 tiles only;
-// the fused route is 128x17408.
+// one pass that writes gate_y (the gate sum, the None epilogue's float4 store),
+// up_y (the up sum times silu of the in-register gate value) and optionally the
+// same swiglu values as an f16 [token, out] tile, which the MLP's down row
+// consumes as its prepared activation. The sums take the same fixed split order
+// and float4 lane shape as the separate combine_epilogue_float4_kernel calls,
+// and the up multiply is the same silu_value expression float4_epilogue applies
+// to its data tensor, so both f32 outputs are bitwise with the two single-row
+// combines. `gate_dst` and `f16_dst` may be null (a caller that only wants the
+// f16 handoff passes no gate buffer). Full 32x32 tiles only; the fused route is
+// 128x17408.
 __global__ void combine_gate_up_float4_kernel(const float* gate_partials,
                                               const float* up_partials,
                                               float* gate_dst, float* up_dst,
-                                              int rows, int partial_stride,
-                                              int splits) {
+                                              __half* f16_dst, int rows,
+                                              int partial_stride, int splits) {
     __shared__ float gate_tile[32][33];
     __shared__ float up_tile[32][33];
     const int sx = blockIdx.x * 32 + threadIdx.x * 4;
@@ -474,8 +480,19 @@ __global__ void combine_gate_up_float4_kernel(const float* gate_partials,
     up_result.y *= cuda::silu_value(gate_result.y);
     up_result.z *= cuda::silu_value(gate_result.z);
     up_result.w *= cuda::silu_value(gate_result.w);
-    store_float4_epilogue(gate_result, index, out, {}, gate_dst);
+    if (gate_dst != nullptr) {
+        store_float4_epilogue(gate_result, index, out, {}, gate_dst);
+    }
     *reinterpret_cast<float4*>(up_dst + index) = up_result;
+    if (f16_dst != nullptr) {
+        // The down row's act tile is [token, out] f16; the four lanes are one
+        // 8-byte store (index is a multiple of four).
+        alignas(8) __half staged[4] = {
+            __float2half(up_result.x), __float2half(up_result.y),
+            __float2half(up_result.z), __float2half(up_result.w)};
+        *reinterpret_cast<uint2*>(f16_dst + index) =
+            *reinterpret_cast<const uint2*>(staged);
+    }
 }
 
 // Split-K partials [splits, rows, cols] -> [cols, rows]: the sum goes in a
@@ -685,7 +702,8 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
 cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                          int seq, int out_dim, int in_dim,
                          cuda::EpilogueArgs epilogue, float* y,
-                         const cuda::Q4Activation* prepared) {
+                         const cuda::Q4Activation* prepared,
+                         const cuda::F16Activation* prepared_f16) {
     if (!cuda::valid_linear_args(weight, x, y, seq, out_dim, in_dim)) {
         return cuda::Status::Error;
     }
@@ -709,7 +727,19 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     }
     if (!wgmma_device()) return cuda::Status::Unsupported;
 
-    if (prepared == nullptr && !cuda::quantize_activation_q8(x, seq, in_dim)) {
+    // A live f16 handle from a fused gate/up call already carries this exact
+    // tile: it replaces the activation quantize + stage with the arm's own f16
+    // buffer. A dead or mismatched handle (seq/in_dim/generation) is ignored
+    // and the call stages from x as usual, so a stale handle is never used.
+    const bool f16_ready =
+        prepared_f16 != nullptr && prepared_f16->generation != 0 &&
+        prepared_f16->generation == workspace.swiglu_generation &&
+        prepared_f16->seq == seq && prepared_f16->in_dim == in_dim &&
+        static_cast<std::size_t>(seq) * in_dim * sizeof(__half) <=
+            workspace.act_swiglu_capacity;
+
+    if (!f16_ready && prepared == nullptr &&
+        !cuda::quantize_activation_q8(x, seq, in_dim)) {
         return cuda::Status::Error;
     }
     // Split-K geometry: the arm's per-block cost is one serial K loop, so a
@@ -729,7 +759,9 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         return cuda::Status::Error;
     }
 
-    stage_activation(seq, in_dim, splits > 0);
+    if (!f16_ready) stage_activation(seq, in_dim, splits > 0);
+    f16* act = f16_ready ? static_cast<f16*>(workspace.act_swiglu)
+                         : static_cast<f16*>(workspace.act);
 
     // The packed Q4_0 buffer is viewed as qs bytes and as f16 scale words; both
     // views alias the same model weight storage.
@@ -741,7 +773,7 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         const dim3 sgrid(out_blocks, 1, splits);
         if (splits == 8) {
             __choreo_device_q4_0_wgmma_5120_split8<<<sgrid, 128>>>(
-                wq, wd, static_cast<f16*>(workspace.act),
+                wq, wd, act,
                 static_cast<float*>(workspace.partials),
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(kSplitSeq));
@@ -756,7 +788,7 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                 if (wide_5120_split(in_dim, seq, out_dim)) {
                     __choreo_device_q4_0_wgmma_5120_split2_b3<<<
                         sgrid, 128, kPipeRingShared>>>(
-                        wq, wd, static_cast<f16*>(workspace.act),
+                        wq, wd, act,
                         static_cast<float*>(workspace.partials),
                         static_cast<unsigned>(in_dim),
                         static_cast<unsigned>(out_dim),
@@ -764,14 +796,14 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                 } else if (seq == kSplitSeq) {
                     __choreo_device_q4_0_wgmma_5120_split2_pipe<<<
                         sgrid, 128, kPipeRingShared>>>(
-                        wq, wd, static_cast<f16*>(workspace.act),
+                        wq, wd, act,
                         static_cast<float*>(workspace.partials),
                         static_cast<unsigned>(in_dim),
                         static_cast<unsigned>(out_dim),
                         static_cast<unsigned>(kSplitSeq));
                 } else {
                     __choreo_device_q4_0_wgmma_5120_split2<<<sgrid, 128>>>(
-                        wq, wd, static_cast<f16*>(workspace.act),
+                        wq, wd, act,
                         static_cast<float*>(workspace.partials),
                         static_cast<unsigned>(in_dim),
                         static_cast<unsigned>(out_dim),
@@ -780,14 +812,14 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
             } else if (seq == kSplitSeq) {
                 __choreo_device_q4_0_wgmma_5120_split4_pipe<<<
                     sgrid, 128, kPipeRingShared>>>(
-                    wq, wd, static_cast<f16*>(workspace.act),
+                    wq, wd, act,
                     static_cast<float*>(workspace.partials),
                     static_cast<unsigned>(in_dim),
                     static_cast<unsigned>(out_dim),
                     static_cast<unsigned>(kSplitSeq));
             } else {
                 __choreo_device_q4_0_wgmma_5120_split4<<<sgrid, 128>>>(
-                    wq, wd, static_cast<f16*>(workspace.act),
+                    wq, wd, act,
                     static_cast<float*>(workspace.partials),
                     static_cast<unsigned>(in_dim),
                     static_cast<unsigned>(out_dim),
@@ -801,14 +833,14 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
             if (seq == kSplitSeq) {
                 __choreo_device_q4_0_wgmma_6144_split4_pipe<<<
                     sgrid, 128, kPipeRingShared>>>(
-                    wq, wd, static_cast<f16*>(workspace.act),
+                    wq, wd, act,
                     static_cast<float*>(workspace.partials),
                     static_cast<unsigned>(in_dim),
                     static_cast<unsigned>(out_dim),
                     static_cast<unsigned>(kSplitSeq));
             } else {
                 __choreo_device_q4_0_wgmma_6144_split4<<<sgrid, 128>>>(
-                    wq, wd, static_cast<f16*>(workspace.act),
+                    wq, wd, act,
                     static_cast<float*>(workspace.partials),
                     static_cast<unsigned>(in_dim),
                     static_cast<unsigned>(out_dim),
@@ -822,13 +854,13 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
             // activation; they are not a full tile.
             __choreo_device_q4_0_wgmma_17408_split4_pipe<<<
                 sgrid, 128, kPipeRingShared>>>(
-                wq, wd, static_cast<f16*>(workspace.act),
+                wq, wd, act,
                 static_cast<float*>(workspace.partials),
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(kSplitSeq));
         } else {
             __choreo_device_q4_0_wgmma_17408_split4<<<sgrid, 128>>>(
-                wq, wd, static_cast<f16*>(workspace.act),
+                wq, wd, act,
                 static_cast<float*>(workspace.partials),
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(kSplitSeq));
@@ -848,24 +880,24 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
             // and the source-level ring repair.
             __choreo_device_q4_0_wgmma_5120_pipe<<<grid, 128,
                                                    kPipeRingShared>>>(
-                wq, wd, static_cast<f16*>(workspace.act),
+                wq, wd, act,
                 static_cast<float*>(workspace.out), static_cast<unsigned>(in_dim),
                 static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
         } else {
             __choreo_device_q4_0_wgmma_5120<<<grid, 128>>>(
-                wq, wd, static_cast<f16*>(workspace.act),
+                wq, wd, act,
                 static_cast<float*>(workspace.out),
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(seq));
         }
     } else if (in_dim == 6144) {
         __choreo_device_q4_0_wgmma_6144<<<grid, 128>>>(
-            wq, wd, static_cast<f16*>(workspace.act),
+            wq, wd, act,
             static_cast<float*>(workspace.out), static_cast<unsigned>(in_dim),
             static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
     } else {
         __choreo_device_q4_0_wgmma_17408<<<grid, 128>>>(
-            wq, wd, static_cast<f16*>(workspace.act),
+            wq, wd, act,
             static_cast<float*>(workspace.out), static_cast<unsigned>(in_dim),
             static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
     }
@@ -891,9 +923,10 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
                             std::int32_t gate_type, std::int32_t up_type,
                             const float* x, int seq, int out_dim, int in_dim,
                             float* gate_y, float* up_y,
-                            const cuda::Q4Activation* prepared) {
-    if (!cuda::valid_linear_args(gate_weight, x, gate_y, seq, out_dim, in_dim) ||
-        !cuda::valid_linear_args(up_weight, x, up_y, seq, out_dim, in_dim)) {
+                            const cuda::Q4Activation* prepared,
+                            cuda::F16Activation* swiglu) {
+    if (gate_weight == nullptr || up_weight == nullptr || x == nullptr ||
+        up_y == nullptr || seq <= 0 || out_dim <= 0 || in_dim <= 0) {
         return cuda::Status::Error;
     }
     // The fused route is the plan's exact gate/up shape: Q4_0 weights,
@@ -914,13 +947,20 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     constexpr int kSplits = 2;
     const std::size_t partial_bytes = static_cast<std::size_t>(kSplits) *
                                       out_dim * kSplitSeq * sizeof(float);
+    const std::size_t swiglu_bytes = swiglu != nullptr
+                                         ? static_cast<std::size_t>(kSplitSeq) *
+                                               out_dim * sizeof(__half)
+                                         : 0;
     if (!reserve(workspace.act, workspace.act_capacity,
                  static_cast<std::size_t>(kSplitSeq) * in_dim *
                      sizeof(__half)) ||
         !reserve(workspace.partials, workspace.partial_capacity,
                  partial_bytes) ||
         !reserve(workspace.partials_up, workspace.partial_up_capacity,
-                 partial_bytes)) {
+                 partial_bytes) ||
+        (swiglu != nullptr &&
+         !reserve(workspace.act_swiglu, workspace.act_swiglu_capacity,
+                  swiglu_bytes))) {
         return cuda::Status::Error;
     }
 
@@ -947,8 +987,18 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     const dim3 tgrid(seq / 32, out_dim / 32);
     combine_gate_up_float4_kernel<<<tgrid, dim3(8, 32)>>>(
         static_cast<const float*>(workspace.partials),
-        static_cast<const float*>(workspace.partials_up), gate_y, up_y, out_dim,
-        kSplitSeq, kSplits);
-    return cuda::finish_launch();
+        static_cast<const float*>(workspace.partials_up), gate_y, up_y,
+        swiglu != nullptr ? static_cast<__half*>(workspace.act_swiglu) : nullptr,
+        out_dim, kSplitSeq, kSplits);
+    const cuda::Status status = cuda::finish_launch();
+    if (status == cuda::Status::Ok && swiglu != nullptr) {
+        // The f16 tile is live for the next linear_residual on this thread; a
+        // newer fill (or any other arm call that does not touch the tile)
+        // cannot match this generation.
+        ++workspace.swiglu_generation;
+        *swiglu = cuda::F16Activation{seq, out_dim,
+                                      workspace.swiglu_generation};
+    }
+    return status;
 }
 }  // namespace instinct::kernel::croqtile

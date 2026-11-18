@@ -25,10 +25,10 @@ std::optional<DeviceMlpWeights> upload_mlp_weights(const Config& config,
                                                    std::string* error = nullptr);
 
 // Reusable device buffers for one MLP block. `reserve` grows for a larger seq
-// and keeps smaller calls valid.
+// and keeps smaller calls valid. The gate output is not materialized: the fused
+// gate/up entry hands its swiglu result to the down row as an f16 activation.
 struct DeviceMlpWorkspace {
     runtime::cuda::DeviceBuffer normed;
-    runtime::cuda::DeviceBuffer gate;
     runtime::cuda::DeviceBuffer up;
 
     bool reserve(int seq, int hidden, int ffn);

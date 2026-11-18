@@ -52,8 +52,7 @@ bool DeviceMlpWorkspace::reserve(int seq, int hidden, int ffn) {
         static_cast<std::size_t>(seq) * hidden * sizeof(float);
     const std::size_t ffn_bytes =
         static_cast<std::size_t>(seq) * ffn * sizeof(float);
-    return normed.reserve(hidden_bytes) && gate.reserve(ffn_bytes) &&
-           up.reserve(ffn_bytes);
+    return normed.reserve(hidden_bytes) && up.reserve(ffn_bytes);
 }
 
 kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weights,
@@ -66,7 +65,6 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
     const int ffn = static_cast<int>(config.feed_forward_length);
     if (!workspace->reserve(seq, hidden, ffn)) return kc::Status::Error;
     float* normed = static_cast<float*>(workspace->normed.data());
-    float* gate = static_cast<float*>(workspace->gate.data());
     float* up = static_cast<float*>(workspace->up.data());
 
     kc::DeferSync defer;
@@ -74,21 +72,24 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
     const bool q4_shared = weights.gate.type() == instinct::kernel::kTypeQ4_0 ||
                            weights.up.type() == instinct::kernel::kTypeQ4_0;
     kc::Q4Activation q4;
+    // The fused pair's swiglu reaches the down row as an f16 activation; gate
+    // is not materialized (the fused route computes silu in-register).
+    kc::F16Activation swiglu;
     const float* norm = static_cast<const float*>(weights.norm.data());
     kc::Status status = kc::rms_norm_q4(x, norm, seq, hidden, config.rms_epsilon,
                                        normed, q4_shared ? &q4 : nullptr);
     if (status == kc::Status::Ok) {
-        // One fused gate/up entry: gate_y and up = up_sum * silu(gate) are
-        // bitwise with the two calls, and the plan's route fuses the staging
-        // and combine. Other shapes/types fall back inside the entry.
+        // One fused gate/up entry: up = up_sum * silu(gate) is bitwise with the
+        // two calls, the plan's route fuses the staging and combine, and a
+        // non-fused call falls back inside the entry.
         status = kc::linear_gate_up(
             weights.gate.data(), weights.up.data(), weights.gate.type(),
-            weights.up.type(), normed, seq, ffn, hidden, gate, up,
-            q4_shared ? &q4 : nullptr);
+            weights.up.type(), normed, seq, ffn, hidden, /*gate_y=*/nullptr, up,
+            q4_shared ? &q4 : nullptr, &swiglu);
     }
     if (status == kc::Status::Ok) {
-        status = kc::linear_residual(weights.down.data(), weights.down.type(), up, seq,
-                                     hidden, ffn, x, out);
+        status = kc::linear_residual(weights.down.data(), weights.down.type(), up,
+                                     seq, hidden, ffn, x, out, &swiglu);
     }
     return defer.finish(status);
 }

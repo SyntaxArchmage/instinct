@@ -18,6 +18,19 @@ struct EpilogueArgs {
     const float* scale = nullptr;
 };
 
+// An f16 activation produced by a fused gate/up call and consumed by the next
+// linear (the MLP's down row). Like Q4Activation it identifies a thread-local
+// arm buffer rather than owning memory: a live handle carries the current arm
+// generation plus the tile's seq and width (the pair's out_dim, i.e. the
+// consumer's in_dim), and a newer fill invalidates it. The consumer ignores a
+// dead or mismatched handle and stages the activation from the f32 input as
+// usual, so a stale handle is never silently used.
+struct F16Activation {
+    int seq = 0;
+    int in_dim = 0;
+    std::uint64_t generation = 0;
+};
+
 // The generic linear argument contract shared by every entry and arm.
 bool valid_linear_args(const void* weight, const float* x, const float* y, int seq,
                        int out_dim, int in_dim);
@@ -70,18 +83,27 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
 // once and runs one paired combine (no re-read of gate_y), and both outputs are
 // bitwise with linear() + linear_silu_mul(); otherwise it falls back to those
 // two dispatches (still bitwise, including their stale-handle rejection).
+// `gate_y` may be null: the fused route then skips the gate store. `swiglu`
+// optionally receives an f16 handle to the swiglu output (filled only when the
+// fused route runs; the fallback leaves it empty), which linear_residual can
+// consume as a prepared activation.
 Status linear_gate_up(const void* gate_weight, const void* up_weight,
                       std::int32_t gate_type, std::int32_t up_type,
                       const float* x, int seq, int out_dim, int in_dim,
                       float* gate_y, float* up_y,
-                      const Q4Activation* prepared = nullptr);
+                      const Q4Activation* prepared = nullptr,
+                      F16Activation* swiglu = nullptr);
 
 // Fused epilogue: y = residual + weight * x, with residual [seq, out_dim].
 // Same type/alignment contract as linear. y may alias residual but not x;
 // saves a separate residual_add launch and pass over y in the block chains.
+// `prepared_f16` optionally names an f16 activation written by a fused
+// linear_gate_up call; a live, shape-matching handle replaces x's quantize +
+// stage, and any other handle is ignored (x is staged as usual).
 Status linear_residual(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim, const float* residual,
-                       float* y);
+                       float* y,
+                       const F16Activation* prepared_f16 = nullptr);
 
 // Fused epilogue: y = (weight * x) * silu(gate), with gate [seq, out_dim].
 // y may alias gate but not x.

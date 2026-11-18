@@ -968,6 +968,35 @@ void dispatch_pair_width(int width, Launch&& launch) {
     }
 }
 
+// The fused gate/up entry may be called without a gate buffer: the MLP consumes
+// only the f16 handoff, and the fused route skips the gate store. Its fallback
+// (non-arm builds, decode widths, non-Q4_0 types) still needs the gate tensor
+// for the SiluMul link, so this thread-local grow-only buffer fills in. Growth
+// doubles like the q8 workspace so a per-layer shape sequence reallocates
+// O(log max) times.
+struct GateScratch {
+    void* data = nullptr;
+    std::size_t capacity = 0;
+};
+thread_local GateScratch gate_scratch;
+
+float* reserve_gate_scratch(std::size_t bytes) {
+    if (bytes > gate_scratch.capacity) {
+        std::size_t capacity =
+            gate_scratch.capacity == 0 ? bytes : gate_scratch.capacity;
+        while (capacity < bytes) capacity *= 2;
+        if (gate_scratch.data != nullptr) (void)cudaFree(gate_scratch.data);
+        gate_scratch.data = nullptr;
+        gate_scratch.capacity = 0;
+        if (cudaMalloc(&gate_scratch.data, capacity) != cudaSuccess) {
+            gate_scratch.data = nullptr;
+            return nullptr;
+        }
+        gate_scratch.capacity = capacity;
+    }
+    return static_cast<float*>(gate_scratch.data);
+}
+
 bool valid_epilogue(const EpilogueArgs& epilogue) {
     switch (epilogue.kind) {
         case Epilogue::None:
@@ -984,7 +1013,8 @@ bool valid_epilogue(const EpilogueArgs& epilogue) {
 
 Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim, EpilogueArgs epilogue,
-                       float* y, const Q4Activation* prepared = nullptr) {
+                       float* y, const Q4Activation* prepared = nullptr,
+                       const F16Activation* prepared_f16 = nullptr) {
     if (!valid_epilogue(epilogue)) return Status::Error;
     if (!prepared_is_live(prepared, seq, in_dim)) return Status::Error;
 #if defined(INSTINCT_WITH_CROQTILE)
@@ -994,7 +1024,7 @@ Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
     if (arm == plan::Arm::CroqTileQ4Wgmma) {
         const Status status =
             croqtile::linear_arm(weight, w_type, x, seq, out_dim, in_dim,
-                                 epilogue, y, prepared);
+                                 epilogue, y, prepared, prepared_f16);
         // Unsupported means the arm does not cover this shape/device; fall
         // through to Default. Error is a real failure and must not be hidden.
         if (status != Status::Unsupported) {
@@ -1140,12 +1170,14 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
                       std::int32_t gate_type, std::int32_t up_type,
                       const float* x, int seq, int out_dim, int in_dim,
                       float* gate_y, float* up_y,
-                      const Q4Activation* prepared) {
+                      const Q4Activation* prepared, F16Activation* swiglu) {
     if (gate_weight == nullptr || up_weight == nullptr || x == nullptr ||
-        gate_y == nullptr || up_y == nullptr || seq <= 0 || out_dim <= 0 ||
-        in_dim <= 0) {
+        up_y == nullptr || seq <= 0 || out_dim <= 0 || in_dim <= 0) {
         return Status::Error;
     }
+    // Every non-fused path leaves the handoff empty, so a tile from an earlier
+    // call can never be consumed by the next linear.
+    if (swiglu != nullptr) *swiglu = F16Activation{};
 #if defined(INSTINCT_WITH_CROQTILE)
     // The fused route exists only while both rows are the plan's arm at this
     // seq; the arm itself checks the concrete b3 shape and returns Unsupported.
@@ -1161,7 +1193,7 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
     if (routed && prepared_is_live(prepared, seq, in_dim)) {
         const Status status = croqtile::linear_gate_up(
             gate_weight, up_weight, gate_type, up_type, x, seq, out_dim, in_dim,
-            gate_y, up_y, prepared);
+            gate_y, up_y, prepared, swiglu);
         if (status != Status::Unsupported) {
             // The fused call serves both plan rows; keep the per-row counters
             // aligned with the two dispatches it replaces.
@@ -1173,23 +1205,31 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
 #endif
     // Every other shape or type pair runs the two dispatches, so the entry is a
     // drop-in for the two calls (including their stale-handle and
-    // unsupported-type errors).
+    // unsupported-type errors). A null gate buffer (the fused caller only wants
+    // the handoff) uses the thread-local scratch for the SiluMul link.
+    float* gate = gate_y;
+    if (gate == nullptr) {
+        gate = reserve_gate_scratch(static_cast<std::size_t>(seq) * out_dim *
+                                    sizeof(float));
+        if (gate == nullptr) return Status::Error;
+    }
     Status status = dispatch_linear(gate_weight, gate_type, x, seq, out_dim,
-                                    in_dim, {}, gate_y, prepared);
+                                    in_dim, {}, gate, prepared);
     if (status != Status::Ok) return status;
     return dispatch_linear(up_weight, up_type, x, seq, out_dim, in_dim,
-                           {Epilogue::SiluMul, gate_y, nullptr, nullptr}, up_y,
+                           {Epilogue::SiluMul, gate, nullptr, nullptr}, up_y,
                            prepared);
 }
 
 Status linear_residual(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim, const float* residual,
-                       float* y) {
+                       float* y, const F16Activation* prepared_f16) {
     if (!valid_linear_args(weight, x, y, seq, out_dim, in_dim)) {
         return Status::Error;
     }
     return dispatch_linear(weight, w_type, x, seq, out_dim, in_dim,
-                           {Epilogue::Residual, residual, nullptr, nullptr}, y);
+                           {Epilogue::Residual, residual, nullptr, nullptr}, y,
+                           nullptr, prepared_f16);
 }
 
 Status linear_silu_mul(const void* weight, std::int32_t w_type, const float* x,

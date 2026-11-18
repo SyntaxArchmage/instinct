@@ -220,6 +220,26 @@ struct Key {
   prepared handle 与单次调用一样被拒。融合调用按两行记两次 arm invocation，
   `models.cuda_real_model` 的 prefill plan-routing 计数保持不变。pinned
   ctx-4096 median 1511.28 → 1520.92 / 1519.86 t/s（+0.64% / +0.57%，两次运行）。
+- 成对入口的 swiglu → down row 的 f16 seam：`kc::linear_gate_up` 的 `gate_y`
+  可为 null（fused route 跳过 gate store），并可填一个 `F16Activation`
+  out-handle；`croqtile::linear_gate_up` 在同一个 paired combine 里把 swiglu
+  额外写成 `[128, 17408]` 的 f16 tile（arm 的 thread-local grow-only buffer，
+  4.45 MB），每次成功填充 bump generation。`kc::linear_residual(...,
+  const F16Activation*)` 把 handle 透传给 `croqtile::linear_arm`：
+  generation/seq/in_dim 全匹配时直接用该 f16 tile 作为 activation、跳过
+  quantize + stage_activation（省掉 q8 往返 17.8 MB 与两次 launch），否则照旧
+  从 f32 staging——stale/mismatched handle 绝不被消费。模型
+  `swiglu_mlp_block` 因此不再分配 gate buffer：pair 传 `gate_y=nullptr` +
+  out-handle，down 把 handle 传回。实测 `test_cuda_linear`：fused pair 0.379 vs
+  two_calls 0.386 ms（f32 up 仍逐位）；down row staged 0.186 → f16 0.168 ms
+  （1.10×，-9.7%；相对 0.182 ms 的 plan baseline 为 -7.7%）；带 handle 的 down
+  行相对 Default 的 sentinel 是 max_abs_diff=45998 / max_abs=2.23e7
+  （rel 2.1e-3，仍在 5e-3 带内；test_kernel_plan 的注册行不传 handle，sentinel
+  保持 0.00243759）。stale/mismatched handle 被忽略，结果与无 handle 的 staged
+  路径逐位；fused fallback（非 Q4_0、partial chunk、非 CroqTile build）用
+  `linear.cu` 的 thread-local gate scratch 桥接 SiluMul 链并保持与两次 dispatch
+  的逐位性。pinned ctx-4096 median 1520.28 → 1532.98 / 1533.74 t/s
+  （+0.84% / +0.89%，两次运行）。
 - 6144 的 4-way split-K 行（attention wo）也有同构的 pipeline 变体
   （`q4_0_wgmma_6144_split4_pipe`）：GK=6144（`KH=3456`、`S9=1728`），每个
   block_k 24 个 K tile（12 个 pair），显式 act tile 下标与 5120 split4 相同，

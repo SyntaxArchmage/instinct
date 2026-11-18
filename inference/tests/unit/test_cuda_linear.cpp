@@ -1,6 +1,7 @@
 #include "kernel/cuda/linear.h"
 #include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/rms_norm.h"
+#include "kernel/plan.h"
 
 #include "cuda_fixture.h"
 #include "gguf_fixture.h"
@@ -798,6 +799,161 @@ void check_mlp_gate_up_pair() {
     std::printf("mlp gate/up pair stale handle rejected as the singles do\n");
 
 #if defined(INSTINCT_WITH_CROQTILE)
+    // Event timing for one call sequence: the public entries finish the launch
+    // per call, so defer the stream sync and let the window measure kernels.
+    auto time_calls = [&](auto&& run) {
+        for (int warmup = 0; warmup < 2; ++warmup) CHECK(run() == Status::Ok);
+        cudaEvent_t start;
+        cudaEvent_t stop;
+        CHECK(cudaEventCreate(&start) == cudaSuccess);
+        CHECK(cudaEventCreate(&stop) == cudaSuccess);
+        constexpr int kReps = 10;
+        {
+            instinct::kernel::cuda::DeferSync defer;
+            CHECK(cudaEventRecord(start) == cudaSuccess);
+            for (int rep = 0; rep < kReps; ++rep) CHECK(run() == Status::Ok);
+            CHECK(cudaEventRecord(stop) == cudaSuccess);
+            CHECK(cudaEventSynchronize(stop) == cudaSuccess);
+        }
+        float ms = 0.0f;
+        CHECK(cudaEventElapsedTime(&ms, start, stop) == cudaSuccess);
+        CHECK(cudaEventDestroy(start) == cudaSuccess);
+        CHECK(cudaEventDestroy(stop) == cudaSuccess);
+        return ms / kReps;
+    };
+
+    // (g) The deployed MLP chain: the pair runs with no gate buffer and fills
+    // the f16 swiglu handoff, and the down row consumes it as its prepared
+    // activation. The f32 up stays bitwise with the two routed calls; the down
+    // row (f16 tiles instead of the q8 round trip) stays inside the 5e-3 band
+    // of the Default dp4a path and prints its sentinel.
+    constexpr int kDownOut = 5120;  // hidden
+    const auto down_weight = instinct::test::q4_0_data(
+        static_cast<std::size_t>(kDownOut) * out_dim);
+    const auto residual = instinct::test::pattern(
+        static_cast<std::size_t>(seq) * kDownOut, 3, 5, 17);
+    const std::size_t down_bytes =
+        static_cast<std::size_t>(seq) * kDownOut * sizeof(float);
+    instinct::test::DeviceBuffer device_down;
+    instinct::test::DeviceBuffer device_residual;
+    instinct::test::DeviceBuffer down_default;
+    instinct::test::DeviceBuffer down_f16;
+    instinct::test::DeviceBuffer down_staged;
+    CHECK(device_down.allocate(down_weight.size()));
+    CHECK(device_down.upload(down_weight.data(), down_weight.size()));
+    CHECK(device_residual.allocate(residual.size() * sizeof(float)));
+    CHECK(device_residual.upload(residual.data(),
+                                 residual.size() * sizeof(float)));
+    CHECK(down_default.allocate(down_bytes));
+    CHECK(down_f16.allocate(down_bytes));
+    CHECK(down_staged.allocate(down_bytes));
+    const auto* down_ptr = static_cast<const void*>(device_down.data());
+    const auto* residual_ptr = static_cast<const float*>(device_residual.data());
+    auto* down_default_ptr = static_cast<float*>(down_default.data());
+    auto* down_f16_ptr = static_cast<float*>(down_f16.data());
+    auto* down_staged_ptr = static_cast<float*>(down_staged.data());
+
+    instinct::kernel::cuda::F16Activation swiglu;
+    instinct::kernel::cuda::Q4Activation live;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, seq, in_dim, 1e-5f,
+                                              normed, &live) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+              normed, seq, out_dim, in_dim, /*gate_y=*/nullptr, fused_up_ptr,
+              &live, &swiglu) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              gate_ptr, instinct::test::kQ4_0, normed, seq, out_dim, in_dim,
+              ref_gate_ptr, &live) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_silu_mul(
+              up_ptr, instinct::test::kQ4_0, normed, seq, out_dim, in_dim,
+              ref_gate_ptr, ref_up_ptr, &live) == Status::Ok);
+    {
+        std::vector<float> fused(static_cast<std::size_t>(seq) * out_dim);
+        std::vector<float> routed(fused.size());
+        CHECK(fused_up.download(fused.data(), y_bytes));
+        CHECK(ref_up.download(routed.data(), y_bytes));
+        const bool up_bitwise =
+            std::memcmp(fused.data(), routed.data(), y_bytes) == 0;
+        std::printf("mlp gate/up pair f16 handoff    up=%s\n",
+                    up_bitwise ? "bitwise" : "DIFF");
+        CHECK(up_bitwise);
+    }
+    CHECK(swiglu.seq == seq);
+    CHECK(swiglu.in_dim == out_dim);
+    CHECK(swiglu.generation != 0);
+
+    // The Default dp4a down row is the band reference; the arm's f16 path
+    // skips the q8 round trip the staged path pays. The no-handle call is the
+    // staged arm path, so its result is the stale-handle contract's reference.
+    instinct::kernel::plan::set_forced_arm(instinct::kernel::plan::Arm::Default);
+    CHECK(instinct::kernel::cuda::linear_residual(
+              down_ptr, instinct::test::kQ4_0, fused_up_ptr, seq, kDownOut,
+              out_dim, residual_ptr, down_default_ptr) == Status::Ok);
+    instinct::kernel::plan::clear_forced_arm();
+    CHECK(instinct::kernel::cuda::linear_residual(
+              down_ptr, instinct::test::kQ4_0, fused_up_ptr, seq, kDownOut,
+              out_dim, residual_ptr, down_f16_ptr, &swiglu) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_residual(
+              down_ptr, instinct::test::kQ4_0, fused_up_ptr, seq, kDownOut,
+              out_dim, residual_ptr, down_staged_ptr, nullptr) == Status::Ok);
+    {
+        std::vector<float> reference(static_cast<std::size_t>(seq) * kDownOut);
+        std::vector<float> f16(static_cast<std::size_t>(seq) * kDownOut);
+        std::vector<float> staged(reference.size());
+        CHECK(down_default.download(reference.data(), down_bytes));
+        CHECK(down_f16.download(f16.data(), down_bytes));
+        CHECK(down_staged.download(staged.data(), down_bytes));
+        double max_abs = 0.0;
+        for (float value : reference) {
+            max_abs = std::max(max_abs, static_cast<double>(std::fabs(value)));
+        }
+        const double diff = instinct::test::max_abs_diff(f16, reference);
+        std::printf(
+            "mlp down f16 handoff 128/5120/17408: max_abs_diff=%.6g "
+            "max_abs=%.6g\n",
+            diff, max_abs);
+        CHECK(diff <= 5e-3 * std::max(max_abs, 1.0));
+
+        // (h) A dead or shape-mismatched f16 handle is ignored: the row stages
+        // from the f32 input bitwise like the no-handle call, so a stale tile
+        // is never consumed.
+        instinct::kernel::cuda::F16Activation wrong = swiglu;
+        wrong.generation = 0;
+        CHECK(instinct::kernel::cuda::linear_residual(
+                  down_ptr, instinct::test::kQ4_0, fused_up_ptr, seq, kDownOut,
+                  out_dim, residual_ptr, down_f16_ptr, &wrong) == Status::Ok);
+        CHECK(down_f16.download(f16.data(), down_bytes));
+        CHECK(std::memcmp(f16.data(), staged.data(), down_bytes) == 0);
+        wrong = swiglu;
+        wrong.seq = seq / 2;
+        CHECK(instinct::kernel::cuda::linear_residual(
+                  down_ptr, instinct::test::kQ4_0, fused_up_ptr, seq, kDownOut,
+                  out_dim, residual_ptr, down_f16_ptr, &wrong) == Status::Ok);
+        CHECK(down_f16.download(f16.data(), down_bytes));
+        CHECK(std::memcmp(f16.data(), staged.data(), down_bytes) == 0);
+        std::printf("mlp down f16 handoff stale handle ignored (staged, "
+                    "bitwise)\n");
+    }
+
+    // The f16 handoff must remove the down row's quantize + stage round trip:
+    // time the consumed-handle row beside the staged (no-handle) row.
+    auto run_down_staged = [&]() {
+        return instinct::kernel::cuda::linear_residual(
+            down_ptr, instinct::test::kQ4_0, fused_up_ptr, seq, kDownOut, out_dim,
+            residual_ptr, down_staged_ptr, nullptr);
+    };
+    auto run_down_f16 = [&]() {
+        return instinct::kernel::cuda::linear_residual(
+            down_ptr, instinct::test::kQ4_0, fused_up_ptr, seq, kDownOut, out_dim,
+            residual_ptr, down_f16_ptr, &swiglu);
+    };
+    const double down_staged_ms = time_calls(run_down_staged);
+    const double down_f16_ms = time_calls(run_down_f16);
+    std::printf("mlp down row 128/5120/17408: staged=%.3f ms f16_handoff=%.3f "
+                "ms speedup=%.2fx\n",
+                down_staged_ms, down_f16_ms, down_staged_ms / down_f16_ms);
+    CHECK(down_f16_ms <= down_staged_ms * 0.95);
+
     // (f) Pair timing on the deployed shape with a live prepared handle: the
     // fused entry saves one staging, the gate re-read and one launch. Without
     // CroqTile the entry only runs the two dispatches, so there is nothing to
@@ -821,30 +977,8 @@ void check_mlp_gate_up_pair() {
             gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0, normed,
             seq, out_dim, in_dim, fused_gate_ptr, fused_up_ptr, &timed);
     };
-    auto time_pair = [&](auto&& run) {
-        for (int warmup = 0; warmup < 2; ++warmup) CHECK(run() == Status::Ok);
-        cudaEvent_t start;
-        cudaEvent_t stop;
-        CHECK(cudaEventCreate(&start) == cudaSuccess);
-        CHECK(cudaEventCreate(&stop) == cudaSuccess);
-        constexpr int kReps = 10;
-        {
-            // The public entries finish the launch per call; defer the stream
-            // sync so the event window measures kernels, not host round trips.
-            instinct::kernel::cuda::DeferSync defer;
-            CHECK(cudaEventRecord(start) == cudaSuccess);
-            for (int rep = 0; rep < kReps; ++rep) CHECK(run() == Status::Ok);
-            CHECK(cudaEventRecord(stop) == cudaSuccess);
-            CHECK(cudaEventSynchronize(stop) == cudaSuccess);
-        }
-        float ms = 0.0f;
-        CHECK(cudaEventElapsedTime(&ms, start, stop) == cudaSuccess);
-        CHECK(cudaEventDestroy(start) == cudaSuccess);
-        CHECK(cudaEventDestroy(stop) == cudaSuccess);
-        return ms / kReps;
-    };
-    const double two_ms = time_pair(run_two);
-    const double fused_ms = time_pair(run_fused);
+    const double two_ms = time_calls(run_two);
+    const double fused_ms = time_calls(run_fused);
     std::printf(
         "mlp gate/up pair 128/17408/5120: two_calls=%.3f ms fused=%.3f ms "
         "speedup=%.2fx\n",
