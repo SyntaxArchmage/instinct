@@ -189,6 +189,18 @@ struct Key {
   0.164 ms（bar 0.206/0.214/0.167/0.166）；gate 的 pass 本身约 12 → 7 µs；
   parity diff 仍精确为 0.00143623 / 0.00105；pinned ctx-4096 median
   1315.49 → 1331.75 t/s（+1.24%）。
+- split-K 的 combine-epilogue pass 也有 float4 版本：8×32 block，每个 split 一次
+  float4 load（partial stride 128，16 B 对齐）进四个独立累加器，累加顺序仍是固定
+  的 0..splits-1，padded 32×33 tile 转置后每线程用一次 float4 store 写 4 个连续
+  out row，epilogue 走与 transpose 共用的 `float4_epilogue`（Residual/SiluMul 的
+  data 也按 float4 读）。只对完整 32×32 tile 且路由的 kind 生效；partial chunk
+  （seq 56-113）与其余 kind 保持标量 kernel，逐元素求和顺序不变。注意：标量版的
+  global 访问本来就已经被硬件合并成 128 B transaction，所以这里的收益来自指令数
+  而非 transaction 数，pass 已接近带宽下限。实测 split 行：down 0.281 → 0.276、
+  z 0.105 → 0.102、wo 0.084 → 0.081、Q4_1 0.298 → 0.292、ssm_out 0.120 →
+  0.117 ms、prepared pair 0.083 ms；parity diff 全部精确不变（0.00243759 /
+  0.00178909 / 0.00180054 / 9.27246 / 0.00143623）；pinned ctx-4096 median
+  1332.39 → 1339.79 t/s（+0.56%，达到 +0.4% bar，低于 +0.8-1.5% 的预期）。
 - 生成代码里的 `f16` 必须用 `__USE_CUDA_TYPE__`（原生 `__half`）；若用
   `__USE_CUTE_TYPE__`（`cutlass::half_t`），dequant 的 f16 运算被编译成软件转换，
   SASS 指令数 5064 vs 2928，同样慢 3×。

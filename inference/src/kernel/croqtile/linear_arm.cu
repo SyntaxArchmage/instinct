@@ -213,6 +213,64 @@ __global__ void transpose_epilogue_kernel(const float* src, float* dst, int rows
     }
 }
 
+// Applies the routed elementwise epilogue to four consecutive destination
+// values. The math is store_epilogue's, with the epilogue data read as float4;
+// the unrouted kinds return false so the caller keeps the scalar per-element
+// path (and its SoftplusAffine bias/scale semantics).
+__device__ __forceinline__ bool float4_epilogue(float4& value, long index,
+                                                cuda::EpilogueArgs epilogue) {
+    switch (epilogue.kind) {
+        case cuda::Epilogue::None:
+            return true;
+        case cuda::Epilogue::Residual: {
+            const float4 data =
+                *reinterpret_cast<const float4*>(epilogue.data + index);
+            value.x += data.x;
+            value.y += data.y;
+            value.z += data.z;
+            value.w += data.w;
+            return true;
+        }
+        case cuda::Epilogue::SiluMul: {
+            const float4 data =
+                *reinterpret_cast<const float4*>(epilogue.data + index);
+            value.x *= cuda::silu_value(data.x);
+            value.y *= cuda::silu_value(data.y);
+            value.z *= cuda::silu_value(data.z);
+            value.w *= cuda::silu_value(data.w);
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+// Stores four consecutive destination values, applying float4_epilogue when the
+// kind is routed and falling back to store_epilogue's per-element path
+// otherwise (which keeps the SoftplusAffine bias/scale semantics).
+__device__ __forceinline__ void store_float4_epilogue(float4 value, long index,
+                                                      int out,
+                                                      cuda::EpilogueArgs epilogue,
+                                                      float* dst) {
+    if (float4_epilogue(value, index, epilogue)) {
+        *reinterpret_cast<float4*>(dst + index) = value;
+    } else {
+        cuda::store_epilogue(value.x, index + 0, out + 0, epilogue, dst);
+        cuda::store_epilogue(value.y, index + 1, out + 1, epilogue, dst);
+        cuda::store_epilogue(value.z, index + 2, out + 2, epilogue, dst);
+        cuda::store_epilogue(value.w, index + 3, out + 3, epilogue, dst);
+    }
+}
+
+// True when a transpose pass can use the float4 tiling: a full 32x32 tile (so
+// there are no masked tails) and a routed elementwise epilogue.
+bool float4_epilogue_route(int seq, int out_dim, cuda::EpilogueArgs epilogue) {
+    return seq % 32 == 0 && out_dim % 32 == 0 &&
+           (epilogue.kind == cuda::Epilogue::None ||
+            epilogue.kind == cuda::Epilogue::Residual ||
+            epilogue.kind == cuda::Epilogue::SiluMul);
+}
+
 // [rows, cols] -> [cols, rows] with the linear epilogue, float4 on both global
 // sides: an 8x32 block moves four consecutive tokens per thread on the load and
 // four consecutive out rows per thread on the store. The padded shared tile
@@ -241,35 +299,48 @@ __global__ void transpose_epilogue_float4_kernel(const float* src, float* dst,
     float v2 = tile[threadIdx.x * 4 + 2][threadIdx.y];
     float v3 = tile[threadIdx.x * 4 + 3][threadIdx.y];
     const long index = static_cast<long>(token) * rows + out;
-    switch (epilogue.kind) {
-        case cuda::Epilogue::None:
-            break;
-        case cuda::Epilogue::Residual: {
-            const float4 data =
-                *reinterpret_cast<const float4*>(epilogue.data + index);
-            v0 += data.x;
-            v1 += data.y;
-            v2 += data.z;
-            v3 += data.w;
-            break;
-        }
-        case cuda::Epilogue::SiluMul: {
-            const float4 data =
-                *reinterpret_cast<const float4*>(epilogue.data + index);
-            v0 *= cuda::silu_value(data.x);
-            v1 *= cuda::silu_value(data.y);
-            v2 *= cuda::silu_value(data.z);
-            v3 *= cuda::silu_value(data.w);
-            break;
-        }
-        default:
-            cuda::store_epilogue(v0, index + 0, out + 0, epilogue, dst);
-            cuda::store_epilogue(v1, index + 1, out + 1, epilogue, dst);
-            cuda::store_epilogue(v2, index + 2, out + 2, epilogue, dst);
-            cuda::store_epilogue(v3, index + 3, out + 3, epilogue, dst);
-            return;
+    store_float4_epilogue(make_float4(v0, v1, v2, v3), index, out, epilogue,
+                          dst);
+}
+
+// Split-K partials at float4 width: an 8x32 block loads four consecutive
+// tokens per thread for every split (partial stride 128, so the loads are
+// 16-byte aligned) into four independent accumulators in the same fixed split
+// order, transposes through the padded tile, and stores four consecutive out
+// rows per thread with the per-element epilogue. Only full 32x32 tiles with a
+// routed kind; partial chunks and other kinds keep the scalar kernel, whose
+// per-element sum order is identical.
+__global__ void combine_epilogue_float4_kernel(const float* partials, float* dst,
+                                               int rows, int cols,
+                                               int partial_stride, int splits,
+                                               cuda::EpilogueArgs epilogue) {
+    __shared__ float tile[32][33];
+    const int sx = blockIdx.x * 32 + threadIdx.x * 4;
+    const int sy = blockIdx.y * 32 + threadIdx.y;
+    float4 value = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int split = 0; split < splits; ++split) {
+        const float4 part = *reinterpret_cast<const float4*>(
+            partials +
+            (static_cast<long>(split) * rows + sy) * partial_stride + sx);
+        value.x += part.x;
+        value.y += part.y;
+        value.z += part.z;
+        value.w += part.w;
     }
-    *reinterpret_cast<float4*>(dst + index) = make_float4(v0, v1, v2, v3);
+    tile[threadIdx.y][threadIdx.x * 4 + 0] = value.x;
+    tile[threadIdx.y][threadIdx.x * 4 + 1] = value.y;
+    tile[threadIdx.y][threadIdx.x * 4 + 2] = value.z;
+    tile[threadIdx.y][threadIdx.x * 4 + 3] = value.w;
+    __syncthreads();
+    const int token = blockIdx.x * 32 + threadIdx.y;
+    const int out = blockIdx.y * 32 + threadIdx.x * 4;
+    float4 result = make_float4(
+        tile[threadIdx.x * 4 + 0][threadIdx.y],
+        tile[threadIdx.x * 4 + 1][threadIdx.y],
+        tile[threadIdx.x * 4 + 2][threadIdx.y],
+        tile[threadIdx.x * 4 + 3][threadIdx.y]);
+    const long index = static_cast<long>(token) * rows + out;
+    store_float4_epilogue(result, index, out, epilogue, dst);
 }
 
 // Split-K partials [splits, rows, cols] -> [cols, rows]: the sum goes in a
@@ -317,10 +388,17 @@ void stage_activation(int seq, int in_dim, bool pad_to_split) {
 // Q4_0 and Q5_K paths.
 void combine_to_output(int seq, int out_dim, int splits,
                        cuda::EpilogueArgs epilogue, float* y) {
-    const dim3 tgrid((seq + 31) / 32, (out_dim + 31) / 32);
-    combine_epilogue_kernel<<<tgrid, dim3(32, 32)>>>(
-        static_cast<const float*>(workspace.partials), y, out_dim, seq, kSplitSeq,
-        splits, epilogue);
+    if (float4_epilogue_route(seq, out_dim, epilogue)) {
+        const dim3 tgrid(seq / 32, out_dim / 32);
+        combine_epilogue_float4_kernel<<<tgrid, dim3(8, 32)>>>(
+            static_cast<const float*>(workspace.partials), y, out_dim, seq,
+            kSplitSeq, splits, epilogue);
+    } else {
+        const dim3 tgrid((seq + 31) / 32, (out_dim + 31) / 32);
+        combine_epilogue_kernel<<<tgrid, dim3(32, 32)>>>(
+            static_cast<const float*>(workspace.partials), y, out_dim, seq,
+            kSplitSeq, splits, epilogue);
+    }
 }
 
 bool wgmma_device() {
@@ -629,12 +707,7 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     // Full 32x32 tiles with the routed elementwise epilogues take the float4
     // transpose; partial chunks (shared-end rows) and unrouted kinds keep the
     // scalar kernel.
-    const bool vector_transpose =
-        seq % 32 == 0 && out_dim % 32 == 0 &&
-        (epilogue.kind == cuda::Epilogue::None ||
-         epilogue.kind == cuda::Epilogue::Residual ||
-         epilogue.kind == cuda::Epilogue::SiluMul);
-    if (vector_transpose) {
+    if (float4_epilogue_route(seq, out_dim, epilogue)) {
         const dim3 tgrid(seq / 32, out_dim / 32);
         transpose_epilogue_float4_kernel<<<tgrid, dim3(8, 32)>>>(
             static_cast<const float*>(workspace.out), y, out_dim, seq,
