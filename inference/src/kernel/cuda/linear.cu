@@ -1128,6 +1128,22 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
         plan::lookup({plan::Op::Linear, kTypeQ4_0, seq, out_dim, in_dim,
                       static_cast<std::int32_t>(Epilogue::None)}) ==
         plan::Arm::CroqTileQ4Wgmma;
+    // When the plan routes both rows to the CroqTile arm, the fused pair entry
+    // stages the shared activation once and runs one paired combine; it is
+    // bitwise with the two arm calls and returns Unsupported for any shape it
+    // does not cover, which falls through to the two dispatches.
+    if (plan_pair && type0 == kTypeQ4_0 && type1 == kTypeQ4_0 && reusable) {
+        const Status status = croqtile::linear_pair(
+            weight0, weight1, type0, type1, x, seq, out_dim, in_dim, y0, y1,
+            prepared);
+        if (status != Status::Unsupported) {
+            // The fused call serves both plan rows; keep the per-row counters
+            // aligned with the two dispatches it replaces.
+            plan::note(plan::Arm::CroqTileQ4Wgmma);
+            plan::note(plan::Arm::CroqTileQ4Wgmma);
+            return status;
+        }
+    }
 #endif
     if (!plan_pair && type0 == kTypeQ4_0 && type1 == kTypeQ4_0 &&
         seq <= kMaxSeqChunk && in_dim % Q4_0Block::kSize == 0 && reusable) {

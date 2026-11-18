@@ -148,6 +148,19 @@ struct Key {
   0.023 vs 0.033-0.034 ms（1.43-1.45×）。f16p pipe vs serial 在 1024×5120 的
   seq 128 与 60-token tail 上逐位一致。pinned ctx-4096 median 1565.31 →
   1574.44 / 1573.93 t/s（+0.58% / +0.55%，两次运行）。
+- wk/wv pair 的 plan path 也改成 fused 入口（`croqtile::linear_pair`，
+  由 `kc::linear_pair` 在两侧都命中 arm、类型都是 Q4_0、prepared handle live
+  且形状是 1024×5120/seq128 时调用）：stage 一次 prepared activation、把两条
+  `q4_0_wgmma_5120_split8_f16p_pipe` 发到两个 `[8, 1024, 128]` f16 partials，
+  再跑一个 paired None-epilogue combine（同一固定 split 序、同一 float4 lane
+  形状与 plain store，所以两路输出与两次 arm 调用**逐位**相同）。其它 shape
+  （非 arm key、partial chunk、非 Q4_0 类型对、stale handle）返回 Unsupported
+  并回退两次 dispatch，行为与之前完全一致；fused 调用按两行记两次 arm
+  invocation，模型的 per-row 计数不变。实测 prepared pair 行 0.059 → 0.054 ms
+  （-8.5%，bar 0.056），pair sentinel 保持 0.0167313；fused-vs-两次调用在
+  batch 128 的 prepared 与现场 quantize 两例、以及其它宽度上全部逐位。
+  pinned ctx-4096 median 1568.84 → 1575.75 / 1575.58 t/s（+0.44% / +0.43%，
+  两次运行）。
 - 5120 的宽行另有 pipeline 变体（`q4_0_wgmma_5120_pipe`）：qs 与 activation 各
   两段 128-K 的 cp.async 轮转，首尾 stage peel，dequant + WGMMA 与下一段拷贝
   重叠。只在整 128-token tile、`out_dim % 64 == 0`、输出 block ≥128 且不是
