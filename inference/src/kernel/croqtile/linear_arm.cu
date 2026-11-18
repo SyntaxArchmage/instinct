@@ -111,23 +111,63 @@ bool ensure_workspace(int seq, int out_dim, int in_dim, int splits) {
     return reserve(workspace.out, workspace.out_capacity, out_bytes);
 }
 
-// q8 workspace (lane-major 32-value blocks) -> f16 activations. The block
-// geometry and lane-major offset come from the shared q8_workspace helpers.
-// Rows past `valid` are zeroed: split arms stage a full 128-token tile.
+// q8 workspace (lane-major 32-value blocks) -> f16 activations, eight
+// consecutive values per thread. An 8-aligned chunk always spans exactly two
+// 4-value lane words of the same 32-value block, so one thread loads the
+// block's scale once, reads the two lane-major 4-byte words, applies the same
+// float scale * int8 expression and __float2half conversion per value, and
+// writes one 16-byte store. The lane offsets come from the shared q8_workspace
+// helpers. Rows past `valid` are zeroed in 16-byte stores (every routed in_dim
+// is a multiple of eight, so `valid` stays 8-aligned); the masked tail keeps
+// any other element count correct.
 __global__ void q8_to_f16_kernel(const std::int8_t* values, const float* scales,
                                  __half* out, long elements, long valid) {
-    const long e = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (e >= elements) return;
-    if (e >= valid) {
-        out[e] = __float2half(0.0f);
-        return;
+    const long e =
+        (static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+    if (e + 7 < elements) {
+        if (e >= valid) {
+            *reinterpret_cast<uint4*>(out + e) = make_uint4(0, 0, 0, 0);
+            return;
+        }
+        const long block = e / cuda::kQ8BlockValues;
+        const int within = static_cast<int>(e - block * cuda::kQ8BlockValues);
+        const int group = within >> 2;
+        const std::int8_t* base =
+            values + block * cuda::kQ8BlockValues;
+        const int low = *reinterpret_cast<const int*>(
+            base + cuda::q8_group_offset(group));
+        const int high = *reinterpret_cast<const int*>(
+            base + cuda::q8_group_offset(group + 1));
+        const float scale = scales[block];
+        alignas(16) __half staged[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const std::int8_t v0 =
+                static_cast<std::int8_t>((low >> (8 * i)) & 0xFF);
+            const std::int8_t v1 =
+                static_cast<std::int8_t>((high >> (8 * i)) & 0xFF);
+            staged[i] = __float2half(scale * static_cast<float>(v0));
+            staged[4 + i] = __float2half(scale * static_cast<float>(v1));
+        }
+        *reinterpret_cast<uint4*>(out + e) =
+            *reinterpret_cast<const uint4*>(staged);
+    } else if (e < elements) {
+        for (long i = e; i < elements; ++i) {
+            if (i >= valid) {
+                out[i] = __float2half(0.0f);
+                continue;
+            }
+            const long block = i / cuda::kQ8BlockValues;
+            const int within =
+                static_cast<int>(i - block * cuda::kQ8BlockValues);
+            const int offset =
+                cuda::q8_group_offset(within >> 2) + (within & 3);
+            out[i] = __float2half(
+                scales[block] *
+                static_cast<float>(
+                    values[block * cuda::kQ8BlockValues + offset]));
+        }
     }
-    const long block = e / cuda::kQ8BlockValues;
-    const int within = static_cast<int>(e - block * cuda::kQ8BlockValues);
-    const int offset = cuda::q8_group_offset(within >> 2) + (within & 3);
-    out[e] = __float2half(
-        scales[block] *
-        static_cast<float>(values[block * cuda::kQ8BlockValues + offset]));
 }
 
 // Packed Q5_K [out_dim, in_dim] -> f16, eight consecutive values per thread.
@@ -378,7 +418,8 @@ void stage_activation(int seq, int in_dim, bool pad_to_split) {
     const long elements =
         static_cast<long>(pad_to_split ? kSplitSeq : seq) * in_dim;
     constexpr int kThreads = 256;
-    const long blocks = (elements + kThreads - 1) / kThreads;
+    const long chunks = (elements + 7) / 8;
+    const long blocks = (chunks + kThreads - 1) / kThreads;
     q8_to_f16_kernel<<<blocks, kThreads>>>(
         cuda::q8_workspace.values, cuda::q8_workspace.scales,
         static_cast<__half*>(workspace.act), elements, valid);

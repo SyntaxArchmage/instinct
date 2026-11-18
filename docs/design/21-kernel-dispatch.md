@@ -208,6 +208,15 @@ struct Key {
   kernel 写入 f16 `[seq, in_dim]`，再跑 WGMMA。v1 的 f16/中间输出用 thread-local
   grow-only scratch（约 12.75 MiB/thread），与 08 §6 的「op 内不分配」例外不一致；
   后续并入 q8 workspace 或改为 caller workspace（见 OPEN）。
+- q8→f16 dequant 按 8 个连续值/线程向量化：8 对齐的 chunk 恰好跨同一 32-value
+  block 的两个 4-value lane word，所以每线程只取一次 block scale、两次 4-byte
+  lane-major 读，逐值保持原来的 `scale * int8` 浮点表达式与 `__float2half`，最后
+  一个 16-byte store；`e8 >= valid` 的补零也走 16-byte store（所有路由的 in_dim
+  都是 8 的倍数，valid 保持 8 对齐），非 8 倍数走标量 tail。dequant 是纯 reformat，
+  所有 parity 哨兵必须逐位不变：gate/wq/wqkv 0.00143623、up 0.00105、down
+  0.00243759、wo 0.00178909、Q4_1 0.00180054、ssm_out 9.27246、pair 0.00143623
+  均精确不变。实测各 arm 行省约 1 µs/call，pinned ctx-4096 median
+  1340.41 → 1348.15 t/s（+0.58%，高于 +0.2% bar 与 +0.25-0.4% 预期）。
 - seq 区间：每行的下界是实测 crossover（当前 56-113），decode 与低于下界的 seq 留
   default。partial chunk 走 split arm 时 activation 按 128-token tile 补齐（尾部
   置零）、partials 按 128 列分配，combine 只读前 `seq` 列，因此 tail chunk 的代价
