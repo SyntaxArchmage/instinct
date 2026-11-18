@@ -179,6 +179,16 @@ struct Key {
   对比 `[4, out_dim, 128]` partials。
 - epilogue（None / Residual / SiluMul / Sigmoid / SoftplusAffine）折进 transpose
   kernel，不增加一次 pass；语义与 `linear.cu` 的 `store_epilogue` 一致。
+- unsplit 行的 transpose-epilogue pass 走 float4 版本：8×32 block、padded
+  32×33 shared tile，load 侧每线程搬 4 个连续 token（float4），store 侧每线程
+  搬 4 个连续 out row（float4，按 store_epilogue 的逐元素语义应用 epilogue；
+  Residual/SiluMul 的 data 也按 float4 读）。只对完整 32×32 tile 且路由的
+  None/Residual/SiluMul 生效；partial chunk（seq 56-113）与其余 epilogue kind
+  保持原 32×32 标量 kernel，标量路径的逐元素公式不变。实测 unsplit 行：
+  gate 0.212 → 0.205、up 0.221 → 0.209、wq 0.170 → 0.165、wqkv 0.169 →
+  0.164 ms（bar 0.206/0.214/0.167/0.166）；gate 的 pass 本身约 12 → 7 µs；
+  parity diff 仍精确为 0.00143623 / 0.00105；pinned ctx-4096 median
+  1315.49 → 1331.75 t/s（+1.24%）。
 - 生成代码里的 `f16` 必须用 `__USE_CUDA_TYPE__`（原生 `__half`）；若用
   `__USE_CUTE_TYPE__`（`cutlass::half_t`），dequant 的 f16 运算被编译成软件转换，
   SASS 指令数 5064 vs 2928，同样慢 3×。

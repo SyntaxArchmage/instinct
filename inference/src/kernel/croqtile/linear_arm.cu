@@ -213,6 +213,65 @@ __global__ void transpose_epilogue_kernel(const float* src, float* dst, int rows
     }
 }
 
+// [rows, cols] -> [cols, rows] with the linear epilogue, float4 on both global
+// sides: an 8x32 block moves four consecutive tokens per thread on the load and
+// four consecutive out rows per thread on the store. The padded shared tile
+// keeps both phases bank-conflict free. The elementwise math and the epilogue
+// data reads are exactly those of store_epilogue; only the access width changes.
+// Full 32x32 tiles with the routed epilogue kinds only: partial tiles and the
+// unrouted kinds keep the scalar kernel below. The default branch still calls
+// store_epilogue per element so a misrouted kind cannot change semantics.
+__global__ void transpose_epilogue_float4_kernel(const float* src, float* dst,
+                                                 int rows, int cols,
+                                                 cuda::EpilogueArgs epilogue) {
+    __shared__ float tile[32][33];
+    const int sx = blockIdx.x * 32 + threadIdx.x * 4;
+    const int sy = blockIdx.y * 32 + threadIdx.y;
+    const float4 values = *reinterpret_cast<const float4*>(
+        src + static_cast<long>(sy) * cols + sx);
+    tile[threadIdx.y][threadIdx.x * 4 + 0] = values.x;
+    tile[threadIdx.y][threadIdx.x * 4 + 1] = values.y;
+    tile[threadIdx.y][threadIdx.x * 4 + 2] = values.z;
+    tile[threadIdx.y][threadIdx.x * 4 + 3] = values.w;
+    __syncthreads();
+    const int token = blockIdx.x * 32 + threadIdx.y;
+    const int out = blockIdx.y * 32 + threadIdx.x * 4;
+    float v0 = tile[threadIdx.x * 4 + 0][threadIdx.y];
+    float v1 = tile[threadIdx.x * 4 + 1][threadIdx.y];
+    float v2 = tile[threadIdx.x * 4 + 2][threadIdx.y];
+    float v3 = tile[threadIdx.x * 4 + 3][threadIdx.y];
+    const long index = static_cast<long>(token) * rows + out;
+    switch (epilogue.kind) {
+        case cuda::Epilogue::None:
+            break;
+        case cuda::Epilogue::Residual: {
+            const float4 data =
+                *reinterpret_cast<const float4*>(epilogue.data + index);
+            v0 += data.x;
+            v1 += data.y;
+            v2 += data.z;
+            v3 += data.w;
+            break;
+        }
+        case cuda::Epilogue::SiluMul: {
+            const float4 data =
+                *reinterpret_cast<const float4*>(epilogue.data + index);
+            v0 *= cuda::silu_value(data.x);
+            v1 *= cuda::silu_value(data.y);
+            v2 *= cuda::silu_value(data.z);
+            v3 *= cuda::silu_value(data.w);
+            break;
+        }
+        default:
+            cuda::store_epilogue(v0, index + 0, out + 0, epilogue, dst);
+            cuda::store_epilogue(v1, index + 1, out + 1, epilogue, dst);
+            cuda::store_epilogue(v2, index + 2, out + 2, epilogue, dst);
+            cuda::store_epilogue(v3, index + 3, out + 3, epilogue, dst);
+            return;
+    }
+    *reinterpret_cast<float4*>(dst + index) = make_float4(v0, v1, v2, v3);
+}
+
 // Split-K partials [splits, rows, cols] -> [cols, rows]: the sum goes in a
 // fixed split order, so repeated calls are bitwise identical, and the transpose
 // plus epilogue is the same store the unsplit path's transpose uses.
@@ -567,9 +626,25 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
             static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
     }
 
-    const dim3 tgrid((seq + 31) / 32, (out_dim + 31) / 32);
-    transpose_epilogue_kernel<<<tgrid, dim3(32, 32)>>>(
-        static_cast<const float*>(workspace.out), y, out_dim, seq, epilogue);
+    // Full 32x32 tiles with the routed elementwise epilogues take the float4
+    // transpose; partial chunks (shared-end rows) and unrouted kinds keep the
+    // scalar kernel.
+    const bool vector_transpose =
+        seq % 32 == 0 && out_dim % 32 == 0 &&
+        (epilogue.kind == cuda::Epilogue::None ||
+         epilogue.kind == cuda::Epilogue::Residual ||
+         epilogue.kind == cuda::Epilogue::SiluMul);
+    if (vector_transpose) {
+        const dim3 tgrid(seq / 32, out_dim / 32);
+        transpose_epilogue_float4_kernel<<<tgrid, dim3(8, 32)>>>(
+            static_cast<const float*>(workspace.out), y, out_dim, seq,
+            epilogue);
+    } else {
+        const dim3 tgrid((seq + 31) / 32, (out_dim + 31) / 32);
+        transpose_epilogue_kernel<<<tgrid, dim3(32, 32)>>>(
+            static_cast<const float*>(workspace.out), y, out_dim, seq,
+            epilogue);
+    }
     return cuda::finish_launch();
 }
 }  // namespace instinct::kernel::croqtile
