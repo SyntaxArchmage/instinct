@@ -118,9 +118,9 @@ struct Key {
   退化成标量拷贝，实测慢 3×。5120 覆盖 gate/up 以及 attention wq、GDN wqkv/z；
   6144 覆盖 attention wo（5120×6144）；17408 覆盖 down；其他 in_dim 返回 Unsupported。
 - split-K：输出 CTA 数 < 128 的行（down、z、wo、wk/wv pair）用对应 in_dim 的
-  `*_split4.co` / `*_split2.co` 变体（5120/6144 四路、Q4_0 17408 四路、
-  Q4_1 17408 两路）；wk/wv pair 只有 16 个输出 CTA，5120 另带一个 8 路变体
-  （`q4_0_wgmma_5120_split8.co`）把 128 个 block 填进机器。split 是 grid 的
+  `*_split4.co` / `*_split2.co` 变体（5120、6144 与 17408 的生产路由均为四路，
+  17408 的 2-way 变体留作测试参照）；wk/wv pair 只有 16 个输出 CTA，5120 另带一个
+  8 路变体（`q4_0_wgmma_5120_split8.co`）把 128 个 block 填进机器。split 是 grid 的
   第三维，每个 block 只扫自己的 K tile
   区间，结果写入 `[splits, out_dim, seq]` 的 f32 partials；combine pass 按固定
   顺序求和、转置并应用 epilogue，替代原来的 transpose pass，因此重复调用逐位
@@ -275,25 +275,27 @@ struct Key {
   5120×6144 的 seq 128 与 60-token padded tail 上逐位对比 `[4, out_dim, 128]`
   partials。
 - Q4_1：block 是 Q4_0 布局加一个 per-block min（20 B：`d`、`m`、16 B nibbles），
-  因此不需要权重拷贝：`q4_1_wgmma_17408_split2.co` 用三个 view（qs 的 u8、`d` 和
+  因此不需要权重拷贝：`q4_1_wgmma_17408_split4.co` 用三个 view（qs 的 u8、`d` 和
   `m` 各一个 f16，`m` 比 `d` 晚一个 word）直接在 fragment 里算 `d*q + m`，走与
-  Q4_0 相同的 2-way split + combine pass。实测 8 个 Q4_1 ffn_down（5120×17408
-  Residual）：0.372 ms vs dp4a 1.178 ms（3.16×），parity rel 3.4e-5；Q4_1 的 dp4a
-  tile 要为每个 block 付 min 项，所以 baseline 比 Q4_0 down 的 0.775 ms 慢，但两个
-  格式的 arm 时间是同一档（0.372/0.377 ms）。
-- Q4_1 的 2-way split 行也有 pipeline 变体（`q4_1_wgmma_17408_split2_pipe`）：
+  Q4_0 相同的 4-way split + combine pass。实测 8 个 Q4_1 ffn_down（5120×17408
+  Residual）：0.196 ms vs dp4a 1.176 ms（6.00×），parity rel 3.4e-5；Q4_1 的 dp4a
+  tile 要为每个 block 付 min 项，所以 baseline 比 Q4_0 down 的 0.771 ms 慢。
+- Q4_1 的 split 行也有 pipeline 变体（`q4_1_wgmma_17408_split4_pipe`）：
   与 Q4_0 的 split-K pipeline 相同的 peeled 两段轮转，只是 qs stage 按 20 B
-  block 变成每行
-  80 B（第一 tile 的 qs 从 byte 4 起，第二 tile 从 byte 40 起），fragment 里仍
-  用 `wd * q + wm`、`wm` 比 `wd` 晚一个 word，输出仍是固定顺序的
-  `[2, out_dim, tokens]` partials。只在 Q4_1、`in_dim=17408`、`splits=2`、
-  `seq=128` 的整 tile 路由；partial chunk 与该行的 seq 下界保持 serial split2。
-  ring repair 相同（`32+127`）。不加 launch bound：185 registers / 2 block per
-  SM，160 个 block 已是一波，实测比 168-register 的 3-block 版本略快
-  （0.265 vs 0.268 ms kernel-only）。实测 Q4_1 down 行 seq=128：0.298 ms
-  （原 0.368，bar 0.351），seq=56 端 0.364 ms 不变，parity diff 0.00180054
-  不变。`test_croqtile_pipe` 在 5120×17408 的 seq 128 与 60-token padded tail
-  上逐位对比 `[2, out_dim, 128]` partials。
+  block 变成每行 80 B（第一 tile 的 qs 从 byte 4 起，第二 tile 从 byte 40 起），
+  fragment 里仍用 `wd * q + wm`、`wm` 比 `wd` 晚一个 word，输出仍是固定顺序的
+  `[4, out_dim, tokens]` partials。只在 Q4_1、`in_dim=17408`、`splits=4`、
+  `seq=128` 的整 tile 路由；partial chunk 保持 serial split4。ring repair 相同
+  （`32+127`）。这个 kernel 也加 `__launch_bounds__(128, 3)`：natural 185
+  registers 已赢 2-way（0.248 vs 0.272 ms kernel-only），但 80 block/split ×
+  4 = 320 个 block 在 2 block/SM 下仍是两波；168-register 的 3-block bound 把
+  320 block 放进一波，0.171 vs 0.269 ms（1.57×）。实测 Q4_1 down 行 seq=128：
+  0.295 → 0.196-0.198 ms（-33%，dp4a 1.18），partial 端保持 serial split4，
+  parity diff 0.00180054 不变。`test_croqtile_pipe` 在 5120×17408 的 seq 128 与
+  60-token padded tail 上逐位对比 `[4, out_dim, 128]` partials，并在 route case
+  里钉住 Q4_1 的 4-way pipe ≤ 2-way pipe / 1.05；2-way 的 serial/pipe 仍保留为
+  该 case 的参照并被逐位校验。pinned ctx-4096 median 1435.91 →
+  1446.24 / 1446.32 t/s（+0.72%，两次运行）。
 
 ### 7. 目录
 

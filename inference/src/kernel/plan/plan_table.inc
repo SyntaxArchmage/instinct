@@ -44,7 +44,7 @@ PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 1024, 5120, kEpilogueNone,
 // quantizes the staged weights to int8, so parity is not tighter); exact 128.
 PLAN_ROW(Op::Linear, kTypeQ5_K, 128, 128, 5120, 6144, kEpilogueResidual,
          Arm::CroqTileQ4Wgmma)
-// 5120x17408 ffn_down on the 8 Q4_1 blocks; in-fragment d*q + m, 2-way
-// split-K: 0.372 ms vs dp4a 1.178 ms (3.16x), rel 3.4e-5; exact seq 128.
+// 5120x17408 ffn_down on the 8 Q4_1 blocks; in-fragment d*q + m, 4-way
+// split-K: 0.196 ms vs dp4a 1.176 ms (6.00x), rel 3.4e-5; exact seq 128.
 PLAN_ROW(Op::Linear, kTypeQ4_1, 128, 128, 5120, 17408, kEpilogueResidual,
          Arm::CroqTileQ4Wgmma)

@@ -16,8 +16,8 @@
 #include "generated/q4_0_wgmma_17408.cu"
 #include "generated/q4_0_wgmma_17408_split4.cu"
 #include "generated/q4_0_wgmma_17408_split4_pipe.cu"
-#include "generated/q4_1_wgmma_17408_split2.cu"
-#include "generated/q4_1_wgmma_17408_split2_pipe.cu"
+#include "generated/q4_1_wgmma_17408_split4.cu"
+#include "generated/q4_1_wgmma_17408_split4_pipe.cu"
 #include "generated/q4_0_wgmma_5120.cu"
 #include "generated/q4_0_wgmma_5120_pipe.cu"
 #include "generated/q4_0_wgmma_5120_split4.cu"
@@ -551,7 +551,7 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
 cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_dim,
                          int in_dim, cuda::EpilogueArgs epilogue, float* y,
                          const cuda::Q4Activation* prepared) {
-    constexpr int kSplits = 2;
+    constexpr int kSplits = 4;
     if (in_dim != 17408 || seq > kSplitSeq || out_dim % 64 != 0) {
         return cuda::Status::Unsupported;
     }
@@ -578,16 +578,17 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
     auto* wd = reinterpret_cast<f16*>(const_cast<void*>(weight));
     if (seq == kSplitSeq) {
         // Full-tile Q4_1 down runs the pipelined two-stage rotation; partial
-        // chunks keep the serial split2 kernel (they only pad the activation).
-        // The 160-block launch fits one wave at the natural register count.
-        __choreo_device_q4_1_wgmma_17408_split2_pipe<<<grid, 128,
+        // chunks keep the serial split4 kernel (they only pad the activation).
+        // The 320-block launch uses the bound the measured route chose (see
+        // the artifact's provenance header).
+        __choreo_device_q4_1_wgmma_17408_split4_pipe<<<grid, 128,
                                                       kPipeRingShared>>>(
             wq, wd, wd + 1, static_cast<f16*>(workspace.act),
             static_cast<float*>(workspace.partials),
             static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
             static_cast<unsigned>(kSplitSeq));
     } else {
-        __choreo_device_q4_1_wgmma_17408_split2<<<grid, 128>>>(
+        __choreo_device_q4_1_wgmma_17408_split4<<<grid, 128>>>(
             wq, wd, wd + 1, static_cast<f16*>(workspace.act),
             static_cast<float*>(workspace.partials),
             static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
