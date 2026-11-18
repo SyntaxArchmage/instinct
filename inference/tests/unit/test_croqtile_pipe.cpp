@@ -1,12 +1,13 @@
 // Standalone gate for the pipelined WGMMA arms (the unsplit 5120 wide Q4_0
-// rows, the 2-way split-K 17408 Q4_0 ffn_down, and the 4-way split-K 6144 f16
-// GDN ssm_out). This binary includes the serial and pipelined generated kernels
-// directly and links only the CUDA runtime plus the device-buffer helpers, so
-// instinct_kernel_cuda's arm object is not duplicated here. The risk the arms
-// carry is a launch contract, not math: choreo emits one future_ring<6> per
-// 32-thread group, while a 128-thread block indexes the ring by warp, so each
-// checked-in artifact must initialize four slots and launch with four ring
-// slots of dynamic shared memory. The f16 arm additionally places its 48 KB
+// rows, the 4-way split 5120 GDN wqkv row, the 2-way split-K 17408 Q4_0
+// ffn_down, and the 4-way split-K 6144 f16 GDN ssm_out). This binary includes
+// the serial and pipelined generated kernels directly and links only the CUDA
+// runtime plus the device-buffer helpers, so instinct_kernel_cuda's arm object
+// is not duplicated here. The risk the arms carry is a launch contract, not
+// math: choreo emits one future_ring<6> per 32-thread group, while a
+// 128-thread block indexes the ring by warp, so each checked-in artifact must
+// initialize four slots and launch with four ring slots of dynamic shared
+// memory. The f16 arm additionally places its 48 KB
 // stage arena in dynamic shared memory, whose swizzled tensors need 1024-byte
 // alignment. The source checks below fail if a regeneration drops a repair; the
 // parity runs then prove each repaired kernel is bitwise identical to its
@@ -723,6 +724,61 @@ void run_split_case(const SplitShape& shape) {
                 serial_ms, pipe_ms, serial_ms / pipe_ms);
 }
 
+// The full-tile wide 5120 rows (wqkv 160 output blocks, wq 192) differ in
+// whether the 4-way split pays: the unsplit pipe's three-block bound makes one
+// wave 396 blocks, so both launches fill under half the machine, but four
+// splits leave wqkv at 640 blocks (kernel-only 0.121 vs 0.146 ms) and wq at
+// 768 blocks, three waves below the split kernel's two-block bound (0.159 vs
+// 0.147 ms). `routed` pins the measured >=5% margin in the winning direction;
+// gate/up (272 blocks) keeps the unsplit pipe and is not compared here.
+void run_wide_route_case(int out_dim, bool routed) {
+    constexpr int kIn = 5120;
+    constexpr int kSeq = 128;
+    constexpr int kSplits = 4;
+    const Shape unsplit_shape{"wide", out_dim, kIn, kSeq};
+    const SplitShape split_shape{"wide4", out_dim, kIn, kSplits, kSeq};
+
+    const auto weights = make_weights(out_dim, kIn);
+    std::vector<__half> activations(static_cast<std::size_t>(kSeq) * kIn);
+    for (std::size_t i = 0; i < activations.size(); ++i) {
+        activations[i] = __float2half(
+            static_cast<float>((static_cast<int>(i) * 7 + 3) % 17) / 8.0f);
+    }
+    const std::size_t partial_bytes = static_cast<std::size_t>(kSplits) *
+                                      out_dim * kSeq * sizeof(float);
+
+    DeviceBuffer device_weights;
+    DeviceBuffer device_activations;
+    DeviceBuffer device_out;
+    CHECK(device_weights.allocate(weights.size()));
+    CHECK(device_weights.upload(weights.data(), weights.size()));
+    CHECK(device_activations.allocate(activations.size() * sizeof(__half)));
+    CHECK(device_activations.upload(activations.data(),
+                                    activations.size() * sizeof(__half)));
+    // Large enough for both the unsplit [out_dim, seq] output and the
+    // [splits, out_dim, seq] partials.
+    CHECK(device_out.allocate(partial_bytes));
+
+    double unsplit_ms = 0.0;
+    double split_ms = 0.0;
+    time_unsplit(unsplit_shape, device_weights, device_activations, device_out,
+                 true, &unsplit_ms);
+    time_split(split_shape, device_weights, device_activations, device_out,
+               true, &split_ms);
+    std::printf("wide out=%d in=%d seq=%d: unsplit_pipe=%.3f ms "
+                "split4_pipe=%.3f ms speedup=%.2fx\n",
+                out_dim, kIn, kSeq, unsplit_ms, split_ms,
+                unsplit_ms / split_ms);
+    // A routed row must stay >=5% faster on the split route; an unrouted one
+    // must stay below that bar, so a kernel change that flips either decision
+    // surfaces here instead of silently keeping a stale route.
+    if (routed) {
+        CHECK(split_ms <= unsplit_ms / 1.05);
+    } else {
+        CHECK(split_ms > unsplit_ms / 1.05);
+    }
+}
+
 // Q4_1 splits the 20-byte block into qs bytes plus d and m f16 views one word
 // apart; the pipelined kernel dequantizes in the fragment exactly like the
 // serial split2 kernel. The tail runs with valid_seq=60 but N=128, as the
@@ -958,10 +1014,13 @@ int main() {
             {"dtail", 5120, 17408, 2, 60},
             {"z4", 6144, 5120, 4, 128},
             {"z4tail", 6144, 5120, 4, 60},
+            {"wqkv4", 10240, 5120, 4, 128},
             {"wo", 5120, 6144, 4, 128},
             {"wotail", 5120, 6144, 4, 60},
         };
         for (const SplitShape& shape : split_shapes) run_split_case(shape);
+        run_wide_route_case(10240, true);
+        run_wide_route_case(12288, false);
         const SplitShape q41_shapes[] = {
             {"q4_1", 5120, 17408, 2, 128},
             {"q41tail", 5120, 17408, 2, 60},

@@ -63,8 +63,9 @@ bool reserve(void*& pointer, std::size_t& capacity, std::size_t bytes) {
 }
 
 // The split count is a property of the generated kernel; 0 means the unsplit
-// arm. The wide rows (gate/up, wq, wqkv) already fill the machine at 128 or more
-// output blocks and keep the unsplit kernel.
+// arm. The wide rows (gate/up, wq) already fill the machine at 128 or more
+// output blocks and keep the unsplit kernel; the GDN wqkv row is the one wide
+// row that takes the split route at the full tile (see wide_5120_split).
 constexpr int kSplitSeq = 128;         // the registered prefill width
 constexpr int kSplitBlockLimit = 128;  // output blocks below one full wave
 // The pipelined kernels carry a future ring with one slot per warp of the
@@ -91,6 +92,17 @@ int split_count(int in_dim, int out_blocks) {
         case 17408: return 2;
         default: return 0;
     }
+}
+
+// The full-tile GDN wqkv row (10240x5120) is the only row at 128 or more
+// output blocks that takes the split route: its 160 blocks fill under half of
+// the unsplit pipe's 396-block wave, and four K splits turn them into 640
+// blocks (kernel-only 0.121 vs 0.146 ms). The 192-block attention wq row loses
+// there (768 blocks is three waves below the split kernel's two-block bound:
+// 0.159 vs 0.147 ms), so it keeps the unsplit pipe along with gate/up (272
+// blocks); partial chunks keep the unsplit serial kernel on every wide row.
+bool wide_5120_split(int in_dim, int seq, int out_dim) {
+    return in_dim == 5120 && seq == kSplitSeq && out_dim == 10240;
 }
 
 bool ensure_workspace(int seq, int out_dim, int in_dim, int splits) {
@@ -624,8 +636,9 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     // partial chunk stages a padded 128-token activation and the combine reads
     // only its first `seq` columns.
     const int out_blocks = (out_dim + 63) / 64;
+    const bool wide_split = wide_5120_split(in_dim, seq, out_dim);
     const int splits =
-        out_dim % 64 == 0 && out_blocks < kSplitBlockLimit
+        out_dim % 64 == 0 && (out_blocks < kSplitBlockLimit || wide_split)
             ? split_count(in_dim, out_blocks)
             : 0;
     if (!ensure_workspace(seq, out_dim, in_dim, splits)) {
@@ -649,10 +662,11 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(kSplitSeq));
         } else if (in_dim == 5120) {
-            // The GDN z row is 96 output blocks x 4 splits = 384 blocks. The
-            // peeled rotation keeps its natural 185 registers (two blocks per
-            // SM), measured faster than the 168-register three-block bound;
-            // partial chunks keep the serial split4 kernel.
+            // The GDN z row is 96 output blocks x 4 splits = 384 blocks and
+            // the wide wqkv row 160 x 4 = 640. The peeled rotation keeps its
+            // natural 185 registers (two blocks per SM), measured faster than
+            // the 168-register three-block bound; partial chunks keep the
+            // serial split4 kernel.
             if (seq == kSplitSeq) {
                 __choreo_device_q4_0_wgmma_5120_split4_pipe<<<
                     sgrid, 128, kPipeRingShared>>>(
@@ -714,8 +728,8 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     if (in_dim == 5120) {
         // The pipelined kernel pays for its two-stage rotation in registers, so
         // it only wins on the full 128-token tile with at least a full wave of
-        // output blocks (the 272-block gate/up rows, 192-block wq and 160-block
-        // wqkv). Narrow and partial routes keep the serial kernel.
+        // output blocks (the 272-block gate/up rows and the 192-block wq row).
+        // Narrow and partial routes keep the serial kernel.
         if (seq == kSplitSeq && out_dim % 64 == 0 &&
             out_blocks >= kSplitBlockLimit) {
             // The kernel indexes one future_ring slot per warp of its
