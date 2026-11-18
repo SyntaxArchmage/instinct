@@ -34,8 +34,8 @@ PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 10240, 5120, kEpilogueNone,
 // 0.087 ms vs dp4a 0.257 ms (2.95x), rel 5.7e-4; exact seq 128.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 6144, 5120, kEpilogueNone,
          Arm::CroqTileQ4Wgmma)
-// 5120x6144 attention wo (16 layers); 80 CTAs, 4-way split-K; 0.110 ms vs
-// dp4a 0.258 ms (2.35x), rel 4.4e-5; exact seq 128.
+// 5120x6144 attention wo (16 layers); 80 CTAs, 4-way split-K with f16
+// partials; 0.076 ms vs dp4a 0.260 ms (3.42x), rel 7.9e-4; exact seq 128.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 5120, 6144, kEpilogueResidual,
          Arm::CroqTileQ4Wgmma)
 // 1024x5120 attention k/v pair (16 layers), one arm call per side; the
@@ -51,6 +51,7 @@ PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 1024, 5120, kEpilogueNone,
 PLAN_ROW(Op::Linear, kTypeQ5_K, 128, 128, 5120, 6144, kEpilogueResidual,
          Arm::CroqTileQ4Wgmma)
 // 5120x17408 ffn_down on the 8 Q4_1 blocks; in-fragment d*q + m, 4-way
-// split-K: 0.196 ms vs dp4a 1.176 ms (6.00x), rel 3.4e-5; exact seq 128.
+// split-K with f16 partials: 0.194 ms vs dp4a 1.177 ms (6.07x), rel 2.4e-4;
+// exact seq 128.
 PLAN_ROW(Op::Linear, kTypeQ4_1, 128, 128, 5120, 17408, kEpilogueResidual,
          Arm::CroqTileQ4Wgmma)

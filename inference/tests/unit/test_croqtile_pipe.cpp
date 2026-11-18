@@ -40,10 +40,14 @@
 #include "kernel/croqtile/generated/q4_0_wgmma_5120_split8_f16p.cu"
 #include "kernel/croqtile/generated/q4_0_wgmma_5120_split8_f16p_pipe.cu"
 #include "kernel/croqtile/generated/q4_0_wgmma_6144_split4.cu"
+#include "kernel/croqtile/generated/q4_0_wgmma_6144_split4_f16p.cu"
+#include "kernel/croqtile/generated/q4_0_wgmma_6144_split4_f16p_pipe.cu"
 #include "kernel/croqtile/generated/q4_0_wgmma_6144_split4_pipe.cu"
 #include "kernel/croqtile/generated/q4_1_wgmma_17408_split2.cu"
 #include "kernel/croqtile/generated/q4_1_wgmma_17408_split2_pipe.cu"
 #include "kernel/croqtile/generated/q4_1_wgmma_17408_split4.cu"
+#include "kernel/croqtile/generated/q4_1_wgmma_17408_split4_f16p.cu"
+#include "kernel/croqtile/generated/q4_1_wgmma_17408_split4_f16p_pipe.cu"
 #include "kernel/croqtile/generated/q4_1_wgmma_17408_split4_pipe.cu"
 
 #include <cuda_runtime.h>
@@ -150,6 +154,12 @@ void check_launch_contracts() {
     check_ring_repair(INSTINCT_CROQTILE_Q41_4_PIPE_SOURCE,
                       "q4_1_wgmma_17408_split4_pipe",
                       "__q4_1_wgmma_17408_split4_pipe_bdims0");
+    check_ring_repair(INSTINCT_CROQTILE_Q41_4_F16P_PIPE_SOURCE,
+                      "q4_1_wgmma_17408_split4_f16p_pipe",
+                      "__q4_1_wgmma_17408_split4_f16p_pipe_bdims0");
+    check_ring_repair(INSTINCT_CROQTILE_WO_F16P_PIPE_SOURCE,
+                      "q4_0_wgmma_6144_split4_f16p_pipe",
+                      "__q4_0_wgmma_6144_split4_f16p_pipe_bdims0");
     check_ring_repair(INSTINCT_CROQTILE_WO_PIPE_SOURCE,
                       "q4_0_wgmma_6144_split4_pipe",
                       "__q4_0_wgmma_6144_split4_pipe_bdims0");
@@ -221,6 +231,22 @@ void check_launch_contracts() {
     // The Q4_1 4-way pipeline has the same 320-block launch and carries the
     // same bound: its natural form already won (1.10x), and one wave takes it
     // to 1.57x.
+    // The Q4_1 and wo f16p pipes keep their base artifacts' three-block bound
+    // and ring repair; the partial store is choreo's stmatrix lowering.
+    const std::string q41_4_f16p_source =
+        read_file(INSTINCT_CROQTILE_Q41_4_F16P_PIPE_SOURCE);
+    CHECK(q41_4_f16p_source.find("__global__ void __launch_bounds__(128, 3) "
+                                 "__choreo_device_q4_1_wgmma_17408_split4_"
+                                 "f16p_pipe(") != std::string::npos);
+    CHECK(q41_4_f16p_source.find("store_fragment_d_stmatrix_f32_f16") !=
+          std::string::npos);
+    const std::string wo_f16p_source =
+        read_file(INSTINCT_CROQTILE_WO_F16P_PIPE_SOURCE);
+    CHECK(wo_f16p_source.find("__global__ void __launch_bounds__(128, 3) "
+                              "__choreo_device_q4_0_wgmma_6144_split4_"
+                              "f16p_pipe(") != std::string::npos);
+    CHECK(wo_f16p_source.find("store_fragment_d_stmatrix_f32_f16") !=
+          std::string::npos);
     const std::string q41_4_source =
         read_file(INSTINCT_CROQTILE_Q41_4_PIPE_SOURCE);
     CHECK(q41_4_source.find("__global__ void __launch_bounds__(128, 3) "
@@ -586,6 +612,30 @@ void check_attributes() {
     // 80 output blocks x 2 splits = 160 blocks fit one wave at two per SM.
     CHECK(q41_blocks_per_sm >= 2);
 
+    cudaFuncAttributes q41_4_f16p{};
+    check_cuda(cudaFuncGetAttributes(
+                   &q41_4_f16p,
+                   __choreo_device_q4_1_wgmma_17408_split4_f16p_pipe),
+               "cudaFuncGetAttributes(q4_1 split4 f16p)");
+    std::printf("q4_1 split4 f16p attrs: static_shared=%zu dynamic_max=%d "
+                "regs=%d max_threads=%d\n",
+                q41_4_f16p.sharedSizeBytes,
+                q41_4_f16p.maxDynamicSharedSizeBytes, q41_4_f16p.numRegs,
+                q41_4_f16p.maxThreadsPerBlock);
+    CHECK(q41_4_f16p.maxThreadsPerBlock >= kThreads);
+    CHECK(q41_4_f16p.maxDynamicSharedSizeBytes >= kPipeSharedBytes);
+    int q41_4_f16p_blocks = 0;
+    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                   &q41_4_f16p_blocks,
+                   __choreo_device_q4_1_wgmma_17408_split4_f16p_pipe,
+                   kThreads, kPipeSharedBytes),
+               "cudaOccupancyMaxActiveBlocksPerMultiprocessor(q4_1 split4 "
+               "f16p)");
+    std::printf("q4_1 split4 f16p occupancy: blocks_per_sm=%d at block=%d "
+                "dynamic_shared=%d\n",
+                q41_4_f16p_blocks, kThreads, kPipeSharedBytes);
+    CHECK(q41_4_f16p_blocks >= 3);
+
     cudaFuncAttributes q41_4_pipe{};
     check_cuda(cudaFuncGetAttributes(
                    &q41_4_pipe,
@@ -639,6 +689,27 @@ void check_attributes() {
                 wo_blocks_per_sm, kThreads, kPipeSharedBytes);
     // 80 output blocks x 4 splits = 320 blocks need three per SM for one wave.
     CHECK(wo_blocks_per_sm >= 3);
+
+    cudaFuncAttributes wo_f16p{};
+    check_cuda(cudaFuncGetAttributes(
+                   &wo_f16p, __choreo_device_q4_0_wgmma_6144_split4_f16p_pipe),
+               "cudaFuncGetAttributes(wo f16p)");
+    std::printf("wo f16p attrs: static_shared=%zu dynamic_max=%d regs=%d "
+                "max_threads=%d\n",
+                wo_f16p.sharedSizeBytes, wo_f16p.maxDynamicSharedSizeBytes,
+                wo_f16p.numRegs, wo_f16p.maxThreadsPerBlock);
+    CHECK(wo_f16p.maxThreadsPerBlock >= kThreads);
+    CHECK(wo_f16p.maxDynamicSharedSizeBytes >= kPipeSharedBytes);
+    int wo_f16p_blocks = 0;
+    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                   &wo_f16p_blocks,
+                   __choreo_device_q4_0_wgmma_6144_split4_f16p_pipe, kThreads,
+                   kPipeSharedBytes),
+               "cudaOccupancyMaxActiveBlocksPerMultiprocessor(wo f16p)");
+    std::printf("wo f16p occupancy: blocks_per_sm=%d at block=%d "
+                "dynamic_shared=%d\n",
+                wo_f16p_blocks, kThreads, kPipeSharedBytes);
+    CHECK(wo_f16p_blocks >= 3);
 
     // The f16 arm's stage arena is dynamic, so the launch must opt into the
     // pool before the attributes or the first launch see it.
@@ -921,6 +992,23 @@ void time_split(const SplitShape& shape, DeviceBuffer& weights,
                     static_cast<f16*>(weights.data()),
                     static_cast<f16*>(activations.data()),
                     static_cast<float*>(output.data()), shape.in_dim,
+                    shape.out_dim, 128);
+            }
+        } else if (shape.in_dim == 6144 && shape.f16_partials) {
+            if (pipelined) {
+                __choreo_device_q4_0_wgmma_6144_split4_f16p_pipe<<<
+                    grid, kThreads, kPipeSharedBytes>>>(
+                    static_cast<unsigned char*>(weights.data()),
+                    static_cast<f16*>(weights.data()),
+                    static_cast<f16*>(activations.data()),
+                    static_cast<__half*>(output.data()), shape.in_dim,
+                    shape.out_dim, 128);
+            } else {
+                __choreo_device_q4_0_wgmma_6144_split4_f16p<<<grid, kThreads>>>(
+                    static_cast<unsigned char*>(weights.data()),
+                    static_cast<f16*>(weights.data()),
+                    static_cast<f16*>(activations.data()),
+                    static_cast<__half*>(output.data()), shape.in_dim,
                     shape.out_dim, 128);
             }
         } else if (pipelined) {
@@ -1257,6 +1345,21 @@ void run_split_case(const SplitShape& shape) {
             static_cast<f16*>(device_weights.data()),
             static_cast<f16*>(device_activations.data()),
             static_cast<float*>(device_pipe.data()), shape.in_dim,
+            shape.out_dim, 128);
+    } else if (shape.f16_partials) {
+        __choreo_device_q4_0_wgmma_6144_split4_f16p<<<grid, kThreads>>>(
+            static_cast<unsigned char*>(device_weights.data()),
+            static_cast<f16*>(device_weights.data()),
+            static_cast<f16*>(device_activations.data()),
+            static_cast<__half*>(device_serial.data()), shape.in_dim,
+            shape.out_dim, 128);
+        check_cuda(cudaGetLastError(), "wo f16p serial launch");
+        __choreo_device_q4_0_wgmma_6144_split4_f16p_pipe<<<
+            grid, kThreads, kPipeSharedBytes>>>(
+            static_cast<unsigned char*>(device_weights.data()),
+            static_cast<f16*>(device_weights.data()),
+            static_cast<f16*>(device_activations.data()),
+            static_cast<__half*>(device_pipe.data()), shape.in_dim,
             shape.out_dim, 128);
     } else {
         __choreo_device_q4_0_wgmma_6144_split4<<<grid, kThreads>>>(
@@ -1748,7 +1851,27 @@ void time_q41(const SplitShape& shape, DeviceBuffer& weights,
               double* milliseconds) {
     const dim3 grid((shape.out_dim + 63) / 64, 1, shape.splits);
     *milliseconds = time_launches([&] {
-        if (shape.splits == 4) {
+        if (shape.splits == 4 && shape.f16_partials) {
+            if (pipelined) {
+                __choreo_device_q4_1_wgmma_17408_split4_f16p_pipe<<<
+                    grid, kThreads, kPipeSharedBytes>>>(
+                    static_cast<unsigned char*>(weights.data()),
+                    static_cast<f16*>(weights.data()),
+                    static_cast<f16*>(weights.data()) + 1,
+                    static_cast<f16*>(activations.data()),
+                    static_cast<__half*>(output.data()), shape.in_dim,
+                    shape.out_dim, 128);
+            } else {
+                __choreo_device_q4_1_wgmma_17408_split4_f16p<<<
+                    grid, kThreads>>>(
+                    static_cast<unsigned char*>(weights.data()),
+                    static_cast<f16*>(weights.data()),
+                    static_cast<f16*>(weights.data()) + 1,
+                    static_cast<f16*>(activations.data()),
+                    static_cast<__half*>(output.data()), shape.in_dim,
+                    shape.out_dim, 128);
+            }
+        } else if (shape.splits == 4) {
             if (pipelined) {
                 __choreo_device_q4_1_wgmma_17408_split4_pipe<<<
                     grid, kThreads, kPipeSharedBytes>>>(
@@ -1796,7 +1919,8 @@ void run_q41_case(const SplitShape& shape) {
     CHECK(shape.valid_seq >= 1 && shape.valid_seq <= 128);
     const std::size_t partials =
         static_cast<std::size_t>(shape.splits) * shape.out_dim * 128;
-    const std::size_t partial_bytes = partials * sizeof(float);
+    const std::size_t partial_bytes =
+        partials * (shape.f16_partials ? sizeof(__half) : sizeof(float));
 
     const auto weights = make_q4_1_weights(shape.out_dim, shape.in_dim);
     std::vector<__half> activations(
@@ -1823,7 +1947,24 @@ void run_q41_case(const SplitShape& shape) {
     CHECK(device_pipe.allocate(partial_bytes));
 
     const dim3 grid((shape.out_dim + 63) / 64, 1, shape.splits);
-    if (shape.splits == 4) {
+    if (shape.splits == 4 && shape.f16_partials) {
+        __choreo_device_q4_1_wgmma_17408_split4_f16p<<<grid, kThreads>>>(
+            static_cast<unsigned char*>(device_weights.data()),
+            static_cast<f16*>(device_weights.data()),
+            static_cast<f16*>(device_weights.data()) + 1,
+            static_cast<f16*>(device_activations.data()),
+            static_cast<__half*>(device_serial.data()), shape.in_dim,
+            shape.out_dim, 128);
+        check_cuda(cudaGetLastError(), "q4_1 f16p serial launch");
+        __choreo_device_q4_1_wgmma_17408_split4_f16p_pipe<<<
+            grid, kThreads, kPipeSharedBytes>>>(
+            static_cast<unsigned char*>(device_weights.data()),
+            static_cast<f16*>(device_weights.data()),
+            static_cast<f16*>(device_weights.data()) + 1,
+            static_cast<f16*>(device_activations.data()),
+            static_cast<__half*>(device_pipe.data()), shape.in_dim,
+            shape.out_dim, 128);
+    } else if (shape.splits == 4) {
         __choreo_device_q4_1_wgmma_17408_split4<<<grid, kThreads>>>(
             static_cast<unsigned char*>(device_weights.data()),
             static_cast<f16*>(device_weights.data()),
@@ -1883,6 +2024,88 @@ void run_q41_case(const SplitShape& shape) {
                 "pipe=%.3f ms speedup=%.2fx\n",
                 shape.name, shape.out_dim, shape.in_dim, shape.valid_seq,
                 serial_ms, pipe_ms, serial_ms / pipe_ms);
+}
+
+// The attention wo row consumes f16 partials: the split4 pipe stores half the
+// bytes and the combine reads half. Time the f16p pipe against the f32 split4
+// pipe at 5120x6144; the store is mostly overlapped, so the row win is the
+// combine (test_kernel_plan carries the row gate).
+void run_wo_f16p_route_case() {
+    constexpr int kOut = 5120;
+    constexpr int kIn = 6144;
+    constexpr int kSeq = 128;
+    const SplitShape f16p{"f16p", kOut, kIn, 4, kSeq, true};
+    const SplitShape f32{"split4", kOut, kIn, 4, kSeq};
+
+    const auto weights = make_weights(kOut, kIn);
+    std::vector<__half> activations(static_cast<std::size_t>(kSeq) * kIn);
+    for (std::size_t i = 0; i < activations.size(); ++i) {
+        activations[i] = __float2half(
+            static_cast<float>((static_cast<int>(i) * 7 + 3) % 17) / 8.0f);
+    }
+    const std::size_t partial_bytes =
+        static_cast<std::size_t>(4) * kOut * kSeq * sizeof(float);
+
+    DeviceBuffer device_weights;
+    DeviceBuffer device_activations;
+    DeviceBuffer device_out;
+    CHECK(device_weights.allocate(weights.size()));
+    CHECK(device_weights.upload(weights.data(), weights.size()));
+    CHECK(device_activations.allocate(activations.size() * sizeof(__half)));
+    CHECK(device_activations.upload(activations.data(),
+                                    activations.size() * sizeof(__half)));
+    CHECK(device_out.allocate(partial_bytes));
+
+    double f16p_ms = 0.0;
+    double f32_ms = 0.0;
+    time_split(f16p, device_weights, device_activations, device_out, true,
+               &f16p_ms);
+    time_split(f32, device_weights, device_activations, device_out, true,
+               &f32_ms);
+    std::printf("wo f16p route out=%d in=%d seq=%d: f16p_pipe=%.3f ms "
+                "split4_pipe=%.3f ms speedup=%.2fx\n",
+                kOut, kIn, kSeq, f16p_ms, f32_ms, f32_ms / f16p_ms);
+    CHECK(f16p_ms <= f32_ms * 1.02);
+}
+
+// The Q4_1 down row consumes f16 partials the same way; the route gate is the
+// row (test_kernel_plan), so pin the kernel against the f32 split4 pipe.
+void run_q41_f16p_route_case() {
+    constexpr int kOut = 5120;
+    constexpr int kIn = 17408;
+    constexpr int kSeq = 128;
+    const SplitShape f16p{"q4_1_4", kOut, kIn, 4, kSeq, true};
+    const SplitShape f32{"q4_1_4", kOut, kIn, 4, kSeq};
+
+    const auto weights = make_q4_1_weights(kOut, kIn);
+    std::vector<__half> activations(static_cast<std::size_t>(kSeq) * kIn);
+    for (std::size_t i = 0; i < activations.size(); ++i) {
+        activations[i] = __float2half(
+            static_cast<float>((static_cast<int>(i) * 7 + 3) % 17) / 8.0f);
+    }
+    const std::size_t partial_bytes =
+        static_cast<std::size_t>(4) * kOut * kSeq * sizeof(float);
+
+    DeviceBuffer device_weights;
+    DeviceBuffer device_activations;
+    DeviceBuffer device_out;
+    CHECK(device_weights.allocate(weights.size()));
+    CHECK(device_weights.upload(weights.data(), weights.size()));
+    CHECK(device_activations.allocate(activations.size() * sizeof(__half)));
+    CHECK(device_activations.upload(activations.data(),
+                                    activations.size() * sizeof(__half)));
+    CHECK(device_out.allocate(partial_bytes));
+
+    double f16p_ms = 0.0;
+    double f32_ms = 0.0;
+    time_q41(f16p, device_weights, device_activations, device_out, true,
+             &f16p_ms);
+    time_q41(f32, device_weights, device_activations, device_out, true,
+             &f32_ms);
+    std::printf("q4_1 f16p route out=%d in=%d seq=%d: f16p_pipe=%.3f ms "
+                "split4_pipe=%.3f ms speedup=%.2fx\n",
+                kOut, kIn, kSeq, f16p_ms, f32_ms, f32_ms / f16p_ms);
+    CHECK(f16p_ms <= f32_ms * 1.02);
 }
 
 // The 4-way split replaced the 2-way Q4_1 route only because it wins >=5% on
@@ -2087,6 +2310,8 @@ int main() {
             {"pair8f16ptail", 1024, 5120, 8, 60, true},
             {"wo", 5120, 6144, 4, 128},
             {"wotail", 5120, 6144, 4, 60},
+            {"wof16p", 5120, 6144, 4, 128, true},
+            {"wotailf16p", 5120, 6144, 4, 60, true},
         };
         for (const SplitShape& shape : split_shapes) run_split_case(shape);
         run_down_route_case();
@@ -2102,12 +2327,16 @@ int main() {
         run_f16p_route_case(17408);
         run_down_f16p_route_case();
         run_ssm_f16p_route_case();
+        run_wo_f16p_route_case();
+        run_q41_f16p_route_case();
         run_pair_f16p_route_case();
         const SplitShape q41_shapes[] = {
             {"q4_1", 5120, 17408, 2, 128},
             {"q41tail", 5120, 17408, 2, 60},
             {"q4_1_4", 5120, 17408, 4, 128},
             {"q41tail4", 5120, 17408, 4, 60},
+            {"q41_4f16p", 5120, 17408, 4, 128, true},
+            {"q41tail4f16p", 5120, 17408, 4, 60, true},
         };
         for (const SplitShape& shape : q41_shapes) run_q41_case(shape);
         run_q41_route_case();

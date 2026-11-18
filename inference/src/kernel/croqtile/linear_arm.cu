@@ -18,6 +18,7 @@
 #include "generated/q4_0_wgmma_17408_split4_f16p_pipe.cu"
 #include "generated/q4_0_wgmma_17408_split4_pipe.cu"
 #include "generated/q4_1_wgmma_17408_split4.cu"
+#include "generated/q4_1_wgmma_17408_split4_f16p_pipe.cu"
 #include "generated/q4_1_wgmma_17408_split4_pipe.cu"
 #include "generated/q4_0_wgmma_5120.cu"
 #include "generated/q4_0_wgmma_5120_pipe.cu"
@@ -31,6 +32,7 @@
 #include "generated/q4_0_wgmma_5120_split8_f16p_pipe.cu"
 #include "generated/q4_0_wgmma_6144.cu"
 #include "generated/q4_0_wgmma_6144_split4.cu"
+#include "generated/q4_0_wgmma_6144_split4_f16p_pipe.cu"
 #include "generated/q4_0_wgmma_6144_split4_pipe.cu"
 #include "generated/f16_gemm_6144_split4.cu"
 #include "generated/f16_gemm_6144_split4_f16p.cu"
@@ -347,6 +349,12 @@ bool float4_epilogue_route(int seq, int out_dim, cuda::EpilogueArgs epilogue) {
            (epilogue.kind == cuda::Epilogue::None ||
             epilogue.kind == cuda::Epilogue::Residual ||
             epilogue.kind == cuda::Epilogue::SiluMul);
+}
+
+// The precondition every f16-partials path shares: the full 128-token tile
+// with the float4 combine, the only combine that has the f16 read path.
+bool f16_partials_route(int seq, int out_dim, cuda::EpilogueArgs epilogue) {
+    return seq == kSplitSeq && float4_epilogue_route(seq, out_dim, epilogue);
 }
 
 // [rows, cols] -> [cols, rows] with the linear epilogue, float4 on both global
@@ -686,8 +694,7 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
     // The full-tile ssm_out row stores f16 partials when the combine's float4
     // path applies (the row's Residual epilogue does); the serial f32 GEMM
     // covers partial chunks and any epilogue outside the float4 combine.
-    const bool want_f16p =
-        seq == kSplitSeq && float4_epilogue_route(seq, out_dim, epilogue);
+    const bool want_f16p = f16_partials_route(seq, out_dim, epilogue);
     const bool routed_f16p = want_f16p && f16_partials_pipe_available();
     if (routed_f16p) {
         __choreo_device_f16_gemm_6144_split4_f16p_pipe<<<grid, 128,
@@ -758,7 +765,18 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
     auto* wq =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(weight));
     auto* wd = reinterpret_cast<f16*>(const_cast<void*>(weight));
-    if (seq == kSplitSeq) {
+    // The full-tile Q4_1 down row stores f16 partials when the combine's
+    // float4 path applies (its Residual epilogue does); partial chunks and any
+    // other epilogue keep the f32 split4 kernel.
+    const bool f16_partials = f16_partials_route(seq, out_dim, epilogue);
+    if (f16_partials) {
+        __choreo_device_q4_1_wgmma_17408_split4_f16p_pipe<<<grid, 128,
+                                                           kPipeRingShared>>>(
+            wq, wd, wd + 1, act,
+            static_cast<__half*>(workspace.partials),
+            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+            static_cast<unsigned>(kSplitSeq));
+    } else if (seq == kSplitSeq) {
         // Full-tile Q4_1 down runs the pipelined two-stage rotation; partial
         // chunks keep the serial split4 kernel (they only pad the activation).
         // The 320-block launch uses the bound the measured route chose (see
@@ -776,7 +794,7 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
             static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
             static_cast<unsigned>(kSplitSeq));
     }
-    combine_to_output(seq, out_dim, kSplits, epilogue, y);
+    combine_to_output(seq, out_dim, kSplits, epilogue, y, f16_partials);
     return cuda::finish_launch();
 }
 }  // namespace
@@ -849,9 +867,9 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     // f32 partials, and an epilogue outside the float4 combine keeps the
     // matching f32 kernel.
     const bool f16_partials =
-        seq == kSplitSeq && float4_epilogue_route(seq, out_dim, epilogue) &&
+        f16_partials_route(seq, out_dim, epilogue) &&
         ((splits == 2 && in_dim == 5120) || (splits == 4 && in_dim == 17408) ||
-         (splits == 8 && in_dim == 5120));
+         (splits == 4 && in_dim == 6144) || (splits == 8 && in_dim == 5120));
 
     // The packed Q4_0 buffer is viewed as qs bytes and as f16 scale words; both
     // views alias the same model weight storage.
@@ -938,10 +956,18 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
             }
         } else if (in_dim == 6144) {
             // The attention wo row is 80 output blocks x 4 splits = 320
-            // blocks: the three-block bound keeps it in one wave, while the
-            // natural 195-register form would pay a second and lose to the
-            // serial kernel. Partial chunks stay serial.
-            if (seq == kSplitSeq) {
+            // blocks: the three-block bound keeps it in one wave. The
+            // f16-partials variant applies when the combine's float4 path
+            // does; partial chunks stay serial.
+            if (f16_partials) {
+                __choreo_device_q4_0_wgmma_6144_split4_f16p_pipe<<<
+                    sgrid, 128, kPipeRingShared>>>(
+                    wq, wd, act,
+                    static_cast<__half*>(workspace.partials),
+                    static_cast<unsigned>(in_dim),
+                    static_cast<unsigned>(out_dim),
+                    static_cast<unsigned>(kSplitSeq));
+            } else if (seq == kSplitSeq) {
                 __choreo_device_q4_0_wgmma_6144_split4_pipe<<<
                     sgrid, 128, kPipeRingShared>>>(
                     wq, wd, act,

@@ -228,9 +228,9 @@ struct Key {
   repair；ring repair 与 128/3 bound 不变），global partials 减半；plain 与
   paired combine 各有一条 f16 读取路径（4 个 half 按同一固定 split 序转 f32
   再累加，同一批 f16 值在 f32 路径上逐位等价）。路由在 5120 的三行
-  （6144/10240/17408，2 路）以及 17408 Q4_0 down 行（4 路）的整 tile 且
-  combine 走 float4 时生效；wq、Q4_1 split4 行与其它 split 行保持 f32
-  partials，非 float4 epilogue 回退对应 f32 kernel。f16 partials 的数值包络：
+  （6144/10240/17408，2 路）、17408 Q4_0 down 行（4 路）、6144 wo 行（4 路）
+  与 Q4_1 17408 down 行（4 路）的整 tile 且 combine 走 float4 时生效；wq 与其它
+  split 行保持 f32 partials，非 float4 epilogue 回退对应 f32 kernel。f16 partials 的数值包络：
   每个 K-slice 的和以 f16 存储（|sum| < 65504）；部署模型的 down slices 量级
   在 1e2 以内，远低于上限（`test_cuda_linear` 的合成输入按同一量级缩放，避免
   f16 饱和），而 q8 往返本身也有 per-32-block scale 的量化误差，所以该表示不
@@ -308,7 +308,12 @@ struct Key {
   是一波，0.064 vs 0.090 ms。实测 wo 行 seq=128：0.085 ms（原 0.110，
   bar 0.105），seq=56 端 0.107 ms 不变，parity diff 0.00178909 不变。
   `test_croqtile_pipe` 在 5120×6144 的 seq 128 与 60-token padded tail 上逐位
-  对比 `[4, out_dim, 128]` partials。
+  对比 `[4, out_dim, 128]` partials。wo 行也改用 f16 partials
+  （`q4_0_wgmma_6144_split4_f16p` 与 `_f16p_pipe`，同一 stmatrix lowering、
+  同样的 ring repair 与 128/3 bound）：wo 行 0.080 → 0.076-0.078 ms
+  （-2.5~5%，bar 0.0776），sentinel 从 0.00178909 移到 0.0324783（max_abs
+  41.03，rel 7.9e-4，仍在带内）；kernel-only f16p 与 f32 split4 打平
+  （1.01×，store 已重叠），整行收益来自 combine。
 - epilogue（None / Residual / SiluMul / Sigmoid / SoftplusAffine）折进 transpose
   kernel，不增加一次 pass；语义与 `linear.cu` 的 `store_epilogue` 一致。
 - unsplit 行的 transpose-epilogue pass 走 float4 版本：8×32 block、padded
@@ -417,11 +422,16 @@ struct Key {
   4 = 320 个 block 在 2 block/SM 下仍是两波；168-register 的 3-block bound 把
   320 block 放进一波，0.171 vs 0.269 ms（1.57×）。实测 Q4_1 down 行 seq=128：
   0.295 → 0.196-0.198 ms（-33%，dp4a 1.18），partial 端保持 serial split4，
-  parity diff 0.00180054 不变。`test_croqtile_pipe` 在 5120×17408 的 seq 128 与
-  60-token padded tail 上逐位对比 `[4, out_dim, 128]` partials，并在 route case
-  里钉住 Q4_1 的 4-way pipe ≤ 2-way pipe / 1.05；2-way 的 serial/pipe 仍保留为
-  该 case 的参照并被逐位校验。pinned ctx-4096 median 1435.91 →
-  1446.24 / 1446.32 t/s（+0.72%，两次运行）。
+  parity diff 0.00180054 不变。Q4_1 行也改用 f16 partials
+  （`q4_1_wgmma_17408_split4_f16p` 与 `_f16p_pipe`）：staged row 0.198 →
+  0.193-0.195 ms（-1.5~2.5%），f16-handoff row 0.181 → 0.178 ms，sentinel 从
+  0.00180054 移到 0.0123291（max_abs 52.27，rel 2.4e-4，仍在带内）；kernel-only
+  f16p 与 f32 split4 打平（1.01×）。`test_croqtile_pipe` 在 5120×17408 的
+  seq 128 与 60-token padded tail 上逐位对比 `[4, out_dim, 128]` partials，并在
+  route case 里钉住 Q4_1 的 4-way pipe ≤ 2-way pipe / 1.05；2-way 的
+  serial/pipe 仍保留为该 case 的参照并被逐位校验。pinned ctx-4096 median
+  1435.91 → 1446.24 / 1446.32 t/s（+0.72%，两次运行）；wo/Q4_1 f16p 后
+  1568.73 → 1568.99 / 1571.51 t/s（+0.02% / +0.18%，两次运行）。
 
 ### 7. 目录
 
