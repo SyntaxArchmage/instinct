@@ -20,6 +20,8 @@
 #include "generated/q4_1_wgmma_17408_split4_pipe.cu"
 #include "generated/q4_0_wgmma_5120.cu"
 #include "generated/q4_0_wgmma_5120_pipe.cu"
+#include "generated/q4_0_wgmma_5120_split2.cu"
+#include "generated/q4_0_wgmma_5120_split2_pipe.cu"
 #include "generated/q4_0_wgmma_5120_split4.cu"
 #include "generated/q4_0_wgmma_5120_split4_pipe.cu"
 #include "generated/q4_0_wgmma_5120_split8.cu"
@@ -86,6 +88,13 @@ int split_count(int in_dim, int out_blocks) {
     // The wk/wv pair is the only launch at 16 output blocks; four splits leave
     // it at 64 blocks, so the 5120 arm carries a deeper variant for it.
     if (in_dim == 5120 && out_blocks <= 16) return 8;
+    // The GDN z row (6144, 96 output blocks) takes the 2-way split: its
+    // 192-block launch fits one two-block wave, the pipelined kernel is ~3%
+    // faster than the 4-way one, and the halved partials move the full row
+    // 0.102 -> 0.090 ms. The other 5120 rows keep four splits (the 160-block
+    // wqkv row measured 0.154 vs 0.122 ms kernel-only on two splits, and wq /
+    // gate/up are slower still).
+    if (in_dim == 5120 && out_blocks == 96) return 2;
     switch (in_dim) {
         case 5120: return 4;
         case 6144: return 4;
@@ -663,12 +672,28 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(kSplitSeq));
         } else if (in_dim == 5120) {
-            // The GDN z row is 96 output blocks x 4 splits = 384 blocks and
-            // the wide wqkv row 160 x 4 = 640. The peeled rotation keeps its
-            // natural 185 registers (two blocks per SM), measured faster than
-            // the 168-register three-block bound; partial chunks keep the
-            // serial split4 kernel.
-            if (seq == kSplitSeq) {
+            // The z row is 96 output blocks x 2 splits = 192 blocks (one wave
+            // at the natural 185 registers) and the wide wqkv row 160 x 4 =
+            // 640. Both pipelined forms keep the natural register count.
+            // Partial chunks keep the matching serial kernel.
+            if (splits == 2) {
+                if (seq == kSplitSeq) {
+                    __choreo_device_q4_0_wgmma_5120_split2_pipe<<<
+                        sgrid, 128, kPipeRingShared>>>(
+                        wq, wd, static_cast<f16*>(workspace.act),
+                        static_cast<float*>(workspace.partials),
+                        static_cast<unsigned>(in_dim),
+                        static_cast<unsigned>(out_dim),
+                        static_cast<unsigned>(kSplitSeq));
+                } else {
+                    __choreo_device_q4_0_wgmma_5120_split2<<<sgrid, 128>>>(
+                        wq, wd, static_cast<f16*>(workspace.act),
+                        static_cast<float*>(workspace.partials),
+                        static_cast<unsigned>(in_dim),
+                        static_cast<unsigned>(out_dim),
+                        static_cast<unsigned>(kSplitSeq));
+                }
+            } else if (seq == kSplitSeq) {
                 __choreo_device_q4_0_wgmma_5120_split4_pipe<<<
                     sgrid, 128, kPipeRingShared>>>(
                     wq, wd, static_cast<f16*>(workspace.act),

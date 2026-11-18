@@ -25,8 +25,8 @@ PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 12288, 5120, kEpilogueNone,
 // rel 3.7e-5; exact seq 128.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 10240, 5120, kEpilogueNone,
          Arm::CroqTileQ4Wgmma)
-// 6144x5120 GDN z (48 layers); 96 CTAs, 4-way split-K; 0.132 ms vs dp4a
-// 0.254 ms (1.92x), rel 3.7e-5; exact seq 128.
+// 6144x5120 GDN z (48 layers); 96 CTAs, 2-way split-K; 0.090 ms vs dp4a
+// 0.256 ms (2.83x), rel 3.7e-5; exact seq 128.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 6144, 5120, kEpilogueNone,
          Arm::CroqTileQ4Wgmma)
 // 5120x6144 attention wo (16 layers); 80 CTAs, 4-way split-K; 0.110 ms vs
