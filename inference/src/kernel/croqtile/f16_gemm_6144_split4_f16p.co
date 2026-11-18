@@ -1,0 +1,35 @@
+// f16 GEMM, WGMMA arm specialized to in_dim = 6144 with a 4-way split-K and
+// f16 partials, used for the 27B GDN ssm_out after the Q5_K weights are
+// staged to f16. Each split sum is stored into a shared f16 tile (choreo's
+// f32->f16 stmatrix lowering), so the global partials are half the f32
+// kernel bytes; this serial form is the pipelined variant's bitwise
+// reference.
+// Each block_k owns one cdiv(cdiv(K, TILE_K), SPLIT)-tile range of K and
+// accumulates into its own f32 partials slice; linear_arm.cu's combine pass
+// sums the slices in split order, transposes and applies the epilogue.
+// Kernel-only: linear_arm.cu owns the staging, launch, workspace and combine.
+#define GK 6144
+
+__co__ void f16_gemm_6144_split4_f16p(global f16 [M, GK] w,
+                                      global f16 [N, K] act,
+                                      global f16 [4, M, N] output) {
+  int WARP_M = 64, WARP_N = 128, TILE_K = 64, SPLIT = 4;
+
+  parallel {block_m, block_n, block_k} by [cdiv(M, WARP_M), cdiv(N, WARP_N), SPLIT] : block {
+    shared f16 [WARP_M, TILE_K] w_s;
+    shared f16 [WARP_N, TILE_K] rhs_s;
+    parallel by 1 : group-4 {
+      acc = mma.fill.f32 0.0f;
+      foreach {iv_k} in [cdiv(K, TILE_K)] {
+        if (iv_k >= block_k * cdiv(cdiv(K, TILE_K), SPLIT) && iv_k < (block_k + 1) * cdiv(cdiv(K, TILE_K), SPLIT)) {
+          dma.copy.swiz<128> w.subspan(WARP_M, TILE_K).at(block_m, iv_k) => w_s;
+          dma.copy.swiz<128> act.chunkat(block_n, iv_k) => rhs_s;
+          mma.row.row acc, w_s, rhs_s;
+        }
+      }
+      shared f16 [WARP_M, WARP_N] output_s;
+      mma.store acc, output_s;
+      dma.copy output_s => output.chunkat(block_k, block_m, block_n).span_as(WARP_M, WARP_N);
+    }
+  }
+}

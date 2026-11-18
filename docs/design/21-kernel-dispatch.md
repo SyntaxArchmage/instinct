@@ -374,6 +374,19 @@ struct Key {
   9.27246 不变；kernel-only 0.054 vs 0.076 ms（1.40×）。`test_croqtile_pipe` 在
   5120×6144 的 seq 128 与 60-token padded tail 上逐位对比 `[4, out_dim, 128]`
   partials。
+- ssm_out 的 f16 GEMM 也有 f16-partials 变体（`f16_gemm_6144_split4_f16p` 与
+  `_f16p_pipe`）：与 5120/17408 行同一套 stmatrix lowering（`mma.store` →
+  shared f16 tile，serial 版作逐位参照）；pipe 的 dynamic-smem/swizzle/ring
+  repair（1024 B base 对齐、`49184 + (1024 - 1)`、每 warp 一个 ring slot）与
+  `(128,1)` bound 不变，161 registers / 3 block per SM。只在 Q5_K、in_dim=6144、
+  split4、seq=128 且 combine 走 float4 时路由（ssm_out 的 Residual）；
+  partial chunk 保持 serial f32 split4。实测 ssm_out 行 0.117 → 0.114 ms
+  （-2.6%，bar 0.1141），sentinel 从 9.27246 移到 9.5824（max_abs 9644.03，
+  rel 9.9e-4，仍在带内）；kernel-only f16p pipe 0.051 vs f32 f16 pipe
+  0.054 ms（1.06×，GEMM 已接近 memory roof，store 减半直接可见）；f16p pipe
+  vs serial 在 5120×6144 的 seq 128 与 60-token tail 上逐位一致。pinned
+  ctx-4096 median 1560.34 → 1569.18 / 1569.26 t/s（+0.57%，两次运行；第一次
+  有一个 rep 被外部进程干扰，median 未受影响）。
 - Q4_1：block 是 Q4_0 布局加一个 per-block min（20 B：`d`、`m`、16 B nibbles），
   因此不需要权重拷贝：`q4_1_wgmma_17408_split4.co` 用三个 view（qs 的 u8、`d` 和
   `m` 各一个 f16，`m` 比 `d` 晚一个 word）直接在 fragment 里算 `d*q + m`，走与

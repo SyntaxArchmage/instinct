@@ -32,6 +32,8 @@
 #include "generated/q4_0_wgmma_6144_split4.cu"
 #include "generated/q4_0_wgmma_6144_split4_pipe.cu"
 #include "generated/f16_gemm_6144_split4.cu"
+#include "generated/f16_gemm_6144_split4_f16p.cu"
+#include "generated/f16_gemm_6144_split4_f16p_pipe.cu"
 #include "generated/f16_gemm_6144_split4_pipe.cu"
 
 namespace instinct::kernel::croqtile {
@@ -620,6 +622,16 @@ bool f16_pipe_available() {
     return ok;
 }
 
+bool f16_partials_pipe_available() {
+    static const bool ok = [] {
+        return cudaFuncSetAttribute(
+                   __choreo_device_f16_gemm_6144_split4_f16p_pipe,
+                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                   kF16PipeSharedBytes) == cudaSuccess;
+    }();
+    return ok;
+}
+
 // A live prepared f16 tile (written by a fused gate/up call) replaces the
 // activation quantize + stage for this call: the handle must carry the current
 // arm generation and this call's seq/in_dim, and the arm-owned buffer must hold
@@ -670,7 +682,21 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
 
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 grid(out_blocks, 1, kSplits);
-    if (seq == kSplitSeq && f16_pipe_available()) {
+    // The full-tile ssm_out row stores f16 partials when the combine's float4
+    // path applies (the row's Residual epilogue does); the serial f32 GEMM
+    // covers partial chunks and any epilogue outside the float4 combine.
+    const bool want_f16p =
+        seq == kSplitSeq && float4_epilogue_route(seq, out_dim, epilogue);
+    const bool routed_f16p = want_f16p && f16_partials_pipe_available();
+    if (routed_f16p) {
+        __choreo_device_f16_gemm_6144_split4_f16p_pipe<<<grid, 128,
+                                                        kF16PipeSharedBytes>>>(
+            static_cast<f16*>(workspace.weights),
+            static_cast<f16*>(workspace.act),
+            static_cast<__half*>(workspace.partials),
+            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+            static_cast<unsigned>(kSplitSeq));
+    } else if (seq == kSplitSeq && f16_pipe_available()) {
         // Full-tile ssm_out runs the pipelined two-stage f16 GEMM; partial
         // chunks keep the serial split4 kernel (they only pad the activation).
         __choreo_device_f16_gemm_6144_split4_pipe<<<grid, 128,
@@ -688,7 +714,7 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
             static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
             static_cast<unsigned>(kSplitSeq));
     }
-    combine_to_output(seq, out_dim, kSplits, epilogue, y);
+    combine_to_output(seq, out_dim, kSplits, epilogue, y, routed_f16p);
     return cuda::finish_launch();
 }
 

@@ -1,0 +1,65 @@
+// f16 GEMM, WGMMA arm specialized to in_dim = 6144 with a 4-way split-K and
+// f16 partials (27B GDN ssm_out after the Q5_K weights are staged to f16),
+// pipelined: two 64-K
+// stages each of the swizzled f16 weight and activation tiles are copied
+// asynchronously, so the next tile's copies overlap the current WGMMA. Each
+// block_k owns exactly cdiv(cdiv(K, TILE_K), SPLIT) K tiles, i.e. 12 whole
+// 64-K pairs, and iterates only that range through an explicit
+// act.subspan(WARP_N, TILE_K).at(block_n, tile) index; a narrowed chunk bound
+// would change the 64-element activation stride. The first and last pairs are
+// peeled so the steady-state loop only prefetches in-range tiles.
+// Kernel-only: linear_arm.cu owns the staging, launch, workspace and combine.
+// Regenerate with choreo (see generated/f16_gemm_6144_split4_pipe.cu's
+// provenance header, which also records the post-generation repairs this
+// source requires).
+#define GK 6144
+
+__co__ void f16_gemm_6144_split4_f16p_pipe(global f16 [M, GK] w,
+                                           global f16 [N, K] act,
+                                           global f16 [4, M, N] output) {
+  int WARP_M = 64, WARP_N = 128, TILE_K = 64, SPLIT = 4;
+  int NP = cdiv(K, TILE_K) / (2 * SPLIT);
+
+  w_even = dma.any;
+  w_odd = dma.any;
+  a_even = dma.any;
+  a_odd = dma.any;
+
+  parallel {block_m, block_n, block_k} by [cdiv(M, WARP_M), cdiv(N, WARP_N), SPLIT] : block {
+    shared f16 [WARP_M, TILE_K] w_s0, w_s1;
+    shared f16 [WARP_N, TILE_K] rhs_s0, rhs_s1;
+    acc = mma.fill.f32 0.0f;
+    with {iv_p} in [NP] {
+      lo = block_k * NP;
+      w_even = dma.copy.async.swiz<128> w.subspan(WARP_M, TILE_K).at(block_m, (lo + iv_p) * 2) => w_s0;
+      w_odd = dma.copy.async.swiz<128> w.subspan(WARP_M, TILE_K).at(block_m, (lo + iv_p) * 2 + 1) => w_s1;
+      a_even = dma.copy.async.swiz<128> act.subspan(WARP_N, TILE_K).at(block_n, (lo + iv_p) * 2) => rhs_s0;
+      a_odd = dma.copy.async.swiz<128> act.subspan(WARP_N, TILE_K).at(block_n, (lo + iv_p) * 2 + 1) => rhs_s1;
+      foreach iv_p(1:) {
+        wait w_even, a_even;
+        parallel by 1 : group-4 {
+          mma.row.row acc, w_s0, rhs_s0;
+        }
+        w_even = dma.copy.async.swiz<128> w.subspan(WARP_M, TILE_K).at(block_m, (lo + iv_p) * 2) => w_s0;
+        a_even = dma.copy.async.swiz<128> act.subspan(WARP_N, TILE_K).at(block_n, (lo + iv_p) * 2) => rhs_s0;
+        wait w_odd, a_odd;
+        parallel by 1 : group-4 {
+          mma.row.row acc, w_s1, rhs_s1;
+        }
+        w_odd = dma.copy.async.swiz<128> w.subspan(WARP_M, TILE_K).at(block_m, (lo + iv_p) * 2 + 1) => w_s1;
+        a_odd = dma.copy.async.swiz<128> act.subspan(WARP_N, TILE_K).at(block_n, (lo + iv_p) * 2 + 1) => rhs_s1;
+      }
+      wait w_even, a_even;
+      parallel by 1 : group-4 {
+        mma.row.row acc, w_s0, rhs_s0;
+      }
+      wait w_odd, a_odd;
+      parallel by 1 : group-4 {
+        mma.row.row acc, w_s1, rhs_s1;
+      }
+    }
+    shared f16 [WARP_M, WARP_N] output_s;
+    mma.store acc, output_s;
+    dma.copy output_s => output.chunkat(block_k, block_m, block_n).span_as(WARP_M, WARP_N);
+  }
+}
