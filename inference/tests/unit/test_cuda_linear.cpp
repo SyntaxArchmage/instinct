@@ -634,8 +634,14 @@ void check_mlp_gate_up_pair() {
         instinct::test::q4_0_data(static_cast<std::size_t>(out_dim) * in_dim);
     const auto up_weight = instinct::test::q4_0_data(
         static_cast<std::size_t>(out_dim) * in_dim, 3);
-    const auto x = instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim,
-                                           9, 4, 17);
+    // The f16-partials route stores each K-split's sum in f16 (|sum| < 65504,
+    // like every f16 accumulator); real 27B activations and weights put the
+    // down row's split sums ~1e2-1e3, orders below that limit. Scale the
+    // synthetic pattern into the deployment regime so the checks exercise the
+    // route instead of f16 saturation.
+    auto x = instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim, 9, 4,
+                                     17);
+    for (float& value : x) value *= 1e-4f;
     const auto norm = instinct::test::pattern(in_dim, 5, 2, 13);
     const std::size_t y_bytes =
         static_cast<std::size_t>(seq) * out_dim * sizeof(float);

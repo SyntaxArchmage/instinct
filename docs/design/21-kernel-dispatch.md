@@ -214,9 +214,14 @@ struct Key {
   `store_fragment_d_stmatrix_f32_f16`，所以 f16 store 不需要 post-generation
   repair；ring repair 与 128/3 bound 不变），global partials 减半；plain 与
   paired combine 各有一条 f16 读取路径（4 个 half 按同一固定 split 序转 f32
-  再累加，同一批 f16 值在 f32 路径上逐位等价）。路由在 6144/10240/17408 的整
-  tile 且 combine 走 float4 时生效；wq 与其它 split 行保持 f32 partials，非
-  float4 epilogue 回退 f32 b3。实测 gate 行 0.193 → 0.186 ms（-3.6%），
+  再累加，同一批 f16 值在 f32 路径上逐位等价）。路由在 5120 的三行
+  （6144/10240/17408，2 路）以及 17408 Q4_0 down 行（4 路）的整 tile 且
+  combine 走 float4 时生效；wq、Q4_1 split4 行与其它 split 行保持 f32
+  partials，非 float4 epilogue 回退对应 f32 kernel。f16 partials 的数值包络：
+  每个 K-slice 的和以 f16 存储（|sum| < 65504）；部署模型的 down slices 量级
+  在 1e2 以内，远低于上限（`test_cuda_linear` 的合成输入按同一量级缩放，避免
+  f16 饱和），而 q8 往返本身也有 per-32-block scale 的量化误差，所以该表示不
+  改变 row 的 5e-3 带。实测 gate 行 0.193 → 0.186 ms（-3.6%），
   sentinel 从 0.00143623 移到 0.0219135（max_abs 38.52，rel 5.7e-4，仍在
   5e-3 带内）；up 行 0.201 → 0.190 ms（-5.5%），sentinel 0.0160201
   （max_abs 28.16，rel 5.7e-4）；wqkv 行 0.114 → 0.112 ms（-1.8%，低于本轮
@@ -227,7 +232,15 @@ struct Key {
   f16 pipe 对前一形态：z 0.076 vs 0.078、wqkv 0.097 vs 0.098、gate/up 0.173
   vs 0.173 ms。pinned ctx-4096 median：前一轮 1531.78 → 1545.85 / 1546.94
   t/s（+0.92% / +0.99%）；本轮 1545.50 → 1555.63 / 1558.89 t/s
-  （+0.66% / +0.87%，两次运行）。
+  （+0.66% / +0.87%，两次运行）。17408 down 行也改走 f16 partials
+  （`q4_0_wgmma_17408_split4_f16p`，serial 版同 5120 行作逐位参照）：staged
+  row 0.182 → 0.178 ms（-2.2%），f16-tile row 0.166 → 0.163-0.164
+  （-1.2~1.8%），sentinel 从 0.00243759 移到 0.00930023（max_abs 30.47，
+  rel 3.1e-4，仍在带内；Q4_1 split4 行保持 f32 与 0.00180054）；kernel-only
+  f16p 与 f32 split4 打平（0.156-0.159 vs 0.157-0.159，store 已被计算重叠），
+  整行收益来自 combine 读 partials 减半；f16p pipe vs serial 在 5120×17408 的
+  seq 128 与 60-token tail 上逐位一致。pinned ctx-4096 median 1558.39 →
+  1566.21 / 1567.45 t/s（+0.50% / +0.58%，两次运行）。
 - MLP gate/up 的成对入口（`kc::linear_gate_up` → `croqtile::linear_gate_up`）：
   两条 b3 split2 kernel 写入各自的 `[2, 17408, 128]` partials，一个 paired
   combine 同时写 gate（`None` 的 float4 store）与 up（`up_sum *

@@ -233,6 +233,7 @@ if(BUILD_TESTING)
                                  INSTINCT_CROQTILE_5120_B3_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_5120_split2_b3.cu"
                                  INSTINCT_CROQTILE_5120_F16P_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_5120_split2_b3_f16p_pipe.cu"
                                  INSTINCT_CROQTILE_DOWN4_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_17408_split4_pipe.cu"
+                                 INSTINCT_CROQTILE_DOWN4_F16P_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_17408_split4_f16p_pipe.cu"
                                  INSTINCT_CROQTILE_SPLIT4_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_5120_split4_pipe.cu"
                                  INSTINCT_CROQTILE_Q41_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_1_wgmma_17408_split2_pipe.cu"
                                  INSTINCT_CROQTILE_Q41_4_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_1_wgmma_17408_split4_pipe.cu"
