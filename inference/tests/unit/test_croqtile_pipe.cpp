@@ -1,18 +1,19 @@
 // Standalone gate for the pipelined WGMMA arms (the unsplit 5120 wide Q4_0
 // rows, the 2-way split 5120 GDN z row, the 3-block-bound 2-way split 5120
-// GDN wqkv row, the 4-way split-K 17408 Q4_0 and Q4_1 ffn_down rows and the
-// 2-way routes they replaced, and the 4-way split-K 6144 f16 GDN ssm_out).
-// This binary includes the serial and pipelined generated kernels directly and
-// links only the CUDA runtime plus the device-buffer helpers, so
-// instinct_kernel_cuda's arm object is not duplicated here. The risk the arms
-// carry is a launch contract, not math: choreo emits one future_ring<6> per
-// 32-thread group, while a 128-thread block indexes the ring by warp, so each
-// checked-in artifact must initialize four slots and launch with four ring
-// slots of dynamic shared memory. The f16 arm additionally places its 48 KB
-// stage arena in dynamic shared memory, whose swizzled tensors need 1024-byte
-// alignment. The source checks below fail if a regeneration drops a repair; the
-// parity runs then prove each repaired kernel is bitwise identical to its
-// serial reference on the registered full-tile shape and on a padded tail.
+// GDN wqkv and MLP gate/up rows, the 4-way split-K 17408 Q4_0 and Q4_1
+// ffn_down rows and the 2-way routes they replaced, and the 4-way split-K 6144
+// f16 GDN ssm_out). This binary includes the serial and pipelined generated
+// kernels directly and links only the CUDA runtime plus the device-buffer
+// helpers, so instinct_kernel_cuda's arm object is not duplicated here. The
+// risk the arms carry is a launch contract, not math: choreo emits one
+// future_ring<6> per 32-thread group, while a 128-thread block indexes the ring
+// by warp, so each checked-in artifact must initialize four slots and launch
+// with four ring slots of dynamic shared memory. The f16 arm additionally
+// places its 48 KB stage arena in dynamic shared memory, whose swizzled
+// tensors need 1024-byte alignment. The source checks below fail if a
+// regeneration drops a repair; the parity runs then prove each repaired kernel
+// is bitwise identical to its serial reference on the registered full-tile
+// shape and on a padded tail.
 #include "cuda_fixture.h"
 
 // The generated kernels bring `using namespace choreo;` and must stay last.
@@ -637,7 +638,8 @@ void time_split(const SplitShape& shape, DeviceBuffer& weights,
                     shape.out_dim, 128);
             }
         } else if (shape.in_dim == 5120 && shape.splits == 2) {
-            if (pipelined && shape.out_dim == 10240) {
+            if (pipelined &&
+                (shape.out_dim == 10240 || shape.out_dim == 17408)) {
                 __choreo_device_q4_0_wgmma_5120_split2_b3<<<
                     grid, kThreads, kPipeSharedBytes>>>(
                     static_cast<unsigned char*>(weights.data()),
@@ -903,7 +905,7 @@ void run_split_case(const SplitShape& shape) {
             static_cast<float*>(device_serial.data()), shape.in_dim,
             shape.out_dim, 128);
         check_cuda(cudaGetLastError(), "split2 serial launch");
-        if (shape.out_dim == 10240) {
+        if (shape.out_dim == 10240 || shape.out_dim == 17408) {
             __choreo_device_q4_0_wgmma_5120_split2_b3<<<grid, kThreads,
                                                        kPipeSharedBytes>>>(
                 static_cast<unsigned char*>(device_weights.data()),
@@ -1136,8 +1138,8 @@ void run_5120_route_case(int out_dim, bool routed) {
 
 // The bounded split2 form is measured against the route each row uses today:
 // the natural split2 pipe for z, the 4-way split pipe for wqkv, and the
-// unsplit pipe for the wq / gate/up boundary rows. `routed` pins the measured
-// >=5% margin in the winning direction (only wqkv may be routed).
+// unsplit pipe for the wq boundary row and the routed gate/up rows. `routed`
+// pins the measured >=5% margin in the winning direction.
 void run_b3_route_case(int out_dim, bool routed) {
     constexpr int kIn = 5120;
     constexpr int kSeq = 128;
@@ -1538,6 +1540,8 @@ int main() {
             {"wqkv4", 10240, 5120, 4, 128},
             {"wqkv2b3", 10240, 5120, 2, 128},
             {"wqkv2b3tail", 10240, 5120, 2, 60},
+            {"gate2b3", 17408, 5120, 2, 128},
+            {"gate2b3tail", 17408, 5120, 2, 60},
             {"wo", 5120, 6144, 4, 128},
             {"wotail", 5120, 6144, 4, 60},
         };
@@ -1546,10 +1550,10 @@ int main() {
         run_wide_route_case(12288);
         run_5120_route_case(6144, true);
         run_5120_route_case(12288, false);
-        run_5120_route_case(17408, false);
         run_b3_route_case(6144, false);
         run_b3_route_case(10240, true);
         run_b3_route_case(12288, false);
+        run_b3_route_case(17408, true);
         const SplitShape q41_shapes[] = {
             {"q4_1", 5120, 17408, 2, 128},
             {"q41tail", 5120, 17408, 2, 60},

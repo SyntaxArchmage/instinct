@@ -89,16 +89,18 @@ int split_count(int in_dim, int out_blocks) {
     // The wk/wv pair is the only launch at 16 output blocks; four splits leave
     // it at 64 blocks, so the 5120 arm carries a deeper variant for it.
     if (in_dim == 5120 && out_blocks <= 16) return 8;
-    // The GDN z row (6144, 96 output blocks) and the wide GDN wqkv row
-    // (10240, 160) take the 2-way split: z's 192-block launch fits one
-    // two-block wave at the natural register count and moves 0.102 -> 0.090 ms,
-    // while wqkv's 320 blocks need the three-block-bound artifact to fit one
-    // wave (0.097 vs 0.121 ms kernel-only) and move its row 0.148 -> 0.113 ms.
-    // Unregistered 5120 shapes with fewer than 128 output blocks keep the
-    // 4-way split; the registered wq (192) and gate/up (272) rows stay on the
-    // unsplit pipe, where the 2-way form measured 0.163 vs 0.151 and 0.174 vs
-    // 0.190 ms.
-    if (in_dim == 5120 && (out_blocks == 96 || out_blocks == 160)) return 2;
+    // The GDN z row (6144, 96 output blocks), the wide GDN wqkv row (10240,
+    // 160) and the MLP gate/up rows (17408, 272) take the 2-way split: z's
+    // 192-block launch fits one two-block wave at the natural register count,
+    // while wqkv's 320 and gate/up's 544 blocks need the three-block-bound
+    // artifact to fill the machine (kernel-only 0.097 vs 0.121 and 0.174 vs
+    // 0.187 ms). Unregistered 5120 shapes with fewer than 128 output blocks
+    // keep the 4-way split; the registered wq row (192 blocks) stays on the
+    // unsplit pipe, where the 2-way form measured 0.163 vs 0.151 ms.
+    if (in_dim == 5120 &&
+        (out_blocks == 96 || out_blocks == 160 || out_blocks == 272)) {
+        return 2;
+    }
     switch (in_dim) {
         case 5120: return 4;
         case 6144: return 4;
@@ -107,15 +109,16 @@ int split_count(int in_dim, int out_blocks) {
     }
 }
 
-// The full-tile GDN wqkv row (10240x5120) is the only row at 128 or more
-// output blocks that takes the split route: its 160 blocks fill under half of
-// the unsplit pipe's 396-block wave, and two K splits with the three-block
-// bound turn them into 320 one-wave blocks (kernel-only 0.097 vs 0.121 ms).
-// The 192-block attention wq row loses on the 2-way form (0.163 vs 0.151 ms
-// unsplit), so it keeps the unsplit pipe along with gate/up (272 blocks);
-// partial chunks keep the serial split2 kernel on every wide row.
+// The full-tile wide 5120 rows at 128 or more output blocks that take the
+// split route: the GDN wqkv row (10240x5120, 160 blocks -> 320) and the MLP
+// gate/up rows (17408x5120, 272 blocks -> 544). Both use the three-block-bound
+// split2 artifact; the 192-block attention wq row loses on the 2-way form
+// (0.163 vs 0.151 ms unsplit) and keeps the unsplit pipe. The split route
+// needs the full tile, so partial chunks of these wide rows stay on the
+// unsplit pipe.
 bool wide_5120_split(int in_dim, int seq, int out_dim) {
-    return in_dim == 5120 && seq == kSplitSeq && out_dim == 10240;
+    return in_dim == 5120 && seq == kSplitSeq &&
+           (out_dim == 10240 || out_dim == 17408);
 }
 
 bool ensure_workspace(int seq, int out_dim, int in_dim, int splits) {
@@ -677,11 +680,13 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                 static_cast<unsigned>(kSplitSeq));
         } else if (in_dim == 5120) {
             // The z row is 96 output blocks x 2 splits = 192 blocks (one wave
-            // at the natural 185 registers) and the wide wqkv row 160 x 2 =
-            // 320 blocks (one wave only with the three-block-bound artifact).
-            // Partial chunks keep the serial split2 kernel.
+            // at the natural 185 registers); the wide wqkv row is 160 x 2 =
+            // 320 and gate/up are 272 x 2 = 544, both one wave only with the
+            // three-block-bound artifact. Partial chunks keep their serial
+            // kernel: the serial split2 on z, the unsplit pipe on the wide
+            // rows, whose split route needs the full tile.
             if (splits == 2) {
-                if (seq == kSplitSeq && out_dim == 10240) {
+                if (wide_5120_split(in_dim, seq, out_dim)) {
                     __choreo_device_q4_0_wgmma_5120_split2_b3<<<
                         sgrid, 128, kPipeRingShared>>>(
                         wq, wd, static_cast<f16*>(workspace.act),

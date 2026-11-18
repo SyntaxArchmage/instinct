@@ -7,10 +7,14 @@
 // test_kernel_plan re-times every row and fails if the arm is no longer the
 // fastest. See docs/design/21-kernel-dispatch.md.
 
-// 0.260 ms vs dp4a 0.740 ms (2.85x), rel 3.7e-5; exact seq 128.
+// 17408x5120 MLP gate (64 layers); 272 CTAs, 2-way split-K with the
+// three-block bound; 0.192 ms vs dp4a 0.741 ms (3.86x), rel 3.7e-5;
+// exact seq 128.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 17408, 5120, kEpilogueNone,
          Arm::CroqTileQ4Wgmma)
-// 0.267 ms vs dp4a 0.747 ms (2.79x), SiluMul in the transpose; exact seq 128.
+// 17408x5120 MLP up (64 layers), SiluMul in the combine epilogue; 272 CTAs,
+// 2-way split-K with the three-block bound; 0.200 ms vs dp4a 0.746 ms
+// (3.74x), rel 3.7e-5; exact seq 128.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 17408, 5120, kEpilogueSiluMul,
          Arm::CroqTileQ4Wgmma)
 // 0.183 ms vs dp4a 0.775 ms (4.24x); 80 CTAs, 4-way split-K, rel 8.0e-5;
