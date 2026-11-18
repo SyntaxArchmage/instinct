@@ -20,6 +20,7 @@
 #include "generated/q4_0_wgmma_5120.cu"
 #include "generated/q4_0_wgmma_5120_pipe.cu"
 #include "generated/q4_0_wgmma_5120_split4.cu"
+#include "generated/q4_0_wgmma_5120_split4_pipe.cu"
 #include "generated/q4_0_wgmma_5120_split8.cu"
 #include "generated/q4_0_wgmma_6144.cu"
 #include "generated/q4_0_wgmma_6144_split4.cu"
@@ -408,11 +409,26 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(kSplitSeq));
         } else if (in_dim == 5120) {
-            __choreo_device_q4_0_wgmma_5120_split4<<<sgrid, 128>>>(
-                wq, wd, static_cast<f16*>(workspace.act),
-                static_cast<float*>(workspace.partials),
-                static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
-                static_cast<unsigned>(kSplitSeq));
+            // The GDN z row is 96 output blocks x 4 splits = 384 blocks. The
+            // peeled rotation keeps its natural 185 registers (two blocks per
+            // SM), measured faster than the 168-register three-block bound;
+            // partial chunks keep the serial split4 kernel.
+            if (seq == kSplitSeq) {
+                __choreo_device_q4_0_wgmma_5120_split4_pipe<<<
+                    sgrid, 128, kPipeRingShared>>>(
+                    wq, wd, static_cast<f16*>(workspace.act),
+                    static_cast<float*>(workspace.partials),
+                    static_cast<unsigned>(in_dim),
+                    static_cast<unsigned>(out_dim),
+                    static_cast<unsigned>(kSplitSeq));
+            } else {
+                __choreo_device_q4_0_wgmma_5120_split4<<<sgrid, 128>>>(
+                    wq, wd, static_cast<f16*>(workspace.act),
+                    static_cast<float*>(workspace.partials),
+                    static_cast<unsigned>(in_dim),
+                    static_cast<unsigned>(out_dim),
+                    static_cast<unsigned>(kSplitSeq));
+            }
         } else if (in_dim == 6144) {
             __choreo_device_q4_0_wgmma_6144_split4<<<sgrid, 128>>>(
                 wq, wd, static_cast<f16*>(workspace.act),

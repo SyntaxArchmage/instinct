@@ -152,6 +152,18 @@ struct Key {
   仍 0.371 ms，parity diff 0.00243759 不变。`test_croqtile_pipe` 在
   5120×17408 的 seq 128 与 60-token padded tail 上逐位对比
   `[2, out_dim, 128]` partials。
+- 5120 的 4-way split-K 行（GDN z）另有同构的 pipeline 变体
+  （`q4_0_wgmma_5120_split4_pipe`）：每个 block_k 只迭代自己那 20 个 K tile
+  （10 个 pair）的区间，weight/activation 的显式 tile 下标形式与 17408 split2
+  一致，输出仍是固定顺序的 `[4, out_dim, tokens]` partials。只在 Q4_0、
+  `in_dim=5120`、`splits=4`、`seq=128` 的整 tile 路由（z 是 96 output block ×
+  4 = 384 block）；partial chunk 保持 serial split4。ring repair 相同
+  （`32+127`）。这个 kernel 也不加 launch bound：185 registers / 2 block per SM
+  的实测比 168-register 的 3-block bound 快（kernel-only 0.080 vs 0.082 ms），
+  384 block 的两波并未拖慢该行。实测 z 行 seq=128：0.101 ms（原 0.133，
+  bar 0.126），seq=68 端 0.133 ms 不变，parity diff 0.00143623 不变。
+  `test_croqtile_pipe` 在 6144×5120 的 seq 128 与 60-token padded tail 上逐位
+  对比 `[4, out_dim, 128]` partials。
 - epilogue（None / Residual / SiluMul / Sigmoid / SoftplusAffine）折进 transpose
   kernel，不增加一次 pass；语义与 `linear.cu` 的 `store_epilogue` 一致。
 - 生成代码里的 `f16` 必须用 `__USE_CUDA_TYPE__`（原生 `__half`）；若用
