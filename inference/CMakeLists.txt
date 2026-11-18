@@ -214,6 +214,29 @@ if(BUILD_TESTING)
     add_test(NAME kernel.plan COMMAND test_kernel_plan)
     set_tests_properties(kernel.plan PROPERTIES SKIP_RETURN_CODE 77)
 
+    if(INSTINCT_WITH_CROQTILE)
+      # The pipelined 5120 arm's standalone gate includes both generated
+      # kernels itself and links only the runtime, so the arm object is not
+      # duplicated. It must compile as CUDA despite the .cpp suffix.
+      add_executable(test_croqtile_pipe tests/unit/test_croqtile_pipe.cpp)
+      set_source_files_properties(tests/unit/test_croqtile_pipe.cpp
+                                  PROPERTIES LANGUAGE CUDA)
+      target_include_directories(test_croqtile_pipe PRIVATE
+                                 src include "${CROQTILE_ROOT}/runtime"
+                                 "${CUTLASS_ROOT}/include")
+      target_compile_definitions(test_croqtile_pipe PRIVATE
+                                 CUTLASS_ENABLE_TENSOR_CORE_MMA=1
+                                 __CHOREO_TARGET_CUTE__ __USE_CUDA_TYPE__
+                                 INSTINCT_CROQTILE_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_5120_pipe.cu")
+      target_compile_options(test_croqtile_pipe PRIVATE
+                             $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+      set_target_properties(test_croqtile_pipe PROPERTIES CUDA_ARCHITECTURES 90a)
+      target_link_libraries(test_croqtile_pipe PRIVATE instinct_runtime_cuda
+                            CUDA::cudart instinct_warnings)
+      add_test(NAME kernel.croqtile_pipe COMMAND test_croqtile_pipe)
+      set_tests_properties(kernel.croqtile_pipe PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
     add_executable(test_cuda_device_buffer tests/unit/test_cuda_device_buffer.cpp)
     target_include_directories(test_cuda_device_buffer PRIVATE src)
     target_link_libraries(test_cuda_device_buffer PRIVATE instinct_runtime_cuda

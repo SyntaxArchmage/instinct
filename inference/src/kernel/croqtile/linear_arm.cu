@@ -17,6 +17,7 @@
 #include "generated/q4_0_wgmma_17408_split2.cu"
 #include "generated/q4_1_wgmma_17408_split2.cu"
 #include "generated/q4_0_wgmma_5120.cu"
+#include "generated/q4_0_wgmma_5120_pipe.cu"
 #include "generated/q4_0_wgmma_5120_split4.cu"
 #include "generated/q4_0_wgmma_5120_split8.cu"
 #include "generated/q4_0_wgmma_6144.cu"
@@ -387,10 +388,32 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         return cuda::finish_launch();
     }
     if (in_dim == 5120) {
-        __choreo_device_q4_0_wgmma_5120<<<grid, 128>>>(
-            wq, wd, static_cast<f16*>(workspace.act),
-            static_cast<float*>(workspace.out), static_cast<unsigned>(in_dim),
-            static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
+        // The pipelined kernel pays for its two-stage rotation in registers, so
+        // it only wins on the full 128-token tile with at least a full wave of
+        // output blocks (the 272-block gate/up rows, 192-block wq and 160-block
+        // wqkv). Narrow and partial routes keep the serial kernel.
+        if (seq == kSplitSeq && out_dim % 64 == 0 &&
+            out_blocks >= kSplitBlockLimit) {
+            // The kernel indexes one future_ring slot per warp of its
+            // 128-thread block; the +127 is the alignment the ring pointer can
+            // consume inside the dynamic pool. test_croqtile_pipe asserts both
+            // this pool size and the source-level ring repair.
+            constexpr int kPipeWarps = 128 / 32;
+            constexpr int kPipeSharedBytes =
+                kPipeWarps * static_cast<int>(sizeof(choreo::future_ring<6>)) +
+                (kSplitSeq - 1);
+            __choreo_device_q4_0_wgmma_5120_pipe<<<grid, 128,
+                                                   kPipeSharedBytes>>>(
+                wq, wd, static_cast<f16*>(workspace.act),
+                static_cast<float*>(workspace.out), static_cast<unsigned>(in_dim),
+                static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
+        } else {
+            __choreo_device_q4_0_wgmma_5120<<<grid, 128>>>(
+                wq, wd, static_cast<f16*>(workspace.act),
+                static_cast<float*>(workspace.out),
+                static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+                static_cast<unsigned>(seq));
+        }
     } else if (in_dim == 6144) {
         __choreo_device_q4_0_wgmma_6144<<<grid, 128>>>(
             wq, wd, static_cast<f16*>(workspace.act),

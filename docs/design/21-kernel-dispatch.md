@@ -123,6 +123,22 @@ struct Key {
   一致。K 循环的 bound 仍是 cdiv(K, 64)（用 guard 限定区间），若按 split 的 tile
   数收紧 bound，activation chunk stride 会变成 K / 收紧后的 tile 数而错位。宽行
   （gate/up、wq、wqkv）已在 ≥128 个输出 block，保持非 split kernel。
+- 5120 的宽行另有 pipeline 变体（`q4_0_wgmma_5120_pipe`）：qs 与 activation 各
+  两段 128-K 的 cp.async 轮转，首尾 stage peel，dequant + WGMMA 与下一段拷贝
+  重叠。只在整 128-token tile、`out_dim % 64 == 0`、输出 block ≥128 时路由
+  （gate/up 17408/272、wq 12288/192、wqkv 10240/160）；partial chunk 与低于
+  tile 的 seq 保持 serial kernel。实测 seq=128：gate 0.209、up 0.217、
+  wq 0.169、wqkv 0.168 ms（serial arm 0.260/0.268/0.207/0.205），非目标行不变。
+- pipeline 的生成物带两处显式 post-generation repair，并写进 `.cu` 的
+  provenance 头：choreo 1.0.8.pre-beta 只为 32-thread group 发射并初始化一个
+  `future_ring<6>`（`threadIdx.x <= 1`，动态 smem `8+127`），而 128-thread block
+  按 `__CHOREO_GROUP_ID__ = threadIdx.x / 32` 索引 ring，因此需改成每 warp 一个
+  slot（`threadIdx.x <= blockDim.x / 32 - 1`）并传 `32+127` 动态 smem；另外
+  peeled pipeline 会用到 193 个寄存器、每 SM 只能驻留 2 个 block，272-block 的
+  gate/up 行因此多付一波，加 `__launch_bounds__(128, 3)` 后压到 168 个寄存器、
+  每 SM 3 个 block。`test_croqtile_pipe` 在源码层断言这两处 repair，并跑
+  compute-sanitizer 下的逐位 parity（10240/12288/17408 × 5120，seq 128 与
+  60-token tail）；重新生成后必须重贴，否则 harness 直接失败。
 - epilogue（None / Residual / SiluMul / Sigmoid / SoftplusAffine）折进 transpose
   kernel，不增加一次 pass；语义与 `linear.cu` 的 `store_epilogue` 一致。
 - 生成代码里的 `f16` 必须用 `__USE_CUDA_TYPE__`（原生 `__half`）；若用
@@ -164,6 +180,7 @@ inference/src/kernel/croqtile/generated/*.cu  # 生成产物（入库，带 prov
 inference/src/kernel/croqtile/linear_arm.cu   # host wrapper + activation dequant + transpose
 inference/src/kernel/croqtile/linear_arm.h
 inference/tests/unit/test_kernel_plan.cpp
+inference/tests/unit/test_croqtile_pipe.cpp  # pipeline 的独立 sanitizer/parity gate
 ```
 
 ## Tradeoffs

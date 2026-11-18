@@ -1,0 +1,104 @@
+// Q4_0 linear, WGMMA arm specialized to in_dim = 5120 (27B MLP gate/up),
+// pipelined: two 128-K stages of qs bytes and activations are copied
+// asynchronously, so the next stage overlaps the current dequant + WGMMA. The
+// first and last stages are peeled so the steady-state loop can swap the two
+// future handles without clamping an out-of-range prefetch.
+// Reads the engine's packed Q4_0 layout through two typed views of the same
+// buffer (f16 scales at every 9th word, qs bytes from byte 2 of each 18-byte
+// block), stages qs bytes in shared, dequantizes into a register fragment, and
+// writes f32 output in [out_dim, tokens] order. Kernel-only: linear_arm.cu owns
+// the launch, workspace and transpose. Regenerate with choreo (see
+// generated/q4_0_wgmma_5120_pipe.cu's provenance header, which also records the
+// post-generation repairs this source requires).
+#define GK 5120
+#define BK 32
+#define KH (GK * 18 / BK)
+#define S9 (GK * 9 / BK)
+#define STAGE_K (2 * 64)
+#define STAGE_BYTES (18 * STAGE_K / BK)
+
+__co__ void q4_0_wgmma_5120_pipe(global u8 [M, KH] wq, global f16 [M, S9] wd,
+                        global f16 [N, K] act, global f32 [M, N] output) {
+  int WARP_M = 64, WARP_N = 128, TILE_K = 64;
+  int NR = cdiv(K, STAGE_K);
+  wq_cur = dma.any;
+  wq_next = dma.any;
+  a_cur = dma.any;
+  a_next = dma.any;
+  parallel {block_m, block_n} by [cdiv(M, WARP_M), cdiv(N, WARP_N)] : block {
+    shared u8 [WARP_M, STAGE_BYTES] wq_s[2];
+    shared f16 [WARP_N, TILE_K] rhs_s0, rhs_s1;
+    acc = mma.fill.f32 0.0f;
+    with {iv_r} in [NR] {
+      wq_cur = dma.copy.async wq.subspan(WARP_M, STAGE_BYTES).at(block_m, iv_r) => wq_s[0];
+      wq_next = dma.copy.async wq.subspan(WARP_M, STAGE_BYTES).at(block_m, iv_r + 1) => wq_s[1];
+      a_cur = dma.copy.async.swiz<128> act.subspan(WARP_N, TILE_K).at(block_n, iv_r * 2) => rhs_s0;
+      a_next = dma.copy.async.swiz<128> act.subspan(WARP_N, TILE_K).at(block_n, iv_r * 2 + 1) => rhs_s1;
+      foreach iv_r(1:-1) {
+        stage = iv_r % 2;
+        wcur = 1 - stage;
+        wait wq_cur, a_cur;
+        parallel by 1 : group-4 {
+          frag f16 [WARP_M, TILE_K] lhs_f0;
+          apply {i, j} in lhs_f0.span {
+            lhs_f0.at(i, j) = wd.at(block_m * WARP_M + i, ((iv_r - 1) * 4 + j / BK) * 9) * __to<f16>((j % BK < 16 ? __to<s32>(wq_s[wcur].at(i, (j / BK) * 18 + 2 + (j % BK) % 16)) % 16 : __to<s32>(wq_s[wcur].at(i, (j / BK) * 18 + 2 + (j % BK) % 16)) / 16) - 8);
+          }
+          mma.row.row acc, lhs_f0, rhs_s0;
+        }
+        a_cur = dma.copy.async.swiz<128> act.subspan(WARP_N, TILE_K).at(block_n, iv_r * 2) => rhs_s0;
+        wait a_next;
+        parallel by 1 : group-4 {
+          frag f16 [WARP_M, TILE_K] lhs_f1;
+          apply {i, j} in lhs_f1.span {
+            lhs_f1.at(i, j) = wd.at(block_m * WARP_M + i, ((iv_r - 1) * 4 + 2 + j / BK) * 9) * __to<f16>((j % BK < 16 ? __to<s32>(wq_s[wcur].at(i, 36 + (j / BK) * 18 + 2 + (j % BK) % 16)) % 16 : __to<s32>(wq_s[wcur].at(i, 36 + (j / BK) * 18 + 2 + (j % BK) % 16)) / 16) - 8);
+          }
+          mma.row.row acc, lhs_f1, rhs_s1;
+        }
+        a_next = dma.copy.async.swiz<128> act.subspan(WARP_N, TILE_K).at(block_n, iv_r * 2 + 1) => rhs_s1;
+        wq_cur = dma.copy.async wq.subspan(WARP_M, STAGE_BYTES).at(block_m, iv_r + 1) => wq_s[wcur];
+        swap(wq_cur, wq_next);
+      }
+      last = NR - 1;
+      lcur = 1 - last % 2;
+      wait wq_cur, a_cur;
+      parallel by 1 : group-4 {
+        frag f16 [WARP_M, TILE_K] lhs_f2;
+        apply {i, j} in lhs_f2.span {
+          lhs_f2.at(i, j) = wd.at(block_m * WARP_M + i, ((last - 1) * 4 + j / BK) * 9) * __to<f16>((j % BK < 16 ? __to<s32>(wq_s[lcur].at(i, (j / BK) * 18 + 2 + (j % BK) % 16)) % 16 : __to<s32>(wq_s[lcur].at(i, (j / BK) * 18 + 2 + (j % BK) % 16)) / 16) - 8);
+        }
+        mma.row.row acc, lhs_f2, rhs_s0;
+      }
+      a_cur = dma.copy.async.swiz<128> act.subspan(WARP_N, TILE_K).at(block_n, last * 2) => rhs_s0;
+      wait a_next;
+      parallel by 1 : group-4 {
+        frag f16 [WARP_M, TILE_K] lhs_f3;
+        apply {i, j} in lhs_f3.span {
+          lhs_f3.at(i, j) = wd.at(block_m * WARP_M + i, ((last - 1) * 4 + 2 + j / BK) * 9) * __to<f16>((j % BK < 16 ? __to<s32>(wq_s[lcur].at(i, 36 + (j / BK) * 18 + 2 + (j % BK) % 16)) % 16 : __to<s32>(wq_s[lcur].at(i, 36 + (j / BK) * 18 + 2 + (j % BK) % 16)) / 16) - 8);
+        }
+        mma.row.row acc, lhs_f3, rhs_s1;
+      }
+      a_next = dma.copy.async.swiz<128> act.subspan(WARP_N, TILE_K).at(block_n, last * 2 + 1) => rhs_s1;
+      swap(wq_cur, wq_next);
+      last_stage = last % 2;
+      wait wq_cur, a_cur;
+      parallel by 1 : group-4 {
+        frag f16 [WARP_M, TILE_K] lhs_f4;
+        apply {i, j} in lhs_f4.span {
+          lhs_f4.at(i, j) = wd.at(block_m * WARP_M + i, (last * 4 + j / BK) * 9) * __to<f16>((j % BK < 16 ? __to<s32>(wq_s[last_stage].at(i, (j / BK) * 18 + 2 + (j % BK) % 16)) % 16 : __to<s32>(wq_s[last_stage].at(i, (j / BK) * 18 + 2 + (j % BK) % 16)) / 16) - 8);
+        }
+        mma.row.row acc, lhs_f4, rhs_s0;
+      }
+      wait a_next;
+      parallel by 1 : group-4 {
+        frag f16 [WARP_M, TILE_K] lhs_f5;
+        apply {i, j} in lhs_f5.span {
+          lhs_f5.at(i, j) = wd.at(block_m * WARP_M + i, (last * 4 + 2 + j / BK) * 9) * __to<f16>((j % BK < 16 ? __to<s32>(wq_s[last_stage].at(i, 36 + (j / BK) * 18 + 2 + (j % BK) % 16)) % 16 : __to<s32>(wq_s[last_stage].at(i, 36 + (j / BK) * 18 + 2 + (j % BK) % 16)) / 16) - 8);
+        }
+        mma.row.row acc, lhs_f5, rhs_s1;
+      }
+    }
+    shared f32 [WARP_M, WARP_N] output_s;
+    mma.store acc, output_s;
+    dma.copy output_s => output.subspan(WARP_M, WARP_N).at(block_m, block_n);
+  }
+}
