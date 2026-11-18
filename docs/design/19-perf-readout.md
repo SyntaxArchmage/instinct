@@ -548,6 +548,15 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   不含两侧单请求 prefill 的 ~2.5× 差距，所以跨引擎的裸 req/s 比（~47%）不能读成
   调度收益。未决：speedup 的阈值、以及 llama 侧同一 burst 的波动是 slot 争用还是
   测量噪声，需要重复与 `-np` 扫描才能回答。
+- **2026-11-18 readout（HEAD `43e15ec`，Qwen3.8-27B Q4_0，GPU 1，cold
+  process）**：standard tier 中位数 prefill **1388.3/1509.8/1346.8/623.7 t/s**、
+  decode **71.2/69.9/67.1/55.7 t/s**（ctx-128/1024/4096/32768），gate pass、
+  score 2.7402、parity ok。这是 kernel plan 的 CroqTile arms 与 pipelined staging
+  接入后的首个 standard readout：相对 `cd2fd74` 的 prefill
+  780.3/779.4/731.4/448.4 分别 +78%/+94%/+84%/+39%；decode 基本不变。run 在
+  `benchmark/results/readout/20261118T162134Z-43e15ec58ff0-441815/run.json`
+  （gitignored，measuring host）；README 的单请求 instinct 列来自这一行。同
+  commit 的 tuning tier 记录 1346.1 t/s。
 - **2026-11-17 readout（HEAD `cd2fd74`，Qwen3.8-27B Q4_0，GPU 1，cold
   process）**：standard tier 中位数 prefill **780.3/779.4/731.4/448.4 t/s**、
   decode **72.2/70.9/68.0/55.9 t/s**（ctx-128/1024/4096/32768），gate pass、
