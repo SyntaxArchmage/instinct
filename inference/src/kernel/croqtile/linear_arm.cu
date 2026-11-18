@@ -25,6 +25,7 @@
 #include "generated/q4_0_wgmma_5120_split8.cu"
 #include "generated/q4_0_wgmma_6144.cu"
 #include "generated/q4_0_wgmma_6144_split4.cu"
+#include "generated/q4_0_wgmma_6144_split4_pipe.cu"
 #include "generated/f16_gemm_6144_split4.cu"
 #include "generated/f16_gemm_6144_split4_pipe.cu"
 
@@ -444,11 +445,26 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                     static_cast<unsigned>(kSplitSeq));
             }
         } else if (in_dim == 6144) {
-            __choreo_device_q4_0_wgmma_6144_split4<<<sgrid, 128>>>(
-                wq, wd, static_cast<f16*>(workspace.act),
-                static_cast<float*>(workspace.partials),
-                static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
-                static_cast<unsigned>(kSplitSeq));
+            // The attention wo row is 80 output blocks x 4 splits = 320
+            // blocks: the three-block bound keeps it in one wave, while the
+            // natural 195-register form would pay a second and lose to the
+            // serial kernel. Partial chunks stay serial.
+            if (seq == kSplitSeq) {
+                __choreo_device_q4_0_wgmma_6144_split4_pipe<<<
+                    sgrid, 128, kPipeRingShared>>>(
+                    wq, wd, static_cast<f16*>(workspace.act),
+                    static_cast<float*>(workspace.partials),
+                    static_cast<unsigned>(in_dim),
+                    static_cast<unsigned>(out_dim),
+                    static_cast<unsigned>(kSplitSeq));
+            } else {
+                __choreo_device_q4_0_wgmma_6144_split4<<<sgrid, 128>>>(
+                    wq, wd, static_cast<f16*>(workspace.act),
+                    static_cast<float*>(workspace.partials),
+                    static_cast<unsigned>(in_dim),
+                    static_cast<unsigned>(out_dim),
+                    static_cast<unsigned>(kSplitSeq));
+            }
         } else if (in_dim == 17408 && seq == kSplitSeq) {
             // The 2-way split down row is 80 output blocks per split (160
             // total): one wave at two blocks per SM, so the peeled rotation
