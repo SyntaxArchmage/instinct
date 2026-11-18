@@ -82,10 +82,12 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
         // One fused gate/up entry: up = up_sum * silu(gate) is bitwise with the
         // two calls, the plan's route fuses the staging and combine, and a
         // non-fused call falls back inside the entry.
+        // The down type lets the pair drop its f32 up store when the down row
+        // will consume the f16 tile; a non-arm down keeps the f32 output.
         status = kc::linear_gate_up(
             weights.gate.data(), weights.up.data(), weights.gate.type(),
             weights.up.type(), normed, seq, ffn, hidden, /*gate_y=*/nullptr, up,
-            q4_shared ? &q4 : nullptr, &swiglu);
+            q4_shared ? &q4 : nullptr, &swiglu, weights.down.type());
     }
     if (status == kc::Status::Ok) {
         status = kc::linear_residual(weights.down.data(), weights.down.type(), up,

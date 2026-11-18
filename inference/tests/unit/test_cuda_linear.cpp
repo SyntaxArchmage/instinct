@@ -954,6 +954,135 @@ void check_mlp_gate_up_pair() {
                 down_staged_ms, down_f16_ms, down_staged_ms / down_f16_ms);
     CHECK(down_f16_ms <= down_staged_ms * 0.95);
 
+    // (i) The deployed chain drops the f32 up: with the down row's type the
+    // pair writes only the f16 tile when that down key resolves to the arm and
+    // the type is f16-capable. A sentinel preloaded into the up buffer must
+    // survive untouched on the skip; a non-f16 down type (the guard) must keep
+    // the f32 path bitwise with the two calls.
+    // The down-row timings above re-quantized the activation, so take a fresh
+    // prepared handle for the fed pair calls here.
+    instinct::kernel::cuda::Q4Activation live_skip;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, seq, in_dim, 1e-5f,
+                                              normed, &live_skip) == Status::Ok);
+    const auto sentinel = instinct::test::pattern(
+        static_cast<std::size_t>(seq) * out_dim, 11, 3, 5);
+    instinct::test::DeviceBuffer skip_up;
+    CHECK(skip_up.allocate(y_bytes));
+    auto* skip_up_ptr = static_cast<float*>(skip_up.data());
+    auto up_equals_sentinel = [&]() {
+        std::vector<float> stored(static_cast<std::size_t>(seq) * out_dim);
+        CHECK(skip_up.download(stored.data(), y_bytes));
+        return std::memcmp(stored.data(), sentinel.data(), y_bytes) == 0;
+    };
+    // (i.a) Guard: F32 is not f16-capable, so the down key cannot take the
+    // tile and the pair writes the f32 up exactly as before.
+    CHECK(skip_up.upload(sentinel.data(), y_bytes));
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+              normed, seq, out_dim, in_dim, nullptr, skip_up_ptr, &live_skip,
+              &swiglu, instinct::kernel::kTypeF32) == Status::Ok);
+    {
+        std::vector<float> written(static_cast<std::size_t>(seq) * out_dim);
+        std::vector<float> routed(written.size());
+        CHECK(skip_up.download(written.data(), y_bytes));
+        CHECK(ref_up.download(routed.data(), y_bytes));
+        // The reference up is from the two routed calls; ref_up still holds
+        // the (g) pair's bitwise-equal result.
+        const bool bitwise =
+            std::memcmp(written.data(), routed.data(), y_bytes) == 0;
+        std::printf("mlp gate/up pair guard (f32 down) up=%s\n",
+                    bitwise ? "bitwise" : "DIFF");
+        CHECK(bitwise);
+    }
+    // (i.b) A Q4_0 down row routes to the arm, so the pair skips the f32 up
+    // store and only the f16 tile is written.
+    CHECK(skip_up.upload(sentinel.data(), y_bytes));
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+              normed, seq, out_dim, in_dim, nullptr, skip_up_ptr, &live_skip,
+              &swiglu, instinct::test::kQ4_0) == Status::Ok);
+    CHECK(up_equals_sentinel());
+    std::printf("mlp gate/up pair skip_up: f32 up untouched, f16 tile live\n");
+
+    // (j) The Q4_1 down rows consume the same tile: the staged path pays the
+    // f32->q8->f16 round trip, the f16 handoff does not.
+    const auto down_q41_weight = instinct::test::q4_1_data(
+        static_cast<std::size_t>(kDownOut) * out_dim);
+    instinct::test::DeviceBuffer device_down_q41;
+    instinct::test::DeviceBuffer q41_default;
+    instinct::test::DeviceBuffer q41_f16;
+    instinct::test::DeviceBuffer q41_staged;
+    CHECK(device_down_q41.allocate(down_q41_weight.size()));
+    CHECK(device_down_q41.upload(down_q41_weight.data(),
+                                 down_q41_weight.size()));
+    CHECK(q41_default.allocate(down_bytes));
+    CHECK(q41_f16.allocate(down_bytes));
+    CHECK(q41_staged.allocate(down_bytes));
+    const auto* down_q41_ptr =
+        static_cast<const void*>(device_down_q41.data());
+    auto* q41_default_ptr = static_cast<float*>(q41_default.data());
+    auto* q41_f16_ptr = static_cast<float*>(q41_f16.data());
+    auto* q41_staged_ptr = static_cast<float*>(q41_staged.data());
+
+    // A Q4_1 down key routes to the arm too, so the pair skips the f32 up.
+    instinct::kernel::cuda::F16Activation swiglu_q41;
+    CHECK(skip_up.upload(sentinel.data(), y_bytes));
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+              normed, seq, out_dim, in_dim, nullptr, skip_up_ptr, &live_skip,
+              &swiglu_q41, instinct::kernel::kTypeQ4_1) == Status::Ok);
+    CHECK(up_equals_sentinel());
+
+    // The Default dp4a Q4_1 row is the band reference (input: the two calls'
+    // swiglu, bitwise with the tile); the staged path is the row baseline.
+    instinct::kernel::plan::set_forced_arm(instinct::kernel::plan::Arm::Default);
+    CHECK(instinct::kernel::cuda::linear_residual(
+              down_q41_ptr, instinct::kernel::kTypeQ4_1, ref_up_ptr, seq,
+              kDownOut, out_dim, residual_ptr, q41_default_ptr) == Status::Ok);
+    instinct::kernel::plan::clear_forced_arm();
+    CHECK(instinct::kernel::cuda::linear_residual(
+              down_q41_ptr, instinct::kernel::kTypeQ4_1, ref_up_ptr, seq,
+              kDownOut, out_dim, residual_ptr, q41_f16_ptr, &swiglu_q41) ==
+          Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_residual(
+              down_q41_ptr, instinct::kernel::kTypeQ4_1, ref_up_ptr, seq,
+              kDownOut, out_dim, residual_ptr, q41_staged_ptr, nullptr) ==
+          Status::Ok);
+    {
+        std::vector<float> reference(static_cast<std::size_t>(seq) * kDownOut);
+        std::vector<float> f16(static_cast<std::size_t>(seq) * kDownOut);
+        std::vector<float> staged(reference.size());
+        CHECK(q41_default.download(reference.data(), down_bytes));
+        CHECK(q41_f16.download(f16.data(), down_bytes));
+        CHECK(q41_staged.download(staged.data(), down_bytes));
+        double max_abs = 0.0;
+        for (float value : reference) {
+            max_abs = std::max(max_abs, static_cast<double>(std::fabs(value)));
+        }
+        const double diff = instinct::test::max_abs_diff(f16, reference);
+        std::printf(
+            "mlp q4_1 down f16 handoff 128/5120/17408: max_abs_diff=%.6g "
+            "max_abs=%.6g\n",
+            diff, max_abs);
+        CHECK(diff <= 5e-3 * std::max(max_abs, 1.0));
+    }
+    auto run_q41_staged = [&]() {
+        return instinct::kernel::cuda::linear_residual(
+            down_q41_ptr, instinct::kernel::kTypeQ4_1, ref_up_ptr, seq, kDownOut,
+            out_dim, residual_ptr, q41_staged_ptr, nullptr);
+    };
+    auto run_q41_f16 = [&]() {
+        return instinct::kernel::cuda::linear_residual(
+            down_q41_ptr, instinct::kernel::kTypeQ4_1, ref_up_ptr, seq, kDownOut,
+            out_dim, residual_ptr, q41_f16_ptr, &swiglu_q41);
+    };
+    const double q41_staged_ms = time_calls(run_q41_staged);
+    const double q41_f16_ms = time_calls(run_q41_f16);
+    std::printf("mlp q4_1 down row 128/5120/17408: staged=%.3f ms "
+                "f16_handoff=%.3f ms speedup=%.2fx\n",
+                q41_staged_ms, q41_f16_ms, q41_staged_ms / q41_f16_ms);
+    CHECK(q41_f16_ms <= q41_staged_ms * 0.95);
+
     // (f) Pair timing on the deployed shape with a live prepared handle: the
     // fused entry saves one staging, the gate re-read and one launch. Without
     // CroqTile the entry only runs the two dispatches, so there is nothing to
@@ -972,10 +1101,15 @@ void check_mlp_gate_up_pair() {
         }
         return status;
     };
+    // The deployed call: no gate buffer, the pair's f16 out-handle, and the
+    // Q4_0 down type, so the f32 up store is skipped whenever the down row
+    // consumes the tile.
+    instinct::kernel::cuda::F16Activation timed_swiglu;
     auto run_fused = [&]() {
         return instinct::kernel::cuda::linear_gate_up(
             gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0, normed,
-            seq, out_dim, in_dim, fused_gate_ptr, fused_up_ptr, &timed);
+            seq, out_dim, in_dim, nullptr, fused_up_ptr, &timed, &timed_swiglu,
+            instinct::test::kQ4_0);
     };
     const double two_ms = time_calls(run_two);
     const double fused_ms = time_calls(run_fused);
@@ -983,11 +1117,10 @@ void check_mlp_gate_up_pair() {
         "mlp gate/up pair 128/17408/5120: two_calls=%.3f ms fused=%.3f ms "
         "speedup=%.2fx\n",
         two_ms, fused_ms, two_ms / fused_ms);
-    // The fused entry saves one activation staging, one launch and the up
-    // combine's 8.9 MB gate re-read (~5-8 us on the measured window); the
-    // round's >=2% row gate (fused <= 0.388 ms against the 0.396 ms clean
-    // baseline) rides on that printed row, so pin a 2 us floor here rather than
-    // a ratio the window noise can cross.
+    // The fused entry saves one activation staging, one launch, the up
+    // combine's gate re-read and (with the down type) the f32 gate/up stores;
+    // the round's row gate rides on the printed row, so pin a 2 us floor here
+    // rather than a ratio the window noise can cross.
     CHECK(fused_ms <= two_ms - 0.002);
 #endif
 }

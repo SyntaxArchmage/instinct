@@ -1170,7 +1170,8 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
                       std::int32_t gate_type, std::int32_t up_type,
                       const float* x, int seq, int out_dim, int in_dim,
                       float* gate_y, float* up_y,
-                      const Q4Activation* prepared, F16Activation* swiglu) {
+                      const Q4Activation* prepared, F16Activation* swiglu,
+                      std::int32_t down_type) {
     if (gate_weight == nullptr || up_weight == nullptr || x == nullptr ||
         up_y == nullptr || seq <= 0 || out_dim <= 0 || in_dim <= 0) {
         return Status::Error;
@@ -1190,10 +1191,21 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
         plan::lookup({plan::Op::Linear, up_type, seq, out_dim, in_dim,
                       static_cast<std::int32_t>(Epilogue::SiluMul)}) ==
             plan::Arm::CroqTileQ4Wgmma;
+    // The fused pair can drop its f32 up store only when the down row that
+    // consumes the swiglu will take the f16 tile instead: the down key (the
+    // transposed pair shape with the Residual epilogue) must resolve to the
+    // CroqTile arm and its weight type must be f16-capable. Anything else
+    // leaves the f32 up written exactly as before.
+    const bool down_takes_tile =
+        swiglu != nullptr &&
+        (down_type == kTypeQ4_0 || down_type == kTypeQ4_1) &&
+        plan::lookup({plan::Op::Linear, down_type, seq, in_dim, out_dim,
+                      static_cast<std::int32_t>(Epilogue::Residual)}) ==
+            plan::Arm::CroqTileQ4Wgmma;
     if (routed && prepared_is_live(prepared, seq, in_dim)) {
         const Status status = croqtile::linear_gate_up(
             gate_weight, up_weight, gate_type, up_type, x, seq, out_dim, in_dim,
-            gate_y, up_y, prepared, swiglu);
+            gate_y, up_y, prepared, swiglu, down_takes_tile);
         if (status != Status::Unsupported) {
             // The fused call serves both plan rows; keep the per-row counters
             // aligned with the two dispatches it replaces.

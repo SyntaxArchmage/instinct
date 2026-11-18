@@ -251,16 +251,25 @@ struct Key {
   quantize + stage_activation（省掉 q8 往返 17.8 MB 与两次 launch），否则照旧
   从 f32 staging——stale/mismatched handle 绝不被消费。模型
   `swiglu_mlp_block` 因此不再分配 gate buffer：pair 传 `gate_y=nullptr` +
-  out-handle，down 把 handle 传回。实测 `test_cuda_linear`：fused pair 0.379 vs
-  two_calls 0.386 ms（f32 up 仍逐位）；down row staged 0.186 → f16 0.168 ms
-  （1.10×，-9.7%；相对 0.182 ms 的 plan baseline 为 -7.7%）；带 handle 的 down
-  行相对 Default 的 sentinel 是 max_abs_diff=45998 / max_abs=2.23e7
-  （rel 2.1e-3，仍在 5e-3 带内；test_kernel_plan 的注册行不传 handle，sentinel
-  保持 0.00243759）。stale/mismatched handle 被忽略，结果与无 handle 的 staged
-  路径逐位；fused fallback（非 Q4_0、partial chunk、非 CroqTile build）用
+  out-handle，down 把 handle 传回。handoff 完成后（2026-11-19）两个缺口也补上：
+  (1) pair 接收 down row 的 weight type，dispatch 解析 down key（把 pair 的
+  in_dim/out_dim 转置 + `Residual`），只有该 key 命中 arm 且类型是 f16-capable
+  （Q4_0/Q4_1）时才把 `skip_up` 传给 arm、省掉 f32 up 的 8.9 MB store；非 arm
+  down 或非 f16 类型照旧写 f32 up（guard 与两次调用逐位）。(2) `linear_q4_1`
+  与 Q4_0 路径共用同一个 `f16_activation_ready` 检查与 act 指针选择，所以 8 个
+  Q4_1 ffn_down 层也消费该 tile、跳过 q8 往返。实测 `test_cuda_linear`：deployed
+  fused pair 0.356-0.359 vs two_calls 0.368-0.369 ms（f32 up 在无 down type /
+  F32 down type 时仍逐位）；Q4_0 down row staged 0.182 → f16 0.165 ms（1.10×），
+  sentinel max_abs_diff=46142 / max_abs 2.23e7（rel 2.1e-3）；Q4_1 down row
+  staged 0.197 → f16 0.180 ms（1.10×，-8.6%），sentinel 730144 / 3.54e8
+  （rel 2.1e-3）；带 handle 的 down 行相对 Default 都在 5e-3 带内
+  （test_kernel_plan 的注册行不传 handle，sentinel 保持 0.00243759 /
+  0.00180054）。stale/mismatched handle 被忽略，结果与无 handle 的 staged 路径
+  逐位；fused fallback（非 Q4_0、partial chunk、非 CroqTile build）用
   `linear.cu` 的 thread-local gate scratch 桥接 SiluMul 链并保持与两次 dispatch
   的逐位性。pinned ctx-4096 median 1520.28 → 1532.98 / 1533.74 t/s
-  （+0.84% / +0.89%，两次运行）。
+  （+0.84% / +0.89%，两次运行）；handoff 完成后 1554.27 → 1556.71 / 1557.51
+  t/s（+0.16% / +0.21%，两次运行）。
 - 6144 的 4-way split-K 行（attention wo）也有同构的 pipeline 变体
   （`q4_0_wgmma_6144_split4_pipe`）：GK=6144（`KH=3456`、`S9=1728`），每个
   block_k 24 个 K tile（12 个 pair），显式 act tile 下标与 5120 split4 相同，

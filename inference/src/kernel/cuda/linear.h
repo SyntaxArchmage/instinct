@@ -86,13 +86,17 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
 // `gate_y` may be null: the fused route then skips the gate store. `swiglu`
 // optionally receives an f16 handle to the swiglu output (filled only when the
 // fused route runs; the fallback leaves it empty), which linear_residual can
-// consume as a prepared activation.
+// consume as a prepared activation. `down_type` is the weight type of the down
+// row that consumes the swiglu: when its plan key resolves to the arm and the
+// type is f16-capable, the fused route drops the f32 up store (the f16 tile
+// replaces it); otherwise up_y is written exactly as before.
 Status linear_gate_up(const void* gate_weight, const void* up_weight,
                       std::int32_t gate_type, std::int32_t up_type,
                       const float* x, int seq, int out_dim, int in_dim,
                       float* gate_y, float* up_y,
                       const Q4Activation* prepared = nullptr,
-                      F16Activation* swiglu = nullptr);
+                      F16Activation* swiglu = nullptr,
+                      std::int32_t down_type = -1);
 
 // Fused epilogue: y = residual + weight * x, with residual [seq, out_dim].
 // Same type/alignment contract as linear. y may alias residual but not x;
