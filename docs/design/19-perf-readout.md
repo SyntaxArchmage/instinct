@@ -46,6 +46,7 @@ tier：
 | smoke | ctx-128, ctx-1024 | 3 | false | 每次 push 的 CI（约 25 s/model load 后） |
 | standard | smoke + ctx-4096 + ctx-32768 | 3 | true | B0 baseline / RSI promotion |
 | long | standard + ctx-131072 | 1 | false | manual/weekly；128K reject-only |
+| tuning | ctx-4096 | 5 | false | 每个 accepted dev-loop iteration 的单 case 记录；进 CSV，不进 README |
 
 B0（2026-10-29，H800 PCIe GPU 1，Qwen3.8-27B Q4_0，cold process，2 次 clean run
 accept）committed baseline 的中位数：
@@ -62,6 +63,10 @@ accept）committed baseline 的中位数：
 OPEN 保持 provisional。GPU 0 上常驻外部 `xinfer` 进程，首次 CI 运行被污染成
 `unstable`；B0 与 CI 因此固定 GPU 1。
 
+- `tuning` 是 dev-loop 在 accepted commit 之后跑的 per-iteration 记录：单 case
+  `ctx-4096`、5 次 cold-process，`report --csv` 自动并入 `perf-read-out.csv`；
+  README 的单请求表仍只取 latest clean standard gate-pass run。tuning 有独立
+  tier digest，不影响 standard baseline。
 - tier 的 `promotion` 与 case 的 `gate`/`promote` 是 suite 数据，不是 prose：
   smoke 永不 promotable；`ctx-128` 只记录/trend，不参与 gate；`ctx-131072` gate 但
   promote=false，只能触发 REJECT。

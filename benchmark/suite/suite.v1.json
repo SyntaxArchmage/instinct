@@ -89,6 +89,13 @@
         "ctx-131072"
       ],
       "promotion": false
+    },
+    "tuning": {
+      "reps": 5,
+      "cases": [
+        "ctx-4096"
+      ],
+      "promotion": false
     }
   },
   "parity": {
