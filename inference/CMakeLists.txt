@@ -229,6 +229,7 @@ if(BUILD_TESTING)
                                  __CHOREO_TARGET_CUTE__ __USE_CUDA_TYPE__
                                  INSTINCT_CROQTILE_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_5120_pipe.cu"
                                  INSTINCT_CROQTILE_SPLIT2_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_17408_split2_pipe.cu"
+                                 INSTINCT_CROQTILE_DOWN4_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_17408_split4_pipe.cu"
                                  INSTINCT_CROQTILE_SPLIT4_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_5120_split4_pipe.cu"
                                  INSTINCT_CROQTILE_Q41_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_1_wgmma_17408_split2_pipe.cu"
                                  INSTINCT_CROQTILE_WO_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_6144_split4_pipe.cu"

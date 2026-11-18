@@ -14,8 +14,8 @@
 // adds them only when INSTINCT_WITH_CROQTILE is on. They also bring in
 // `using namespace choreo;`, so keep them last and qualify cuda:: names.
 #include "generated/q4_0_wgmma_17408.cu"
-#include "generated/q4_0_wgmma_17408_split2.cu"
-#include "generated/q4_0_wgmma_17408_split2_pipe.cu"
+#include "generated/q4_0_wgmma_17408_split4.cu"
+#include "generated/q4_0_wgmma_17408_split4_pipe.cu"
 #include "generated/q4_1_wgmma_17408_split2.cu"
 #include "generated/q4_1_wgmma_17408_split2_pipe.cu"
 #include "generated/q4_0_wgmma_5120.cu"
@@ -89,7 +89,7 @@ int split_count(int in_dim, int out_blocks) {
     switch (in_dim) {
         case 5120: return 4;
         case 6144: return 4;
-        case 17408: return 2;
+        case 17408: return 4;
         default: return 0;
     }
 }
@@ -705,18 +705,19 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                     static_cast<unsigned>(kSplitSeq));
             }
         } else if (in_dim == 17408 && seq == kSplitSeq) {
-            // The 2-way split down row is 80 output blocks per split (160
-            // total): one wave at two blocks per SM, so the peeled rotation
-            // wins without an occupancy bound. Partial chunks stay serial
-            // because they only pad the activation; they are not a full tile.
-            __choreo_device_q4_0_wgmma_17408_split2_pipe<<<
+            // The 4-way split down row is 80 output blocks per split (320
+            // total). The pipelined kernel is launched with the bound the
+            // measured route chose (see the artifact's provenance header).
+            // Partial chunks stay serial because they only pad the
+            // activation; they are not a full tile.
+            __choreo_device_q4_0_wgmma_17408_split4_pipe<<<
                 sgrid, 128, kPipeRingShared>>>(
                 wq, wd, static_cast<f16*>(workspace.act),
                 static_cast<float*>(workspace.partials),
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(kSplitSeq));
         } else {
-            __choreo_device_q4_0_wgmma_17408_split2<<<sgrid, 128>>>(
+            __choreo_device_q4_0_wgmma_17408_split4<<<sgrid, 128>>>(
                 wq, wd, static_cast<f16*>(workspace.act),
                 static_cast<float*>(workspace.partials),
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),

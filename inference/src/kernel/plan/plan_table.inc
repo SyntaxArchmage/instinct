@@ -13,7 +13,7 @@ PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 17408, 5120, kEpilogueNone,
 // 0.267 ms vs dp4a 0.747 ms (2.79x), SiluMul in the transpose; exact seq 128.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 17408, 5120, kEpilogueSiluMul,
          Arm::CroqTileQ4Wgmma)
-// 0.376 ms vs dp4a 0.775 ms (2.06x); 80 CTAs, 2-way split-K, rel 8.0e-5;
+// 0.183 ms vs dp4a 0.775 ms (4.24x); 80 CTAs, 4-way split-K, rel 8.0e-5;
 // exact seq 128.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 5120, 17408, kEpilogueResidual,
          Arm::CroqTileQ4Wgmma)
