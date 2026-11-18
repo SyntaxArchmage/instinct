@@ -1,4 +1,5 @@
 #include "kernel/cuda/linear.h"
+#include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/rms_norm.h"
 
 #include "cuda_fixture.h"
@@ -616,6 +617,247 @@ void check_q4_pair_guard() {
     }
 }
 
+// The MLP gate/up pair: [17408, 5120] Q4_0 matrices over one prepared
+// activation at the plan's exact 128-token tile, where both rows run the
+// bounded 2-way split. The fused entry must be bitwise with
+// linear() + linear_silu_mul() on both outputs (prepared and in-call
+// quantization), fall back bitwise for a partial chunk and a non-Q4_0 type
+// pair, and, with CroqTile compiled in, its fused pair row must stay >=2%
+// below the two-call baseline (0.396 ms on the clean tree).
+void check_mlp_gate_up_pair() {
+    using instinct::kernel::cuda::Status;
+    constexpr int out_dim = 17408;  // Qwen3.8-27B feed_forward_length
+    constexpr int in_dim = 5120;    // embedding_length
+    constexpr int seq = 128;        // the plan rows' exact prefill width
+    const auto gate_weight =
+        instinct::test::q4_0_data(static_cast<std::size_t>(out_dim) * in_dim);
+    const auto up_weight = instinct::test::q4_0_data(
+        static_cast<std::size_t>(out_dim) * in_dim, 3);
+    const auto x = instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim,
+                                           9, 4, 17);
+    const auto norm = instinct::test::pattern(in_dim, 5, 2, 13);
+    const std::size_t y_bytes =
+        static_cast<std::size_t>(seq) * out_dim * sizeof(float);
+
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_up;
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_norm;
+    instinct::test::DeviceBuffer device_normed;
+    instinct::test::DeviceBuffer fused_gate;
+    instinct::test::DeviceBuffer fused_up;
+    instinct::test::DeviceBuffer ref_gate;
+    instinct::test::DeviceBuffer ref_up;
+    CHECK(device_gate.allocate(gate_weight.size()));
+    CHECK(device_gate.upload(gate_weight.data(), gate_weight.size()));
+    CHECK(device_up.allocate(up_weight.size()));
+    CHECK(device_up.upload(up_weight.data(), up_weight.size()));
+    CHECK(device_x.allocate(x.size() * sizeof(float)));
+    CHECK(device_x.upload(x.data(), x.size() * sizeof(float)));
+    CHECK(device_norm.allocate(norm.size() * sizeof(float)));
+    CHECK(device_norm.upload(norm.data(), norm.size() * sizeof(float)));
+    CHECK(device_normed.allocate(x.size() * sizeof(float)));
+    CHECK(fused_gate.allocate(y_bytes));
+    CHECK(fused_up.allocate(y_bytes));
+    CHECK(ref_gate.allocate(y_bytes));
+    CHECK(ref_up.allocate(y_bytes));
+    const auto* gate_ptr = static_cast<const void*>(device_gate.data());
+    const auto* up_ptr = static_cast<const void*>(device_up.data());
+    const auto* x_ptr = static_cast<const float*>(device_x.data());
+    const auto* norm_ptr = static_cast<const float*>(device_norm.data());
+    auto* normed = static_cast<float*>(device_normed.data());
+    auto* fused_gate_ptr = static_cast<float*>(fused_gate.data());
+    auto* fused_up_ptr = static_cast<float*>(fused_up.data());
+    auto* ref_gate_ptr = static_cast<float*>(ref_gate.data());
+    auto* ref_up_ptr = static_cast<float*>(ref_up.data());
+
+    // The two outputs land in the same buffers for every case, so the byte
+    // count selects the rows each case wrote.
+    auto compare = [&](const char* name, std::size_t bytes) {
+        std::vector<float> fg(bytes / sizeof(float));
+        std::vector<float> fu(bytes / sizeof(float));
+        std::vector<float> rg(bytes / sizeof(float));
+        std::vector<float> ru(bytes / sizeof(float));
+        CHECK(fused_gate.download(fg.data(), bytes));
+        CHECK(fused_up.download(fu.data(), bytes));
+        CHECK(ref_gate.download(rg.data(), bytes));
+        CHECK(ref_up.download(ru.data(), bytes));
+        const bool gate_bitwise = std::memcmp(fg.data(), rg.data(), bytes) == 0;
+        const bool up_bitwise = std::memcmp(fu.data(), ru.data(), bytes) == 0;
+        std::printf("mlp gate/up pair %-16s gate=%s up=%s\n", name,
+                    gate_bitwise ? "bitwise" : "DIFF",
+                    up_bitwise ? "bitwise" : "DIFF");
+        CHECK(gate_bitwise);
+        CHECK(up_bitwise);
+    };
+
+    // (a) The deployed shape with the prepared activation the model passes:
+    // both outputs bitwise with the two routed calls.
+    instinct::kernel::cuda::Q4Activation handle;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, seq, in_dim, 1e-5f,
+                                              normed, &handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+              normed, seq, out_dim, in_dim, fused_gate_ptr, fused_up_ptr,
+              &handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              gate_ptr, instinct::test::kQ4_0, normed, seq, out_dim, in_dim,
+              ref_gate_ptr, &handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_silu_mul(
+              up_ptr, instinct::test::kQ4_0, normed, seq, out_dim, in_dim,
+              ref_gate_ptr, ref_up_ptr, &handle) == Status::Ok);
+    compare("prepared", y_bytes);
+
+    // (b) No prepared handle: the in-call quantization must match too.
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+              x_ptr, seq, out_dim, in_dim, fused_gate_ptr, fused_up_ptr,
+              nullptr) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              gate_ptr, instinct::test::kQ4_0, x_ptr, seq, out_dim, in_dim,
+              ref_gate_ptr, nullptr) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_silu_mul(
+              up_ptr, instinct::test::kQ4_0, x_ptr, seq, out_dim, in_dim,
+              ref_gate_ptr, ref_up_ptr, nullptr) == Status::Ok);
+    compare("quantized", y_bytes);
+
+    // (c) A partial chunk (60 tokens) is not a plan row, so both sides take the
+    // generic dispatches; the pair entry must stay their drop-in.
+    constexpr int kTail = 60;
+    const auto tail = instinct::test::pattern(
+        static_cast<std::size_t>(kTail) * in_dim, 7, 3, 11);
+    instinct::test::DeviceBuffer device_tail;
+    CHECK(device_tail.allocate(tail.size() * sizeof(float)));
+    CHECK(device_tail.upload(tail.data(), tail.size() * sizeof(float)));
+    const auto* tail_ptr = static_cast<const float*>(device_tail.data());
+    instinct::kernel::cuda::Q4Activation tail_handle;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(tail_ptr, norm_ptr, kTail, in_dim,
+                                              1e-5f, normed,
+                                              &tail_handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+              normed, kTail, out_dim, in_dim, fused_gate_ptr, fused_up_ptr,
+              &tail_handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              gate_ptr, instinct::test::kQ4_0, normed, kTail, out_dim, in_dim,
+              ref_gate_ptr, &tail_handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_silu_mul(
+              up_ptr, instinct::test::kQ4_0, normed, kTail, out_dim, in_dim,
+              ref_gate_ptr, ref_up_ptr, &tail_handle) == Status::Ok);
+    compare("partial chunk", static_cast<std::size_t>(kTail) * out_dim *
+                                 sizeof(float));
+
+    // (d) A non-Q4_0 type pair leaves the fused route; the two generic
+    // dispatches are reproduced bitwise.
+    constexpr int kSmallOut = 512;
+    constexpr int kSmallIn = 512;
+    constexpr int kSmallSeq = 8;
+    const auto q5_weight = instinct::test::q5_k_data(
+        static_cast<std::size_t>(kSmallOut) * kSmallIn);
+    const auto small_x = instinct::test::pattern(
+        static_cast<std::size_t>(kSmallSeq) * kSmallIn, 5, 2, 9);
+    instinct::test::DeviceBuffer device_q5;
+    instinct::test::DeviceBuffer device_small_x;
+    CHECK(device_q5.allocate(q5_weight.size()));
+    CHECK(device_q5.upload(q5_weight.data(), q5_weight.size()));
+    CHECK(device_small_x.allocate(small_x.size() * sizeof(float)));
+    CHECK(device_small_x.upload(small_x.data(), small_x.size() * sizeof(float)));
+    const auto* q5_ptr = static_cast<const void*>(device_q5.data());
+    const auto* small_x_ptr = static_cast<const float*>(device_small_x.data());
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              q5_ptr, q5_ptr, instinct::kernel::kTypeQ5_K,
+              instinct::kernel::kTypeQ5_K, small_x_ptr, kSmallSeq, kSmallOut,
+              kSmallIn, fused_gate_ptr, fused_up_ptr, nullptr) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              q5_ptr, instinct::kernel::kTypeQ5_K, small_x_ptr, kSmallSeq,
+              kSmallOut, kSmallIn, ref_gate_ptr, nullptr) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_silu_mul(
+              q5_ptr, instinct::kernel::kTypeQ5_K, small_x_ptr, kSmallSeq,
+              kSmallOut, kSmallIn, ref_gate_ptr, ref_up_ptr, nullptr) ==
+          Status::Ok);
+    compare("non-Q4_0 pair", static_cast<std::size_t>(kSmallSeq) * kSmallOut *
+                                sizeof(float));
+
+    // (e) A stale prepared handle is rejected exactly as the single calls do.
+    instinct::kernel::cuda::Q4Activation stale;
+    instinct::kernel::cuda::Q4Activation fresh;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, seq, in_dim, 1e-5f,
+                                              normed, &stale) == Status::Ok);
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, seq, in_dim, 1e-5f,
+                                              normed, &fresh) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+              normed, seq, out_dim, in_dim, fused_gate_ptr, fused_up_ptr,
+              &stale) == Status::Error);
+    CHECK(instinct::kernel::cuda::linear(
+              gate_ptr, instinct::test::kQ4_0, normed, seq, out_dim, in_dim,
+              ref_gate_ptr, &stale) == Status::Error);
+    CHECK(instinct::kernel::cuda::linear_silu_mul(
+              up_ptr, instinct::test::kQ4_0, normed, seq, out_dim, in_dim,
+              ref_gate_ptr, ref_up_ptr, &stale) == Status::Error);
+    std::printf("mlp gate/up pair stale handle rejected as the singles do\n");
+
+#if defined(INSTINCT_WITH_CROQTILE)
+    // (f) Pair timing on the deployed shape with a live prepared handle: the
+    // fused entry saves one staging, the gate re-read and one launch. Without
+    // CroqTile the entry only runs the two dispatches, so there is nothing to
+    // measure or assert here.
+    instinct::kernel::cuda::Q4Activation timed;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, seq, in_dim, 1e-5f,
+                                              normed, &timed) == Status::Ok);
+    auto run_two = [&]() {
+        Status status = instinct::kernel::cuda::linear(
+            gate_ptr, instinct::test::kQ4_0, normed, seq, out_dim, in_dim,
+            ref_gate_ptr, &timed);
+        if (status == Status::Ok) {
+            status = instinct::kernel::cuda::linear_silu_mul(
+                up_ptr, instinct::test::kQ4_0, normed, seq, out_dim, in_dim,
+                ref_gate_ptr, ref_up_ptr, &timed);
+        }
+        return status;
+    };
+    auto run_fused = [&]() {
+        return instinct::kernel::cuda::linear_gate_up(
+            gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0, normed,
+            seq, out_dim, in_dim, fused_gate_ptr, fused_up_ptr, &timed);
+    };
+    auto time_pair = [&](auto&& run) {
+        for (int warmup = 0; warmup < 2; ++warmup) CHECK(run() == Status::Ok);
+        cudaEvent_t start;
+        cudaEvent_t stop;
+        CHECK(cudaEventCreate(&start) == cudaSuccess);
+        CHECK(cudaEventCreate(&stop) == cudaSuccess);
+        constexpr int kReps = 10;
+        {
+            // The public entries finish the launch per call; defer the stream
+            // sync so the event window measures kernels, not host round trips.
+            instinct::kernel::cuda::DeferSync defer;
+            CHECK(cudaEventRecord(start) == cudaSuccess);
+            for (int rep = 0; rep < kReps; ++rep) CHECK(run() == Status::Ok);
+            CHECK(cudaEventRecord(stop) == cudaSuccess);
+            CHECK(cudaEventSynchronize(stop) == cudaSuccess);
+        }
+        float ms = 0.0f;
+        CHECK(cudaEventElapsedTime(&ms, start, stop) == cudaSuccess);
+        CHECK(cudaEventDestroy(start) == cudaSuccess);
+        CHECK(cudaEventDestroy(stop) == cudaSuccess);
+        return ms / kReps;
+    };
+    const double two_ms = time_pair(run_two);
+    const double fused_ms = time_pair(run_fused);
+    std::printf(
+        "mlp gate/up pair 128/17408/5120: two_calls=%.3f ms fused=%.3f ms "
+        "speedup=%.2fx\n",
+        two_ms, fused_ms, two_ms / fused_ms);
+    // The fused entry saves one activation staging, one launch and the up
+    // combine's 8.9 MB gate re-read (~5-8 us on the measured window); the
+    // round's >=2% row gate (fused <= 0.388 ms against the 0.396 ms clean
+    // baseline) rides on that printed row, so pin a 2 us floor here rather than
+    // a ratio the window noise can cross.
+    CHECK(fused_ms <= two_ms - 0.002);
+#endif
+}
+
 // GDN beta/alpha [48, 5120] are the only narrow-out_dim linears in the 27B
 // GGUF, and they are F32. Time the full-tile widths (1..4 run the tail kernels
 // that the bitwise gate already covers); the two row blocks of the 4-row tile
@@ -1197,6 +1439,7 @@ int main() {
         check_q4_narrow_scaling();
         check_q4_pair();
         check_q4_pair_guard();
+        check_mlp_gate_up_pair();
         check_alpha_beta_scaling();
         check_alpha_beta_pair();
         check_alpha_beta_pair_guard();

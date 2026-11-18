@@ -1136,6 +1136,52 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
     return dispatch_linear(weight1, type1, x, seq, out_dim, in_dim, {}, y1, prepared);
 }
 
+Status linear_gate_up(const void* gate_weight, const void* up_weight,
+                      std::int32_t gate_type, std::int32_t up_type,
+                      const float* x, int seq, int out_dim, int in_dim,
+                      float* gate_y, float* up_y,
+                      const Q4Activation* prepared) {
+    if (gate_weight == nullptr || up_weight == nullptr || x == nullptr ||
+        gate_y == nullptr || up_y == nullptr || seq <= 0 || out_dim <= 0 ||
+        in_dim <= 0) {
+        return Status::Error;
+    }
+#if defined(INSTINCT_WITH_CROQTILE)
+    // The fused route exists only while both rows are the plan's arm at this
+    // seq; the arm itself checks the concrete b3 shape and returns Unsupported.
+    // The stale-handle rejection is folded in so a dead handle falls through to
+    // the two dispatches, which reject it exactly as the single calls do.
+    const bool routed =
+        plan::lookup({plan::Op::Linear, gate_type, seq, out_dim, in_dim,
+                      static_cast<std::int32_t>(Epilogue::None)}) ==
+            plan::Arm::CroqTileQ4Wgmma &&
+        plan::lookup({plan::Op::Linear, up_type, seq, out_dim, in_dim,
+                      static_cast<std::int32_t>(Epilogue::SiluMul)}) ==
+            plan::Arm::CroqTileQ4Wgmma;
+    if (routed && prepared_is_live(prepared, seq, in_dim)) {
+        const Status status = croqtile::linear_gate_up(
+            gate_weight, up_weight, gate_type, up_type, x, seq, out_dim, in_dim,
+            gate_y, up_y, prepared);
+        if (status != Status::Unsupported) {
+            // The fused call serves both plan rows; keep the per-row counters
+            // aligned with the two dispatches it replaces.
+            plan::note(plan::Arm::CroqTileQ4Wgmma);
+            plan::note(plan::Arm::CroqTileQ4Wgmma);
+            return status;
+        }
+    }
+#endif
+    // Every other shape or type pair runs the two dispatches, so the entry is a
+    // drop-in for the two calls (including their stale-handle and
+    // unsupported-type errors).
+    Status status = dispatch_linear(gate_weight, gate_type, x, seq, out_dim,
+                                    in_dim, {}, gate_y, prepared);
+    if (status != Status::Ok) return status;
+    return dispatch_linear(up_weight, up_type, x, seq, out_dim, in_dim,
+                           {Epilogue::SiluMul, gate_y, nullptr, nullptr}, up_y,
+                           prepared);
+}
+
 Status linear_residual(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim, const float* residual,
                        float* y) {

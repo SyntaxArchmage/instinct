@@ -78,13 +78,13 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
     kc::Status status = kc::rms_norm_q4(x, norm, seq, hidden, config.rms_epsilon,
                                        normed, q4_shared ? &q4 : nullptr);
     if (status == kc::Status::Ok) {
-        status = kc::linear(weights.gate.data(), weights.gate.type(), normed, seq,
-                            ffn, hidden, gate, q4_shared ? &q4 : nullptr);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::linear_silu_mul(weights.up.data(), weights.up.type(), normed,
-                                     seq, ffn, hidden, gate, up,
-                                     q4_shared ? &q4 : nullptr);
+        // One fused gate/up entry: gate_y and up = up_sum * silu(gate) are
+        // bitwise with the two calls, and the plan's route fuses the staging
+        // and combine. Other shapes/types fall back inside the entry.
+        status = kc::linear_gate_up(
+            weights.gate.data(), weights.up.data(), weights.gate.type(),
+            weights.up.type(), normed, seq, ffn, hidden, gate, up,
+            q4_shared ? &q4 : nullptr);
     }
     if (status == kc::Status::Ok) {
         status = kc::linear_residual(weights.down.data(), weights.down.type(), up, seq,

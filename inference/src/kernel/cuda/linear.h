@@ -64,6 +64,18 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
                    int in_dim, float* y0, float* y1,
                    const Q4Activation* prepared = nullptr);
 
+// The MLP gate/up pair: gate_y = gate_weight * x and
+// up_y = (up_weight * x) * silu(gate_y), in one call over the shared
+// activation. When both rows are the plan's arm this stages the activation
+// once and runs one paired combine (no re-read of gate_y), and both outputs are
+// bitwise with linear() + linear_silu_mul(); otherwise it falls back to those
+// two dispatches (still bitwise, including their stale-handle rejection).
+Status linear_gate_up(const void* gate_weight, const void* up_weight,
+                      std::int32_t gate_type, std::int32_t up_type,
+                      const float* x, int seq, int out_dim, int in_dim,
+                      float* gate_y, float* up_y,
+                      const Q4Activation* prepared = nullptr);
+
 // Fused epilogue: y = residual + weight * x, with residual [seq, out_dim].
 // Same type/alignment contract as linear. y may alias residual but not x;
 // saves a separate residual_add launch and pass over y in the block chains.

@@ -44,10 +44,12 @@ struct Workspace {
     void* act = nullptr;
     void* out = nullptr;
     void* partials = nullptr;
+    void* partials_up = nullptr;
     void* weights = nullptr;
     std::size_t act_capacity = 0;
     std::size_t out_capacity = 0;
     std::size_t partial_capacity = 0;
+    std::size_t partial_up_capacity = 0;
     std::size_t weights_capacity = 0;
 };
 thread_local Workspace workspace;
@@ -409,6 +411,71 @@ __global__ void combine_epilogue_float4_kernel(const float* partials, float* dst
         tile[threadIdx.x * 4 + 3][threadIdx.y]);
     const long index = static_cast<long>(token) * rows + out;
     store_float4_epilogue(result, index, out, epilogue, dst);
+}
+
+// The fused MLP gate/up pair's combine: two split-K partial sets reduced in
+// one pass that writes gate_y (the gate sum, the None epilogue's float4 store)
+// and up_y (the up sum times silu of the in-register gate value). The sums
+// take the same fixed split order and float4 lane shape as the separate
+// combine_epilogue_float4_kernel calls, and the up multiply is the same
+// silu_value expression float4_epilogue applies to its data tensor, so both
+// outputs are bitwise with the two single-row combines. Full 32x32 tiles only;
+// the fused route is 128x17408.
+__global__ void combine_gate_up_float4_kernel(const float* gate_partials,
+                                              const float* up_partials,
+                                              float* gate_dst, float* up_dst,
+                                              int rows, int partial_stride,
+                                              int splits) {
+    __shared__ float gate_tile[32][33];
+    __shared__ float up_tile[32][33];
+    const int sx = blockIdx.x * 32 + threadIdx.x * 4;
+    const int sy = blockIdx.y * 32 + threadIdx.y;
+    float4 gate = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 up = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int split = 0; split < splits; ++split) {
+        const long offset =
+            (static_cast<long>(split) * rows + sy) * partial_stride + sx;
+        const float4 gate_part =
+            *reinterpret_cast<const float4*>(gate_partials + offset);
+        const float4 up_part =
+            *reinterpret_cast<const float4*>(up_partials + offset);
+        gate.x += gate_part.x;
+        gate.y += gate_part.y;
+        gate.z += gate_part.z;
+        gate.w += gate_part.w;
+        up.x += up_part.x;
+        up.y += up_part.y;
+        up.z += up_part.z;
+        up.w += up_part.w;
+    }
+    gate_tile[threadIdx.y][threadIdx.x * 4 + 0] = gate.x;
+    gate_tile[threadIdx.y][threadIdx.x * 4 + 1] = gate.y;
+    gate_tile[threadIdx.y][threadIdx.x * 4 + 2] = gate.z;
+    gate_tile[threadIdx.y][threadIdx.x * 4 + 3] = gate.w;
+    up_tile[threadIdx.y][threadIdx.x * 4 + 0] = up.x;
+    up_tile[threadIdx.y][threadIdx.x * 4 + 1] = up.y;
+    up_tile[threadIdx.y][threadIdx.x * 4 + 2] = up.z;
+    up_tile[threadIdx.y][threadIdx.x * 4 + 3] = up.w;
+    __syncthreads();
+    const int token = blockIdx.x * 32 + threadIdx.y;
+    const int out = blockIdx.y * 32 + threadIdx.x * 4;
+    const long index = static_cast<long>(token) * rows + out;
+    const float4 gate_result = make_float4(
+        gate_tile[threadIdx.x * 4 + 0][threadIdx.y],
+        gate_tile[threadIdx.x * 4 + 1][threadIdx.y],
+        gate_tile[threadIdx.x * 4 + 2][threadIdx.y],
+        gate_tile[threadIdx.x * 4 + 3][threadIdx.y]);
+    float4 up_result = make_float4(
+        up_tile[threadIdx.x * 4 + 0][threadIdx.y],
+        up_tile[threadIdx.x * 4 + 1][threadIdx.y],
+        up_tile[threadIdx.x * 4 + 2][threadIdx.y],
+        up_tile[threadIdx.x * 4 + 3][threadIdx.y]);
+    up_result.x *= cuda::silu_value(gate_result.x);
+    up_result.y *= cuda::silu_value(gate_result.y);
+    up_result.z *= cuda::silu_value(gate_result.z);
+    up_result.w *= cuda::silu_value(gate_result.w);
+    store_float4_epilogue(gate_result, index, out, {}, gate_dst);
+    *reinterpret_cast<float4*>(up_dst + index) = up_result;
 }
 
 // Split-K partials [splits, rows, cols] -> [cols, rows]: the sum goes in a
@@ -817,6 +884,71 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
             static_cast<const float*>(workspace.out), y, out_dim, seq,
             epilogue);
     }
+    return cuda::finish_launch();
+}
+
+cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
+                            std::int32_t gate_type, std::int32_t up_type,
+                            const float* x, int seq, int out_dim, int in_dim,
+                            float* gate_y, float* up_y,
+                            const cuda::Q4Activation* prepared) {
+    if (!cuda::valid_linear_args(gate_weight, x, gate_y, seq, out_dim, in_dim) ||
+        !cuda::valid_linear_args(up_weight, x, up_y, seq, out_dim, in_dim)) {
+        return cuda::Status::Error;
+    }
+    // The fused route is the plan's exact gate/up shape: Q4_0 weights,
+    // 17408x5120 at the 128-token tile, where both rows run the bounded 2-way
+    // split. Anything else stays with the caller's two calls.
+    if (gate_type != instinct::kernel::kTypeQ4_0 ||
+        up_type != instinct::kernel::kTypeQ4_0) {
+        return cuda::Status::Unsupported;
+    }
+    if (seq != kSplitSeq || in_dim != 5120 || out_dim != 17408) {
+        return cuda::Status::Unsupported;
+    }
+    if (!wgmma_device()) return cuda::Status::Unsupported;
+
+    if (prepared == nullptr && !cuda::quantize_activation_q8(x, seq, in_dim)) {
+        return cuda::Status::Error;
+    }
+    constexpr int kSplits = 2;
+    const std::size_t partial_bytes = static_cast<std::size_t>(kSplits) *
+                                      out_dim * kSplitSeq * sizeof(float);
+    if (!reserve(workspace.act, workspace.act_capacity,
+                 static_cast<std::size_t>(kSplitSeq) * in_dim *
+                     sizeof(__half)) ||
+        !reserve(workspace.partials, workspace.partial_capacity,
+                 partial_bytes) ||
+        !reserve(workspace.partials_up, workspace.partial_up_capacity,
+                 partial_bytes)) {
+        return cuda::Status::Error;
+    }
+
+    // gate and up share the prepared activation: stage it once and run both
+    // bounded 2-way kernels into separate partial sets before the paired
+    // combine. The single-row path would stage the same tile twice.
+    stage_activation(seq, in_dim, true);
+    const int out_blocks = (out_dim + 63) / 64;
+    const dim3 sgrid(out_blocks, 1, kSplits);
+    auto* gate_wq =
+        const_cast<unsigned char*>(static_cast<const unsigned char*>(gate_weight));
+    auto* gate_wd = reinterpret_cast<f16*>(const_cast<void*>(gate_weight));
+    auto* up_wq =
+        const_cast<unsigned char*>(static_cast<const unsigned char*>(up_weight));
+    auto* up_wd = reinterpret_cast<f16*>(const_cast<void*>(up_weight));
+    __choreo_device_q4_0_wgmma_5120_split2_b3<<<sgrid, 128, kPipeRingShared>>>(
+        gate_wq, gate_wd, static_cast<f16*>(workspace.act),
+        static_cast<float*>(workspace.partials), static_cast<unsigned>(in_dim),
+        static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq));
+    __choreo_device_q4_0_wgmma_5120_split2_b3<<<sgrid, 128, kPipeRingShared>>>(
+        up_wq, up_wd, static_cast<f16*>(workspace.act),
+        static_cast<float*>(workspace.partials_up), static_cast<unsigned>(in_dim),
+        static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq));
+    const dim3 tgrid(seq / 32, out_dim / 32);
+    combine_gate_up_float4_kernel<<<tgrid, dim3(8, 32)>>>(
+        static_cast<const float*>(workspace.partials),
+        static_cast<const float*>(workspace.partials_up), gate_y, up_y, out_dim,
+        kSplitSeq, kSplits);
     return cuda::finish_launch();
 }
 }  // namespace instinct::kernel::croqtile

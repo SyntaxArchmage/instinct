@@ -57,7 +57,13 @@ struct Key {
   `Epilogue::None`，wo/ssm_out/ffn_down 为 `Residual`，seq=128）；
   `Sigmoid` / `SoftplusAffine` 不路由。`linear_pair` 两侧
   命中同一 arm 时走两次 arm 调用（wk/wv 共用一行 key），否则保持 fused dp4a 路径
-  （batch/decode 宽度的逐位契约不变）。
+  （batch/decode 宽度的逐位契约不变）。MLP 的 gate/up 是**有 SiluMul 链接**的一对
+  行，因此新增 `kc::linear_gate_up`：两侧 key（`None` 与 `SiluMul`）都命中 arm 时，
+  arm 只 stage 一次 activation、把两条 b3 split2 kernel 发到各自的 partials，再跑
+  一个 paired combine（逐个元素算两个和，up 用 in-register 的 gate 值套
+  `silu_value`），两路输出与两次 arm 调用**逐位**相同；任一 key 未命中、类型不是
+  Q4_0、或形状不是 17408×5120/seq128 时回退两次 dispatch（含 stale handle 拒绝）。
+  融合调用仍按两行记两次 arm invocation，保持模型层的 per-row 计数不变。
 - `Attention`：`s0=q_len, s1=kv_len, s2=(n_heads, n_kv_heads, head_dim)` 打包（后续）。
 - **seq 区间匹配**：每行登记 `[s0_lo, s0_hi]`，`s0_hi` 是 arm 的 128-token tile，
   `s0_lo` 是该行实测的 crossover（两端都必须 ≥5%）；lookup 对 `s0` 落在区间内即命中，
@@ -201,6 +207,19 @@ struct Key {
   守住。pinned ctx-4096 median 1451.19 → 1490.95 / 1490.22 t/s（+2.74% /
   +2.69%，两次运行）；gate/up 路由后 1483.52 → 1516.84 / 1511.28 t/s
   （+2.25% / +1.87%，两次运行）。
+- MLP gate/up 的成对入口（`kc::linear_gate_up` → `croqtile::linear_gate_up`）：
+  两条 b3 split2 kernel 写入各自的 `[2, 17408, 128]` partials，一个 paired
+  combine 同时写 gate（`None` 的 float4 store）与 up（`up_sum *
+  silu(gate_sum)`，gate 值是 in-register 的同一个 float），逐元素算术与两次
+  arm 调用的 combine 完全相同，所以两路输出逐位。相对两次调用：
+  `test_cuda_linear` 的 128/17408/5120 行 fused 0.377-0.379 vs 0.384-0.386 ms
+  （省一次 activation staging、一次 launch、up combine 重读 gate 的 8.9 MB，
+  ~5-8 µs；相对干净基线 0.396 ms 为 -4.5%）；staging 一次、两个 partials 缓冲
+  （thread-local grow-only，新增 17.8 MB）由 arm 拥有。回退路径（非 Q4_0 类型对、
+  partial chunk seq 60、任一 key 未命中）与两次 `dispatch_linear` 逐位，stale
+  prepared handle 与单次调用一样被拒。融合调用按两行记两次 arm invocation，
+  `models.cuda_real_model` 的 prefill plan-routing 计数保持不变。pinned
+  ctx-4096 median 1511.28 → 1520.92 / 1519.86 t/s（+0.64% / +0.57%，两次运行）。
 - 6144 的 4-way split-K 行（attention wo）也有同构的 pipeline 变体
   （`q4_0_wgmma_6144_split4_pipe`）：GK=6144（`KH=3456`、`S9=1728`），每个
   block_k 24 个 K tile（12 个 pair），显式 act tile 下标与 5120 split4 相同，

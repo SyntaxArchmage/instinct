@@ -756,6 +756,33 @@ trig/H2D 全部删除。同步返回。
   handle 都仍 `rejected as the singles do`，全部时间行不动（q4 narrow 0.033、
   q4 pair 0.028、f32 单次 0.011/0.014/0.020/0.028、f32 pair
   0.004/0.004/0.006/0.008），suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。
+  **MLP gate/up 的融合入口（2026-11-19）**：gate 与 up 是 MLP 里唯一的
+  “一个矩阵接 SiluMul、数据来自另一个矩阵”的行对，两侧都已命中 CroqTile 的
+  17408×5120 b3 split2 route（iter-6），但模型仍发两次 `kc::linear` +
+  `kc::linear_silu_mul`：每次各 stage 一遍同一份 128×5120 prepared activation
+  （~2.2 µs），且 up 的 combine 要把 gate 输出（8.9 MB）当 epilogue data 重读
+  （~5.7 µs）。新入口
+  `kc::linear_gate_up(gate_w, up_w, gate_type, up_type, x, seq, out_dim, in_dim,
+  gate_y, up_y, prepared)` 只在**两侧 key 都命中 plan arm**（`None` 与
+  `SiluMul`）且 prepared handle live 时走 arm 的融合路径：`croqtile::linear_gate_up`
+  校验 Q4_0 / 17408×5120 / seq128 / sm_90（否则 `Unsupported`），stage 一次
+  activation、把两条 `q4_0_wgmma_5120_split2_b3` 发到 arm 自己的两个
+  `[2, 17408, 128]` partials 缓冲（新增 17.8 MB thread-local grow-only），再跑
+  `combine_gate_up_float4_kernel`：两个 partial 集在同一个 pass 里按固定 split
+  序求和、经同一套 padded 32×33 tile 转置，gate 直接 float4 store，up 在寄存器里
+  用同一个 `silu_value(gate)` 相乘 —— 与两次单行 combine 的算术逐位相同。
+  回退到两次 `dispatch_linear`（含 stale handle 的拒绝语义）覆盖任一 key 未命中、
+  非 Q4_0 类型对、partial chunk 与其它形状。融合调用按两行记两次 arm invocation，
+  所以 `models.cuda_real_model` 的 prefill plan-routing 计数与两次调用时一致。
+  证据（`test_cuda_linear` 的 `check_mlp_gate_up_pair`）：128/17408/5120 的
+  prepared 与现场 quantize 两例 `gate=bitwise up=bitwise`；seq 60 partial chunk
+  与 Q5_K/Q5_K 类型对两例回退 `bitwise`；stale handle `rejected as the singles
+  do`；时间行 fused 0.377-0.379 vs two_calls 0.384-0.386 ms（相对干净基线
+  0.396 ms 为 -4.5%，高于 2% 门）。模型调用点 `swiglu_mlp_block` 已切到该入口，
+  `models.cuda_swiglu_mlp`、real-27B suite 与 `server-parity-e2e` 全绿，
+  test_kernel_plan 的每个 row sentinel 不变（0.00143623 / 0.00105 /
+  0.00243759 / 0.00178909 / 0.00180054 / 9.27246 / pair 0.00143623）；
+  pinned ctx-4096 median 1511.28 → 1520.92 / 1519.86 t/s（+0.64% / +0.57%）。
   **组合路径（调度器 + group cores）的端到端 guard（2026-11-09）**：focus 的门
   “greedy parity + c=2/4/8 readout” 的两个半边各自有覆盖——`models.cuda_real_model`
   证明 `decode_batch` 与串行 `decode` 逐位、`frontend.interleave` 证明交错 driver 的
