@@ -794,13 +794,13 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     f16* act = f16_ready ? static_cast<f16*>(workspace.act_swiglu)
                          : static_cast<f16*>(workspace.act);
 
-    // The 17408-out gate/up rows take the f16-partials b3 route at the full
-    // tile when the combine's float4 path applies: the split kernels store
-    // half the bytes and the combine reads half. Every other split row keeps
-    // f32 partials, and an epilogue outside the float4 combine keeps the f32
-    // b3 route.
-    const bool gate_up_f16 =
-        splits == 2 && out_dim == 17408 && seq == kSplitSeq &&
+    // The 5120 split rows (GDN z, GDN wqkv and MLP gate/up) take the
+    // f16-partials b3 route at the full tile when the combine's float4 path
+    // applies: the split kernels store half the bytes and the combine reads
+    // half. The wq row and the other split rows keep f32 partials, and an
+    // epilogue outside the float4 combine keeps the f32 b3 route.
+    const bool f16_partials =
+        splits == 2 && seq == kSplitSeq &&
         float4_epilogue_route(seq, out_dim, epilogue);
 
     // The packed Q4_0 buffer is viewed as qs bytes and as f16 scale words; both
@@ -818,14 +818,13 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(kSplitSeq));
         } else if (in_dim == 5120) {
-            // The z row is 96 output blocks x 2 splits = 192 blocks (one wave
-            // at the natural 185 registers); the wide wqkv row is 160 x 2 =
-            // 320 and gate/up are 272 x 2 = 544, both one wave only with the
-            // three-block-bound artifact. Partial chunks keep their serial
-            // kernel: the serial split2 on z, the unsplit pipe on the wide
-            // rows, whose split route needs the full tile.
+            // The z row is 96 output blocks x 2 splits = 192 blocks, the wide
+            // wqkv row 160 x 2 = 320 and gate/up 272 x 2 = 544; all three take
+            // the three-block-bound f16-partials artifact. Partial chunks keep
+            // their serial kernel: the serial split2 on z, the unsplit pipe on
+            // the wide rows, whose split route needs the full tile.
             if (splits == 2) {
-                if (gate_up_f16) {
+                if (f16_partials) {
                     __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
                         sgrid, 128, kPipeRingShared>>>(
                         wq, wd, act,
@@ -913,7 +912,7 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(kSplitSeq));
         }
-        combine_to_output(seq, out_dim, splits, epilogue, y, gate_up_f16);
+        combine_to_output(seq, out_dim, splits, epilogue, y, f16_partials);
         return cuda::finish_launch();
     }
     if (in_dim == 5120) {

@@ -207,22 +207,27 @@ struct Key {
   守住。pinned ctx-4096 median 1451.19 → 1490.95 / 1490.22 t/s（+2.74% /
   +2.69%，两次运行）；gate/up 路由后 1483.52 → 1516.84 / 1511.28 t/s
   （+2.25% / +1.87%，两次运行）。
-- gate/up 的 b3 split 行把 partials 存成 f16（`q4_0_wgmma_5120_split2_b3_f16p`
-  与 `_f16p_pipe`；serial 版是 `test_croqtile_pipe` 的逐位参照，生产只发射
-  pipe）：`mma.store` 直接落到 shared f16 tile（choreo 的 f32→f16
-  stmatrix lowering，生成物里是 `store_fragment_d_stmatrix_f32_f16`，所以
-  f16 store 不需要 post-generation repair；ring repair 与 128/3 bound 不变），
-  global partials 减半；plain 与 paired combine 各有一条 f16 读取路径（4 个
-  half 按同一固定 split 序转 f32 再累加，同一批 f16 值在 f32 路径上逐位等价）。
-  路由只在 17408×5120 的整 tile 且 combine 走 float4 时生效；wqkv 与其它 split
-  行保持 f32 partials，非 float4 epilogue 回退 f32 b3。实测 gate 行 0.193 →
-  0.186 ms（-3.6%），sentinel 从 0.00143623 移到 0.0219135（max_abs 38.52，
-  rel 5.7e-4，仍在 5e-3 带内）；up 行 0.201 → 0.190 ms（-5.5%），sentinel
-  0.0160201（max_abs 28.16，rel 5.7e-4）；fused pair 0.376 → 0.361 ms
-  （-4.0%），f16 pipe vs f16 serial partials 在 17408×5120 的 seq 128 与
-  60-token tail 上逐位一致，fused pair vs 两次调用仍逐位；kernel-only f16
-  pipe 0.167 vs f32 b3 0.170 ms。pinned ctx-4096 median 1531.78 →
-  1545.85 / 1546.94 t/s（+0.92% / +0.99%，两次运行）。
+- 5120 的 split 行（GDN z、GDN wqkv、MLP gate/up）把 partials 存成 f16
+  （`q4_0_wgmma_5120_split2_b3_f16p` 与 `_f16p_pipe`；serial 版是
+  `test_croqtile_pipe` 的逐位参照，生产只发射 pipe）：`mma.store` 直接落到
+  shared f16 tile（choreo 的 f32→f16 stmatrix lowering，生成物里是
+  `store_fragment_d_stmatrix_f32_f16`，所以 f16 store 不需要 post-generation
+  repair；ring repair 与 128/3 bound 不变），global partials 减半；plain 与
+  paired combine 各有一条 f16 读取路径（4 个 half 按同一固定 split 序转 f32
+  再累加，同一批 f16 值在 f32 路径上逐位等价）。路由在 6144/10240/17408 的整
+  tile 且 combine 走 float4 时生效；wq 与其它 split 行保持 f32 partials，非
+  float4 epilogue 回退 f32 b3。实测 gate 行 0.193 → 0.186 ms（-3.6%），
+  sentinel 从 0.00143623 移到 0.0219135（max_abs 38.52，rel 5.7e-4，仍在
+  5e-3 带内）；up 行 0.201 → 0.190 ms（-5.5%），sentinel 0.0160201
+  （max_abs 28.16，rel 5.7e-4）；wqkv 行 0.114 → 0.112 ms（-1.8%，低于本轮
+  3% 的 row bar，但快于 f32 b3，保留路由），sentinel 0.0219135；z 行 0.090 →
+  0.087 ms（-3.3%），sentinel 0.0219135；fused pair 0.376 → 0.361 ms
+  （-4.0%）。f16 pipe vs serial partials 在 6144/10240/17408×5120 的 seq 128
+  与 60-token tail 上逐位一致，fused pair vs 两次调用仍逐位；kernel-only
+  f16 pipe 对前一形态：z 0.076 vs 0.078、wqkv 0.097 vs 0.098、gate/up 0.173
+  vs 0.173 ms。pinned ctx-4096 median：前一轮 1531.78 → 1545.85 / 1546.94
+  t/s（+0.92% / +0.99%）；本轮 1545.50 → 1555.63 / 1558.89 t/s
+  （+0.66% / +0.87%，两次运行）。
 - MLP gate/up 的成对入口（`kc::linear_gate_up` → `croqtile::linear_gate_up`）：
   两条 b3 split2 kernel 写入各自的 `[2, 17408, 128]` partials，一个 paired
   combine 同时写 gate（`None` 的 float4 store）与 up（`up_sum *

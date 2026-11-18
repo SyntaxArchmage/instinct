@@ -1289,27 +1289,28 @@ void run_b3_route_case(int out_dim, bool routed) {
     }
 }
 
-// The gate/up rows now consume f16 partials: the pipeline kernel stores half
-// the bytes and the combine reads half. Time the f16-partials pipe against the
-// f32 b3 pipe it replaced at 17408x5120. The kernel store is mostly overlapped
-// on the compute, so the row win comes from the combine; test_kernel_plan and
-// test_cuda_linear carry the row gates, and this case pins that the f16 pipe
-// does not lose to the f32 one.
-void run_f16p_route_case() {
-    constexpr int kOut = 17408;
+// The 5120 split rows now consume f16 partials: the pipeline kernel stores
+// half the bytes and the combine reads half. Time the f16-partials pipe against
+// the route each row used before (the f32 b3 pipe on wqkv, gate/up and the
+// fused pair, the natural split2 pipe on z). The kernel store is mostly
+// overlapped on the compute, so the row win comes from the combine;
+// test_kernel_plan and test_cuda_linear carry the row gates, and this case
+// pins that the f16 pipe does not lose to the previous kernel.
+void run_f16p_route_case(int out_dim) {
     constexpr int kIn = 5120;
     constexpr int kSeq = 128;
-    const SplitShape f16p{"f16p", kOut, kIn, 2, kSeq, true};
-    const SplitShape b3{"b3", kOut, kIn, 2, kSeq};
+    const SplitShape f16p{"f16p", out_dim, kIn, 2, kSeq, true};
+    const SplitShape b3{"b3", out_dim, kIn, 2, kSeq};
+    const SplitShape natural{"split2", out_dim, kIn, 2, kSeq};
 
-    const auto weights = make_weights(kOut, kIn);
+    const auto weights = make_weights(out_dim, kIn);
     std::vector<__half> activations(static_cast<std::size_t>(kSeq) * kIn);
     for (std::size_t i = 0; i < activations.size(); ++i) {
         activations[i] = __float2half(
             static_cast<float>((static_cast<int>(i) * 7 + 3) % 17) / 8.0f);
     }
     const std::size_t partial_bytes =
-        static_cast<std::size_t>(2) * kOut * kSeq * sizeof(float);
+        static_cast<std::size_t>(2) * out_dim * kSeq * sizeof(float);
 
     DeviceBuffer device_weights;
     DeviceBuffer device_activations;
@@ -1322,15 +1323,22 @@ void run_f16p_route_case() {
     CHECK(device_out.allocate(partial_bytes));
 
     double f16p_ms = 0.0;
-    double b3_ms = 0.0;
+    double reference_ms = 0.0;
     time_split(f16p, device_weights, device_activations, device_out, true,
                &f16p_ms);
-    time_split(b3, device_weights, device_activations, device_out, true,
-               &b3_ms);
+    const char* reference = out_dim == 6144 ? "split2_pipe" : "b3_pipe";
+    if (out_dim == 6144) {
+        time_split(natural, device_weights, device_activations, device_out,
+                   true, &reference_ms);
+    } else {
+        time_split(b3, device_weights, device_activations, device_out, true,
+                   &reference_ms);
+    }
     std::printf("f16p route out=%d in=%d seq=%d: f16p_pipe=%.3f ms "
-                "b3_pipe=%.3f ms speedup=%.2fx\n",
-                kOut, kIn, kSeq, f16p_ms, b3_ms, b3_ms / f16p_ms);
-    CHECK(f16p_ms <= b3_ms);
+                "%s=%.3f ms speedup=%.2fx\n",
+                out_dim, kIn, kSeq, f16p_ms, reference, reference_ms,
+                reference_ms / f16p_ms);
+    CHECK(f16p_ms <= reference_ms);
 }
 
 // Q4_1 splits the 20-byte block into qs bytes plus d and m f16 views one word
@@ -1674,6 +1682,10 @@ int main() {
             {"wqkv2b3tail", 10240, 5120, 2, 60},
             {"gate2b3", 17408, 5120, 2, 128},
             {"gate2b3tail", 17408, 5120, 2, 60},
+            {"z16p", 6144, 5120, 2, 128, true},
+            {"z16ptail", 6144, 5120, 2, 60, true},
+            {"wqkv16p", 10240, 5120, 2, 128, true},
+            {"wqkv16ptail", 10240, 5120, 2, 60, true},
             {"gatef16p", 17408, 5120, 2, 128, true},
             {"gatef16ptail", 17408, 5120, 2, 60, true},
             {"wo", 5120, 6144, 4, 128},
@@ -1688,7 +1700,9 @@ int main() {
         run_b3_route_case(10240, true);
         run_b3_route_case(12288, false);
         run_b3_route_case(17408, true);
-        run_f16p_route_case();
+        run_f16p_route_case(6144);
+        run_f16p_route_case(10240);
+        run_f16p_route_case(17408);
         const SplitShape q41_shapes[] = {
             {"q4_1", 5120, 17408, 2, 128},
             {"q41tail", 5120, 17408, 2, 60},
