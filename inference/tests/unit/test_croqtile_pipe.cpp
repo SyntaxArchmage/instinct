@@ -1,18 +1,18 @@
 // Standalone gate for the pipelined WGMMA arms (the unsplit 5120 wide Q4_0
-// rows, the 2-way split 5120 GDN z row, the 4-way split 5120 GDN wqkv row, the
-// 4-way split-K 17408 Q4_0 and Q4_1 ffn_down rows and the 2-way routes they
-// replaced, and the 4-way split-K 6144 f16 GDN ssm_out). This binary includes
-// the serial and pipelined generated kernels directly and links only the CUDA
-// runtime plus the device-buffer helpers, so instinct_kernel_cuda's arm object
-// is not duplicated here. The risk the arms carry is a launch contract, not
-// math: choreo emits one future_ring<6> per 32-thread group, while a 128-thread
-// block indexes the ring by warp, so each checked-in artifact must initialize
-// four slots and launch with four ring slots of dynamic shared memory. The f16
-// arm additionally places its 48 KB stage arena in dynamic shared memory,
-// whose swizzled tensors need 1024-byte alignment. The source checks below fail
-// if a regeneration drops a repair; the parity runs then prove each repaired
-// kernel is bitwise identical to its serial reference on the registered
-// full-tile shape and on a padded tail.
+// rows, the 2-way split 5120 GDN z row, the 3-block-bound 2-way split 5120
+// GDN wqkv row, the 4-way split-K 17408 Q4_0 and Q4_1 ffn_down rows and the
+// 2-way routes they replaced, and the 4-way split-K 6144 f16 GDN ssm_out).
+// This binary includes the serial and pipelined generated kernels directly and
+// links only the CUDA runtime plus the device-buffer helpers, so
+// instinct_kernel_cuda's arm object is not duplicated here. The risk the arms
+// carry is a launch contract, not math: choreo emits one future_ring<6> per
+// 32-thread group, while a 128-thread block indexes the ring by warp, so each
+// checked-in artifact must initialize four slots and launch with four ring
+// slots of dynamic shared memory. The f16 arm additionally places its 48 KB
+// stage arena in dynamic shared memory, whose swizzled tensors need 1024-byte
+// alignment. The source checks below fail if a regeneration drops a repair; the
+// parity runs then prove each repaired kernel is bitwise identical to its
+// serial reference on the registered full-tile shape and on a padded tail.
 #include "cuda_fixture.h"
 
 // The generated kernels bring `using namespace choreo;` and must stay last.
@@ -25,6 +25,7 @@
 #include "kernel/croqtile/generated/q4_0_wgmma_5120.cu"
 #include "kernel/croqtile/generated/q4_0_wgmma_5120_pipe.cu"
 #include "kernel/croqtile/generated/q4_0_wgmma_5120_split2.cu"
+#include "kernel/croqtile/generated/q4_0_wgmma_5120_split2_b3.cu"
 #include "kernel/croqtile/generated/q4_0_wgmma_5120_split2_pipe.cu"
 #include "kernel/croqtile/generated/q4_0_wgmma_5120_split4.cu"
 #include "kernel/croqtile/generated/q4_0_wgmma_5120_split4_pipe.cu"
@@ -121,6 +122,9 @@ void check_launch_contracts() {
     check_ring_repair(INSTINCT_CROQTILE_5120_SPLIT2_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split2_pipe",
                       "__q4_0_wgmma_5120_split2_pipe_bdims0");
+    check_ring_repair(INSTINCT_CROQTILE_5120_B3_PIPE_SOURCE,
+                      "q4_0_wgmma_5120_split2_b3",
+                      "__q4_0_wgmma_5120_split2_b3_bdims0");
     check_ring_repair(INSTINCT_CROQTILE_Q41_PIPE_SOURCE,
                       "q4_1_wgmma_17408_split2_pipe",
                       "__q4_1_wgmma_17408_split2_pipe_bdims0");
@@ -193,6 +197,16 @@ void check_launch_contracts() {
           std::string::npos);
     CHECK(q41_4_source.find("__global__ void "
                             "__choreo_device_q4_1_wgmma_17408_split4_pipe(") ==
+          std::string::npos);
+    // The 3-block-bound split2 variant differs from the natural split2
+    // artifact only in the launch bound; both carry the same ring repair.
+    const std::string b3_source =
+        read_file(INSTINCT_CROQTILE_5120_B3_PIPE_SOURCE);
+    CHECK(b3_source.find("__global__ void __launch_bounds__(128, 3) "
+                         "__choreo_device_q4_0_wgmma_5120_split2_b3(") !=
+          std::string::npos);
+    CHECK(b3_source.find("__global__ void "
+                         "__choreo_device_q4_0_wgmma_5120_split2_b3(") ==
           std::string::npos);
 }
 
@@ -363,6 +377,33 @@ void check_attributes() {
     // 96 output blocks per split x 2 splits = 192 blocks, one wave at two
     // blocks per SM: the natural register count is enough for the z shape.
     CHECK(split2_blocks_per_sm >= 2);
+
+    cudaFuncAttributes b3_pipe{};
+    check_cuda(cudaFuncGetAttributes(
+                   &b3_pipe,
+                   __choreo_device_q4_0_wgmma_5120_split2_b3),
+               "cudaFuncGetAttributes(5120 split2 b3)");
+    std::printf("5120 split2 b3 attrs: static_shared=%zu dynamic_max=%d "
+                "regs=%d max_threads=%d\n",
+                b3_pipe.sharedSizeBytes, b3_pipe.maxDynamicSharedSizeBytes,
+                b3_pipe.numRegs, b3_pipe.maxThreadsPerBlock);
+    CHECK(b3_pipe.sharedSizeBytes >= kPipeStaticShared);
+    CHECK(b3_pipe.sharedSizeBytes <= kPipeStaticShared + kPipeRuntimeShared);
+    CHECK(b3_pipe.maxThreadsPerBlock >= kThreads);
+    CHECK(b3_pipe.maxDynamicSharedSizeBytes >= kPipeSharedBytes);
+    int b3_blocks_per_sm = 0;
+    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                   &b3_blocks_per_sm,
+                   __choreo_device_q4_0_wgmma_5120_split2_b3, kThreads,
+                   kPipeSharedBytes),
+               "cudaOccupancyMaxActiveBlocksPerMultiprocessor(5120 split2 "
+               "b3)");
+    std::printf("5120 split2 b3 occupancy: blocks_per_sm=%d at block=%d "
+                "dynamic_shared=%d\n",
+                b3_blocks_per_sm, kThreads, kPipeSharedBytes);
+    // 160 output blocks per split x 2 splits = 320 blocks: the three-block
+    // bound puts them in one wave of 132 SMs.
+    CHECK(b3_blocks_per_sm >= 3);
 
     // The Q4_1 pipeline's 20-byte blocks widen the two qs stages to 80 bytes
     // per row, so its static shared is 43008 bytes plus the same runtime
@@ -596,7 +637,15 @@ void time_split(const SplitShape& shape, DeviceBuffer& weights,
                     shape.out_dim, 128);
             }
         } else if (shape.in_dim == 5120 && shape.splits == 2) {
-            if (pipelined) {
+            if (pipelined && shape.out_dim == 10240) {
+                __choreo_device_q4_0_wgmma_5120_split2_b3<<<
+                    grid, kThreads, kPipeSharedBytes>>>(
+                    static_cast<unsigned char*>(weights.data()),
+                    static_cast<f16*>(weights.data()),
+                    static_cast<f16*>(activations.data()),
+                    static_cast<float*>(output.data()), shape.in_dim,
+                    shape.out_dim, 128);
+            } else if (pipelined) {
                 __choreo_device_q4_0_wgmma_5120_split2_pipe<<<
                     grid, kThreads, kPipeSharedBytes>>>(
                     static_cast<unsigned char*>(weights.data()),
@@ -854,13 +903,23 @@ void run_split_case(const SplitShape& shape) {
             static_cast<float*>(device_serial.data()), shape.in_dim,
             shape.out_dim, 128);
         check_cuda(cudaGetLastError(), "split2 serial launch");
-        __choreo_device_q4_0_wgmma_5120_split2_pipe<<<grid, kThreads,
-                                                     kPipeSharedBytes>>>(
-            static_cast<unsigned char*>(device_weights.data()),
-            static_cast<f16*>(device_weights.data()),
-            static_cast<f16*>(device_activations.data()),
-            static_cast<float*>(device_pipe.data()), shape.in_dim,
-            shape.out_dim, 128);
+        if (shape.out_dim == 10240) {
+            __choreo_device_q4_0_wgmma_5120_split2_b3<<<grid, kThreads,
+                                                       kPipeSharedBytes>>>(
+                static_cast<unsigned char*>(device_weights.data()),
+                static_cast<f16*>(device_weights.data()),
+                static_cast<f16*>(device_activations.data()),
+                static_cast<float*>(device_pipe.data()), shape.in_dim,
+                shape.out_dim, 128);
+        } else {
+            __choreo_device_q4_0_wgmma_5120_split2_pipe<<<grid, kThreads,
+                                                         kPipeSharedBytes>>>(
+                static_cast<unsigned char*>(device_weights.data()),
+                static_cast<f16*>(device_weights.data()),
+                static_cast<f16*>(device_activations.data()),
+                static_cast<float*>(device_pipe.data()), shape.in_dim,
+                shape.out_dim, 128);
+        }
     } else if (shape.in_dim == 5120) {
         __choreo_device_q4_0_wgmma_5120_split4<<<grid, kThreads>>>(
             static_cast<unsigned char*>(device_weights.data()),
@@ -920,14 +979,14 @@ void run_split_case(const SplitShape& shape) {
                 serial_ms, pipe_ms, serial_ms / pipe_ms);
 }
 
-// The full-tile wide 5120 rows (wqkv 160 output blocks, wq 192) differ in
-// whether the 4-way split pays: the unsplit pipe's three-block bound makes one
-// wave 396 blocks, so both launches fill under half the machine, but four
-// splits leave wqkv at 640 blocks (kernel-only 0.121 vs 0.146 ms) and wq at
-// 768 blocks, three waves below the split kernel's two-block bound (0.159 vs
-// 0.147 ms). `routed` pins the measured >=5% margin in the winning direction;
-// gate/up (272 blocks) keeps the unsplit pipe and is not compared here.
-void run_wide_route_case(int out_dim, bool routed) {
+// The full-tile wide 5120 wq row keeps the unsplit pipe: the unsplit pipe's
+// three-block bound makes one wave 396 blocks, so its 192-block launch fills
+// under half the machine, but four splits leave it at 768 blocks, three waves
+// below the split kernel's two-block bound (kernel-only 0.159 vs 0.147 ms
+// unsplit). wqkv (160 blocks x 4 = 640) was routed here in iter-0 before the
+// bounded 2-way form replaced it (see run_b3_route_case); its split4 parity
+// stays covered by the split cases.
+void run_wide_route_case(int out_dim) {
     constexpr int kIn = 5120;
     constexpr int kSeq = 128;
     constexpr int kSplits = 4;
@@ -965,14 +1024,10 @@ void run_wide_route_case(int out_dim, bool routed) {
                 "split4_pipe=%.3f ms speedup=%.2fx\n",
                 out_dim, kIn, kSeq, unsplit_ms, split_ms,
                 unsplit_ms / split_ms);
-    // A routed row must stay >=5% faster on the split route; an unrouted one
-    // must stay below that bar, so a kernel change that flips either decision
-    // surfaces here instead of silently keeping a stale route.
-    if (routed) {
-        CHECK(split_ms <= unsplit_ms / 1.05);
-    } else {
-        CHECK(split_ms > unsplit_ms / 1.05);
-    }
+    // The unrouted row must stay below the >=5% bar, so a kernel change that
+    // flips the decision surfaces here instead of silently keeping a stale
+    // route.
+    CHECK(split_ms > unsplit_ms / 1.05);
 }
 
 // The 4-way split replaced the 2-way route only because it wins >=5% on the
@@ -1076,6 +1131,71 @@ void run_5120_route_case(int out_dim, bool routed) {
         CHECK(split2_ms < reference_ms);
     } else {
         CHECK(split2_ms > reference_ms / 1.05);
+    }
+}
+
+// The bounded split2 form is measured against the route each row uses today:
+// the natural split2 pipe for z, the 4-way split pipe for wqkv, and the
+// unsplit pipe for the wq / gate/up boundary rows. `routed` pins the measured
+// >=5% margin in the winning direction (only wqkv may be routed).
+void run_b3_route_case(int out_dim, bool routed) {
+    constexpr int kIn = 5120;
+    constexpr int kSeq = 128;
+    const SplitShape natural_split2{"split2", out_dim, kIn, 2, kSeq};
+    const SplitShape split4{"split4", out_dim, kIn, 4, kSeq};
+    const Shape unsplit{"unsplit", out_dim, kIn, kSeq};
+
+    const auto weights = make_weights(out_dim, kIn);
+    std::vector<__half> activations(static_cast<std::size_t>(kSeq) * kIn);
+    for (std::size_t i = 0; i < activations.size(); ++i) {
+        activations[i] = __float2half(
+            static_cast<float>((static_cast<int>(i) * 7 + 3) % 17) / 8.0f);
+    }
+    const std::size_t partial_bytes =
+        static_cast<std::size_t>(4) * out_dim * kSeq * sizeof(float);
+
+    DeviceBuffer device_weights;
+    DeviceBuffer device_activations;
+    DeviceBuffer device_out;
+    CHECK(device_weights.allocate(weights.size()));
+    CHECK(device_weights.upload(weights.data(), weights.size()));
+    CHECK(device_activations.allocate(activations.size() * sizeof(__half)));
+    CHECK(device_activations.upload(activations.data(),
+                                    activations.size() * sizeof(__half)));
+    CHECK(device_out.allocate(partial_bytes));
+
+    const dim3 grid((out_dim + 63) / 64, 1, 2);
+    const double b3_ms = time_launches([&] {
+        __choreo_device_q4_0_wgmma_5120_split2_b3<<<
+            grid, kThreads, kPipeSharedBytes>>>(
+            static_cast<unsigned char*>(device_weights.data()),
+            static_cast<f16*>(device_weights.data()),
+            static_cast<f16*>(device_activations.data()),
+            static_cast<float*>(device_out.data()), kIn, out_dim, 128);
+        check_cuda(cudaGetLastError(), "split2 b3 launch");
+    });
+    double reference_ms = 0.0;
+    const char* reference = "unsplit_pipe";
+    if (out_dim == 6144) {
+        reference = "split2_pipe";
+        time_split(natural_split2, device_weights, device_activations,
+                   device_out, true, &reference_ms);
+    } else if (out_dim == 10240) {
+        reference = "split4_pipe";
+        time_split(split4, device_weights, device_activations, device_out,
+                   true, &reference_ms);
+    } else {
+        time_unsplit(unsplit, device_weights, device_activations, device_out,
+                     true, &reference_ms);
+    }
+    std::printf("b3 route out=%d in=%d seq=%d: split2_b3=%.3f ms %s=%.3f ms "
+                "speedup=%.2fx\n",
+                out_dim, kIn, kSeq, b3_ms, reference, reference_ms,
+                reference_ms / b3_ms);
+    if (routed) {
+        CHECK(b3_ms <= reference_ms / 1.05);
+    } else {
+        CHECK(b3_ms > reference_ms / 1.05);
     }
 }
 
@@ -1416,19 +1536,20 @@ int main() {
             {"z2", 6144, 5120, 2, 128},
             {"z2tail", 6144, 5120, 2, 60},
             {"wqkv4", 10240, 5120, 4, 128},
-            {"wqkv2", 10240, 5120, 2, 128},
-            {"wqkv2tail", 10240, 5120, 2, 60},
+            {"wqkv2b3", 10240, 5120, 2, 128},
+            {"wqkv2b3tail", 10240, 5120, 2, 60},
             {"wo", 5120, 6144, 4, 128},
             {"wotail", 5120, 6144, 4, 60},
         };
         for (const SplitShape& shape : split_shapes) run_split_case(shape);
         run_down_route_case();
-        run_wide_route_case(10240, true);
-        run_wide_route_case(12288, false);
+        run_wide_route_case(12288);
         run_5120_route_case(6144, true);
-        run_5120_route_case(10240, false);
         run_5120_route_case(12288, false);
         run_5120_route_case(17408, false);
+        run_b3_route_case(6144, false);
+        run_b3_route_case(10240, true);
+        run_b3_route_case(12288, false);
         const SplitShape q41_shapes[] = {
             {"q4_1", 5120, 17408, 2, 128},
             {"q41tail", 5120, 17408, 2, 60},

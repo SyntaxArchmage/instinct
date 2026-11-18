@@ -118,8 +118,8 @@ struct Key {
   退化成标量拷贝，实测慢 3×。5120 覆盖 gate/up 以及 attention wq、GDN wqkv/z；
   6144 覆盖 attention wo（5120×6144）；17408 覆盖 down；其他 in_dim 返回 Unsupported。
 - split-K：输出 CTA 数 < 128 的行（down、z、wo、wk/wv pair）用对应 in_dim 的
-  `*_split4.co` / `*_split2.co` 变体（5120 的 GDN z 行用 2 路，其余生产行用
-  4 路；17408 的 2-way 变体留作测试参照）；wk/wv pair 只有 16 个输出 CTA，
+  `*_split4.co` / `*_split2.co` 变体（5120 的 GDN z 与 wqkv 行走 2 路，其余生产
+  行 4 路；17408 的 2-way 变体留作测试参照）；wk/wv pair 只有 16 个输出 CTA，
   5120 另带一个 8 路变体（`q4_0_wgmma_5120_split8.co`）把 128 个 block 填进机器。
   split 是 grid 的第三维，每个 block 只扫自己的 K tile
   区间，结果写入 `[splits, out_dim, seq]` 的 f32 partials；combine pass 按固定
@@ -127,7 +127,7 @@ struct Key {
   一致。K 循环的 bound 仍是 cdiv(K, 64)（用 guard 限定区间），若按 split 的 tile
   数收紧 bound，activation chunk stride 会变成 K / 收紧后的 tile 数而错位。宽行
   的非 split 路由：gate/up（272 block）与 attention wq（192 block）保持非 split
-  kernel，GDN wqkv（10240，160 block）在整 128-token tile 改走 5120 的 4-way
+  kernel，GDN wqkv（10240，160 block）在整 128-token tile 走 5120 的 2-way
   split（见下）。
 - 5120 的宽行另有 pipeline 变体（`q4_0_wgmma_5120_pipe`）：qs 与 activation 各
   两段 128-K 的 cp.async 轮转，首尾 stage peel，dequant + WGMMA 与下一段拷贝
@@ -163,38 +163,37 @@ struct Key {
   case 里钉住 4-way pipe ≤ 2-way pipe / 1.05；2-way 的 serial/pipe 仍保留为
   该 case 的参照并被逐位校验。pinned ctx-4096 median 1357.68 →
   1436.51 / 1434.66 t/s（+5.8% / +5.7%，两次运行）。
-- 5120 的 4-way split-K 行（宽 wqkv）另有同构的 pipeline 变体
-  （`q4_0_wgmma_5120_split4_pipe`）：每个 block_k 只迭代自己那 20 个 K tile
-  （10 个 pair）的区间，weight/activation 的显式 tile 下标形式与 17408 split2
-  一致，输出仍是固定顺序的 `[4, out_dim, tokens]` partials。只在 Q4_0、
-  `in_dim=5120`、`splits=4`、`seq=128` 的整 tile 路由（GDN wqkv 10240×5120
-  是 160 × 4 = 640 block）；partial chunk 保持 serial split4。ring repair 相同
-  （`32+127`）。这个 kernel 也不加 launch bound：185 registers / 2 block per SM
-  的实测比 168-register 的 3-block bound 快（kernel-only 0.080 vs 0.082 ms），
-  640 block 的 2.4 波并未拖慢该行。实测 wqkv 行 seq=128：kernel-only 0.121 vs
-  unsplit pipe 0.146-0.149 ms，arm 行 0.163 → 0.146-0.147 ms（-10%），parity
-  diff 0.00143623 不变；attention wq（192 output block → 768 block，3 波）实测
-  0.159 vs 0.147 ms，反而慢 8%，仍保持 unsplit pipe。
-  `test_croqtile_pipe` 的 `run_wide_route_case` 把 wqkv 走 split4、wq 留
-  unsplit pipe 这两个 ≥5% 方向都钉住，并在 10240×5120 的 seq 128 上逐位对比
-  `[4, out_dim, 128]` partials。
+- 5120 的 4-way split-K pipeline（`q4_0_wgmma_5120_split4_pipe`）现在是未登记
+  5120 shape 的 split 回退：每个 block_k 迭代 10 个 128-K pair，输出
+  `[4, out_dim, tokens]` partials，`splits=4` 时按 split4 路由；ring repair 相同
+  （`32+127`），不加 launch bound（185 registers / 2 block per SM 实测比
+  168-register 的 3-block bound 快：kernel-only 0.080 vs 0.082 ms）。它曾在
+  iter-0 路由宽 wqkv（row 0.163 → 0.146 ms），现在被 2-way 有界形式取代（见下）；
+  attention wq（192 output block → 768 block）在该形态实测 0.159 vs unsplit
+  0.147 ms，保持 unsplit pipe。`test_croqtile_pipe` 的 `run_wide_route_case`
+  仍把 wq 的落败方向钉住，并在 10240×5120 的 seq 128 上逐位对比
+  `[4, out_dim, 128]` partials（split4 仍是 wqkv 的新路由对照）。
   pinned ctx-4096 median 1346.87 → 1365.02 / 1364.48 t/s（+1.35% / +1.31%，
   两次运行）。
-- 5120 的 2-way split-K 行（GDN z）用同构的 split2 变体
+- 5120 的 2-way split-K 行（GDN z 与宽 wqkv）用同构的 split2 变体
   （`q4_0_wgmma_5120_split2_pipe`，serial 版 `q4_0_wgmma_5120_split2` 供
   partial chunk）：每个 block_k 迭代 20 个 128-K pair，输出 `[2, out_dim,
-  tokens]` partials。只在 Q4_0、`in_dim=5120`、96 output block、`splits=2`、
-  `seq=128` 的整 tile 路由；192 个 block 在自然 185 registers / 2 block per SM
-  下就是一波，不加 launch bound。实测 z 行 seq=128：kernel-only 0.077 vs
-  split4 0.080-0.081 ms（+3%），但 partials 从 12.6 MB 减半到 6.3 MB，整行
-  0.102 → 0.090 ms（-12%，dp4a 0.256），parity diff 0.00143623 不变；wqkv
-  在同一 2-way 形态下 kernel-only 0.152 vs 0.121 ms、wq 0.152 vs unsplit
-  0.146、gate 0.226 vs 0.185，因此都不改路由。`test_croqtile_pipe` 在
-  6144×5120 的 seq 128 与 60-token padded tail 上逐位对比 `[2, out_dim, 128]`
-  partials，`run_5120_route_case` 钉住 z 的 kernel 方向与三个 boundary 行的
-  落败方向（≥5%）；整行的 ≥5% 由 test_kernel_plan 的 z row 守住。
-  pinned ctx-4096 median 1447.35 → 1451.34 / 1453.48 t/s（+0.28% / +0.42%，
-  两次运行）。
+  tokens]` partials。z（96 output block × 2 = 192 block）在自然 185 registers /
+  2 block per SM 下就是一波；wqkv（160 × 2 = 320 block）用只差
+  `__launch_bounds__(128, 3)` 的 `q4_0_wgmma_5120_split2_b3`（168 registers /
+  3 block per SM）把 320 block 放进一波——natural 形态在 wqkv 是 0.152 ms，
+  bound 后 0.097 ms。实测 z 行 seq=128：kernel-only 0.077 vs split4
+  0.080-0.081 ms，partials 减半，整行 0.102 → 0.090 ms（-12%，parity
+  0.00143623 不变）；wqkv 行：kernel-only 0.097 vs split4 0.121 ms，整行
+  0.148 → 0.113-0.114 ms（-23%，parity 0.00143623 不变）。boundary 行：wq 的
+  b3 形态 0.163 vs unsplit 0.151、z 的 b3 形态 0.077 vs natural 0.079（都不改
+  路由），gate 的 b3 形态 0.174 vs unsplit 0.190（kernel 快 9%，整行未路由，
+  留作下一轮候选）。`test_croqtile_pipe` 在 6144×5120 与 10240×5120 的 seq 128
+  （后者含 60-token padded tail）上逐位对比 `[2, out_dim, 128]` partials，
+  `run_5120_route_case` 钉住 z 的 kernel 方向与 wq 的落败方向，
+  `run_b3_route_case` 钉住 wqkv 的 ≥5% 与 z/wq 的落败方向；整行 ≥5% 由
+  test_kernel_plan 的 z/wqkv rows 守住。pinned ctx-4096 median 1451.19 →
+  1490.95 / 1490.22 t/s（+2.74% / +2.69%，两次运行）。
 - 6144 的 4-way split-K 行（attention wo）也有同构的 pipeline 变体
   （`q4_0_wgmma_6144_split4_pipe`）：GK=6144（`KH=3456`、`S9=1728`），每个
   block_k 24 个 K tile（12 个 pair），显式 act tile 下标与 5120 split4 相同，
