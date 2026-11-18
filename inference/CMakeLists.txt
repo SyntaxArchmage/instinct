@@ -227,7 +227,8 @@ if(BUILD_TESTING)
       target_compile_definitions(test_croqtile_pipe PRIVATE
                                  CUTLASS_ENABLE_TENSOR_CORE_MMA=1
                                  __CHOREO_TARGET_CUTE__ __USE_CUDA_TYPE__
-                                 INSTINCT_CROQTILE_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_5120_pipe.cu")
+                                 INSTINCT_CROQTILE_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_5120_pipe.cu"
+                                 INSTINCT_CROQTILE_SPLIT2_PIPE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/croqtile/generated/q4_0_wgmma_17408_split2_pipe.cu")
       target_compile_options(test_croqtile_pipe PRIVATE
                              $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
       set_target_properties(test_croqtile_pipe PROPERTIES CUDA_ARCHITECTURES 90a)

@@ -139,6 +139,19 @@ struct Key {
   每 SM 3 个 block。`test_croqtile_pipe` 在源码层断言这两处 repair，并跑
   compute-sanitizer 下的逐位 parity（10240/12288/17408 × 5120，seq 128 与
   60-token tail）；重新生成后必须重贴，否则 harness 直接失败。
+- 17408 的 2-way split-K 行（ffn_down）另有 pipeline 变体
+  （`q4_0_wgmma_17408_split2_pipe`）：每个 block_k 只迭代自己那 136 个 K tile
+  （68 个 128-K pair）的区间，weight pair 用 `at(block_m, lo_pair + iv_p)`，
+  activation 用 `act.subspan(WARP_N, TILE_K).at(block_n, (lo_pair + iv_p) * 2)`
+  的显式 tile 下标——不能用收窄后的 chunk bound，否则 activation stride 会从 64
+  变掉。首尾 stage 同样 peel。只在 Q4_0、`in_dim=17408`、`splits=2`、`seq=128`
+  的整 tile 路由；partial chunk、该行的 seq 下界、Q4_1 及其他 split 行保持原
+  kernel。ring repair 与 5120 相同（每 warp 一个 slot，`32+127` 动态 smem）；
+  这个 kernel 不加 launch bound：80 block/split × 2 = 160 个 block，2 block/SM
+  已是一波。实测 down 行 seq=128：0.279 ms（原 0.376，bar 0.357），partial
+  仍 0.371 ms，parity diff 0.00243759 不变。`test_croqtile_pipe` 在
+  5120×17408 的 seq 128 与 60-token padded tail 上逐位对比
+  `[2, out_dim, 128]` partials。
 - epilogue（None / Residual / SiluMul / Sigmoid / SoftplusAffine）折进 transpose
   kernel，不增加一次 pass；语义与 `linear.cu` 的 `store_epilogue` 一致。
 - 生成代码里的 `f16` 必须用 `__USE_CUDA_TYPE__`（原生 `__half`）；若用

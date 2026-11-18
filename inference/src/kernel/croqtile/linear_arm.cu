@@ -15,6 +15,7 @@
 // `using namespace choreo;`, so keep them last and qualify cuda:: names.
 #include "generated/q4_0_wgmma_17408.cu"
 #include "generated/q4_0_wgmma_17408_split2.cu"
+#include "generated/q4_0_wgmma_17408_split2_pipe.cu"
 #include "generated/q4_1_wgmma_17408_split2.cu"
 #include "generated/q4_0_wgmma_5120.cu"
 #include "generated/q4_0_wgmma_5120_pipe.cu"
@@ -62,6 +63,11 @@ bool reserve(void*& pointer, std::size_t& capacity, std::size_t bytes) {
 // output blocks and keep the unsplit kernel.
 constexpr int kSplitSeq = 128;         // the registered prefill width
 constexpr int kSplitBlockLimit = 128;  // output blocks below one full wave
+// The pipelined kernels carry a future ring with one slot per warp of the
+// 128-thread block plus the 127 bytes the aligned ring pointer can consume.
+constexpr int kPipeWarps = 128 / 32;
+constexpr int kPipeRingShared =
+    kPipeWarps * static_cast<int>(sizeof(choreo::future_ring<6>)) + 127;
 
 int split_count(int in_dim, int out_blocks) {
     // The wk/wv pair is the only launch at 16 output blocks; four splits leave
@@ -377,6 +383,17 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                 static_cast<float*>(workspace.partials),
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(kSplitSeq));
+        } else if (in_dim == 17408 && seq == kSplitSeq) {
+            // The 2-way split down row is 80 output blocks per split (160
+            // total): one wave at two blocks per SM, so the peeled rotation
+            // wins without an occupancy bound. Partial chunks stay serial
+            // because they only pad the activation; they are not a full tile.
+            __choreo_device_q4_0_wgmma_17408_split2_pipe<<<
+                sgrid, 128, kPipeRingShared>>>(
+                wq, wd, static_cast<f16*>(workspace.act),
+                static_cast<float*>(workspace.partials),
+                static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+                static_cast<unsigned>(kSplitSeq));
         } else {
             __choreo_device_q4_0_wgmma_17408_split2<<<sgrid, 128>>>(
                 wq, wd, static_cast<f16*>(workspace.act),
@@ -395,15 +412,10 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         if (seq == kSplitSeq && out_dim % 64 == 0 &&
             out_blocks >= kSplitBlockLimit) {
             // The kernel indexes one future_ring slot per warp of its
-            // 128-thread block; the +127 is the alignment the ring pointer can
-            // consume inside the dynamic pool. test_croqtile_pipe asserts both
-            // this pool size and the source-level ring repair.
-            constexpr int kPipeWarps = 128 / 32;
-            constexpr int kPipeSharedBytes =
-                kPipeWarps * static_cast<int>(sizeof(choreo::future_ring<6>)) +
-                (kSplitSeq - 1);
+            // 128-thread block; test_croqtile_pipe asserts both this pool size
+            // and the source-level ring repair.
             __choreo_device_q4_0_wgmma_5120_pipe<<<grid, 128,
-                                                   kPipeSharedBytes>>>(
+                                                   kPipeRingShared>>>(
                 wq, wd, static_cast<f16*>(workspace.act),
                 static_cast<float*>(workspace.out), static_cast<unsigned>(in_dim),
                 static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
