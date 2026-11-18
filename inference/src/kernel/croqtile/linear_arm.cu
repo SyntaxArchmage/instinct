@@ -130,20 +130,66 @@ __global__ void q8_to_f16_kernel(const std::int8_t* values, const float* scales,
         static_cast<float>(values[block * cuda::kQ8BlockValues + offset]));
 }
 
-// Packed Q5_K [out_dim, in_dim] -> f16, one thread per value. Q5_KBlock owns
-// the 176-byte block layout (d, dmin, 12 packed scale/min bytes, 32 high-bit
-// bytes, 128 nibble bytes), so the staging pass reuses the same decoder the
-// dp4a path uses. Staging once per call keeps the dequant out of the MMA
+// Packed Q5_K [out_dim, in_dim] -> f16, eight consecutive values per thread.
+// Q5_KBlock owns the 176-byte block layout (d, dmin, 12 packed scale/min bytes,
+// 32 high-bit bytes, 128 nibble bytes). A 32-value group shares one scale/min
+// pair, and its eight-value lane chunks share the same ql bytes and qh bit, so
+// one thread hoists d, dmin, scale and minimum once, loads the group's eight ql
+// bytes and eight qh bytes as two 8-byte words, keeps the exact warp_value
+// float expression per value, and writes one 16-byte store. The element offset
+// is a multiple of eight, so both the weight loads and the f16 store are
+// naturally aligned. Staging once per call keeps the dequant out of the MMA
 // fragment: ssm_out pays 21.6 MB read + 63 MB write here, and the GEMM then
-// streams the f16 copy once.
+// streams the f16 copy once. The scalar tail keeps any non-multiple-of-eight
+// element count correct.
 __global__ void q5_k_to_f16_kernel(const std::uint8_t* weights, __half* out,
                                    long elements) {
-    const long e = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (e >= elements) return;
-    const long block = e / cuda::Q5_KBlock::kSize;
-    const int within = static_cast<int>(e - block * cuda::Q5_KBlock::kSize);
-    out[e] = __float2half(cuda::Q5_KBlock::warp_value(
-        weights + block * cuda::Q5_KBlock::kBytes, within % 32, within / 32));
+    const long e =
+        (static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+    if (e + 7 < elements) {
+        const long block = e / cuda::Q5_KBlock::kSize;
+        const int within =
+            static_cast<int>(e - block * cuda::Q5_KBlock::kSize);
+        const int group = within / 32;
+        const int lane = within % 32;
+        const std::uint8_t* base =
+            weights + block * cuda::Q5_KBlock::kBytes;
+        const float d = cuda::load_f16(base);
+        const float minimum_scale = cuda::load_f16(base + 2);
+        int scale = 0;
+        int minimum = 0;
+        cuda::Q5_KBlock::scale_min(base + 4, group, scale, minimum);
+        const std::uint64_t ql = *reinterpret_cast<const std::uint64_t*>(
+            base + 48 + (group >> 1) * 32 + lane);
+        const std::uint64_t qh =
+            *reinterpret_cast<const std::uint64_t*>(base + 16 + lane);
+        // The odd group's values live in the high nibbles of the shared ql
+        // bytes, exactly as warp_value selects them.
+        const int shift = (group & 1) ? 4 : 0;
+        alignas(16) __half values[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int low =
+                static_cast<int>((ql >> (8 * i + shift)) & 0x0F);
+            const int high =
+                static_cast<int>((qh >> (8 * i + group)) & 1);
+            const int q = low | (high << 4);
+            values[i] = __float2half(
+                d * static_cast<float>(scale) * static_cast<float>(q) -
+                minimum_scale * static_cast<float>(minimum));
+        }
+        *reinterpret_cast<uint4*>(out + e) =
+            *reinterpret_cast<const uint4*>(values);
+    } else if (e < elements) {
+        for (long i = e; i < elements; ++i) {
+            const long block = i / cuda::Q5_KBlock::kSize;
+            const int within =
+                static_cast<int>(i - block * cuda::Q5_KBlock::kSize);
+            out[i] = __float2half(cuda::Q5_KBlock::warp_value(
+                weights + block * cuda::Q5_KBlock::kBytes, within % 32,
+                within / 32));
+        }
+    }
 }
 
 // [rows, cols] -> [cols, rows], 32x32 shared tiles, with the linear epilogue
@@ -279,7 +325,8 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
     stage_activation(seq, in_dim, true);
     const long weight_elements = static_cast<long>(out_dim) * in_dim;
     constexpr int kThreads = 256;
-    q5_k_to_f16_kernel<<<(weight_elements + kThreads - 1) / kThreads, kThreads>>>(
+    const long weight_chunks = (weight_elements + 7) / 8;
+    q5_k_to_f16_kernel<<<(weight_chunks + kThreads - 1) / kThreads, kThreads>>>(
         static_cast<const std::uint8_t*>(weight),
         static_cast<__half*>(workspace.weights), weight_elements);
 

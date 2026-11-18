@@ -199,6 +199,15 @@ struct Key {
   ssm_out 5120×6144 Residual：0.228 ms vs dp4a 0.512 ms（2.25×）；dp4a 把 staged
   权重再量化成 int8，所以 parity 是 rel 9.6e-4 而不是 Q4_0 行的 1e-5 量级，仍在
   5e-3 的注册门槛内。v1 只登记 ssm_out 这一个 Q5_K key，其余 Q5_K shape 留 default。
+- Q5_K→f16 staging 的 decode 按 8 个连续值/线程向量化：一个 32-value group 共用
+  一组 d/dmin/scale/min，所以每线程只算一次 block 与 group、hoist 这四个量，
+  把该 group 的 8 个 ql 字节和 8 个 qh 字节各按一个 8-byte word 读取，逐值保持
+  与 `Q5_KBlock::warp_value` 完全相同的 float 表达式和顺序，最后用一个 16-byte
+  store 写出（偏移 8 值对齐）；非 8 倍数元素数走标量 tail。staging 是纯 reformat，
+  f16 输出必须逐位不变：test_kernel_plan 的 ssm_out parity sentinel 仍是精确的
+  9.27246（max_abs 9644.03）。实测 ssm_out 行 seq=128：0.208 → 0.120 ms
+  （bar 0.185，42%），staging 自身约 0.135 → 0.061 ms；seq=64 端 0.223 → 0.136 ms；
+  pinned ctx-4096 median 1260.98 → 1315.43 t/s（+4.3%）。
 - ssm_out 的 f16 GEMM 另有 pipeline 变体（`f16_gemm_6144_split4_pipe`）：weight
   与 activation 各两段 64-K 的 `swiz<128>` cp.async 轮转，首尾 pair peel；每个
   block_k 只迭代自己那 24 个 K tile（12 个 pair）的区间，activation 用
