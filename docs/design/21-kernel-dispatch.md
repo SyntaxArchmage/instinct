@@ -209,6 +209,18 @@ struct Key {
   Residual）：0.372 ms vs dp4a 1.178 ms（3.16×），parity rel 3.4e-5；Q4_1 的 dp4a
   tile 要为每个 block 付 min 项，所以 baseline 比 Q4_0 down 的 0.775 ms 慢，但两个
   格式的 arm 时间是同一档（0.372/0.377 ms）。
+- Q4_1 的 2-way split 行也有 pipeline 变体（`q4_1_wgmma_17408_split2_pipe`）：
+  与 Q4_0 split2 相同的 peeled 两段轮转，只是 qs stage 按 20 B block 变成每行
+  80 B（第一 tile 的 qs 从 byte 4 起，第二 tile 从 byte 40 起），fragment 里仍
+  用 `wd * q + wm`、`wm` 比 `wd` 晚一个 word，输出仍是固定顺序的
+  `[2, out_dim, tokens]` partials。只在 Q4_1、`in_dim=17408`、`splits=2`、
+  `seq=128` 的整 tile 路由；partial chunk 与该行的 seq 下界保持 serial split2。
+  ring repair 相同（`32+127`）。不加 launch bound：185 registers / 2 block per
+  SM，160 个 block 已是一波，实测比 168-register 的 3-block 版本略快
+  （0.265 vs 0.268 ms kernel-only）。实测 Q4_1 down 行 seq=128：0.298 ms
+  （原 0.368，bar 0.351），seq=56 端 0.364 ms 不变，parity diff 0.00180054
+  不变。`test_croqtile_pipe` 在 5120×17408 的 seq 128 与 60-token padded tail
+  上逐位对比 `[2, out_dim, 128]` partials。
 
 ### 7. 目录
 
