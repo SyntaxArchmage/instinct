@@ -22,6 +22,7 @@
 #include "generated/q4_0_wgmma_5120_pipe.cu"
 #include "generated/q4_0_wgmma_5120_split2.cu"
 #include "generated/q4_0_wgmma_5120_split2_b3.cu"
+#include "generated/q4_0_wgmma_5120_split2_b3_f16p_pipe.cu"
 #include "generated/q4_0_wgmma_5120_split2_pipe.cu"
 #include "generated/q4_0_wgmma_5120_split4.cu"
 #include "generated/q4_0_wgmma_5120_split4_pipe.cu"
@@ -376,15 +377,36 @@ __global__ void transpose_epilogue_float4_kernel(const float* src, float* dst,
                           dst);
 }
 
+// Four consecutive partial values at lane width, f32 or f16. The f16 form is
+// the gate/up route's half-width artifact: the two 4-byte half2 loads land on
+// the same 8-byte-aligned element offsets the f32 form reads, and converting
+// per value before the sum keeps the accumulation order identical, so a
+// consumer sees exactly the f16 values its producer stored.
+__device__ __forceinline__ float4 load_partial4(const float* partials,
+                                                long offset) {
+    return *reinterpret_cast<const float4*>(partials + offset);
+}
+
+__device__ __forceinline__ float4 load_partial4(const __half* partials,
+                                                long offset) {
+    const float2 lo = __half22float2(
+        *reinterpret_cast<const __half2*>(partials + offset));
+    const float2 hi = __half22float2(
+        *reinterpret_cast<const __half2*>(partials + offset + 2));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
 // Split-K partials at float4 width: an 8x32 block loads four consecutive
 // tokens per thread for every split (partial stride 128, so the loads are
 // 16-byte aligned) into four independent accumulators in the same fixed split
 // order, transposes through the padded tile, and stores four consecutive out
 // rows per thread with the per-element epilogue. Only full 32x32 tiles with a
 // routed kind; partial chunks and other kinds keep the scalar kernel, whose
-// per-element sum order is identical.
-__global__ void combine_epilogue_float4_kernel(const float* partials, float* dst,
-                                               int rows, int cols,
+// per-element sum order is identical. `Partial` is float for the f32-partials
+// routes and __half for the gate/up f16-partials route.
+template <typename Partial>
+__global__ void combine_epilogue_float4_kernel(const Partial* partials,
+                                               float* dst, int rows, int cols,
                                                int partial_stride, int splits,
                                                cuda::EpilogueArgs epilogue) {
     __shared__ float tile[32][33];
@@ -392,8 +414,8 @@ __global__ void combine_epilogue_float4_kernel(const float* partials, float* dst
     const int sy = blockIdx.y * 32 + threadIdx.y;
     float4 value = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (int split = 0; split < splits; ++split) {
-        const float4 part = *reinterpret_cast<const float4*>(
-            partials +
+        const float4 part = load_partial4(
+            partials,
             (static_cast<long>(split) * rows + sy) * partial_stride + sx);
         value.x += part.x;
         value.y += part.y;
@@ -424,11 +446,13 @@ __global__ void combine_epilogue_float4_kernel(const float* partials, float* dst
 // and float4 lane shape as the separate combine_epilogue_float4_kernel calls,
 // and the up multiply is the same silu_value expression float4_epilogue applies
 // to its data tensor, so both f32 outputs are bitwise with the two single-row
-// combines. `gate_dst` and `f16_dst` may be null (a caller that only wants the
+// combines. `Partial` is __half on the gate/up f16-partials route (both sets
+// share it); `gate_dst` and `f16_dst` may be null (a caller that only wants the
 // f16 handoff passes no gate buffer). Full 32x32 tiles only; the fused route is
 // 128x17408.
-__global__ void combine_gate_up_float4_kernel(const float* gate_partials,
-                                              const float* up_partials,
+template <typename Partial>
+__global__ void combine_gate_up_float4_kernel(const Partial* gate_partials,
+                                              const Partial* up_partials,
                                               float* gate_dst, float* up_dst,
                                               __half* f16_dst, int rows,
                                               int partial_stride, int splits) {
@@ -441,10 +465,8 @@ __global__ void combine_gate_up_float4_kernel(const float* gate_partials,
     for (int split = 0; split < splits; ++split) {
         const long offset =
             (static_cast<long>(split) * rows + sy) * partial_stride + sx;
-        const float4 gate_part =
-            *reinterpret_cast<const float4*>(gate_partials + offset);
-        const float4 up_part =
-            *reinterpret_cast<const float4*>(up_partials + offset);
+        const float4 gate_part = load_partial4(gate_partials, offset);
+        const float4 up_part = load_partial4(up_partials, offset);
         gate.x += gate_part.x;
         gate.y += gate_part.y;
         gate.z += gate_part.z;
@@ -538,14 +560,23 @@ void stage_activation(int seq, int in_dim, bool pad_to_split) {
 }
 
 // Split partials -> y with the transpose and epilogue, shared by the split
-// Q4_0 and Q5_K paths.
+// Q4_0 and Q5_K paths. `partials_f16` selects the gate/up f16-partials read
+// path, whose caller keeps the float4 route (full 32x32 tiles with a routed
+// kind), so the scalar kernel only ever sees f32 partials.
 void combine_to_output(int seq, int out_dim, int splits,
-                       cuda::EpilogueArgs epilogue, float* y) {
+                       cuda::EpilogueArgs epilogue, float* y,
+                       bool partials_f16 = false) {
     if (float4_epilogue_route(seq, out_dim, epilogue)) {
         const dim3 tgrid(seq / 32, out_dim / 32);
-        combine_epilogue_float4_kernel<<<tgrid, dim3(8, 32)>>>(
-            static_cast<const float*>(workspace.partials), y, out_dim, seq,
-            kSplitSeq, splits, epilogue);
+        if (partials_f16) {
+            combine_epilogue_float4_kernel<__half><<<tgrid, dim3(8, 32)>>>(
+                static_cast<const __half*>(workspace.partials), y, out_dim, seq,
+                kSplitSeq, splits, epilogue);
+        } else {
+            combine_epilogue_float4_kernel<float><<<tgrid, dim3(8, 32)>>>(
+                static_cast<const float*>(workspace.partials), y, out_dim, seq,
+                kSplitSeq, splits, epilogue);
+        }
     } else {
         const dim3 tgrid((seq + 31) / 32, (out_dim + 31) / 32);
         combine_epilogue_kernel<<<tgrid, dim3(32, 32)>>>(
@@ -763,6 +794,15 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     f16* act = f16_ready ? static_cast<f16*>(workspace.act_swiglu)
                          : static_cast<f16*>(workspace.act);
 
+    // The 17408-out gate/up rows take the f16-partials b3 route at the full
+    // tile when the combine's float4 path applies: the split kernels store
+    // half the bytes and the combine reads half. Every other split row keeps
+    // f32 partials, and an epilogue outside the float4 combine keeps the f32
+    // b3 route.
+    const bool gate_up_f16 =
+        splits == 2 && out_dim == 17408 && seq == kSplitSeq &&
+        float4_epilogue_route(seq, out_dim, epilogue);
+
     // The packed Q4_0 buffer is viewed as qs bytes and as f16 scale words; both
     // views alias the same model weight storage.
     const dim3 grid((out_dim + 63) / 64, (seq + 127) / 128);
@@ -785,7 +825,15 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
             // kernel: the serial split2 on z, the unsplit pipe on the wide
             // rows, whose split route needs the full tile.
             if (splits == 2) {
-                if (wide_5120_split(in_dim, seq, out_dim)) {
+                if (gate_up_f16) {
+                    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
+                        sgrid, 128, kPipeRingShared>>>(
+                        wq, wd, act,
+                        static_cast<__half*>(workspace.partials),
+                        static_cast<unsigned>(in_dim),
+                        static_cast<unsigned>(out_dim),
+                        static_cast<unsigned>(kSplitSeq));
+                } else if (wide_5120_split(in_dim, seq, out_dim)) {
                     __choreo_device_q4_0_wgmma_5120_split2_b3<<<
                         sgrid, 128, kPipeRingShared>>>(
                         wq, wd, act,
@@ -865,7 +913,7 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(kSplitSeq));
         }
-        combine_to_output(seq, out_dim, splits, epilogue, y);
+        combine_to_output(seq, out_dim, splits, epilogue, y, gate_up_f16);
         return cuda::finish_launch();
     }
     if (in_dim == 5120) {
@@ -965,8 +1013,10 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     }
 
     // gate and up share the prepared activation: stage it once and run both
-    // bounded 2-way kernels into separate partial sets before the paired
-    // combine. The single-row path would stage the same tile twice.
+    // bounded 2-way f16-partials kernels into separate partial sets before the
+    // paired combine. The single-row path would stage the same tile twice and
+    // would read f32 partials; both sets here are f16, so both kernels write
+    // half the bytes and the combine reads half.
     stage_activation(seq, in_dim, true);
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 sgrid(out_blocks, 1, kSplits);
@@ -976,18 +1026,21 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     auto* up_wq =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(up_weight));
     auto* up_wd = reinterpret_cast<f16*>(const_cast<void*>(up_weight));
-    __choreo_device_q4_0_wgmma_5120_split2_b3<<<sgrid, 128, kPipeRingShared>>>(
+    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
+        sgrid, 128, kPipeRingShared>>>(
         gate_wq, gate_wd, static_cast<f16*>(workspace.act),
-        static_cast<float*>(workspace.partials), static_cast<unsigned>(in_dim),
+        static_cast<__half*>(workspace.partials), static_cast<unsigned>(in_dim),
         static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq));
-    __choreo_device_q4_0_wgmma_5120_split2_b3<<<sgrid, 128, kPipeRingShared>>>(
+    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
+        sgrid, 128, kPipeRingShared>>>(
         up_wq, up_wd, static_cast<f16*>(workspace.act),
-        static_cast<float*>(workspace.partials_up), static_cast<unsigned>(in_dim),
-        static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq));
+        static_cast<__half*>(workspace.partials_up),
+        static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+        static_cast<unsigned>(kSplitSeq));
     const dim3 tgrid(seq / 32, out_dim / 32);
-    combine_gate_up_float4_kernel<<<tgrid, dim3(8, 32)>>>(
-        static_cast<const float*>(workspace.partials),
-        static_cast<const float*>(workspace.partials_up), gate_y, up_y,
+    combine_gate_up_float4_kernel<__half><<<tgrid, dim3(8, 32)>>>(
+        static_cast<const __half*>(workspace.partials),
+        static_cast<const __half*>(workspace.partials_up), gate_y, up_y,
         swiglu != nullptr ? static_cast<__half*>(workspace.act_swiglu) : nullptr,
         out_dim, kSplitSeq, kSplits);
     const cuda::Status status = cuda::finish_launch();

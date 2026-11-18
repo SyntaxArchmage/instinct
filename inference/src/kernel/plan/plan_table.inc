@@ -8,13 +8,13 @@
 // fastest. See docs/design/21-kernel-dispatch.md.
 
 // 17408x5120 MLP gate (64 layers); 272 CTAs, 2-way split-K with the
-// three-block bound; 0.192 ms vs dp4a 0.741 ms (3.86x), rel 3.7e-5;
-// exact seq 128.
+// three-block bound and f16 partials; 0.186 ms vs dp4a 0.741 ms (3.98x),
+// rel 5.7e-4; exact seq 128.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 17408, 5120, kEpilogueNone,
          Arm::CroqTileQ4Wgmma)
 // 17408x5120 MLP up (64 layers), SiluMul in the combine epilogue; 272 CTAs,
-// 2-way split-K with the three-block bound; 0.200 ms vs dp4a 0.746 ms
-// (3.74x), rel 3.7e-5; exact seq 128.
+// 2-way split-K with the three-block bound and f16 partials; 0.190 ms vs
+// dp4a 0.747 ms (3.93x), rel 5.7e-4; exact seq 128.
 PLAN_ROW(Op::Linear, kTypeQ4_0, 128, 128, 17408, 5120, kEpilogueSiluMul,
          Arm::CroqTileQ4Wgmma)
 // 0.183 ms vs dp4a 0.775 ms (4.24x); 80 CTAs, 4-way split-K, rel 8.0e-5;
