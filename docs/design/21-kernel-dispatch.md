@@ -174,6 +174,22 @@ struct Key {
   ssm_out 5120×6144 Residual：0.228 ms vs dp4a 0.512 ms（2.25×）；dp4a 把 staged
   权重再量化成 int8，所以 parity 是 rel 9.6e-4 而不是 Q4_0 行的 1e-5 量级，仍在
   5e-3 的注册门槛内。v1 只登记 ssm_out 这一个 Q5_K key，其余 Q5_K shape 留 default。
+- ssm_out 的 f16 GEMM 另有 pipeline 变体（`f16_gemm_6144_split4_pipe`）：weight
+  与 activation 各两段 64-K 的 `swiz<128>` cp.async 轮转，首尾 pair peel；每个
+  block_k 只迭代自己那 24 个 K tile（12 个 pair）的区间，activation 用
+  `act.subspan(WARP_N, TILE_K).at(block_n, tile)` 的显式 tile 下标，不能用收窄的
+  chunk bound（stride 会变）。两段 stage 共 48 KB，加上 future runtime 的 scratch
+  超过 48 KB 静态上限，因此 choreo 把 arena 放进 dynamic shared 并只按 128 B 对齐
+  base；swizzled operand 需要 1024 B，生成物据此把 `aligned_up_ptr` 放宽到 1024、
+  ring 追加在 49152 B arena 之后（每 warp 一个 slot），launch 请求
+  `49152 + 4*8 + 1023 = 50207` dynamic bytes，arm 用一次
+  `cudaFuncAttributeMaxDynamicSharedMemorySize` opt-in。不额外加 launch bound：
+  161 registers、每 SM 3 个 block，320 个 block 一波。只在 Q5_K、in_dim=6144、
+  split4、seq=128 的整 tile 路由；partial chunk 保持 serial split4。实测 ssm_out
+  行 0.207 ms（原 0.226，bar 0.215），partial 端 0.222 ms 不变，parity diff
+  9.27246 不变；kernel-only 0.054 vs 0.076 ms（1.40×）。`test_croqtile_pipe` 在
+  5120×6144 的 seq 128 与 60-token padded tail 上逐位对比 `[4, out_dim, 128]`
+  partials。
 - Q4_1：block 是 Q4_0 布局加一个 per-block min（20 B：`d`、`m`、16 B nibbles），
   因此不需要权重拷贝：`q4_1_wgmma_17408_split2.co` 用三个 view（qs 的 u8、`d` 和
   `m` 各一个 f16，`m` 比 `d` 晚一个 word）直接在 fragment 里算 `d*q + m`，走与

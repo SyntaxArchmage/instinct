@@ -24,6 +24,7 @@
 #include "generated/q4_0_wgmma_6144.cu"
 #include "generated/q4_0_wgmma_6144_split4.cu"
 #include "generated/f16_gemm_6144_split4.cu"
+#include "generated/f16_gemm_6144_split4_pipe.cu"
 
 namespace instinct::kernel::croqtile {
 namespace {
@@ -68,6 +69,14 @@ constexpr int kSplitBlockLimit = 128;  // output blocks below one full wave
 constexpr int kPipeWarps = 128 / 32;
 constexpr int kPipeRingShared =
     kPipeWarps * static_cast<int>(sizeof(choreo::future_ring<6>)) + 127;
+// The f16 ssm_out pipeline's two-stage weight/activation arena is dynamic
+// shared memory; after it come the per-warp ring slots and the 1023 bytes the
+// 1024-byte swizzle alignment can consume. test_croqtile_pipe asserts the
+// artifact's alignment and pool repairs.
+constexpr int kF16StageShared = 2 * 64 * 64 * 2 + 2 * 128 * 64 * 2;
+constexpr int kF16PipeSharedBytes =
+    kF16StageShared +
+    kPipeWarps * static_cast<int>(sizeof(choreo::future_ring<6>)) + (1024 - 1);
 
 int split_count(int in_dim, int out_blocks) {
     // The wk/wv pair is the only launch at 16 output blocks; four splits leave
@@ -225,6 +234,19 @@ bool wgmma_device() {
     return ok;
 }
 
+// The pipelined f16 GEMM keeps its two-stage arena in dynamic shared memory, so
+// the launch has to opt into the 50207-byte pool once. If the attribute cannot
+// be set the arm falls back to the serial split4 kernel.
+bool f16_pipe_available() {
+    static const bool ok = [] {
+        return cudaFuncSetAttribute(
+                   __choreo_device_f16_gemm_6144_split4_pipe,
+                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                   kF16PipeSharedBytes) == cudaSuccess;
+    }();
+    return ok;
+}
+
 // Q5_K shares the split-K geometry with the Q4_0 arm but not the weight path:
 // the packed weights are staged to f16 once per call and the plain f16 GEMM
 // runs on them. The plan registers only the ssm_out shape (in_dim 6144,
@@ -260,10 +282,24 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
 
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 grid(out_blocks, 1, kSplits);
-    __choreo_device_f16_gemm_6144_split4<<<grid, 128>>>(
-        static_cast<f16*>(workspace.weights), static_cast<f16*>(workspace.act),
-        static_cast<float*>(workspace.partials), static_cast<unsigned>(in_dim),
-        static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq));
+    if (seq == kSplitSeq && f16_pipe_available()) {
+        // Full-tile ssm_out runs the pipelined two-stage f16 GEMM; partial
+        // chunks keep the serial split4 kernel (they only pad the activation).
+        __choreo_device_f16_gemm_6144_split4_pipe<<<grid, 128,
+                                                   kF16PipeSharedBytes>>>(
+            static_cast<f16*>(workspace.weights),
+            static_cast<f16*>(workspace.act),
+            static_cast<float*>(workspace.partials),
+            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+            static_cast<unsigned>(kSplitSeq));
+    } else {
+        __choreo_device_f16_gemm_6144_split4<<<grid, 128>>>(
+            static_cast<f16*>(workspace.weights),
+            static_cast<f16*>(workspace.act),
+            static_cast<float*>(workspace.partials),
+            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+            static_cast<unsigned>(kSplitSeq));
+    }
     combine_to_output(seq, out_dim, kSplits, epilogue, y);
     return cuda::finish_launch();
 }
