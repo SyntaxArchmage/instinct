@@ -705,13 +705,17 @@ __device__ __forceinline__ void row_split_block(
     }
     __syncthreads();
     // One thread per (row, token) of the block combines that row's kWarps warp
-    // partials and writes the epilogue; Rows * Tokens fits one warp.
+    // partials and writes the epilogue. Up to 64 results use the block's first
+    // two warps (result = warp * 32 + lane), one result per lane; each result
+    // still sums its row's kWarps partials in the same order, so the wider row
+    // tiles are bitwise with the one-row block's combine.
     constexpr int kResults = Rows * Tokens;
-    static_assert(kResults <= 32, "one warp combines the block's results");
-    if (warp == 0 && lane < kResults) {
-        // Lane = token * Rows + row, so both indices are shifts (or folds).
-        const int r = lane % Rows;
-        const int t = lane / Rows;
+    static_assert(kResults <= 64, "two warps combine the block's results");
+    const int result = warp * 32 + lane;
+    if (result < kResults) {
+        // Result = token * Rows + row, so both indices are shifts (or folds).
+        const int r = result % Rows;
+        const int t = result / Rows;
         const int row = row_block + r;
         if (row < out_dim) {
             float total = 0.0f;
@@ -1308,16 +1312,23 @@ Status linear_sigmoid_softplus_pair(
         const int tiles = seq / width;
         const auto launch_pair = [&](auto tokens_constant) {
             constexpr int kTokens = decltype(tokens_constant)::value;
-            // Four rows per block where the launch spans at least four token
-            // tiles: the 128-token prefill re-reads each 160 kB x slice once per
-            // row block and arm play, so 12 row blocks instead of 24 halve that
-            // stream again (123 MB -> 61 MB at seq 128). The one-warp combine
-            // holds Rows*Tokens values, so four rows over an eight-token tile
-            // is the bound; the row arithmetic is the one-row block's, so the
-            // results stay bitwise. Mid widths (two or three tiles) keep two
-            // rows and a single tile keeps one, so decode widths never lose row
-            // blocks.
-            if (tiles >= 4) {
+            // Eight rows per block where the launch spans at least eight token
+            // tiles, four rows at four or more: the 128-token prefill re-reads
+            // each 160 kB x slice once per row block and arm play, so six row
+            // blocks instead of twelve halve that stream again (x re-reads
+            // 61 MB -> 31 MB at seq 128; the weight re-reads, which scale with
+            // the token tiles, stay ~31 MB, so the pair's total read traffic
+            // drops ~33%). The combine spreads the Rows*Tokens = 64 results
+            // over the block's first two warps; the row arithmetic is the
+            // one-row block's, so the results stay bitwise. Mid widths keep
+            // four/two rows and a single tile keeps one, so decode widths never
+            // lose row blocks.
+            if (tiles >= 8) {
+                launch_row_split_pair<kTokens, 8>(
+                    sigmoid_weight, softplus_weight, x, out_dim, in_dim,
+                    sigmoid_args, softplus_args, sigmoid_y, softplus_y,
+                    (out_dim + 7) / 8, tiles);
+            } else if (tiles >= 4) {
                 launch_row_split_pair<kTokens, 4>(
                     sigmoid_weight, softplus_weight, x, out_dim, in_dim,
                     sigmoid_args, softplus_args, sigmoid_y, softplus_y,

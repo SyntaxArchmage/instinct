@@ -686,6 +686,26 @@ trig/H2D 全部删除。同步返回。
   的边界、16 是 rows-2 中间档、9 是单 token tile 的 rows-4 grid，八档全部
   `sigmoid=bitwise softplus=bitwise`，三条 guard 退出不变。pinned ctx-4096 median
   1576.47 → 1589.71 / 1589.58 t/s（+0.84% / +0.83%，两次运行）。
+  **rows-8 prefill tile 与两 warp combine（2026-11-19）**：rows-4 tile 之后，pair 的
+  两个读流按 C(1/Rows + 1/Tokens) 分摊（rows-4/tokens-8 是 0.375C：x 重读 ~61 MB、
+  每 tile 的 weight 重读 ~31 MB）。这一轮把 `row_split_block` 的结果 combine 从
+  「一个 warp 32 个结果」扩到「两个 warp 64 个结果」（`result = warp*32 + lane`，
+  每个结果仍按同一个 8-warp 顺序求和），于是 `tiles ≥ 8` 时实例化 `Rows=8`
+  （6 个 row block）：x 重读 61 → 31 MB、weight 保持 ~31 MB，总读流量 92 → 61 MB
+  （-33%），两路输出对两次单调用仍逐位。实测（idle GPU 1）：**batch=128 =
+  0.021 → 0.019 ms/call（-8.6%，51 GB/s 按 weight bytes）**，batch=64 0.012 →
+  0.011；batch 8/4/2/1 不变（0.008/0.006/0.005/0.004）。**未达到本轮 10% 的 row
+  bar**：64 个 sum 加 64 个 weight 值的活状态把寄存器推到 228（1 block/SM、8 warps，
+  ncu `sm__warps_active` 11.9%、issue 34%），按字节的效率从 rows-4 的 ~4.4 TB/s
+  掉到 ~2.9 TB/s，抵消了约 2/3 的流量收益。同轮测过的备选都更慢、已弃用：
+  `Rows=6`（0.022，weight 流翻倍）、`__launch_bounds__(256, 2)` 强制 128 寄存器
+  （0.022-0.023，spill 216 B）、unit loop `unroll 2`（255 寄存器 + spill，持平）。
+  契约循环扩到 {128, 64, 56, 32, 16, 9, 8, 4, 2, 1}（128 = 16-tile rows-8 grid、
+  64 = rows-8 gate 边界、56 = 其下最宽的 rows-4 档、32 = rows-4 边界、16 = rows-2、
+  9 = 单 token rows-8 grid），十档全部 `sigmoid=bitwise softplus=bitwise`，三条
+  guard 退出不变。pinned ctx-4096 median 1584.74 → 1587.84 / 1589.05 t/s
+  （+0.20% / +0.27%，两次运行；第二次 run 有两个 rep 掉到 1374-1378 的外部瞬态，
+  按 median）。
   **attention 的 wk/wv 成对 launch（2026-11-09）**：`attention_project` 的三个投影里，
   wk 与 wv 同 shape（GGUF 实读：17 个 attention block 的 `attn_k`/`attn_v` 都是
   Q4_0 [5120, 1024]，即 out_dim=1024、in_dim=5120）、同 prepared `normed`、都无
