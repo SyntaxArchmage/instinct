@@ -2164,6 +2164,17 @@ class ReportCsvTest(unittest.TestCase):
             reader = csv.DictReader(handle)
             return reader.fieldnames, list(reader)
 
+    def test_dirty_tuning_runs_stay_out_of_the_csv(self):
+        dirty = make_run(tier="tuning", dirty=True,
+                         run_id="20261029T000000Z-abc123def456-dirty")
+        clean = make_run(tier="tuning", dirty=False,
+                         run_id="20261029T000000Z-abc123def456-clean")
+        self.write_run("dirty", dirty)
+        self.write_run("clean", clean)
+        _, rows = self.report()
+        self.assertEqual([row["run_id"] for row in rows],
+                         ["20261029T000000Z-abc123def456-clean"])
+
     def test_wide_row_joins_the_matching_gate(self):
         smoke = make_run(tier="smoke")
         gate = make_gate()

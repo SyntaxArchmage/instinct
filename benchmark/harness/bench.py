@@ -2757,7 +2757,14 @@ def command_report(args) -> int:
         print(f"{created:20s} {run['suite']['tier']:9s} {commit:10s} "
               f"{str(run['code']['dirty']):5s} {score_text:7s} {run.get('status')}")
     if args.csv:
-        _write_report_csv(Path(args.csv), rows)
+        # The tuning tier records accepted iterations only; an implement
+        # stage's dirty trial run is not an accepted result and stays out of
+        # the committed CSV (the text report and the run tree keep it).
+        csv_rows = [
+            row for row in rows
+            if not (row[1].get("suite", {}).get("tier") == "tuning"
+                    and row[1].get("code", {}).get("dirty"))]
+        _write_report_csv(Path(args.csv), csv_rows)
         print(f"csv: {args.csv}", file=sys.stderr)
     if args.readme:
         reference = load_llama_reference(Path(args.llama_reference))
