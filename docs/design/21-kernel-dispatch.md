@@ -161,6 +161,29 @@ struct Key {
   batch 128 的 prepared 与现场 quantize 两例、以及其它宽度上全部逐位。
   pinned ctx-4096 median 1568.84 → 1575.75 / 1575.58 t/s（+0.44% / +0.43%，
   两次运行）。
+- activation staging 的 f32 直通：没有 prepared q8 handle 的调用（部署中只有
+  attention wo 的 16 层与 GDN ssm_out 的 48 层）原先先把 f32 写进 q8 workspace
+  （3.1 MB read + 0.4 MB write），再从那里 dequant 出 f16 tile（0.4 MB read +
+  1.6 MB write），共 5.5 MB 与两次 launch；现在 `f32_to_f16_kernel` 一个 pass
+  在寄存器里算同一个 32-value block 的 max/127 scale 与同一 int8 rounding、
+  dequant 后直接写 padded tile（3.1 MB read + 1.6 MB write），省掉 0.8 MB 与
+  一次 launch。scale 由同一 block 的四个 lane 用 shuffle 归约，每个 launched
+  thread 都执行 shuffle（tail warp 不会留下部分 lane）；block max 从 0 折叠，
+  所以全 NaN 的 block 落到与 `quantize_q8_kernel` 相同的 scale-0 全 0 tile。
+  tile 与 `quantize_activation_q8 + q8_to_f16_kernel` 逐位相同，所以 10 个注册行
+  的 sentinel 全部不变（gate/wqkv/z 0.0219135、up 0.0160201、down 0.00930023、
+  Q4_1 0.0123291、wq 0.00143623、wo 0.0324783、ssm_out 9.5824、pair
+  0.0167313）；有 prepared handle 的调用仍从 q8 workspace dequant，收到 f16
+  handoff 的 down 行不进 staging。实测 wo 行 0.076 → 0.073 ms（-3.9%，bar
+  0.0752），ssm_out 行 0.114 → 0.110 ms（-3.5%，bar 0.1119）；同一个 pass 也
+  用在 gate/up 与 pair 融合入口的无 handle 回退、以及两个 down 行的 staged 路径
+  （down staged 0.178 → 0.175、Q4_1 0.193 → 0.189 ms；f16 handoff 仍快 ~6%，
+  对应测试的 bar 因此从 5% 校准到 2%），pair 未 prepared 行 0.034 → 0.031 ms。
+  CLI 的 128-token prompt 上逐层 hidden state 与改动前逐位（`--score` 对比 64
+  层）；这次核对同时暴露一个既有现象：该合成 prompt 下 layer 12 起的 GDN
+  ssm_out 输入含全 NaN 的 block，旧路径的 scale-0 折叠把它们变成全 0 tile，
+  新 kernel 显式保持该行为。pinned ctx-4096 median 1570.01 → 1574.01 /
+  1579.73 t/s（+0.25% / +0.62%，两次运行）。
 - 5120 的宽行另有 pipeline 变体（`q4_0_wgmma_5120_pipe`）：qs 与 activation 各
   两段 128-K 的 cp.async 轮转，首尾 stage peel，dequant + WGMMA 与下一段拷贝
   重叠。只在整 128-token tile、`out_dim % 64 == 0`、输出 block ≥128 且不是

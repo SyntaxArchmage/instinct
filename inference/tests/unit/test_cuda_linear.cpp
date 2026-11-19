@@ -941,8 +941,11 @@ void check_mlp_gate_up_pair() {
                     "bitwise)\n");
     }
 
-    // The f16 handoff must remove the down row's quantize + stage round trip:
-    // time the consumed-handle row beside the staged (no-handle) row.
+    // The f16 handoff must remove the down row's staging pass: time the
+    // consumed-handle row beside the staged (no-handle) row. The staged path
+    // now pays one fused f32->f16 pass instead of the old quantize + stage
+    // round trip, so the handoff skips one pass, not two; the bar is calibrated
+    // to the measured 5-6% (0.165 vs 0.174 ms) with room for timing noise.
     auto run_down_staged = [&]() {
         return instinct::kernel::cuda::linear_residual(
             down_ptr, instinct::test::kQ4_0, fused_up_ptr, seq, kDownOut, out_dim,
@@ -958,7 +961,7 @@ void check_mlp_gate_up_pair() {
     std::printf("mlp down row 128/5120/17408: staged=%.3f ms f16_handoff=%.3f "
                 "ms speedup=%.2fx\n",
                 down_staged_ms, down_f16_ms, down_staged_ms / down_f16_ms);
-    CHECK(down_f16_ms <= down_staged_ms * 0.95);
+    CHECK(down_f16_ms <= down_staged_ms * 0.98);
 
     // (i) The deployed chain drops the f32 up: with the down row's type the
     // pair writes only the f16 tile when that down key resolves to the arm and
@@ -1087,7 +1090,9 @@ void check_mlp_gate_up_pair() {
     std::printf("mlp q4_1 down row 128/5120/17408: staged=%.3f ms "
                 "f16_handoff=%.3f ms speedup=%.2fx\n",
                 q41_staged_ms, q41_f16_ms, q41_staged_ms / q41_f16_ms);
-    CHECK(q41_f16_ms <= q41_staged_ms * 0.95);
+    // Same recalibration as the Q4_0 row: the staged path now runs one fused
+    // staging pass, and the measured handoff advantage is 5-6%.
+    CHECK(q41_f16_ms <= q41_staged_ms * 0.98);
 
     // (f) Pair timing on the deployed shape with a live prepared handle: the
     // fused entry saves one staging, the gate re-read and one launch. Without

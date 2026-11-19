@@ -210,6 +210,68 @@ __global__ void q8_to_f16_kernel(const std::int8_t* values, const float* scales,
     }
 }
 
+// f32 activation rows -> f16 in one pass, eight consecutive values per thread.
+// The value the q8 workspace path would reconstruct is computed in registers
+// instead: the 32-value block's scale is the standalone quantizer's max/127,
+// each value is rounded to int8 with the same expression, and the dequantized
+// value is converted and stored, so the tile is bitwise with
+// quantize_activation_q8 + q8_to_f16_kernel while the q8 values and scales are
+// never written or read back. The four threads that share a block reduce its
+// max through lane shuffles; every launched thread runs the shuffles so a tail
+// warp never leaves them partial.
+// Rows past `valid` are zeroed in 16-byte stores, and every routed in_dim is a
+// multiple of the 32-value block, so a block never straddles the valid edge and
+// the element count is always a multiple of eight (no scalar tail).
+__device__ __forceinline__ __half quantize_to_half(float value, float scale,
+                                                   float inv_scale) {
+    return __float2half(scale *
+                        static_cast<float>(cuda::q8_value(value, inv_scale)));
+}
+
+__global__ void f32_to_f16_kernel(const float* __restrict__ x,
+                                  __half* __restrict__ out, long elements,
+                                  long valid) {
+    const long e =
+        (static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+    const bool full = e + 7 < elements;
+    float4 low = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 high = low;
+    float max_abs = 0.0f;
+    if (full && e < valid) {
+        low = *reinterpret_cast<const float4*>(x + e);
+        high = *reinterpret_cast<const float4*>(x + e + 4);
+        max_abs = fmaxf(fmaxf(fabsf(low.x), fabsf(low.y)),
+                        fmaxf(fabsf(low.z), fabsf(low.w)));
+        max_abs = fmaxf(max_abs, fmaxf(fmaxf(fabsf(high.x), fabsf(high.y)),
+                                       fmaxf(fabsf(high.z), fabsf(high.w))));
+        // The standalone quantizer folds each block into a max that starts at
+        // zero, so a chunk of NaNs contributes nothing (fmaxf returns its
+        // non-NaN operand); fold that zero in here so a NaN-only block lands on
+        // the same scale-0, all-zero tile instead of a NaN scale.
+        max_abs = fmaxf(0.0f, max_abs);
+    }
+    max_abs = fmaxf(max_abs, __shfl_xor_sync(0xffffffffu, max_abs, 1));
+    max_abs = fmaxf(max_abs, __shfl_xor_sync(0xffffffffu, max_abs, 2));
+    if (!full) return;
+    if (e >= valid) {
+        *reinterpret_cast<uint4*>(out + e) = make_uint4(0, 0, 0, 0);
+        return;
+    }
+    const float scale = cuda::q8_scale(max_abs);
+    const float inv = cuda::q8_inv_scale(scale);
+    alignas(16) __half staged[8];
+    staged[0] = quantize_to_half(low.x, scale, inv);
+    staged[1] = quantize_to_half(low.y, scale, inv);
+    staged[2] = quantize_to_half(low.z, scale, inv);
+    staged[3] = quantize_to_half(low.w, scale, inv);
+    staged[4] = quantize_to_half(high.x, scale, inv);
+    staged[5] = quantize_to_half(high.y, scale, inv);
+    staged[6] = quantize_to_half(high.z, scale, inv);
+    staged[7] = quantize_to_half(high.w, scale, inv);
+    *reinterpret_cast<uint4*>(out + e) =
+        *reinterpret_cast<const uint4*>(staged);
+}
+
 // Packed Q5_K [out_dim, in_dim] -> f16, eight consecutive values per thread.
 // Q5_KBlock owns the 176-byte block layout (d, dmin, 12 packed scale/min bytes,
 // 32 high-bit bytes, 128 nibble bytes). A 32-value group shares one scale/min
@@ -613,15 +675,24 @@ __global__ void combine_epilogue_kernel(const float* partials, float* dst, int r
     }
 }
 
-// q8 workspace -> f16 activations, shared by the Q4_0, Q4_1 and Q5_K paths.
+// Activation staging, shared by the Q4_0, Q4_1, Q5_K and fused paths. A live
+// prepared q8 handle already holds this activation, so the tile is dequantized
+// from the workspace; without one the f32 input is rounded and written in a
+// single pass, which drops the workspace write and read-back and one launch.
 // Split arms pass pad_to_split so the activation tile is always 128 rows.
-void stage_activation(int seq, int in_dim, bool pad_to_split) {
+void stage_activation(const float* x, int seq, int in_dim, bool pad_to_split,
+                      const cuda::Q4Activation* prepared) {
     const long valid = static_cast<long>(seq) * in_dim;
     const long elements =
         static_cast<long>(pad_to_split ? kSplitSeq : seq) * in_dim;
     constexpr int kThreads = 256;
     const long chunks = (elements + 7) / 8;
     const long blocks = (chunks + kThreads - 1) / kThreads;
+    if (prepared == nullptr) {
+        f32_to_f16_kernel<<<blocks, kThreads>>>(
+            x, static_cast<__half*>(workspace.act), elements, valid);
+        return;
+    }
     q8_to_f16_kernel<<<blocks, kThreads>>>(
         cuda::q8_workspace.values, cuda::q8_workspace.scales,
         static_cast<__half*>(workspace.act), elements, valid);
@@ -722,9 +793,6 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
     }
     if (!wgmma_device()) return cuda::Status::Unsupported;
 
-    if (prepared == nullptr && !cuda::quantize_activation_q8(x, seq, in_dim)) {
-        return cuda::Status::Error;
-    }
     if (!reserve(workspace.act, workspace.act_capacity,
                  static_cast<std::size_t>(kSplitSeq) * in_dim * sizeof(__half)) ||
         !reserve(workspace.partials, workspace.partial_capacity,
@@ -735,7 +803,7 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
         return cuda::Status::Error;
     }
 
-    stage_activation(seq, in_dim, true);
+    stage_activation(x, seq, in_dim, true, prepared);
     const long weight_elements = static_cast<long>(out_dim) * in_dim;
     constexpr int kThreads = 256;
     const long weight_chunks = (weight_elements + 7) / 8;
@@ -795,12 +863,8 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
     if (!wgmma_device()) return cuda::Status::Unsupported;
 
     // The Q4_1 down rows consume the fused pair's f16 swiglu tile exactly like
-    // the Q4_0 path: a live handle replaces the quantize + stage round trip.
+    // the Q4_0 path: a live handle replaces the staging pass.
     const bool f16_ready = f16_activation_ready(prepared_f16, seq, in_dim);
-    if (!f16_ready && prepared == nullptr &&
-        !cuda::quantize_activation_q8(x, seq, in_dim)) {
-        return cuda::Status::Error;
-    }
     if (!reserve(workspace.act, workspace.act_capacity,
                  static_cast<std::size_t>(kSplitSeq) * in_dim * sizeof(__half)) ||
         !reserve(workspace.partials, workspace.partial_capacity,
@@ -809,7 +873,7 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
         return cuda::Status::Error;
     }
 
-    if (!f16_ready) stage_activation(seq, in_dim, true);
+    if (!f16_ready) stage_activation(x, seq, in_dim, true, prepared);
     f16* act = f16_ready ? static_cast<f16*>(workspace.act_swiglu)
                          : static_cast<f16*>(workspace.act);
     // The packed Q4_1 buffer is viewed as qs bytes and as the two f16 words of
@@ -883,15 +947,11 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     if (!wgmma_device()) return cuda::Status::Unsupported;
 
     // A live f16 handle from a fused gate/up call already carries this exact
-    // tile: it replaces the activation quantize + stage with the arm's own f16
-    // buffer. A dead or mismatched handle is ignored and the call stages from
-    // x as usual, so a stale handle is never used.
+    // tile: it replaces the staging pass with the arm's own f16 buffer. A dead
+    // or mismatched handle is ignored and the call stages from x as usual, so a
+    // stale handle is never used.
     const bool f16_ready = f16_activation_ready(prepared_f16, seq, in_dim);
 
-    if (!f16_ready && prepared == nullptr &&
-        !cuda::quantize_activation_q8(x, seq, in_dim)) {
-        return cuda::Status::Error;
-    }
     // Split-K geometry: the arm's per-block cost is one serial K loop, so a
     // launch whose output blocks fit inside a wave leaves that loop on the
     // critical path for every block. Splitting K across output-block-sized
@@ -909,7 +969,7 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         return cuda::Status::Error;
     }
 
-    if (!f16_ready) stage_activation(seq, in_dim, splits > 0);
+    if (!f16_ready) stage_activation(x, seq, in_dim, splits > 0, prepared);
     f16* act = f16_ready ? static_cast<f16*>(workspace.act_swiglu)
                          : static_cast<f16*>(workspace.act);
 
@@ -1144,9 +1204,6 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     }
     if (!wgmma_device()) return cuda::Status::Unsupported;
 
-    if (prepared == nullptr && !cuda::quantize_activation_q8(x, seq, in_dim)) {
-        return cuda::Status::Error;
-    }
     constexpr int kSplits = 2;
     const std::size_t partial_bytes = static_cast<std::size_t>(kSplits) *
                                       out_dim * kSplitSeq * sizeof(float);
@@ -1172,7 +1229,7 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     // paired combine. The single-row path would stage the same tile twice and
     // would read f32 partials; both sets here are f16, so both kernels write
     // half the bytes and the combine reads half.
-    stage_activation(seq, in_dim, true);
+    stage_activation(x, seq, in_dim, true, prepared);
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 sgrid(out_blocks, 1, kSplits);
     auto* gate_wq =
@@ -1238,9 +1295,6 @@ cuda::Status linear_pair(const void* weight0, const void* weight1,
     }
     if (!wgmma_device()) return cuda::Status::Unsupported;
 
-    if (prepared == nullptr && !cuda::quantize_activation_q8(x, seq, in_dim)) {
-        return cuda::Status::Error;
-    }
     constexpr int kSplits = 8;
     const std::size_t partial_bytes = static_cast<std::size_t>(kSplits) *
                                       out_dim * kSplitSeq * sizeof(__half);
@@ -1258,7 +1312,7 @@ cuda::Status linear_pair(const void* weight0, const void* weight1,
     // two pipelined split8 f16-partials kernels into separate partial sets
     // before the paired combine. The two single-row calls would stage the same
     // tile twice and run two combines.
-    stage_activation(seq, in_dim, true);
+    stage_activation(x, seq, in_dim, true, prepared);
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 sgrid(out_blocks, 1, kSplits);
     auto* wq0 =
