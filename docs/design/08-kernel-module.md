@@ -670,6 +670,22 @@ trig/H2D 全部删除。同步返回。
   0.004/0.004/0.006/0.008，single = 0.011/0.014/0.020/0.028，128 档 0.039）✓；三条
   guard 退出不变 ✓；suite 48/49（仅 baseline `kernel.cuda_real_matrix`）✓。kernel 无
   改动，本次是纯契约补齐——multi-tile 路径本来就是对的。
+  **alpha/beta pair 的 rows-4 prefill tile（2026-11-19）**：pair 的 row-split block
+  原本按 `tiles > 1` 固定 `Rows=2`，在部署的 128-token 宽度（width 8 ⇒ 16 tiles）
+  是每臂 24 个 row block，每个 block 各读一份 160 kB 的 x slice ⇒ 48 层合计约
+  123 MB 的 L2 重读。`row_split_block` 的 `<Rows, Tokens>` 本来就是模板
+  （`accumulate_rows` 的一次 x load 服务 Rows 行，`Rows*Tokens ≤ 32` 是 one-warp
+  combine 的界），所以 `linear_sigmoid_softplus_pair` 在 `tiles ≥ 4` 时实例化
+  `Rows=4`（12 个 row block；8-token tile 正好 32 个 combine 值），2–3 tiles 保留
+  `Rows=2`、单 tile 保留 `Rows=1`（decode 宽度不掉 row block）。每个 block 仍调用
+  同一个 `row_split_block`，所以两路输出对两次单调用仍逐位。实测（idle GPU 1，
+  `test_cuda_linear`）：**pair batch=128 = 0.029 → 0.021 ms/call（-27.6%，47 GB/s
+  按 weight bytes），batch=64 0.018 → 0.012、batch=32 0.012 → 0.008；batch
+  8/4/2/1 保持 0.008/0.006/0.005/0.004 不变**。契约循环扩到
+  {128, 32, 16, 9, 8, 4, 2, 1}：128 覆盖 16-tile 的 rows-4 grid、32 是 rows-4 gate
+  的边界、16 是 rows-2 中间档、9 是单 token tile 的 rows-4 grid，八档全部
+  `sigmoid=bitwise softplus=bitwise`，三条 guard 退出不变。pinned ctx-4096 median
+  1576.47 → 1589.71 / 1589.58 t/s（+0.84% / +0.83%，两次运行）。
   **attention 的 wk/wv 成对 launch（2026-11-09）**：`attention_project` 的三个投影里，
   wk 与 wv 同 shape（GGUF 实读：17 个 attention block 的 `attn_k`/`attn_v` 都是
   Q4_0 [5120, 1024]，即 out_dim=1024、in_dim=5120）、同 prepared `normed`、都无

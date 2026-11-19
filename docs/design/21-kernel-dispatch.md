@@ -514,3 +514,6 @@ inference/tests/unit/test_croqtile_pipe.cpp  # pipeline 的独立 sanitizer/pari
   或改为 build 时生成。
 - 表由脚本从 measurement 生成，还是手写 + test 校验（v1 倾向前者落地前的后者）。
 - attention / conv1d / gdn_step 的 plan 化顺序。
+- GDN 的 F32 alpha/beta 成对入口（`kc::linear_sigmoid_softplus_pair`）不登记 plan：
+  F32 的 `Sigmoid`/`SoftplusAffine` 不在 arm 的 epilogue 集合内，它只是一次
+  Default 路径上的融合 launch；它的 rows-4 prefill tile 记在 08 §10。

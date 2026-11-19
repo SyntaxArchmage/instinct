@@ -1300,19 +1300,29 @@ Status linear_sigmoid_softplus_pair(
         // The width ladder is shared with the Q4 pair, so both shims fuse the
         // same widths for the same seq.
         const int width = pair_width(seq);
-        // The in-lane two-row tile pays only where the launch spans more than
-        // one token tile: it halves the x stream on the prefill widths (the pair
-        // launch 41.5 -> 31.3 us) but on a single-tile (decode) width it also
-        // halves the row blocks, from out_dim to out_dim / 2, and that costs
-        // more parallelism than the shared load saves (3.87 -> 5.22 us, 08 §10).
-        // Same shape-gated policy as full_tile_rows' row threshold.
+        // The row tile is gated by the launch's token-tile count: four rows at
+        // four or more tiles (the 128-token prefill), two for the mid widths,
+        // and one for a single tile so the decode width keeps its out_dim row
+        // blocks (the two-row tier measured 41.5 -> 31.3 us on the prefill
+        // widths but 3.87 -> 5.22 us on a single tile, 08 §10).
         const int tiles = seq / width;
         const auto launch_pair = [&](auto tokens_constant) {
             constexpr int kTokens = decltype(tokens_constant)::value;
-            // Two rows per block (and half the row blocks) where the launch
-            // spans more than one token tile, one row per block otherwise so the
-            // decode width keeps its out_dim row blocks.
-            if (tiles > 1) {
+            // Four rows per block where the launch spans at least four token
+            // tiles: the 128-token prefill re-reads each 160 kB x slice once per
+            // row block and arm play, so 12 row blocks instead of 24 halve that
+            // stream again (123 MB -> 61 MB at seq 128). The one-warp combine
+            // holds Rows*Tokens values, so four rows over an eight-token tile
+            // is the bound; the row arithmetic is the one-row block's, so the
+            // results stay bitwise. Mid widths (two or three tiles) keep two
+            // rows and a single tile keeps one, so decode widths never lose row
+            // blocks.
+            if (tiles >= 4) {
+                launch_row_split_pair<kTokens, 4>(
+                    sigmoid_weight, softplus_weight, x, out_dim, in_dim,
+                    sigmoid_args, softplus_args, sigmoid_y, softplus_y,
+                    (out_dim + 3) / 4, tiles);
+            } else if (tiles > 1) {
                 launch_row_split_pair<kTokens, 2>(
                     sigmoid_weight, softplus_weight, x, out_dim, in_dim,
                     sigmoid_args, softplus_args, sigmoid_y, softplus_y,

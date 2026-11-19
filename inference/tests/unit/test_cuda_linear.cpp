@@ -1184,10 +1184,11 @@ void check_alpha_beta_pair() {
     auto* second_y = static_cast<float*>(device_second_y.data());
     // Direct bitwise contract: the paired launch must reproduce the two single
     // calls exactly (same block body and epilogues), not only time well. The
-    // four tile widths cover the ladder's fixed-width launches; 128 is the
-    // deployed prefill chunk and runs the multi-tile grid (16 token tiles per
-    // arm), so a launch-shape defect in the grid assignment is caught here.
-    for (const int kBatch : {128, 8, 4, 2, 1}) {
+    // fixed-width launches cover the width ladder; 128 is the deployed prefill
+    // chunk and runs the four-row multi-tile grid (16 token tiles per arm), 32
+    // is the four-row gate's edge, 16 the two-row mid width and 9 the one-token
+    // four-row grid, so a launch-shape or row-gate defect is caught here.
+    for (const int kBatch : {128, 32, 16, 9, 8, 4, 2, 1}) {
         const auto x = instinct::test::pattern(
             static_cast<std::size_t>(kBatch) * in_dim, 9, 4, 17);
         const std::size_t y_bytes =
