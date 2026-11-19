@@ -441,7 +441,18 @@ struct Key {
   vs serial 在 5120×6144 的 seq 128 与 60-token tail 上逐位一致。pinned
   ctx-4096 median 1560.34 → 1569.18 / 1569.26 t/s（+0.57%，两次运行；第一次
   有一个 rep 被外部进程干扰，median 未受影响）。
-- Q4_1：block 是 Q4_0 布局加一个 per-block min（20 B：`d`、`m`、16 B nibbles），
+- Q4_1 down row 的 in-fragment min 项成本（2026-11-19，本轮只做到诊断）：
+  Q4_1 split4 pipe 的 fragment 每值算 `f16(d*q) + wm`；诊断轮把 `+ wm` 从同一
+  kernel 删掉（未合入，仅计时）后 **0.1726 → 0.1568/0.1572 ms（-9%，
+  148 TFLOP/s）**，与 Q4_0 sibling 的 145 持平——plan 的前提成立：min 项在
+  fragment 里每调用值 ~16 µs。可行的后续实现（本轮未完成）：把 min 贡献
+  `Σ_block m[out,block]·(activation 每 32 值 block 和)` 提成 side 项——一个
+  per-32-block 求和 pass（f16 tile → [128, 544] 和在 `[128, 576]` 里补零）、一个
+  小的 f16 GEMM（A = 打包权重里跨 10-word stride 的 m 视图，K=544 的 9 个 64-K
+  tile，B = block 和，C = [5120, 128] f16 写进 workspace），combine 在 Residual
+  epilogue 前加上这项；主 fragment 只建 `f16(d*q)`。side 成本预估 6-11 µs
+  （reduction + 小 GEMM + 多读 2.6 MB partials），净 5-10 µs/call × 8 calls。
+  诊断用的 nomin 变体与探针已回退，本轮未产生可合入的改动。- Q4_1：block 是 Q4_0 布局加一个 per-block min（20 B：`d`、`m`、16 B nibbles），
   因此不需要权重拷贝：`q4_1_wgmma_17408_split4.co` 用三个 view（qs 的 u8、`d` 和
   `m` 各一个 f16，`m` 比 `d` 晚一个 word）直接在 fragment 里算 `d*q + m`，走与
   Q4_0 相同的 4-way split + combine pass。实测 8 个 Q4_1 ffn_down（5120×17408
