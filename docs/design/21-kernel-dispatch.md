@@ -452,7 +452,19 @@ struct Key {
   tile，B = block 和，C = [5120, 128] f16 写进 workspace），combine 在 Residual
   epilogue 前加上这项；主 fragment 只建 `f16(d*q)`。side 成本预估 6-11 µs
   （reduction + 小 GEMM + 多读 2.6 MB partials），净 5-10 µs/call × 8 calls。
-  诊断用的 nomin 变体与探针已回退，本轮未产生可合入的改动。- Q4_1：block 是 Q4_0 布局加一个 per-block min（20 B：`d`、`m`、16 B nibbles），
+  诊断用的 nomin 变体与探针已回退，本轮未产生可合入的改动。
+  **再次尝试的拆分（2026-11-19，本轮预算再次不足）**：三次实现不宜放在一轮里，
+  下一轮先做第 1 步（独立可测，不接线）：(1) `block_sums.cu` 的两个手写 pass——
+  activation [128, 17408] f16 → 每 32 值 block 和 [128, 576] f16（544 个真实
+  block，尾 32 个补 0，行主序），以及把打包 Q4_1 权重里每 20 字节块的 m word
+  （byte 2）压成 [5120, 576] f16 的连续 tile（补 0；不能用 stride-10 的 m 视图
+  直接当 DMA tile，64×64 tile 的 20 B stride 会把每次读放大 ~90×），配 CPU 参考
+  和 kernel-only 计时；(2) 一个 choreo f16 GEMM（A = 上面的 m tile，B = [128, 576]
+  行主序和，K = 576 的 9 个 64-K tile，C = [5120, 128] f16，单 warpgroup/64 行
+  block，arena 2×64×64×2 + 2×128×64×2 = 32 KB 可走静态 shared，无需 ring）；
+  (3) 下一步才接线：iter-27 已生成成功的 no-min pipe + combine 在 Residual
+  epilogue 前加 side tile（[out, 128] 行主序 f16），只路由 exact-128 的
+  f16-partials 行，然后跑行的 5e-3 带与 tuning 门。- Q4_1：block 是 Q4_0 布局加一个 per-block min（20 B：`d`、`m`、16 B nibbles），
   因此不需要权重拷贝：`q4_1_wgmma_17408_split4.co` 用三个 view（qs 的 u8、`d` 和
   `m` 各一个 f16，`m` 比 `d` 晚一个 word）直接在 fragment 里算 `d*q + m`，走与
   Q4_0 相同的 4-way split + combine pass。实测 8 个 Q4_1 ffn_down（5120×17408
