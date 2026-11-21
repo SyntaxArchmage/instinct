@@ -184,15 +184,15 @@ __device__ __forceinline__ int pack_q8_quad(const float4& values, float inv) {
     return q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
 }
 
-// One thread per 32-element block, vectorized on both sides: a block is eight
-// float4 loads and two int4 stores, so a warp touches contiguous 128-byte spans
-// instead of 32 scattered sectors. Small blocks spread a decode token's ~160
-// blocks over several SMs instead of one. The stores carry the lane-major word
-// order the dp4a tiles read (q8_workspace.cuh): groups 0, 4, 1, 5 and then
-// 2, 6, 3, 7, which keeps both stores full-width. A non-null `terms` also fills
-// the block's min-term entry from the words this thread stores, so the
-// one-token Q5_K tile can fetch the block sum instead of recomputing it in every
-// output row's warp.
+// Fallback quantizer for block counts that do not divide into whole eight-lane
+// groups: one thread per 32-element block, vectorized on both sides (a block is
+// eight float4 loads and two int4 stores), so a warp touches contiguous
+// 128-byte spans instead of 32 scattered sectors. The stores carry the
+// lane-major word order the dp4a tiles read (q8_workspace.cuh): groups 0, 4, 1,
+// 5 and then 2, 6, 3, 7, which keeps both stores full-width. A non-null `terms`
+// also fills the block's min-term entry from the words this thread stores, so
+// the one-token Q5_K tile can fetch the block sum instead of recomputing it in
+// every output row's warp.
 constexpr int kQuantizeThreads = 64;
 
 __global__ void quantize_q8_kernel(const float* __restrict__ x, int blocks,
@@ -235,6 +235,56 @@ __global__ void quantize_q8_kernel(const float* __restrict__ x, int blocks,
                     __dp4a(p4, ones, __dp4a(p5, ones, 0)) +
                     __dp4a(p6, ones, __dp4a(p7, ones, 0));
     terms[block] = make_float2(scale, static_cast<float>(sum));
+}
+
+// The deployed quantizer: each 32-value block is one eight-lane group, the same
+// mapping the fused RMS producer uses (rms_norm.cu's write_normalized_unit), so
+// one float4 load per lane covers the block, the block max is a three-step
+// width-8 fmax tree, and every lane stores one packed int word at its
+// lane-major offset while lane 0 writes the scale. One thread per block leaves
+// a decode token's blocks on 3-9 SMs; this launch covers eight blocks per
+// 64-thread block (20/24/68 blocks for the deployed 5120/6144/17408 rows), so
+// the same bytes ride the launch floor instead. The min-term entry is the exact
+// eight-lane sum of the words just stored, byte for byte the one-thread
+// kernel's entry. Block counts that do not fill whole groups keep that kernel.
+constexpr int kQuantizeSpreadLanes = 8;
+constexpr int kQuantizeUnitsPerBlock = kQuantizeThreads / kQuantizeSpreadLanes;
+
+__global__ void quantize_q8_spread_kernel(const float* __restrict__ x,
+                                          int8_t* __restrict__ q,
+                                          float* __restrict__ scales,
+                                          float2* __restrict__ terms) {
+    const int unit = static_cast<int>(blockIdx.x) * kQuantizeUnitsPerBlock +
+                     static_cast<int>(threadIdx.x) / kQuantizeSpreadLanes;
+    const int lane_in_block = static_cast<int>(threadIdx.x) % kQuantizeSpreadLanes;
+    const float4 values = *reinterpret_cast<const float4*>(
+        x + static_cast<std::size_t>(unit) * kQ8BlockValues +
+        lane_in_block * (kQ8BlockValues / kQuantizeSpreadLanes));
+    // Seeded at zero like the one-thread kernel: fmaxf drops NaN, so an
+    // all-NaN block keeps that kernel's scale-0 result instead of a NaN scale
+    // the dp4a dots would spread over the whole row.
+    float max_abs = 0.0f;
+    max_abs = fmaxf(max_abs, fmaxf(fmaxf(fabsf(values.x), fabsf(values.y)),
+                                   fmaxf(fabsf(values.z), fabsf(values.w))));
+#pragma unroll
+    for (int offset = kQuantizeSpreadLanes / 2; offset > 0; offset >>= 1) {
+        max_abs = fmaxf(max_abs, __shfl_xor_sync(0xffffffffu, max_abs, offset,
+                                                 kQuantizeSpreadLanes));
+    }
+    const float scale = q8_scale(max_abs);
+    const int packed = pack_q8_quad(values, q8_inv_scale(scale));
+    *reinterpret_cast<int*>(q + static_cast<std::size_t>(unit) * kQ8BlockValues +
+                            q8_group_offset(lane_in_block)) = packed;
+    if (lane_in_block == 0) scales[unit] = scale;
+    if (terms == nullptr) return;
+    int sum = __dp4a(packed, 0x01010101, 0);
+#pragma unroll
+    for (int offset = kQuantizeSpreadLanes / 2; offset > 0; offset >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset, kQuantizeSpreadLanes);
+    }
+    if (lane_in_block == 0) {
+        terms[unit] = make_float2(scale, static_cast<float>(sum));
+    }
 }
 
 // One thread per 32-value block of the q8 workspace: the block's activation sum
@@ -475,6 +525,13 @@ bool quantize_q8_rows(const float* x, int rows, int in_dim,
     if (rows <= 0) return true;
     const int blocks = rows * (in_dim / kQ8BlockValues);
     if (!ensure_q8_workspace(static_cast<std::size_t>(rows) * in_dim)) return false;
+    if (blocks % kQuantizeUnitsPerBlock == 0) {
+        quantize_q8_spread_kernel<<<blocks / kQuantizeUnitsPerBlock,
+                                    kQuantizeThreads>>>(
+            x, q8_workspace.values, q8_workspace.scales,
+            fill_terms ? q8_workspace.min_terms : nullptr);
+        return true;
+    }
     const int quantize_blocks = (blocks + kQuantizeThreads - 1) / kQuantizeThreads;
     quantize_q8_kernel<<<quantize_blocks, kQuantizeThreads>>>(
         x, blocks, q8_workspace.values, q8_workspace.scales,

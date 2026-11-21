@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -37,7 +38,13 @@ __device__ __forceinline__ float q8_inv_scale(float scale) {
 }
 
 __device__ __forceinline__ std::int8_t q8_value(float value, float inv_scale) {
+#if defined(__CUDACC__)
     return static_cast<std::int8_t>(__float2int_rn(value * inv_scale));
+#else
+    // Host code (the workspace's test reference) applies the same
+    // round-half-to-even rule; device code always takes the intrinsic.
+    return static_cast<std::int8_t>(std::nearbyint(value * inv_scale));
+#endif
 }
 
 // Thread-local int8 activation workspace, grown on demand. The engine runs one

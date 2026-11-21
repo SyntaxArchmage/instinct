@@ -1,5 +1,6 @@
 #include "kernel/cuda/linear.h"
 #include "kernel/cuda/launch.cuh"
+#include "kernel/cuda/q8_workspace.cuh"
 #include "kernel/cuda/rms_norm.h"
 #include "kernel/plan.h"
 
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -46,6 +48,52 @@ std::vector<float> effective_input(std::int32_t type,
         }
     }
     return x;
+}
+
+// The q8 workspace the dp4a tiles read, rebuilt on the CPU: the lane-major int8
+// words (q8_workspace.cuh), one block scale per 32 values, and the exact
+// integer block sum the min-term plane carries.
+struct Q8Reference {
+    std::vector<std::int8_t> values;
+    std::vector<float> scales;
+    std::vector<int> sums;
+};
+
+Q8Reference q8_reference(const std::vector<float>& x) {
+    Q8Reference reference;
+    const std::size_t blocks = x.size() / kQ8Block;
+    reference.values.resize(x.size());
+    reference.scales.resize(blocks);
+    reference.sums.resize(blocks);
+    for (std::size_t block = 0; block < blocks; ++block) {
+        const float* src = x.data() + block * kQ8Block;
+        // Zero-seeded like both device quantizers: fmaxf (and std::max) keeps
+        // the seed on a NaN, so an all-NaN block gets scale 0, not a NaN scale.
+        float max_abs = 0.0f;
+        for (int i = 0; i < kQ8Block; ++i) {
+            max_abs = std::max(max_abs, std::fabs(src[i]));
+        }
+        const float scale = instinct::kernel::cuda::q8_scale(max_abs);
+        const float inv = instinct::kernel::cuda::q8_inv_scale(scale);
+        reference.scales[block] = scale;
+        std::int8_t* dst = reference.values.data() + block * kQ8Block;
+        int sum = 0;
+        for (int group = 0; group < kQ8Block / 4; ++group) {
+            // The lane-major word placement the quantizer stores.
+            const int offset = instinct::kernel::cuda::q8_group_offset(group);
+            for (int j = 0; j < 4; ++j) {
+                // The device's float->int conversion maps NaN to 0.
+                const float value = src[group * 4 + j];
+                const std::int8_t packed =
+                    std::isnan(value) ? 0
+                                      : instinct::kernel::cuda::q8_value(value, inv);
+                dst[offset + j] = packed;
+                sum += packed;
+            }
+        }
+        reference.sums[block] = sum;
+    }
+    return reference;
 }
 
 void check_parity(const instinct::test::Bytes& weight, std::int32_t type, int out_dim,
@@ -259,6 +307,102 @@ void check_rms_norm_q4() {
     check_rms_norm_q4_rows(weight, norm_weight, 1);
     check_rms_norm_q4_rows(weight, norm_weight, 2);
     check_rms_norm_q4_rows(weight, norm_weight, kPrefillChunk);
+}
+
+// The standalone quantizer stages every Q4_0/Q4_1/Q5_K linear, and its spread
+// kernel must write the workspace exactly as the fused RMS producer does:
+// lane-major int8 words, one scale per 32-value block, and the exact integer
+// block sum in the min-term plane. Pin the workspace itself against the CPU
+// reference, at the deploy widths for the decode width and the prefill chunk.
+// A one-token Q5_K call is the production shape that asks the quantizer for the
+// min-term plane, so that call pins all three planes at once. `nan_block`
+// replaces one 32-value block with NaN: the real-model prefill hits such a
+// block at width 6144 seq 8, and both quantizers must keep it at scale 0
+// (values 0) instead of writing a NaN scale the dp4a dots would spread.
+void check_q8_shape(int in_dim, int seq, bool nan_block = false) {
+    const std::size_t elements = static_cast<std::size_t>(seq) * in_dim;
+    const std::size_t blocks = elements / kQ8Block;
+    std::vector<float> x = instinct::test::pattern(elements, 9, 4, 17);
+    if (nan_block) {
+        const std::size_t block = blocks / 2;
+        for (int i = 0; i < kQ8Block; ++i) {
+            x[block * kQ8Block + i] = std::numeric_limits<float>::quiet_NaN();
+        }
+    }
+    const Q8Reference reference = q8_reference(x);
+    instinct::test::DeviceBuffer device_x;
+    CHECK(device_x.allocate(elements * sizeof(float)));
+    CHECK(device_x.upload(x.data(), elements * sizeof(float)));
+    const float* x_ptr = static_cast<const float*>(device_x.data());
+
+    const bool with_terms = in_dim % 256 == 0 && seq == 1;
+    if (with_terms) {
+        const auto weight =
+            instinct::test::q5_k_data(static_cast<std::size_t>(in_dim));
+        instinct::test::DeviceBuffer device_weight;
+        instinct::test::DeviceBuffer device_y;
+        CHECK(device_weight.allocate(weight.size()));
+        CHECK(device_y.allocate(sizeof(float)));
+        CHECK(device_weight.upload(weight.data(), weight.size()));
+        CHECK(instinct::kernel::cuda::linear(
+                  device_weight.data(), instinct::kernel::kTypeQ5_K, x_ptr, 1, 1,
+                  in_dim, static_cast<float*>(device_y.data())) ==
+              instinct::kernel::cuda::Status::Ok);
+    } else {
+        CHECK(instinct::kernel::cuda::quantize_activation_q8(x_ptr, seq, in_dim));
+    }
+
+    std::vector<std::int8_t> values(elements);
+    std::vector<float> scales(blocks);
+    instinct::test::check_cuda(
+        cudaMemcpy(values.data(), instinct::kernel::cuda::q8_workspace.values,
+                   elements * sizeof(std::int8_t), cudaMemcpyDeviceToHost),
+        "cudaMemcpy q8 values");
+    instinct::test::check_cuda(
+        cudaMemcpy(scales.data(), instinct::kernel::cuda::q8_workspace.scales,
+                   blocks * sizeof(float), cudaMemcpyDeviceToHost),
+        "cudaMemcpy q8 scales");
+    const bool values_ok =
+        std::memcmp(values.data(), reference.values.data(), elements) == 0;
+    const bool scales_ok = std::memcmp(scales.data(), reference.scales.data(),
+                                       blocks * sizeof(float)) == 0;
+    std::printf("q8 quantizer (width %d, seq %d%s): values=%s scales=%s\n", in_dim,
+                seq, nan_block ? ", NaN block" : "",
+                values_ok ? "bitwise" : "DIFF",
+                scales_ok ? "bitwise" : "DIFF");
+    CHECK(values_ok);
+    CHECK(scales_ok);
+    if (!with_terms) return;
+
+    std::vector<float2> terms(blocks);
+    instinct::test::check_cuda(
+        cudaMemcpy(terms.data(), instinct::kernel::cuda::q8_workspace.min_terms,
+                   blocks * sizeof(float2), cudaMemcpyDeviceToHost),
+        "cudaMemcpy q8 min terms");
+    bool terms_ok = true;
+    for (std::size_t block = 0; block < blocks; ++block) {
+        const float sum = static_cast<float>(reference.sums[block]);
+        terms_ok = terms_ok &&
+                   std::memcmp(&terms[block].x, &reference.scales[block],
+                               sizeof(float)) == 0 &&
+                   std::memcmp(&terms[block].y, &sum, sizeof(float)) == 0;
+    }
+    std::printf("q8 quantizer (width %d, seq %d): min terms=%s\n", in_dim, seq,
+                terms_ok ? "bitwise" : "DIFF");
+    CHECK(terms_ok);
+}
+
+void check_q8_quantizer() {
+    for (const int in_dim : {5120, 6144, 17408}) {
+        check_q8_shape(in_dim, 1);
+        check_q8_shape(in_dim, 128);
+    }
+    // Nine blocks do not fill whole eight-lane groups, so this width keeps the
+    // one-thread fallback; its bytes must match the same reference.
+    check_q8_shape(288, 1);
+    // The pre-existing all-NaN block in the model's 6144-wide prefill row must
+    // quantize to zeros under the spread kernel, as it does under the fallback.
+    check_q8_shape(6144, 8, true);
 }
 
 // Shared timing harness for a batch-width sweep: one weight, 10 timed calls
@@ -2385,6 +2529,7 @@ int main() {
     return instinct::test::run_cuda_test("CUDA linear", [] {
         check_linear();
         check_rms_norm_q4();
+        check_q8_quantizer();
         check_batch_scaling();
         check_q5k_scaling();
         check_q4_narrow_scaling();
