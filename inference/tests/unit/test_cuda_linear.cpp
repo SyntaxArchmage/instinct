@@ -623,8 +623,10 @@ void check_q4_pair_guard() {
 // bounded 2-way split. The fused entry must be bitwise with
 // linear() + linear_silu_mul() on both outputs (prepared and in-call
 // quantization), fall back bitwise for a partial chunk and a non-Q4_0 type
-// pair, and, with CroqTile compiled in, its fused pair row must stay >=2%
-// below the two-call baseline (0.396 ms on the clean tree).
+// pair, fuse the decode width (seq=1) into one dual-stream launch whose gate
+// store is skipped when the call passes no gate buffer, and, with CroqTile
+// compiled in, its fused pair row must stay >=2% below the two-call baseline
+// (0.396 ms on the clean tree).
 void check_mlp_gate_up_pair() {
     using instinct::kernel::cuda::Status;
     constexpr int out_dim = 17408;  // Qwen3.8-27B feed_forward_length
@@ -803,6 +805,69 @@ void check_mlp_gate_up_pair() {
               up_ptr, instinct::test::kQ4_0, normed, seq, out_dim, in_dim,
               ref_gate_ptr, ref_up_ptr, &stale) == Status::Error);
     std::printf("mlp gate/up pair stale handle rejected as the singles do\n");
+
+    // (k) The decode width (seq=1) has no plan row: the entry fuses the two
+    // single-row dp4a tiles into one launch, where each warp reads the token
+    // row's activation unit once for both matrices and silus the in-register
+    // gate sum. Both outputs stay bitwise with the two calls, with and without
+    // a prepared handle, and a null gate buffer leaves the gate store out.
+    constexpr int kDecode = 1;
+    const std::size_t decode_bytes =
+        static_cast<std::size_t>(kDecode) * out_dim * sizeof(float);
+    instinct::kernel::cuda::Q4Activation decode_handle;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kDecode, in_dim,
+                                              1e-5f, normed,
+                                              &decode_handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+              normed, kDecode, out_dim, in_dim, fused_gate_ptr, fused_up_ptr,
+              &decode_handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              gate_ptr, instinct::test::kQ4_0, normed, kDecode, out_dim, in_dim,
+              ref_gate_ptr, &decode_handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_silu_mul(
+              up_ptr, instinct::test::kQ4_0, normed, kDecode, out_dim, in_dim,
+              ref_gate_ptr, ref_up_ptr, &decode_handle) == Status::Ok);
+    compare("decode prepared", decode_bytes);
+
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+              x_ptr, kDecode, out_dim, in_dim, fused_gate_ptr, fused_up_ptr,
+              nullptr) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              gate_ptr, instinct::test::kQ4_0, x_ptr, kDecode, out_dim, in_dim,
+              ref_gate_ptr, nullptr) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_silu_mul(
+              up_ptr, instinct::test::kQ4_0, x_ptr, kDecode, out_dim, in_dim,
+              ref_gate_ptr, ref_up_ptr, nullptr) == Status::Ok);
+    compare("decode quantized", decode_bytes);
+
+    // The deployed decode call passes no gate buffer: the up output must still
+    // be bitwise and the gate tensor must survive untouched.
+    const auto gate_sentinel =
+        instinct::test::pattern(static_cast<std::size_t>(out_dim), 11, 3, 5);
+    CHECK(fused_gate.upload(gate_sentinel.data(), decode_bytes));
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+              x_ptr, kDecode, out_dim, in_dim, nullptr, fused_up_ptr,
+              nullptr) == Status::Ok);
+    {
+        std::vector<float> fused(static_cast<std::size_t>(out_dim));
+        std::vector<float> gate_bytes(fused.size());
+        std::vector<float> routed(fused.size());
+        CHECK(fused_up.download(fused.data(), decode_bytes));
+        CHECK(fused_gate.download(gate_bytes.data(), decode_bytes));
+        CHECK(ref_up.download(routed.data(), decode_bytes));
+        const bool up_bitwise =
+            std::memcmp(fused.data(), routed.data(), decode_bytes) == 0;
+        const bool gate_untouched =
+            std::memcmp(gate_bytes.data(), gate_sentinel.data(), decode_bytes) == 0;
+        std::printf("mlp gate/up pair %-16s up=%s gate_store=%s\n",
+                    "decode null gate", up_bitwise ? "bitwise" : "DIFF",
+                    gate_untouched ? "skipped" : "WROTE");
+        CHECK(up_bitwise);
+        CHECK(gate_untouched);
+    }
 
 #if defined(INSTINCT_WITH_CROQTILE)
     // Event timing for one call sequence: the public entries finish the launch

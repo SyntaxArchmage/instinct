@@ -375,6 +375,73 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
                                        out_dim, in_dim, {}, second ? y1 : y0);
 }
 
+// The MLP gate/up pair at the one-token decode width: one warp owns output row
+// o of both matrices, so the unit's weight pack of both matrices and the token
+// row's single activation unit and scale are the loop's whole input. The two
+// weight streams stay in flight together, and the SiluMul link is applied from
+// the in-register gate sum, so the gate scratch round trip disappears. The unit
+// order and warp_sum are the single-row dp4a tile's, so each output is bitwise
+// with its single call. `gate_y` may be null: the deployed MLP consumes only
+// the up tensor and the f16 handoff, and the gate store is skipped then.
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmDecode)
+    linear_q4_dp4a_gate_up_kernel(const std::uint8_t* __restrict__ gate_weight,
+                                  const std::uint8_t* __restrict__ up_weight,
+                                  const int8_t* __restrict__ xq,
+                                  const float* __restrict__ xscale, int out_dim,
+                                  int in_dim, float* __restrict__ gate_y,
+                                  float* __restrict__ up_y) {
+    const WarpTile<1, 1> tile = warp_tile<1, 1>();
+    if (tile.o >= out_dim) return;
+    const int units = in_dim / Q4_0Block::kSize;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(units) * Q4_0Block::kBytes;
+    const std::size_t row_offset = static_cast<std::size_t>(tile.o) * row_bytes;
+    const std::uint8_t* gate_row = gate_weight + row_offset;
+    const std::uint8_t* up_row = up_weight + row_offset;
+
+    float gate_sum = 0.0f;
+    float up_sum = 0.0f;
+    for (int unit_index = tile.unit_slot; unit_index < units;
+         unit_index += kUnitsPerWarp) {
+        const std::uint8_t* gate_unit =
+            gate_row + static_cast<std::size_t>(unit_index) * Q4_0Block::kBytes;
+        const std::uint8_t* up_unit =
+            up_row + static_cast<std::size_t>(unit_index) * Q4_0Block::kBytes;
+        int gate_low;
+        int gate_high;
+        int up_low;
+        int up_high;
+        Q4_0Block::lane_int8(gate_unit, tile.lane_in_unit, gate_low, gate_high);
+        Q4_0Block::lane_int8(up_unit, tile.lane_in_unit, up_low, up_high);
+        const float gate_scale = load_f16(gate_unit);
+        const float up_scale = load_f16(up_unit);
+        const std::size_t base =
+            static_cast<std::size_t>(tile.first) * in_dim +
+            static_cast<std::size_t>(unit_index) * Q4_0Block::kSize +
+            q8_lane_offset(tile.lane_in_unit);
+        // Both of the lane's activation words arrive as one load; the
+        // workspace stores them adjacent (q8_workspace.cuh).
+        const int2 act = *reinterpret_cast<const int2*>(xq + base);
+        const float act_scale =
+            xscale[static_cast<std::size_t>(tile.first) * units + unit_index];
+        const int gate_dot =
+            __dp4a(gate_low, act.x, __dp4a(gate_high, act.y, 0));
+        const int up_dot = __dp4a(up_low, act.x, __dp4a(up_high, act.y, 0));
+        gate_sum = fmaf(static_cast<float>(gate_dot), gate_scale * act_scale,
+                        gate_sum);
+        up_sum =
+            fmaf(static_cast<float>(up_dot), up_scale * act_scale, up_sum);
+    }
+    const float gate_total = warp_sum(gate_sum);
+    const float up_total = warp_sum(up_sum);
+    if (tile.lane == 0) {
+        const std::size_t index =
+            static_cast<std::size_t>(tile.first) * out_dim + tile.o;
+        if (gate_y != nullptr) gate_y[index] = gate_total;
+        up_y[index] = up_total * silu_value(gate_total);
+    }
+}
+
 // Quantizes `rows` activation rows into the shared q8 workspace.
 bool quantize_q8_rows(const float* x, int rows, int in_dim) {
     if (rows <= 0) return true;
@@ -615,6 +682,19 @@ void launch_q4_dp4a_pair_tile(const void* weight0, const void* weight1,
             static_cast<const std::uint8_t*>(weight0),
             static_cast<const std::uint8_t*>(weight1), xq, xscale, out_dim, in_dim,
             y0, y1);
+}
+
+// One token row, one row per warp of both matrices: the decode shape's gate/up
+// fuse. The grid is the single-row tile's, so the row guard and the block count
+// match the two singles it replaces.
+void launch_q4_dp4a_gate_up(const void* gate_weight, const void* up_weight,
+                            const int8_t* xq, const float* xscale, int out_dim,
+                            int in_dim, float* gate_y, float* up_y) {
+    linear_q4_dp4a_gate_up_kernel
+        <<<tile_grid<1, 1>(1, out_dim), kThreadsPerBlock>>>(
+            static_cast<const std::uint8_t*>(gate_weight),
+            static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim,
+            in_dim, gate_y, up_y);
 }
 
 template <int Tokens>
@@ -1235,6 +1315,29 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
         }
     }
 #endif
+    // The decode width has no plan row, so both matrices would run the
+    // single-row dp4a tile back to back. One launch serves them instead: each
+    // warp owns row o of both matrices and reads the token row's activation
+    // unit once, and the SiluMul link takes the in-register gate sum. Both
+    // outputs stay bitwise with the two dispatches, which every other width and
+    // type pair keeps byte for byte. A null handle is live; the fused call then
+    // quantizes the token row once instead of once per matrix.
+    if (seq == 1 && gate_type == kTypeQ4_0 && up_type == kTypeQ4_0 &&
+        in_dim % Q4_0Block::kSize == 0 &&
+        prepared_is_live(prepared, seq, in_dim)) {
+        if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
+            return Status::Error;
+        }
+        launch_q4_dp4a_gate_up(gate_weight, up_weight, q8_workspace.values,
+                               q8_workspace.scales, out_dim, in_dim, gate_y,
+                               up_y);
+        if (cudaGetLastError() != cudaSuccess) return Status::Error;
+        // The fused call serves both rows; keep the per-row counters aligned
+        // with the two dispatches it replaces.
+        plan::note(plan::Arm::Default);
+        plan::note(plan::Arm::Default);
+        return finish_launch();
+    }
     // Every other shape or type pair runs the two dispatches, so the entry is a
     // drop-in for the two calls (including their stale-handle and
     // unsupported-type errors). A null gate buffer (the fused caller only wants
