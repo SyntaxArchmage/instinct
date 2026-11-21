@@ -247,17 +247,19 @@ void check_real_attention() {
     check_deep_group_decode(*config, *weights, rope);
 
     // The decode split ladder, pinned at every rung boundary and its neighbours:
-    // the boundaries are 256 (4 -> 8), 1024 (8 -> 32) and 8192 (32 -> 64), and
+    // the boundaries are 256 (4 -> 8), 1024 (8 -> 32) and 4096 (32 -> 64), and
     // 64/2048/8193 are interior points that a re-constant must not turn into a
     // rung. Dropping the 1024 rung back to 16 re-costs 20% across the deployed
-    // deep tier's whole decode range, so the table is the regression guard.
+    // deep tier's whole decode range, and moving the 64 rung back to 8192 puts
+    // the single-request 4K decode (4097-4112 keys) on the 32-split partition
+    // the deep rows measure 35-58% slower, so the table is the regression guard.
     struct RungPin {
         int total;
         int splits;
     };
-    const RungPin rungs[] = {{63, 4},   {64, 4},   {255, 4},  {256, 8},
-                            {1023, 8}, {1024, 32}, {2047, 32}, {2048, 32},
-                            {8191, 32}, {8192, 64}, {8193, 64}};
+    const RungPin rungs[] = {{63, 4},   {64, 4},    {255, 4},  {256, 8},
+                            {1023, 8}, {1024, 32}, {2048, 32}, {4095, 32},
+                            {4096, 64}, {8191, 64}, {8192, 64}, {8193, 64}};
     for (const RungPin& pin : rungs) {
         CHECK(instinct::models::qwen38::cuda::decode_splits(pin.total) ==
               pin.splits);

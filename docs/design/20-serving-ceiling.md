@@ -450,3 +450,8 @@ decode **67.5–68.7 t/s**（多次 run 的范围；c=8 的 +2.4%…+8.2% 与每
 - batch path 的 per-request `decode_ns` 当前是 group wall time 的上界；readout 的
   aggregate 必须用 burst/executor wall，不能 sum per-request `predicted_ms`。
   group stats 从 executor 边界出口后，再冻结 batch readout 的计时口径。
+- decode split ladder（2026-11-21）：64-split rung 从 4096 keys 起（原 8192），
+  部署的 4K decode（4097-4112 keys）从 32 换到 64；tuning decode 68.057 →
+  69.058 t/s（+1.47%），prefill 不变（1591.47）。单请求 4K 格据此刷新，b8 的
+  ~3% 代价记录在 08 §10。
+

@@ -1685,3 +1685,14 @@ sm_90 上 mma.sync 不是满速 tensor-core 路径的事实，1.5× 不可达。
   launch-bound，CUDA graph capture 或 persistent kernel 是下一层，需要先解决
   position/workspace 变化对 graph 的参数更新（见 [11](11-prefill-forward.md)）。
 - C ABI 的版本化方式：符号前缀 `ik_v1_*`，还是单独的版本查询符号？
+
+**decode split ladder 的 64 rung 下探到 4096 keys（2026-11-21）**：`decode_splits`
+原本 8192+ 才用 64 splits、1024-8191 用 32；深行实测显示单/双序列强烈偏好 64（8192
+keys 的 b1 行 211.9 vs 334.8 µs，+58%；b2 249.7 vs 410.8，+64%），只有 b8 偏好 32
+约 3%（310.7 vs 300.7）。published readout 与 tuning 的 decode 都是单请求、4K decode
+跑在 4097-4112 keys（原 32 rung）上，所以把 64 rung 的起点移到 4096：ladder 仍是纯
+kv_len 函数（serial/group 同一 partition，batch-vs-single 逐位，real_attention 的
+8-sequence group 解码逐位通过），pins 改为 4095→32 / 4096→64 / 8193→64。实测
+tuning ctx-4096 **decode median 68.057 → 69.058 t/s（+1.47%，reps 69.14/69.12/69.03/
+68.96/69.06）**，prefill median 1590.54 → 1591.47（控制项在带内）；b8 的 ~3% 代价
+按记录接受。

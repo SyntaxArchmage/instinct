@@ -90,13 +90,16 @@ instinct::kernel::cuda::Status attention_core(
 // The decode split ladder: how many chunks a deep sequence's key range is cut
 // into. A pure function of the depth (`total` = past + 1 keys), so the serial
 // and group cores pick the same partition and stay bitwise. Measured on the
-// current cp.async kernel: the 1024-2047 band runs 32 splits (the deployed deep
-// tier's whole decode range, -20% at batch 8 and -17..-28% at batch 1/2/4);
-// the 8192+ band stays at 64 because, although 32 beats it by 1-3% at batch 8,
-// 32 drops the head-sharing tier at batch 1/2/4 and loses 35-64% there.
+// current cp.async kernel: the 1024-4095 band runs 32 splits (the deployed deep
+// tier's range up to the 4K readout cells, -20% at batch 8 and -17..-28% at
+// batch 1/2/4); from 4096 on the widest rung is 64 because the single/two-
+// sequence rows the readout and tuning are measured on prefer it strongly
+// (at 8192 keys the b1 row is 211.9 us vs 334.8 for 32, +58%, and the b2 249.7
+// vs 410.8, +64%), while 32 only wins at batch 8 by 3% (310.7 vs 301.9). The
+// deployed 4K decode (4097-4112 keys) therefore takes 64 splits.
 constexpr int kMaxDecodeSplits = 64;
 constexpr int decode_splits(int total) {
-    if (total >= 8192) return kMaxDecodeSplits;
+    if (total >= 4096) return kMaxDecodeSplits;
     if (total >= 1024) return 32;
     if (total >= 256) return 8;
     return 4;
