@@ -29,6 +29,10 @@ constexpr int kBlocksPerSm = 4;
 // Decode tiles are weight-bandwidth bound and care more about occupancy than
 // about activation reuse; both q4 dp4a kernels use the same register budget.
 constexpr int kBlocksPerSmDecode = 5;
+// The fused gate/up tile walks its four row bases by pointer, so its loop fits
+// the 42-register budget of six blocks per SM, one more than the single-row dp4a
+// tiles it shares its launch geometry with.
+constexpr int kBlocksPerSmGateUpDecode = 6;
 // The one-token Q5_K tile carries four weight iterations in flight and lands on
 // 64 registers, so it runs four blocks per SM and its 640 row blocks take 1.4
 // waves. Two iterations fit the 42-register budget of six blocks per SM, where
@@ -458,7 +462,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
 // order and warp_sum are the single-row dp4a tile's, so each output is bitwise
 // with its single call. `gate_y` may be null: the deployed MLP consumes only
 // the up tensor and the f16 handoff, and the gate store is skipped then.
-__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmDecode)
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpDecode)
     linear_q4_dp4a_gate_up_kernel(const std::uint8_t* __restrict__ gate_weight,
                                   const std::uint8_t* __restrict__ up_weight,
                                   const int8_t* __restrict__ xq,
@@ -468,44 +472,46 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmDecode)
     const WarpTile<1, 1> tile = warp_tile<1, 1>();
     if (tile.o >= out_dim) return;
     const int units = in_dim / Q4_0Block::kSize;
-    const std::size_t row_bytes =
-        static_cast<std::size_t>(units) * Q4_0Block::kBytes;
-    const std::size_t row_offset = static_cast<std::size_t>(tile.o) * row_bytes;
-    const std::uint8_t* gate_row = gate_weight + row_offset;
-    const std::uint8_t* up_row = up_weight + row_offset;
+    const std::size_t row_offset =
+        static_cast<std::size_t>(tile.o) * units * Q4_0Block::kBytes;
+    const std::size_t first_unit =
+        static_cast<std::size_t>(tile.unit_slot) * Q4_0Block::kBytes;
+    const std::uint8_t* gate_unit = gate_weight + row_offset + first_unit;
+    const std::uint8_t* up_unit = up_weight + row_offset + first_unit;
+    // The four streams advance by a fixed stride each iteration, so the loop
+    // body walks pointers instead of re-deriving a unit address per matrix.
+    const int8_t* act_unit =
+        xq + static_cast<std::size_t>(tile.first) * in_dim +
+        static_cast<std::size_t>(tile.unit_slot) * Q4_0Block::kSize +
+        q8_lane_offset(tile.lane_in_unit);
+    const float* act_scale =
+        xscale + static_cast<std::size_t>(tile.first) * units + tile.unit_slot;
 
     float gate_sum = 0.0f;
     float up_sum = 0.0f;
+    // Two unit iterations deep: the next iteration's loads issue while the
+    // current dp4a chain retires, and six resident blocks still fit the bound.
+#pragma unroll 2
     for (int unit_index = tile.unit_slot; unit_index < units;
          unit_index += kUnitsPerWarp) {
-        const std::uint8_t* gate_unit =
-            gate_row + static_cast<std::size_t>(unit_index) * Q4_0Block::kBytes;
-        const std::uint8_t* up_unit =
-            up_row + static_cast<std::size_t>(unit_index) * Q4_0Block::kBytes;
-        int gate_low;
-        int gate_high;
-        int up_low;
-        int up_high;
-        Q4_0Block::lane_int8(gate_unit, tile.lane_in_unit, gate_low, gate_high);
-        Q4_0Block::lane_int8(up_unit, tile.lane_in_unit, up_low, up_high);
-        const float gate_scale = load_f16(gate_unit);
-        const float up_scale = load_f16(up_unit);
-        const std::size_t base =
-            static_cast<std::size_t>(tile.first) * in_dim +
-            static_cast<std::size_t>(unit_index) * Q4_0Block::kSize +
-            q8_lane_offset(tile.lane_in_unit);
-        // Both of the lane's activation words arrive as one load; the
-        // workspace stores them adjacent (q8_workspace.cuh).
-        const int2 act = *reinterpret_cast<const int2*>(xq + base);
-        const float act_scale =
-            xscale[static_cast<std::size_t>(tile.first) * units + unit_index];
-        const int gate_dot =
-            __dp4a(gate_low, act.x, __dp4a(gate_high, act.y, 0));
-        const int up_dot = __dp4a(up_low, act.x, __dp4a(up_high, act.y, 0));
-        gate_sum = fmaf(static_cast<float>(gate_dot), gate_scale * act_scale,
-                        gate_sum);
+        const int2 act = *reinterpret_cast<const int2*>(act_unit);
+        const float scale = *act_scale;
+        int low;
+        int high;
+        // One matrix's packed words live at a time: unpack the gate pair into
+        // the two dp4a back to back, then reuse the words for the up pair.
+        Q4_0Block::lane_int8(gate_unit, tile.lane_in_unit, low, high);
+        gate_sum = fmaf(static_cast<float>(__dp4a(low, act.x,
+                                                 __dp4a(high, act.y, 0))),
+                        load_f16(gate_unit) * scale, gate_sum);
+        Q4_0Block::lane_int8(up_unit, tile.lane_in_unit, low, high);
         up_sum =
-            fmaf(static_cast<float>(up_dot), up_scale * act_scale, up_sum);
+            fmaf(static_cast<float>(__dp4a(low, act.x, __dp4a(high, act.y, 0))),
+                 load_f16(up_unit) * scale, up_sum);
+        gate_unit += kUnitsPerWarp * Q4_0Block::kBytes;
+        up_unit += kUnitsPerWarp * Q4_0Block::kBytes;
+        act_unit += kUnitsPerWarp * Q4_0Block::kSize;
+        act_scale += kUnitsPerWarp;
     }
     const float gate_total = warp_sum(gate_sum);
     const float up_total = warp_sum(up_sum);
