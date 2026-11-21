@@ -29,6 +29,11 @@ constexpr int kBlocksPerSm = 4;
 // Decode tiles are weight-bandwidth bound and care more about occupancy than
 // about activation reuse; both q4 dp4a kernels use the same register budget.
 constexpr int kBlocksPerSmDecode = 5;
+// The one-token Q5_K tile carries four weight iterations in flight and lands on
+// 64 registers, so it runs four blocks per SM and its 640 row blocks take 1.4
+// waves. Two iterations fit the 42-register budget of six blocks per SM, where
+// the same launch is a single wave.
+constexpr int kBlocksPerSmQ5kDecode = 6;
 // Row-tiled prefill tiles need 128 registers; two blocks per SM is the most
 // occupancy that fits.
 constexpr int kBlocksPerSmRows = 2;
@@ -462,7 +467,8 @@ bool quantize_q8_rows(const float* x, int rows, int in_dim) {
 // them for the same activation, while the decode tile recomputes them inline
 // where the extra pass costs more than it saves.
 template <int Tokens>
-__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
+__global__ void __launch_bounds__(kThreadsPerBlock,
+                                  Tokens == 1 ? kBlocksPerSmQ5kDecode : kBlocksPerSm)
     linear_q5k_dp4a_kernel(const std::uint8_t* __restrict__ weight,
                            const int8_t* __restrict__ xq,
                            const float* __restrict__ xscale,
@@ -485,8 +491,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSm)
     float sums[1][Tokens] = {};
     // Narrow tiles have too few independent weight loads to cover HBM
     // latency; unrolling four iterations is 6-19% faster there. Full tiles
-    // regress with the same unroll, so they stay rolled.
-#pragma unroll(Tokens <= 4 ? 4 : 1)
+    // regress with the same unroll, so they stay rolled. The one-token tile
+    // keeps two iterations, the depth its six-block launch bound fits.
+#pragma unroll(Tokens == 1 ? 2 : (Tokens <= 4 ? 4 : 1))
     for (int b = 0; b < units; ++b) {
         const std::uint8_t* block =
             row + static_cast<std::size_t>(b) * Q5_KBlock::kBytes;
