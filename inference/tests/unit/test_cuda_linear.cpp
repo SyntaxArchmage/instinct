@@ -1714,6 +1714,50 @@ void check_gdn_prologue_pair() {
               kNarrowOut, kIn, bias_ptr, scale_ptr, ref_sigmoid_ptr,
               ref_softplus_ptr, &stale) == Status::Error);
     std::printf("gdn prologue pair stale handle rejected as the singles do\n");
+
+    // (g) Heights that do not fill a whole row block exercise both Q4_0 row
+    // groups' tails: the wide rows and the second matrix's rows are separate
+    // block ranges now, so each group's partial last block and the second
+    // group's row base must land on the right rows.
+    {
+        constexpr int kTailWide = 19;
+        constexpr int kTailSecond = 13;
+        const auto tail_wide = instinct::test::q4_0_data(
+            static_cast<std::size_t>(kTailWide) * kIn, 3);
+        const auto tail_second = instinct::test::q4_0_data(
+            static_cast<std::size_t>(kTailSecond) * kIn, 4);
+        instinct::test::DeviceBuffer device_tail_wide;
+        instinct::test::DeviceBuffer device_tail_second;
+        CHECK(device_tail_wide.allocate(tail_wide.size()));
+        CHECK(device_tail_wide.upload(tail_wide.data(), tail_wide.size()));
+        CHECK(device_tail_second.allocate(tail_second.size()));
+        CHECK(device_tail_second.upload(tail_second.data(), tail_second.size()));
+        const auto* tail_wide_ptr =
+            static_cast<const void*>(device_tail_wide.data());
+        const auto* tail_second_ptr =
+            static_cast<const void*>(device_tail_second.data());
+        CHECK(instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+                  tail_wide_ptr, tail_second_ptr, sigmoid_ptr, softplus_ptr,
+                  instinct::test::kQ4_0, instinct::test::kQ4_0,
+                  instinct::kernel::kTypeF32, x_ptr, 1, kTailWide, kTailSecond,
+                  kNarrowOut, kIn, bias_ptr, scale_ptr, fused_wide_ptr,
+                  fused_second_ptr, fused_sigmoid_ptr, fused_softplus_ptr,
+                  nullptr) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear(
+                  tail_wide_ptr, instinct::test::kQ4_0, x_ptr, 1, kTailWide,
+                  kIn, ref_wide_ptr, nullptr) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear(
+                  tail_second_ptr, instinct::test::kQ4_0, x_ptr, 1, kTailSecond,
+                  kIn, ref_second_ptr, nullptr) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_sigmoid(
+                  sigmoid_ptr, instinct::kernel::kTypeF32, x_ptr, 1, kNarrowOut,
+                  kIn, ref_sigmoid_ptr, nullptr) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_softplus_affine(
+                  softplus_ptr, instinct::kernel::kTypeF32, x_ptr, 1, kNarrowOut,
+                  kIn, bias_ptr, scale_ptr, ref_softplus_ptr, nullptr) ==
+              Status::Ok);
+        compare("tail rows", kTailWide, kTailSecond, kNarrowOut);
+    }
 }
 
 // The batched GDN path needs seq=group to be bitwise identical to B seq=1

@@ -146,14 +146,15 @@ Status linear_softplus_affine(const void* weight, std::int32_t w_type, const flo
 //   sigmoid_y  = sigmoid(sigmoid_weight * x),
 //   softplus_y = softplus(softplus_weight * x + bias) * scale.
 // The narrow rows ride the head of the grid, where their latency-limited
-// blocks hide under the wide Q4_0 stream; each Q4_0 warp serves row o of both
-// matrices from one activation load. The route is seq == 1 with two Q4_0 wide
-// matrices, second_out_dim <= wide_out_dim, an F32 narrow pair on the narrow
-// lane path, a 32-aligned in_dim and a live prepared handle (a null handle
-// quantizes the row once). Every output is then bitwise with the calls this
-// replaces -- linear() twice and linear_sigmoid_softplus_pair() -- and every
-// other width, shape and type keeps those three dispatches byte for byte,
-// including their stale-handle and unsupported-type errors.
+// blocks hide under the wide Q4_0 stream; the Q4_0 blocks follow as uniform
+// one-row-per-warp blocks, the wide matrix's row blocks then the second's. The
+// route is seq == 1 with two Q4_0 wide matrices, second_out_dim <= wide_out_dim,
+// an F32 narrow pair on the narrow lane path, a 32-aligned in_dim and a live
+// prepared handle (a null handle quantizes the row once). Every output is then
+// bitwise with the calls this replaces -- linear() twice and
+// linear_sigmoid_softplus_pair() -- and every other width, shape and type keeps
+// those three dispatches byte for byte, including their stale-handle and
+// unsupported-type errors.
 Status linear_q4_pair_narrow_pair(
     const void* wide_weight, const void* second_weight,
     const void* sigmoid_weight, const void* softplus_weight,

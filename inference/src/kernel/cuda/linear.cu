@@ -858,17 +858,48 @@ void launch_row_split_pair(const void* weight0, const void* weight1, const float
                                in_dim, epilogue0, epilogue1, y0, y1);
 }
 
+// One warp of the GDN prologue's Q4_0 blocks: the single-row dp4a tile's body
+// for row `o` of `row`. The fused grid lays the two matrices' row blocks end
+// to end, so the row arrives here instead of being derived from blockIdx; the
+// unit order and warp_sum are the single-row tile's, so the row is bitwise
+// with the call this launch replaces.
+__device__ __forceinline__ void q4_row_dp4a(
+    const std::uint8_t* __restrict__ row, const int8_t* __restrict__ xq,
+    const float* __restrict__ xscale, int units, int lane,
+    float* __restrict__ y, int o) {
+    const int lane_in_unit = lane % kLinearLanesPerUnit;
+    float sum = 0.0f;
+    for (int unit_index = lane / kLinearLanesPerUnit; unit_index < units;
+         unit_index += kUnitsPerWarp) {
+        const std::uint8_t* unit =
+            row + static_cast<std::size_t>(unit_index) * Q4_0Block::kBytes;
+        int low;
+        int high;
+        Q4_0Block::lane_int8(unit, lane_in_unit, low, high);
+        const float scale = load_f16(unit);
+        // Both of the lane's activation words arrive as one load; the
+        // workspace stores them adjacent (q8_workspace.cuh).
+        const int2 act = *reinterpret_cast<const int2*>(
+            xq + static_cast<std::size_t>(unit_index) * Q4_0Block::kSize +
+            q8_lane_offset(lane_in_unit));
+        const float act_scale = xscale[unit_index];
+        const int dot = __dp4a(low, act.x, __dp4a(high, act.y, 0));
+        sum = fmaf(static_cast<float>(dot), scale * act_scale, sum);
+    }
+    const float total = warp_sum(sum);
+    if (lane == 0) y[o] = total;
+}
+
 // The GDN projection prologue at the one-token decode width: two plain Q4_0
 // matrices of different heights and the narrow F32 sigmoid/softplus pair over
 // the same activation, in one launch. The 2*narrow_out F32 row blocks ride the
 // head of the grid -- they are latency-limited (96 blocks for the deployed
 // 48-row pair) and hide under the wide Q4_0 stream instead of serializing
 // ahead of it -- and each runs the same row_split_block the narrow pair entry
-// launches. The Q4_0 blocks run the single-row dp4a tile's body with warp o of
-// a block owning row o of the first matrix and, while o < second_out, row o of
-// the second from one activation int2 + scale load per unit. The unit order
-// and warp_sum are the single-row tile's, so all four outputs stay bitwise
-// with the calls this launch replaces.
+// launches. The Q4_0 row blocks follow, one row per warp of a single matrix,
+// the first matrix's blocks then the second's: every Q4_0 block then owns the
+// same number of rows and takes the same time, so the grid packs into whole
+// waves instead of a 2:1 mix of single-row and paired blocks.
 __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmDecode)
     linear_q4_pair_narrow_pair_kernel(
         const std::uint8_t* __restrict__ wide_weight,
@@ -897,67 +928,31 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmDecode)
     }
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int o = (block - narrow_blocks) * kWarpRowsPerBlock + warp;
-    if (o >= wide_out) return;
     const int units = in_dim / Q4_0Block::kSize;
     const std::size_t row_bytes =
         static_cast<std::size_t>(units) * Q4_0Block::kBytes;
-    const std::uint8_t* wide_row =
-        wide_weight + static_cast<std::size_t>(o) * row_bytes;
-    const bool paired = o < second_out;
-    const std::uint8_t* second_row =
-        paired ? second_weight + static_cast<std::size_t>(o) * row_bytes
-               : nullptr;
-    const int lane_in_unit = lane % kLinearLanesPerUnit;
-
-    float wide_sum = 0.0f;
-    float second_sum = 0.0f;
-    for (int unit_index = lane / kLinearLanesPerUnit; unit_index < units;
-         unit_index += kUnitsPerWarp) {
-        const std::uint8_t* wide_unit =
-            wide_row + static_cast<std::size_t>(unit_index) * Q4_0Block::kBytes;
-        int wide_low;
-        int wide_high;
-        Q4_0Block::lane_int8(wide_unit, lane_in_unit, wide_low, wide_high);
-        const float wide_scale = load_f16(wide_unit);
-        int second_low = 0;
-        int second_high = 0;
-        float second_scale = 0.0f;
-        if (paired) {
-            const std::uint8_t* second_unit =
-                second_row +
-                static_cast<std::size_t>(unit_index) * Q4_0Block::kBytes;
-            Q4_0Block::lane_int8(second_unit, lane_in_unit, second_low,
-                                 second_high);
-            second_scale = load_f16(second_unit);
+    const int wide_blocks =
+        (wide_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
+    if (block < narrow_blocks + wide_blocks) {
+        const int o = (block - narrow_blocks) * kWarpRowsPerBlock + warp;
+        if (o < wide_out) {
+            q4_row_dp4a(
+                wide_weight + static_cast<std::size_t>(o) * row_bytes, xq,
+                xscale, units, lane, wide_y, o);
         }
-        // Both of the lane's activation words arrive as one load; the
-        // workspace stores them adjacent (q8_workspace.cuh).
-        const int2 act = *reinterpret_cast<const int2*>(
-            xq + static_cast<std::size_t>(unit_index) * Q4_0Block::kSize +
-            q8_lane_offset(lane_in_unit));
-        const float act_scale = xscale[unit_index];
-        const int wide_dot =
-            __dp4a(wide_low, act.x, __dp4a(wide_high, act.y, 0));
-        wide_sum =
-            fmaf(static_cast<float>(wide_dot), wide_scale * act_scale, wide_sum);
-        if (paired) {
-            const int second_dot =
-                __dp4a(second_low, act.x, __dp4a(second_high, act.y, 0));
-            second_sum = fmaf(static_cast<float>(second_dot),
-                              second_scale * act_scale, second_sum);
-        }
+        return;
     }
-    const float wide_total = warp_sum(wide_sum);
-    const float second_total = warp_sum(second_sum);
-    if (lane == 0) {
-        wide_y[o] = wide_total;
-        if (paired) second_y[o] = second_total;
+    const int o =
+        (block - narrow_blocks - wide_blocks) * kWarpRowsPerBlock + warp;
+    if (o < second_out) {
+        q4_row_dp4a(second_weight + static_cast<std::size_t>(o) * row_bytes,
+                    xq, xscale, units, lane, second_y, o);
     }
 }
 
 // The grid heads with the 2*narrow_out F32 row blocks, then one block per
-// kWarpRowsPerBlock rows of the wide matrix.
+// kWarpRowsPerBlock rows of the wide matrix, then one per row block of the
+// second matrix.
 void launch_q4_pair_narrow_pair(
     const void* wide_weight, const void* second_weight,
     const void* sigmoid_weight, const void* softplus_weight, const float* x,
@@ -967,8 +962,11 @@ void launch_q4_pair_narrow_pair(
     const int narrow_blocks = 2 * narrow_out;
     const int wide_blocks =
         (wide_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
+    const int second_blocks =
+        (second_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
     linear_q4_pair_narrow_pair_kernel
-        <<<static_cast<unsigned>(narrow_blocks + wide_blocks), kThreadsPerBlock>>>(
+        <<<static_cast<unsigned>(narrow_blocks + wide_blocks + second_blocks),
+           kThreadsPerBlock>>>(
             static_cast<const std::uint8_t*>(wide_weight),
             static_cast<const std::uint8_t*>(second_weight),
             static_cast<const std::uint8_t*>(sigmoid_weight),
