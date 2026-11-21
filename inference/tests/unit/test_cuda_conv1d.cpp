@@ -1,10 +1,12 @@
 #include "kernel/cuda/conv1d.h"
 
 #include "cuda_fixture.h"
+#include "kernel/cuda/l2_normalize.h"
 #include "kernel/ops.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -66,12 +68,210 @@ void check_case(int tokens, int channels, int kernel_size, int past, bool silu,
                                  (std::string(name) + " window").c_str(), 1e-6, 1e-6);
 }
 
+void expect_bitwise(const std::vector<float>& actual,
+                    const std::vector<float>& expected, const char* name) {
+    CHECK(actual.size() == expected.size());
+    const double max_abs = instinct::test::max_abs_diff(actual, expected);
+    std::printf("%s: %s max_abs=%.9g\n", name,
+                max_abs == 0.0 ? "bitwise" : "DIFF", max_abs);
+    CHECK(max_abs == 0.0);
+}
+
+// The fused decode entry must be the conv1d_silu + l2_normalize_heads pair's
+// exact drop-in at the single-token shape: the conv is the quad stencil's
+// leading-token walk and each head row runs one block_sum at the
+// l2_normalize_heads width, so out and the ring window match bit for bit.
+void check_fused_case(int channels, int kernel_size, int groups, int dim, int past,
+                      const char* name) {
+    constexpr float kEps = 1e-6f;
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2_supported(channels, kernel_size,
+                                                           groups, dim));
+    const std::vector<float> input = instinct::test::pattern(
+        static_cast<std::size_t>(channels), 3, 5, 17);
+    const std::vector<float> window = instinct::test::pattern(
+        static_cast<std::size_t>(kernel_size) * channels, 7, 2, 19);
+    const std::vector<float> kernel = instinct::test::pattern(
+        static_cast<std::size_t>(channels) * kernel_size, 5, 9, 23);
+    const std::size_t value_bytes = input.size() * sizeof(float);
+    const std::size_t window_bytes = window.size() * sizeof(float);
+    const std::size_t kernel_bytes = kernel.size() * sizeof(float);
+
+    instinct::test::DeviceBuffer device_input;
+    instinct::test::DeviceBuffer device_kernel;
+    instinct::test::DeviceBuffer pair_window;
+    instinct::test::DeviceBuffer fused_window;
+    instinct::test::DeviceBuffer pair_out;
+    instinct::test::DeviceBuffer fused_out;
+    CHECK(device_input.allocate(value_bytes));
+    CHECK(device_kernel.allocate(kernel_bytes));
+    CHECK(pair_window.allocate(window_bytes));
+    CHECK(fused_window.allocate(window_bytes));
+    CHECK(pair_out.allocate(value_bytes));
+    CHECK(fused_out.allocate(value_bytes));
+    CHECK(device_input.upload(input.data(), value_bytes));
+    CHECK(device_kernel.upload(kernel.data(), kernel_bytes));
+    CHECK(pair_window.upload(window.data(), window_bytes));
+    CHECK(fused_window.upload(window.data(), window_bytes));
+    const auto* input_ptr = static_cast<const float*>(device_input.data());
+    const auto* kernel_ptr = static_cast<const float*>(device_kernel.data());
+    float* pair_window_ptr = static_cast<float*>(pair_window.data());
+    float* fused_window_ptr = static_cast<float*>(fused_window.data());
+    float* pair_out_ptr = static_cast<float*>(pair_out.data());
+    float* fused_out_ptr = static_cast<float*>(fused_out.data());
+    using instinct::kernel::cuda::Status;
+    // The pair the model ran before the fusion, then the fused entry.
+    CHECK(instinct::kernel::cuda::conv1d_silu(input_ptr, pair_window_ptr, kernel_ptr,
+                                              1, channels, kernel_size, past,
+                                              pair_out_ptr) == Status::Ok);
+    CHECK(instinct::kernel::cuda::l2_normalize_heads(pair_out_ptr, 1, groups, dim,
+                                                     channels, kEps) == Status::Ok);
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2(
+              input_ptr, fused_window_ptr, kernel_ptr, channels, kernel_size, past,
+              fused_out_ptr, groups, dim, kEps) == Status::Ok);
+
+    std::vector<float> expected(input.size());
+    std::vector<float> actual(input.size());
+    std::vector<float> expected_window(window.size());
+    std::vector<float> actual_window(window.size());
+    CHECK(pair_out.download(expected.data(), value_bytes));
+    CHECK(fused_out.download(actual.data(), value_bytes));
+    CHECK(pair_window.download(expected_window.data(), window_bytes));
+    CHECK(fused_window.download(actual_window.data(), window_bytes));
+    expect_bitwise(actual, expected, name);
+    expect_bitwise(actual_window, expected_window,
+                   (std::string(name) + " window").c_str());
+}
+
+// Shapes the fused entry does not take keep the conv1d_silu + l2_normalize_heads
+// pair; pin that pair against the CPU chain at those shapes.
+void check_pair_case(int tokens, int channels, int kernel_size, int groups, int dim,
+                     int past, const char* name) {
+    constexpr float kEps = 1e-6f;
+    const std::size_t value_count = static_cast<std::size_t>(tokens) * channels;
+    const std::vector<float> input = instinct::test::pattern(value_count, 3, 5, 17);
+    const std::vector<float> window = instinct::test::pattern(
+        static_cast<std::size_t>(kernel_size) * channels, 7, 2, 19);
+    const std::vector<float> kernel = instinct::test::pattern(
+        static_cast<std::size_t>(channels) * kernel_size, 5, 9, 23);
+    std::vector<float> expected_window = window;
+    std::vector<float> expected(value_count);
+    for (int t = 0; t < tokens; ++t) {
+        const int row = (past + t) % kernel_size;
+        std::copy_n(input.data() + static_cast<std::size_t>(t) * channels, channels,
+                    expected_window.data() +
+                        static_cast<std::size_t>(row) * channels);
+        float* row_out = expected.data() + static_cast<std::size_t>(t) * channels;
+        instinct::kernel::conv1d(expected_window.data(), kernel.data(), channels,
+                                 kernel_size, row, row_out);
+        for (int c = 0; c < channels; ++c) {
+            row_out[c] = instinct::kernel::silu(row_out[c]);
+        }
+        instinct::kernel::l2_normalize_heads(row_out, groups, dim, kEps);
+    }
+
+    instinct::test::DeviceBuffer device_input;
+    instinct::test::DeviceBuffer device_window;
+    instinct::test::DeviceBuffer device_kernel;
+    instinct::test::DeviceBuffer device_out;
+    const std::size_t value_bytes = value_count * sizeof(float);
+    const std::size_t window_bytes = window.size() * sizeof(float);
+    const std::size_t kernel_bytes = kernel.size() * sizeof(float);
+    CHECK(device_input.allocate(value_bytes));
+    CHECK(device_window.allocate(window_bytes));
+    CHECK(device_kernel.allocate(kernel_bytes));
+    CHECK(device_out.allocate(value_bytes));
+    CHECK(device_input.upload(input.data(), value_bytes));
+    CHECK(device_window.upload(window.data(), window_bytes));
+    CHECK(device_kernel.upload(kernel.data(), kernel_bytes));
+    float* out = static_cast<float*>(device_out.data());
+    CHECK(instinct::kernel::cuda::conv1d_silu(
+              static_cast<const float*>(device_input.data()),
+              static_cast<float*>(device_window.data()),
+              static_cast<const float*>(device_kernel.data()), tokens, channels,
+              kernel_size, past, out) == instinct::kernel::cuda::Status::Ok);
+    CHECK(instinct::kernel::cuda::l2_normalize_heads(
+              out, tokens, groups, dim, channels, kEps) ==
+          instinct::kernel::cuda::Status::Ok);
+
+    std::vector<float> actual(value_count);
+    std::vector<float> actual_window(window.size());
+    CHECK(device_out.download(actual.data(), value_bytes));
+    CHECK(device_window.download(actual_window.data(), window_bytes));
+    instinct::test::expect_close(actual, expected, name, 1e-6, 1e-6);
+    instinct::test::expect_close(actual_window, expected_window,
+                                 (std::string(name) + " window").c_str(), 1e-6, 1e-6);
+}
+
+void check_fused() {
+    // Deployed GDN decode geometry: 10240 channels, 4 taps, 32 Q/K head rows of
+    // 128 values (4096 normalized of 10240), at past 0 and a wrapped past.
+    check_fused_case(10240, 4, 32, 128, 0, "cuda conv1d_silu_l2 deployed");
+    check_fused_case(10240, 4, 32, 128, 3, "cuda conv1d_silu_l2 deployed wrapped");
+    // The other quad stencils, a row whose heads are all normalized, and a head
+    // boundary inside a block (three normalized heads of four).
+    check_fused_case(512, 2, 4, 128, 1, "cuda conv1d_silu_l2 two taps");
+    check_fused_case(1024, 3, 8, 128, 2, "cuda conv1d_silu_l2 all heads");
+    check_fused_case(1024, 4, 3, 128, 0, "cuda conv1d_silu_l2 partial block");
+
+    // The gate takes only the shapes the whole-block head rows admit.
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2_supported(10240, 4, 32, 128));
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2_supported(512, 3, 1, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_supported(10240, 4, 32, 64));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_supported(10240, 4, 32, 256));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_supported(10240, 5, 32, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_supported(10240, 1, 32, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_supported(1000, 4, 6, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_supported(10240, 4, 0, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_supported(10240, 4, 81, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_supported(0, 4, 32, 128));
+
+    // A token width above one, narrower heads and a generic-walk shape keep the
+    // pair; pin it against the CPU chain at those shapes.
+    check_pair_case(2, 10240, 4, 32, 128, 1,
+                    "cuda conv1d_silu + l2 two tokens");
+    check_pair_case(1, 10240, 4, 20, 64, 0, "cuda conv1d_silu + l2 narrow heads");
+    check_pair_case(2, 1000, 5, 6, 128, 3, "cuda conv1d_silu + l2 generic walk");
+
+    // The fused entry rejects what the gate rejects and fails closed on bad
+    // arguments.
+    using instinct::kernel::cuda::Status;
+    instinct::test::DeviceBuffer scratch;
+    CHECK(scratch.allocate(10240 * sizeof(float)));
+    const auto* ptr = static_cast<const float*>(scratch.data());
+    float* out = static_cast<float*>(scratch.data());
+    const auto expect_error = [&](const float* input, float* window,
+                                  const float* kernel, int channels,
+                                  int kernel_size, int past, float* result,
+                                  int groups, int dim) {
+        CHECK(instinct::kernel::cuda::conv1d_silu_l2(
+                  input, window, kernel, channels, kernel_size, past, result,
+                  groups, dim, 1e-6f) == Status::Error);
+    };
+    expect_error(nullptr, out, ptr, 10240, 4, 0, out, 32, 128);
+    expect_error(ptr, nullptr, ptr, 10240, 4, 0, out, 32, 128);
+    expect_error(ptr, out, nullptr, 10240, 4, 0, out, 32, 128);
+    expect_error(ptr, out, ptr, 10240, 4, 0, nullptr, 32, 128);
+    expect_error(ptr, out, ptr, 0, 4, 0, out, 32, 128);
+    expect_error(ptr, out, ptr, 10240, 0, 0, out, 32, 128);
+    expect_error(ptr, out, ptr, 10240, 4, -1, out, 32, 128);
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2(ptr, out, ptr, 10240, 5, 0, out,
+                                                 32, 128, 1e-6f) ==
+          Status::Unsupported);
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2(ptr, out, ptr, 10240, 4, 0, out,
+                                                 32, 64, 1e-6f) ==
+          Status::Unsupported);
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2(ptr, out, ptr, 1000, 4, 0, out,
+                                                 6, 128, 1e-6f) ==
+          Status::Unsupported);
+}
+
 void check_conv1d() {
     check_case(3, 10, 4, 2, false, "cuda conv1d wrapped ring");
     check_case(3, 10, 4, 2, true, "cuda conv1d_silu wrapped ring");
     check_case(5, 1000, 3, 1, false, "cuda conv1d multi-block ring reuse");
     check_case(130, 200, 4, 3, true, "cuda conv1d token-parallel strides");
     check_case(1, 7, 2, 0, false, "cuda conv1d single row");
+    check_fused();
 
     instinct::test::DeviceBuffer device;
     CHECK(device.allocate(64 * sizeof(float)));

@@ -16,6 +16,32 @@ Status conv1d(const float* input, float* window, const float* kernel, int tokens
 Status conv1d_silu(const float* input, float* window, const float* kernel, int tokens,
                    int channels, int kernel_size, int past, float* out);
 
+// Decode-width fused prologue: one launch replaces conv1d_silu followed by the
+// Q/K head l2 normalization of a single-token row. One 128-lane block owns 512
+// channels, four whole head rows at the normalized head width, so each head is
+// one block_sum and `rsqrtf(sum + eps)` at the same width as
+// l2_normalize_heads, and the rows past the normalized groups stay raw. Out is
+// then bitwise with the two-launch sequence
+//   conv1d_silu(input, window, kernel, 1, channels, kernel_size, past, out)
+//   l2_normalize_heads(out, 1, groups, dim, channels, eps)
+// at a supported shape: a 2..4 tap stencil, a channel count that is a multiple
+// of the block span, dim == kConv1dL2HeadDim, groups > 0 and groups * dim <=
+// channels. The caller keeps the two-launch path for every other shape and
+// width, including tokens > 1. Synchronous.
+constexpr int kConv1dL2HeadDim = 128;
+constexpr int kConv1dL2ChannelsPerBlock = 4 * kConv1dL2HeadDim;
+constexpr bool conv1d_silu_l2_supported(int channels, int kernel_size, int groups,
+                                        int dim) {
+    return channels > 0 && channels % kConv1dL2ChannelsPerBlock == 0 &&
+           kernel_size >= 2 && kernel_size <= 4 && dim == kConv1dL2HeadDim &&
+           groups > 0 &&
+           static_cast<long long>(groups) * dim <=
+               static_cast<long long>(channels);
+}
+Status conv1d_silu_l2(const float* input, float* window, const float* kernel,
+                      int channels, int kernel_size, int past, float* out,
+                      int groups, int dim, float eps);
+
 // Group variant: one window/past per sequence, input/out are
 // [batch, tokens, channels]. Each sequence's ring is independent; the kernel
 // launches all sequences in one grid.

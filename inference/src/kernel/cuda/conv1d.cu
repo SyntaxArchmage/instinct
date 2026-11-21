@@ -3,6 +3,7 @@
 #include "activation.cuh"
 #include "batch_limits.h"
 #include "launch.cuh"
+#include "reduction.cuh"
 
 #include <cstddef>
 #include <type_traits>
@@ -249,6 +250,87 @@ __global__ void conv1d_quad_batch_kernel(const float* __restrict__ input,
                                   windows.past[sequence], out + row_base);
 }
 
+// The fused single-token launch: four channels per thread, and a block wide
+// enough that its 512 channels are four whole head rows of the normalization.
+constexpr int kConvL2ChannelLanes = kConv1dL2ChannelsPerBlock / 4;
+constexpr int kConvL2HeadsPerBlock = kConv1dL2ChannelsPerBlock / kConv1dL2HeadDim;
+static_assert(kConvL2ChannelLanes == kConv1dL2HeadDim,
+              "one reduction lane must own one head value");
+
+// Fused decode prologue. The conv is the quad block's single-token body, with
+// the same tap order and f32 accumulator, but its values go to a shared tile
+// instead of straight to out: one barrier later the block's head rows are
+// reduced by the same block_sum at the same width as l2_normalize_heads, and
+// every channel past the normalized groups is stored raw. One barrier orders
+// both the staged reads and the trailing ring rewrite against the conv reads,
+// and the heads are separated by a barrier because block_sum reuses its staging
+// array. The branch and the barrier are uniform over the block.
+template <int Taps>
+__global__ void conv1d_quad_l2_kernel(const float* __restrict__ input,
+                                      float* __restrict__ window,
+                                      const float* __restrict__ kernel,
+                                      int channels, int past,
+                                      float* __restrict__ out, int normalized,
+                                      float eps) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int block_start = kConv1dL2ChannelsPerBlock * static_cast<int>(blockIdx.x);
+    const int channel = block_start + 4 * lane;
+    float weight[4][Taps];
+    const float* taps = kernel + static_cast<std::size_t>(channel) * Taps;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int j = 0; j < Taps; ++j) {
+            weight[c][j] = taps[c * Taps + j];
+        }
+    }
+    // Token 0 still reads the pre-chunk ring rows, so the walk starts at the
+    // residue row the quad block derives for it.
+    int tap = past % Taps + 1;
+    if (tap == Taps) tap = 0;
+    float sums[4] = {};
+#pragma unroll
+    for (int j = 0; j < Taps; ++j) {
+        const int index = 1 + j - Taps;
+        const float* row =
+            index >= 0 ? input + static_cast<std::size_t>(index) * channels
+                       : window + static_cast<std::size_t>(tap) * channels;
+        const float4 values = *reinterpret_cast<const float4*>(row + channel);
+        const float quad[4] = {values.x, values.y, values.z, values.w};
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            sums[c] += weight[c][j] * quad[c];
+        }
+        if (++tap == Taps) tap = 0;
+    }
+    __shared__ __align__(16) float staged[kConv1dL2ChannelsPerBlock];
+    *reinterpret_cast<float4*>(staged + 4 * lane) = {
+        silu_value(sums[0]), silu_value(sums[1]), silu_value(sums[2]),
+        silu_value(sums[3])};
+    __syncthreads();
+    // The ring row of the single new token, exactly as the quad block rewrites
+    // it after its walk.
+    *reinterpret_cast<float4*>(
+        window + static_cast<std::size_t>(past % Taps) * channels + channel) =
+        *reinterpret_cast<const float4*>(input + channel);
+    // One head per iteration: l2_normalize_heads' value, scale and store. A head
+    // start is a multiple of its width and `normalized` is a whole number of
+    // heads, so a head is either fully normalized or fully raw.
+#pragma unroll
+    for (int h = 0; h < kConvL2HeadsPerBlock; ++h) {
+        const int offset = h * kConv1dL2HeadDim;
+        const int head_channel = block_start + offset;
+        const float value = staged[offset + lane];
+        if (head_channel < normalized) {
+            const float inv = rsqrtf(block_sum(value * value) + eps);
+            out[static_cast<std::size_t>(head_channel + lane)] = value * inv;
+        } else {
+            out[static_cast<std::size_t>(head_channel + lane)] = value;
+        }
+        if (h + 1 < kConvL2HeadsPerBlock) __syncthreads();
+    }
+}
+
 // Channels one channel lane of the quad stencil covers: four. The block's
 // channel span is that times the lane count, which is chosen by the call width.
 constexpr int kConvQuadChannelsPerLane = 4;
@@ -338,6 +420,30 @@ Status conv1d_silu(const float* input, float* window, const float* kernel, int t
                    int channels, int kernel_size, int past, float* out) {
     return launch_conv1d<true>(input, window, kernel, tokens, channels, kernel_size,
                                past, out);
+}
+
+Status conv1d_silu_l2(const float* input, float* window, const float* kernel,
+                      int channels, int kernel_size, int past, float* out,
+                      int groups, int dim, float eps) {
+    if (input == nullptr || window == nullptr || kernel == nullptr || out == nullptr ||
+        channels <= 0 || kernel_size <= 0 || past < 0) {
+        return Status::Error;
+    }
+    if (!conv1d_silu_l2_supported(channels, kernel_size, groups, dim)) {
+        return Status::Unsupported;
+    }
+    const int normalized = groups * dim;
+    const unsigned blocks =
+        static_cast<unsigned>(channels / kConv1dL2ChannelsPerBlock);
+    const bool quad = dispatch_conv1d_quad(
+        [&](auto taps) {
+            conv1d_quad_l2_kernel<decltype(taps)::value>
+                <<<blocks, kConvL2ChannelLanes>>>(input, window, kernel, channels,
+                                                  past, out, normalized, eps);
+        },
+        channels, kernel_size);
+    if (!quad) return Status::Unsupported;
+    return finish_launch();
 }
 
 Status conv1d_silu_batch(const float* input, float* const* windows,
