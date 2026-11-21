@@ -261,6 +261,11 @@ status=pass、parity=ok；传 `--baseline` 时还要求 gate 的 `baseline_id` �
 （按 `contract/schema/instinct-serving-readout.v1.json` 校验）重写
 `<!-- perf-serving:begin/end -->` 的 batched-serving 表。`--readme-run <run_id>`
 只在这个合格集合里指定 run，不能发布 gate 未通过的 run。repo root 的
+dev-loop 的规则也是同一方向：**每个 accepted round** 在 code commit 之后跑一次
+standard tier 并 `report --csv --readme`，把 `perf-read-out.csv` 和 README 表作为
+第二个 commit 发布；tuning tier 仅保留为轮内快速 gate。这样 GitHub 上始终显示
+最新 accepted round，不需要逐轮人工确认。
+
 `perf-read-out.csv` 与 README 的两个 marked 表都是人工在 measuring host 重生成
 后提交的文档快照：
 输入目录 gitignored，clean clone 无法重建，所以它们是对 I6「生成物不入库」的
