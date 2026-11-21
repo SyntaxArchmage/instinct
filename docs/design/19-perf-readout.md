@@ -548,6 +548,15 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   不含两侧单请求 prefill 的 ~2.5× 差距，所以跨引擎的裸 req/s 比（~47%）不能读成
   调度收益。未决：speedup 的阈值、以及 llama 侧同一 burst 的波动是 slot 争用还是
   测量噪声，需要重复与 `-np` 扫描才能回答。
+- **2026-11-21 readout（HEAD `d91d99b`，Qwen3.8-27B Q4_0，GPU 1，cold
+  process）**：standard tier 中位数 prefill **1617.7/1817.6/1588.9/671.3 t/s**、
+  decode **72.0/70.9/68.0/56.2 t/s**（ctx-128/1024/4096/32768），gate pass、
+  score 2.9597、parity ok。相对 `43e15ec` 的 1388.3/1509.8/1346.8/623.7，
+  prefill 分别 +16.5%/+20.4%/+18.0%/+7.6%；这是 28 轮 dev loop 的 19 个
+  accepted commit（split-K/f16 partials/fused pairs/alpha-beta tiles）后的首个
+  standard readout。run 在
+  `benchmark/results/readout/20261121T055854Z-d91d99bd8b73-1f3879/run.json`；
+  README 表来自这一行。
 - **2026-11-18 readout（HEAD `43e15ec`，Qwen3.8-27B Q4_0，GPU 1，cold
   process）**：standard tier 中位数 prefill **1388.3/1509.8/1346.8/623.7 t/s**、
   decode **71.2/69.9/67.1/55.7 t/s**（ctx-128/1024/4096/32768），gate pass、
