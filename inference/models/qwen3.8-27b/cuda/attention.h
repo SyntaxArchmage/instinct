@@ -3,6 +3,7 @@
 #include "qwen3.8-27b/config.h"
 #include "qwen3.8-27b/full_attention.h"
 
+#include "kernel/cuda/q4_activation.h"
 #include "kernel/cuda/status.h"
 #include "runtime/cuda/device_buffer.h"
 #include "runtime/cuda/device_matrix.h"
@@ -80,12 +81,15 @@ instinct::kernel::cuda::Status attention_project(
 
 // Per-sequence core: q/k norm, RoPE, attention, sigmoid gate. k/v must already
 // contain the new rows at `past`; qg is one sequence's [2*q_dim]. Writes attn
-// [seq, q_dim].
+// [seq, q_dim]. `attn_activation` optionally receives the q8 handle of `attn`
+// when the decode-width gate filled it; a zero handle means attention_out must
+// quantize the row itself.
 instinct::kernel::cuda::Status attention_core(
     const Config& config, const DeviceAttentionWeights& weights,
     const DeviceRopeTables& rope, const float* qg, int seq, int past,
     int position, DeviceAttentionState* state,
-    DeviceAttentionWorkspace* workspace, float* attn);
+    DeviceAttentionWorkspace* workspace, float* attn,
+    instinct::kernel::cuda::Q4Activation* attn_activation = nullptr);
 
 // The decode split ladder: how many chunks a deep sequence's key range is cut
 // into. A pure function of the depth (`total` = past + 1 keys), so the serial
@@ -119,9 +123,12 @@ instinct::kernel::cuda::Status attention_core_batch(
     DeviceAttentionWorkspace* workspace);
 
 // Output projection + residual: [seq, q_dim] -> [seq, hidden], adding x.
+// `attn_activation` optionally names the q8 fill attention_core made for
+// `attn`; it is consumed only when live.
 instinct::kernel::cuda::Status attention_out(
     const Config& config, const DeviceAttentionWeights& weights,
-    const float* attn, int seq, const float* x, float* out);
+    const float* attn, int seq, const float* x, float* out,
+    const instinct::kernel::cuda::Q4Activation* attn_activation = nullptr);
 
 // x/out are device [seq, hidden]; out may alias x. `past` is the KV cursor of
 // the first new token; RoPE uses `position` (absolute, defaults to past) so an

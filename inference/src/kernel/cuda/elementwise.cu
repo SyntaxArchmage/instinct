@@ -2,6 +2,7 @@
 
 #include "activation.cuh"
 #include "launch.cuh"
+#include "q8_workspace.cuh"
 #include "reduction.cuh"
 
 namespace instinct::kernel::cuda {
@@ -53,6 +54,45 @@ __global__ void sigmoid_mul_strided_kernel(const float* value, const float* gate
     out[index] = value[index] *
                  apply<UnaryOp::Sigmoid>(
                      gate[static_cast<std::size_t>(row) * gate_stride + i]);
+}
+
+// Decode-width gate kernel that also fills the q8 workspace for the rows it
+// writes. The host predicate admits only widths of whole 32-value blocks and
+// kMaxBlockThreads is a whole number of warps, so every lane is live and a
+// warp's 32 values are exactly one q8 block in canonical order. The f32 value
+// uses the plain kernel's expression, and the fill quantizes that register
+// value, so it is bitwise with quantize_q8_rows over the written rows: the
+// warp's zero-seeded fmax tree finds the same block max (fmax is exact and
+// drops NaN, so an all-NaN block still collapses to scale 0), each lane stores
+// its int8 byte at the lane-major offset the dp4a tiles read
+// (q8_workspace.cuh), and lane 0 writes the block scale.
+static_assert(kMaxBlockThreads % kQ8BlockValues == 0,
+              "a warp must never span two q8 blocks");
+__global__ void sigmoid_mul_strided_q8_kernel(const float* value, const float* gate,
+                                              int size, int gate_stride, float* out,
+                                              int8_t* __restrict__ q8,
+                                              float* __restrict__ scales,
+                                              int total) {
+    const int index = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total) return;
+    const int row = index / size;
+    const int i = index - row * size;
+    const float result =
+        value[index] * apply<UnaryOp::Sigmoid>(
+                           gate[static_cast<std::size_t>(row) * gate_stride + i]);
+    out[index] = result;
+    // The rows are contiguous 32-value blocks, so this thread's warp is one
+    // whole block and `lane` is the value's position inside it.
+    const int lane = index % kQ8BlockValues;
+    float max_abs = fmaxf(0.0f, fabsf(result));
+#pragma unroll
+    for (int offset = kQ8BlockValues / 2; offset > 0; offset >>= 1) {
+        max_abs = fmaxf(max_abs, __shfl_xor_sync(0xffffffffu, max_abs, offset));
+    }
+    const float qscale = q8_scale(max_abs);
+    const int8_t quantized = q8_value(result, q8_inv_scale(qscale));
+    q8[index - lane + q8_group_offset(lane >> 2) + (lane & 3)] = quantized;
+    if (lane == 0) scales[index / kQ8BlockValues] = qscale;
 }
 
 __global__ void softplus_affine_kernel(const float* x, const float* bias,
@@ -119,6 +159,35 @@ Status sigmoid_mul_strided(const float* value, const float* gate, int rows, int 
                                  kMaxBlockThreads>>>(
         value, gate, size, gate_stride, out, static_cast<int>(total));
     return finish_launch();
+}
+
+bool sigmoid_mul_strided_q8_supported(int rows, int size, int gate_stride) {
+    // The fill's warp trees assume every lane of a 32-value block is active,
+    // so the width must be whole q8 blocks; rows * size then is whole warps.
+    return rows > 0 && size > 0 && gate_stride >= size &&
+           size % kQ8BlockValues == 0 &&
+           static_cast<long long>(rows) * size <= 0x7fffffffLL;
+}
+
+Status sigmoid_mul_strided_q8(const float* value, const float* gate, int rows,
+                              int size, int gate_stride, float* out,
+                              std::uint64_t* generation) {
+    if (generation == nullptr || value == nullptr || gate == nullptr ||
+        out == nullptr ||
+        !sigmoid_mul_strided_q8_supported(rows, size, gate_stride)) {
+        return Status::Error;
+    }
+    const int total = rows * size;
+    if (!ensure_q8_workspace(static_cast<std::size_t>(total))) {
+        return Status::Error;
+    }
+    // The pointers are taken after the ensure: a growing workspace moves them.
+    sigmoid_mul_strided_q8_kernel<<<block_count(total), kMaxBlockThreads>>>(
+        value, gate, size, gate_stride, out, q8_workspace.values,
+        q8_workspace.scales, total);
+    const Status status = finish_launch();
+    if (status == Status::Ok) *generation = advance_q8_generation();
+    return status;
 }
 
 Status softplus_affine(const float* x, const float* bias, const float* scale, int rows,

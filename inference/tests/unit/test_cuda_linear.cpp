@@ -1,3 +1,4 @@
+#include "kernel/cuda/elementwise.h"
 #include "kernel/cuda/linear.h"
 #include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/q8_workspace.cuh"
@@ -612,6 +613,196 @@ void check_gdn_ssm_out_handoff() {
     CHECK(device_y0.download(prepared.data(), y_bytes));
     CHECK(device_y1.download(inline_y.data(), y_bytes));
     CHECK(prepared == inline_y);
+}
+
+// The attention gate at the deployed decode shape (48 head rows of 128, i.e.
+// the 6144-value attn row) also fills the q8 workspace. Its values and
+// per-block scales must be byte for byte what the standalone quantizer writes
+// for the f32 row it just produced: lane-major int8 words and one scale per
+// 32-value block. The fill writes no min-term plane, so a plane left by an
+// earlier producer must survive untouched (the wo Q4_0 row reads only values
+// and scales). A NaN gate value makes its whole block NaN on both sides, and
+// the block must collapse to scale 0 (values 0).
+void check_sigmoid_mul_q8_fill() {
+    constexpr int rows = 48;
+    constexpr int size = 128;
+    constexpr int gate_stride = 2 * size;
+    const std::size_t elements = static_cast<std::size_t>(rows) * size;
+    const std::size_t blocks = elements / kQ8Block;
+    const std::vector<float> value = instinct::test::pattern(elements, 3, 5, 17);
+    const std::vector<float> gate =
+        instinct::test::pattern(static_cast<std::size_t>(rows) * gate_stride, 7, 2,
+                                19);
+    std::vector<float> norm(size);
+    for (int i = 0; i < size; ++i) {
+        norm[i] = 0.5f + static_cast<float>(i % 5) * 0.25f;
+    }
+    instinct::test::DeviceBuffer device_value;
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_out;
+    instinct::test::DeviceBuffer device_norm;
+    const std::size_t bytes = elements * sizeof(float);
+    const std::size_t gate_bytes =
+        static_cast<std::size_t>(rows) * gate_stride * sizeof(float);
+    CHECK(device_value.allocate(bytes));
+    CHECK(device_gate.allocate(gate_bytes));
+    CHECK(device_out.allocate(bytes));
+    CHECK(device_norm.allocate(size * sizeof(float)));
+    CHECK(device_value.upload(value.data(), bytes));
+    CHECK(device_gate.upload(gate.data(), gate_bytes));
+    CHECK(device_norm.upload(norm.data(), size * sizeof(float)));
+    using instinct::kernel::cuda::Status;
+    const float* value_ptr = static_cast<const float*>(device_value.data());
+    const float* gate_ptr = static_cast<const float*>(device_gate.data());
+    float* out_ptr = static_cast<float*>(device_out.data());
+
+    // Prime the min-term plane with the producer that fills it; the gate must
+    // leave those bytes alone.
+    std::uint64_t primed = 0;
+    CHECK(instinct::kernel::cuda::rms_norm_silu_mul_q8(
+              value_ptr, static_cast<const float*>(device_norm.data()), gate_ptr,
+              rows, size, 1e-5f, out_ptr, &primed) == Status::Ok);
+    std::vector<float2> primed_terms(blocks);
+    instinct::test::check_cuda(
+        cudaMemcpy(primed_terms.data(), instinct::kernel::cuda::q8_workspace.min_terms,
+                   blocks * sizeof(float2), cudaMemcpyDeviceToHost),
+        "cudaMemcpy primed min terms");
+    std::vector<float2> terms(blocks);
+    for (const bool nan_block : {false, true}) {
+        std::vector<float> row_gate = gate;
+        if (nan_block) {
+            // Result block 7 is the last block of row 1; NaN its gate values so
+            // the whole block is NaN on both sides.
+            const int first = 7 * kQ8Block;
+            const int row = first / size;
+            const int column = first % size;
+            for (int i = 0; i < kQ8Block; ++i) {
+                row_gate[row * gate_stride + column + i] =
+                    std::numeric_limits<float>::quiet_NaN();
+            }
+        }
+        CHECK(device_gate.upload(row_gate.data(), gate_bytes));
+        std::uint64_t generation = 0;
+        CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+                  value_ptr, gate_ptr, rows, size, gate_stride, out_ptr,
+                  &generation) == Status::Ok);
+        CHECK(generation != 0 && generation != primed);
+        std::vector<float> wrote(elements);
+        CHECK(device_out.download(wrote.data(), bytes));
+        const Q8Reference reference = q8_reference(wrote);
+        std::vector<std::int8_t> values(elements);
+        std::vector<float> scales(blocks);
+        instinct::test::check_cuda(
+            cudaMemcpy(values.data(), instinct::kernel::cuda::q8_workspace.values,
+                       elements * sizeof(std::int8_t), cudaMemcpyDeviceToHost),
+            "cudaMemcpy gate q8 values");
+        instinct::test::check_cuda(
+            cudaMemcpy(scales.data(), instinct::kernel::cuda::q8_workspace.scales,
+                       blocks * sizeof(float), cudaMemcpyDeviceToHost),
+            "cudaMemcpy gate q8 scales");
+        instinct::test::check_cuda(
+            cudaMemcpy(terms.data(), instinct::kernel::cuda::q8_workspace.min_terms,
+                       blocks * sizeof(float2), cudaMemcpyDeviceToHost),
+            "cudaMemcpy gate q8 min terms");
+        const bool values_ok =
+            std::memcmp(values.data(), reference.values.data(), elements) == 0;
+        const bool scales_ok = std::memcmp(scales.data(), reference.scales.data(),
+                                           blocks * sizeof(float)) == 0;
+        const bool terms_ok = std::memcmp(terms.data(), primed_terms.data(),
+                                          blocks * sizeof(float2)) == 0;
+        std::printf("attention gate q8 fill (48x128%s): values=%s scales=%s "
+                    "terms-untouched=%s\n",
+                    nan_block ? ", NaN block" : "",
+                    values_ok ? "bitwise" : "DIFF",
+                    scales_ok ? "bitwise" : "DIFF", terms_ok ? "bitwise" : "DIFF");
+        CHECK(values_ok);
+        CHECK(scales_ok);
+        CHECK(terms_ok);
+        if (nan_block) CHECK(reference.scales[7] == 0.0f);
+    }
+}
+
+// The attention wo projection (Q4_0, Residual) at the deployed decode shape
+// consumes the gate's fill as a prepared activation: the one-token dp4a tile
+// reads the values and scales instead of quantizing the row again, so the
+// result must be bitwise with the same call that quantizes inline. A newer
+// fill invalidates the handle; the fill is values-only (no min-term plane),
+// which is exactly what a Q4_0 row needs.
+void check_wo_q8_handoff() {
+    constexpr int rows = 48;
+    constexpr int size = 128;
+    constexpr int gate_stride = 2 * size;
+    constexpr int in_dim = rows * size;  // 6144, the deployed wo input width
+    constexpr int out_dim = 5120;
+    const std::size_t elements = static_cast<std::size_t>(in_dim);
+    const std::vector<float> value = instinct::test::pattern(elements, 3, 5, 17);
+    const std::vector<float> gate =
+        instinct::test::pattern(static_cast<std::size_t>(rows) * gate_stride, 7, 2,
+                                19);
+    const std::vector<float> residual =
+        instinct::test::pattern(static_cast<std::size_t>(out_dim), 3, 5, 17);
+    const auto weight = instinct::test::q4_0_data(
+        static_cast<std::size_t>(out_dim) * in_dim);
+
+    instinct::test::DeviceBuffer device_value;
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_weight;
+    instinct::test::DeviceBuffer device_residual;
+    instinct::test::DeviceBuffer device_y0;
+    instinct::test::DeviceBuffer device_y1;
+    const std::size_t x_bytes = elements * sizeof(float);
+    const std::size_t gate_bytes =
+        static_cast<std::size_t>(rows) * gate_stride * sizeof(float);
+    const std::size_t y_bytes = static_cast<std::size_t>(out_dim) * sizeof(float);
+    CHECK(device_value.allocate(x_bytes));
+    CHECK(device_gate.allocate(gate_bytes));
+    CHECK(device_weight.allocate(weight.size()));
+    CHECK(device_residual.allocate(y_bytes));
+    CHECK(device_y0.allocate(y_bytes));
+    CHECK(device_y1.allocate(y_bytes));
+    CHECK(device_value.upload(value.data(), x_bytes));
+    CHECK(device_gate.upload(gate.data(), gate_bytes));
+    CHECK(device_weight.upload(weight.data(), weight.size()));
+    CHECK(device_residual.upload(residual.data(), y_bytes));
+    using instinct::kernel::cuda::Status;
+    const float* attn = static_cast<const float*>(device_value.data());
+    const float* gate_ptr = static_cast<const float*>(device_gate.data());
+    const float* residual_ptr = static_cast<const float*>(device_residual.data());
+    float* y0 = static_cast<float*>(device_y0.data());
+    float* y1 = static_cast<float*>(device_y1.data());
+    const auto run = [&](const instinct::kernel::cuda::Q4Activation* handle,
+                         float* y) {
+        return instinct::kernel::cuda::linear_residual(
+            device_weight.data(), instinct::test::kQ4_0, attn, 1, out_dim, in_dim,
+            residual_ptr, y, nullptr, handle);
+    };
+
+    // The attention gates attn in place, exactly as the model does.
+    std::uint64_t generation = 0;
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+              attn, gate_ptr, rows, size, gate_stride,
+              static_cast<float*>(device_value.data()), &generation) == Status::Ok);
+    instinct::kernel::cuda::Q4Activation handle;
+    handle.seq = 1;
+    handle.in_dim = in_dim;
+    handle.generation = generation;
+    CHECK(!handle.with_terms);
+
+    CHECK(run(&handle, y0) == Status::Ok);
+    CHECK(run(nullptr, y1) == Status::Ok);
+    std::vector<float> prepared(y_bytes / sizeof(float));
+    std::vector<float> inline_y(prepared.size());
+    CHECK(device_y0.download(prepared.data(), y_bytes));
+    CHECK(device_y1.download(inline_y.data(), y_bytes));
+    CHECK(prepared == inline_y);
+
+    // A newer fill invalidates the handle.
+    std::uint64_t newer = 0;
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+              attn, gate_ptr, rows, size, gate_stride,
+              static_cast<float*>(device_value.data()), &newer) == Status::Ok);
+    CHECK(newer != generation);
+    CHECK(run(&handle, y0) == Status::Error);
 }
 
 void check_q8_quantizer() {
@@ -2754,6 +2945,8 @@ int main() {
         check_q8_quantizer();
         check_silu_mul_q8_fill();
         check_gdn_ssm_out_handoff();
+        check_sigmoid_mul_q8_fill();
+        check_wo_q8_handoff();
         check_batch_scaling();
         check_q5k_scaling();
         check_q4_narrow_scaling();

@@ -4,6 +4,9 @@
 #include "kernel/ops.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -144,6 +147,85 @@ void check_sigmoid_mul() {
           CudaStatus::Error);
 }
 
+// The decode-width gate (48 head rows of 128, the attention's deployed attn
+// row) can also fill the q8 workspace. Its f32 rows must stay byte for byte the
+// plain gate's output, whether or not out aliases value; only shapes where a
+// warp is exactly one 32-value block are covered. The workspace itself is
+// pinned against the q8 reference in the linear test, which owns that helper.
+void check_sigmoid_mul_q8() {
+    constexpr int rows = 48;
+    constexpr int size = 128;
+    constexpr int gate_stride = 2 * size;
+    const std::vector<float> value =
+        instinct::test::pattern(rows * size, 3, 5, 17);
+    const std::vector<float> gate =
+        instinct::test::pattern(rows * gate_stride, 7, 2, 19);
+    instinct::test::DeviceBuffer device_value;
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_plain;
+    const std::size_t value_bytes = value.size() * sizeof(float);
+    const std::size_t gate_bytes = gate.size() * sizeof(float);
+    CHECK(device_value.allocate(value_bytes));
+    CHECK(device_gate.allocate(gate_bytes));
+    CHECK(device_plain.allocate(value_bytes));
+    CHECK(device_value.upload(value.data(), value_bytes));
+    CHECK(device_gate.upload(gate.data(), gate_bytes));
+    const float* value_ptr = static_cast<const float*>(device_value.data());
+    const float* gate_ptr = static_cast<const float*>(device_gate.data());
+    float* plain_ptr = static_cast<float*>(device_plain.data());
+
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8_supported(rows, size,
+                                                                  gate_stride));
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided(
+              value_ptr, gate_ptr, rows, size, gate_stride, plain_ptr) ==
+          CudaStatus::Ok);
+    // The production call aliases value and out (attn is gated in place).
+    std::uint64_t generation = 0;
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+              value_ptr, gate_ptr, rows, size, gate_stride,
+              static_cast<float*>(device_value.data()), &generation) ==
+          CudaStatus::Ok);
+    CHECK(generation != 0);
+    std::vector<float> plain(value.size());
+    std::vector<float> fused(value.size());
+    CHECK(device_plain.download(plain.data(), value_bytes));
+    CHECK(device_value.download(fused.data(), value_bytes));
+    const bool bitwise = std::memcmp(plain.data(), fused.data(), value_bytes) == 0;
+    std::printf("sigmoid_mul_strided_q8 f32 rows (48x128): %s\n",
+                bitwise ? "bitwise" : "DIFF");
+    CHECK(bitwise);
+
+    // Whole 32-value blocks and a full gate row are required.
+    CHECK(!instinct::kernel::cuda::sigmoid_mul_strided_q8_supported(rows, 100, 100));
+    CHECK(!instinct::kernel::cuda::sigmoid_mul_strided_q8_supported(0, size,
+                                                                   gate_stride));
+    CHECK(!instinct::kernel::cuda::sigmoid_mul_strided_q8_supported(rows, size,
+                                                                   size - 1));
+    std::uint64_t rejected = 0;
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+              value_ptr, gate_ptr, rows, 100, 100, plain_ptr, &rejected) ==
+          CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+              value_ptr, gate_ptr, rows, size, size - 1, plain_ptr, &rejected) ==
+          CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+              value_ptr, gate_ptr, 0, size, gate_stride, plain_ptr, &rejected) ==
+          CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+              nullptr, gate_ptr, rows, size, gate_stride, plain_ptr, &rejected) ==
+          CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+              value_ptr, nullptr, rows, size, gate_stride, plain_ptr, &rejected) ==
+          CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+              value_ptr, gate_ptr, rows, size, gate_stride, nullptr, &rejected) ==
+          CudaStatus::Error);
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+              value_ptr, gate_ptr, rows, size, gate_stride, plain_ptr, nullptr) ==
+          CudaStatus::Error);
+    CHECK(rejected == 0);
+}
+
 void check_softplus_affine() {
     constexpr int rows = 5;
     constexpr int cols = 7;
@@ -223,6 +305,7 @@ void check_elementwise() {
     check_binary("cuda silu_mul gate alias", silu_mul_reference,
                  instinct::kernel::cuda::silu_mul, true);
     check_sigmoid_mul();
+    check_sigmoid_mul_q8();
     check_softplus_affine();
 }
 }  // namespace

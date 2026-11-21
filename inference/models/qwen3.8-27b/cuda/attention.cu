@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -214,7 +215,9 @@ kc::Status attention_core(const Config& config,
                           const DeviceRopeTables& rope, const float* qg,
                           int seq, int past, int position,
                           DeviceAttentionState* state,
-                          DeviceAttentionWorkspace* workspace, float* attn) {
+                          DeviceAttentionWorkspace* workspace, float* attn,
+                          kc::Q4Activation* attn_activation) {
+    if (attn_activation != nullptr) *attn_activation = {};
     if (qg == nullptr || attn == nullptr || state == nullptr ||
         workspace == nullptr || seq <= 0 || past < 0) {
         return kc::Status::Error;
@@ -284,9 +287,30 @@ kc::Status attention_core(const Config& config,
                                      dims.kv_heads, dims.key_length, attn);
     }
     if (status == kc::Status::Ok) {
-        status = kc::sigmoid_mul_strided(attn, qg + dims.key_length,
-                                         seq * dims.heads, dims.key_length,
-                                         2 * dims.key_length, attn);
+        // Decode width: the gate also fills the q8 workspace for the attn row
+        // it writes, so the Q4_0 wo projection below consumes it as a prepared
+        // activation instead of quantizing the row again. Every other width
+        // (and a caller that does not ask for the handle) keeps the plain
+        // gate. The fill is values-only, so a Q5_K row would fall back to its
+        // in-call quantization.
+        const int rows = seq * dims.heads;
+        const int gate_stride = 2 * dims.key_length;
+        if (attn_activation != nullptr && seq == 1 &&
+            kc::sigmoid_mul_strided_q8_supported(rows, dims.key_length,
+                                                 gate_stride)) {
+            std::uint64_t generation = 0;
+            status = kc::sigmoid_mul_strided_q8(
+                attn, qg + dims.key_length, rows, dims.key_length, gate_stride,
+                attn, &generation);
+            if (status == kc::Status::Ok) {
+                attn_activation->seq = 1;
+                attn_activation->in_dim = dims.q_dim;
+                attn_activation->generation = generation;
+            }
+        } else {
+            status = kc::sigmoid_mul_strided(attn, qg + dims.key_length, rows,
+                                             dims.key_length, gate_stride, attn);
+        }
     }
     return defer.finish(status);
 }
@@ -433,7 +457,8 @@ kc::Status attention_core_batch(const Config& config,
 
 kc::Status attention_out(const Config& config,
                          const DeviceAttentionWeights& weights, const float* attn,
-                         int seq, const float* x, float* out) {
+                         int seq, const float* x, float* out,
+                         const kc::Q4Activation* attn_activation) {
     if (attn == nullptr || x == nullptr || out == nullptr || seq <= 0) {
         return kc::Status::Error;
     }
@@ -441,9 +466,15 @@ kc::Status attention_out(const Config& config,
     if (!shape) return kc::Status::Error;
     const AttentionGeometry& dims = *shape;
     kc::DeferSync defer;
+    // A zero handle means the gate did not fill the workspace; hand null so
+    // the projection quantizes the row itself.
+    const kc::Q4Activation* prepared =
+        attn_activation != nullptr && attn_activation->generation != 0
+            ? attn_activation
+            : nullptr;
     const kc::Status status = kc::linear_residual(
         weights.wo.data(), weights.wo.type(), attn, seq, dims.hidden, dims.q_dim,
-        x, out);
+        x, out, nullptr, prepared);
     return defer.finish(status);
 }
 
@@ -471,13 +502,14 @@ kc::Status full_attention_block(const Config& config,
     kc::Status status = attention_project(config, weights, x, seq, workspace,
                                           k_new, v_new);
     if (status != kc::Status::Ok) return status;
+    kc::Q4Activation attn_activation;
     status = attention_core(
         config, weights, rope, static_cast<const float*>(workspace->qg.data()),
         seq, past, position, state, workspace,
-        static_cast<float*>(workspace->attn.data()));
+        static_cast<float*>(workspace->attn.data()), &attn_activation);
     if (status != kc::Status::Ok) return status;
     return attention_out(config, weights,
                          static_cast<const float*>(workspace->attn.data()), seq,
-                         x, out);
+                         x, out, &attn_activation);
 }
 }  // namespace instinct::models::qwen38::cuda
