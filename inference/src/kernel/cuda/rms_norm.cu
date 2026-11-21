@@ -14,6 +14,14 @@ namespace {
 // One block per row; wide rows get a wider block so a single-SM reduction is
 // not latency-bound (hidden 5120 is ~3x faster than the 256-thread cap).
 constexpr int kRmsMaxThreads = 1024;
+// Decode is one row, so the fused producer below would use one SM of 114. The
+// rows==1 path launches one 256-thread block per 1024-value segment (capped
+// here), so on the deployed five-segment row every block also writes exactly
+// one segment with all its warps.
+constexpr int kRmsSplitBlocks = 5;
+constexpr int kRmsSplitThreads = 256;
+static_assert(kRmsSplitThreads * 4 == kRmsMaxThreads,
+              "the split producer gives each thread four virtual threads");
 
 template <bool WithGate>
 __global__ void rms_norm_kernel(const float* x, const float* __restrict__ weight,
@@ -47,6 +55,40 @@ __global__ void rms_norm_kernel(const float* x, const float* __restrict__ weight
         }
     }
 }
+// Normalizes one 4-value unit by the row scale, emits its f32 values, and
+// quantizes the unit's eight-lane group into the lane-major q8 layout
+// (q8_workspace.cuh) while the f32 row keeps the canonical order. The max tree
+// must run for every lane of the group, so `store` only guards the writes: the
+// generic kernel's tail unit recomputes the last unit and discards it. The max
+// and per-value rounding match quantize_q8_kernel.
+__device__ __forceinline__ void write_normalized_unit(
+    const float4& xv, const float4& wv, float scale, int index, int unit,
+    int lane_in_block, bool store, float* out, int8_t* q8, float* scales) {
+    const float4 normalized = {xv.x * scale * wv.x, xv.y * scale * wv.y,
+                               xv.z * scale * wv.z, xv.w * scale * wv.w};
+    if (store) {
+        *reinterpret_cast<float4*>(out + index) = normalized;
+    }
+    float max_abs = fmaxf(fmaxf(fabsf(normalized.x), fabsf(normalized.y)),
+                          fmaxf(fabsf(normalized.z), fabsf(normalized.w)));
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        max_abs = fmaxf(max_abs,
+                        __shfl_xor_sync(0xffffffffu, max_abs, offset, 8));
+    }
+    const float qscale = q8_scale(max_abs);
+    const float inv = q8_inv_scale(qscale);
+    const int packed = (q8_value(normalized.x, inv) & 0xFF) |
+                       ((q8_value(normalized.y, inv) & 0xFF) << 8) |
+                       ((q8_value(normalized.z, inv) & 0xFF) << 16) |
+                       ((q8_value(normalized.w, inv) & 0xFF) << 24);
+    if (store) {
+        *reinterpret_cast<int*>(q8 + unit * kQ8BlockValues +
+                                q8_group_offset(lane_in_block)) = packed;
+        if (lane_in_block == 0) scales[unit] = qscale;
+    }
+}
+
 // Fused RMS norm + Q4_0 activation quantization. One warp owns one 32-element
 // block per iteration so the block max is a warp shuffle reduction and every
 // lane writes one int8 value; the f32 output uses the same strided reduction
@@ -77,33 +119,107 @@ __global__ void rms_norm_q8_kernel(const float* x, const float* __restrict__ wei
     for (int base = warp * 4; base < units; base += warps * 4) {
         const int unit = base + subgroup;
         const int safe_unit = unit < units ? unit : units - 1;
-        const int unit_base = safe_unit * kQ8BlockValues;
-        const int index = unit_base + lane_in_block * 4;
+        const int index = safe_unit * kQ8BlockValues + lane_in_block * 4;
         const float4 xv = *reinterpret_cast<const float4*>(row_x + index);
         const float4 wv = *reinterpret_cast<const float4*>(weight + index);
-        const float4 normalized = {xv.x * scale * wv.x, xv.y * scale * wv.y,
-                                   xv.z * scale * wv.z, xv.w * scale * wv.w};
-        if (unit < units) {
-            *reinterpret_cast<float4*>(row_out + index) = normalized;
+        write_normalized_unit(xv, wv, scale, index, safe_unit, lane_in_block,
+                              unit < units, row_out, row_q8, row_scales);
+    }
+}
+
+// Decode-width fused producer: rows == 1 would run the kernel above on a single
+// SM, so such rows are split into kRmsMaxThreads-value segments and launched as
+// one 256-thread block per segment (up to kRmsSplitBlocks of them, strided for
+// wider rows). Every block recomputes the exact 1024-thread scale of the
+// single-block launch: four consecutive virtual threads per thread, one float4
+// load per segment in the same increasing-index order as block_sum_sq, then
+// block_sum's warp butterfly replayed straight from the registers (its three
+// inter-thread steps are width-8 shuffles within the eight-lane group that
+// holds each virtual warp, its two intra-thread steps are plain adds) and the
+// same final butterfly. The RMS scale is therefore bitwise identical. Each
+// block reads the whole row (the reduction needs every value) but reads the
+// weights of and writes only its own segments; thread u holds elements
+// 4u..4u+3 of a segment, which is exactly the eight-lane unit mapping, so the
+// outputs stay disjoint and every bitwise contract of the single-block path is
+// preserved. The weight pointer is left non-restrict so its prefetch stays
+// before the reduction barrier instead of being rescheduled after it, where the
+// load latency would be exposed.
+__global__ void rms_norm_q8_split_kernel(const float* x, const float* weight,
+                                         int size, float eps, float* out,
+                                         int8_t* __restrict__ q8,
+                                         float* __restrict__ scales) {
+    constexpr int kVirtualThreads = kRmsMaxThreads;
+    const int thread = static_cast<int>(threadIdx.x);
+    const int lane = thread & 31;
+    const int lane_base = thread * 4;
+    __shared__ float warp_sums[kVirtualThreads / 32];
+    // Four consecutive virtual threads per thread, one float4 per 1024-value
+    // segment, and four independent accumulators. The five-segment wide row is
+    // the deployed shape, so the 5-wide unroll keeps every segment load in
+    // flight and the pass costs one memory latency; each accumulator sees its
+    // virtual thread's values in the increasing-index order block_sum_sq adds
+    // them.
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    float s2 = 0.0f;
+    float s3 = 0.0f;
+#pragma unroll 5
+    for (int i = lane_base; i < size; i += kVirtualThreads) {
+        const float4 xv = *reinterpret_cast<const float4*>(x + i);
+        s0 += xv.x * xv.x;
+        s1 += xv.y * xv.y;
+        s2 += xv.z * xv.z;
+        s3 += xv.w * xv.w;
+    }
+    // This block's first segment loads while the reduction runs.
+    const int segments = size / kVirtualThreads;
+    const int stride = static_cast<int>(gridDim.x);
+    const int first_segment = static_cast<int>(blockIdx.x);
+    const int first_index = first_segment * kVirtualThreads + lane_base;
+    const float4 first_x = *reinterpret_cast<const float4*>(x + first_index);
+    const float4 first_w = *reinterpret_cast<const float4*>(weight + first_index);
+    // block_sum's warp butterfly for the virtual warp held by this eight-lane
+    // group: offsets 16, 8 and 4 pair the group's threads, offsets 2 and 1 pair
+    // the thread's own four values; lane 0's result is selected below.
+    float a0 = s0 + __shfl_xor_sync(0xffffffffu, s0, 4, 8);
+    float a1 = s1 + __shfl_xor_sync(0xffffffffu, s1, 4, 8);
+    float a2 = s2 + __shfl_xor_sync(0xffffffffu, s2, 4, 8);
+    float a3 = s3 + __shfl_xor_sync(0xffffffffu, s3, 4, 8);
+    float b0 = a0 + __shfl_xor_sync(0xffffffffu, a0, 2, 8);
+    float b1 = a1 + __shfl_xor_sync(0xffffffffu, a1, 2, 8);
+    float b2 = a2 + __shfl_xor_sync(0xffffffffu, a2, 2, 8);
+    float b3 = a3 + __shfl_xor_sync(0xffffffffu, a3, 2, 8);
+    float c0 = b0 + __shfl_xor_sync(0xffffffffu, b0, 1, 8);
+    float c1 = b1 + __shfl_xor_sync(0xffffffffu, b1, 1, 8);
+    float c2 = b2 + __shfl_xor_sync(0xffffffffu, b2, 1, 8);
+    float c3 = b3 + __shfl_xor_sync(0xffffffffu, b3, 1, 8);
+    if ((thread & 7) == 0) {
+        warp_sums[thread >> 3] = (c0 + c2) + (c1 + c3);
+    }
+    __syncthreads();
+    // Every warp replays block_sum's final butterfly; its lane-0 result is the
+    // same in all of them, so the scale needs one barrier and no broadcast
+    // through shared memory.
+    const float total = warp_sum(warp_sums[lane]);
+    const float scale = rsqrtf(__shfl_sync(0xffffffffu, total, 0) /
+                               static_cast<float>(size) + eps);
+    const int unit_in_segment = thread >> 3;
+    const int lane_in_block = thread & 7;
+    for (int segment = first_segment; segment < segments; segment += stride) {
+        const int index = segment * kVirtualThreads + lane_base;
+        float4 xv;
+        float4 wv;
+        if (segment == first_segment) {
+            xv = first_x;
+            wv = first_w;
+        } else {
+            xv = *reinterpret_cast<const float4*>(x + index);
+            wv = *reinterpret_cast<const float4*>(weight + index);
         }
-        float max_abs = fmaxf(fmaxf(fabsf(normalized.x), fabsf(normalized.y)),
-                              fmaxf(fabsf(normalized.z), fabsf(normalized.w)));
-#pragma unroll
-        for (int offset = 4; offset > 0; offset >>= 1) {
-            max_abs = fmaxf(max_abs,
-                            __shfl_xor_sync(0xffffffffu, max_abs, offset, 8));
-        }
-        const float qscale = q8_scale(max_abs);
-        const float inv = q8_inv_scale(qscale);
-        const int packed = (q8_value(normalized.x, inv) & 0xFF) |
-                           ((q8_value(normalized.y, inv) & 0xFF) << 8) |
-                           ((q8_value(normalized.z, inv) & 0xFF) << 16) |
-                           ((q8_value(normalized.w, inv) & 0xFF) << 24);
-        if (unit < units) {
-            *reinterpret_cast<int*>(row_q8 + unit_base +
-                                    q8_group_offset(lane_in_block)) = packed;
-            if (lane_in_block == 0) row_scales[safe_unit] = qscale;
-        }
+        const int unit = segment * (kVirtualThreads / kQ8BlockValues) +
+                         unit_in_segment;
+        write_normalized_unit(xv, wv, scale, index, unit, lane_in_block, true,
+                              out, q8, scales);
     }
 }
 }  // namespace
@@ -155,8 +271,17 @@ Status rms_norm_q4(const float* x, const float* weight, int rows, int size, floa
     if (!ensure_q8_workspace(static_cast<std::size_t>(rows) * size)) {
         return Status::Error;
     }
-    rms_norm_q8_kernel<<<rows, warp_threads<kRmsMaxThreads>(size)>>>(
-        x, weight, size, eps, out, q8_workspace.values, q8_workspace.scales);
+    // The split producer replays the 1024-thread reduction, so it only covers
+    // widths that the single-block launch runs with 1024 threads.
+    if (rows == 1 && size % kRmsMaxThreads == 0) {
+        const int segments = size / kRmsMaxThreads;
+        const int blocks = segments < kRmsSplitBlocks ? segments : kRmsSplitBlocks;
+        rms_norm_q8_split_kernel<<<blocks, kRmsSplitThreads>>>(
+            x, weight, size, eps, out, q8_workspace.values, q8_workspace.scales);
+    } else {
+        rms_norm_q8_kernel<<<rows, warp_threads<kRmsMaxThreads>(size)>>>(
+            x, weight, size, eps, out, q8_workspace.values, q8_workspace.scales);
+    }
     const Status status = finish_launch();
     if (status == Status::Ok) *activation = {rows, size, advance_q8_generation()};
     return status;

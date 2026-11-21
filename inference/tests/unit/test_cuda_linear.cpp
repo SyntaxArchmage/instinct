@@ -253,8 +253,10 @@ void check_rms_norm_q4() {
         static_cast<std::size_t>(kFullTileOutDim) * size);
     const auto norm_weight = instinct::test::pattern(
         static_cast<std::size_t>(size), 3, 1, 5);
-    // The fused producer's row mapping at decode and at the deployed prefill
-    // chunk; rows=128 with out_dim 512 takes the Rows=4 full tile.
+    // The fused producer's row mapping at decode (the multi-block split
+    // producer), a plain multi-row launch and the deployed prefill chunk;
+    // rows=128 with out_dim 512 takes the Rows=4 full tile.
+    check_rms_norm_q4_rows(weight, norm_weight, 1);
     check_rms_norm_q4_rows(weight, norm_weight, 2);
     check_rms_norm_q4_rows(weight, norm_weight, kPrefillChunk);
 }
