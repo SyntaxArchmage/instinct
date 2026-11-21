@@ -146,23 +146,16 @@ kc::Status gdn_project(const Config& config, const DeviceGdnWeights& weights,
                                        config.rms_epsilon, normed,
                                        q4_shared ? &q4 : nullptr);
     if (status == kc::Status::Ok) {
-        status = kc::linear(weights.wqkv.data(), weights.wqkv.type(), normed, seq,
-                            dims.conv_channels, dims.hidden, qkv,
-                            q4_shared ? &q4 : nullptr);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::linear(weights.z.data(), weights.z.type(), normed, seq,
-                            dims.d_inner, dims.hidden, gated,
-                            q4_shared ? &q4 : nullptr);
-    }
-    if (status == kc::Status::Ok) {
-        // beta and alpha share the activation and shape, so both matrices ride
-        // one launch (the pair matches the separate calls bitwise).
+        // wqkv, z and the beta/alpha pair share `normed`; the entry fuses the
+        // three into one decode-width launch and stays their exact drop-in for
+        // every other width and type.
         const float* dt_bias = static_cast<const float*>(weights.dt_bias.data());
         const float* a = static_cast<const float*>(weights.a.data());
-        status = kc::linear_sigmoid_softplus_pair(
-            weights.beta.data(), weights.alpha.data(), weights.beta.type(), normed,
-            seq, dims.n_v_heads, dims.hidden, dt_bias, a, beta, alpha,
+        status = kc::linear_q4_pair_narrow_pair(
+            weights.wqkv.data(), weights.z.data(), weights.beta.data(),
+            weights.alpha.data(), weights.wqkv.type(), weights.z.type(),
+            weights.beta.type(), normed, seq, dims.conv_channels, dims.d_inner,
+            dims.n_v_heads, dims.hidden, dt_bias, a, qkv, gated, beta, alpha,
             q4_shared ? &q4 : nullptr);
     }
     return defer.finish(status);

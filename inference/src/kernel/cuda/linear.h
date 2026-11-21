@@ -138,4 +138,28 @@ Status linear_softplus_affine(const void* weight, std::int32_t w_type, const flo
                               int seq, int out_dim, int in_dim, const float* bias,
                               const float* scale, float* y,
                               const Q4Activation* prepared = nullptr);
+
+// One decode-width launch for two plain Q4_0 projections of different out_dim
+// plus the narrow F32 sigmoid/softplus pair over one activation:
+//   wide_y     = wide_weight * x,
+//   second_y   = second_weight * x,
+//   sigmoid_y  = sigmoid(sigmoid_weight * x),
+//   softplus_y = softplus(softplus_weight * x + bias) * scale.
+// The narrow rows ride the head of the grid, where their latency-limited
+// blocks hide under the wide Q4_0 stream; each Q4_0 warp serves row o of both
+// matrices from one activation load. The route is seq == 1 with two Q4_0 wide
+// matrices, second_out_dim <= wide_out_dim, an F32 narrow pair on the narrow
+// lane path, a 32-aligned in_dim and a live prepared handle (a null handle
+// quantizes the row once). Every output is then bitwise with the calls this
+// replaces -- linear() twice and linear_sigmoid_softplus_pair() -- and every
+// other width, shape and type keeps those three dispatches byte for byte,
+// including their stale-handle and unsupported-type errors.
+Status linear_q4_pair_narrow_pair(
+    const void* wide_weight, const void* second_weight,
+    const void* sigmoid_weight, const void* softplus_weight,
+    std::int32_t wide_type, std::int32_t second_type, std::int32_t narrow_type,
+    const float* x, int seq, int wide_out_dim, int second_out_dim,
+    int narrow_out_dim, int in_dim, const float* bias, const float* scale,
+    float* wide_y, float* second_y, float* sigmoid_y, float* softplus_y,
+    const Q4Activation* prepared = nullptr);
 }  // namespace instinct::kernel::cuda
