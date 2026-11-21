@@ -553,6 +553,15 @@ promote/rollback 状态机仍未实现；`record_run.py` 不 build、不测性�
   不含两侧单请求 prefill 的 ~2.5× 差距，所以跨引擎的裸 req/s 比（~47%）不能读成
   调度收益。未决：speedup 的阈值、以及 llama 侧同一 burst 的波动是 slot 争用还是
   测量噪声，需要重复与 `-np` 扫描才能回答。
+- **2026-11-21 readout（HEAD `cbe2b29`，Qwen3.8-27B Q4_0，GPU 1，cold
+  process）**：standard tier 中位数 prefill **1602.5/1813.9/1588.2/670.8 t/s**、
+  decode **73.80/72.18/70.42/57.08 t/s**（ctx-128/1024/4096/32768），gate pass、
+  score 2.9920、parity ok。GDN prologue 的 wqkv+z+beta/alpha 在 seq=1 合并为
+  一次 launch（`cbe2b29`）；相对 `c5ea7c6` 的 1612.7/1821.6/1590.5/671.2，
+  prefill 在噪声内持平，decode 分别 +0.9%/+0.6%/+0.9%/+0.5%。round 的 verify
+  先只提交了 CSV（`b0371f7`）；README 由 `bench.py report --readme` 从同一批
+  clean run 重生成后补提交。run 在
+  `benchmark/results/readout/20261121T091552Z-cbe2b29ab042-eb83c7/run.json`。
 - **2026-11-21 readout（HEAD `c5ea7c6`，Qwen3.8-27B Q4_0，GPU 1，cold
   process）**：standard tier 中位数 prefill **1612.7/1821.6/1590.5/671.2 t/s**、
   decode **73.1/71.8/69.8/56.8 t/s**（ctx-128/1024/4096/32768），gate pass、
