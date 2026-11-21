@@ -55,6 +55,58 @@ __global__ void rms_norm_kernel(const float* x, const float* __restrict__ weight
         }
     }
 }
+
+// Decode-width gate-norm epilogue that also fills the q8 workspace for the row
+// it writes. The host gate admits only widths that are a whole number of
+// 32-value blocks and no wider than kRmsMaxThreads, so every lane is active and
+// a warp's 32 values are exactly one q8 block. The f32 row uses the same
+// expression as rms_norm_kernel's lane path, and the fill quantizes that
+// register value, so it is bitwise with quantize_q8_rows over the written row:
+// the warp's zero-seeded fmax tree finds the same block max as the eight-lane
+// tree (fmax is exact and drops NaN, so an all-NaN block still collapses to
+// scale 0), each lane stores its int8 byte at the lane-major offset the dp4a
+// tiles read (q8_workspace.cuh), lane 0 writes the block scale, and the warp's
+// integer reduction is the exact block sum the min-term plane carries.
+__global__ void rms_norm_silu_mul_q8_kernel(
+    const float* x, const float* __restrict__ weight, const float* gate, int size,
+    float eps, float* out, int8_t* __restrict__ q8, float* __restrict__ scales,
+    float2* __restrict__ terms) {
+    const int row = static_cast<int>(blockIdx.x);
+    const float* row_x = x + static_cast<std::size_t>(row) * size;
+    float* row_out = out + static_cast<std::size_t>(row) * size;
+    const int lane = static_cast<int>(threadIdx.x);
+    const float value = row_x[lane];
+    const float gate_value = silu_value(gate[row * size + lane]);
+    const float scale =
+        rsqrtf(block_sum(value * value) / static_cast<float>(size) + eps);
+    const float result = value * scale * weight[lane] * gate_value;
+    row_out[lane] = result;
+    // The row's blocks are its warps in canonical value order, and byte
+    // q8_group_offset(g) + j of a block holds canonical value 4g + j.
+    const int block_lane = lane % kQ8BlockValues;
+    float max_abs = fmaxf(0.0f, fabsf(result));
+#pragma unroll
+    for (int offset = kQ8BlockValues / 2; offset > 0; offset >>= 1) {
+        max_abs = fmaxf(max_abs, __shfl_xor_sync(0xffffffffu, max_abs, offset));
+    }
+    const float qscale = q8_scale(max_abs);
+    const int8_t quantized = q8_value(result, q8_inv_scale(qscale));
+    const std::size_t q8_base = static_cast<std::size_t>(row) * size +
+                                static_cast<std::size_t>(lane - block_lane);
+    q8[q8_base + q8_group_offset(block_lane >> 2) + (block_lane & 3)] = quantized;
+    int sum = quantized;
+#pragma unroll
+    for (int offset = kQ8BlockValues / 2; offset > 0; offset >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
+    if (block_lane == 0) {
+        const int block_index = row * (size / kQ8BlockValues) +
+                                lane / kQ8BlockValues;
+        scales[block_index] = qscale;
+        terms[block_index] = make_float2(qscale, static_cast<float>(sum));
+    }
+}
+
 // Normalizes one 4-value unit by the row scale, emits its f32 values, and
 // quantizes the unit's eight-lane group into the lane-major q8 layout
 // (q8_workspace.cuh) while the f32 row keeps the canonical order. The max tree
@@ -252,6 +304,34 @@ Status rms_norm_strided(const float* x, const float* weight, int rows, int size,
 Status rms_norm_silu_mul(const float* x, const float* weight, const float* gate,
                          int rows, int size, float eps, float* out) {
     return launch_rms_norm<true>(x, weight, gate, rows, size, size, size, eps, out);
+}
+
+bool rms_norm_silu_mul_q8_supported(int rows, int size) {
+    // The fill's warp trees assume every lane of the row is active and 32
+    // values per warp, so the width must be whole q8 blocks within the
+    // one-value-per-lane launch.
+    return rows > 0 && size > 0 && size % kQ8BlockValues == 0 &&
+           size <= kRmsMaxThreads;
+}
+
+Status rms_norm_silu_mul_q8(const float* x, const float* weight, const float* gate,
+                            int rows, int size, float eps, float* out,
+                            std::uint64_t* generation) {
+    if (generation == nullptr || x == nullptr || weight == nullptr ||
+        gate == nullptr || out == nullptr ||
+        !rms_norm_silu_mul_q8_supported(rows, size)) {
+        return Status::Error;
+    }
+    if (!ensure_q8_workspace(static_cast<std::size_t>(rows) * size)) {
+        return Status::Error;
+    }
+    // The pointers are taken after the ensure: a growing workspace moves them.
+    rms_norm_silu_mul_q8_kernel<<<rows, size>>>(
+        x, weight, gate, size, eps, out, q8_workspace.values, q8_workspace.scales,
+        q8_workspace.min_terms);
+    const Status status = finish_launch();
+    if (status == Status::Ok) *generation = advance_q8_generation();
+    return status;
 }
 
 Status rms_norm(const float* x, const float* weight, int rows, int size, float eps,

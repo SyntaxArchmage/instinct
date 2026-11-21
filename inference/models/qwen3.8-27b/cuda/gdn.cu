@@ -13,6 +13,7 @@
 #include "kernel/cuda/launch.cuh"
 
 #include <cstddef>
+#include <cstdint>
 #include <utility>
 
 namespace instinct::models::qwen38::cuda {
@@ -164,7 +165,9 @@ kc::Status gdn_project(const Config& config, const DeviceGdnWeights& weights,
 kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
                     const float* qkv, const float* gated, const float* beta,
                     const float* alpha, int seq, int past, DeviceGdnState* state,
-                    DeviceGdnWorkspace* workspace, float* o) {
+                    DeviceGdnWorkspace* workspace, float* o,
+                    kc::Q4Activation* ssm_activation) {
+    if (ssm_activation != nullptr) *ssm_activation = {};
     if (qkv == nullptr || gated == nullptr || beta == nullptr ||
         alpha == nullptr || o == nullptr || state == nullptr ||
         workspace == nullptr || seq <= 0 || past < 0) {
@@ -212,9 +215,29 @@ kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
             dims.conv_channels, dims.d_inner, o);
     }
     if (status == kc::Status::Ok) {
-        status = kc::rms_norm_silu_mul(
-            o, static_cast<const float*>(weights.ssm_norm.data()), gated,
-            seq * dims.n_v_heads, dims.head_v_dim, config.rms_epsilon, o);
+        // Decode width: the gate-norm epilogue also fills the q8 workspace for
+        // the ssm_out row it writes, so the Q5_K projection below consumes it
+        // as a prepared activation instead of quantizing the row again. Every
+        // other width (and a caller that does not ask for the handle) keeps the
+        // plain epilogue.
+        const float* ssm_norm = static_cast<const float*>(weights.ssm_norm.data());
+        const int rows = seq * dims.n_v_heads;
+        if (ssm_activation != nullptr && seq == 1 &&
+            kc::rms_norm_silu_mul_q8_supported(rows, dims.head_v_dim)) {
+            std::uint64_t generation = 0;
+            status = kc::rms_norm_silu_mul_q8(o, ssm_norm, gated, rows,
+                                              dims.head_v_dim, config.rms_epsilon,
+                                              o, &generation);
+            if (status == kc::Status::Ok) {
+                ssm_activation->seq = 1;
+                ssm_activation->in_dim = dims.d_inner;
+                ssm_activation->generation = generation;
+                ssm_activation->with_terms = true;
+            }
+        } else {
+            status = kc::rms_norm_silu_mul(o, ssm_norm, gated, rows,
+                                           dims.head_v_dim, config.rms_epsilon, o);
+        }
     }
     return defer.finish(status);
 }
@@ -278,7 +301,8 @@ kc::Status gdn_core_batch(const Config& config, const DeviceGdnWeights& weights,
 }
 
 kc::Status gdn_out(const Config& config, const DeviceGdnWeights& weights,
-                   const float* o, int seq, const float* x, float* out) {
+                   const float* o, int seq, const float* x, float* out,
+                   const kc::Q4Activation* ssm_activation) {
     if (o == nullptr || x == nullptr || out == nullptr || seq <= 0) {
         return kc::Status::Error;
     }
@@ -286,9 +310,15 @@ kc::Status gdn_out(const Config& config, const DeviceGdnWeights& weights,
     if (!shape) return kc::Status::Error;
     const GdnStateShape& dims = *shape;
     kc::DeferSync defer;
-    const kc::Status status =
-        kc::linear_residual(weights.ssm_out.data(), weights.ssm_out.type(), o, seq,
-                            dims.hidden, dims.d_inner, x, out);
+    // A zero handle means the epilogue did not fill the workspace; hand null so
+    // the projection quantizes the row itself.
+    const kc::Q4Activation* prepared =
+        ssm_activation != nullptr && ssm_activation->generation != 0
+            ? ssm_activation
+            : nullptr;
+    const kc::Status status = kc::linear_residual(
+        weights.ssm_out.data(), weights.ssm_out.type(), o, seq, dims.hidden,
+        dims.d_inner, x, out, nullptr, prepared);
     return defer.finish(status);
 }
 
@@ -306,9 +336,10 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
     const float* beta = static_cast<const float*>(workspace->beta.data());
     const float* alpha = static_cast<const float*>(workspace->alpha.data());
     float* o = static_cast<float*>(workspace->o.data());
+    kc::Q4Activation ssm_activation;
     status = gdn_core(config, weights, qkv, gated, beta, alpha, seq, past, state,
-                      workspace, o);
+                      workspace, o, &ssm_activation);
     if (status != kc::Status::Ok) return status;
-    return gdn_out(config, weights, o, seq, x, out);
+    return gdn_out(config, weights, o, seq, x, out, &ssm_activation);
 }
 }  // namespace instinct::models::qwen38::cuda

@@ -60,8 +60,11 @@ bool quantize_activation_q8(const float* x, int seq, int in_dim);
 // read as float4 (in_dim multiple of 32 keeps them 16-byte aligned for
 // cudaMalloc-backed storage); y is written element-wise.
 // Large seq values are split across launches internally. `prepared` optionally
-// names a Q4_0/Q4_1 activation quantized by rms_norm_q4; it is used for
-// Q4_0 and Q4_1 weights and must match seq/in_dim.
+// names an activation already quantized into the q8 workspace by rms_norm_q4
+// (values and scales) or rms_norm_silu_mul_q8 (values, scales and the min-term
+// plane); it is used for Q4_0/Q4_1 weights and for Q5_K when the handle's
+// with_terms bit says the min-term plane is part of the fill, and must match
+// seq/in_dim.
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
               int out_dim, int in_dim, float* y,
               const Q4Activation* prepared = nullptr);
@@ -103,11 +106,14 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
 // saves a separate residual_add launch and pass over y in the block chains.
 // `prepared_f16` optionally names an f16 activation written by a fused
 // linear_gate_up call; a live, shape-matching handle replaces x's quantize +
-// stage, and any other handle is ignored (x is staged as usual).
+// stage, and any other handle is ignored (x is staged as usual). `prepared`
+// optionally names a q8 activation from rms_norm_q4 or rms_norm_silu_mul_q8
+// under the same reuse rules as linear().
 Status linear_residual(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim, const float* residual,
                        float* y,
-                       const F16Activation* prepared_f16 = nullptr);
+                       const F16Activation* prepared_f16 = nullptr,
+                       const Q4Activation* prepared = nullptr);
 
 // Fused epilogue: y = (weight * x) * silu(gate), with gate [seq, out_dim].
 // y may alias gate but not x.

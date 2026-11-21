@@ -1185,7 +1185,8 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
     // token's linear result is independent of how many tokens share the launch.
     // A prepared Q4Activation handle stays valid across these fills only while
     // the caller keeps feeding the same activation (the model's projection
-    // blocks do); a different activation must refill through rms_norm_q4.
+    // blocks do); a different activation must refill through rms_norm_q4 or
+    // rms_norm_silu_mul_q8.
     constexpr bool kQuantized = kQ8Dp4a<Unit>;
     for (int begin = 0; begin < seq; begin += kMaxSeqChunk) {
         const int count = std::min(kMaxSeqChunk, seq - begin);
@@ -1412,8 +1413,11 @@ Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
                                                     epilogue, y,
                                                     prepared != nullptr));
         case kTypeQ5_K:
-            return to_status(launch_warp<Q5_KBlock>(weight, x, seq, out_dim, in_dim,
-                                                    epilogue, y));
+            // Only the min-term-aware producer fills the plane this tile reads;
+            // a values-only handle falls back to the in-call quantization.
+            return to_status(launch_warp<Q5_KBlock>(
+                weight, x, seq, out_dim, in_dim, epilogue, y,
+                prepared != nullptr && prepared->with_terms));
         case kTypeQ6_K:
             return to_status(launch_warp<Q6_KBlock>(weight, x, seq, out_dim, in_dim,
                                                     epilogue, y));
@@ -1639,13 +1643,14 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
 
 Status linear_residual(const void* weight, std::int32_t w_type, const float* x,
                        int seq, int out_dim, int in_dim, const float* residual,
-                       float* y, const F16Activation* prepared_f16) {
+                       float* y, const F16Activation* prepared_f16,
+                       const Q4Activation* prepared) {
     if (!valid_linear_args(weight, x, y, seq, out_dim, in_dim)) {
         return Status::Error;
     }
     return dispatch_linear(weight, w_type, x, seq, out_dim, in_dim,
                            {Epilogue::Residual, residual, nullptr, nullptr}, y,
-                           nullptr, prepared_f16);
+                           prepared, prepared_f16);
 }
 
 Status linear_silu_mul(const void* weight, std::int32_t w_type, const float* x,

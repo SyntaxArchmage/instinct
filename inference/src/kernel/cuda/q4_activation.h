@@ -10,5 +10,10 @@ struct Q4Activation {
     int seq = 0;
     int in_dim = 0;
     std::uint64_t generation = 0;
+    // True when the producer also filled the block min-term plane (the exact
+    // int8 block sum next to the block scale). Only rms_norm_silu_mul_q8 sets
+    // it; a values-only producer leaves it false so a Q5_K tile can never read
+    // a min-term plane that belongs to an older fill.
+    bool with_terms = false;
 };
 }  // namespace instinct::kernel::cuda

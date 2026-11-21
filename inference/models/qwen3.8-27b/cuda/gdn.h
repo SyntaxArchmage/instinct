@@ -3,6 +3,7 @@
 #include "qwen3.8-27b/config.h"
 #include "qwen3.8-27b/gdn.h"
 
+#include "kernel/cuda/q4_activation.h"
 #include "kernel/cuda/status.h"
 #include "runtime/cuda/device_buffer.h"
 #include "runtime/cuda/device_matrix.h"
@@ -64,10 +65,13 @@ instinct::kernel::cuda::Status gdn_project(
 
 // Per-sequence recurrent core: conv1d + scan + ssm norm. Reads the projection
 // rows (which may live in a batch workspace) and writes `o` [seq * d_inner].
+// `ssm_activation` optionally receives the q8 handle of `o` when the
+// decode-width epilogue filled it; a zero handle means gdn_out must quantize.
 instinct::kernel::cuda::Status gdn_core(
     const Config& config, const DeviceGdnWeights& weights, const float* qkv,
     const float* gated, const float* beta, const float* alpha, int seq,
-    int past, DeviceGdnState* state, DeviceGdnWorkspace* workspace, float* o);
+    int past, DeviceGdnState* state, DeviceGdnWorkspace* workspace, float* o,
+    instinct::kernel::cuda::Q4Activation* ssm_activation = nullptr);
 
 // Group core: the conv/scan still run per sequence (their window/recurrent
 // state is per sequence), but L2-norm and gated RMS run once over the batch
@@ -79,9 +83,12 @@ instinct::kernel::cuda::Status gdn_core_batch(
     const int* pasts, int batch);
 
 // Output projection + residual: [seq, d_inner] -> [seq, hidden], adding x.
+// `ssm_activation` optionally names the q8 fill gdn_core made for `o`; it is
+// consumed only when live and its min-term plane is part of that fill.
 instinct::kernel::cuda::Status gdn_out(
     const Config& config, const DeviceGdnWeights& weights, const float* o,
-    int seq, const float* x, float* out);
+    int seq, const float* x, float* out,
+    const instinct::kernel::cuda::Q4Activation* ssm_activation = nullptr);
 
 // x/out are device [seq, hidden]; out may alias x. `past` continues the conv
 // ring and must match the number of tokens already in state. Synchronous.
