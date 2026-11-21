@@ -197,18 +197,14 @@ kc::Status attention_project(const Config& config,
                                        config.rms_epsilon, normed,
                                        q4_shared ? &q4 : nullptr);
     if (status == kc::Status::Ok) {
-        status = kc::linear(weights.wq.data(), weights.wq.type(), normed, seq,
-                            2 * dims.q_dim, dims.hidden, qg,
-                            q4_shared ? &q4 : nullptr);
-    }
-    if (status == kc::Status::Ok) {
-        // wk and wv share one shape and one prepared activation, so the pair
-        // entry issues a single launch for both (two dispatches if the types
-        // differ or the path does not fuse).
-        status = kc::linear_pair(weights.wk.data(), weights.wv.data(),
-                                 weights.wk.type(), weights.wv.type(), normed, seq,
-                                 dims.kv_dim, dims.hidden, k, v,
-                                 q4_shared ? &q4 : nullptr);
+        // wq, wk and wv share `normed`; the entry fuses the three Q4_0 rows
+        // into one decode-width launch and stays their exact drop-in for every
+        // other width, type and handle state.
+        status = kc::linear_q4_triple(
+            weights.wq.data(), weights.wk.data(), weights.wv.data(),
+            weights.wq.type(), weights.wk.type(), weights.wv.type(), normed, seq,
+            2 * dims.q_dim, dims.kv_dim, dims.kv_dim, dims.hidden, qg, k, v,
+            q4_shared ? &q4 : nullptr);
     }
     return defer.finish(status);
 }

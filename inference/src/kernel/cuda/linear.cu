@@ -975,6 +975,78 @@ void launch_q4_pair_narrow_pair(
             second_y, sigmoid_y, softplus_y);
 }
 
+// Three plain Q4_0 matrices over one prepared q8 activation at the one-token
+// decode width: one row per warp of one matrix, the first matrix's row blocks
+// then the second's then the third's. Every block then owns the same number of
+// rows and takes the same time, so the whole grid packs into uniform waves;
+// each row runs q4_row_dp4a, the single-row tile's body, so all three outputs
+// are bitwise with the calls this launch replaces.
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmDecode)
+    linear_q4_triple_kernel(const std::uint8_t* __restrict__ first_weight,
+                            const std::uint8_t* __restrict__ second_weight,
+                            const std::uint8_t* __restrict__ third_weight,
+                            const int8_t* __restrict__ xq,
+                            const float* __restrict__ xscale, int first_out,
+                            int second_out, int third_out, int in_dim,
+                            float* __restrict__ first_y,
+                            float* __restrict__ second_y,
+                            float* __restrict__ third_y) {
+    const int block = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int units = in_dim / Q4_0Block::kSize;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(units) * Q4_0Block::kBytes;
+    const int first_blocks =
+        (first_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
+    if (block < first_blocks) {
+        const int o = block * kWarpRowsPerBlock + warp;
+        if (o < first_out) {
+            q4_row_dp4a(first_weight + static_cast<std::size_t>(o) * row_bytes,
+                        xq, xscale, units, lane, first_y, o);
+        }
+        return;
+    }
+    const int second_blocks =
+        (second_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
+    if (block < first_blocks + second_blocks) {
+        const int o = (block - first_blocks) * kWarpRowsPerBlock + warp;
+        if (o < second_out) {
+            q4_row_dp4a(second_weight + static_cast<std::size_t>(o) * row_bytes,
+                        xq, xscale, units, lane, second_y, o);
+        }
+        return;
+    }
+    const int o =
+        (block - first_blocks - second_blocks) * kWarpRowsPerBlock + warp;
+    if (o < third_out) {
+        q4_row_dp4a(third_weight + static_cast<std::size_t>(o) * row_bytes, xq,
+                    xscale, units, lane, third_y, o);
+    }
+}
+
+// The grid heads with one row block per kWarpRowsPerBlock rows of the first
+// matrix, then the second's, then the third's.
+void launch_q4_triple(const void* first_weight, const void* second_weight,
+                      const void* third_weight, const int8_t* xq,
+                      const float* xscale, int first_out, int second_out,
+                      int third_out, int in_dim, float* first_y, float* second_y,
+                      float* third_y) {
+    const int first_blocks =
+        (first_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
+    const int second_blocks =
+        (second_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
+    const int third_blocks =
+        (third_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
+    linear_q4_triple_kernel
+        <<<static_cast<unsigned>(first_blocks + second_blocks + third_blocks),
+           kThreadsPerBlock>>>(
+            static_cast<const std::uint8_t*>(first_weight),
+            static_cast<const std::uint8_t*>(second_weight),
+            static_cast<const std::uint8_t*>(third_weight), xq, xscale, first_out,
+            second_out, third_out, in_dim, first_y, second_y, third_y);
+}
+
 template <typename Unit, int Tokens, int Rows = 1>
 void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
                  int in_dim, EpilogueArgs epilogue, float* y) {
@@ -1641,5 +1713,60 @@ Status linear_q4_pair_narrow_pair(
     return linear_sigmoid_softplus_pair(
         sigmoid_weight, softplus_weight, narrow_type, x, seq, narrow_out_dim,
         in_dim, bias, scale, sigmoid_y, softplus_y, prepared);
+}
+
+Status linear_q4_triple(
+    const void* first_weight, const void* second_weight, const void* third_weight,
+    std::int32_t first_type, std::int32_t second_type, std::int32_t third_type,
+    const float* x, int seq, int first_out_dim, int second_out_dim,
+    int third_out_dim, int in_dim, float* first_y, float* second_y, float* third_y,
+    const Q4Activation* prepared) {
+    if (first_weight == nullptr || second_weight == nullptr ||
+        third_weight == nullptr || x == nullptr || first_y == nullptr ||
+        second_y == nullptr || third_y == nullptr || seq <= 0 ||
+        first_out_dim <= 0 || second_out_dim <= 0 || third_out_dim <= 0 ||
+        in_dim <= 0) {
+        return Status::Error;
+    }
+    // The decode width has no plan row, so the three Q4_0 rows would run the
+    // single-row dp4a tile in two launches: the first projection and the
+    // fused pair. One launch serves all three. Every other width, type and
+    // handle state keeps those two dispatches byte for byte, which also rejects
+    // a stale handle, so the fused route only takes a live one.
+    if (seq == 1 && first_type == kTypeQ4_0 && second_type == kTypeQ4_0 &&
+        third_type == kTypeQ4_0 && in_dim % Q4_0Block::kSize == 0 &&
+        prepared_is_live(prepared, seq, in_dim)) {
+        if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
+            return Status::Error;
+        }
+        launch_q4_triple(first_weight, second_weight, third_weight,
+                         q8_workspace.values, q8_workspace.scales, first_out_dim,
+                         second_out_dim, third_out_dim, in_dim, first_y, second_y,
+                         third_y);
+        if (cudaGetLastError() != cudaSuccess) return Status::Error;
+        // The fused call serves the three Q4_0 rows; record one per row so the
+        // per-row counters match the dispatches it replaces.
+        plan::note(plan::Arm::Default);
+        plan::note(plan::Arm::Default);
+        plan::note(plan::Arm::Default);
+        return finish_launch();
+    }
+    // Every other call runs the dispatches the model makes, so the entry is
+    // their drop-in (including their stale-handle and unsupported-type errors).
+    // The pair entry takes one shape for both matrices, so dissimilar heights
+    // run three singles instead.
+    Status status = linear(first_weight, first_type, x, seq, first_out_dim, in_dim,
+                           first_y, prepared);
+    if (status != Status::Ok) return status;
+    if (second_out_dim == third_out_dim) {
+        return linear_pair(second_weight, third_weight, second_type, third_type,
+                           x, seq, second_out_dim, in_dim, second_y, third_y,
+                           prepared);
+    }
+    status = linear(second_weight, second_type, x, seq, second_out_dim, in_dim,
+                    second_y, prepared);
+    if (status != Status::Ok) return status;
+    return linear(third_weight, third_type, x, seq, third_out_dim, in_dim, third_y,
+                  prepared);
 }
 }  // namespace instinct::kernel::cuda

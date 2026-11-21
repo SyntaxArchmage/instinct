@@ -1760,6 +1760,266 @@ void check_gdn_prologue_pair() {
     }
 }
 
+// The attention projection prologue: wq (12288x5120) and the wk/wv pair
+// (1024x5120 each) read one activation. The fused entry must be bitwise with
+// linear() + linear_pair() at the deployed decode width, with and without a
+// prepared handle, and every fallback must reproduce those two calls bitwise; a
+// stale handle must be rejected exactly as they reject it.
+void check_q4_triple() {
+    using instinct::kernel::cuda::Status;
+    constexpr int kFirstOut = 12288;  // 2 * q_dim
+    constexpr int kSecondOut = 1024;  // kv_dim
+    constexpr int kThirdOut = 1024;   // kv_dim
+    constexpr int kIn = 5120;         // embedding_length
+    constexpr int kPartial = 60;      // a seq that does not fill an 8-token tile
+    const auto first_weight = instinct::test::q4_0_data(
+        static_cast<std::size_t>(kFirstOut) * kIn);
+    const auto second_weight = instinct::test::q4_0_data(
+        static_cast<std::size_t>(kSecondOut) * kIn, 1);
+    const auto third_weight = instinct::test::q4_0_data(
+        static_cast<std::size_t>(kThirdOut) * kIn, 2);
+    const auto norm = instinct::test::pattern(kIn, 5, 2, 13);
+
+    instinct::test::DeviceBuffer device_first;
+    instinct::test::DeviceBuffer device_second;
+    instinct::test::DeviceBuffer device_third;
+    instinct::test::DeviceBuffer device_norm;
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_normed;
+    instinct::test::DeviceBuffer fused_first;
+    instinct::test::DeviceBuffer fused_second;
+    instinct::test::DeviceBuffer fused_third;
+    instinct::test::DeviceBuffer ref_first;
+    instinct::test::DeviceBuffer ref_second;
+    instinct::test::DeviceBuffer ref_third;
+    const std::size_t first_bytes =
+        static_cast<std::size_t>(kPartial) * kFirstOut * sizeof(float);
+    const std::size_t second_bytes =
+        static_cast<std::size_t>(kPartial) * kSecondOut * sizeof(float);
+    const std::size_t third_bytes =
+        static_cast<std::size_t>(kPartial) * kThirdOut * sizeof(float);
+    const std::size_t x_bytes =
+        static_cast<std::size_t>(kPartial) * kIn * sizeof(float);
+    CHECK(device_first.allocate(first_weight.size()));
+    CHECK(device_first.upload(first_weight.data(), first_weight.size()));
+    CHECK(device_second.allocate(second_weight.size()));
+    CHECK(device_second.upload(second_weight.data(), second_weight.size()));
+    CHECK(device_third.allocate(third_weight.size()));
+    CHECK(device_third.upload(third_weight.data(), third_weight.size()));
+    CHECK(device_norm.allocate(norm.size() * sizeof(float)));
+    CHECK(device_norm.upload(norm.data(), norm.size() * sizeof(float)));
+    CHECK(device_x.allocate(x_bytes));
+    CHECK(device_normed.allocate(x_bytes));
+    CHECK(fused_first.allocate(first_bytes));
+    CHECK(fused_second.allocate(second_bytes));
+    CHECK(fused_third.allocate(third_bytes));
+    CHECK(ref_first.allocate(first_bytes));
+    CHECK(ref_second.allocate(second_bytes));
+    CHECK(ref_third.allocate(third_bytes));
+    const auto* first_ptr = static_cast<const void*>(device_first.data());
+    const auto* second_ptr = static_cast<const void*>(device_second.data());
+    const auto* third_ptr = static_cast<const void*>(device_third.data());
+    const auto* norm_ptr = static_cast<const float*>(device_norm.data());
+    const auto* x_ptr = static_cast<const float*>(device_x.data());
+    auto* normed = static_cast<float*>(device_normed.data());
+    auto* fused_first_ptr = static_cast<float*>(fused_first.data());
+    auto* fused_second_ptr = static_cast<float*>(fused_second.data());
+    auto* fused_third_ptr = static_cast<float*>(fused_third.data());
+    auto* ref_first_ptr = static_cast<float*>(ref_first.data());
+    auto* ref_second_ptr = static_cast<float*>(ref_second.data());
+    auto* ref_third_ptr = static_cast<float*>(ref_third.data());
+
+    auto compare = [&](const char* name, std::size_t first_elems,
+                       std::size_t second_elems, std::size_t third_elems) {
+        auto bitwise = [](instinct::test::DeviceBuffer& left,
+                          instinct::test::DeviceBuffer& right,
+                          std::size_t elements) {
+            std::vector<float> a(elements);
+            std::vector<float> b(elements);
+            CHECK(left.download(a.data(), elements * sizeof(float)));
+            CHECK(right.download(b.data(), elements * sizeof(float)));
+            return std::memcmp(a.data(), b.data(), elements * sizeof(float)) == 0;
+        };
+        const bool first_ok = bitwise(fused_first, ref_first, first_elems);
+        const bool second_ok = bitwise(fused_second, ref_second, second_elems);
+        const bool third_ok = bitwise(fused_third, ref_third, third_elems);
+        std::printf("q4 triple %-14s wq=%s wk=%s wv=%s\n", name,
+                    first_ok ? "bitwise" : "DIFF", second_ok ? "bitwise" : "DIFF",
+                    third_ok ? "bitwise" : "DIFF");
+        CHECK(first_ok);
+        CHECK(second_ok);
+        CHECK(third_ok);
+    };
+    auto compare_seq = [&](const char* name, int seq) {
+        const std::size_t rows = static_cast<std::size_t>(seq);
+        compare(name, rows * kFirstOut, rows * kSecondOut, rows * kThirdOut);
+    };
+    auto run_singles = [&](const float* row_x, int seq, float* first_y,
+                           float* second_y, float* third_y,
+                           const instinct::kernel::cuda::Q4Activation* handle) {
+        CHECK(instinct::kernel::cuda::linear(
+                  first_ptr, instinct::test::kQ4_0, row_x, seq, kFirstOut, kIn,
+                  first_y, handle) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_pair(
+                  second_ptr, third_ptr, instinct::test::kQ4_0,
+                  instinct::test::kQ4_0, row_x, seq, kSecondOut, kIn, second_y,
+                  third_y, handle) == Status::Ok);
+    };
+
+    // (a) The deployed decode call with the prepared activation the model
+    // passes: all three outputs bitwise with the two calls it replaces.
+    const auto decode_x = instinct::test::pattern(kIn);
+    CHECK(device_x.upload(decode_x.data(), decode_x.size() * sizeof(float)));
+    instinct::kernel::cuda::Q4Activation handle;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, 1, kIn, 1e-5f,
+                                              normed, &handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_q4_triple(
+              first_ptr, second_ptr, third_ptr, instinct::test::kQ4_0,
+              instinct::test::kQ4_0, instinct::test::kQ4_0, normed, 1, kFirstOut,
+              kSecondOut, kThirdOut, kIn, fused_first_ptr, fused_second_ptr,
+              fused_third_ptr, &handle) == Status::Ok);
+    run_singles(normed, 1, ref_first_ptr, ref_second_ptr, ref_third_ptr, &handle);
+    compare_seq("prepared", 1);
+
+    // (b) No prepared handle: the in-call quantization must match the singles'
+    // on-the-fly quantization too.
+    CHECK(instinct::kernel::cuda::linear_q4_triple(
+              first_ptr, second_ptr, third_ptr, instinct::test::kQ4_0,
+              instinct::test::kQ4_0, instinct::test::kQ4_0, x_ptr, 1, kFirstOut,
+              kSecondOut, kThirdOut, kIn, fused_first_ptr, fused_second_ptr,
+              fused_third_ptr, nullptr) == Status::Ok);
+    run_singles(x_ptr, 1, ref_first_ptr, ref_second_ptr, ref_third_ptr, nullptr);
+    compare_seq("quantized", 1);
+
+    // (c) A partial prefill width leaves the fused route (seq != 1); the two
+    // dispatches it falls back to must stay bitwise with the singles.
+    const auto partial_x = instinct::test::pattern(
+        static_cast<std::size_t>(kPartial) * kIn, 9, 4, 17);
+    CHECK(device_x.upload(partial_x.data(), partial_x.size() * sizeof(float)));
+    instinct::kernel::cuda::Q4Activation partial_handle;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kPartial, kIn,
+                                              1e-5f, normed,
+                                              &partial_handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_q4_triple(
+              first_ptr, second_ptr, third_ptr, instinct::test::kQ4_0,
+              instinct::test::kQ4_0, instinct::test::kQ4_0, normed, kPartial,
+              kFirstOut, kSecondOut, kThirdOut, kIn, fused_first_ptr,
+              fused_second_ptr, fused_third_ptr,
+              &partial_handle) == Status::Ok);
+    run_singles(normed, kPartial, ref_first_ptr, ref_second_ptr, ref_third_ptr,
+                &partial_handle);
+    compare_seq("partial chunk", kPartial);
+
+    // (d) Non-Q4_0 types (Q5_K) leave the fused route; the fallback reproduces
+    // the singles bitwise (three of them: the two smaller heights differ).
+    constexpr int kFallbackFirst = 512;
+    constexpr int kFallbackSecond = 256;
+    constexpr int kFallbackThird = 384;
+    const auto q5_first = instinct::test::q5_k_data(
+        static_cast<std::size_t>(kFallbackFirst) * kIn);
+    const auto q5_second = instinct::test::q5_k_data(
+        static_cast<std::size_t>(kFallbackSecond) * kIn);
+    const auto q5_third = instinct::test::q5_k_data(
+        static_cast<std::size_t>(kFallbackThird) * kIn);
+    instinct::test::DeviceBuffer device_q5_first;
+    instinct::test::DeviceBuffer device_q5_second;
+    instinct::test::DeviceBuffer device_q5_third;
+    CHECK(device_q5_first.allocate(q5_first.size()));
+    CHECK(device_q5_first.upload(q5_first.data(), q5_first.size()));
+    CHECK(device_q5_second.allocate(q5_second.size()));
+    CHECK(device_q5_second.upload(q5_second.data(), q5_second.size()));
+    CHECK(device_q5_third.allocate(q5_third.size()));
+    CHECK(device_q5_third.upload(q5_third.data(), q5_third.size()));
+    const auto* q5_first_ptr = static_cast<const void*>(device_q5_first.data());
+    const auto* q5_second_ptr = static_cast<const void*>(device_q5_second.data());
+    const auto* q5_third_ptr = static_cast<const void*>(device_q5_third.data());
+    CHECK(instinct::kernel::cuda::linear_q4_triple(
+              q5_first_ptr, q5_second_ptr, q5_third_ptr,
+              instinct::kernel::kTypeQ5_K, instinct::kernel::kTypeQ5_K,
+              instinct::kernel::kTypeQ5_K, normed, 1, kFallbackFirst,
+              kFallbackSecond, kFallbackThird, kIn, fused_first_ptr,
+              fused_second_ptr, fused_third_ptr, nullptr) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              q5_first_ptr, instinct::kernel::kTypeQ5_K, normed, 1,
+              kFallbackFirst, kIn, ref_first_ptr, nullptr) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              q5_second_ptr, instinct::kernel::kTypeQ5_K, normed, 1,
+              kFallbackSecond, kIn, ref_second_ptr, nullptr) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              q5_third_ptr, instinct::kernel::kTypeQ5_K, normed, 1,
+              kFallbackThird, kIn, ref_third_ptr, nullptr) == Status::Ok);
+    compare("non-Q4_0 types", kFallbackFirst, kFallbackSecond, kFallbackThird);
+
+    // (e) A stale prepared handle is rejected exactly as the singles reject it.
+    instinct::kernel::cuda::Q4Activation stale;
+    instinct::kernel::cuda::Q4Activation fresh;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, 1, kIn, 1e-5f,
+                                              normed, &stale) == Status::Ok);
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, 1, kIn, 1e-5f,
+                                              normed, &fresh) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_q4_triple(
+              first_ptr, second_ptr, third_ptr, instinct::test::kQ4_0,
+              instinct::test::kQ4_0, instinct::test::kQ4_0, normed, 1, kFirstOut,
+              kSecondOut, kThirdOut, kIn, fused_first_ptr, fused_second_ptr,
+              fused_third_ptr, &stale) == Status::Error);
+    CHECK(instinct::kernel::cuda::linear(
+              first_ptr, instinct::test::kQ4_0, normed, 1, kFirstOut, kIn,
+              ref_first_ptr, &stale) == Status::Error);
+    CHECK(instinct::kernel::cuda::linear_pair(
+              second_ptr, third_ptr, instinct::test::kQ4_0,
+              instinct::test::kQ4_0, normed, 1, kSecondOut, kIn, ref_second_ptr,
+              ref_third_ptr, &stale) == Status::Error);
+    std::printf("q4 triple stale handle rejected as the singles do\n");
+
+    // (f) Heights that do not fill a whole row block exercise every group's
+    // partial last block: the second and third groups' row bases must land on
+    // their own rows, not continue the previous matrix's numbering. The three
+    // heights differ, so each reference is a single call (the pair is bitwise
+    // with its two singles).
+    {
+        constexpr int kTailFirst = 19;
+        constexpr int kTailSecond = 13;
+        constexpr int kTailThird = 21;
+        const auto tail_first = instinct::test::q4_0_data(
+            static_cast<std::size_t>(kTailFirst) * kIn, 3);
+        const auto tail_second = instinct::test::q4_0_data(
+            static_cast<std::size_t>(kTailSecond) * kIn, 4);
+        const auto tail_third = instinct::test::q4_0_data(
+            static_cast<std::size_t>(kTailThird) * kIn, 5);
+        instinct::test::DeviceBuffer device_tail_first;
+        instinct::test::DeviceBuffer device_tail_second;
+        instinct::test::DeviceBuffer device_tail_third;
+        CHECK(device_tail_first.allocate(tail_first.size()));
+        CHECK(device_tail_first.upload(tail_first.data(), tail_first.size()));
+        CHECK(device_tail_second.allocate(tail_second.size()));
+        CHECK(device_tail_second.upload(tail_second.data(), tail_second.size()));
+        CHECK(device_tail_third.allocate(tail_third.size()));
+        CHECK(device_tail_third.upload(tail_third.data(), tail_third.size()));
+        const auto* tail_first_ptr =
+            static_cast<const void*>(device_tail_first.data());
+        const auto* tail_second_ptr =
+            static_cast<const void*>(device_tail_second.data());
+        const auto* tail_third_ptr =
+            static_cast<const void*>(device_tail_third.data());
+        CHECK(instinct::kernel::cuda::linear_q4_triple(
+                  tail_first_ptr, tail_second_ptr, tail_third_ptr,
+                  instinct::test::kQ4_0, instinct::test::kQ4_0,
+                  instinct::test::kQ4_0, x_ptr, 1, kTailFirst, kTailSecond,
+                  kTailThird, kIn, fused_first_ptr, fused_second_ptr,
+                  fused_third_ptr, nullptr) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear(
+                  tail_first_ptr, instinct::test::kQ4_0, x_ptr, 1, kTailFirst,
+                  kIn, ref_first_ptr, nullptr) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear(
+                  tail_second_ptr, instinct::test::kQ4_0, x_ptr, 1, kTailSecond,
+                  kIn, ref_second_ptr, nullptr) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear(
+                  tail_third_ptr, instinct::test::kQ4_0, x_ptr, 1, kTailThird,
+                  kIn, ref_third_ptr, nullptr) == Status::Ok);
+        compare("tail rows", kTailFirst, kTailSecond, kTailThird);
+    }
+}
+
 // The batched GDN path needs seq=group to be bitwise identical to B seq=1
 // calls, otherwise greedy tokens change with concurrency. Gate the GDN
 // projection shapes at the 27B dimensions: wqkv 10240x5120, z 6144x5120,
@@ -2125,6 +2385,7 @@ int main() {
         check_alpha_beta_pair();
         check_alpha_beta_pair_guard();
         check_gdn_prologue_pair();
+        check_q4_triple();
         check_gdn_batch_bitwise();
     });
 }

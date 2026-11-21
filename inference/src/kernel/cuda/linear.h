@@ -163,4 +163,24 @@ Status linear_q4_pair_narrow_pair(
     int narrow_out_dim, int in_dim, const float* bias, const float* scale,
     float* wide_y, float* second_y, float* sigmoid_y, float* softplus_y,
     const Q4Activation* prepared = nullptr);
+
+// One decode-width launch for three plain Q4_0 projections over one activation:
+//   first_y  = first_weight * x,
+//   second_y = second_weight * x,
+//   third_y  = third_weight * x.
+// Each block runs one row per warp with the single-row dp4a tile's unit order
+// and warp_sum, so every output is bitwise with the call this entry replaces;
+// the first matrix's row blocks head the grid, then the second's, then the
+// third's, so the whole grid packs into uniform waves. The route is seq == 1
+// with three Q4_0 matrices, a 32-aligned in_dim and a live prepared handle (a
+// null handle quantizes the row once). Every other width, type and handle state
+// keeps the calls the model makes -- linear() + linear_pair() -- byte for byte
+// (three singles when the two smaller matrices differ in height, which the pair
+// entry cannot take), including their stale-handle and unsupported-type errors.
+Status linear_q4_triple(
+    const void* first_weight, const void* second_weight, const void* third_weight,
+    std::int32_t first_type, std::int32_t second_type, std::int32_t third_type,
+    const float* x, int seq, int first_out_dim, int second_out_dim,
+    int third_out_dim, int in_dim, float* first_y, float* second_y, float* third_y,
+    const Q4Activation* prepared = nullptr);
 }  // namespace instinct::kernel::cuda
