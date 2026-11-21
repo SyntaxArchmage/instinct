@@ -2254,6 +2254,14 @@ void check_linear() {
     check_parity(instinct::test::q5_k_data(
                      static_cast<std::size_t>(32) * 512),
                  instinct::kernel::kTypeQ5_K, 32, 512, 9, "cuda linear q5_k");
+    // The min-term plane is indexed per token row, so a tail launch bases it at
+    // its own row: 9 is a full tile plus the one-token width (read from the
+    // quantizer's fill) and 10 a full tile plus a multi-token tail (its own
+    // pass). Both must land on the right rows.
+    check_parity(instinct::test::q5_k_data(
+                     static_cast<std::size_t>(32) * 512),
+                 instinct::kernel::kTypeQ5_K, 32, 512, 10,
+                 "cuda linear q5_k full plus pair tail");
     check_parity(instinct::test::q5_k_data(
                      static_cast<std::size_t>(8) * 2048),
                  instinct::kernel::kTypeQ5_K, 8, 2048, 1,
