@@ -820,6 +820,47 @@ constexpr SplitBatchLauncher kSplitLaunchers[] = {
 // one more row here, not another dispatch arm.
 constexpr const SplitBatchLauncher* kSplitTierLaunchers[] = {
     kSplitLaunchers<1>, kSplitLaunchers<2>, kSplitLaunchers<3>};
+
+// One block per head row, the 24 q heads first and then the 4 KV heads. Every
+// block runs the same block_sum the rms_norm launch uses for a row of this
+// width, so the scale is that launch's bit for bit; the normalized row is
+// staged in shared memory and the RoPE pair update follows one barrier, so the
+// four prologue launches become one. A pair thread owns i and i + rot/2, which
+// are exactly rope_positioned_kernel's two writes for pair i.
+__global__ void attention_qk_norm_rope_kernel(
+    const float* __restrict__ qg, float* __restrict__ k, float* __restrict__ q_out,
+    const float* __restrict__ q_weight, const float* __restrict__ k_weight,
+    int heads, int head_dim, int half_rot, const float* __restrict__ cos_table,
+    const float* __restrict__ sin_table, int position, float eps) {
+    const int block = static_cast<int>(blockIdx.x);
+    const bool is_q = block < heads;
+    const int head = is_q ? block : block - heads;
+    const std::size_t offset = static_cast<std::size_t>(head) * head_dim;
+    const float* row_x = is_q ? qg + 2 * offset : k + offset;
+    float* row_out = is_q ? q_out + offset : k + offset;
+    const float* row_weight = is_q ? q_weight : k_weight;
+    const int lane = static_cast<int>(threadIdx.x);
+    const float value = row_x[lane];
+    const float scale = rsqrtf(
+        block_sum(value * value) / static_cast<float>(head_dim) + eps);
+    __shared__ float normalized[kAttentionQkNormRopeMaxHeadDim];
+    normalized[lane] = value * scale * row_weight[lane];
+    __syncthreads();
+    if (lane < half_rot) {
+        const float a = normalized[lane];
+        const float b = normalized[lane + half_rot];
+        const float c =
+            cos_table[static_cast<std::size_t>(position) * half_rot + lane];
+        const float s =
+            sin_table[static_cast<std::size_t>(position) * half_rot + lane];
+        row_out[lane] = a * c - b * s;
+        row_out[lane + half_rot] = a * s + b * c;
+    } else if (lane >= 2 * half_rot) {
+        // Lanes in [rot/2, rot) own the second half of a rotated pair, which
+        // the pair thread above already wrote; the tail is not rotated.
+        row_out[lane] = normalized[lane];
+    }
+}
 }  // namespace
 
 Status attention(const float* q, const float* k, const float* v, int q_len, int kv_len,
@@ -995,6 +1036,27 @@ Status attention_kv_append(const float* k, const float* v, float* const* k_cache
             <<<dim3(block_count(kv_dim), static_cast<unsigned>(batch)),
                warp_threads(kv_dim)>>>(k, v, caches, kv_dim);
     }
+    return finish_launch();
+}
+
+Status attention_qk_norm_rope(const float* qg, float* k, float* q_out,
+                              const float* q_weight, const float* k_weight,
+                              int heads, int kv_heads, int head_dim, int rot,
+                              const float* cos_table, const float* sin_table,
+                              int position, float eps) {
+    if (qg == nullptr || k == nullptr || q_out == nullptr ||
+        q_weight == nullptr || k_weight == nullptr ||
+        !valid_shape(heads, kv_heads, head_dim) || position < 0) {
+        return Status::Error;
+    }
+    if (!attention_qk_norm_rope_supported(head_dim)) return Status::Unsupported;
+    if (rot < 0 || rot > head_dim || rot % 2 != 0) return Status::Error;
+    if (rot > 0 && (cos_table == nullptr || sin_table == nullptr)) {
+        return Status::Error;
+    }
+    attention_qk_norm_rope_kernel<<<heads + kv_heads, head_dim>>>(
+        qg, k, q_out, q_weight, k_weight, heads, head_dim, rot / 2, cos_table,
+        sin_table, position, eps);
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

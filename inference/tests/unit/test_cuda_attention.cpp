@@ -3,6 +3,8 @@
 #include "kernel/cuda/batch_limits.h"
 
 #include "kernel/cuda/launch.cuh"
+#include "kernel/cuda/rms_norm.h"
+#include "kernel/cuda/rope.h"
 
 #include "cuda_fixture.h"
 #include "kernel/ops.h"
@@ -232,6 +234,187 @@ void check_split_policy_table() {
                                              gate.splits) ==
               gate.heads_per_warp);
     }
+}
+
+// The fused decode prologue must be the four-launch sequence's exact drop-in:
+// one block per head row runs the same block_sum at the rms_norm width for that
+// head_dim and the same RoPE pair expressions, so every value matches bitwise.
+void check_qk_norm_rope_at(int heads, int kv_heads, int head_dim, int rot,
+                           const int* positions, int count) {
+    using instinct::kernel::cuda::Status;
+    constexpr int kContext = 128;
+    constexpr float kEps = 1e-6f;
+    const int half = rot / 2;
+    const std::size_t qg_values = static_cast<std::size_t>(heads) * 2 * head_dim;
+    const std::size_t q_values = static_cast<std::size_t>(heads) * head_dim;
+    const std::size_t k_values = static_cast<std::size_t>(kv_heads) * head_dim;
+    const std::size_t qg_bytes = qg_values * sizeof(float);
+    const std::size_t q_bytes = q_values * sizeof(float);
+    const std::size_t k_bytes = k_values * sizeof(float);
+    const std::size_t weight_bytes =
+        static_cast<std::size_t>(head_dim) * sizeof(float);
+
+    const auto qg = instinct::test::pattern(qg_values, 5, 7, 13);
+    const auto k = instinct::test::pattern(k_values, 3, 11, 17);
+    const auto q_weight = instinct::test::pattern(head_dim, 7, 2, 19);
+    const auto k_weight = instinct::test::pattern(head_dim, 11, 3, 23);
+    std::vector<float> cos_table;
+    std::vector<float> sin_table;
+    if (rot > 0) {
+        std::vector<float> inv(static_cast<std::size_t>(half));
+        cos_table.resize(static_cast<std::size_t>(kContext) * half);
+        sin_table.resize(cos_table.size());
+        instinct::kernel::rope_inv_freq(rot, 10000.0f, inv.data());
+        for (int p = 0; p < kContext; ++p) {
+            instinct::kernel::rope_tables(inv.data(), rot, p,
+                                          cos_table.data() + p * half,
+                                          sin_table.data() + p * half);
+        }
+    }
+
+    instinct::test::DeviceBuffer device_qg;
+    instinct::test::DeviceBuffer device_q_ref;
+    instinct::test::DeviceBuffer device_q_fused;
+    instinct::test::DeviceBuffer device_k_ref;
+    instinct::test::DeviceBuffer device_k_fused;
+    instinct::test::DeviceBuffer device_q_weight;
+    instinct::test::DeviceBuffer device_k_weight;
+    instinct::test::DeviceBuffer device_cos;
+    instinct::test::DeviceBuffer device_sin;
+    CHECK(device_qg.allocate(qg_bytes));
+    CHECK(device_q_ref.allocate(q_bytes));
+    CHECK(device_q_fused.allocate(q_bytes));
+    CHECK(device_k_ref.allocate(k_bytes));
+    CHECK(device_k_fused.allocate(k_bytes));
+    CHECK(device_q_weight.allocate(weight_bytes));
+    CHECK(device_k_weight.allocate(weight_bytes));
+    CHECK(device_qg.upload(qg.data(), qg_bytes));
+    CHECK(device_q_weight.upload(q_weight.data(), weight_bytes));
+    CHECK(device_k_weight.upload(k_weight.data(), weight_bytes));
+    const float* cos_ptr = nullptr;
+    const float* sin_ptr = nullptr;
+    if (rot > 0) {
+        const std::size_t table_bytes = cos_table.size() * sizeof(float);
+        CHECK(device_cos.allocate(table_bytes));
+        CHECK(device_sin.allocate(table_bytes));
+        CHECK(device_cos.upload(cos_table.data(), table_bytes));
+        CHECK(device_sin.upload(sin_table.data(), table_bytes));
+        cos_ptr = static_cast<const float*>(device_cos.data());
+        sin_ptr = static_cast<const float*>(device_sin.data());
+    }
+    const auto* qg_ptr = static_cast<const float*>(device_qg.data());
+    const auto* q_weight_ptr = static_cast<const float*>(device_q_weight.data());
+    const auto* k_weight_ptr = static_cast<const float*>(device_k_weight.data());
+    std::vector<float> reference(q_values);
+    std::vector<float> actual(q_values);
+    std::vector<float> reference_k(k_values);
+    std::vector<float> actual_k(k_values);
+    for (int index = 0; index < count; ++index) {
+        CHECK(device_k_ref.upload(k.data(), k_bytes));
+        CHECK(device_k_fused.upload(k.data(), k_bytes));
+        // The reference is the four-launch sequence the model ran before the
+        // fusion, at the same stride, weight, rot and position.
+        CHECK(instinct::kernel::cuda::rms_norm_strided(
+                  qg_ptr, q_weight_ptr, heads, head_dim, 2 * head_dim, head_dim,
+                  kEps, static_cast<float*>(device_q_ref.data())) == Status::Ok);
+        CHECK(instinct::kernel::cuda::rms_norm(
+                  static_cast<float*>(device_k_ref.data()), k_weight_ptr,
+                  kv_heads, head_dim, kEps,
+                  static_cast<float*>(device_k_ref.data())) == Status::Ok);
+        CHECK(instinct::kernel::cuda::rope_positioned(
+                  static_cast<float*>(device_q_ref.data()), 1, heads, head_dim,
+                  rot, cos_ptr, sin_ptr, positions[index]) == Status::Ok);
+        CHECK(instinct::kernel::cuda::rope_positioned(
+                  static_cast<float*>(device_k_ref.data()), 1, kv_heads,
+                  head_dim, rot, cos_ptr, sin_ptr, positions[index]) ==
+              Status::Ok);
+        CHECK(instinct::kernel::cuda::attention_qk_norm_rope(
+                  qg_ptr, static_cast<float*>(device_k_fused.data()),
+                  static_cast<float*>(device_q_fused.data()), q_weight_ptr,
+                  k_weight_ptr, heads, kv_heads, head_dim, rot, cos_ptr,
+                  sin_ptr, positions[index], kEps) == Status::Ok);
+        CHECK(device_q_ref.download(reference.data(), q_bytes));
+        CHECK(device_q_fused.download(actual.data(), q_bytes));
+        CHECK(device_k_ref.download(reference_k.data(), k_bytes));
+        CHECK(device_k_fused.download(actual_k.data(), k_bytes));
+        CHECK(actual == reference);
+        CHECK(actual_k == reference_k);
+    }
+}
+
+void check_qk_norm_rope() {
+    using instinct::kernel::cuda::Status;
+    constexpr int kHeads = 24;
+    constexpr int kKvHeads = 4;
+    constexpr int kHeadDim = 256;
+    constexpr int kRot = 128;
+    // Deployed decode geometry: a 128-wide rotated prefix on a 256-wide row at
+    // several absolute positions.
+    const int positions[] = {0, 1, 7, 100, 127};
+    check_qk_norm_rope_at(kHeads, kKvHeads, kHeadDim, kRot, positions, 5);
+    // A narrower row: the fused block is exactly head_dim wide and rot spans
+    // the whole row, so the head-dim tail and the second-half lanes differ.
+    const int narrow_positions[] = {0, 3, 31};
+    check_qk_norm_rope_at(8, 2, 64, 64, narrow_positions, 3);
+    // rot == 0 keeps both norms and skips RoPE without tables.
+    const int plain_position[] = {5};
+    check_qk_norm_rope_at(4, 2, 32, 0, plain_position, 1);
+
+    // The fused entry only covers widths the rms_norm launch runs as a single
+    // head_dim-wide block; everything else must fall back.
+    CHECK(instinct::kernel::cuda::attention_qk_norm_rope_supported(32));
+    CHECK(instinct::kernel::cuda::attention_qk_norm_rope_supported(64));
+    CHECK(instinct::kernel::cuda::attention_qk_norm_rope_supported(256));
+    CHECK(!instinct::kernel::cuda::attention_qk_norm_rope_supported(0));
+    CHECK(!instinct::kernel::cuda::attention_qk_norm_rope_supported(31));
+    CHECK(!instinct::kernel::cuda::attention_qk_norm_rope_supported(33));
+    CHECK(!instinct::kernel::cuda::attention_qk_norm_rope_supported(288));
+
+    // Invalid arguments fail closed before any launch.
+    instinct::test::DeviceBuffer scratch;
+    CHECK(scratch.allocate(1024 * sizeof(float)));
+    const auto* ptr = static_cast<const float*>(scratch.data());
+    float* out = static_cast<float*>(scratch.data());
+    const auto expect_error = [&](const float* qg, float* k, float* q_out,
+                                  const float* q_weight, const float* k_weight,
+                                  int heads, int kv_heads, int head_dim, int rot,
+                                  const float* cos, const float* sin,
+                                  int position) {
+        CHECK(instinct::kernel::cuda::attention_qk_norm_rope(
+                  qg, k, q_out, q_weight, k_weight, heads, kv_heads, head_dim,
+                  rot, cos, sin, position, 1e-6f) == Status::Error);
+    };
+    expect_error(nullptr, out, out, ptr, ptr, kHeads, kKvHeads, kHeadDim, kRot,
+                 ptr, ptr, 0);
+    expect_error(ptr, nullptr, out, ptr, ptr, kHeads, kKvHeads, kHeadDim, kRot,
+                 ptr, ptr, 0);
+    expect_error(ptr, out, nullptr, ptr, ptr, kHeads, kKvHeads, kHeadDim, kRot,
+                 ptr, ptr, 0);
+    expect_error(ptr, out, out, nullptr, ptr, kHeads, kKvHeads, kHeadDim, kRot,
+                 ptr, ptr, 0);
+    expect_error(ptr, out, out, ptr, nullptr, kHeads, kKvHeads, kHeadDim, kRot,
+                 ptr, ptr, 0);
+    expect_error(ptr, out, out, ptr, ptr, 0, kKvHeads, kHeadDim, kRot, ptr, ptr,
+                 0);
+    expect_error(ptr, out, out, ptr, ptr, kHeads, 0, kHeadDim, kRot, ptr, ptr, 0);
+    expect_error(ptr, out, out, ptr, ptr, 3, 2, kHeadDim, kRot, ptr, ptr, 0);
+    expect_error(ptr, out, out, ptr, ptr, kHeads, kKvHeads, kHeadDim, kRot, ptr,
+                 ptr, -1);
+    expect_error(ptr, out, out, ptr, ptr, kHeads, kKvHeads, kHeadDim, -2, ptr,
+                 ptr, 0);
+    expect_error(ptr, out, out, ptr, ptr, kHeads, kKvHeads, kHeadDim, 33, ptr,
+                 ptr, 0);
+    expect_error(ptr, out, out, ptr, ptr, kHeads, kKvHeads, 32, 34, ptr, ptr, 0);
+    expect_error(ptr, out, out, ptr, ptr, kHeads, kKvHeads, kHeadDim, kRot,
+                 nullptr, ptr, 0);
+    expect_error(ptr, out, out, ptr, ptr, kHeads, kKvHeads, kHeadDim, kRot, ptr,
+                 nullptr, 0);
+    CHECK(instinct::kernel::cuda::attention_qk_norm_rope(
+              ptr, out, out, ptr, ptr, kHeads, kKvHeads, 33, 0, nullptr, nullptr,
+              0, 1e-6f) == Status::Unsupported);
+    CHECK(instinct::kernel::cuda::attention_qk_norm_rope(
+              ptr, out, out, ptr, ptr, kHeads, kKvHeads, 288, 0, nullptr,
+              nullptr, 0, 1e-6f) == Status::Unsupported);
 }
 
 void check_batch(bool split) {
@@ -546,6 +729,7 @@ void check_attention() {
     check_split_policy_table();
     check_batch(false);
     check_batch(true);
+    check_qk_norm_rope();
     check_kv_append();
 
     const float* pointer = static_cast<const float*>(device_q.data());
