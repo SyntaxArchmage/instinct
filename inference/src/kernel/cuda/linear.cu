@@ -1799,6 +1799,37 @@ Status linear_q4_pair_narrow_pair(
         plan::note(plan::Arm::Default);
         return finish_launch();
     }
+#if defined(INSTINCT_WITH_CROQTILE)
+    // At the prefill tile both Q4_0 rows route to the CroqTile arm, so the
+    // fused pair entry stages their shared activation once and runs one paired
+    // combine; it is bitwise with the two arm calls and returns Unsupported
+    // for any shape it does not cover, which falls through to the two
+    // dispatches. The F32 alpha/beta pair keeps its own launch either way.
+    const bool pair_routed =
+        plan::lookup({plan::Op::Linear, wide_type, seq, wide_out_dim, in_dim,
+                      static_cast<std::int32_t>(Epilogue::None)}) ==
+            plan::Arm::CroqTileQ4Wgmma &&
+        plan::lookup({plan::Op::Linear, second_type, seq, second_out_dim, in_dim,
+                      static_cast<std::int32_t>(Epilogue::None)}) ==
+            plan::Arm::CroqTileQ4Wgmma;
+    if (pair_routed && wide_type == kTypeQ4_0 && second_type == kTypeQ4_0 &&
+        prepared_is_live(prepared, seq, in_dim)) {
+        const Status status = croqtile::linear_pair_varying(
+            wide_weight, second_weight, wide_type, second_type, x, seq,
+            wide_out_dim, second_out_dim, in_dim, wide_y, second_y, prepared);
+        if (status != Status::Unsupported) {
+            if (status != Status::Ok) return status;
+            // The fused call serves both plan rows; keep the per-row counters
+            // aligned with the two dispatches it replaces.
+            plan::note(plan::Arm::CroqTileQ4Wgmma);
+            plan::note(plan::Arm::CroqTileQ4Wgmma);
+            return linear_sigmoid_softplus_pair(
+                sigmoid_weight, softplus_weight, narrow_type, x, seq,
+                narrow_out_dim, in_dim, bias, scale, sigmoid_y, softplus_y,
+                prepared);
+        }
+    }
+#endif
     // Every other call runs the three dispatches, so the entry is their
     // drop-in (including their stale-handle and unsupported-type errors).
     Status status = linear(wide_weight, wide_type, x, seq, wide_out_dim, in_dim,

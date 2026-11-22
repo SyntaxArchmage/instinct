@@ -47,4 +47,16 @@ cuda::Status linear_pair(const void* weight0, const void* weight1,
                          const float* x, int seq, int out_dim, int in_dim,
                          float* y0, float* y1,
                          const cuda::Q4Activation* prepared);
+
+// The fused GDN wqkv/z plan pair: y0 = weight0 * x and y1 = weight1 * x over
+// one activation, bitwise with the two linear_arm calls. The matrices have
+// different heights, so one activation staging and one paired combine replace
+// the two calls' staging and combines. Only the plan's exact Q4_0 10240x5120
+// and 6144x5120 b3 split2 f16-partials pair fuses at seq 128; anything else
+// returns Unsupported so the caller falls back to the two bitwise calls.
+cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
+                                 std::int32_t type0, std::int32_t type1,
+                                 const float* x, int seq, int out_dim0,
+                                 int out_dim1, int in_dim, float* y0, float* y1,
+                                 const cuda::Q4Activation* prepared);
 }  // namespace instinct::kernel::croqtile

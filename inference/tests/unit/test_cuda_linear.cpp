@@ -2025,14 +2025,17 @@ void check_gdn_prologue_pair() {
     instinct::test::DeviceBuffer ref_second;
     instinct::test::DeviceBuffer ref_sigmoid;
     instinct::test::DeviceBuffer ref_softplus;
+    // The buffers are sized for the deployed prefill chunk; the partial-width
+    // cases read and write only their first kPartial rows. Both output slots
+    // hold the wider matrix so the swapped-height case can write either one.
+    constexpr int kFull = 128;
     const std::size_t wide_bytes =
-        static_cast<std::size_t>(kPartial) * kWideOut * sizeof(float);
-    const std::size_t second_bytes =
-        static_cast<std::size_t>(kPartial) * kSecondOut * sizeof(float);
+        static_cast<std::size_t>(kFull) * kWideOut * sizeof(float);
+    const std::size_t second_bytes = wide_bytes;
     const std::size_t narrow_bytes =
-        static_cast<std::size_t>(kPartial) * kNarrowOut * sizeof(float);
+        static_cast<std::size_t>(kFull) * kNarrowOut * sizeof(float);
     const std::size_t x_bytes =
-        static_cast<std::size_t>(kPartial) * kIn * sizeof(float);
+        static_cast<std::size_t>(kFull) * kIn * sizeof(float);
     CHECK(device_wide.allocate(wide_weight.size()));
     CHECK(device_wide.upload(wide_weight.data(), wide_weight.size()));
     CHECK(device_second.allocate(second_weight.size()));
@@ -2317,6 +2320,148 @@ void check_gdn_prologue_pair() {
               Status::Ok);
         compare("tail rows", kTailWide, kTailSecond, kNarrowOut);
     }
+
+    // (h) The deployed prefill pair: at the 128-token tile both wide rows route
+    // to the CroqTile arm, so the entry fuses them (one activation staging,
+    // one paired combine) and all four outputs stay bitwise with the four
+    // single calls -- with the prepared activation the model passes and with
+    // the staging a null handle takes.
+    const auto full_x = instinct::test::pattern(
+        static_cast<std::size_t>(kFull) * kIn, 9, 4, 17);
+    CHECK(device_x.upload(full_x.data(), full_x.size() * sizeof(float)));
+    for (const int prepared : {1, 0}) {
+        instinct::kernel::cuda::Q4Activation full_handle;
+        const instinct::kernel::cuda::Q4Activation* handle = nullptr;
+        const float* input = x_ptr;
+        if (prepared == 1) {
+            CHECK(instinct::kernel::cuda::rms_norm_q4(
+                      x_ptr, norm_ptr, kFull, kIn, 1e-5f, normed,
+                      &full_handle) == Status::Ok);
+            handle = &full_handle;
+            input = normed;
+        }
+        CHECK(instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+                  wide_ptr, second_ptr, sigmoid_ptr, softplus_ptr,
+                  instinct::test::kQ4_0, instinct::test::kQ4_0,
+                  instinct::kernel::kTypeF32, input, kFull, kWideOut,
+                  kSecondOut, kNarrowOut, kIn, bias_ptr, scale_ptr,
+                  fused_wide_ptr, fused_second_ptr, fused_sigmoid_ptr,
+                  fused_softplus_ptr, handle) == Status::Ok);
+        run_singles(input, kFull, ref_wide_ptr, ref_second_ptr, ref_sigmoid_ptr,
+                    ref_softplus_ptr, handle);
+        compare_seq(prepared == 1 ? "prefill prepared" : "prefill staged",
+                    kFull);
+    }
+
+    // (i) The two matrices in the other order are routed keys but not the
+    // fused entry's shape: the arm declines and the two dispatches keep both
+    // outputs bitwise with the singles.
+    instinct::kernel::cuda::Q4Activation swapped_handle;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kFull, kIn,
+                                              1e-5f, normed,
+                                              &swapped_handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+              second_ptr, wide_ptr, sigmoid_ptr, softplus_ptr,
+              instinct::test::kQ4_0, instinct::test::kQ4_0,
+              instinct::kernel::kTypeF32, normed, kFull, kSecondOut, kWideOut,
+              kNarrowOut, kIn, bias_ptr, scale_ptr, fused_wide_ptr,
+              fused_second_ptr, fused_sigmoid_ptr, fused_softplus_ptr,
+              &swapped_handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              second_ptr, instinct::test::kQ4_0, normed, kFull, kSecondOut, kIn,
+              ref_wide_ptr, &swapped_handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear(
+              wide_ptr, instinct::test::kQ4_0, normed, kFull, kWideOut, kIn,
+              ref_second_ptr, &swapped_handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_sigmoid(
+              sigmoid_ptr, instinct::kernel::kTypeF32, normed, kFull, kNarrowOut,
+              kIn, ref_sigmoid_ptr, &swapped_handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_softplus_affine(
+              softplus_ptr, instinct::kernel::kTypeF32, normed, kFull, kNarrowOut,
+              kIn, bias_ptr, scale_ptr, ref_softplus_ptr, &swapped_handle) ==
+          Status::Ok);
+    compare("swapped (z,wqkv)", static_cast<std::size_t>(kFull) * kSecondOut,
+            static_cast<std::size_t>(kFull) * kWideOut,
+            static_cast<std::size_t>(kFull) * kNarrowOut);
+
+    // (j) A stale prepared handle is rejected at the prefill tile exactly as
+    // the singles reject it.
+    instinct::kernel::cuda::Q4Activation stale_full;
+    instinct::kernel::cuda::Q4Activation fresh_full;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kFull, kIn, 1e-5f,
+                                              normed, &stale_full) == Status::Ok);
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kFull, kIn, 1e-5f,
+                                              normed, &fresh_full) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+              wide_ptr, second_ptr, sigmoid_ptr, softplus_ptr,
+              instinct::test::kQ4_0, instinct::test::kQ4_0,
+              instinct::kernel::kTypeF32, normed, kFull, kWideOut, kSecondOut,
+              kNarrowOut, kIn, bias_ptr, scale_ptr, fused_wide_ptr,
+              fused_second_ptr, fused_sigmoid_ptr, fused_softplus_ptr,
+              &stale_full) == Status::Error);
+    CHECK(instinct::kernel::cuda::linear(
+              wide_ptr, instinct::test::kQ4_0, normed, kFull, kWideOut, kIn,
+              ref_wide_ptr, &stale_full) == Status::Error);
+    CHECK(instinct::kernel::cuda::linear_sigmoid_softplus_pair(
+              sigmoid_ptr, softplus_ptr, instinct::kernel::kTypeF32, normed,
+              kFull, kNarrowOut, kIn, bias_ptr, scale_ptr, ref_sigmoid_ptr,
+              ref_softplus_ptr, &stale_full) == Status::Error);
+    std::printf("gdn prefill pair stale handle rejected as the singles do\n");
+
+#if defined(INSTINCT_WITH_CROQTILE)
+    // (k) The fused entry against the path it replaces at the full tile: the
+    // two arm calls plus the narrow pair. Both run the same GEMMs, so the
+    // fused row's win is the removed activation staging and combine launch.
+    auto time_calls = [&](auto&& run) {
+        for (int warmup = 0; warmup < 2; ++warmup) CHECK(run() == Status::Ok);
+        cudaEvent_t start;
+        cudaEvent_t stop;
+        CHECK(cudaEventCreate(&start) == cudaSuccess);
+        CHECK(cudaEventCreate(&stop) == cudaSuccess);
+        constexpr int kReps = 10;
+        {
+            instinct::kernel::cuda::DeferSync defer;
+            CHECK(cudaEventRecord(start) == cudaSuccess);
+            for (int rep = 0; rep < kReps; ++rep) CHECK(run() == Status::Ok);
+            CHECK(cudaEventRecord(stop) == cudaSuccess);
+            CHECK(cudaEventSynchronize(stop) == cudaSuccess);
+        }
+        float ms = 0.0f;
+        CHECK(cudaEventElapsedTime(&ms, start, stop) == cudaSuccess);
+        CHECK(cudaEventDestroy(start) == cudaSuccess);
+        CHECK(cudaEventDestroy(stop) == cudaSuccess);
+        return ms / kReps;
+    };
+    auto run_fused = [&]() {
+        return instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+            wide_ptr, second_ptr, sigmoid_ptr, softplus_ptr,
+            instinct::test::kQ4_0, instinct::test::kQ4_0,
+            instinct::kernel::kTypeF32, normed, kFull, kWideOut, kSecondOut,
+            kNarrowOut, kIn, bias_ptr, scale_ptr, fused_wide_ptr,
+            fused_second_ptr, fused_sigmoid_ptr, fused_softplus_ptr,
+            &fresh_full);
+    };
+    auto run_two_calls = [&]() {
+        Status status = instinct::kernel::cuda::linear(
+            wide_ptr, instinct::test::kQ4_0, normed, kFull, kWideOut, kIn,
+            ref_wide_ptr, &fresh_full);
+        if (status != Status::Ok) return status;
+        status = instinct::kernel::cuda::linear(
+            second_ptr, instinct::test::kQ4_0, normed, kFull, kSecondOut, kIn,
+            ref_second_ptr, &fresh_full);
+        if (status != Status::Ok) return status;
+        return instinct::kernel::cuda::linear_sigmoid_softplus_pair(
+            sigmoid_ptr, softplus_ptr, instinct::kernel::kTypeF32, normed, kFull,
+            kNarrowOut, kIn, bias_ptr, scale_ptr, ref_sigmoid_ptr,
+            ref_softplus_ptr, &fresh_full);
+    };
+    const double fused_ms = time_calls(run_fused);
+    const double two_calls_ms = time_calls(run_two_calls);
+    std::printf("gdn prologue pair 128/10240+6144/5120: two_calls=%.3f ms "
+                "fused=%.3f ms speedup=%.2fx\n",
+                two_calls_ms, fused_ms, two_calls_ms / fused_ms);
+    CHECK(fused_ms < two_calls_ms);
+#endif
 }
 
 // The attention projection prologue: wq (12288x5120) and the wk/wv pair

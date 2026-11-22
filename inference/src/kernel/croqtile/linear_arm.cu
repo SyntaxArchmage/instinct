@@ -647,6 +647,51 @@ __global__ void combine_pair_float4_kernel(const __half* partials0,
                     tile1[threadIdx.x * 4 + 3][threadIdx.y]);
 }
 
+// The fused GDN wqkv/z pair's combine: two f16 split partial sets of different
+// heights reduced in one pass. The grid's y tiles walk the first matrix's row
+// tiles then the second's, and each block picks its matrix (and its row count,
+// partial base and destination) from that split, then runs exactly
+// combine_epilogue_float4_kernel<__half>'s fixed split order, float4 lane shape
+// and plain store, so both outputs are bitwise with the two single-row
+// combines.
+__global__ void combine_pair_varying_float4_kernel(
+    const __half* partials0, const __half* partials1, float* dst0, float* dst1,
+    int rows0, int rows1, int partial_stride, int splits) {
+    __shared__ float tile[32][33];
+    const int row_tiles0 = rows0 / 32;
+    const bool second = static_cast<int>(blockIdx.y) >= row_tiles0;
+    const __half* partials = second ? partials1 : partials0;
+    float* dst = second ? dst1 : dst0;
+    const int rows = second ? rows1 : rows0;
+    const int row_tile =
+        static_cast<int>(blockIdx.y) - (second ? row_tiles0 : 0);
+    const int sx = blockIdx.x * 32 + threadIdx.x * 4;
+    const int sy = row_tile * 32 + threadIdx.y;
+    float4 value = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int split = 0; split < splits; ++split) {
+        const float4 part = load_partial4(
+            partials,
+            (static_cast<long>(split) * rows + sy) * partial_stride + sx);
+        value.x += part.x;
+        value.y += part.y;
+        value.z += part.z;
+        value.w += part.w;
+    }
+    tile[threadIdx.y][threadIdx.x * 4 + 0] = value.x;
+    tile[threadIdx.y][threadIdx.x * 4 + 1] = value.y;
+    tile[threadIdx.y][threadIdx.x * 4 + 2] = value.z;
+    tile[threadIdx.y][threadIdx.x * 4 + 3] = value.w;
+    __syncthreads();
+    const int token = blockIdx.x * 32 + threadIdx.y;
+    const int out = row_tile * 32 + threadIdx.x * 4;
+    const long index = static_cast<long>(token) * rows + out;
+    *reinterpret_cast<float4*>(dst + index) =
+        make_float4(tile[threadIdx.x * 4 + 0][threadIdx.y],
+                    tile[threadIdx.x * 4 + 1][threadIdx.y],
+                    tile[threadIdx.x * 4 + 2][threadIdx.y],
+                    tile[threadIdx.x * 4 + 3][threadIdx.y]);
+}
+
 // Split-K partials [splits, rows, cols] -> [cols, rows]: the sum goes in a
 // fixed split order, so repeated calls are bitwise identical, and the transpose
 // plus epilogue is the same store the unsplit path's transpose uses.
@@ -1337,6 +1382,77 @@ cuda::Status linear_pair(const void* weight0, const void* weight1,
         static_cast<const __half*>(workspace.partials),
         static_cast<const __half*>(workspace.partials_up), y0, y1, out_dim,
         kSplitSeq, kSplits);
+    return cuda::finish_launch();
+}
+
+cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
+                                 std::int32_t type0, std::int32_t type1,
+                                 const float* x, int seq, int out_dim0,
+                                 int out_dim1, int in_dim, float* y0, float* y1,
+                                 const cuda::Q4Activation* prepared) {
+    if (weight0 == nullptr || weight1 == nullptr || x == nullptr ||
+        y0 == nullptr || y1 == nullptr || seq <= 0 || out_dim0 <= 0 ||
+        out_dim1 <= 0 || in_dim <= 0) {
+        return cuda::Status::Error;
+    }
+    // The fused route is the plan's GDN wqkv/z pair: Q4_0 weights, 10240x5120
+    // and 6144x5120 at the 128-token tile, where both rows run the bounded
+    // 2-way split with f16 partials. Anything else stays with the caller's two
+    // calls.
+    if (type0 != instinct::kernel::kTypeQ4_0 ||
+        type1 != instinct::kernel::kTypeQ4_0) {
+        return cuda::Status::Unsupported;
+    }
+    if (seq != kSplitSeq || in_dim != 5120 || out_dim0 != 10240 ||
+        out_dim1 != 6144) {
+        return cuda::Status::Unsupported;
+    }
+    if (!wgmma_device()) return cuda::Status::Unsupported;
+
+    constexpr int kSplits = 2;
+    const std::size_t partial0_bytes = static_cast<std::size_t>(kSplits) *
+                                       out_dim0 * kSplitSeq * sizeof(__half);
+    const std::size_t partial1_bytes = static_cast<std::size_t>(kSplits) *
+                                       out_dim1 * kSplitSeq * sizeof(__half);
+    if (!reserve(workspace.act, workspace.act_capacity,
+                 static_cast<std::size_t>(kSplitSeq) * in_dim *
+                     sizeof(__half)) ||
+        !reserve(workspace.partials, workspace.partial_capacity,
+                 partial0_bytes) ||
+        !reserve(workspace.partials_up, workspace.partial_up_capacity,
+                 partial1_bytes)) {
+        return cuda::Status::Error;
+    }
+
+    // Both matrices share the prepared activation: stage it once and run the
+    // two bounded 2-way f16-partials kernels into separate partial sets before
+    // one paired combine over both heights. The two single-row calls would
+    // stage the same tile twice and run two combines.
+    stage_activation(x, seq, in_dim, true, prepared);
+    auto* wq0 =
+        const_cast<unsigned char*>(static_cast<const unsigned char*>(weight0));
+    auto* wd0 = reinterpret_cast<f16*>(const_cast<void*>(weight0));
+    auto* wq1 =
+        const_cast<unsigned char*>(static_cast<const unsigned char*>(weight1));
+    auto* wd1 = reinterpret_cast<f16*>(const_cast<void*>(weight1));
+    const dim3 sgrid0((out_dim0 + 63) / 64, 1, kSplits);
+    const dim3 sgrid1((out_dim1 + 63) / 64, 1, kSplits);
+    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
+        sgrid0, 128, kPipeRingShared>>>(
+        wq0, wd0, static_cast<f16*>(workspace.act),
+        static_cast<__half*>(workspace.partials), static_cast<unsigned>(in_dim),
+        static_cast<unsigned>(out_dim0), static_cast<unsigned>(kSplitSeq));
+    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
+        sgrid1, 128, kPipeRingShared>>>(
+        wq1, wd1, static_cast<f16*>(workspace.act),
+        static_cast<__half*>(workspace.partials_up),
+        static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim1),
+        static_cast<unsigned>(kSplitSeq));
+    const dim3 tgrid(seq / 32, (out_dim0 + out_dim1) / 32);
+    combine_pair_varying_float4_kernel<<<tgrid, dim3(8, 32)>>>(
+        static_cast<const __half*>(workspace.partials),
+        static_cast<const __half*>(workspace.partials_up), y0, y1, out_dim0,
+        out_dim1, kSplitSeq, kSplits);
     return cuda::finish_launch();
 }
 }  // namespace instinct::kernel::croqtile
