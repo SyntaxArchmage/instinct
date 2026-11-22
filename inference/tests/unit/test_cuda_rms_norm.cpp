@@ -1,10 +1,15 @@
 #include "kernel/cuda/rms_norm.h"
 
 #include "cuda_fixture.h"
+#include "kernel/cuda/q8_workspace.cuh"
 #include "kernel/ops.h"
+
+#include <cuda_fp16.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -181,6 +186,140 @@ void check_silu_mul_q8_case(int rows, int size, const char* name) {
     CHECK(rejected == 0);
 }
 
+// The pre-norm's caller-owned f16 tile: the quantizing pass also writes the f16
+// form of the values it quantizes, in canonical row-major order, and the tile
+// must be bitwise with the q8 -> f16 staging the routed pair does from the q8
+// workspace (`__float2half(scale * int8)` per value). The deployed prefill call
+// drops the q8 fill (the pair was its only consumer) and requests only the
+// tile; that mode must write the same bytes, and an all-NaN block must keep the
+// quantizer's scale-0, all-zero result instead of a NaN scale.
+void check_q4_tile_case(int rows, int size, bool nan_block, const char* name) {
+    constexpr float kEps = 1e-5f;
+    constexpr int kBlock = instinct::kernel::cuda::kQ8BlockValues;
+    const std::size_t elements = static_cast<std::size_t>(rows) * size;
+    const std::vector<float> x = instinct::test::pattern(elements, 9, 4, 17);
+    std::vector<float> weight(size);
+    for (int i = 0; i < size; ++i) {
+        weight[i] = 0.5f + static_cast<float>(i % 5) * 0.25f;
+    }
+    const int nan_at = size / kBlock / 2;
+    if (nan_block) {
+        // NaN in the norm weight puts NaN in exactly one 32-value block of
+        // every normalized row; the row scale itself stays finite.
+        for (int i = 0; i < kBlock; ++i) {
+            weight[nan_at * kBlock + i] =
+                std::numeric_limits<float>::quiet_NaN();
+        }
+    }
+
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_weight;
+    instinct::test::DeviceBuffer device_out_fill;
+    instinct::test::DeviceBuffer device_out_tile;
+    instinct::test::DeviceBuffer device_tile_fill;
+    instinct::test::DeviceBuffer device_tile_only;
+    const std::size_t x_bytes = elements * sizeof(float);
+    const std::size_t tile_bytes = elements * sizeof(std::uint16_t);
+    CHECK(device_x.allocate(x_bytes));
+    CHECK(device_weight.allocate(weight.size() * sizeof(float)));
+    CHECK(device_out_fill.allocate(x_bytes));
+    CHECK(device_out_tile.allocate(x_bytes));
+    CHECK(device_tile_fill.allocate(tile_bytes));
+    CHECK(device_tile_only.allocate(tile_bytes));
+    CHECK(device_x.upload(x.data(), x_bytes));
+    CHECK(device_weight.upload(weight.data(), weight.size() * sizeof(float)));
+    const float* x_ptr = static_cast<const float*>(device_x.data());
+    const float* weight_ptr = static_cast<const float*>(device_weight.data());
+
+    using instinct::kernel::cuda::F16Activation;
+    using instinct::kernel::cuda::Q4Activation;
+    using instinct::kernel::cuda::Status;
+    Q4Activation activation;
+    F16Activation tile_fill;
+    tile_fill.data = device_tile_fill.data();
+    CHECK(instinct::kernel::cuda::rms_norm_q4(
+              x_ptr, weight_ptr, rows, size, kEps,
+              static_cast<float*>(device_out_fill.data()), &activation,
+              &tile_fill) == Status::Ok);
+    CHECK(tile_fill.seq == rows);
+    CHECK(tile_fill.in_dim == size);
+    CHECK(tile_fill.data == device_tile_fill.data());
+    F16Activation tile_only;
+    tile_only.data = device_tile_only.data();
+    CHECK(instinct::kernel::cuda::rms_norm_q4(
+              x_ptr, weight_ptr, rows, size, kEps,
+              static_cast<float*>(device_out_tile.data()), nullptr,
+              &tile_only) == Status::Ok);
+    CHECK(tile_only.seq == rows);
+    CHECK(tile_only.in_dim == size);
+
+    // The f32 row is the same pass either way.
+    std::vector<float> out_fill(elements);
+    std::vector<float> out_tile(elements);
+    CHECK(device_out_fill.download(out_fill.data(), x_bytes));
+    CHECK(device_out_tile.download(out_tile.data(), x_bytes));
+    const bool row_bitwise = std::memcmp(out_fill.data(), out_tile.data(),
+                                         x_bytes) == 0;
+
+    // The q8 workspace the fill left behind is the staging reference: the pair
+    // dequantizes each block with its scale and writes f16 in canonical order.
+    const std::size_t blocks = elements / kBlock;
+    std::vector<std::int8_t> q8(elements);
+    std::vector<float> scales(blocks);
+    instinct::test::check_cuda(
+        cudaMemcpy(q8.data(), instinct::kernel::cuda::q8_workspace.values,
+                   elements * sizeof(std::int8_t), cudaMemcpyDeviceToHost),
+        "cudaMemcpy q8 values");
+    instinct::test::check_cuda(
+        cudaMemcpy(scales.data(), instinct::kernel::cuda::q8_workspace.scales,
+                   blocks * sizeof(float), cudaMemcpyDeviceToHost),
+        "cudaMemcpy q8 scales");
+    std::vector<std::uint16_t> expected(elements);
+    for (std::size_t block = 0; block < blocks; ++block) {
+        for (int j = 0; j < kBlock; ++j) {
+            const int offset = instinct::kernel::cuda::q8_group_offset(j >> 2) +
+                               (j & 3);
+            const std::int8_t value = q8[block * kBlock + offset];
+            const __half converted =
+                __float2half(scales[block] * static_cast<float>(value));
+            std::memcpy(&expected[block * kBlock + j], &converted,
+                        sizeof(std::uint16_t));
+        }
+    }
+
+    std::vector<std::uint16_t> filled(elements);
+    std::vector<std::uint16_t> only(elements);
+    CHECK(device_tile_fill.download(filled.data(), tile_bytes));
+    CHECK(device_tile_only.download(only.data(), tile_bytes));
+    const bool tile_bitwise = std::memcmp(filled.data(), expected.data(),
+                                          tile_bytes) == 0;
+    const bool tile_only_bitwise =
+        std::memcmp(only.data(), expected.data(), tile_bytes) == 0;
+    const bool tiles_match =
+        std::memcmp(filled.data(), only.data(), tile_bytes) == 0;
+    std::printf(
+        "rms_norm_q4 tile %-12s rows %d size %d: f32 row=%s fill=%s "
+        "tile-only=%s\n",
+        name, rows, size, row_bitwise ? "bitwise" : "DIFF",
+        tile_bitwise ? "bitwise" : "DIFF",
+        tile_only_bitwise ? "bitwise" : "DIFF");
+    CHECK(row_bitwise);
+    CHECK(tile_bitwise);
+    CHECK(tile_only_bitwise);
+    CHECK(tiles_match);
+    if (nan_block) {
+        // The q8 fill already asserted the scale-0 contract; here the tile must
+        // be the all-zero f16 block the pair would stage from it.
+        bool zero_block = true;
+        for (int j = 0; j < kBlock; ++j) {
+            zero_block = zero_block && filled[nan_at * kBlock + j] == 0;
+        }
+        CHECK(scales[nan_at] == 0.0f);
+        CHECK(zero_block);
+        std::printf("rms_norm_q4 tile NaN block: scale 0, all-zero tile\n");
+    }
+}
+
 void check_rms_norm() {
     check_case(7, 1000, 1000, "cuda rms_norm");
     check_case(3, 8, 16, "cuda rms_norm strided");
@@ -192,6 +331,11 @@ void check_rms_norm() {
     // supported width; both must keep the plain epilogue's f32 row.
     check_silu_mul_q8_case(48, 128, "deployed");
     check_silu_mul_q8_case(3, 256, "multi-row");
+    // The deployed prefill tile (128 x 5120, the pair's activation), the decode
+    // split producer (one row, five segments) and the all-NaN block.
+    check_q4_tile_case(128, 5120, false, "prefill");
+    check_q4_tile_case(1, 5120, false, "decode split");
+    check_q4_tile_case(128, 5120, true, "NaN block");
 
     instinct::test::DeviceBuffer device;
     CHECK(device.allocate(64 * sizeof(float)));

@@ -1556,7 +1556,7 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
                       const float* x, int seq, int out_dim, int in_dim,
                       float* gate_y, float* up_y,
                       const Q4Activation* prepared, F16Activation* swiglu,
-                      std::int32_t down_type) {
+                      std::int32_t down_type, const F16Activation* prepared_f16) {
     if (gate_weight == nullptr || up_weight == nullptr || x == nullptr ||
         up_y == nullptr || seq <= 0 || out_dim <= 0 || in_dim <= 0) {
         return Status::Error;
@@ -1568,7 +1568,9 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
     // The fused route exists only while both rows are the plan's arm at this
     // seq; the arm itself checks the concrete b3 shape and returns Unsupported.
     // The stale-handle rejection is folded in so a dead handle falls through to
-    // the two dispatches, which reject it exactly as the single calls do.
+    // the two dispatches, which reject it exactly as the single calls do. The
+    // optional f16 tile of x is a saving, not a precondition: the arm consumes
+    // a live tile and stages when none is named (so prepared may be null).
     const bool routed =
         plan::lookup({plan::Op::Linear, gate_type, seq, out_dim, in_dim,
                       static_cast<std::int32_t>(Epilogue::None)}) ==
@@ -1590,7 +1592,7 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
     if (routed && prepared_is_live(prepared, seq, in_dim)) {
         const Status status = croqtile::linear_gate_up(
             gate_weight, up_weight, gate_type, up_type, x, seq, out_dim, in_dim,
-            gate_y, up_y, prepared, swiglu, down_takes_tile);
+            gate_y, up_y, prepared, swiglu, down_takes_tile, prepared_f16);
         if (status != Status::Unsupported) {
             // The fused call serves both plan rows; keep the per-row counters
             // aligned with the two dispatches it replaces.

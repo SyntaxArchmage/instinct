@@ -1,5 +1,6 @@
 #pragma once
 
+#include "linear.h"
 #include "q4_activation.h"
 #include "status.h"
 
@@ -39,7 +40,14 @@ Status rms_norm_silu_mul_q8(const float* x, const float* weight, const float* ga
 
 // Writes the f32 normalized rows and quantizes the same values per 32-element
 // block into the q8 workspace, filling a Q4Activation that linear_* can reuse.
-// size must be a multiple of 32; out may not alias x.
+// `tile` optionally names a caller-owned [rows, size] f16 tile (device pointer
+// in `tile->data`): the same pass also writes the f16 form of the values it
+// quantizes, in canonical row-major order and bitwise with the q8->f16 staging
+// of this fill, then stamps the handle's seq/size so a fused linear can consume
+// the tile and skip its own staging pass. A null `tile` or null `tile->data`
+// fills no tile; a null `activation` skips the q8 fill (and its workspace) while
+// the tile is still written. size must be a multiple of 32; out may not alias x.
 Status rms_norm_q4(const float* x, const float* weight, int rows, int size,
-                   float eps, float* out, Q4Activation* activation);
+                   float eps, float* out, Q4Activation* activation,
+                   F16Activation* tile = nullptr);
 }  // namespace instinct::kernel::cuda

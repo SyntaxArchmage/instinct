@@ -27,14 +27,17 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
 // Unsupported so the caller falls back to the two bitwise calls. `gate_y` may
 // be null (the fused route then skips the gate store); `swiglu` optionally
 // receives the f16 swiglu tile the down row can consume as a prepared
-// activation; `skip_up` drops the f32 up store when that down row will consume
-// the tile instead (the caller resolves it from the down key).
+// activation; `prepared_f16` optionally names a caller-owned f16 tile of x,
+// which replaces the staging pass; `skip_up` drops the f32 up store when that
+// down row will consume the tile instead (the caller resolves it from the down
+// key).
 cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
                             std::int32_t gate_type, std::int32_t up_type,
                             const float* x, int seq, int out_dim, int in_dim,
                             float* gate_y, float* up_y,
                             const cuda::Q4Activation* prepared,
-                            cuda::F16Activation* swiglu, bool skip_up);
+                            cuda::F16Activation* swiglu, bool skip_up,
+                            const cuda::F16Activation* prepared_f16 = nullptr);
 
 // The fused wk/wv plan pair: y0 = weight0 * x and y1 = weight1 * x over one
 // activation, bitwise with the two linear_arm calls. One activation staging and

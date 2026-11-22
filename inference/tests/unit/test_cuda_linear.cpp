@@ -1276,6 +1276,63 @@ void check_mlp_gate_up_pair() {
               ref_gate_ptr, ref_up_ptr, &handle) == Status::Ok);
     compare("prepared", y_bytes);
 
+    // (a.1) The pre-norm's producer tile: at the prefill tile the norm fills
+    // the pair's f16 activation itself (bitwise with the q8 -> f16 staging) and
+    // the routed pair consumes it instead of staging. The tile-driven pair must
+    // stay bitwise with the two routed calls above, with and without a prepared
+    // q8 handle; a dead or shape-mismatched tile must fall back to the pair's
+    // own staging, also bitwise.
+    instinct::test::DeviceBuffer device_tile;
+    CHECK(device_tile.allocate(static_cast<std::size_t>(seq) * in_dim *
+                               sizeof(std::uint16_t)));
+    instinct::kernel::cuda::F16Activation produced;
+    produced.data = device_tile.data();
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, seq, in_dim, 1e-5f,
+                                              normed, nullptr,
+                                              &produced) == Status::Ok);
+    CHECK(produced.seq == seq);
+    CHECK(produced.in_dim == in_dim);
+    CHECK(produced.data == device_tile.data());
+    auto pair_with = [&](const instinct::kernel::cuda::Q4Activation* prepared,
+                         const instinct::kernel::cuda::F16Activation* tile) {
+        return instinct::kernel::cuda::linear_gate_up(
+            gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+            normed, seq, out_dim, in_dim, fused_gate_ptr, fused_up_ptr, prepared,
+            /*swiglu=*/nullptr, /*down_type=*/-1, tile);
+    };
+    CHECK(pair_with(nullptr, &produced) == Status::Ok);
+    compare("producer tile", y_bytes);
+    CHECK(pair_with(&handle, &produced) == Status::Ok);
+    compare("tile + q8", y_bytes);
+    instinct::kernel::cuda::F16Activation dead;
+    CHECK(pair_with(nullptr, &dead) == Status::Ok);
+    compare("dead tile", y_bytes);
+    instinct::kernel::cuda::F16Activation mismatched = produced;
+    mismatched.in_dim = in_dim / 2;
+    CHECK(pair_with(nullptr, &mismatched) == Status::Ok);
+    compare("mismatched tile", y_bytes);
+    std::printf("mlp gate/up pair producer tile consumed, dead/mismatched "
+                "staged (bitwise)\n");
+#if defined(INSTINCT_WITH_CROQTILE)
+    // Prove the arm consumed the tile instead of staging: the call names a
+    // different f32 buffer as x, so a fallback would quantize that buffer and
+    // miss the q8-staged reference. Only the arm route can stay bitwise here.
+    const std::size_t x_bytes = static_cast<std::size_t>(seq) * in_dim *
+                                sizeof(float);
+    const auto other = instinct::test::pattern(
+        static_cast<std::size_t>(seq) * in_dim, 5, 1, 3);
+    instinct::test::DeviceBuffer device_other;
+    CHECK(device_other.allocate(x_bytes));
+    CHECK(device_other.upload(other.data(), x_bytes));
+    CHECK(instinct::kernel::cuda::linear_gate_up(
+              gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+              static_cast<const float*>(device_other.data()), seq, out_dim,
+              in_dim, fused_gate_ptr, fused_up_ptr, nullptr, /*swiglu=*/nullptr,
+              /*down_type=*/-1, &produced) == Status::Ok);
+    compare("tile over x", y_bytes);
+    std::printf("mlp gate/up pair producer tile consumed over a different x\n");
+#endif
+
     // (b) No prepared handle: the in-call quantization must match too.
     CHECK(instinct::kernel::cuda::linear_gate_up(
               gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,

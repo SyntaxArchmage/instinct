@@ -811,18 +811,29 @@ bool f16_partials_pipe_available() {
     return ok;
 }
 
-// A live prepared f16 tile (written by a fused gate/up call) replaces the
-// activation quantize + stage for this call: the handle must carry the current
-// arm generation and this call's seq/in_dim, and the arm-owned buffer must hold
-// the tile. A dead or mismatched handle is ignored and the call stages from x,
-// so a stale tile is never consumed. Shared by the Q4_0 and Q4_1 down paths.
-bool f16_activation_ready(const cuda::F16Activation* prepared_f16, int seq,
-                          int in_dim) {
-    return prepared_f16 != nullptr && prepared_f16->generation != 0 &&
-           prepared_f16->generation == workspace.swiglu_generation &&
-           prepared_f16->seq == seq && prepared_f16->in_dim == in_dim &&
-           static_cast<std::size_t>(seq) * in_dim * sizeof(__half) <=
-               workspace.act_swiglu_capacity;
+// The f16 tile a live prepared handle names, shared by the Q4_0 and Q4_1 down
+// paths and the fused gate/up pair. A caller-owned tile is identified by
+// `data` (the owner keeps it alive for the call, so the handle carries no
+// generation); the arm-owned tile must carry the current arm generation plus
+// this call's seq/in_dim, and its buffer must hold the tile. A dead or
+// mismatched handle yields null and the call stages from x, so a stale tile is
+// never consumed.
+const f16* f16_activation_tile(const cuda::F16Activation* prepared_f16, int seq,
+                               int in_dim) {
+    if (prepared_f16 == nullptr || prepared_f16->seq != seq ||
+        prepared_f16->in_dim != in_dim) {
+        return nullptr;
+    }
+    if (prepared_f16->data != nullptr) {
+        return static_cast<const f16*>(prepared_f16->data);
+    }
+    if (prepared_f16->generation == 0 ||
+        prepared_f16->generation != workspace.swiglu_generation ||
+        static_cast<std::size_t>(seq) * in_dim * sizeof(__half) >
+            workspace.act_swiglu_capacity) {
+        return nullptr;
+    }
+    return static_cast<const f16*>(workspace.act_swiglu);
 }
 
 // Q5_K shares the split-K geometry with the Q4_0 arm but not the weight path:
@@ -909,7 +920,7 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
 
     // The Q4_1 down rows consume the fused pair's f16 swiglu tile exactly like
     // the Q4_0 path: a live handle replaces the staging pass.
-    const bool f16_ready = f16_activation_ready(prepared_f16, seq, in_dim);
+    const f16* ready = f16_activation_tile(prepared_f16, seq, in_dim);
     if (!reserve(workspace.act, workspace.act_capacity,
                  static_cast<std::size_t>(kSplitSeq) * in_dim * sizeof(__half)) ||
         !reserve(workspace.partials, workspace.partial_capacity,
@@ -918,9 +929,9 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
         return cuda::Status::Error;
     }
 
-    if (!f16_ready) stage_activation(x, seq, in_dim, true, prepared);
-    f16* act = f16_ready ? static_cast<f16*>(workspace.act_swiglu)
-                         : static_cast<f16*>(workspace.act);
+    if (ready == nullptr) stage_activation(x, seq, in_dim, true, prepared);
+    f16* act = ready != nullptr ? const_cast<f16*>(ready)
+                                : static_cast<f16*>(workspace.act);
     // The packed Q4_1 buffer is viewed as qs bytes and as the two f16 words of
     // each block: d at the block's first word, m at the next one.
     const int out_blocks = (out_dim + 63) / 64;
@@ -992,10 +1003,10 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     if (!wgmma_device()) return cuda::Status::Unsupported;
 
     // A live f16 handle from a fused gate/up call already carries this exact
-    // tile: it replaces the staging pass with the arm's own f16 buffer. A dead
-    // or mismatched handle is ignored and the call stages from x as usual, so a
-    // stale handle is never used.
-    const bool f16_ready = f16_activation_ready(prepared_f16, seq, in_dim);
+    // tile (or the caller owns it): it replaces the staging pass with that
+    // tile. A dead or mismatched handle is ignored and the call stages from x
+    // as usual, so a stale handle is never used.
+    const f16* ready = f16_activation_tile(prepared_f16, seq, in_dim);
 
     // Split-K geometry: the arm's per-block cost is one serial K loop, so a
     // launch whose output blocks fit inside a wave leaves that loop on the
@@ -1014,9 +1025,9 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         return cuda::Status::Error;
     }
 
-    if (!f16_ready) stage_activation(x, seq, in_dim, splits > 0, prepared);
-    f16* act = f16_ready ? static_cast<f16*>(workspace.act_swiglu)
-                         : static_cast<f16*>(workspace.act);
+    if (ready == nullptr) stage_activation(x, seq, in_dim, splits > 0, prepared);
+    f16* act = ready != nullptr ? const_cast<f16*>(ready)
+                                : static_cast<f16*>(workspace.act);
 
     // The split rows whose store and combine dominate take f16 partials at the
     // full tile when the combine's float4 path applies: the 5120 rows (GDN z,
@@ -1232,7 +1243,8 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
                             const float* x, int seq, int out_dim, int in_dim,
                             float* gate_y, float* up_y,
                             const cuda::Q4Activation* prepared,
-                            cuda::F16Activation* swiglu, bool skip_up) {
+                            cuda::F16Activation* swiglu, bool skip_up,
+                            const cuda::F16Activation* prepared_f16) {
     if (gate_weight == nullptr || up_weight == nullptr || x == nullptr ||
         up_y == nullptr || seq <= 0 || out_dim <= 0 || in_dim <= 0) {
         return cuda::Status::Error;
@@ -1269,12 +1281,16 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
         return cuda::Status::Error;
     }
 
-    // gate and up share the prepared activation: stage it once and run both
-    // bounded 2-way f16-partials kernels into separate partial sets before the
-    // paired combine. The single-row path would stage the same tile twice and
-    // would read f32 partials; both sets here are f16, so both kernels write
-    // half the bytes and the combine reads half.
-    stage_activation(x, seq, in_dim, true, prepared);
+    // gate and up share the prepared activation: consume the caller-owned f16
+    // tile when one is live, otherwise stage once, and run both bounded 2-way
+    // f16-partials kernels into separate partial sets before the paired
+    // combine. The single-row path would stage the same tile twice and would
+    // read f32 partials; both sets here are f16, so both kernels write half the
+    // bytes and the combine reads half.
+    const f16* ready = f16_activation_tile(prepared_f16, seq, in_dim);
+    if (ready == nullptr) stage_activation(x, seq, in_dim, true, prepared);
+    f16* act = ready != nullptr ? const_cast<f16*>(ready)
+                                : static_cast<f16*>(workspace.act);
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 sgrid(out_blocks, 1, kSplits);
     auto* gate_wq =
@@ -1285,12 +1301,12 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     auto* up_wd = reinterpret_cast<f16*>(const_cast<void*>(up_weight));
     __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
         sgrid, 128, kPipeRingShared>>>(
-        gate_wq, gate_wd, static_cast<f16*>(workspace.act),
+        gate_wq, gate_wd, act,
         static_cast<__half*>(workspace.partials), static_cast<unsigned>(in_dim),
         static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq));
     __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
         sgrid, 128, kPipeRingShared>>>(
-        up_wq, up_wd, static_cast<f16*>(workspace.act),
+        up_wq, up_wd, act,
         static_cast<__half*>(workspace.partials_up),
         static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
         static_cast<unsigned>(kSplitSeq));

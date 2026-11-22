@@ -18,17 +18,23 @@ struct EpilogueArgs {
     const float* scale = nullptr;
 };
 
-// An f16 activation produced by a fused gate/up call and consumed by the next
-// linear (the MLP's down row). Like Q4Activation it identifies a thread-local
-// arm buffer rather than owning memory: a live handle carries the current arm
-// generation plus the tile's seq and width (the pair's out_dim, i.e. the
-// consumer's in_dim), and a newer fill invalidates it. The consumer ignores a
-// dead or mismatched handle and stages the activation from the f32 input as
-// usual, so a stale handle is never silently used.
+// An f16 activation tile [seq, in_dim] consumed by a linear arm in place of its
+// own staging pass. Two producers fill it: a fused gate/up call writes the
+// arm-owned thread-local tile and stamps its generation, and a caller that owns
+// the buffer (the MLP's pre-norm producer) names it with `data` instead. The
+// arm-owned form needs the current arm generation, seq and width; the
+// caller-owned form needs a non-null `data` and the matching seq/width (the
+// owner keeps the tile alive for the call, and pads it to the full arm tile
+// when the consumer takes a split route). The consumer ignores a dead or
+// mismatched handle and stages the activation from the f32 input as usual, so a
+// stale tile is never silently used.
 struct F16Activation {
     int seq = 0;
     int in_dim = 0;
     std::uint64_t generation = 0;
+    // Caller-owned tile (device pointer); null selects the arm-owned tile,
+    // which the generation validates.
+    const void* data = nullptr;
 };
 
 // The generic linear argument contract shared by every entry and arm.
@@ -89,7 +95,10 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
 // `gate_y` may be null: the fused route then skips the gate store. `swiglu`
 // optionally receives an f16 handle to the swiglu output (filled only when the
 // fused route runs; the fallback leaves it empty), which linear_residual can
-// consume as a prepared activation. `down_type` is the weight type of the down
+// consume as a prepared activation. `prepared_f16` optionally names a
+// caller-owned f16 tile of this call's x: the fused route consumes it and skips
+// its staging pass (the fallback stages from x as usual, so the tile is only a
+// saving, never a semantic change). `down_type` is the weight type of the down
 // row that consumes the swiglu: when its plan key resolves to the arm and the
 // type is f16-capable, the fused route drops the f32 up store (the f16 tile
 // replaces it); otherwise up_y is written exactly as before.
@@ -99,7 +108,8 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
                       float* gate_y, float* up_y,
                       const Q4Activation* prepared = nullptr,
                       F16Activation* swiglu = nullptr,
-                      std::int32_t down_type = -1);
+                      std::int32_t down_type = -1,
+                      const F16Activation* prepared_f16 = nullptr);
 
 // Fused epilogue: y = residual + weight * x, with residual [seq, out_dim].
 // Same type/alignment contract as linear. y may alias residual but not x;
