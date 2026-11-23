@@ -66,11 +66,12 @@
 #include <vector>
 
 // The Q5_K ssm_out row decodes its packed weights into the GEMM's shared f16 A
-// tile from the compact per-group plane instead of staging 63 MB of f16 weights
-// (f16_gemm_6144_split4_q5k). The reference is the staged route's math: the
-// engine's canonical Q5_K reader decodes the same packed bytes to f16 and the
-// pipelined f16-partials kernel multiplies them. Both must produce bitwise
-// [4, out_dim, 128] f16 partials on the registered full-tile shape.
+// tile from each block's own header instead of staging 63 MB of f16 weights or
+// a per-call factor plane (f16_gemm_6144_split4_q5k). The reference is the
+// staged route's math: the engine's canonical Q5_K reader decodes the same
+// packed bytes to f16 and the pipelined f16-partials kernel multiplies them.
+// Both must produce bitwise [4, out_dim, 128] f16 partials on the registered
+// full-tile shape.
 __global__ void decode_q5_k_reference(const std::uint8_t* packed, __half* out,
                                       long elements) {
     const long e = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -81,28 +82,6 @@ __global__ void decode_q5_k_reference(const std::uint8_t* packed, __half* out,
     out[e] = __float2half(instinct::kernel::cuda::Q5_KBlock::warp_value(
         packed + block * instinct::kernel::cuda::Q5_KBlock::kBytes,
         within % 32, within / 32));
-}
-
-// The compact plane, one thread per 32-value group: the two rounded f32 factors
-// the in-shared decode multiplies.
-__global__ void decode_q5_k_plane_reference(const std::uint8_t* packed,
-                                            float* plane, long groups,
-                                            int groups_per_row) {
-    const long group = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (group >= groups) return;
-    const long row = group / groups_per_row;
-    const int index = static_cast<int>(group - row * groups_per_row);
-    const std::uint8_t* base =
-        packed + (row * (groups_per_row / 8) + index / 8) *
-                     instinct::kernel::cuda::Q5_KBlock::kBytes;
-    int scale = 0;
-    int minimum = 0;
-    instinct::kernel::cuda::Q5_KBlock::scale_min(base + 4, index % 8, scale,
-                                                 minimum);
-    plane[2 * group] = instinct::kernel::cuda::load_f16(base) *
-                       static_cast<float>(scale);
-    plane[2 * group + 1] =
-        instinct::kernel::cuda::load_f16(base + 2) * static_cast<float>(minimum);
 }
 
 namespace {
@@ -354,8 +333,8 @@ void check_f16_launch_contract() {
 
     // The Q5_K in-shared decode artifact is hand-written rather than generated,
     // so its header, its three-stage operand pool, the async-proxy fence that
-    // orders the in-shared fill before the WGMMA and the bitwise per-value
-    // expression are pinned here.
+    // orders the in-shared fill before the WGMMA, the block-header factor
+    // derivation and the bitwise per-value expression are pinned here.
     const std::string q5k = read_file(INSTINCT_CROQTILE_Q5K_PIPE_SOURCE);
     CHECK(q5k.find("Hand-written kernel artifact") != std::string::npos);
     CHECK(q5k.find("constexpr int kQ5KActStage = 3 * 128 * 64 * 2;") !=
@@ -366,6 +345,9 @@ void check_f16_launch_contract() {
           std::string::npos);
     CHECK(q5k.find("cutlass::arch::fence_view_async_shared();") !=
           std::string::npos);
+    // The group factors come from the block's own staged 16-byte header.
+    CHECK(q5k.find("kQ5KPackedRow") != std::string::npos);
+    CHECK(q5k.find("Q5_KBlock::scale_min(header + 4") != std::string::npos);
     CHECK(q5k.find("__fmaf_rn(factors.x") != std::string::npos);
     CHECK(q5k.find("store_fragment_d_stmatrix_f32_f16") != std::string::npos);
     CHECK(q5k.find("__launch_bounds__(128, 1)") != std::string::npos);
@@ -830,7 +812,7 @@ void check_attributes() {
     // Same 320-block launch and three-block occupancy as the f32 f16 pipe.
     CHECK(ssm_f16p_blocks >= 3);
 
-    // The Q5_K decode kernel's pool is 72 KB of operand and packed-byte stages,
+    // The Q5_K decode kernel's pool is 74 KB of operand and packed-byte stages,
     // 1024-byte aligned; it must still admit three blocks per SM so the
     // 320-block launch stays one wave.
     check_cuda(cudaFuncSetAttribute(__choreo_device_f16_gemm_6144_split4_q5k,
@@ -2351,7 +2333,6 @@ void run_q5k_decode_case() {
     const std::size_t elements = static_cast<std::size_t>(kOut) * kIn;
     const std::size_t blocks = elements / 256;
     const std::size_t packed_bytes = blocks * 176;
-    const std::size_t groups = elements / 32;
     const std::size_t partial_bytes =
         static_cast<std::size_t>(4) * kOut * kSeq * sizeof(__half);
 
@@ -2376,14 +2357,12 @@ void run_q5k_decode_case() {
     }
 
     DeviceBuffer device_packed;
-    DeviceBuffer device_plane;
     DeviceBuffer device_weights;
     DeviceBuffer device_activations;
     DeviceBuffer device_reference;
     DeviceBuffer device_decoded;
     CHECK(device_packed.allocate(packed_bytes));
     CHECK(device_packed.upload(packed.data(), packed_bytes));
-    CHECK(device_plane.allocate(groups * 2 * sizeof(float)));
     CHECK(device_weights.allocate(elements * sizeof(__half)));
     CHECK(device_activations.allocate(activations.size() * sizeof(__half)));
     CHECK(device_activations.upload(activations.data(),
@@ -2392,7 +2371,6 @@ void run_q5k_decode_case() {
     CHECK(device_decoded.allocate(partial_bytes));
 
     auto* packed_ptr = static_cast<const std::uint8_t*>(device_packed.data());
-    auto* plane_ptr = static_cast<float*>(device_plane.data());
     auto* weights_ptr = static_cast<__half*>(device_weights.data());
     auto* act_ptr = static_cast<__half*>(device_activations.data());
 
@@ -2401,12 +2379,6 @@ void run_q5k_decode_case() {
                             kDecodeThreads>>>(packed_ptr, weights_ptr,
                                               static_cast<long>(elements));
     check_cuda(cudaGetLastError(), "q5_k reference decode");
-    const auto groups_per_row = static_cast<int>(kIn / 32);
-    decode_q5_k_plane_reference<<<(groups + kDecodeThreads - 1) /
-                                      kDecodeThreads,
-                                  kDecodeThreads>>>(
-        packed_ptr, plane_ptr, static_cast<long>(groups), groups_per_row);
-    check_cuda(cudaGetLastError(), "q5_k plane reference");
 
     const dim3 grid(kOut / 64, 1, 4);
     __choreo_device_f16_gemm_6144_split4_f16p_pipe<<<grid, kThreads,
@@ -2416,7 +2388,7 @@ void run_q5k_decode_case() {
     check_cuda(cudaGetLastError(), "q5_k staged reference launch");
     __choreo_device_f16_gemm_6144_split4_q5k<<<grid, kThreads,
                                                kQ5KSharedBytes>>>(
-        packed_ptr, plane_ptr, reinterpret_cast<f16*>(act_ptr),
+        packed_ptr, reinterpret_cast<f16*>(act_ptr),
         static_cast<__half*>(device_decoded.data()), kIn, kOut, kSeq);
     check_cuda(cudaGetLastError(), "q5_k decode launch");
     check_cuda(cudaDeviceSynchronize(), "q5_k decode sync");
@@ -2456,7 +2428,7 @@ void run_q5k_decode_case() {
     const double decode_ms = time_kernel([&] {
         __choreo_device_f16_gemm_6144_split4_q5k<<<grid, kThreads,
                                                    kQ5KSharedBytes>>>(
-            packed_ptr, plane_ptr, reinterpret_cast<f16*>(act_ptr),
+            packed_ptr, reinterpret_cast<f16*>(act_ptr),
             static_cast<__half*>(device_decoded.data()), kIn, kOut, kSeq);
     });
     std::printf("q5k kernel-only: staged_f16p_pipe=%.3f ms decode=%.3f ms "

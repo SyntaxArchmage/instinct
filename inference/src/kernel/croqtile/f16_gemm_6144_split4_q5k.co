@@ -2,13 +2,15 @@
 // decodes the packed Q5_K weights into the shared f16 A tile (27B GDN ssm_out).
 // The row stops staging a 63 MB f16 copy of the weights: the packed 176-byte
 // blocks stay the only weight storage, and each K tile copies its 32 high-bit
-// bytes plus the two groups' 32 nibble bytes per row into shared and fills the
-// swizzled f16 operand in place. The per-value expression is the staged
-// kernel's: `a = d*scale` and `b = minimum_scale*minimum` are rounded f32 once
-// per 32-value group (the compact plane, two floats instead of 64 f16 weights)
-// and the value is `a*q - b` with the single rounding of a fused multiply-add,
-// i.e. the FMUL/FMUL/FFMA/F2FP sequence q5_k_to_f16_kernel emits, so the f16
-// weights and the row's f16 partials stay bitwise.
+// bytes, the group pair's 32 nibble bytes and the block's 16-byte header per
+// row into shared and fills the swizzled f16 operand in place. The per-value
+// expression is the staged kernel's: `a = d*scale` and
+// `b = minimum_scale*minimum` are rounded f32 once per 32-value group, derived
+// in the fill from that block header (d, dmin, 12 packed scale/min bytes)
+// instead of a per-call plane, and the value is `a*q - b` with the single
+// rounding of a fused multiply-add, i.e. the FMUL/FMUL/FFMA/F2FP sequence
+// q5_k_to_f16_kernel emits, so the f16 weights and the row's f16 partials stay
+// bitwise.
 //
 // This source is the design record, not the artifact's generator: choreo
 // 1.0.8.pre-beta cannot lower a fill of an mma operand from a thread loop
@@ -23,17 +25,18 @@
 #define BK 32
 
 __co__ void f16_gemm_6144_split4_q5k(global u8 [M, GK * 176 / 256] wq,
-                                     global f32 [M, GK / BK, 2] plane,
                                      global f16 [N, K] act,
                                      global f16 [4, M, N] output) {
   int WARP_M = 64, WARP_N = 128, TILE_K = 64, SPLIT = 4;
 
   parallel {block_m, block_n, block_k} by [cdiv(M, WARP_M), cdiv(N, WARP_N), SPLIT] : block {
     // A 64-value tile of a row is one half of a 256-value block: 32 high-bit
-    // bytes at block offset 16 and the group pair's 32 nibble bytes at 48 +
-    // 32 * (iv_k % 4). The four group scales come from the plane instead.
+    // bytes at block offset 16, the group pair's 32 nibble bytes at 48 +
+    // 32 * (iv_k % 4), and the block's 16-byte header at offset 0 that carries
+    // the operands of the two group factors.
     shared u8 [WARP_M, BK] qh_s;
     shared u8 [WARP_M, BK] ql_s;
+    shared u8 [WARP_M, 16] h_s;
     shared f16 [WARP_M, TILE_K] w_s;
     shared f16 [WARP_N, TILE_K] rhs_s;
     parallel by 1 : group-4 {
@@ -42,11 +45,15 @@ __co__ void f16_gemm_6144_split4_q5k(global u8 [M, GK * 176 / 256] wq,
         if (iv_k >= block_k * cdiv(cdiv(K, TILE_K), SPLIT) && iv_k < (block_k + 1) * cdiv(cdiv(K, TILE_K), SPLIT)) {
           dma.copy wq.subspan(WARP_M, BK).at(block_m, iv_k / 4 * 176 + 16) => qh_s;
           dma.copy wq.subspan(WARP_M, BK).at(block_m, iv_k / 4 * 176 + 48 + iv_k % 4 * 32) => ql_s;
+          dma.copy wq.subspan(WARP_M, 16).at(block_m, iv_k / 4 * 176) => h_s;
           // q = low nibble (even group) or high nibble (odd group) of ql_s,
           //     plus 16 * bit (2 * (iv_k % 4) + group) of qh_s;
-          // value = a * q - b from the plane's (a, b) of that group.
+          // group_factor(h_s, i, g, 0) = d * scale and
+          // group_factor(h_s, i, g, 1) = minimum_scale * minimum, both rounded
+          // f32 from the header's d, dmin and 12 packed scale/min bytes;
+          // value = a * q - b.
           apply {i, j} in w_s.span {
-            w_s.at(i, j) = __to<f16>(plane.at(block_m * WARP_M + i, iv_k * (TILE_K / BK) + j / BK, 0) * __to<f32>(q(i, j)) - plane.at(block_m * WARP_M + i, iv_k * (TILE_K / BK) + j / BK, 1));
+            w_s.at(i, j) = __to<f16>(group_factor(h_s, i, 2 * (iv_k % 4) + j / BK, 0) * __to<f32>(q(i, j)) - group_factor(h_s, i, 2 * (iv_k % 4) + j / BK, 1));
           }
           dma.copy.swiz<128> act.chunkat(block_n, iv_k) => rhs_s;
           mma.row.row acc, w_s, rhs_s;

@@ -11,19 +11,21 @@
 //
 // What differs is the weight path. Instead of copying an f16 weight tile out of
 // a per-call staging buffer, the kernel copies one 64-value K tile of a row's
-// packed Q5_K block -- its 32 high-bit bytes and the 32 nibble bytes of its
-// group pair -- into shared and decodes them into the swizzled f16 A tile in
-// place, reading a compact per-group plane of (d*scale, minimum_scale*minimum)
-// instead of 63 MB of f16 weights. The per-value expression is the staged
-// kernel's: a and b are the plane's rounded f32 factors and the value is
-// __fmaf_rn(a, q, -b), i.e. the FMUL/FMUL/FFMA/F2FP.F16 sequence
-// q5_k_to_f16_kernel emits, so the f16 weights and the row's f16 partials stay
-// bitwise.
+// packed Q5_K block -- its 32 high-bit bytes, the 32 nibble bytes of its group
+// pair and the block's 16-byte header -- into shared and decodes them into the
+// swizzled f16 A tile in place, deriving each group's two f32 factors from the
+// staged header instead of staging 63 MB of f16 weights or a per-call factor
+// plane. The per-value expression is the staged kernel's: a and b are the
+// group's rounded f32 factors and the value is __fmaf_rn(a, q, -b), i.e. the
+// FMUL/FMUL/FFMA/F2FP.F16 sequence q5_k_to_f16_kernel emits. The factors use
+// the same d / minimum_scale / Q5_KBlock::scale_min extraction and the same two
+// f32 multiplies that kernel performs, so the f16 weights and the row's f16
+// partials stay bitwise.
 //
-// Repairs this artifact carries: the 72 KB pool of three activation tiles, two
+// Repairs this artifact carries: the 74 KB pool of three activation tiles, two
 // weight tiles, the two packed-byte stages and the f16 partial tile lives in
 // dynamic shared memory with a 1024-byte-aligned base (the B128 swizzle needs
-// it), so the launch opts into 73728 + 1023 bytes and the arm sets the attribute
+// it), so the launch opts into 75776 + 1023 bytes and the arm sets the attribute
 // once; three blocks per SM still admit the 320-block launch in one wave. The
 // in-shared fill writes the operand with regular stores, so it is fenced with
 // fence_view_async_shared() before the WGMMA reads it; the activation side
@@ -31,13 +33,15 @@
 // linear_arm.cu includes this file and owns the launch.
 
 // Pool layout (all 1024-byte aligned): three 16 KB activation tiles, two 8 KB
-// weight tiles, then two 4 KB packed-byte stages. The third activation tile and
-// the second packed stage let the next tile's copies be issued before this
-// tile's decode, so both overlap the decode and the WGMMA instead of
-// serializing with them.
+// weight tiles, then two packed-byte stages of 5 KB each (64 rows of the tile's
+// 64 packed bytes plus the 256-value block's 16-byte header). The third
+// activation tile and the second packed stage let the next tile's copies be
+// issued before this tile's decode, so both overlap the decode and the WGMMA
+// instead of serializing with them.
 constexpr int kQ5KActStage = 3 * 128 * 64 * 2;
 constexpr int kQ5KWeightStage = 2 * 64 * 64 * 2;
-constexpr int kQ5KPackedStage = 2 * 64 * 64;
+constexpr int kQ5KPackedRow = 64 + 16;
+constexpr int kQ5KPackedStage = 2 * 64 * kQ5KPackedRow;
 constexpr int kQ5KPoolBytes =
     kQ5KActStage + kQ5KWeightStage + kQ5KPackedStage;
 constexpr int kQ5KSharedBytes = kQ5KPoolBytes + (1024 - 1);
@@ -70,8 +74,7 @@ __device__ __forceinline__ auto q5k_act_tile(f16* tile) {
 }
 
 __global__ __launch_bounds__(128, 1) void
-__choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed,
-                                         const float* plane, f16* act,
+__choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
                                          f16* output, unsigned K, unsigned M,
                                          unsigned N) {
     extern __shared__ char __q5k_shared[];
@@ -86,7 +89,8 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed,
     f16* w_s0 = reinterpret_cast<f16*>(pool + 49152);
     f16* w_s1 = reinterpret_cast<f16*>(pool + 57344);
     unsigned char* pq_s0 = reinterpret_cast<unsigned char*>(pool + 65536);
-    unsigned char* pq_s1 = reinterpret_cast<unsigned char*>(pool + 69632);
+    unsigned char* pq_s1 =
+        reinterpret_cast<unsigned char*>(pool + 65536 + kQ5KPackedRow * 64);
 
     const int tid = threadIdx.x;
     const int row_base = static_cast<int>(blockIdx.x) * 64;
@@ -96,24 +100,26 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed,
     const unsigned pairs = (K + 511) / 512;
     const unsigned first = blockIdx.z * pairs * 2;
     const long packed_row_bytes = static_cast<long>(K / 256) * 176;
-    const long groups_per_row = static_cast<long>(K / 32);
 
-    // The 4 KB packed stage of one tile: per row, bytes [0, 32) are the
-    // 256-value block's high-bit bytes and [32, 64) its group pair's nibbles.
+    // The 5 KB packed stage of one tile: per row, bytes [0, 32) are the
+    // 256-value block's high-bit bytes, [32, 64) its group pair's nibbles and
+    // [64, 80) the block's header (d, minimum scale, 12 scale/min bytes).
     auto load_packed = [&](unsigned tile, unsigned char* stage) {
         const unsigned block = tile >> 2;
         const unsigned group_pair = tile & 3;
-        for (int chunk = tid; chunk < 256; chunk += 128) {
-            const int row = chunk >> 2;
-            const int part = chunk & 3;  // 0,1: high bits; 2,3: nibbles
+        for (int chunk = tid; chunk < 320; chunk += 128) {
+            const int row = chunk / 5;
+            const int part = chunk - row * 5;
+            const long within =
+                part == 4 ? 0
+                : part < 2 ? 16 + part * 16
+                           : 48 + static_cast<long>(group_pair) * 32 +
+                                 (part - 2) * 16;
             const long src_offset =
                 static_cast<long>(row_base + row) * packed_row_bytes +
-                static_cast<long>(block) * 176 +
-                (part < 2 ? 16 + part * 16
-                          : 48 + static_cast<long>(group_pair) * 32 +
-                                (part - 2) * 16);
-            q5k_cp_async_16(stage + row * 64 + part * 16, packed + src_offset,
-                            true);
+                static_cast<long>(block) * 176 + within;
+            q5k_cp_async_16(stage + row * kQ5KPackedRow + part * 16,
+                            packed + src_offset, true);
         }
     };
 
@@ -132,11 +138,12 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed,
     };
 
     // Decode one tile: one thread owns a whole 32-value group of one row, so it
-    // loads the group's four 16-byte qh words and four ql words, its single
-    // plane pair, and writes four 16-byte stores through the swizzled layout.
-    // The group's nibble shift and its qh bit position are hoisted per thread
-    // and the words are pre-masked, so the per-value work is a constant byte
-    // extract, one bit test, one IMAD for q and the fused multiply-add that
+    // loads the group's four 16-byte qh words, four ql words and its block's
+    // 16-byte header, derives the group's two f32 factors from the header, and
+    // writes four 16-byte stores through the swizzled layout. The group's
+    // nibble shift and its qh bit position are hoisted per thread and the
+    // words are pre-masked, so the per-value work is a constant byte extract,
+    // one bit test, one IMAD for q and the fused multiply-add that
     // q5_k_to_f16_kernel compiles to.
     auto decode = [&](unsigned tile, const unsigned char* stage,
                       f16* tile_smem) {
@@ -144,12 +151,14 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed,
         const int row = tid >> 1;
         const int group = tid & 1;
         const int j0 = group * 32;
-        const unsigned char* base = stage + row * 64;
+        const unsigned char* base = stage + row * kQ5KPackedRow;
         const uint4 qh0 = *reinterpret_cast<const uint4*>(base);
         const uint4 qh1 = *reinterpret_cast<const uint4*>(base + 16);
         const uint4 ql0 = *reinterpret_cast<const uint4*>(base + 32);
         const uint4 ql1 = *reinterpret_cast<const uint4*>(base + 48);
-        const int high_bit = 2 * static_cast<int>(tile & 3u) + group;
+        // The tile's two groups are the block's pair 2p and 2p+1, so this
+        // index selects each group's qh bit and its scale/min pair.
+        const int group_in_block = 2 * static_cast<int>(tile & 3u) + group;
         const unsigned nshift = group ? 4u : 0u;
         const unsigned nibble_mask = 0x0F0F0F0Fu;
         const unsigned nib[8] = {
@@ -157,14 +166,25 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed,
             (ql0.z >> nshift) & nibble_mask, (ql0.w >> nshift) & nibble_mask,
             (ql1.x >> nshift) & nibble_mask, (ql1.y >> nshift) & nibble_mask,
             (ql1.z >> nshift) & nibble_mask, (ql1.w >> nshift) & nibble_mask};
-        const unsigned bit[8] = {qh0.x >> high_bit, qh0.y >> high_bit,
-                                 qh0.z >> high_bit, qh0.w >> high_bit,
-                                 qh1.x >> high_bit, qh1.y >> high_bit,
-                                 qh1.z >> high_bit, qh1.w >> high_bit};
-        const long gk = static_cast<long>(tile) * 2 + group;
-        const float2 factors = __ldg(reinterpret_cast<const float2*>(
-            plane + (static_cast<long>(row_base + row) * groups_per_row + gk) *
-                        2));
+        const unsigned bit[8] = {qh0.x >> group_in_block,
+                                 qh0.y >> group_in_block,
+                                 qh0.z >> group_in_block,
+                                 qh0.w >> group_in_block,
+                                 qh1.x >> group_in_block,
+                                 qh1.y >> group_in_block,
+                                 qh1.z >> group_in_block,
+                                 qh1.w >> group_in_block};
+        const unsigned char* header = base + 64;
+        const float d = instinct::kernel::cuda::load_f16(header);
+        const float minimum_scale =
+            instinct::kernel::cuda::load_f16(header + 2);
+        int scale = 0;
+        int minimum = 0;
+        instinct::kernel::cuda::Q5_KBlock::scale_min(header + 4, group_in_block,
+                                                     scale, minimum);
+        const float2 factors =
+            make_float2(d * static_cast<float>(scale),
+                        minimum_scale * static_cast<float>(minimum));
 #pragma unroll
         for (int part = 0; part < 4; ++part) {
             alignas(16) f16 values[8];
