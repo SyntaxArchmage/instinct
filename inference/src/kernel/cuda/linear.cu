@@ -1887,6 +1887,41 @@ Status linear_q4_triple(
         plan::note(plan::Arm::Default);
         return finish_launch();
     }
+#if defined(INSTINCT_WITH_CROQTILE)
+    // At the prefill tile all three rows route to the CroqTile arm, so the
+    // fused triple runs wq's unsplit pipe and the wk/wv pair's two split8
+    // GEMMs concurrently over the pre-norm's caller-owned f16 tile and returns
+    // Unsupported for any shape or handle state it does not cover, which falls
+    // through to the two dispatches. A stale prepared handle stays with those
+    // dispatches, so it is rejected exactly as they reject it.
+    const bool triple_routed =
+        plan::lookup({plan::Op::Linear, first_type, seq, first_out_dim, in_dim,
+                      static_cast<std::int32_t>(Epilogue::None)}) ==
+            plan::Arm::CroqTileQ4Wgmma &&
+        plan::lookup({plan::Op::Linear, second_type, seq, second_out_dim, in_dim,
+                      static_cast<std::int32_t>(Epilogue::None)}) ==
+            plan::Arm::CroqTileQ4Wgmma &&
+        plan::lookup({plan::Op::Linear, third_type, seq, third_out_dim, in_dim,
+                      static_cast<std::int32_t>(Epilogue::None)}) ==
+            plan::Arm::CroqTileQ4Wgmma;
+    if (triple_routed && first_type == kTypeQ4_0 &&
+        second_type == kTypeQ4_0 && third_type == kTypeQ4_0 &&
+        prepared_is_live(prepared, seq, in_dim)) {
+        const Status status = croqtile::linear_triple(
+            first_weight, second_weight, third_weight, first_type, second_type,
+            third_type, seq, first_out_dim, second_out_dim, third_out_dim,
+            in_dim, first_y, second_y, third_y, prepared_f16);
+        if (status != Status::Unsupported) {
+            if (status != Status::Ok) return status;
+            // The fused call serves the three plan rows; keep the per-row
+            // counters aligned with the dispatches it replaces.
+            plan::note(plan::Arm::CroqTileQ4Wgmma);
+            plan::note(plan::Arm::CroqTileQ4Wgmma);
+            plan::note(plan::Arm::CroqTileQ4Wgmma);
+            return status;
+        }
+    }
+#endif
     // Every other call runs the dispatches the model makes, so the entry is
     // their drop-in (including their stale-handle and unsupported-type errors).
     // The pair entry takes one shape for both matrices, so dissimilar heights

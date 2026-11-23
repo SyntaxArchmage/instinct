@@ -64,6 +64,35 @@ struct Workspace {
 };
 thread_local Workspace workspace;
 
+// The fused attention triple overlaps two independent launch groups: the wk/wv
+// pair runs on this thread's second stream while the default stream runs wq and
+// its transpose. The stream is non-blocking so the legacy default stream does
+// not implicitly serialize against it; the two events order the pair after the
+// activation tile's producer and the paired combine after the pair. One forward
+// runs at a time per thread, so the single stream and its two events are
+// reused; like the workspace they are intentionally never destroyed.
+struct OverlayStream {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t tile_ready = nullptr;
+    cudaEvent_t pair_done = nullptr;
+};
+
+OverlayStream& overlay_stream() {
+    static thread_local OverlayStream state = [] {
+        OverlayStream created;
+        if (cudaStreamCreateWithFlags(&created.stream, cudaStreamNonBlocking) !=
+                cudaSuccess ||
+            cudaEventCreateWithFlags(&created.tile_ready,
+                                     cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&created.pair_done,
+                                     cudaEventDisableTiming) != cudaSuccess) {
+            created.stream = nullptr;
+        }
+        return created;
+    }();
+    return state;
+}
+
 // Grow-only: the MLP alternates between gate/up (out 17408, in 5120) and down
 // (out 5120, in 17408) every layer, so matching an exact shape would free and
 // reallocate twice per block. Capacity is the max over the routed shapes.
@@ -1480,6 +1509,110 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
         static_cast<const __half*>(workspace.partials),
         static_cast<const __half*>(workspace.partials_up), y0, y1, out_dim0,
         out_dim1, kSplitSeq, kSplits);
+    return cuda::finish_launch();
+}
+
+cuda::Status linear_triple(const void* weight0, const void* weight1,
+                           const void* weight2, std::int32_t type0,
+                           std::int32_t type1, std::int32_t type2, int seq,
+                           int out_dim0, int out_dim1, int out_dim2, int in_dim,
+                           float* y0, float* y1, float* y2,
+                           const cuda::F16Activation* prepared_f16) {
+    if (weight0 == nullptr || weight1 == nullptr || weight2 == nullptr ||
+        y0 == nullptr || y1 == nullptr || y2 == nullptr || seq <= 0 ||
+        out_dim0 <= 0 || out_dim1 <= 0 || out_dim2 <= 0 || in_dim <= 0) {
+        return cuda::Status::Error;
+    }
+    // The fused route is the plan's exact attention prologue: Q4_0 weights,
+    // 12288/1024/1024 x 5120 at the 128-token tile, with the pre-norm's
+    // caller-owned f16 tile live. Anything else stays with the caller's wq
+    // call plus the wk/wv pair.
+    if (type0 != instinct::kernel::kTypeQ4_0 ||
+        type1 != instinct::kernel::kTypeQ4_0 ||
+        type2 != instinct::kernel::kTypeQ4_0) {
+        return cuda::Status::Unsupported;
+    }
+    if (seq != kSplitSeq || in_dim != 5120 || out_dim0 != 12288 ||
+        out_dim1 != 1024 || out_dim2 != 1024) {
+        return cuda::Status::Unsupported;
+    }
+    if (!wgmma_device()) return cuda::Status::Unsupported;
+    const f16* tile = f16_activation_tile(prepared_f16, seq, in_dim);
+    if (tile == nullptr) return cuda::Status::Unsupported;
+    OverlayStream& overlay = overlay_stream();
+    if (overlay.stream == nullptr) return cuda::Status::Unsupported;
+
+    // The wq row keeps its unsplit output buffer and the pair its two split8
+    // f16 partial sets; the activation is the caller's tile, so nothing here
+    // stages one.
+    constexpr int kSplits = 8;
+    const std::size_t out_bytes =
+        static_cast<std::size_t>(out_dim0) * kSplitSeq * sizeof(float);
+    const std::size_t partial_bytes = static_cast<std::size_t>(kSplits) *
+                                      out_dim1 * kSplitSeq * sizeof(__half);
+    if (!reserve(workspace.out, workspace.out_capacity, out_bytes) ||
+        !reserve(workspace.partials, workspace.partial_capacity,
+                 partial_bytes) ||
+        !reserve(workspace.partials_up, workspace.partial_up_capacity,
+                 partial_bytes)) {
+        return cuda::Status::Error;
+    }
+
+    auto* wq0 =
+        const_cast<unsigned char*>(static_cast<const unsigned char*>(weight0));
+    auto* wd0 = reinterpret_cast<f16*>(const_cast<void*>(weight0));
+    auto* wq1 =
+        const_cast<unsigned char*>(static_cast<const unsigned char*>(weight1));
+    auto* wd1 = reinterpret_cast<f16*>(const_cast<void*>(weight1));
+    auto* wq2 =
+        const_cast<unsigned char*>(static_cast<const unsigned char*>(weight2));
+    auto* wd2 = reinterpret_cast<f16*>(const_cast<void*>(weight2));
+    f16* act = const_cast<f16*>(tile);
+
+    // The pair only needs the activation tile, so it starts on the overlay
+    // stream once the tile's producer (a pre-norm launch on the default
+    // stream) is done. wq and its transpose run on the default stream
+    // underneath the pair's two launches; the combine waits for the pair's
+    // event, which also keeps the partial buffers alive until it has read them.
+    if (cudaEventRecord(overlay.tile_ready, nullptr) != cudaSuccess ||
+        cudaStreamWaitEvent(overlay.stream, overlay.tile_ready) != cudaSuccess) {
+        return cuda::Status::Error;
+    }
+    const dim3 pair_grid((out_dim1 + 63) / 64, 1, kSplits);
+    __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<pair_grid, 128,
+                                                      kPipeRingShared,
+                                                      overlay.stream>>>(
+        wq1, wd1, act, static_cast<__half*>(workspace.partials),
+        static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim1),
+        static_cast<unsigned>(kSplitSeq));
+    __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<pair_grid, 128,
+                                                      kPipeRingShared,
+                                                      overlay.stream>>>(
+        wq2, wd2, act, static_cast<__half*>(workspace.partials_up),
+        static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim2),
+        static_cast<unsigned>(kSplitSeq));
+    if (cudaEventRecord(overlay.pair_done, overlay.stream) != cudaSuccess) {
+        return cuda::Status::Error;
+    }
+    // The wq row is the 192-block unsplit pipe, one block of which co-resides
+    // with one pair block per SM; its transpose reads the arm-owned output on
+    // the same stream, so it is complete before the combine.
+    const dim3 wide_grid((out_dim0 + 63) / 64, (seq + 127) / 128);
+    __choreo_device_q4_0_wgmma_5120_pipe<<<wide_grid, 128, kPipeRingShared>>>(
+        wq0, wd0, act, static_cast<float*>(workspace.out),
+        static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim0),
+        static_cast<unsigned>(seq));
+    const dim3 wide_tgrid(seq / 32, out_dim0 / 32);
+    transpose_epilogue_float4_kernel<<<wide_tgrid, dim3(8, 32)>>>(
+        static_cast<const float*>(workspace.out), y0, out_dim0, seq, {});
+    if (cudaStreamWaitEvent(nullptr, overlay.pair_done) != cudaSuccess) {
+        return cuda::Status::Error;
+    }
+    const dim3 pair_tgrid(seq / 32, out_dim1 / 32);
+    combine_pair_float4_kernel<<<pair_tgrid, dim3(8, 32)>>>(
+        static_cast<const __half*>(workspace.partials),
+        static_cast<const __half*>(workspace.partials_up), y1, y2, out_dim1,
+        kSplitSeq, kSplits);
     return cuda::finish_launch();
 }
 }  // namespace instinct::kernel::croqtile

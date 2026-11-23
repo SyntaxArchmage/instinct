@@ -3148,6 +3148,19 @@ void check_q4_triple() {
     compare_seq("producer tile", kFull);
     CHECK(triple_with(normed, &full_handle, &produced) == Status::Ok);
     compare_seq("tile + q8", kFull);
+    // A stale q8 handle is rejected at the prefill tile exactly as the two
+    // calls reject it, even though the fused route reads only the tile: the
+    // entry keeps their live-handle check.
+    instinct::kernel::cuda::Q4Activation stale_full;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kFull, kIn,
+                                              1e-5f, normed,
+                                              &stale_full) == Status::Ok);
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kFull, kIn,
+                                              1e-5f, normed,
+                                              &full_handle) == Status::Ok);
+    CHECK(triple_with(normed, &stale_full, &produced) == Status::Error);
+    std::printf("q4 triple prefill tile stale handle rejected as the singles "
+                "do\n");
     instinct::kernel::cuda::F16Activation dead;
     CHECK(triple_with(normed, nullptr, &dead) == Status::Ok);
     // The dead tile stages from x in-call; the singles do the same.
@@ -3170,6 +3183,50 @@ void check_q4_triple() {
     CHECK(triple_with(static_cast<const float*>(device_other.data()), nullptr,
                       &produced) == Status::Ok);
     compare_seq("tile over x", kFull);
+
+    // (h) The fused triple against the two entries it replaces at the full
+    // tile: the wq unsplit pipe and its transpose on the default stream while
+    // the wk/wv pair's two split8 GEMMs run on the arm's overlay stream, then
+    // one paired combine. Both sides run the same kernels over the same tile,
+    // so the fused outputs stay bitwise; the row must clear the plan's 2% bar
+    // before the model's prefill takes it.
+    auto time_calls = [&](auto&& run) {
+        for (int warmup = 0; warmup < 2; ++warmup) CHECK(run() == Status::Ok);
+        cudaEvent_t start;
+        cudaEvent_t stop;
+        CHECK(cudaEventCreate(&start) == cudaSuccess);
+        CHECK(cudaEventCreate(&stop) == cudaSuccess);
+        constexpr int kReps = 10;
+        {
+            instinct::kernel::cuda::DeferSync defer;
+            CHECK(cudaEventRecord(start) == cudaSuccess);
+            for (int rep = 0; rep < kReps; ++rep) CHECK(run() == Status::Ok);
+            CHECK(cudaEventRecord(stop) == cudaSuccess);
+            CHECK(cudaEventSynchronize(stop) == cudaSuccess);
+        }
+        float ms = 0.0f;
+        CHECK(cudaEventElapsedTime(&ms, start, stop) == cudaSuccess);
+        CHECK(cudaEventDestroy(start) == cudaSuccess);
+        CHECK(cudaEventDestroy(stop) == cudaSuccess);
+        return ms / kReps;
+    };
+    auto run_fused = [&]() { return triple_with(normed, nullptr, &produced); };
+    auto run_two_entries = [&]() {
+        Status status = instinct::kernel::cuda::linear(
+            first_ptr, instinct::test::kQ4_0, normed, kFull, kFirstOut, kIn,
+            ref_first_ptr, nullptr, &produced);
+        if (status != Status::Ok) return status;
+        return instinct::kernel::cuda::linear_pair(
+            second_ptr, third_ptr, instinct::test::kQ4_0,
+            instinct::test::kQ4_0, normed, kFull, kSecondOut, kIn,
+            ref_second_ptr, ref_third_ptr, nullptr, &produced);
+    };
+    const double fused_ms = time_calls(run_fused);
+    const double two_entries_ms = time_calls(run_two_entries);
+    std::printf("q4 triple 128/12288+1024+1024/5120: two_entries=%.3f ms "
+                "fused=%.3f ms speedup=%.2fx\n",
+                two_entries_ms, fused_ms, two_entries_ms / fused_ms);
+    CHECK(fused_ms < two_entries_ms * 0.98);
 #endif
 }
 

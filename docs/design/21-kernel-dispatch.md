@@ -161,6 +161,23 @@ struct Key {
   batch 128 的 prepared 与现场 quantize 两例、以及其它宽度上全部逐位。
   pinned ctx-4096 median 1568.84 → 1575.75 / 1575.58 t/s（+0.44% / +0.43%，
   两次运行）。
+- attention prologue 的三行入口（`kc::linear_q4_triple` → 新增的
+  `croqtile::linear_triple`）：三行 key 都命中 arm、类型都是 Q4_0、形状是
+  12288/1024/1024×5120、seq=128 且 pre-norm 的 caller-owned f16 tile live 时，
+  wq 的 unsplit pipe（192 block）与 transpose-epilogue 留在 default stream，wk/wv
+  两条 `q4_0_wgmma_5120_split8_f16p_pipe` 发到 thread-local non-blocking stream
+  （tile producer 之后记录 event、paired combine 之前等该 stream 的 event），
+  最后用一个 paired None-epilogue combine 写 wk/wv。三条 kernel、partials 与输出
+  都与两次调用完全相同且互不共享 buffer，所以两处融合输出**逐位**；stale q8
+  handle 仍走两次 dispatch 并被拒，dead/mismatched tile、seq≠128、非 Q4_0 或
+  非该形状也回退 `linear(wq) + linear_pair(wk,wv)`。融合调用按三行记三次 arm
+  invocation，`models.cuda_real_model` 的逐层计数不变。实测 `test_cuda_linear`
+  的 128/12288+1024+1024/5120 行：two_entries 0.222 → fused 0.192 ms
+  （1.16×，~30 µs/layer，go/no-go bar 2%）；nsys 4096-token prefill 窗口里
+  每个可配对的 prologue 都出现两流重叠（511/511），prologue span（wq start →
+  combine end）median 220.1 → 187.1 µs，wq kernel 153.2 → 159.2 µs、pair 每侧
+  27.0 → 62-115 µs（SM 竞争把 pair 拉长，但 wall time 仍缩短），pair 的尾部约
+  +21 µs 后 transpose/combine 收尾；10 个注册行的 sentinel 不变。
 - activation staging 的 f32 直通：没有 prepared q8 handle 的调用（部署中只有
   attention wo 的 16 层与 GDN ssm_out 的 48 层）原先先把 f32 写进 q8 workspace
   （3.1 MB read + 0.4 MB write），再从那里 dequant 出 f16 tile（0.4 MB read +
