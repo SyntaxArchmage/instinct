@@ -379,6 +379,30 @@ struct Key {
   在源码层钉住三处 stage 读片段并断言全局 `(f16*)wd` 不再出现。kernel-only 行
   gate2b3 0.171、wqkv2b3 0.097、z2 0.078 ms（对照计划记录的 0.171 / 0.097 /
   0.075-0.079，均在噪声内）。
+- 17408 split4 的 f16p pipe（`q4_0_wgmma_17408_split4_f16p_pipe`，MLP down 行）
+  做同一处 stage-sourced scale repair：发射出的六处 `*((f16*)wd + ...)` 全局 load
+  换成 staged block 头的 shared 读（`stage*4608 + i*72 + (j/32)*18`，后半 `+36`，
+  stage 变量与该 block 的 qs 读一致），乘法与 `f32_to_f16` nibble 表达式未动，
+  因此 f16 partials 逐位不变（`test_croqtile_pipe` 的 5120×17408 seq 128 与
+  60-token tail 对 serial split4 参照 bitwise_diff=0；`test_kernel_plan` 的 down
+  sentinel 0.00930023 与其余全部 sentinel exact；`test_cuda_linear` 的 fused
+  gate/up、pair、triple、gdn-pair 行仍 bitwise）。部署 artifact 的六处 scale 由
+  每线程静态 24 个 `LDG.E.U16` 变成 24 个 `LDS.U16`；HEAD 与 working tree 按同一
+  组 flags 各再编一份作对照，LDG 总数 117 → 93、LDS 131 → 155，REG 151 /
+  LOCAL 0 / STACK 8 两侧相同，说明这条 repair 不动 register 与 spill；部署
+  artifact 是 REG 148 / LOCAL 0，`test_croqtile_pipe` 的 occupancy 仍是每 SM
+  3 block。kernel 保留 `wd` 参数槽与 wrapper 的 shape 校验（launch 不变），只是
+  dequant 不再读它；provenance 头与 .co 头把这条记为 stage-sourced scale
+  repair，`test_croqtile_pipe` 在源码层钉住三处 stage 读片段并断言全局
+  `(f16*)wd` 不再出现。同 session 对照 clean 树（同一 build 目录、同一组
+  flags 各编一份）：kernel-only 行 down4_f16p 0.144 vs clean 0.153 ms
+  （同 session f32 split4 参照 0.157 / 0.160，1.09×），`test_kernel_plan` 的
+  128/5120/17408/1 行 0.160 vs clean 0.166 ms，两侧都远离 2% 噪声带。
+  tuning ctx-4096 用两个二进制做四对交替 A/B（clean 4 次 5-rep median
+  1761.92 / 1764.00 / 1767.31 / 1769.56，implemented 4 次 1765.82 /
+  1775.61 / 1775.95 / 1776.00 t/s）：每一对 implemented 都高于 clean，
+  四对 delta +0.22 / +0.66 / +0.49 / +0.36%，median-of-medians
+  1765.66 → 1775.78（+0.57%），decode 75.79-75.94 t/s 均在带内，1755 MHz。
 - wk/wv 的成对入口把两条 split8 kernel 也打包进一个 grid：第二个矩阵的
   weight view（以及 dequant 的 f16 scale view）与 partials 作为 kernel 的可选
   参数，`grid.y` 选矩阵，16 × 2 × 8 = 256 block 合成一次 launch，替代两次各

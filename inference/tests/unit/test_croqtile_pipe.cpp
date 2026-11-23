@@ -266,6 +266,19 @@ void check_launch_contracts() {
           std::string::npos);
     CHECK(down4_f16p_source.find("unsigned K, unsigned M, unsigned N") ==
           std::string::npos);
+    // The dequant's 32-value block scale comes from the staged 18-byte block
+    // (the bytes the cp.async copy already moves), not from the global wd
+    // view: the emitted six `*((f16*)wd + ...)` loads and their address chains
+    // are gone. A plain regeneration would restore them.
+    CHECK(down4_f16p_source.find("// Post-generation repair (stage-sourced "
+                                 "scale):") != std::string::npos);
+    CHECK(down4_f16p_source.find("(f16*)(wq_s + (wcur) * 4608") !=
+          std::string::npos);
+    CHECK(down4_f16p_source.find("(f16*)(wq_s + (lcur) * 4608") !=
+          std::string::npos);
+    CHECK(down4_f16p_source.find("(f16*)(wq_s + (last_stage) * 4608") !=
+          std::string::npos);
+    CHECK(down4_f16p_source.find("(f16*)wd") == std::string::npos);
     // The Q4_1 4-way pipeline has the same 320-block launch and carries the
     // same bound: its natural form already won (1.10x), and one wave takes it
     // to 1.57x.
