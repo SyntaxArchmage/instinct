@@ -836,6 +836,20 @@ const f16* f16_activation_tile(const cuda::F16Activation* prepared_f16, int seq,
     return static_cast<const f16*>(workspace.act_swiglu);
 }
 
+// The f16 activation tile a routed GEMM reads: the live prepared tile when one
+// resolves, otherwise the staging pass over x into the arm-owned tile. `pad`
+// stages the whole split tile so a partial chunk's combine can read its first
+// seq columns. The caller reserves the tile buffer before asking, since the
+// staging pass writes the arm-owned one.
+f16* activation_tile_or_stage(const float* x, int seq, int in_dim, bool pad,
+                              const cuda::Q4Activation* prepared,
+                              const cuda::F16Activation* prepared_f16) {
+    const f16* ready = f16_activation_tile(prepared_f16, seq, in_dim);
+    if (ready == nullptr) stage_activation(x, seq, in_dim, pad, prepared);
+    return ready != nullptr ? const_cast<f16*>(ready)
+                            : static_cast<f16*>(workspace.act);
+}
+
 // Q5_K shares the split-K geometry with the Q4_0 arm but not the weight path:
 // the packed weights are staged to f16 once per call and the plain f16 GEMM
 // runs on them. The plan registers only the ssm_out shape (in_dim 6144,
@@ -920,7 +934,6 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
 
     // The Q4_1 down rows consume the fused pair's f16 swiglu tile exactly like
     // the Q4_0 path: a live handle replaces the staging pass.
-    const f16* ready = f16_activation_tile(prepared_f16, seq, in_dim);
     if (!reserve(workspace.act, workspace.act_capacity,
                  static_cast<std::size_t>(kSplitSeq) * in_dim * sizeof(__half)) ||
         !reserve(workspace.partials, workspace.partial_capacity,
@@ -929,9 +942,8 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
         return cuda::Status::Error;
     }
 
-    if (ready == nullptr) stage_activation(x, seq, in_dim, true, prepared);
-    f16* act = ready != nullptr ? const_cast<f16*>(ready)
-                                : static_cast<f16*>(workspace.act);
+    f16* act =
+        activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
     // The packed Q4_1 buffer is viewed as qs bytes and as the two f16 words of
     // each block: d at the block's first word, m at the next one.
     const int out_blocks = (out_dim + 63) / 64;
@@ -1002,12 +1014,6 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     }
     if (!wgmma_device()) return cuda::Status::Unsupported;
 
-    // A live f16 handle from a fused gate/up call already carries this exact
-    // tile (or the caller owns it): it replaces the staging pass with that
-    // tile. A dead or mismatched handle is ignored and the call stages from x
-    // as usual, so a stale handle is never used.
-    const f16* ready = f16_activation_tile(prepared_f16, seq, in_dim);
-
     // Split-K geometry: the arm's per-block cost is one serial K loop, so a
     // launch whose output blocks fit inside a wave leaves that loop on the
     // critical path for every block. Splitting K across output-block-sized
@@ -1025,9 +1031,8 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         return cuda::Status::Error;
     }
 
-    if (ready == nullptr) stage_activation(x, seq, in_dim, splits > 0, prepared);
-    f16* act = ready != nullptr ? const_cast<f16*>(ready)
-                                : static_cast<f16*>(workspace.act);
+    f16* act = activation_tile_or_stage(x, seq, in_dim, splits > 0, prepared,
+                                        prepared_f16);
 
     // The split rows whose store and combine dominate take f16 partials at the
     // full tile when the combine's float4 path applies: the 5120 rows (GDN z,
@@ -1287,10 +1292,8 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     // combine. The single-row path would stage the same tile twice and would
     // read f32 partials; both sets here are f16, so both kernels write half the
     // bytes and the combine reads half.
-    const f16* ready = f16_activation_tile(prepared_f16, seq, in_dim);
-    if (ready == nullptr) stage_activation(x, seq, in_dim, true, prepared);
-    f16* act = ready != nullptr ? const_cast<f16*>(ready)
-                                : static_cast<f16*>(workspace.act);
+    f16* act =
+        activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 sgrid(out_blocks, 1, kSplits);
     auto* gate_wq =
@@ -1337,7 +1340,8 @@ cuda::Status linear_pair(const void* weight0, const void* weight1,
                          std::int32_t type0, std::int32_t type1,
                          const float* x, int seq, int out_dim, int in_dim,
                          float* y0, float* y1,
-                         const cuda::Q4Activation* prepared) {
+                         const cuda::Q4Activation* prepared,
+                         const cuda::F16Activation* prepared_f16) {
     if (weight0 == nullptr || weight1 == nullptr || x == nullptr ||
         y0 == nullptr || y1 == nullptr || seq <= 0 || out_dim <= 0 ||
         in_dim <= 0) {
@@ -1369,11 +1373,13 @@ cuda::Status linear_pair(const void* weight0, const void* weight1,
         return cuda::Status::Error;
     }
 
-    // Both matrices share the prepared activation: stage it once and run the
-    // two pipelined split8 f16-partials kernels into separate partial sets
-    // before the paired combine. The two single-row calls would stage the same
-    // tile twice and run two combines.
-    stage_activation(x, seq, in_dim, true, prepared);
+    // Both matrices share the prepared activation: consume the caller-owned f16
+    // tile when one is live, otherwise stage once, and run the two pipelined
+    // split8 f16-partials kernels into separate partial sets before the paired
+    // combine. The two single-row calls would stage the same tile twice and run
+    // two combines.
+    f16* act =
+        activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 sgrid(out_blocks, 1, kSplits);
     auto* wq0 =
@@ -1384,12 +1390,12 @@ cuda::Status linear_pair(const void* weight0, const void* weight1,
     auto* wd1 = reinterpret_cast<f16*>(const_cast<void*>(weight1));
     __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<
         sgrid, 128, kPipeRingShared>>>(
-        wq0, wd0, static_cast<f16*>(workspace.act),
+        wq0, wd0, act,
         static_cast<__half*>(workspace.partials), static_cast<unsigned>(in_dim),
         static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq));
     __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<
         sgrid, 128, kPipeRingShared>>>(
-        wq1, wd1, static_cast<f16*>(workspace.act),
+        wq1, wd1, act,
         static_cast<__half*>(workspace.partials_up),
         static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
         static_cast<unsigned>(kSplitSeq));
@@ -1405,7 +1411,8 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
                                  std::int32_t type0, std::int32_t type1,
                                  const float* x, int seq, int out_dim0,
                                  int out_dim1, int in_dim, float* y0, float* y1,
-                                 const cuda::Q4Activation* prepared) {
+                                 const cuda::Q4Activation* prepared,
+                                 const cuda::F16Activation* prepared_f16) {
     if (weight0 == nullptr || weight1 == nullptr || x == nullptr ||
         y0 == nullptr || y1 == nullptr || seq <= 0 || out_dim0 <= 0 ||
         out_dim1 <= 0 || in_dim <= 0) {
@@ -1440,11 +1447,13 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
         return cuda::Status::Error;
     }
 
-    // Both matrices share the prepared activation: stage it once and run the
-    // two bounded 2-way f16-partials kernels into separate partial sets before
-    // one paired combine over both heights. The two single-row calls would
-    // stage the same tile twice and run two combines.
-    stage_activation(x, seq, in_dim, true, prepared);
+    // Both matrices share the prepared activation: consume the caller-owned f16
+    // tile when one is live, otherwise stage once, and run the two bounded
+    // 2-way f16-partials kernels into separate partial sets before one paired
+    // combine over both heights. The two single-row calls would stage the same
+    // tile twice and run two combines.
+    f16* act =
+        activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
     auto* wq0 =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(weight0));
     auto* wd0 = reinterpret_cast<f16*>(const_cast<void*>(weight0));
@@ -1455,12 +1464,12 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
     const dim3 sgrid1((out_dim1 + 63) / 64, 1, kSplits);
     __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
         sgrid0, 128, kPipeRingShared>>>(
-        wq0, wd0, static_cast<f16*>(workspace.act),
+        wq0, wd0, act,
         static_cast<__half*>(workspace.partials), static_cast<unsigned>(in_dim),
         static_cast<unsigned>(out_dim0), static_cast<unsigned>(kSplitSeq));
     __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
         sgrid1, 128, kPipeRingShared>>>(
-        wq1, wd1, static_cast<f16*>(workspace.act),
+        wq1, wd1, act,
         static_cast<__half*>(workspace.partials_up),
         static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim1),
         static_cast<unsigned>(kSplitSeq));

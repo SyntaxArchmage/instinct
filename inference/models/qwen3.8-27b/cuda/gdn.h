@@ -52,6 +52,9 @@ struct DeviceGdnWorkspace {
     runtime::cuda::DeviceBuffer beta;
     runtime::cuda::DeviceBuffer alpha;
     runtime::cuda::DeviceBuffer o;
+    // At the prefill width the pre-norm fills this f16 activation tile, which
+    // the routed wqkv/z pair consumes instead of staging its own.
+    runtime::cuda::DeviceBuffer tile;
 
     bool reserve(int seq, int hidden, int conv_channels, int d_inner, int n_v_heads);
 };

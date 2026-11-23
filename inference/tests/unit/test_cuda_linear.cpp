@@ -2043,7 +2043,8 @@ void check_alpha_beta_pair_guard() {
 // The GDN projection prologue: the two wide Q4_0 projections (wqkv 10240x5120,
 // z 6144x5120) and the narrow F32 sigmoid/softplus pair (beta/alpha 48x5120)
 // read one activation. The fused entry must be bitwise with the four single
-// calls at the deployed decode width, with and without a prepared handle, and
+// calls at the deployed decode and prefill widths, with and without a prepared
+// handle (and with the pre-norm's caller-owned tile at the prefill tile), and
 // every fallback must reproduce the three dispatches bitwise; a stale handle
 // must be rejected exactly as the singles reject it.
 void check_gdn_prologue_pair() {
@@ -2519,13 +2520,95 @@ void check_gdn_prologue_pair() {
                 two_calls_ms, fused_ms, two_calls_ms / fused_ms);
     CHECK(fused_ms < two_calls_ms);
 #endif
+
+    // (j.1) The pre-norm's producer tile: at the prefill tile the norm fills
+    // the wide pair's f16 activation itself (bitwise with the q8 -> f16
+    // staging) and the entry consumes it instead of staging, with and without
+    // a prepared q8 handle. A dead or shape-mismatched tile must fall back to
+    // the entry's own staging, also bitwise.
+    {
+        instinct::test::DeviceBuffer device_tile;
+        CHECK(device_tile.allocate(static_cast<std::size_t>(kFull) * kIn *
+                                   sizeof(std::uint16_t)));
+        instinct::kernel::cuda::F16Activation produced;
+        produced.data = device_tile.data();
+        CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kFull, kIn,
+                                                  1e-5f, normed, nullptr,
+                                                  &produced) == Status::Ok);
+        CHECK(produced.seq == kFull);
+        CHECK(produced.in_dim == kIn);
+        CHECK(produced.data == device_tile.data());
+        auto pair_with = [&](const float* input,
+                             const instinct::kernel::cuda::Q4Activation* handle,
+                             const instinct::kernel::cuda::F16Activation* tile) {
+            return instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+                wide_ptr, second_ptr, sigmoid_ptr, softplus_ptr,
+                instinct::test::kQ4_0, instinct::test::kQ4_0,
+                instinct::kernel::kTypeF32, input, kFull, kWideOut, kSecondOut,
+                kNarrowOut, kIn, bias_ptr, scale_ptr, fused_wide_ptr,
+                fused_second_ptr, fused_sigmoid_ptr, fused_softplus_ptr, handle,
+                tile);
+        };
+        // The q8-staged singles the tile replaces.
+        instinct::kernel::cuda::Q4Activation full_handle;
+        CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kFull, kIn,
+                                                  1e-5f, normed,
+                                                  &full_handle) == Status::Ok);
+        run_singles(normed, kFull, ref_wide_ptr, ref_second_ptr, ref_sigmoid_ptr,
+                    ref_softplus_ptr, &full_handle);
+        CHECK(pair_with(normed, nullptr, &produced) == Status::Ok);
+        compare_seq("prefill tile", kFull);
+        CHECK(pair_with(normed, &full_handle, &produced) == Status::Ok);
+        compare_seq("tile + q8", kFull);
+        instinct::kernel::cuda::F16Activation dead;
+        CHECK(pair_with(normed, nullptr, &dead) == Status::Ok);
+        // The dead tile stages from x in-call; the singles do the same.
+        run_singles(normed, kFull, ref_wide_ptr, ref_second_ptr, ref_sigmoid_ptr,
+                    ref_softplus_ptr, nullptr);
+        compare_seq("dead tile", kFull);
+        instinct::kernel::cuda::F16Activation mismatched = produced;
+        mismatched.in_dim = kIn / 2;
+        CHECK(pair_with(normed, nullptr, &mismatched) == Status::Ok);
+        compare_seq("mismatched tile", kFull);
+#if defined(INSTINCT_WITH_CROQTILE)
+        // Prove the wide pair consumed the tile instead of staging: name a
+        // different f32 buffer as x. The narrow F32 rows have no tile route, so
+        // only the two wide outputs stay bitwise with the q8-staged reference.
+        const auto other = instinct::test::pattern(
+            static_cast<std::size_t>(kFull) * kIn, 2, 1, 3);
+        instinct::test::DeviceBuffer device_other;
+        CHECK(device_other.allocate(x_bytes));
+        CHECK(device_other.upload(other.data(), x_bytes));
+        CHECK(pair_with(static_cast<const float*>(device_other.data()), nullptr,
+                        &produced) == Status::Ok);
+        const auto wide_same = [](instinct::test::DeviceBuffer& left,
+                                  instinct::test::DeviceBuffer& right,
+                                  std::size_t elements) {
+            std::vector<float> a(elements);
+            std::vector<float> b(elements);
+            CHECK(left.download(a.data(), elements * sizeof(float)));
+            CHECK(right.download(b.data(), elements * sizeof(float)));
+            return std::memcmp(a.data(), b.data(), elements * sizeof(float)) == 0;
+        };
+        const std::size_t wide_elems = static_cast<std::size_t>(kFull) * kWideOut;
+        const std::size_t second_elems =
+            static_cast<std::size_t>(kFull) * kSecondOut;
+        const bool wide_ok = wide_same(fused_wide, ref_wide, wide_elems);
+        const bool second_ok = wide_same(fused_second, ref_second, second_elems);
+        std::printf("gdn prologue pair tile over x: wqkv=%s z=%s\n",
+                    wide_ok ? "bitwise" : "DIFF", second_ok ? "bitwise" : "DIFF");
+        CHECK(wide_ok);
+        CHECK(second_ok);
+#endif
+    }
 }
 
 // The attention projection prologue: wq (12288x5120) and the wk/wv pair
-// (1024x5120 each) read one activation. The fused entry must be bitwise with
-// linear() + linear_pair() at the deployed decode width, with and without a
-// prepared handle, and every fallback must reproduce those two calls bitwise; a
-// stale handle must be rejected exactly as they reject it.
+// (1024x5120 each) read one activation. The entry must be bitwise with
+// linear() + linear_pair() at the deployed decode width, and with the pre-norm's
+// caller-owned tile at the prefill tile, with and without a prepared q8 handle;
+// every fallback must reproduce those two calls bitwise, and a stale handle must
+// be rejected exactly as they reject it.
 void check_q4_triple() {
     using instinct::kernel::cuda::Status;
     constexpr int kFirstOut = 12288;  // 2 * q_dim
@@ -2533,6 +2616,7 @@ void check_q4_triple() {
     constexpr int kThirdOut = 1024;   // kv_dim
     constexpr int kIn = 5120;         // embedding_length
     constexpr int kPartial = 60;      // a seq that does not fill an 8-token tile
+    constexpr int kFull = 128;        // the plan rows' exact prefill width
     const auto first_weight = instinct::test::q4_0_data(
         static_cast<std::size_t>(kFirstOut) * kIn);
     const auto second_weight = instinct::test::q4_0_data(
@@ -2554,13 +2638,13 @@ void check_q4_triple() {
     instinct::test::DeviceBuffer ref_second;
     instinct::test::DeviceBuffer ref_third;
     const std::size_t first_bytes =
-        static_cast<std::size_t>(kPartial) * kFirstOut * sizeof(float);
+        static_cast<std::size_t>(kFull) * kFirstOut * sizeof(float);
     const std::size_t second_bytes =
-        static_cast<std::size_t>(kPartial) * kSecondOut * sizeof(float);
+        static_cast<std::size_t>(kFull) * kSecondOut * sizeof(float);
     const std::size_t third_bytes =
-        static_cast<std::size_t>(kPartial) * kThirdOut * sizeof(float);
+        static_cast<std::size_t>(kFull) * kThirdOut * sizeof(float);
     const std::size_t x_bytes =
-        static_cast<std::size_t>(kPartial) * kIn * sizeof(float);
+        static_cast<std::size_t>(kFull) * kIn * sizeof(float);
     CHECK(device_first.allocate(first_weight.size()));
     CHECK(device_first.upload(first_weight.data(), first_weight.size()));
     CHECK(device_second.allocate(second_weight.size()));
@@ -2779,6 +2863,68 @@ void check_q4_triple() {
                   kIn, ref_third_ptr, nullptr) == Status::Ok);
         compare("tail rows", kTailFirst, kTailSecond, kTailThird);
     }
+
+    // (g) The attention prologue's caller-owned tile: at the 128-token tile the
+    // pre-norm fills the f16 activation itself (bitwise with the q8 -> f16
+    // staging), and the entry's wq single and wk/wv pair consume it instead of
+    // staging. The tile-driven calls must stay bitwise with the q8-staged
+    // calls, with and without a prepared q8 handle; a dead or shape-mismatched
+    // tile must fall back to the in-call quantization, also bitwise.
+    const auto full_x = instinct::test::pattern(
+        static_cast<std::size_t>(kFull) * kIn, 9, 4, 17);
+    CHECK(device_x.upload(full_x.data(), full_x.size() * sizeof(float)));
+    instinct::test::DeviceBuffer device_tile;
+    CHECK(device_tile.allocate(static_cast<std::size_t>(kFull) * kIn *
+                               sizeof(std::uint16_t)));
+    instinct::kernel::cuda::Q4Activation full_handle;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kFull, kIn, 1e-5f,
+                                              normed, &full_handle) == Status::Ok);
+    run_singles(normed, kFull, ref_first_ptr, ref_second_ptr, ref_third_ptr,
+                &full_handle);
+    instinct::kernel::cuda::F16Activation produced;
+    produced.data = device_tile.data();
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, kFull, kIn, 1e-5f,
+                                              normed, nullptr,
+                                              &produced) == Status::Ok);
+    CHECK(produced.seq == kFull);
+    CHECK(produced.in_dim == kIn);
+    CHECK(produced.data == device_tile.data());
+    auto triple_with = [&](const float* input,
+                           const instinct::kernel::cuda::Q4Activation* handle,
+                           const instinct::kernel::cuda::F16Activation* tile) {
+        return instinct::kernel::cuda::linear_q4_triple(
+            first_ptr, second_ptr, third_ptr, instinct::test::kQ4_0,
+            instinct::test::kQ4_0, instinct::test::kQ4_0, input, kFull, kFirstOut,
+            kSecondOut, kThirdOut, kIn, fused_first_ptr, fused_second_ptr,
+            fused_third_ptr, handle, tile);
+    };
+    CHECK(triple_with(normed, nullptr, &produced) == Status::Ok);
+    compare_seq("producer tile", kFull);
+    CHECK(triple_with(normed, &full_handle, &produced) == Status::Ok);
+    compare_seq("tile + q8", kFull);
+    instinct::kernel::cuda::F16Activation dead;
+    CHECK(triple_with(normed, nullptr, &dead) == Status::Ok);
+    // The dead tile stages from x in-call; the singles do the same.
+    run_singles(normed, kFull, ref_first_ptr, ref_second_ptr, ref_third_ptr,
+                nullptr);
+    compare_seq("dead tile", kFull);
+    instinct::kernel::cuda::F16Activation mismatched = produced;
+    mismatched.in_dim = kIn / 2;
+    CHECK(triple_with(normed, nullptr, &mismatched) == Status::Ok);
+    compare_seq("mismatched tile", kFull);
+#if defined(INSTINCT_WITH_CROQTILE)
+    // Prove the entry consumed the tile instead of staging: name a different
+    // f32 buffer as x, so a fallback would quantize that buffer and miss the
+    // q8-staged reference. Only the arm route can stay bitwise here.
+    const auto other =
+        instinct::test::pattern(static_cast<std::size_t>(kFull) * kIn, 2, 1, 3);
+    instinct::test::DeviceBuffer device_other;
+    CHECK(device_other.allocate(x_bytes));
+    CHECK(device_other.upload(other.data(), x_bytes));
+    CHECK(triple_with(static_cast<const float*>(device_other.data()), nullptr,
+                      &produced) == Status::Ok);
+    compare_seq("tile over x", kFull);
+#endif
 }
 
 // The batched GDN path needs seq=group to be bitwise identical to B seq=1

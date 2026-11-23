@@ -70,21 +70,27 @@ bool quantize_activation_q8(const float* x, int seq, int in_dim);
 // (values and scales) or rms_norm_silu_mul_q8 (values, scales and the min-term
 // plane); it is used for Q4_0/Q4_1 weights and for Q5_K when the handle's
 // with_terms bit says the min-term plane is part of the fill, and must match
-// seq/in_dim.
+// seq/in_dim. `prepared_f16` optionally names a caller-owned f16 tile of x: a
+// routed arm consumes it and skips its staging pass, and any other route stages
+// or quantizes from x as usual, so the tile is only a saving.
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
               int out_dim, int in_dim, float* y,
-              const Q4Activation* prepared = nullptr);
+              const Q4Activation* prepared = nullptr,
+              const F16Activation* prepared_f16 = nullptr);
 
 // Two plain matrices of identical shape over one activation in a single
 // launch: y0 = weight0 * x and y1 = weight1 * x. Each block runs the
 // single-matrix path's arithmetic for one arm, so both outputs are bitwise
 // with the two separate calls. Only the Q4_0 dp4a path fuses; any other
 // type, type pair, or seq outside one launch chunk falls back to two
-// dispatches (still bitwise).
+// dispatches (still bitwise). `prepared_f16` has the same saving-only contract
+// as linear(): a live tile replaces the staging pass, and a dead or mismatched
+// handle is ignored.
 Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
                    std::int32_t type1, const float* x, int seq, int out_dim,
                    int in_dim, float* y0, float* y1,
-                   const Q4Activation* prepared = nullptr);
+                   const Q4Activation* prepared = nullptr,
+                   const F16Activation* prepared_f16 = nullptr);
 
 // The MLP gate/up pair: gate_y = gate_weight * x and
 // up_y = (up_weight * x) * silu(gate_y), in one call over the shared
@@ -170,7 +176,9 @@ Status linear_softplus_affine(const void* weight, std::int32_t w_type, const flo
 // bitwise with the calls this replaces -- linear() twice and
 // linear_sigmoid_softplus_pair() -- and every other width, shape and type keeps
 // those three dispatches byte for byte, including their stale-handle and
-// unsupported-type errors.
+// unsupported-type errors. `prepared_f16` optionally names a caller-owned f16
+// tile of x for the two wide rows: a live tile replaces their staging pass and
+// anything else keeps the staging exactly as before.
 Status linear_q4_pair_narrow_pair(
     const void* wide_weight, const void* second_weight,
     const void* sigmoid_weight, const void* softplus_weight,
@@ -178,7 +186,8 @@ Status linear_q4_pair_narrow_pair(
     const float* x, int seq, int wide_out_dim, int second_out_dim,
     int narrow_out_dim, int in_dim, const float* bias, const float* scale,
     float* wide_y, float* second_y, float* sigmoid_y, float* softplus_y,
-    const Q4Activation* prepared = nullptr);
+    const Q4Activation* prepared = nullptr,
+    const F16Activation* prepared_f16 = nullptr);
 
 // One decode-width launch for three plain Q4_0 projections over one activation:
 //   first_y  = first_weight * x,
@@ -193,10 +202,13 @@ Status linear_q4_pair_narrow_pair(
 // keeps the calls the model makes -- linear() + linear_pair() -- byte for byte
 // (three singles when the two smaller matrices differ in height, which the pair
 // entry cannot take), including their stale-handle and unsupported-type errors.
+// `prepared_f16` optionally names a caller-owned f16 tile of x; every call it
+// forwards to consumes a live tile and stages from x otherwise.
 Status linear_q4_triple(
     const void* first_weight, const void* second_weight, const void* third_weight,
     std::int32_t first_type, std::int32_t second_type, std::int32_t third_type,
     const float* x, int seq, int first_out_dim, int second_out_dim,
     int third_out_dim, int in_dim, float* first_y, float* second_y, float* third_y,
-    const Q4Activation* prepared = nullptr);
+    const Q4Activation* prepared = nullptr,
+    const F16Activation* prepared_f16 = nullptr);
 }  // namespace instinct::kernel::cuda

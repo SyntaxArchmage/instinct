@@ -110,10 +110,12 @@ bool DeviceGdnWorkspace::reserve(int seq, int hidden, int conv_channels, int d_i
         static_cast<std::size_t>(seq) * d_inner * sizeof(float);
     const std::size_t head_bytes =
         static_cast<std::size_t>(seq) * n_v_heads * sizeof(float);
+    const std::size_t tile_bytes =
+        static_cast<std::size_t>(seq) * hidden * sizeof(std::uint16_t);
     return normed.reserve(hidden_bytes) && qkv.reserve(conv_bytes) &&
            convolved.reserve(conv_bytes) && gated.reserve(inner_bytes) &&
            beta.reserve(head_bytes) && alpha.reserve(head_bytes) &&
-           o.reserve(inner_bytes);
+           o.reserve(inner_bytes) && tile.reserve(tile_bytes);
 }
 
 kc::Status gdn_project(const Config& config, const DeviceGdnWeights& weights,
@@ -141,11 +143,29 @@ kc::Status gdn_project(const Config& config, const DeviceGdnWeights& weights,
         weights.z.type() == instinct::kernel::kTypeQ4_0 ||
         weights.beta.type() == instinct::kernel::kTypeQ4_0 ||
         weights.alpha.type() == instinct::kernel::kTypeQ4_0;
+    // At the plan's prefill tile the routed wqkv/z pair reads its activation as
+    // an f16 tile, so the pre-norm fills that tile and skips the q8 workspace
+    // when the pair was the fill's only consumer; the pair then skips its own
+    // staging pass. A narrow Q4_0 beta/alpha row keeps the q8 fill. Any other
+    // width or type keeps today's q8 fill and staging byte for byte.
+    constexpr int kPrefillTile = 128;
+    const bool wide_tile =
+        seq == kPrefillTile &&
+        weights.wqkv.type() == instinct::kernel::kTypeQ4_0 &&
+        weights.z.type() == instinct::kernel::kTypeQ4_0;
+    const bool narrow_q4 =
+        weights.beta.type() == instinct::kernel::kTypeQ4_0 ||
+        weights.alpha.type() == instinct::kernel::kTypeQ4_0;
+    const bool q8_fill = q4_shared && (!wide_tile || narrow_q4);
     kc::Q4Activation q4;
+    // The pre-norm writes its tile into the caller-owned buffer; the producer
+    // stamps the handle's shape.
+    kc::F16Activation pre_norm_tile;
+    pre_norm_tile.data = wide_tile ? workspace->tile.data() : nullptr;
     const float* attn_norm = static_cast<const float*>(weights.attn_norm.data());
-    kc::Status status = kc::rms_norm_q4(x, attn_norm, seq, dims.hidden,
-                                       config.rms_epsilon, normed,
-                                       q4_shared ? &q4 : nullptr);
+    kc::Status status = kc::rms_norm_q4(
+        x, attn_norm, seq, dims.hidden, config.rms_epsilon, normed,
+        q8_fill ? &q4 : nullptr, wide_tile ? &pre_norm_tile : nullptr);
     if (status == kc::Status::Ok) {
         // wqkv, z and the beta/alpha pair share `normed`; the entry fuses the
         // three into one decode-width launch and stays their exact drop-in for
@@ -157,7 +177,8 @@ kc::Status gdn_project(const Config& config, const DeviceGdnWeights& weights,
             weights.alpha.data(), weights.wqkv.type(), weights.z.type(),
             weights.beta.type(), normed, seq, dims.conv_channels, dims.d_inner,
             dims.n_v_heads, dims.hidden, dt_bias, a, qkv, gated, beta, alpha,
-            q4_shared ? &q4 : nullptr);
+            q8_fill ? &q4 : nullptr,
+            wide_tile ? &pre_norm_tile : nullptr);
     }
     return defer.finish(status);
 }

@@ -41,7 +41,8 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
 
 // The fused wk/wv plan pair: y0 = weight0 * x and y1 = weight1 * x over one
 // activation, bitwise with the two linear_arm calls. One activation staging and
-// one paired combine replace the two calls' staging and combines. Only the
+// one paired combine replace the two calls' staging and combines; a live
+// `prepared_f16` (a caller-owned tile of x) replaces the staging pass. Only the
 // plan's exact Q4_0 1024x5120 split8 f16-partials route fuses at seq 128;
 // anything else returns Unsupported so the caller falls back to the two
 // bitwise calls.
@@ -49,17 +50,20 @@ cuda::Status linear_pair(const void* weight0, const void* weight1,
                          std::int32_t type0, std::int32_t type1,
                          const float* x, int seq, int out_dim, int in_dim,
                          float* y0, float* y1,
-                         const cuda::Q4Activation* prepared);
+                         const cuda::Q4Activation* prepared,
+                         const cuda::F16Activation* prepared_f16);
 
 // The fused GDN wqkv/z plan pair: y0 = weight0 * x and y1 = weight1 * x over
 // one activation, bitwise with the two linear_arm calls. The matrices have
 // different heights, so one activation staging and one paired combine replace
-// the two calls' staging and combines. Only the plan's exact Q4_0 10240x5120
-// and 6144x5120 b3 split2 f16-partials pair fuses at seq 128; anything else
-// returns Unsupported so the caller falls back to the two bitwise calls.
+// the two calls' staging and combines; a live `prepared_f16` replaces the
+// staging pass. Only the plan's exact Q4_0 10240x5120 and 6144x5120 b3 split2
+// f16-partials pair fuses at seq 128; anything else returns Unsupported so the
+// caller falls back to the two bitwise calls.
 cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
                                  std::int32_t type0, std::int32_t type1,
                                  const float* x, int seq, int out_dim0,
                                  int out_dim1, int in_dim, float* y0, float* y1,
-                                 const cuda::Q4Activation* prepared);
+                                 const cuda::Q4Activation* prepared,
+                                 const cuda::F16Activation* prepared_f16);
 }  // namespace instinct::kernel::croqtile

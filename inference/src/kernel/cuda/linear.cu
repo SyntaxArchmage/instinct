@@ -1464,11 +1464,12 @@ bool linear_quantizes_activation(std::int32_t w_type) {
 
 Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
               int out_dim, int in_dim, float* y,
-              const Q4Activation* prepared) {
+              const Q4Activation* prepared, const F16Activation* prepared_f16) {
     if (!valid_linear_args(weight, x, y, seq, out_dim, in_dim)) {
         return Status::Error;
     }
-    return dispatch_linear(weight, w_type, x, seq, out_dim, in_dim, {}, y, prepared);
+    return dispatch_linear(weight, w_type, x, seq, out_dim, in_dim, {}, y, prepared,
+                           prepared_f16);
 }
 
 // The plain two-arm pair: both matrices are Q4_0 dp4a, so the fused launch
@@ -1481,7 +1482,8 @@ Status linear(const void* weight, std::int32_t w_type, const float* x, int seq,
 Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
                    std::int32_t type1, const float* x, int seq, int out_dim,
                    int in_dim, float* y0, float* y1,
-                   const Q4Activation* prepared) {
+                   const Q4Activation* prepared,
+                   const F16Activation* prepared_f16) {
     if (weight0 == nullptr || weight1 == nullptr || x == nullptr || y0 == nullptr ||
         y1 == nullptr || seq <= 0 || out_dim <= 0 || in_dim <= 0) {
         return Status::Error;
@@ -1504,7 +1506,7 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
     if (plan_pair && type0 == kTypeQ4_0 && type1 == kTypeQ4_0 && reusable) {
         const Status status = croqtile::linear_pair(
             weight0, weight1, type0, type1, x, seq, out_dim, in_dim, y0, y1,
-            prepared);
+            prepared, prepared_f16);
         if (status != Status::Unsupported) {
             // The fused call serves both plan rows; keep the per-row counters
             // aligned with the two dispatches it replaces.
@@ -1546,9 +1548,10 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
     // entry is a drop-in for the two calls (including their stale-handle and
     // unsupported-type errors).
     Status status = dispatch_linear(weight0, type0, x, seq, out_dim, in_dim, {}, y0,
-                                    prepared);
+                                    prepared, prepared_f16);
     if (status != Status::Ok) return status;
-    return dispatch_linear(weight1, type1, x, seq, out_dim, in_dim, {}, y1, prepared);
+    return dispatch_linear(weight1, type1, x, seq, out_dim, in_dim, {}, y1, prepared,
+                           prepared_f16);
 }
 
 Status linear_gate_up(const void* gate_weight, const void* up_weight,
@@ -1765,7 +1768,7 @@ Status linear_q4_pair_narrow_pair(
     const float* x, int seq, int wide_out_dim, int second_out_dim,
     int narrow_out_dim, int in_dim, const float* bias, const float* scale,
     float* wide_y, float* second_y, float* sigmoid_y, float* softplus_y,
-    const Q4Activation* prepared) {
+    const Q4Activation* prepared, const F16Activation* prepared_f16) {
     if (wide_weight == nullptr || second_weight == nullptr ||
         sigmoid_weight == nullptr || softplus_weight == nullptr || x == nullptr ||
         wide_y == nullptr || second_y == nullptr || sigmoid_y == nullptr ||
@@ -1818,7 +1821,8 @@ Status linear_q4_pair_narrow_pair(
         prepared_is_live(prepared, seq, in_dim)) {
         const Status status = croqtile::linear_pair_varying(
             wide_weight, second_weight, wide_type, second_type, x, seq,
-            wide_out_dim, second_out_dim, in_dim, wide_y, second_y, prepared);
+            wide_out_dim, second_out_dim, in_dim, wide_y, second_y, prepared,
+            prepared_f16);
         if (status != Status::Unsupported) {
             if (status != Status::Ok) return status;
             // The fused call serves both plan rows; keep the per-row counters
@@ -1833,12 +1837,14 @@ Status linear_q4_pair_narrow_pair(
     }
 #endif
     // Every other call runs the three dispatches, so the entry is their
-    // drop-in (including their stale-handle and unsupported-type errors).
+    // drop-in (including their stale-handle and unsupported-type errors). The
+    // narrow F32 rows have no f16-tile route, so the tile stops at the two
+    // wide dispatches.
     Status status = linear(wide_weight, wide_type, x, seq, wide_out_dim, in_dim,
-                           wide_y, prepared);
+                           wide_y, prepared, prepared_f16);
     if (status != Status::Ok) return status;
     status = linear(second_weight, second_type, x, seq, second_out_dim, in_dim,
-                    second_y, prepared);
+                    second_y, prepared, prepared_f16);
     if (status != Status::Ok) return status;
     return linear_sigmoid_softplus_pair(
         sigmoid_weight, softplus_weight, narrow_type, x, seq, narrow_out_dim,
@@ -1850,7 +1856,7 @@ Status linear_q4_triple(
     std::int32_t first_type, std::int32_t second_type, std::int32_t third_type,
     const float* x, int seq, int first_out_dim, int second_out_dim,
     int third_out_dim, int in_dim, float* first_y, float* second_y, float* third_y,
-    const Q4Activation* prepared) {
+    const Q4Activation* prepared, const F16Activation* prepared_f16) {
     if (first_weight == nullptr || second_weight == nullptr ||
         third_weight == nullptr || x == nullptr || first_y == nullptr ||
         second_y == nullptr || third_y == nullptr || seq <= 0 ||
@@ -1886,17 +1892,17 @@ Status linear_q4_triple(
     // The pair entry takes one shape for both matrices, so dissimilar heights
     // run three singles instead.
     Status status = linear(first_weight, first_type, x, seq, first_out_dim, in_dim,
-                           first_y, prepared);
+                           first_y, prepared, prepared_f16);
     if (status != Status::Ok) return status;
     if (second_out_dim == third_out_dim) {
         return linear_pair(second_weight, third_weight, second_type, third_type,
                            x, seq, second_out_dim, in_dim, second_y, third_y,
-                           prepared);
+                           prepared, prepared_f16);
     }
     status = linear(second_weight, second_type, x, seq, second_out_dim, in_dim,
-                    second_y, prepared);
+                    second_y, prepared, prepared_f16);
     if (status != Status::Ok) return status;
     return linear(third_weight, third_type, x, seq, third_out_dim, in_dim, third_y,
-                  prepared);
+                  prepared, prepared_f16);
 }
 }  // namespace instinct::kernel::cuda

@@ -65,6 +65,9 @@ struct DeviceAttentionWorkspace {
     runtime::cuda::DeviceBuffer qg;
     runtime::cuda::DeviceBuffer q;
     runtime::cuda::DeviceBuffer attn;
+    // At the prefill width the pre-norm fills this f16 activation tile, which
+    // the routed wq row and wk/wv pair consume instead of staging their own.
+    runtime::cuda::DeviceBuffer tile;
     // Decode split-KV online-softmax partials; grow-only scratch.
     runtime::cuda::DeviceBuffer split_partials;
 

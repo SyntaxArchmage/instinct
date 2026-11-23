@@ -165,8 +165,11 @@ bool DeviceAttentionWorkspace::reserve(int seq, int hidden, int q_dim) {
     const std::size_t hidden_bytes =
         static_cast<std::size_t>(seq) * hidden * sizeof(float);
     const std::size_t q_bytes = static_cast<std::size_t>(seq) * q_dim * sizeof(float);
+    const std::size_t tile_bytes =
+        static_cast<std::size_t>(seq) * hidden * sizeof(std::uint16_t);
     return normed.reserve(hidden_bytes) && qg.reserve(2 * q_bytes) &&
-           q.reserve(q_bytes) && attn.reserve(q_bytes);
+           q.reserve(q_bytes) && attn.reserve(q_bytes) &&
+           tile.reserve(tile_bytes);
 }
 
 kc::Status attention_project(const Config& config,
@@ -192,11 +195,27 @@ kc::Status attention_project(const Config& config,
         weights.wq.type() == instinct::kernel::kTypeQ4_0 ||
         weights.wk.type() == instinct::kernel::kTypeQ4_0 ||
         weights.wv.type() == instinct::kernel::kTypeQ4_0;
+    // At the plan's prefill tile the routed wq row and wk/wv pair read their
+    // activation as an f16 tile, so the pre-norm fills that tile and skips the
+    // q8 workspace (those projections were its only consumers); both then skip
+    // their own staging passes. Any other width or type keeps the q8 fill and
+    // staging byte for byte.
+    constexpr int kPrefillTile = 128;
+    const bool producer_tile =
+        seq == kPrefillTile &&
+        weights.wq.type() == instinct::kernel::kTypeQ4_0 &&
+        weights.wk.type() == instinct::kernel::kTypeQ4_0 &&
+        weights.wv.type() == instinct::kernel::kTypeQ4_0;
+    const bool q8_fill = q4_shared && !producer_tile;
     kc::Q4Activation q4;
+    // The pre-norm writes its tile into the caller-owned buffer; the producer
+    // stamps the handle's shape.
+    kc::F16Activation pre_norm_tile;
+    pre_norm_tile.data = producer_tile ? workspace->tile.data() : nullptr;
     const float* attn_norm = static_cast<const float*>(weights.attn_norm.data());
-    kc::Status status = kc::rms_norm_q4(x, attn_norm, seq, dims.hidden,
-                                       config.rms_epsilon, normed,
-                                       q4_shared ? &q4 : nullptr);
+    kc::Status status = kc::rms_norm_q4(
+        x, attn_norm, seq, dims.hidden, config.rms_epsilon, normed,
+        q8_fill ? &q4 : nullptr, producer_tile ? &pre_norm_tile : nullptr);
     if (status == kc::Status::Ok) {
         // wq, wk and wv share `normed`; the entry fuses the three Q4_0 rows
         // into one decode-width launch and stays their exact drop-in for every
@@ -205,7 +224,8 @@ kc::Status attention_project(const Config& config,
             weights.wq.data(), weights.wk.data(), weights.wv.data(),
             weights.wq.type(), weights.wk.type(), weights.wv.type(), normed, seq,
             2 * dims.q_dim, dims.kv_dim, dims.kv_dim, dims.hidden, qg, k, v,
-            q4_shared ? &q4 : nullptr);
+            q8_fill ? &q4 : nullptr,
+            producer_tile ? &pre_norm_tile : nullptr);
     }
     return defer.finish(status);
 }
