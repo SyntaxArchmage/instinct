@@ -38,15 +38,17 @@
 #include "generated/f16_gemm_6144_split4_f16p.cu"
 #include "generated/f16_gemm_6144_split4_f16p_pipe.cu"
 #include "generated/f16_gemm_6144_split4_pipe.cu"
+#include "generated/f16_gemm_6144_split4_q5k.cu"
 
 namespace instinct::kernel::croqtile {
 namespace {
 // The arm's intermediate tensors: f16 activations [seq, in_dim], the unsplit
 // WGMMA output [out_dim, seq] before the transpose into y, the split-K partials
-// [splits, out_dim, seq] the combine pass reduces, and the f16 staging buffer
-// for Q5_K weights [out_dim, in_dim]. Owned per host thread, matching the
-// engine's one-stream/one-forward-at-a-time contract; the buffers grow once to
-// the largest routed shape and are then reused.
+// [splits, out_dim, seq] the combine pass reduces, the f16 staging buffer for
+// Q5_K weights [out_dim, in_dim], and the compact Q5_K decode plane
+// [out_dim, in_dim / 32, 2]. Owned per host thread, matching the engine's
+// one-stream/one-forward-at-a-time contract; the buffers grow once to the
+// largest routed shape and are then reused.
 struct Workspace {
     void* act = nullptr;
     void* act_swiglu = nullptr;
@@ -54,12 +56,14 @@ struct Workspace {
     void* partials = nullptr;
     void* partials_up = nullptr;
     void* weights = nullptr;
+    void* plane = nullptr;
     std::size_t act_capacity = 0;
     std::size_t act_swiglu_capacity = 0;
     std::size_t out_capacity = 0;
     std::size_t partial_capacity = 0;
     std::size_t partial_up_capacity = 0;
     std::size_t weights_capacity = 0;
+    std::size_t plane_capacity = 0;
     std::uint64_t swiglu_generation = 0;
 };
 thread_local Workspace workspace;
@@ -361,6 +365,39 @@ __global__ void q5_k_to_f16_kernel(const std::uint8_t* weights, __half* out,
                 within / 32));
         }
     }
+}
+
+// The compact Q5_K decode plane: the two rounded f32 factors the in-shared
+// decode multiplies, `d * scale` and `minimum_scale * minimum`, for every
+// 32-value group. Two threads cover one 256-value block and each owns four of
+// its eight groups, so it reads the block header once and writes 32 coalesced
+// bytes. The GEMM's per-value `a * q - b` with a fused
+// multiply-add is exactly the FMUL/FMUL/FFMA sequence q5_k_to_f16_kernel
+// compiles to, so the f16 weights it produces are bitwise with the staged f16
+// buffer while the plane carries two floats per group (7.9 MB for ssm_out)
+// instead of 64 f16 weights (63 MB).
+__global__ void q5_k_plane_kernel(const std::uint8_t* weights, float* plane,
+                                  long units) {
+    const long unit = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (unit >= 2 * units) return;
+    const long block = unit >> 1;
+    const int half = static_cast<int>(unit & 1);
+    const std::uint8_t* base = weights + block * cuda::Q5_KBlock::kBytes;
+    const float d = cuda::load_f16(base);
+    const float minimum_scale = cuda::load_f16(base + 2);
+    alignas(16) float factors[8];
+#pragma unroll
+    for (int group = 0; group < 4; ++group) {
+        int scale = 0;
+        int minimum = 0;
+        cuda::Q5_KBlock::scale_min(base + 4, 4 * half + group, scale, minimum);
+        factors[2 * group] = d * static_cast<float>(scale);
+        factors[2 * group + 1] = minimum_scale * static_cast<float>(minimum);
+    }
+    *reinterpret_cast<uint4*>(plane + 8 * unit) =
+        *reinterpret_cast<const uint4*>(factors);
+    *reinterpret_cast<uint4*>(plane + 8 * unit + 4) =
+        *reinterpret_cast<const uint4*>(factors + 4);
 }
 
 // [rows, cols] -> [cols, rows], 32x32 shared tiles, with the linear epilogue
@@ -840,6 +877,19 @@ bool f16_partials_pipe_available() {
     return ok;
 }
 
+// The Q5_K row's in-shared decode kernel carries a 73728-byte pool of operand
+// and packed-byte stages in dynamic shared memory, so its launch opts into the
+// pool once. If the attribute cannot be set the arm keeps the staged f16 route.
+bool q5k_pipe_available() {
+    static const bool ok = [] {
+        return cudaFuncSetAttribute(
+                   __choreo_device_f16_gemm_6144_split4_q5k,
+                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                   kQ5KSharedBytes) == cudaSuccess;
+    }();
+    return ok;
+}
+
 // The f16 tile a live prepared handle names, shared by the Q4_0 and Q4_1 down
 // paths and the fused gate/up pair. A caller-owned tile is identified by
 // `data` (the owner keeps it alive for the call, so the handle carries no
@@ -879,12 +929,17 @@ f16* activation_tile_or_stage(const float* x, int seq, int in_dim, bool pad,
                             : static_cast<f16*>(workspace.act);
 }
 
-// Q5_K shares the split-K geometry with the Q4_0 arm but not the weight path:
-// the packed weights are staged to f16 once per call and the plain f16 GEMM
-// runs on them. The plan registers only the ssm_out shape (in_dim 6144,
-// out_dim 5120, seq 128, Residual), so everything else stays on Default. A live
-// prepared f16 tile (the gate-norm epilogue's fill) replaces the activation
-// staging pass exactly as it does on the Q4_0 and Q4_1 arms.
+// Q5_K shares the split-K geometry with the Q4_0 arm but not the weight path.
+// At the full 128-token tile with the float4 combine the GEMM decodes the packed
+// weights into its shared f16 A tile from the compact per-group plane, so the
+// 63 MB f16 staging pass and the f16 re-read are gone; every other call (a
+// partial chunk, an epilogue outside the float4 combine, or a build whose
+// kernel cannot take the dynamic-shared pool) stages the weights to f16 once per
+// call and runs the plain f16 GEMM on them. The plan registers only the ssm_out
+// shape (in_dim 6144, out_dim 5120, seq 128, Residual), so everything else
+// stays on Default. A live prepared f16 tile (the gate-norm epilogue's fill)
+// replaces the activation staging pass exactly as it does on the Q4_0 and Q4_1
+// arms.
 cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_dim,
                          int in_dim, cuda::EpilogueArgs epilogue, float* y,
                          const cuda::Q4Activation* prepared,
@@ -899,20 +954,12 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
                  static_cast<std::size_t>(kSplitSeq) * in_dim * sizeof(__half)) ||
         !reserve(workspace.partials, workspace.partial_capacity,
                  static_cast<std::size_t>(kSplits) * out_dim * kSplitSeq *
-                     sizeof(float)) ||
-        !reserve(workspace.weights, workspace.weights_capacity,
-                 static_cast<std::size_t>(out_dim) * in_dim * sizeof(__half))) {
+                     sizeof(float))) {
         return cuda::Status::Error;
     }
 
     f16* act =
         activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
-    const long weight_elements = static_cast<long>(out_dim) * in_dim;
-    constexpr int kThreads = 256;
-    const long weight_chunks = (weight_elements + 7) / 8;
-    q5_k_to_f16_kernel<<<(weight_chunks + kThreads - 1) / kThreads, kThreads>>>(
-        static_cast<const std::uint8_t*>(weight),
-        static_cast<__half*>(workspace.weights), weight_elements);
 
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 grid(out_blocks, 1, kSplits);
@@ -920,6 +967,41 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
     // path applies (the row's Residual epilogue does); the serial f32 GEMM
     // covers partial chunks and any epilogue outside the float4 combine.
     const bool want_f16p = f16_partials_route(seq, out_dim, epilogue);
+    if (want_f16p && q5k_pipe_available()) {
+        // The packed weights are read once by the GEMM; only the per-group
+        // (d*scale, min_scale*min) plane is staged.
+        const long units = static_cast<long>(out_dim) * (in_dim / 256);
+        if (!reserve(workspace.plane, workspace.plane_capacity,
+                     static_cast<std::size_t>(16) * units * sizeof(float))) {
+            return cuda::Status::Error;
+        }
+        constexpr int kPlaneThreads = 256;
+        const long plane_threads = 2 * units;
+        q5_k_plane_kernel<<<(plane_threads + kPlaneThreads - 1) / kPlaneThreads,
+                             kPlaneThreads>>>(
+            static_cast<const std::uint8_t*>(weight),
+            static_cast<float*>(workspace.plane), units);
+        __choreo_device_f16_gemm_6144_split4_q5k<<<grid, 128, kQ5KSharedBytes>>>(
+            static_cast<const unsigned char*>(weight),
+            static_cast<const float*>(workspace.plane), act,
+            static_cast<__half*>(workspace.partials),
+            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+            static_cast<unsigned>(kSplitSeq));
+        combine_to_output(seq, out_dim, kSplits, epilogue, y, true);
+        return cuda::finish_launch();
+    }
+
+    if (!reserve(workspace.weights, workspace.weights_capacity,
+                 static_cast<std::size_t>(out_dim) * in_dim * sizeof(__half))) {
+        return cuda::Status::Error;
+    }
+    const long weight_elements = static_cast<long>(out_dim) * in_dim;
+    constexpr int kThreads = 256;
+    const long weight_chunks = (weight_elements + 7) / 8;
+    q5_k_to_f16_kernel<<<(weight_chunks + kThreads - 1) / kThreads, kThreads>>>(
+        static_cast<const std::uint8_t*>(weight),
+        static_cast<__half*>(workspace.weights), weight_elements);
+
     const bool routed_f16p = want_f16p && f16_partials_pipe_available();
     if (routed_f16p) {
         __choreo_device_f16_gemm_6144_split4_f16p_pipe<<<grid, 128,

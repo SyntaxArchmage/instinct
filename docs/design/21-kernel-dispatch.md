@@ -117,8 +117,9 @@ struct Key {
   指向外部 checkout；vendored 子集见 OPEN。License 合规：CroqTile 是
   Apache-2.0 with CHOREO exceptions，CUTLASS 是 BSD-3-Clause。
 - 权重：Q4_0 直接使用现有 packed buffer，两个 typed view（每 32-block 的第 0 个
-  u16 是 scale，qs 从第 2 字节开始）；不 repack、不复制权重。Q5_K 例外地每次调用
-  把权重 dequant 到 f16（见下）。
+  u16 是 scale，qs 从第 2 字节开始）；不 repack、不复制权重。Q5_K 只在整 128-token
+  tile 且 combine 走 float4 时把 packed byte 就地 decode 进 GEMM 的 shared f16
+  operand（见下），其余调用仍每次把权重 dequant 到 f16。
 - kernel 按 in_dim 特化（`q4_0_wgmma_5120.co`、`q4_0_wgmma_6144.co`、
   `q4_0_wgmma_17408.co`）：weight 行 stride 必须是编译期常量，否则 qs 的 dma copy
   退化成标量拷贝，实测慢 3×。5120 覆盖 gate/up 以及 attention wq、GDN wqkv/z；
@@ -458,6 +459,35 @@ struct Key {
   vs serial 在 5120×6144 的 seq 128 与 60-token tail 上逐位一致。pinned
   ctx-4096 median 1560.34 → 1569.18 / 1569.26 t/s（+0.57%，两次运行；第一次
   有一个 rep 被外部进程干扰，median 未受影响）。
+- ssm_out 的 Q5_K 权重不再每次调用 staged 成 f16：在整 128-token tile 且 combine
+  走 float4 时，GEMM（`f16_gemm_6144_split4_q5k`，由 arm 在 `want_f16p &&
+  q5k_pipe_available()` 时路由）把每个 64-value K tile 的 packed byte 直接
+  decode 进 swizzled f16 A tile。每行每 tile 只 stage 该 256-value block 的 32 个
+  qh byte 加该 group pair 的 32 个 ql byte（每个 block 4 KB），per-value 的
+  scale/min 来自一个 compact plane：一个 kernel 每 thread pair 写一个 256-value
+  block 的 8 个 group 的 `(d*scale, minimum_scale*minimum)`（5120×192×2 float =
+  7.9 MB，实测 ~8.5 µs）。plane 的两个 factor 都是单独 round 过的 f32，per-value
+  用 `__fmaf_rn(a, q, -b)`，与 `q5_k_to_f16_kernel` 编译出的
+  FMUL/FMUL/FFMA/F2FP.F16 序列逐位相同，所以 f16 权重与 f16 partials 都逐位
+  不变（sentinel 精确保持 9.5824）。每次调用权重流量从 21.6 MB 读 + 63 MB 写 +
+  63 MB 读降到 21.6 MB 读 + 7.9 MB 写 + 7.9 MB 读。GEMM 用三个 activation
+  stage、两个 weight stage、两个 packed-byte stage（72 KB dynamic shared，
+  1024 B 对齐，165 registers / 3 block per SM），下一个 tile 的拷贝在本 tile
+  decode 之前发出，因此 copy、decode、WGMMA 三者重叠；in-shared fill 用普通
+  store，WGMMA 之前加 `fence.proxy.async.shared::cta`。实测 ssm_out 行
+  0.109 → 0.092-0.093 ms（bar 0.094，-15%），kernel-only 0.069 ms vs
+  f16p pipe 0.052 ms（decode 的 ALU 约 +20 µs，已按 int-pipe 上限优化：
+  32 values/thread、pre-masked nibble/bit word、IMAD 组 q、单条 fma）；
+  `test_croqtile_pipe` 在 5120×6144/seq128 上用 `Q5_KBlock::warp_value` decode
+  同一 packed buffer 作参照，与 f16p pipe 的 `[4, out_dim, 128]` f16 partials
+  **逐位一致**（bitwise_diff=0）。partial chunk 与其它 epilogue 仍走 staged f16
+  路径（`q5_k_to_f16_kernel` + f16p/serial split4），`q5_k_plane_kernel` 只在
+  routed 分支启动。这个 kernel 的 `.co` 源（`f16_gemm_6144_split4_q5k.co`）只是
+  设计记录：choreo 1.0.8 无法把 thread loop 的 fill 下沉到 mma operand 的
+  swizzled layout（`apply` 直接触发 codegen assert，thread loop 会退化成
+  unswizzled descriptor），也缺 shift/bitwise 运算符，所以
+  `generated/f16_gemm_6144_split4_q5k.cu` 是手写件（头注释记录了这一状态与它
+  沿用的 geometry），等编译器支持后再从 `.co` 重新生成。
 - Q4_1 down row 的 in-fragment min 项成本（2026-11-19，本轮只做到诊断）：
   Q4_1 split4 pipe 的 fragment 每值算 `f16(d*q) + wm`；诊断轮把 `+ wm` 从同一
   kernel 删掉（未合入，仅计时）后 **0.1726 → 0.1568/0.1572 ms（-9%，

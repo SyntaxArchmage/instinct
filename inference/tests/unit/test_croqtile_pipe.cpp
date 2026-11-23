@@ -2,7 +2,8 @@
 // rows, the 2-way split 5120 GDN z row, the 3-block-bound 2-way split 5120
 // GDN wqkv and MLP gate/up rows, the 4-way split-K 17408 Q4_0 and Q4_1
 // ffn_down rows and the 2-way routes they replaced, and the 4-way split-K 6144
-// f16 GDN ssm_out). This binary includes the serial and pipelined generated
+// f16 GDN ssm_out, including the hand-written Q5_K in-shared decode artifact the
+// ssm_out row runs). This binary includes the serial and pipelined generated
 // kernels directly and links only the CUDA runtime plus the device-buffer
 // helpers, so instinct_kernel_cuda's arm object is not duplicated here. The
 // risk the arms carry is a launch contract, not math: choreo emits one
@@ -15,12 +16,16 @@
 // is bitwise identical to its serial reference on the registered full-tile
 // shape and on a padded tail.
 #include "cuda_fixture.h"
+#include "kernel/cuda/quant_units.cuh"
 
-// The generated kernels bring `using namespace choreo;` and must stay last.
+// The generated kernels bring `using namespace choreo;` and must stay last. The
+// Q5_K in-shared decode artifact is hand-written (see its header) and is
+// included the same way.
 #include "kernel/croqtile/generated/f16_gemm_6144_split4.cu"
 #include "kernel/croqtile/generated/f16_gemm_6144_split4_f16p.cu"
 #include "kernel/croqtile/generated/f16_gemm_6144_split4_f16p_pipe.cu"
 #include "kernel/croqtile/generated/f16_gemm_6144_split4_pipe.cu"
+#include "kernel/croqtile/generated/f16_gemm_6144_split4_q5k.cu"
 #include "kernel/croqtile/generated/q4_0_wgmma_17408_split2.cu"
 #include "kernel/croqtile/generated/q4_0_wgmma_17408_split2_pipe.cu"
 #include "kernel/croqtile/generated/q4_0_wgmma_17408_split4.cu"
@@ -59,6 +64,46 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+// The Q5_K ssm_out row decodes its packed weights into the GEMM's shared f16 A
+// tile from the compact per-group plane instead of staging 63 MB of f16 weights
+// (f16_gemm_6144_split4_q5k). The reference is the staged route's math: the
+// engine's canonical Q5_K reader decodes the same packed bytes to f16 and the
+// pipelined f16-partials kernel multiplies them. Both must produce bitwise
+// [4, out_dim, 128] f16 partials on the registered full-tile shape.
+__global__ void decode_q5_k_reference(const std::uint8_t* packed, __half* out,
+                                      long elements) {
+    const long e = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (e >= elements) return;
+    const long block = e / instinct::kernel::cuda::Q5_KBlock::kSize;
+    const int within = static_cast<int>(
+        e - block * instinct::kernel::cuda::Q5_KBlock::kSize);
+    out[e] = __float2half(instinct::kernel::cuda::Q5_KBlock::warp_value(
+        packed + block * instinct::kernel::cuda::Q5_KBlock::kBytes,
+        within % 32, within / 32));
+}
+
+// The compact plane, one thread per 32-value group: the two rounded f32 factors
+// the in-shared decode multiplies.
+__global__ void decode_q5_k_plane_reference(const std::uint8_t* packed,
+                                            float* plane, long groups,
+                                            int groups_per_row) {
+    const long group = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (group >= groups) return;
+    const long row = group / groups_per_row;
+    const int index = static_cast<int>(group - row * groups_per_row);
+    const std::uint8_t* base =
+        packed + (row * (groups_per_row / 8) + index / 8) *
+                     instinct::kernel::cuda::Q5_KBlock::kBytes;
+    int scale = 0;
+    int minimum = 0;
+    instinct::kernel::cuda::Q5_KBlock::scale_min(base + 4, index % 8, scale,
+                                                 minimum);
+    plane[2 * group] = instinct::kernel::cuda::load_f16(base) *
+                       static_cast<float>(scale);
+    plane[2 * group + 1] =
+        instinct::kernel::cuda::load_f16(base + 2) * static_cast<float>(minimum);
+}
 
 namespace {
 using instinct::test::check_cuda;
@@ -306,6 +351,24 @@ void check_f16_launch_contract() {
     CHECK(source.find("if (threadIdx.x <= 1 &&") == std::string::npos);
     CHECK(source.find("aligned_up_ptr<128 * 8>") == std::string::npos);
     CHECK(source.find("49160 + (128 - 1)") == std::string::npos);
+
+    // The Q5_K in-shared decode artifact is hand-written rather than generated,
+    // so its header, its three-stage operand pool, the async-proxy fence that
+    // orders the in-shared fill before the WGMMA and the bitwise per-value
+    // expression are pinned here.
+    const std::string q5k = read_file(INSTINCT_CROQTILE_Q5K_PIPE_SOURCE);
+    CHECK(q5k.find("Hand-written kernel artifact") != std::string::npos);
+    CHECK(q5k.find("constexpr int kQ5KActStage = 3 * 128 * 64 * 2;") !=
+          std::string::npos);
+    CHECK(q5k.find("constexpr int kQ5KSharedBytes = kQ5KPoolBytes + (1024 - 1);") !=
+          std::string::npos);
+    CHECK(q5k.find("cute::SM90::GMMA::Layout_K_SW128_Atom<f16>") !=
+          std::string::npos);
+    CHECK(q5k.find("cutlass::arch::fence_view_async_shared();") !=
+          std::string::npos);
+    CHECK(q5k.find("__fmaf_rn(factors.x") != std::string::npos);
+    CHECK(q5k.find("store_fragment_d_stmatrix_f32_f16") != std::string::npos);
+    CHECK(q5k.find("__launch_bounds__(128, 1)") != std::string::npos);
 
     // The f16-partials variant carries the same dynamic-smem/swizzle/ring
     // repairs (the stage arena and its 1024-byte swizzle alignment are
@@ -766,6 +829,33 @@ void check_attributes() {
                 ssm_f16p_blocks, kThreads, kF16PipeSharedBytes);
     // Same 320-block launch and three-block occupancy as the f32 f16 pipe.
     CHECK(ssm_f16p_blocks >= 3);
+
+    // The Q5_K decode kernel's pool is 72 KB of operand and packed-byte stages,
+    // 1024-byte aligned; it must still admit three blocks per SM so the
+    // 320-block launch stays one wave.
+    check_cuda(cudaFuncSetAttribute(__choreo_device_f16_gemm_6144_split4_q5k,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    kQ5KSharedBytes),
+               "cudaFuncSetAttribute(f16 q5k)");
+    cudaFuncAttributes q5k_attrs{};
+    check_cuda(cudaFuncGetAttributes(&q5k_attrs,
+                                     __choreo_device_f16_gemm_6144_split4_q5k),
+               "cudaFuncGetAttributes(f16 q5k)");
+    std::printf("f16 q5k attrs: static_shared=%zu dynamic_max=%d regs=%d "
+                "max_threads=%d\n",
+                q5k_attrs.sharedSizeBytes, q5k_attrs.maxDynamicSharedSizeBytes,
+                q5k_attrs.numRegs, q5k_attrs.maxThreadsPerBlock);
+    CHECK(q5k_attrs.maxThreadsPerBlock >= kThreads);
+    CHECK(q5k_attrs.maxDynamicSharedSizeBytes >= kQ5KSharedBytes);
+    int q5k_blocks = 0;
+    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                   &q5k_blocks, __choreo_device_f16_gemm_6144_split4_q5k,
+                   kThreads, kQ5KSharedBytes),
+               "cudaOccupancyMaxActiveBlocksPerMultiprocessor(f16 q5k)");
+    std::printf("f16 q5k occupancy: blocks_per_sm=%d at block=%d "
+                "dynamic_shared=%d\n",
+                q5k_blocks, kThreads, kQ5KSharedBytes);
+    CHECK(q5k_blocks >= 3);
 }
 
 struct Shape {
@@ -2254,6 +2344,127 @@ void run_f16_case(const SplitShape& shape) {
                 serial_ms, pipe_ms, serial_ms / pipe_ms);
 }
 
+void run_q5k_decode_case() {
+    constexpr int kOut = 5120;
+    constexpr int kIn = 6144;
+    constexpr int kSeq = 128;
+    const std::size_t elements = static_cast<std::size_t>(kOut) * kIn;
+    const std::size_t blocks = elements / 256;
+    const std::size_t packed_bytes = blocks * 176;
+    const std::size_t groups = elements / 32;
+    const std::size_t partial_bytes =
+        static_cast<std::size_t>(4) * kOut * kSeq * sizeof(__half);
+
+    // Packed Q5_K blocks: patterned scale min/data bytes over the fixed header
+    // d = 0.5, minimum_scale = 0.25 so every factor stays finite.
+    std::vector<std::uint8_t> packed(packed_bytes);
+    for (std::size_t block = 0; block < blocks; ++block) {
+        std::uint8_t* bytes = packed.data() + block * 176;
+        for (int i = 0; i < 176; ++i) {
+            bytes[i] = static_cast<std::uint8_t>(
+                (static_cast<int>(block) * 37 + i * 11) & 0xFF);
+        }
+        bytes[0] = 0x00;
+        bytes[1] = 0x38;
+        bytes[2] = 0x00;
+        bytes[3] = 0x34;
+    }
+    std::vector<__half> activations(static_cast<std::size_t>(kSeq) * kIn);
+    for (std::size_t i = 0; i < activations.size(); ++i) {
+        activations[i] = __float2half(
+            static_cast<float>((static_cast<int>(i) * 7 + 3) % 17) / 8.0f);
+    }
+
+    DeviceBuffer device_packed;
+    DeviceBuffer device_plane;
+    DeviceBuffer device_weights;
+    DeviceBuffer device_activations;
+    DeviceBuffer device_reference;
+    DeviceBuffer device_decoded;
+    CHECK(device_packed.allocate(packed_bytes));
+    CHECK(device_packed.upload(packed.data(), packed_bytes));
+    CHECK(device_plane.allocate(groups * 2 * sizeof(float)));
+    CHECK(device_weights.allocate(elements * sizeof(__half)));
+    CHECK(device_activations.allocate(activations.size() * sizeof(__half)));
+    CHECK(device_activations.upload(activations.data(),
+                                    activations.size() * sizeof(__half)));
+    CHECK(device_reference.allocate(partial_bytes));
+    CHECK(device_decoded.allocate(partial_bytes));
+
+    auto* packed_ptr = static_cast<const std::uint8_t*>(device_packed.data());
+    auto* plane_ptr = static_cast<float*>(device_plane.data());
+    auto* weights_ptr = static_cast<__half*>(device_weights.data());
+    auto* act_ptr = static_cast<__half*>(device_activations.data());
+
+    constexpr int kDecodeThreads = 256;
+    decode_q5_k_reference<<<(elements + kDecodeThreads - 1) / kDecodeThreads,
+                            kDecodeThreads>>>(packed_ptr, weights_ptr,
+                                              static_cast<long>(elements));
+    check_cuda(cudaGetLastError(), "q5_k reference decode");
+    const auto groups_per_row = static_cast<int>(kIn / 32);
+    decode_q5_k_plane_reference<<<(groups + kDecodeThreads - 1) /
+                                      kDecodeThreads,
+                                  kDecodeThreads>>>(
+        packed_ptr, plane_ptr, static_cast<long>(groups), groups_per_row);
+    check_cuda(cudaGetLastError(), "q5_k plane reference");
+
+    const dim3 grid(kOut / 64, 1, 4);
+    __choreo_device_f16_gemm_6144_split4_f16p_pipe<<<grid, kThreads,
+                                                     kF16PipeSharedBytes>>>(
+        reinterpret_cast<f16*>(weights_ptr), reinterpret_cast<f16*>(act_ptr),
+        static_cast<__half*>(device_reference.data()), kIn, kOut, kSeq);
+    check_cuda(cudaGetLastError(), "q5_k staged reference launch");
+    __choreo_device_f16_gemm_6144_split4_q5k<<<grid, kThreads,
+                                               kQ5KSharedBytes>>>(
+        packed_ptr, plane_ptr, reinterpret_cast<f16*>(act_ptr),
+        static_cast<__half*>(device_decoded.data()), kIn, kOut, kSeq);
+    check_cuda(cudaGetLastError(), "q5_k decode launch");
+    check_cuda(cudaDeviceSynchronize(), "q5_k decode sync");
+
+    std::vector<float> reference(partial_bytes / sizeof(float));
+    std::vector<float> decoded(partial_bytes / sizeof(float));
+    CHECK(device_reference.download(reference.data(), partial_bytes));
+    CHECK(device_decoded.download(decoded.data(), partial_bytes));
+    const BitwiseDiff diff = compare_bitwise(reference, decoded);
+    std::printf("q5k out=%d in=%d seq=%d grid=(%u,1,4) block=%d "
+                "dynamic_shared=%d: bitwise_diff=%zu max_abs=%.6g\n",
+                kOut, kIn, kSeq, grid.x, kThreads, kQ5KSharedBytes,
+                diff.mismatches, diff.max_abs);
+    CHECK(diff.mismatches == 0);
+
+    cudaEvent_t start{};
+    cudaEvent_t stop{};
+    check_cuda(cudaEventCreate(&start), "cudaEventCreate");
+    check_cuda(cudaEventCreate(&stop), "cudaEventCreate");
+    auto time_kernel = [&](auto&& launch) {
+        launch();
+        check_cuda(cudaEventRecord(start), "cudaEventRecord");
+        for (int repeat = 0; repeat < 10; ++repeat) launch();
+        check_cuda(cudaEventRecord(stop), "cudaEventRecord");
+        check_cuda(cudaEventSynchronize(stop), "cudaEventSynchronize");
+        float milliseconds = 0.0f;
+        check_cuda(cudaEventElapsedTime(&milliseconds, start, stop),
+                   "cudaEventElapsedTime");
+        return static_cast<double>(milliseconds) / 10.0;
+    };
+    const double staged_ms = time_kernel([&] {
+        __choreo_device_f16_gemm_6144_split4_f16p_pipe<<<grid, kThreads,
+                                                         kF16PipeSharedBytes>>>(
+            reinterpret_cast<f16*>(weights_ptr), reinterpret_cast<f16*>(act_ptr),
+            static_cast<__half*>(device_reference.data()), kIn, kOut, kSeq);
+    });
+    const double decode_ms = time_kernel([&] {
+        __choreo_device_f16_gemm_6144_split4_q5k<<<grid, kThreads,
+                                                   kQ5KSharedBytes>>>(
+            packed_ptr, plane_ptr, reinterpret_cast<f16*>(act_ptr),
+            static_cast<__half*>(device_decoded.data()), kIn, kOut, kSeq);
+    });
+    std::printf("q5k kernel-only: staged_f16p_pipe=%.3f ms decode=%.3f ms "
+                "(decode adds the in-shared fill; the staged side also pays "
+                "the 63 MB staging pass outside this window)\n",
+                staged_ms, decode_ms);
+}
+
 }  // namespace
 
 int main() {
@@ -2347,6 +2558,7 @@ int main() {
             {"stailf16p", 5120, 6144, 4, 60, true},
         };
         for (const SplitShape& shape : f16_shapes) run_f16_case(shape);
+        run_q5k_decode_case();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;
