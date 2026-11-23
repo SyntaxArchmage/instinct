@@ -252,6 +252,20 @@ void check_launch_contracts() {
                                  "f16p_pipe(") == std::string::npos);
     CHECK(down4_f16p_source.find("store_fragment_d_stmatrix_f32_f16") !=
           std::string::npos);
+    // The shape pin: every launch is in_dim 17408 at the 128-token tile, so K
+    // and N are compile-time constants rather than runtime kernel parameters
+    // (the parameter slots stay so the arm's launch is unchanged). A plain
+    // regeneration re-emits both as parameters, which restores the runtime
+    // split bound, activation stride and cp.async predicate math the pin
+    // folds, along with the never-taken K % 8 != 0 copy fallback.
+    CHECK(down4_f16p_source.find("// Post-generation repair (shape pin):") !=
+          std::string::npos);
+    CHECK(down4_f16p_source.find("constexpr unsigned K = 17408;") !=
+          std::string::npos);
+    CHECK(down4_f16p_source.find("constexpr unsigned N = 128;") !=
+          std::string::npos);
+    CHECK(down4_f16p_source.find("unsigned K, unsigned M, unsigned N") ==
+          std::string::npos);
     // The Q4_1 4-way pipeline has the same 320-block launch and carries the
     // same bound: its natural form already won (1.10x), and one wave takes it
     // to 1.57x.

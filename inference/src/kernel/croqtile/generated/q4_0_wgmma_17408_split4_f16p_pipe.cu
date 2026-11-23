@@ -15,6 +15,18 @@
 // no repair: choreo lowers `mma.store` into the shared f16 tile with its
 // f32->f16 stmatrix form (store_fragment_d_stmatrix_f32_f16). Reapply after
 // regeneration.
+// Post-generation repair (shape pin): the arm's 4-way f16-partials route only
+// reaches this artifact through `splits == 4 && in_dim == 17408` at the
+// 128-token tile (`seq == kSplitSeq`, the activation is padded), so K and N are
+// compile-time constants here. The kernel keeps the three shape parameter slots
+// so the arm's launch is unchanged, but K and N are unnamed and the pinned
+// constants shadow them: ptxas then folds the split pair bound (K+127)/512, the
+// [N, K] activation stride and copy coordinates, the token-block store term,
+// the K % 8 == 0 predicate and the dead
+// AutoVectorizingCopyWithAssumedAlignment fallback. M stays a runtime argument
+// because the arm passes other out_dims through this branch. The dequant, the
+// split range and the store layout are untouched, so the f16 partials stay
+// bitwise. Reapply after regeneration.
 // linear_arm.cu includes this file and owns the launch.
 
 
@@ -65,12 +77,19 @@ using namespace choreo;
 #define STAGE_K (2 * 64)
 #define STAGE_BYTES (18 * STAGE_K / BK)
 
-__global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_17408_split4_f16p_pipe(unsigned char * wq, f16 * wd, f16 * act, f16 * output, unsigned K, unsigned M, unsigned N) {
+__global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_17408_split4_f16p_pipe(unsigned char * wq, f16 * wd, f16 * act, f16 * output, unsigned /*K*/, unsigned M, unsigned /*N*/) {
   extern __shared__ char __choreo_device_q4_0_wgmma_17408_split4_f16p_pipe__runtime_shared_buffer__raw[];
   auto __choreo_device_q4_0_wgmma_17408_split4_f16p_pipe__runtime_shared_buffer__ = reinterpret_cast<char*>(aligned_up_ptr<128 * 8>(__choreo_device_q4_0_wgmma_17408_split4_f16p_pipe__runtime_shared_buffer__raw));
   auto __choreo_device_q4_0_wgmma_17408_split4_f16p_pipe__ring__ = reinterpret_cast<choreo::future_ring<6>*>(__choreo_device_q4_0_wgmma_17408_split4_f16p_pipe__runtime_shared_buffer__ + 0);
   if (threadIdx.x <= blockDim.x / 32 - 1 && threadIdx.y == 0 && threadIdx.z == 0)    __choreo_device_q4_0_wgmma_17408_split4_f16p_pipe__ring__[threadIdx.x].init();
   __syncthreads();  // must sync
+  // Post-generation repair (shape pin): the 4-way f16-partials route only
+  // reaches this artifact through `splits == 4 && in_dim == 17408` at the
+  // 128-token tile, so the K and N parameter slots are unnamed above and these
+  // constants carry the shape from here on. M stays a runtime argument because
+  // the arm passes other out_dims through this branch.
+  constexpr unsigned K = 17408;
+  constexpr unsigned N = 128;
   { // parallel-by: q4_0_wgmma_17408_split4_f16p_pipe.co:38.12
   __shared__ alignas(1024) unsigned char anon_18[41984];
   unsigned char* wq_s = (unsigned char*)(anon_18 + 32768);
