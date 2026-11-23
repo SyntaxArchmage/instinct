@@ -3,6 +3,7 @@
 #include "qwen3.8-27b/config.h"
 #include "qwen3.8-27b/gdn.h"
 
+#include "kernel/cuda/linear.h"
 #include "kernel/cuda/q4_activation.h"
 #include "kernel/cuda/status.h"
 #include "runtime/cuda/device_buffer.h"
@@ -52,8 +53,10 @@ struct DeviceGdnWorkspace {
     runtime::cuda::DeviceBuffer beta;
     runtime::cuda::DeviceBuffer alpha;
     runtime::cuda::DeviceBuffer o;
-    // At the prefill width the pre-norm fills this f16 activation tile, which
-    // the routed wqkv/z pair consumes instead of staging its own.
+    // f16 activation tile, sized [seq, max(hidden, d_inner)]: at the prefill
+    // width the pre-norm fills [seq, hidden] for the wqkv/z pair, and the gated
+    // RMS epilogue later refills it as [seq, d_inner] for ssm_out. The two
+    // stages are live at different times, so one buffer serves both.
     runtime::cuda::DeviceBuffer tile;
 
     bool reserve(int seq, int hidden, int conv_channels, int d_inner, int n_v_heads);
@@ -70,11 +73,15 @@ instinct::kernel::cuda::Status gdn_project(
 // rows (which may live in a batch workspace) and writes `o` [seq * d_inner].
 // `ssm_activation` optionally receives the q8 handle of `o` when the
 // decode-width epilogue filled it; a zero handle means gdn_out must quantize.
+// `ssm_tile` optionally receives the caller-owned f16 tile of `o` when the
+// prefill-width epilogue filled it (bitwise with the staging pass gdn_out would
+// run); a zero handle means gdn_out stages from the f32 rows as usual.
 instinct::kernel::cuda::Status gdn_core(
     const Config& config, const DeviceGdnWeights& weights, const float* qkv,
     const float* gated, const float* beta, const float* alpha, int seq,
     int past, DeviceGdnState* state, DeviceGdnWorkspace* workspace, float* o,
-    instinct::kernel::cuda::Q4Activation* ssm_activation = nullptr);
+    instinct::kernel::cuda::Q4Activation* ssm_activation = nullptr,
+    instinct::kernel::cuda::F16Activation* ssm_tile = nullptr);
 
 // Group core: the conv/scan still run per sequence (their window/recurrent
 // state is per sequence), but L2-norm and gated RMS run once over the batch
@@ -88,10 +95,14 @@ instinct::kernel::cuda::Status gdn_core_batch(
 // Output projection + residual: [seq, d_inner] -> [seq, hidden], adding x.
 // `ssm_activation` optionally names the q8 fill gdn_core made for `o`; it is
 // consumed only when live and its min-term plane is part of that fill.
+// `ssm_tile` optionally names the f16 tile gdn_core's prefill epilogue filled;
+// a live, shape-matching handle replaces the projection's staging pass, and any
+// other handle is ignored.
 instinct::kernel::cuda::Status gdn_out(
     const Config& config, const DeviceGdnWeights& weights, const float* o,
     int seq, const float* x, float* out,
-    const instinct::kernel::cuda::Q4Activation* ssm_activation = nullptr);
+    const instinct::kernel::cuda::Q4Activation* ssm_activation = nullptr,
+    const instinct::kernel::cuda::F16Activation* ssm_tile = nullptr);
 
 // x/out are device [seq, hidden]; out may alias x. `past` continues the conv
 // ring and must match the number of tokens already in state. Synchronous.

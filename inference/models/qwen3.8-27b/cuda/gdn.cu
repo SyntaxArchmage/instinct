@@ -21,6 +21,12 @@ namespace kc = instinct::kernel::cuda;
 using detail::fail;
 using detail::reject;
 
+namespace {
+// The deployed prefill chunk width: the plan rows' exact seq, where the
+// pre-norm and the gated RMS epilogue fill their f16 activation tiles.
+constexpr int kPrefillTile = 128;
+}  // namespace
+
 std::optional<DeviceGdnWeights> upload_gdn_weights(const Config& config,
                                                    const GdnWeights& weights,
                                                    std::string* error) {
@@ -110,8 +116,11 @@ bool DeviceGdnWorkspace::reserve(int seq, int hidden, int conv_channels, int d_i
         static_cast<std::size_t>(seq) * d_inner * sizeof(float);
     const std::size_t head_bytes =
         static_cast<std::size_t>(seq) * n_v_heads * sizeof(float);
+    // The pre-norm fills [seq, hidden] and the prefill gated RMS epilogue
+    // refills [seq, d_inner]; the wider of the two serves both.
+    const std::size_t tile_dim = hidden > d_inner ? hidden : d_inner;
     const std::size_t tile_bytes =
-        static_cast<std::size_t>(seq) * hidden * sizeof(std::uint16_t);
+        static_cast<std::size_t>(seq) * tile_dim * sizeof(std::uint16_t);
     return normed.reserve(hidden_bytes) && qkv.reserve(conv_bytes) &&
            convolved.reserve(conv_bytes) && gated.reserve(inner_bytes) &&
            beta.reserve(head_bytes) && alpha.reserve(head_bytes) &&
@@ -148,7 +157,6 @@ kc::Status gdn_project(const Config& config, const DeviceGdnWeights& weights,
     // when the pair was the fill's only consumer; the pair then skips its own
     // staging pass. A narrow Q4_0 beta/alpha row keeps the q8 fill. Any other
     // width or type keeps today's q8 fill and staging byte for byte.
-    constexpr int kPrefillTile = 128;
     const bool wide_tile =
         seq == kPrefillTile &&
         weights.wqkv.type() == instinct::kernel::kTypeQ4_0 &&
@@ -187,8 +195,9 @@ kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
                     const float* qkv, const float* gated, const float* beta,
                     const float* alpha, int seq, int past, DeviceGdnState* state,
                     DeviceGdnWorkspace* workspace, float* o,
-                    kc::Q4Activation* ssm_activation) {
+                    kc::Q4Activation* ssm_activation, kc::F16Activation* ssm_tile) {
     if (ssm_activation != nullptr) *ssm_activation = {};
+    if (ssm_tile != nullptr) *ssm_tile = {};
     if (qkv == nullptr || gated == nullptr || beta == nullptr ||
         alpha == nullptr || o == nullptr || state == nullptr ||
         workspace == nullptr || seq <= 0 || past < 0) {
@@ -238,9 +247,10 @@ kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
     if (status == kc::Status::Ok) {
         // Decode width: the gate-norm epilogue also fills the q8 workspace for
         // the ssm_out row it writes, so the Q5_K projection below consumes it
-        // as a prepared activation instead of quantizing the row again. Every
-        // other width (and a caller that does not ask for the handle) keeps the
-        // plain epilogue.
+        // as a prepared activation instead of quantizing the row again. Prefill
+        // width: the epilogue fills the caller-owned f16 tile instead, so
+        // ssm_out skips its staging pass. Every other width (and a caller that
+        // does not ask for either handle) keeps the plain epilogue.
         const float* ssm_norm = static_cast<const float*>(weights.ssm_norm.data());
         const int rows = seq * dims.n_v_heads;
         if (ssm_activation != nullptr && seq == 1 &&
@@ -254,6 +264,19 @@ kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
                 ssm_activation->in_dim = dims.d_inner;
                 ssm_activation->generation = generation;
                 ssm_activation->with_terms = true;
+            }
+        } else if (ssm_tile != nullptr && seq == kPrefillTile &&
+                   kc::rms_norm_silu_mul_q8_supported(rows, dims.head_v_dim)) {
+            // The tile covers [seq, d_inner] exactly like the ssm_out staging
+            // pass over the rows the epilogue writes.
+            void* tile_data = workspace->tile.data();
+            status = kc::rms_norm_silu_mul_f16(
+                o, ssm_norm, gated, rows, dims.head_v_dim, config.rms_epsilon, o,
+                tile_data);
+            if (status == kc::Status::Ok) {
+                ssm_tile->seq = seq;
+                ssm_tile->in_dim = dims.d_inner;
+                ssm_tile->data = tile_data;
             }
         } else {
             status = kc::rms_norm_silu_mul(o, ssm_norm, gated, rows,
@@ -323,7 +346,8 @@ kc::Status gdn_core_batch(const Config& config, const DeviceGdnWeights& weights,
 
 kc::Status gdn_out(const Config& config, const DeviceGdnWeights& weights,
                    const float* o, int seq, const float* x, float* out,
-                   const kc::Q4Activation* ssm_activation) {
+                   const kc::Q4Activation* ssm_activation,
+                   const kc::F16Activation* ssm_tile) {
     if (o == nullptr || x == nullptr || out == nullptr || seq <= 0) {
         return kc::Status::Error;
     }
@@ -332,14 +356,15 @@ kc::Status gdn_out(const Config& config, const DeviceGdnWeights& weights,
     const GdnStateShape& dims = *shape;
     kc::DeferSync defer;
     // A zero handle means the epilogue did not fill the workspace; hand null so
-    // the projection quantizes the row itself.
+    // the projection quantizes the row itself. The f16 tile follows the same
+    // rule: the routed arm ignores a dead or mismatched handle and stages.
     const kc::Q4Activation* prepared =
         ssm_activation != nullptr && ssm_activation->generation != 0
             ? ssm_activation
             : nullptr;
     const kc::Status status = kc::linear_residual(
         weights.ssm_out.data(), weights.ssm_out.type(), o, seq, dims.hidden,
-        dims.d_inner, x, out, nullptr, prepared);
+        dims.d_inner, x, out, ssm_tile, prepared);
     return defer.finish(status);
 }
 
@@ -358,9 +383,10 @@ kc::Status gdn_block(const Config& config, const DeviceGdnWeights& weights,
     const float* alpha = static_cast<const float*>(workspace->alpha.data());
     float* o = static_cast<float*>(workspace->o.data());
     kc::Q4Activation ssm_activation;
+    kc::F16Activation ssm_tile;
     status = gdn_core(config, weights, qkv, gated, beta, alpha, seq, past, state,
-                      workspace, o, &ssm_activation);
+                      workspace, o, &ssm_activation, &ssm_tile);
     if (status != kc::Status::Ok) return status;
-    return gdn_out(config, weights, o, seq, x, out, &ssm_activation);
+    return gdn_out(config, weights, o, seq, x, out, &ssm_activation, &ssm_tile);
 }
 }  // namespace instinct::models::qwen38::cuda

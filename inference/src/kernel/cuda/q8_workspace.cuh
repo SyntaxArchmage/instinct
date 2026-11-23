@@ -2,6 +2,7 @@
 
 #include "kernel/quant.h"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -46,6 +47,29 @@ __device__ __forceinline__ std::int8_t q8_value(float value, float inv_scale) {
     return static_cast<std::int8_t>(std::nearbyint(value * inv_scale));
 #endif
 }
+
+// The dequantized f16 form of one block value: the same scale * int8
+// expression and __float2half conversion q8_to_f16_kernel applies, so a
+// producer-filled f16 tile is bitwise with the f32 -> f16 staging pass.
+// Device-only: the host test TUs include this header for the workspace.
+#if defined(__CUDACC__)
+__device__ __forceinline__ __half q8_dequant_half(std::int8_t quantized,
+                                                 float scale) {
+    return __float2half(scale * static_cast<float>(quantized));
+}
+
+// Zero-seeded 32-value block max over one full warp; every lane of the warp
+// must call it. Starting from zero like the standalone quantizer means an
+// all-NaN block collapses to scale 0 instead of a NaN scale.
+__device__ __forceinline__ float q8_block_max(float value) {
+    float max_abs = fmaxf(0.0f, fabsf(value));
+#pragma unroll
+    for (int offset = kQ8BlockValues / 2; offset > 0; offset >>= 1) {
+        max_abs = fmaxf(max_abs, __shfl_xor_sync(0xffffffffu, max_abs, offset));
+    }
+    return max_abs;
+}
+#endif
 
 // Thread-local int8 activation workspace, grown on demand. The engine runs one
 // stream and one forward at a time (the DeferSync contract), so a per-host-

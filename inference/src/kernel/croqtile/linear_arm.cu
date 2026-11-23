@@ -853,10 +853,13 @@ f16* activation_tile_or_stage(const float* x, int seq, int in_dim, bool pad,
 // Q5_K shares the split-K geometry with the Q4_0 arm but not the weight path:
 // the packed weights are staged to f16 once per call and the plain f16 GEMM
 // runs on them. The plan registers only the ssm_out shape (in_dim 6144,
-// out_dim 5120, seq 128, Residual), so everything else stays on Default.
+// out_dim 5120, seq 128, Residual), so everything else stays on Default. A live
+// prepared f16 tile (the gate-norm epilogue's fill) replaces the activation
+// staging pass exactly as it does on the Q4_0 and Q4_1 arms.
 cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_dim,
                          int in_dim, cuda::EpilogueArgs epilogue, float* y,
-                         const cuda::Q4Activation* prepared) {
+                         const cuda::Q4Activation* prepared,
+                         const cuda::F16Activation* prepared_f16) {
     constexpr int kSplits = 4;
     if (in_dim != 6144 || seq > kSplitSeq || out_dim % 64 != 0) {
         return cuda::Status::Unsupported;
@@ -873,7 +876,8 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
         return cuda::Status::Error;
     }
 
-    stage_activation(x, seq, in_dim, true, prepared);
+    f16* act =
+        activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
     const long weight_elements = static_cast<long>(out_dim) * in_dim;
     constexpr int kThreads = 256;
     const long weight_chunks = (weight_elements + 7) / 8;
@@ -891,8 +895,7 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
     if (routed_f16p) {
         __choreo_device_f16_gemm_6144_split4_f16p_pipe<<<grid, 128,
                                                         kF16PipeSharedBytes>>>(
-            static_cast<f16*>(workspace.weights),
-            static_cast<f16*>(workspace.act),
+            static_cast<f16*>(workspace.weights), act,
             static_cast<__half*>(workspace.partials),
             static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
             static_cast<unsigned>(kSplitSeq));
@@ -901,15 +904,13 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
         // chunks keep the serial split4 kernel (they only pad the activation).
         __choreo_device_f16_gemm_6144_split4_pipe<<<grid, 128,
                                                    kF16PipeSharedBytes>>>(
-            static_cast<f16*>(workspace.weights),
-            static_cast<f16*>(workspace.act),
+            static_cast<f16*>(workspace.weights), act,
             static_cast<float*>(workspace.partials),
             static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
             static_cast<unsigned>(kSplitSeq));
     } else {
         __choreo_device_f16_gemm_6144_split4<<<grid, 128>>>(
-            static_cast<f16*>(workspace.weights),
-            static_cast<f16*>(workspace.act),
+            static_cast<f16*>(workspace.weights), act,
             static_cast<float*>(workspace.partials),
             static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
             static_cast<unsigned>(kSplitSeq));
@@ -994,7 +995,8 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         return cuda::Status::Error;
     }
     if (w_type == instinct::kernel::kTypeQ5_K) {
-        return linear_q5_k(weight, x, seq, out_dim, in_dim, epilogue, y, prepared);
+        return linear_q5_k(weight, x, seq, out_dim, in_dim, epilogue, y, prepared,
+                           prepared_f16);
     }
     if (w_type == instinct::kernel::kTypeQ4_1) {
         return linear_q4_1(weight, x, seq, out_dim, in_dim, epilogue, y,

@@ -805,6 +805,252 @@ void check_wo_q8_handoff() {
     CHECK(run(&handle, y0) == Status::Error);
 }
 
+// The block-output projections consume their epilogue's f16 tile at the
+// prefill width: the attention gate (sigmoid_mul_strided) fills [seq, q_dim] for
+// wo and the GDN gated RMS epilogue (rms_norm_silu_mul) fills [seq, d_inner] for
+// ssm_out, both bitwise with the f32 -> f16 staging the routed row would run.
+// wo (Q4_0) and ssm_out (Q5_K) must stay bitwise with the staged calls; a dead
+// or shape-mismatched tile must fall back to the in-call staging, also bitwise.
+void check_block_output_tile_handoff() {
+    using instinct::kernel::cuda::Status;
+    constexpr int seq = 128;              // the plan rows' exact prefill width
+    constexpr int heads = 48;             // 48 head rows of 128 = 6144 values
+    constexpr int size = 128;             // key/value length == head width
+    constexpr int in_dim = heads * size;  // 6144: q_dim and d_inner
+    constexpr int out_dim = 5120;         // hidden
+    constexpr int gate_stride = 2 * size;
+    const int rows = seq * heads;
+    const std::size_t x_elements = static_cast<std::size_t>(seq) * in_dim;
+    const std::size_t y_elements = static_cast<std::size_t>(seq) * out_dim;
+    const std::size_t gate_elements =
+        static_cast<std::size_t>(rows) * gate_stride;
+    const std::size_t x_bytes = x_elements * sizeof(float);
+    const std::size_t y_bytes = y_elements * sizeof(float);
+    const std::size_t gate_bytes = gate_elements * sizeof(float);
+    const std::size_t tile_bytes = x_elements * sizeof(std::uint16_t);
+    const auto bitwise = [](instinct::test::DeviceBuffer& left,
+                            instinct::test::DeviceBuffer& right,
+                            std::size_t elements) {
+        std::vector<float> a(elements);
+        std::vector<float> b(elements);
+        CHECK(left.download(a.data(), elements * sizeof(float)));
+        CHECK(right.download(b.data(), elements * sizeof(float)));
+        return std::memcmp(a.data(), b.data(), elements * sizeof(float)) == 0;
+    };
+
+    // (a) wo: the gate fills the tile over the same [seq, q_dim] f32 rows the
+    // plain gate writes. The tile-driven row must be bitwise with the staged
+    // call (the same f32 rows, staged in-call); a dead or mismatched tile must
+    // reproduce that staged result, never consume a stale tile.
+    {
+        const std::vector<float> value = instinct::test::pattern(x_elements, 9, 4, 17);
+        const std::vector<float> gate =
+            instinct::test::pattern(gate_elements, 7, 2, 19);
+        const std::vector<float> residual =
+            instinct::test::pattern(y_elements, 3, 5, 17);
+        const auto weight =
+            instinct::test::q4_0_data(static_cast<std::size_t>(out_dim) * in_dim);
+        instinct::test::DeviceBuffer device_plain;
+        instinct::test::DeviceBuffer device_attn;
+        instinct::test::DeviceBuffer device_gate;
+        instinct::test::DeviceBuffer device_weight;
+        instinct::test::DeviceBuffer device_residual;
+        instinct::test::DeviceBuffer device_tile;
+        instinct::test::DeviceBuffer device_staged;
+        instinct::test::DeviceBuffer device_handoff;
+        CHECK(device_plain.allocate(x_bytes));
+        CHECK(device_attn.allocate(x_bytes));
+        CHECK(device_gate.allocate(gate_bytes));
+        CHECK(device_weight.allocate(weight.size()));
+        CHECK(device_residual.allocate(y_bytes));
+        CHECK(device_tile.allocate(tile_bytes));
+        CHECK(device_staged.allocate(y_bytes));
+        CHECK(device_handoff.allocate(y_bytes));
+        CHECK(device_plain.upload(value.data(), x_bytes));
+        CHECK(device_attn.upload(value.data(), x_bytes));
+        CHECK(device_gate.upload(gate.data(), gate_bytes));
+        CHECK(device_weight.upload(weight.data(), weight.size()));
+        CHECK(device_residual.upload(residual.data(), y_bytes));
+        const float* gate_ptr = static_cast<const float*>(device_gate.data());
+        CHECK(instinct::kernel::cuda::sigmoid_mul_strided(
+                  static_cast<const float*>(device_plain.data()), gate_ptr, rows,
+                  size, gate_stride,
+                  static_cast<float*>(device_plain.data())) == Status::Ok);
+        CHECK(instinct::kernel::cuda::sigmoid_mul_strided_f16(
+                  static_cast<const float*>(device_attn.data()), gate_ptr, rows,
+                  size, gate_stride,
+                  static_cast<float*>(device_attn.data()),
+                  device_tile.data()) == Status::Ok);
+        // The producer's f32 rows are the plain gate's rows; the tile is what
+        // the routed row would stage from them.
+        std::printf("block-output gate rows: f32=%s\n",
+                    bitwise(device_attn, device_plain, x_elements) ? "bitwise"
+                                                                   : "DIFF");
+        CHECK(bitwise(device_attn, device_plain, x_elements));
+        const float* attn = static_cast<const float*>(device_attn.data());
+        const float* residual_ptr =
+            static_cast<const float*>(device_residual.data());
+        auto residual_with = [&](const float* input,
+                                 const instinct::kernel::cuda::F16Activation* tile,
+                                 float* y) {
+            return instinct::kernel::cuda::linear_residual(
+                device_weight.data(), instinct::test::kQ4_0, input, seq, out_dim,
+                in_dim, residual_ptr, y, tile, nullptr);
+        };
+        float* staged = static_cast<float*>(device_staged.data());
+        float* handoff = static_cast<float*>(device_handoff.data());
+        CHECK(residual_with(attn, nullptr, staged) == Status::Ok);
+        instinct::kernel::cuda::F16Activation wo_tile;
+        wo_tile.seq = seq;
+        wo_tile.in_dim = in_dim;
+        wo_tile.data = device_tile.data();
+        CHECK(residual_with(attn, &wo_tile, handoff) == Status::Ok);
+        CHECK(bitwise(device_handoff, device_staged, y_elements));
+        instinct::kernel::cuda::F16Activation dead;
+        CHECK(residual_with(attn, &dead, handoff) == Status::Ok);
+        CHECK(bitwise(device_handoff, device_staged, y_elements));
+        instinct::kernel::cuda::F16Activation mismatched = wo_tile;
+        mismatched.in_dim = in_dim / 2;
+        CHECK(residual_with(attn, &mismatched, handoff) == Status::Ok);
+        CHECK(bitwise(device_handoff, device_staged, y_elements));
+#if defined(INSTINCT_WITH_CROQTILE)
+        // Prove the routed row consumed the tile instead of staging: name a
+        // different f32 buffer as x. Only a consumed tile can stay bitwise
+        // with the staged reference.
+        const std::vector<float> other =
+            instinct::test::pattern(x_elements, 2, 1, 3);
+        instinct::test::DeviceBuffer device_other;
+        CHECK(device_other.allocate(x_bytes));
+        CHECK(device_other.upload(other.data(), x_bytes));
+        CHECK(residual_with(static_cast<const float*>(device_other.data()),
+                            &wo_tile, handoff) == Status::Ok);
+        CHECK(bitwise(device_handoff, device_staged, y_elements));
+#endif
+        std::printf(
+            "block-output tile handoff (wo q4_0 128/5120/6144): bitwise with "
+            "the staged call, dead/mismatched tiles fall back\n");
+        // The tile producer covers only whole-32-value-block widths and needs
+        // a destination buffer; anything else is rejected.
+        CHECK(instinct::kernel::cuda::sigmoid_mul_strided_f16(
+                  attn, gate_ptr, rows, 100, 2 * 100,
+                  static_cast<float*>(device_attn.data()),
+                  device_tile.data()) == Status::Error);
+        CHECK(instinct::kernel::cuda::sigmoid_mul_strided_f16(
+                  attn, gate_ptr, rows, size, gate_stride,
+                  static_cast<float*>(device_attn.data()), nullptr) ==
+              Status::Error);
+    }
+
+    // (b) ssm_out: the gated RMS epilogue fills the tile over the [seq, d_inner]
+    // f32 rows it writes. Same contract on the Q5_K row, which until now staged
+    // its activation unconditionally.
+    {
+        const std::vector<float> x =
+            instinct::test::pattern(x_elements, 9, 4, 17);
+        const std::vector<float> gate =
+            instinct::test::pattern(x_elements, 3, 5, 17);
+        std::vector<float> norm(size);
+        for (int i = 0; i < size; ++i) {
+            norm[i] = 0.5f + static_cast<float>(i % 5) * 0.25f;
+        }
+        const std::vector<float> residual =
+            instinct::test::pattern(y_elements, 3, 5, 17);
+        const auto weight =
+            instinct::test::q5_k_data(static_cast<std::size_t>(out_dim) * in_dim);
+        instinct::test::DeviceBuffer device_plain;
+        instinct::test::DeviceBuffer device_o;
+        instinct::test::DeviceBuffer device_norm;
+        instinct::test::DeviceBuffer device_gate;
+        instinct::test::DeviceBuffer device_weight;
+        instinct::test::DeviceBuffer device_residual;
+        instinct::test::DeviceBuffer device_tile;
+        instinct::test::DeviceBuffer device_staged;
+        instinct::test::DeviceBuffer device_handoff;
+        CHECK(device_plain.allocate(x_bytes));
+        CHECK(device_o.allocate(x_bytes));
+        CHECK(device_norm.allocate(norm.size() * sizeof(float)));
+        CHECK(device_gate.allocate(x_bytes));
+        CHECK(device_weight.allocate(weight.size()));
+        CHECK(device_residual.allocate(y_bytes));
+        CHECK(device_tile.allocate(tile_bytes));
+        CHECK(device_staged.allocate(y_bytes));
+        CHECK(device_handoff.allocate(y_bytes));
+        CHECK(device_plain.upload(x.data(), x_bytes));
+        CHECK(device_o.upload(x.data(), x_bytes));
+        CHECK(device_norm.upload(norm.data(), norm.size() * sizeof(float)));
+        // The gate covers one value per row, not the strided attention gate.
+        CHECK(device_gate.upload(gate.data(), x_bytes));
+        CHECK(device_weight.upload(weight.data(), weight.size()));
+        CHECK(device_residual.upload(residual.data(), y_bytes));
+        CHECK(instinct::kernel::cuda::rms_norm_silu_mul(
+                  static_cast<const float*>(device_plain.data()),
+                  static_cast<const float*>(device_norm.data()),
+                  static_cast<const float*>(device_gate.data()), rows, size,
+                  1e-5f, static_cast<float*>(device_plain.data())) == Status::Ok);
+        CHECK(instinct::kernel::cuda::rms_norm_silu_mul_f16(
+                  static_cast<const float*>(device_o.data()),
+                  static_cast<const float*>(device_norm.data()),
+                  static_cast<const float*>(device_gate.data()), rows, size,
+                  1e-5f, static_cast<float*>(device_o.data()),
+                  device_tile.data()) == Status::Ok);
+        std::printf("block-output gate-norm rows: f32=%s\n",
+                    bitwise(device_o, device_plain, x_elements) ? "bitwise"
+                                                                 : "DIFF");
+        CHECK(bitwise(device_o, device_plain, x_elements));
+        const float* o = static_cast<const float*>(device_o.data());
+        const float* residual_ptr =
+            static_cast<const float*>(device_residual.data());
+        auto residual_with = [&](const float* input,
+                                 const instinct::kernel::cuda::F16Activation* tile,
+                                 float* y) {
+            return instinct::kernel::cuda::linear_residual(
+                device_weight.data(), instinct::kernel::kTypeQ5_K, input, seq,
+                out_dim, in_dim, residual_ptr, y, tile, nullptr);
+        };
+        float* staged = static_cast<float*>(device_staged.data());
+        float* handoff = static_cast<float*>(device_handoff.data());
+        CHECK(residual_with(o, nullptr, staged) == Status::Ok);
+        instinct::kernel::cuda::F16Activation ssm_tile;
+        ssm_tile.seq = seq;
+        ssm_tile.in_dim = in_dim;
+        ssm_tile.data = device_tile.data();
+        CHECK(residual_with(o, &ssm_tile, handoff) == Status::Ok);
+        CHECK(bitwise(device_handoff, device_staged, y_elements));
+        instinct::kernel::cuda::F16Activation dead;
+        CHECK(residual_with(o, &dead, handoff) == Status::Ok);
+        CHECK(bitwise(device_handoff, device_staged, y_elements));
+        instinct::kernel::cuda::F16Activation mismatched = ssm_tile;
+        mismatched.in_dim = in_dim / 2;
+        CHECK(residual_with(o, &mismatched, handoff) == Status::Ok);
+        CHECK(bitwise(device_handoff, device_staged, y_elements));
+#if defined(INSTINCT_WITH_CROQTILE)
+        const std::vector<float> other =
+            instinct::test::pattern(x_elements, 2, 1, 3);
+        instinct::test::DeviceBuffer device_other;
+        CHECK(device_other.allocate(x_bytes));
+        CHECK(device_other.upload(other.data(), x_bytes));
+        CHECK(residual_with(static_cast<const float*>(device_other.data()),
+                            &ssm_tile, handoff) == Status::Ok);
+        CHECK(bitwise(device_handoff, device_staged, y_elements));
+#endif
+        std::printf(
+            "block-output tile handoff (ssm_out q5_k 128/5120/6144): bitwise "
+            "with the staged call, dead/mismatched tiles fall back\n");
+        // Same coverage contract as the q8 variant: one-value-per-lane whole
+        // blocks, plus a required destination buffer.
+        CHECK(instinct::kernel::cuda::rms_norm_silu_mul_f16(
+                  o, static_cast<const float*>(device_norm.data()),
+                  static_cast<const float*>(device_gate.data()), rows, 100, 1e-5f,
+                  static_cast<float*>(device_o.data()), device_tile.data()) ==
+              Status::Error);
+        CHECK(instinct::kernel::cuda::rms_norm_silu_mul_f16(
+                  o, static_cast<const float*>(device_norm.data()),
+                  static_cast<const float*>(device_gate.data()), rows, size,
+                  1e-5f, static_cast<float*>(device_o.data()), nullptr) ==
+              Status::Error);
+    }
+}
+
 void check_q8_quantizer() {
     for (const int in_dim : {5120, 6144, 17408}) {
         check_q8_shape(in_dim, 1);
@@ -3295,6 +3541,7 @@ int main() {
         check_gdn_ssm_out_handoff();
         check_sigmoid_mul_q8_fill();
         check_wo_q8_handoff();
+        check_block_output_tile_handoff();
         check_batch_scaling();
         check_q5k_scaling();
         check_q4_narrow_scaling();

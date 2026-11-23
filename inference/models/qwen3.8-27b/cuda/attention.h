@@ -3,6 +3,7 @@
 #include "qwen3.8-27b/config.h"
 #include "qwen3.8-27b/full_attention.h"
 
+#include "kernel/cuda/linear.h"
 #include "kernel/cuda/q4_activation.h"
 #include "kernel/cuda/status.h"
 #include "runtime/cuda/device_buffer.h"
@@ -65,8 +66,10 @@ struct DeviceAttentionWorkspace {
     runtime::cuda::DeviceBuffer qg;
     runtime::cuda::DeviceBuffer q;
     runtime::cuda::DeviceBuffer attn;
-    // At the prefill width the pre-norm fills this f16 activation tile, which
-    // the routed wq row and wk/wv pair consume instead of staging their own.
+    // f16 activation tile, sized [seq, max(hidden, q_dim)]: at the prefill
+    // width the pre-norm fills [seq, hidden] for the wq row and wk/wv pair, and
+    // the sigmoid gate later refills it as [seq, q_dim] for wo. The two stages
+    // are live at different times, so one buffer serves both.
     runtime::cuda::DeviceBuffer tile;
     // Decode split-KV online-softmax partials; grow-only scratch.
     runtime::cuda::DeviceBuffer split_partials;
@@ -86,13 +89,17 @@ instinct::kernel::cuda::Status attention_project(
 // contain the new rows at `past`; qg is one sequence's [2*q_dim]. Writes attn
 // [seq, q_dim]. `attn_activation` optionally receives the q8 handle of `attn`
 // when the decode-width gate filled it; a zero handle means attention_out must
-// quantize the row itself.
+// quantize the row itself. `attn_tile` optionally receives the caller-owned f16
+// tile of `attn` when the prefill-width gate filled it (bitwise with the
+// staging pass attention_out would run); a zero handle means attention_out
+// stages from the f32 rows as usual.
 instinct::kernel::cuda::Status attention_core(
     const Config& config, const DeviceAttentionWeights& weights,
     const DeviceRopeTables& rope, const float* qg, int seq, int past,
     int position, DeviceAttentionState* state,
     DeviceAttentionWorkspace* workspace, float* attn,
-    instinct::kernel::cuda::Q4Activation* attn_activation = nullptr);
+    instinct::kernel::cuda::Q4Activation* attn_activation = nullptr,
+    instinct::kernel::cuda::F16Activation* attn_tile = nullptr);
 
 // The decode split ladder: how many chunks a deep sequence's key range is cut
 // into. A pure function of the depth (`total` = past + 1 keys), so the serial
@@ -127,11 +134,14 @@ instinct::kernel::cuda::Status attention_core_batch(
 
 // Output projection + residual: [seq, q_dim] -> [seq, hidden], adding x.
 // `attn_activation` optionally names the q8 fill attention_core made for
-// `attn`; it is consumed only when live.
+// `attn`; it is consumed only when live. `attn_tile` optionally names the f16
+// tile attention_core's prefill gate filled; a live, shape-matching handle
+// replaces the projection's staging pass, and any other handle is ignored.
 instinct::kernel::cuda::Status attention_out(
     const Config& config, const DeviceAttentionWeights& weights,
     const float* attn, int seq, const float* x, float* out,
-    const instinct::kernel::cuda::Q4Activation* attn_activation = nullptr);
+    const instinct::kernel::cuda::Q4Activation* attn_activation = nullptr,
+    const instinct::kernel::cuda::F16Activation* attn_tile = nullptr);
 
 // x/out are device [seq, hidden]; out may alias x. `past` is the KV cursor of
 // the first new token; RoPE uses `position` (absolute, defaults to past) so an

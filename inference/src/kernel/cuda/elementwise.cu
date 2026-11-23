@@ -5,6 +5,8 @@
 #include "q8_workspace.cuh"
 #include "reduction.cuh"
 
+#include <cuda_fp16.h>
+
 namespace instinct::kernel::cuda {
 namespace {
 enum class UnaryOp { Sigmoid, Silu, Softplus };
@@ -93,6 +95,30 @@ __global__ void sigmoid_mul_strided_q8_kernel(const float* value, const float* g
     const int8_t quantized = q8_value(result, q8_inv_scale(qscale));
     q8[index - lane + q8_group_offset(lane >> 2) + (lane & 3)] = quantized;
     if (lane == 0) scales[index / kQ8BlockValues] = qscale;
+}
+
+// Prefill-width gate kernel that also fills the caller-owned f16 tile. The
+// width predicate is the q8 one, so the launch's warps are whole 32-value
+// blocks in the contiguous [rows, size] order and each lane is one value of the
+// block. The f32 value uses the plain kernel's expression and the tile stores
+// the q8-dequantized form with f32_to_f16_kernel's zero-seeded block max and
+// conversion, so the tile is bitwise with the staging pass over the written
+// rows.
+__global__ void sigmoid_mul_strided_f16_kernel(const float* value, const float* gate,
+                                               int size, int gate_stride, float* out,
+                                               __half* __restrict__ tile, int total) {
+    const int index = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total) return;
+    const int row = index / size;
+    const int i = index - row * size;
+    const float result =
+        value[index] * apply<UnaryOp::Sigmoid>(
+                           gate[static_cast<std::size_t>(row) * gate_stride + i]);
+    out[index] = result;
+    // The rows are contiguous 32-value blocks, so this thread's warp is one
+    // whole block and this lane is one value of it.
+    const float qscale = q8_scale(q8_block_max(result));
+    tile[index] = q8_dequant_half(q8_value(result, q8_inv_scale(qscale)), qscale);
 }
 
 __global__ void softplus_affine_kernel(const float* x, const float* bias,
@@ -188,6 +214,24 @@ Status sigmoid_mul_strided_q8(const float* value, const float* gate, int rows,
     const Status status = finish_launch();
     if (status == Status::Ok) *generation = advance_q8_generation();
     return status;
+}
+
+bool sigmoid_mul_strided_f16_supported(int rows, int size, int gate_stride) {
+    // The tile fill has exactly the q8 fill's launch geometry (one warp per
+    // 32-value block), so it is covered on the same widths.
+    return sigmoid_mul_strided_q8_supported(rows, size, gate_stride);
+}
+
+Status sigmoid_mul_strided_f16(const float* value, const float* gate, int rows,
+                               int size, int gate_stride, float* out, void* tile) {
+    if (value == nullptr || gate == nullptr || out == nullptr || tile == nullptr ||
+        !sigmoid_mul_strided_f16_supported(rows, size, gate_stride)) {
+        return Status::Error;
+    }
+    const int total = rows * size;
+    sigmoid_mul_strided_f16_kernel<<<block_count(total), kMaxBlockThreads>>>(
+        value, gate, size, gate_stride, out, static_cast<__half*>(tile), total);
+    return finish_launch();
 }
 
 Status softplus_affine(const float* x, const float* bias, const float* scale, int rows,

@@ -34,6 +34,18 @@ bool sigmoid_mul_strided_q8_supported(int rows, int size, int gate_stride);
 Status sigmoid_mul_strided_q8(const float* value, const float* gate, int rows,
                               int size, int gate_stride, float* out,
                               std::uint64_t* generation);
+// True when sigmoid_mul_strided_f16 covers (rows, size, gate_stride): the same
+// whole-32-value-block width predicate as the q8 fill, so one warp is exactly
+// one f16 quantizer block.
+bool sigmoid_mul_strided_f16_supported(int rows, int size, int gate_stride);
+// sigmoid_mul_strided plus the f16 tile fill: writes the same f32 rows and the
+// f16 form of the same values into the caller-owned [rows, size] device buffer
+// `tile`, in canonical row-major order and bitwise with the f32 -> f16 staging
+// pass over those rows (the q8 block max, rounding and conversion of
+// f32_to_f16_kernel). The f32 rows are bitwise with sigmoid_mul_strided, so a
+// linear whose plan row consumes the tile is bitwise with the staged call.
+Status sigmoid_mul_strided_f16(const float* value, const float* gate, int rows,
+                               int size, int gate_stride, float* out, void* tile);
 // out[r, c] = softplus(x[r, c] + bias[c]) * scale[c]; out may alias x.
 Status softplus_affine(const float* x, const float* bias, const float* scale, int rows,
                        int cols, float* out);

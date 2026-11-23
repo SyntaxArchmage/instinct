@@ -28,6 +28,9 @@ namespace {
 // Decode at depth splits the KV range across warps. The ladder is H800-measured
 // (27B group harness; numbers and thresholds live in 08 §10).
 constexpr int kDecodeSplitMinKeys = 64;
+// The deployed prefill chunk width: the plan rows' exact seq, where the
+// pre-norm and the gate fill their f16 activation tiles.
+constexpr int kPrefillTile = 128;
 // The ladder itself (and its widest rung, which the split scratch is reserved
 // for once so a decode step crossing 8192 keys never resizes it mid-flight)
 // lives in the header, so the readout, the serial core and the group core cannot
@@ -165,8 +168,11 @@ bool DeviceAttentionWorkspace::reserve(int seq, int hidden, int q_dim) {
     const std::size_t hidden_bytes =
         static_cast<std::size_t>(seq) * hidden * sizeof(float);
     const std::size_t q_bytes = static_cast<std::size_t>(seq) * q_dim * sizeof(float);
+    // The pre-norm fills [seq, hidden] and the prefill gate refills [seq,
+    // q_dim]; the wider of the two serves both.
+    const std::size_t tile_dim = hidden > q_dim ? hidden : q_dim;
     const std::size_t tile_bytes =
-        static_cast<std::size_t>(seq) * hidden * sizeof(std::uint16_t);
+        static_cast<std::size_t>(seq) * tile_dim * sizeof(std::uint16_t);
     return normed.reserve(hidden_bytes) && qg.reserve(2 * q_bytes) &&
            q.reserve(q_bytes) && attn.reserve(q_bytes) &&
            tile.reserve(tile_bytes);
@@ -200,7 +206,6 @@ kc::Status attention_project(const Config& config,
     // q8 workspace (those projections were its only consumers); both then skip
     // their own staging passes. Any other width or type keeps the q8 fill and
     // staging byte for byte.
-    constexpr int kPrefillTile = 128;
     const bool producer_tile =
         seq == kPrefillTile &&
         weights.wq.type() == instinct::kernel::kTypeQ4_0 &&
@@ -236,8 +241,10 @@ kc::Status attention_core(const Config& config,
                           int seq, int past, int position,
                           DeviceAttentionState* state,
                           DeviceAttentionWorkspace* workspace, float* attn,
-                          kc::Q4Activation* attn_activation) {
+                          kc::Q4Activation* attn_activation,
+                          kc::F16Activation* attn_tile) {
     if (attn_activation != nullptr) *attn_activation = {};
+    if (attn_tile != nullptr) *attn_tile = {};
     if (qg == nullptr || attn == nullptr || state == nullptr ||
         workspace == nullptr || seq <= 0 || past < 0) {
         return kc::Status::Error;
@@ -309,10 +316,11 @@ kc::Status attention_core(const Config& config,
     if (status == kc::Status::Ok) {
         // Decode width: the gate also fills the q8 workspace for the attn row
         // it writes, so the Q4_0 wo projection below consumes it as a prepared
-        // activation instead of quantizing the row again. Every other width
-        // (and a caller that does not ask for the handle) keeps the plain
-        // gate. The fill is values-only, so a Q5_K row would fall back to its
-        // in-call quantization.
+        // activation instead of quantizing the row again. Prefill width: the
+        // gate fills the caller-owned f16 tile instead, so wo skips its
+        // staging pass. Every other width (and a caller that does not ask for
+        // either handle) keeps the plain gate. The q8 fill is values-only, so
+        // a Q5_K row would fall back to its in-call quantization.
         const int rows = seq * dims.heads;
         const int gate_stride = 2 * dims.key_length;
         if (attn_activation != nullptr && seq == 1 &&
@@ -326,6 +334,20 @@ kc::Status attention_core(const Config& config,
                 attn_activation->seq = 1;
                 attn_activation->in_dim = dims.q_dim;
                 attn_activation->generation = generation;
+            }
+        } else if (attn_tile != nullptr && seq == kPrefillTile &&
+                   kc::sigmoid_mul_strided_f16_supported(
+                       rows, dims.key_length, gate_stride)) {
+            // The tile covers [seq, q_dim] exactly like the wo staging pass
+            // over the rows the gate writes.
+            void* tile_data = workspace->tile.data();
+            status = kc::sigmoid_mul_strided_f16(
+                attn, qg + dims.key_length, rows, dims.key_length, gate_stride,
+                attn, tile_data);
+            if (status == kc::Status::Ok) {
+                attn_tile->seq = seq;
+                attn_tile->in_dim = dims.q_dim;
+                attn_tile->data = tile_data;
             }
         } else {
             status = kc::sigmoid_mul_strided(attn, qg + dims.key_length, rows,
@@ -478,7 +500,8 @@ kc::Status attention_core_batch(const Config& config,
 kc::Status attention_out(const Config& config,
                          const DeviceAttentionWeights& weights, const float* attn,
                          int seq, const float* x, float* out,
-                         const kc::Q4Activation* attn_activation) {
+                         const kc::Q4Activation* attn_activation,
+                         const kc::F16Activation* attn_tile) {
     if (attn == nullptr || x == nullptr || out == nullptr || seq <= 0) {
         return kc::Status::Error;
     }
@@ -487,14 +510,15 @@ kc::Status attention_out(const Config& config,
     const AttentionGeometry& dims = *shape;
     kc::DeferSync defer;
     // A zero handle means the gate did not fill the workspace; hand null so
-    // the projection quantizes the row itself.
+    // the projection quantizes the row itself. The f16 tile follows the same
+    // rule: the routed arm ignores a dead or mismatched handle and stages.
     const kc::Q4Activation* prepared =
         attn_activation != nullptr && attn_activation->generation != 0
             ? attn_activation
             : nullptr;
     const kc::Status status = kc::linear_residual(
         weights.wo.data(), weights.wo.type(), attn, seq, dims.hidden, dims.q_dim,
-        x, out, nullptr, prepared);
+        x, out, attn_tile, prepared);
     return defer.finish(status);
 }
 
@@ -523,13 +547,15 @@ kc::Status full_attention_block(const Config& config,
                                           k_new, v_new);
     if (status != kc::Status::Ok) return status;
     kc::Q4Activation attn_activation;
+    kc::F16Activation attn_tile;
     status = attention_core(
         config, weights, rope, static_cast<const float*>(workspace->qg.data()),
         seq, past, position, state, workspace,
-        static_cast<float*>(workspace->attn.data()), &attn_activation);
+        static_cast<float*>(workspace->attn.data()), &attn_activation,
+        &attn_tile);
     if (status != kc::Status::Ok) return status;
     return attention_out(config, weights,
                          static_cast<const float*>(workspace->attn.data()), seq,
-                         x, out, &attn_activation);
+                         x, out, &attn_activation, &attn_tile);
 }
 }  // namespace instinct::models::qwen38::cuda
