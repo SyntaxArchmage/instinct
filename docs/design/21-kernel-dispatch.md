@@ -403,6 +403,32 @@ struct Key {
   1775.61 / 1775.95 / 1776.00 t/s）：每一对 implemented 都高于 clean，
   四对 delta +0.22 / +0.66 / +0.49 / +0.36%，median-of-medians
   1765.66 → 1775.78（+0.57%），decode 75.79-75.94 t/s 均在带内，1755 MHz。
+- 6144 split4 的 f16p pipe（`q4_0_wgmma_6144_split4_f16p_pipe`，attention wo
+  行）收掉 sibling 已有的两处 post-generation repair：形状侧只在 `in_dim ==
+  6144` 且 128-token tile（`f16_partials_route` 要求 `seq == kSplitSeq`）发射，
+  因此保留参数槽、把 K/N 变成未命名参数并以 `constexpr unsigned K = 6144; N =
+  128;` 影子化，M 仍为 runtime（arm 在该分支传其他 out_dim）；dequant 侧把发射
+  出的六处 `*((f16*)wd + ...)` 全局 scale load 换成 staged block 头的 shared 读
+  （`stage*4608 + i*72 + (j/32)*18`，后半 `+36`，stage 变量与该 block 的 qs 读
+  一致）。乘法、nibble 表达式与 store layout 均未动，因此 partials 逐位：
+  `test_croqtile_pipe` 的 5120×6144 seq 128 与 60-token padded tail 两例
+  （`wof16p` / `wotailf16p`）仍与 serial split4 参照 bitwise_diff=0，且 320-block
+  launch 的每 SM 3 block 占用不变；`test_kernel_plan` 的 128/5120/6144/1 行
+  sentinel（0.0324783）与其余全部 sentinel 保持 exact，`test_cuda_linear` 的
+  fused/pair/triple 行仍 bitwise。SASS 上这条 repair 把六处 scale 的每线程静态
+  24 个 `LDG.E.U16` 变成 24 个 `LDS.U16`，连同 shape pin 一起把 pipe body 从
+  9192 条静态指令降到 5340 条（基线里另 12 个 `LDG.E.U16` 是 `K % 8 != 0` 的
+  activation copy 回退，被 shape pin 作为死代码删掉，因此 `LDG.E.U16` 归零），
+  REG 168 → 148、STACK 16 → 8、LOCAL:0，`test_croqtile_pipe` 的 occupancy 仍是
+  每 SM 3 block。wo f16p 是同一条 attention triple 里未被 `wq` 掩盖的最后一个
+  routed 行，所以这两处 repair 的收益可以直接进入 e2e：kernel-only 行 wo f16p
+  0.063 → 0.058 ms（同 session
+  f32 split4 参照 0.064，1.12×），`test_kernel_plan` 的 128/5120/6144/1 行
+  0.071 → 0.066 ms。tuning ctx-4096 用两个二进制做四对交替 A/B（5 cold reps
+  每次）：clean 1766.13 / 1775.94 / 1776.87 / 1778.28，implemented 1776.88 /
+  1777.79 / 1780.18 / 1779.60 t/s，四对 delta +0.61 / +0.10 / +0.19 / +0.07%，
+  median-of-medians 1776.41 → 1778.70（+0.13%），decode 75.81-75.98 t/s 在带内，
+  1755 MHz、throttle 0x0/0x4。
 - wk/wv 的成对入口把两条 split8 kernel 也打包进一个 grid：第二个矩阵的
   weight view（以及 dequant 的 f16 scale view）与 partials 作为 kernel 的可选
   参数，`grid.y` 选矩阵，16 × 2 × 8 = 256 block 合成一次 launch，替代两次各

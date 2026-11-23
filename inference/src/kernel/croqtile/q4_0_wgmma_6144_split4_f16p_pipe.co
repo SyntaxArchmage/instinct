@@ -18,6 +18,19 @@
 // (see generated/q4_0_wgmma_6144_split4_f16p_pipe.cu's provenance header,
 // which
 // also records the post-generation repairs this source requires).
+// Post-generation repair (shape pin): the arm's 4-way f16-partials route only
+// reaches this artifact at in_dim 6144 and the 128-token tile, so the
+// checked-in kernel keeps the runtime K/N parameter slots (the arm's launch is
+// unchanged) but pins K = 6144 and N = 128 as constants, which folds the split
+// bound, the activation stride, the cp.async predicate math and the K % 8 == 0
+// copy fallback; the values are the same, so the partials stay bitwise. Reapply
+// after regeneration.
+// Post-generation repair (stage-sourced scale): the emitted dequant reads each
+// block's f16 scale from the global wd view; the same 18-byte block is already
+// staged in wq_s, so the repair reads the scale from the head of that staged
+// block (the address the qs byte next to it uses, minus 2 + nibble) and drops
+// the six global scale loads. Same bits and multiply order, so the partials
+// stay bitwise. Reapply after regeneration.
 #define GK 6144
 #define BK 32
 #define KH (GK * 18 / BK)

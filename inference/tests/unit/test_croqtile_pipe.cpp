@@ -298,6 +298,34 @@ void check_launch_contracts() {
                               "f16p_pipe(") != std::string::npos);
     CHECK(wo_f16p_source.find("store_fragment_d_stmatrix_f32_f16") !=
           std::string::npos);
+    // The wo f16p row is reached only through `in_dim == 6144` at the 128-token
+    // tile, so its artifact carries the same shape pin: K and N are constants
+    // with the parameter slots kept for the arm's launch, and M stays a runtime
+    // argument. A plain regeneration re-emits both as parameters, which
+    // restores the runtime split bound, activation stride and cp.async
+    // predicate math the pin folds, along with the never-taken K % 8 != 0 copy
+    // fallback.
+    CHECK(wo_f16p_source.find("// Post-generation repair (shape pin):") !=
+          std::string::npos);
+    CHECK(wo_f16p_source.find("constexpr unsigned K = 6144;") !=
+          std::string::npos);
+    CHECK(wo_f16p_source.find("constexpr unsigned N = 128;") !=
+          std::string::npos);
+    CHECK(wo_f16p_source.find("unsigned K, unsigned M, unsigned N") ==
+          std::string::npos);
+    // The dequant's 32-value block scale comes from the staged 18-byte block
+    // (the bytes the cp.async copy already moves), not from the global wd
+    // view: the emitted six `*((f16*)wd + ...)` loads and their address chains
+    // are gone. A plain regeneration would restore them.
+    CHECK(wo_f16p_source.find("// Post-generation repair (stage-sourced "
+                              "scale):") != std::string::npos);
+    CHECK(wo_f16p_source.find("(f16*)(wq_s + (wcur) * 4608") !=
+          std::string::npos);
+    CHECK(wo_f16p_source.find("(f16*)(wq_s + (lcur) * 4608") !=
+          std::string::npos);
+    CHECK(wo_f16p_source.find("(f16*)(wq_s + (last_stage) * 4608") !=
+          std::string::npos);
+    CHECK(wo_f16p_source.find("(f16*)wd") == std::string::npos);
     const std::string q41_4_source =
         read_file(INSTINCT_CROQTILE_Q41_4_PIPE_SOURCE);
     CHECK(q41_4_source.find("__global__ void __launch_bounds__(128, 3) "
