@@ -179,6 +179,23 @@ struct Key {
   combine end）median 220.1 → 187.1 µs，wq kernel 153.2 → 159.2 µs、pair 每侧
   27.0 → 62-115 µs（SM 竞争把 pair 拉长，但 wall time 仍缩短），pair 的尾部约
   +21 µs 后 transpose/combine 收尾；10 个注册行的 sentinel 不变。
+- GDN prologue 的 wide 两行入口（`kc::linear_q4_pair_narrow_pair` →
+  `croqtile::linear_pair_varying`）也在 128-token tile 上重叠两个 GEMM：z 的
+  `q4_0_wgmma_5120_split2_b3_f16p_pipe`（96×2 = 192 block）发到与 attention
+  triple 同一个 thread-local non-blocking stream，wqkv 的 160×2 = 320 block 留在
+  default stream（activation tile 的 producer/staging 之后记录 event、paired
+  combine 之前等 z 的 event，同时保证 z 的 partial buffer 在 combine 读完前不被
+  复用）。两条 kernel、两个 partials 与固定 split 序的 paired combine 都与改动前
+  相同，所以四个输出仍与两次 arm 调用**逐位**（prepared/quantized/partial
+  chunk/tail rows/swapped/prefill prepared/prefill staged/tile 各行全部 bitwise，
+  stale handle 仍被拒）。z 的 192 block 只填 1.45 个 3-block slot、wqkv 填 2.42，
+  合并后 512 block 对 396 slot；nsys 640-token prefill 窗口里 240/240 个 GDN
+  pair 都出现两流重叠（z 先占 free slot，wqkv 随后铺满其余 slot），但未加
+  profiler 的 `test_cuda_linear` fused 行只从 0.207 → 0.203 ms（同一 session 的
+  clean-tree A/B，two_calls 0.213 ms，约 2%）：两行都要把共享的 activation tile
+  重读一遍，重叠主要填掉启动与尾部空隙，而不是增加吞吐；tuning ctx-4096 单次
+  5-rep median 1637.71 vs pinned 1633.43 t/s（+0.26%，处于 session drift 边缘，
+  是否接受由 verify 的两次运行 + in-session A/B 决定）。
 - activation staging 的 f32 直通：没有 prepared q8 handle 的调用（部署中只有
   attention wo 的 16 层与 GDN ssm_out 的 48 层）原先先把 f32 写进 q8 workspace
   （3.1 MB read + 0.4 MB write），再从那里 dequant 出 f16 tile（0.4 MB read +
