@@ -1437,31 +1437,27 @@ cuda::Status linear_pair(const void* weight0, const void* weight1,
     }
 
     // Both matrices share the prepared activation: consume the caller-owned f16
-    // tile when one is live, otherwise stage once, and run the two pipelined
-    // split8 f16-partials kernels into separate partial sets before the paired
-    // combine. The two single-row calls would stage the same tile twice and run
-    // two combines.
+    // tile when one is live, otherwise stage once, and run the packed split8
+    // f16-partials grid before the paired combine. The grid's y dimension
+    // selects the matrix (weight view, scale view and partials), so the 16
+    // output blocks x 8 splits of both matrices form a single 256-block launch
+    // instead of two 128-block ones, each of which closed in a half-empty wave.
+    // The single-row path would stage the same tile twice and run two combines.
     f16* act =
         activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
     const int out_blocks = (out_dim + 63) / 64;
-    const dim3 sgrid(out_blocks, 1, kSplits);
+    const dim3 sgrid(out_blocks, 2, kSplits);
     auto* wq0 =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(weight0));
     auto* wd0 = reinterpret_cast<f16*>(const_cast<void*>(weight0));
     auto* wq1 =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(weight1));
-    auto* wd1 = reinterpret_cast<f16*>(const_cast<void*>(weight1));
     __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<
         sgrid, 128, kPipeRingShared>>>(
         wq0, wd0, act,
         static_cast<__half*>(workspace.partials), static_cast<unsigned>(in_dim),
-        static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq));
-    __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<
-        sgrid, 128, kPipeRingShared>>>(
-        wq1, wd1, act,
-        static_cast<__half*>(workspace.partials_up),
-        static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
-        static_cast<unsigned>(kSplitSeq));
+        static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq), wq1,
+        static_cast<__half*>(workspace.partials_up));
     const dim3 tgrid(seq / 32, out_dim / 32);
     combine_pair_float4_kernel<<<tgrid, dim3(8, 32)>>>(
         static_cast<const __half*>(workspace.partials),
@@ -1613,31 +1609,26 @@ cuda::Status linear_triple(const void* weight0, const void* weight1,
     auto* wd1 = reinterpret_cast<f16*>(const_cast<void*>(weight1));
     auto* wq2 =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(weight2));
-    auto* wd2 = reinterpret_cast<f16*>(const_cast<void*>(weight2));
     f16* act = const_cast<f16*>(tile);
 
     // The pair only needs the activation tile, so it starts on the overlay
     // stream once the tile's producer (a pre-norm launch on the default
     // stream) is done. wq and its transpose run on the default stream
-    // underneath the pair's two launches; the combine waits for the pair's
-    // event, which also keeps the partial buffers alive until it has read them.
+    // underneath the pair's single 256-block packed grid; the combine waits for
+    // the pair's event, which also keeps the partial buffers alive until it has
+    // read them.
     if (cudaEventRecord(overlay.tile_ready, nullptr) != cudaSuccess ||
         cudaStreamWaitEvent(overlay.stream, overlay.tile_ready) != cudaSuccess) {
         return cuda::Status::Error;
     }
-    const dim3 pair_grid((out_dim1 + 63) / 64, 1, kSplits);
+    const dim3 pair_grid((out_dim1 + 63) / 64, 2, kSplits);
     __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<pair_grid, 128,
                                                       kPipeRingShared,
                                                       overlay.stream>>>(
         wq1, wd1, act, static_cast<__half*>(workspace.partials),
         static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim1),
-        static_cast<unsigned>(kSplitSeq));
-    __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<pair_grid, 128,
-                                                      kPipeRingShared,
-                                                      overlay.stream>>>(
-        wq2, wd2, act, static_cast<__half*>(workspace.partials_up),
-        static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim2),
-        static_cast<unsigned>(kSplitSeq));
+        static_cast<unsigned>(kSplitSeq), wq2,
+        static_cast<__half*>(workspace.partials_up));
     if (cudaEventRecord(overlay.pair_done, overlay.stream) != cudaSuccess) {
         return cuda::Status::Error;
     }

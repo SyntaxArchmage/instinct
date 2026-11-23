@@ -279,15 +279,39 @@ void check_launch_contracts() {
     CHECK(q41_4_source.find("__global__ void "
                             "__choreo_device_q4_1_wgmma_17408_split4_pipe(") ==
           std::string::npos);
-    // The pair's split8 f16p pipe carries the same ring repair and no launch
-    // bound (128 blocks fit one wave at two per SM); its store is choreo's
-    // f32->f16 stmatrix lowering.
+    // The pair's split8 f16p pipe carries the same ring repair and its store is
+    // choreo's f32->f16 stmatrix lowering. Since the wk/wv pair packs into one
+    // grid it also carries the three-block bound and the matrix select its
+    // split2_b3 sibling carries: the natural 190-register form caps the SM at
+    // two blocks, so a pair block cannot co-reside with wq's third block.
     const std::string pair8_f16p_source =
         read_file(INSTINCT_CROQTILE_PAIR8_F16P_PIPE_SOURCE);
-    CHECK(pair8_f16p_source.find("__global__ void __launch_bounds__") ==
-          std::string::npos);
+    CHECK(pair8_f16p_source.find("__global__ void __launch_bounds__(128, 3) "
+                                 "__choreo_device_q4_0_wgmma_5120_split8_f16p_"
+                                 "pipe(") != std::string::npos);
+    CHECK(pair8_f16p_source.find("__global__ void __choreo_device_q4_0_wgmma_"
+                                 "5120_split8_f16p_pipe(") == std::string::npos);
     CHECK(pair8_f16p_source.find("store_fragment_d_stmatrix_f32_f16") !=
           std::string::npos);
+    // The wk/wv pair packs both matrices into one launch: the artifact pins N
+    // to the 128-token tile (every launch is that tile), folds the emitted
+    // token block to 0 and lets grid.y select the second matrix's weight,
+    // scale and partial views. A plain regeneration would restore the emitted
+    // grid.y token-block reads, which the packed launch cannot use.
+    CHECK(pair8_f16p_source.find("// Post-generation repair (matrix select):") !=
+          std::string::npos);
+    CHECK(pair8_f16p_source.find("unsigned char * wq2 = nullptr, f16 * output2 = "
+                                 "nullptr") != std::string::npos);
+    CHECK(pair8_f16p_source.find("N = 128;") != std::string::npos);
+    CHECK(pair8_f16p_source.find("constexpr int block_n = 0;") !=
+          std::string::npos);
+    CHECK(pair8_f16p_source.find("wq = wq2;") != std::string::npos);
+    CHECK(pair8_f16p_source.find("wd = reinterpret_cast<f16*>(wq2);") !=
+          std::string::npos);
+    CHECK(pair8_f16p_source.find("output = output2;") != std::string::npos);
+    CHECK(pair8_f16p_source.find("K * blockIdx.y * 128") == std::string::npos);
+    CHECK(pair8_f16p_source.find("N - blockIdx.y * 128") == std::string::npos);
+    CHECK(pair8_f16p_source.find("K * block_n * 128") != std::string::npos);
     // The 3-block-bound split2 variant differs from the natural split2
     // artifact only in the launch bound; both carry the same ring repair.
     const std::string b3_source =
@@ -469,10 +493,10 @@ void check_attributes() {
                    __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe),
                "cudaFuncGetAttributes(pair8 f16p pipe)");
     std::printf("5120 split8 f16p pipe attrs: static_shared=%zu dynamic_max=%d "
-                "regs=%d max_threads=%d\n",
+                "regs=%d local=%zu max_threads=%d\n",
                 pair8_pipe.sharedSizeBytes,
                 pair8_pipe.maxDynamicSharedSizeBytes, pair8_pipe.numRegs,
-                pair8_pipe.maxThreadsPerBlock);
+                pair8_pipe.localSizeBytes, pair8_pipe.maxThreadsPerBlock);
     CHECK(pair8_pipe.sharedSizeBytes >= kPipeStaticShared);
     CHECK(pair8_pipe.sharedSizeBytes <= kPipeStaticShared + kPipeRuntimeShared);
     CHECK(pair8_pipe.maxThreadsPerBlock >= kThreads);
@@ -487,9 +511,15 @@ void check_attributes() {
     std::printf("5120 split8 f16p pipe occupancy: blocks_per_sm=%d at block=%d "
                 "dynamic_shared=%d\n",
                 pair8_blocks_per_sm, kThreads, kPipeSharedBytes);
-    // The pair launch is 16 output blocks x 8 splits = 128 blocks, one wave at
-    // two blocks per SM; no launch bound is needed.
-    CHECK(pair8_blocks_per_sm >= 2);
+    // The packed wk/wv launch is 16 output blocks x 2 matrices x 8 splits =
+    // 256 blocks: the three-block bound puts it in one wave and lets a pair
+    // block share an SM with wq's third block.
+    CHECK(pair8_blocks_per_sm >= 3);
+    // The matrix select rides on the token-block fold: the folded form fits the
+    // bound at 168 registers (measured) and keeps the same 8-byte frame as its
+    // split2_b3 sibling instead of spilling a wider one.
+    CHECK(pair8_pipe.numRegs <= 168);
+    CHECK(pair8_pipe.localSizeBytes <= 8);
 
     cudaFuncAttributes down4_pipe{};
     check_cuda(cudaFuncGetAttributes(
@@ -1843,6 +1873,120 @@ void run_packed_gate_up_case() {
     CHECK(packed_ms <= two_ms * 1.02);
 }
 
+// The wk/wv pair packs both [1024, 5120] split8 GEMMs into one grid: grid.y
+// selects the matrix (weight view, scale view and partials) and the 128-token
+// block is pinned to 0. Both [8, 1024, 128] f16 partial sets must be bitwise
+// with two single-matrix launches, and the single 256-block grid must beat the
+// two 128-block launches it replaces.
+void run_packed_wk_wv_case() {
+    constexpr int kOut = 1024;
+    constexpr int kIn = 5120;
+    constexpr int kSeq = 128;
+    constexpr int kSplits = 8;
+    const std::size_t partial_bytes = static_cast<std::size_t>(kSplits) * kOut *
+                                      kSeq * sizeof(__half);
+
+    // The two matrices must differ, otherwise a swapped matrix select would
+    // still compare bitwise.
+    const auto wk_weights = make_weights(kOut, kIn);
+    auto wv_weights = make_weights(kOut, kIn);
+    for (std::size_t byte = 2; byte < wv_weights.size(); byte += 18) {
+        wv_weights[byte] ^= 0x5a;
+    }
+    std::vector<__half> activations(static_cast<std::size_t>(kSeq) * kIn);
+    for (std::size_t i = 0; i < activations.size(); ++i) {
+        activations[i] = __float2half(
+            static_cast<float>((static_cast<int>(i) * 7 + 3) % 17) / 8.0f);
+    }
+
+    DeviceBuffer device_wk;
+    DeviceBuffer device_wv;
+    DeviceBuffer device_activations;
+    DeviceBuffer ref_wk;
+    DeviceBuffer ref_wv;
+    DeviceBuffer packed_wk;
+    DeviceBuffer packed_wv;
+    CHECK(device_wk.allocate(wk_weights.size()));
+    CHECK(device_wk.upload(wk_weights.data(), wk_weights.size()));
+    CHECK(device_wv.allocate(wv_weights.size()));
+    CHECK(device_wv.upload(wv_weights.data(), wv_weights.size()));
+    CHECK(device_activations.allocate(activations.size() * sizeof(__half)));
+    CHECK(device_activations.upload(activations.data(),
+                                    activations.size() * sizeof(__half)));
+    CHECK(ref_wk.allocate(partial_bytes));
+    CHECK(ref_wv.allocate(partial_bytes));
+    CHECK(packed_wk.allocate(partial_bytes));
+    CHECK(packed_wv.allocate(partial_bytes));
+
+    const dim3 single(kOut / 64, 1, kSplits);
+    const dim3 packed(kOut / 64, 2, kSplits);
+    auto run_two = [&] {
+        __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<
+            single, kThreads, kPipeSharedBytes>>>(
+            static_cast<unsigned char*>(device_wk.data()),
+            static_cast<f16*>(device_wk.data()),
+            static_cast<f16*>(device_activations.data()),
+            static_cast<__half*>(ref_wk.data()), kIn, kOut, kSeq);
+        check_cuda(cudaGetLastError(), "wk single launch");
+        __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<
+            single, kThreads, kPipeSharedBytes>>>(
+            static_cast<unsigned char*>(device_wv.data()),
+            static_cast<f16*>(device_wv.data()),
+            static_cast<f16*>(device_activations.data()),
+            static_cast<__half*>(ref_wv.data()), kIn, kOut, kSeq);
+        check_cuda(cudaGetLastError(), "wv single launch");
+    };
+    auto run_packed = [&] {
+        __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<
+            packed, kThreads, kPipeSharedBytes>>>(
+            static_cast<unsigned char*>(device_wk.data()),
+            static_cast<f16*>(device_wk.data()),
+            static_cast<f16*>(device_activations.data()),
+            static_cast<__half*>(packed_wk.data()), kIn, kOut, kSeq,
+            static_cast<unsigned char*>(device_wv.data()),
+            static_cast<__half*>(packed_wv.data()));
+        check_cuda(cudaGetLastError(), "packed wk/wv launch");
+    };
+    run_two();
+    check_cuda(cudaDeviceSynchronize(), "packed wk/wv two-launch sync");
+    run_packed();
+    check_cuda(cudaDeviceSynchronize(), "packed wk/wv launch sync");
+
+    const std::size_t words = partial_bytes / sizeof(float);
+    std::vector<float> ref_wk_words(words);
+    std::vector<float> ref_wv_words(words);
+    std::vector<float> packed_wk_words(words);
+    std::vector<float> packed_wv_words(words);
+    CHECK(ref_wk.download(ref_wk_words.data(), partial_bytes));
+    CHECK(ref_wv.download(ref_wv_words.data(), partial_bytes));
+    CHECK(packed_wk.download(packed_wk_words.data(), partial_bytes));
+    CHECK(packed_wv.download(packed_wv_words.data(), partial_bytes));
+    const BitwiseDiff wk_diff = compare_bitwise(ref_wk_words, packed_wk_words);
+    const BitwiseDiff wv_diff = compare_bitwise(ref_wv_words, packed_wv_words);
+    // A cross comparison guards the parity above: it only proves the matrix
+    // select if the two partial sets are actually different.
+    const BitwiseDiff cross = compare_bitwise(ref_wk_words, ref_wv_words);
+    std::printf("packed wk/wv out=%d in=%d seq=%d grid=(%u,2,%d) block=%d "
+                "dynamic_shared=%d: wk_bitwise_diff=%zu wv_bitwise_diff=%zu "
+                "max_abs=%.6g cross_diff=%zu\n",
+                kOut, kIn, kSeq, packed.x, kSplits, kThreads,
+                kPipeSharedBytes, wk_diff.mismatches, wv_diff.mismatches,
+                std::max(wk_diff.max_abs, wv_diff.max_abs), cross.mismatches);
+    CHECK(wk_diff.mismatches == 0);
+    CHECK(wv_diff.mismatches == 0);
+    CHECK(cross.mismatches > 0);
+
+    const double two_ms = time_launches(run_two);
+    const double packed_ms = time_launches(run_packed);
+    std::printf("packed wk/wv 128/%d/%d: two_launches=%.3f ms packed=%.3f "
+                "ms speedup=%.2fx\n",
+                kOut, kIn, two_ms, packed_ms, two_ms / packed_ms);
+    // Each 128-block launch is a third of a wave, so two of them run the
+    // per-block work twice; the packed 256-block grid is 0.75 of one wave. A
+    // 5% floor is far below the expected near-2x and the suite's clock noise.
+    CHECK(packed_ms <= two_ms / 1.05);
+}
+
 // The 5120 split rows now consume f16 partials: the pipeline kernel stores
 // half the bytes and the combine reads half. Time the f16-partials pipe against
 // the route each row used before (the f32 b3 pipe on wqkv, gate/up and the
@@ -2652,6 +2796,7 @@ int main() {
         run_b3_route_case(12288, false);
         run_b3_route_case(17408, true);
         run_packed_gate_up_case();
+        run_packed_wk_wv_case();
         run_f16p_route_case(6144);
         run_f16p_route_case(10240);
         run_f16p_route_case(17408);

@@ -139,8 +139,10 @@ struct Key {
 - wk/wv pair（1024×5120，16 output block）的 8 路 split 现在也走 pipeline +
   f16 partials（`q4_0_wgmma_5120_split8_f16p_pipe`，NP = 5 个 128-K pair；
   serial 版 `_f16p` 作逐位参照与 partial-chunk 路径）：两段 64-K 的 qs/act
-  cp.async 轮转、首尾 pair peel、per-warp ring repair（`32+127`），不加 launch
-  bound（16 × 8 = 128 block 在自然 190 registers / 2 block per SM 下是一波）。
+  cp.async 轮转、首尾 pair peel、per-warp ring repair（`32+127`），并带
+  `__launch_bounds__(128, 3)`（自然 190 registers 每 SM 只能驻留 2 个 block，
+  pair block 便无法与 wq 的第 3 个 block 共存；168 registers 下 16 × 2 × 8 =
+  256 block 占 114 SM × 3 slot 的 0.75 波）。
   `mma.store` 落到 shared f16 tile（stmatrix lowering），global partials 减半。
   只在整 128-token tile 且 combine 走 float4 时路由；partial chunk 保持 serial
   split8。实测 single pair 行 0.044 → 0.034 ms、prepared pair 0.080 → 0.060 ms
@@ -151,8 +153,9 @@ struct Key {
   1574.44 / 1573.93 t/s（+0.58% / +0.55%，两次运行）。
 - wk/wv pair 的 plan path 也改成 fused 入口（`croqtile::linear_pair`，
   由 `kc::linear_pair` 在两侧都命中 arm、类型都是 Q4_0、prepared handle live
-  且形状是 1024×5120/seq128 时调用）：stage 一次 prepared activation、把两条
-  `q4_0_wgmma_5120_split8_f16p_pipe` 发到两个 `[8, 1024, 128]` f16 partials，
+  且形状是 1024×5120/seq128 时调用）：stage 一次 prepared activation、用一次
+  packed `q4_0_wgmma_5120_split8_f16p_pipe`（`grid.y` 选矩阵）写两个
+  `[8, 1024, 128]` f16 partials，
   再跑一个 paired None-epilogue combine（同一固定 split 序、同一 float4 lane
   形状与 plain store，所以两路输出与两次 arm 调用**逐位**相同）。其它 shape
   （非 arm key、partial chunk、非 Q4_0 类型对、stale handle）返回 Unsupported
@@ -166,7 +169,8 @@ struct Key {
   `croqtile::linear_triple`）：三行 key 都命中 arm、类型都是 Q4_0、形状是
   12288/1024/1024×5120、seq=128 且 pre-norm 的 caller-owned f16 tile live 时，
   wq 的 unsplit pipe（192 block）与 transpose-epilogue 留在 default stream，wk/wv
-  两条 `q4_0_wgmma_5120_split8_f16p_pipe` 发到 thread-local non-blocking stream
+  一条 packed `q4_0_wgmma_5120_split8_f16p_pipe`（`grid.y = 2`，256 block）发到
+  thread-local non-blocking stream
   （tile producer 之后记录 event、paired combine 之前等该 stream 的 event），
   最后用一个 paired None-epilogue combine 写 wk/wv。三条 kernel、partials 与输出
   都与两次调用完全相同且互不共享 buffer，所以两处融合输出**逐位**；stale q8
@@ -375,6 +379,30 @@ struct Key {
   在源码层钉住三处 stage 读片段并断言全局 `(f16*)wd` 不再出现。kernel-only 行
   gate2b3 0.171、wqkv2b3 0.097、z2 0.078 ms（对照计划记录的 0.171 / 0.097 /
   0.075-0.079，均在噪声内）。
+- wk/wv 的成对入口把两条 split8 kernel 也打包进一个 grid：第二个矩阵的
+  weight view（以及 dequant 的 f16 scale view）与 partials 作为 kernel 的可选
+  参数，`grid.y` 选矩阵，16 × 2 × 8 = 256 block 合成一次 launch，替代两次各
+  128 block、各自以半空波收尾的 launch；`croqtile::linear_pair` 与 attention
+  triple 的 overlay 腿都改成这一条。artifact 只在这条路由上发射（f16 partials
+  要求 seq=128 且 activation 已 pad），所以和 split2_b3 一样把 `N` 钉到
+  128-token tile、把发射出的 token block 折成 0，再叠加上面的三-block bound：
+  190 → 168 registers、LOCAL:0（与 sibling 相同的 8-byte frame）、每 SM 3
+  block，pair block 因此能与 wq 的第 3 个 block 共存。单矩阵调用不传第二矩阵、
+  保持 `grid.y = 1`，partials 逐位不变（provenance 头记录第三处 post-generation
+  repair：matrix select + 两处视图切换，`test_croqtile_pipe` 在源码层断言
+  pin/fold/select，并跑 packed 逐位；两矩阵 qs 字节不同时的 cross diff 524278
+  被断言）。实测 `test_croqtile_pipe` kernel-only two_launches 0.045-0.046 →
+  packed 0.028 ms（1.64-1.65×），两个 `[8, 1024, 128]` f16 partials 逐位；
+  `test_kernel_plan` 的 pair 行（unprepared 与 prepared 都走 fused 入口）同
+  session A/B 0.052-0.053 → 0.034-0.035 ms（-34%），pair sentinel 保持
+  0.0167313；`test_cuda_linear` 的 128/12288+1024+1024/5120 行 fused
+  0.191-0.194 → 0.181 ms（two_entries 0.197，1.09×），prepared/quantized/
+  partial-chunk/tail/tile/stale 各行仍逐位；nsys 4096-token prefill 窗口
+  （`var/perf/impl-iter13-prefill-4k`）里 split8 pipe 的实例数 1024 → 512（每层
+  每 chunk 一次），mean 81.5 → 67.3 µs、median 65.6 → 74.0 µs、总 83.45 →
+  34.45 ms，511/512 个 pair launch 与 wq kernel 重叠（mean overlap 66.5 µs），
+  prologue span（wq start → combine end）median 187.1 → 178.1 µs；同一窗口
+  wq kernel 的 mean 166.6 → 171.5 µs（+2.9%，SM 竞争），pair 侧净 -49 ms。
 - 成对入口的 swiglu → down row 的 f16 seam：`kc::linear_gate_up` 的 `gate_y`
   可为 null（fused route 跳过 gate store），并可填一个 `F16Activation`
   out-handle；`croqtile::linear_gate_up` 在同一个 paired combine 里把 swiglu
