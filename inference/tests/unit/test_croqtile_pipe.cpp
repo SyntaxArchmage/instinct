@@ -321,11 +321,24 @@ void check_launch_contracts() {
                            "nullptr") != std::string::npos);
     CHECK(f16p_source.find("N = 128;") != std::string::npos);
     CHECK(f16p_source.find("constexpr int block_n = 0;") != std::string::npos);
-    CHECK(f16p_source.find("wd = reinterpret_cast<f16*>(wq2);") !=
-          std::string::npos);
+    CHECK(f16p_source.find("wq = wq2;") != std::string::npos);
+    CHECK(f16p_source.find("output = output2;") != std::string::npos);
     CHECK(f16p_source.find("K * blockIdx.y * 128") == std::string::npos);
     CHECK(f16p_source.find("N - blockIdx.y * 128") == std::string::npos);
     CHECK(f16p_source.find("K * block_n * 128") != std::string::npos);
+    // The dequant's 32-value block scale comes from the staged 18-byte block
+    // (the bytes the cp.async copy already moves), not from the global wd
+    // view: the emitted six `*((f16*)wd + ...)` loads and their address chains
+    // are gone. A plain regeneration would restore them.
+    CHECK(f16p_source.find("// Post-generation repair (stage-sourced scale):") !=
+          std::string::npos);
+    CHECK(f16p_source.find("(f16*)(wq_s + (wcur) * 4608") !=
+          std::string::npos);
+    CHECK(f16p_source.find("(f16*)(wq_s + (lcur) * 4608") !=
+          std::string::npos);
+    CHECK(f16p_source.find("(f16*)(wq_s + (last_stage) * 4608") !=
+          std::string::npos);
+    CHECK(f16p_source.find("(f16*)wd") == std::string::npos);
 }
 
 // The f16 arm differs from the Q4_0 pipelines: its 48 KB stage arena exceeds

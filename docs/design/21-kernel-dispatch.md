@@ -357,6 +357,24 @@ struct Key {
   收益小于 3 波 vs 4 波的理论值），`test_cuda_linear` 的 128/17408/5120 行
   fused 0.342-0.343 vs two_calls 0.363-0.364 ms（1.06×，计划基线 fused
   0.359）。
+- 5120 split2 的 f16p pipe（`q4_0_wgmma_5120_split2_b3_f16p_pipe`）的 dequant
+  现在从 shared stage 读 32-value block 的 f16 scale：cp.async 本来就把每个
+  18-byte block（`2 B scale + 16 B qs`）整块拷进 `wq_s`，所以 repair 把发射出的
+  六处 `*((f16*)wd + ...)` 全局 load 换成 `stage*4608 + i*72 + (j/32)*18` 的
+  shared 读（后半为 `+36`），地址就是旁边 qs 字节那个 block 的头，stage 变量与
+  该 qs 读一致；乘法和 `f32_to_f16` 的 nibble 表达式未动，bits 与乘法顺序相同，
+  因此 f16 partials 逐位不变（`test_croqtile_pipe` 的 6144/10240/17408 seq 128
+  与 60-token tail 仍逐位，packed gate/up 的两个矩阵仍 bitwise、cross_diff
+  2228168；`test_kernel_plan` 的全部 sentinel 不动，`test_cuda_linear` 的
+  fused/fallback/tile 行仍 bitwise）。SASS 上六处 scale 每线程静态 24 个
+  `LDG.E.U16` 变成 24 个 `LDS.U16`；kernel 里余下的 384 个 `LDG.E.U16` 是
+  `K % 8 != 0` 才走的 activation 同步 copy 回退（部署的 K=5120 不走该分支），
+  所以本条只改 dequant 的内存路径。artifact 仍是 168 registers / 0 spill、每 SM
+  3 block；matrix select 不再需要第二矩阵的 f16 view，随之删掉那条死赋值，
+  provenance 头把这条记为第三处 post-generation repair，`test_croqtile_pipe`
+  在源码层钉住三处 stage 读片段并断言全局 `(f16*)wd` 不再出现。kernel-only 行
+  gate2b3 0.171、wqkv2b3 0.097、z2 0.078 ms（对照计划记录的 0.171 / 0.097 /
+  0.075-0.079，均在噪声内）。
 - 成对入口的 swiglu → down row 的 f16 seam：`kc::linear_gate_up` 的 `gate_y`
   可为 null（fused route 跳过 gate store），并可填一个 `F16Activation`
   out-handle；`croqtile::linear_gate_up` 在同一个 paired combine 里把 swiglu

@@ -15,12 +15,18 @@
 // handles without clamping an out-of-range prefetch.
 // Reads the engine's packed Q4_0 layout through two typed views of the same
 // buffer (f16 scales at every 9th word, qs bytes from byte 2 of each 18-byte
-// block), stages qs bytes in shared, dequantizes into a register fragment, and
-// writes f32 partials in [split, out_dim, tokens] order. Kernel-only:
-// linear_arm.cu owns the launch, workspace and combine. Regenerate with choreo
-// (see generated/q4_0_wgmma_5120_split2_b3_f16p_pipe.cu's provenance header,
-// which
-// also records the post-generation repairs this source requires).
+// block), stages each 18-byte block in shared, dequantizes into a register
+// fragment, and writes f32 partials in [split, out_dim, tokens] order.
+// Kernel-only: linear_arm.cu owns the launch, workspace and combine. Regenerate
+// with choreo (see generated/q4_0_wgmma_5120_split2_b3_f16p_pipe.cu's
+// provenance header, which also records the post-generation repairs this source
+// requires).
+// Post-generation repair (stage-sourced scale): the emitted dequant reads each
+// block's f16 scale from the global wd view; the same 18-byte block is already
+// staged in wq_s, so the repair reads the scale from the head of that staged
+// block (the address the qs byte next to it uses, minus 2 + nibble) and drops
+// the six global scale loads. Same bits and multiply order, so the partials
+// stay bitwise. Reapply after regeneration.
 #define GK 5120
 #define BK 32
 #define KH (GK * 18 / BK)
