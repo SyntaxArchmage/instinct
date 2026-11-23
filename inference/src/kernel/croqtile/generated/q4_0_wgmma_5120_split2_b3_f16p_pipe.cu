@@ -15,12 +15,23 @@
 // no repair: choreo lowers `mma.store` into the shared f16 tile with its
 // f32->f16 stmatrix form (store_fragment_d_stmatrix_f32_f16). Reapply after
 // regeneration.
+// Post-generation repair (shape pin): the arm's 2-way f16-partials route only
+// reaches this artifact through `splits == 2 && in_dim == 5120` at the
+// 128-token tile (`seq == kSplitSeq`, the activation is padded), so K and N are
+// compile-time constants here. The kernel keeps the three shape parameter
+// slots so the arm's launch is unchanged, but K and N are unnamed and the
+// pinned constants shadow them: ptxas then folds the split pair bound
+// (K+127)/256, the [N, K] activation stride and copy coordinates, the
+// token-block store term, the K % 8 == 0 predicate and the dead
+// AutoVectorizingCopyWithAssumedAlignment fallback. M stays a runtime argument
+// because the rows differ (6144/10240/17408). The dequant, the split range and
+// the store layout are untouched, so the f16 partials stay bitwise. Reapply
+// after regeneration.
 // Post-generation repair (matrix select): this artifact is launched only at
-// the plan's 128-token tile (the arm's f16-partials route requires seq=128 and
-// pads the activation), so the repair pins N to the tile and folds the emitted
-// 128-token block index to 0; that frees the registers the matrix select needs
-// (the emitted form sits at 168 with no headroom). The gate/up pair then packs
-// both matrices into one launch (grid.y = 2): the artifact takes the second
+// the plan's 128-token tile, so the repair folds the emitted 128-token block
+// index to 0; that frees the registers the matrix select needs (the emitted
+// form sits at 168 with no headroom). The gate/up pair then packs both
+// matrices into one launch (grid.y = 2): the artifact takes the second
 // matrix's weight view and partials as optional parameters and selects them on
 // blockIdx.y != 0. A single-matrix launch passes neither, keeps grid.y = 1 and
 // its partials are bitwise unchanged. Reapply after regeneration.
@@ -89,21 +100,23 @@ using namespace choreo;
 #define STAGE_K (2 * 64)
 #define STAGE_BYTES (18 * STAGE_K / BK)
 
-__global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe(unsigned char * wq, f16 * wd, f16 * act, f16 * output, unsigned K, unsigned M, unsigned N, unsigned char * wq2 = nullptr, f16 * output2 = nullptr) {
+__global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe(unsigned char * wq, f16 * wd, f16 * act, f16 * output, unsigned /*K*/, unsigned M, unsigned /*N*/, unsigned char * wq2 = nullptr, f16 * output2 = nullptr) {
   extern __shared__ char __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe__runtime_shared_buffer__raw[];
   auto __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe__runtime_shared_buffer__ = reinterpret_cast<char*>(aligned_up_ptr<128 * 8>(__choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe__runtime_shared_buffer__raw));
   auto __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe__ring__ = reinterpret_cast<choreo::future_ring<6>*>(__choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe__runtime_shared_buffer__ + 0);
   if (threadIdx.x <= blockDim.x / 32 - 1 && threadIdx.y == 0 && threadIdx.z == 0)    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe__ring__[threadIdx.x].init();
   __syncthreads();  // must sync
-  // Post-generation repair (matrix select): every launch of this artifact is
-  // the plan's 128-token tile -- the arm's f16-partials route requires
-  // seq == kSplitSeq and pads the activation -- so N is the tile and the
-  // emitted 128-token block index is always 0. Pinning both folds the
-  // token-block machinery and frees the registers the matrix select needs (the
+  // Post-generation repair (shape pin): K and N are the route's only values
+  // (in_dim 5120 at the 128-token tile); the parameter slots stay so the arm's
+  // launch is unchanged, but they are unnamed above and these constants carry
+  // the shape from here on.
+  constexpr unsigned K = 5120;
+  constexpr unsigned N = 128;
+  // Post-generation repair (matrix select): the emitted 128-token block index
+  // is always 0, which frees the registers the matrix select needs (the
   // emitted form sits at 168 registers with no headroom). A packed gate/up
-  // launch then makes grid.y the matrix index and passes the second matrix's
-  // weight view and partials; a single-matrix launch passes neither.
-  N = 128;
+  // launch makes grid.y the matrix index and passes the second matrix's weight
+  // view and partials; a single-matrix launch passes neither.
   constexpr int block_n = 0;
   if (blockIdx.y != 0 && wq2 != nullptr) {
     wq = wq2;

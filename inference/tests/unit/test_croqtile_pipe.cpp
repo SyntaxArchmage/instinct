@@ -350,6 +350,20 @@ void check_launch_contracts() {
     CHECK(f16p_source.find("K * blockIdx.y * 128") == std::string::npos);
     CHECK(f16p_source.find("N - blockIdx.y * 128") == std::string::npos);
     CHECK(f16p_source.find("K * block_n * 128") != std::string::npos);
+    // The shape pin: every launch is in_dim 5120 at the 128-token tile, so K
+    // and N are compile-time constants rather than runtime kernel parameters
+    // (the parameter slots stay so the arm's launch is unchanged). A plain
+    // regeneration re-emits both as parameters, which restores the runtime
+    // split bound, activation stride and cp.async predicate math the pin
+    // folds, along with the never-taken K % 8 != 0 copy fallback.
+    CHECK(f16p_source.find("// Post-generation repair (shape pin):") !=
+          std::string::npos);
+    CHECK(f16p_source.find("constexpr unsigned K = 5120;") !=
+          std::string::npos);
+    CHECK(f16p_source.find("constexpr unsigned N = 128;") !=
+          std::string::npos);
+    CHECK(f16p_source.find("unsigned K, unsigned M, unsigned N") ==
+          std::string::npos);
     // The dequant's 32-value block scale comes from the staged 18-byte block
     // (the bytes the cp.async copy already moves), not from the global wd
     // view: the emitted six `*((f16*)wd + ...)` loads and their address chains
