@@ -1353,31 +1353,29 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
 
     // gate and up share the prepared activation: consume the caller-owned f16
     // tile when one is live, otherwise stage once, and run both bounded 2-way
-    // f16-partials kernels into separate partial sets before the paired
-    // combine. The single-row path would stage the same tile twice and would
-    // read f32 partials; both sets here are f16, so both kernels write half the
-    // bytes and the combine reads half.
+    // f16-partials kernels in one packed grid before the paired combine. The
+    // grid's y dimension selects the matrix (weight view and partials), so the
+    // 272 output blocks x 2 splits of both matrices form a single 1088-block
+    // launch instead of two 544-block ones that each end in a half-empty wave;
+    // the token block stays 0, which is what each single-matrix launch passes.
+    // The single-row path would stage the same tile twice and would read f32
+    // partials; both sets here are f16, so the kernels write half the bytes and
+    // the combine reads half.
     f16* act =
         activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
     const int out_blocks = (out_dim + 63) / 64;
-    const dim3 sgrid(out_blocks, 1, kSplits);
+    const dim3 sgrid(out_blocks, 2, kSplits);
     auto* gate_wq =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(gate_weight));
     auto* gate_wd = reinterpret_cast<f16*>(const_cast<void*>(gate_weight));
     auto* up_wq =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(up_weight));
-    auto* up_wd = reinterpret_cast<f16*>(const_cast<void*>(up_weight));
     __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
         sgrid, 128, kPipeRingShared>>>(
         gate_wq, gate_wd, act,
         static_cast<__half*>(workspace.partials), static_cast<unsigned>(in_dim),
-        static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq));
-    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
-        sgrid, 128, kPipeRingShared>>>(
-        up_wq, up_wd, act,
-        static_cast<__half*>(workspace.partials_up),
-        static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
-        static_cast<unsigned>(kSplitSeq));
+        static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq), up_wq,
+        static_cast<__half*>(workspace.partials_up));
     const dim3 tgrid(seq / 32, out_dim / 32);
     // The f32 up store is dropped only when the caller resolved that the down
     // row will consume the f16 tile instead (skip_up); the handle has to be

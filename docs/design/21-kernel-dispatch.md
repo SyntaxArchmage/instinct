@@ -338,6 +338,25 @@ struct Key {
   prepared handle 与单次调用一样被拒。融合调用按两行记两次 arm invocation，
   `models.cuda_real_model` 的 prefill plan-routing 计数保持不变。pinned
   ctx-4096 median 1511.28 → 1520.92 / 1519.86 t/s（+0.64% / +0.57%，两次运行）。
+- gate/up 的成对入口把两条 b3 split2 kernel 打包进一个 grid：第二个矩阵的
+  weight view 与 partials 作为 kernel 的可选参数，`grid.y` 选矩阵，272×2 个输出
+  block 因此合成一次 1088-block launch，不再是两次各 544 block、各自以一个
+  ~148-block 半空 tail 收尾的 launch。该 artifact 只在这条路由上发射（f16
+  partials 要求 seq=128 且 activation 已 pad），repair 因此把 `N` 钉到 128-token
+  tile 并把发射出的 token block 折成 0——这一步是必需的：原形态正好用满 168 个
+  register，带 select 的版本在没有折叠时 ptxas 每线程 spill 36 B，单矩阵 f16p
+  kernel 相对 f32 b3 参照慢 ~1-2%，会把 `test_croqtile_pipe` 的 2% 噪声带
+  （f16p route 17408）顶破；折叠后 168 registers、0 spill，单矩阵 f16p kernel
+  反而从 0.172-0.173 降到 0.166-0.169 ms（b3 f32 0.170-0.174）。单矩阵调用
+  不传第二矩阵且保持 `grid.y = 1`，partials 逐位不变（生成物的 provenance 头
+  记录该 post-generation repair，`test_croqtile_pipe` 在源码层断言 pin、折叠与
+  select，并把 packed grid 的两个 `[2, 17408, 128]` f16 partials 与两次单矩阵
+  launch 逐位对比；两矩阵取值不同时的 cross diff 也被断言，避免逐位检查空转）。
+  实测 kernel-only two_launches 0.334-0.338 → packed 0.323-0.326 ms
+  （1.03-1.04×，~11-12 µs/layer：半空 tail 的每-block 时间低于满 3-block 波，
+  收益小于 3 波 vs 4 波的理论值），`test_cuda_linear` 的 128/17408/5120 行
+  fused 0.342-0.343 vs two_calls 0.363-0.364 ms（1.06×，计划基线 fused
+  0.359）。
 - 成对入口的 swiglu → down row 的 f16 seam：`kc::linear_gate_up` 的 `gate_y`
   可为 null（fused route 跳过 gate store），并可填一个 `F16Activation`
   out-handle；`croqtile::linear_gate_up` 在同一个 paired combine 里把 swiglu

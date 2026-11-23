@@ -310,6 +310,22 @@ void check_launch_contracts() {
                            "pipe(") == std::string::npos);
     CHECK(f16p_source.find("store_fragment_d_stmatrix_f32_f16") !=
           std::string::npos);
+    // The gate/up pair packs both matrices into one launch: the artifact pins
+    // N to the 128-token tile (every launch is that tile), folds the emitted
+    // token block to 0 and lets grid.y select the second matrix's weight view
+    // and partials. A plain regeneration would restore the emitted grid.y
+    // token-block reads, which the packed launch cannot use.
+    CHECK(f16p_source.find("// Post-generation repair (matrix select):") !=
+          std::string::npos);
+    CHECK(f16p_source.find("unsigned char * wq2 = nullptr, f16 * output2 = "
+                           "nullptr") != std::string::npos);
+    CHECK(f16p_source.find("N = 128;") != std::string::npos);
+    CHECK(f16p_source.find("constexpr int block_n = 0;") != std::string::npos);
+    CHECK(f16p_source.find("wd = reinterpret_cast<f16*>(wq2);") !=
+          std::string::npos);
+    CHECK(f16p_source.find("K * blockIdx.y * 128") == std::string::npos);
+    CHECK(f16p_source.find("N - blockIdx.y * 128") == std::string::npos);
+    CHECK(f16p_source.find("K * block_n * 128") != std::string::npos);
 }
 
 // The f16 arm differs from the Q4_0 pipelines: its 48 KB stage arena exceeds
@@ -1697,6 +1713,123 @@ void run_b3_route_case(int out_dim, bool routed) {
     }
 }
 
+// The gate/up pair packs both matrices into one grid: grid.y selects the
+// matrix (weight view and partials) and the 128-token block is pinned to 0.
+// Both [2, out_dim, 128] f16 partial sets must be bitwise with two
+// single-matrix launches, and the single 1088-block grid must not lose to the
+// two 544-block launches it replaces.
+void run_packed_gate_up_case() {
+    constexpr int kOut = 17408;
+    constexpr int kIn = 5120;
+    constexpr int kSeq = 128;
+    constexpr int kSplits = 2;
+    const std::size_t partial_bytes = static_cast<std::size_t>(kSplits) * kOut *
+                                      kSeq * sizeof(__half);
+
+    // The two matrices must differ, otherwise a swapped matrix select would
+    // still compare bitwise.
+    const auto gate_weights = make_weights(kOut, kIn);
+    auto up_weights = make_weights(kOut, kIn);
+    for (std::size_t byte = 2; byte < up_weights.size(); byte += 18) {
+        up_weights[byte] ^= 0x5a;
+    }
+    std::vector<__half> activations(static_cast<std::size_t>(kSeq) * kIn);
+    for (std::size_t i = 0; i < activations.size(); ++i) {
+        activations[i] = __float2half(
+            static_cast<float>((static_cast<int>(i) * 7 + 3) % 17) / 8.0f);
+    }
+
+    DeviceBuffer device_gate;
+    DeviceBuffer device_up;
+    DeviceBuffer device_activations;
+    DeviceBuffer ref_gate;
+    DeviceBuffer ref_up;
+    DeviceBuffer packed_gate;
+    DeviceBuffer packed_up;
+    CHECK(device_gate.allocate(gate_weights.size()));
+    CHECK(device_gate.upload(gate_weights.data(), gate_weights.size()));
+    CHECK(device_up.allocate(up_weights.size()));
+    CHECK(device_up.upload(up_weights.data(), up_weights.size()));
+    CHECK(device_activations.allocate(activations.size() * sizeof(__half)));
+    CHECK(device_activations.upload(activations.data(),
+                                    activations.size() * sizeof(__half)));
+    CHECK(ref_gate.allocate(partial_bytes));
+    CHECK(ref_up.allocate(partial_bytes));
+    CHECK(packed_gate.allocate(partial_bytes));
+    CHECK(packed_up.allocate(partial_bytes));
+
+    const dim3 single(kOut / 64, 1, kSplits);
+    const dim3 packed(kOut / 64, 2, kSplits);
+    auto run_two = [&] {
+        __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
+            single, kThreads, kPipeSharedBytes>>>(
+            static_cast<unsigned char*>(device_gate.data()),
+            static_cast<f16*>(device_gate.data()),
+            static_cast<f16*>(device_activations.data()),
+            static_cast<__half*>(ref_gate.data()), kIn, kOut, kSeq);
+        check_cuda(cudaGetLastError(), "gate single launch");
+        __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
+            single, kThreads, kPipeSharedBytes>>>(
+            static_cast<unsigned char*>(device_up.data()),
+            static_cast<f16*>(device_up.data()),
+            static_cast<f16*>(device_activations.data()),
+            static_cast<__half*>(ref_up.data()), kIn, kOut, kSeq);
+        check_cuda(cudaGetLastError(), "up single launch");
+    };
+    auto run_packed = [&] {
+        __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
+            packed, kThreads, kPipeSharedBytes>>>(
+            static_cast<unsigned char*>(device_gate.data()),
+            static_cast<f16*>(device_gate.data()),
+            static_cast<f16*>(device_activations.data()),
+            static_cast<__half*>(packed_gate.data()), kIn, kOut, kSeq,
+            static_cast<unsigned char*>(device_up.data()),
+            static_cast<__half*>(packed_up.data()));
+        check_cuda(cudaGetLastError(), "packed pair launch");
+    };
+    run_two();
+    check_cuda(cudaDeviceSynchronize(), "packed pair two-launch sync");
+    run_packed();
+    check_cuda(cudaDeviceSynchronize(), "packed pair launch sync");
+
+    const std::size_t words = partial_bytes / sizeof(float);
+    std::vector<float> ref_gate_words(words);
+    std::vector<float> ref_up_words(words);
+    std::vector<float> packed_gate_words(words);
+    std::vector<float> packed_up_words(words);
+    CHECK(ref_gate.download(ref_gate_words.data(), partial_bytes));
+    CHECK(ref_up.download(ref_up_words.data(), partial_bytes));
+    CHECK(packed_gate.download(packed_gate_words.data(), partial_bytes));
+    CHECK(packed_up.download(packed_up_words.data(), partial_bytes));
+    const BitwiseDiff gate_diff =
+        compare_bitwise(ref_gate_words, packed_gate_words);
+    const BitwiseDiff up_diff =
+        compare_bitwise(ref_up_words, packed_up_words);
+    // A cross comparison guards the parity above: it only proves the matrix
+    // select if the two partial sets are actually different.
+    const BitwiseDiff cross = compare_bitwise(ref_gate_words, ref_up_words);
+    std::printf("packed gate/up out=%d in=%d seq=%d grid=(%u,2,%d) block=%d "
+                "dynamic_shared=%d: gate_bitwise_diff=%zu up_bitwise_diff=%zu "
+                "max_abs=%.6g cross_diff=%zu\n",
+                kOut, kIn, kSeq, packed.x, kSplits, kThreads,
+                kPipeSharedBytes, gate_diff.mismatches, up_diff.mismatches,
+                std::max(gate_diff.max_abs, up_diff.max_abs), cross.mismatches);
+    CHECK(gate_diff.mismatches == 0);
+    CHECK(up_diff.mismatches == 0);
+    CHECK(cross.mismatches > 0);
+
+    const double two_ms = time_launches(run_two);
+    const double packed_ms = time_launches(run_packed);
+    std::printf("packed gate/up 128/%d/%d: two_launches=%.3f ms packed=%.3f "
+                "ms speedup=%.2fx\n",
+                kOut, kIn, two_ms, packed_ms, two_ms / packed_ms);
+    // One 1088-block grid folds the two half-empty 148-block tails into a
+    // single 296-block one. The measured kernel-only margin is ~3-4%, which the
+    // suite's clock state can eat, so pin the 2% noise band here; the row gate
+    // rides on test_cuda_linear and the tuning metric confirms the win.
+    CHECK(packed_ms <= two_ms * 1.02);
+}
+
 // The 5120 split rows now consume f16 partials: the pipeline kernel stores
 // half the bytes and the combine reads half. Time the f16-partials pipe against
 // the route each row used before (the f32 b3 pipe on wqkv, gate/up and the
@@ -2505,6 +2638,7 @@ int main() {
         run_b3_route_case(10240, true);
         run_b3_route_case(12288, false);
         run_b3_route_case(17408, true);
+        run_packed_gate_up_case();
         run_f16p_route_case(6144);
         run_f16p_route_case(10240);
         run_f16p_route_case(17408);

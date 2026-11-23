@@ -15,6 +15,15 @@
 // no repair: choreo lowers `mma.store` into the shared f16 tile with its
 // f32->f16 stmatrix form (store_fragment_d_stmatrix_f32_f16). Reapply after
 // regeneration.
+// Post-generation repair (matrix select): this artifact is launched only at
+// the plan's 128-token tile (the arm's f16-partials route requires seq=128 and
+// pads the activation), so the repair pins N to the tile and folds the emitted
+// 128-token block index to 0; that frees the registers the matrix select needs
+// (the emitted form sits at 168 with no headroom). The gate/up pair then packs
+// both matrices into one launch (grid.y = 2): the artifact takes the second
+// matrix's weight view and partials as optional parameters and selects them on
+// blockIdx.y != 0. A single-matrix launch passes neither, keeps grid.y = 1 and
+// its partials are bitwise unchanged. Reapply after regeneration.
 // linear_arm.cu includes this file and owns the launch.
 
 
@@ -45,6 +54,10 @@ using namespace choreo;
 // sum is stored into a shared f16 tile (choreo lowers `mma.store` to its
 // f32->f16 stmatrix form), so the global partials are half the f32 kernel's
 // bytes; the bound keeps the 544-block launch in one wave at 168 registers.
+// A second matrix may be passed to pack the gate/up pair into one grid: grid.y
+// selects the matrix, and because every launch is the plan's 128-token tile the
+// emitted token block folds to 0, so one 1088-block launch replaces the two
+// 544-block launches.
 // Pipelined: two 128-K stages of qs
 // bytes and activations are copied asynchronously, so the next stage overlaps
 // the current dequant + WGMMA.
@@ -69,12 +82,27 @@ using namespace choreo;
 #define STAGE_K (2 * 64)
 #define STAGE_BYTES (18 * STAGE_K / BK)
 
-__global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe(unsigned char * wq, f16 * wd, f16 * act, f16 * output, unsigned K, unsigned M, unsigned N) {
+__global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe(unsigned char * wq, f16 * wd, f16 * act, f16 * output, unsigned K, unsigned M, unsigned N, unsigned char * wq2 = nullptr, f16 * output2 = nullptr) {
   extern __shared__ char __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe__runtime_shared_buffer__raw[];
   auto __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe__runtime_shared_buffer__ = reinterpret_cast<char*>(aligned_up_ptr<128 * 8>(__choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe__runtime_shared_buffer__raw));
   auto __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe__ring__ = reinterpret_cast<choreo::future_ring<6>*>(__choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe__runtime_shared_buffer__ + 0);
   if (threadIdx.x <= blockDim.x / 32 - 1 && threadIdx.y == 0 && threadIdx.z == 0)    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe__ring__[threadIdx.x].init();
   __syncthreads();  // must sync
+  // Post-generation repair (matrix select): every launch of this artifact is
+  // the plan's 128-token tile -- the arm's f16-partials route requires
+  // seq == kSplitSeq and pads the activation -- so N is the tile and the
+  // emitted 128-token block index is always 0. Pinning both folds the
+  // token-block machinery and frees the registers the matrix select needs (the
+  // emitted form sits at 168 registers with no headroom). A packed gate/up
+  // launch then makes grid.y the matrix index and passes the second matrix's
+  // weight view and partials; a single-matrix launch passes neither.
+  N = 128;
+  constexpr int block_n = 0;
+  if (blockIdx.y != 0 && wq2 != nullptr) {
+    wq = wq2;
+    wd = reinterpret_cast<f16*>(wq2);
+    output = output2;
+  }
   { // parallel-by: q4_0_wgmma_5120_split2_b3_f16p_pipe.co:42.12
   __shared__ alignas(1024) unsigned char anon_18[41984];
   unsigned char* wq_s = (unsigned char*)(anon_18 + 32768);
@@ -131,16 +159,16 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     auto __shape5_act = cute::make_shape(cute::Int<128>{}, cute::Int<64>{});
     auto __stride5_act = cute::make_stride(K, cute::Int<1>{});
     auto __layout5_act = cute::make_layout(__shape5_act, __stride5_act);
-    auto __tensor5_act = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + (K * blockIdx.y * 128 + anon_9 * 64)), __layout5_act);
+    auto __tensor5_act = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + (K * block_n * 128 + anon_9 * 64)), __layout5_act);
     auto __shape6_rhs_s0 = cute::make_shape(cute::Int<128>{}, cute::Int<64>{});
     auto __layout6_rhs_s0 = cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, __shape6_rhs_s0);
     auto __tensor6_rhs_s0 = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)rhs_s0 + 0), __layout6_rhs_s0);
     if (K % 8 == 0) {
-      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor5_act, __tensor6_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}), (K - anon_9 * 64 < 64 ? K - anon_9 * cute::Int<64>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor5_act, __tensor6_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_9 * 64 < 64 ? K - anon_9 * cute::Int<64>{} : cute::Int<64>{}))); });
       cute::cp_async_fence();
       a_cur.trigger();
     } else {
-      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor5_act, __tensor6_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}), (K - anon_9 * 64 < 64 ? K - anon_9 * cute::Int<64>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor5_act, __tensor6_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_9 * 64 < 64 ? K - anon_9 * cute::Int<64>{} : cute::Int<64>{}))); });
       a_cur.trigger();
     }
     [[maybe_unused]] auto anon_10 = (((K + 127) / 256 * blockIdx.z + __iv_iv_p) * 2 + 1);
@@ -152,16 +180,16 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     auto __shape7_act = cute::make_shape(cute::Int<128>{}, cute::Int<64>{});
     auto __stride7_act = cute::make_stride(K, cute::Int<1>{});
     auto __layout7_act = cute::make_layout(__shape7_act, __stride7_act);
-    auto __tensor7_act = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + (K * blockIdx.y * 128 + anon_10 * 64)), __layout7_act);
+    auto __tensor7_act = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + (K * block_n * 128 + anon_10 * 64)), __layout7_act);
     auto __shape8_rhs_s1 = cute::make_shape(cute::Int<128>{}, cute::Int<64>{});
     auto __layout8_rhs_s1 = cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, __shape8_rhs_s1);
     auto __tensor8_rhs_s1 = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)rhs_s1 + 0), __layout8_rhs_s1);
     if (K % 8 == 0) {
-      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor7_act, __tensor8_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}), (K - anon_10 * 64 < 64 ? K - anon_10 * cute::Int<64>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor7_act, __tensor8_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_10 * 64 < 64 ? K - anon_10 * cute::Int<64>{} : cute::Int<64>{}))); });
       cute::cp_async_fence();
       a_next.trigger();
     } else {
-      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor7_act, __tensor8_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}), (K - anon_10 * 64 < 64 ? K - anon_10 * cute::Int<64>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor7_act, __tensor8_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_10 * 64 < 64 ? K - anon_10 * cute::Int<64>{} : cute::Int<64>{}))); });
       a_next.trigger();
     }
     [[maybe_unused]] auto anon_11 = 1;
@@ -203,16 +231,16 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
       auto __shape9_act = cute::make_shape(cute::Int<128>{}, cute::Int<64>{});
       auto __stride9_act = cute::make_stride(K, cute::Int<1>{});
       auto __layout9_act = cute::make_layout(__shape9_act, __stride9_act);
-      auto __tensor9_act = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + (K * blockIdx.y * 128 + anon_13 * 64)), __layout9_act);
+      auto __tensor9_act = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + (K * block_n * 128 + anon_13 * 64)), __layout9_act);
       auto __shape10_rhs_s0 = cute::make_shape(cute::Int<128>{}, cute::Int<64>{});
       auto __layout10_rhs_s0 = cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, __shape10_rhs_s0);
       auto __tensor10_rhs_s0 = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)rhs_s0 + 0), __layout10_rhs_s0);
       if (K % 8 == 0) {
-        choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor9_act, __tensor10_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}), (K - anon_13 * 64 < 64 ? K - anon_13 * cute::Int<64>{} : cute::Int<64>{}))); });
+        choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor9_act, __tensor10_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_13 * 64 < 64 ? K - anon_13 * cute::Int<64>{} : cute::Int<64>{}))); });
         cute::cp_async_fence();
         a_cur.trigger();
       } else {
-        choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor9_act, __tensor10_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}), (K - anon_13 * 64 < 64 ? K - anon_13 * cute::Int<64>{} : cute::Int<64>{}))); });
+        choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor9_act, __tensor10_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_13 * 64 < 64 ? K - anon_13 * cute::Int<64>{} : cute::Int<64>{}))); });
         a_cur.trigger();
       }
       a_next.wait();
@@ -246,16 +274,16 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
       auto __shape11_act = cute::make_shape(cute::Int<128>{}, cute::Int<64>{});
       auto __stride11_act = cute::make_stride(K, cute::Int<1>{});
       auto __layout11_act = cute::make_layout(__shape11_act, __stride11_act);
-      auto __tensor11_act = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + (K * blockIdx.y * 128 + anon_14 * 64)), __layout11_act);
+      auto __tensor11_act = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + (K * block_n * 128 + anon_14 * 64)), __layout11_act);
       auto __shape12_rhs_s1 = cute::make_shape(cute::Int<128>{}, cute::Int<64>{});
       auto __layout12_rhs_s1 = cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, __shape12_rhs_s1);
       auto __tensor12_rhs_s1 = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)rhs_s1 + 0), __layout12_rhs_s1);
       if (K % 8 == 0) {
-        choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor11_act, __tensor12_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}), (K - anon_14 * 64 < 64 ? K - anon_14 * cute::Int<64>{} : cute::Int<64>{}))); });
+        choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor11_act, __tensor12_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_14 * 64 < 64 ? K - anon_14 * cute::Int<64>{} : cute::Int<64>{}))); });
         cute::cp_async_fence();
         a_next.trigger();
       } else {
-        choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor11_act, __tensor12_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}), (K - anon_14 * 64 < 64 ? K - anon_14 * cute::Int<64>{} : cute::Int<64>{}))); });
+        choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor11_act, __tensor12_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_14 * 64 < 64 ? K - anon_14 * cute::Int<64>{} : cute::Int<64>{}))); });
         a_next.trigger();
       }
       [[maybe_unused]] auto anon_15 = ((K + 127) / 256 * blockIdx.z + __iv_iv_p + 1);
@@ -307,16 +335,16 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     auto __shape15_act = cute::make_shape(cute::Int<128>{}, cute::Int<64>{});
     auto __stride15_act = cute::make_stride(K, cute::Int<1>{});
     auto __layout15_act = cute::make_layout(__shape15_act, __stride15_act);
-    auto __tensor15_act = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + ((last + (K + 127) / 256 * blockIdx.z) * 128 + K * blockIdx.y * 128)), __layout15_act);
+    auto __tensor15_act = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + ((last + (K + 127) / 256 * blockIdx.z) * 128 + K * block_n * 128)), __layout15_act);
     auto __shape16_rhs_s0 = cute::make_shape(cute::Int<128>{}, cute::Int<64>{});
     auto __layout16_rhs_s0 = cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, __shape16_rhs_s0);
     auto __tensor16_rhs_s0 = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)rhs_s0 + 0), __layout16_rhs_s0);
     if (K % 8 == 0) {
-      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor15_act, __tensor16_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}), (K - ((K + 127) / 256 - 1 + (K + 127) / 256 * blockIdx.z) * 128 < 64 ? K - ((K + cute::Int<127>{}) / cute::Int<256>{} - 1 + (K + cute::Int<127>{}) / cute::Int<256>{} * blockIdx.z) * cute::Int<128>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor15_act, __tensor16_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - ((K + 127) / 256 - 1 + (K + 127) / 256 * blockIdx.z) * 128 < 64 ? K - ((K + cute::Int<127>{}) / cute::Int<256>{} - 1 + (K + cute::Int<127>{}) / cute::Int<256>{} * blockIdx.z) * cute::Int<128>{} : cute::Int<64>{}))); });
       cute::cp_async_fence();
       a_cur.trigger();
     } else {
-      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor15_act, __tensor16_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}), (K - ((K + 127) / 256 - 1 + (K + 127) / 256 * blockIdx.z) * 128 < 64 ? K - ((K + cute::Int<127>{}) / cute::Int<256>{} - 1 + (K + cute::Int<127>{}) / cute::Int<256>{} * blockIdx.z) * cute::Int<128>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor15_act, __tensor16_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - ((K + 127) / 256 - 1 + (K + 127) / 256 * blockIdx.z) * 128 < 64 ? K - ((K + cute::Int<127>{}) / cute::Int<256>{} - 1 + (K + cute::Int<127>{}) / cute::Int<256>{} * blockIdx.z) * cute::Int<128>{} : cute::Int<64>{}))); });
       a_cur.trigger();
     }
     a_next.wait();
@@ -350,16 +378,16 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     auto __shape17_act = cute::make_shape(cute::Int<128>{}, cute::Int<64>{});
     auto __stride17_act = cute::make_stride(K, cute::Int<1>{});
     auto __layout17_act = cute::make_layout(__shape17_act, __stride17_act);
-    auto __tensor17_act = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + (((last + (K + 127) / 256 * blockIdx.z) * 2 + 1) * 64 + K * blockIdx.y * 128)), __layout17_act);
+    auto __tensor17_act = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + (((last + (K + 127) / 256 * blockIdx.z) * 2 + 1) * 64 + K * block_n * 128)), __layout17_act);
     auto __shape18_rhs_s1 = cute::make_shape(cute::Int<128>{}, cute::Int<64>{});
     auto __layout18_rhs_s1 = cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, __shape18_rhs_s1);
     auto __tensor18_rhs_s1 = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)rhs_s1 + 0), __layout18_rhs_s1);
     if (K % 8 == 0) {
-      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor17_act, __tensor18_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}), (K - (((K + 127) / 256 - 1 + (K + 127) / 256 * blockIdx.z) * 2 + 1) * 64 < 64 ? K - (((K + cute::Int<127>{}) / cute::Int<256>{} - 1 + (K + cute::Int<127>{}) / cute::Int<256>{} * blockIdx.z) * cute::Int<2>{} + cute::Int<1>{}) * cute::Int<64>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor17_act, __tensor18_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - (((K + 127) / 256 - 1 + (K + 127) / 256 * blockIdx.z) * 2 + 1) * 64 < 64 ? K - (((K + cute::Int<127>{}) / cute::Int<256>{} - 1 + (K + cute::Int<127>{}) / cute::Int<256>{} * blockIdx.z) * cute::Int<2>{} + cute::Int<1>{}) * cute::Int<64>{} : cute::Int<64>{}))); });
       cute::cp_async_fence();
       a_next.trigger();
     } else {
-      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor17_act, __tensor18_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}), (K - (((K + 127) / 256 - 1 + (K + 127) / 256 * blockIdx.z) * 2 + 1) * 64 < 64 ? K - (((K + cute::Int<127>{}) / cute::Int<256>{} - 1 + (K + cute::Int<127>{}) / cute::Int<256>{} * blockIdx.z) * cute::Int<2>{} + cute::Int<1>{}) * cute::Int<64>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor17_act, __tensor18_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - (((K + 127) / 256 - 1 + (K + 127) / 256 * blockIdx.z) * 2 + 1) * 64 < 64 ? K - (((K + cute::Int<127>{}) / cute::Int<256>{} - 1 + (K + cute::Int<127>{}) / cute::Int<256>{} * blockIdx.z) * cute::Int<2>{} + cute::Int<1>{}) * cute::Int<64>{} : cute::Int<64>{}))); });
       a_next.trigger();
     }
     choreo::rotate(wq_cur, wq_next);
@@ -435,7 +463,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
   auto __shape21_output = cute::make_shape(cute::Int<64>{}, cute::Int<128>{});
   auto __stride21_output = cute::make_stride(cute::Int<128>{}, cute::Int<1>{});
   auto __layout21_output = cute::make_layout(__shape21_output, __stride21_output);
-  auto __tensor21_output = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)output + (M * N * blockIdx.z + M / ((M + 63) / 64) * (N * blockIdx.x) + N / ((N + 127) / 128) * blockIdx.y)), __layout21_output);
+  auto __tensor21_output = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)output + (M * N * blockIdx.z + M / ((M + 63) / 64) * (N * blockIdx.x) + N / ((N + 127) / 128) * block_n)), __layout21_output);
   choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<128>, f16>, 8, 16, 1, 8, false, false, false>(__tensor20_output_s, __tensor21_output, [](const auto&) { return true; });
   __syncthreads();
   } // end parallel-by

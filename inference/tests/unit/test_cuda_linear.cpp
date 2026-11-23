@@ -1431,7 +1431,9 @@ void check_q4_pair_guard() {
 // pair, fuse the decode width (seq=1) into one dual-stream launch whose gate
 // store is skipped when the call passes no gate buffer, and, with CroqTile
 // compiled in, its fused pair row must stay >=2% below the two-call baseline
-// (0.396 ms on the clean tree).
+// (0.396 ms on the clean tree). At the prefill tile the two bounded b3 kernels
+// are packed into one grid (grid.y selects the matrix), so the fused entry
+// pays one launch and one half-empty tail instead of two.
 void check_mlp_gate_up_pair() {
     using instinct::kernel::cuda::Status;
     constexpr int out_dim = 17408;  // Qwen3.8-27B feed_forward_length
@@ -2055,10 +2057,11 @@ void check_mlp_gate_up_pair() {
         "mlp gate/up pair 128/17408/5120: two_calls=%.3f ms fused=%.3f ms "
         "speedup=%.2fx\n",
         two_ms, fused_ms, two_ms / fused_ms);
-    // The fused entry saves one activation staging, one launch, the up
-    // combine's gate re-read and (with the down type) the f32 gate/up stores;
-    // the round's row gate rides on the printed row, so pin a 2 us floor here
-    // rather than a ratio the window noise can cross.
+    // The fused entry saves one activation staging, one launch (the two
+    // matrices share one packed grid), the up combine's gate re-read and (with
+    // the down type) the f32 gate/up stores; the round's row gate rides on the
+    // printed row, so pin a 2 us floor here rather than a ratio the window
+    // noise can cross.
     CHECK(fused_ms <= two_ms - 0.002);
 #endif
 }
