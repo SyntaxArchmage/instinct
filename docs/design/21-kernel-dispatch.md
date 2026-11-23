@@ -429,6 +429,34 @@ struct Key {
   1777.79 / 1780.18 / 1779.60 t/s，四对 delta +0.61 / +0.10 / +0.19 / +0.07%，
   median-of-medians 1776.41 → 1778.70（+0.13%），decode 75.81-75.98 t/s 在带内，
   1755 MHz、throttle 0x0/0x4。
+- attention wq 的 unsplit pipe（`q4_0_wgmma_5120_pipe`，12288×5120 Q4_0 None，
+  192 output block，attention triple 的 default-stream 腿）做同一处
+  stage-sourced scale repair：发射出的六处 `*((f16*)wd + ...)` 全局 scale load
+  换成 staged block 头的 shared 读（`wcur/lcur/last_stage * 4608 + i*72 +
+  (j/32)*18`，后半 `+36`，stage 变量与该 block 的 qs 读一致），乘法与
+  `f32_to_f16` nibble 表达式未动，因此该行输出逐位不变（`test_croqtile_pipe`
+  的 12288×5120 seq 128 对 serial 5120 参照 bitwise_diff=0；`test_kernel_plan`
+  的 wq sentinel 0.00143623 与其余全部 sentinel exact；`test_cuda_linear` 的
+  fused/pair/triple/gdn-pair 行仍 bitwise）。同 flags 的 HEAD 对照编译：部署
+  artifact 的六处 scale 由每线程静态 408 个 `LDG.E.U16` / 0 个 `LDS.U16` 变成
+  384 / 24（余下 384 个 `LDG.E.U16` 是 `K % 8 != 0` 的 activation 同步 copy
+  回退，部署的 K=5120 不走该分支），body 10120 → 9984 条静态指令，
+  REG 168 / STACK 8 / LOCAL 0 两侧相同，每 SM 3 block 不变；kernel 保留 `wd`
+  参数槽与 wrapper 的 shape 校验，只是 dequant 不再读它。provenance 头与 .co
+  头把这条记为 stage-sourced scale repair，`test_croqtile_pipe` 在源码层钉住
+  三处 stage 读片段并断言全局 `(f16*)wd` 不再出现。kernel-only wide@12288
+  0.147-0.149 → 0.142-0.143 ms（同 session f32 split4 参照 0.158-0.161，
+  0.93 → 0.90×），`test_kernel_plan` 的 128/12288/5120/0 行 0.159 → 0.153 ms，
+  两侧都远离 2% 噪声带。这条 repair 同时加速了 b3 route pin 的 timing
+  reference：`run_b3_route_case(17408, routed=true)` 的 unsplit 参照由
+  0.185-0.186 降到 0.177-0.180 ms，五对 standalone 运行的 margin 从
+  1.08-1.09× 收窄到 1.041-1.053×，旧 1.05 bar 五次里错两次，因此该 pin 按实测
+  方向 re-base 到 1.02（测试注释记录两棵树各 5 次的数字、原因与为什么不顺带
+  repair b3 f32 sibling：b3@6144 只比自己的 bar 0.0743 高 0.9%，修它会级联到
+  natural split2 pipe 再压 f16p@6144 的 1.09×）。其余 pin 阈值不变：b3@6144
+  1.02-1.03×、split2@12288 0.93×、wide@12288 0.90×、b3@10240 1.25× 全部按原
+  方向通过，六次 standalone 运行与两棵树的 ctest（croqtile 52/52、dev 51/51，
+  真实 27B Q4_0）均通过。
 - wk/wv 的成对入口把两条 split8 kernel 也打包进一个 grid：第二个矩阵的
   weight view（以及 dequant 的 f16 scale view）与 partials 作为 kernel 的可选
   参数，`grid.y` 选矩阵，16 × 2 × 8 = 256 block 合成一次 launch，替代两次各

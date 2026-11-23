@@ -198,6 +198,17 @@ void check_launch_contracts() {
           std::string::npos);
     CHECK(source.find("__global__ void __choreo_device_q4_0_wgmma_5120_pipe(") ==
           std::string::npos);
+    // The dequant's 32-value block scale comes from the staged 18-byte block
+    // (the bytes the cp.async copy already moves), not from the global wd
+    // view: the emitted six `*((f16*)wd + ...)` loads and their address chains
+    // are gone. A plain regeneration would restore them.
+    CHECK(source.find("// Post-generation repair (stage-sourced scale):") !=
+          std::string::npos);
+    CHECK(source.find("(f16*)(wq_s + (wcur) * 4608") != std::string::npos);
+    CHECK(source.find("(f16*)(wq_s + (lcur) * 4608") != std::string::npos);
+    CHECK(source.find("(f16*)(wq_s + (last_stage) * 4608") !=
+          std::string::npos);
+    CHECK(source.find("(f16*)wd") == std::string::npos);
     const std::string split_source =
         read_file(INSTINCT_CROQTILE_SPLIT2_PIPE_SOURCE);
     CHECK(split_source.find("__global__ void __launch_bounds__") ==
@@ -1824,7 +1835,20 @@ void run_b3_route_case(int out_dim, bool routed) {
                 out_dim, kIn, kSeq, b3_ms, reference, reference_ms,
                 reference_ms / b3_ms);
     if (routed) {
-        CHECK(b3_ms <= reference_ms / 1.05);
+        // The gate/up row's reference is the unsplit pipe, whose dequant now
+        // reads the block scale from the staged weights (iter-21), so only the
+        // reference side moved: five standalone runs on each tree read
+        // split2_b3 0.170-0.172 vs unsplit_pipe 0.185-0.186 ms (1.08-1.09x)
+        // before the repair and 0.170-0.172 vs 0.178-0.180 ms (1.041-1.053x)
+        // after, where the old 1.05 bar fails about two runs in five. Re-base
+        // this pin to the measured >=2% direction; the b3 f32 sibling is not
+        // repaired in the same round because that experiment pulled the
+        // unrouted z pin (b3@6144 0.075 vs split2_pipe 0.078, bar 0.0743) to a
+        // 6% b3 win, which would force the natural split2 pipe's repair and
+        // then press f16p@6144 (1.09x) whose kernel already has it. Every
+        // other route pin keeps its own bar.
+        const double bar = out_dim == 17408 ? 1.02 : 1.05;
+        CHECK(b3_ms <= reference_ms / bar);
     } else {
         CHECK(b3_ms > reference_ms / 1.05);
     }

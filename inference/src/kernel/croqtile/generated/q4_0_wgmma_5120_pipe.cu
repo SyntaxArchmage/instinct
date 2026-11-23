@@ -14,7 +14,13 @@
 // that costs a second wave and makes the widest row slower than the serial
 // kernel. The bound caps it at 168 registers and three blocks per SM, measured
 // at 0.191 vs 0.238 ms on the 17408x5120x128 row with parity unchanged.
-// Reapply both edits after regeneration.
+// Post-generation repair (stage-sourced scale): the emitted dequant reads each
+// 32-value block's f16 scale from the global wd view (six sites, one per
+// fragment apply). The same 18-byte block is already copied into wq_s by the
+// cp.async stage (2 B scale + 16 B qs), so the repair reads the scale at the
+// head of the staged block the qs byte next to it uses: stage*4608 + i*72 +
+// (j/32)*18, +36 for the second half. Same bits and same multiply order, so
+// the row's outputs stay bitwise. Reapply these edits after regeneration.
 // linear_arm.cu includes this file and owns the launch.
 
 
@@ -171,7 +177,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_pipe(u
           for (int __r = 0; __r < 32; ++__r) {
             __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
             __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-            lhs_f0[__r] = *((f16*)wd + (blockIdx.x * 64 + __frag_iv_i)*1440 + ((__iv_iv_r - 1) * 4 + __frag_iv_j / 32) * 9) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+            lhs_f0[__r] = *((f16*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
           }
         } // apply lhs_f0
         warpgroup_fence_operand(acc);
@@ -214,7 +220,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_pipe(u
           for (int __r = 0; __r < 32; ++__r) {
             __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
             __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-            lhs_f1[__r] = *((f16*)wd + (blockIdx.x * 64 + __frag_iv_i)*1440 + ((__iv_iv_r - 1) * 4 + 2 + __frag_iv_j / 32) * 9) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+            lhs_f1[__r] = *((f16*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
           }
         } // apply lhs_f1
         warpgroup_fence_operand(acc);
@@ -275,7 +281,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_pipe(u
         for (int __r = 0; __r < 32; ++__r) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f2[__r] = *((f16*)wd + (blockIdx.x * 64 + __frag_iv_i)*1440 + ((last - 1) * 4 + __frag_iv_j / 32) * 9) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          lhs_f2[__r] = *((f16*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
         }
       } // apply lhs_f2
       warpgroup_fence_operand(acc);
@@ -318,7 +324,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_pipe(u
         for (int __r = 0; __r < 32; ++__r) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f3[__r] = *((f16*)wd + (blockIdx.x * 64 + __frag_iv_i)*1440 + ((last - 1) * 4 + 2 + __frag_iv_j / 32) * 9) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          lhs_f3[__r] = *((f16*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
         }
       } // apply lhs_f3
       warpgroup_fence_operand(acc);
@@ -365,7 +371,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_pipe(u
         for (int __r = 0; __r < 32; ++__r) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f4[__r] = *((f16*)wd + (blockIdx.x * 64 + __frag_iv_i)*1440 + (last * 4 + __frag_iv_j / 32) * 9) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          lhs_f4[__r] = *((f16*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
         }
       } // apply lhs_f4
       warpgroup_fence_operand(acc);
@@ -392,7 +398,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_pipe(u
         for (int __r = 0; __r < 32; ++__r) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f5[__r] = *((f16*)wd + (blockIdx.x * 64 + __frag_iv_i)*1440 + (last * 4 + 2 + __frag_iv_j / 32) * 9) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          lhs_f5[__r] = *((f16*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
         }
       } // apply lhs_f5
       warpgroup_fence_operand(acc);
