@@ -576,6 +576,26 @@ struct Key {
   assert，thread loop 会退化成 unswizzled descriptor），也缺 shift/bitwise
   运算符，所以 `generated/f16_gemm_6144_split4_q5k.cu` 是手写件（头注释记录了
   这一状态与它沿用的 geometry），等编译器支持后再从 `.co` 重新生成。
+- ssm_out 的 Q5_K in-shared decode 收一轮 per-value 指令（2026-11-23）：每个
+  4-value source word 先在寄存器里折成一个 byte（bits [0,4) 取 ql nibble，bit 4
+  取该 group 的 qh bit，两个 shift 都是 per-thread 常量），因此 per-value 只剩
+  一次 `__byte_perm` 直接拿出整数 q、一次 I2F、一次
+  `__fmaf_rn(factors.x, q, -factors.y)`，相邻两个 value 共用一次
+  `__floats2half2_rn`（同一 f32 乘积的 round-to-nearest F16x2 转换，bit 不变）；
+  每 8 个 value 仍是一次 16-byte store，operand stage/rotation、WGMMA 与
+  `__launch_bounds__(128, 1)` 都不变。fold 的 qh shift 必须是
+  `(qh >> g) & 0x01010101` 再 `<< 4`——整字 shift 会跨 byte 取到下一个 value 的
+  高位（试过 `>> (g + 4)`，逐位比较立刻暴露）。kernel body 的 SASS
+  1760 → 1584 条（SHF 167→123、LOP3 177→100、F2FP 56→48），artifact
+  168 registers / LOCAL:0 / 仍 3 block per SM（168 正好是 3 block 的寄存器上限，
+  与 76799 B 的 shared 一样已经顶格）。实测 `test_kernel_plan` 的 ssm_out 行
+  0.082 → 0.067 ms（default 0.513 不变，sentinel 精确 9.5824）；同一 binary 的
+  kernel-only 0.073 → 0.057 ms（f16p pipe 0.050）。`test_croqtile_pipe` 的 q5k
+  case 同时改用 plan 的对称 activation pattern（[-1,1)）并加 non-finite 断言：
+  原来的 positive-only pattern 让 2621440 个 f16 partial 全部饱和成 inf，
+  bitwise 比较因此是空的（实测 non_finite 2621440/2621440）；改后
+  0/2621440 且 bitwise_diff=0，decode 写错一个高位（上面的 `>> (g + 4)`）
+  就会报 1310720 个 mismatch。
 - Q4_1 down row 的 in-fragment min 项成本（2026-11-19，本轮只做到诊断）：
   Q4_1 split4 pipe 的 fragment 每值算 `f16(d*q) + wm`；诊断轮把 `+ wm` 从同一
   kernel 删掉（未合入，仅计时）后 **0.1726 → 0.1568/0.1572 ms（-9%，

@@ -402,6 +402,11 @@ void check_f16_launch_contract() {
     CHECK(q5k.find("kQ5KPackedRow") != std::string::npos);
     CHECK(q5k.find("Q5_KBlock::scale_min(header + 4") != std::string::npos);
     CHECK(q5k.find("__fmaf_rn(factors.x") != std::string::npos);
+    // The decode's instruction trim: each value's nibble and high bit fold into
+    // one 5-bit byte at a per-thread shift, and adjacent values share one
+    // round-to-nearest F16x2 conversion of the same f32 product.
+    CHECK(q5k.find("q5k_fold(") != std::string::npos);
+    CHECK(q5k.find("__floats2half2_rn(") != std::string::npos);
     CHECK(q5k.find("store_fragment_d_stmatrix_f32_f16") != std::string::npos);
     CHECK(q5k.find("__launch_bounds__(128, 1)") != std::string::npos);
 
@@ -2640,10 +2645,16 @@ void run_q5k_decode_case() {
         bytes[2] = 0x00;
         bytes[3] = 0x34;
     }
+    // The row's parity data is the plan's: activations in [-1, 1) rather than
+    // the positive-only pattern the other cases use. A positive-only activation
+    // makes every one of these partial sums overflow f16 (the patterned blocks
+    // carry weights up to ~976 and 1536 of them add up), so all partials
+    // saturate to inf and the bitwise comparison below would pass whatever the
+    // decode produced; the zero-mean pattern keeps every partial finite.
     std::vector<__half> activations(static_cast<std::size_t>(kSeq) * kIn);
     for (std::size_t i = 0; i < activations.size(); ++i) {
         activations[i] = __float2half(
-            static_cast<float>((static_cast<int>(i) * 7 + 3) % 17) / 8.0f);
+            static_cast<float>((static_cast<int>(i) * 7 + 3) % 17 - 8) / 8.0f);
     }
 
     DeviceBuffer device_packed;
@@ -2692,6 +2703,20 @@ void run_q5k_decode_case() {
                 "dynamic_shared=%d: bitwise_diff=%zu max_abs=%.6g\n",
                 kOut, kIn, kSeq, grid.x, kThreads, kQ5KSharedBytes,
                 diff.mismatches, diff.max_abs);
+    // The comparison above only binds while the partials stay finite; a
+    // saturated set would compare inf against inf.
+    std::size_t saturated = 0;
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &reference[i], sizeof(bits));
+        for (const std::uint32_t half :
+             {bits & 0xFFFFu, (bits >> 16) & 0xFFFFu}) {
+            if ((half & 0x7FFFu) >= 0x7C00u) ++saturated;
+        }
+    }
+    std::printf("q5k reference partials: non_finite=%zu of %zu\n", saturated,
+                reference.size() * 2);
+    CHECK(saturated == 0);
     CHECK(diff.mismatches == 0);
 
     cudaEvent_t start{};

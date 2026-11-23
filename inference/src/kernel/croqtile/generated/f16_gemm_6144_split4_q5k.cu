@@ -20,7 +20,10 @@
 // FMUL/FMUL/FFMA/F2FP.F16 sequence q5_k_to_f16_kernel emits. The factors use
 // the same d / minimum_scale / Q5_KBlock::scale_min extraction and the same two
 // f32 multiplies that kernel performs, so the f16 weights and the row's f16
-// partials stay bitwise.
+// partials stay bitwise. The decode folds each value's nibble and its group's
+// high bit into one 5-bit byte at a per-thread hoisted shift, so a single byte
+// permute yields q, and two adjacent values share one round-to-nearest F16x2
+// conversion of the same f32 product (the bits are unchanged).
 //
 // Repairs this artifact carries: the 74 KB pool of three activation tiles, two
 // weight tiles, the two packed-byte stages and the f16 partial tile lives in
@@ -71,6 +74,18 @@ __device__ __forceinline__ auto q5k_act_tile(f16* tile) {
         cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{},
                             cute::make_shape(cute::Int<128>{},
                                              cute::Int<64>{})));
+}
+
+// Fold one 4-value pair of source words into four bytes whose low 5 bits are
+// the values' q: bits [0, 4) take the ql nibble selected by `nibble_shift` and
+// bit 4 takes the qh bit of the tile's group selected by `high_shift`. Both
+// shifts are per-thread constants, so the per-value extract is one byte
+// permute of the folded word.
+__device__ __forceinline__ unsigned q5k_fold(unsigned ql, unsigned qh,
+                                             unsigned nibble_shift,
+                                             unsigned high_shift) {
+    return ((ql >> nibble_shift) & 0x0F0F0F0Fu) |
+           (((qh >> high_shift) & 0x01010101u) << 4);
 }
 
 __global__ __launch_bounds__(128, 1) void
@@ -140,11 +155,12 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
     // Decode one tile: one thread owns a whole 32-value group of one row, so it
     // loads the group's four 16-byte qh words, four ql words and its block's
     // 16-byte header, derives the group's two f32 factors from the header, and
-    // writes four 16-byte stores through the swizzled layout. The group's
-    // nibble shift and its qh bit position are hoisted per thread and the
-    // words are pre-masked, so the per-value work is a constant byte extract,
-    // one bit test, one IMAD for q and the fused multiply-add that
-    // q5_k_to_f16_kernel compiles to.
+    // writes four 16-byte stores through the swizzled layout. Each 4-value
+    // source word folds its nibbles and its group's high bits into one byte per
+    // value (bits [0, 4) from ql, bit 4 from qh) at a per-thread hoisted shift,
+    // so the per-value work is one byte permute for the whole 5-bit q, one I2F,
+    // the fused multiply-add that q5_k_to_f16_kernel compiles to, and one half
+    // of an F16x2 conversion.
     auto decode = [&](unsigned tile, const unsigned char* stage,
                       f16* tile_smem) {
         auto dst = q5k_weight_tile(tile_smem);
@@ -160,20 +176,16 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
         // index selects each group's qh bit and its scale/min pair.
         const int group_in_block = 2 * static_cast<int>(tile & 3u) + group;
         const unsigned nshift = group ? 4u : 0u;
-        const unsigned nibble_mask = 0x0F0F0F0Fu;
-        const unsigned nib[8] = {
-            (ql0.x >> nshift) & nibble_mask, (ql0.y >> nshift) & nibble_mask,
-            (ql0.z >> nshift) & nibble_mask, (ql0.w >> nshift) & nibble_mask,
-            (ql1.x >> nshift) & nibble_mask, (ql1.y >> nshift) & nibble_mask,
-            (ql1.z >> nshift) & nibble_mask, (ql1.w >> nshift) & nibble_mask};
-        const unsigned bit[8] = {qh0.x >> group_in_block,
-                                 qh0.y >> group_in_block,
-                                 qh0.z >> group_in_block,
-                                 qh0.w >> group_in_block,
-                                 qh1.x >> group_in_block,
-                                 qh1.y >> group_in_block,
-                                 qh1.z >> group_in_block,
-                                 qh1.w >> group_in_block};
+        const unsigned qshift = static_cast<unsigned>(group_in_block);
+        const unsigned q5[8] = {
+            q5k_fold(ql0.x, qh0.x, nshift, qshift),
+            q5k_fold(ql0.y, qh0.y, nshift, qshift),
+            q5k_fold(ql0.z, qh0.z, nshift, qshift),
+            q5k_fold(ql0.w, qh0.w, nshift, qshift),
+            q5k_fold(ql1.x, qh1.x, nshift, qshift),
+            q5k_fold(ql1.y, qh1.y, nshift, qshift),
+            q5k_fold(ql1.z, qh1.z, nshift, qshift),
+            q5k_fold(ql1.w, qh1.w, nshift, qshift)};
         const unsigned char* header = base + 64;
         const float d = instinct::kernel::cuda::load_f16(header);
         const float minimum_scale =
@@ -189,15 +201,22 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
         for (int part = 0; part < 4; ++part) {
             alignas(16) f16 values[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int index = part * 8 + i;
-                const unsigned low =
-                    (nib[index >> 2] >> (8 * (index & 3))) & 0x0Fu;
-                const unsigned high =
-                    (bit[index >> 2] >> (8 * (index & 3))) & 1u;
-                const int q = static_cast<int>(low) + static_cast<int>(high) * 16;
-                values[i] = __float2half(
-                    __fmaf_rn(factors.x, static_cast<float>(q), -factors.y));
+            for (int pair = 0; pair < 4; ++pair) {
+                // Pairs 0-1 read the part's first folded word, pairs 2-3 its
+                // second, two adjacent byte lanes each; the permute zero-fills
+                // the other three bytes, so the lane is already the integer q.
+                const unsigned word = q5[part * 2 + (pair >> 1)];
+                const unsigned lane = (pair & 1) * 2;
+                const float a = __fmaf_rn(factors.x,
+                                          static_cast<float>(__byte_perm(
+                                              word, 0u, 0x4440u | lane)),
+                                          -factors.y);
+                const float b = __fmaf_rn(factors.x,
+                                          static_cast<float>(__byte_perm(
+                                              word, 0u, 0x4440u | (lane + 1))),
+                                          -factors.y);
+                *reinterpret_cast<__half2*>(values + pair * 2) =
+                    __floats2half2_rn(a, b);
             }
             *reinterpret_cast<cute::uint128_t*>(&dst(row, j0 + part * 8)) =
                 *reinterpret_cast<const cute::uint128_t*>(values);
