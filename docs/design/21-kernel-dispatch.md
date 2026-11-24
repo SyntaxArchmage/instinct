@@ -457,6 +457,39 @@ struct Key {
   1.02-1.03×、split2@12288 0.93×、wide@12288 0.90×、b3@10240 1.25× 全部按原
   方向通过，六次 standalone 运行与两棵树的 ctest（croqtile 52/52、dev 51/51，
   真实 27B Q4_0）均通过。
+- Q4_1 ffn_down 的 4-way split-K f16p pipe（`q4_1_wgmma_17408_split4_f16p_pipe`，
+  8 个 Q4_1 MLP down 层的注册行）收掉 sibling 已有的两处 post-generation
+  repair。形状侧：该行只在 `in_dim == 17408`、128-token tile（f16 partials 要求
+  `seq == kSplitSeq`）且 arm 的 `out_dim % 64 == 0` 时发射，因此保留
+  `wq/wd/wm/act/output` 的 launch（K/N 参数槽变成未命名参数），用
+  `constexpr unsigned K = 17408; N = 128;` 影子化，M 仍为 runtime；dequant 侧：
+  发射出的十二处 `*((f16*)wd + ...)` / `*((f16*)wm + ...)` 全局 load 换成 staged
+  20-byte block 头的 shared 读（`stage*5120 + i*80 + (j/32)*20`，后半
+  `40 + ...`，min 在 `+2`，stage 变量与该 block 的 qs 读一致）。乘法、nibble
+  表达式与 store layout 均未动，因此 partials 逐位：`test_croqtile_pipe` 的
+  5120×17408 seq 128 与 60-token padded tail 两例（`q41_4f16p` /
+  `q41tail4f16p`）对 serial f16p split4 参照 bitwise_diff=0；`test_kernel_plan`
+  的 Q4_1 down sentinel 0.0123291 与其余全部 sentinel exact；
+  `test_cuda_linear` 的 fused/pair/triple/gdn-pair 行仍 bitwise。SASS（同 flags
+  的 clean 树 vs working tree）：pipe body 9304 → 5464 条静态指令（-41%），
+  `LDG.E.U16` 432 → 0——其中 372 个是 `K % 8 != 0` 才走的 activation 同步 copy
+  回退，被 shape pin 作为死代码删掉（`STS.U16` 384 → 0），余下 60 个是六处
+  apply 的 d/m 全局 load；d 与 m 在同一个 4-byte block 头里，ptxas 把它合成每
+  (apply, row variant, block) 一次 32-bit `LDS`（共 24 条，计划预期的 48 条
+  `LDS.U16` 实际并不出现）。REG 168 → 154、STACK 16 → 8、LOCAL:0、
+  SHARED 44048 不变，`test_croqtile_pipe` 的 occupancy 仍是每 SM 3 block。
+  实测 `test_kernel_plan` 的 128/5120/17408/1 Q4_1 行 0.187 → 0.150 ms
+  （-20%，gate 0.183），同 session 未改动的行不动（Q4_0 down 0.161、wq
+  0.154-0.155、wo 0.066、ssm_out 0.065-0.067）；`test_croqtile_pipe` 的
+  q4_1 f16p route 在实现的树上 0.136 vs f32 split4 0.174 ms（1.29×，此前约
+  1.01×）。tuning ctx-4096 用两个二进制做四对交替 A/B（5 cold reps 每次，
+  GPU 1 每次 preflight clear）：clean 1772.49 / 1779.87 / 1781.29 /
+  1780.46，implemented 1786.30 / 1787.56 / 1787.40 / 1789.48 t/s，四对 delta
+  +0.78 / +0.43 / +0.34 / +0.51%（逐对 delta 中位数 +0.47%），
+  median-of-medians 1780.17 → 1787.48（+0.41%），decode 75.83-75.99 t/s 在带内，
+  1755 MHz、throttle 0x0/0x4。provenance 头与 .co 头把这两条记为
+  post-generation repair，`test_croqtile_pipe` 在源码层钉住 constexpr 行与三处
+  stage 读片段，并断言全局 `(f16*)wd` / `(f16*)wm` 都不再出现。
 - wk/wv 的成对入口把两条 split8 kernel 也打包进一个 grid：第二个矩阵的
   weight view（以及 dequant 的 f16 scale view）与 partials 作为 kernel 的可选
   参数，`grid.y` 选矩阵，16 × 2 × 8 = 256 block 合成一次 launch，替代两次各
