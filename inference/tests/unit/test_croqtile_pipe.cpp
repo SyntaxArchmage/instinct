@@ -391,9 +391,9 @@ void check_launch_contracts() {
           std::string::npos);
     // The wk/wv pair packs both matrices into one launch: the artifact pins N
     // to the 128-token tile (every launch is that tile), folds the emitted
-    // token block to 0 and lets grid.y select the second matrix's weight,
-    // scale and partial views. A plain regeneration would restore the emitted
-    // grid.y token-block reads, which the packed launch cannot use.
+    // token block to 0 and lets grid.y select the second matrix's weight and
+    // partial views. A plain regeneration would restore the emitted grid.y
+    // token-block reads, which the packed launch cannot use.
     CHECK(pair8_f16p_source.find("// Post-generation repair (matrix select):") !=
           std::string::npos);
     CHECK(pair8_f16p_source.find("unsigned char * wq2 = nullptr, f16 * output2 = "
@@ -402,12 +402,39 @@ void check_launch_contracts() {
     CHECK(pair8_f16p_source.find("constexpr int block_n = 0;") !=
           std::string::npos);
     CHECK(pair8_f16p_source.find("wq = wq2;") != std::string::npos);
-    CHECK(pair8_f16p_source.find("wd = reinterpret_cast<f16*>(wq2);") !=
-          std::string::npos);
     CHECK(pair8_f16p_source.find("output = output2;") != std::string::npos);
     CHECK(pair8_f16p_source.find("K * blockIdx.y * 128") == std::string::npos);
     CHECK(pair8_f16p_source.find("N - blockIdx.y * 128") == std::string::npos);
     CHECK(pair8_f16p_source.find("K * block_n * 128") != std::string::npos);
+    // The pair row is reached only through `in_dim == 5120` at the 128-token
+    // tile, so its artifact carries the same shape pin as the other f16p
+    // pipes: K is a constant with the parameter slot kept for the arm's launch,
+    // and M stays a runtime argument. A plain regeneration re-emits K as a
+    // parameter, which restores the runtime split bound, activation stride and
+    // cp.async predicate math the pin folds, along with the never-taken
+    // K % 8 != 0 copy fallback.
+    CHECK(pair8_f16p_source.find("// Post-generation repair (shape pin):") !=
+          std::string::npos);
+    CHECK(pair8_f16p_source.find("constexpr unsigned K = 5120;") !=
+          std::string::npos);
+    CHECK(pair8_f16p_source.find("unsigned K, unsigned M, unsigned N") ==
+          std::string::npos);
+    // The dequant's 32-value block scale comes from the staged 18-byte block
+    // (the bytes the cp.async copy already moves), not from the global wd
+    // view: the emitted six `*((f16*)wd + ...)` loads and their address chains
+    // are gone, and the matrix select no longer needs the second matrix's f16
+    // view. A plain regeneration would restore both.
+    CHECK(pair8_f16p_source.find("// Post-generation repair (stage-sourced "
+                                 "scale):") != std::string::npos);
+    CHECK(pair8_f16p_source.find("(f16*)(wq_s + (wcur) * 4608") !=
+          std::string::npos);
+    CHECK(pair8_f16p_source.find("(f16*)(wq_s + (lcur) * 4608") !=
+          std::string::npos);
+    CHECK(pair8_f16p_source.find("(f16*)(wq_s + (last_stage) * 4608") !=
+          std::string::npos);
+    CHECK(pair8_f16p_source.find("(f16*)wd") == std::string::npos);
+    CHECK(pair8_f16p_source.find("wd = reinterpret_cast<f16*>(wq2);") ==
+          std::string::npos);
     // The 3-block-bound split2 variant differs from the natural split2
     // artifact only in the launch bound; both carry the same ring repair.
     const std::string b3_source =

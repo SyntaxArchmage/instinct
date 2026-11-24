@@ -490,6 +490,37 @@ struct Key {
   1755 MHz、throttle 0x0/0x4。provenance 头与 .co 头把这两条记为
   post-generation repair，`test_croqtile_pipe` 在源码层钉住 constexpr 行与三处
   stage 读片段，并断言全局 `(f16*)wd` / `(f16*)wm` 都不再出现。
+- wk/wv pair 的 8-way split-K f16p pipe（`q4_0_wgmma_5120_split8_f16p_pipe`，
+  plan 的 1024×5120 attention k/v 行，16 层；`croqtile::linear_pair` 的 packed
+  256-block launch 与 attention triple 的 overlay 腿都发它）收掉 sibling 已有的
+  两处 post-generation repair。形状侧：该 artifact 只在 in_dim 5120、8-way
+  split、`seq == kSplitSeq`（128-token tile，activation 已 pad）的路由上发射，
+  因此保留 `wq/wd/act/output` 的 launch（K 参数槽变成未命名参数），用
+  `constexpr unsigned K = 5120;` 影子化，M 仍为 runtime；`N`/`block_n` 的折叠
+  沿用 matrix select 那处 repair。dequant 侧：发射出的六处 `*((f16*)wd + ...)`
+  全局 scale load 换成 staged 18-byte block 头的 shared 读（`wcur`/`lcur`/
+  `last_stage` `* 4608 + i*72 + (j/32)*18`，后半 `+36`，stage 变量与该 block 的
+  qs 读一致），matrix select 不再需要第二矩阵的 f16 view，随之删掉那条死赋值。
+  乘法、nibble 表达式与 store layout 均未动，因此 partials 逐位：
+  `test_croqtile_pipe` 的 `pair8f16p`（1024×5120 seq 128）与 `pair8f16ptail`
+  （60-token padded tail）对 serial split8 参照 bitwise_diff=0，packed wk/wv 的
+  两个矩阵仍 bitwise、cross_diff 524278；`test_kernel_plan` 的 pair sentinel
+  0.0167313 与其余全部 sentinel exact；`test_cuda_linear` 的 fused/pair/triple/
+  gdn-pair 行仍 bitwise。SASS（同一 nvcc、同一组 flags 各编一份 HEAD 与 working
+  tree 的 artifact）：pipe body 8432 → 5080 条静态指令，`LDG.E.U16` 408 → 0
+  ——其中 384 个是 `K % 8 != 0` 才走的 activation 同步 copy 回退，被 shape pin
+  作为死代码删掉（`STS.U16` 384 → 0），余下 24 个是六处 apply 的 scale load，
+  现为 24 条 `LDS.U16`；REG 166 → 157、LOCAL:0、STACK 8 不变，部署 artifact 是
+  REG 159 / LOCAL 0 / SHARED 43024，`test_croqtile_pipe` 的 occupancy 仍是每 SM
+  3 block（pair block 仍与 wq 的第 3 个 block 共存）。实测 packed wk/wv
+  kernel-only two_launches 0.044 → packed 0.026 ms（1.67-1.69×；clean 0.028），
+  `pipe pair8f16p` 0.022 ms（vs serial split8 0.033-0.035，1.52-1.61×；clean
+  0.023）；`test_kernel_plan` 的 pair 与 prepared pair 行各 0.033 ms（clean
+  0.034-0.035）；`test_cuda_linear` 的 128/12288+1024+1024/5120 行 fused 0.168 vs
+  two_entries 0.182 ms（clean fused 0.175）。provenance 头与 .co 头把这两条记为
+  post-generation repair，`test_croqtile_pipe` 在源码层钉住 constexpr 行与三处
+  stage 读片段，并断言全局 `(f16*)wd` 与 matrix select 里的 `wd` 视图赋值都不再
+  出现。两棵树的 ctest（croqtile 52/52、dev 51/51，真实 27B Q4_0）均通过。
 - wk/wv 的成对入口把两条 split8 kernel 也打包进一个 grid：第二个矩阵的
   weight view（以及 dequant 的 f16 scale view）与 partials 作为 kernel 的可选
   参数，`grid.y` 选矩阵，16 × 2 × 8 = 256 block 合成一次 launch，替代两次各

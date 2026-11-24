@@ -22,9 +22,28 @@
 // (the emitted form sits at 190 with no headroom). The wk/wv pair then packs
 // both matrices into one launch (grid.y = 2): the artifact takes the second
 // matrix's weight view and partials as optional parameters and selects them on
-// blockIdx.y != 0, which also moves the dequant's f16 scale view. A
-// single-matrix launch passes neither, keeps grid.y = 1 and its partials are
-// bitwise unchanged. Reapply after regeneration.
+// blockIdx.y != 0. A single-matrix launch passes neither, keeps grid.y = 1 and
+// its partials are bitwise unchanged. Reapply after regeneration.
+// Post-generation repair (shape pin): the arm's 8-way f16-partials route only
+// reaches this artifact through `splits == 8 && in_dim == 5120` at the
+// 128-token tile (`seq == kSplitSeq`, the activation is padded), so K is a
+// compile-time constant here. The kernel keeps the shape parameter slot so the
+// arm's launch is unchanged, but K is unnamed and the pinned constant shadows
+// it: ptxas then folds the split pair bound (K+127)/1024, the [N, K]
+// activation stride and copy coordinates, and the K % 8 == 0 predicate and the
+// dead AutoVectorizingCopyWithAssumedAlignment fallback. M stays a runtime
+// argument because the rows differ. The dequant, the split range and the store
+// layout are untouched, so the f16 partials stay bitwise. Reapply after
+// regeneration.
+// Post-generation repair (stage-sourced scale): the emitted dequant reads each
+// 32-value block's f16 scale from the global wd view (six sites, one per
+// fragment apply). The same 18-byte block is already copied into wq_s by the
+// cp.async stage (2 B scale + 16 B qs), so the repair reads the scale at the
+// head of the staged block the qs byte next to it uses: stage*4608 + i*72 +
+// (j/32)*18, +36 for the second half. Same bits and same multiply order, so
+// the f16 partials stay bitwise. The matrix select no longer needs the second
+// matrix's f16 view, so its dead assignment goes with this repair. Reapply
+// after regeneration.
 // linear_arm.cu includes this file and owns the launch.
 
 
@@ -79,12 +98,16 @@ using namespace choreo;
 #define STAGE_K (2 * 64)
 #define STAGE_BYTES (18 * STAGE_K / BK)
 
-__global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe(unsigned char * wq, f16 * wd, f16 * act, f16 * output, unsigned K, unsigned M, unsigned N, unsigned char * wq2 = nullptr, f16 * output2 = nullptr) {
+__global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe(unsigned char * wq, f16 * wd, f16 * act, f16 * output, unsigned /*K*/, unsigned M, unsigned N, unsigned char * wq2 = nullptr, f16 * output2 = nullptr) {
   extern __shared__ char __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe__runtime_shared_buffer__raw[];
   auto __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe__runtime_shared_buffer__ = reinterpret_cast<char*>(aligned_up_ptr<128 * 8>(__choreo_device_q4_0_wgmma_5120_split8_f16p_pipe__runtime_shared_buffer__raw));
   auto __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe__ring__ = reinterpret_cast<choreo::future_ring<6>*>(__choreo_device_q4_0_wgmma_5120_split8_f16p_pipe__runtime_shared_buffer__ + 0);
   if (threadIdx.x <= blockDim.x / 32 - 1 && threadIdx.y == 0 && threadIdx.z == 0)    __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe__ring__[threadIdx.x].init();
   __syncthreads();  // must sync
+  // Post-generation repair (shape pin): K is the route's only value (in_dim
+  // 5120); the parameter slot stays so the arm's launch is unchanged, but it is
+  // unnamed above and this constant carries the shape from here on.
+  constexpr unsigned K = 5120;
   // Post-generation repair (matrix select): every launch of this artifact is
   // the plan's 128-token tile -- the arm's f16-partials route requires
   // seq == kSplitSeq and pads the activation -- so N is the tile and the
@@ -97,7 +120,6 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8
   constexpr int block_n = 0;
   if (blockIdx.y != 0 && wq2 != nullptr) {
     wq = wq2;
-    wd = reinterpret_cast<f16*>(wq2);
     output = output2;
   }
   { // parallel-by: q4_0_wgmma_5120_split8_f16p_pipe.co:38.12
@@ -209,7 +231,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8
           for (int __r = 0; __r < 32; ++__r) {
             __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
             __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-            lhs_f0[__r] = *((f16*)wd + (blockIdx.x * 64 + __frag_iv_i)*1440 + ((lo + __iv_iv_p - 1) * 4 + __frag_iv_j / 32) * 9) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+            lhs_f0[__r] = *((f16*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
           }
         } // apply lhs_f0
         warpgroup_fence_operand(acc);
@@ -252,7 +274,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8
           for (int __r = 0; __r < 32; ++__r) {
             __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
             __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-            lhs_f1[__r] = *((f16*)wd + (blockIdx.x * 64 + __frag_iv_i)*1440 + ((lo + __iv_iv_p - 1) * 4 + 2 + __frag_iv_j / 32) * 9) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+            lhs_f1[__r] = *((f16*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
           }
         } // apply lhs_f1
         warpgroup_fence_operand(acc);
@@ -313,7 +335,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8
         for (int __r = 0; __r < 32; ++__r) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f2[__r] = *((f16*)wd + (blockIdx.x * 64 + __frag_iv_i)*1440 + ((lo + last - 1) * 4 + __frag_iv_j / 32) * 9) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          lhs_f2[__r] = *((f16*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
         }
       } // apply lhs_f2
       warpgroup_fence_operand(acc);
@@ -356,7 +378,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8
         for (int __r = 0; __r < 32; ++__r) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f3[__r] = *((f16*)wd + (blockIdx.x * 64 + __frag_iv_i)*1440 + ((lo + last - 1) * 4 + 2 + __frag_iv_j / 32) * 9) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          lhs_f3[__r] = *((f16*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
         }
       } // apply lhs_f3
       warpgroup_fence_operand(acc);
@@ -403,7 +425,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8
         for (int __r = 0; __r < 32; ++__r) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f4[__r] = *((f16*)wd + (blockIdx.x * 64 + __frag_iv_i)*1440 + ((lo + last) * 4 + __frag_iv_j / 32) * 9) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          lhs_f4[__r] = *((f16*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
         }
       } // apply lhs_f4
       warpgroup_fence_operand(acc);
@@ -430,7 +452,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8
         for (int __r = 0; __r < 32; ++__r) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f5[__r] = *((f16*)wd + (blockIdx.x * 64 + __frag_iv_i)*1440 + ((lo + last) * 4 + 2 + __frag_iv_j / 32) * 9) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          lhs_f5[__r] = *((f16*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
         }
       } // apply lhs_f5
       warpgroup_fence_operand(acc);
