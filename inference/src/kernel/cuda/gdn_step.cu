@@ -3,6 +3,7 @@
 #include "batch_limits.h"
 #include "launch.cuh"
 
+#include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -26,6 +27,10 @@ static_assert(kBlockThreads == kChunks * 32, "block must be kChunks warps");
 // kCachedCells wide; other key_dim keeps the two-pass loop.
 constexpr int kCachedCells = 128 / kChunks;
 static_assert(kCachedCells * kChunks >= 128, "cache must cover the 27B key_dim");
+static_assert(kCachedCells == kColumns, "a staged row is one lane wide");
+// One staged chunk: its four k rows followed by its four q rows.
+constexpr int kStageRows = 8;
+constexpr int kStageQ = 4;
 
 // One decayed delta-rule cell update; shared by the scan kernels so their
 // arithmetic stays identical (batch-vs-single parity is bitwise).
@@ -219,6 +224,28 @@ __device__ __forceinline__ void scan_pairs(
     }
 }
 
+// Stages one chunk's k/q slice (four k rows then four q rows, kCachedCells
+// floats each) into this warp's private slot with cp.async. Every lane of the
+// warp reads the whole slice, so the copies are warp-uniform: one 128B copy per
+// row, four bytes per lane. The rows are `qk_stride` apart rather than
+// contiguous, and 4-byte copies keep every source address valid for any stride;
+// the copies hold no registers, which is what keeps the occupancy floor where
+// the in-register prefetch would not.
+__device__ __forceinline__ void stage_chunk_async(float* slot, const float* q,
+                                                  const float* k,
+                                                  std::size_t chunk_base,
+                                                  int qk_stride, int lane) {
+#pragma unroll
+    for (int row = 0; row < 4; ++row) {
+        const std::size_t offset =
+            chunk_base + static_cast<std::size_t>(row) * qk_stride + lane;
+        __pipeline_memcpy_async(slot + row * kColumns + lane, k + offset,
+                                sizeof(float));
+        __pipeline_memcpy_async(slot + (kStageQ + row) * kColumns + lane, q + offset,
+                                sizeof(float));
+    }
+}
+
 // The C=4 chunked delta rule, the resident cached path's outer step: a quad of
 // tokens is evaluated from the quad's carried state, so the block reduction runs
 // once per quad instead of once per token. With P_t = d_0 ... d_t (the cumulative
@@ -249,16 +276,35 @@ __device__ __forceinline__ int scan_quads(
     __shared__ float partials[10][kChunks][kColumns];
     // index 0..3: the per-chunk part of S_t^T q_t.
     __shared__ float outputs[4][kChunks][kColumns];
+    // Warp-private double buffer: both passes read the same warp-uniform k/q
+    // rows, so staging the next chunk while this one is consumed takes their
+    // latency off the critical path.
+    __shared__ float staged[kChunks][2][kStageRows][kColumns];
     const float scale = 1.0f / sqrtf(static_cast<float>(key_dim));
+    if (tokens < 4) return 0;
+    // First key cell of the first chunk; a chunk's first row is `qk_stride` per
+    // token beyond it.
+    const std::size_t first = row_base * static_cast<std::size_t>(qk_stride) +
+                              static_cast<std::size_t>(key_head) * key_dim + begin;
     int t = 0;
+    stage_chunk_async(staged[chunk][0][0], q, k, first, qk_stride, lane);
+    __pipeline_commit();
     while (t + 4 <= tokens) {
         const std::size_t row = row_base + static_cast<std::size_t>(t);
-        const std::size_t qk0 = row * static_cast<std::size_t>(qk_stride) +
-                                static_cast<std::size_t>(key_head) * key_dim +
-                                begin;
-        const std::size_t qk1 = qk0 + qk_stride;
-        const std::size_t qk2 = qk1 + qk_stride;
-        const std::size_t qk3 = qk2 + qk_stride;
+        const int slot = (t >> 2) & 1;
+        // The next chunk lands in the slot two chunks behind, which every lane
+        // has already read; the commit is unconditional so each chunk adds
+        // exactly one group, and allowing one group in flight therefore
+        // completes this chunk's copies and not the next chunk's.
+        if (t + 8 <= tokens) {
+            stage_chunk_async(staged[chunk][slot ^ 1][0], q, k,
+                              first + static_cast<std::size_t>(t + 4) * qk_stride,
+                              qk_stride, lane);
+        }
+        __pipeline_commit();
+        __pipeline_wait_prior(1);
+        __syncwarp();
+        const float* const tile = staged[chunk][slot][0];
         const std::size_t v0 = row * static_cast<std::size_t>(v_stride) +
                                static_cast<std::size_t>(head) * value_dim + column;
         const std::size_t head_row = row * heads + head;
@@ -275,10 +321,10 @@ __device__ __forceinline__ int scan_quads(
         for (int r = 0; r < 10; ++r) sums[r] = 0.0f;
 #pragma unroll
         for (int i = 0; i < kCachedCells; ++i) {
-            const float k0 = k[qk0 + i];
-            const float k1 = k[qk1 + i];
-            const float k2 = k[qk2 + i];
-            const float k3 = k[qk3 + i];
+            const float k0 = tile[i];
+            const float k1 = tile[kColumns + i];
+            const float k2 = tile[2 * kColumns + i];
+            const float k3 = tile[3 * kColumns + i];
             sums[0] += cells[i] * k0;
             sums[1] += cells[i] * k1;
             sums[2] += cells[i] * k2;
@@ -315,14 +361,14 @@ __device__ __forceinline__ int scan_quads(
 #pragma unroll
         for (int i = 0; i < kCachedCells; ++i) {
             float cell = cells[i];
-            cell += k[qk0 + i] * g0;
-            out0 += q[qk0 + i] * cell;
-            cell += k[qk1 + i] * g1;
-            out1 += q[qk1 + i] * cell;
-            cell += k[qk2 + i] * g2;
-            out2 += q[qk2 + i] * cell;
-            cell += k[qk3 + i] * g3;
-            out3 += q[qk3 + i] * cell;
+            cell += tile[i] * g0;
+            out0 += tile[kStageQ * kColumns + i] * cell;
+            cell += tile[kColumns + i] * g1;
+            out1 += tile[(kStageQ + 1) * kColumns + i] * cell;
+            cell += tile[2 * kColumns + i] * g2;
+            out2 += tile[(kStageQ + 2) * kColumns + i] * cell;
+            cell += tile[3 * kColumns + i] * g3;
+            out3 += tile[(kStageQ + 3) * kColumns + i] * cell;
             cells[i] = p4 * cell;
         }
         outputs[0][chunk][lane] = out0;
@@ -339,6 +385,9 @@ __device__ __forceinline__ int scan_quads(
         __syncthreads();
         t += 4;
     }
+    // The last chunk's commit is the empty group; draining it leaves no copy
+    // outstanding for the pair/tail path that follows.
+    __pipeline_wait_prior(0);
     return t;
 }
 
