@@ -34,6 +34,21 @@
 // activation stride, the cp.async predicate math and the K % 8 == 0 copy
 // fallback; the values are the same, so the partials stay bitwise. Reapply
 // after regeneration.
+// Post-generation repair (constant-true copies): every route that launches this
+// artifact is inside its launch contract - out_dim % 64 == 0 (linear_arm counts
+// splits only for such rows; the fused gate/up and wqkv/z routes pin
+// 17408/10240/6144), the padded 128-token tile, in_dim 5120 with the 2-way
+// split - so the emitted copy bounds compress to their maxima (64 rows, 72-byte
+// weight chunk, the full 128 x 64 activation) and the 15 elem_less copy
+// predicates are passed as a constant-true functor instead. The copied bytes are
+// identical; only the zero-fill decision and its address math go. Reapply after
+// regeneration.
+// Post-generation repair (paired qs loads): the emitted dequant loads the 16
+// staged qs bytes of one apply one at a time; they are 8 adjacent 16-bit pairs
+// (byte `j % 32 % 16`, so the two j that differ in `j % 2` read byte 2m and
+// 2m + 1), so the checked-in loads fetch the aligned little-endian word once and
+// mask the emitted byte out of it before the same `% 16` / `/ 16` nibble select,
+// the same `- 8` and the same scale multiply. Reapply after regeneration.
 #define GK 5120
 #define BK 32
 #define KH (GK * 18 / BK)

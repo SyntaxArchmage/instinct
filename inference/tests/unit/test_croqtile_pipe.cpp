@@ -117,6 +117,15 @@ std::string read_file(const char* path) {
     return text.str();
 }
 
+std::size_t count_occurrences(const std::string& text, const std::string& needle) {
+    std::size_t count = 0;
+    for (std::size_t pos = text.find(needle); pos != std::string::npos;
+         pos = text.find(needle, pos + needle.size())) {
+        ++count;
+    }
+    return count;
+}
+
 // The repair is a property of the checked-in generated artifact: a plain
 // regeneration re-emits one ring slot and an 8-byte dynamic pool, which faults
 // on warps 2-3. Fail here rather than in a sanitizer run so the contract is
@@ -519,6 +528,39 @@ void check_launch_contracts() {
     CHECK(f16p_source.find("(f16*)(wq_s + (last_stage) * 4608") !=
           std::string::npos);
     CHECK(f16p_source.find("(f16*)wd") == std::string::npos);
+    // The constant-true copies: the artifact is launched only where out_dim is
+    // a multiple of 64 (the arm counts splits only for such rows; the fused
+    // gate/up and wqkv/z routes pin 17408 and 10240/6144), only on the padded
+    // 128-token tile and only at in_dim 5120 with the 2-way split, so every
+    // emitted copy bound compresses to its maximum and the checked-in copies
+    // pass a constant-true predicate. That drops the emitted elem_less guard
+    // math (SASS body: ISETP 568 -> 121, SEL 272 -> 0); a plain regeneration
+    // restores it. `run_f16p_route_case` asserts the same premise on the shapes
+    // it launches.
+    CHECK(f16p_source.find("// Post-generation repair (constant-true copies):") !=
+          std::string::npos);
+    CHECK(f16p_source.find("cute::elem_less(") == std::string::npos);
+    // The paired qs loads: each apply site reads the 16 staged bytes the
+    // emitted loop loads one at a time as 8 adjacent little-endian 16-bit
+    // words (12 textual loads: both arms of the six nibble selects). The
+    // emitted per-byte LDS.U8 expression must not come back.
+    CHECK(f16p_source.find("// Post-generation repair (paired qs loads):") !=
+          std::string::npos);
+    CHECK(count_occurrences(f16p_source, "const unsigned short*") == 12);
+    CHECK(f16p_source.find("*((unsigned char*)wq_s + (") ==
+          std::string::npos);
+    // The arm's launch guard is what makes the removed copy bounds constant:
+    // the single-row split route counts splits only for out_dim % 64 == 0, and
+    // the two fused routes pin the exact rows (17408 gate/up, 10240+6144 GDN).
+    const std::string arm_source = read_file(INSTINCT_CROQTILE_ARM_SOURCE);
+    CHECK(arm_source.find("out_dim % 64 == 0 && (out_blocks < "
+                          "kSplitBlockLimit || wide_split)") !=
+          std::string::npos);
+    CHECK(arm_source.find("seq != kSplitSeq || in_dim != 5120 || out_dim != "
+                          "17408") != std::string::npos);
+    CHECK(arm_source.find("seq != kSplitSeq || in_dim != 5120 || out_dim0 != "
+                          "10240 ||") != std::string::npos);
+    CHECK(arm_source.find("out_dim1 != 6144) {") != std::string::npos);
 }
 
 // The f16 arm differs from the Q4_0 pipelines: its 48 KB stage arena exceeds
@@ -2224,6 +2266,11 @@ void run_packed_wk_wv_case() {
 void run_f16p_route_case(int out_dim) {
     constexpr int kIn = 5120;
     constexpr int kSeq = 128;
+    // The artifact's copies pass constant-true predicates, which is exactly the
+    // arm's launch contract: every route that reaches it covers whole 64-row
+    // output blocks (linear_arm counts splits only for out_dim % 64 == 0, and
+    // the fused gate/up and wqkv/z routes pin 17408/10240/6144).
+    CHECK(out_dim % 64 == 0);
     const SplitShape f16p{"f16p", out_dim, kIn, 2, kSeq, true};
     const SplitShape b3{"b3", out_dim, kIn, 2, kSeq};
     const SplitShape natural{"split2", out_dim, kIn, 2, kSeq};

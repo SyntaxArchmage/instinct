@@ -42,6 +42,33 @@
 // head of the staged block the qs byte next to it uses: stage*4608 + i*72 +
 // (j/32)*18, +36 for the second half. Same bits and same multiply order, so
 // the f16 partials stay bitwise. Reapply after regeneration.
+// Post-generation repair (constant-true copies): the arm launches this artifact
+// only where out_dim % 64 == 0 (linear_arm counts splits only for such rows;
+// linear_gate_up pins 17408 and linear_pair_varying pins 10240/6144), only at
+// the padded 128-token tile (N is 128 here and block_n is folded to 0) and only
+// at in_dim 5120 with the 2-way split (K is pinned, so each block_k owns 20
+// 128-K pairs: the last weight chunk ends exactly at 2880 and the last
+// activation chunk exactly at 5120). Every emitted copy bound therefore
+// compresses to its maximum - min(M - 64 * blockIdx.x, 64) = 64, min(2880 -
+// chunk * 72, 72) = 72, and the activation shape is the full (128, 64) - so the
+// 15 copies pass a constant-true predicate instead of the emitted
+// `elem_less(...)` chain. The bytes copied are identical; only the zero-fill
+// decision and its address math go (the SASS body loses the copy predicate
+// machinery: ISETP 568 -> 121, SEL 272 -> 0). This repair carries the round's
+// measured gain. A plain regeneration restores the predicates. Reapply after
+// regeneration.
+// Post-generation repair (paired qs loads): the emitted dequant loads each
+// staged qs byte on its own, 16 per thread per apply, and those 16 bytes are 8
+// adjacent 16-bit pairs: the byte is `j % 32 % 16` of the block, so the two j
+// that differ only in `j % 2` read byte 2m and byte 2m + 1. The checked-in
+// loads fetch that aligned little-endian word once and mask the emitted byte
+// out of it (`>> ((byte & 1) * 8)) & 0xff`), then apply the same `% 16` / `/ 16`
+// nibble select, the same `- 8` and the same f16 scale multiply, so the f16
+// partials stay bitwise. Static LDS.U8 96 -> 0 and LDS.U16 24 -> 96 (the 24
+// staged scale loads stay; the 16 per-apply byte loads become 8 pair addresses,
+// 12 SASS word loads after ptxas rematerializes four of them into a second
+// address form), and on the deployed rows the pair loads measure neutral on
+// their own - the copy predicates are what pays. Reapply after regeneration.
 // linear_arm.cu includes this file and owns the launch.
 
 
@@ -149,7 +176,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     auto __stride2_wq_s = cute::make_stride(cute::Int<72>{}, cute::Int<1>{});
     auto __layout2_wq_s = cute::make_layout(__shape2_wq_s, __stride2_wq_s);
     auto __tensor2_wq_s = cute::make_tensor(cute::make_smem_ptr<unsigned char>((unsigned char*)(unsigned char*)wq_s + (0)*(4608) + 0), __layout2_wq_s);
-    choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint32_t>, unsigned char>, 64, 2, 1, 36, false, true, false>(__tensor1_wq, __tensor2_wq_s, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((M - blockIdx.x * 64 < 64 ? M - blockIdx.x * cute::Int<64>{} : cute::Int<64>{}), (2880 - anon_7 * 72 < 72 ? cute::Int<2880>{} - anon_7 * cute::Int<72>{} : cute::Int<72>{}))); });
+    choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint32_t>, unsigned char>, 64, 2, 1, 36, false, true, false>(__tensor1_wq, __tensor2_wq_s, [](const auto&) { return true; });
     cute::cp_async_fence();
     wq_cur.trigger();
     [[maybe_unused]] auto anon_8 = ((K + 127) / 256 * blockIdx.z + __iv_iv_p + 1 < (K + 127) / 256 + (K + 127) / 256 * blockIdx.z ? (K + 127) / 256 * blockIdx.z + __iv_iv_p + 1 : (K + 127) / 256 + (K + 127) / 256 * blockIdx.z - 1);
@@ -166,7 +193,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     auto __stride4_wq_s = cute::make_stride(cute::Int<72>{}, cute::Int<1>{});
     auto __layout4_wq_s = cute::make_layout(__shape4_wq_s, __stride4_wq_s);
     auto __tensor4_wq_s = cute::make_tensor(cute::make_smem_ptr<unsigned char>((unsigned char*)(unsigned char*)wq_s + (1)*(4608) + 0), __layout4_wq_s);
-    choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint32_t>, unsigned char>, 64, 2, 1, 36, false, true, false>(__tensor3_wq, __tensor4_wq_s, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((M - blockIdx.x * 64 < 64 ? M - blockIdx.x * cute::Int<64>{} : cute::Int<64>{}), (2880 - anon_8 * 72 < 72 ? cute::Int<2880>{} - anon_8 * cute::Int<72>{} : cute::Int<72>{}))); });
+    choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint32_t>, unsigned char>, 64, 2, 1, 36, false, true, false>(__tensor3_wq, __tensor4_wq_s, [](const auto&) { return true; });
     cute::cp_async_fence();
     wq_next.trigger();
     [[maybe_unused]] auto anon_9 = (((K + 127) / 256 * blockIdx.z + __iv_iv_p) * 2);
@@ -183,11 +210,11 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     auto __layout6_rhs_s0 = cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, __shape6_rhs_s0);
     auto __tensor6_rhs_s0 = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)rhs_s0 + 0), __layout6_rhs_s0);
     if (K % 8 == 0) {
-      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor5_act, __tensor6_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_9 * 64 < 64 ? K - anon_9 * cute::Int<64>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor5_act, __tensor6_rhs_s0, [](const auto&) { return true; });
       cute::cp_async_fence();
       a_cur.trigger();
     } else {
-      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor5_act, __tensor6_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_9 * 64 < 64 ? K - anon_9 * cute::Int<64>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor5_act, __tensor6_rhs_s0, [](const auto&) { return true; });
       a_cur.trigger();
     }
     [[maybe_unused]] auto anon_10 = (((K + 127) / 256 * blockIdx.z + __iv_iv_p) * 2 + 1);
@@ -204,11 +231,11 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     auto __layout8_rhs_s1 = cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, __shape8_rhs_s1);
     auto __tensor8_rhs_s1 = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)rhs_s1 + 0), __layout8_rhs_s1);
     if (K % 8 == 0) {
-      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor7_act, __tensor8_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_10 * 64 < 64 ? K - anon_10 * cute::Int<64>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor7_act, __tensor8_rhs_s1, [](const auto&) { return true; });
       cute::cp_async_fence();
       a_next.trigger();
     } else {
-      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor7_act, __tensor8_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_10 * 64 < 64 ? K - anon_10 * cute::Int<64>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor7_act, __tensor8_rhs_s1, [](const auto&) { return true; });
       a_next.trigger();
     }
     [[maybe_unused]] auto anon_11 = 1;
@@ -231,7 +258,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
           for (int __r = 0; __r < 32; ++__r) {
             __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
             __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-            lhs_f0[__r] = *((f16*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+            lhs_f0[__r] = *((f16*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? (static_cast<int>(*((const unsigned short*)(wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1)))) >> ((__frag_iv_j % 32 % 16 & 1) * 8)) & 0xff) % 16 : (static_cast<int>(*((const unsigned short*)(wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1)))) >> ((__frag_iv_j % 32 % 16 & 1) * 8)) & 0xff) / 16) - 8));
           }
         } // apply lhs_f0
         warpgroup_fence_operand(acc);
@@ -255,11 +282,11 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
       auto __layout10_rhs_s0 = cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, __shape10_rhs_s0);
       auto __tensor10_rhs_s0 = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)rhs_s0 + 0), __layout10_rhs_s0);
       if (K % 8 == 0) {
-        choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor9_act, __tensor10_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_13 * 64 < 64 ? K - anon_13 * cute::Int<64>{} : cute::Int<64>{}))); });
+        choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor9_act, __tensor10_rhs_s0, [](const auto&) { return true; });
         cute::cp_async_fence();
         a_cur.trigger();
       } else {
-        choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor9_act, __tensor10_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_13 * 64 < 64 ? K - anon_13 * cute::Int<64>{} : cute::Int<64>{}))); });
+        choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor9_act, __tensor10_rhs_s0, [](const auto&) { return true; });
         a_cur.trigger();
       }
       a_next.wait();
@@ -274,7 +301,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
           for (int __r = 0; __r < 32; ++__r) {
             __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
             __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-            lhs_f1[__r] = *((f16*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+            lhs_f1[__r] = *((f16*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? (static_cast<int>(*((const unsigned short*)(wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1)))) >> ((__frag_iv_j % 32 % 16 & 1) * 8)) & 0xff) % 16 : (static_cast<int>(*((const unsigned short*)(wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1)))) >> ((__frag_iv_j % 32 % 16 & 1) * 8)) & 0xff) / 16) - 8));
           }
         } // apply lhs_f1
         warpgroup_fence_operand(acc);
@@ -298,11 +325,11 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
       auto __layout12_rhs_s1 = cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, __shape12_rhs_s1);
       auto __tensor12_rhs_s1 = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)rhs_s1 + 0), __layout12_rhs_s1);
       if (K % 8 == 0) {
-        choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor11_act, __tensor12_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_14 * 64 < 64 ? K - anon_14 * cute::Int<64>{} : cute::Int<64>{}))); });
+        choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor11_act, __tensor12_rhs_s1, [](const auto&) { return true; });
         cute::cp_async_fence();
         a_next.trigger();
       } else {
-        choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor11_act, __tensor12_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - anon_14 * 64 < 64 ? K - anon_14 * cute::Int<64>{} : cute::Int<64>{}))); });
+        choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor11_act, __tensor12_rhs_s1, [](const auto&) { return true; });
         a_next.trigger();
       }
       [[maybe_unused]] auto anon_15 = ((K + 127) / 256 * blockIdx.z + __iv_iv_p + 1);
@@ -314,7 +341,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
       auto __stride14_wq_s = cute::make_stride(cute::Int<72>{}, cute::Int<1>{});
       auto __layout14_wq_s = cute::make_layout(__shape14_wq_s, __stride14_wq_s);
       auto __tensor14_wq_s = cute::make_tensor(cute::make_smem_ptr<unsigned char>((unsigned char*)(unsigned char*)wq_s + (wcur)*(4608) + 0), __layout14_wq_s);
-      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint32_t>, unsigned char>, 64, 2, 1, 36, false, true, false>(__tensor13_wq, __tensor14_wq_s, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((M - blockIdx.x * 64 < 64 ? M - blockIdx.x * cute::Int<64>{} : cute::Int<64>{}), (2880 - anon_15 * 72 < 72 ? cute::Int<2880>{} - anon_15 * cute::Int<72>{} : cute::Int<72>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint32_t>, unsigned char>, 64, 2, 1, 36, false, true, false>(__tensor13_wq, __tensor14_wq_s, [](const auto&) { return true; });
       cute::cp_async_fence();
       wq_cur.trigger();
       choreo::rotate(wq_cur, wq_next);
@@ -335,7 +362,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
         for (int __r = 0; __r < 32; ++__r) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f2[__r] = *((f16*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          lhs_f2[__r] = *((f16*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? (static_cast<int>(*((const unsigned short*)(wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1)))) >> ((__frag_iv_j % 32 % 16 & 1) * 8)) & 0xff) % 16 : (static_cast<int>(*((const unsigned short*)(wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1)))) >> ((__frag_iv_j % 32 % 16 & 1) * 8)) & 0xff) / 16) - 8));
         }
       } // apply lhs_f2
       warpgroup_fence_operand(acc);
@@ -359,11 +386,11 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     auto __layout16_rhs_s0 = cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, __shape16_rhs_s0);
     auto __tensor16_rhs_s0 = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)rhs_s0 + 0), __layout16_rhs_s0);
     if (K % 8 == 0) {
-      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor15_act, __tensor16_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - ((K + 127) / 256 - 1 + (K + 127) / 256 * blockIdx.z) * 128 < 64 ? K - ((K + cute::Int<127>{}) / cute::Int<256>{} - 1 + (K + cute::Int<127>{}) / cute::Int<256>{} * blockIdx.z) * cute::Int<128>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor15_act, __tensor16_rhs_s0, [](const auto&) { return true; });
       cute::cp_async_fence();
       a_cur.trigger();
     } else {
-      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor15_act, __tensor16_rhs_s0, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - ((K + 127) / 256 - 1 + (K + 127) / 256 * blockIdx.z) * 128 < 64 ? K - ((K + cute::Int<127>{}) / cute::Int<256>{} - 1 + (K + cute::Int<127>{}) / cute::Int<256>{} * blockIdx.z) * cute::Int<128>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor15_act, __tensor16_rhs_s0, [](const auto&) { return true; });
       a_cur.trigger();
     }
     a_next.wait();
@@ -378,7 +405,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
         for (int __r = 0; __r < 32; ++__r) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f3[__r] = *((f16*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          lhs_f3[__r] = *((f16*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? (static_cast<int>(*((const unsigned short*)(wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1)))) >> ((__frag_iv_j % 32 % 16 & 1) * 8)) & 0xff) % 16 : (static_cast<int>(*((const unsigned short*)(wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1)))) >> ((__frag_iv_j % 32 % 16 & 1) * 8)) & 0xff) / 16) - 8));
         }
       } // apply lhs_f3
       warpgroup_fence_operand(acc);
@@ -402,11 +429,11 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     auto __layout18_rhs_s1 = cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, __shape18_rhs_s1);
     auto __tensor18_rhs_s1 = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)rhs_s1 + 0), __layout18_rhs_s1);
     if (K % 8 == 0) {
-      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor17_act, __tensor18_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - (((K + 127) / 256 - 1 + (K + 127) / 256 * blockIdx.z) * 2 + 1) * 64 < 64 ? K - (((K + cute::Int<127>{}) / cute::Int<256>{} - 1 + (K + cute::Int<127>{}) / cute::Int<256>{} * blockIdx.z) * cute::Int<2>{} + cute::Int<1>{}) * cute::Int<64>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>, f16>, 16, 8, 1, 8, true, true, false>(__tensor17_act, __tensor18_rhs_s1, [](const auto&) { return true; });
       cute::cp_async_fence();
       a_next.trigger();
     } else {
-      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor17_act, __tensor18_rhs_s1, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((N - block_n * 128 < 128 ? N - block_n * cute::Int<128>{} : cute::Int<128>{}), (K - (((K + 127) / 256 - 1 + (K + 127) / 256 * blockIdx.z) * 2 + 1) * 64 < 64 ? K - (((K + cute::Int<127>{}) / cute::Int<256>{} - 1 + (K + cute::Int<127>{}) / cute::Int<256>{} * blockIdx.z) * cute::Int<2>{} + cute::Int<1>{}) * cute::Int<64>{} : cute::Int<64>{}))); });
+      choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<16>, f16>, 16, 8, 8, 8, true, true, false>(__tensor17_act, __tensor18_rhs_s1, [](const auto&) { return true; });
       a_next.trigger();
     }
     choreo::rotate(wq_cur, wq_next);
@@ -425,7 +452,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
         for (int __r = 0; __r < 32; ++__r) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f4[__r] = *((f16*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          lhs_f4[__r] = *((f16*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? (static_cast<int>(*((const unsigned short*)(wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1)))) >> ((__frag_iv_j % 32 % 16 & 1) * 8)) & 0xff) % 16 : (static_cast<int>(*((const unsigned short*)(wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1)))) >> ((__frag_iv_j % 32 % 16 & 1) * 8)) & 0xff) / 16) - 8));
         }
       } // apply lhs_f4
       warpgroup_fence_operand(acc);
@@ -452,7 +479,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
         for (int __r = 0; __r < 32; ++__r) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f5[__r] = *((f16*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          lhs_f5[__r] = *((f16*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? (static_cast<int>(*((const unsigned short*)(wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1)))) >> ((__frag_iv_j % 32 % 16 & 1) * 8)) & 0xff) % 16 : (static_cast<int>(*((const unsigned short*)(wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1)))) >> ((__frag_iv_j % 32 % 16 & 1) * 8)) & 0xff) / 16) - 8));
         }
       } // apply lhs_f5
       warpgroup_fence_operand(acc);

@@ -379,6 +379,57 @@ struct Key {
   在源码层钉住三处 stage 读片段并断言全局 `(f16*)wd` 不再出现。kernel-only 行
   gate2b3 0.171、wqkv2b3 0.097、z2 0.078 ms（对照计划记录的 0.171 / 0.097 /
   0.075-0.079，均在噪声内）。
+- 同一个 5120 split2 f16p pipe 再收掉两处发射出的冗余工作，两处都由该 artifact
+  自己的 launch 契约证明可删。(1) 15 处 copy 的 `elem_less(...)` predicate：该
+  artifact 只在 `out_dim % 64 == 0`（arm 的 split 路由只在此时计 splits；fused
+  gate/up 与 GDN wqkv/z 两条路由把 17408 与 10240/6144 钉死）、128-token padded
+  tile（`N` 已 pin 成 128、发射出的 token block 折成 0）、in_dim 5120 + 2-way
+  split（`K` 已 pin，每 block_k 20 个 128-K pair，最后一个 weight chunk 正好收在
+  2880、最后一个 activation chunk 正好收在 5120）上发射，所以每个 bound 都压缩到
+  最大值（`min(M - 64·blockIdx.x, 64)` = 64、`min(2880 - chunk·72, 72)` = 72、
+  activation 形状是全 128×64），checked-in 版本改为常量 true predicate；拷贝的
+  字节完全相同，只去掉 zero-fill 判定与它的地址算术。(2) staged qs 的 byte load：
+  每个 apply site 每线程读 16 个 staged byte，而它们是 8 对相邻 16-bit——发射的
+  byte 是 block 内 `j % 32 % 16`，只有 `j % 2` 不同的两个 j 分别读 byte 2m 与
+  2m+1，所以 checked-in 版本每个 pair 只取一次 2-byte 对齐的 little-endian word，
+  再从中 mask 出同一个 byte，后续 `% 16` / `/ 16` 的 nibble 选择、`- 8` 与 f16
+  scale 乘法一字未改，因此 f16 partials 逐位。部署 artifact 的 SASS（Release /
+  sm_90，cuobjdump）：body 4592 → 3416 条静态指令（-25.6%），`ISETP` 568 → 121、
+  `SEL` 272 → 0（copy predicate 机制整体消失），`LDS.U8` 96 → 0、`LDS.U16`
+  24 → 96（其中 72 = 6 个 apply × 8 对，另 24 是上一轮那条 staged scale），
+  `LDGSTS` 75 不变（copy 本身没少），REG 159 → 108、SHARED 43024 / LOCAL 0
+  不变；`__launch_bounds__(128, 3)` 保留（runtime occupancy 3 → 4 block/SM，
+  `test_croqtile_pipe` 的 >= 3 断言仍通过）。逐位：`z16p` / `wqkv16p` /
+  `gatef16p` 与它们的 60-token padded tail 对 serial split2 f16p 参照
+  bitwise_diff=0，packed gate/up 两矩阵仍 bitwise（cross_diff 2228168）；
+  `test_kernel_plan` 的 128/17408、10240、6144 行 sentinel 保持 0.0219135，
+  wq 0.00143623、wo 0.0324783、pair 0.0167313 等其余行不动；`test_cuda_linear`
+  的 fused pair / mlp gate-up / gdn prologue / triple / gdn 各行仍 bitwise。
+  机制上，同 session 用 clean worktree（23fee0c）各编一份、交替三次：部署的
+  packed gate/up launch（272×2 输出 block × 2 split = 1088 block，2048 个
+  launch/4096-token prefill）0.296-0.298 → 0.255-0.256 ms（-14%，`LDGSTS`
+  未减、指令数减 26%，增益主要来自 3 → 4 block/SM 后多出的 latency hiding）；
+  单矩阵 544-block 行 `gatef16p` 0.150-0.154 → 0.147-0.150、`wqkv16p`
+  0.085-0.086 → 0.084-0.085 ms（~1-2%，544 block 在 4 block/SM 下会溢进第二波，
+  抵消一部分收益）。为定位增益来源又编了一个只删 copy predicate、保留逐 byte
+  load 的变体（LDS.U8 96 / LDS.U16 24、3312 条静态指令、REG 109）：它与最终
+  版本在部署行上相同（mlp fused 0.274-0.276 vs 0.274-0.277、gdn prologue
+  0.184-0.186 vs 0.183-0.185 ms），所以 pair load 自身在这两条行上是中性的，
+  收益全部来自 copy predicate 的删除；pair load 仍按计划保留（`LDS.U8` 归零、
+  每 apply 8 个 pair 地址），它的静态代价（+104 条，主要是 nibble 的
+  shift/mask）与省下的 LSU op 相互抵消。部署路由侧（`test_cuda_linear`，同样的
+  交替三次）：MLP
+  gate/up 的 fused 行（走上面那条 packed launch）0.314-0.320 → 0.274-0.277 ms
+  （-12~13%），GDN wqkv/z 的 gdn prologue fused 行 0.183-0.185 ms 两侧相同
+  （320/192 block 的窄 launch，kernel 级 ~1-2% 落在 24 µs 的调用噪声内），
+  attention triple 的 wq 腿（另一条 artifact）0.164-0.167 vs 0.165-0.167 ms
+  不动。provenance 头与 .co 头把这两条记为 constant-true copies 与
+  paired qs loads repair，`test_croqtile_pipe` 在源码层钉住两条 repair 的
+  header、断言 `cute::elem_less(` 与发射出的 per-byte `LDS.U8` 表达式不再出现、
+  12 处 16-bit load 精确计数，并把 arm 侧的三条 launch guard（split 路由的
+  `out_dim % 64 == 0` 与两条 fused 路由的 exact row）一起钉住。两棵树的 ctest
+  （croqtile 52/52、dev 51/51，真实 27B Q4_0）与 standalone
+  `test_croqtile_pipe` / `test_kernel_plan` / `test_cuda_linear` 均通过。
 - 17408 split4 的 f16p pipe（`q4_0_wgmma_17408_split4_f16p_pipe`，MLP down 行）
   做同一处 stage-sourced scale repair：发射出的六处 `*((f16*)wd + ...)` 全局 load
   换成 staged block 头的 shared 读（`stage*4608 + i*72 + (j/32)*18`，后半 `+36`，
