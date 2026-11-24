@@ -21,6 +21,18 @@
 // head of the staged block the qs byte next to it uses: stage*4608 + i*72 +
 // (j/32)*18, +36 for the second half. Same bits and same multiply order, so
 // the row's outputs stay bitwise. Reapply these edits after regeneration.
+// Post-generation repair (folded transposed store): the emitted epilogue copies
+// the staged accumulator tile to the caller's [out_dim, tokens] buffer, and the
+// arm then runs transpose_epilogue_float4_kernel over it. For the wq row
+// (12288x5120, the 128-token tile, Epilogue::None) the arm passes fold = true
+// and the kernel writes the tile transposed into the caller's [tokens, out_dim]
+// output itself: the transpose pass, its launch and its 12.6 MB round trip are
+// gone. The staged tile keeps a 129-float row stride (the pad keeps the
+// column-wise reads bank-conflict free), which widens it by 256 B into the head
+// of wq_s, so the repair also adds the block-wide sync the last dequant applies
+// need before the tile is written. The values are the same f32 words in the
+// same order, so the row stays bitwise; every other epilogue kind and shape
+// keeps the emitted store plus the arm's transpose. Reapply after regeneration.
 // linear_arm.cu includes this file and owns the launch.
 
 
@@ -64,7 +76,7 @@ using namespace choreo;
 #define STAGE_K (2 * 64)
 #define STAGE_BYTES (18 * STAGE_K / BK)
 
-__global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_pipe(unsigned char * wq, f16 * wd, f16 * act, float * output, unsigned K, unsigned M, unsigned N) {
+__global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_pipe(unsigned char * wq, f16 * wd, f16 * act, float * output, unsigned K, unsigned M, unsigned N, bool fold = false) {
   extern __shared__ char __choreo_device_q4_0_wgmma_5120_pipe__runtime_shared_buffer__raw[];
   auto __choreo_device_q4_0_wgmma_5120_pipe__runtime_shared_buffer__ = reinterpret_cast<char*>(aligned_up_ptr<128 * 8>(__choreo_device_q4_0_wgmma_5120_pipe__runtime_shared_buffer__raw));
   auto __choreo_device_q4_0_wgmma_5120_pipe__ring__ = reinterpret_cast<choreo::future_ring<6>*>(__choreo_device_q4_0_wgmma_5120_pipe__runtime_shared_buffer__ + 0);
@@ -415,14 +427,38 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_pipe(u
     } // end inner parallel-by
   }
   float* output_s = (float*)(anon_17 + 0);
+  // Post-generation repair (folded transposed store): 129-float rows, so the
+  // padded 33024 B tile reaches 256 B into wq_s. The barrier orders the last
+  // dequant applies' staged reads before the tile's writes.
+  __syncthreads();
   auto __shape19_output_s = cute::make_shape(cute::Int<64>{}, cute::Int<128>{});
-  auto __stride19_output_s = cute::make_stride(cute::Int<128>{}, cute::Int<1>{});
+  auto __stride19_output_s = cute::make_stride(cute::Int<129>{}, cute::Int<1>{});
   auto __layout19_output_s = cute::make_layout(__shape19_output_s, __stride19_output_s);
   auto __tensor19_output_s = cute::make_tensor(cute::make_smem_ptr<float>((float*)output_s + 0), __layout19_output_s);
   store_fragment_d<CUTE_WGMMA_M64K16, 128>(__tensor19_output_s, reinterpret_cast<float*>(acc));
   __syncthreads();
+  if (fold) {
+    // Post-generation repair (folded transposed store): one token's 64 output
+    // rows are 16 float4s, so a warp stores two contiguous 256 B runs. The arm
+    // only passes fold for the 12288x5120 row at the 128-token tile (M % 64 ==
+    // 0, N == 128), so the tile covers every row without a predicate.
+    const int fold_out = (threadIdx.x % 16) * 4;
+    const int fold_token = threadIdx.x / 16;
+    #pragma unroll
+    for (int fold_t = 0; fold_t < 128; fold_t += 8) {
+      const int token = fold_t + fold_token;
+      const float4 value = make_float4(output_s[(fold_out + 0) * 129 + token],
+                                       output_s[(fold_out + 1) * 129 + token],
+                                       output_s[(fold_out + 2) * 129 + token],
+                                       output_s[(fold_out + 3) * 129 + token]);
+      *reinterpret_cast<float4*>(
+          output +
+          (static_cast<long>(blockIdx.y) * 128 + token) * M +
+          blockIdx.x * 64 + fold_out) = value;
+    }
+  } else {
   auto __shape20_output_s = cute::make_shape(cute::Int<64>{}, cute::Int<128>{});
-  auto __stride20_output_s = cute::make_stride(cute::Int<128>{}, cute::Int<1>{});
+  auto __stride20_output_s = cute::make_stride(cute::Int<129>{}, cute::Int<1>{});
   auto __layout20_output_s = cute::make_layout(__shape20_output_s, __stride20_output_s);
   auto __tensor20_output_s = cute::make_tensor(cute::make_smem_ptr<float>((float*)output_s + 0), __layout20_output_s);
   auto __shape21_output = cute::make_shape(cute::Int<64>{}, cute::Int<128>{});
@@ -430,6 +466,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_pipe(u
   auto __layout21_output = cute::make_layout(__shape21_output, __stride21_output);
   auto __tensor21_output = cute::make_tensor(cute::make_gmem_ptr<float>((float*)output + (N * blockIdx.x * 64 + blockIdx.y * 128)), __layout21_output);
   choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<32>, float>, 1, 128, 4, 1, false, true, false>(__tensor20_output_s, __tensor21_output, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((M - blockIdx.x * 64 < 64 ? M - blockIdx.x * cute::Int<64>{} : cute::Int<64>{}), (N - blockIdx.y * 128 < 128 ? N - blockIdx.y * cute::Int<128>{} : cute::Int<128>{}))); });
+  }
   __syncthreads();
   } // end parallel-by
 }

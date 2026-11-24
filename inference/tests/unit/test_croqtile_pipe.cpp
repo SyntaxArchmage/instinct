@@ -209,6 +209,25 @@ void check_launch_contracts() {
     CHECK(source.find("(f16*)(wq_s + (last_stage) * 4608") !=
           std::string::npos);
     CHECK(source.find("(f16*)wd") == std::string::npos);
+    // The unsplit pipe's epilogue also folds the transposed None-epilogue store
+    // for the wq row: the launched flag selects a padded 129-float tile and
+    // coalesced float4 stores into the caller's [tokens, out_dim] buffer, so
+    // the arm's transpose pass disappears on that route. A plain regeneration
+    // would restore the [out_dim, tokens] tiled copy as the only store.
+    CHECK(source.find("// Post-generation repair (folded transposed store):") !=
+          std::string::npos);
+    CHECK(source.find("unsigned N, bool fold = false") != std::string::npos);
+    CHECK(source.find("if (fold) {") != std::string::npos);
+    CHECK(source.find("cute::make_stride(cute::Int<129>{}, cute::Int<1>{})") !=
+          std::string::npos);
+    CHECK(source.find("output_s[(fold_out + 0) * 129 + token]") !=
+          std::string::npos);
+    CHECK(source.find("(static_cast<long>(blockIdx.y) * 128 + token) * M") !=
+          std::string::npos);
+    // The emitted 128-float stride is gone: both staging tensors (the fragment
+    // store's destination and the copy's source) use the padded 129 rows.
+    CHECK(source.find("cute::make_stride(cute::Int<128>{}, cute::Int<1>{})") ==
+          std::string::npos);
     const std::string split_source =
         read_file(INSTINCT_CROQTILE_SPLIT2_PIPE_SOURCE);
     CHECK(split_source.find("__global__ void __launch_bounds__") ==
@@ -1347,16 +1366,36 @@ struct BitwiseDiff {
     double max_abs;
 };
 
+// Records one bitwise comparison: mismatches and the worst absolute delta.
+void note_bitwise(BitwiseDiff& diff, float want, float got) {
+    if (std::memcmp(&want, &got, sizeof(float)) != 0) {
+        ++diff.mismatches;
+        const double delta = want > got ? want - got : got - want;
+        if (delta > diff.max_abs) diff.max_abs = delta;
+    }
+}
+
 BitwiseDiff compare_bitwise(const std::vector<float>& expected,
                             const std::vector<float>& actual) {
     BitwiseDiff diff{0, 0.0};
     for (std::size_t i = 0; i < expected.size(); ++i) {
-        if (std::memcmp(&expected[i], &actual[i], sizeof(float)) != 0) {
-            ++diff.mismatches;
-            const double delta = expected[i] > actual[i]
-                                     ? expected[i] - actual[i]
-                                     : actual[i] - expected[i];
-            if (delta > diff.max_abs) diff.max_abs = delta;
+        note_bitwise(diff, expected[i], actual[i]);
+    }
+    return diff;
+}
+
+// The same comparison across a transpose: `expected` is [cols, rows] (the
+// serial kernel's [out_dim, tokens] output) and `actual` is [rows, cols] (the
+// folded store's [tokens, out_dim] output).
+BitwiseDiff compare_transposed(const std::vector<float>& expected,
+                               const std::vector<float>& actual, int rows,
+                               int cols) {
+    BitwiseDiff diff{0, 0.0};
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < cols; ++col) {
+            note_bitwise(diff,
+                         expected[static_cast<std::size_t>(col) * rows + row],
+                         actual[static_cast<std::size_t>(row) * cols + col]);
         }
     }
     return diff;
@@ -1420,6 +1459,39 @@ void run_case(const Shape& shape) {
                 grid.y, kThreads, kPipeSharedBytes, diff.mismatches,
                 diff.max_abs);
     CHECK(diff.mismatches == 0);
+
+    // The arm passes fold on the wq row's 128-token tile, and the pipe then
+    // stores the transposed [tokens, out_dim] output itself. Read the serial
+    // reference transposed and it must be bitwise: same f32 words, no separate
+    // transpose pass. The 60-token tail keeps the emitted store (the fold is
+    // only defined for the full tile).
+    if (shape.seq == 128) {
+        DeviceBuffer device_folded;
+        CHECK(device_folded.allocate(output_bytes));
+        auto* folded_out = static_cast<float*>(device_folded.data());
+        auto launch_folded = [&](float* out) {
+            __choreo_device_q4_0_wgmma_5120_pipe<<<grid, kThreads,
+                                                  kPipeSharedBytes>>>(
+                static_cast<unsigned char*>(device_weights.data()),
+                static_cast<f16*>(device_weights.data()),
+                static_cast<f16*>(device_activations.data()), out,
+                shape.in_dim, shape.out_dim, shape.seq, true);
+            check_cuda(cudaGetLastError(), "folded pipe launch");
+        };
+        launch_folded(folded_out);
+        check_cuda(cudaDeviceSynchronize(), "folded parity sync");
+        std::vector<float> folded(serial.size());
+        CHECK(device_folded.download(folded.data(), output_bytes));
+        const BitwiseDiff folded_diff =
+            compare_transposed(serial, folded, shape.seq, shape.out_dim);
+        const double folded_ms =
+            time_launches([&] { launch_folded(folded_out); });
+        std::printf("pipe %-5s out=%d in=%d seq=%d folded_store: "
+                    "bitwise_diff=%zu max_abs=%.6g folded_ms=%.3f\n",
+                    shape.name, shape.out_dim, shape.in_dim, shape.seq,
+                    folded_diff.mismatches, folded_diff.max_abs, folded_ms);
+        CHECK(folded_diff.mismatches == 0);
+    }
 
     double serial_ms = 0.0;
     double pipe_ms = 0.0;

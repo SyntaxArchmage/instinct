@@ -16,6 +16,17 @@
 // staged block (the address the qs byte next to it uses, minus 2 + nibble) and
 // drops the six global scale loads. Same bits and multiply order, so the row's
 // outputs stay bitwise. Reapply after regeneration.
+// Post-generation repair (folded transposed store): the emitted `mma.store`
+// + `dma.copy` epilogue stages the [WARP_M, WARP_N] f32 tile and copies it to
+// the caller's [out_dim, tokens] buffer, after which linear_arm.cu runs
+// transpose_epilogue_float4_kernel. The repair stages the tile with a
+// 129-float row stride (padded, so the column reads are bank-conflict free)
+// and, when the kernel's fold flag is set, stores it transposed straight into
+// the caller's [tokens, out_dim] output; the arm sets the flag for the wq row
+// only (12288x5120, the 128-token tile, Epilogue::None), so that row needs no
+// transpose pass. The widened tile overlaps the head of wq_s, so the repair
+// also syncs the block after the last dequant applies. Same f32 words in the
+// same order, so the row's outputs stay bitwise. Reapply after regeneration.
 #define GK 5120
 #define BK 32
 #define KH (GK * 18 / BK)

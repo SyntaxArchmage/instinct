@@ -449,6 +449,17 @@ bool f16_partials_route(int seq, int out_dim, cuda::EpilogueArgs epilogue) {
     return seq == kSplitSeq && float4_epilogue_route(seq, out_dim, epilogue);
 }
 
+// True for the row whose unsplit pipe stores the transposed output itself: the
+// attention wq row (12288x5120) at the 128-token tile with a None epilogue.
+// The folded store is a plain transposing copy, so it cannot carry an
+// elementwise epilogue; every other row keeps the [out_dim, tokens]
+// intermediate and the transpose pass.
+bool folded_store_route(int seq, int out_dim, int in_dim,
+                        cuda::EpilogueArgs epilogue) {
+    return seq == kSplitSeq && in_dim == 5120 && out_dim == 12288 &&
+           epilogue.kind == cuda::Epilogue::None;
+}
+
 // [rows, cols] -> [cols, rows] with the linear epilogue, float4 on both global
 // sides: an 8x32 block moves four consecutive tokens per thread on the load and
 // four consecutive out rows per thread on the store. The padded shared tile
@@ -1264,14 +1275,21 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         // Narrow and partial routes keep the serial kernel.
         if (seq == kSplitSeq && out_dim % 64 == 0 &&
             out_blocks >= kSplitBlockLimit) {
+            // The wq row's pipe stores the transposed output itself, so its
+            // [out_dim, tokens] intermediate and the transpose pass below are
+            // gone on that route.
+            const bool folded =
+                folded_store_route(seq, out_dim, in_dim, epilogue);
             // The kernel indexes one future_ring slot per warp of its
             // 128-thread block; test_croqtile_pipe asserts both this pool size
             // and the source-level ring repair.
             __choreo_device_q4_0_wgmma_5120_pipe<<<grid, 128,
                                                    kPipeRingShared>>>(
-                wq, wd, act,
-                static_cast<float*>(workspace.out), static_cast<unsigned>(in_dim),
-                static_cast<unsigned>(out_dim), static_cast<unsigned>(seq));
+                wq, wd, act, folded ? y : static_cast<float*>(workspace.out),
+                static_cast<unsigned>(in_dim),
+                static_cast<unsigned>(out_dim), static_cast<unsigned>(seq),
+                folded);
+            if (folded) return cuda::finish_launch();
         } else {
             __choreo_device_q4_0_wgmma_5120<<<grid, 128>>>(
                 wq, wd, act,
@@ -1585,16 +1603,13 @@ cuda::Status linear_triple(const void* weight0, const void* weight1,
     OverlayStream& overlay = overlay_stream();
     if (overlay.stream == nullptr) return cuda::Status::Unsupported;
 
-    // The wq row keeps its unsplit output buffer and the pair its two split8
-    // f16 partial sets; the activation is the caller's tile, so nothing here
-    // stages one.
+    // The wq row's unsplit pipe stores the transposed None-epilogue output into
+    // y0 itself; the pair keeps its two split8 f16 partial sets. The activation
+    // is the caller's tile, so nothing here stages one.
     constexpr int kSplits = 8;
-    const std::size_t out_bytes =
-        static_cast<std::size_t>(out_dim0) * kSplitSeq * sizeof(float);
     const std::size_t partial_bytes = static_cast<std::size_t>(kSplits) *
                                       out_dim1 * kSplitSeq * sizeof(__half);
-    if (!reserve(workspace.out, workspace.out_capacity, out_bytes) ||
-        !reserve(workspace.partials, workspace.partial_capacity,
+    if (!reserve(workspace.partials, workspace.partial_capacity,
                  partial_bytes) ||
         !reserve(workspace.partials_up, workspace.partial_up_capacity,
                  partial_bytes)) {
@@ -1613,10 +1628,9 @@ cuda::Status linear_triple(const void* weight0, const void* weight1,
 
     // The pair only needs the activation tile, so it starts on the overlay
     // stream once the tile's producer (a pre-norm launch on the default
-    // stream) is done. wq and its transpose run on the default stream
-    // underneath the pair's single 256-block packed grid; the combine waits for
-    // the pair's event, which also keeps the partial buffers alive until it has
-    // read them.
+    // stream) is done. wq runs on the default stream underneath the pair's
+    // single 256-block packed grid; the combine waits for the pair's event,
+    // which also keeps the partial buffers alive until it has read them.
     if (cudaEventRecord(overlay.tile_ready, nullptr) != cudaSuccess ||
         cudaStreamWaitEvent(overlay.stream, overlay.tile_ready) != cudaSuccess) {
         return cuda::Status::Error;
@@ -1633,16 +1647,13 @@ cuda::Status linear_triple(const void* weight0, const void* weight1,
         return cuda::Status::Error;
     }
     // The wq row is the 192-block unsplit pipe, one block of which co-resides
-    // with one pair block per SM; its transpose reads the arm-owned output on
-    // the same stream, so it is complete before the combine.
+    // with one pair block per SM. Its folded epilogue writes y0 in
+    // [token, out] order on the same stream, so no transpose pass follows it.
     const dim3 wide_grid((out_dim0 + 63) / 64, (seq + 127) / 128);
     __choreo_device_q4_0_wgmma_5120_pipe<<<wide_grid, 128, kPipeRingShared>>>(
-        wq0, wd0, act, static_cast<float*>(workspace.out),
-        static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim0),
-        static_cast<unsigned>(seq));
-    const dim3 wide_tgrid(seq / 32, out_dim0 / 32);
-    transpose_epilogue_float4_kernel<<<wide_tgrid, dim3(8, 32)>>>(
-        static_cast<const float*>(workspace.out), y0, out_dim0, seq, {});
+        wq0, wd0, act, y0, static_cast<unsigned>(in_dim),
+        static_cast<unsigned>(out_dim0), static_cast<unsigned>(seq),
+        folded_store_route(seq, out_dim0, in_dim, {}));
     if (cudaStreamWaitEvent(nullptr, overlay.pair_done) != cudaSuccess) {
         return cuda::Status::Error;
     }

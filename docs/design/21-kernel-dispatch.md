@@ -457,6 +457,38 @@ struct Key {
   1.02-1.03×、split2@12288 0.93×、wide@12288 0.90×、b3@10240 1.25× 全部按原
   方向通过，六次 standalone 运行与两棵树的 ctest（croqtile 52/52、dev 51/51，
   真实 27B Q4_0）均通过。
+- attention wq 的 unsplit pipe（`q4_0_wgmma_5120_pipe`，12288×5120，192 output
+  block，attention triple 的 default-stream 腿）收掉 kernel 之外最后一处独立
+  epilogue pass：该 artifact 此前把 `mma.store` 的 f32 tile 经 shared 拷到
+  [out_dim, tokens] 的 arm 中间 buffer，再由 `transpose_epilogue_float4_kernel`
+  读一遍、转置并写 y；split 行早已把 transpose + epilogue 折进各自的 combine，
+  只剩这一行还在 kernel 之外转置。post-generation repair 把 staging tile 的
+  行 stride 从 128 改成 129（padded，列方向读因此无 bank conflict；tile 变
+  33024 B，比原 tile 多出的 256 B 落进 wq_s 头部，所以在 tile 写入前补一次
+  block-wide `__syncthreads()`，结束最后一次 dequant apply 对 staged 字节的
+  读），并给 kernel 加默认 `fold = false` 的开关：arm 只对 wq 行（12288×5120、
+  128-token tile、`Epilogue::None`；`dispatch_linear` 的 unsplit 路径与
+  `linear_triple` 的 wq 腿都走它）传 true，此时 16 个线程覆盖一个 token 的 64
+  个 out row（float4），一个 warp 写两段连续 256 B，直接 store 到 caller 的
+  [tokens, out_dim] 输出；transpose pass、它的 launch 与 12.6 MB 往返都消失，
+  其余 epilogue kind 和 shape 保持原 store + transpose。值是同一批 f32 word、
+  同一顺序，因此逐位：`test_croqtile_pipe` 新增的 folded 行对 serial 5120
+  参照按转置读取 bitwise_diff=0（wqkv/wq/gate 三例；12288 例 kernel-only
+  0.143 ms，non-folded 0.142 ms，0.5-1 µs 在噪声内），60-token padded tail
+  仍走原 store 且 bitwise；`test_cuda_linear` 的 fused triple 行 0.166-0.167 ms
+  （two_entries 0.179-0.180 ms），timed 两条路径的 y0 逐字节相同；
+  `test_kernel_plan` 的 wq sentinel 0.00143623 exact、其余 sentinel 不变，
+  128/12288/5120/0 行连续三次 0.147 ms（同 session default 0.505-0.506 ms；
+  plan 记录的 clean croqtile 侧 0.155 ms）。部署 artifact 仍是 REG 168 /
+  SHARED 42000 / LOCAL 0、每 SM 3 block，`test_croqtile_pipe` 的 occupancy
+  断言不变。
+  provenance 头与 .co 头把这条记为 folded transposed store repair，
+  `test_croqtile_pipe` 在源码层钉住 `fold` 参数、129 stride 与 transposed
+  store 片段，并断言发射出的 128 stride 不再出现。部署路由的 nsys 证据：
+  4096-token prefill（prefill_chunk=128，32 个 chunk）窗口里
+  `__choreo_device_q4_0_wgmma_5120_pipe` 512 个实例（32 × 16 层 wq），
+  `transpose_epilogue_float4_kernel` 0 个（clean 树每 chunk 16 个）。两棵树的
+  ctest（croqtile 52/52、dev 51/51，真实 27B Q4_0）均通过。
 - Q4_1 ffn_down 的 4-way split-K f16p pipe（`q4_1_wgmma_17408_split4_f16p_pipe`，
   8 个 Q4_1 MLP down 层的注册行）收掉 sibling 已有的两处 post-generation
   repair。形状侧：该行只在 `in_dim == 17408`、128-token tile（f16 partials 要求

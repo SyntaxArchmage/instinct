@@ -3188,11 +3188,11 @@ void check_q4_triple() {
     compare_seq("tile over x", kFull);
 
     // (h) The fused triple against the two entries it replaces at the full
-    // tile: the wq unsplit pipe and its transpose on the default stream while
-    // the wk/wv pair's two split8 GEMMs run on the arm's overlay stream, then
-    // one paired combine. Both sides run the same kernels over the same tile,
-    // so the fused outputs stay bitwise; the row must clear the plan's 2% bar
-    // before the model's prefill takes it.
+    // tile: the wq unsplit pipe (which now stores y0 transposed itself) on the
+    // default stream while the wk/wv pair's two split8 GEMMs run on the arm's
+    // overlay stream, then one paired combine. Both sides run the same kernels
+    // over the same tile, so the fused outputs stay bitwise; the row must clear
+    // the plan's 2% bar before the model's prefill takes it.
     auto time_calls = [&](auto&& run) {
         for (int warmup = 0; warmup < 2; ++warmup) CHECK(run() == Status::Ok);
         cudaEvent_t start;
@@ -3230,6 +3230,9 @@ void check_q4_triple() {
                 "fused=%.3f ms speedup=%.2fx\n",
                 two_entries_ms, fused_ms, two_entries_ms / fused_ms);
     CHECK(fused_ms < two_entries_ms * 0.98);
+    // Both timed routes end with wq's folded store writing y0 in [token, out]
+    // order, so the two buffers the last runs filled must match byte for byte.
+    compare_seq("fused vs entries", kFull);
 #endif
 }
 
