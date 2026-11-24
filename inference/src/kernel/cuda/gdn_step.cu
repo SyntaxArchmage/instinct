@@ -28,9 +28,10 @@ static_assert(kBlockThreads == kChunks * 32, "block must be kChunks warps");
 constexpr int kCachedCells = 128 / kChunks;
 static_assert(kCachedCells * kChunks >= 128, "cache must cover the 27B key_dim");
 static_assert(kCachedCells == kColumns, "a staged row is one lane wide");
-// One staged chunk: its four k rows followed by its four q rows.
-constexpr int kStageRows = 8;
+// One staged chunk: its four k rows, then four q rows, then four v rows.
+constexpr int kStageRows = 12;
 constexpr int kStageQ = 4;
+constexpr int kStageV = 8;
 
 // One decayed delta-rule cell update; shared by the scan kernels so their
 // arithmetic stays identical (batch-vs-single parity is bitwise).
@@ -224,17 +225,19 @@ __device__ __forceinline__ void scan_pairs(
     }
 }
 
-// Stages one chunk's k/q slice (four k rows then four q rows, kCachedCells
-// floats each) into this warp's private slot with cp.async. Every lane of the
-// warp reads the whole slice, so the copies are warp-uniform: one 128B copy per
-// row, four bytes per lane. The rows are `qk_stride` apart rather than
-// contiguous, and 4-byte copies keep every source address valid for any stride;
-// the copies hold no registers, which is what keeps the occupancy floor where
-// the in-register prefetch would not.
-__device__ __forceinline__ void stage_chunk_async(float* slot, const float* q,
-                                                  const float* k,
-                                                  std::size_t chunk_base,
-                                                  int qk_stride, int lane) {
+// Stages one chunk's k/q/v slice (four k rows, four q rows then four v rows,
+// kCachedCells floats each) into this warp's private slot with cp.async. The
+// k/q rows are read in full by every lane of the warp, so their copies are
+// warp-uniform: one 128B copy per row, four bytes per lane; the v rows are read
+// one column per lane, which is the same 4-byte copy. The rows are
+// `qk_stride`/`v_stride` apart rather than contiguous, and 4-byte copies keep
+// every source address valid for any stride; the copies hold no registers,
+// which is what keeps the occupancy floor where the in-register prefetch would
+// not.
+__device__ __forceinline__ void stage_chunk_async(
+    float* slot, const float* q, const float* k, const float* v,
+    std::size_t chunk_base, std::size_t v_base, int qk_stride, int v_stride,
+    int lane) {
 #pragma unroll
     for (int row = 0; row < 4; ++row) {
         const std::size_t offset =
@@ -243,6 +246,10 @@ __device__ __forceinline__ void stage_chunk_async(float* slot, const float* q,
                                 sizeof(float));
         __pipeline_memcpy_async(slot + (kStageQ + row) * kColumns + lane, q + offset,
                                 sizeof(float));
+        __pipeline_memcpy_async(
+            slot + (kStageV + row) * kColumns + lane,
+            v + v_base + static_cast<std::size_t>(row) * v_stride + lane,
+            sizeof(float));
     }
 }
 
@@ -277,17 +284,23 @@ __device__ __forceinline__ int scan_quads(
     // index 0..3: the per-chunk part of S_t^T q_t.
     __shared__ float outputs[4][kChunks][kColumns];
     // Warp-private double buffer: both passes read the same warp-uniform k/q
-    // rows, so staging the next chunk while this one is consumed takes their
-    // latency off the critical path.
+    // rows and each lane's own v column, so staging the next chunk while this
+    // one is consumed takes their latency off the critical path.
     __shared__ float staged[kChunks][2][kStageRows][kColumns];
     const float scale = 1.0f / sqrtf(static_cast<float>(key_dim));
     if (tokens < 4) return 0;
     // First key cell of the first chunk; a chunk's first row is `qk_stride` per
-    // token beyond it.
+    // token beyond it, and its v rows are `v_stride` apart. The staged v copy
+    // adds the lane's own column back, so its base is the lane-independent one.
     const std::size_t first = row_base * static_cast<std::size_t>(qk_stride) +
                               static_cast<std::size_t>(key_head) * key_dim + begin;
+    const int value_column = column - lane;
+    const std::size_t v_first = row_base * static_cast<std::size_t>(v_stride) +
+                                static_cast<std::size_t>(head) * value_dim +
+                                static_cast<std::size_t>(value_column);
     int t = 0;
-    stage_chunk_async(staged[chunk][0][0], q, k, first, qk_stride, lane);
+    stage_chunk_async(staged[chunk][0][0], q, k, v, first, v_first, qk_stride,
+                      v_stride, lane);
     __pipeline_commit();
     while (t + 4 <= tokens) {
         const std::size_t row = row_base + static_cast<std::size_t>(t);
@@ -297,16 +310,16 @@ __device__ __forceinline__ int scan_quads(
         // exactly one group, and allowing one group in flight therefore
         // completes this chunk's copies and not the next chunk's.
         if (t + 8 <= tokens) {
-            stage_chunk_async(staged[chunk][slot ^ 1][0], q, k,
-                              first + static_cast<std::size_t>(t + 4) * qk_stride,
-                              qk_stride, lane);
+            stage_chunk_async(
+                staged[chunk][slot ^ 1][0], q, k, v,
+                first + static_cast<std::size_t>(t + 4) * qk_stride,
+                v_first + static_cast<std::size_t>(t + 4) * v_stride, qk_stride,
+                v_stride, lane);
         }
         __pipeline_commit();
         __pipeline_wait_prior(1);
         __syncwarp();
         const float* const tile = staged[chunk][slot][0];
-        const std::size_t v0 = row * static_cast<std::size_t>(v_stride) +
-                               static_cast<std::size_t>(head) * value_dim + column;
         const std::size_t head_row = row * heads + head;
         const float d0 = expf(gate[head_row]);
         const float d1 = expf(gate[head_row + heads]);
@@ -345,10 +358,11 @@ __device__ __forceinline__ int scan_quads(
         const float beta1 = beta[head_row + heads];
         const float beta2 = beta[head_row + 2 * heads];
         const float beta3 = beta[head_row + 3 * heads];
-        const float b0 = beta0 * (v[v0] / p1 - sums[0]);
-        const float b1 = beta1 * (v[v0 + v_stride] / p2 - sums[1]);
-        const float b2 = beta2 * (v[v0 + 2 * v_stride] / p3 - sums[2]);
-        const float b3 = beta3 * (v[v0 + 3 * v_stride] / p4 - sums[3]);
+        const float* const vtile = tile + kStageV * kColumns;
+        const float b0 = beta0 * (vtile[lane] / p1 - sums[0]);
+        const float b1 = beta1 * (vtile[kColumns + lane] / p2 - sums[1]);
+        const float b2 = beta2 * (vtile[2 * kColumns + lane] / p3 - sums[2]);
+        const float b3 = beta3 * (vtile[3 * kColumns + lane] / p4 - sums[3]);
         const float g0 = b0;
         const float g1 = b1 - beta1 * sums[4] * g0;
         const float g2 = b2 - beta2 * (sums[5] * g0 + sums[7] * g1);
