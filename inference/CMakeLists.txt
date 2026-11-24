@@ -53,7 +53,8 @@ if(INSTINCT_WITH_CUDA)
   endif()
 
   add_library(instinct_runtime_cuda STATIC src/runtime/cuda/device_buffer.cpp
-                                          src/runtime/cuda/device_matrix.cpp)
+                                          src/runtime/cuda/device_matrix.cpp
+                                          src/runtime/cuda/module_loading.cpp)
   target_include_directories(instinct_runtime_cuda PRIVATE src include)
   target_link_libraries(instinct_runtime_cuda PRIVATE CUDA::cudart instinct_warnings)
 endif()

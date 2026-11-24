@@ -11,6 +11,7 @@
 #include "kernel/cuda/rms_norm.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
+#include "runtime/cuda/module_loading.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -96,6 +97,8 @@ std::optional<DeviceMtpWeights> upload_mtp_weights(const Config& config,
 std::optional<DeviceModel> DeviceModel::load(const loader::GgufModel& model,
                                              const loader::MappedFile& file,
                                              std::string* error) {
+    // The plan arms would otherwise load lazily inside the first timed prefill.
+    runtime::cuda::prefer_eager_module_loading();
     const auto config = parse_config(model, error);
     if (!config) return std::nullopt;
     if (config->nextn_predict_layers > config->block_count) {
