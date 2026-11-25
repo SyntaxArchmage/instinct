@@ -38,14 +38,14 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
 // bucket is bounded on both ends so the extra warps' sustained power stays off
 // the decode that follows a long prefill: at the deployed 128-token chunk the
 // shallow bucket's added split work ends ~5 s into a 32K prompt's ~43 s
-// prefill, the whole split window ends ~37 s in, and the deepest 17 chunks run
-// unsplit as the ~4 s cool tail before the 32K decode.
+// prefill, the whole split window ends ~39 s in, and the deepest 7 chunks run
+// unsplit as the ~2 s cool tail before the 32K decode.
 constexpr int kAttentionPrefillSplitMinKeys = 256;
-// The bucket's upper bound: a 32K prompt's chunks in [16384, 30720) keys are
-// the last split work, and the 4-way split measures 0.81x the unsplit tiled row
-// at these deepest rows too, leaving the 17 deepest chunks on the unsplit
+// The bucket's upper bound: a 32K prompt's chunks in [16384, 32000) keys are
+// the last split work, and the 4-way split measures 0.77x the unsplit tiled row
+// at these deepest rows too, leaving the 7 deepest chunks on the unsplit
 // kernel.
-constexpr int kAttentionPrefillSplitMaxKeys = 30720;
+constexpr int kAttentionPrefillSplitMaxKeys = 32000;
 constexpr int kAttentionPrefillSplits = 4;
 // The routed query width: the deployed prefill chunk (128 tokens). It bounds
 // the row-indexed scratch, and a wider call is not the chunk the rung was

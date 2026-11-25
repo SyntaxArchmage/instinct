@@ -1715,3 +1715,29 @@ changed 在 clean 曲线上方约 1%，所以该 0.09% 的绝对值缺口归因�
 机制。decode 四格均在 baseline 的 99.5% 以上（63.66/75.20/78.16/79.84 t/s），peak
 device bytes 不变；1K/4K/128 prefill 与 decode 的代码路径在 [28672, 30720) 之外的
 输入上与该常量无关，其读数差异为 session 噪声。
+
+**prefill key-split rung 的分级步：30720 → 32000 keys（2026-11-26）**：
+`kAttentionPrefillSplitMaxKeys` 从 30720 提到 32000，32K prompt 的 10 个深 chunk
+（kv_len 30720..31872）改走已有的 4-way key split，最深的 7 个 chunk（32000..32768，
+~1.8 s）继续留在 unsplit tiled kernel 作为 32K decode 前的 cool window，split 窗口在
+~39 s 结束。上一轮全尾路线（bound 32769，iter-71）实测 32K decode -1.65%，本轮按该记录
+预注册的形状分段推进：只把 17 个 tail chunk 中的 10 个加热，留下 7 个 chunk 的 cool
+window。只有 bound 与它所在的 route predicate 改动，split kernel、row-indexed
+partials、fixed-order combine 与 grow-only scratch 都与 bound 无关。机制行
+（`test_cuda_attention`，idle GPU 1，两棵树一致）：**128/32000 直接 split 11593.5 /
+11592.7 vs 同形状 unsplit 14971.2 / 14973.1 µs/call = 0.774x（门 ≤0.90x）**，
+128/31872 现走 split（11542.8 / 11542.9 µs），128/30720 现走 split（11125.5 /
+11130.1 µs）；one-split 输出与 tiled kernel 逐位相同，4-way 的 max_abs 1.84e-5 仍在
+深桶记录的 5e-5 包络内；route pins 为 30719/30720/31872→split、32000/32768→unsplit。
+deployed standard tier（build-cuda-croqtile，verify session，idle GPU 1 首格 40 °C）：
+ctx-32768 prefill median **830.37 t/s vs plan baseline 824.66（+0.69%，reps 849.13/
+830.37/818.48）**，32K decode 63.29 vs 63.17；decode 四格与 128/4096 prefill 均在
+baseline 的 99.5% 以上（78.87/77.33/74.59/63.29 与 2232.40/2035.18），peak device
+bytes 不变。1K prefill 2334.24 比 99.5% 下限低 0.02%（0.56 t/s），其路由与
+[30720, 32000) 无关。同 session 的 clean-vs-changed 4 对 interleaved A/B（clean CLI
+由 668cf42 的 detached worktree 构建）：ctx-32768 prefill 对差 -1.20/+1.60/+0.40/
++0.87%，中位 **+0.63%**；同 pair 的 32K decode 中位 -0.12%（门 ≥-0.5%），1K prefill
+中位 -0.01%（无回归）。exchange rate：10 个 routed chunk 换 +0.63% prefill 与
+-0.12% decode，远优于 iter-71 全尾路线的 +1.35%/-1.65%。replicate session 读
+828.30（+0.44%），32K decode 仍 ≥99.5%；1K/4K 的短格随 session 温度在 ±0.6% 内漂移，
+为 session 噪声而非常量作用域内的回归。
