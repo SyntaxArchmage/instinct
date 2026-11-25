@@ -1,0 +1,530 @@
+{
+  "scope": "Performance diagnosis of existing whole-model prototype; no production source changes, no external same-model speed ranking.",
+  "base_commit": "a9390b19944dc7b778c0c7518596cbe7ccf8d14e",
+  "branch": "research/model-megakernel",
+  "model": {
+    "path": "/home/albert/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf",
+    "sha256": "ede16c7b36e578ca87a8c70e011e4b4633a32c831c0ce76d0f474582384e671d"
+  },
+  "gpu": "index, name, uuid, driver_version\n0, NVIDIA H800 PCIe, GPU-c6114605-2f2c-7a74-a505-c53021985b24, 590.48.01\n1, NVIDIA H800 PCIe, GPU-cd668bc6-90b2-3a31-b90c-872725655f2d, 590.48.01\n",
+  "production_test_binary_sha256": "5b10bffedc8356ced32c4e73184cefb3fcc6a27b9aed900301e13279602add8e",
+  "phase_method": "Instrumented intervals between grid barriers: include compute, imbalance, synchronization. Block0 timestamps, same 160 registers/342 CTAs. Diagnostic, not production latency benchmark.",
+  "phase_summary": [
+    {
+      "batch": 1,
+      "device_phase_ms": 98.95856000000003,
+      "op_ms": {
+        "Embedding": 0.003248,
+        "Norm": 5.50648,
+        "Quantize": 0.573504,
+        "Linear": 91.49808000000003,
+        "Conv": 0.19099200000000002,
+        "Gdn": 0.523776,
+        "Rope": 0.088,
+        "Cache": 0.037136,
+        "Attention": 0.537344
+      },
+      "linear_phase_percent": 92.46100589984333,
+      "linear_types_ms": {
+        "2": 79.23555200000004,
+        "0": 2.1453279999999997,
+        "13": 4.7668800000000005,
+        "3": 2.6429919999999996,
+        "14": 2.707328
+      },
+      "samples": [
+        "phase-4.csv",
+        "phase-7.csv"
+      ]
+    },
+    {
+      "batch": 2,
+      "device_phase_ms": 113.57884799999997,
+      "op_ms": {
+        "Embedding": 0.003168,
+        "Norm": 5.225167999999997,
+        "Quantize": 0.586576,
+        "Linear": 106.08489599999997,
+        "Conv": 0.19793599999999995,
+        "Gdn": 0.7722240000000001,
+        "Rope": 0.08576000000000003,
+        "Cache": 0.039712,
+        "Attention": 0.5834079999999999
+      },
+      "linear_phase_percent": 93.40198273537693,
+      "linear_types_ms": {
+        "2": 85.086,
+        "0": 2.5548800000000007,
+        "13": 12.589120000000001,
+        "3": 2.7105759999999997,
+        "14": 3.1443199999999996
+      },
+      "samples": [
+        "phase-12.csv",
+        "phase-15.csv"
+      ]
+    },
+    {
+      "batch": 4,
+      "device_phase_ms": 198.85539199999997,
+      "op_ms": {
+        "Embedding": 0.003232,
+        "Norm": 5.049920000000002,
+        "Quantize": 0.6589600000000001,
+        "Linear": 191.140944,
+        "Conv": 0.20380799999999993,
+        "Gdn": 1.0419039999999997,
+        "Rope": 0.09096000000000001,
+        "Cache": 0.039728,
+        "Attention": 0.625936
+      },
+      "linear_phase_percent": 96.12057388919081,
+      "linear_types_ms": {
+        "2": 153.25500799999998,
+        "0": 5.010575999999999,
+        "13": 17.1676,
+        "3": 4.7802880000000005,
+        "14": 10.927472
+      },
+      "samples": [
+        "phase-20.csv",
+        "phase-23.csv"
+      ]
+    },
+    {
+      "batch": 8,
+      "device_phase_ms": 368.1766399999999,
+      "op_ms": {
+        "Embedding": 0.003312,
+        "Norm": 5.007968,
+        "Quantize": 0.8336960000000001,
+        "Linear": 359.6569599999999,
+        "Conv": 0.278528,
+        "Gdn": 1.6258879999999998,
+        "Rope": 0.09273600000000003,
+        "Cache": 0.04025599999999999,
+        "Attention": 0.637296
+      },
+      "linear_phase_percent": 97.68598029467594,
+      "linear_types_ms": {
+        "2": 293.1401280000001,
+        "0": 5.419151999999999,
+        "13": 29.921647999999994,
+        "3": 9.345711999999999,
+        "14": 21.83032
+      },
+      "samples": [
+        "phase-28.csv",
+        "phase-31.csv"
+      ]
+    },
+    {
+      "batch": 16,
+      "device_phase_ms": 693.6863040000001,
+      "op_ms": {
+        "Embedding": 0.003936,
+        "Norm": 4.759168000000001,
+        "Quantize": 1.1150559999999998,
+        "Linear": 683.036768,
+        "Conv": 0.44041600000000003,
+        "Gdn": 3.112496,
+        "Rope": 0.09329599999999999,
+        "Cache": 0.042752,
+        "Attention": 1.0824159999999998
+      },
+      "linear_phase_percent": 98.46479079396671,
+      "linear_types_ms": {
+        "2": 564.5858880000001,
+        "0": 5.441872,
+        "13": 51.83481599999999,
+        "3": 17.685952,
+        "14": 43.48824
+      },
+      "samples": [
+        "phase-36.csv",
+        "phase-39.csv"
+      ]
+    }
+  ],
+  "phase_validation": "Same 160 registers/thread and 342 CTAs; B1/2/4/8/16 x 3 teacher-forced steps plus fused argmax passed existing test, separate/reuse bitwise.",
+  "ncu": {
+    "binary": "var/research/model-megakernel/build/inference/test_cuda_megakernel",
+    "environment": {
+      "CUDA_VISIBLE_DEVICES": "0",
+      "INSTINCT_TEST_MODEL": "/home/albert/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf",
+      "INSTINCT_MEGAKERNEL_MAX_BATCH": "1",
+      "INSTINCT_MEGAKERNEL_STEPS": "1"
+    },
+    "common_options": [
+      "--target-processes",
+      "all",
+      "--kernel-name-base",
+      "demangled",
+      "--kernel-name",
+      "regex:persistent_decode",
+      "--launch-skip",
+      "2",
+      "--launch-count",
+      "1",
+      "--clock-control",
+      "none",
+      "--cache-control",
+      "none"
+    ],
+    "detail_options": [
+      "--set",
+      "detailed"
+    ],
+    "stall_options": [
+      "--section",
+      "SchedulerStats",
+      "--section",
+      "WarpStateStats",
+      "--section",
+      "InstructionStats",
+      "--section",
+      "SpeedOfLight"
+    ],
+    "profiled_kernel": "B1 separate, original uninstrumented persistent_decode",
+    "metrics": {
+      "device_duration_ms_detail": 99.23,
+      "device_duration_ms_stalls": 99.02,
+      "registers_per_thread": 160,
+      "achieved_occupancy_pct": 18.75,
+      "active_warps_per_sm": 12,
+      "register_cta_limit": 3,
+      "shared_cta_limit": 7,
+      "dram_gb_s": 155.56,
+      "dram_pct_of_peak": 7.63,
+      "scheduler_no_eligible_pct": 74.71,
+      "eligible_warps_per_scheduler": 0.31,
+      "long_scoreboard_fraction_of_warp_issue_interval_pct": 57.1,
+      "local_memory_spilling_requests": 0,
+      "driver_shared_per_block_bytes": 1024,
+      "static_shared_per_block_bytes": 0,
+      "dynamic_shared_per_block_bytes": 18048
+    },
+    "limitations": [
+      "Metrics collected by replay; clocks not fixed, not a serving performance run.",
+      "Stall ratios are not removable wall-time fractions.",
+      "Profiled original test still passed."
+    ]
+  },
+  "interpretation": [
+    "Linear phases dominate: 92.46% at B1 and 98.46% at B16; intervals include work and boundary wait.",
+    "Generic f32 unpack/dot replaces optimized packed-int8 dp4a tiles; batch tile limited to four.",
+    "Register reservation limits all phases; resource pressure does not mean spills were observed.",
+    "Full-grid barriers and global intermediates remain; intrinsic barrier cost not isolated.",
+    "Arena A/B only changes three operator scratch regions; linear does not consume shared scratch.",
+    "External implementations already use model-level execution, shared reuse, specialized math and resource-aware scheduling."
+  ],
+  "external_source_snapshots": [
+    {
+      "path": "/home/albert/.codex/worktrees/3a80/instinct/var/research/megakernel/sources/HazyResearch__Megakernels/Megakernels-HEAD/include/config.cuh",
+      "bytes": 3531,
+      "sha256": "370b5d4a5c54cd3a2e8283e7edd8f612e0e245e14888912f51ccfff8f75550d9"
+    },
+    {
+      "path": "/home/albert/.codex/worktrees/3a80/instinct/var/research/megakernel/sources/HazyResearch__Megakernels/Megakernels-HEAD/include/controller/page_allocator.cuh",
+      "bytes": 2911,
+      "sha256": "92c92d97988088cf260d99b8a6478e35a570e3c01bb3c70418e4586f5718f267"
+    },
+    {
+      "path": "/home/albert/.codex/worktrees/3a80/instinct/var/research/megakernel/sources/HazyResearch__Megakernels/Megakernels-HEAD/megakernels/demos/throughput/scheduler.py",
+      "bytes": 11957,
+      "sha256": "de666425615f117288aa32c1d6a3fca167430b201c9db27bae3a7c7103d43510"
+    },
+    {
+      "path": "/home/albert/.codex/worktrees/3a80/instinct/var/research/megakernel/sources/cohere-ai__cohere-megakernel/cohere-megakernel-HEAD/src/decode/megakernel.cuh",
+      "bytes": 144593,
+      "sha256": "a9ae96ccccd9459f1cc39643cc91369cace56b84e74fd2d946750b5a1fe568f8"
+    },
+    {
+      "path": "/home/albert/.codex/worktrees/3a80/instinct/var/research/megakernel/sources/dangxingyu__megakernel-zoo/megakernel-zoo-HEAD/engines/qwen3.8-27b_b200/offline-a/engine/mk.cu",
+      "bytes": 201725,
+      "sha256": "f095e2ec3bfaf1fdc1e1d19f0c82f3aa85aabf5d37275bbccd62edc191073f01"
+    },
+    {
+      "path": "/home/albert/.codex/worktrees/3a80/instinct/var/research/megakernel/sources/dangxingyu__megakernel-zoo/megakernel-zoo-HEAD/engines/qwen3.8-27b_b200/offline-a/engine/api.py",
+      "bytes": 70153,
+      "sha256": "c475ebe9f2506b36ed1fc58ddb0f7ab8a67cd4fb8006158d856ec20f4b611877"
+    },
+    {
+      "path": "/home/albert/.codex/worktrees/3a80/instinct/var/research/megakernel/sources/mirage-project__mirage/mirage-HEAD/README.md",
+      "bytes": 6800,
+      "sha256": "ad75311eb22b3ae833c4e108f4ccb51dab00f8d45e5b5044d9d0b16f0c6a978e"
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-12.csv",
+      "bytes": 45228,
+      "sha256": "059df6cc3fca19eb01dc25a5b75135567a2bf289dc2bb88ec542e51229a0d349"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-23.csv",
+      "bytes": 45534,
+      "sha256": "1c2bdca5fa78767d8e8383e0f8dca4776fb9efa00904b95710e55f1108991149"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-13.csv",
+      "bytes": 45228,
+      "sha256": "344c8d6f821c1946f0489e462a8000f6e61dbc017481fd4818a3aca9e5bd4ee3"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-32.csv",
+      "bytes": 45874,
+      "sha256": "d1bf4eaf2afffc308ebce0a8132dbfbd0e5119635b2b172acf0ae96978a978a1"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-18.csv",
+      "bytes": 45534,
+      "sha256": "1d580caf77924d7892628120255fdd8e5bfb17ff3f4a9f289b40271222fe83f0"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-2.csv",
+      "bytes": 45105,
+      "sha256": "2552e53c943ec2e313d56bfb54d5d325068cabfb8ce964734124c472c217eeb7"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-16.csv",
+      "bytes": 45228,
+      "sha256": "fd9a6dbd54a0db5bdbf4b4cca92c23cfa20698cb2d712385107aeba0e9658ba1"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-24.csv",
+      "bytes": 45534,
+      "sha256": "9f0bd36db0f84a4f144d0e8b423ae39357d5f4859f9bcc8a859b313b5a50d5b1"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-9.csv",
+      "bytes": 45143,
+      "sha256": "37b332b4f25760873b1ddeb2549e5d311995fe41679b3e0bc0b35cfc6af277e4"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-31.csv",
+      "bytes": 45874,
+      "sha256": "f254afa80866c3443fa8d07734434720c720fb489c62436d4a1e0b8c91094747"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-15.csv",
+      "bytes": 45228,
+      "sha256": "3ebce184f276df0dc51b99dffb130b65096559b0f059fe55e8c16c1b2c68681f"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-22.csv",
+      "bytes": 45534,
+      "sha256": "2ddc8e6f3c63eb4f764f35eb06d59efcb410fb268a4883f8f39a20c5fde6eb75"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-19.csv",
+      "bytes": 45534,
+      "sha256": "aa3f75f16709b96b905d61523adf994855abf1850bb00f75acd2a1af5c670503"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-7.csv",
+      "bytes": 45108,
+      "sha256": "1ee5dc8cff8832f90fdd2c6ea19899439bf1ad06ce0e9e54138118714ad1a6ea"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-1.csv",
+      "bytes": 137,
+      "sha256": "b5e00bdcde8aa78cf3ec4b614f957660009dc24e15f9e58b4d06bb2f50af161d"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-8.csv",
+      "bytes": 45102,
+      "sha256": "2e185c88d85de81a5b0fba45bd807d4032900b5851faea026aaa0dc4de2971eb"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-26.csv",
+      "bytes": 45871,
+      "sha256": "8dfbb93f0a428c858c1d77147d941c0a8e2f8b6a0cd58f27831df6f905cd0df9"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-29.csv",
+      "bytes": 45872,
+      "sha256": "2cc2669fd9e5a8f6db4fe1daafc63c2ab91acf57670f1f734ff775427dcfab1c"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-14.csv",
+      "bytes": 45228,
+      "sha256": "0ffad5fc1e79464b6aaf36b816ea92788eca19591e559a6654281cd8845882e7"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-17.csv",
+      "bytes": 45266,
+      "sha256": "eb7303024d9fa1cdcb87b8dab04c3f9e03a78343e4868bd5e291055b79758935"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-0.csv",
+      "bytes": 137,
+      "sha256": "dbbb1a2a6870a659e0425d8599bf8fbea5e4008c3ad716ae2954956b9e013104"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-21.csv",
+      "bytes": 45534,
+      "sha256": "9a157cadd076bb7d19796bf56ca6bec9cbe5fab05be661b1645a54662fcbbf4c"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-41.csv",
+      "bytes": 46984,
+      "sha256": "369eb86a165faca402cd3de1603b9d07e779516afcb235a55d83fadaefc480aa"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-36.csv",
+      "bytes": 46945,
+      "sha256": "604b7f9645a7b223ad3193585b8fb6d9ce8d6a18e8e83ab2224cce524a00734a"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-20.csv",
+      "bytes": 45534,
+      "sha256": "93d8f22102dcafecec8619c5a393072941c5d5f994726ec97e8a5bed05d0824c"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-4.csv",
+      "bytes": 45105,
+      "sha256": "94e630dc30acddf1ea0eb1945c515da7f249e1c47be2201e045525be639fdb2e"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-5.csv",
+      "bytes": 45100,
+      "sha256": "f23c99b71d8aa89173ffc71ff0fb382c8d88f4d07a6dc10c3d4721fa8802247f"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-35.csv",
+      "bytes": 46945,
+      "sha256": "6ceb29727b9d5a60345d53d3a178ef63224429efbeac1f90d091429f6e5e81a0"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-11.csv",
+      "bytes": 45228,
+      "sha256": "f7f344b4a59b0a6397557d8c73aecace05dba3be5909e50e09f83f2ce7a0288a"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-40.csv",
+      "bytes": 46945,
+      "sha256": "3411c865583db097092f79f4ed074feb5f77244c7cc1847badf667349dc8f3eb"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-39.csv",
+      "bytes": 46946,
+      "sha256": "41be022f675ab62b73066e029c3cd5591987615fce7148d7a387295e572b0448"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-30.csv",
+      "bytes": 45872,
+      "sha256": "45078774d2747f2a46423035a7d1572bcd68b43f08373f8297801f2ad4857f9d"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-27.csv",
+      "bytes": 45871,
+      "sha256": "d7bf37add1b61981f1f7b4d9ec5476436e5cc27406718219919b88220ef9b02c"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-3.csv",
+      "bytes": 45104,
+      "sha256": "ac4646b8eabfbffb7514401aeead78209aa5d220de5d99f8b36834d81b1371b5"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-10.csv",
+      "bytes": 45228,
+      "sha256": "27573aed0f818894e978cd2dbd18015d47649262bc91f0be956e5f538dc8eba9"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-38.csv",
+      "bytes": 46945,
+      "sha256": "791f45a68e127b3f9987eb62122f736f3520f9cbe612425e0f662cbd56e06ddc"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-33.csv",
+      "bytes": 45914,
+      "sha256": "9b8d3b50cf847a58eac2336139b9d8fe6a00f366eedc873dee6cb77f697c34e6"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-28.csv",
+      "bytes": 45872,
+      "sha256": "e7f15130603037a6f58caddea3089d77ff2d7c857484babea131d0a581cf1ea6"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-37.csv",
+      "bytes": 46945,
+      "sha256": "88d80c3b10ceea963e1c75596f92742855eebf655ed74d39d8c4056524e6fbb6"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-34.csv",
+      "bytes": 46945,
+      "sha256": "52e6738ae1c320c7c8e4b13cf4739ccd4f016ca4a252248e6838dc52a6807be8"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-25.csv",
+      "bytes": 45572,
+      "sha256": "b31a4c5c542b49c95e6183dcca157379241a9f91b3f385efa43efea1110de020"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/phase-6.csv",
+      "bytes": 45111,
+      "sha256": "2dcc65f8c44624d8fe57697cd19c374109c7a8c555c50ae2bf633a503f84474d"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/test.log",
+      "bytes": 2722,
+      "sha256": "ae86a8792a75f95924e9de61803db87a088b36514fcbb684bb674ae7d04db84c"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/phase-diagnostic/summary.json",
+      "bytes": 27720,
+      "sha256": "6aba11a26efc8f11a8cdc1fef8699e0ec12755605451abb8ed8796b1346cd5cd"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/diagnostic-detailed.log",
+      "bytes": 1413,
+      "sha256": "8ff2b303c481b6245a088626d6679a8b9b195c789fab06c5bfcae6c9c219bb6d"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/diagnostic-detailed.txt",
+      "bytes": 10133,
+      "sha256": "31bef49b96355db6f3da9aea35322ccaf93da9c70ec1af1305866c92b16b917e"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/diagnostic-detailed.ncu-rep",
+      "bytes": 4517306,
+      "sha256": "13134a32d4ac2dc2667ddea10df94596c44881c115c2c92441d003ce935dc773"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/diagnostic-stalls.log",
+      "bytes": 1111,
+      "sha256": "267b2ba230682354ba49cfd94cd1a8f37772e1d56a3970a015dab986edffda72"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/diagnostic-stalls.txt",
+      "bytes": 6931,
+      "sha256": "acb8b69550c27954951e1d6f8cb5d1cfa4d34eff68d055a9f2c52700faa305b9"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/diagnostic-stalls.ncu-rep",
+      "bytes": 750432,
+      "sha256": "240de257f0fbaf5125081df45c4987413de2a9b2ff6eafd823a4e7c4238ffdba"
+    },
+    {
+      "path": "var/research/model-megakernel/diagnostic/manifest.json",
+      "bytes": 2313,
+      "sha256": "f0cedcf6d8cec1f7647a93d5c7dd8e54617c156ed7b240b9dc161689690afa27"
+    },
+    {
+      "path": "var/research/model-megakernel/diagnostic/phase-profile.cu",
+      "bytes": 19877,
+      "sha256": "469af1fa8746d9f01e97ca2340e9c4bf23327ff3ee5f99ad30930a2ca42ea961"
+    },
+    {
+      "path": "var/research/model-megakernel/diagnostic/build.log",
+      "bytes": 6123,
+      "sha256": "09da999a8cf826a16b1d36c9a779efcb5ccf379578d9445dc48f946d9a33a92f"
+    },
+    {
+      "path": "var/research/model-megakernel/diagnostic/test_cuda_megakernel_profile",
+      "bytes": 8452264,
+      "sha256": "075b9bda0211ecf41af30fbfcb85cad7f256fb9f6ef179904cf4c42de2e76d39"
+    }
+  ]
+}

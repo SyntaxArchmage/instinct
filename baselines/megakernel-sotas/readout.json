@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "status": "historical-superseded",
+  "superseded_by": "preparation-readout.json",
+  "historical_note": "This preserves the earlier partial preparation evidence. Build-only and missing-runtime statements below describe that earlier snapshot; use preparation-readout.json and performance-readout.json for the completed preparation and current workflow.",
+  "recorded_utc": "2026-11-25T06:43:50.677216+00:00",
+  "scope": "Baseline preparation and Piano workflow delivery; no new Instinct kernel optimization or real RSI campaign in this task.",
+  "source_lock": {
+    "path": "baselines/megakernel-sotas/sources.lock.json",
+    "sha256": "2ba2121dce99f30a3d6ca0ac152e1517bfd5b79549022c10a7e4d521902281e0"
+  },
+  "case": {
+    "path": "baselines/megakernel-sotas/case-qwen27b-q4_0.json",
+    "sha256": "74fc0101d4bf646980a4a193522404f3e9fc5fd76603f0b10cbe68b312e85db6"
+  },
+  "sources": [
+    {
+      "id": "hazy",
+      "repository": "https://github.com/HazyResearch/Megakernels",
+      "commit": "7309cec801537b61fea3b50d7dfe454a6cde578e",
+      "license": "MIT",
+      "git_status": "",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "c95c87efc27efcef62a9028dd1861facd30ed55f7193adad14b16bbde5b627f3"
+        }
+      ],
+      "submodules": "-664c108d16f12707a73d3072ab525f26fb2b4f62 ThunderKittens"
+    },
+    {
+      "id": "cohere",
+      "repository": "https://github.com/cohere-ai/cohere-megakernel",
+      "commit": "67d0b9ca22ea3652796b715d1d1863459e0e2c3c",
+      "license": "Apache-2.0",
+      "git_status": "",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "3ec5b0c5e70be5369f8c1139329886797930a2f32ce883bd2fc28379ee4364a8"
+        }
+      ],
+      "submodules": "-0a3ce9a949fb520ba10cda09cb5ffad7f6a1cc0a ext/ThunderKittens\n-e889bcecf39ef6c4cb1b21fb59a97939b3555623 ext/nanobind"
+    },
+    {
+      "id": "mirage",
+      "repository": "https://github.com/mirage-project/mirage",
+      "commit": "ed771bda1b1143e660eb36d0f82e6e24e9df7b9c",
+      "license": "Apache-2.0",
+      "git_status": "",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ],
+      "submodules": "-f3fde58372d33e9a5650ba7b80fc48b3b49d40c8 deps/cutlass\n-8c391e04fe4195d8be862c97f38cfe10e2a3472e deps/json\n-f9176fb4b72156bb8ceca7ebe1b817d9e87baf85 deps/z3"
+    },
+    {
+      "id": "zoo",
+      "repository": "https://github.com/dangxingyu/megakernel-zoo",
+      "commit": "95e315c808a7d935c10ef924a8fc0d901bfc3b89",
+      "license": "Apache-2.0",
+      "git_status": "",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        }
+      ],
+      "submodules": ""
+    },
+    {
+      "id": "pdl",
+      "repository": "https://github.com/tie-pilot-qxw/pdl-megakernel-reconstruction",
+      "commit": "8664720072fefb62cc3a097c9c5bba8c936294c5",
+      "license": "MIT",
+      "git_status": "",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "12e61a0374b958b0f45b0e3198c3035eba34c2b02db043ab504416f52801cd1b"
+        }
+      ],
+      "submodules": "-664c108d16f12707a73d3072ab525f26fb2b4f62 ThunderKittens"
+    },
+    {
+      "id": "thunderkittens",
+      "repository": "https://github.com/HazyResearch/ThunderKittens",
+      "commit": "664c108d16f12707a73d3072ab525f26fb2b4f62",
+      "license": "MIT",
+      "git_status": "",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "0f7b4b87d5790cdaf16f97fc7e98d7481a80f06c8f7b07b7677eb4d38e6fe0e4"
+        }
+      ],
+      "submodules": ""
+    }
+  ],
+  "checks": {
+    "pdl": {
+      "status": "native-synthetic",
+      "model": "BF16 synthetic Llama1B, 16 layers, B1",
+      "contexts": [
+        32,
+        128
+      ],
+      "checked_variants": [
+        {
+          "context": 32,
+          "variant": "torch_graph",
+          "correct": true
+        },
+        {
+          "context": 32,
+          "variant": "mk_kernel",
+          "correct": true
+        },
+        {
+          "context": 32,
+          "variant": "mk_graph",
+          "correct": true
+        },
+        {
+          "context": 32,
+          "variant": "mk_sched_wave",
+          "correct": true
+        },
+        {
+          "context": 128,
+          "variant": "torch_graph",
+          "correct": true
+        },
+        {
+          "context": 128,
+          "variant": "mk_kernel",
+          "correct": true
+        },
+        {
+          "context": 128,
+          "variant": "mk_graph",
+          "correct": true
+        },
+        {
+          "context": 128,
+          "variant": "mk_sched_wave",
+          "correct": true
+        }
+      ],
+      "binary_sha256": "953724eed5f14218e74e53250e8e6b9a94aea0cc0b356b9c33462bb5058ff7ee",
+      "source_commit": "8664720072fefb62cc3a097c9c5bba8c936294c5",
+      "provenance_note": "Raw harness repo_commit resolves the enclosing Instinct tree because the build copy has no .git; use source_commit and sources.lock.json for donor identity. mk_layers_16 rows have no independent correctness flag and are not accepted checks.",
+      "performance_gate_passed": false
+    },
+    "zoo": {
+      "status": "build-only",
+      "sm_architecture": 90,
+      "cuda_init_passed": true,
+      "model_executed": false
+    },
+    "instinct": {
+      "status": "matched-correctness-smoke",
+      "batches_tested": [
+        1,
+        2,
+        4
+      ],
+      "steps": 3,
+      "final_runner_recheck_batches": [
+        1
+      ],
+      "separate_reuse_bitwise": true,
+      "performance_gate_passed": false
+    },
+    "external_matched": {
+      "status": "needs-port",
+      "executed_count": 0,
+      "blockers_manifest": "sources.lock.json",
+      "porting_guide": "PORTING.md"
+    },
+    "piano": {
+      "root": "/home/albert/workspace/piano",
+      "workflow": "recipes/workflows/instinct-megakernel-rsi.yml",
+      "unit_tests_passed": 7,
+      "worker_skills_validated": 6,
+      "typecheck_passed": true,
+      "targeted_eslint_passed": true,
+      "dry_run_passed": true,
+      "real_campaign_launched": false
+    }
+  },
+  "evidence": [
+    {
+      "path": "var/research/model-megakernel/baselines/source-audit-final/result.json",
+      "sha256": "f251d24e27d7c9e525eadfe1453034c5145c65bf48b321d463bd39312f13e142"
+    },
+    {
+      "path": "var/research/model-megakernel/baselines/native-pdl-build/result.json",
+      "sha256": "b62ccd9bb33c3f46386e24787ccd7aed4635313ebc679959007f693bfa5aa8c9"
+    },
+    {
+      "path": "var/research/model-megakernel/baselines/native-pdl-verified/result.json",
+      "sha256": "0e533768446f905e8512ba9b476fce9018d8f65ae6b83a8ea6dfee68b5fe642d"
+    },
+    {
+      "path": "var/research/model-megakernel/baselines/native-pdl-verified/pdl.jsonl",
+      "sha256": "dfa35e4890add753936b3b33a6d18791d5dd2d3899404ae44fafb342d74059ea"
+    },
+    {
+      "path": "var/research/model-megakernel/baselines/native-zoo-build/result.json",
+      "sha256": "080d3af2003bd7a0965a26139dcaf67232cdd2e876e2699be02a1715e2ed90f6"
+    },
+    {
+      "path": "var/research/model-megakernel/baselines/native-zoo-init/result.json",
+      "sha256": "409bb2432028c5a24cbc34a9d90d7620fcb537002c1c48e9d62d0e501904bf30"
+    },
+    {
+      "path": "var/research/model-megakernel/baselines/matched-external-status/result.json",
+      "sha256": "e939c3dc9d71ab63e09cb160d4a5cc4a29b3e6486a3c91f8871f5d430d7515de"
+    },
+    {
+      "path": "var/research/model-megakernel/baselines/sotas-common-case-smoke/result.json",
+      "sha256": "1631f4f34b082e430b913fed97e4643ee948b9788b44ce671d0abc756c9fb4f9"
+    },
+    {
+      "path": "var/research/model-megakernel/baselines/sotas-final-common-case/result.json",
+      "sha256": "77866d94d75c75ac0ebb3149b50d9d96e6a118fc39366cb339cd0ee684531107"
+    },
+    {
+      "path": "var/research/model-megakernel/baselines/piano-dry-run.json",
+      "sha256": "35037afbd020fab0955e21c967e5ea8e062cc21b3b0de710d3a355032e5ea5a2"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/sotas-common-case-smoke/results.json",
+      "sha256": "a70fb4c7309231eca992a72cc747a581abdbb88d9eb613e74b600ce8ca21a8fa"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/sotas-final-common-case/results.json",
+      "sha256": "ed438ac6afce84dfdb8a53642b01fa20d26e7fb88e796352fa80469739362ab2"
+    }
+  ],
+  "pdl_build_adaptations": [
+    {
+      "path": "var/research/model-megakernel/baselines/pdl-build-source/demos/low-latency-llama/llama.cuh",
+      "sha256": "5b221152140ac53d30dca3be0497c6c8a26da8f8ff0dcfac730c8b5137f345d7"
+    },
+    {
+      "path": "var/research/model-megakernel/baselines/pdl-build-source/megakernels/demos/latency/scheduler.py",
+      "sha256": "61c769dde68a71157b8da4f794f831dc02e2fc29e0f7f044c8774be714f88ef7"
+    }
+  ],
+  "limitations": [
+    "No external implementation yet runs the exact hybrid Qwen27B GGUF Q4_0 case.",
+    "Cohere and Mirage native runtimes are not built; prerequisites and ports are documented.",
+    "zoo CUDA initialization is not model execution.",
+    "PDL native smoke uses one trial with five timing iterations; no SOTA or serving comparison.",
+    "Raw artifacts are local and ignored; this readout preserves their identities.",
+    "Sources are pinned independent ignored checkouts; submodules may remain uninitialized."
+  ]
+}

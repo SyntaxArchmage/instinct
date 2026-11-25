@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "scope": "The four model-level baselines discussed, plus PDL reproduction and ThunderKittens dependency. Not an exhaustive industry census.",
+  "sources": [
+    {
+      "id": "hazy",
+      "repository": "https://github.com/HazyResearch/Megakernels",
+      "commit": "7309cec801537b61fea3b50d7dfe454a6cde578e",
+      "license": "MIT",
+      "purpose": "Model-level VM; shared page allocator, roles, task DAG.",
+      "matched_case_status": "needs-port",
+      "matched_case_blockers": [
+        "Llama-specific BF16 composition; missing Qwen hybrid GDN and GGUF Q4_0 adapter."
+      ]
+    },
+    {
+      "id": "cohere",
+      "repository": "https://github.com/cohere-ai/cohere-megakernel",
+      "commit": "67d0b9ca22ea3652796b715d1d1863459e0e2c3c",
+      "license": "Apache-2.0",
+      "purpose": "WGMMA/TMA; dependency counters; role-specific registers; native serving.",
+      "matched_case_status": "needs-port",
+      "matched_case_blockers": [
+        "North Mini Code BF16/MoE schedule; no Qwen hybrid GDN or GGUF Q4_0 loader."
+      ]
+    },
+    {
+      "id": "mirage",
+      "repository": "https://github.com/mirage-project/mirage",
+      "commit": "ed771bda1b1143e660eb36d0f82e6e24e9df7b9c",
+      "license": "Apache-2.0",
+      "purpose": "Persistent task-graph compiler/runtime with workers and schedulers.",
+      "matched_case_status": "needs-port",
+      "matched_case_blockers": [
+        "Qwen demos are not the Qwen3.8-27B hybrid GDN + GGUF Q4_0 case."
+      ]
+    },
+    {
+      "id": "zoo",
+      "repository": "https://github.com/dangxingyu/megakernel-zoo",
+      "commit": "95e315c808a7d935c10ef924a8fc0d901bfc3b89",
+      "license": "Apache-2.0",
+      "purpose": "Qwen27B model-level engine; MMA layouts, weight streaming, shared/L1 balance.",
+      "matched_case_status": "needs-port",
+      "matched_case_blockers": [
+        "Native Qwen27B Track A loads HF safetensors/BF16; exact GGUF Q4_0 activation semantics need an adapter.",
+        "B200 release, capacity B8/context2048; H800 kernel launch requires correctness validation."
+      ]
+    },
+    {
+      "id": "pdl",
+      "repository": "https://github.com/tie-pilot-qxw/pdl-megakernel-reconstruction",
+      "commit": "8664720072fefb62cc3a097c9c5bba8c936294c5",
+      "license": "MIT",
+      "purpose": "Runnable Hazy original persistent VM reconstruction and native synthetic diagnostic.",
+      "matched_case_status": "needs-port",
+      "matched_case_blockers": [
+        "Native diagnostic is synthetic Llama1B, not Qwen27B."
+      ]
+    },
+    {
+      "id": "thunderkittens",
+      "repository": "https://github.com/HazyResearch/ThunderKittens",
+      "commit": "664c108d16f12707a73d3072ab525f26fb2b4f62",
+      "license": "MIT",
+      "purpose": "Pinned tile primitives used by the Hazy reproduction.",
+      "matched_case_status": "needs-port",
+      "matched_case_blockers": [
+        "Dependency, not a model-level baseline."
+      ]
+    }
+  ]
+}

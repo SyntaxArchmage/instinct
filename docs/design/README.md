@@ -28,6 +28,8 @@
 | [19-perf-readout.md](19-perf-readout.md) | performance readout：versioned suite、committed baseline、gate 与 RSI 可验证 metric | analysis |
 | [20-serving-ceiling.md](20-serving-ceiling.md) | 个人单卡 compact model serving 天花板：batching/prefill/KV 优先，whole-model megakernel 仅作 Tier B last mile | decided |
 | [21-kernel-dispatch.md](21-kernel-dispatch.md) | kernel plan：按 (op, dtype, shape) 选择 CroqTile/手写 CUDA 实现；实测表 + perf 校验 | decided |
+| [23-model-megakernel-dispatch.md](23-model-megakernel-dispatch.md) | Qwen27B opt-in whole-model persistent decode、shared arena reuse、真实 B1–64 验证与初始性能 | analysis |
+| [24-megakernel-baseline-preparation.md](24-megakernel-baseline-preparation.md) | 外部 baselines 一次性准备、source location 例外、固定 case 与 Piano 核心性能循环边界 | decided |
 
 ## Open questions
 
@@ -67,3 +69,5 @@
   还是 5090 32 GB）、KV 精度/SLO 与 Tier B 的 ROI gate（见 20）？
 - kernel plan 的 CroqTile 依赖头 vendored vs 外部 checkout、激活 dequant 位置、
   arm workspace 归属、表生成方式，以及 generated `.cu` 对 I6 的例外校验（见 21）？
+- Model-level Mega kernel 的 optimized linear 保留、register specialization、tile-level
+  scheduling、plan caching 与长 context/quality/SLO 验证（见 23）？

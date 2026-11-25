@@ -1,0 +1,805 @@
+{
+  "scope": "Native Instinct whole-model decode prototype and shared arena ablation; not a production acceleration",
+  "base_commit": "a9390b19944dc7b778c0c7518596cbe7ccf8d14e",
+  "branch": "research/model-megakernel",
+  "started_utc": "2026-11-25T04:10:27Z",
+  "gpu": "index, name, uuid, driver_version\n0, NVIDIA H800 PCIe, GPU-c6114605-2f2c-7a74-a505-c53021985b24, 590.48.01\n1, NVIDIA H800 PCIe, GPU-cd668bc6-90b2-3a31-b90c-872725655f2d, 590.48.01\n",
+  "model": {
+    "path": "/home/albert/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf",
+    "sha256": "ede16c7b36e578ca87a8c70e011e4b4633a32c831c0ce76d0f474582384e671d"
+  },
+  "implementation": {
+    "external_megakernel_dependency": false,
+    "main_layers": 64,
+    "gdn_layers": 48,
+    "attention_layers": 16,
+    "dispatch": [
+      "conventional",
+      "megakernel",
+      "megakernel-reuse"
+    ],
+    "default": "conventional",
+    "environment_variable": "INSTINCT_CUDA_DECODE_DISPATCH",
+    "prefill": "existing conventional path",
+    "decode": "one cooperative persistent launch from embedding through lm_head; optional argmax inside same launch",
+    "intermediate_storage": "global memory; CTA scratch may be reused between completed phases",
+    "weight_formats": "existing packed GGUF, no BF16 model conversion",
+    "activation_math": "same per-32 q8 rounding for Q4_0/Q4_1/Q5_K, generic f32 dot/reduction rather than existing optimized dp4a"
+  },
+  "fixed_batch_smoke": {
+    "scope": "Record the real-model persistent decode test through an external binary.\n\nThe short teacher-forced sweep checks correctness and initial capability. Wall\ntimes include plan construction, uploads, allocation and logits downloads; they\nare not GPU-only latency, a steady-state serving benchmark, or a quality score.\n",
+    "summary": [
+      {
+        "batch": 1,
+        "mode": "conventional",
+        "samples": 2,
+        "wall_ms_median": 12.431956,
+        "max_abs_logits_vs_conventional": 0.0,
+        "all_top1_match": true,
+        "instructions": -1,
+        "launches": -1,
+        "blocks": -1,
+        "registers": -1,
+        "shared_bytes": 0,
+        "resident_ctas": -1
+      },
+      {
+        "batch": 1,
+        "mode": "separate",
+        "samples": 2,
+        "wall_ms_median": 99.12699,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 18048,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 1,
+        "mode": "reuse",
+        "samples": 2,
+        "wall_ms_median": 99.1677455,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 16512,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 2,
+        "mode": "conventional",
+        "samples": 2,
+        "wall_ms_median": 16.240378999999997,
+        "max_abs_logits_vs_conventional": 0.0,
+        "all_top1_match": true,
+        "instructions": -1,
+        "launches": -1,
+        "blocks": -1,
+        "registers": -1,
+        "shared_bytes": 0,
+        "resident_ctas": -1
+      },
+      {
+        "batch": 2,
+        "mode": "separate",
+        "samples": 2,
+        "wall_ms_median": 116.035096,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 18048,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 2,
+        "mode": "reuse",
+        "samples": 2,
+        "wall_ms_median": 116.06934050000001,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 16512,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 4,
+        "mode": "conventional",
+        "samples": 2,
+        "wall_ms_median": 25.0890755,
+        "max_abs_logits_vs_conventional": 0.0,
+        "all_top1_match": true,
+        "instructions": -1,
+        "launches": -1,
+        "blocks": -1,
+        "registers": -1,
+        "shared_bytes": 0,
+        "resident_ctas": -1
+      },
+      {
+        "batch": 4,
+        "mode": "separate",
+        "samples": 2,
+        "wall_ms_median": 198.3361615,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 18048,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 4,
+        "mode": "reuse",
+        "samples": 2,
+        "wall_ms_median": 197.7135155,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 16512,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 8,
+        "mode": "conventional",
+        "samples": 2,
+        "wall_ms_median": 25.077557,
+        "max_abs_logits_vs_conventional": 0.0,
+        "all_top1_match": true,
+        "instructions": -1,
+        "launches": -1,
+        "blocks": -1,
+        "registers": -1,
+        "shared_bytes": 0,
+        "resident_ctas": -1
+      },
+      {
+        "batch": 8,
+        "mode": "separate",
+        "samples": 2,
+        "wall_ms_median": 366.52882250000005,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 18048,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 8,
+        "mode": "reuse",
+        "samples": 2,
+        "wall_ms_median": 366.33164,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 16512,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 16,
+        "mode": "conventional",
+        "samples": 2,
+        "wall_ms_median": 44.988053,
+        "max_abs_logits_vs_conventional": 0.0,
+        "all_top1_match": true,
+        "instructions": -1,
+        "launches": -1,
+        "blocks": -1,
+        "registers": -1,
+        "shared_bytes": 0,
+        "resident_ctas": -1
+      },
+      {
+        "batch": 16,
+        "mode": "separate",
+        "samples": 2,
+        "wall_ms_median": 689.7215140000001,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 18048,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 16,
+        "mode": "reuse",
+        "samples": 2,
+        "wall_ms_median": 688.8108285000001,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 16512,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 32,
+        "mode": "separate",
+        "samples": 2,
+        "wall_ms_median": 1359.5525225000001,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 18048,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 32,
+        "mode": "reuse",
+        "samples": 2,
+        "wall_ms_median": 1361.2208365000001,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 16512,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 64,
+        "mode": "separate",
+        "samples": 2,
+        "wall_ms_median": 2677.727543,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 18048,
+        "resident_ctas": 3
+      },
+      {
+        "batch": 64,
+        "mode": "reuse",
+        "samples": 2,
+        "wall_ms_median": 2680.4441795000002,
+        "max_abs_logits_vs_conventional": 0.10037732,
+        "all_top1_match": true,
+        "instructions": 1171,
+        "launches": 1,
+        "blocks": 342,
+        "registers": 160,
+        "shared_bytes": 16512,
+        "resident_ctas": 3
+      }
+    ],
+    "separate_reuse_bitwise": true,
+    "timing_note": "First step excluded; median of the remaining two sequential steps, not a steady-state performance gate",
+    "tolerance": {
+      "absolute": 0.3,
+      "relative": 0.2
+    },
+    "histories": 3,
+    "prompt_lengths": [
+      9,
+      10,
+      11
+    ],
+    "teacher_forced_steps": 3
+  },
+  "server_smoke": {
+    "scope": "HTTP /generate, raw tokens 1000..1008, 8 greedy outputs, concurrency 1 and 4",
+    "modes": [
+      {
+        "dispatch": "conventional",
+        "argv": [
+          "/home/albert/.codex/worktrees/3a80/instinct-model-megakernel/var/research/model-megakernel/build/inference/instinct-server",
+          "--model",
+          "/home/albert/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf",
+          "--backend",
+          "cuda",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "57417",
+          "--max-concurrency",
+          "4",
+          "--prefill-cache-tokens",
+          "0"
+        ],
+        "bursts": [
+          {
+            "concurrency": 1,
+            "streams": [
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ]
+            ],
+            "all_match_conventional": true,
+            "matched_prefixes": [
+              8
+            ],
+            "peak_active": 1,
+            "burst_wall_s": 0.12612412206362933
+          },
+          {
+            "concurrency": 4,
+            "streams": [
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ],
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ],
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ],
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ]
+            ],
+            "all_match_conventional": true,
+            "matched_prefixes": [
+              8,
+              8,
+              8,
+              8
+            ],
+            "peak_active": 4,
+            "burst_wall_s": 0.34800646593794227
+          }
+        ]
+      },
+      {
+        "dispatch": "megakernel",
+        "argv": [
+          "/home/albert/.codex/worktrees/3a80/instinct-model-megakernel/var/research/model-megakernel/build/inference/instinct-server",
+          "--model",
+          "/home/albert/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf",
+          "--backend",
+          "cuda",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "41545",
+          "--max-concurrency",
+          "4",
+          "--prefill-cache-tokens",
+          "0"
+        ],
+        "bursts": [
+          {
+            "concurrency": 1,
+            "streams": [
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ]
+            ],
+            "all_match_conventional": true,
+            "matched_prefixes": [
+              8
+            ],
+            "peak_active": 1,
+            "burst_wall_s": 0.7342039319919422
+          },
+          {
+            "concurrency": 4,
+            "streams": [
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ],
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ],
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ],
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ]
+            ],
+            "all_match_conventional": true,
+            "matched_prefixes": [
+              8,
+              8,
+              8,
+              8
+            ],
+            "peak_active": 4,
+            "burst_wall_s": 1.7576820839894935
+          }
+        ]
+      },
+      {
+        "dispatch": "megakernel-reuse",
+        "argv": [
+          "/home/albert/.codex/worktrees/3a80/instinct-model-megakernel/var/research/model-megakernel/build/inference/instinct-server",
+          "--model",
+          "/home/albert/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf",
+          "--backend",
+          "cuda",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "38437",
+          "--max-concurrency",
+          "4",
+          "--prefill-cache-tokens",
+          "0"
+        ],
+        "bursts": [
+          {
+            "concurrency": 1,
+            "streams": [
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ]
+            ],
+            "all_match_conventional": true,
+            "matched_prefixes": [
+              8
+            ],
+            "peak_active": 1,
+            "burst_wall_s": 0.737635554978624
+          },
+          {
+            "concurrency": 4,
+            "streams": [
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ],
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ],
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ],
+              [
+                828,
+                198,
+                262,
+                220,
+                17,
+                15,
+                735,
+                220
+              ]
+            ],
+            "all_match_conventional": true,
+            "matched_prefixes": [
+              8,
+              8,
+              8,
+              8
+            ],
+            "peak_active": 4,
+            "burst_wall_s": 1.7558495519915596
+          }
+        ]
+      }
+    ]
+  },
+  "independent_launch_verification": {
+    "scope": "CLI, prompt 128, 4 decode forwards; independent Nsight trace verification",
+    "persistent_launches": 4,
+    "all_kernels_after_first_persistent": 4,
+    "kernel_ms": [
+      103.165778,
+      104.051072,
+      104.165991,
+      104.08525
+    ],
+    "registers": 160,
+    "static_shared_bytes": 0,
+    "dynamic_shared_bytes": 16512,
+    "block": [
+      128,
+      1,
+      1
+    ],
+    "grid": [
+      342,
+      1,
+      1
+    ]
+  },
+  "checks": {
+    "primitive_cpu_oracle": "passed",
+    "real_model_batches": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "all_tested_top1_match": true,
+    "separate_reuse_logits": "bitwise across every tested batch/step",
+    "fused_argmax": "matches host argmax of candidate logits",
+    "memcheck": "0 errors; persistent_decode filter, B1 real model",
+    "synccheck": "0 errors; persistent_decode filter, B1 real model",
+    "racecheck": "0 hazards (0 errors, 0 warnings); persistent_decode filter, B1 real model",
+    "conventional_test_cuda_real_model": "passed"
+  },
+  "limitations": [
+    "Only three synthetic ragged prompt histories; not task-quality validation.",
+    "Q8 activation rounding is retained, but generic f32 dot/reduction arithmetic differs from optimized dp4a.",
+    "Separate/reuse use the same executor and arithmetic; scratch allocation alone is varied.",
+    "Conventional fixed-batch measurements stop at 16; no unsupported baseline numbers are synthesized.",
+    "Larger batch execution does not demonstrate that resource reuse enabled it.",
+    "Prototype is substantially slower than conventional: no performance promotion.",
+    "160 registers/thread limits both arena modes to three resident CTAs/SM; arena reuse did not unlock additional residency.",
+    "Both modes run B64; larger batch capability is not evidence of a resource-reuse speedup.",
+    "No long-context quality, natural agent workload, speculative decode or production SLO validation.",
+    "shared_bytes in the CSV is dynamic arena bytes, not all shared accounting fields.",
+    "A header comment and harness/documentation updates followed the initial measurement; raw manifests retain the measured source hashes."
+  ],
+  "measured_test_binary_sha256": "5b10bffedc8356ced32c4e73184cefb3fcc6a27b9aed900301e13279602add8e",
+  "measured_server_binary_sha256": "ea252aed99324294dacbf6e7bc54bdca3079bdf3457fecc87350ec2e76571299",
+  "current_sources": [
+    {
+      "path": "benchmark/harness/model_megakernel.py",
+      "bytes": 8634,
+      "sha256": "aecd35f3177835bc502603efbe6f0993fe6ae3e891cf3e0efc52e482a9c1bc38"
+    },
+    {
+      "path": "inference/CMakeLists.txt",
+      "bytes": 20922,
+      "sha256": "c84d2974ee9517545b7e0b197949dc446b92788ed58df51d715dc32b3c992c40"
+    },
+    {
+      "path": "inference/models/qwen3.8-27b/cuda/batch/batch.cu",
+      "bytes": 12661,
+      "sha256": "49c79a04ffc09af9da89daff5e476d058852aa2eda3ee25eece0928f2cd768f7"
+    },
+    {
+      "path": "inference/models/qwen3.8-27b/cuda/batch/batch.h",
+      "bytes": 2779,
+      "sha256": "a9f6f8c36bf5b707240e5a943f0ba919a2d9f9714bdfff0451b4a01d2dcbf3c9"
+    },
+    {
+      "path": "inference/models/qwen3.8-27b/cuda/megakernel.cu",
+      "bytes": 13818,
+      "sha256": "f16a9210693c1f9dac5975e59d32f17dc5d30e127aff05d810df1e23c48ae187"
+    },
+    {
+      "path": "inference/models/qwen3.8-27b/cuda/model.cu",
+      "bytes": 24721,
+      "sha256": "38a05f39d2a9f3c75b8a062013970207b3bbd468288ac806f057de356e0d6540"
+    },
+    {
+      "path": "inference/models/qwen3.8-27b/cuda/model.h",
+      "bytes": 9401,
+      "sha256": "d4e99fcd95f4fe64e801111137470fec9682f739a022ac22978d81d7e7c1e9b3"
+    },
+    {
+      "path": "inference/src/kernel/cuda/megakernel.cu",
+      "bytes": 17811,
+      "sha256": "a5a2372bd39cfb37f4c4b861d8c1885871edfbe62004b4e6ae250c2997f7004d"
+    },
+    {
+      "path": "inference/src/kernel/cuda/megakernel.h",
+      "bytes": 3467,
+      "sha256": "2d1e501f5611c3257a827e250631f6ebeaa4ad5c7d417c2c2d4e0229f19db3fc"
+    },
+    {
+      "path": "inference/tests/unit/test_cuda_megakernel.cpp",
+      "bytes": 11113,
+      "sha256": "8860d365a1bd0e039abba7ef6648988a52b5d4d3cef52dbd92b32a077507ff64"
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "benchmark/results/model-megakernel/h800-initial/results.json",
+      "bytes": 10119,
+      "sha256": "2f63272cb58d8c041a26193e70acfb14d151c92754145fc68559ab8895d25be4"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/h800-initial/test.log",
+      "bytes": 3467,
+      "sha256": "9232a6dfddf54a8ee8623c0f55bb4eb96f7a56636c84fae8a6b4d4229ebd86eb"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/h800-initial/timings.csv",
+      "bytes": 3365,
+      "sha256": "537e437b225fd8254b9dfeb40707e44496b22b5ae209265e62503cfe0ef58678"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/h800-integration/results.json",
+      "bytes": 10740,
+      "sha256": "ba6b1371d07028020a17f28d60511416534abc4a7deb1ad6abebac79101b73c1"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/h800-integration/test.log",
+      "bytes": 379,
+      "sha256": "090fb6823b19598587c385b0a6b0bf819c5dd4e28e94a9ac95f3ad5853cf367f"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/h800-integration/timings.csv",
+      "bytes": 277,
+      "sha256": "39340949fc9c0a7933c8772c0a67e9352ec25b5ff7dac3ecf2013776a6b1683a"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/real-memcheck.log",
+      "bytes": 396,
+      "sha256": "e0491108d67cec70cc654e766308fbc01ba373cbed65a97ec17adc440e292e68"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/real-synccheck.log",
+      "bytes": 442,
+      "sha256": "946c00a4a0fc5bfdbe537887f6d07c2352e9652b5b41eda8111be16818c70489"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/real-racecheck.log",
+      "bytes": 484,
+      "sha256": "d60e1e44a31d8b758851f11d7e734b0f433d92bfd84c94d334c02934e830aae7"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/conventional-regression.log",
+      "bytes": 5448,
+      "sha256": "b2becdc831ac5ec300e9b3eee9a494ae3b7e32a6a2980f5137c48baf968e639c"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/profile-cli.log",
+      "bytes": 1047,
+      "sha256": "6281f99ca6f89eafc6bdae90de0408fb1bd0b567fb601afbd327ddd5272e165d"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/profile-cli.json",
+      "bytes": 231,
+      "sha256": "0ba8fdf6098dbccc3b5ecc79ee5a95756d08e94eea505ea9fb500dd798356ce3"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/full-decode.sqlite",
+      "bytes": 1093632,
+      "sha256": "f9299995e694846d68def87b8e099302a15568dde8d8337ff8267b0e25d31fdc"
+    },
+    {
+      "path": "benchmark/results/model-megakernel/launch-verification.json",
+      "bytes": 406,
+      "sha256": "d86f1e3c5a3188dc791a25f9db2d8c59a727a86bc5c085eed3772ef72d69c608"
+    },
+    {
+      "path": "var/research/model-megakernel/build/CMakeCache.txt",
+      "bytes": 27493,
+      "sha256": "4161737519e4d7d18e860c41e68007a8a8c52605396c18f79690922604291824"
+    },
+    {
+      "path": "var/research/model-megakernel/build/build.log",
+      "bytes": 5390,
+      "sha256": "952510e18571989b5eae82bb2f16f9ef4f36240734ce8c8ca911f31066949a33"
+    },
+    {
+      "path": "var/research/model-megakernel/build/test-build.log",
+      "bytes": 555,
+      "sha256": "0928fc1e8286c5193238e7532d9f7b932e887f88d3886deeddf86ac78271940e"
+    },
+    {
+      "path": "var/research/model-megakernel/build/resources.txt",
+      "bytes": 58989,
+      "sha256": "a87bbdd84b9cdd91bda15917ece66201f2464754c4a231cd91023628cd365499"
+    }
+  ]
+}

@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "id": "qwen38-27b-q4_0-h800-v1",
+  "model": {
+    "architecture": "Qwen3.8-27B",
+    "file": "Qwen3.8-27B-Q4_0.gguf",
+    "sha256": "ede16c7b36e578ca87a8c70e011e4b4633a32c831c0ce76d0f474582384e671d",
+    "main_layers": 64,
+    "gdn_layers": 48,
+    "attention_layers": 16,
+    "note": "Mixed tensor formats in this GGUF; Q4_0 in the filename does not mean all matrices are Q4_0."
+  },
+  "device": {
+    "name": "NVIDIA H800 PCIe",
+    "physical_index": 0,
+    "sm_count": 114
+  },
+  "math": {
+    "activation": "f32, with existing per-32 q8 rounding for Q4_0/Q4_1/Q5_K linear",
+    "kv": "f32",
+    "speculative": false,
+    "prefill_cache": false
+  },
+  "correctness": {
+    "batches": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "prompt_lengths": [
+      9,
+      10,
+      11
+    ],
+    "prompt_tokens": "history s is range(1000, 1009+s), s in 0..2",
+    "teacher_forced_decode_steps": 3,
+    "decode_tokens": "1004 + (row % 3) + step",
+    "reference": "conventional B3, same histories; baseline B>16 unavailable",
+    "logits_atol": 0.3,
+    "logits_rtol": 0.2,
+    "require_finite": true,
+    "require_top1_match": true,
+    "reuse_ab": "bitwise equality when scratch allocation is the only changed mechanism",
+    "scope": "Bring-up gate only; not long-generation quality validation"
+  },
+  "performance_campaign": {
+    "status": "steady-state adapter prepared; frozen initial passing cells below",
+    "fixed_batches": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "contexts": [
+      128,
+      4096
+    ],
+    "warmup_steps_min": 10,
+    "measured_steps_min": 50,
+    "independent_repetitions_min": 3,
+    "required_fields": [
+      "model_sha256",
+      "source_digest",
+      "binary_sha256",
+      "gpu_uuid",
+      "batch",
+      "context",
+      "launch_count",
+      "latency_samples_ms",
+      "throughput_tokens_s",
+      "correctness_artifacts"
+    ],
+    "compare": "same case, device, math and decode scope; native BF16 or synthetic runs are separate categories",
+    "initial_gate_cells": [
+      {
+        "batch": 1,
+        "context": 128
+      },
+      {
+        "batch": 4,
+        "context": 128
+      },
+      {
+        "batch": 16,
+        "context": 128
+      },
+      {
+        "batch": 1,
+        "context": 4096
+      }
+    ],
+    "known_failing_cells": [
+      {
+        "batch": 4,
+        "context": 4096,
+        "reason": "initial generic-dot candidate exceeds fixed logits tolerance during long replay; not accepted as performance baseline"
+      }
+    ],
+    "not_measured_cells": [
+      {
+        "batch": 16,
+        "context": 4096,
+        "reason": "initial sweep stopped at earlier numeric failure"
+      }
+    ],
+    "prompt_tokens": "history s: 1000+i%128 for i in range(context+s), s in 0..2",
+    "decode_tokens": "1004+row%3+step, with step including warmup; context grows identically from cloned state"
+  }
+}

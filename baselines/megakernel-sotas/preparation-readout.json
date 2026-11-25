@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "optimization_ready": true,
+  "prepared_utc": "2026-11-25T10:21:37Z",
+  "scope": "One-off environments/builds/native entry points and validated Instinct performance cells; external full Qwen Q4 equivalence is not asserted.",
+  "source_lock_sha256": "2ba2121dce99f30a3d6ca0ac152e1517bfd5b79549022c10a7e4d521902281e0",
+  "case_sha256": "44102da259d18c89083e5b151404d67e378a412e11992ff729566185c55ae61c",
+  "performance_readout_sha256": "a38587dfef719034aa875c06004c056b144897526f0352ce1f9d1b94fd2aa0b3",
+  "native": {
+    "hazy": {
+      "status": "executed",
+      "evidence": {
+        "path": "var/research/model-megakernel/baselines/hazy-native-final/result.json",
+        "sha256": "87a44abe225aacd1ec13b7edc4d1714c45c632625aa43f001c052e86df0fed26"
+      },
+      "log_evidence": {
+        "path": "var/research/model-megakernel/baselines/hazy-native-final/hazy.log",
+        "sha256": "1af29cb799b20b2d90f732ed74c20a64b141a546d6952ac5572c41079adfeee1"
+      },
+      "artifacts": [
+        {
+          "path": "var/research/model-megakernel/baselines/hazy-build-source/demos/low-latency-llama/mk_llama.cpython-310-x86_64-linux-gnu.so",
+          "sha256": "13808ba3f802b462eccb2a332d0eb87e27fcdbc13e30456adc876a3ab908d6a4"
+        }
+      ],
+      "classification": "native-synthetic",
+      "matched_case": false,
+      "scope": "synthetic BF16 Llama1B/B1; native smoke only"
+    },
+    "pdl": {
+      "status": "executed",
+      "evidence": {
+        "path": "var/research/model-megakernel/baselines/native-pdl-verified/result.json",
+        "sha256": "0e533768446f905e8512ba9b476fce9018d8f65ae6b83a8ea6dfee68b5fe642d"
+      },
+      "log_evidence": {
+        "path": "var/research/model-megakernel/baselines/native-pdl-verified/pdl.log",
+        "sha256": "b1c37d9ec49252d9eeb28ea4d00801e2081e946f127dffc019f4baffe6ee8e96"
+      },
+      "artifacts": [
+        {
+          "path": "var/research/model-megakernel/baselines/pdl-build-source/demos/low-latency-llama/mk_llama.cpython-310-x86_64-linux-gnu.so",
+          "sha256": "953724eed5f14218e74e53250e8e6b9a94aea0cc0b356b9c33462bb5058ff7ee"
+        }
+      ],
+      "classification": "native-synthetic",
+      "matched_case": false,
+      "scope": "synthetic BF16 Llama1B/B1; native smoke only"
+    },
+    "cohere": {
+      "status": "executed",
+      "evidence": {
+        "path": "var/research/model-megakernel/baselines/prepare-smoke-cohere.json",
+        "sha256": "e727fa1728b3c681e3828be252416dc4ffcf4cf98e5e89f52d3b733bb1361cdd"
+      },
+      "log_evidence": {
+        "path": "var/research/model-megakernel/baselines/prepare-smoke-cohere.log",
+        "sha256": "8f995d8686d4c62c8f8c1dce8692f84d66ce7678e22a0ed940679e272447253f"
+      },
+      "artifacts": [
+        {
+          "path": "var/research/model-megakernel/baselines/cohere-build/libmk_release.so",
+          "sha256": "d6aae5d5c2661e5619c24fb7ce1291fa8c67070638f904f21ea225690901175a"
+        },
+        {
+          "path": "var/research/model-megakernel/baselines/cohere-build/mk_ext.abi3.so",
+          "sha256": "6dc107e44a628a4fc701eed5d3e1213566a76d79cfd90833f24d2be8b6682da3"
+        }
+      ],
+      "classification": "native-component",
+      "matched_case": false,
+      "scope": "native paged KV/GIL/ABI tests; no model checkpoint"
+    },
+    "mirage": {
+      "status": "executed",
+      "evidence": {
+        "path": "var/research/model-megakernel/baselines/prepare-smoke-mirage.json",
+        "sha256": "a94c68994d2c8e5a817adacbd7eda11e97b577ade85c0e696ac7d3476ea4e38f"
+      },
+      "log_evidence": {
+        "path": "var/research/model-megakernel/baselines/prepare-smoke-mirage.log",
+        "sha256": "069cbeb79dd0ca115a8c6bd11b8cedad9b8547e077aab72c7790a24c6861b019"
+      },
+      "artifacts": [
+        {
+          "path": "var/research/model-megakernel/baselines/mirage-build-source/python/mirage/core.cpython-310-x86_64-linux-gnu.so",
+          "sha256": "a3bc3408387aa45267a8fd2aa5222705c037340df1fe5474985842399d88783b"
+        },
+        {
+          "path": "var/research/model-megakernel/baselines/mirage-build-source/build/abstract_subexpr/release/libabstract_subexpr.so",
+          "sha256": "9970518d0f593f6b8ba9fa3e2d094c3ad10010d3a6749b0132a887adb1dac054"
+        },
+        {
+          "path": "var/research/model-megakernel/baselines/mirage-build-source/build/formal_verifier/release/libformal_verifier.so",
+          "sha256": "b5593232deec9ba54fed3ce0a9f6fea4111b13167258dcacd5a6452342025d42"
+        }
+      ],
+      "classification": "native-component",
+      "matched_case": false,
+      "scope": "compiled CUDA tensor graph plus independent torch oracle"
+    },
+    "zoo": {
+      "status": "executed",
+      "evidence": {
+        "path": "var/research/model-megakernel/baselines/zoo-gguf-native.json",
+        "sha256": "1fed8947a4476c830c49c51b16d82851beed6096a1ea1a9efe186945a003eefb"
+      },
+      "log_evidence": {
+        "path": "var/research/model-megakernel/baselines/zoo-gguf-native.log",
+        "sha256": "04ee9fa1aaff59462bc7080d30256114d0bbf74b194c991559658652c747197d"
+      },
+      "artifacts": [
+        {
+          "path": "var/research/model-megakernel/baselines/zoo-qwen27b-h800.so",
+          "sha256": "59a2390f69cff197b2cf061e1ed5f23af8f834fdfc051bfe4563dc5315eaf1dc"
+        }
+      ],
+      "classification": "same-model-different-math",
+      "matched_case": false,
+      "scope": "finite full logits and bitwise reset/replay only; independent full-model equivalence is not asserted"
+    }
+  },
+  "sources": [
+    {
+      "id": "hazy",
+      "repository": "https://github.com/HazyResearch/Megakernels",
+      "commit": "7309cec801537b61fea3b50d7dfe454a6cde578e",
+      "license": "MIT",
+      "purpose": "Model-level VM; shared page allocator, roles, task DAG.",
+      "matched_case_status": "needs-port",
+      "matched_case_blockers": [
+        "Llama-specific BF16 composition; missing Qwen hybrid GDN and GGUF Q4_0 adapter."
+      ],
+      "source": "/home/albert/.codex/worktrees/3a80/instinct-model-megakernel/baselines/megakernel-sotas/sources/hazy",
+      "downloaded": true,
+      "git_status": "",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "c95c87efc27efcef62a9028dd1861facd30ed55f7193adad14b16bbde5b627f3"
+        }
+      ],
+      "submodules": "-664c108d16f12707a73d3072ab525f26fb2b4f62 ThunderKittens"
+    },
+    {
+      "id": "cohere",
+      "repository": "https://github.com/cohere-ai/cohere-megakernel",
+      "commit": "67d0b9ca22ea3652796b715d1d1863459e0e2c3c",
+      "license": "Apache-2.0",
+      "purpose": "WGMMA/TMA; dependency counters; role-specific registers; native serving.",
+      "matched_case_status": "needs-port",
+      "matched_case_blockers": [
+        "North Mini Code BF16/MoE schedule; no Qwen hybrid GDN or GGUF Q4_0 loader."
+      ],
+      "source": "/home/albert/.codex/worktrees/3a80/instinct-model-megakernel/baselines/megakernel-sotas/sources/cohere",
+      "downloaded": true,
+      "git_status": "",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "3ec5b0c5e70be5369f8c1139329886797930a2f32ce883bd2fc28379ee4364a8"
+        }
+      ],
+      "submodules": "0a3ce9a949fb520ba10cda09cb5ffad7f6a1cc0a ext/ThunderKittens (0a3ce9a)\n e889bcecf39ef6c4cb1b21fb59a97939b3555623 ext/nanobind (e889bce)"
+    },
+    {
+      "id": "mirage",
+      "repository": "https://github.com/mirage-project/mirage",
+      "commit": "ed771bda1b1143e660eb36d0f82e6e24e9df7b9c",
+      "license": "Apache-2.0",
+      "purpose": "Persistent task-graph compiler/runtime with workers and schedulers.",
+      "matched_case_status": "needs-port",
+      "matched_case_blockers": [
+        "Qwen demos are not the Qwen3.8-27B hybrid GDN + GGUF Q4_0 case."
+      ],
+      "source": "/home/albert/.codex/worktrees/3a80/instinct-model-megakernel/baselines/megakernel-sotas/sources/mirage",
+      "downloaded": true,
+      "git_status": "",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ],
+      "submodules": "f3fde58372d33e9a5650ba7b80fc48b3b49d40c8 deps/cutlass (f3fde58)\n 8c391e04fe4195d8be862c97f38cfe10e2a3472e deps/json (8c391e0)\n-f9176fb4b72156bb8ceca7ebe1b817d9e87baf85 deps/z3"
+    },
+    {
+      "id": "zoo",
+      "repository": "https://github.com/dangxingyu/megakernel-zoo",
+      "commit": "95e315c808a7d935c10ef924a8fc0d901bfc3b89",
+      "license": "Apache-2.0",
+      "purpose": "Qwen27B model-level engine; MMA layouts, weight streaming, shared/L1 balance.",
+      "matched_case_status": "needs-port",
+      "matched_case_blockers": [
+        "Native Qwen27B Track A loads HF safetensors/BF16; exact GGUF Q4_0 activation semantics need an adapter.",
+        "B200 release, capacity B8/context2048; H800 kernel launch requires correctness validation."
+      ],
+      "source": "/home/albert/.codex/worktrees/3a80/instinct-model-megakernel/baselines/megakernel-sotas/sources/zoo",
+      "downloaded": true,
+      "git_status": "",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        }
+      ],
+      "submodules": ""
+    },
+    {
+      "id": "pdl",
+      "repository": "https://github.com/tie-pilot-qxw/pdl-megakernel-reconstruction",
+      "commit": "8664720072fefb62cc3a097c9c5bba8c936294c5",
+      "license": "MIT",
+      "purpose": "Runnable Hazy original persistent VM reconstruction and native synthetic diagnostic.",
+      "matched_case_status": "needs-port",
+      "matched_case_blockers": [
+        "Native diagnostic is synthetic Llama1B, not Qwen27B."
+      ],
+      "source": "/home/albert/.codex/worktrees/3a80/instinct-model-megakernel/baselines/megakernel-sotas/sources/pdl",
+      "downloaded": true,
+      "git_status": "",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "12e61a0374b958b0f45b0e3198c3035eba34c2b02db043ab504416f52801cd1b"
+        }
+      ],
+      "submodules": "-664c108d16f12707a73d3072ab525f26fb2b4f62 ThunderKittens"
+    },
+    {
+      "id": "thunderkittens",
+      "repository": "https://github.com/HazyResearch/ThunderKittens",
+      "commit": "664c108d16f12707a73d3072ab525f26fb2b4f62",
+      "license": "MIT",
+      "purpose": "Pinned tile primitives used by the Hazy reproduction.",
+      "matched_case_status": "needs-port",
+      "matched_case_blockers": [
+        "Dependency, not a model-level baseline."
+      ],
+      "source": "/home/albert/.codex/worktrees/3a80/instinct-model-megakernel/baselines/megakernel-sotas/sources/thunderkittens",
+      "downloaded": true,
+      "git_status": "",
+      "license_files": [
+        {
+          "path": "LICENSE",
+          "sha256": "0f7b4b87d5790cdaf16f97fc7e98d7481a80f06c8f7b07b7677eb4d38e6fe0e4"
+        }
+      ],
+      "submodules": ""
+    }
+  ],
+  "prepared_files": {
+    "baselines/megakernel-sotas/baseline.py": "eba8bb1849de8926bad4675a487766005d987f0ba1ba19481ae7a812c8725990",
+    "baselines/megakernel-sotas/prepare.py": "4d32737a37f28a6a5ce6ad06476477fd3413308ea3dbdb71815a5946a350bebd",
+    "baselines/megakernel-sotas/zoo_gguf.py": "4483d1b7afd89ecb588a48b0c6f7991fb20319a519368656aab385cc9c9c9db9",
+    "baselines/megakernel-sotas/freeze.py": "e1f32a0354561d83ce2d46b1b2596955138efabf98a65bfc026d96ca3df0dc75",
+    "benchmark/harness/megakernel_performance.py": "2c8e5810d6b91babaa8ee2d77a9d7ff669288c092a8eb3d8acf1d492a70c6f1b"
+  },
+  "external_matched_count": 0,
+  "external_boundaries": "PORTING.md",
+  "loop_scope": "core performance optimization only; no provisioning, baseline ports or capability KEEP"
+}
