@@ -5,6 +5,7 @@
 #include "qwen3.8-27b/cuda/swiglu_mlp.h"
 
 #include "runtime/cuda/device_buffer.h"
+#include "kernel/cuda/megakernel.h"
 
 #include <cstdint>
 #include <vector>
@@ -49,6 +50,13 @@ struct DeviceBatchState {
     DeviceAttentionWorkspace attention_workspace;
     runtime::cuda::DeviceBuffer attention_k;
     runtime::cuda::DeviceBuffer attention_v;
+    // Opt-in persistent decode: task descriptors, per-layer sequence pointers,
+    // the gate intermediate and a canonical f32 view of q8-rounded activations.
+    runtime::cuda::DeviceBuffer mega_program;
+    runtime::cuda::DeviceBuffer mega_sequences;
+    runtime::cuda::DeviceBuffer mega_gate;
+    runtime::cuda::DeviceBuffer mega_quantized;
+    instinct::kernel::cuda::MegaLaunchInfo mega_launch;
 };
 
 }  // namespace instinct::models::qwen38::cuda

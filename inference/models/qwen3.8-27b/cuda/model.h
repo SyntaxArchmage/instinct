@@ -10,6 +10,7 @@
 #include "runtime/cuda/device_matrix.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -20,6 +21,7 @@ struct GgufModel;
 }  // namespace instinct::loader
 
 namespace instinct::models::qwen38::cuda {
+enum class DecodeDispatch { Conventional, Megakernel, MegakernelReuse };
 struct DeviceLayerWeights {
     DeviceMlpWeights mlp;
     std::optional<DeviceAttentionWeights> attention;
@@ -80,6 +82,7 @@ struct DeviceModelState {
     runtime::cuda::DeviceBuffer mtp_concat;
     // Speculative verify: [seq, hidden] normalized rows and [seq, vocab] logits.
     runtime::cuda::DeviceBuffer normed_all;
+    std::unique_ptr<DeviceBatchState> mega_scratch;
 };
 
 // Fully device-resident main-layer model: embedding, per-layer weights, output
@@ -161,6 +164,8 @@ public:
                      DeviceModelState* destination) const;
 
     const Config& config() const { return config_; }
+    DecodeDispatch decode_dispatch() const { return decode_dispatch_; }
+    void set_decode_dispatch(DecodeDispatch value) { decode_dispatch_ = value; }
 
     DeviceModel(DeviceModel&&) noexcept = default;
     DeviceModel& operator=(DeviceModel&&) noexcept = default;
@@ -168,6 +173,9 @@ public:
     DeviceModel& operator=(const DeviceModel&) = delete;
 
 private:
+    bool decode_megakernel(const std::int32_t* tokens, int batch,
+                           DeviceModelState* const* states, DeviceBatchState* scratch,
+                           float* logits, std::int32_t* ids, std::string* error) const;
     // The batch forward up to lm_head; the tail either downloads the logits or
     // runs the device argmax and downloads ids (exactly one is set).
     bool decode_batch_impl(const std::int32_t* tokens, int batch,
@@ -183,6 +191,7 @@ private:
     DeviceModel() = default;
 
     Config config_;
+    DecodeDispatch decode_dispatch_ = DecodeDispatch::Conventional;
     // Constant absolute-position rope tables shared by every layer/session.
     DeviceRopeTables rope_;
     runtime::cuda::DeviceMatrix embedding_;

@@ -16,6 +16,7 @@ if(INSTINCT_WITH_CUDA)
                                         src/kernel/cuda/l2_normalize.cu
                                         src/kernel/cuda/embedding.cu
                                         src/kernel/cuda/argmax.cu
+                                        src/kernel/cuda/megakernel.cu
                                         src/kernel/plan/plan.cpp)
   target_include_directories(instinct_kernel_cuda PRIVATE src include)
   target_link_libraries(instinct_kernel_cuda PUBLIC CUDA::cudart PRIVATE instinct_warnings)
@@ -95,6 +96,7 @@ if(INSTINCT_WITH_CUDA)
                                           models/qwen3.8-27b/cuda/attention.cu
                                           models/qwen3.8-27b/cuda/gdn.cu
                                           models/qwen3.8-27b/cuda/batch/batch.cu
+                                          models/qwen3.8-27b/cuda/megakernel.cu
                                           models/qwen3.8-27b/cuda/model.cu)
   target_include_directories(instinct_models_cuda PUBLIC src PRIVATE models include)
   target_link_libraries(instinct_models_cuda PUBLIC instinct_models instinct_kernel_cuda
@@ -278,7 +280,7 @@ if(BUILD_TESTING)
     set_tests_properties(kernel.cuda_real_matrix PROPERTIES SKIP_RETURN_CODE 77)
 
     foreach(name cuda_swiglu_mlp cuda_real_mlp cuda_attention_block cuda_real_attention
-                 cuda_gdn_block cuda_real_gdn cuda_real_model)
+                 cuda_gdn_block cuda_real_gdn cuda_real_model cuda_megakernel)
       set(target test_${name})
       add_executable(${target} tests/unit/${target}.cpp)
       target_link_libraries(${target} PRIVATE instinct_models_cuda instinct_warnings)

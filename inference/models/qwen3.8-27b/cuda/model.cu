@@ -15,6 +15,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
 namespace instinct::models::qwen38::cuda {
@@ -116,6 +118,14 @@ std::optional<DeviceModel> DeviceModel::load(const loader::GgufModel& model,
     if (!output_norm) return std::nullopt;
 
     DeviceModel result;
+    if (const char* mode = std::getenv("INSTINCT_CUDA_DECODE_DISPATCH")) {
+        if (std::strcmp(mode, "megakernel") == 0)
+            result.decode_dispatch_ = DecodeDispatch::Megakernel;
+        else if (std::strcmp(mode, "megakernel-reuse") == 0)
+            result.decode_dispatch_ = DecodeDispatch::MegakernelReuse;
+        else if (std::strcmp(mode, "conventional") != 0)
+            return reject(error, "unknown INSTINCT_CUDA_DECODE_DISPATCH");
+    }
     result.config_ = *config;
     const int hidden = static_cast<int>(result.config_.embedding_length);
     const int vocab = static_cast<int>(result.config_.vocab_size);
@@ -418,6 +428,20 @@ instinct::kernel::cuda::Status DeviceModel::lm_head(const float* normed, int row
 
 bool DeviceModel::decode(std::int32_t token, DeviceModelState* state, float* logits,
                          std::string* error) const {
+    if (decode_dispatch_ != DecodeDispatch::Conventional) {
+        if (state == nullptr || logits == nullptr) return fail(error, "invalid decode state or logits");
+        if (!state->mega_scratch) state->mega_scratch = std::make_unique<DeviceBatchState>();
+        DeviceModelState* states[] = {state};
+        if (!decode_megakernel(&token, 1, states, state->mega_scratch.get(), logits, nullptr, error))
+            return false;
+        if (!state->hidden_b.copy_prefix_from(state->mega_scratch->normed,
+                static_cast<std::size_t>(config_.embedding_length) * sizeof(float))) {
+            state->failed = true;
+            return fail(error, "cannot preserve megakernel normalized hidden");
+        }
+        state->last_hidden_position = state->length - 1;
+        return true;
+    }
     return forward(&token, 1, state, logits, error);
 }
 

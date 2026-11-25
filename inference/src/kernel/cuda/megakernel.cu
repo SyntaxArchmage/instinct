@@ -1,0 +1,402 @@
+#include "megakernel.h"
+
+#include "activation.cuh"
+#include "epilogue.cuh"
+#include "launch.cuh"
+#include "q8_workspace.cuh"
+#include "quant_units.cuh"
+#include "reduction.cuh"
+
+#include <cooperative_groups.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+
+namespace instinct::kernel::cuda {
+namespace {
+constexpr int kThreads = 128;
+constexpr int kWarps = kThreads / 32;
+constexpr int kAttentionTile = 16;
+constexpr int kMaxHead = 256;
+constexpr int kNormFloats = 128;  // also holds argmax values and indices
+constexpr int kGdnFloats = 2 * kThreads;
+constexpr int kAttentionFloats = kAttentionTile * kMaxHead + 32;
+constexpr int kSeparateFloats = kNormFloats + kGdnFloats + kAttentionFloats;
+
+__device__ float sum_block(float value, float* scratch) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    value = warp_sum(value);
+    if (lane == 0) scratch[warp] = value;
+    __syncthreads();
+    if (warp == 0) {
+        value = warp_sum(lane < kWarps ? scratch[lane] : 0.0f);
+        if (lane == 0) scratch[0] = value;
+    }
+    __syncthreads();
+    return scratch[0];
+}
+
+template <typename Unit>
+__device__ void embed(const MegaEmbedding& a, int task) {
+    const int units = a.width / Unit::kSize;
+    const int per_row = (units + kWarps - 1) / kWarps;
+    const int row = task / per_row;
+    const int unit = (task % per_row) * kWarps + (threadIdx.x >> 5);
+    if (unit >= units) return;
+    const int lane = threadIdx.x & 31;
+    const auto* block = static_cast<const std::uint8_t*>(a.weight) +
+        (static_cast<std::size_t>(a.tokens[row]) * units + unit) * Unit::kBytes;
+    for (int group = 0; group < Unit::kSize / 32; ++group)
+        a.out[static_cast<std::size_t>(row) * a.width + unit * Unit::kSize +
+              group * 32 + lane] = Unit::warp_value(block, lane, group);
+}
+
+struct FloatUnit {
+    static constexpr int kSize = 32, kBytes = 128;
+    __device__ static float warp_value(const std::uint8_t* p, int lane, int) {
+        return reinterpret_cast<const float*>(p)[lane];
+    }
+};
+struct Q8Unit {
+    static constexpr int kSize = 32, kBytes = 34;
+    __device__ static float warp_value(const std::uint8_t* p, int lane, int) {
+        return load_f16(p) * reinterpret_cast<const std::int8_t*>(p + 2)[lane];
+    }
+};
+
+template <typename Unit, int Tokens>
+__device__ __noinline__ void linear(const MegaLinear& a, int task) {
+    const int row_blocks = (a.out_dim + kWarps - 1) / kWarps;
+    const int first = task / row_blocks * Tokens;
+    const int row = task % row_blocks * kWarps + (threadIdx.x >> 5);
+    if (row >= a.out_dim) return;
+    const int lane = threadIdx.x & 31;
+    const int units = a.in_dim / Unit::kSize;
+    const auto* weight = static_cast<const std::uint8_t*>(a.weight) +
+        static_cast<std::size_t>(row) * units * Unit::kBytes;
+    float sums[Tokens] = {};
+    for (int unit = 0; unit < units; ++unit) {
+        for (int group = 0; group < Unit::kSize / 32; ++group) {
+            const float w = Unit::warp_value(weight + unit * Unit::kBytes, lane, group);
+            const int col = unit * Unit::kSize + group * 32 + lane;
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                if (first + t < a.batch)
+                    sums[t] += w * a.x[static_cast<std::size_t>(first + t) * a.in_dim + col];
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        const float total = warp_sum(sums[t]);
+        if (lane == 0 && first + t < a.batch)
+            store_epilogue(total, static_cast<std::size_t>(first + t) * a.out_dim + row,
+                           row, a.epilogue, a.out);
+    }
+}
+
+template <typename Unit>
+__device__ void linear_tile(const MegaLinear& a, int task) {
+    if (a.batch == 1) linear<Unit, 1>(a, task);
+    else if (a.batch == 2) linear<Unit, 2>(a, task);
+    else linear<Unit, 4>(a, task);
+}
+
+__device__ void norm(const MegaNormArgs& a, int row, float* scratch) {
+    const int groups = a.groups > 0 ? a.groups : a.rows;
+    const std::size_t input = static_cast<std::size_t>(row / groups) * a.x_batch_stride +
+                              static_cast<std::size_t>(row % groups) * a.x_stride;
+    const std::size_t output = static_cast<std::size_t>(row / groups) * a.out_batch_stride +
+                               static_cast<std::size_t>(row % groups) * a.out_stride;
+    const float* x = a.x + input;
+    float sum = 0.0f;
+    for (int d = threadIdx.x; d < a.width; d += kThreads) sum += x[d] * x[d];
+    const float total = sum_block(sum, scratch);
+    const float inv = rsqrtf((a.kind == MegaNorm::L2 ? total : total / a.width) + a.eps);
+    for (int d = threadIdx.x; d < a.width; d += kThreads) {
+        float v = x[d] * inv;
+        if (a.weight != nullptr) v *= a.weight[d];
+        if (a.kind == MegaNorm::RmsSilu)
+            v *= silu_value(a.gate[static_cast<std::size_t>(row) * a.width + d]);
+        a.out[output + d] = v;
+    }
+}
+
+__device__ void quantize(const MegaQuantize& a, int task) {
+    const int i = task * kThreads + threadIdx.x;
+    const float value = i < a.elements ? a.x[i] : 0.0f;
+    const float scale = q8_scale(q8_block_max(value));
+    if (i < a.elements)
+        a.out[i] = scale * static_cast<float>(q8_value(value, q8_inv_scale(scale)));
+}
+
+__device__ void conv(const MegaConv& a, int task) {
+    const int blocks = (a.channels + kThreads - 1) / kThreads;
+    const int row = task / blocks;
+    const int channel = task % blocks * kThreads + threadIdx.x;
+    if (channel >= a.channels) return;
+    const MegaSequence& state = a.states[row];
+    int tap = (state.past + 1) % a.taps;
+    float sum = 0.0f;
+    for (int j = 0; j < a.taps; ++j) {
+        const float v = j == a.taps - 1
+            ? a.x[static_cast<std::size_t>(row) * a.channels + channel]
+            : state.window[static_cast<std::size_t>(tap) * a.channels + channel];
+        sum += a.weight[channel * a.taps + j] * v;
+        if (++tap == a.taps) tap = 0;
+    }
+    a.out[static_cast<std::size_t>(row) * a.channels + channel] = silu_value(sum);
+    state.window[static_cast<std::size_t>(state.past % a.taps) * a.channels + channel] =
+        a.x[static_cast<std::size_t>(row) * a.channels + channel];
+}
+
+__device__ float sum_four(const float* s, int lane) {
+    return (s[lane] + s[64 + lane]) + (s[32 + lane] + s[96 + lane]);
+}
+
+__device__ __noinline__ void gdn(const MegaGdn& a, int task, float* scratch) {
+    const int columns = (a.value_dim + 31) / 32;
+    const int row = task / (a.heads * columns);
+    const int head = task / columns % a.heads;
+    const int column = task % columns * 32 + (threadIdx.x & 31);
+    const int chunk = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int key_head = head % a.key_heads;
+    const int q_dim = a.key_heads * a.key_dim;
+    const int channels = 2 * q_dim + a.heads * a.value_dim;
+    const float* q = a.qkv + static_cast<std::size_t>(row) * channels + key_head * a.key_dim;
+    const float* k = q + q_dim;
+    const float* v = a.qkv + static_cast<std::size_t>(row) * channels + 2 * q_dim;
+    float* state = a.states[row].recurrent +
+        static_cast<std::size_t>(head) * a.key_dim * a.value_dim + column;
+    // The prototype accepts key_dim=128: four chunks of 32 resident cells.
+    float cells[32], keys[32];
+    float dot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const int index = chunk * 32 + i;
+        cells[i] = column < a.value_dim ? state[static_cast<std::size_t>(index) * a.value_dim] : 0.0f;
+        keys[i] = k[index];
+        dot += cells[i] * keys[i];
+    }
+    scratch[threadIdx.x] = dot;
+    __syncthreads();
+    const float decay = expf(a.alpha[row * a.heads + head]);
+    const float delta = column < a.value_dim
+        ? (v[head * a.value_dim + column] - decay * sum_four(scratch, lane)) *
+              a.beta[row * a.heads + head] : 0.0f;
+    float value = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const int index = chunk * 32 + i;
+        const float cell = cells[i] * decay + keys[i] * delta;
+        if (column < a.value_dim) state[static_cast<std::size_t>(index) * a.value_dim] = cell;
+        value += cell * q[index];
+    }
+    scratch[kThreads + threadIdx.x] = value;
+    __syncthreads();
+    if (chunk == 0 && column < a.value_dim)
+        a.out[(static_cast<std::size_t>(row) * a.heads + head) * a.value_dim + column] =
+            sum_four(scratch + kThreads, lane) / sqrtf(static_cast<float>(a.key_dim));
+}
+
+__device__ void rope(const MegaRope& a, int task) {
+    const int pairs = a.heads * (a.rot / 2);
+    const int blocks = (pairs + kThreads - 1) / kThreads;
+    const int row = task / blocks;
+    const int index = task % blocks * kThreads + threadIdx.x;
+    if (index >= pairs) return;
+    const int head = index / (a.rot / 2), i = index % (a.rot / 2);
+    float* x = a.x + (static_cast<std::size_t>(row) * a.heads + head) * a.width;
+    const int table = a.states[row].past * (a.rot / 2) + i;
+    const float low = x[i], high = x[i + a.rot / 2];
+    x[i] = low * a.cos[table] - high * a.sin[table];
+    x[i + a.rot / 2] = low * a.sin[table] + high * a.cos[table];
+}
+
+__device__ void cache(const MegaCache& a, int task) {
+    const int blocks = (a.width + kThreads - 1) / kThreads;
+    const int row = task / blocks;
+    const int col = task % blocks * kThreads + threadIdx.x;
+    if (col >= a.width) return;
+    const auto& s = a.states[row];
+    const std::size_t dst = static_cast<std::size_t>(s.past) * a.width + col;
+    const std::size_t src = static_cast<std::size_t>(row) * a.width + col;
+    s.k[dst] = a.k[src];
+    s.v[dst] = a.v[src];
+}
+
+__device__ __noinline__ void attention(const MegaAttention& a, int task, float* scratch) {
+    const int row = task / a.heads, head = task % a.heads;
+    const int kv_head = head / (a.heads / a.kv_heads);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const auto& state = a.states[row];
+    const float* q = a.q + (static_cast<std::size_t>(row) * a.heads + head) * a.width;
+    float* scores = scratch + kAttentionTile * kMaxHead;
+    float* scalars = scores + kAttentionTile;
+    float acc[2] = {};
+    if (threadIdx.x == 0) { scalars[0] = -CUDART_INF_F; scalars[1] = 0.0f; }
+    __syncthreads();
+    for (int first = 0; first <= state.past; first += kAttentionTile) {
+        const int count = min(kAttentionTile, state.past + 1 - first);
+        for (int i = threadIdx.x; i < count * a.width; i += kThreads) {
+            const int key = first + i / a.width, d = i % a.width;
+            scratch[i] = state.k[(static_cast<std::size_t>(key) * a.kv_heads + kv_head) * a.width + d];
+        }
+        __syncthreads();
+        for (int key = warp; key < count; key += kWarps) {
+            float dot = 0.0f;
+            for (int d = lane; d < a.width; d += 32) dot += q[d] * scratch[key * a.width + d];
+            dot = warp_sum(dot);
+            if (lane == 0) scores[key] = dot / sqrtf(static_cast<float>(a.width));
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float maximum = scalars[0];
+            for (int key = 0; key < count; ++key) maximum = fmaxf(maximum, scores[key]);
+            const float rescale = expf(scalars[0] - maximum);
+            float denominator = scalars[1] * rescale;
+            for (int key = 0; key < count; ++key) {
+                scores[key] = expf(scores[key] - maximum);
+                denominator += scores[key];
+            }
+            scalars[0] = maximum;
+            scalars[1] = denominator;
+            scalars[2] = rescale;
+        }
+        __syncthreads();
+        // All K readers have finished. The same tile now holds V.
+        for (int i = threadIdx.x; i < count * a.width; i += kThreads) {
+            const int key = first + i / a.width, d = i % a.width;
+            scratch[i] = state.v[(static_cast<std::size_t>(key) * a.kv_heads + kv_head) * a.width + d];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int d = threadIdx.x + part * kThreads;
+            if (d < a.width) {
+                acc[part] *= scalars[2];
+                for (int key = 0; key < count; ++key) acc[part] += scores[key] * scratch[key * a.width + d];
+            }
+        }
+        __syncthreads();
+    }
+    for (int part = 0; part < 2; ++part) {
+        const int d = threadIdx.x + part * kThreads;
+        if (d < a.width) {
+            const std::size_t offset = (static_cast<std::size_t>(row) * a.heads + head) * a.width;
+            const float gate = a.qg[2 * offset + a.width + d];
+            a.out[offset + d] = (acc[part] / scalars[1]) * sigmoid_value(gate);
+        }
+    }
+}
+
+__device__ void argmax(const MegaArgmax& a, int row, float* scratch) {
+    float value = -CUDART_INF_F;
+    int index = 0x7fffffff;
+    bool bad = false;
+    for (int i = threadIdx.x; i < a.width; i += kThreads) {
+        const float v = a.x[static_cast<std::size_t>(row) * a.width + i];
+        bad = bad || !isfinite(v);
+        if (v > value || (v == value && i < index)) { value = v; index = i; }
+    }
+    const int invalid = __syncthreads_or(bad);
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float v = __shfl_down_sync(0xffffffffu, value, offset);
+        const int i = __shfl_down_sync(0xffffffffu, index, offset);
+        if (v > value || (v == value && i < index)) { value = v; index = i; }
+    }
+    if ((threadIdx.x & 31) == 0) {
+        scratch[threadIdx.x >> 5] = value;
+        reinterpret_cast<int*>(scratch + 32)[threadIdx.x >> 5] = index;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        value = scratch[0]; index = reinterpret_cast<int*>(scratch + 32)[0];
+        for (int w = 1; w < kWarps; ++w) {
+            const int i = reinterpret_cast<int*>(scratch + 32)[w];
+            if (scratch[w] > value || (scratch[w] == value && i < index)) {
+                value = scratch[w]; index = i;
+            }
+        }
+        a.ids[row] = invalid ? -1 : index;
+    }
+}
+
+#define MEGA_QUANT_DISPATCH(TYPE, FN, ARGS, TASK) \
+    switch (TYPE) { \
+        case kTypeF32: FN<FloatUnit>(ARGS, TASK); break; \
+        case kTypeQ4_0: FN<Q4_0Block>(ARGS, TASK); break; \
+        case kTypeQ4_1: FN<Q4_1Block>(ARGS, TASK); break; \
+        case kTypeQ5_K: FN<Q5_KBlock>(ARGS, TASK); break; \
+        case kTypeQ6_K: FN<Q6_KBlock>(ARGS, TASK); break; \
+        case kTypeQ8_0: FN<Q8Unit>(ARGS, TASK); break; \
+    }
+
+__global__ void persistent_decode(const MegaInstruction* program, int count, bool reuse) {
+    extern __shared__ float arena[];
+    float* norm_scratch = arena;
+    float* gdn_scratch = arena + (reuse ? 0 : kNormFloats);
+    float* attention_scratch = arena + (reuse ? 0 : kNormFloats + kGdnFloats);
+    auto grid = cooperative_groups::this_grid();
+    for (int pc = 0; pc < count; ++pc) {
+        const auto& instruction = program[pc];
+        for (int task = blockIdx.x; task < instruction.tasks; task += gridDim.x) {
+            switch (instruction.op) {
+                case MegaOp::Embedding:
+                    MEGA_QUANT_DISPATCH(instruction.embedding.type, embed, instruction.embedding, task);
+                    break;
+                case MegaOp::Linear:
+                    MEGA_QUANT_DISPATCH(instruction.linear.type, linear_tile, instruction.linear, task);
+                    break;
+                case MegaOp::Norm: norm(instruction.norm, task, norm_scratch); break;
+                case MegaOp::Quantize: quantize(instruction.quantize, task); break;
+                case MegaOp::Conv: conv(instruction.conv, task); break;
+                case MegaOp::Gdn: gdn(instruction.gdn, task, gdn_scratch); break;
+                case MegaOp::Rope: rope(instruction.rope, task); break;
+                case MegaOp::Cache: cache(instruction.cache, task); break;
+                case MegaOp::Attention: attention(instruction.attention, task, attention_scratch); break;
+                case MegaOp::Argmax: argmax(instruction.argmax, task, norm_scratch); break;
+            }
+            __syncthreads();
+        }
+        grid.sync();
+    }
+}
+#undef MEGA_QUANT_DISPATCH
+}  // namespace
+
+int mega_linear_tasks(int batch, int out_dim) {
+    const int tile = batch <= 2 ? batch : 4;
+    return (out_dim + kWarps - 1) / kWarps * ((batch + tile - 1) / tile);
+}
+
+bool mega_supports_type(int type) { return quant_block_size(type) != 0; }
+
+Status launch_megakernel(const MegaInstruction* program, int count,
+                        MegaArena arena, MegaLaunchInfo* info) {
+    if (info != nullptr) *info = {};
+    if (program == nullptr || count <= 0) return Status::Error;
+    int device = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaGetDeviceProperties(&prop, device) != cudaSuccess) return Status::Error;
+    if (!prop.cooperativeLaunch) return Status::Unsupported;
+    bool reuse = arena == MegaArena::Reuse;
+    const std::size_t shared = (reuse ? kAttentionFloats : kSeparateFloats) * sizeof(float);
+    int resident = 0;
+    cudaFuncAttributes attributes{};
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, persistent_decode,
+                                                     kThreads, shared) != cudaSuccess ||
+        cudaFuncGetAttributes(&attributes, persistent_decode) != cudaSuccess || resident == 0)
+        return Status::Error;
+    const int blocks = prop.multiProcessorCount * resident;
+    void* args[] = {&program, &count, &reuse};
+    if (cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(persistent_decode),
+                                   dim3(blocks), dim3(kThreads), args, shared, nullptr) != cudaSuccess)
+        return Status::Error;
+    if (info != nullptr)
+        *info = {count, 1, blocks, kThreads, attributes.numRegs, resident, shared};
+    return finish_launch();
+}
+}  // namespace instinct::kernel::cuda

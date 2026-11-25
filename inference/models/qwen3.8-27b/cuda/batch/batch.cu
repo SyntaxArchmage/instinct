@@ -23,6 +23,8 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
                                     DeviceBatchState* scratch, float* logits,
                                     std::int32_t* ids,
                                     std::string* error) const {
+    if (decode_dispatch_ != DecodeDispatch::Conventional)
+        return decode_megakernel(tokens, batch, states, scratch, logits, ids, error);
     if (tokens == nullptr || states == nullptr || scratch == nullptr ||
         (logits == nullptr) == (ids == nullptr) || batch <= 0) {
         return fail(error, "invalid tokens, states, scratch, output, or batch");
