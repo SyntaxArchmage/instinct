@@ -1696,3 +1696,22 @@ kv_len 函数（serial/group 同一 partition，batch-vs-single 逐位，real_at
 tuning ctx-4096 **decode median 68.057 → 69.058 t/s（+1.47%，reps 69.14/69.12/69.03/
 68.96/69.06）**，prefill median 1590.54 → 1591.47（控制项在带内）；b8 的 ~3% 代价
 按记录接受。
+
+**prefill key-split rung 的分级步：28672 → 30720 keys（2026-11-25）**：
+`kAttentionPrefillSplitMaxKeys` 从 28672 提到 30720，32K prompt 的 16 个深 chunk
+（kv_len 28672..30592）改走已有的 4-way key split，最深的 17 个 chunk（30720..32768，
+~4 s）继续留在 unsplit tiled kernel 作为 32K decode 前的 cool tail，split 窗口在
+~38 s 结束。只有 bound 与它所在的 route predicate 改动，split kernel、row-indexed
+partials、fixed-order combine 与 grow-only scratch 都与 bound 无关。机制行
+（`test_cuda_attention`，idle GPU 1，两棵树一致）：**128/30720 直接 split 12079.8 /
+12102.7 vs 同形状 unsplit 14998.5 / 15014.9 µs/call = 0.805x / 0.806x（门 ≤0.90x）**，
+128/28672 现走 split（11267.9 / 11289.5 µs）；one-split 输出与 tiled kernel 逐位相同，
+4-way 的 max_abs 1.74e-5 仍在深桶记录的 5e-5 包络内；route pins 为
+28672/30719→split、30720/32768→unsplit。deployed standard tier（build-cuda-croqtile）：
+ctx-32768 prefill median **782.59 t/s vs 779.36 baseline（+0.41%）**，但本轮三 rep 跑在
+66/72/75 °C 而 baseline 在 63/70/73 °C；同 session 的 clean-vs-changed 4 对
+interleaved A/B 全部为正（+3.00/+1.68/+0.30/+0.61%，中位 +1.14%），按温度对齐后
+changed 在 clean 曲线上方约 1%，所以该 0.09% 的绝对值缺口归因于 session 温度而非
+机制。decode 四格均在 baseline 的 99.5% 以上（63.66/75.20/78.16/79.84 t/s），peak
+device bytes 不变；1K/4K/128 prefill 与 decode 的代码路径在 [28672, 30720) 之外的
+输入上与该常量无关，其读数差异为 session 噪声。
