@@ -65,6 +65,30 @@ __device__ __forceinline__ void load_span(const float* base, int lane,
     }
 }
 
+// Pointer-shaped load_span for the prefill key walk. The caller folds this
+// lane's own offset into the pointer once (4*lane in the wide layout, lane in
+// the strided one) and advances it by the cache span, so a key step carries no
+// per-load address recomputation; the addresses it forms are byte-for-byte
+// load_span's.
+template <int Values, bool Wide>
+__device__ __forceinline__ void load_span_ptr(const float* p,
+                                              float (&values)[Values]) {
+    if constexpr (Wide) {
+        static_assert(Values % 4 == 0, "the wide span layout needs whole float4s");
+#pragma unroll
+        for (int half = 0; half < Values / 4; ++half) {
+            const float4 group = *reinterpret_cast<const float4*>(p + 128 * half);
+            values[4 * half + 0] = group.x;
+            values[4 * half + 1] = group.y;
+            values[4 * half + 2] = group.z;
+            values[4 * half + 3] = group.w;
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < Values; ++i) values[i] = p[32 * i];
+    }
+}
+
 // Same load, pre-scaled: q is scaled by 1/sqrt(d)*log2(e) once on the way into
 // the online softmax.
 template <int Values, bool Wide = false>
@@ -419,31 +443,40 @@ __global__ void attention_kernel(const float* __restrict__ q,
     const int base_keys = kv_len - q_len + first;
     const int last_keys = base_keys + rows;
     const std::size_t span = static_cast<std::size_t>(kv_heads) * kHeadDim;
-    std::size_t offset = static_cast<std::size_t>(kv_head) * kHeadDim;
+    // The key walk holds both streams as lane-folded pointers advanced by span
+    // and peels the last key out of the loop, so no key step re-derives the
+    // addresses and the double-buffer copy is unconditional. Key order, the
+    // per-row update and every load address are unchanged.
+    const float* kp =
+        k + static_cast<std::size_t>(kv_head) * kHeadDim +
+        (kWide ? 4 * lane : lane);
+    const float* vp =
+        v + static_cast<std::size_t>(kv_head) * kHeadDim +
+        (kWide ? 4 * lane : lane);
     float current_k[Values];
     float current_v[Values];
     float next_k[Values];
     float next_v[Values];
     if (last_keys > 0) {
-        load_span<Values, kWide>(k, lane, offset, current_k);
-        load_span<Values, kWide>(v, lane, offset, current_v);
-    }
-    for (int j = 0; j < last_keys; ++j) {
-        const bool has_next = j + 1 < last_keys;
-        if (has_next) {
-            load_span<Values, kWide>(k, lane, offset + span, next_k);
-            load_span<Values, kWide>(v, lane, offset + span, next_v);
-        }
-        attend_tile_key<Values, Rows>(q_values, current_k, current_v, j, base_keys,
-                                      rows, acc, running_max, running_sum);
-        if (has_next) {
+        load_span_ptr<Values, kWide>(kp, current_k);
+        load_span_ptr<Values, kWide>(vp, current_v);
+        for (int j = 0; j + 1 < last_keys; ++j) {
+            kp += span;
+            vp += span;
+            load_span_ptr<Values, kWide>(kp, next_k);
+            load_span_ptr<Values, kWide>(vp, next_v);
+            attend_tile_key<Values, Rows>(q_values, current_k, current_v, j,
+                                          base_keys, rows, acc, running_max,
+                                          running_sum);
 #pragma unroll
             for (int i = 0; i < Values; ++i) {
                 current_k[i] = next_k[i];
                 current_v[i] = next_v[i];
             }
-            offset += span;
         }
+        attend_tile_key<Values, Rows>(q_values, current_k, current_v,
+                                      last_keys - 1, base_keys, rows, acc,
+                                      running_max, running_sum);
     }
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
@@ -516,32 +549,37 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
     const int end = min(begin + chunk, last_keys);
     const std::size_t span = static_cast<std::size_t>(kv_heads) * kHeadDim;
     if (begin < end) {
-        std::size_t offset =
-            static_cast<std::size_t>(begin) * span + kv_head * kHeadDim;
+        // Same peeled, lane-folded pointer walk as the unsplit tile (see
+        // attention_kernel): begin < end here, so the last key is chunk end - 1.
+        const float* kp = k + static_cast<std::size_t>(begin) * span +
+                          static_cast<std::size_t>(kv_head) * kHeadDim +
+                          (kWide ? 4 * lane : lane);
+        const float* vp = v + static_cast<std::size_t>(begin) * span +
+                          static_cast<std::size_t>(kv_head) * kHeadDim +
+                          (kWide ? 4 * lane : lane);
         float current_k[Values];
         float current_v[Values];
         float next_k[Values];
         float next_v[Values];
-        load_span<Values, kWide>(k, lane, offset, current_k);
-        load_span<Values, kWide>(v, lane, offset, current_v);
-        for (int j = begin; j < end; ++j) {
-            const bool has_next = j + 1 < end;
-            if (has_next) {
-                load_span<Values, kWide>(k, lane, offset + span, next_k);
-                load_span<Values, kWide>(v, lane, offset + span, next_v);
-            }
+        load_span_ptr<Values, kWide>(kp, current_k);
+        load_span_ptr<Values, kWide>(vp, current_v);
+        for (int j = begin; j + 1 < end; ++j) {
+            kp += span;
+            vp += span;
+            load_span_ptr<Values, kWide>(kp, next_k);
+            load_span_ptr<Values, kWide>(vp, next_v);
             attend_tile_key<Values, Rows>(q_values, current_k, current_v, j,
                                           base_keys, rows, acc, running_max,
                                           running_sum);
-            if (has_next) {
 #pragma unroll
-                for (int i = 0; i < Values; ++i) {
-                    current_k[i] = next_k[i];
-                    current_v[i] = next_v[i];
-                }
-                offset += span;
+            for (int i = 0; i < Values; ++i) {
+                current_k[i] = next_k[i];
+                current_v[i] = next_v[i];
             }
         }
+        attend_tile_key<Values, Rows>(q_values, current_k, current_v, end - 1,
+                                      base_keys, rows, acc, running_max,
+                                      running_sum);
     }
     const std::size_t stats_base =
         static_cast<std::size_t>(q_len) * heads * splits * kHeadDim;
