@@ -64,7 +64,53 @@ struct Q8Unit {
     }
 };
 
-template <typename Unit, int Tokens>
+// Eight-lane groups: one 32-value block per group, four values per lane. The
+// task covers a whole CTA of blocks so the quantizer keeps the spread fill's
+// coalescing while staying inside the persistent grid.
+constexpr int kQuantizeLanes = 8;
+constexpr int kQuantizeUnitsPerTask = kThreads / kQuantizeLanes;
+// Four lanes per 32-value unit, so a warp step covers eight units.
+constexpr int kLinearUnitsPerWarp = 32 / kLinearLanesPerUnit;
+
+// Device-side copies of the batch-tile policies: the exported host task counts
+// own the rules, and the tile dispatchers must select exactly those tiles or a
+// task would cover batch rows the plan never scheduled.
+__host__ __device__ constexpr int linear_token_tile(int batch) {
+    return batch <= 2 ? (batch < 1 ? 1 : batch) : 4;
+}
+__host__ __device__ constexpr int linear_dp4a_token_tile(int batch) {
+    return batch <= 2 ? (batch < 1 ? 1 : batch) : (batch <= 4 ? 4 : 8);
+}
+constexpr bool tile_policy_matches(int batch) {
+    return batch > 64 ||
+           (linear_token_tile(batch) == mega_linear_token_tile(batch) &&
+            linear_dp4a_token_tile(batch) == mega_linear_dp4a_token_tile(batch) &&
+            tile_policy_matches(batch + 1));
+}
+static_assert(tile_policy_matches(1), "tile dispatch must match the exported policies");
+
+// One packed int8 word per four activation values, rounded with the shared
+// per-block rule.
+__device__ __forceinline__ int pack_q8_quad(const float4& values, float inv) {
+    const int q0 = q8_value(values.x, inv) & 0xFF;
+    const int q1 = q8_value(values.y, inv) & 0xFF;
+    const int q2 = q8_value(values.z, inv) & 0xFF;
+    const int q3 = q8_value(values.w, inv) & 0xFF;
+    return q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+}
+
+// Byte of `element` (0..31) inside its 32-value block of the lane-major plane:
+// the same permutation q8_group_offset gives the dp4a tiles, read element-wise.
+__device__ __forceinline__ int q8_element_offset(int element) {
+    const int group = element >> 2;
+    return (group & 3) * kQ8LaneBytes + (group >> 2) * 4 + (element & 3);
+}
+
+// Scalar tile: one warp owns one output row and lane L takes element L of each
+// 32-value group, the mapping the f32 and K-quant decoders use. With
+// `Quantized` the activation is the int8 block plane, and scale * value is the
+// same f32 product the fill would have stored, so those outputs stay bitwise.
+template <typename Unit, int Tokens, bool Quantized>
 __device__ __noinline__ void linear(const MegaLinear& a, int task) {
     const int row_blocks = (a.out_dim + kWarps - 1) / kWarps;
     const int first = task / row_blocks * Tokens;
@@ -72,17 +118,31 @@ __device__ __noinline__ void linear(const MegaLinear& a, int task) {
     if (row >= a.out_dim) return;
     const int lane = threadIdx.x & 31;
     const int units = a.in_dim / Unit::kSize;
+    const int groups = Unit::kSize / 32;
     const auto* weight = static_cast<const std::uint8_t*>(a.weight) +
         static_cast<std::size_t>(row) * units * Unit::kBytes;
+    const auto* quantized = reinterpret_cast<const std::int8_t*>(a.x);
+    const int scale_row = a.in_dim / 32;
     float sums[Tokens] = {};
     for (int unit = 0; unit < units; ++unit) {
-        for (int group = 0; group < Unit::kSize / 32; ++group) {
+        for (int group = 0; group < groups; ++group) {
             const float w = Unit::warp_value(weight + unit * Unit::kBytes, lane, group);
-            const int col = unit * Unit::kSize + group * 32 + lane;
+            const int column = unit * Unit::kSize + group * 32 + lane;
+            const int block = unit * groups + group;
+            const int quantized_column =
+                unit * Unit::kSize + group * 32 + q8_element_offset(lane);
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
-                if (first + t < a.batch)
-                    sums[t] += w * a.x[static_cast<std::size_t>(first + t) * a.in_dim + col];
+                if (first + t >= a.batch) continue;
+                const std::size_t base = static_cast<std::size_t>(first + t) * a.in_dim;
+                if constexpr (Quantized) {
+                    const float value =
+                        a.x_scales[static_cast<std::size_t>(first + t) * scale_row + block] *
+                        static_cast<float>(quantized[base + quantized_column]);
+                    sums[t] += w * value;
+                } else {
+                    sums[t] += w * a.x[base + column];
+                }
             }
         }
     }
@@ -95,11 +155,88 @@ __device__ __noinline__ void linear(const MegaLinear& a, int task) {
     }
 }
 
+// int8 dp4a tile: one warp owns one output row and four lanes share one
+// 32-value unit, so a warp step covers eight units and each lane's two dp4a
+// consume the int2 the quantizer wrote at q8_lane_offset. Q4_0's signed lane
+// pack makes the integer dot the whole product; Q4_1 stays unsigned and pays
+// the block's min term with the lane's activation sum. Both fold the per-block
+// activation scale in after the dot, so the accumulation stays f32.
+template <typename Unit, int Tokens>
+__device__ __noinline__ void linear_dp4a(const MegaLinear& a, int task) {
+    const int row_blocks = (a.out_dim + kWarps - 1) / kWarps;
+    const int first = task / row_blocks * Tokens;
+    const int row = task % row_blocks * kWarps + (threadIdx.x >> 5);
+    if (row >= a.out_dim) return;
+    const int lane = threadIdx.x & 31;
+    const int lane_in_unit = lane % kLinearLanesPerUnit;
+    const int unit_slot = lane / kLinearLanesPerUnit;
+    const int units = a.in_dim / Unit::kSize;
+    const int scale_row = a.in_dim / 32;
+    const auto* weight = static_cast<const std::uint8_t*>(a.weight) +
+        static_cast<std::size_t>(row) * units * Unit::kBytes;
+    const auto* quantized = reinterpret_cast<const std::int8_t*>(a.x);
+    const int column = q8_lane_offset(lane_in_unit);
+    float sums[Tokens] = {};
+    for (int unit = unit_slot; unit < units; unit += kLinearUnitsPerWarp) {
+        int packed_low = 0, packed_high = 0;
+        float weight_scale = 0.0f, weight_min = 0.0f;
+        if constexpr (Unit::kDp4aMin) {
+            Unit::lane_int8_min(weight + unit * Unit::kBytes, lane_in_unit,
+                                packed_low, packed_high, weight_scale, weight_min);
+        } else {
+            Unit::lane_int8(weight + unit * Unit::kBytes, lane_in_unit, packed_low,
+                            packed_high);
+            weight_scale = load_f16(weight + unit * Unit::kBytes);
+        }
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            if (first + t >= a.batch) continue;
+            const std::size_t base = static_cast<std::size_t>(first + t) * a.in_dim +
+                                     unit * Unit::kSize + column;
+            const int2 act = *reinterpret_cast<const int2*>(quantized + base);
+            const float act_scale =
+                a.x_scales[static_cast<std::size_t>(first + t) * scale_row + unit];
+            const int dot = __dp4a(packed_low, act.x, __dp4a(packed_high, act.y, 0));
+            if constexpr (Unit::kDp4aMin) {
+                const int lane_sum =
+                    __dp4a(act.x, 0x01010101, __dp4a(act.y, 0x01010101, 0));
+                sums[t] = fmaf(static_cast<float>(dot) * weight_scale +
+                                   static_cast<float>(lane_sum) * weight_min,
+                               act_scale, sums[t]);
+            } else {
+                sums[t] = fmaf(static_cast<float>(dot), weight_scale * act_scale,
+                               sums[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        const float total = warp_sum(sums[t]);
+        if (lane == 0 && first + t < a.batch)
+            store_epilogue(total, static_cast<std::size_t>(first + t) * a.out_dim + row,
+                           row, a.epilogue, a.out);
+    }
+}
+
+// Both tiles dispatch on the batch tile the plan builder used for the task
+// count, so mega_linear_token_tile and mega_linear_dp4a_token_tile stay the
+// policy. The scalar tile keeps the narrow batch tile: its 8-row variant costs
+// the whole executor its third resident CTA (measured 190 vs 168 registers).
+template <typename Unit, bool Quantized>
+__device__ void linear_scalar_tile(const MegaLinear& a, int task) {
+    const int tile = linear_token_tile(a.batch);
+    if (tile == 1) linear<Unit, 1, Quantized>(a, task);
+    else if (tile == 2) linear<Unit, 2, Quantized>(a, task);
+    else linear<Unit, 4, Quantized>(a, task);
+}
+
 template <typename Unit>
-__device__ void linear_tile(const MegaLinear& a, int task) {
-    if (a.batch == 1) linear<Unit, 1>(a, task);
-    else if (a.batch == 2) linear<Unit, 2>(a, task);
-    else linear<Unit, 4>(a, task);
+__device__ void linear_dp4a_tile(const MegaLinear& a, int task) {
+    const int tile = linear_dp4a_token_tile(a.batch);
+    if (tile == 1) linear_dp4a<Unit, 1>(a, task);
+    else if (tile == 2) linear_dp4a<Unit, 2>(a, task);
+    else if (tile == 4) linear_dp4a<Unit, 4>(a, task);
+    else linear_dp4a<Unit, 8>(a, task);
 }
 
 __device__ void norm(const MegaNormArgs& a, int row, float* scratch) {
@@ -122,12 +259,35 @@ __device__ void norm(const MegaNormArgs& a, int row, float* scratch) {
     }
 }
 
+// Fills the int8 block planes a Quantize instruction wrote: one 32-value block
+// per eight-lane group, one float4 load per lane, the eight-lane max tree of the
+// shared quantizer, and the lane-major word store the dp4a tile reads. The
+// block max is seeded at zero like the standalone quantizer, so an all-NaN
+// block keeps a zero scale instead of poisoning the row. A tail task clamps to
+// the last block rather than returning, because the width-8 max needs its whole
+// group live.
 __device__ void quantize(const MegaQuantize& a, int task) {
-    const int i = task * kThreads + threadIdx.x;
-    const float value = i < a.elements ? a.x[i] : 0.0f;
-    const float scale = q8_scale(q8_block_max(value));
-    if (i < a.elements)
-        a.out[i] = scale * static_cast<float>(q8_value(value, q8_inv_scale(scale)));
+    const int blocks = a.elements / kQ8BlockValues;
+    if (blocks <= 0) return;
+    const int unit = task * kQuantizeUnitsPerTask + threadIdx.x / kQuantizeLanes;
+    const int lane = threadIdx.x % kQuantizeLanes;
+    const bool active = unit < blocks;
+    const int block = active ? unit : blocks - 1;
+    const float4 values = *reinterpret_cast<const float4*>(
+        a.x + static_cast<std::size_t>(block) * kQ8BlockValues + lane * 4);
+    float max_abs = 0.0f;
+    max_abs = fmaxf(max_abs, fmaxf(fmaxf(fabsf(values.x), fabsf(values.y)),
+                                   fmaxf(fabsf(values.z), fabsf(values.w))));
+#pragma unroll
+    for (int offset = kQuantizeLanes / 2; offset > 0; offset >>= 1)
+        max_abs = fmaxf(max_abs,
+                        __shfl_xor_sync(0xFFFFFFFFu, max_abs, offset, kQuantizeLanes));
+    const float scale = q8_scale(max_abs);
+    const int packed = pack_q8_quad(values, q8_inv_scale(scale));
+    if (!active) return;
+    *reinterpret_cast<int*>(a.out + static_cast<std::size_t>(block) * kQ8BlockValues +
+                            q8_group_offset(lane)) = packed;
+    if (lane == 0) a.scales[block] = scale;
 }
 
 __device__ void conv(const MegaConv& a, int task) {
@@ -333,6 +493,19 @@ __device__ void argmax(const MegaArgmax& a, int row, float* scratch) {
         case kTypeQ8_0: FN<Q8Unit>(ARGS, TASK); break; \
     }
 
+// Linear picks the tile by weight type: the two q4 units run the int8 dp4a
+// tile over the quantized activation plane, Q5_K keeps its scalar tile over the
+// same plane, and the f32/Q6_K/Q8_0 rows read the activation buffer directly.
+#define MEGA_LINEAR_DISPATCH(TYPE, ARGS, TASK) \
+    switch (TYPE) { \
+        case kTypeQ4_0: linear_dp4a_tile<Q4_0Block>(ARGS, TASK); break; \
+        case kTypeQ4_1: linear_dp4a_tile<Q4_1Block>(ARGS, TASK); break; \
+        case kTypeQ5_K: linear_scalar_tile<Q5_KBlock, true>(ARGS, TASK); break; \
+        case kTypeQ6_K: linear_scalar_tile<Q6_KBlock, false>(ARGS, TASK); break; \
+        case kTypeF32: linear_scalar_tile<FloatUnit, false>(ARGS, TASK); break; \
+        case kTypeQ8_0: linear_scalar_tile<Q8Unit, false>(ARGS, TASK); break; \
+    }
+
 __global__ void persistent_decode(const MegaInstruction* program, int count, bool reuse) {
     extern __shared__ float arena[];
     float* norm_scratch = arena;
@@ -347,7 +520,7 @@ __global__ void persistent_decode(const MegaInstruction* program, int count, boo
                     MEGA_QUANT_DISPATCH(instruction.embedding.type, embed, instruction.embedding, task);
                     break;
                 case MegaOp::Linear:
-                    MEGA_QUANT_DISPATCH(instruction.linear.type, linear_tile, instruction.linear, task);
+                    MEGA_LINEAR_DISPATCH(instruction.linear.type, instruction.linear, task);
                     break;
                 case MegaOp::Norm: norm(instruction.norm, task, norm_scratch); break;
                 case MegaOp::Quantize: quantize(instruction.quantize, task); break;
@@ -364,11 +537,22 @@ __global__ void persistent_decode(const MegaInstruction* program, int count, boo
     }
 }
 #undef MEGA_QUANT_DISPATCH
+#undef MEGA_LINEAR_DISPATCH
 }  // namespace
 
 int mega_linear_tasks(int batch, int out_dim) {
-    const int tile = batch <= 2 ? batch : 4;
+    const int tile = mega_linear_token_tile(batch);
     return (out_dim + kWarps - 1) / kWarps * ((batch + tile - 1) / tile);
+}
+
+int mega_linear_dp4a_tasks(int batch, int out_dim) {
+    const int tile = mega_linear_dp4a_token_tile(batch);
+    return (out_dim + kWarps - 1) / kWarps * ((batch + tile - 1) / tile);
+}
+
+int mega_quantize_tasks(int elements) {
+    const int blocks = elements / static_cast<int>(kQ8_0BlockSize);
+    return (blocks + kQuantizeUnitsPerTask - 1) / kQuantizeUnitsPerTask;
 }
 
 bool mega_supports_type(int type) { return quant_block_size(type) != 0; }

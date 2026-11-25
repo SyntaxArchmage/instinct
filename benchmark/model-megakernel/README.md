@@ -4,6 +4,11 @@
 详见 [design 23](../../docs/design/23-model-megakernel-dispatch.md)。
 当前版本可运行 B1–64，明显慢于 conventional；不要作为 production 性能升级使用。
 
+Piano 第一轮已通过独立 performance KEEP：原生 Instinct Q4 dp4a tiles 将 B1/context128
+从105.6ms降至70.8ms，B64从2706.5ms降至1666.0ms。FP32/original GGUF/q8 rounding 不变，
+没有引入外部 Mega kernel library。六个稳态 cells、正确性与 sanitizer 摘要见
+[rsi-readout.json](rsi-readout.json)；这些提升来自 quantized linear，本轮未证明 shared reuse 加速。
+
 worktree：`/home/albert/.codex/worktrees/3a80/instinct-model-megakernel`，branch：
 `research/model-megakernel`，基于 `a9390b1`。旧的机制实验仍保留在
 `research/megakernel-lifetimes` worktree，没有用其 microbenchmark 数字替代本轮模型测量。
@@ -108,17 +113,17 @@ persistent kernel，不能把结果写成全部现有 kernels 的 sanitizer 验�
 ## 解读结果
 
 - `shared_bytes` 列是 dynamic arena bytes：separate18,048、reuse16,512；occupancy API
-  另外计入 kernel 的其他资源。两种模式都是160 registers/thread、3 CTA/SM。
+  另外计入 kernel 的其他资源。初稿两种模式均160 registers/thread；C1均168，仍3 CTA/SM。
 - 每档首步包含 buffer allocation；摘要去掉首步，只剩两步诊断样本，不能当稳定性能 gate。
 - `wall_ms` 包含 host plan、uploads、同步和 logits download。Conventional 的未知 kernel
   统计用 `-1` 标出，不是测得零 launches。
 - 相对 conventional 的 dot/reduction 顺序不同；q8 rounding 保留，但不声称 bitwise。
   Separate/reuse 必须对所有 logits bitwise，一旦不一致测试失败。
-- 当前 B1约99ms、B16约689ms，远慢于同 build 的12.4/45.0ms。B64可运行，但约2.68s/step；
+- C1 之前的机制初稿 B1约99ms、B16约689ms，远慢于同 build 的12.4/45.0ms；B64约2.68s/step。
   这证明 capability，不证明高效 serving，更不证明是 resource reuse 解锁了 B64。
 
-Size measurement also supports `--extended-sizes --batches 1,4,16,32,64 --contexts 128`.
-The fixture emits its numeric conventional batch limit; unsupported timings remain absent
-and the same-history conventional B3 full-logits oracle is checked. Failed cells are retained
-and later cells are still attempted. Select long contexts 8192/16384 separately; their availability
-is unvalidated. Only 10 warmups, 50 steps and 3 repetitions qualify for the steady-state gate.
+Size measurement 支持 `--extended-sizes --batches 1,4,16,32,64 --contexts 128`。
+Fixture 输出实际 conventional batch limit；unsupported timing 保持空缺，仍检查 same-history
+conventional B3 full-logits oracle。Failed cells 保留，后续 cells 继续测试。
+Context8192/16384 单独选择，目前未验证；只有10 warmups、50 steps、3 repetitions
+可用于 steady-state gate。B32/B64/context128 已在第一轮 incumbent 和 candidate 完成该验证。

@@ -235,19 +235,65 @@ Piano `/home/albert/workspace/piano/recipes/workflows/instinct-megakernel-rsi.ym
 preflight → plan → implement → verify → summary。下载、toolchain、external adapters 和
 measurement bring-up 不进入 loop。CroqTile 的已有 lifetime/HB reuse 是可复用能力。
 
-当前提交起点与准备代码，尚未启动真实 agent campaign。未来 loop 不自动 commit/push，
-不替换 production dispatch，不伪造 GPU-1 standard gate；有界 launcher 与 owned preimages
-保留研究候选及失败证据。
+Campaign `qwen27b-fp32-gpu0-10h` 已于 2026-11-25 17:28:13 UTC 启动，使用 physical GPU0；
+Piano 位于独立 research worktree。Workers 不 commit/push；用户已授权 supervisor 在
+finalized round boundary review 后提交并 push research branch。Production dispatch 保持 opt-in。
+有界 launcher 与 owned preimages 保留研究候选及失败证据，不伪造 GPU1 standard gate。
+
+## 第一轮：恢复 quantized linear 的效率
+
+`C1-dp4a-quantized-linear` 已由独立 verify 判定 performance KEEP。改动在原生 Instinct
+executor：Q4_0/Q4_1 使用 packed-int8 dp4a、1/2/4/8 batch tiles，Quantize 复用已有 model-owned
+workspace 存 lane-major int8 plane 和 per-32-value FP32 scales，沿用 quant helpers；CTA fill
+body 目前仍独立实现，并未抽取 production quantizer 的整个 device body。Q5_K 恢复原 q8-rounded
+FP32 input，仍用 scalar tile；其余格式保留 FP32 input。Op 输入输出、KV 和 accumulation
+继续使用 FP32；Q4 projections 内部读 int8 plane，保存的是原有 q8 rounding 后的整数，
+dot 的运算顺序改变，相对 oracle 使用 tolerance，非 bitwise。GGUF bytes 不变，未引入
+外部 library 或切换 FP16/BF16。
+
+每个 cell 为 10 warmups、50 measured steps、3 independent repetitions；记录 decode_batch
+API wall time。下表 candidate 来自独立 verify，incumbent 来自改动前冻结的同 case 测量。
+
+| Batch/context | Incumbent ms | Candidate ms | Candidate reuse ms | Same-run conventional ms |
+|---|---:|---:|---:|---:|
+| 1/128 | 105.599 | 70.822 | 70.752 | 12.592 |
+| 4/128 | 204.838 | 156.203 | 156.225 | 25.229 |
+| 16/128 | 701.163 | 466.955 | 466.611 | 44.802 |
+| 1/4096 | 272.161 | 236.326 | 236.104 | 12.944 |
+| 32/128 | 1371.906 | 859.059 | 858.876 | unsupported，conventional cap16 |
+| 64/128 | 2706.502 | 1665.970 | 1662.404 | 同上 |
+
+B1 primary gate 改善约 1.49×，六个 covered cells 均改善。B32/B64 在 incumbent 已完成稳态
+验证，因此不是本轮新增 capability。Incumbent combined B32/B64 command 遭到 10-minute
+timeout；保留完整通过的 B32 三次测量，B64 单独重测，不使用中断的 B64 样本。
+
+真实模型 B1/2/4/8/16/32/64 三步 full-logits、top1、state cursors、argmax 检查通过，
+separate/reuse bitwise，implement 与独立 verify 的 memcheck 均零 errors。相对 conventional
+仍采用逐元素 `atol0.3 + rtol0.2*abs(reference)`，没有放宽 tolerance。Context128 的 incumbent
+最大 absolute error 为 0.19234553，candidate 为 0.37578535；context4096 则为 0.20928097 和
+0.20405912。已接受的 worker derivative narrative 把 incumbent error 错写成 conventional
+self-oracle 的 0.0；raw evidence 保留，此处及 readout 修正该字段。
+
+本轮 C1 统一 tile8 的中间版本使用 190 registers/thread、2 CTA/SM；限制 scalar 为 tile1/2/4 后降到
+168 registers/thread、3 CTA/SM，Q4 dp4a 仍可用 tile8。独立 NCU 观察 achieved occupancy
+18.75%、DRAM 7.81%、零 local spill requests。该 profile 没有隔离全部 phases，不能单凭
+它断言 compute 已不再是 limiter。Locked-clock 的 96.9ms 不用于性能排名。
+
+Shared arenas 仍为 separate18,048/reuse16,512 bytes，两种模式仍是3 CTA/SM。这一轮验证
+quantized linear 优化，不证明 shared reuse 能显著扩大高效 batch。Candidate 在 B1 仍比
+conventional 慢约5.62×，B1/context4096 慢约18.26×，没有超越全部 references。
+
+可入库结果与 raw artifact hashes 见 [rsi-readout.json](../../benchmark/model-megakernel/rsi-readout.json)。
 
 ## OPEN
 
 - 保留现有 optimized quantized linear/tile 的 arithmetic 与效率：将可复用 device bodies
   纳入 task executor，避免通用 f32 dot 成为模型性能对照中的混杂因素。
-- Register lifetime/role specialization：降低全模型 160-register reservation，验证是否
+- Register lifetime/role specialization：降低全模型当前 168-register reservation，验证是否
   能恢复 linear phases 的 residency，并测 spills；不能把 shared arena 的成功当作答案。
 - 基于依赖的 tile-level scheduling：减少全 grid barriers，定义 producer/consumer
   ownership 与 async completion 后，再测试前后 op 的片上 activation reuse。
 - Plan/address caching：当前每步都构建并上传 program；应在权重/shape稳定且 KV 地址不变
   时更新必要字段，再分别测 GPU-only 与端到端开销。
 - 更长 context、更多自然 prompt、task quality、non-greedy/speculative 路径和 serving
-  SLO 尚未验证；B32/B64 的稳态吞吐也不能用这组短 smoke 替代。
+  SLO 尚未验证；B32/B64/context128 已完成稳态验证，不能外推为高效 serving。

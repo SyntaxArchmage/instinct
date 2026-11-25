@@ -1,0 +1,337 @@
+{
+  "schema_version": 1,
+  "campaign": "qwen27b-fp32-gpu0-10h",
+  "round": 1,
+  "candidate": "C1-dp4a-quantized-linear",
+  "verdict": "keep",
+  "keep_kind": "performance",
+  "precision_policy": "fp32-original-gguf-q8",
+  "measurement": {
+    "warmup": 10,
+    "steps": 50,
+    "repetitions": 3,
+    "scope": "decode_batch API wall; plan/uploads/sync/logits included; prefill/reset/oracle/checks outside timer",
+    "history": "ragged context+row%3; teacher-forced token 1004+row%3+step"
+  },
+  "identity": {
+    "head": "ce9b7c1d78e428daa4056d611567ecccd2b2a843",
+    "branch": "research/model-megakernel",
+    "modified_tracked_files": [
+      "inference/models/qwen3.8-27b/cuda/megakernel.cu",
+      "inference/src/kernel/cuda/megakernel.cu",
+      "inference/src/kernel/cuda/megakernel.h"
+    ],
+    "frozen_snapshot_files_unchanged": true,
+    "candidate_binary_sha256": "d0674f6ad8f4cb32ed69878152d342ce57a6f2bce7f8e523aeb5a8fe3e514cb6",
+    "implement_claimed_binary_sha256": "d0674f6ad8f4cb32ed69878152d342ce57a6f2bce7f8e523aeb5a8fe3e514cb6",
+    "binary_matches_implement_claim": true,
+    "candidate_source_sha256": {
+      "inference/src/kernel/cuda/megakernel.h": "286db9eb8d0c089033435bf6a96a22677dbe36d62ce203abac219ec9634776a4",
+      "inference/src/kernel/cuda/megakernel.cu": "fb6ffc2c030768f79d032b35492ca388d1195d496f2cfdff6995b31a72f9ad91",
+      "inference/models/qwen3.8-27b/cuda/megakernel.cu": "b56dd2b321873c256e2ea907d6180074e9d0b0c7e133f9e36ab9b175407f00a5"
+    },
+    "implement_after_sha256_match": true,
+    "combined_source_sha256": "6c688f4aaac7798d0998b6af6b10f08ffec52efa862cf123a61f0ac0d65969de",
+    "combined_source_recipe": "sha256 of \"\\n\".join(sorted(\"<file sha256>  <relative path>\")) (documented here; the preflight-era combined digest used an undocumented recipe and is superseded)",
+    "model_sha256": "ede16c7b36e578ca87a8c70e011e4b4633a32c831c0ce76d0f474582384e671d",
+    "case_sha256": "44102da259d18c89083e5b151404d67e378a412e11992ff729566185c55ae61c",
+    "gpu_uuid": "GPU-c6114605-2f2c-7a74-a505-c53021985b24",
+    "gpu_index": 0,
+    "gpu1_used": false,
+    "rebuild_command": "cmake --build var/research/model-megakernel/build --target test_cuda_megakernel -j 16",
+    "rebuild_result": "up-to-date; produced binary hash equal to the implement claim"
+  },
+  "gate": {
+    "primary_passed": true,
+    "non_regression_passed": true,
+    "correctness_passed": true,
+    "matched_case": true,
+    "sample_count": 3,
+    "coverage_extended": false,
+    "capability_claim": "none: B32/B64 already passed on the incumbent; this round is a performance round",
+    "regression_rule": "every covered cell median <= frozen incumbent median x 1.03 (delta percent <= +3.0)"
+  },
+  "cells": [
+    {
+      "batch": 1,
+      "context": 128,
+      "incumbent_ms": 105.5985335,
+      "candidate_ms": 70.82235800000001,
+      "candidate_reuse_ms": 70.752479,
+      "speedup": 1.491033855438702,
+      "conventional_ms": 12.59169,
+      "incumbent_max_abs_logits": 0.19234553,
+      "candidate_max_abs_logits": 0.37578535,
+      "correctness_passed": true,
+      "separate_reuse_bitwise": true,
+      "incumbent_evidence": {
+        "path": "benchmark/results/model-megakernel-perf/plan-r1-incumbent-fixed-c128/results.json",
+        "sha256": "b17ac58aaf01bad6d295396572817372118a401cd88b20a53837e7eb4f1024bf"
+      },
+      "candidate_evidence": {
+        "path": "benchmark/results/model-megakernel-perf/v1-c1-fixed-c128/results.json",
+        "sha256": "89d16f8120c7dbdedf58fb6ced45ee1d53eef26a7e645fdcafd076946f4cdcc6"
+      }
+    },
+    {
+      "batch": 4,
+      "context": 128,
+      "incumbent_ms": 204.837942,
+      "candidate_ms": 156.203415,
+      "candidate_reuse_ms": 156.225449,
+      "speedup": 1.3113538010676655,
+      "conventional_ms": 25.228805,
+      "incumbent_max_abs_logits": 0.19234553,
+      "candidate_max_abs_logits": 0.37578535,
+      "correctness_passed": true,
+      "separate_reuse_bitwise": true,
+      "incumbent_evidence": {
+        "path": "benchmark/results/model-megakernel-perf/plan-r1-incumbent-fixed-c128/results.json",
+        "sha256": "b17ac58aaf01bad6d295396572817372118a401cd88b20a53837e7eb4f1024bf"
+      },
+      "candidate_evidence": {
+        "path": "benchmark/results/model-megakernel-perf/v1-c1-fixed-c128/results.json",
+        "sha256": "89d16f8120c7dbdedf58fb6ced45ee1d53eef26a7e645fdcafd076946f4cdcc6"
+      }
+    },
+    {
+      "batch": 16,
+      "context": 128,
+      "incumbent_ms": 701.1634285,
+      "candidate_ms": 466.9552855,
+      "candidate_reuse_ms": 466.6107285,
+      "speedup": 1.5015643901518703,
+      "conventional_ms": 44.802343,
+      "incumbent_max_abs_logits": 0.19234553,
+      "candidate_max_abs_logits": 0.37578535,
+      "correctness_passed": true,
+      "separate_reuse_bitwise": true,
+      "incumbent_evidence": {
+        "path": "benchmark/results/model-megakernel-perf/plan-r1-incumbent-fixed-c128/results.json",
+        "sha256": "b17ac58aaf01bad6d295396572817372118a401cd88b20a53837e7eb4f1024bf"
+      },
+      "candidate_evidence": {
+        "path": "benchmark/results/model-megakernel-perf/v1-c1-fixed-c128/results.json",
+        "sha256": "89d16f8120c7dbdedf58fb6ced45ee1d53eef26a7e645fdcafd076946f4cdcc6"
+      }
+    },
+    {
+      "batch": 32,
+      "context": 128,
+      "incumbent_ms": 1371.9062525,
+      "candidate_ms": 859.058599,
+      "candidate_reuse_ms": 858.8761079999999,
+      "speedup": 1.596987975089229,
+      "conventional_ms": null,
+      "incumbent_max_abs_logits": 0.19234553,
+      "candidate_max_abs_logits": 0.37578535,
+      "correctness_passed": true,
+      "separate_reuse_bitwise": true,
+      "incumbent_evidence": {
+        "path": "benchmark/results/model-megakernel-perf/plan-r1-incumbent-ext-b32-64.aborted/results.json",
+        "sha256": "d5788feb8144f9100ba0432b546dc73066acdce91231d31e736e7eee592b3d08"
+      },
+      "candidate_evidence": {
+        "path": "benchmark/results/model-megakernel-perf/v1-c1-ext-b32/results.json",
+        "sha256": "5bde3321e36a6213d1cc2003eaec9627e489b4e79e370d14fca80ca2533c430c"
+      }
+    },
+    {
+      "batch": 64,
+      "context": 128,
+      "incumbent_ms": 2706.5024645,
+      "candidate_ms": 1665.9697205,
+      "candidate_reuse_ms": 1662.4043459999998,
+      "speedup": 1.6245808259274421,
+      "conventional_ms": null,
+      "incumbent_max_abs_logits": 0.19234553,
+      "candidate_max_abs_logits": 0.37578535,
+      "correctness_passed": true,
+      "separate_reuse_bitwise": true,
+      "incumbent_evidence": {
+        "path": "benchmark/results/model-megakernel-perf/plan-r1-incumbent-ext-b64/results.json",
+        "sha256": "ca48226a72cfa7ce5b52424501f25753142b4a47c4ae12e9c99b5d21b025919c"
+      },
+      "candidate_evidence": {
+        "path": "benchmark/results/model-megakernel-perf/v1-c1-ext-b64/results.json",
+        "sha256": "f29fa0897c1535f10e1b83d578e3efe38d4e77200f5b4683c284f48774c2bff3"
+      }
+    },
+    {
+      "batch": 1,
+      "context": 4096,
+      "incumbent_ms": 272.161439,
+      "candidate_ms": 236.32578999999998,
+      "candidate_reuse_ms": 236.10405450000002,
+      "speedup": 1.151636641096175,
+      "conventional_ms": 12.9440125,
+      "incumbent_max_abs_logits": 0.20928097,
+      "candidate_max_abs_logits": 0.20405912,
+      "correctness_passed": true,
+      "separate_reuse_bitwise": true,
+      "incumbent_evidence": {
+        "path": "benchmark/results/model-megakernel-perf/plan-r1-incumbent-b1-c4096/results.json",
+        "sha256": "78ef747c5450e2625460ac103fd6986d0ee2163da1590b8470f195f7dbbac48c"
+      },
+      "candidate_evidence": {
+        "path": "benchmark/results/model-megakernel-perf/v1-c1-b1-c4096/results.json",
+        "sha256": "0efb706bcb079c738c981a6647eeae84bb8969d3903ef90ce1c6a6bde9fe28ec"
+      }
+    }
+  ],
+  "correctness": {
+    "batches": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "teacher_forced_steps": 3,
+    "full_logits": true,
+    "top1": true,
+    "state_cursors": true,
+    "fused_argmax": true,
+    "tolerance": "abs(error) <= 0.3 + 0.2 * abs(reference), unchanged",
+    "note": "Relative to the conventional oracle, ctx128 incumbent max_abs is 0.19234553, candidate 0.37578535. At ctx4096: 0.20928097 and 0.20405912. Accepted worker-derived narratives incorrectly reported incumbent 0.0 (the conventional self-oracle value); raw measurements are preserved and this readout corrects that derived field."
+  },
+  "profile": {
+    "memcheck": {
+      "tool": "compute-sanitizer 2025.3.1 memcheck",
+      "errors": 0,
+      "log": "round-001/verify/memcheck.log"
+    },
+    "ncu": {
+      "report": "round-001/verify/ncu-b1.ncu-rep",
+      "kernel": "persistent_decode",
+      "grid": "342x128",
+      "registers_per_thread": 168,
+      "theoretical_occupancy_percent": 18.75,
+      "achieved_occupancy_percent": 18.75,
+      "dram_throughput_percent": 7.81,
+      "compute_sm_percent": 16.75,
+      "duration_ms_locked_clock": 96.9,
+      "note": "ncu locks the clock (1.09 GHz); duration is not a throughput number. Confirms one cooperative grid per decode and the unchanged register/occupancy class.",
+      "local_spill_requests": 0,
+      "local_spill_requests_evidence": {
+        "path": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-001/implement/ncu-b1-decode.ncu-rep",
+        "sha256": "6f7900433fecb31cce6362cf0644d98fae18530d88b48918d085e117a232a5c9"
+      }
+    },
+    "implementation_memcheck": {
+      "errors": 0,
+      "path": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-001/implement/memcheck.log",
+      "sha256": "d890227cfea1bfb37ebce7d4efcbe66b61aa5355cb38f7e57185e55046a06d16"
+    },
+    "intermediate_tile8": {
+      "registers_per_thread": 190,
+      "resident_ctas_per_sm": 2,
+      "evidence": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-001/implement/implement.json",
+      "evidence_sha256": "a17be9c10c4be2691f90705d4813927c4d096dad4fe4e83105d797490d503f04",
+      "identity_note": "Intermediate build described in implementation report; full executable/source snapshot was not retained. It is not the accepted performance candidate."
+    }
+  },
+  "limits": [
+    "Not faster than conventional or all references: B1/ctx128 is 5.62x slower; B1/ctx4096 is 18.26x slower.",
+    "B32/B64 already passed steady-state for the incumbent; this is not newly extended capability or proof of shared reuse benefit.",
+    "Shared arenas remain 18048/16512 bytes and both modes retain 3 CTA/SM; this round tests quantized linear efficiency.",
+    "Incumbent combined B32/B64 command timed out; the complete 3-repetition B32 cell was retained, B64 rerun separately. Partial B64 samples were not accepted.",
+    "Raw logs, sanitizer and profiler artifacts are gitignored; the committed readout records their identities, not all raw data."
+  ],
+  "publication": {
+    "source_sha256": {
+      "inference/src/kernel/cuda/megakernel.h": "286db9eb8d0c089033435bf6a96a22677dbe36d62ce203abac219ec9634776a4",
+      "inference/src/kernel/cuda/megakernel.cu": "fb6ffc2c030768f79d032b35492ca388d1195d496f2cfdff6995b31a72f9ad91",
+      "inference/models/qwen3.8-27b/cuda/megakernel.cu": "50470a9f43467431bf67e76093e0aa77b1404921e4a997dcbe1a042d764f36aa"
+    },
+    "binary_sha256": "357edfce2cfc54599c8473c3e4080c4ba48714ebfac28da0a4d3838e57b8ebe6",
+    "change_since_independent_verify": "One source comment corrected: int8 plane is one byte per element plus four bytes per 32-value block. Exact reverse replacement reconstructs measured source SHA; other candidate sources unchanged. Rebuild changed the full executable SHA; the measured executable identity above is historical and not relabeled. No executable C++ statements changed. CLI/server also rebuilt.",
+    "supplementary_smoke": {
+      "gate_eligible": false,
+      "binary_sha256": "357edfce2cfc54599c8473c3e4080c4ba48714ebfac28da0a4d3838e57b8ebe6",
+      "warmup": 1,
+      "steps": 3,
+      "repeats": 1,
+      "cells": [
+        {
+          "batch": 3,
+          "returncode": 0,
+          "log": "var/research/model-megakernel/r1-publication/odd-batch-b3.log",
+          "log_sha256": "42e00eb6ce62f2e73cd8b7d67b2d81706c820a2375992c83af1aee598bc06b4e"
+        },
+        {
+          "batch": 5,
+          "returncode": 0,
+          "log": "var/research/model-megakernel/r1-publication/odd-batch-b5.log",
+          "log_sha256": "e2e280cef29dab97f198436bea55e10fad3c15aacd7cf9a64cd9f42f90f27c68"
+        },
+        {
+          "batch": 7,
+          "returncode": 0,
+          "log": "var/research/model-megakernel/r1-publication/odd-batch-b7.log",
+          "log_sha256": "bfcc0fa3c9cb517159e65e350bb6a053287a6f9af793b0ce0aad01a88af6ebd1"
+        }
+      ]
+    },
+    "supplementary_sanitizers": {
+      "binary_sha256": "357edfce2cfc54599c8473c3e4080c4ba48714ebfac28da0a4d3838e57b8ebe6",
+      "kernel_filter": "persistent_decode",
+      "scope": "B1, one teacher-forced step and fused argmax",
+      "results": [
+        {
+          "tool": "synccheck",
+          "returncode": 0,
+          "log": "var/research/model-megakernel/r1-publication/synccheck.log",
+          "log_sha256": "af8d508dcaa639b101bd67cb11b5f111990dd33f0b2a36d39b3e9d24655f97db"
+        },
+        {
+          "tool": "racecheck",
+          "returncode": 0,
+          "log": "var/research/model-megakernel/r1-publication/racecheck.log",
+          "log_sha256": "c601d8b06292d22e84cb47a9724aa8153b72469258be5120b25256320c828bd7"
+        }
+      ]
+    }
+  },
+  "review": {
+    "command": "Claude CLI native /simplify, read-only",
+    "log": "var/research/model-megakernel/r1-publication/simplify.txt",
+    "log_sha256": "187599c9b2702c969015b509ac4a98c7d99e4733214de765106649b65decfb1f",
+    "fixed": [
+      "Corrected scale-storage comment and historical incumbent error field.",
+      "Distinguished pre-C1 smoke from C1 steady-state and the intermediate tile8 build.",
+      "Clarified model-owned buffer reuse versus independent CTA fill bodies and internal q8/int8 plane versus FP32 op/KV/accumulation.",
+      "Named implementation memcheck, intermediate-build identity limitation and spill-counter evidence.",
+      "Limited design-index steady-state claim to measured B1/4/16/32/64 cells.",
+      "Separated measured source/binary identity from comment-only publication rebuild and recorded supplementary probes."
+    ],
+    "retained": [
+      {
+        "finding": "Duplicate tile policies and type dispatch",
+        "reason": "Current tile policies are compile-time checked for every supported batch; the planner/executor type lists were reviewed and agree. Exercised model paths pass the fixed oracle. Consolidation is maintainability work; retained to publish the independently measured device version. OPEN in design 23 owns future device-body integration."
+      },
+      {
+        "finding": "Duplicate dp4a/quantize bodies and lane-permutation formula",
+        "reason": "Reuse existing quant units, rounding and group helpers, but full bodies are TU-local and use different ownership/epilogues. Hoisting touches conventional kernels or changes the measured executor; requires its own implementation and verification. No current layout mismatch found."
+      },
+      {
+        "finding": "kQ8_0BlockSize alias, scalar dead locals and repeated task/epilogue expressions",
+        "reason": "The block alias equals kQ8BlockValues; dead scalar locals compile out. Small readability refactors have no measured performance benefit and are deferred with the body integration."
+      },
+      {
+        "finding": "scales_for alignment mask and Quantize precondition",
+        "reason": "Plan rejects in_dim not divisible by32; batch is positive, so elements is a positive multiple of32. Eight-byte alignment is conservative and safe. The generalized task ISA precondition is recorded here; no unsupported partial block is claimed."
+      },
+      {
+        "finding": "Extra scale pointer / conservative allocation / quantize reciprocal and tails",
+        "reason": "Explicit pointer keeps executor independent of model plane layout; upload increase is about9.4KB/step. Model widths have no Quantize tail. Allocation savings and reciprocal broadcasting are optimization hypotheses requiring a separate gate; retain measured version."
+      },
+      {
+        "finding": "Quantize cache keyed only by input pointer",
+        "reason": "Pre-existing convention; consecutive q/k/v and gate/up projections share both input and in_dim in this model. Current call sites safe; changing shape or cache reuse requires strengthening this key."
+      }
+    ]
+  }
+}

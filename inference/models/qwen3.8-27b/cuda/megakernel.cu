@@ -5,6 +5,8 @@
 #include "kernel/quant.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace instinct::models::qwen38::cuda {
@@ -23,6 +25,14 @@ struct Plan {
     float* quantized;
     const float* last_quantized = nullptr;
 
+    // The quantized plane holds the int8 fill first and its per-32-value-block
+    // scales behind it, eight-byte aligned for their f32 loads: one byte per
+    // element plus four bytes per block, inside the f32-size reservation.
+    float* scales_for(int elements) const {
+        const std::size_t offset = (static_cast<std::size_t>(elements) + 7) & ~std::size_t{7};
+        return reinterpret_cast<float*>(reinterpret_cast<std::uint8_t*>(quantized) + offset);
+    }
+
     void add(kc::MegaInstruction op) {
         ops.push_back(op);
         last_quantized = nullptr;
@@ -39,20 +49,26 @@ struct Plan {
     bool linear(const runtime::cuda::DeviceMatrix& w, const float* x, float* out,
                 kc::EpilogueArgs epilogue = {}) {
         if (!kc::mega_supports_type(w.type()) || w.in_dim() % 32 != 0) return false;
-        const bool q8 = w.type() == instinct::kernel::kTypeQ4_0 ||
-                        w.type() == instinct::kernel::kTypeQ4_1 ||
-                        w.type() == instinct::kernel::kTypeQ5_K;
+        const bool dp4a = w.type() == instinct::kernel::kTypeQ4_0 ||
+                          w.type() == instinct::kernel::kTypeQ4_1;
+        const bool q8 = dp4a || w.type() == instinct::kernel::kTypeQ5_K;
+        const int elements = batch * w.in_dim();
+        float* const scales = q8 ? scales_for(elements) : nullptr;
         if (q8 && last_quantized != x) {
             kc::MegaInstruction q{};
-            q.op = kc::MegaOp::Quantize; q.tasks = blocks(batch * w.in_dim());
-            q.quantize = {x, quantized, batch * w.in_dim()};
+            q.op = kc::MegaOp::Quantize; q.tasks = kc::mega_quantize_tasks(elements);
+            q.quantize = {x, reinterpret_cast<std::int8_t*>(quantized), elements, scales};
             add(q);
             last_quantized = x;
         }
         kc::MegaInstruction i{};
-        i.op = kc::MegaOp::Linear; i.tasks = kc::mega_linear_tasks(batch, w.out_dim());
+        i.op = kc::MegaOp::Linear;
+        // The q4 tile packs more batch rows per task than the scalar tiles, and
+        // the executor selects its tile from the same policy.
+        i.tasks = dp4a ? kc::mega_linear_dp4a_tasks(batch, w.out_dim())
+                       : kc::mega_linear_tasks(batch, w.out_dim());
         i.linear = {w.data(), q8 ? quantized : x, out, w.type(), batch,
-                    w.in_dim(), w.out_dim(), epilogue};
+                    w.in_dim(), w.out_dim(), epilogue, scales};
         // Consecutive projections may share an unchanged activation fill.
         ops.push_back(i);
         return true;
