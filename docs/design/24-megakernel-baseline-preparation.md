@@ -1,5 +1,8 @@
 # 24 — Mega kernel baselines 的一次性准备与性能循环边界
 
+状态：superseded（performance-only KEEP 由 [25](25-megakernel-rsi-objectives.md) 替代；
+source/artifact ownership 与一次性 setup 边界继续有效）。以下保留原决定与证据。
+
 ## Context
 
 Model-level Mega kernel 初稿与其瓶颈由 [23](23-model-megakernel-dispatch.md) 拥有。

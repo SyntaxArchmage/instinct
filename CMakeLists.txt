@@ -12,6 +12,9 @@ if(BUILD_TESTING)
   # gated on the optional benchmark/llama.cpp build.
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
+    add_test(NAME benchmark.megakernel-performance
+             COMMAND Python3::Interpreter
+                     "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/harness/test_megakernel_performance.py")
     add_test(NAME benchmark.harness
              COMMAND Python3::Interpreter
                      "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/harness/test_bench.py")

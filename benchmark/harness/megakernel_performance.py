@@ -30,18 +30,26 @@ def main():
     parser.add_argument("--steps", type=int, default=50)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--stamp", required=True)
+    parser.add_argument("--extended-sizes", action="store_true",
+                        help="probe B32/B64 and context8192/16384; preserve failed cells and unsupported conventional timings")
     args = parser.parse_args()
     batches = [int(value) for value in args.batches.split(",")]
     contexts = [int(value) for value in args.contexts.split(",")]
-    if not batches or len(set(batches)) != len(batches) or any(b not in (1, 2, 4, 8, 16) for b in batches):
-        parser.error("batches must be distinct values from 1,2,4,8,16")
-    if not contexts or len(set(contexts)) != len(contexts) or any(c not in (128, 4096) for c in contexts):
-        parser.error("contexts must be distinct values from 128,4096")
+    allowed_batches = (1, 2, 4, 8, 16, 32, 64) if args.extended_sizes else (1, 2, 4, 8, 16)
+    allowed_contexts = (128, 4096, 8192, 16384) if args.extended_sizes else (128, 4096)
+    if not batches or len(set(batches)) != len(batches) or any(b not in allowed_batches for b in batches):
+        parser.error(f"batches must be distinct values from {allowed_batches}")
+    if not contexts or len(set(contexts)) != len(contexts) or any(c not in allowed_contexts for c in contexts):
+        parser.error(f"contexts must be distinct values from {allowed_contexts}")
     if min(args.warmup, args.steps, args.repeats) < 1:
         parser.error("warmup, steps and repeats must be positive")
     if Path(args.stamp).name != args.stamp or args.stamp in (".", ".."):
         parser.error("stamp must be a directory name")
     case = json.loads(CASE.read_text())
+    thresholds = case["performance_campaign"]
+    enough_samples = (args.warmup >= thresholds["warmup_steps_min"]
+        and args.steps >= thresholds["measured_steps_min"]
+        and args.repeats >= thresholds["independent_repetitions_min"])
     if args.device != str(case["device"]["physical_index"]):
         parser.error("device differs from the fixed case")
     model = args.model.resolve()
@@ -58,6 +66,8 @@ def main():
               "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
               "binary": str(binary), "binary_sha256": digest(binary), "model_sha256": model_digest,
               "runner_sha256": digest(Path(__file__)), "device": args.device,
+              "measurement_variant": "extended-sizes-v1" if args.extended_sizes else "fixed-case-v1",
+              "requested_cells": [{"batch": b, "context": c} for c in contexts for b in batches],
               "scope": "decode_batch API wall time, including host plan/uploads/synchronization/logits download; prefill/reset/oracle/checks outside timing",
               "history": "ragged context+row%3; teacher-forced token 1004+row%3+step; context grows identically in each mode",
               "warmup": args.warmup, "steps": args.steps, "repeats": args.repeats,
@@ -94,11 +104,29 @@ def main():
                         process = subprocess.run([str(binary)], cwd=ROOT, env=env, stdout=log,
                                                  stderr=subprocess.STDOUT, timeout=3600)
                     if process.returncode:
+                        if args.extended_sizes:
+                            report["cells"].append({"batch": batch, "context": context, "status": "failed",
+                                "correctness_passed": False, "gate_eligible": False,
+                                "process_exit_code": process.returncode, "log_sha256": digest(log_path),
+                                "reason": "numeric, launch or allocation failure; inspect raw log; no accepted timing"})
+                            save()
+                            print(f"B{batch}/context{context}: failed, evidence retained", flush=True)
+                            continue
                         raise RuntimeError(f"numeric/launch check failed: {log_path}")
                     rows = [line.split(",") for line in log_path.read_text().splitlines()
                             if line.startswith("perf,") and not line.startswith("perf,mode,")]
                     summaries = []
-                    for mode in MODES:
+                    support = [line.split(",") for line in log_path.read_text().splitlines()
+                               if line.startswith("perf_support,conventional,")]
+                    if len(support) != 1 or len(support[0]) != 3 or not support[0][2].isdigit():
+                        raise RuntimeError(f"missing explicit conventional support boundary: {log_path}")
+                    conventional_limit = int(support[0][2])
+                    if conventional_limit < 3:
+                        raise RuntimeError(f"conventional B3 oracle unsupported: {log_path}")
+                    supported_modes = MODES if batch <= conventional_limit else MODES[1:]
+                    if batch > conventional_limit and f"perf_unsupported,conventional,{batch},{context},{conventional_limit}" not in log_path.read_text():
+                        raise RuntimeError(f"missing explicit conventional unsupported record: {log_path}")
+                    for mode in supported_modes:
                         repetitions = []
                         for rep in range(args.repeats):
                             selected = [row for row in rows if row[1] == mode and int(row[4]) == rep]
@@ -113,15 +141,18 @@ def main():
                         median = statistics.median(rep["median_ms"] for rep in repetitions)
                         summaries.append({"mode": mode, "repetitions": repetitions,
                                           "median_ms": median, "tokens_per_second": batch * 1000 / median})
-                    report["cells"].append({"batch": batch, "context": context, "correctness_passed": True,
-                                            "scratch_bitwise": True, "log_sha256": digest(log_path), "modes": summaries})
+                    cell = {"batch": batch, "context": context, "correctness_passed": True,
+                            "scratch_bitwise": True, "log_sha256": digest(log_path), "modes": summaries}
+                    if args.extended_sizes:
+                        cell.update(status="passed", gate_eligible=enough_samples, oracle_batch=3,
+                            conventional={"status": "measured"} if batch <= conventional_limit else
+                                {"status": "unsupported", "batch_limit": conventional_limit,
+                                 "reason": "beyond emitted conventional limit; B3 oracle remains checked"})
+                    report["cells"].append(cell)
                     save()
                     print(f"B{batch}/context{context}: numeric checks passed", flush=True)
-        report["status"] = "passed"
-        thresholds = case["performance_campaign"]
-        report["gate_eligible"] = (args.warmup >= thresholds["warmup_steps_min"]
-            and args.steps >= thresholds["measured_steps_min"]
-            and args.repeats >= thresholds["independent_repetitions_min"])
+        report["status"] = "partial" if any(c.get("status") == "failed" for c in report["cells"]) else "passed"
+        report["gate_eligible"] = report["status"] == "passed" and enough_samples
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         report["status"] = "blocked"
         report["error"] = str(error)

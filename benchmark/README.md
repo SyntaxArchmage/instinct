@@ -969,3 +969,6 @@ reference 用 `llama-logits --gen-tokens N --gen-out FILE`（到 EOS 提前停�
 `benchmark-tool tokens` 打印 `matched_prefix`。口径与读数见
 [`09`](../docs/design/09-benchmark-tool.md) §7。
 
+
+The CPU-only `benchmark.megakernel-performance` CTest checks extended-size failure retention,
+conventional support records and smoke versus steady-state eligibility.

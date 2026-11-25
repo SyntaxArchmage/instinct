@@ -116,3 +116,9 @@ persistent kernel，不能把结果写成全部现有 kernels 的 sanitizer 验�
   Separate/reuse 必须对所有 logits bitwise，一旦不一致测试失败。
 - 当前 B1约99ms、B16约689ms，远慢于同 build 的12.4/45.0ms。B64可运行，但约2.68s/step；
   这证明 capability，不证明高效 serving，更不证明是 resource reuse 解锁了 B64。
+
+Size measurement also supports `--extended-sizes --batches 1,4,16,32,64 --contexts 128`.
+The fixture emits its numeric conventional batch limit; unsupported timings remain absent
+and the same-history conventional B3 full-logits oracle is checked. Failed cells are retained
+and later cells are still attempted. Select long contexts 8192/16384 separately; their availability
+is unvalidated. Only 10 warmups, 50 steps and 3 repetitions qualify for the steady-state gate.

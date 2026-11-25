@@ -29,7 +29,8 @@
 | [20-serving-ceiling.md](20-serving-ceiling.md) | 个人单卡 compact model serving 天花板：batching/prefill/KV 优先，whole-model megakernel 仅作 Tier B last mile | decided |
 | [21-kernel-dispatch.md](21-kernel-dispatch.md) | kernel plan：按 (op, dtype, shape) 选择 CroqTile/手写 CUDA 实现；实测表 + perf 校验 | decided |
 | [23-model-megakernel-dispatch.md](23-model-megakernel-dispatch.md) | Qwen27B opt-in whole-model persistent decode、shared arena reuse、真实 B1–64 验证与初始性能 | analysis |
-| [24-megakernel-baseline-preparation.md](24-megakernel-baseline-preparation.md) | 外部 baselines 一次性准备、source location 例外、固定 case 与 Piano 核心性能循环边界 | decided |
+| [24-megakernel-baseline-preparation.md](24-megakernel-baseline-preparation.md) | 外部 baselines 一次性准备与 source ownership；performance-only KEEP 由 25 替代 | superseded |
+| [25-megakernel-rsi-objectives.md](25-megakernel-rsi-objectives.md) | 自主优化、FP32 policy、performance/capability KEEP、大 size coverage 与可用 baseline 启动边界 | decided |
 
 ## Open questions
 

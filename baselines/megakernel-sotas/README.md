@@ -92,7 +92,18 @@ zoo checkout 保留全部 engines/eval/runner 源码，历史 runs archives 使�
 需要时可 `git sparse-checkout disable`。未初始化 submodules 与实际使用的 dependency versions
 明确记录，不能从一个 clean parent checkout 推导 native build 已成功。
 
-Piano：`/home/albert/workspace/piano/recipes/workflows/instinct-megakernel-rsi.yml`，
+Piano：`/home/albert/.codex/worktrees/3a80/piano-instinct-megakernel-rsi/recipes/workflows/instinct-megakernel-rsi.yml`，
 说明：`recipes/instinct-megakernel-rsi/README.md`。它只含 preflight→plan→implement→verify→summary，
-不下载、不安装、不做 baseline adapters 或 measurement bring-up；仅 performance KEEP。
+不下载、不安装、不做 baseline adapters 或 measurement bring-up。当前规则由
+[design25](../../docs/design/25-megakernel-rsi-objectives.md) 更新：自主选方法，允许 performance
+或真实 size-coverage capability KEEP，先保持 FP32 activations/KV 与原 GGUF quantized weights。
+新增 size sweep：`megakernel_performance.py --extended-sizes --batches 1,4,16,32,64 --contexts 128`
+（同时传 build/model/device/stamp）。B>16 conventional timing 为 unsupported，B3 oracle 仍验证。
+启动前执行 `check_preparation.py`；它不启动 CUDA workload、不调用模型 provider、不预留 GPU。
+扩展 fixture 的 build/smoke 由 preparation-readout.measurement_extension 记录；旧稳态样本保留。
 CroqTile 已有 lifetime/HB-aware shared reuse，循环从 `.co` pipeline 复用它。
+
+`freeze.py` is an initial-only publisher: it refuses to overwrite a preparation record
+containing `measurement_extension`. Preserve the historical readout and append explicit
+new evidence instead. Startup uses `check_preparation.py --require-prepared-binary`;
+normal round checks record rebuilt candidate identity without requiring the initial binary hash.

@@ -1,6 +1,7 @@
 #include "cuda_fixture.h"
 
 #include "kernel/cuda/megakernel.h"
+#include "kernel/cuda/batch_limits.h"
 #include "kernel/quant.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
@@ -212,7 +213,7 @@ void performance_test(const char* path) {
     const int warmup = option("INSTINCT_MEGAKERNEL_PERF_WARMUP", 10);
     const int steps = option("INSTINCT_MEGAKERNEL_PERF_STEPS", 50);
     const int repeats = option("INSTINCT_MEGAKERNEL_PERF_REPEATS", 3);
-    CHECK(batch >= 1 && batch <= 16 && context >= 1);
+    CHECK(batch >= 1 && batch <= 64 && context >= 1);
     CHECK(warmup >= 1 && steps >= 1 && repeats >= 1);
     CHECK(static_cast<std::int64_t>(context) + warmup + steps + 2 < m.config().context_length);
     m.set_decode_dispatch(model::DecodeDispatch::Conventional);
@@ -224,18 +225,25 @@ void performance_test(const char* path) {
         for (int i = 0; i < context + row; ++i) prompt[i] = 1000 + i % 128;
         require(m.forward(prompt.data(), prompt.size(), &seeds.back(), ignored.data(), &error), error);
     }
-    auto oracle_states = clones(m, seeds, 3);
-    auto oracle_ptrs = pointers(oracle_states);
-    model::DeviceBatchState oracle_scratch;
     std::vector<std::vector<float>> reference(warmup + steps, std::vector<float>(3 * vocab));
-    for (int step = 0; step < warmup + steps; ++step) {
-        std::int32_t tokens[3] = {1004 + step, 1005 + step, 1006 + step};
-        require(m.decode_batch(tokens, 3, oracle_ptrs.data(), &oracle_scratch,
-                               reference[step].data(), &error), error);
+    {
+        auto oracle_states = clones(m, seeds, 3);
+        auto oracle_ptrs = pointers(oracle_states);
+        model::DeviceBatchState oracle_scratch;
+        for (int step = 0; step < warmup + steps; ++step) {
+            std::int32_t tokens[3] = {1004 + step, 1005 + step, 1006 + step};
+            require(m.decode_batch(tokens, 3, oracle_ptrs.data(), &oracle_scratch,
+                                   reference[step].data(), &error), error);
+        }
     }
     const model::DecodeDispatch modes[] = {model::DecodeDispatch::Conventional,
         model::DecodeDispatch::Megakernel, model::DecodeDispatch::MegakernelReuse};
     const char* names[] = {"conventional", "megakernel", "megakernel-reuse"};
+    // Large candidate batches use the same-history B3 oracle above, without
+    // calling the conventional batch path beyond its supported limit.
+    std::printf("perf_support,conventional,%d\n", kc::kBatchKernelMax);
+    if (batch > kc::kBatchKernelMax)
+        std::printf("perf_unsupported,conventional,%d,%d,%d\n", batch, context, kc::kBatchKernelMax);
     std::puts("perf,mode,batch,context,repeat,step,wall_ms,max_abs,top1_matches");
     for (int rep = 0; rep < repeats; ++rep) {
         std::vector<std::vector<float>> separate;
@@ -243,6 +251,7 @@ void performance_test(const char* path) {
             // Reverse the outer order on alternate repetitions. Every mode
             // starts at identical recurrent/KV state; reset is outside timing.
             const int idx = rep % 2 == 0 ? turn : 2 - turn;
+            if (idx == 0 && batch > kc::kBatchKernelMax) continue;
             auto states = clones(m, seeds, batch);
             auto ptrs = pointers(states);
             model::DeviceBatchState scratch;

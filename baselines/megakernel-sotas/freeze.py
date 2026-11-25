@@ -19,6 +19,9 @@ def main():
     parser.add_argument("--performance", type=Path, required=True)
     parser.add_argument("--adapter-smoke", type=Path, help="current harness smoke when publication and measurement runner hashes differ")
     args = parser.parse_args()
+    existing = HERE / "preparation-readout.json"
+    if existing.exists() and json.loads(existing.read_text()).get("measurement_extension"):
+        raise RuntimeError("initial-only publisher cannot overwrite measurement_extension; preserve the existing preparation record")
     raw_path = args.performance.resolve()
     raw = json.loads(raw_path.read_text())
     case = json.loads((HERE / "case-qwen27b-q4_0.json").read_text())
@@ -127,7 +130,7 @@ def main():
             [HERE / "baseline.py", HERE / "prepare.py", HERE / "zoo_gguf.py", HERE / "freeze.py",
              ROOT / "benchmark/harness/megakernel_performance.py"]},
         "external_matched_count": 0, "external_boundaries": "PORTING.md",
-        "loop_scope": "core performance optimization only; no provisioning, baseline ports or capability KEEP"}
+        "loop_scope": "autonomous core inference optimization; performance or validated size-coverage capability KEEP; no provisioning or external baseline ports"}
     (HERE / "preparation-readout.json").write_text(json.dumps(preparation, indent=2) + "\n")
     print(HERE / "preparation-readout.json")
 

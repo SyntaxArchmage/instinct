@@ -253,10 +253,38 @@
     "baselines/megakernel-sotas/baseline.py": "eba8bb1849de8926bad4675a487766005d987f0ba1ba19481ae7a812c8725990",
     "baselines/megakernel-sotas/prepare.py": "4d32737a37f28a6a5ce6ad06476477fd3413308ea3dbdb71815a5946a350bebd",
     "baselines/megakernel-sotas/zoo_gguf.py": "4483d1b7afd89ecb588a48b0c6f7991fb20319a519368656aab385cc9c9c9db9",
-    "baselines/megakernel-sotas/freeze.py": "e1f32a0354561d83ce2d46b1b2596955138efabf98a65bfc026d96ca3df0dc75",
-    "benchmark/harness/megakernel_performance.py": "2c8e5810d6b91babaa8ee2d77a9d7ff669288c092a8eb3d8acf1d492a70c6f1b"
+    "baselines/megakernel-sotas/freeze.py": "86868e6a8e6d35b9ab21aed661c4f704e0b0d9bfe2965837ecec2208a62d96d2",
+    "benchmark/harness/megakernel_performance.py": "86413118bddf0312383dc20d1800b77dcc5ec19068d703b80bd9bf322847538d",
+    "inference/tests/unit/test_cuda_megakernel.cpp": "6067259c2029786e41586f03ae78d0dbad588a80479fdfc73a7697d8500fc9ad",
+    "baselines/megakernel-sotas/check_preparation.py": "85e3ac75ff76d763fceda8ec9e873c11afa78632f60fadece0078d432d4e0d52"
   },
   "external_matched_count": 0,
   "external_boundaries": "PORTING.md",
-  "loop_scope": "core performance optimization only; no provisioning, baseline ports or capability KEEP"
+  "loop_scope": "autonomous core inference optimization; performance or validated size-coverage capability KEEP; no provisioning or external baseline ports",
+  "measurement_extension": {
+    "recorded_utc": "2026-11-25T17:17:55Z",
+    "status": "built-and-short-gpu-smoke-passed",
+    "previous_runner_sha256": "2c8e5810d6b91babaa8ee2d77a9d7ff669288c092a8eb3d8acf1d492a70c6f1b",
+    "runner_sha256": "86413118bddf0312383dc20d1800b77dcc5ec19068d703b80bd9bf322847538d",
+    "fixture_sha256": "6067259c2029786e41586f03ae78d0dbad588a80479fdfc73a7697d8500fc9ad",
+    "binary": "/home/albert/.codex/worktrees/3a80/instinct-model-megakernel/var/research/model-megakernel/build/inference/test_cuda_megakernel",
+    "binary_sha256": "4f63a0e33b282b05003d7037c93da25e8933c0e8f618b132099f67f700c8f2df",
+    "startup_smoke": {
+      "path": "benchmark/results/model-megakernel-perf/startup-large-size-smoke-v3/results.json",
+      "sha256": "45b755c1cfa0e073304ad7acd4a277c2d887215cb5fe153fe46abaa0117f3039"
+    },
+    "tested_batches": [
+      1,
+      32,
+      64
+    ],
+    "context": 128,
+    "warmup": 1,
+    "steps": 2,
+    "repeats": 1,
+    "steady_state_gate_passed": false,
+    "note": "Original four-cell steady-state readout and native evidence are unchanged. Extended B32/B64 fixture passed only a short GPU smoke; full steady-state incumbent measurements run before the first core edit.",
+    "precision_policy": "FP32 activations/KV/accumulation; original GGUF weight quantization and q8 rounding; no automatic FP16/BF16 switch"
+  },
+  "policy": "docs/design/25-megakernel-rsi-objectives.md"
 }
