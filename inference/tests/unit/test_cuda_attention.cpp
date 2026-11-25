@@ -445,13 +445,19 @@ void check_prefill_split(int q_len, int kv_len, int heads, int kv_heads,
     }
 }
 
-// The rung's route is a pure shape predicate: only the 2048-24576 key bucket,
+// The rung's route is a pure shape predicate: only the 256-24576 key bucket,
 // only above the tiled fill gate, and never the q_len 1 decode shape.
 void check_prefill_split_route() {
     using instinct::kernel::cuda::attention_prefill_splits;
     constexpr int kSplits = instinct::kernel::cuda::kAttentionPrefillSplits;
-    CHECK(attention_prefill_splits(128, 1024, 24) == 0);
-    CHECK(attention_prefill_splits(128, 2047, 24) == 0);
+    // The 128-token cell's single 128-key chunk and the depth just below the
+    // floor stay unsplit; 256 (the floor) and up route.
+    CHECK(attention_prefill_splits(128, 128, 24) == 0);
+    CHECK(attention_prefill_splits(128, 255, 24) == 0);
+    CHECK(attention_prefill_splits(128, 256, 24) == kSplits);
+    CHECK(attention_prefill_splits(128, 512, 24) == kSplits);
+    CHECK(attention_prefill_splits(128, 1024, 24) == kSplits);
+    CHECK(attention_prefill_splits(128, 2047, 24) == kSplits);
     CHECK(attention_prefill_splits(128, 2048, 24) == kSplits);
     CHECK(attention_prefill_splits(128, 3072, 24) == kSplits);
     CHECK(attention_prefill_splits(128, 4096, 24) == kSplits);
@@ -862,9 +868,16 @@ void check_attention() {
     check_split_policy_table();
     check_prefill_split_route();
     // The 27B prefill shape at the bucket's shallow floor and inside the
-    // bucket (2048/4096/8K/16K), the first unsplit depth above it (the routed
-    // entry skips, the direct split call still gets the same parity/one-split
-    // coverage), and a narrow head dim that keeps the lane-strided span layout.
+    // bucket (256/512/1024/2048/4096/8K/16K), the first unsplit depth above it
+    // (the routed entry skips, the direct split call still gets the same
+    // parity/one-split coverage), and a narrow head dim that keeps the
+    // lane-strided span layout.
+    check_prefill_split(128, 256, 24, 4, 256,
+                        instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
+    check_prefill_split(128, 512, 24, 4, 256,
+                        instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
+    check_prefill_split(128, 1024, 24, 4, 256,
+                        instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
     check_prefill_split(128, 2048, 24, 4, 256,
                         instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
     check_prefill_split(128, 4096, 24, 4, 256,
@@ -1133,13 +1146,15 @@ int main() {
             time_attention_group(entry[0], entry[1], 8, true);
         }
         // Prefill chunks: 128-token chunks (the server default) against the
-        // key prefixes a long prompt actually reaches. Every row inside the
-        // key-split bucket carries the split route (2048 is its shallow floor);
-        // 24576 is its first unsplit row.
+        // key prefixes a long prompt actually reaches. Every row at or above
+        // the key-split bucket's 256-key floor carries the split route, with
+        // 255 just below it as the unsplit control; 24576 is its first
+        // unsplit row.
         // The last row is the serial single-token decode shape: it shares the
         // prefill launcher, so the block-width change must not regress it.
-        const int prefill_cases[][2] = {{32, 512},   {128, 1024},  {128, 2048},
-                                        {128, 3072}, {128, 4096},  {128, 6144},
+        const int prefill_cases[][2] = {{32, 512},   {128, 255},  {128, 256},
+                                        {128, 512},  {128, 1024}, {128, 2048},
+                                        {128, 3072}, {128, 4096}, {128, 6144},
                                         {128, 8192}, {128, 12288}, {128, 16384},
                                         {128, 24576}, {128, 32768}, {1, 8192}};
         for (const auto& entry : prefill_cases) {
