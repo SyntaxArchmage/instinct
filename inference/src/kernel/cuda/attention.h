@@ -32,9 +32,14 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
 // (max=-inf, sum=0) state it never updated, and one combine pass folds each
 // row's partials in fixed split order. The routed bucket is bounded (below) so
 // the extra warps' sustained power stays off the deep decode that follows a
-// long prefill.
+// long prefill: at the deployed 128-token chunk the split work ends ~28 s into
+// a 32K prompt's ~46 s prefill, and the deepest 65 chunks run unsplit as the
+// cool tail before the 32K decode.
 constexpr int kAttentionPrefillSplitMinKeys = 8192;
-constexpr int kAttentionPrefillSplitMaxKeys = 16384;
+// The bucket's upper bound: a 32K prompt's chunks in [16384, 24576) keys are
+// the last split work, leaving the 65 deepest chunks on the unsplit tiled
+// kernel.
+constexpr int kAttentionPrefillSplitMaxKeys = 24576;
 constexpr int kAttentionPrefillSplits = 4;
 // The routed query width: the deployed prefill chunk (128 tokens). It bounds
 // the row-indexed scratch, and a wider call is not the chunk the rung was
