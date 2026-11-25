@@ -7,7 +7,9 @@
 Piano 第一轮已通过独立 performance KEEP：原生 Instinct Q4 dp4a tiles 将 B1/context128
 从105.6ms降至70.8ms，B64从2706.5ms降至1666.0ms。FP32/original GGUF/q8 rounding 不变，
 没有引入外部 Mega kernel library。六个稳态 cells、正确性与 sanitizer 摘要见
-[rsi-readout.json](rsi-readout.json)；这些提升来自 quantized linear，本轮未证明 shared reuse 加速。
+[rsi-readout.json](rsi-readout.json)；这些提升来自 quantized linear，第一轮未证明 shared reuse 加速。
+第二轮 Q4 unroll hint 经独立同机测量判为 DISCARD；负结果与 artifact hashes 见
+[rsi-round-002-readout.json](rsi-round-002-readout.json)。
 
 worktree：`/home/albert/.codex/worktrees/3a80/instinct-model-megakernel`，branch：
 `research/model-megakernel`，基于 `a9390b1`。旧的机制实验仍保留在

@@ -1,0 +1,416 @@
+{
+  "schema_version": 2,
+  "campaign": "qwen27b-fp32-gpu0-10h",
+  "round": 2,
+  "candidate": "C2-dp4a-weight-stream-pipeline",
+  "verdict": "discard",
+  "keep_kind": "none",
+  "precision_policy": "fp32-original-gguf-q8",
+  "mechanism": "Q4 dp4a unit-loop unroll 4 for batch tiles 1/2, unroll 2 for wider tiles; independently tested against restored C1 source.",
+  "identity": {
+    "workspace": "/home/albert/.codex/worktrees/3a80/instinct-model-megakernel",
+    "branch": "research/model-megakernel",
+    "head": "674b81f92d3f8950b16b6c97779807e336437921",
+    "modified_files_at_verify_start": [
+      "inference/src/kernel/cuda/megakernel.cu"
+    ],
+    "candidate_source_sha256": {
+      "inference/src/kernel/cuda/megakernel.cu": "8c1b68b96f6e5705ca36f685808d39b6adce4b30dec35d13aa312c70ad28a483",
+      "inference/src/kernel/cuda/megakernel.h": "286db9eb8d0c089033435bf6a96a22677dbe36d62ce203abac219ec9634776a4",
+      "inference/models/qwen3.8-27b/cuda/megakernel.cu": "50470a9f43467431bf67e76093e0aa77b1404921e4a997dcbe1a042d764f36aa"
+    },
+    "candidate_combined_source_sha256": "be7a31558a639fb12808209c3ced1dcd0799f68bf58362eabc40bf08b800cc6d",
+    "implement_claimed_source_match": true,
+    "candidate_binary_sha256": "549b97e3c938e6a88347dbeccd9c8f818fd892380d06cac68261047c28fe316c",
+    "implement_claimed_binary_match": true,
+    "candidate_diff_matches_owned_diff": true,
+    "diff_lines": 6,
+    "frozen_files_checked": [
+      "inference/src/kernel/cuda/megakernel.h",
+      "inference/models/qwen3.8-27b/cuda/megakernel.cu",
+      "inference/tests/unit/test_cuda_megakernel.cpp",
+      "inference/src/kernel/cuda/linear.cu",
+      "inference/src/kernel/cuda/quant_units.cuh",
+      "inference/src/kernel/cuda/q8_workspace.cuh",
+      "inference/src/kernel/cuda/epilogue.cuh",
+      "inference/src/kernel/cuda/launch.cuh",
+      "inference/src/kernel/cuda/reduction.cuh",
+      "inference/CMakeLists.txt",
+      "inference/models/qwen3.8-27b/cuda/model.cu",
+      "inference/models/qwen3.8-27b/cuda/model.h",
+      "inference/models/qwen3.8-27b/cuda/batch/batch.cu",
+      "inference/models/qwen3.8-27b/cuda/batch/batch.h",
+      "benchmark/harness/megakernel_performance.py",
+      "benchmark/harness/model_megakernel.py",
+      "benchmark/harness/bench.py",
+      "baselines/megakernel-sotas/case-qwen27b-q4_0.json",
+      "baselines/megakernel-sotas/preparation-readout.json",
+      "baselines/megakernel-sotas/performance-readout.json",
+      "baselines/megakernel-sotas/sources.lock.json"
+    ],
+    "independent_sass_count_candidate": {
+      "persistent_decode_instructions": 26592,
+      "IDP.4A": 306,
+      "implement_static_record_note": "planned depth 4/2 = 26592 instr / 306 IDP.4A",
+      "matches_implement_static_record": true,
+      "evidence": "candidate_sass"
+    },
+    "model_sha256": "ede16c7b36e578ca87a8c70e011e4b4633a32c831c0ce76d0f474582384e671d",
+    "case_sha256": "44102da259d18c89083e5b151404d67e378a412e11992ff729566185c55ae61c",
+    "gpu_uuid": "GPU-c6114605-2f2c-7a74-a505-c53021985b24",
+    "gpu_index": 0,
+    "gpu1_used": false,
+    "binary_reproducibility": {
+      "finding": "Full ELF hash changes across identical-source relinks; independently compared byte difference is recorded in restored_relink_byte_proof.",
+      "sass_evidence": "incumbent_sass",
+      "byte_comparison": "restored_relink_byte_proof",
+      "consequence": "Record the full binary hash per execution and audit any change. CUDA SASS alone does not establish host-code identity."
+    },
+    "build_command": "cmake --build var/research/model-megakernel/build --target test_cuda_megakernel -j 16",
+    "frozen_files_match_plan": true,
+    "frozen_files_checked_scope": "All21 plan-frozen hashes independently audited by supervisor after rollback",
+    "combined_source_recipe": "SHA256 of UTF-8 newline join of lexicographically sorted <file SHA256>  <relative path> records, with no trailing newline"
+  },
+  "measurement": {
+    "warmup": 10,
+    "steps": 50,
+    "repetitions": 3,
+    "scope": "decode_batch API wall including host plan/uploads/synchronization/logits download; prefill/reset/oracle/checks outside timer",
+    "history": "ragged context+row%3; teacher-forced token1004+row%3+step; same context growth for each mode",
+    "primary_dispatch": "megakernel"
+  },
+  "gate": {
+    "required_speedup": 1.25,
+    "required_ms_max": 56.35,
+    "noise_band_percent": 3.0,
+    "passed": false,
+    "primary_cell_id": "b1-c128"
+  },
+  "cells": [
+    {
+      "batch": 1,
+      "context": 128,
+      "incumbent_ms": 70.4150995,
+      "candidate_ms": 70.495168,
+      "speedup": 0.9988641987490545,
+      "delta_percent": 0.11370927623273186,
+      "incumbent_reuse_ms": 70.4773715,
+      "candidate_reuse_ms": 70.5408735,
+      "conventional_ms": 12.6658165,
+      "incumbent_evidence": "v2-inc-fixed-c128",
+      "candidate_evidence": "v2-c2-fixed-c128",
+      "id": "b1-c128"
+    },
+    {
+      "batch": 4,
+      "context": 128,
+      "incumbent_ms": 156.3533065,
+      "candidate_ms": 155.6831045,
+      "speedup": 1.0043049115840312,
+      "delta_percent": -0.42864587580691005,
+      "incumbent_reuse_ms": 156.298628,
+      "candidate_reuse_ms": 155.6749395,
+      "conventional_ms": 25.159134,
+      "incumbent_evidence": "v2-inc-fixed-c128",
+      "candidate_evidence": "v2-c2-fixed-c128",
+      "id": "b4-c128"
+    },
+    {
+      "batch": 16,
+      "context": 128,
+      "incumbent_ms": 466.394487,
+      "candidate_ms": 463.74923049999995,
+      "speedup": 1.0057040666076105,
+      "delta_percent": -0.5671714768789915,
+      "incumbent_reuse_ms": 466.3441,
+      "candidate_reuse_ms": 463.384148,
+      "conventional_ms": 44.682561,
+      "incumbent_evidence": "v2-inc-fixed-c128",
+      "candidate_evidence": "v2-c2-fixed-c128",
+      "id": "b16-c128"
+    },
+    {
+      "batch": 32,
+      "context": 128,
+      "incumbent_ms": 854.9093645,
+      "candidate_ms": 858.7689330000001,
+      "speedup": 0.9955056961754344,
+      "delta_percent": 0.45145937806603254,
+      "incumbent_reuse_ms": 855.520671,
+      "candidate_reuse_ms": 858.8148415,
+      "conventional_ms": null,
+      "incumbent_evidence": "v2-inc-ext-b32",
+      "candidate_evidence": "v2-c2-ext-b32",
+      "id": "b32-c128"
+    },
+    {
+      "batch": 64,
+      "context": 128,
+      "incumbent_ms": 1658.941428,
+      "candidate_ms": 1662.0056285,
+      "speedup": 0.9981563236324503,
+      "delta_percent": 0.18470817885922752,
+      "incumbent_reuse_ms": 1653.2813485000001,
+      "candidate_reuse_ms": 1654.321095,
+      "conventional_ms": null,
+      "incumbent_evidence": "v2-inc-ext-b64",
+      "candidate_evidence": "v2-c2-ext-b64",
+      "id": "b64-c128"
+    },
+    {
+      "batch": 1,
+      "context": 4096,
+      "incumbent_ms": 236.600342,
+      "candidate_ms": 236.1985105,
+      "speedup": 1.0017012448518383,
+      "delta_percent": -0.1698355533230833,
+      "incumbent_reuse_ms": 236.279331,
+      "candidate_reuse_ms": 236.507013,
+      "conventional_ms": 12.900422500000001,
+      "incumbent_evidence": "v2-inc-b1-c4096",
+      "candidate_evidence": "v2-c2-b1-c4096",
+      "id": "b1-c4096"
+    }
+  ],
+  "correctness": {
+    "stamp": "v2-c2-correctness",
+    "status": "passed",
+    "returncode": 0,
+    "steps": 3,
+    "max_batch": 64,
+    "rows": 19,
+    "batches": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "all_top1_match": true,
+    "separate_reuse_bitwise": true,
+    "launches_per_decode": 1,
+    "instructions": 1171,
+    "blocks": 342,
+    "registers": 168,
+    "resident_ctas_per_sm": 3,
+    "shared_bytes_separate": 18048,
+    "shared_bytes_reuse": 16512,
+    "tolerance": "unchanged frozen engine compare_rows atol 0.3 / rtol 0.2; test file 6067259c... unmodified",
+    "conventional_regression": {
+      "command": "INSTINCT_CUDA_DECODE_DISPATCH=conventional var/research/model-megakernel/build/inference/test_cuda_real_model",
+      "rebuild": "relinked against the restored incumbent static libs (test_cuda_real_model was stale)",
+      "status": "passed",
+      "log": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-002/verify/conventional-regression.log",
+      "tail": "CUDA real model tests passed"
+    },
+    "restored_incumbent_check": {
+      "stamp": "v2-restored-correctness",
+      "status": "passed",
+      "rows": 19,
+      "all_top1_match": true,
+      "separate_reuse_bitwise": true,
+      "max_abs_logits_vs_conventional": 0.091380119,
+      "evidence": "restored_short_correctness",
+      "binary_identity": "restored_relink_byte_proof.b_sha256"
+    },
+    "max_abs_logits_vs_conventional": 0.091380119,
+    "matches_round1_correctness_run": true,
+    "scope_note": "Short correctness replay, not perf context128. Round1 short-run max_abs is0.091380119; round1 perf-scope max_abs is0.37578535.",
+    "round1_correctness_evidence": "round1_short_correctness",
+    "evidence": "candidate_short_correctness"
+  },
+  "sanitizers": {
+    "memcheck": {
+      "tool": "compute-sanitizer 2025.3.1 --tool memcheck",
+      "case": "B1/ctx128 1 step",
+      "errors": 0,
+      "exit": 0,
+      "log": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-002/verify/memcheck.log"
+    },
+    "synccheck_racecheck": "not required: the diff only changes issue order (pragma unroll) and creates no new lifetime/synchronization structure",
+    "ncu": {
+      "kernel": "persistent_decode",
+      "launches": 1,
+      "grid": 342,
+      "block": 128,
+      "registers": 168,
+      "block_limit_registers": 3,
+      "theoretical_occupancy_percent": 18.75,
+      "achieved_occupancy_percent": 18.75,
+      "dram_throughput_percent": 7.81,
+      "compute_throughput_percent": 16.75,
+      "dynamic_shared_kb": 16.51,
+      "report": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-002/verify/ncu-c2-b1.ncu-rep"
+    }
+  },
+  "restore": {
+    "action": "copied the recorded preimage back over the owned file after confirming the candidate after-hash",
+    "pre_restore_after_sha256": "8c1b68b96f6e5705ca36f685808d39b6adce4b30dec35d13aa312c70ad28a483",
+    "restored_sha256": "fb6ffc2c030768f79d032b35492ca388d1195d496f2cfdff6995b31a72f9ad91",
+    "git_status_after_restore": "",
+    "third_party_changes": false,
+    "candidate_evidence_saved": [
+      "v2-c2-fixed-c128",
+      "v2-c2-fixed-c128",
+      "v2-c2-fixed-c128",
+      "v2-c2-ext-b32",
+      "v2-c2-ext-b64",
+      "v2-c2-b1-c4096",
+      "candidate_sass",
+      "candidate_patch"
+    ],
+    "rebuilt_sass_counts": {
+      "instructions": 24664,
+      "IDP.4A": 138,
+      "registers": 168,
+      "spill": 0
+    },
+    "rebuild_sass_matches_preimage_record": true
+  },
+  "interpretation": "No reliable speedup for the tested unroll variants on this model/compiler/hardware. This does not falsify all explicit prefetch, software-pipeline, split-K or scheduling designs. The full-model SASS differs for wide tiles; the narrow unroll 4 was reported identical to its incumbent. Keep C1.",
+  "runtime_recovery": {
+    "failure": "Implementation foreground B64 command hit 600s Bash timeout/exit code 143 at rep 2 step 24; incomplete cell was not used.",
+    "retained_partial": "partial_b64",
+    "completed_retry": "retried_b64",
+    "verification": "Both candidate and restored-incumbent B64 completed detached full sweeps.",
+    "driver_stdout": "b64_driver_stdout"
+  },
+  "evidence": {
+    "v2-inc-fixed-c128": {
+      "path": "benchmark/results/model-megakernel-perf/v2-inc-fixed-c128/results.json",
+      "sha256": "f13e8c498ec64c3365b47a0746cc3da2a1bd4a091fe1665f51655567106cd7e7"
+    },
+    "v2-c2-fixed-c128": {
+      "path": "benchmark/results/model-megakernel-perf/v2-c2-fixed-c128/results.json",
+      "sha256": "5039ca0b9b46544111cb68b8699284395df25593078e324f63efa7c98c0be2ce"
+    },
+    "v2-inc-ext-b32": {
+      "path": "benchmark/results/model-megakernel-perf/v2-inc-ext-b32/results.json",
+      "sha256": "ce3f9971d137917cc1be560149b7198e0fdd202862f3bb683824199f039333c2"
+    },
+    "v2-c2-ext-b32": {
+      "path": "benchmark/results/model-megakernel-perf/v2-c2-ext-b32/results.json",
+      "sha256": "a33d4e1eff1a24ca9469cd56bf5aee57a19270783b57826173421bd0b45adeaa"
+    },
+    "v2-inc-ext-b64": {
+      "path": "benchmark/results/model-megakernel-perf/v2-inc-ext-b64/results.json",
+      "sha256": "9bc058b703c6a9587f4fc3992d1222e59670f9b7440ba1fc9a6a14070150780a"
+    },
+    "v2-c2-ext-b64": {
+      "path": "benchmark/results/model-megakernel-perf/v2-c2-ext-b64/results.json",
+      "sha256": "4cddda4ff578655af7d0ba6856b35910de33e920241a929695b6b330229b6146"
+    },
+    "v2-inc-b1-c4096": {
+      "path": "benchmark/results/model-megakernel-perf/v2-inc-b1-c4096/results.json",
+      "sha256": "4eb92642cb771b08351fa1ddde1eed357de33cb91171d0547d8ecc4db06540f6"
+    },
+    "v2-c2-b1-c4096": {
+      "path": "benchmark/results/model-megakernel-perf/v2-c2-b1-c4096/results.json",
+      "sha256": "12192c24ed2a6129db17bbee1af8785f436dcd479e6a8e71ea82294b7b562b09"
+    },
+    "verify_record": {
+      "path": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-002/verify/verify.json",
+      "sha256": "78ddd7ed8b84b867346a5466eee67a76213e35cf052bd34706b6ef9ba85e3649"
+    },
+    "comparison": {
+      "path": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-002/verify/compare.json",
+      "sha256": "258cd8a9a435a648d54255b7623bb3ba2abe588204906d69f7430c8b26cef81b"
+    },
+    "candidate_sass": {
+      "path": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-002/verify/c2-sass.txt",
+      "sha256": "c46e14af15484211f9c3d5a4a9d22a060fa50c3e2c70a90cfee855fefc421144"
+    },
+    "incumbent_sass": {
+      "path": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-002/verify/inc-sass.txt",
+      "sha256": "0714dd5337a515fb5a57b7bc7d12ee846b0766615d6ca0f0cf4652bd76a4a7bb"
+    },
+    "plan_record": {
+      "path": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-002/plan/plan.json",
+      "sha256": "a84c5d1922b8ea0c4212f67953c099f1a1e85ce608ddd8f13eeed53a8627f174"
+    },
+    "implementation_record": {
+      "path": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-002/implement/implement.json",
+      "sha256": "c374532f8197c2677b4638355ebfd1a390cc7ff729d3f2e1ca62f8d29c03a5bd"
+    },
+    "partial_b64": {
+      "path": "benchmark/results/model-megakernel-perf/r2-c2-final-ext-b64/results.json",
+      "sha256": "87bbc892e63f2a157b0764802e52e4942bbf6939a6a7a2aab6d29ec35da5c3b8"
+    },
+    "retried_b64": {
+      "path": "benchmark/results/model-megakernel-perf/r2-c2-final-ext-b64b/results.json",
+      "sha256": "53678787c21f4befb545ebb1428a622098e702f5fec1ce7d46f678b9d18b6c7f"
+    },
+    "b64_driver_stdout": {
+      "path": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-002/implement/background-b64-driver.log",
+      "sha256": "c5f356e938ffbd83f7c6a95b2164f2cc7a2d57b60f57208035f4d04410e640c6"
+    },
+    "candidate_patch": {
+      "path": "var/rsi/megakernel/qwen27b-fp32-gpu0-10h/round-002/verify/c2-candidate.diff",
+      "sha256": "97ca43d46f5cf7103247193ad39d21b351ae22994168b1cb53e322034e25212c"
+    },
+    "round1_short_correctness": {
+      "path": "benchmark/results/model-megakernel/r1-c1-correctness/results.json",
+      "sha256": "b261434cb16bac9dc3bcf1019572eef21eef7e485c41963d5e2a16343023145c"
+    },
+    "candidate_short_correctness": {
+      "path": "benchmark/results/model-megakernel/v2-c2-correctness/results.json",
+      "sha256": "987ae9ae6eeecc31ce89c626dec11edad5b77bfa50bc138a78441784a85db6d0"
+    },
+    "restored_short_correctness": {
+      "path": "benchmark/results/model-megakernel/v2-restored-correctness/results.json",
+      "sha256": "872091f6857c52be21e948fec6ad3a8939234da5b6682a01c96542c4617e7530"
+    },
+    "relink_byte_comparison": {
+      "path": "var/research/model-megakernel/r2-publication/relink-comparison.json",
+      "sha256": "fcac1cd82eef35b278c292c5b426fe43bf724c2e4ea80cdffa3a2b78813a6b07"
+    }
+  },
+  "limits": [
+    "No capability extension; no claim of beating conventional or all references.",
+    "Per-step max_abs/top1 equality is not a full candidate/incumbent bitwise logits comparison. Separate/reuse bitwise checks passed.",
+    "ELF hash remains recorded per execution; SASS/source plus the documented 4-byte temp-name comparison explain the restored rebuild, rather than replacing the entire host/device executable identity.",
+    "Raw profiler/sanitizer/cell logs are gitignored; committed readout records hashes."
+  ],
+  "restored_relink_byte_proof": {
+    "a_sha256": "3145a4a32697c8e40094be90061178970e9b1857ac3036ef8c8da184eec831d5",
+    "b_sha256": "03a54c30e6dee692a341e8c7e7eb82279943b19700ae2ea6d7f6e226aab01a1d",
+    "bytes": 7981752,
+    "differing_offsets": [
+      7890663,
+      7890664,
+      7890665,
+      7890666
+    ],
+    "context_a": "iPi.cold\u0000tmpxft_00275423_00000000-6_megakernel.cudafe1.cpp\u0000_ZGVZ132__devi",
+    "context_b": "iPi.cold\u0000tmpxft_00276acd_00000000-6_megakernel.cudafe1.cpp\u0000_ZGVZ132__devi",
+    "scope": "Exact full ELF byte comparison of worker-restored builds; raw binaries copied from temporary paths into owned research artifacts.",
+    "evidence": "relink_byte_comparison",
+    "note": "Embedded once because raw proof/binaries in var/ are gitignored; these exact byte identities remain visible in this committed artifact."
+  },
+  "schema_kind": "instinct-megakernel-round-readout",
+  "max_abs_delta_by_mode_percent": {
+    "megakernel": 0.5671714768789915,
+    "megakernel-reuse": 0.6347141520606892
+  },
+  "review": {
+    "command": "Claude CLI native /simplify, read-only joint working-diff review",
+    "log": "var/research/model-megakernel/r2-publication/simplify.txt",
+    "log_sha256": "6e07f3b5967e58f35987e8666d59ddca968afbc67a5ccfc26318879f911a4c77",
+    "fixed": [
+      "Canonical evidence map including partial/retry/PID-driver artifacts; explicit source digest recipe.",
+      "Schema version2; gate thresholds separate from exact cell metrics, complete timing/history scope.",
+      "Correctness versus perf error scopes labeled; one canonical embedded relink byte proof.",
+      "All21 plan-frozen file hashes checked; duplicate or prose-valued booleans normalized.",
+      "Design/README clarify unroll depth, separate/reuse deltas and reference the rule owner.",
+      "Shared context distinguishes incumbent/candidate large-size validation; long-run lifecycle moved into performance acceptance, only unfinished cells retried."
+    ],
+    "retained": [
+      "Adjacent generic worker appendices are not injected into megakernel workers; their other workflows are outside this diff. The shared context explicitly overrides foreground timeout examples.",
+      "No resume feature or new runner added: existing per-cell harness plus owned detached driver completed both candidate/incumbent B64 runs. Resume within partially completed cells would need separate state/correctness design.",
+      "Fresh independent incumbent measurements retained for trustworthy same-session comparison; source/SASS identity alone does not establish timing equivalence.",
+      "Embedded relink proof is intentional because raw var artifacts are gitignored; it is recorded once."
+    ]
+  }
+}

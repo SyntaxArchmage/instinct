@@ -285,6 +285,31 @@ conventional 慢约5.62×，B1/context4096 慢约18.26×，没有超越全部 re
 
 可入库结果与 raw artifact hashes 见 [rsi-readout.json](../../benchmark/model-megakernel/rsi-readout.json)。
 
+## 第二轮：unroll hint 未产生可靠加速
+
+`C2-dp4a-weight-stream-pipeline` 仅修改 Q4 dp4a 的 unit loop unroll hint（narrow tile
+unroll 4、wide tile unroll 2），独立同机测量判为 DISCARD。B1/context128 为 candidate70.495ms、
+恢复后 C1 incumbent70.415ms；六个 covered cells 的 candidate/incumbent 差异均在±0.64%内
+（separate 和 reuse 两种模式），
+没有超过3% noise band，更未达到冻结的1.25× primary gate。数学/tolerance 未改变。
+
+完整 correctness B1/2/4/8/16/32/64、six-cell steady replay、memcheck 与 conventional
+regression 通过，owned source 已恢复，重建后的 incumbent 也完成同一组独立测量。
+此结果只针对本模型/compiler 下测试过的 unroll variants，不能推广为所有 prefetch 或
+software-pipeline 无效。
+
+本轮发现 identical-source relink 的 ELF hash 可因 NVCC 嵌入的 temporary object name
+变化而不同；实际两次比较仅4 bytes 不同，SASS dump 相同。仍记录每次完整 binary hash，
+不能只凭相同 CUDA SASS 忽略 host code、build flags 或其他 source 变化。
+
+Implementation 的 foreground B64 command 遭600s timeout/exit143，未完成 cell 不进入 gate；
+保留原始记录后改 owned detached driver，以新 stamp 完整重跑通过。Verify 的 candidate
+和恢复后的 incumbent B64 都完成后台测量。长命令规则由 Piano 的
+[`recipes/instinct-megakernel-rsi/CONTEXT.md`](https://github.com/SyntaxArchmage/piano/blob/research/instinct-megakernel-rsi/recipes/instinct-megakernel-rsi/CONTEXT.md) 拥有。
+
+可入库负结果与 artifact hashes 见
+[rsi-round-002-readout.json](../../benchmark/model-megakernel/rsi-round-002-readout.json)。
+
 ## OPEN
 
 - 保留现有 optimized quantized linear/tile 的 arithmetic 与效率：将可复用 device bodies
