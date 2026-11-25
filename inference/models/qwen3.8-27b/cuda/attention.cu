@@ -258,6 +258,22 @@ kc::Status attention_core(const Config& config,
     const AttentionGeometry& dims = *shape;
     const int total = past + seq;
     const int rope_base = position >= 0 ? position : past;
+    // The prefill key-split rung's partials are reserved before the KV cache
+    // grows, and the buffer is grow-only, so only the first chunk that lands
+    // inside the key bucket can allocate; shapes outside it pass no scratch and
+    // keep the unsplit kernel.
+    float* prefill_partials = nullptr;
+    const int prefill_splits = kc::attention_prefill_splits(seq, total, dims.heads);
+    if (prefill_splits > 0) {
+        const std::size_t bytes =
+            kc::attention_prefill_split_scratch(seq, dims.heads, prefill_splits,
+                                                dims.key_length) *
+            sizeof(float);
+        if (!workspace->prefill_partials.reserve(bytes)) {
+            return kc::Status::Error;
+        }
+        prefill_partials = static_cast<float*>(workspace->prefill_partials.data());
+    }
     if (!workspace->reserve(seq, dims.hidden, dims.q_dim) ||
         !state->reserve(total, dims.kv_dim, past)) {
         return kc::Status::Error;
@@ -311,7 +327,8 @@ kc::Status attention_core(const Config& config,
                            static_cast<float*>(workspace->split_partials.data()),
                            attn)
                      : kc::attention(q, k_cache, v_cache, seq, total, dims.heads,
-                                     dims.kv_heads, dims.key_length, attn);
+                                     dims.kv_heads, dims.key_length, attn,
+                                     prefill_partials);
     }
     if (status == kc::Status::Ok) {
         // Decode width: the gate also fills the q8 workspace for the attn row

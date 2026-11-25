@@ -342,6 +342,131 @@ void check_qk_norm_rope_at(int heads, int kv_heads, int head_dim, int rot,
     }
 }
 
+// The prefill key-split rung cut the tiled row's key range into contiguous
+// chunks and folds them back in split order, so one split must reproduce the
+// unsplit tiled kernel bitwise and four splits only regroup the accumulation.
+// The reference is the tiled kernel itself (the parity reference every other
+// shape keeps); a CPU reference at these depths would dominate the test.
+// `envelope` is the split-vs-unsplit max_abs bound: 1e-5 at 8K, and wider at
+// the deeper rows because there the unsplit reference is the less accurate
+// side -- at 32K it is ~1.9e-5 from an f64 softmax on its worst element while
+// every split count lands within ~3e-6 of exact (the split round's diagnostic,
+// 2026-11-24).
+void check_prefill_split(int q_len, int kv_len, int heads, int kv_heads,
+                         int head_dim, int splits, double envelope) {
+    using instinct::kernel::cuda::Status;
+    const auto q = instinct::test::pattern(
+        static_cast<std::size_t>(q_len) * heads * head_dim, 5, 7, 13);
+    const auto k = instinct::test::pattern(
+        static_cast<std::size_t>(kv_len) * kv_heads * head_dim, 3, 11, 17);
+    const auto v = instinct::test::pattern(
+        static_cast<std::size_t>(kv_len) * kv_heads * head_dim, 7, 2, 19);
+    const std::size_t q_values = q.size();
+    const std::size_t q_bytes = q.size() * sizeof(float);
+    const std::size_t kv_bytes = k.size() * sizeof(float);
+    const std::size_t partial_bytes =
+        instinct::kernel::cuda::attention_prefill_split_scratch(q_len, heads,
+                                                                splits, head_dim) *
+        sizeof(float);
+    instinct::test::DeviceBuffer device_q;
+    instinct::test::DeviceBuffer device_k;
+    instinct::test::DeviceBuffer device_v;
+    instinct::test::DeviceBuffer device_ref;
+    instinct::test::DeviceBuffer device_single;
+    instinct::test::DeviceBuffer device_split;
+    instinct::test::DeviceBuffer device_again;
+    instinct::test::DeviceBuffer device_routed;
+    instinct::test::DeviceBuffer device_partials;
+    CHECK(device_q.allocate(q_bytes));
+    CHECK(device_k.allocate(kv_bytes));
+    CHECK(device_v.allocate(kv_bytes));
+    CHECK(device_ref.allocate(q_bytes));
+    CHECK(device_single.allocate(q_bytes));
+    CHECK(device_split.allocate(q_bytes));
+    CHECK(device_again.allocate(q_bytes));
+    CHECK(device_routed.allocate(q_bytes));
+    CHECK(device_partials.allocate(partial_bytes));
+    CHECK(device_q.upload(q.data(), q_bytes));
+    CHECK(device_k.upload(k.data(), kv_bytes));
+    CHECK(device_v.upload(v.data(), kv_bytes));
+    const auto* q_ptr = static_cast<const float*>(device_q.data());
+    const auto* k_ptr = static_cast<const float*>(device_k.data());
+    const auto* v_ptr = static_cast<const float*>(device_v.data());
+    float* partials = static_cast<float*>(device_partials.data());
+    // No scratch keeps the unsplit tiled kernel, which is the reference.
+    CHECK(instinct::kernel::cuda::attention(
+              q_ptr, k_ptr, v_ptr, q_len, kv_len, heads, kv_heads, head_dim,
+              static_cast<float*>(device_ref.data())) == Status::Ok);
+    CHECK(instinct::kernel::cuda::attention_prefill_split(
+              q_ptr, k_ptr, v_ptr, q_len, kv_len, heads, kv_heads, head_dim, 1,
+              partials, static_cast<float*>(device_single.data())) == Status::Ok);
+    CHECK(instinct::kernel::cuda::attention_prefill_split(
+              q_ptr, k_ptr, v_ptr, q_len, kv_len, heads, kv_heads, head_dim,
+              splits, partials,
+              static_cast<float*>(device_split.data())) == Status::Ok);
+    CHECK(instinct::kernel::cuda::attention_prefill_split(
+              q_ptr, k_ptr, v_ptr, q_len, kv_len, heads, kv_heads, head_dim,
+              splits, partials,
+              static_cast<float*>(device_again.data())) == Status::Ok);
+    std::vector<float> reference(q_values);
+    std::vector<float> single(q_values);
+    std::vector<float> split(q_values);
+    std::vector<float> again(q_values);
+    CHECK(device_ref.download(reference.data(), q_bytes));
+    CHECK(device_single.download(single.data(), q_bytes));
+    CHECK(device_split.download(split.data(), q_bytes));
+    CHECK(device_again.download(again.data(), q_bytes));
+    // One chunk covers the tile's whole range and the combine's single weight
+    // is exp2f(0) == 1, so the split path must be the tiled kernel bitwise.
+    const std::size_t first_diff = [&] {
+        std::size_t index = 0;
+        while (index < single.size() && single[index] == reference[index]) ++index;
+        return index;
+    }();
+    std::printf("prefill split q_len=%d kv_len=%d splits=%d: one-split %s\n",
+                q_len, kv_len, splits,
+                first_diff == single.size() ? "bitwise" : "DIFF");
+    CHECK(single == reference);
+    const double max_abs = instinct::test::max_abs_diff(split, reference);
+    std::printf("prefill split q_len=%d kv_len=%d splits=%d: max_abs=%.9g\n",
+                q_len, kv_len, splits, max_abs);
+    CHECK(max_abs <= envelope);
+    CHECK(split == again);
+    if (instinct::kernel::cuda::attention_prefill_splits(q_len, kv_len, heads) ==
+        splits) {
+        // The routed entry must land on the same kernel the direct call runs.
+        CHECK(instinct::kernel::cuda::attention(
+                  q_ptr, k_ptr, v_ptr, q_len, kv_len, heads, kv_heads, head_dim,
+                  static_cast<float*>(device_routed.data()), partials) ==
+              Status::Ok);
+        std::vector<float> routed(q_values);
+        CHECK(device_routed.download(routed.data(), q_bytes));
+        CHECK(routed == split);
+    }
+}
+
+// The rung's route is a pure shape predicate: only the 8192-16384 key bucket,
+// only above the tiled fill gate, and never the q_len 1 decode shape.
+void check_prefill_split_route() {
+    using instinct::kernel::cuda::attention_prefill_splits;
+    constexpr int kSplits = instinct::kernel::cuda::kAttentionPrefillSplits;
+    CHECK(attention_prefill_splits(128, 8191, 24) == 0);
+    CHECK(attention_prefill_splits(128, 8192, 24) == kSplits);
+    CHECK(attention_prefill_splits(128, 12288, 24) == kSplits);
+    CHECK(attention_prefill_splits(128, 16383, 24) == kSplits);
+    CHECK(attention_prefill_splits(128, 16384, 24) == 0);
+    CHECK(attention_prefill_splits(128, 32768, 24) == 0);
+    // 2 rows x 24 heads is 24 tiled warps, below the 768-warp fill gate.
+    CHECK(attention_prefill_splits(2, 8192, 24) == 0);
+    // 16 rows x 96 heads is exactly the 768-warp floor.
+    CHECK(attention_prefill_splits(16, 8192, 96) == kSplits);
+    CHECK(attention_prefill_splits(14, 8192, 96) == 0);
+    // The routed width is the deployed prefill chunk and no wider.
+    CHECK(attention_prefill_splits(129, 8192, 24) == 0);
+    // The serial single-token decode shape never takes the prefill rung.
+    CHECK(attention_prefill_splits(1, 8192, 24) == 0);
+}
+
 void check_qk_norm_rope() {
     using instinct::kernel::cuda::Status;
     constexpr int kHeads = 24;
@@ -727,6 +852,15 @@ void check_attention() {
         check_split(9, 1, 1, 32 * values, 2, "cuda attention split head_dim sweep");
     }
     check_split_policy_table();
+    check_prefill_split_route();
+    // The 27B prefill shape inside the routed bucket, its unsplit upper
+    // boundary, and a narrow head dim that keeps the lane-strided span layout.
+    check_prefill_split(128, 8192, 24, 4, 256,
+                        instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
+    check_prefill_split(128, 16384, 24, 4, 256,
+                        instinct::kernel::cuda::kAttentionPrefillSplits, 5e-5);
+    check_prefill_split(16, 8192, 96, 8, 64,
+                        instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
     check_batch(false);
     check_batch(true);
     check_qk_norm_rope();
@@ -882,7 +1016,9 @@ void time_attention_group(int kv_len, int splits, int batch = 8,
 
 // Prefill attention: q_len query rows over kv_len keys at the 27B shape, one
 // layer. The deployed kernel runs one warp per (query, head) and re-reads the
-// whole key prefix per query row.
+// whole key prefix per query row; the key-split rung's bucket routes its chunk
+// range through the split/combine pair, so those rows pass the scratch the
+// engine's workspace would.
 void time_attention_prefill(int q_len, int kv_len) {
     constexpr int heads = 24;
     constexpr int kv_heads = 4;
@@ -890,10 +1026,13 @@ void time_attention_prefill(int q_len, int kv_len) {
     const auto q = instinct::test::pattern(q_len * heads * head_dim, 5, 7, 13);
     const auto k = instinct::test::pattern(kv_len * kv_heads * head_dim, 3, 11, 17);
     const auto v = instinct::test::pattern(kv_len * kv_heads * head_dim, 7, 2, 19);
+    const int splits =
+        instinct::kernel::cuda::attention_prefill_splits(q_len, kv_len, heads);
     instinct::test::DeviceBuffer device_q;
     instinct::test::DeviceBuffer device_k;
     instinct::test::DeviceBuffer device_v;
     instinct::test::DeviceBuffer device_out;
+    instinct::test::DeviceBuffer device_partials;
     CHECK(device_q.allocate(q.size() * sizeof(float)));
     CHECK(device_k.allocate(k.size() * sizeof(float)));
     CHECK(device_v.allocate(v.size() * sizeof(float)));
@@ -901,12 +1040,21 @@ void time_attention_prefill(int q_len, int kv_len) {
     CHECK(device_q.upload(q.data(), q.size() * sizeof(float)));
     CHECK(device_k.upload(k.data(), k.size() * sizeof(float)));
     CHECK(device_v.upload(v.data(), v.size() * sizeof(float)));
+    float* partials = nullptr;
+    if (splits > 0) {
+        const std::size_t partial_bytes =
+            instinct::kernel::cuda::attention_prefill_split_scratch(
+                q_len, heads, splits, head_dim) *
+            sizeof(float);
+        CHECK(device_partials.allocate(partial_bytes));
+        partials = static_cast<float*>(device_partials.data());
+    }
     const auto run = [&] {
         return instinct::kernel::cuda::attention(
             static_cast<const float*>(device_q.data()),
             static_cast<const float*>(device_k.data()),
             static_cast<const float*>(device_v.data()), q_len, kv_len, heads,
-            kv_heads, head_dim, static_cast<float*>(device_out.data()));
+            kv_heads, head_dim, static_cast<float*>(device_out.data()), partials);
     };
     instinct::kernel::cuda::DeferSync defer;
     instinct::kernel::cuda::Status status = instinct::kernel::cuda::Status::Ok;
@@ -923,8 +1071,10 @@ void time_attention_prefill(int q_len, int kv_len) {
     CHECK(defer.finish(status) == instinct::kernel::cuda::Status::Ok);
     float elapsed_ms = 0.0f;
     CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop) == cudaSuccess);
-    std::printf("attention prefill q_len=%d kv_len=%d: %.1f us/call\n", q_len,
-                kv_len, elapsed_ms * 1000.0f / kReps);
+    char route[16] = "";
+    if (splits > 0) std::snprintf(route, sizeof(route), " splits=%d", splits);
+    std::printf("attention prefill q_len=%d kv_len=%d%s: %.1f us/call\n", q_len,
+                kv_len, route, elapsed_ms * 1000.0f / kReps);
     CHECK(cudaEventDestroy(start) == cudaSuccess);
     CHECK(cudaEventDestroy(stop) == cudaSuccess);
 }
@@ -967,11 +1117,13 @@ int main() {
             time_attention_group(entry[0], entry[1], 8, true);
         }
         // Prefill chunks: 128-token chunks (the server default) against the
-        // key prefixes a long prompt actually reaches.
+        // key prefixes a long prompt actually reaches. The key-split bucket's
+        // rows carry the split route; 16384 is its first unsplit row.
         // The last row is the serial single-token decode shape: it shares the
         // prefill launcher, so the block-width change must not regress it.
-        const int prefill_cases[][2] = {{32, 512},  {128, 1024}, {128, 8192},
-                                        {128, 32768}, {1, 8192}};
+        const int prefill_cases[][2] = {{32, 512},   {128, 1024},  {128, 8192},
+                                        {128, 12288}, {128, 16384}, {128, 32768},
+                                        {1, 8192}};
         for (const auto& entry : prefill_cases) {
             time_attention_prefill(entry[0], entry[1]);
         }

@@ -11,10 +11,75 @@ namespace instinct::kernel::cuda {
 // 0..position. heads must be a multiple of kv_heads, and head_dim must be a
 // multiple of 32 and at most 256. The prefill span layout loads/stores 16-byte
 // float4 spans, so q, k, v, and out must be 16-byte aligned (device allocations
-// are); the decode/strided paths have no such requirement. Synchronous; no
-// caller scratch.
+// are); the decode/strided paths have no such requirement.
+// `partials` is optional caller scratch of
+// attention_prefill_split_scratch(q_len, heads,
+// attention_prefill_splits(q_len, kv_len, heads), head_dim) floats: when the
+// shape selects the prefill key-split rung and partials is non-null the split
+// kernel runs, and a null pointer (or a shape outside the rung) keeps the
+// unsplit tiled kernel. Synchronous; the unsplit routes need no caller scratch.
 Status attention(const float* q, const float* k, const float* v, int q_len, int kv_len,
-                 int heads, int kv_heads, int head_dim, float* out);
+                 int heads, int kv_heads, int head_dim, float* out,
+                 float* partials = nullptr);
+
+// Prefill key-split rung: at the deep prefill rows the tiled kernel's grid
+// (one warp per two query rows and head) is too small to fill the device, so
+// each tile's key range is cut into `splits` contiguous chunks, one warp per
+// (tile, head, split). Splitting adds warps without adding K/V traffic: the
+// tile's range is still read once per head, only across `splits` warps. Each
+// split warp runs the tile's own per-row dot / online-softmax order over its
+// chunk, every row whose causal bound ends before the chunk keeps the empty
+// (max=-inf, sum=0) state it never updated, and one combine pass folds each
+// row's partials in fixed split order. The routed bucket is bounded (below) so
+// the extra warps' sustained power stays off the deep decode that follows a
+// long prefill.
+constexpr int kAttentionPrefillSplitMinKeys = 8192;
+constexpr int kAttentionPrefillSplitMaxKeys = 16384;
+constexpr int kAttentionPrefillSplits = 4;
+// The routed query width: the deployed prefill chunk (128 tokens). It bounds
+// the row-indexed scratch, and a wider call is not the chunk the rung was
+// measured on.
+constexpr int kAttentionPrefillSplitMaxRows = 128;
+
+// The prefill tile: kPrefillRows consecutive query rows per warp, selected only
+// while the shrunken grid still fills the device (kPrefillTileMinWarps warps).
+constexpr int kPrefillRows = 2;
+constexpr int kPrefillTileMinWarps = 768;
+
+// The split count `attention` routes this shape to, or 0 for the unsplit tiled
+// kernel. A pure function of the shape: the same fill gate decides the tiled
+// route, so a shape the tile does not take never reaches the split rung.
+constexpr int attention_prefill_splits(int q_len, int kv_len, int heads) {
+    if (q_len <= 1 || q_len > kAttentionPrefillSplitMaxRows ||
+        kv_len < kAttentionPrefillSplitMinKeys ||
+        kv_len >= kAttentionPrefillSplitMaxKeys) {
+        return 0;
+    }
+    const long long tiled_warps =
+        static_cast<long long>((q_len + kPrefillRows - 1) / kPrefillRows) * heads;
+    return tiled_warps >= kPrefillTileMinWarps ? kAttentionPrefillSplits : 0;
+}
+
+// Scratch floats the prefill key-split rung writes: a row-indexed values block
+// [q_len, heads, splits, head_dim] followed by the same-shaped two-float
+// (max, sum) stats block.
+constexpr std::size_t attention_prefill_split_scratch(int q_len, int heads,
+                                                      int splits, int head_dim) {
+    return static_cast<std::size_t>(q_len) * heads * splits * (head_dim + 2);
+}
+
+// Prefill key-split attention: the tiled kernel's query tile and head with the
+// tile's key range cut into `splits` contiguous chunks, one warp per
+// (tile, head, split). Each warp writes the per-row online-softmax partials
+// attention_prefill_split_scratch sizes, then one combine pass folds each row's
+// splits in fixed 0..splits-1 order. `splits == 1` reproduces the tiled kernel
+// bitwise (one chunk covers the whole range and the combine's single weight is
+// exactly 1). `partials` is caller scratch; k and v must be 16-byte aligned for
+// the float4 span layout. Synchronous.
+Status attention_prefill_split(const float* q, const float* k, const float* v,
+                               int q_len, int kv_len, int heads, int kv_heads,
+                               int head_dim, int splits, float* partials,
+                               float* out);
 
 // Decode split-KV attention: q is [1, heads, head_dim], k/v are
 // [kv_len, kv_heads, head_dim]. Each head's key range is split into `splits`

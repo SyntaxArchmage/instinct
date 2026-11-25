@@ -73,6 +73,11 @@ struct DeviceAttentionWorkspace {
     runtime::cuda::DeviceBuffer tile;
     // Decode split-KV online-softmax partials; grow-only scratch.
     runtime::cuda::DeviceBuffer split_partials;
+    // Prefill key-split online-softmax partials
+    // (kernel::cuda::attention_prefill_split_scratch); grow-only scratch,
+    // reserved once when a prefill chunk lands inside the split rung's key
+    // bucket.
+    runtime::cuda::DeviceBuffer prefill_partials;
 
     bool reserve(int seq, int hidden, int q_dim);
 };
