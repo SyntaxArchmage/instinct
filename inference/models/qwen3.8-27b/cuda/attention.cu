@@ -32,9 +32,9 @@ constexpr int kDecodeSplitMinKeys = 64;
 // pre-norm and the gate fill their f16 activation tiles.
 constexpr int kPrefillTile = 128;
 // The ladder itself (and its widest rung, which the split scratch is reserved
-// for once so a decode step crossing 8192 keys never resizes it mid-flight)
-// lives in the header, so the readout, the serial core and the group core cannot
-// drift.
+// for once so a decode step crossing a rung boundary never resizes it
+// mid-flight) lives in the header, so the readout, the serial core and the group
+// core cannot drift.
 
 // One decode-depth policy for both cores: batch and serial must pick the same
 // attention partition at the same depth to stay bitwise.

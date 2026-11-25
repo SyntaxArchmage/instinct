@@ -51,7 +51,8 @@ void check_deep_group_decode(
     using instinct::models::qwen38::cuda::DeviceAttentionWorkspace;
     constexpr int kSequences = 8;
     constexpr int kPast = 8191;
-    // decode_splits(kPast + 1) — the widest ladder rung.
+    // decode_splits(kPast + 1) — the 64-split mid rung (8K is below the 128
+    // deep rung, which the split cases in test_cuda_attention cover).
     constexpr int kSplits = 64;
     const int hidden = static_cast<int>(config.embedding_length);
     const int heads = static_cast<int>(config.head_count);
@@ -247,19 +248,23 @@ void check_real_attention() {
     check_deep_group_decode(*config, *weights, rope);
 
     // The decode split ladder, pinned at every rung boundary and its neighbours:
-    // the boundaries are 256 (4 -> 8), 1024 (8 -> 32) and 4096 (32 -> 64), and
-    // 64/2048/8193 are interior points that a re-constant must not turn into a
-    // rung. Dropping the 1024 rung back to 16 re-costs 20% across the deployed
-    // deep tier's whole decode range, and moving the 64 rung back to 8192 puts
-    // the single-request 4K decode (4097-4112 keys) on the 32-split partition
-    // the deep rows measure 35-58% slower, so the table is the regression guard.
+    // the boundaries are 256 (4 -> 8), 1024 (8 -> 32), 4096 (32 -> 64) and
+    // 16384 (64 -> 128), and 64/2048/8193 are interior points that a re-constant
+    // must not turn into a rung. Dropping the 1024 rung back to 16 re-costs 20%
+    // across the deployed deep tier's whole decode range, moving the 64 rung back
+    // to 8192 puts the single-request 4K decode (4097-4112 keys) on the 32-split
+    // partition the deep rows measure 35-58% slower, and dropping the 128 rung
+    // leaves the deployed 32K decode at 768 warps (0.28 of the warp capacity), so
+    // the table is the regression guard.
     struct RungPin {
         int total;
         int splits;
     };
-    const RungPin rungs[] = {{63, 4},   {64, 4},    {255, 4},  {256, 8},
-                            {1023, 8}, {1024, 32}, {2048, 32}, {4095, 32},
-                            {4096, 64}, {8191, 64}, {8192, 64}, {8193, 64}};
+    const RungPin rungs[] = {
+        {63, 4},      {64, 4},      {255, 4},     {256, 8},
+        {1023, 8},    {1024, 32},   {2048, 32},   {4095, 32},
+        {4096, 64},   {8191, 64},   {8192, 64},   {8193, 64},
+        {16383, 64},  {16384, 128}, {16385, 128}, {32768, 128}};
     for (const RungPin& pin : rungs) {
         CHECK(instinct::models::qwen38::cuda::decode_splits(pin.total) ==
               pin.splits);

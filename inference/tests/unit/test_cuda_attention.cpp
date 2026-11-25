@@ -109,7 +109,7 @@ void check_split_group_parity() {
     constexpr int kKvHeads = 4;
     constexpr int kHeadDim = 256;
     constexpr int kKvLen = 1024;
-    constexpr int kMaxSplits = 64;
+    constexpr int kMaxSplits = 128;
     constexpr int kMaxBatch = instinct::kernel::cuda::kBatchKernelMax;
     struct GroupCase {
         int batch;
@@ -122,6 +122,7 @@ void check_split_group_parity() {
         {4, 32, 3, kKvLen},
         {kMaxBatch, 32, 3, kKvLen},
         {kMaxBatch, 64, 3, kKvLen},
+        {kMaxBatch, 128, 3, kKvLen},
         // 9 keys over 64 splits leaves most chunks empty: the unit-minor warp
         // mapping must still write the empty online-softmax partial.
         {kMaxBatch, 64, 3, 9}};
@@ -228,7 +229,8 @@ void check_split_policy_table() {
         // Triple gate, per-sequence side: 15 splits give 120 triple warps.
         {15, 8192, 2}, {16, 8192, 3}, {17, 8192, 3},
         // The deployed cells the record measured.
-        {16, 3072, 3}, {32, 6144, 3}, {64, 12288, 3}, {64, 1536, 2}};
+        {16, 3072, 3}, {32, 6144, 3}, {64, 12288, 3}, {64, 1536, 2},
+        {128, 3072, 3}};
     for (const GatePin& gate : gates) {
         CHECK(attention_split_heads_per_warp(kHeads, kKvHeads, gate.single_warps,
                                              gate.splits) ==
@@ -863,6 +865,9 @@ void check_attention() {
     check_split(4096, 4, 2, 64, 32, "cuda attention split 32 deep");
     check_split(130, 2, 2, 256, 3, "cuda attention split 3 wide");
     check_split(5, 2, 1, 32, 4, "cuda attention split short");
+    // The deep rung's exact deployed tier: the 27B shape at 128 splits selects
+    // heads-per-warp 3 (3072 single-head warps is the triple gate's floor).
+    check_split(4096, 24, 4, 256, 128, "cuda attention split 128 deep");
     check_split_group_parity();
     for (int values = 1; values <= 8; ++values) {
         check_split(9, 1, 1, 32 * values, 2, "cuda attention split head_dim sweep");
@@ -1116,25 +1121,29 @@ int main() {
     return instinct::test::run_cuda_test("CUDA attention", [] {
         check_attention();
         // Baseline (non-split) and the split ladder: {kv_len, splits}. Each
-        // depth keeps the chosen rung plus its fastest adjacent alternative;
+        // depth keeps the chosen rung plus its fastest adjacent alternatives;
         // 32K/16 was dropped once 64 won there (16 is neither the pick nor an
-        // adjacent rung).
+        // adjacent rung). The 16K/32K rows carry the deep 128 rung, its 64
+        // neighbour and the 32 rung below, and 16K is the first depth that
+        // routes to 128.
         const int cases[][2] = {
             {32, 0},   {256, 0},  {128, 4},  {256, 8},  {256, 16},
             {512, 8},  {512, 16}, {1024, 16}, {1024, 32}, {2048, 16},
             {2048, 32}, {2048, 64}, {4096, 16}, {4096, 32}, {4096, 64},
             {8192, 16}, {8192, 32}, {8192, 64}, {16384, 32}, {16384, 64},
-            {32768, 32}, {32768, 64},
+            {16384, 128}, {32768, 32}, {32768, 64}, {32768, 128},
         };
         for (const auto& entry : cases) {
             time_attention_group(entry[0], entry[1]);
         }
         // Serving-shaped groups: c=1..4 at 1K-32K. The pair gate turns on at
         // 768 pair warps, so these rows exercise both split kernels (the
-        // batch tier's 32-token bursts stay below it).
-        const int serving_cases[][2] = {{1024, 16},  {1024, 32},  {2048, 32},
-                                        {8192, 64},  {8192, 32},  {16384, 64},
-                                        {32768, 64}, {32768, 32}};
+        // batch tier's 32-token bursts stay below it). The 16K/32K rows carry
+        // the deep rung's 128 splits next to the shipped 64, so the deployed
+        // single-request rows show the rung's mechanism door.
+        const int serving_cases[][2] = {
+            {1024, 16},   {1024, 32},   {2048, 32},   {8192, 64},   {8192, 32},
+            {16384, 64},  {16384, 128}, {32768, 64},  {32768, 32},  {32768, 128}};
         for (int batch = 1; batch <= 4; ++batch) {
             for (const auto& entry : serving_cases) {
                 time_attention_group(entry[0], entry[1], batch);
@@ -1142,10 +1151,11 @@ int main() {
         }
         // Serving-like traffic: every sequence owns its KV cache, so the
         // kernel reads 8x the unique bytes the shared-KV rows above touch.
-        // The 32-split rows decide whether the deep rung should leave 64.
+        // The deep rung's 128 rows measure the group tier the ladder now
+        // selects at these depths; the 32 rows keep the rung below visible.
         const int unique_cases[][2] = {{8192, 64},  {8192, 32},
-                                       {16384, 64}, {16384, 32},
-                                       {32768, 64}, {32768, 32}};
+                                       {16384, 128}, {16384, 64}, {16384, 32},
+                                       {32768, 128}, {32768, 64}, {32768, 32}};
         for (const auto& entry : unique_cases) {
             time_attention_group(entry[0], entry[1], 8, true);
         }
