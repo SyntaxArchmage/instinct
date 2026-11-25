@@ -1489,7 +1489,9 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
                                  const float* x, int seq, int out_dim0,
                                  int out_dim1, int in_dim, float* y0, float* y1,
                                  const cuda::Q4Activation* prepared,
-                                 const cuda::F16Activation* prepared_f16) {
+                                 const cuda::F16Activation* prepared_f16,
+                                 const NarrowPairLeg* narrow_leg,
+                                 bool* narrow_launched) {
     if (weight0 == nullptr || weight1 == nullptr || x == nullptr ||
         y0 == nullptr || y1 == nullptr || seq <= 0 || out_dim0 <= 0 ||
         out_dim1 <= 0 || in_dim <= 0) {
@@ -1534,6 +1536,10 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
     // slots per SM while wqkv's 320 blocks fill 2.42, so z runs on the overlay
     // stream under wqkv on the default stream; the combine waits for z's event,
     // which also keeps its partial buffer alive until the combine has read it.
+    // z's wider grid outlives wqkv's by ~49 us at the deployed shape, so the
+    // optional narrow leg (beta/alpha, independent of both rows) runs on the
+    // default stream between wqkv and that wait and fills z's tail instead of
+    // following the combine.
     f16* act =
         activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
     auto* wq0 =
@@ -1562,6 +1568,20 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
         wq0, wd0, act,
         static_cast<__half*>(workspace.partials), static_cast<unsigned>(in_dim),
         static_cast<unsigned>(out_dim0), static_cast<unsigned>(kSplitSeq));
+    if (narrow_leg != nullptr) {
+        // The narrow pair reads the same f32 activation with its own F32
+        // weights and only the scan consumes its outputs, so it runs here
+        // instead of after the combined store; the caller only opts in when
+        // the narrow entry takes its single-launch route, and skips its own
+        // launch when this one ran.
+        const cuda::Status narrow = cuda::linear_sigmoid_softplus_pair(
+            narrow_leg->sigmoid_weight, narrow_leg->softplus_weight,
+            narrow_leg->type, x, seq, narrow_leg->out_dim, in_dim,
+            narrow_leg->bias, narrow_leg->scale, narrow_leg->sigmoid_y,
+            narrow_leg->softplus_y, prepared);
+        if (narrow != cuda::Status::Ok) return narrow;
+        if (narrow_launched != nullptr) *narrow_launched = true;
+    }
     if (cudaStreamWaitEvent(nullptr, overlay.pair_done) != cudaSuccess) {
         return cuda::Status::Error;
     }

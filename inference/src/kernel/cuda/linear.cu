@@ -1334,6 +1334,16 @@ void dispatch_pair_width(int width, Launch&& launch) {
     }
 }
 
+// The narrow sigmoid/softplus pair's single-launch route: an F32 weight on the
+// narrow row-split path at a seq that fits one chunk. Shared with the fused GDN
+// prologue entry so it hands its narrow leg to the pair only when the pair
+// takes this launch instead of its two dispatches; the pair's own pointer and
+// prepared-handle gates stay in the entry.
+bool narrow_pair_single_launch(std::int32_t w_type, int seq, int out_dim) {
+    return w_type == kTypeF32 && row_split_lane_path<F32Tile>(out_dim) &&
+           seq > 0 && seq <= kMaxSeqChunk;
+}
+
 // The fused gate/up entry may be called without a gate buffer: the MLP consumes
 // only the f16 handoff, and the fused route skips the gate store. Its fallback
 // (non-arm builds, decode widths, non-Q4_0 types) still needs the gate tensor
@@ -1690,10 +1700,10 @@ Status linear_sigmoid_softplus_pair(
     const Q4Activation* prepared) {
     const EpilogueArgs sigmoid_args{Epilogue::Sigmoid, nullptr, nullptr, nullptr};
     const EpilogueArgs softplus_args{Epilogue::SoftplusAffine, nullptr, bias, scale};
-    if (w_type == kTypeF32 && row_split_lane_path<F32Tile>(out_dim) &&
-        seq > 0 && seq <= kMaxSeqChunk && sigmoid_weight != nullptr &&
-        softplus_weight != nullptr && x != nullptr && sigmoid_y != nullptr &&
-        softplus_y != nullptr && bias != nullptr && scale != nullptr &&
+    if (narrow_pair_single_launch(w_type, seq, out_dim) &&
+        sigmoid_weight != nullptr && softplus_weight != nullptr &&
+        x != nullptr && sigmoid_y != nullptr && softplus_y != nullptr &&
+        bias != nullptr && scale != nullptr &&
         prepared_is_live(prepared, seq, in_dim)) {
         // The width ladder is shared with the Q4 pair, so both shims fuse the
         // same widths for the same seq.
@@ -1809,7 +1819,10 @@ Status linear_q4_pair_narrow_pair(
     // fused pair entry stages their shared activation once and runs one paired
     // combine; it is bitwise with the two arm calls and returns Unsupported
     // for any shape it does not cover, which falls through to the two
-    // dispatches. The F32 alpha/beta pair keeps its own launch either way.
+    // dispatches. The F32 alpha/beta pair keeps its own launch, except when its
+    // single-launch route applies: the arm then runs it between the wqkv grid
+    // and the z join, where it hides under z's tail, and reports that it did,
+    // so the pair is not launched twice.
     const bool pair_routed =
         plan::lookup({plan::Op::Linear, wide_type, seq, wide_out_dim, in_dim,
                       static_cast<std::int32_t>(Epilogue::None)}) ==
@@ -1819,16 +1832,24 @@ Status linear_q4_pair_narrow_pair(
             plan::Arm::CroqTileQ4Wgmma;
     if (pair_routed && wide_type == kTypeQ4_0 && second_type == kTypeQ4_0 &&
         prepared_is_live(prepared, seq, in_dim)) {
+        const croqtile::NarrowPairLeg narrow_leg{
+            sigmoid_weight, softplus_weight, narrow_type, narrow_out_dim,
+            bias,           scale,           sigmoid_y,    softplus_y};
+        const bool narrow_leg_opt =
+            narrow_pair_single_launch(narrow_type, seq, narrow_out_dim);
+        bool narrow_launched = false;
         const Status status = croqtile::linear_pair_varying(
             wide_weight, second_weight, wide_type, second_type, x, seq,
             wide_out_dim, second_out_dim, in_dim, wide_y, second_y, prepared,
-            prepared_f16);
+            prepared_f16, narrow_leg_opt ? &narrow_leg : nullptr,
+            &narrow_launched);
         if (status != Status::Unsupported) {
             if (status != Status::Ok) return status;
             // The fused call serves both plan rows; keep the per-row counters
             // aligned with the two dispatches it replaces.
             plan::note(plan::Arm::CroqTileQ4Wgmma);
             plan::note(plan::Arm::CroqTileQ4Wgmma);
+            if (narrow_launched) return status;
             return linear_sigmoid_softplus_pair(
                 sigmoid_weight, softplus_weight, narrow_type, x, seq,
                 narrow_out_dim, in_dim, bias, scale, sigmoid_y, softplus_y,

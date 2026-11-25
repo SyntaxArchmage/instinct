@@ -871,6 +871,35 @@ struct Key {
   serial/pipe 仍保留为该 case 的参照并被逐位校验。pinned ctx-4096 median
   1435.91 → 1446.24 / 1446.32 t/s（+0.72%，两次运行）；wo/Q4_1 f16p 后
   1568.73 → 1568.99 / 1571.51 t/s（+0.02% / +0.18%，两次运行）。
+- GDN prologue 的 narrow leg（beta/alpha 的 F32 成对入口）不再跟在 paired
+  combine 之后：`kc::linear_q4_pair_narrow_pair` → `croqtile::linear_pair_varying`
+  现在接受一个 opt-in 的 narrow leg，在 wqkv（default stream）与 z（overlay
+  stream）的 join 之间插入 `linear_sigmoid_softplus_pair`，即 default stream
+  的序变成 staging → wqkv → beta/alpha → 等 z 的 event → paired combine。
+  narrow 行与两条 wide GEMM 完全独立（同一个 f32 activation、自己的 F32 权重、
+  输出只被 gdn_scan 读），而部署形状下 wqkv 的 102 µs 比 z 的 151 µs 早结束
+  ~49 µs，19.4 µs 的 `linear_row_split_pair_kernel` 正好填进 z 的尾巴：
+  prologue span 从 5.4 + 151 + 5.7 + 19.4 ≈ 182 µs 降到 5.4 + max(102 + 19.4,
+  151) + 5.7 ≈ 162 µs，4K 上 48 层 × 32 chunk = 1536 次 × 19.4 µs ≈ 29.8 ms。
+  leg 只在 narrow 入口自己的 single-launch 路由成立时 opt-in
+  （`narrow_pair_single_launch`：F32、out_dim ≤ 64 的 narrow row-split 路径、
+  seq 在一个 chunk 内），arm 用 `narrow_launched` 回报，caller 不再重复下发；
+  非 F32 narrow 类型、partial chunk、arm 拒绝（Unsupported，如 chunk 60 与
+  swapped 高度）与 stale handle 仍按原来的三次 dispatch 顺序执行，narrow 入口
+  自身的 launch/fallback 未改，所以四个输出与两次 arm 调用**逐位**
+  （test_cuda_linear 的 prepared/quantized/partial chunk/non-Q4_0/second > wide/
+  stale/tail rows/prefill prepared/prefill staged/swapped/prefill tile/tile + q8/
+  dead tile/mismatched tile 行全部 bitwise，新增的 timed fused vs calls 行也
+  bitwise）。实测 `test_cuda_linear` 的 128/10240+6144/5120 行（同一 session）：
+  two_calls 0.197 ms，fused 0.185 → 0.165 ms（-10.8%，plan 的 mechanism bar
+  0.170）；部署 standard tier（build-cuda-croqtile，idle GPU 1）ctx-4096
+  prefill median 1980.07 → 2000.78 / 2002.73 t/s（两次运行，+1.05% / +1.14%；
+  reps 2000.78 / 2002.46 / 2000.20 与 2004.3 / 2002.7 / 1998.9，MAD 0.86 / 2.36，
+  delta 超出 MAD）。guard 同向：ctx-128 2210.84 → 2251.29 / 2253.31、ctx-1024
+  2303.81 → 2340.13 / 2342.86、ctx-32768 784.31 → 786.73 / 786.68 t/s，decode
+  79.87 / 78.09 / 75.14 / 63.64 与 80.04 / 78.07 / 75.29 / 63.69（四个 cell
+  两次运行全部不低于 baseline），peak device 25.948 GB 不变；parity status=ok
+  （只有已知的非门控 generation-128 advisory）。
 
 ### 7. 目录
 

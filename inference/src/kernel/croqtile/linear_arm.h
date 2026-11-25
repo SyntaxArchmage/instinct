@@ -53,19 +53,39 @@ cuda::Status linear_pair(const void* weight0, const void* weight1,
                          const cuda::Q4Activation* prepared,
                          const cuda::F16Activation* prepared_f16);
 
+// The GDN prologue's narrow F32 beta/alpha pair, as the wide pair entry's
+// opt-in extra leg: every argument is linear_sigmoid_softplus_pair()'s. The
+// caller opts in only where that entry takes its own single-launch route (an
+// F32 weight on the narrow row-split path at a seq that fits one chunk), and
+// skips its own launch when `narrow_launched` comes back true.
+struct NarrowPairLeg {
+    const void* sigmoid_weight;
+    const void* softplus_weight;
+    std::int32_t type;
+    int out_dim;
+    const float* bias;
+    const float* scale;
+    float* sigmoid_y;
+    float* softplus_y;
+};
+
 // The fused GDN wqkv/z plan pair: y0 = weight0 * x and y1 = weight1 * x over
 // one activation, bitwise with the two linear_arm calls. The matrices have
 // different heights, so one activation staging and one paired combine replace
 // the two calls' staging and combines; a live `prepared_f16` replaces the
 // staging pass. Only the plan's exact Q4_0 10240x5120 and 6144x5120 b3 split2
 // f16-partials pair fuses at seq 128; anything else returns Unsupported so the
-// caller falls back to the two bitwise calls.
-cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
-                                 std::int32_t type0, std::int32_t type1,
-                                 const float* x, int seq, int out_dim0,
-                                 int out_dim1, int in_dim, float* y0, float* y1,
-                                 const cuda::Q4Activation* prepared,
-                                 const cuda::F16Activation* prepared_f16);
+// caller falls back to the two bitwise calls. A non-null `narrow_leg` also runs
+// the beta/alpha pair on the default stream between the wqkv grid and the join
+// on z's overlay event, where it fills the slower wide row's tail; the leg is
+// left alone (and `narrow_launched` stays false) for every shape the pair
+// declines.
+cuda::Status linear_pair_varying(
+    const void* weight0, const void* weight1, std::int32_t type0,
+    std::int32_t type1, const float* x, int seq, int out_dim0, int out_dim1,
+    int in_dim, float* y0, float* y1, const cuda::Q4Activation* prepared,
+    const cuda::F16Activation* prepared_f16,
+    const NarrowPairLeg* narrow_leg = nullptr, bool* narrow_launched = nullptr);
 
 // The fused attention prologue triple: y0 = weight0 * x, y1 = weight1 * x and
 // y2 = weight2 * x over the caller-owned f16 activation tile, bitwise with the

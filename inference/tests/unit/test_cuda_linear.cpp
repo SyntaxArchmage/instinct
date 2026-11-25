@@ -2768,6 +2768,13 @@ void check_gdn_prologue_pair() {
                 "fused=%.3f ms speedup=%.2fx\n",
                 two_calls_ms, fused_ms, two_calls_ms / fused_ms);
     CHECK(fused_ms < two_calls_ms);
+    // The plan's mechanism bar: the narrow pair used to follow the combine, so
+    // its whole ~19 us sat on the prologue's critical path (0.185 ms on the
+    // clean tree). Issuing it between the wqkv grid and the z join must put
+    // the row >=8% below that. Both timed routes ran last into these buffers,
+    // so they must also still agree byte for byte.
+    CHECK(fused_ms <= 0.170);
+    compare_seq("timed fused vs calls", kFull);
 #endif
 
     // (j.1) The pre-norm's producer tile: at the prefill tile the norm fills

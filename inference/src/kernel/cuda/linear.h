@@ -178,7 +178,11 @@ Status linear_softplus_affine(const void* weight, std::int32_t w_type, const flo
 // those three dispatches byte for byte, including their stale-handle and
 // unsupported-type errors. `prepared_f16` optionally names a caller-owned f16
 // tile of x for the two wide rows: a live tile replaces their staging pass and
-// anything else keeps the staging exactly as before.
+// anything else keeps the staging exactly as before. When the two wide rows
+// fuse through the CroqTile arm and the narrow pair is on its own single-launch
+// route, that entry issues the pair inside its wide-pair window (between the
+// wqkv grid and the z join) instead of after the combined store, which is a
+// schedule change only: the outputs stay bitwise with the three dispatches.
 Status linear_q4_pair_narrow_pair(
     const void* wide_weight, const void* second_weight,
     const void* sigmoid_weight, const void* softplus_weight,
