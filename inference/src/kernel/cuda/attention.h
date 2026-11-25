@@ -30,12 +30,16 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
 // split warp runs the tile's own per-row dot / online-softmax order over its
 // chunk, every row whose causal bound ends before the chunk keeps the empty
 // (max=-inf, sum=0) state it never updated, and one combine pass folds each
-// row's partials in fixed split order. The routed bucket is bounded (below) so
-// the extra warps' sustained power stays off the deep decode that follows a
-// long prefill: at the deployed 128-token chunk the split work ends ~28 s into
-// a 32K prompt's ~46 s prefill, and the deepest 65 chunks run unsplit as the
-// cool tail before the 32K decode.
-constexpr int kAttentionPrefillSplitMinKeys = 8192;
+// row's partials in fixed split order. The bucket's floor is the shallow
+// crossover measured against the unsplit tiled row: the 4-way split is
+// 0.80-0.83x at 2048-6144 keys (17-20% faster), so the rung starts at the
+// shallowest routed depth (the 1K cell's 1024-key chunks stay unsplit). The
+// bucket is bounded on both ends so the extra warps' sustained power stays off
+// the decode that follows a long prefill: at the deployed 128-token chunk the
+// shallow bucket's added split work ends ~5 s into a 32K prompt's ~43 s
+// prefill, the whole split window ends ~28 s in, and the deepest 65 chunks run
+// unsplit as the cool tail before the 32K decode.
+constexpr int kAttentionPrefillSplitMinKeys = 2048;
 // The bucket's upper bound: a 32K prompt's chunks in [16384, 24576) keys are
 // the last split work, leaving the 65 deepest chunks on the unsplit tiled
 // kernel.
