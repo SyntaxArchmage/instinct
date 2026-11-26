@@ -354,23 +354,33 @@ constexpr int prefill_block_count(int warps) {
 // key j runs its own dot-then-update step. Shared by the unsplit tiled kernel
 // and the key-split kernel's chunk walk, so a one-split call keeps the tile's
 // exact per-row arithmetic (and a multi-split call only regroups the key
-// range).
+// range). Every real row's dot is reduced before any row's softmax update, so
+// the rows' shuffle chains issue together instead of one row's update branch
+// gating the next row's reduction; a row the causal bound has not admitted yet
+// still reduces this valid key, and that score is not applied.
 template <int Values, int Rows>
 __device__ __forceinline__ void attend_tile_key(
     const float (&q_values)[Rows][Values], const float (&current_k)[Values],
     const float (&current_v)[Values], int j, int base_keys, int rows,
     float (&acc)[Rows][Values], float (&running_max)[Rows],
     float (&running_sum)[Rows]) {
+    float scores[Rows];
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
-        if (r < rows && j <= base_keys + r) {
-            float dot = 0.0f;
+        float dot = 0.0f;
+        if (r < rows) {
 #pragma unroll
             for (int i = 0; i < Values; ++i) {
                 dot += q_values[r][i] * current_k[i];
             }
-            softmax_update<Values>(warp_sum(dot), current_v, acc[r],
-                                   running_max[r], running_sum[r]);
+        }
+        scores[r] = warp_sum(dot);
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        if (r < rows && j <= base_keys + r) {
+            softmax_update<Values>(scores[r], current_v, acc[r], running_max[r],
+                                   running_sum[r]);
         }
     }
 }
