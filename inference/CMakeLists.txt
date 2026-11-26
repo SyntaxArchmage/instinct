@@ -199,7 +199,7 @@ if(BUILD_TESTING)
   if(INSTINCT_WITH_CUDA)
     foreach(name cuda_rms_norm cuda_linear cuda_rope cuda_attention cuda_gdn_step
                  cuda_elementwise cuda_conv1d cuda_l2_normalize cuda_embedding
-                 cuda_argmax)
+                 cuda_argmax cuda_megakernel_q4)
       set(target test_${name})
       add_executable(${target} tests/unit/${target}.cpp)
       target_include_directories(${target} PRIVATE src)

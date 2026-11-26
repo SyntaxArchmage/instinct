@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "campaign": "qwen27b-fp32-gpu0-10h",
+  "monitor_started_utc": "2026-11-25T17:28:13Z",
+  "monitor_window_finished_utc": "2026-11-26T03:28:22Z",
+  "monitor_window_elapsed_seconds": 36008.87397695705,
+  "required_seconds": 36000,
+  "required_window_passed": true,
+  "automatic_checks": 60,
+  "check_interval_target_seconds": 600,
+  "maximum_automatic_check_gap_seconds": 600.786890145042,
+  "supervisor_review_records": 56,
+  "final_stability_gpu_work_finished_utc": "2026-11-26T03:37:50.016089+00:00",
+  "supervision_through_final_gpu_work_seconds": 36577.016089,
+  "device": "physical GPU0",
+  "gpu_uuid": "GPU-c6114605-2f2c-7a74-a505-c53021985b24",
+  "gpu1_reserved_for_main": true,
+  "main_modified_by_this_task": false,
+  "worktrees": {
+    "instinct": {
+      "path": "/home/albert/.codex/worktrees/3a80/instinct-model-megakernel",
+      "branch": "research/model-megakernel",
+      "remote": "https://github.com/SyntaxArchmage/instinct/tree/research/model-megakernel"
+    },
+    "piano": {
+      "path": "/home/albert/.codex/worktrees/3a80/piano-instinct-megakernel-rsi",
+      "branch": "research/instinct-megakernel-rsi",
+      "remote": "https://github.com/SyntaxArchmage/piano/tree/research/instinct-megakernel-rsi"
+    }
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "candidate": "C1-dp4a-quantized-linear",
+      "verdict": "keep",
+      "keep_kind": "performance"
+    },
+    {
+      "round": 2,
+      "candidate": "C2-dp4a-weight-stream-pipeline",
+      "verdict": "discard",
+      "keep_kind": "none"
+    },
+    {
+      "round": 3,
+      "candidate": "C3-dp4a-staged-weight-stream",
+      "verdict": "keep",
+      "keep_kind": "performance"
+    }
+  ],
+  "final_round_state": {
+    "round": 3,
+    "verdict": "keep",
+    "keep_kind": "performance",
+    "launcher_exit_code": 0,
+    "worker_commit_push": false
+  },
+  "incidents_and_repairs": [
+    "实证Q4 units33尾部遗漏修复；208-case独立CPU检查、82-case永久regression通过。",
+    "B64与模型racecheck单次tool lifecycle timeout，经owned serial detached driver重跑通过；verify首个racecheck原log被重用，仅有transcript证据，Piano新规则要求unique attempt logs。",
+    "Unfiltered conventional CroqTile hazards与hostRSS>160GiB导致仅owned instrumentation被终止；scoped candidate checks0hazards，conventional findings未解决。",
+    "Identical-source final ELF仅6bytes NVCC临时objectname不同，经完整byte/SASS审查，不仅凭SASS忽略hostidentity。"
+  ],
+  "stability_repeat": {
+    "controlling_gate": false,
+    "purpose": "10h监督accepted-case稳定性复跑，原六cell独立verify仍为KEEP判据。",
+    "protocol": {
+      "warmup": 10,
+      "steps": 50,
+      "repetitions": 3,
+      "precision_policy": "fp32-original-gguf-q8"
+    },
+    "all_six_cells_passed": true,
+    "runs": [
+      {
+        "stamp": "supervisor-soak-fixed-c128",
+        "status": "passed",
+        "binary_sha256": "ccc3f813156f1e829963a50a874c36c466546f4a2e3f997eae848ec2c4dd4448",
+        "results": "benchmark/results/model-megakernel-perf/supervisor-soak-fixed-c128/results.json",
+        "results_sha256": "da044c801e5f808359b550ef392d0adf4b8725ffa997efddfaf3f0c197a11bd3",
+        "cells": [
+          {
+            "batch": 1,
+            "context": 128,
+            "modes": {
+              "conventional": 12.5913475,
+              "megakernel": 44.0205245,
+              "megakernel-reuse": 43.93519
+            }
+          },
+          {
+            "batch": 4,
+            "context": 128,
+            "modes": {
+              "conventional": 25.168822,
+              "megakernel": 107.09021200000001,
+              "megakernel-reuse": 107.1219175
+            }
+          },
+          {
+            "batch": 16,
+            "context": 128,
+            "modes": {
+              "conventional": 44.799375999999995,
+              "megakernel": 343.32827499999996,
+              "megakernel-reuse": 343.36589849999996
+            }
+          }
+        ]
+      },
+      {
+        "stamp": "supervisor-soak-b1-c4096",
+        "status": "passed",
+        "binary_sha256": "ccc3f813156f1e829963a50a874c36c466546f4a2e3f997eae848ec2c4dd4448",
+        "results": "benchmark/results/model-megakernel-perf/supervisor-soak-b1-c4096/results.json",
+        "results_sha256": "d84711e6e84417f4cd257e44cf0d4b66f1b794f430b54d33048ae92bf6ca159b",
+        "cells": [
+          {
+            "batch": 1,
+            "context": 4096,
+            "modes": {
+              "conventional": 12.930296,
+              "megakernel": 209.5268795,
+              "megakernel-reuse": 209.226838
+            }
+          }
+        ]
+      },
+      {
+        "stamp": "supervisor-soak-ext-b32-b64",
+        "status": "passed",
+        "binary_sha256": "ccc3f813156f1e829963a50a874c36c466546f4a2e3f997eae848ec2c4dd4448",
+        "results": "benchmark/results/model-megakernel-perf/supervisor-soak-ext-b32-b64/results.json",
+        "results_sha256": "8cd84fa76c28840892b8597e8e4c53f71ef0e68f6da37734dfd29c42e21c63f1",
+        "cells": [
+          {
+            "batch": 32,
+            "context": 128,
+            "modes": {
+              "megakernel": 643.8114765,
+              "megakernel-reuse": 643.6874809999999
+            }
+          },
+          {
+            "batch": 64,
+            "context": 128,
+            "modes": {
+              "megakernel": 1256.03206,
+              "megakernel-reuse": 1250.691977
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "piano_required_validation": {
+    "typecheck": "passed",
+    "lint": "passed",
+    "tests_passed": 1647,
+    "tests_skipped": 22
+  },
+  "evidence": {
+    "var/research/model-megakernel/monitor-10h/status.json": "984227d13ad5d9f79d674f3ef43fc7edd548c697034424e94a46d049afc46144",
+    "var/research/model-megakernel/monitor-10h/events.ndjson": "61b51d6f76e25467c26e784cc8bfa2fbbb8b022343d61673711a70ff5c04cbde",
+    "var/research/model-megakernel/monitor-10h/supervisor-review.ndjson": "0934a5c30703c1b7148ac15d6ab3a2c9e1f8a553f52a9250b5005159e61f037c",
+    "var/research/model-megakernel/r3-supervisor/stability-progress.json": "acf1b813c0f7439a641c1e9c2ab15403fdef82b19e60c3f65c06b4ec04940108",
+    "var/research/model-megakernel/r3-supervisor/paired-audit.json": "0cdc8fd34a567106826fc869370e145e081bfa9cf5a0b87eb19bd033ae9115b8",
+    "var/research/model-megakernel/r3-supervisor/relink-byte-proof.json": "86c8b7520dc252585606333f8f2285b83a41a3857c0702fb18eab3e3a2084e4b"
+  },
+  "performance_readout": "benchmark/model-megakernel/rsi-round-003-readout.json",
+  "remaining_reference_gap": "仍慢于Instinct conventional，未证明超越全部references；zoo为BF16different-math，其余分类保留。"
+}

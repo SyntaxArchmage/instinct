@@ -77,8 +77,9 @@ activation 的全程片上保留。
 资源计算 residency。
 
 Reuse 的安全边界是同步完成，不是 C++ scope 结束。每个 task 后有 CTA barrier，每个
-instruction 后有 grid barrier；本版本没有 TMA/cp.async outstanding accesses。
-将来引入 asynchronous pipelines 时，不能直接沿用这个简单 lifetime 假设。
+instruction 后有 grid barrier。初稿只有同步访问；C3 的 Q4 staging 新增 `cp.async`，
+必须先执行 `wait_group<0>` 与 warp barrier，排空全部 outstanding copies，才能进入
+下一 task 或复用 Norm/GDN/Attention 的 bytes。CTA/grid barrier 本身不能替代 async drain。
 
 ## 正确性与集成验证
 
@@ -231,7 +232,7 @@ Steady-state 入口已实现：`benchmark/harness/megakernel_performance.py`。�
 运行 10 warmups、50 measured steps、3 paired repetitions，全 logits/state checks 在 timer 外。
 初始 passing cells 与 long-replay 数值失败都保留在 performance-readout，不放宽 tolerance。
 
-Piano `/home/albert/workspace/piano/recipes/workflows/instinct-megakernel-rsi.yml` 只含
+Piano research branch 的 [instinct-megakernel-rsi.yml](https://github.com/SyntaxArchmage/piano/blob/research/instinct-megakernel-rsi/recipes/workflows/instinct-megakernel-rsi.yml) 只含
 preflight → plan → implement → verify → summary。下载、toolchain、external adapters 和
 measurement bring-up 不进入 loop。CroqTile 的已有 lifetime/HB reuse 是可复用能力。
 
@@ -309,6 +310,62 @@ Implementation 的 foreground B64 command 遭600s timeout/exit143，未完成 ce
 
 可入库负结果与 artifact hashes 见
 [rsi-round-002-readout.json](../../benchmark/model-megakernel/rsi-round-002-readout.json)。
+
+## Q4 weight staging 与显式 lifetime drain
+
+第三轮 `C3-dp4a-staged-weight-stream` 在现有 Instinct executor 中实现 4-stage per-warp
+`cp.async.cg` ring。它复制原 packed Q4_0/Q4_1 bytes，继续使用既有 dp4a/F32 consumer，
+没有引入外部 library。Ring 复用 Attention scratch；Reuse 模式下同一区域还 alias
+Norm/GDN。Dynamic arena 仍为 separate18,048/reuse16,512 bytes，仍为168 registers、
+3 CTA/SM；并未扩大 arena 或改变默认 dispatch。
+
+每次消费前 `wait_group<3>` + warp barrier，重填前再次 warp barrier；进入尾部时一次
+`wait_group<0>` 排空所有 outstanding copies，再消费剩余 chunks。因此 async lifetime
+在 task 结束前完成，后续 CTA/grid barrier 才能安全交接。必须同时满足 whole-chunk
+geometry 与16-byte row alignment，否则完整执行 direct fallback。
+
+Supervisor 实际复现了初稿漏算尾部：Q4_0、in_dim1056/units33 返回 -0.207031，CPU oracle
+为 -0.023438。补上 `units % kStagedUnits == 0` guard 后，implement 与独立 verify 的208-case
+Q4 CPU oracle 均通过，max_abs0。独立 kernel regression target 另覆盖82 cases，检查
+partial token/output tiles、alignment fallback、ring wraparound、同 instruction 的多 task
+复用，以及 Linear/Norm 连续交接的 finite outputs 与独立 CPU Norm oracle。
+
+独立 verification session 先测 candidate，再重建 C1 并测 incumbent；每个 mode 固定
+10 warmups、50 timed steps、3 repetitions，timer 为 decode_batch API wall：
+
+| Batch/context | C1 ms | C3 ms | Speedup | Instinct conventional ms |
+|---|---:|---:|---:|---:|
+| 1/128 | 70.476 | 43.875 | 1.606× | 12.608 |
+| 4/128 | 156.232 | 107.435 | 1.454× | 25.160 |
+| 16/128 | 466.425 | 343.506 | 1.358× | 44.812 |
+| 1/4096 | 236.139 | 209.733 | 1.126× | 12.908 |
+| 32/128 | 858.696 | 643.526 | 1.334× | unsupported，cap16 |
+| 64/128 | 1669.679 | 1259.305 | 1.326× | 同上 |
+
+B1 冻结门槛1.60×通过，六个 cells 均无回归。Primary点估计距离门槛约0.39%，
+不将其表述为稳定保证至少1.60×；后续稳定性复跑不替代独立verify判据。恢复 candidate 后的 supplementary bracket
+B1 为43.918ms，漂移0.10%；它单列，不替换最初六个 cells。2400条 timed records 的
+max_abs/top1 columns 与 C1 一致；这不单独证明两个 binary 的全部 logits bitwise。
+真实模型 B1..64 的 full logits/state/argmax 检查、conventional regression 和 scoped
+persistent_decode sanitizers 通过；Separate/Reuse full logits bitwise 是另一项独立检查。
+B32/B64 已由 C1 支持，因此 C3 没有新增 size capability，也仍慢于 conventional。
+
+收益来自在复用 storage 中实现的 async weight staging，没有 dedicated-linear-arena 消融，
+不能归因于 lifetime reuse 单独带来的收益。Frozen plan bandwidth probe 的尾部等待与
+final drain 不完整，其1.95TB/s不能当作已验证的 safe-copy throughput；实际模型 A/B 才是
+判据。当前证据也不足以把瓶颈归因于 NVCC 无法建模 lifetime。
+
+Unfiltered racecheck 曾在 conventional CroqTile generated kernel 上报告 hazards，并因
+host RSS 超160GiB而被终止；这些 findings 尚未解决，也未证明无害。最终 scoped checks
+只认证 persistent_decode。独立 verify 的首次 foreground sanitizer 在9m50s/exit143中断，
+随后 detached rerun 完成0hazards；`--launch-timeout` 是 connection timeout，不能当作
+整个 command 的 runtime bound。Piano 后续规则要求 owned bounded driver 和独立 attempt logs。
+
+可入库结果与原始 artifact hashes 见
+[rsi-round-003-readout.json](../../benchmark/model-megakernel/rsi-round-003-readout.json)。
+监控窗口实际超过10h，60次定时检查；继续监督到最终GPU稳定性复跑完成共10h9m37s。
+三轮结果为KEEP/DISCARD/KEEP，accepted-case六cell稳定性复跑均通过。详细记录见
+[monitor-10h-readout.json](../../benchmark/model-megakernel/monitor-10h-readout.json)。
 
 ## OPEN
 
