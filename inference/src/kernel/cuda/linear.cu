@@ -19,12 +19,37 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 namespace instinct::kernel::cuda {
 namespace {
 constexpr int kMaxGridY = 65535;
 constexpr int kWarpRowsPerBlock = 8;
 constexpr int kThreadsPerBlock = kWarpRowsPerBlock * 32;
+
+// Programmatic dependent launch for the one-token decode chain. launch_chain
+// sets the stream serialization attribute on Tokens == 1 launches, so a
+// kernel's launch and prologue overlap its predecessor's tail. Every chain
+// kernel waits before its first global access and triggers after its last
+// store; a thread that returns early has exited, which counts as triggered.
+// Both calls are no-ops for a launch that did not carry the attribute.
+__device__ __forceinline__ void chain_wait() { cudaGridDependencySynchronize(); }
+__device__ __forceinline__ void chain_trigger() {
+    cudaTriggerProgrammaticLaunchCompletion();
+}
+
+template <int Tokens, typename... ExpArgs, typename... Args>
+void launch_chain(void (*kernel)(ExpArgs...), dim3 grid, Args&&... args) {
+    cudaLaunchAttribute attribute{};
+    attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attribute.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = grid;
+    config.blockDim = dim3(kThreadsPerBlock);
+    config.attrs = &attribute;
+    config.numAttrs = Tokens == 1 ? 1u : 0u;
+    cudaLaunchKernelEx(&config, kernel, std::forward<Args>(args)...);
+}
 constexpr int kBlocksPerSm = 4;
 // Decode tiles are weight-bandwidth bound and care more about occupancy than
 // about activation reuse; both q4 dp4a kernels use the same register budget.
@@ -434,7 +459,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
                           const int8_t* __restrict__ xq,
                           const float* __restrict__ xscale, int out_dim, int in_dim,
                           EpilogueArgs epilogue, float* y) {
+    chain_wait();
     dp4a_tile<Unit, Tokens, Rows>(weight, xq, xscale, out_dim, in_dim, epilogue, y);
+    chain_trigger();
 }
 
 // Two plain Q4_0 matrices of one shape over a shared q8 activation: blockIdx.z
@@ -449,9 +476,11 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
                                const float* __restrict__ xscale, int out_dim,
                                int in_dim, float* __restrict__ y0,
                                float* __restrict__ y1) {
+    chain_wait();
     const bool second = blockIdx.z != 0;
     dp4a_tile<Q4_0Block, Tokens, Rows>(second ? weight1 : weight0, xq, xscale,
                                        out_dim, in_dim, {}, second ? y1 : y0);
+    chain_trigger();
 }
 
 // The MLP gate/up pair at the one-token decode width: one warp owns output row
@@ -469,6 +498,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpDecode)
                                   const float* __restrict__ xscale, int out_dim,
                                   int in_dim, float* __restrict__ gate_y,
                                   float* __restrict__ up_y) {
+    chain_wait();
     const WarpTile<1, 1> tile = warp_tile<1, 1>();
     if (tile.o >= out_dim) return;
     const int units = in_dim / Q4_0Block::kSize;
@@ -521,6 +551,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpDecode)
         if (gate_y != nullptr) gate_y[index] = gate_total;
         up_y[index] = up_total * silu_value(gate_total);
     }
+    chain_trigger();
 }
 
 // Quantizes `rows` activation rows into the shared q8 workspace. `fill_terms`
@@ -563,6 +594,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
                            const int8_t* __restrict__ xq,
                            const float2* __restrict__ min_terms, int out_dim,
                            int in_dim, EpilogueArgs epilogue, float* y) {
+    chain_wait();
     const WarpTile<1, Tokens> tile = warp_tile<1, Tokens>();
     if (tile.o >= out_dim) return;
     static_assert(kUnitsPerWarp == Q5_KBlock::kSubBlocks,
@@ -633,6 +665,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
     }
     write_tile<1, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,
                           tile.lane, y);
+    chain_trigger();
 }
 
 // One warp per Rows output elements, tiled over exactly Tokens consecutive
@@ -667,6 +700,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
                   "row tiling only pays off on full prefill tiles");
     static_assert(Rows == 1 || Tokens <= Unit::kLaneMaxTokens,
                   "row tiling needs the lane path");
+    chain_wait();
     const WarpTile<Rows, Tokens> tile = warp_tile<Rows, Tokens>();
     if (tile.o >= out_dim) return;
     const int units = in_dim / Unit::kSize;
@@ -719,6 +753,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
     }
     write_tile<Rows, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,
                              tile.lane, y);
+    chain_trigger();
 }
 
 // Grid for a tile launch: (out_dim / rows per block, tokens / Tokens).
@@ -747,10 +782,11 @@ template <typename Unit, int Tokens, int Rows>
 void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xscale,
                          int tokens, int out_dim, int in_dim, EpilogueArgs epilogue,
                          float* y) {
-    linear_q4_dp4a_kernel<Unit, Tokens, Rows>
-        <<<tile_grid<Tokens, Rows>(tokens, out_dim), kThreadsPerBlock>>>(
-            static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
-            epilogue, y);
+    launch_chain<Tokens>(
+        linear_q4_dp4a_kernel<Unit, Tokens, Rows>,
+        tile_grid<Tokens, Rows>(tokens, out_dim),
+        static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
+        epilogue, y);
 }
 
 template <int Tokens, int Rows>
@@ -758,11 +794,11 @@ void launch_q4_dp4a_pair_tile(const void* weight0, const void* weight1,
                               const int8_t* xq, const float* xscale, int tokens,
                               int out_dim, int in_dim, float* y0, float* y1) {
     const dim3 grid = tile_grid<Tokens, Rows>(tokens, out_dim);
-    linear_q4_dp4a_pair_kernel<Tokens, Rows>
-        <<<dim3(grid.x, grid.y, 2u), kThreadsPerBlock>>>(
-            static_cast<const std::uint8_t*>(weight0),
-            static_cast<const std::uint8_t*>(weight1), xq, xscale, out_dim, in_dim,
-            y0, y1);
+    launch_chain<Tokens>(
+        linear_q4_dp4a_pair_kernel<Tokens, Rows>, dim3(grid.x, grid.y, 2u),
+        static_cast<const std::uint8_t*>(weight0),
+        static_cast<const std::uint8_t*>(weight1), xq, xscale, out_dim, in_dim,
+        y0, y1);
 }
 
 // One token row, one row per warp of both matrices: the decode shape's gate/up
@@ -771,11 +807,11 @@ void launch_q4_dp4a_pair_tile(const void* weight0, const void* weight1,
 void launch_q4_dp4a_gate_up(const void* gate_weight, const void* up_weight,
                             const int8_t* xq, const float* xscale, int out_dim,
                             int in_dim, float* gate_y, float* up_y) {
-    linear_q4_dp4a_gate_up_kernel
-        <<<tile_grid<1, 1>(1, out_dim), kThreadsPerBlock>>>(
-            static_cast<const std::uint8_t*>(gate_weight),
-            static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim,
-            in_dim, gate_y, up_y);
+    launch_chain<1>(
+        linear_q4_dp4a_gate_up_kernel, tile_grid<1, 1>(1, out_dim),
+        static_cast<const std::uint8_t*>(gate_weight),
+        static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
+        gate_y, up_y);
 }
 
 // `min_terms` is this launch's first token row in the plane (q8_workspace.cuh);
@@ -792,10 +828,10 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
         q5k_min_terms_kernel<<<(blocks + kMinTermThreads - 1) / kMinTermThreads,
                                kMinTermThreads>>>(xq, xscale, blocks, min_terms);
     }
-    linear_q5k_dp4a_kernel<Tokens>
-        <<<tile_grid<Tokens, 1>(tokens, out_dim), kThreadsPerBlock>>>(
-            static_cast<const std::uint8_t*>(weight), xq, min_terms, out_dim,
-            in_dim, epilogue, y);
+    launch_chain<Tokens>(
+        linear_q5k_dp4a_kernel<Tokens>, tile_grid<Tokens, 1>(tokens, out_dim),
+        static_cast<const std::uint8_t*>(weight), xq, min_terms, out_dim, in_dim,
+        epilogue, y);
 }
 
 // Row-split lane path: one block per output row with every warp splitting the
@@ -993,6 +1029,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmDecode)
         int narrow_out, int in_dim, EpilogueArgs softplus_args,
         float* __restrict__ wide_y, float* __restrict__ second_y,
         float* __restrict__ sigmoid_y, float* __restrict__ softplus_y) {
+    chain_wait();
     const int block = static_cast<int>(blockIdx.x);
     const int narrow_blocks = 2 * narrow_out;
     if (block < narrow_blocks) {
@@ -1030,6 +1067,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmDecode)
         q4_row_dp4a(second_weight + static_cast<std::size_t>(o) * row_bytes,
                     xq, xscale, units, lane, second_y, o);
     }
+    chain_trigger();
 }
 
 // The grid heads with the 2*narrow_out F32 row blocks, then one block per
@@ -1046,15 +1084,15 @@ void launch_q4_pair_narrow_pair(
         (wide_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
     const int second_blocks =
         (second_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
-    linear_q4_pair_narrow_pair_kernel
-        <<<static_cast<unsigned>(narrow_blocks + wide_blocks + second_blocks),
-           kThreadsPerBlock>>>(
-            static_cast<const std::uint8_t*>(wide_weight),
-            static_cast<const std::uint8_t*>(second_weight),
-            static_cast<const std::uint8_t*>(sigmoid_weight),
-            static_cast<const std::uint8_t*>(softplus_weight), x, xq, xscale,
-            wide_out, second_out, narrow_out, in_dim, softplus_args, wide_y,
-            second_y, sigmoid_y, softplus_y);
+    launch_chain<1>(
+        linear_q4_pair_narrow_pair_kernel,
+        dim3(static_cast<unsigned>(narrow_blocks + wide_blocks + second_blocks)),
+        static_cast<const std::uint8_t*>(wide_weight),
+        static_cast<const std::uint8_t*>(second_weight),
+        static_cast<const std::uint8_t*>(sigmoid_weight),
+        static_cast<const std::uint8_t*>(softplus_weight), x, xq, xscale, wide_out,
+        second_out, narrow_out, in_dim, softplus_args, wide_y, second_y, sigmoid_y,
+        softplus_y);
 }
 
 // Three plain Q4_0 matrices over one prepared q8 activation at the one-token
@@ -1073,6 +1111,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmDecode)
                             float* __restrict__ first_y,
                             float* __restrict__ second_y,
                             float* __restrict__ third_y) {
+    chain_wait();
     const int block = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -1105,6 +1144,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmDecode)
         q4_row_dp4a(third_weight + static_cast<std::size_t>(o) * row_bytes, xq,
                     xscale, units, lane, third_y, o);
     }
+    chain_trigger();
 }
 
 // The grid heads with one row block per kWarpRowsPerBlock rows of the first
@@ -1120,13 +1160,13 @@ void launch_q4_triple(const void* first_weight, const void* second_weight,
         (second_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
     const int third_blocks =
         (third_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
-    linear_q4_triple_kernel
-        <<<static_cast<unsigned>(first_blocks + second_blocks + third_blocks),
-           kThreadsPerBlock>>>(
-            static_cast<const std::uint8_t*>(first_weight),
-            static_cast<const std::uint8_t*>(second_weight),
-            static_cast<const std::uint8_t*>(third_weight), xq, xscale, first_out,
-            second_out, third_out, in_dim, first_y, second_y, third_y);
+    launch_chain<1>(
+        linear_q4_triple_kernel,
+        dim3(static_cast<unsigned>(first_blocks + second_blocks + third_blocks)),
+        static_cast<const std::uint8_t*>(first_weight),
+        static_cast<const std::uint8_t*>(second_weight),
+        static_cast<const std::uint8_t*>(third_weight), xq, xscale, first_out,
+        second_out, third_out, in_dim, first_y, second_y, third_y);
 }
 
 template <typename Unit, int Tokens, int Rows = 1>
@@ -1142,10 +1182,9 @@ void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
             return;
         }
     }
-    linear_warp_kernel<Unit, Tokens, Rows>
-        <<<tile_grid<Tokens, Rows>(tokens, out_dim), kThreadsPerBlock>>>(
-            static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim, epilogue,
-            y);
+    launch_chain<Tokens>(
+        linear_warp_kernel<Unit, Tokens, Rows>, tile_grid<Tokens, Rows>(tokens, out_dim),
+        static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim, epilogue, y);
 }
 
 // Launches one token segment through the q4/Q5_K dp4a kernels or the unit's
