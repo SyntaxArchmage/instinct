@@ -4,6 +4,8 @@
 
 #include <cuda_runtime.h>
 
+#include <utility>
+
 namespace instinct::kernel::cuda {
 namespace detail {
 // One flag per host thread: block composition defers the stream sync so a
@@ -25,6 +27,36 @@ inline bool launch_ok() {
 }
 
 inline Status finish_launch() { return to_status(launch_ok()); }
+
+// Programmatic dependent launch for the one-token decode chain. A chained launch
+// carries the stream serialization attribute, so its kernel starts while its
+// predecessor drains. chain_wait is the correctness barrier: it blocks until
+// every prerequisite grid has completed and flushed, so it must come before the
+// kernel's first global access. chain_trigger only sets when the next chained
+// kernel may start, so its placement affects overlap, not results. Both are
+// no-ops for a launch without the attribute.
+#if defined(__CUDACC__)
+__device__ __forceinline__ void chain_wait() { cudaGridDependencySynchronize(); }
+__device__ __forceinline__ void chain_trigger() {
+    cudaTriggerProgrammaticLaunchCompletion();
+}
+#endif
+
+// Launches `kernel` on the default stream; `chained` sets the programmatic
+// stream serialization attribute. An unchained call is a plain launch.
+template <typename... ExpArgs, typename... Args>
+void launch_chain(bool chained, dim3 block, void (*kernel)(ExpArgs...), dim3 grid,
+                  Args&&... args) {
+    cudaLaunchAttribute attribute{};
+    attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attribute.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = grid;
+    config.blockDim = block;
+    config.attrs = &attribute;
+    config.numAttrs = chained ? 1u : 0u;
+    cudaLaunchKernelEx(&config, kernel, std::forward<Args>(args)...);
+}
 
 // RAII guard for a block-level op chain. Nested guards are allowed; only the
 // outermost one synchronizes. Call finish() exactly once on the final status;

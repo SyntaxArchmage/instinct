@@ -49,6 +49,7 @@ __global__ void residual_add_kernel(const float* a, const float* b, int size,
 __global__ void sigmoid_mul_strided_kernel(const float* value, const float* gate,
                                            int size, int gate_stride, float* out,
                                            int total) {
+    chain_wait();
     const int index = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= total) return;
     const int row = index / size;
@@ -56,6 +57,7 @@ __global__ void sigmoid_mul_strided_kernel(const float* value, const float* gate
     out[index] = value[index] *
                  apply<UnaryOp::Sigmoid>(
                      gate[static_cast<std::size_t>(row) * gate_stride + i]);
+    chain_trigger();
 }
 
 // Decode-width gate kernel that also fills the q8 workspace for the rows it
@@ -75,6 +77,7 @@ __global__ void sigmoid_mul_strided_q8_kernel(const float* value, const float* g
                                               int8_t* __restrict__ q8,
                                               float* __restrict__ scales,
                                               int total) {
+    chain_wait();
     const int index = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= total) return;
     const int row = index / size;
@@ -95,6 +98,7 @@ __global__ void sigmoid_mul_strided_q8_kernel(const float* value, const float* g
     const int8_t quantized = q8_value(result, q8_inv_scale(qscale));
     q8[index - lane + q8_group_offset(lane >> 2) + (lane & 3)] = quantized;
     if (lane == 0) scales[index / kQ8BlockValues] = qscale;
+    chain_trigger();
 }
 
 // Prefill-width gate kernel that also fills the caller-owned f16 tile. The
@@ -181,9 +185,9 @@ Status sigmoid_mul_strided(const float* value, const float* gate, int rows, int 
     }
     const long long total = static_cast<long long>(rows) * size;
     if (total > 0x7fffffffLL) return Status::Error;
-    sigmoid_mul_strided_kernel<<<block_count(static_cast<int>(total)),
-                                 kMaxBlockThreads>>>(
-        value, gate, size, gate_stride, out, static_cast<int>(total));
+    launch_chain(rows == 1, dim3(kMaxBlockThreads), sigmoid_mul_strided_kernel,
+                 dim3(block_count(static_cast<int>(total))), value, gate, size,
+                 gate_stride, out, static_cast<int>(total));
     return finish_launch();
 }
 
@@ -208,9 +212,9 @@ Status sigmoid_mul_strided_q8(const float* value, const float* gate, int rows,
         return Status::Error;
     }
     // The pointers are taken after the ensure: a growing workspace moves them.
-    sigmoid_mul_strided_q8_kernel<<<block_count(total), kMaxBlockThreads>>>(
-        value, gate, size, gate_stride, out, q8_workspace.values,
-        q8_workspace.scales, total);
+    launch_chain(rows == 1, dim3(kMaxBlockThreads), sigmoid_mul_strided_q8_kernel,
+                 dim3(block_count(total)), value, gate, size, gate_stride, out,
+                 q8_workspace.values, q8_workspace.scales, total);
     const Status status = finish_launch();
     if (status == Status::Ok) *generation = advance_q8_generation();
     return status;

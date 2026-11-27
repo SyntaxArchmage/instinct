@@ -74,6 +74,7 @@ __global__ void rms_norm_silu_mul_q8_kernel(
     const float* x, const float* __restrict__ weight, const float* gate, int size,
     float eps, float* out, int8_t* __restrict__ q8, float* __restrict__ scales,
     float2* __restrict__ terms, __half* __restrict__ tile) {
+    chain_wait();
     const int row = static_cast<int>(blockIdx.x);
     const float* row_x = x + static_cast<std::size_t>(row) * size;
     float* row_out = out + static_cast<std::size_t>(row) * size;
@@ -111,6 +112,7 @@ __global__ void rms_norm_silu_mul_q8_kernel(
         // bytes, in canonical order.
         tile[row * size + lane] = q8_dequant_half(quantized, qscale);
     }
+    chain_trigger();
 }
 
 // Normalizes one 4-value unit by the row scale and emits its f32 values. When
@@ -235,6 +237,7 @@ __global__ void rms_norm_q8_split_kernel(const float* x, const float* weight,
                                          int8_t* __restrict__ q8,
                                          float* __restrict__ scales,
                                          __half* __restrict__ tile) {
+    chain_wait();
     constexpr int kVirtualThreads = kRmsMaxThreads;
     const int thread = static_cast<int>(threadIdx.x);
     const int lane = thread & 31;
@@ -308,6 +311,7 @@ __global__ void rms_norm_q8_split_kernel(const float* x, const float* weight,
         write_normalized_unit(xv, wv, scale, index, unit, lane_in_block, true,
                               out, q8, scales, tile);
     }
+    chain_trigger();
 }
 }  // namespace
 
@@ -361,9 +365,9 @@ Status rms_norm_silu_mul_q8(const float* x, const float* weight, const float* ga
         return Status::Error;
     }
     // The pointers are taken after the ensure: a growing workspace moves them.
-    rms_norm_silu_mul_q8_kernel<<<rows, size>>>(
-        x, weight, gate, size, eps, out, q8_workspace.values, q8_workspace.scales,
-        q8_workspace.min_terms, nullptr);
+    launch_chain(rows == 1, dim3(size), rms_norm_silu_mul_q8_kernel, dim3(rows),
+                 x, weight, gate, size, eps, out, q8_workspace.values,
+                 q8_workspace.scales, q8_workspace.min_terms, nullptr);
     const Status status = finish_launch();
     if (status == Status::Ok) *generation = advance_q8_generation();
     return status;
@@ -414,8 +418,8 @@ Status rms_norm_q4(const float* x, const float* weight, int rows, int size, floa
     if (rows == 1 && size % kRmsMaxThreads == 0) {
         const int segments = size / kRmsMaxThreads;
         const int blocks = segments < kRmsSplitBlocks ? segments : kRmsSplitBlocks;
-        rms_norm_q8_split_kernel<<<blocks, kRmsSplitThreads>>>(
-            x, weight, size, eps, out, q8, scales, tile_out);
+        launch_chain(true, dim3(kRmsSplitThreads), rms_norm_q8_split_kernel,
+                     dim3(blocks), x, weight, size, eps, out, q8, scales, tile_out);
     } else {
         rms_norm_q8_kernel<<<rows, warp_threads<kRmsMaxThreads>(size)>>>(
             x, weight, size, eps, out, q8, scales, tile_out);

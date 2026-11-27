@@ -17,6 +17,7 @@ __global__ void rope_positioned_kernel(float* __restrict__ v, int heads,
                                        const float* __restrict__ sin_table,
                                        int pairs_per_token, int first_position,
                                        RopeBatchPositions positions) {
+    chain_wait();
     const int pair = static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
     if (pair >= pairs_per_token) return;
     const int token = static_cast<int>(blockIdx.x);
@@ -31,6 +32,7 @@ __global__ void rope_positioned_kernel(float* __restrict__ v, int heads,
     const float s = sin_table[static_cast<std::size_t>(row) * half_rot + i];
     v[offset + i] = a * c - b * s;
     v[offset + i + half_rot] = a * s + b * c;
+    chain_trigger();
 }
 }  // namespace
 
@@ -52,9 +54,9 @@ Status launch_positioned(float* v, int tokens, int heads, int head_dim, int rot,
     if (pair_blocks > 65535) return Status::Error;
     const dim3 grid(static_cast<unsigned>(tokens),
                     static_cast<unsigned>(pair_blocks));
-    rope_positioned_kernel<Indexed><<<grid, kMaxBlockThreads>>>(
-        v, heads, head_dim, half_rot, cos_table, sin_table,
-        static_cast<int>(pairs_per_token), first_position, positions);
+    launch_chain(tokens == 1, dim3(kMaxBlockThreads), rope_positioned_kernel<Indexed>,
+                 grid, v, heads, head_dim, half_rot, cos_table, sin_table,
+                 static_cast<int>(pairs_per_token), first_position, positions);
     return finish_launch();
 }
 }  // namespace
