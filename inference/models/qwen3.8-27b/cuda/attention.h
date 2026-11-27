@@ -39,6 +39,9 @@ struct DeviceAttentionState {
     int kv_dim = 0;
 
     bool reserve(int total, int kv_dim, int past);
+    // Grows an initialized cache to exactly `tokens` positions, keeping the
+    // contents; grow-only, with no doubling. A layer without a cache is a no-op.
+    bool grow_exact(int tokens);
 };
 
 // Constant absolute-position rope tables, [context_length, rot/2], built once
@@ -81,6 +84,11 @@ struct DeviceAttentionWorkspace {
 
     bool reserve(int seq, int hidden, int q_dim);
 };
+
+// Reserves the decode split scratch at its widest rung for one sequence, once,
+// so the first decode step does not allocate it.
+bool reserve_decode_split_scratch(const Config& config,
+                                  DeviceAttentionWorkspace* workspace);
 
 // Row-wise projections: pre-norm + wq/wk/wv over `seq` rows. The projected qg
 // lands in workspace->qg; k/v are [seq, kv_dim] (a serial block points them at

@@ -142,6 +142,15 @@ std::optional<DeviceAttentionWeights> upload_attention_weights(
     return result;
 }
 
+bool DeviceAttentionState::grow_exact(int tokens) {
+    if (kv_dim == 0 || tokens <= capacity) return true;
+    const std::size_t bytes =
+        static_cast<std::size_t>(tokens) * kv_dim * sizeof(float);
+    if (!k.reserve(bytes) || !v.reserve(bytes)) return false;
+    capacity = tokens;
+    return true;
+}
+
 bool DeviceAttentionState::reserve(int total, int kv_dim, int past) {
     if (total <= 0 || kv_dim <= 0 || past < 0 || past > total) return false;
     if (this->kv_dim == kv_dim && capacity >= total) return true;
@@ -575,4 +584,11 @@ kc::Status full_attention_block(const Config& config,
                          static_cast<const float*>(workspace->attn.data()), seq,
                          x, out, &attn_activation, &attn_tile);
 }
+bool reserve_decode_split_scratch(const Config& config,
+                                  DeviceAttentionWorkspace* workspace) {
+    const auto shape = attention_geometry(config);
+    if (!shape || workspace == nullptr) return false;
+    return workspace->split_partials.reserve(split_scratch_bytes(*shape, 1));
+}
+
 }  // namespace instinct::models::qwen38::cuda

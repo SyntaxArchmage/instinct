@@ -23,6 +23,11 @@ using detail::fail;
 using detail::reject;
 
 namespace {
+// Prompts at least this long get the decode KV headroom at their final chunk;
+// shorter prompts keep the existing growth path so their prefill is unchanged.
+constexpr int kHeadroomMinPrompt = 4096;
+// Tokens of KV capacity reserved past such a prompt for the first decode steps.
+constexpr int kDecodeKvMargin = 64;
 std::optional<DeviceLayerWeights> upload_layer_weights(const Config& config,
                                                        const BlockWeights& block,
                                                        std::string* error) {
@@ -163,7 +168,27 @@ DeviceModelState DeviceModel::new_state() const {
 
 bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState* state,
                           float* logits, std::string* error) const {
-    return run(tokens, seq, state, logits != nullptr ? 1 : 0, logits, error);
+    if (!run(tokens, seq, state, logits != nullptr ? 1 : 0, logits, error)) {
+        return false;
+    }
+    // The final prompt chunk (the one that requests logits) of a long prompt
+    // sizes each KV cache for the first decode tokens. A prompt that ends at a
+    // capacity boundary otherwise makes decode step 0 reallocate every cache.
+    // Short prompts keep the existing path. Grow-only and exact; decode past the
+    // margin still grows through reserve().
+    if (logits != nullptr && state->length >= kHeadroomMinPrompt) {
+        for (DeviceLayerState& layer : state->layers) {
+            if (!layer.attention.grow_exact(state->length + kDecodeKvMargin)) {
+                state->failed = true;
+                return fail(error, "cannot grow KV cache for decode");
+            }
+        }
+        if (!reserve_decode_split_scratch(config_, &state->attention_workspace)) {
+            state->failed = true;
+            return fail(error, "cannot reserve decode scratch");
+        }
+    }
+    return true;
 }
 
 bool DeviceModel::forward_all_logits(const std::int32_t* tokens, int seq,
@@ -418,7 +443,7 @@ instinct::kernel::cuda::Status DeviceModel::lm_head(const float* normed, int row
 
 bool DeviceModel::decode(std::int32_t token, DeviceModelState* state, float* logits,
                          std::string* error) const {
-    return forward(&token, 1, state, logits, error);
+    return run(&token, 1, state, logits != nullptr ? 1 : 0, logits, error);
 }
 
 bool DeviceModel::mtp_decode(std::int32_t token, DeviceModelState* state, float* logits,
