@@ -272,6 +272,7 @@ __global__ void conv1d_quad_l2_kernel(const float* __restrict__ input,
                                       int channels, int past,
                                       float* __restrict__ out, int normalized,
                                       float eps) {
+    chain_wait();
     const int lane = static_cast<int>(threadIdx.x);
     const int block_start = kConv1dL2ChannelsPerBlock * static_cast<int>(blockIdx.x);
     const int channel = block_start + 4 * lane;
@@ -329,6 +330,7 @@ __global__ void conv1d_quad_l2_kernel(const float* __restrict__ input,
         }
         if (h + 1 < kConvL2HeadsPerBlock) __syncthreads();
     }
+    chain_trigger();
 }
 
 // Channels one channel lane of the quad stencil covers: four. The block's
@@ -437,9 +439,10 @@ Status conv1d_silu_l2(const float* input, float* window, const float* kernel,
         static_cast<unsigned>(channels / kConv1dL2ChannelsPerBlock);
     const bool quad = dispatch_conv1d_quad(
         [&](auto taps) {
-            conv1d_quad_l2_kernel<decltype(taps)::value>
-                <<<blocks, kConvL2ChannelLanes>>>(input, window, kernel, channels,
-                                                  past, out, normalized, eps);
+            launch_chain(true, dim3(kConvL2ChannelLanes),
+                         conv1d_quad_l2_kernel<decltype(taps)::value>,
+                         dim3(blocks), input, window, kernel, channels, past, out,
+                         normalized, eps);
         },
         channels, kernel_size);
     if (!quad) return Status::Unsupported;

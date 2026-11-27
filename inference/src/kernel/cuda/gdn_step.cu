@@ -537,6 +537,7 @@ __global__ void gdn_scan_kernel(float* __restrict__ state,
                                 int heads, int key_heads, int key_dim, int value_dim,
                                 int qk_stride, int v_stride, int out_stride,
                                 float* __restrict__ out) {
+    chain_wait();
     const int column = static_cast<int>(blockIdx.x) * kColumns +
                        (static_cast<int>(threadIdx.x) & 31);
     scan_head<true>(state, 0, q, k, v, gate, beta, tokens, heads,
@@ -544,6 +545,7 @@ __global__ void gdn_scan_kernel(float* __restrict__ state,
               key_dim, value_dim, qk_stride, v_stride, out_stride, out, column,
               static_cast<int>(threadIdx.x) >> 5,
               static_cast<int>(threadIdx.x) & 31, column < value_dim);
+    chain_trigger();
 }
 
 struct StatePointers {
@@ -593,9 +595,9 @@ Status gdn_scan(float* state, const float* q, const float* k, const float* v,
     const int blocks_per_head = (value_dim + kColumns - 1) / kColumns;
     const dim3 grid(static_cast<unsigned>(blocks_per_head),
                     static_cast<unsigned>(heads));
-    gdn_scan_kernel<<<grid, kBlockThreads>>>(
-        state, q, k, v, gate, beta, tokens, heads, key_heads, key_dim, value_dim,
-        qk_stride, v_stride, out_stride, out);
+    launch_chain(tokens == 1, dim3(kBlockThreads), gdn_scan_kernel, grid, state, q,
+                 k, v, gate, beta, tokens, heads, key_heads, key_dim, value_dim,
+                 qk_stride, v_stride, out_stride, out);
     return finish_launch();
 }
 
