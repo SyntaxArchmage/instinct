@@ -47,11 +47,13 @@ constexpr int kAttentionPrefillSplitMinKeys = 256;
 // kernel.
 constexpr int kAttentionPrefillSplitMaxKeys = 32000;
 constexpr int kAttentionPrefillSplits = 4;
-// The deep rows (keys from kAttentionPrefillDeepKeys up) take 10 splits: more
+// The deep rows (keys from kAttentionPrefillDeepKeys up) take 9 splits: more
 // key partitions shorten each split's serial walk and raise the warp count per
-// (tile, head), measured 4-5% faster than the 4-way split at 8K-30K keys.
+// (tile, head), measured 4-5% faster than the 4-way split at 8K-30K keys. Nine
+// splits fill whole resident waves at 128 rows (6912 warps, 3.79 waves), where
+// ten left a 0.21-wave tail (7680 warps, 4.21 waves).
 constexpr int kAttentionPrefillDeepKeys = 8192;
-constexpr int kAttentionPrefillDeepSplits = 10;
+constexpr int kAttentionPrefillDeepSplits = 9;
 // The routed query width: the deployed prefill chunk (128 tokens). It bounds
 // the row-indexed scratch, and a wider call is not the chunk the rung was
 // measured on.
