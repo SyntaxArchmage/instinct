@@ -447,7 +447,7 @@ void check_prefill_split(int q_len, int kv_len, int heads, int kv_heads,
     }
 }
 
-// The rung's route is a pure shape predicate: only the 256-32000 key bucket,
+// The rung's route is a pure shape predicate: only the 256-32768 key bucket,
 // only above the tiled fill gate, and never the q_len 1 decode shape.
 void check_prefill_split_route() {
     using instinct::kernel::cuda::attention_prefill_splits;
@@ -477,8 +477,9 @@ void check_prefill_split_route() {
     CHECK(attention_prefill_splits(128, 30719, 24) == kDeepSplits);
     CHECK(attention_prefill_splits(128, 30720, 24) == kDeepSplits);
     CHECK(attention_prefill_splits(128, 31872, 24) == kDeepSplits);
-    CHECK(attention_prefill_splits(128, 32000, 24) == 0);
-    CHECK(attention_prefill_splits(128, 32768, 24) == 0);
+    CHECK(attention_prefill_splits(128, 32000, 24) == kDeepSplits);
+    CHECK(attention_prefill_splits(128, 32768, 24) == kDeepSplits);
+    CHECK(attention_prefill_splits(128, 32769, 24) == 0);
     // 2 rows x 24 heads is 24 tiled warps, below the 768-warp fill gate.
     CHECK(attention_prefill_splits(2, 8192, 24) == 0);
     // 16 rows x 96 heads is exactly the 768-warp floor.
@@ -880,10 +881,9 @@ void check_attention() {
     check_split_policy_table();
     check_prefill_split_route();
     // The 27B prefill shape at the bucket's shallow floor and inside the
-    // bucket (256/512/1024/2048/4096/8K/16K/24K/28K/30K/31872), the first
-    // unsplit depth above it (32000: the routed entry skips, the direct split
-    // call still gets the same parity/one-split coverage), and a narrow head
-    // dim that keeps the lane-strided span layout.
+    // bucket (256/512/1024/2048/4096/8K/16K/24K/28K/30K/31872/32000), up to
+    // the bucket's 32768 bound, and a narrow head dim that keeps the
+    // lane-strided span layout.
     check_prefill_split(128, 256, 24, 4, 256,
                         instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
     check_prefill_split(128, 512, 24, 4, 256,
@@ -1184,9 +1184,9 @@ int main() {
         // Prefill chunks: 128-token chunks (the server default) against the
         // key prefixes a long prompt actually reaches. Every row at or above
         // the key-split bucket's 256-key floor carries the split route, with
-        // 255 just below it as the unsplit control; 32000 is its first
-        // unsplit row, so the direct split probe after the table repeats that
-        // shape through the split/combine pair against the table's unsplit row.
+        // 255 just below it as the unsplit control; 32768 is its last split
+        // row (32769 is the first unsplit one), and the direct split probe
+        // after the table repeats 32000 through the 4-way split/combine pair.
         // The last row is the serial single-token decode shape: it shares the
         // prefill launcher, so the block-width change must not regress it.
         const int prefill_cases[][2] = {{32, 512},   {128, 255},  {128, 256},
