@@ -391,6 +391,38 @@ constexpr int prefill_block_count(int warps) {
 // update branch gating the next row's reduction; a row the causal bound has not
 // admitted yet still reduces this valid key, and that score is not applied.
 template <int Values, int Rows>
+__device__ __forceinline__ void tile_dots(const float (&q_values)[Rows][Values],
+                                          const float (&key)[Values], int rows,
+                                          float (&scores)[Rows]) {
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        scores[r] = 0.0f;
+        if (r < rows) {
+#pragma unroll
+            for (int i = 0; i < Values; ++i) {
+                scores[r] += q_values[r][i] * key[i];
+            }
+        }
+    }
+}
+
+template <int Values, int Rows>
+__device__ __forceinline__ void tile_update(const float (&scores)[Rows],
+                                            const float (&value)[Values], int j,
+                                            int base_keys, int rows,
+                                            float (&acc)[Rows][Values],
+                                            float (&running_max)[Rows],
+                                            float (&running_sum)[Rows]) {
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        if (r < rows && j <= base_keys + r) {
+            softmax_update<Values>(scores[r], value, acc[r], running_max[r],
+                                   running_sum[r]);
+        }
+    }
+}
+
+template <int Values, int Rows>
 __device__ __forceinline__ void attend_tile_key(
     const float (&q_values)[Rows][Values], const float (&current_k)[Values],
     const float (&current_v)[Values], int j, int base_keys, int rows,
@@ -398,23 +430,87 @@ __device__ __forceinline__ void attend_tile_key(
     float (&running_sum)[Rows]) {
     static_assert(Rows == 2, "the tile's dots are reduced by warp_sum_pair");
     float scores[Rows];
+    tile_dots<Values, Rows>(q_values, current_k, rows, scores);
+    warp_sum_pair(scores[0], scores[1]);
+    tile_update<Values, Rows>(scores, current_v, j, base_keys, rows, acc,
+                              running_max, running_sum);
+}
+
+// Two consecutive keys j and j+1 of one query tile. Both keys' dots and their
+// paired reductions issue before either softmax update, so the two shuffle
+// chains overlap; the updates then apply in key order, so every row sees the
+// same update sequence as two attend_tile_key calls and the output is bitwise.
+template <int Values, int Rows>
+__device__ __forceinline__ void attend_tile_key_pair(
+    const float (&q_values)[Rows][Values], const float (&k0)[Values],
+    const float (&v0)[Values], const float (&k1)[Values],
+    const float (&v1)[Values], int j, int base_keys, int rows,
+    float (&acc)[Rows][Values], float (&running_max)[Rows],
+    float (&running_sum)[Rows]) {
+    static_assert(Rows == 2, "the tile's dots are reduced by warp_sum_pair");
+    float scores0[Rows];
+    float scores1[Rows];
+    tile_dots<Values, Rows>(q_values, k0, rows, scores0);
+    tile_dots<Values, Rows>(q_values, k1, rows, scores1);
+    warp_sum_pair(scores0[0], scores0[1]);
+    warp_sum_pair(scores1[0], scores1[1]);
+    tile_update<Values, Rows>(scores0, v0, j, base_keys, rows, acc, running_max,
+                              running_sum);
+    tile_update<Values, Rows>(scores1, v1, j + 1, base_keys, rows, acc,
+                              running_max, running_sum);
+}
+
+// Online-softmax walk of one query tile over keys [begin, end). k and v point
+// at key begin, lane-folded and advanced by span per key (see load_span_ptr).
+// Keys are consumed in pairs; the pair after the current one is fetched before
+// the current pair reduces, so loads stay one pair ahead. Loads past end are
+// never issued, and a single leftover key takes the one-key path.
+template <int Values, int Rows, bool kWide>
+__device__ __forceinline__ void attend_tile_walk(
+    const float (&q_values)[Rows][Values], const float* k, const float* v,
+    std::size_t span, int begin, int end, int base_keys, int rows,
+    float (&acc)[Rows][Values], float (&running_max)[Rows],
+    float (&running_sum)[Rows]) {
+    if (begin >= end) return;
+    float cur_k[2][Values];
+    float cur_v[2][Values];
+    float next_k[2][Values];
+    float next_v[2][Values];
+    load_span_ptr<Values, kWide>(k, cur_k[0]);
+    load_span_ptr<Values, kWide>(v, cur_v[0]);
+    if (begin + 1 < end) {
+        load_span_ptr<Values, kWide>(k + span, cur_k[1]);
+        load_span_ptr<Values, kWide>(v + span, cur_v[1]);
+    }
+    const float* kp = k;
+    const float* vp = v;
+    int j = begin;
+    for (; j + 1 < end; j += 2) {
+        if (j + 2 < end) {
+            load_span_ptr<Values, kWide>(kp + 2 * span, next_k[0]);
+            load_span_ptr<Values, kWide>(vp + 2 * span, next_v[0]);
+        }
+        if (j + 3 < end) {
+            load_span_ptr<Values, kWide>(kp + 3 * span, next_k[1]);
+            load_span_ptr<Values, kWide>(vp + 3 * span, next_v[1]);
+        }
+        attend_tile_key_pair<Values, Rows>(q_values, cur_k[0], cur_v[0],
+                                           cur_k[1], cur_v[1], j, base_keys,
+                                           rows, acc, running_max, running_sum);
+        kp += 2 * span;
+        vp += 2 * span;
 #pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-        scores[r] = 0.0f;
-        if (r < rows) {
+        for (int p = 0; p < 2; ++p) {
 #pragma unroll
             for (int i = 0; i < Values; ++i) {
-                scores[r] += q_values[r][i] * current_k[i];
+                cur_k[p][i] = next_k[p][i];
+                cur_v[p][i] = next_v[p][i];
             }
         }
     }
-    warp_sum_pair(scores[0], scores[1]);
-#pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-        if (r < rows && j <= base_keys + r) {
-            softmax_update<Values>(scores[r], current_v, acc[r], running_max[r],
-                                   running_sum[r]);
-        }
+    if (j < end) {
+        attend_tile_key<Values, Rows>(q_values, cur_k[0], cur_v[0], j, base_keys,
+                                      rows, acc, running_max, running_sum);
     }
 }
 
@@ -487,40 +583,14 @@ __global__ void attention_kernel(const float* __restrict__ q,
     const int last_keys = base_keys + rows;
     const std::size_t span = static_cast<std::size_t>(kv_heads) * kHeadDim;
     // The key walk holds both streams as lane-folded pointers advanced by span
-    // and peels the last key out of the loop, so no key step re-derives the
-    // addresses and the double-buffer copy is unconditional. Key order, the
-    // per-row update and every load address are unchanged.
-    const float* kp =
-        k + static_cast<std::size_t>(kv_head) * kHeadDim +
-        (kWide ? 4 * lane : lane);
-    const float* vp =
+    // (see attend_tile_walk). Key order, the per-row update and every load
+    // address are unchanged.
+    attend_tile_walk<Values, Rows, kWide>(
+        q_values, k + static_cast<std::size_t>(kv_head) * kHeadDim +
+                      (kWide ? 4 * lane : lane),
         v + static_cast<std::size_t>(kv_head) * kHeadDim +
-        (kWide ? 4 * lane : lane);
-    float current_k[Values];
-    float current_v[Values];
-    float next_k[Values];
-    float next_v[Values];
-    if (last_keys > 0) {
-        load_span_ptr<Values, kWide>(kp, current_k);
-        load_span_ptr<Values, kWide>(vp, current_v);
-        for (int j = 0; j + 1 < last_keys; ++j) {
-            kp += span;
-            vp += span;
-            load_span_ptr<Values, kWide>(kp, next_k);
-            load_span_ptr<Values, kWide>(vp, next_v);
-            attend_tile_key<Values, Rows>(q_values, current_k, current_v, j,
-                                          base_keys, rows, acc, running_max,
-                                          running_sum);
-#pragma unroll
-            for (int i = 0; i < Values; ++i) {
-                current_k[i] = next_k[i];
-                current_v[i] = next_v[i];
-            }
-        }
-        attend_tile_key<Values, Rows>(q_values, current_k, current_v,
-                                      last_keys - 1, base_keys, rows, acc,
-                                      running_max, running_sum);
-    }
+            (kWide ? 4 * lane : lane),
+        span, 0, last_keys, base_keys, rows, acc, running_max, running_sum);
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
         if (r < rows) {
@@ -592,37 +662,16 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
     const int end = min(begin + chunk, last_keys);
     const std::size_t span = static_cast<std::size_t>(kv_heads) * kHeadDim;
     if (begin < end) {
-        // Same peeled, lane-folded pointer walk as the unsplit tile (see
-        // attention_kernel): begin < end here, so the last key is chunk end - 1.
-        const float* kp = k + static_cast<std::size_t>(begin) * span +
+        // Same lane-folded pointer walk as the unsplit tile (see
+        // attend_tile_walk), starting at this chunk's first key.
+        attend_tile_walk<Values, Rows, kWide>(
+            q_values, k + static_cast<std::size_t>(begin) * span +
                           static_cast<std::size_t>(kv_head) * kHeadDim +
-                          (kWide ? 4 * lane : lane);
-        const float* vp = v + static_cast<std::size_t>(begin) * span +
-                          static_cast<std::size_t>(kv_head) * kHeadDim +
-                          (kWide ? 4 * lane : lane);
-        float current_k[Values];
-        float current_v[Values];
-        float next_k[Values];
-        float next_v[Values];
-        load_span_ptr<Values, kWide>(kp, current_k);
-        load_span_ptr<Values, kWide>(vp, current_v);
-        for (int j = begin; j + 1 < end; ++j) {
-            kp += span;
-            vp += span;
-            load_span_ptr<Values, kWide>(kp, next_k);
-            load_span_ptr<Values, kWide>(vp, next_v);
-            attend_tile_key<Values, Rows>(q_values, current_k, current_v, j,
-                                          base_keys, rows, acc, running_max,
-                                          running_sum);
-#pragma unroll
-            for (int i = 0; i < Values; ++i) {
-                current_k[i] = next_k[i];
-                current_v[i] = next_v[i];
-            }
-        }
-        attend_tile_key<Values, Rows>(q_values, current_k, current_v, end - 1,
-                                      base_keys, rows, acc, running_max,
-                                      running_sum);
+                          (kWide ? 4 * lane : lane),
+            v + static_cast<std::size_t>(begin) * span +
+                static_cast<std::size_t>(kv_head) * kHeadDim +
+                (kWide ? 4 * lane : lane),
+            span, begin, end, base_keys, rows, acc, running_max, running_sum);
     }
     const std::size_t stats_base =
         static_cast<std::size_t>(q_len) * heads * splits * kHeadDim;
