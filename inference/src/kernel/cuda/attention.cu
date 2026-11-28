@@ -153,12 +153,35 @@ __device__ __forceinline__ void softmax_update(float score,
     }
 }
 
+// Sums two rows' per-lane partials across the warp in one butterfly, six
+// shuffles instead of the two 5-step warp_sum chains' ten. Stage 1 (xor 16)
+// keeps one row per 16-lane half and sends the other row to the partner half,
+// so each lane holds the pair sum of its row; four xor stages inside the half
+// reduce that row to its warp total, and one xor-16 exchange hands the other
+// half the other row's total. Every lane ends with both totals.
+__device__ __forceinline__ void warp_sum_pair(float& row0, float& row1) {
+    const bool upper = (threadIdx.x & 16) != 0;
+    const float keep = upper ? row1 : row0;
+    const float send = upper ? row0 : row1;
+    float sum = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 16);
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, offset);
+    }
+    const float other = __shfl_xor_sync(0xFFFFFFFFu, sum, 16);
+    row0 = upper ? other : sum;
+    row1 = upper ? sum : other;
+}
+
 // One key's contribution to every head of the unit: all dots are reduced
 // before any softmax update, so nvcc pipelines the independent shuffle chains
 // into one block instead of serializing H dependent 5-step reductions. The
 // register and the cp.async paths both call this, which keeps their per-key
-// arithmetic bitwise-identical.
-template <int Values, int HeadsPerWarp>
+// arithmetic bitwise-identical. Paired selects the one-row prefill reduction
+// the tiled kernel's pair tree uses (see warp_sum_pair, with a zero partner
+// row), so the rowwise prefill path stays bitwise with the tile; decode keeps
+// warp_sum.
+template <int Values, int HeadsPerWarp, bool Paired = false>
 __device__ __forceinline__ void attend_key_update(
     const float (&q_values)[HeadsPerWarp][Values],
     const float (&current_k)[Values], const float (&current_v)[Values],
@@ -172,7 +195,15 @@ __device__ __forceinline__ void attend_key_update(
         for (int i = 0; i < Values; ++i) {
             dot += q_values[h][i] * current_k[i];
         }
-        scores[h] = warp_sum(dot);
+        scores[h] = dot;
+    }
+    if constexpr (Paired) {
+        static_assert(HeadsPerWarp == 1, "the paired reduction is one row");
+        float partner = 0.0f;
+        warp_sum_pair(scores[0], partner);
+    } else {
+#pragma unroll
+        for (int h = 0; h < HeadsPerWarp; ++h) scores[h] = warp_sum(scores[h]);
     }
 #pragma unroll
     for (int h = 0; h < HeadsPerWarp; ++h) {
@@ -189,7 +220,7 @@ __device__ __forceinline__ void attend_key_update(
 // so a multi-head warp is bitwise with HeadsPerWarp = 1. The next key's K/V
 // are loaded before the current key's dot reduction, so the dependent shuffle
 // chain hides that load latency.
-template <int Values, int HeadsPerWarp, bool Wide = false>
+template <int Values, int HeadsPerWarp, bool Wide = false, bool Paired = false>
 __device__ __forceinline__ void attend_range(
     const float (&q_values)[HeadsPerWarp][Values], const float* k, const float* v,
     int kv_head, int kv_heads, int begin, int end,
@@ -214,8 +245,8 @@ __device__ __forceinline__ void attend_range(
             load_span<Values, Wide>(k, lane, offset + span, next_k);
             load_span<Values, Wide>(v, lane, offset + span, next_v);
         }
-        attend_key_update<Values, HeadsPerWarp>(q_values, current_k, current_v,
-                                                acc, running_max, running_sum);
+        attend_key_update<Values, HeadsPerWarp, Paired>(
+            q_values, current_k, current_v, acc, running_max, running_sum);
         if (has_next) {
 #pragma unroll
             for (int i = 0; i < Values; ++i) {
@@ -305,8 +336,9 @@ __device__ __forceinline__ void attend_range_async(
 
 // One (query row, head) step; the body the single- and multi-sequence decode
 // kernels and the row-at-a-time prefill kernel share. Wide selects the prefill
-// span layout (see load_span); the decode kernels take the default.
-template <int Values, bool Wide = false>
+// span layout (see load_span); the decode kernels take the default. Paired
+// selects the tile's pair reduction for the prefill row (see attend_key_update).
+template <int Values, bool Wide = false, bool Paired = false>
 __device__ __forceinline__ void attend_head(const float* q, const float* k,
                                             const float* v, int head, int heads,
                                             int kv_heads, int keys, float* out) {
@@ -321,8 +353,8 @@ __device__ __forceinline__ void attend_head(const float* q, const float* k,
     load_span_scaled<Values, Wide>(q, lane, offset, scale, q_values[0]);
     float running_max[1] = {-INFINITY};
     float running_sum[1] = {0.0f};
-    attend_range<Values, 1, Wide>(q_values, k, v, kv_head, kv_heads, 0, keys, acc,
-                                  running_max, running_sum);
+    attend_range<Values, 1, Wide, Paired>(q_values, k, v, kv_head, kv_heads, 0, keys,
+                                          acc, running_max, running_sum);
 
     const float inv_sum = 1.0f / running_sum[0];
     store_span<Values, Wide>(out, lane, offset, inv_sum, acc[0]);
@@ -354,28 +386,29 @@ constexpr int prefill_block_count(int warps) {
 // key j runs its own dot-then-update step. Shared by the unsplit tiled kernel
 // and the key-split kernel's chunk walk, so a one-split call keeps the tile's
 // exact per-row arithmetic (and a multi-split call only regroups the key
-// range). Every real row's dot is reduced before any row's softmax update, so
-// the rows' shuffle chains issue together instead of one row's update branch
-// gating the next row's reduction; a row the causal bound has not admitted yet
-// still reduces this valid key, and that score is not applied.
+// range). Both rows' dots are reduced in one paired butterfly before any row's
+// softmax update, so the two rows' shuffles issue together instead of one row's
+// update branch gating the next row's reduction; a row the causal bound has not
+// admitted yet still reduces this valid key, and that score is not applied.
 template <int Values, int Rows>
 __device__ __forceinline__ void attend_tile_key(
     const float (&q_values)[Rows][Values], const float (&current_k)[Values],
     const float (&current_v)[Values], int j, int base_keys, int rows,
     float (&acc)[Rows][Values], float (&running_max)[Rows],
     float (&running_sum)[Rows]) {
+    static_assert(Rows == 2, "the tile's dots are reduced by warp_sum_pair");
     float scores[Rows];
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
-        float dot = 0.0f;
+        scores[r] = 0.0f;
         if (r < rows) {
 #pragma unroll
             for (int i = 0; i < Values; ++i) {
-                dot += q_values[r][i] * current_k[i];
+                scores[r] += q_values[r][i] * current_k[i];
             }
         }
-        scores[r] = warp_sum(dot);
     }
+    warp_sum_pair(scores[0], scores[1]);
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
         if (r < rows && j <= base_keys + r) {
@@ -406,8 +439,8 @@ __global__ void attention_rowwise_kernel(const float* __restrict__ q,
     const int keys = kv_len - q_len + t + 1;
     const std::size_t row_offset =
         static_cast<std::size_t>(t) * heads * kHeadDim;
-    attend_head<Values, Wide>(q + row_offset, k, v, h, heads, kv_heads, keys,
-                              out + row_offset);
+    attend_head<Values, Wide, true>(q + row_offset, k, v, h, heads, kv_heads, keys,
+                                    out + row_offset);
 }
 
 template <int Values, int Rows>
