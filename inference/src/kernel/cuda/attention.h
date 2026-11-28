@@ -47,6 +47,11 @@ constexpr int kAttentionPrefillSplitMinKeys = 256;
 // kernel.
 constexpr int kAttentionPrefillSplitMaxKeys = 32000;
 constexpr int kAttentionPrefillSplits = 4;
+// The deep rows (keys from kAttentionPrefillDeepKeys up) take 10 splits: more
+// key partitions shorten each split's serial walk and raise the warp count per
+// (tile, head), measured 4-5% faster than the 4-way split at 8K-30K keys.
+constexpr int kAttentionPrefillDeepKeys = 8192;
+constexpr int kAttentionPrefillDeepSplits = 10;
 // The routed query width: the deployed prefill chunk (128 tokens). It bounds
 // the row-indexed scratch, and a wider call is not the chunk the rung was
 // measured on.
@@ -68,7 +73,10 @@ constexpr int attention_prefill_splits(int q_len, int kv_len, int heads) {
     }
     const long long tiled_warps =
         static_cast<long long>((q_len + kPrefillRows - 1) / kPrefillRows) * heads;
-    return tiled_warps >= kPrefillTileMinWarps ? kAttentionPrefillSplits : 0;
+    const int splits = kv_len >= kAttentionPrefillDeepKeys
+                           ? kAttentionPrefillDeepSplits
+                           : kAttentionPrefillSplits;
+    return tiled_warps >= kPrefillTileMinWarps ? splits : 0;
 }
 
 // Scratch floats the prefill key-split rung writes: a row-indexed values block

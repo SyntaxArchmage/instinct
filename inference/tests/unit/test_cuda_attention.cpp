@@ -452,6 +452,7 @@ void check_prefill_split(int q_len, int kv_len, int heads, int kv_heads,
 void check_prefill_split_route() {
     using instinct::kernel::cuda::attention_prefill_splits;
     constexpr int kSplits = instinct::kernel::cuda::kAttentionPrefillSplits;
+    constexpr int kDeepSplits = instinct::kernel::cuda::kAttentionPrefillDeepSplits;
     // The 128-token cell's single 128-key chunk and the depth just below the
     // floor stay unsplit; 256 (the floor) and up route.
     CHECK(attention_prefill_splits(128, 128, 24) == 0);
@@ -465,23 +466,23 @@ void check_prefill_split_route() {
     CHECK(attention_prefill_splits(128, 4096, 24) == kSplits);
     CHECK(attention_prefill_splits(128, 6144, 24) == kSplits);
     CHECK(attention_prefill_splits(128, 8191, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 8192, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 12288, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 16383, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 16384, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 24575, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 24576, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 28671, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 28672, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 30719, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 30720, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 31872, 24) == kSplits);
+    CHECK(attention_prefill_splits(128, 8192, 24) == kDeepSplits);
+    CHECK(attention_prefill_splits(128, 12288, 24) == kDeepSplits);
+    CHECK(attention_prefill_splits(128, 16383, 24) == kDeepSplits);
+    CHECK(attention_prefill_splits(128, 16384, 24) == kDeepSplits);
+    CHECK(attention_prefill_splits(128, 24575, 24) == kDeepSplits);
+    CHECK(attention_prefill_splits(128, 24576, 24) == kDeepSplits);
+    CHECK(attention_prefill_splits(128, 28671, 24) == kDeepSplits);
+    CHECK(attention_prefill_splits(128, 28672, 24) == kDeepSplits);
+    CHECK(attention_prefill_splits(128, 30719, 24) == kDeepSplits);
+    CHECK(attention_prefill_splits(128, 30720, 24) == kDeepSplits);
+    CHECK(attention_prefill_splits(128, 31872, 24) == kDeepSplits);
     CHECK(attention_prefill_splits(128, 32000, 24) == 0);
     CHECK(attention_prefill_splits(128, 32768, 24) == 0);
     // 2 rows x 24 heads is 24 tiled warps, below the 768-warp fill gate.
     CHECK(attention_prefill_splits(2, 8192, 24) == 0);
     // 16 rows x 96 heads is exactly the 768-warp floor.
-    CHECK(attention_prefill_splits(16, 8192, 96) == kSplits);
+    CHECK(attention_prefill_splits(16, 8192, 96) == kDeepSplits);
     CHECK(attention_prefill_splits(14, 8192, 96) == 0);
     // The routed width is the deployed prefill chunk and no wider.
     CHECK(attention_prefill_splits(129, 8192, 24) == 0);
@@ -894,21 +895,21 @@ void check_attention() {
     check_prefill_split(128, 4096, 24, 4, 256,
                         instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
     check_prefill_split(128, 8192, 24, 4, 256,
-                        instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
+                        instinct::kernel::cuda::kAttentionPrefillDeepSplits, 1e-5);
     check_prefill_split(128, 16384, 24, 4, 256,
-                        instinct::kernel::cuda::kAttentionPrefillSplits, 5e-5);
+                        instinct::kernel::cuda::kAttentionPrefillDeepSplits, 5e-5);
     check_prefill_split(128, 24576, 24, 4, 256,
-                        instinct::kernel::cuda::kAttentionPrefillSplits, 5e-5);
+                        instinct::kernel::cuda::kAttentionPrefillDeepSplits, 5e-5);
     check_prefill_split(128, 28672, 24, 4, 256,
-                        instinct::kernel::cuda::kAttentionPrefillSplits, 5e-5);
+                        instinct::kernel::cuda::kAttentionPrefillDeepSplits, 5e-5);
     check_prefill_split(128, 30720, 24, 4, 256,
-                        instinct::kernel::cuda::kAttentionPrefillSplits, 5e-5);
+                        instinct::kernel::cuda::kAttentionPrefillDeepSplits, 5e-5);
     check_prefill_split(128, 31872, 24, 4, 256,
-                        instinct::kernel::cuda::kAttentionPrefillSplits, 5e-5);
+                        instinct::kernel::cuda::kAttentionPrefillDeepSplits, 5e-5);
     check_prefill_split(128, 32000, 24, 4, 256,
-                        instinct::kernel::cuda::kAttentionPrefillSplits, 5e-5);
+                        instinct::kernel::cuda::kAttentionPrefillDeepSplits, 5e-5);
     check_prefill_split(16, 8192, 96, 8, 64,
-                        instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
+                        instinct::kernel::cuda::kAttentionPrefillDeepSplits, 1e-5);
     check_batch(false);
     check_batch(true);
     check_qk_norm_rope();
