@@ -418,6 +418,49 @@ __device__ __forceinline__ void attend_tile_key(
     }
 }
 
+// The prefill key split's key step for HeadsPerWarp adjacent q-heads of one
+// kv_head and the tile's rows. Every (head, row) state runs attend_tile_key's
+// per-row dot and update in key order; the K and V loaded for this key feed all
+// of the head group's states, so the group shares one K/V load. Each head's two
+// row dots are reduced in one paired butterfly, and every head's pair is reduced
+// before any update, so the heads' shuffle chains issue together.
+template <int Values, int Rows, int HeadsPerWarp>
+__device__ __forceinline__ void attend_split_key(
+    const float (&q_values)[HeadsPerWarp][Rows][Values],
+    const float (&current_k)[Values], const float (&current_v)[Values], int j,
+    int base_keys, int rows, float (&acc)[HeadsPerWarp][Rows][Values],
+    float (&running_max)[HeadsPerWarp][Rows], float (&running_sum)[HeadsPerWarp][Rows]) {
+    static_assert(Rows == 2, "the tile's dots are reduced by warp_sum_pair");
+    float scores[HeadsPerWarp][Rows];
+#pragma unroll
+    for (int hh = 0; hh < HeadsPerWarp; ++hh) {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            scores[hh][r] = 0.0f;
+            if (r < rows) {
+#pragma unroll
+                for (int i = 0; i < Values; ++i) {
+                    scores[hh][r] += q_values[hh][r][i] * current_k[i];
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int hh = 0; hh < HeadsPerWarp; ++hh) {
+        warp_sum_pair(scores[hh][0], scores[hh][1]);
+    }
+#pragma unroll
+    for (int hh = 0; hh < HeadsPerWarp; ++hh) {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            if (r < rows && j <= base_keys + r) {
+                softmax_update<Values>(scores[hh][r], current_v, acc[hh][r],
+                                       running_max[hh][r], running_sum[hh][r]);
+            }
+        }
+    }
+}
+
 // Row-at-a-time prefill: one warp per (query row, head), the shape the tiled
 // kernel replaces where the grid can afford the tile. Wide selects the same
 // prefill span layout the tiled kernel uses, so the two prefill paths stay
@@ -534,15 +577,17 @@ __global__ void attention_kernel(const float* __restrict__ q,
 }
 
 // Prefill key split: the tiled kernel's (query tile, head) work unit widened to
-// (query tile, head, split). The tile's key range [0, last_keys) is cut into
-// `splits` contiguous chunks and this warp walks its own chunk with the tiled
-// kernel's per-row update (attend_tile_key), so it writes one per-row
-// online-softmax partial per real row. A row whose causal bound ends before the
-// chunk, or a split past the tile's range, keeps the empty (max=-inf, sum=0)
-// state; the combine drops it with a zero weight. The values block then the
-// two-float stats block are both laid out by attention_prefill_split_scratch's
-// row index, so the combine reads each row's partials contiguously.
-template <int Values, int Rows>
+// (query tile, head group, split). A head group is HeadsPerWarp adjacent q-heads
+// of one kv_head, so the group's warp loads each key's K and V once for all of
+// them. The tile's key range [0, last_keys) is cut into `splits` contiguous
+// chunks and this warp walks its own chunk with the tile's per-row update
+// (attend_split_key), so it writes one online-softmax partial per (real row,
+// head). A row whose causal bound ends before the chunk, or a split past the
+// tile's range, keeps the empty (max=-inf, sum=0) state; the combine drops it
+// with a zero weight. The values block then the two-float stats block are both
+// laid out by attention_prefill_split_scratch's row index, so the combine reads
+// each row's partials contiguously.
+template <int Values, int Rows, int HeadsPerWarp>
 __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
                                                const float* __restrict__ k,
                                                const float* __restrict__ v,
@@ -554,33 +599,39 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int tiles = (q_len + Rows - 1) / Rows;
+    const int groups = heads / HeadsPerWarp;
     const long long warp_id =
         static_cast<long long>(blockIdx.x) * kPrefillWarpsPerBlock + warp;
-    if (warp_id >= static_cast<long long>(tiles) * heads * splits) return;
-    // Head-minor: a block holds four adjacent q-heads of one (tile, split), so
-    // its warps walk the same key chunk and their K/V reads share L1 the way
+    if (warp_id >= static_cast<long long>(tiles) * groups * splits) return;
+    // Head-minor: a block holds four adjacent head groups of one (tile, split),
+    // so its warps walk the same key chunk and their K/V reads share L1 the way
     // the unsplit tile's four (tile, head) warps do.
-    const int h = static_cast<int>(warp_id % heads);
-    const long long unit = warp_id / heads;
+    const int group = static_cast<int>(warp_id % groups);
+    const long long unit = warp_id / groups;
     const int split = static_cast<int>(unit % splits);
     const int tile = static_cast<int>(unit / splits);
     const int first = tile * Rows;
     const int rows = min(Rows, q_len - first);
-    const int kv_head = h / (heads / kv_heads);
+    const int h0 = group * HeadsPerWarp;
+    const int kv_head = h0 / (heads / kv_heads);
     const float scale = kLog2E / sqrtf(static_cast<float>(kHeadDim));
 
-    float q_values[Rows][Values];
-    float acc[Rows][Values] = {};
-    float running_max[Rows];
-    float running_sum[Rows];
+    float q_values[HeadsPerWarp][Rows][Values];
+    float acc[HeadsPerWarp][Rows][Values] = {};
+    float running_max[HeadsPerWarp][Rows];
+    float running_sum[HeadsPerWarp][Rows];
 #pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-        running_max[r] = -INFINITY;
-        running_sum[r] = 0.0f;
-        if (r < rows) {
-            load_span_scaled<Values, kWide>(
-                q + static_cast<std::size_t>(first + r) * heads * kHeadDim, lane,
-                static_cast<std::size_t>(h) * kHeadDim, scale, q_values[r]);
+    for (int hh = 0; hh < HeadsPerWarp; ++hh) {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            running_max[hh][r] = -INFINITY;
+            running_sum[hh][r] = 0.0f;
+            if (r < rows) {
+                load_span_scaled<Values, kWide>(
+                    q + static_cast<std::size_t>(first + r) * heads * kHeadDim, lane,
+                    static_cast<std::size_t>(h0 + hh) * kHeadDim, scale,
+                    q_values[hh][r]);
+            }
         }
     }
     // The tile's own key range, split evenly: chunk boundaries come from
@@ -611,33 +662,37 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
             vp += span;
             load_span_ptr<Values, kWide>(kp, next_k);
             load_span_ptr<Values, kWide>(vp, next_v);
-            attend_tile_key<Values, Rows>(q_values, current_k, current_v, j,
-                                          base_keys, rows, acc, running_max,
-                                          running_sum);
+            attend_split_key<Values, Rows, HeadsPerWarp>(
+                q_values, current_k, current_v, j, base_keys, rows, acc, running_max,
+                running_sum);
 #pragma unroll
             for (int i = 0; i < Values; ++i) {
                 current_k[i] = next_k[i];
                 current_v[i] = next_v[i];
             }
         }
-        attend_tile_key<Values, Rows>(q_values, current_k, current_v, end - 1,
-                                      base_keys, rows, acc, running_max,
-                                      running_sum);
+        attend_split_key<Values, Rows, HeadsPerWarp>(
+            q_values, current_k, current_v, end - 1, base_keys, rows, acc, running_max,
+            running_sum);
     }
     const std::size_t stats_base =
         static_cast<std::size_t>(q_len) * heads * splits * kHeadDim;
 #pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-        if (r < rows) {
-            const std::size_t index =
-                (static_cast<std::size_t>(first + r) * heads + h) * splits + split;
-            // Values go out unscaled; the combine applies the split's weight.
-            store_span<Values, kWide>(partials + index * kHeadDim, lane, 0, 1.0f,
-                                      acc[r]);
-            if (lane == 0) {
-                float* stats = partials + stats_base + index * 2;
-                stats[0] = running_max[r];
-                stats[1] = running_sum[r];
+    for (int hh = 0; hh < HeadsPerWarp; ++hh) {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            if (r < rows) {
+                const std::size_t index =
+                    (static_cast<std::size_t>(first + r) * heads + h0 + hh) * splits +
+                    split;
+                // Values go out unscaled; the combine applies the split's weight.
+                store_span<Values, kWide>(partials + index * kHeadDim, lane, 0, 1.0f,
+                                          acc[hh][r]);
+                if (lane == 0) {
+                    float* stats = partials + stats_base + index * 2;
+                    stats[0] = running_max[hh][r];
+                    stats[1] = running_sum[hh][r];
+                }
             }
         }
     }
@@ -1033,14 +1088,14 @@ constexpr AttentionLauncher kRowwiseLaunchers[] = {
 using PrefillSplitLauncher = void (*)(const float*, const float*, const float*,
                                       int, int, int, int, int, float*, float*,
                                       int, int);
-// Two launches: the (tile, head, split) partial pass and the (row, head)
+// Two launches: the (tile, head group, split) partial pass and the (row, head)
 // combine. Both grids are flat and sized by their warp counts.
-template <int Values>
+template <int Values, int HeadsPerWarp>
 void launch_attention_prefill_split(const float* q, const float* k, const float* v,
                                     int q_len, int kv_len, int heads, int kv_heads,
                                     int splits, float* partials, float* out,
                                     int split_blocks, int combine_blocks) {
-    attention_prefill_split_kernel<Values, kPrefillRows>
+    attention_prefill_split_kernel<Values, kPrefillRows, HeadsPerWarp>
         <<<split_blocks, 32 * kPrefillWarpsPerBlock>>>(q, k, v, q_len, kv_len,
                                                        heads, kv_heads, splits,
                                                        partials);
@@ -1049,13 +1104,21 @@ void launch_attention_prefill_split(const float* q, const float* k, const float*
                                                          splits, out);
 }
 
-// Prefill key-split rung; see attention_prefill_split in the header.
+// Prefill key-split rung; see attention_prefill_split in the header. One table
+// per heads-per-warp tier, indexed by (heads per warp - 1, Values - 1).
+template <int HeadsPerWarp>
 constexpr PrefillSplitLauncher kPrefillSplitLaunchers[] = {
-    launch_attention_prefill_split<1>, launch_attention_prefill_split<2>,
-    launch_attention_prefill_split<3>, launch_attention_prefill_split<4>,
-    launch_attention_prefill_split<5>, launch_attention_prefill_split<6>,
-    launch_attention_prefill_split<7>, launch_attention_prefill_split<8>,
+    launch_attention_prefill_split<1, HeadsPerWarp>,
+    launch_attention_prefill_split<2, HeadsPerWarp>,
+    launch_attention_prefill_split<3, HeadsPerWarp>,
+    launch_attention_prefill_split<4, HeadsPerWarp>,
+    launch_attention_prefill_split<5, HeadsPerWarp>,
+    launch_attention_prefill_split<6, HeadsPerWarp>,
+    launch_attention_prefill_split<7, HeadsPerWarp>,
+    launch_attention_prefill_split<8, HeadsPerWarp>,
 };
+constexpr const PrefillSplitLauncher* kPrefillSplitTierLaunchers[] = {
+    kPrefillSplitLaunchers<1>, kPrefillSplitLaunchers<2>};
 constexpr AttentionBatchLauncher kBatchLaunchers[] = {
     launch_attention_batch<1>, launch_attention_batch<2>,
     launch_attention_batch<3>, launch_attention_batch<4>,
@@ -1184,15 +1247,18 @@ Status attention_prefill_split(const float* q, const float* k, const float* v,
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
     const int values = head_dim / 32;
-    if (!supports_values(values, kPrefillSplitLaunchers)) return Status::Unsupported;
+    // A kv group of an even number of q-heads runs as head pairs, so each K/V
+    // load serves two heads; an odd group keeps one head per warp.
+    const int heads_per_warp = (heads / kv_heads) % 2 == 0 ? 2 : 1;
+    if (!supports_values(values, kPrefillSplitLaunchers<2>)) return Status::Unsupported;
     const long long split_warps =
-        static_cast<long long>((q_len + kPrefillRows - 1) / kPrefillRows) * heads *
-        splits;
+        static_cast<long long>((q_len + kPrefillRows - 1) / kPrefillRows) *
+        (heads / heads_per_warp) * splits;
     const long long combine_warps = static_cast<long long>(q_len) * heads;
     if (split_warps > 0x7fffffffLL || combine_warps > 0x7fffffffLL) {
         return Status::Error;
     }
-    kPrefillSplitLaunchers[values - 1](
+    kPrefillSplitTierLaunchers[heads_per_warp - 1][values - 1](
         q, k, v, q_len, kv_len, heads, kv_heads, splits, partials, out,
         prefill_block_count(static_cast<int>(split_warps)),
         prefill_block_count(static_cast<int>(combine_warps)));

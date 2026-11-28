@@ -25,7 +25,7 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
 // Prefill key-split rung: at the deep prefill rows the tiled kernel's grid
 // (one warp per two query rows and head) is too small to fill the device, so
 // each tile's key range is cut into `splits` contiguous chunks, one warp per
-// (tile, head, split). Splitting adds warps without adding K/V traffic: the
+// (tile, head group, split). Splitting adds warps without adding K/V traffic: the
 // tile's range is still read once per head, only across `splits` warps. Each
 // split warp runs the tile's own per-row dot / online-softmax order over its
 // chunk, every row whose causal bound ends before the chunk keeps the empty
@@ -89,9 +89,10 @@ constexpr std::size_t attention_prefill_split_scratch(int q_len, int heads,
 
 // Prefill key-split attention: the tiled kernel's query tile and head with the
 // tile's key range cut into `splits` contiguous chunks, one warp per
-// (tile, head, split). Each warp writes the per-row online-softmax partials
-// attention_prefill_split_scratch sizes, then one combine pass folds each row's
-// splits in fixed 0..splits-1 order. `splits == 1` reproduces the tiled kernel
+// (tile, head pair, split) when the kv group has an even number of q-heads, else
+// per (tile, head, split). A head pair shares each K/V load. Each warp writes the
+// per-row online-softmax partials attention_prefill_split_scratch sizes, then one
+// combine pass folds each row's splits in fixed 0..splits-1 order. `splits == 1` reproduces the tiled kernel
 // bitwise (one chunk covers the whole range and the combine's single weight is
 // exactly 1). `partials` is caller scratch; k and v must be 16-byte aligned for
 // the float4 span layout. Synchronous.
