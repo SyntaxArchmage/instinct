@@ -33,6 +33,27 @@ __device__ __forceinline__ float warp_sum(float value) {
     return value;
 }
 
+// One halving step of a 32-value reduce-scatter; every lane of the warp must
+// call it with Half = 16, 8, 4, 2, 1 in turn. Lane L keeps the half of `values`
+// whose index bit (log2 Half) equals its own lane bit, adds the partner's copy
+// of that half, and gives the other half away. Each value keeps the pairwise
+// tree of warp_sum, so the lane that ends with values[0] holds the same bits as
+// warp_sum would return for lane `lane` value. Indices are compile-time; only
+// the select depends on the lane.
+template <int Half>
+__device__ __forceinline__ void warp_reduce_scatter_step(float (&values)[32],
+                                                        unsigned lane) {
+    const bool upper = (lane & Half) != 0;
+#pragma unroll
+    for (int i = 0; i < Half; ++i) {
+        const float low = values[i];
+        const float high = values[i + Half];
+        const float send = upper ? low : high;
+        const float keep = upper ? high : low;
+        values[i] = keep + __shfl_xor_sync(0xFFFFFFFFu, send, Half);
+    }
+}
+
 // Max across a warp; every lane of the warp must call it.
 __device__ __forceinline__ float warp_max(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) {

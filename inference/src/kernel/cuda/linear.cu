@@ -130,6 +130,29 @@ __device__ __forceinline__ void write_tile(const float (&sums)[Rows][Tokens], in
         }
         return;
     }
+    if constexpr (kValues == 32) {
+        // A full warp tile reduce-scatters instead: five halving steps leave
+        // lane v with value v's total, which is 31 shuffles per tile rather than
+        // one warp_sum (five shuffles) per value, and needs no staging row.
+        float values[kValues];
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) values[r + Rows * t] = sums[r][t];
+        }
+        warp_reduce_scatter_step<16>(values, lane);
+        warp_reduce_scatter_step<8>(values, lane);
+        warp_reduce_scatter_step<4>(values, lane);
+        warp_reduce_scatter_step<2>(values, lane);
+        warp_reduce_scatter_step<1>(values, lane);
+        const int row = o + lane % Rows;
+        if (row < out_dim) {
+            const std::size_t index =
+                static_cast<std::size_t>(first + lane / Rows) * out_dim + row;
+            store_epilogue(values[0], index, row, epilogue, y);
+        }
+        return;
+    }
     __shared__ float staged[kMaxWarps][kValues];
     const int warp = static_cast<int>(threadIdx.x) >> 5;
 #pragma unroll
