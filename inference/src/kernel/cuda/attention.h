@@ -41,11 +41,11 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
 // prefill, the whole split window ends ~39 s in, and the deepest 7 chunks run
 // unsplit as the ~2 s cool tail before the 32K decode.
 constexpr int kAttentionPrefillSplitMinKeys = 256;
-// The bucket's upper bound: a 32K prompt's chunks in [16384, 32000) keys are
-// the last split work, and the 4-way split measures 0.77x the unsplit tiled row
-// at these deepest rows too, leaving the 7 deepest chunks on the unsplit
-// kernel.
-constexpr int kAttentionPrefillSplitMaxKeys = 32000;
+// The bucket's inclusive upper bound: a 32K prompt's chunks up to 32768 keys
+// are the last split work. The deep split measures about 0.6x the unsplit tiled
+// row at 32000 keys (8.5 ms vs 14.8 ms), so the deepest chunks stay on the split
+// rather than the unsplit kernel.
+constexpr int kAttentionPrefillSplitMaxKeys = 32768;
 constexpr int kAttentionPrefillSplits = 4;
 // The deep rows (keys from kAttentionPrefillDeepKeys up) take 9 splits: more
 // key partitions shorten each split's serial walk and raise the warp count per
@@ -70,7 +70,7 @@ constexpr int kPrefillTileMinWarps = 768;
 constexpr int attention_prefill_splits(int q_len, int kv_len, int heads) {
     if (q_len <= 1 || q_len > kAttentionPrefillSplitMaxRows ||
         kv_len < kAttentionPrefillSplitMinKeys ||
-        kv_len >= kAttentionPrefillSplitMaxKeys) {
+        kv_len > kAttentionPrefillSplitMaxKeys) {
         return 0;
     }
     const long long tiled_warps =
