@@ -434,7 +434,9 @@ __device__ __forceinline__ void attend_tile_key(
 // of the head group's states, so the group shares one K/V load. Each head's two
 // row dots are reduced in one paired butterfly, and every head's pair is reduced
 // before any update, so the heads' shuffle chains issue together.
-template <int Values, int Rows, int HeadsPerWarp>
+// Interior keys (j <= base_keys in a full tile) are causal-valid for every row,
+// so the Interior instantiation drops the row and causal predicates.
+template <int Values, int Rows, int HeadsPerWarp, bool Interior>
 __device__ __forceinline__ void attend_split_key(
     const float (&q_values)[HeadsPerWarp][Rows][Values],
     const float (&current_k)[Values], const float (&current_v)[Values], int j,
@@ -447,7 +449,7 @@ __device__ __forceinline__ void attend_split_key(
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
             scores[hh][r] = 0.0f;
-            if (r < rows) {
+            if (Interior || r < rows) {
 #pragma unroll
                 for (int i = 0; i < Values; ++i) {
                     scores[hh][r] += q_values[hh][r][i] * current_k[i];
@@ -463,7 +465,7 @@ __device__ __forceinline__ void attend_split_key(
     for (int hh = 0; hh < HeadsPerWarp; ++hh) {
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
-            if (r < rows && j <= base_keys + r) {
+            if (Interior || (r < rows && j <= base_keys + r)) {
                 softmax_update<Values, true>(scores[hh][r], current_v, acc[hh][r],
                                              running_max[hh][r], running_sum[hh][r]);
             }
@@ -674,16 +676,23 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
             vp += span;
             load_span_ptr<Values, kWide>(kp, next_k);
             load_span_ptr<Values, kWide>(vp, next_v);
-            attend_split_key<Values, Rows, HeadsPerWarp>(
-                q_values, current_k, current_v, j, base_keys, rows, acc, running_max,
-                running_sum);
+            // Full tiles run the unguarded body for keys every row can see.
+            if (rows == Rows && j <= base_keys) {
+                attend_split_key<Values, Rows, HeadsPerWarp, true>(
+                    q_values, current_k, current_v, j, base_keys, rows, acc,
+                    running_max, running_sum);
+            } else {
+                attend_split_key<Values, Rows, HeadsPerWarp, false>(
+                    q_values, current_k, current_v, j, base_keys, rows, acc,
+                    running_max, running_sum);
+            }
 #pragma unroll
             for (int i = 0; i < Values; ++i) {
                 current_k[i] = next_k[i];
                 current_v[i] = next_v[i];
             }
         }
-        attend_split_key<Values, Rows, HeadsPerWarp>(
+        attend_split_key<Values, Rows, HeadsPerWarp, false>(
             q_values, current_k, current_v, end - 1, base_keys, rows, acc, running_max,
             running_sum);
     }
