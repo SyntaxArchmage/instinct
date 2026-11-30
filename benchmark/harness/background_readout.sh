@@ -72,12 +72,22 @@ for rep in $(seq 1 "$REPS"); do
   for mode in $MODES; do
     tag="$mode-$rep"
     log="$OUT/server-$tag.log"
+    # A run is only valid if the server it measures is the one started here:
+    # refuse to start while the port still answers, and fail on a bind error.
+    if curl -s -m 2 "http://127.0.0.1:$PORT/model" >/dev/null 2>&1; then
+      echo "port $PORT is already serving; stop that server before $tag" >&2
+      exit 1
+    fi
     CUDA_VISIBLE_DEVICES="$GPU" setsid nohup "$SERVER" --model "$MODEL" \
       --backend cuda --port "$PORT" --serve-mode "$mode" \
       --max-concurrency "$MAX_CONCURRENCY" --max-queued "$MAX_QUEUED" \
       "${EXTRA[@]}" > "$log" 2>&1 < /dev/null &
     ready=0
     for _ in $(seq 1 180); do
+      if grep -q "Address already in use" "$log" 2>/dev/null; then
+        echo "server for $tag could not bind the port; see $log" >&2
+        exit 1
+      fi
       if curl -s -m 2 "http://127.0.0.1:$PORT/model" >/dev/null 2>&1; then
         ready=1; break
       fi
@@ -90,10 +100,18 @@ for rep in $(seq 1 "$REPS"); do
     python3 "$HERE/background_trace.py" replay --trace "$TRACE" \
       --server "http://127.0.0.1:$PORT" --concurrency "$CONCURRENCY" \
       --out "$OUT/run-$tag.json" > "$OUT/summary-$tag.json"
-    # setsid forks, so stop the server by what is listening on the port.
-    pid="$(pgrep -f -- "--port $PORT " | head -n 1 || true)"
+    # setsid forks: stop the server listening on this port, then wait until the
+    # port really answers nothing before the next run can start.
+    pid="$(pgrep -n -f -- "--port $PORT " || true)"
     [ -n "$pid" ] && kill "$pid"
-    sleep 3
+    for _ in $(seq 1 60); do
+      curl -s -m 1 "http://127.0.0.1:$PORT/model" >/dev/null 2>&1 || break
+      sleep 1
+    done
+    if curl -s -m 1 "http://127.0.0.1:$PORT/model" >/dev/null 2>&1; then
+      echo "port $PORT still serving after stopping $tag" >&2
+      exit 1
+    fi
   done
 done
 
