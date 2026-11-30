@@ -134,6 +134,40 @@ def report(root: Path, csv_path: Path, readme: Path) -> str:
     return table
 
 
+def _improved(base: list[float], cand: list[float]) -> bool:
+    """Every candidate run is above every baseline run: a range that does not overlap."""
+    return min(cand) > max(base)
+
+
+def _regressed(base: list[float], cand: list[float]) -> bool:
+    return max(cand) < min(base)
+
+
+def classify_gain(default_base: list[float], default_cand: list[float],
+                  focus_base: list[float], focus_cand: list[float]) -> str:
+    """Where a change belongs, from tokens/s runs on both serving paths.
+
+    - inconclusive: a side has fewer than two runs, so no range exists.
+    - discard: the focus (background) path does not improve beyond noise.
+    - specialized: the focus path improves and the default path regresses, so
+      the change is gated behind the background mode.
+    - common: the focus path improves and the default path does not regress,
+      so the change belongs on the shared path.
+    """
+    if min(len(default_base), len(default_cand),
+           len(focus_base), len(focus_cand)) < 2:
+        return "inconclusive"
+    if not _improved(focus_base, focus_cand):
+        return "discard"
+    if _regressed(default_base, default_cand):
+        return "specialized"
+    return "common"
+
+
+def _parse_runs(text: str) -> list[float]:
+    return [float(part) for part in text.split(",") if part.strip()]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -141,7 +175,16 @@ def main(argv: list[str] | None = None) -> int:
     rep.add_argument("--root", type=Path, required=True)
     rep.add_argument("--csv", type=Path, required=True)
     rep.add_argument("--readme", type=Path, required=True)
+    cls = sub.add_parser("classify")
+    cls.add_argument("--default-base", required=True, help="tokens/s runs, comma-separated")
+    cls.add_argument("--default-cand", required=True)
+    cls.add_argument("--focus-base", required=True)
+    cls.add_argument("--focus-cand", required=True)
     args = parser.parse_args(argv)
+    if args.command == "classify":
+        print(classify_gain(_parse_runs(args.default_base), _parse_runs(args.default_cand),
+                            _parse_runs(args.focus_base), _parse_runs(args.focus_cand)))
+        return 0
     sys.stdout.write(report(args.root, args.csv, args.readme))
     return 0
 

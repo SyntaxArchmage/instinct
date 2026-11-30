@@ -127,5 +127,37 @@ class ReportTest(unittest.TestCase):
         self.assertTrue(text.endswith("outro\n"))
 
 
+class ClassifyGainTest(unittest.TestCase):
+    """Where a change belongs: the shared path, the background branch, or nowhere."""
+
+    def test_single_runs_are_inconclusive(self):
+        self.assertEqual(rr.classify_gain([77.0], [79.0, 79.2],
+                                          [78.0, 78.2], [80.0, 80.4]), "inconclusive")
+
+    def test_no_focus_improvement_is_discarded(self):
+        # Focus ranges overlap: noise, not a gain.
+        self.assertEqual(rr.classify_gain([77.0, 77.5], [77.2, 77.6],
+                                          [79.0, 79.5], [79.2, 79.8]), "discard")
+
+    def test_focus_gain_with_neutral_default_is_common(self):
+        self.assertEqual(rr.classify_gain([77.0, 77.5], [77.2, 77.6],
+                                          [79.0, 79.5], [80.5, 81.0]), "common")
+
+    def test_focus_gain_with_default_regression_is_specialized(self):
+        # Default candidate max (75.0) is below default baseline min (77.0).
+        self.assertEqual(rr.classify_gain([77.0, 77.5], [74.8, 75.0],
+                                          [79.0, 79.5], [80.5, 81.0]), "specialized")
+
+    def test_cli_prints_the_class(self):
+        import io
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rr.main(["classify", "--default-base", "77.0,77.5",
+                     "--default-cand", "77.2,77.6", "--focus-base", "79.0,79.5",
+                     "--focus-cand", "80.5,81.0"])
+        self.assertEqual(out.getvalue().strip(), "common")
+
+
 if __name__ == "__main__":
     unittest.main()
