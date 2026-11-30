@@ -100,10 +100,13 @@ for rep in $(seq 1 "$REPS"); do
     python3 "$HERE/background_trace.py" replay --trace "$TRACE" \
       --server "http://127.0.0.1:$PORT" --concurrency "$CONCURRENCY" \
       --out "$OUT/run-$tag.json" > "$OUT/summary-$tag.json"
-    # setsid forks: stop the server listening on this port, then wait until the
-    # port really answers nothing before the next run can start.
-    pid="$(pgrep -n -f -- "--port $PORT " || true)"
-    [ -n "$pid" ] && kill "$pid"
+    # setsid forks, and a command-line match would also hit this script, so stop
+    # the process that is actually listening on the port, then wait until the
+    # port answers nothing before the next run can start.
+    pid="$(ss -ltnpH "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | head -n 1 | cut -d= -f2 || true)"
+    if [ -n "$pid" ]; then
+      kill "$pid" 2>/dev/null || true
+    fi
     for _ in $(seq 1 60); do
       curl -s -m 1 "http://127.0.0.1:$PORT/model" >/dev/null 2>&1 || break
       sleep 1
