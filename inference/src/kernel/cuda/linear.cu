@@ -1219,6 +1219,50 @@ void launch_segment(const void* weight, const float* chunk_x, const int8_t* q8_v
     }
 }
 
+// One remainder launch of `remainder` tokens (1..7) at a compile-time width.
+// Width 1 is the B=1 decode shape and always runs one row per warp.
+template <typename Unit, int Rows>
+void launch_tail(int remainder, const void* weight, const float* chunk_x, int done,
+                 int out_dim, int in_dim, EpilogueArgs epilogue, float* y) {
+    switch (remainder) {
+        case 1:
+            launch_segment<Unit, 1>(weight, chunk_x, q8_workspace.values,
+                                    q8_workspace.scales, done, remainder, out_dim,
+                                    in_dim, epilogue, y);
+            break;
+        case 2:
+            launch_segment<Unit, 2, Rows>(weight, chunk_x, q8_workspace.values,
+                                          q8_workspace.scales, done, remainder, out_dim,
+                                          in_dim, epilogue, y);
+            break;
+        case 3:
+            launch_segment<Unit, 3, Rows>(weight, chunk_x, q8_workspace.values,
+                                          q8_workspace.scales, done, remainder, out_dim,
+                                          in_dim, epilogue, y);
+            break;
+        case 4:
+            launch_segment<Unit, 4, Rows>(weight, chunk_x, q8_workspace.values,
+                                          q8_workspace.scales, done, remainder, out_dim,
+                                          in_dim, epilogue, y);
+            break;
+        case 5:
+            launch_segment<Unit, 5, Rows>(weight, chunk_x, q8_workspace.values,
+                                          q8_workspace.scales, done, remainder, out_dim,
+                                          in_dim, epilogue, y);
+            break;
+        case 6:
+            launch_segment<Unit, 6, Rows>(weight, chunk_x, q8_workspace.values,
+                                          q8_workspace.scales, done, remainder, out_dim,
+                                          in_dim, epilogue, y);
+            break;
+        default:
+            launch_segment<Unit, 7, Rows>(weight, chunk_x, q8_workspace.values,
+                                          q8_workspace.scales, done, remainder, out_dim,
+                                          in_dim, epilogue, y);
+            break;
+    }
+}
+
 template <typename Unit>
 bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int in_dim,
                  EpilogueArgs epilogue, float* y, bool reuse_prepared = false) {
@@ -1265,6 +1309,9 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
         constexpr int kFullRows =
             (kQ4Dp4a<Unit> || kTokensPerWarp <= Unit::kLaneMaxTokens) ? kRowsPerWarp
                                                                       : 1;
+        // Remainders 2..7 on the Q4 dp4a units share the full tile's rows; width 1
+        // is the B=1 decode shape and keeps one row per warp.
+        constexpr int kTailRows = kQ4Dp4a<Unit> ? kRowsPerWarp : 1;
         if (full > 0) {
             if (kFullRows > 1 && full_tile_rows(out_dim) == 1) {
                 launch_segment<Unit, kTokensPerWarp, 1>(
@@ -1276,54 +1323,18 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
                     q8_base, full, out_dim, in_dim, chunk_args, chunk_y);
             }
         }
-        // One compile-time width per remainder: each weight row is read once
-        // and the tile needs no runtime token guard.
+        // The remainder runs one compile-time width per call, so each weight row
+        // is read once. Q4 remainders reuse the full tile's rows under the same
+        // occupancy gate; the one-row fallback is the bitwise reference.
         if (remainder > 0) {
             const int tail_done = q8_base + full;
             float* tail_y = chunk_y + static_cast<std::size_t>(full) * out_dim;
-            switch (remainder) {
-                case 1:
-                    launch_segment<Unit, 1>(
-                        weight, chunk_x, q8_workspace.values,
-                        q8_workspace.scales, tail_done, remainder, out_dim,
-                        in_dim, tail_args, tail_y);
-                    break;
-                case 2:
-                    launch_segment<Unit, 2>(
-                        weight, chunk_x, q8_workspace.values,
-                        q8_workspace.scales, tail_done, remainder, out_dim,
-                        in_dim, tail_args, tail_y);
-                    break;
-                case 3:
-                    launch_segment<Unit, 3>(
-                        weight, chunk_x, q8_workspace.values,
-                        q8_workspace.scales, tail_done, remainder, out_dim,
-                        in_dim, tail_args, tail_y);
-                    break;
-                case 4:
-                    launch_segment<Unit, 4>(
-                        weight, chunk_x, q8_workspace.values,
-                        q8_workspace.scales, tail_done, remainder, out_dim,
-                        in_dim, tail_args, tail_y);
-                    break;
-                case 5:
-                    launch_segment<Unit, 5>(
-                        weight, chunk_x, q8_workspace.values,
-                        q8_workspace.scales, tail_done, remainder, out_dim,
-                        in_dim, tail_args, tail_y);
-                    break;
-                case 6:
-                    launch_segment<Unit, 6>(
-                        weight, chunk_x, q8_workspace.values,
-                        q8_workspace.scales, tail_done, remainder, out_dim,
-                        in_dim, tail_args, tail_y);
-                    break;
-                default:
-                    launch_segment<Unit, 7>(
-                        weight, chunk_x, q8_workspace.values,
-                        q8_workspace.scales, tail_done, remainder, out_dim,
-                        in_dim, tail_args, tail_y);
-                    break;
+            if (kTailRows > 1 && full_tile_rows(out_dim) > 1) {
+                launch_tail<Unit, kTailRows>(remainder, weight, chunk_x, tail_done,
+                                             out_dim, in_dim, tail_args, tail_y);
+            } else {
+                launch_tail<Unit, 1>(remainder, weight, chunk_x, tail_done, out_dim,
+                                     in_dim, tail_args, tail_y);
             }
         }
         if (cudaGetLastError() != cudaSuccess) return false;
