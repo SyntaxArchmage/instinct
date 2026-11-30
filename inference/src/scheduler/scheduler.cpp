@@ -10,9 +10,25 @@ using detail::refuse;
 using detail::require;
 }  // namespace
 
+bool parse_serve_mode(std::string_view text, ServeMode* out) {
+    if (text == "foreground") {
+        *out = ServeMode::Foreground;
+        return true;
+    }
+    if (text == "background") {
+        *out = ServeMode::Background;
+        return true;
+    }
+    return false;
+}
+
 Scheduler::Scheduler(BlockManager* manager, int prefill_chunk,
-                     AdmissionLimits limits)
-    : manager_(manager), prefill_chunk_(prefill_chunk), limits_(limits) {
+                     AdmissionLimits limits, ServeMode mode,
+                     int background_prefill_chunk)
+    : manager_(manager), prefill_chunk_(prefill_chunk), limits_(limits),
+      mode_(mode), background_prefill_chunk_(background_prefill_chunk) {
+    require(background_prefill_chunk > 0,
+            "scheduler: background_prefill_chunk must be positive");
     require(manager != nullptr, "scheduler: Scheduler needs a manager");
     require(prefill_chunk > 0, "scheduler: prefill_chunk must be positive");
     // The cap bounds the vector, so reserving it once keeps every later submit
@@ -55,8 +71,12 @@ std::optional<WorkItem> Scheduler::work_for(Sequence& sequence) {
     item.sequence_id = sequence.id();
     const int fed = sequence.prompt_fed();
     if (fed < sequence.prompt_length()) {
+        const int remaining = sequence.prompt_length() - fed;
+        const int chunk = mode_ == ServeMode::Background
+                              ? std::min(remaining, background_prefill_chunk_)
+                              : std::min(remaining, prefill_chunk_);
         item.kind = WorkItem::Kind::Prefill;
-        item.tokens = std::min(sequence.prompt_length() - fed, prefill_chunk_);
+        item.tokens = chunk;
         item.prompt_offset = fed;
         return item;
     }

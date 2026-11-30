@@ -4,6 +4,7 @@
 #include "scheduler/sequence.h"
 
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace instinct::scheduler {
@@ -42,6 +43,16 @@ struct AdmissionRequest {
     int context_length = 0;
 };
 
+// Which serving path the executor runs. Foreground is the default serving
+// policy; background is the throughput-first path for unattended work. This
+// step only carries the choice: both values run the same policy until later
+// steps diverge them one measured change at a time.
+enum class ServeMode { Foreground, Background };
+
+// Parses "foreground" or "background". Returns false, leaving *out unchanged,
+// for any other text.
+bool parse_serve_mode(std::string_view text, ServeMode* out);
+
 // Admission, selection and completion for several sequences sharing one block
 // pool. Selection is round-robin over whatever is runnable, so one long prompt
 // cannot hold the executor while short requests wait -- that interleaving is
@@ -62,9 +73,14 @@ struct AdmissionRequest {
 // class.
 class Scheduler {
 public:
-    // `prefill_chunk` caps how many prompt tokens one step feeds.
+    // `prefill_chunk` caps how many prompt tokens one step feeds. `mode`
+    // selects the serving path; it defaults to the foreground policy.
     Scheduler(BlockManager* manager, int prefill_chunk,
-              AdmissionLimits limits = {});
+              AdmissionLimits limits = {},
+              ServeMode mode = ServeMode::Foreground,
+              int background_prefill_chunk = 1024);
+
+    ServeMode mode() const { return mode_; }
 
     // Tries to admit a request. Returns its id, or nullopt with `error` set
     // and nothing allocated. A request whose prompt is already in KV carries
@@ -124,6 +140,8 @@ private:
     BlockManager* manager_;
     int prefill_chunk_;
     AdmissionLimits limits_;
+    ServeMode mode_;
+    int background_prefill_chunk_;
     std::vector<Sequence> sequences_;
     int next_id_ = 0;
     // Selection cursor: the index to look at first, so successive steps visit
