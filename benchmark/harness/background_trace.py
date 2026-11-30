@@ -182,6 +182,56 @@ def replay(trace: list[TraceRequest], server: str, concurrency: int,
     return [row for row in rows if row is not None]
 
 
+def mode_of(summary_name: str) -> str:
+    """`summary-background-2.json` -> `background`: the mode is everything
+    between the `summary-` prefix and the repetition suffix."""
+    stem = Path(summary_name).stem.removeprefix("summary-")
+    return stem.rsplit("-", 1)[0]
+
+
+def compare(runs_by_mode: dict[str, list[dict]]) -> list[dict]:
+    """One row per mode: mean tokens/s with its min/max across repetitions, and
+    the means of makespan and p50 completion."""
+    rows = []
+    for mode, runs in runs_by_mode.items():
+        if not runs:
+            raise ValueError(f"mode {mode!r} has no runs")
+        tps = [run["tokens_per_s"] for run in runs]
+        rows.append({
+            "mode": mode,
+            "runs": len(runs),
+            "tokens_per_s_mean": sum(tps) / len(tps),
+            "tokens_per_s_min": min(tps),
+            "tokens_per_s_max": max(tps),
+            "makespan_s_mean": sum(run["makespan_s"] for run in runs) / len(runs),
+            "completion_p50_s_mean": sum(run["completion_p50_s"] for run in runs) / len(runs),
+        })
+    return rows
+
+
+def format_table(rows: list[dict]) -> str:
+    header = (f"{'mode':<14}{'runs':>5}{'tokens/s':>11}{'min':>9}{'max':>9}"
+              f"{'makespan s':>12}{'p50 s':>9}")
+    lines = [header]
+    for row in rows:
+        lines.append(
+            f"{row['mode']:<14}{row['runs']:>5}"
+            f"{row['tokens_per_s_mean']:>11.2f}{row['tokens_per_s_min']:>9.2f}"
+            f"{row['tokens_per_s_max']:>9.2f}{row['makespan_s_mean']:>12.2f}"
+            f"{row['completion_p50_s_mean']:>9.2f}")
+    return "\n".join(lines) + "\n"
+
+
+def load_runs_by_mode(directory: Path) -> dict[str, list[dict]]:
+    """Group `summary-<mode>-<rep>.json` files in `directory` by mode."""
+    runs: dict[str, list[dict]] = {}
+    for path in sorted(directory.glob("summary-*.json")):
+        runs.setdefault(mode_of(path.name), []).append(json.loads(path.read_text()))
+    if not runs:
+        raise ValueError(f"no summary-*.json files in {directory}")
+    return runs
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -202,6 +252,9 @@ def main(argv: list[str] | None = None) -> int:
     summ = sub.add_parser("summarize")
     summ.add_argument("--run", type=Path, required=True)
 
+    comp = sub.add_parser("compare")
+    comp.add_argument("--dir", type=Path, required=True)
+
     args = parser.parse_args(argv)
     if args.command == "generate":
         trace = generate_trace(args.count, args.seed, args.arrival, args.rate)
@@ -212,6 +265,9 @@ def main(argv: list[str] | None = None) -> int:
         rows = replay(trace, args.server.rstrip("/"), args.concurrency)
         args.out.write_text(json.dumps(rows, indent=2) + "\n")
         print(json.dumps(summarize(rows), indent=2))
+        return 0
+    if args.command == "compare":
+        sys.stdout.write(format_table(compare(load_runs_by_mode(args.dir))))
         return 0
     rows = json.loads(args.run.read_text())
     print(json.dumps(summarize(rows), indent=2))

@@ -4,21 +4,21 @@
 # For each mode and repetition: start instinct-server with --serve-mode <mode>
 # on a chosen GPU, wait until it answers /model, replay the same trace with
 # background_trace.py, stop that server by its port, and write one summary per
-# run. The trace is generated once, so every run sees identical requests.
+# run. The trace is generated once, so every run sees identical requests. The
+# table at the end comes from `background_trace.py compare`.
 #
 #   benchmark/harness/background_readout.sh \
 #     --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
 #     --server build-serve-mode/inference/instinct-server \
-#     --gpu 1 --port 18080 --out var/readout/bg-matrix-s1-n16 \
-#     --modes "foreground background" --reps 3 \
-#     --count 16 --seed 1 --arrival burst --concurrency 16 \
-#     --max-concurrency 8 --max-queued 32
+#     --gpu 1 --port 18080 --out var/readout/bg-n16-s1-burst \
+#     --scenario bg-n16-burst --reps 3
 #
-# Extra server flags (e.g. --background-prefill-chunk 4096) go after `--`.
+# --scenario sets the workload and client concurrency; any explicit flag after
+# it overrides that value. Extra server flags (e.g. --background-prefill-chunk
+# 4096) go after `--`. See background-readout.md for the scenario matrix.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="$(cd "$HERE/../.." && pwd)"
 
 MODEL=""; SERVER=""; GPU=1; PORT=18080; OUT=""
 MODES="foreground background"; REPS=3
@@ -26,8 +26,19 @@ COUNT=16; SEED=1; ARRIVAL=burst; RATE=0; CONCURRENCY=16
 MAX_CONCURRENCY=8; MAX_QUEUED=32
 EXTRA=()
 
+apply_scenario() {
+  case "$1" in
+    bg-n16-burst)   COUNT=16;  ARRIVAL=burst;   RATE=0;   CONCURRENCY=16;  MAX_QUEUED=32 ;;
+    bg-n64-burst)   COUNT=64;  ARRIVAL=burst;   RATE=0;   CONCURRENCY=64;  MAX_QUEUED=128 ;;
+    bg-n256-burst)  COUNT=256; ARRIVAL=burst;   RATE=0;   CONCURRENCY=256; MAX_QUEUED=512 ;;
+    bg-n64-poisson) COUNT=64;  ARRIVAL=poisson; RATE=2.0; CONCURRENCY=64;  MAX_QUEUED=128 ;;
+    *) echo "unknown scenario: $1" >&2; exit 2 ;;
+  esac
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
+    --scenario) apply_scenario "$2"; shift 2 ;;
     --model) MODEL="$2"; shift 2 ;;
     --server) SERVER="$2"; shift 2 ;;
     --gpu) GPU="$2"; shift 2 ;;
@@ -48,7 +59,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$MODEL" ] || [ -z "$SERVER" ] || [ -z "$OUT" ]; then
-  echo "usage: --model GGUF --server BIN --out DIR [options]" >&2
+  echo "usage: --model GGUF --server BIN --out DIR [--scenario NAME] [options]" >&2
   exit 2
 fi
 mkdir -p "$OUT"
@@ -86,19 +97,4 @@ for rep in $(seq 1 "$REPS"); do
   done
 done
 
-python3 - "$OUT" <<'PY'
-import json, pathlib, statistics, sys
-out = pathlib.Path(sys.argv[1])
-rows = {}
-for path in sorted(out.glob("summary-*.json")):
-    mode = path.stem.removeprefix("summary-").rsplit("-", 1)[0]
-    rows.setdefault(mode, []).append(json.loads(path.read_text()))
-print(f"{'mode':<14}{'tokens/s (mean)':>18}{'range':>16}{'makespan s':>13}{'p50 s':>9}{'runs':>6}")
-for mode, runs in rows.items():
-    tps = [r["tokens_per_s"] for r in runs]
-    print(f"{mode:<14}{statistics.mean(tps):>18.2f}"
-          f"{min(tps):>9.2f}-{max(tps):<6.2f}"
-          f"{statistics.mean(r['makespan_s'] for r in runs):>13.2f}"
-          f"{statistics.mean(r['completion_p50_s'] for r in runs):>9.2f}"
-          f"{len(runs):>6}")
-PY
+python3 "$HERE/background_trace.py" compare --dir "$OUT" | tee "$OUT/table.txt"

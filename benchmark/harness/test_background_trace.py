@@ -104,5 +104,66 @@ class PromptIdentityTest(unittest.TestCase):
         self.assertNotEqual(first, second)
 
 
+class CompareTest(unittest.TestCase):
+    def test_mode_is_everything_before_the_repetition(self):
+        self.assertEqual(bt.mode_of("summary-foreground-2.json"), "foreground")
+        self.assertEqual(bt.mode_of("summary-background-1.json"), "background")
+        self.assertEqual(bt.mode_of("summary-background-c4096-3.json"),
+                         "background-c4096")
+
+    def test_compare_aggregates_each_mode(self):
+        runs = {
+            "background": [
+                {"tokens_per_s": 79.0, "makespan_s": 51.0, "completion_p50_s": 33.0},
+                {"tokens_per_s": 80.0, "makespan_s": 50.0, "completion_p50_s": 31.0},
+            ],
+        }
+        (row,) = bt.compare(runs)
+        self.assertEqual(row["mode"], "background")
+        self.assertEqual(row["runs"], 2)
+        self.assertAlmostEqual(row["tokens_per_s_mean"], 79.5)
+        self.assertEqual(row["tokens_per_s_min"], 79.0)
+        self.assertEqual(row["tokens_per_s_max"], 80.0)
+        self.assertAlmostEqual(row["makespan_s_mean"], 50.5)
+        self.assertAlmostEqual(row["completion_p50_s_mean"], 32.0)
+
+    def test_empty_mode_is_an_error(self):
+        with self.assertRaises(ValueError):
+            bt.compare({"foreground": []})
+
+    def test_table_has_a_header_and_one_line_per_mode(self):
+        rows = bt.compare({
+            "foreground": [{"tokens_per_s": 77.0, "makespan_s": 52.0,
+                            "completion_p50_s": 34.0}],
+            "background": [{"tokens_per_s": 79.0, "makespan_s": 51.0,
+                            "completion_p50_s": 33.0}],
+        })
+        lines = bt.format_table(rows).strip().split("\n")
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[0].startswith("mode"))
+        self.assertTrue(lines[1].startswith("foreground"))
+        self.assertTrue(lines[2].startswith("background"))
+
+    def test_loads_summaries_grouped_by_mode(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, tps in (("summary-foreground-1.json", 77.0),
+                              ("summary-foreground-2.json", 78.0),
+                              ("summary-background-1.json", 79.0)):
+                (root / name).write_text(json.dumps({
+                    "tokens_per_s": tps, "makespan_s": 52.0,
+                    "completion_p50_s": 34.0}))
+            runs = bt.load_runs_by_mode(root)
+        self.assertEqual({mode: len(items) for mode, items in runs.items()},
+                         {"foreground": 2, "background": 1})
+
+    def test_empty_directory_is_an_error(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                bt.load_runs_by_mode(Path(directory))
+
+
 if __name__ == "__main__":
     unittest.main()

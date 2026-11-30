@@ -43,15 +43,33 @@ Axes to sweep:
 A change is a win only if its tokens_per_s range does not overlap the
 baseline's across repetitions. Otherwise it is noise and is not committed.
 
+## Scenarios
+
+`--scenario` selects a preset of the matrix above; explicit flags after it
+override the preset. Each preset fixes count, arrival, rate, replay concurrency
+and the server's `--max-queued`:
+
+| scenario | count | arrival | rate | replay concurrency | max-queued |
+|---|---|---|---|---|---|
+| `bg-n16-burst` | 16 | burst | - | 16 | 32 |
+| `bg-n64-burst` | 64 | burst | - | 64 | 128 |
+| `bg-n256-burst` | 256 | burst | - | 256 | 512 |
+| `bg-n64-poisson` | 64 | poisson | 2.0 | 64 | 128 |
+
+`--max-concurrency` (the server's executor width) stays at 8 unless a run says
+otherwise, so every scenario is measured against the same executor.
+
 ## Running
 
     benchmark/harness/background_readout.sh \
       --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
       --server build-serve-mode/inference/instinct-server \
       --gpu 1 --port 18080 --out var/readout/bg-n16-s1-burst \
-      --modes "foreground background" --reps 3 \
-      --count 16 --seed 1 --arrival burst --concurrency 16 \
-      --max-concurrency 8 --max-queued 32
+      --scenario bg-n16-burst --modes "foreground background" --reps 3
+
+The runner writes each run's summary, the trace, and a comparison table to
+`<out>/table.txt`. To regenerate the table from existing summaries, run
+`background_trace.py compare --dir <out>`.
 
 `build-serve-mode` is a CUDA build configured with `-DINSTINCT_WITH_CUDA=ON
 -DCMAKE_CUDA_ARCHITECTURES=90`. Use a separate build directory rather than the
