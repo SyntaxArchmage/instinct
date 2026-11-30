@@ -82,6 +82,34 @@ prefill 382.6/257.6 t/s and decode 70.4/70.2 t/s. The old table's
 comparing it with instinct's decode rate is one reason the old 1.26× was not
 like-for-like.
 
+### Background serving
+
+`--serve-mode background` is the throughput-first serving path for unattended
+work; the default is `foreground`. Both run on the same fixed background
+trace, one server per mode, so the only difference is the serving path. The
+focus metrics are total output tokens per second and makespan (batch wall
+time); completion p50 and p99 are the fairness signals. Scenarios and the
+metric definitions are in
+[`benchmark/harness/background-readout.md`](benchmark/harness/background-readout.md).
+
+<!-- background-readout:begin -->
+| scenario | default tokens/s | background tokens/s | delta | range overlap | default makespan | background makespan | default p99 | background p99 |
+|---|---|---|---|---|---|---|---|---|
+| bg-n16-burst | 78.89 | 78.34 | -0.7% | n/a (1 run) | 51.44 s | 51.80 s | 51.44 s | 51.80 s |
+| bg-n256-burst | 91.85 | 95.20 | +3.6% | n/a (1 run) | 680.32 s | 656.40 s | 674.68 s | 650.76 s |
+| bg-n64-burst | 99.38 | 101.04 | +1.7% | n/a (1 run) | 158.82 s | 156.22 s | 158.82 s | 156.22 s |
+| bg-n64-poisson | 78.23 | 80.92 | +3.4% | n/a (1 run) | 167.26 s | 161.70 s | 167.26 s | 161.70 s |
+<!-- background-readout:end -->
+
+Regenerate the CSV and this table from a readout directory:
+
+```bash
+python3 benchmark/harness/readout_report.py report \
+  --root var/readout/bg-matrix-s1 \
+  --csv benchmark/readout/background.csv \
+  --readme README.md
+```
+
 ### Notes
 
 llama.cpp runs f16 KV while instinct runs f32 KV, so the long-context decode

@@ -1,0 +1,9 @@
+scenario,mode,rep,requests,output_tokens,tokens_per_s,makespan_s,completion_p50_s,completion_p99_s
+bg-n16-burst,background,1,16,4058,78.3371,51.8017,34.1848,51.8017
+bg-n16-burst,foreground,1,16,4058,78.8891,51.4393,35.1346,51.4393
+bg-n256-burst,background,1,256,62489,95.1995,656.4004,332.1679,650.7613
+bg-n256-burst,foreground,1,256,62489,91.8521,680.3218,343.1266,674.6793
+bg-n64-burst,background,1,64,15784,101.0359,156.2217,89.4947,156.2217
+bg-n64-burst,foreground,1,64,15784,99.3803,158.8242,90.6523,158.8242
+bg-n64-poisson,background,1,64,13085,80.9217,161.6995,91.2298,161.6995
+bg-n64-poisson,foreground,1,64,13085,78.2321,167.2588,94.8339,167.2588
