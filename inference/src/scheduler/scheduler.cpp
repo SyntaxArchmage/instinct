@@ -8,6 +8,10 @@ namespace instinct::scheduler {
 namespace {
 using detail::refuse;
 using detail::require;
+// Background serving feeds a prompt in larger chunks: fewer prefill steps means
+// fewer interruptions of the decode batch. Admission already reserved the whole
+// sequence, so a larger chunk claims no more KV than the foreground path does.
+constexpr int kBackgroundPrefillChunk = 1024;
 }  // namespace
 
 bool parse_serve_mode(std::string_view text, ServeMode* out) {
@@ -68,8 +72,12 @@ std::optional<WorkItem> Scheduler::work_for(Sequence& sequence) {
     item.sequence_id = sequence.id();
     const int fed = sequence.prompt_fed();
     if (fed < sequence.prompt_length()) {
+        const int remaining = sequence.prompt_length() - fed;
+        const int chunk = mode_ == ServeMode::Background
+                              ? std::min(remaining, kBackgroundPrefillChunk)
+                              : std::min(remaining, prefill_chunk_);
         item.kind = WorkItem::Kind::Prefill;
-        item.tokens = std::min(sequence.prompt_length() - fed, prefill_chunk_);
+        item.tokens = chunk;
         item.prompt_offset = fed;
         return item;
     }

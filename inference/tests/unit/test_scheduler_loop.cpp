@@ -375,6 +375,20 @@ void check_step_batch_prioritizes_prefill_and_batches_decode() {
     CHECK(group.empty());
 }
 
+// Background serving takes a prompt in one larger chunk: a 20-token prompt that
+// the foreground path would feed in 5 chunks of 4 is one prefill step here.
+void check_background_prefill_takes_larger_chunks() {
+    using instinct::scheduler::ServeMode;
+    BlockManager manager(4, 64);
+    Scheduler scheduler(&manager, 4, limits(4), ServeMode::Background);
+    const char* error = nullptr;
+    scheduler.submit({20, 0, 2, 64}, &error);
+    const std::vector<WorkItem> order = drain(scheduler);
+    CHECK(order.size() == 1 + 2);
+    CHECK(order[0].kind == WorkItem::Kind::Prefill);
+    CHECK(order[0].tokens == 20);
+}
+
 // The mode switch parses exactly the two names, refuses anything else without
 // touching the output, and a scheduler defaults to the foreground path.
 void check_serve_mode_parses_and_defaults() {
@@ -417,6 +431,7 @@ int main() {
         check_step_batch_prioritizes_prefill_and_batches_decode();
         check_argument_errors();
         check_serve_mode_parses_and_defaults();
+        check_background_prefill_takes_larger_chunks();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;
