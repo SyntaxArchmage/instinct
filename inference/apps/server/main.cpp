@@ -120,6 +120,7 @@ void usage() {
         "(default 128)\n"
         "  --max-concurrency N  sequences the executor interleaves (default 1;\n"
         "                       also the scheduler's admission cap)\n"
+        "  --serve-mode M       foreground (default) or background: the serving path\n"
         "  --max-queued N       requests that may wait behind them (default "
         "16; the\n"
         "                       next one gets 503)\n"
@@ -1346,6 +1347,8 @@ struct ExecutorOptions {
     int max_concurrency = kDefaultMaxConcurrency;
     std::size_t cache_max_tokens = 0;
     std::size_t cache_max_entries = 0;
+    instinct::scheduler::ServeMode serve_mode =
+        instinct::scheduler::ServeMode::Foreground;
 };
 
 template <typename ModelT>
@@ -1373,7 +1376,8 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     // sequence decodes until its budget or the context ends it. The pool is
     // sized for exactly that, so this claim never refuses an admitted request.
     limits.min_decode_headroom = context;
-    instinct::scheduler::Scheduler scheduler(&manager, prefill_chunk, limits);
+    instinct::scheduler::Scheduler scheduler(&manager, prefill_chunk, limits,
+                                             options.serve_mode);
 
     std::unordered_map<int, DrivenGeneration<ModelT>> live;
 
@@ -1953,6 +1957,8 @@ struct ServeOptions {
     int max_connections = static_cast<int>(kDefaultMaxConnections);
     int max_concurrency = kDefaultMaxConcurrency;
     int max_queued = kDefaultMaxQueued;
+    instinct::scheduler::ServeMode serve_mode =
+        instinct::scheduler::ServeMode::Foreground;
 };
 
 template <typename ModelT>
@@ -2068,7 +2074,8 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     stats.prefill_cache_capacity_entries.store(cache_max_entries);
     std::atomic<bool> server_stopping{false};
     const ExecutorOptions executor_options{prefill_chunk, max_concurrency,
-                                           cache_max_tokens, cache_max_entries};
+                                           cache_max_tokens, cache_max_entries,
+                                           options.serve_mode};
     // One thread: the model is one stream, so a second executor would contend
     // for it rather than add capacity. The queue needs no throttle for that.
     std::thread executor([&queue, &model, executor_options, &stats,
@@ -2159,6 +2166,8 @@ int main(int argc, char** argv) {
     long max_connections = kDefaultMaxConnections;
     long max_concurrency = kDefaultMaxConcurrency;
     long max_queued = kDefaultMaxQueued;
+    instinct::scheduler::ServeMode serve_mode =
+        instinct::scheduler::ServeMode::Foreground;
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
@@ -2207,6 +2216,13 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--max-concurrency") == 0) {
             if (!parse_long_flag(value(), 1, kMaxConcurrencyOption,
                                  &max_concurrency)) {
+                usage();
+                return 2;
+            }
+        } else if (std::strcmp(option, "--serve-mode") == 0) {
+            const char* text = value();
+            if (text == nullptr ||
+                !instinct::scheduler::parse_serve_mode(text, &serve_mode)) {
                 usage();
                 return 2;
             }
@@ -2261,7 +2277,8 @@ int main(int argc, char** argv) {
         static_cast<int>(idle_timeout_ms),
         static_cast<int>(max_connections),
         static_cast<int>(max_concurrency),
-        static_cast<int>(max_queued)};
+        static_cast<int>(max_queued),
+        serve_mode};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;

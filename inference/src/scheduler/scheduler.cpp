@@ -10,9 +10,22 @@ using detail::refuse;
 using detail::require;
 }  // namespace
 
+bool parse_serve_mode(std::string_view text, ServeMode* out) {
+    if (text == "foreground") {
+        *out = ServeMode::Foreground;
+        return true;
+    }
+    if (text == "background") {
+        *out = ServeMode::Background;
+        return true;
+    }
+    return false;
+}
+
 Scheduler::Scheduler(BlockManager* manager, int prefill_chunk,
-                     AdmissionLimits limits)
-    : manager_(manager), prefill_chunk_(prefill_chunk), limits_(limits) {
+                     AdmissionLimits limits, ServeMode mode)
+    : manager_(manager), prefill_chunk_(prefill_chunk), limits_(limits),
+      mode_(mode) {
     require(manager != nullptr, "scheduler: Scheduler needs a manager");
     require(prefill_chunk > 0, "scheduler: prefill_chunk must be positive");
     // The cap bounds the vector, so reserving it once keeps every later submit
