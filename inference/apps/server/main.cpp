@@ -120,6 +120,7 @@ void usage() {
         "(default 128)\n"
         "  --max-concurrency N  sequences the executor interleaves (default 1;\n"
         "                       also the scheduler's admission cap)\n"
+        "  --background-prefill-chunk N  background prompt chunk size (default 1024)\n"
         "  --serve-mode M       foreground (default) or background: the serving path\n"
         "  --max-queued N       requests that may wait behind them (default "
         "16; the\n"
@@ -1349,6 +1350,7 @@ struct ExecutorOptions {
     std::size_t cache_max_entries = 0;
     instinct::scheduler::ServeMode serve_mode =
         instinct::scheduler::ServeMode::Foreground;
+    int background_prefill_chunk = 1024;
 };
 
 template <typename ModelT>
@@ -1377,7 +1379,8 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     // sized for exactly that, so this claim never refuses an admitted request.
     limits.min_decode_headroom = context;
     instinct::scheduler::Scheduler scheduler(&manager, prefill_chunk, limits,
-                                             options.serve_mode);
+                                             options.serve_mode,
+                                             options.background_prefill_chunk);
 
     std::unordered_map<int, DrivenGeneration<ModelT>> live;
 
@@ -1959,6 +1962,7 @@ struct ServeOptions {
     int max_queued = kDefaultMaxQueued;
     instinct::scheduler::ServeMode serve_mode =
         instinct::scheduler::ServeMode::Foreground;
+    int background_prefill_chunk = 1024;
 };
 
 template <typename ModelT>
@@ -2075,7 +2079,8 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     std::atomic<bool> server_stopping{false};
     const ExecutorOptions executor_options{prefill_chunk, max_concurrency,
                                            cache_max_tokens, cache_max_entries,
-                                           options.serve_mode};
+                                           options.serve_mode,
+                                           options.background_prefill_chunk};
     // One thread: the model is one stream, so a second executor would contend
     // for it rather than add capacity. The queue needs no throttle for that.
     std::thread executor([&queue, &model, executor_options, &stats,
@@ -2168,6 +2173,7 @@ int main(int argc, char** argv) {
     long max_queued = kDefaultMaxQueued;
     instinct::scheduler::ServeMode serve_mode =
         instinct::scheduler::ServeMode::Foreground;
+    long background_prefill_chunk = 1024;
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
@@ -2216,6 +2222,11 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--max-concurrency") == 0) {
             if (!parse_long_flag(value(), 1, kMaxConcurrencyOption,
                                  &max_concurrency)) {
+                usage();
+                return 2;
+            }
+        } else if (std::strcmp(option, "--background-prefill-chunk") == 0) {
+            if (!parse_long_flag(value(), 1, 4096, &background_prefill_chunk)) {
                 usage();
                 return 2;
             }
@@ -2278,7 +2289,8 @@ int main(int argc, char** argv) {
         static_cast<int>(max_connections),
         static_cast<int>(max_concurrency),
         static_cast<int>(max_queued),
-        serve_mode};
+        serve_mode,
+        static_cast<int>(background_prefill_chunk)};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;

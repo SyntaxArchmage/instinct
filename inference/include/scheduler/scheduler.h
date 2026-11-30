@@ -77,7 +77,8 @@ public:
     // selects the serving path; it defaults to the foreground policy.
     Scheduler(BlockManager* manager, int prefill_chunk,
               AdmissionLimits limits = {},
-              ServeMode mode = ServeMode::Foreground);
+              ServeMode mode = ServeMode::Foreground,
+              int background_prefill_chunk = 1024);
 
     ServeMode mode() const { return mode_; }
 
@@ -140,6 +141,7 @@ private:
     int prefill_chunk_;
     AdmissionLimits limits_;
     ServeMode mode_;
+    int background_prefill_chunk_;
     std::vector<Sequence> sequences_;
     int next_id_ = 0;
     // Selection cursor: the index to look at first, so successive steps visit

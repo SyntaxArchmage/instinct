@@ -8,10 +8,6 @@ namespace instinct::scheduler {
 namespace {
 using detail::refuse;
 using detail::require;
-// Background serving feeds a prompt in larger chunks: fewer prefill steps means
-// fewer interruptions of the decode batch. Admission already reserved the whole
-// sequence, so a larger chunk claims no more KV than the foreground path does.
-constexpr int kBackgroundPrefillChunk = 1024;
 }  // namespace
 
 bool parse_serve_mode(std::string_view text, ServeMode* out) {
@@ -27,9 +23,12 @@ bool parse_serve_mode(std::string_view text, ServeMode* out) {
 }
 
 Scheduler::Scheduler(BlockManager* manager, int prefill_chunk,
-                     AdmissionLimits limits, ServeMode mode)
+                     AdmissionLimits limits, ServeMode mode,
+                     int background_prefill_chunk)
     : manager_(manager), prefill_chunk_(prefill_chunk), limits_(limits),
-      mode_(mode) {
+      mode_(mode), background_prefill_chunk_(background_prefill_chunk) {
+    require(background_prefill_chunk > 0,
+            "scheduler: background_prefill_chunk must be positive");
     require(manager != nullptr, "scheduler: Scheduler needs a manager");
     require(prefill_chunk > 0, "scheduler: prefill_chunk must be positive");
     // The cap bounds the vector, so reserving it once keeps every later submit
@@ -74,7 +73,7 @@ std::optional<WorkItem> Scheduler::work_for(Sequence& sequence) {
     if (fed < sequence.prompt_length()) {
         const int remaining = sequence.prompt_length() - fed;
         const int chunk = mode_ == ServeMode::Background
-                              ? std::min(remaining, kBackgroundPrefillChunk)
+                              ? std::min(remaining, background_prefill_chunk_)
                               : std::min(remaining, prefill_chunk_);
         item.kind = WorkItem::Kind::Prefill;
         item.tokens = chunk;
