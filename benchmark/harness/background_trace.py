@@ -137,7 +137,7 @@ def prompt_csv(index: int, prompt_tokens: int) -> str:
 
 
 def replay(trace: list[TraceRequest], server: str, concurrency: int,
-           timeout_s: float = 600.0) -> list[dict]:
+           timeout_s: float = 7200.0) -> list[dict]:
     """Send every request to `server` (`/generate`), at most `concurrency` in
     flight, honoring arrival times. Returns one row per request."""
     if concurrency < 1:
@@ -247,6 +247,9 @@ def main(argv: list[str] | None = None) -> int:
     rep.add_argument("--trace", type=Path, required=True)
     rep.add_argument("--server", default="http://127.0.0.1:8080")
     rep.add_argument("--concurrency", type=int, default=64)
+    rep.add_argument("--timeout-s", type=float, default=7200.0,
+                     help="per-request timeout; a request queued behind the "
+                          "executor can wait most of a long run's makespan")
     rep.add_argument("--out", type=Path, required=True)
 
     summ = sub.add_parser("summarize")
@@ -262,7 +265,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "replay":
         trace = trace_from_json(args.trace.read_text())
-        rows = replay(trace, args.server.rstrip("/"), args.concurrency)
+        rows = replay(trace, args.server.rstrip("/"), args.concurrency,
+                      timeout_s=args.timeout_s)
         args.out.write_text(json.dumps(rows, indent=2) + "\n")
         print(json.dumps(summarize(rows), indent=2))
         return 0
