@@ -120,7 +120,7 @@ void usage() {
         "(default 128)\n"
         "  --max-concurrency N  sequences the executor interleaves (default 1;\n"
         "                       also the scheduler's admission cap)\n"
-        "  --background-prefill-chunk N  background prompt chunk size (default 1024)\n"
+        "  --background-prefill-chunk N  background prompt chunk size (default 128)\n"
         "  --serve-mode M       foreground (default) or background: the serving path\n"
         "  --max-queued N       requests that may wait behind them (default "
         "16; the\n"
@@ -1350,7 +1350,7 @@ struct ExecutorOptions {
     std::size_t cache_max_entries = 0;
     instinct::scheduler::ServeMode serve_mode =
         instinct::scheduler::ServeMode::Foreground;
-    int background_prefill_chunk = 1024;
+    int background_prefill_chunk = 128;
 };
 
 template <typename ModelT>
@@ -1962,7 +1962,7 @@ struct ServeOptions {
     int max_queued = kDefaultMaxQueued;
     instinct::scheduler::ServeMode serve_mode =
         instinct::scheduler::ServeMode::Foreground;
-    int background_prefill_chunk = 1024;
+    int background_prefill_chunk = 128;
 };
 
 template <typename ModelT>
@@ -2173,7 +2173,7 @@ int main(int argc, char** argv) {
     long max_queued = kDefaultMaxQueued;
     instinct::scheduler::ServeMode serve_mode =
         instinct::scheduler::ServeMode::Foreground;
-    long background_prefill_chunk = 1024;
+    long background_prefill_chunk = 128;
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];

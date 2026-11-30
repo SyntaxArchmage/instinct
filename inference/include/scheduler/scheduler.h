@@ -78,7 +78,7 @@ public:
     Scheduler(BlockManager* manager, int prefill_chunk,
               AdmissionLimits limits = {},
               ServeMode mode = ServeMode::Foreground,
-              int background_prefill_chunk = 1024);
+              int background_prefill_chunk = 128);
 
     ServeMode mode() const { return mode_; }
 
