@@ -38,16 +38,16 @@ configuration (`-fa on -ctk f16 -ctv f16 -b/-ub 128`); llama.cpp uses a
 synthetic prompt of the same length, instinct token IDs `1..N`.
 
 <!-- perf-readout:begin -->
-Single-request instinct numbers are from `12ef9ab` (2026-11-29,
+Single-request instinct numbers are from `9912321` (2026-12-01,
 standard tier, cold-process medians); the llama.cpp reference is the
 pinned `fa3645fe` build (2026-11-10).
 
 | Prompt | Prefill llama.cpp | Prefill instinct | Ratio | Decode llama.cpp | Decode instinct | Ratio |
 |---|---|---|---|---|---|---|
-| 128 | 1973.2 t/s | 2209.4 t/s | 1.12× | 72.7 t/s | 84.4 t/s | 1.16× |
-| 1K | 1892.6 t/s | 2362.9 t/s | 1.25× | 72.6 t/s | 82.5 t/s | 1.14× |
-| 4K | 1855.8 t/s | 2144.8 t/s | 1.16× | 71.9 t/s | 80.4 t/s | 1.12× |
-| 32K | 1709.4 t/s | 1081.0 t/s | 0.63× | 67.0 t/s | 68.5 t/s | 1.02× |
+| 128 | 1973.2 t/s | 2264.7 t/s | 1.15× | 72.7 t/s | 85.0 t/s | 1.17× |
+| 1K | 1892.6 t/s | 2399.1 t/s | 1.27× | 72.6 t/s | 82.9 t/s | 1.14× |
+| 4K | 1855.8 t/s | 2175.1 t/s | 1.17× | 71.9 t/s | 81.0 t/s | 1.13× |
+| 32K | 1709.4 t/s | 1090.2 t/s | 0.64× | 67.0 t/s | 68.9 t/s | 1.03× |
 <!-- perf-readout:end -->
 
 Decode is weight-bandwidth bound: ~111 t/s at 16 GiB and ~1.9 TB/s
