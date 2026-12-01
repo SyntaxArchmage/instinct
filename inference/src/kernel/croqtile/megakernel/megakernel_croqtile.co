@@ -745,10 +745,21 @@ if (op == 8) {
         s64 at_key = at_first + at_j;
         s64 at_kbase = at_k_off + (at_key * at_kv_heads + at_kvh) * at_width;
         f32 at_part{0.0f};
-        mutable s64 at_d = at_lane;
-        while (at_d < at_width) {
-          at_part += act.at(at_q_base + at_d) * st.at(at_kbase + at_d);
-          at_d = at_d + 32;
+        // Regime dispatch (attn-unroll-dispatch-b1-only): batch 1 takes the unrolled K loop, which
+        // was faster at B1c4096 / B1c128; other batches keep the live while-loop unchanged.
+        // at_batch is per instruction, so the branch is uniform across the cooperative grid.
+        if (at_batch == 1) {
+          foreach at_k in [8] {
+            if (at_lane + 32 * at_k < at_width) {
+              at_part += act.at(at_q_base + at_lane + 32 * at_k) * st.at(at_kbase + at_lane + 32 * at_k);
+            }
+          }
+        } else {
+          mutable s64 at_d = at_lane;
+          while (at_d < at_width) {
+            at_part += act.at(at_q_base + at_d) * st.at(at_kbase + at_d);
+            at_d = at_d + 32;
+          }
         }
         at_red.at(t) = at_part;
         sync.barrier : thread;
@@ -790,14 +801,27 @@ if (op == 8) {
       f32 at_r2 = at_ms.at(2);
       f32 at_v0{0.0f};
       f32 at_v1{0.0f};
-      mutable s64 at_c2 = 0;
-      while (at_c2 < at_count) {
-        s64 at_vkey = at_first + at_c2;
-        f32 at_pw = at_sc.at(at_c2);
-        s64 at_vb = at_v_off + (at_vkey * at_kv_heads + at_kvh) * at_width;
-        if (t < at_width) { at_v0 += at_pw * st.at(at_vb + t); }
-        if (t + 128 < at_width) { at_v1 += at_pw * st.at(at_vb + t + 128); }
-        at_c2 = at_c2 + 1;
+      // Same dispatch key as the K loop: batch 1 unrolled, other batches live.
+      if (at_batch == 1) {
+        foreach at_c2 in [16] {
+          if (at_c2 < at_count) {
+            s64 at_vkey = at_first + at_c2;
+            f32 at_pw = at_sc.at(at_c2);
+            s64 at_vb = at_v_off + (at_vkey * at_kv_heads + at_kvh) * at_width;
+            if (t < at_width) { at_v0 += at_pw * st.at(at_vb + t); }
+            if (t + 128 < at_width) { at_v1 += at_pw * st.at(at_vb + t + 128); }
+          }
+        }
+      } else {
+        mutable s64 at_c2 = 0;
+        while (at_c2 < at_count) {
+          s64 at_vkey = at_first + at_c2;
+          f32 at_pw = at_sc.at(at_c2);
+          s64 at_vb = at_v_off + (at_vkey * at_kv_heads + at_kvh) * at_width;
+          if (t < at_width) { at_v0 += at_pw * st.at(at_vb + t); }
+          if (t + 128 < at_width) { at_v1 += at_pw * st.at(at_vb + t + 128); }
+          at_c2 = at_c2 + 1;
+        }
       }
       if (t < at_width) { at_acc.at(t) = at_acc.at(t) * at_r2 + at_v0; }
       if (t + 128 < at_width) { at_acc.at(t + 128) = at_acc.at(t + 128) * at_r2 + at_v1; }
