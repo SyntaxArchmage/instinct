@@ -19,7 +19,9 @@ constexpr int kAttentionTile = 16;
 constexpr int kMaxHead = 256;
 constexpr int kNormFloats = 128;  // also holds argmax values and indices
 constexpr int kGdnFloats = 2 * kThreads;
-constexpr int kAttentionFloats = kAttentionTile * kMaxHead + 32;
+// Round-9 S-A: the Attention region also hosts the staged dp4a weight ring and the
+// CTA-shared activation ring (see static_assert below).
+constexpr int kAttentionFloats = 7176;
 constexpr int kSeparateFloats = kNormFloats + kGdnFloats + kAttentionFloats;
 
 __device__ float sum_block(float value, float* scratch) {
@@ -178,13 +180,37 @@ static_assert(kStagedUnits % kLinearUnitsPerWarp == 0, "a chunk must tile whole 
 static_assert(kQ4_0BlockBytes * kStagedUnits % kStagedCopies == 0 &&
                   kQ4_1BlockBytes * kStagedUnits % kStagedCopies == 0,
               "a chunk must be whole cp.async transactions");
-static_assert(kWarps * kStagedStages * kStagedMaxChunkBytes + kStagedCopies <=
+// Round-9 S-A geometry: per-warp weight ring, then CTA-shared activation stages
+// of eight tokens x (32 units of int8 + 32 f32 unit scales).
+constexpr int kActivationTokens = 8;
+constexpr int kActivationValueBytes = kStagedUnits * 32;
+constexpr int kActivationScales = kStagedUnits;
+constexpr int kActivationScaleOffset = kActivationTokens * kActivationValueBytes;
+constexpr int kActivationStageBytes =
+    kActivationScaleOffset + kActivationTokens * kActivationScales * static_cast<int>(sizeof(float));
+constexpr int kActivationStages = 2;
+constexpr int kStagedWeightBytes = kWarps * kStagedStages * kStagedMaxChunkBytes;
+static_assert(kStagedWeightBytes % 16 == 0 && kActivationStageBytes % 16 == 0,
+              "activation stages must keep 16-byte alignment");
+static_assert(kStagedWeightBytes + kActivationStages * kActivationStageBytes + kStagedCopies <=
                   static_cast<int>(kAttentionFloats * sizeof(float)),
-              "the staged ring must fit the Attention scratch region");
+              "the staged rings must fit the Attention scratch region");
+static_assert(kAttentionFloats >= kAttentionTile * kMaxHead + 32,
+              "the Attention scratch region must keep its own footprint");
 
 __device__ __forceinline__ void cp_async_16(void* dst, const void* src) {
     const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(address), "l"(src));
+}
+// L1-cacheable 16-byte copy: the four warps of a task read the same activation
+// rows, so the activation stage stays in L1 traffic (cp.async.cg would bypass it).
+__device__ __forceinline__ void cp_async_16_ca(void* dst, const void* src) {
+    const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(address), "l"(src));
+}
+__device__ __forceinline__ void cp_async_8(void* dst, const void* src) {
+    const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(address), "l"(src));
 }
 __device__ __forceinline__ void cp_async_commit() {
     asm volatile("cp.async.commit_group;\n");
@@ -201,6 +227,7 @@ template <typename Unit>
 __device__ __forceinline__ void stage_chunk(std::uint8_t* dst, const std::uint8_t* src,
                                             int lane) {
     constexpr int kCopies = kStagedUnits * Unit::kBytes / kStagedCopies;
+#pragma unroll
     for (int copy = lane; copy < kCopies; copy += 32)
         cp_async_16(dst + copy * kStagedCopies, src + copy * kStagedCopies);
 }
@@ -252,91 +279,170 @@ __device__ __forceinline__ void dp4a_step(const std::uint8_t* blocks, int unit,
     }
 }
 
+// Round-9 S-A: one warp step against the CTA-shared activation stage. The
+// arithmetic is dp4a_step's, operand for operand: the int8 values and f32 unit
+// scales are byte copies of the global plane, so the sums are bitwise.
+template <typename Unit, int Tokens>
+__device__ __forceinline__ void dp4a_step_staged(const std::uint8_t* blocks,
+                                                 const std::uint8_t* acts, int local_unit,
+                                                 int unit_slot, int lane_in_unit, int first,
+                                                 int batch, float* sums) {
+    static_assert(Unit::kSize == 32, "staged activations are indexed per 32-value unit");
+    const std::uint8_t* block = blocks + unit_slot * Unit::kBytes;
+    int packed_low = 0, packed_high = 0;
+    float weight_scale = 0.0f, weight_min = 0.0f;
+    if constexpr (Unit::kDp4aMin) {
+        Unit::lane_int8_min(block, lane_in_unit, packed_low, packed_high, weight_scale,
+                            weight_min);
+    } else {
+        Unit::lane_int8(block, lane_in_unit, packed_low, packed_high);
+        weight_scale = load_f16(block);
+    }
+    const int column = q8_lane_offset(lane_in_unit);
+    const auto* scales = reinterpret_cast<const float*>(acts + kActivationScaleOffset);
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        if (first + t >= batch) continue;
+        const int2 act = *reinterpret_cast<const int2*>(
+            acts + t * kActivationValueBytes + local_unit * 32 + column);
+        const float act_scale = scales[t * kActivationScales + local_unit];
+        const int dot = __dp4a(packed_low, act.x, __dp4a(packed_high, act.y, 0));
+        if constexpr (Unit::kDp4aMin) {
+            const int lane_sum = __dp4a(act.x, 0x01010101, __dp4a(act.y, 0x01010101, 0));
+            sums[t] = fmaf(static_cast<float>(dot) * weight_scale +
+                               static_cast<float>(lane_sum) * weight_min,
+                           act_scale, sums[t]);
+        } else {
+            sums[t] = fmaf(static_cast<float>(dot), weight_scale * act_scale, sums[t]);
+        }
+    }
+}
+
+// Copies chunk `chunk` of every valid token into one activation stage: 16-byte
+// copies for the int8 values, 8-byte copies for the f32 unit scales. All CTA
+// threads take part, because the four warps of one task share its token rows.
+template <int Tokens>
+__device__ __forceinline__ void stage_activations(std::uint8_t* stage,
+                                                  const std::int8_t* quantized,
+                                                  const float* x_scales, int first, int batch,
+                                                  int in_dim, int scale_row, int chunk) {
+    constexpr int kValueCopies = kActivationValueBytes / 16;
+    constexpr int kScaleCopies = kActivationScales * static_cast<int>(sizeof(float)) / 8;
+#pragma unroll
+    for (int k = threadIdx.x; k < Tokens * kValueCopies; k += kThreads) {
+        const int t = k / kValueCopies, copy = k % kValueCopies;
+        if (first + t < batch)
+            cp_async_16_ca(stage + t * kActivationValueBytes + copy * 16,
+                        quantized + static_cast<std::size_t>(first + t) * in_dim +
+                            chunk * kActivationValueBytes + copy * 16);
+    }
+    std::uint8_t* scale_stage = stage + kActivationScaleOffset;
+#pragma unroll
+    for (int k = threadIdx.x; k < Tokens * kScaleCopies; k += kThreads) {
+        const int t = k / kScaleCopies, copy = k % kScaleCopies;
+        if (first + t < batch)
+            cp_async_8(scale_stage + t * kActivationScales * static_cast<int>(sizeof(float)) + copy * 8,
+                       x_scales + static_cast<std::size_t>(first + t) * scale_row +
+                           chunk * kActivationScales + copy * 2);
+    }
+}
+
 template <typename Unit, int Tokens>
 __device__ __noinline__ void linear_dp4a(const MegaLinear& a, int task,
                                          std::uint8_t* staged) {
-    const int row_blocks = (a.out_dim + kWarps - 1) / kWarps;
+    // Round-13 S1: loop-invariant fields are read once; the staged loops below
+    // use these locals instead of re-loading them through `a` on every chunk.
+    const int batch = a.batch;
+    const int in_dim = a.in_dim;
+    const int out_dim = a.out_dim;
+    const float* x_scales = a.x_scales;
+    const int row_blocks = (out_dim + kWarps - 1) / kWarps;
     const int first = task / row_blocks * Tokens;
     const int row = task % row_blocks * kWarps + (threadIdx.x >> 5);
-    if (row >= a.out_dim) return;
+    const bool active = row < out_dim;
     const int lane = threadIdx.x & 31;
     const int lane_in_unit = lane % kLinearLanesPerUnit;
     const int unit_slot = lane / kLinearLanesPerUnit;
-    const int units = a.in_dim / Unit::kSize;
-    const int scale_row = a.in_dim / 32;
-    const auto* weight = static_cast<const std::uint8_t*>(a.weight) +
-        static_cast<std::size_t>(row) * units * Unit::kBytes;
-    const auto* quantized = reinterpret_cast<const std::int8_t*>(a.x);
-    constexpr int kChunkBytes = kStagedUnits * Unit::kBytes;
+    const int units = in_dim / Unit::kSize;
+    const int scale_row = in_dim / 32;
     const int chunks = units / kStagedUnits;
-    float sums[Tokens] = {};
-    // One warp step of the tile at `chunk` (a staged copy of `index`'s blocks).
-    const auto chunk_steps = [&](const std::uint8_t* chunk, int index) {
+    const auto* weight_base = static_cast<const std::uint8_t*>(a.weight);
+    const auto* quantized = reinterpret_cast<const std::int8_t*>(a.x);
+    // The path depends only on instruction-wide values, so every warp of the CTA
+    // takes the same branch and the staged path's barriers are reached by all.
+    const bool staged_path = chunks > 0 && units % kStagedUnits == 0 &&
+        (units * Unit::kBytes) % kStagedCopies == 0 && scale_row % 2 == 0 &&
+        (reinterpret_cast<std::uintptr_t>(weight_base) & (kStagedCopies - 1)) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(a.x) & (kStagedCopies - 1)) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(x_scales) & 7) == 0;
+    const auto finish = [&](const float (&sums)[Tokens]) {
 #pragma unroll
-        for (int step = 0; step < kStagedUnits / kLinearUnitsPerWarp; ++step) {
-            const int slot = step * kLinearUnitsPerWarp;
-            dp4a_step<Unit, Tokens>(chunk + slot * Unit::kBytes,
-                                    index * kStagedUnits + slot + unit_slot, quantized,
-                                    a.x_scales, first, a.batch, scale_row, a.in_dim,
-                                    lane_in_unit, unit_slot, sums);
+        for (int t = 0; t < Tokens; ++t) {
+            const float total = warp_sum(sums[t]);
+            if (lane == 0 && first + t < batch)
+                store_epilogue(total, static_cast<std::size_t>(first + t) * out_dim + row,
+                               row, a.epilogue, a.out);
         }
     };
-    // The staged path only covers whole chunks, so a row whose unit count is not
-    // a multiple of kStagedUnits keeps the direct path: it must never consume a
-    // prefix and drop the remainder.
-    if (units % kStagedUnits == 0 && chunks > 0 &&
-        (reinterpret_cast<std::uintptr_t>(weight) & (kStagedCopies - 1)) == 0) {
-        // Every warp keeps up to kStagedStages whole chunks of its own row in
-        // flight; the consumer only ever reads a stage after wait_group proves
-        // its copy arrived and a __syncwarp ordered the whole warp against the
-        // issuing lanes. No group outlives the loop: the last kStagedStages-1
-        // chunks run through the tail drain below, so the ring can be reused by
-        // the next task (the caller's __syncthreads separates tasks) and can
-        // alias the norm/gdn scratch of the reuse arena (grid.sync separates
-        // instructions).
-        std::uint8_t* ring =
-            staged + (threadIdx.x >> 5) * (kStagedStages * kChunkBytes);
-        for (int c = 0; c < kStagedStages - 1 && c < chunks; ++c) {
-            stage_chunk<Unit>(ring + c * kChunkBytes, weight + c * kChunkBytes, lane);
-            cp_async_commit();
-        }
-        int c = 0, issue_stage = kStagedStages - 1, consume_stage = 0;
-        for (; c + kStagedStages - 1 < chunks; ++c) {
-            stage_chunk<Unit>(ring + issue_stage * kChunkBytes,
-                              weight + (c + kStagedStages - 1) * kChunkBytes, lane);
-            cp_async_commit();
-            if (++issue_stage == kStagedStages) issue_stage = 0;
-            cp_async_wait<kStagedStages - 1>();
-            __syncwarp();
-            chunk_steps(ring + consume_stage * kChunkBytes, c);
-            // The next iteration refills this stage, so every lane must be done
-            // reading it first.
-            __syncwarp();
-            if (++consume_stage == kStagedStages) consume_stage = 0;
-        }
-        // Tail: no further copy is issued, so one drain proves every remaining
-        // chunk complete and the rest needs no synchronisation.
-        if (c < chunks) {
-            cp_async_wait<0>();
-            __syncwarp();
-        }
-        for (; c < chunks; ++c) {
-            chunk_steps(ring + consume_stage * kChunkBytes, c);
-            if (++consume_stage == kStagedStages) consume_stage = 0;
-        }
-    } else {
+    if (!staged_path) {
+        if (!active) return;
+        const auto* weight = weight_base + static_cast<std::size_t>(row) * units * Unit::kBytes;
+        float sums[Tokens] = {};
         for (int unit = unit_slot; unit < units; unit += kLinearUnitsPerWarp)
             dp4a_step<Unit, Tokens>(weight + (unit - unit_slot) * Unit::kBytes, unit,
-                                    quantized, a.x_scales, first, a.batch, scale_row,
-                                    a.in_dim, lane_in_unit, unit_slot, sums);
+                                    quantized, x_scales, first, batch, scale_row,
+                                    in_dim, lane_in_unit, unit_slot, sums);
+        finish(sums);
+        return;
     }
+    // Inactive warps (rows past out_dim) run the same copies and barriers with no
+    // weight traffic and no arithmetic, so no CTA thread leaves the loop early.
+    constexpr int kChunkBytes = kStagedUnits * Unit::kBytes;
+    const auto* weight = weight_base + static_cast<std::size_t>(active ? row : 0) * units * Unit::kBytes;
+    std::uint8_t* ring = staged + (threadIdx.x >> 5) * (kStagedStages * kChunkBytes);
+    std::uint8_t* acts = staged + kStagedWeightBytes;
+    // Each commit is issued unconditionally so the wait counts below stay fixed.
+    // Groups: activation(c+1) then weight(c+3) per iteration, prologue A0 W0 W1 W2.
+    const auto issue_activations = [&](int index) {
+        if (index < chunks)
+            stage_activations<Tokens>(acts + (index % kActivationStages) * kActivationStageBytes,
+                                      quantized, x_scales, first, batch, in_dim,
+                                      scale_row, index);
+        cp_async_commit();
+    };
+    const auto issue_weights = [&](int index) {
+        if (active && index < chunks)
+            stage_chunk<Unit>(ring + (index % kStagedStages) * kChunkBytes,
+                              weight + index * kChunkBytes, lane);
+        cp_async_commit();
+    };
+    float sums[Tokens] = {};
+    issue_activations(0);
+    issue_weights(0);
+    issue_weights(1);
+    issue_weights(2);
+    for (int c = 0; c < chunks; ++c) {
+        // Chunk c's activation group (A(c)) and weight group (W(c)) are complete for
+        // this thread; the newest one or two groups may still be in flight.
+        if (c == 0) cp_async_wait<2>();
+        else cp_async_wait<1>();
+        // Orders every thread's copies before the reads, and proves all warps have
+        // finished chunk c-1, so the stages refilled below are free.
+        __syncthreads();
+        issue_activations(c + 1);
+        issue_weights(c + 3);
+        if (active) {
+            const std::uint8_t* chunk = ring + (c % kStagedStages) * kChunkBytes;
+            const std::uint8_t* act = acts + (c % kActivationStages) * kActivationStageBytes;
 #pragma unroll
-    for (int t = 0; t < Tokens; ++t) {
-        const float total = warp_sum(sums[t]);
-        if (lane == 0 && first + t < a.batch)
-            store_epilogue(total, static_cast<std::size_t>(first + t) * a.out_dim + row,
-                           row, a.epilogue, a.out);
+            for (int step = 0; step < kStagedUnits / kLinearUnitsPerWarp; ++step) {
+                const int slot = step * kLinearUnitsPerWarp;
+                dp4a_step_staged<Unit, Tokens>(chunk + slot * Unit::kBytes, act, slot + unit_slot,
+                                               unit_slot, lane_in_unit, first, batch, sums);
+            }
+        }
     }
+    if (active) finish(sums);
 }
 
 // Both tiles dispatch on the batch tile the plan builder used for the task
@@ -360,6 +466,141 @@ __device__ void linear_dp4a_tile(const MegaLinear& a, int task, std::uint8_t* st
     else if (tile == 2) linear_dp4a<Unit, 2>(a, task, staged);
     else if (tile == 4) linear_dp4a<Unit, 4>(a, task, staged);
     else linear_dp4a<Unit, 8>(a, task, staged);
+}
+
+// Unit-level decode for the scalar K-quant tiles. A lane decodes all eight
+// 32-value groups of one 256-value unit into registers, so the header bytes,
+// the scale/min pairs and this lane's qs/qh bytes are read once per unit
+// instead of once per group. Each w[group] is the same f32 expression that
+// Q5_KBlock::warp_value and Q6_KBlock::warp_value evaluate for that group, so
+// the decoded weights are bitwise the group-wise values.
+template <typename Unit>
+__device__ __forceinline__ void kquant_unit_values(const std::uint8_t* block, int lane,
+                                                   float (&w)[8]);
+
+template <>
+__device__ __forceinline__ void kquant_unit_values<Q5_KBlock>(const std::uint8_t* block,
+                                                              int lane, float (&w)[8]) {
+    const float d = load_f16(block);
+    const float minimum_scale = load_f16(block + 2);
+    const std::uint8_t high_byte = block[16 + lane];
+#pragma unroll
+    for (int group = 0; group < 8; ++group) {
+        int scale = 0;
+        int minimum = 0;
+        Q5_KBlock::scale_min(block + 4, group, scale, minimum);
+        const std::uint8_t ql_byte = block[48 + (group >> 1) * 32 + lane];
+        const int low = (group & 1) ? (ql_byte >> 4) : (ql_byte & 0x0F);
+        const int high = (high_byte >> group) & 1;
+        const int q = low | (high << 4);
+        w[group] = d * static_cast<float>(scale) * static_cast<float>(q) -
+                   minimum_scale * static_cast<float>(minimum);
+    }
+}
+
+template <>
+__device__ __forceinline__ void kquant_unit_values<Q6_KBlock>(const std::uint8_t* block,
+                                                              int lane, float (&w)[8]) {
+    const float d = load_f16(block + 208);
+    const auto* scales = reinterpret_cast<const std::int8_t*>(block + 192);
+#pragma unroll
+    for (int group = 0; group < 8; ++group) {
+        const int rem = group & 3;
+        const int chunk = group >> 2;
+        const std::uint8_t low_byte =
+            chunk ? (block[64 + (rem & 1) * 32 + lane]) : (block[(rem & 1) * 32 + lane]);
+        const std::uint8_t qh_byte = block[128 + chunk * 32 + lane];
+        const int ql_nibble = (rem >> 1) ? (low_byte >> 4) : (low_byte & 0x0F);
+        const int qh_bits = (qh_byte >> (2 * rem)) & 3;
+        const int q = (ql_nibble | (qh_bits << 4)) - 32;
+        const float scale = static_cast<float>(scales[group * 2 + (lane >> 4)]);
+        w[group] = d * scale * static_cast<float>(q);
+    }
+}
+
+// Scalar K-quant tile with unit-level decode reuse. The accumulation keeps the
+// order of linear<>: units ascend, groups ascend within a unit, and each
+// sums[t] takes the same products in the same sequence, so the output is
+// bitwise the same. Only the integer row/token/element indexing is hoisted out
+// of the inner loops. `Quantized` selects the same int8 activation plane as
+// linear<>.
+template <typename Unit, int Tokens, bool Quantized>
+__device__ __noinline__ void linear_kquant(const MegaLinear& a, int task) {
+    const int row_blocks = (a.out_dim + kWarps - 1) / kWarps;
+    const int first = task / row_blocks * Tokens;
+    const int row = task % row_blocks * kWarps + (threadIdx.x >> 5);
+    if (row >= a.out_dim) return;
+    const int lane = threadIdx.x & 31;
+    const int units = a.in_dim / Unit::kSize;
+    constexpr int kGroups = Unit::kSize / 32;
+    static_assert(kGroups == 8, "the K-quant unit decoders assume eight groups");
+    const auto* weight = static_cast<const std::uint8_t*>(a.weight) +
+        static_cast<std::size_t>(row) * units * Unit::kBytes;
+    const auto* quantized = reinterpret_cast<const std::int8_t*>(a.x);
+    const int scale_row = a.in_dim / 32;
+    // Per-token indices are loop invariant: computed once per task. They fit in
+    // 32 bits (batch <= 64, in_dim <= a few 10^4), and 32-bit indices keep the
+    // register budget of the persistent kernel.
+    bool valid[Tokens];
+    int base[Tokens], scale_base[Tokens];
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        valid[t] = first + t < a.batch;
+        base[t] = (first + t) * a.in_dim;
+        scale_base[t] = (first + t) * scale_row;
+    }
+    const int lane_offset = q8_element_offset(lane);
+    float sums[Tokens] = {};
+    for (int unit = 0; unit < units; ++unit) {
+        float w[kGroups];
+        kquant_unit_values<Unit>(weight + unit * Unit::kBytes, lane, w);
+        // Round-15 K1: lane g fetches the block scale of group g for each token, once
+        // per unit; the group loop broadcasts it with a shuffle. The eight uniform
+        // scale loads per unit and token become one lane-dependent load.
+        float scale_lane[Tokens];
+        if constexpr (Quantized) {
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                const bool fetch = valid[t] && lane < kGroups;
+                scale_lane[t] = fetch ? a.x_scales[scale_base[t] + unit * kGroups + lane] : 0.0f;
+            }
+        }
+#pragma unroll
+        for (int group = 0; group < kGroups; ++group) {
+            const int column = unit * Unit::kSize + group * 32 + lane;
+            const int quantized_column = unit * Unit::kSize + group * 32 + lane_offset;
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                if constexpr (Quantized) {
+                    const float scale = __shfl_sync(0xffffffffu, scale_lane[t], group);
+                    if (!valid[t]) continue;
+                    const float value =
+                        scale * static_cast<float>(quantized[base[t] + quantized_column]);
+                    sums[t] += w[group] * value;
+                } else {
+                    if (!valid[t]) continue;
+                    sums[t] += w[group] * a.x[base[t] + column];
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        const float total = warp_sum(sums[t]);
+        if (lane == 0 && first + t < a.batch)
+            store_epilogue(total, static_cast<std::size_t>(first + t) * a.out_dim + row,
+                           row, a.epilogue, a.out);
+    }
+}
+
+// Batch tile policy identical to linear_scalar_tile (1/2/4 tokens): the K-quant
+// tile keeps the narrow batch tile for the same register reason.
+template <typename Unit, bool Quantized>
+__device__ void linear_kquant_tile(const MegaLinear& a, int task) {
+    const int tile = linear_token_tile(a.batch);
+    if (tile == 1) linear_kquant<Unit, 1, Quantized>(a, task);
+    else if (tile == 2) linear_kquant<Unit, 2, Quantized>(a, task);
+    else linear_kquant<Unit, 4, Quantized>(a, task);
 }
 
 __device__ void norm(const MegaNormArgs& a, int row, float* scratch) {
@@ -617,29 +858,30 @@ __device__ void argmax(const MegaArgmax& a, int row, float* scratch) {
     }
 
 // Linear picks the tile by weight type: the two q4 units run the int8 dp4a
-// tile over the quantized activation plane, Q5_K keeps its scalar tile over the
-// same plane, and the f32/Q6_K/Q8_0 rows read the activation buffer directly.
+// tile over the quantized activation plane, Q5_K uses the unit-decode scalar
+// K-quant tile over the same plane, Q6_K uses it over the activation buffer,
+// and the f32/Q8_0 rows keep the group-wise scalar tile.
 #define MEGA_LINEAR_DISPATCH(TYPE, ARGS, TASK, STAGE) \
     switch (TYPE) { \
         case kTypeQ4_0: linear_dp4a_tile<Q4_0Block>(ARGS, TASK, STAGE); break; \
         case kTypeQ4_1: linear_dp4a_tile<Q4_1Block>(ARGS, TASK, STAGE); break; \
-        case kTypeQ5_K: linear_scalar_tile<Q5_KBlock, true>(ARGS, TASK); break; \
-        case kTypeQ6_K: linear_scalar_tile<Q6_KBlock, false>(ARGS, TASK); break; \
+        case kTypeQ5_K: linear_kquant_tile<Q5_KBlock, true>(ARGS, TASK); break; \
+        case kTypeQ6_K: linear_kquant_tile<Q6_KBlock, false>(ARGS, TASK); break; \
         case kTypeF32: linear_scalar_tile<FloatUnit, false>(ARGS, TASK); break; \
         case kTypeQ8_0: linear_scalar_tile<Q8Unit, false>(ARGS, TASK); break; \
     }
 
-__global__ void persistent_decode(const MegaInstruction* program, int count, bool reuse) {
+__global__ void __launch_bounds__(kThreads, 4) persistent_decode(const MegaInstruction* program, int count, bool reuse) {
     extern __shared__ float arena[];
     float* norm_scratch = arena;
     float* gdn_scratch = arena + (reuse ? 0 : kNormFloats);
     float* attention_scratch = arena + (reuse ? 0 : kNormFloats + kGdnFloats);
     // Linear stages its q4 weight chunks over the Attention region, which no
-    // Linear instruction uses; 16-byte alignment is what cp.async.cg needs.
-    std::uint8_t* const staged = reinterpret_cast<std::uint8_t*>(
-        (reinterpret_cast<std::uintptr_t>(attention_scratch) + kStagedCopies - 1) &
-        ~static_cast<std::uintptr_t>(kStagedCopies - 1));
-    auto grid = cooperative_groups::this_grid();
+    // Linear instruction uses; 16-byte alignment is what cp.async.cg needs. The
+    // arena starts past the 1024-byte static block, so its offsets stay 16-byte
+    // aligned without masking; masking through uintptr_t would drop the shared
+    // address space, and the dp4a operand loads would become generic LD.
+    std::uint8_t* const staged = reinterpret_cast<std::uint8_t*>(attention_scratch);
     for (int pc = 0; pc < count; ++pc) {
         const auto& instruction = program[pc];
         for (int task = blockIdx.x; task < instruction.tasks; task += gridDim.x) {
@@ -662,7 +904,7 @@ __global__ void persistent_decode(const MegaInstruction* program, int count, boo
             }
             __syncthreads();
         }
-        grid.sync();
+        cooperative_groups::this_grid().sync();
     }
 }
 #undef MEGA_QUANT_DISPATCH
