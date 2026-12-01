@@ -34,6 +34,9 @@ using runtime::cuda::DeviceMatrix;
 namespace kcq = instinct::kernel::croqtile;
 namespace {
 using namespace kcq;  // the Mk* instruction-table enums
+// Batch-amortized Linear partition is dispatched from this batch on (measured wins: B4c128;
+// batch 2..3 are not measured yet and keep the baseline partition).
+constexpr int kMkDispatchMinBatch = 4;
 
 // Bump allocator over an arena measured in elements, 64-element aligned.
 struct Bump {
@@ -243,7 +246,8 @@ struct Program {
             last_quantized = x;
         }
         append({kMkLinear, weight, quantized ? 0 : x, out, type, batch, m.in_dim(), m.out_dim(), epi,
-                epi_data, bias, scale, quantized ? scales : 0, quantized ? 1 : 0});
+                epi_data, bias, scale, quantized ? scales : 0, quantized ? 1 : 0,
+                batch >= kMkDispatchMinBatch ? 1 : 0});
     }
 };
 }  // namespace
@@ -370,7 +374,13 @@ bool DeviceModel::decode_megakernel_croqtile(const std::int32_t* tokens, int bat
     plan.add_linear(output_, cache.output, a.normed, a.logits);
     if (ids) plan.add({kMkArgmax, a.logits, batch, batch, vocab});
     if (!plan.ok) return fail(error, "unsupported matrix type for the croqtile megakernel");
-    const int instructions = static_cast<int>(plan.rows.size() / 32);
+    const int planned = static_cast<int>(plan.rows.size() / 32);
+    if (scratch->mega_record_ops) {
+        scratch->mega_op_codes.resize(planned);
+        for (int i = 0; i < planned; ++i) scratch->mega_op_codes[i] = static_cast<int>(plan.rows[i * 32]);
+    }
+    const int instructions = scratch->mega_instruction_limit > 0
+        ? std::min(scratch->mega_instruction_limit, planned) : planned;
 
     // Sequence table (one row per slot) and token upload.
     std::vector<std::int64_t> seq_rows(slots.size() * 8, 0);

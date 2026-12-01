@@ -57,6 +57,12 @@ struct DeviceBatchState {
     runtime::cuda::DeviceBuffer mega_gate;
     runtime::cuda::DeviceBuffer mega_quantized;
     instinct::kernel::cuda::MegaLaunchInfo mega_launch;
+    // Profiling hooks of both megakernel paths. A positive limit launches only the first `limit`
+    // instructions of the decode program (outputs are then incomplete; timing prefixes only).
+    // `mega_op_codes` holds the MegaOp value of every planned instruction of the last decode.
+    int mega_instruction_limit = 0;
+    bool mega_record_ops = false;
+    std::vector<int> mega_op_codes;
 };
 
 }  // namespace instinct::models::qwen38::cuda

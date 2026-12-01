@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <numeric>
+#include <string>
 
 namespace {
 namespace kc = instinct::kernel::cuda;
@@ -161,6 +162,12 @@ void real_model_test(const char* path) {
     std::puts("croqtile megakernel matches the conventional path");
 }
 
+// INSTINCT_MEGAKERNEL_PERF_MODES=a,b limits the timed modes of the performance test (default: all).
+bool mode_enabled(const char* name) {
+    const char* list = std::getenv("INSTINCT_MEGAKERNEL_PERF_MODES");
+    return !list || (std::string(",") + list + ",").find(std::string(",") + name + ",") != std::string::npos;
+}
+
 // Same protocol as the native performance test (test_cuda_megakernel.cpp): ragged context+row
 // histories, teacher-forced tokens, warmup + measured steps, repeats with the mode order reversed on
 // alternate repetitions, every mode from identical state, wall = decode_batch API time (host plan,
@@ -207,6 +214,7 @@ void performance_test(const char* path) {
         for (int turn = 0; turn < kModes; ++turn) {
             const int idx = rep % 2 == 0 ? turn : kModes - 1 - turn;
             if (idx == 0 && batch > kc::kBatchKernelMax) continue;
+            if (!mode_enabled(names[idx])) continue;
             auto states = clones(m, seeds, batch);
             auto ptrs = pointers(states);
             model::DeviceBatchState scratch;
@@ -233,6 +241,61 @@ void performance_test(const char* path) {
             }
         }
     }
+}
+
+// Segment timing (INSTINCT_MEGAKERNEL_PROFILE=1, mode from INSTINCT_MEGAKERNEL_PERF_MODES, cell from
+// INSTINCT_MEGAKERNEL_PERF_BATCH/_CONTEXT): the decode program is launched with only its first N
+// instructions for every N, and the best wall time of each prefix over several sweeps is printed. The harness takes
+// differences of consecutive prefixes and groups them by op, which splits one single-kernel step into
+// per-op time (each op's grid barrier wait is part of its segment) without touching the kernel. The
+// sequence lengths are reset before every launch so every prefix sees the same attention history.
+void profile_test(const char* path) {
+    instinct::loader::GgufError load_error;
+    auto gguf = instinct::loader::parse_gguf(std::filesystem::path(path), &load_error);
+    require(gguf.has_value(), load_error.message);
+    instinct::loader::MappedFile file{std::filesystem::path(path)};
+    std::string error;
+    auto loaded = model::DeviceModel::load(*gguf, file, &error);
+    require(loaded.has_value(), error);
+    auto& m = *loaded;
+    const int batch = env_int("INSTINCT_MEGAKERNEL_PERF_BATCH", 1);
+    const int context = env_int("INSTINCT_MEGAKERNEL_PERF_CONTEXT", 128);
+    constexpr int reps = 4;  // sweeps over every prefix; the minimum per prefix is kept
+    m.set_decode_dispatch(model::DecodeDispatch::Conventional);
+    auto seeds = make_seeds(m, context);
+    auto states = clones(m, seeds, batch);
+    auto ptrs = pointers(states);
+    std::vector<int> start(batch);
+    for (int row = 0; row < batch; ++row) start[row] = states[row].length;
+    m.set_decode_dispatch(mode_enabled("megakernel-croqtile") ? model::DecodeDispatch::MegakernelCroqtile
+                                                              : model::DecodeDispatch::Megakernel);
+    model::DeviceBatchState scratch;
+    scratch.mega_record_ops = true;  // op codes are recorded only for this profile
+    std::vector<float> output(static_cast<std::size_t>(batch) * m.config().vocab_size);
+    std::vector<std::int32_t> tokens(batch);
+    auto launch = [&](int limit) {
+        for (int row = 0; row < batch; ++row) { ptrs[row]->length = start[row]; tokens[row] = step_token(row, 0); }
+        scratch.mega_instruction_limit = limit;
+        const auto begin = std::chrono::steady_clock::now();
+        require(m.decode_batch(tokens.data(), batch, ptrs.data(), &scratch, output.data(), &error), error);
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+    };
+    launch(0);  // warm up and learn the program
+    const std::vector<int> ops = scratch.mega_op_codes;
+    const int total = static_cast<int>(ops.size());
+    for (int i = 0; i < 5; ++i) launch(0);
+    std::puts("profile,batch,context,prefix,op,ms");
+    // Interference on a shared GPU arrives in bursts that outlast a few back-to-back launches, so each
+    // prefix is timed once per sweep over all prefixes and the minimum over the sweeps is kept (a burst
+    // only ever makes a launch slower).
+    std::vector<int> prefixes;
+    for (int n = 1; n < total; ++n) prefixes.push_back(n);
+    prefixes.push_back(total);
+    std::vector<double> best(prefixes.size(), 1e30);
+    for (int sweep = 0; sweep < reps; ++sweep)
+        for (std::size_t i = 0; i < prefixes.size(); ++i) best[i] = std::min(best[i], launch(prefixes[i]));
+    for (std::size_t i = 0; i < prefixes.size(); ++i)
+        std::printf("profile,%d,%d,%d,%d,%.6f\n", batch, context, prefixes[i], ops[prefixes[i] - 1], best[i]);
 }
 
 // Numerical diagnostic (INSTINCT_MEGAKERNEL_DIAG=<steps>): conventional, the native megakernel and the
@@ -298,6 +361,7 @@ void diagnostic_test(const char* path, int steps) {
 void test() {
     if (const char* path = std::getenv("INSTINCT_TEST_MODEL")) {
         if (const char* diag = std::getenv("INSTINCT_MEGAKERNEL_DIAG")) diagnostic_test(path, std::atoi(diag));
+        else if (std::getenv("INSTINCT_MEGAKERNEL_PROFILE")) profile_test(path);
         else if (std::getenv("INSTINCT_MEGAKERNEL_PERF")) performance_test(path);
         else real_model_test(path);
     }

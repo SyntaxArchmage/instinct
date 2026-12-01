@@ -127,7 +127,193 @@ if (op == 2) {
     q_blk = q_blk + 456 * 4;
   }
 }
-if (op == 3) {
+// Linear has two partitions selected per instruction (prog column 14): 0 = per-(token,row) item
+// (batch < dispatch threshold, measured baseline), 1 = batch-amortized one warp per row.
+if (op == 3 && prog.at(pc, 14) == 0) {
+  s64 w_off = prog.at(pc, 1);
+  s64 x_base = prog.at(pc, 2);
+  s64 out_off = prog.at(pc, 3);
+  s64 type = prog.at(pc, 4);
+  s64 batch = prog.at(pc, 5);
+  s64 in_dim = prog.at(pc, 6);
+  s64 out_dim = prog.at(pc, 7);
+  s64 epi = prog.at(pc, 8);
+  s64 epi_off = prog.at(pc, 9);
+  s64 bias_off = prog.at(pc, 10);
+  s64 scale_off = prog.at(pc, 11);
+  s64 xs_base = prog.at(pc, 12);
+  s64 warp = t / 32;
+  s64 lane = t % 32;
+  s64 units32 = in_dim / 32;
+  s64 row_bytes = in_dim * 4;
+  if (type == 1) { row_bytes = units32 * 18; }
+  if (type == 2) { row_bytes = units32 * 20; }
+  if (type == 3) { row_bytes = (in_dim / 256) * 176; }
+  if (type == 4) { row_bytes = (in_dim / 256) * 210; }
+  s64 items = out_dim * batch;
+  shared f32 [128] red;
+  mutable s64 it = bx * 4 + warp;
+  while (it < items) {
+    s64 tkn = it / out_dim;
+    s64 row = it % out_dim;
+    s64 w_row = w_off + row * row_bytes;
+    s64 x_off = x_base + tkn * in_dim;
+    s64 xs_off = xs_base + tkn * units32;
+    f32 partial{0.0f};
+    if (type == 0) {
+mutable s64 k = lane;
+while (k < in_dim) {
+  partial += wf.at(w_row / 4 + k) * act.at(x_off + k);
+  k = k + 32;
+}
+    }
+    if (type == 1) {
+mutable s64 u = lane;
+while (u < units32) {
+  s64 boff = w_row + u * 18;
+  f32 d = __to<f32>(wh.at(boff / 2));
+  f32 xscale = act.at(xs_off + u);
+  mutable s32 isum = 0;
+  foreach i in [16] {
+    s32 byte = __to<s32>(wb.at(boff + 2 + i));
+    s32 lo = (byte & 15) - 8;
+    s32 hi = (byte >> 4) - 8;
+    isum = isum + lo * __to<s32>(q8.at(x_off + u * 32 + i)) + hi * __to<s32>(q8.at(x_off + u * 32 + 16 + i));
+  }
+  partial += d * xscale * __to<f32>(isum);
+  u = u + 32;
+}
+    }
+    if (type == 2) {
+mutable s64 u = lane;
+while (u < units32) {
+  s64 boff = w_row + u * 20;
+  f32 d = __to<f32>(wh.at(boff / 2));
+  f32 m = __to<f32>(wh.at(boff / 2 + 1));
+  f32 xscale = act.at(xs_off + u);
+  mutable s32 isum = 0;
+  mutable s32 asum = 0;
+  foreach i in [16] {
+    s32 byte = __to<s32>(wb.at(boff + 4 + i));
+    s32 lo = byte & 15;
+    s32 hi = byte >> 4;
+    s32 alo = __to<s32>(q8.at(x_off + u * 32 + i));
+    s32 ahi = __to<s32>(q8.at(x_off + u * 32 + 16 + i));
+    isum = isum + lo * alo + hi * ahi;
+    asum = asum + alo + ahi;
+  }
+  partial += xscale * (d * __to<f32>(isum) + m * __to<f32>(asum));
+  u = u + 32;
+}
+    }
+    if (type == 3) {
+mutable s64 G = 0;
+while (G < units32) {
+  s64 sb_i = G / 8;
+  s64 g = G - sb_i * 8;
+  s64 sbase = w_row + sb_i * 176;
+  f32 d = __to<f32>(wh.at(sbase / 2));
+  f32 dmin = __to<f32>(wh.at(sbase / 2 + 1));
+  mutable s32 sc = 0;
+  mutable s32 mn = 0;
+  if (g < 4) {
+    sc = __to<s32>(wb.at(sbase + 4 + g)) & 63;
+    mn = __to<s32>(wb.at(sbase + 8 + g)) & 63;
+  } else {
+    s64 i = g - 4;
+    s32 lo_s = __to<s32>(wb.at(sbase + 4 + i));
+    s32 hi_s = __to<s32>(wb.at(sbase + 8 + i));
+    s32 top = __to<s32>(wb.at(sbase + 12 + i));
+    sc = (top & 15) | ((lo_s / 64) * 16);
+    mn = (top / 16) | ((hi_s / 64) * 16);
+  }
+  s64 g_half = g / 2;
+  s32 ql_b = __to<s32>(wb.at(sbase + 48 + g_half * 32 + lane));
+  s32 low = (g - g_half * 2 == 1) ? ql_b / 16 : ql_b - (ql_b / 16) * 16;
+  s32 qh_b = __to<s32>(wb.at(sbase + 16 + lane));
+  mutable s64 k = 0;
+  mutable s32 pw = 1;
+  while (k < g) {
+    pw = pw * 2;
+    k = k + 1;
+  }
+  s32 hb = qh_b / pw;
+  s32 high = hb - (hb / 2) * 2;
+  s32 q = low + high * 16;
+  f32 wv = d * __to<f32>(sc) * __to<f32>(q) - dmin * __to<f32>(mn);
+  f32 xscale = act.at(xs_off + G);
+  s32 qa = __to<s32>(q8.at(x_off + G * 32 + lane));
+  partial += wv * (xscale * __to<f32>(qa));
+  G = G + 1;
+}
+    }
+    if (type == 4) {
+mutable s64 sbi = 0;
+s64 n_sb = in_dim / 256;
+while (sbi < n_sb) {
+  s64 blk = w_row + sbi * 210;
+  f32 d = __to<f32>(wh.at(blk / 2 + 104));
+  mutable s64 g = 0;
+  while (g < 8) {
+    s64 chunk = g / 4;
+    s64 rem = g - chunk * 4;
+    s64 rem_hi = rem / 2;
+    s64 p2 = rem - rem_hi * 2;
+    s32 lb = __to<s32>(wb.at(blk + chunk * 64 + p2 * 32 + lane));
+    s32 nib = rem_hi == 1 ? lb / 16 : lb - (lb / 16) * 16;
+    s32 qh_b = __to<s32>(wb.at(blk + 128 + chunk * 32 + lane));
+    mutable s64 k = 0;
+    mutable s32 pw = 1;
+    while (k < rem) {
+      pw = pw * 4;
+      k = k + 1;
+    }
+    s32 hb = qh_b / pw;
+    s32 qh_bits = hb - (hb / 4) * 4;
+    s32 q = nib + qh_bits * 16 - 32;
+    s32 sraw = __to<s32>(wb.at(blk + 192 + g * 2 + lane / 16));
+    s32 sc = sraw >= 128 ? sraw - 256 : sraw;
+    f32 wv = d * __to<f32>(sc) * __to<f32>(q);
+    partial += wv * act.at(x_off + sbi * 256 + g * 32 + lane);
+    g = g + 1;
+  }
+  sbi = sbi + 1;
+}
+    }
+    red.at(t) = partial;
+    sync.barrier : thread;
+    if (lane < 16) { red.at(t) = red.at(t) + red.at(t + 16); }
+    sync.barrier : thread;
+    if (lane < 8) { red.at(t) = red.at(t) + red.at(t + 8); }
+    sync.barrier : thread;
+    if (lane < 4) { red.at(t) = red.at(t) + red.at(t + 4); }
+    sync.barrier : thread;
+    if (lane < 2) { red.at(t) = red.at(t) + red.at(t + 2); }
+    sync.barrier : thread;
+    if (lane < 1) { red.at(t) = red.at(t) + red.at(t + 1); }
+    sync.barrier : thread;
+    if (lane == 0) {
+      f32 v = red.at(warp * 32);
+      s64 index = tkn * out_dim + row;
+      if (epi == 1) { v = v + act.at(epi_off + index); }
+      if (epi == 2) {
+        f32 g = act.at(epi_off + index);
+        v = v * (g / (1.0f + __exp(-g)));
+      }
+      if (epi == 3) { v = 1.0f / (1.0f + __exp(-v)); }
+      if (epi == 4) {
+        f32 z = v + wf.at(bias_off / 4 + row);
+        f32 sp = z;
+        if (z <= 20.0f) { sp = __log(1.0f + __exp(z)); }
+        v = sp * wf.at(scale_off / 4 + row);
+      }
+      act.at(out_off + index) = v;
+    }
+    sync.barrier : thread;
+    it = it + 456 * 4;
+  }
+}
+if (op == 3 && prog.at(pc, 14) != 0) {
   s64 w_off = prog.at(pc, 1);
   s64 x_base = prog.at(pc, 2);
   s64 out_off = prog.at(pc, 3);

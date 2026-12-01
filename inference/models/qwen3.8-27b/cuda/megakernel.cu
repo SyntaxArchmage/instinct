@@ -244,8 +244,15 @@ bool DeviceModel::decode_megakernel(const std::int32_t* tokens, int batch,
     };
     const auto arena = decode_dispatch_ == DecodeDispatch::MegakernelReuse
         ? kc::MegaArena::Reuse : kc::MegaArena::Separate;
+    if (scratch->mega_record_ops) {
+        scratch->mega_op_codes.clear();
+        for (const auto& op : plan.ops) scratch->mega_op_codes.push_back(static_cast<int>(op.op));
+    }
+    const int launched = scratch->mega_instruction_limit > 0
+        ? std::min(scratch->mega_instruction_limit, static_cast<int>(plan.ops.size()))
+        : static_cast<int>(plan.ops.size());
     if (kc::launch_megakernel(static_cast<const kc::MegaInstruction*>(scratch->mega_program.data()),
-            static_cast<int>(plan.ops.size()), arena, &scratch->mega_launch) != kc::Status::Ok)
+            launched, arena, &scratch->mega_launch) != kc::Status::Ok)
         return invalidate();
     if (ids ? !scratch->argmax.download(ids, token_bytes)
             : !scratch->logits.download(logits, bytes(vocab))) return invalidate();

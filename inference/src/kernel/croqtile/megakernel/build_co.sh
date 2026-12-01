@@ -3,14 +3,21 @@
 # cooperative launcher (MkArgs + megakernel_launch) derived from the kernel signature.
 # choreo's own host wrapper takes the address of an rvalue in cooperative mode, so the
 # repo convention applies: keep the __global__ kernel, own the launch.
-# usage: build_co.sh [out_dir]   env: CROQTILE_ROOT (choreo is CROQTILE_ROOT/build-release/choreo), MK_BLOCKS (default 456 = 114 SMs x 4 resident), MK_INSTALL=1 installs into generated/, CHOREO
+# usage: build_co.sh [out_dir]   env: MK_SOURCE=<file.co> uses that single self-contained .co instead of assembling mk.co.in (the tuning harness's candidates), CROQTILE_ROOT (choreo is CROQTILE_ROOT/build-release/choreo), MK_BLOCKS (default 456 = 114 SMs x 4 resident), MK_INSTALL=1 installs into generated/, CHOREO
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-out=${1:-$here}
+# The checked-in .co is the source of truth for tuning: regenerating it from mk.co.in would drop its
+# edits, so an out_dir is required (the tuning harness and run_test.sh always pass one).
+[ -n "${1:-}" ] || { echo "build_co.sh: pass an out_dir; not regenerating the checked-in .co" >&2; exit 2; }
+out=$1
 mkdir -p "$out"
 blocks=${MK_BLOCKS:-456}
 CHOREO=${CHOREO:-${CROQTILE_ROOT:-/home/albert/workspace/croqtile}/build-release/choreo}
-cpp -P -undef -nostdinc -x c -DMK_BLOCKS="$blocks" -I"$here" "$here/mk.co.in" > "$out/megakernel_croqtile.co"
+if [ -n "${MK_SOURCE:-}" ]; then
+  [ "$(readlink -f "$MK_SOURCE")" = "$(readlink -f "$out/megakernel_croqtile.co")" ] || cp "$MK_SOURCE" "$out/megakernel_croqtile.co"
+else
+  cpp -P -undef -nostdinc -x c -DMK_BLOCKS="$blocks" -I"$here" "$here/mk.co.in" > "$out/megakernel_croqtile.co"
+fi
 # Run inside $out with relative names so the generated comments carry no absolute paths.
 (cd "$out" && "$CHOREO" -es -t cute -arch=sm_90a megakernel_croqtile.co -o megakernel_croqtile.cu 2>choreo.log) \
   || { grep -E "error" -A3 "$out/choreo.log" | head -40; exit 1; }
