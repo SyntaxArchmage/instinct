@@ -26,6 +26,11 @@ SCENARIOS="bg-n16-burst bg-n64-burst bg-n256-burst bg-n64-poisson"
 SEED=1; REPS=1
 MAX_CONCURRENCY=8; MAX_QUEUED=512
 EXTRA=()
+# Publishing is the default: the run's table lands in the CSV and the README
+# background block. --no-readme keeps a scratch run out of versioned files.
+PUBLISH=1
+CSV_PATH="benchmark/readout/background.csv"
+README_PATH="README.md"
 
 # Sets the workload for one scenario; the replay concurrency is client-side.
 scenario_params() {
@@ -51,6 +56,9 @@ while [ $# -gt 0 ]; do
     --seed) SEED="$2"; shift 2 ;;
     --max-concurrency) MAX_CONCURRENCY="$2"; shift 2 ;;
     --max-queued) MAX_QUEUED="$2"; shift 2 ;;
+    --no-readme) PUBLISH=0; shift ;;
+    --csv) CSV_PATH="$2"; shift 2 ;;
+    --readme) README_PATH="$2"; shift 2 ;;
     --) shift; EXTRA=("$@"); break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -128,3 +136,11 @@ for scenario in $SCENARIOS; do
   python3 "$HERE/background_trace.py" compare --dir "$OUT/$scenario" \
     | tee "$OUT/$scenario/table.txt"
 done
+
+# Default publish: flatten every run into the CSV and rewrite the README
+# background block. The perf block is untouched, so the two stay incremental.
+if [ "$PUBLISH" = 1 ]; then
+  python3 "$HERE/readout_report.py" report --root "$OUT" \
+    --csv "$CSV_PATH" --readme "$README_PATH" > "$OUT/publish.out"
+  echo "published: $CSV_PATH, $README_PATH"
+fi
