@@ -1,0 +1,675 @@
+__co__ void megakernel(global s64 [NI, 32] prog, global s64 [NS, 8] seqs,
+                       global u8 [WB] wb, global f16 [WH] wh, global f32 [WF] wf,
+                       global f32 [AN] act, global s8 [QN] q8, global f32 [SN] st,
+                       global s32 [TN] tok) {
+  parallel bx by 456 : block<cooperative> {
+    foreach pc in [NI] {
+      s64 op = prog.at(pc, 0);
+      parallel t by 128 : thread {
+if (op == 0) {
+  s64 w_off = prog.at(pc, 1);
+  s64 tok_off = prog.at(pc, 2);
+  s64 out_off = prog.at(pc, 3);
+  s64 batch = prog.at(pc, 4);
+  s64 width = prog.at(pc, 5);
+  s64 units = width / 32;
+  s64 total = batch * units;
+  s64 warp = t / 32;
+  s64 lane = t % 32;
+  mutable s64 it = bx * 4 + warp;
+  while (it < total) {
+    s64 row = it / units;
+    s64 unit = it % units;
+    s64 token = tok.at(tok_off + row);
+    s64 boff = w_off + (token * units + unit) * 18;
+    f32 d = __to<f32>(wh.at(boff / 2));
+    s32 byte = __to<s32>(wb.at(boff + 2 + (lane % 16)));
+    s32 q = lane < 16 ? (byte & 15) : (byte >> 4);
+    act.at(out_off + row * width + unit * 32 + lane) = d * __to<f32>(q - 8);
+    it = it + 456 * 4;
+  }
+}
+if (op == 1) {
+  s64 n_x = prog.at(pc, 1);
+  s64 n_w = prog.at(pc, 2);
+  s64 n_gate = prog.at(pc, 3);
+  s64 n_out = prog.at(pc, 4);
+  s64 n_rows = prog.at(pc, 5);
+  s64 n_width = prog.at(pc, 6);
+  s64 n_xs = prog.at(pc, 7);
+  s64 n_os = prog.at(pc, 8);
+  f32 n_eps = __to<f32>(prog.at(pc, 9)) * 1.0e-12f;
+  s64 n_kind = prog.at(pc, 10);
+  s64 n_groups0 = prog.at(pc, 11);
+  s64 n_xb = prog.at(pc, 12);
+  s64 n_ob = prog.at(pc, 13);
+  s64 n_groups = n_groups0 > 0 ? n_groups0 : n_rows;
+  shared f32 [128] n_red;
+  mutable s64 n_row = bx;
+  while (n_row < n_rows) {
+    s64 n_in = (n_row / n_groups) * n_xb + (n_row % n_groups) * n_xs;
+    s64 n_ot = (n_row / n_groups) * n_ob + (n_row % n_groups) * n_os;
+    f32 n_sum{0.0f};
+    mutable s64 n_d = t;
+    while (n_d < n_width) {
+      f32 n_v = act.at(n_x + n_in + n_d);
+      n_sum += n_v * n_v;
+      n_d = n_d + 128;
+    }
+    n_red.at(t) = n_sum;
+    sync.barrier : block;
+    if (t < 64) { n_red.at(t) = n_red.at(t) + n_red.at(t + 64); }
+    sync.barrier : block;
+    if (t < 32) { n_red.at(t) = n_red.at(t) + n_red.at(t + 32); }
+    sync.barrier : block;
+    if (t < 16) { n_red.at(t) = n_red.at(t) + n_red.at(t + 16); }
+    sync.barrier : block;
+    if (t < 8) { n_red.at(t) = n_red.at(t) + n_red.at(t + 8); }
+    sync.barrier : block;
+    if (t < 4) { n_red.at(t) = n_red.at(t) + n_red.at(t + 4); }
+    sync.barrier : block;
+    if (t < 2) { n_red.at(t) = n_red.at(t) + n_red.at(t + 2); }
+    sync.barrier : block;
+    if (t < 1) { n_red.at(t) = n_red.at(t) + n_red.at(t + 1); }
+    sync.barrier : block;
+    f32 n_total = n_red.at(0);
+    f32 n_mean = n_kind == 1 ? n_total : n_total / __to<f32>(n_width);
+    f32 n_inv = __rsqrt(n_mean + n_eps);
+    mutable s64 n_e = t;
+    while (n_e < n_width) {
+      f32 n_y = act.at(n_x + n_in + n_e) * n_inv;
+      if (n_w >= 0) { n_y = n_y * wf.at(n_w / 4 + n_e); }
+      if (n_kind == 2) {
+        f32 n_g = act.at(n_gate + n_row * n_width + n_e);
+        n_y = n_y * (n_g / (1.0f + __exp(-n_g)));
+      }
+      act.at(n_out + n_ot + n_e) = n_y;
+      n_e = n_e + 128;
+    }
+    sync.barrier : block;
+    n_row = n_row + 456;
+  }
+}
+if (op == 2) {
+  s64 q_x = prog.at(pc, 1);
+  s64 q_out = prog.at(pc, 2);
+  s64 q_scales = prog.at(pc, 3);
+  s64 q_elements = prog.at(pc, 4);
+  s64 q_blocks = q_elements / 32;
+  s64 q_lane = t % 32;
+  shared f32 [128] q_red;
+  mutable s64 q_blk = bx * 4 + t / 32;
+  while (q_blk < q_blocks) {
+    f32 q_v = act.at(q_x + q_blk * 32 + q_lane);
+    f32 q_a = __fabs(q_v);
+    f32 q_m{0.0f};
+    q_m = q_a > q_m ? q_a : q_m;
+    q_red.at(t) = q_m;
+    sync.barrier : thread;
+    if (q_lane < 16) { f32 q_o = q_red.at(t + 16); q_red.at(t) = q_o > q_red.at(t) ? q_o : q_red.at(t); }
+    sync.barrier : thread;
+    if (q_lane < 8) { f32 q_o = q_red.at(t + 8); q_red.at(t) = q_o > q_red.at(t) ? q_o : q_red.at(t); }
+    sync.barrier : thread;
+    if (q_lane < 4) { f32 q_o = q_red.at(t + 4); q_red.at(t) = q_o > q_red.at(t) ? q_o : q_red.at(t); }
+    sync.barrier : thread;
+    if (q_lane < 2) { f32 q_o = q_red.at(t + 2); q_red.at(t) = q_o > q_red.at(t) ? q_o : q_red.at(t); }
+    sync.barrier : thread;
+    if (q_lane < 1) { f32 q_o = q_red.at(t + 1); q_red.at(t) = q_o > q_red.at(t) ? q_o : q_red.at(t); }
+    sync.barrier : thread;
+    f32 q_max = q_red.at(t - q_lane);
+    f32 q_scale = q_max / 127.0f;
+    f32 q_inv = q_scale > 0.0f ? 1.0f / q_scale : 0.0f;
+    f32 q_p = q_v * q_inv;
+    f32 q_r = (q_p + 12582912.0f) - 12582912.0f;
+    if (q_lane == 0) { act.at(q_scales + q_blk) = q_scale; }
+    q8.at(q_out + q_blk * 32 + q_lane) = __to<s8>(__to<s32>(q_r));
+    sync.barrier : thread;
+    q_blk = q_blk + 456 * 4;
+  }
+}
+if (op == 3) {
+  s64 w_off = prog.at(pc, 1);
+  s64 x_base = prog.at(pc, 2);
+  s64 out_off = prog.at(pc, 3);
+  s64 type = prog.at(pc, 4);
+  s64 batch = prog.at(pc, 5);
+  s64 in_dim = prog.at(pc, 6);
+  s64 out_dim = prog.at(pc, 7);
+  s64 epi = prog.at(pc, 8);
+  s64 epi_off = prog.at(pc, 9);
+  s64 bias_off = prog.at(pc, 10);
+  s64 scale_off = prog.at(pc, 11);
+  s64 xs_base = prog.at(pc, 12);
+  s64 warp = t / 32;
+  s64 lane = t % 32;
+  s64 units32 = in_dim / 32;
+  s64 row_bytes = in_dim * 4;
+  if (type == 1) { row_bytes = units32 * 18; }
+  if (type == 2) { row_bytes = units32 * 20; }
+  if (type == 3) { row_bytes = (in_dim / 256) * 176; }
+  if (type == 4) { row_bytes = (in_dim / 256) * 210; }
+  s64 items = out_dim * batch;
+  shared f32 [128] red;
+  mutable s64 it = bx * 4 + warp;
+  while (it < items) {
+    s64 tkn = it / out_dim;
+    s64 row = it % out_dim;
+    s64 w_row = w_off + row * row_bytes;
+    s64 x_off = x_base + tkn * in_dim;
+    s64 xs_off = xs_base + tkn * units32;
+    f32 partial{0.0f};
+    if (type == 0) {
+mutable s64 k = lane;
+while (k < in_dim) {
+  partial += wf.at(w_row / 4 + k) * act.at(x_off + k);
+  k = k + 32;
+}
+    }
+    if (type == 1) {
+mutable s64 u = lane;
+while (u < units32) {
+  s64 boff = w_row + u * 18;
+  f32 d = __to<f32>(wh.at(boff / 2));
+  f32 xscale = act.at(xs_off + u);
+  mutable s32 isum = 0;
+  foreach i in [16] {
+    s32 byte = __to<s32>(wb.at(boff + 2 + i));
+    s32 lo = (byte & 15) - 8;
+    s32 hi = (byte >> 4) - 8;
+    isum = isum + lo * __to<s32>(q8.at(x_off + u * 32 + i)) + hi * __to<s32>(q8.at(x_off + u * 32 + 16 + i));
+  }
+  partial += d * xscale * __to<f32>(isum);
+  u = u + 32;
+}
+    }
+    if (type == 2) {
+mutable s64 u = lane;
+while (u < units32) {
+  s64 boff = w_row + u * 20;
+  f32 d = __to<f32>(wh.at(boff / 2));
+  f32 m = __to<f32>(wh.at(boff / 2 + 1));
+  f32 xscale = act.at(xs_off + u);
+  mutable s32 isum = 0;
+  mutable s32 asum = 0;
+  foreach i in [16] {
+    s32 byte = __to<s32>(wb.at(boff + 4 + i));
+    s32 lo = byte & 15;
+    s32 hi = byte >> 4;
+    s32 alo = __to<s32>(q8.at(x_off + u * 32 + i));
+    s32 ahi = __to<s32>(q8.at(x_off + u * 32 + 16 + i));
+    isum = isum + lo * alo + hi * ahi;
+    asum = asum + alo + ahi;
+  }
+  partial += xscale * (d * __to<f32>(isum) + m * __to<f32>(asum));
+  u = u + 32;
+}
+    }
+    if (type == 3) {
+mutable s64 G = 0;
+while (G < units32) {
+  s64 sb_i = G / 8;
+  s64 g = G - sb_i * 8;
+  s64 sbase = w_row + sb_i * 176;
+  f32 d = __to<f32>(wh.at(sbase / 2));
+  f32 dmin = __to<f32>(wh.at(sbase / 2 + 1));
+  mutable s32 sc = 0;
+  mutable s32 mn = 0;
+  if (g < 4) {
+    sc = __to<s32>(wb.at(sbase + 4 + g)) & 63;
+    mn = __to<s32>(wb.at(sbase + 8 + g)) & 63;
+  } else {
+    s64 i = g - 4;
+    s32 lo_s = __to<s32>(wb.at(sbase + 4 + i));
+    s32 hi_s = __to<s32>(wb.at(sbase + 8 + i));
+    s32 top = __to<s32>(wb.at(sbase + 12 + i));
+    sc = (top & 15) | ((lo_s / 64) * 16);
+    mn = (top / 16) | ((hi_s / 64) * 16);
+  }
+  s64 g_half = g / 2;
+  s32 ql_b = __to<s32>(wb.at(sbase + 48 + g_half * 32 + lane));
+  s32 low = (g - g_half * 2 == 1) ? ql_b / 16 : ql_b - (ql_b / 16) * 16;
+  s32 qh_b = __to<s32>(wb.at(sbase + 16 + lane));
+  mutable s64 k = 0;
+  mutable s32 pw = 1;
+  while (k < g) {
+    pw = pw * 2;
+    k = k + 1;
+  }
+  s32 hb = qh_b / pw;
+  s32 high = hb - (hb / 2) * 2;
+  s32 q = low + high * 16;
+  f32 wv = d * __to<f32>(sc) * __to<f32>(q) - dmin * __to<f32>(mn);
+  f32 xscale = act.at(xs_off + G);
+  s32 qa = __to<s32>(q8.at(x_off + G * 32 + lane));
+  partial += wv * (xscale * __to<f32>(qa));
+  G = G + 1;
+}
+    }
+    if (type == 4) {
+mutable s64 sbi = 0;
+s64 n_sb = in_dim / 256;
+while (sbi < n_sb) {
+  s64 blk = w_row + sbi * 210;
+  f32 d = __to<f32>(wh.at(blk / 2 + 104));
+  mutable s64 g = 0;
+  while (g < 8) {
+    s64 chunk = g / 4;
+    s64 rem = g - chunk * 4;
+    s64 rem_hi = rem / 2;
+    s64 p2 = rem - rem_hi * 2;
+    s32 lb = __to<s32>(wb.at(blk + chunk * 64 + p2 * 32 + lane));
+    s32 nib = rem_hi == 1 ? lb / 16 : lb - (lb / 16) * 16;
+    s32 qh_b = __to<s32>(wb.at(blk + 128 + chunk * 32 + lane));
+    mutable s64 k = 0;
+    mutable s32 pw = 1;
+    while (k < rem) {
+      pw = pw * 4;
+      k = k + 1;
+    }
+    s32 hb = qh_b / pw;
+    s32 qh_bits = hb - (hb / 4) * 4;
+    s32 q = nib + qh_bits * 16 - 32;
+    s32 sraw = __to<s32>(wb.at(blk + 192 + g * 2 + lane / 16));
+    s32 sc = sraw >= 128 ? sraw - 256 : sraw;
+    f32 wv = d * __to<f32>(sc) * __to<f32>(q);
+    partial += wv * act.at(x_off + sbi * 256 + g * 32 + lane);
+    g = g + 1;
+  }
+  sbi = sbi + 1;
+}
+    }
+    red.at(t) = partial;
+    sync.barrier : thread;
+    if (lane < 16) { red.at(t) = red.at(t) + red.at(t + 16); }
+    sync.barrier : thread;
+    if (lane < 8) { red.at(t) = red.at(t) + red.at(t + 8); }
+    sync.barrier : thread;
+    if (lane < 4) { red.at(t) = red.at(t) + red.at(t + 4); }
+    sync.barrier : thread;
+    if (lane < 2) { red.at(t) = red.at(t) + red.at(t + 2); }
+    sync.barrier : thread;
+    if (lane < 1) { red.at(t) = red.at(t) + red.at(t + 1); }
+    sync.barrier : thread;
+    if (lane == 0) {
+      f32 v = red.at(warp * 32);
+      s64 index = tkn * out_dim + row;
+      if (epi == 1) { v = v + act.at(epi_off + index); }
+      if (epi == 2) {
+        f32 g = act.at(epi_off + index);
+        v = v * (g / (1.0f + __exp(-g)));
+      }
+      if (epi == 3) { v = 1.0f / (1.0f + __exp(-v)); }
+      if (epi == 4) {
+        f32 z = v + wf.at(bias_off / 4 + row);
+        f32 sp = z;
+        if (z <= 20.0f) { sp = __log(1.0f + __exp(z)); }
+        v = sp * wf.at(scale_off / 4 + row);
+      }
+      act.at(out_off + index) = v;
+    }
+    sync.barrier : thread;
+    it = it + 456 * 4;
+  }
+}
+if (op == 4) {
+  s64 conv_x = prog.at(pc, 1);
+  s64 conv_w = prog.at(pc, 2);
+  s64 conv_out = prog.at(pc, 3);
+  s64 conv_row0 = prog.at(pc, 4);
+  s64 conv_batch = prog.at(pc, 5);
+  s64 conv_ch = prog.at(pc, 6);
+  s64 conv_taps = prog.at(pc, 7);
+  s64 conv_total = conv_batch * conv_ch;
+  mutable s64 conv_it = bx * 128 + t;
+  while (conv_it < conv_total) {
+    s64 conv_r = conv_it / conv_ch;
+    s64 conv_c = conv_it % conv_ch;
+    s64 conv_win = seqs.at(conv_row0 + conv_r, 2);
+    s64 conv_past = seqs.at(conv_row0 + conv_r, 4);
+    f32 conv_xv = act.at(conv_x + conv_r * conv_ch + conv_c);
+    f32 conv_acc{0.0f};
+    mutable s64 conv_j = 0;
+    while (conv_j < conv_taps) {
+      s64 conv_slot = (conv_past + 1 + conv_j) % conv_taps;
+      f32 conv_v = conv_j == conv_taps - 1 ? conv_xv : st.at(conv_win + conv_slot * conv_ch + conv_c);
+      conv_acc += wf.at(conv_w / 4 + conv_c * conv_taps + conv_j) * conv_v;
+      conv_j = conv_j + 1;
+    }
+    f32 conv_sig = conv_acc / (1.0f + __exp(-conv_acc));
+    act.at(conv_out + conv_r * conv_ch + conv_c) = conv_sig;
+    st.at(conv_win + (conv_past % conv_taps) * conv_ch + conv_c) = conv_xv;
+    conv_it = conv_it + 456 * 128;
+  }
+}
+if (op == 5) {
+  s64 qkv_off = prog.at(pc, 1);
+  s64 alpha_off = prog.at(pc, 2);
+  s64 beta_off = prog.at(pc, 3);
+  s64 out_off = prog.at(pc, 4);
+  s64 seq_row0 = prog.at(pc, 5);
+  s64 batch = prog.at(pc, 6);
+  s64 heads = prog.at(pc, 7);
+  s64 key_heads = prog.at(pc, 8);
+  s64 key_dim = prog.at(pc, 9);
+  s64 value_dim = prog.at(pc, 10);
+  s64 gdn_qdim = key_heads * key_dim;
+  s64 gdn_channels = 2 * gdn_qdim + heads * value_dim;
+  f32 gdn_scale = 1.0f / __sqrt(__to<f32>(key_dim));
+  shared f32 [128] gdn_q;
+  shared f32 [128] gdn_k;
+  mutable s64 gdn_task = bx;
+  while (gdn_task < batch * heads) {
+    s64 gdn_row = gdn_task / heads;
+    s64 gdn_head = gdn_task % heads;
+    s64 gdn_kh = gdn_head % key_heads;
+    s64 gdn_base = qkv_off + gdn_row * gdn_channels;
+    s64 gdn_rec = seqs.at(seq_row0 + gdn_row, 3);
+    mutable s64 gdn_kk = t;
+    while (gdn_kk < key_dim) {
+      gdn_q.at(gdn_kk) = act.at(gdn_base + gdn_kh * key_dim + gdn_kk);
+      gdn_k.at(gdn_kk) = act.at(gdn_base + gdn_qdim + gdn_kh * key_dim + gdn_kk);
+      gdn_kk = gdn_kk + 128;
+    }
+    sync.barrier : block;
+    if (t < value_dim) {
+      f32 gdn_decay = __exp(act.at(alpha_off + gdn_row * heads + gdn_head));
+      f32 gdn_beta = act.at(beta_off + gdn_row * heads + gdn_head);
+      f32 gdn_v = act.at(gdn_base + 2 * gdn_qdim + gdn_head * value_dim + t);
+      f32 gdn_ks{0.0f};
+      mutable s64 gdn_i = 0;
+      while (gdn_i < key_dim) {
+        gdn_ks += st.at(gdn_rec + (gdn_head * key_dim + gdn_i) * value_dim + t) * gdn_k.at(gdn_i);
+        gdn_i = gdn_i + 1;
+      }
+      f32 gdn_delta = (gdn_v - gdn_decay * gdn_ks) * gdn_beta;
+      f32 gdn_value{0.0f};
+      mutable s64 gdn_j = 0;
+      while (gdn_j < key_dim) {
+        s64 gdn_idx = gdn_rec + (gdn_head * key_dim + gdn_j) * value_dim + t;
+        f32 gdn_cell = st.at(gdn_idx) * gdn_decay + gdn_k.at(gdn_j) * gdn_delta;
+        st.at(gdn_idx) = gdn_cell;
+        gdn_value += gdn_cell * gdn_q.at(gdn_j);
+        gdn_j = gdn_j + 1;
+      }
+      act.at(out_off + (gdn_row * heads + gdn_head) * value_dim + t) = gdn_value * gdn_scale;
+    }
+    sync.barrier : block;
+    gdn_task = gdn_task + 456;
+  }
+}
+if (op == 6) {
+  s64 rope_x = prog.at(pc, 1);
+  s64 rope_cos = prog.at(pc, 2);
+  s64 rope_sin = prog.at(pc, 3);
+  s64 rope_row0 = prog.at(pc, 4);
+  s64 rope_batch = prog.at(pc, 5);
+  s64 rope_heads = prog.at(pc, 6);
+  s64 rope_width = prog.at(pc, 7);
+  s64 rope_rot = prog.at(pc, 8);
+  s64 rope_half = rope_rot / 2;
+  s64 rope_pairs = rope_heads * rope_half;
+  s64 rope_total = rope_batch * rope_pairs;
+  mutable s64 rope_it = bx * 128 + t;
+  while (rope_it < rope_total) {
+    s64 rope_r = rope_it / rope_pairs;
+    s64 rope_rem = rope_it % rope_pairs;
+    s64 rope_h = rope_rem / rope_half;
+    s64 rope_i = rope_rem % rope_half;
+    s64 rope_past = seqs.at(rope_row0 + rope_r, 4);
+    s64 rope_tab = rope_past * rope_half + rope_i;
+    f32 rope_cv = wf.at(rope_cos / 4 + rope_tab);
+    f32 rope_sv = wf.at(rope_sin / 4 + rope_tab);
+    s64 rope_base = rope_x + (rope_r * rope_heads + rope_h) * rope_width;
+    f32 rope_lo = act.at(rope_base + rope_i);
+    f32 rope_hi = act.at(rope_base + rope_i + rope_half);
+    act.at(rope_base + rope_i) = rope_lo * rope_cv - rope_hi * rope_sv;
+    act.at(rope_base + rope_i + rope_half) = rope_lo * rope_sv + rope_hi * rope_cv;
+    rope_it = rope_it + 456 * 128;
+  }
+}
+if (op == 7) {
+  s64 cache_k = prog.at(pc, 1);
+  s64 cache_v = prog.at(pc, 2);
+  s64 cache_row0 = prog.at(pc, 3);
+  s64 cache_batch = prog.at(pc, 4);
+  s64 cache_width = prog.at(pc, 5);
+  s64 cache_total = cache_batch * cache_width;
+  mutable s64 cache_it = bx * 128 + t;
+  while (cache_it < cache_total) {
+    s64 cache_r = cache_it / cache_width;
+    s64 cache_c = cache_it % cache_width;
+    s64 cache_past = seqs.at(cache_row0 + cache_r, 4);
+    s64 cache_kd = seqs.at(cache_row0 + cache_r, 0) + cache_past * cache_width + cache_c;
+    s64 cache_vd = seqs.at(cache_row0 + cache_r, 1) + cache_past * cache_width + cache_c;
+    st.at(cache_kd) = act.at(cache_k + cache_r * cache_width + cache_c);
+    st.at(cache_vd) = act.at(cache_v + cache_r * cache_width + cache_c);
+    cache_it = cache_it + 456 * 128;
+  }
+}
+if (op == 8) {
+  s64 at_q_off = prog.at(pc, 1);
+  s64 at_qg_off = prog.at(pc, 2);
+  s64 at_out_off = prog.at(pc, 3);
+  s64 at_seq0 = prog.at(pc, 4);
+  s64 at_batch = prog.at(pc, 5);
+  s64 at_heads = prog.at(pc, 6);
+  s64 at_kv_heads = prog.at(pc, 7);
+  s64 at_width = prog.at(pc, 8);
+  s64 at_group = at_heads / at_kv_heads;
+  s64 at_total = at_batch * at_heads;
+  f32 at_norm = __sqrt(__to<f32>(at_width));
+  shared f32 [16] at_sc;
+  shared f32 [4] at_ms;
+  shared f32 [128] at_red;
+  shared f32 [256] at_acc;
+  mutable s64 at_task = bx;
+  while (at_task < at_total) {
+    s64 at_row = at_task / at_heads;
+    s64 at_head = at_task % at_heads;
+    s64 at_kvh = at_head / at_group;
+    s64 at_srow = at_seq0 + at_row;
+    s64 at_k_off = seqs.at(at_srow, 0);
+    s64 at_v_off = seqs.at(at_srow, 1);
+    s64 at_past = seqs.at(at_srow, 4);
+    s64 at_head_off = (at_row * at_heads + at_head) * at_width;
+    s64 at_q_base = at_q_off + at_head_off;
+    s64 at_warp = t / 32;
+    s64 at_lane = t % 32;
+    if (t == 0) {
+      at_ms.at(0) = -3.0e38f;
+      at_ms.at(1) = 0.0f;
+    }
+    at_acc.at(t) = 0.0f;
+    at_acc.at(t + 128) = 0.0f;
+    sync.barrier : block;
+    mutable s64 at_first = 0;
+    while (at_first <= at_past) {
+      s64 at_rem = at_past + 1 - at_first;
+      s64 at_count = at_rem < 16 ? at_rem : 16;
+      mutable s64 at_j = at_warp;
+      while (at_j < at_count) {
+        s64 at_key = at_first + at_j;
+        s64 at_kbase = at_k_off + (at_key * at_kv_heads + at_kvh) * at_width;
+        f32 at_part{0.0f};
+        mutable s64 at_d = at_lane;
+        while (at_d < at_width) {
+          at_part += act.at(at_q_base + at_d) * st.at(at_kbase + at_d);
+          at_d = at_d + 32;
+        }
+        at_red.at(t) = at_part;
+        sync.barrier : thread;
+        if (at_lane == 0) {
+          f32 at_dot{0.0f};
+          mutable s64 at_l = 0;
+          while (at_l < 32) {
+            at_dot += at_red.at(at_warp * 32 + at_l);
+            at_l = at_l + 1;
+          }
+          at_sc.at(at_j) = at_dot / at_norm;
+        }
+        sync.barrier : thread;
+        at_j = at_j + 4;
+      }
+      sync.barrier : block;
+      if (t == 0) {
+        f32 at_old_m = at_ms.at(0);
+        f32 at_tmax = at_old_m;
+        mutable s64 at_c = 0;
+        while (at_c < at_count) {
+          at_tmax = __max(at_tmax, at_sc.at(at_c));
+          at_c = at_c + 1;
+        }
+        f32 at_r = __exp(at_old_m - at_tmax);
+        f32 at_sum{0.0f};
+        at_c = 0;
+        while (at_c < at_count) {
+          f32 at_p = __exp(at_sc.at(at_c) - at_tmax);
+          at_sc.at(at_c) = at_p;
+          at_sum += at_p;
+          at_c = at_c + 1;
+        }
+        at_ms.at(0) = at_tmax;
+        at_ms.at(1) = at_ms.at(1) * at_r + at_sum;
+        at_ms.at(2) = at_r;
+      }
+      sync.barrier : block;
+      f32 at_r2 = at_ms.at(2);
+      f32 at_v0{0.0f};
+      f32 at_v1{0.0f};
+      mutable s64 at_c2 = 0;
+      while (at_c2 < at_count) {
+        s64 at_vkey = at_first + at_c2;
+        f32 at_pw = at_sc.at(at_c2);
+        s64 at_vb = at_v_off + (at_vkey * at_kv_heads + at_kvh) * at_width;
+        if (t < at_width) { at_v0 += at_pw * st.at(at_vb + t); }
+        if (t + 128 < at_width) { at_v1 += at_pw * st.at(at_vb + t + 128); }
+        at_c2 = at_c2 + 1;
+      }
+      if (t < at_width) { at_acc.at(t) = at_acc.at(t) * at_r2 + at_v0; }
+      if (t + 128 < at_width) { at_acc.at(t + 128) = at_acc.at(t + 128) * at_r2 + at_v1; }
+      sync.barrier : block;
+      at_first = at_first + 16;
+    }
+    f32 at_den = at_ms.at(1);
+    if (t < at_width) {
+      f32 at_g = act.at(at_qg_off + 2 * at_head_off + at_width + t);
+      act.at(at_out_off + at_head_off + t) = (at_acc.at(t) / at_den) * (1.0f / (1.0f + __exp(-at_g)));
+    }
+    if (t + 128 < at_width) {
+      f32 at_g1 = act.at(at_qg_off + 2 * at_head_off + at_width + t + 128);
+      act.at(at_out_off + at_head_off + t + 128) = (at_acc.at(t + 128) / at_den) * (1.0f / (1.0f + __exp(-at_g1)));
+    }
+    sync.barrier : block;
+    at_task = at_task + 456;
+  }
+}
+if (op == 9) {
+  s64 a_x = prog.at(pc, 1);
+  s64 a_ids = prog.at(pc, 2);
+  s64 a_batch = prog.at(pc, 3);
+  s64 a_width = prog.at(pc, 4);
+  shared f32 [128] a_val;
+  shared s32 [128] a_idx;
+  shared s32 [128] a_bad;
+  mutable s64 a_row = bx;
+  while (a_row < a_batch) {
+    f32 a_best{-3.4028234663852886e38f};
+    s32 a_bi = 2147483647;
+    s32 a_nb = 0;
+    mutable s64 a_i = t;
+    while (a_i < a_width) {
+      f32 a_v = act.at(a_x + a_row * a_width + a_i);
+      if (!(__fabs(a_v) <= 3.4028234663852886e38f)) { a_nb = 1; }
+      if (a_v > a_best || (a_v == a_best && __to<s32>(a_i) < a_bi)) {
+        a_best = a_v;
+        a_bi = __to<s32>(a_i);
+      }
+      a_i = a_i + 128;
+    }
+    a_val.at(t) = a_best;
+    a_idx.at(t) = a_bi;
+    a_bad.at(t) = a_nb;
+    sync.barrier : block;
+    if (t < 64) {
+      f32 a_ov = a_val.at(t + 64);
+      s32 a_oi = a_idx.at(t + 64);
+      if (a_ov > a_val.at(t) || (a_ov == a_val.at(t) && a_oi < a_idx.at(t))) {
+        a_val.at(t) = a_ov;
+        a_idx.at(t) = a_oi;
+      }
+      a_bad.at(t) = a_bad.at(t) | a_bad.at(t + 64);
+    }
+    sync.barrier : block;
+    if (t < 32) {
+      f32 a_ov = a_val.at(t + 32);
+      s32 a_oi = a_idx.at(t + 32);
+      if (a_ov > a_val.at(t) || (a_ov == a_val.at(t) && a_oi < a_idx.at(t))) {
+        a_val.at(t) = a_ov;
+        a_idx.at(t) = a_oi;
+      }
+      a_bad.at(t) = a_bad.at(t) | a_bad.at(t + 32);
+    }
+    sync.barrier : block;
+    if (t < 16) {
+      f32 a_ov = a_val.at(t + 16);
+      s32 a_oi = a_idx.at(t + 16);
+      if (a_ov > a_val.at(t) || (a_ov == a_val.at(t) && a_oi < a_idx.at(t))) {
+        a_val.at(t) = a_ov;
+        a_idx.at(t) = a_oi;
+      }
+      a_bad.at(t) = a_bad.at(t) | a_bad.at(t + 16);
+    }
+    sync.barrier : block;
+    if (t < 8) {
+      f32 a_ov = a_val.at(t + 8);
+      s32 a_oi = a_idx.at(t + 8);
+      if (a_ov > a_val.at(t) || (a_ov == a_val.at(t) && a_oi < a_idx.at(t))) {
+        a_val.at(t) = a_ov;
+        a_idx.at(t) = a_oi;
+      }
+      a_bad.at(t) = a_bad.at(t) | a_bad.at(t + 8);
+    }
+    sync.barrier : block;
+    if (t < 4) {
+      f32 a_ov = a_val.at(t + 4);
+      s32 a_oi = a_idx.at(t + 4);
+      if (a_ov > a_val.at(t) || (a_ov == a_val.at(t) && a_oi < a_idx.at(t))) {
+        a_val.at(t) = a_ov;
+        a_idx.at(t) = a_oi;
+      }
+      a_bad.at(t) = a_bad.at(t) | a_bad.at(t + 4);
+    }
+    sync.barrier : block;
+    if (t < 2) {
+      f32 a_ov = a_val.at(t + 2);
+      s32 a_oi = a_idx.at(t + 2);
+      if (a_ov > a_val.at(t) || (a_ov == a_val.at(t) && a_oi < a_idx.at(t))) {
+        a_val.at(t) = a_ov;
+        a_idx.at(t) = a_oi;
+      }
+      a_bad.at(t) = a_bad.at(t) | a_bad.at(t + 2);
+    }
+    sync.barrier : block;
+    if (t < 1) {
+      f32 a_ov = a_val.at(t + 1);
+      s32 a_oi = a_idx.at(t + 1);
+      if (a_ov > a_val.at(t) || (a_ov == a_val.at(t) && a_oi < a_idx.at(t))) {
+        a_val.at(t) = a_ov;
+        a_idx.at(t) = a_oi;
+      }
+      a_bad.at(t) = a_bad.at(t) | a_bad.at(t + 1);
+    }
+    sync.barrier : block;
+    if (t == 0) {
+      if (a_bad.at(0) != 0) { tok.at(a_ids + a_row) = -1; }
+      if (a_bad.at(0) == 0) { tok.at(a_ids + a_row) = a_idx.at(0); }
+    }
+    sync.barrier : block;
+    a_row = a_row + 456;
+  }
+}
+      }
+      sync.barrier : block;
+    }
+  }
+}

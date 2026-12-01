@@ -1,0 +1,26 @@
+// CroqTile whole-model megakernel skeleton. See README.md for the contract.
+// Assembled with cpp -P (build_co.sh); each op body lives in ops/<name>.inc.
+// MK_BLOCKS is injected with -D and must not exceed the cooperative residency.
+__co__ void megakernel(global s64 [NI, 32] prog, global s64 [NS, 8] seqs,
+                       global u8 [WB] wb, global f16 [WH] wh, global f32 [WF] wf,
+                       global f32 [AN] act, global s8 [QN] q8, global f32 [SN] st,
+                       global s32 [TN] tok) {
+  parallel bx by MK_BLOCKS : block<cooperative> {
+    foreach pc in [NI] {
+      s64 op = prog.at(pc, 0);
+      parallel t by 128 : thread {
+#include "ops/embed.inc"
+#include "ops/norm.inc"
+#include "ops/quantize.inc"
+#include "ops/linear.inc"
+#include "ops/conv.inc"
+#include "ops/gdn.inc"
+#include "ops/rope.inc"
+#include "ops/cache.inc"
+#include "ops/attention.inc"
+#include "ops/argmax.inc"
+      }
+      sync.barrier : block;
+    }
+  }
+}
