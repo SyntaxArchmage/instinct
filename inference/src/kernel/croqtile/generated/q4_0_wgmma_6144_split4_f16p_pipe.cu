@@ -32,6 +32,15 @@
 // head of the staged block the qs byte next to it uses: stage*4608 + i*72 +
 // (j/32)*18, +36 for the second half. Same bits and same multiply order, so
 // the f16 partials stay bitwise. Reapply after regeneration.
+// Post-generation repair (magic-bias pair decode): each apply site walks its
+// 32 values in pairs (j even, so j and j + 1 sit in the same 32-value block
+// and the same nibble half, and read adjacent bytes of one aligned 16-bit
+// word). The pair's two nibbles are masked into the low bits of two halves,
+// OR-ed with the f16 exponent 0x6400 (= 1024 + nibble, exact), then __hsub2 of
+// 1032 gives nibble - 8 exactly; one __hmul2 by the block scale replaces the
+// per-value int select, int-to-float and f16 multiply. Each product is the
+// same single f16 rounding of an exact product, so the partials stay bitwise.
+// Reapply after regeneration.
 // linear_arm.cu includes this file and owns the launch.
 
 
@@ -202,10 +211,17 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_6144_split4
           int __frag_iv_i = 0;
           int __frag_iv_j = 0;
           #pragma unroll
-          for (int __r = 0; __r < 32; ++__r) {
+          for (int __r = 0; __r < 32; __r += 2) {
             __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
             __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-            lhs_f0[__r] = *((f16*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+            const unsigned __qs = (unsigned)*((const unsigned short*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1))));
+            const unsigned __v = ((__frag_iv_j % 32 < 16) ? __qs : (__qs >> 4)) & 0x0F0Fu;
+            const __half2 __p = __halves2half2(__ushort_as_half((unsigned short)((__v & 0xFu) | 0x6400u)), __ushort_as_half((unsigned short)(((__v >> 8) & 0xFu) | 0x6400u)));
+            const __half2 __bias = __halves2half2(__ushort_as_half((unsigned short)0x6408u), __ushort_as_half((unsigned short)0x6408u));
+            const f16 __s = *((f16*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18)));
+            const __half2 __w = __hmul2(__hsub2(__p, __bias), __halves2half2(__s, __s));
+            lhs_f0[__r] = __low2half(__w);
+            lhs_f0[__r + 1] = __high2half(__w);
           }
         } // apply lhs_f0
         warpgroup_fence_operand(acc);
@@ -245,10 +261,17 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_6144_split4
           int __frag_iv_i = 0;
           int __frag_iv_j = 0;
           #pragma unroll
-          for (int __r = 0; __r < 32; ++__r) {
+          for (int __r = 0; __r < 32; __r += 2) {
             __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
             __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-            lhs_f1[__r] = *((f16*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (wcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+            const unsigned __qs = (unsigned)*((const unsigned short*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1))));
+            const unsigned __v = ((__frag_iv_j % 32 < 16) ? __qs : (__qs >> 4)) & 0x0F0Fu;
+            const __half2 __p = __halves2half2(__ushort_as_half((unsigned short)((__v & 0xFu) | 0x6400u)), __ushort_as_half((unsigned short)(((__v >> 8) & 0xFu) | 0x6400u)));
+            const __half2 __bias = __halves2half2(__ushort_as_half((unsigned short)0x6408u), __ushort_as_half((unsigned short)0x6408u));
+            const f16 __s = *((f16*)(wq_s + (wcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18)));
+            const __half2 __w = __hmul2(__hsub2(__p, __bias), __halves2half2(__s, __s));
+            lhs_f1[__r] = __low2half(__w);
+            lhs_f1[__r + 1] = __high2half(__w);
           }
         } // apply lhs_f1
         warpgroup_fence_operand(acc);
@@ -306,10 +329,17 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_6144_split4
         int __frag_iv_i = 0;
         int __frag_iv_j = 0;
         #pragma unroll
-        for (int __r = 0; __r < 32; ++__r) {
+        for (int __r = 0; __r < 32; __r += 2) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f2[__r] = *((f16*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          const unsigned __qs = (unsigned)*((const unsigned short*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1))));
+          const unsigned __v = ((__frag_iv_j % 32 < 16) ? __qs : (__qs >> 4)) & 0x0F0Fu;
+          const __half2 __p = __halves2half2(__ushort_as_half((unsigned short)((__v & 0xFu) | 0x6400u)), __ushort_as_half((unsigned short)(((__v >> 8) & 0xFu) | 0x6400u)));
+          const __half2 __bias = __halves2half2(__ushort_as_half((unsigned short)0x6408u), __ushort_as_half((unsigned short)0x6408u));
+          const f16 __s = *((f16*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18)));
+          const __half2 __w = __hmul2(__hsub2(__p, __bias), __halves2half2(__s, __s));
+          lhs_f2[__r] = __low2half(__w);
+          lhs_f2[__r + 1] = __high2half(__w);
         }
       } // apply lhs_f2
       warpgroup_fence_operand(acc);
@@ -349,10 +379,17 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_6144_split4
         int __frag_iv_i = 0;
         int __frag_iv_j = 0;
         #pragma unroll
-        for (int __r = 0; __r < 32; ++__r) {
+        for (int __r = 0; __r < 32; __r += 2) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f3[__r] = *((f16*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (lcur)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          const unsigned __qs = (unsigned)*((const unsigned short*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1))));
+          const unsigned __v = ((__frag_iv_j % 32 < 16) ? __qs : (__qs >> 4)) & 0x0F0Fu;
+          const __half2 __p = __halves2half2(__ushort_as_half((unsigned short)((__v & 0xFu) | 0x6400u)), __ushort_as_half((unsigned short)(((__v >> 8) & 0xFu) | 0x6400u)));
+          const __half2 __bias = __halves2half2(__ushort_as_half((unsigned short)0x6408u), __ushort_as_half((unsigned short)0x6408u));
+          const f16 __s = *((f16*)(wq_s + (lcur) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18)));
+          const __half2 __w = __hmul2(__hsub2(__p, __bias), __halves2half2(__s, __s));
+          lhs_f3[__r] = __low2half(__w);
+          lhs_f3[__r + 1] = __high2half(__w);
         }
       } // apply lhs_f3
       warpgroup_fence_operand(acc);
@@ -396,10 +433,17 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_6144_split4
         int __frag_iv_i = 0;
         int __frag_iv_j = 0;
         #pragma unroll
-        for (int __r = 0; __r < 32; ++__r) {
+        for (int __r = 0; __r < 32; __r += 2) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f4[__r] = *((f16*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          const unsigned __qs = (unsigned)*((const unsigned short*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1))));
+          const unsigned __v = ((__frag_iv_j % 32 < 16) ? __qs : (__qs >> 4)) & 0x0F0Fu;
+          const __half2 __p = __halves2half2(__ushort_as_half((unsigned short)((__v & 0xFu) | 0x6400u)), __ushort_as_half((unsigned short)(((__v >> 8) & 0xFu) | 0x6400u)));
+          const __half2 __bias = __halves2half2(__ushort_as_half((unsigned short)0x6408u), __ushort_as_half((unsigned short)0x6408u));
+          const f16 __s = *((f16*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (__frag_iv_j / 32 * 18)));
+          const __half2 __w = __hmul2(__hsub2(__p, __bias), __halves2half2(__s, __s));
+          lhs_f4[__r] = __low2half(__w);
+          lhs_f4[__r + 1] = __high2half(__w);
         }
       } // apply lhs_f4
       warpgroup_fence_operand(acc);
@@ -423,10 +467,17 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_6144_split4
         int __frag_iv_i = 0;
         int __frag_iv_j = 0;
         #pragma unroll
-        for (int __r = 0; __r < 32; ++__r) {
+        for (int __r = 0; __r < 32; __r += 2) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          lhs_f5[__r] = *((f16*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18))) * choreo::f32_to_f16(static_cast<float>((__frag_iv_j % 32 < 16 ? static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) % 16 : static_cast<int>(*((unsigned char*)wq_s + (last_stage)*(4608) + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + __frag_iv_j % 32 % 16))) / 16) - 8));
+          const unsigned __qs = (unsigned)*((const unsigned short*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1))));
+          const unsigned __v = ((__frag_iv_j % 32 < 16) ? __qs : (__qs >> 4)) & 0x0F0Fu;
+          const __half2 __p = __halves2half2(__ushort_as_half((unsigned short)((__v & 0xFu) | 0x6400u)), __ushort_as_half((unsigned short)(((__v >> 8) & 0xFu) | 0x6400u)));
+          const __half2 __bias = __halves2half2(__ushort_as_half((unsigned short)0x6408u), __ushort_as_half((unsigned short)0x6408u));
+          const f16 __s = *((f16*)(wq_s + (last_stage) * 4608 + (__frag_iv_i * 72) + (36 + __frag_iv_j / 32 * 18)));
+          const __half2 __w = __hmul2(__hsub2(__p, __bias), __halves2half2(__s, __s));
+          lhs_f5[__r] = __low2half(__w);
+          lhs_f5[__r + 1] = __high2half(__w);
         }
       } // apply lhs_f5
       warpgroup_fence_operand(acc);
