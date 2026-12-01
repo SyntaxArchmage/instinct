@@ -31,6 +31,7 @@
 | [23-model-megakernel-dispatch.md](23-model-megakernel-dispatch.md) | Qwen27B opt-in whole-model persistent decode、shared arena reuse、B1–64 正确性、B1/4/16/32/64 稳态与 Q4 int8 dp4a RSI 进展 | analysis |
 | [24-megakernel-baseline-preparation.md](24-megakernel-baseline-preparation.md) | 外部 baselines 一次性准备与 source ownership；performance-only KEEP 由 25 替代 | superseded |
 | [25-megakernel-rsi-objectives.md](25-megakernel-rsi-objectives.md) | 自主优化、FP32 policy、performance/capability KEEP、大 size coverage 与可用 baseline 启动边界 | decided |
+| [26-croqtile-whole-model-megakernel.md](26-croqtile-whole-model-megakernel.md) | CroqTile 写的 whole-model decode megakernel：指令表 + arena 偏移、一次 cooperative launch、对 conventional 的 B1–64 与 4096 context 正确性 | analysis |
 
 ## Open questions
 
@@ -72,3 +73,4 @@
   arm workspace 归属、表生成方式，以及 generated `.cu` 对 I6 的例外校验（见 21）？
 - Model-level Mega kernel 的 optimized linear 保留、register specialization、tile-level
   scheduling、plan caching 与长 context/quality/SLO 验证（见 23）？
+- CroqTile whole-model Mega kernel 的性能（dp4a/WGMMA linear、state 常驻 arena、smem lifetime 复用）、运行时 block 数选择与更长 context/更大 batch 验证（见 26）？

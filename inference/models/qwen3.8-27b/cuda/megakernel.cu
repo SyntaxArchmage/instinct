@@ -80,6 +80,8 @@ bool DeviceModel::decode_megakernel(const std::int32_t* tokens, int batch,
                                    DeviceModelState* const* states,
                                    DeviceBatchState* scratch, float* logits,
                                    std::int32_t* ids, std::string* error) const {
+    if (decode_dispatch_ == DecodeDispatch::MegakernelCroqtile)
+        return decode_megakernel_croqtile(tokens, batch, states, scratch, logits, ids, error);
     if (!tokens || !states || !scratch || (logits == nullptr) == (ids == nullptr) ||
         batch <= 0 || batch > 64 || layers_.empty())
         return fail(error, "invalid megakernel inputs (batch must be 1..64)");

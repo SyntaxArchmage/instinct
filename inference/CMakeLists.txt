@@ -37,7 +37,8 @@ if(INSTINCT_WITH_CUDA)
     # The generated kernel is SM90a-only. Build the arm as its own object
     # library so the rest of the CUDA backend keeps the configured
     # CUDA_ARCHITECTURES, then link the objects into the backend.
-    add_library(instinct_kernel_croqtile OBJECT src/kernel/croqtile/linear_arm.cu)
+    add_library(instinct_kernel_croqtile OBJECT src/kernel/croqtile/linear_arm.cu
+                                               src/kernel/croqtile/megakernel_croqtile.cu)
     target_include_directories(instinct_kernel_croqtile PRIVATE
                                src include "${CROQTILE_ROOT}/runtime"
                                "${CUTLASS_ROOT}/include")
@@ -97,6 +98,7 @@ if(INSTINCT_WITH_CUDA)
                                           models/qwen3.8-27b/cuda/gdn.cu
                                           models/qwen3.8-27b/cuda/batch/batch.cu
                                           models/qwen3.8-27b/cuda/megakernel.cu
+                                          models/qwen3.8-27b/cuda/megakernel_croqtile.cu
                                           models/qwen3.8-27b/cuda/model.cu)
   target_include_directories(instinct_models_cuda PUBLIC src PRIVATE models include)
   target_link_libraries(instinct_models_cuda PUBLIC instinct_models instinct_kernel_cuda
@@ -289,6 +291,12 @@ if(BUILD_TESTING)
     endforeach()
     target_link_libraries(test_cuda_real_model PRIVATE instinct_frontend
                                                   instinct_interleave)
+    if(INSTINCT_WITH_CROQTILE)
+      add_executable(test_cuda_megakernel_croqtile tests/unit/test_cuda_megakernel_croqtile.cpp)
+      target_link_libraries(test_cuda_megakernel_croqtile PRIVATE instinct_models_cuda instinct_warnings)
+      add_test(NAME models.cuda_megakernel_croqtile COMMAND test_cuda_megakernel_croqtile)
+      set_tests_properties(models.cuda_megakernel_croqtile PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
   endif()
 
   add_executable(test_kv_geometry tests/unit/test_kv_geometry.cpp)

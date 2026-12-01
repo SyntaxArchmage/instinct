@@ -21,7 +21,10 @@ struct GgufModel;
 }  // namespace instinct::loader
 
 namespace instinct::models::qwen38::cuda {
-enum class DecodeDispatch { Conventional, Megakernel, MegakernelReuse };
+enum class DecodeDispatch { Conventional, Megakernel, MegakernelReuse, MegakernelCroqtile };
+// Arenas, weight offsets and per-step buffers of the CroqTile megakernel path;
+// defined in megakernel_croqtile.cu, built lazily on the first such decode.
+struct CroqMegakernelCache;
 struct DeviceLayerWeights {
     DeviceMlpWeights mlp;
     std::optional<DeviceAttentionWeights> attention;
@@ -176,6 +179,12 @@ private:
     bool decode_megakernel(const std::int32_t* tokens, int batch,
                            DeviceModelState* const* states, DeviceBatchState* scratch,
                            float* logits, std::int32_t* ids, std::string* error) const;
+    // The same decode step as one launch of the CroqTile megakernel
+    // (kernel/croqtile/megakernel). Weights live in a private device arena and
+    // KV/GDN state is gathered into an arena per step and scattered back.
+    bool decode_megakernel_croqtile(const std::int32_t* tokens, int batch,
+                                    DeviceModelState* const* states, DeviceBatchState* scratch,
+                                    float* logits, std::int32_t* ids, std::string* error) const;
     // The batch forward up to lm_head; the tail either downloads the logits or
     // runs the device argmax and downloads ids (exactly one is set).
     bool decode_batch_impl(const std::int32_t* tokens, int batch,
@@ -199,5 +208,6 @@ private:
     runtime::cuda::DeviceBuffer output_norm_;
     std::vector<DeviceLayerWeights> layers_;
     std::optional<DeviceMtpWeights> mtp_;
+    mutable std::shared_ptr<CroqMegakernelCache> croq_cache_;
 };
 }  // namespace instinct::models::qwen38::cuda

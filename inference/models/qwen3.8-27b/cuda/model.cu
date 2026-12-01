@@ -123,6 +123,13 @@ std::optional<DeviceModel> DeviceModel::load(const loader::GgufModel& model,
             result.decode_dispatch_ = DecodeDispatch::Megakernel;
         else if (std::strcmp(mode, "megakernel-reuse") == 0)
             result.decode_dispatch_ = DecodeDispatch::MegakernelReuse;
+        else if (std::strcmp(mode, "megakernel-croqtile") == 0) {
+#ifdef INSTINCT_WITH_CROQTILE
+            result.decode_dispatch_ = DecodeDispatch::MegakernelCroqtile;
+#else
+            return reject(error, "INSTINCT_CUDA_DECODE_DISPATCH=megakernel-croqtile needs a CroqTile build");
+#endif
+        }
         else if (std::strcmp(mode, "conventional") != 0)
             return reject(error, "unknown INSTINCT_CUDA_DECODE_DISPATCH");
     }
