@@ -540,13 +540,16 @@ void check_launch_contracts() {
     CHECK(f16p_source.find("// Post-generation repair (constant-true copies):") !=
           std::string::npos);
     CHECK(f16p_source.find("cute::elem_less(") == std::string::npos);
-    // The paired qs loads: each apply site reads the 16 staged bytes the
-    // emitted loop loads one at a time as 8 adjacent little-endian 16-bit
-    // words (12 textual loads: both arms of the six nibble selects). The
-    // emitted per-byte LDS.U8 expression must not come back.
+    // The paired qs loads: each apply site reads the 16 staged bytes as 8
+    // adjacent little-endian 16-bit words, one textual load per value pair
+    // (6 textual loads, one per apply site; the magic-bias pair decode reads
+    // both nibbles of a pair from the same word). The emitted per-byte LDS.U8
+    // expression must not come back.
     CHECK(f16p_source.find("// Post-generation repair (paired qs loads):") !=
           std::string::npos);
-    CHECK(count_occurrences(f16p_source, "const unsigned short*") == 12);
+    CHECK(f16p_source.find("// Post-generation repair (magic-bias pair decode):") !=
+          std::string::npos);
+    CHECK(count_occurrences(f16p_source, "const unsigned short*") == 6);
     CHECK(f16p_source.find("*((unsigned char*)wq_s + (") ==
           std::string::npos);
     // The arm's launch guard is what makes the removed copy bounds constant:
