@@ -32,6 +32,7 @@ warmup=10 steps=50 repeats=3
 max_tol_ratio=${MK_TUNE_MAX_TOL_RATIO:-1.25}
 
 die() { echo "mk-tune: $*" >&2; exit 2; }
+sha() { sha256sum "$1" | cut -d' ' -f1; }
 mode_of() { case $1 in croqtile) echo megakernel-croqtile ;; cuda) echo megakernel ;; *) die "unknown target '$1'" ;; esac; }
 
 cmd=${1:-}; shift || true
@@ -119,23 +120,42 @@ PY
     ;;
 
   profile)
-    # Two layers of evidence about the single megakernel launch: per-op time from launches of the first
-    # N instructions (timing differences of consecutive prefixes), and Nsight Compute counters of one step.
+    # Segment timing of the single megakernel launch, plus one decode step under ncu. Quick (default) times
+    # B1c128 and B1c4096 with one sweep; full adds B4c128 and four sweeps. Each instruction is its own prefix,
+    # so attribution is exact. A result is cached per built binary and budget, and only when ncu succeeded.
+    # MK_TUNE_PROFILE_FORCE=1 bypasses the cache.
     target=${1:?target}; out=${2:?out_dir}
     mode=$(mode_of "$target")
     mkdir -p "$out" "$tune"; out=$(readlink -f "$out")
     exe=$build/inference/test_cuda_megakernel_croqtile
     [ -x "$exe" ] || die "no test binary: run build first"
-    exec 9>"$tune/gpu.lock"; flock 9
+    level=${MK_TUNE_PROFILE_LEVEL:-quick}
+    case $level in
+      quick) cells_default="1:128 1:4096"; reps=1 ;;
+      full) cells_default="1:128 4:128 1:4096"; reps=4 ;;
+      *) die "unknown MK_TUNE_PROFILE_LEVEL '$level' (quick|full)" ;;
+    esac
+    cells=${MK_TUNE_PROFILE_CELLS:-$cells_default}
+    gpu=$(nvidia-smi -i "${CUDA_VISIBLE_DEVICES:-0}" --query-gpu=uuid --format=csv,noheader)
     run_env=(CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} INSTINCT_TEST_MODEL="$model" INSTINCT_MEGAKERNEL_PERF_MODES="$mode")
+    key=$(printf '%s|%s|%s|%s|%s|%s|%s' "$(sha "$exe")" "$level" "$cells" "$reps" "$mode" "$model|$gpu" "$(sha "$here/mk-tune.sh")" \
+      | sha256sum | cut -d' ' -f1)
+    cache=$tune/profile-cache/$key
+    if [ -z "${MK_TUNE_PROFILE_FORCE:-}" ] && [ -f "$cache/profile.json" ]; then
+      cp -r "$cache/." "$out/"
+      python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["cached"]=True; d["key"]=sys.argv[2]; json.dump(d, open(p,"w"))' "$out/profile.json" "$key"
+      cat "$out/profile.json"
+      exit 0
+    fi
+    exec 9>"$tune/gpu.lock"; flock 9
     : >"$out/profile.rows"
-    profile_cells=${MK_TUNE_PROFILE_CELLS:-"1:128 1:4096"}
-    for cell in $profile_cells; do
+    for cell in $cells; do
       b=${cell%%:*}; c=${cell##*:}
       env "${run_env[@]}" INSTINCT_MEGAKERNEL_PROFILE=1 INSTINCT_MEGAKERNEL_PERF_BATCH=$b INSTINCT_MEGAKERNEL_PERF_CONTEXT=$c \
+        INSTINCT_MEGAKERNEL_PROFILE_REPS=$reps \
         timeout "${MK_TUNE_TIMEOUT:-3000}" "$exe" >"$out/profile-b$b-c$c.log" 2>&1 \
         || { echo "{\"ok\": false, \"reason\": \"segment timing failed in B$b c$c\", \"log\": \"$out/profile-b$b-c$c.log\"}" | tee "$out/profile.json"; exit 1; }
-      grep -E "^profile," "$out/profile-b$b-c$c.log" | grep -v "^profile,batch" >>"$out/profile.rows"
+      grep -E "^(profile|program)," "$out/profile-b$b-c$c.log" | grep -v "^profile,batch" >>"$out/profile.rows"
     done
     # One decode step under ncu: one launch of the target kernel (the oracle's kernels are filtered out by name).
     ncu_status=ok
@@ -147,24 +167,33 @@ PY
           --section ComputeWorkloadAnalysis --section MemoryWorkloadAnalysis \
           "$exe" >"$out/ncu.csv" 2>"$out/ncu.err" || ncu_status=failed
     else ncu_status=missing; fi
-    python3 -I - "$out" "$mode" "$ncu_status" >"$out/profile.json" <<'PROFILE_PY'
+    python3 -I - "$out" "$mode" "$ncu_status" "$level" "$cells" "$reps" "$key" >"$out/profile.json" <<'PROFILE_PY'
 import csv, io, json, sys
-out, mode, ncu_status = sys.argv[1:]
+out, mode, ncu_status, level, cells_arg, reps, key = sys.argv[1:]
 OPS = ["Embedding", "Norm", "Quantize", "Linear", "Conv", "Gdn", "Rope", "Cache", "Attention", "Argmax"]
-cells = {}
+programs, cells = {}, {}
 for line in open(f"{out}/profile.rows"):
-    _, b, c, n, op, ms = line.strip().split(",")
-    cells.setdefault(f"B{b}c{c}", []).append((int(n), int(op), float(ms)))
-result = {"ok": bool(cells), "mode": mode, "cells": {}}
+    f = line.strip().split(",")
+    if f[0] == "program":
+        programs[f"B{f[1]}c{f[2]}"] = [int(x) for x in f[3:]]
+    else:
+        _, b, c, n, op, ms = f
+        cells.setdefault(f"B{b}c{c}", []).append((int(n), float(ms)))
+result = {"ok": bool(cells), "mode": mode, "level": level, "cached": False, "key": key,
+          "cells_requested": cells_arg.split(), "reps": int(reps), "cells": {}}
 for cell, rows in cells.items():
     rows.sort()
-    seg, prev = {}, 0.0
-    for n, op, ms in rows:
-        # Each op owns the time its prefix adds over the previous one (first prefix: launch and host work).
-        seg[OPS[op]] = seg.get(OPS[op], 0.0) + (ms - prev)
-        prev = ms
-    result["cells"][cell] = {"step_ms": round(prev, 4), "instructions": len(rows),
-        "segments": [{"name": k, "ms": round(v, 4), "share": round(max(v, 0.0) / prev, 4)}
+    program = programs[cell]
+    seg, prev_n, prev_ms = {}, 0, 0.0
+    # Prefix n is the first n instructions, so the time prefix n adds over prefix n-1 is instruction n's.
+    for n, ms in rows:
+        if n != prev_n + 1:
+            sys.exit(f"{cell}: prefixes must be consecutive for exact attribution (got {n} after {prev_n})")
+        name = OPS[program[n - 1]]
+        seg[name] = seg.get(name, 0.0) + (ms - prev_ms)
+        prev_n, prev_ms = n, ms
+    result["cells"][cell] = {"step_ms": round(prev_ms, 4), "instructions": prev_n,
+        "segments": [{"name": k, "ms": round(v, 4), "share": round(max(v, 0.0) / prev_ms, 4)}
                      for k, v in sorted(seg.items(), key=lambda kv: -kv[1])]}
 first = next(iter(result["cells"].values()), None)
 result["segments"] = first["segments"] if first else []
@@ -194,6 +223,10 @@ result["ncu"] = ncu
 print(json.dumps(result))
 PROFILE_PY
     cat "$out/profile.json"
+    # Cache only a complete result: a transient ncu failure must not be replayed as if it were final.
+    if python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("ok") and d["ncu"]["status"]=="ok" else 1)' "$out/profile.json"; then
+      mkdir -p "$cache" && cp -r "$out/." "$cache/"
+    fi
     ;;
 
   *) die "usage: mk-tune.sh plan | build <target> <source> <out> | verify <target> <out> | bench <target> <out> | profile <target> <out>" ;;

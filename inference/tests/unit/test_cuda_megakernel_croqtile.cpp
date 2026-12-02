@@ -260,7 +260,8 @@ void profile_test(const char* path) {
     auto& m = *loaded;
     const int batch = env_int("INSTINCT_MEGAKERNEL_PERF_BATCH", 1);
     const int context = env_int("INSTINCT_MEGAKERNEL_PERF_CONTEXT", 128);
-    constexpr int reps = 4;  // sweeps over every prefix; the minimum per prefix is kept
+    // Sweeps over every prefix; the harness sets the level. The minimum per prefix is kept.
+    const int reps = env_int("INSTINCT_MEGAKERNEL_PROFILE_REPS", 4);
     m.set_decode_dispatch(model::DecodeDispatch::Conventional);
     auto seeds = make_seeds(m, context);
     auto states = clones(m, seeds, batch);
@@ -284,6 +285,10 @@ void profile_test(const char* path) {
     const std::vector<int> ops = scratch.mega_op_codes;
     const int total = static_cast<int>(ops.size());
     for (int i = 0; i < 5; ++i) launch(0);
+    // The program line lets the harness attribute a window of instructions to its ops.
+    std::printf("program,%d,%d", batch, context);
+    for (int op : ops) std::printf(",%d", op);
+    std::puts("");
     std::puts("profile,batch,context,prefix,op,ms");
     // Interference on a shared GPU arrives in bursts that outlast a few back-to-back launches, so each
     // prefix is timed once per sweep over all prefixes and the minimum over the sweeps is kept (a burst
