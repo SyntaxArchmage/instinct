@@ -97,6 +97,9 @@ constexpr int kPipeStaticShared = 2 * 64 * 72 + 2 * 128 * 64 * 2;
 // sm_90 the compiler can place it in its own allocation of up to 1 KiB, so the
 // reported static size is the stage array plus that scratch.
 constexpr int kPipeRuntimeShared = 1024;
+// The f16-partials gate/up arm's three chunk slots (16 KB each) and three wq
+// stage slots (4608 B each).
+constexpr int kPipeThreeSlotStaticShared = 3 * 128 * 64 * 2 + 3 * 64 * 72;
 // One future_ring slot per warp, plus the 127 bytes the aligned ring pointer
 // can consume inside the dynamic pool.
 constexpr int kPipeSharedBytes =
@@ -153,6 +156,20 @@ void check_ring_repair(const char* path, const char* ring_name,
                       "__ring__[threadIdx.x].init();") != std::string::npos);
 }
 
+// The f16-partials gate/up arm keeps a three-slot cp.async ring instead of
+// choreo futures: chunk c lives in slot c % 3 (16 KB) and stage s in wq slot
+// s % 3 (4608 B), so the kernel carries no future_ring pointer and no ring
+// init (the entry wrapper still sizes the launch's dynamic pool).
+void check_three_slot_arm(const char* path) {
+    const std::string source = read_file(path);
+    CHECK(source.find("__shared__ alignas(1024) unsigned char anon_18[62976];") !=
+          std::string::npos);
+    CHECK(source.find("cute::cp_async_wait<2>();") != std::string::npos);
+    CHECK(source.find("future_ring<6>* ") == std::string::npos);
+    CHECK(source.find("__ring__") == std::string::npos);
+    CHECK(source.find("::init();") == std::string::npos);
+}
+
 void check_launch_contracts() {
     check_ring_repair(INSTINCT_CROQTILE_PIPE_SOURCE,
                       "q4_0_wgmma_5120_pipe",
@@ -175,9 +192,7 @@ void check_launch_contracts() {
     check_ring_repair(INSTINCT_CROQTILE_5120_B3_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split2_b3",
                       "__q4_0_wgmma_5120_split2_b3_bdims0");
-    check_ring_repair(INSTINCT_CROQTILE_5120_F16P_PIPE_SOURCE,
-                      "q4_0_wgmma_5120_split2_b3_f16p_pipe",
-                      "__q4_0_wgmma_5120_split2_b3_f16p_pipe_bdims0");
+    check_three_slot_arm(INSTINCT_CROQTILE_5120_F16P_PIPE_SOURCE);
     check_ring_repair(INSTINCT_CROQTILE_PAIR8_F16P_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split8_f16p_pipe",
                       "__q4_0_wgmma_5120_split8_f16p_pipe_bdims0");
@@ -521,11 +536,9 @@ void check_launch_contracts() {
     // are gone. A plain regeneration would restore them.
     CHECK(f16p_source.find("// Post-generation repair (stage-sourced scale):") !=
           std::string::npos);
-    CHECK(f16p_source.find("(f16*)(wq_s + (wcur) * 4608") !=
-          std::string::npos);
-    CHECK(f16p_source.find("(f16*)(wq_s + (lcur) * 4608") !=
-          std::string::npos);
-    CHECK(f16p_source.find("(f16*)(wq_s + (last_stage) * 4608") !=
+    // The three-slot body reads the scale from wq slot s % 3 (the same staged
+    // block), so one slot expression covers every apply site.
+    CHECK(f16p_source.find("(f16*)(wq_s + (s % 3) * 4608") !=
           std::string::npos);
     CHECK(f16p_source.find("(f16*)wd") == std::string::npos);
     // The constant-true copies: the artifact is launched only where out_dim is
@@ -549,7 +562,9 @@ void check_launch_contracts() {
           std::string::npos);
     CHECK(f16p_source.find("// Post-generation repair (magic-bias pair decode):") !=
           std::string::npos);
-    CHECK(count_occurrences(f16p_source, "const unsigned short*") == 6);
+    // The three-slot body applies every chunk through one lambda, so the paired
+    // load is a single textual site that runs once per chunk (6 per launch).
+    CHECK(count_occurrences(f16p_source, "const unsigned short*") == 1);
     CHECK(f16p_source.find("*((unsigned char*)wq_s + (") ==
           std::string::npos);
     // The arm's launch guard is what makes the removed copy bounds constant:
@@ -875,10 +890,13 @@ void check_attributes() {
                 f16p_pipe.sharedSizeBytes,
                 f16p_pipe.maxDynamicSharedSizeBytes, f16p_pipe.numRegs,
                 f16p_pipe.maxThreadsPerBlock);
-    CHECK(f16p_pipe.sharedSizeBytes >= kPipeStaticShared);
-    CHECK(f16p_pipe.sharedSizeBytes <= kPipeStaticShared + kPipeRuntimeShared);
+    CHECK(f16p_pipe.sharedSizeBytes >= kPipeThreeSlotStaticShared);
+    CHECK(f16p_pipe.sharedSizeBytes <=
+          kPipeThreeSlotStaticShared + kPipeRuntimeShared);
     CHECK(f16p_pipe.maxThreadsPerBlock >= kThreads);
-    CHECK(f16p_pipe.maxDynamicSharedSizeBytes >= kPipeSharedBytes);
+    // The three-slot body declares no dynamic pool; the launch's ring-sized
+    // bytes are reserved but unused by this kernel.
+    CHECK(f16p_pipe.maxDynamicSharedSizeBytes == 0);
     int f16p_blocks_per_sm = 0;
     check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                    &f16p_blocks_per_sm,
