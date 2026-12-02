@@ -83,7 +83,7 @@ python3 benchmark/harness/bench.py parity --model <gguf> \
   ctx-131072。tier 的 `promotion` 与 case 的 `gate`/`promote` 存在 suite JSON 中：
   smoke 永不 promotable，ctx-128 只 trend，128K 只 reject-only。
 - measurement 是 cold process（每个 rep 新进程，model load 不计时）；每个 case 保留
-  per-rep samples，gate 用 median 与 MAD 的 per-bucket band（z=4、2% floor；VRAM
+  per-rep samples，gate 用 median 与 MAD 的 per-bucket band（z=4、1% floor；VRAM
   10%/512 MiB）。process VRAM 用 NVML 采样，避免 `nvidia-smi` fork/exec 扰动。
 - measurement 前用 NVML 枚举所选 GPU 的 compute processes；有其它进程时 exit 5，
   NVML 无法枚举时 exit 3，每个 rep 前再查一次。`gpu_preflight` 写入 run.json，

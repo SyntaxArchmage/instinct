@@ -123,11 +123,11 @@ MIB = 1024 * 1024
 # Metric policy lives in one table; gate, accept and report all read it.
 METRICS = {
     "prefill_tokens_per_s": {
-        "higher_is_better": True, "rel_floor": 0.02, "abs_floor": 0.0,
+        "higher_is_better": True, "rel_floor": 0.01, "abs_floor": 0.0,
         "gate": True, "required_for_promotion": True, "scored": True,
     },
     "decode_tokens_per_s": {
-        "higher_is_better": True, "rel_floor": 0.02, "abs_floor": 0.0,
+        "higher_is_better": True, "rel_floor": 0.01, "abs_floor": 0.0,
         "gate": True, "required_for_promotion": True, "scored": True,
     },
     "peak_device_bytes": {
