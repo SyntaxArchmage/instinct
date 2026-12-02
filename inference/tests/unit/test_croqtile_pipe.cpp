@@ -156,10 +156,10 @@ void check_ring_repair(const char* path, const char* ring_name,
                       "__ring__[threadIdx.x].init();") != std::string::npos);
 }
 
-// The f16-partials gate/up arm keeps a three-slot cp.async ring instead of
-// choreo futures: chunk c lives in slot c % 3 (16 KB) and stage s in wq slot
-// s % 3 (4608 B), so the kernel carries no future_ring pointer and no ring
-// init (the entry wrapper still sizes the launch's dynamic pool).
+// The f16-partials 5120 gate/up and 17408 down arms keep a three-slot cp.async
+// ring instead of choreo futures: chunk c lives in slot c % 3 (16 KB) and stage
+// s in wq slot s % 3 (4608 B), so the kernel carries no future_ring pointer and
+// no ring init (the entry wrapper still sizes the launch's dynamic pool).
 void check_three_slot_arm(const char* path) {
     const std::string source = read_file(path);
     CHECK(source.find("__shared__ alignas(1024) unsigned char anon_18[62976];") !=
@@ -180,9 +180,7 @@ void check_launch_contracts() {
     check_ring_repair(INSTINCT_CROQTILE_DOWN4_PIPE_SOURCE,
                       "q4_0_wgmma_17408_split4_pipe",
                       "__q4_0_wgmma_17408_split4_pipe_bdims0");
-    check_ring_repair(INSTINCT_CROQTILE_DOWN4_F16P_PIPE_SOURCE,
-                      "q4_0_wgmma_17408_split4_f16p_pipe",
-                      "__q4_0_wgmma_17408_split4_f16p_pipe_bdims0");
+    check_three_slot_arm(INSTINCT_CROQTILE_DOWN4_F16P_PIPE_SOURCE);
     check_ring_repair(INSTINCT_CROQTILE_SPLIT4_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split4_pipe",
                       "__q4_0_wgmma_5120_split4_pipe_bdims0");
@@ -294,8 +292,9 @@ void check_launch_contracts() {
     CHECK(down4_source.find("__global__ void "
                             "__choreo_device_q4_0_wgmma_17408_split4_pipe(") ==
           std::string::npos);
-    // The f16-partials down variant keeps the same bound and ring repair; its
-    // partial store is choreo's f32->f16 stmatrix lowering (no store repair).
+    // The f16-partials down variant keeps the same bound; its three-slot body
+    // (check_three_slot_arm) reads the scale from wq slot s % 3, and its partial
+    // store is choreo's f32->f16 stmatrix lowering (no store repair).
     const std::string down4_f16p_source =
         read_file(INSTINCT_CROQTILE_DOWN4_F16P_PIPE_SOURCE);
     CHECK(down4_f16p_source.find("__global__ void __launch_bounds__(128, 3) "
@@ -326,11 +325,7 @@ void check_launch_contracts() {
     // are gone. A plain regeneration would restore them.
     CHECK(down4_f16p_source.find("// Post-generation repair (stage-sourced "
                                  "scale):") != std::string::npos);
-    CHECK(down4_f16p_source.find("(f16*)(wq_s + (wcur) * 4608") !=
-          std::string::npos);
-    CHECK(down4_f16p_source.find("(f16*)(wq_s + (lcur) * 4608") !=
-          std::string::npos);
-    CHECK(down4_f16p_source.find("(f16*)(wq_s + (last_stage) * 4608") !=
+    CHECK(down4_f16p_source.find("(f16*)(wq_s + (s % 3) * 4608") !=
           std::string::npos);
     CHECK(down4_f16p_source.find("(f16*)wd") == std::string::npos);
     // The Q4_1 4-way pipeline has the same 320-block launch and carries the
@@ -780,10 +775,15 @@ void check_attributes() {
                 down4_f16p.sharedSizeBytes,
                 down4_f16p.maxDynamicSharedSizeBytes, down4_f16p.numRegs,
                 down4_f16p.maxThreadsPerBlock);
-    CHECK(down4_f16p.sharedSizeBytes >= kPipeStaticShared);
-    CHECK(down4_f16p.sharedSizeBytes <= kPipeStaticShared + kPipeRuntimeShared);
+    CHECK(down4_f16p.sharedSizeBytes >= kPipeThreeSlotStaticShared);
+    CHECK(down4_f16p.sharedSizeBytes <=
+          kPipeThreeSlotStaticShared + kPipeRuntimeShared);
     CHECK(down4_f16p.maxThreadsPerBlock >= kThreads);
-    CHECK(down4_f16p.maxDynamicSharedSizeBytes >= kPipeSharedBytes);
+    // The three-slot body declares no dynamic pool; the driver's default
+    // headroom past 48 KB of static shared is empty at 62976 B.
+    CHECK(down4_f16p.maxDynamicSharedSizeBytes == 0);
+    CHECK(read_file(INSTINCT_CROQTILE_DOWN4_F16P_PIPE_SOURCE)
+              .find("extern __shared__") == std::string::npos);
     int down4_f16p_blocks_per_sm = 0;
     check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                    &down4_f16p_blocks_per_sm,
