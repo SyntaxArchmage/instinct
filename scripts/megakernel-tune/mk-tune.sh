@@ -131,7 +131,7 @@ PY
     [ -x "$exe" ] || die "no test binary: run build first"
     level=${MK_TUNE_PROFILE_LEVEL:-quick}
     case $level in
-      quick) cells_default="1:128 1:4096"; reps=1 ;;
+      quick) cells_default="1:128 1:4096"; reps=2 ;;
       full) cells_default="1:128 4:128 1:4096"; reps=4 ;;
       *) die "unknown MK_TUNE_PROFILE_LEVEL '$level' (quick|full)" ;;
     esac
@@ -185,18 +185,22 @@ for cell, rows in cells.items():
     rows.sort()
     program = programs[cell]
     seg, prev_n, prev_ms = {}, 0, 0.0
+    backward = 0  # prefixes that take less time than their predecessor by more than 1 ms: interference
     # Prefix n is the first n instructions, so the time prefix n adds over prefix n-1 is instruction n's.
     for n, ms in rows:
         if n != prev_n + 1:
             sys.exit(f"{cell}: prefixes must be consecutive for exact attribution (got {n} after {prev_n})")
         name = OPS[program[n - 1]]
+        if ms - prev_ms < -1.0: backward += 1
         seg[name] = seg.get(name, 0.0) + (ms - prev_ms)
         prev_n, prev_ms = n, ms
-    result["cells"][cell] = {"step_ms": round(prev_ms, 4), "instructions": prev_n,
+    result["cells"][cell] = {"step_ms": round(prev_ms, 4), "instructions": prev_n, "backward_prefixes": backward,
         "segments": [{"name": k, "ms": round(v, 4), "share": round(max(v, 0.0) / prev_ms, 4)}
                      for k, v in sorted(seg.items(), key=lambda kv: -kv[1])]}
 first = next(iter(result["cells"].values()), None)
 result["segments"] = first["segments"] if first else []
+# A cell is reliable only when interference moved fewer than 2% of its prefixes backwards.
+result["reliable"] = all(c["backward_prefixes"] <= 0.02 * c["instructions"] for c in result["cells"].values())
 ncu = {"status": ncu_status}
 if ncu_status == "ok":
     metrics = {}
