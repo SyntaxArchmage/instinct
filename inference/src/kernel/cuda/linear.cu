@@ -734,6 +734,10 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
     } else {
         const std::uint8_t* row =
             weight + static_cast<std::size_t>(tile.o) * row_bytes;
+        // Unit-level unroll on the one-token decode shape (the lm_head): four
+        // units' weight-byte loads are issued before the dependent FMA chain.
+        // Per-row accumulation order is unchanged, so the output is bitwise.
+#pragma unroll(Rows == 1 && Tokens == 1 ? 4 : 1)
         for (int b = 0; b < units; ++b) {
             const std::uint8_t* unit =
                 row + static_cast<std::size_t>(b) * Unit::kBytes;
