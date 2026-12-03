@@ -171,11 +171,16 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     constexpr int kChunks = 2 * kStages;
     const int base = blockIdx.z * kStages;
     auto rhs_slot = [&](int c) -> f16* { return (f16*)(anon_18 + (c % 3) * 16384); };
-    // stage s: 64 rows x 72 packed bytes into wq slot s % 3
+    // stage s: 64 rows x 72 packed bytes into wq slot s % 3, one thread per
+    // row copying its 72 bytes as nine 8-byte atoms (rows are 8-byte aligned
+    // on both sides); warps 2-3 issue no wq copy, since tiled_copy indexes
+    // threads modulo the 64-thread tile.
     auto load_wq = [&](int s) {
       auto __tensor_g = cute::make_tensor(cute::make_gmem_ptr<unsigned char>((unsigned char*)wq + (blockIdx.x * 184320 + (base + s) * 72)), cute::make_layout(cute::make_shape(cute::Int<64>{}, cute::Int<72>{}), cute::make_stride(cute::Int<2880>{}, cute::Int<1>{})));
       auto __tensor_s = cute::make_tensor(cute::make_smem_ptr<unsigned char>(wq_s + (s % 3) * 4608), cute::make_layout(cute::make_shape(cute::Int<64>{}, cute::Int<72>{}), cute::make_stride(cute::Int<72>{}, cute::Int<1>{})));
-      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint32_t>, unsigned char>, 64, 2, 1, 36, false, true, false>(__tensor_g, __tensor_s, [](const auto&) { return true; });
+      if (threadIdx.x < 64) {
+        choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint64_t>, unsigned char>, 64, 1, 1, 72, false, true, false>(__tensor_g, __tensor_s, [](const auto&) { return true; });
+      }
     };
     // chunk c: 128 tokens x 64 K of activation into slot c % 3
     auto load_act = [&](int c) {
