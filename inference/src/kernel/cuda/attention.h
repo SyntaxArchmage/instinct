@@ -47,6 +47,20 @@ constexpr int kAttentionPrefillSplitMinKeys = 256;
 // rather than the unsplit kernel.
 constexpr int kAttentionPrefillSplitMaxKeys = 32768;
 constexpr int kAttentionPrefillSplits = 4;
+// The shallow band takes two rungs, not one. The 4-way split only wins at the
+// shallowest depths it is routed to: at the deployed 27B shape the probe keeps
+// it ahead through 1024 keys (4-way 276.9 us vs 16-way 281.6), while from
+// 2048 keys up the wider rung is 2-8% faster (0.977x at 2048, 0.949x at 3072,
+// 0.938x at 4096, 0.940x at 6144, 0.922x at 8191). The deployed 128-token chunk
+// applied 4 partitions across the whole 256-8191 band, so most of that band ran
+// the wrong rung. The mid rung takes 16 rather than the deep tier's 19 because
+// the two are within 1% of each other across this band and 16 is the measured
+// best at its own crossover (2048: 0.977x vs 19's 0.987x); the choice is
+// therefore not the deep rung's wave argument, which is why it is its own
+// constant. Both the floor and the 2048 crossover are shape-only, so the deep
+// rung, the DeepWalk dispatch, the partials layout and the combine are untouched.
+constexpr int kAttentionPrefillMidKeys = 2048;
+constexpr int kAttentionPrefillMidSplits = 16;
 // The deep rows (keys from kAttentionPrefillDeepKeys up) take 19 splits: more
 // key partitions shorten each split's serial walk and raise the warp count per
 // (tile, head), measured 4-5% faster than the 4-way split at 8K-30K keys. Above
@@ -105,7 +119,9 @@ constexpr int attention_prefill_splits(int q_len, int kv_len, int heads) {
         static_cast<long long>((q_len + kPrefillRows - 1) / kPrefillRows) * heads;
     const int splits = kv_len >= kAttentionPrefillDeepKeys
                            ? kAttentionPrefillDeepSplits
-                           : kAttentionPrefillSplits;
+                           : (kv_len >= kAttentionPrefillMidKeys
+                                  ? kAttentionPrefillMidSplits
+                                  : kAttentionPrefillSplits);
     return tiled_warps >= kPrefillTileMinWarps ? splits : 0;
 }
 

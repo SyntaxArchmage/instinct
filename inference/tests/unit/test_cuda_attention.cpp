@@ -452,7 +452,10 @@ void check_prefill_split(int q_len, int kv_len, int heads, int kv_heads,
 void check_prefill_split_route() {
     using instinct::kernel::cuda::attention_prefill_splits;
     constexpr int kSplits = instinct::kernel::cuda::kAttentionPrefillSplits;
+    constexpr int kMidSplits = instinct::kernel::cuda::kAttentionPrefillMidSplits;
+    constexpr int kMidKeys = instinct::kernel::cuda::kAttentionPrefillMidKeys;
     constexpr int kDeepSplits = instinct::kernel::cuda::kAttentionPrefillDeepSplits;
+    constexpr int kDeepKeys = instinct::kernel::cuda::kAttentionPrefillDeepKeys;
     // The 128-token cell's single 128-key chunk and the depth just below the
     // floor stay unsplit; 256 (the floor) and up route.
     CHECK(attention_prefill_splits(128, 128, 24) == 0);
@@ -460,13 +463,15 @@ void check_prefill_split_route() {
     CHECK(attention_prefill_splits(128, 256, 24) == kSplits);
     CHECK(attention_prefill_splits(128, 512, 24) == kSplits);
     CHECK(attention_prefill_splits(128, 1024, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 2047, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 2048, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 3072, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 4096, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 6144, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 8191, 24) == kSplits);
-    CHECK(attention_prefill_splits(128, 8192, 24) == kDeepSplits);
+    // The narrow rung ends at its measured crossover: 2047 still runs 4-way and
+    // 2048, the crossover itself, already runs the wider rung.
+    CHECK(attention_prefill_splits(128, kMidKeys - 1, 24) == kSplits);
+    CHECK(attention_prefill_splits(128, kMidKeys, 24) == kMidSplits);
+    CHECK(attention_prefill_splits(128, 3072, 24) == kMidSplits);
+    CHECK(attention_prefill_splits(128, 4096, 24) == kMidSplits);
+    CHECK(attention_prefill_splits(128, 6144, 24) == kMidSplits);
+    CHECK(attention_prefill_splits(128, 8191, 24) == kMidSplits);
+    CHECK(attention_prefill_splits(128, kDeepKeys, 24) == kDeepSplits);
     CHECK(attention_prefill_splits(128, 12288, 24) == kDeepSplits);
     CHECK(attention_prefill_splits(128, 16383, 24) == kDeepSplits);
     CHECK(attention_prefill_splits(128, 16384, 24) == kDeepSplits);
@@ -881,9 +886,10 @@ void check_attention() {
     check_split_policy_table();
     check_prefill_split_route();
     // The 27B prefill shape at the bucket's shallow floor and inside the
-    // bucket (256/512/1024/2048/4096/8K/16K/24K/28K/30K/31872), the bucket's
-    // inclusive deep end (32000 and 32768 on the 9-way split), and a narrow head
-    // dim that keeps the lane-strided span layout.
+    // bucket (256/512/1024 on the narrow rung, 2048/4096 on the mid rung, then
+    // 8K/16K/24K/28K/30K/31872 on the deep rung), the bucket's inclusive deep
+    // end (32000 and 32768), and a narrow head dim that keeps the lane-strided
+    // span layout.
     check_prefill_split(128, 256, 24, 4, 256,
                         instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
     check_prefill_split(128, 512, 24, 4, 256,
@@ -891,9 +897,9 @@ void check_attention() {
     check_prefill_split(128, 1024, 24, 4, 256,
                         instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
     check_prefill_split(128, 2048, 24, 4, 256,
-                        instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
+                        instinct::kernel::cuda::kAttentionPrefillMidSplits, 1e-5);
     check_prefill_split(128, 4096, 24, 4, 256,
-                        instinct::kernel::cuda::kAttentionPrefillSplits, 1e-5);
+                        instinct::kernel::cuda::kAttentionPrefillMidSplits, 1e-5);
     check_prefill_split(128, 8192, 24, 4, 256,
                         instinct::kernel::cuda::kAttentionPrefillDeepSplits, 1e-5);
     check_prefill_split(128, 16384, 24, 4, 256,
