@@ -131,6 +131,14 @@ stale 时才手动看一次 `build-cuda-release/inference/instinct-cli --build-i
 
 然后是两步必跑验证（都跑在上面那个 commit 上）：
 
+0. **测量前等 GPU 空闲**（不加锁，只轮询；可能与他人任务并发，属于尽力而为）：
+
+       python3 scripts/gpu_wait.py status          # 查看当前状态，0=空闲 1=忙
+       python3 scripts/gpu_wait.py wait --idle-s 600 --timeout-s 3600
+
+   `wait` 返回 3 表示超时未等到连续 600 s 空闲：本轮按 `noisy` 作废，不 push，
+   报告「GPU 被占」。ctest 与 `loop.py` 启动前都必须拿到 0。
+
 1. ctest 通过（报告实际命令与结果）。
 2. parity + A/B + 存档，用 `rsi/inference/loop.py` 一条命令跑完（它自己跑
    `bench.py parity` → `run --tier standard --baseline …` → `record_run.py`，把产物
