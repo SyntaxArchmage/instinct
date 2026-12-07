@@ -47,13 +47,23 @@ constexpr int kAttentionPrefillSplitMinKeys = 256;
 // rather than the unsplit kernel.
 constexpr int kAttentionPrefillSplitMaxKeys = 32768;
 constexpr int kAttentionPrefillSplits = 4;
-// The deep rows (keys from kAttentionPrefillDeepKeys up) take 9 splits: more
+// The deep rows (keys from kAttentionPrefillDeepKeys up) take 19 splits: more
 // key partitions shorten each split's serial walk and raise the warp count per
-// (tile, head), measured 4-5% faster than the 4-way split at 8K-30K keys. Nine
-// splits fill whole resident waves at 128 rows (6912 warps, 3.79 waves), where
-// ten left a 0.21-wave tail (7680 warps, 4.21 waves).
+// (tile, head), measured 4-5% faster than the 4-way split at 8K-30K keys. Above
+// that, the split count is set by wave quantization, not by the serial walk: at
+// the deployed 128-row tile a split is (128/2 tiles) x (24/2 head pairs) / 4
+// warps = 192 blocks, and the kernel's 128-register footprint puts 4 blocks on
+// each of 114 SMs, so one resident wave is 456 blocks. Nineteen splits is
+// 3648 blocks, exactly 8 waves. Nine splits is 1728 blocks, 3.79 waves: the old
+// rung's rule pre-dated head-pair warps and the 4-warp block, which changed what
+// a split costs, so it had stopped satisfying its own wave rule.
+// Measured at HEAD e68028b over the deployed 27B shape: 19 partitions are
+// 0.956x of 9 at 32768 keys (7492.1 -> 7160.3 us/call) and 0.957x at 32000,
+// and a fine sweep shows the minima sit on the exact fits (16 -> 0.986x,
+// 18 -> 0.994x, 19 -> 0.956x, 20 -> 1.003x, 21 -> 0.968x, 38 -> 0.946x), so
+// this is quantization rather than a monotone split-count trend.
 constexpr int kAttentionPrefillDeepKeys = 8192;
-constexpr int kAttentionPrefillDeepSplits = 9;
+constexpr int kAttentionPrefillDeepSplits = 19;
 // The routed query width: the deployed prefill chunk (128 tokens). It bounds
 // the row-indexed scratch, and a wider call is not the chunk the rung was
 // measured on.
@@ -68,12 +78,12 @@ constexpr int kPrefillTileMinWarps = 768;
 // keys in the same order with the same per-key bodies, so this is a performance
 // choice only, never a result change (one-split stays bitwise either way). The
 // phased walk hoists the per-key interior/guarded dispatch out of the key walk
-// into one decision per warp, which is where the deep tier's gain comes from: at
-// the 128-row tile with 9 splits, 512 of 576 split warps walk a wholly-interior
-// chunk and a straddling chunk has at most Rows keys above base_keys. It pays for
-// that with a second loop body, which does not amortize on the shallow 4-way
-// tier. Measured on the round's paired A/B (three trials each, medians): the
-// 9-way rows 3.6-4.9% faster (ctx-32768 7811.0 -> 7429.8 us/call), the 4-way
+// into one decision per warp, which is where the deep tier's gain comes from: on
+// a full 128-row tile only the Rows warps straddling a tile's causal bound need
+// the guarded body, and every other split warp walks a wholly-interior chunk. It
+// pays for that with a second loop body, which does not amortize on the shallow
+// 4-way tier. Measured on the round's paired A/B (three trials each, medians): the
+// deep rows 3.6-4.9% faster (ctx-32768 7811.0 -> 7429.8 us/call), the 4-way
 // rows 0.6-2.4% slower at 3K-32K keys. The gate is therefore exactly the split
 // ladder's own deep threshold (kAttentionPrefillDeepKeys), so no shape that is
 // routed to 4 splits can reach the new walk and the shallow cells keep the
