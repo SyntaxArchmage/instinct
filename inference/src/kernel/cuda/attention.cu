@@ -599,7 +599,16 @@ __global__ void attention_kernel(const float* __restrict__ q,
 // with a zero weight. The values block then the two-float stats block are both
 // laid out by attention_prefill_split_scratch's row index, so the combine reads
 // each row's partials contiguously.
+//
+// The launch bound is what keeps the deep rung on the wave count it was tuned
+// for. Unpinned, the two-key walk below compiles to 135 registers, which drops
+// the SM from four resident blocks to three and turns the rung's exact 8.000
+// waves into 10.667; measured on the deep rows that was +25%, five times the
+// gain the walk is worth. Pinning 128/4 puts both walks back at 128 registers
+// with no spill and the walk regains its ~6%. The pin is therefore part of the
+// change, not a tuning aside.
 template <int Values, int Rows, int HeadsPerWarp, bool DeepWalk>
+__launch_bounds__(128, 4)
 __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
                                                const float* __restrict__ k,
                                                const float* __restrict__ v,
@@ -681,9 +690,38 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
             // guarded body, exactly as the single-dispatch walk runs it; the phases
             // cover disjoint ascending ranges, so key order, every dot and every
             // softmax update stay the walk's and one-split stays bitwise.
+            //
+            // Each phase advances two keys per iteration and ping-pongs the two
+            // register buffers, so a key step loads the next key straight into the
+            // slot the previous step emptied instead of copying it there: the
+            // per-key rotation (16 register moves per key body) disappears from the
+            // hot loop while the consumed key sequence, every load address and the
+            // per-key bodies stay the walk's. The interior phase covers
+            // [begin, interior_end) and the guarded phase [interior_end, end - 1);
+            // each takes the keys in pairs and hands a lone trailing key to the
+            // existing single-key step at the same buffer the pair loop left current,
+            // so neither phase needs a second copy path.
             const int interior_end =
                 rows == Rows ? max(begin, min(end - 1, base_keys + 1)) : begin;
-            for (int j = begin; j < interior_end; ++j) {
+            int j = begin;
+            // kp/vp currently point at key begin, held in the current slot.
+            for (; j + 1 < interior_end; j += 2) {
+                kp += span;
+                vp += span;
+                load_span_ptr<Values, kWide>(kp, next_k);
+                load_span_ptr<Values, kWide>(vp, next_v);
+                attend_split_key<Values, Rows, HeadsPerWarp, true>(
+                    q_values, current_k, current_v, j, base_keys, rows, acc,
+                    running_max, running_sum);
+                kp += span;
+                vp += span;
+                load_span_ptr<Values, kWide>(kp, current_k);
+                load_span_ptr<Values, kWide>(vp, current_v);
+                attend_split_key<Values, Rows, HeadsPerWarp, true>(
+                    q_values, next_k, next_v, j + 1, base_keys, rows, acc,
+                    running_max, running_sum);
+            }
+            if (j < interior_end) {
                 kp += span;
                 vp += span;
                 load_span_ptr<Values, kWide>(kp, next_k);
@@ -696,8 +734,26 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
                     current_k[i] = next_k[i];
                     current_v[i] = next_v[i];
                 }
+                ++j;
             }
-            for (int j = interior_end; j + 1 < end; ++j) {
+            // The guarded phase continues from key j, which is current again.
+            for (; j + 1 < end - 1; j += 2) {
+                kp += span;
+                vp += span;
+                load_span_ptr<Values, kWide>(kp, next_k);
+                load_span_ptr<Values, kWide>(vp, next_v);
+                attend_split_key<Values, Rows, HeadsPerWarp, false>(
+                    q_values, current_k, current_v, j, base_keys, rows, acc,
+                    running_max, running_sum);
+                kp += span;
+                vp += span;
+                load_span_ptr<Values, kWide>(kp, current_k);
+                load_span_ptr<Values, kWide>(vp, current_v);
+                attend_split_key<Values, Rows, HeadsPerWarp, false>(
+                    q_values, next_k, next_v, j + 1, base_keys, rows, acc,
+                    running_max, running_sum);
+            }
+            if (j < end - 1) {
                 kp += span;
                 vp += span;
                 load_span_ptr<Values, kWide>(kp, next_k);
