@@ -64,6 +64,24 @@ constexpr int kAttentionPrefillSplitMaxRows = 128;
 constexpr int kPrefillRows = 2;
 constexpr int kPrefillTileMinWarps = 768;
 
+// Which key-walk shape the prefill split kernel runs. Both walks visit the same
+// keys in the same order with the same per-key bodies, so this is a performance
+// choice only, never a result change (one-split stays bitwise either way). The
+// phased walk hoists the per-key interior/guarded dispatch out of the key walk
+// into one decision per warp, which is where the deep tier's gain comes from: at
+// the 128-row tile with 9 splits, 512 of 576 split warps walk a wholly-interior
+// chunk and a straddling chunk has at most Rows keys above base_keys. It pays for
+// that with a second loop body, which does not amortize on the shallow 4-way
+// tier. Measured on the round's paired A/B (three trials each, medians): the
+// 9-way rows 3.6-4.9% faster (ctx-32768 7811.0 -> 7429.8 us/call), the 4-way
+// rows 0.6-2.4% slower at 3K-32K keys. The gate is therefore exactly the split
+// ladder's own deep threshold (kAttentionPrefillDeepKeys), so no shape that is
+// routed to 4 splits can reach the new walk and the shallow cells keep the
+// measured walk. This is a dispatch on shape, not a generic rewrite.
+constexpr bool attention_prefill_split_dispatched(int kv_len) {
+    return kv_len >= kAttentionPrefillDeepKeys;
+}
+
 // The split count `attention` routes this shape to, or 0 for the unsplit tiled
 // kernel. A pure function of the shape: the same fill gate decides the tiled
 // route, so a shape the tile does not take never reaches the split rung.

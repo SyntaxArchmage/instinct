@@ -599,7 +599,7 @@ __global__ void attention_kernel(const float* __restrict__ q,
 // with a zero weight. The values block then the two-float stats block are both
 // laid out by attention_prefill_split_scratch's row index, so the combine reads
 // each row's partials contiguously.
-template <int Values, int Rows, int HeadsPerWarp>
+template <int Values, int Rows, int HeadsPerWarp, bool DeepWalk>
 __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
                                                const float* __restrict__ k,
                                                const float* __restrict__ v,
@@ -671,25 +671,67 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
         float next_v[Values];
         load_span_ptr<Values, kWide>(kp, current_k);
         load_span_ptr<Values, kWide>(vp, current_v);
-        for (int j = begin; j + 1 < end; ++j) {
-            kp += span;
-            vp += span;
-            load_span_ptr<Values, kWide>(kp, next_k);
-            load_span_ptr<Values, kWide>(vp, next_v);
-            // Full tiles run the unguarded body for keys every row can see.
-            if (rows == Rows && j <= base_keys) {
+        // attention_prefill_split_dispatched picks the instantiation: the deep
+        // tier runs the phased walk, every other shape the single-dispatch one.
+        if constexpr (DeepWalk) {
+            // Three phases over [begin, end): keys j <= base_keys of a full tile
+            // are causal-valid for every row, so that range runs the Interior body
+            // with no predicate, no reconvergence push/pop and no divergent branch.
+            // The interior phase stops at end - 1 so the peeled last key keeps its
+            // guarded body, exactly as the single-dispatch walk runs it; the phases
+            // cover disjoint ascending ranges, so key order, every dot and every
+            // softmax update stay the walk's and one-split stays bitwise.
+            const int interior_end =
+                rows == Rows ? max(begin, min(end - 1, base_keys + 1)) : begin;
+            for (int j = begin; j < interior_end; ++j) {
+                kp += span;
+                vp += span;
+                load_span_ptr<Values, kWide>(kp, next_k);
+                load_span_ptr<Values, kWide>(vp, next_v);
                 attend_split_key<Values, Rows, HeadsPerWarp, true>(
                     q_values, current_k, current_v, j, base_keys, rows, acc,
                     running_max, running_sum);
-            } else {
+#pragma unroll
+                for (int i = 0; i < Values; ++i) {
+                    current_k[i] = next_k[i];
+                    current_v[i] = next_v[i];
+                }
+            }
+            for (int j = interior_end; j + 1 < end; ++j) {
+                kp += span;
+                vp += span;
+                load_span_ptr<Values, kWide>(kp, next_k);
+                load_span_ptr<Values, kWide>(vp, next_v);
                 attend_split_key<Values, Rows, HeadsPerWarp, false>(
                     q_values, current_k, current_v, j, base_keys, rows, acc,
                     running_max, running_sum);
-            }
 #pragma unroll
-            for (int i = 0; i < Values; ++i) {
-                current_k[i] = next_k[i];
-                current_v[i] = next_v[i];
+                for (int i = 0; i < Values; ++i) {
+                    current_k[i] = next_k[i];
+                    current_v[i] = next_v[i];
+                }
+            }
+        } else {
+            for (int j = begin; j + 1 < end; ++j) {
+                kp += span;
+                vp += span;
+                load_span_ptr<Values, kWide>(kp, next_k);
+                load_span_ptr<Values, kWide>(vp, next_v);
+                // Full tiles run the unguarded body for keys every row can see.
+                if (rows == Rows && j <= base_keys) {
+                    attend_split_key<Values, Rows, HeadsPerWarp, true>(
+                        q_values, current_k, current_v, j, base_keys, rows, acc,
+                        running_max, running_sum);
+                } else {
+                    attend_split_key<Values, Rows, HeadsPerWarp, false>(
+                        q_values, current_k, current_v, j, base_keys, rows, acc,
+                        running_max, running_sum);
+                }
+#pragma unroll
+                for (int i = 0; i < Values; ++i) {
+                    current_k[i] = next_k[i];
+                    current_v[i] = next_v[i];
+                }
             }
         }
         attend_split_key<Values, Rows, HeadsPerWarp, false>(
@@ -1116,10 +1158,17 @@ void launch_attention_prefill_split(const float* q, const float* k, const float*
                                     int q_len, int kv_len, int heads, int kv_heads,
                                     int splits, float* partials, float* out,
                                     int split_blocks, int combine_blocks) {
-    attention_prefill_split_kernel<Values, kPrefillRows, HeadsPerWarp>
-        <<<split_blocks, 32 * kPrefillWarpsPerBlock>>>(q, k, v, q_len, kv_len,
-                                                       heads, kv_heads, splits,
-                                                       partials);
+    // Two instantiations of the same kernel, selected by shape: the deep tier
+    // runs the phased walk, every other shape the measured single-dispatch one.
+    if (attention_prefill_split_dispatched(kv_len)) {
+        attention_prefill_split_kernel<Values, kPrefillRows, HeadsPerWarp, true>
+            <<<split_blocks, 32 * kPrefillWarpsPerBlock>>>(
+                q, k, v, q_len, kv_len, heads, kv_heads, splits, partials);
+    } else {
+        attention_prefill_split_kernel<Values, kPrefillRows, HeadsPerWarp, false>
+            <<<split_blocks, 32 * kPrefillWarpsPerBlock>>>(
+                q, k, v, q_len, kv_len, heads, kv_heads, splits, partials);
+    }
     attention_prefill_combine_kernel<Values>
         <<<combine_blocks, 32 * kPrefillWarpsPerBlock>>>(partials, q_len, heads,
                                                          splits, out);
