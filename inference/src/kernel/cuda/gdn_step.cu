@@ -595,7 +595,14 @@ Status gdn_scan(float* state, const float* q, const float* k, const float* v,
     const int blocks_per_head = (value_dim + kColumns - 1) / kColumns;
     const dim3 grid(static_cast<unsigned>(blocks_per_head),
                     static_cast<unsigned>(heads));
-    launch_chain(tokens == 1, dim3(kBlockThreads), gdn_scan_kernel, grid, state, q,
+    // Chain every token count, not only the one-token decode: the prefill chunk
+    // launches the same 192-block grid (4 column groups x 48 heads) against 114
+    // SMs of eight-block residency, so it covers 0.21 of the machine and its
+    // whole duration is one partial wave. The kernel's chain_wait is the
+    // correctness barrier and sits before its first global access, so a chained
+    // prefill scan is result-identical to an unchained one; the trigger only
+    // decides when the successor may begin, letting it start into the drain.
+    launch_chain(true, dim3(kBlockThreads), gdn_scan_kernel, grid, state, q,
                  k, v, gate, beta, tokens, heads, key_heads, key_dim, value_dim,
                  qk_stride, v_stride, out_stride, out);
     return finish_launch();
