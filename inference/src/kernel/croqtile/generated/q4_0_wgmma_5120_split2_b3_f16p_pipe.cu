@@ -84,6 +84,12 @@
 // per step, so choreo futures and the future_ring init are dropped for this
 // artifact. Static smem is 62976 B and the dequant and WGMMA arithmetic are
 // unchanged, so the f16 partials stay bitwise. Reapply after regeneration.
+// Post-generation repair (programmatic dependent launch): chain_wait() is
+// inserted before the first global access and chain_trigger() after the last
+// global write, so the default-stream gate/up launch can be chained and let its
+// successor start while this grid drains a partial final wave. Both are no-ops
+// on an unchained launch, so the three plain launch sites are unaffected.
+// Reapply after regeneration.
 // linear_arm.cu includes this file and owns the launch.
 
 
@@ -153,6 +159,11 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
   // launch makes grid.y the matrix index and passes the second matrix's weight
   // view and partials; a single-matrix launch passes neither.
   constexpr int block_n = 0;
+  // Programmatic dependent launch: this grid waits on its prerequisite grids
+  // before its first global access and lets the next chained kernel start once
+  // its own global writes are issued. Both are no-ops on an unchained launch, so
+  // the artifact stays usable from the plain launch sites.
+  instinct::kernel::cuda::chain_wait();
   if (blockIdx.y != 0 && wq2 != nullptr) {
     wq = wq2;
     output = output2;
@@ -266,6 +277,9 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
   auto __layout21_output = cute::make_layout(__shape21_output, __stride21_output);
   auto __tensor21_output = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)output + (M * N * blockIdx.z + M / ((M + 63) / 64) * (N * blockIdx.x) + N / ((N + 127) / 128) * block_n)), __layout21_output);
   choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<128>, f16>, 8, 16, 1, 8, false, false, false>(__tensor20_output_s, __tensor21_output, [](const auto&) { return true; });
+  // Last global write is issued; let the next chained kernel start while this
+  // grid drains its final wave. No-op on an unchained launch.
+  instinct::kernel::cuda::chain_trigger();
   __syncthreads();
   } // end parallel-by
 }

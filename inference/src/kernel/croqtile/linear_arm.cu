@@ -1388,9 +1388,15 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     auto* gate_wd = reinterpret_cast<f16*>(const_cast<void*>(gate_weight));
     auto* up_wq =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(up_weight));
-    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
-        sgrid, 128, kPipeRingShared>>>(
-        gate_wq, gate_wd, act,
+    // The fused gate/up grid is 1,088 blocks over 456 resident slots, so its
+    // last wave runs 2.39 waves in and at partial occupancy, and the trace shows
+    // it overlaps no successor at all across all 16,384 instances. Chaining it
+    // lets the next kernel start into that drain; the artifact's chain_wait
+    // keeps the result exact (it still blocks until every prerequisite grid has
+    // flushed) and its chain_trigger only decides when the successor may begin.
+    cuda::launch_chain(
+        true, dim3(128), __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe,
+        sgrid, gate_wq, gate_wd, act,
         static_cast<__half*>(workspace.partials), static_cast<unsigned>(in_dim),
         static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq), up_wq,
         static_cast<__half*>(workspace.partials_up));

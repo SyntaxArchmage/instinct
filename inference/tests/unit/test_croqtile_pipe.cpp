@@ -16,6 +16,7 @@
 // is bitwise identical to its serial reference on the registered full-tile
 // shape and on a padded tail.
 #include "cuda_fixture.h"
+#include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/quant_units.cuh"
 
 // The generated kernels bring `using namespace choreo;` and must stay last. The
