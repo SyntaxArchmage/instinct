@@ -90,6 +90,17 @@
 // successor start while this grid drains a partial final wave. Both are no-ops
 // on an unchained launch, so the three plain launch sites are unaffected.
 // Reapply after regeneration.
+// Post-generation repair (coalesced wq stage copy): the emitted copy gave one
+// thread a whole 72-byte row as nine 8-byte atoms through tiled_copy's
+// threadIdx % 64 slice, so a warp instruction touched 32 rows 2880 bytes apart
+// and every lane landed in its own sector. The stage is rewritten as a
+// cooperative mapping over the tile's 576 atom slots (slot = pass * 128 +
+// threadIdx.x, row = slot / 9, atom = slot % 9, five passes), so nine
+// consecutive lanes cover one row and a warp covers three rows in nine sectors
+// instead of 32. Atoms stay 8 bytes, the shared layout and the dequant are
+// unchanged, and every row start stays 8-byte aligned (gmem row stride 2880 and
+// stage offset 72, shared slot stride 4608 and row 72), so the f16 partials
+// stay bitwise. Reapply after regeneration.
 // linear_arm.cu includes this file and owns the launch.
 
 
@@ -182,15 +193,28 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     constexpr int kChunks = 2 * kStages;
     const int base = blockIdx.z * kStages;
     auto rhs_slot = [&](int c) -> f16* { return (f16*)(anon_18 + (c % 3) * 16384); };
-    // stage s: 64 rows x 72 packed bytes into wq slot s % 3, one thread per
-    // row copying its 72 bytes as nine 8-byte atoms (rows are 8-byte aligned
-    // on both sides); warps 2-3 issue no wq copy, since tiled_copy indexes
-    // threads modulo the 64-thread tile.
+    // stage s: 64 rows x 72 packed bytes into wq slot s % 3.
+    // Post-generation repair (coalesced wq stage copy): consecutive lanes map
+    // onto consecutive atom slots instead of one lane per row, so a warp covers
+    // three whole rows. Only whole rows exist here (the 5120 route pins out_dim
+    // to a multiple of 64), so no atom is ever partial. See the header entry.
     auto load_wq = [&](int s) {
-      auto __tensor_g = cute::make_tensor(cute::make_gmem_ptr<unsigned char>((unsigned char*)wq + (blockIdx.x * 184320 + (base + s) * 72)), cute::make_layout(cute::make_shape(cute::Int<64>{}, cute::Int<72>{}), cute::make_stride(cute::Int<2880>{}, cute::Int<1>{})));
-      auto __tensor_s = cute::make_tensor(cute::make_smem_ptr<unsigned char>(wq_s + (s % 3) * 4608), cute::make_layout(cute::make_shape(cute::Int<64>{}, cute::Int<72>{}), cute::make_stride(cute::Int<72>{}, cute::Int<1>{})));
-      if (threadIdx.x < 64) {
-        choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint64_t>, unsigned char>, 64, 1, 1, 72, false, true, false>(__tensor_g, __tensor_s, [](const auto&) { return true; });
+      constexpr int kAtomsPerRow = 72 / 8;   // nine 8-byte atoms fill one row
+      constexpr int kSlots = 64 * kAtomsPerRow;
+      constexpr int kThreads = 128;          // this block's fixed width
+      constexpr int kPasses = (kSlots + kThreads - 1) / kThreads;
+      const unsigned char* gsrc = (unsigned char*)wq + (blockIdx.x * 184320 + (base + s) * 72);
+      unsigned char* sdst = wq_s + (s % 3) * 4608;
+      for (int pass = 0; pass < kPasses; ++pass) {
+        const int slot = pass * kThreads + static_cast<int>(threadIdx.x);
+        if (slot < kSlots) {
+          const int row = slot / kAtomsPerRow;
+          const int atom = slot - row * kAtomsPerRow;
+          cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint64_t, cute::uint64_t>::copy(
+              *reinterpret_cast<const cute::uint64_t*>(gsrc + row * 2880 + atom * 8),
+              *reinterpret_cast<cute::uint64_t*>(sdst + row * 72 + atom * 8),
+              true);
+        }
       }
     };
     // chunk c: 128 tokens x 64 K of activation into slot c % 3
