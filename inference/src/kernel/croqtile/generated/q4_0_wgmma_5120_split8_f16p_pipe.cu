@@ -91,6 +91,32 @@ using namespace choreo;
 // (see generated/q4_0_wgmma_5120_split8_f16p_pipe.cu's provenance header,
 // which
 // also records the post-generation repairs this source requires).
+// Post-generation repair (coalesced wq stage copy): the emitted copy took two
+// lanes per strided 72-byte row as nine 4-byte atoms through tiled_copy's
+// threadIdx slice (geometry 64,2,1,36), so a warp instruction touched 16 rows
+// 2880 bytes apart and every lane landed in its own sector -- ncu read 21.76
+// load sectors per request against a 3-sector ideal for a 72-byte row. The
+// stage is rewritten as a cooperative mapping over the tile's 576 atom slots
+// (slot = pass * 128 + threadIdx.x, row = slot / 9, atom = slot % 9, five
+// passes), so nine consecutive lanes cover one complete row and a warp covers
+// three whole rows in nine sectors instead of 32. The fifth of the five
+// 128-thread passes runs past slot 576 and is guarded. Widening the atom to 8
+// bytes also drops the request count, since one atom now moves a row's worth of
+// channels. This is the repair the 17408 down, gate/up and 6144 ssm_out
+// siblings already carry, applied at all three sites through one helper; the
+// future/ring bookkeeping and the cp_async_fence()/trigger() pair stay outside
+// the copy. Because blockIdx.y selects the second packed matrix before this
+// point, the same helper serves both the wk and wv halves of the pair launch.
+// The shared layout, the 18-byte block decode and the staged bytes are
+// unchanged, and every row start stays 8-byte aligned (gmem row stride 2880,
+// stage offset 72, block base 184320, shared stage stride 4608 and row 72), so
+// the f16 partials stay bitwise. Two bounds are provably constant and were
+// dropped: the column predicate min(2880 - anon * 72, 72) is 72 for every
+// reachable anon, since anon tops out at 19 (5 * 3 + 3 + 1) while the predicate
+// only drops below 72 above anon 39, and the rows bound is predicated per atom
+// with the same ZFILL zero-byte-copy semantics. Registers fall 159 -> 143, which
+// leaves the three-block launch bound satisfied (blocks_per_sm=3 measured), so
+// occupancy is unchanged. Reapply after regeneration.
 #define GK 5120
 #define BK 32
 #define KH (GK * 18 / BK)
@@ -131,6 +157,32 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8
   float __frag_init_val0 = 0.000000f;
   for (int idx = 0; idx < 64; ++idx)
     acc[idx] = __frag_init_val0;
+  // Post-generation repair (coalesced wq stage copy): see the header entry.
+  // Consecutive lanes cover consecutive 8-byte atom slots, so a warp instruction
+  // spans three whole 72-byte rows in nine sectors instead of two lanes per
+  // strided row in 32 sectors. The tile has 576 atom slots (64 rows x 9), so
+  // the fifth of five 128-thread passes is partly out of range and is guarded.
+  auto load_wq = [&](int anon, int stage) {
+    constexpr int kAtomsPerRow = 72 / 8;   // nine 8-byte atoms fill one row
+    constexpr int kSlots = 64 * kAtomsPerRow;
+    constexpr int kThreads = 128;          // this block's fixed width
+    constexpr int kPasses = (kSlots + kThreads - 1) / kThreads;
+    const unsigned rows = M - blockIdx.x * 64 < 64 ? M - blockIdx.x * 64 : 64;
+    const unsigned char* gsrc =
+        (unsigned char*)wq + (blockIdx.x * 184320 + anon * 72);
+    unsigned char* sdst = wq_s + stage * 4608;
+    for (int pass = 0; pass < kPasses; ++pass) {
+      const int slot = pass * kThreads + static_cast<int>(threadIdx.x);
+      if (slot < kSlots) {
+        const int row = slot / kAtomsPerRow;
+        const int atom = slot - row * kAtomsPerRow;
+        cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint64_t, cute::uint64_t>::copy(
+            *reinterpret_cast<const cute::uint64_t*>(gsrc + row * 2880 + atom * 8),
+            *reinterpret_cast<cute::uint64_t*>(sdst + row * 72 + atom * 8),
+            row < static_cast<int>(rows));
+      }
+    }
+  };
   // with-in: q4_0_wgmma_5120_split8_f16p_pipe.co:42.5
   {
     int __iv_iv_p = 0;
@@ -141,15 +193,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8
     wq_cur.set_atom(&choreo_copy_atom_d_0);
     wq_cur.set_ring(__choreo_device_q4_0_wgmma_5120_split8_f16p_pipe__ring__);
     wq_cur.id = 1;
-    auto __shape1_wq = cute::make_shape(cute::Int<64>{}, cute::Int<72>{});
-    auto __stride1_wq = cute::make_stride(cute::Int<2880>{}, cute::Int<1>{});
-    auto __layout1_wq = cute::make_layout(__shape1_wq, __stride1_wq);
-    auto __tensor1_wq = cute::make_tensor(cute::make_gmem_ptr<unsigned char>((unsigned char*)wq + (blockIdx.x * 184320 + anon_7 * 72)), __layout1_wq);
-    auto __shape2_wq_s = cute::make_shape(cute::Int<64>{}, cute::Int<72>{});
-    auto __stride2_wq_s = cute::make_stride(cute::Int<72>{}, cute::Int<1>{});
-    auto __layout2_wq_s = cute::make_layout(__shape2_wq_s, __stride2_wq_s);
-    auto __tensor2_wq_s = cute::make_tensor(cute::make_smem_ptr<unsigned char>((unsigned char*)(unsigned char*)wq_s + (0)*(4608) + 0), __layout2_wq_s);
-    choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint32_t>, unsigned char>, 64, 2, 1, 36, false, true, false>(__tensor1_wq, __tensor2_wq_s, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((M - blockIdx.x * 64 < 64 ? M - blockIdx.x * cute::Int<64>{} : cute::Int<64>{}), (2880 - anon_7 * 72 < 72 ? cute::Int<2880>{} - anon_7 * cute::Int<72>{} : cute::Int<72>{}))); });
+    load_wq(anon_7, 0);
     cute::cp_async_fence();
     wq_cur.trigger();
     [[maybe_unused]] auto anon_8 = ((K + 127) / 1024 * blockIdx.z + __iv_iv_p + 1 < (K + 127) / 1024 + (K + 127) / 1024 * blockIdx.z ? (K + 127) / 1024 * blockIdx.z + __iv_iv_p + 1 : (K + 127) / 1024 + (K + 127) / 1024 * blockIdx.z - 1);
@@ -158,15 +202,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8
     wq_next.set_atom(&choreo_copy_atom_d_1);
     wq_next.set_ring(__choreo_device_q4_0_wgmma_5120_split8_f16p_pipe__ring__);
     wq_next.id = 2;
-    auto __shape3_wq = cute::make_shape(cute::Int<64>{}, cute::Int<72>{});
-    auto __stride3_wq = cute::make_stride(cute::Int<2880>{}, cute::Int<1>{});
-    auto __layout3_wq = cute::make_layout(__shape3_wq, __stride3_wq);
-    auto __tensor3_wq = cute::make_tensor(cute::make_gmem_ptr<unsigned char>((unsigned char*)wq + (blockIdx.x * 184320 + anon_8 * 72)), __layout3_wq);
-    auto __shape4_wq_s = cute::make_shape(cute::Int<64>{}, cute::Int<72>{});
-    auto __stride4_wq_s = cute::make_stride(cute::Int<72>{}, cute::Int<1>{});
-    auto __layout4_wq_s = cute::make_layout(__shape4_wq_s, __stride4_wq_s);
-    auto __tensor4_wq_s = cute::make_tensor(cute::make_smem_ptr<unsigned char>((unsigned char*)(unsigned char*)wq_s + (1)*(4608) + 0), __layout4_wq_s);
-    choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint32_t>, unsigned char>, 64, 2, 1, 36, false, true, false>(__tensor3_wq, __tensor4_wq_s, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((M - blockIdx.x * 64 < 64 ? M - blockIdx.x * cute::Int<64>{} : cute::Int<64>{}), (2880 - anon_8 * 72 < 72 ? cute::Int<2880>{} - anon_8 * cute::Int<72>{} : cute::Int<72>{}))); });
+    load_wq(anon_8, 1);
     cute::cp_async_fence();
     wq_next.trigger();
     [[maybe_unused]] auto anon_9 = (((K + 127) / 1024 * blockIdx.z + __iv_iv_p) * 2);
@@ -306,15 +342,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split8
         a_next.trigger();
       }
       [[maybe_unused]] auto anon_15 = ((K + 127) / 1024 * blockIdx.z + __iv_iv_p + 1);
-      auto __shape13_wq = cute::make_shape(cute::Int<64>{}, cute::Int<72>{});
-      auto __stride13_wq = cute::make_stride(cute::Int<2880>{}, cute::Int<1>{});
-      auto __layout13_wq = cute::make_layout(__shape13_wq, __stride13_wq);
-      auto __tensor13_wq = cute::make_tensor(cute::make_gmem_ptr<unsigned char>((unsigned char*)wq + (blockIdx.x * 184320 + anon_15 * 72)), __layout13_wq);
-      auto __shape14_wq_s = cute::make_shape(cute::Int<64>{}, cute::Int<72>{});
-      auto __stride14_wq_s = cute::make_stride(cute::Int<72>{}, cute::Int<1>{});
-      auto __layout14_wq_s = cute::make_layout(__shape14_wq_s, __stride14_wq_s);
-      auto __tensor14_wq_s = cute::make_tensor(cute::make_smem_ptr<unsigned char>((unsigned char*)(unsigned char*)wq_s + (wcur)*(4608) + 0), __layout14_wq_s);
-      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint32_t>, unsigned char>, 64, 2, 1, 36, false, true, false>(__tensor13_wq, __tensor14_wq_s, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape((M - blockIdx.x * 64 < 64 ? M - blockIdx.x * cute::Int<64>{} : cute::Int<64>{}), (2880 - anon_15 * 72 < 72 ? cute::Int<2880>{} - anon_15 * cute::Int<72>{} : cute::Int<72>{}))); });
+      load_wq(anon_15, wcur);
       cute::cp_async_fence();
       wq_cur.trigger();
       choreo::rotate(wq_cur, wq_next);
