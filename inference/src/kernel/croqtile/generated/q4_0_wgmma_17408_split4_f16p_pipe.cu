@@ -27,6 +27,16 @@
 // because the arm passes other out_dims through this branch. The dequant, the
 // split range and the store layout are untouched, so the f16 partials stay
 // bitwise. Reapply after regeneration.
+// Post-generation repair (8-byte wq atoms): the emitted wq stage copy took two
+// threads per 72-byte row as nine 4-byte atoms each, so one warp instruction
+// touched 32 strided sectors (21.8 load sectors per request against a 4-sector
+// ideal). One thread per row copying 8-byte atoms halves both the requests and
+// the sectors the stage costs; the 5120 gate/up sibling measured that repair at
+// -26.5% sectors on this same geometry. Rows are 8-byte aligned on both sides
+// (gmem row stride 9792 and stage base 72; shared slot stride 4608 and row 72),
+// and the elem_less predicate still trims the M tail, so the zero-fill and the
+// staged bytes are unchanged and the f16 partials stay bitwise. Reapply after
+// regeneration.
 // Post-generation repair (stage-sourced scale): the emitted dequant reads each
 // 32-value block's f16 scale from the global wd view (six sites, one per
 // fragment apply). The same 18-byte block is already copied into wq_s by the
@@ -127,7 +137,12 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_17408_split
       const unsigned rows = M - blockIdx.x * 64 < 64 ? M - blockIdx.x * 64 : 64;
       auto __tensor_g = cute::make_tensor(cute::make_gmem_ptr<unsigned char>((unsigned char*)wq + (blockIdx.x * 626688 + (base + s) * 72)), cute::make_layout(cute::make_shape(cute::Int<64>{}, cute::Int<72>{}), cute::make_stride(cute::Int<9792>{}, cute::Int<1>{})));
       auto __tensor_s = cute::make_tensor(cute::make_smem_ptr<unsigned char>(wq_s + (s % 3) * 4608), cute::make_layout(cute::make_shape(cute::Int<64>{}, cute::Int<72>{}), cute::make_stride(cute::Int<72>{}, cute::Int<1>{})));
-      choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint32_t>, unsigned char>, 64, 2, 1, 36, false, true, false>(__tensor_g, __tensor_s, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape(rows, cute::Int<72>{})); });
+      // Post-generation repair (8-byte wq atoms): one thread per row with
+      // 8-byte atoms instead of two threads with 4-byte atoms. See the header
+      // entry for the sector counts and the alignment argument.
+      if (threadIdx.x < 64) {
+        choreo::tiled_copy<cute::Copy_Atom<cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint64_t>, unsigned char>, 64, 1, 1, 72, false, true, false>(__tensor_g, __tensor_s, [&](const auto& __coord) { return cute::elem_less(__coord, cute::make_shape(rows, cute::Int<72>{})); });
+      }
     };
     // chunk c: 128 tokens x 64 K of activation into slot c % 3; N is pinned to
     // the 128-token tile and K to 17408, so every copy bound is full
