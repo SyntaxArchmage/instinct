@@ -205,9 +205,8 @@ void check_launch_contracts() {
                       "q4_1_wgmma_17408_split4_pipe",
                       "__q4_1_wgmma_17408_split4_pipe_bdims0");
     check_three_slot_arm(INSTINCT_CROQTILE_Q41_4_F16P_PIPE_SOURCE, "anon_18", 64512);
-    check_ring_repair(INSTINCT_CROQTILE_WO_F16P_PIPE_SOURCE,
-                      "q4_0_wgmma_6144_split4_f16p_pipe",
-                      "__q4_0_wgmma_6144_split4_f16p_pipe_bdims0");
+    check_three_slot_arm(INSTINCT_CROQTILE_WO_F16P_PIPE_SOURCE, "anon_18",
+                          62976);
     check_ring_repair(INSTINCT_CROQTILE_WO_PIPE_SOURCE,
                       "q4_0_wgmma_6144_split4_pipe",
                       "__q4_0_wgmma_6144_split4_pipe_bdims0");
@@ -395,11 +394,7 @@ void check_launch_contracts() {
     // are gone. A plain regeneration would restore them.
     CHECK(wo_f16p_source.find("// Post-generation repair (stage-sourced "
                               "scale):") != std::string::npos);
-    CHECK(wo_f16p_source.find("(f16*)(wq_s + (wcur) * 4608") !=
-          std::string::npos);
-    CHECK(wo_f16p_source.find("(f16*)(wq_s + (lcur) * 4608") !=
-          std::string::npos);
-    CHECK(wo_f16p_source.find("(f16*)(wq_s + (last_stage) * 4608") !=
+    CHECK(wo_f16p_source.find("(f16*)(wq_s + (st % 3) * 4608") !=
           std::string::npos);
     CHECK(wo_f16p_source.find("(f16*)wd") == std::string::npos);
     const std::string q41_4_source =
@@ -1034,7 +1029,14 @@ void check_attributes() {
                 wo_f16p.sharedSizeBytes, wo_f16p.maxDynamicSharedSizeBytes,
                 wo_f16p.numRegs, wo_f16p.maxThreadsPerBlock);
     CHECK(wo_f16p.maxThreadsPerBlock >= kThreads);
-    CHECK(wo_f16p.maxDynamicSharedSizeBytes >= kPipeSharedBytes);
+    CHECK(wo_f16p.sharedSizeBytes >= kPipeThreeSlotStaticShared);
+    CHECK(wo_f16p.sharedSizeBytes <=
+          kPipeThreeSlotStaticShared + kPipeRuntimeShared);
+    // The three-slot body declares no dynamic pool; the driver's default
+    // headroom past 48 KB of static shared is empty at 62976 B.
+    CHECK(wo_f16p.maxDynamicSharedSizeBytes == 0);
+    CHECK(read_file(INSTINCT_CROQTILE_WO_F16P_PIPE_SOURCE)
+              .find("extern __shared__") == std::string::npos);
     int wo_f16p_blocks = 0;
     check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                    &wo_f16p_blocks,
