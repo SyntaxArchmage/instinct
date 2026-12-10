@@ -101,6 +101,9 @@ constexpr int kPipeRuntimeShared = 1024;
 // The f16-partials gate/up arm's three chunk slots (16 KB each) and three wq
 // stage slots (4608 B each).
 constexpr int kPipeThreeSlotStaticShared = 3 * 128 * 64 * 2 + 3 * 64 * 72;
+// The Q4_1 17408 4-way arm stages 80-byte rows (20-byte blocks), so its three
+// wq slots are 5120 B each.
+constexpr int kQ41ThreeSlotStaticShared = 3 * 128 * 64 * 2 + 3 * 64 * 80;
 // One future_ring slot per warp, plus the 127 bytes the aligned ring pointer
 // can consume inside the dynamic pool.
 constexpr int kPipeSharedBytes =
@@ -161,10 +164,10 @@ void check_ring_repair(const char* path, const char* ring_name,
 // ring instead of choreo futures: chunk c lives in slot c % 3 (16 KB) and stage
 // s in wq slot s % 3 (4608 B), so the kernel carries no future_ring pointer and
 // no ring init (the entry wrapper still sizes the launch's dynamic pool).
-void check_three_slot_arm(const char* path) {
+void check_three_slot_arm(const char* path, int shared_bytes) {
     const std::string source = read_file(path);
-    CHECK(source.find("__shared__ alignas(1024) unsigned char anon_18[62976];") !=
-          std::string::npos);
+    CHECK(source.find("__shared__ alignas(1024) unsigned char anon_18[" +
+                      std::to_string(shared_bytes) + "];") != std::string::npos);
     CHECK(source.find("cute::cp_async_wait<2>();") != std::string::npos);
     CHECK(source.find("future_ring<6>* ") == std::string::npos);
     CHECK(source.find("__ring__") == std::string::npos);
@@ -181,7 +184,7 @@ void check_launch_contracts() {
     check_ring_repair(INSTINCT_CROQTILE_DOWN4_PIPE_SOURCE,
                       "q4_0_wgmma_17408_split4_pipe",
                       "__q4_0_wgmma_17408_split4_pipe_bdims0");
-    check_three_slot_arm(INSTINCT_CROQTILE_DOWN4_F16P_PIPE_SOURCE);
+    check_three_slot_arm(INSTINCT_CROQTILE_DOWN4_F16P_PIPE_SOURCE, 62976);
     check_ring_repair(INSTINCT_CROQTILE_SPLIT4_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split4_pipe",
                       "__q4_0_wgmma_5120_split4_pipe_bdims0");
@@ -191,7 +194,7 @@ void check_launch_contracts() {
     check_ring_repair(INSTINCT_CROQTILE_5120_B3_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split2_b3",
                       "__q4_0_wgmma_5120_split2_b3_bdims0");
-    check_three_slot_arm(INSTINCT_CROQTILE_5120_F16P_PIPE_SOURCE);
+    check_three_slot_arm(INSTINCT_CROQTILE_5120_F16P_PIPE_SOURCE, 62976);
     check_ring_repair(INSTINCT_CROQTILE_PAIR8_F16P_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split8_f16p_pipe",
                       "__q4_0_wgmma_5120_split8_f16p_pipe_bdims0");
@@ -201,9 +204,7 @@ void check_launch_contracts() {
     check_ring_repair(INSTINCT_CROQTILE_Q41_4_PIPE_SOURCE,
                       "q4_1_wgmma_17408_split4_pipe",
                       "__q4_1_wgmma_17408_split4_pipe_bdims0");
-    check_ring_repair(INSTINCT_CROQTILE_Q41_4_F16P_PIPE_SOURCE,
-                      "q4_1_wgmma_17408_split4_f16p_pipe",
-                      "__q4_1_wgmma_17408_split4_f16p_pipe_bdims0");
+    check_three_slot_arm(INSTINCT_CROQTILE_Q41_4_F16P_PIPE_SOURCE, 64512);
     check_ring_repair(INSTINCT_CROQTILE_WO_F16P_PIPE_SOURCE,
                       "q4_0_wgmma_6144_split4_f16p_pipe",
                       "__q4_0_wgmma_6144_split4_f16p_pipe_bdims0");
@@ -332,8 +333,10 @@ void check_launch_contracts() {
     // The Q4_1 4-way pipeline has the same 320-block launch and carries the
     // same bound: its natural form already won (1.10x), and one wave takes it
     // to 1.57x.
-    // The Q4_1 and wo f16p pipes keep their base artifacts' three-block bound
-    // and ring repair; the partial store is choreo's stmatrix lowering.
+    // The Q4_1 and wo f16p pipes keep their base artifacts' three-block bound;
+    // the Q4_1 row additionally carries the three-slot prefetch repair (checked
+    // by check_three_slot_arm above), and the partial store is choreo's
+    // stmatrix lowering.
     const std::string q41_4_f16p_source =
         read_file(INSTINCT_CROQTILE_Q41_4_F16P_PIPE_SOURCE);
     CHECK(q41_4_f16p_source.find("__global__ void __launch_bounds__(128, 3) "
@@ -363,11 +366,7 @@ void check_launch_contracts() {
     // restore them.
     CHECK(q41_4_f16p_source.find("// Post-generation repair (stage-sourced "
                                  "scales):") != std::string::npos);
-    CHECK(q41_4_f16p_source.find("(f16*)(wq_s + (wcur) * 5120") !=
-          std::string::npos);
-    CHECK(q41_4_f16p_source.find("(f16*)(wq_s + (lcur) * 5120") !=
-          std::string::npos);
-    CHECK(q41_4_f16p_source.find("(f16*)(wq_s + (last_stage) * 5120") !=
+    CHECK(q41_4_f16p_source.find("(f16*)(wq_s + (st % 3) * 5120") !=
           std::string::npos);
     CHECK(q41_4_f16p_source.find("(f16*)wd") == std::string::npos);
     CHECK(q41_4_f16p_source.find("(f16*)wm") == std::string::npos);
@@ -952,7 +951,14 @@ void check_attributes() {
                 q41_4_f16p.maxDynamicSharedSizeBytes, q41_4_f16p.numRegs,
                 q41_4_f16p.maxThreadsPerBlock);
     CHECK(q41_4_f16p.maxThreadsPerBlock >= kThreads);
-    CHECK(q41_4_f16p.maxDynamicSharedSizeBytes >= kPipeSharedBytes);
+    CHECK(q41_4_f16p.sharedSizeBytes >= kQ41ThreeSlotStaticShared);
+    CHECK(q41_4_f16p.sharedSizeBytes <=
+          kQ41ThreeSlotStaticShared + kPipeRuntimeShared);
+    // The three-slot body declares no dynamic pool; the driver's default
+    // headroom past 48 KB of static shared is empty at 64512 B.
+    CHECK(q41_4_f16p.maxDynamicSharedSizeBytes == 0);
+    CHECK(read_file(INSTINCT_CROQTILE_Q41_4_F16P_PIPE_SOURCE)
+              .find("extern __shared__") == std::string::npos);
     int q41_4_f16p_blocks = 0;
     check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                    &q41_4_f16p_blocks,
