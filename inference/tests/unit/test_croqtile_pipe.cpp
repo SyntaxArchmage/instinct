@@ -164,9 +164,11 @@ void check_ring_repair(const char* path, const char* ring_name,
 // ring instead of choreo futures: chunk c lives in slot c % 3 (16 KB) and stage
 // s in wq slot s % 3 (4608 B), so the kernel carries no future_ring pointer and
 // no ring init (the entry wrapper still sizes the launch's dynamic pool).
-void check_three_slot_arm(const char* path, int shared_bytes) {
+void check_three_slot_arm(const char* path, const char* array_name,
+                          int shared_bytes) {
     const std::string source = read_file(path);
-    CHECK(source.find("__shared__ alignas(1024) unsigned char anon_18[" +
+    CHECK(source.find("__shared__ alignas(1024) unsigned char " +
+                      std::string(array_name) + "[" +
                       std::to_string(shared_bytes) + "];") != std::string::npos);
     CHECK(source.find("cute::cp_async_wait<2>();") != std::string::npos);
     CHECK(source.find("future_ring<6>* ") == std::string::npos);
@@ -175,16 +177,14 @@ void check_three_slot_arm(const char* path, int shared_bytes) {
 }
 
 void check_launch_contracts() {
-    check_ring_repair(INSTINCT_CROQTILE_PIPE_SOURCE,
-                      "q4_0_wgmma_5120_pipe",
-                      "__q4_0_wgmma_5120_pipe_bdims0");
+    check_three_slot_arm(INSTINCT_CROQTILE_PIPE_SOURCE, "anon_17", 62976);
     check_ring_repair(INSTINCT_CROQTILE_SPLIT2_PIPE_SOURCE,
                       "q4_0_wgmma_17408_split2_pipe",
                       "__q4_0_wgmma_17408_split2_pipe_bdims0");
     check_ring_repair(INSTINCT_CROQTILE_DOWN4_PIPE_SOURCE,
                       "q4_0_wgmma_17408_split4_pipe",
                       "__q4_0_wgmma_17408_split4_pipe_bdims0");
-    check_three_slot_arm(INSTINCT_CROQTILE_DOWN4_F16P_PIPE_SOURCE, 62976);
+    check_three_slot_arm(INSTINCT_CROQTILE_DOWN4_F16P_PIPE_SOURCE, "anon_18", 62976);
     check_ring_repair(INSTINCT_CROQTILE_SPLIT4_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split4_pipe",
                       "__q4_0_wgmma_5120_split4_pipe_bdims0");
@@ -194,7 +194,7 @@ void check_launch_contracts() {
     check_ring_repair(INSTINCT_CROQTILE_5120_B3_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split2_b3",
                       "__q4_0_wgmma_5120_split2_b3_bdims0");
-    check_three_slot_arm(INSTINCT_CROQTILE_5120_F16P_PIPE_SOURCE, 62976);
+    check_three_slot_arm(INSTINCT_CROQTILE_5120_F16P_PIPE_SOURCE, "anon_18", 62976);
     check_ring_repair(INSTINCT_CROQTILE_PAIR8_F16P_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split8_f16p_pipe",
                       "__q4_0_wgmma_5120_split8_f16p_pipe_bdims0");
@@ -204,7 +204,7 @@ void check_launch_contracts() {
     check_ring_repair(INSTINCT_CROQTILE_Q41_4_PIPE_SOURCE,
                       "q4_1_wgmma_17408_split4_pipe",
                       "__q4_1_wgmma_17408_split4_pipe_bdims0");
-    check_three_slot_arm(INSTINCT_CROQTILE_Q41_4_F16P_PIPE_SOURCE, 64512);
+    check_three_slot_arm(INSTINCT_CROQTILE_Q41_4_F16P_PIPE_SOURCE, "anon_18", 64512);
     check_ring_repair(INSTINCT_CROQTILE_WO_F16P_PIPE_SOURCE,
                       "q4_0_wgmma_6144_split4_f16p_pipe",
                       "__q4_0_wgmma_6144_split4_f16p_pipe_bdims0");
@@ -228,10 +228,7 @@ void check_launch_contracts() {
     // are gone. A plain regeneration would restore them.
     CHECK(source.find("// Post-generation repair (stage-sourced scale):") !=
           std::string::npos);
-    CHECK(source.find("(f16*)(wq_s + (wcur) * 4608") != std::string::npos);
-    CHECK(source.find("(f16*)(wq_s + (lcur) * 4608") != std::string::npos);
-    CHECK(source.find("(f16*)(wq_s + (last_stage) * 4608") !=
-          std::string::npos);
+    CHECK(source.find("(f16*)(wq_s + (st % 3) * 4608") != std::string::npos);
     CHECK(source.find("(f16*)wd") == std::string::npos);
     // The unsplit pipe's epilogue also folds the transposed None-epilogue store
     // for the wq row: the launched flag selects a padded 129-float tile and
@@ -657,12 +654,15 @@ void check_attributes() {
                 "max_threads=%d\n",
                 pipe.sharedSizeBytes, pipe.maxDynamicSharedSizeBytes,
                 pipe.numRegs, pipe.maxThreadsPerBlock);
-    CHECK(pipe.sharedSizeBytes >= kPipeStaticShared);
-    CHECK(pipe.sharedSizeBytes <= kPipeStaticShared + kPipeRuntimeShared);
+    CHECK(pipe.sharedSizeBytes >= kPipeThreeSlotStaticShared);
+    CHECK(pipe.sharedSizeBytes <=
+          kPipeThreeSlotStaticShared + kPipeRuntimeShared);
     CHECK(pipe.maxThreadsPerBlock >= kThreads);
-    // The ring pool is tiny, but the launch must still be inside the kernel's
-    // advertised dynamic-shared budget.
-    CHECK(pipe.maxDynamicSharedSizeBytes >= kPipeSharedBytes);
+    // The three-slot body declares no dynamic pool; the driver's default
+    // headroom past 48 KB of static shared is empty at 62976 B.
+    CHECK(pipe.maxDynamicSharedSizeBytes == 0);
+    CHECK(read_file(INSTINCT_CROQTILE_PIPE_SOURCE).find("extern __shared__") ==
+          std::string::npos);
     int blocks_per_sm = 0;
     check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                    &blocks_per_sm, __choreo_device_q4_0_wgmma_5120_pipe,
