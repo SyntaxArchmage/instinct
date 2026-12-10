@@ -98,12 +98,16 @@ constexpr int kPrefillTileMinWarps = 768;
 // pays for that with a second loop body, which does not amortize on the shallow
 // 4-way tier. Measured on the round's paired A/B (three trials each, medians): the
 // deep rows 3.6-4.9% faster (ctx-32768 7811.0 -> 7429.8 us/call), the 4-way
-// rows 0.6-2.4% slower at 3K-32K keys. The gate is therefore exactly the split
-// ladder's own deep threshold (kAttentionPrefillDeepKeys), so no shape that is
-// routed to 4 splits can reach the new walk and the shallow cells keep the
-// measured walk. This is a dispatch on shape, not a generic rewrite.
+// rows 0.6-2.4% slower at 3K-32K keys. The gate is therefore the 16-split rung's
+// own floor (kAttentionPrefillMidKeys), so the only shape that still keeps the
+// single-dispatch walk is the measured 4-way band and the two wider rungs share
+// the phased one. The 16-split band's per-warp walk is kv_len/16 = 128-512 keys,
+// which reaches into the deep band's first chunk (8192/19 = 431 keys) where the
+// phased walk is already deployed, so the gate is a rung boundary rather than a
+// depth one; this round's A/B measures the 128-384-key end it has never covered.
+// This is a dispatch on shape, not a generic rewrite.
 constexpr bool attention_prefill_split_dispatched(int kv_len) {
-    return kv_len >= kAttentionPrefillDeepKeys;
+    return kv_len >= kAttentionPrefillMidKeys;
 }
 
 // The split count `attention` routes this shape to, or 0 for the unsplit tiled

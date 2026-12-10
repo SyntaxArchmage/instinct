@@ -680,8 +680,9 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
         float next_v[Values];
         load_span_ptr<Values, kWide>(kp, current_k);
         load_span_ptr<Values, kWide>(vp, current_v);
-        // attention_prefill_split_dispatched picks the instantiation: the deep
-        // tier runs the phased walk, every other shape the single-dispatch one.
+        // attention_prefill_split_dispatched picks the instantiation: the
+        // 16-split and deeper rungs run the phased walk, the 4-way rung the
+        // single-dispatch one.
         if constexpr (DeepWalk) {
             // Three phases over [begin, end): keys j <= base_keys of a full tile
             // are causal-valid for every row, so that range runs the Interior body
@@ -1214,8 +1215,8 @@ void launch_attention_prefill_split(const float* q, const float* k, const float*
                                     int q_len, int kv_len, int heads, int kv_heads,
                                     int splits, float* partials, float* out,
                                     int split_blocks, int combine_blocks) {
-    // Two instantiations of the same kernel, selected by shape: the deep tier
-    // runs the phased walk, every other shape the measured single-dispatch one.
+    // Two instantiations of the same kernel, selected by shape: the wide-split
+    // rungs run the phased walk, the measured 4-way rung the single-dispatch one.
     if (attention_prefill_split_dispatched(kv_len)) {
         attention_prefill_split_kernel<Values, kPrefillRows, HeadsPerWarp, true>
             <<<split_blocks, 32 * kPrefillWarpsPerBlock>>>(
