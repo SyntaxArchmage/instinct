@@ -54,12 +54,14 @@ struct Workspace {
     void* out = nullptr;
     void* partials = nullptr;
     void* partials_up = nullptr;
+    void* partials_wq = nullptr;
     void* weights = nullptr;
     std::size_t act_capacity = 0;
     std::size_t act_swiglu_capacity = 0;
     std::size_t out_capacity = 0;
     std::size_t partial_capacity = 0;
     std::size_t partial_up_capacity = 0;
+    std::size_t partial_wq_capacity = 0;
     std::size_t weights_capacity = 0;
     std::uint64_t swiglu_generation = 0;
 };
@@ -108,9 +110,12 @@ bool reserve(void*& pointer, std::size_t& capacity, std::size_t bytes) {
 }
 
 // The split count is a property of the generated kernel; 0 means the unsplit
-// arm. The wide rows (gate/up, wq) already fill the machine at 128 or more
-// output blocks and keep the unsplit kernel; the GDN wqkv row is the one wide
-// row that takes the split route at the full tile (see wide_5120_split).
+// arm. Every registered wide 5120 row now takes the split route at the full
+// tile: the attention wq row (192 output blocks) is the smallest of them, and
+// its 2-way split doubles the grid to 384 blocks, which is what fills the
+// prologue window (measured 0.066 vs 0.081 ms against the unsplit pipe on the
+// f16-partials form; the older 0.163 vs 0.151 ms decision priced the f32 split
+// before the ring repair, see wide_5120_split).
 constexpr int kSplitSeq = 128;         // the registered prefill width
 constexpr int kSplitBlockLimit = 128;  // output blocks below one full wave
 // The pipelined kernels carry a future ring with one slot per warp of the
@@ -131,16 +136,17 @@ int split_count(int in_dim, int out_blocks) {
     // The wk/wv pair is the only launch at 16 output blocks; four splits leave
     // it at 64 blocks, so the 5120 arm carries a deeper variant for it.
     if (in_dim == 5120 && out_blocks <= 16) return 8;
-    // The GDN z row (6144, 96 output blocks), the wide GDN wqkv row (10240,
-    // 160) and the MLP gate/up rows (17408, 272) take the 2-way split: z's
-    // 192-block launch fits one two-block wave at the natural register count,
-    // while wqkv's 320 and gate/up's 544 blocks need the three-block-bound
-    // artifact to fill the machine (kernel-only 0.097 vs 0.121 and 0.174 vs
-    // 0.187 ms). Unregistered 5120 shapes with fewer than 128 output blocks
-    // keep the 4-way split; the registered wq row (192 blocks) stays on the
-    // unsplit pipe, where the 2-way form measured 0.163 vs 0.151 ms.
+    // The GDN z row (6144, 96 output blocks), the attention wq row (12288,
+    // 192), the wide GDN wqkv row (10240, 160) and the MLP gate/up rows
+    // (17408, 272) take the 2-way split: z's 192-block launch fits one
+    // two-block wave at the natural register count, while wq's 384, wqkv's 320
+    // and gate/up's 544 blocks need the three-block-bound artifact to fill the
+    // machine (kernel-only 0.097 vs 0.121, 0.174 vs 0.187 and 0.066 vs 0.081 ms
+    // for wq on the f16-partials form). Unregistered 5120 shapes with fewer
+    // than 128 output blocks keep the 4-way split.
     if (in_dim == 5120 &&
-        (out_blocks == 96 || out_blocks == 160 || out_blocks == 272)) {
+        (out_blocks == 96 || out_blocks == 160 || out_blocks == 192 ||
+         out_blocks == 272)) {
         return 2;
     }
     switch (in_dim) {
@@ -152,15 +158,16 @@ int split_count(int in_dim, int out_blocks) {
 }
 
 // The full-tile wide 5120 rows at 128 or more output blocks that take the
-// split route: the GDN wqkv row (10240x5120, 160 blocks -> 320) and the MLP
-// gate/up rows (17408x5120, 272 blocks -> 544). Both use the three-block-bound
-// split2 artifact; the 192-block attention wq row loses on the 2-way form
-// (0.163 vs 0.151 ms unsplit) and keeps the unsplit pipe. The split route
-// needs the full tile, so partial chunks of these wide rows stay on the
-// unsplit pipe.
+// f32-partials split route: the GDN wqkv row (10240x5120, 160 blocks -> 320)
+// and the MLP gate/up rows (17408x5120, 272 blocks -> 544). Both use the
+// three-block-bound split2 artifact. The attention wq row (12288, 192 blocks)
+// takes the same split count but the f16-partials artifact (see split_count and
+// f16_partials_route), whose 0.066 vs 0.081 ms measurement replaced doc 21's
+// kernel-only 0.163 vs 0.151 ms decision. The split route needs the full tile,
+// so partial chunks of these wide rows stay on the unsplit pipe.
 bool wide_5120_split(int in_dim, int seq, int out_dim) {
     return in_dim == 5120 && seq == kSplitSeq &&
-           (out_dim == 10240 || out_dim == 17408);
+           (out_dim == 10240 || out_dim == 12288 || out_dim == 17408);
 }
 
 bool ensure_workspace(int seq, int out_dim, int in_dim, int splits) {
@@ -706,6 +713,57 @@ __global__ void combine_pair_varying_float4_kernel(
     const int rows = second ? rows1 : rows0;
     const int row_tile =
         static_cast<int>(blockIdx.y) - (second ? row_tiles0 : 0);
+    const int sx = blockIdx.x * 32 + threadIdx.x * 4;
+    const int sy = row_tile * 32 + threadIdx.y;
+    float4 value = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int split = 0; split < splits; ++split) {
+        const float4 part = load_partial4(
+            partials,
+            (static_cast<long>(split) * rows + sy) * partial_stride + sx);
+        value.x += part.x;
+        value.y += part.y;
+        value.z += part.z;
+        value.w += part.w;
+    }
+    tile[threadIdx.y][threadIdx.x * 4 + 0] = value.x;
+    tile[threadIdx.y][threadIdx.x * 4 + 1] = value.y;
+    tile[threadIdx.y][threadIdx.x * 4 + 2] = value.z;
+    tile[threadIdx.y][threadIdx.x * 4 + 3] = value.w;
+    __syncthreads();
+    const int token = blockIdx.x * 32 + threadIdx.y;
+    const int out = row_tile * 32 + threadIdx.x * 4;
+    const long index = static_cast<long>(token) * rows + out;
+    *reinterpret_cast<float4*>(dst + index) =
+        make_float4(tile[threadIdx.x * 4 + 0][threadIdx.y],
+                    tile[threadIdx.x * 4 + 1][threadIdx.y],
+                    tile[threadIdx.x * 4 + 2][threadIdx.y],
+                    tile[threadIdx.x * 4 + 3][threadIdx.y]);
+}
+
+// The fused attention prologue's single combine: the wq row's two split
+// partials and the wk/wv pair's eight, folded in one pass. blockIdx.y walks
+// wq's 32-row output tiles first, then wk's, then wv's, and every block picks
+// its matrix (row count, split count, partial base and destination) from that
+// range, then runs combine_pair_float4_kernel's fixed split order, float4 lane
+// shape and plain store. That is the same sum order and the same transposed
+// store combine_epilogue_float4_kernel<__half> gives each row on its own, so
+// all three outputs are bitwise with the single-row combines.
+__global__ void combine_triple_float4_kernel(
+    const __half* partials0, const __half* partials1, const __half* partials2,
+    float* dst0, float* dst1, float* dst2, int rows0, int rows1,
+    int partial_stride, int splits0, int splits1) {
+    __shared__ float tile[32][33];
+    const int tiles0 = rows0 / 32;
+    const int tiles1 = rows1 / 32;
+    const int y = static_cast<int>(blockIdx.y);
+    const bool first = y < tiles0;
+    const bool second = !first && y < tiles0 + tiles1;
+    const __half* partials =
+        first ? partials0 : (second ? partials1 : partials2);
+    float* dst = first ? dst0 : (second ? dst1 : dst2);
+    const int rows = first ? rows0 : rows1;
+    const int splits = first ? splits0 : splits1;
+    const int row_tile = first ? y : (second ? y - tiles0 : y - tiles0 - tiles1);
     const int sx = blockIdx.x * 32 + threadIdx.x * 4;
     const int sy = row_tile * 32 + threadIdx.y;
     float4 value = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1629,16 +1687,22 @@ cuda::Status linear_triple(const void* weight0, const void* weight1,
     OverlayStream& overlay = overlay_stream();
     if (overlay.stream == nullptr) return cuda::Status::Unsupported;
 
-    // The wq row's unsplit pipe stores the transposed None-epilogue output into
-    // y0 itself; the pair keeps its two split8 f16 partial sets. The activation
-    // is the caller's tile, so nothing here stages one.
+    // The wq row takes the 2-way split f16-partials artifact (192 output blocks
+    // -> 384, filling the prologue window), so it needs its own partial set; the
+    // pair keeps its two split8 f16 partial sets. The activation is the caller's
+    // tile, so nothing here stages one.
+    constexpr int kWqSplits = 2;
     constexpr int kSplits = 8;
     const std::size_t partial_bytes = static_cast<std::size_t>(kSplits) *
                                       out_dim1 * kSplitSeq * sizeof(__half);
+    const std::size_t wq_partial_bytes = static_cast<std::size_t>(kWqSplits) *
+                                         out_dim0 * kSplitSeq * sizeof(__half);
     if (!reserve(workspace.partials, workspace.partial_capacity,
                  partial_bytes) ||
         !reserve(workspace.partials_up, workspace.partial_up_capacity,
-                 partial_bytes)) {
+                 partial_bytes) ||
+        !reserve(workspace.partials_wq, workspace.partial_wq_capacity,
+                 wq_partial_bytes)) {
         return cuda::Status::Error;
     }
 
@@ -1672,22 +1736,25 @@ cuda::Status linear_triple(const void* weight0, const void* weight1,
     if (cudaEventRecord(overlay.pair_done, overlay.stream) != cudaSuccess) {
         return cuda::Status::Error;
     }
-    // The wq row is the 192-block unsplit pipe, one block of which co-resides
-    // with one pair block per SM. Its folded epilogue writes y0 in
-    // [token, out] order on the same stream, so no transpose pass follows it.
-    const dim3 wide_grid((out_dim0 + 63) / 64, (seq + 127) / 128);
-    __choreo_device_q4_0_wgmma_5120_pipe<<<wide_grid, 128, kPipeRingShared>>>(
-        wq0, wd0, act, y0, static_cast<unsigned>(in_dim),
-        static_cast<unsigned>(out_dim0), static_cast<unsigned>(seq),
-        folded_store_route(seq, out_dim0, in_dim, {}));
+    // The wq row is now the 2-way split f16-partials artifact: 384 blocks, one
+    // of which co-resides with one pair block per SM. It writes its two partial
+    // sets for the combine below rather than a transposed row, so the combine
+    // also folds it into y0.
+    const dim3 wide_grid((out_dim0 + 63) / 64, (seq + 127) / 128, kWqSplits);
+    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
+        wide_grid, 128, kPipeRingShared>>>(
+        wq0, wd0, act, static_cast<__half*>(workspace.partials_wq),
+        static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim0),
+        static_cast<unsigned>(kSplitSeq));
     if (cudaStreamWaitEvent(nullptr, overlay.pair_done) != cudaSuccess) {
         return cuda::Status::Error;
     }
-    const dim3 pair_tgrid(seq / 32, out_dim1 / 32);
-    combine_pair_float4_kernel<<<pair_tgrid, dim3(8, 32)>>>(
+    const dim3 triple_tgrid(seq / 32, out_dim0 / 32 + (2 * out_dim1) / 32);
+    combine_triple_float4_kernel<<<triple_tgrid, dim3(8, 32)>>>(
+        static_cast<const __half*>(workspace.partials_wq),
         static_cast<const __half*>(workspace.partials),
-        static_cast<const __half*>(workspace.partials_up), y1, y2, out_dim1,
-        kSplitSeq, kSplits);
+        static_cast<const __half*>(workspace.partials_up), y0, y1, y2, out_dim0,
+        out_dim1, kSplitSeq, kWqSplits, kSplits);
     return cuda::finish_launch();
 }
 }  // namespace instinct::kernel::croqtile

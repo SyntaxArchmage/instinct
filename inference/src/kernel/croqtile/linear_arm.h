@@ -90,10 +90,11 @@ cuda::Status linear_pair_varying(
 // The fused attention prologue triple: y0 = weight0 * x, y1 = weight1 * x and
 // y2 = weight2 * x over the caller-owned f16 activation tile, bitwise with the
 // wq linear_arm call plus the wk/wv linear_pair call it replaces. The wq row
-// runs its unsplit pipe and transpose on the default stream while the pair's
-// two split8 GEMMs run on the arm's non-blocking overlay stream (one block of
-// each co-resides per SM); one paired combine then reads both partial sets
-// after the pair's event. Only the plan's exact Q4_0 12288/1024/1024 x 5120
+// runs its 2-way split f16-partials row (the same artifact linear_arm routes
+// that shape to) on the default stream while the pair's two split8 GEMMs run on
+// the arm's non-blocking overlay stream (one block of each co-resides per SM);
+// one combine then reads all three partial sets after the pair's event, in each
+// row's own split order. Only the plan's exact Q4_0 12288/1024/1024 x 5120
 // prologue at the 128-token tile with a live caller-owned tile fuses; anything
 // else returns Unsupported so the caller falls back to the two bitwise calls.
 cuda::Status linear_triple(const void* weight0, const void* weight1,
