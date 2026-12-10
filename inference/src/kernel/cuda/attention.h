@@ -98,16 +98,17 @@ constexpr int kPrefillTileMinWarps = 768;
 // pays for that with a second loop body, which does not amortize on the shallow
 // 4-way tier. Measured on the round's paired A/B (three trials each, medians): the
 // deep rows 3.6-4.9% faster (ctx-32768 7811.0 -> 7429.8 us/call), the 4-way
-// rows 0.6-2.4% slower at 3K-32K keys. The gate is therefore the 16-split rung's
-// own floor (kAttentionPrefillMidKeys), so the only shape that still keeps the
-// single-dispatch walk is the measured 4-way band and the two wider rungs share
-// the phased one. The 16-split band's per-warp walk is kv_len/16 = 128-512 keys,
-// which reaches into the deep band's first chunk (8192/19 = 431 keys) where the
-// phased walk is already deployed, so the gate is a rung boundary rather than a
-// depth one; this round's A/B measures the 128-384-key end it has never covered.
-// This is a dispatch on shape, not a generic rewrite.
+// rows 0.6-2.4% slower at 3K-32K keys. That 4-way exclusion was measured before
+// the walk reached the 16-split band, whose per-warp walk is kv_len/16 =
+// 128-512 keys and which the phased walk then won by 10%; the gate was lowered
+// to that rung's floor and this round lowers it to the ladder's own floor, so
+// every routed split shape takes the phased walk. The 4-way band's warps walk
+// only 64-512 keys, which is the short end of the range the wider rungs already
+// cover, so what is left to measure is whether one hoisted decision per warp
+// still pays for the second loop body at those walk lengths; the band's kernel
+// measurement decides, and a null closes the prefill walk question.
 constexpr bool attention_prefill_split_dispatched(int kv_len) {
-    return kv_len >= kAttentionPrefillMidKeys;
+    return kv_len >= kAttentionPrefillSplitMinKeys;
 }
 
 // The split count `attention` routes this shape to, or 0 for the unsplit tiled
