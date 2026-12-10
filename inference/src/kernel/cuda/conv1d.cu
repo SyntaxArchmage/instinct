@@ -337,10 +337,18 @@ __global__ void conv1d_quad_kernel(const float* __restrict__ input,
                                    const float* __restrict__ kernel, int tokens,
                                    int channels, int past,
                                    float* __restrict__ out) {
+    // The prefill conv1d is the consumer of the GDN prologue pair's combined
+    // qkv, so its launch is chained: chain_wait() blocks until every
+    // prerequisite grid has flushed (the correctness barrier) and
+    // chain_trigger() lets the next chained kernel start into this grid's drain.
+    // Both are no-ops on an unchained launch, so the plain call sites are
+    // unchanged.
+    chain_wait();
     const int tile_begin = static_cast<int>(blockIdx.z) * kConvQuadTileTokens;
     const int tile_end = min(tile_begin + kConvQuadTileTokens, tokens);
     conv1d_quad_block<Silu, Taps>(input, window, kernel, tokens, channels, past,
                                   tile_begin, tile_end, out);
+    chain_trigger();
 }
 
 template <bool Silu>
@@ -526,11 +534,12 @@ Status launch_conv1d(const float* input, float* window, const float* kernel,
         (tokens + kConvQuadTileTokens - 1) / kConvQuadTileTokens;
     const bool quad = dispatch_conv1d_quad(
         [&](auto taps) {
-            conv1d_quad_kernel<Silu, decltype(taps)::value>
-                <<<dim3(static_cast<unsigned>(
-                            conv_quad_block_count(channels, tokens)),
-                        1, static_cast<unsigned>(token_tiles)),
-                   block>>>(input, window, kernel, tokens, channels, past, out);
+            launch_chain(true, block,
+                         conv1d_quad_kernel<Silu, decltype(taps)::value>,
+                         dim3(static_cast<unsigned>(
+                                  conv_quad_block_count(channels, tokens)),
+                              1, static_cast<unsigned>(token_tiles)),
+                         input, window, kernel, tokens, channels, past, out);
         },
         channels, kernel_size);
     if (!quad) {

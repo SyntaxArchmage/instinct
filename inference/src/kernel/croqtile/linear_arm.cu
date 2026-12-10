@@ -1103,10 +1103,12 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
     // other epilogue keep the f32 split4 kernel.
     const bool f16_partials = f16_partials_route(seq, out_dim, epilogue);
     if (f16_partials) {
-        __choreo_device_q4_1_wgmma_17408_split4_f16p_pipe<<<grid, 128,
-                                                           kPipeRingShared>>>(
-            wq, wd, wd + 1, act,
-            static_cast<__half*>(workspace.partials),
+        // The Q4_1 down row consumes the same gate/up combine output, so it is
+        // chained exactly like the Q4_0 row.
+        cuda::launch_chain(
+            true, dim3(128),
+            __choreo_device_q4_1_wgmma_17408_split4_f16p_pipe, grid, wq, wd,
+            wd + 1, act, static_cast<__half*>(workspace.partials),
             static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
             static_cast<unsigned>(kSplitSeq));
     } else if (seq == kSplitSeq) {
@@ -1314,10 +1316,13 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
             // stay serial because they only pad the activation; they are not a
             // full tile.
             if (f16_partials) {
-                __choreo_device_q4_0_wgmma_17408_split4_f16p_pipe<<<
-                    sgrid, 128, kPipeRingShared>>>(
-                    wq, wd, act,
-                    static_cast<__half*>(workspace.partials),
+                // The down row consumes the gate/up combine's output, so its
+                // launch is chained: it starts into the combine's drain and its
+                // own trigger releases the next chained row.
+                cuda::launch_chain(
+                    true, dim3(128),
+                    __choreo_device_q4_0_wgmma_17408_split4_f16p_pipe, sgrid, wq,
+                    wd, act, static_cast<__half*>(workspace.partials),
                     static_cast<unsigned>(in_dim),
                     static_cast<unsigned>(out_dim),
                     static_cast<unsigned>(kSplitSeq));

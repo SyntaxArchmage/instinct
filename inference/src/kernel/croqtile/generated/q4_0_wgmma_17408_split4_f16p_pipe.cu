@@ -75,6 +75,13 @@
 // and the future_ring init are dropped for this artifact. Static smem is
 // 62976 B, the same layout as the 5120 arm; the dequant and WGMMA arithmetic
 // are unchanged, so the f16 partials stay bitwise. Reapply after regeneration.
+// Post-generation repair (programmatic dependent launch): chain_wait() is
+// inserted before the kernel's first global access and chain_trigger() after
+// its last partial store, so the arm can launch this row through
+// cuda::launch_chain and have it start into the combined output's drain while
+// the successor starts into this grid's. Both are no-ops on an unchained
+// launch, so the plain launch sites keep their exact behaviour. Reapply after
+// regeneration.
 // linear_arm.cu includes this file and owns the launch.
 
 
@@ -125,6 +132,7 @@ using namespace choreo;
 #define STAGE_BYTES (18 * STAGE_K / BK)
 
 __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_17408_split4_f16p_pipe(unsigned char * wq, f16 * wd, f16 * act, f16 * output, unsigned /*K*/, unsigned M, unsigned /*N*/) {
+  instinct::kernel::cuda::chain_wait();
   // Post-generation repair (shape pin): the 4-way f16-partials route only
   // reaches this artifact through `splits == 4 && in_dim == 17408` at the
   // 128-token tile, so the K and N parameter slots are unnamed above and these
@@ -257,6 +265,9 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_17408_split
   auto __tensor21_output = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)output + (M * N * blockIdx.z + M / ((M + 63) / 64) * (N * blockIdx.x) + N / ((N + 127) / 128) * blockIdx.y)), __layout21_output);
   choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<128>, f16>, 8, 16, 1, 8, false, false, false>(__tensor20_output_s, __tensor21_output, [](const auto&) { return true; });
   __syncthreads();
+  // The last partial store is issued; let the next chained kernel start while
+  // this grid drains. No-op on an unchained launch.
+  instinct::kernel::cuda::chain_trigger();
   } // end parallel-by
 }
 
