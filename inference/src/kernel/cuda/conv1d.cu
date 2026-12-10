@@ -31,6 +31,27 @@ constexpr int kConvMaxTokenLanes = 16;
 // 160-block grid its waves were tuned with; a single-token launch has only one
 // token lane and keeps the 64 channel lanes, so its block spans 256 channels.
 constexpr int kConvQuadChannelLanes = 16;
+// The quad stencil's staged route: one block owns kConvQuadTileTokens consecutive
+// tokens of one channel group and stages that tile's input window into shared
+// once, so an input row is read from global memory once per block instead of
+// once per output token that taps it -- the four-tap stencil reads every row four
+// times -- and the grid gains a token dimension instead of pinning the launch to
+// one block per channel group (160 blocks, 1.4 per SM). The window's rows are the
+// input rows themselves, apart from the first tile's leading taps, which are the
+// pre-chunk ring rows the walk reads; the block's 4 * Taps weights are staged
+// with them because the per-warp register gather every warp repeats is what
+// dominates the sector traffic once the grid grows. Measured on the deployed
+// 10240-channel, 128-token, four-tap shape (ncu, locked clocks): 16-token tiles
+// 19.7 us and 656,640 load sectors, 32-token 17.4 us and 225,280, 64-token
+// 14.7 us and 197,120, and 128 tokens as one tile 18.8 us (back to 160 blocks,
+// 17% occupancy); the launch this replaces is 17.0 us and 988,160 sectors. The
+// tile is 64 because it is the smallest window that keeps five blocks per SM
+// filled while halving the halo and the per-block staging cost, so a 128-token
+// prefill chunk runs two tiles per channel group.
+constexpr int kConvQuadTileTokens = 64;
+// Widest staged window over the three tap counts the quad path serves:
+// kConvQuadTileTokens + Taps - 1 with Taps at most four.
+constexpr int kConvQuadStageRows = kConvQuadTileTokens + 3;
 
 // Output row t is the same K-tap dot product as the serial walk: tap j reads
 // token t + 1 + j - kernel_size, from the pre-chunk ring rows while that index
@@ -109,6 +130,90 @@ __device__ __forceinline__ void conv1d_block(const float* __restrict__ input,
     }
 }
 
+// The staged tile: the block's channel group stages its kConvQuadStageRows-row
+// window into shared -- one float4 per channel lane per row, so a row costs one
+// coalesced 16-byte load per lane -- and its own weights, then every token lane
+// reads its Taps taps from there. The tap order, the f32 accumulator and the
+// silu are the per-token walk's, and the staged rows are the rows the walk reads
+// (input rows, or the pre-chunk ring rows behind the first tile's leading taps),
+// so the result is bitwise with it.
+template <bool Silu, int Taps>
+__device__ __forceinline__ void conv1d_quad_staged(
+    const float* __restrict__ input, float* __restrict__ window,
+    const float* __restrict__ kernel, int channels, int past, int tile_begin,
+    bool active, float* __restrict__ out) {
+    __shared__ __align__(16) float staged[kConvQuadStageRows]
+                                         [4 * kConvQuadChannelLanes];
+    // The tile's own weights: four channels of Taps taps are 4*Taps consecutive
+    // floats, so the whole block's span is contiguous and one staging pass of
+    // float4 copies replaces the per-warp register gather the per-token walk
+    // does (which every warp of a block repeats).
+    __shared__ __align__(16) float staged_taps[4 * kConvQuadChannelLanes * 4];
+    constexpr int kStageRows = kConvQuadTileTokens + Taps - 1;
+    const int lane = static_cast<int>(threadIdx.x);
+    const int token_lane = static_cast<int>(threadIdx.y);
+    const int channel = 4 * static_cast<int>(blockIdx.x * blockDim.x + lane);
+    // The window's first row is the tile's first tap and its rows are the input
+    // rows themselves, so a row is one float4 per channel lane; the token lanes
+    // walk the rows in token-lane strides so a full window costs two passes. The
+    // leading tokens of the first tile tap rows before the call, which the walk
+    // reads from the pre-chunk ring: input index i < 0 is ring slot
+    // (past + i) mod Taps, the same row the walk derives for it.
+    const int token_lanes = static_cast<int>(blockDim.y);
+    if (active) {
+        for (int r = token_lane; r < kStageRows; r += token_lanes) {
+            const int index = tile_begin + 1 - Taps + r;
+            const std::size_t row =
+                index >= 0 ? static_cast<std::size_t>(index)
+                           : static_cast<std::size_t>((past + index + Taps) % Taps);
+            const float* source =
+                (index >= 0 ? input : window) + row * channels + channel;
+            *reinterpret_cast<float4*>(&staged[r][4 * lane]) =
+                *reinterpret_cast<const float4*>(source);
+        }
+    }
+    if (token_lane == 0 && active) {
+        const float4* source = reinterpret_cast<const float4*>(
+            kernel + static_cast<std::size_t>(channel) * Taps);
+        float4* target = reinterpret_cast<float4*>(&staged_taps[4 * lane * Taps]);
+        for (int q = 0; q < Taps; ++q) {
+            target[q] = source[q];
+        }
+    }
+    __syncthreads();
+    if (!active) return;
+    float weight[4][Taps];
+    const float* taps = &staged_taps[4 * lane * Taps];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int j = 0; j < Taps; ++j) {
+            weight[c][j] = taps[c * Taps + j];
+        }
+    }
+    for (int tt = token_lane; tt < kConvQuadTileTokens; tt += token_lanes) {
+        float sums[4] = {};
+#pragma unroll
+        for (int j = 0; j < Taps; ++j) {
+            const float4 values =
+                *reinterpret_cast<const float4*>(&staged[tt + j][4 * lane]);
+            const float quad[4] = {values.x, values.y, values.z, values.w};
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                sums[c] += weight[c][j] * quad[c];
+            }
+        }
+        float4 result = {sums[0], sums[1], sums[2], sums[3]};
+        if constexpr (Silu) {
+            result = {silu_value(sums[0]), silu_value(sums[1]),
+                      silu_value(sums[2]), silu_value(sums[3])};
+        }
+        *reinterpret_cast<float4*>(
+            out + static_cast<std::size_t>(tile_begin + tt) * channels +
+            channel) = result;
+    }
+}
+
 // Channel-quad stencil: four consecutive channels per thread, so the quad's
 // taps are 16-byte words on both sides. The Taps*4 weights are one run of
 // consecutive floats in the [channel][tap] layout and are hoisted into
@@ -119,15 +224,26 @@ __device__ __forceinline__ void conv1d_block(const float* __restrict__ input,
 // output row 16-byte aligned, and when the tap count is one of the compile-time
 // stencils below. Per channel the tap order, the f32 accumulator and the silu
 // are the generic path's, so the result is bitwise with it.
+// A block walks the token tile [tile_begin, tile_end); a full tile stages its
+// window and reads the taps from shared (see conv1d_quad_staged), and a tile that
+// ends before the tile width keeps the per-token walk. Only the launch's first
+// tile covers the leading tokens, so it is the one that reads and rewrites the
+// pre-chunk ring rows.
 template <bool Silu, int Taps>
 __device__ __forceinline__ void conv1d_quad_block(
     const float* __restrict__ input, float* __restrict__ window,
     const float* __restrict__ kernel, int tokens, int channels, int past,
-    float* __restrict__ out) {
+    int tile_begin, int tile_end, float* __restrict__ out) {
     const int channel = 4 * static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int token_lanes = static_cast<int>(blockDim.y);
     const bool active = channel < channels;
-    if (active) {
+    // Only a full tile is staged: a tile that ends before the tile width would
+    // stage rows past the call, so it keeps the per-token walk.
+    const bool staged = tile_end - tile_begin == kConvQuadTileTokens;
+    if (staged) {
+        conv1d_quad_staged<Silu, Taps>(input, window, kernel, channels, past,
+                                       tile_begin, active, out);
+    } else if (active) {
         float weight[4][Taps];
         const float* taps = kernel + static_cast<std::size_t>(channel) * Taps;
 #pragma unroll
@@ -137,7 +253,8 @@ __device__ __forceinline__ void conv1d_quad_block(
                 weight[c][j] = taps[c * Taps + j];
             }
         }
-        for (int t = static_cast<int>(threadIdx.y); t < tokens; t += token_lanes) {
+        for (int t = tile_begin + static_cast<int>(threadIdx.y); t < tile_end;
+             t += token_lanes) {
             float sums[4] = {};
             if (t + 1 >= Taps) {
                 // Every tap lands in the input, in rows t+1-Taps .. t.
@@ -187,8 +304,10 @@ __device__ __forceinline__ void conv1d_quad_block(
         }
     }
     // Same barrier and trailing ring rewrite as the generic block; the quad's
-    // four channels are one 16-byte copy.
+    // four channels are one 16-byte copy. Only the first tile of a launch reads
+    // the ring rows, so it is the one that rewrites them.
     __syncthreads();
+    if (blockIdx.z != 0) return;
     const int first = tokens > Taps ? tokens - Taps : 0;
     if (active) {
         for (int s = first + static_cast<int>(threadIdx.y); s < tokens;
@@ -218,8 +337,10 @@ __global__ void conv1d_quad_kernel(const float* __restrict__ input,
                                    const float* __restrict__ kernel, int tokens,
                                    int channels, int past,
                                    float* __restrict__ out) {
+    const int tile_begin = static_cast<int>(blockIdx.z) * kConvQuadTileTokens;
+    const int tile_end = min(tile_begin + kConvQuadTileTokens, tokens);
     conv1d_quad_block<Silu, Taps>(input, window, kernel, tokens, channels, past,
-                                  out);
+                                  tile_begin, tile_end, out);
 }
 
 template <bool Silu>
@@ -247,7 +368,8 @@ __global__ void conv1d_quad_batch_kernel(const float* __restrict__ input,
         static_cast<std::size_t>(sequence) * tokens * channels;
     conv1d_quad_block<true, Taps>(input + row_base, windows.window[sequence],
                                   kernel, tokens, channels,
-                                  windows.past[sequence], out + row_base);
+                                  windows.past[sequence], 0, tokens,
+                                  out + row_base);
 }
 
 // The fused single-token launch: four channels per thread, and a block wide
@@ -397,11 +519,18 @@ Status launch_conv1d(const float* input, float* window, const float* kernel,
         return Status::Error;
     }
     const dim3 block = conv_quad_block(tokens);
+    // One token tile per block group: the staged route reads each input row once
+    // per tile, so the grid scales with the call width instead of pinning the
+    // launch to one block per channel group.
+    const int token_tiles =
+        (tokens + kConvQuadTileTokens - 1) / kConvQuadTileTokens;
     const bool quad = dispatch_conv1d_quad(
         [&](auto taps) {
             conv1d_quad_kernel<Silu, decltype(taps)::value>
-                <<<conv_quad_block_count(channels, tokens), block>>>(
-                    input, window, kernel, tokens, channels, past, out);
+                <<<dim3(static_cast<unsigned>(
+                            conv_quad_block_count(channels, tokens)),
+                        1, static_cast<unsigned>(token_tiles)),
+                   block>>>(input, window, kernel, tokens, channels, past, out);
         },
         channels, kernel_size);
     if (!quad) {
