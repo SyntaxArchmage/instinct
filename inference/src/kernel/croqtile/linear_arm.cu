@@ -531,6 +531,7 @@ __global__ void combine_epilogue_float4_kernel(const Partial* partials,
                                                float* dst, int rows, int cols,
                                                int partial_stride, int splits,
                                                cuda::EpilogueArgs epilogue) {
+    cuda::chain_wait();
     __shared__ float tile[32][33];
     const int sx = blockIdx.x * 32 + threadIdx.x * 4;
     const int sy = blockIdx.y * 32 + threadIdx.y;
@@ -558,6 +559,7 @@ __global__ void combine_epilogue_float4_kernel(const Partial* partials,
         tile[threadIdx.x * 4 + 3][threadIdx.y]);
     const long index = static_cast<long>(token) * rows + out;
     store_float4_epilogue(result, index, out, epilogue, dst);
+    cuda::chain_trigger();
 }
 
 // The fused MLP gate/up pair's combine: two split-K partial sets reduced in
@@ -578,6 +580,7 @@ __global__ void combine_gate_up_float4_kernel(const Partial* gate_partials,
                                               float* gate_dst, float* up_dst,
                                               __half* f16_dst, int rows,
                                               int partial_stride, int splits) {
+    cuda::chain_wait();
     __shared__ float gate_tile[32][33];
     __shared__ float up_tile[32][33];
     const int sx = blockIdx.x * 32 + threadIdx.x * 4;
@@ -639,6 +642,7 @@ __global__ void combine_gate_up_float4_kernel(const Partial* gate_partials,
         *reinterpret_cast<uint2*>(f16_dst + index) =
             *reinterpret_cast<const uint2*>(staged);
     }
+    cuda::chain_trigger();
 }
 
 // The fused wk/wv plan pair's combine: two f16 split partial sets reduced in
@@ -705,6 +709,7 @@ __global__ void combine_pair_float4_kernel(const __half* partials0,
 __global__ void combine_pair_varying_float4_kernel(
     const __half* partials0, const __half* partials1, float* dst0, float* dst1,
     int rows0, int rows1, int partial_stride, int splits) {
+    cuda::chain_wait();
     __shared__ float tile[32][33];
     const int row_tiles0 = rows0 / 32;
     const bool second = static_cast<int>(blockIdx.y) >= row_tiles0;
@@ -738,6 +743,7 @@ __global__ void combine_pair_varying_float4_kernel(
                     tile[threadIdx.x * 4 + 1][threadIdx.y],
                     tile[threadIdx.x * 4 + 2][threadIdx.y],
                     tile[threadIdx.x * 4 + 3][threadIdx.y]);
+    cuda::chain_trigger();
 }
 
 // The fused attention prologue's single combine: the wq row's two split
@@ -752,6 +758,7 @@ __global__ void combine_triple_float4_kernel(
     const __half* partials0, const __half* partials1, const __half* partials2,
     float* dst0, float* dst1, float* dst2, int rows0, int rows1,
     int partial_stride, int splits0, int splits1) {
+    cuda::chain_wait();
     __shared__ float tile[32][33];
     const int tiles0 = rows0 / 32;
     const int tiles1 = rows1 / 32;
@@ -789,6 +796,7 @@ __global__ void combine_triple_float4_kernel(
                     tile[threadIdx.x * 4 + 1][threadIdx.y],
                     tile[threadIdx.x * 4 + 2][threadIdx.y],
                     tile[threadIdx.x * 4 + 3][threadIdx.y]);
+    cuda::chain_trigger();
 }
 
 // Split-K partials [splits, rows, cols] -> [cols, rows]: the sum goes in a
@@ -851,12 +859,18 @@ void combine_to_output(int seq, int out_dim, int splits,
                        bool partials_f16 = false) {
     if (float4_epilogue_route(seq, out_dim, epilogue)) {
         const dim3 tgrid(seq / 32, out_dim / 32);
+        // Chained: the combine starts into the split row's drain (its
+        // chain_trigger fires once its partial stores are issued and this
+        // kernel's chain_wait flushes them) and its own chain_trigger releases
+        // the next chained row into its drain.
         if (partials_f16) {
-            combine_epilogue_float4_kernel<__half><<<tgrid, dim3(8, 32)>>>(
+            cuda::launch_chain(
+                true, dim3(8, 32), combine_epilogue_float4_kernel<__half>, tgrid,
                 static_cast<const __half*>(workspace.partials), y, out_dim, seq,
                 kSplitSeq, splits, epilogue);
         } else {
-            combine_epilogue_float4_kernel<float><<<tgrid, dim3(8, 32)>>>(
+            cuda::launch_chain(
+                true, dim3(8, 32), combine_epilogue_float4_kernel<float>, tgrid,
                 static_cast<const float*>(workspace.partials), y, out_dim, seq,
                 kSplitSeq, splits, epilogue);
         }
@@ -1463,7 +1477,8 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     // row will consume the f16 tile instead (skip_up); the handle has to be
     // filled for that, so the two conditions travel together.
     const bool skip_f32_up = skip_up && swiglu != nullptr;
-    combine_gate_up_float4_kernel<__half><<<tgrid, dim3(8, 32)>>>(
+    cuda::launch_chain(
+        true, dim3(8, 32), combine_gate_up_float4_kernel<__half>, tgrid,
         static_cast<const __half*>(workspace.partials),
         static_cast<const __half*>(workspace.partials_up), gate_y,
         skip_f32_up ? nullptr : up_y,
@@ -1650,7 +1665,8 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
         return cuda::Status::Error;
     }
     const dim3 tgrid(seq / 32, (out_dim0 + out_dim1) / 32);
-    combine_pair_varying_float4_kernel<<<tgrid, dim3(8, 32)>>>(
+    cuda::launch_chain(
+        true, dim3(8, 32), combine_pair_varying_float4_kernel, tgrid,
         static_cast<const __half*>(workspace.partials),
         static_cast<const __half*>(workspace.partials_up), y0, y1, out_dim0,
         out_dim1, kSplitSeq, kSplits);
@@ -1750,7 +1766,8 @@ cuda::Status linear_triple(const void* weight0, const void* weight1,
         return cuda::Status::Error;
     }
     const dim3 triple_tgrid(seq / 32, out_dim0 / 32 + (2 * out_dim1) / 32);
-    combine_triple_float4_kernel<<<triple_tgrid, dim3(8, 32)>>>(
+    cuda::launch_chain(
+        true, dim3(8, 32), combine_triple_float4_kernel, triple_tgrid,
         static_cast<const __half*>(workspace.partials_wq),
         static_cast<const __half*>(workspace.partials),
         static_cast<const __half*>(workspace.partials_up), y0, y1, y2, out_dim0,
