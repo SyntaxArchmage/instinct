@@ -119,22 +119,20 @@ instinct::kernel::cuda::Status attention_core(
 // and group cores pick the same partition and stay bitwise. Measured on the
 // current cp.async kernel: the 1024-4095 band runs 32 splits (the deployed deep
 // tier's range up to the 4K readout cells, -20% at batch 8 and -17..-28% at
-// batch 1/2/4); from 4096 on the mid rung is 64 because the single/two-
-// sequence rows the readout and tuning are measured on prefer it strongly
-// (at 8192 keys the b1 row is 211.9 us vs 334.8 for 32, +58%, and the b2 249.7
-// vs 410.8, +64%), while 32 only wins at batch 8 by 3% (310.7 vs 301.9). The
-// deployed 4K decode (4097-4112 keys) therefore takes 64 splits. The 16384+
-// rung doubles that to 128: the b1 32K decode at 64 splits leaves the split
-// grid at 768 warps (256 blocks x 3 warps, 0.28 of the ~21-warp/SM capacity)
-// streaming the cache at ~1.1 TB/s where the same kernel's b8 row reaches
-// ~1.85 TB/s, and the previous 32 -> 64 step at b1 depth bought +54% (326.7 ->
-// 211.6 us at 32K), so the next doubling runs the deep row at 1024 warps, the
-// triple tier the existing gate then selects.
-constexpr int kMidDecodeSplits = 64;
+// batch 1/2/4); earlier tuning found the 64-split rung strongly ahead of 32 at
+// 8192 keys (b1 211.9 us vs 334.8, +58%; b2 249.7 vs 410.8, +64%) while 32 only
+// won at batch 8 by 3% (310.7 vs 301.9). From 4096 keys on the rung is 128: the
+// deployed 4K decode (4097-4112 keys) at 64 splits launches 768 pair warps
+// (256 blocks x 3 warps, 0.28 of the ~21-warp/SM capacity) and ncu reports the
+// grid too small at 10.09% achieved occupancy, while the 128 rung's 3072
+// single-head warps trip the existing G=3 triple gate for 1024 warps (grid 342
+// blocks x 3 warps) that share each K/V load across three q-heads. The deep
+// 32K decode had the same 768-warp underfill at 64 splits (streaming the cache
+// at ~1.1 TB/s where the b8 row reaches ~1.85 TB/s), and the previous 32 -> 64
+// step at b1 depth bought +54% (326.7 -> 211.6 us at 32K).
 constexpr int kMaxDecodeSplits = 128;
 constexpr int decode_splits(int total) {
-    if (total >= 16384) return kMaxDecodeSplits;
-    if (total >= 4096) return kMidDecodeSplits;
+    if (total >= 4096) return kMaxDecodeSplits;
     if (total >= 1024) return 32;
     if (total >= 256) return 8;
     return 4;
