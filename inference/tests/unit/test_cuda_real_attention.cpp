@@ -249,21 +249,21 @@ void check_real_attention() {
     check_deep_group_decode(*config, *weights, rope);
 
     // The decode split ladder, pinned at every rung boundary and its neighbours:
-    // the boundaries are 256 (4 -> 8), 1024 (8 -> 32) and 4096 (32 -> 128), and
+    // the boundaries are 256 (4 -> 8), 1024 (8 -> 64) and 4096 (64 -> 128), and
     // 64/2048/8193/16383 are interior points that a re-constant must not turn
-    // into a rung. Dropping the 1024 rung back to 16 re-costs 20% across the
-    // deployed deep tier's whole decode range, moving the 128 rung back up to
-    // 16384 puts the single-request 4K decode (4097-4112 keys) on the 64-split
-    // pair grid the deep rows measure underfilled (0.28 of the warp capacity),
-    // and dropping the 128 rung leaves the deployed 32K decode there, so the
-    // table is the regression guard.
+    // into a rung. Returning the 1024 rung to 32 gives the ctx-1024 decode G=1
+    // single-head streams with twice the K/V traffic, moving the 128 rung back
+    // up to 16384 puts the single-request 4K decode (4097-4112 keys) on the
+    // 64-split pair grid the deep rows measure underfilled (0.28 of the warp
+    // capacity), and dropping the 128 rung leaves the deployed 32K decode there,
+    // so the table is the regression guard.
     struct RungPin {
         int total;
         int splits;
     };
     const RungPin rungs[] = {
         {63, 4},      {64, 4},      {255, 4},     {256, 8},
-        {1023, 8},    {1024, 32},   {2048, 32},   {4095, 32},
+        {1023, 8},    {1024, 64},   {2048, 64},   {4095, 64},
         {4096, 128},  {8191, 128},  {8192, 128},  {8193, 128},
         {16383, 128}, {16384, 128}, {16385, 128}, {32768, 128}};
     for (const RungPin& pin : rungs) {

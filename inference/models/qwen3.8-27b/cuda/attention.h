@@ -117,23 +117,27 @@ instinct::kernel::cuda::Status attention_core(
 // The decode split ladder: how many chunks a deep sequence's key range is cut
 // into. A pure function of the depth (`total` = past + 1 keys), so the serial
 // and group cores pick the same partition and stay bitwise. Measured on the
-// current cp.async kernel: the 1024-4095 band runs 32 splits (the deployed deep
-// tier's range up to the 4K readout cells, -20% at batch 8 and -17..-28% at
-// batch 1/2/4); earlier tuning found the 64-split rung strongly ahead of 32 at
-// 8192 keys (b1 211.9 us vs 334.8, +58%; b2 249.7 vs 410.8, +64%) while 32 only
-// won at batch 8 by 3% (310.7 vs 301.9). From 4096 keys on the rung is 128: the
-// deployed 4K decode (4097-4112 keys) at 64 splits launches 768 pair warps
-// (256 blocks x 3 warps, 0.28 of the ~21-warp/SM capacity) and ncu reports the
-// grid too small at 10.09% achieved occupancy, while the 128 rung's 3072
-// single-head warps trip the existing G=3 triple gate for 1024 warps (grid 342
-// blocks x 3 warps) that share each K/V load across three q-heads. The deep
-// 32K decode had the same 768-warp underfill at 64 splits (streaming the cache
-// at ~1.1 TB/s where the b8 row reaches ~1.85 TB/s), and the previous 32 -> 64
-// step at b1 depth bought +54% (326.7 -> 211.6 us at 32K).
+// current cp.async kernel: the 1024-4095 band runs 64 splits; at ctx-1024
+// (1025-1040 keys) the 32-split rung launched 24 single-head warps x 32 = 768
+// warps (256 blocks x 3 warps, G=1, 0.22 waves and 10.11% achieved occupancy)
+// and each warp streamed its own K/V, while 64 splits makes single_head_warps
+// 24 * 64 = 1536 trip the existing G=2 pair gate for 12 * 64 = 768 pair warps
+// on the same grid with each K/V load shared by two q-heads (the combine folds
+// 64 partials instead of 32). Earlier tuning at 8192 keys found 64 splits
+// strongly ahead of 32 (b1 211.9 us vs 334.8, +58%; b2 249.7 vs 410.8, +64%)
+// while 32 only won at batch 8 by 3% (310.7 vs 301.9). From 4096 keys on the
+// rung is 128: the deployed 4K decode (4097-4112 keys) at 64 splits launches
+// 768 pair warps (256 blocks x 3 warps, 0.28 of the ~21-warp/SM capacity) and
+// ncu reports the grid too small at 10.09% achieved occupancy, while the 128
+// rung's 3072 single-head warps trip the existing G=3 triple gate for 1024 warps
+// (grid 342 blocks x 3 warps) that share each K/V load across three q-heads.
+// The deep 32K decode had the same 768-warp underfill at 64 splits (streaming
+// the cache at ~1.1 TB/s where the b8 row reaches ~1.85 TB/s), and the previous
+// 32 -> 64 step at b1 depth bought +54% (326.7 -> 211.6 us at 32K).
 constexpr int kMaxDecodeSplits = 128;
 constexpr int decode_splits(int total) {
     if (total >= 4096) return kMaxDecodeSplits;
-    if (total >= 1024) return 32;
+    if (total >= 1024) return 64;
     if (total >= 256) return 8;
     return 4;
 }
