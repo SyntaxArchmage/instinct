@@ -20,7 +20,8 @@ namespace instinct::kernel::cuda {
 // unsplit tiled kernel. Synchronous; the unsplit routes need no caller scratch.
 Status attention(const float* q, const float* k, const float* v, int q_len, int kv_len,
                  int heads, int kv_heads, int head_dim, float* out,
-                 float* partials = nullptr);
+                 float* partials = nullptr, const float* gate = nullptr,
+                 int gate_stride = 0, void* tile = nullptr);
 
 // Prefill key-split rung: at the deep prefill rows the tiled kernel's grid
 // (one warp per two query rows and head) is too small to fill the device, so
@@ -147,10 +148,17 @@ constexpr std::size_t attention_prefill_split_scratch(int q_len, int heads,
 // bitwise (one chunk covers the whole range and the combine's single weight is
 // exactly 1). `partials` is caller scratch; k and v must be 16-byte aligned for
 // the float4 span layout. Synchronous.
+// Optional gated epilogue: when `gate` and `tile` are supplied, the combine
+// multiplies the folded row by sigmoid(gate[flat_row * gate_stride + i]) and
+// fills the row-major [q_len * heads, head_dim] f16 `tile` bitwise with
+// sigmoid_mul_strided_f16 (requiring gate_stride >= head_dim and, for the wide
+// layout, 16-byte-aligned gate rows and a 4-byte-aligned tile). The ungated
+// call leaves out and tile untouched.
 Status attention_prefill_split(const float* q, const float* k, const float* v,
                                int q_len, int kv_len, int heads, int kv_heads,
                                int head_dim, int splits, float* partials,
-                               float* out);
+                               float* out, const float* gate = nullptr,
+                               int gate_stride = 0, void* tile = nullptr);
 
 // Decode split-KV attention: q is [1, heads, head_dim], k/v are
 // [kv_len, kv_heads, head_dim]. Each head's key range is split into `splits`

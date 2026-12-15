@@ -303,6 +303,13 @@ kc::Status attention_core(const Config& config,
     const float* cos_table = static_cast<const float*>(rope.cos.data());
     const float* sin_table = static_cast<const float*>(rope.sin.data());
     float* k_new = k_cache + static_cast<std::size_t>(past) * dims.kv_dim;
+    const int rows = seq * dims.heads;
+    const int gate_stride = 2 * dims.key_length;
+    const bool fused_prefill_gate =
+        attn_tile != nullptr && seq == kPrefillTile && prefill_splits > 0 &&
+        prefill_partials != nullptr &&
+        kc::sigmoid_mul_strided_f16_supported(rows, dims.key_length, gate_stride);
+    void* tile_data = attn_tile != nullptr ? workspace->tile.data() : nullptr;
 
     kc::DeferSync defer;
     kc::Status status;
@@ -335,9 +342,12 @@ kc::Status attention_core(const Config& config,
                            dims.key_length, splits,
                            static_cast<float*>(workspace->split_partials.data()),
                            attn)
-                     : kc::attention(q, k_cache, v_cache, seq, total, dims.heads,
-                                     dims.kv_heads, dims.key_length, attn,
-                                     prefill_partials);
+                     : kc::attention(
+                           q, k_cache, v_cache, seq, total, dims.heads,
+                           dims.kv_heads, dims.key_length, attn, prefill_partials,
+                           fused_prefill_gate ? qg + dims.key_length : nullptr,
+                           fused_prefill_gate ? gate_stride : 0,
+                           fused_prefill_gate ? tile_data : nullptr);
     }
     if (status == kc::Status::Ok) {
         // Decode width: the gate also fills the q8 workspace for the attn row
@@ -347,8 +357,6 @@ kc::Status attention_core(const Config& config,
         // staging pass. Every other width (and a caller that does not ask for
         // either handle) keeps the plain gate. The q8 fill is values-only, so
         // a Q5_K row would fall back to its in-call quantization.
-        const int rows = seq * dims.heads;
-        const int gate_stride = 2 * dims.key_length;
         if (attn_activation != nullptr && seq == 1 &&
             kc::sigmoid_mul_strided_q8_supported(rows, dims.key_length,
                                                  gate_stride)) {
@@ -361,12 +369,18 @@ kc::Status attention_core(const Config& config,
                 attn_activation->in_dim = dims.q_dim;
                 attn_activation->generation = generation;
             }
+        } else if (fused_prefill_gate) {
+            // The split combine already applied the gate and filled the f16
+            // tile from its folded registers, so the separate gate pass is
+            // skipped and the handle names the same tile.
+            attn_tile->seq = seq;
+            attn_tile->in_dim = dims.q_dim;
+            attn_tile->data = tile_data;
         } else if (attn_tile != nullptr && seq == kPrefillTile &&
                    kc::sigmoid_mul_strided_f16_supported(
                        rows, dims.key_length, gate_stride)) {
             // The tile covers [seq, q_dim] exactly like the wo staging pass
             // over the rows the gate writes.
-            void* tile_data = workspace->tile.data();
             status = kc::sigmoid_mul_strided_f16(
                 attn, qg + dims.key_length, rows, dims.key_length, gate_stride,
                 attn, tile_data);

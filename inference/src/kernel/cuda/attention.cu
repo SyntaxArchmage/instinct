@@ -1,7 +1,9 @@
 #include "attention.h"
 
+#include "activation.cuh"
 #include "batch_limits.h"
 #include "launch.cuh"
+#include "q8_workspace.cuh"
 #include "reduction.cuh"
 
 #include <cuda_pipeline.h>
@@ -825,10 +827,16 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
 // is rescaled into it, and the fold adds the four weights and values in split
 // order, so the result is a fixed function of the partials. With one split the
 // single weight is exp2f(0) == 1 and the output is the tiled kernel's bitwise.
-template <int Values>
+// The gated variant multiplies the folded row by sigmoid(gate) and fills the
+// row-major f16 wo tile from the same registers, bitwise with the separate
+// sigmoid_mul_strided_f16 pass: in the wide layout each 8-lane group owns one
+// contiguous 32-value q8 block per 128-value half, while the lane-strided
+// layout keeps one warp-wide q8 block per Values index.
+template <int Values, bool Gated>
 __global__ void attention_prefill_combine_kernel(
     const float* __restrict__ partials, int q_len, int heads, int splits,
-    float* __restrict__ out) {
+    float* __restrict__ out, const float* __restrict__ gate, int gate_stride,
+    __half* __restrict__ tile) {
     constexpr int kHeadDim = Values * 32;
     constexpr bool kWide = Values % 4 == 0;
     const int lane = threadIdx.x & 31;
@@ -862,10 +870,70 @@ __global__ void attention_prefill_combine_kernel(
         }
     }
     const float inv_sum = 1.0f / sum;
-    store_span<Values, kWide>(out, lane,
-                              (static_cast<std::size_t>(row) * heads + head) *
-                                  kHeadDim,
-                              inv_sum, acc);
+    const std::size_t flat_row = static_cast<std::size_t>(row) * heads + head;
+    const std::size_t row_offset = flat_row * kHeadDim;
+    if constexpr (!Gated) {
+        store_span<Values, kWide>(out, lane, row_offset, inv_sum, acc);
+    } else {
+        const float* gate_row =
+            gate + flat_row * static_cast<std::size_t>(gate_stride);
+        if constexpr (kWide) {
+#pragma unroll
+            for (int half = 0; half < Values / 4; ++half) {
+                const int position = 128 * half + 4 * lane;
+                const float4 g =
+                    *reinterpret_cast<const float4*>(gate_row + position);
+                const float raw0 = acc[4 * half + 0] * inv_sum;
+                const float raw1 = acc[4 * half + 1] * inv_sum;
+                const float raw2 = acc[4 * half + 2] * inv_sum;
+                const float raw3 = acc[4 * half + 3] * inv_sum;
+                const float4 result = {
+                    raw0 * sigmoid_value(g.x), raw1 * sigmoid_value(g.y),
+                    raw2 * sigmoid_value(g.z), raw3 * sigmoid_value(g.w)};
+                *reinterpret_cast<float4*>(out + row_offset + position) = result;
+                float max_abs = fmaxf(0.0f, fabsf(result.x));
+                max_abs = fmaxf(max_abs, fabsf(result.y));
+                max_abs = fmaxf(max_abs, fabsf(result.z));
+                max_abs = fmaxf(max_abs, fabsf(result.w));
+                max_abs = fmaxf(
+                    max_abs, __shfl_xor_sync(0xffffffffu, max_abs, 4, 8));
+                max_abs = fmaxf(
+                    max_abs, __shfl_xor_sync(0xffffffffu, max_abs, 2, 8));
+                max_abs = fmaxf(
+                    max_abs, __shfl_xor_sync(0xffffffffu, max_abs, 1, 8));
+                const float qscale = q8_scale(max_abs);
+                const float qinv = q8_inv_scale(qscale);
+                const __half h0 =
+                    q8_dequant_half(q8_value(result.x, qinv), qscale);
+                const __half h1 =
+                    q8_dequant_half(q8_value(result.y, qinv), qscale);
+                const __half h2 =
+                    q8_dequant_half(q8_value(result.z, qinv), qscale);
+                const __half h3 =
+                    q8_dequant_half(q8_value(result.w, qinv), qscale);
+                __half* tile_ptr = tile + row_offset + position;
+                *reinterpret_cast<__half2*>(tile_ptr) =
+                    __halves2half2(h0, h1);
+                *reinterpret_cast<__half2*>(tile_ptr + 2) =
+                    __halves2half2(h2, h3);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < Values; ++i) {
+                const int position = lane + 32 * i;
+                const float raw = acc[i] * inv_sum;
+                const float result =
+                    raw * sigmoid_value(gate_row[position]);
+                out[row_offset + position] = result;
+                const float qscale = q8_scale(q8_block_max(result));
+                tile[row_offset + position] = q8_dequant_half(
+                    q8_value(result, q8_inv_scale(qscale)), qscale);
+            }
+        }
+    }
+    (void)gate;
+    (void)gate_stride;
+    (void)tile;
 }
 
 // Group decode: one warp per (sequence, head); Values = head_dim / 32 per lane.
@@ -1217,14 +1285,15 @@ constexpr AttentionLauncher kRowwiseLaunchers[] = {
 
 using PrefillSplitLauncher = void (*)(const float*, const float*, const float*,
                                       int, int, int, int, int, float*, float*,
-                                      int, int);
+                                      int, int, const float*, int, void*);
 // Two launches: the (tile, head group, split) partial pass and the (row, head)
 // combine. Both grids are flat and sized by their warp counts.
 template <int Values, int HeadsPerWarp>
 void launch_attention_prefill_split(const float* q, const float* k, const float* v,
                                     int q_len, int kv_len, int heads, int kv_heads,
                                     int splits, float* partials, float* out,
-                                    int split_blocks, int combine_blocks) {
+                                    int split_blocks, int combine_blocks,
+                                    const float* gate, int gate_stride, void* tile) {
     // Two instantiations of the same kernel, selected by shape: the wide-split
     // rungs run the phased walk, the measured 4-way rung the single-dispatch one.
     if (attention_prefill_split_dispatched(kv_len)) {
@@ -1236,9 +1305,16 @@ void launch_attention_prefill_split(const float* q, const float* k, const float*
             <<<split_blocks, 32 * kPrefillWarpsPerBlock>>>(
                 q, k, v, q_len, kv_len, heads, kv_heads, splits, partials);
     }
-    attention_prefill_combine_kernel<Values>
-        <<<combine_blocks, 32 * kPrefillWarpsPerBlock>>>(partials, q_len, heads,
-                                                         splits, out);
+    if (gate != nullptr && tile != nullptr) {
+        attention_prefill_combine_kernel<Values, true>
+            <<<combine_blocks, 32 * kPrefillWarpsPerBlock>>>(
+                partials, q_len, heads, splits, out, gate, gate_stride,
+                static_cast<__half*>(tile));
+    } else {
+        attention_prefill_combine_kernel<Values, false>
+            <<<combine_blocks, 32 * kPrefillWarpsPerBlock>>>(
+                partials, q_len, heads, splits, out, nullptr, 0, nullptr);
+    }
 }
 
 // Prefill key-split rung; see attention_prefill_split in the header. One table
@@ -1355,9 +1431,19 @@ __global__ void attention_qk_norm_rope_kernel(
 
 Status attention(const float* q, const float* k, const float* v, int q_len, int kv_len,
                  int heads, int kv_heads, int head_dim, float* out,
-                 float* partials) {
+                 float* partials, const float* gate, int gate_stride,
+                 void* tile) {
     if (q == nullptr || k == nullptr || v == nullptr || out == nullptr || q_len <= 0 ||
         kv_len < q_len || !valid_shape(heads, kv_heads, head_dim)) {
+        return Status::Error;
+    }
+    if ((gate == nullptr) != (tile == nullptr) ||
+        (gate != nullptr &&
+         (gate_stride < head_dim ||
+          (head_dim % 128 == 0 &&
+           (reinterpret_cast<std::uintptr_t>(gate) % 16 != 0 ||
+            gate_stride % 4 != 0 ||
+            reinterpret_cast<std::uintptr_t>(tile) % 4 != 0))))) {
         return Status::Error;
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
@@ -1374,8 +1460,10 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
     const int prefill_splits = attention_prefill_splits(q_len, kv_len, heads);
     if (prefill_splits > 0 && partials != nullptr) {
         return attention_prefill_split(q, k, v, q_len, kv_len, heads, kv_heads,
-                                       head_dim, prefill_splits, partials, out);
+                                       head_dim, prefill_splits, partials, out,
+                                       gate, gate_stride, tile);
     }
+    if (gate != nullptr || tile != nullptr) return Status::Unsupported;
     if (q_len > 1 && tiled_warps >= kPrefillTileMinWarps) {
         kLaunchers[values - 1](q, k, v, q_len, kv_len, heads, kv_heads, out,
                                prefill_block_count(
@@ -1391,10 +1479,20 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
 Status attention_prefill_split(const float* q, const float* k, const float* v,
                                int q_len, int kv_len, int heads, int kv_heads,
                                int head_dim, int splits, float* partials,
-                               float* out) {
+                               float* out, const float* gate, int gate_stride,
+                               void* tile) {
     if (q == nullptr || k == nullptr || v == nullptr || partials == nullptr ||
         out == nullptr || q_len <= 0 || kv_len < q_len || splits <= 0 ||
         !valid_shape(heads, kv_heads, head_dim)) {
+        return Status::Error;
+    }
+    if ((gate == nullptr) != (tile == nullptr) ||
+        (gate != nullptr &&
+         (gate_stride < head_dim ||
+          (head_dim % 128 == 0 &&
+           (reinterpret_cast<std::uintptr_t>(gate) % 16 != 0 ||
+            gate_stride % 4 != 0 ||
+            reinterpret_cast<std::uintptr_t>(tile) % 4 != 0))))) {
         return Status::Error;
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
@@ -1413,7 +1511,8 @@ Status attention_prefill_split(const float* q, const float* k, const float* v,
     kPrefillSplitTierLaunchers[heads_per_warp - 1][values - 1](
         q, k, v, q_len, kv_len, heads, kv_heads, splits, partials, out,
         prefill_block_count(static_cast<int>(split_warps)),
-        prefill_block_count(static_cast<int>(combine_warps)));
+        prefill_block_count(static_cast<int>(combine_warps)), gate, gate_stride,
+        tile);
     return finish_launch();
 }
 

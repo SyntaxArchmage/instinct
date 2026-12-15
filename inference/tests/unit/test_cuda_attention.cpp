@@ -2,6 +2,7 @@
 
 #include "kernel/cuda/batch_limits.h"
 
+#include "kernel/cuda/elementwise.h"
 #include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/rms_norm.h"
 #include "kernel/cuda/rope.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <vector>
 
@@ -445,6 +447,85 @@ void check_prefill_split(int q_len, int kv_len, int heads, int kv_heads,
         CHECK(device_routed.download(routed.data(), q_bytes));
         CHECK(routed == split);
     }
+}
+
+// The gated combine path must produce the same gated attn rows and f16 wo tile
+// bitwise with the ungated split combine followed by sigmoid_mul_strided_f16.
+void check_prefill_split_gated(int q_len, int kv_len, int heads, int kv_heads,
+                               int head_dim, int splits) {
+  using Status = instinct::kernel::cuda::Status;
+  const auto q = instinct::test::pattern(
+      static_cast<std::size_t>(q_len) * heads * head_dim, 5, 7, 13);
+  const auto k = instinct::test::pattern(
+      static_cast<std::size_t>(kv_len) * kv_heads * head_dim, 3, 11, 17);
+  const auto v = instinct::test::pattern(
+      static_cast<std::size_t>(kv_len) * kv_heads * head_dim, 7, 2, 19);
+  const int rows = q_len * heads;
+  const int gate_stride = 2 * head_dim;
+  const auto gate_plane = instinct::test::pattern(
+      static_cast<std::size_t>(rows) * gate_stride, 9, 4, 23);
+  const std::size_t out_bytes = q.size() * sizeof(float);
+  const std::size_t tile_bytes =
+      static_cast<std::size_t>(rows) * head_dim * sizeof(std::uint16_t);
+  const std::size_t partial_bytes =
+      instinct::kernel::cuda::attention_prefill_split_scratch(q_len, heads,
+                                                              splits, head_dim) *
+      sizeof(float);
+  instinct::test::DeviceBuffer device_q;
+  instinct::test::DeviceBuffer device_k;
+  instinct::test::DeviceBuffer device_v;
+  instinct::test::DeviceBuffer device_gate;
+  instinct::test::DeviceBuffer device_partials;
+  instinct::test::DeviceBuffer device_ref;
+  instinct::test::DeviceBuffer device_gated;
+  instinct::test::DeviceBuffer tile_ref;
+  instinct::test::DeviceBuffer tile_gated;
+  CHECK(device_q.allocate(out_bytes));
+  CHECK(device_k.allocate(k.size() * sizeof(float)));
+  CHECK(device_v.allocate(v.size() * sizeof(float)));
+  CHECK(device_gate.allocate(gate_plane.size() * sizeof(float)));
+  CHECK(device_partials.allocate(partial_bytes));
+  CHECK(device_ref.allocate(out_bytes));
+  CHECK(device_gated.allocate(out_bytes));
+  CHECK(tile_ref.allocate(tile_bytes));
+  CHECK(tile_gated.allocate(tile_bytes));
+  CHECK(device_q.upload(q.data(), out_bytes));
+  CHECK(device_k.upload(k.data(), k.size() * sizeof(float)));
+  CHECK(device_v.upload(v.data(), v.size() * sizeof(float)));
+  CHECK(device_gate.upload(gate_plane.data(), gate_plane.size() * sizeof(float)));
+  const auto* q_ptr = static_cast<const float*>(device_q.data());
+  const auto* k_ptr = static_cast<const float*>(device_k.data());
+  const auto* v_ptr = static_cast<const float*>(device_v.data());
+  const auto* gate_ptr =
+      static_cast<const float*>(device_gate.data()) + head_dim;
+  float* partials = static_cast<float*>(device_partials.data());
+  float* ref_ptr = static_cast<float*>(device_ref.data());
+  CHECK(instinct::kernel::cuda::attention_prefill_split(
+            q_ptr, k_ptr, v_ptr, q_len, kv_len, heads, kv_heads, head_dim,
+            splits, partials, ref_ptr) == Status::Ok);
+  CHECK(instinct::kernel::cuda::sigmoid_mul_strided_f16_supported(
+      rows, head_dim, gate_stride));
+  CHECK(instinct::kernel::cuda::sigmoid_mul_strided_f16(
+            ref_ptr, gate_ptr, rows, head_dim, gate_stride, ref_ptr,
+            tile_ref.data()) == Status::Ok);
+  CHECK(instinct::kernel::cuda::attention_prefill_split(
+            q_ptr, k_ptr, v_ptr, q_len, kv_len, heads, kv_heads, head_dim,
+            splits, partials, static_cast<float*>(device_gated.data()),
+            gate_ptr, gate_stride, tile_gated.data()) == Status::Ok);
+  std::vector<float> ref_out(q.size());
+  std::vector<float> gated_out(q.size());
+  std::vector<std::uint16_t> ref_tile(static_cast<std::size_t>(rows) * head_dim);
+  std::vector<std::uint16_t> gated_tile(ref_tile.size());
+  CHECK(device_ref.download(ref_out.data(), out_bytes));
+  CHECK(device_gated.download(gated_out.data(), out_bytes));
+  CHECK(tile_ref.download(ref_tile.data(), tile_bytes));
+  CHECK(tile_gated.download(gated_tile.data(), tile_bytes));
+  std::printf("prefill split gated q_len=%d kv_len=%d head_dim=%d: attn=%s tile=%s\n",
+              q_len, kv_len, head_dim,
+              ref_out == gated_out ? "bitwise" : "DIFF",
+              ref_tile == gated_tile ? "bitwise" : "DIFF");
+  CHECK(ref_out == gated_out);
+  CHECK(ref_tile == gated_tile);
 }
 
 // The rung's route is a pure shape predicate: only the 256-32768 key bucket,
@@ -918,6 +999,10 @@ void check_attention() {
                         instinct::kernel::cuda::kAttentionPrefillDeepSplits, 5e-5);
     check_prefill_split(16, 8192, 96, 8, 64,
                         instinct::kernel::cuda::kAttentionPrefillDeepSplits, 1e-5);
+    check_prefill_split_gated(128, 512, 24, 4, 256,
+                              instinct::kernel::cuda::kAttentionPrefillSplits);
+    check_prefill_split_gated(16, 256, 96, 8, 64,
+                              instinct::kernel::cuda::kAttentionPrefillSplits);
     check_batch(false);
     check_batch(true);
     check_qk_norm_rope();
