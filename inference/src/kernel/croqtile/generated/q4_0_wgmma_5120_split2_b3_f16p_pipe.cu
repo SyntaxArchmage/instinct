@@ -77,12 +77,14 @@
 // per-value int select, int-to-float and f16 multiply. Each product is the
 // same single f16 rounding of an exact product, so the partials stay bitwise.
 // Reapply after regeneration.
-// Post-generation repair (three-slot prefetch): the pipelined body is rewritten
-// by hand. Chunk c (16 KB activation) lives in slot c % 3 and stage s (5120 B
-// padded wq) in slot s % 3, with copies issued two chunks ahead and one cp.async
-// group per step, so choreo futures and the future_ring init are dropped for
-// this artifact. Static smem is 64512 B and the dequant and WGMMA arithmetic
-// are unchanged, so the f16 partials stay bitwise. Reapply after regeneration.
+// Post-generation repair (two-slot activation prefetch): the pipelined body is
+// rewritten by hand. Chunk c (16 KB activation) lives in activation slot c % 2
+// and stage s (5120 B padded wq) in wq slot s % 3, with one cp.async group per
+// step and one chunk of activation lookahead, so choreo futures and the
+// future_ring init are dropped for this artifact. Static smem is 48128 B (two
+// 16 KB activation slots plus three padded wq slots) and the dequant and WGMMA
+// arithmetic are unchanged, so the f16 partials stay bitwise. Reapply after
+// regeneration.
 // Post-generation repair (programmatic dependent launch): chain_wait() is
 // inserted before the first global access and chain_trigger() after the last
 // global write, so the default-stream gate/up launch can be chained and let its
@@ -239,10 +241,10 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     output = output2;
   }
   { // parallel-by: q4_0_wgmma_5120_split2_b3_f16p_pipe.co:42.12
-  // Chunk c (one 64-K activation tile, 16 KB) lives in slot c % 3 and stage s
-  // (two chunks, one 5120 B padded wq slot) in slot s % 3: 3 x (16384 + 5120) B.
-  __shared__ alignas(1024) unsigned char anon_18[64512];
-  unsigned char* wq_s = (unsigned char*)(anon_18 + 49152);
+  // Chunk c (one 64-K activation tile, 16 KB) lives in slot c % 2 and stage s
+  // (two chunks, one 5120 B padded wq slot) in slot s % 3: 2 x 16384 + 3 x 5120 B.
+  __shared__ alignas(1024) unsigned char anon_18[48128];
+  unsigned char* wq_s = (unsigned char*)(anon_18 + 32768);
   float acc[64];
   float __frag_init_val0 = 0.000000f;
   for (int idx = 0; idx < 64; ++idx)
@@ -251,7 +253,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     constexpr int kStages = (K + 127) / 256;
     constexpr int kChunks = 2 * kStages;
     const int base = blockIdx.z * kStages;
-    auto rhs_slot = [&](int c) -> f16* { return (f16*)(anon_18 + (c % 3) * 16384); };
+    auto rhs_slot = [&](int c) -> f16* { return (f16*)(anon_18 + (c % 2) * 16384); };
     // stage s: 64 rows x 72 packed bytes into wq slot s % 3.
     // Post-generation repair (coalesced wq stage copy): consecutive lanes map
     // onto consecutive atom slots instead of one lane per row, so a warp covers
@@ -276,7 +278,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
         }
       }
     };
-    // chunk c: 128 tokens x 64 K of activation into slot c % 3
+    // chunk c: 128 tokens x 64 K of activation into slot c % 2
     auto load_act = [&](int c) {
       auto __tensor_g = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)act + (K * block_n * 128 + (2 * base + c) * 64)), cute::make_layout(cute::make_shape(cute::Int<128>{}, cute::Int<64>{}), cute::make_stride(K, cute::Int<1>{})));
       auto __tensor_s = cute::make_tensor(cute::make_smem_ptr<f16>(rhs_slot(c) + 0), cute::tile_to_shape(cute::SM90::GMMA::Layout_K_SW128_Atom<f16>{}, cute::make_shape(cute::Int<128>{}, cute::Int<64>{})));
@@ -321,24 +323,22 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
       warpgroup_wait<0>();
       warpgroup_fence_operand(acc);
     };
-    // Prologue: groups for steps -4..-1, so each step waits on the group two
-    // steps back. Empty groups keep the wait count fixed at the tail.
+    // Prologue: two cp.async groups: wq stage 0; activation 0 + wq stage 1.
+    // Each step waits with one group in flight, so chunk c's activation and
+    // wq stage are complete before compute(c).
     load_wq(0);
-    cute::cp_async_fence();
     cute::cp_async_fence();
     load_act(0);
     load_wq(1);
     cute::cp_async_fence();
-    load_act(1);
-    cute::cp_async_fence();
     for (int c = 0; c < kChunks; ++c) {
-      // slot (c + 2) % 3 was last read by chunk c - 1, finished before the
-      // barrier closing step c - 1; wq stage c / 2 + 2 reuses the slot of
-      // stage c / 2 - 1, which the same argument covers.
-      if (c + 2 < kChunks) load_act(c + 2);
+      // activation slot (c + 1) % 2 was last read by chunk c - 1, finished
+      // before the barrier closing step c - 1; wq stage c / 2 + 2 reuses the
+      // slot of stage c / 2 - 1, which the same argument covers.
+      if (c + 1 < kChunks) load_act(c + 1);
       if (c % 2 == 0 && c / 2 + 2 < kStages) load_wq(c / 2 + 2);
       cute::cp_async_fence();
-      cute::cp_async_wait<2>();
+      cute::cp_async_wait<1>();
       __syncthreads();
       compute(c);
       __syncthreads();

@@ -104,6 +104,9 @@ constexpr int kPipeThreeSlotStaticShared = 3 * 128 * 64 * 2 + 3 * 64 * 72;
 // The 5120 split2 and 17408 split4 f16p arms pad their wq rows to 80 bytes for
 // bank-conflict-free access, so their three wq stage slots are 5120 B each.
 constexpr int kPipePaddedWqStaticShared = 3 * 128 * 64 * 2 + 3 * 64 * 80;
+// The 5120 split2 f16p arm uses a two-slot activation arena (32 KB) with the
+// padded three-slot wq ring (15 KB).
+constexpr int kPipeTwoSlotStaticShared = 2 * 128 * 64 * 2 + 3 * 64 * 80;
 // The Q4_1 17408 4-way arm stages 80-byte rows (20-byte blocks), so its three
 // wq slots are 5120 B each.
 constexpr int kQ41ThreeSlotStaticShared = 3 * 128 * 64 * 2 + 3 * 64 * 80;
@@ -169,12 +172,13 @@ void check_ring_repair(const char* path, const char* ring_name,
 // so the kernel carries no future_ring pointer and no ring init (the entry
 // wrapper still sizes the launch's dynamic pool).
 void check_three_slot_arm(const char* path, const char* array_name,
-                          int shared_bytes) {
+                          int shared_bytes, int wait_prior = 2) {
     const std::string source = read_file(path);
     CHECK(source.find("__shared__ alignas(1024) unsigned char " +
                       std::string(array_name) + "[" +
                       std::to_string(shared_bytes) + "];") != std::string::npos);
-    CHECK(source.find("cute::cp_async_wait<2>();") != std::string::npos);
+    CHECK(source.find("cute::cp_async_wait<" + std::to_string(wait_prior) +
+                      ">();") != std::string::npos);
     CHECK(source.find("future_ring<6>* ") == std::string::npos);
     CHECK(source.find("__ring__") == std::string::npos);
     CHECK(source.find("::init();") == std::string::npos);
@@ -200,7 +204,7 @@ void check_launch_contracts() {
                       "q4_0_wgmma_5120_split2_b3",
                       "__q4_0_wgmma_5120_split2_b3_bdims0");
     check_three_slot_arm(INSTINCT_CROQTILE_5120_F16P_PIPE_SOURCE, "anon_18",
-                          kPipePaddedWqStaticShared);
+                          kPipeTwoSlotStaticShared, 1);
     check_ring_repair(INSTINCT_CROQTILE_PAIR8_F16P_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split8_f16p_pipe",
                       "__q4_0_wgmma_5120_split8_f16p_pipe_bdims0");
@@ -547,6 +551,14 @@ void check_launch_contracts() {
     CHECK(f16p_source.find("(__frag_iv_i * 80)") != std::string::npos);
     CHECK(f16p_source.find("store_fragment_d_stmatrix_f32_f16_strided<"
                            "CUTE_WGMMA_M64K16, 128, 136>") != std::string::npos);
+    // The two-slot activation ring halves the activation arena while keeping
+    // the padded wq triple ring, moving the wq stage base to anon_18 + 32768.
+    CHECK(f16p_source.find("anon_18 + 32768") != std::string::npos);
+    CHECK(f16p_source.find("anon_18 + (c % 2) * 16384") != std::string::npos);
+    CHECK(f16p_source.find("cute::cp_async_wait<1>();") != std::string::npos);
+    CHECK(f16p_source.find("cute::cp_async_wait<2>();") == std::string::npos);
+    CHECK(f16p_source.find("// Post-generation repair (two-slot activation prefetch):") !=
+          std::string::npos);
     CHECK(f16p_source.find("cute::make_stride(cute::Int<136>{}, cute::Int<1>{})") !=
           std::string::npos);
     CHECK(f16p_source.find("// Post-generation repair (bank-conflict row padding):") !=
@@ -918,13 +930,13 @@ void check_attributes() {
                 f16p_pipe.sharedSizeBytes,
                 f16p_pipe.maxDynamicSharedSizeBytes, f16p_pipe.numRegs,
                 f16p_pipe.maxThreadsPerBlock);
-    CHECK(f16p_pipe.sharedSizeBytes >= kPipePaddedWqStaticShared);
+    CHECK(f16p_pipe.sharedSizeBytes >= kPipeTwoSlotStaticShared);
     CHECK(f16p_pipe.sharedSizeBytes <=
-          kPipePaddedWqStaticShared + kPipeRuntimeShared);
+          kPipeTwoSlotStaticShared + kPipeRuntimeShared);
     CHECK(f16p_pipe.maxThreadsPerBlock >= kThreads);
-    // The three-slot body declares no dynamic pool; the launch's ring-sized
-    // bytes are reserved but unused by this kernel.
-    CHECK(f16p_pipe.maxDynamicSharedSizeBytes == 0);
+    // The two-slot body declares no dynamic pool; the launch's unused
+    // ring-sized bytes still fit the default dynamic headroom below 48 KB.
+    CHECK(f16p_pipe.maxDynamicSharedSizeBytes >= kPipeSharedBytes);
     int f16p_blocks_per_sm = 0;
     check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                    &f16p_blocks_per_sm,
@@ -935,9 +947,9 @@ void check_attributes() {
     std::printf("5120 split2 b3 f16p occupancy: blocks_per_sm=%d at block=%d "
                 "dynamic_shared=%d\n",
                 f16p_blocks_per_sm, kThreads, kPipeSharedBytes);
-    // 272 output blocks per split x 2 splits = 544 blocks, one wave at the
-    // three-block bound.
-    CHECK(f16p_blocks_per_sm >= 3);
+    // 272 output blocks per split x 2 splits = 544 blocks; the two-slot
+    // activation arena puts the shared limit at four blocks per SM.
+    CHECK(f16p_blocks_per_sm >= 4);
 
     // The Q4_1 pipeline's 20-byte blocks widen the two qs stages to 80 bytes
     // per row, so its static shared is 43008 bytes plus the same runtime
