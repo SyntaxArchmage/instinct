@@ -365,7 +365,7 @@ Status rms_norm_silu_mul_q8(const float* x, const float* weight, const float* ga
         return Status::Error;
     }
     // The pointers are taken after the ensure: a growing workspace moves them.
-    launch_chain(rows == 1, dim3(size), rms_norm_silu_mul_q8_kernel, dim3(rows),
+    launch_chain(true, dim3(size), rms_norm_silu_mul_q8_kernel, dim3(rows),
                  x, weight, gate, size, eps, out, q8_workspace.values,
                  q8_workspace.scales, q8_workspace.min_terms, nullptr);
     const Status status = finish_launch();

@@ -212,7 +212,7 @@ Status sigmoid_mul_strided_q8(const float* value, const float* gate, int rows,
         return Status::Error;
     }
     // The pointers are taken after the ensure: a growing workspace moves them.
-    launch_chain(rows == 1, dim3(kMaxBlockThreads), sigmoid_mul_strided_q8_kernel,
+    launch_chain(true, dim3(kMaxBlockThreads), sigmoid_mul_strided_q8_kernel,
                  dim3(block_count(total)), value, gate, size, gate_stride, out,
                  q8_workspace.values, q8_workspace.scales, total);
     const Status status = finish_launch();

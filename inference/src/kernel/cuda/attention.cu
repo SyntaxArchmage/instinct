@@ -1069,6 +1069,7 @@ __device__ __forceinline__ void combine_split_head(
 template <int Values, int HeadsPerWarp>
 __global__ void attention_split_batch_kernel(AttentionPointers pointers, int heads,
                                              int kv_heads, int total_warps) {
+    chain_wait();
     // Two keys in flight per warp, K and V rows for each; see
     // attend_range_async.
     constexpr int kStageFloats = 2 * 2 * Values * 32;
@@ -1098,11 +1099,13 @@ __global__ void attention_split_batch_kernel(AttentionPointers pointers, int hea
         pointers.q[sequence], pointers.k[sequence], pointers.v[sequence],
         head_base, heads, kv_heads, splits, split, pointers.kv_len[sequence],
         pointers.partials[sequence], &stage[warp][0]);
+    chain_trigger();
 }
 
 template <int Values>
 __global__ void attention_combine_batch_kernel(AttentionPointers pointers,
                                                int heads) {
+    chain_wait();
     // One block per (sequence, head), kCombineWarps warps splitting the range.
     const int sequence = static_cast<int>(blockIdx.z);
     const int h = static_cast<int>(blockIdx.x);
@@ -1110,6 +1113,7 @@ __global__ void attention_combine_batch_kernel(AttentionPointers pointers,
     combine_split_head<Values>(pointers.partials[sequence], h, heads,
                                pointers.splits[sequence],
                                pointers.out[sequence]);
+    chain_trigger();
 }
 
 // Group KV append: one block row per sequence, one thread per column (or
@@ -1261,11 +1265,13 @@ template <int Values, int HeadsPerWarp>
 void launch_attention_split_batch(AttentionPointers pointers, int heads,
                                   int kv_heads, int batch, int total_warps,
                                   int split_blocks, int combine_blocks) {
-    attention_split_batch_kernel<Values, HeadsPerWarp>
-        <<<dim3(split_blocks, 1, 1), 32 * kSplitWarpsPerBlock>>>(
-            pointers, heads, kv_heads, total_warps);
-    attention_combine_batch_kernel<Values>
-        <<<dim3(combine_blocks, 1, batch), 32 * kCombineWarps>>>(pointers, heads);
+    launch_chain(true, dim3(32 * kSplitWarpsPerBlock),
+                 attention_split_batch_kernel<Values, HeadsPerWarp>,
+                 dim3(split_blocks, 1, 1), pointers, heads, kv_heads,
+                 total_warps);
+    launch_chain(true, dim3(32 * kCombineWarps),
+                 attention_combine_batch_kernel<Values>,
+                 dim3(combine_blocks, 1, batch), pointers, heads);
 }
 
 // The Values ladder is written once per heads-per-warp tier; the tier tables
@@ -1297,6 +1303,7 @@ __global__ void attention_qk_norm_rope_kernel(
     const float* __restrict__ q_weight, const float* __restrict__ k_weight,
     int heads, int head_dim, int half_rot, const float* __restrict__ cos_table,
     const float* __restrict__ sin_table, int position, float eps) {
+    chain_wait();
     const int block = static_cast<int>(blockIdx.x);
     const bool is_q = block < heads;
     const int head = is_q ? block : block - heads;
@@ -1325,6 +1332,7 @@ __global__ void attention_qk_norm_rope_kernel(
         // the pair thread above already wrote; the tail is not rotated.
         row_out[lane] = normalized[lane];
     }
+    chain_trigger();
 }
 }  // namespace
 
@@ -1554,9 +1562,9 @@ Status attention_qk_norm_rope(const float* qg, float* k, float* q_out,
     if (rot > 0 && (cos_table == nullptr || sin_table == nullptr)) {
         return Status::Error;
     }
-    attention_qk_norm_rope_kernel<<<heads + kv_heads, head_dim>>>(
-        qg, k, q_out, q_weight, k_weight, heads, head_dim, rot / 2, cos_table,
-        sin_table, position, eps);
+    launch_chain(true, dim3(head_dim), attention_qk_norm_rope_kernel,
+                 dim3(heads + kv_heads), qg, k, q_out, q_weight, k_weight, heads,
+                 head_dim, rot / 2, cos_table, sin_table, position, eps);
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda
