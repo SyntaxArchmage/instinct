@@ -380,21 +380,21 @@ __global__ void conv1d_quad_batch_kernel(const float* __restrict__ input,
                                   out + row_base);
 }
 
-// The fused single-token launch: four channels per thread, and a block wide
-// enough that its 512 channels are four whole head rows of the normalization.
+// The fused single-token launch: one 128-thread block owns one head row of the
+// normalization. Its first warp covers the head's 128 conv channels four per
+// lane, and every thread owns one value of the head's reduction.
 constexpr int kConvL2ChannelLanes = kConv1dL2ChannelsPerBlock / 4;
-constexpr int kConvL2HeadsPerBlock = kConv1dL2ChannelsPerBlock / kConv1dL2HeadDim;
 static_assert(kConvL2ChannelLanes == kConv1dL2HeadDim,
               "one reduction lane must own one head value");
 
-// Fused decode prologue. The conv is the quad block's single-token body, with
-// the same tap order and f32 accumulator, but its values go to a shared tile
-// instead of straight to out: one barrier later the block's head rows are
-// reduced by the same block_sum at the same width as l2_normalize_heads, and
-// every channel past the normalized groups is stored raw. One barrier orders
-// both the staged reads and the trailing ring rewrite against the conv reads,
-// and the heads are separated by a barrier because block_sum reuses its staging
-// array. The branch and the barrier are uniform over the block.
+// Fused decode prologue. One block owns one head row: its first warp computes
+// the head's 128 conv channels as the quad block's single-token body (same tap
+// order and f32 accumulator) and stages the silu values in a 128-float shared
+// tile, and one barrier later all 128 threads reduce that head row by the same
+// block_sum at the same width as l2_normalize_heads. Every head past the
+// normalized groups is stored raw. The first warp rewrites the ring row after
+// its conv reads, and the single barrier orders the staged reads after every
+// warp's staging pass. The branch and the barrier are uniform over the block.
 template <int Taps>
 __global__ void conv1d_quad_l2_kernel(const float* __restrict__ input,
                                       float* __restrict__ window,
@@ -404,61 +404,57 @@ __global__ void conv1d_quad_l2_kernel(const float* __restrict__ input,
                                       float eps) {
     chain_wait();
     const int lane = static_cast<int>(threadIdx.x);
-    const int block_start = kConv1dL2ChannelsPerBlock * static_cast<int>(blockIdx.x);
-    const int channel = block_start + 4 * lane;
-    float weight[4][Taps];
-    const float* taps = kernel + static_cast<std::size_t>(channel) * Taps;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-#pragma unroll
-        for (int j = 0; j < Taps; ++j) {
-            weight[c][j] = taps[c * Taps + j];
-        }
-    }
-    // Token 0 still reads the pre-chunk ring rows, so the walk starts at the
-    // residue row the quad block derives for it.
-    int tap = past % Taps + 1;
-    if (tap == Taps) tap = 0;
-    float sums[4] = {};
-#pragma unroll
-    for (int j = 0; j < Taps; ++j) {
-        const int index = 1 + j - Taps;
-        const float* row =
-            index >= 0 ? input + static_cast<std::size_t>(index) * channels
-                       : window + static_cast<std::size_t>(tap) * channels;
-        const float4 values = *reinterpret_cast<const float4*>(row + channel);
-        const float quad[4] = {values.x, values.y, values.z, values.w};
+    const int head_channel = kConv1dL2HeadDim * static_cast<int>(blockIdx.x);
+    __shared__ __align__(16) float staged[kConv1dL2HeadDim];
+    if (lane < kConv1dL2HeadDim / 4) {
+        const int channel = head_channel + 4 * lane;
+        float weight[4][Taps];
+        const float* taps = kernel + static_cast<std::size_t>(channel) * Taps;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            sums[c] += weight[c][j] * quad[c];
-        }
-        if (++tap == Taps) tap = 0;
-    }
-    __shared__ __align__(16) float staged[kConv1dL2ChannelsPerBlock];
-    *reinterpret_cast<float4*>(staged + 4 * lane) = {
-        silu_value(sums[0]), silu_value(sums[1]), silu_value(sums[2]),
-        silu_value(sums[3])};
-    __syncthreads();
-    // The ring row of the single new token, exactly as the quad block rewrites
-    // it after its walk.
-    *reinterpret_cast<float4*>(
-        window + static_cast<std::size_t>(past % Taps) * channels + channel) =
-        *reinterpret_cast<const float4*>(input + channel);
-    // One head per iteration: l2_normalize_heads' value, scale and store. A head
-    // start is a multiple of its width and `normalized` is a whole number of
-    // heads, so a head is either fully normalized or fully raw.
 #pragma unroll
-    for (int h = 0; h < kConvL2HeadsPerBlock; ++h) {
-        const int offset = h * kConv1dL2HeadDim;
-        const int head_channel = block_start + offset;
-        const float value = staged[offset + lane];
-        if (head_channel < normalized) {
-            const float inv = rsqrtf(block_sum(value * value) + eps);
-            out[static_cast<std::size_t>(head_channel + lane)] = value * inv;
-        } else {
-            out[static_cast<std::size_t>(head_channel + lane)] = value;
+            for (int j = 0; j < Taps; ++j) {
+                weight[c][j] = taps[c * Taps + j];
+            }
         }
-        if (h + 1 < kConvL2HeadsPerBlock) __syncthreads();
+        // Token 0 still reads the pre-chunk ring rows, so the walk starts at the
+        // residue row the quad block derives for it.
+        int tap = past % Taps + 1;
+        if (tap == Taps) tap = 0;
+        float sums[4] = {};
+#pragma unroll
+        for (int j = 0; j < Taps; ++j) {
+            const int index = 1 + j - Taps;
+            const float* row =
+                index >= 0 ? input + static_cast<std::size_t>(index) * channels
+                           : window + static_cast<std::size_t>(tap) * channels;
+            const float4 values = *reinterpret_cast<const float4*>(row + channel);
+            const float quad[4] = {values.x, values.y, values.z, values.w};
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                sums[c] += weight[c][j] * quad[c];
+            }
+            if (++tap == Taps) tap = 0;
+        }
+        *reinterpret_cast<float4*>(staged + 4 * lane) = {
+            silu_value(sums[0]), silu_value(sums[1]), silu_value(sums[2]),
+            silu_value(sums[3])};
+        // The ring row of the single new token, exactly as the quad block
+        // rewrites it after its walk.
+        *reinterpret_cast<float4*>(
+            window + static_cast<std::size_t>(past % Taps) * channels + channel) =
+            *reinterpret_cast<const float4*>(input + channel);
+    }
+    __syncthreads();
+    // l2_normalize_heads' value, scale and store. A head start is a multiple of
+    // its width and `normalized` is a whole number of heads, so a head is either
+    // fully normalized or fully raw.
+    const float value = staged[lane];
+    if (head_channel < normalized) {
+        const float inv = rsqrtf(block_sum(value * value) + eps);
+        out[static_cast<std::size_t>(head_channel + lane)] = value * inv;
+    } else {
+        out[static_cast<std::size_t>(head_channel + lane)] = value;
     }
     chain_trigger();
 }
@@ -574,7 +570,7 @@ Status conv1d_silu_l2(const float* input, float* window, const float* kernel,
     }
     const int normalized = groups * dim;
     const unsigned blocks =
-        static_cast<unsigned>(channels / kConv1dL2ChannelsPerBlock);
+        static_cast<unsigned>(channels / kConv1dL2HeadDim);
     const bool quad = dispatch_conv1d_quad(
         [&](auto taps) {
             launch_chain(true, dim3(kConvL2ChannelLanes),
