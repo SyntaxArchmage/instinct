@@ -500,10 +500,14 @@ __global__ void transpose_epilogue_float4_kernel(const float* src, float* dst,
 }
 
 // Four consecutive partial values at lane width, f32 or f16. The f16 form is
-// the gate/up route's half-width artifact: the two 4-byte half2 loads land on
-// the same 8-byte-aligned element offsets the f32 form reads, and converting
-// per value before the sum keeps the accumulation order identical, so a
-// consumer sees exactly the f16 values its producer stored.
+// the gate/up route's half-width artifact: it reads the same 8-byte-aligned
+// element offsets the f32 form reads as one 8-byte load of four halves and
+// converts the same two half2 pairs in order, so a consumer sees exactly the
+// f16 values its producer stored. The offset is always a multiple of four half
+// elements (8 bytes): sx = blockIdx.x * 32 + threadIdx.x * 4 is a multiple of
+// four, partial_stride is 128 or a multiple of 32, and splitting the partial
+// buffers by split * rows * partial_stride preserves the 8-byte alignment of
+// the device workspace allocations.
 __device__ __forceinline__ float4 load_partial4(const float* partials,
                                                 long offset) {
     return *reinterpret_cast<const float4*>(partials + offset);
@@ -511,10 +515,15 @@ __device__ __forceinline__ float4 load_partial4(const float* partials,
 
 __device__ __forceinline__ float4 load_partial4(const __half* partials,
                                                 long offset) {
-    const float2 lo = __half22float2(
-        *reinterpret_cast<const __half2*>(partials + offset));
-    const float2 hi = __half22float2(
-        *reinterpret_cast<const __half2*>(partials + offset + 2));
+    const uint2 raw = *reinterpret_cast<const uint2*>(partials + offset);
+    const __half2 low = __halves2half2(
+        __ushort_as_half(static_cast<unsigned short>(raw.x)),
+        __ushort_as_half(static_cast<unsigned short>(raw.x >> 16)));
+    const __half2 high = __halves2half2(
+        __ushort_as_half(static_cast<unsigned short>(raw.y)),
+        __ushort_as_half(static_cast<unsigned short>(raw.y >> 16)));
+    const float2 lo = __half22float2(low);
+    const float2 hi = __half22float2(high);
     return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
 
