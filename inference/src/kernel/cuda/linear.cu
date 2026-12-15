@@ -30,6 +30,10 @@ constexpr int kBlocksPerSm = 4;
 // Decode tiles are weight-bandwidth bound and care more about occupancy than
 // about activation reuse; both q4 dp4a kernels use the same register budget.
 constexpr int kBlocksPerSmDecode = 5;
+// The one-token dp4a decode tile walks its unit, activation and scale streams
+// by pointer, so it fits the 40-register budget of six blocks per SM and its
+// 640-block 5120-row grids stay in one wave.
+constexpr int kBlocksPerSmQ4Decode = 6;
 // The fused gate/up tile walks its four row bases by pointer, so its loop fits
 // the 42-register budget of six blocks per SM, one more than the single-row dp4a
 // tiles it shares its launch geometry with.
@@ -348,6 +352,71 @@ __global__ void q5k_min_terms_kernel(const int8_t* __restrict__ xq,
     terms[block] = make_float2(xscale[block], static_cast<float>(sum));
 }
 
+// One-token decode row of the dp4a tile: one warp owns output row `tile.o`
+// and advances the weight unit, activation and scale streams by pointer instead
+// of re-deriving each unit's address from the generic tile's row arrays. The
+// unit order, dp4a pair order and FMA sequence are the generic tile's, so the
+// result stays bitwise with the Rows/Tokens tile and the fused launches.
+template <typename Unit>
+__device__ __forceinline__ void dp4a_decode_row(
+    const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
+    const float* __restrict__ xscale, int out_dim, int in_dim,
+    EpilogueArgs epilogue, float* __restrict__ y) {
+    const WarpTile<1, 1> tile = warp_tile<1, 1>();
+    if (tile.o >= out_dim) return;
+    const int units = in_dim / Unit::kSize;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(units) * Unit::kBytes;
+    const int first_unit = tile.unit_slot;
+    const std::uint8_t* unit =
+        weight + static_cast<std::size_t>(tile.o) * row_bytes +
+        static_cast<std::size_t>(first_unit) * Unit::kBytes;
+    const int8_t* act_ptr =
+        xq + static_cast<std::size_t>(tile.first) * in_dim +
+        static_cast<std::size_t>(first_unit) * Unit::kSize +
+        q8_lane_offset(tile.lane_in_unit);
+    const float* act_scale =
+        xscale + static_cast<std::size_t>(tile.first) * units + first_unit;
+    float sum = 0.0f;
+    for (int remaining = units - first_unit; remaining > 0;
+         remaining -= kUnitsPerWarp) {
+        int packed_low;
+        int packed_high;
+        float weight_scale;
+        float weight_min;
+        if constexpr (Unit::kDp4aMin) {
+            Unit::lane_int8_min(unit, tile.lane_in_unit, packed_low, packed_high,
+                                weight_scale, weight_min);
+        } else {
+            Unit::lane_int8(unit, tile.lane_in_unit, packed_low, packed_high);
+            weight_scale = load_f16(unit);
+        }
+        // Both of the lane's activation words arrive as one load; the
+        // workspace stores them adjacent (q8_workspace.cuh).
+        const int2 act = *reinterpret_cast<const int2*>(act_ptr);
+        const float scale = *act_scale;
+        int lane_sum = 0;
+        if constexpr (Unit::kDp4aMin) {
+            lane_sum = __dp4a(act.x, 0x01010101,
+                              __dp4a(act.y, 0x01010101, 0));
+        }
+        const int dot = __dp4a(packed_low, act.x,
+                               __dp4a(packed_high, act.y, 0));
+        if constexpr (Unit::kDp4aMin) {
+            sum = fmaf(static_cast<float>(dot) * weight_scale +
+                           static_cast<float>(lane_sum) * weight_min,
+                       scale, sum);
+        } else {
+            sum = fmaf(static_cast<float>(dot), weight_scale * scale, sum);
+        }
+        unit += kUnitsPerWarp * Unit::kBytes;
+        act_ptr += kUnitsPerWarp * Unit::kSize;
+        act_scale += kUnitsPerWarp;
+    }
+    const float sums[1][1] = {{sum}};
+    write_tile<1, 1>(sums, tile.o, tile.first, out_dim, epilogue, tile.lane, y);
+}
+
 // The dp4a tile both q4 units share. Same tile/row mapping as
 // linear_warp_kernel; `xq`/`xscale` cover the whole chunk (token row major,
 // in_dim/32 scales per token row). One block's share of the output tile is
@@ -357,11 +426,10 @@ __global__ void q5k_min_terms_kernel(const int8_t* __restrict__ xq,
 // or unsigned plus the block's (d, m) for Q4_1 (w = d * q + m, so the tile adds
 // m * sum(a), the same int8 activation summed against ones).
 template <typename Unit, int Tokens, int Rows>
-__device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weight,
-                                          const int8_t* __restrict__ xq,
-                                          const float* __restrict__ xscale,
-                                          int out_dim, int in_dim,
-                                          EpilogueArgs epilogue, float* __restrict__ y) {
+__device__ __forceinline__ void dp4a_tile_generic(
+    const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
+    const float* __restrict__ xscale, int out_dim, int in_dim,
+    EpilogueArgs epilogue, float* __restrict__ y) {
     const WarpTile<Rows, Tokens> tile = warp_tile<Rows, Tokens>();
     if (tile.o >= out_dim) return;
     const int units = in_dim / Unit::kSize;
@@ -456,8 +524,25 @@ __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weigh
 }
 
 template <typename Unit, int Tokens, int Rows>
-__global__ void __launch_bounds__(kThreadsPerBlock,
-                                 Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows)
+__device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weight,
+                                          const int8_t* __restrict__ xq,
+                                          const float* __restrict__ xscale,
+                                          int out_dim, int in_dim,
+                                          EpilogueArgs epilogue, float* __restrict__ y) {
+    if constexpr (Rows == 1 && Tokens == 1) {
+        dp4a_decode_row<Unit>(weight, xq, xscale, out_dim, in_dim, epilogue, y);
+    } else {
+        dp4a_tile_generic<Unit, Tokens, Rows>(weight, xq, xscale, out_dim, in_dim,
+                                              epilogue, y);
+    }
+}
+
+template <typename Unit, int Tokens, int Rows>
+__global__ void __launch_bounds__(
+    kThreadsPerBlock,
+    Rows == 1 && Tokens == 1
+        ? kBlocksPerSmQ4Decode
+        : (Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows))
     linear_q4_dp4a_kernel(const std::uint8_t* __restrict__ weight,
                           const int8_t* __restrict__ xq,
                           const float* __restrict__ xscale, int out_dim, int in_dim,
