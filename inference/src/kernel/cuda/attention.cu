@@ -24,9 +24,10 @@ constexpr float kLog2E = 1.4426950408889634f;
 // alternative (64 B/thread spill, +9.3%).
 constexpr int kSplitWarpsPerBlock = 3;
 // Warps per (sequence, head) in the combine: each owns a contiguous slice of the
-// split range, so the combine's serial chain is that much shorter (eight warps
-// give each one 8 splits of the 27B's 64-split head).
-constexpr int kCombineWarps = 8;
+// split range, so the combine's serial chain is that much shorter and the
+// one-block-per-head grid puts more warps on each active SM (sixteen warps give
+// each one 8 splits of the 27B's 128-split head).
+constexpr int kCombineWarps = 16;
 constexpr int split_block_count(int warps) {
     return (warps + kSplitWarpsPerBlock - 1) / kSplitWarpsPerBlock;
 }
@@ -960,11 +961,11 @@ __device__ __forceinline__ void attend_split_heads(
 }
 
 // One block per (sequence, head): kCombineWarps warps each own a contiguous
-// quarter of the split range, so the serial chain per warp is a quarter of what
-// one warp had. The max is merged through shared memory (max is exact and
-// order-insensitive), each warp accumulates its quarter in the existing
-// per-split order with one split of load lookahead, and the quarters are folded
-// in warp order. Every caller runs this same kernel on both sides of a bitwise
+// slice of the split range, so the serial chain per warp is a slice of what one
+// warp had. The max is merged through shared memory (max is exact and
+// order-insensitive), each warp accumulates its slice in the existing per-split
+// order with one split of load lookahead, and the slices are folded in warp
+// order. Every caller runs this same kernel on both sides of a bitwise
 // comparison, so the fold is a fixed function of the partials; the CPU
 // reference split checks are tolerance-based and cover the regrouping.
 template <int Values>
