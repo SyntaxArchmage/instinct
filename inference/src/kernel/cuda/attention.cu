@@ -625,15 +625,16 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
     const long long warp_id =
         static_cast<long long>(blockIdx.x) * kPrefillWarpsPerBlock + warp;
     if (warp_id >= static_cast<long long>(tiles) * groups * splits) return;
-    // Head-minor, then tile, then split-major: a block holds four adjacent head
-    // groups of one (tile, split), so its warps walk the same key chunk and their
-    // K/V reads share L1 the way the unsplit tile's four (tile, head) warps do.
-    // Split is the slowest index so one resident wave covers a few whole key
-    // chunks, each re-read by every query tile while it stays in L2.
-    const int group = static_cast<int>(warp_id % groups);
-    const long long unit = warp_id / groups;
-    const int tile = static_cast<int>(unit % tiles);
-    const int split = static_cast<int>(unit / tiles);
+    // Tile-minor, then group, then split-major: a four-warp block holds four
+    // consecutive query tiles of one head group at one split, so its warps serve
+    // the same kv_head and their causal key chunks differ by only the few keys
+    // between adjacent tiles' starts, sharing the K/V cache lines in L1. Split
+    // is the slowest index so one resident wave covers a few whole key chunks,
+    // each re-read by every query tile while it stays in L2.
+    const int tile = static_cast<int>(warp_id % tiles);
+    const long long unit = warp_id / tiles;
+    const int group = static_cast<int>(unit % groups);
+    const int split = static_cast<int>(unit / groups);
     const int first = tile * Rows;
     const int rows = min(Rows, q_len - first);
     const int h0 = group * HeadsPerWarp;
