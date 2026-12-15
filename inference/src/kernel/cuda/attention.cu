@@ -1298,24 +1298,34 @@ constexpr SplitBatchLauncher kSplitLaunchers[] = {
 constexpr const SplitBatchLauncher* kSplitTierLaunchers[] = {
     kSplitLaunchers<1>, kSplitLaunchers<2>, kSplitLaunchers<3>};
 
-// One block per head row, the 24 q heads first and then the 4 KV heads. Every
-// block runs the same block_sum the rms_norm launch uses for a row of this
-// width, so the scale is that launch's bit for bit; the normalized row is
-// staged in shared memory and the RoPE pair update follows one barrier, so the
-// four prologue launches become one. A pair thread owns i and i + rot/2, which
-// are exactly rope_positioned_kernel's two writes for pair i.
+// One block per (token row, head row), the q heads first and then the KV heads
+// of each row. Every block runs the same block_sum the rms_norm launch uses for
+// a row of this width, so the scale is that launch's bit for bit; the
+// normalized row is staged in shared memory and the RoPE pair update at
+// base_position + row follows one barrier, so the four prologue launches become
+// one for every token width. A pair thread owns i and i + rot/2, which are
+// exactly rope_positioned_kernel's two writes for pair i.
 __global__ void attention_qk_norm_rope_kernel(
     const float* __restrict__ qg, float* __restrict__ k, float* __restrict__ q_out,
     const float* __restrict__ q_weight, const float* __restrict__ k_weight,
-    int heads, int head_dim, int half_rot, const float* __restrict__ cos_table,
-    const float* __restrict__ sin_table, int position, float eps) {
+    int rows, int heads, int kv_heads, int head_dim, int half_rot,
+    const float* __restrict__ cos_table, const float* __restrict__ sin_table,
+    int base_position, float eps) {
     chain_wait();
+    const int per_row = heads + kv_heads;
     const int block = static_cast<int>(blockIdx.x);
-    const bool is_q = block < heads;
-    const int head = is_q ? block : block - heads;
-    const std::size_t offset = static_cast<std::size_t>(head) * head_dim;
-    const float* row_x = is_q ? qg + 2 * offset : k + offset;
-    float* row_out = is_q ? q_out + offset : k + offset;
+    const int row = block / per_row;
+    const int head_block = block - row * per_row;
+    const bool is_q = head_block < heads;
+    const int head = is_q ? head_block : head_block - heads;
+    const std::size_t q_index =
+        static_cast<std::size_t>(row) * heads + head;
+    const std::size_t k_index =
+        static_cast<std::size_t>(row) * kv_heads + head;
+    const float* row_x =
+        is_q ? qg + q_index * (2 * head_dim) : k + k_index * head_dim;
+    float* row_out =
+        is_q ? q_out + q_index * head_dim : k + k_index * head_dim;
     const float* row_weight = is_q ? q_weight : k_weight;
     const int lane = static_cast<int>(threadIdx.x);
     const float value = row_x[lane];
@@ -1324,6 +1334,7 @@ __global__ void attention_qk_norm_rope_kernel(
     __shared__ float normalized[kAttentionQkNormRopeMaxHeadDim];
     normalized[lane] = value * scale * row_weight[lane];
     __syncthreads();
+    const int position = base_position + row;
     if (lane < half_rot) {
         const float a = normalized[lane];
         const float b = normalized[lane + half_rot];
@@ -1557,9 +1568,9 @@ Status attention_qk_norm_rope(const float* qg, float* k, float* q_out,
                               const float* q_weight, const float* k_weight,
                               int heads, int kv_heads, int head_dim, int rot,
                               const float* cos_table, const float* sin_table,
-                              int position, float eps) {
+                              int position, float eps, int rows) {
     if (qg == nullptr || k == nullptr || q_out == nullptr ||
-        q_weight == nullptr || k_weight == nullptr ||
+        q_weight == nullptr || k_weight == nullptr || rows <= 0 ||
         !valid_shape(heads, kv_heads, head_dim) || position < 0) {
         return Status::Error;
     }
@@ -1568,9 +1579,13 @@ Status attention_qk_norm_rope(const float* qg, float* k, float* q_out,
     if (rot > 0 && (cos_table == nullptr || sin_table == nullptr)) {
         return Status::Error;
     }
-    launch_chain(true, dim3(head_dim), attention_qk_norm_rope_kernel,
-                 dim3(heads + kv_heads), qg, k, q_out, q_weight, k_weight, heads,
-                 head_dim, rot / 2, cos_table, sin_table, position, eps);
+    const long long blocks =
+        static_cast<long long>(rows) * (heads + kv_heads);
+    if (blocks > 0x7fffffffLL) return Status::Error;
+    launch_chain(rows == 1, dim3(head_dim), attention_qk_norm_rope_kernel,
+                 dim3(static_cast<unsigned>(blocks)), qg, k, q_out, q_weight,
+                 k_weight, rows, heads, kv_heads, head_dim, rot / 2, cos_table,
+                 sin_table, position, eps);
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

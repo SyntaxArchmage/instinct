@@ -306,14 +306,14 @@ kc::Status attention_core(const Config& config,
 
     kc::DeferSync defer;
     kc::Status status;
-    if (seq == 1 && kc::attention_qk_norm_rope_supported(dims.key_length)) {
-        // One decode-width launch replaces the q norm, k norm and both rope
-        // launches; the fused entry is their bitwise drop-in at this width.
+    if (kc::attention_qk_norm_rope_supported(dims.key_length)) {
+        // One launch replaces the q norm, k norm and both rope launches for the
+        // decode and prefill widths; the fused entry is their bitwise drop-in.
         status = kc::attention_qk_norm_rope(
             qg, k_new, q, static_cast<const float*>(weights.q_norm.data()),
             static_cast<const float*>(weights.k_norm.data()), dims.heads,
             dims.kv_heads, dims.key_length, rot, cos_table, sin_table, rope_base,
-            config.rms_epsilon);
+            config.rms_epsilon, seq);
     } else {
         status = attention_qk_norm(weights, qg, k_new, q, seq, dims.heads,
                                    dims.kv_heads, dims.key_length,

@@ -242,18 +242,19 @@ Status attention_kv_append(const float* k, const float* v, float* const* k_cache
                            float* const* v_caches, const int* positions, int batch,
                            int kv_dim);
 
-// Decode-width fused prologue: one launch replaces the q/k RMS-norm pair and
-// both RoPE launches of a single-token row. qg is [heads, 2*head_dim] (the gate
-// plane at +head_dim is not touched) and its first head_dim values are
-// normalized by q_weight into q_out [heads, head_dim]; k is [kv_heads,
-// head_dim] and is normalized by k_weight and rotated in place. Both rows get
-// the NeoX pair update about `position` over the first `rot` values.
-// One 256-thread-or-narrower block per head row runs the same block_sum at the
-// same width as rms_norm for a row of that width, so q_out and k are bitwise
-// with rms_norm_strided(qg) + rms_norm(k) + rope_positioned(q) +
-// rope_positioned(k) at the same rot and position. head_dim must be a multiple
-// of 32 and at most 256 (the single-block row width); other widths return
-// Unsupported. Synchronous; no caller scratch.
+// Fused q/k RMS-norm + RoPE prologue for `rows` token rows (default 1, the
+// decode width): one launch replaces the q/k RMS-norm pair and both RoPE
+// launches. qg is [rows, heads, 2*head_dim] (the gate plane at +head_dim is not
+// touched) and its first head_dim values are normalized by q_weight into q_out
+// [rows, heads, head_dim]; k is [rows, kv_heads, head_dim] and is normalized by
+// k_weight and rotated in place. Token row r's NeoX pair update uses absolute
+// position position + r over the first `rot` values. One 256-thread-or-narrower
+// block per (row, head) runs the same block_sum at the same width as rms_norm
+// for a row of that width, so q_out and k are bitwise with
+// rms_norm_strided(qg) + rms_norm(k) + rope_positioned(q) + rope_positioned(k)
+// at the same rot and base position. head_dim must be a multiple of 32 and at
+// most 256 (the single-block row width); other widths return Unsupported.
+// Synchronous; no caller scratch.
 constexpr int kAttentionQkNormRopeMaxHeadDim = 256;
 constexpr bool attention_qk_norm_rope_supported(int head_dim) {
     return head_dim > 0 && head_dim <= kAttentionQkNormRopeMaxHeadDim &&
@@ -263,5 +264,5 @@ Status attention_qk_norm_rope(const float* qg, float* k, float* q_out,
                               const float* q_weight, const float* k_weight,
                               int heads, int kv_heads, int head_dim, int rot,
                               const float* cos_table, const float* sin_table,
-                              int position, float eps);
+                              int position, float eps, int rows = 1);
 }  // namespace instinct::kernel::cuda
