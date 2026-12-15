@@ -26,7 +26,7 @@
 // conversion of the same f32 product (the bits are unchanged).
 //
 // Repairs this artifact carries: the 74 KB pool of three activation tiles, two
-// weight tiles, the two packed-byte stages and the f16 partial tile lives in
+// weight tiles, the hq and ql packed stages and the f16 partial tile lives in
 // dynamic shared memory with a 1024-byte-aligned base (the B128 swizzle needs
 // it), so the launch opts into 75776 + 1023 bytes and the arm sets the attribute
 // once; three blocks per SM still admit the 320-block launch in one wave. The
@@ -36,17 +36,23 @@
 // linear_arm.cu includes this file and owns the launch.
 
 // Pool layout (all 1024-byte aligned): three 16 KB activation tiles, two 8 KB
-// weight tiles, then two packed-byte stages of 5 KB each (64 rows of the tile's
-// 64 packed bytes plus the 256-value block's 16-byte header). The third
-// activation tile and the second packed stage let the next tile's copies be
-// issued before this tile's decode, so both overlap the decode and the WGMMA
-// instead of serializing with them.
+// weight tiles, then the block-scoped hq stages (2 x 64 rows x 48 B: the
+// 256-value block's 16-byte header plus its 32 qh bytes) and the per-tile ql
+// stages (2 x 64 rows x 32 B: the group pair's nibbles). hq is loaded once per
+// 256-value block and shared by its four group-pair tiles while ql is loaded
+// per tile, so the block's header/qh bytes are not reloaded on every tile; the
+// combined packed footprint stays 10,240 B. The third activation tile and the
+// second hq/ql stages let the next tile's (or next block's) copies be issued
+// before this tile's decode, so both overlap the decode and the WGMMA instead
+// of serializing with them.
 constexpr int kQ5KActStage = 3 * 128 * 64 * 2;
 constexpr int kQ5KWeightStage = 2 * 64 * 64 * 2;
-constexpr int kQ5KPackedRow = 64 + 16;
-constexpr int kQ5KPackedStage = 2 * 64 * kQ5KPackedRow;
+constexpr int kQ5KHqRow = 16 + 32;
+constexpr int kQ5KQlRow = 32;
+constexpr int kQ5KHqStage = 2 * 64 * kQ5KHqRow;
+constexpr int kQ5KQlStage = 2 * 64 * kQ5KQlRow;
 constexpr int kQ5KPoolBytes =
-    kQ5KActStage + kQ5KWeightStage + kQ5KPackedStage;
+    kQ5KActStage + kQ5KWeightStage + kQ5KHqStage + kQ5KQlStage;
 constexpr int kQ5KSharedBytes = kQ5KPoolBytes + (1024 - 1);
 
 // One 16-byte cp.async of raw bytes (packed Q5_K bytes or an f16 element run).
@@ -103,9 +109,13 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
     f16* act_s2 = reinterpret_cast<f16*>(pool + 32768);
     f16* w_s0 = reinterpret_cast<f16*>(pool + 49152);
     f16* w_s1 = reinterpret_cast<f16*>(pool + 57344);
-    unsigned char* pq_s0 = reinterpret_cast<unsigned char*>(pool + 65536);
-    unsigned char* pq_s1 =
-        reinterpret_cast<unsigned char*>(pool + 65536 + kQ5KPackedRow * 64);
+    unsigned char* hq_s0 = reinterpret_cast<unsigned char*>(pool + 65536);
+    unsigned char* hq_s1 =
+        reinterpret_cast<unsigned char*>(pool + 65536 + 64 * kQ5KHqRow);
+    unsigned char* ql_s0 = reinterpret_cast<unsigned char*>(
+        pool + 65536 + kQ5KHqStage);
+    unsigned char* ql_s1 = reinterpret_cast<unsigned char*>(
+        pool + 65536 + kQ5KHqStage + 64 * kQ5KQlRow);
 
     const int tid = threadIdx.x;
     const int row_base = static_cast<int>(blockIdx.x) * 64;
@@ -116,26 +126,35 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
     const unsigned first = blockIdx.z * pairs * 2;
     const long packed_row_bytes = static_cast<long>(K / 256) * 176;
 
-    // The 5 KB packed stage of one tile: per row, bytes [0, 32) are the
-    // 256-value block's high-bit bytes, [32, 64) its group pair's nibbles and
-    // [64, 80) the block's header (d, minimum scale, 12 scale/min bytes).
-    auto load_packed = [&](unsigned tile, unsigned char* stage) {
+    // The block-scoped hq stage: per row, bytes [0, 16) are the 256-value
+    // block's header (d, minimum scale, 12 scale/min bytes) and [16, 48) its
+    // 32 high-bit bytes qh. The three 16-byte chunks of a row are copied in
+    // sorted order by consecutive lanes (192 chunks over the 128 threads).
+    auto load_block = [&](unsigned tile, unsigned char* stage) {
         const unsigned block = tile >> 2;
-        const unsigned group_pair = tile & 3;
-        for (int chunk = tid; chunk < 320; chunk += 128) {
-            const int row = chunk / 5;
-            const int part = chunk - row * 5;
-            const long within =
-                part == 4 ? 0
-                : part < 2 ? 16 + part * 16
-                           : 48 + static_cast<long>(group_pair) * 32 +
-                                 (part - 2) * 16;
+        for (int chunk = tid; chunk < 192; chunk += 128) {
+            const int row = chunk / 3;
+            const int part = chunk - row * 3;
             const long src_offset =
                 static_cast<long>(row_base + row) * packed_row_bytes +
-                static_cast<long>(block) * 176 + within;
-            q5k_cp_async_16(stage + row * kQ5KPackedRow + part * 16,
-                            packed + src_offset, true);
+                static_cast<long>(block) * 176 + part * 16;
+            q5k_cp_async_16(stage + chunk * 16, packed + src_offset, true);
         }
+    };
+
+    // The per-tile ql stage: per row, the 32 nibble bytes of this group pair,
+    // [48 + group_pair * 32, + 32) of the block; one 16-byte chunk per thread.
+    auto load_ql = [&](unsigned tile, unsigned char* stage) {
+        const unsigned block = tile >> 2;
+        const unsigned group_pair = tile & 3;
+        const int row = tid >> 1;
+        const int part = tid & 1;
+        const long src_offset =
+            static_cast<long>(row_base + row) * packed_row_bytes +
+            static_cast<long>(block) * 176 + 48 +
+            static_cast<long>(group_pair) * 32 + part * 16;
+        q5k_cp_async_16(stage + row * kQ5KQlRow + part * 16,
+                        packed + src_offset, true);
     };
 
     // The activation tile: 128 rows x 64 K values, 16 bytes per chunk. Rows
@@ -161,17 +180,18 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
     // so the per-value work is one byte permute for the whole 5-bit q, one I2F,
     // the fused multiply-add that q5_k_to_f16_kernel compiles to, and one half
     // of an F16x2 conversion.
-    auto decode = [&](unsigned tile, const unsigned char* stage,
-                      f16* tile_smem) {
+    auto decode = [&](unsigned tile, const unsigned char* hq_stage,
+                      const unsigned char* ql_stage, f16* tile_smem) {
         auto dst = q5k_weight_tile(tile_smem);
         const int row = tid >> 1;
         const int group = tid & 1;
         const int j0 = group * 32;
-        const unsigned char* base = stage + row * kQ5KPackedRow;
-        const uint4 qh0 = *reinterpret_cast<const uint4*>(base);
-        const uint4 qh1 = *reinterpret_cast<const uint4*>(base + 16);
-        const uint4 ql0 = *reinterpret_cast<const uint4*>(base + 32);
-        const uint4 ql1 = *reinterpret_cast<const uint4*>(base + 48);
+        const unsigned char* hq = hq_stage + row * kQ5KHqRow;
+        const unsigned char* ql = ql_stage + row * kQ5KQlRow;
+        const uint4 qh0 = *reinterpret_cast<const uint4*>(hq + 16);
+        const uint4 qh1 = *reinterpret_cast<const uint4*>(hq + 32);
+        const uint4 ql0 = *reinterpret_cast<const uint4*>(ql);
+        const uint4 ql1 = *reinterpret_cast<const uint4*>(ql + 16);
         // The tile's two groups are the block's pair 2p and 2p+1, so this
         // index selects each group's qh bit and its scale/min pair.
         const int group_in_block = 2 * static_cast<int>(tile & 3u) + group;
@@ -186,7 +206,7 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
             q5k_fold(ql1.y, qh1.y, nshift, qshift),
             q5k_fold(ql1.z, qh1.z, nshift, qshift),
             q5k_fold(ql1.w, qh1.w, nshift, qshift)};
-        const unsigned char* header = base + 64;
+        const unsigned char* header = hq;
         const float d = instinct::kernel::cuda::load_f16(header);
         const float minimum_scale =
             instinct::kernel::cuda::load_f16(header + 2);
@@ -228,7 +248,8 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
     for (int i = 0; i < 64; ++i) acc[i] = 0.0f;
 
     const unsigned tile_count = pairs * 2;
-    load_packed(first, pq_s0);
+    load_block(first, hq_s0);
+    load_ql(first, ql_s0);
     load_act(first, act_s0);
     cute::cp_async_fence();
 
@@ -239,21 +260,29 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
         f16* rhs_cur = act_index == 0 ? act_s0
                         : act_index == 1 ? act_s1
                                          : act_s2;
+        const unsigned char* hq_cur = ((i / 4u) & 1u) ? hq_s1 : hq_s0;
+        const unsigned char* ql_cur = (i & 1u) ? ql_s1 : ql_s0;
         cute::cp_async_wait<0>();
         __syncthreads();
         // Issue the next tile's copies before this tile's decode. Their stages
         // are the ones the batch drained at the end of the previous iteration
-        // (activation by 3, packed bytes by 2), so the async copies overlap
-        // both the decode and this tile's WGMMA instead of serializing.
+        // (activation by 3, ql by 2), so the async copies overlap both the
+        // decode and this tile's WGMMA instead of serializing. The 256-value
+        // block's hq stage is loaded once when the next block starts, into the
+        // buffer the block two back already left behind.
         if (i + 1 < tile_count) {
             const unsigned next_act = (i + 1) % 3u;
-            load_packed(first + i + 1, ((i + 1) & 1u) ? pq_s1 : pq_s0);
+            load_ql(first + i + 1, ((i + 1) & 1u) ? ql_s1 : ql_s0);
             load_act(first + i + 1, next_act == 0 ? act_s0
                                     : next_act == 1 ? act_s1
                                                     : act_s2);
+            if ((i + 1) % 4u == 0u) {
+                load_block(first + i + 1,
+                           (((i + 1) / 4u) & 1u) ? hq_s1 : hq_s0);
+            }
             cute::cp_async_fence();
         }
-        decode(tile, (i & 1u) ? pq_s1 : pq_s0, w_cur);
+        decode(tile, hq_cur, ql_cur, w_cur);
         cutlass::arch::fence_view_async_shared();
         __syncthreads();
         choreo::warpgroup_fence_operand(acc);

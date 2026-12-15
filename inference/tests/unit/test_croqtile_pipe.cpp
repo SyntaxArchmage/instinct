@@ -625,8 +625,17 @@ void check_f16_launch_contract() {
           std::string::npos);
     CHECK(q5k.find("cutlass::arch::fence_view_async_shared();") !=
           std::string::npos);
-    // The group factors come from the block's own staged 16-byte header.
-    CHECK(q5k.find("kQ5KPackedRow") != std::string::npos);
+    // The group factors come from the block's own staged 16-byte header, now
+    // carried in the block-scoped hq stage (48-byte rows: header + qh) while
+    // the per-tile ql stage holds only the group pair's 32 nibble bytes; the
+    // combined packed footprint stays the same.
+    CHECK(q5k.find("constexpr int kQ5KHqRow = 16 + 32;") != std::string::npos);
+    CHECK(q5k.find("constexpr int kQ5KQlRow = 32;") != std::string::npos);
+    CHECK(q5k.find("kQ5KHqStage + kQ5KQlStage") != std::string::npos);
+    CHECK(q5k.find("load_block(") != std::string::npos);
+    CHECK(q5k.find("load_ql(") != std::string::npos);
+    CHECK(q5k.find("hq_s0") != std::string::npos);
+    CHECK(q5k.find("ql_s0") != std::string::npos);
     CHECK(q5k.find("Q5_KBlock::scale_min(header + 4") != std::string::npos);
     CHECK(q5k.find("__fmaf_rn(factors.x") != std::string::npos);
     // The decode's instruction trim: each value's nibble and high bit fold into
