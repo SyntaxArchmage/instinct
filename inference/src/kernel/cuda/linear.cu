@@ -32,7 +32,9 @@ constexpr int kBlocksPerSm = 4;
 constexpr int kBlocksPerSmDecode = 5;
 // The one-token dp4a decode tile walks its unit, activation and scale streams
 // by pointer, so it fits the 40-register budget of six blocks per SM and its
-// 640-block 5120-row grids stay in one wave.
+// 640-block 5120-row grids stay in one wave. The fused GDN pair_narrow launch
+// also pins this bound: its Q4_0 rows are the same decode body and its narrow
+// F32 leg is rolled to fit the 42-register budget.
 constexpr int kBlocksPerSmQ4Decode = 6;
 // The fused gate/up tile walks its four row bases by pointer, so its loop fits
 // the 42-register budget of six blocks per SM, one more than the single-row dp4a
@@ -988,7 +990,7 @@ constexpr bool row_split_lane_path(int out_dim) {
 // partials and the same sequential combine, so the result is bitwise with the
 // one-row block. Shared by the single-matrix kernel (Rows = 1) and the paired
 // kernel, so their per-block arithmetic cannot drift.
-template <typename Unit, int Tokens, int Rows>
+template <typename Unit, int Tokens, int Rows, int Unroll = (Tokens <= 2 ? 2 : 1)>
 __device__ __forceinline__ void row_split_block(
     const std::uint8_t* __restrict__ weight, const float* __restrict__ x,
     int out_dim, int in_dim, EpilogueArgs epilogue, float* __restrict__ y,
@@ -1007,7 +1009,10 @@ __device__ __forceinline__ void row_split_block(
     // Out_dim=48 leaves each lane group only 2-3 unit iterations; the decode
     // shapes (<=2 tokens) unroll a pair so the loop exposes two rounds of load
     // latency instead of one. Wide token tiles already carry 20 loads per unit.
-#pragma unroll(Tokens <= 2 ? 2 : 1)
+    // The fused pair_narrow launch overrides Unroll to 1 for its F32 sigmoid and
+    // softplus legs, whose pair unroll pushed that kernel past the six-block
+    // register budget while the 96 narrow blocks hide under the Q4 row stream.
+#pragma unroll(Unroll)
     for (int unit_index = unit_group + kUnitsPerWarp * warp; unit_index < units;
          unit_index += kUnitsPerWarp * kWarps) {
         const std::size_t offset =
@@ -1138,11 +1143,12 @@ __device__ __forceinline__ void q4_row_dp4a(
 // head of the grid -- they are latency-limited (96 blocks for the deployed
 // 48-row pair) and hide under the wide Q4_0 stream instead of serializing
 // ahead of it -- and each runs the same row_split_block the narrow pair entry
-// launches. The Q4_0 row blocks follow, one row per warp of a single matrix,
-// the first matrix's blocks then the second's: every Q4_0 block then owns the
-// same number of rows and takes the same time, so the grid packs into whole
-// waves instead of a 2:1 mix of single-row and paired blocks.
-__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmDecode)
+// launches, with its decode loop rolled so the fused kernel fits the six-block
+// register budget. The Q4_0 row blocks follow, one row per warp of a single
+// matrix, the first matrix's blocks then the second's: every Q4_0 block then
+// owns the same number of rows and takes the same time, so the grid packs into
+// whole waves instead of a 2:1 mix of single-row and paired blocks.
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmQ4Decode)
     linear_q4_pair_narrow_pair_kernel(
         const std::uint8_t* __restrict__ wide_weight,
         const std::uint8_t* __restrict__ second_weight,
@@ -1164,9 +1170,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmDecode)
             softplus ? softplus_args
                      : EpilogueArgs{Epilogue::Sigmoid, nullptr, nullptr, nullptr};
         float* narrow_y = softplus ? softplus_y : sigmoid_y;
-        row_split_block<F32Tile, 1, 1>(narrow_weight, x, narrow_out, in_dim,
-                                       narrow_args, narrow_y,
-                                       block - (softplus ? narrow_out : 0), 0);
+        row_split_block<F32Tile, 1, 1, 1>(narrow_weight, x, narrow_out, in_dim,
+                                          narrow_args, narrow_y,
+                                          block - (softplus ? narrow_out : 0), 0);
         return;
     }
     const int lane = static_cast<int>(threadIdx.x) & 31;
