@@ -219,5 +219,63 @@ struct Q6_KBlock {
         const float scale = static_cast<float>(scales[group * 2 + (lane >> 4)]);
         return load_f16(block + 208) * scale * static_cast<float>(q);
     }
+
+    // Packed decode lane mapping used by linear for every Rows == 1 Tokens
+    // width: a lane owns four consecutive positions 4 * (lane & 7) .. +3 of
+    // group lane >> 3 in phase 0 and of group (lane >> 3) + 4 in phase 1, so
+    // eight lanes cover one 32-value group and two phases cover all eight
+    // groups. The phase-0 byte offsets and bit shifts depend only on the lane,
+    // so they are computed once before the unit loop and advanced per phase by
+    // 64 ql bytes, 32 qh bytes, 8 scale bytes and 128 activation floats.
+    struct DecodeLane {
+        int ql_offset;
+        int qh_offset;
+        int scale_index;
+        int ql_shift;
+        int qh_shift;
+    };
+
+    __device__ static DecodeLane decode_lane(int lane) {
+        const int p0 = (lane & 7) * 4;
+        const int group = lane >> 3;
+        return {static_cast<int>(group & 1) * 32 + p0, 128 + p0,
+                group * 2 + (p0 >> 4), (group >> 1) * 4, group * 2};
+    }
+
+    // Decodes one phase's four positions for `lane`: ql and qh arrive as two
+    // 16-bit words each (four consecutive bytes), the scale as one int8, and
+    // d * scale is formed once before the four d * scale * q products. `d` is
+    // the unit's f16 scale passed in so it loads once per unit.
+    __device__ static float4 decode_phase(const std::uint8_t* unit,
+                                          const DecodeLane& lane, int phase,
+                                          float d) {
+        const std::uint8_t* ql = unit + lane.ql_offset + phase * 64;
+        const std::uint8_t* qh = unit + lane.qh_offset + phase * 32;
+        const std::uint32_t ql_bytes =
+            static_cast<std::uint32_t>(
+                *reinterpret_cast<const std::uint16_t*>(ql)) |
+            (static_cast<std::uint32_t>(
+                 *reinterpret_cast<const std::uint16_t*>(ql + 2))
+             << 16);
+        const std::uint32_t qh_bytes =
+            static_cast<std::uint32_t>(
+                *reinterpret_cast<const std::uint16_t*>(qh)) |
+            (static_cast<std::uint32_t>(
+                 *reinterpret_cast<const std::uint16_t*>(qh + 2))
+             << 16);
+        const std::uint32_t packed =
+            ((ql_bytes >> lane.ql_shift) & 0x0F0F0F0Fu) |
+            (((qh_bytes >> lane.qh_shift) & 0x03030303u) << 4);
+        const auto* scales = reinterpret_cast<const std::int8_t*>(unit + 192);
+        const float ds =
+            d * static_cast<float>(scales[lane.scale_index + phase * 8]);
+        return make_float4(
+            ds * static_cast<float>(static_cast<int>(packed & 0xFFu) - 32),
+            ds * static_cast<float>(
+                     static_cast<int>((packed >> 8) & 0xFFu) - 32),
+            ds * static_cast<float>(
+                     static_cast<int>((packed >> 16) & 0xFFu) - 32),
+            ds * static_cast<float>(static_cast<int>(packed >> 24) - 32));
+    }
 };
 }  // namespace instinct::kernel::cuda

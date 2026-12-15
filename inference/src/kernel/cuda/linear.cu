@@ -711,8 +711,40 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
 
     float sums[Rows][Tokens] = {};
     // The f32 lane path covers token tiles up to kLaneMaxTokens; wider tiles
-    // (Q6_K/Q8_0) use the warp_value branch below.
-    if constexpr (Tokens <= Unit::kLaneMaxTokens) {
+    // (Q6_K/Q8_0) use the warp_value branch below. Every row-per-warp Q6_K
+    // token width takes the packed lane path instead: four consecutive
+    // positions per lane across two 32-value groups, so each phase reads
+    // ql/qh as two 16-bit words, one scale byte and each token's activation as
+    // one float4. The token loop sits inside the phase loop and shares the
+    // weight products, so every Tokens width accumulates a token in the same
+    // phase/position order and batch decode stays bitwise with serial decode.
+    if constexpr (std::is_same_v<Unit, Q6_KBlock> && Rows == 1) {
+        const std::uint8_t* unit =
+            weight + static_cast<std::size_t>(tile.o) * row_bytes;
+        const Q6_KBlock::DecodeLane lane = Q6_KBlock::decode_lane(tile.lane);
+        const float* x_lane =
+            x + static_cast<std::size_t>(tile.first) * in_dim + 4 * tile.lane;
+#pragma unroll(Tokens == 1 ? 4 : 1)
+        for (int b = 0; b < units; ++b) {
+            const float d = load_f16(unit + 208);
+#pragma unroll
+            for (int phase = 0; phase < 2; ++phase) {
+                const float4 w = Q6_KBlock::decode_phase(unit, lane, phase, d);
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    const float4 xv = *reinterpret_cast<const float4*>(
+                        x_lane + static_cast<std::size_t>(t) * in_dim +
+                        phase * 128);
+                    sums[0][t] = fmaf(w.x, xv.x, sums[0][t]);
+                    sums[0][t] = fmaf(w.y, xv.y, sums[0][t]);
+                    sums[0][t] = fmaf(w.z, xv.z, sums[0][t]);
+                    sums[0][t] = fmaf(w.w, xv.w, sums[0][t]);
+                }
+            }
+            unit += Unit::kBytes;
+            x_lane += Unit::kSize;
+        }
+    } else if constexpr (Tokens <= Unit::kLaneMaxTokens) {
         const float* first_token_row =
             x + static_cast<std::size_t>(tile.first) * in_dim;
         const std::uint8_t* row_base =
