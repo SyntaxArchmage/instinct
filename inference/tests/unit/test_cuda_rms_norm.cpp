@@ -320,6 +320,114 @@ void check_q4_tile_case(int rows, int size, bool nan_block, const char* name) {
     }
 }
 
+// The prefill-width q8 fill splits each >1-row, 1024-multiple row across two
+// 512-thread blocks. The two-block scale replay and half-unit split must write
+// the same f32 row, q8 bytes, scales and f16 tile as the one-row split producer
+// does row by row.
+void check_q4_two_block_bitwise() {
+    constexpr int kRows = 128;
+    constexpr int kSize = 5120;
+    constexpr float kEps = 1e-5f;
+    constexpr int kBlock = instinct::kernel::cuda::kQ8BlockValues;
+    const std::size_t elements = static_cast<std::size_t>(kRows) * kSize;
+    const std::size_t row_blocks = kSize / kBlock;
+    const std::vector<float> x = instinct::test::pattern(elements, 9, 4, 17);
+    std::vector<float> weight(kSize);
+    for (int i = 0; i < kSize; ++i) {
+        weight[i] = 0.5f + static_cast<float>(i % 5) * 0.25f;
+    }
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_weight;
+    instinct::test::DeviceBuffer device_out_full;
+    instinct::test::DeviceBuffer device_out_row;
+    instinct::test::DeviceBuffer device_tile_full;
+    instinct::test::DeviceBuffer device_tile_row;
+    const std::size_t x_bytes = elements * sizeof(float);
+    const std::size_t tile_bytes = elements * sizeof(std::uint16_t);
+    CHECK(device_x.allocate(x_bytes));
+    CHECK(device_weight.allocate(weight.size() * sizeof(float)));
+    CHECK(device_out_full.allocate(x_bytes));
+    CHECK(device_out_row.allocate(kSize * sizeof(float)));
+    CHECK(device_tile_full.allocate(tile_bytes));
+    CHECK(device_tile_row.allocate(kSize * sizeof(std::uint16_t)));
+    CHECK(device_x.upload(x.data(), x_bytes));
+    CHECK(device_weight.upload(weight.data(), weight.size() * sizeof(float)));
+    const float* x_ptr = static_cast<const float*>(device_x.data());
+    const float* weight_ptr = static_cast<const float*>(device_weight.data());
+    using instinct::kernel::cuda::F16Activation;
+    using instinct::kernel::cuda::Q4Activation;
+    using instinct::kernel::cuda::Status;
+    Q4Activation full_activation;
+    F16Activation full_tile;
+    full_tile.data = device_tile_full.data();
+    CHECK(instinct::kernel::cuda::rms_norm_q4(
+              x_ptr, weight_ptr, kRows, kSize, kEps,
+              static_cast<float*>(device_out_full.data()), &full_activation,
+              &full_tile) == Status::Ok);
+    std::vector<float> out_full(elements);
+    std::vector<std::uint16_t> tile_full(elements);
+    std::vector<std::int8_t> q8_full(elements);
+    std::vector<float> scales_full(static_cast<std::size_t>(kRows) * row_blocks);
+    CHECK(device_out_full.download(out_full.data(), x_bytes));
+    CHECK(device_tile_full.download(tile_full.data(), tile_bytes));
+    instinct::test::check_cuda(
+        cudaMemcpy(q8_full.data(), instinct::kernel::cuda::q8_workspace.values,
+                   elements * sizeof(std::int8_t), cudaMemcpyDeviceToHost),
+        "cudaMemcpy q8 full");
+    instinct::test::check_cuda(
+        cudaMemcpy(scales_full.data(), instinct::kernel::cuda::q8_workspace.scales,
+                   scales_full.size() * sizeof(float), cudaMemcpyDeviceToHost),
+        "cudaMemcpy scales full");
+    bool row_ok = true;
+    bool q8_ok = true;
+    bool scales_ok = true;
+    bool tile_ok = true;
+    std::vector<float> out_row(kSize);
+    std::vector<std::int8_t> q8_row(kSize);
+    std::vector<float> scales_row(row_blocks);
+    std::vector<std::uint16_t> tile_row(kSize);
+    for (int row = 0; row < kRows; ++row) {
+        Q4Activation row_activation;
+        F16Activation row_tile;
+        row_tile.data = device_tile_row.data();
+        CHECK(instinct::kernel::cuda::rms_norm_q4(
+                  x_ptr + static_cast<std::size_t>(row) * kSize, weight_ptr, 1,
+                  kSize, kEps, static_cast<float*>(device_out_row.data()),
+                  &row_activation, &row_tile) == Status::Ok);
+        CHECK(device_out_row.download(out_row.data(), kSize * sizeof(float)));
+        CHECK(device_tile_row.download(tile_row.data(), kSize * sizeof(std::uint16_t)));
+        instinct::test::check_cuda(
+            cudaMemcpy(q8_row.data(), instinct::kernel::cuda::q8_workspace.values,
+                       kSize * sizeof(std::int8_t), cudaMemcpyDeviceToHost),
+            "cudaMemcpy q8 row");
+        instinct::test::check_cuda(
+            cudaMemcpy(scales_row.data(), instinct::kernel::cuda::q8_workspace.scales,
+                       row_blocks * sizeof(float), cudaMemcpyDeviceToHost),
+            "cudaMemcpy scales row");
+        row_ok = row_ok &&
+                 std::memcmp(out_full.data() + static_cast<std::size_t>(row) * kSize,
+                             out_row.data(), kSize * sizeof(float)) == 0;
+        q8_ok = q8_ok &&
+                std::memcmp(q8_full.data() + static_cast<std::size_t>(row) * kSize,
+                            q8_row.data(), kSize * sizeof(std::int8_t)) == 0;
+        scales_ok = scales_ok &&
+                    std::memcmp(scales_full.data() + static_cast<std::size_t>(row) * row_blocks,
+                                scales_row.data(), row_blocks * sizeof(float)) == 0;
+        tile_ok = tile_ok &&
+                  std::memcmp(tile_full.data() + static_cast<std::size_t>(row) * kSize,
+                              tile_row.data(), kSize * sizeof(std::uint16_t)) == 0;
+    }
+    std::printf("rms_norm_q4 two-block rows %d size %d: f32 row=%s q8=%s "
+                "scales=%s tile=%s\n",
+                kRows, kSize, row_ok ? "bitwise" : "DIFF",
+                q8_ok ? "bitwise" : "DIFF",
+                scales_ok ? "bitwise" : "DIFF", tile_ok ? "bitwise" : "DIFF");
+    CHECK(row_ok);
+    CHECK(q8_ok);
+    CHECK(scales_ok);
+    CHECK(tile_ok);
+}
+
 void check_rms_norm() {
     check_case(7, 1000, 1000, "cuda rms_norm");
     check_case(3, 8, 16, "cuda rms_norm strided");
@@ -336,6 +444,7 @@ void check_rms_norm() {
     check_q4_tile_case(128, 5120, false, "prefill");
     check_q4_tile_case(1, 5120, false, "decode split");
     check_q4_tile_case(128, 5120, true, "NaN block");
+    check_q4_two_block_bitwise();
 
     instinct::test::DeviceBuffer device;
     CHECK(device.allocate(64 * sizeof(float)));

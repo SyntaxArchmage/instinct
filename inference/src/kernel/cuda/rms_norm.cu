@@ -21,8 +21,11 @@ constexpr int kRmsMaxThreads = 1024;
 // one segment with all its warps.
 constexpr int kRmsSplitBlocks = 5;
 constexpr int kRmsSplitThreads = 256;
+constexpr int kRmsHalfThreads = kRmsMaxThreads / 2;
 static_assert(kRmsSplitThreads * 4 == kRmsMaxThreads,
               "the split producer gives each thread four virtual threads");
+static_assert(kRmsHalfThreads * 2 == kRmsMaxThreads,
+              "the two-block producer gives each thread two virtual threads");
 
 template <bool WithGate>
 __global__ void rms_norm_kernel(const float* x, const float* __restrict__ weight,
@@ -212,6 +215,76 @@ __global__ void rms_norm_q8_kernel(const float* x, const float* __restrict__ wei
         write_normalized_unit(xv, wv, scale, index, safe_unit, lane_in_block,
                               unit < units, row_out, row_q8, row_scales,
                               row_tile);
+    }
+}
+
+// Prefill-width fused producer: rows > 1 with a 1024-multiple row would leave
+// the single-block launch with one block per row, so each row is split across
+// two kRmsHalfThreads-thread blocks (grid (2, rows)). Each block replays the
+// exact 1024-thread block_sum_sq scale: physical thread tid owns virtual threads
+// tid and tid + kRmsHalfThreads, so its two accumulators keep the original
+// stride-1024 element order, its warp yields virtual warp sums p and p + 16
+// through warp_sum, and every warp replays the same 32-entry warp_sums butterfly
+// (the result is identical in every lane, so one barrier suffices). The two
+// blocks then normalize and quantize disjoint halves of the size/32 units with
+// the existing eight-lane write_normalized_unit mapping, so the f32 row, q8
+// bytes, scales and f16 tile stay bitwise with the single-block launch.
+__global__ void rms_norm_q8_two_block_kernel(
+    const float* x, const float* __restrict__ weight, int size, float eps,
+    float* out, int8_t* __restrict__ q8, float* __restrict__ scales,
+    __half* __restrict__ tile) {
+    constexpr int kVirtualThreads = kRmsMaxThreads;
+    const int row = static_cast<int>(blockIdx.y);
+    const int split = static_cast<int>(blockIdx.x);
+    const float* row_x = x + static_cast<std::size_t>(row) * size;
+    float* row_out = out + static_cast<std::size_t>(row) * size;
+    int8_t* row_q8 =
+        q8 != nullptr ? q8 + static_cast<std::size_t>(row) * size : nullptr;
+    float* row_scales =
+        scales != nullptr
+            ? scales + static_cast<std::size_t>(row) * (size / kQ8BlockValues)
+            : nullptr;
+    __half* row_tile = tile != nullptr
+                           ? tile + static_cast<std::size_t>(row) * size
+                           : nullptr;
+    __shared__ float warp_sums[kVirtualThreads / 32];
+    const int thread = static_cast<int>(threadIdx.x);
+    const int lane = thread & 31;
+    const int warp = thread >> 5;
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    for (int i = thread; i < size; i += kVirtualThreads) {
+        const float a = row_x[i];
+        const float b = row_x[i + kRmsHalfThreads];
+        s0 += a * a;
+        s1 += b * b;
+    }
+    const float sum0 = warp_sum(s0);
+    const float sum1 = warp_sum(s1);
+    if (lane == 0) {
+        warp_sums[warp] = sum0;
+        warp_sums[warp + kRmsHalfThreads / 32] = sum1;
+    }
+    __syncthreads();
+    // Every warp replays block_sum's final butterfly over the 32 virtual-warp
+    // sums; its lane result is the same in every thread, so the scale needs no
+    // second barrier.
+    const float total = warp_sum(warp_sums[lane]);
+    const float scale =
+        rsqrtf(total / static_cast<float>(size) + eps);
+    const int subgroup = lane >> 3;
+    const int lane_in_block = lane & 7;
+    const int units = size / kQ8BlockValues;
+    const int half_units = units / 2;
+    const int unit_begin = split * half_units;
+    constexpr int kBlockWarps = kRmsHalfThreads / 32;
+    for (int base = warp * 4; base < half_units; base += kBlockWarps * 4) {
+        const int unit = unit_begin + base + subgroup;
+        const int index = unit * kQ8BlockValues + lane_in_block * 4;
+        const float4 xv = *reinterpret_cast<const float4*>(row_x + index);
+        const float4 wv = *reinterpret_cast<const float4*>(weight + index);
+        write_normalized_unit(xv, wv, scale, index, unit, lane_in_block, true,
+                              row_out, row_q8, row_scales, row_tile);
     }
 }
 
@@ -420,6 +493,9 @@ Status rms_norm_q4(const float* x, const float* weight, int rows, int size, floa
         const int blocks = segments < kRmsSplitBlocks ? segments : kRmsSplitBlocks;
         launch_chain(true, dim3(kRmsSplitThreads), rms_norm_q8_split_kernel,
                      dim3(blocks), x, weight, size, eps, out, q8, scales, tile_out);
+    } else if (rows > 1 && size % kRmsMaxThreads == 0) {
+        rms_norm_q8_two_block_kernel<<<dim3(2, rows), kRmsHalfThreads>>>(
+            x, weight, size, eps, out, q8, scales, tile_out);
     } else {
         rms_norm_q8_kernel<<<rows, warp_threads<kRmsMaxThreads>(size)>>>(
             x, weight, size, eps, out, q8, scales, tile_out);
