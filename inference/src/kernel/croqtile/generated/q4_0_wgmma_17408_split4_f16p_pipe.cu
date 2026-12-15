@@ -11,10 +11,9 @@
 // dynamic shared bytes (32 + 127 for four warps). The kernel also carries a
 // three-block launch bound: the natural 185-register form allows two blocks per
 // SM, so the 80 output blocks x 4 splits = 320-block down launch pays two
-// waves; at 168 registers the bound puts it in one wave. The f16 store needs
-// no repair: choreo lowers `mma.store` into the shared f16 tile with its
-// f32->f16 stmatrix form (store_fragment_d_stmatrix_f32_f16). Reapply after
-// regeneration.
+// waves; at 168 registers the bound puts it in one wave. The f16 store keeps
+// choreo's f32->f16 stmatrix lowering, with a local row-padded variant below.
+// Reapply after regeneration.
 // Post-generation repair (shape pin): the arm's 4-way f16-partials route only
 // reaches this artifact through `splits == 4 && in_dim == 17408` at the
 // 128-token tile (`seq == kSplitSeq`, the activation is padded), so K and N are
@@ -33,10 +32,10 @@
 // ideal). One thread per row copying 8-byte atoms halves both the requests and
 // the sectors the stage costs; the 5120 gate/up sibling measured that repair at
 // -26.5% sectors on this same geometry. Rows are 8-byte aligned on both sides
-// (gmem row stride 9792 and stage base 72; shared slot stride 4608 and row 72),
-// and the elem_less predicate still trims the M tail, so the zero-fill and the
-// staged bytes are unchanged and the f16 partials stay bitwise. The lane
-// mapping below supersedes the one-thread-per-row form this entry landed.
+// (gmem row stride 9792 and stage base 72; shared slot stride 5120 and padded
+// row 80), and the elem_less predicate still trims the M tail, so the zero-fill
+// and the staged bytes are unchanged and the f16 partials stay bitwise. The
+// lane mapping below supersedes the one-thread-per-row form this entry landed.
 // Reapply after regeneration.
 // Post-generation repair (coalesced wq stage copy): the one-thread-per-row form
 // above still gave a whole 72-byte row to one lane, so a warp instruction
@@ -47,16 +46,16 @@
 // passes), so nine consecutive lanes cover one row and a warp covers three rows
 // in nine sectors instead of 32; the 5120 gate/up sibling measured this repair
 // at 19.51 -> 14.98 sectors per request and -12.3% duration. Atoms stay 8
-// bytes, the shared layout and the dequant are unchanged, and every row start
-// stays 8-byte aligned (gmem row stride 9792 and stage offset 72, shared slot
-// stride 4608 and row 72), so the f16 partials stay bitwise. Unlike the sibling
-// this arm carries an M tail, so the rows bound is predicated per atom rather
-// than folded away. Reapply after regeneration.
+// bytes, the shared layout is padded (see the row-padding entry below), and
+// every row start stays 8-byte aligned (gmem row stride 9792 and stage offset
+// 72, shared slot stride 5120 and row 80), so the f16 partials stay bitwise.
+// Unlike the sibling this arm carries an M tail, so the rows bound is predicated
+// per atom rather than folded away. Reapply after regeneration.
 // Post-generation repair (stage-sourced scale): the emitted dequant reads each
 // 32-value block's f16 scale from the global wd view (six sites, one per
 // fragment apply). The same 18-byte block is already copied into wq_s by the
 // cp.async stage (2 B scale + 16 B qs), so the repair reads the scale at the
-// head of the staged block the qs byte next to it uses: stage*4608 + i*72 +
+// head of the staged block the qs byte next to it uses: stage*5120 + i*80 +
 // (j/32)*18, +36 for the second half. Same bits and same multiply order, so
 // the f16 partials stay bitwise. Reapply after regeneration.
 // Post-generation repair (magic-bias pair decode): each apply site walks its
@@ -70,11 +69,24 @@
 // Reapply after regeneration.
 // Post-generation repair (three-slot prefetch): the pipelined body is rewritten
 // by hand, as in the 5120 split2 f16p artifact. Chunk c (16 KB activation)
-// lives in slot c % 3 and stage s (4608 B wq) in slot s % 3, with copies
+// lives in slot c % 3 and stage s (5120 B padded wq) in slot s % 3, with copies
 // issued two chunks ahead and one cp.async group per step, so choreo futures
 // and the future_ring init are dropped for this artifact. Static smem is
-// 62976 B, the same layout as the 5120 arm; the dequant and WGMMA arithmetic
-// are unchanged, so the f16 partials stay bitwise. Reapply after regeneration.
+// 64512 B, the same padded layout as the 5120 arm; the dequant and WGMMA
+// arithmetic are unchanged, so the f16 partials stay bitwise. Reapply after
+// regeneration.
+// Post-generation repair (bank-conflict row padding): the wq stage rows are
+// padded from 72 to 80 bytes (slots 4608 -> 5120 B) so the dequant's 16-bit qs
+// loads and the 8-byte cp.async stage copies spread across disjoint shared
+// banks, and the f16 output tile uses a 136-f16 (272 B) row stride so the
+// stmatrix epilogue loses its 32-way bank conflict (17,408 B at anon_18 + 0,
+// reusing the activation arena). The local
+// store_fragment_d_stmatrix_f32_f16_strided_17408 helper matches choreo's
+// f32->f16 stmatrix math with the padded stride, and the shared->global tiled
+// copy reads the same logical [64, 128] layout
+// from the 136-stride tile to the unchanged global [split, row, 128] layout.
+// Global layout, dequant values and arithmetic are untouched, so the f16
+// partials stay bitwise. Reapply after regeneration.
 // Post-generation repair (programmatic dependent launch): chain_wait() is
 // inserted before the kernel's first global access and chain_trigger() after
 // its last partial store, so the arm can launch this row through
@@ -131,6 +143,56 @@ using namespace choreo;
 #define STAGE_K (2 * 64)
 #define STAGE_BYTES (18 * STAGE_K / BK)
 
+// Local f32->f16 stmatrix store with an explicit shared row stride: the output
+// tile is padded to 136 f16 per row so the eight 16-row stmatrix fragments land
+// on disjoint banks. The conversion and register packing match choreo's
+// store_fragment_d_stmatrix_f32_f16; only the row stride changes.
+template <class MMA, int N, int Stride>
+__device__ static inline void store_fragment_d_stmatrix_f32_f16_strided_17408(
+    f16* d_base_ptr, float* const d) {
+  static_assert(N % 16 == 0,
+                "strided stmatrix store requires N divisible by 16");
+  static_assert(Stride >= N, "padded stride must cover the logical columns");
+  int tid = threadIdx.x % 128;
+  int lane = tid % 32;
+  int warp = tid / 32;
+  uint32_t d_base_addr =
+      static_cast<uint32_t>(__cvta_generic_to_shared(d_base_ptr));
+  constexpr int w_iters = N / 16;
+  constexpr uint32_t kStepBytes = static_cast<uint32_t>(16 * sizeof(f16));
+  uint32_t lane_offset =
+      static_cast<uint32_t>((lane % 8) * Stride + (lane / 16) * Stride * 8 +
+                            (lane & 8));
+  uint32_t addr = d_base_addr +
+                  static_cast<uint32_t>((warp * 16 * Stride) * sizeof(f16)) +
+                  lane_offset * sizeof(f16);
+#pragma unroll
+  for (int w = 0; w < w_iters; ++w) {
+    int base = w * 8;
+    f16 v0 = utils::from_f32<f16>(d[base + 0]);
+    f16 v1 = utils::from_f32<f16>(d[base + 1]);
+    f16 v2 = utils::from_f32<f16>(d[base + 2]);
+    f16 v3 = utils::from_f32<f16>(d[base + 3]);
+    f16 v4 = utils::from_f32<f16>(d[base + 4]);
+    f16 v5 = utils::from_f32<f16>(d[base + 5]);
+    f16 v6 = utils::from_f32<f16>(d[base + 6]);
+    f16 v7 = utils::from_f32<f16>(d[base + 7]);
+    uint32_t r0 = static_cast<uint32_t>(bitcast_uint(v0)) |
+                  (static_cast<uint32_t>(bitcast_uint(v1)) << 16);
+    uint32_t r1 = static_cast<uint32_t>(bitcast_uint(v4)) |
+                  (static_cast<uint32_t>(bitcast_uint(v5)) << 16);
+    uint32_t r2 = static_cast<uint32_t>(bitcast_uint(v2)) |
+                  (static_cast<uint32_t>(bitcast_uint(v3)) << 16);
+    uint32_t r3 = static_cast<uint32_t>(bitcast_uint(v6)) |
+                  (static_cast<uint32_t>(bitcast_uint(v7)) << 16);
+    asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], "
+                 "{%1, %2, %3, %4};\n"
+                 :
+                 : "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3));
+    addr += kStepBytes;
+  }
+}
+
 __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_17408_split4_f16p_pipe(unsigned char * wq, f16 * wd, f16 * act, f16 * output, unsigned /*K*/, unsigned M, unsigned /*N*/) {
   instinct::kernel::cuda::chain_wait();
   // Post-generation repair (shape pin): the 4-way f16-partials route only
@@ -142,8 +204,8 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_17408_split
   constexpr unsigned N = 128;
   { // parallel-by: q4_0_wgmma_17408_split4_f16p_pipe.co:38.12
   // Chunk c (one 64-K activation tile, 16 KB) lives in slot c % 3 and stage s
-  // (two chunks, one 4608 B wq slot) in slot s % 3: 3 x (16384 + 4608) B.
-  __shared__ alignas(1024) unsigned char anon_18[62976];
+  // (two chunks, one 5120 B padded wq slot) in slot s % 3: 3 x (16384 + 5120) B.
+  __shared__ alignas(1024) unsigned char anon_18[64512];
   unsigned char* wq_s = (unsigned char*)(anon_18 + 49152);
   float acc[64];
   float __frag_init_val0 = 0.000000f;
@@ -169,7 +231,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_17408_split
         constexpr int kPasses = (kSlots + kThreads - 1) / kThreads;
         const unsigned char* gsrc =
             (unsigned char*)wq + (blockIdx.x * 626688 + (base + s) * 72);
-        unsigned char* sdst = wq_s + (s % 3) * 4608;
+        unsigned char* sdst = wq_s + (s % 3) * 5120;
         for (int pass = 0; pass < kPasses; ++pass) {
           const int slot = pass * kThreads + static_cast<int>(threadIdx.x);
           if (slot < kSlots) {
@@ -177,7 +239,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_17408_split
             const int atom = slot - row * kAtomsPerRow;
             cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint64_t, cute::uint64_t>::copy(
                 *reinterpret_cast<const cute::uint64_t*>(gsrc + row * 9792 + atom * 8),
-                *reinterpret_cast<cute::uint64_t*>(sdst + row * 72 + atom * 8),
+                *reinterpret_cast<cute::uint64_t*>(sdst + row * 80 + atom * 8),
                 row < static_cast<int>(rows));
           }
         }
@@ -203,11 +265,11 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_17408_split
         for (int __r = 0; __r < 32; __r += 2) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          const unsigned __qs = (unsigned)*((const unsigned short*)(wq_s + (s % 3) * 4608 + (__frag_iv_i * 72) + (off + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1))));
+          const unsigned __qs = (unsigned)*((const unsigned short*)(wq_s + (s % 3) * 5120 + (__frag_iv_i * 80) + (off + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1))));
           const unsigned __v = ((__frag_iv_j % 32 < 16) ? __qs : (__qs >> 4)) & 0x0F0Fu;
           const __half2 __p = __halves2half2(__ushort_as_half((unsigned short)((__v & 0xFu) | 0x6400u)), __ushort_as_half((unsigned short)(((__v >> 8) & 0xFu) | 0x6400u)));
           const __half2 __bias = __halves2half2(__ushort_as_half((unsigned short)0x6408u), __ushort_as_half((unsigned short)0x6408u));
-          const f16 __s = *((f16*)(wq_s + (s % 3) * 4608 + (__frag_iv_i * 72) + (off + __frag_iv_j / 32 * 18)));
+          const f16 __s = *((f16*)(wq_s + (s % 3) * 5120 + (__frag_iv_i * 80) + (off + __frag_iv_j / 32 * 18)));
           const __half2 __w = __hmul2(__hsub2(__p, __bias), __halves2half2(__s, __s));
           lhs[__r] = __low2half(__w);
           lhs[__r + 1] = __high2half(__w);
@@ -249,14 +311,11 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_17408_split
     }
   }
   f16* output_s = (f16*)(anon_18 + 0);
-  auto __shape19_output_s = cute::make_shape(cute::Int<64>{}, cute::Int<128>{});
-  auto __stride19_output_s = cute::make_stride(cute::Int<128>{}, cute::Int<1>{});
-  auto __layout19_output_s = cute::make_layout(__shape19_output_s, __stride19_output_s);
-  auto __tensor19_output_s = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)output_s + 0), __layout19_output_s);
-  store_fragment_d_stmatrix_f32_f16<CUTE_WGMMA_M64K16, 128>(__tensor19_output_s, reinterpret_cast<float*>(acc));
+  store_fragment_d_stmatrix_f32_f16_strided_17408<CUTE_WGMMA_M64K16, 128, 136>(
+      output_s, reinterpret_cast<float*>(acc));
   __syncthreads();
   auto __shape20_output_s = cute::make_shape(cute::Int<64>{}, cute::Int<128>{});
-  auto __stride20_output_s = cute::make_stride(cute::Int<128>{}, cute::Int<1>{});
+  auto __stride20_output_s = cute::make_stride(cute::Int<136>{}, cute::Int<1>{});
   auto __layout20_output_s = cute::make_layout(__shape20_output_s, __stride20_output_s);
   auto __tensor20_output_s = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)output_s + 0), __layout20_output_s);
   auto __shape21_output = cute::make_shape(cute::Int<64>{}, cute::Int<128>{});
