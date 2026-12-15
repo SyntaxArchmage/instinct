@@ -25,9 +25,9 @@ constexpr float kLog2E = 1.4426950408889634f;
 constexpr int kSplitWarpsPerBlock = 3;
 // Warps per (sequence, head) in the combine: each owns a contiguous slice of the
 // split range, so the combine's serial chain is that much shorter and the
-// one-block-per-head grid puts more warps on each active SM (sixteen warps give
-// each one 8 splits of the 27B's 128-split head).
-constexpr int kCombineWarps = 16;
+// one-block-per-head grid puts more warps on each active SM (32 warps fill the
+// 1024-thread block and give each one 4 splits of the 27B's 128-split head).
+constexpr int kCombineWarps = 32;
 constexpr int split_block_count(int warps) {
     return (warps + kSplitWarpsPerBlock - 1) / kSplitWarpsPerBlock;
 }
@@ -965,9 +965,13 @@ __device__ __forceinline__ void attend_split_heads(
 // warp had. The max is merged through shared memory (max is exact and
 // order-insensitive), each warp accumulates its slice in the existing per-split
 // order with one split of load lookahead, and the slices are folded in warp
-// order. Every caller runs this same kernel on both sides of a bitwise
-// comparison, so the fold is a fixed function of the partials; the CPU
-// reference split checks are tolerance-based and cover the regrouping.
+// order. The fold maps one output dimension to each of the first kHeadDim
+// threads, so all dimensions fold in parallel across warps instead of one warp
+// serializing Values dimensions per lane, while every dimension still adds the
+// quarters in the same 0..kCombineWarps-1 order. Every caller runs this same
+// kernel on both sides of a bitwise comparison, so the fold is a fixed function
+// of the partials; the CPU reference split checks are tolerance-based and cover
+// the regrouping.
 template <int Values>
 __device__ __forceinline__ void combine_split_head(
     const float* __restrict__ partials, int head, int heads, int splits,
@@ -1042,23 +1046,23 @@ __device__ __forceinline__ void combine_split_head(
         quarter_values[warp][lane + 32 * i] = acc[i];
     }
     __syncthreads();
-    if (warp != 0) return;
     // Fold the quarters in warp order, so the result is a fixed function of the
-    // partials rather than of the block's scheduling.
-    float total = quarter_sum[0];
-#pragma unroll
-    for (int quarter = 1; quarter < kCombineWarps; ++quarter) {
-        total += quarter_sum[quarter];
-    }
-    const float inv_sum = 1.0f / total;
-#pragma unroll
-    for (int i = 0; i < Values; ++i) {
-        float value = quarter_values[0][lane + 32 * i];
+    // partials rather than of the block's scheduling. One thread owns one
+    // output dimension, so the quarter adds of all dimensions run in parallel.
+    const int dimension = static_cast<int>(threadIdx.x);
+    if (dimension < kHeadDim) {
+        float total = quarter_sum[0];
 #pragma unroll
         for (int quarter = 1; quarter < kCombineWarps; ++quarter) {
-            value += quarter_values[quarter][lane + 32 * i];
+            total += quarter_sum[quarter];
         }
-        out[head * kHeadDim + lane + 32 * i] = value * inv_sum;
+        const float inv_sum = 1.0f / total;
+        float value = quarter_values[0][dimension];
+#pragma unroll
+        for (int quarter = 1; quarter < kCombineWarps; ++quarter) {
+            value += quarter_values[quarter][dimension];
+        }
+        out[head * kHeadDim + dimension] = value * inv_sum;
     }
 }
 
