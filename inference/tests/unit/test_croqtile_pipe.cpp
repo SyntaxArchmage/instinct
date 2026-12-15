@@ -101,6 +101,9 @@ constexpr int kPipeRuntimeShared = 1024;
 // The f16-partials gate/up arm's three chunk slots (16 KB each) and three wq
 // stage slots (4608 B each).
 constexpr int kPipeThreeSlotStaticShared = 3 * 128 * 64 * 2 + 3 * 64 * 72;
+// The 5120 split2 f16p arm pads its wq rows to 80 bytes for bank-conflict-free
+// access, so its three wq stage slots are 5120 B each.
+constexpr int kPipePaddedWqStaticShared = 3 * 128 * 64 * 2 + 3 * 64 * 80;
 // The Q4_1 17408 4-way arm stages 80-byte rows (20-byte blocks), so its three
 // wq slots are 5120 B each.
 constexpr int kQ41ThreeSlotStaticShared = 3 * 128 * 64 * 2 + 3 * 64 * 80;
@@ -162,8 +165,9 @@ void check_ring_repair(const char* path, const char* ring_name,
 
 // The f16-partials 5120 gate/up and 17408 down arms keep a three-slot cp.async
 // ring instead of choreo futures: chunk c lives in slot c % 3 (16 KB) and stage
-// s in wq slot s % 3 (4608 B), so the kernel carries no future_ring pointer and
-// no ring init (the entry wrapper still sizes the launch's dynamic pool).
+// s in wq slot s % 3 (4608 B, or 5120 B for the padded 5120 split2 f16p arm),
+// so the kernel carries no future_ring pointer and no ring init (the entry
+// wrapper still sizes the launch's dynamic pool).
 void check_three_slot_arm(const char* path, const char* array_name,
                           int shared_bytes) {
     const std::string source = read_file(path);
@@ -194,7 +198,8 @@ void check_launch_contracts() {
     check_ring_repair(INSTINCT_CROQTILE_5120_B3_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split2_b3",
                       "__q4_0_wgmma_5120_split2_b3_bdims0");
-    check_three_slot_arm(INSTINCT_CROQTILE_5120_F16P_PIPE_SOURCE, "anon_18", 62976);
+    check_three_slot_arm(INSTINCT_CROQTILE_5120_F16P_PIPE_SOURCE, "anon_18",
+                          kPipePaddedWqStaticShared);
     check_ring_repair(INSTINCT_CROQTILE_PAIR8_F16P_PIPE_SOURCE,
                       "q4_0_wgmma_5120_split8_f16p_pipe",
                       "__q4_0_wgmma_5120_split8_f16p_pipe_bdims0");
@@ -524,8 +529,18 @@ void check_launch_contracts() {
     CHECK(f16p_source.find("// Post-generation repair (stage-sourced scale):") !=
           std::string::npos);
     // The three-slot body reads the scale from wq slot s % 3 (the same staged
-    // block), so one slot expression covers every apply site.
-    CHECK(f16p_source.find("(f16*)(wq_s + (s % 3) * 4608") !=
+    // block), so one slot expression covers every apply site. The bank-conflict
+    // repair pads wq rows to 80 bytes (5120 B slots) and the f16 output tile to
+    // a 136-f16 row stride (272 B); the local strided stmatrix helper and the
+    // 136-stride tiled copy layout keep the global [split, row, 128] layout.
+    CHECK(f16p_source.find("(f16*)(wq_s + (s % 3) * 5120") !=
+          std::string::npos);
+    CHECK(f16p_source.find("(__frag_iv_i * 80)") != std::string::npos);
+    CHECK(f16p_source.find("store_fragment_d_stmatrix_f32_f16_strided<"
+                           "CUTE_WGMMA_M64K16, 128, 136>") != std::string::npos);
+    CHECK(f16p_source.find("cute::make_stride(cute::Int<136>{}, cute::Int<1>{})") !=
+          std::string::npos);
+    CHECK(f16p_source.find("// Post-generation repair (bank-conflict row padding):") !=
           std::string::npos);
     CHECK(f16p_source.find("(f16*)wd") == std::string::npos);
     // The constant-true copies: the artifact is launched only where out_dim is
@@ -885,9 +900,9 @@ void check_attributes() {
                 f16p_pipe.sharedSizeBytes,
                 f16p_pipe.maxDynamicSharedSizeBytes, f16p_pipe.numRegs,
                 f16p_pipe.maxThreadsPerBlock);
-    CHECK(f16p_pipe.sharedSizeBytes >= kPipeThreeSlotStaticShared);
+    CHECK(f16p_pipe.sharedSizeBytes >= kPipePaddedWqStaticShared);
     CHECK(f16p_pipe.sharedSizeBytes <=
-          kPipeThreeSlotStaticShared + kPipeRuntimeShared);
+          kPipePaddedWqStaticShared + kPipeRuntimeShared);
     CHECK(f16p_pipe.maxThreadsPerBlock >= kThreads);
     // The three-slot body declares no dynamic pool; the launch's ring-sized
     // bytes are reserved but unused by this kernel.
