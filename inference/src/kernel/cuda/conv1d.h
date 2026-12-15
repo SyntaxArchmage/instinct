@@ -42,6 +42,29 @@ Status conv1d_silu_l2(const float* input, float* window, const float* kernel,
                       int channels, int kernel_size, int past, float* out,
                       int groups, int dim, float eps);
 
+// Prefill-width fused prologue: one launch replaces conv1d_silu followed by
+// l2_normalize_heads for a multi-token row at a supported shape: a 2..4 tap
+// stencil, a channel count that is a multiple of dim == kConv1dL2HeadDim, groups
+// > 0 and groups * dim <= channels. One 128-lane head row per block is computed
+// over 64-token tiles; the q/k head blocks normalize in registers with the same
+// per-head reduction order as the 128-thread l2_normalize_heads block and the
+// rows past the normalized groups stay raw. Out and the ring window are bitwise
+// with the two-launch sequence
+//   conv1d_silu(input, window, kernel, tokens, channels, kernel_size, past, out)
+//   l2_normalize_heads(out, tokens, groups, dim, channels, eps).
+constexpr bool conv1d_silu_l2_prefill_supported(int channels, int kernel_size,
+                                                int groups, int dim) {
+    return channels > 0 && channels % kConv1dL2HeadDim == 0 &&
+           kernel_size >= 2 && kernel_size <= 4 && dim == kConv1dL2HeadDim &&
+           groups > 0 &&
+           static_cast<long long>(groups) * dim <=
+               static_cast<long long>(channels);
+}
+Status conv1d_silu_l2_prefill(const float* input, float* window,
+                              const float* kernel, int tokens, int channels,
+                              int kernel_size, int past, float* out, int groups,
+                              int dim, float eps);
+
 // Group variant: one window/past per sequence, input/out are
 // [batch, tokens, channels]. Each sequence's ring is independent; the kernel
 // launches all sequences in one grid.

@@ -217,22 +217,33 @@ kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
 
     kc::DeferSync defer;
     // Rows are [Q | K | V]; Q and K are contiguous head groups. The decode
-    // width runs the conv and that head normalization in one launch (the pair's
-    // bitwise drop-in); every other width keeps the two launches.
+    // width and the deployed prefill shape run the conv and that head
+    // normalization in one launch (the pair's bitwise drop-in); every other
+    // width keeps the two launches.
     const float* conv1d = static_cast<const float*>(weights.conv1d.data());
+    const int qk_heads = 2 * dims.n_k_heads;
+    const int normalized = qk_heads * dims.head_k_dim;
     kc::Status status;
     if (seq == 1 &&
         kc::conv1d_silu_l2_supported(dims.conv_channels, dims.conv_kernel,
-                                     2 * dims.n_k_heads, dims.head_k_dim)) {
+                                     qk_heads, dims.head_k_dim)) {
         status = kc::conv1d_silu_l2(qkv, window, conv1d, dims.conv_channels,
-                                    dims.conv_kernel, past, convolved,
-                                    2 * dims.n_k_heads, dims.head_k_dim,
-                                    config.rms_epsilon);
+                                    dims.conv_kernel, past, convolved, qk_heads,
+                                    dims.head_k_dim, config.rms_epsilon);
+    } else if (seq > 1 && dims.conv_channels == 10240 &&
+               dims.conv_kernel == 4 && dims.head_k_dim == kc::kConv1dL2HeadDim &&
+               normalized == 4096 &&
+               kc::conv1d_silu_l2_prefill_supported(
+                   dims.conv_channels, dims.conv_kernel, qk_heads,
+                   dims.head_k_dim)) {
+        status = kc::conv1d_silu_l2_prefill(
+            qkv, window, conv1d, seq, dims.conv_channels, dims.conv_kernel, past,
+            convolved, qk_heads, dims.head_k_dim, config.rms_epsilon);
     } else {
         status = kc::conv1d_silu(qkv, window, conv1d, seq, dims.conv_channels,
                                  dims.conv_kernel, past, convolved);
         if (status == kc::Status::Ok) {
-            status = kc::l2_normalize_heads(convolved, seq, 2 * dims.n_k_heads,
+            status = kc::l2_normalize_heads(convolved, seq, qk_heads,
                                             dims.head_k_dim, dims.conv_channels,
                                             config.rms_epsilon);
         }

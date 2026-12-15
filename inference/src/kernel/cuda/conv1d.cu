@@ -459,6 +459,184 @@ __global__ void conv1d_quad_l2_kernel(const float* __restrict__ input,
     chain_trigger();
 }
 
+// Prefill-width fused GDN prologue: one block owns one 128-channel head row
+// (32 channel lanes x 4 channels) over a 64-token tile. Each warp is one token
+// lane (blockDim.x == 32), so the per-head l2 reduction replays the 128-thread
+// l2_normalize_heads block_sum order through a per-warp 128-float shared row:
+// four 32-value warp sums, then one warp_sum over lanes 0..3.
+constexpr int kConvL2PrefillChannelLanes = kConv1dL2HeadDim / 4;
+constexpr int kConvL2PrefillTokenLanes = kConvMaxTokenLanes;
+static_assert(kConvL2PrefillChannelLanes * 4 == kConv1dL2HeadDim,
+              "one channel lane covers four head values");
+static_assert(kConvL2PrefillChannelLanes == 32,
+              "one token lane must be one warp");
+
+__device__ __forceinline__ void conv1d_l2_prefill_store(
+    float4 result, float* scratch, int lane, bool normalize, float eps,
+    float* destination) {
+    if (!normalize) {
+        *reinterpret_cast<float4*>(destination) = result;
+        return;
+    }
+    *reinterpret_cast<float4*>(scratch + 4 * lane) = result;
+    __syncwarp();
+    const float v0 = scratch[lane];
+    const float v1 = scratch[lane + 32];
+    const float v2 = scratch[lane + 64];
+    const float v3 = scratch[lane + 96];
+    const float s0 = warp_sum(v0 * v0);
+    const float s1 = warp_sum(v1 * v1);
+    const float s2 = warp_sum(v2 * v2);
+    const float s3 = warp_sum(v3 * v3);
+    const float partial = lane == 0   ? s0
+                          : lane == 1 ? s1
+                          : lane == 2 ? s2
+                          : lane == 3 ? s3
+                                      : 0.0f;
+    const float total = warp_sum(partial);
+    const float inv = rsqrtf(total + eps);
+    *reinterpret_cast<float4*>(destination) = {
+        result.x * inv, result.y * inv, result.z * inv, result.w * inv};
+}
+
+template <int Taps>
+__global__ void conv1d_quad_l2_prefill_kernel(
+    const float* __restrict__ input, float* __restrict__ window,
+    const float* __restrict__ kernel, int tokens, int channels, int past,
+    float* __restrict__ out, int normalized, float eps) {
+    chain_wait();
+    const int tile_begin = static_cast<int>(blockIdx.z) * kConvQuadTileTokens;
+    const int tile_end = min(tile_begin + kConvQuadTileTokens, tokens);
+    __shared__ __align__(16) float staged[kConvQuadStageRows]
+                                         [4 * kConvL2PrefillChannelLanes];
+    __shared__ __align__(16) float staged_taps[4 * kConvL2PrefillChannelLanes * 4];
+    __shared__ __align__(16) float l2_scratch[kConvL2PrefillTokenLanes]
+                                              [kConv1dL2HeadDim];
+    const int lane = static_cast<int>(threadIdx.x);
+    const int token_lane = static_cast<int>(threadIdx.y);
+    const int token_lanes = static_cast<int>(blockDim.y);
+    const int block_channel = 4 * static_cast<int>(blockIdx.x * blockDim.x);
+    const int channel = block_channel + 4 * lane;
+    const bool normalize = block_channel < normalized;
+    const bool staged_tile = tile_end - tile_begin == kConvQuadTileTokens;
+    if (staged_tile) {
+        constexpr int kStageRows = kConvQuadTileTokens + Taps - 1;
+        for (int r = token_lane; r < kStageRows; r += token_lanes) {
+            const int index = tile_begin + 1 - Taps + r;
+            const std::size_t row =
+                index >= 0 ? static_cast<std::size_t>(index)
+                           : static_cast<std::size_t>(
+                                 (past + index + Taps) % Taps);
+            const float* source =
+                (index >= 0 ? input : window) + row * channels + channel;
+            *reinterpret_cast<float4*>(&staged[r][4 * lane]) =
+                *reinterpret_cast<const float4*>(source);
+        }
+        if (token_lane == 0) {
+            const float4* source = reinterpret_cast<const float4*>(
+                kernel + static_cast<std::size_t>(channel) * Taps);
+            float4* target =
+                reinterpret_cast<float4*>(&staged_taps[4 * lane * Taps]);
+            for (int q = 0; q < Taps; ++q) {
+                target[q] = source[q];
+            }
+        }
+        __syncthreads();
+        float weight[4][Taps];
+        const float* taps = &staged_taps[4 * lane * Taps];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+#pragma unroll
+            for (int j = 0; j < Taps; ++j) {
+                weight[c][j] = taps[c * Taps + j];
+            }
+        }
+        for (int tt = token_lane; tt < kConvQuadTileTokens; tt += token_lanes) {
+            float sums[4] = {};
+#pragma unroll
+            for (int j = 0; j < Taps; ++j) {
+                const float4 values =
+                    *reinterpret_cast<const float4*>(&staged[tt + j][4 * lane]);
+                const float quad[4] = {values.x, values.y, values.z, values.w};
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    sums[c] += weight[c][j] * quad[c];
+                }
+            }
+            const float4 result = {silu_value(sums[0]), silu_value(sums[1]),
+                                   silu_value(sums[2]), silu_value(sums[3])};
+            conv1d_l2_prefill_store(
+                result, &l2_scratch[token_lane][0], lane, normalize, eps,
+                out + static_cast<std::size_t>(tile_begin + tt) * channels +
+                    channel);
+        }
+    } else {
+        float weight[4][Taps];
+        const float* taps = kernel + static_cast<std::size_t>(channel) * Taps;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+#pragma unroll
+            for (int j = 0; j < Taps; ++j) {
+                weight[c][j] = taps[c * Taps + j];
+            }
+        }
+        for (int t = tile_begin + token_lane; t < tile_end; t += token_lanes) {
+            float sums[4] = {};
+            if (t + 1 >= Taps) {
+                const float* source =
+                    input + static_cast<std::size_t>(t + 1 - Taps) * channels +
+                    channel;
+#pragma unroll
+                for (int j = 0; j < Taps; ++j) {
+                    const float4 values = *reinterpret_cast<const float4*>(
+                        source + static_cast<std::size_t>(j) * channels);
+                    const float quad[4] = {values.x, values.y, values.z, values.w};
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        sums[c] += weight[c][j] * quad[c];
+                    }
+                }
+            } else {
+                int tap = (past + t) % Taps + 1;
+                if (tap == Taps) tap = 0;
+#pragma unroll
+                for (int j = 0; j < Taps; ++j) {
+                    const int index = t + 1 + j - Taps;
+                    const float* row =
+                        index >= 0
+                            ? input + static_cast<std::size_t>(index) * channels
+                            : window + static_cast<std::size_t>(tap) * channels;
+                    const float4 values =
+                        *reinterpret_cast<const float4*>(row + channel);
+                    const float quad[4] = {values.x, values.y, values.z, values.w};
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        sums[c] += weight[c][j] * quad[c];
+                    }
+                    if (++tap == Taps) tap = 0;
+                }
+            }
+            const float4 result = {silu_value(sums[0]), silu_value(sums[1]),
+                                   silu_value(sums[2]), silu_value(sums[3])};
+            conv1d_l2_prefill_store(
+                result, &l2_scratch[token_lane][0], lane, normalize, eps,
+                out + static_cast<std::size_t>(t) * channels + channel);
+        }
+    }
+    __syncthreads();
+    if (blockIdx.z == 0) {
+        const int first = tokens > Taps ? tokens - Taps : 0;
+        for (int s = first + token_lane; s < tokens; s += token_lanes) {
+            const int row = (past + s) % Taps;
+            *reinterpret_cast<float4*>(
+                window + static_cast<std::size_t>(row) * channels + channel) =
+                *reinterpret_cast<const float4*>(
+                    input + static_cast<std::size_t>(s) * channels + channel);
+        }
+    }
+    chain_trigger();
+}
+
 // Channels one channel lane of the quad stencil covers: four. The block's
 // channel span is that times the lane count, which is chosen by the call width.
 constexpr int kConvQuadChannelsPerLane = 4;
@@ -576,6 +754,38 @@ Status conv1d_silu_l2(const float* input, float* window, const float* kernel,
             launch_chain(true, dim3(kConvL2ChannelLanes),
                          conv1d_quad_l2_kernel<decltype(taps)::value>,
                          dim3(blocks), input, window, kernel, channels, past, out,
+                         normalized, eps);
+        },
+        channels, kernel_size);
+    if (!quad) return Status::Unsupported;
+    return finish_launch();
+}
+
+Status conv1d_silu_l2_prefill(const float* input, float* window,
+                              const float* kernel, int tokens, int channels,
+                              int kernel_size, int past, float* out, int groups,
+                              int dim, float eps) {
+    if (input == nullptr || window == nullptr || kernel == nullptr ||
+        out == nullptr || tokens <= 0 || channels <= 0 || kernel_size <= 0 ||
+        past < 0) {
+        return Status::Error;
+    }
+    if (!conv1d_silu_l2_prefill_supported(channels, kernel_size, groups, dim)) {
+        return Status::Unsupported;
+    }
+    const int normalized = groups * dim;
+    const int token_tiles =
+        (tokens + kConvQuadTileTokens - 1) / kConvQuadTileTokens;
+    const unsigned channel_blocks =
+        static_cast<unsigned>(channels / kConv1dL2HeadDim);
+    const dim3 block(kConvL2PrefillChannelLanes, kConvL2PrefillTokenLanes);
+    const bool quad = dispatch_conv1d_quad(
+        [&](auto taps) {
+            launch_chain(true, block,
+                         conv1d_quad_l2_prefill_kernel<decltype(taps)::value>,
+                         dim3(channel_blocks, 1,
+                              static_cast<unsigned>(token_tiles)),
+                         input, window, kernel, tokens, channels, past, out,
                          normalized, eps);
         },
         channels, kernel_size);
