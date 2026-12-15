@@ -34,7 +34,8 @@ constexpr int kBlocksPerSmDecode = 5;
 // by pointer, so it fits the 40-register budget of six blocks per SM and its
 // 640-block 5120-row grids stay in one wave. The fused GDN pair_narrow launch
 // also pins this bound: its Q4_0 rows are the same decode body and its narrow
-// F32 leg is rolled to fit the 42-register budget.
+// F32 leg is rolled to fit the 42-register budget. The one-token Q6_K lm_head
+// tile pins it too, keeping two units in flight to fit the same budget.
 constexpr int kBlocksPerSmQ4Decode = 6;
 // The fused gate/up tile walks its four row bases by pointer, so its loop fits
 // the 42-register budget of six blocks per SM, one more than the single-row dp4a
@@ -766,16 +767,20 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
 // Prefill tiles process four output rows per warp (Rows=4): the x loads are
 // then amortized over 4 * Tokens FMAs instead of Tokens, which is worth ~2.8x
 // on the 27B prefill shapes. That costs 128 registers, so those tiles run two
-// blocks per SM; decode tiles (Tokens=1) keep one row per warp and five blocks
-// per SM, where the kernel is weight-bandwidth bound and occupancy matters more
-// than x reuse. The epilogue is a runtime value applied once per value by the
-// lane that owns it in the cooperative store, outside the accumulation loop.
-// Register budget per launch shape: full tiles take 4 blocks/SM, tails keep
-// 5, and row-tiled prefill tiles take 2.
+// blocks per SM; decode tiles (Tokens=1) keep one row per warp, where the
+// kernel is weight-bandwidth bound and occupancy matters more than x reuse.
+// The one-token Q6_K tile rolls its unit loop to two iterations so it runs six
+// blocks per SM, while the other decode tails keep five blocks per SM. The
+// epilogue is a runtime value applied once per value by the lane that owns it
+// in the cooperative store, outside the accumulation loop. Register budget per
+// launch shape: full tiles take 4 blocks/SM, one-token Q6_K takes 6, other
+// tails keep 5, and row-tiled prefill tiles take 2.
 template <typename Unit, int Tokens, int Rows>
 constexpr int warp_blocks_per_sm() {
     if constexpr (Rows > 1) return kBlocksPerSmRows;
     if constexpr (Tokens == kTokensPerWarp) return kBlocksPerSm;
+    if constexpr (std::is_same_v<Unit, Q6_KBlock> && Tokens == 1)
+        return kBlocksPerSmQ4Decode;
     return kBlocksPerSmDecode;
 }
 
@@ -811,7 +816,10 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
         const Q6_KBlock::DecodeLane lane = Q6_KBlock::decode_lane(tile.lane);
         const float* x_lane =
             x + static_cast<std::size_t>(tile.first) * in_dim + 4 * tile.lane;
-#pragma unroll(Tokens == 1 ? 4 : 1)
+        // The one-token tile keeps two units in flight: four hold enough
+        // registers live to cap the kernel at five blocks per SM, while two
+        // fit the 42-register budget of six blocks without spilling.
+#pragma unroll(Tokens == 1 ? 2 : 1)
         for (int b = 0; b < units; ++b) {
             const float d = load_f16(unit + 208);
 #pragma unroll
