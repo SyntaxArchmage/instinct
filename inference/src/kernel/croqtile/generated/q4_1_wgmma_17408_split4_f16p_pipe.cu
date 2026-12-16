@@ -11,9 +11,12 @@
 // dynamic shared bytes (32 + 127 for four warps). The kernel also carries a
 // three-block launch bound: the natural register count allows two blocks per
 // SM, so the 320-block split4 launch pays two waves; at 168 registers the
-// bound puts it in one wave. The f16 partials need no store repair: choreo
-// lowers `mma.store` into the shared f16 tile with its f32->f16 stmatrix form
-// (store_fragment_d_stmatrix_f32_f16). Reapply after regeneration.
+// bound puts it in one wave. The f16 output tile uses a 136-f16 (272 B) row
+// stride through the local store_fragment_d_stmatrix_f32_f16_strided_q4_1_17408 helper so the stmatrix epilogue loses
+// its 8-way bank conflict (17,408 B at anon_18 + 0, reusing the activation
+// arena), and the shared->global tiled copy reads the same logical [64, 128]
+// layout from the 136-stride tile. Global layout, arithmetic and partials are
+// unchanged. Reapply after regeneration.
 // Post-generation repair (shape pin): the arm's 4-way f16-partials route only
 // reaches this artifact at in_dim 17408 and the 128-token tile (seq ==
 // kSplitSeq, the activation is padded), and the Q4_1 arm requires
@@ -119,6 +122,56 @@ using namespace choreo;
 #define S10 (GK * 10 / BK)
 #define STAGE_K (2 * 64)
 #define STAGE_BYTES (20 * STAGE_K / BK)
+
+// Local f32->f16 stmatrix store with an explicit shared row stride: the output
+// tile is padded to 136 f16 per row so the eight 16-row stmatrix fragments land
+// on disjoint banks. The conversion and register packing match choreo's
+// store_fragment_d_stmatrix_f32_f16; only the row stride changes.
+template <class MMA, int N, int Stride>
+__device__ static inline void store_fragment_d_stmatrix_f32_f16_strided_q4_1_17408(
+    f16* d_base_ptr, float* const d) {
+  static_assert(N % 16 == 0,
+                "strided stmatrix store requires N divisible by 16");
+  static_assert(Stride >= N, "padded stride must cover the logical columns");
+  int tid = threadIdx.x % 128;
+  int lane = tid % 32;
+  int warp = tid / 32;
+  uint32_t d_base_addr =
+      static_cast<uint32_t>(__cvta_generic_to_shared(d_base_ptr));
+  constexpr int w_iters = N / 16;
+  constexpr uint32_t kStepBytes = static_cast<uint32_t>(16 * sizeof(f16));
+  uint32_t lane_offset =
+      static_cast<uint32_t>((lane % 8) * Stride + (lane / 16) * Stride * 8 +
+                            (lane & 8));
+  uint32_t addr = d_base_addr +
+                  static_cast<uint32_t>((warp * 16 * Stride) * sizeof(f16)) +
+                  lane_offset * sizeof(f16);
+#pragma unroll
+  for (int w = 0; w < w_iters; ++w) {
+    int base = w * 8;
+    f16 v0 = utils::from_f32<f16>(d[base + 0]);
+    f16 v1 = utils::from_f32<f16>(d[base + 1]);
+    f16 v2 = utils::from_f32<f16>(d[base + 2]);
+    f16 v3 = utils::from_f32<f16>(d[base + 3]);
+    f16 v4 = utils::from_f32<f16>(d[base + 4]);
+    f16 v5 = utils::from_f32<f16>(d[base + 5]);
+    f16 v6 = utils::from_f32<f16>(d[base + 6]);
+    f16 v7 = utils::from_f32<f16>(d[base + 7]);
+    uint32_t r0 = static_cast<uint32_t>(bitcast_uint(v0)) |
+                  (static_cast<uint32_t>(bitcast_uint(v1)) << 16);
+    uint32_t r1 = static_cast<uint32_t>(bitcast_uint(v4)) |
+                  (static_cast<uint32_t>(bitcast_uint(v5)) << 16);
+    uint32_t r2 = static_cast<uint32_t>(bitcast_uint(v2)) |
+                  (static_cast<uint32_t>(bitcast_uint(v3)) << 16);
+    uint32_t r3 = static_cast<uint32_t>(bitcast_uint(v6)) |
+                  (static_cast<uint32_t>(bitcast_uint(v7)) << 16);
+    asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], "
+                 "{%1, %2, %3, %4};\n"
+                 :
+                 : "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3));
+    addr += kStepBytes;
+  }
+}
 
 __global__ void __launch_bounds__(128, 3) __choreo_device_q4_1_wgmma_17408_split4_f16p_pipe(unsigned char * wq, f16 * wd, f16 * wm, f16 * act, f16 * output, unsigned /*K*/, unsigned M, unsigned /*N*/) {
   instinct::kernel::cuda::chain_wait();
@@ -227,14 +280,11 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_1_wgmma_17408_split
     }
   }
   f16* output_s = (f16*)(anon_18 + 0);
-  auto __shape19_output_s = cute::make_shape(cute::Int<64>{}, cute::Int<128>{});
-  auto __stride19_output_s = cute::make_stride(cute::Int<128>{}, cute::Int<1>{});
-  auto __layout19_output_s = cute::make_layout(__shape19_output_s, __stride19_output_s);
-  auto __tensor19_output_s = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)output_s + 0), __layout19_output_s);
-  store_fragment_d_stmatrix_f32_f16<CUTE_WGMMA_M64K16, 128>(__tensor19_output_s, reinterpret_cast<float*>(acc));
+  store_fragment_d_stmatrix_f32_f16_strided_q4_1_17408<CUTE_WGMMA_M64K16, 128, 136>(
+      output_s, reinterpret_cast<float*>(acc));
   __syncthreads();
   auto __shape20_output_s = cute::make_shape(cute::Int<64>{}, cute::Int<128>{});
-  auto __stride20_output_s = cute::make_stride(cute::Int<128>{}, cute::Int<1>{});
+  auto __stride20_output_s = cute::make_stride(cute::Int<136>{}, cute::Int<1>{});
   auto __layout20_output_s = cute::make_layout(__shape20_output_s, __stride20_output_s);
   auto __tensor20_output_s = cute::make_tensor(cute::make_smem_ptr<f16>((f16*)output_s + 0), __layout20_output_s);
   auto __shape21_output = cute::make_shape(cute::Int<64>{}, cute::Int<128>{});

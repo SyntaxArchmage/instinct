@@ -7,7 +7,8 @@
 // generated/f16_gemm_6144_split4_f16p_pipe.cu: the same 64x128x64 WGMMA per
 // output block, the same 4-way split-K partition (each block_k owns 12 whole
 // 64-K pairs), the same swizzled B128 operand layouts, the same stmatrix f16
-// partial store and the same __launch_bounds__(128, 1).
+// partial store (through a local 136-f16-stride bank-conflict-free helper in
+// the reused activation pool) and the same __launch_bounds__(128, 1).
 //
 // What differs is the weight path. Instead of copying an f16 weight tile out of
 // a per-call staging buffer, the kernel copies one 64-value K tile of a row's
@@ -32,7 +33,10 @@
 // once; three blocks per SM still admit the 320-block launch in one wave. The
 // in-shared fill writes the operand with regular stores, so it is fenced with
 // fence_view_async_shared() before the WGMMA reads it; the activation side
-// keeps cp.async and needs no fence.
+// keeps cp.async and needs no fence. The f16 output tile uses a 136-f16
+// (272 B) row stride (17,408 B at act_s0 + 0) so the stmatrix epilogue loses
+// its 8-way bank conflict; the shared->global copy reads the same logical
+// [64, 128] layout at stride 136 and global partials stay bitwise.
 // linear_arm.cu includes this file and owns the launch.
 
 // Pool layout (all 1024-byte aligned): three 16 KB activation tiles, two 8 KB
@@ -92,6 +96,56 @@ __device__ __forceinline__ unsigned q5k_fold(unsigned ql, unsigned qh,
                                              unsigned high_shift) {
     return ((ql >> nibble_shift) & 0x0F0F0F0Fu) |
            (((qh >> high_shift) & 0x01010101u) << 4);
+}
+
+// Local f32->f16 stmatrix store with an explicit shared row stride: the output
+// tile is padded to 136 f16 per row so the eight 16-row stmatrix fragments land
+// on disjoint banks. The conversion and register packing match choreo's
+// store_fragment_d_stmatrix_f32_f16; only the row stride changes.
+template <class MMA, int N, int Stride>
+__device__ static inline void store_fragment_d_stmatrix_f32_f16_strided_q5k(
+    f16* d_base_ptr, float* const d) {
+  static_assert(N % 16 == 0,
+                "strided stmatrix store requires N divisible by 16");
+  static_assert(Stride >= N, "padded stride must cover the logical columns");
+  int tid = threadIdx.x % 128;
+  int lane = tid % 32;
+  int warp = tid / 32;
+  uint32_t d_base_addr =
+      static_cast<uint32_t>(__cvta_generic_to_shared(d_base_ptr));
+  constexpr int w_iters = N / 16;
+  constexpr uint32_t kStepBytes = static_cast<uint32_t>(16 * sizeof(f16));
+  uint32_t lane_offset =
+      static_cast<uint32_t>((lane % 8) * Stride + (lane / 16) * Stride * 8 +
+                            (lane & 8));
+  uint32_t addr = d_base_addr +
+                  static_cast<uint32_t>((warp * 16 * Stride) * sizeof(f16)) +
+                  lane_offset * sizeof(f16);
+#pragma unroll
+  for (int w = 0; w < w_iters; ++w) {
+    int base = w * 8;
+    f16 v0 = utils::from_f32<f16>(d[base + 0]);
+    f16 v1 = utils::from_f32<f16>(d[base + 1]);
+    f16 v2 = utils::from_f32<f16>(d[base + 2]);
+    f16 v3 = utils::from_f32<f16>(d[base + 3]);
+    f16 v4 = utils::from_f32<f16>(d[base + 4]);
+    f16 v5 = utils::from_f32<f16>(d[base + 5]);
+    f16 v6 = utils::from_f32<f16>(d[base + 6]);
+    f16 v7 = utils::from_f32<f16>(d[base + 7]);
+    uint32_t r0 = static_cast<uint32_t>(bitcast_uint(v0)) |
+                  (static_cast<uint32_t>(bitcast_uint(v1)) << 16);
+    uint32_t r1 = static_cast<uint32_t>(bitcast_uint(v4)) |
+                  (static_cast<uint32_t>(bitcast_uint(v5)) << 16);
+    uint32_t r2 = static_cast<uint32_t>(bitcast_uint(v2)) |
+                  (static_cast<uint32_t>(bitcast_uint(v3)) << 16);
+    uint32_t r3 = static_cast<uint32_t>(bitcast_uint(v6)) |
+                  (static_cast<uint32_t>(bitcast_uint(v7)) << 16);
+    asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], "
+                 "{%1, %2, %3, %4};\n"
+                 :
+                 : "r"(addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3));
+    addr += kStepBytes;
+  }
 }
 
 __global__ __launch_bounds__(128, 1) void
@@ -327,13 +381,8 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
     // f16 partials: the stmatrix lowering lands the accumulator in a [64, 128]
     // shared tile, then 16-byte stores write it to output[block_k, row, col].
     f16* out_s = act_s0;
-    auto out_tile = cute::make_tensor(
-        cute::make_smem_ptr<f16>(out_s),
-        cute::make_layout(cute::make_shape(cute::Int<64>{}, cute::Int<128>{}),
-                          cute::make_stride(cute::Int<128>{},
-                                            cute::Int<1>{})));
-    choreo::store_fragment_d_stmatrix_f32_f16<CUTE_WGMMA_M64K16, 128>(out_tile,
-                                                                     acc);
+    store_fragment_d_stmatrix_f32_f16_strided_q5k<CUTE_WGMMA_M64K16, 128, 136>(
+        out_s, reinterpret_cast<float*>(acc));
     __syncthreads();
     for (int chunk = tid; chunk < 1024; chunk += 128) {
         const int row = chunk >> 4;
@@ -343,6 +392,6 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
                              N +
                          (col_base + col);
         *reinterpret_cast<cute::uint128_t*>(output + dst) =
-            *reinterpret_cast<const cute::uint128_t*>(out_s + row * 128 + col);
+            *reinterpret_cast<const cute::uint128_t*>(out_s + row * 136 + col);
     }
 }
