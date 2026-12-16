@@ -706,8 +706,8 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
         load_span_ptr<Values, kWide>(kp, current_k);
         load_span_ptr<Values, kWide>(vp, current_v);
         // attention_prefill_split_dispatched picks the instantiation: the
-        // 16-split and deeper rungs run the phased walk, the 4-way rung the
-        // single-dispatch one.
+        // routed split rungs take the phased walk, while the single-dispatch
+        // walk remains for callers below the rung's floor.
         if constexpr (DeepWalk) {
             // Three phases over [begin, end): keys j <= base_keys of a full tile
             // are causal-valid for every row, so that range runs the Interior body
