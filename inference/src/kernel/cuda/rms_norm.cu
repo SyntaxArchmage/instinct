@@ -118,6 +118,72 @@ __global__ void rms_norm_silu_mul_q8_kernel(
     chain_trigger();
 }
 
+// Eight independent 128-value rows packed into one 1024-thread block (eight
+// 128-thread groups, four warps each). Each group's warp_sum, four-entry shared
+// publication and final warp_sum replay the exact 128-thread block_sum order
+// above, so the norm scale, f32 rows, f16 tiles and q8 bytes stay bitwise with
+// the one-row kernel. One shared barrier replaces the six barriers that eight
+// one-row blocks would issue (two per row), and the grid shrinks eightfold.
+constexpr int kSiluMulPackedRowSize = 128;
+constexpr int kSiluMulPackedRows = 8;
+static_assert(kSiluMulPackedRowSize * kSiluMulPackedRows == kRmsMaxThreads,
+              "packed producer fills one 1024-thread block");
+__global__ void rms_norm_silu_mul_q8_packed_kernel(
+    const float* x, const float* __restrict__ weight, const float* gate, int size,
+    float eps, float* out, int8_t* __restrict__ q8, float* __restrict__ scales,
+    float2* __restrict__ terms, __half* __restrict__ tile) {
+    chain_wait();
+    const unsigned full_lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned group = warp >> 2;
+    const unsigned warp_in_group = warp & 3u;
+    const int row = static_cast<int>(blockIdx.x) * kSiluMulPackedRows +
+                    static_cast<int>(group);
+    const int lane = static_cast<int>(threadIdx.x & (kSiluMulPackedRowSize - 1));
+    __shared__ float warp_sums[kSiluMulPackedRows][4];
+    const float* row_x = x + static_cast<std::size_t>(row) * size;
+    float* row_out = out + static_cast<std::size_t>(row) * size;
+    const float value = row_x[lane];
+    const float gate_value = silu_value(gate[row * size + lane]);
+    const float partial = warp_sum(value * value);
+    if (full_lane == 0) warp_sums[group][warp_in_group] = partial;
+    __syncthreads();
+    const float total =
+        warp_sum(full_lane < 4u ? warp_sums[group][full_lane] : 0.0f);
+    const float scale =
+        rsqrtf(total / static_cast<float>(size) + eps);
+    const float result = value * scale * weight[lane] * gate_value;
+    row_out[lane] = result;
+    // The row's blocks are its warps in canonical value order, and byte
+    // q8_group_offset(g) + j of a block holds canonical value 4g + j.
+    const int block_lane = lane % kQ8BlockValues;
+    const float qscale = q8_scale(q8_block_max(result));
+    const float inv = q8_inv_scale(qscale);
+    const int8_t quantized = q8_value(result, inv);
+    if (q8 != nullptr) {
+        const std::size_t q8_base = static_cast<std::size_t>(row) * size +
+                                    static_cast<std::size_t>(lane - block_lane);
+        q8[q8_base + q8_group_offset(block_lane >> 2) + (block_lane & 3)] = quantized;
+        int sum = quantized;
+#pragma unroll
+        for (int offset = kQ8BlockValues / 2; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        }
+        if (block_lane == 0) {
+            const int block_index = row * (size / kQ8BlockValues) +
+                                    lane / kQ8BlockValues;
+            scales[block_index] = qscale;
+            terms[block_index] = make_float2(qscale, static_cast<float>(sum));
+        }
+    }
+    if (tile != nullptr) {
+        // The dequantized value the staging pass reconstructs from the q8
+        // bytes, in canonical order.
+        tile[row * size + lane] = q8_dequant_half(quantized, qscale);
+    }
+    chain_trigger();
+}
+
 // Normalizes one 4-value unit by the row scale and emits its f32 values. When
 // the q8 workspace is requested it also quantizes the unit's eight-lane group
 // into the lane-major q8 layout (q8_workspace.cuh) while the f32 row keeps the
@@ -455,9 +521,17 @@ Status rms_norm_silu_mul_f16(const float* x, const float* weight, const float* g
     // The tile-only variant writes no q8 workspace: the same one-value-per-lane
     // launch runs with the workspace outputs disabled, so both f32 and f16
     // bytes stay the q8 fill's (only the workspace stores are skipped).
-    rms_norm_silu_mul_q8_kernel<<<rows, size>>>(
-        x, weight, gate, size, eps, out, nullptr, nullptr, nullptr,
-        static_cast<__half*>(tile));
+    if (size == kSiluMulPackedRowSize && rows >= 1024 &&
+        rows % kSiluMulPackedRows == 0) {
+        rms_norm_silu_mul_q8_packed_kernel<<<rows / kSiluMulPackedRows,
+                                             kRmsMaxThreads>>>(
+            x, weight, gate, size, eps, out, nullptr, nullptr, nullptr,
+            static_cast<__half*>(tile));
+    } else {
+        rms_norm_silu_mul_q8_kernel<<<rows, size>>>(
+            x, weight, gate, size, eps, out, nullptr, nullptr, nullptr,
+            static_cast<__half*>(tile));
+    }
     return finish_launch();
 }
 
