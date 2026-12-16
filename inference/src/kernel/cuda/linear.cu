@@ -1012,7 +1012,11 @@ __device__ __forceinline__ void row_split_block(
     const std::size_t row_bytes = static_cast<std::size_t>(units) * Unit::kBytes;
     const std::uint8_t* row_base =
         weight + static_cast<std::size_t>(row_block) * row_bytes;
-    __shared__ float partial[Rows][kWarps][Tokens];
+    // Warp-major, then token, then row: at each fixed w the result lanes
+    // (result = token * Rows + row) read consecutive entries, so each warp's
+    // access uses distinct banks; the tile size and w summation order stay
+    // unchanged.
+    __shared__ float partial[kWarps][Tokens][Rows];
     float sums[Rows][Tokens] = {};
     // Out_dim=48 leaves each lane group only 2-3 unit iterations; the decode
     // shapes (<=2 tokens) unroll a pair so the loop exposes two rounds of load
@@ -1035,7 +1039,7 @@ __device__ __forceinline__ void row_split_block(
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
             const float total = warp_sum(sums[r][t]);
-            if (lane == 0) partial[r][warp][t] = total;
+            if (lane == 0) partial[warp][t][r] = total;
         }
     }
     __syncthreads();
@@ -1056,7 +1060,7 @@ __device__ __forceinline__ void row_split_block(
             float total = 0.0f;
 #pragma unroll
             for (int w = 0; w < kWarps; ++w) {
-                total += partial[r][w][t];
+                total += partial[w][t][r];
             }
             const std::size_t index =
                 static_cast<std::size_t>(first + t) * out_dim + row;
