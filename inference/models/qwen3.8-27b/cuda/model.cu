@@ -23,11 +23,6 @@ using detail::fail;
 using detail::reject;
 
 namespace {
-// Prompts at least this long get the decode KV headroom at their final chunk;
-// shorter prompts keep the existing growth path so their prefill is unchanged.
-constexpr int kHeadroomMinPrompt = 4096;
-// Tokens of KV capacity reserved past such a prompt for the first decode steps.
-constexpr int kDecodeKvMargin = 64;
 std::optional<DeviceLayerWeights> upload_layer_weights(const Config& config,
                                                        const BlockWeights& block,
                                                        std::string* error) {

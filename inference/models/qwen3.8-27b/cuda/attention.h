@@ -14,6 +14,12 @@
 #include <vector>
 
 namespace instinct::models::qwen38::cuda {
+// Prompts at least this long get the decode KV headroom at their final chunk;
+// shorter prompts keep the existing growth path so their prefill is unchanged.
+constexpr int kHeadroomMinPrompt = 4096;
+// Tokens of KV capacity reserved past such a prompt for the first decode steps.
+constexpr int kDecodeKvMargin = 64;
+
 // Device-resident full-attention weights. wq/wk/wv/wo keep their GGUF types;
 // the three norm vectors are f32.
 struct DeviceAttentionWeights {
@@ -41,6 +47,8 @@ struct DeviceAttentionState {
     bool reserve(int total, int kv_dim, int past);
     // Grows an initialized cache to exactly `tokens` positions, keeping the
     // contents; grow-only, with no doubling. A layer without a cache is a no-op.
+    // Growth that reaches kHeadroomMinPrompt already carries kDecodeKvMargin
+    // from reserve(), so this is a no-op for those prompts' final chunks.
     bool grow_exact(int tokens);
 };
 

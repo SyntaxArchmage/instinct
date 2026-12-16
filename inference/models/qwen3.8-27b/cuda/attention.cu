@@ -154,8 +154,15 @@ bool DeviceAttentionState::grow_exact(int tokens) {
 bool DeviceAttentionState::reserve(int total, int kv_dim, int past) {
     if (total <= 0 || kv_dim <= 0 || past < 0 || past > total) return false;
     if (this->kv_dim == kv_dim && capacity >= total) return true;
-    const int next_capacity =
+    int next_capacity =
         this->kv_dim == kv_dim ? std::max(total, capacity * 2) : total;
+    // Fold the decode margin into the growth that reaches the headroom
+    // threshold, so the final prompt chunk allocates prompt capacity plus
+    // margin and grow_exact becomes a no-op (no post-prompt KV recopy).
+    // Sub-threshold growth keeps its exact capacities and VRAM.
+    if (next_capacity >= kHeadroomMinPrompt) {
+        next_capacity += kDecodeKvMargin;
+    }
     const std::size_t bytes =
         static_cast<std::size_t>(next_capacity) * kv_dim * sizeof(float);
     if (this->kv_dim == kv_dim) {
