@@ -394,6 +394,16 @@ constexpr int kPrefillWarpsPerBlock = 4;
 constexpr int prefill_block_count(int warps) {
     return (warps + kPrefillWarpsPerBlock - 1) / kPrefillWarpsPerBlock;
 }
+// The key-split prefill kernel runs eight-warp blocks: at the 128-register
+// launch bound two blocks/SM hold the same 16 resident warps and wave count as
+// four four-warp blocks, while each block holds eight consecutive tiles of one
+// head-pair group/kv_head at one split and halves the block count. The unsplit
+// tiled and combine kernels keep the four-warp block.
+constexpr int kPrefillSplitWarpsPerBlock = 8;
+constexpr int prefill_split_block_count(int warps) {
+    return (warps + kPrefillSplitWarpsPerBlock - 1) /
+           kPrefillSplitWarpsPerBlock;
+}
 
 // One key's update for a query tile: every row whose causal bound still admits
 // key j runs its own dot-then-update step. Shared by the unsplit tiled kernel
@@ -607,11 +617,12 @@ __global__ void attention_kernel(const float* __restrict__ q,
 // for. Unpinned, the two-key walk below compiles to 135 registers, which drops
 // the SM from four resident blocks to three and turns the rung's exact 8.000
 // waves into 10.667; measured on the deep rows that was +25%, five times the
-// gain the walk is worth. Pinning 128/4 puts both walks back at 128 registers
+// gain the walk is worth. Pinning 128 registers puts both walks back at 128
 // with no spill and the walk regains its ~6%. The pin is therefore part of the
-// change, not a tuning aside.
+// change, not a tuning aside; at the split kernel's eight-warp block,
+// __launch_bounds__(256, 2) keeps the same 128-register cap and 16 warps/SM.
 template <int Values, int Rows, int HeadsPerWarp, bool DeepWalk>
-__launch_bounds__(128, 4)
+__launch_bounds__(256, 2)
 __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
                                                const float* __restrict__ k,
                                                const float* __restrict__ v,
@@ -625,14 +636,13 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
     const int tiles = (q_len + Rows - 1) / Rows;
     const int groups = heads / HeadsPerWarp;
     const long long warp_id =
-        static_cast<long long>(blockIdx.x) * kPrefillWarpsPerBlock + warp;
+        static_cast<long long>(blockIdx.x) * kPrefillSplitWarpsPerBlock + warp;
     if (warp_id >= static_cast<long long>(tiles) * groups * splits) return;
-    // Tile-minor, then group, then split-major: a four-warp block holds four
+    // Tile-minor, then group, then split-major: an eight-warp block holds eight
     // consecutive query tiles of one head group at one split, so its warps serve
-    // the same kv_head and their causal key chunks differ by only the few keys
-    // between adjacent tiles' starts, sharing the K/V cache lines in L1. Split
-    // is the slowest index so one resident wave covers a few whole key chunks,
-    // each re-read by every query tile while it stays in L2.
+    // the same kv_head and share the K/V cache lines in L1. Split is the slowest
+    // index so one resident wave covers a few whole key chunks, each re-read by
+    // every query tile while it stays in L2.
     const int tile = static_cast<int>(warp_id % tiles);
     const long long unit = warp_id / tiles;
     const int group = static_cast<int>(unit % groups);
@@ -662,16 +672,16 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
         }
     }
     // The tile's causal key range [0, last_keys). The split chunk is anchored
-    // to the aligned four-tile block group's maximum last_keys so all four
+    // to the aligned eight-tile block group's maximum last_keys so all eight
     // tile-fastest warps of a block use identical split boundaries; each warp's
     // end still clips at its own last_keys, so [0, last_keys) stays covered in
     // ascending split order and one split stays bitwise with the tiled kernel.
     const int base_keys = kv_len - q_len + first;
     const int last_keys = base_keys + rows;
     const int group_start =
-        (tile / kPrefillWarpsPerBlock) * kPrefillWarpsPerBlock;
+        (tile / kPrefillSplitWarpsPerBlock) * kPrefillSplitWarpsPerBlock;
     const int group_last =
-        min(tiles - 1, group_start + kPrefillWarpsPerBlock - 1);
+        min(tiles - 1, group_start + kPrefillSplitWarpsPerBlock - 1);
     const int group_first = group_last * Rows;
     const int group_rows = min(Rows, q_len - group_first);
     const int group_last_keys = kv_len - q_len + group_first + group_rows;
@@ -1333,11 +1343,11 @@ void launch_attention_prefill_split(const float* q, const float* k, const float*
     // rungs run the phased walk, the measured 4-way rung the single-dispatch one.
     if (attention_prefill_split_dispatched(kv_len)) {
         attention_prefill_split_kernel<Values, kPrefillRows, HeadsPerWarp, true>
-            <<<split_blocks, 32 * kPrefillWarpsPerBlock>>>(
+            <<<split_blocks, 32 * kPrefillSplitWarpsPerBlock>>>(
                 q, k, v, q_len, kv_len, heads, kv_heads, splits, partials);
     } else {
         attention_prefill_split_kernel<Values, kPrefillRows, HeadsPerWarp, false>
-            <<<split_blocks, 32 * kPrefillWarpsPerBlock>>>(
+            <<<split_blocks, 32 * kPrefillSplitWarpsPerBlock>>>(
                 q, k, v, q_len, kv_len, heads, kv_heads, splits, partials);
     }
     if (gate != nullptr && tile != nullptr) {
@@ -1556,7 +1566,7 @@ Status attention_prefill_split(const float* q, const float* k, const float* v,
     }
     kPrefillSplitTierLaunchers[heads_per_warp - 1][values - 1](
         q, k, v, q_len, kv_len, heads, kv_heads, splits, partials, out,
-        prefill_block_count(static_cast<int>(split_warps)),
+        prefill_split_block_count(static_cast<int>(split_warps)),
         prefill_block_count(static_cast<int>(combine_warps)), gate, gate_stride,
         tile);
     return finish_launch();
