@@ -1041,10 +1041,11 @@ __device__ __forceinline__ void attend_split_heads(
 // kernel on both sides of a bitwise comparison, so the fold is a fixed function
 // of the partials; the CPU reference split checks are tolerance-based and cover
 // the regrouping.
-template <int Values>
+template <int Values, bool Gated = false>
 __device__ __forceinline__ void combine_split_head(
     const float* __restrict__ partials, int head, int heads, int splits,
-    float* __restrict__ out) {
+    float* __restrict__ out, const float* __restrict__ gate, int gate_stride,
+    int8_t* __restrict__ q8, float* __restrict__ scales) {
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -1131,8 +1132,31 @@ __device__ __forceinline__ void combine_split_head(
         for (int quarter = 1; quarter < kCombineWarps; ++quarter) {
             value += quarter_values[quarter][dimension];
         }
-        out[head * kHeadDim + dimension] = value * inv_sum;
+        const float raw = value * inv_sum;
+        if constexpr (Gated) {
+            const float result =
+                raw * sigmoid_value(
+                          gate[static_cast<std::size_t>(head) * gate_stride +
+                               dimension]);
+            const std::size_t index =
+                static_cast<std::size_t>(head) * kHeadDim + dimension;
+            out[index] = result;
+            // Threads 0..kHeadDim-1 are full 32-lane warps, so each warp is
+            // exactly one contiguous 32-value q8 block in canonical order.
+            const float qscale = q8_scale(q8_block_max(result));
+            const int8_t quantized =
+                q8_value(result, q8_inv_scale(qscale));
+            q8[index - lane + q8_group_offset(lane >> 2) + (lane & 3)] =
+                quantized;
+            if (lane == 0) scales[index / kQ8BlockValues] = qscale;
+        } else {
+            out[head * kHeadDim + dimension] = raw;
+        }
     }
+    (void)gate;
+    (void)gate_stride;
+    (void)q8;
+    (void)scales;
 }
 
 // Group split-KV decode: one flat grid over all (sequence, warp unit, split)
@@ -1176,17 +1200,18 @@ __global__ void attention_split_batch_kernel(AttentionPointers pointers, int hea
     chain_trigger();
 }
 
-template <int Values>
-__global__ void attention_combine_batch_kernel(AttentionPointers pointers,
-                                               int heads) {
+template <int Values, bool Gated = false>
+__global__ void attention_combine_batch_kernel(
+    AttentionPointers pointers, int heads, const float* __restrict__ gate,
+    int gate_stride, int8_t* __restrict__ q8, float* __restrict__ scales) {
     chain_wait();
     // One block per (sequence, head), kCombineWarps warps splitting the range.
     const int sequence = static_cast<int>(blockIdx.z);
     const int h = static_cast<int>(blockIdx.x);
     if (h >= heads) return;
-    combine_split_head<Values>(pointers.partials[sequence], h, heads,
-                               pointers.splits[sequence],
-                               pointers.out[sequence]);
+    combine_split_head<Values, Gated>(
+        pointers.partials[sequence], h, heads, pointers.splits[sequence],
+        pointers.out[sequence], gate, gate_stride, q8, scales);
     chain_trigger();
 }
 
@@ -1339,21 +1364,32 @@ constexpr AttentionBatchLauncher kBatchLaunchers[] = {
     launch_attention_batch<7>, launch_attention_batch<8>,
 };
 
-using SplitBatchLauncher = void (*)(AttentionPointers, int, int, int, int, int, int);
+using SplitBatchLauncher = void (*)(AttentionPointers, int, int, int, int, int,
+                                    int, const float*, int, int8_t*, float*);
 // The split kernel packs exactly sum(units*splits) warps into one flat grid;
 // the combine kernel keeps grid.z = batch because its work unit is
 // (sequence, head) with no ragged padding to remove.
 template <int Values, int HeadsPerWarp>
 void launch_attention_split_batch(AttentionPointers pointers, int heads,
                                   int kv_heads, int batch, int total_warps,
-                                  int split_blocks, int combine_blocks) {
+                                  int split_blocks, int combine_blocks,
+                                  const float* gate, int gate_stride,
+                                  int8_t* q8, float* scales) {
     launch_chain(true, dim3(32 * kSplitWarpsPerBlock),
                  attention_split_batch_kernel<Values, HeadsPerWarp>,
                  dim3(split_blocks, 1, 1), pointers, heads, kv_heads,
                  total_warps);
-    launch_chain(true, dim3(32 * kCombineWarps),
-                 attention_combine_batch_kernel<Values>,
-                 dim3(combine_blocks, 1, batch), pointers, heads);
+    if (gate != nullptr && q8 != nullptr && scales != nullptr) {
+        launch_chain(true, dim3(32 * kCombineWarps),
+                     attention_combine_batch_kernel<Values, true>,
+                     dim3(combine_blocks, 1, batch), pointers, heads, gate,
+                     gate_stride, q8, scales);
+    } else {
+        launch_chain(true, dim3(32 * kCombineWarps),
+                     attention_combine_batch_kernel<Values, false>,
+                     dim3(combine_blocks, 1, batch), pointers, heads, nullptr, 0,
+                     nullptr, nullptr);
+    }
 }
 
 // The Values ladder is written once per heads-per-warp tier; the tier tables
@@ -1548,6 +1584,51 @@ Status attention_split(const float* q, const float* k, const float* v, int kv_le
                                  heads, kv_heads, head_dim);
 }
 
+Status attention_split_q8(const float* q, const float* k, const float* v,
+                          int kv_len, int heads, int kv_heads, int head_dim,
+                          int splits, float* partials, float* out,
+                          const float* gate, int gate_stride,
+                          std::uint64_t* generation) {
+    if (q == nullptr || k == nullptr || v == nullptr || partials == nullptr ||
+        out == nullptr || gate == nullptr || generation == nullptr ||
+        kv_len <= 0 || splits <= 0 || gate_stride < head_dim ||
+        !valid_shape(heads, kv_heads, head_dim)) {
+        return Status::Error;
+    }
+    if (head_dim % 32 != 0) return Status::Unsupported;
+    const int values = head_dim / 32;
+    if (!supports_values(values, kSplitLaunchers<1>)) return Status::Unsupported;
+    if (reinterpret_cast<std::uintptr_t>(k) % 16 != 0 ||
+        reinterpret_cast<std::uintptr_t>(v) % 16 != 0) {
+        return Status::Unsupported;
+    }
+    const long long total_warps = static_cast<long long>(heads) * splits;
+    if (total_warps > 0x7fffffffLL ||
+        static_cast<long long>(heads) * head_dim > 0x7fffffffLL) {
+        return Status::Error;
+    }
+    if (!ensure_q8_workspace(static_cast<std::size_t>(heads) * head_dim)) {
+        return Status::Error;
+    }
+    AttentionPointers pointers{};
+    pointers.q[0] = q;
+    pointers.k[0] = k;
+    pointers.v[0] = v;
+    pointers.out[0] = out;
+    pointers.partials[0] = partials;
+    pointers.kv_len[0] = kv_len;
+    pointers.splits[0] = splits;
+    const int heads_per_warp = attention_split_heads_per_warp(
+        heads, kv_heads, total_warps, splits);
+    const int warps = static_cast<int>(total_warps / heads_per_warp);
+    kSplitTierLaunchers[heads_per_warp - 1][values - 1](
+        pointers, heads, kv_heads, 1, warps, split_block_count(warps), heads,
+        gate, gate_stride, q8_workspace.values, q8_workspace.scales);
+    const Status status = finish_launch();
+    if (status == Status::Ok) *generation = advance_q8_generation();
+    return status;
+}
+
 Status attention_batch(const float* const* q, const float* const* k,
                        const float* const* v, const int* kv_len, float* const* out,
                        int batch, int heads, int kv_heads, int head_dim) {
@@ -1623,7 +1704,7 @@ Status attention_split_batch(const float* const* q, const float* const* k,
     const int warps = static_cast<int>(total_warps / heads_per_warp);
     kSplitTierLaunchers[heads_per_warp - 1][values - 1](
         pointers, heads, kv_heads, batch, warps, split_block_count(warps),
-        heads);
+        heads, nullptr, 0, nullptr, nullptr);
     return finish_launch();
 }
 

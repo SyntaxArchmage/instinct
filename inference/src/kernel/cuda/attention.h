@@ -3,6 +3,7 @@
 #include "status.h"
 
 #include <cstddef>
+#include <cstdint>
 
 namespace instinct::kernel::cuda {
 // Causal GQA attention. q is [q_len, heads, head_dim] device; k and v are
@@ -219,6 +220,17 @@ Status attention_rows(const float* q, const float* k, const float* v, int q_len,
 Status attention_split(const float* q, const float* k, const float* v, int kv_len,
                        int heads, int kv_heads, int head_dim, int splits,
                        float* partials, float* out);
+
+// Gated split decode with q8 fill: the single-sequence split/combine pair
+// multiplies the folded attention by sigmoid(gate[head * gate_stride + i]) and
+// fills the lane-major q8 workspace values/scales for [heads, head_dim]
+// bitwise with attention_split followed by sigmoid_mul_strided_q8, then reports
+// the fill generation. Synchronous; partials is caller scratch.
+Status attention_split_q8(const float* q, const float* k, const float* v,
+                          int kv_len, int heads, int kv_heads, int head_dim,
+                          int splits, float* partials, float* out,
+                          const float* gate, int gate_stride,
+                          std::uint64_t* generation);
 
 // Group decode attention: one q/k/v/out pointer and KV length per sequence.
 // Every sequence has q_len 1, so the entry `index` of each array is that

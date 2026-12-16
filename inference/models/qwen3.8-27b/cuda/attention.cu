@@ -309,7 +309,11 @@ kc::Status attention_core(const Config& config,
         attn_tile != nullptr && seq == kPrefillTile && prefill_splits > 0 &&
         prefill_partials != nullptr &&
         kc::sigmoid_mul_strided_f16_supported(rows, dims.key_length, gate_stride);
+    const bool fused_decode_q8 =
+        split_decode && attn_activation != nullptr &&
+        kc::sigmoid_mul_strided_q8_supported(rows, dims.key_length, gate_stride);
     void* tile_data = attn_tile != nullptr ? workspace->tile.data() : nullptr;
+    std::uint64_t decode_q8_generation = 0;
 
     kc::DeferSync defer;
     kc::Status status;
@@ -337,11 +341,20 @@ kc::Status attention_core(const Config& config,
     }
     if (status == kc::Status::Ok) {
         status = split_decode
-                     ? kc::attention_split(
-                           q, k_cache, v_cache, total, dims.heads, dims.kv_heads,
-                           dims.key_length, splits,
-                           static_cast<float*>(workspace->split_partials.data()),
-                           attn)
+                     ? (fused_decode_q8
+                            ? kc::attention_split_q8(
+                                  q, k_cache, v_cache, total, dims.heads,
+                                  dims.kv_heads, dims.key_length, splits,
+                                  static_cast<float*>(
+                                      workspace->split_partials.data()),
+                                  attn, qg + dims.key_length, gate_stride,
+                                  &decode_q8_generation)
+                            : kc::attention_split(
+                                  q, k_cache, v_cache, total, dims.heads,
+                                  dims.kv_heads, dims.key_length, splits,
+                                  static_cast<float*>(
+                                      workspace->split_partials.data()),
+                                  attn))
                      : kc::attention(
                            q, k_cache, v_cache, seq, total, dims.heads,
                            dims.kv_heads, dims.key_length, attn, prefill_partials,
@@ -357,9 +370,16 @@ kc::Status attention_core(const Config& config,
         // staging pass. Every other width (and a caller that does not ask for
         // either handle) keeps the plain gate. The q8 fill is values-only, so
         // a Q5_K row would fall back to its in-call quantization.
-        if (attn_activation != nullptr && seq == 1 &&
-            kc::sigmoid_mul_strided_q8_supported(rows, dims.key_length,
-                                                 gate_stride)) {
+        if (fused_decode_q8) {
+            // The split combine already applied the gate and filled the q8
+            // workspace from its folded registers; stamp the handle and skip
+            // the separate gate launch.
+            attn_activation->seq = 1;
+            attn_activation->in_dim = dims.q_dim;
+            attn_activation->generation = decode_q8_generation;
+        } else if (attn_activation != nullptr && seq == 1 &&
+                   kc::sigmoid_mul_strided_q8_supported(
+                       rows, dims.key_length, gate_stride)) {
             std::uint64_t generation = 0;
             status = kc::sigmoid_mul_strided_q8(
                 attn, qg + dims.key_length, rows, dims.key_length, gate_stride,

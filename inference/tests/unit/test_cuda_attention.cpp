@@ -4,6 +4,7 @@
 
 #include "kernel/cuda/elementwise.h"
 #include "kernel/cuda/launch.cuh"
+#include "kernel/cuda/q8_workspace.cuh"
 #include "kernel/cuda/rms_norm.h"
 #include "kernel/cuda/rope.h"
 
@@ -99,6 +100,100 @@ void check_split(int kv_len, int heads, int kv_heads, int head_dim, int splits,
               static_cast<float*>(device_out.data())) ==
           instinct::kernel::cuda::Status::Ok);
     expect_out(device_out, c.expected, name);
+}
+
+// The gated q8 combine path must produce the same gated attn row and q8
+// workspace values/scales bitwise with attention_split followed by
+// sigmoid_mul_strided_q8.
+void check_split_q8(int kv_len, int heads, int kv_heads, int head_dim, int splits,
+                    const char* name) {
+    using Status = instinct::kernel::cuda::Status;
+    const auto q = instinct::test::pattern(
+        static_cast<std::size_t>(heads) * head_dim, 5, 7, 13);
+    const auto k = instinct::test::pattern(
+        static_cast<std::size_t>(kv_len) * kv_heads * head_dim, 3, 11, 17);
+    const auto v = instinct::test::pattern(
+        static_cast<std::size_t>(kv_len) * kv_heads * head_dim, 7, 2, 19);
+    const int gate_stride = 2 * head_dim;
+    const auto gate_plane = instinct::test::pattern(
+        static_cast<std::size_t>(heads) * gate_stride, 9, 4, 23);
+    const std::size_t q_bytes = q.size() * sizeof(float);
+    const std::size_t partial_bytes =
+        instinct::kernel::cuda::attention_split_scratch(heads, splits, head_dim) *
+        sizeof(float);
+    instinct::test::DeviceBuffer device_q;
+    instinct::test::DeviceBuffer device_k;
+    instinct::test::DeviceBuffer device_v;
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_partials;
+    instinct::test::DeviceBuffer device_ref;
+    instinct::test::DeviceBuffer device_fused;
+    CHECK(device_q.allocate(q_bytes));
+    CHECK(device_k.allocate(k.size() * sizeof(float)));
+    CHECK(device_v.allocate(v.size() * sizeof(float)));
+    CHECK(device_gate.allocate(gate_plane.size() * sizeof(float)));
+    CHECK(device_partials.allocate(partial_bytes));
+    CHECK(device_ref.allocate(q_bytes));
+    CHECK(device_fused.allocate(q_bytes));
+    CHECK(device_q.upload(q.data(), q_bytes));
+    CHECK(device_k.upload(k.data(), k.size() * sizeof(float)));
+    CHECK(device_v.upload(v.data(), v.size() * sizeof(float)));
+    CHECK(device_gate.upload(gate_plane.data(),
+                             gate_plane.size() * sizeof(float)));
+    const auto* q_ptr = static_cast<const float*>(device_q.data());
+    const auto* k_ptr = static_cast<const float*>(device_k.data());
+    const auto* v_ptr = static_cast<const float*>(device_v.data());
+    const auto* gate_ptr =
+        static_cast<const float*>(device_gate.data()) + head_dim;
+    float* partials = static_cast<float*>(device_partials.data());
+    float* ref_ptr = static_cast<float*>(device_ref.data());
+    CHECK(instinct::kernel::cuda::attention_split(
+              q_ptr, k_ptr, v_ptr, kv_len, heads, kv_heads, head_dim, splits,
+              partials, ref_ptr) == Status::Ok);
+    std::uint64_t ref_generation = 0;
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+              ref_ptr, gate_ptr, heads, head_dim, gate_stride, ref_ptr,
+              &ref_generation) == Status::Ok);
+    CHECK(ref_generation != 0);
+    const std::size_t q8_values = static_cast<std::size_t>(heads) * head_dim;
+    const std::size_t q8_scales = q8_values / instinct::kernel::cuda::kQ8BlockValues;
+    std::vector<std::int8_t> ref_q8(q8_values);
+    std::vector<float> ref_scales(q8_scales);
+    instinct::test::check_cuda(
+        cudaMemcpy(ref_q8.data(), instinct::kernel::cuda::q8_workspace.values,
+                   q8_values * sizeof(std::int8_t), cudaMemcpyDeviceToHost),
+        "cudaMemcpy ref q8 values");
+    instinct::test::check_cuda(
+        cudaMemcpy(ref_scales.data(), instinct::kernel::cuda::q8_workspace.scales,
+                   q8_scales * sizeof(float), cudaMemcpyDeviceToHost),
+        "cudaMemcpy ref q8 scales");
+    std::uint64_t fused_generation = 0;
+    CHECK(instinct::kernel::cuda::attention_split_q8(
+              q_ptr, k_ptr, v_ptr, kv_len, heads, kv_heads, head_dim, splits,
+              partials, static_cast<float*>(device_fused.data()), gate_ptr,
+              gate_stride, &fused_generation) == Status::Ok);
+    CHECK(fused_generation != 0);
+    std::vector<float> ref_out(q.size());
+    std::vector<float> fused_out(q.size());
+    std::vector<std::int8_t> fused_q8(q8_values);
+    std::vector<float> fused_scales(q8_scales);
+    CHECK(device_ref.download(ref_out.data(), q_bytes));
+    CHECK(device_fused.download(fused_out.data(), q_bytes));
+    instinct::test::check_cuda(
+        cudaMemcpy(fused_q8.data(), instinct::kernel::cuda::q8_workspace.values,
+                   q8_values * sizeof(std::int8_t), cudaMemcpyDeviceToHost),
+        "cudaMemcpy fused q8 values");
+    instinct::test::check_cuda(
+        cudaMemcpy(fused_scales.data(), instinct::kernel::cuda::q8_workspace.scales,
+                   q8_scales * sizeof(float), cudaMemcpyDeviceToHost),
+        "cudaMemcpy fused q8 scales");
+    std::printf("decode split q8 %s: attn=%s values=%s scales=%s\n", name,
+                ref_out == fused_out ? "bitwise" : "DIFF",
+                ref_q8 == fused_q8 ? "bitwise" : "DIFF",
+                ref_scales == fused_scales ? "bitwise" : "DIFF");
+    CHECK(ref_out == fused_out);
+    CHECK(ref_q8 == fused_q8);
+    CHECK(ref_scales == fused_scales);
 }
 
 // The multi-head split kernel must agree bitwise with the single-head kernel:
@@ -964,6 +1059,9 @@ void check_attention() {
     for (int values = 1; values <= 8; ++values) {
         check_split(9, 1, 1, 32 * values, 2, "cuda attention split head_dim sweep");
     }
+    check_split_q8(4096, 24, 4, 256, 128, "deployed");
+    check_split_q8(67, 4, 2, 64, 4, "narrow");
+    check_split_q8(130, 2, 2, 256, 3, "wide");
     check_split_policy_table();
     check_prefill_split_route();
     // The 27B prefill shape at the bucket's shallow floor and inside the
