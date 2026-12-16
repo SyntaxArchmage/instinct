@@ -33,7 +33,7 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
 // chunk, every row whose causal bound ends before the chunk keeps the empty
 // (max=-inf, sum=0) state it never updated, and one combine pass folds each
 // row's partials in fixed split order. The bucket's floor is the shallow
-// crossover measured against the unsplit tiled row: the 4-way split is
+// crossover measured against the unsplit tiled row: the measured split rung is
 // 0.76-0.82x at 128-1536 keys (18-24% faster) and 0.80-0.83x at 2048-6144,
 // so the rung starts at 256 keys, the shallowest depth past the single-chunk
 // 128-token cell (its lone 128-key chunk stays unsplit). The
@@ -48,32 +48,39 @@ constexpr int kAttentionPrefillSplitMinKeys = 256;
 // row at 32000 keys (8.5 ms vs 14.8 ms), so the deepest chunks stay on the split
 // rather than the unsplit kernel.
 constexpr int kAttentionPrefillSplitMaxKeys = 32768;
-constexpr int kAttentionPrefillSplits = 4;
-// The shallow band takes two rungs, not one. The 4-way split only wins at the
-// shallowest depths it is routed to: at the deployed 27B shape the probe keeps
-// it ahead through 1024 keys (4-way 276.9 us vs 16-way 281.6), while from
-// 2048 keys up the wider rung is 2-8% faster (0.977x at 2048, 0.949x at 3072,
-// 0.938x at 4096, 0.940x at 6144, 0.922x at 8191). The deployed 128-token chunk
-// applied 4 partitions across the whole 256-8191 band, so most of that band ran
-// the wrong rung. The mid rung's split count is set by wave quantization: at
-// the deployed 128-row tile a split is (128/2 tiles) x (24/2 head-pair groups)
-// / 8 warps = 96 blocks, and the kernel's 128-register footprint puts 2 blocks
-// on each of 114 SMs, so one resident wave is 228 blocks. Sixteen splits is
-// 1536 blocks = 6.74 waves rounded to 7 block-duration waves (16/7 = 2.286
-// splits/wave); seven splits is 672 blocks = 2.95 waves rounded to 3 waves
-// (7/3 = 2.333, +2.0% kernel throughput) while partial rows and combine reads
-// fall from 16 to 7 splits (-56.25%). A split sweep over 1..40 confirms 7 and
-// 14 minimize ceil(96*s/228)/s at 0.4286 waves/split vs 16's 0.4375, and 7
-// carries the lower partial and combine traffic. The fresh plan63-pre4k
-// ctx-4096 trace on HEAD 84ee91a measured the grid-1536 mid launches at 272
-// calls / 204.41 ms (avg 751.5 us; ncu 691.58 us on the grid-1536 call). Both
-// the floor and the 2048 crossover are shape-only, so the deep rung, the
-// DeepWalk dispatch, the partials layout and the combine are untouched.
+constexpr int kAttentionPrefillSplits = 7;
+// The split count is set by wave quantization at the deployed 128-row tile: a
+// split is (128/2 tiles) x (24/2 head-pair groups) / 8 warps = 96 blocks, and
+// the kernel's 128-register footprint puts 2 blocks on each of 114 SMs, so one
+// resident wave is 228 blocks. Both the shallow and mid rungs use seven splits.
+// Mid (2048-8191 keys): sixteen splits is 1536 blocks = 6.74 waves rounded to
+// 7 block-duration waves (16/7 = 2.286 splits/wave); seven splits is 672
+// blocks = 2.95 waves rounded to 3 waves (7/3 = 2.333, +2.0% kernel
+// throughput) while partial rows and combine reads fall from 16 to 7 splits
+// (-56.25%). A split sweep over 1..40 confirms 7 and 14 minimize
+// ceil(96*s/228)/s at 0.4286 waves/split vs 16's 0.4375, and 7 carries the
+// lower partial and combine traffic. The fresh plan63-pre4k ctx-4096 trace
+// measured the grid-1536 mid launches at 272 calls / 204.41 ms (avg 751.5 us;
+// ncu 691.58 us on the grid-1536 call).
+// Shallow (256-2047 keys): four splits is 384 blocks = 1.68 waves rounded to
+// 2 block-duration waves (4/2 = 2.0 splits/wave); seven splits is 672 blocks =
+// 2.95 waves rounded to 3 waves (7/3 = 2.333, +16.7% split-kernel throughput;
+// split-row duration 2/4 = 0.5 -> 3/7 = 0.4286 key units, -14.3%) while
+// partial/combine traffic rises only 4->7 splits (1.75x, versus the old
+// 16-split rung's 4x). The same trace measured the grid-384 shallow band at
+// 224 calls over kv256..1920 totaling 67.77 ms, avg 302.6 us, with per-chunk
+// duration rising linearly from 65.3 us at kv256 through 296.2 us at kv1024 to
+// 533.8 us at kv1920, so fixed partial-store overhead is small relative to the
+// key walk and the wave-fit gain dominates. Commit f914841's mid-band 16->7
+// change raised ctx-4096 prefill from 2928.41 to 2939.13 t/s (+0.37%). Both
+// the floor and the 2048 boundary are shape-only, so the DeepWalk dispatch,
+// the partials layout and the combine are untouched.
 constexpr int kAttentionPrefillMidKeys = 2048;
 constexpr int kAttentionPrefillMidSplits = 7;
 // The deep rows (keys from kAttentionPrefillDeepKeys up) take 19 splits: more
 // key partitions shorten each split's serial walk and raise the warp count per
-// (tile, head), measured 4-5% faster than the 4-way split at 8K-30K keys. Above
+// (tile, head), measured 4-5% faster than the earlier 4-way split at 8K-30K
+// keys. Above
 // that, the split count is set by wave quantization, not by the serial walk: at
 // the deployed 128-row tile a split is (128/2 tiles) x (24/2 head pairs) / 4
 // warps = 192 blocks, and the kernel's 128-register footprint puts 4 blocks on
@@ -105,15 +112,16 @@ constexpr int kPrefillTileMinWarps = 768;
 // into one decision per warp, which is where the deep tier's gain comes from: on
 // a full 128-row tile only the Rows warps straddling a tile's causal bound need
 // the guarded body, and every other split warp walks a wholly-interior chunk. It
-// pays for that with a second loop body, which does not amortize on the shallow
-// 4-way tier. Measured on the round's paired A/B (three trials each, medians): the
-// deep rows 3.6-4.9% faster (ctx-32768 7811.0 -> 7429.8 us/call), the 4-way
-// rows 0.6-2.4% slower at 3K-32K keys. That 4-way exclusion was measured before
-// the walk reached the then-16-split mid band, whose per-warp walk was
-// kv_len/16 = 128-512 keys and which the phased walk then won by 10%; the gate was lowered
-// to that rung's floor and this round lowers it to the ladder's own floor, so
-// every routed split shape takes the phased walk. The 4-way band's warps walk
-// only 64-512 keys, which is the short end of the range the wider rungs already
+// pays for that with a second loop body, which does not amortize on the former
+// shallow 4-way tier. Measured on the round's paired A/B (three trials each,
+// medians): the deep rows 3.6-4.9% faster (ctx-32768 7811.0 -> 7429.8 us/call),
+// the then-4-way rows 0.6-2.4% slower at 3K-32K keys. That 4-way exclusion was
+// measured before the walk reached the then-16-split mid band, whose per-warp
+// walk was kv_len/16 = 128-512 keys and which the phased walk then won by 10%;
+// the gate was lowered to that rung's floor and this round lowers it to the
+// ladder's own floor, so every routed split shape takes the phased walk. The
+// former 4-way band's warps walked only 64-512 keys, which is the short end of
+// the range the wider rungs already
 // cover, so what is left to measure is whether one hoisted decision per warp
 // still pays for the second loop body at those walk lengths; the band's kernel
 // measurement decides, and a null closes the prefill walk question.

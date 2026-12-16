@@ -1343,8 +1343,9 @@ void launch_attention_prefill_split(const float* q, const float* k, const float*
                                     int splits, float* partials, float* out,
                                     int split_blocks, int combine_blocks,
                                     const float* gate, int gate_stride, void* tile) {
-    // Two instantiations of the same kernel, selected by shape: the wide-split
-    // rungs run the phased walk, the measured 4-way rung the single-dispatch one.
+    // Two instantiations of the same kernel, selected by shape: the routed
+    // split rungs take the phased walk, while the single-dispatch walk remains
+    // for callers below the rung's floor.
     if (attention_prefill_split_dispatched(kv_len)) {
         launch_chain(true, dim3(32 * kPrefillSplitWarpsPerBlock),
                      attention_prefill_split_kernel<Values, kPrefillRows,
