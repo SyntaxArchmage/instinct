@@ -52,6 +52,11 @@
 // smem is 62976 B, three (16384 + 4608) B slots; the dequant, the split range
 // and the f16-partials stmatrix store are unchanged, so the partials stay
 // bitwise. Reapply after regeneration.
+// Post-generation repair (programmatic dependent launch): chain_wait() is
+// inserted before the kernel's first global access and chain_trigger() after
+// the last global write, so the wo launch can be chained and let its successor
+// start while this grid drains a partial final wave. Both are no-ops on an
+// unchained launch, so the unit-test launch sites are unaffected.
 // linear_arm.cu includes this file and owns the launch.
 
 
@@ -177,6 +182,7 @@ __device__ static inline void store_fragment_d_stmatrix_f32_f16_strided_q4_0_614
 }
 
 __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_6144_split4_f16p_pipe(unsigned char * wq, f16 * wd, f16 * act, f16 * output, unsigned /*K*/, unsigned M, unsigned /*N*/) {
+  instinct::kernel::cuda::chain_wait();
   // Post-generation repair (shape pin): the 4-way f16-partials route only
   // reaches this artifact through `in_dim == 6144` at the 128-token tile, so the
   // K and N parameter slots are unnamed above and these constants carry the
@@ -308,6 +314,9 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_6144_split4
   auto __layout21_output = cute::make_layout(__shape21_output, __stride21_output);
   auto __tensor21_output = cute::make_tensor(cute::make_gmem_ptr<f16>((f16*)output + (M * N * blockIdx.z + M / ((M + 63) / 64) * (N * blockIdx.x) + N / ((N + 127) / 128) * blockIdx.y)), __layout21_output);
   choreo::tiled_copy<cute::Copy_Atom<cute::AutoVectorizingCopyWithAssumedAlignment<128>, f16>, 8, 16, 1, 8, false, false, false>(__tensor20_output_s, __tensor21_output, [](const auto&) { return true; });
+  // Last global write is issued; let the next chained kernel start while this
+  // grid drains its final wave. No-op on an unchained launch.
+  instinct::kernel::cuda::chain_trigger();
   __syncthreads();
   } // end parallel-by
 }

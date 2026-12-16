@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <utility>
 
 namespace instinct::kernel::cuda {
@@ -42,20 +43,41 @@ __device__ __forceinline__ void chain_trigger() {
 }
 #endif
 
-// Launches `kernel` on the default stream; `chained` sets the programmatic
-// stream serialization attribute. An unchained call is a plain launch.
+// Launches `kernel` on `stream` with `shared_bytes` of dynamic shared memory;
+// `chained` sets the programmatic stream serialization attribute. An unchained
+// call is a plain launch.
 template <typename... ExpArgs, typename... Args>
-void launch_chain(bool chained, dim3 block, void (*kernel)(ExpArgs...), dim3 grid,
-                  Args&&... args) {
+void launch_chain(bool chained, cudaStream_t stream, dim3 block,
+                  std::size_t shared_bytes, void (*kernel)(ExpArgs...),
+                  dim3 grid, Args&&... args) {
     cudaLaunchAttribute attribute{};
     attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attribute.val.programmaticStreamSerializationAllowed = 1;
     cudaLaunchConfig_t config{};
     config.gridDim = grid;
     config.blockDim = block;
+    config.dynamicSmemBytes = shared_bytes;
+    config.stream = stream;
     config.attrs = &attribute;
     config.numAttrs = chained ? 1u : 0u;
     cudaLaunchKernelEx(&config, kernel, std::forward<Args>(args)...);
+}
+
+// Launches `kernel` on the default stream; `chained` sets the programmatic
+// stream serialization attribute. An unchained call is a plain launch.
+template <typename... ExpArgs, typename... Args>
+void launch_chain(bool chained, dim3 block, void (*kernel)(ExpArgs...), dim3 grid,
+                  Args&&... args) {
+    launch_chain(chained, nullptr, block, 0, kernel, grid,
+                 std::forward<Args>(args)...);
+}
+
+// Default-stream overload carrying a dynamic shared-memory pool.
+template <typename... ExpArgs, typename... Args>
+void launch_chain(bool chained, dim3 block, std::size_t shared_bytes,
+                  void (*kernel)(ExpArgs...), dim3 grid, Args&&... args) {
+    launch_chain(chained, nullptr, block, shared_bytes, kernel, grid,
+                 std::forward<Args>(args)...);
 }
 
 // RAII guard for a block-level op chain. Nested guards are allowed; only the

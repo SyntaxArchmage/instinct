@@ -40,6 +40,10 @@
 // (272 B) row stride (17,408 B at act_s0 + 0) so the stmatrix epilogue loses
 // its 8-way bank conflict; the shared->global copy reads the same logical
 // [64, 128] layout at stride 136 and global partials stay bitwise.
+// Programmatic dependent launch: the hand-written kernel calls chain_wait()
+// before its first global access and chain_trigger() after its last partial
+// store, matching the Q4_0 and Q4_1 sibling arms; both are no-ops on an
+// unchained launch.
 // linear_arm.cu includes this file and owns the launch.
 
 // Pool layout (all 1024-byte aligned): three 16 KB activation tiles, two 8 KB
@@ -155,6 +159,7 @@ __global__ __launch_bounds__(128, 1) void
 __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
                                          f16* output, unsigned K, unsigned M,
                                          unsigned N) {
+    instinct::kernel::cuda::chain_wait();
     extern __shared__ char __q5k_shared[];
     char* pool = reinterpret_cast<char*>(
         (reinterpret_cast<std::uintptr_t>(__q5k_shared) + 1023u) &
@@ -408,4 +413,7 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
         *reinterpret_cast<cute::uint128_t*>(output + dst) =
             *reinterpret_cast<const cute::uint128_t*>(out_s + row * 136 + col);
     }
+    // Last global write is issued; let the next chained kernel start while this
+    // grid drains its final wave. No-op on an unchained launch.
+    instinct::kernel::cuda::chain_trigger();
 }

@@ -664,6 +664,7 @@ __global__ void combine_pair_float4_kernel(const __half* partials0,
                                            const __half* partials1, float* dst0,
                                            float* dst1, int rows,
                                            int partial_stride, int splits) {
+    cuda::chain_wait();
     __shared__ float tile0[32][33];
     __shared__ float tile1[32][33];
     const int sx = blockIdx.x * 32 + threadIdx.x * 4;
@@ -706,6 +707,7 @@ __global__ void combine_pair_float4_kernel(const __half* partials0,
                     tile1[threadIdx.x * 4 + 1][threadIdx.y],
                     tile1[threadIdx.x * 4 + 2][threadIdx.y],
                     tile1[threadIdx.x * 4 + 3][threadIdx.y]);
+    cuda::chain_trigger();
 }
 
 // The fused GDN wqkv/z pair's combine: two f16 split partial sets of different
@@ -1026,7 +1028,11 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
     if (want_f16p && q5k_pipe_available()) {
         // The packed weights are read once by the GEMM; the per-group
         // (d*scale, min_scale*min) factors come from each block's own header.
-        __choreo_device_f16_gemm_6144_split4_q5k<<<grid, 128, kQ5KSharedBytes>>>(
+        // The chained launch starts into the gate-norm producer's drain and
+        // releases the combine.
+        cuda::launch_chain(
+            true, dim3(128), static_cast<std::size_t>(kQ5KSharedBytes),
+            __choreo_device_f16_gemm_6144_split4_q5k, grid,
             static_cast<const unsigned char*>(weight), act,
             static_cast<__half*>(workspace.partials),
             static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
@@ -1218,13 +1224,14 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
             // combine's float4 path applies; partial chunks keep the serial
             // split8 kernel (they only pad the activation).
             if (f16_partials) {
-                __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<
-                    sgrid, 128, kPipeRingShared>>>(
-                    wq, wd, act,
-                    static_cast<__half*>(workspace.partials),
+                cuda::launch_chain(
+                    true, dim3(128),
+                    static_cast<std::size_t>(kPipeRingShared),
+                    __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe, sgrid, wq,
+                    wd, act, static_cast<__half*>(workspace.partials),
                     static_cast<unsigned>(in_dim),
                     static_cast<unsigned>(out_dim),
-                    static_cast<unsigned>(kSplitSeq));
+                    static_cast<unsigned>(kSplitSeq), nullptr, nullptr);
             } else {
                 __choreo_device_q4_0_wgmma_5120_split8<<<sgrid, 128>>>(
                     wq, wd, act,
@@ -1292,12 +1299,15 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
             // The attention wo row is 80 output blocks x 4 splits = 320
             // blocks: the three-block bound keeps it in one wave. The
             // f16-partials variant applies when the combine's float4 path
-            // does; partial chunks stay serial.
+            // does; partial chunks stay serial. Its launch is chained: it
+            // starts into the attention combine's drain and releases the
+            // epilogue combine.
             if (f16_partials) {
-                __choreo_device_q4_0_wgmma_6144_split4_f16p_pipe<<<
-                    sgrid, 128, kPipeRingShared>>>(
-                    wq, wd, act,
-                    static_cast<__half*>(workspace.partials),
+                cuda::launch_chain(
+                    true, dim3(128),
+                    static_cast<std::size_t>(kPipeRingShared),
+                    __choreo_device_q4_0_wgmma_6144_split4_f16p_pipe, sgrid, wq,
+                    wd, act, static_cast<__half*>(workspace.partials),
                     static_cast<unsigned>(in_dim),
                     static_cast<unsigned>(out_dim),
                     static_cast<unsigned>(kSplitSeq));
@@ -1563,14 +1573,15 @@ cuda::Status linear_pair(const void* weight0, const void* weight1,
     auto* wd0 = reinterpret_cast<f16*>(const_cast<void*>(weight0));
     auto* wq1 =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(weight1));
-    __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<
-        sgrid, 128, kPipeRingShared>>>(
-        wq0, wd0, act,
+    cuda::launch_chain(
+        true, dim3(128), static_cast<std::size_t>(kPipeRingShared),
+        __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe, sgrid, wq0, wd0, act,
         static_cast<__half*>(workspace.partials), static_cast<unsigned>(in_dim),
         static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq), wq1,
         static_cast<__half*>(workspace.partials_up));
     const dim3 tgrid(seq / 32, out_dim / 32);
-    combine_pair_float4_kernel<<<tgrid, dim3(8, 32)>>>(
+    cuda::launch_chain(
+        true, dim3(8, 32), combine_pair_float4_kernel, tgrid,
         static_cast<const __half*>(workspace.partials),
         static_cast<const __half*>(workspace.partials_up), y0, y1, out_dim,
         kSplitSeq, kSplits);
@@ -1756,10 +1767,11 @@ cuda::Status linear_triple(const void* weight0, const void* weight1,
         return cuda::Status::Error;
     }
     const dim3 pair_grid((out_dim1 + 63) / 64, 2, kSplits);
-    __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe<<<pair_grid, 128,
-                                                      kPipeRingShared,
-                                                      overlay.stream>>>(
-        wq1, wd1, act, static_cast<__half*>(workspace.partials),
+    cuda::launch_chain(
+        true, overlay.stream, dim3(128),
+        static_cast<std::size_t>(kPipeRingShared),
+        __choreo_device_q4_0_wgmma_5120_split8_f16p_pipe, pair_grid, wq1, wd1,
+        act, static_cast<__half*>(workspace.partials),
         static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim1),
         static_cast<unsigned>(kSplitSeq), wq2,
         static_cast<__half*>(workspace.partials_up));

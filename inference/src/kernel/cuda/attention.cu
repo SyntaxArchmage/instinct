@@ -629,6 +629,7 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
                                                int q_len, int kv_len, int heads,
                                                int kv_heads, int splits,
                                                float* __restrict__ partials) {
+    chain_wait();
     constexpr int kHeadDim = Values * 32;
     constexpr bool kWide = Values % 4 == 0;
     const int lane = threadIdx.x & 31;
@@ -840,6 +841,7 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
             }
         }
     }
+    chain_trigger();
 }
 
 // Folds one row's split partials in fixed 0..splits-1 order; one warp per
@@ -857,6 +859,7 @@ __global__ void attention_prefill_combine_kernel(
     const float* __restrict__ partials, int q_len, int heads, int splits,
     float* __restrict__ out, const float* __restrict__ gate, int gate_stride,
     __half* __restrict__ tile) {
+    chain_wait();
     constexpr int kHeadDim = Values * 32;
     constexpr bool kWide = Values % 4 == 0;
     const int lane = threadIdx.x & 31;
@@ -954,6 +957,7 @@ __global__ void attention_prefill_combine_kernel(
     (void)gate;
     (void)gate_stride;
     (void)tile;
+    chain_trigger();
 }
 
 // Group decode: one warp per (sequence, head); Values = head_dim / 32 per lane.
@@ -1342,23 +1346,28 @@ void launch_attention_prefill_split(const float* q, const float* k, const float*
     // Two instantiations of the same kernel, selected by shape: the wide-split
     // rungs run the phased walk, the measured 4-way rung the single-dispatch one.
     if (attention_prefill_split_dispatched(kv_len)) {
-        attention_prefill_split_kernel<Values, kPrefillRows, HeadsPerWarp, true>
-            <<<split_blocks, 32 * kPrefillSplitWarpsPerBlock>>>(
-                q, k, v, q_len, kv_len, heads, kv_heads, splits, partials);
+        launch_chain(true, dim3(32 * kPrefillSplitWarpsPerBlock),
+                     attention_prefill_split_kernel<Values, kPrefillRows,
+                                                    HeadsPerWarp, true>,
+                     dim3(split_blocks), q, k, v, q_len, kv_len, heads,
+                     kv_heads, splits, partials);
     } else {
-        attention_prefill_split_kernel<Values, kPrefillRows, HeadsPerWarp, false>
-            <<<split_blocks, 32 * kPrefillSplitWarpsPerBlock>>>(
-                q, k, v, q_len, kv_len, heads, kv_heads, splits, partials);
+        launch_chain(true, dim3(32 * kPrefillSplitWarpsPerBlock),
+                     attention_prefill_split_kernel<Values, kPrefillRows,
+                                                    HeadsPerWarp, false>,
+                     dim3(split_blocks), q, k, v, q_len, kv_len, heads,
+                     kv_heads, splits, partials);
     }
     if (gate != nullptr && tile != nullptr) {
-        attention_prefill_combine_kernel<Values, true>
-            <<<combine_blocks, 32 * kPrefillWarpsPerBlock>>>(
-                partials, q_len, heads, splits, out, gate, gate_stride,
-                static_cast<__half*>(tile));
+        launch_chain(true, dim3(32 * kPrefillWarpsPerBlock),
+                     attention_prefill_combine_kernel<Values, true>,
+                     dim3(combine_blocks), partials, q_len, heads, splits, out,
+                     gate, gate_stride, static_cast<__half*>(tile));
     } else {
-        attention_prefill_combine_kernel<Values, false>
-            <<<combine_blocks, 32 * kPrefillWarpsPerBlock>>>(
-                partials, q_len, heads, splits, out, nullptr, 0, nullptr);
+        launch_chain(true, dim3(32 * kPrefillWarpsPerBlock),
+                     attention_prefill_combine_kernel<Values, false>,
+                     dim3(combine_blocks), partials, q_len, heads, splits, out,
+                     nullptr, 0, nullptr);
     }
 }
 

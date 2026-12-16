@@ -299,6 +299,7 @@ __global__ void rms_norm_q8_two_block_kernel(
     const float* x, const float* __restrict__ weight, int size, float eps,
     float* out, int8_t* __restrict__ q8, float* __restrict__ scales,
     __half* __restrict__ tile) {
+    chain_wait();
     constexpr int kVirtualThreads = kRmsMaxThreads;
     const int row = static_cast<int>(blockIdx.y);
     const int split = static_cast<int>(blockIdx.x);
@@ -352,6 +353,7 @@ __global__ void rms_norm_q8_two_block_kernel(
         write_normalized_unit(xv, wv, scale, index, unit, lane_in_block, true,
                               row_out, row_q8, row_scales, row_tile);
     }
+    chain_trigger();
 }
 
 // Decode-width fused producer: rows == 1 would run the kernel above on a single
@@ -523,14 +525,15 @@ Status rms_norm_silu_mul_f16(const float* x, const float* weight, const float* g
     // bytes stay the q8 fill's (only the workspace stores are skipped).
     if (size == kSiluMulPackedRowSize && rows >= 1024 &&
         rows % kSiluMulPackedRows == 0) {
-        rms_norm_silu_mul_q8_packed_kernel<<<rows / kSiluMulPackedRows,
-                                             kRmsMaxThreads>>>(
-            x, weight, gate, size, eps, out, nullptr, nullptr, nullptr,
-            static_cast<__half*>(tile));
+        launch_chain(true, dim3(kRmsMaxThreads),
+                     rms_norm_silu_mul_q8_packed_kernel,
+                     dim3(rows / kSiluMulPackedRows), x, weight, gate, size,
+                     eps, out, nullptr, nullptr, nullptr,
+                     static_cast<__half*>(tile));
     } else {
-        rms_norm_silu_mul_q8_kernel<<<rows, size>>>(
-            x, weight, gate, size, eps, out, nullptr, nullptr, nullptr,
-            static_cast<__half*>(tile));
+        launch_chain(true, dim3(size), rms_norm_silu_mul_q8_kernel,
+                     dim3(rows), x, weight, gate, size, eps, out, nullptr,
+                     nullptr, nullptr, static_cast<__half*>(tile));
     }
     return finish_launch();
 }
@@ -568,8 +571,9 @@ Status rms_norm_q4(const float* x, const float* weight, int rows, int size, floa
         launch_chain(true, dim3(kRmsSplitThreads), rms_norm_q8_split_kernel,
                      dim3(blocks), x, weight, size, eps, out, q8, scales, tile_out);
     } else if (rows > 1 && size % kRmsMaxThreads == 0) {
-        rms_norm_q8_two_block_kernel<<<dim3(2, rows), kRmsHalfThreads>>>(
-            x, weight, size, eps, out, q8, scales, tile_out);
+        launch_chain(true, dim3(kRmsHalfThreads), rms_norm_q8_two_block_kernel,
+                     dim3(2, rows), x, weight, size, eps, out, q8, scales,
+                     tile_out);
     } else {
         rms_norm_q8_kernel<<<rows, warp_threads<kRmsMaxThreads>(size)>>>(
             x, weight, size, eps, out, q8, scales, tile_out);
