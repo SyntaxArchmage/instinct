@@ -117,6 +117,13 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
                       std::int32_t down_type = -1,
                       const F16Activation* prepared_f16 = nullptr);
 
+// True when linear_residual for this weight type and shape routes to the
+// CroqTile Q5_K arm that consumes a live prepared f16 tile instead of reading
+// the f32 input rows. A tile producer may pass no f32 row destination when this
+// returns true; every other route still needs the f32 rows.
+bool linear_residual_consumes_f16_tile(std::int32_t w_type, int seq, int out_dim,
+                                       int in_dim);
+
 // Fused epilogue: y = residual + weight * x, with residual [seq, out_dim].
 // Same type/alignment contract as linear. y may alias residual but not x;
 // saves a separate residual_add launch and pass over y in the block chains.

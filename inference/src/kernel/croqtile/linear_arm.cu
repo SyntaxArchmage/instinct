@@ -4,6 +4,7 @@
 #include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/q8_workspace.cuh"
 #include "kernel/cuda/quant_units.cuh"
+#include "kernel/plan.h"
 
 #include <cuda_fp16.h>
 
@@ -1801,3 +1802,20 @@ cuda::Status linear_triple(const void* weight0, const void* weight1,
     return cuda::finish_launch();
 }
 }  // namespace instinct::kernel::croqtile
+
+namespace instinct::kernel::cuda {
+bool linear_residual_consumes_f16_tile(std::int32_t w_type, int seq, int out_dim,
+                                       int in_dim) {
+    if (w_type != instinct::kernel::kTypeQ5_K || seq <= 0 || out_dim <= 0 ||
+        in_dim <= 0) {
+        return false;
+    }
+    if (in_dim != 6144 || seq > croqtile::kSplitSeq || out_dim % 64 != 0) {
+        return false;
+    }
+    if (!croqtile::wgmma_device()) return false;
+    return plan::lookup({plan::Op::Linear, w_type, seq, out_dim, in_dim,
+                         static_cast<std::int32_t>(Epilogue::Residual)}) ==
+           plan::Arm::CroqTileQ4Wgmma;
+}
+}  // namespace instinct::kernel::cuda

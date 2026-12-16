@@ -279,11 +279,15 @@ kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
         } else if (ssm_tile != nullptr && seq == kPrefillTile &&
                    kc::rms_norm_silu_mul_q8_supported(rows, dims.head_v_dim)) {
             // The tile covers [seq, d_inner] exactly like the ssm_out staging
-            // pass over the rows the epilogue writes.
+            // pass over the rows the epilogue writes. When the routed Q5_K
+            // residual arm owns the tile, skip the dead f32 row store; any
+            // other route still needs the f32 rows for gdn_out.
+            const bool tile_owned = kc::linear_residual_consumes_f16_tile(
+                weights.ssm_out.type(), seq, dims.hidden, dims.d_inner);
             void* tile_data = workspace->tile.data();
             status = kc::rms_norm_silu_mul_f16(
-                o, ssm_norm, gated, rows, dims.head_v_dim, config.rms_epsilon, o,
-                tile_data);
+                o, ssm_norm, gated, rows, dims.head_v_dim, config.rms_epsilon,
+                tile_owned ? nullptr : o, tile_data);
             if (status == kc::Status::Ok) {
                 ssm_tile->seq = seq;
                 ssm_tile->in_dim = dims.d_inner;

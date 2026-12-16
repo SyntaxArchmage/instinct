@@ -80,14 +80,15 @@ __global__ void rms_norm_silu_mul_q8_kernel(
     chain_wait();
     const int row = static_cast<int>(blockIdx.x);
     const float* row_x = x + static_cast<std::size_t>(row) * size;
-    float* row_out = out + static_cast<std::size_t>(row) * size;
+    float* row_out =
+        out != nullptr ? out + static_cast<std::size_t>(row) * size : nullptr;
     const int lane = static_cast<int>(threadIdx.x);
     const float value = row_x[lane];
     const float gate_value = silu_value(gate[row * size + lane]);
     const float scale =
         rsqrtf(block_sum(value * value) / static_cast<float>(size) + eps);
     const float result = value * scale * weight[lane] * gate_value;
-    row_out[lane] = result;
+    if (row_out != nullptr) row_out[lane] = result;
     // The row's blocks are its warps in canonical value order, and byte
     // q8_group_offset(g) + j of a block holds canonical value 4g + j.
     const int block_lane = lane % kQ8BlockValues;
@@ -142,7 +143,8 @@ __global__ void rms_norm_silu_mul_q8_packed_kernel(
     const int lane = static_cast<int>(threadIdx.x & (kSiluMulPackedRowSize - 1));
     __shared__ float warp_sums[kSiluMulPackedRows][4];
     const float* row_x = x + static_cast<std::size_t>(row) * size;
-    float* row_out = out + static_cast<std::size_t>(row) * size;
+    float* row_out =
+        out != nullptr ? out + static_cast<std::size_t>(row) * size : nullptr;
     const float value = row_x[lane];
     const float gate_value = silu_value(gate[row * size + lane]);
     const float partial = warp_sum(value * value);
@@ -153,7 +155,7 @@ __global__ void rms_norm_silu_mul_q8_packed_kernel(
     const float scale =
         rsqrtf(total / static_cast<float>(size) + eps);
     const float result = value * scale * weight[lane] * gate_value;
-    row_out[lane] = result;
+    if (row_out != nullptr) row_out[lane] = result;
     // The row's blocks are its warps in canonical value order, and byte
     // q8_group_offset(g) + j of a block holds canonical value 4g + j.
     const int block_lane = lane % kQ8BlockValues;
@@ -517,12 +519,13 @@ Status rms_norm_silu_mul_q8(const float* x, const float* weight, const float* ga
 Status rms_norm_silu_mul_f16(const float* x, const float* weight, const float* gate,
                              int rows, int size, float eps, float* out, void* tile) {
     if (tile == nullptr || x == nullptr || weight == nullptr || gate == nullptr ||
-        out == nullptr || !rms_norm_silu_mul_q8_supported(rows, size)) {
+        !rms_norm_silu_mul_q8_supported(rows, size)) {
         return Status::Error;
     }
-    // The tile-only variant writes no q8 workspace: the same one-value-per-lane
-    // launch runs with the workspace outputs disabled, so both f32 and f16
-    // bytes stay the q8 fill's (only the workspace stores are skipped).
+    // The tile-only variant writes no q8 workspace and skips the f32 row store
+    // when `out` is null: the same one-value-per-lane launch runs with the
+    // workspace outputs disabled and the guarded row store, so both f32 and
+    // f16 bytes stay the q8 fill's (only the workspace stores are skipped).
     if (size == kSiluMulPackedRowSize && rows >= 1024 &&
         rows % kSiluMulPackedRows == 0) {
         launch_chain(true, dim3(kRmsMaxThreads),

@@ -38,13 +38,16 @@ Status rms_norm_silu_mul_q8(const float* x, const float* weight, const float* ga
                             int rows, int size, float eps, float* out,
                             std::uint64_t* generation);
 
-// rms_norm_silu_mul plus the f16 tile fill: writes the same f32 rows and the
-// f16 form of the same values into the caller-owned [rows, size] device buffer
-// `tile`, in canonical row-major order and bitwise with the f32 -> f16 staging
-// pass over those rows. It takes the q8 variant's one-value-per-lane widths
-// (whole 32-value blocks, so one warp is one quantizer block) but fills no q8
-// workspace; the f32 rows are bitwise with rms_norm_silu_mul, so a linear whose
-// plan row consumes the tile is bitwise with the staged call.
+// rms_norm_silu_mul plus the f16 tile fill: writes the same f32 rows when
+// `out` is non-null and the f16 form of the same values into the caller-owned
+// [rows, size] device buffer `tile`, in canonical row-major order and bitwise
+// with the f32 -> f16 staging pass over those rows. `tile` is required; `out`
+// may be null when the tile's consumer owns the activation, in which case only
+// the f16 tile is written and the f32 row store is skipped. It takes the q8
+// variant's one-value-per-lane widths (whole 32-value blocks, so one warp is
+// one quantizer block) but fills no q8 workspace; the f32 rows are bitwise with
+// rms_norm_silu_mul, so a linear whose plan row consumes the tile is bitwise
+// with the staged call.
 Status rms_norm_silu_mul_f16(const float* x, const float* weight, const float* gate,
                              int rows, int size, float eps, float* out, void* tile);
 

@@ -1646,6 +1646,17 @@ bool quantize_activation_q8(const float* x, int seq, int in_dim) {
     return quantize_q8_rows(x, seq, in_dim);
 }
 
+#if !defined(INSTINCT_WITH_CROQTILE)
+bool linear_residual_consumes_f16_tile(std::int32_t w_type, int seq, int out_dim,
+                                       int in_dim) {
+    (void)w_type;
+    (void)seq;
+    (void)out_dim;
+    (void)in_dim;
+    return false;
+}
+#endif
+
 bool linear_supports(std::int32_t w_type) {
     switch (w_type) {
         case kTypeF32:
