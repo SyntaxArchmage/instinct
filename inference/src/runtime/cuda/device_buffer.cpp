@@ -3,8 +3,36 @@
 #include <cuda_runtime.h>
 
 #include <utility>
+#include <vector>
 
 namespace instinct::runtime::cuda {
+namespace {
+struct RetiredBuffers {
+    int scope_depth = 0;
+    std::vector<void*> pointers;
+};
+
+RetiredBuffers& retired_buffers() {
+    thread_local RetiredBuffers state;
+    return state;
+}
+}  // namespace
+
+void flush_deferred_frees() {
+    RetiredBuffers& state = retired_buffers();
+    for (void* pointer : state.pointers) {
+        (void)cudaFree(pointer);
+    }
+    state.pointers.clear();
+}
+
+DeferredFreeScope::DeferredFreeScope() { ++retired_buffers().scope_depth; }
+
+DeferredFreeScope::~DeferredFreeScope() {
+    RetiredBuffers& state = retired_buffers();
+    if (--state.scope_depth == 0) flush_deferred_frees();
+}
+
 DeviceBuffer::~DeviceBuffer() { reset(); }
 
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept { *this = std::move(other); }
@@ -37,6 +65,12 @@ bool DeviceBuffer::reserve(std::size_t bytes) {
     if (data_ != nullptr && bytes_ > 0 &&
         cudaMemcpy(next.data_, data_, bytes_, cudaMemcpyDeviceToDevice) != cudaSuccess) {
         return false;
+    }
+    if (data_ != nullptr && retired_buffers().scope_depth > 0) {
+        // Keep the old pacing until the forward's stream sync; clearing data_
+        // here makes the move assignment below skip its cudaFree.
+        retired_buffers().pointers.push_back(data_);
+        data_ = nullptr;
     }
     *this = std::move(next);
     return true;

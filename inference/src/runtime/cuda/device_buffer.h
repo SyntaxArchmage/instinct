@@ -3,6 +3,22 @@
 #include <cstddef>
 
 namespace instinct::runtime::cuda {
+// Frees every buffer retired by DeviceBuffer::reserve() since the last call.
+// Call after the legacy default stream has been synchronized.
+void flush_deferred_frees();
+
+// While a scope is active on the calling thread, DeviceBuffer::reserve()
+// retires the replaced allocation instead of freeing it immediately, so a
+// forward can reclaim its grown buffers after the stream sync. Nested scopes
+// are counted; the outermost destructor flushes any remaining retired buffers.
+class DeferredFreeScope {
+public:
+    DeferredFreeScope();
+    ~DeferredFreeScope();
+    DeferredFreeScope(const DeferredFreeScope&) = delete;
+    DeferredFreeScope& operator=(const DeferredFreeScope&) = delete;
+};
+
 // Owning device buffer on the legacy default stream: upload() drains the
 // stream, upload(..., async=true) enqueues (the source must outlive the copy). Internal until the
 // allocator/stream design is decided; kernels only receive raw device pointers.
@@ -19,7 +35,8 @@ public:
 
     bool allocate(std::size_t bytes);
     // Grows to at least `bytes`, preserving the current contents. A request
-    // that already fits is a no-op.
+    // that already fits is a no-op. Under a DeferredFreeScope the replaced
+    // allocation is retired until flush_deferred_frees() instead of freed.
     bool reserve(std::size_t bytes);
     // Zero-fills the whole allocation.
     bool zero();

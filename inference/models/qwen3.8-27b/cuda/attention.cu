@@ -467,6 +467,7 @@ kc::Status attention_core_batch(const Config& config,
     const float* cos_table = static_cast<const float*>(rope.cos.data());
     const float* sin_table = static_cast<const float*>(rope.sin.data());
 
+    runtime::cuda::DeferredFreeScope deferred_frees;
     kc::DeferSync defer;
     kc::Status status = attention_qk_norm(
         weights, qg, k, q, batch, dims.heads, dims.kv_heads, dims.key_length,

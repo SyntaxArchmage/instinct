@@ -241,10 +241,12 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
     }
     float* current = static_cast<float*>(state->hidden_a.data());
     float* temporary = static_cast<float*>(state->hidden_b.data());
+    runtime::cuda::DeferredFreeScope deferred_frees;
     kc::DeferSync defer;
     const auto fail_forward = [&](std::string message) {
         state->failed = true;
         (void)defer.finish(kc::Status::Error);
+        runtime::cuda::flush_deferred_frees();
         return fail(error, std::move(message));
     };
     kc::Status status = kc::embedding_lookup(
@@ -289,6 +291,7 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
         state->last_hidden_position = state->length + seq - 1;
     }
     status = defer.finish(status);
+    runtime::cuda::flush_deferred_frees();
     if (status != kc::Status::Ok) {
         state->failed = true;
         return fail(error, "CUDA execution failed");
@@ -479,11 +482,13 @@ bool DeviceModel::mtp_decode(std::int32_t token, DeviceModelState* state, float*
         return fail(error, "cannot upload MTP token");
     }
 
+    runtime::cuda::DeferredFreeScope deferred_frees;
     kc::DeferSync defer;
     // A failed draft keeps the main state valid: mtp_length is not advanced, so
     // the next attempt overwrites the same draft KV row.
     const auto failed_mtp = [&](const char* message) {
         (void)defer.finish(kc::Status::Error);
+        runtime::cuda::flush_deferred_frees();
         return fail(error, message);
     };
     float* embedding = static_cast<float*>(state->mtp_embedding.data());
@@ -515,6 +520,7 @@ bool DeviceModel::mtp_decode(std::int32_t token, DeviceModelState* state, float*
     status = lm_head(concat, 1, static_cast<float*>(state->logits.data()));
     if (status != kc::Status::Ok) return failed_mtp("MTP head failed");
     status = defer.finish(status);
+    runtime::cuda::flush_deferred_frees();
     if (status != kc::Status::Ok) return fail(error, "CUDA MTP execution failed");
     if (!state->logits.download(logits,
                                 static_cast<std::size_t>(vocab) * sizeof(float))) {

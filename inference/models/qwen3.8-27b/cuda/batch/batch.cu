@@ -76,12 +76,14 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
     float* post_attn = static_cast<float*>(scratch->post_attn.data());
     float* normed = static_cast<float*>(scratch->normed.data());
     float* logits_dev = static_cast<float*>(scratch->logits.data());
+    runtime::cuda::DeferredFreeScope deferred_frees;
     kc::DeferSync defer;
     const auto fail_batch = [&](std::string message) {
         // A failure may have advanced some sequences' KV/GDN state past the
         // point a retry could resume. Mark every state in the batch invalid.
         for (int index = 0; index < batch; ++index) states[index]->failed = true;
         (void)defer.finish(kc::Status::Error);
+        runtime::cuda::flush_deferred_frees();
         return fail(error, std::move(message));
     };
 
@@ -222,6 +224,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         if (status != kc::Status::Ok) return fail_batch("argmax failed");
     }
     status = defer.finish(status);
+    runtime::cuda::flush_deferred_frees();
     if (status != kc::Status::Ok) return fail_batch("CUDA execution failed");
     if (ids != nullptr) {
         std::int32_t host[kc::kBatchKernelMax];
