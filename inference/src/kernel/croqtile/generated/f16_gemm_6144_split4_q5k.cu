@@ -19,9 +19,12 @@
 // plane. The per-value expression is the staged kernel's: a and b are the
 // group's rounded f32 factors and the value is __fmaf_rn(a, q, -b), i.e. the
 // FMUL/FMUL/FFMA/F2FP.F16 sequence q5_k_to_f16_kernel emits. The factors use
-// the same d / minimum_scale / Q5_KBlock::scale_min extraction and the same two
-// f32 multiplies that kernel performs, so the f16 weights and the row's f16
-// partials stay bitwise. The decode folds each value's nibble and its group's
+// the same d / minimum_scale / scale_min extraction and the same two f32
+// multiplies that kernel performs; the staged 16-byte block header is loaded as
+// one uint4 and the group's scale/min bytes are extracted from those registers
+// instead of issuing narrow conflicting shared loads, so the f16 weights and
+// the row's f16 partials stay bitwise. The decode folds each value's nibble
+// and its group's
 // high bit into one 5-bit byte at a per-thread hoisted shift, so a single byte
 // permute yields q, and two adjacent values share one round-to-nearest F16x2
 // conversion of the same f32 product (the bits are unchanged).
@@ -260,14 +263,25 @@ __choreo_device_f16_gemm_6144_split4_q5k(const unsigned char* packed, f16* act,
             q5k_fold(ql1.y, qh1.y, nshift, qshift),
             q5k_fold(ql1.z, qh1.z, nshift, qshift),
             q5k_fold(ql1.w, qh1.w, nshift, qshift)};
-        const unsigned char* header = hq;
-        const float d = instinct::kernel::cuda::load_f16(header);
-        const float minimum_scale =
-            instinct::kernel::cuda::load_f16(header + 2);
+        const uint4 header = *reinterpret_cast<const uint4*>(hq);
+        const float d = __half2float(
+            __ushort_as_half(static_cast<unsigned short>(header.x)));
+        const float minimum_scale = __half2float(
+            __ushort_as_half(static_cast<unsigned short>(header.x >> 16)));
         int scale = 0;
         int minimum = 0;
-        instinct::kernel::cuda::Q5_KBlock::scale_min(header + 4, group_in_block,
-                                                     scale, minimum);
+        if (group_in_block < 4) {
+            const unsigned shift = static_cast<unsigned>(group_in_block) * 8u;
+            scale = static_cast<int>((header.y >> shift) & 0x3Fu);
+            minimum = static_cast<int>((header.z >> shift) & 0x3Fu);
+        } else {
+            const unsigned shift = static_cast<unsigned>(group_in_block - 4) * 8u;
+            const int low = static_cast<int>((header.y >> shift) & 0xFFu);
+            const int high = static_cast<int>((header.z >> shift) & 0xFFu);
+            const int top = static_cast<int>((header.w >> shift) & 0xFFu);
+            scale = (top & 0x0F) | ((low >> 6) << 4);
+            minimum = (top >> 4) | ((high >> 6) << 4);
+        }
         const float2 factors =
             make_float2(d * static_cast<float>(scale),
                         minimum_scale * static_cast<float>(minimum));
