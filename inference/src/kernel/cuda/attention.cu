@@ -661,11 +661,21 @@ __global__ void attention_prefill_split_kernel(const float* __restrict__ q,
             }
         }
     }
-    // The tile's own key range, split evenly: chunk boundaries come from
-    // last_keys, not kv_len, so early tiles do not leave empty tail chunks.
+    // The tile's causal key range [0, last_keys). The split chunk is anchored
+    // to the aligned four-tile block group's maximum last_keys so all four
+    // tile-fastest warps of a block use identical split boundaries; each warp's
+    // end still clips at its own last_keys, so [0, last_keys) stays covered in
+    // ascending split order and one split stays bitwise with the tiled kernel.
     const int base_keys = kv_len - q_len + first;
     const int last_keys = base_keys + rows;
-    const int chunk = (last_keys + splits - 1) / splits;
+    const int group_start =
+        (tile / kPrefillWarpsPerBlock) * kPrefillWarpsPerBlock;
+    const int group_last =
+        min(tiles - 1, group_start + kPrefillWarpsPerBlock - 1);
+    const int group_first = group_last * Rows;
+    const int group_rows = min(Rows, q_len - group_first);
+    const int group_last_keys = kv_len - q_len + group_first + group_rows;
+    const int chunk = (group_last_keys + splits - 1) / splits;
     const int begin = split * chunk;
     const int end = min(begin + chunk, last_keys);
     const std::size_t span = static_cast<std::size_t>(kv_heads) * kHeadDim;
