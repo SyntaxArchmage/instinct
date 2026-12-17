@@ -29,7 +29,7 @@ inline bool launch_ok() {
 
 inline Status finish_launch() { return to_status(launch_ok()); }
 
-// Programmatic dependent launch for the one-token decode chain. A chained launch
+// Programmatic dependent launch for the kernel chain. A chained launch
 // carries the stream serialization attribute, so its kernel starts while its
 // predecessor drains. chain_wait is the correctness barrier: it blocks until
 // every prerequisite grid has completed and flushed, so it must come before the

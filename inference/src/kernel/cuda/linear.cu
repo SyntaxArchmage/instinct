@@ -654,14 +654,14 @@ bool quantize_q8_rows(const float* x, int rows, int in_dim,
     const int blocks = rows * (in_dim / kQ8BlockValues);
     if (!ensure_q8_workspace(static_cast<std::size_t>(rows) * in_dim)) return false;
     if (blocks % kQuantizeUnitsPerBlock == 0) {
-        launch_chain(rows == 1, dim3(kQuantizeThreads), quantize_q8_spread_kernel,
+        launch_chain(true, dim3(kQuantizeThreads), quantize_q8_spread_kernel,
                      dim3(blocks / kQuantizeUnitsPerBlock), x, q8_workspace.values,
                      q8_workspace.scales,
                      fill_terms ? q8_workspace.min_terms : nullptr);
         return true;
     }
     const int quantize_blocks = (blocks + kQuantizeThreads - 1) / kQuantizeThreads;
-    launch_chain(rows == 1, dim3(kQuantizeThreads), quantize_q8_kernel,
+    launch_chain(true, dim3(kQuantizeThreads), quantize_q8_kernel,
                  dim3(quantize_blocks), x, blocks, q8_workspace.values,
                  q8_workspace.scales, fill_terms ? q8_workspace.min_terms : nullptr);
     return true;
@@ -916,7 +916,7 @@ template <typename Unit, int Tokens, int Rows>
 void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xscale,
                          int tokens, int out_dim, int in_dim, EpilogueArgs epilogue,
                          float* y) {
-    launch_chain(Tokens == 1, kThreadsPerBlock,
+    launch_chain(true, kThreadsPerBlock,
         linear_q4_dp4a_kernel<Unit, Tokens, Rows>,
         tile_grid<Tokens, Rows>(tokens, out_dim),
         static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
@@ -928,7 +928,7 @@ void launch_q4_dp4a_pair_tile(const void* weight0, const void* weight1,
                               const int8_t* xq, const float* xscale, int tokens,
                               int out_dim, int in_dim, float* y0, float* y1) {
     const dim3 grid = tile_grid<Tokens, Rows>(tokens, out_dim);
-    launch_chain(Tokens == 1, kThreadsPerBlock,
+    launch_chain(true, kThreadsPerBlock,
         linear_q4_dp4a_pair_kernel<Tokens, Rows>, dim3(grid.x, grid.y, 2u),
         static_cast<const std::uint8_t*>(weight0),
         static_cast<const std::uint8_t*>(weight1), xq, xscale, out_dim, in_dim,
@@ -962,7 +962,7 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
         q5k_min_terms_kernel<<<(blocks + kMinTermThreads - 1) / kMinTermThreads,
                                kMinTermThreads>>>(xq, xscale, blocks, min_terms);
     }
-    launch_chain(Tokens == 1, kThreadsPerBlock,
+    launch_chain(true, kThreadsPerBlock,
         linear_q5k_dp4a_kernel<Tokens>, tile_grid<Tokens, 1>(tokens, out_dim),
         static_cast<const std::uint8_t*>(weight), xq, min_terms, out_dim, in_dim,
         epilogue, y);
@@ -1324,7 +1324,7 @@ void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
             return;
         }
     }
-    launch_chain(Tokens == 1, kThreadsPerBlock,
+    launch_chain(true, kThreadsPerBlock,
         linear_warp_kernel<Unit, Tokens, Rows>, tile_grid<Tokens, Rows>(tokens, out_dim),
         static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim, epilogue, y);
 }

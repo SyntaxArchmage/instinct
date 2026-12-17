@@ -54,7 +54,7 @@ Status launch_positioned(float* v, int tokens, int heads, int head_dim, int rot,
     if (pair_blocks > 65535) return Status::Error;
     const dim3 grid(static_cast<unsigned>(tokens),
                     static_cast<unsigned>(pair_blocks));
-    launch_chain(tokens == 1, dim3(kMaxBlockThreads), rope_positioned_kernel<Indexed>,
+    launch_chain(true, dim3(kMaxBlockThreads), rope_positioned_kernel<Indexed>,
                  grid, v, heads, head_dim, half_rot, cos_table, sin_table,
                  static_cast<int>(pairs_per_token), first_position, positions);
     return finish_launch();

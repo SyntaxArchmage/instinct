@@ -185,7 +185,7 @@ Status sigmoid_mul_strided(const float* value, const float* gate, int rows, int 
     }
     const long long total = static_cast<long long>(rows) * size;
     if (total > 0x7fffffffLL) return Status::Error;
-    launch_chain(rows == 1, dim3(kMaxBlockThreads), sigmoid_mul_strided_kernel,
+    launch_chain(true, dim3(kMaxBlockThreads), sigmoid_mul_strided_kernel,
                  dim3(block_count(static_cast<int>(total))), value, gate, size,
                  gate_stride, out, static_cast<int>(total));
     return finish_launch();

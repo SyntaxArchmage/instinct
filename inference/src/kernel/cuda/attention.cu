@@ -1792,7 +1792,7 @@ Status attention_qk_norm_rope(const float* qg, float* k, float* q_out,
     const long long blocks =
         static_cast<long long>(rows) * (heads + kv_heads);
     if (blocks > 0x7fffffffLL) return Status::Error;
-    launch_chain(rows == 1, dim3(head_dim), attention_qk_norm_rope_kernel,
+    launch_chain(true, dim3(head_dim), attention_qk_norm_rope_kernel,
                  dim3(static_cast<unsigned>(blocks)), qg, k, q_out, q_weight,
                  k_weight, rows, heads, kv_heads, head_dim, rot / 2, cos_table,
                  sin_table, position, eps);
