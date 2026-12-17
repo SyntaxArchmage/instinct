@@ -229,8 +229,10 @@ void check_prefill_plan_routing(
     const instinct::models::qwen38::cuda::DeviceModel& model) {
     using instinct::kernel::plan::Arm;
     const instinct::models::qwen38::Config& config = model.config();
-    // 128 is the deployed chunk; 96 is the tail a 1000-token prompt ends on.
-    for (const int seq : {instinct::frontend::kDefaultPrefillChunk, 96}) {
+    // 128 is the deployed chunk; 96 is the tail a 1000-token prompt ends on,
+    // and 32 is the deployed batch-tier prompt prefill width (the four measured
+    // [16,128] rows route there while the exact-128 rows stay Default).
+    for (const int seq : {instinct::frontend::kDefaultPrefillChunk, 96, 32}) {
         std::vector<std::int32_t> tokens(static_cast<std::size_t>(seq));
         for (int i = 0; i < seq; ++i) {
             tokens[static_cast<std::size_t>(i)] = 1000 + (i * 37) % 20000;
@@ -252,8 +254,8 @@ void check_prefill_plan_routing(
             static_cast<unsigned long long>(expected));
         CHECK(routed == expected);
     }
-    // The partial chunk sits below the pair row's interval, so it must route
-    // strictly fewer calls than the full chunk.
+    // The partial chunks below 128 route only the measured-interval rows, so
+    // they must route strictly fewer calls than the full chunk.
     CHECK(registered_calls(gguf, config, 96) <
           registered_calls(gguf, config, instinct::frontend::kDefaultPrefillChunk));
 }

@@ -451,10 +451,17 @@ bool float4_epilogue_route(int seq, int out_dim, cuda::EpilogueArgs epilogue) {
             epilogue.kind == cuda::Epilogue::SiluMul);
 }
 
-// The precondition every f16-partials path shares: the full 128-token tile
-// with the float4 combine, the only combine that has the f16 read path.
+// The precondition every f16-partials path shares: a partial or full tile in
+// (0, kSplitSeq] with 32-row output blocks and an elementwise routed epilogue.
+// The split kernels always compute a padded 128-token WGMMA tile with zero
+// rows past seq, and the combine reads only the first seq columns, so partial
+// chunks can share the pipelined f16-partials kernels; the seq % 32 != 0
+// combine takes the scalar templated half path below.
 bool f16_partials_route(int seq, int out_dim, cuda::EpilogueArgs epilogue) {
-    return seq == kSplitSeq && float4_epilogue_route(seq, out_dim, epilogue);
+    return seq > 0 && seq <= kSplitSeq && out_dim % 32 == 0 &&
+           (epilogue.kind == cuda::Epilogue::None ||
+            epilogue.kind == cuda::Epilogue::Residual ||
+            epilogue.kind == cuda::Epilogue::SiluMul);
 }
 
 // True for the row whose unsplit pipe stores the transposed output itself: the
@@ -811,21 +818,36 @@ __global__ void combine_triple_float4_kernel(
     cuda::chain_trigger();
 }
 
+// One scalar partial element, f32 or f16, converted exactly like the float4
+// reader's __half22float2 path so the scalar combine stays bitwise with the
+// float4 combine and with the f32-partials scalar kernel.
+__device__ __forceinline__ float load_partial(const float* partials, long offset) {
+    return partials[offset];
+}
+
+__device__ __forceinline__ float load_partial(const __half* partials,
+                                              long offset) {
+    return __half2float(partials[offset]);
+}
+
 // Split-K partials [splits, rows, cols] -> [cols, rows]: the sum goes in a
 // fixed split order, so repeated calls are bitwise identical, and the transpose
-// plus epilogue is the same store the unsplit path's transpose uses.
-__global__ void combine_epilogue_kernel(const float* partials, float* dst, int rows,
-                                        int cols, int partial_stride, int splits,
-                                        cuda::EpilogueArgs epilogue) {
+// plus epilogue is the same store the unsplit path's transpose uses. `Partial`
+// is float for f32 partials or __half for the f16-partials routes whose seq is
+// not a multiple of 32 (the float4 combine handles the full 32x32 tiles).
+template <typename Partial>
+__global__ void combine_epilogue_kernel(const Partial* partials, float* dst,
+                                        int rows, int cols, int partial_stride,
+                                        int splits, cuda::EpilogueArgs epilogue) {
     __shared__ float tile[32][33];
     const int sx = blockIdx.x * 32 + threadIdx.x;
     const int sy = blockIdx.y * 32 + threadIdx.y;
     if (sx < cols && sy < rows) {
         float value = 0.0f;
         for (int split = 0; split < splits; ++split) {
-            value +=
-                partials[(static_cast<long>(split) * rows + sy) * partial_stride +
-                         sx];
+            value += load_partial(
+                partials,
+                (static_cast<long>(split) * rows + sy) * partial_stride + sx);
         }
         tile[threadIdx.y][threadIdx.x] = value;
     }
@@ -863,9 +885,9 @@ void stage_activation(const float* x, int seq, int in_dim, bool pad_to_split,
 }
 
 // Split partials -> y with the transpose and epilogue, shared by the split
-// Q4_0 and Q5_K paths. `partials_f16` selects the gate/up f16-partials read
-// path, whose caller keeps the float4 route (full 32x32 tiles with a routed
-// kind), so the scalar kernel only ever sees f32 partials.
+// Q4_0 and Q5_K paths. `partials_f16` selects the f16-partials read path: full
+// 32x32 tiles use the float4 combine, while partial chunks whose seq is not a
+// multiple of 32 use the scalar combine_epilogue_kernel<__half>.
 void combine_to_output(int seq, int out_dim, int splits,
                        cuda::EpilogueArgs epilogue, float* y,
                        bool partials_f16 = false) {
@@ -888,9 +910,15 @@ void combine_to_output(int seq, int out_dim, int splits,
         }
     } else {
         const dim3 tgrid((seq + 31) / 32, (out_dim + 31) / 32);
-        combine_epilogue_kernel<<<tgrid, dim3(32, 32)>>>(
-            static_cast<const float*>(workspace.partials), y, out_dim, seq,
-            kSplitSeq, splits, epilogue);
+        if (partials_f16) {
+            combine_epilogue_kernel<__half><<<tgrid, dim3(32, 32)>>>(
+                static_cast<const __half*>(workspace.partials), y, out_dim,
+                seq, kSplitSeq, splits, epilogue);
+        } else {
+            combine_epilogue_kernel<float><<<tgrid, dim3(32, 32)>>>(
+                static_cast<const float*>(workspace.partials), y, out_dim, seq,
+                kSplitSeq, splits, epilogue);
+        }
     }
 }
 
@@ -1022,9 +1050,9 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
 
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 grid(out_blocks, 1, kSplits);
-    // The full-tile ssm_out row stores f16 partials when the combine's float4
-    // path applies (the row's Residual epilogue does); the serial f32 GEMM
-    // covers partial chunks and any epilogue outside the float4 combine.
+    // A supported route (full or partial seq) stores f16 partials and runs the
+    // f16-partials pipe kernels when available; the serial f32 GEMM covers
+    // shapes and epilogues outside that route.
     const bool want_f16p = f16_partials_route(seq, out_dim, epilogue);
     if (want_f16p && q5k_pipe_available()) {
         // The packed weights are read once by the GEMM; the per-group
@@ -1062,8 +1090,9 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
             static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
             static_cast<unsigned>(kSplitSeq));
     } else if (seq == kSplitSeq && f16_pipe_available()) {
-        // Full-tile ssm_out runs the pipelined two-stage f16 GEMM; partial
-        // chunks keep the serial split4 kernel (they only pad the activation).
+        // Full-tile ssm_out runs the pipelined two-stage f16 GEMM when the
+        // f16-partials variant is unavailable; partial chunks keep the serial
+        // split4 kernel here because they only pad the activation.
         __choreo_device_f16_gemm_6144_split4_pipe<<<grid, 128,
                                                    kF16PipeSharedBytes>>>(
             static_cast<f16*>(workspace.weights), act,
@@ -1114,9 +1143,9 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
     auto* wq =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(weight));
     auto* wd = reinterpret_cast<f16*>(const_cast<void*>(weight));
-    // The full-tile Q4_1 down row stores f16 partials when the combine's
-    // float4 path applies (its Residual epilogue does); partial chunks and any
-    // other epilogue keep the f32 split4 kernel.
+    // The Q4_1 down row stores f16 partials on the supported full or partial
+    // route when the f16-partials pipe kernel is available; other shapes and
+    // epilogues keep the f32 split4 kernel.
     const bool f16_partials = f16_partials_route(seq, out_dim, epilogue);
     if (f16_partials) {
         // The Q4_1 down row consumes the same gate/up combine output, so it is
@@ -1328,13 +1357,13 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                     static_cast<unsigned>(out_dim),
                     static_cast<unsigned>(kSplitSeq));
             }
-        } else if (in_dim == 17408 && seq == kSplitSeq) {
+        } else if (in_dim == 17408 && (seq == kSplitSeq || f16_partials)) {
             // The 4-way split down row is 80 output blocks per split (320
             // total). The pipelined kernel carries the measured launch bound
-            // (see the artifact's provenance header) and, when the combine's
-            // float4 path applies, the f16-partials variant. Partial chunks
-            // stay serial because they only pad the activation; they are not a
-            // full tile.
+            // (see the artifact's provenance header) and, when the f16-partials
+            // route applies, the f16-partials variant for full and partial
+            // tiles alike (the activation tile is padded with zero rows past
+            // seq and the combine reads only the first seq columns).
             if (f16_partials) {
                 // The down row consumes the gate/up combine's output, so its
                 // launch is chained: it starts into the combine's drain and its
