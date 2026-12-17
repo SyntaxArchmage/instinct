@@ -1274,12 +1274,16 @@ constexpr bool row_split_lane_path(int out_dim) {
 // partials and the same sequential combine, so the result is bitwise with the
 // one-row block. Shared by the single-matrix kernel (Rows = 1) and the paired
 // kernel, so their per-block arithmetic cannot drift.
-template <typename Unit, int Tokens, int Rows, int Unroll = (Tokens <= 2 ? 2 : 1)>
+template <typename Unit, int Tokens, int Rows, int Unroll = (Tokens <= 2 ? 2 : 1),
+          int PhysicalWarps = kThreadsPerBlock / 32>
 __device__ __forceinline__ void row_split_block(
     const std::uint8_t* __restrict__ weight, const float* __restrict__ x,
     int out_dim, int in_dim, EpilogueArgs epilogue, float* __restrict__ y,
     int row_block, int first) {
     constexpr int kWarps = kThreadsPerBlock / 32;
+    constexpr int kPartialsPerWarp = kWarps / PhysicalWarps;
+    static_assert(kWarps % PhysicalWarps == 0,
+                  "physical warps must divide the logical partial set");
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane_in_unit = lane % kLinearLanesPerUnit;
@@ -1293,29 +1297,39 @@ __device__ __forceinline__ void row_split_block(
     // access uses distinct banks; the tile size and w summation order stay
     // unchanged.
     __shared__ float partial[kWarps][Tokens][Rows];
-    float sums[Rows][Tokens] = {};
-    // Out_dim=48 leaves each lane group only 2-3 unit iterations; the decode
-    // shapes (<=2 tokens) unroll a pair so the loop exposes two rounds of load
-    // latency instead of one. Wide token tiles already carry 20 loads per unit.
-    // The fused pair_narrow launch overrides Unroll to 1 for its F32 sigmoid and
-    // softplus legs, whose pair unroll pushed that kernel past the six-block
-    // register budget while the 96 narrow blocks hide under the Q4 row stream.
+    // With fewer physical warps than logical partials, each physical warp
+    // replays the logical warps of its stripe in order, writing the same
+    // partial slots and values the eight-warp block would.
+#pragma unroll
+    for (int v = 0; v < kPartialsPerWarp; ++v) {
+        const int logical_warp = warp + v * PhysicalWarps;
+        float sums[Rows][Tokens] = {};
+        // Out_dim=48 leaves each lane group only 2-3 unit iterations; the decode
+        // shapes (<=2 tokens) unroll a pair so the loop exposes two rounds of load
+        // latency instead of one. Wide token tiles already carry 20 loads per unit.
+        // The fused pair_narrow launch overrides Unroll to 1 for its F32 sigmoid
+        // and softplus legs, whose pair unroll pushed that kernel past the
+        // six-block register budget while the 96 narrow blocks hide under the Q4
+        // row stream.
 #pragma unroll(Unroll)
-    for (int unit_index = unit_group + kUnitsPerWarp * warp; unit_index < units;
-         unit_index += kUnitsPerWarp * kWarps) {
-        const std::size_t offset =
-            static_cast<std::size_t>(unit_index) * Unit::kSize +
-            Unit::kLaneStride * lane_in_unit;
-        accumulate_rows<Unit, Tokens, Rows>(
-            row_base, row_bytes, out_dim - row_block, unit_index, lane_in_unit,
-            x + static_cast<std::size_t>(first) * in_dim + offset, in_dim, sums);
-    }
+        for (int unit_index = unit_group + kUnitsPerWarp * logical_warp;
+             unit_index < units; unit_index += kUnitsPerWarp * kWarps) {
+            const std::size_t offset =
+                static_cast<std::size_t>(unit_index) * Unit::kSize +
+                Unit::kLaneStride * lane_in_unit;
+            accumulate_rows<Unit, Tokens, Rows>(
+                row_base, row_bytes, out_dim - row_block, unit_index,
+                lane_in_unit,
+                x + static_cast<std::size_t>(first) * in_dim + offset, in_dim,
+                sums);
+        }
 #pragma unroll
-    for (int r = 0; r < Rows; ++r) {
+        for (int r = 0; r < Rows; ++r) {
 #pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
-            const float total = warp_sum(sums[r][t]);
-            if (lane == 0) partial[warp][t][r] = total;
+            for (int t = 0; t < Tokens; ++t) {
+                const float total = warp_sum(sums[r][t]);
+                if (lane == 0) partial[logical_warp][t][r] = total;
+            }
         }
     }
     __syncthreads();
@@ -1518,11 +1532,13 @@ void launch_q4_pair_narrow_pair(
 
 // The same three-way GDN prologue grid at the multi-token decode widths
 // (Tokens 2..4): the 2*narrow_out F32 row blocks head the grid and run
-// row_split_block<F32Tile, Tokens, 1, 1> with the rolled decode loop, then the
-// Rows=4 warp tiles of the wide wqkv and second z Q4_0 matrices, each running
-// the shared dp4a_tile_generic_tile body over Tokens tokens. Every output row
-// keeps the per-row reduction order of the dispatches it replaces, so the four
-// outputs stay bitwise with them.
+// row_split_block<F32Tile, Tokens, 1, 1, kQ4TileWarps> with the rolled decode
+// loop (each of the four physical warps replays two of the eight logical warp
+// partials), then the Rows=4 warp tiles of the wide wqkv and second z Q4_0
+// matrices, each running the shared dp4a_tile_generic_tile body over Tokens
+// tokens in four-warp blocks (16 rows per block). Every output row keeps the
+// per-row reduction order of the dispatches it replaces, so the four outputs
+// stay bitwise with them.
 template <int Tokens>
 __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     linear_q4_pair_narrow_pair_tile_kernel(
@@ -1547,27 +1563,28 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
             softplus ? softplus_args
                      : EpilogueArgs{Epilogue::Sigmoid, nullptr, nullptr, nullptr};
         float* narrow_y = softplus ? softplus_y : sigmoid_y;
-        row_split_block<F32Tile, Tokens, 1, 1>(
+        row_split_block<F32Tile, Tokens, 1, 1, kQ4TileWarps>(
             narrow_weight, x, narrow_out, in_dim, narrow_args, narrow_y,
             block - (softplus ? narrow_out : 0), 0);
         return;
     }
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int rows_per_block = kWarpRowsPerBlock * kRows;
+    const int warps = static_cast<int>(blockDim.x) >> 5;
+    const int rows_per_block = warps * kRows;
     const int wide_blocks = (wide_out + rows_per_block - 1) / rows_per_block;
     const int local = block - narrow_blocks;
     if (local < wide_blocks) {
         const WarpTile<kRows, Tokens> tile{
             lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
-            (local * kWarpRowsPerBlock + warp) * kRows, 0};
+            (local * warps + warp) * kRows, 0};
         dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
             wide_weight, xq, xscale, wide_out, in_dim, {}, wide_y, tile);
         return;
     }
     const WarpTile<kRows, Tokens> tile{
         lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
-        ((local - wide_blocks) * kWarpRowsPerBlock + warp) * kRows, 0};
+        ((local - wide_blocks) * warps + warp) * kRows, 0};
     dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
         second_weight, xq, xscale, second_out, in_dim, {}, second_y, tile);
     chain_trigger();
@@ -1581,11 +1598,11 @@ void launch_q4_pair_narrow_pair_tile(
     int narrow_out, int in_dim, EpilogueArgs softplus_args, float* wide_y,
     float* second_y, float* sigmoid_y, float* softplus_y) {
     const int narrow_blocks = 2 * narrow_out;
-    const int rows_per_block = kWarpRowsPerBlock * kRowsPerWarp;
+    const int rows_per_block = kQ4TileWarps * kRowsPerWarp;
     const int wide_blocks = (wide_out + rows_per_block - 1) / rows_per_block;
     const int second_blocks =
         (second_out + rows_per_block - 1) / rows_per_block;
-    launch_chain(true, kThreadsPerBlock,
+    launch_chain(true, dim3(kQ4TileWarps * 32),
         linear_q4_pair_narrow_pair_tile_kernel<Tokens>,
         dim3(static_cast<unsigned>(narrow_blocks + wide_blocks + second_blocks)),
         static_cast<const std::uint8_t*>(wide_weight),
