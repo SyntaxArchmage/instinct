@@ -122,10 +122,53 @@ void Scheduler::step_batch(int max, std::vector<WorkItem>& out) {
     const std::size_t limit = static_cast<std::size_t>(max);
     out.reserve(std::min(limit, count));
 
+    // Count pending prompt chunks so a mixed wave can coalesce them: with two
+    // or more sequences still prefilling, every pending prefill gets its slot
+    // ahead of ready decodes (up to max), so a burst that starts with one
+    // admitted request does not ramp one prefill per group with narrow decodes
+    // between them. Zero or one pending prefill keeps the original policy byte
+    // for byte below.
+    std::size_t prefill_count = 0;
+    std::size_t index = cursor_;
+    for (std::size_t visited = 0; visited < count; ++visited) {
+        if (auto item = work_for(sequences_[index]);
+            item && item->kind == WorkItem::Kind::Prefill) {
+            ++prefill_count;
+        }
+        index = next_cursor(index);
+    }
+    if (prefill_count >= 2) {
+        index = cursor_;
+        for (std::size_t visited = 0;
+             visited < count && out.size() < limit; ++visited) {
+            if (auto item = work_for(sequences_[index]);
+                item && item->kind == WorkItem::Kind::Prefill) {
+                out.push_back(*item);
+                cursor_ = next_cursor(index);
+            }
+            index = next_cursor(index);
+        }
+        if (out.size() >= limit) return;
+        // Fill any leftover slots with decodes from the post-prefill cursor.
+        // Sequences already emitted as Prefill still report Prefill until the
+        // caller advances them, so this pass naturally skips them.
+        index = cursor_;
+        for (std::size_t visited = 0;
+             visited < count && out.size() < limit; ++visited) {
+            if (auto item = work_for(sequences_[index]);
+                item && item->kind == WorkItem::Kind::Decode) {
+                out.push_back(*item);
+            }
+            index = next_cursor(index);
+        }
+        cursor_ = index;
+        return;
+    }
+
     // One prefill chunk gets a slot whenever prefill work exists, so a
     // decode-only stream cannot starve a new request. The scan starts at the
     // cursor, so the oldest turn wins; the decode fill starts after it.
-    std::size_t index = cursor_;
+    index = cursor_;
     for (std::size_t visited = 0; visited < count; ++visited) {
         if (auto item = work_for(sequences_[index]);
             item && item->kind == WorkItem::Kind::Prefill) {

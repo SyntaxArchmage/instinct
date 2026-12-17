@@ -375,6 +375,90 @@ void check_step_batch_prioritizes_prefill_and_batches_decode() {
     CHECK(group.empty());
 }
 
+// Two or more pending prompt chunks coalesce ahead of ready decodes in one
+// group: both prefills come first in round-robin cursor order, then leftover
+// slots carry decodes; max_batch=2 with two prefills returns both prefills and
+// no decode. Single-prefill mixed groups and decode-only groups keep the
+// original order.
+void check_step_batch_coalesces_multiple_prefills() {
+    const char* error = nullptr;
+    std::vector<WorkItem> group;
+
+    // Two prefilling sequences (one on each side of a decode-ready sequence)
+    // at max_batch=3: both prefills come first in cursor order, then the
+    // ready decode.
+    {
+        BlockManager manager(4, 64);
+        Scheduler scheduler(&manager, 4, limits(8));
+        const int prefill_a = *scheduler.submit({4, 0, 2, 32}, &error);
+        const int decode_ready = *scheduler.submit({4, 4, 2, 32}, &error);
+        const int prefill_b = *scheduler.submit({4, 0, 2, 32}, &error);
+        scheduler.step_batch(3, group);
+        CHECK(group.size() == 3);
+        CHECK(group[0].kind == WorkItem::Kind::Prefill);
+        CHECK(group[0].sequence_id == prefill_a);
+        CHECK(group[0].tokens == 4 && group[0].prompt_offset == 0);
+        CHECK(group[1].kind == WorkItem::Kind::Prefill);
+        CHECK(group[1].sequence_id == prefill_b);
+        CHECK(group[1].tokens == 4 && group[1].prompt_offset == 0);
+        CHECK(group[2].kind == WorkItem::Kind::Decode);
+        CHECK(group[2].sequence_id == decode_ready);
+        CHECK(group[2].tokens == 1);
+        for (const WorkItem& item : group) {
+            CHECK(!scheduler.advance(item, item.tokens).has_value());
+        }
+    }
+
+    // max_batch=2 with two pending prefills fills both slots with prefills and
+    // leaves the ready decode for the next group.
+    {
+        BlockManager manager(4, 64);
+        Scheduler scheduler(&manager, 4, limits(8));
+        const int prefill_a = *scheduler.submit({4, 0, 2, 32}, &error);
+        *scheduler.submit({4, 4, 2, 32}, &error);
+        const int prefill_b = *scheduler.submit({4, 0, 2, 32}, &error);
+        scheduler.step_batch(2, group);
+        CHECK(group.size() == 2);
+        CHECK(group[0].kind == WorkItem::Kind::Prefill);
+        CHECK(group[0].sequence_id == prefill_a);
+        CHECK(group[1].kind == WorkItem::Kind::Prefill);
+        CHECK(group[1].sequence_id == prefill_b);
+    }
+
+    // One pending prefill plus two ready decodes keeps the exact original
+    // order: the single prefill chunk first, then the decode items.
+    {
+        BlockManager manager(4, 64);
+        Scheduler scheduler(&manager, 4, limits(8));
+        const int prefill = *scheduler.submit({20, 0, 2, 64}, &error);
+        const int decode_a = *scheduler.submit({4, 4, 4, 32}, &error);
+        const int decode_b = *scheduler.submit({4, 4, 4, 32}, &error);
+        scheduler.step_batch(3, group);
+        CHECK(group.size() == 3);
+        CHECK(group[0].kind == WorkItem::Kind::Prefill);
+        CHECK(group[0].sequence_id == prefill);
+        CHECK(group[1].kind == WorkItem::Kind::Decode);
+        CHECK(group[1].sequence_id == decode_a);
+        CHECK(group[2].kind == WorkItem::Kind::Decode);
+        CHECK(group[2].sequence_id == decode_b);
+    }
+
+    // Decode-only groups are unchanged: no prefill slots, just decodes in
+    // round-robin cursor order.
+    {
+        BlockManager manager(4, 32);
+        Scheduler scheduler(&manager, 4, limits(8));
+        const int decode_a = *scheduler.submit({4, 4, 4, 32}, &error);
+        const int decode_b = *scheduler.submit({4, 4, 4, 32}, &error);
+        scheduler.step_batch(4, group);
+        CHECK(group.size() == 2);
+        CHECK(group[0].kind == WorkItem::Kind::Decode);
+        CHECK(group[0].sequence_id == decode_a);
+        CHECK(group[1].kind == WorkItem::Kind::Decode);
+        CHECK(group[1].sequence_id == decode_b);
+    }
+}
+
 // Background serving takes a prompt in one larger chunk: a 20-token prompt that
 // the foreground path would feed in 5 chunks of 4 is one prefill step here.
 void check_background_prefill_takes_larger_chunks() {
@@ -429,6 +513,7 @@ int main() {
         check_fork_refuses_unprefed_and_unknown();
         check_budget_and_context_end_the_work();
         check_step_batch_prioritizes_prefill_and_batches_decode();
+        check_step_batch_coalesces_multiple_prefills();
         check_argument_errors();
         check_serve_mode_parses_and_defaults();
         check_background_prefill_takes_larger_chunks();

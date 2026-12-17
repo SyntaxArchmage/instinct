@@ -74,8 +74,9 @@ struct InterleavedResult {
 //
 // The scheduler is not thread-safe, so every call here must come from the
 // executor thread. run_once() makes one forward call for one sequence;
-// run_batch() hands out a scheduler group (one prefill chunk when present, then
-// decode items) and calls ModelT::decode_batch once for the decode set. Both
+// run_batch() hands out a scheduler group (its prefill chunks when present --
+// several when multiple sequences are prefilling -- then decode items) and
+// calls ModelT::decode_batch once for the decode set. Both
 // use the same Sessions. In a batch, decode_ns is the group's wall time
 // attributed to every sequence in it: an upper bound on that sequence's own
 // model time.
@@ -288,9 +289,10 @@ public:
         return finish_once(post_token(entry, *item, step), finished);
     }
 
-    // Processes one scheduler group: its prefill chunk (if any) runs one at a
-    // time, then every decode item samples, the decode set runs one
-    // ModelT::decode_batch, and each row is installed and emitted. Finished
+    // Processes one scheduler group: its prefill chunks (if any -- multiple
+    // when several sequences are prefilling) run one at a time, then every
+    // decode item samples, the decode set runs one ModelT::decode_batch, and
+    // each row is installed and emitted. Finished
     // requests are appended to `finished`; drain until Idle. A token sink may
     // cancel another session in the group, so later rows are re-found by id.
     InterleavedEvent run_batch(

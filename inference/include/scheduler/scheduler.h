@@ -14,10 +14,12 @@ namespace instinct::scheduler {
 // calls Scheduler::advance(). The scheduler never calls a model itself.
 //
 // A WorkItem describes one sequence. step() returns one at a time; step_batch()
-// returns a small round-robin group (one prefill chunk first when prefill work
-// exists, then decodes) for one executor step. The executor advances every item
-// in the group; prefill items run one at a time, decodes may run as one
-// group forward.
+// returns a small round-robin group for one executor step: when two or more
+// sequences are prefilling, their pending prefill chunks fill the group ahead
+// of any ready decodes (up to max); otherwise one prefill chunk goes first when
+// prefill work exists, then decodes. The executor advances every item in the
+// group; prefill items run one at a time, decodes may run as one group
+// forward.
 struct WorkItem {
     enum class Kind { Prefill, Decode };
     int sequence_id = -1;
@@ -62,8 +64,10 @@ bool parse_serve_mode(std::string_view text, ServeMode* out);
 // Round-robin equalizes turns, not work: a prefill chunk and a decode step cost
 // very different amounts. That is the right first policy (it is what produces
 // the interleaving above), but it means a decode-only sequence waits a whole
-// prefill chunk when its turn comes after one. step_batch() gives every group
-// one prefill chunk when prefill work exists, then decodes; token-budget
+// prefill chunk when its turn comes after one. step_batch() gives a mixed
+// group with a single prefiller one prefill chunk then decodes, and coalesces
+// two or more pending prefill chunks ahead of decodes into one group so the
+// prefills finish before the full-width decode wave begins; token-budget
 // fairness is the next policy seam.
 //
 // Thread model: not thread-safe, and every call must happen on the executor
@@ -95,12 +99,16 @@ public:
     std::optional<WorkItem> step();
 
     // Hands out up to `max` work items for one executor step, in round-robin
-    // order: one prefill chunk first when any sequence is still prefilling,
-    // then decode items. Prefill gets a slot every group, so a decode-only
-    // stream cannot starve a new request; with max == 1 it degenerates to
-    // prefill-first. At most one item per sequence. `out` is cleared first;
-    // the caller must advance() every item before the next call (a group is
-    // one in-flight hand-out window).
+    // order. When two or more sequences have pending prompt chunks, up to max
+    // Prefill items are collected first (even alongside ready decodes), then
+    // any remaining slots carry Decode items; when zero or one sequence is
+    // prefilling, the original one-prefill-slot-then-decodes order applies.
+    // A group may therefore carry multiple prefill chunks when multiple
+    // sequences are prefilling. Prefill gets a slot every group, so a
+    // decode-only stream cannot starve a new request; with max == 1 it
+    // degenerates to prefill-first. At most one item per sequence. `out` is
+    // cleared first; the caller must advance() every item before the next call
+    // (a group is one in-flight hand-out window).
     void step_batch(int max, std::vector<WorkItem>& out);
 
     // Records that the executor did `tokens` for the item step()/step_batch()
