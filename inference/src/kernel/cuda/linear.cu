@@ -25,6 +25,10 @@ namespace {
 constexpr int kMaxGridY = 65535;
 constexpr int kWarpRowsPerBlock = 8;
 constexpr int kThreadsPerBlock = kWarpRowsPerBlock * 32;
+// The Rows=4 Tokens=4 decode tile runs four-warp blocks (16 rows per block):
+// the 5120-output grids double to 320 blocks and fill the four-block-per-SM
+// 128-register slot count in one wave, with every warp's tile unchanged.
+constexpr int kQ4TileWarps = 4;
 
 constexpr int kBlocksPerSm = 4;
 // Decode tiles are weight-bandwidth bound and care more about occupancy than
@@ -1033,10 +1037,12 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
     chain_trigger();
 }
 
-// Grid for a tile launch: (out_dim / rows per block, tokens / Tokens).
-template <int Tokens, int Rows>
+// Grid for a tile launch: (out_dim / rows per block, tokens / Tokens). Warps
+// defaults to the full 8-warp block; the Rows=4 Tokens=4 Q4 dp4a decode tile
+// passes four warps.
+template <int Tokens, int Rows, int Warps = kWarpRowsPerBlock>
 dim3 tile_grid(int tokens, int out_dim) {
-    const int rows_per_block = kWarpRowsPerBlock * Rows;
+    const int rows_per_block = Warps * Rows;
     return dim3(
         static_cast<unsigned>((out_dim + rows_per_block - 1) / rows_per_block),
         static_cast<unsigned>(tokens / Tokens));
@@ -1059,9 +1065,11 @@ template <typename Unit, int Tokens, int Rows>
 void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xscale,
                          int tokens, int out_dim, int in_dim, EpilogueArgs epilogue,
                          float* y) {
-    launch_chain(true, kThreadsPerBlock,
+    constexpr int kWarps =
+        (Tokens == 4 && Rows == 4) ? kQ4TileWarps : kWarpRowsPerBlock;
+    launch_chain(true, dim3(kWarps * 32),
         linear_q4_dp4a_kernel<Unit, Tokens, Rows>,
-        tile_grid<Tokens, Rows>(tokens, out_dim),
+        tile_grid<Tokens, Rows, kWarps>(tokens, out_dim),
         static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
         epilogue, y);
 }

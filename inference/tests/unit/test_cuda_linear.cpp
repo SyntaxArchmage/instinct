@@ -3393,6 +3393,7 @@ void check_gdn_batch_bitwise() {
         const char* name;
     };
     constexpr std::int32_t kQ4 = instinct::kernel::kTypeQ4_0;
+    constexpr std::int32_t kQ4_1 = instinct::kernel::kTypeQ4_1;
     constexpr std::int32_t kQ5K = instinct::kernel::kTypeQ5_K;
     constexpr std::int32_t kF32 = instinct::kernel::kTypeF32;
     const Case cases[] = {
@@ -3403,6 +3404,8 @@ void check_gdn_batch_bitwise() {
         {48, 5120, kF32, false, EpilogueMode::Sigmoid, "gdn beta f32"},
         {48, 5120, kF32, false, EpilogueMode::SoftplusAffine, "gdn alpha f32"},
         {5120, 6144, kQ4, false, EpilogueMode::Residual, "gdn ssm_out"},
+        {5120, 6144, kQ4_1, false, EpilogueMode::Residual,
+         "gdn ssm_out q4_1"},
         {5120, 6144, kQ5K, false, EpilogueMode::Residual,
          "gdn ssm_out q5_k"},
     };
@@ -3411,6 +3414,8 @@ void check_gdn_batch_bitwise() {
             static_cast<std::size_t>(c.out_dim) * c.in_dim;
         const auto weight = [&] {
             switch (c.type) {
+                case kQ4_1:
+                    return instinct::test::q4_1_data(weight_values);
                 case kQ5K:
                     return instinct::test::q5_k_data(weight_values);
                 case kF32:
