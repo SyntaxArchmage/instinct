@@ -15,5 +15,10 @@ struct Q4Activation {
     // it; a values-only producer leaves it false so a Q5_K tile can never read
     // a min-term plane that belongs to an older fill.
     bool with_terms = false;
+    // True when the fill lives in the secondary q8 workspace (the fused
+    // multi-token gate/up epilogue writes the down input there while the
+    // primary workspace still feeds the gate/up tile). Consumers select the
+    // secondary values and scales when this flag is set.
+    bool secondary = false;
 };
 }  // namespace instinct::kernel::cuda

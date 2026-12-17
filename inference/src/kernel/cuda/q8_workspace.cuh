@@ -128,4 +128,49 @@ inline std::uint64_t advance_q8_generation() {
     if (q8_workspace.generation == 0) ++q8_workspace.generation;
     return q8_workspace.generation;
 }
+
+// Secondary activation workspace for the fused gate/up epilogue, which writes
+// the down projection's q8 fill while the primary workspace still feeds the
+// gate/up tile itself. Values and scales only; growth doubles like the primary
+// workspace and carries its own generation so a secondary handle can never be
+// validated against a primary fill.
+struct Q8SecondaryWorkspace {
+    void* buffer = nullptr;
+    int8_t* values = nullptr;
+    float* scales = nullptr;
+    std::size_t elements = 0;
+    std::uint64_t generation = 0;
+};
+inline thread_local Q8SecondaryWorkspace q8_secondary_workspace;
+
+inline bool ensure_q8_secondary_workspace(std::size_t elements) {
+    if (elements <= q8_secondary_workspace.elements) return true;
+    const std::size_t capacity =
+        (std::max(elements, q8_secondary_workspace.elements * 2) +
+         kQ8BlockValues - 1) /
+        kQ8BlockValues * kQ8BlockValues;
+    const std::size_t scale_offset = (capacity + 3) & ~std::size_t{3};
+    const std::size_t bytes =
+        scale_offset + capacity / kQ8BlockValues * sizeof(float);
+    if (q8_secondary_workspace.buffer != nullptr) {
+        (void)cudaFree(q8_secondary_workspace.buffer);
+    }
+    q8_secondary_workspace = {};
+    void* buffer = nullptr;
+    if (cudaMalloc(&buffer, bytes) != cudaSuccess) return false;
+    q8_secondary_workspace.buffer = buffer;
+    q8_secondary_workspace.values = static_cast<int8_t*>(buffer);
+    q8_secondary_workspace.scales =
+        reinterpret_cast<float*>(static_cast<std::uint8_t*>(buffer) + scale_offset);
+    q8_secondary_workspace.elements = capacity;
+    return true;
+}
+
+inline std::uint64_t advance_q8_secondary_generation() {
+    ++q8_secondary_workspace.generation;
+    if (q8_secondary_workspace.generation == 0) {
+        ++q8_secondary_workspace.generation;
+    }
+    return q8_secondary_workspace.generation;
+}
 }  // namespace instinct::kernel::cuda

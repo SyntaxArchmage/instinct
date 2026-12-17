@@ -686,7 +686,10 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpDecode)
 // dp4a_tile_generic's, and the staged store applies up * silu(gate) in
 // register, so each output is bitwise with the two dispatches. `gate_y` may
 // be null: the deployed MLP consumes only the up tensor and the f16 handoff
-// and skips the gate store.
+// and skips the gate store. When `q8_out` is non-null the staged swiglu values
+// are also quantized into `q8_out`/`q8_scales_out` (one 32-row block per
+// blockIdx.x, Tokens eight-lane groups in warp 0 using quantize_q8_spread's
+// tree) and the f32 `up_y` store is skipped.
 template <int Tokens, int Rows>
 __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     linear_q4_dp4a_gate_up_tile_kernel(const std::uint8_t* __restrict__ gate_weight,
@@ -695,7 +698,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
                                        const float* __restrict__ xscale,
                                        int out_dim, int in_dim,
                                        float* __restrict__ gate_y,
-                                       float* __restrict__ up_y) {
+                                       float* __restrict__ up_y,
+                                       int8_t* __restrict__ q8_out,
+                                       float* __restrict__ q8_scales_out) {
     chain_wait();
     const WarpTile<Rows, Tokens> tile = warp_tile<Rows, Tokens>();
     if (tile.o >= out_dim) return;
@@ -772,6 +777,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
                   "multi-token gate/up tiles stage through the shared row");
     __shared__ float staged_gate[kMaxWarps][kValues];
     __shared__ float staged_up[kMaxWarps][kValues];
+    __shared__ __align__(16) float staged_values[Tokens][kQ8BlockValues];
     const int warp = static_cast<int>(threadIdx.x) >> 5;
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
@@ -787,15 +793,65 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     }
     __syncwarp();
     if (tile.lane < kValues) {
-        const int row = tile.o + tile.lane % Rows;
+        const int local_row = static_cast<int>(tile.lane) % Rows;
+        const int token_in_tile = static_cast<int>(tile.lane) / Rows;
+        const int row = tile.o + local_row;
         if (row < out_dim) {
             const std::size_t index =
-                static_cast<std::size_t>(tile.first + tile.lane / Rows) * out_dim +
+                static_cast<std::size_t>(tile.first + token_in_tile) * out_dim +
                 row;
             const float gate_total = staged_gate[warp][tile.lane];
             const float up_total = staged_up[warp][tile.lane];
             if (gate_y != nullptr) gate_y[index] = gate_total;
-            up_y[index] = up_total * silu_value(gate_total);
+            const float swiglu = up_total * silu_value(gate_total);
+            if (q8_out != nullptr) {
+                staged_values[token_in_tile][warp * Rows + local_row] = swiglu;
+            } else {
+                up_y[index] = swiglu;
+            }
+        }
+    }
+    if (q8_out != nullptr) {
+        // One warp quantizes all four token blocks with the exact
+        // quantize_q8_spread kernel tree, so the secondary fill is bitwise
+        // with a separate pass over the same swiglu rows.
+        __syncthreads();
+        if (warp == 0) {
+            const int group =
+                static_cast<int>(tile.lane) / kQuantizeSpreadLanes;
+            const int lane_in_block =
+                static_cast<int>(tile.lane) % kQuantizeSpreadLanes;
+            const bool active = group < Tokens;
+            float4 values = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (active) {
+                values = *reinterpret_cast<const float4*>(
+                    &staged_values[group]
+                                  [lane_in_block *
+                                   (kQ8BlockValues / kQuantizeSpreadLanes)]);
+            }
+            float max_abs = 0.0f;
+            max_abs =
+                fmaxf(max_abs,
+                      fmaxf(fmaxf(fabsf(values.x), fabsf(values.y)),
+                            fmaxf(fabsf(values.z), fabsf(values.w))));
+#pragma unroll
+            for (int offset = kQuantizeSpreadLanes / 2; offset > 0; offset >>= 1) {
+                max_abs = fmaxf(max_abs,
+                                __shfl_xor_sync(0xffffffffu, max_abs, offset,
+                                                kQuantizeSpreadLanes));
+            }
+            const float scale = q8_scale(max_abs);
+            const int packed = pack_q8_quad(values, q8_inv_scale(scale));
+            if (active) {
+                const int blocks_per_row = out_dim / kQ8BlockValues;
+                const int unit =
+                    (tile.first + group) * blocks_per_row +
+                    static_cast<int>(blockIdx.x);
+                *reinterpret_cast<int*>(
+                    q8_out + static_cast<std::size_t>(unit) * kQ8BlockValues +
+                    q8_group_offset(lane_in_block)) = packed;
+                if (lane_in_block == 0) q8_scales_out[unit] = scale;
+            }
         }
     }
     chain_trigger();
@@ -1129,34 +1185,36 @@ template <int Tokens, int Rows>
 void launch_q4_dp4a_gate_up_tile(const void* gate_weight, const void* up_weight,
                                  const int8_t* xq, const float* xscale,
                                  int tokens, int out_dim, int in_dim,
-                                 float* gate_y, float* up_y) {
+                                 float* gate_y, float* up_y, int8_t* q8_out,
+                                 float* q8_scales_out) {
     launch_chain(true, kThreadsPerBlock,
         linear_q4_dp4a_gate_up_tile_kernel<Tokens, Rows>,
         tile_grid<Tokens, Rows>(tokens, out_dim),
         static_cast<const std::uint8_t*>(gate_weight),
         static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
-        gate_y, up_y);
+        gate_y, up_y, q8_out, q8_scales_out);
 }
 
 void launch_q4_dp4a_gate_up_width(int seq, const void* gate_weight,
                                   const void* up_weight, const int8_t* xq,
                                   const float* xscale, int out_dim, int in_dim,
-                                  float* gate_y, float* up_y) {
+                                  float* gate_y, float* up_y, int8_t* q8_out,
+                                  float* q8_scales_out) {
     switch (seq) {
         case 2:
             launch_q4_dp4a_gate_up_tile<2, kRowsPerWarp>(
                 gate_weight, up_weight, xq, xscale, seq, out_dim, in_dim, gate_y,
-                up_y);
+                up_y, q8_out, q8_scales_out);
             break;
         case 3:
             launch_q4_dp4a_gate_up_tile<3, kRowsPerWarp>(
                 gate_weight, up_weight, xq, xscale, seq, out_dim, in_dim, gate_y,
-                up_y);
+                up_y, q8_out, q8_scales_out);
             break;
         default:
             launch_q4_dp4a_gate_up_tile<4, kRowsPerWarp>(
                 gate_weight, up_weight, xq, xscale, seq, out_dim, in_dim, gate_y,
-                up_y);
+                up_y, q8_out, q8_scales_out);
             break;
     }
 }
@@ -1789,51 +1847,53 @@ void launch_segment(const void* weight, const float* chunk_x, const int8_t* q8_v
 // One remainder launch of `remainder` tokens (1..7) at a compile-time width.
 // Width 1 is the B=1 decode shape and always runs one row per warp.
 template <typename Unit, int Rows>
-void launch_tail(int remainder, const void* weight, const float* chunk_x, int done,
+void launch_tail(int remainder, const void* weight, const float* chunk_x,
+                 const int8_t* q8_values, const float* q8_scales, int done,
                  int out_dim, int in_dim, EpilogueArgs epilogue, float* y,
                  bool terms_ready = false) {
     switch (remainder) {
         case 1:
-            launch_segment<Unit, 1>(weight, chunk_x, q8_workspace.values,
-                                    q8_workspace.scales, done, remainder, out_dim,
-                                    in_dim, epilogue, y, terms_ready);
+            launch_segment<Unit, 1>(weight, chunk_x, q8_values, q8_scales, done,
+                                    remainder, out_dim, in_dim, epilogue, y,
+                                    terms_ready);
             break;
         case 2:
-            launch_segment<Unit, 2, Rows>(weight, chunk_x, q8_workspace.values,
-                                          q8_workspace.scales, done, remainder, out_dim,
-                                          in_dim, epilogue, y, terms_ready);
+            launch_segment<Unit, 2, Rows>(weight, chunk_x, q8_values, q8_scales,
+                                          done, remainder, out_dim, in_dim, epilogue,
+                                          y, terms_ready);
             break;
         case 3:
-            launch_segment<Unit, 3, Rows>(weight, chunk_x, q8_workspace.values,
-                                          q8_workspace.scales, done, remainder, out_dim,
-                                          in_dim, epilogue, y, terms_ready);
+            launch_segment<Unit, 3, Rows>(weight, chunk_x, q8_values, q8_scales,
+                                          done, remainder, out_dim, in_dim, epilogue,
+                                          y, terms_ready);
             break;
         case 4:
-            launch_segment<Unit, 4, Rows>(weight, chunk_x, q8_workspace.values,
-                                          q8_workspace.scales, done, remainder, out_dim,
-                                          in_dim, epilogue, y, terms_ready);
+            launch_segment<Unit, 4, Rows>(weight, chunk_x, q8_values, q8_scales,
+                                          done, remainder, out_dim, in_dim, epilogue,
+                                          y, terms_ready);
             break;
         case 5:
-            launch_segment<Unit, 5, Rows>(weight, chunk_x, q8_workspace.values,
-                                          q8_workspace.scales, done, remainder, out_dim,
-                                          in_dim, epilogue, y, terms_ready);
+            launch_segment<Unit, 5, Rows>(weight, chunk_x, q8_values, q8_scales,
+                                          done, remainder, out_dim, in_dim, epilogue,
+                                          y, terms_ready);
             break;
         case 6:
-            launch_segment<Unit, 6, Rows>(weight, chunk_x, q8_workspace.values,
-                                          q8_workspace.scales, done, remainder, out_dim,
-                                          in_dim, epilogue, y, terms_ready);
+            launch_segment<Unit, 6, Rows>(weight, chunk_x, q8_values, q8_scales,
+                                          done, remainder, out_dim, in_dim, epilogue,
+                                          y, terms_ready);
             break;
         default:
-            launch_segment<Unit, 7, Rows>(weight, chunk_x, q8_workspace.values,
-                                          q8_workspace.scales, done, remainder, out_dim,
-                                          in_dim, epilogue, y, terms_ready);
+            launch_segment<Unit, 7, Rows>(weight, chunk_x, q8_values, q8_scales,
+                                          done, remainder, out_dim, in_dim, epilogue,
+                                          y, terms_ready);
             break;
     }
 }
 
 template <typename Unit>
 bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int in_dim,
-                 EpilogueArgs epilogue, float* y, bool reuse_prepared = false) {
+                 EpilogueArgs epilogue, float* y, bool reuse_prepared = false,
+                 bool secondary_workspace = false) {
     if (in_dim % Unit::kSize != 0) return false;
     // Q4_0, Q4_1 and Q5_K quantize every activation row to int8 once per call, so a
     // token's linear result is independent of how many tokens share the launch.
@@ -1873,6 +1933,13 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
                 return false;
             }
         }
+        // A prepared handle from the fused gate/up epilogue names the secondary
+        // workspace; every other fill reads the primary one.
+        const bool use_secondary = reuse_prepared && secondary_workspace;
+        const int8_t* q8_values =
+            use_secondary ? q8_secondary_workspace.values : q8_workspace.values;
+        const float* q8_scales =
+            use_secondary ? q8_secondary_workspace.scales : q8_workspace.scales;
         // Row tiling needs a unit whose activation read is shared across the
         // rows it computes: the q4 dp4a tiles read the q8 workspace and always
         // can; Q5_K's tile is fixed at one row; the lane path can when its
@@ -1886,14 +1953,12 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
         if (full > 0) {
             if (kFullRows > 1 && full_tile_rows(out_dim) == 1) {
                 launch_segment<Unit, kTokensPerWarp, 1>(
-                    weight, chunk_x, q8_workspace.values, q8_workspace.scales,
-                    q8_base, full, out_dim, in_dim, chunk_args, chunk_y,
-                    terms_ready);
+                    weight, chunk_x, q8_values, q8_scales, q8_base, full, out_dim,
+                    in_dim, chunk_args, chunk_y, terms_ready);
             } else {
                 launch_segment<Unit, kTokensPerWarp, kFullRows>(
-                    weight, chunk_x, q8_workspace.values, q8_workspace.scales,
-                    q8_base, full, out_dim, in_dim, chunk_args, chunk_y,
-                    terms_ready);
+                    weight, chunk_x, q8_values, q8_scales, q8_base, full, out_dim,
+                    in_dim, chunk_args, chunk_y, terms_ready);
             }
         }
         // The remainder runs one compile-time width per call, so each weight row
@@ -1903,12 +1968,13 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             const int tail_done = q8_base + full;
             float* tail_y = chunk_y + static_cast<std::size_t>(full) * out_dim;
             if (kTailRows > 1 && full_tile_rows(out_dim) > 1) {
-                launch_tail<Unit, kTailRows>(remainder, weight, chunk_x, tail_done,
-                                             out_dim, in_dim, tail_args, tail_y,
-                                             terms_ready);
+                launch_tail<Unit, kTailRows>(remainder, weight, chunk_x, q8_values,
+                                             q8_scales, tail_done, out_dim, in_dim,
+                                             tail_args, tail_y, terms_ready);
             } else {
-                launch_tail<Unit, 1>(remainder, weight, chunk_x, tail_done, out_dim,
-                                     in_dim, tail_args, tail_y, terms_ready);
+                launch_tail<Unit, 1>(remainder, weight, chunk_x, q8_values,
+                                     q8_scales, tail_done, out_dim, in_dim,
+                                     tail_args, tail_y, terms_ready);
             }
         }
         if (cudaGetLastError() != cudaSuccess) return false;
@@ -1923,10 +1989,15 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
 // call's seq and in_dim. The pair shims fold it into their fuse condition and
 // the dispatches reject on `!prepared_is_live`.
 bool prepared_is_live(const Q4Activation* prepared, int seq, int in_dim) {
-    return prepared == nullptr ||
-           (prepared->generation != 0 &&
-            prepared->generation == q8_workspace.generation &&
-            prepared->seq == seq && prepared->in_dim == in_dim);
+    if (prepared == nullptr) return true;
+    if (prepared->generation == 0 || prepared->seq != seq ||
+        prepared->in_dim != in_dim) {
+        return false;
+    }
+    const std::uint64_t current = prepared->secondary
+                                      ? q8_secondary_workspace.generation
+                                      : q8_workspace.generation;
+    return prepared->generation == current;
 }
 
 // The token width both pair shims fuse with: the largest tile that divides seq,
@@ -2042,13 +2113,15 @@ Status dispatch_linear(const void* weight, std::int32_t w_type, const float* x,
             return to_status(launch_warp<F32Tile>(weight, x, seq, out_dim, in_dim,
                                                   epilogue, y));
         case kTypeQ4_0:
-            return to_status(launch_warp<Q4_0Block>(weight, x, seq, out_dim, in_dim,
-                                                    epilogue, y,
-                                                    prepared != nullptr));
+            return to_status(launch_warp<Q4_0Block>(
+                weight, x, seq, out_dim, in_dim, epilogue, y,
+                prepared != nullptr,
+                prepared != nullptr && prepared->secondary));
         case kTypeQ4_1:
-            return to_status(launch_warp<Q4_1Block>(weight, x, seq, out_dim, in_dim,
-                                                    epilogue, y,
-                                                    prepared != nullptr));
+            return to_status(launch_warp<Q4_1Block>(
+                weight, x, seq, out_dim, in_dim, epilogue, y,
+                prepared != nullptr,
+                prepared != nullptr && prepared->secondary));
         case kTypeQ5_K:
             // Only the min-term-aware producer fills the plane this tile reads;
             // a values-only handle falls back to the in-call quantization.
@@ -2207,7 +2280,8 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
                       const float* x, int seq, int out_dim, int in_dim,
                       float* gate_y, float* up_y,
                       const Q4Activation* prepared, F16Activation* swiglu,
-                      std::int32_t down_type, const F16Activation* prepared_f16) {
+                      std::int32_t down_type, const F16Activation* prepared_f16,
+                      Q4Activation* up_q8) {
     if (gate_weight == nullptr || up_weight == nullptr || x == nullptr ||
         up_y == nullptr || seq <= 0 || out_dim <= 0 || in_dim <= 0) {
         return Status::Error;
@@ -2215,6 +2289,7 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
     // Every non-fused path leaves the handoff empty, so a tile from an earlier
     // call can never be consumed by the next linear.
     if (swiglu != nullptr) *swiglu = F16Activation{};
+    if (up_q8 != nullptr) *up_q8 = Q4Activation{};
 #if defined(INSTINCT_WITH_CROQTILE)
     // The fused route exists only while both rows are the plan's arm at this
     // seq; the arm itself checks the concrete b3 shape and returns Unsupported.
@@ -2287,10 +2362,30 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
         if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
             return Status::Error;
         }
-        launch_q4_dp4a_gate_up_width(seq, gate_weight, up_weight,
-                                     q8_workspace.values, q8_workspace.scales,
-                                     out_dim, in_dim, gate_y, up_y);
+        // When the down row is a quantizing type and the block grid covers
+        // whole 32-row q8 blocks, the epilogue also writes the down input's q8
+        // fill into the secondary workspace and skips the f32 up store.
+        const bool emit_q8 =
+            up_q8 != nullptr &&
+            (down_type == kTypeQ4_0 || down_type == kTypeQ4_1) &&
+            out_dim % kQ8BlockValues == 0;
+        if (emit_q8 &&
+            !ensure_q8_secondary_workspace(static_cast<std::size_t>(seq) * out_dim)) {
+            return Status::Error;
+        }
+        launch_q4_dp4a_gate_up_width(
+            seq, gate_weight, up_weight, q8_workspace.values, q8_workspace.scales,
+            out_dim, in_dim, gate_y, up_y,
+            emit_q8 ? q8_secondary_workspace.values : nullptr,
+            emit_q8 ? q8_secondary_workspace.scales : nullptr);
         if (cudaGetLastError() != cudaSuccess) return Status::Error;
+        if (emit_q8) {
+            up_q8->seq = seq;
+            up_q8->in_dim = out_dim;
+            up_q8->generation = advance_q8_secondary_generation();
+            up_q8->with_terms = false;
+            up_q8->secondary = true;
+        }
         // The fused call serves both rows; keep the per-row counters aligned
         // with the two dispatches it replaces.
         plan::note(plan::Arm::Default);

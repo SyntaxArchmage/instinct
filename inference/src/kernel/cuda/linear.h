@@ -107,7 +107,13 @@ Status linear_pair(const void* weight0, const void* weight1, std::int32_t type0,
 // saving, never a semantic change). `down_type` is the weight type of the down
 // row that consumes the swiglu: when its plan key resolves to the arm and the
 // type is f16-capable, the fused route drops the f32 up store (the f16 tile
-// replaces it); otherwise up_y is written exactly as before.
+// replaces it); otherwise up_y is written exactly as before. `up_q8` optionally
+// receives the term-free q8 handle of the swiglu output written into the
+// secondary workspace by the fused multi-token gate/up epilogue when both
+// matrices are Q4_0, down_type is Q4_0/Q4_1, seq is 2..4, in_dim and out_dim
+// are multiples of 32 and the full row tile applies; the up f32 store is then
+// skipped and the handle can feed linear_residual directly. Any non-fusing path
+// leaves it empty.
 Status linear_gate_up(const void* gate_weight, const void* up_weight,
                       std::int32_t gate_type, std::int32_t up_type,
                       const float* x, int seq, int out_dim, int in_dim,
@@ -115,7 +121,8 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
                       const Q4Activation* prepared = nullptr,
                       F16Activation* swiglu = nullptr,
                       std::int32_t down_type = -1,
-                      const F16Activation* prepared_f16 = nullptr);
+                      const F16Activation* prepared_f16 = nullptr,
+                      Q4Activation* up_q8 = nullptr);
 
 // True when linear_residual for this weight type and shape routes to the
 // CroqTile Q5_K arm that consumes a live prepared f16 tile instead of reading

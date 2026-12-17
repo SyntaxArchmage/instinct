@@ -84,8 +84,11 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
     const bool q8_fill = q4_shared && !producer_tile;
     kc::Q4Activation q4;
     // The fused pair's swiglu reaches the down row as an f16 activation; gate
-    // is not materialized (the fused route computes silu in-register).
+    // is not materialized (the fused route computes silu in-register). At the
+    // multi-token decode widths the fused tile also writes the down input's q8
+    // fill into the secondary workspace, so the down row skips quantizing up.
     kc::F16Activation swiglu;
+    kc::Q4Activation up_q8;
     // The pre-norm writes its tile into the caller-owned buffer; the producer
     // stamps the handle's shape.
     kc::F16Activation pre_norm_tile;
@@ -105,11 +108,14 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
             weights.gate.data(), weights.up.data(), weights.gate.type(),
             weights.up.type(), normed, seq, ffn, hidden, /*gate_y=*/nullptr, up,
             q8_fill ? &q4 : nullptr, &swiglu, weights.down.type(),
-            producer_tile ? &pre_norm_tile : nullptr);
+            producer_tile ? &pre_norm_tile : nullptr, &up_q8);
     }
     if (status == kc::Status::Ok) {
+        const kc::Q4Activation* prepared_up =
+            up_q8.generation != 0 ? &up_q8 : nullptr;
         status = kc::linear_residual(weights.down.data(), weights.down.type(), up,
-                                     seq, hidden, ffn, x, out, &swiglu);
+                                     seq, hidden, ffn, x, out, &swiglu,
+                                     prepared_up);
     }
     return defer.finish(status);
 }

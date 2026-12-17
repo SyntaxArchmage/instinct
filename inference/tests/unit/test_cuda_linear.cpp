@@ -3773,6 +3773,213 @@ void check_linear() {
               Status::Error);
     }
 }
+// Fused MLP-down q8 handoff at the multi-token decode widths: the gate/up tile
+// epilogue writes the down input's q8 values and scales into the secondary
+// workspace, skips the f32 up store, and linear_residual consumes the stamped
+// secondary Q4Activation handle. The down result and the secondary q8/scales
+// must be bitwise with gate_up + quantize_q8_rows + residual for Q4_0 and Q4_1
+// down weights at seq 2..4.
+void check_mlp_fused_down_q8() {
+    using instinct::kernel::cuda::Q4Activation;
+    using instinct::kernel::cuda::Status;
+    constexpr int kIn = 512;
+    constexpr int kFfn = 512;
+    constexpr int kHidden = 128;
+    constexpr int kBlock = instinct::kernel::cuda::kQ8BlockValues;
+    const auto gate_weight =
+        instinct::test::q4_0_data(static_cast<std::size_t>(kFfn) * kIn);
+    const auto up_weight =
+        instinct::test::q4_0_data(static_cast<std::size_t>(kFfn) * kIn, 3);
+    const auto down_q4_0 =
+        instinct::test::q4_0_data(static_cast<std::size_t>(kHidden) * kFfn, 2);
+    const auto down_q4_1 =
+        instinct::test::q4_1_data(static_cast<std::size_t>(kHidden) * kFfn);
+    const auto norm = instinct::test::pattern(kIn, 5, 2, 13);
+
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_up;
+    instinct::test::DeviceBuffer device_down0;
+    instinct::test::DeviceBuffer device_down1;
+    instinct::test::DeviceBuffer device_norm;
+    CHECK(device_gate.allocate(gate_weight.size()));
+    CHECK(device_gate.upload(gate_weight.data(), gate_weight.size()));
+    CHECK(device_up.allocate(up_weight.size()));
+    CHECK(device_up.upload(up_weight.data(), up_weight.size()));
+    CHECK(device_down0.allocate(down_q4_0.size()));
+    CHECK(device_down0.upload(down_q4_0.data(), down_q4_0.size()));
+    CHECK(device_down1.allocate(down_q4_1.size()));
+    CHECK(device_down1.upload(down_q4_1.data(), down_q4_1.size()));
+    CHECK(device_norm.allocate(norm.size() * sizeof(float)));
+    CHECK(device_norm.upload(norm.data(), norm.size() * sizeof(float)));
+    const auto* gate_ptr = static_cast<const void*>(device_gate.data());
+    const auto* up_ptr = static_cast<const void*>(device_up.data());
+    const auto* norm_ptr = static_cast<const float*>(device_norm.data());
+    const void* down_ptrs[2] = {
+        static_cast<const void*>(device_down0.data()),
+        static_cast<const void*>(device_down1.data())};
+    const std::int32_t down_types[2] = {instinct::test::kQ4_0,
+                                        instinct::kernel::kTypeQ4_1};
+    const char* down_names[2] = {"q4_0", "q4_1"};
+
+    for (const int width : {2, 3, 4}) {
+        const auto x = instinct::test::pattern(
+            static_cast<std::size_t>(width) * kIn, 9, 4, 17);
+        const auto residual = instinct::test::pattern(
+            static_cast<std::size_t>(width) * kHidden, 3, 5, 17);
+        const auto sentinel = instinct::test::pattern(
+            static_cast<std::size_t>(width) * kFfn, 11, 3, 5);
+        instinct::test::DeviceBuffer device_x;
+        instinct::test::DeviceBuffer device_residual;
+        instinct::test::DeviceBuffer device_normed;
+        instinct::test::DeviceBuffer device_up_fused;
+        instinct::test::DeviceBuffer device_ref_up;
+        instinct::test::DeviceBuffer device_y_fused;
+        instinct::test::DeviceBuffer device_y_ref;
+        CHECK(device_x.allocate(x.size() * sizeof(float)));
+        CHECK(device_residual.allocate(residual.size() * sizeof(float)));
+        CHECK(device_normed.allocate(x.size() * sizeof(float)));
+        CHECK(device_up_fused.allocate(sentinel.size() * sizeof(float)));
+        CHECK(device_ref_up.allocate(sentinel.size() * sizeof(float)));
+        CHECK(device_y_fused.allocate(
+            static_cast<std::size_t>(width) * kHidden * sizeof(float)));
+        CHECK(device_y_ref.allocate(
+            static_cast<std::size_t>(width) * kHidden * sizeof(float)));
+        CHECK(device_x.upload(x.data(), x.size() * sizeof(float)));
+        CHECK(device_residual.upload(residual.data(),
+                                     residual.size() * sizeof(float)));
+        const auto* x_ptr = static_cast<const float*>(device_x.data());
+        const auto* residual_ptr =
+            static_cast<const float*>(device_residual.data());
+        auto* normed = static_cast<float*>(device_normed.data());
+        auto* up_fused_ptr = static_cast<float*>(device_up_fused.data());
+        auto* ref_up_ptr = static_cast<float*>(device_ref_up.data());
+        auto* y_fused_ptr = static_cast<float*>(device_y_fused.data());
+        auto* y_ref_ptr = static_cast<float*>(device_y_ref.data());
+        for (const bool prepared : {true, false}) {
+            const float* input_ptr = x_ptr;
+            Q4Activation input_handle;
+            if (prepared) {
+                CHECK(instinct::kernel::cuda::rms_norm_q4(
+                          x_ptr, norm_ptr, width, kIn, 1e-5f, normed,
+                          &input_handle) == Status::Ok);
+                input_ptr = normed;
+            }
+            CHECK(device_up_fused.upload(sentinel.data(),
+                                         sentinel.size() * sizeof(float)));
+            for (int down = 0; down < 2; ++down) {
+                Q4Activation up_q8;
+                const std::int32_t down_type = down_types[down];
+                if (prepared) {
+                    CHECK(instinct::kernel::cuda::rms_norm_q4(
+                              x_ptr, norm_ptr, width, kIn, 1e-5f, normed,
+                              &input_handle) == Status::Ok);
+                }
+                CHECK(instinct::kernel::cuda::linear_gate_up(
+                          gate_ptr, up_ptr, instinct::test::kQ4_0,
+                          instinct::test::kQ4_0, input_ptr, width, kFfn, kIn,
+                          nullptr, up_fused_ptr,
+                          prepared ? &input_handle : nullptr, nullptr, down_type,
+                          nullptr, &up_q8) == Status::Ok);
+                CHECK(up_q8.seq == width);
+                CHECK(up_q8.in_dim == kFfn);
+                CHECK(up_q8.generation != 0);
+                CHECK(!up_q8.with_terms);
+                CHECK(up_q8.secondary);
+                // The fused epilogue must skip the f32 up store.
+                std::vector<float> up_bytes(sentinel.size());
+                CHECK(device_up_fused.download(up_bytes.data(),
+                                               sentinel.size() * sizeof(float)));
+                CHECK(std::memcmp(up_bytes.data(), sentinel.data(),
+                                  sentinel.size() * sizeof(float)) == 0);
+                CHECK(instinct::kernel::cuda::linear_residual(
+                          down_ptrs[down], down_type, up_fused_ptr, width,
+                          kHidden, kFfn, residual_ptr, y_fused_ptr, nullptr,
+                          &up_q8) == Status::Ok);
+
+                // Reference: the unfused gate/up pair (writes f32 up) followed by
+                // the down residual that quantizes it itself.
+                Q4Activation ref_input;
+                const float* ref_input_ptr = input_ptr;
+                if (prepared) {
+                    CHECK(instinct::kernel::cuda::rms_norm_q4(
+                              x_ptr, norm_ptr, width, kIn, 1e-5f, normed,
+                              &ref_input) == Status::Ok);
+                    ref_input_ptr = normed;
+                }
+                CHECK(instinct::kernel::cuda::linear_gate_up(
+                          gate_ptr, up_ptr, instinct::test::kQ4_0,
+                          instinct::test::kQ4_0, ref_input_ptr, width, kFfn, kIn,
+                          nullptr, ref_up_ptr,
+                          prepared ? &ref_input : nullptr, nullptr, -1, nullptr,
+                          nullptr) == Status::Ok);
+                CHECK(instinct::kernel::cuda::linear_residual(
+                          down_ptrs[down], down_type, ref_up_ptr, width, kHidden,
+                          kFfn, residual_ptr, y_ref_ptr, nullptr, nullptr) ==
+                      Status::Ok);
+                const std::size_t y_elements =
+                    static_cast<std::size_t>(width) * kHidden;
+                std::vector<float> got(y_elements);
+                std::vector<float> want(y_elements);
+                CHECK(device_y_fused.download(got.data(),
+                                              y_elements * sizeof(float)));
+                CHECK(device_y_ref.download(want.data(),
+                                            y_elements * sizeof(float)));
+                const bool out_ok =
+                    std::memcmp(got.data(), want.data(),
+                                y_elements * sizeof(float)) == 0;
+                const std::size_t q8_elements =
+                    static_cast<std::size_t>(width) * kFfn;
+                const std::size_t scales_count =
+                    static_cast<std::size_t>(width) * (kFfn / kBlock);
+                std::vector<std::int8_t> sec_q8(q8_elements);
+                std::vector<float> sec_scales(scales_count);
+                std::vector<std::int8_t> ref_q8(q8_elements);
+                std::vector<float> ref_scales(scales_count);
+                instinct::test::check_cuda(
+                    cudaMemcpy(sec_q8.data(),
+                               instinct::kernel::cuda::q8_secondary_workspace.values,
+                               q8_elements * sizeof(std::int8_t),
+                               cudaMemcpyDeviceToHost),
+                    "cudaMemcpy secondary q8 values");
+                instinct::test::check_cuda(
+                    cudaMemcpy(sec_scales.data(),
+                               instinct::kernel::cuda::q8_secondary_workspace.scales,
+                               scales_count * sizeof(float),
+                               cudaMemcpyDeviceToHost),
+                    "cudaMemcpy secondary q8 scales");
+                // The reference down residual left its quantized up in the
+                // primary workspace.
+                instinct::test::check_cuda(
+                    cudaMemcpy(ref_q8.data(),
+                               instinct::kernel::cuda::q8_workspace.values,
+                               q8_elements * sizeof(std::int8_t),
+                               cudaMemcpyDeviceToHost),
+                    "cudaMemcpy reference q8 values");
+                instinct::test::check_cuda(
+                    cudaMemcpy(ref_scales.data(),
+                               instinct::kernel::cuda::q8_workspace.scales,
+                               scales_count * sizeof(float),
+                               cudaMemcpyDeviceToHost),
+                    "cudaMemcpy reference q8 scales");
+                const bool q8_ok =
+                    std::memcmp(sec_q8.data(), ref_q8.data(), q8_elements) == 0;
+                const bool scales_ok =
+                    std::memcmp(sec_scales.data(), ref_scales.data(),
+                                scales_count * sizeof(float)) == 0;
+                std::printf("mlp fused down q8 seq=%d down=%s prepared=%d: "
+                            "down=%s q8=%s scales=%s up_store=skipped\n",
+                            width, down_names[down], prepared ? 1 : 0,
+                            out_ok ? "bitwise" : "DIFF",
+                            q8_ok ? "bitwise" : "DIFF",
+                            scales_ok ? "bitwise" : "DIFF");
+                CHECK(out_ok);
+                CHECK(q8_ok);
+                CHECK(scales_ok);
+            }
+        }
+    }
+}
+
 // Time the 27B MLP gate shape at the serving sweep's decode widths and at
 // prefill chunk widths; this is a readout, not a gate (no performance assert).
 // Prefill re-reads the weight once per 8-token tile, so the per-token cost
@@ -3809,6 +4016,7 @@ int main() {
         check_q4_pair();
         check_q4_pair_guard();
         check_mlp_gate_up_pair();
+        check_mlp_fused_down_q8();
         check_alpha_beta_scaling();
         check_alpha_beta_pair();
         check_alpha_beta_pair_guard();
