@@ -442,6 +442,118 @@ void check_qk_norm_rope_at(int heads, int kv_heads, int head_dim, int rot,
     }
 }
 
+// The grouped-decode variant with per-row positions must be the four-launch
+// sequence's bitwise drop-in: qg and k rows are normalized with the same
+// block_sum width and then RoPE-updated with each row's own absolute position.
+void check_qk_norm_rope_rows_at(int heads, int kv_heads, int head_dim, int rot,
+                                const int* positions, int rows, const char* name) {
+    using Status = instinct::kernel::cuda::Status;
+    constexpr int kContext = 128;
+    constexpr float kEps = 1e-6f;
+    const int half = rot / 2;
+    const std::size_t qg_values =
+        static_cast<std::size_t>(rows) * heads * 2 * head_dim;
+    const std::size_t q_values =
+        static_cast<std::size_t>(rows) * heads * head_dim;
+    const std::size_t k_values =
+        static_cast<std::size_t>(rows) * kv_heads * head_dim;
+    const std::size_t qg_bytes = qg_values * sizeof(float);
+    const std::size_t q_bytes = q_values * sizeof(float);
+    const std::size_t k_bytes = k_values * sizeof(float);
+    const std::size_t weight_bytes =
+        static_cast<std::size_t>(head_dim) * sizeof(float);
+
+    const auto qg = instinct::test::pattern(qg_values, 5, 7, 13);
+    const auto k = instinct::test::pattern(k_values, 3, 11, 17);
+    const auto q_weight = instinct::test::pattern(head_dim, 7, 2, 19);
+    const auto k_weight = instinct::test::pattern(head_dim, 11, 3, 23);
+    std::vector<float> cos_table;
+    std::vector<float> sin_table;
+    if (rot > 0) {
+        std::vector<float> inv(static_cast<std::size_t>(half));
+        cos_table.resize(static_cast<std::size_t>(kContext) * half);
+        sin_table.resize(cos_table.size());
+        instinct::kernel::rope_inv_freq(rot, 10000.0f, inv.data());
+        for (int p = 0; p < kContext; ++p) {
+            instinct::kernel::rope_tables(inv.data(), rot, p,
+                                          cos_table.data() + p * half,
+                                          sin_table.data() + p * half);
+        }
+    }
+    instinct::kernel::cuda::RopeBatchPositions batch{};
+    for (int row = 0; row < rows; ++row) {
+        batch.value[row] = positions[row];
+    }
+
+    instinct::test::DeviceBuffer device_qg;
+    instinct::test::DeviceBuffer device_q_ref;
+    instinct::test::DeviceBuffer device_q_fused;
+    instinct::test::DeviceBuffer device_k_ref;
+    instinct::test::DeviceBuffer device_k_fused;
+    instinct::test::DeviceBuffer device_q_weight;
+    instinct::test::DeviceBuffer device_k_weight;
+    instinct::test::DeviceBuffer device_cos;
+    instinct::test::DeviceBuffer device_sin;
+    CHECK(device_qg.allocate(qg_bytes));
+    CHECK(device_q_ref.allocate(q_bytes));
+    CHECK(device_q_fused.allocate(q_bytes));
+    CHECK(device_k_ref.allocate(k_bytes));
+    CHECK(device_k_fused.allocate(k_bytes));
+    CHECK(device_q_weight.allocate(weight_bytes));
+    CHECK(device_k_weight.allocate(weight_bytes));
+    CHECK(device_qg.upload(qg.data(), qg_bytes));
+    CHECK(device_q_weight.upload(q_weight.data(), weight_bytes));
+    CHECK(device_k_weight.upload(k_weight.data(), weight_bytes));
+    CHECK(device_k_ref.upload(k.data(), k_bytes));
+    CHECK(device_k_fused.upload(k.data(), k_bytes));
+    const float* cos_ptr = nullptr;
+    const float* sin_ptr = nullptr;
+    if (rot > 0) {
+        const std::size_t table_bytes = cos_table.size() * sizeof(float);
+        CHECK(device_cos.allocate(table_bytes));
+        CHECK(device_sin.allocate(table_bytes));
+        CHECK(device_cos.upload(cos_table.data(), table_bytes));
+        CHECK(device_sin.upload(sin_table.data(), table_bytes));
+        cos_ptr = static_cast<const float*>(device_cos.data());
+        sin_ptr = static_cast<const float*>(device_sin.data());
+    }
+    const auto* qg_ptr = static_cast<const float*>(device_qg.data());
+    const auto* q_weight_ptr = static_cast<const float*>(device_q_weight.data());
+    const auto* k_weight_ptr = static_cast<const float*>(device_k_weight.data());
+    CHECK(instinct::kernel::cuda::rms_norm_strided(
+              qg_ptr, q_weight_ptr, rows * heads, head_dim, 2 * head_dim,
+              head_dim, kEps,
+              static_cast<float*>(device_q_ref.data())) == Status::Ok);
+    CHECK(instinct::kernel::cuda::rms_norm(
+              static_cast<float*>(device_k_ref.data()), k_weight_ptr,
+              rows * kv_heads, head_dim, kEps,
+              static_cast<float*>(device_k_ref.data())) == Status::Ok);
+    CHECK(instinct::kernel::cuda::rope_positioned_rows(
+              static_cast<float*>(device_q_ref.data()), rows, heads, head_dim,
+              rot, cos_ptr, sin_ptr, batch) == Status::Ok);
+    CHECK(instinct::kernel::cuda::rope_positioned_rows(
+              static_cast<float*>(device_k_ref.data()), rows, kv_heads,
+              head_dim, rot, cos_ptr, sin_ptr, batch) == Status::Ok);
+    CHECK(instinct::kernel::cuda::attention_qk_norm_rope_rows(
+              qg_ptr, static_cast<float*>(device_k_fused.data()),
+              static_cast<float*>(device_q_fused.data()), q_weight_ptr,
+              k_weight_ptr, heads, kv_heads, head_dim, rot, cos_ptr, sin_ptr,
+              batch, kEps, rows) == Status::Ok);
+    std::vector<float> reference(q_values);
+    std::vector<float> actual(q_values);
+    std::vector<float> reference_k(k_values);
+    std::vector<float> actual_k(k_values);
+    CHECK(device_q_ref.download(reference.data(), q_bytes));
+    CHECK(device_q_fused.download(actual.data(), q_bytes));
+    CHECK(device_k_ref.download(reference_k.data(), k_bytes));
+    CHECK(device_k_fused.download(actual_k.data(), k_bytes));
+    std::printf("qk norm rope rows %s rows=%d: q=%s k=%s\n", name, rows,
+                actual == reference ? "bitwise" : "DIFF",
+                actual_k == reference_k ? "bitwise" : "DIFF");
+    CHECK(actual == reference);
+    CHECK(actual_k == reference_k);
+}
+
 // The prefill key-split rung cut the tiled row's key range into contiguous
 // chunks and folds them back in split order, so one split must reproduce the
 // unsplit tiled kernel bitwise and four splits only regroup the accumulation.
@@ -690,6 +802,14 @@ void check_qk_norm_rope() {
     // rot == 0 keeps both norms and skips RoPE without tables.
     const int plain_position[] = {5};
     check_qk_norm_rope_at(4, 2, 32, 0, plain_position, 1);
+    // Grouped decode: distinct per-row absolute positions at the deployed,
+    // narrow and unrotated shapes, bitwise with the four-launch sequence.
+    const int deployed_rows[] = {0, 5, 63, 127};
+    check_qk_norm_rope_rows_at(24, 4, 256, 128, deployed_rows, 4, "deployed");
+    const int narrow_rows[] = {2, 9, 31};
+    check_qk_norm_rope_rows_at(8, 2, 64, 64, narrow_rows, 3, "narrow");
+    const int plain_rows[] = {5, 7};
+    check_qk_norm_rope_rows_at(4, 2, 32, 0, plain_rows, 2, "plain");
 
     // The fused entry only covers widths the rms_norm launch runs as a single
     // head_dim-wide block; everything else must fall back.
@@ -746,6 +866,43 @@ void check_qk_norm_rope() {
     CHECK(instinct::kernel::cuda::attention_qk_norm_rope(
               ptr, out, out, ptr, ptr, kHeads, kKvHeads, 288, 0, nullptr,
               nullptr, 0, 1e-6f) == Status::Unsupported);
+    // The per-row-position wrapper fails closed on bad rows, positions and
+    // tables, and rejects shapes the scalar gate rejects.
+    instinct::kernel::cuda::RopeBatchPositions good_rows{};
+    good_rows.value[0] = 0;
+    good_rows.value[1] = 3;
+    instinct::kernel::cuda::RopeBatchPositions bad_rows = good_rows;
+    bad_rows.value[1] = -1;
+    const auto expect_rows_error = [&](const float* qg, float* k,
+                                       float* q_out, const float* q_weight,
+                                       const float* k_weight, int heads,
+                                       int kv_heads, int head_dim, int rot,
+                                       const float* cos, const float* sin,
+                                       instinct::kernel::cuda::RopeBatchPositions
+                                           positions,
+                                       int rows) {
+        CHECK(instinct::kernel::cuda::attention_qk_norm_rope_rows(
+                  qg, k, q_out, q_weight, k_weight, heads, kv_heads, head_dim,
+                  rot, cos, sin, positions, 1e-6f, rows) == Status::Error);
+    };
+    expect_rows_error(nullptr, out, out, ptr, ptr, kHeads, kKvHeads, kHeadDim,
+                      kRot, ptr, ptr, good_rows, 2);
+    expect_rows_error(ptr, out, out, ptr, ptr, kHeads, kKvHeads, kHeadDim, kRot,
+                      ptr, ptr, good_rows, 0);
+    expect_rows_error(ptr, out, out, ptr, ptr, kHeads, kKvHeads, kHeadDim, kRot,
+                      ptr, ptr, good_rows, 17);
+    expect_rows_error(ptr, out, out, ptr, ptr, kHeads, kKvHeads, kHeadDim, kRot,
+                      ptr, ptr, bad_rows, 2);
+    expect_rows_error(ptr, out, out, ptr, ptr, kHeads, kKvHeads, kHeadDim, 33,
+                      ptr, ptr, good_rows, 2);
+    expect_rows_error(ptr, out, out, ptr, ptr, kHeads, kKvHeads, kHeadDim, kRot,
+                      nullptr, ptr, good_rows, 2);
+    CHECK(instinct::kernel::cuda::attention_qk_norm_rope_rows(
+              ptr, out, out, ptr, ptr, kHeads, kKvHeads, 33, 0, nullptr,
+              nullptr, good_rows, 1e-6f, 2) == Status::Unsupported);
+    CHECK(instinct::kernel::cuda::attention_qk_norm_rope_rows(
+              ptr, out, out, ptr, ptr, kHeads, kKvHeads, 288, 0, nullptr,
+              nullptr, good_rows, 1e-6f, 2) == Status::Unsupported);
 }
 
 void check_batch(bool split) {

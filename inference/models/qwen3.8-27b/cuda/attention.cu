@@ -476,18 +476,30 @@ kc::Status attention_core_batch(const Config& config,
 
     runtime::cuda::DeferredFreeScope deferred_frees;
     kc::DeferSync defer;
-    kc::Status status = attention_qk_norm(
-        weights, qg, k, q, batch, dims.heads, dims.kv_heads, dims.key_length,
-        config.rms_epsilon);
-    if (status == kc::Status::Ok) {
-        status = kc::rope_positioned_rows(q, batch, dims.heads,
-                                          dims.key_length, rot, cos_table,
-                                          sin_table, rope_positions);
-    }
-    if (status == kc::Status::Ok) {
-        status = kc::rope_positioned_rows(k, batch, dims.kv_heads,
-                                          dims.key_length, rot, cos_table,
-                                          sin_table, rope_positions);
+    kc::Status status;
+    if (kc::attention_qk_norm_rope_supported(dims.key_length)) {
+        // One per-head launch replaces the q/k norm pair and both row-positioned
+        // RoPE launches, indexing each batch row's absolute position from the
+        // record; it is the four-launch sequence's bitwise drop-in.
+        status = kc::attention_qk_norm_rope_rows(
+            qg, k, q, static_cast<const float*>(weights.q_norm.data()),
+            static_cast<const float*>(weights.k_norm.data()), dims.heads,
+            dims.kv_heads, dims.key_length, rot, cos_table, sin_table,
+            rope_positions, config.rms_epsilon, batch);
+    } else {
+        status = attention_qk_norm(weights, qg, k, q, batch, dims.heads,
+                                   dims.kv_heads, dims.key_length,
+                                   config.rms_epsilon);
+        if (status == kc::Status::Ok) {
+            status = kc::rope_positioned_rows(q, batch, dims.heads,
+                                              dims.key_length, rot, cos_table,
+                                              sin_table, rope_positions);
+        }
+        if (status == kc::Status::Ok) {
+            status = kc::rope_positioned_rows(k, batch, dims.kv_heads,
+                                              dims.key_length, rot, cos_table,
+                                              sin_table, rope_positions);
+        }
     }
     if (status != kc::Status::Ok) return defer.finish(status);
 

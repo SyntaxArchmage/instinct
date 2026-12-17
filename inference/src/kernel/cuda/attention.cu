@@ -5,6 +5,7 @@
 #include "launch.cuh"
 #include "q8_workspace.cuh"
 #include "reduction.cuh"
+#include "rope.h"
 
 #include <cuda_pipeline.h>
 #include <cuda_runtime.h>
@@ -1494,17 +1495,19 @@ constexpr const SplitBatchLauncher* kSplitTierLaunchers[] = {
 // One block per (token row, head row), the q heads first and then the KV heads
 // of each row. Every block runs the same block_sum the rms_norm launch uses for
 // a row of this width, so the scale is that launch's bit for bit; the
-// normalized row is staged in shared memory and the RoPE pair update at
-// base_position + row follows one barrier, so the four prologue launches become
-// one for every token width. A pair thread owns i and i + rot/2, which are
-// exactly rope_positioned_kernel's two writes for pair i.
-__global__ void attention_qk_norm_rope_kernel(
+// normalized row is staged in shared memory and the RoPE pair update follows
+// one barrier, so the four prologue launches become one for every token width.
+// A pair thread owns i and i + rot/2, which are exactly rope_positioned_kernel's
+// two writes for pair i. Indexed selects the absolute position: false uses
+// base_position + row (one contiguous token block), true uses the per-row
+// positions record (group decode sequences with independent position cursors).
+template <bool Indexed>
+__device__ __forceinline__ void attention_qk_norm_rope_block(
     const float* __restrict__ qg, float* __restrict__ k, float* __restrict__ q_out,
     const float* __restrict__ q_weight, const float* __restrict__ k_weight,
-    int rows, int heads, int kv_heads, int head_dim, int half_rot,
+    int heads, int kv_heads, int head_dim, int half_rot,
     const float* __restrict__ cos_table, const float* __restrict__ sin_table,
-    int base_position, float eps) {
-    chain_wait();
+    int base_position, const RopeBatchPositions& positions, float eps) {
     const int per_row = heads + kv_heads;
     const int block = static_cast<int>(blockIdx.x);
     const int row = block / per_row;
@@ -1527,7 +1530,12 @@ __global__ void attention_qk_norm_rope_kernel(
     __shared__ float normalized[kAttentionQkNormRopeMaxHeadDim];
     normalized[lane] = value * scale * row_weight[lane];
     __syncthreads();
-    const int position = base_position + row;
+    int position;
+    if constexpr (Indexed) {
+        position = positions.value[row];
+    } else {
+        position = base_position + row;
+    }
     if (lane < half_rot) {
         const float a = normalized[lane];
         const float b = normalized[lane + half_rot];
@@ -1542,6 +1550,36 @@ __global__ void attention_qk_norm_rope_kernel(
         // the pair thread above already wrote; the tail is not rotated.
         row_out[lane] = normalized[lane];
     }
+}
+
+__global__ void attention_qk_norm_rope_kernel(
+    const float* __restrict__ qg, float* __restrict__ k, float* __restrict__ q_out,
+    const float* __restrict__ q_weight, const float* __restrict__ k_weight,
+    int rows, int heads, int kv_heads, int head_dim, int half_rot,
+    const float* __restrict__ cos_table, const float* __restrict__ sin_table,
+    int base_position, float eps) {
+    chain_wait();
+    attention_qk_norm_rope_block<false>(
+        qg, k, q_out, q_weight, k_weight, heads, kv_heads, head_dim, half_rot,
+        cos_table, sin_table, base_position, RopeBatchPositions{}, eps);
+    (void)rows;
+    chain_trigger();
+}
+
+// Group-decode variant: the same per-(row, head) block body with each row's
+// absolute position taken from the positions record, replacing the q/k norm and
+// row-positioned RoPE pair in one launch for grouped sequences whose position
+// cursors differ.
+__global__ void attention_qk_norm_rope_rows_kernel(
+    const float* __restrict__ qg, float* __restrict__ k, float* __restrict__ q_out,
+    const float* __restrict__ q_weight, const float* __restrict__ k_weight,
+    int heads, int kv_heads, int head_dim, int half_rot,
+    const float* __restrict__ cos_table, const float* __restrict__ sin_table,
+    RopeBatchPositions positions, float eps) {
+    chain_wait();
+    attention_qk_norm_rope_block<true>(
+        qg, k, q_out, q_weight, k_weight, heads, kv_heads, head_dim, half_rot,
+        cos_table, sin_table, 0, positions, eps);
     chain_trigger();
 }
 }  // namespace
@@ -1847,6 +1885,35 @@ Status attention_qk_norm_rope(const float* qg, float* k, float* q_out,
                  dim3(static_cast<unsigned>(blocks)), qg, k, q_out, q_weight,
                  k_weight, rows, heads, kv_heads, head_dim, rot / 2, cos_table,
                  sin_table, position, eps);
+    return finish_launch();
+}
+
+Status attention_qk_norm_rope_rows(const float* qg, float* k, float* q_out,
+                                   const float* q_weight, const float* k_weight,
+                                   int heads, int kv_heads, int head_dim, int rot,
+                                   const float* cos_table, const float* sin_table,
+                                   RopeBatchPositions positions, float eps,
+                                   int rows) {
+    if (qg == nullptr || k == nullptr || q_out == nullptr ||
+        q_weight == nullptr || k_weight == nullptr || rows <= 0 ||
+        rows > kBatchKernelMax || !valid_shape(heads, kv_heads, head_dim)) {
+        return Status::Error;
+    }
+    for (int row = 0; row < rows; ++row) {
+        if (positions.value[row] < 0) return Status::Error;
+    }
+    if (!attention_qk_norm_rope_supported(head_dim)) return Status::Unsupported;
+    if (rot < 0 || rot > head_dim || rot % 2 != 0) return Status::Error;
+    if (rot > 0 && (cos_table == nullptr || sin_table == nullptr)) {
+        return Status::Error;
+    }
+    const long long blocks =
+        static_cast<long long>(rows) * (heads + kv_heads);
+    if (blocks > 0x7fffffffLL) return Status::Error;
+    launch_chain(true, dim3(head_dim), attention_qk_norm_rope_rows_kernel,
+                 dim3(static_cast<unsigned>(blocks)), qg, k, q_out, q_weight,
+                 k_weight, heads, kv_heads, head_dim, rot / 2, cos_table,
+                 sin_table, positions, eps);
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

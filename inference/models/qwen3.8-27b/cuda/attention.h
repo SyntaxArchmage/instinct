@@ -150,9 +150,12 @@ constexpr int decode_splits(int total) {
     return 4;
 }
 
-// Group core for a decode step: q/k norm and RoPE over the group rows, one
-// batched attention launch for the sequences still below split-KV depth, one
-// group split/combine launch for deeper sequences, and one group sigmoid gate.
+// Group core for a decode step: q/k norm and RoPE over the group rows (one
+// fused per-head launch when the head width is supported, indexing each row's
+// absolute position from the group's positions; the norm + row-RoPE sequence
+// otherwise), one batched attention launch for the sequences still below
+// split-KV depth, one group split/combine launch for deeper sequences, and one
+// group sigmoid gate.
 // qg is [batch, 2*q_dim] and k/v are the group's newly projected [batch, kv_dim]
 // rows, copied into each sequence's cache at its position cursor. Writes
 // workspace->attn [batch, q_dim]. Each sequence uses the same attention path

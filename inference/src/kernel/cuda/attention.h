@@ -1,5 +1,6 @@
 #pragma once
 
+#include "rope.h"
 #include "status.h"
 
 #include <cstddef>
@@ -301,4 +302,19 @@ Status attention_qk_norm_rope(const float* qg, float* k, float* q_out,
                               int heads, int kv_heads, int head_dim, int rot,
                               const float* cos_table, const float* sin_table,
                               int position, float eps, int rows = 1);
+
+// Group variant: the same fused q/k RMS-norm + RoPE prologue for up to
+// kBatchKernelMax rows, with each token row's absolute position taken from
+// `positions` (rope_positioned_rows's record) instead of position + row. qg, k,
+// q_out, weights and cos/sin have the same layouts as attention_qk_norm_rope;
+// rows must be in 1..kBatchKernelMax and every position non-negative. Outputs
+// are bitwise with rms_norm_strided(qg) + rms_norm(k) + rope_positioned_rows on
+// q and k with the same rot, tables and positions. Synchronous; no caller
+// scratch.
+Status attention_qk_norm_rope_rows(const float* qg, float* k, float* q_out,
+                                   const float* q_weight, const float* k_weight,
+                                   int heads, int kv_heads, int head_dim, int rot,
+                                   const float* cos_table, const float* sin_table,
+                                   RopeBatchPositions positions, float eps,
+                                   int rows);
 }  // namespace instinct::kernel::cuda
