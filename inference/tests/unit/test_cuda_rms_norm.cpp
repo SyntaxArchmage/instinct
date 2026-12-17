@@ -6,6 +6,8 @@
 
 #include <cuda_fp16.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -428,6 +430,132 @@ void check_q4_two_block_bitwise() {
     CHECK(tile_ok);
 }
 
+// The fused producer's q8 workspace contract for the multi-row GDN ssm-norm
+// shapes: the lane-major int8 words, per-block scales and min-term plane must
+// match the plain epilogue + q8 quantization, and the f32 row stays bitwise.
+struct Q8Reference {
+    std::vector<std::int8_t> values;
+    std::vector<float> scales;
+    std::vector<int> sums;
+};
+
+Q8Reference q8_reference(const std::vector<float>& x) {
+    Q8Reference reference;
+    constexpr int kBlock = instinct::kernel::cuda::kQ8BlockValues;
+    const std::size_t blocks = x.size() / kBlock;
+    reference.values.resize(x.size());
+    reference.scales.resize(blocks);
+    reference.sums.resize(blocks);
+    for (std::size_t block = 0; block < blocks; ++block) {
+        const float* src = x.data() + block * kBlock;
+        float max_abs = 0.0f;
+        for (int i = 0; i < kBlock; ++i) {
+            max_abs = std::max(max_abs, std::fabs(src[i]));
+        }
+        const float scale = instinct::kernel::cuda::q8_scale(max_abs);
+        const float inv = instinct::kernel::cuda::q8_inv_scale(scale);
+        reference.scales[block] = scale;
+        std::int8_t* dst = reference.values.data() + block * kBlock;
+        int sum = 0;
+        for (int group = 0; group < kBlock / 4; ++group) {
+            const int offset = instinct::kernel::cuda::q8_group_offset(group);
+            for (int j = 0; j < 4; ++j) {
+                const float value = src[group * 4 + j];
+                const std::int8_t packed =
+                    std::isnan(value) ? 0
+                                      : instinct::kernel::cuda::q8_value(value, inv);
+                dst[offset + j] = packed;
+                sum += packed;
+            }
+        }
+        reference.sums[block] = sum;
+    }
+    return reference;
+}
+
+void check_silu_mul_q8_workspace_case(int rows, int size, const char* name) {
+    constexpr float kEps = 1e-5f;
+    constexpr int kBlock = instinct::kernel::cuda::kQ8BlockValues;
+    const std::size_t elements = static_cast<std::size_t>(rows) * size;
+    const std::size_t blocks = elements / kBlock;
+    const std::vector<float> x = instinct::test::pattern(elements, 9, 4, 17);
+    const std::vector<float> gate = instinct::test::pattern(elements, 3, 5, 17);
+    std::vector<float> weight(size);
+    for (int i = 0; i < size; ++i) {
+        weight[i] = 0.5f + static_cast<float>(i % 5) * 0.25f;
+    }
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_weight;
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_plain;
+    instinct::test::DeviceBuffer device_fused;
+    const std::size_t bytes = elements * sizeof(float);
+    CHECK(device_x.allocate(bytes));
+    CHECK(device_weight.allocate(weight.size() * sizeof(float)));
+    CHECK(device_gate.allocate(bytes));
+    CHECK(device_plain.allocate(bytes));
+    CHECK(device_fused.allocate(bytes));
+    CHECK(device_x.upload(x.data(), bytes));
+    CHECK(device_weight.upload(weight.data(), weight.size() * sizeof(float)));
+    CHECK(device_gate.upload(gate.data(), bytes));
+    const float* x_ptr = static_cast<const float*>(device_x.data());
+    const float* weight_ptr = static_cast<const float*>(device_weight.data());
+    const float* gate_ptr = static_cast<const float*>(device_gate.data());
+    CHECK(instinct::kernel::cuda::rms_norm_silu_mul(
+              x_ptr, weight_ptr, gate_ptr, rows, size, kEps,
+              static_cast<float*>(device_plain.data())) ==
+          instinct::kernel::cuda::Status::Ok);
+    std::uint64_t generation = 0;
+    CHECK(instinct::kernel::cuda::rms_norm_silu_mul_q8(
+              x_ptr, weight_ptr, gate_ptr, rows, size, kEps,
+              static_cast<float*>(device_fused.data()), &generation) ==
+          instinct::kernel::cuda::Status::Ok);
+    CHECK(generation != 0);
+    std::vector<float> plain(elements);
+    std::vector<float> fused(elements);
+    CHECK(device_plain.download(plain.data(), bytes));
+    CHECK(device_fused.download(fused.data(), bytes));
+    const bool row_ok = std::memcmp(plain.data(), fused.data(), bytes) == 0;
+    const Q8Reference reference = q8_reference(plain);
+    std::vector<std::int8_t> values(elements);
+    std::vector<float> scales(blocks);
+    std::vector<float2> terms(blocks);
+    instinct::test::check_cuda(
+        cudaMemcpy(values.data(), instinct::kernel::cuda::q8_workspace.values,
+                   elements * sizeof(std::int8_t), cudaMemcpyDeviceToHost),
+        "cudaMemcpy rms producer q8 values");
+    instinct::test::check_cuda(
+        cudaMemcpy(scales.data(), instinct::kernel::cuda::q8_workspace.scales,
+                   blocks * sizeof(float), cudaMemcpyDeviceToHost),
+        "cudaMemcpy rms producer q8 scales");
+    instinct::test::check_cuda(
+        cudaMemcpy(terms.data(), instinct::kernel::cuda::q8_workspace.min_terms,
+                   blocks * sizeof(float2), cudaMemcpyDeviceToHost),
+        "cudaMemcpy rms producer q8 min terms");
+    bool terms_ok = true;
+    for (std::size_t block = 0; block < blocks; ++block) {
+        const float sum = static_cast<float>(reference.sums[block]);
+        terms_ok = terms_ok &&
+                   std::memcmp(&terms[block].x, &reference.scales[block],
+                               sizeof(float)) == 0 &&
+                   std::memcmp(&terms[block].y, &sum, sizeof(float)) == 0;
+    }
+    const bool values_ok =
+        std::memcmp(values.data(), reference.values.data(), elements) == 0;
+    const bool scales_ok =
+        std::memcmp(scales.data(), reference.scales.data(),
+                    blocks * sizeof(float)) == 0;
+    std::printf("rms_norm_silu_mul_q8 workspace (rows %d, size %d %s): "
+                "f32=%s q8=%s scales=%s terms=%s\n",
+                rows, size, name, row_ok ? "bitwise" : "DIFF",
+                values_ok ? "bitwise" : "DIFF", scales_ok ? "bitwise" : "DIFF",
+                terms_ok ? "bitwise" : "DIFF");
+    CHECK(row_ok);
+    CHECK(values_ok);
+    CHECK(scales_ok);
+    CHECK(terms_ok);
+}
+
 void check_rms_norm() {
     check_case(7, 1000, 1000, "cuda rms_norm");
     check_case(3, 8, 16, "cuda rms_norm strided");
@@ -439,6 +567,11 @@ void check_rms_norm() {
     // supported width; both must keep the plain epilogue's f32 row.
     check_silu_mul_q8_case(48, 128, "deployed");
     check_silu_mul_q8_case(3, 256, "multi-row");
+    // GDN ssm-norm multi-row producer shapes (decode batch and prefill rows)
+    // must keep the q8/scales/terms plane bitwise with the plain path.
+    check_silu_mul_q8_workspace_case(48, 128, "gdn decode row");
+    check_silu_mul_q8_workspace_case(192, 128, "gdn batch rows");
+    check_silu_mul_q8_workspace_case(1536, 128, "gdn prefill rows");
     // The deployed prefill tile (128 x 5120, the pair's activation), the decode
     // split producer (one row, five segments) and the all-NaN block.
     check_q4_tile_case(128, 5120, false, "prefill");

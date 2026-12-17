@@ -86,11 +86,15 @@ instinct::kernel::cuda::Status gdn_core(
 // Group core: the conv/scan still run per sequence (their window/recurrent
 // state is per sequence), but L2-norm and gated RMS run once over the batch
 // rows. `workspace` holds the group projections and receives convolved/o;
-// `states[i]`/`pasts[i]` belong to sequence i.
+// `states[i]`/`pasts[i]` belong to sequence i. `ssm_activation` optionally
+// receives the term-filled q8 handle of `o` when the fused RMS epilogue filled
+// it for the batched ssm_out projection; a zero handle means gdn_out must
+// quantize.
 instinct::kernel::cuda::Status gdn_core_batch(
     const Config& config, const DeviceGdnWeights& weights,
     DeviceGdnWorkspace* workspace, DeviceGdnState* const* states,
-    const int* pasts, int batch);
+    const int* pasts, int batch,
+    instinct::kernel::cuda::Q4Activation* ssm_activation = nullptr);
 
 // Output projection + residual: [seq, d_inner] -> [seq, hidden], adding x.
 // `ssm_activation` optionally names the q8 fill gdn_core made for `o`; it is

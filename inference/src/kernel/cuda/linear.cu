@@ -1166,15 +1166,19 @@ void launch_q4_dp4a_gate_up_width(int seq, const void* gate_weight,
 template <int Tokens>
 void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xscale,
                           float2* min_terms, int tokens, int out_dim, int in_dim,
-                          EpilogueArgs epilogue, float* y) {
+                          EpilogueArgs epilogue, float* y, bool terms_ready) {
     // Only the multi-token widths amortize the pass: their tiles read each
     // token's block sums once per output row, while a one-token launch reads
-    // them once and finds them in the plane the quantizer already filled.
+    // them once and finds them in the plane the quantizer already filled. A
+    // term-filled prepared handle already carries the plane, so the pass is
+    // skipped for the multi-token widths too.
     if constexpr (Tokens > 1) {
-        const int blocks = tokens * (in_dim / kQ8BlockValues);
-        launch_chain(true, dim3(kMinTermThreads), q5k_min_terms_kernel,
-                     dim3((blocks + kMinTermThreads - 1) / kMinTermThreads), xq,
-                     xscale, blocks, min_terms);
+        if (!terms_ready) {
+            const int blocks = tokens * (in_dim / kQ8BlockValues);
+            launch_chain(true, dim3(kMinTermThreads), q5k_min_terms_kernel,
+                         dim3((blocks + kMinTermThreads - 1) / kMinTermThreads),
+                         xq, xscale, blocks, min_terms);
+        }
     }
     launch_chain(true, kThreadsPerBlock,
         linear_q5k_dp4a_kernel<Tokens>, tile_grid<Tokens, 1>(tokens, out_dim),
@@ -1758,7 +1762,8 @@ void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
 template <typename Unit, int Tokens, int Rows = 1>
 void launch_segment(const void* weight, const float* chunk_x, const int8_t* q8_values,
                     const float* q8_scales, int done, int tokens, int out_dim,
-                    int in_dim, EpilogueArgs epilogue, float* y) {
+                    int in_dim, EpilogueArgs epilogue, float* y,
+                    bool terms_ready = false) {
     const int q8_units = in_dim / kQ8BlockValues;
     const int8_t* q8 =
         q8_values + static_cast<std::size_t>(done) * in_dim;
@@ -1770,7 +1775,7 @@ void launch_segment(const void* weight, const float* chunk_x, const int8_t* q8_v
         float2* terms =
             q8_workspace.min_terms + static_cast<std::size_t>(done) * q8_units;
         launch_q5k_dp4a_tile<Tokens>(weight, q8, scales, terms, tokens, out_dim,
-                                     in_dim, epilogue, y);
+                                     in_dim, epilogue, y, terms_ready);
     } else if constexpr (kQ4Dp4a<Unit>) {
         launch_q4_dp4a_tile<Unit, Tokens, Rows>(weight, q8, scales, tokens, out_dim,
                                                 in_dim, epilogue, y);
@@ -1785,42 +1790,43 @@ void launch_segment(const void* weight, const float* chunk_x, const int8_t* q8_v
 // Width 1 is the B=1 decode shape and always runs one row per warp.
 template <typename Unit, int Rows>
 void launch_tail(int remainder, const void* weight, const float* chunk_x, int done,
-                 int out_dim, int in_dim, EpilogueArgs epilogue, float* y) {
+                 int out_dim, int in_dim, EpilogueArgs epilogue, float* y,
+                 bool terms_ready = false) {
     switch (remainder) {
         case 1:
             launch_segment<Unit, 1>(weight, chunk_x, q8_workspace.values,
                                     q8_workspace.scales, done, remainder, out_dim,
-                                    in_dim, epilogue, y);
+                                    in_dim, epilogue, y, terms_ready);
             break;
         case 2:
             launch_segment<Unit, 2, Rows>(weight, chunk_x, q8_workspace.values,
                                           q8_workspace.scales, done, remainder, out_dim,
-                                          in_dim, epilogue, y);
+                                          in_dim, epilogue, y, terms_ready);
             break;
         case 3:
             launch_segment<Unit, 3, Rows>(weight, chunk_x, q8_workspace.values,
                                           q8_workspace.scales, done, remainder, out_dim,
-                                          in_dim, epilogue, y);
+                                          in_dim, epilogue, y, terms_ready);
             break;
         case 4:
             launch_segment<Unit, 4, Rows>(weight, chunk_x, q8_workspace.values,
                                           q8_workspace.scales, done, remainder, out_dim,
-                                          in_dim, epilogue, y);
+                                          in_dim, epilogue, y, terms_ready);
             break;
         case 5:
             launch_segment<Unit, 5, Rows>(weight, chunk_x, q8_workspace.values,
                                           q8_workspace.scales, done, remainder, out_dim,
-                                          in_dim, epilogue, y);
+                                          in_dim, epilogue, y, terms_ready);
             break;
         case 6:
             launch_segment<Unit, 6, Rows>(weight, chunk_x, q8_workspace.values,
                                           q8_workspace.scales, done, remainder, out_dim,
-                                          in_dim, epilogue, y);
+                                          in_dim, epilogue, y, terms_ready);
             break;
         default:
             launch_segment<Unit, 7, Rows>(weight, chunk_x, q8_workspace.values,
                                           q8_workspace.scales, done, remainder, out_dim,
-                                          in_dim, epilogue, y);
+                                          in_dim, epilogue, y, terms_ready);
             break;
     }
 }
@@ -1836,6 +1842,9 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
     // blocks do); a different activation must refill through rms_norm_q4 or
     // rms_norm_silu_mul_q8.
     constexpr bool kQuantized = kQ8Dp4a<Unit>;
+    // A live prepared Q5_K handle with terms from rms_norm_silu_mul_q8 already
+    // carries the min-term plane, so the multi-token pass below is skipped.
+    const bool terms_ready = std::is_same_v<Unit, Q5_KBlock> && reuse_prepared;
     for (int begin = 0; begin < seq; begin += kMaxSeqChunk) {
         const int count = std::min(kMaxSeqChunk, seq - begin);
         const int full = count - count % kTokensPerWarp;
@@ -1878,11 +1887,13 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             if (kFullRows > 1 && full_tile_rows(out_dim) == 1) {
                 launch_segment<Unit, kTokensPerWarp, 1>(
                     weight, chunk_x, q8_workspace.values, q8_workspace.scales,
-                    q8_base, full, out_dim, in_dim, chunk_args, chunk_y);
+                    q8_base, full, out_dim, in_dim, chunk_args, chunk_y,
+                    terms_ready);
             } else {
                 launch_segment<Unit, kTokensPerWarp, kFullRows>(
                     weight, chunk_x, q8_workspace.values, q8_workspace.scales,
-                    q8_base, full, out_dim, in_dim, chunk_args, chunk_y);
+                    q8_base, full, out_dim, in_dim, chunk_args, chunk_y,
+                    terms_ready);
             }
         }
         // The remainder runs one compile-time width per call, so each weight row
@@ -1893,10 +1904,11 @@ bool launch_warp(const void* weight, const float* x, int seq, int out_dim, int i
             float* tail_y = chunk_y + static_cast<std::size_t>(full) * out_dim;
             if (kTailRows > 1 && full_tile_rows(out_dim) > 1) {
                 launch_tail<Unit, kTailRows>(remainder, weight, chunk_x, tail_done,
-                                             out_dim, in_dim, tail_args, tail_y);
+                                             out_dim, in_dim, tail_args, tail_y,
+                                             terms_ready);
             } else {
                 launch_tail<Unit, 1>(remainder, weight, chunk_x, tail_done, out_dim,
-                                     in_dim, tail_args, tail_y);
+                                     in_dim, tail_args, tail_y, terms_ready);
             }
         }
         if (cudaGetLastError() != cudaSuccess) return false;

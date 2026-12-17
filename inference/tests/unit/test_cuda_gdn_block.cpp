@@ -4,6 +4,8 @@
 #include "qwen38_fixture.h"
 #include "qwen3.8-27b/gdn.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -88,6 +90,77 @@ void check_gdn_block() {
     const std::vector<float> x3 =
         instinct::test::pattern(static_cast<std::size_t>(1) * hidden, 3, 2, 19);
     run(1, 5, x3, "cuda gdn block decode alias", true);
+
+    // Batched decode core + out: gdn_core_batch fills the term-filled q8
+    // handle through the fused RMS producer, and gdn_out consumes it live; the
+    // result must stay bitwise/tolerant with per-sequence gdn_block calls.
+    {
+        constexpr int kBatch = 2;
+        const std::vector<float> xb = instinct::test::pattern(
+            static_cast<std::size_t>(kBatch) * hidden, 9, 4, 17);
+        instinct::test::DeviceBuffer device_xb;
+        instinct::test::DeviceBuffer device_batch_out;
+        instinct::test::DeviceBuffer device_serial_out;
+        CHECK(device_xb.allocate(xb.size() * sizeof(float)));
+        CHECK(device_batch_out.allocate(xb.size() * sizeof(float)));
+        CHECK(device_serial_out.allocate(xb.size() * sizeof(float)));
+        CHECK(device_xb.upload(xb.data(), xb.size() * sizeof(float)));
+        const float* xb_ptr = static_cast<const float*>(device_xb.data());
+        using instinct::models::qwen38::cuda::DeviceGdnState;
+        using instinct::models::qwen38::cuda::DeviceGdnWorkspace;
+        DeviceGdnState serial_states[kBatch];
+        DeviceGdnState batch_states[kBatch];
+        DeviceGdnWorkspace serial_workspaces[kBatch];
+        for (int index = 0; index < kBatch; ++index) {
+            CHECK(batch_states[index].reserve(
+                static_cast<std::size_t>(conv_kernel) * conv_channels,
+                static_cast<std::size_t>(n_v_heads) * head_k_dim * head_v_dim));
+            CHECK(instinct::models::qwen38::cuda::gdn_block(
+                      config, *weights,
+                      xb_ptr + static_cast<std::size_t>(index) * hidden, 1, 0,
+                      &serial_states[index], &serial_workspaces[index],
+                      static_cast<float*>(device_serial_out.data()) +
+                          static_cast<std::size_t>(index) * hidden) ==
+                  instinct::kernel::cuda::Status::Ok);
+        }
+        DeviceGdnWorkspace batch_workspace;
+        CHECK(instinct::models::qwen38::cuda::gdn_project(
+                  config, *weights, xb_ptr, kBatch, &batch_workspace) ==
+              instinct::kernel::cuda::Status::Ok);
+        DeviceGdnState* state_ptrs[kBatch];
+        int pasts[kBatch] = {0, 0};
+        for (int index = 0; index < kBatch; ++index) {
+            state_ptrs[index] = &batch_states[index];
+        }
+        instinct::kernel::cuda::Q4Activation ssm_activation;
+        CHECK(instinct::models::qwen38::cuda::gdn_core_batch(
+                  config, *weights, &batch_workspace, state_ptrs, pasts, kBatch,
+                  &ssm_activation) == instinct::kernel::cuda::Status::Ok);
+        CHECK(ssm_activation.seq == kBatch);
+        CHECK(ssm_activation.in_dim == d_inner);
+        CHECK(ssm_activation.generation != 0);
+        CHECK(ssm_activation.with_terms);
+        CHECK(instinct::models::qwen38::cuda::gdn_out(
+                  config, *weights,
+                  static_cast<const float*>(batch_workspace.o.data()), kBatch,
+                  xb_ptr, static_cast<float*>(device_batch_out.data()),
+                  &ssm_activation) == instinct::kernel::cuda::Status::Ok);
+        std::vector<float> batch_out(xb.size());
+        std::vector<float> serial_out(xb.size());
+        CHECK(device_batch_out.download(batch_out.data(),
+                                         xb.size() * sizeof(float)));
+        CHECK(device_serial_out.download(serial_out.data(),
+                                         xb.size() * sizeof(float)));
+        double max_abs = 0.0;
+        for (std::size_t i = 0; i < batch_out.size(); ++i) {
+            max_abs = std::max(max_abs,
+                               std::fabs(static_cast<double>(batch_out[i]) -
+                                         serial_out[i]));
+        }
+        std::printf("cuda gdn batch core+out batch-vs-single: %s max_abs=%.9g\n",
+                    max_abs == 0.0 ? "bitwise" : "DIFF", max_abs);
+        CHECK(max_abs == 0.0);
+    }
 
     auto unsupported = host;
     unsupported.wqkv.type = 1;

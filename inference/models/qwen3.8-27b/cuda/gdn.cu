@@ -264,14 +264,14 @@ kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
         // does not ask for either handle) keeps the plain epilogue.
         const float* ssm_norm = static_cast<const float*>(weights.ssm_norm.data());
         const int rows = seq * dims.n_v_heads;
-        if (ssm_activation != nullptr && seq == 1 &&
+        if (ssm_activation != nullptr && seq != kPrefillTile &&
             kc::rms_norm_silu_mul_q8_supported(rows, dims.head_v_dim)) {
             std::uint64_t generation = 0;
             status = kc::rms_norm_silu_mul_q8(o, ssm_norm, gated, rows,
                                               dims.head_v_dim, config.rms_epsilon,
                                               o, &generation);
             if (status == kc::Status::Ok) {
-                ssm_activation->seq = 1;
+                ssm_activation->seq = seq;
                 ssm_activation->in_dim = dims.d_inner;
                 ssm_activation->generation = generation;
                 ssm_activation->with_terms = true;
@@ -304,7 +304,8 @@ kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
 kc::Status gdn_core_batch(const Config& config, const DeviceGdnWeights& weights,
                           DeviceGdnWorkspace* workspace,
                           DeviceGdnState* const* states, const int* pasts,
-                          int batch) {
+                          int batch, kc::Q4Activation* ssm_activation) {
+    if (ssm_activation != nullptr) *ssm_activation = {};
     if (workspace == nullptr || states == nullptr || pasts == nullptr ||
         batch <= 0) {
         return kc::Status::Error;
@@ -352,9 +353,24 @@ kc::Status gdn_core_batch(const Config& config, const DeviceGdnWeights& weights,
             dims.conv_channels, dims.conv_channels, dims.d_inner, o);
     }
     if (status == kc::Status::Ok) {
-        status = kc::rms_norm_silu_mul(
-            o, static_cast<const float*>(weights.ssm_norm.data()), gated,
-            batch * dims.n_v_heads, dims.head_v_dim, config.rms_epsilon, o);
+        const float* ssm_norm = static_cast<const float*>(weights.ssm_norm.data());
+        const int rows = batch * dims.n_v_heads;
+        if (ssm_activation != nullptr &&
+            kc::rms_norm_silu_mul_q8_supported(rows, dims.head_v_dim)) {
+            std::uint64_t generation = 0;
+            status = kc::rms_norm_silu_mul_q8(o, ssm_norm, gated, rows,
+                                              dims.head_v_dim, config.rms_epsilon,
+                                              o, &generation);
+            if (status == kc::Status::Ok) {
+                ssm_activation->seq = batch;
+                ssm_activation->in_dim = dims.d_inner;
+                ssm_activation->generation = generation;
+                ssm_activation->with_terms = true;
+            }
+        } else {
+            status = kc::rms_norm_silu_mul(o, ssm_norm, gated, rows,
+                                           dims.head_v_dim, config.rms_epsilon, o);
+        }
     }
     return defer.finish(status);
 }

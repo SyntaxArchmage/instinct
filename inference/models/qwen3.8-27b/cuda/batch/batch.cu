@@ -174,10 +174,12 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
                 gdn_states[static_cast<std::size_t>(index)] =
                     &states[index]->layers[layer].gdn;
             }
+            kc::Q4Activation ssm_activation;
             status = gdn_core_batch(config_, *layers_[layer].gdn,
                                     &scratch->gdn_workspace,
                                     gdn_states.data(),
-                                    scratch->pasts.data(), batch);
+                                    scratch->pasts.data(), batch,
+                                    &ssm_activation);
             if (status != kc::Status::Ok) {
                 return fail_batch("gdn core layer " +
                                   std::to_string(layer) + " failed");
@@ -189,7 +191,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
             // per-sequence call (the Q5_K decode path stays on the lane
             // kernel), so the whole batch shares one weight read.
             status = gdn_out(config_, *layers_[layer].gdn, o_batch, batch,
-                             hidden_rows, post_attn);
+                             hidden_rows, post_attn, &ssm_activation);
             if (status != kc::Status::Ok) {
                 return fail_batch("gdn out layer " +
                                   std::to_string(layer) + " failed");
