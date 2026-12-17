@@ -1733,6 +1733,70 @@ void check_mlp_gate_up_pair() {
         CHECK(gate_untouched);
     }
 
+    // (l) The multi-token decode widths (seq=2..4) run the dual-matrix Rows=4
+    // tile: one warp covers gate and up rows over the shared activation tile,
+    // applies the SiluMul link in register, and skips the gate store when no
+    // gate buffer is passed. Both outputs must stay bitwise with the two
+    // dispatches with and without a prepared handle.
+    for (const int width : {2, 3, 4}) {
+        const std::size_t width_bytes =
+            static_cast<std::size_t>(width) * out_dim * sizeof(float);
+        char label[32];
+        instinct::kernel::cuda::Q4Activation width_handle;
+        CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, width, in_dim,
+                                                  1e-5f, normed,
+                                                  &width_handle) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_gate_up(
+                  gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+                  normed, width, out_dim, in_dim, fused_gate_ptr, fused_up_ptr,
+                  &width_handle) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear(
+                  gate_ptr, instinct::test::kQ4_0, normed, width, out_dim, in_dim,
+                  ref_gate_ptr, &width_handle) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_silu_mul(
+                  up_ptr, instinct::test::kQ4_0, normed, width, out_dim, in_dim,
+                  ref_gate_ptr, ref_up_ptr, &width_handle) == Status::Ok);
+        std::snprintf(label, sizeof(label), "width%d prepared", width);
+        compare(label, width_bytes);
+
+        CHECK(instinct::kernel::cuda::linear_gate_up(
+                  gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+                  x_ptr, width, out_dim, in_dim, fused_gate_ptr, fused_up_ptr,
+                  nullptr) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear(
+                  gate_ptr, instinct::test::kQ4_0, x_ptr, width, out_dim, in_dim,
+                  ref_gate_ptr, nullptr) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_silu_mul(
+                  up_ptr, instinct::test::kQ4_0, x_ptr, width, out_dim, in_dim,
+                  ref_gate_ptr, ref_up_ptr, nullptr) == Status::Ok);
+        std::snprintf(label, sizeof(label), "width%d quantized", width);
+        compare(label, width_bytes);
+
+        const auto width_sentinel = instinct::test::pattern(
+            static_cast<std::size_t>(width) * out_dim, 11, 3, 5);
+        CHECK(fused_gate.upload(width_sentinel.data(), width_bytes));
+        CHECK(instinct::kernel::cuda::linear_gate_up(
+                  gate_ptr, up_ptr, instinct::test::kQ4_0, instinct::test::kQ4_0,
+                  x_ptr, width, out_dim, in_dim, nullptr, fused_up_ptr,
+                  nullptr) == Status::Ok);
+        std::vector<float> fused(static_cast<std::size_t>(width) * out_dim);
+        std::vector<float> gate_rows(fused.size());
+        std::vector<float> routed(fused.size());
+        CHECK(fused_up.download(fused.data(), width_bytes));
+        CHECK(fused_gate.download(gate_rows.data(), width_bytes));
+        CHECK(ref_up.download(routed.data(), width_bytes));
+        const bool up_bitwise =
+            std::memcmp(fused.data(), routed.data(), width_bytes) == 0;
+        const bool gate_untouched =
+            std::memcmp(gate_rows.data(), width_sentinel.data(), width_bytes) == 0;
+        std::snprintf(label, sizeof(label), "width%d null gate", width);
+        std::printf("mlp gate/up pair %-16s up=%s gate_store=%s\n", label,
+                    up_bitwise ? "bitwise" : "DIFF",
+                    gate_untouched ? "skipped" : "WROTE");
+        CHECK(up_bitwise);
+        CHECK(gate_untouched);
+    }
+
 #if defined(INSTINCT_WITH_CROQTILE)
     // Event timing for one call sequence: the public entries finish the launch
     // per call, so defer the stream sync and let the window measure kernels.

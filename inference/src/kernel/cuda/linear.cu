@@ -646,6 +646,130 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpDecode)
     chain_trigger();
 }
 
+// The MLP gate/up pair at the multi-token decode widths (Tokens 2..4): one
+// warp owns Rows output rows of BOTH matrices for the same Tokens-token tile.
+// Each unit loads the gate and up row packs (2*Rows rows), then each token's
+// q8 activation pair and scale once and updates both matrices' sums in
+// registers, halving the activation load traffic and dropping the gate
+// scratch round trip. The unit order, dp4a terms and per-value warp_sum are
+// dp4a_tile_generic's, and the staged store applies up * silu(gate) in
+// register, so each output is bitwise with the two dispatches. `gate_y` may
+// be null: the deployed MLP consumes only the up tensor and the f16 handoff
+// and skips the gate store.
+template <int Tokens, int Rows>
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
+    linear_q4_dp4a_gate_up_tile_kernel(const std::uint8_t* __restrict__ gate_weight,
+                                       const std::uint8_t* __restrict__ up_weight,
+                                       const int8_t* __restrict__ xq,
+                                       const float* __restrict__ xscale,
+                                       int out_dim, int in_dim,
+                                       float* __restrict__ gate_y,
+                                       float* __restrict__ up_y) {
+    chain_wait();
+    const WarpTile<Rows, Tokens> tile = warp_tile<Rows, Tokens>();
+    if (tile.o >= out_dim) return;
+    const int units = in_dim / Q4_0Block::kSize;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(units) * Q4_0Block::kBytes;
+
+    float gate_sums[Rows][Tokens] = {};
+    float up_sums[Rows][Tokens] = {};
+    const std::uint8_t* gate_row_base =
+        gate_weight + static_cast<std::size_t>(tile.o) * row_bytes;
+    const std::uint8_t* up_row_base =
+        up_weight + static_cast<std::size_t>(tile.o) * row_bytes;
+    // The clamped row of each row step does not move with the unit index.
+    std::size_t row_offset[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        row_offset[r] =
+            static_cast<std::size_t>(min(r, out_dim - 1 - tile.o)) * row_bytes;
+    }
+    const auto accumulate_unit = [&](int unit_index) {
+        int gate_low[Rows];
+        int gate_high[Rows];
+        int up_low[Rows];
+        int up_high[Rows];
+        float gate_scale[Rows];
+        float up_scale[Rows];
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const std::size_t offset =
+                static_cast<std::size_t>(unit_index) * Q4_0Block::kBytes;
+            const std::uint8_t* gate_unit =
+                gate_row_base + row_offset[r] + offset;
+            const std::uint8_t* up_unit = up_row_base + row_offset[r] + offset;
+            Q4_0Block::lane_int8(gate_unit, tile.lane_in_unit, gate_low[r],
+                                 gate_high[r]);
+            gate_scale[r] = load_f16(gate_unit);
+            Q4_0Block::lane_int8(up_unit, tile.lane_in_unit, up_low[r],
+                                 up_high[r]);
+            up_scale[r] = load_f16(up_unit);
+        }
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const std::size_t base =
+                static_cast<std::size_t>(tile.first + t) * in_dim +
+                static_cast<std::size_t>(unit_index) * Q4_0Block::kSize +
+                q8_lane_offset(tile.lane_in_unit);
+            const int2 act = *reinterpret_cast<const int2*>(xq + base);
+            const float act_scale =
+                xscale[static_cast<std::size_t>(tile.first + t) * units +
+                       unit_index];
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const int gate_dot = __dp4a(gate_low[r], act.x,
+                                            __dp4a(gate_high[r], act.y, 0));
+                gate_sums[r][t] = fmaf(static_cast<float>(gate_dot),
+                                       gate_scale[r] * act_scale, gate_sums[r][t]);
+                const int up_dot = __dp4a(up_low[r], act.x,
+                                          __dp4a(up_high[r], act.y, 0));
+                up_sums[r][t] = fmaf(static_cast<float>(up_dot),
+                                     up_scale[r] * act_scale, up_sums[r][t]);
+            }
+        }
+    };
+#pragma unroll 2
+    for (int unit_index = tile.unit_slot; unit_index < units;
+         unit_index += kUnitsPerWarp) {
+        accumulate_unit(unit_index);
+    }
+    // Same staged epilogue as write_tile<Rows, Tokens>, with the SiluMul link
+    // applied from the in-register gate total instead of the gate scratch.
+    constexpr int kValues = Rows * Tokens;
+    static_assert(kValues > 1 && kValues < 32,
+                  "multi-token gate/up tiles stage through the shared row");
+    __shared__ float staged_gate[kMaxWarps][kValues];
+    __shared__ float staged_up[kMaxWarps][kValues];
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const float gate_total = warp_sum(gate_sums[r][t]);
+            const float up_total = warp_sum(up_sums[r][t]);
+            if (tile.lane == 0) {
+                staged_gate[warp][r + Rows * t] = gate_total;
+                staged_up[warp][r + Rows * t] = up_total;
+            }
+        }
+    }
+    __syncwarp();
+    if (tile.lane < kValues) {
+        const int row = tile.o + tile.lane % Rows;
+        if (row < out_dim) {
+            const std::size_t index =
+                static_cast<std::size_t>(tile.first + tile.lane / Rows) * out_dim +
+                row;
+            const float gate_total = staged_gate[warp][tile.lane];
+            const float up_total = staged_up[warp][tile.lane];
+            if (gate_y != nullptr) gate_y[index] = gate_total;
+            up_y[index] = up_total * silu_value(gate_total);
+        }
+    }
+    chain_trigger();
+}
+
 // Quantizes `rows` activation rows into the shared q8 workspace. `fill_terms`
 // also fills the block min-term plane for those rows; the pointer is taken after
 // the ensure because a growing workspace reallocates and moves it.
@@ -953,6 +1077,44 @@ void launch_q4_dp4a_gate_up(const void* gate_weight, const void* up_weight,
         static_cast<const std::uint8_t*>(gate_weight),
         static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
         gate_y, up_y);
+}
+
+// Multi-token decode widths: one dual-matrix tile serves gate and up over the
+// shared q8 activation, with the same Rows=4 grid the two dispatches use.
+template <int Tokens, int Rows>
+void launch_q4_dp4a_gate_up_tile(const void* gate_weight, const void* up_weight,
+                                 const int8_t* xq, const float* xscale,
+                                 int tokens, int out_dim, int in_dim,
+                                 float* gate_y, float* up_y) {
+    launch_chain(true, kThreadsPerBlock,
+        linear_q4_dp4a_gate_up_tile_kernel<Tokens, Rows>,
+        tile_grid<Tokens, Rows>(tokens, out_dim),
+        static_cast<const std::uint8_t*>(gate_weight),
+        static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
+        gate_y, up_y);
+}
+
+void launch_q4_dp4a_gate_up_width(int seq, const void* gate_weight,
+                                  const void* up_weight, const int8_t* xq,
+                                  const float* xscale, int out_dim, int in_dim,
+                                  float* gate_y, float* up_y) {
+    switch (seq) {
+        case 2:
+            launch_q4_dp4a_gate_up_tile<2, kRowsPerWarp>(
+                gate_weight, up_weight, xq, xscale, seq, out_dim, in_dim, gate_y,
+                up_y);
+            break;
+        case 3:
+            launch_q4_dp4a_gate_up_tile<3, kRowsPerWarp>(
+                gate_weight, up_weight, xq, xscale, seq, out_dim, in_dim, gate_y,
+                up_y);
+            break;
+        default:
+            launch_q4_dp4a_gate_up_tile<4, kRowsPerWarp>(
+                gate_weight, up_weight, xq, xscale, seq, out_dim, in_dim, gate_y,
+                up_y);
+            break;
+    }
 }
 
 // `min_terms` is this launch's first token row in the plane (q8_workspace.cuh);
@@ -1841,6 +2003,27 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
         launch_q4_dp4a_gate_up(gate_weight, up_weight, q8_workspace.values,
                                q8_workspace.scales, out_dim, in_dim, gate_y,
                                up_y);
+        if (cudaGetLastError() != cudaSuccess) return Status::Error;
+        // The fused call serves both rows; keep the per-row counters aligned
+        // with the two dispatches it replaces.
+        plan::note(plan::Arm::Default);
+        plan::note(plan::Arm::Default);
+        return finish_launch();
+    }
+    // The multi-token decode widths (2..4) fuse the two Rows=4 dp4a tiles the
+    // same way: one dual-matrix warp owns gate and up rows over the shared
+    // activation tile, applies the SiluMul link in register, and skips the gate
+    // store when the caller passes no gate buffer. The grid matches the two
+    // dispatches, so both outputs stay bitwise with them.
+    if (seq >= 2 && seq <= 4 && gate_type == kTypeQ4_0 && up_type == kTypeQ4_0 &&
+        in_dim % Q4_0Block::kSize == 0 && full_tile_rows(out_dim) > 1 &&
+        prepared_is_live(prepared, seq, in_dim)) {
+        if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
+            return Status::Error;
+        }
+        launch_q4_dp4a_gate_up_width(seq, gate_weight, up_weight,
+                                     q8_workspace.values, q8_workspace.scales,
+                                     out_dim, in_dim, gate_y, up_y);
         if (cudaGetLastError() != cudaSuccess) return Status::Error;
         // The fused call serves both rows; keep the per-row counters aligned
         // with the two dispatches it replaces.
