@@ -16,13 +16,35 @@ RetiredBuffers& retired_buffers() {
     thread_local RetiredBuffers state;
     return state;
 }
+
+// Stream-ordered allocations through the CUDA memory pool keep the legacy
+// default stream's ordering while letting the host return immediately, so a
+// session's buffers are pooled and reused instead of churning the driver
+// allocator synchronously. Devices without memory pools keep cudaMalloc/cudaFree.
+bool memory_pools_supported() {
+    static const bool supported = [] {
+        int device = 0;
+        int value = 0;
+        return cudaGetDevice(&device) == cudaSuccess &&
+               cudaDeviceGetAttribute(&value, cudaDevAttrMemoryPoolsSupported,
+                                      device) == cudaSuccess &&
+               value != 0;
+    }();
+    return supported;
+}
+
+void free_buffer(void* pointer) {
+    if (memory_pools_supported()) {
+        (void)cudaFreeAsync(pointer, nullptr);
+    } else {
+        (void)cudaFree(pointer);
+    }
+}
 }  // namespace
 
 void flush_deferred_frees() {
     RetiredBuffers& state = retired_buffers();
-    for (void* pointer : state.pointers) {
-        (void)cudaFree(pointer);
-    }
+    for (void* pointer : state.pointers) free_buffer(pointer);
     state.pointers.clear();
 }
 
@@ -49,7 +71,10 @@ DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
 bool DeviceBuffer::allocate(std::size_t bytes) {
     if (bytes == 0) return false;
     reset();
-    if (cudaMalloc(&data_, bytes) != cudaSuccess) {
+    const cudaError_t status = memory_pools_supported()
+                                   ? cudaMallocAsync(&data_, bytes, nullptr)
+                                   : cudaMalloc(&data_, bytes);
+    if (status != cudaSuccess) {
         data_ = nullptr;
         return false;
     }
@@ -122,7 +147,7 @@ bool DeviceBuffer::range_ok(const void* pointer, std::size_t bytes) const {
 
 void DeviceBuffer::reset() {
     if (data_ != nullptr) {
-        (void)cudaFree(data_);
+        free_buffer(data_);
         data_ = nullptr;
     }
     bytes_ = 0;
