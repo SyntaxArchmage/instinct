@@ -45,6 +45,13 @@ constexpr int kBlocksPerSmQ4Decode = 6;
 // the 42-register budget of six blocks per SM, one more than the single-row dp4a
 // tiles it shares its launch geometry with.
 constexpr int kBlocksPerSmGateUpDecode = 6;
+// The fused GDN prologue pair tile runs four-warp blocks (16 rows per block at
+// Rows=4) on 1120 blocks, 2.46 waves at four blocks/SM; halving the wide tile
+// to Rows=2 cuts its live accumulators and weight packs enough for five blocks
+// per SM (<=102 registers, 20 warps/SM), trading the partial wave for more
+// resident warps.
+constexpr int kPairTileRows = 2;
+constexpr int kBlocksPerSmPairTile = 5;
 // The Q5_K multi-token decode tile (Tokens<=4) carries two weight iterations
 // in flight, which fits the 42-register budget of six blocks per SM and puts
 // its 640-block 5120-row grid in one wave; four iterations land on 64
@@ -1560,13 +1567,13 @@ void launch_q4_pair_narrow_pair(
 // (Tokens 2..4): the 2*narrow_out F32 row blocks head the grid and run
 // row_split_block<F32Tile, Tokens, 1, 1, kQ4TileWarps> with the rolled decode
 // loop (each of the four physical warps replays two of the eight logical warp
-// partials), then the Rows=4 warp tiles of the wide wqkv and second z Q4_0
+// partials), then the Rows=2 warp tiles of the wide wqkv and second z Q4_0
 // matrices, each running the shared dp4a_tile_generic_tile body over Tokens
-// tokens in four-warp blocks (16 rows per block). Every output row keeps the
-// per-row reduction order of the dispatches it replaces, so the four outputs
-// stay bitwise with them.
+// tokens in four-warp blocks (eight rows per block) under a five-block launch
+// bound. Every output row keeps the per-row reduction order of the dispatches
+// it replaces, so the four outputs stay bitwise with them.
 template <int Tokens>
-__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
+__global__ void __launch_bounds__(kQ4TileWarps * 32, kBlocksPerSmPairTile)
     linear_q4_pair_narrow_pair_tile_kernel(
         const std::uint8_t* __restrict__ wide_weight,
         const std::uint8_t* __restrict__ second_weight,
@@ -1578,7 +1585,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
         float* __restrict__ wide_y, float* __restrict__ second_y,
         float* __restrict__ sigmoid_y, float* __restrict__ softplus_y) {
     chain_wait();
-    constexpr int kRows = kRowsPerWarp;
+    constexpr int kRows = kPairTileRows;
     const int block = static_cast<int>(blockIdx.x);
     const int narrow_blocks = 2 * narrow_out;
     if (block < narrow_blocks) {
@@ -1624,7 +1631,7 @@ void launch_q4_pair_narrow_pair_tile(
     int narrow_out, int in_dim, EpilogueArgs softplus_args, float* wide_y,
     float* second_y, float* sigmoid_y, float* softplus_y) {
     const int narrow_blocks = 2 * narrow_out;
-    const int rows_per_block = kQ4TileWarps * kRowsPerWarp;
+    const int rows_per_block = kQ4TileWarps * kPairTileRows;
     const int wide_blocks = (wide_out + rows_per_block - 1) / rows_per_block;
     const int second_blocks =
         (second_out + rows_per_block - 1) / rows_per_block;
