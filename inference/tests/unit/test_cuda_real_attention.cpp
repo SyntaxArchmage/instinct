@@ -162,6 +162,109 @@ void check_deep_group_decode(
                    "cuda real full_attention group decode");
 }
 
+// The shallow grouped decode cell: four sequences at distinct depth totals
+// below the split-KV rung (32/46/53/63 keys, the burst's grouped range), so
+// attention_core_batch runs the prefetched attention_batch kernel. The group
+// seam (project + core_batch + out) must reproduce four serial
+// full_attention_block decodes bitwise.
+void check_shallow_group_decode(
+    const instinct::models::qwen38::Config& config,
+    const instinct::models::qwen38::cuda::DeviceAttentionWeights& weights,
+    const instinct::models::qwen38::cuda::DeviceRopeTables& rope) {
+    using instinct::kernel::cuda::Status;
+    using instinct::models::qwen38::cuda::DeviceAttentionState;
+    using instinct::models::qwen38::cuda::DeviceAttentionWorkspace;
+    constexpr int kSequences = 4;
+    const int positions[kSequences] = {31, 45, 52, 62};
+    constexpr int kMaxPast = 62;
+    const int hidden = static_cast<int>(config.embedding_length);
+    const int heads = static_cast<int>(config.head_count);
+    const int kv_heads = static_cast<int>(config.head_count_kv);
+    const int head_dim = static_cast<int>(config.key_length);
+    const int q_dim = heads * head_dim;
+    const int kv_dim = kv_heads * head_dim;
+    const std::size_t out_values =
+        static_cast<std::size_t>(kSequences) * hidden;
+
+    const std::vector<float> k_rows = instinct::test::pattern(
+        static_cast<std::size_t>(kMaxPast) * kv_dim, 3, 11, 17);
+    const std::vector<float> v_rows = instinct::test::pattern(
+        static_cast<std::size_t>(kMaxPast) * kv_dim, 7, 2, 19);
+    const std::vector<float> x = instinct::test::pattern(out_values, 5, 7, 13);
+
+    DeviceAttentionState group_states[kSequences];
+    DeviceAttentionState serial_states[kSequences];
+    DeviceAttentionState* state_ptrs[kSequences];
+    for (int index = 0; index < kSequences; ++index) {
+        const std::size_t prefix_bytes =
+            static_cast<std::size_t>(positions[index]) * kv_dim * sizeof(float);
+        for (DeviceAttentionState* state :
+             {&group_states[index], &serial_states[index]}) {
+            CHECK(state->reserve(positions[index] + 1, kv_dim,
+                                 positions[index]));
+            CHECK(state->k.upload(k_rows.data(), prefix_bytes));
+            CHECK(state->v.upload(v_rows.data(), prefix_bytes));
+        }
+        state_ptrs[index] = &group_states[index];
+    }
+
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_expected;
+    instinct::test::DeviceBuffer device_actual;
+    CHECK(device_x.allocate(out_values * sizeof(float)));
+    CHECK(device_expected.allocate(out_values * sizeof(float)));
+    CHECK(device_actual.allocate(out_values * sizeof(float)));
+    CHECK(device_x.upload(x.data(), out_values * sizeof(float)));
+    const float* x_device = static_cast<const float*>(device_x.data());
+
+    // Reference: four serial block decodes, one sequence each.
+    DeviceAttentionWorkspace serial_workspace;
+    float* expected = static_cast<float*>(device_expected.data());
+    for (int index = 0; index < kSequences; ++index) {
+        const std::size_t offset = static_cast<std::size_t>(index) * hidden;
+        CHECK(instinct::models::qwen38::cuda::full_attention_block(
+                  config, weights, rope, x_device + offset, 1, positions[index],
+                  &serial_states[index], &serial_workspace,
+                  expected + offset) == Status::Ok);
+    }
+
+    // The group path a serving decode step takes: one projection launch, one
+    // grouped attention launch for the whole group, one output launch.
+    DeviceAttentionWorkspace group_workspace;
+    CHECK(group_workspace.reserve(kSequences, hidden, q_dim));
+    instinct::test::DeviceBuffer row_k;
+    instinct::test::DeviceBuffer row_v;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(kSequences) * kv_dim * sizeof(float);
+    CHECK(row_k.allocate(row_bytes));
+    CHECK(row_v.allocate(row_bytes));
+    float* actual = static_cast<float*>(device_actual.data());
+    CHECK(instinct::models::qwen38::cuda::attention_project(
+              config, weights, x_device, kSequences, &group_workspace,
+              static_cast<float*>(row_k.data()),
+              static_cast<float*>(row_v.data())) == Status::Ok);
+    CHECK(instinct::models::qwen38::cuda::attention_core_batch(
+              config, weights, rope,
+              static_cast<const float*>(group_workspace.qg.data()),
+              static_cast<float*>(row_k.data()),
+              static_cast<const float*>(row_v.data()), state_ptrs, positions,
+              kSequences, &group_workspace) == Status::Ok);
+    CHECK(instinct::models::qwen38::cuda::attention_out(
+              config, weights,
+              static_cast<const float*>(group_workspace.attn.data()),
+              kSequences, x_device, actual) == Status::Ok);
+
+    std::vector<float> group_out(out_values);
+    std::vector<float> serial_out(out_values);
+    CHECK(device_actual.download(group_out.data(), out_values * sizeof(float)));
+    CHECK(device_expected.download(serial_out.data(),
+                                   out_values * sizeof(float)));
+    expect_bitwise(group_out, serial_out,
+                   "cuda real shallow group decode");
+    std::printf("real CUDA full_attention shallow group decode: sequences=%d "
+                "pasts=31/45/52/62 group=bitwise\n", kSequences);
+}
+
 void check_real_attention() {
     const char* path = std::getenv("INSTINCT_TEST_MODEL");
     instinct::loader::GgufError gguf_error;
@@ -247,6 +350,9 @@ void check_real_attention() {
     // The deployed deep cell: the group seam must match the serial block
     // bitwise at 8K depth, where only the group path reaches the G=3 tier.
     check_deep_group_decode(*config, *weights, rope);
+    // The shallow grouped cell exercises the D=6 prefetched attention_batch
+    // kernel over the burst's 33..63-key depth range.
+    check_shallow_group_decode(*config, *weights, rope);
 
     // The decode split ladder, pinned at every rung boundary and its neighbours:
     // the boundaries are 256 (4 -> 8), 1024 (8 -> 64) and 4096 (64 -> 128), and

@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -894,6 +895,95 @@ void check_batch(bool split) {
     }
 }
 
+// The decode-range D-slot register prefetch must be bitwise with the
+// single-sequence row-at-a-time attention path across key lengths that hit the
+// prime, full chunks and every tail residue, including the deployed shallow
+// depth band (33..63 keys at the 27B shape).
+void check_batch_prefetch_bitwise() {
+    using Status = instinct::kernel::cuda::Status;
+    constexpr int kMaxBatch = instinct::kernel::cuda::kBatchKernelMax;
+    struct Shape {
+        const char* name;
+        int heads;
+        int kv_heads;
+        int head_dim;
+        std::vector<int> lens;
+    };
+    const std::vector<Shape> shapes = {
+        {"values1", 4, 2, 32, {1, 5, 6}},
+        {"values4", 4, 2, 128, {7, 11, 12}},
+        {"values8", 4, 2, 256, {13, 31, 33}},
+        {"deployed shallow", 24, 4, 256, {33, 47, 63}},
+    };
+    for (const Shape& shape : shapes) {
+        const int batch = static_cast<int>(shape.lens.size());
+        const int q_dim = shape.heads * shape.head_dim;
+        const std::size_t q_bytes =
+            static_cast<std::size_t>(q_dim) * sizeof(float);
+        instinct::test::DeviceBuffer device_q[kMaxBatch];
+        instinct::test::DeviceBuffer device_k[kMaxBatch];
+        instinct::test::DeviceBuffer device_v[kMaxBatch];
+        instinct::test::DeviceBuffer device_batch_out[kMaxBatch];
+        instinct::test::DeviceBuffer device_serial_out[kMaxBatch];
+        const float* q_ptrs[kMaxBatch];
+        const float* k_ptrs[kMaxBatch];
+        const float* v_ptrs[kMaxBatch];
+        float* batch_out_ptrs[kMaxBatch];
+        for (int index = 0; index < batch; ++index) {
+            const int kv_len = shape.lens[index];
+            const auto q = instinct::test::pattern(
+                static_cast<std::size_t>(q_dim), 5 + index, 7, 13);
+            const auto k = instinct::test::pattern(
+                static_cast<std::size_t>(kv_len) * shape.kv_heads *
+                    shape.head_dim,
+                3 + index, 11, 17);
+            const auto v = instinct::test::pattern(
+                static_cast<std::size_t>(kv_len) * shape.kv_heads *
+                    shape.head_dim,
+                7 + index, 2, 19);
+            const std::size_t kv_bytes = k.size() * sizeof(float);
+            CHECK(device_q[index].allocate(q_bytes));
+            CHECK(device_k[index].allocate(kv_bytes));
+            CHECK(device_v[index].allocate(kv_bytes));
+            CHECK(device_batch_out[index].allocate(q_bytes));
+            CHECK(device_serial_out[index].allocate(q_bytes));
+            CHECK(device_q[index].upload(q.data(), q_bytes));
+            CHECK(device_k[index].upload(k.data(), kv_bytes));
+            CHECK(device_v[index].upload(v.data(), kv_bytes));
+            q_ptrs[index] = static_cast<const float*>(device_q[index].data());
+            k_ptrs[index] = static_cast<const float*>(device_k[index].data());
+            v_ptrs[index] = static_cast<const float*>(device_v[index].data());
+            batch_out_ptrs[index] =
+                static_cast<float*>(device_batch_out[index].data());
+            CHECK(instinct::kernel::cuda::attention(
+                      q_ptrs[index], k_ptrs[index], v_ptrs[index], 1, kv_len,
+                      shape.heads, shape.kv_heads, shape.head_dim,
+                      static_cast<float*>(device_serial_out[index].data())) ==
+                  Status::Ok);
+        }
+        CHECK(instinct::kernel::cuda::attention_batch(
+                  q_ptrs, k_ptrs, v_ptrs, shape.lens.data(), batch_out_ptrs,
+                  batch, shape.heads, shape.kv_heads, shape.head_dim) ==
+              Status::Ok);
+        double max_abs = 0.0;
+        bool bitwise = true;
+        for (int index = 0; index < batch; ++index) {
+            std::vector<float> actual(q_dim);
+            std::vector<float> expected(q_dim);
+            CHECK(device_batch_out[index].download(actual.data(), q_bytes));
+            CHECK(device_serial_out[index].download(expected.data(), q_bytes));
+            if (std::memcmp(actual.data(), expected.data(), q_bytes) != 0) {
+                bitwise = false;
+            }
+            max_abs = std::max(
+                max_abs, instinct::test::max_abs_diff(actual, expected));
+        }
+        std::printf("attention batch prefetch %s: %s max_abs=%.9g\n",
+                    shape.name, bitwise ? "bitwise" : "DIFF", max_abs);
+        CHECK(bitwise);
+    }
+}
+
 void check_kv_append() {
     using instinct::kernel::cuda::Status;
     constexpr int kBatch = 3;
@@ -1103,6 +1193,7 @@ void check_attention() {
                               instinct::kernel::cuda::kAttentionPrefillSplits);
     check_batch(false);
     check_batch(true);
+    check_batch_prefetch_bitwise();
     check_qk_norm_rope();
     check_kv_append();
 

@@ -244,6 +244,53 @@ __device__ __forceinline__ void attend_range(
     const std::size_t span = static_cast<std::size_t>(kv_heads) * kHeadDim;
     std::size_t offset =
         static_cast<std::size_t>(begin) * span + kv_head * kHeadDim;
+    if constexpr (HeadsPerWarp == 1 && !Wide && !Paired) {
+        // Shallow group decode (attention_batch_kernel) is a single warp
+        // running the whole key chain on 12 blocks over 114 SMs, so it is
+        // latency-bound on K/V loads: one key of lookahead covers ~100-200
+        // cycles of update while an L2/DRAM load takes ~300-600. Keep a
+        // ring of kDecodePrefetchKeys future K/V slots in registers with
+        // compile-time slot indices (the chunk loop is fully unrolled) and
+        // refill each slot right after it is consumed, so the key j+s+D load
+        // overlaps the j+s+1..j+s+D-1 updates. The key order, load addresses,
+        // dot terms, warp_sum and softmax_update calls are the scalar loop's,
+        // so results stay bitwise.
+        constexpr int kDecodePrefetchKeys = 6;
+        const int count = end - begin;
+        if (count <= 0) return;
+        float k_buf[kDecodePrefetchKeys][Values];
+        float v_buf[kDecodePrefetchKeys][Values];
+#pragma unroll
+        for (int s = 0; s < kDecodePrefetchKeys; ++s) {
+            if (s < count) {
+                const std::size_t slot_offset =
+                    offset + static_cast<std::size_t>(s) * span;
+                load_span<Values, false>(k, lane, slot_offset, k_buf[s]);
+                load_span<Values, false>(v, lane, slot_offset, v_buf[s]);
+            }
+        }
+        for (int base = 0; base < count; base += kDecodePrefetchKeys) {
+#pragma unroll
+            for (int s = 0; s < kDecodePrefetchKeys; ++s) {
+                const int index = base + s;
+                if (index < count) {
+                    attend_key_update<Values, 1, false>(
+                        q_values, k_buf[s], v_buf[s], acc, running_max,
+                        running_sum);
+                    const int future = index + kDecodePrefetchKeys;
+                    if (future < count) {
+                        const std::size_t future_offset =
+                            offset + static_cast<std::size_t>(future) * span;
+                        load_span<Values, false>(k, lane, future_offset,
+                                                 k_buf[s]);
+                        load_span<Values, false>(v, lane, future_offset,
+                                                 v_buf[s]);
+                    }
+                }
+            }
+        }
+        return;
+    }
     float current_k[Values];
     float current_v[Values];
     float next_k[Values];
