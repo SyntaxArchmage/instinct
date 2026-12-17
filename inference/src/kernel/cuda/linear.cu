@@ -339,6 +339,7 @@ constexpr int kMinTermThreads = 64;
 __global__ void q5k_min_terms_kernel(const int8_t* __restrict__ xq,
                                      const float* __restrict__ xscale, int blocks,
                                      float2* __restrict__ terms) {
+    chain_wait();
     const int block = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
                       static_cast<int>(threadIdx.x);
     if (block >= blocks) return;
@@ -354,6 +355,7 @@ __global__ void q5k_min_terms_kernel(const int8_t* __restrict__ xq,
                     __dp4a(high.x, ones, __dp4a(high.y, ones, 0)) +
                     __dp4a(high.z, ones, __dp4a(high.w, ones, 0));
     terms[block] = make_float2(xscale[block], static_cast<float>(sum));
+    chain_trigger();
 }
 
 // One-token decode row of the dp4a tile: one warp owns output row `tile.o`
@@ -1128,8 +1130,9 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
     // them once and finds them in the plane the quantizer already filled.
     if constexpr (Tokens > 1) {
         const int blocks = tokens * (in_dim / kQ8BlockValues);
-        q5k_min_terms_kernel<<<(blocks + kMinTermThreads - 1) / kMinTermThreads,
-                               kMinTermThreads>>>(xq, xscale, blocks, min_terms);
+        launch_chain(true, dim3(kMinTermThreads), q5k_min_terms_kernel,
+                     dim3((blocks + kMinTermThreads - 1) / kMinTermThreads), xq,
+                     xscale, blocks, min_terms);
     }
     launch_chain(true, kThreadsPerBlock,
         linear_q5k_dp4a_kernel<Tokens>, tile_grid<Tokens, 1>(tokens, out_dim),
@@ -1262,6 +1265,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                  int in_dim, EpilogueArgs epilogue0,
                                  EpilogueArgs epilogue1, float* __restrict__ y0,
                                  float* __restrict__ y1) {
+    chain_wait();
     const int row_block = static_cast<int>(blockIdx.x) * Rows;
     const int first = static_cast<int>(blockIdx.z) * Tokens;
     if (blockIdx.y == 0) {
@@ -1271,6 +1275,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
         row_split_block<Unit, Tokens, Rows>(weight1, x, out_dim, in_dim, epilogue1,
                                             y1, row_block, first);
     }
+    chain_trigger();
 }
 
 template <int Tokens, int Rows>
@@ -1278,12 +1283,13 @@ void launch_row_split_pair(const void* weight0, const void* weight1, const float
                            int out_dim, int in_dim, EpilogueArgs epilogue0,
                            EpilogueArgs epilogue1, float* y0, float* y1,
                            int row_blocks, int tiles) {
-    linear_row_split_pair_kernel<F32Tile, Tokens, Rows>
-        <<<dim3(static_cast<unsigned>(row_blocks), 2u,
-                static_cast<unsigned>(tiles)),
-           kThreadsPerBlock>>>(static_cast<const std::uint8_t*>(weight0),
-                               static_cast<const std::uint8_t*>(weight1), x, out_dim,
-                               in_dim, epilogue0, epilogue1, y0, y1);
+    launch_chain(true, kThreadsPerBlock,
+        linear_row_split_pair_kernel<F32Tile, Tokens, Rows>,
+        dim3(static_cast<unsigned>(row_blocks), 2u,
+             static_cast<unsigned>(tiles)),
+        static_cast<const std::uint8_t*>(weight0),
+        static_cast<const std::uint8_t*>(weight1), x, out_dim, in_dim, epilogue0,
+        epilogue1, y0, y1);
 }
 
 // One warp of the GDN prologue's Q4_0 blocks: the single-row dp4a tile's body

@@ -357,12 +357,14 @@ __global__ void conv1d_batch_kernel(const float* __restrict__ input,
                                     const float* __restrict__ kernel, int tokens,
                                     int channels, int kernel_size,
                                     float* __restrict__ out) {
+    chain_wait();
     const int sequence = static_cast<int>(blockIdx.y);
     const std::size_t row_base =
         static_cast<std::size_t>(sequence) * tokens * channels;
     conv1d_block<Silu>(input + row_base, windows.window[sequence], kernel, tokens,
                        channels, kernel_size, windows.past[sequence],
                        out + row_base);
+    chain_trigger();
 }
 
 template <int Taps>
@@ -371,6 +373,7 @@ __global__ void conv1d_quad_batch_kernel(const float* __restrict__ input,
                                          const float* __restrict__ kernel,
                                          int tokens, int channels,
                                          float* __restrict__ out) {
+    chain_wait();
     const int sequence = static_cast<int>(blockIdx.y);
     const std::size_t row_base =
         static_cast<std::size_t>(sequence) * tokens * channels;
@@ -378,6 +381,7 @@ __global__ void conv1d_quad_batch_kernel(const float* __restrict__ input,
                                   kernel, tokens, channels,
                                   windows.past[sequence], 0, tokens,
                                   out + row_base);
+    chain_trigger();
 }
 
 // The fused single-token launch: one 128-thread block owns one head row of the
@@ -811,18 +815,19 @@ Status conv1d_silu_batch(const float* input, float* const* windows,
     const unsigned sequences = static_cast<unsigned>(batch);
     const bool quad = dispatch_conv1d_quad(
         [&](auto taps) {
-            conv1d_quad_batch_kernel<decltype(taps)::value>
-                <<<dim3(static_cast<unsigned>(
-                            conv_quad_block_count(channels, tokens)),
-                        sequences),
-                   block>>>(input, pointers, kernel, tokens, channels, out);
+            launch_chain(true, block,
+                         conv1d_quad_batch_kernel<decltype(taps)::value>,
+                         dim3(static_cast<unsigned>(
+                                  conv_quad_block_count(channels, tokens)),
+                              sequences),
+                         input, pointers, kernel, tokens, channels, out);
         },
         channels, kernel_size);
     if (!quad) {
-        conv1d_batch_kernel<true>
-            <<<dim3(static_cast<unsigned>(conv_block_count(channels)), sequences),
-               conv_block(tokens)>>>(input, pointers, kernel, tokens, channels,
-                                     kernel_size, out);
+        launch_chain(true, conv_block(tokens), conv1d_batch_kernel<true>,
+                     dim3(static_cast<unsigned>(conv_block_count(channels)),
+                          sequences),
+                     input, pointers, kernel, tokens, channels, kernel_size, out);
     }
     return finish_launch();
 }

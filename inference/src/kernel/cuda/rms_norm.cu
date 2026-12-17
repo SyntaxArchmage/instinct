@@ -31,6 +31,7 @@ template <bool WithGate>
 __global__ void rms_norm_kernel(const float* x, const float* __restrict__ weight,
                                 const float* gate, int size, int in_stride,
                                 int out_stride, float eps, float* out) {
+    chain_wait();
     const int row = static_cast<int>(blockIdx.x);
     const float* row_x = x + static_cast<std::size_t>(row) * in_stride;
     float* row_out = out + static_cast<std::size_t>(row) * out_stride;
@@ -58,6 +59,7 @@ __global__ void rms_norm_kernel(const float* x, const float* __restrict__ weight
             row_out[i] = normalized;
         }
     }
+    chain_trigger();
 }
 
 // Gate-norm epilogue producer: the decode width also fills the q8 workspace for
@@ -249,6 +251,7 @@ __global__ void rms_norm_q8_kernel(const float* x, const float* __restrict__ wei
                                    int8_t* __restrict__ q8,
                                    float* __restrict__ scales,
                                    __half* __restrict__ tile) {
+    chain_wait();
     const int row = static_cast<int>(blockIdx.x);
     const float* row_x = x + static_cast<std::size_t>(row) * size;
     float* row_out = out + static_cast<std::size_t>(row) * size;
@@ -284,6 +287,7 @@ __global__ void rms_norm_q8_kernel(const float* x, const float* __restrict__ wei
                               unit < units, row_out, row_q8, row_scales,
                               row_tile);
     }
+    chain_trigger();
 }
 
 // Prefill-width fused producer: rows > 1 with a 1024-multiple row would leave
@@ -471,8 +475,9 @@ Status launch_rms_norm(const float* x, const float* weight, const float* gate,
     if constexpr (WithGate) {
         if (gate == nullptr) return Status::Error;
     }
-    rms_norm_kernel<WithGate><<<rows, warp_threads<kRmsMaxThreads>(size)>>>(
-        x, weight, gate, size, in_stride, out_stride, eps, out);
+    launch_chain(true, dim3(warp_threads<kRmsMaxThreads>(size)),
+                 rms_norm_kernel<WithGate>, dim3(rows), x, weight, gate, size,
+                 in_stride, out_stride, eps, out);
     return finish_launch();
 }
 }  // namespace
@@ -578,8 +583,9 @@ Status rms_norm_q4(const float* x, const float* weight, int rows, int size, floa
                      dim3(2, rows), x, weight, size, eps, out, q8, scales,
                      tile_out);
     } else {
-        rms_norm_q8_kernel<<<rows, warp_threads<kRmsMaxThreads>(size)>>>(
-            x, weight, size, eps, out, q8, scales, tile_out);
+        launch_chain(true, dim3(warp_threads<kRmsMaxThreads>(size)),
+                     rms_norm_q8_kernel, dim3(rows), x, weight, size, eps, out,
+                     q8, scales, tile_out);
     }
     const Status status = finish_launch();
     if (status == Status::Ok) {

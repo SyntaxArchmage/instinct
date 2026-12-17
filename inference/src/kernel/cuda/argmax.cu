@@ -37,6 +37,7 @@ __device__ __forceinline__ unsigned long long argmax_key(float value, int index)
 __global__ void argmax_partials_kernel(const float* __restrict__ logits,
                                        int vocab, int splits,
                                        unsigned long long* __restrict__ partials) {
+    chain_wait();
     const int row = static_cast<int>(blockIdx.y);
     const int split = static_cast<int>(blockIdx.x);
     const float* row_logits = logits + static_cast<std::size_t>(row) * vocab;
@@ -87,6 +88,7 @@ __global__ void argmax_partials_kernel(const float* __restrict__ logits,
     if (tid == 0) {
         partials[static_cast<std::size_t>(row) * splits + split] = shared[0];
     }
+    chain_trigger();
 }
 
 // One block reduces the splits of every row and unpacks the id; the bad marker
@@ -94,6 +96,7 @@ __global__ void argmax_partials_kernel(const float* __restrict__ logits,
 __global__ void argmax_finish_kernel(const unsigned long long* __restrict__ partials,
                                      int rows, int splits,
                                      std::int32_t* __restrict__ ids) {
+    chain_wait();
     const int row = static_cast<int>(threadIdx.x);
     if (row >= rows) return;
     unsigned long long best = 0;
@@ -106,6 +109,7 @@ __global__ void argmax_finish_kernel(const unsigned long long* __restrict__ part
         ids[row] = static_cast<std::int32_t>(
             ~static_cast<int>(static_cast<unsigned>(best & 0xFFFFFFFFu)));
     }
+    chain_trigger();
 }
 
 // Thread-local partials buffer, grown on demand (the DeferSync contract keeps
@@ -140,9 +144,10 @@ Status argmax_rows(const float* logits, int rows, int vocab, std::int32_t* ids) 
                               sizeof(unsigned long long);
     if (!ensure_argmax_workspace(bytes)) return Status::Error;
     auto* partials = static_cast<unsigned long long*>(argmax_workspace.buffer);
-    argmax_partials_kernel<<<dim3(splits, rows), kMaxBlockThreads>>>(
-        logits, vocab, splits, partials);
-    argmax_finish_kernel<<<1, kMaxBlockThreads>>>(partials, rows, splits, ids);
+    launch_chain(true, dim3(kMaxBlockThreads), argmax_partials_kernel,
+                 dim3(splits, rows), logits, vocab, splits, partials);
+    launch_chain(true, dim3(kMaxBlockThreads), argmax_finish_kernel, dim3(1),
+                 partials, rows, splits, ids);
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

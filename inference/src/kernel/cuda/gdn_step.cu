@@ -666,6 +666,7 @@ __global__ void __launch_bounds__(kBlockThreads, 3) gdn_scan_batch_kernel(
     const float* __restrict__ gate, const float* __restrict__ beta, int tokens,
     int heads, int key_heads, int key_dim, int value_dim, int qk_stride,
     int v_stride, int out_stride, float* __restrict__ out) {
+    chain_wait();
     const int sequence = static_cast<int>(blockIdx.z);
     const int column = static_cast<int>(blockIdx.x) * kColumns +
                        (static_cast<int>(threadIdx.x) & 31);
@@ -677,6 +678,7 @@ __global__ void __launch_bounds__(kBlockThreads, 3) gdn_scan_batch_kernel(
               static_cast<int>(threadIdx.x) >> 5, 0,
               static_cast<int>(threadIdx.x) & 31, column < value_dim,
               column < value_dim);
+    chain_trigger();
 }
 }  // namespace
 
@@ -739,9 +741,9 @@ Status gdn_scan_batch(float* const* states, const float* q, const float* k,
     const dim3 grid(static_cast<unsigned>(blocks_per_head),
                     static_cast<unsigned>(heads),
                     static_cast<unsigned>(batch));
-    gdn_scan_batch_kernel<<<grid, kBlockThreads>>>(
-        pointers, q, k, v, gate, beta, tokens, heads, key_heads, key_dim,
-        value_dim, qk_stride, v_stride, out_stride, out);
+    launch_chain(true, dim3(kBlockThreads), gdn_scan_batch_kernel, grid,
+                 pointers, q, k, v, gate, beta, tokens, heads, key_heads,
+                 key_dim, value_dim, qk_stride, v_stride, out_stride, out);
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

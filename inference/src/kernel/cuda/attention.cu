@@ -974,6 +974,7 @@ struct AttentionPointers {
 template <int Values>
 __global__ void attention_batch_kernel(AttentionPointers pointers, int heads,
                                        int kv_heads) {
+    chain_wait();
     const int sequence = static_cast<int>(blockIdx.z);
     const int warp = threadIdx.x >> 5;
     const int h = static_cast<int>(blockIdx.x) * kMaxWarps + warp;
@@ -981,6 +982,7 @@ __global__ void attention_batch_kernel(AttentionPointers pointers, int heads,
     attend_head<Values>(pointers.q[sequence], pointers.k[sequence],
                         pointers.v[sequence], h, heads, kv_heads,
                         pointers.kv_len[sequence], pointers.out[sequence]);
+    chain_trigger();
 }
 
 // Writes one head's (values, max, sum) partial into the split scratch layout:
@@ -1263,6 +1265,7 @@ template <bool Vector>
 __global__ void kv_append_kernel(const float* __restrict__ k,
                                  const float* __restrict__ v,
                                  KvAppendPointers caches, int kv_dim) {
+    chain_wait();
     const int sequence = static_cast<int>(blockIdx.y);
     const int column = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
                        static_cast<int>(threadIdx.x);
@@ -1273,6 +1276,7 @@ __global__ void kv_append_kernel(const float* __restrict__ k,
         static_cast<std::size_t>(caches.position[sequence]) * kv_dim;
     copy_column<Vector>(caches.k[sequence] + destination, k + source, column);
     copy_column<Vector>(caches.v[sequence] + destination, v + source, column);
+    chain_trigger();
 }
 
 bool valid_shape(int heads, int kv_heads, int head_dim) {
@@ -1314,8 +1318,8 @@ using AttentionBatchLauncher = void (*)(AttentionPointers, int, int, int, int);
 template <int Values>
 void launch_attention_batch(AttentionPointers pointers, int heads, int kv_heads,
                             int blocks, int batch) {
-    attention_batch_kernel<Values>
-        <<<dim3(blocks, 1, batch), kMaxBlockThreads>>>(pointers, heads, kv_heads);
+    launch_chain(true, dim3(kMaxBlockThreads), attention_batch_kernel<Values>,
+                 dim3(blocks, 1, batch), pointers, heads, kv_heads);
 }
 
 constexpr AttentionLauncher kLaunchers[] = {
@@ -1763,13 +1767,13 @@ Status attention_kv_append(const float* k, const float* v, float* const* k_cache
     }
     if (kv_dim % 4 == 0 && aligned) {
         const int vectors = kv_dim / 4;
-        kv_append_kernel<true>
-            <<<dim3(block_count(vectors), static_cast<unsigned>(batch)),
-               warp_threads(vectors)>>>(k, v, caches, kv_dim);
+        launch_chain(true, dim3(warp_threads(vectors)), kv_append_kernel<true>,
+                     dim3(block_count(vectors), static_cast<unsigned>(batch)), k,
+                     v, caches, kv_dim);
     } else {
-        kv_append_kernel<false>
-            <<<dim3(block_count(kv_dim), static_cast<unsigned>(batch)),
-               warp_threads(kv_dim)>>>(k, v, caches, kv_dim);
+        launch_chain(true, dim3(warp_threads(kv_dim)), kv_append_kernel<false>,
+                     dim3(block_count(kv_dim), static_cast<unsigned>(batch)), k, v,
+                     caches, kv_dim);
     }
     return finish_launch();
 }
