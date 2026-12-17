@@ -432,11 +432,11 @@ __device__ __forceinline__ void dp4a_decode_row(
 // or unsigned plus the block's (d, m) for Q4_1 (w = d * q + m, so the tile adds
 // m * sum(a), the same int8 activation summed against ones).
 template <typename Unit, int Tokens, int Rows>
-__device__ __forceinline__ void dp4a_tile_generic(
+__device__ __forceinline__ void dp4a_tile_generic_tile(
     const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
     const float* __restrict__ xscale, int out_dim, int in_dim,
-    EpilogueArgs epilogue, float* __restrict__ y) {
-    const WarpTile<Rows, Tokens> tile = warp_tile<Rows, Tokens>();
+    EpilogueArgs epilogue, float* __restrict__ y,
+    const WarpTile<Rows, Tokens>& tile) {
     if (tile.o >= out_dim) return;
     const int units = in_dim / Unit::kSize;
     const std::size_t row_bytes = static_cast<std::size_t>(units) * Unit::kBytes;
@@ -527,6 +527,16 @@ __device__ __forceinline__ void dp4a_tile_generic(
     }
     write_tile<Rows, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,
                              tile.lane, y);
+}
+
+template <typename Unit, int Tokens, int Rows>
+__device__ __forceinline__ void dp4a_tile_generic(
+    const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
+    const float* __restrict__ xscale, int out_dim, int in_dim,
+    EpilogueArgs epilogue, float* __restrict__ y) {
+    dp4a_tile_generic_tile<Unit, Tokens, Rows>(
+        weight, xq, xscale, out_dim, in_dim, epilogue, y,
+        warp_tile<Rows, Tokens>());
 }
 
 template <typename Unit, int Tokens, int Rows>
@@ -1412,6 +1422,114 @@ void launch_q4_pair_narrow_pair(
         softplus_y);
 }
 
+// The same three-way GDN prologue grid at the multi-token decode widths
+// (Tokens 2..4): the 2*narrow_out F32 row blocks head the grid and run
+// row_split_block<F32Tile, Tokens, 1, 1> with the rolled decode loop, then the
+// Rows=4 warp tiles of the wide wqkv and second z Q4_0 matrices, each running
+// the shared dp4a_tile_generic_tile body over Tokens tokens. Every output row
+// keeps the per-row reduction order of the dispatches it replaces, so the four
+// outputs stay bitwise with them.
+template <int Tokens>
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
+    linear_q4_pair_narrow_pair_tile_kernel(
+        const std::uint8_t* __restrict__ wide_weight,
+        const std::uint8_t* __restrict__ second_weight,
+        const std::uint8_t* __restrict__ sigmoid_weight,
+        const std::uint8_t* __restrict__ softplus_weight,
+        const float* __restrict__ x, const int8_t* __restrict__ xq,
+        const float* __restrict__ xscale, int wide_out, int second_out,
+        int narrow_out, int in_dim, EpilogueArgs softplus_args,
+        float* __restrict__ wide_y, float* __restrict__ second_y,
+        float* __restrict__ sigmoid_y, float* __restrict__ softplus_y) {
+    chain_wait();
+    constexpr int kRows = kRowsPerWarp;
+    const int block = static_cast<int>(blockIdx.x);
+    const int narrow_blocks = 2 * narrow_out;
+    if (block < narrow_blocks) {
+        const bool softplus = block >= narrow_out;
+        const std::uint8_t* narrow_weight =
+            softplus ? softplus_weight : sigmoid_weight;
+        const EpilogueArgs narrow_args =
+            softplus ? softplus_args
+                     : EpilogueArgs{Epilogue::Sigmoid, nullptr, nullptr, nullptr};
+        float* narrow_y = softplus ? softplus_y : sigmoid_y;
+        row_split_block<F32Tile, Tokens, 1, 1>(
+            narrow_weight, x, narrow_out, in_dim, narrow_args, narrow_y,
+            block - (softplus ? narrow_out : 0), 0);
+        return;
+    }
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int rows_per_block = kWarpRowsPerBlock * kRows;
+    const int wide_blocks = (wide_out + rows_per_block - 1) / rows_per_block;
+    const int local = block - narrow_blocks;
+    if (local < wide_blocks) {
+        const WarpTile<kRows, Tokens> tile{
+            lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
+            (local * kWarpRowsPerBlock + warp) * kRows, 0};
+        dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
+            wide_weight, xq, xscale, wide_out, in_dim, {}, wide_y, tile);
+        return;
+    }
+    const WarpTile<kRows, Tokens> tile{
+        lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
+        ((local - wide_blocks) * kWarpRowsPerBlock + warp) * kRows, 0};
+    dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
+        second_weight, xq, xscale, second_out, in_dim, {}, second_y, tile);
+    chain_trigger();
+}
+
+template <int Tokens>
+void launch_q4_pair_narrow_pair_tile(
+    const void* wide_weight, const void* second_weight,
+    const void* sigmoid_weight, const void* softplus_weight, const float* x,
+    const int8_t* xq, const float* xscale, int wide_out, int second_out,
+    int narrow_out, int in_dim, EpilogueArgs softplus_args, float* wide_y,
+    float* second_y, float* sigmoid_y, float* softplus_y) {
+    const int narrow_blocks = 2 * narrow_out;
+    const int rows_per_block = kWarpRowsPerBlock * kRowsPerWarp;
+    const int wide_blocks = (wide_out + rows_per_block - 1) / rows_per_block;
+    const int second_blocks =
+        (second_out + rows_per_block - 1) / rows_per_block;
+    launch_chain(true, kThreadsPerBlock,
+        linear_q4_pair_narrow_pair_tile_kernel<Tokens>,
+        dim3(static_cast<unsigned>(narrow_blocks + wide_blocks + second_blocks)),
+        static_cast<const std::uint8_t*>(wide_weight),
+        static_cast<const std::uint8_t*>(second_weight),
+        static_cast<const std::uint8_t*>(sigmoid_weight),
+        static_cast<const std::uint8_t*>(softplus_weight), x, xq, xscale, wide_out,
+        second_out, narrow_out, in_dim, softplus_args, wide_y, second_y, sigmoid_y,
+        softplus_y);
+}
+
+void launch_q4_pair_narrow_pair_width(
+    int seq, const void* wide_weight, const void* second_weight,
+    const void* sigmoid_weight, const void* softplus_weight, const float* x,
+    const int8_t* xq, const float* xscale, int wide_out, int second_out,
+    int narrow_out, int in_dim, EpilogueArgs softplus_args, float* wide_y,
+    float* second_y, float* sigmoid_y, float* softplus_y) {
+    switch (seq) {
+        case 2:
+            launch_q4_pair_narrow_pair_tile<2>(
+                wide_weight, second_weight, sigmoid_weight, softplus_weight, x,
+                xq, xscale, wide_out, second_out, narrow_out, in_dim,
+                softplus_args, wide_y, second_y, sigmoid_y, softplus_y);
+            break;
+        case 3:
+            launch_q4_pair_narrow_pair_tile<3>(
+                wide_weight, second_weight, sigmoid_weight, softplus_weight, x,
+                xq, xscale, wide_out, second_out, narrow_out, in_dim,
+                softplus_args, wide_y, second_y, sigmoid_y, softplus_y);
+            break;
+        default:
+            launch_q4_pair_narrow_pair_tile<4>(
+                wide_weight, second_weight, sigmoid_weight, softplus_weight, x,
+                xq, xscale, wide_out, second_out, narrow_out, in_dim,
+                softplus_args, wide_y, second_y, sigmoid_y, softplus_y);
+            break;
+    }
+}
+
 // Three plain Q4_0 matrices over one prepared q8 activation at the one-token
 // decode width: one row per warp of one matrix, the first matrix's row blocks
 // then the second's then the third's. Every block then owns the same number of
@@ -2202,6 +2320,32 @@ Status linear_q4_pair_narrow_pair(
         }
         launch_q4_pair_narrow_pair(
             wide_weight, second_weight, sigmoid_weight, softplus_weight, x,
+            q8_workspace.values, q8_workspace.scales, wide_out_dim,
+            second_out_dim, narrow_out_dim, in_dim,
+            {Epilogue::SoftplusAffine, nullptr, bias, scale}, wide_y, second_y,
+            sigmoid_y, softplus_y);
+        if (cudaGetLastError() != cudaSuccess) return Status::Error;
+        // The fused call serves the two Q4_0 rows; keep the per-row counters
+        // aligned with the two dispatches it replaces.
+        plan::note(plan::Arm::Default);
+        plan::note(plan::Arm::Default);
+        return finish_launch();
+    }
+    // The multi-token decode widths (2..4) fuse the same three launches: the
+    // narrow F32 pair heads a grid whose wide and second Q4_0 legs run the
+    // Rows=4 tile body, matching the two row dispatches' per-row order.
+    if (seq >= 2 && seq <= 4 && wide_type == kTypeQ4_0 &&
+        second_type == kTypeQ4_0 && narrow_type == kTypeF32 &&
+        second_out_dim <= wide_out_dim &&
+        row_split_lane_path<F32Tile>(narrow_out_dim) &&
+        in_dim % Q4_0Block::kSize == 0 &&
+        full_tile_rows(wide_out_dim) > 1 &&
+        prepared_is_live(prepared, seq, in_dim)) {
+        if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
+            return Status::Error;
+        }
+        launch_q4_pair_narrow_pair_width(
+            seq, wide_weight, second_weight, sigmoid_weight, softplus_weight, x,
             q8_workspace.values, q8_workspace.scales, wide_out_dim,
             second_out_dim, narrow_out_dim, in_dim,
             {Epilogue::SoftplusAffine, nullptr, bias, scale}, wide_y, second_y,

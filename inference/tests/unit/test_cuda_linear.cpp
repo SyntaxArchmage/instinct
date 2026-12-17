@@ -2527,6 +2527,44 @@ void check_gdn_prologue_pair() {
                 ref_softplus_ptr, nullptr);
     compare_seq("quantized", 1);
 
+    // (b.1) Multi-token decode widths (2..4) fuse the three launches into one
+    // grid: the narrow F32 pair heads the wide Rows=4 tile blocks. Both the
+    // prepared-activation and in-call quantization paths must stay bitwise
+    // with the four singles.
+    for (const int width : {2, 3, 4}) {
+        const auto width_x = instinct::test::pattern(
+            static_cast<std::size_t>(width) * kIn, 9, 4, 17);
+        CHECK(device_x.upload(width_x.data(), width_x.size() * sizeof(float)));
+        char label[32];
+        instinct::kernel::cuda::Q4Activation width_handle;
+        CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, width, kIn,
+                                                  1e-5f, normed,
+                                                  &width_handle) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+                  wide_ptr, second_ptr, sigmoid_ptr, softplus_ptr,
+                  instinct::test::kQ4_0, instinct::test::kQ4_0,
+                  instinct::kernel::kTypeF32, normed, width, kWideOut,
+                  kSecondOut, kNarrowOut, kIn, bias_ptr, scale_ptr,
+                  fused_wide_ptr, fused_second_ptr, fused_sigmoid_ptr,
+                  fused_softplus_ptr, &width_handle) == Status::Ok);
+        run_singles(normed, width, ref_wide_ptr, ref_second_ptr, ref_sigmoid_ptr,
+                    ref_softplus_ptr, &width_handle);
+        std::snprintf(label, sizeof(label), "width%d prepared", width);
+        compare_seq(label, width);
+
+        CHECK(instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+                  wide_ptr, second_ptr, sigmoid_ptr, softplus_ptr,
+                  instinct::test::kQ4_0, instinct::test::kQ4_0,
+                  instinct::kernel::kTypeF32, x_ptr, width, kWideOut,
+                  kSecondOut, kNarrowOut, kIn, bias_ptr, scale_ptr,
+                  fused_wide_ptr, fused_second_ptr, fused_sigmoid_ptr,
+                  fused_softplus_ptr, nullptr) == Status::Ok);
+        run_singles(x_ptr, width, ref_wide_ptr, ref_second_ptr, ref_sigmoid_ptr,
+                    ref_softplus_ptr, nullptr);
+        std::snprintf(label, sizeof(label), "width%d quantized", width);
+        compare_seq(label, width);
+    }
+
     // (c) A partial prefill width leaves the fused route (seq != 1); the three
     // dispatches it falls back to must stay bitwise with the four singles.
     const auto partial_x = instinct::test::pattern(
