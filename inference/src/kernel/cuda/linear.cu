@@ -568,7 +568,22 @@ __global__ void __launch_bounds__(
                           const float* __restrict__ xscale, int out_dim, int in_dim,
                           EpilogueArgs epilogue, float* y) {
     chain_wait();
-    dp4a_tile<Unit, Tokens, Rows>(weight, xq, xscale, out_dim, in_dim, epilogue, y);
+    if constexpr (Tokens == kTokensPerWarp && Rows == kRowsPerWarp) {
+        // Full prefill tile: the launch grid is transposed so the eight-token
+        // tiles of one 32-row weight block are consecutive block IDs and share
+        // that weight block in L2.
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warp = static_cast<int>(threadIdx.x) >> 5;
+        const int warps = static_cast<int>(blockDim.x) >> 5;
+        const WarpTile<Rows, Tokens> tile{
+            lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
+            (static_cast<int>(blockIdx.y) * warps + warp) * Rows,
+            static_cast<int>(blockIdx.x) * Tokens};
+        dp4a_tile_generic_tile<Unit, Tokens, Rows>(
+            weight, xq, xscale, out_dim, in_dim, epilogue, y, tile);
+    } else {
+        dp4a_tile<Unit, Tokens, Rows>(weight, xq, xscale, out_dim, in_dim, epilogue, y);
+    }
     chain_trigger();
 }
 
@@ -1067,11 +1082,20 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
                          float* y) {
     constexpr int kWarps =
         (Tokens == 4 && Rows == 4) ? kQ4TileWarps : kWarpRowsPerBlock;
-    launch_chain(true, dim3(kWarps * 32),
-        linear_q4_dp4a_kernel<Unit, Tokens, Rows>,
-        tile_grid<Tokens, Rows, kWarps>(tokens, out_dim),
-        static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
-        epilogue, y);
+    const dim3 grid = tile_grid<Tokens, Rows, kWarps>(tokens, out_dim);
+    if constexpr (Tokens == kTokensPerWarp && Rows == kRowsPerWarp) {
+        // Transposed grid: token tiles on blockIdx.x, row blocks on blockIdx.y,
+        // so the token tiles of one row block are co-scheduled for L2 reuse.
+        launch_chain(true, dim3(kWarps * 32),
+            linear_q4_dp4a_kernel<Unit, Tokens, Rows>, dim3(grid.y, grid.x),
+            static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
+            epilogue, y);
+    } else {
+        launch_chain(true, dim3(kWarps * 32),
+            linear_q4_dp4a_kernel<Unit, Tokens, Rows>, grid,
+            static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
+            epilogue, y);
+    }
 }
 
 template <int Tokens, int Rows>

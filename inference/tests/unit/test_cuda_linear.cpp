@@ -3523,6 +3523,49 @@ void check_gdn_batch_bitwise() {
     }
 }
 
+// Multi-tile prefill outputs must be bitwise with the single-token launch of
+// the same rows, catching any tile/grid-order defect in the transposed
+// full-tile grid.
+void check_prefill_batch_bitwise(const instinct::test::Bytes& weight,
+                                 std::int32_t type, int out_dim, int in_dim,
+                                 int seq, const char* name) {
+    const std::vector<float> x =
+        instinct::test::pattern(static_cast<std::size_t>(seq) * in_dim);
+    const std::size_t elements = static_cast<std::size_t>(seq) * out_dim;
+    instinct::test::DeviceBuffer device_weight;
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_batch;
+    instinct::test::DeviceBuffer device_single;
+    CHECK(device_weight.allocate(weight.size()));
+    CHECK(device_x.allocate(x.size() * sizeof(float)));
+    CHECK(device_batch.allocate(elements * sizeof(float)));
+    CHECK(device_single.allocate(elements * sizeof(float)));
+    CHECK(device_weight.upload(weight.data(), weight.size()));
+    CHECK(device_x.upload(x.data(), x.size() * sizeof(float)));
+    const auto* x_ptr = static_cast<const float*>(device_x.data());
+    auto* batch_ptr = static_cast<float*>(device_batch.data());
+    auto* single_ptr = static_cast<float*>(device_single.data());
+    CHECK(instinct::kernel::cuda::linear(device_weight.data(), type, x_ptr, seq,
+                                         out_dim, in_dim, batch_ptr) ==
+          instinct::kernel::cuda::Status::Ok);
+    for (int row = 0; row < seq; ++row) {
+        CHECK(instinct::kernel::cuda::linear(
+                  device_weight.data(), type,
+                  x_ptr + static_cast<std::size_t>(row) * in_dim, 1, out_dim,
+                  in_dim, single_ptr + static_cast<std::size_t>(row) * out_dim) ==
+              instinct::kernel::cuda::Status::Ok);
+    }
+    std::vector<float> got(elements);
+    std::vector<float> want(elements);
+    CHECK(device_batch.download(got.data(), elements * sizeof(float)));
+    CHECK(device_single.download(want.data(), elements * sizeof(float)));
+    const bool bitwise =
+        std::memcmp(got.data(), want.data(), elements * sizeof(float)) == 0;
+    std::printf("%s: batch=%d bitwise vs single=%s\n", name, seq,
+                bitwise ? "bitwise" : "DIFF");
+    CHECK(bitwise);
+}
+
 void check_linear() {
     constexpr int out_dim = 64;
     constexpr int in_dim = 256;
@@ -3650,6 +3693,14 @@ void check_linear() {
     };
     const auto wide_q4_0 = instinct::test::q4_0_data(
         static_cast<std::size_t>(kFullTileOutDim) * kFullTileOutDim);
+    check_prefill_batch_bitwise(wide_q4_0, instinct::test::kQ4_0,
+                                kFullTileOutDim, kFullTileOutDim, 32,
+                                "cuda linear q4_0 prefill multi-tile");
+    check_prefill_batch_bitwise(
+        instinct::test::q4_1_data(static_cast<std::size_t>(kFullTileOutDim) *
+                                  kFullTileOutDim),
+        instinct::kernel::kTypeQ4_1, kFullTileOutDim, kFullTileOutDim, 32,
+        "cuda linear q4_1 prefill multi-tile");
     prefill(wide_q4_0, instinct::test::kQ4_0, "cuda linear q4_0 prefill chunk");
     prefill(instinct::test::q4_1_data(
                 static_cast<std::size_t>(kFullTileOutDim) * kFullTileOutDim),
