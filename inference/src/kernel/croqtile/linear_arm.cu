@@ -158,16 +158,17 @@ int split_count(int in_dim, int out_blocks) {
     }
 }
 
-// The full-tile wide 5120 rows at 128 or more output blocks that take the
-// f32-partials split route: the GDN wqkv row (10240x5120, 160 blocks -> 320)
-// and the MLP gate/up rows (17408x5120, 272 blocks -> 544). Both use the
-// three-block-bound split2 artifact. The attention wq row (12288, 192 blocks)
-// takes the same split count but the f16-partials artifact (see split_count and
-// f16_partials_route), whose 0.066 vs 0.081 ms measurement replaced doc 21's
-// kernel-only 0.163 vs 0.151 ms decision. The split route needs the full tile,
-// so partial chunks of these wide rows stay on the unsplit pipe.
+// The wide 5120 rows at 128 or more output blocks take the split route for
+// every seq in (0, kSplitSeq]: the GDN wqkv row (10240x5120, 160 blocks -> 320)
+// and the MLP gate/up rows (17408x5120, 272 blocks -> 544), both on the
+// three-block-bound split2 artifact, and the attention wq row (12288, 192
+// blocks) on the same split count (see split_count and f16_partials_route).
+// The split arms always compute a padded 128-token WGMMA tile with zero rows
+// past seq and the combine reads only the first seq columns, so partial chunks
+// share the pipelined f16-partials split2 b3 arm (~0.06-0.10 ms) instead of
+// falling back to the unsplit serial kernel.
 bool wide_5120_split(int in_dim, int seq, int out_dim) {
-    return in_dim == 5120 && seq == kSplitSeq &&
+    return in_dim == 5120 && seq > 0 && seq <= kSplitSeq &&
            (out_dim == 10240 || out_dim == 12288 || out_dim == 17408);
 }
 

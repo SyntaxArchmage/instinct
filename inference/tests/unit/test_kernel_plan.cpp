@@ -57,7 +57,7 @@ void check_lookup() {
 
     // One token below the widest row's interval, and a shape/dtype/epilogue
     // that no row lists.
-    const Key miss_width = linear_key(kTypeQ4_0, 32, 17408, 5120);
+    const Key miss_width = linear_key(kTypeQ4_0, 15, 17408, 5120);
     const Key miss_dtype = linear_key(instinct::kernel::kTypeQ4_1, 128, 17408, 5120);
     const Key miss_epilogue = linear_key(
         kTypeQ4_0, 128, 17408, 5120, static_cast<int>(Epilogue::Sigmoid));

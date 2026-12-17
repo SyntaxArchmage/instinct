@@ -230,8 +230,9 @@ void check_prefill_plan_routing(
     using instinct::kernel::plan::Arm;
     const instinct::models::qwen38::Config& config = model.config();
     // 128 is the deployed chunk; 96 is the tail a 1000-token prompt ends on,
-    // and 32 is the deployed batch-tier prompt prefill width (the four measured
-    // [16,128] rows route there while the exact-128 rows stay Default).
+    // and 32 is the deployed batch-tier prompt prefill width (the nine measured
+    // [16,128] rows route there while the exact-128 k/v pair row stays
+    // Default).
     for (const int seq : {instinct::frontend::kDefaultPrefillChunk, 96, 32}) {
         std::vector<std::int32_t> tokens(static_cast<std::size_t>(seq));
         for (int i = 0; i < seq; ++i) {
