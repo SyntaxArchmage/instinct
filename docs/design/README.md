@@ -28,6 +28,7 @@
 | [19-perf-readout.md](19-perf-readout.md) | performance readout：versioned suite、committed baseline、gate 与 RSI 可验证 metric | analysis |
 | [20-serving-ceiling.md](20-serving-ceiling.md) | 个人单卡 compact model serving 天花板：batching/prefill/KV 优先，whole-model megakernel 仅作 Tier B last mile | decided |
 | [21-kernel-dispatch.md](21-kernel-dispatch.md) | kernel plan：按 (op, dtype, shape) 选择 CroqTile/手写 CUDA 实现；实测表 + perf 校验 | decided |
+| [22-personal-agent-kv-plan.md](22-personal-agent-kv-plan.md) | personal agent KV cache：现状 gap（代码核对）、指标定义、按依赖排序的开发计划 | analysis |
 
 ## Open questions
 
