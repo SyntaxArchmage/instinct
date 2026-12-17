@@ -99,13 +99,22 @@ struct Q4_0Block {
     static constexpr bool kDp4aMin = false;
 
     // The same lane span as signed int8, for dp4a: nibbles are 0..15 with an
-    // implicit -8, which __vsub4 subtracts per byte without the borrow that a
-    // packed integer subtract would carry.
+    // implicit -8. Over four packed bytes, a nibble v in 0..15 maps to
+    // (v & 7) | (((~v) & 8) * 31): when bit 3 is clear the sign byte is
+    // 8*31 = 0xF8, and when set it is 0, with no carry between bytes and only
+    // immediate masks/multiplier in the lowering. The input nibble bits 4..7
+    // are ignored by both the sign and magnitude masks, so qs itself and
+    // qs >> 4 can both feed the same helper.
+    __device__ static int signed_nibbles(std::uint32_t nibbles) {
+        const std::uint32_t sign = (~nibbles) & 0x08080808u;
+        return static_cast<int>((nibbles & 0x07070707u) | (sign * 31u));
+    }
+
     __device__ static void lane_int8(const std::uint8_t* block, int lane, int& low,
                                      int& high) {
         const std::uint32_t qs = load_q4_span(block + 2 + kLaneStride * lane);
-        low = __vsub4(static_cast<int>(qs & 0x0F0F0F0Fu), 0x08080808);
-        high = __vsub4(static_cast<int>((qs >> 4) & 0x0F0F0F0Fu), 0x08080808);
+        low = signed_nibbles(qs);
+        high = signed_nibbles(qs >> 4);
     }
 };
 

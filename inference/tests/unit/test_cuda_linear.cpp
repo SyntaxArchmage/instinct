@@ -3,6 +3,7 @@
 #include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/q8_workspace.cuh"
 #include "kernel/cuda/rms_norm.h"
+#include "kernel/cuda/quant_units.cuh"
 #include "kernel/plan.h"
 
 #include "cuda_fixture.h"
@@ -3632,6 +3633,68 @@ void check_q4_width4_rows3_bitwise() {
     }
 }
 
+// The Q4_0 signed-nibble decoder must map every byte's low and high nibble
+// (each 0..15) to the exact signed int8 byte (nibble - 8) for all 256 byte
+// patterns in every lane-span position, and for random packed words. Compare
+// the kernel-visible lane_int8 result against the byte-wise reference.
+void check_q4_decode_nibbles() {
+    using Block = instinct::kernel::cuda::Q4_0Block;
+    alignas(16) std::uint8_t block[Block::kBytes] = {};
+    const auto byte_of = [](int packed, int index) {
+        return static_cast<std::uint8_t>(
+            static_cast<std::uint32_t>(packed) >> (8 * index));
+    };
+    for (int lane = 0; lane < Block::kLaneStride; ++lane) {
+        const int offset = 2 + Block::kLaneStride * lane;
+        for (int position = 0; position < 4; ++position) {
+            for (int value = 0; value < 256; ++value) {
+                std::uint8_t span[4] = {0x1B, 0xE4, 0x72, 0x9D};
+                span[position] = static_cast<std::uint8_t>(value);
+                std::memcpy(block + offset, span, sizeof(span));
+                int low = 0;
+                int high = 0;
+                Block::lane_int8(block, lane, low, high);
+                for (int pos = 0; pos < 4; ++pos) {
+                    const int byte = span[pos];
+                    const std::uint8_t expected_low = static_cast<std::uint8_t>(
+                        static_cast<std::int8_t>((byte & 0x0F) - 8));
+                    const std::uint8_t expected_high = static_cast<std::uint8_t>(
+                        static_cast<std::int8_t>((byte >> 4) - 8));
+                    CHECK(byte_of(low, pos) == expected_low);
+                    CHECK(byte_of(high, pos) == expected_high);
+                }
+            }
+        }
+    }
+    std::uint32_t state = 0x9E3779B9u;
+    for (int iter = 0; iter < 10000; ++iter) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        std::uint8_t span[4];
+        for (int pos = 0; pos < 4; ++pos) {
+            span[pos] = static_cast<std::uint8_t>(state >> (8 * pos));
+        }
+        const int lane = iter % Block::kLaneStride;
+        const int offset = 2 + Block::kLaneStride * lane;
+        std::memcpy(block + offset, span, sizeof(span));
+        int low = 0;
+        int high = 0;
+        Block::lane_int8(block, lane, low, high);
+        for (int pos = 0; pos < 4; ++pos) {
+            const int byte = span[pos];
+            const std::uint8_t expected_low = static_cast<std::uint8_t>(
+                static_cast<std::int8_t>((byte & 0x0F) - 8));
+            const std::uint8_t expected_high = static_cast<std::uint8_t>(
+                static_cast<std::int8_t>((byte >> 4) - 8));
+            CHECK(byte_of(low, pos) == expected_low);
+            CHECK(byte_of(high, pos) == expected_high);
+        }
+    }
+    std::printf("q4_0 signed nibble decode: all 256 byte patterns x 4 positions "
+                "and 10000 random packed words bitwise\n");
+}
+
 void check_linear() {
     constexpr int out_dim = 64;
     constexpr int in_dim = 256;
@@ -4069,6 +4132,7 @@ void check_batch_scaling() {
 int main() {
     return instinct::test::run_cuda_test("CUDA linear", [] {
         check_linear();
+        check_q4_decode_nibbles();
         check_q4_width4_rows3_bitwise();
         check_rms_norm_q4();
         check_q8_quantizer();
