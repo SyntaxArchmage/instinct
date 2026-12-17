@@ -1604,6 +1604,104 @@ void launch_q4_triple(const void* first_weight, const void* second_weight,
         second_out, third_out, in_dim, first_y, second_y, third_y);
 }
 
+// The same three-way attention prologue grid at the multi-token decode widths
+// (Tokens 2..4): the first_out wq row blocks, then the second_out wk and
+// third_out wv row blocks, each running the Rows=4 Q4_0 tile body over Tokens
+// tokens from dp4a_tile_generic_tile. Every output row keeps the per-row
+// reduction order of the dispatches it replaces, so wq/wk/wv stay bitwise with
+// them while the pair's activation reads drop fourfold.
+template <int Tokens>
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
+    linear_q4_triple_tile_kernel(const std::uint8_t* __restrict__ first_weight,
+                                 const std::uint8_t* __restrict__ second_weight,
+                                 const std::uint8_t* __restrict__ third_weight,
+                                 const int8_t* __restrict__ xq,
+                                 const float* __restrict__ xscale, int first_out,
+                                 int second_out, int third_out, int in_dim,
+                                 float* __restrict__ first_y,
+                                 float* __restrict__ second_y,
+                                 float* __restrict__ third_y) {
+    chain_wait();
+    constexpr int kRows = kRowsPerWarp;
+    const int block = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int rows_per_block = kWarpRowsPerBlock * kRows;
+    const int first_blocks = (first_out + rows_per_block - 1) / rows_per_block;
+    if (block < first_blocks) {
+        const WarpTile<kRows, Tokens> tile{
+            lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
+            (block * kWarpRowsPerBlock + warp) * kRows, 0};
+        dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
+            first_weight, xq, xscale, first_out, in_dim, {}, first_y, tile);
+        return;
+    }
+    const int second_blocks =
+        (second_out + rows_per_block - 1) / rows_per_block;
+    const int local = block - first_blocks;
+    if (local < second_blocks) {
+        const WarpTile<kRows, Tokens> tile{
+            lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
+            (local * kWarpRowsPerBlock + warp) * kRows, 0};
+        dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
+            second_weight, xq, xscale, second_out, in_dim, {}, second_y, tile);
+        return;
+    }
+    const WarpTile<kRows, Tokens> tile{
+        lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
+        ((local - second_blocks) * kWarpRowsPerBlock + warp) * kRows, 0};
+    dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
+        third_weight, xq, xscale, third_out, in_dim, {}, third_y, tile);
+    chain_trigger();
+}
+
+template <int Tokens>
+void launch_q4_triple_tile(const void* first_weight, const void* second_weight,
+                           const void* third_weight, const int8_t* xq,
+                           const float* xscale, int first_out, int second_out,
+                           int third_out, int in_dim, float* first_y,
+                           float* second_y, float* third_y) {
+    const int rows_per_block = kWarpRowsPerBlock * kRowsPerWarp;
+    const int first_blocks = (first_out + rows_per_block - 1) / rows_per_block;
+    const int second_blocks =
+        (second_out + rows_per_block - 1) / rows_per_block;
+    const int third_blocks = (third_out + rows_per_block - 1) / rows_per_block;
+    launch_chain(true, kThreadsPerBlock,
+        linear_q4_triple_tile_kernel<Tokens>,
+        dim3(static_cast<unsigned>(first_blocks + second_blocks + third_blocks)),
+        static_cast<const std::uint8_t*>(first_weight),
+        static_cast<const std::uint8_t*>(second_weight),
+        static_cast<const std::uint8_t*>(third_weight), xq, xscale, first_out,
+        second_out, third_out, in_dim, first_y, second_y, third_y);
+}
+
+void launch_q4_triple_width(int seq, const void* first_weight,
+                            const void* second_weight, const void* third_weight,
+                            const int8_t* xq, const float* xscale, int first_out,
+                            int second_out, int third_out, int in_dim,
+                            float* first_y, float* second_y, float* third_y) {
+    switch (seq) {
+        case 2:
+            launch_q4_triple_tile<2>(first_weight, second_weight, third_weight,
+                                     xq, xscale, first_out, second_out,
+                                     third_out, in_dim, first_y, second_y,
+                                     third_y);
+            break;
+        case 3:
+            launch_q4_triple_tile<3>(first_weight, second_weight, third_weight,
+                                     xq, xscale, first_out, second_out,
+                                     third_out, in_dim, first_y, second_y,
+                                     third_y);
+            break;
+        default:
+            launch_q4_triple_tile<4>(first_weight, second_weight, third_weight,
+                                     xq, xscale, first_out, second_out,
+                                     third_out, in_dim, first_y, second_y,
+                                     third_y);
+            break;
+    }
+}
+
 template <typename Unit, int Tokens, int Rows = 1>
 void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
                  int in_dim, EpilogueArgs epilogue, float* y) {
@@ -2443,6 +2541,30 @@ Status linear_q4_triple(
                          q8_workspace.values, q8_workspace.scales, first_out_dim,
                          second_out_dim, third_out_dim, in_dim, first_y, second_y,
                          third_y);
+        if (cudaGetLastError() != cudaSuccess) return Status::Error;
+        // The fused call serves the three Q4_0 rows; record one per row so the
+        // per-row counters match the dispatches it replaces.
+        plan::note(plan::Arm::Default);
+        plan::note(plan::Arm::Default);
+        plan::note(plan::Arm::Default);
+        return finish_launch();
+    }
+    // The multi-token decode widths (2..4) fuse the same three launches: the wq,
+    // wk and wv block ranges share one grid and each runs the Rows=4 tile body
+    // over Tokens tokens, matching the dispatches' per-row reduction order.
+    if (seq >= 2 && seq <= 4 && first_type == kTypeQ4_0 &&
+        second_type == kTypeQ4_0 && third_type == kTypeQ4_0 &&
+        in_dim % Q4_0Block::kSize == 0 && full_tile_rows(first_out_dim) > 1 &&
+        full_tile_rows(second_out_dim) > 1 &&
+        full_tile_rows(third_out_dim) > 1 &&
+        prepared_is_live(prepared, seq, in_dim)) {
+        if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
+            return Status::Error;
+        }
+        launch_q4_triple_width(seq, first_weight, second_weight, third_weight,
+                               q8_workspace.values, q8_workspace.scales,
+                               first_out_dim, second_out_dim, third_out_dim, in_dim,
+                               first_y, second_y, third_y);
         if (cudaGetLastError() != cudaSuccess) return Status::Error;
         // The fused call serves the three Q4_0 rows; record one per row so the
         // per-row counters match the dispatches it replaces.
