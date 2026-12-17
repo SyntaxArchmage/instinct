@@ -138,20 +138,32 @@ void Scheduler::step_batch(int max, std::vector<WorkItem>& out) {
         index = next_cursor(index);
     }
     if (prefill_count >= 2) {
+        bool all_completing = true;
         index = cursor_;
         for (std::size_t visited = 0;
              visited < count && out.size() < limit; ++visited) {
             if (auto item = work_for(sequences_[index]);
                 item && item->kind == WorkItem::Kind::Prefill) {
+                const Sequence& sequence = sequences_[index];
+                if (sequence.prompt_fed() + item->tokens !=
+                    sequence.prompt_length()) {
+                    all_completing = false;
+                }
                 out.push_back(*item);
                 cursor_ = next_cursor(index);
             }
             index = next_cursor(index);
         }
         if (out.size() >= limit) return;
-        // Fill any leftover slots with decodes from the post-prefill cursor.
-        // Sequences already emitted as Prefill still report Prefill until the
-        // caller advances them, so this pass naturally skips them.
+        // A wave whose collected prefills all complete their prompts is
+        // returned as a prefill-only group: no ready decode is padded into
+        // the spare slots, so every sequence finishes its prompt together and
+        // the full-width decode wave starts without a narrow ramp step.
+        if (out.size() >= 2 && all_completing) return;
+        // Partial-prefill groups keep iter-33's decode fill so long prompts
+        // cannot starve ready decodes. Sequences already emitted as Prefill
+        // still report Prefill until the caller advances them, so this pass
+        // naturally skips them.
         index = cursor_;
         for (std::size_t visited = 0;
              visited < count && out.size() < limit; ++visited) {

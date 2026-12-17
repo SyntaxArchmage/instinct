@@ -16,7 +16,8 @@ namespace instinct::scheduler {
 // A WorkItem describes one sequence. step() returns one at a time; step_batch()
 // returns a small round-robin group for one executor step: when two or more
 // sequences are prefilling, their pending prefill chunks fill the group ahead
-// of any ready decodes (up to max); otherwise one prefill chunk goes first when
+// of any ready decodes (up to max), and if every collected chunk completes its
+// prompt the group is prefill-only; otherwise one prefill chunk goes first when
 // prefill work exists, then decodes. The executor advances every item in the
 // group; prefill items run one at a time, decodes may run as one group
 // forward.
@@ -65,9 +66,10 @@ bool parse_serve_mode(std::string_view text, ServeMode* out);
 // very different amounts. That is the right first policy (it is what produces
 // the interleaving above), but it means a decode-only sequence waits a whole
 // prefill chunk when its turn comes after one. step_batch() gives a mixed
-// group with a single prefiller one prefill chunk then decodes, and coalesces
-// two or more pending prefill chunks ahead of decodes into one group so the
-// prefills finish before the full-width decode wave begins; token-budget
+// group with a single prefiller one prefill chunk then decodes, coalesces two
+// or more pending prefill chunks ahead of decodes into one group, and returns
+// an all-completing multi-prefill wave prefill-only (not padded with decodes)
+// so the prefills finish before the full-width decode wave begins; token-budget
 // fairness is the next policy seam.
 //
 // Thread model: not thread-safe, and every call must happen on the executor
@@ -100,8 +102,10 @@ public:
 
     // Hands out up to `max` work items for one executor step, in round-robin
     // order. When two or more sequences have pending prompt chunks, up to max
-    // Prefill items are collected first (even alongside ready decodes), then
-    // any remaining slots carry Decode items; when zero or one sequence is
+    // Prefill items are collected first (even alongside ready decodes); if
+    // every collected prefill completes its prompt the group is returned
+    // prefill-only without padding spare slots with decodes, otherwise any
+    // remaining slots carry Decode items. When zero or one sequence is
     // prefilling, the original one-prefill-slot-then-decodes order applies.
     // A group may therefore carry multiple prefill chunks when multiple
     // sequences are prefilling. Prefill gets a slot every group, so a

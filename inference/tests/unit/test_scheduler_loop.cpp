@@ -376,17 +376,18 @@ void check_step_batch_prioritizes_prefill_and_batches_decode() {
 }
 
 // Two or more pending prompt chunks coalesce ahead of ready decodes in one
-// group: both prefills come first in round-robin cursor order, then leftover
-// slots carry decodes; max_batch=2 with two prefills returns both prefills and
-// no decode. Single-prefill mixed groups and decode-only groups keep the
-// original order.
+// group. A wave whose collected prefills all complete their prompts is
+// prefill-only even with decode-ready sequences and spare capacity; a wave
+// containing a partial (long-prompt) chunk keeps the decode fill. Single-
+// prefill mixed groups and decode-only groups keep the original order.
 void check_step_batch_coalesces_multiple_prefills() {
     const char* error = nullptr;
     std::vector<WorkItem> group;
 
-    // Two prefilling sequences (one on each side of a decode-ready sequence)
-    // at max_batch=3: both prefills come first in cursor order, then the
-    // ready decode.
+    // Two completing prefills (one on each side of a decode-ready sequence)
+    // at max_batch=3: both prefills come first in cursor order and, because
+    // each completes its prompt, the group is prefill-only -- the ready decode
+    // is not padded into the spare slot.
     {
         BlockManager manager(4, 64);
         Scheduler scheduler(&manager, 4, limits(8));
@@ -394,23 +395,30 @@ void check_step_batch_coalesces_multiple_prefills() {
         const int decode_ready = *scheduler.submit({4, 4, 2, 32}, &error);
         const int prefill_b = *scheduler.submit({4, 0, 2, 32}, &error);
         scheduler.step_batch(3, group);
-        CHECK(group.size() == 3);
+        CHECK(group.size() == 2);
         CHECK(group[0].kind == WorkItem::Kind::Prefill);
         CHECK(group[0].sequence_id == prefill_a);
         CHECK(group[0].tokens == 4 && group[0].prompt_offset == 0);
         CHECK(group[1].kind == WorkItem::Kind::Prefill);
         CHECK(group[1].sequence_id == prefill_b);
         CHECK(group[1].tokens == 4 && group[1].prompt_offset == 0);
-        CHECK(group[2].kind == WorkItem::Kind::Decode);
-        CHECK(group[2].sequence_id == decode_ready);
-        CHECK(group[2].tokens == 1);
         for (const WorkItem& item : group) {
             CHECK(!scheduler.advance(item, item.tokens).has_value());
         }
+        // All three sequences are decode-ready now; the next group carries
+        // all three decodes together.
+        scheduler.step_batch(3, group);
+        CHECK(group.size() == 3);
+        for (const WorkItem& item : group) {
+            CHECK(item.kind == WorkItem::Kind::Decode);
+        }
+        CHECK(group[0].sequence_id == prefill_a);
+        CHECK(group[1].sequence_id == decode_ready);
+        CHECK(group[2].sequence_id == prefill_b);
     }
 
-    // max_batch=2 with two pending prefills fills both slots with prefills and
-    // leaves the ready decode for the next group.
+    // max_batch=2 with two completing pending prefills fills both slots with
+    // prefills and leaves the ready decode for the next group.
     {
         BlockManager manager(4, 64);
         Scheduler scheduler(&manager, 4, limits(8));
@@ -423,6 +431,27 @@ void check_step_batch_coalesces_multiple_prefills() {
         CHECK(group[0].sequence_id == prefill_a);
         CHECK(group[1].kind == WorkItem::Kind::Prefill);
         CHECK(group[1].sequence_id == prefill_b);
+    }
+
+    // A multi-prefill wave containing a long partial prompt keeps iter-33's
+    // decode fill: its prefills are collected first, then the ready decode
+    // fills the leftover slot (spare capacity remains).
+    {
+        BlockManager manager(4, 64);
+        Scheduler scheduler(&manager, 4, limits(8));
+        const int long_prefill = *scheduler.submit({20, 0, 2, 64}, &error);
+        const int short_prefill = *scheduler.submit({4, 0, 2, 32}, &error);
+        const int decode_ready = *scheduler.submit({4, 4, 2, 32}, &error);
+        scheduler.step_batch(4, group);
+        CHECK(group.size() == 3);
+        CHECK(group[0].kind == WorkItem::Kind::Prefill);
+        CHECK(group[0].sequence_id == long_prefill);
+        CHECK(group[0].tokens == 4 && group[0].prompt_offset == 0);
+        CHECK(group[1].kind == WorkItem::Kind::Prefill);
+        CHECK(group[1].sequence_id == short_prefill);
+        CHECK(group[1].tokens == 4 && group[1].prompt_offset == 0);
+        CHECK(group[2].kind == WorkItem::Kind::Decode);
+        CHECK(group[2].sequence_id == decode_ready);
     }
 
     // One pending prefill plus two ready decodes keeps the exact original
