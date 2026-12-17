@@ -1,5 +1,4 @@
-    "kims-k3"
-nal agent KV cache：研究方向、实现基础与现状差距
+# Personal agent KV cache：研究方向、实现基础与现状差距
 
 Status: analysis
 
