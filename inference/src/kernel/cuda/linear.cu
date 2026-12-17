@@ -41,10 +41,11 @@ constexpr int kBlocksPerSmQ4Decode = 6;
 // the 42-register budget of six blocks per SM, one more than the single-row dp4a
 // tiles it shares its launch geometry with.
 constexpr int kBlocksPerSmGateUpDecode = 6;
-// The one-token Q5_K tile carries four weight iterations in flight and lands on
-// 64 registers, so it runs four blocks per SM and its 640 row blocks take 1.4
-// waves. Two iterations fit the 42-register budget of six blocks per SM, where
-// the same launch is a single wave.
+// The Q5_K multi-token decode tile (Tokens<=4) carries two weight iterations
+// in flight, which fits the 42-register budget of six blocks per SM and puts
+// its 640-block 5120-row grid in one wave; four iterations land on 64
+// registers and four blocks per SM, 1.4 waves. The one-token tile fits the
+// same six-block bound, while Tokens=5..8 keep four blocks per SM.
 constexpr int kBlocksPerSmQ5kDecode = 6;
 // Row-tiled prefill tiles need 128 registers; two blocks per SM is the most
 // occupancy that fits.
@@ -680,7 +681,7 @@ bool quantize_q8_rows(const float* x, int rows, int in_dim,
 // call and a one-token call stay bitwise.
 template <int Tokens>
 __global__ void __launch_bounds__(kThreadsPerBlock,
-                                  Tokens == 1 ? kBlocksPerSmQ5kDecode : kBlocksPerSm)
+                                  Tokens <= 4 ? kBlocksPerSmQ5kDecode : kBlocksPerSm)
     linear_q5k_dp4a_kernel(const std::uint8_t* __restrict__ weight,
                            const int8_t* __restrict__ xq,
                            const float2* __restrict__ min_terms, int out_dim,
@@ -697,18 +698,23 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
     const int group = tile.unit_slot;  // 0..7: sub-block inside the 256 block
     const int nibble_shift = (group & 1) ? 4 : 0;
     const int weight_offset = 4 * tile.lane_in_unit;
-    const std::uint8_t* row =
+    const std::uint8_t* block =
         weight + static_cast<std::size_t>(tile.o) * row_bytes;
+    // The block, activation and min-term streams advance by fixed strides, so
+    // the loop walks offsets instead of re-deriving an address per unit and
+    // token; that keeps the multi-token decode tile inside the six-block
+    // register budget.
+    std::size_t act_off = static_cast<std::size_t>(tile.first) * in_dim +
+                          static_cast<std::size_t>(group) * 32 +
+                          static_cast<std::size_t>(q8_lane_offset(tile.lane_in_unit));
+    std::size_t term_off = static_cast<std::size_t>(tile.first) * units32 + group;
 
     float sums[1][Tokens] = {};
-    // Narrow tiles have too few independent weight loads to cover HBM
-    // latency; unrolling four iterations is 6-19% faster there. Full tiles
-    // regress with the same unroll, so they stay rolled. The one-token tile
-    // keeps two iterations, the depth its six-block launch bound fits.
-#pragma unroll(Tokens == 1 ? 2 : (Tokens <= 4 ? 4 : 1))
+    // Narrow decode tiles (Tokens<=4) keep two iterations in flight, the
+    // depth their six-block launch bound fits; five-or-more-token tiles
+    // unroll worse and stay rolled.
+#pragma unroll(Tokens <= 4 ? 2 : 1)
     for (int b = 0; b < units; ++b) {
-        const std::uint8_t* block =
-            row + static_cast<std::size_t>(b) * Q5_KBlock::kBytes;
         int scale = 0;
         int minimum = 0;
         Q5_KBlock::scale_min(block + 4, group, scale, minimum);
@@ -731,21 +737,19 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
             static_cast<int>(((qh_high >> group) & 0x01010101u) << 4);
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
-            const int block32 =
-                (tile.first + t) * units32 + b * Q5_KBlock::kSubBlocks + group;
-            const int8_t* act = xq + static_cast<std::size_t>(block32) * 32;
             // The lane's two activation words are adjacent, so they are one
             // load (q8_workspace.cuh).
             const int2 pair = *reinterpret_cast<const int2*>(
-                act + q8_lane_offset(tile.lane_in_unit));
+                xq + act_off + static_cast<std::size_t>(t) * in_dim);
             // The min term needs the whole 32-value block's activation sum and
             // pays it once per unit, so lane 0 of the unit carries it. The plane
             // also carries the block's q8 scale, so one 8-byte load replaces the
             // scale load and the block sum every output row's warp would
             // otherwise recompute.
-            const float2 term = min_terms[block32];
-            const float ascale = term.x;
-            const float block_sum = term.y;
+            const float2 entry =
+                min_terms[term_off + static_cast<std::size_t>(t) * units32];
+            const float ascale = entry.x;
+            const float block_sum = entry.y;
             const int dot = __dp4a(packed_low, pair.x,
                                    __dp4a(packed_high, pair.y, 0));
             // Lanes 1-3 add exactly zero, so the block sum is counted once.
@@ -753,6 +757,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
             sums[0][t] +=
                 (alpha * static_cast<float>(dot) + min_term * block_sum) * ascale;
         }
+        block += Q5_KBlock::kBytes;
+        act_off += Q5_KBlock::kSize;
+        term_off += Q5_KBlock::kSubBlocks;
     }
     write_tile<1, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,
                           tile.lane, y);
