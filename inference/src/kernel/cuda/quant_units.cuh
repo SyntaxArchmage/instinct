@@ -160,6 +160,9 @@ struct Q8_0Block {
 struct Q5_KBlock {
     static constexpr int kSize = static_cast<int>(kQ5_KBlockSize);
     static constexpr int kBytes = static_cast<int>(kQ5_KBlockBytes);
+    // The dp4a kernel reads bytes 0..15 as one aligned 16-byte header, so the
+    // block stride (and therefore every row stride) must stay 16-byte aligned.
+    static_assert(kBytes % 16 == 0, "Q5_K block header must stay 16-byte aligned");
     static constexpr int kSubBlocks = kSize / 32;
     // Q5_K has one numeric path for decode and prefill: the int8 dp4a tile.
     static constexpr int kLaneMaxTokens = 0;

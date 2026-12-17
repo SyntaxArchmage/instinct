@@ -909,6 +909,12 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
     const int group = tile.unit_slot;  // 0..7: sub-block inside the 256 block
     const int nibble_shift = (group & 1) ? 4 : 0;
     const int weight_offset = 4 * tile.lane_in_unit;
+    const unsigned header_selector =
+        0x4440u | static_cast<unsigned>(group & 3);
+    const bool lower_group = group < 4;
+    const unsigned header_shift = lower_group ? 0u : 2u;
+    const std::uint32_t header_mask = lower_group ? 0x3Fu : 0x30u;
+    const std::uint32_t top_mask = lower_group ? 0u : 0x0Fu;
     const std::uint8_t* block =
         weight + static_cast<std::size_t>(tile.o) * row_bytes;
     // The block, activation and min-term streams advance by fixed strides, so
@@ -926,11 +932,31 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
     // unroll worse and stay rolled.
 #pragma unroll(Tokens <= 4 ? 2 : 1)
     for (int b = 0; b < units; ++b) {
-        int scale = 0;
-        int minimum = 0;
-        Q5_KBlock::scale_min(block + 4, group, scale, minimum);
-        const float alpha = load_f16(block) * static_cast<float>(scale);
-        const float beta = load_f16(block + 2) * static_cast<float>(minimum);
+        // Bytes 0..15 of each 176-byte block are the header: f16 d at 0, f16 dmin
+        // at 2 and the 12 scale/min bytes at 4..15. 176 and every row stride are
+        // multiples of 16 and the weight base is at least 16-byte aligned, so one
+        // aligned 16-byte load returns every metadata byte; the lane extracts the
+        // same d/dmin floats and integer scale/min as Q5_KBlock::scale_min with
+        // per-lane byte/bit masks (groups 0..3 take low/mid & 0x3F; groups 4..7
+        // take the packed top nibble | low/mid bits 6..7 shifted into 4..5)
+        // instead of the separate half/byte loads.
+        const uint4 header = *reinterpret_cast<const uint4*>(block);
+        const float2 dm =
+            __half22float2(*reinterpret_cast<const __half2*>(&header.x));
+        const std::uint32_t low_byte =
+            __byte_perm(header.y, 0u, header_selector);
+        const std::uint32_t mid_byte =
+            __byte_perm(header.z, 0u, header_selector);
+        const std::uint32_t top_byte =
+            __byte_perm(header.w, 0u, header_selector);
+        const int scale = static_cast<int>(
+            ((low_byte >> header_shift) & header_mask) |
+            (top_byte & top_mask));
+        const int minimum = static_cast<int>(
+            ((mid_byte >> header_shift) & header_mask) |
+            ((top_byte >> 4) & top_mask));
+        const float alpha = dm.x * static_cast<float>(scale);
+        const float beta = dm.y * static_cast<float>(minimum);
         const std::uint8_t* ql = block + 48 + (group >> 1) * 32;
         const std::uint32_t ql_low =
             *reinterpret_cast<const std::uint32_t*>(ql + weight_offset);
