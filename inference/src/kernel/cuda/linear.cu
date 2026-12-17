@@ -1169,8 +1169,12 @@ template <typename Unit, int Tokens, int Rows>
 void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xscale,
                          int tokens, int out_dim, int in_dim, EpilogueArgs epilogue,
                          float* y) {
+    // Rows=3 Tokens=4 is the four-warp width-4 decode tile: each block covers
+    // 12 rows so the 5120-row grid (427 blocks) fits the four-block register
+    // slots; it takes the same four-warp launch as the Rows=4 tile.
     constexpr int kWarps =
-        (Tokens == 4 && Rows == 4) ? kQ4TileWarps : kWarpRowsPerBlock;
+        (Tokens == 4 && (Rows == 4 || Rows == 3)) ? kQ4TileWarps
+                                                   : kWarpRowsPerBlock;
     const dim3 grid = tile_grid<Tokens, Rows, kWarps>(tokens, out_dim);
     if constexpr (Tokens == kTokensPerWarp && Rows == kRowsPerWarp) {
         // Transposed grid: token tiles on blockIdx.x, row blocks on blockIdx.y,
@@ -1918,9 +1922,18 @@ void launch_tail(int remainder, const void* weight, const float* chunk_x,
                                           y, terms_ready);
             break;
         case 4:
-            launch_segment<Unit, 4, Rows>(weight, chunk_x, q8_values, q8_scales,
-                                          done, remainder, out_dim, in_dim, epilogue,
-                                          y, terms_ready);
+            // The width-4 Q4 decode tail uses the Rows=3 tile: 12 rows per
+            // four-warp block fills the 5120-row grid's resident slots (427 of
+            // 456) where Rows=4 leaves it at 0.70 waves.
+            if constexpr (kQ4Dp4a<Unit> && Rows == kRowsPerWarp) {
+                launch_segment<Unit, 4, 3>(
+                    weight, chunk_x, q8_values, q8_scales, done, remainder,
+                    out_dim, in_dim, epilogue, y, terms_ready);
+            } else {
+                launch_segment<Unit, 4, Rows>(
+                    weight, chunk_x, q8_values, q8_scales, done, remainder,
+                    out_dim, in_dim, epilogue, y, terms_ready);
+            }
             break;
         case 5:
             launch_segment<Unit, 5, Rows>(weight, chunk_x, q8_values, q8_scales,

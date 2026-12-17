@@ -3566,6 +3566,72 @@ void check_prefill_batch_bitwise(const instinct::test::Bytes& weight,
     CHECK(bitwise);
 }
 
+// The width-4 Q4_0/Q4_1 decode tail now runs the Rows=3 four-warp tile: each
+// warp covers three output rows and the 5120-row grid is ceil(5120/12)=427
+// blocks, with the last block clamping the rows past 5120 (5120 mod 12 = 8).
+// The Rows=3 path must be bitwise with four row-single decode calls and within
+// the existing CPU-reference tolerance.
+void check_q4_width4_rows3_bitwise() {
+    using Status = instinct::kernel::cuda::Status;
+    constexpr int out_dim = 5120;
+    constexpr int in_dim = 512;
+    constexpr int seq = 4;
+    const std::vector<float> x = instinct::test::pattern(
+        static_cast<std::size_t>(seq) * in_dim, 9, 4, 17);
+    const std::size_t x_bytes = x.size() * sizeof(float);
+    const std::size_t y_bytes =
+        static_cast<std::size_t>(seq) * out_dim * sizeof(float);
+    instinct::test::DeviceBuffer device_x;
+    CHECK(device_x.allocate(x_bytes));
+    CHECK(device_x.upload(x.data(), x_bytes));
+    const auto* x_ptr = static_cast<const float*>(device_x.data());
+    const std::int32_t types[2] = {instinct::test::kQ4_0,
+                                   instinct::kernel::kTypeQ4_1};
+    const char* names[2] = {"q4_0", "q4_1"};
+    for (int kind = 0; kind < 2; ++kind) {
+        const std::int32_t type = types[kind];
+        const auto weight =
+            kind == 0
+                ? instinct::test::q4_0_data(
+                      static_cast<std::size_t>(out_dim) * in_dim)
+                : instinct::test::q4_1_data(
+                      static_cast<std::size_t>(out_dim) * in_dim);
+        instinct::test::DeviceBuffer device_weight;
+        instinct::test::DeviceBuffer batch_out;
+        instinct::test::DeviceBuffer rows_out;
+        CHECK(device_weight.allocate(weight.size()));
+        CHECK(batch_out.allocate(y_bytes));
+        CHECK(rows_out.allocate(y_bytes));
+        CHECK(device_weight.upload(weight.data(), weight.size()));
+        float* batch_ptr = static_cast<float*>(batch_out.data());
+        float* rows_ptr = static_cast<float*>(rows_out.data());
+        CHECK(instinct::kernel::cuda::linear(
+                  device_weight.data(), type, x_ptr, seq, out_dim, in_dim,
+                  batch_ptr) == Status::Ok);
+        for (int row = 0; row < seq; ++row) {
+            CHECK(instinct::kernel::cuda::linear(
+                      device_weight.data(), type,
+                      x_ptr + static_cast<std::size_t>(row) * in_dim, 1, out_dim,
+                      in_dim,
+                      rows_ptr + static_cast<std::size_t>(row) * out_dim) ==
+                  Status::Ok);
+        }
+        std::vector<float> batch(y_bytes / sizeof(float));
+        std::vector<float> rows(batch.size());
+        CHECK(batch_out.download(batch.data(), y_bytes));
+        CHECK(rows_out.download(rows.data(), y_bytes));
+        const bool bitwise =
+            std::memcmp(batch.data(), rows.data(), y_bytes) == 0;
+        std::printf("q4 rows3 width4 %s out=%d in=%d: %s max_abs=%.9g\n",
+                    names[kind], out_dim, in_dim,
+                    bitwise ? "bitwise" : "DIFF",
+                    instinct::test::max_abs_diff(batch, rows));
+        CHECK(bitwise);
+        check_parity(weight, type, out_dim, in_dim, seq, names[kind], true, 0.02,
+                     0.02);
+    }
+}
+
 void check_linear() {
     constexpr int out_dim = 64;
     constexpr int in_dim = 256;
@@ -4003,6 +4069,7 @@ void check_batch_scaling() {
 int main() {
     return instinct::test::run_cuda_test("CUDA linear", [] {
         check_linear();
+        check_q4_width4_rows3_bitwise();
         check_rms_norm_q4();
         check_q8_quantizer();
         check_silu_mul_q8_fill();
