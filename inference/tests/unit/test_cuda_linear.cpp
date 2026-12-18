@@ -3487,6 +3487,8 @@ void check_gdn_batch_bitwise() {
          "gdn ssm_out q4_1"},
         {5120, 6144, kQ5K, false, EpilogueMode::Residual,
          "gdn ssm_out q5_k"},
+        {5120, 17408, kQ4, true, EpilogueMode::Residual, "gdn down q4_0"},
+        {5120, 17408, kQ4_1, true, EpilogueMode::Residual, "gdn down q4_1"},
     };
     for (const Case& c : cases) {
         const std::size_t weight_values =

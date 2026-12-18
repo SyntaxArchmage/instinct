@@ -29,6 +29,10 @@ constexpr int kThreadsPerBlock = kWarpRowsPerBlock * 32;
 // the 5120-output grids double to 320 blocks and fill the four-block-per-SM
 // 128-register slot count in one wave, with every warp's tile unchanged.
 constexpr int kQ4TileWarps = 4;
+// The four-warp width-8 Rows=4 narrow tile covers 16 rows per block (320
+// blocks for the 5120-row outputs), so three blocks/SM is the grid's residency
+// ceiling and its 168-register budget fits the two-deep unit loop.
+constexpr int kBlocksPerSmNarrowFull = 3;
 
 constexpr int kBlocksPerSm = 4;
 // Decode tiles are weight-bandwidth bound and care more about occupancy than
@@ -588,12 +592,12 @@ __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weigh
     }
 }
 
-template <typename Unit, int Tokens, int Rows>
-__global__ void __launch_bounds__(
-    kThreadsPerBlock,
-    Rows == 1 && Tokens == 1
-        ? kBlocksPerSmQ4Decode
-        : (Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows))
+template <typename Unit, int Tokens, int Rows,
+          int CtaWarps = kWarpRowsPerBlock,
+          int MinBlocks = (Rows == 1 && Tokens == 1
+                               ? kBlocksPerSmQ4Decode
+                               : (Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows))>
+__global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
     linear_q4_dp4a_kernel(const std::uint8_t* __restrict__ weight,
                           const int8_t* __restrict__ xq,
                           const float* __restrict__ xscale, int out_dim, int in_dim,
@@ -601,8 +605,8 @@ __global__ void __launch_bounds__(
     chain_wait();
     if constexpr (Tokens == kTokensPerWarp && Rows == kRowsPerWarp) {
         // Full prefill tile: the launch grid is transposed so the eight-token
-        // tiles of one 32-row weight block are consecutive block IDs and share
-        // that weight block in L2.
+        // tiles of one row block are consecutive block IDs and share that row
+        // block in L2.
         const int lane = static_cast<int>(threadIdx.x) & 31;
         const int warp = static_cast<int>(threadIdx.x) >> 5;
         const int warps = static_cast<int>(blockDim.x) >> 5;
@@ -1226,15 +1230,30 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
         (Rows == 3 && (Tokens == 4 || Tokens == 2)) || (Tokens == 4 && Rows == 4)
             ? kQ4TileWarps
             : kWarpRowsPerBlock;
-    const dim3 grid = tile_grid<Tokens, Rows, kWarps>(tokens, out_dim);
     if constexpr (Tokens == kTokensPerWarp && Rows == kRowsPerWarp) {
         // Transposed grid: token tiles on blockIdx.x, row blocks on blockIdx.y,
         // so the token tiles of one row block are co-scheduled for L2 reuse.
-        launch_chain(true, dim3(kWarps * 32),
-            linear_q4_dp4a_kernel<Unit, Tokens, Rows>, dim3(grid.y, grid.x),
-            static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
-            epilogue, y);
+        // Narrow outputs (the 5120-row down/wo matrices) halve the row block to
+        // 16 rows in a four-warp CTA, removing the 160-block grid tail and
+        // raising the register budget to 168 at the grid's three-block ceiling.
+        if (narrow_rows3(out_dim)) {
+            const dim3 narrow =
+                tile_grid<Tokens, Rows, kQ4TileWarps>(tokens, out_dim);
+            launch_chain(true, dim3(kQ4TileWarps * 32),
+                linear_q4_dp4a_kernel<Unit, Tokens, Rows, kQ4TileWarps,
+                                      kBlocksPerSmNarrowFull>,
+                dim3(narrow.y, narrow.x),
+                static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim,
+                in_dim, epilogue, y);
+        } else {
+            const dim3 grid = tile_grid<Tokens, Rows, kWarps>(tokens, out_dim);
+            launch_chain(true, dim3(kWarps * 32),
+                linear_q4_dp4a_kernel<Unit, Tokens, Rows>, dim3(grid.y, grid.x),
+                static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim,
+                in_dim, epilogue, y);
+        }
     } else {
+        const dim3 grid = tile_grid<Tokens, Rows, kWarps>(tokens, out_dim);
         launch_chain(true, dim3(kWarps * 32),
             linear_q4_dp4a_kernel<Unit, Tokens, Rows>, grid,
             static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
