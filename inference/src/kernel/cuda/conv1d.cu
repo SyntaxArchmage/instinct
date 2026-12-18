@@ -503,20 +503,19 @@ __device__ __forceinline__ void conv1d_l2_prefill_store(
         result.x * inv, result.y * inv, result.z * inv, result.w * inv};
 }
 
-// Batched decode-width fused prologue: the existing 64-thread two-head conv
-// batch block computes its one-token quad with the same leading-window tap walk
-// and silu, then each warp normalizes its own 128-channel head with the
-// prefill helper's exact l2_normalize_heads block_sum tree before the single
-// float4 store. Raw heads past `normalized` store unchanged. The block barrier
-// orders every ring read before the trailing row rewrite, exactly as the
-// separate conv batch kernel does.
+// Batched decode-width fused prologue: one 32-thread block owns one
+// 128-channel head row of one sequence, so each one-warp block computes its
+// one-token quad with the same leading-window tap walk and silu, normalizes
+// its own head with the prefill helper's exact l2_normalize_heads block_sum
+// tree before the single float4 store, and rewrites its ring row after the
+// block barrier. Raw heads past `normalized` store unchanged.
 template <int Taps>
 __global__ void conv1d_quad_l2_batch_kernel(
     const float* __restrict__ input, WindowPointers windows,
     const float* __restrict__ kernel, int channels, float* __restrict__ out,
     int normalized, float eps) {
     chain_wait();
-    __shared__ __align__(16) float scratch[2][kConv1dL2HeadDim];
+    __shared__ __align__(16) float scratch[kConv1dL2HeadDim];
     const int sequence = static_cast<int>(blockIdx.y);
     const std::size_t row_base = static_cast<std::size_t>(sequence) * channels;
     const float* row_input = input + row_base;
@@ -524,13 +523,10 @@ __global__ void conv1d_quad_l2_batch_kernel(
     float* row_out = out + row_base;
     const int past = windows.past[sequence];
     const int thread = static_cast<int>(threadIdx.x);
-    const int warp = thread >> 5;
     const int lane = thread & 31;
-    const int channel =
-        4 * static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     const int head_channel =
-        static_cast<int>(blockIdx.x) * kConv1dL2BatchChannelsPerBlock +
-        warp * kConv1dL2HeadDim;
+        static_cast<int>(blockIdx.x) * kConv1dL2BatchChannelsPerBlock;
+    const int channel = head_channel + 4 * lane;
     float weight[4][Taps];
     const float* taps = kernel + static_cast<std::size_t>(channel) * Taps;
 #pragma unroll
@@ -562,7 +558,7 @@ __global__ void conv1d_quad_l2_batch_kernel(
     }
     const float4 result = {silu_value(sums[0]), silu_value(sums[1]),
                            silu_value(sums[2]), silu_value(sums[3])};
-    conv1d_l2_prefill_store(result, scratch[warp], lane,
+    conv1d_l2_prefill_store(result, scratch, lane,
                             head_channel < normalized, eps,
                             row_out + channel);
     __syncthreads();
@@ -924,7 +920,7 @@ Status conv1d_silu_l2_batch(const float* input, float* const* windows,
     const unsigned sequences = static_cast<unsigned>(batch);
     const bool quad = dispatch_conv1d_quad(
         [&](auto taps) {
-            launch_chain(true, dim3(kConvChannelLanes),
+            launch_chain(true, dim3(32),
                          conv1d_quad_l2_batch_kernel<decltype(taps)::value>,
                          dim3(static_cast<unsigned>(
                                   channels / kConv1dL2BatchChannelsPerBlock),

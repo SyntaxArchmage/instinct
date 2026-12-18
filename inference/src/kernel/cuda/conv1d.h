@@ -74,19 +74,19 @@ Status conv1d_silu_batch(const float* input, float* const* windows,
                          float* out);
 
 // Batched decode-width fused prologue: one launch replaces conv1d_silu_batch
-// followed by l2_normalize_heads for one-token rows. One 64-thread block owns
-// 256 channels, two whole 128-channel head rows, so each warp normalizes its
-// own head with the same 128-value block_sum order as l2_normalize_heads, the
-// rows past the normalized groups stay raw, and each sequence's ring row is
-// rewritten after the conv reads. Out and all windows are bitwise with
+// followed by l2_normalize_heads for one-token rows. One 32-thread block owns
+// 128 channels, one whole head row, so its warp normalizes that head with the
+// same 128-value block_sum order as l2_normalize_heads, the rows past the
+// normalized groups stay raw, and each sequence's ring row is rewritten after
+// the conv reads. Out and all windows are bitwise with
 //   conv1d_silu_batch(input, windows, kernel, 1, channels, kernel_size, pasts,
 //                     batch, out)
 //   l2_normalize_heads(out, batch, groups, dim, channels, eps)
 // at a supported shape: tokens == 1, a 2..4 tap stencil, a channel count that
-// is a multiple of 256, dim == kConv1dL2HeadDim, groups > 0 and
+// is a multiple of 128, dim == kConv1dL2HeadDim, groups > 0 and
 // groups * dim <= channels. Every other shape or token width keeps the
 // two-launch path. Synchronous.
-constexpr int kConv1dL2BatchChannelsPerBlock = 2 * kConv1dL2HeadDim;
+constexpr int kConv1dL2BatchChannelsPerBlock = kConv1dL2HeadDim;
 constexpr bool conv1d_silu_l2_batch_supported(int tokens, int channels,
                                               int kernel_size, int groups,
                                               int dim) {

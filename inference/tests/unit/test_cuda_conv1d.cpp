@@ -267,8 +267,8 @@ void check_fused() {
 }
 
 // The batched fused entry must be the conv1d_silu_batch + l2_normalize_heads
-// pair's exact drop-in at one-token rows: each 64-thread block covers two
-// 128-channel heads, each warp normalizes its own head with the 128-thread
+// pair's exact drop-in at one-token rows: each 32-thread block covers one
+// 128-channel head, its warp normalizes that head with the 128-thread
 // l2_normalize_heads reduction order, and the ring rows match bit for bit.
 void check_fused_batch_case(int batch, int channels, int kernel_size, int groups,
                             int dim, const std::vector<int>& pasts,
@@ -359,10 +359,14 @@ void check_fused_batch() {
                            "cuda conv1d_silu_l2_batch three taps partial");
     check_fused_batch_case(2, 1024, 4, 3, 128, {1, 5},
                            "cuda conv1d_silu_l2_batch four taps partial");
+    check_fused_batch_case(2, 128, 4, 1, 128, {0, 2},
+                           "cuda conv1d_silu_l2_batch one head");
 
     CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
         1, 10240, 4, 32, 128));
     CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch_supported(1, 512, 2, 4,
+                                                                 128));
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch_supported(1, 128, 4, 1,
                                                                  128));
     CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
         2, 10240, 4, 32, 128));
@@ -383,7 +387,7 @@ void check_fused_batch() {
     CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
         1, 0, 4, 32, 128));
     CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
-        1, 128, 4, 1, 128));
+        1, 96, 4, 1, 128));
 
     using instinct::kernel::cuda::Status;
     instinct::test::DeviceBuffer scratch;
@@ -415,7 +419,7 @@ void check_fused_batch() {
               ptr, windows, ptr, 2, 10240, 4, pasts, 1, out, 32, 128, 1e-6f) ==
           Status::Unsupported);
     CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch(
-              ptr, windows, ptr, 1, 128, 4, pasts, 1, out, 1, 128, 1e-6f) ==
+              ptr, windows, ptr, 1, 96, 4, pasts, 1, out, 1, 128, 1e-6f) ==
           Status::Unsupported);
     CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch(
               ptr, windows, ptr, 1, 10240, 5, pasts, 1, out, 32, 128, 1e-6f) ==
