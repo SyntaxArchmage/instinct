@@ -39,6 +39,28 @@ Status: analysis
 - 定义 personal agent 会话的 fixture 格式（会话树、输入输出长度、idle 间隔、共享前缀关系）。
 - 在现有 server 上跑 baseline（`PrefillCache` 开 / 关），得到上述指标的初始值。
 
+**M0 执行记录（cron 轮次）**
+- 第一轮（未 commit）：本 worktree 缺模型与构建产物，GPU 被其他进程占用（pid 3328578）。
+- 第二轮：模型用主 checkout 的绝对路径（`var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf`），在本 worktree 内 `cmake -DINSTINCT_WITH_CUDA=ON` 构建 `instinct-cli`。`bench.py` 拒绝旧二进制（built from `96a824b6d97d`），重建后跑 `smoke` tier。
+- engine 基线（commit `054e7f6`，smoke tier，单次 run，未做 accept）：
+  - ctx-128：prefill ~532 tok/s，decode ~89.7 tok/s，peak device ~17.3 GB
+  - ctx-1024：prefill ~511 tok/s，decode ~85.7 tok/s，peak device ~17.5 GB
+  - run 产物：`benchmark/results/readout/20261217T135935Z-054e7f672b71-2caec1/`（gitignored）
+- M0 尚未完成：fixture 格式、指标初值都还没有。
+- 第三轮（server 路径，commit `b477272` 基线，未改代码）：`server_bench.py --pattern alternate --prompt-tokens 1024 --requests 6 --compare-cache`，共 4 次独立 run（rep1、probe、rep2、rep3），产物 `benchmark/results/m0-server-rep{1,2,3}-b477272.json`（gitignored）。
+  - cache=0（关）uncached：1.807 / 1.823 / 1.830 / 1.841 s，均值 ~1.825 s；prefill 567 / 562 / 560 / 558 tok/s
+  - cache=32768（开）miss：1.809 / 1.819 / 1.866 / 1.840 s，均值 ~1.834 s；prefill 567 / 564 / 550 / 558 tok/s
+  - cache=32768（开）hit：0.001 s（4 次一致）；hit_rate 0.667（4 次一致），evictions 0
+  - 解读（待复核）：hit 路径几乎不耗时；miss 与关闭时的耗时在误差内一致，即 cache 开启本身没有引入可见开销。`max_new_tokens=1`，decode 数字不作为指标。
+  - 注意：第二轮曾有两次 `server_bench.py` 返回 rc=5，原因未确认；随后同参数重跑 3 次均 rc=0，判定为瞬时失败。需要时再查 rc=5 的来源。
+  - 仍然只有 6 个请求、单一 pattern，没有 idle 间隔与会话树。
+- 第四轮：新增 `benchmark/harness/session_replay.py`（fixture schema `personal-agent-fixture.v1`）。4 个 session × 4 轮，append-only，共享 512-token 前缀，每轮 +128 token，轮间 idle 2 s × 0.25 缩放。round-robin 交错发送。每个 variant 各起一次 server，cache 0 与 32768 对照。
+  - cache=0：mean 1.431 / 1.444 / 1.454 s（3 次）；turn 1 约 1.09 s，turn 4 约 1.77 s（prompt 随轮次增长，全量 prefill）。
+  - cache=32768：mean 0.452 / 0.457 / 0.454 s（3 次）；每个 session 第一轮约 1.1 s，之后各轮约 0.23 s（只 prefill 新增的 128 token）。
+  - 降幅约 68%（均值 1.44 → 0.45 s）。这是 engine 侧 `PrefillCache` 的已有能力，不是本次改动带来的。
+  - 解读（待复核）：收益主要来自会话内前缀复用；跨 session 共享前缀、idle 驻留时间、关机恢复都还没有测。
+- 下一步：加入会话树（父任务 fork / join），并测不同 idle 间隔下的 TTFT；跨 session 共享前缀单独做一组。
+
 **M1：接线 `BlockPrefixCache` 到 serving 路径**
 - 与 `PrefillCache` 做 A/B，比较 reconstruction rate 与 TTFT。
 - 确认 block id 到 device buffer 的绑定，缺什么补什么。
@@ -61,3 +83,4 @@ Status: analysis
 - 近似复用的质量阈值与延迟阈值各是多少？
 - 持久化的落盘粒度：整会话、整块，还是只存 GDN state 加 KV 的压缩版本？
 - M3 的跨模型映射用哪一类校准数据，在线开销由谁承担？
+- M0 的 A/B 对照：已决定以 instinct 当前实现（server 路径的 `PrefillCache`）为对照，不是 CLI 的 raw prefill/decode。`bench.py smoke` 的数字只作 engine 参考。fixture 和 harness 按 server 路径设计，具体方案待 propose 后确认。
