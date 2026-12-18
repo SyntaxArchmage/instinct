@@ -338,6 +338,42 @@ __global__ void rms_norm_q8_two_block_kernel(
         warp_sums[warp] = sum0;
         warp_sums[warp + kRmsHalfThreads / 32] = sum1;
     }
+    // Issue the output loop's x and weight float4 loads before the reduction
+    // barrier: every warp prefetches its first unit iteration and the four
+    // two-iteration warps (base 0/4/8/12) also prefetch the second, so the
+    // critical-path load latency is hidden under the block_sum butterfly.
+    const int prefetch_subgroup = lane >> 3;
+    const int prefetch_lane = lane & 7;
+    const int prefetch_units = size / kQ8BlockValues;
+    const int prefetch_half_units = prefetch_units / 2;
+    const int prefetch_begin = split * prefetch_half_units;
+    constexpr int kPrefetchWarps = kRmsHalfThreads / 32;
+    const int prefetch_base = warp * 4;
+    const bool prefetch_valid = prefetch_base < prefetch_half_units;
+    const int prefetch_unit =
+        prefetch_begin + prefetch_base + prefetch_subgroup;
+    const int prefetch_index =
+        prefetch_unit * kQ8BlockValues + prefetch_lane * 4;
+    float4 prefetched_xv = make_float4(0, 0, 0, 0);
+    float4 prefetched_wv = make_float4(0, 0, 0, 0);
+    if (prefetch_valid) {
+        prefetched_xv = *reinterpret_cast<const float4*>(row_x + prefetch_index);
+        prefetched_wv = *reinterpret_cast<const float4*>(weight + prefetch_index);
+    }
+    const int prefetch_base2 = prefetch_base + kPrefetchWarps * 4;
+    const bool prefetch_valid2 = prefetch_base2 < prefetch_half_units;
+    const int prefetch_unit2 =
+        prefetch_begin + prefetch_base2 + prefetch_subgroup;
+    const int prefetch_index2 =
+        prefetch_unit2 * kQ8BlockValues + prefetch_lane * 4;
+    float4 prefetched_xv2 = make_float4(0, 0, 0, 0);
+    float4 prefetched_wv2 = make_float4(0, 0, 0, 0);
+    if (prefetch_valid2) {
+        prefetched_xv2 =
+            *reinterpret_cast<const float4*>(row_x + prefetch_index2);
+        prefetched_wv2 =
+            *reinterpret_cast<const float4*>(weight + prefetch_index2);
+    }
     __syncthreads();
     // Every warp replays block_sum's final butterfly over the 32 virtual-warp
     // sums; its lane result is the same in every thread, so the scale needs no
@@ -354,8 +390,18 @@ __global__ void rms_norm_q8_two_block_kernel(
     for (int base = warp * 4; base < half_units; base += kBlockWarps * 4) {
         const int unit = unit_begin + base + subgroup;
         const int index = unit * kQ8BlockValues + lane_in_block * 4;
-        const float4 xv = *reinterpret_cast<const float4*>(row_x + index);
-        const float4 wv = *reinterpret_cast<const float4*>(weight + index);
+        float4 xv;
+        float4 wv;
+        if (base == prefetch_base) {
+            xv = prefetched_xv;
+            wv = prefetched_wv;
+        } else if (base == prefetch_base2) {
+            xv = prefetched_xv2;
+            wv = prefetched_wv2;
+        } else {
+            xv = *reinterpret_cast<const float4*>(row_x + index);
+            wv = *reinterpret_cast<const float4*>(weight + index);
+        }
         write_normalized_unit(xv, wv, scale, index, unit, lane_in_block, true,
                               row_out, row_q8, row_scales, row_tile);
     }

@@ -327,10 +327,10 @@ void check_q4_tile_case(int rows, int size, bool nan_block, const char* name) {
 // the same f32 row, q8 bytes, scales and f16 tile as the one-row split producer
 // does row by row.
 void check_q4_two_block_bitwise() {
-    constexpr int kRows = 128;
     constexpr int kSize = 5120;
     constexpr float kEps = 1e-5f;
     constexpr int kBlock = instinct::kernel::cuda::kQ8BlockValues;
+    for (const int kRows : {2, 3, 4, 128}) {
     const std::size_t elements = static_cast<std::size_t>(kRows) * kSize;
     const std::size_t row_blocks = kSize / kBlock;
     const std::vector<float> x = instinct::test::pattern(elements, 9, 4, 17);
@@ -428,6 +428,7 @@ void check_q4_two_block_bitwise() {
     CHECK(q8_ok);
     CHECK(scales_ok);
     CHECK(tile_ok);
+    }
 }
 
 // The fused producer's q8 workspace contract for the multi-row GDN ssm-norm
