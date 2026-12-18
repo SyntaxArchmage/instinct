@@ -3711,6 +3711,74 @@ void check_q4_width4_rows3_bitwise() {
     }
 }
 
+// The width-2 Q4_0/Q4_1 decode tail on the narrow 5120-row grids (ffn_down
+// 5120x17408 and attention wo 5120x6144) runs the Rows=3 four-warp tile: each
+// warp covers three rows, the grid is ceil(5120/12)=427 four-warp blocks, and
+// the last block clamps past row 5120. It must stay bitwise with row-single
+// decode calls.
+void check_q4_decode_rows3_bitwise() {
+    using Status = instinct::kernel::cuda::Status;
+    constexpr int kOut = 5120;
+    struct Shape {
+        std::int32_t type;
+        int in_dim;
+        const char* name;
+    };
+    const Shape shapes[3] = {
+        {instinct::test::kQ4_0, 17408, "q4_0 down"},
+        {instinct::kernel::kTypeQ4_1, 17408, "q4_1 down"},
+        {instinct::test::kQ4_0, 6144, "q4_0 wo"},
+    };
+    for (const Shape& shape : shapes) {
+        const std::size_t elements =
+            static_cast<std::size_t>(kOut) * shape.in_dim;
+        const auto weight = shape.type == instinct::test::kQ4_0
+                                ? instinct::test::q4_0_data(elements)
+                                : instinct::test::q4_1_data(elements);
+        instinct::test::DeviceBuffer device_weight;
+        CHECK(device_weight.allocate(weight.size()));
+        CHECK(device_weight.upload(weight.data(), weight.size()));
+        constexpr int seq = 2;
+        const auto x = instinct::test::pattern(
+            static_cast<std::size_t>(seq) * shape.in_dim, 9, 4, 17);
+        const std::size_t x_bytes = x.size() * sizeof(float);
+        const std::size_t y_bytes =
+            static_cast<std::size_t>(seq) * kOut * sizeof(float);
+        instinct::test::DeviceBuffer device_x;
+        instinct::test::DeviceBuffer batch_out;
+        instinct::test::DeviceBuffer rows_out;
+        CHECK(device_x.allocate(x_bytes));
+        CHECK(batch_out.allocate(y_bytes));
+        CHECK(rows_out.allocate(y_bytes));
+        CHECK(device_x.upload(x.data(), x_bytes));
+        const auto* x_ptr = static_cast<const float*>(device_x.data());
+        float* batch_ptr = static_cast<float*>(batch_out.data());
+        float* rows_ptr = static_cast<float*>(rows_out.data());
+        CHECK(instinct::kernel::cuda::linear(
+                  device_weight.data(), shape.type, x_ptr, seq, kOut,
+                  shape.in_dim, batch_ptr) == Status::Ok);
+        for (int row = 0; row < seq; ++row) {
+            CHECK(instinct::kernel::cuda::linear(
+                      device_weight.data(), shape.type,
+                      x_ptr + static_cast<std::size_t>(row) * shape.in_dim, 1,
+                      kOut, shape.in_dim,
+                      rows_ptr + static_cast<std::size_t>(row) * kOut) ==
+                  Status::Ok);
+        }
+        std::vector<float> batch(y_bytes / sizeof(float));
+        std::vector<float> rows(batch.size());
+        CHECK(batch_out.download(batch.data(), y_bytes));
+        CHECK(rows_out.download(rows.data(), y_bytes));
+        const bool bitwise =
+            std::memcmp(batch.data(), rows.data(), y_bytes) == 0;
+        std::printf("q4 rows3 width2 %s out=%d in=%d: %s max_abs=%.9g\n",
+                    shape.name, kOut, shape.in_dim,
+                    bitwise ? "bitwise" : "DIFF",
+                    instinct::test::max_abs_diff(batch, rows));
+        CHECK(bitwise);
+    }
+}
+
 // The Q4_0 signed-nibble decoder must map every byte's low and high nibble
 // (each 0..15) to the exact signed int8 byte (nibble - 8) for all 256 byte
 // patterns in every lane-span position, and for random packed words. Compare
@@ -4212,6 +4280,7 @@ int main() {
         check_linear();
         check_q4_decode_nibbles();
         check_q4_width4_rows3_bitwise();
+        check_q4_decode_rows3_bitwise();
         check_rms_norm_q4();
         check_q8_quantizer();
         check_silu_mul_q8_fill();

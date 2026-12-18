@@ -1198,6 +1198,16 @@ dim3 tile_grid(int tokens, int out_dim) {
 // the switch stays bitwise.
 constexpr int kMinFullTileBlocks = 16;
 
+// The narrow-grid Rows=3 decode tile holds the 5120-row outputs (at most 160
+// eight-warp Rows=4 blocks) at 48 rows/SM; wider outputs keep Rows=4 for the
+// width-2 tail.
+constexpr int kRows3MaxBlocks = 160;
+
+bool narrow_rows3(int out_dim) {
+    const int rows_per_block = kWarpRowsPerBlock * kRowsPerWarp;
+    return (out_dim + rows_per_block - 1) / rows_per_block <= kRows3MaxBlocks;
+}
+
 int full_tile_rows(int out_dim) {
     const dim3 grid =
         tile_grid<kTokensPerWarp, kRowsPerWarp>(kTokensPerWarp, out_dim);
@@ -1208,12 +1218,14 @@ template <typename Unit, int Tokens, int Rows>
 void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xscale,
                          int tokens, int out_dim, int in_dim, EpilogueArgs epilogue,
                          float* y) {
-    // Rows=3 Tokens=4 is the four-warp width-4 decode tile: each block covers
-    // 12 rows so the 5120-row grid (427 blocks) fits the four-block register
-    // slots; it takes the same four-warp launch as the Rows=4 tile.
+    // Rows=3 is the four-warp narrow-grid decode tile at widths 2 and 4:
+    // each block covers 12 rows so the 5120-row grid (427 blocks) fits the
+    // four-block register slots; the Rows=4 width-4 tile takes the same
+    // four-warp launch.
     constexpr int kWarps =
-        (Tokens == 4 && (Rows == 4 || Rows == 3)) ? kQ4TileWarps
-                                                   : kWarpRowsPerBlock;
+        (Rows == 3 && (Tokens == 4 || Tokens == 2)) || (Tokens == 4 && Rows == 4)
+            ? kQ4TileWarps
+            : kWarpRowsPerBlock;
     const dim3 grid = tile_grid<Tokens, Rows, kWarps>(tokens, out_dim);
     if constexpr (Tokens == kTokensPerWarp && Rows == kRowsPerWarp) {
         // Transposed grid: token tiles on blockIdx.x, row blocks on blockIdx.y,
@@ -1957,6 +1969,16 @@ void launch_tail(int remainder, const void* weight, const float* chunk_x,
                                     terms_ready);
             break;
         case 2:
+            // The width-2 Q4 decode tail uses the Rows=3 four-warp tile on
+            // the narrow 5120-row grids; wider outputs keep Rows=4.
+            if constexpr (kQ4Dp4a<Unit> && Rows == kRowsPerWarp) {
+                if (narrow_rows3(out_dim)) {
+                    launch_segment<Unit, 2, 3>(
+                        weight, chunk_x, q8_values, q8_scales, done, remainder,
+                        out_dim, in_dim, epilogue, y, terms_ready);
+                    break;
+                }
+            }
             launch_segment<Unit, 2, Rows>(weight, chunk_x, q8_values, q8_scales,
                                           done, remainder, out_dim, in_dim, epilogue,
                                           y, terms_ready);
