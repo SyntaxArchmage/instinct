@@ -49,9 +49,6 @@ constexpr int kBlocksPerSmQ4Decode = 6;
 // the 42-register budget of six blocks per SM, one more than the single-row dp4a
 // tiles it shares its launch geometry with.
 constexpr int kBlocksPerSmGateUpDecode = 6;
-// The width-2 sequential gate/up full tile runs three blocks per SM at an
-// 80-register budget (24 warps/SM).
-constexpr int kBlocksPerSmGateUpFull2 = 3;
 // The fused GDN prologue pair tile runs four-warp blocks (16 rows per block at
 // Rows=4) on 1120 blocks, 2.46 waves at four blocks/SM; halving the wide tile
 // to Rows=2 cuts its live accumulators and weight packs enough for five blocks
@@ -927,7 +924,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
 // up/swiglu and the q8 fill stay bitwise with the separate dispatches. The
 // route requires a full 32-row block grid, so every active lane owns a valid
 // (row, token) value in both passes.
-template <int Tokens>
+template <int Tokens, int UnitUnroll = 2>
 __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
     const std::uint8_t* __restrict__ gate_weight,
     const std::uint8_t* __restrict__ up_weight, const int8_t* __restrict__ xq,
@@ -986,10 +983,18 @@ __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
                 }
             }
         };
+        if constexpr (UnitUnroll == 4) {
+#pragma unroll 4
+            for (int unit_index = tile.unit_slot; unit_index < units;
+                 unit_index += kUnitsPerWarp) {
+                accumulate_unit(unit_index);
+            }
+        } else {
 #pragma unroll 2
-        for (int unit_index = tile.unit_slot; unit_index < units;
-             unit_index += kUnitsPerWarp) {
-            accumulate_unit(unit_index);
+            for (int unit_index = tile.unit_slot; unit_index < units;
+                 unit_index += kUnitsPerWarp) {
+                accumulate_unit(unit_index);
+            }
         }
     };
     constexpr int kValues = kRows * kTokens;
@@ -1110,7 +1115,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     chain_trigger();
 }
 
-__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpFull2)
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     linear_q4_dp4a_gate_up_full2_kernel(
         const std::uint8_t* __restrict__ gate_weight,
         const std::uint8_t* __restrict__ up_weight,
@@ -1119,7 +1124,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpFull2)
         float* __restrict__ up_y, int8_t* __restrict__ q8_out,
         float* __restrict__ q8_scales_out) {
     chain_wait();
-    linear_q4_dp4a_gate_up_sequential_body<2>(
+    linear_q4_dp4a_gate_up_sequential_body<2, 4>(
         gate_weight, up_weight, xq, xscale, out_dim, in_dim, gate_y, up_y,
         q8_out, q8_scales_out);
     chain_trigger();
