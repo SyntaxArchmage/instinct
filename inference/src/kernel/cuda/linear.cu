@@ -944,7 +944,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
 // up/swiglu and the q8 fill stay bitwise with the separate dispatches. The
 // route requires a full 32-row block grid, so every active lane owns a valid
 // (row, token) value in both passes.
-template <int Tokens, int UnitUnroll = 2>
+template <int Tokens, int UnitUnroll = 2, bool WalkRowPointers = false>
 __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
     const std::uint8_t* __restrict__ gate_weight,
     const std::uint8_t* __restrict__ up_weight, const int8_t* __restrict__ xq,
@@ -971,15 +971,29 @@ __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
                                        float (&sums)[kRows][kTokens]) {
         const std::uint8_t* row_base =
             weight + static_cast<std::size_t>(tile.o) * row_bytes;
+        const std::uint8_t* row_ptr[kRows];
+        if constexpr (WalkRowPointers) {
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                row_ptr[r] =
+                    row_base + row_offset[r] +
+                    static_cast<std::size_t>(tile.unit_slot) * Q4_0Block::kBytes;
+            }
+        }
         const auto accumulate_unit = [&](int unit_index) {
             int packed_low[kRows];
             int packed_high[kRows];
             float weight_scale[kRows];
 #pragma unroll
             for (int r = 0; r < kRows; ++r) {
-                const std::uint8_t* unit =
-                    row_base + row_offset[r] +
-                    static_cast<std::size_t>(unit_index) * Q4_0Block::kBytes;
+                const std::uint8_t* unit;
+                if constexpr (WalkRowPointers) {
+                    unit = row_ptr[r];
+                } else {
+                    unit = row_base + row_offset[r] +
+                           static_cast<std::size_t>(unit_index) *
+                               Q4_0Block::kBytes;
+                }
                 Q4_0Block::lane_int8(unit, tile.lane_in_unit, packed_low[r],
                                      packed_high[r]);
                 weight_scale[r] = load_f16(unit);
@@ -1000,6 +1014,12 @@ __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
                                            __dp4a(packed_high[r], act.y, 0));
                     sums[r][t] = fmaf(static_cast<float>(dot),
                                       weight_scale[r] * act_scale, sums[r][t]);
+                }
+            }
+            if constexpr (WalkRowPointers) {
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    row_ptr[r] += kUnitsPerWarp * Q4_0Block::kBytes;
                 }
             }
         };
@@ -1129,7 +1149,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
         float* __restrict__ up_y, int8_t* __restrict__ q8_out,
         float* __restrict__ q8_scales_out) {
     chain_wait();
-    linear_q4_dp4a_gate_up_sequential_body<kTokensPerWarp>(
+    linear_q4_dp4a_gate_up_sequential_body<kTokensPerWarp, 2, true>(
         gate_weight, up_weight, xq, xscale, out_dim, in_dim, gate_y, up_y,
         q8_out, q8_scales_out);
     chain_trigger();
