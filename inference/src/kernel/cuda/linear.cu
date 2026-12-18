@@ -63,8 +63,11 @@ constexpr int kBlocksPerSmWidePairTile = 3;
 // in flight, which fits the 42-register budget of six blocks per SM and puts
 // its 640-block 5120-row grid in one wave; four iterations land on 64
 // registers and four blocks per SM, 1.4 waves. The one-token tile fits the
-// same six-block bound, while Tokens=5..8 keep four blocks per SM.
+// same six-block bound, Tokens=5..7 keep four blocks per SM, and the width-8
+// tile carries two unit iterations in flight at three blocks per SM (an
+// 80-register budget).
 constexpr int kBlocksPerSmQ5kDecode = 6;
+constexpr int kBlocksPerSmQ5kWide = 3;
 // Row-tiled prefill tiles need 128 registers; two blocks per SM is the most
 // occupancy that fits.
 constexpr int kBlocksPerSmRows = 2;
@@ -941,8 +944,11 @@ bool quantize_q8_rows(const float* x, int rows, int in_dim,
 // producers derive the same exact int8 sum and copy the same scale, so a batched
 // call and a one-token call stay bitwise.
 template <int Tokens>
-__global__ void __launch_bounds__(kThreadsPerBlock,
-                                  Tokens <= 4 ? kBlocksPerSmQ5kDecode : kBlocksPerSm)
+__global__ void __launch_bounds__(
+    kThreadsPerBlock,
+    Tokens == kTokensPerWarp
+        ? kBlocksPerSmQ5kWide
+        : (Tokens <= 4 ? kBlocksPerSmQ5kDecode : kBlocksPerSm))
     linear_q5k_dp4a_kernel(const std::uint8_t* __restrict__ weight,
                            const int8_t* __restrict__ xq,
                            const float2* __restrict__ min_terms, int out_dim,
@@ -977,10 +983,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
     std::size_t term_off = static_cast<std::size_t>(tile.first) * units32 + group;
 
     float sums[1][Tokens] = {};
-    // Narrow decode tiles (Tokens<=4) keep two iterations in flight, the
-    // depth their six-block launch bound fits; five-or-more-token tiles
-    // unroll worse and stay rolled.
-#pragma unroll(Tokens <= 4 ? 2 : 1)
+    // Narrow decode tiles (Tokens<=4) and the width-8 tile keep two iterations
+    // in flight, the depth their launch bounds fit; widths 5..7 stay rolled.
+#pragma unroll(Tokens <= 4 ? 2 : (Tokens == kTokensPerWarp ? 2 : 1))
     for (int b = 0; b < units; ++b) {
         // Bytes 0..15 of each 176-byte block are the header: f16 d at 0, f16 dmin
         // at 2 and the 12 scale/min bytes at 4..15. 176 and every row stride are
