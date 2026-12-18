@@ -912,6 +912,179 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     chain_trigger();
 }
 
+// The width-8 MLP gate/up pair at the full Rows=4 Tokens=8 prefill tile: one
+// launch scores the gate matrix and the up matrix serially, reusing one
+// 32-float accumulator set at the 128-register two-block budget. Pass one
+// reduce-scatters the gate rows into a shared 32-row tile per token; pass two
+// reduces the up rows, applies up * silu(gate) against that tile, and stages
+// the 8x32 swiglu tile; two warps of eight-lane quantizer groups then write
+// the down input's secondary q8 workspace and scales using
+// quantize_q8_spread's tree. The unit order and reduce-scatter tree are the
+// single-matrix full tile's, so gate, up/swiglu and the q8 fill stay bitwise
+// with the separate dispatches. The route requires a full 32-row block grid,
+// so every lane owns a valid (row, token) value in both passes.
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
+    linear_q4_dp4a_gate_up_full8_kernel(
+        const std::uint8_t* __restrict__ gate_weight,
+        const std::uint8_t* __restrict__ up_weight,
+        const int8_t* __restrict__ xq, const float* __restrict__ xscale,
+        int out_dim, int in_dim, float* __restrict__ gate_y,
+        float* __restrict__ up_y, int8_t* __restrict__ q8_out,
+        float* __restrict__ q8_scales_out) {
+    chain_wait();
+    constexpr int kTokens = kTokensPerWarp;
+    constexpr int kRows = kRowsPerWarp;
+    constexpr int kBlockRows = (kThreadsPerBlock / 32) * kRows;
+    static_assert(kBlockRows == kQ8BlockValues,
+                  "a block's output rows form one q8 quantization block");
+    const WarpTile<kRows, kTokens> tile = warp_tile<kRows, kTokens>();
+    const int units = in_dim / Q4_0Block::kSize;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(units) * Q4_0Block::kBytes;
+    // The clamped row of each row step does not move with the unit index.
+    std::size_t row_offset[kRows];
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        row_offset[r] =
+            static_cast<std::size_t>(min(r, out_dim - 1 - tile.o)) * row_bytes;
+    }
+    const auto accumulate_weight = [&](const std::uint8_t* weight,
+                                       float (&sums)[kRows][kTokens]) {
+        const std::uint8_t* row_base =
+            weight + static_cast<std::size_t>(tile.o) * row_bytes;
+        const auto accumulate_unit = [&](int unit_index) {
+            int packed_low[kRows];
+            int packed_high[kRows];
+            float weight_scale[kRows];
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                const std::uint8_t* unit =
+                    row_base + row_offset[r] +
+                    static_cast<std::size_t>(unit_index) * Q4_0Block::kBytes;
+                Q4_0Block::lane_int8(unit, tile.lane_in_unit, packed_low[r],
+                                     packed_high[r]);
+                weight_scale[r] = load_f16(unit);
+            }
+#pragma unroll
+            for (int t = 0; t < kTokens; ++t) {
+                const std::size_t base =
+                    static_cast<std::size_t>(tile.first + t) * in_dim +
+                    static_cast<std::size_t>(unit_index) * Q4_0Block::kSize +
+                    q8_lane_offset(tile.lane_in_unit);
+                const int2 act = *reinterpret_cast<const int2*>(xq + base);
+                const float act_scale =
+                    xscale[static_cast<std::size_t>(tile.first + t) * units +
+                           unit_index];
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) {
+                    const int dot = __dp4a(packed_low[r], act.x,
+                                           __dp4a(packed_high[r], act.y, 0));
+                    sums[r][t] = fmaf(static_cast<float>(dot),
+                                      weight_scale[r] * act_scale, sums[r][t]);
+                }
+            }
+        };
+#pragma unroll 2
+        for (int unit_index = tile.unit_slot; unit_index < units;
+             unit_index += kUnitsPerWarp) {
+            accumulate_unit(unit_index);
+        }
+    };
+    const auto reduce_tile = [&](const float (&sums)[kRows][kTokens]) {
+        float values[kRows * kTokens] = {};
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+#pragma unroll
+            for (int t = 0; t < kTokens; ++t) {
+                values[r + kRows * t] = sums[r][t];
+            }
+        }
+        warp_reduce_scatter_values<kRows * kTokens>(
+            values, static_cast<unsigned>(tile.lane));
+        return values[0];
+    };
+    __shared__ __align__(16) float gate_tile[kTokens][kBlockRows];
+    __shared__ __align__(16) float staged_values[kTokens][kQ8BlockValues];
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int local_row = tile.lane % kRows;
+    const int token_in_tile = tile.lane / kRows;
+    const int block_row = warp * kRows + local_row;
+#pragma unroll 1
+    for (int pass = 0; pass < 2; ++pass) {
+        const std::uint8_t* weight = pass == 0 ? gate_weight : up_weight;
+        float sums[kRows][kTokens] = {};
+        accumulate_weight(weight, sums);
+        if (pass == 0) {
+            gate_tile[token_in_tile][block_row] = reduce_tile(sums);
+            __syncthreads();
+        } else {
+            const float up_total = reduce_tile(sums);
+            const float gate_total = gate_tile[token_in_tile][block_row];
+            const int row = tile.o + local_row;
+            if (row < out_dim) {
+                const std::size_t index =
+                    static_cast<std::size_t>(tile.first + token_in_tile) *
+                        out_dim +
+                    row;
+                if (gate_y != nullptr) gate_y[index] = gate_total;
+                const float swiglu = up_total * silu_value(gate_total);
+                if (q8_out != nullptr) {
+                    staged_values[token_in_tile][block_row] = swiglu;
+                } else {
+                    up_y[index] = swiglu;
+                }
+            }
+        }
+    }
+    if (q8_out != nullptr) {
+        __syncthreads();
+        constexpr int kUnitsPerQuantWarp = 32 / kQuantizeSpreadLanes;
+        constexpr int kQuantWarps = kTokens / kUnitsPerQuantWarp;
+        static_assert(kTokens % kUnitsPerQuantWarp == 0,
+                      "token tile splits evenly across quantizer warps");
+        if (warp < kQuantWarps) {
+            const int group =
+                warp * kUnitsPerQuantWarp +
+                static_cast<int>(tile.lane) / kQuantizeSpreadLanes;
+            const int lane_in_block =
+                static_cast<int>(tile.lane) % kQuantizeSpreadLanes;
+            const bool active = group < kTokens;
+            float4 values = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (active) {
+                values = *reinterpret_cast<const float4*>(
+                    &staged_values[group]
+                                  [lane_in_block *
+                                   (kQ8BlockValues / kQuantizeSpreadLanes)]);
+            }
+            float max_abs = 0.0f;
+            max_abs =
+                fmaxf(max_abs,
+                      fmaxf(fmaxf(fabsf(values.x), fabsf(values.y)),
+                            fmaxf(fabsf(values.z), fabsf(values.w))));
+#pragma unroll
+            for (int offset = kQuantizeSpreadLanes / 2; offset > 0;
+                 offset >>= 1) {
+                max_abs = fmaxf(max_abs,
+                                __shfl_xor_sync(0xffffffffu, max_abs, offset,
+                                                kQuantizeSpreadLanes));
+            }
+            const float scale = q8_scale(max_abs);
+            const int packed = pack_q8_quad(values, q8_inv_scale(scale));
+            if (active) {
+                const int blocks_per_row = out_dim / kQ8BlockValues;
+                const int unit =
+                    (tile.first + group) * blocks_per_row +
+                    static_cast<int>(blockIdx.x);
+                *reinterpret_cast<int*>(
+                    q8_out + static_cast<std::size_t>(unit) * kQ8BlockValues +
+                    q8_group_offset(lane_in_block)) = packed;
+                if (lane_in_block == 0) q8_scales_out[unit] = scale;
+            }
+        }
+    }
+    chain_trigger();
+}
+
 // Quantizes `rows` activation rows into the shared q8 workspace. `fill_terms`
 // also fills the block min-term plane for those rows; the pointer is taken after
 // the ensure because a growing workspace reallocates and moves it.
@@ -1309,6 +1482,21 @@ void launch_q4_dp4a_gate_up_tile(const void* gate_weight, const void* up_weight,
     launch_chain(true, kThreadsPerBlock,
         linear_q4_dp4a_gate_up_tile_kernel<Tokens, Rows>,
         tile_grid<Tokens, Rows>(tokens, out_dim),
+        static_cast<const std::uint8_t*>(gate_weight),
+        static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
+        gate_y, up_y, q8_out, q8_scales_out);
+}
+
+// The width-8 full-tile gate/up/q8 fusion: one eight-warp 32-row grid block
+// serves gate, up and the down input's secondary q8 fill.
+void launch_q4_dp4a_gate_up_full8(const void* gate_weight, const void* up_weight,
+                                  const int8_t* xq, const float* xscale,
+                                  int out_dim, int in_dim, float* gate_y,
+                                  float* up_y, int8_t* q8_out,
+                                  float* q8_scales_out) {
+    launch_chain(true, kThreadsPerBlock,
+        linear_q4_dp4a_gate_up_full8_kernel,
+        tile_grid<kTokensPerWarp, kRowsPerWarp>(kTokensPerWarp, out_dim),
         static_cast<const std::uint8_t*>(gate_weight),
         static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
         gate_y, up_y, q8_out, q8_scales_out);
@@ -2560,6 +2748,40 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
         }
         // The fused call serves both rows; keep the per-row counters aligned
         // with the two dispatches it replaces.
+        plan::note(plan::Arm::Default);
+        plan::note(plan::Arm::Default);
+        return finish_launch();
+    }
+    // The width-8 decode batch fuses the two Rows=4 Tokens=8 dp4a full-tile
+    // dispatches and the down-input quantizer into one launch when the down
+    // row takes the secondary q8 handoff: pass one scores gate into the shared
+    // tile, pass two scores up and writes the swiglu q8 fill, so the down row
+    // skips quantize_q8_rows. Other width-8 calls keep the two dispatches.
+    const bool emit_q8 =
+        up_q8 != nullptr &&
+        (down_type == kTypeQ4_0 || down_type == kTypeQ4_1) &&
+        out_dim % kQ8BlockValues == 0;
+    if (seq == kTokensPerWarp && gate_type == kTypeQ4_0 &&
+        up_type == kTypeQ4_0 && in_dim % Q4_0Block::kSize == 0 &&
+        full_tile_rows(out_dim) > 1 && emit_q8 &&
+        prepared_is_live(prepared, seq, in_dim)) {
+        if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
+            return Status::Error;
+        }
+        if (!ensure_q8_secondary_workspace(static_cast<std::size_t>(seq) *
+                                           out_dim)) {
+            return Status::Error;
+        }
+        launch_q4_dp4a_gate_up_full8(
+            gate_weight, up_weight, q8_workspace.values, q8_workspace.scales,
+            out_dim, in_dim, gate_y, up_y, q8_secondary_workspace.values,
+            q8_secondary_workspace.scales);
+        if (cudaGetLastError() != cudaSuccess) return Status::Error;
+        up_q8->seq = seq;
+        up_q8->in_dim = out_dim;
+        up_q8->generation = advance_q8_secondary_generation();
+        up_q8->with_terms = false;
+        up_q8->secondary = true;
         plan::note(plan::Arm::Default);
         plan::note(plan::Arm::Default);
         return finish_launch();

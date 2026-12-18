@@ -4098,7 +4098,7 @@ void check_mlp_fused_down_q8() {
                                         instinct::kernel::kTypeQ4_1};
     const char* down_names[2] = {"q4_0", "q4_1"};
 
-    for (const int width : {2, 3, 4}) {
+    for (const int width : {2, 3, 4, 8}) {
         const auto x = instinct::test::pattern(
             static_cast<std::size_t>(width) * kIn, 9, 4, 17);
         const auto residual = instinct::test::pattern(
