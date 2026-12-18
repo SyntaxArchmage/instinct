@@ -1072,7 +1072,6 @@ __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
                                            static_cast<unsigned>(tile.lane));
         return values[0];
     };
-    __shared__ __align__(16) float gate_tile[kTokens][kBlockRows];
     __shared__ __align__(16) float staged_values[kTokens][kQ8BlockValues];
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     constexpr int kLaneStride = 32 / kSlots;
@@ -1083,6 +1082,7 @@ __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
     const int local_row = value % kRows;
     const int token_in_tile = value / kRows;
     const int block_row = warp * kRows + local_row;
+    float gate_value = 0.0f;
 #pragma unroll 1
     for (int pass = 0; pass < 2; ++pass) {
         const std::uint8_t* weight = pass == 0 ? gate_weight : up_weight;
@@ -1090,12 +1090,11 @@ __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
         accumulate_weight(weight, sums);
         if (pass == 0) {
             const float gate_total = reduce_tile(sums);
-            if (value_active) gate_tile[token_in_tile][block_row] = gate_total;
-            __syncthreads();
+            if (value_active) gate_value = gate_total;
         } else {
             const float up_total = reduce_tile(sums);
             if (value_active) {
-                const float gate_total = gate_tile[token_in_tile][block_row];
+                const float gate_total = gate_value;
                 const int row = tile.o + local_row;
                 if (row < out_dim) {
                     const std::size_t index =
