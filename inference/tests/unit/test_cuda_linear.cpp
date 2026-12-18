@@ -2605,11 +2605,11 @@ void check_gdn_prologue_pair() {
                 ref_softplus_ptr, nullptr);
     compare_seq("quantized", 1);
 
-    // (b.1) Multi-token decode widths (2..4) fuse the three launches into one
-    // grid: the narrow F32 pair heads the wide Rows=4 tile blocks. Both the
-    // prepared-activation and in-call quantization paths must stay bitwise
-    // with the four singles.
-    for (const int width : {2, 3, 4}) {
+    // (b.1) Multi-token decode widths (2..4 and the batch width 8) fuse the
+    // three launches into one grid: the narrow F32 pair heads the wide Rows=2
+    // (widths 2..4) / Rows=4 (width 8) tile blocks. Both the prepared-activation
+    // and in-call quantization paths must stay bitwise with the four singles.
+    for (const int width : {2, 3, 4, 8}) {
         const auto width_x = instinct::test::pattern(
             static_cast<std::size_t>(width) * kIn, 9, 4, 17);
         CHECK(device_x.upload(width_x.data(), width_x.size() * sizeof(float)));
