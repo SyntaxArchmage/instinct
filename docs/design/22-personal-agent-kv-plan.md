@@ -61,6 +61,23 @@ Status: analysis
   - 解读（待复核）：收益主要来自会话内前缀复用；跨 session 共享前缀、idle 驻留时间、关机恢复都还没有测。
 - 下一步：加入会话树（父任务 fork / join），并测不同 idle 间隔下的 TTFT；跨 session 共享前缀单独做一组。
 
+**实测语料（AgentX，`benchmark/data/agentx/traces.jsonl`，2026-12-19）**
+- 393 traces，56,798 main requests，1,697 subagent groups，42,029 subagent inner requests。
+- 单请求输入 token：p50 254,080，p90 651,008，p99 897,664，max 989,824（已按 990k cap 过滤）。输出 p50 615，p90 3,502。
+- 每 trace 的 main turns：p50 65，p90 331。
+- 相邻请求的 idle gap（上一请求结束到下一请求开始）：p50 4.9 s，p90 131.5 s，p99 3,258 s；>60 s 占 14.9%，>300 s 占 4.5%，>900 s 占 2.4%。
+- 单 trace 时间跨度：p50 10,121 s，p90 169,764 s。
+- 单 trace 内前缀复用（相邻请求的 hash_id 公共前缀占比）：均值 0.944，p50 0.994。
+- 跨 trace 的 block 共享（前 100 条抽样）：约 0.90 的 block 在其他 trace 里也出现过，主要是 system prompt 和 tool 定义。
+- 注意：调研文档里“中位输入 142,016”与这里的 p50 254,080 口径不同（前者来自二手统计），以本次实测为准。
+
+**gap 初步判断（代码核对 + 实测）**
+- KV 体积：`full_attention.cpp` 中 `kv_bytes_per_token = 2 * kv_dim * sizeof(float) * full_attention_layers`，即 f32 dense。按文档记录的 128 KiB/token 推算，单 session 的 KV 工作集：p50 约 31 GiB，p90 约 80 GiB，p99 约 110 GiB，max 约 121 GiB。
+- 结论：单张 H800（80 GB）装不下 p90 以上的单个长会话，即使 p50 也已经占去一大半显存。**KV 量化（或 f32 → 低比特）和 offload 不是可选项，而是前提**。若按 1/8 估计（int4 量级），p90 约 10 GiB。这一估计还没有实测，需要 M4 的 go/no-go 验证。
+- idle gap 的分布说明：绝大多数 gap 很短（p50 5 s），长 gap 是尾部（>300 s 占 4.5%）。驻留时长的收益集中在尾部；需要确认 PrefillCache 的 TTL 与这个尾部的关系。
+- 持久化：代码中只在 `score.h` 发现 persist/snapshot 字样，未见 KV 落盘或恢复的实现，M2 仍是空白。
+- 当前 gap 排序（按对 workload 的影响）：① KV 体积与量化（engine 内存模型）；② 会话内前缀复用已有但只覆盖单 session；③ 跨 session / owner 维度缺失；④ idle 驻留与 TTL 策略未按尾部分布设计；⑤ 持久化空白。
+
 **M1：接线 `BlockPrefixCache` 到 serving 路径**
 - 与 `PrefillCache` 做 A/B，比较 reconstruction rate 与 TTFT。
 - 确认 block id 到 device buffer 的绑定，缺什么补什么。
