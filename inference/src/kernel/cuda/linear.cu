@@ -478,7 +478,7 @@ __device__ __forceinline__ void dp4a_decode_row(
 // lane's weight pack: signed for Q4_0 (w = d * (q - 8), the dot is the product)
 // or unsigned plus the block's (d, m) for Q4_1 (w = d * q + m, so the tile adds
 // m * sum(a), the same int8 activation summed against ones).
-template <typename Unit, int Tokens, int Rows>
+template <typename Unit, int Tokens, int Rows, int UnitUnroll = 2>
 __device__ __forceinline__ void dp4a_tile_generic_tile(
     const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
     const float* __restrict__ xscale, int out_dim, int in_dim,
@@ -555,7 +555,16 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
             }
         }
     };
-    if constexpr (Rows > 1) {
+    if constexpr (UnitUnroll == 4) {
+        // The narrow Rows=3 width-2 tile runs four unit iterations in flight:
+        // the extra weight and activation loads cover the latency of the row's
+        // unit chain at the same two-block launch bound.
+#pragma unroll 4
+        for (int unit_index = tile.unit_slot; unit_index < units;
+             unit_index += kUnitsPerWarp) {
+            accumulate_unit(unit_index);
+        }
+    } else if constexpr (Rows > 1) {
         // The full tile is the tile that lacks memory-level parallelism, so it
         // runs two unit iterations deep: the second iteration's weight and
         // activation loads issue while the first one's dp4a chain is still in
@@ -576,17 +585,17 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
                              tile.lane, y);
 }
 
-template <typename Unit, int Tokens, int Rows>
+template <typename Unit, int Tokens, int Rows, int UnitUnroll = 2>
 __device__ __forceinline__ void dp4a_tile_generic(
     const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
     const float* __restrict__ xscale, int out_dim, int in_dim,
     EpilogueArgs epilogue, float* __restrict__ y) {
-    dp4a_tile_generic_tile<Unit, Tokens, Rows>(
+    dp4a_tile_generic_tile<Unit, Tokens, Rows, UnitUnroll>(
         weight, xq, xscale, out_dim, in_dim, epilogue, y,
         warp_tile<Rows, Tokens>());
 }
 
-template <typename Unit, int Tokens, int Rows>
+template <typename Unit, int Tokens, int Rows, int UnitUnroll = 2>
 __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weight,
                                           const int8_t* __restrict__ xq,
                                           const float* __restrict__ xscale,
@@ -595,8 +604,8 @@ __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weigh
     if constexpr (Rows == 1 && Tokens == 1) {
         dp4a_decode_row<Unit>(weight, xq, xscale, out_dim, in_dim, epilogue, y);
     } else {
-        dp4a_tile_generic<Unit, Tokens, Rows>(weight, xq, xscale, out_dim, in_dim,
-                                              epilogue, y);
+        dp4a_tile_generic<Unit, Tokens, Rows, UnitUnroll>(
+            weight, xq, xscale, out_dim, in_dim, epilogue, y);
     }
 }
 
@@ -604,7 +613,8 @@ template <typename Unit, int Tokens, int Rows,
           int CtaWarps = kWarpRowsPerBlock,
           int MinBlocks = (Rows == 1 && Tokens == 1
                                ? kBlocksPerSmQ4Decode
-                               : (Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows))>
+                               : (Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows)),
+          int UnitUnroll = 2>
 __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
     linear_q4_dp4a_kernel(const std::uint8_t* __restrict__ weight,
                           const int8_t* __restrict__ xq,
@@ -622,10 +632,11 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
             lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
             (static_cast<int>(blockIdx.y) * warps + warp) * Rows,
             static_cast<int>(blockIdx.x) * Tokens};
-        dp4a_tile_generic_tile<Unit, Tokens, Rows>(
+        dp4a_tile_generic_tile<Unit, Tokens, Rows, UnitUnroll>(
             weight, xq, xscale, out_dim, in_dim, epilogue, y, tile);
     } else {
-        dp4a_tile<Unit, Tokens, Rows>(weight, xq, xscale, out_dim, in_dim, epilogue, y);
+        dp4a_tile<Unit, Tokens, Rows, UnitUnroll>(
+            weight, xq, xscale, out_dim, in_dim, epilogue, y);
     }
     chain_trigger();
 }
@@ -1494,10 +1505,18 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
         }
     } else {
         const dim3 grid = tile_grid<Tokens, Rows, kWarps>(tokens, out_dim);
-        launch_chain(true, dim3(kWarps * 32),
-            linear_q4_dp4a_kernel<Unit, Tokens, Rows>, grid,
-            static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim, in_dim,
-            epilogue, y);
+        if constexpr (Rows == 3 && Tokens == 2) {
+            launch_chain(true, dim3(kWarps * 32),
+                linear_q4_dp4a_kernel<Unit, Tokens, Rows, kWarpRowsPerBlock,
+                                      kBlocksPerSmRows, 4>,
+                grid, static_cast<const std::uint8_t*>(weight), xq, xscale,
+                out_dim, in_dim, epilogue, y);
+        } else {
+            launch_chain(true, dim3(kWarps * 32),
+                linear_q4_dp4a_kernel<Unit, Tokens, Rows>, grid,
+                static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim,
+                in_dim, epilogue, y);
+        }
     }
 }
 
