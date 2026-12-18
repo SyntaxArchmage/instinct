@@ -87,9 +87,24 @@ __global__ void rms_norm_silu_mul_q8_kernel(
     const int lane = static_cast<int>(threadIdx.x);
     const float value = row_x[lane];
     const float gate_value = silu_value(gate[row * size + lane]);
+    // One-barrier block reduction: each warp publishes its partial sum, then
+    // every warp replays block_sum's final butterfly over those partials (the
+    // result is identical in every lane, so no second barrier or broadcast is
+    // needed). The read-only weight load is hoisted ahead of the barrier so its
+    // latency overlaps the reduction.
+    const int warp = lane >> 5;
+    const int thread_lane = lane & 31;
+    __shared__ float warp_partials[kRmsMaxThreads / 32];
+    const float partial = warp_sum(value * value);
+    if (thread_lane == 0) warp_partials[warp] = partial;
+    const float weight_value = weight[lane];
+    __syncthreads();
+    const int warps = static_cast<int>(blockDim.x) >> 5;
+    const float total =
+        warp_sum(thread_lane < warps ? warp_partials[thread_lane] : 0.0f);
     const float scale =
-        rsqrtf(block_sum(value * value) / static_cast<float>(size) + eps);
-    const float result = value * scale * weight[lane] * gate_value;
+        rsqrtf(total / static_cast<float>(size) + eps);
+    const float result = value * scale * weight_value * gate_value;
     if (row_out != nullptr) row_out[lane] = result;
     // The row's blocks are its warps in canonical value order, and byte
     // q8_group_offset(g) + j of a block holds canonical value 4g + j.
@@ -149,6 +164,7 @@ __global__ void rms_norm_silu_mul_q8_packed_kernel(
         out != nullptr ? out + static_cast<std::size_t>(row) * size : nullptr;
     const float value = row_x[lane];
     const float gate_value = silu_value(gate[row * size + lane]);
+    const float weight_value = weight[lane];
     const float partial = warp_sum(value * value);
     if (full_lane == 0) warp_sums[group][warp_in_group] = partial;
     __syncthreads();
@@ -156,7 +172,7 @@ __global__ void rms_norm_silu_mul_q8_packed_kernel(
         warp_sum(full_lane < 4u ? warp_sums[group][full_lane] : 0.0f);
     const float scale =
         rsqrtf(total / static_cast<float>(size) + eps);
-    const float result = value * scale * weight[lane] * gate_value;
+    const float result = value * scale * weight_value * gate_value;
     if (row_out != nullptr) row_out[lane] = result;
     // The row's blocks are its warps in canonical value order, and byte
     // q8_group_offset(g) + j of a block holds canonical value 4g + j.

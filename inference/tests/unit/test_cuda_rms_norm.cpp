@@ -557,6 +557,90 @@ void check_silu_mul_q8_workspace_case(int rows, int size, const char* name) {
     CHECK(terms_ok);
 }
 
+// The packed prefill f16 producer (rows>=1024, size128) must keep the same
+// f32 rows and f16 tile as the one-row q8 producer; it also hoists its weight
+// load before the reduction barrier.
+void check_silu_mul_f16_packed_case(int rows, int size, const char* name) {
+    constexpr float kEps = 1e-5f;
+    constexpr int kBlock = instinct::kernel::cuda::kQ8BlockValues;
+    const std::size_t elements = static_cast<std::size_t>(rows) * size;
+    const std::size_t blocks = elements / kBlock;
+    const std::vector<float> x = instinct::test::pattern(elements, 9, 4, 17);
+    const std::vector<float> gate = instinct::test::pattern(elements, 3, 5, 17);
+    std::vector<float> weight(size);
+    for (int i = 0; i < size; ++i) {
+        weight[i] = 0.5f + static_cast<float>(i % 5) * 0.25f;
+    }
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_weight;
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_out_q8;
+    instinct::test::DeviceBuffer device_out_f16;
+    instinct::test::DeviceBuffer device_tile;
+    const std::size_t bytes = elements * sizeof(float);
+    const std::size_t tile_bytes = elements * sizeof(std::uint16_t);
+    CHECK(device_x.allocate(bytes));
+    CHECK(device_weight.allocate(weight.size() * sizeof(float)));
+    CHECK(device_gate.allocate(bytes));
+    CHECK(device_out_q8.allocate(bytes));
+    CHECK(device_out_f16.allocate(bytes));
+    CHECK(device_tile.allocate(tile_bytes));
+    CHECK(device_x.upload(x.data(), bytes));
+    CHECK(device_weight.upload(weight.data(), weight.size() * sizeof(float)));
+    CHECK(device_gate.upload(gate.data(), bytes));
+    const float* x_ptr = static_cast<const float*>(device_x.data());
+    const float* weight_ptr = static_cast<const float*>(device_weight.data());
+    const float* gate_ptr = static_cast<const float*>(device_gate.data());
+    std::uint64_t generation = 0;
+    CHECK(instinct::kernel::cuda::rms_norm_silu_mul_q8(
+              x_ptr, weight_ptr, gate_ptr, rows, size, kEps,
+              static_cast<float*>(device_out_q8.data()), &generation) ==
+          instinct::kernel::cuda::Status::Ok);
+    CHECK(generation != 0);
+    std::vector<std::int8_t> q8(elements);
+    std::vector<float> scales(blocks);
+    instinct::test::check_cuda(
+        cudaMemcpy(q8.data(), instinct::kernel::cuda::q8_workspace.values,
+                   elements * sizeof(std::int8_t), cudaMemcpyDeviceToHost),
+        "cudaMemcpy packed ref q8 values");
+    instinct::test::check_cuda(
+        cudaMemcpy(scales.data(), instinct::kernel::cuda::q8_workspace.scales,
+                   blocks * sizeof(float), cudaMemcpyDeviceToHost),
+        "cudaMemcpy packed ref q8 scales");
+    CHECK(instinct::kernel::cuda::rms_norm_silu_mul_f16(
+              x_ptr, weight_ptr, gate_ptr, rows, size, kEps,
+              static_cast<float*>(device_out_f16.data()),
+              device_tile.data()) == instinct::kernel::cuda::Status::Ok);
+    std::vector<float> out_q8(elements);
+    std::vector<float> out_f16(elements);
+    std::vector<std::uint16_t> tile(elements);
+    CHECK(device_out_q8.download(out_q8.data(), bytes));
+    CHECK(device_out_f16.download(out_f16.data(), bytes));
+    CHECK(device_tile.download(tile.data(), tile_bytes));
+    const bool row_ok =
+        std::memcmp(out_q8.data(), out_f16.data(), bytes) == 0;
+    std::vector<std::uint16_t> expected(elements);
+    for (std::size_t block = 0; block < blocks; ++block) {
+        for (int j = 0; j < kBlock; ++j) {
+            const int offset = instinct::kernel::cuda::q8_group_offset(j >> 2) +
+                               (j & 3);
+            const std::int8_t value = q8[block * kBlock + offset];
+            const __half converted =
+                __float2half(scales[block] * static_cast<float>(value));
+            std::memcpy(&expected[block * kBlock + j], &converted,
+                        sizeof(std::uint16_t));
+        }
+    }
+    const bool tile_ok =
+        std::memcmp(tile.data(), expected.data(), tile_bytes) == 0;
+    std::printf("rms_norm_silu_mul_f16 packed (rows %d, size %d %s): f32=%s "
+                "tile=%s\n",
+                rows, size, name, row_ok ? "bitwise" : "DIFF",
+                tile_ok ? "bitwise" : "DIFF");
+    CHECK(row_ok);
+    CHECK(tile_ok);
+}
+
 void check_rms_norm() {
     check_case(7, 1000, 1000, "cuda rms_norm");
     check_case(3, 8, 16, "cuda rms_norm strided");
@@ -573,6 +657,8 @@ void check_rms_norm() {
     check_silu_mul_q8_workspace_case(48, 128, "gdn decode row");
     check_silu_mul_q8_workspace_case(192, 128, "gdn batch rows");
     check_silu_mul_q8_workspace_case(1536, 128, "gdn prefill rows");
+    check_silu_mul_f16_packed_case(1024, 128, "gdn prefill packed 1024");
+    check_silu_mul_f16_packed_case(1536, 128, "gdn prefill packed 1536");
     // The deployed prefill tile (128 x 5120, the pair's activation), the decode
     // split producer (one row, five segments) and the all-NaN block.
     check_q4_tile_case(128, 5120, false, "prefill");
