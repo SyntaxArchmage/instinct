@@ -125,70 +125,94 @@ __device__ __forceinline__ void accumulate_rows(const std::uint8_t* row_base,
 }
 
 // Writes the epilogue for one warp's [Rows, Tokens] tile. Every lane calls it
-// because warp_sum is a shuffle reduction, and the butterfly leaves every
-// total in every lane, so only the store needs redistributing: a lane-0 store
-// runs Rows*Tokens serialized load -> epilogue -> store chains and pays a full
-// sector request per 4 B store. The totals are staged through a per-warp shared
-// row instead, and lane v then owns value v = row + Rows * token, so the
-// epilogue runs once with the whole warp active and the warp store covers Rows
-// adjacent floats per token. Staging keeps the store index a compile-time
-// constant and holds no value across it, unlike selecting out of the register
-// tile. A one-value tile is the decode shape, where the round trip would be
-// pure overhead, so it keeps the lane-0 store.
-template <int Rows, int Tokens>
-__device__ __forceinline__ void write_tile(const float (&sums)[Rows][Tokens], int o,
+// because the reduction is a shuffle reduction, and moving the totals off
+// lane 0 matters: a lane-0 store runs Rows*Tokens serialized load -> epilogue
+// -> store chains and pays a full sector request per 4 B store. The tile is
+// reduce-scattered in registers instead: a power-of-two padded warp
+// reduce-scatter (XOR offsets 16, 8, 4, 2, 1 in warp_sum's tree order) leaves
+// lane v * (32 / kSlots) with value v = row + Rows * token, so the active lanes
+// run the epilogue once with the store index a compile-time mapping and no
+// shared staging row or sync. A full 32-value tile needs no padding and takes
+// the same path; a one-value tile is the decode shape, where the reduction is
+// a single warp_sum and only lane 0 stores.
+__host__ __device__ constexpr int next_power_of_two(int value) {
+    int result = 1;
+    while (result < value) result <<= 1;
+    return result;
+}
+
+template <int Rows, int Tokens, bool ReduceScatter = true>
+__device__ __forceinline__ void write_tile(float (&sums)[Rows][Tokens], int o,
                                            int first, int out_dim,
                                            EpilogueArgs epilogue, int lane, float* y) {
     constexpr int kValues = Rows * Tokens;
-    static_assert(kValues <= 32, "a warp tile holds at most one value per lane");
+    static_assert(kValues >= 1 && kValues <= 32,
+                  "a warp tile holds at most one value per lane");
     if constexpr (kValues == 1) {
         const float total = warp_sum(sums[0][0]);
         if (lane == 0 && o < out_dim) {
             const std::size_t index = static_cast<std::size_t>(first) * out_dim + o;
             store_epilogue(total, index, o, epilogue, y);
         }
-        return;
-    }
-    if constexpr (kValues == 32) {
-        // A full warp tile reduce-scatters instead: five halving steps leave
-        // lane v with value v's total, which is 31 shuffles per tile rather than
-        // one warp_sum (five shuffles) per value, and needs no staging row.
-        float values[kValues];
+    } else if constexpr (!ReduceScatter) {
+        // The Q6_K multi-token lm_head tile sits at its 48-register cap: the
+        // in-register reduce-scatter makes ptxas rematerialize the weight-lane
+        // decode inside the accumulation loop, costing far more than the
+        // epilogue saves, so that unit keeps the shared staged row.
+        __shared__ float staged[kMaxWarps][kValues];
+        const int warp = static_cast<int>(threadIdx.x) >> 5;
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
 #pragma unroll
-            for (int t = 0; t < Tokens; ++t) values[r + Rows * t] = sums[r][t];
+            for (int t = 0; t < Tokens; ++t) {
+                const float total = warp_sum(sums[r][t]);
+                if (lane == 0) staged[warp][r + Rows * t] = total;
+            }
         }
-        warp_reduce_scatter_step<16>(values, lane);
-        warp_reduce_scatter_step<8>(values, lane);
-        warp_reduce_scatter_step<4>(values, lane);
-        warp_reduce_scatter_step<2>(values, lane);
-        warp_reduce_scatter_step<1>(values, lane);
-        const int row = o + lane % Rows;
-        if (row < out_dim) {
-            const std::size_t index =
-                static_cast<std::size_t>(first + lane / Rows) * out_dim + row;
-            store_epilogue(values[0], index, row, epilogue, y);
+        __syncwarp();
+        if (lane < kValues) {
+            const int row = o + lane % Rows;
+            if (row < out_dim) {
+                const std::size_t index =
+                    static_cast<std::size_t>(first + lane / Rows) * out_dim + row;
+                store_epilogue(staged[warp][lane], index, row, epilogue, y);
+            }
         }
-        return;
-    }
-    __shared__ float staged[kMaxWarps][kValues];
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    } else {
+        constexpr int kSlots = next_power_of_two(kValues);
+        constexpr int kLaneStride = 32 / kSlots;
+        const auto store_reduced = [&](const float total) {
+            if ((lane & (kLaneStride - 1)) == 0) {
+                const int value = lane / kLaneStride;
+                if (value < kValues) {
+                    const int row = o + value % Rows;
+                    if (row < out_dim) {
+                        const std::size_t index =
+                            static_cast<std::size_t>(first + value / Rows) *
+                                out_dim +
+                            row;
+                        store_epilogue(total, index, row, epilogue, y);
+                    }
+                }
+            }
+        };
+        if constexpr (Rows == 1 && Tokens == kSlots) {
+            // A one-row power-of-two tile already holds its values contiguous
+            // in sums[0], so reduce it in place instead of holding a second
+            // array live across the shuffles (the Q6_K lm_head tile sits at
+            // its 48-register cap and cannot afford the copy).
+            warp_reduce_scatter_values<Tokens>(sums[0], static_cast<unsigned>(lane));
+            store_reduced(sums[0][0]);
+        } else {
+            float values[kSlots] = {};
 #pragma unroll
-    for (int r = 0; r < Rows; ++r) {
+            for (int r = 0; r < Rows; ++r) {
 #pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
-            const float total = warp_sum(sums[r][t]);
-            if (lane == 0) staged[warp][r + Rows * t] = total;
-        }
-    }
-    __syncwarp();
-    if (lane < kValues) {
-        const int row = o + lane % Rows;
-        if (row < out_dim) {
-            const std::size_t index =
-                static_cast<std::size_t>(first + lane / Rows) * out_dim + row;
-            store_epilogue(staged[warp][lane], index, row, epilogue, y);
+                for (int t = 0; t < Tokens; ++t) values[r + Rows * t] = sums[r][t];
+            }
+            warp_reduce_scatter_values<kSlots>(values,
+                                               static_cast<unsigned>(lane));
+            store_reduced(values[0]);
         }
     }
 }
@@ -430,7 +454,7 @@ __device__ __forceinline__ void dp4a_decode_row(
         act_ptr += kUnitsPerWarp * Unit::kSize;
         act_scale += kUnitsPerWarp;
     }
-    const float sums[1][1] = {{sum}};
+    float sums[1][1] = {{sum}};
     write_tile<1, 1>(sums, tile.o, tile.first, out_dim, epilogue, tile.lane, y);
 }
 
@@ -1148,8 +1172,11 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
             for (int t = 0; t < Tokens; ++t) sums[0][t] += partial[t];
         }
     }
-    write_tile<Rows, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,
-                             tile.lane, y);
+    constexpr bool kReduceScatterTile =
+        !(std::is_same_v<Unit, Q6_KBlock> && Rows == 1 && Tokens > 1 &&
+          Tokens < kTokensPerWarp);
+    write_tile<Rows, Tokens, kReduceScatterTile>(
+        sums, tile.o, tile.first, out_dim, epilogue, tile.lane, y);
     chain_trigger();
 }
 

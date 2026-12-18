@@ -54,6 +54,61 @@ __device__ __forceinline__ void warp_reduce_scatter_step(float (&values)[32],
     }
 }
 
+// Remaining single-value warp_sum offsets after a P-value reduce-scatter has
+// narrowed the live slots to values[0]: every lane adds the partner at each
+// low offset in descending order.
+template <int Values, int Offset>
+__device__ __forceinline__ void warp_reduce_scatter_value_tail(
+    float (&values)[Values]) {
+    static_assert(Offset >= 1 && Offset <= 16);
+    values[0] += __shfl_xor_sync(0xFFFFFFFFu, values[0], Offset);
+    if constexpr (Offset > 1) {
+        warp_reduce_scatter_value_tail<Values, Offset / 2>(values);
+    }
+}
+
+// One value-splitting stage of a P-value reduce-scatter. The live slots are
+// values[0..2*Half); lane bit log2(Offset) selects the half whose value-index
+// bit matches it, exchanges the other half with the lane at xor Offset, and
+// keeps the result in values[0..Half). Offsets run 16, 8, ... while Half
+// shrinks P/2, P/4, ..., 1; once one value survives, the remaining low offsets
+// fold into it so every value keeps warp_sum's 16,8,4,2,1 addition order.
+template <int Values, int Half, int Offset>
+__device__ __forceinline__ void warp_reduce_scatter_split(
+    float (&values)[Values], unsigned lane) {
+    static_assert(Half >= 1 && Half * 2 <= Values && Offset >= 1);
+    const bool upper = (lane & Offset) != 0;
+#pragma unroll
+    for (int i = 0; i < Half; ++i) {
+        const float low = values[i];
+        const float high = values[i + Half];
+        const float send = upper ? low : high;
+        const float keep = upper ? high : low;
+        values[i] = keep + __shfl_xor_sync(0xFFFFFFFFu, send, Offset);
+    }
+    if constexpr (Half > 1) {
+        warp_reduce_scatter_split<Values, Half / 2, Offset / 2>(values, lane);
+    } else if constexpr (Offset > 1) {
+        warp_reduce_scatter_value_tail<Values, Offset / 2>(values);
+    }
+}
+
+// Reduce-scatter a power-of-two Values-slot tile for every lane of the warp:
+// each lane starts with all Values partial values (slots past the live values
+// are zero), and the steps apply the XOR offsets 16, 8, 4, 2, 1 in warp_sum's
+// exact tree order. Afterwards lane L with (L & (32 / Values - 1)) == 0 holds
+// value L / (32 / Values)'s total, bitwise with warp_sum, and lanes past the
+// live value count store nothing. Indices are compile-time; only the lane-bit
+// selects are dynamic.
+template <int Values>
+__device__ __forceinline__ void warp_reduce_scatter_values(
+    float (&values)[Values], unsigned lane) {
+    static_assert(Values >= 2 && Values <= 32 &&
+                      (Values & (Values - 1)) == 0,
+                  "reduce-scatter needs a power-of-two value count");
+    warp_reduce_scatter_split<Values, Values / 2, 16>(values, lane);
+}
+
 // Max across a warp; every lane of the warp must call it.
 __device__ __forceinline__ float warp_max(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) {
