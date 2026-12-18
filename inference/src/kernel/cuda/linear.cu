@@ -1960,6 +1960,7 @@ __global__ void __launch_bounds__(kQ4TileWarps * 32, MinBlocks)
         float* __restrict__ sigmoid_y, float* __restrict__ softplus_y) {
     chain_wait();
     constexpr int kRows = Rows;
+    constexpr int kUnitUnroll = Tokens == 2 ? 4 : 2;
     const int block = static_cast<int>(blockIdx.x);
     const int narrow_blocks = 2 * narrow_out;
     if (block < narrow_blocks) {
@@ -1985,14 +1986,14 @@ __global__ void __launch_bounds__(kQ4TileWarps * 32, MinBlocks)
         const WarpTile<kRows, Tokens> tile{
             lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
             (local * warps + warp) * kRows, 0};
-        dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
+        dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows, kUnitUnroll>(
             wide_weight, xq, xscale, wide_out, in_dim, {}, wide_y, tile);
         return;
     }
     const WarpTile<kRows, Tokens> tile{
         lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
         ((local - wide_blocks) * warps + warp) * kRows, 0};
-    dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
+    dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows, kUnitUnroll>(
         second_weight, xq, xscale, second_out, in_dim, {}, second_y, tile);
     chain_trigger();
 }
