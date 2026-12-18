@@ -49,6 +49,9 @@ constexpr int kBlocksPerSmQ4Decode = 6;
 // the 42-register budget of six blocks per SM, one more than the single-row dp4a
 // tiles it shares its launch geometry with.
 constexpr int kBlocksPerSmGateUpDecode = 6;
+// The width-2 sequential gate/up full tile runs three blocks per SM at an
+// 80-register budget (24 warps/SM).
+constexpr int kBlocksPerSmGateUpFull2 = 3;
 // The fused GDN prologue pair tile runs four-warp blocks (16 rows per block at
 // Rows=4) on 1120 blocks, 2.46 waves at four blocks/SM; halving the wide tile
 // to Rows=2 cuts its live accumulators and weight packs enough for five blocks
@@ -912,27 +915,26 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     chain_trigger();
 }
 
-// The width-8 MLP gate/up pair at the full Rows=4 Tokens=8 prefill tile: one
-// launch scores the gate matrix and the up matrix serially, reusing one
-// 32-float accumulator set at the 128-register two-block budget. Pass one
+// The sequential two-pass MLP gate/up full tile (Rows=4): one launch scores
+// the gate matrix and the up matrix serially, reusing one accumulator set so
+// the width-2 instantiation fits the three-block (80-register) budget and the
+// width-8 instantiation the two-block (128-register) budget. Pass one
 // reduce-scatters the gate rows into a shared 32-row tile per token; pass two
 // reduces the up rows, applies up * silu(gate) against that tile, and stages
-// the 8x32 swiglu tile; two warps of eight-lane quantizer groups then write
-// the down input's secondary q8 workspace and scales using
-// quantize_q8_spread's tree. The unit order and reduce-scatter tree are the
-// single-matrix full tile's, so gate, up/swiglu and the q8 fill stay bitwise
-// with the separate dispatches. The route requires a full 32-row block grid,
-// so every lane owns a valid (row, token) value in both passes.
-__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
-    linear_q4_dp4a_gate_up_full8_kernel(
-        const std::uint8_t* __restrict__ gate_weight,
-        const std::uint8_t* __restrict__ up_weight,
-        const int8_t* __restrict__ xq, const float* __restrict__ xscale,
-        int out_dim, int in_dim, float* __restrict__ gate_y,
-        float* __restrict__ up_y, int8_t* __restrict__ q8_out,
-        float* __restrict__ q8_scales_out) {
-    chain_wait();
-    constexpr int kTokens = kTokensPerWarp;
+// the swiglu tile; eight-lane quantizer groups then write the down input's
+// secondary q8 workspace and scales using quantize_q8_spread's tree. The unit
+// order and reduce-scatter tree are the single-matrix full tile's, so gate,
+// up/swiglu and the q8 fill stay bitwise with the separate dispatches. The
+// route requires a full 32-row block grid, so every active lane owns a valid
+// (row, token) value in both passes.
+template <int Tokens>
+__device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
+    const std::uint8_t* __restrict__ gate_weight,
+    const std::uint8_t* __restrict__ up_weight, const int8_t* __restrict__ xq,
+    const float* __restrict__ xscale, int out_dim, int in_dim,
+    float* __restrict__ gate_y, float* __restrict__ up_y,
+    int8_t* __restrict__ q8_out, float* __restrict__ q8_scales_out) {
+    constexpr int kTokens = Tokens;
     constexpr int kRows = kRowsPerWarp;
     constexpr int kBlockRows = (kThreadsPerBlock / 32) * kRows;
     static_assert(kBlockRows == kQ8BlockValues,
@@ -990,8 +992,10 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
             accumulate_unit(unit_index);
         }
     };
+    constexpr int kValues = kRows * kTokens;
+    constexpr int kSlots = next_power_of_two(kValues);
     const auto reduce_tile = [&](const float (&sums)[kRows][kTokens]) {
-        float values[kRows * kTokens] = {};
+        float values[kSlots] = {};
 #pragma unroll
         for (int r = 0; r < kRows; ++r) {
 #pragma unroll
@@ -999,15 +1003,20 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
                 values[r + kRows * t] = sums[r][t];
             }
         }
-        warp_reduce_scatter_values<kRows * kTokens>(
-            values, static_cast<unsigned>(tile.lane));
+        warp_reduce_scatter_values<kSlots>(values,
+                                           static_cast<unsigned>(tile.lane));
         return values[0];
     };
     __shared__ __align__(16) float gate_tile[kTokens][kBlockRows];
     __shared__ __align__(16) float staged_values[kTokens][kQ8BlockValues];
     const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int local_row = tile.lane % kRows;
-    const int token_in_tile = tile.lane / kRows;
+    constexpr int kLaneStride = 32 / kSlots;
+    const int value = static_cast<int>(tile.lane) / kLaneStride;
+    const bool value_active =
+        (static_cast<int>(tile.lane) & (kLaneStride - 1)) == 0 &&
+        value < kValues;
+    const int local_row = value % kRows;
+    const int token_in_tile = value / kRows;
     const int block_row = warp * kRows + local_row;
 #pragma unroll 1
     for (int pass = 0; pass < 2; ++pass) {
@@ -1015,23 +1024,26 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
         float sums[kRows][kTokens] = {};
         accumulate_weight(weight, sums);
         if (pass == 0) {
-            gate_tile[token_in_tile][block_row] = reduce_tile(sums);
+            const float gate_total = reduce_tile(sums);
+            if (value_active) gate_tile[token_in_tile][block_row] = gate_total;
             __syncthreads();
         } else {
             const float up_total = reduce_tile(sums);
-            const float gate_total = gate_tile[token_in_tile][block_row];
-            const int row = tile.o + local_row;
-            if (row < out_dim) {
-                const std::size_t index =
-                    static_cast<std::size_t>(tile.first + token_in_tile) *
-                        out_dim +
-                    row;
-                if (gate_y != nullptr) gate_y[index] = gate_total;
-                const float swiglu = up_total * silu_value(gate_total);
-                if (q8_out != nullptr) {
-                    staged_values[token_in_tile][block_row] = swiglu;
-                } else {
-                    up_y[index] = swiglu;
+            if (value_active) {
+                const float gate_total = gate_tile[token_in_tile][block_row];
+                const int row = tile.o + local_row;
+                if (row < out_dim) {
+                    const std::size_t index =
+                        static_cast<std::size_t>(tile.first + token_in_tile) *
+                            out_dim +
+                        row;
+                    if (gate_y != nullptr) gate_y[index] = gate_total;
+                    const float swiglu = up_total * silu_value(gate_total);
+                    if (q8_out != nullptr) {
+                        staged_values[token_in_tile][block_row] = swiglu;
+                    } else {
+                        up_y[index] = swiglu;
+                    }
                 }
             }
         }
@@ -1039,9 +1051,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     if (q8_out != nullptr) {
         __syncthreads();
         constexpr int kUnitsPerQuantWarp = 32 / kQuantizeSpreadLanes;
-        constexpr int kQuantWarps = kTokens / kUnitsPerQuantWarp;
-        static_assert(kTokens % kUnitsPerQuantWarp == 0,
-                      "token tile splits evenly across quantizer warps");
+        constexpr int kQuantWarps =
+            (kTokens + kUnitsPerQuantWarp - 1) / kUnitsPerQuantWarp;
         if (warp < kQuantWarps) {
             const int group =
                 warp * kUnitsPerQuantWarp +
@@ -1082,6 +1093,35 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
             }
         }
     }
+}
+
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
+    linear_q4_dp4a_gate_up_full8_kernel(
+        const std::uint8_t* __restrict__ gate_weight,
+        const std::uint8_t* __restrict__ up_weight,
+        const int8_t* __restrict__ xq, const float* __restrict__ xscale,
+        int out_dim, int in_dim, float* __restrict__ gate_y,
+        float* __restrict__ up_y, int8_t* __restrict__ q8_out,
+        float* __restrict__ q8_scales_out) {
+    chain_wait();
+    linear_q4_dp4a_gate_up_sequential_body<kTokensPerWarp>(
+        gate_weight, up_weight, xq, xscale, out_dim, in_dim, gate_y, up_y,
+        q8_out, q8_scales_out);
+    chain_trigger();
+}
+
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpFull2)
+    linear_q4_dp4a_gate_up_full2_kernel(
+        const std::uint8_t* __restrict__ gate_weight,
+        const std::uint8_t* __restrict__ up_weight,
+        const int8_t* __restrict__ xq, const float* __restrict__ xscale,
+        int out_dim, int in_dim, float* __restrict__ gate_y,
+        float* __restrict__ up_y, int8_t* __restrict__ q8_out,
+        float* __restrict__ q8_scales_out) {
+    chain_wait();
+    linear_q4_dp4a_gate_up_sequential_body<2>(
+        gate_weight, up_weight, xq, xscale, out_dim, in_dim, gate_y, up_y,
+        q8_out, q8_scales_out);
     chain_trigger();
 }
 
@@ -1497,6 +1537,20 @@ void launch_q4_dp4a_gate_up_full8(const void* gate_weight, const void* up_weight
     launch_chain(true, kThreadsPerBlock,
         linear_q4_dp4a_gate_up_full8_kernel,
         tile_grid<kTokensPerWarp, kRowsPerWarp>(kTokensPerWarp, out_dim),
+        static_cast<const std::uint8_t*>(gate_weight),
+        static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
+        gate_y, up_y, q8_out, q8_scales_out);
+}
+
+// The width-2 sequential full-tile gate/up/q8 fusion at its three-block bound.
+void launch_q4_dp4a_gate_up_full2(const void* gate_weight, const void* up_weight,
+                                  const int8_t* xq, const float* xscale,
+                                  int out_dim, int in_dim, float* gate_y,
+                                  float* up_y, int8_t* q8_out,
+                                  float* q8_scales_out) {
+    launch_chain(true, kThreadsPerBlock,
+        linear_q4_dp4a_gate_up_full2_kernel,
+        tile_grid<2, kRowsPerWarp>(2, out_dim),
         static_cast<const std::uint8_t*>(gate_weight),
         static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
         gate_y, up_y, q8_out, q8_scales_out);
@@ -2711,6 +2765,40 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
         plan::note(plan::Arm::Default);
         return finish_launch();
     }
+    const bool emit_q8 =
+        up_q8 != nullptr &&
+        (down_type == kTypeQ4_0 || down_type == kTypeQ4_1) &&
+        out_dim % kQ8BlockValues == 0;
+    // The width-2 decode batch fuses the two Rows=4 Tokens=2 dp4a full-tile
+    // dispatches and the down-input quantizer into one sequential two-pass
+    // launch at a three-block bound (80 registers): pass one scores gate into
+    // the shared tile, pass two scores up and writes the swiglu q8 fill, so
+    // the down row skips quantize_q8_rows. Non-q8 width-2 calls keep the
+    // existing fused gate/up tile below.
+    if (seq == 2 && gate_type == kTypeQ4_0 && up_type == kTypeQ4_0 &&
+        in_dim % Q4_0Block::kSize == 0 && full_tile_rows(out_dim) > 1 &&
+        emit_q8 && prepared_is_live(prepared, seq, in_dim)) {
+        if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
+            return Status::Error;
+        }
+        if (!ensure_q8_secondary_workspace(static_cast<std::size_t>(seq) *
+                                           out_dim)) {
+            return Status::Error;
+        }
+        launch_q4_dp4a_gate_up_full2(
+            gate_weight, up_weight, q8_workspace.values, q8_workspace.scales,
+            out_dim, in_dim, gate_y, up_y, q8_secondary_workspace.values,
+            q8_secondary_workspace.scales);
+        if (cudaGetLastError() != cudaSuccess) return Status::Error;
+        up_q8->seq = seq;
+        up_q8->in_dim = out_dim;
+        up_q8->generation = advance_q8_secondary_generation();
+        up_q8->with_terms = false;
+        up_q8->secondary = true;
+        plan::note(plan::Arm::Default);
+        plan::note(plan::Arm::Default);
+        return finish_launch();
+    }
     // The multi-token decode widths (2..4) fuse the two Rows=4 dp4a tiles the
     // same way: one dual-matrix warp owns gate and up rows over the shared
     // activation tile, applies the SiluMul link in register, and skips the gate
@@ -2725,10 +2813,6 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
         // When the down row is a quantizing type and the block grid covers
         // whole 32-row q8 blocks, the epilogue also writes the down input's q8
         // fill into the secondary workspace and skips the f32 up store.
-        const bool emit_q8 =
-            up_q8 != nullptr &&
-            (down_type == kTypeQ4_0 || down_type == kTypeQ4_1) &&
-            out_dim % kQ8BlockValues == 0;
         if (emit_q8 &&
             !ensure_q8_secondary_workspace(static_cast<std::size_t>(seq) * out_dim)) {
             return Status::Error;
@@ -2757,10 +2841,6 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
     // row takes the secondary q8 handoff: pass one scores gate into the shared
     // tile, pass two scores up and writes the swiglu q8 fill, so the down row
     // skips quantize_q8_rows. Other width-8 calls keep the two dispatches.
-    const bool emit_q8 =
-        up_q8 != nullptr &&
-        (down_type == kTypeQ4_0 || down_type == kTypeQ4_1) &&
-        out_dim % kQ8BlockValues == 0;
     if (seq == kTokensPerWarp && gate_type == kTypeQ4_0 &&
         up_type == kTypeQ4_0 && in_dim % Q4_0Block::kSize == 0 &&
         full_tile_rows(out_dim) > 1 && emit_q8 &&
