@@ -1286,17 +1286,27 @@ __global__ void __launch_bounds__(
 // blocks per SM; decode tiles (Tokens=1) keep one row per warp, where the
 // kernel is weight-bandwidth bound and occupancy matters more than x reuse.
 // The one-token Q6_K tile rolls its unit loop to two iterations so it runs six
-// blocks per SM, while the other decode tails keep five blocks per SM. The
+// blocks per SM; the multi-token Q6_K widths relax one block of residency so
+// the packed decode_phase weight stream stays in registers: Tokens=4 runs four
+// blocks per SM (64-register cap) and Tokens=8 three (80-register cap), while
+// Tokens 2/3/5..7 and the other decode tails keep five blocks per SM. The
 // epilogue is a runtime value applied once per value by the lane that owns it
 // in the cooperative store, outside the accumulation loop. Register budget per
-// launch shape: full tiles take 4 blocks/SM, one-token Q6_K takes 6, other
-// tails keep 5, and row-tiled prefill tiles take 2.
+// launch shape: full tiles take 4 blocks/SM, one-token Q6_K takes 6, widths 4
+// and 8 Q6_K take 4 and 3, other tails keep 5, and row-tiled prefill tiles
+// take 2.
+constexpr int kBlocksPerSmQ6kWide = 3;
+
 template <typename Unit, int Tokens, int Rows>
 constexpr int warp_blocks_per_sm() {
     if constexpr (Rows > 1) return kBlocksPerSmRows;
+    if constexpr (std::is_same_v<Unit, Q6_KBlock>) {
+        if constexpr (Tokens == 1) return kBlocksPerSmQ4Decode;
+        if constexpr (Tokens == 4) return kBlocksPerSm;
+        if constexpr (Tokens == kTokensPerWarp) return kBlocksPerSmQ6kWide;
+        return kBlocksPerSmDecode;
+    }
     if constexpr (Tokens == kTokensPerWarp) return kBlocksPerSm;
-    if constexpr (std::is_same_v<Unit, Q6_KBlock> && Tokens == 1)
-        return kBlocksPerSmQ4Decode;
     return kBlocksPerSmDecode;
 }
 
