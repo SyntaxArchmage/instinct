@@ -1025,7 +1025,9 @@ __global__ void attention_batch_kernel(AttentionPointers pointers, int heads,
     chain_wait();
     const int sequence = static_cast<int>(blockIdx.z);
     const int warp = threadIdx.x >> 5;
-    const int h = static_cast<int>(blockIdx.x) * kMaxWarps + warp;
+    const int h = static_cast<int>(blockIdx.x) *
+                      (static_cast<int>(blockDim.x) >> 5) +
+                  warp;
     if (h >= heads) return;
     attend_head<Values>(pointers.q[sequence], pointers.k[sequence],
                         pointers.v[sequence], h, heads, kv_heads,
@@ -1362,12 +1364,14 @@ void launch_attention_rowwise(const float* q, const float* k, const float* v,
         q, k, v, q_len, kv_len, heads, kv_heads, out);
 }
 
-using AttentionBatchLauncher = void (*)(AttentionPointers, int, int, int, int);
+using AttentionBatchLauncher = void (*)(AttentionPointers, int, int, int);
 template <int Values>
 void launch_attention_batch(AttentionPointers pointers, int heads, int kv_heads,
-                            int blocks, int batch) {
-    launch_chain(true, dim3(kMaxBlockThreads), attention_batch_kernel<Values>,
-                 dim3(blocks, 1, batch), pointers, heads, kv_heads);
+                            int batch) {
+    // One warp per block spreads the grouped decode heads over one block per
+    // SM instead of packing eight warps onto each block's SM.
+    launch_chain(true, dim3(32), attention_batch_kernel<Values>,
+                 dim3(heads, 1, batch), pointers, heads, kv_heads);
 }
 
 constexpr AttentionLauncher kLaunchers[] = {
@@ -1771,8 +1775,7 @@ Status attention_batch(const float* const* q, const float* const* k,
         pointers.out[index] = out[index];
         pointers.kv_len[index] = kv_len[index];
     }
-    kBatchLaunchers[values - 1](pointers, heads, kv_heads,
-                                warp_block_count(heads), batch);
+    kBatchLaunchers[values - 1](pointers, heads, kv_heads, batch);
     return finish_launch();
 }
 
