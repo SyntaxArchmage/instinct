@@ -503,6 +503,76 @@ __device__ __forceinline__ void conv1d_l2_prefill_store(
         result.x * inv, result.y * inv, result.z * inv, result.w * inv};
 }
 
+// Batched decode-width fused prologue: the existing 64-thread two-head conv
+// batch block computes its one-token quad with the same leading-window tap walk
+// and silu, then each warp normalizes its own 128-channel head with the
+// prefill helper's exact l2_normalize_heads block_sum tree before the single
+// float4 store. Raw heads past `normalized` store unchanged. The block barrier
+// orders every ring read before the trailing row rewrite, exactly as the
+// separate conv batch kernel does.
+template <int Taps>
+__global__ void conv1d_quad_l2_batch_kernel(
+    const float* __restrict__ input, WindowPointers windows,
+    const float* __restrict__ kernel, int channels, float* __restrict__ out,
+    int normalized, float eps) {
+    chain_wait();
+    __shared__ __align__(16) float scratch[2][kConv1dL2HeadDim];
+    const int sequence = static_cast<int>(blockIdx.y);
+    const std::size_t row_base = static_cast<std::size_t>(sequence) * channels;
+    const float* row_input = input + row_base;
+    float* row_window = windows.window[sequence];
+    float* row_out = out + row_base;
+    const int past = windows.past[sequence];
+    const int thread = static_cast<int>(threadIdx.x);
+    const int warp = thread >> 5;
+    const int lane = thread & 31;
+    const int channel =
+        4 * static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int head_channel =
+        static_cast<int>(blockIdx.x) * kConv1dL2BatchChannelsPerBlock +
+        warp * kConv1dL2HeadDim;
+    float weight[4][Taps];
+    const float* taps = kernel + static_cast<std::size_t>(channel) * Taps;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int j = 0; j < Taps; ++j) {
+            weight[c][j] = taps[c * Taps + j];
+        }
+    }
+    float sums[4] = {};
+    // Token 0's leading taps read the pre-chunk ring rows, exactly as the
+    // non-staged single-token quad block does.
+    int tap = past % Taps + 1;
+    if (tap == Taps) tap = 0;
+#pragma unroll
+    for (int j = 0; j < Taps; ++j) {
+        const int index = 1 + j - Taps;
+        const float* row =
+            index >= 0
+                ? row_input + static_cast<std::size_t>(index) * channels
+                : row_window + static_cast<std::size_t>(tap) * channels;
+        const float4 values = *reinterpret_cast<const float4*>(row + channel);
+        const float quad[4] = {values.x, values.y, values.z, values.w};
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            sums[c] += weight[c][j] * quad[c];
+        }
+        if (++tap == Taps) tap = 0;
+    }
+    const float4 result = {silu_value(sums[0]), silu_value(sums[1]),
+                           silu_value(sums[2]), silu_value(sums[3])};
+    conv1d_l2_prefill_store(result, scratch[warp], lane,
+                            head_channel < normalized, eps,
+                            row_out + channel);
+    __syncthreads();
+    const int ring_row = past % Taps;
+    *reinterpret_cast<float4*>(
+        row_window + static_cast<std::size_t>(ring_row) * channels + channel) =
+        *reinterpret_cast<const float4*>(row_input + channel);
+    chain_trigger();
+}
+
 template <int Taps>
 __global__ void conv1d_quad_l2_prefill_kernel(
     const float* __restrict__ input, float* __restrict__ window,
@@ -829,6 +899,40 @@ Status conv1d_silu_batch(const float* input, float* const* windows,
                           sequences),
                      input, pointers, kernel, tokens, channels, kernel_size, out);
     }
+    return finish_launch();
+}
+
+Status conv1d_silu_l2_batch(const float* input, float* const* windows,
+                            const float* kernel, int tokens, int channels,
+                            int kernel_size, const int* pasts, int batch,
+                            float* out, int groups, int dim, float eps) {
+    if (input == nullptr || windows == nullptr || kernel == nullptr ||
+        pasts == nullptr || out == nullptr || tokens <= 0 || channels <= 0 ||
+        kernel_size <= 0 || batch <= 0 || batch > kBatchKernelMax) {
+        return Status::Error;
+    }
+    if (!conv1d_silu_l2_batch_supported(tokens, channels, kernel_size, groups,
+                                        dim)) {
+        return Status::Unsupported;
+    }
+    WindowPointers pointers{};
+    for (int index = 0; index < batch; ++index) {
+        pointers.window[index] = windows[index];
+        pointers.past[index] = pasts[index];
+    }
+    const int normalized = groups * dim;
+    const unsigned sequences = static_cast<unsigned>(batch);
+    const bool quad = dispatch_conv1d_quad(
+        [&](auto taps) {
+            launch_chain(true, dim3(kConvChannelLanes),
+                         conv1d_quad_l2_batch_kernel<decltype(taps)::value>,
+                         dim3(static_cast<unsigned>(
+                                  channels / kConv1dL2BatchChannelsPerBlock),
+                              sequences),
+                         input, pointers, kernel, channels, out, normalized, eps);
+        },
+        channels, kernel_size);
+    if (!quad) return Status::Unsupported;
     return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

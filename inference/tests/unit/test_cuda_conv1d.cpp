@@ -1,6 +1,7 @@
 #include "kernel/cuda/conv1d.h"
 
 #include "cuda_fixture.h"
+#include "kernel/cuda/batch_limits.h"
 #include "kernel/cuda/l2_normalize.h"
 #include "kernel/ops.h"
 
@@ -265,6 +266,165 @@ void check_fused() {
           Status::Unsupported);
 }
 
+// The batched fused entry must be the conv1d_silu_batch + l2_normalize_heads
+// pair's exact drop-in at one-token rows: each 64-thread block covers two
+// 128-channel heads, each warp normalizes its own head with the 128-thread
+// l2_normalize_heads reduction order, and the ring rows match bit for bit.
+void check_fused_batch_case(int batch, int channels, int kernel_size, int groups,
+                            int dim, const std::vector<int>& pasts,
+                            const char* name) {
+    constexpr float kEps = 1e-6f;
+    CHECK(static_cast<int>(pasts.size()) == batch);
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
+        1, channels, kernel_size, groups, dim));
+    const std::size_t value_count =
+        static_cast<std::size_t>(batch) * channels;
+    const std::size_t window_count = static_cast<std::size_t>(batch) *
+                                     kernel_size * channels;
+    const std::size_t kernel_count =
+        static_cast<std::size_t>(channels) * kernel_size;
+    const std::vector<float> input =
+        instinct::test::pattern(value_count, 3, 5, 17);
+    const std::vector<float> window =
+        instinct::test::pattern(window_count, 7, 2, 19);
+    const std::vector<float> kernel =
+        instinct::test::pattern(kernel_count, 5, 9, 23);
+
+    instinct::test::DeviceBuffer device_input;
+    instinct::test::DeviceBuffer device_kernel;
+    instinct::test::DeviceBuffer pair_windows;
+    instinct::test::DeviceBuffer fused_windows;
+    instinct::test::DeviceBuffer pair_out;
+    instinct::test::DeviceBuffer fused_out;
+    const std::size_t value_bytes = value_count * sizeof(float);
+    const std::size_t window_bytes = window_count * sizeof(float);
+    CHECK(device_input.allocate(value_bytes));
+    CHECK(device_kernel.allocate(kernel_count * sizeof(float)));
+    CHECK(pair_windows.allocate(window_bytes));
+    CHECK(fused_windows.allocate(window_bytes));
+    CHECK(pair_out.allocate(value_bytes));
+    CHECK(fused_out.allocate(value_bytes));
+    CHECK(device_input.upload(input.data(), value_bytes));
+    CHECK(device_kernel.upload(kernel.data(), kernel_count * sizeof(float)));
+    CHECK(pair_windows.upload(window.data(), window_bytes));
+    CHECK(fused_windows.upload(window.data(), window_bytes));
+    const auto* input_ptr = static_cast<const float*>(device_input.data());
+    const auto* kernel_ptr = static_cast<const float*>(device_kernel.data());
+    float* pair_window_base = static_cast<float*>(pair_windows.data());
+    float* fused_window_base = static_cast<float*>(fused_windows.data());
+    float* pair_out_ptr = static_cast<float*>(pair_out.data());
+    float* fused_out_ptr = static_cast<float*>(fused_out.data());
+    const std::size_t per_window =
+        static_cast<std::size_t>(kernel_size) * channels;
+    std::vector<float*> pair_ptrs(batch);
+    std::vector<float*> fused_ptrs(batch);
+    for (int b = 0; b < batch; ++b) {
+        pair_ptrs[b] = pair_window_base + b * per_window;
+        fused_ptrs[b] = fused_window_base + b * per_window;
+    }
+    using instinct::kernel::cuda::Status;
+    CHECK(instinct::kernel::cuda::conv1d_silu_batch(
+              input_ptr, pair_ptrs.data(), kernel_ptr, 1, channels, kernel_size,
+              pasts.data(), batch, pair_out_ptr) == Status::Ok);
+    CHECK(instinct::kernel::cuda::l2_normalize_heads(
+              pair_out_ptr, batch, groups, dim, channels, kEps) == Status::Ok);
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch(
+              input_ptr, fused_ptrs.data(), kernel_ptr, 1, channels, kernel_size,
+              pasts.data(), batch, fused_out_ptr, groups, dim, kEps) ==
+          Status::Ok);
+
+    std::vector<float> expected(value_count);
+    std::vector<float> actual(value_count);
+    std::vector<float> expected_window(window_count);
+    std::vector<float> actual_window(window_count);
+    CHECK(pair_out.download(expected.data(), value_bytes));
+    CHECK(fused_out.download(actual.data(), value_bytes));
+    CHECK(pair_windows.download(expected_window.data(), window_bytes));
+    CHECK(fused_windows.download(actual_window.data(), window_bytes));
+    expect_bitwise(actual, expected, name);
+    expect_bitwise(actual_window, expected_window,
+                   (std::string(name) + " window").c_str());
+}
+
+void check_fused_batch() {
+    // Deployed batch-4 decode geometry: 10240 channels, 4 taps, 32 Q/K head
+    // rows of 128 values, all four sequences with different (wrapped) pasts.
+    check_fused_batch_case(4, 10240, 4, 32, 128, {0, 3, 1, 2},
+                           "cuda conv1d_silu_l2_batch deployed");
+    // The other tap counts, all-heads and partial normalized-head counts, and
+    // batch sizes 1..3 pin the per-sequence ring and warp head mapping.
+    check_fused_batch_case(1, 512, 2, 4, 128, {1},
+                           "cuda conv1d_silu_l2_batch two taps");
+    check_fused_batch_case(3, 1024, 3, 3, 128, {0, 2, 4},
+                           "cuda conv1d_silu_l2_batch three taps partial");
+    check_fused_batch_case(2, 1024, 4, 3, 128, {1, 5},
+                           "cuda conv1d_silu_l2_batch four taps partial");
+
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
+        1, 10240, 4, 32, 128));
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch_supported(1, 512, 2, 4,
+                                                                 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
+        2, 10240, 4, 32, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
+        1, 10240, 4, 32, 64));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
+        1, 10240, 4, 32, 256));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
+        1, 10240, 5, 32, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
+        1, 10240, 1, 32, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
+        1, 1000, 4, 6, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
+        1, 10240, 4, 0, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
+        1, 10240, 4, 81, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
+        1, 0, 4, 32, 128));
+    CHECK(!instinct::kernel::cuda::conv1d_silu_l2_batch_supported(
+        1, 128, 4, 1, 128));
+
+    using instinct::kernel::cuda::Status;
+    instinct::test::DeviceBuffer scratch;
+    CHECK(scratch.allocate(10240 * sizeof(float)));
+    const auto* ptr = static_cast<const float*>(scratch.data());
+    float* out = static_cast<float*>(scratch.data());
+    float* windows[1] = {out};
+    const int pasts[1] = {0};
+    const auto expect_error = [&](const float* input, float* const* win,
+                                  const float* kernel, int tokens, int channels,
+                                  int kernel_size, const int* past, int batch,
+                                  float* result, int groups, int dim) {
+        CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch(
+                  input, win, kernel, tokens, channels, kernel_size, past, batch,
+                  result, groups, dim, 1e-6f) == Status::Error);
+    };
+    expect_error(nullptr, windows, ptr, 1, 10240, 4, pasts, 1, out, 32, 128);
+    expect_error(ptr, nullptr, ptr, 1, 10240, 4, pasts, 1, out, 32, 128);
+    expect_error(ptr, windows, nullptr, 1, 10240, 4, pasts, 1, out, 32, 128);
+    expect_error(ptr, windows, ptr, 1, 10240, 4, nullptr, 1, out, 32, 128);
+    expect_error(ptr, windows, ptr, 1, 10240, 4, pasts, 1, nullptr, 32, 128);
+    expect_error(ptr, windows, ptr, 0, 10240, 4, pasts, 1, out, 32, 128);
+    expect_error(ptr, windows, ptr, 1, 0, 4, pasts, 1, out, 32, 128);
+    expect_error(ptr, windows, ptr, 1, 10240, 0, pasts, 1, out, 32, 128);
+    expect_error(ptr, windows, ptr, 1, 10240, 4, pasts, 0, out, 32, 128);
+    expect_error(ptr, windows, ptr, 1, 10240, 4, pasts,
+                 instinct::kernel::cuda::kBatchKernelMax + 1, out, 32, 128);
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch(
+              ptr, windows, ptr, 2, 10240, 4, pasts, 1, out, 32, 128, 1e-6f) ==
+          Status::Unsupported);
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch(
+              ptr, windows, ptr, 1, 128, 4, pasts, 1, out, 1, 128, 1e-6f) ==
+          Status::Unsupported);
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch(
+              ptr, windows, ptr, 1, 10240, 5, pasts, 1, out, 32, 128, 1e-6f) ==
+          Status::Unsupported);
+    CHECK(instinct::kernel::cuda::conv1d_silu_l2_batch(
+              ptr, windows, ptr, 1, 10240, 4, pasts, 1, out, 32, 64, 1e-6f) ==
+          Status::Unsupported);
+}
+
 void check_conv1d() {
     check_case(3, 10, 4, 2, false, "cuda conv1d wrapped ring");
     check_case(3, 10, 4, 2, true, "cuda conv1d_silu wrapped ring");
@@ -272,6 +432,7 @@ void check_conv1d() {
     check_case(130, 200, 4, 3, true, "cuda conv1d token-parallel strides");
     check_case(1, 7, 2, 0, false, "cuda conv1d single row");
     check_fused();
+    check_fused_batch();
 
     instinct::test::DeviceBuffer device;
     CHECK(device.allocate(64 * sizeof(float)));

@@ -336,14 +336,27 @@ kc::Status gdn_core_batch(const Config& config, const DeviceGdnWeights& weights,
         past_values[index] = pasts[index];
     }
     // One conv grid and one scan grid cover every sequence; the conv ring and
-    // recurrent state pointers are per sequence.
-    kc::Status status = kc::conv1d_silu_batch(
-        qkv, windows, static_cast<const float*>(weights.conv1d.data()), 1,
-        dims.conv_channels, dims.conv_kernel, past_values, batch, convolved);
-    if (status == kc::Status::Ok) {
-        status = kc::l2_normalize_heads(convolved, batch, 2 * dims.n_k_heads,
-                                        dims.head_k_dim, dims.conv_channels,
-                                        config.rms_epsilon);
+    // recurrent state pointers are per sequence. On the deployed batched decode
+    // shape the conv and Q/K head l2 normalization fuse into one launch; every
+    // other shape keeps the two kernels.
+    const int qk_heads = 2 * dims.n_k_heads;
+    kc::Status status;
+    if (kc::conv1d_silu_l2_batch_supported(1, dims.conv_channels,
+                                           dims.conv_kernel, qk_heads,
+                                           dims.head_k_dim)) {
+        status = kc::conv1d_silu_l2_batch(
+            qkv, windows, static_cast<const float*>(weights.conv1d.data()), 1,
+            dims.conv_channels, dims.conv_kernel, past_values, batch, convolved,
+            qk_heads, dims.head_k_dim, config.rms_epsilon);
+    } else {
+        status = kc::conv1d_silu_batch(
+            qkv, windows, static_cast<const float*>(weights.conv1d.data()), 1,
+            dims.conv_channels, dims.conv_kernel, past_values, batch, convolved);
+        if (status == kc::Status::Ok) {
+            status = kc::l2_normalize_heads(convolved, batch, qk_heads,
+                                            dims.head_k_dim, dims.conv_channels,
+                                            config.rms_epsilon);
+        }
     }
     if (status == kc::Status::Ok) {
         status = kc::gdn_scan_batch(
