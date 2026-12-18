@@ -67,10 +67,38 @@ __device__ __forceinline__ void load_state_cells(float (&cells)[kCachedCells],
     }
 }
 
-// Cached pass 1: load the key values and accumulate the dot product. A
-// non-resident scan also loads the cells here; a resident scan (serial
-// prefill) keeps them in registers across tokens.
-template <bool kResident>
+// Non-resident cached pass 1: load the cells and accumulate the dot product on
+// the fly, re-reading the key row in pass 2 instead of caching a 32-register key
+// slice. Keeps the same i=0..kCachedCells accumulation order as load_cells.
+__device__ __forceinline__ float load_cells_reload(
+    float (&cells)[kCachedCells], const float* state, const float* key,
+    int value_dim) {
+    float partial = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kCachedCells; ++i) {
+        cells[i] = state[static_cast<std::size_t>(i) * value_dim];
+        partial += cells[i] * key[i];
+    }
+    return partial;
+}
+
+// Non-resident cached pass 2: re-read each key value, update and write back the
+// cell at once, and accumulate the output with the same order as update_cells.
+__device__ __forceinline__ float update_cells_reload(
+    float (&cells)[kCachedCells], float* state, const float* key,
+    const float* query, int value_dim, float decay, float scratch) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kCachedCells; ++i) {
+        const float cell = delta_cell(cells[i], key[i], decay, scratch);
+        state[static_cast<std::size_t>(i) * value_dim] = cell;
+        sum += cell * query[i];
+    }
+    return sum;
+}
+
+// Resident cached pass 1: load the key values and accumulate the dot product.
+// The resident scan (serial prefill) keeps its cells in registers across tokens.
 __device__ __forceinline__ float load_cells(float (&cells)[kCachedCells],
                                             float (&keys)[kCachedCells],
                                             const float* state, const float* key,
@@ -78,19 +106,15 @@ __device__ __forceinline__ float load_cells(float (&cells)[kCachedCells],
     float partial = 0.0f;
 #pragma unroll
     for (int i = 0; i < kCachedCells; ++i) {
-        if constexpr (!kResident) {
-            cells[i] = state[static_cast<std::size_t>(i) * value_dim];
-        }
         keys[i] = key[i];
         partial += cells[i] * keys[i];
     }
     return partial;
 }
 
-// Cached pass 2: rescale each cell and accumulate the output. A non-resident
-// scan writes the cell back at once; a resident scan keeps it for the next
-// token and writes the whole slice once after its token loop.
-template <bool kResident>
+// Resident cached pass 2: rescale each cell and accumulate the output. The
+// resident scan keeps the cell for the next token and writes the whole slice
+// once after its token loop.
 __device__ __forceinline__ float update_cells(float (&cells)[kCachedCells],
                                               const float (&keys)[kCachedCells],
                                               float* state, const float* query,
@@ -100,11 +124,7 @@ __device__ __forceinline__ float update_cells(float (&cells)[kCachedCells],
 #pragma unroll
     for (int i = 0; i < kCachedCells; ++i) {
         const float cell = delta_cell(cells[i], keys[i], decay, scratch);
-        if constexpr (kResident) {
-            cells[i] = cell;
-        } else {
-            state[static_cast<std::size_t>(i) * value_dim] = cell;
-        }
+        cells[i] = cell;
         sum += cell * query[i];
     }
     return sum;
@@ -545,7 +565,7 @@ __device__ __forceinline__ void scan_head(
         column_state + static_cast<std::size_t>(begin) * value_dim;
     const float scale = 1.0f / sqrtf(static_cast<float>(key_dim));
     float cells[kCachedCells];
-    float keys[kCachedCells];
+    float keys[kResident ? kCachedCells : 1];
     if constexpr (kResident) {
         if (cached) load_state_cells(cells, state_begin, value_dim);
     }
@@ -579,8 +599,13 @@ __device__ __forceinline__ void scan_head(
         const float* k_head = k + qk_offset;
         float partial = 0.0f;
         if (cached) {
-            partial = load_cells<kResident>(cells, keys, state_begin,
-                                            k_head + begin, value_dim);
+            if constexpr (kResident) {
+                partial = load_cells(cells, keys, state_begin, k_head + begin,
+                                     value_dim);
+            } else {
+                partial = load_cells_reload(cells, state_begin, k_head + begin,
+                                            value_dim);
+            }
         } else if (valid) {
             for (int i = begin; i < end; ++i) {
                 partial += column_state[static_cast<std::size_t>(i) * value_dim] *
@@ -598,9 +623,14 @@ __device__ __forceinline__ void scan_head(
         }
         float sum = 0.0f;
         if (cached) {
-            sum = update_cells<kResident>(cells, keys, state_begin,
+            if constexpr (kResident) {
+                sum = update_cells(cells, keys, state_begin, q_head + begin,
+                                   value_dim, decay, scratch);
+            } else {
+                sum = update_cells_reload(cells, state_begin, k_head + begin,
                                           q_head + begin, value_dim, decay,
                                           scratch);
+            }
         } else if (valid) {
             for (int i = begin; i < end; ++i) {
                 const std::size_t index = static_cast<std::size_t>(i) * value_dim;
@@ -659,8 +689,8 @@ struct StatePointers {
 };
 
 // One block per (head, 32-column group, sequence); the launch bound keeps a
-// later register bump from silently dropping three CTAs per SM to two.
-__global__ void __launch_bounds__(kBlockThreads, 3) gdn_scan_batch_kernel(
+// later register bump from silently dropping four CTAs per SM to three.
+__global__ void __launch_bounds__(kBlockThreads, 4) gdn_scan_batch_kernel(
     const __grid_constant__ StatePointers states, const float* __restrict__ q,
     const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ gate, const float* __restrict__ beta, int tokens,

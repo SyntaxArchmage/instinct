@@ -320,12 +320,147 @@ void check_chunked_reference() {
     instinct::test::expect_close(chunk_out, ref_out, "chunked wy out", 2e-5, 2e-5);
 }
 
+// One-token grouped decode scan must be the serial scan's bitwise drop-in for
+// every sequence: the key-reload non-resident path keeps the same per-cell
+// update order, and the full/partial column groups and grouped key heads keep
+// the same state/out values as gdn_scan(tokens = 1).
+void check_scan_batch_case(int batch, int heads, int key_heads, int key_dim,
+                           int value_dim, const char* name) {
+    const std::size_t state_values =
+        static_cast<std::size_t>(batch) * heads * key_dim * value_dim;
+    const std::size_t qk_row = static_cast<std::size_t>(key_heads) * key_dim;
+    const std::size_t v_row = static_cast<std::size_t>(heads) * value_dim;
+    const std::size_t scalar_row = static_cast<std::size_t>(heads);
+    const std::vector<float> initial_state =
+        instinct::test::pattern(state_values, 5, 7, 13);
+    const std::vector<float> q =
+        instinct::test::pattern(static_cast<std::size_t>(batch) * qk_row, 3, 1,
+                                11);
+    const std::vector<float> k =
+        instinct::test::pattern(static_cast<std::size_t>(batch) * qk_row, 7, 5,
+                                17);
+    const std::vector<float> v =
+        instinct::test::pattern(static_cast<std::size_t>(batch) * v_row, 2, 9,
+                                19);
+    const std::vector<float> gate =
+        instinct::test::pattern(static_cast<std::size_t>(batch) * scalar_row, 1,
+                                3, 7);
+    const std::vector<float> beta =
+        instinct::test::pattern(static_cast<std::size_t>(batch) * scalar_row, 3,
+                                2, 5);
+    const std::size_t sequence_state = state_values / batch;
+    const std::size_t state_bytes = sequence_state * sizeof(float);
+    const std::size_t out_bytes = static_cast<std::size_t>(batch) * v_row *
+                                  sizeof(float);
+    const std::size_t row_bytes = v_row * sizeof(float);
+
+    instinct::test::DeviceBuffer device_q;
+    instinct::test::DeviceBuffer device_k;
+    instinct::test::DeviceBuffer device_v;
+    instinct::test::DeviceBuffer device_gate;
+    instinct::test::DeviceBuffer device_beta;
+    instinct::test::DeviceBuffer device_out;
+    instinct::test::DeviceBuffer device_batch_state[batch];
+    instinct::test::DeviceBuffer device_serial_state;
+    instinct::test::DeviceBuffer device_serial_out;
+    CHECK(device_q.allocate(q.size() * sizeof(float)));
+    CHECK(device_k.allocate(k.size() * sizeof(float)));
+    CHECK(device_v.allocate(v.size() * sizeof(float)));
+    CHECK(device_gate.allocate(gate.size() * sizeof(float)));
+    CHECK(device_beta.allocate(beta.size() * sizeof(float)));
+    CHECK(device_out.allocate(out_bytes));
+    CHECK(device_serial_state.allocate(v_row * key_dim * sizeof(float)));
+    CHECK(device_serial_out.allocate(row_bytes));
+    CHECK(device_q.upload(q.data(), q.size() * sizeof(float)));
+    CHECK(device_k.upload(k.data(), k.size() * sizeof(float)));
+    CHECK(device_v.upload(v.data(), v.size() * sizeof(float)));
+    CHECK(device_gate.upload(gate.data(), gate.size() * sizeof(float)));
+    CHECK(device_beta.upload(beta.data(), beta.size() * sizeof(float)));
+    float* state_ptrs[batch];
+    for (int index = 0; index < batch; ++index) {
+        CHECK(device_batch_state[index].allocate(state_bytes));
+        CHECK(device_batch_state[index].upload(
+            initial_state.data() + static_cast<std::size_t>(index) *
+                                       sequence_state,
+            state_bytes));
+        state_ptrs[index] =
+            static_cast<float*>(device_batch_state[index].data());
+    }
+    const auto* q_ptr = static_cast<const float*>(device_q.data());
+    const auto* k_ptr = static_cast<const float*>(device_k.data());
+    const auto* v_ptr = static_cast<const float*>(device_v.data());
+    const auto* gate_ptr = static_cast<const float*>(device_gate.data());
+    const auto* beta_ptr = static_cast<const float*>(device_beta.data());
+    auto* batch_out = static_cast<float*>(device_out.data());
+    CHECK(instinct::kernel::cuda::gdn_scan_batch(
+              state_ptrs, q_ptr, k_ptr, v_ptr, gate_ptr, beta_ptr, batch, 1,
+              heads, key_heads, key_dim, value_dim, key_heads * key_dim,
+              heads * value_dim, heads * value_dim, batch_out) ==
+          instinct::kernel::cuda::Status::Ok);
+
+    std::vector<float> expected_state(sequence_state);
+    std::vector<float> expected_out(v_row);
+    std::vector<float> batch_out_values(
+        static_cast<std::size_t>(batch) * v_row);
+    CHECK(device_out.download(batch_out_values.data(), out_bytes));
+    for (int index = 0; index < batch; ++index) {
+        const std::size_t state_offset =
+            static_cast<std::size_t>(index) * sequence_state;
+        CHECK(device_serial_state.upload(initial_state.data() + state_offset,
+                                         sequence_state * sizeof(float)));
+        const std::size_t qk_offset = static_cast<std::size_t>(index) * qk_row;
+        const std::size_t v_offset = static_cast<std::size_t>(index) * v_row;
+        const std::size_t scalar_offset =
+            static_cast<std::size_t>(index) * scalar_row;
+        CHECK(instinct::kernel::cuda::gdn_scan(
+                  static_cast<float*>(device_serial_state.data()),
+                  q_ptr + qk_offset, k_ptr + qk_offset, v_ptr + v_offset,
+                  gate_ptr + scalar_offset, beta_ptr + scalar_offset, 1, heads,
+                  key_heads, key_dim, value_dim, key_heads * key_dim,
+                  heads * value_dim, heads * value_dim,
+                  static_cast<float*>(device_serial_out.data())) ==
+              instinct::kernel::cuda::Status::Ok);
+        CHECK(device_serial_state.download(expected_state.data(),
+                                           sequence_state * sizeof(float)));
+        CHECK(device_serial_out.download(expected_out.data(), row_bytes));
+        std::vector<float> actual_state(sequence_state);
+        std::vector<float> actual_out(v_row);
+        CHECK(device_batch_state[index].download(actual_state.data(),
+                                                 sequence_state * sizeof(float)));
+        for (std::size_t i = 0; i < v_row; ++i) {
+            actual_out[i] = batch_out_values[v_offset + i];
+        }
+        std::size_t state_bad = 0;
+        for (std::size_t i = 0; i < sequence_state; ++i) {
+            if (actual_state[i] != expected_state[i]) ++state_bad;
+        }
+        std::size_t out_bad = 0;
+        for (std::size_t i = 0; i < v_row; ++i) {
+            if (actual_out[i] != expected_out[i]) ++out_bad;
+        }
+        if (state_bad != 0 || out_bad != 0) {
+            std::printf("%s sequence %d bitwise mismatch: state=%zu out=%zu\n",
+                        name, index, state_bad, out_bad);
+        }
+        CHECK(state_bad == 0);
+        CHECK(out_bad == 0);
+    }
+}
+
 void check_gdn_step() {
     check_case(2, 2, 4, 8, "cuda gdn_step partial block");
     check_case(6, 2, 4, 8, "cuda gdn_step grouped key heads");
     check_case(2, 2, 2, 512, "cuda gdn_step value_dim cap");
     check_case(2, 2, 8, 100, "cuda gdn_step partial column group");
     check_case(48, 16, 128, 128, "cuda gdn_step 27B shape");
+    for (int batch : {1, 2, 3, 4, 8}) {
+        check_scan_batch_case(batch, 48, 16, 128, 128,
+                              "cuda gdn_scan_batch 27B shape");
+    }
+    check_scan_batch_case(4, 4, 2, 128, 100,
+                          "cuda gdn_scan_batch partial column group");
+    check_scan_batch_case(4, 6, 2, 4, 8,
+                          "cuda gdn_scan_batch grouped key heads");
 
     // Token matrix: 2 and 8 are pure pairs, 3/5/7 exercise the odd tail the
     // chunked path hands to its serial step (and the pair/tail interleaving).
