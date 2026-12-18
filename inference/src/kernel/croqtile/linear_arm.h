@@ -22,15 +22,16 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
 // The fused MLP gate/up pair: gate_y = gate_weight * x and
 // up_y = (up_weight * x) * silu(gate_y), bitwise with the two linear_arm
 // calls. One activation staging and one paired combine replace the two calls'
-// staging and the up combine's re-read of the gate output. Only the plan's
-// exact Q4_0 17408x5120 b3 route fuses at seq 128; anything else returns
-// Unsupported so the caller falls back to the two bitwise calls. `gate_y` may
-// be null (the fused route then skips the gate store); `swiglu` optionally
-// receives the f16 swiglu tile the down row can consume as a prepared
-// activation; `prepared_f16` optionally names a caller-owned f16 tile of x,
-// which replaces the staging pass; `skip_up` drops the f32 up store when that
-// down row will consume the tile instead (the caller resolves it from the down
-// key).
+// staging and the up combine's re-read of the gate output. The Q4_0
+// 17408x5120 b3 route fuses at the 128-token tile and every 32-multiple
+// partial prefill chunk; anything else returns Unsupported so the caller falls
+// back to the two bitwise calls. `gate_y` may be null (the fused route then
+// skips the gate store); `swiglu` optionally receives the f16 swiglu tile the
+// down row can consume as a prepared activation; `prepared_f16` optionally
+// names a caller-owned f16 tile of x, which replaces the staging pass at the
+// full tile while partial chunks always stage the padded 128-row tile;
+// `skip_up` drops the f32 up store when that down row will consume the tile
+// instead (the caller resolves it from the down key).
 cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
                             std::int32_t gate_type, std::int32_t up_type,
                             const float* x, int seq, int out_dim, int in_dim,

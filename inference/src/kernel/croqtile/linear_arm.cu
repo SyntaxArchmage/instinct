@@ -590,14 +590,19 @@ __global__ void combine_epilogue_float4_kernel(const Partial* partials,
 // to its data tensor, so both f32 outputs are bitwise with the two single-row
 // combines. `Partial` is __half on the gate/up f16-partials route (both sets
 // share it); `gate_dst` and `f16_dst` may be null (a caller that only wants the
-// f16 handoff passes no gate buffer). Full 32x32 tiles only; the fused route is
-// 128x17408.
+// f16 handoff passes no gate buffer). `quantize_f16` rounds the swiglu tile
+// through the same 32-value q8 scale tree as f32_to_f16_kernel: a partial
+// prefill chunk's separate down arm would stage the f32 up rows through that
+// pass, so the direct tile must match it bitwise for chunked-prefill parity;
+// the full 128-token tile keeps its existing raw f16 handoff. Full 32x32 tiles
+// only; the fused route covers 32-multiple seq chunks up to 128 x 17408.
 template <typename Partial>
 __global__ void combine_gate_up_float4_kernel(const Partial* gate_partials,
                                               const Partial* up_partials,
                                               float* gate_dst, float* up_dst,
                                               __half* f16_dst, int rows,
-                                              int partial_stride, int splits) {
+                                              int partial_stride, int splits,
+                                              bool quantize_f16) {
     cuda::chain_wait();
     __shared__ float gate_tile[32][33];
     __shared__ float up_tile[32][33];
@@ -654,9 +659,32 @@ __global__ void combine_gate_up_float4_kernel(const Partial* gate_partials,
     if (f16_dst != nullptr) {
         // The down row's act tile is [token, out] f16; the four lanes are one
         // 8-byte store (index is a multiple of four).
-        alignas(8) __half staged[4] = {
-            __float2half(up_result.x), __float2half(up_result.y),
-            __float2half(up_result.z), __float2half(up_result.w)};
+        alignas(8) __half staged[4];
+        if (quantize_f16) {
+            // One 32-column block is the eight lanes of this token row; the
+            // max, scale and per-value expression match f32_to_f16_kernel, so
+            // the tile is bitwise with staging the f32 up rows through it.
+            float max_abs = fmaxf(
+                0.0f, fmaxf(fmaxf(fabsf(up_result.x), fabsf(up_result.y)),
+                            fmaxf(fabsf(up_result.z), fabsf(up_result.w))));
+            max_abs =
+                fmaxf(max_abs, __shfl_xor_sync(0xFFFFFFFFu, max_abs, 1));
+            max_abs =
+                fmaxf(max_abs, __shfl_xor_sync(0xFFFFFFFFu, max_abs, 2));
+            max_abs =
+                fmaxf(max_abs, __shfl_xor_sync(0xFFFFFFFFu, max_abs, 4));
+            const float scale = cuda::q8_scale(max_abs);
+            const float inv = cuda::q8_inv_scale(scale);
+            staged[0] = quantize_to_half(up_result.x, scale, inv);
+            staged[1] = quantize_to_half(up_result.y, scale, inv);
+            staged[2] = quantize_to_half(up_result.z, scale, inv);
+            staged[3] = quantize_to_half(up_result.w, scale, inv);
+        } else {
+            staged[0] = __float2half(up_result.x);
+            staged[1] = __float2half(up_result.y);
+            staged[2] = __float2half(up_result.z);
+            staged[3] = __float2half(up_result.w);
+        }
         *reinterpret_cast<uint2*>(f16_dst + index) =
             *reinterpret_cast<const uint2*>(staged);
     }
@@ -1464,14 +1492,17 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
         up_y == nullptr || seq <= 0 || out_dim <= 0 || in_dim <= 0) {
         return cuda::Status::Error;
     }
-    // The fused route is the plan's exact gate/up shape: Q4_0 weights,
-    // 17408x5120 at the 128-token tile, where both rows run the bounded 2-way
-    // split. Anything else stays with the caller's two calls.
+    // The fused route is the plan's gate/up shape: Q4_0 weights, 17408x5120
+    // at the 128-token tile or any 32-multiple partial prefill chunk, where
+    // both rows run the bounded 2-way split over the padded 128-row activation
+    // and the paired combine reads only the first seq token tiles. Anything
+    // else stays with the caller's two calls.
     if (gate_type != instinct::kernel::kTypeQ4_0 ||
         up_type != instinct::kernel::kTypeQ4_0) {
         return cuda::Status::Unsupported;
     }
-    if (seq != kSplitSeq || in_dim != 5120 || out_dim != 17408) {
+    if (seq <= 0 || seq > kSplitSeq || seq % 32 != 0 || in_dim != 5120 ||
+        out_dim != 17408) {
         return cuda::Status::Unsupported;
     }
     if (!wgmma_device()) return cuda::Status::Unsupported;
@@ -1497,17 +1528,19 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     }
 
     // gate and up share the prepared activation: consume the caller-owned f16
-    // tile when one is live, otherwise stage once, and run both bounded 2-way
-    // f16-partials kernels in one packed grid before the paired combine. The
-    // grid's y dimension selects the matrix (weight view and partials), so the
-    // 272 output blocks x 2 splits of both matrices form a single 1088-block
-    // launch instead of two 544-block ones that each end in a half-empty wave;
-    // the token block stays 0, which is what each single-matrix launch passes.
-    // The single-row path would stage the same tile twice and would read f32
-    // partials; both sets here are f16, so the kernels write half the bytes and
-    // the combine reads half.
+    // tile when one is live at the full tile, otherwise stage once into the
+    // padded 128-row tile (a partial chunk's f16 tile may hold only its seq
+    // rows), and run both bounded 2-way f16-partials kernels in one packed grid
+    // before the paired combine. The grid's y dimension selects the matrix
+    // (weight view and partials), so the 272 output blocks x 2 splits of both
+    // matrices form a single 1088-block launch instead of two 544-block ones
+    // that each end in a half-empty wave; the token block stays 0, which is
+    // what each single-matrix launch passes. The single-row path would stage
+    // the same tile twice and would read f32 partials; both sets here are f16,
+    // so the kernels write half the bytes and the combine reads half.
+    const cuda::F16Activation* tile = seq == kSplitSeq ? prepared_f16 : nullptr;
     f16* act =
-        activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
+        activation_tile_or_stage(x, seq, in_dim, true, prepared, tile);
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 sgrid(out_blocks, 2, kSplits);
     auto* gate_wq =
@@ -1538,7 +1571,7 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
         static_cast<const __half*>(workspace.partials_up), gate_y,
         skip_f32_up ? nullptr : up_y,
         swiglu != nullptr ? static_cast<__half*>(workspace.act_swiglu) : nullptr,
-        out_dim, kSplitSeq, kSplits);
+        out_dim, kSplitSeq, kSplits, seq < kSplitSeq);
     const cuda::Status status = cuda::finish_launch();
     if (status == cuda::Status::Ok && swiglu != nullptr) {
         // The f16 tile is live for the next linear_residual on this thread; a

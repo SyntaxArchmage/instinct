@@ -591,14 +591,16 @@ void check_launch_contracts() {
     CHECK(f16p_source.find("*((unsigned char*)wq_s + (") ==
           std::string::npos);
     // The arm's launch guard is what makes the removed copy bounds constant:
-    // the single-row split route counts splits only for out_dim % 64 == 0, and
-    // the two fused routes pin the exact rows (17408 gate/up, 10240+6144 GDN).
+    // the single-row split route counts splits only for out_dim % 64 == 0, the
+    // gate/up route pins its 17408 row at 32-multiple prefill chunks up to the
+    // 128-token tile, and the GDN wqkv/z pair pins its exact 10240+6144 rows.
     const std::string arm_source = read_file(INSTINCT_CROQTILE_ARM_SOURCE);
     CHECK(arm_source.find("out_dim % 64 == 0 && (out_blocks < "
                           "kSplitBlockLimit || wide_split)") !=
           std::string::npos);
-    CHECK(arm_source.find("seq != kSplitSeq || in_dim != 5120 || out_dim != "
-                          "17408") != std::string::npos);
+    CHECK(arm_source.find("seq <= 0 || seq > kSplitSeq || seq % 32 != 0 || "
+                          "in_dim != 5120 ||") != std::string::npos);
+    CHECK(arm_source.find("out_dim != 17408) {") != std::string::npos);
     CHECK(arm_source.find("seq != kSplitSeq || in_dim != 5120 || out_dim0 != "
                           "10240 ||") != std::string::npos);
     CHECK(arm_source.find("out_dim1 != 6144) {") != std::string::npos);

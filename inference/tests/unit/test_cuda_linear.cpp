@@ -2128,6 +2128,83 @@ void check_mlp_gate_up_pair() {
     // printed row, so pin a 2 us floor here rather than a ratio the window
     // noise can cross.
     CHECK(fused_ms <= two_ms - 0.002);
+
+    // (g.1) Partial prefill chunks whose width is a multiple of 32 share the
+    // padded split2 f16-partials pair and paired swiglu combine (the combine
+    // launches seq/32 token tiles and the down row consumes the same f16 tile
+    // through its partial f16-partials arm). Gate/up/swiglu outputs must stay
+    // bitwise with the two routed calls and the down handoff must keep the
+    // existing band for prepared and staged activations.
+    for (const int part_seq : {32, 64}) {
+        auto chunk_x = instinct::test::pattern(
+            static_cast<std::size_t>(part_seq) * in_dim, 9, 4, 17);
+        for (float& value : chunk_x) value *= 1e-4f;
+        CHECK(device_x.upload(chunk_x.data(),
+                              chunk_x.size() * sizeof(float)));
+        for (const int prepared : {1, 0}) {
+            instinct::kernel::cuda::Q4Activation chunk_handle;
+            const instinct::kernel::cuda::Q4Activation* handle = nullptr;
+            const float* input = x_ptr;
+            if (prepared == 1) {
+                CHECK(instinct::kernel::cuda::rms_norm_q4(
+                          x_ptr, norm_ptr, part_seq, in_dim, 1e-5f, normed,
+                          &chunk_handle) == Status::Ok);
+                handle = &chunk_handle;
+                input = normed;
+            }
+            instinct::kernel::cuda::F16Activation chunk_swiglu;
+            CHECK(instinct::kernel::cuda::linear_gate_up(
+                      gate_ptr, up_ptr, instinct::test::kQ4_0,
+                      instinct::test::kQ4_0, input, part_seq, out_dim, in_dim,
+                      fused_gate_ptr, fused_up_ptr, handle, &chunk_swiglu,
+                      /*down_type=*/-1) == Status::Ok);
+            CHECK(instinct::kernel::cuda::linear(
+                      gate_ptr, instinct::test::kQ4_0, input, part_seq, out_dim,
+                      in_dim, ref_gate_ptr, handle) == Status::Ok);
+            CHECK(instinct::kernel::cuda::linear_silu_mul(
+                      up_ptr, instinct::test::kQ4_0, input, part_seq, out_dim,
+                      in_dim, ref_gate_ptr, ref_up_ptr, handle) == Status::Ok);
+            char label[32];
+            std::snprintf(label, sizeof(label), "seq%d %s", part_seq,
+                          prepared == 1 ? "prep" : "staged");
+            compare(label, static_cast<std::size_t>(part_seq) * out_dim *
+                               sizeof(float));
+            CHECK(chunk_swiglu.seq == part_seq);
+            CHECK(chunk_swiglu.in_dim == out_dim);
+            CHECK(chunk_swiglu.generation != 0);
+
+            instinct::kernel::plan::set_forced_arm(
+                instinct::kernel::plan::Arm::Default);
+            CHECK(instinct::kernel::cuda::linear_residual(
+                      down_ptr, instinct::test::kQ4_0, fused_up_ptr, part_seq,
+                      kDownOut, out_dim, residual_ptr, down_default_ptr) ==
+                  Status::Ok);
+            instinct::kernel::plan::clear_forced_arm();
+            CHECK(instinct::kernel::cuda::linear_residual(
+                      down_ptr, instinct::test::kQ4_0, fused_up_ptr, part_seq,
+                      kDownOut, out_dim, residual_ptr, down_f16_ptr,
+                      &chunk_swiglu) == Status::Ok);
+            const std::size_t part_down =
+                static_cast<std::size_t>(part_seq) * kDownOut;
+            std::vector<float> reference(part_down);
+            std::vector<float> f16(part_down);
+            CHECK(down_default.download(reference.data(),
+                                        part_down * sizeof(float)));
+            CHECK(down_f16.download(f16.data(), part_down * sizeof(float)));
+            double max_abs = 0.0;
+            for (float value : reference) {
+                max_abs = std::max(max_abs,
+                                   static_cast<double>(std::fabs(value)));
+            }
+            const double diff = instinct::test::max_abs_diff(f16, reference);
+            std::printf(
+                "mlp down partial f16 handoff %d/%d: max_abs_diff=%.6g "
+                "max_abs=%.6g\n",
+                part_seq, prepared == 1 ? 1 : 0, diff, max_abs);
+            CHECK(diff <= 5e-3 * std::max(max_abs, 1.0));
+        }
+    }
+
 #endif
 }
 
