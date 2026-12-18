@@ -689,14 +689,16 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpDecode)
 // Each unit loads the gate and up row packs (2*Rows rows), then each token's
 // q8 activation pair and scale once and updates both matrices' sums in
 // registers, halving the activation load traffic and dropping the gate
-// scratch round trip. The unit order, dp4a terms and per-value warp_sum are
-// dp4a_tile_generic's, and the staged store applies up * silu(gate) in
-// register, so each output is bitwise with the two dispatches. `gate_y` may
-// be null: the deployed MLP consumes only the up tensor and the f16 handoff
-// and skips the gate store. When `q8_out` is non-null the staged swiglu values
-// are also quantized into `q8_out`/`q8_scales_out` (one 32-row block per
-// blockIdx.x, Tokens eight-lane groups in warp 0 using quantize_q8_spread's
-// tree) and the f32 `up_y` store is skipped.
+// scratch round trip. The unit order and dp4a terms are dp4a_tile_generic's,
+// and the epilogue reduces gate/up together through warp_sum's pairwise tree
+// (one 32-value reduce-scatter plus a lane xor-1 pair exchange) before
+// applying up * silu(gate) in register, so each output is bitwise with the two
+// dispatches. `gate_y` may be null: the deployed MLP consumes only the up
+// tensor and the f16 handoff and skips the gate store. When `q8_out` is
+// non-null the swiglu values are staged into the shared row and quantized into
+// `q8_out`/`q8_scales_out` (one 32-row block per blockIdx.x, Tokens eight-lane
+// groups in warp 0 using quantize_q8_spread's tree) and the f32 `up_y` store
+// is skipped.
 template <int Tokens, int Rows>
 __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     linear_q4_dp4a_gate_up_tile_kernel(const std::uint8_t* __restrict__ gate_weight,
@@ -777,44 +779,54 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
          unit_index += kUnitsPerWarp) {
         accumulate_unit(unit_index);
     }
-    // Same staged epilogue as write_tile<Rows, Tokens>, with the SiluMul link
-    // applied from the in-register gate total instead of the gate scratch.
+    // Interleave the gate and up partials into one 32-value reduce-scatter:
+    // the five halving steps keep warp_sum's pairwise tree so lane L ends with
+    // value L's total, and an xor-1 exchange gives each even lane its gate/up
+    // pair to apply SiluMul in register. Only even lanes store, so the shared
+    // gate/up staging rows and their warp sync disappear; the q8 path still
+    // stages the swiglu rows for the warp-0 quantizer.
     constexpr int kValues = Rows * Tokens;
-    static_assert(kValues > 1 && kValues < 32,
-                  "multi-token gate/up tiles stage through the shared row");
-    __shared__ float staged_gate[kMaxWarps][kValues];
-    __shared__ float staged_up[kMaxWarps][kValues];
+    static_assert(kValues > 1 && kValues <= 16,
+                  "gate/up pairs fit one 32-value reduce-scatter");
     __shared__ __align__(16) float staged_values[Tokens][kQ8BlockValues];
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    float values[32] = {};
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
-            const float gate_total = warp_sum(gate_sums[r][t]);
-            const float up_total = warp_sum(up_sums[r][t]);
-            if (tile.lane == 0) {
-                staged_gate[warp][r + Rows * t] = gate_total;
-                staged_up[warp][r + Rows * t] = up_total;
-            }
+            const int i = r + Rows * t;
+            values[2 * i] = gate_sums[r][t];
+            values[2 * i + 1] = up_sums[r][t];
         }
     }
-    __syncwarp();
-    if (tile.lane < kValues) {
-        const int local_row = static_cast<int>(tile.lane) % Rows;
-        const int token_in_tile = static_cast<int>(tile.lane) / Rows;
-        const int row = tile.o + local_row;
-        if (row < out_dim) {
-            const std::size_t index =
-                static_cast<std::size_t>(tile.first + token_in_tile) * out_dim +
-                row;
-            const float gate_total = staged_gate[warp][tile.lane];
-            const float up_total = staged_up[warp][tile.lane];
-            if (gate_y != nullptr) gate_y[index] = gate_total;
-            const float swiglu = up_total * silu_value(gate_total);
-            if (q8_out != nullptr) {
-                staged_values[token_in_tile][warp * Rows + local_row] = swiglu;
-            } else {
-                up_y[index] = swiglu;
+    warp_reduce_scatter_step<16>(values, tile.lane);
+    warp_reduce_scatter_step<8>(values, tile.lane);
+    warp_reduce_scatter_step<4>(values, tile.lane);
+    warp_reduce_scatter_step<2>(values, tile.lane);
+    warp_reduce_scatter_step<1>(values, tile.lane);
+    const float partner = __shfl_xor_sync(0xFFFFFFFFu, values[0], 1);
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    if ((tile.lane & 1) == 0) {
+        const int i = static_cast<int>(tile.lane) >> 1;
+        if (i < kValues) {
+            const float gate_total = values[0];
+            const float up_total = partner;
+            const int local_row = i % Rows;
+            const int token_in_tile = i / Rows;
+            const int row = tile.o + local_row;
+            if (row < out_dim) {
+                const std::size_t index =
+                    static_cast<std::size_t>(tile.first + token_in_tile) *
+                        out_dim +
+                    row;
+                if (gate_y != nullptr) gate_y[index] = gate_total;
+                const float swiglu = up_total * silu_value(gate_total);
+                if (q8_out != nullptr) {
+                    staged_values[token_in_tile][warp * Rows + local_row] =
+                        swiglu;
+                } else {
+                    up_y[index] = swiglu;
+                }
             }
         }
     }
