@@ -1792,11 +1792,11 @@ void launch_q4_triple(const void* first_weight, const void* second_weight,
 }
 
 // The same three-way attention prologue grid at the multi-token decode widths
-// (Tokens 2..4): the first_out wq row blocks, then the second_out wk and
-// third_out wv row blocks, each running the Rows=4 Q4_0 tile body over Tokens
-// tokens from dp4a_tile_generic_tile. Every output row keeps the per-row
-// reduction order of the dispatches it replaces, so wq/wk/wv stay bitwise with
-// them while the pair's activation reads drop fourfold.
+// (Tokens 2..4 and the batch width 8): the first_out wq row blocks, then the
+// second_out wk and third_out wv row blocks, each running the Rows=4 Q4_0 tile
+// body over Tokens tokens from dp4a_tile_generic_tile. Every output row keeps
+// the per-row reduction order of the dispatches it replaces, so wq/wk/wv stay
+// bitwise with them while the pair's activation reads drop fourfold.
 template <int Tokens>
 __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     linear_q4_triple_tile_kernel(const std::uint8_t* __restrict__ first_weight,
@@ -1876,6 +1876,12 @@ void launch_q4_triple_width(int seq, const void* first_weight,
             break;
         case 3:
             launch_q4_triple_tile<3>(first_weight, second_weight, third_weight,
+                                     xq, xscale, first_out, second_out,
+                                     third_out, in_dim, first_y, second_y,
+                                     third_y);
+            break;
+        case 8:
+            launch_q4_triple_tile<8>(first_weight, second_weight, third_weight,
                                      xq, xscale, first_out, second_out,
                                      third_out, in_dim, first_y, second_y,
                                      third_y);
@@ -2790,10 +2796,11 @@ Status linear_q4_triple(
         plan::note(plan::Arm::Default);
         return finish_launch();
     }
-    // The multi-token decode widths (2..4) fuse the same three launches: the wq,
-    // wk and wv block ranges share one grid and each runs the Rows=4 tile body
-    // over Tokens tokens, matching the dispatches' per-row reduction order.
-    if (seq >= 2 && seq <= 4 && first_type == kTypeQ4_0 &&
+    // The multi-token decode widths (2..4 and the batch width 8) fuse the same
+    // three launches: the wq, wk and wv block ranges share one grid and each
+    // runs the Rows=4 tile body over Tokens tokens, matching the dispatches'
+    // per-row reduction order. Widths 5..7 keep the two dispatches.
+    if (((seq >= 2 && seq <= 4) || seq == 8) && first_type == kTypeQ4_0 &&
         second_type == kTypeQ4_0 && third_type == kTypeQ4_0 &&
         in_dim % Q4_0Block::kSize == 0 && full_tile_rows(first_out_dim) > 1 &&
         full_tile_rows(second_out_dim) > 1 &&

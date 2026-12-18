@@ -3172,10 +3172,11 @@ void check_q4_triple() {
     run_singles(x_ptr, 1, ref_first_ptr, ref_second_ptr, ref_third_ptr, nullptr);
     compare_seq("quantized", 1);
 
-    // (b.1) Multi-token decode widths (2..4) fuse the wq, wk and wv ranges into
-    // one grid with the Rows=4 tiles; prepared and in-call quantization paths
-    // must stay bitwise with the two calls they replace.
-    for (const int width : {2, 3, 4}) {
+    // (b.1) Multi-token decode widths (2..4 and the batch width 8) fuse the wq,
+    // wk and wv ranges into one grid with the Rows=4 tiles; prepared and
+    // in-call quantization paths must stay bitwise with the two calls they
+    // replace.
+    for (const int width : {2, 3, 4, 8}) {
         const auto width_x = instinct::test::pattern(
             static_cast<std::size_t>(width) * kIn, 9, 4, 17);
         CHECK(device_x.upload(width_x.data(), width_x.size() * sizeof(float)));
