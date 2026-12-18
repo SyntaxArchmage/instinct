@@ -564,6 +564,15 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
              unit_index += kUnitsPerWarp) {
             accumulate_unit(unit_index);
         }
+    } else if constexpr (UnitUnroll == 1) {
+        // The narrow width-8 tile is over-unrolled at two deep under its
+        // 168-register three-block bound; rolling the unit loop to one releases
+        // registers and speeds both Q4 units.
+#pragma unroll 1
+        for (int unit_index = tile.unit_slot; unit_index < units;
+             unit_index += kUnitsPerWarp) {
+            accumulate_unit(unit_index);
+        }
     } else if constexpr (Rows > 1) {
         // The full tile is the tile that lacks memory-level parallelism, so it
         // runs two unit iterations deep: the second iteration's weight and
@@ -1492,7 +1501,7 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
                 tile_grid<Tokens, Rows, kQ4TileWarps>(tokens, out_dim);
             launch_chain(true, dim3(kQ4TileWarps * 32),
                 linear_q4_dp4a_kernel<Unit, Tokens, Rows, kQ4TileWarps,
-                                      kBlocksPerSmNarrowFull>,
+                                      kBlocksPerSmNarrowFull, 1>,
                 dim3(narrow.y, narrow.x),
                 static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim,
                 in_dim, epilogue, y);
