@@ -77,6 +77,9 @@ Status: analysis
 - idle gap 的分布说明：绝大多数 gap 很短（p50 5 s），长 gap 是尾部（>300 s 占 4.5%）。驻留时长的收益集中在尾部；需要确认 PrefillCache 的 TTL 与这个尾部的关系。
 - 持久化：代码中只在 `score.h` 发现 persist/snapshot 字样，未见 KV 落盘或恢复的实现，M2 仍是空白。
 - 当前 gap 排序（按对 workload 的影响）：① KV 体积与量化（engine 内存模型）；② 会话内前缀复用已有但只覆盖单 session；③ 跨 session / owner 维度缺失；④ idle 驻留与 TTL 策略未按尾部分布设计；⑤ 持久化空白。
+- KV 字节数实测验证（2026-12-19）：`instinct-cli` 固定在 GPU 1（`CUDA_VISIBLE_DEVICES=1`），每 0.5 s 用 `nvidia-smi` 采样显存峰值。1,024 token 为 16,671 MiB，16,384 token 为 18,635 MiB，差值 1,964 MiB / 15,360 token ≈ **131 KiB/token**，与 `kv_bytes_per_token = 2 * kv_dim * sizeof(float) * full_attention_layers` 推算的 128 KiB/token 一致。差出的约 3 KiB/token 可能来自 activation / workspace，未单独拆分。采样间隔 0.5 s，峰值可能略低估。
+- 结论：f32 dense KV 的工作集估算成立，量化和 offload 仍是前提。
+- 注意：第一次采样误读到 GPU 0，固定 GPU 1 后才得到上述数字；之后的测量都要固定设备。
 
 **M1：接线 `BlockPrefixCache` 到 serving 路径**
 - 与 `PrefillCache` 做 A/B，比较 reconstruction rate 与 TTFT。
