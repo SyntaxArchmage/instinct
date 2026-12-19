@@ -343,6 +343,11 @@ if(BUILD_TESTING)
                         instinct_warnings)
   add_test(NAME frontend.generate COMMAND test_generate)
 
+  add_executable(test_prefill_cache tests/unit/test_prefill_cache.cpp)
+  target_link_libraries(test_prefill_cache PRIVATE instinct_frontend instinct_scheduler
+                        instinct_warnings)
+  add_test(NAME frontend.prefill_cache COMMAND test_prefill_cache)
+
   add_executable(test_interleave tests/unit/test_interleave.cpp)
   target_link_libraries(test_interleave PRIVATE instinct_interleave instinct_models
                         instinct_warnings)
