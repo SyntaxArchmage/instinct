@@ -322,15 +322,15 @@ void check_q4_tile_case(int rows, int size, bool nan_block, const char* name) {
     }
 }
 
-// The prefill-width q8 fill splits each >1-row, 1024-multiple row across two
-// 512-thread blocks. The two-block scale replay and half-unit split must write
-// the same f32 row, q8 bytes, scales and f16 tile as the one-row split producer
-// does row by row.
+// The prefill-width q8 fill splits each >1-row, 1024-multiple row across
+// eight 512-thread blocks for rows <= 8 and two for wider rows. Either split's
+// scale replay and part-unit split must write the same f32 row, q8 bytes,
+// scales and f16 tile as the one-row split producer does row by row.
 void check_q4_two_block_bitwise() {
     constexpr int kSize = 5120;
     constexpr float kEps = 1e-5f;
     constexpr int kBlock = instinct::kernel::cuda::kQ8BlockValues;
-    for (const int kRows : {2, 3, 4, 128}) {
+    for (const int kRows : {2, 3, 4, 8, 16, 32, 128}) {
     const std::size_t elements = static_cast<std::size_t>(kRows) * kSize;
     const std::size_t row_blocks = kSize / kBlock;
     const std::vector<float> x = instinct::test::pattern(elements, 9, 4, 17);
@@ -419,7 +419,7 @@ void check_q4_two_block_bitwise() {
                   std::memcmp(tile_full.data() + static_cast<std::size_t>(row) * kSize,
                               tile_row.data(), kSize * sizeof(std::uint16_t)) == 0;
     }
-    std::printf("rms_norm_q4 two-block rows %d size %d: f32 row=%s q8=%s "
+    std::printf("rms_norm_q4 multi-block rows %d size %d: f32 row=%s q8=%s "
                 "scales=%s tile=%s\n",
                 kRows, kSize, row_ok ? "bitwise" : "DIFF",
                 q8_ok ? "bitwise" : "DIFF",

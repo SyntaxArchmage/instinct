@@ -308,15 +308,17 @@ __global__ void rms_norm_q8_kernel(const float* x, const float* __restrict__ wei
 
 // Prefill-width fused producer: rows > 1 with a 1024-multiple row would leave
 // the single-block launch with one block per row, so each row is split across
-// two kRmsHalfThreads-thread blocks (grid (2, rows)). Each block replays the
-// exact 1024-thread block_sum_sq scale: physical thread tid owns virtual threads
-// tid and tid + kRmsHalfThreads, so its two accumulators keep the original
-// stride-1024 element order, its warp yields virtual warp sums p and p + 16
-// through warp_sum, and every warp replays the same 32-entry warp_sums butterfly
-// (the result is identical in every lane, so one barrier suffices). The two
-// blocks then normalize and quantize disjoint halves of the size/32 units with
-// the existing eight-lane write_normalized_unit mapping, so the f32 row, q8
-// bytes, scales and f16 tile stay bitwise with the single-block launch.
+// SplitBlocks kRmsHalfThreads-thread blocks (grid (SplitBlocks, rows)). Each
+// block replays the exact 1024-thread block_sum_sq scale: physical thread tid
+// owns virtual threads tid and tid + kRmsHalfThreads, so its two accumulators
+// keep the original stride-1024 element order, its warp yields virtual warp
+// sums p and p + 16 through warp_sum, and every warp replays the same 32-entry
+// warp_sums butterfly (the result is identical in every lane, so one barrier
+// suffices). The blocks then normalize and quantize disjoint parts of the
+// size/32 units with the existing eight-lane write_normalized_unit mapping, so
+// the f32 row, q8 bytes, scales and f16 tile stay bitwise with the single-block
+// launch. Batch decode rows use eight blocks per row; wider rows keep the two.
+template <int SplitBlocks>
 __global__ void rms_norm_q8_two_block_kernel(
     const float* x, const float* __restrict__ weight, int size, float eps,
     float* out, int8_t* __restrict__ q8, float* __restrict__ scales,
@@ -355,17 +357,17 @@ __global__ void rms_norm_q8_two_block_kernel(
         warp_sums[warp + kRmsHalfThreads / 32] = sum1;
     }
     // Issue the output loop's x and weight float4 loads before the reduction
-    // barrier: every warp prefetches its first unit iteration and the four
-    // two-iteration warps (base 0/4/8/12) also prefetch the second, so the
+    // barrier: every warp prefetches its first unit iteration and any warp
+    // whose second iteration is in range also prefetches that one, so the
     // critical-path load latency is hidden under the block_sum butterfly.
     const int prefetch_subgroup = lane >> 3;
     const int prefetch_lane = lane & 7;
     const int prefetch_units = size / kQ8BlockValues;
-    const int prefetch_half_units = prefetch_units / 2;
-    const int prefetch_begin = split * prefetch_half_units;
+    const int prefetch_part_units = prefetch_units / SplitBlocks;
+    const int prefetch_begin = split * prefetch_part_units;
     constexpr int kPrefetchWarps = kRmsHalfThreads / 32;
     const int prefetch_base = warp * 4;
-    const bool prefetch_valid = prefetch_base < prefetch_half_units;
+    const bool prefetch_valid = prefetch_base < prefetch_part_units;
     const int prefetch_unit =
         prefetch_begin + prefetch_base + prefetch_subgroup;
     const int prefetch_index =
@@ -377,7 +379,7 @@ __global__ void rms_norm_q8_two_block_kernel(
         prefetched_wv = *reinterpret_cast<const float4*>(weight + prefetch_index);
     }
     const int prefetch_base2 = prefetch_base + kPrefetchWarps * 4;
-    const bool prefetch_valid2 = prefetch_base2 < prefetch_half_units;
+    const bool prefetch_valid2 = prefetch_base2 < prefetch_part_units;
     const int prefetch_unit2 =
         prefetch_begin + prefetch_base2 + prefetch_subgroup;
     const int prefetch_index2 =
@@ -400,10 +402,10 @@ __global__ void rms_norm_q8_two_block_kernel(
     const int subgroup = lane >> 3;
     const int lane_in_block = lane & 7;
     const int units = size / kQ8BlockValues;
-    const int half_units = units / 2;
-    const int unit_begin = split * half_units;
+    const int part_units = units / SplitBlocks;
+    const int unit_begin = split * part_units;
     constexpr int kBlockWarps = kRmsHalfThreads / 32;
-    for (int base = warp * 4; base < half_units; base += kBlockWarps * 4) {
+    for (int base = warp * 4; base < part_units; base += kBlockWarps * 4) {
         const int unit = unit_begin + base + subgroup;
         const int index = unit * kQ8BlockValues + lane_in_block * 4;
         float4 xv;
@@ -640,10 +642,14 @@ Status rms_norm_q4(const float* x, const float* weight, int rows, int size, floa
         const int blocks = segments < kRmsSplitBlocks ? segments : kRmsSplitBlocks;
         launch_chain(true, dim3(kRmsSplitThreads), rms_norm_q8_split_kernel,
                      dim3(blocks), x, weight, size, eps, out, q8, scales, tile_out);
+    } else if (rows > 1 && size % kRmsMaxThreads == 0 && rows <= 8) {
+        launch_chain(true, dim3(kRmsHalfThreads),
+                     rms_norm_q8_two_block_kernel<8>, dim3(8, rows), x, weight,
+                     size, eps, out, q8, scales, tile_out);
     } else if (rows > 1 && size % kRmsMaxThreads == 0) {
-        launch_chain(true, dim3(kRmsHalfThreads), rms_norm_q8_two_block_kernel,
-                     dim3(2, rows), x, weight, size, eps, out, q8, scales,
-                     tile_out);
+        launch_chain(true, dim3(kRmsHalfThreads),
+                     rms_norm_q8_two_block_kernel<2>, dim3(2, rows), x, weight,
+                     size, eps, out, q8, scales, tile_out);
     } else {
         launch_chain(true, dim3(warp_threads<kRmsMaxThreads>(size)),
                      rms_norm_q8_kernel, dim3(rows), x, weight, size, eps, out,
