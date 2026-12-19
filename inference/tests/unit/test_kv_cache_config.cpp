@@ -43,13 +43,15 @@ void check_full_file_is_parsed() {
     const auto path = write_temp(
         "kvcfg-full.json",
         R"({"schema": "kv-cache-config.v1", "backend": "paged_radix",
-            "kv_tier": "f32", "shared_prefix_snapshot": true, "pending_dedup": true,
+            "kv_tier": "f32", "shared_prefix_snapshot": true, "cache_generated_tokens": true,
+            "pending_dedup": true,
             "semantic_pin": true, "persist": true})");
     KvCacheConfig config;
     std::string error;
     CHECK(load_kv_cache_config(path, &config, &error));
     CHECK(config.backend == KvBackend::PagedRadix);
-    CHECK(config.shared_prefix_snapshot && config.pending_dedup &&
+    CHECK(config.shared_prefix_snapshot && config.cache_generated_tokens &&
+          config.pending_dedup &&
           config.semantic_pin && config.persist);
 }
 

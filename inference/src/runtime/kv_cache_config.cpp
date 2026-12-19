@@ -104,6 +104,9 @@ bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
             } else {
                 config.host_cache_tokens = static_cast<std::uint32_t>(item->valuedouble);
             }
+        } else if (name == "cache_generated_tokens") {
+            ok = ok && read_bool(item, "cache_generated_tokens",
+                                 &config.cache_generated_tokens, &message);
         } else if (name == "shared_prefix_snapshot") {
             ok = ok && read_bool(item, "shared_prefix_snapshot",
                                  &config.shared_prefix_snapshot, &message);
@@ -135,6 +138,7 @@ std::string kv_cache_config_json(const KvCacheConfig& config) {
         << "  \"backend\": \"" << backend << "\",\n"
         << "  \"kv_tier\": \"" << tier << "\",\n"
         << "  \"host_cache_tokens\": " << config.host_cache_tokens << ",\n"
+        << "  \"cache_generated_tokens\": " << (config.cache_generated_tokens ? "true" : "false") << ",\n"
         << "  \"shared_prefix_snapshot\": " << (config.shared_prefix_snapshot ? "true" : "false") << ",\n"
         << "  \"pending_dedup\": " << (config.pending_dedup ? "true" : "false") << ",\n"
         << "  \"semantic_pin\": " << (config.semantic_pin ? "true" : "false") << ",\n"
