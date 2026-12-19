@@ -1327,7 +1327,7 @@ bool quantize_q8_rows(const float* x, int rows, int in_dim,
 // store rides along and a pass would cost more than the two dp4a it saves. Both
 // producers derive the same exact int8 sum and copy the same scale, so a batched
 // call and a one-token call stay bitwise.
-template <int Tokens>
+template <int Tokens, bool TwoLane = false>
 __global__ void __launch_bounds__(
     kThreadsPerBlock,
     Tokens == kTokensPerWarp
@@ -1339,108 +1339,229 @@ __global__ void __launch_bounds__(
                            const float2* __restrict__ min_terms, int out_dim,
                            int in_dim, EpilogueArgs epilogue, float* y) {
     chain_wait();
-    const WarpTile<1, Tokens> tile = warp_tile<1, Tokens>();
-    if (tile.o >= out_dim) return;
-    static_assert(kUnitsPerWarp == Q5_KBlock::kSubBlocks,
-                  "Q5_K sub-blocks must match the warp unit stride");
-    const int units = in_dim / Q5_KBlock::kSize;
-    const int units32 = in_dim / kQ8BlockValues;
-    const std::size_t row_bytes =
-        static_cast<std::size_t>(units) * Q5_KBlock::kBytes;
-    const int group = tile.unit_slot;  // 0..7: sub-block inside the 256 block
-    const int nibble_shift = (group & 1) ? 4 : 0;
-    const int weight_offset = 4 * tile.lane_in_unit;
-    const unsigned header_selector =
-        0x4440u | static_cast<unsigned>(group & 3);
-    const bool lower_group = group < 4;
-    const unsigned header_shift = lower_group ? 0u : 2u;
-    const std::uint32_t header_mask = lower_group ? 0x3Fu : 0x30u;
-    const std::uint32_t top_mask = lower_group ? 0u : 0x0Fu;
-    const std::uint8_t* block =
-        weight + static_cast<std::size_t>(tile.o) * row_bytes;
-    // The block, activation and min-term streams advance by fixed strides, so
-    // the loop walks offsets instead of re-deriving an address per unit and
-    // token; that keeps the multi-token decode tile inside the six-block
-    // register budget.
-    std::size_t act_off = static_cast<std::size_t>(tile.first) * in_dim +
-                          static_cast<std::size_t>(group) * 32 +
-                          static_cast<std::size_t>(q8_lane_offset(tile.lane_in_unit));
-    std::size_t term_off = static_cast<std::size_t>(tile.first) * units32 + group;
-
-    float sums[1][Tokens] = {};
-    // Narrow decode tiles (Tokens<=3) keep two iterations in flight, the depth
-    // their six-block bound fits; the width-4 tile runs four deep at its
-    // three-block bound, the width-8 tile two deep, and widths 5..7 are rolled.
-#pragma unroll(Tokens == 4 ? 4 : (Tokens <= 4 ? 2 : (Tokens == kTokensPerWarp ? 2 : 1)))
-    for (int b = 0; b < units; ++b) {
-        // Bytes 0..15 of each 176-byte block are the header: f16 d at 0, f16 dmin
-        // at 2 and the 12 scale/min bytes at 4..15. 176 and every row stride are
-        // multiples of 16 and the weight base is at least 16-byte aligned, so one
-        // aligned 16-byte load returns every metadata byte; the lane extracts the
-        // same d/dmin floats and integer scale/min as Q5_KBlock::scale_min with
-        // per-lane byte/bit masks (groups 0..3 take low/mid & 0x3F; groups 4..7
-        // take the packed top nibble | low/mid bits 6..7 shifted into 4..5)
-        // instead of the separate half/byte loads.
-        const uint4 header = *reinterpret_cast<const uint4*>(block);
-        const float2 dm =
-            __half22float2(*reinterpret_cast<const __half2*>(&header.x));
-        const std::uint32_t low_byte =
-            __byte_perm(header.y, 0u, header_selector);
-        const std::uint32_t mid_byte =
-            __byte_perm(header.z, 0u, header_selector);
-        const std::uint32_t top_byte =
-            __byte_perm(header.w, 0u, header_selector);
-        const int scale = static_cast<int>(
-            ((low_byte >> header_shift) & header_mask) |
-            (top_byte & top_mask));
-        const int minimum = static_cast<int>(
-            ((mid_byte >> header_shift) & header_mask) |
-            ((top_byte >> 4) & top_mask));
-        const float alpha = dm.x * static_cast<float>(scale);
-        const float beta = dm.y * static_cast<float>(minimum);
-        const std::uint8_t* ql = block + 48 + (group >> 1) * 32;
-        const std::uint32_t ql_low =
-            *reinterpret_cast<const std::uint32_t*>(ql + weight_offset);
-        const std::uint32_t ql_high =
-            *reinterpret_cast<const std::uint32_t*>(ql + 16 + weight_offset);
-        const std::uint32_t qh_low =
-            *reinterpret_cast<const std::uint32_t*>(block + 16 + weight_offset);
-        const std::uint32_t qh_high =
-            *reinterpret_cast<const std::uint32_t*>(block + 32 + weight_offset);
-        const int packed_low =
-            static_cast<int>((ql_low >> nibble_shift) & 0x0F0F0F0Fu) |
-            static_cast<int>(((qh_low >> group) & 0x01010101u) << 4);
-        const int packed_high =
-            static_cast<int>((ql_high >> nibble_shift) & 0x0F0F0F0Fu) |
-            static_cast<int>(((qh_high >> group) & 0x01010101u) << 4);
+    if constexpr (TwoLane) {
+        // Single-tile decode mapping: each 32-value sub-block sits on two
+        // adjacent lanes (half 0/1) covering 16 values each, so the warp's 16
+        // unit slots process two consecutive 256-value blocks per iteration
+        // (slot = lane >> 1: high bit = block parity, group = slot & 7). Each
+        // lane reads its two qs words per region and one aligned int4 of q8
+        // activations (byte 16*half); the min term is still carried once per
+        // sub-block by half 0. The block-pair loop guards an odd block count
+        // by clamping the out-of-range half's loads to block 0 and dropping its
+        // update.
+        const WarpTile<1, Tokens> tile = warp_tile<1, Tokens>();
+        if (tile.o >= out_dim) return;
+        const int units = in_dim / Q5_KBlock::kSize;
+        const int units32 = in_dim / kQ8BlockValues;
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(units) * Q5_KBlock::kBytes;
+        const int lane = static_cast<int>(tile.lane);
+        const int half = lane & 1;
+        const int slot = lane >> 1;  // 0..15: two blocks x eight sub-blocks
+        const int block_in_pair = slot >> 3;
+        const int group = slot & 7;
+        const int nibble_shift = (group & 1) ? 4 : 0;
+        const int qoff = 8 * half;
+        const unsigned header_selector =
+            0x4440u | static_cast<unsigned>(group & 3);
+        const bool lower_group = group < 4;
+        const unsigned header_shift = lower_group ? 0u : 2u;
+        const std::uint32_t header_mask = lower_group ? 0x3Fu : 0x30u;
+        const std::uint32_t top_mask = lower_group ? 0u : 0x0Fu;
+        const std::uint8_t* row_base =
+            weight + static_cast<std::size_t>(tile.o) * row_bytes;
+        const std::size_t act_base =
+            static_cast<std::size_t>(tile.first) * in_dim +
+            static_cast<std::size_t>(group) * 32 +
+            static_cast<std::size_t>(16 * half);
+        const std::size_t term_base =
+            static_cast<std::size_t>(tile.first) * units32 + group;
+        float sums[1][Tokens] = {};
+        for (int bp = 0; bp < units; bp += 2) {
+            const int b = bp + block_in_pair;
+            const bool valid = b < units;
+            const std::uint8_t* block =
+                row_base +
+                static_cast<std::size_t>(valid ? b : 0) * Q5_KBlock::kBytes;
+            const uint4 header = *reinterpret_cast<const uint4*>(block);
+            const float2 dm =
+                __half22float2(*reinterpret_cast<const __half2*>(&header.x));
+            const std::uint32_t low_byte =
+                __byte_perm(header.y, 0u, header_selector);
+            const std::uint32_t mid_byte =
+                __byte_perm(header.z, 0u, header_selector);
+            const std::uint32_t top_byte =
+                __byte_perm(header.w, 0u, header_selector);
+            const int scale = static_cast<int>(
+                ((low_byte >> header_shift) & header_mask) |
+                (top_byte & top_mask));
+            const int minimum = static_cast<int>(
+                ((mid_byte >> header_shift) & header_mask) |
+                ((top_byte >> 4) & top_mask));
+            const float alpha =
+                valid ? dm.x * static_cast<float>(scale) : 0.0f;
+            const float beta = dm.y * static_cast<float>(minimum);
+            const std::uint8_t* ql = block + 48 + (group >> 1) * 32;
+            const std::uint32_t ql_low0 =
+                *reinterpret_cast<const std::uint32_t*>(ql + qoff);
+            const std::uint32_t ql_low1 =
+                *reinterpret_cast<const std::uint32_t*>(ql + qoff + 4);
+            const std::uint32_t ql_hi0 =
+                *reinterpret_cast<const std::uint32_t*>(ql + 16 + qoff);
+            const std::uint32_t ql_hi1 =
+                *reinterpret_cast<const std::uint32_t*>(ql + 20 + qoff);
+            const std::uint32_t qh_low0 =
+                *reinterpret_cast<const std::uint32_t*>(block + 16 + qoff);
+            const std::uint32_t qh_low1 =
+                *reinterpret_cast<const std::uint32_t*>(block + 20 + qoff);
+            const std::uint32_t qh_hi0 =
+                *reinterpret_cast<const std::uint32_t*>(block + 32 + qoff);
+            const std::uint32_t qh_hi1 =
+                *reinterpret_cast<const std::uint32_t*>(block + 36 + qoff);
+            const int p0 =
+                static_cast<int>((ql_low0 >> nibble_shift) & 0x0F0F0F0Fu) |
+                static_cast<int>(((qh_low0 >> group) & 0x01010101u) << 4);
+            const int p1 =
+                static_cast<int>((ql_hi0 >> nibble_shift) & 0x0F0F0F0Fu) |
+                static_cast<int>(((qh_hi0 >> group) & 0x01010101u) << 4);
+            const int p2 =
+                static_cast<int>((ql_low1 >> nibble_shift) & 0x0F0F0F0Fu) |
+                static_cast<int>(((qh_low1 >> group) & 0x01010101u) << 4);
+            const int p3 =
+                static_cast<int>((ql_hi1 >> nibble_shift) & 0x0F0F0F0Fu) |
+                static_cast<int>(((qh_hi1 >> group) & 0x01010101u) << 4);
+            const std::size_t act_off =
+                act_base +
+                static_cast<std::size_t>(valid ? b : 0) * Q5_KBlock::kSize;
+            const std::size_t term_off =
+                term_base +
+                static_cast<std::size_t>(valid ? b : 0) * Q5_KBlock::kSubBlocks;
 #pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
-            // The lane's two activation words are adjacent, so they are one
-            // load (q8_workspace.cuh).
-            const int2 pair = *reinterpret_cast<const int2*>(
-                xq + act_off + static_cast<std::size_t>(t) * in_dim);
-            // The min term needs the whole 32-value block's activation sum and
-            // pays it once per unit, so lane 0 of the unit carries it. The plane
-            // also carries the block's q8 scale, so one 8-byte load replaces the
-            // scale load and the block sum every output row's warp would
-            // otherwise recompute.
-            const float2 entry =
-                min_terms[term_off + static_cast<std::size_t>(t) * units32];
-            const float ascale = entry.x;
-            const float block_sum = entry.y;
-            const int dot = __dp4a(packed_low, pair.x,
-                                   __dp4a(packed_high, pair.y, 0));
-            // Lanes 1-3 add exactly zero, so the block sum is counted once.
-            const float min_term = tile.lane_in_unit == 0 ? -beta : 0.0f;
-            sums[0][t] +=
-                (alpha * static_cast<float>(dot) + min_term * block_sum) * ascale;
+            for (int t = 0; t < Tokens; ++t) {
+                const int4 act = *reinterpret_cast<const int4*>(
+                    xq + act_off + static_cast<std::size_t>(t) * in_dim);
+                const float2 entry =
+                    min_terms[term_off + static_cast<std::size_t>(t) * units32];
+                const float ascale = entry.x;
+                const float block_sum = entry.y;
+                int dot = __dp4a(p0, act.x, 0);
+                dot = __dp4a(p1, act.y, dot);
+                dot = __dp4a(p2, act.z, dot);
+                dot = __dp4a(p3, act.w, dot);
+                const float min_term = half == 0 ? -beta : 0.0f;
+                if (valid) {
+                    sums[0][t] +=
+                        (alpha * static_cast<float>(dot) +
+                         min_term * block_sum) * ascale;
+                }
+            }
         }
-        block += Q5_KBlock::kBytes;
-        act_off += Q5_KBlock::kSize;
-        term_off += Q5_KBlock::kSubBlocks;
+        write_tile<1, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,
+                              tile.lane, y);
+    } else {
+        const WarpTile<1, Tokens> tile = warp_tile<1, Tokens>();
+        if (tile.o >= out_dim) return;
+        static_assert(kUnitsPerWarp == Q5_KBlock::kSubBlocks,
+                      "Q5_K sub-blocks must match the warp unit stride");
+        const int units = in_dim / Q5_KBlock::kSize;
+        const int units32 = in_dim / kQ8BlockValues;
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(units) * Q5_KBlock::kBytes;
+        const int group = tile.unit_slot;  // 0..7: sub-block inside the 256 block
+        const int nibble_shift = (group & 1) ? 4 : 0;
+        const int weight_offset = 4 * tile.lane_in_unit;
+        const unsigned header_selector =
+            0x4440u | static_cast<unsigned>(group & 3);
+        const bool lower_group = group < 4;
+        const unsigned header_shift = lower_group ? 0u : 2u;
+        const std::uint32_t header_mask = lower_group ? 0x3Fu : 0x30u;
+        const std::uint32_t top_mask = lower_group ? 0u : 0x0Fu;
+        const std::uint8_t* block =
+            weight + static_cast<std::size_t>(tile.o) * row_bytes;
+        // The block, activation and min-term streams advance by fixed strides, so
+        // the loop walks offsets instead of re-deriving an address per unit and
+        // token; that keeps the multi-token decode tile inside the six-block
+        // register budget.
+        std::size_t act_off = static_cast<std::size_t>(tile.first) * in_dim +
+                              static_cast<std::size_t>(group) * 32 +
+                              static_cast<std::size_t>(q8_lane_offset(tile.lane_in_unit));
+        std::size_t term_off = static_cast<std::size_t>(tile.first) * units32 + group;
+
+        float sums[1][Tokens] = {};
+        // Narrow decode tiles (Tokens<=3) keep two iterations in flight, the depth
+        // their six-block bound fits; the width-4 tile runs four deep at its
+        // three-block bound, the width-8 tile two deep, and widths 5..7 are rolled.
+    #pragma unroll(Tokens == 4 ? 4 : (Tokens <= 4 ? 2 : (Tokens == kTokensPerWarp ? 2 : 1)))
+        for (int b = 0; b < units; ++b) {
+            // Bytes 0..15 of each 176-byte block are the header: f16 d at 0, f16 dmin
+            // at 2 and the 12 scale/min bytes at 4..15. 176 and every row stride are
+            // multiples of 16 and the weight base is at least 16-byte aligned, so one
+            // aligned 16-byte load returns every metadata byte; the lane extracts the
+            // same d/dmin floats and integer scale/min as Q5_KBlock::scale_min with
+            // per-lane byte/bit masks (groups 0..3 take low/mid & 0x3F; groups 4..7
+            // take the packed top nibble | low/mid bits 6..7 shifted into 4..5)
+            // instead of the separate half/byte loads.
+            const uint4 header = *reinterpret_cast<const uint4*>(block);
+            const float2 dm =
+                __half22float2(*reinterpret_cast<const __half2*>(&header.x));
+            const std::uint32_t low_byte =
+                __byte_perm(header.y, 0u, header_selector);
+            const std::uint32_t mid_byte =
+                __byte_perm(header.z, 0u, header_selector);
+            const std::uint32_t top_byte =
+                __byte_perm(header.w, 0u, header_selector);
+            const int scale = static_cast<int>(
+                ((low_byte >> header_shift) & header_mask) |
+                (top_byte & top_mask));
+            const int minimum = static_cast<int>(
+                ((mid_byte >> header_shift) & header_mask) |
+                ((top_byte >> 4) & top_mask));
+            const float alpha = dm.x * static_cast<float>(scale);
+            const float beta = dm.y * static_cast<float>(minimum);
+            const std::uint8_t* ql = block + 48 + (group >> 1) * 32;
+            const std::uint32_t ql_low =
+                *reinterpret_cast<const std::uint32_t*>(ql + weight_offset);
+            const std::uint32_t ql_high =
+                *reinterpret_cast<const std::uint32_t*>(ql + 16 + weight_offset);
+            const std::uint32_t qh_low =
+                *reinterpret_cast<const std::uint32_t*>(block + 16 + weight_offset);
+            const std::uint32_t qh_high =
+                *reinterpret_cast<const std::uint32_t*>(block + 32 + weight_offset);
+            const int packed_low =
+                static_cast<int>((ql_low >> nibble_shift) & 0x0F0F0F0Fu) |
+                static_cast<int>(((qh_low >> group) & 0x01010101u) << 4);
+            const int packed_high =
+                static_cast<int>((ql_high >> nibble_shift) & 0x0F0F0F0Fu) |
+                static_cast<int>(((qh_high >> group) & 0x01010101u) << 4);
+    #pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                // The lane's two activation words are adjacent, so they are one
+                // load (q8_workspace.cuh).
+                const int2 pair = *reinterpret_cast<const int2*>(
+                    xq + act_off + static_cast<std::size_t>(t) * in_dim);
+                // The min term needs the whole 32-value block's activation sum and
+                // pays it once per unit, so lane 0 of the unit carries it. The plane
+                // also carries the block's q8 scale, so one 8-byte load replaces the
+                // scale load and the block sum every output row's warp would
+                // otherwise recompute.
+                const float2 entry =
+                    min_terms[term_off + static_cast<std::size_t>(t) * units32];
+                const float ascale = entry.x;
+                const float block_sum = entry.y;
+                const int dot = __dp4a(packed_low, pair.x,
+                                       __dp4a(packed_high, pair.y, 0));
+                // Lanes 1-3 add exactly zero, so the block sum is counted once.
+                const float min_term = tile.lane_in_unit == 0 ? -beta : 0.0f;
+                sums[0][t] +=
+                    (alpha * static_cast<float>(dot) + min_term * block_sum) * ascale;
+            }
+            block += Q5_KBlock::kBytes;
+            act_off += Q5_KBlock::kSize;
+            term_off += Q5_KBlock::kSubBlocks;
+        }
+        write_tile<1, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,
+                              tile.lane, y);
     }
-    write_tile<1, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,
-                          tile.lane, y);
     chain_trigger();
 }
 
@@ -1856,10 +1977,22 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
                          xq, xscale, blocks, min_terms);
         }
     }
-    launch_chain(true, kThreadsPerBlock,
-        linear_q5k_dp4a_kernel<Tokens>, tile_grid<Tokens, 1>(tokens, out_dim),
-        static_cast<const std::uint8_t*>(weight), xq, min_terms, out_dim, in_dim,
-        epilogue, y);
+    // A single-token-tile launch (the decode widths, 1..8) uses the two-lane
+    // per-subblock map; multi-tile prefill chunks (tokens > Tokens) keep the
+    // four-lane body so their launch timings and accumulation order stay put.
+    if (tokens == Tokens) {
+        launch_chain(true, kThreadsPerBlock,
+            linear_q5k_dp4a_kernel<Tokens, true>,
+            tile_grid<Tokens, 1>(tokens, out_dim),
+            static_cast<const std::uint8_t*>(weight), xq, min_terms, out_dim,
+            in_dim, epilogue, y);
+    } else {
+        launch_chain(true, kThreadsPerBlock,
+            linear_q5k_dp4a_kernel<Tokens, false>,
+            tile_grid<Tokens, 1>(tokens, out_dim),
+            static_cast<const std::uint8_t*>(weight), xq, min_terms, out_dim,
+            in_dim, epilogue, y);
+    }
 }
 
 // Row-split lane path: one block per output row with every warp splitting the

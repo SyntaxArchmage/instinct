@@ -3487,6 +3487,8 @@ void check_gdn_batch_bitwise() {
          "gdn ssm_out q4_1"},
         {5120, 6144, kQ5K, false, EpilogueMode::Residual,
          "gdn ssm_out q5_k"},
+        {517, 768, kQ5K, false, EpilogueMode::Residual,
+         "gdn ssm_out q5_k odd"},
         {5120, 17408, kQ4, true, EpilogueMode::Residual, "gdn down q4_0"},
         {5120, 17408, kQ4_1, true, EpilogueMode::Residual, "gdn down q4_1"},
     };
@@ -3682,6 +3684,22 @@ void check_q4_1_two_lane_bitwise() {
     }
     check_prefill_batch_bitwise(weight, instinct::kernel::kTypeQ4_1, out_dim,
                                 in_dim, 32, "cuda linear q4_1 two-lane");
+}
+
+// The two-lane Q5_K decode mapping (two lanes per 32-value sub-block, 16 unit
+// slots = two 256-value blocks per warp iteration) must stay bitwise with the
+// single-token decode at every batch width. out_dim 517 is odd and in_dim 768
+// is three 256-value blocks, so both the row mask and the odd-block-pair guard
+// are exercised.
+void check_q5_k_two_lane_bitwise() {
+    constexpr int out_dim = 517;
+    constexpr int in_dim = 768;
+    const auto weight =
+        instinct::test::q5_k_data(static_cast<std::size_t>(out_dim) * in_dim);
+    for (int seq = 2; seq <= 8; ++seq) {
+        check_prefill_batch_bitwise(weight, instinct::kernel::kTypeQ5_K, out_dim,
+                                    in_dim, seq, "cuda linear q5_k two-lane");
+    }
 }
 
 // The width-4 Q4_0/Q4_1 decode tail now runs the Rows=3 four-warp tile: each
@@ -4321,6 +4339,7 @@ int main() {
         check_q4_width4_rows3_bitwise();
         check_q6_k_decode_bitwise();
         check_q4_1_two_lane_bitwise();
+        check_q5_k_two_lane_bitwise();
         check_q4_decode_rows3_bitwise();
         check_rms_norm_q4();
         check_q8_quantizer();
