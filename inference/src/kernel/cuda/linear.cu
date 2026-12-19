@@ -59,6 +59,10 @@ constexpr int kBlocksPerSmPairTile = 5;
 // The width-8 fused GDN prologue pair tile runs Rows=4 in four-warp blocks
 // (16 rows per block) at three blocks/SM, a 168-register budget.
 constexpr int kBlocksPerSmWidePairTile = 3;
+// The fused GDN prologue triple tile runs four-warp blocks at four blocks/SM
+// (128-register budget), the same 16 resident warps per SM as the eight-warp
+// two-block launch with twice the CTA granularity.
+constexpr int kBlocksPerSmTripleTile = 4;
 // The Q5_K multi-token decode tile (Tokens<=2) carries two weight iterations
 // in flight, which fits the 42-register budget of six blocks per SM and puts
 // its 640-block 5120-row grid in one wave; four iterations land on 64
@@ -2546,9 +2550,12 @@ void launch_q4_triple(const void* first_weight, const void* second_weight,
 // second_out wk and third_out wv row blocks, each running the Rows=4 Q4_0 tile
 // body over Tokens tokens from dp4a_tile_generic_tile. Every output row keeps
 // the per-row reduction order of the dispatches it replaces, so wq/wk/wv stay
-// bitwise with them while the pair's activation reads drop fourfold.
-template <int Tokens>
-__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
+// bitwise with them while the pair's activation reads drop fourfold. The block
+// width is a template parameter so the decode launch can use four-warp CTAs
+// with CtaWarps * kRows rows per block.
+template <int Tokens, int CtaWarps = kWarpRowsPerBlock,
+          int MinBlocks = kBlocksPerSmRows>
+__global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
     linear_q4_triple_tile_kernel(const std::uint8_t* __restrict__ first_weight,
                                  const std::uint8_t* __restrict__ second_weight,
                                  const std::uint8_t* __restrict__ third_weight,
@@ -2563,12 +2570,12 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     const int block = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int rows_per_block = kWarpRowsPerBlock * kRows;
+    const int rows_per_block = CtaWarps * kRows;
     const int first_blocks = (first_out + rows_per_block - 1) / rows_per_block;
     if (block < first_blocks) {
         const WarpTile<kRows, Tokens> tile{
             lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
-            (block * kWarpRowsPerBlock + warp) * kRows, 0};
+            (block * CtaWarps + warp) * kRows, 0};
         dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
             first_weight, xq, xscale, first_out, in_dim, {}, first_y, tile);
         return;
@@ -2579,14 +2586,14 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     if (local < second_blocks) {
         const WarpTile<kRows, Tokens> tile{
             lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
-            (local * kWarpRowsPerBlock + warp) * kRows, 0};
+            (local * CtaWarps + warp) * kRows, 0};
         dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
             second_weight, xq, xscale, second_out, in_dim, {}, second_y, tile);
         return;
     }
     const WarpTile<kRows, Tokens> tile{
         lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
-        ((local - second_blocks) * kWarpRowsPerBlock + warp) * kRows, 0};
+        ((local - second_blocks) * CtaWarps + warp) * kRows, 0};
     dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
         third_weight, xq, xscale, third_out, in_dim, {}, third_y, tile);
     chain_trigger();
@@ -2598,13 +2605,14 @@ void launch_q4_triple_tile(const void* first_weight, const void* second_weight,
                            const float* xscale, int first_out, int second_out,
                            int third_out, int in_dim, float* first_y,
                            float* second_y, float* third_y) {
-    const int rows_per_block = kWarpRowsPerBlock * kRowsPerWarp;
+    const int rows_per_block = kQ4TileWarps * kRowsPerWarp;
     const int first_blocks = (first_out + rows_per_block - 1) / rows_per_block;
     const int second_blocks =
         (second_out + rows_per_block - 1) / rows_per_block;
     const int third_blocks = (third_out + rows_per_block - 1) / rows_per_block;
-    launch_chain(true, kThreadsPerBlock,
-        linear_q4_triple_tile_kernel<Tokens>,
+    launch_chain(true, dim3(kQ4TileWarps * 32),
+        linear_q4_triple_tile_kernel<Tokens, kQ4TileWarps,
+                                     kBlocksPerSmTripleTile>,
         dim3(static_cast<unsigned>(first_blocks + second_blocks + third_blocks)),
         static_cast<const std::uint8_t*>(first_weight),
         static_cast<const std::uint8_t*>(second_weight),
