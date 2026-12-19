@@ -2788,8 +2788,7 @@ void launch_q4_pair_narrow_pair_width(
                 softplus_args, wide_y, second_y, sigmoid_y, softplus_y);
             break;
         case 8:
-            launch_q4_pair_narrow_pair_tile<8, kRowsPerWarp,
-                                            kBlocksPerSmWidePairTile>(
+            launch_q4_pair_narrow_pair_tile<8, 3, kBlocksPerSmWidePairTile>(
                 wide_weight, second_weight, sigmoid_weight, softplus_weight, x,
                 xq, xscale, wide_out, second_out, narrow_out, in_dim,
                 softplus_args, wide_y, second_y, sigmoid_y, softplus_y);
