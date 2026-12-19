@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 // KV cache backend and mechanism switches, loaded from a JSON file. See
@@ -9,7 +10,7 @@
 namespace instinct::runtime {
 
 enum class KvBackend { ContiguousSnapshot, PagedRadix };
-enum class KvTier { F32 };
+enum class KvTier { F32, HostOffload };
 
 struct KvCacheConfig {
     KvBackend backend = KvBackend::ContiguousSnapshot;
@@ -19,6 +20,8 @@ struct KvCacheConfig {
     bool pending_dedup = false;
     bool semantic_pin = false;
     KvTier kv_tier = KvTier::F32;
+    // Prompt tokens the host tier may hold when kv_tier is host_offload.
+    std::uint32_t host_cache_tokens = 524288;
     bool persist = false;
 };
 

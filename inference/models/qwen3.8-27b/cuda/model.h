@@ -8,6 +8,7 @@
 
 #include "runtime/cuda/device_buffer.h"
 #include "runtime/cuda/device_matrix.h"
+#include "runtime/cuda/pinned_buffer.h"
 
 #include <cstdint>
 #include <optional>
@@ -41,6 +42,26 @@ struct DeviceSnapshot {
     bool has_last_hidden = false;
     runtime::cuda::DeviceBuffer last_hidden;
     std::vector<DeviceGdnState> gdn;  // per layer; empty for attention layers
+};
+
+// A session's state parked in page-locked host memory: the used KV positions of
+// every attention layer, the GDN buffers, the last hidden, and the counters.
+// Enough to rebuild the device state without prefilling again.
+struct DeviceHostLayer {
+    runtime::cuda::PinnedBuffer k;
+    runtime::cuda::PinnedBuffer v;
+    runtime::cuda::PinnedBuffer window;
+    runtime::cuda::PinnedBuffer recurrent;
+    int kv_dim = 0;  // 0 when the layer carries no KV cache
+};
+
+struct DeviceHostImage {
+    std::vector<DeviceHostLayer> layers;
+    DeviceHostLayer mtp;
+    runtime::cuda::PinnedBuffer hidden;
+    int length = 0;
+    int mtp_length = 0;
+    int last_hidden_position = -1;
 };
 
 // Device MTP draft head: one block (always full attention) plus the nextn
@@ -89,6 +110,7 @@ struct DeviceModelState {
 class DeviceModel {
 public:
     using Snapshot = DeviceSnapshot;
+    using HostImage = DeviceHostImage;
     using BatchState = DeviceBatchState;
 
     static std::optional<DeviceModel> load(const loader::GgufModel& model,
@@ -159,6 +181,19 @@ public:
     // device copy failure.
     bool clone_state(const DeviceModelState& source,
                      DeviceModelState* destination) const;
+
+    // Parks `source` in pinned host memory (the same state clone_state copies)
+    // and rebuilds a device state from the image into a fresh new_state()
+    // destination. The caller drops the device state after offload_state to
+    // reclaim its memory. Both return false on a failed state, a size mismatch,
+    // or a copy failure.
+    bool offload_state(const DeviceModelState& source, DeviceHostImage* image) const;
+    // Bounds the pinned blocks kept for reuse between offloads (see
+    // PinnedBuffer). Call once before the first offload.
+    static void set_host_image_pool_limit(std::size_t bytes) {
+        runtime::cuda::PinnedBuffer::set_pool_limit(bytes);
+    }
+    bool reload_state(const DeviceHostImage& image, DeviceModelState* destination) const;
 
     const Config& config() const { return config_; }
 

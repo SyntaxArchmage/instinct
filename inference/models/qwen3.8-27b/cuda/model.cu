@@ -415,6 +415,99 @@ bool DeviceModel::clone_state(const DeviceModelState& source,
     return true;
 }
 
+bool DeviceModel::offload_state(const DeviceModelState& source,
+                                DeviceHostImage* image) const {
+    if (image == nullptr || source.failed || source.layers.size() != layers_.size() ||
+        source.length < 0) {
+        return false;
+    }
+    const auto park = [&](const DeviceLayerState& from, DeviceHostLayer* to) {
+        const auto& attention = from.attention;
+        to->kv_dim = 0;
+        if (attention.kv_dim > 0 && source.length > 0) {
+            const std::size_t bytes = static_cast<std::size_t>(source.length) *
+                                      attention.kv_dim * sizeof(float);
+            if (!to->k.allocate(bytes) || !to->v.allocate(bytes) ||
+                !attention.k.download(to->k.data(), bytes) ||
+                !attention.v.download(to->v.data(), bytes)) {
+                return false;
+            }
+            to->kv_dim = attention.kv_dim;
+        }
+        if (from.gdn.window.size() > 0) {
+            if (!to->window.allocate(from.gdn.window.size()) ||
+                !to->recurrent.allocate(from.gdn.recurrent.size()) ||
+                !from.gdn.window.download(to->window.data(), to->window.size()) ||
+                !from.gdn.recurrent.download(to->recurrent.data(),
+                                             to->recurrent.size())) {
+                return false;
+            }
+        }
+        return true;
+    };
+    DeviceHostImage parked;
+    parked.layers.resize(source.layers.size());
+    for (std::size_t layer = 0; layer < source.layers.size(); ++layer) {
+        if (!park(source.layers[layer], &parked.layers[layer])) return false;
+    }
+    if (!park(source.mtp, &parked.mtp)) return false;
+    if (source.last_hidden_position >= 0) {
+        const std::size_t hidden_bytes =
+            static_cast<std::size_t>(config_.embedding_length) * sizeof(float);
+        if (!parked.hidden.allocate(hidden_bytes) ||
+            !source.hidden_b.download(parked.hidden.data(), hidden_bytes)) {
+            return false;
+        }
+    }
+    parked.length = source.length;
+    parked.mtp_length = source.mtp_length;
+    parked.last_hidden_position = source.last_hidden_position;
+    *image = std::move(parked);
+    return true;
+}
+
+bool DeviceModel::reload_state(const DeviceHostImage& image,
+                               DeviceModelState* destination) const {
+    if (destination == nullptr || destination->failed ||
+        destination->layers.size() != layers_.size() ||
+        image.layers.size() != layers_.size() || image.length < 0) {
+        return false;
+    }
+    const auto unpark = [&](const DeviceHostLayer& from, DeviceLayerState* to) {
+        if (from.kv_dim > 0 && image.length > 0) {
+            if (!to->attention.reserve(image.length, from.kv_dim, 0) ||
+                !to->attention.k.upload(from.k.data(), from.k.size()) ||
+                !to->attention.v.upload(from.v.data(), from.v.size())) {
+                return false;
+            }
+        }
+        if (from.window.size() > 0) {
+            if (!to->gdn.window.reserve(from.window.size()) ||
+                !to->gdn.recurrent.reserve(from.recurrent.size()) ||
+                !to->gdn.window.upload(from.window.data(), from.window.size()) ||
+                !to->gdn.recurrent.upload(from.recurrent.data(),
+                                          from.recurrent.size())) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (std::size_t layer = 0; layer < image.layers.size(); ++layer) {
+        if (!unpark(image.layers[layer], &destination->layers[layer])) return false;
+    }
+    if (!unpark(image.mtp, &destination->mtp)) return false;
+    if (image.last_hidden_position >= 0) {
+        if (!destination->hidden_b.reserve(image.hidden.size()) ||
+            !destination->hidden_b.upload(image.hidden.data(), image.hidden.size())) {
+            return false;
+        }
+    }
+    destination->last_hidden_position = image.last_hidden_position;
+    destination->length = image.length;
+    destination->mtp_length = image.mtp_length;
+    return true;
+}
+
 bool DeviceModel::speculative_step(const float* logits, DeviceModelState* state,
                                    DeviceSnapshot* scratch, float* next_logits,
                                    std::int32_t tokens[2], bool* accepted,

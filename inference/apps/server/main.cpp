@@ -9,6 +9,7 @@
 #include "loader/file.h"
 #include "loader/gguf.h"
 #include "qwen3.8-27b/chat_template.h"
+#include "qwen3.8-27b/kv_geometry.h"
 #include "qwen3.8-27b/model.h"
 #include "scheduler/kv_blocks.h"
 #include "scheduler/scheduler.h"
@@ -42,6 +43,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <variant>
 #include <string_view>
@@ -552,9 +554,21 @@ public:
     bool eligible(std::size_t prompt_len) const {
         return enabled() && prompt_len > 0 && prompt_len <= budget_;
     }
-    std::size_t entries() const { return entries_.size(); }
+    // Entries and tokens held on the device. Parked entries are counted apart.
+    std::size_t entries() const { return resident_; }
     std::size_t tokens() const { return tokens_; }
     std::size_t evictions() const { return evictions_; }
+
+    // Host tier: an entry the device budget would evict is parked in pinned host
+    // memory instead, up to `tokens` prompt tokens, and rebuilt on a hit. Zero
+    // disables the tier. Reloading is far cheaper than prefilling again.
+    void set_host_budget(std::size_t tokens) { host_budget_ = tokens; }
+    std::size_t host_entries() const { return entries_.size() - resident_; }
+    std::size_t host_tokens() const { return host_tokens_; }
+    std::size_t demotions() const { return demotions_; }
+    std::size_t promotions() const { return promotions_; }
+    std::uint64_t demote_ns() const { return demote_ns_; }
+    std::uint64_t promote_ns() const { return promote_ns_; }
 
     void set_shared_prefix_snapshot(bool on) { shared_prefix_snapshot_ = on; }
     bool shared_prefix_snapshot() const { return shared_prefix_snapshot_; }
@@ -566,6 +580,9 @@ public:
             trie_.match_depth(prompt, static_cast<std::size_t>(prompt_len)));
     }
 
+    // The longest stored prompt that prefixes `prompt`. A parked entry is
+    // rebuilt on the device first; when that fails the entry is dropped and the
+    // lookup is a miss.
     const instinct::frontend::Session<ModelT>* find(
         const std::int32_t* prompt, int prompt_len, bool allow_prefix) {
         if (prompt_len <= 0) return nullptr;
@@ -574,28 +591,19 @@ public:
         if (id == 0) return nullptr;
         const auto found = index_.find(id);
         if (found == index_.end()) return nullptr;
-        entries_.splice(entries_.end(), entries_, found->second);
-        return &entries_.back().session;
+        const Iter hit = found->second;
+        entries_.splice(entries_.end(), entries_, hit);
+        if (hit->image && !promote(hit)) return nullptr;
+        return &hit->session;
     }
 
-    // Evicts LRU entries so the new state and the retained states do not
-    // overlap beyond the configured entry count. Only `store()` calls it: a
-    // request cancelled before it prefilled anything has no entry to make room
-    // for, and evicting for it would let a flood of short deadlines flush the
-    // hot prompt set without ever adding anything.
+    // Makes room on the device for a new entry: LRU resident entries are parked
+    // in host memory when the tier allows it, and evicted otherwise. Only
+    // `store()` calls it: a request cancelled before it prefilled anything has
+    // no entry to make room for, and evicting for it would let a flood of short
+    // deadlines flush the hot prompt set without ever adding anything.
     void make_room(std::size_t prompt_len) {
-        std::size_t evicted = 0;
-        while (!entries_.empty() &&
-               (tokens_ + prompt_len > budget_ ||
-                entries_.size() >= max_entries_)) {
-            tokens_ -= entries_.front().prompt.size();
-            trie_.erase(entries_.front().prompt.data(), entries_.front().prompt.size(),
-                        entries_.front().id);
-            index_.erase(entries_.front().id);
-            entries_.pop_front();
-            ++evicted;
-        }
-        evictions_ += evicted;
+        shed_device(prompt_len, nullptr);
     }
 
     const instinct::frontend::Session<ModelT>* store(
@@ -611,9 +619,10 @@ public:
         entries_.push_back(Entry{std::move(session),
                                  std::vector<std::int32_t>(prompt,
                                                            prompt + prompt_len),
-                                 id});
+                                 id, std::nullopt});
         index_[id] = std::prev(entries_.end());
         tokens_ += static_cast<std::size_t>(prompt_len);
+        ++resident_;
         return &entries_.back().session;
     }
 
@@ -622,17 +631,117 @@ private:
         instinct::frontend::Session<ModelT> session;
         std::vector<std::int32_t> prompt;
         std::uint64_t id;
+        // Set while the entry's model state lives in host memory.
+        std::optional<typename ModelT::HostImage> image;
     };
+    using Iter = typename std::list<Entry>::iterator;
+
+    static std::uint64_t since(std::chrono::steady_clock::time_point start) {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count());
+    }
+
+    Iter first_resident() {
+        return std::find_if(entries_.begin(), entries_.end(),
+                            [](const Entry& e) { return !e.image; });
+    }
+    Iter first_parked(const Entry* keep) {
+        return std::find_if(entries_.begin(), entries_.end(),
+                            [&](const Entry& e) { return e.image && &e != keep; });
+    }
+
+    // Removes an entry from the list, the trie, and the counters.
+    void drop(Iter it) {
+        const std::size_t length = it->prompt.size();
+        trie_.erase(it->prompt.data(), length, it->id);
+        index_.erase(it->id);
+        if (it->image) {
+            host_tokens_ -= length;
+        } else {
+            tokens_ -= length;
+            --resident_;
+        }
+        entries_.erase(it);
+    }
+
+    // Parks a resident entry in host memory, evicting the oldest parked entries
+    // to fit (never `keep`, which may be null). False when the tier is off, the entry cannot fit,
+    // or the copy fails; the caller then evicts it.
+    bool demote(Iter it, const Entry* keep) {
+        const std::size_t length = it->prompt.size();
+        if (host_budget_ == 0 || length > host_budget_) return false;
+        while (host_tokens_ + length > host_budget_) {
+            const Iter parked = first_parked(keep);
+            if (parked == entries_.end()) return false;
+            drop(parked);
+            ++evictions_;
+        }
+        typename ModelT::HostImage image;
+        const auto start = std::chrono::steady_clock::now();
+        std::string error;
+        if (!it->session.offload(&image, &error)) return false;
+        demote_ns_ += since(start);
+        it->image = std::move(image);
+        tokens_ -= length;
+        --resident_;
+        host_tokens_ += length;
+        ++demotions_;
+        return true;
+    }
+
+    // Frees device room for `prompt_len` more tokens and one more entry.
+    void shed_device(std::size_t prompt_len, const Entry* keep) {
+        while (resident_ > 0 &&
+               (tokens_ + prompt_len > budget_ || resident_ >= max_entries_)) {
+            const Iter victim = first_resident();
+            if (!demote(victim, keep)) {
+                drop(victim);
+                ++evictions_;
+            }
+        }
+    }
+
+    // Rebuilds a parked entry on the device. The entry is already the most
+    // recently used, so shedding for it never picks it.
+    bool promote(Iter it) {
+        const std::size_t length = it->prompt.size();
+        shed_device(length, &*it);
+        if (tokens_ + length > budget_ || resident_ >= max_entries_) {
+            drop(it);
+            return false;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        std::string error;
+        if (!it->session.reload(*it->image, &error)) {
+            drop(it);
+            return false;
+        }
+        promote_ns_ += since(start);
+        it->image.reset();
+        host_tokens_ -= length;
+        tokens_ += length;
+        ++resident_;
+        ++promotions_;
+        return true;
+    }
 
     std::list<Entry> entries_;
-    std::unordered_map<std::uint64_t, typename std::list<Entry>::iterator> index_;
+    std::unordered_map<std::uint64_t, Iter> index_;
     instinct::scheduler::PromptTrie trie_;
     std::uint64_t next_id_ = 1;
     bool shared_prefix_snapshot_ = false;
     std::size_t budget_;
     std::size_t max_entries_;
+    std::size_t host_budget_ = 0;
+    std::size_t resident_ = 0;
     std::size_t tokens_ = 0;
+    std::size_t host_tokens_ = 0;
     std::size_t evictions_ = 0;
+    std::size_t demotions_ = 0;
+    std::size_t promotions_ = 0;
+    std::uint64_t demote_ns_ = 0;
+    std::uint64_t promote_ns_ = 0;
 };
 
 // Prompt work reported by a cache acquisition. The serial driver prefills
@@ -1409,6 +1518,7 @@ struct ExecutorOptions {
         instinct::scheduler::ServeMode::Foreground;
     int background_prefill_chunk = 128;
     bool shared_prefix_snapshot = false;
+    std::size_t host_cache_tokens = 0;
 };
 
 template <typename ModelT>
@@ -1420,6 +1530,20 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     PrefillCache<ModelT> cache(options.cache_max_tokens,
                                options.cache_max_entries);
     cache.set_shared_prefix_snapshot(options.shared_prefix_snapshot);
+    cache.set_host_budget(options.host_cache_tokens);
+    if (options.host_cache_tokens != 0) {
+        // Keep released pinned blocks for reuse, bounded by what the host tier
+        // can hold: its KV rows, one GDN state per parked entry (64 at most
+        // assumed), and a little slack. Pinning a fresh block costs far more
+        // than the copy it serves.
+        std::string geometry_error;
+        if (const auto geometry = instinct::models::qwen38::kv_geometry(
+                model.config(), &geometry_error)) {
+            ModelT::set_host_image_pool_limit(
+                options.host_cache_tokens * geometry->bytes_per_token +
+                64 * geometry->gdn_state_bytes + (std::size_t{256} << 20));
+        }
+    }
     // The pool is admission's claim about how many sequences may hold KV at
     // once, not KV memory itself (BlockManager owns none). One full context per
     // concurrent sequence is the widest claim a request can make, so the pool
@@ -1710,6 +1834,14 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         const auto queue_ns = account(handoff->first);
         if (!queue_ns) continue;
         dispatch(handoff->first, std::move(handoff->second), *queue_ns, false);
+    }
+    if (options.host_cache_tokens != 0) {
+        std::fprintf(stderr,
+                     "instinct-server: host tier: demotions=%zu (%.1f ms) "
+                     "promotions=%zu (%.1f ms) parked=%zu entries / %zu tokens\n",
+                     cache.demotions(), static_cast<double>(cache.demote_ns()) / 1e6,
+                     cache.promotions(), static_cast<double>(cache.promote_ns()) / 1e6,
+                     cache.host_entries(), cache.host_tokens());
     }
 }
 
@@ -2024,6 +2156,7 @@ struct ServeOptions {
         instinct::scheduler::ServeMode::Foreground;
     int background_prefill_chunk = 128;
     bool shared_prefix_snapshot = false;
+    std::size_t host_cache_tokens = 0;
 };
 
 template <typename ModelT>
@@ -2142,7 +2275,8 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
                                            cache_max_tokens, cache_max_entries,
                                            options.serve_mode,
                                            options.background_prefill_chunk,
-                                           options.shared_prefix_snapshot};
+                                           options.shared_prefix_snapshot,
+                                           options.host_cache_tokens};
     // One thread: the model is one stream, so a second executor would contend
     // for it rather than add capacity. The queue needs no throttle for that.
     std::thread executor([&queue, &model, executor_options, &stats,
@@ -2364,6 +2498,14 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload &&
+        std::strcmp(backend, "cuda") != 0) {
+        std::fprintf(stderr,
+                     "instinct-server: kv_tier host_offload needs --backend cuda "
+                     "(the cpu model's state is already in host memory)\n");
+        return 2;
+    }
+
     const ServeOptions options{
         static_cast<int>(prefill_chunk),
         static_cast<std::size_t>(cache_tokens),
@@ -2377,7 +2519,10 @@ int main(int argc, char** argv) {
         static_cast<int>(max_queued),
         serve_mode,
         static_cast<int>(background_prefill_chunk),
-        kv_cache_config.shared_prefix_snapshot};
+        kv_cache_config.shared_prefix_snapshot,
+        kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload
+            ? static_cast<std::size_t>(kv_cache_config.host_cache_tokens)
+            : 0};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;
