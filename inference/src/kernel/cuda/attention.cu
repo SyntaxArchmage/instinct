@@ -1117,7 +1117,7 @@ __device__ __forceinline__ void attend_split_heads(
 // kernel on both sides of a bitwise comparison, so the fold is a fixed function
 // of the partials; the CPU reference split checks are tolerance-based and cover
 // the regrouping.
-template <int Values, bool Gated = false>
+template <int Values, bool Gated = false, int CombineWarps = kCombineWarps>
 __device__ __forceinline__ void combine_split_head(
     const float* __restrict__ partials, int head, int heads, int splits,
     float* __restrict__ out, const float* __restrict__ gate, int gate_stride,
@@ -1127,12 +1127,12 @@ __device__ __forceinline__ void combine_split_head(
     const int warp = threadIdx.x >> 5;
     const float* __restrict__ stats =
         partials + static_cast<std::size_t>(heads) * splits * kHeadDim;
-    __shared__ float quarter_max[kCombineWarps];
-    __shared__ float quarter_sum[kCombineWarps];
-    __shared__ float quarter_values[kCombineWarps][32 * Values];
+    __shared__ float quarter_max[CombineWarps];
+    __shared__ float quarter_sum[CombineWarps];
+    __shared__ float quarter_values[CombineWarps][32 * Values];
     if (splits <= 0) return;
     const std::size_t base = static_cast<std::size_t>(head) * splits;
-    const int chunk = (splits + kCombineWarps - 1) / kCombineWarps;
+    const int chunk = (splits + CombineWarps - 1) / CombineWarps;
     const int begin = warp * chunk;
     const int end = min(begin + chunk, splits);
 
@@ -1151,7 +1151,7 @@ __device__ __forceinline__ void combine_split_head(
     __syncthreads();
     float overall_max = -INFINITY;
 #pragma unroll
-    for (int quarter = 0; quarter < kCombineWarps; ++quarter) {
+    for (int quarter = 0; quarter < CombineWarps; ++quarter) {
         overall_max = max(overall_max, quarter_max[quarter]);
     }
 
@@ -1199,13 +1199,13 @@ __device__ __forceinline__ void combine_split_head(
     if (dimension < kHeadDim) {
         float total = quarter_sum[0];
 #pragma unroll
-        for (int quarter = 1; quarter < kCombineWarps; ++quarter) {
+        for (int quarter = 1; quarter < CombineWarps; ++quarter) {
             total += quarter_sum[quarter];
         }
         const float inv_sum = 1.0f / total;
         float value = quarter_values[0][dimension];
 #pragma unroll
-        for (int quarter = 1; quarter < kCombineWarps; ++quarter) {
+        for (int quarter = 1; quarter < CombineWarps; ++quarter) {
             value += quarter_values[quarter][dimension];
         }
         const float raw = value * inv_sum;
@@ -1276,16 +1276,16 @@ __global__ void attention_split_batch_kernel(AttentionPointers pointers, int hea
     chain_trigger();
 }
 
-template <int Values, bool Gated = false>
+template <int Values, bool Gated = false, int CombineWarps = kCombineWarps>
 __global__ void attention_combine_batch_kernel(
     AttentionPointers pointers, int heads, const float* __restrict__ gate,
     int gate_stride, int8_t* __restrict__ q8, float* __restrict__ scales) {
     chain_wait();
-    // One block per (sequence, head), kCombineWarps warps splitting the range.
+    // One block per (sequence, head), CombineWarps warps splitting the range.
     const int sequence = static_cast<int>(blockIdx.z);
     const int h = static_cast<int>(blockIdx.x);
     if (h >= heads) return;
-    combine_split_head<Values, Gated>(
+    combine_split_head<Values, Gated, CombineWarps>(
         pointers.partials[sequence], h, heads, pointers.splits[sequence],
         pointers.out[sequence], gate, gate_stride, q8, scales);
     chain_trigger();
@@ -1465,16 +1465,40 @@ void launch_attention_split_batch(AttentionPointers pointers, int heads,
                  attention_split_batch_kernel<Values, HeadsPerWarp>,
                  dim3(split_blocks, 1, 1), pointers, heads, kv_heads,
                  total_warps);
+    // Shallow split counts (the four-split ladder rung below 256 keys) need
+    // only eight warps for the fold and fit several blocks per SM at 256
+    // threads; deeper split counts keep the 32-warp combine.
+    int max_splits = 0;
+    for (int index = 0; index < batch; ++index) {
+        if (pointers.splits[index] > max_splits) {
+            max_splits = pointers.splits[index];
+        }
+    }
+    const bool shallow_combine = max_splits <= 8;
     if (gate != nullptr && q8 != nullptr && scales != nullptr) {
-        launch_chain(true, dim3(32 * kCombineWarps),
-                     attention_combine_batch_kernel<Values, true>,
-                     dim3(combine_blocks, 1, batch), pointers, heads, gate,
-                     gate_stride, q8, scales);
+        if (shallow_combine) {
+            launch_chain(true, dim3(32 * 8),
+                         attention_combine_batch_kernel<Values, true, 8>,
+                         dim3(combine_blocks, 1, batch), pointers, heads, gate,
+                         gate_stride, q8, scales);
+        } else {
+            launch_chain(true, dim3(32 * kCombineWarps),
+                         attention_combine_batch_kernel<Values, true>,
+                         dim3(combine_blocks, 1, batch), pointers, heads, gate,
+                         gate_stride, q8, scales);
+        }
     } else {
-        launch_chain(true, dim3(32 * kCombineWarps),
-                     attention_combine_batch_kernel<Values, false>,
-                     dim3(combine_blocks, 1, batch), pointers, heads, nullptr, 0,
-                     nullptr, nullptr);
+        if (shallow_combine) {
+            launch_chain(true, dim3(32 * 8),
+                         attention_combine_batch_kernel<Values, false, 8>,
+                         dim3(combine_blocks, 1, batch), pointers, heads,
+                         nullptr, 0, nullptr, nullptr);
+        } else {
+            launch_chain(true, dim3(32 * kCombineWarps),
+                         attention_combine_batch_kernel<Values, false>,
+                         dim3(combine_blocks, 1, batch), pointers, heads,
+                         nullptr, 0, nullptr, nullptr);
+        }
     }
 }
 
