@@ -529,7 +529,7 @@ __device__ __forceinline__ void dp4a_decode_row(
 // or unsigned plus the block's (d, m) for Q4_1 (w = d * q + m, so the tile adds
 // m * sum(a), the same int8 activation summed against ones).
 template <typename Unit, int Tokens, int Rows, int UnitUnroll = 2,
-          bool WalkRowPointers = false>
+          bool WalkRowPointers = false, int StaticInDim = 0>
 __device__ __forceinline__ void dp4a_tile_generic_tile(
     const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
     const float* __restrict__ xscale, int out_dim, int in_dim,
@@ -537,7 +537,10 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
     const WarpTile<Rows, Tokens>& tile) {
     if (tile.o >= out_dim) return;
     constexpr int kUnits = unit_units_per_warp<Unit>();
-    const int units = in_dim / Unit::kSize;
+    // A non-zero StaticInDim folds the hidden width into the unit count, row
+    // bytes, activation token stride and scale stride.
+    const int width = StaticInDim != 0 ? StaticInDim : in_dim;
+    const int units = width / Unit::kSize;
     const std::size_t row_bytes = static_cast<std::size_t>(units) * Unit::kBytes;
 
     float sums[Rows][Tokens] = {};
@@ -584,7 +587,7 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
                 const std::size_t base =
-                    static_cast<std::size_t>(tile.first + t) * in_dim +
+                    static_cast<std::size_t>(tile.first + t) * width +
                     static_cast<std::size_t>(unit_index) * Unit::kSize +
                     q8_lane_offset(2 * tile.lane_in_unit);
                 // The lane's 16 activation bytes arrive as two int2 loads at
@@ -638,7 +641,7 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
                 const std::size_t base =
-                    static_cast<std::size_t>(tile.first + t) * in_dim +
+                    static_cast<std::size_t>(tile.first + t) * width +
                     static_cast<std::size_t>(unit_index) * Unit::kSize +
                     q8_lane_offset(tile.lane_in_unit);
                 // Both of the lane's activation words arrive as one load; the
@@ -2441,7 +2444,7 @@ void launch_q4_pair_narrow_pair(
 // keeps the per-row reduction order of the dispatches it replaces, so the
 // four outputs stay bitwise with them.
 template <int Tokens, int Rows = kPairTileRows,
-          int MinBlocks = kBlocksPerSmPairTile>
+          int MinBlocks = kBlocksPerSmPairTile, int StaticInDim = 0>
 __global__ void __launch_bounds__(kQ4TileWarps * 32, MinBlocks)
     linear_q4_pair_narrow_pair_tile_kernel(
         const std::uint8_t* __restrict__ wide_weight,
@@ -2483,7 +2486,7 @@ __global__ void __launch_bounds__(kQ4TileWarps * 32, MinBlocks)
             lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
             (local * warps + warp) * kRows, 0};
         dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows, kUnitUnroll,
-                               kWalkRowPointers>(
+                               kWalkRowPointers, StaticInDim>(
             wide_weight, xq, xscale, wide_out, in_dim, {}, wide_y, tile);
         return;
     }
@@ -2491,7 +2494,7 @@ __global__ void __launch_bounds__(kQ4TileWarps * 32, MinBlocks)
         lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
         ((local - wide_blocks) * warps + warp) * kRows, 0};
     dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows, kUnitUnroll,
-                           kWalkRowPointers>(
+                           kWalkRowPointers, StaticInDim>(
         second_weight, xq, xscale, second_out, in_dim, {}, second_y, tile);
     chain_trigger();
 }
@@ -2509,15 +2512,30 @@ void launch_q4_pair_narrow_pair_tile(
     const int wide_blocks = (wide_out + rows_per_block - 1) / rows_per_block;
     const int second_blocks =
         (second_out + rows_per_block - 1) / rows_per_block;
-    launch_chain(true, dim3(kQ4TileWarps * 32),
-        linear_q4_pair_narrow_pair_tile_kernel<Tokens, Rows, MinBlocks>,
-        dim3(static_cast<unsigned>(narrow_blocks + wide_blocks + second_blocks)),
-        static_cast<const std::uint8_t*>(wide_weight),
-        static_cast<const std::uint8_t*>(second_weight),
-        static_cast<const std::uint8_t*>(sigmoid_weight),
-        static_cast<const std::uint8_t*>(softplus_weight), x, xq, xscale, wide_out,
-        second_out, narrow_out, in_dim, softplus_args, wide_y, second_y, sigmoid_y,
-        softplus_y);
+    if (in_dim == 5120) {
+        launch_chain(true, dim3(kQ4TileWarps * 32),
+            linear_q4_pair_narrow_pair_tile_kernel<Tokens, Rows, MinBlocks,
+                                                   5120>,
+            dim3(static_cast<unsigned>(narrow_blocks + wide_blocks +
+                                       second_blocks)),
+            static_cast<const std::uint8_t*>(wide_weight),
+            static_cast<const std::uint8_t*>(second_weight),
+            static_cast<const std::uint8_t*>(sigmoid_weight),
+            static_cast<const std::uint8_t*>(softplus_weight), x, xq, xscale,
+            wide_out, second_out, narrow_out, in_dim, softplus_args, wide_y,
+            second_y, sigmoid_y, softplus_y);
+    } else {
+        launch_chain(true, dim3(kQ4TileWarps * 32),
+            linear_q4_pair_narrow_pair_tile_kernel<Tokens, Rows, MinBlocks, 0>,
+            dim3(static_cast<unsigned>(narrow_blocks + wide_blocks +
+                                       second_blocks)),
+            static_cast<const std::uint8_t*>(wide_weight),
+            static_cast<const std::uint8_t*>(second_weight),
+            static_cast<const std::uint8_t*>(sigmoid_weight),
+            static_cast<const std::uint8_t*>(softplus_weight), x, xq, xscale,
+            wide_out, second_out, narrow_out, in_dim, softplus_args, wide_y,
+            second_y, sigmoid_y, softplus_y);
+    }
 }
 
 void launch_q4_pair_narrow_pair_width(
@@ -2638,7 +2656,7 @@ void launch_q4_triple(const void* first_weight, const void* second_weight,
 // width is a template parameter so the decode launch can use four-warp CTAs
 // with CtaWarps * kRows rows per block.
 template <int Tokens, int CtaWarps = kWarpRowsPerBlock,
-          int MinBlocks = kBlocksPerSmRows>
+          int MinBlocks = kBlocksPerSmRows, int StaticInDim = 0>
 __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
     linear_q4_triple_tile_kernel(const std::uint8_t* __restrict__ first_weight,
                                  const std::uint8_t* __restrict__ second_weight,
@@ -2660,7 +2678,8 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
         const WarpTile<kRows, Tokens> tile{
             lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
             (block * CtaWarps + warp) * kRows, 0};
-        dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
+        dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows, 2, false,
+                               StaticInDim>(
             first_weight, xq, xscale, first_out, in_dim, {}, first_y, tile);
         return;
     }
@@ -2671,14 +2690,16 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
         const WarpTile<kRows, Tokens> tile{
             lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
             (local * CtaWarps + warp) * kRows, 0};
-        dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
+        dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows, 2, false,
+                               StaticInDim>(
             second_weight, xq, xscale, second_out, in_dim, {}, second_y, tile);
         return;
     }
     const WarpTile<kRows, Tokens> tile{
         lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
         ((local - second_blocks) * CtaWarps + warp) * kRows, 0};
-    dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows>(
+    dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows, 2, false,
+                           StaticInDim>(
         third_weight, xq, xscale, third_out, in_dim, {}, third_y, tile);
     chain_trigger();
 }
@@ -2694,14 +2715,29 @@ void launch_q4_triple_tile(const void* first_weight, const void* second_weight,
     const int second_blocks =
         (second_out + rows_per_block - 1) / rows_per_block;
     const int third_blocks = (third_out + rows_per_block - 1) / rows_per_block;
-    launch_chain(true, dim3(kQ4TileWarps * 32),
-        linear_q4_triple_tile_kernel<Tokens, kQ4TileWarps,
-                                     kBlocksPerSmTripleTile>,
-        dim3(static_cast<unsigned>(first_blocks + second_blocks + third_blocks)),
-        static_cast<const std::uint8_t*>(first_weight),
-        static_cast<const std::uint8_t*>(second_weight),
-        static_cast<const std::uint8_t*>(third_weight), xq, xscale, first_out,
-        second_out, third_out, in_dim, first_y, second_y, third_y);
+    if (in_dim == 5120) {
+        launch_chain(true, dim3(kQ4TileWarps * 32),
+            linear_q4_triple_tile_kernel<Tokens, kQ4TileWarps,
+                                         kBlocksPerSmTripleTile, 5120>,
+            dim3(static_cast<unsigned>(first_blocks + second_blocks +
+                                       third_blocks)),
+            static_cast<const std::uint8_t*>(first_weight),
+            static_cast<const std::uint8_t*>(second_weight),
+            static_cast<const std::uint8_t*>(third_weight), xq, xscale,
+            first_out, second_out, third_out, in_dim, first_y, second_y,
+            third_y);
+    } else {
+        launch_chain(true, dim3(kQ4TileWarps * 32),
+            linear_q4_triple_tile_kernel<Tokens, kQ4TileWarps,
+                                         kBlocksPerSmTripleTile, 0>,
+            dim3(static_cast<unsigned>(first_blocks + second_blocks +
+                                       third_blocks)),
+            static_cast<const std::uint8_t*>(first_weight),
+            static_cast<const std::uint8_t*>(second_weight),
+            static_cast<const std::uint8_t*>(third_weight), xq, xscale,
+            first_out, second_out, third_out, in_dim, first_y, second_y,
+            third_y);
+    }
 }
 
 void launch_q4_triple_width(int seq, const void* first_weight,
