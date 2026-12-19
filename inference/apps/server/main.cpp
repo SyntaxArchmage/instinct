@@ -133,7 +133,8 @@ void usage() {
         "  --prefill-cache-entries N cached prompt entries (default 8; 0 disables)\n"
         "  --kv-cache-config FILE  kv-cache-config.v1 JSON (default: built-in). Accepted:\n"
         "                       shared_prefix_snapshot, kv_tier host_offload (cuda only,\n"
-        "                       needs the prefill cache on); pending_dedup, semantic_pin,\n"
+        "                       needs the prefill cache on), prefill_chunk (overrides\n"
+        "                       --prefill-chunk); pending_dedup, semantic_pin,\n"
         "                       persist and paged_radix are rejected until implemented\n"
         "  --build-info         print the source commit this binary was built from and exit\n"
         "endpoints:\n"
@@ -2561,6 +2562,11 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // The config file is part of the recorded configuration, so its chunk wins
+    // over the flag when both are given.
+    if (kv_cache_config.prefill_chunk != 0) {
+        prefill_chunk = static_cast<long>(kv_cache_config.prefill_chunk);
+    }
     if (kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload &&
         std::strcmp(backend, "cuda") != 0) {
         std::fprintf(stderr,

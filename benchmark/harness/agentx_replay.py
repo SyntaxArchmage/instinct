@@ -54,6 +54,10 @@ PRESETS = {
     "generated": {"cache_generated_tokens": True},
     "snapshot": {"shared_prefix_snapshot": True},
     "host": {"kv_tier": "host_offload"},
+    # Chunk size as a switch, on top of the base cache: the personal-agent
+    # workload may prefer a different split, left to study later.
+    "chunk64": {"prefill_chunk": 64},
+    "chunk256": {"prefill_chunk": 256},
     "all": {"cache_generated_tokens": True, "shared_prefix_snapshot": True,
             "kv_tier": "host_offload"},
 }

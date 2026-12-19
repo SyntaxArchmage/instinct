@@ -43,13 +43,14 @@ void check_full_file_is_parsed() {
     const auto path = write_temp(
         "kvcfg-full.json",
         R"({"schema": "kv-cache-config.v1", "backend": "paged_radix",
-            "kv_tier": "f32", "shared_prefix_snapshot": true, "cache_generated_tokens": true,
+            "kv_tier": "f32", "prefill_chunk": 256, "shared_prefix_snapshot": true, "cache_generated_tokens": true,
             "pending_dedup": true,
             "semantic_pin": true, "persist": true})");
     KvCacheConfig config;
     std::string error;
     CHECK(load_kv_cache_config(path, &config, &error));
     CHECK(config.backend == KvBackend::PagedRadix);
+    CHECK(config.prefill_chunk == 256);
     CHECK(config.shared_prefix_snapshot && config.cache_generated_tokens &&
           config.pending_dedup &&
           config.semantic_pin && config.persist);
@@ -69,13 +70,15 @@ void check_host_tier_is_parsed() {
 
 void check_bad_host_budget_is_rejected() {
     for (const char* value : {"0", "-5", "1.5", "\"many\""}) {
-        const auto path = write_temp(
-            "kvcfg-hostbad.json",
-            std::string(R"({"schema": "kv-cache-config.v1", "host_cache_tokens": )") +
-                value + "}");
-        KvCacheConfig config;
-        std::string error;
-        CHECK(!load_kv_cache_config(path, &config, &error));
+        for (const char* key : {"host_cache_tokens", "prefill_chunk"}) {
+            const auto path = write_temp(
+                "kvcfg-numbad.json",
+                std::string(R"({"schema": "kv-cache-config.v1", ")") + key + "\": " +
+                    value + "}");
+            KvCacheConfig config;
+            std::string error;
+            CHECK(!load_kv_cache_config(path, &config, &error));
+        }
     }
 }
 
