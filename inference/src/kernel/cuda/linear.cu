@@ -1625,6 +1625,145 @@ __global__ void __launch_bounds__(
     chain_trigger();
 }
 
+// Two-row warp tile for the deployed Q5_K ssm_out decode (6144-wide, 24 even
+// blocks): each warp owns two adjacent output rows, so the per-block-pair
+// activation int4 and min-term float2 entry load once and feed both rows while
+// each row decodes its own block header and qs words in the one-row block
+// order. The static width folds the unit count, row bytes and strides; the
+// clamp covers a trailing odd row through the shared epilogue's row guard.
+template <int Tokens>
+__global__ void __launch_bounds__(kThreadsPerBlock, 3)
+    linear_q5k_dp4a_rows2_kernel(const std::uint8_t* __restrict__ weight,
+                                 const int8_t* __restrict__ xq,
+                                 const float2* __restrict__ min_terms,
+                                 int out_dim, int in_dim,
+                                 EpilogueArgs epilogue, float* y) {
+    chain_wait();
+    constexpr int kWidth = 6144;
+    constexpr int kUnits = kWidth / Q5_KBlock::kSize;
+    constexpr int kUnits32 = kWidth / kQ8BlockValues;
+    constexpr std::size_t kRowBytes =
+        static_cast<std::size_t>(kUnits) * Q5_KBlock::kBytes;
+    constexpr int kRows = 2;
+    const WarpTile<kRows, Tokens> tile = warp_tile<kRows, Tokens>();
+    if (tile.o >= out_dim) return;
+    const int rows_left = out_dim - tile.o;
+    const std::uint8_t* row_base[kRows];
+#pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+        row_base[r] =
+            weight +
+            static_cast<std::size_t>(tile.o + min(r, rows_left - 1)) *
+                kRowBytes;
+    }
+    const int lane = static_cast<int>(tile.lane);
+    const int half = lane & 1;
+    const int slot = lane >> 1;  // 0..15: two blocks x eight sub-blocks
+    const int block_in_pair = slot >> 3;
+    const int group = slot & 7;
+    const int nibble_shift = (group & 1) ? 4 : 0;
+    const int qoff = 8 * half;
+    const unsigned header_selector =
+        0x4440u | static_cast<unsigned>(group & 3);
+    const bool lower_group = group < 4;
+    const unsigned header_shift = lower_group ? 0u : 2u;
+    const std::uint32_t header_mask = lower_group ? 0x3Fu : 0x30u;
+    const std::uint32_t top_mask = lower_group ? 0u : 0x0Fu;
+    const std::size_t act_base =
+        static_cast<std::size_t>(tile.first) * kWidth +
+        static_cast<std::size_t>(group) * 32 +
+        static_cast<std::size_t>(16 * half);
+    const std::size_t term_base =
+        static_cast<std::size_t>(tile.first) * kUnits32 + group;
+    float sums[kRows][Tokens] = {};
+#pragma unroll((Tokens == 2 || Tokens == 4) ? 4 : 1)
+    for (int bp = 0; bp < kUnits; bp += 2) {
+        const int b = bp + block_in_pair;
+        int p[kRows][4];
+        float alpha[kRows];
+        float beta[kRows];
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            const std::uint8_t* block =
+                row_base[r] + static_cast<std::size_t>(b) * Q5_KBlock::kBytes;
+            const uint4 header = *reinterpret_cast<const uint4*>(block);
+            const float2 dm =
+                __half22float2(*reinterpret_cast<const __half2*>(&header.x));
+            const std::uint32_t low_byte =
+                __byte_perm(header.y, 0u, header_selector);
+            const std::uint32_t mid_byte =
+                __byte_perm(header.z, 0u, header_selector);
+            const std::uint32_t top_byte =
+                __byte_perm(header.w, 0u, header_selector);
+            const int scale = static_cast<int>(
+                ((low_byte >> header_shift) & header_mask) |
+                (top_byte & top_mask));
+            const int minimum = static_cast<int>(
+                ((mid_byte >> header_shift) & header_mask) |
+                ((top_byte >> 4) & top_mask));
+            alpha[r] = dm.x * static_cast<float>(scale);
+            beta[r] = dm.y * static_cast<float>(minimum);
+            const std::uint8_t* ql = block + 48 + (group >> 1) * 32;
+            const std::uint32_t ql_low0 =
+                *reinterpret_cast<const std::uint32_t*>(ql + qoff);
+            const std::uint32_t ql_low1 =
+                *reinterpret_cast<const std::uint32_t*>(ql + qoff + 4);
+            const std::uint32_t ql_hi0 =
+                *reinterpret_cast<const std::uint32_t*>(ql + 16 + qoff);
+            const std::uint32_t ql_hi1 =
+                *reinterpret_cast<const std::uint32_t*>(ql + 20 + qoff);
+            const std::uint32_t qh_low0 =
+                *reinterpret_cast<const std::uint32_t*>(block + 16 + qoff);
+            const std::uint32_t qh_low1 =
+                *reinterpret_cast<const std::uint32_t*>(block + 20 + qoff);
+            const std::uint32_t qh_hi0 =
+                *reinterpret_cast<const std::uint32_t*>(block + 32 + qoff);
+            const std::uint32_t qh_hi1 =
+                *reinterpret_cast<const std::uint32_t*>(block + 36 + qoff);
+            p[r][0] =
+                static_cast<int>((ql_low0 >> nibble_shift) & 0x0F0F0F0Fu) |
+                static_cast<int>(((qh_low0 >> group) & 0x01010101u) << 4);
+            p[r][1] =
+                static_cast<int>((ql_hi0 >> nibble_shift) & 0x0F0F0F0Fu) |
+                static_cast<int>(((qh_hi0 >> group) & 0x01010101u) << 4);
+            p[r][2] =
+                static_cast<int>((ql_low1 >> nibble_shift) & 0x0F0F0F0Fu) |
+                static_cast<int>(((qh_low1 >> group) & 0x01010101u) << 4);
+            p[r][3] =
+                static_cast<int>((ql_hi1 >> nibble_shift) & 0x0F0F0F0Fu) |
+                static_cast<int>(((qh_hi1 >> group) & 0x01010101u) << 4);
+        }
+        const std::size_t act_off =
+            act_base + static_cast<std::size_t>(b) * Q5_KBlock::kSize;
+        const std::size_t term_off =
+            term_base + static_cast<std::size_t>(b) * Q5_KBlock::kSubBlocks;
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const int4 act = *reinterpret_cast<const int4*>(
+                xq + act_off + static_cast<std::size_t>(t) * kWidth);
+            const float2 entry =
+                min_terms[term_off + static_cast<std::size_t>(t) * kUnits32];
+            const float ascale = entry.x;
+            const float block_sum = entry.y;
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                int dot = __dp4a(p[r][0], act.x, 0);
+                dot = __dp4a(p[r][1], act.y, dot);
+                dot = __dp4a(p[r][2], act.z, dot);
+                dot = __dp4a(p[r][3], act.w, dot);
+                const float min_term = half == 0 ? -beta[r] : 0.0f;
+                sums[r][t] +=
+                    (alpha[r] * static_cast<float>(dot) +
+                     min_term * block_sum) * ascale;
+            }
+        }
+    }
+    write_tile<kRows, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,
+                              tile.lane, y);
+    (void)in_dim;
+    chain_trigger();
+}
+
 // One warp per Rows output elements, tiled over exactly Tokens consecutive
 // tokens so the weight unit and the activation loads are shared across the
 // whole tile. Each remainder width (1..7) gets its own compile-time tile, so
@@ -2192,28 +2331,18 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
     if (tokens == Tokens) {
         if constexpr (Tokens == 2 || Tokens == 4 ||
                       Tokens == kTokensPerWarp) {
-            if ((in_dim / Q5_KBlock::kSize) % 2 == 0) {
-                if constexpr (Tokens == 2 || Tokens == 4) {
-                    if (in_dim == 6144) {
-                        launch_chain(true, kThreadsPerBlock,
-                            linear_q5k_dp4a_kernel<Tokens, true, true, 6144>,
-                            tile_grid<Tokens, 1>(tokens, out_dim),
-                            static_cast<const std::uint8_t*>(weight), xq,
-                            min_terms, out_dim, in_dim, epilogue, y);
-                    } else {
-                        launch_chain(true, kThreadsPerBlock,
-                            linear_q5k_dp4a_kernel<Tokens, true, true>,
-                            tile_grid<Tokens, 1>(tokens, out_dim),
-                            static_cast<const std::uint8_t*>(weight), xq,
-                            min_terms, out_dim, in_dim, epilogue, y);
-                    }
-                } else {
-                    launch_chain(true, kThreadsPerBlock,
-                        linear_q5k_dp4a_kernel<Tokens, true, true>,
-                        tile_grid<Tokens, 1>(tokens, out_dim),
-                        static_cast<const std::uint8_t*>(weight), xq, min_terms,
-                        out_dim, in_dim, epilogue, y);
-                }
+            if (in_dim == 6144) {
+                launch_chain(true, kThreadsPerBlock,
+                    linear_q5k_dp4a_rows2_kernel<Tokens>,
+                    tile_grid<Tokens, 2>(tokens, out_dim),
+                    static_cast<const std::uint8_t*>(weight), xq, min_terms,
+                    out_dim, in_dim, epilogue, y);
+            } else if ((in_dim / Q5_KBlock::kSize) % 2 == 0) {
+                launch_chain(true, kThreadsPerBlock,
+                    linear_q5k_dp4a_kernel<Tokens, true, true>,
+                    tile_grid<Tokens, 1>(tokens, out_dim),
+                    static_cast<const std::uint8_t*>(weight), xq, min_terms,
+                    out_dim, in_dim, epilogue, y);
             } else {
                 launch_chain(true, kThreadsPerBlock,
                     linear_q5k_dp4a_kernel<Tokens, true>,
