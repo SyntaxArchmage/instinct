@@ -26,8 +26,11 @@ using detail::reject;
 
 namespace {
 // Decode at depth splits the KV range across warps. The ladder is H800-measured
-// (27B group harness; numbers and thresholds live in 08 §10).
-constexpr int kDecodeSplitMinKeys = 64;
+// (27B group harness; numbers and thresholds live in 08 §10). Shallow decode
+// depths 33..63 also take the four-split rung: the public-API probe on the 27B
+// head geometry measured split4 16-40% faster than the unsplit one-warp chain
+// for batch 2/4/8 at keys 33..63.
+constexpr int kDecodeSplitMinKeys = 32;
 // The deployed prefill chunk width: the plan rows' exact seq, where the
 // pre-norm and the gate fill their f16 activation tiles.
 constexpr int kPrefillTile = 128;
