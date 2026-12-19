@@ -722,19 +722,20 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
 }
 
 template <typename Unit, int Tokens, int Rows, int UnitUnroll = 2,
-          bool WalkRowPointers = false>
+          bool WalkRowPointers = false, int StaticInDim = 0>
 __device__ __forceinline__ void dp4a_tile_generic(
     const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
     const float* __restrict__ xscale, int out_dim, int in_dim,
     EpilogueArgs epilogue, float* __restrict__ y) {
     constexpr int kLanes = unit_lanes_per_unit<Unit>();
-    dp4a_tile_generic_tile<Unit, Tokens, Rows, UnitUnroll, WalkRowPointers>(
+    dp4a_tile_generic_tile<Unit, Tokens, Rows, UnitUnroll, WalkRowPointers,
+                           StaticInDim>(
         weight, xq, xscale, out_dim, in_dim, epilogue, y,
         warp_tile<Rows, Tokens, kLanes>());
 }
 
 template <typename Unit, int Tokens, int Rows, int UnitUnroll = 2,
-          bool WalkRowPointers = false>
+          bool WalkRowPointers = false, int StaticInDim = 0>
 __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weight,
                                           const int8_t* __restrict__ xq,
                                           const float* __restrict__ xscale,
@@ -743,7 +744,8 @@ __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weigh
     if constexpr (Rows == 1 && Tokens == 1) {
         dp4a_decode_row<Unit>(weight, xq, xscale, out_dim, in_dim, epilogue, y);
     } else {
-        dp4a_tile_generic<Unit, Tokens, Rows, UnitUnroll, WalkRowPointers>(
+        dp4a_tile_generic<Unit, Tokens, Rows, UnitUnroll, WalkRowPointers,
+                          StaticInDim>(
             weight, xq, xscale, out_dim, in_dim, epilogue, y);
     }
 }
@@ -759,7 +761,8 @@ template <typename Unit, int Tokens, int Rows,
                                  ? 4
                                  : kBlocksPerSmDecode)
                           : kBlocksPerSmRows)),
-          int UnitUnroll = 2, bool WalkRowPointers = false>
+          int UnitUnroll = 2, bool WalkRowPointers = false,
+          int StaticInDim = 0>
 __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
     linear_q4_dp4a_kernel(const std::uint8_t* __restrict__ weight,
                           const int8_t* __restrict__ xq,
@@ -779,10 +782,11 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
             (static_cast<int>(blockIdx.y) * warps + warp) * Rows,
             static_cast<int>(blockIdx.x) * Tokens};
         dp4a_tile_generic_tile<Unit, Tokens, Rows, UnitUnroll,
-                               WalkRowPointers>(
+                               WalkRowPointers, StaticInDim>(
             weight, xq, xscale, out_dim, in_dim, epilogue, y, tile);
     } else {
-        dp4a_tile<Unit, Tokens, Rows, UnitUnroll, WalkRowPointers>(
+        dp4a_tile<Unit, Tokens, Rows, UnitUnroll, WalkRowPointers,
+                  StaticInDim>(
             weight, xq, xscale, out_dim, in_dim, epilogue, y);
     }
     chain_trigger();
@@ -1889,6 +1893,19 @@ int full_tile_rows(int out_dim) {
     return grid.x < kMinFullTileBlocks ? 1 : kRowsPerWarp;
 }
 
+template <typename Unit, int Tokens, int Rows, int CtaWarps, int MinBlocks,
+          int UnitUnroll, bool WalkRowPointers, int StaticInDim>
+void launch_q4_dp4a_kernel_config(const void* weight, const int8_t* xq,
+                                  const float* xscale, const dim3 grid,
+                                  int out_dim, int in_dim,
+                                  EpilogueArgs epilogue, float* y) {
+    launch_chain(true, dim3(CtaWarps * 32),
+        linear_q4_dp4a_kernel<Unit, Tokens, Rows, CtaWarps, MinBlocks,
+                              UnitUnroll, WalkRowPointers, StaticInDim>,
+        grid, static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim,
+        in_dim, epilogue, y);
+}
+
 template <typename Unit, int Tokens, int Rows>
 void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xscale,
                          int tokens, int out_dim, int in_dim, EpilogueArgs epilogue,
@@ -1913,13 +1930,37 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
                 tile_grid<Tokens, Rows, kQ4TileWarps>(tokens, out_dim);
             constexpr bool kWalkRowPointers =
                 std::is_same_v<Unit, Q4_0Block>;
-            launch_chain(true, dim3(kQ4TileWarps * 32),
-                linear_q4_dp4a_kernel<Unit, Tokens, Rows, kQ4TileWarps,
-                                      kBlocksPerSmNarrowFull, 1,
-                                      kWalkRowPointers>,
-                dim3(narrow.y, narrow.x),
-                static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim,
-                in_dim, epilogue, y);
+            const dim3 grid(narrow.y, narrow.x);
+            if constexpr (std::is_same_v<Unit, Q4_0Block>) {
+                if (in_dim == 5120) {
+                    launch_q4_dp4a_kernel_config<
+                        Unit, Tokens, Rows, kQ4TileWarps,
+                        kBlocksPerSmNarrowFull, 1, kWalkRowPointers, 5120>(
+                        weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
+                } else if (in_dim == 17408) {
+                    launch_q4_dp4a_kernel_config<
+                        Unit, Tokens, Rows, kQ4TileWarps,
+                        kBlocksPerSmNarrowFull, 1, kWalkRowPointers, 17408>(
+                        weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
+                } else {
+                    launch_q4_dp4a_kernel_config<
+                        Unit, Tokens, Rows, kQ4TileWarps,
+                        kBlocksPerSmNarrowFull, 1, kWalkRowPointers, 0>(
+                        weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
+                }
+            } else {
+                if (in_dim == 17408) {
+                    launch_q4_dp4a_kernel_config<
+                        Unit, Tokens, Rows, kQ4TileWarps,
+                        kBlocksPerSmNarrowFull, 1, kWalkRowPointers, 17408>(
+                        weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
+                } else {
+                    launch_q4_dp4a_kernel_config<
+                        Unit, Tokens, Rows, kQ4TileWarps,
+                        kBlocksPerSmNarrowFull, 1, kWalkRowPointers, 0>(
+                        weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
+                }
+            }
         } else {
             const dim3 grid = tile_grid<Tokens, Rows, kWarps>(tokens, out_dim);
             launch_chain(true, dim3(kWarps * 32),
@@ -1932,12 +1973,24 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
         if constexpr (Rows == 3 && Tokens == 2) {
             // Width 2 selects Rows=3 only on the narrow 5120-row grids, so
             // the Q4_0 tile walks its row pointers there.
-            launch_chain(true, dim3(kWarps * 32),
-                linear_q4_dp4a_kernel<Unit, Tokens, Rows, kWarpRowsPerBlock,
-                                      kBlocksPerSmRows, 4,
-                                      std::is_same_v<Unit, Q4_0Block>>,
-                grid, static_cast<const std::uint8_t*>(weight), xq, xscale,
-                out_dim, in_dim, epilogue, y);
+            if constexpr (std::is_same_v<Unit, Q4_1Block>) {
+                if (in_dim == 17408) {
+                    launch_q4_dp4a_kernel_config<
+                        Unit, Tokens, Rows, kWarpRowsPerBlock, kBlocksPerSmRows,
+                        4, false, 17408>(
+                        weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
+                } else {
+                    launch_q4_dp4a_kernel_config<
+                        Unit, Tokens, Rows, kWarpRowsPerBlock, kBlocksPerSmRows,
+                        4, false, 0>(
+                        weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
+                }
+            } else {
+                launch_q4_dp4a_kernel_config<
+                    Unit, Tokens, Rows, kWarpRowsPerBlock, kBlocksPerSmRows, 4,
+                    std::is_same_v<Unit, Q4_0Block>, 0>(
+                    weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
+            }
         } else if constexpr (Rows == 3 && Tokens == 4 &&
                              std::is_same_v<Unit, Q4_0Block>) {
             if (narrow_rows3(out_dim)) {
@@ -1951,6 +2004,19 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
                     linear_q4_dp4a_kernel<Unit, Tokens, Rows>, grid,
                     static_cast<const std::uint8_t*>(weight), xq, xscale,
                     out_dim, in_dim, epilogue, y);
+            }
+        } else if constexpr (Rows == 3 && Tokens == 4 &&
+                             std::is_same_v<Unit, Q4_1Block>) {
+            if (in_dim == 17408) {
+                launch_q4_dp4a_kernel_config<
+                    Unit, Tokens, Rows, kWarpRowsPerBlock, kBlocksPerSmRows, 2,
+                    false, 17408>(
+                    weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
+            } else {
+                launch_q4_dp4a_kernel_config<
+                    Unit, Tokens, Rows, kWarpRowsPerBlock, kBlocksPerSmRows, 2,
+                    false, 0>(
+                    weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
             }
         } else if constexpr (Tokens == 2 && Rows == 4 &&
                              std::is_same_v<Unit, Q4_0Block>) {
