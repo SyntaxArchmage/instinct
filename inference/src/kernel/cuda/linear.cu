@@ -1932,15 +1932,20 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
                 std::is_same_v<Unit, Q4_0Block>;
             const dim3 grid(narrow.y, narrow.x);
             if constexpr (std::is_same_v<Unit, Q4_0Block>) {
-                if (in_dim == 5120) {
+                if (in_dim == 17408) {
+                    // The 5120-row down matrix runs a three-row tile with two
+                    // units in flight on a 12-row block grid (427 blocks), one
+                    // near-full four-block wave on the four-warp CTA.
+                    const dim3 rows3 =
+                        tile_grid<Tokens, 3, kQ4TileWarps>(tokens, out_dim);
+                    launch_q4_dp4a_kernel_config<
+                        Unit, Tokens, 3, kQ4TileWarps, 3, 2, true, 17408>(
+                        weight, xq, xscale, rows3, out_dim, in_dim, epilogue,
+                        y);
+                } else if (in_dim == 5120) {
                     launch_q4_dp4a_kernel_config<
                         Unit, Tokens, Rows, kQ4TileWarps,
                         kBlocksPerSmNarrowFull, 1, kWalkRowPointers, 5120>(
-                        weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
-                } else if (in_dim == 17408) {
-                    launch_q4_dp4a_kernel_config<
-                        Unit, Tokens, Rows, kQ4TileWarps,
-                        kBlocksPerSmNarrowFull, 1, kWalkRowPointers, 17408>(
                         weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
                 } else {
                     launch_q4_dp4a_kernel_config<
