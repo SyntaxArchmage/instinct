@@ -17,6 +17,9 @@ struct KvCacheConfig {
     // Snapshot the prefix a request shares with a stored prompt, so later
     // sessions with the same system prompt or tools start from it.
     bool shared_prefix_snapshot = false;
+    // After a request finishes, cache its prompt plus the tokens it generated,
+    // so the next turn (which repeats them) starts from there.
+    bool cache_generated_tokens = false;
     bool pending_dedup = false;
     bool semantic_pin = false;
     KvTier kv_tier = KvTier::F32;

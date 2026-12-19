@@ -116,6 +116,12 @@ public:
     // value the sink needs, and the driver already has it.
     using PromptSink =
         std::function<void(int request_id, const Session<ModelT>& session)>;
+    // Called when a sample ends, before its session is destroyed, with the
+    // session still holding the prompt and everything it generated. The server
+    // uses it to cache the finished sequence for the next turn. Not called for
+    // a failed sample.
+    using SampleSink = std::function<void(int request_id, const Session<ModelT>& session,
+                                          FinishReason reason)>;
     // Checked before each prompt chunk and each decode step, so a disconnect
     // stops within one chunk instead of after the whole prompt -- the same
     // granularity GenerateRequest::cancel promises the serial driver.
@@ -139,12 +145,14 @@ public:
     // one run_batch() group; 1 degenerates to one item per call.
     InterleavedSessions(const ModelT& model, scheduler::Scheduler* scheduler,
                         TokenSink on_token = {}, CancelCheck cancel = {},
-                        PromptSink on_prompt = {}, int max_batch = 1)
+                        PromptSink on_prompt = {}, int max_batch = 1,
+                        SampleSink on_sample = {})
         : model_(model),
           scheduler_(scheduler),
           on_token_(std::move(on_token)),
           cancel_(std::move(cancel)),
           on_prompt_(std::move(on_prompt)),
+          on_sample_(std::move(on_sample)),
           max_batch_(max_batch < 1 ? 1 : max_batch),
           vocab_(static_cast<int>(model.config().vocab_size)) {
         if (scheduler_ == nullptr) {
@@ -646,6 +654,7 @@ private:
         // recorded when the failure happened.
         request.failed = session.failed();
         if (request.failed) request.error = session.error();
+        if (on_sample_ && !request.failed) on_sample_(request.id, session, reason);
         // The sequence leaves the driver before the scheduler is told: a caller
         // that reacts to the result (cancel, submit) must not find it still
         // live, and a rehash of `sessions_` would invalidate `slot_entry`.
@@ -872,6 +881,7 @@ private:
     TokenSink on_token_;
     CancelCheck cancel_;
     PromptSink on_prompt_;
+    SampleSink on_sample_;
     SlotMap sessions_;
     RequestMap requests_;
     int next_request_id_ = 0;

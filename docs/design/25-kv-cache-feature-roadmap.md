@@ -14,7 +14,7 @@
 |---|---|---|---|
 | prefix 索引（token trie，最长前缀匹配） | RadixCache `match_prefix` | 默认 | 已做（`PromptTrie`） |
 | host tier | HiCache L2 | `kv_tier: host_offload` | 已做 |
-| 请求结束后缓存生成的 token | 把完成的序列插回 radix tree | `cache_generated_tokens` | 待做 |
+| 请求结束后缓存生成的 token | 把完成的序列插回 radix tree | `cache_generated_tokens` | 已做 |
 | 前缀内的 recurrent state checkpoint（hybrid 模型上的 node split 等价物） | hybrid / Mamba 的 checkpoint 与 tombstone | `prefix_checkpoint_tokens`（0 关闭） | 待做 |
 | cache-aware 调度 | `--schedule-policy lpm`，最长前缀匹配优先 | `schedule_policy: fcfs \| lpm` | 待做 |
 | 存储层 | HiCache L3 | `persist` | 待做 |

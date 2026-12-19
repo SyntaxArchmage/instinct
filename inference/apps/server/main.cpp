@@ -588,10 +588,17 @@ public:
     const instinct::frontend::Session<ModelT>* find(
         const std::int32_t* prompt, int prompt_len, bool allow_prefix) {
         if (prompt_len <= 0) return nullptr;
-        const std::uint64_t id = trie_.longest_prefix(
-            prompt, static_cast<std::size_t>(prompt_len), allow_prefix);
-        if (id == 0) return nullptr;
-        const auto found = index_.find(id);
+        const auto length = static_cast<std::size_t>(prompt_len);
+        auto found = index_.find(trie_.longest_prefix(prompt, length, allow_prefix));
+        // An entry whose logits are stale cannot answer a request of exactly its
+        // length: fall back to a shorter one, so at least one token is forwarded
+        // and the logits come out right.
+        if (found != index_.end() && !found->second->exact_ok &&
+            found->second->prompt.size() == length) {
+            found = (allow_prefix && length > 1)
+                        ? index_.find(trie_.longest_prefix(prompt, length - 1, true))
+                        : index_.end();
+        }
         if (found == index_.end()) return nullptr;
         const Iter hit = found->second;
         entries_.splice(entries_.end(), entries_, hit);
@@ -608,9 +615,12 @@ public:
         shed_device(prompt_len, nullptr);
     }
 
+    // `exact_ok` is false for a source whose saved logits are not the next-token
+    // distribution of exactly this prompt (a finished generation); such an
+    // entry only serves strictly longer requests.
     const instinct::frontend::Session<ModelT>* store(
         instinct::frontend::Session<ModelT> session,
-        const std::int32_t* prompt, int prompt_len) {
+        const std::int32_t* prompt, int prompt_len, bool exact_ok = true) {
         if (!enabled() || prompt_len <= 0 ||
             static_cast<std::size_t>(prompt_len) > budget_) {
             return nullptr;
@@ -629,7 +639,7 @@ public:
         entries_.push_back(Entry{std::move(session),
                                  std::vector<std::int32_t>(prompt,
                                                            prompt + prompt_len),
-                                 id, std::nullopt});
+                                 id, std::nullopt, exact_ok});
         index_[id] = std::prev(entries_.end());
         tokens_ += static_cast<std::size_t>(prompt_len);
         ++resident_;
@@ -643,6 +653,7 @@ private:
         std::uint64_t id;
         // Set while the entry's model state lives in host memory.
         std::optional<typename ModelT::HostImage> image;
+        bool exact_ok = true;
     };
     using Iter = typename std::list<Entry>::iterator;
 
@@ -1507,6 +1518,7 @@ struct DrivenGeneration {
     // already in the cache; re-storing it would duplicate the entry and evict a
     // still-hot neighbour.
     bool cache_store = false;
+    int samples = 1;
 };
 
 // A task the driver cannot own, held until the model is free. At most one, and
@@ -1531,6 +1543,7 @@ struct ExecutorOptions {
     int background_prefill_chunk = 128;
     bool shared_prefix_snapshot = false;
     std::size_t host_cache_tokens = 0;
+    bool cache_generated_tokens = false;
 };
 
 template <typename ModelT>
@@ -1615,8 +1628,43 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         (void)cache.store(std::move(*source), driven.prompt.data(), prompt_len);
         publish_cache_gauges(cache, stats);
     };
+    // Cache the finished sequence (prompt plus what it generated) for the next
+    // turn. The last sampled token is never decoded, so the state covers
+    // position() tokens: the prompt and every generated token but the last.
+    const auto on_sample = [&](int id,
+                               const instinct::frontend::Session<ModelT>& session,
+                               instinct::frontend::FinishReason reason) {
+        if (!options.cache_generated_tokens) return;
+        if (reason != instinct::frontend::FinishReason::Eos &&
+            reason != instinct::frontend::FinishReason::Stop &&
+            reason != instinct::frontend::FinishReason::MaxTokens) {
+            return;
+        }
+        const auto entry = live.find(id);
+        if (entry == live.end() || entry->second.samples != 1) return;
+        const auto& driven = entry->second;
+        const int total = session.position();
+        const int prompt_len = static_cast<int>(driven.prompt.size());
+        const auto& generated = session.tokens();
+        if (total <= prompt_len ||
+            static_cast<std::size_t>(total - prompt_len) > generated.size() ||
+            !cache.eligible(static_cast<std::size_t>(total))) {
+            return;
+        }
+        std::vector<std::int32_t> sequence(driven.prompt);
+        sequence.insert(sequence.end(), generated.begin(),
+                        generated.begin() + (total - prompt_len));
+        std::string error;
+        auto source = instinct::frontend::make_session(
+            model, driven.request, driven.request.sampling, &error);
+        if (!source || !source->adopt_decoded(session, sequence.data(), total, &error)) {
+            return;
+        }
+        (void)cache.store(std::move(*source), sequence.data(), total, false);
+        publish_cache_gauges(cache, stats);
+    };
     InterleavedSessions<ModelT> driver(model, &scheduler, on_token, cancel,
-                                       on_prompt, max_concurrency);
+                                       on_prompt, max_concurrency, on_sample);
 
     // Everything a popped task owes before it runs: the abandoned check, the
     // queue-latency readout (a wait that expired while queued is not latency of
@@ -1675,6 +1723,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         // entry and evict a still-hot neighbour. A miss or a prefix hit has to
         // be stored once the driver's prompt completes.
         entry.cache_store = found.eligible && found.prefix_len < prompt_len;
+        entry.samples = query.samples;
 
         std::string error;
         // A group is one request with one prompt: the driver runs its samples
@@ -2169,6 +2218,7 @@ struct ServeOptions {
     int background_prefill_chunk = 128;
     bool shared_prefix_snapshot = false;
     std::size_t host_cache_tokens = 0;
+    bool cache_generated_tokens = false;
 };
 
 template <typename ModelT>
@@ -2288,7 +2338,8 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
                                            options.serve_mode,
                                            options.background_prefill_chunk,
                                            options.shared_prefix_snapshot,
-                                           options.host_cache_tokens};
+                                           options.host_cache_tokens,
+                                           options.cache_generated_tokens};
     // One thread: the model is one stream, so a second executor would contend
     // for it rather than add capacity. The queue needs no throttle for that.
     std::thread executor([&queue, &model, executor_options, &stats,
@@ -2542,7 +2593,8 @@ int main(int argc, char** argv) {
         kv_cache_config.shared_prefix_snapshot,
         kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload
             ? static_cast<std::size_t>(kv_cache_config.host_cache_tokens)
-            : 0};
+            : 0,
+        kv_cache_config.cache_generated_tokens};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;

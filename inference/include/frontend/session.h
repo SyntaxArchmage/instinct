@@ -148,6 +148,37 @@ public:
         return true;
     }
 
+    // Turns this fresh session into a cache source for a finished sequence: the
+    // prompt plus every token the source decoded. `tokens` is that whole
+    // sequence and must be exactly what the source fed to its model
+    // (`source.position()` tokens). Clones the state so a longer request can
+    // adopt it as a prefix. The logits are NOT trustworthy as the next-token
+    // distribution: a greedy batched decode installs the sampled token from the
+    // device and leaves the host logits stale. Serve exact repeats by forwarding
+    // at least one token. This session must not have started.
+    bool adopt_decoded(const Session& source, const std::int32_t* tokens, int count,
+                       std::string* error = nullptr) {
+        if (position_ != 0 || prompt_complete_ || !tokens_.empty()) {
+            return reject(error, "session has already started");
+        }
+        if (source.failed_ || !source.prompt_complete_ || source.pending_decode_ ||
+            tokens == nullptr || count <= 0 || source.position_ != count) {
+            return reject(error, "source does not cover exactly these tokens");
+        }
+        if (!source.clone_prefilled(&state_, &logits_, error)) {
+            return fail_model(error, "clone_state failed");
+        }
+        try {
+            sampler_.accept_prompt(tokens, count);
+        } catch (const std::exception& exception) {
+            return fail(error, exception.what());
+        }
+        position_ = count;
+        prompt_hash_ = hash_prompt(kPromptHashOffset, tokens, count);
+        prompt_complete_ = true;
+        return true;
+    }
+
     // Adopts a completed prompt as a prefix, leaving the session open for the
     // caller to prefill the remaining tokens. The source must be the full
     // prompt prefix; adopt_prefilled performs the fingerprint and state checks.

@@ -70,6 +70,12 @@ Status: analysis
 - 跨 trace 的 block 共享：**无法从这份语料测出**。`hash_id_scope` 是 `local`，block id 只在单个 trace 内编号，不同 trace 的相同编号没有关系。此前记录的「约 0.90 的 block 跨 trace 共享」是拿不同 trace 的本地编号互相比出来的，**结论无效，已撤回**。同一 trace 内的结论不受影响：子 agent 的 id 与父 agent 不共享前缀，但同一 trace 的多个子 agent 之间共享前缀（起始 id 相同）。
 - 注意：调研文档里“中位输入 142,016”与这里的 p50 254,080 口径不同（前者来自二手统计），以本次实测为准。
 
+- **已实现：`cache_generated_tokens`**（对等 SGLang：把完成的序列插回 cache）。请求结束时，driver 的 `SampleSink` 把「prompt + 已 decode 的生成 token」克隆成一个 cache 条目（`Session::adopt_decoded`），下一轮重复了这些 token 的请求直接命中。最后一个采样的 token 不会被 decode，所以条目覆盖 `position()` 个 token。
+  - 对拍（`benchmark/harness/generated_cache_parity.py`，prompt 1024 + 48 个生成 token，greedy，对比 cache 关闭的参考 server）：R2（prompt + 生成 + 64 个新 token）token 一致，`cache_n` = 1071（prompt 1024 + 47 个生成 token），prompt 耗时 132 ms 对参考 2021 ms。
+  - 对拍发现的 bug：greedy 批量 decode 走 `accept_sampled`，只装入 device argmax 出的 token，**host 的 `logits_` 不更新**，结束时是过期的。R3（请求恰好等于缓存的序列）一开始 token 不一致。修法与 SGLang 一致：这类条目 `exact_ok=false`，只服务更长的请求，恰好等长时退回更短的条目、至少 forward 一个 token（R3 现在 `cache_n` = 1024，一致，101 ms 对 1923 ms）。
+  - 回归：默认配置、512 前缀 replay，cache 开 0.451 s，cache 关 1.438 s，与之前一致。
+  - 限制：只覆盖 interleaving driver 路径（MTP 的串行路径未接）；n > 1 的请求不缓存；克隆整份 state，没有零拷贝（待 `paged_radix`）。
+
 **trace 驱动模拟（`benchmark/harness/trace_sim.py`，AgentX 语料，2026-12-19）**
 - 方法：每个请求的 KV block id（64 token/块）过一个 LRU block cache，命中为开头连续存在的块；device 7,000 块（约 56 GiB，扣掉权重后），host tier 16,384 块（约 128 GiB），deepest-first 触碰（等价于先淘汰叶子）；子 agent 的请求一并计入；只取输入 ≤ 262,144 token 的请求（模型窗口），共 69,162 个；并发任务数按 lane 建模，idle gap 截到 300 s。**block 级命中是上界**：GDN recurrent state 只在存过 entry 的位置可用。`hash_id_scope` 是 local，跨 trace 共享不在数据里，只能当假设测灵敏度。
 - 结果（占总输入 token 的比例；预估时间 = 重算 token / 560 tok/s + 搬回字节 / 46 GB/s）：
