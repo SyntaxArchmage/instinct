@@ -13,6 +13,7 @@
 #include "scheduler/kv_blocks.h"
 #include "scheduler/scheduler.h"
 #include "runtime/kv_cache_config.h"
+#include "scheduler/prompt_trie.h"
 #ifdef INSTINCT_HAVE_CUDA
 #include "qwen3.8-27b/cuda/model.h"
 #endif
@@ -555,25 +556,13 @@ public:
 
     const instinct::frontend::Session<ModelT>* find(
         const std::int32_t* prompt, int prompt_len, bool allow_prefix) {
-        auto best = entries_.end();
-        std::size_t best_len = 0;
-        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            const std::size_t length = it->prompt.size();
-            if (length == 0 || length > static_cast<std::size_t>(prompt_len) ||
-                (!allow_prefix && length != static_cast<std::size_t>(prompt_len)) ||
-                length <= best_len) {
-                continue;
-            }
-            if (it->prompt.front() != prompt[0] ||
-                it->prompt.back() != prompt[length - 1]) {
-                continue;
-            }
-            if (!std::equal(it->prompt.begin(), it->prompt.end(), prompt)) continue;
-            best = it;
-            best_len = length;
-        }
-        if (best == entries_.end()) return nullptr;
-        entries_.splice(entries_.end(), entries_, best);
+        if (prompt_len <= 0) return nullptr;
+        const std::uint64_t id = trie_.longest_prefix(
+            prompt, static_cast<std::size_t>(prompt_len), allow_prefix);
+        if (id == 0) return nullptr;
+        const auto found = index_.find(id);
+        if (found == index_.end()) return nullptr;
+        entries_.splice(entries_.end(), entries_, found->second);
         return &entries_.back().session;
     }
 
@@ -588,6 +577,9 @@ public:
                (tokens_ + prompt_len > budget_ ||
                 entries_.size() >= max_entries_)) {
             tokens_ -= entries_.front().prompt.size();
+            trie_.erase(entries_.front().prompt.data(), entries_.front().prompt.size(),
+                        entries_.front().id);
+            index_.erase(entries_.front().id);
             entries_.pop_front();
             ++evicted;
         }
@@ -602,9 +594,13 @@ public:
             return nullptr;
         }
         make_room(static_cast<std::size_t>(prompt_len));
+        const std::uint64_t id = next_id_++;
+        trie_.insert(prompt, static_cast<std::size_t>(prompt_len), id);
         entries_.push_back(Entry{std::move(session),
                                  std::vector<std::int32_t>(prompt,
-                                                           prompt + prompt_len)});
+                                                           prompt + prompt_len),
+                                 id});
+        index_[id] = std::prev(entries_.end());
         tokens_ += static_cast<std::size_t>(prompt_len);
         return &entries_.back().session;
     }
@@ -613,9 +609,13 @@ private:
     struct Entry {
         instinct::frontend::Session<ModelT> session;
         std::vector<std::int32_t> prompt;
+        std::uint64_t id;
     };
 
     std::list<Entry> entries_;
+    std::unordered_map<std::uint64_t, typename std::list<Entry>::iterator> index_;
+    instinct::scheduler::PromptTrie trie_;
+    std::uint64_t next_id_ = 1;
     std::size_t budget_;
     std::size_t max_entries_;
     std::size_t tokens_ = 0;
