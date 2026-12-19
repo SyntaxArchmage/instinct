@@ -3648,12 +3648,13 @@ void check_prefill_batch_bitwise(const instinct::test::Bytes& weight,
 }
 
 // The packed Q6_K decode kernel (the lm_head): every multi-token width 2..8
-// shares the weight phase decode across its tokens and must stay bitwise with
-// the single-token decode calls whose per-token arithmetic order it reuses.
+// shares the weight phase decode across its tokens (widths 2/4 two rows per
+// warp, width 8 four rows per warp) and must stay bitwise with the
+// single-token decode calls whose per-token arithmetic order it reuses.
 void check_q6_k_decode_bitwise() {
     constexpr int in_dim = 512;
-    // 255 rows leaves the last two-row warp's second row past out_dim, so the
-    // clamped weight pointer and guarded store are exercised too.
+    // 255 rows leaves the last four-row warp's trailing rows past out_dim, so
+    // the clamped weight pointers and guarded store are exercised too.
     for (const int out_dim : {256, 255}) {
         const auto weight =
             instinct::test::q6_k_data(static_cast<std::size_t>(out_dim) * in_dim);
