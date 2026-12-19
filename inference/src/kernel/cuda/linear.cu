@@ -1580,7 +1580,9 @@ __global__ void __launch_bounds__(
 // one-row multi-token Q6_K tails (3/5/6/7) keep five blocks per SM so the
 // packed decode_phase weight stream stays in registers, while the two-row
 // Q6_K tiles take 4/3 blocks per SM (64/80-register caps) for Tokens 2/4 and
-// the four-row Tokens=8 tile takes two (128-register cap). The epilogue is a
+// the four-row Tokens=8 tile takes two (128-register cap); those packed Q6_K
+// decode tiles run four-warp blocks, so their grids double and the per-SM block
+// counts double to 8/6/4 for the same resident warps. The epilogue is a
 // runtime value applied once per value by the lane that owns it in the
 // cooperative store, outside the accumulation loop. Register budget per
 // launch shape: full row-tiled prefill tiles take 4 blocks/SM, one-token Q6_K
@@ -1590,9 +1592,23 @@ constexpr int kBlocksPerSmQ6kWide = 3;
 constexpr int kBlocksPerSmQ6kRows2Tok2 = 4;
 constexpr int kBlocksPerSmQ6kRows2Tok4 = 3;
 constexpr int kBlocksPerSmQ6kRows2Tok8 = 2;
+constexpr int kQ6kTileWarps = 4;
+constexpr int kBlocksPerSmQ6kW4Rows2Tok2 = 8;
+constexpr int kBlocksPerSmQ6kW4Rows2Tok4 = 6;
+constexpr int kBlocksPerSmQ6kW4Rows4Tok8 = 4;
 
-template <typename Unit, int Tokens, int Rows>
+template <typename Unit, int Tokens, int Rows,
+          int CtaWarps = kWarpRowsPerBlock>
 constexpr int warp_blocks_per_sm() {
+    if constexpr (std::is_same_v<Unit, Q6_KBlock> &&
+                  CtaWarps == kQ6kTileWarps) {
+        if constexpr (Rows == 2) {
+            if constexpr (Tokens == 2) return kBlocksPerSmQ6kW4Rows2Tok2;
+            if constexpr (Tokens == 4) return kBlocksPerSmQ6kW4Rows2Tok4;
+            return kBlocksPerSmQ6kRows2Tok8;
+        }
+        return kBlocksPerSmQ6kW4Rows4Tok8;
+    }
     if constexpr (std::is_same_v<Unit, Q6_KBlock> && Rows == 2) {
         if constexpr (Tokens == 2) return kBlocksPerSmQ6kRows2Tok2;
         if constexpr (Tokens == 4) return kBlocksPerSmQ6kRows2Tok4;
@@ -1612,12 +1628,16 @@ constexpr int warp_blocks_per_sm() {
     return kBlocksPerSmDecode;
 }
 
-template <typename Unit, int Tokens, int Rows>
-__global__ void __launch_bounds__(kThreadsPerBlock,
-                                 warp_blocks_per_sm<Unit, Tokens, Rows>())
+template <typename Unit, int Tokens, int Rows,
+          int CtaWarps = kWarpRowsPerBlock>
+__global__ void __launch_bounds__(CtaWarps * 32,
+                                 warp_blocks_per_sm<Unit, Tokens, Rows,
+                                                    CtaWarps>())
     linear_warp_kernel(const std::uint8_t* __restrict__ weight,
                        const float* __restrict__ x, int out_dim, int in_dim,
                        EpilogueArgs epilogue, float* y) {
+    static_assert(CtaWarps > 0 && CtaWarps <= kMaxWarps,
+                  "CTA warps must fit the staged epilogue");
     static_assert(Unit::kSize % 32 == 0, "warp units must be multiples of 32");
     static_assert(Rows == 1 || Tokens == kTokensPerWarp ||
                       (std::is_same_v<Unit, Q6_KBlock> && Rows == 2 &&
@@ -1781,7 +1801,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
 
 // Grid for a tile launch: (out_dim / rows per block, tokens / Tokens). Warps
 // defaults to the full 8-warp block; the Rows=4 Tokens=4 Q4 dp4a decode tile
-// passes four warps.
+// and the packed Q6_K decode tiles pass four warps.
 template <int Tokens, int Rows, int Warps = kWarpRowsPerBlock>
 dim3 tile_grid(int tokens, int out_dim) {
     const int rows_per_block = Warps * Rows;
@@ -2598,9 +2618,17 @@ void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
             return;
         }
     }
-    launch_chain(true, kThreadsPerBlock,
-        linear_warp_kernel<Unit, Tokens, Rows>, tile_grid<Tokens, Rows>(tokens, out_dim),
-        static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim, epilogue, y);
+    if constexpr (std::is_same_v<Unit, Q6_KBlock> && Rows > 1) {
+        launch_chain(true, dim3(kQ6kTileWarps * 32),
+            linear_warp_kernel<Unit, Tokens, Rows, kQ6kTileWarps>,
+            tile_grid<Tokens, Rows, kQ6kTileWarps>(tokens, out_dim),
+            static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim,
+            epilogue, y);
+    } else {
+        launch_chain(true, kThreadsPerBlock,
+            linear_warp_kernel<Unit, Tokens, Rows>, tile_grid<Tokens, Rows>(tokens, out_dim),
+            static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim, epilogue, y);
+    }
 }
 
 // Launches one token segment through the q4/Q5_K dp4a kernels or the unit's
