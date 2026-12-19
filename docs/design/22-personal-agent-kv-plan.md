@@ -76,11 +76,12 @@ Status: analysis
   - 回归：默认配置、512 前缀 replay，cache 开 0.451 s，cache 关 1.438 s，与之前一致。
   - 限制：只覆盖 interleaving driver 路径（MTP 的串行路径未接）；n > 1 的请求不缓存；克隆整份 state，没有零拷贝（待 `paged_radix`）。
 
-- **代码完成、待 GPU 验证：`persist`、`schedule_policy: lpm`、`pending_dedup`、`semantic_pin`**（2026-12-19，后台消融占用 GPU，验证排在其后）。
+- **已实现并验证：`persist`、`schedule_policy: lpm`、`pending_dedup`、`semantic_pin`**（2026-12-19，GPU 0）。
   - `persist` + `persist_path`：关机时把所有条目（prompt、logits、状态镜像）写到文件（先写临时文件再 rename），启动时恢复进 host tier，按 LRU 顺序、最近使用的优先、不超过 host 预算；文件带模型指纹，不匹配或损坏则整体忽略，不部分加载。需要 `kv_tier: host_offload` 与 cuda backend。
   - `schedule_policy: lpm`：队列里有多个等待请求时，先取 prompt 命中缓存最多的，同等取最早的；队首等待超过 10 s 则强制先取，避免饿死。
-  - `pending_dedup`：一个新请求与某个仍在 prefill 的请求共享 ≥ 64 token 且明显长于当前缓存命中时，等那个 prefill 结束后直接命中，而不是并行重复 prefill；释放出来的请求仍受 driver 并发上限约束。
+  - `pending_dedup`：一个新请求与某个仍在 prefill 的请求共享 ≥ 64 token 且明显长于当前缓存命中时，等它，而不是并行重复 prefill；释放出来的请求仍受 driver 并发上限约束。**第一版只等 prefill 结束，GPU 检查失败**：两个请求共享 2048 token、尾巴不同，开关开着仍各自 forward 了 2112 token（`dedup_waits=1`，但等完 `cache_n` 仍是 0）。原因：条目粒度的缓存只在已存 prompt 是请求的**完整前缀**时命中，第一个请求存下的 2112 token 条目不是第二个的前缀，GDN 状态又不能回退到 2048。修法是**按需 checkpoint**：等待者登记时已知分叉点 L，就让仍在 prefill 的那个请求在位置 L 停下（调度器 `stop_prefill_at` 把下一个 chunk 截到 L），driver 回调、服务器在 L 存一个条目（`exact_ok=false`）并立即放行等待者；若那个 prefill 已经越过 L 就不等。修后一对请求共 forward 2176 token（关闭时 4224），第二个请求 `cache_n` = 2048。
   - `semantic_pin`：请求参数 `pin=<秒>`，让该请求留下的缓存条目在这段时间内被淘汰/降级时优先跳过，没有别的可选时才退回 LRU（并计数）。开关关闭时参数照常解析、忽略。
+  - GPU 端到端（`benchmark/harness/`）：`persist_parity.py` 通过（2 个条目 561 MiB，关机保存 742 ms、启动恢复 406 ms，恢复后精确命中 prompt 耗时 8 ms 对参考 1777 ms，token 与参考一致，损坏文件被忽略）；`lpm_order.py` 通过（fcfs 下冷请求先完成，lpm 下命中缓存的先完成）；`mechanism_checks.py` 通过（pin 关闭时跟进请求 `cache_n` 0、开启时 1024；dedup 如上）。回归：`offload_parity`、`generated_cache_parity` 通过，默认 replay 0.454 s、快照 replay 0.710 s，与之前一致。GPU 0 上降级/搬回平均 58 ms / 16 ms，GPU 1 上之前是 47 ms / 6 ms，两张卡的 PCIe/NUMA 拓扑可能不同，未深究。
   - 单元测试（CPU，fake model，`inference/tests/unit/test_prefill_cache.cpp`）覆盖：持久化的往返、换模型、截断文件、host 预算、缺文件；`prefix_match_len` 无副作用；pin 的保护、过期、全部被钉住时让步、对 parked 条目同样生效。变异检查确认测试能抓到把 pin 或降级顺序改坏的缺陷。GPU 端到端脚本：`persist_parity.py`、`lpm_order.py`、`mechanism_checks.py`（pin 与 dedup）。
 
 **trace 驱动模拟（`benchmark/harness/trace_sim.py`，AgentX 语料，2026-12-19）**

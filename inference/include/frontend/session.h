@@ -149,7 +149,8 @@ public:
     }
 
     // Turns this fresh session into a cache source for a finished sequence: the
-    // prompt plus every token the source decoded. `tokens` is that whole
+    // prompt plus every token the source decoded, or a prompt prefix a prefill
+    // has reached (a checkpoint, taken between chunks). `tokens` is that whole
     // sequence and must be exactly what the source fed to its model
     // (`source.position()` tokens). Clones the state so a longer request can
     // adopt it as a prefix. The logits are NOT trustworthy as the next-token
@@ -161,7 +162,7 @@ public:
         if (position_ != 0 || prompt_complete_ || !tokens_.empty()) {
             return reject(error, "session has already started");
         }
-        if (source.failed_ || !source.prompt_complete_ || source.pending_decode_ ||
+        if (source.failed_ || source.pending_decode_ ||
             tokens == nullptr || count <= 0 || source.position_ != count) {
             return reject(error, "source does not cover exactly these tokens");
         }
