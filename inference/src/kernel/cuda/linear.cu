@@ -1840,10 +1840,11 @@ template <typename Unit, int Tokens, int Rows>
 void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xscale,
                          int tokens, int out_dim, int in_dim, EpilogueArgs epilogue,
                          float* y) {
-    // Rows=3 is the four-warp narrow-grid decode tile at widths 2 and 4:
-    // each block covers 12 rows so the 5120-row grid (427 blocks) fits the
-    // four-block register slots; the Rows=4 width-4 tile takes the same
-    // four-warp launch.
+    // Rows=3 is the four-warp narrow-grid decode tile at width 4 and the
+    // Q4_1 width-2 tail: each block covers 12 rows so the 5120-row grid (427
+    // blocks) fits the four-block register slots. Narrow Q4_0 width 2 runs
+    // Rows=4 in a four-warp block (320 blocks) with four units in flight; the
+    // Rows=4 width-4 tile takes the same four-warp launch.
     constexpr int kWarps =
         (Rows == 3 && (Tokens == 4 || Tokens == 2)) || (Tokens == 4 && Rows == 4)
             ? kQ4TileWarps
@@ -1892,6 +1893,22 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
                                           kBlocksPerSmRows, 2, true>,
                     grid, static_cast<const std::uint8_t*>(weight), xq, xscale,
                     out_dim, in_dim, epilogue, y);
+            } else {
+                launch_chain(true, dim3(kWarps * 32),
+                    linear_q4_dp4a_kernel<Unit, Tokens, Rows>, grid,
+                    static_cast<const std::uint8_t*>(weight), xq, xscale,
+                    out_dim, in_dim, epilogue, y);
+            }
+        } else if constexpr (Tokens == 2 && Rows == 4 &&
+                             std::is_same_v<Unit, Q4_0Block>) {
+            if (narrow_rows3(out_dim)) {
+                const dim3 narrow =
+                    tile_grid<Tokens, Rows, kQ4TileWarps>(tokens, out_dim);
+                launch_chain(true, dim3(kQ4TileWarps * 32),
+                    linear_q4_dp4a_kernel<Unit, Tokens, Rows, kQ4TileWarps,
+                                          4, 4, true>,
+                    narrow, static_cast<const std::uint8_t*>(weight), xq,
+                    xscale, out_dim, in_dim, epilogue, y);
             } else {
                 launch_chain(true, dim3(kWarps * 32),
                     linear_q4_dp4a_kernel<Unit, Tokens, Rows>, grid,
@@ -2699,22 +2716,27 @@ void launch_tail(int remainder, const void* weight, const float* chunk_x,
             break;
         case 2:
             // The width-2 Q6_K decode tail runs the two-row packed tile; the
-            // width-2 Q4 decode tail uses the Rows=3 four-warp tile on the
-            // narrow 5120-row grids, and wider outputs keep Rows=4.
+            // width-2 Q4_1 decode tail uses the Rows=3 four-warp tile on the
+            // narrow 5120-row grids, while Q4_0 width 2 runs the Rows=4 tile
+            // there and wider outputs keep Rows=4 for both.
             if constexpr (std::is_same_v<Unit, Q6_KBlock>) {
                 launch_segment<Unit, 2, 2>(
                     weight, chunk_x, q8_values, q8_scales, done, remainder,
                     out_dim, in_dim, epilogue, y, terms_ready);
             } else if constexpr (kQ4Dp4a<Unit> && Rows == kRowsPerWarp) {
-                if (narrow_rows3(out_dim)) {
+                if constexpr (std::is_same_v<Unit, Q4_0Block>) {
+                    launch_segment<Unit, 2, Rows>(
+                        weight, chunk_x, q8_values, q8_scales, done, remainder,
+                        out_dim, in_dim, epilogue, y, terms_ready);
+                } else if (narrow_rows3(out_dim)) {
                     launch_segment<Unit, 2, 3>(
                         weight, chunk_x, q8_values, q8_scales, done, remainder,
                         out_dim, in_dim, epilogue, y, terms_ready);
-                    break;
+                } else {
+                    launch_segment<Unit, 2, Rows>(
+                        weight, chunk_x, q8_values, q8_scales, done, remainder,
+                        out_dim, in_dim, epilogue, y, terms_ready);
                 }
-                launch_segment<Unit, 2, Rows>(
-                    weight, chunk_x, q8_values, q8_scales, done, remainder,
-                    out_dim, in_dim, epilogue, y, terms_ready);
             } else {
                 launch_segment<Unit, 2, Rows>(
                     weight, chunk_x, q8_values, q8_scales, done, remainder,
