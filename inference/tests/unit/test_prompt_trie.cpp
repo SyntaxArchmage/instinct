@@ -74,9 +74,22 @@ void check_reinsert_replaces_id() {
     CHECK(trie.nodes() == 3);
 }
 
+void check_match_depth_counts_shared_tokens() {
+    PromptTrie trie;
+    const std::vector<std::int32_t> stored{1, 2, 3, 4, 5};
+    trie.insert(stored.data(), stored.size(), 1);
+    const std::vector<std::int32_t> diverges{1, 2, 3, 9, 9, 9};
+    CHECK(trie.match_depth(diverges.data(), diverges.size()) == 3);
+    const std::vector<std::int32_t> none{7, 7};
+    CHECK(trie.match_depth(none.data(), none.size()) == 0);
+    // A query that is a strict prefix of the stored prompt matches fully.
+    CHECK(trie.match_depth(stored.data(), 3) == 3);
+}
+
 }  // namespace
 
 int main() {
+    check_match_depth_counts_shared_tokens();
     check_longest_prefix_wins();
     check_exact_only_mode();
     check_erase_prunes_nodes();

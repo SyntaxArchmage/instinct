@@ -11,7 +11,7 @@
 ## Decision
 
 1. 沿用 23 的全部决定（统一 backend 接口、JSON 配置、A 与 B 都实现且 B 先行、结果绑定配置、第一步不改行为），**只去掉 `owner_key`**。
-2. 机制开关为：`backend`、`pending_dedup`、`semantic_pin`、`kv_tier`、`persist`。
+2. 机制开关为：`backend`、`shared_prefix_snapshot`、`pending_dedup`、`semantic_pin`、`kv_tier`、`persist`。`shared_prefix_snapshot`（跨 session 的共享前缀快照）在实现 B 时加入，属于 workload 驱动的新机制，不改变既有决定。
 3. **能复用就尽量复用**：任何 session 的前缀都可以被任何后续请求复用，不引入 owner 边界。跨任务共享的 system prompt、tool 定义、长期记忆是 workload 的核心复用来源，fixture 与消融围绕它设计。
 4. 多用户隔离不在当前范围。以后若需要，作为独立 topic 引入，不回填到本 topic。
 5. 22 的 OPEN 项「owner 边界」由本 topic 关闭。
@@ -30,4 +30,5 @@
 
 - `pending_dedup` 与 `semantic_pin` 在 B（连续快照）下是否有意义，还是只在 A 下启用？
 - 配置 schema 的版本化方式；结果文件的命名与存放。
+- `shared_prefix_snapshot` 当前同步预填共享前缀，期间阻塞 executor 且不可取消；是否改成 driver 内的后台序列？
 - 部分前缀复用的 GDN state 怎么处理：recurrent state 无法回退到任意位置，只能在预先保存的 checkpoint 处复用（见 22 的 M1）。

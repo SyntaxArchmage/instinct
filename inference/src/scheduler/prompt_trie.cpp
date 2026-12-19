@@ -56,4 +56,17 @@ std::uint64_t PromptTrie::longest_prefix(const std::int32_t* tokens,
     return best;
 }
 
+std::size_t PromptTrie::match_depth(const std::int32_t* tokens,
+                                    std::size_t count) const {
+    const Node* node = &root_;
+    std::size_t depth = 0;
+    while (depth < count) {
+        auto it = node->children.find(tokens[depth]);
+        if (it == node->children.end()) break;
+        node = it->second.get();
+        ++depth;
+    }
+    return depth;
+}
+
 }  // namespace instinct::scheduler

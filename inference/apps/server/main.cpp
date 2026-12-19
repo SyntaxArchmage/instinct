@@ -536,6 +536,8 @@ constexpr const char* kSseHead =
 constexpr std::size_t kDefaultPromptCacheTokens = 32768;
 constexpr std::size_t kDefaultPromptCacheEntries = 8;
 constexpr std::size_t kMaxPromptCacheEntriesOption = 1024;
+// A shared prefix shorter than this is not worth its own cache entry.
+constexpr int kMinSharedPrefixTokens = 64;
 
 template <typename ModelT>
 class PrefillCache {
@@ -553,6 +555,16 @@ public:
     std::size_t entries() const { return entries_.size(); }
     std::size_t tokens() const { return tokens_; }
     std::size_t evictions() const { return evictions_; }
+
+    void set_shared_prefix_snapshot(bool on) { shared_prefix_snapshot_ = on; }
+    bool shared_prefix_snapshot() const { return shared_prefix_snapshot_; }
+    // Leading tokens of `prompt` that follow a stored prompt's path, whether or
+    // not a stored prompt ends there.
+    int shared_prefix_len(const std::int32_t* prompt, int prompt_len) const {
+        if (prompt_len <= 0) return 0;
+        return static_cast<int>(
+            trie_.match_depth(prompt, static_cast<std::size_t>(prompt_len)));
+    }
 
     const instinct::frontend::Session<ModelT>* find(
         const std::int32_t* prompt, int prompt_len, bool allow_prefix) {
@@ -616,6 +628,7 @@ private:
     std::unordered_map<std::uint64_t, typename std::list<Entry>::iterator> index_;
     instinct::scheduler::PromptTrie trie_;
     std::uint64_t next_id_ = 1;
+    bool shared_prefix_snapshot_ = false;
     std::size_t budget_;
     std::size_t max_entries_;
     std::size_t tokens_ = 0;
@@ -675,6 +688,45 @@ void publish_cache_gauges(const PrefillCache<ModelT>& cache, ServerStats* stats)
                                          std::memory_order_relaxed);
 }
 
+// Shared-prefix snapshot. When the request shares a prefix with a stored
+// prompt and no stored entry ends at that boundary, prefill the prefix once and
+// keep it as its own entry, so the next session with the same system prompt or
+// tools starts from it. The prefix is a strict prefix of the request; only a
+// recurrent state saved at exactly that length can serve it, because the GDN
+// state cannot be rolled back. Best effort: a failure here leaves the request
+// to the normal path. The prefill is not cancellable and blocks the executor for
+// its duration. Call before lookup_prompt so the lookup finds the new entry.
+template <typename ModelT>
+void ensure_shared_prefix_snapshot(
+    const ModelT& model, const instinct::frontend::GenerateRequest& request,
+    PrefillCache<ModelT>* cache, ServerStats* stats) {
+    if (!cache->shared_prefix_snapshot() ||
+        !cache->eligible(static_cast<std::size_t>(request.prompt_len))) {
+        return;
+    }
+    const int shared =
+        cache->shared_prefix_len(request.prompt, request.prompt_len);
+    if (shared < kMinSharedPrefixTokens || shared >= request.prompt_len) return;
+    const auto* base = cache->find(request.prompt, shared, true);
+    if (base != nullptr && base->position() == shared) return;
+
+    instinct::frontend::GenerateRequest boundary = request;
+    boundary.prompt_len = shared;
+    boundary.cancel = {};
+    instinct::frontend::PrefillOutcome outcome =
+        instinct::frontend::PrefillOutcome::Failed;
+    std::string error;
+    auto snapshot =
+        base != nullptr
+            ? instinct::frontend::prefill_from_prefix(model, boundary, *base,
+                                                      &outcome, &error)
+            : instinct::frontend::prefill_source(model, boundary, &outcome,
+                                                 &error);
+    if (!snapshot) return;
+    cache->store(std::move(*snapshot), request.prompt, shared);
+    publish_cache_gauges(*cache, stats);
+}
+
 // Returns a prefilled source for cache-eligible requests, storing it on a
 // miss. On a hit the returned source may be shorter than the request; callers
 // use its position as the reused prefix length. `outcome` distinguishes
@@ -686,13 +738,15 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
     instinct::frontend::PrefillOutcome* outcome, AcquiredPrompt& acquired,
     std::string* error) {
     const auto publish = [&] { publish_cache_gauges(*cache, stats); };
+    ensure_shared_prefix_snapshot(model, request, cache, stats);
     const CachedSource<ModelT> found =
         lookup_prompt(cache, stats, request.prompt, request.prompt_len);
-    if (found.session != nullptr) {
-        if (found.prefix_len < request.prompt_len) {
+    const instinct::frontend::Session<ModelT>* hit = found.session;
+    const int hit_len = found.prefix_len;
+    if (hit != nullptr) {
+        if (hit_len < request.prompt_len) {
             auto full = instinct::frontend::prefill_from_prefix(
-                model, request, *found.session, outcome, error,
-                &acquired.fed_tokens);
+                model, request, *hit, outcome, error, &acquired.fed_tokens);
             publish();
             if (*outcome != instinct::frontend::PrefillOutcome::Complete) {
                 return nullptr;
@@ -711,7 +765,7 @@ const instinct::frontend::Session<ModelT>* acquire_prefilled_source(
         }
         *outcome = instinct::frontend::PrefillOutcome::Complete;
         acquired.reused_tokens = static_cast<std::uint32_t>(found.prefix_len);
-        return found.session;
+        return hit;
     }
     auto source = instinct::frontend::prefill_source(model, request, outcome,
                                                      error, &acquired.fed_tokens);
@@ -1354,6 +1408,7 @@ struct ExecutorOptions {
     instinct::scheduler::ServeMode serve_mode =
         instinct::scheduler::ServeMode::Foreground;
     int background_prefill_chunk = 128;
+    bool shared_prefix_snapshot = false;
 };
 
 template <typename ModelT>
@@ -1364,6 +1419,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     const int max_concurrency = options.max_concurrency;
     PrefillCache<ModelT> cache(options.cache_max_tokens,
                                options.cache_max_entries);
+    cache.set_shared_prefix_snapshot(options.shared_prefix_snapshot);
     // The pool is admission's claim about how many sequences may hold KV at
     // once, not KV memory itself (BlockManager owns none). One full context per
     // concurrent sequence is the widest claim a request can make, so the pool
@@ -1475,6 +1531,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
 
         const int prompt_len = static_cast<int>(entry.prompt.size());
         const auto started = TaskClock::now();
+        ensure_shared_prefix_snapshot(model, entry.request, &cache, stats);
         const CachedSource<ModelT> found =
             lookup_prompt(&cache, stats, entry.prompt.data(), prompt_len);
         entry.cache_n = static_cast<std::uint32_t>(found.prefix_len);
@@ -1966,6 +2023,7 @@ struct ServeOptions {
     instinct::scheduler::ServeMode serve_mode =
         instinct::scheduler::ServeMode::Foreground;
     int background_prefill_chunk = 128;
+    bool shared_prefix_snapshot = false;
 };
 
 template <typename ModelT>
@@ -2083,7 +2141,8 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
     const ExecutorOptions executor_options{prefill_chunk, max_concurrency,
                                            cache_max_tokens, cache_max_entries,
                                            options.serve_mode,
-                                           options.background_prefill_chunk};
+                                           options.background_prefill_chunk,
+                                           options.shared_prefix_snapshot};
     // One thread: the model is one stream, so a second executor would contend
     // for it rather than add capacity. The queue needs no throttle for that.
     std::thread executor([&queue, &model, executor_options, &stats,
@@ -2317,7 +2376,8 @@ int main(int argc, char** argv) {
         static_cast<int>(max_concurrency),
         static_cast<int>(max_queued),
         serve_mode,
-        static_cast<int>(background_prefill_chunk)};
+        static_cast<int>(background_prefill_chunk),
+        kv_cache_config.shared_prefix_snapshot};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;
