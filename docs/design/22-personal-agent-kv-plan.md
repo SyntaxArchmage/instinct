@@ -70,6 +70,26 @@ Status: analysis
 - 跨 trace 的 block 共享：**无法从这份语料测出**。`hash_id_scope` 是 `local`，block id 只在单个 trace 内编号，不同 trace 的相同编号没有关系。此前记录的「约 0.90 的 block 跨 trace 共享」是拿不同 trace 的本地编号互相比出来的，**结论无效，已撤回**。同一 trace 内的结论不受影响：子 agent 的 id 与父 agent 不共享前缀，但同一 trace 的多个子 agent 之间共享前缀（起始 id 相同）。
 - 注意：调研文档里“中位输入 142,016”与这里的 p50 254,080 口径不同（前者来自二手统计），以本次实测为准。
 
+**trace 驱动模拟（`benchmark/harness/trace_sim.py`，AgentX 语料，2026-12-19）**
+- 方法：每个请求的 KV block id（64 token/块）过一个 LRU block cache，命中为开头连续存在的块；device 7,000 块（约 56 GiB，扣掉权重后），host tier 16,384 块（约 128 GiB），deepest-first 触碰（等价于先淘汰叶子）；子 agent 的请求一并计入；只取输入 ≤ 262,144 token 的请求（模型窗口），共 69,162 个；并发任务数按 lane 建模，idle gap 截到 300 s。**block 级命中是上界**：GDN recurrent state 只在存过 entry 的位置可用。`hash_id_scope` 是 local，跨 trace 共享不在数据里，只能当假设测灵敏度。
+- 结果（占总输入 token 的比例；预估时间 = 重算 token / 560 tok/s + 搬回字节 / 46 GB/s）：
+
+| 并发任务 | 配置 | device 命中 | host 命中 | 仍需重算 | p90 重算 token | 预估小时 |
+|---|---|---|---|---|---|---|
+| 2 | 仅 device | 93.2% | – | 6.8% | 11,072 | 241 |
+| 2 | device + host | 93.2% | 3.0% | 3.8% | 6,848 | 135 |
+| 2 | 无限容量（上界） | 96.3% | – | 3.7% | 6,784 | 132 |
+| 4 | 仅 device | 80.8% | – | 19.2% | 73,920 | 677 |
+| 4 | device + host | 80.8% | 15.2% | 4.0% | 6,976 | 141 |
+| 4 | 无限容量（上界） | 96.3% | – | 3.7% | 6,784 | 132 |
+
+- 假设每个 trace 以相同的 256 块（约 16k token）前缀开头：2 任务下仅 device 重算 6.8% → 5.6%，device + host 3.8% → 3.2%。收益有限（不超过 0.6 个百分点的 token），且依赖这个未经验证的假设。
+- 结论：
+  - 单个任务内的 append-only 复用已经占大头；真正的损失来自**多任务并发时 device 装不下**。4 任务下仅 device 重算 19.2%，p90 一次要重算 7.4 万 token（约 130 s）。
+  - host tier 几乎吃掉全部可恢复的部分（4.0% 对上界 3.7%，预估时间 677 → 141 小时，降 79%），代价是 132 TiB 的搬回流量（约 3 小时的 PCIe 时间，约占总时间 2%）。这是排第一的机制，与 engine 上的实测方向一致。
+  - 剩下的 3.7% 是首次出现的前缀（冷 miss，含每个子 agent 的全新上下文），任何缓存都救不了；它受 prefill 速度（约 560 tok/s）支配。进一步降低要靠更快的 prefill，或近似复用。
+  - `persist`（落盘）对这份 trace 没有可测的收益：语料里没有重启事件，它只在关机/重启场景才有价值，需要单独的场景来证明。
+
 **gap 初步判断（代码核对 + 实测）**
 - KV 体积：`full_attention.cpp` 中 `kv_bytes_per_token = 2 * kv_dim * sizeof(float) * full_attention_layers`，即 f32 dense。按文档记录的 128 KiB/token 推算，单 session 的 KV 工作集：p50 约 31 GiB，p90 约 80 GiB，p99 约 110 GiB，max 约 121 GiB。
 - 结论：单张 H800（80 GB）装不下 p90 以上的单个长会话，即使 p50 也已经占去一大半显存。**KV 量化（或 f32 → 低比特）和 offload 不是可选项，而是前提**。若按 1/8 估计（int4 量级），p90 约 10 GiB。这一估计还没有实测，需要 M4 的 go/no-go 验证。
