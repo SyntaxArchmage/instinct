@@ -344,11 +344,25 @@ __global__ void rms_norm_q8_two_block_kernel(
     const int warp = thread >> 5;
     float s0 = 0.0f;
     float s1 = 0.0f;
-    for (int i = thread; i < size; i += kVirtualThreads) {
-        const float a = row_x[i];
-        const float b = row_x[i + kRmsHalfThreads];
-        s0 += a * a;
-        s1 += b * b;
+    if (size == 5120) {
+        // Deployed hidden width: five passes cover the row exactly, so the
+        // compiler schedules all ten loads ahead of the dependent adds while
+        // preserving the per-stream virtual-thread accumulation order.
+#pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            const float a = row_x[thread + k * kVirtualThreads];
+            const float b =
+                row_x[thread + kRmsHalfThreads + k * kVirtualThreads];
+            s0 += a * a;
+            s1 += b * b;
+        }
+    } else {
+        for (int i = thread; i < size; i += kVirtualThreads) {
+            const float a = row_x[i];
+            const float b = row_x[i + kRmsHalfThreads];
+            s0 += a * a;
+            s1 += b * b;
+        }
     }
     const float sum0 = warp_sum(s0);
     const float sum1 = warp_sum(s1);
