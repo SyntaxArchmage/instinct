@@ -79,7 +79,8 @@ target_link_libraries(instinct_runtime PRIVATE instinct_warnings instinct_cjson)
 add_library(instinct_scheduler STATIC src/scheduler/kv_blocks.cpp
                                       src/scheduler/sequence.cpp
                                       src/scheduler/scheduler.cpp
-                                      src/scheduler/prefix_cache.cpp)
+                                      src/scheduler/prefix_cache.cpp
+                                      src/scheduler/prompt_trie.cpp)
 target_include_directories(instinct_scheduler PUBLIC include)
 target_link_libraries(instinct_scheduler PRIVATE instinct_warnings)
 
@@ -184,6 +185,9 @@ if(BUILD_TESTING)
   add_executable(test_kv_cache_config tests/unit/test_kv_cache_config.cpp)
   target_link_libraries(test_kv_cache_config PRIVATE instinct_runtime instinct_warnings)
   add_test(NAME runtime.kv_cache_config COMMAND test_kv_cache_config)
+  add_executable(test_prompt_trie tests/unit/test_prompt_trie.cpp)
+  target_link_libraries(test_prompt_trie PRIVATE instinct_scheduler instinct_warnings)
+  add_test(NAME scheduler.prompt_trie COMMAND test_prompt_trie)
 
   add_executable(test_sequence tests/unit/test_sequence.cpp)
   target_link_libraries(test_sequence PRIVATE instinct_scheduler instinct_warnings)
