@@ -2086,6 +2086,16 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
                         Unit, Tokens, Rows, kQ4TileWarps,
                         kBlocksPerSmNarrowFull, 1, kWalkRowPointers, 5120>(
                         weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
+                } else if (in_dim == 6144 && tokens == Tokens) {
+                    // The 5120-row attention-output matrix (in_dim 6144) runs
+                    // the static width with two units in flight on the same
+                    // four-warp transposed grid for a single decode token
+                    // tile; multi-tile prefill keeps the generic path so the
+                    // registered seq-16 CroqTile arm guard stays clear.
+                    launch_q4_dp4a_kernel_config<
+                        Unit, Tokens, Rows, kQ4TileWarps,
+                        kBlocksPerSmNarrowFull, 2, kWalkRowPointers, 6144>(
+                        weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
                 } else {
                     launch_q4_dp4a_kernel_config<
                         Unit, Tokens, Rows, kQ4TileWarps,
