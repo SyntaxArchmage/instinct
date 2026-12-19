@@ -440,6 +440,78 @@ __global__ void rms_norm_q8_two_block_kernel(
     chain_trigger();
 }
 
+// Deployed batch-decode producer: size 5120 split across eight 512-thread
+// blocks (grid (8, rows)). The row width, unit count (160), per-block part
+// (20 units, one output unit per warp 0..4) and virtual-thread counts are
+// constants, so only the first prefetch slot exists and the five-pass
+// reduction and warp_sums replay are unchanged: the f32 row, q8 words/scales
+// and f16 tile stay bitwise with the generic split producer.
+__global__ void rms_norm_static_5120_split8_kernel(
+    const float* x, const float* __restrict__ weight, float eps, float* out,
+    int8_t* __restrict__ q8, float* __restrict__ scales,
+    __half* __restrict__ tile) {
+    chain_wait();
+    constexpr int kSize = 5120;
+    constexpr int kVirtualThreads = kRmsMaxThreads;
+    constexpr int kUnits = kSize / kQ8BlockValues;
+    constexpr int kSplitBlocks = 8;
+    constexpr int kPartUnits = kUnits / kSplitBlocks;
+    const int row = static_cast<int>(blockIdx.y);
+    const int split = static_cast<int>(blockIdx.x);
+    const float* row_x = x + static_cast<std::size_t>(row) * kSize;
+    float* row_out = out + static_cast<std::size_t>(row) * kSize;
+    int8_t* row_q8 =
+        q8 != nullptr ? q8 + static_cast<std::size_t>(row) * kSize : nullptr;
+    float* row_scales =
+        scales != nullptr
+            ? scales + static_cast<std::size_t>(row) * kUnits
+            : nullptr;
+    __half* row_tile = tile != nullptr
+                           ? tile + static_cast<std::size_t>(row) * kSize
+                           : nullptr;
+    __shared__ float warp_sums[kVirtualThreads / 32];
+    const int thread = static_cast<int>(threadIdx.x);
+    const int lane = thread & 31;
+    const int warp = thread >> 5;
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const float a = row_x[thread + k * kVirtualThreads];
+        const float b =
+            row_x[thread + kRmsHalfThreads + k * kVirtualThreads];
+        s0 += a * a;
+        s1 += b * b;
+    }
+    const float sum0 = warp_sum(s0);
+    const float sum1 = warp_sum(s1);
+    if (lane == 0) {
+        warp_sums[warp] = sum0;
+        warp_sums[warp + kRmsHalfThreads / 32] = sum1;
+    }
+    const int subgroup = lane >> 3;
+    const int lane_in_block = lane & 7;
+    const int prefetch_base = warp * 4;
+    const int prefetch_unit = split * kPartUnits + prefetch_base + subgroup;
+    const int prefetch_index =
+        prefetch_unit * kQ8BlockValues + lane_in_block * 4;
+    float4 prefetched_xv = make_float4(0, 0, 0, 0);
+    float4 prefetched_wv = make_float4(0, 0, 0, 0);
+    if (prefetch_base < kPartUnits) {
+        prefetched_xv = *reinterpret_cast<const float4*>(row_x + prefetch_index);
+        prefetched_wv = *reinterpret_cast<const float4*>(weight + prefetch_index);
+    }
+    __syncthreads();
+    const float total = warp_sum(warp_sums[lane]);
+    const float scale = rsqrtf(total / static_cast<float>(kSize) + eps);
+    if (warp < kPartUnits / 4) {
+        write_normalized_unit(prefetched_xv, prefetched_wv, scale,
+                              prefetch_index, prefetch_unit, lane_in_block, true,
+                              row_out, row_q8, row_scales, row_tile);
+    }
+    chain_trigger();
+}
+
 // Decode-width fused producer: rows == 1 would run the kernel above on a single
 // SM, so such rows are split into kRmsMaxThreads-value segments and launched as
 // one 256-thread block per segment (up to kRmsSplitBlocks of them, strided for
@@ -656,6 +728,10 @@ Status rms_norm_q4(const float* x, const float* weight, int rows, int size, floa
         const int blocks = segments < kRmsSplitBlocks ? segments : kRmsSplitBlocks;
         launch_chain(true, dim3(kRmsSplitThreads), rms_norm_q8_split_kernel,
                      dim3(blocks), x, weight, size, eps, out, q8, scales, tile_out);
+    } else if (rows > 1 && rows <= 8 && size == 5120) {
+        launch_chain(true, dim3(kRmsHalfThreads),
+                     rms_norm_static_5120_split8_kernel, dim3(8, rows), x,
+                     weight, eps, out, q8, scales, tile_out);
     } else if (rows > 1 && size % kRmsMaxThreads == 0 && rows <= 8) {
         launch_chain(true, dim3(kRmsHalfThreads),
                      rms_norm_q8_two_block_kernel<8>, dim3(8, rows), x, weight,
