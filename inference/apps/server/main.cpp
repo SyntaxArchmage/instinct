@@ -131,8 +131,10 @@ void usage() {
         "                       next one gets 503)\n"
         "  --prefill-cache-tokens N  total cached prompt tokens (default 32768; 0 disables)\n"
         "  --prefill-cache-entries N cached prompt entries (default 8; 0 disables)\n"
-        "  --kv-cache-config FILE  kv-cache-config.v1 JSON (default: built-in; only the\n"
-        "                       contiguous_snapshot defaults are accepted for now)\n"
+        "  --kv-cache-config FILE  kv-cache-config.v1 JSON (default: built-in). Accepted:\n"
+        "                       shared_prefix_snapshot, kv_tier host_offload (cuda only,\n"
+        "                       needs the prefill cache on); pending_dedup, semantic_pin,\n"
+        "                       persist and paged_radix are rejected until implemented\n"
         "  --build-info         print the source commit this binary was built from and exit\n"
         "endpoints:\n"
         "  GET /health\n"
@@ -613,6 +615,14 @@ public:
             static_cast<std::size_t>(prompt_len) > budget_) {
             return nullptr;
         }
+        // One entry per exact prompt: the trie keeps only the newest id, so an
+        // older one would be unreachable yet still hold budget.
+        if (const std::uint64_t old = trie_.longest_prefix(
+                prompt, static_cast<std::size_t>(prompt_len), false)) {
+            if (const auto found = index_.find(old); found != index_.end()) {
+                drop(found->second);
+            }
+        }
         make_room(static_cast<std::size_t>(prompt_len));
         const std::uint64_t id = next_id_++;
         trie_.insert(prompt, static_cast<std::size_t>(prompt_len), id);
@@ -671,17 +681,19 @@ private:
     bool demote(Iter it, const Entry* keep) {
         const std::size_t length = it->prompt.size();
         if (host_budget_ == 0 || length > host_budget_) return false;
+        // Copy first: a failed copy must not have already evicted parked
+        // entries to make room for something that never arrived.
+        typename ModelT::HostImage image;
+        const auto start = std::chrono::steady_clock::now();
+        std::string error;
+        if (!it->session.offload(&image, &error)) return false;
+        demote_ns_ += since(start);
         while (host_tokens_ + length > host_budget_) {
             const Iter parked = first_parked(keep);
             if (parked == entries_.end()) return false;
             drop(parked);
             ++evictions_;
         }
-        typename ModelT::HostImage image;
-        const auto start = std::chrono::steady_clock::now();
-        std::string error;
-        if (!it->session.offload(&image, &error)) return false;
-        demote_ns_ += since(start);
         it->image = std::move(image);
         tokens_ -= length;
         --resident_;
@@ -2503,6 +2515,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "instinct-server: kv_tier host_offload needs --backend cuda "
                      "(the cpu model's state is already in host memory)\n");
+        return 2;
+    }
+
+    if (kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload &&
+        (cache_tokens == 0 || cache_entries == 0)) {
+        std::fprintf(stderr,
+                     "instinct-server: kv_tier host_offload needs the prefill cache "
+                     "on (--prefill-cache-tokens and --prefill-cache-entries > 0)\n");
         return 2;
     }
 

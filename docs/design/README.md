@@ -70,3 +70,5 @@
   还是 5090 32 GB）、KV 精度/SLO 与 Tier B 的 ROI gate（见 20）？
 - kernel plan 的 CroqTile 依赖头 vendored vs 外部 checkout、激活 dequant 位置、
   arm workspace 归属、表生成方式，以及 generated `.cu` 对 I6 的例外校验（见 21）？
+- `host_offload` 冷启动的 pinned 内存成本（预 pin / 异步降级 / pageable），`shared_prefix_snapshot` 的同步预填，`pending_dedup`/`semantic_pin` 在连续快照 backend 下是否有意义（见 24）？
+- 持久化落盘粒度、近似复用质量阈值、跨模型映射的校准数据（见 22）？
