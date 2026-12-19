@@ -67,7 +67,7 @@ Status: analysis
 - 相邻请求的 idle gap（上一请求结束到下一请求开始）：p50 4.9 s，p90 131.5 s，p99 3,258 s；>60 s 占 14.9%，>300 s 占 4.5%，>900 s 占 2.4%。
 - 单 trace 时间跨度：p50 10,121 s，p90 169,764 s。
 - 单 trace 内前缀复用（相邻请求的 hash_id 公共前缀占比）：均值 0.944，p50 0.994。
-- 跨 trace 的 block 共享（前 100 条抽样）：约 0.90 的 block 在其他 trace 里也出现过，主要是 system prompt 和 tool 定义。
+- 跨 trace 的 block 共享：**无法从这份语料测出**。`hash_id_scope` 是 `local`，block id 只在单个 trace 内编号，不同 trace 的相同编号没有关系。此前记录的「约 0.90 的 block 跨 trace 共享」是拿不同 trace 的本地编号互相比出来的，**结论无效，已撤回**。同一 trace 内的结论不受影响：子 agent 的 id 与父 agent 不共享前缀，但同一 trace 的多个子 agent 之间共享前缀（起始 id 相同）。
 - 注意：调研文档里“中位输入 142,016”与这里的 p50 254,080 口径不同（前者来自二手统计），以本次实测为准。
 
 **gap 初步判断（代码核对 + 实测）**
