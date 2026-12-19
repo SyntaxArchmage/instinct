@@ -1,0 +1,51 @@
+# 25 — KV cache 机制路线：先对等 SGLang，再叠加 personal agent 特化
+
+## Context
+
+开发顺序由开发者定：先让缓存机制至少与 SGLang 对等，再与 SGLang 对比，再在其上做 personal agent 负载特点的针对性优化。不因为某个机制在当前 workload 的数字上看不出收益就不实现。所有机制以 `kv-cache-config.v1` 的开关控制，默认关闭，便于消融与衔接后续工作。24 的 backend 与开关决定沿用。
+
+## Decision
+
+每个机制一个配置 key；未实现的 key 由 `--kv-cache-config` 直接拒绝，不静默忽略。
+
+**A 组：与 SGLang 对等**
+
+| 机制 | SGLang 对应 | 配置 key | 状态 |
+|---|---|---|---|
+| prefix 索引（token trie，最长前缀匹配） | RadixCache `match_prefix` | 默认 | 已做（`PromptTrie`） |
+| host tier | HiCache L2 | `kv_tier: host_offload` | 已做 |
+| 请求结束后缓存生成的 token | 把完成的序列插回 radix tree | `cache_generated_tokens` | 待做 |
+| 前缀内的 recurrent state checkpoint（hybrid 模型上的 node split 等价物） | hybrid / Mamba 的 checkpoint 与 tombstone | `prefix_checkpoint_tokens`（0 关闭） | 待做 |
+| cache-aware 调度 | `--schedule-policy lpm`，最长前缀匹配优先 | `schedule_policy: fcfs \| lpm` | 待做 |
+| 存储层 | HiCache L3 | `persist` | 待做 |
+| 分页 KV pool、零拷贝共享、`lock_ref` | token pool + radix | `backend: paged_radix`（24 的 A） | 待做，改 kernel 寻址，最大 |
+
+**B 组：personal agent 特化**
+
+| 机制 | 配置 key | 状态 |
+|---|---|---|
+| 跨 session 共享前缀快照 | `shared_prefix_snapshot` | 已做 |
+| 并发同前缀写入去重 | `pending_dedup` | 待做 |
+| 父任务等待 join 时 pin | `semantic_pin` | 待做 |
+| KV 精度阶梯 | `kv_tier` 增加量化取值 | 待做 |
+| 近似复用（跨模型 / 跨 session） | `approx_reuse` | 待做 |
+| 按 idle 预测预取、异步降级 | `idle_prefetch`、`async_offload` | 待做 |
+
+实现顺序：`cache_generated_tokens` → `prefix_checkpoint_tokens` → `schedule_policy` → `persist` → `pending_dedup` → `semantic_pin` → `paged_radix` → 量化 → 近似复用 → 预取与异步。每个机制完成时：配置开关、单元或对拍测试、默认路径回归、在 replay 或 trace 模拟里的开/关对比。
+
+与 SGLang 的对比在 A 组完成后单独做，不在本 topic 内决定方法。
+
+## Tradeoffs
+
+- 机制多于当前数字所需，维护成本和配置组合数都增加。接受，因为消融需要每个机制可单独开关。
+- A 组里 `paged_radix` 与现有的「每条目一份 `Session` 克隆」是两套内存模型，最后做，前面的机制都按当前模型实现并保持接口可迁移。
+
+## Rejected alternatives
+
+- **按当前数字砍机制**：开发者明确否决（见 memory `parity-first-then-workload-opt`）。
+- **先做特化再补对等**：没有对等基线，消融与对比都不可信。
+
+## OPEN
+
+- SGLang 对比的 workload 与方法（同一模型、同一语料、哪些指标）。
+- `prefix_checkpoint_tokens` 的默认粒度与每个 checkpoint 的 GDN state 开销（约 159 MB）如何计入预算。
