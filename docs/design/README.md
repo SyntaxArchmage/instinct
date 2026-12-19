@@ -29,6 +29,7 @@
 | [20-serving-ceiling.md](20-serving-ceiling.md) | 个人单卡 compact model serving 天花板：batching/prefill/KV 优先，whole-model megakernel 仅作 Tier B last mile | decided |
 | [21-kernel-dispatch.md](21-kernel-dispatch.md) | kernel plan：按 (op, dtype, shape) 选择 CroqTile/手写 CUDA 实现；实测表 + perf 校验 | decided |
 | [22-personal-agent-kv-plan.md](22-personal-agent-kv-plan.md) | personal agent KV cache：现状 gap（代码核对）、指标定义、按依赖排序的开发计划 | analysis |
+| [23-kv-cache-backend-config.md](23-kv-cache-backend-config.md) | KV cache backend（A：分页 radix；B：连续快照）与机制开关，JSON 配置驱动，支持消融 | decided |
 
 ## Open questions
 
