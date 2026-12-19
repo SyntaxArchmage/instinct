@@ -1352,7 +1352,7 @@ bool quantize_q8_rows(const float* x, int rows, int in_dim,
 // store rides along and a pass would cost more than the two dp4a it saves. Both
 // producers derive the same exact int8 sum and copy the same scale, so a batched
 // call and a one-token call stay bitwise.
-template <int Tokens, bool TwoLane = false>
+template <int Tokens, bool TwoLane = false, bool EvenBlocks = false>
 __global__ void __launch_bounds__(
     kThreadsPerBlock,
     Tokens == kTokensPerWarp
@@ -1373,7 +1373,8 @@ __global__ void __launch_bounds__(
         // activations (byte 16*half); the min term is still carried once per
         // sub-block by half 0. The block-pair loop guards an odd block count
         // by clamping the out-of-range half's loads to block 0 and dropping its
-        // update.
+        // update; the even-block specialization used by the multi-token decode
+        // widths drops that guard because every lane's block is in range.
         const WarpTile<1, Tokens> tile = warp_tile<1, Tokens>();
         if (tile.o >= out_dim) return;
         const int units = in_dim / Q5_KBlock::kSize;
@@ -1408,10 +1409,15 @@ __global__ void __launch_bounds__(
 #pragma unroll((Tokens == 2 || Tokens == 4) ? 4 : 1)
         for (int bp = 0; bp < units; bp += 2) {
             const int b = bp + block_in_pair;
-            const bool valid = b < units;
+            bool valid = true;
+            int block_index = b;
+            if constexpr (!EvenBlocks) {
+                valid = b < units;
+                block_index = valid ? b : 0;
+            }
             const std::uint8_t* block =
                 row_base +
-                static_cast<std::size_t>(valid ? b : 0) * Q5_KBlock::kBytes;
+                static_cast<std::size_t>(block_index) * Q5_KBlock::kBytes;
             const uint4 header = *reinterpret_cast<const uint4*>(block);
             const float2 dm =
                 __half22float2(*reinterpret_cast<const __half2*>(&header.x));
@@ -1427,8 +1433,12 @@ __global__ void __launch_bounds__(
             const int minimum = static_cast<int>(
                 ((mid_byte >> header_shift) & header_mask) |
                 ((top_byte >> 4) & top_mask));
-            const float alpha =
-                valid ? dm.x * static_cast<float>(scale) : 0.0f;
+            float alpha;
+            if constexpr (EvenBlocks) {
+                alpha = dm.x * static_cast<float>(scale);
+            } else {
+                alpha = valid ? dm.x * static_cast<float>(scale) : 0.0f;
+            }
             const float beta = dm.y * static_cast<float>(minimum);
             const std::uint8_t* ql = block + 48 + (group >> 1) * 32;
             const std::uint32_t ql_low0 =
@@ -1461,10 +1471,10 @@ __global__ void __launch_bounds__(
                 static_cast<int>(((qh_hi1 >> group) & 0x01010101u) << 4);
             const std::size_t act_off =
                 act_base +
-                static_cast<std::size_t>(valid ? b : 0) * Q5_KBlock::kSize;
+                static_cast<std::size_t>(block_index) * Q5_KBlock::kSize;
             const std::size_t term_off =
                 term_base +
-                static_cast<std::size_t>(valid ? b : 0) * Q5_KBlock::kSubBlocks;
+                static_cast<std::size_t>(block_index) * Q5_KBlock::kSubBlocks;
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
                 const int4 act = *reinterpret_cast<const int4*>(
@@ -1478,7 +1488,11 @@ __global__ void __launch_bounds__(
                 dot = __dp4a(p2, act.z, dot);
                 dot = __dp4a(p3, act.w, dot);
                 const float min_term = half == 0 ? -beta : 0.0f;
-                if (valid) {
+                if constexpr (EvenBlocks) {
+                    sums[0][t] +=
+                        (alpha * static_cast<float>(dot) +
+                         min_term * block_sum) * ascale;
+                } else if (valid) {
                     sums[0][t] +=
                         (alpha * static_cast<float>(dot) +
                          min_term * block_sum) * ascale;
@@ -2080,12 +2094,31 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
     // A single-token-tile launch (the decode widths, 1..8) uses the two-lane
     // per-subblock map; multi-tile prefill chunks (tokens > Tokens) keep the
     // four-lane body so their launch timings and accumulation order stay put.
+    // The deployed multi-token widths have an even block count, so they run
+    // the unguarded even-block specialization; odd counts keep the guard.
     if (tokens == Tokens) {
-        launch_chain(true, kThreadsPerBlock,
-            linear_q5k_dp4a_kernel<Tokens, true>,
-            tile_grid<Tokens, 1>(tokens, out_dim),
-            static_cast<const std::uint8_t*>(weight), xq, min_terms, out_dim,
-            in_dim, epilogue, y);
+        if constexpr (Tokens == 2 || Tokens == 4 ||
+                      Tokens == kTokensPerWarp) {
+            if ((in_dim / Q5_KBlock::kSize) % 2 == 0) {
+                launch_chain(true, kThreadsPerBlock,
+                    linear_q5k_dp4a_kernel<Tokens, true, true>,
+                    tile_grid<Tokens, 1>(tokens, out_dim),
+                    static_cast<const std::uint8_t*>(weight), xq, min_terms,
+                    out_dim, in_dim, epilogue, y);
+            } else {
+                launch_chain(true, kThreadsPerBlock,
+                    linear_q5k_dp4a_kernel<Tokens, true>,
+                    tile_grid<Tokens, 1>(tokens, out_dim),
+                    static_cast<const std::uint8_t*>(weight), xq, min_terms,
+                    out_dim, in_dim, epilogue, y);
+            }
+        } else {
+            launch_chain(true, kThreadsPerBlock,
+                linear_q5k_dp4a_kernel<Tokens, true>,
+                tile_grid<Tokens, 1>(tokens, out_dim),
+                static_cast<const std::uint8_t*>(weight), xq, min_terms,
+                out_dim, in_dim, epilogue, y);
+        }
     } else {
         launch_chain(true, kThreadsPerBlock,
             linear_q5k_dp4a_kernel<Tokens, false>,
