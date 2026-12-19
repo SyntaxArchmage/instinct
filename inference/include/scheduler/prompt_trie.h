@@ -27,6 +27,11 @@ public:
     std::uint64_t longest_prefix(const std::int32_t* tokens, std::size_t count,
                                  bool allow_prefix) const;
 
+    // How many leading tokens of `tokens[0..count)` follow a path that exists in
+    // the trie, i.e. the longest prefix shared with any stored prompt, whether
+    // or not a prompt ends there.
+    std::size_t match_depth(const std::int32_t* tokens, std::size_t count) const;
+
     std::size_t nodes() const { return node_count_; }
 
 private:

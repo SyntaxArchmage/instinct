@@ -84,6 +84,11 @@ Status: analysis
 - 与 `PrefillCache` 做 A/B，比较 reconstruction rate 与 TTFT。
 - 确认 block id 到 device buffer 的绑定，缺什么补什么。
 - 不引入 owner：单用户场景下能复用就复用（见 24）。
+- **已实现：`shared_prefix_snapshot`**（commit 见 git log）。请求与已存 prompt 共享长度 L 的前缀（L ≥ 64 且 < 请求长度）、且没有 entry 恰好结束在 L 时，先单独预填前缀并存成一个 entry，后续共享该前缀的 session 直接命中。原因：GDN recurrent state 不能回退，只有恰好在 L 处保存的 state 才能服务该前缀。
+  - 路径：默认请求走 interleaving driver（`admit_generation`），不是 `acquire_prefilled_source`（后者只服务 MTP）。helper `ensure_shared_prefix_snapshot` 在两条路径的 lookup 之前调用。
+  - 测量（`session_replay.py`，4 session × 4 轮，共享前缀 2048 token，idle 0.25 缩放，cache 开）：默认配置均值 1.164 / 1.179 s；`shared_prefix_snapshot: true` 均值 0.705 / 0.707 s（降 39–40%）。第 2、3 个 session 的首轮从约 3.97 s 降到 0.25 s；第 1 个共享 session 首轮 4.01 s（默认 3.96 s），多出约 0.05 s 的快照开销。
+  - 回归：默认配置、512 token 前缀，cache 开均值 0.457 s（之前 0.445–0.457 s），cache 关 1.458 s（之前 1.416–1.454 s），无回退。
+  - 限制：快照预填同步执行，期间阻塞 executor 且不可取消；`/stats` 的 hit 与 reused_tokens 把快照命中也算进去，不区分。
 
 **M2：KV 持久化（覆盖关机场景）**
 - 会话 KV 与 GDN state 落盘，重启后恢复。

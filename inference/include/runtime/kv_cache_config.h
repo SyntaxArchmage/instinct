@@ -13,6 +13,9 @@ enum class KvTier { F32 };
 
 struct KvCacheConfig {
     KvBackend backend = KvBackend::ContiguousSnapshot;
+    // Snapshot the prefix a request shares with a stored prompt, so later
+    // sessions with the same system prompt or tools start from it.
+    bool shared_prefix_snapshot = false;
     bool pending_dedup = false;
     bool semantic_pin = false;
     KvTier kv_tier = KvTier::F32;
