@@ -79,6 +79,12 @@ Status: analysis
 - KV 字节数实测验证（2026-12-19）：`instinct-cli` 固定在 GPU 1（`CUDA_VISIBLE_DEVICES=1`），每 0.5 s 用 `nvidia-smi` 采样显存峰值。1,024 token 为 16,671 MiB，16,384 token 为 18,635 MiB，差值 1,964 MiB / 15,360 token ≈ **131 KiB/token**，与 `kv_bytes_per_token = 2 * kv_dim * sizeof(float) * full_attention_layers` 推算的 128 KiB/token 一致。差出的约 3 KiB/token 可能来自 activation / workspace，未单独拆分。采样间隔 0.5 s，峰值可能略低估。
 - 结论：f32 dense KV 的工作集估算成立，量化和 offload 仍是前提。
 - 注意：第一次采样误读到 GPU 0，固定 GPU 1 后才得到上述数字；之后的测量都要固定设备。
+- **修正（2026-12-19）**：上面「p90 单 session 约 80 GiB，装不下，量化与 offload 是前提」说重了。该模型 `qwen35.context_length` = 262,144，单 session 的 f32 KV 上限约 32 GiB（16 个 full-attention 层、4 个 KV head、head dim 256，131,072 B/token），80 GB 卡（权重约 16 GB）装得下。AgentX 的 p90 650k token 来自 1M 上下文模型，这个模型本来就吃不下。真正的约束是**常驻 session 数**：扣掉权重和 activation 后只够 1–2 个满上下文 session，而 personal agent 有多个任务并发、还要跨 idle 保留。
+- 重新 prefill 与搬回的代价对比（本机 H800 PCIe，GPU 1）：
+  - prefill 吞吐约 560 tok/s（见上），约 1.8 ms/token；250k token 的 session 重新 prefill 约 450 s。
+  - 主机内存搬回（实测，1 GiB 缓冲，5 次均值）：pinned H2D 57.6 GB/s，D2H 56.7 GB/s；pageable H2D 18.7 GB/s，D2H 21.9 GB/s。131,072 B/token 按 pinned 约 2.3 µs/token，约 780× 便宜；按 pageable 约 7 µs/token，约 260× 便宜。250k token（约 31 GiB）pinned 约 0.6 s，pageable 约 1.8 s。
+  - 主机内存 503 GB（空闲约 387 GB）；磁盘仅剩 84 GB（96% 已用），落盘持久化的容量受限。
+- 结论（待实测验证）：在这个 engine 的 prefill 速度下，**把 idle 的缓存条目降级到主机内存（offload），比量化更优先**：它不碰 attention kernel，直接解决常驻 session 数的问题，且比重新 prefill 便宜两到三个数量级。量化仍有价值（常驻 session 数再翻倍），排在 offload 之后。
 
 **M1：接线 `BlockPrefixCache` 到 serving 路径**
 - 与 `PrefillCache` 做 A/B，比较 reconstruction rate 与 TTFT。
