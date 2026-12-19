@@ -1,0 +1,34 @@
+#pragma once
+
+#include <string>
+
+// KV cache backend and mechanism switches, loaded from a JSON file. See
+// docs/design/23-kv-cache-backend-config.md. Defaults reproduce the current
+// serving behavior (the whole-session PrefillCache, no extra mechanisms), so
+// a missing config file is never required.
+namespace instinct::runtime {
+
+enum class KvBackend { ContiguousSnapshot, PagedRadix };
+enum class KvTier { F32 };
+
+struct KvCacheConfig {
+    KvBackend backend = KvBackend::ContiguousSnapshot;
+    bool owner_key = false;
+    bool pending_dedup = false;
+    bool semantic_pin = false;
+    KvTier kv_tier = KvTier::F32;
+    bool persist = false;
+};
+
+// Parses a `kv-cache-config.v1` JSON document. Returns false and sets `error`
+// on a read failure, malformed JSON, a wrong schema, an unknown key, or an
+// unknown value. Unknown keys are rejected so typos in an ablation config
+// cannot silently fall back to a default.
+bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
+                          std::string* error);
+
+// The canonical JSON text of a config, written next to each result so a
+// measurement can always be traced to the exact switches that produced it.
+std::string kv_cache_config_json(const KvCacheConfig& config);
+
+}  // namespace instinct::runtime
