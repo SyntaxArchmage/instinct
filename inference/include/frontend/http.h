@@ -724,6 +724,10 @@ struct GenerateQuery {
     int timeout_ms = 0;  // 0 disables; measured from admission
     bool stream = false;
     bool speculative = false;  // greedy MTP draft; logprobs are reported as 0
+    // Hint that the cache entries this request leaves behind should outlive LRU
+    // for this many seconds (a parent waiting on its subagents). 0 is no hint.
+    // Honored only when the server enables semantic_pin; always accepted.
+    int pin_s = 0;
     std::vector<std::int32_t> stop_tokens;
 };
 
@@ -751,6 +755,7 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
     bool timeout_seen = false;
     bool stream_seen = false;
     bool speculative_seen = false;
+    bool pin_seen = false;
     bool stop_seen = false;
 
     auto set_error = [&](const char* message) {
@@ -903,6 +908,12 @@ inline std::optional<GenerateQuery> parse_generate_query(std::string_view query,
                     if (!parse_flag(value, &result.stream)) {
                         return fail("invalid stream");
                     }
+                } else if (key == "pin") {
+                    if (pin_seen) return fail("duplicate pin");
+                    pin_seen = true;
+                    long seconds = 0;
+                    if (!parse_integer(value, 0, 3600, &seconds)) return fail("invalid pin");
+                    result.pin_s = static_cast<int>(seconds);
                 } else if (key == "speculative") {
                     if (speculative_seen) return fail("duplicate speculative");
                     speculative_seen = true;

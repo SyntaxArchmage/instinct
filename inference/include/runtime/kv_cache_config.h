@@ -11,6 +11,9 @@ namespace instinct::runtime {
 
 enum class KvBackend { ContiguousSnapshot, PagedRadix };
 enum class KvTier { F32, HostOffload };
+// Which waiting request the executor takes next: arrival order, or the one whose
+// prompt matches the most cached tokens (SGLang's longest-prefix-match policy).
+enum class SchedulePolicy { Fcfs, Lpm };
 
 struct KvCacheConfig {
     KvBackend backend = KvBackend::ContiguousSnapshot;
@@ -20,6 +23,7 @@ struct KvCacheConfig {
     // Recorded with the config because the engine's prefill numerics depend on
     // the chunk split, and a cache hit changes where the suffix is split.
     std::uint32_t prefill_chunk = 0;
+    SchedulePolicy schedule_policy = SchedulePolicy::Fcfs;
     bool shared_prefix_snapshot = false;
     // After a request finishes, cache its prompt plus the tokens it generated,
     // so the next turn (which repeats them) starts from there.
@@ -29,7 +33,10 @@ struct KvCacheConfig {
     KvTier kv_tier = KvTier::F32;
     // Prompt tokens the host tier may hold when kv_tier is host_offload.
     std::uint32_t host_cache_tokens = 524288;
+    // Save the prompt cache here on shutdown and restore it at startup.
+    // Needs kv_tier host_offload (restored entries land in the host tier).
     bool persist = false;
+    std::string persist_path;
 };
 
 // Parses a `kv-cache-config.v1` JSON document. Returns false and sets `error`

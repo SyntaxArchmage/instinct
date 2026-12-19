@@ -3,6 +3,7 @@
 #include "qwen3.8-27b/weights.h"
 
 #include <cstdint>
+#include <iosfwd>
 #include <optional>
 #include <string>
 #include <vector>
@@ -129,6 +130,8 @@ public:
     // Host-offload surface shared with DeviceModel. The CPU model's state is
     // already in host memory, so there is nothing to park.
     struct HostImage {};
+    static bool write_host_image(std::ostream&, const HostImage&) { return false; }
+    static bool read_host_image(std::istream&, HostImage*) { return false; }
     static void set_host_image_pool_limit(std::size_t) {}
     bool offload_state(const ModelState&, HostImage*) const { return false; }
     bool reload_state(const HostImage&, ModelState*) const { return false; }

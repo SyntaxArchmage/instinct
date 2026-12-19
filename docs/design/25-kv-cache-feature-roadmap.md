@@ -16,9 +16,9 @@
 | host tier | HiCache L2 | `kv_tier: host_offload` | 已做 |
 | 请求结束后缓存生成的 token | 把完成的序列插回 radix tree | `cache_generated_tokens` | 已做 |
 | 前缀内的 recurrent state checkpoint（hybrid 模型上的 node split 等价物） | hybrid / Mamba 的 checkpoint 与 tombstone | `prefix_checkpoint_tokens`（0 关闭） | 待做 |
-| cache-aware 调度 | `--schedule-policy lpm`，最长前缀匹配优先 | `schedule_policy: fcfs \| lpm` | 待做 |
+| cache-aware 调度 | `--schedule-policy lpm`，最长前缀匹配优先 | `schedule_policy: fcfs \| lpm` | 代码完成，待 GPU 验证 |
 | prefill chunk 大小 | `--chunked-prefill-size` | `prefill_chunk`（0 沿用 `--prefill-chunk`） | 已做，作为可研究的开关 |
-| 存储层 | HiCache L3 | `persist` | 待做 |
+| 存储层 | HiCache L3 | `persist` + `persist_path` | 代码完成，待 GPU 验证 |
 | 分页 KV pool、零拷贝共享、`lock_ref` | token pool + radix | `backend: paged_radix`（24 的 A） | 待做，改 kernel 寻址，最大 |
 
 **B 组：personal agent 特化**
@@ -26,8 +26,8 @@
 | 机制 | 配置 key | 状态 |
 |---|---|---|
 | 跨 session 共享前缀快照 | `shared_prefix_snapshot` | 已做 |
-| 并发同前缀写入去重 | `pending_dedup` | 待做 |
-| 父任务等待 join 时 pin | `semantic_pin` | 待做 |
+| 并发同前缀写入去重 | `pending_dedup` | 代码完成，待 GPU 验证 |
+| 父任务等待 join 时 pin | `semantic_pin`（请求参数 `pin=<秒>`） | 代码完成，待 GPU 验证 |
 | KV 精度阶梯 | `kv_tier` 增加量化取值 | 待做 |
 | 近似复用（跨模型 / 跨 session） | `approx_reuse` | 待做 |
 | 按 idle 预测预取、异步降级 | `idle_prefetch`、`async_offload` | 待做 |

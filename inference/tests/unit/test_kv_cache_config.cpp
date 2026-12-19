@@ -43,14 +43,16 @@ void check_full_file_is_parsed() {
     const auto path = write_temp(
         "kvcfg-full.json",
         R"({"schema": "kv-cache-config.v1", "backend": "paged_radix",
-            "kv_tier": "f32", "prefill_chunk": 256, "shared_prefix_snapshot": true, "cache_generated_tokens": true,
+            "kv_tier": "f32", "schedule_policy": "lpm", "prefill_chunk": 256, "shared_prefix_snapshot": true, "cache_generated_tokens": true,
             "pending_dedup": true,
-            "semantic_pin": true, "persist": true})");
+            "semantic_pin": true, "persist": true,
+            "persist_path": "/tmp/kv.bin"})");
     KvCacheConfig config;
     std::string error;
     CHECK(load_kv_cache_config(path, &config, &error));
     CHECK(config.backend == KvBackend::PagedRadix);
     CHECK(config.prefill_chunk == 256);
+    CHECK(config.schedule_policy == instinct::runtime::SchedulePolicy::Lpm);
     CHECK(config.shared_prefix_snapshot && config.cache_generated_tokens &&
           config.pending_dedup &&
           config.semantic_pin && config.persist);
@@ -80,6 +82,23 @@ void check_bad_host_budget_is_rejected() {
             CHECK(!load_kv_cache_config(path, &config, &error));
         }
     }
+}
+
+void check_unknown_schedule_policy_is_rejected() {
+    const auto path = write_temp("kvcfg-policy.json",
+                                 R"({"schema": "kv-cache-config.v1", "schedule_policy": "random"})");
+    KvCacheConfig config;
+    std::string error;
+    CHECK(!load_kv_cache_config(path, &config, &error));
+}
+
+void check_persist_needs_a_path() {
+    const auto path = write_temp("kvcfg-persist.json",
+                                 R"({"schema": "kv-cache-config.v1", "persist": true})");
+    KvCacheConfig config;
+    std::string error;
+    CHECK(!load_kv_cache_config(path, &config, &error));
+    CHECK(error.find("persist_path") != std::string::npos);
 }
 
 void check_unknown_key_is_rejected() {
@@ -116,6 +135,8 @@ void check_missing_file_is_rejected() {
 }  // namespace
 
 int main() {
+    check_unknown_schedule_policy_is_rejected();
+    check_persist_needs_a_path();
     check_host_tier_is_parsed();
     check_bad_host_budget_is_rejected();
     check_minimal_file_uses_defaults();

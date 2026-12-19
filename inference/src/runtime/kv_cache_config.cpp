@@ -40,6 +40,15 @@ bool read_string(const cJSON* item, const char* key, std::string* out, std::stri
     return true;
 }
 
+std::string json_escape(const std::string& text) {
+    std::string out;
+    for (const char c : text) {
+        if (c == '"' || c == '\\') out += '\\';
+        out += c;
+    }
+    return out;
+}
+
 }  // namespace
 
 bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
@@ -95,6 +104,16 @@ bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
             } else if (ok) {
                 ok = fail(&message, "unknown kv_tier '" + value + "'");
             }
+        } else if (name == "schedule_policy") {
+            std::string value;
+            ok = ok && read_string(item, "schedule_policy", &value, &message);
+            if (ok && value == "fcfs") {
+                config.schedule_policy = SchedulePolicy::Fcfs;
+            } else if (ok && value == "lpm") {
+                config.schedule_policy = SchedulePolicy::Lpm;
+            } else if (ok) {
+                ok = fail(&message, "unknown schedule_policy '" + value + "'");
+            }
         } else if (name == "prefill_chunk") {
             if (!cJSON_IsNumber(item) || item->valuedouble < 1 ||
                 item->valuedouble > 1048576.0 ||
@@ -123,6 +142,8 @@ bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
             ok = ok && read_bool(item, "pending_dedup", &config.pending_dedup, &message);
         } else if (name == "semantic_pin") {
             ok = ok && read_bool(item, "semantic_pin", &config.semantic_pin, &message);
+        } else if (name == "persist_path") {
+            ok = ok && read_string(item, "persist_path", &config.persist_path, &message);
         } else if (name == "persist") {
             ok = ok && read_bool(item, "persist", &config.persist, &message);
         } else {
@@ -132,6 +153,9 @@ bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
     }
 
     cJSON_Delete(root);
+    if (ok && config.persist && config.persist_path.empty()) {
+        ok = fail(&message, "persist needs persist_path");
+    }
     if (!ok) return fail(error, message + " (in " + path + ")");
     *out = config;
     return true;
@@ -146,12 +170,15 @@ std::string kv_cache_config_json(const KvCacheConfig& config) {
         << "  \"schema\": \"" << kSchema << "\",\n"
         << "  \"backend\": \"" << backend << "\",\n"
         << "  \"kv_tier\": \"" << tier << "\",\n"
+        << "  \"schedule_policy\": \""
+        << (config.schedule_policy == SchedulePolicy::Lpm ? "lpm" : "fcfs") << "\",\n"
         << "  \"prefill_chunk\": " << config.prefill_chunk << ",\n"
         << "  \"host_cache_tokens\": " << config.host_cache_tokens << ",\n"
         << "  \"cache_generated_tokens\": " << (config.cache_generated_tokens ? "true" : "false") << ",\n"
         << "  \"shared_prefix_snapshot\": " << (config.shared_prefix_snapshot ? "true" : "false") << ",\n"
         << "  \"pending_dedup\": " << (config.pending_dedup ? "true" : "false") << ",\n"
         << "  \"semantic_pin\": " << (config.semantic_pin ? "true" : "false") << ",\n"
+        << "  \"persist_path\": \"" << json_escape(config.persist_path) << "\",\n"
         << "  \"persist\": " << (config.persist ? "true" : "false") << "\n"
         << "}\n";
     return out.str();
