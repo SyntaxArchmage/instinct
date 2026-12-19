@@ -3666,6 +3666,24 @@ void check_q6_k_decode_bitwise() {
     }
 }
 
+// The two-lane Q4_1 dp4a mapping (16 unit slots per warp, two int2 activation
+// loads) must stay bitwise with the one-row decode at every token width.
+// out_dim 517 is odd and past the 16-block full-tile threshold, so the width
+// 2/4 tails run the narrow Rows=3 tile and the wide/full tiles run Rows=4 with
+// clamped trailing rows; seq 32 also covers the prefill chunk launches.
+void check_q4_1_two_lane_bitwise() {
+    constexpr int out_dim = 517;
+    constexpr int in_dim = 1024;
+    const auto weight =
+        instinct::test::q4_1_data(static_cast<std::size_t>(out_dim) * in_dim);
+    for (int seq = 2; seq <= 8; ++seq) {
+        check_prefill_batch_bitwise(weight, instinct::kernel::kTypeQ4_1, out_dim,
+                                    in_dim, seq, "cuda linear q4_1 two-lane");
+    }
+    check_prefill_batch_bitwise(weight, instinct::kernel::kTypeQ4_1, out_dim,
+                                in_dim, 32, "cuda linear q4_1 two-lane");
+}
+
 // The width-4 Q4_0/Q4_1 decode tail now runs the Rows=3 four-warp tile: each
 // warp covers three output rows and the 5120-row grid is ceil(5120/12)=427
 // blocks, with the last block clamping the rows past 5120 (5120 mod 12 = 8).
@@ -4302,6 +4320,7 @@ int main() {
         check_q4_decode_nibbles();
         check_q4_width4_rows3_bitwise();
         check_q6_k_decode_bitwise();
+        check_q4_1_two_lane_bitwise();
         check_q4_decode_rows3_bitwise();
         check_rms_norm_q4();
         check_q8_quantizer();

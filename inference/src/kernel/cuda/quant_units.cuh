@@ -151,7 +151,44 @@ struct Q4_1Block {
         scale = dm.x;
         minimum = dm.y;
     }
+
+    // Two-lane unit mapping: lane `half` (0 or 1) owns qs bytes 8*half..8*half+7
+    // as two aligned 32-bit words and the unsigned nibbles 0..15 become the four
+    // packed int8 words matching the two int2 activation loads at q8 byte
+    // 16*half (groups g0,g4,g1,g5 for half 0 and g2,g6,g3,g7 for half 1). The
+    // block's (d, m) pair rides along for the min term.
+    __device__ static void lane_int8_min_wide(
+        const std::uint8_t* block, int half, int& w0, int& w1, int& w2, int& w3,
+        float& scale, float& minimum) {
+        const std::uint8_t* qp = block + 4 + 8 * half;
+        const std::uint32_t first = *reinterpret_cast<const std::uint32_t*>(qp);
+        const std::uint32_t second =
+            *reinterpret_cast<const std::uint32_t*>(qp + 4);
+        w0 = static_cast<int>(first & 0x0F0F0F0Fu);
+        w1 = static_cast<int>((first >> 4) & 0x0F0F0F0Fu);
+        w2 = static_cast<int>(second & 0x0F0F0F0Fu);
+        w3 = static_cast<int>((second >> 4) & 0x0F0F0F0Fu);
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(block));
+        scale = dm.x;
+        minimum = dm.y;
+    }
 };
+
+// dp4a unit lane width: the Q4_1 tiles map each 32-value unit onto two lanes of
+// 16 values (16 units per warp); Q4_0, Q5_K and every other unit keep the
+// original four-lane, eight-unit mapping.
+template <typename Unit>
+__host__ __device__ constexpr int unit_lanes_per_unit() {
+    return kLinearLanesPerUnit;
+}
+template <>
+__host__ __device__ constexpr int unit_lanes_per_unit<Q4_1Block>() {
+    return 2;
+}
+template <typename Unit>
+__host__ __device__ constexpr int unit_units_per_warp() {
+    return 32 / unit_lanes_per_unit<Unit>();
+}
 
 struct Q8_0Block {
     static constexpr int kSize = static_cast<int>(kQ8_0BlockSize);

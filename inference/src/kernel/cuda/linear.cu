@@ -102,6 +102,17 @@ __device__ __forceinline__ float dot8(const float4& wl, const float4& wh,
            wh.x * ah.x + wh.y * ah.y + wh.z * ah.z + wh.w * ah.w;
 }
 
+// The exact four-word integer dot for one lane of a two-lane Q4_1 unit (also
+// used with all-ones weight words for the lane's 16-value activation sum).
+__device__ __forceinline__ int q4_wide_dp4a(int w0, int w1, int w2, int w3,
+                                            int a0, int a1, int a2, int a3) {
+    int dot = __dp4a(w0, a0, 0);
+    dot = __dp4a(w1, a1, dot);
+    dot = __dp4a(w2, a2, dot);
+    dot = __dp4a(w3, a3, dot);
+    return dot;
+}
+
 // Accumulates one 32-element unit for a lane of the linear mapping: eight units
 // per warp, kLinearLanesPerUnit lanes per unit. One activation load is shared by
 // `Rows` output rows, so the x traffic is amortized over Rows times the FMAs;
@@ -232,7 +243,8 @@ __device__ __forceinline__ void write_tile(float (&sums)[Rows][Tokens], int o,
 
 // Tile/row mapping shared by the warp kernels: warp `warp` of the block owns
 // output rows [o, o + Rows) for tokens [first, first + Tokens). Lanes of a unit
-// are kLinearLanesPerUnit adjacent lanes; each warp covers kUnitsPerWarp units.
+// are `LanesPerUnit` adjacent lanes (two for the Q4_1 tiles, four otherwise),
+// so each warp covers 32 / LanesPerUnit units.
 template <int Rows, int Tokens>
 struct WarpTile {
     int lane;
@@ -242,12 +254,12 @@ struct WarpTile {
     int first;
 };
 
-template <int Rows, int Tokens>
+template <int Rows, int Tokens, int LanesPerUnit = kLinearLanesPerUnit>
 __device__ __forceinline__ WarpTile<Rows, Tokens> warp_tile() {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int warps = static_cast<int>(blockDim.x) >> 5;
-    return {lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
+    return {lane, lane % LanesPerUnit, lane / LanesPerUnit,
             (static_cast<int>(blockIdx.x) * warps + warp) * Rows,
             static_cast<int>(blockIdx.y) * Tokens};
 }
@@ -416,7 +428,9 @@ __device__ __forceinline__ void dp4a_decode_row(
     const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
     const float* __restrict__ xscale, int out_dim, int in_dim,
     EpilogueArgs epilogue, float* __restrict__ y) {
-    const WarpTile<1, 1> tile = warp_tile<1, 1>();
+    constexpr int kLanes = unit_lanes_per_unit<Unit>();
+    constexpr int kUnits = unit_units_per_warp<Unit>();
+    const WarpTile<1, 1> tile = warp_tile<1, 1, kLanes>();
     if (tile.o >= out_dim) return;
     const int units = in_dim / Unit::kSize;
     const std::size_t row_bytes =
@@ -425,47 +439,75 @@ __device__ __forceinline__ void dp4a_decode_row(
     const std::uint8_t* unit =
         weight + static_cast<std::size_t>(tile.o) * row_bytes +
         static_cast<std::size_t>(first_unit) * Unit::kBytes;
+    const int q8_offset =
+        std::is_same_v<Unit, Q4_1Block>
+            ? q8_lane_offset(2 * tile.lane_in_unit)
+            : q8_lane_offset(tile.lane_in_unit);
     const int8_t* act_ptr =
         xq + static_cast<std::size_t>(tile.first) * in_dim +
-        static_cast<std::size_t>(first_unit) * Unit::kSize +
-        q8_lane_offset(tile.lane_in_unit);
+        static_cast<std::size_t>(first_unit) * Unit::kSize + q8_offset;
     const float* act_scale =
         xscale + static_cast<std::size_t>(tile.first) * units + first_unit;
     float sum = 0.0f;
     for (int remaining = units - first_unit; remaining > 0;
-         remaining -= kUnitsPerWarp) {
-        int packed_low;
-        int packed_high;
-        float weight_scale;
-        float weight_min;
-        if constexpr (Unit::kDp4aMin) {
-            Unit::lane_int8_min(unit, tile.lane_in_unit, packed_low, packed_high,
-                                weight_scale, weight_min);
-        } else {
-            Unit::lane_int8(unit, tile.lane_in_unit, packed_low, packed_high);
-            weight_scale = load_f16(unit);
-        }
-        // Both of the lane's activation words arrive as one load; the
-        // workspace stores them adjacent (q8_workspace.cuh).
-        const int2 act = *reinterpret_cast<const int2*>(act_ptr);
-        const float scale = *act_scale;
-        int lane_sum = 0;
-        if constexpr (Unit::kDp4aMin) {
-            lane_sum = __dp4a(act.x, 0x01010101,
-                              __dp4a(act.y, 0x01010101, 0));
-        }
-        const int dot = __dp4a(packed_low, act.x,
-                               __dp4a(packed_high, act.y, 0));
-        if constexpr (Unit::kDp4aMin) {
+         remaining -= kUnits) {
+        if constexpr (std::is_same_v<Unit, Q4_1Block>) {
+            int w0;
+            int w1;
+            int w2;
+            int w3;
+            float weight_scale;
+            float weight_min;
+            Q4_1Block::lane_int8_min_wide(unit, tile.lane_in_unit, w0, w1, w2,
+                                          w3, weight_scale, weight_min);
+            // The lane's 16 activation bytes arrive as two adjacent int2 loads
+            // at q8 byte 16*half (q8_workspace.cuh).
+            const int2 a0 = *reinterpret_cast<const int2*>(act_ptr);
+            const int2 a1 = *reinterpret_cast<const int2*>(act_ptr + 8);
+            const float scale = *act_scale;
+            const int lane_sum = q4_wide_dp4a(0x01010101, 0x01010101,
+                                              0x01010101, 0x01010101, a0.x,
+                                              a0.y, a1.x, a1.y);
+            const int dot =
+                q4_wide_dp4a(w0, w1, w2, w3, a0.x, a0.y, a1.x, a1.y);
             sum = fmaf(static_cast<float>(dot) * weight_scale +
                            static_cast<float>(lane_sum) * weight_min,
                        scale, sum);
         } else {
-            sum = fmaf(static_cast<float>(dot), weight_scale * scale, sum);
+            int packed_low;
+            int packed_high;
+            float weight_scale;
+            float weight_min;
+            if constexpr (Unit::kDp4aMin) {
+                Unit::lane_int8_min(unit, tile.lane_in_unit, packed_low,
+                                    packed_high, weight_scale, weight_min);
+            } else {
+                Unit::lane_int8(unit, tile.lane_in_unit, packed_low,
+                                packed_high);
+                weight_scale = load_f16(unit);
+            }
+            // Both of the lane's activation words arrive as one load; the
+            // workspace stores them adjacent (q8_workspace.cuh).
+            const int2 act = *reinterpret_cast<const int2*>(act_ptr);
+            const float scale = *act_scale;
+            int lane_sum = 0;
+            if constexpr (Unit::kDp4aMin) {
+                lane_sum = __dp4a(act.x, 0x01010101,
+                                  __dp4a(act.y, 0x01010101, 0));
+            }
+            const int dot = __dp4a(packed_low, act.x,
+                                   __dp4a(packed_high, act.y, 0));
+            if constexpr (Unit::kDp4aMin) {
+                sum = fmaf(static_cast<float>(dot) * weight_scale +
+                               static_cast<float>(lane_sum) * weight_min,
+                           scale, sum);
+            } else {
+                sum = fmaf(static_cast<float>(dot), weight_scale * scale, sum);
+            }
         }
-        unit += kUnitsPerWarp * Unit::kBytes;
-        act_ptr += kUnitsPerWarp * Unit::kSize;
-        act_scale += kUnitsPerWarp;
+        unit += kUnits * Unit::kBytes;
+        act_ptr += kUnits * Unit::kSize;
+        act_scale += kUnits;
     }
     float sums[1][1] = {{sum}};
     write_tile<1, 1>(sums, tile.o, tile.first, out_dim, epilogue, tile.lane, y);
@@ -487,6 +529,7 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
     EpilogueArgs epilogue, float* __restrict__ y,
     const WarpTile<Rows, Tokens>& tile) {
     if (tile.o >= out_dim) return;
+    constexpr int kUnits = unit_units_per_warp<Unit>();
     const int units = in_dim / Unit::kSize;
     const std::size_t row_bytes = static_cast<std::size_t>(units) * Unit::kBytes;
 
@@ -514,65 +557,118 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
     // unroller it already chooses; pinning the decode tile to one iteration
     // costs it a fifth of its bandwidth.
     const auto accumulate_unit = [&](int unit_index) {
-        int packed_low[Rows];
-        int packed_high[Rows];
-        float weight_scale[Rows];
-        float weight_min[Rows];
-#pragma unroll
-        for (int r = 0; r < Rows; ++r) {
-            const std::uint8_t* unit;
-            if constexpr (WalkRowPointers) {
-                unit = row_ptr[r];
-            } else {
-                unit = row_base + row_offset[r] +
-                       static_cast<std::size_t>(unit_index) * Unit::kBytes;
-            }
-            if constexpr (Unit::kDp4aMin) {
-                Unit::lane_int8_min(unit, tile.lane_in_unit, packed_low[r],
-                                    packed_high[r], weight_scale[r], weight_min[r]);
-            } else {
-                Unit::lane_int8(unit, tile.lane_in_unit, packed_low[r],
-                                packed_high[r]);
-                weight_scale[r] = load_f16(unit);
-            }
-        }
-#pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
-            const std::size_t base =
-                static_cast<std::size_t>(tile.first + t) * in_dim +
-                static_cast<std::size_t>(unit_index) * Unit::kSize +
-                q8_lane_offset(tile.lane_in_unit);
-            // Both of the lane's activation words arrive as one load; the
-            // workspace stores them adjacent (q8_workspace.cuh).
-            const int2 act = *reinterpret_cast<const int2*>(xq + base);
-            const float act_scale =
-                xscale[static_cast<std::size_t>(tile.first + t) * units + unit_index];
-            // The min term needs this lane's activation sum, and it does not
-            // depend on the output row, so it is one dp4a pair per (unit, token)
-            // amortized over Rows.
-            int lane_sum = 0;
-            if constexpr (Unit::kDp4aMin) {
-                lane_sum = __dp4a(act.x, 0x01010101,
-                                  __dp4a(act.y, 0x01010101, 0));
-            }
+        if constexpr (std::is_same_v<Unit, Q4_1Block>) {
+            int w[Rows][4];
+            float weight_scale[Rows];
+            float weight_min[Rows];
 #pragma unroll
             for (int r = 0; r < Rows; ++r) {
-                const int dot = __dp4a(packed_low[r], act.x,
-                                       __dp4a(packed_high[r], act.y, 0));
-                if constexpr (Unit::kDp4aMin) {
-                    sums[r][t] = fmaf(static_cast<float>(dot) * weight_scale[r] +
-                                          static_cast<float>(lane_sum) * weight_min[r],
-                                      act_scale, sums[r][t]);
+                const std::uint8_t* unit;
+                if constexpr (WalkRowPointers) {
+                    unit = row_ptr[r];
                 } else {
-                    sums[r][t] = fmaf(static_cast<float>(dot), weight_scale[r] * act_scale,
-                                      sums[r][t]);
+                    unit = row_base + row_offset[r] +
+                           static_cast<std::size_t>(unit_index) * Unit::kBytes;
+                }
+                Q4_1Block::lane_int8_min_wide(
+                    unit, tile.lane_in_unit, w[r][0], w[r][1], w[r][2], w[r][3],
+                    weight_scale[r], weight_min[r]);
+            }
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                const std::size_t base =
+                    static_cast<std::size_t>(tile.first + t) * in_dim +
+                    static_cast<std::size_t>(unit_index) * Unit::kSize +
+                    q8_lane_offset(2 * tile.lane_in_unit);
+                // The lane's 16 activation bytes arrive as two int2 loads at
+                // q8 bytes 16*half and 16*half+8 (q8_workspace.cuh).
+                const int2 a0 = *reinterpret_cast<const int2*>(xq + base);
+                const int2 a1 = *reinterpret_cast<const int2*>(xq + base + 8);
+                const float act_scale =
+                    xscale[static_cast<std::size_t>(tile.first + t) * units +
+                           unit_index];
+                // The min term needs this lane's activation sum, and it does
+                // not depend on the output row, so it is one dp4a chain per
+                // (unit, token) amortized over Rows.
+                const int lane_sum = q4_wide_dp4a(
+                    0x01010101, 0x01010101, 0x01010101, 0x01010101, a0.x, a0.y,
+                    a1.x, a1.y);
+#pragma unroll
+                for (int r = 0; r < Rows; ++r) {
+                    const int dot = q4_wide_dp4a(w[r][0], w[r][1], w[r][2],
+                                                 w[r][3], a0.x, a0.y, a1.x,
+                                                 a1.y);
+                    sums[r][t] =
+                        fmaf(static_cast<float>(dot) * weight_scale[r] +
+                                 static_cast<float>(lane_sum) * weight_min[r],
+                             act_scale, sums[r][t]);
+                }
+            }
+        } else {
+            int packed_low[Rows];
+            int packed_high[Rows];
+            float weight_scale[Rows];
+            float weight_min[Rows];
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const std::uint8_t* unit;
+                if constexpr (WalkRowPointers) {
+                    unit = row_ptr[r];
+                } else {
+                    unit = row_base + row_offset[r] +
+                           static_cast<std::size_t>(unit_index) * Unit::kBytes;
+                }
+                if constexpr (Unit::kDp4aMin) {
+                    Unit::lane_int8_min(unit, tile.lane_in_unit, packed_low[r],
+                                        packed_high[r], weight_scale[r],
+                                        weight_min[r]);
+                } else {
+                    Unit::lane_int8(unit, tile.lane_in_unit, packed_low[r],
+                                    packed_high[r]);
+                    weight_scale[r] = load_f16(unit);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+                const std::size_t base =
+                    static_cast<std::size_t>(tile.first + t) * in_dim +
+                    static_cast<std::size_t>(unit_index) * Unit::kSize +
+                    q8_lane_offset(tile.lane_in_unit);
+                // Both of the lane's activation words arrive as one load; the
+                // workspace stores them adjacent (q8_workspace.cuh).
+                const int2 act = *reinterpret_cast<const int2*>(xq + base);
+                const float act_scale =
+                    xscale[static_cast<std::size_t>(tile.first + t) * units +
+                           unit_index];
+                // The min term needs this lane's activation sum, and it does
+                // not depend on the output row, so it is one dp4a pair per
+                // (unit, token) amortized over Rows.
+                int lane_sum = 0;
+                if constexpr (Unit::kDp4aMin) {
+                    lane_sum = __dp4a(act.x, 0x01010101,
+                                      __dp4a(act.y, 0x01010101, 0));
+                }
+#pragma unroll
+                for (int r = 0; r < Rows; ++r) {
+                    const int dot = __dp4a(packed_low[r], act.x,
+                                           __dp4a(packed_high[r], act.y, 0));
+                    if constexpr (Unit::kDp4aMin) {
+                        sums[r][t] = fmaf(
+                            static_cast<float>(dot) * weight_scale[r] +
+                                static_cast<float>(lane_sum) * weight_min[r],
+                            act_scale, sums[r][t]);
+                    } else {
+                        sums[r][t] = fmaf(static_cast<float>(dot),
+                                          weight_scale[r] * act_scale,
+                                          sums[r][t]);
+                    }
                 }
             }
         }
         if constexpr (WalkRowPointers) {
 #pragma unroll
             for (int r = 0; r < Rows; ++r) {
-                row_ptr[r] += kUnitsPerWarp * Unit::kBytes;
+                row_ptr[r] += kUnits * Unit::kBytes;
             }
         }
     };
@@ -582,7 +678,7 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
         // unit chain at the same two-block launch bound.
 #pragma unroll 4
         for (int unit_index = tile.unit_slot; unit_index < units;
-             unit_index += kUnitsPerWarp) {
+             unit_index += kUnits) {
             accumulate_unit(unit_index);
         }
     } else if constexpr (UnitUnroll == 1) {
@@ -591,7 +687,7 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
         // registers and speeds both Q4 units.
 #pragma unroll 1
         for (int unit_index = tile.unit_slot; unit_index < units;
-             unit_index += kUnitsPerWarp) {
+             unit_index += kUnits) {
             accumulate_unit(unit_index);
         }
     } else if constexpr (Rows > 1) {
@@ -602,12 +698,12 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
         // exactly what one extra iteration in flight needs.
 #pragma unroll 2
         for (int unit_index = tile.unit_slot; unit_index < units;
-             unit_index += kUnitsPerWarp) {
+             unit_index += kUnits) {
             accumulate_unit(unit_index);
         }
     } else {
         for (int unit_index = tile.unit_slot; unit_index < units;
-             unit_index += kUnitsPerWarp) {
+             unit_index += kUnits) {
             accumulate_unit(unit_index);
         }
     }
@@ -620,9 +716,10 @@ __device__ __forceinline__ void dp4a_tile_generic(
     const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
     const float* __restrict__ xscale, int out_dim, int in_dim,
     EpilogueArgs epilogue, float* __restrict__ y) {
+    constexpr int kLanes = unit_lanes_per_unit<Unit>();
     dp4a_tile_generic_tile<Unit, Tokens, Rows, UnitUnroll>(
         weight, xq, xscale, out_dim, in_dim, epilogue, y,
-        warp_tile<Rows, Tokens>());
+        warp_tile<Rows, Tokens, kLanes>());
 }
 
 template <typename Unit, int Tokens, int Rows, int UnitUnroll = 2>
@@ -641,9 +738,15 @@ __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weigh
 
 template <typename Unit, int Tokens, int Rows,
           int CtaWarps = kWarpRowsPerBlock,
-          int MinBlocks = (Rows == 1 && Tokens == 1
-                               ? kBlocksPerSmQ4Decode
-                               : (Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows)),
+          int MinBlocks =
+              (Rows == 1 && Tokens == 1
+                   ? kBlocksPerSmQ4Decode
+                   : (Rows == 1
+                          ? ((std::is_same_v<Unit, Q4_1Block> &&
+                              Tokens == kTokensPerWarp)
+                                 ? 4
+                                 : kBlocksPerSmDecode)
+                          : kBlocksPerSmRows)),
           int UnitUnroll = 2>
 __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
     linear_q4_dp4a_kernel(const std::uint8_t* __restrict__ weight,
@@ -658,8 +761,9 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
         const int lane = static_cast<int>(threadIdx.x) & 31;
         const int warp = static_cast<int>(threadIdx.x) >> 5;
         const int warps = static_cast<int>(blockDim.x) >> 5;
+        constexpr int kLanes = unit_lanes_per_unit<Unit>();
         const WarpTile<Rows, Tokens> tile{
-            lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
+            lane, lane % kLanes, lane / kLanes,
             (static_cast<int>(blockIdx.y) * warps + warp) * Rows,
             static_cast<int>(blockIdx.x) * Tokens};
         dp4a_tile_generic_tile<Unit, Tokens, Rows, UnitUnroll>(
