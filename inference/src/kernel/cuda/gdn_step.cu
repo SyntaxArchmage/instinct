@@ -710,6 +710,28 @@ __global__ void __launch_bounds__(kBlockThreads, 4) gdn_scan_batch_kernel(
               column < value_dim);
     chain_trigger();
 }
+
+// Deployed batched decode shape (one token, 48 heads, 16 key heads, 128x128
+// state, qk/v strides 10240, out stride 6144): literal dimensions let the
+// stride multiplies in the unrolled scan loops constant-fold while the
+// arithmetic order and boundary guards match the generic batch kernel.
+__global__ void __launch_bounds__(kBlockThreads, 4) gdn_scan_static_kernel(
+    const __grid_constant__ StatePointers states, const float* __restrict__ q,
+    const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ gate, const float* __restrict__ beta,
+    float* __restrict__ out) {
+    chain_wait();
+    const int sequence = static_cast<int>(blockIdx.z);
+    const int column = static_cast<int>(blockIdx.x) * kColumns +
+                       (static_cast<int>(threadIdx.x) & 31);
+    scan_head<false, 1>(
+        states.state[sequence], static_cast<std::size_t>(sequence), q, k, v,
+        gate, beta, 1, 48, static_cast<int>(blockIdx.y),
+        static_cast<int>(blockIdx.y) % 16, 128, 128, 10240, 10240, 6144, out,
+        column, static_cast<int>(threadIdx.x) >> 5, 0,
+        static_cast<int>(threadIdx.x) & 31, column < 128, column < 128);
+    chain_trigger();
+}
 }  // namespace
 
 Status gdn_step(float* state, const float* q, const float* k, const float* v,
@@ -771,6 +793,14 @@ Status gdn_scan_batch(float* const* states, const float* q, const float* k,
     const dim3 grid(static_cast<unsigned>(blocks_per_head),
                     static_cast<unsigned>(heads),
                     static_cast<unsigned>(batch));
+    if (tokens == 1 && heads == 48 && key_heads == 16 && key_dim == 128 &&
+        value_dim == 128 && qk_stride == 10240 && v_stride == 10240 &&
+        out_stride == 6144) {
+        const dim3 static_grid(4u, 48u, static_cast<unsigned>(batch));
+        launch_chain(true, dim3(kBlockThreads), gdn_scan_static_kernel,
+                     static_grid, pointers, q, k, v, gate, beta, out);
+        return finish_launch();
+    }
     launch_chain(true, dim3(kBlockThreads), gdn_scan_batch_kernel, grid,
                  pointers, q, k, v, gate, beta, tokens, heads, key_heads,
                  key_dim, value_dim, qk_stride, v_stride, out_stride, out);
