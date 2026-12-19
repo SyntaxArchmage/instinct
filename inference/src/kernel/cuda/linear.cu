@@ -49,6 +49,9 @@ constexpr int kBlocksPerSmQ4Decode = 6;
 // the 42-register budget of six blocks per SM, one more than the single-row dp4a
 // tiles it shares its launch geometry with.
 constexpr int kBlocksPerSmGateUpDecode = 6;
+// The width-4 sequential gate/up full tile needs one accumulator set per pass,
+// so it fits the 80-register budget of three blocks per SM (24 warps/SM).
+constexpr int kBlocksPerSmGateUpFull4 = 3;
 // The fused GDN prologue pair tile runs four-warp blocks (16 rows per block at
 // Rows=4) on 1120 blocks, 2.46 waves at four blocks/SM; halving the wide tile
 // to Rows=2 cuts its live accumulators and weight packs enough for five blocks
@@ -1301,6 +1304,21 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     chain_trigger();
 }
 
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpFull4)
+    linear_q4_dp4a_gate_up_full4_kernel(
+        const std::uint8_t* __restrict__ gate_weight,
+        const std::uint8_t* __restrict__ up_weight,
+        const int8_t* __restrict__ xq, const float* __restrict__ xscale,
+        int out_dim, int in_dim, float* __restrict__ gate_y,
+        float* __restrict__ up_y, int8_t* __restrict__ q8_out,
+        float* __restrict__ q8_scales_out) {
+    chain_wait();
+    linear_q4_dp4a_gate_up_sequential_body<4, 2, false>(
+        gate_weight, up_weight, xq, xscale, out_dim, in_dim, gate_y, up_y,
+        q8_out, q8_scales_out);
+    chain_trigger();
+}
+
 // Quantizes `rows` activation rows into the shared q8 workspace. `fill_terms`
 // also fills the block min-term plane for those rows; the pointer is taken after
 // the ensure because a growing workspace reallocates and moves it.
@@ -1997,6 +2015,20 @@ void launch_q4_dp4a_gate_up_full2(const void* gate_weight, const void* up_weight
     launch_chain(true, kThreadsPerBlock,
         linear_q4_dp4a_gate_up_full2_kernel,
         tile_grid<2, kRowsPerWarp>(2, out_dim),
+        static_cast<const std::uint8_t*>(gate_weight),
+        static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
+        gate_y, up_y, q8_out, q8_scales_out);
+}
+
+// The width-4 sequential full-tile gate/up/q8 fusion at its three-block bound.
+void launch_q4_dp4a_gate_up_full4(const void* gate_weight, const void* up_weight,
+                                  const int8_t* xq, const float* xscale,
+                                  int out_dim, int in_dim, float* gate_y,
+                                  float* up_y, int8_t* q8_out,
+                                  float* q8_scales_out) {
+    launch_chain(true, kThreadsPerBlock,
+        linear_q4_dp4a_gate_up_full4_kernel,
+        tile_grid<4, kRowsPerWarp>(4, out_dim),
         static_cast<const std::uint8_t*>(gate_weight),
         static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
         gate_y, up_y, q8_out, q8_scales_out);
@@ -3314,11 +3346,19 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
             !ensure_q8_secondary_workspace(static_cast<std::size_t>(seq) * out_dim)) {
             return Status::Error;
         }
-        launch_q4_dp4a_gate_up_width(
-            seq, gate_weight, up_weight, q8_workspace.values, q8_workspace.scales,
-            out_dim, in_dim, gate_y, up_y,
-            emit_q8 ? q8_secondary_workspace.values : nullptr,
-            emit_q8 ? q8_secondary_workspace.scales : nullptr);
+        if (seq == 4 && out_dim % kQ8BlockValues == 0) {
+            launch_q4_dp4a_gate_up_full4(
+                gate_weight, up_weight, q8_workspace.values, q8_workspace.scales,
+                out_dim, in_dim, gate_y, up_y,
+                emit_q8 ? q8_secondary_workspace.values : nullptr,
+                emit_q8 ? q8_secondary_workspace.scales : nullptr);
+        } else {
+            launch_q4_dp4a_gate_up_width(
+                seq, gate_weight, up_weight, q8_workspace.values,
+                q8_workspace.scales, out_dim, in_dim, gate_y, up_y,
+                emit_q8 ? q8_secondary_workspace.values : nullptr,
+                emit_q8 ? q8_secondary_workspace.scales : nullptr);
+        }
         if (cudaGetLastError() != cudaSuccess) return Status::Error;
         if (emit_q8) {
             up_q8->seq = seq;
