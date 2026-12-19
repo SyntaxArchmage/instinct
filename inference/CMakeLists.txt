@@ -5,6 +5,11 @@ add_library(instinct_loader STATIC src/loader/gguf.cpp src/loader/file.cpp)
 target_include_directories(instinct_loader PUBLIC include)
 target_link_libraries(instinct_loader PRIVATE instinct_warnings)
 
+# Vendored cJSON (MIT, third_party/cjson/PROVENANCE.md). Plain C source.
+add_library(instinct_cjson STATIC ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+target_include_directories(instinct_cjson PUBLIC ${CMAKE_SOURCE_DIR}/third_party/cjson)
+target_compile_options(instinct_cjson PRIVATE -w)
+
 if(INSTINCT_WITH_CUDA)
   add_library(instinct_kernel_cuda STATIC src/kernel/cuda/rms_norm.cu
                                         src/kernel/cuda/linear.cu
