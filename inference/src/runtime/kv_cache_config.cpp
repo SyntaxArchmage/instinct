@@ -95,6 +95,15 @@ bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
             } else if (ok) {
                 ok = fail(&message, "unknown kv_tier '" + value + "'");
             }
+        } else if (name == "prefill_chunk") {
+            if (!cJSON_IsNumber(item) || item->valuedouble < 1 ||
+                item->valuedouble > 1048576.0 ||
+                item->valuedouble != static_cast<double>(
+                    static_cast<std::uint32_t>(item->valuedouble))) {
+                ok = ok && fail(&message, "prefill_chunk must be an integer in [1, 1048576]");
+            } else {
+                config.prefill_chunk = static_cast<std::uint32_t>(item->valuedouble);
+            }
         } else if (name == "host_cache_tokens") {
             if (!cJSON_IsNumber(item) || item->valuedouble < 1 ||
                 item->valuedouble > 4294967295.0 ||
@@ -137,6 +146,7 @@ std::string kv_cache_config_json(const KvCacheConfig& config) {
         << "  \"schema\": \"" << kSchema << "\",\n"
         << "  \"backend\": \"" << backend << "\",\n"
         << "  \"kv_tier\": \"" << tier << "\",\n"
+        << "  \"prefill_chunk\": " << config.prefill_chunk << ",\n"
         << "  \"host_cache_tokens\": " << config.host_cache_tokens << ",\n"
         << "  \"cache_generated_tokens\": " << (config.cache_generated_tokens ? "true" : "false") << ",\n"
         << "  \"shared_prefix_snapshot\": " << (config.shared_prefix_snapshot ? "true" : "false") << ",\n"

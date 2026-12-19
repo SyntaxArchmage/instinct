@@ -16,6 +16,10 @@ struct KvCacheConfig {
     KvBackend backend = KvBackend::ContiguousSnapshot;
     // Snapshot the prefix a request shares with a stored prompt, so later
     // sessions with the same system prompt or tools start from it.
+    // Prompt tokens per prefill forward. 0 keeps the server's --prefill-chunk.
+    // Recorded with the config because the engine's prefill numerics depend on
+    // the chunk split, and a cache hit changes where the suffix is split.
+    std::uint32_t prefill_chunk = 0;
     bool shared_prefix_snapshot = false;
     // After a request finishes, cache its prompt plus the tokens it generated,
     // so the next turn (which repeats them) starts from there.
