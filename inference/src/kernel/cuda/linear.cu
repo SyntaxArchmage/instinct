@@ -2078,7 +2078,7 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
                     const dim3 rows3 =
                         tile_grid<Tokens, 3, kQ4TileWarps>(tokens, out_dim);
                     launch_q4_dp4a_kernel_config<
-                        Unit, Tokens, 3, kQ4TileWarps, 3, 2, true, 17408>(
+                        Unit, Tokens, 3, kQ4TileWarps, 4, 2, false, 17408>(
                         weight, xq, xscale, rows3, out_dim, in_dim, epilogue,
                         y);
                 } else if (in_dim == 5120) {
