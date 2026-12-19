@@ -1384,6 +1384,10 @@ __global__ void __launch_bounds__(
         const std::size_t term_base =
             static_cast<std::size_t>(tile.first) * units32 + group;
         float sums[1][Tokens] = {};
+        // Widths 2 and 4 fit four block pairs in flight under their register
+        // bounds; the other widths keep the rolled loop (four deep would
+        // spill).
+#pragma unroll((Tokens == 2 || Tokens == 4) ? 4 : 1)
         for (int bp = 0; bp < units; bp += 2) {
             const int b = bp + block_in_pair;
             const bool valid = b < units;
