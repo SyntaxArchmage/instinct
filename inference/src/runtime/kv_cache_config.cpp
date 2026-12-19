@@ -1,0 +1,133 @@
+#include "runtime/kv_cache_config.h"
+
+#include <cJSON.h>
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+
+namespace instinct::runtime {
+namespace {
+
+constexpr const char* kSchema = "kv-cache-config.v1";
+
+bool fail(std::string* error, const std::string& message) {
+    if (error != nullptr) *error = message;
+    return false;
+}
+
+bool read_file(const std::string& path, std::string* text, std::string* error) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return fail(error, "cannot open " + path);
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    *text = buffer.str();
+    return true;
+}
+
+bool read_bool(const cJSON* item, const char* key, bool* out, std::string* error) {
+    if (!cJSON_IsBool(item)) return fail(error, std::string(key) + " must be true or false");
+    *out = cJSON_IsTrue(item) != 0;
+    return true;
+}
+
+bool read_string(const cJSON* item, const char* key, std::string* out, std::string* error) {
+    if (!cJSON_IsString(item) || item->valuestring == nullptr) {
+        return fail(error, std::string(key) + " must be a string");
+    }
+    *out = item->valuestring;
+    return true;
+}
+
+}  // namespace
+
+bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
+                          std::string* error) {
+    std::string text;
+    if (!read_file(path, &text, error)) return false;
+
+    cJSON* root = cJSON_ParseWithLength(text.data(), text.size());
+    if (root == nullptr) {
+        const char* at = cJSON_GetErrorPtr();
+        std::string where = at != nullptr ? " near: " + std::string(at, at + std::min<std::size_t>(20, std::strlen(at))) : "";
+        return fail(error, "malformed JSON in " + path + where);
+    }
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return fail(error, "top level of " + path + " must be an object");
+    }
+
+    KvCacheConfig config;
+    bool ok = true;
+    std::string message;
+
+    const cJSON* schema = cJSON_GetObjectItemCaseSensitive(root, "schema");
+    std::string schema_text;
+    ok = read_string(schema, "schema", &schema_text, &message);
+    if (ok && schema_text != kSchema) {
+        ok = fail(&message, "unsupported schema '" + schema_text + "', expected " + kSchema);
+    }
+
+    cJSON* item = nullptr;
+    cJSON_ArrayForEach(item, root) {
+        const char* key = item->string;
+        if (key == nullptr) continue;
+        const std::string name = key;
+        if (name == "schema") continue;
+        if (name == "backend") {
+            std::string value;
+            ok = ok && read_string(item, "backend", &value, &message);
+            if (ok && value == "contiguous_snapshot") {
+                config.backend = KvBackend::ContiguousSnapshot;
+            } else if (ok && value == "paged_radix") {
+                config.backend = KvBackend::PagedRadix;
+            } else if (ok) {
+                ok = fail(&message, "unknown backend '" + value + "'");
+            }
+        } else if (name == "kv_tier") {
+            std::string value;
+            ok = ok && read_string(item, "kv_tier", &value, &message);
+            if (ok && value == "f32") {
+                config.kv_tier = KvTier::F32;
+            } else if (ok) {
+                ok = fail(&message, "unknown kv_tier '" + value + "'");
+            }
+        } else if (name == "owner_key") {
+            ok = ok && read_bool(item, "owner_key", &config.owner_key, &message);
+        } else if (name == "pending_dedup") {
+            ok = ok && read_bool(item, "pending_dedup", &config.pending_dedup, &message);
+        } else if (name == "semantic_pin") {
+            ok = ok && read_bool(item, "semantic_pin", &config.semantic_pin, &message);
+        } else if (name == "persist") {
+            ok = ok && read_bool(item, "persist", &config.persist, &message);
+        } else {
+            ok = fail(&message, "unknown key '" + name + "'");
+        }
+        if (!ok) break;
+    }
+
+    cJSON_Delete(root);
+    if (!ok) return fail(error, message + " (in " + path + ")");
+    *out = config;
+    return true;
+}
+
+std::string kv_cache_config_json(const KvCacheConfig& config) {
+    const char* backend = config.backend == KvBackend::PagedRadix ? "paged_radix"
+                                                                  : "contiguous_snapshot";
+    const char* tier = "f32";
+    std::ostringstream out;
+    out << "{\n"
+        << "  \"schema\": \"" << kSchema << "\",\n"
+        << "  \"backend\": \"" << backend << "\",\n"
+        << "  \"kv_tier\": \"" << tier << "\",\n"
+        << "  \"owner_key\": " << (config.owner_key ? "true" : "false") << ",\n"
+        << "  \"pending_dedup\": " << (config.pending_dedup ? "true" : "false") << ",\n"
+        << "  \"semantic_pin\": " << (config.semantic_pin ? "true" : "false") << ",\n"
+        << "  \"persist\": " << (config.persist ? "true" : "false") << "\n"
+        << "}\n";
+    return out.str();
+}
+
+}  // namespace instinct::runtime

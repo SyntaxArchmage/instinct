@@ -69,9 +69,9 @@ add_library(instinct_kernel STATIC src/kernel/cpu/dequant.cpp src/kernel/cpu/ops
 target_include_directories(instinct_kernel PUBLIC include)
 target_link_libraries(instinct_kernel PRIVATE Threads::Threads instinct_warnings)
 
-add_library(instinct_runtime STATIC src/runtime/sampler.cpp)
+add_library(instinct_runtime STATIC src/runtime/sampler.cpp src/runtime/kv_cache_config.cpp)
 target_include_directories(instinct_runtime PUBLIC include)
-target_link_libraries(instinct_runtime PRIVATE instinct_warnings)
+target_link_libraries(instinct_runtime PRIVATE instinct_warnings instinct_cjson)
 
 # Scheduler bookkeeping (paged KV blocks). Pure CPU and model-agnostic: it
 # owns no KV memory, and a grep test (tests/unit/test_scheduler_boundary.py)
@@ -181,6 +181,9 @@ if(BUILD_TESTING)
   add_executable(test_kv_blocks tests/unit/test_kv_blocks.cpp)
   target_link_libraries(test_kv_blocks PRIVATE instinct_scheduler instinct_warnings)
   add_test(NAME scheduler.kv_blocks COMMAND test_kv_blocks)
+  add_executable(test_kv_cache_config tests/unit/test_kv_cache_config.cpp)
+  target_link_libraries(test_kv_cache_config PRIVATE instinct_runtime instinct_warnings)
+  add_test(NAME runtime.kv_cache_config COMMAND test_kv_cache_config)
 
   add_executable(test_sequence tests/unit/test_sequence.cpp)
   target_link_libraries(test_sequence PRIVATE instinct_scheduler instinct_warnings)
