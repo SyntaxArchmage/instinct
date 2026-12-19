@@ -35,32 +35,30 @@ void check_minimal_file_uses_defaults() {
     std::string error;
     CHECK(load_kv_cache_config(path, &config, &error));
     CHECK(config.backend == KvBackend::ContiguousSnapshot);
-    CHECK(!config.owner_key && !config.pending_dedup && !config.semantic_pin &&
-          !config.persist);
+    CHECK(!config.pending_dedup && !config.semantic_pin && !config.persist);
 }
 
 void check_full_file_is_parsed() {
     const auto path = write_temp(
         "kvcfg-full.json",
         R"({"schema": "kv-cache-config.v1", "backend": "paged_radix",
-            "kv_tier": "f32", "owner_key": true, "pending_dedup": true,
+            "kv_tier": "f32", "pending_dedup": true,
             "semantic_pin": true, "persist": true})");
     KvCacheConfig config;
     std::string error;
     CHECK(load_kv_cache_config(path, &config, &error));
     CHECK(config.backend == KvBackend::PagedRadix);
-    CHECK(config.owner_key && config.pending_dedup && config.semantic_pin &&
-          config.persist);
+    CHECK(config.pending_dedup && config.semantic_pin && config.persist);
 }
 
 void check_unknown_key_is_rejected() {
     const auto path = write_temp(
         "kvcfg-typo.json",
-        R"({"schema": "kv-cache-config.v1", "owner_keyy": true})");
+        R"({"schema": "kv-cache-config.v1", "pending_dedupp": true})");
     KvCacheConfig config;
     std::string error;
     CHECK(!load_kv_cache_config(path, &config, &error));
-    CHECK(error.find("owner_keyy") != std::string::npos);
+    CHECK(error.find("pending_dedupp") != std::string::npos);
 }
 
 void check_wrong_schema_is_rejected() {

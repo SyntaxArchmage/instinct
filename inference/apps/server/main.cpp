@@ -2267,7 +2267,7 @@ int main(int argc, char** argv) {
             // exist so far. Reject the rest rather than silently ignore a switch
             // an ablation depends on.
             if (kv_cache_config.backend != instinct::runtime::KvBackend::ContiguousSnapshot ||
-                kv_cache_config.owner_key || kv_cache_config.pending_dedup ||
+                kv_cache_config.pending_dedup ||
                 kv_cache_config.semantic_pin || kv_cache_config.persist) {
                 std::fprintf(stderr,
                              "instinct-server: --kv-cache-config enables a backend or "

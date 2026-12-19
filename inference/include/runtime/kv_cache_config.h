@@ -13,7 +13,6 @@ enum class KvTier { F32 };
 
 struct KvCacheConfig {
     KvBackend backend = KvBackend::ContiguousSnapshot;
-    bool owner_key = false;
     bool pending_dedup = false;
     bool semantic_pin = false;
     KvTier kv_tier = KvTier::F32;

@@ -12,10 +12,9 @@ Status: analysis
 
 | 能力 | 现状 | 证据 | Gap |
 |---|---|---|---|
-| 整会话前缀复用 | server 层 `PrefillCache`：按 prompt 精确或前缀匹配，命中后 `adopt_prefilled` 整块 `clone_state` | `apps/server/main.cpp` `PrefillCache`；`frontend/session.h` `adopt_prefix` / `clone_prefilled` | 已有可用的 baseline，但是整份复制，无 block 粒度共享，无 owner 维度 |
+| 整会话前缀复用 | server 层 `PrefillCache`：按 prompt 精确或前缀匹配，命中后 `adopt_prefilled` 整块 `clone_state` | `apps/server/main.cpp` `PrefillCache`；`frontend/session.h` `adopt_prefix` / `clone_prefilled` | 已有可用的 baseline，但是整份复制，无 block 粒度共享 |
 | block 级前缀索引 | `BlockPrefixCache`：满块 FNV-1a 链哈希 + LRU + refcount | `scheduler/prefix_cache.{h,cpp}`；仅被单测引用，未接入任何 serving 路径 | 代码已有，未接线；与 device KV buffer 的绑定未确认 |
 | 块分配 | `BlockManager`：refcount 池；`BlockTable::share_prefix` 用于 fork 活序列 | `scheduler/kv_blocks.h`；`scheduler.cpp` 中的 fork | 设备内存绑定未验证（需确认 block id 是否映射到真实 KV buffer） |
-| owner / 会话身份 | `Session` 只有 `prompt_hash_`，无 owner、task、branch 概念 | `frontend/session.h` | 需新增 |
 | KV 持久化（跨关机） | 未在读取的文件中发现 | 未 grep 全仓 | 待确认，预计是空白 |
 | 近似复用 / 跨模型映射 | 未发现 | 未 grep 全仓 | 待确认，预计是空白 |
 | personal agent 负载 trace | benchmark 有合成 workload 和 background trace | `benchmark/harness/server_bench.py` | 缺会话树重放与 idle 间隔建模 |
@@ -25,7 +24,7 @@ Status: analysis
 
 ## 2. 指标（先定义，再实现）
 
-- 工作负载：会话的 idle 间隔分布、会话总时长、同 owner 的多会话并发、跨会话共享前缀的比例。
+- 工作负载：会话的 idle 间隔分布、会话总时长、同一用户的多任务并发、跨会话共享前缀的比例。
 - 核心指标：
   - reconstruction rate（需要重算 prefill 的调用占比）
   - 会话恢复 TTFT（idle 后再次发起请求）
@@ -76,7 +75,7 @@ Status: analysis
 - 结论：单张 H800（80 GB）装不下 p90 以上的单个长会话，即使 p50 也已经占去一大半显存。**KV 量化（或 f32 → 低比特）和 offload 不是可选项，而是前提**。若按 1/8 估计（int4 量级），p90 约 10 GiB。这一估计还没有实测，需要 M4 的 go/no-go 验证。
 - idle gap 的分布说明：绝大多数 gap 很短（p50 5 s），长 gap 是尾部（>300 s 占 4.5%）。驻留时长的收益集中在尾部；需要确认 PrefillCache 的 TTL 与这个尾部的关系。
 - 持久化：代码中只在 `score.h` 发现 persist/snapshot 字样，未见 KV 落盘或恢复的实现，M2 仍是空白。
-- 当前 gap 排序（按对 workload 的影响）：① KV 体积与量化（engine 内存模型）；② 会话内前缀复用已有但只覆盖单 session；③ 跨 session / owner 维度缺失；④ idle 驻留与 TTL 策略未按尾部分布设计；⑤ 持久化空白。
+- 当前 gap 排序（按对 workload 的影响）：① KV 体积与量化（engine 内存模型）；② 会话内前缀复用已有但只覆盖单 session；③ 跨 session 的部分前缀复用缺失（只有完整 prompt 是前缀时才命中）；④ idle 驻留与 TTL 策略未按尾部分布设计；⑤ 持久化空白。
 - KV 字节数实测验证（2026-12-19）：`instinct-cli` 固定在 GPU 1（`CUDA_VISIBLE_DEVICES=1`），每 0.5 s 用 `nvidia-smi` 采样显存峰值。1,024 token 为 16,671 MiB，16,384 token 为 18,635 MiB，差值 1,964 MiB / 15,360 token ≈ **131 KiB/token**，与 `kv_bytes_per_token = 2 * kv_dim * sizeof(float) * full_attention_layers` 推算的 128 KiB/token 一致。差出的约 3 KiB/token 可能来自 activation / workspace，未单独拆分。采样间隔 0.5 s，峰值可能略低估。
 - 结论：f32 dense KV 的工作集估算成立，量化和 offload 仍是前提。
 - 注意：第一次采样误读到 GPU 0，固定 GPU 1 后才得到上述数字；之后的测量都要固定设备。
@@ -84,7 +83,7 @@ Status: analysis
 **M1：接线 `BlockPrefixCache` 到 serving 路径**
 - 与 `PrefillCache` 做 A/B，比较 reconstruction rate 与 TTFT。
 - 确认 block id 到 device buffer 的绑定，缺什么补什么。
-- 加入 owner key（最小改动：`Session` 带 owner 标识，cache key 包含 owner）。
+- 不引入 owner：单用户场景下能复用就复用（见 24）。
 
 **M2：KV 持久化（覆盖关机场景）**
 - 会话 KV 与 GDN state 落盘，重启后恢复。
@@ -99,7 +98,6 @@ Status: analysis
 
 ## OPEN
 
-- owner 边界：用户账号、设备，还是 agent 实例？
 - 近似复用的质量阈值与延迟阈值各是多少？
 - 持久化的落盘粒度：整会话、整块，还是只存 GDN state 加 KV 的压缩版本？
 - M3 的跨模型映射用哪一类校准数据，在线开销由谁承担？

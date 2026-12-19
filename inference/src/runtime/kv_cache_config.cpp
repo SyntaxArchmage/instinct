@@ -93,8 +93,6 @@ bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
             } else if (ok) {
                 ok = fail(&message, "unknown kv_tier '" + value + "'");
             }
-        } else if (name == "owner_key") {
-            ok = ok && read_bool(item, "owner_key", &config.owner_key, &message);
         } else if (name == "pending_dedup") {
             ok = ok && read_bool(item, "pending_dedup", &config.pending_dedup, &message);
         } else if (name == "semantic_pin") {
@@ -122,7 +120,6 @@ std::string kv_cache_config_json(const KvCacheConfig& config) {
         << "  \"schema\": \"" << kSchema << "\",\n"
         << "  \"backend\": \"" << backend << "\",\n"
         << "  \"kv_tier\": \"" << tier << "\",\n"
-        << "  \"owner_key\": " << (config.owner_key ? "true" : "false") << ",\n"
         << "  \"pending_dedup\": " << (config.pending_dedup ? "true" : "false") << ",\n"
         << "  \"semantic_pin\": " << (config.semantic_pin ? "true" : "false") << ",\n"
         << "  \"persist\": " << (config.persist ? "true" : "false") << "\n"
