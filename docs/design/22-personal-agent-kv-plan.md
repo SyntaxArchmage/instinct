@@ -76,6 +76,13 @@ Status: analysis
   - 回归：默认配置、512 前缀 replay，cache 开 0.451 s，cache 关 1.438 s，与之前一致。
   - 限制：只覆盖 interleaving driver 路径（MTP 的串行路径未接）；n > 1 的请求不缓存；克隆整份 state，没有零拷贝（待 `paged_radix`）。
 
+- **代码完成、待 GPU 验证：`persist`、`schedule_policy: lpm`、`pending_dedup`、`semantic_pin`**（2026-12-19，后台消融占用 GPU，验证排在其后）。
+  - `persist` + `persist_path`：关机时把所有条目（prompt、logits、状态镜像）写到文件（先写临时文件再 rename），启动时恢复进 host tier，按 LRU 顺序、最近使用的优先、不超过 host 预算；文件带模型指纹，不匹配或损坏则整体忽略，不部分加载。需要 `kv_tier: host_offload` 与 cuda backend。
+  - `schedule_policy: lpm`：队列里有多个等待请求时，先取 prompt 命中缓存最多的，同等取最早的；队首等待超过 10 s 则强制先取，避免饿死。
+  - `pending_dedup`：一个新请求与某个仍在 prefill 的请求共享 ≥ 64 token 且明显长于当前缓存命中时，等那个 prefill 结束后直接命中，而不是并行重复 prefill；释放出来的请求仍受 driver 并发上限约束。
+  - `semantic_pin`：请求参数 `pin=<秒>`，让该请求留下的缓存条目在这段时间内被淘汰/降级时优先跳过，没有别的可选时才退回 LRU（并计数）。开关关闭时参数照常解析、忽略。
+  - 单元测试（CPU，fake model，`inference/tests/unit/test_prefill_cache.cpp`）覆盖：持久化的往返、换模型、截断文件、host 预算、缺文件；`prefix_match_len` 无副作用；pin 的保护、过期、全部被钉住时让步、对 parked 条目同样生效。变异检查确认测试能抓到把 pin 或降级顺序改坏的缺陷。GPU 端到端脚本：`persist_parity.py`、`lpm_order.py`、`mechanism_checks.py`（pin 与 dedup）。
+
 **trace 驱动模拟（`benchmark/harness/trace_sim.py`，AgentX 语料，2026-12-19）**
 - 方法：每个请求的 KV block id（64 token/块）过一个 LRU block cache，命中为开头连续存在的块；device 7,000 块（约 56 GiB，扣掉权重后），host tier 16,384 块（约 128 GiB），deepest-first 触碰（等价于先淘汰叶子）；子 agent 的请求一并计入；只取输入 ≤ 262,144 token 的请求（模型窗口），共 69,162 个；并发任务数按 lane 建模，idle gap 截到 300 s。**block 级命中是上界**：GDN recurrent state 只在存过 entry 的位置可用。`hash_id_scope` 是 local，跨 trace 共享不在数据里，只能当假设测灵敏度。
 - 结果（占总输入 token 的比例；预估时间 = 重算 token / 560 tok/s + 搬回字节 / 46 GB/s）：

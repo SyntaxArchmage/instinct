@@ -15,6 +15,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <istream>
+#include <ostream>
 #include <utility>
 
 namespace instinct::models::qwen38::cuda {
@@ -412,6 +414,78 @@ bool DeviceModel::clone_state(const DeviceModelState& source,
     }
     destination->length = source.length;
     destination->mtp_length = source.mtp_length;
+    return true;
+}
+
+namespace {
+constexpr std::uint64_t kMaxImageBuffer = std::uint64_t{1} << 40;
+
+void put_u64(std::ostream& out, std::uint64_t value) {
+    out.write(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+bool get_u64(std::istream& in, std::uint64_t* value) {
+    in.read(reinterpret_cast<char*>(value), sizeof(*value));
+    return static_cast<bool>(in);
+}
+void put_buffer(std::ostream& out, const runtime::cuda::PinnedBuffer& buffer) {
+    put_u64(out, buffer.size());
+    if (buffer.size() != 0) {
+        out.write(static_cast<const char*>(buffer.data()),
+                  static_cast<std::streamsize>(buffer.size()));
+    }
+}
+bool get_buffer(std::istream& in, runtime::cuda::PinnedBuffer* buffer) {
+    std::uint64_t size = 0;
+    if (!get_u64(in, &size) || size > kMaxImageBuffer) return false;
+    if (size == 0) return true;
+    if (!buffer->allocate(static_cast<std::size_t>(size))) return false;
+    in.read(static_cast<char*>(buffer->data()), static_cast<std::streamsize>(size));
+    return static_cast<bool>(in);
+}
+void put_layer(std::ostream& out, const DeviceHostLayer& layer) {
+    put_u64(out, static_cast<std::uint64_t>(layer.kv_dim));
+    put_buffer(out, layer.k);
+    put_buffer(out, layer.v);
+    put_buffer(out, layer.window);
+    put_buffer(out, layer.recurrent);
+}
+bool get_layer(std::istream& in, DeviceHostLayer* layer) {
+    std::uint64_t kv_dim = 0;
+    if (!get_u64(in, &kv_dim) || kv_dim > (1u << 20)) return false;
+    layer->kv_dim = static_cast<int>(kv_dim);
+    return get_buffer(in, &layer->k) && get_buffer(in, &layer->v) &&
+           get_buffer(in, &layer->window) && get_buffer(in, &layer->recurrent);
+}
+}  // namespace
+
+bool DeviceModel::write_host_image(std::ostream& out, const DeviceHostImage& image) {
+    put_u64(out, static_cast<std::uint64_t>(image.length));
+    put_u64(out, static_cast<std::uint64_t>(image.mtp_length));
+    put_u64(out, static_cast<std::uint64_t>(static_cast<std::int64_t>(image.last_hidden_position)));
+    put_u64(out, image.layers.size());
+    for (const DeviceHostLayer& layer : image.layers) put_layer(out, layer);
+    put_layer(out, image.mtp);
+    put_buffer(out, image.hidden);
+    return static_cast<bool>(out);
+}
+
+bool DeviceModel::read_host_image(std::istream& in, DeviceHostImage* image) {
+    std::uint64_t length = 0, mtp_length = 0, hidden_position = 0, layers = 0;
+    if (!get_u64(in, &length) || !get_u64(in, &mtp_length) ||
+        !get_u64(in, &hidden_position) || !get_u64(in, &layers) || layers > 4096) {
+        return false;
+    }
+    DeviceHostImage loaded;
+    loaded.length = static_cast<int>(length);
+    loaded.mtp_length = static_cast<int>(mtp_length);
+    loaded.last_hidden_position =
+        static_cast<int>(static_cast<std::int64_t>(hidden_position));
+    loaded.layers.resize(static_cast<std::size_t>(layers));
+    for (DeviceHostLayer& layer : loaded.layers) {
+        if (!get_layer(in, &layer)) return false;
+    }
+    if (!get_layer(in, &loaded.mtp) || !get_buffer(in, &loaded.hidden)) return false;
+    *image = std::move(loaded);
     return true;
 }
 

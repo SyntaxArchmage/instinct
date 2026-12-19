@@ -1,6 +1,9 @@
 #include "frontend/prefill_cache.h"
 
+#include <chrono>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -64,6 +67,23 @@ public:
         return true;
     }
 
+    static bool write_host_image(std::ostream& out, const FakeImage& image) {
+        const std::uint32_t count = static_cast<std::uint32_t>(image.fed.size());
+        out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+        out.write(reinterpret_cast<const char*>(image.fed.data()),
+                  static_cast<std::streamsize>(count * sizeof(std::int32_t)));
+        return static_cast<bool>(out);
+    }
+    static bool read_host_image(std::istream& in, FakeImage* image) {
+        std::uint32_t count = 0;
+        in.read(reinterpret_cast<char*>(&count), sizeof(count));
+        if (!in || count > (1u << 20)) return false;
+        image->fed.resize(count);
+        in.read(reinterpret_cast<char*>(image->fed.data()),
+                static_cast<std::streamsize>(count * sizeof(std::int32_t)));
+        return static_cast<bool>(in);
+    }
+
     mutable int offloads = 0;
     mutable int reloads = 0;
     mutable bool fail_offload = false;
@@ -88,9 +108,10 @@ Session<FakeModel> prefilled(const FakeModel& model, const std::vector<std::int3
 }
 
 const Session<FakeModel>* store(Cache* cache, const FakeModel& model,
-                                const std::vector<std::int32_t>& tokens, bool exact_ok = true) {
+                                const std::vector<std::int32_t>& tokens, bool exact_ok = true,
+                                int pin_s = 0) {
     return cache->store(prefilled(model, tokens), tokens.data(),
-                        static_cast<int>(tokens.size()), exact_ok);
+                        static_cast<int>(tokens.size()), exact_ok, pin_s);
 }
 
 // The tokens the found session's state holds.
@@ -224,6 +245,182 @@ void check_shared_prefix_len() {
     CHECK(cache.shared_prefix_len(none.data(), 2) == 0);
 }
 
+const char* const kSavedPath = "/tmp/prefill-cache-test.bin";
+
+// Saves a cache holding one parked, one resident, and one stale-logits entry.
+void save_sample(const FakeModel& model) {
+    Cache cache(10, 8);
+    cache.set_host_budget(100);
+    store(&cache, model, seq(100, 8));                  // ends up parked
+    store(&cache, model, seq(200, 8));                  // resident
+    store(&cache, model, seq(300, 8), /*exact_ok=*/false);
+    std::string error;
+    CHECK(cache.save(kSavedPath, "model-a", &error));
+}
+
+void check_save_and_load_round_trip() {
+    FakeModel model;
+    save_sample(model);
+
+    FakeModel fresh;
+    Cache cache(100, 8);
+    cache.set_host_budget(100);
+    std::string error;
+    CHECK(cache.load(fresh, kSavedPath, "model-a", &error));
+    CHECK(cache.host_entries() == 3 && cache.entries() == 0 && cache.host_tokens() == 24);
+
+    const auto p1 = seq(100, 8), p2 = seq(200, 8), p3 = seq(300, 8);
+    const auto* hit = cache.find(p1.data(), 8, true);
+    CHECK(hit != nullptr && state_of(fresh, hit) == p1);
+    CHECK(hit->logits()[0] == 8.0f);  // the saved logits came back
+    CHECK(state_of(fresh, cache.find(p2.data(), 8, true)) == p2);
+    // The stale-logits flag survives: an exact repeat does not use p3.
+    CHECK(cache.find(p3.data(), 8, true) == nullptr);
+    auto longer = p3;
+    longer.push_back(9);
+    CHECK(state_of(fresh, cache.find(longer.data(), 9, true)) == p3);
+}
+
+void check_load_rejects_another_model() {
+    FakeModel model;
+    save_sample(model);
+    Cache cache(100, 8);
+    cache.set_host_budget(100);
+    std::string error;
+    CHECK(!cache.load(model, kSavedPath, "model-b", &error));
+    CHECK(cache.host_entries() == 0 && cache.entries() == 0);
+}
+
+void check_load_rejects_a_truncated_file() {
+    FakeModel model;
+    save_sample(model);
+    std::ifstream in(kSavedPath, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    std::ofstream(kSavedPath, std::ios::binary | std::ios::trunc)
+        .write(bytes.data(), static_cast<std::streamsize>(bytes.size() - 20));
+    Cache cache(100, 8);
+    cache.set_host_budget(100);
+    std::string error;
+    CHECK(!cache.load(model, kSavedPath, "model-a", &error));
+    CHECK(cache.host_entries() == 0);  // nothing partial was restored
+    std::ofstream(kSavedPath, std::ios::binary | std::ios::trunc) << "not a cache";
+    CHECK(!cache.load(model, kSavedPath, "model-a", &error));
+}
+
+void check_load_keeps_the_most_recent_within_the_host_budget() {
+    FakeModel model;
+    save_sample(model);  // saved in LRU order: 100.., 200.., 300..
+    Cache cache(100, 8);
+    cache.set_host_budget(16);
+    std::string error;
+    CHECK(cache.load(model, kSavedPath, "model-a", &error));
+    CHECK(cache.host_entries() == 2 && cache.host_tokens() == 16);
+    const auto oldest = seq(100, 8);
+    CHECK(cache.find(oldest.data(), 8, true) == nullptr);  // the least recent was left out
+}
+
+void check_a_missing_file_is_an_error() {
+    FakeModel model;
+    Cache cache(100, 8);
+    cache.set_host_budget(100);
+    std::string error;
+    CHECK(!cache.load(model, "/tmp/prefill-cache-does-not-exist.bin", "x", &error));
+}
+
+void check_prefix_match_len_ranks_without_side_effects() {
+    FakeModel model;
+    Cache cache(12, 8);
+    cache.set_host_budget(100);
+    const auto a = seq(1, 8);
+    auto b = seq(1, 8);
+    for (auto t : seq(50, 4)) b.push_back(t);
+    store(&cache, model, a);          // parked once b arrives
+    store(&cache, model, b);
+    auto query = b;
+    query.push_back(99);
+    CHECK(cache.prefix_match_len(query.data(), static_cast<int>(query.size())) == 12);
+    CHECK(cache.prefix_match_len(a.data(), 8) == 8);
+    const std::vector<std::int32_t> none{70, 71, 72};
+    CHECK(cache.prefix_match_len(none.data(), 3) == 0);
+    // Asking rebuilt nothing and did not change which entries are on the device.
+    CHECK(model.reloads == 0 && cache.promotions() == 0);
+}
+
+// Entries pinned for N seconds are passed over while anything unpinned can be
+// taken; the clock is injected so expiry is exact.
+struct Clock {
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::time_point{} +
+                                                std::chrono::hours(1);
+    void advance(int seconds) { now += std::chrono::seconds(seconds); }
+};
+
+void check_a_pinned_entry_survives_eviction_until_it_expires() {
+    FakeModel model;
+    Clock clock;
+    Cache cache(16, 8);  // two 8-token entries fit, a third needs one out
+    cache.set_clock([&] { return clock.now; });
+    const auto old_pinned = seq(100, 8), mid = seq(200, 8), fresh = seq(300, 8);
+    store(&cache, model, old_pinned, true, /*pin_s=*/60);  // the oldest, but pinned
+    store(&cache, model, mid);
+    store(&cache, model, fresh);  // must evict: mid (unpinned), not the older pinned one
+    CHECK(cache.find(old_pinned.data(), 8, true) != nullptr);
+    CHECK(cache.find(mid.data(), 8, true) == nullptr);
+    CHECK(cache.pins_overridden() == 0);
+
+    clock.advance(61);  // the pin expired: the oldest entry is fair game again
+    const auto newest = seq(400, 8);
+    store(&cache, model, newest);
+    // `find` above made old_pinned the most recent, so `fresh` is the victim.
+    CHECK(cache.find(fresh.data(), 8, true) == nullptr);
+    CHECK(cache.find(old_pinned.data(), 8, true) != nullptr);
+}
+
+void check_pins_give_way_when_nothing_else_can_be_taken() {
+    FakeModel model;
+    Clock clock;
+    Cache cache(16, 8);
+    cache.set_clock([&] { return clock.now; });
+    const auto a = seq(100, 8), b = seq(200, 8), c = seq(300, 8);
+    store(&cache, model, a, true, 600);
+    store(&cache, model, b, true, 600);
+    store(&cache, model, c);  // everything else is pinned, so the oldest pin yields
+    CHECK(cache.pins_overridden() == 1);
+    CHECK(cache.find(a.data(), 8, true) == nullptr);
+    CHECK(cache.find(c.data(), 8, true) != nullptr);
+}
+
+void check_pin_prefix_protects_the_entry_a_request_reused() {
+    FakeModel model;
+    Clock clock;
+    Cache cache(16, 8);
+    cache.set_clock([&] { return clock.now; });
+    const auto a = seq(100, 8), b = seq(200, 8), c = seq(300, 8);
+    store(&cache, model, a);
+    store(&cache, model, b);
+    auto extended = a;
+    extended.push_back(1);
+    cache.pin_prefix(extended.data(), 9, 60);  // a follow-up request reused `a`
+    store(&cache, model, c);
+    CHECK(cache.find(a.data(), 8, true) != nullptr);  // survived although it is older than b
+    CHECK(cache.find(b.data(), 8, true) == nullptr);
+}
+
+void check_a_pinned_parked_entry_is_not_dropped_first() {
+    FakeModel model;
+    Clock clock;
+    Cache cache(10, 8);
+    cache.set_clock([&] { return clock.now; });
+    cache.set_host_budget(16);
+    const auto p1 = seq(100, 8), p2 = seq(200, 8), p3 = seq(300, 8), p4 = seq(400, 8);
+    store(&cache, model, p1, true, 60);  // will be parked, pinned
+    store(&cache, model, p2);            // parks p1
+    store(&cache, model, p3);            // parks p2; host holds p1 + p2
+    store(&cache, model, p4);            // parks p3, so the host tier drops one: p2, not p1
+    CHECK(state_of(model, cache.find(p1.data(), 8, true)) == p1);
+    CHECK(cache.find(p2.data(), 8, true) == nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -235,6 +432,16 @@ int main() {
     check_exact_ok_false_only_serves_longer_requests();
     check_duplicate_store_keeps_one_entry();
     check_shared_prefix_len();
+    check_save_and_load_round_trip();
+    check_load_rejects_another_model();
+    check_load_rejects_a_truncated_file();
+    check_load_keeps_the_most_recent_within_the_host_budget();
+    check_a_missing_file_is_an_error();
+    check_prefix_match_len_ranks_without_side_effects();
+    check_a_pinned_entry_survives_eviction_until_it_expires();
+    check_pins_give_way_when_nothing_else_can_be_taken();
+    check_pin_prefix_protects_the_entry_a_request_reused();
+    check_a_pinned_parked_entry_is_not_dropped_first();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;

@@ -135,8 +135,11 @@ void usage() {
         "  --kv-cache-config FILE  kv-cache-config.v1 JSON (default: built-in). Accepted:\n"
         "                       shared_prefix_snapshot, kv_tier host_offload (cuda only,\n"
         "                       needs the prefill cache on), prefill_chunk (overrides\n"
-        "                       --prefill-chunk); pending_dedup, semantic_pin,\n"
-        "                       persist and paged_radix are rejected until implemented\n"
+        "                       --prefill-chunk), schedule_policy (fcfs|lpm), persist\n"
+        "                       (+ persist_path; needs\n"
+        "                       host_offload), pending_dedup, semantic_pin (honors the\n"
+        "                       request's pin=<seconds>); paged_radix is rejected until\n"
+        "                       implemented\n"
         "  --build-info         print the source commit this binary was built from and exit\n"
         "endpoints:\n"
         "  GET /health\n"
@@ -544,6 +547,8 @@ constexpr std::size_t kDefaultPromptCacheEntries = 8;
 constexpr std::size_t kMaxPromptCacheEntriesOption = 1024;
 // A shared prefix shorter than this is not worth its own cache entry.
 constexpr int kMinSharedPrefixTokens = 64;
+// How long the head of the queue may be passed over by cache-aware ordering.
+constexpr std::chrono::seconds kLpmMaxWait{10};
 
 using instinct::frontend::PrefillCache;
 
@@ -774,6 +779,11 @@ public:
         return {tasks_.size(), active_.load(std::memory_order_relaxed)};
     }
 
+    void set_ranker(std::function<std::size_t(const QueuedTask&)> rank) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        rank_ = std::move(rank);
+    }
+
     void close() {
         {
             const std::lock_guard<std::mutex> lock(mutex_);
@@ -790,8 +800,23 @@ private:
     // is built).
     std::optional<std::pair<QueuedTask, ActiveCount>> take_locked() {
         if (tasks_.empty()) return std::nullopt;
-        QueuedTask task = std::move(tasks_.front());
-        tasks_.pop_front();
+        auto next = tasks_.begin();
+        // Cache-aware order: the waiting request with the most cached prompt goes
+        // first, the oldest among equals. The head still goes first once it has
+        // waited past kLpmMaxWait, so a request nothing is cached for cannot starve.
+        if (rank_ && tasks_.size() > 1 &&
+            TaskClock::now() - tasks_.front().enqueued_at < kLpmMaxWait) {
+            std::size_t best = rank_(*next);
+            for (auto it = std::next(tasks_.begin()); it != tasks_.end(); ++it) {
+                const std::size_t score = rank_(*it);
+                if (score > best) {
+                    best = score;
+                    next = it;
+                }
+            }
+        }
+        QueuedTask task = std::move(*next);
+        tasks_.erase(next);
         active_.fetch_add(1, std::memory_order_relaxed);
         return std::make_pair(std::move(task), ActiveCount(&active_));
     }
@@ -799,6 +824,9 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<QueuedTask> tasks_;
+    // Set once by the executor thread before it takes its first task, and only
+    // called from it (inside pop/try_pop), so it may read executor-owned state.
+    std::function<std::size_t(const QueuedTask&)> rank_;
     std::size_t capacity_;
     std::atomic<int> active_{0};
     bool closed_ = false;
@@ -1299,6 +1327,7 @@ struct DrivenGeneration {
     // still-hot neighbour.
     bool cache_store = false;
     int samples = 1;
+    int pin_s = 0;  // semantic pin, already gated by the server switch
 };
 
 // A task the driver cannot own, held until the model is free. At most one, and
@@ -1324,6 +1353,11 @@ struct ExecutorOptions {
     bool shared_prefix_snapshot = false;
     std::size_t host_cache_tokens = 0;
     bool cache_generated_tokens = false;
+    std::string persist_path;
+    std::uint64_t model_bytes = 0;
+    bool schedule_lpm = false;
+    bool pending_dedup = false;
+    bool semantic_pin = false;
 };
 
 template <typename ModelT>
@@ -1336,6 +1370,25 @@ void run_executor(const ModelT& model, TaskQueue* queue,
                                options.cache_max_entries);
     cache.set_shared_prefix_snapshot(options.shared_prefix_snapshot);
     cache.set_host_budget(options.host_cache_tokens);
+    if (options.schedule_lpm) {
+        queue->set_ranker([&cache](const QueuedTask& task) -> std::size_t {
+            const auto* query = std::get_if<instinct::frontend::GenerateQuery>(&task.payload);
+            if (query == nullptr || query->tokens.empty()) return 0;
+            return static_cast<std::size_t>(cache.prefix_match_len(
+                query->tokens.data(), static_cast<int>(query->tokens.size())));
+        });
+    }
+    // A saved cache is only valid for this exact model, so its identity is the
+    // geometry plus the file size.
+    const std::string cache_fingerprint = [&] {
+        const auto& c = model.config();
+        return "layers=" + std::to_string(c.block_count) +
+               " embd=" + std::to_string(c.embedding_length) +
+               " kv=" + std::to_string(c.head_count_kv) + "x" + std::to_string(c.key_length) +
+               " vocab=" + std::to_string(c.vocab_size) +
+               " ctx=" + std::to_string(c.context_length) +
+               " bytes=" + std::to_string(options.model_bytes);
+    }();
     if (options.host_cache_tokens != 0) {
         // Keep released pinned blocks for reuse, bounded by what the host tier
         // can hold: its KV rows, one GDN state per parked entry (64 at most
@@ -1347,6 +1400,22 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             ModelT::set_host_image_pool_limit(
                 options.host_cache_tokens * geometry->bytes_per_token +
                 64 * geometry->gdn_state_bytes + (std::size_t{256} << 20));
+        }
+    }
+    if (!options.persist_path.empty() && std::filesystem::exists(options.persist_path)) {
+        const auto started = std::chrono::steady_clock::now();
+        std::string persist_error;
+        if (cache.load(model, options.persist_path, cache_fingerprint, &persist_error)) {
+            std::fprintf(stderr,
+                         "instinct-server: restored %zu cached prompts (%zu tokens) from %s "
+                         "in %.0f ms\n",
+                         cache.host_entries(), cache.host_tokens(),
+                         options.persist_path.c_str(),
+                         std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - started).count());
+        } else {
+            std::fprintf(stderr, "instinct-server: ignoring %s: %s\n",
+                         options.persist_path.c_str(), persist_error.c_str());
         }
     }
     // The pool is admission's claim about how many sequences may hold KV at
@@ -1371,6 +1440,33 @@ void run_executor(const ModelT& model, TaskQueue* queue,
                                              options.background_prefill_chunk);
 
     std::unordered_map<int, DrivenGeneration<ModelT>> live;
+    // Pending-dedup state. `inflight` holds the prompt of every live request that
+    // is still prefilling toward a cache entry; a new request that shares a long
+    // prefix with one of them waits in `waiting` instead of prefilling the same
+    // tokens, and moves to `ready` when that prefill completes (or ends), to be
+    // dispatched from the main loop (never from inside the driver's callback).
+    struct WaitingTask {
+        DeferredTask held;
+        int waits_for = -1;
+    };
+    std::unordered_map<int, std::vector<std::int32_t>> inflight;
+    std::list<WaitingTask> waiting;
+    std::size_t dedup_waits = 0;  // requests that waited for an in-flight prefill
+    std::vector<DeferredTask> ready;
+
+    // The in-flight prefill `id` is over (its entry is stored, or it ended): the
+    // requests waiting on it can now hit the cache, or prefill for themselves.
+    const auto release_waiters = [&](int id) {
+        inflight.erase(id);
+        for (auto it = waiting.begin(); it != waiting.end();) {
+            if (it->waits_for == id) {
+                ready.push_back(std::move(it->held));
+                it = waiting.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
 
     // The driver's three channels back into the request: a token on its way to
     // a streamed response, the instant the prompt completes (the only state a
@@ -1395,6 +1491,12 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         if (entry == live.end() || !entry->second.cache_store) return;
         auto& driven = entry->second;
         const int prompt_len = static_cast<int>(driven.prompt.size());
+        // Whatever happens below, this prefill is over: let the waiters go once
+        // the entry (if it can be made) is stored.
+        struct Release {
+            std::function<void()> fn;
+            ~Release() { fn(); }
+        } release{[&] { release_waiters(id); }};
         // A source is a completed prompt with nothing generated -- exactly what
         // the driver's session is at this instant.
         std::string error;
@@ -1405,7 +1507,8 @@ void run_executor(const ModelT& model, TaskQueue* queue,
                                      &error)) {
             return;
         }
-        (void)cache.store(std::move(*source), driven.prompt.data(), prompt_len);
+        (void)cache.store(std::move(*source), driven.prompt.data(), prompt_len, true,
+                          driven.pin_s);
         publish_cache_gauges(cache, stats);
     };
     // Cache the finished sequence (prompt plus what it generated) for the next
@@ -1440,7 +1543,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         if (!source || !source->adopt_decoded(session, sequence.data(), total, &error)) {
             return;
         }
-        (void)cache.store(std::move(*source), sequence.data(), total, false);
+        (void)cache.store(std::move(*source), sequence.data(), total, false, driven.pin_s);
         publish_cache_gauges(cache, stats);
     };
     InterleavedSessions<ModelT> driver(model, &scheduler, on_token, cancel,
@@ -1504,6 +1607,12 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         // be stored once the driver's prompt completes.
         entry.cache_store = found.eligible && found.prefix_len < prompt_len;
         entry.samples = query.samples;
+        entry.pin_s = options.semantic_pin ? query.pin_s : 0;
+        // A request that reuses an entry refreshes its pin: the parent's next
+        // turn finds the same entry still protected.
+        if (entry.pin_s > 0 && found.session != nullptr) {
+            cache.pin_prefix(entry.prompt.data(), prompt_len, entry.pin_s);
+        }
 
         std::string error;
         // A group is one request with one prompt: the driver runs its samples
@@ -1532,10 +1641,14 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             entry.writer->finish();
             return;
         }
-        live.emplace(*admitted, std::move(entry));
+        const bool prefilling = entry.cache_store;
+        const auto id = *admitted;
+        live.emplace(id, std::move(entry));
+        if (prefilling && options.pending_dedup) inflight.emplace(id, live.at(id).prompt);
     };
 
     const auto finish_generation = [&](InterleavedResult& done) {
+        release_waiters(done.request_id);
         const auto found = live.find(done.request_id);
         if (found == live.end()) return;
         DrivenGeneration<ModelT> entry = std::move(found->second);
@@ -1612,11 +1725,38 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             driver.cancel(id);
         }
         live.clear();
+        inflight.clear();
+        for (WaitingTask& w : waiting) ready.push_back(std::move(w.held));
+        waiting.clear();
     };
 
     // One handoff's fate, decided in one place so the two loops below cannot
     // disagree about who owns what: admit it to the driver, hold it until the
     // model is free (a request the driver cannot own), or run it now.
+    // The in-flight prefill this request should wait for, or -1. Waiting pays
+    // when a live prefill will leave a cache entry that covers far more of the
+    // prompt than the cache covers now; the model is one stream, so prefilling the
+    // same tokens alongside it would only slow both.
+    const auto find_blocker = [&](const instinct::frontend::GenerateQuery& query) {
+        if (inflight.empty() || query.tokens.empty()) return -1;
+        const int cached = cache.prefix_match_len(query.tokens.data(),
+                                                  static_cast<int>(query.tokens.size()));
+        int best_id = -1;
+        int best_overlap = 0;
+        for (const auto& [id, prompt] : inflight) {
+            const std::size_t limit = std::min(prompt.size(), query.tokens.size());
+            std::size_t common = 0;
+            while (common < limit && prompt[common] == query.tokens[common]) ++common;
+            const int overlap = static_cast<int>(common);
+            if (overlap >= kMinSharedPrefixTokens && overlap > cached + kMinSharedPrefixTokens &&
+                overlap > best_overlap) {
+                best_overlap = overlap;
+                best_id = id;
+            }
+        }
+        return best_id;
+    };
+
     const auto dispatch = [&](QueuedTask& task, ActiveCount active,
                               std::uint64_t queue_ns, bool may_defer) {
         // The requests the driver can own. Everything else (a score batch,
@@ -1624,6 +1764,15 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         // free: one owner of the model at a time.
         auto* query = std::get_if<instinct::frontend::GenerateQuery>(&task.payload);
         if (query != nullptr && !query->speculative) {
+            if (options.pending_dedup) {
+                const int blocker = find_blocker(*query);
+                if (blocker >= 0) {
+                    ++dedup_waits;
+                    waiting.push_back({DeferredTask{std::move(task), std::move(active), queue_ns},
+                                       blocker});
+                    return;
+                }
+            }
             admit_generation(task, *query, std::move(active), queue_ns);
         } else if (may_defer) {
             deferred.emplace(
@@ -1633,8 +1782,24 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         }
     };
 
+    // Requests released from waiting run the normal path again: the entry they
+    // waited for is in the cache now, so they start from it.
+    const auto drain_ready = [&] {
+        std::vector<DeferredTask> batch;
+        batch.swap(ready);
+        for (DeferredTask& held : batch) {
+            // A freed waiter still needs a slot: the driver refuses past its cap.
+            if (driver.active() >= max_concurrency) {
+                ready.push_back(std::move(held));
+                continue;
+            }
+            dispatch(held.task, std::move(held.active), held.queue_ns, true);
+        }
+    };
+
     std::vector<InterleavedResult> done;
     while (true) {
+        drain_ready();
         if (!live.empty()) {
             // Live sequences are driven whether or not anything new arrives, so
             // a free slot is filled without ever blocking on the queue.
@@ -1675,6 +1840,26 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         const auto queue_ns = account(handoff->first);
         if (!queue_ns) continue;
         dispatch(handoff->first, std::move(handoff->second), *queue_ns, false);
+    }
+    if (!options.persist_path.empty()) {
+        const auto started = std::chrono::steady_clock::now();
+        std::string persist_error;
+        if (cache.save(options.persist_path, cache_fingerprint, &persist_error)) {
+            std::fprintf(stderr,
+                         "instinct-server: saved %zu cached prompts (%zu tokens) to %s in "
+                         "%.0f ms\n",
+                         cache.host_entries(), cache.host_tokens(),
+                         options.persist_path.c_str(),
+                         std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - started).count());
+        } else {
+            std::fprintf(stderr, "instinct-server: could not save the cache to %s: %s\n",
+                         options.persist_path.c_str(), persist_error.c_str());
+        }
+    }
+    if (options.pending_dedup || options.semantic_pin) {
+        std::fprintf(stderr, "instinct-server: cache: dedup_waits=%zu pin_overrides=%zu\n",
+                     dedup_waits, cache.pins_overridden());
     }
     if (options.host_cache_tokens != 0) {
         std::fprintf(stderr,
@@ -1999,6 +2184,11 @@ struct ServeOptions {
     bool shared_prefix_snapshot = false;
     std::size_t host_cache_tokens = 0;
     bool cache_generated_tokens = false;
+    std::string persist_path;
+    std::uint64_t model_bytes = 0;
+    bool schedule_lpm = false;
+    bool pending_dedup = false;
+    bool semantic_pin = false;
 };
 
 template <typename ModelT>
@@ -2119,7 +2309,10 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
                                            options.background_prefill_chunk,
                                            options.shared_prefix_snapshot,
                                            options.host_cache_tokens,
-                                           options.cache_generated_tokens};
+                                           options.cache_generated_tokens,
+                                           options.persist_path, options.model_bytes,
+                                           options.schedule_lpm, options.pending_dedup,
+                                           options.semantic_pin};
     // One thread: the model is one stream, so a second executor would contend
     // for it rather than add capacity. The queue needs no throttle for that.
     std::thread executor([&queue, &model, executor_options, &stats,
@@ -2302,12 +2495,10 @@ int main(int argc, char** argv) {
             // Only the contiguous_snapshot backend and the features it covers
             // exist so far. Reject the rest rather than silently ignore a switch
             // an ablation depends on.
-            if (kv_cache_config.backend != instinct::runtime::KvBackend::ContiguousSnapshot ||
-                kv_cache_config.pending_dedup ||
-                kv_cache_config.semantic_pin || kv_cache_config.persist) {
+            if (kv_cache_config.backend != instinct::runtime::KvBackend::ContiguousSnapshot) {
                 std::fprintf(stderr,
                              "instinct-server: --kv-cache-config enables a backend or "
-                             "mechanism that is not implemented yet\n");
+                             "mechanism that is not implemented yet (paged_radix)\n");
                 return 2;
             }
         } else if (std::strcmp(option, "--prefill-cache-tokens") == 0) {
@@ -2354,6 +2545,16 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (kv_cache_config.persist &&
+        kv_cache_config.kv_tier != instinct::runtime::KvTier::HostOffload) {
+        std::fprintf(stderr,
+                     "instinct-server: persist needs kv_tier host_offload (restored "
+                     "entries are loaded into the host tier)\n");
+        return 2;
+    }
+    std::error_code size_error;
+    const std::uint64_t model_bytes =
+        static_cast<std::uint64_t>(std::filesystem::file_size(model_path, size_error));
     if (kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload &&
         (cache_tokens == 0 || cache_entries == 0)) {
         std::fprintf(stderr,
@@ -2379,7 +2580,12 @@ int main(int argc, char** argv) {
         kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload
             ? static_cast<std::size_t>(kv_cache_config.host_cache_tokens)
             : 0,
-        kv_cache_config.cache_generated_tokens};
+        kv_cache_config.cache_generated_tokens,
+        kv_cache_config.persist ? kv_cache_config.persist_path : std::string(),
+        model_bytes,
+        kv_cache_config.schedule_policy == instinct::runtime::SchedulePolicy::Lpm,
+        kv_cache_config.pending_dedup,
+        kv_cache_config.semantic_pin};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;

@@ -11,6 +11,7 @@
 #include "runtime/cuda/pinned_buffer.h"
 
 #include <cstdint>
+#include <iosfwd>
 #include <optional>
 #include <string>
 #include <vector>
@@ -190,6 +191,10 @@ public:
     bool offload_state(const DeviceModelState& source, DeviceHostImage* image) const;
     // Bounds the pinned blocks kept for reuse between offloads (see
     // PinnedBuffer). Call once before the first offload.
+    // Binary form of a host image, for the persisted prompt cache. Both return
+    // false on an I/O error or a malformed stream.
+    static bool write_host_image(std::ostream& out, const DeviceHostImage& image);
+    static bool read_host_image(std::istream& in, DeviceHostImage* image);
     static void set_host_image_pool_limit(std::size_t bytes) {
         runtime::cuda::PinnedBuffer::set_pool_limit(bytes);
     }

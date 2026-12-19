@@ -56,6 +56,9 @@ PRESETS = {
     "host": {"kv_tier": "host_offload"},
     # Chunk size as a switch, on top of the base cache: the personal-agent
     # workload may prefer a different split, left to study later.
+    "pin": {"semantic_pin": True},
+    "dedup": {"pending_dedup": True},
+    "lpm": {"schedule_policy": "lpm"},
     "chunk64": {"prefill_chunk": 64},
     "chunk256": {"prefill_chunk": 256},
     "all": {"cache_generated_tokens": True, "shared_prefix_snapshot": True,
@@ -80,7 +83,14 @@ def load_traces(path: Path, count: int, min_main: int, max_requests: int,
                             reqs.append(dict(y, stream=("sub", r["agent_id"])))
                 elif r.get("hash_ids"):
                     reqs.append(dict(r, stream="main"))
+            markers = [r["t"] for r in d["requests"] if r.get("type") == "subagent"]
             reqs = sorted((r for r in reqs if r["in"] <= window), key=lambda r: r["t"])
+            # The main request just before a subagent group is the parent that
+            # then waits for its children: the request a semantic pin is for.
+            for t in markers:
+                parent = [r for r in reqs if r["stream"] == "main" and r["t"] <= t]
+                if parent:
+                    parent[-1]["pin"] = True
             if sum(r["stream"] == "main" for r in reqs) < min_main:
                 continue
             reqs = reqs[:max_requests]
@@ -139,7 +149,10 @@ def run_lane(port: int, lane_traces: list[dict], args, records: list, lock) -> N
         for i, req in enumerate(reqs):
             tokens = state.tokens(req)
             body = bench.generate_body(bench.token_csv(tokens), req["out_s"], 1,
-                                       eos=-1, temperature=0.0).encode()
+                                       eos=-1, temperature=0.0)
+            if req.get("pin"):
+                body += f"&pin={args.pin_s}"
+            body = body.encode()
             started = time.perf_counter()
             reply = bench.http_json(f"http://127.0.0.1:{port}/generate",
                                     args.request_timeout_s, body)[1]
@@ -235,6 +248,8 @@ def main(argv=None) -> int:
     p.add_argument("--scale", type=int, default=16, choices=[1, 2, 4, 8, 16, 32, 64])
     p.add_argument("--device-blocks", type=int, default=7000, help="before scaling")
     p.add_argument("--host-blocks", type=int, default=16384, help="before scaling")
+    p.add_argument("--pin-s", type=int, default=120,
+                   help="pin hint sent with a parent request that precedes a subagent group")
     p.add_argument("--idle-cap-s", type=float, default=300.0)
     p.add_argument("--idle-scale", type=float, default=0.02)
     p.add_argument("--port", type=int, default=18083)

@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <functional>
 #include <list>
 #include <optional>
 #include <string>
@@ -50,6 +53,22 @@ public:
     std::uint64_t demote_ns() const { return demote_ns_; }
     std::uint64_t promote_ns() const { return promote_ns_; }
 
+    // Semantic pin: an entry pinned for N seconds is passed over when the cache
+    // picks something to park or evict, for as long as anything unpinned can
+    // be taken instead (a cache with only pinned entries must still make room).
+    // `pins_overridden()` counts the times it could not.
+    void set_clock(std::function<std::chrono::steady_clock::time_point()> now) {
+        now_ = std::move(now);
+    }
+    std::size_t pins_overridden() const { return pins_overridden_; }
+    // Pins the entry that serves `prompt` (the longest stored prefix), if any.
+    void pin_prefix(const std::int32_t* prompt, int prompt_len, int seconds) {
+        if (seconds <= 0 || prompt_len <= 0) return;
+        const auto found = index_.find(trie_.longest_prefix(
+            prompt, static_cast<std::size_t>(prompt_len), true));
+        if (found != index_.end()) found->second->pinned_until = now_() + std::chrono::seconds(seconds);
+    }
+
     void set_shared_prefix_snapshot(bool on) { shared_prefix_snapshot_ = on; }
     bool shared_prefix_snapshot() const { return shared_prefix_snapshot_; }
     // Leading tokens of `prompt` that follow a stored prompt's path, whether or
@@ -58,6 +77,16 @@ public:
         if (prompt_len <= 0) return 0;
         return static_cast<int>(
             trie_.match_depth(prompt, static_cast<std::size_t>(prompt_len)));
+    }
+
+    // Tokens of the longest stored prompt that prefixes `prompt`, without
+    // touching the LRU order or rebuilding a parked entry. What a scheduler asks
+    // to rank waiting requests by how much of them is already cached.
+    int prefix_match_len(const std::int32_t* prompt, int prompt_len) const {
+        if (prompt_len <= 0) return 0;
+        const auto found = index_.find(trie_.longest_prefix(
+            prompt, static_cast<std::size_t>(prompt_len), true));
+        return found == index_.end() ? 0 : static_cast<int>(found->second->prompt.size());
     }
 
     // The longest stored prompt that prefixes `prompt`. A parked entry is
@@ -84,6 +113,126 @@ public:
         return &hit->session;
     }
 
+    // Persistence: writes every entry (prompt, logits, state) to `path`, so a
+    // restarted server can start with the cache it had. Resident entries are
+    // parked in host memory first (the cache stays consistent and rebuilds them
+    // on demand). The file is written beside `path` and renamed into place, so a
+    // crash never leaves a half-written file. `fingerprint` ties the file to one
+    // model. Needs ModelT::write_host_image.
+    bool save(const std::string& path, const std::string& fingerprint,
+              std::string* error = nullptr) {
+        const std::string temp = path + ".tmp";
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out) return fail(error, "cannot open " + temp);
+        out.write(kMagic, sizeof(kMagic));
+        put_u32(out, static_cast<std::uint32_t>(fingerprint.size()));
+        out.write(fingerprint.data(), static_cast<std::streamsize>(fingerprint.size()));
+        put_u32(out, static_cast<std::uint32_t>(entries_.size()));
+        for (Entry& entry : entries_) {
+            const std::size_t length = entry.prompt.size();
+            if (!entry.image) {
+                typename ModelT::HostImage image;
+                if (!entry.session.offload(&image, error)) return false;
+                entry.image = std::move(image);
+                tokens_ -= length;
+                --resident_;
+                host_tokens_ += length;
+            }
+            put_u32(out, static_cast<std::uint32_t>(length));
+            out.write(reinterpret_cast<const char*>(entry.prompt.data()),
+                      static_cast<std::streamsize>(length * sizeof(std::int32_t)));
+            out.put(entry.exact_ok ? 1 : 0);
+            const std::vector<float>& logits = entry.session.logits();
+            put_u32(out, static_cast<std::uint32_t>(logits.size()));
+            out.write(reinterpret_cast<const char*>(logits.data()),
+                      static_cast<std::streamsize>(logits.size() * sizeof(float)));
+            if (!ModelT::write_host_image(out, *entry.image)) {
+                return fail(error, "cannot write a state image");
+            }
+        }
+        out.close();
+        if (!out) return fail(error, "write to " + temp + " failed");
+        if (std::rename(temp.c_str(), path.c_str()) != 0) {
+            return fail(error, "cannot rename " + temp + " to " + path);
+        }
+        return true;
+    }
+
+    // Reads a file written by save() into the host tier, in its LRU order, up to
+    // the host budget. Nothing is changed unless the whole file is valid and
+    // belongs to this model. Needs ModelT::read_host_image.
+    bool load(const ModelT& model, const std::string& path, const std::string& fingerprint,
+              std::string* error = nullptr) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return fail(error, "cannot open " + path);
+        char magic[sizeof(kMagic)];
+        in.read(magic, sizeof(magic));
+        if (!in || std::string(magic, sizeof(magic)) != std::string(kMagic, sizeof(kMagic))) {
+            return fail(error, path + " is not a saved prompt cache");
+        }
+        std::uint32_t fingerprint_size = 0;
+        if (!get_u32(in, &fingerprint_size) || fingerprint_size > 4096) {
+            return fail(error, "corrupt header");
+        }
+        std::string saved(fingerprint_size, '\0');
+        in.read(saved.data(), static_cast<std::streamsize>(fingerprint_size));
+        if (!in || saved != fingerprint) {
+            return fail(error, "the saved cache is for a different model");
+        }
+        std::uint32_t count = 0;
+        if (!get_u32(in, &count)) return fail(error, "corrupt header");
+
+        std::vector<Entry> loaded;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            std::uint32_t length = 0;
+            if (!get_u32(in, &length) || length == 0 || length > (1u << 26)) {
+                return fail(error, "corrupt entry");
+            }
+            std::vector<std::int32_t> tokens(length);
+            in.read(reinterpret_cast<char*>(tokens.data()),
+                    static_cast<std::streamsize>(length * sizeof(std::int32_t)));
+            const int exact = in.get();
+            std::uint32_t logit_count = 0;
+            if (!in || exact < 0 || !get_u32(in, &logit_count) || logit_count > (1u << 24)) {
+                return fail(error, "corrupt entry");
+            }
+            std::vector<float> logits(logit_count);
+            in.read(reinterpret_cast<char*>(logits.data()),
+                    static_cast<std::streamsize>(logit_count * sizeof(float)));
+            typename ModelT::HostImage image;
+            if (!in || !ModelT::read_host_image(in, &image)) {
+                return fail(error, "corrupt or truncated state image");
+            }
+            Session<ModelT> session(model, 1, -1, {});
+            if (!session.adopt_parked(tokens.data(), static_cast<int>(length), logits, error)) {
+                return false;
+            }
+            loaded.push_back(Entry{std::move(session), std::move(tokens), 0, std::move(image),
+                                   exact != 0});
+        }
+        // Keep the most recently used entries that fit the host budget, and
+        // restore them in their saved order.
+        std::vector<bool> keep(loaded.size(), false);
+        std::size_t room = host_budget_ > host_tokens_ ? host_budget_ - host_tokens_ : 0;
+        for (std::size_t i = loaded.size(); i-- > 0;) {
+            const std::size_t length = loaded[i].prompt.size();
+            if (length > room) continue;
+            keep[i] = true;
+            room -= length;
+        }
+        for (std::size_t i = 0; i < loaded.size(); ++i) {
+            if (!keep[i]) continue;
+            Entry& entry = loaded[i];
+            const std::size_t length = entry.prompt.size();
+            entry.id = next_id_++;
+            trie_.insert(entry.prompt.data(), length, entry.id);
+            host_tokens_ += length;
+            entries_.push_back(std::move(entry));
+            index_[entries_.back().id] = std::prev(entries_.end());
+        }
+        return true;
+    }
+
     // Makes room on the device for a new entry: LRU resident entries are parked
     // in host memory when the tier allows it, and evicted otherwise. Only
     // `store()` calls it: a request cancelled before it prefilled anything has
@@ -98,7 +247,8 @@ public:
     // entry only serves strictly longer requests.
     const Session<ModelT>* store(
         Session<ModelT> session,
-        const std::int32_t* prompt, int prompt_len, bool exact_ok = true) {
+        const std::int32_t* prompt, int prompt_len, bool exact_ok = true,
+        int pin_s = 0) {
         if (!enabled() || prompt_len <= 0 ||
             static_cast<std::size_t>(prompt_len) > budget_) {
             return nullptr;
@@ -117,7 +267,9 @@ public:
         entries_.push_back(Entry{std::move(session),
                                  std::vector<std::int32_t>(prompt,
                                                            prompt + prompt_len),
-                                 id, std::nullopt, exact_ok});
+                                 id, std::nullopt, exact_ok,
+                                 pin_s > 0 ? now_() + std::chrono::seconds(pin_s)
+                                           : std::chrono::steady_clock::time_point{}});
         index_[id] = std::prev(entries_.end());
         tokens_ += static_cast<std::size_t>(prompt_len);
         ++resident_;
@@ -125,6 +277,20 @@ public:
     }
 
 private:
+    static constexpr char kMagic[8] = {'I', 'N', 'S', 'T', 'K', 'V', '0', '1'};
+
+    static bool fail(std::string* error, const std::string& message) {
+        if (error != nullptr) *error = message;
+        return false;
+    }
+    static void put_u32(std::ostream& out, std::uint32_t value) {
+        out.write(reinterpret_cast<const char*>(&value), sizeof(value));
+    }
+    static bool get_u32(std::istream& in, std::uint32_t* value) {
+        in.read(reinterpret_cast<char*>(value), sizeof(*value));
+        return static_cast<bool>(in);
+    }
+
     struct Entry {
         Session<ModelT> session;
         std::vector<std::int32_t> prompt;
@@ -132,6 +298,8 @@ private:
         // Set while the entry's model state lives in host memory.
         std::optional<typename ModelT::HostImage> image;
         bool exact_ok = true;
+        // Zero (the epoch) means not pinned.
+        std::chrono::steady_clock::time_point pinned_until{};
     };
     using Iter = typename std::list<Entry>::iterator;
 
@@ -141,13 +309,28 @@ private:
                 std::chrono::steady_clock::now() - start).count());
     }
 
+    bool pinned(const Entry& e) const {
+        return e.pinned_until != std::chrono::steady_clock::time_point{} &&
+               e.pinned_until > now_();
+    }
+    // The oldest entry matching `usable`, skipping pinned ones unless nothing
+    // else is left.
+    template <typename Pred>
+    Iter oldest_unpinned(Pred usable) {
+        Iter fallback = entries_.end();
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (!usable(*it)) continue;
+            if (!pinned(*it)) return it;
+            if (fallback == entries_.end()) fallback = it;
+        }
+        if (fallback != entries_.end()) ++pins_overridden_;
+        return fallback;
+    }
     Iter first_resident() {
-        return std::find_if(entries_.begin(), entries_.end(),
-                            [](const Entry& e) { return !e.image; });
+        return oldest_unpinned([](const Entry& e) { return !e.image; });
     }
     Iter first_parked(const Entry* keep) {
-        return std::find_if(entries_.begin(), entries_.end(),
-                            [&](const Entry& e) { return e.image && &e != keep; });
+        return oldest_unpinned([&](const Entry& e) { return e.image && &e != keep; });
     }
 
     // Removes an entry from the list, the trie, and the counters.
@@ -243,5 +426,9 @@ private:
     std::size_t promotions_ = 0;
     std::uint64_t demote_ns_ = 0;
     std::uint64_t promote_ns_ = 0;
+    std::size_t pins_overridden_ = 0;
+    std::function<std::chrono::steady_clock::time_point()> now_ = [] {
+        return std::chrono::steady_clock::now();
+    };
 };
 }  // namespace instinct::frontend

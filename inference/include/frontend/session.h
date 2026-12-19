@@ -179,6 +179,30 @@ public:
         return true;
     }
 
+    // Rebuilds the bookkeeping of a cache source whose model state is not on the
+    // device (restored from disk): the prompt, its position, and the saved
+    // logits. The state stays the empty one from construction; the caller
+    // reload()s it from a host image before the session is used as a source.
+    bool adopt_parked(const std::int32_t* tokens, int count, const std::vector<float>& logits,
+                      std::string* error = nullptr) {
+        if (position_ != 0 || prompt_complete_ || !tokens_.empty()) {
+            return reject(error, "session has already started");
+        }
+        if (tokens == nullptr || count <= 0 || logits.size() != logits_.size()) {
+            return reject(error, "saved prompt or logits do not fit this model");
+        }
+        try {
+            sampler_.accept_prompt(tokens, count);
+        } catch (const std::exception& exception) {
+            return fail(error, exception.what());
+        }
+        logits_ = logits;
+        position_ = count;
+        prompt_hash_ = hash_prompt(kPromptHashOffset, tokens, count);
+        prompt_complete_ = true;
+        return true;
+    }
+
     // Adopts a completed prompt as a prefix, leaving the session open for the
     // caller to prefill the remaining tokens. The source must be the full
     // prompt prefix; adopt_prefilled performs the fingerprint and state checks.
