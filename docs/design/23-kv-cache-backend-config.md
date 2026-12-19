@@ -1,5 +1,7 @@
 # 23 — KV cache backend 与机制开关：可配置、可消融
 
+Status: superseded by [24](24-kv-cache-backend-config-v2.md)（去掉 `owner_key`，其余决定沿用）
+
 ## Context
 
 personal agent 场景的 KV cache 管理有两类候选实现，它们的优劣取决于实测，不取决于推断：
