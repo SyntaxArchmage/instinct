@@ -12,6 +12,7 @@
 #include "qwen3.8-27b/model.h"
 #include "scheduler/kv_blocks.h"
 #include "scheduler/scheduler.h"
+#include "runtime/kv_cache_config.h"
 #ifdef INSTINCT_HAVE_CUDA
 #include "qwen3.8-27b/cuda/model.h"
 #endif
@@ -127,6 +128,8 @@ void usage() {
         "                       next one gets 503)\n"
         "  --prefill-cache-tokens N  total cached prompt tokens (default 32768; 0 disables)\n"
         "  --prefill-cache-entries N cached prompt entries (default 8; 0 disables)\n"
+        "  --kv-cache-config FILE  kv-cache-config.v1 JSON (default: built-in; only the\n"
+        "                       contiguous_snapshot defaults are accepted for now)\n"
         "  --build-info         print the source commit this binary was built from and exit\n"
         "endpoints:\n"
         "  GET /health\n"
@@ -2174,6 +2177,7 @@ int main(int argc, char** argv) {
     instinct::scheduler::ServeMode serve_mode =
         instinct::scheduler::ServeMode::Foreground;
     long background_prefill_chunk = 128;
+    instinct::runtime::KvCacheConfig kv_cache_config;
 
     for (int i = 1; i < argc; ++i) {
         const char* option = argv[i];
@@ -2245,6 +2249,29 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(option, "--prefill-chunk") == 0) {
             if (!parse_long_flag(value(), 1, 1 << 20, &prefill_chunk)) {
                 usage();
+                return 2;
+            }
+        } else if (std::strcmp(option, "--kv-cache-config") == 0) {
+            const char* path = value();
+            if (path == nullptr) {
+                usage();
+                return 2;
+            }
+            std::string config_error;
+            if (!instinct::runtime::load_kv_cache_config(path, &kv_cache_config,
+                                                         &config_error)) {
+                std::fprintf(stderr, "instinct-server: %s\n", config_error.c_str());
+                return 2;
+            }
+            // Only the contiguous_snapshot backend and the features it covers
+            // exist so far. Reject the rest rather than silently ignore a switch
+            // an ablation depends on.
+            if (kv_cache_config.backend != instinct::runtime::KvBackend::ContiguousSnapshot ||
+                kv_cache_config.owner_key || kv_cache_config.pending_dedup ||
+                kv_cache_config.semantic_pin || kv_cache_config.persist) {
+                std::fprintf(stderr,
+                             "instinct-server: --kv-cache-config enables a backend or "
+                             "mechanism that is not implemented yet\n");
                 return 2;
             }
         } else if (std::strcmp(option, "--prefill-cache-tokens") == 0) {
