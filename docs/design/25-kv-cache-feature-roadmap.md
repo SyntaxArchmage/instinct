@@ -16,9 +16,10 @@
 | host tier | HiCache L2 | `kv_tier: host_offload` | 已做 |
 | 请求结束后缓存生成的 token | 把完成的序列插回 radix tree | `cache_generated_tokens` | 已做 |
 | 前缀内的 recurrent state checkpoint（hybrid 模型上的 node split 等价物） | hybrid / Mamba 的 checkpoint 与 tombstone | `prefix_checkpoint_tokens`（0 关闭） | 待做 |
-| cache-aware 调度 | `--schedule-policy lpm`，最长前缀匹配优先 | `schedule_policy: fcfs \| lpm` | 代码完成，待 GPU 验证 |
+| cache-aware 调度 | `--schedule-policy lpm`，最长前缀匹配优先 | `schedule_policy: fcfs \| lpm` | 已做 |
+| 按需 checkpoint（dedup 的前提） | 无直接对应 | `pending_dedup` 内部使用 | 已做 |
 | prefill chunk 大小 | `--chunked-prefill-size` | `prefill_chunk`（0 沿用 `--prefill-chunk`） | 已做，作为可研究的开关 |
-| 存储层 | HiCache L3 | `persist` + `persist_path` | 代码完成，待 GPU 验证 |
+| 存储层 | HiCache L3 | `persist` + `persist_path` | 已做 |
 | 分页 KV pool、零拷贝共享、`lock_ref` | token pool + radix | `backend: paged_radix`（24 的 A） | 待做，改 kernel 寻址，最大 |
 
 **B 组：personal agent 特化**
@@ -26,8 +27,8 @@
 | 机制 | 配置 key | 状态 |
 |---|---|---|
 | 跨 session 共享前缀快照 | `shared_prefix_snapshot` | 已做 |
-| 并发同前缀写入去重 | `pending_dedup` | 代码完成，待 GPU 验证 |
-| 父任务等待 join 时 pin | `semantic_pin`（请求参数 `pin=<秒>`） | 代码完成，待 GPU 验证 |
+| 并发同前缀写入去重 | `pending_dedup` | 已做 |
+| 父任务等待 join 时 pin | `semantic_pin`（请求参数 `pin=<秒>`） | 已做 |
 | KV 精度阶梯 | `kv_tier` 增加量化取值 | 待做 |
 | 近似复用（跨模型 / 跨 session） | `approx_reuse` | 待做 |
 | 按 idle 预测预取、异步降级 | `idle_prefetch`、`async_offload` | 待做 |
@@ -50,4 +51,5 @@
 
 - `prefill_chunk` 对 personal agent 是否有更合适的取值，留待后面研究，目前只做成开关并记录在配置里。两个待验证的假设：(1) 冷启动的大 prefill 与命中后的短后缀适合不同的 chunk，可按场景自适应；(2) 让缓存条目边界与 chunk 网格对齐，命中后的计算可能与不开缓存时逐位一致。背景：engine 的 prefill 数值依赖 chunk 切分（同一 prompt、不开缓存，chunk 128 与 96 使同一对候选 token 的 logprob 偏移约 0.3 nats，排序翻转），缓存命中会改变后缀的切分。该测量用的是接近随机 token 的合成上下文，自然文本下的幅度未测。
 - SGLang 对比的 workload 与方法（同一模型、同一语料、哪些指标）。
+- `prefix_checkpoint_tokens`（周期性 checkpoint）不在与 SGLang 对等的范围内：SGLang 对 hybrid 模型只在有状态的节点复用，周期性 checkpoint 是 vLLM 的做法。路线表里先前把它列为对等项是归类错误；当前只有按需 checkpoint（`pending_dedup` 与共享前缀快照）。
 - `prefix_checkpoint_tokens` 的默认粒度与每个 checkpoint 的 GDN state 开销（约 159 MB）如何计入预算。

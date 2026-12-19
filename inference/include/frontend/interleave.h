@@ -10,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -122,6 +123,13 @@ public:
     // a failed sample.
     using SampleSink = std::function<void(int request_id, const Session<ModelT>& session,
                                           FinishReason reason)>;
+    // Called when a prefill reaches a position set with request_checkpoint(),
+    // between two chunks: the session then holds exactly the first `position`
+    // prompt tokens, a valid source for a request that shares that prefix. The
+    // logits are not those of the next token, so the entry must not answer an
+    // exact repeat.
+    using CheckpointSink =
+        std::function<void(int request_id, const Session<ModelT>& session, int position)>;
     // Checked before each prompt chunk and each decode step, so a disconnect
     // stops within one chunk instead of after the whole prompt -- the same
     // granularity GenerateRequest::cancel promises the serial driver.
@@ -146,13 +154,14 @@ public:
     InterleavedSessions(const ModelT& model, scheduler::Scheduler* scheduler,
                         TokenSink on_token = {}, CancelCheck cancel = {},
                         PromptSink on_prompt = {}, int max_batch = 1,
-                        SampleSink on_sample = {})
+                        SampleSink on_sample = {}, CheckpointSink on_checkpoint = {})
         : model_(model),
           scheduler_(scheduler),
           on_token_(std::move(on_token)),
           cancel_(std::move(cancel)),
           on_prompt_(std::move(on_prompt)),
           on_sample_(std::move(on_sample)),
+          on_checkpoint_(std::move(on_checkpoint)),
           max_batch_(max_batch < 1 ? 1 : max_batch),
           vocab_(static_cast<int>(model.config().vocab_size)) {
         if (scheduler_ == nullptr) {
@@ -519,6 +528,24 @@ public:
     // scheduler's count is the driver's.
     int active() const { return scheduler_->active(); }
     bool holds(int request_id) const { return requests_.count(request_id) != 0; }
+    // How many prompt tokens the request's running sample has fed, or -1.
+    int prefill_progress(int request_id) const {
+        const Session<ModelT>* session = find(request_id);
+        return session == nullptr ? -1 : session->position();
+    }
+    // Asks for on_checkpoint at prompt position `position`: the next prefill
+    // chunk is cut to end there. False when the request is gone or that position
+    // is already behind it (or at the end of the prompt, which on_prompt covers).
+    bool request_checkpoint(int request_id, int position) {
+        const auto request_entry = requests_.find(request_id);
+        if (request_entry == requests_.end() || !on_checkpoint_) return false;
+        Request& request = request_entry->second;
+        if (request.current < 0 || position >= request.prompt_length()) return false;
+        const auto slot = sessions_.find(request.current);
+        if (slot == sessions_.end() || position <= slot->second.session.position()) return false;
+        request.checkpoints.insert(position);
+        return scheduler_->stop_prefill_at(request.current, *request.checkpoints.begin());
+    }
     // The running sample's session, for readouts only: the caller must not
     // drive it.
     const Session<ModelT>* find(int request_id) const {
@@ -541,6 +568,7 @@ private:
         int id = -1;                       // what submit() returned
         int samples = 1;
         int next = 0;      // sample index to start next
+        std::set<int> checkpoints;  // prompt positions to hand to on_checkpoint
         int current = -1;  // sequence id of the running sample, -1 otherwise
         std::vector<GenerateResult> results;
         // The completed prompt, cloned once per sample after the first. Absent
@@ -767,6 +795,17 @@ private:
         if (auto outcome = scheduler_->advance(item, item.tokens)) {
             return end_item(entry, request, finish_reason_of(*outcome));
         }
+        // A requested checkpoint: this chunk ended exactly where it was asked to,
+        // so the session holds that many prompt tokens and nothing else.
+        if (!last && !request.checkpoints.empty() &&
+            *request.checkpoints.begin() == item.prompt_offset + item.tokens) {
+            const int position = *request.checkpoints.begin();
+            request.checkpoints.erase(request.checkpoints.begin());
+            if (on_checkpoint_) on_checkpoint_(request.id, slot.session, position);
+            scheduler_->stop_prefill_at(item.sequence_id,
+                                        request.checkpoints.empty()
+                                            ? 0 : *request.checkpoints.begin());
+        }
         // The completed prompt is the one instant its state is a cache-valid
         // source and a group can clone its remaining samples from.
         if (last) {
@@ -882,6 +921,7 @@ private:
     CancelCheck cancel_;
     PromptSink on_prompt_;
     SampleSink on_sample_;
+    CheckpointSink on_checkpoint_;
     SlotMap sessions_;
     RequestMap requests_;
     int next_request_id_ = 0;

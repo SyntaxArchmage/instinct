@@ -61,6 +61,15 @@ int Scheduler::index_of(int id) const {
     return -1;
 }
 
+bool Scheduler::stop_prefill_at(int id, int position) {
+    const int index = index_of(id);
+    if (index < 0) return false;
+    Sequence& sequence = sequences_[static_cast<std::size_t>(index)];
+    if (position <= sequence.prompt_fed() || position >= sequence.prompt_length()) return false;
+    sequence.set_stop_at(position);
+    return true;
+}
+
 const Sequence* Scheduler::find(int id) const {
     const int index = index_of(id);
     return index < 0 ? nullptr : &sequences_[static_cast<std::size_t>(index)];
@@ -72,9 +81,10 @@ std::optional<WorkItem> Scheduler::work_for(Sequence& sequence) {
     const int fed = sequence.prompt_fed();
     if (fed < sequence.prompt_length()) {
         const int remaining = sequence.prompt_length() - fed;
-        const int chunk = mode_ == ServeMode::Background
-                              ? std::min(remaining, background_prefill_chunk_)
-                              : std::min(remaining, prefill_chunk_);
+        int chunk = mode_ == ServeMode::Background
+                        ? std::min(remaining, background_prefill_chunk_)
+                        : std::min(remaining, prefill_chunk_);
+        if (sequence.stop_at() > fed) chunk = std::min(chunk, sequence.stop_at() - fed);
         item.kind = WorkItem::Kind::Prefill;
         item.tokens = chunk;
         item.prompt_offset = fed;

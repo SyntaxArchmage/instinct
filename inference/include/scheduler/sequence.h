@@ -40,6 +40,10 @@ public:
     int max_new_tokens() const { return max_new_tokens_; }
     int context_length() const { return context_length_; }
     int prompt_fed() const { return prompt_fed_; }
+    // A prompt position the next prefill chunk must end at, so the caller can
+    // take a checkpoint there (0 for none). Cleared by the caller once reached.
+    int stop_at() const { return stop_at_; }
+    void set_stop_at(int position) { stop_at_ = position; }
     int generated() const { return generated_; }
     int context_used() const { return prompt_length_ + generated_; }
     const BlockTable& blocks() const { return table_; }
@@ -81,6 +85,7 @@ private:
     BlockManager* manager_;
     int prompt_length_;
     int prompt_fed_ = 0;
+    int stop_at_ = 0;
     int max_new_tokens_;
     int context_length_;
     int generated_ = 0;

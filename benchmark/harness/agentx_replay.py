@@ -10,9 +10,11 @@ reference generated for the same request.
 
 Content is synthetic but keeps the prefix relationships: a hash id always maps
 to the same tokens within a trace, so two requests share exactly the blocks the
-real ones share. A request's output tokens are the model's own and are written
-into the next request of its stream where that request's new blocks begin, as in
-a real agent loop, so caching generated tokens can hit.
+real ones share. A request's output tokens are written into the next request of
+its stream where that request's new blocks begin, as in a real agent loop, so
+caching generated tokens can hit. The reference run feeds its own outputs; every
+other configuration feeds the reference's, so all configurations send identical
+prompts and a divergence in one request cannot cascade into the next ones.
 
 The engine prefills at about 560 tok/s, so every length is divided by `--scale`
 (input, output, and the cache budgets), which keeps capacity pressure the same.
@@ -142,7 +144,8 @@ class TraceState:
             self.override[bid] = tokens
 
 
-def run_lane(port: int, lane_traces: list[dict], args, records: list, lock) -> None:
+def run_lane(port: int, lane_traces: list[dict], args, records: list, lock,
+             reference_outputs: dict | None) -> None:
     for trace in lane_traces:
         state = TraceState(trace)
         reqs = trace["reqs"]
@@ -157,12 +160,13 @@ def run_lane(port: int, lane_traces: list[dict], args, records: list, lock) -> N
             reply = bench.http_json(f"http://127.0.0.1:{port}/generate",
                                     args.request_timeout_s, body)[1]
             latency = time.perf_counter() - started
-            state.write_output(req, len(tokens), reply["tokens"])
+            fed = (reference_outputs or {}).get((trace["index"], i), reply["tokens"])
+            state.write_output(req, len(tokens), fed)
             with lock:
                 records.append({
                     "trace": trace["index"], "req": i, "len": len(tokens),
                     "out": len(reply["tokens"]), "latency": latency,
-                    "cache_n": reply["timings"]["cache_n"],
+                    "cache_n": reply["timings"]["cache_n"], "tokens": reply["tokens"],
                     **({"prompt": tokens, "output": reply["tokens"]} if args.dump else {}),
                     "digest": hashlib.sha1(
                         ",".join(map(str, reply["tokens"])).encode()).hexdigest()[:16]})
@@ -171,7 +175,23 @@ def run_lane(port: int, lane_traces: list[dict], args, records: list, lock) -> N
                 time.sleep(min(max(0.0, gap), args.idle_cap_s) * args.idle_scale)
 
 
-def run_config(args, name: str, keys, traces: list[dict]) -> dict:
+def wait_gpu_idle(timeout_s: float = 3600.0) -> None:
+    """The card is shared with CI and other jobs; wait for it rather than abort a
+    run that may be an hour in."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            bench.check_gpu_idle(bench.hardware_info())
+            return
+        except bench.BenchError as error:
+            if time.monotonic() > deadline:
+                raise
+            print(f"waiting for the GPU: {error}", flush=True)
+            time.sleep(30)
+
+
+def run_config(args, name: str, keys, traces: list[dict],
+               reference_outputs: dict | None = None) -> dict:
     port = args.port
     command = [str(args.server), "--model", str(args.model), "--backend", "cuda",
                "--port", str(port), "--max-concurrency", str(args.lanes),
@@ -189,7 +209,7 @@ def run_config(args, name: str, keys, traces: list[dict]) -> dict:
             path = Path(tempfile.mkdtemp(prefix="agentx-replay-")) / "kvcfg.json"
             path.write_text(json.dumps({"schema": "kv-cache-config.v1", **keys}))
             command += ["--kv-cache-config", str(path)]
-    bench.check_gpu_idle(bench.hardware_info())
+    wait_gpu_idle()
     process, log_path = bench.start_server(command, port, args.startup_timeout_s,
                                            f"agentx-replay-{name}-")
     records: list = []
@@ -197,7 +217,7 @@ def run_config(args, name: str, keys, traces: list[dict]) -> dict:
     lanes = [traces[i::args.lanes] for i in range(args.lanes)]
     started = time.perf_counter()
     try:
-        threads = [threading.Thread(target=run_lane, args=(port, lane, args, records, lock))
+        threads = [threading.Thread(target=run_lane, args=(port, lane, args, records, lock, reference_outputs))
                    for lane in lanes if lane]
         for t in threads:
             t.start()
@@ -256,6 +276,9 @@ def main(argv=None) -> int:
     p.add_argument("--startup-timeout-s", type=float, default=900)
     p.add_argument("--request-timeout-s", type=float, default=900)
     p.add_argument("--out", type=Path, default=None)
+    p.add_argument("--reference-file", type=Path, default=None,
+                   help="save the nocache run's outputs here, or load them when nocache is "
+                        "not among --configs, so the 20-minute reference runs only once")
     p.add_argument("--dump", type=Path, default=None,
                    help="write every request's prompt and output tokens here (debugging)")
     args = p.parse_args(argv)
@@ -269,11 +292,23 @@ def main(argv=None) -> int:
     print(f"{len(traces)} traces, {reqs} requests, {tokens} input tokens at 1/{args.scale}, "
           f"{args.lanes} lanes", flush=True)
 
-    results, reference, rows = [], None, []
+    results, reference, reference_outputs, rows = [], None, None, []
+    if args.reference_file and args.reference_file.exists() and "nocache" not in args.configs:
+        saved = json.loads(args.reference_file.read_text())
+        reference = {tuple(map(int, k.split(","))): v["digest"] for k, v in saved.items()}
+        reference_outputs = {tuple(map(int, k.split(","))): v["tokens"] for k, v in saved.items()}
+        print(f"reference outputs loaded from {args.reference_file}", flush=True)
     for name in args.configs:
-        result = run_config(args, name, PRESETS[name], traces)
+        result = run_config(args, name, PRESETS[name], traces,
+                            reference_outputs if name != "nocache" else None)
         if name == "nocache":
             reference = {(r["trace"], r["req"]): r["digest"] for r in result["records"]}
+            reference_outputs = {(r["trace"], r["req"]): r["tokens"] for r in result["records"]}
+            if args.reference_file:
+                args.reference_file.parent.mkdir(parents=True, exist_ok=True)
+                args.reference_file.write_text(json.dumps(
+                    {f"{r['trace']},{r['req']}": {"digest": r["digest"], "tokens": r["tokens"]}
+                     for r in result["records"]}))
         row = summarize(result, reference if name != "nocache" else None)
         rows.append(row)
         results.append(result)
@@ -284,6 +319,9 @@ def main(argv=None) -> int:
               flush=True)
     if args.dump:
         args.dump.write_text(json.dumps({r["name"]: r["records"] for r in results}))
+    for r in results:
+        for rec in r["records"]:
+            rec.pop("tokens", None)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps({"args": {k: str(v) for k, v in vars(args).items()},

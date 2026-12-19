@@ -137,6 +137,11 @@ public:
     // the fork's prompt (group sampling / spec branches).
     std::optional<int> fork(int source, const char** error = nullptr);
 
+    // Makes the sequence's next prefill chunk end exactly at prompt position
+    // `position` (the one after the tokens already fed, and before the end of the
+    // prompt). False when the sequence is gone or the position is behind it.
+    bool stop_prefill_at(int id, int position);
+
     int active() const { return static_cast<int>(sequences_.size()); }
     const Sequence* find(int id) const;
 

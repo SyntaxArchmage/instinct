@@ -40,6 +40,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <list>
 #include <filesystem>
 #include <memory>
@@ -1448,6 +1449,9 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     struct WaitingTask {
         DeferredTask held;
         int waits_for = -1;
+        // The in-flight prompt position that unblocks this request: a checkpoint
+        // at the shared prefix, or the end of the prompt (INT_MAX).
+        int needs = 0;
     };
     std::unordered_map<int, std::vector<std::int32_t>> inflight;
     std::list<WaitingTask> waiting;
@@ -1456,10 +1460,10 @@ void run_executor(const ModelT& model, TaskQueue* queue,
 
     // The in-flight prefill `id` is over (its entry is stored, or it ended): the
     // requests waiting on it can now hit the cache, or prefill for themselves.
-    const auto release_waiters = [&](int id) {
-        inflight.erase(id);
+    const auto release_waiters = [&](int id, int position = std::numeric_limits<int>::max()) {
+        if (position == std::numeric_limits<int>::max()) inflight.erase(id);
         for (auto it = waiting.begin(); it != waiting.end();) {
-            if (it->waits_for == id) {
+            if (it->waits_for == id && it->needs <= position) {
                 ready.push_back(std::move(it->held));
                 it = waiting.erase(it);
             } else {
@@ -1546,8 +1550,29 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         (void)cache.store(std::move(*source), sequence.data(), total, false, driven.pin_s);
         publish_cache_gauges(cache, stats);
     };
+    // A waiter asked this in-flight prefill for its shared prefix: store the
+    // state at that position as an entry (its logits are not the next token's,
+    // so it only serves longer requests), then let the waiters that needed it go.
+    const auto on_checkpoint = [&](int id, const instinct::frontend::Session<ModelT>& session,
+                                   int position) {
+        const auto entry = live.find(id);
+        if (entry == live.end() || !cache.eligible(static_cast<std::size_t>(position))) {
+            release_waiters(id, position);
+            return;
+        }
+        const auto& driven = entry->second;
+        std::string error;
+        auto source = instinct::frontend::make_session(model, driven.request,
+                                                       driven.request.sampling, &error);
+        if (source && source->adopt_decoded(session, driven.prompt.data(), position, &error)) {
+            (void)cache.store(std::move(*source), driven.prompt.data(), position, false,
+                              driven.pin_s);
+            publish_cache_gauges(cache, stats);
+        }
+        release_waiters(id, position);
+    };
     InterleavedSessions<ModelT> driver(model, &scheduler, on_token, cancel,
-                                       on_prompt, max_concurrency, on_sample);
+                                       on_prompt, max_concurrency, on_sample, on_checkpoint);
 
     // Everything a popped task owes before it runs: the abandoned check, the
     // queue-latency readout (a wait that expired while queued is not latency of
@@ -1737,24 +1762,37 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     // when a live prefill will leave a cache entry that covers far more of the
     // prompt than the cache covers now; the model is one stream, so prefilling the
     // same tokens alongside it would only slow both.
-    const auto find_blocker = [&](const instinct::frontend::GenerateQuery& query) {
-        if (inflight.empty() || query.tokens.empty()) return -1;
+    const auto find_blocker = [&](const instinct::frontend::GenerateQuery& query)
+        -> std::pair<int, int> {
+        if (inflight.empty() || query.tokens.empty()) return {-1, 0};
         const int cached = cache.prefix_match_len(query.tokens.data(),
                                                   static_cast<int>(query.tokens.size()));
         int best_id = -1;
+        int best_need = 0;
         int best_overlap = 0;
         for (const auto& [id, prompt] : inflight) {
             const std::size_t limit = std::min(prompt.size(), query.tokens.size());
             std::size_t common = 0;
             while (common < limit && prompt[common] == query.tokens[common]) ++common;
             const int overlap = static_cast<int>(common);
-            if (overlap >= kMinSharedPrefixTokens && overlap > cached + kMinSharedPrefixTokens &&
-                overlap > best_overlap) {
-                best_overlap = overlap;
-                best_id = id;
+            if (overlap < kMinSharedPrefixTokens || overlap <= cached + kMinSharedPrefixTokens ||
+                overlap <= best_overlap) {
+                continue;
             }
+            // The in-flight prompt is a prefix of this one: its finished entry
+            // serves it. Otherwise the prompts diverge at `overlap`: the prefill
+            // must stop there to leave an entry, which is only possible while it
+            // has not passed that point.
+            int need = std::numeric_limits<int>::max();
+            if (static_cast<std::size_t>(overlap) < prompt.size()) {
+                if (driver.prefill_progress(id) >= overlap) continue;
+                need = overlap;
+            }
+            best_overlap = overlap;
+            best_id = id;
+            best_need = need;
         }
-        return best_id;
+        return {best_id, best_need};
     };
 
     const auto dispatch = [&](QueuedTask& task, ActiveCount active,
@@ -1765,11 +1803,13 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         auto* query = std::get_if<instinct::frontend::GenerateQuery>(&task.payload);
         if (query != nullptr && !query->speculative) {
             if (options.pending_dedup) {
-                const int blocker = find_blocker(*query);
-                if (blocker >= 0) {
+                const auto [blocker, need] = find_blocker(*query);
+                if (blocker >= 0 &&
+                    (need == std::numeric_limits<int>::max() ||
+                     driver.request_checkpoint(blocker, need))) {
                     ++dedup_waits;
                     waiting.push_back({DeferredTask{std::move(task), std::move(active), queue_ns},
-                                       blocker});
+                                       blocker, need});
                     return;
                 }
             }

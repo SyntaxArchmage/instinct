@@ -531,9 +531,40 @@ void check_serve_mode_parses_and_defaults() {
 
 }  // namespace
 
+// A caller that wants a checkpoint at prompt position P needs a chunk that ends
+// exactly there, whatever the chunk size would have been.
+void check_prefill_stops_exactly_at_a_requested_position() {
+    BlockManager manager(4, 64);
+    Scheduler scheduler(&manager, 8, limits(4));
+    const char* error = nullptr;
+    const int id = *scheduler.submit({30, 0, 2, 64}, &error);
+
+    // Without a stop the first chunk is the full chunk size.
+    CHECK(!scheduler.stop_prefill_at(id, 0));    // behind the fed tokens
+    CHECK(!scheduler.stop_prefill_at(id, 30));   // the end of the prompt is on_prompt's
+    CHECK(!scheduler.stop_prefill_at(9999, 10)); // no such sequence
+    CHECK(scheduler.stop_prefill_at(id, 11));
+
+    std::vector<int> ends;
+    int fed = 0;
+    while (fed < 30) {
+        auto item = scheduler.step();
+        CHECK(item.has_value());
+        if (!item) break;
+        fed += item->tokens;
+        ends.push_back(fed);
+        (void)scheduler.advance(*item, item->tokens);
+    }
+    // 8, then 3 to reach the requested 11, then full chunks again.
+    CHECK(ends.size() >= 3 && ends[0] == 8 && ends[1] == 11 && ends[2] == 19);
+    // A position already reached is refused.
+    CHECK(scheduler.find(id) == nullptr || !scheduler.stop_prefill_at(id, 5));
+}
+
 int main() {
     try {
         check_chunked_prefill_interleaves();
+    check_prefill_stops_exactly_at_a_requested_position();
         check_round_robin_alternates();
         check_admission_is_atomic();
         check_finish_reclaims_and_keeps_the_loop_valid();
