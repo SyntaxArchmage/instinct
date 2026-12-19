@@ -1361,7 +1361,8 @@ bool quantize_q8_rows(const float* x, int rows, int in_dim,
 // store rides along and a pass would cost more than the two dp4a it saves. Both
 // producers derive the same exact int8 sum and copy the same scale, so a batched
 // call and a one-token call stay bitwise.
-template <int Tokens, bool TwoLane = false, bool EvenBlocks = false>
+template <int Tokens, bool TwoLane = false, bool EvenBlocks = false,
+          int StaticInDim = 0>
 __global__ void __launch_bounds__(
     kThreadsPerBlock,
     Tokens == kTokensPerWarp
@@ -1386,8 +1387,11 @@ __global__ void __launch_bounds__(
         // widths drops that guard because every lane's block is in range.
         const WarpTile<1, Tokens> tile = warp_tile<1, Tokens>();
         if (tile.o >= out_dim) return;
-        const int units = in_dim / Q5_KBlock::kSize;
-        const int units32 = in_dim / kQ8BlockValues;
+        // A non-zero StaticInDim folds the deployed hidden width into the unit
+        // count, row bytes, activation row stride and min-term token stride.
+        const int width = StaticInDim != 0 ? StaticInDim : in_dim;
+        const int units = width / Q5_KBlock::kSize;
+        const int units32 = width / kQ8BlockValues;
         const std::size_t row_bytes =
             static_cast<std::size_t>(units) * Q5_KBlock::kBytes;
         const int lane = static_cast<int>(tile.lane);
@@ -1406,7 +1410,7 @@ __global__ void __launch_bounds__(
         const std::uint8_t* row_base =
             weight + static_cast<std::size_t>(tile.o) * row_bytes;
         const std::size_t act_base =
-            static_cast<std::size_t>(tile.first) * in_dim +
+            static_cast<std::size_t>(tile.first) * width +
             static_cast<std::size_t>(group) * 32 +
             static_cast<std::size_t>(16 * half);
         const std::size_t term_base =
@@ -1487,7 +1491,7 @@ __global__ void __launch_bounds__(
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
                 const int4 act = *reinterpret_cast<const int4*>(
-                    xq + act_off + static_cast<std::size_t>(t) * in_dim);
+                    xq + act_off + static_cast<std::size_t>(t) * width);
                 const float2 entry =
                     min_terms[term_off + static_cast<std::size_t>(t) * units32];
                 const float ascale = entry.x;
@@ -2118,11 +2122,27 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
         if constexpr (Tokens == 2 || Tokens == 4 ||
                       Tokens == kTokensPerWarp) {
             if ((in_dim / Q5_KBlock::kSize) % 2 == 0) {
-                launch_chain(true, kThreadsPerBlock,
-                    linear_q5k_dp4a_kernel<Tokens, true, true>,
-                    tile_grid<Tokens, 1>(tokens, out_dim),
-                    static_cast<const std::uint8_t*>(weight), xq, min_terms,
-                    out_dim, in_dim, epilogue, y);
+                if constexpr (Tokens == 2 || Tokens == 4) {
+                    if (in_dim == 6144) {
+                        launch_chain(true, kThreadsPerBlock,
+                            linear_q5k_dp4a_kernel<Tokens, true, true, 6144>,
+                            tile_grid<Tokens, 1>(tokens, out_dim),
+                            static_cast<const std::uint8_t*>(weight), xq,
+                            min_terms, out_dim, in_dim, epilogue, y);
+                    } else {
+                        launch_chain(true, kThreadsPerBlock,
+                            linear_q5k_dp4a_kernel<Tokens, true, true>,
+                            tile_grid<Tokens, 1>(tokens, out_dim),
+                            static_cast<const std::uint8_t*>(weight), xq,
+                            min_terms, out_dim, in_dim, epilogue, y);
+                    }
+                } else {
+                    launch_chain(true, kThreadsPerBlock,
+                        linear_q5k_dp4a_kernel<Tokens, true, true>,
+                        tile_grid<Tokens, 1>(tokens, out_dim),
+                        static_cast<const std::uint8_t*>(weight), xq, min_terms,
+                        out_dim, in_dim, epilogue, y);
+                }
             } else {
                 launch_chain(true, kThreadsPerBlock,
                     linear_q5k_dp4a_kernel<Tokens, true>,
