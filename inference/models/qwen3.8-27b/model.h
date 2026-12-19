@@ -126,6 +126,13 @@ public:
     // Returns false for a null/mis-sized destination or a failed source.
     bool clone_state(const ModelState& source, ModelState* destination) const;
 
+    // Host-offload surface shared with DeviceModel. The CPU model's state is
+    // already in host memory, so there is nothing to park.
+    struct HostImage {};
+    static void set_host_image_pool_limit(std::size_t) {}
+    bool offload_state(const ModelState&, HostImage*) const { return false; }
+    bool reload_state(const HostImage&, ModelState*) const { return false; }
+
     // Writes [seq, vocab_size] logits, one row per appended token. Used by
     // speculative verification; logits and all-position logits are exclusive.
     bool forward_all_logits(const std::int32_t* tokens, int seq, ModelState* state,

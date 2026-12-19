@@ -53,6 +53,30 @@ void check_full_file_is_parsed() {
           config.semantic_pin && config.persist);
 }
 
+void check_host_tier_is_parsed() {
+    const auto path = write_temp(
+        "kvcfg-host.json",
+        R"({"schema": "kv-cache-config.v1", "kv_tier": "host_offload",
+            "host_cache_tokens": 65536})");
+    KvCacheConfig config;
+    std::string error;
+    CHECK(load_kv_cache_config(path, &config, &error));
+    CHECK(config.kv_tier == instinct::runtime::KvTier::HostOffload);
+    CHECK(config.host_cache_tokens == 65536);
+}
+
+void check_bad_host_budget_is_rejected() {
+    for (const char* value : {"0", "-5", "1.5", "\"many\""}) {
+        const auto path = write_temp(
+            "kvcfg-hostbad.json",
+            std::string(R"({"schema": "kv-cache-config.v1", "host_cache_tokens": )") +
+                value + "}");
+        KvCacheConfig config;
+        std::string error;
+        CHECK(!load_kv_cache_config(path, &config, &error));
+    }
+}
+
 void check_unknown_key_is_rejected() {
     const auto path = write_temp(
         "kvcfg-typo.json",
@@ -87,6 +111,8 @@ void check_missing_file_is_rejected() {
 }  // namespace
 
 int main() {
+    check_host_tier_is_parsed();
+    check_bad_host_budget_is_rejected();
     check_minimal_file_uses_defaults();
     check_full_file_is_parsed();
     check_unknown_key_is_rejected();

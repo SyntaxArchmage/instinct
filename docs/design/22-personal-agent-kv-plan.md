@@ -95,6 +95,13 @@ Status: analysis
   - 测量（`session_replay.py`，4 session × 4 轮，共享前缀 2048 token，idle 0.25 缩放，cache 开）：默认配置均值 1.164 / 1.179 s；`shared_prefix_snapshot: true` 均值 0.705 / 0.707 s（降 39–40%）。第 2、3 个 session 的首轮从约 3.97 s 降到 0.25 s；第 1 个共享 session 首轮 4.01 s（默认 3.96 s），多出约 0.05 s 的快照开销。
   - 回归：默认配置、512 token 前缀，cache 开均值 0.457 s（之前 0.445–0.457 s），cache 关 1.458 s（之前 1.416–1.454 s），无回退。
   - 限制：快照预填同步执行，期间阻塞 executor 且不可取消；`/stats` 的 hit 与 reused_tokens 把快照命中也算进去，不区分。
+- **已实现：`kv_tier: host_offload`**。device 预算要淘汰的 `PrefillCache` 条目改为降级到主机 pinned 内存（KV 已用部分、GDN state、last hidden），命中时重建回显存；`host_cache_tokens` 为 host tier 的 token 预算。`DeviceModel::offload_state` / `reload_state`、`Session::offload` / `reload`、`PinnedBuffer`（含空闲块池）。CPU backend 不支持，server 直接拒绝。
+  - 正确性：`benchmark/harness/offload_parity.py`。device 预算约一个 prompt，7 个请求加 4 轮循环（共 19 个请求）强制降级与搬回，贪心生成 32 token 与 cache 关闭的参考 server 逐 token 比较，全部一致；并从 server log 确认确实发生了降级与搬回（18 次降级、15 次搬回）。命中请求的 prompt 耗时约 13 ms，参考为约 1850 ms。
+  - 搬回：平均 6.2–6.3 ms（约 290 MB，约 46 GB/s）。降级稳态约 2–3 ms，但冷启动（池为空，要新 pin）约 160–235 ms 每条目，因为 `cudaMallocHost` 只有 1.9 GB/s（实测 290 MiB 159 ms）。
+  - 目标场景（`session_replay.py`，6 session × 4 轮，共享前缀 2048 token，device 预算 4096 token，idle 0.25 缩放）：默认 4.386 s（每轮被淘汰后全量重算，不比 cache 关的 4.281 s 好）；`host_offload`（`host_cache_tokens` 65536）1.465 s，降 67%。第 1 轮 4.28–4.34 s（含冷启动 pin 成本，默认为 4.04 s），第 2 轮起每轮约 0.53 s。服务器退出时的 log 汇总：41 次降级共 6.6 s（均值 161 ms，几乎全是冷启动）、18 次搬回共 167 ms、parked 23 条目 / 54,272 token。
+  - 试过的无效改动：给新 pinned 块留 25% 增长余量并放宽复用容忍度，冷启动成本反而增加约 25%（降级总计 8.7 s），已撤回。原因：这个负载里净新增 parked 条目（41 次降级 − 18 次搬回 = 23）都必须新 pin，没有可复用的块。
+  - 回归：tier 关闭时的默认路径（512 前缀）cache 开均值 0.457 s，cache 关 1.445 s，与之前一致。
+  - 限制：同步降级与搬回都在请求路径上；`/stats` 未暴露 host tier 计数（`test_http.cpp` 与 Prometheus 对照脚本钉死了现有格式，改动牵连面大），目前只在 server 退出时往 stderr 打一行汇总；device 预算与 host 预算都按 token 计，不是字节。
 
 **M2：KV 持久化（覆盖关机场景）**
 - 会话 KV 与 GDN state 落盘，重启后恢复。

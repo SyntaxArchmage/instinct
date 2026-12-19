@@ -90,8 +90,19 @@ bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
             ok = ok && read_string(item, "kv_tier", &value, &message);
             if (ok && value == "f32") {
                 config.kv_tier = KvTier::F32;
+            } else if (ok && value == "host_offload") {
+                config.kv_tier = KvTier::HostOffload;
             } else if (ok) {
                 ok = fail(&message, "unknown kv_tier '" + value + "'");
+            }
+        } else if (name == "host_cache_tokens") {
+            if (!cJSON_IsNumber(item) || item->valuedouble < 1 ||
+                item->valuedouble > 4294967295.0 ||
+                item->valuedouble != static_cast<double>(
+                    static_cast<std::uint32_t>(item->valuedouble))) {
+                ok = ok && fail(&message, "host_cache_tokens must be a positive integer");
+            } else {
+                config.host_cache_tokens = static_cast<std::uint32_t>(item->valuedouble);
             }
         } else if (name == "shared_prefix_snapshot") {
             ok = ok && read_bool(item, "shared_prefix_snapshot",
@@ -117,12 +128,13 @@ bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
 std::string kv_cache_config_json(const KvCacheConfig& config) {
     const char* backend = config.backend == KvBackend::PagedRadix ? "paged_radix"
                                                                   : "contiguous_snapshot";
-    const char* tier = "f32";
+    const char* tier = config.kv_tier == KvTier::HostOffload ? "host_offload" : "f32";
     std::ostringstream out;
     out << "{\n"
         << "  \"schema\": \"" << kSchema << "\",\n"
         << "  \"backend\": \"" << backend << "\",\n"
         << "  \"kv_tier\": \"" << tier << "\",\n"
+        << "  \"host_cache_tokens\": " << config.host_cache_tokens << ",\n"
         << "  \"shared_prefix_snapshot\": " << (config.shared_prefix_snapshot ? "true" : "false") << ",\n"
         << "  \"pending_dedup\": " << (config.pending_dedup ? "true" : "false") << ",\n"
         << "  \"semantic_pin\": " << (config.semantic_pin ? "true" : "false") << ",\n"

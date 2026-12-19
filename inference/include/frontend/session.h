@@ -158,6 +158,45 @@ public:
         return true;
     }
 
+    // Parks a completed, ungenerated prompt's model state in host memory and
+    // drops the device state, so an idle cache entry stops holding VRAM. The
+    // session's logits and sampler window stay; only the model state moves.
+    // `image` is whatever ModelT::offload_state fills (ModelT::HostImage). On
+    // failure the session is unchanged. A parked session must be reload()ed
+    // before it is used as a source.
+    template <typename Image>
+    bool offload(Image* image, std::string* error = nullptr) {
+        if (!prompt_complete_ || !tokens_.empty() || pending_decode_ || finished_) {
+            return reject(error, "only a prefilled, ungenerated session can be offloaded");
+        }
+        try {
+            if (!model_.offload_state(state_, image)) {
+                return reject(error, "offload_state failed");
+            }
+            state_ = model_.new_state();
+        } catch (const std::exception& exception) {
+            if (error != nullptr) *error = exception.what();
+            return false;
+        }
+        return true;
+    }
+
+    // Rebuilds the device state from an image produced by offload(). The
+    // session must hold the empty state offload() left behind.
+    template <typename Image>
+    bool reload(const Image& image, std::string* error = nullptr) {
+        try {
+            if (!model_.reload_state(image, &state_)) {
+                state_ = model_.new_state();
+                return reject(error, "reload_state failed");
+            }
+        } catch (const std::exception& exception) {
+            if (error != nullptr) *error = exception.what();
+            return false;
+        }
+        return true;
+    }
+
     // True when this session's sampler is a plain greedy argmax, so a batched
     // driver can source the token from the device instead of host logits.
     bool greedy_sampling() const { return sampler_.greedy(); }
