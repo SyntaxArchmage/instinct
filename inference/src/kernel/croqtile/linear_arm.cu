@@ -1074,8 +1074,12 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
         return cuda::Status::Error;
     }
 
-    f16* act =
-        activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
+    // A partial chunk's caller-owned f16 tile may hold only its seq rows, so
+    // only the full tile consumes it; a partial chunk stages the padded
+    // 128-row activation once from the prepared q8 handle (or x when none).
+    const cuda::F16Activation* tile =
+        seq == kSplitSeq ? prepared_f16 : nullptr;
+    f16* act = activation_tile_or_stage(x, seq, in_dim, true, prepared, tile);
 
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 grid(out_blocks, 1, kSplits);
@@ -1666,15 +1670,16 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
         return cuda::Status::Error;
     }
     // The fused route is the plan's GDN wqkv/z pair: Q4_0 weights, 10240x5120
-    // and 6144x5120 at the 128-token tile, where both rows run the bounded
-    // 2-way split with f16 partials. Anything else stays with the caller's two
-    // calls.
+    // and 6144x5120 at the 128-token tile or any 32-multiple partial prefill
+    // chunk up to it, where both rows run the bounded 2-way split with f16
+    // partials over a padded 128-row activation. Anything else stays with the
+    // caller's two calls.
     if (type0 != instinct::kernel::kTypeQ4_0 ||
         type1 != instinct::kernel::kTypeQ4_0) {
         return cuda::Status::Unsupported;
     }
-    if (seq != kSplitSeq || in_dim != 5120 || out_dim0 != 10240 ||
-        out_dim1 != 6144) {
+    if (seq <= 0 || seq > kSplitSeq || seq % 32 != 0 || in_dim != 5120 ||
+        out_dim0 != 10240 || out_dim1 != 6144) {
         return cuda::Status::Unsupported;
     }
     if (!wgmma_device()) return cuda::Status::Unsupported;

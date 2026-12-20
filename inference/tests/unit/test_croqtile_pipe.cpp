@@ -593,17 +593,19 @@ void check_launch_contracts() {
     // The arm's launch guard is what makes the removed copy bounds constant:
     // the single-row split route counts splits only for out_dim % 64 == 0, the
     // gate/up route pins its 17408 row at 32-multiple prefill chunks up to the
-    // 128-token tile, and the GDN wqkv/z pair pins its exact 10240+6144 rows.
+    // 128-token tile, and the GDN wqkv/z pair pins its exact 10240+6144 rows
+    // at the same 32-multiple partial chunks up to the 128-token tile.
     const std::string arm_source = read_file(INSTINCT_CROQTILE_ARM_SOURCE);
     CHECK(arm_source.find("out_dim % 64 == 0 && (out_blocks < "
                           "kSplitBlockLimit || wide_split)") !=
           std::string::npos);
-    CHECK(arm_source.find("seq <= 0 || seq > kSplitSeq || seq % 32 != 0 || "
-                          "in_dim != 5120 ||") != std::string::npos);
+    CHECK(count_occurrences(arm_source,
+                            "seq <= 0 || seq > kSplitSeq || seq % 32 != 0 ||") ==
+          2);
+    CHECK(arm_source.find("in_dim != 5120 ||") != std::string::npos);
     CHECK(arm_source.find("out_dim != 17408) {") != std::string::npos);
-    CHECK(arm_source.find("seq != kSplitSeq || in_dim != 5120 || out_dim0 != "
-                          "10240 ||") != std::string::npos);
-    CHECK(arm_source.find("out_dim1 != 6144) {") != std::string::npos);
+    CHECK(arm_source.find("out_dim0 != 10240 || out_dim1 != 6144) {") !=
+          std::string::npos);
 }
 
 // The f16 arm differs from the Q4_0 pipelines: its 48 KB stage arena exceeds
