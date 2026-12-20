@@ -4,9 +4,18 @@
 // sum is stored into a shared f16 tile (choreo lowers `mma.store` to its
 // f32->f16 stmatrix form), so the global partials are half the f32 kernel's
 // bytes; the bound keeps the 544-block launch in one wave at 168 registers.
-// Pipelined: two 128-K stages of qs
-// bytes and activations are copied asynchronously, so the next stage overlaps
-// the current dequant + WGMMA.
+// Pipelined: qs bytes and activations are copied asynchronously, so the next
+// stage overlaps the current dequant + WGMMA.
+//
+// Post-generation repair (paired 16-byte wq copy): consecutive 72-byte stages
+// are copied as one contiguous 144-byte row pair into a two-slot 64x144 pair
+// ring (row stride 144, 26624 B shared with the two 4 KB activation slots)
+// with nine 16-byte CACHEALWAYS_ZFILL cp.async atoms per row (576 atoms, five
+// 128-thread passes); the prologue loads pair 0 then activation 0, each chunk
+// issues activation c+1 and at c % 4 == 0 pair c/4 + 1 before the fence and
+// wait<1>, and compute reads pair (s/2) % 2 at row stride 144 with byte offset
+// (s%2)*72 + (c%2)*36. Dequant and WGMMA order are unchanged, so the f16
+// partials stay bitwise. Reapply after regeneration.
 // Each block_k owns exactly cdiv(cdiv(K, TILE_K), SPLIT) K tiles, i.e. whole
 // 128-K pairs, and iterates only that pair range; the activation copy uses the
 // full [N, K] stride through an explicit tile index rather than a narrowed

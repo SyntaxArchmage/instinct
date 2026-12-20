@@ -1,6 +1,6 @@
 // Generated artifact by CroqTile (choreo 1.0.8.pre-beta) -- do not edit.
 // CroqTile: Apache-2.0 with CHOREO exceptions; CUTLASS: BSD-3-Clause.
-// Source: q4_0_wgmma_5120_split2_b3_f16p_pipe_n32.co (sha256 7d9e3d2a6d9f570c855b25c1294b567bd65dd232d85a32b1b8928113d26a5e6d)
+// Source: q4_0_wgmma_5120_split2_b3_f16p_pipe_n32.co (sha256 0ee47c9a58f29a3099aca0f75566905344c9c0299b989ffc9d536da316cd8802)
 // Command: choreo -es -t cute -arch=sm_90a q4_0_wgmma_5120_split2_b3_f16p_pipe_n32.co -o generated/q4_0_wgmma_5120_split2_b3_f16p_pipe_n32.cu
 // Post-generation repair: choreo 1.0.8.pre-beta emits future_ring<6> sized and
 // initialized for one 32-thread group (threadIdx.x <= 1, 8+127 dynamic shared
@@ -37,10 +37,11 @@
 // Post-generation repair (stage-sourced scale): the emitted dequant reads each
 // 32-value block's f16 scale from the global wd view (six sites, one per
 // fragment apply). The same 18-byte block is already copied into wq_s by the
-// cp.async stage (2 B scale + 16 B qs), so the repair reads the scale at the
-// head of the staged block the qs byte next to it uses: stage*5120 + i*80 +
-// (j/32)*18, +36 for the second half. Same bits and same multiply order, so
-// the f16 partials stay bitwise. Reapply after regeneration.
+// cp.async pair stage (2 B scale + 16 B qs), so the repair reads the scale at
+// the head of the staged block the qs byte next to it uses: pair slot
+// ((s/2)%2)*9216 + i*144 + (s%2)*72 + (j/32)*18, +36 for the second half.
+// Same bits and same multiply order, so the f16 partials stay bitwise.
+// Reapply after regeneration.
 // Post-generation repair (constant-true copies): the arm launches this artifact
 // only where out_dim % 64 == 0 (linear_arm counts splits only for such rows;
 // linear_gate_up pins 17408), only at the 32-token partial tile (N is 32
@@ -77,41 +78,43 @@
 // per-value int select, int-to-float and f16 multiply. Each product is the
 // same single f16 rounding of an exact product, so the partials stay bitwise.
 // Reapply after regeneration.
-// Post-generation repair (two-slot activation prefetch): the pipelined body is
-// rewritten by hand. Chunk c (16 KB activation) lives in activation slot c % 2
-// and stage s (5120 B padded wq) in wq slot s % 3, with one cp.async group per
-// step and one chunk of activation lookahead, so choreo futures and the
-// future_ring init are dropped for this artifact. Static smem is 23552 B (two
-// 4 KB activation slots plus three padded wq slots) and the dequant and WGMMA
-// arithmetic are unchanged, so the f16 partials stay bitwise. Reapply after
-// regeneration.
+// Post-generation repair (paired 16-byte wq copy): consecutive 72-byte weight
+// stages are paired (pair p holds stages 2p and 2p+1, one contiguous
+// 144-byte, 16-byte-aligned row interval at (base + 2p) * 72) and copied with
+// nine 16-byte CACHEALWAYS_ZFILL cp.async atoms per row (576 atoms, five
+// 128-thread passes) into two 64x144 pair slots (row stride 144, 9216 B per
+// slot). The pipelined body is rewritten by hand: chunk c (one 64-K activation
+// tile, 4 KB) lives in activation slot c % 2 and stage s reads pair slot
+// (s/2) % 2 at row stride 144 with byte offset (s%2)*72 + (c%2)*36; the
+// prologue loads pair 0 then activation 0, and each chunk issues activation
+// c + 1 and, at c % 4 == 0, pair c/4 + 1 before cp_async_fence/wait<1>.
+// Static smem is 26624 B (two 4 KB activation slots plus two 9,216 B pair
+// slots); dequant and WGMMA arithmetic are unchanged, so the f16 partials
+// stay bitwise. Reapply after regeneration.
 // Post-generation repair (programmatic dependent launch): chain_wait() is
 // inserted before the first global access and chain_trigger() after the last
 // global write, so the default-stream gate/up launch can be chained and let its
 // successor start while this grid drains a partial final wave. Both are no-ops
 // on an unchained launch, so the three plain launch sites are unaffected.
 // Reapply after regeneration.
-// Post-generation repair (coalesced wq stage copy): the emitted copy gave one
-// thread a whole 72-byte row as nine 8-byte atoms through tiled_copy's
-// threadIdx % 64 slice, so a warp instruction touched 32 rows 2880 bytes apart
-// and every lane landed in its own sector. The stage is rewritten as a
-// cooperative mapping over the tile's 576 atom slots (slot = pass * 128 +
-// threadIdx.x, row = slot / 9, atom = slot % 9, five passes), so nine
-// consecutive lanes cover one row and a warp covers three rows in nine sectors
-// instead of 32. Atoms stay 8 bytes, and every row start stays 8-byte aligned
-// (gmem row stride 2880 and stage offset 72, shared slot stride 5120 and padded
-// row 80), so the f16 partials stay bitwise. Reapply after regeneration.
-// Post-generation repair (bank-conflict row padding): the wq stage rows are
-// padded from 72 to 80 bytes (slots 4608 -> 5120 B) so the dequant's 16-bit qs
-// loads and the 8-byte cp.async stage copies spread across disjoint shared
-// banks, and the f16 output tile uses a 40-f16 (80 B) row stride so the
-// stmatrix epilogue loses its 32-way bank conflict (5,120 B at anon_18 + 0,
-// reusing the activation arena). The local store_fragment_d_stmatrix_f32_f16_
-// strided_n32 helper matches choreo's f32->f16 stmatrix math with the padded
-// stride, and the manual row-major store reads the logical [64, 32] layout
-// from the 40-stride tile to the global [split, row, 32] layout.
-// Global layout, dequant values and arithmetic are untouched, so the f16
-// partials stay bitwise. Reapply after regeneration.
+// Post-generation repair (coalesced pair copy): the emitted copy gave one
+// thread a whole row through tiled_copy's threadIdx slice, so a warp
+// instruction touched strided rows and every lane landed in its own sector.
+// The pair copy is a cooperative mapping over the 64x144 tile's 576 atom slots
+// (slot = pass * 128 + threadIdx.x, row = slot / 9, atom = slot % 9, five
+// passes), so nine consecutive lanes cover one row and a warp covers three
+// whole rows. Atoms are 16 bytes, and every row start stays 16-byte aligned
+// (gmem row stride 2880 and pair offset 144*p, shared pair slot stride 9216
+// and row 144), so the f16 partials stay bitwise. Reapply after regeneration.
+// Post-generation repair (output tile row padding): the f16 output tile uses a
+// 40-f16 (80 B) row stride so the stmatrix epilogue loses its 32-way bank
+// conflict (5,120 B at anon_18 + 0, reusing the activation arena). The local
+// store_fragment_d_stmatrix_f32_f16_strided_n32 helper matches choreo's
+// f32->f16 stmatrix math with the padded stride, and the manual row-major
+// store reads the logical [64, 32] layout from the 40-stride tile to the
+// global [split, row, 32] layout. The weight pair rows keep the contiguous
+// 144-byte stride (no padding). Global layout, dequant values and arithmetic
+// are untouched, so the f16 partials stay bitwise. Reapply after regeneration.
 // linear_arm.cu includes this file and owns the launch.
 
 
@@ -241,9 +244,10 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     output = output2;
   }
   { // parallel-by: q4_0_wgmma_5120_split2_b3_f16p_pipe_n32.co:42.12
-  // Chunk c (one 64-K activation tile, 4 KB) lives in slot c % 2 and stage s
-  // (two chunks, one 5120 B padded wq slot) in slot s % 3: 2 x 4096 + 3 x 5120 B.
-  __shared__ alignas(1024) unsigned char anon_18[23552];
+  // Chunk c (one 64-K activation tile, 4 KB) lives in slot c % 2 and weight
+  // pair p (stages 2p and 2p+1, one 64 x 144 pair tile) in slot p % 2:
+  // 2 x 4096 + 2 x 9216 = 26624 B.
+  __shared__ alignas(1024) unsigned char anon_18[26624];
   unsigned char* wq_s = (unsigned char*)(anon_18 + 8192);
   float acc[16];
   float __frag_init_val0 = 0.000000f;
@@ -254,26 +258,24 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
     constexpr int kChunks = 2 * kStages;
     const int base = blockIdx.z * kStages;
     auto rhs_slot = [&](int c) -> f16* { return (f16*)(anon_18 + (c % 2) * 4096); };
-    // stage s: 64 rows x 72 packed bytes into wq slot s % 3.
-    // Post-generation repair (coalesced wq stage copy): consecutive lanes map
-    // onto consecutive atom slots instead of one lane per row, so a warp covers
-    // three whole rows. Only whole rows exist here (the 5120 route pins out_dim
-    // to a multiple of 64), so no atom is ever partial. See the header entry.
-    auto load_wq = [&](int s) {
-      constexpr int kAtomsPerRow = 72 / 8;   // nine 8-byte atoms fill one row
+    // pair p: 64 rows x 144 packed bytes (two 72-byte stages) into wq pair slot p % 2.
+    constexpr int kWqPairRow = 144;
+    constexpr int kWqPairBytes = 64 * kWqPairRow;
+    auto load_wq_pair = [&](int p) {
+      constexpr int kAtomsPerRow = 144 / 16;  // nine 16-byte atoms fill one row
       constexpr int kSlots = 64 * kAtomsPerRow;
-      constexpr int kThreads = 128;          // this block's fixed width
+      constexpr int kThreads = 128;
       constexpr int kPasses = (kSlots + kThreads - 1) / kThreads;
-      const unsigned char* gsrc = (unsigned char*)wq + (blockIdx.x * 184320 + (base + s) * 72);
-      unsigned char* sdst = wq_s + (s % 3) * 5120;
+      const unsigned char* gsrc = (unsigned char*)wq + (blockIdx.x * 184320 + (base + 2 * p) * 72);
+      unsigned char* sdst = wq_s + (p % 2) * kWqPairBytes;
       for (int pass = 0; pass < kPasses; ++pass) {
         const int slot = pass * kThreads + static_cast<int>(threadIdx.x);
         if (slot < kSlots) {
           const int row = slot / kAtomsPerRow;
           const int atom = slot - row * kAtomsPerRow;
-          cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint64_t, cute::uint64_t>::copy(
-              *reinterpret_cast<const cute::uint64_t*>(gsrc + row * 2880 + atom * 8),
-              *reinterpret_cast<cute::uint64_t*>(sdst + row * 80 + atom * 8),
+          cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint128_t, cute::uint128_t>::copy(
+              *reinterpret_cast<const cute::uint128_t*>(gsrc + row * 2880 + atom * 16),
+              *reinterpret_cast<cute::uint128_t*>(sdst + row * kWqPairRow + atom * 16),
               true);
         }
       }
@@ -301,11 +303,11 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
         for (int __r = 0; __r < 32; __r += 2) {
           __frag_iv_i = ((threadIdx.x % 128) / 32 * 16 + ((__r) % 4) / 2 * 8 + (threadIdx.x % 128) % 32 / 4);
           __frag_iv_j = ((__r) / 4 * 8 + (threadIdx.x % 128) % 32 % 4 * 2 + (__r) % 2);
-          const unsigned __qs = (unsigned)*((const unsigned short*)(wq_s + (s % 3) * 5120 + (__frag_iv_i * 80) + (off + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1))));
+          const unsigned __qs = (unsigned)*((const unsigned short*)(wq_s + ((s / 2) % 2) * kWqPairBytes + (__frag_iv_i * kWqPairRow) + (((s % 2) * 72 + off) + __frag_iv_j / 32 * 18 + 2 + (__frag_iv_j % 32 % 16 & ~1))));
           const unsigned __v = ((__frag_iv_j % 32 < 16) ? __qs : (__qs >> 4)) & 0x0F0Fu;
           const __half2 __p = __halves2half2(__ushort_as_half((unsigned short)((__v & 0xFu) | 0x6400u)), __ushort_as_half((unsigned short)(((__v >> 8) & 0xFu) | 0x6400u)));
           const __half2 __bias = __halves2half2(__ushort_as_half((unsigned short)0x6408u), __ushort_as_half((unsigned short)0x6408u));
-          const f16 __s = *((f16*)(wq_s + (s % 3) * 5120 + (__frag_iv_i * 80) + (off + __frag_iv_j / 32 * 18)));
+          const f16 __s = *((f16*)(wq_s + ((s / 2) % 2) * kWqPairBytes + (__frag_iv_i * kWqPairRow) + (((s % 2) * 72 + off) + __frag_iv_j / 32 * 18)));
           const __half2 __w = __hmul2(__hsub2(__p, __bias), __halves2half2(__s, __s));
           lhs[__r] = __low2half(__w);
           lhs[__r + 1] = __high2half(__w);
@@ -323,20 +325,16 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_5120_split2
       warpgroup_wait<0>();
       warpgroup_fence_operand(acc);
     };
-    // Prologue: two cp.async groups: wq stage 0; activation 0 + wq stage 1.
-    // Each step waits with one group in flight, so chunk c's activation and
-    // wq stage are complete before compute(c).
-    load_wq(0);
+    // Prologue: pair 0, then activation 0. Each chunk issues the next
+    // activation and, at each pair start, the next weight pair; wait<1>
+    // leaves the new group in flight and completes the prior ones.
+    load_wq_pair(0);
     cute::cp_async_fence();
     load_act(0);
-    load_wq(1);
     cute::cp_async_fence();
     for (int c = 0; c < kChunks; ++c) {
-      // activation slot (c + 1) % 2 was last read by chunk c - 1, finished
-      // before the barrier closing step c - 1; wq stage c / 2 + 2 reuses the
-      // slot of stage c / 2 - 1, which the same argument covers.
       if (c + 1 < kChunks) load_act(c + 1);
-      if (c % 2 == 0 && c / 2 + 2 < kStages) load_wq(c / 2 + 2);
+      if (c % 4 == 0 && c / 4 + 1 < kStages / 2) load_wq_pair(c / 4 + 1);
       cute::cp_async_fence();
       cute::cp_async_wait<1>();
       __syncthreads();
