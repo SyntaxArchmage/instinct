@@ -2792,7 +2792,7 @@ __global__ void __launch_bounds__(kQ4TileWarps * 32, MinBlocks)
     const int narrow_blocks = 2 * narrow_out;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int warps = static_cast<int>(blockDim.x) >> 5;
+    constexpr int warps = kQ4TileWarps;
     const int rows_per_block = warps * kRows;
     const int wide_blocks = (wide_out + rows_per_block - 1) / rows_per_block;
     const int second_blocks =
