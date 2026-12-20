@@ -141,12 +141,15 @@ instinct::kernel::cuda::Status attention_core(
 // (grid 342 blocks x 3 warps) that share each K/V load across three q-heads.
 // The deep 32K decode had the same 768-warp underfill at 64 splits (streaming
 // the cache at ~1.1 TB/s where the b8 row reaches ~1.85 TB/s), and the previous
-// 32 -> 64 step at b1 depth bought +54% (326.7 -> 211.6 us at 32K).
+// 32 -> 64 step at b1 depth bought +54% (326.7 -> 211.6 us at 32K). Shallow
+// decode depths below 64 keys use eight splits so each warp's key chain is
+// halved, while depths 64..255 keep the four-split rung.
 constexpr int kMaxDecodeSplits = 128;
 constexpr int decode_splits(int total) {
     if (total >= 4096) return kMaxDecodeSplits;
     if (total >= 1024) return 64;
     if (total >= 256) return 8;
+    if (total < 64) return 8;
     return 4;
 }
 
