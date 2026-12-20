@@ -13,11 +13,11 @@ namespace instinct::kernel::croqtile {
 // replaces the Q4_0 activation quantize + stage with the arm's f16 tile; other
 // dtypes and dead handles stage as usual. Partial seq 32 chunks of the Q4_0
 // 17408x5120 down row, the Q4_1 17408x5120 down row, the wide 5120 split-2
-// rows (attention wq, GDN z/wqkv and MLP gate/up) and the Q5_K 6144x5120
-// ssm_out row run unpadded 32-token WGMMA tiles and combine with a 32-token
-// partial stride; wider partial chunks and the full tile pad to 128 tokens.
-// Returns Unsupported for dtypes, shapes or devices the arm does not cover, so
-// the plan falls back to Default.
+// rows (attention wq, GDN z/wqkv and MLP gate/up), the attention wo 6144x5120
+// row and the Q5_K 6144x5120 ssm_out row run unpadded 32-token WGMMA tiles and
+// combine with a 32-token partial stride; wider partial chunks and the full
+// tile pad to 128 tokens. Returns Unsupported for dtypes, shapes or devices the
+// arm does not cover, so the plan falls back to Default.
 cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                         int seq, int out_dim, int in_dim,
                         cuda::EpilogueArgs epilogue, float* y,
