@@ -26,6 +26,7 @@
 #include "generated/q4_0_wgmma_5120_split2.cu"
 #include "generated/q4_0_wgmma_5120_split2_b3.cu"
 #include "generated/q4_0_wgmma_5120_split2_b3_f16p_pipe.cu"
+#include "generated/q4_0_wgmma_5120_split2_b3_f16p_pipe_n32.cu"
 #include "generated/q4_0_wgmma_5120_split2_pipe.cu"
 #include "generated/q4_0_wgmma_5120_split4.cu"
 #include "generated/q4_0_wgmma_5120_split4_pipe.cu"
@@ -1497,9 +1498,11 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
         return cuda::Status::Error;
     }
     // The fused route is the plan's gate/up shape: Q4_0 weights, 17408x5120
-    // at the 128-token tile or any 32-multiple partial prefill chunk, where
-    // both rows run the bounded 2-way split over the padded 128-row activation
-    // and the paired combine reads only the first seq token tiles. Anything
+    // at the 128-token tile or any 32-multiple partial prefill chunk. The
+    // 32-token partial chunk runs its dedicated N=32 WGMMA artifact over the
+    // 32 staged activation rows; wider partial chunks and the full tile keep
+    // the N=128 artifact over the padded 128-row activation, and the paired
+    // combine reads only the first seq token tiles in both cases. Anything
     // else stays with the caller's two calls.
     if (gate_type != instinct::kernel::kTypeQ4_0 ||
         up_type != instinct::kernel::kTypeQ4_0) {
@@ -1542,9 +1545,17 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     // what each single-matrix launch passes. The single-row path would stage
     // the same tile twice and would read f32 partials; both sets here are f16,
     // so the kernels write half the bytes and the combine reads half.
-    const cuda::F16Activation* tile = seq == kSplitSeq ? prepared_f16 : nullptr;
-    f16* act =
-        activation_tile_or_stage(x, seq, in_dim, true, prepared, tile);
+    f16* act;
+    if (seq == 32) {
+        // The 32-token WGMMA tile consumes the unpadded activation rows; stage
+        // them once from the prepared q8 handle (or x) into workspace.act.
+        stage_activation(x, seq, in_dim, false, prepared);
+        act = static_cast<f16*>(workspace.act);
+    } else {
+        const cuda::F16Activation* tile =
+            seq == kSplitSeq ? prepared_f16 : nullptr;
+        act = activation_tile_or_stage(x, seq, in_dim, true, prepared, tile);
+    }
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 sgrid(out_blocks, 2, kSplits);
     auto* gate_wq =
@@ -1558,12 +1569,24 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     // lets the next kernel start into that drain; the artifact's chain_wait
     // keeps the result exact (it still blocks until every prerequisite grid has
     // flushed) and its chain_trigger only decides when the successor may begin.
-    cuda::launch_chain(
-        true, dim3(128), __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe,
-        sgrid, gate_wq, gate_wd, act,
-        static_cast<__half*>(workspace.partials), static_cast<unsigned>(in_dim),
-        static_cast<unsigned>(out_dim), static_cast<unsigned>(kSplitSeq), up_wq,
-        static_cast<__half*>(workspace.partials_up));
+    if (seq == 32) {
+        cuda::launch_chain(
+            true, dim3(128),
+            __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe_n32, sgrid,
+            gate_wq, gate_wd, act, static_cast<__half*>(workspace.partials),
+            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+            static_cast<unsigned>(32), up_wq,
+            static_cast<__half*>(workspace.partials_up));
+    } else {
+        cuda::launch_chain(
+            true, dim3(128), __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe,
+            sgrid, gate_wq, gate_wd, act,
+            static_cast<__half*>(workspace.partials),
+            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+            static_cast<unsigned>(kSplitSeq), up_wq,
+            static_cast<__half*>(workspace.partials_up));
+    }
+    const int partial_stride = seq == 32 ? 32 : kSplitSeq;
     const dim3 tgrid(seq / 32, out_dim / 32);
     // The f32 up store is dropped only when the caller resolved that the down
     // row will consume the f16 tile instead (skip_up); the handle has to be
@@ -1575,7 +1598,7 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
         static_cast<const __half*>(workspace.partials_up), gate_y,
         skip_f32_up ? nullptr : up_y,
         swiglu != nullptr ? static_cast<__half*>(workspace.act_swiglu) : nullptr,
-        out_dim, kSplitSeq, kSplits, seq < kSplitSeq);
+        out_dim, partial_stride, kSplits, seq < kSplitSeq);
     const cuda::Status status = cuda::finish_launch();
     if (status == cuda::Status::Ok && swiglu != nullptr) {
         // The f16 tile is live for the next linear_residual on this thread; a
