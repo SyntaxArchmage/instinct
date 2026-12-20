@@ -1107,16 +1107,19 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
 // route requires a full 32-row block grid, so every active lane owns a valid
 // (row, token) value in both passes.
 template <int Tokens, int UnitUnroll = 2, bool WalkRowPointers = false,
-          int StaticInDim = 0>
+          int StaticInDim = 0, int StaticOutDim = 0>
 __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
     const std::uint8_t* __restrict__ gate_weight,
     const std::uint8_t* __restrict__ up_weight, const int8_t* __restrict__ xq,
-    const float* __restrict__ xscale, int out_dim, int in_dim,
+    const float* __restrict__ xscale, int out_dim_arg, int in_dim,
     float* __restrict__ gate_y, float* __restrict__ up_y,
     int8_t* __restrict__ q8_out, float* __restrict__ q8_scales_out) {
     constexpr int kTokens = Tokens;
+    const int out_dim = StaticOutDim != 0 ? StaticOutDim : out_dim_arg;
     constexpr int kRows = kRowsPerWarp;
     constexpr int kBlockRows = (kThreadsPerBlock / 32) * kRows;
+    constexpr bool kFullOut =
+        StaticOutDim != 0 && (StaticOutDim % kBlockRows == 0);
     static_assert(kBlockRows == kQ8BlockValues,
                   "a block's output rows form one q8 quantization block");
     const WarpTile<kRows, kTokens> tile = warp_tile<kRows, kTokens>();
@@ -1130,8 +1133,9 @@ __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
     std::size_t row_offset[kRows];
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
-        row_offset[r] =
-            static_cast<std::size_t>(min(r, out_dim - 1 - tile.o)) * row_bytes;
+        row_offset[r] = kFullOut
+            ? static_cast<std::size_t>(r) * row_bytes
+            : static_cast<std::size_t>(min(r, out_dim - 1 - tile.o)) * row_bytes;
     }
     const auto accumulate_weight = [&](const std::uint8_t* weight,
                                        float (&sums)[kRows][kTokens]) {
@@ -1242,7 +1246,7 @@ __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
             if (value_active) {
                 const float gate_total = gate_value;
                 const int row = tile.o + local_row;
-                if (row < out_dim) {
+                if (kFullOut || row < out_dim) {
                     const std::size_t index =
                         static_cast<std::size_t>(tile.first + token_in_tile) *
                             out_dim +
@@ -1305,7 +1309,7 @@ __device__ __forceinline__ void linear_q4_dp4a_gate_up_sequential_body(
     }
 }
 
-template <int StaticInDim = 0>
+template <int StaticInDim = 0, int StaticOutDim = 0>
 __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     linear_q4_dp4a_gate_up_full8_kernel(
         const std::uint8_t* __restrict__ gate_weight,
@@ -1316,7 +1320,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
         float* __restrict__ q8_scales_out) {
     chain_wait();
     linear_q4_dp4a_gate_up_sequential_body<kTokensPerWarp, 2, true,
-                                            StaticInDim>(
+                                            StaticInDim, StaticOutDim>(
         gate_weight, up_weight, xq, xscale, out_dim, in_dim, gate_y, up_y,
         q8_out, q8_scales_out);
     chain_trigger();
@@ -2288,7 +2292,14 @@ void launch_q4_dp4a_gate_up_full8(const void* gate_weight, const void* up_weight
                                   int out_dim, int in_dim, float* gate_y,
                                   float* up_y, int8_t* q8_out,
                                   float* q8_scales_out) {
-    if (in_dim == 5120) {
+    if (in_dim == 5120 && out_dim == 17408) {
+        launch_chain(true, kThreadsPerBlock,
+            linear_q4_dp4a_gate_up_full8_kernel<5120, 17408>,
+            tile_grid<kTokensPerWarp, kRowsPerWarp>(kTokensPerWarp, out_dim),
+            static_cast<const std::uint8_t*>(gate_weight),
+            static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim,
+            in_dim, gate_y, up_y, q8_out, q8_scales_out);
+    } else if (in_dim == 5120) {
         launch_chain(true, kThreadsPerBlock,
             linear_q4_dp4a_gate_up_full8_kernel<5120>,
             tile_grid<kTokensPerWarp, kRowsPerWarp>(kTokensPerWarp, out_dim),
