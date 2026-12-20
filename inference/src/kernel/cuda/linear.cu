@@ -2775,7 +2775,7 @@ void launch_q4_pair_narrow_pair_width(
     float* second_y, float* sigmoid_y, float* softplus_y) {
     switch (seq) {
         case 2:
-            launch_q4_pair_narrow_pair_tile<2>(
+            launch_q4_pair_narrow_pair_tile<2, kPairTileRows, 7>(
                 wide_weight, second_weight, sigmoid_weight, softplus_weight, x,
                 xq, xscale, wide_out, second_out, narrow_out, in_dim,
                 softplus_args, wide_y, second_y, sigmoid_y, softplus_y);
@@ -2786,14 +2786,15 @@ void launch_q4_pair_narrow_pair_width(
                 xq, xscale, wide_out, second_out, narrow_out, in_dim,
                 softplus_args, wide_y, second_y, sigmoid_y, softplus_y);
             break;
-        case 8:
-            launch_q4_pair_narrow_pair_tile<8, 3, kBlocksPerSmWidePairTile>(
+        case 4:
+        default:
+            launch_q4_pair_narrow_pair_tile<4, kPairTileRows, 7>(
                 wide_weight, second_weight, sigmoid_weight, softplus_weight, x,
                 xq, xscale, wide_out, second_out, narrow_out, in_dim,
                 softplus_args, wide_y, second_y, sigmoid_y, softplus_y);
             break;
-        default:
-            launch_q4_pair_narrow_pair_tile<4>(
+        case 8:
+            launch_q4_pair_narrow_pair_tile<8, 3, 4>(
                 wide_weight, second_weight, sigmoid_weight, softplus_weight, x,
                 xq, xscale, wide_out, second_out, narrow_out, in_dim,
                 softplus_args, wide_y, second_y, sigmoid_y, softplus_y);
