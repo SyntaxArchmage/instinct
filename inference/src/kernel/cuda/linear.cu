@@ -529,12 +529,16 @@ __device__ __forceinline__ void dp4a_decode_row(
 // or unsigned plus the block's (d, m) for Q4_1 (w = d * q + m, so the tile adds
 // m * sum(a), the same int8 activation summed against ones).
 template <typename Unit, int Tokens, int Rows, int UnitUnroll = 2,
-          bool WalkRowPointers = false, int StaticInDim = 0>
+          bool WalkRowPointers = false, int StaticInDim = 0,
+          int StaticOutDim = 0>
 __device__ __forceinline__ void dp4a_tile_generic_tile(
     const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
-    const float* __restrict__ xscale, int out_dim, int in_dim,
+    const float* __restrict__ xscale, int out_dim_arg, int in_dim,
     EpilogueArgs epilogue, float* __restrict__ y,
     const WarpTile<Rows, Tokens>& tile) {
+    // A non-zero StaticOutDim folds the deployed output width into the row
+    // clamps, early return and store guard while keeping the signature intact.
+    const int out_dim = StaticOutDim != 0 ? StaticOutDim : out_dim_arg;
     if (tile.o >= out_dim) return;
     constexpr int kUnits = unit_units_per_warp<Unit>();
     // A non-zero StaticInDim folds the hidden width into the unit count, row
@@ -722,20 +726,22 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
 }
 
 template <typename Unit, int Tokens, int Rows, int UnitUnroll = 2,
-          bool WalkRowPointers = false, int StaticInDim = 0>
+          bool WalkRowPointers = false, int StaticInDim = 0,
+          int StaticOutDim = 0>
 __device__ __forceinline__ void dp4a_tile_generic(
     const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
     const float* __restrict__ xscale, int out_dim, int in_dim,
     EpilogueArgs epilogue, float* __restrict__ y) {
     constexpr int kLanes = unit_lanes_per_unit<Unit>();
     dp4a_tile_generic_tile<Unit, Tokens, Rows, UnitUnroll, WalkRowPointers,
-                           StaticInDim>(
+                           StaticInDim, StaticOutDim>(
         weight, xq, xscale, out_dim, in_dim, epilogue, y,
         warp_tile<Rows, Tokens, kLanes>());
 }
 
 template <typename Unit, int Tokens, int Rows, int UnitUnroll = 2,
-          bool WalkRowPointers = false, int StaticInDim = 0>
+          bool WalkRowPointers = false, int StaticInDim = 0,
+          int StaticOutDim = 0>
 __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weight,
                                           const int8_t* __restrict__ xq,
                                           const float* __restrict__ xscale,
@@ -745,7 +751,7 @@ __device__ __forceinline__ void dp4a_tile(const std::uint8_t* __restrict__ weigh
         dp4a_decode_row<Unit>(weight, xq, xscale, out_dim, in_dim, epilogue, y);
     } else {
         dp4a_tile_generic<Unit, Tokens, Rows, UnitUnroll, WalkRowPointers,
-                          StaticInDim>(
+                          StaticInDim, StaticOutDim>(
             weight, xq, xscale, out_dim, in_dim, epilogue, y);
     }
 }
@@ -762,7 +768,7 @@ template <typename Unit, int Tokens, int Rows,
                                  : kBlocksPerSmDecode)
                           : kBlocksPerSmRows)),
           int UnitUnroll = 2, bool WalkRowPointers = false,
-          int StaticInDim = 0>
+          int StaticInDim = 0, int StaticOutDim = 0>
 __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
     linear_q4_dp4a_kernel(const std::uint8_t* __restrict__ weight,
                           const int8_t* __restrict__ xq,
@@ -782,11 +788,11 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
             (static_cast<int>(blockIdx.y) * warps + warp) * Rows,
             static_cast<int>(blockIdx.x) * Tokens};
         dp4a_tile_generic_tile<Unit, Tokens, Rows, UnitUnroll,
-                               WalkRowPointers, StaticInDim>(
+                               WalkRowPointers, StaticInDim, StaticOutDim>(
             weight, xq, xscale, out_dim, in_dim, epilogue, y, tile);
     } else {
         dp4a_tile<Unit, Tokens, Rows, UnitUnroll, WalkRowPointers,
-                  StaticInDim>(
+                  StaticInDim, StaticOutDim>(
             weight, xq, xscale, out_dim, in_dim, epilogue, y);
     }
     chain_trigger();
@@ -2062,14 +2068,16 @@ int full_tile_rows(int out_dim) {
 }
 
 template <typename Unit, int Tokens, int Rows, int CtaWarps, int MinBlocks,
-          int UnitUnroll, bool WalkRowPointers, int StaticInDim>
+          int UnitUnroll, bool WalkRowPointers, int StaticInDim,
+          int StaticOutDim = 0>
 void launch_q4_dp4a_kernel_config(const void* weight, const int8_t* xq,
                                   const float* xscale, const dim3 grid,
                                   int out_dim, int in_dim,
                                   EpilogueArgs epilogue, float* y) {
     launch_chain(true, dim3(CtaWarps * 32),
         linear_q4_dp4a_kernel<Unit, Tokens, Rows, CtaWarps, MinBlocks,
-                              UnitUnroll, WalkRowPointers, StaticInDim>,
+                              UnitUnroll, WalkRowPointers, StaticInDim,
+                              StaticOutDim>,
         grid, static_cast<const std::uint8_t*>(weight), xq, xscale, out_dim,
         in_dim, epilogue, y);
 }
@@ -2104,12 +2112,21 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
                 if (in_dim == 17408) {
                     // The 5120-row down matrix runs a three-row tile with two
                     // units in flight on a 48-row block grid (107 blocks), one
-                    // block per SM on the sixteen-warp CTA.
+                    // block per SM on the sixteen-warp CTA; only that deployed
+                    // 5120-row shape pins out_dim, other narrow widths keep the
+                    // runtime out_dim.
                     const dim3 rows3 = tile_grid<Tokens, 3, 16>(tokens, out_dim);
-                    launch_q4_dp4a_kernel_config<
-                        Unit, Tokens, 3, 16, 1, 2, false, 17408>(
-                        weight, xq, xscale, rows3, out_dim, in_dim, epilogue,
-                        y);
+                    if (out_dim == 5120) {
+                        launch_q4_dp4a_kernel_config<
+                            Unit, Tokens, 3, 16, 1, 2, false, 17408, 5120>(
+                            weight, xq, xscale, rows3, out_dim, in_dim, epilogue,
+                            y);
+                    } else {
+                        launch_q4_dp4a_kernel_config<
+                            Unit, Tokens, 3, 16, 1, 2, false, 17408>(
+                            weight, xq, xscale, rows3, out_dim, in_dim, epilogue,
+                            y);
+                    }
                 } else if (in_dim == 5120) {
                     launch_q4_dp4a_kernel_config<
                         Unit, Tokens, Rows, kQ4TileWarps,
