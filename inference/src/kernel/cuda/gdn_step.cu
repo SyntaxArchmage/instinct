@@ -714,8 +714,11 @@ __global__ void __launch_bounds__(kBlockThreads, 4) gdn_scan_batch_kernel(
 // Deployed batched decode shape (one token, 48 heads, 16 key heads, 128x128
 // state, qk/v strides 10240, out stride 6144): literal dimensions let the
 // stride multiplies in the unrolled scan loops constant-fold while the
-// arithmetic order and boundary guards match the generic batch kernel.
-__global__ void __launch_bounds__(kBlockThreads, 4) gdn_scan_static_kernel(
+// arithmetic order matches the generic batch kernel. The fixed (4,48,batch)
+// grid covers columns 0..127 of the 128-wide key/value dims, so the valid and
+// full-block guards fold to true, and eight 128-thread blocks fit per SM at
+// the 64-register bound.
+__global__ void __launch_bounds__(kBlockThreads, 8) gdn_scan_static_kernel(
     const __grid_constant__ StatePointers states, const float* __restrict__ q,
     const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ gate, const float* __restrict__ beta,
@@ -729,7 +732,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4) gdn_scan_static_kernel(
         gate, beta, 1, 48, static_cast<int>(blockIdx.y),
         static_cast<int>(blockIdx.y) % 16, 128, 128, 10240, 10240, 6144, out,
         column, static_cast<int>(threadIdx.x) >> 5, 0,
-        static_cast<int>(threadIdx.x) & 31, column < 128, column < 128);
+        static_cast<int>(threadIdx.x) & 31, true, true);
     chain_trigger();
 }
 }  // namespace
