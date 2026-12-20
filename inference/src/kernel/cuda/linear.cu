@@ -1645,14 +1645,16 @@ __global__ void __launch_bounds__(
     chain_trigger();
 }
 
-// Two-row warp tile for the deployed Q5_K ssm_out decode (6144-wide, 24 even
-// blocks): each warp owns two adjacent output rows, so the per-block-pair
-// activation int4 and min-term float2 entry load once and feed both rows while
+// Multi-row warp tile for the deployed Q5_K ssm_out decode (6144-wide, 24 even
+// blocks): each warp owns Rows adjacent output rows, so the per-block-pair
+// activation int4 and min-term float2 entry load once and feed every row while
 // each row decodes its own block header and qs words in the one-row block
-// order. The static width folds the unit count, row bytes and strides; the
-// clamp covers a trailing odd row through the shared epilogue's row guard.
-template <int Tokens>
-__global__ void __launch_bounds__(kThreadsPerBlock, 3)
+// order. Widths 4 and 8 run three rows per warp at a two-block launch bound;
+// width 2 keeps two rows at three blocks. The static width folds the unit
+// count, row bytes and strides; the clamp covers trailing rows through the
+// shared epilogue's row guard.
+template <int Tokens, int Rows = 2, int MinBlocks = 3>
+__global__ void __launch_bounds__(kThreadsPerBlock, MinBlocks)
     linear_q5k_dp4a_rows2_kernel(const std::uint8_t* __restrict__ weight,
                                  const int8_t* __restrict__ xq,
                                  const float2* __restrict__ min_terms,
@@ -1664,7 +1666,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 3)
     constexpr int kUnits32 = kWidth / kQ8BlockValues;
     constexpr std::size_t kRowBytes =
         static_cast<std::size_t>(kUnits) * Q5_KBlock::kBytes;
-    constexpr int kRows = 2;
+    constexpr int kRows = Rows;
     const WarpTile<kRows, Tokens> tile = warp_tile<kRows, Tokens>();
     if (tile.o >= out_dim) return;
     const int rows_left = out_dim - tile.o;
@@ -2381,11 +2383,19 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
         if constexpr (Tokens == 2 || Tokens == 4 ||
                       Tokens == kTokensPerWarp) {
             if (in_dim == 6144) {
-                launch_chain(true, kThreadsPerBlock,
-                    linear_q5k_dp4a_rows2_kernel<Tokens>,
-                    tile_grid<Tokens, 2>(tokens, out_dim),
-                    static_cast<const std::uint8_t*>(weight), xq, min_terms,
-                    out_dim, in_dim, epilogue, y);
+                if constexpr (Tokens >= 4) {
+                    launch_chain(true, kThreadsPerBlock,
+                        linear_q5k_dp4a_rows2_kernel<Tokens, 3, 2>,
+                        tile_grid<Tokens, 3>(tokens, out_dim),
+                        static_cast<const std::uint8_t*>(weight), xq, min_terms,
+                        out_dim, in_dim, epilogue, y);
+                } else {
+                    launch_chain(true, kThreadsPerBlock,
+                        linear_q5k_dp4a_rows2_kernel<Tokens>,
+                        tile_grid<Tokens, 2>(tokens, out_dim),
+                        static_cast<const std::uint8_t*>(weight), xq, min_terms,
+                        out_dim, in_dim, epilogue, y);
+                }
             } else if ((in_dim / Q5_KBlock::kSize) % 2 == 0) {
                 launch_chain(true, kThreadsPerBlock,
                     linear_q5k_dp4a_kernel<Tokens, true, true>,
