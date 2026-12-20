@@ -21,6 +21,7 @@
 #include "generated/q4_0_wgmma_17408_split4_pipe.cu"
 #include "generated/q4_1_wgmma_17408_split4.cu"
 #include "generated/q4_1_wgmma_17408_split4_f16p_pipe.cu"
+#include "generated/q4_1_wgmma_17408_split4_f16p_pipe_n32.cu"
 #include "generated/q4_1_wgmma_17408_split4_pipe.cu"
 #include "generated/q4_0_wgmma_5120.cu"
 #include "generated/q4_0_wgmma_5120_pipe.cu"
@@ -1189,7 +1190,9 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
 // Q4_1 keeps the packed weights: its 20-byte block is the Q4_0 layout plus a
 // per-block min, so the split kernel dequantizes in the fragment as d*q + m
 // from two f16 views one word apart. The plan registers only the 8 Q4_1
-// ffn_down blocks (in_dim 17408, out_dim 5120, seq 128, Residual).
+// ffn_down blocks (in_dim 17408, out_dim 5120, Residual) at the full tile and
+// partial chunks up to it; the seq 32 partial chunk runs the unpadded 32-token
+// N32 artifact and stride-32 combine.
 cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_dim,
                          int in_dim, cuda::EpilogueArgs epilogue, float* y,
                          const cuda::Q4Activation* prepared,
@@ -1210,8 +1213,6 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
         return cuda::Status::Error;
     }
 
-    f16* act =
-        activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
     // The packed Q4_1 buffer is viewed as qs bytes and as the two f16 words of
     // each block: d at the block's first word, m at the next one.
     const int out_blocks = (out_dim + 63) / 64;
@@ -1223,15 +1224,29 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
     // route when the f16-partials pipe kernel is available; other shapes and
     // epilogues keep the f32 split4 kernel.
     const bool f16_partials = f16_partials_route(seq, out_dim, epilogue);
+    // The seq 32 partial chunk runs the 32-token N32 artifact unpadded; the
+    // full tile and wider partial chunks keep the padded 128-token artifact.
+    const bool down32 = f16_partials && seq == 32;
+    f16* act =
+        activation_tile_or_stage(x, seq, in_dim, !down32, prepared, prepared_f16);
     if (f16_partials) {
         // The Q4_1 down row consumes the same gate/up combine output, so it is
         // chained exactly like the Q4_0 row.
-        cuda::launch_chain(
-            true, dim3(128),
-            __choreo_device_q4_1_wgmma_17408_split4_f16p_pipe, grid, wq, wd,
-            wd + 1, act, static_cast<__half*>(workspace.partials),
-            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
-            static_cast<unsigned>(kSplitSeq));
+        if (down32) {
+            cuda::launch_chain(
+                true, dim3(128),
+                __choreo_device_q4_1_wgmma_17408_split4_f16p_pipe_n32, grid, wq,
+                wd, wd + 1, act, static_cast<__half*>(workspace.partials),
+                static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+                static_cast<unsigned>(32));
+        } else {
+            cuda::launch_chain(
+                true, dim3(128),
+                __choreo_device_q4_1_wgmma_17408_split4_f16p_pipe, grid, wq, wd,
+                wd + 1, act, static_cast<__half*>(workspace.partials),
+                static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+                static_cast<unsigned>(kSplitSeq));
+        }
     } else if (seq == kSplitSeq) {
         // Full-tile Q4_1 down runs the pipelined two-stage rotation; partial
         // chunks keep the serial split4 kernel (they only pad the activation).
@@ -1250,7 +1265,8 @@ cuda::Status linear_q4_1(const void* weight, const float* x, int seq, int out_di
             static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
             static_cast<unsigned>(kSplitSeq));
     }
-    combine_to_output(seq, out_dim, kSplits, epilogue, y, f16_partials);
+    combine_to_output(seq, out_dim, kSplits, epilogue, y, f16_partials,
+                      down32 ? 32 : kSplitSeq);
     return cuda::finish_launch();
 }
 }  // namespace
