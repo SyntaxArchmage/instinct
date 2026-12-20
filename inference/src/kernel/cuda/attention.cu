@@ -1117,19 +1117,27 @@ __device__ __forceinline__ void attend_split_heads(
 // kernel on both sides of a bitwise comparison, so the fold is a fixed function
 // of the partials; the CPU reference split checks are tolerance-based and cover
 // the regrouping.
-template <int Values, bool Gated = false, int CombineWarps = kCombineWarps>
-__device__ __forceinline__ void combine_split_head(
+template <bool SharedPartials>
+__device__ __forceinline__ float load_split_stat(const float* pointer) {
+    if constexpr (SharedPartials) {
+        return *pointer;
+    } else {
+        return __ldg(pointer);
+    }
+}
+
+template <int Values, bool Gated = false, int CombineWarps = kCombineWarps,
+          bool SharedPartials = false>
+__device__ __forceinline__ void combine_split_head_shared(
     const float* __restrict__ partials, int head, int heads, int splits,
     float* __restrict__ out, const float* __restrict__ gate, int gate_stride,
-    int8_t* __restrict__ q8, float* __restrict__ scales) {
+    int8_t* __restrict__ q8, float* __restrict__ scales, float* quarter_max,
+    float* quarter_sum, float* quarter_values) {
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const float* __restrict__ stats =
         partials + static_cast<std::size_t>(heads) * splits * kHeadDim;
-    __shared__ float quarter_max[CombineWarps];
-    __shared__ float quarter_sum[CombineWarps];
-    __shared__ float quarter_values[CombineWarps][32 * Values];
     if (splits <= 0) return;
     const std::size_t base = static_cast<std::size_t>(head) * splits;
     const int chunk = (splits + CombineWarps - 1) / CombineWarps;
@@ -1138,11 +1146,13 @@ __device__ __forceinline__ void combine_split_head(
 
     float local_max = -INFINITY;
     if (begin < end) {
-        float pending_max = __ldg(stats + (base + begin) * 2);
+        float pending_max =
+            load_split_stat<SharedPartials>(stats + (base + begin) * 2);
         for (int split = begin; split < end; ++split) {
             const float stat_max = pending_max;
             if (split + 1 < end) {
-                pending_max = __ldg(stats + (base + split + 1) * 2);
+                pending_max = load_split_stat<SharedPartials>(
+                    stats + (base + split + 1) * 2);
             }
             local_max = max(local_max, stat_max);
         }
@@ -1158,8 +1168,10 @@ __device__ __forceinline__ void combine_split_head(
     float sum = 0.0f;
     float acc[Values] = {0.0f};
     if (begin < end) {
-        float next_max = __ldg(stats + (base + begin) * 2);
-        float next_sum = __ldg(stats + (base + begin) * 2 + 1);
+        float next_max =
+            load_split_stat<SharedPartials>(stats + (base + begin) * 2);
+        float next_sum =
+            load_split_stat<SharedPartials>(stats + (base + begin) * 2 + 1);
         float next_values[Values];
         load_span<Values>(partials + (base + begin) * kHeadDim, lane, 0,
                           next_values);
@@ -1173,8 +1185,8 @@ __device__ __forceinline__ void combine_split_head(
             const float stat_sum = next_sum;
             if (split + 1 < end) {
                 const std::size_t next = base + split + 1;
-                next_max = __ldg(stats + next * 2);
-                next_sum = __ldg(stats + next * 2 + 1);
+                next_max = load_split_stat<SharedPartials>(stats + next * 2);
+                next_sum = load_split_stat<SharedPartials>(stats + next * 2 + 1);
                 load_span<Values>(partials + next * kHeadDim, lane, 0,
                                   next_values);
             }
@@ -1189,7 +1201,7 @@ __device__ __forceinline__ void combine_split_head(
     if (lane == 0) quarter_sum[warp] = sum;
 #pragma unroll
     for (int i = 0; i < Values; ++i) {
-        quarter_values[warp][lane + 32 * i] = acc[i];
+        quarter_values[warp * kHeadDim + lane + 32 * i] = acc[i];
     }
     __syncthreads();
     // Fold the quarters in warp order, so the result is a fixed function of the
@@ -1203,10 +1215,10 @@ __device__ __forceinline__ void combine_split_head(
             total += quarter_sum[quarter];
         }
         const float inv_sum = 1.0f / total;
-        float value = quarter_values[0][dimension];
+        float value = quarter_values[dimension];
 #pragma unroll
         for (int quarter = 1; quarter < CombineWarps; ++quarter) {
-            value += quarter_values[quarter][dimension];
+            value += quarter_values[quarter * kHeadDim + dimension];
         }
         const float raw = value * inv_sum;
         if constexpr (Gated) {
@@ -1233,6 +1245,20 @@ __device__ __forceinline__ void combine_split_head(
     (void)gate_stride;
     (void)q8;
     (void)scales;
+}
+
+template <int Values, bool Gated = false, int CombineWarps = kCombineWarps>
+__device__ __forceinline__ void combine_split_head(
+    const float* __restrict__ partials, int head, int heads, int splits,
+    float* __restrict__ out, const float* __restrict__ gate, int gate_stride,
+    int8_t* __restrict__ q8, float* __restrict__ scales) {
+    constexpr int kHeadDim = Values * 32;
+    __shared__ float quarter_max[CombineWarps];
+    __shared__ float quarter_sum[CombineWarps];
+    __shared__ float quarter_values[CombineWarps * kHeadDim];
+    combine_split_head_shared<Values, Gated, CombineWarps>(
+        partials, head, heads, splits, out, gate, gate_stride, q8, scales,
+        quarter_max, quarter_sum, quarter_values);
 }
 
 // Group split-KV decode: one flat grid over all (sequence, warp unit, split)
@@ -1288,6 +1314,79 @@ __global__ void attention_combine_batch_kernel(
     combine_split_head<Values, Gated, CombineWarps>(
         pointers.partials[sequence], h, heads, pointers.splits[sequence],
         pointers.out[sequence], gate, gate_stride, q8, scales);
+    chain_trigger();
+}
+
+// Fused shallow split-KV decode: one 256-thread block per (sequence, head),
+// eight warps where warp s computes split s over the same key chunk and
+// online-softmax order as attend_split_heads. Each warp writes its partial
+// into a compact per-head shared buffer (heads=1, head=0), the block
+// synchronizes, and the same combine_split_head fold runs in place over the
+// shared partials; the stage buffer is reused as the combine working area
+// after the split barrier so total static shared stays under 48 KB. The
+// partial values and fold order are the split8/combine8 pair's, so the result
+// is bitwise with it; deeper split counts keep the separate kernels.
+template <int Values, bool Gated = false>
+__global__ void __launch_bounds__(256) attention_split_combine_batch_kernel(
+    AttentionPointers pointers, int heads, int kv_heads,
+    const float* __restrict__ gate, int gate_stride,
+    int8_t* __restrict__ q8, float* __restrict__ scales) {
+    chain_wait();
+    constexpr int kWarps = 8;
+    constexpr int kHeadDim = Values * 32;
+    constexpr int kStageFloats = 4 * kHeadDim;
+    constexpr int kPartialsFloats = kWarps * kHeadDim + 2 * kWarps;
+    __shared__ __align__(16) float shared_storage[kWarps * kStageFloats];
+    __shared__ __align__(16) float compact_partials[kPartialsFloats];
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int sequence = static_cast<int>(blockIdx.z);
+    const int head = static_cast<int>(blockIdx.x);
+    if (head >= heads) return;
+    const int splits = pointers.splits[sequence];
+    const int kv_len = pointers.kv_len[sequence];
+    if (warp < splits) {
+        const int chunk = (kv_len + splits - 1) / splits;
+        const int begin = warp * chunk;
+        const int end = min(begin + chunk, kv_len);
+        const int kv_head = head / (heads / kv_heads);
+        const float scale = kLog2E / sqrtf(static_cast<float>(kHeadDim));
+        float q_values[1][Values];
+        load_span_scaled<Values>(
+            pointers.q[sequence], lane,
+            static_cast<std::size_t>(head) * kHeadDim, scale, q_values[0]);
+        float acc[1][Values] = {};
+        float running_max[1] = {-INFINITY};
+        float running_sum[1] = {0.0f};
+        attend_range_async<Values, 1>(
+            q_values, pointers.k[sequence], pointers.v[sequence], kv_head,
+            kv_heads, begin, end, &shared_storage[warp * kStageFloats], acc,
+            running_max, running_sum);
+        store_split_partial<Values>(compact_partials, 0, 1, splits, warp,
+                                    acc[0], running_max[0], running_sum[0]);
+    }
+    __syncthreads();
+    float* quarter_max = shared_storage;
+    float* quarter_sum = shared_storage + kWarps;
+    float* quarter_values = shared_storage + 2 * kWarps;
+    const float* gate_head =
+        gate != nullptr
+            ? gate + static_cast<std::size_t>(head) * gate_stride
+            : nullptr;
+    int8_t* q8_head =
+        q8 != nullptr ? q8 + static_cast<std::size_t>(head) * kHeadDim
+                      : nullptr;
+    float* scales_head =
+        scales != nullptr
+            ? scales +
+                  static_cast<std::size_t>(head) *
+                      (kHeadDim / kQ8BlockValues)
+            : nullptr;
+    float* out_head =
+        pointers.out[sequence] + static_cast<std::size_t>(head) * kHeadDim;
+    combine_split_head_shared<Values, Gated, kWarps, true>(
+        compact_partials, 0, 1, splits, out_head, gate_head, gate_stride,
+        q8_head, scales_head, quarter_max, quarter_sum, quarter_values);
     chain_trigger();
 }
 
@@ -1461,44 +1560,48 @@ void launch_attention_split_batch(AttentionPointers pointers, int heads,
                                   int split_blocks, int combine_blocks,
                                   const float* gate, int gate_stride,
                                   int8_t* q8, float* scales) {
-    launch_chain(true, dim3(32 * kSplitWarpsPerBlock),
-                 attention_split_batch_kernel<Values, HeadsPerWarp>,
-                 dim3(split_blocks, 1, 1), pointers, heads, kv_heads,
-                 total_warps);
-    // Shallow split counts (the four-split ladder rung below 256 keys) need
-    // only eight warps for the fold and fit several blocks per SM at 256
-    // threads; deeper split counts keep the 32-warp combine.
     int max_splits = 0;
     for (int index = 0; index < batch; ++index) {
         if (pointers.splits[index] > max_splits) {
             max_splits = pointers.splits[index];
         }
     }
-    const bool shallow_combine = max_splits <= 8;
+    if (max_splits <= 8) {
+        // Shallow splits run the fused block-per-(sequence, head) kernel: the
+        // eight split warps write compact shared partials and fold them in the
+        // same block, skipping the partials scratch round trip and the second
+        // launch.
+        if (gate != nullptr && q8 != nullptr && scales != nullptr) {
+            launch_chain(true, dim3(256),
+                         attention_split_combine_batch_kernel<Values, true>,
+                         dim3(static_cast<unsigned>(heads), 1,
+                              static_cast<unsigned>(batch)),
+                         pointers, heads, kv_heads, gate, gate_stride, q8,
+                         scales);
+        } else {
+            launch_chain(true, dim3(256),
+                         attention_split_combine_batch_kernel<Values, false>,
+                         dim3(static_cast<unsigned>(heads), 1,
+                              static_cast<unsigned>(batch)),
+                         pointers, heads, kv_heads, nullptr, 0, nullptr,
+                         nullptr);
+        }
+        return;
+    }
+    launch_chain(true, dim3(32 * kSplitWarpsPerBlock),
+                 attention_split_batch_kernel<Values, HeadsPerWarp>,
+                 dim3(split_blocks, 1, 1), pointers, heads, kv_heads,
+                 total_warps);
     if (gate != nullptr && q8 != nullptr && scales != nullptr) {
-        if (shallow_combine) {
-            launch_chain(true, dim3(32 * 8),
-                         attention_combine_batch_kernel<Values, true, 8>,
-                         dim3(combine_blocks, 1, batch), pointers, heads, gate,
-                         gate_stride, q8, scales);
-        } else {
-            launch_chain(true, dim3(32 * kCombineWarps),
-                         attention_combine_batch_kernel<Values, true>,
-                         dim3(combine_blocks, 1, batch), pointers, heads, gate,
-                         gate_stride, q8, scales);
-        }
+        launch_chain(true, dim3(32 * kCombineWarps),
+                     attention_combine_batch_kernel<Values, true>,
+                     dim3(combine_blocks, 1, batch), pointers, heads, gate,
+                     gate_stride, q8, scales);
     } else {
-        if (shallow_combine) {
-            launch_chain(true, dim3(32 * 8),
-                         attention_combine_batch_kernel<Values, false, 8>,
-                         dim3(combine_blocks, 1, batch), pointers, heads,
-                         nullptr, 0, nullptr, nullptr);
-        } else {
-            launch_chain(true, dim3(32 * kCombineWarps),
-                         attention_combine_batch_kernel<Values, false>,
-                         dim3(combine_blocks, 1, batch), pointers, heads,
-                         nullptr, 0, nullptr, nullptr);
-        }
+        launch_chain(true, dim3(32 * kCombineWarps),
+                     attention_combine_batch_kernel<Values, false>,
+                     dim3(combine_blocks, 1, batch), pointers, heads, nullptr, 0,
+                     nullptr, nullptr);
     }
 }
 
