@@ -2767,7 +2767,8 @@ void launch_q4_pair_narrow_pair(
 // Every output row keeps the per-row reduction order of the dispatches it
 // replaces, so the four outputs stay bitwise with them.
 template <int Tokens, int Rows = kPairTileRows,
-          int MinBlocks = kBlocksPerSmPairTile, int StaticInDim = 0>
+          int MinBlocks = kBlocksPerSmPairTile, int StaticInDim = 0,
+          int StaticWide = 0, int StaticSecond = 0, int StaticNarrow = 0>
 __global__ void __launch_bounds__(kQ4TileWarps * 32, MinBlocks)
     linear_q4_pair_narrow_pair_tile_kernel(
         const std::uint8_t* __restrict__ wide_weight,
@@ -2775,11 +2776,14 @@ __global__ void __launch_bounds__(kQ4TileWarps * 32, MinBlocks)
         const std::uint8_t* __restrict__ sigmoid_weight,
         const std::uint8_t* __restrict__ softplus_weight,
         const float* __restrict__ x, const int8_t* __restrict__ xq,
-        const float* __restrict__ xscale, int wide_out, int second_out,
-        int narrow_out, int in_dim, EpilogueArgs softplus_args,
+        const float* __restrict__ xscale, int wide_out_arg, int second_out_arg,
+        int narrow_out_arg, int in_dim, EpilogueArgs softplus_args,
         float* __restrict__ wide_y, float* __restrict__ second_y,
         float* __restrict__ sigmoid_y, float* __restrict__ softplus_y) {
     chain_wait();
+    const int wide_out = StaticWide != 0 ? StaticWide : wide_out_arg;
+    const int second_out = StaticSecond != 0 ? StaticSecond : second_out_arg;
+    const int narrow_out = StaticNarrow != 0 ? StaticNarrow : narrow_out_arg;
     constexpr int kRows = Rows;
     constexpr int kUnitUnroll = Tokens == 2 ? 4 : 2;
     constexpr bool kWalkRowPointers = Tokens == 4;
@@ -2841,7 +2845,23 @@ void launch_q4_pair_narrow_pair_tile(
     const int wide_blocks = (wide_out + rows_per_block - 1) / rows_per_block;
     const int second_blocks =
         (second_out + rows_per_block - 1) / rows_per_block;
-    if (in_dim == 5120) {
+    // The deployed width-2 GDN prologue shape pins all three output dims so the
+    // block layout and per-tile out_dim arguments fold; other widths and shapes
+    // stay on the generic kernel.
+    if (in_dim == 5120 && Tokens == 2 && wide_out == 10240 &&
+        second_out == 6144 && narrow_out == 48) {
+        launch_chain(true, dim3(kQ4TileWarps * 32),
+            linear_q4_pair_narrow_pair_tile_kernel<Tokens, Rows, MinBlocks,
+                                                   5120, 10240, 6144, 48>,
+            dim3(static_cast<unsigned>(narrow_blocks + wide_blocks +
+                                       second_blocks)),
+            static_cast<const std::uint8_t*>(wide_weight),
+            static_cast<const std::uint8_t*>(second_weight),
+            static_cast<const std::uint8_t*>(sigmoid_weight),
+            static_cast<const std::uint8_t*>(softplus_weight), x, xq, xscale,
+            wide_out, second_out, narrow_out, in_dim, softplus_args, wide_y,
+            second_y, sigmoid_y, softplus_y);
+    } else if (in_dim == 5120) {
         launch_chain(true, dim3(kQ4TileWarps * 32),
             linear_q4_pair_narrow_pair_tile_kernel<Tokens, Rows, MinBlocks,
                                                    5120>,
