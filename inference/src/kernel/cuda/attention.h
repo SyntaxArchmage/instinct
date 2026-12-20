@@ -249,6 +249,21 @@ Status attention_split_q8(const float* q, const float* k, const float* v,
                           const float* gate, int gate_stride,
                           std::uint64_t* generation);
 
+// Group gated split decode with q8 fill for shallow split counts (all
+// splits <= 8): one fused block per (sequence, head) folds the attention and
+// multiplies it by sigmoid(gate[head * gate_stride + i]) while filling the
+// primary q8 workspace rows for the whole [batch, heads * head_dim] group,
+// then reports the fill generation. `gate` holds one gate base per sequence
+// (head 0's gate row); `partials` may be null and is unused by the fused path.
+// Returns Status::Unsupported when any sequence has more than 8 splits or the
+// cache alignment/shape does not fit the fused path, so the caller can keep
+// the ungated split/combine + sigmoid path. Synchronous.
+Status attention_split_q8_batch(
+    const float* const* q, const float* const* k, const float* const* v,
+    const int* kv_len, const int* splits, float* const* partials,
+    float* const* out, const float* const* gate, int gate_stride, int batch,
+    int heads, int kv_heads, int head_dim, std::uint64_t* generation);
+
 // Group decode attention: one q/k/v/out pointer and KV length per sequence.
 // Every sequence has q_len 1, so the entry `index` of each array is that
 // sequence's [heads, head_dim] q/out and [kv_len, kv_heads, head_dim] KV cache.

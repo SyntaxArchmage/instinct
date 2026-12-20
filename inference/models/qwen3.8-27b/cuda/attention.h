@@ -162,12 +162,16 @@ constexpr int decode_splits(int total) {
 // qg is [batch, 2*q_dim] and k/v are the group's newly projected [batch, kv_dim]
 // rows, copied into each sequence's cache at its position cursor. Writes
 // workspace->attn [batch, q_dim]. Each sequence uses the same attention path
-// its serial core would, so batch and serial stay bitwise.
+// its serial core would, so batch and serial stay bitwise. `attn_activation`
+// optionally receives the q8 handle of `attn` when every sequence took the
+// shallow gated split path and filled the workspace; a zero handle means
+// attention_out must quantize the rows itself.
 instinct::kernel::cuda::Status attention_core_batch(
     const Config& config, const DeviceAttentionWeights& weights,
     const DeviceRopeTables& rope, const float* qg, float* k, const float* v,
     DeviceAttentionState* const* states, const int* positions, int batch,
-    DeviceAttentionWorkspace* workspace);
+    DeviceAttentionWorkspace* workspace,
+    instinct::kernel::cuda::Q4Activation* attn_activation = nullptr);
 
 // Output projection + residual: [seq, q_dim] -> [seq, hidden], adding x.
 // `attn_activation` optionally names the q8 fill attention_core made for

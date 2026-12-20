@@ -1015,6 +1015,9 @@ struct AttentionPointers {
     const float* v[kBatchKernelMax];
     float* out[kBatchKernelMax];
     float* partials[kBatchKernelMax];
+    const float* gate[kBatchKernelMax];
+    int8_t* q8[kBatchKernelMax];
+    float* scales[kBatchKernelMax];
     int kv_len[kBatchKernelMax];
     int splits[kBatchKernelMax];
 };
@@ -1328,9 +1331,7 @@ __global__ void attention_combine_batch_kernel(
 // is bitwise with it; deeper split counts keep the separate kernels.
 template <int Values, bool Gated = false>
 __global__ void __launch_bounds__(256) attention_split_combine_batch_kernel(
-    AttentionPointers pointers, int heads, int kv_heads,
-    const float* __restrict__ gate, int gate_stride,
-    int8_t* __restrict__ q8, float* __restrict__ scales) {
+    AttentionPointers pointers, int heads, int kv_heads, int gate_stride) {
     chain_wait();
     constexpr int kWarps = 8;
     constexpr int kHeadDim = Values * 32;
@@ -1343,6 +1344,9 @@ __global__ void __launch_bounds__(256) attention_split_combine_batch_kernel(
     const int sequence = static_cast<int>(blockIdx.z);
     const int head = static_cast<int>(blockIdx.x);
     if (head >= heads) return;
+    const float* gate = pointers.gate[sequence];
+    int8_t* q8 = pointers.q8[sequence];
+    float* scales = pointers.scales[sequence];
     const int splits = pointers.splits[sequence];
     const int kv_len = pointers.kv_len[sequence];
     if (warp < splits) {
@@ -1576,15 +1580,13 @@ void launch_attention_split_batch(AttentionPointers pointers, int heads,
                          attention_split_combine_batch_kernel<Values, true>,
                          dim3(static_cast<unsigned>(heads), 1,
                               static_cast<unsigned>(batch)),
-                         pointers, heads, kv_heads, gate, gate_stride, q8,
-                         scales);
+                         pointers, heads, kv_heads, gate_stride);
         } else {
             launch_chain(true, dim3(256),
                          attention_split_combine_batch_kernel<Values, false>,
                          dim3(static_cast<unsigned>(heads), 1,
                               static_cast<unsigned>(batch)),
-                         pointers, heads, kv_heads, nullptr, 0, nullptr,
-                         nullptr);
+                         pointers, heads, kv_heads, 0);
         }
         return;
     }
@@ -1622,6 +1624,31 @@ constexpr SplitBatchLauncher kSplitLaunchers[] = {
 // one more row here, not another dispatch arm.
 constexpr const SplitBatchLauncher* kSplitTierLaunchers[] = {
     kSplitLaunchers<1>, kSplitLaunchers<2>, kSplitLaunchers<3>};
+
+// Gated q8 shallow group entry: one fused block per (sequence, head) fills the
+// attention output and the primary q8 workspace rows for the whole batch.
+using SplitCombineQ8BatchLauncher = void (*)(AttentionPointers, int, int, int,
+                                             int);
+template <int Values>
+void launch_attention_split_combine_q8_batch(AttentionPointers pointers,
+                                             int heads, int kv_heads, int batch,
+                                             int gate_stride) {
+    launch_chain(true, dim3(256),
+                 attention_split_combine_batch_kernel<Values, true>,
+                 dim3(static_cast<unsigned>(heads), 1,
+                      static_cast<unsigned>(batch)),
+                 pointers, heads, kv_heads, gate_stride);
+}
+constexpr SplitCombineQ8BatchLauncher kSplitCombineQ8BatchLaunchers[] = {
+    launch_attention_split_combine_q8_batch<1>,
+    launch_attention_split_combine_q8_batch<2>,
+    launch_attention_split_combine_q8_batch<3>,
+    launch_attention_split_combine_q8_batch<4>,
+    launch_attention_split_combine_q8_batch<5>,
+    launch_attention_split_combine_q8_batch<6>,
+    launch_attention_split_combine_q8_batch<7>,
+    launch_attention_split_combine_q8_batch<8>,
+};
 
 // One block per (token row, head row), the q heads first and then the KV heads
 // of each row. Every block runs the same block_sum the rms_norm launch uses for
@@ -1866,6 +1893,9 @@ Status attention_split_q8(const float* q, const float* k, const float* v,
     pointers.v[0] = v;
     pointers.out[0] = out;
     pointers.partials[0] = partials;
+    pointers.gate[0] = gate;
+    pointers.q8[0] = q8_workspace.values;
+    pointers.scales[0] = q8_workspace.scales;
     pointers.kv_len[0] = kv_len;
     pointers.splits[0] = splits;
     const int heads_per_warp = attention_split_heads_per_warp(
@@ -1874,6 +1904,64 @@ Status attention_split_q8(const float* q, const float* k, const float* v,
     kSplitTierLaunchers[heads_per_warp - 1][values - 1](
         pointers, heads, kv_heads, 1, warps, split_block_count(warps), heads,
         gate, gate_stride, q8_workspace.values, q8_workspace.scales);
+    const Status status = finish_launch();
+    if (status == Status::Ok) *generation = advance_q8_generation();
+    return status;
+}
+
+Status attention_split_q8_batch(
+    const float* const* q, const float* const* k, const float* const* v,
+    const int* kv_len, const int* splits, float* const* partials,
+    float* const* out, const float* const* gate, int gate_stride, int batch,
+    int heads, int kv_heads, int head_dim, std::uint64_t* generation) {
+    if (q == nullptr || k == nullptr || v == nullptr || kv_len == nullptr ||
+        splits == nullptr || out == nullptr || gate == nullptr ||
+        generation == nullptr || batch <= 0 || batch > kBatchKernelMax ||
+        gate_stride < head_dim || !valid_shape(heads, kv_heads, head_dim)) {
+        return Status::Error;
+    }
+    if (head_dim % 32 != 0) return Status::Unsupported;
+    const int values = head_dim / 32;
+    if (!supports_values(values, kSplitLaunchers<1>)) return Status::Unsupported;
+    AttentionPointers pointers{};
+    for (int index = 0; index < batch; ++index) {
+        if (q[index] == nullptr || k[index] == nullptr || v[index] == nullptr ||
+            out[index] == nullptr || gate[index] == nullptr ||
+            kv_len[index] <= 0 || splits[index] <= 0) {
+            return Status::Error;
+        }
+        // The fused shallow path covers split counts up to eight; deeper or
+        // mixed groups keep the separate split/combine + gate path.
+        if (splits[index] > 8) return Status::Unsupported;
+        if (reinterpret_cast<std::uintptr_t>(k[index]) % 16 != 0 ||
+            reinterpret_cast<std::uintptr_t>(v[index]) % 16 != 0) {
+            return Status::Unsupported;
+        }
+        pointers.q[index] = q[index];
+        pointers.k[index] = k[index];
+        pointers.v[index] = v[index];
+        pointers.out[index] = out[index];
+        if (partials != nullptr) pointers.partials[index] = partials[index];
+        pointers.gate[index] = gate[index];
+        pointers.kv_len[index] = kv_len[index];
+        pointers.splits[index] = splits[index];
+    }
+    const long long total_values =
+        static_cast<long long>(batch) * heads * head_dim;
+    if (total_values > 0x7fffffffLL) return Status::Error;
+    if (!ensure_q8_workspace(static_cast<std::size_t>(total_values))) {
+        return Status::Error;
+    }
+    const int q_dim = heads * head_dim;
+    const int row_scales = q_dim / kQ8BlockValues;
+    for (int index = 0; index < batch; ++index) {
+        pointers.q8[index] =
+            q8_workspace.values + static_cast<std::size_t>(index) * q_dim;
+        pointers.scales[index] = q8_workspace.scales +
+                                 static_cast<std::size_t>(index) * row_scales;
+    }
+    kSplitCombineQ8BatchLaunchers[values - 1](pointers, heads, kv_heads, batch,
+                                              gate_stride);
     const Status status = finish_launch();
     if (status == Status::Ok) *generation = advance_q8_generation();
     return status;

@@ -139,10 +139,11 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
                 attention_states[static_cast<std::size_t>(index)] =
                     &states[index]->layers[layer].attention;
             }
+            kc::Q4Activation attn_activation;
             status = attention_core_batch(
                 config_, *layers_[layer].attention, rope_, qg, k_batch, v_batch,
                 attention_states.data(), scratch->pasts.data(), batch,
-                &scratch->attention_workspace);
+                &scratch->attention_workspace, &attn_activation);
             if (status != kc::Status::Ok) {
                 return fail_batch("attention core layer " +
                                   std::to_string(layer) + " failed");
@@ -153,7 +154,8 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
             // wo is one group linear; rows are bitwise with per-sequence
             // calls, so the batch shares one weight read.
             status = attention_out(config_, *layers_[layer].attention, attn_batch,
-                                   batch, hidden_rows, post_attn);
+                                   batch, hidden_rows, post_attn,
+                                   &attn_activation);
             if (status != kc::Status::Ok) {
                 return fail_batch("attention out layer " +
                                   std::to_string(layer) + " failed");

@@ -433,7 +433,9 @@ kc::Status attention_core_batch(const Config& config,
                                 float* k, const float* v,
                                 DeviceAttentionState* const* states,
                                 const int* positions, int batch,
-                                DeviceAttentionWorkspace* workspace) {
+                                DeviceAttentionWorkspace* workspace,
+                                kc::Q4Activation* attn_activation) {
+    if (attn_activation != nullptr) *attn_activation = {};
     if (qg == nullptr || k == nullptr || v == nullptr || states == nullptr ||
         positions == nullptr || workspace == nullptr || batch <= 0 ||
         batch > kc::kBatchKernelMax) {
@@ -530,10 +532,12 @@ kc::Status attention_core_batch(const Config& config,
     const float* split_v[kc::kBatchKernelMax];
     float* split_partials[kc::kBatchKernelMax];
     float* split_out[kc::kBatchKernelMax];
+    const float* split_gate[kc::kBatchKernelMax];
     int split_lens[kc::kBatchKernelMax];
     int split_counts[kc::kBatchKernelMax];
     int grouped = 0;
     int deep = 0;
+    int max_splits = 0;
     for (int index = 0; index < batch; ++index) {
         const int past = positions[index];
         float* k_cache = k_caches[index];
@@ -550,8 +554,14 @@ kc::Status attention_core_batch(const Config& config,
             split_partials[deep] =
                 partials + static_cast<std::size_t>(deep) * split_stride;
             split_out[deep] = attn + offset;
+            split_gate[deep] = qg +
+                               static_cast<std::size_t>(index) * (2 * dims.q_dim) +
+                               dims.key_length;
             split_lens[deep] = total;
             split_counts[deep] = decode_splits(total);
+            if (split_counts[deep] > max_splits) {
+                max_splits = split_counts[deep];
+            }
             ++deep;
         } else {
             q_ptrs[grouped] = q + offset;
@@ -562,20 +572,40 @@ kc::Status attention_core_batch(const Config& config,
             ++grouped;
         }
     }
-    if (grouped > 0) {
+    const int gate_stride = 2 * dims.key_length;
+    if (status == kc::Status::Ok && grouped > 0) {
         status = kc::attention_batch(q_ptrs, k_ptrs, v_ptrs, kv_len, out_ptrs,
                                      grouped, dims.heads, dims.kv_heads,
                                      dims.key_length);
     }
-    if (status == kc::Status::Ok && deep > 0) {
+    bool fused_gate_q8 = false;
+    if (status == kc::Status::Ok && grouped == 0 && deep > 0 &&
+        max_splits <= 8 && attn_activation != nullptr &&
+        kc::sigmoid_mul_strided_q8_supported(batch * dims.heads,
+                                             dims.key_length, gate_stride)) {
+        std::uint64_t generation = 0;
+        status = kc::attention_split_q8_batch(
+            split_q, split_k, split_v, split_lens, split_counts,
+            split_partials, split_out, split_gate, gate_stride, deep,
+            dims.heads, dims.kv_heads, dims.key_length, &generation);
+        if (status == kc::Status::Ok) {
+            fused_gate_q8 = true;
+            attn_activation->seq = batch;
+            attn_activation->in_dim = dims.q_dim;
+            attn_activation->generation = generation;
+        } else if (status == kc::Status::Unsupported) {
+            status = kc::Status::Ok;
+        }
+    }
+    if (status == kc::Status::Ok && deep > 0 && !fused_gate_q8) {
         status = kc::attention_split_batch(
             split_q, split_k, split_v, split_lens, split_counts, split_partials,
             split_out, deep, dims.heads, dims.kv_heads, dims.key_length);
     }
-    if (status == kc::Status::Ok) {
+    if (status == kc::Status::Ok && !fused_gate_q8) {
         status = kc::sigmoid_mul_strided(attn, qg + dims.key_length,
                                          batch * dims.heads, dims.key_length,
-                                         2 * dims.key_length, attn);
+                                         gate_stride, attn);
     }
     return defer.finish(status);
 }
