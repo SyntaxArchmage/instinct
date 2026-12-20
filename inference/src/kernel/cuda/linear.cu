@@ -2662,16 +2662,18 @@ void launch_q4_pair_narrow_pair(
 }
 
 // The same three-way GDN prologue grid at the multi-token decode widths
-// (Tokens 2..4 and the batch width 8): the 2*narrow_out F32 row blocks head
-// the grid and run row_split_block<F32Tile, Tokens, 1, 1, kQ4TileWarps> with
-// the rolled decode loop (each of the four physical warps replays two of the
-// eight logical warp partials), then the Rows=2 warp tiles (Rows=4 for the
-// width-8 batch) of the wide wqkv and second z Q4_0 matrices, each running the
-// shared dp4a_tile_generic_tile body over Tokens tokens in four-warp blocks
-// (eight rows per block at Rows=2, sixteen at Rows=4) under a five-block
-// launch bound (three blocks for the width-8 Rows=4 tile). Every output row
-// keeps the per-row reduction order of the dispatches it replaces, so the
-// four outputs stay bitwise with them.
+// (Tokens 2..4 and the batch width 8): widths 2 and 3 keep the 2*narrow_out F32
+// row blocks at the grid head with the Q4 wide wqkv and second z row tiles
+// after them; widths 4 and 8 put the Q4 wide/second blocks first and the narrow
+// F32 blocks last, so the partial final wave of the width-8 grid is not filled
+// with long Q4 blocks. Each narrow block runs row_split_block<F32Tile, Tokens,
+// 1, 1, kQ4TileWarps> with the rolled decode loop (four physical warps replay
+// eight logical warp partials); each Q4 block runs the shared
+// dp4a_tile_generic_tile body over Tokens tokens in four-warp blocks (Rows=2,
+// eight rows/block, for widths 2/3/4; Rows=3, twelve rows/block, for width 8)
+// under a five-block launch bound (seven for widths 2/4, four for width 8).
+// Every output row keeps the per-row reduction order of the dispatches it
+// replaces, so the four outputs stay bitwise with them.
 template <int Tokens, int Rows = kPairTileRows,
           int MinBlocks = kBlocksPerSmPairTile, int StaticInDim = 0>
 __global__ void __launch_bounds__(kQ4TileWarps * 32, MinBlocks)
@@ -2689,10 +2691,21 @@ __global__ void __launch_bounds__(kQ4TileWarps * 32, MinBlocks)
     constexpr int kRows = Rows;
     constexpr int kUnitUnroll = Tokens == 2 ? 4 : 2;
     constexpr bool kWalkRowPointers = Tokens == 4;
+    constexpr bool kNarrowTail = Tokens >= 4;
     const int block = static_cast<int>(blockIdx.x);
     const int narrow_blocks = 2 * narrow_out;
-    if (block < narrow_blocks) {
-        const bool softplus = block >= narrow_out;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int warps = static_cast<int>(blockDim.x) >> 5;
+    const int rows_per_block = warps * kRows;
+    const int wide_blocks = (wide_out + rows_per_block - 1) / rows_per_block;
+    const int second_blocks =
+        (second_out + rows_per_block - 1) / rows_per_block;
+    const int q4_blocks = wide_blocks + second_blocks;
+    const bool narrow = kNarrowTail ? block >= q4_blocks : block < narrow_blocks;
+    if (narrow) {
+        const int narrow_block = kNarrowTail ? block - q4_blocks : block;
+        const bool softplus = narrow_block >= narrow_out;
         const std::uint8_t* narrow_weight =
             softplus ? softplus_weight : sigmoid_weight;
         const EpilogueArgs narrow_args =
@@ -2701,15 +2714,10 @@ __global__ void __launch_bounds__(kQ4TileWarps * 32, MinBlocks)
         float* narrow_y = softplus ? softplus_y : sigmoid_y;
         row_split_block<F32Tile, Tokens, 1, 1, kQ4TileWarps>(
             narrow_weight, x, narrow_out, in_dim, narrow_args, narrow_y,
-            block - (softplus ? narrow_out : 0), 0);
+            narrow_block - (softplus ? narrow_out : 0), 0);
         return;
     }
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int warps = static_cast<int>(blockDim.x) >> 5;
-    const int rows_per_block = warps * kRows;
-    const int wide_blocks = (wide_out + rows_per_block - 1) / rows_per_block;
-    const int local = block - narrow_blocks;
+    const int local = kNarrowTail ? block : block - narrow_blocks;
     if (local < wide_blocks) {
         const WarpTile<kRows, Tokens> tile{
             lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
