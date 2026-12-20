@@ -1291,8 +1291,8 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     // slices fills the machine; the combine pass reduces the fixed-order
     // partials. The split kernels assume exact 64-row tiles; partial chunks
     // stage a padded 128-token activation and the combine reads only their
-    // first `seq` columns, except the seq 32 Q4_0 down route which runs the
-    // unpadded 32-token N32 kernel and a 32-token partial stride.
+    // first `seq` columns, except the seq 32 Q4_0 wide-5120 and down routes
+    // which run unpadded 32-token N32 kernels and a 32-token partial stride.
     const int out_blocks = (out_dim + 63) / 64;
     const bool wide_split = wide_5120_split(in_dim, seq, out_dim);
     const int splits =
@@ -1315,13 +1315,24 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         ((splits == 2 && in_dim == 5120) || (splits == 4 && in_dim == 17408) ||
          (splits == 4 && in_dim == 6144) || (splits == 8 && in_dim == 5120));
 
-    // The seq 32 partial chunk of the Q4_0 down row runs the 32-token N32
-    // artifact unpadded and writes 32-token partial rows; the full tile and
-    // wider partial chunks keep the padded 128-token artifact.
+    // The seq 32 partial chunks of the wide 5120 split-2 rows and the Q4_0
+    // down row run the 32-token N32 artifacts unpadded and write 32-token
+    // partial rows; the full tile and wider partial chunks keep the padded
+    // 128-token artifacts.
+    const bool wide32 = f16_partials && splits == 2 && in_dim == 5120 &&
+                        seq == 32;
     const bool down32 = f16_partials && splits == 4 && in_dim == 17408 &&
                         seq == 32;
-    f16* act = activation_tile_or_stage(x, seq, in_dim, splits > 0 && !down32,
-                                        prepared, prepared_f16);
+    f16* act;
+    if (wide32) {
+        // The 32-token WGMMA tile consumes the unpadded activation rows; stage
+        // them once from the prepared q8 handle (or x) into workspace.act.
+        stage_activation(x, seq, in_dim, false, prepared);
+        act = static_cast<f16*>(workspace.act);
+    } else {
+        act = activation_tile_or_stage(x, seq, in_dim, splits > 0 && !down32,
+                                       prepared, prepared_f16);
+    }
 
     // The packed Q4_0 buffer is viewed as qs bytes and as f16 scale words; both
     // views alias the same model weight storage.
@@ -1355,18 +1366,32 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         } else if (in_dim == 5120) {
             // The z row is 96 output blocks x 2 splits = 192 blocks, the wide
             // wqkv row 160 x 2 = 320 and gate/up 272 x 2 = 544; all three take
-            // the three-block-bound f16-partials artifact. Partial chunks keep
-            // their serial kernel: the serial split2 on z, the unsplit pipe on
-            // the wide rows, whose split route needs the full tile.
+            // the three-block-bound f16-partials artifact. The seq 32 partial
+            // chunk runs the 32-token N32 artifact over the unpadded activation;
+            // wider partial chunks and the full tile keep the padded N128
+            // artifact, and routes without f16 partials keep their serial
+            // kernel (the serial split2 on z, the unsplit pipe on the wide
+            // rows, whose split route needs the full tile).
             if (splits == 2) {
                 if (f16_partials) {
-                    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
-                        sgrid, 128, kPipeRingShared>>>(
-                        wq, wd, act,
-                        static_cast<__half*>(workspace.partials),
-                        static_cast<unsigned>(in_dim),
-                        static_cast<unsigned>(out_dim),
-                        static_cast<unsigned>(kSplitSeq));
+                    if (wide32) {
+                        cuda::launch_chain(
+                            true, dim3(128),
+                            __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe_n32,
+                            sgrid, wq, wd, act,
+                            static_cast<__half*>(workspace.partials),
+                            static_cast<unsigned>(in_dim),
+                            static_cast<unsigned>(out_dim),
+                            static_cast<unsigned>(32), nullptr, nullptr);
+                    } else {
+                        __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
+                            sgrid, 128, kPipeRingShared>>>(
+                            wq, wd, act,
+                            static_cast<__half*>(workspace.partials),
+                            static_cast<unsigned>(in_dim),
+                            static_cast<unsigned>(out_dim),
+                            static_cast<unsigned>(kSplitSeq));
+                    }
                 } else if (wide_5120_split(in_dim, seq, out_dim)) {
                     __choreo_device_q4_0_wgmma_5120_split2_b3<<<
                         sgrid, 128, kPipeRingShared>>>(
@@ -1486,7 +1511,7 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                 static_cast<unsigned>(kSplitSeq));
         }
         combine_to_output(seq, out_dim, splits, epilogue, y, f16_partials,
-                          down32 ? 32 : kSplitSeq);
+                          (down32 || wide32) ? 32 : kSplitSeq);
         return cuda::finish_launch();
     }
     if (in_dim == 5120) {
