@@ -42,7 +42,9 @@
 // f16 output tile uses a 40-f16 (80 B) row stride (2,560 B at act_s0 + 0) so
 // the stmatrix epilogue loses its bank conflict; the row-major shared->global
 // copy reads the logical [64, 32] layout at stride 40 and writes 16-byte chunks
-// with an M guard, and global partials stay bitwise.
+// without an M guard (the arm routes only out_dim % 64 == 0, and the shape is
+// pinned to K = 6144, N = 32, col_base = 0 with the activation copy predicate
+// constant true), and global partials stay bitwise.
 // Programmatic dependent launch: the hand-written kernel calls chain_wait()
 // before its first global access and chain_trigger() after its last partial
 // store, matching the Q4_0 and Q4_1 sibling arms; both are no-ops on an
@@ -161,8 +163,13 @@ __device__ static inline void store_fragment_d_stmatrix_f32_f16_strided_q5k_n32(
 
 __global__ __launch_bounds__(128, 1) void
 __choreo_device_f16_gemm_6144_split4_q5k_n32(const unsigned char* packed, f16* act,
-                                         f16* output, unsigned K, unsigned M,
-                                         unsigned N) {
+                                         f16* output, unsigned /*K*/, unsigned M,
+                                         unsigned /*N*/) {
+    // Shape pin: the arm routes this artifact only at in_dim 6144, seq 32 and
+    // out_dim % 64 == 0 with grid (out_blocks, 1, 4), so K, N and the column
+    // base are compile-time constants while M stays a runtime argument.
+    constexpr unsigned K = 6144;
+    constexpr unsigned N = 32;
     instinct::kernel::cuda::chain_wait();
     extern __shared__ char __q5k_shared_n32[];
     char* pool = reinterpret_cast<char*>(
@@ -185,7 +192,7 @@ __choreo_device_f16_gemm_6144_split4_q5k_n32(const unsigned char* packed, f16* a
 
     const int tid = threadIdx.x;
     const int row_base = static_cast<int>(blockIdx.x) * 64;
-    const int col_base = static_cast<int>(blockIdx.y) * 32;
+    constexpr int col_base = 0;
     // Each block_k owns cdiv(cdiv(K, TILE_K), SPLIT) K tiles, taken as whole
     // 64-K pairs; K is 6144 here (96 tiles, 12 pairs per split).
     const unsigned pairs = (K + 511) / 512;
@@ -223,8 +230,8 @@ __choreo_device_f16_gemm_6144_split4_q5k_n32(const unsigned char* packed, f16* a
                             packed + src_offset, true);
     };
 
-    // The activation tile: 32 rows x 64 K values, 16 bytes per chunk. Rows
-    // past N are zero-filled exactly like the generated copy's zfill.
+    // The activation tile: 32 rows x 64 K values, 16 bytes per chunk. N is
+    // pinned to 32 and col_base is 0, so every row and chunk is full.
     auto load_act = [&](unsigned tile, f16* tile_smem) {
         auto dst = q5k_act_tile_n32(tile_smem);
         for (int chunk = tid; chunk < 256; chunk += 128) {
@@ -233,8 +240,7 @@ __choreo_device_f16_gemm_6144_split4_q5k_n32(const unsigned char* packed, f16* a
             const int act_row = col_base + row;
             const f16* src = act + static_cast<long>(act_row) * K +
                              static_cast<long>(tile) * 64 + j0;
-            q5k_cp_async_16_n32(&dst(row, j0), src,
-                                act_row < static_cast<int>(N));
+            q5k_cp_async_16_n32(&dst(row, j0), src, true);
         }
     };
 
@@ -397,7 +403,8 @@ __choreo_device_f16_gemm_6144_split4_q5k_n32(const unsigned char* packed, f16* a
 
     // f16 partials: the stmatrix lowering lands the accumulator in a [64, 32]
     // shared tile (stride 40), then 16-byte stores write it to
-    // output[block_k, row, col] with the M guard.
+    // output[block_k, row, col]; every block owns 64 valid rows because the arm
+    // routes only out_dim % 64 == 0.
     f16* out_s = act_s0;
     store_fragment_d_stmatrix_f32_f16_strided_q5k_n32<CUTE_WGMMA_M64K16, 32, 40>(
         out_s, reinterpret_cast<float*>(acc));
@@ -405,14 +412,12 @@ __choreo_device_f16_gemm_6144_split4_q5k_n32(const unsigned char* packed, f16* a
     for (int chunk = tid; chunk < 256; chunk += 128) {
         const int row = chunk >> 2;
         const int col = (chunk & 3) * 8;
-        if (row_base + row < static_cast<int>(M)) {
-            const long dst = (static_cast<long>(blockIdx.z) * M +
-                              (row_base + row)) *
-                                 N +
-                             (col_base + col);
-            *reinterpret_cast<cute::uint128_t*>(output + dst) =
-                *reinterpret_cast<const cute::uint128_t*>(out_s + row * 40 + col);
-        }
+        const long dst = (static_cast<long>(blockIdx.z) * M +
+                          (row_base + row)) *
+                             N +
+                         (col_base + col);
+        *reinterpret_cast<cute::uint128_t*>(output + dst) =
+            *reinterpret_cast<const cute::uint128_t*>(out_s + row * 40 + col);
     }
     // Last global write is issued; let the next chained kernel start while this
     // grid drains its final wave. No-op on an unchained launch.

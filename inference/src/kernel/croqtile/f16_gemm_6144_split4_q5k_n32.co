@@ -23,6 +23,17 @@
 // decode, stmatrix partial store and launch bound, with WARP_N = 32 and the
 // SW64 activation layout -- and would be regenerated from this source once
 // those two lowerings exist.
+//
+// Post-generation repair (shape pin and constant-true guards): the shipped
+// artifact keeps the kernel signature and launch unchanged (K and N parameter
+// slots are unnamed) but pins K = 6144, N = 32 and col_base = 0, while M stays
+// runtime because the arm routes any out_dim multiple of 64. The arm's
+// in_dim 6144 / seq 32 / grid (out_blocks, 1, 4) route therefore makes the
+// activation copy's act_row < N predicate constant true and every output block
+// own exactly 64 valid rows, so the row_base + row < M partial-store guard is
+// dropped. The packed decode, staging rotation, WGMMA order and [split, row,
+// col] partial layout are untouched, so the f16 partials stay bitwise.
+// Reapply after regeneration.
 #define GK 6144
 #define BK 32
 
