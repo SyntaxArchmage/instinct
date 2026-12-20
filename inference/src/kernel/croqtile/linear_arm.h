@@ -11,8 +11,11 @@ namespace instinct::kernel::croqtile {
 // epilogue (None, Residual, SiluMul, Sigmoid, SoftplusAffine) is folded into the
 // transpose/combine pass. A live `prepared_f16` (from a fused gate/up call)
 // replaces the Q4_0 activation quantize + stage with the arm's f16 tile; other
-// dtypes and dead handles stage as usual. Returns Unsupported for dtypes,
-// shapes or devices the arm does not cover, so the plan falls back to Default.
+// dtypes and dead handles stage as usual. Partial seq 32 chunks of the Q4_0
+// 17408x5120 down row run an unpadded 32-token WGMMA tile and combine with a
+// 32-token partial stride; wider partial chunks and the full tile pad to 128
+// tokens. Returns Unsupported for dtypes, shapes or devices the arm does not
+// cover, so the plan falls back to Default.
 cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                         int seq, int out_dim, int in_dim,
                         cuda::EpilogueArgs epilogue, float* y,
@@ -29,7 +32,8 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
 // skips the gate store); `swiglu` optionally receives the f16 swiglu tile the
 // down row can consume as a prepared activation; `prepared_f16` optionally
 // names a caller-owned f16 tile of x, which replaces the staging pass at the
-// full tile while partial chunks always stage the padded 128-row tile;
+// full tile while seq 32 stages the unpadded 32-row tile and wider partial
+// chunks stage the padded 128-row tile;
 // `skip_up` drops the f32 up store when that down row will consume the tile
 // instead (the caller resolves it from the down key).
 cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,

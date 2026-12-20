@@ -17,6 +17,7 @@
 #include "generated/q4_0_wgmma_17408.cu"
 #include "generated/q4_0_wgmma_17408_split4.cu"
 #include "generated/q4_0_wgmma_17408_split4_f16p_pipe.cu"
+#include "generated/q4_0_wgmma_17408_split4_f16p_pipe_n32.cu"
 #include "generated/q4_0_wgmma_17408_split4_pipe.cu"
 #include "generated/q4_1_wgmma_17408_split4.cu"
 #include "generated/q4_1_wgmma_17408_split4_f16p_pipe.cu"
@@ -918,9 +919,12 @@ void stage_activation(const float* x, int seq, int in_dim, bool pad_to_split,
 // Q4_0 and Q5_K paths. `partials_f16` selects the f16-partials read path: full
 // 32x32 tiles use the float4 combine, while partial chunks whose seq is not a
 // multiple of 32 use the scalar combine_epilogue_kernel<__half>.
+// `partial_stride` is the partial row stride: the padded 128-token tile for
+// every route except the seq 32 N32 down tile, which stores 32 tokens per row.
 void combine_to_output(int seq, int out_dim, int splits,
                        cuda::EpilogueArgs epilogue, float* y,
-                       bool partials_f16 = false) {
+                       bool partials_f16 = false,
+                       int partial_stride = kSplitSeq) {
     if (float4_epilogue_route(seq, out_dim, epilogue)) {
         const dim3 tgrid(seq / 32, out_dim / 32);
         // Chained: the combine starts into the split row's drain (its
@@ -931,23 +935,23 @@ void combine_to_output(int seq, int out_dim, int splits,
             cuda::launch_chain(
                 true, dim3(8, 32), combine_epilogue_float4_kernel<__half>, tgrid,
                 static_cast<const __half*>(workspace.partials), y, out_dim, seq,
-                kSplitSeq, splits, epilogue);
+                partial_stride, splits, epilogue);
         } else {
             cuda::launch_chain(
                 true, dim3(8, 32), combine_epilogue_float4_kernel<float>, tgrid,
                 static_cast<const float*>(workspace.partials), y, out_dim, seq,
-                kSplitSeq, splits, epilogue);
+                partial_stride, splits, epilogue);
         }
     } else {
         const dim3 tgrid((seq + 31) / 32, (out_dim + 31) / 32);
         if (partials_f16) {
             combine_epilogue_kernel<__half><<<tgrid, dim3(32, 32)>>>(
                 static_cast<const __half*>(workspace.partials), y, out_dim,
-                seq, kSplitSeq, splits, epilogue);
+                seq, partial_stride, splits, epilogue);
         } else {
             combine_epilogue_kernel<float><<<tgrid, dim3(32, 32)>>>(
                 static_cast<const float*>(workspace.partials), y, out_dim, seq,
-                kSplitSeq, splits, epilogue);
+                partial_stride, splits, epilogue);
         }
     }
 }
@@ -1247,9 +1251,10 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     // launch whose output blocks fit inside a wave leaves that loop on the
     // critical path for every block. Splitting K across output-block-sized
     // slices fills the machine; the combine pass reduces the fixed-order
-    // partials. The split kernels assume exact 64-row/128-token tiles, so a
-    // partial chunk stages a padded 128-token activation and the combine reads
-    // only its first `seq` columns.
+    // partials. The split kernels assume exact 64-row tiles; partial chunks
+    // stage a padded 128-token activation and the combine reads only their
+    // first `seq` columns, except the seq 32 Q4_0 down route which runs the
+    // unpadded 32-token N32 kernel and a 32-token partial stride.
     const int out_blocks = (out_dim + 63) / 64;
     const bool wide_split = wide_5120_split(in_dim, seq, out_dim);
     const int splits =
@@ -1259,9 +1264,6 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
     if (!ensure_workspace(seq, out_dim, in_dim, splits)) {
         return cuda::Status::Error;
     }
-
-    f16* act = activation_tile_or_stage(x, seq, in_dim, splits > 0, prepared,
-                                        prepared_f16);
 
     // The split rows whose store and combine dominate take f16 partials at the
     // full tile when the combine's float4 path applies: the 5120 rows (GDN z,
@@ -1274,6 +1276,14 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
         f16_partials_route(seq, out_dim, epilogue) &&
         ((splits == 2 && in_dim == 5120) || (splits == 4 && in_dim == 17408) ||
          (splits == 4 && in_dim == 6144) || (splits == 8 && in_dim == 5120));
+
+    // The seq 32 partial chunk of the Q4_0 down row runs the 32-token N32
+    // artifact unpadded and writes 32-token partial rows; the full tile and
+    // wider partial chunks keep the padded 128-token artifact.
+    const bool down32 = f16_partials && splits == 4 && in_dim == 17408 &&
+                        seq == 32;
+    f16* act = activation_tile_or_stage(x, seq, in_dim, splits > 0 && !down32,
+                                        prepared, prepared_f16);
 
     // The packed Q4_0 buffer is viewed as qs bytes and as f16 scale words; both
     // views alias the same model weight storage.
@@ -1397,8 +1407,20 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
             // (see the artifact's provenance header) and, when the f16-partials
             // route applies, the f16-partials variant for full and partial
             // tiles alike (the activation tile is padded with zero rows past
-            // seq and the combine reads only the first seq columns).
-            if (f16_partials) {
+            // seq and the combine reads only the first seq columns). The seq 32
+            // partial chunk instead runs the unpadded 32-token N32 artifact and
+            // combines with its 32-token partial stride.
+            if (down32) {
+                // The down row consumes the gate/up combine's output, so its
+                // launch is chained: it starts into the combine's drain and its
+                // own trigger releases the next chained row.
+                cuda::launch_chain(
+                    true, dim3(128),
+                    __choreo_device_q4_0_wgmma_17408_split4_f16p_pipe_n32, sgrid,
+                    wq, wd, act, static_cast<__half*>(workspace.partials),
+                    static_cast<unsigned>(in_dim),
+                    static_cast<unsigned>(out_dim), static_cast<unsigned>(32));
+            } else if (f16_partials) {
                 // The down row consumes the gate/up combine's output, so its
                 // launch is chained: it starts into the combine's drain and its
                 // own trigger releases the next chained row.
@@ -1425,7 +1447,8 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                 static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
                 static_cast<unsigned>(kSplitSeq));
         }
-        combine_to_output(seq, out_dim, splits, epilogue, y, f16_partials);
+        combine_to_output(seq, out_dim, splits, epilogue, y, f16_partials,
+                          down32 ? 32 : kSplitSeq);
         return cuda::finish_launch();
     }
     if (in_dim == 5120) {
