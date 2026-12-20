@@ -2932,7 +2932,7 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
     chain_trigger();
 }
 
-template <int Tokens>
+template <int Tokens, int MinBlocks = kBlocksPerSmTripleTile>
 void launch_q4_triple_tile(const void* first_weight, const void* second_weight,
                            const void* third_weight, const int8_t* xq,
                            const float* xscale, int first_out, int second_out,
@@ -2945,8 +2945,8 @@ void launch_q4_triple_tile(const void* first_weight, const void* second_weight,
     const int third_blocks = (third_out + rows_per_block - 1) / rows_per_block;
     if (in_dim == 5120) {
         launch_chain(true, dim3(kQ4TileWarps * 32),
-            linear_q4_triple_tile_kernel<Tokens, kQ4TileWarps,
-                                         kBlocksPerSmTripleTile, 5120>,
+            linear_q4_triple_tile_kernel<Tokens, kQ4TileWarps, MinBlocks,
+                                         5120>,
             dim3(static_cast<unsigned>(first_blocks + second_blocks +
                                        third_blocks)),
             static_cast<const std::uint8_t*>(first_weight),
@@ -2956,8 +2956,7 @@ void launch_q4_triple_tile(const void* first_weight, const void* second_weight,
             third_y);
     } else {
         launch_chain(true, dim3(kQ4TileWarps * 32),
-            linear_q4_triple_tile_kernel<Tokens, kQ4TileWarps,
-                                         kBlocksPerSmTripleTile, 0>,
+            linear_q4_triple_tile_kernel<Tokens, kQ4TileWarps, MinBlocks, 0>,
             dim3(static_cast<unsigned>(first_blocks + second_blocks +
                                        third_blocks)),
             static_cast<const std::uint8_t*>(first_weight),
@@ -2975,10 +2974,10 @@ void launch_q4_triple_width(int seq, const void* first_weight,
                             float* first_y, float* second_y, float* third_y) {
     switch (seq) {
         case 2:
-            launch_q4_triple_tile<2>(first_weight, second_weight, third_weight,
-                                     xq, xscale, first_out, second_out,
-                                     third_out, in_dim, first_y, second_y,
-                                     third_y);
+            launch_q4_triple_tile<2, 8>(first_weight, second_weight,
+                                        third_weight, xq, xscale, first_out,
+                                        second_out, third_out, in_dim, first_y,
+                                        second_y, third_y);
             break;
         case 3:
             launch_q4_triple_tile<3>(first_weight, second_weight, third_weight,
