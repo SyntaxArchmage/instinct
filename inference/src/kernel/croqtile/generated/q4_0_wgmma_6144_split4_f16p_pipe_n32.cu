@@ -1,6 +1,6 @@
 // Generated artifact by CroqTile (choreo 1.0.8.pre-beta) -- do not edit.
 // CroqTile: Apache-2.0 with CHOREO exceptions; CUTLASS: BSD-3-Clause.
-// Source: q4_0_wgmma_6144_split4_f16p_pipe_n32.co (sha256 4d753bd57fa2af5efc963141d4b752ca64f5ef5d87dcad7131fa518258fac107)
+// Source: q4_0_wgmma_6144_split4_f16p_pipe_n32.co (sha256 e065aac30ffb4c5c68fa59a6b29d220c529bc8ba4fddbed584c2040343ca3215)
 // Command: choreo -es -t cute -arch=sm_90a q4_0_wgmma_6144_split4_f16p_pipe_n32.co -o generated/q4_0_wgmma_6144_split4_f16p_pipe_n32.cu
 // Post-generation repair: choreo 1.0.8.pre-beta emits future_ring<6> sized and
 // initialized for one 32-thread group (threadIdx.x <= 1, 8+127 dynamic shared
@@ -60,18 +60,25 @@
 // layout, the 18-byte block decode and the staged bytes are unchanged, and
 // every row start stays 8-byte aligned (gmem row stride 3456, stage offset 72,
 // block base 221184, shared stage stride 4608 and row 72), so the f16 partials
-// stay bitwise. The rows bound is predicated per atom (the column predicate
-// 3456 - anon * 72 is 72 for every reachable anon), so the zero-fill semantics
-// match the emitted elem_less form. Reapply after regeneration.
+// stay bitwise. The wo32 route only enters with out_dim % 64 == 0, so
+// grid.x = M/64 and every block owns 64 valid rows; the per-atom ZFILL
+// predicate is folded to constant true (see the constant-true copies entry
+// below). Reapply after regeneration.
+// Post-generation repair (constant-true copies): the wo32 route only enters
+// with out_dim % 64 == 0, so grid.x = M/64 and every block owns exactly 64
+// valid rows. The M-tail rows computation, the per-atom row < rows ZFILL
+// predicate and the row_base + r < M output-store guard are therefore folded to
+// true / unconditional full-block stores. The copied bytes and stored values
+// are identical, so the f16 partials stay bitwise. Reapply after regeneration.
 // Post-generation repair (bank-conflict row padding): the f16 output tile uses
 // a 40-f16 (80 B) row stride so the stmatrix epilogue loses its 32-way bank
 // conflict (2,560 B at anon_18 + 0, reusing the activation arena). The local
 // store_fragment_d_stmatrix_f32_f16_strided_q4_0_6144_n32 helper matches
-// choreo's f32->f16 stmatrix math with the padded stride, and the guarded
-// manual row-major store reads the logical [64, 32] layout from the 40-stride
-// tile to the global [split, row, 32] layout. Global layout, dequant values
-// and arithmetic are untouched, so the f16 partials stay bitwise. Reapply
-// after regeneration.
+// choreo's f32->f16 stmatrix math with the padded stride, and the manual
+// row-major store reads the logical [64, 32] layout from the 40-stride tile to
+// the global [split, row, 32] layout; every block owns 64 valid rows, so no
+// store guard is needed. Global layout, dequant values and arithmetic are
+// untouched, so the f16 partials stay bitwise. Reapply after regeneration.
 // Post-generation repair (programmatic dependent launch): chain_wait() is
 // inserted before the kernel's first global access and chain_trigger() after
 // the last global write, so the wo launch can be chained and let its successor
@@ -202,16 +209,14 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_6144_split4
   float __frag_init_val0 = 0.000000f;
   for (int idx = 0; idx < 16; ++idx)
     acc[idx] = __frag_init_val0;
-  // Post-generation repair (coalesced wq stage copy): see the header entry.
-  // Consecutive lanes cover consecutive 8-byte atom slots, so a warp instruction
-  // spans three whole 72-byte rows in nine sectors instead of two lanes per
-  // strided row in 32 sectors.
+  // Post-generation repair (constant-true copies): the wo32 route only
+  // launches out_dim % 64 == 0 rows, so every block owns 64 valid rows and the
+  // per-atom ZFILL predicate is constant true. See the header entry.
   auto load_wq = [&](int s) {
     constexpr int kAtomsPerRow = 72 / 8;   // nine 8-byte atoms fill one row
     constexpr int kSlots = 64 * kAtomsPerRow;
     constexpr int kThreads = 128;          // this block's fixed width
     constexpr int kPasses = (kSlots + kThreads - 1) / kThreads;
-    const unsigned rows = M - blockIdx.x * 64 < 64 ? M - blockIdx.x * 64 : 64;
     const unsigned char* gsrc =
         (unsigned char*)wq + (blockIdx.x * 221184 + (base + s) * 72);
     unsigned char* sdst = wq_s + (s % 3) * 4608;
@@ -223,7 +228,7 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_6144_split4
         cute::SM80_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint64_t, cute::uint64_t>::copy(
             *reinterpret_cast<const cute::uint64_t*>(gsrc + row * 3456 + atom * 8),
             *reinterpret_cast<cute::uint64_t*>(sdst + row * 72 + atom * 8),
-            row < static_cast<int>(rows));
+            true);
       }
     }
   };
@@ -303,11 +308,10 @@ __global__ void __launch_bounds__(128, 3) __choreo_device_q4_0_wgmma_6144_split4
   {
     f16* dst = (f16*)output + (static_cast<std::size_t>(M) * N * blockIdx.z +
                                static_cast<std::size_t>(blockIdx.x) * 64 * N);
-    const int row_base = static_cast<int>(blockIdx.x) * 64;
     for (int idx = static_cast<int>(threadIdx.x); idx < 64 * 32; idx += 128) {
       const int r = idx / 32;
       const int c = idx % 32;
-      if (row_base + r < static_cast<int>(M)) dst[r * N + c] = output_s[r * 40 + c];
+      dst[r * N + c] = output_s[r * 40 + c];
     }
   }
   // Last global write is issued; let the next chained kernel start while this

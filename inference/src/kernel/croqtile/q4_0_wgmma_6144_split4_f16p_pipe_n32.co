@@ -22,9 +22,15 @@
 // reaches this artifact at in_dim 6144, seq 32 and out_dim % 64 == 0, so the
 // checked-in kernel keeps the runtime K/N parameter slots (the arm's launch is
 // unchanged) but pins K = 6144 and N = 32 as constants, which folds the split
-// bound, the activation stride, the cp.async predicate math and the K % 8 == 0
-// copy fallback; the values are the same, so the partials stay bitwise.
-// Reapply after regeneration.
+// bound, the activation stride, the cp.async predicate math, the M-tail store
+// guard and the K % 8 == 0 copy fallback; the values are the same, so the
+// partials stay bitwise. Reapply after regeneration.
+// Post-generation repair (constant-true copies): the wo32 route only enters
+// with out_dim % 64 == 0, so grid.x = M/64 and every block owns exactly 64
+// valid rows. The M-tail rows computation, the per-atom row < rows ZFILL
+// predicate and the row_base + r < M output-store guard are therefore folded to
+// true/unconditional full-block stores; the copied bytes and stored values are
+// identical, so the f16 partials stay bitwise. Reapply after regeneration.
 // Post-generation repair (stage-sourced scale): the emitted dequant reads each
 // block's f16 scale from the global wd view; the same 18-byte block is already
 // staged in wq_s, so the repair reads the scale from the head of that staged
