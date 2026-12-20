@@ -152,13 +152,14 @@ kc::Status gdn_project(const Config& config, const DeviceGdnWeights& weights,
         weights.z.type() == instinct::kernel::kTypeQ4_0 ||
         weights.beta.type() == instinct::kernel::kTypeQ4_0 ||
         weights.alpha.type() == instinct::kernel::kTypeQ4_0;
-    // At the plan's prefill tile the routed wqkv/z pair reads its activation as
-    // an f16 tile, so the pre-norm fills that tile and skips the q8 workspace
-    // when the pair was the fill's only consumer; the pair then skips its own
-    // staging pass. A narrow Q4_0 beta/alpha row keeps the q8 fill. Any other
-    // width or type keeps today's q8 fill and staging byte for byte.
+    // At the plan's prefill tile and at the seq 32 partial chunk the routed
+    // wqkv/z pair reads its activation as an f16 tile, so the pre-norm fills
+    // that tile and skips the q8 workspace when the pair was the fill's only
+    // consumer; the pair then skips its own staging pass. A narrow Q4_0
+    // beta/alpha row keeps the q8 fill. Any other width or type keeps today's
+    // q8 fill and staging byte for byte.
     const bool wide_tile =
-        seq == kPrefillTile &&
+        (seq == kPrefillTile || seq == 32) &&
         weights.wqkv.type() == instinct::kernel::kTypeQ4_0 &&
         weights.z.type() == instinct::kernel::kTypeQ4_0;
     const bool narrow_q4 =
@@ -258,13 +259,15 @@ kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
     if (status == kc::Status::Ok) {
         // Decode width: the gate-norm epilogue also fills the q8 workspace for
         // the ssm_out row it writes, so the Q5_K projection below consumes it
-        // as a prepared activation instead of quantizing the row again. Prefill
-        // width: the epilogue fills the caller-owned f16 tile instead, so
-        // ssm_out skips its staging pass. Every other width (and a caller that
-        // does not ask for either handle) keeps the plain epilogue.
+        // as a prepared activation instead of quantizing the row again.
+        // Prefill tile and seq 32 partial width: the epilogue fills the
+        // caller-owned f16 tile instead, so ssm_out skips its staging pass.
+        // Every other width (and a caller that does not ask for either handle)
+        // keeps the plain epilogue.
         const float* ssm_norm = static_cast<const float*>(weights.ssm_norm.data());
         const int rows = seq * dims.n_v_heads;
-        if (ssm_activation != nullptr && seq != kPrefillTile &&
+        const bool prefill_tile = seq == kPrefillTile || seq == 32;
+        if (ssm_activation != nullptr && !prefill_tile &&
             kc::rms_norm_silu_mul_q8_supported(rows, dims.head_v_dim)) {
             std::uint64_t generation = 0;
             status = kc::rms_norm_silu_mul_q8(o, ssm_norm, gated, rows,
@@ -276,7 +279,7 @@ kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
                 ssm_activation->generation = generation;
                 ssm_activation->with_terms = true;
             }
-        } else if (ssm_tile != nullptr && seq == kPrefillTile &&
+        } else if (ssm_tile != nullptr && prefill_tile &&
                    kc::rms_norm_silu_mul_q8_supported(rows, dims.head_v_dim)) {
             // The tile covers [seq, d_inner] exactly like the ssm_out staging
             // pass over the rows the epilogue writes. When the routed Q5_K

@@ -16,8 +16,10 @@ namespace instinct::kernel::croqtile {
 // rows (attention wq, GDN z/wqkv and MLP gate/up), the attention wo 6144x5120
 // row and the Q5_K 6144x5120 ssm_out row run unpadded 32-token WGMMA tiles and
 // combine with a 32-token partial stride; wider partial chunks and the full
-// tile pad to 128 tokens. Returns Unsupported for dtypes, shapes or devices the
-// arm does not cover, so the plan falls back to Default.
+// tile pad to 128 tokens. The seq 32 gate/up, GDN pair and Q5_K ssm_out chunks
+// also consume a live caller-owned f16 activation tile when present, skipping
+// the q8-to-f16 staging pass. Returns Unsupported for dtypes, shapes or devices
+// the arm does not cover, so the plan falls back to Default.
 cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
                         int seq, int out_dim, int in_dim,
                         cuda::EpilogueArgs epilogue, float* y,
@@ -34,8 +36,8 @@ cuda::Status linear_arm(const void* weight, std::int32_t w_type, const float* x,
 // skips the gate store); `swiglu` optionally receives the f16 swiglu tile the
 // down row can consume as a prepared activation; `prepared_f16` optionally
 // names a caller-owned f16 tile of x, which replaces the staging pass at the
-// full tile while seq 32 stages the unpadded 32-row tile and wider partial
-// chunks stage the padded 128-row tile;
+// full tile and at seq 32 (which stages the unpadded 32-row tile otherwise),
+// while wider partial chunks stage the padded 128-row tile;
 // `skip_up` drops the f32 up store when that down row will consume the tile
 // instead (the caller resolves it from the down key).
 cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
@@ -81,12 +83,12 @@ struct NarrowPairLeg {
 // different heights, so one activation staging and one paired combine replace
 // the two calls' staging and combines; a live `prepared_f16` replaces the
 // staging pass at the full 128-token tile, while a 32-multiple partial chunk
-// stages once from the prepared q8 handle (or x): the seq 32 chunk uses the
-// unpadded 32-row activation and N=32 artifact, wider chunks stage the padded
-// 128-row tile, and both combine only their first seq token tiles. Only the
-// plan's exact Q4_0 10240x5120 and 6144x5120 b3 split2 f16-partials pair fuses
-// at seq 128 or a 32-multiple partial chunk up to it; anything else returns
-// Unsupported so
+// consumes a live caller-owned tile or stages once from the prepared q8 handle
+// (or x): the seq 32 chunk uses the unpadded 32-row activation and N=32
+// artifact, wider chunks stage the padded 128-row tile, and both combine only
+// their first seq token tiles. Only the plan's exact Q4_0 10240x5120 and
+// 6144x5120 b3 split2 f16-partials pair fuses at seq 128 or a 32-multiple
+// partial chunk up to it; anything else returns Unsupported so
 // the caller falls back to the two bitwise calls. A non-null `narrow_leg` also runs
 // the beta/alpha pair on the default stream between the wqkv grid and the join
 // on z's overlay event, where it fills the slower wide row's tail; the leg is

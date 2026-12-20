@@ -75,12 +75,13 @@ kc::Status swiglu_mlp_block(const Config& config, const DeviceMlpWeights& weight
     // gate and up share `normed`; one fused norm+quantization feeds both.
     const bool q4_shared = weights.gate.type() == instinct::kernel::kTypeQ4_0 ||
                            weights.up.type() == instinct::kernel::kTypeQ4_0;
-    // At the plan's prefill tile the routed gate/up pair reads its activation as
-    // an f16 tile, so the pre-norm fills that tile and skips the q8 workspace
-    // (the pair was the fill's only consumer); the pair then skips its own
-    // staging pass. Every other width keeps the q8 fill and staging.
+    // At the plan's prefill tile and at the seq 32 partial chunk the routed
+    // gate/up pair reads its activation as an f16 tile, so the pre-norm fills
+    // that tile and skips the q8 workspace (the pair was the fill's only
+    // consumer); the pair then skips its own staging pass. Every other width
+    // keeps the q8 fill and staging.
     constexpr int kPrefillTile = 128;
-    const bool producer_tile = q4_shared && seq == kPrefillTile;
+    const bool producer_tile = q4_shared && (seq == kPrefillTile || seq == 32);
     const bool q8_fill = q4_shared && !producer_tile;
     kc::Q4Activation q4;
     // The fused pair's swiglu reaches the down row as an f16 activation; gate

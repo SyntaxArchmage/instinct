@@ -1078,7 +1078,9 @@ f16* activation_tile_or_stage(const float* x, int seq, int in_dim, bool pad,
 // ssm_out shape (in_dim 6144, out_dim 5120, Residual) at the full tile and
 // partial chunks up to it, so everything else stays on Default. A live
 // prepared f16 tile (the gate-norm epilogue's fill) replaces the activation
-// staging pass exactly as it does on the Q4_0 and Q4_1 arms.
+// staging pass at the full tile and at the seq 32 partial chunk (which stages
+// the unpadded 32-row tile otherwise); wider partial chunks stage the padded
+// 128-row tile from the prepared q8 handle (or x).
 cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_dim,
                          int in_dim, cuda::EpilogueArgs epilogue, float* y,
                          const cuda::Q4Activation* prepared,
@@ -1105,15 +1107,16 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
     const bool want_f16p = f16_partials_route(seq, out_dim, epilogue);
     const bool q5k_n32 = want_f16p && seq == 32 && q5k_n32_pipe_available();
 
-    // A partial chunk's caller-owned f16 tile may hold only its seq rows, so
-    // only the full tile consumes it. The seq 32 partial chunk runs the
-    // unpadded 32-row activation; wider partial chunks stage the padded
-    // 128-row tile once from the prepared q8 handle (or x).
+    // A caller-owned f16 tile may hold only its seq rows. The full tile and
+    // the seq 32 partial chunk consume a live tile when present (the seq 32
+    // chunk runs the unpadded 32-row activation, staging from the prepared q8
+    // handle or x otherwise); wider partial chunks stage the padded 128-row
+    // tile once from the prepared q8 handle (or x).
     const cuda::F16Activation* tile =
         seq == kSplitSeq ? prepared_f16 : nullptr;
     f16* act = q5k_n32
                    ? activation_tile_or_stage(x, seq, in_dim, false, prepared,
-                                              nullptr)
+                                              prepared_f16)
                    : activation_tile_or_stage(x, seq, in_dim, true, prepared,
                                               tile);
 
@@ -1620,10 +1623,10 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     // The fused route is the plan's gate/up shape: Q4_0 weights, 17408x5120
     // at the 128-token tile or any 32-multiple partial prefill chunk. The
     // 32-token partial chunk runs its dedicated N=32 WGMMA artifact over the
-    // 32 staged activation rows; wider partial chunks and the full tile keep
-    // the N=128 artifact over the padded 128-row activation, and the paired
-    // combine reads only the first seq token tiles in both cases. Anything
-    // else stays with the caller's two calls.
+    // live caller-owned f16 tile or 32 staged activation rows; wider partial
+    // chunks and the full tile keep the N=128 artifact over the padded 128-row
+    // activation, and the paired combine reads only the first seq token tiles
+    // in both cases. Anything else stays with the caller's two calls.
     if (gate_type != instinct::kernel::kTypeQ4_0 ||
         up_type != instinct::kernel::kTypeQ4_0) {
         return cuda::Status::Unsupported;
@@ -1655,10 +1658,11 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     }
 
     // gate and up share the prepared activation: consume the caller-owned f16
-    // tile when one is live at the full tile, otherwise stage once into the
-    // padded 128-row tile (a partial chunk's f16 tile may hold only its seq
-    // rows), and run both bounded 2-way f16-partials kernels in one packed grid
-    // before the paired combine. The grid's y dimension selects the matrix
+    // tile when one is live at the full tile or the seq 32 partial chunk,
+    // otherwise stage once into the padded 128-row tile (a wider partial
+    // chunk's f16 tile may hold only its seq rows), and run both bounded 2-way
+    // f16-partials kernels in one packed grid before the paired combine. The
+    // grid's y dimension selects the matrix
     // (weight view and partials), so the 272 output blocks x 2 splits of both
     // matrices form a single 1088-block launch instead of two 544-block ones
     // that each end in a half-empty wave; the token block stays 0, which is
@@ -1667,10 +1671,11 @@ cuda::Status linear_gate_up(const void* gate_weight, const void* up_weight,
     // so the kernels write half the bytes and the combine reads half.
     f16* act;
     if (seq == 32) {
-        // The 32-token WGMMA tile consumes the unpadded activation rows; stage
-        // them once from the prepared q8 handle (or x) into workspace.act.
-        stage_activation(x, seq, in_dim, false, prepared);
-        act = static_cast<f16*>(workspace.act);
+        // The 32-token WGMMA tile consumes the unpadded activation rows; consume
+        // a live caller-owned f16 tile when present, else stage them once from
+        // the prepared q8 handle (or x) into workspace.act.
+        act = activation_tile_or_stage(x, seq, in_dim, false, prepared,
+                                       prepared_f16);
     } else {
         const cuda::F16Activation* tile =
             seq == kSplitSeq ? prepared_f16 : nullptr;
