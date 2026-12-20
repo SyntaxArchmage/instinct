@@ -1326,6 +1326,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     chain_trigger();
 }
 
+template <int StaticOutDim = 0>
 __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
     linear_q4_dp4a_gate_up_full2_kernel(
         const std::uint8_t* __restrict__ gate_weight,
@@ -1335,7 +1336,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
         float* __restrict__ up_y, int8_t* __restrict__ q8_out,
         float* __restrict__ q8_scales_out) {
     chain_wait();
-    linear_q4_dp4a_gate_up_sequential_body<2, 4>(
+    linear_q4_dp4a_gate_up_sequential_body<2, 4, false, 0, StaticOutDim>(
         gate_weight, up_weight, xq, xscale, out_dim, in_dim, gate_y, up_y,
         q8_out, q8_scales_out);
     chain_trigger();
@@ -2316,18 +2317,29 @@ void launch_q4_dp4a_gate_up_full8(const void* gate_weight, const void* up_weight
     }
 }
 
-// The width-2 sequential full-tile gate/up/q8 fusion at its three-block bound.
+// The width-2 sequential full-tile gate/up/q8 fusion. The deployed 5120/17408
+// shape pins out_dim so its full 32-row block grid folds the row clamps and
+// store guard; other shapes keep the runtime kernel.
 void launch_q4_dp4a_gate_up_full2(const void* gate_weight, const void* up_weight,
                                   const int8_t* xq, const float* xscale,
                                   int out_dim, int in_dim, float* gate_y,
                                   float* up_y, int8_t* q8_out,
                                   float* q8_scales_out) {
-    launch_chain(true, kThreadsPerBlock,
-        linear_q4_dp4a_gate_up_full2_kernel,
-        tile_grid<2, kRowsPerWarp>(2, out_dim),
-        static_cast<const std::uint8_t*>(gate_weight),
-        static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
-        gate_y, up_y, q8_out, q8_scales_out);
+    if (in_dim == 5120 && out_dim == 17408) {
+        launch_chain(true, kThreadsPerBlock,
+            linear_q4_dp4a_gate_up_full2_kernel<17408>,
+            tile_grid<2, kRowsPerWarp>(2, out_dim),
+            static_cast<const std::uint8_t*>(gate_weight),
+            static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim,
+            in_dim, gate_y, up_y, q8_out, q8_scales_out);
+    } else {
+        launch_chain(true, kThreadsPerBlock,
+            linear_q4_dp4a_gate_up_full2_kernel<0>,
+            tile_grid<2, kRowsPerWarp>(2, out_dim),
+            static_cast<const std::uint8_t*>(gate_weight),
+            static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim,
+            in_dim, gate_y, up_y, q8_out, q8_scales_out);
+    }
 }
 
 // The width-4 sequential full-tile gate/up/q8 fusion at its three-block bound.
