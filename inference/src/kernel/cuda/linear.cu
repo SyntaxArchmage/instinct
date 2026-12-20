@@ -2081,9 +2081,10 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
     if constexpr (Tokens == kTokensPerWarp && Rows == kRowsPerWarp) {
         // Transposed grid: token tiles on blockIdx.x, row blocks on blockIdx.y,
         // so the token tiles of one row block are co-scheduled for L2 reuse.
-        // Narrow outputs (the 5120-row down/wo matrices) halve the row block to
-        // 16 rows in a four-warp CTA, removing the 160-block grid tail and
-        // raising the register budget to 168 at the grid's three-block ceiling.
+        // Narrow 5120-row outputs run a sixteen-warp Rows=3 static-width tile
+        // (48 rows/block, one block per SM) for the Q4_0 down and attention
+        // out rows and the Q4_1 down rows; the 5120-width narrow rows keep the
+        // four-warp transposed tile at the three-block bound.
         if (narrow_rows3(out_dim)) {
             const dim3 narrow =
                 tile_grid<Tokens, Rows, kQ4TileWarps>(tokens, out_dim);
@@ -2107,14 +2108,14 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
                         weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
                 } else if (in_dim == 6144 && tokens == Tokens) {
                     // The 5120-row attention-output matrix (in_dim 6144) runs
-                    // the static width with two units in flight on the same
-                    // four-warp transposed grid for a single decode token
-                    // tile; multi-tile prefill keeps the generic path so the
-                    // registered seq-16 CroqTile arm guard stays clear.
+                    // the same sixteen-warp three-row static-width tile for a
+                    // single decode token tile; multi-tile prefill keeps the
+                    // generic path so the registered seq-16 CroqTile arm guard
+                    // stays clear.
+                    const dim3 rows3 = tile_grid<Tokens, 3, 16>(tokens, out_dim);
                     launch_q4_dp4a_kernel_config<
-                        Unit, Tokens, Rows, kQ4TileWarps,
-                        kBlocksPerSmNarrowFull, 2, kWalkRowPointers, 6144>(
-                        weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
+                        Unit, Tokens, 3, 16, 1, 2, false, 6144>(
+                        weight, xq, xscale, rows3, out_dim, in_dim, epilogue, y);
                 } else {
                     launch_q4_dp4a_kernel_config<
                         Unit, Tokens, Rows, kQ4TileWarps,
@@ -2123,10 +2124,12 @@ void launch_q4_dp4a_tile(const void* weight, const int8_t* xq, const float* xsca
                 }
             } else {
                 if (in_dim == 17408) {
+                    // The Q4_1 5120-row down matrix takes the same sixteen-warp
+                    // three-row static-width tile as its Q4_0 sibling.
+                    const dim3 rows3 = tile_grid<Tokens, 3, 16>(tokens, out_dim);
                     launch_q4_dp4a_kernel_config<
-                        Unit, Tokens, Rows, kQ4TileWarps,
-                        kBlocksPerSmNarrowFull, 1, kWalkRowPointers, 17408>(
-                        weight, xq, xscale, grid, out_dim, in_dim, epilogue, y);
+                        Unit, Tokens, 3, 16, 1, 2, false, 17408>(
+                        weight, xq, xscale, rows3, out_dim, in_dim, epilogue, y);
                 } else {
                     launch_q4_dp4a_kernel_config<
                         Unit, Tokens, Rows, kQ4TileWarps,
