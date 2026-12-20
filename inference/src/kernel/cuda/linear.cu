@@ -794,10 +794,15 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
 
 // Two plain Q4_0 matrices of one shape over a shared q8 activation: blockIdx.z
 // picks the (weight, output) arm and both run the identical tile body, so each
-// output is bitwise with its single-matrix kernel.
-template <int Tokens, int Rows>
-__global__ void __launch_bounds__(kThreadsPerBlock,
-                                 Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows)
+// output is bitwise with its single-matrix kernel. The full prefill pair
+// (Tokens=8, in_dim 5120) runs the static-width row-walking four-warp Rows=2
+// configuration at a five-block bound; all other pair launches keep the generic
+// template defaults.
+template <int Tokens, int Rows,
+          int CtaWarps = kWarpRowsPerBlock,
+          int MinBlocks = (Rows == 1 ? kBlocksPerSmDecode : kBlocksPerSmRows),
+          bool WalkRowPointers = false, int StaticInDim = 0>
+__global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
     linear_q4_dp4a_pair_kernel(const std::uint8_t* __restrict__ weight0,
                                const std::uint8_t* __restrict__ weight1,
                                const int8_t* __restrict__ xq,
@@ -806,8 +811,23 @@ __global__ void __launch_bounds__(kThreadsPerBlock,
                                float* __restrict__ y1) {
     chain_wait();
     const bool second = blockIdx.z != 0;
-    dp4a_tile<Q4_0Block, Tokens, Rows>(second ? weight1 : weight0, xq, xscale,
-                                       out_dim, in_dim, {}, second ? y1 : y0);
+    if constexpr (WalkRowPointers || StaticInDim != 0) {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warp = static_cast<int>(threadIdx.x) >> 5;
+        const int warps = static_cast<int>(blockDim.x) >> 5;
+        const WarpTile<Rows, Tokens> tile{
+            lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
+            (static_cast<int>(blockIdx.x) * warps + warp) * Rows,
+            static_cast<int>(blockIdx.y) * Tokens};
+        dp4a_tile_generic_tile<Q4_0Block, Tokens, Rows, 2, WalkRowPointers,
+                               StaticInDim>(
+            second ? weight1 : weight0, xq, xscale, out_dim, in_dim, {},
+            second ? y1 : y0, tile);
+    } else {
+        dp4a_tile<Q4_0Block, Tokens, Rows>(second ? weight1 : weight0, xq,
+                                           xscale, out_dim, in_dim, {},
+                                           second ? y1 : y0);
+    }
     chain_trigger();
 }
 
@@ -2200,6 +2220,23 @@ template <int Tokens, int Rows>
 void launch_q4_dp4a_pair_tile(const void* weight0, const void* weight1,
                               const int8_t* xq, const float* xscale, int tokens,
                               int out_dim, int in_dim, float* y0, float* y1) {
+    if constexpr (Tokens == kTokensPerWarp && Rows == kRowsPerWarp) {
+        if (in_dim == 5120) {
+            constexpr int kWarps = kQ4TileWarps;
+            constexpr int kRows = 2;
+            const int rows_per_block = kWarps * kRows;
+            const dim3 grid(
+                (out_dim + rows_per_block - 1) / rows_per_block,
+                tokens / Tokens, 2u);
+            launch_chain(true, dim3(kWarps * 32),
+                linear_q4_dp4a_pair_kernel<Tokens, kRows, kWarps,
+                                           kBlocksPerSmPairTile, true, 5120>,
+                grid, static_cast<const std::uint8_t*>(weight0),
+                static_cast<const std::uint8_t*>(weight1), xq, xscale, out_dim,
+                in_dim, y0, y1);
+            return;
+        }
+    }
     const dim3 grid = tile_grid<Tokens, Rows>(tokens, out_dim);
     launch_chain(true, kThreadsPerBlock,
         linear_q4_dp4a_pair_kernel<Tokens, Rows>, dim3(grid.x, grid.y, 2u),
