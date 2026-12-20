@@ -1695,8 +1695,10 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
     // The fused route is the plan's GDN wqkv/z pair: Q4_0 weights, 10240x5120
     // and 6144x5120 at the 128-token tile or any 32-multiple partial prefill
     // chunk up to it, where both rows run the bounded 2-way split with f16
-    // partials over a padded 128-row activation. Anything else stays with the
-    // caller's two calls.
+    // partials. The 32-token chunk uses the dedicated N=32 artifact over the
+    // unpadded 32-row activation; wider chunks and the full tile keep the N=128
+    // artifact over the padded 128-row activation. Anything else stays with
+    // the caller's two calls.
     if (type0 != instinct::kernel::kTypeQ4_0 ||
         type1 != instinct::kernel::kTypeQ4_0) {
         return cuda::Status::Unsupported;
@@ -1736,8 +1738,12 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
     // optional narrow leg (beta/alpha, independent of both rows) runs on the
     // default stream between wqkv and that wait and fills z's tail instead of
     // following the combine.
-    f16* act =
-        activation_tile_or_stage(x, seq, in_dim, true, prepared, prepared_f16);
+    const bool partial32 = seq == 32;
+    f16* act = partial32
+                   ? activation_tile_or_stage(x, seq, in_dim, false, prepared,
+                                              prepared_f16)
+                   : activation_tile_or_stage(x, seq, in_dim, true, prepared,
+                                              prepared_f16);
     auto* wq0 =
         const_cast<unsigned char*>(static_cast<const unsigned char*>(weight0));
     auto* wd0 = reinterpret_cast<f16*>(const_cast<void*>(weight0));
@@ -1750,20 +1756,37 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
         cudaStreamWaitEvent(overlay.stream, overlay.tile_ready) != cudaSuccess) {
         return cuda::Status::Error;
     }
-    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<sgrid1, 128,
-                                                          kPipeRingShared,
-                                                          overlay.stream>>>(
-        wq1, wd1, act, static_cast<__half*>(workspace.partials_up),
-        static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim1),
-        static_cast<unsigned>(kSplitSeq));
+    if (partial32) {
+        __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe_n32<<<
+            sgrid1, 128, 0, overlay.stream>>>(
+            wq1, wd1, act, static_cast<__half*>(workspace.partials_up),
+            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim1),
+            static_cast<unsigned>(32));
+    } else {
+        __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<sgrid1, 128,
+                                                              kPipeRingShared,
+                                                              overlay.stream>>>(
+            wq1, wd1, act, static_cast<__half*>(workspace.partials_up),
+            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim1),
+            static_cast<unsigned>(kSplitSeq));
+    }
     if (cudaEventRecord(overlay.pair_done, overlay.stream) != cudaSuccess) {
         return cuda::Status::Error;
     }
-    __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
-        sgrid0, 128, kPipeRingShared>>>(
-        wq0, wd0, act,
-        static_cast<__half*>(workspace.partials), static_cast<unsigned>(in_dim),
-        static_cast<unsigned>(out_dim0), static_cast<unsigned>(kSplitSeq));
+    if (partial32) {
+        __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe_n32<<<
+            sgrid0, 128>>>(
+            wq0, wd0, act, static_cast<__half*>(workspace.partials),
+            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim0),
+            static_cast<unsigned>(32));
+    } else {
+        __choreo_device_q4_0_wgmma_5120_split2_b3_f16p_pipe<<<
+            sgrid0, 128, kPipeRingShared>>>(
+            wq0, wd0, act,
+            static_cast<__half*>(workspace.partials),
+            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim0),
+            static_cast<unsigned>(kSplitSeq));
+    }
     if (narrow_leg != nullptr) {
         // The narrow pair reads the same f32 activation with its own F32
         // weights and only the scan consumes its outputs, so it runs here
@@ -1782,11 +1805,12 @@ cuda::Status linear_pair_varying(const void* weight0, const void* weight1,
         return cuda::Status::Error;
     }
     const dim3 tgrid(seq / 32, (out_dim0 + out_dim1) / 32);
+    const int partial_stride = partial32 ? 32 : kSplitSeq;
     cuda::launch_chain(
         true, dim3(8, 32), combine_pair_varying_float4_kernel, tgrid,
         static_cast<const __half*>(workspace.partials),
         static_cast<const __half*>(workspace.partials_up), y0, y1, out_dim0,
-        out_dim1, kSplitSeq, kSplits);
+        out_dim1, partial_stride, kSplits);
     return cuda::finish_launch();
 }
 
