@@ -42,6 +42,7 @@
 #include "generated/f16_gemm_6144_split4_f16p_pipe.cu"
 #include "generated/f16_gemm_6144_split4_pipe.cu"
 #include "generated/f16_gemm_6144_split4_q5k.cu"
+#include "generated/f16_gemm_6144_split4_q5k_n32.cu"
 
 namespace instinct::kernel::croqtile {
 namespace {
@@ -1011,6 +1012,20 @@ bool q5k_pipe_available() {
     return ok;
 }
 
+// The Q5_K row's 32-token companion carries a 38912-byte pool of three 4 KB
+// activation tiles, two weight tiles and the packed hq/ql stages in dynamic
+// shared memory, so its launch opts into that pool once. If the attribute
+// cannot be set, the seq 32 partial chunk falls back to the padded N128 kernel.
+bool q5k_n32_pipe_available() {
+    static const bool ok = [] {
+        return cudaFuncSetAttribute(
+                   __choreo_device_f16_gemm_6144_split4_q5k_n32,
+                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                   kQ5KSharedBytes_n32) == cudaSuccess;
+    }();
+    return ok;
+}
+
 // The f16 tile a live prepared handle names, shared by the Q4_0 and Q4_1 down
 // paths and the fused gate/up pair. A caller-owned tile is identified by
 // `data` (the owner keeps it alive for the call, so the handle carries no
@@ -1051,16 +1066,17 @@ f16* activation_tile_or_stage(const float* x, int seq, int in_dim, bool pad,
 }
 
 // Q5_K shares the split-K geometry with the Q4_0 arm but not the weight path.
-// At the full 128-token tile with the float4 combine the GEMM decodes the packed
-// weights into its shared f16 A tile straight from the block headers, so the
-// 63 MB f16 staging pass, the f16 re-read and the per-call factor plane are
-// gone; every other call (a partial chunk, an epilogue outside the float4
-// combine, or a build whose kernel cannot take the dynamic-shared pool) stages
-// the weights to f16 once per call and runs the plain f16 GEMM on them. The
-// plan registers only the ssm_out shape (in_dim 6144, out_dim 5120, seq 128,
-// Residual), so everything else stays on Default. A live prepared f16 tile (the
-// gate-norm epilogue's fill) replaces the activation staging pass exactly as it
-// does on the Q4_0 and Q4_1 arms.
+// At the full 128-token tile and at the seq 32 partial chunk with the float4
+// combine the GEMM decodes the packed weights into its shared f16 A tile
+// straight from the block headers, so the 63 MB f16 staging pass, the f16
+// re-read and the per-call factor plane are gone; every other call (wider
+// partial chunks, an epilogue outside the float4 combine, or a build whose
+// kernel cannot take the dynamic-shared pool) stages the weights to f16 once
+// per call and runs the plain f16 GEMM on them. The plan registers only the
+// ssm_out shape (in_dim 6144, out_dim 5120, Residual) at the full tile and
+// partial chunks up to it, so everything else stays on Default. A live
+// prepared f16 tile (the gate-norm epilogue's fill) replaces the activation
+// staging pass exactly as it does on the Q4_0 and Q4_1 arms.
 cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_dim,
                          int in_dim, cuda::EpilogueArgs epilogue, float* y,
                          const cuda::Q4Activation* prepared,
@@ -1079,19 +1095,41 @@ cuda::Status linear_q5_k(const void* weight, const float* x, int seq, int out_di
         return cuda::Status::Error;
     }
 
-    // A partial chunk's caller-owned f16 tile may hold only its seq rows, so
-    // only the full tile consumes it; a partial chunk stages the padded
-    // 128-row activation once from the prepared q8 handle (or x when none).
-    const cuda::F16Activation* tile =
-        seq == kSplitSeq ? prepared_f16 : nullptr;
-    f16* act = activation_tile_or_stage(x, seq, in_dim, true, prepared, tile);
-
     const int out_blocks = (out_dim + 63) / 64;
     const dim3 grid(out_blocks, 1, kSplits);
     // A supported route (full or partial seq) stores f16 partials and runs the
     // f16-partials pipe kernels when available; the serial f32 GEMM covers
     // shapes and epilogues outside that route.
     const bool want_f16p = f16_partials_route(seq, out_dim, epilogue);
+    const bool q5k_n32 = want_f16p && seq == 32 && q5k_n32_pipe_available();
+
+    // A partial chunk's caller-owned f16 tile may hold only its seq rows, so
+    // only the full tile consumes it. The seq 32 partial chunk runs the
+    // unpadded 32-row activation; wider partial chunks stage the padded
+    // 128-row tile once from the prepared q8 handle (or x).
+    const cuda::F16Activation* tile =
+        seq == kSplitSeq ? prepared_f16 : nullptr;
+    f16* act = q5k_n32
+                   ? activation_tile_or_stage(x, seq, in_dim, false, prepared,
+                                              nullptr)
+                   : activation_tile_or_stage(x, seq, in_dim, true, prepared,
+                                              tile);
+
+    if (q5k_n32) {
+        // The packed weights are read once by the N32 GEMM; the per-group
+        // (d*scale, min_scale*min) factors come from each block's own header.
+        // The chained launch starts into the gate-norm producer's drain and
+        // releases the combine, which reads the 32-token partial rows.
+        cuda::launch_chain(
+            true, dim3(128), static_cast<std::size_t>(kQ5KSharedBytes_n32),
+            __choreo_device_f16_gemm_6144_split4_q5k_n32, grid,
+            static_cast<const unsigned char*>(weight), act,
+            static_cast<__half*>(workspace.partials),
+            static_cast<unsigned>(in_dim), static_cast<unsigned>(out_dim),
+            static_cast<unsigned>(32));
+        combine_to_output(seq, out_dim, kSplits, epilogue, y, true, 32);
+        return cuda::finish_launch();
+    }
     if (want_f16p && q5k_pipe_available()) {
         // The packed weights are read once by the GEMM; the per-group
         // (d*scale, min_scale*min) factors come from each block's own header.
