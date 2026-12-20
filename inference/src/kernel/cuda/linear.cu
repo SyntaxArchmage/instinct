@@ -1795,20 +1795,21 @@ __global__ void __launch_bounds__(kThreadsPerBlock, MinBlocks)
 // then amortized over 4 * Tokens FMAs instead of Tokens, which is worth ~2.8x
 // on the 27B prefill shapes. That costs 128 registers, so those tiles run two
 // blocks per SM; decode tiles keep one row per warp except the packed Q6_K
-// batch widths, which pair two output rows for Tokens 2/4 and four output rows
-// for Tokens=8 so each token's x float4 feeds all its rows. The one-token Q6_K
-// tile rolls its unit loop to two iterations so it runs six blocks per SM; the
-// one-row multi-token Q6_K tails (3/5/6/7) keep five blocks per SM so the
-// packed decode_phase weight stream stays in registers, while the two-row
-// Q6_K tiles take 4/3 blocks per SM (64/80-register caps) for Tokens 2/4 and
-// the four-row Tokens=8 tile takes two (128-register cap); those packed Q6_K
-// decode tiles run four-warp blocks, so their grids double and the per-SM block
-// counts double to 8/6/4 for the same resident warps. The epilogue is a
-// runtime value applied once per value by the lane that owns it in the
-// cooperative store, outside the accumulation loop. Register budget per
-// launch shape: full row-tiled prefill tiles take 4 blocks/SM, one-token Q6_K
-// takes 6, two-row Q6_K widths 2/4 take 4/3, four-row Q6_K width 8 takes 2,
-// other decode tails keep 5, and row-tiled prefill tiles take 2.
+// batch widths, which pair two output rows for Tokens=2 and four output rows
+// for Tokens=4/8 so each token's x float4 feeds all its rows. The one-token
+// Q6_K tile rolls its unit loop to two iterations so it runs six blocks per
+// SM; the one-row multi-token Q6_K tails (3/5/6/7) keep five blocks per SM so
+// the packed decode_phase weight stream stays in registers, while the packed
+// Q6_K decode tiles run four-warp blocks: the width-2 two-row tile takes eight
+// blocks per SM (64-register cap) and the width-4/8 four-row tiles take four
+// (128-register cap), so their grids double and the per-SM block counts double
+// to 8/6/4 for the same resident warps. The epilogue is a runtime value
+// applied once per value by the lane that owns it in the cooperative store,
+// outside the accumulation loop. Register budget per launch shape: full
+// row-tiled prefill tiles take 4 blocks/SM, one-token Q6_K takes 6, four-warp
+// packed Q6_K decode tiles take 8 (two-row Tokens=2), 6 (two-row Tokens=4) or
+// 4 (four-row Tokens=4/8), other decode tails keep 5, and row-tiled prefill
+// tiles take 2.
 constexpr int kBlocksPerSmQ6kWide = 3;
 constexpr int kBlocksPerSmQ6kRows2Tok2 = 4;
 constexpr int kBlocksPerSmQ6kRows2Tok4 = 3;
@@ -1816,7 +1817,7 @@ constexpr int kBlocksPerSmQ6kRows2Tok8 = 2;
 constexpr int kQ6kTileWarps = 4;
 constexpr int kBlocksPerSmQ6kW4Rows2Tok2 = 8;
 constexpr int kBlocksPerSmQ6kW4Rows2Tok4 = 6;
-constexpr int kBlocksPerSmQ6kW4Rows4Tok8 = 4;
+constexpr int kBlocksPerSmQ6kW4Rows4 = 4;
 
 template <typename Unit, int Tokens, int Rows,
           int CtaWarps = kWarpRowsPerBlock>
@@ -1828,7 +1829,7 @@ constexpr int warp_blocks_per_sm() {
             if constexpr (Tokens == 4) return kBlocksPerSmQ6kW4Rows2Tok4;
             return kBlocksPerSmQ6kRows2Tok8;
         }
-        return kBlocksPerSmQ6kW4Rows4Tok8;
+        return kBlocksPerSmQ6kW4Rows4;
     }
     if constexpr (std::is_same_v<Unit, Q6_KBlock> && Rows == 2) {
         if constexpr (Tokens == 2) return kBlocksPerSmQ6kRows2Tok2;
@@ -1861,10 +1862,11 @@ __global__ void __launch_bounds__(CtaWarps * 32,
                   "CTA warps must fit the staged epilogue");
     static_assert(Unit::kSize % 32 == 0, "warp units must be multiples of 32");
     static_assert(Rows == 1 || Tokens == kTokensPerWarp ||
-                      (std::is_same_v<Unit, Q6_KBlock> && Rows == 2 &&
-                       (Tokens == 2 || Tokens == 4)),
+                      (std::is_same_v<Unit, Q6_KBlock> &&
+                       ((Rows == 2 && (Tokens == 2 || Tokens == 4)) ||
+                        (Rows == 4 && Tokens == 4))),
                   "row tiling only pays off on full prefill tiles or the "
-                  "two-row Q6_K decode widths");
+                  "two/four-row Q6_K decode widths");
     static_assert(Rows == 1 || Tokens <= Unit::kLaneMaxTokens ||
                       (std::is_same_v<Unit, Q6_KBlock> &&
                        (Rows == 2 || Rows == 4)),
@@ -1914,8 +1916,8 @@ __global__ void __launch_bounds__(CtaWarps * 32,
             x_lane += Unit::kSize;
         }
     } else if constexpr (std::is_same_v<Unit, Q6_KBlock> && Rows > 1) {
-        // The packed Q6_K decode tile's Rows output rows (two for widths 2/4,
-        // four for width 8) share every token's x float4: per unit decode both
+        // The packed Q6_K decode tile's Rows output rows (two for width 2,
+        // four for widths 4/8) share every token's x float4: per unit decode both
         // phases of all clamped rows into weight registers, then load each
         // token's phase-0 and phase-1 activation float4 once and accumulate
         // every row in the one-row phase/position order so outputs stay
@@ -3163,12 +3165,13 @@ void launch_tail(int remainder, const void* weight, const float* chunk_x,
                                           y, terms_ready);
             break;
         case 4:
-            // The width-4 Q6_K decode tail runs the two-row packed tile; the
-            // width-4 Q4 decode tail uses the Rows=3 tile: 12 rows per
+            // The width-4 Q6_K decode tail runs the four-row packed tile on
+            // the four-warp CTA (16 rows/block, 15520 blocks at the lm_head);
+            // the width-4 Q4 decode tail uses the Rows=3 tile: 12 rows per
             // four-warp block fills the 5120-row grid's resident slots (427 of
             // 456) where Rows=4 leaves it at 0.70 waves.
             if constexpr (std::is_same_v<Unit, Q6_KBlock>) {
-                launch_segment<Unit, 4, 2>(
+                launch_segment<Unit, 4, 4>(
                     weight, chunk_x, q8_values, q8_scales, done, remainder,
                     out_dim, in_dim, epilogue, y, terms_ready);
             } else if constexpr (kQ4Dp4a<Unit> && Rows == kRowsPerWarp) {
