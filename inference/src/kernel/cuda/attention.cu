@@ -1,6 +1,7 @@
 #include "attention.h"
 
 #include "activation.cuh"
+#include "attention_math.cuh"
 #include "batch_limits.h"
 #include "launch.cuh"
 #include "q8_workspace.cuh"
@@ -15,7 +16,6 @@
 
 namespace instinct::kernel::cuda {
 namespace {
-constexpr float kLog2E = 1.4426950408889634f;
 // The split kernel's block shape. Each warp owns a private K/V tile and the
 // warps are register-bound (96), so the block width sets how much of the
 // register tail the launch reaches: three warps fit six CTAs (18 warps/SM)
@@ -124,45 +124,6 @@ __device__ __forceinline__ void store_span(float* base, int lane,
 #pragma unroll
         for (int i = 0; i < Values; ++i) {
             base[offset + lane + 32 * i] = values[i] * scale;
-        }
-    }
-}
-
-// Base-2 exponential that flushes results below 2^-126 to zero. The deep
-// prefill split uses it to skip the denormal fix-up that exp2f's compiled
-// form carries; normal-range results are the same MUFU value.
-__device__ __forceinline__ float exp2_ftz(float x) {
-    float y;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
-
-// One online-softmax update for a new key score; shared by the single- and
-// multi-head instantiations so their per-head arithmetic is identical. Ftz
-// selects exp2_ftz for the weights; the default keeps exp2f.
-template <int Values, bool Ftz = false>
-__device__ __forceinline__ void softmax_update(float score,
-                                               const float (&value)[Values],
-                                               float (&acc)[Values],
-                                               float& running_max,
-                                               float& running_sum) {
-    if (score > running_max) {
-        const float old_weight = Ftz ? exp2_ftz(running_max - score) : exp2f(running_max - score);
-        running_sum *= old_weight;
-#pragma unroll
-        for (int i = 0; i < Values; ++i) acc[i] *= old_weight;
-        running_max = score;
-        running_sum += 1.0f;
-#pragma unroll
-        for (int i = 0; i < Values; ++i) {
-            acc[i] += value[i];
-        }
-    } else {
-        const float weight = Ftz ? exp2_ftz(score - running_max) : exp2f(score - running_max);
-        running_sum += weight;
-#pragma unroll
-        for (int i = 0; i < Values; ++i) {
-            acc[i] += weight * value[i];
         }
     }
 }
@@ -1432,10 +1393,6 @@ __global__ void kv_append_kernel(const float* __restrict__ k,
     chain_trigger();
 }
 
-bool valid_shape(int heads, int kv_heads, int head_dim) {
-    return heads > 0 && kv_heads > 0 && heads % kv_heads == 0 && head_dim > 0;
-}
-
 template <typename Launcher, std::size_t Count>
 constexpr bool supports_values(int values, const Launcher (&)[Count]) {
     return values >= 1 && values <= static_cast<int>(Count);
@@ -1747,7 +1704,7 @@ Status attention(const float* q, const float* k, const float* v, int q_len, int 
                  float* partials, const float* gate, int gate_stride,
                  void* tile) {
     if (q == nullptr || k == nullptr || v == nullptr || out == nullptr || q_len <= 0 ||
-        kv_len < q_len || !valid_shape(heads, kv_heads, head_dim)) {
+        kv_len < q_len || !valid_attention_gqa(heads, kv_heads, head_dim)) {
         return Status::Error;
     }
     if ((gate == nullptr) != (tile == nullptr) ||
@@ -1796,7 +1753,7 @@ Status attention_prefill_split(const float* q, const float* k, const float* v,
                                void* tile) {
     if (q == nullptr || k == nullptr || v == nullptr || partials == nullptr ||
         out == nullptr || q_len <= 0 || kv_len < q_len || splits <= 0 ||
-        !valid_shape(heads, kv_heads, head_dim)) {
+        !valid_attention_gqa(heads, kv_heads, head_dim)) {
         return Status::Error;
     }
     if ((gate == nullptr) != (tile == nullptr) ||
@@ -1833,7 +1790,7 @@ Status attention_rows(const float* q, const float* k, const float* v, int q_len,
                       int kv_len, int heads, int kv_heads, int head_dim,
                       float* out) {
     if (q == nullptr || k == nullptr || v == nullptr || out == nullptr || q_len <= 0 ||
-        kv_len < q_len || !valid_shape(heads, kv_heads, head_dim)) {
+        kv_len < q_len || !valid_attention_gqa(heads, kv_heads, head_dim)) {
         return Status::Error;
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
@@ -1869,7 +1826,7 @@ Status attention_split_q8(const float* q, const float* k, const float* v,
     if (q == nullptr || k == nullptr || v == nullptr || partials == nullptr ||
         out == nullptr || gate == nullptr || generation == nullptr ||
         kv_len <= 0 || splits <= 0 || gate_stride < head_dim ||
-        !valid_shape(heads, kv_heads, head_dim)) {
+        !valid_attention_gqa(heads, kv_heads, head_dim)) {
         return Status::Error;
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
@@ -1917,7 +1874,7 @@ Status attention_split_q8_batch(
     if (q == nullptr || k == nullptr || v == nullptr || kv_len == nullptr ||
         splits == nullptr || out == nullptr || gate == nullptr ||
         generation == nullptr || batch <= 0 || batch > kBatchKernelMax ||
-        gate_stride < head_dim || !valid_shape(heads, kv_heads, head_dim)) {
+        gate_stride < head_dim || !valid_attention_gqa(heads, kv_heads, head_dim)) {
         return Status::Error;
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
@@ -1972,7 +1929,7 @@ Status attention_batch(const float* const* q, const float* const* k,
                        int batch, int heads, int kv_heads, int head_dim) {
     if (q == nullptr || k == nullptr || v == nullptr || kv_len == nullptr ||
         out == nullptr || batch <= 0 || batch > kBatchKernelMax ||
-        !valid_shape(heads, kv_heads, head_dim)) {
+        !valid_attention_gqa(heads, kv_heads, head_dim)) {
         return Status::Error;
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
@@ -2001,7 +1958,7 @@ Status attention_split_batch(const float* const* q, const float* const* k,
                              int kv_heads, int head_dim) {
     if (q == nullptr || k == nullptr || v == nullptr || kv_len == nullptr ||
         splits == nullptr || partials == nullptr || out == nullptr || batch <= 0 ||
-        batch > kBatchKernelMax || !valid_shape(heads, kv_heads, head_dim)) {
+        batch > kBatchKernelMax || !valid_attention_gqa(heads, kv_heads, head_dim)) {
         return Status::Error;
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
@@ -2088,7 +2045,7 @@ Status attention_qk_norm_rope(const float* qg, float* k, float* q_out,
                               int position, float eps, int rows) {
     if (qg == nullptr || k == nullptr || q_out == nullptr ||
         q_weight == nullptr || k_weight == nullptr || rows <= 0 ||
-        !valid_shape(heads, kv_heads, head_dim) || position < 0) {
+        !valid_attention_gqa(heads, kv_heads, head_dim) || position < 0) {
         return Status::Error;
     }
     if (!attention_qk_norm_rope_supported(head_dim)) return Status::Unsupported;
@@ -2114,7 +2071,7 @@ Status attention_qk_norm_rope_rows(const float* qg, float* k, float* q_out,
                                    int rows) {
     if (qg == nullptr || k == nullptr || q_out == nullptr ||
         q_weight == nullptr || k_weight == nullptr || rows <= 0 ||
-        rows > kBatchKernelMax || !valid_shape(heads, kv_heads, head_dim)) {
+        rows > kBatchKernelMax || !valid_attention_gqa(heads, kv_heads, head_dim)) {
         return Status::Error;
     }
     for (int row = 0; row < rows; ++row) {

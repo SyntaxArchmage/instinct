@@ -29,6 +29,11 @@ Status: analysis
    （logical block -> physical block id），attention kernel 用 block table 间接寻址 K/V。
    先覆盖 full-attention 层；GDN recurrent state 不能按 token 回退，仍需 per-sequence
    持有或在 checkpoint 位置保存/复制（与 B 的 checkpoint 语义共用）。
+   第一个 kernel 切片 `attention_paged()`（`kernel/cuda/paged_attention.{h,cu}`）已落地：
+   每层一个 `[num_blocks, block_tokens, kv_heads, head_dim]` K/V slab，各层共用同一
+   logical block_table/physical block id；device `block_table` 按 key 顺序给出 physical
+   id，kernel 通过它间接寻址 K/V，支持 single-sequence prefill 与 decode。paged KV
+   writer、device pool/state 接线、grouped/split-KV 优化路径待做。
 3. **Serving 接入**：`Session`/`InterleavedSessions`/server 在 `backend: paged_radix` 下走
    radix cache 的 `probe/take/insert`，live sequence 的 block table 引用由 `BlockManager`
    refcount 保护；默认仍走 B，paged radix 由 `kv-cache-config.v1` 开关选择。
@@ -44,7 +49,10 @@ Status: analysis
 - **阶段 2（device pool + kernel）**：先用单层/小模型 GPU 对拍 block 间接寻址与连续
   backend 的 logits/token parity（含 prefill、decode、grouped decode、split-KV）；再加入
   `backend: paged_radix` 的 server parity（`server_parity.py`）与 AgentX/session replay
-  的命中率/TTFT 对比。
+  的命中率/TTFT 对比。当前已完成 kernel 级第一切片：`kernel.cuda_paged_attention` 对拍
+  paged 输出与连续 CUDA attention（prefill、decode、partial block、27B head shape、
+  MQA/MHA/GQA、两个 sequence 共享同一 physical prefix block 且 tail 位于不同 physical
+  block），未覆盖独立 grouped kernel、split-KV 与 model-level logits/token parity。
 - **阶段 3（端到端回归）**：默认 B 路径的 batch c8、session replay、engine smoke 无
   regression；paged radix 开启后与 B 对比 memory、命中率、TTFT 和 Pareto 数据。
 
@@ -53,8 +61,9 @@ Status: analysis
 `PagedRadixCache` host 侧元数据、pin-aware 淘汰 / `reclaim` 与 `BlockTable` adopt seam
 已落地（`scheduler.radix_block_cache`、`scheduler.kv_blocks`），并提取了与
 `BlockPrefixCache` 共用的 block key/遍历 helper（同时修复了全零 block hash 重叠问题）；
-device KV pool 与 attention kernel 间接寻址尚未接入，`backend: paged_radix` 仍被 server
-拒绝，不会改变任何默认路径行为。
+`attention_paged()` 间接寻址 kernel 已完成单 sequence prefill/decode 的 GPU parity。
+device KV pool/state 分配、paged KV writer、grouped/split-KV 路径尚未接入，`backend:
+paged_radix` 仍被 server 拒绝，不会改变任何默认路径行为。
 
 ## 验证结果（2026-12-22）
 
@@ -68,6 +77,22 @@ device KV pool 与 attention kernel 间接寻址尚未接入，`backend: paged_r
   session replay cache-off +0.13%、cache-on +0.39%（命中数均为 12）；
   engine smoke ctx-128 prefill -0.63% / decode +0.22%，ctx-1024 prefill +0.12% /
   decode -0.00%，VRAM/RSS 无变化。全部在噪声内，且默认路径未接线，无 regression。
+## 验证结果（2026-12-22，paged attention kernel）
+
+- `attention_paged()` 与共享 `attention_math.cuh`（`kLog2E`/`exp2_ftz`/`softmax_update`/
+  shape 检查，contiguous 与 paged 共用）落地；paged kernel 按 `head_dim/32` 模板化
+  `Values=1..8`，按 logical block 外层遍历减少除法与 block_table 重复读取，4 warps/block，
+  与 contiguous 使用相同的 base-2 pre-scaled q + online softmax 数值约定。
+- GPU 单测 `kernel.cuda_paged_attention` 通过：paged 输出与连续 CUDA attention 在
+  `1e-4` tolerance 内一致，覆盖 prefill/decode、partial block、27B head shape、
+  MQA/MHA/GQA、两个 sequence 共享 physical prefix block 的多 table 复用，以及非法参数。
+- `cmake --build build-cuda-release` 全量通过；真实 27B 模型 GPU 0 上完整 ctest（串行
+  精确命令）57/57 通过。
+- 性能 regression：与 `e520ddf` 做 3 次交替 A/B（`var/perf/kv-paged/`）。
+  batch c8（cache off）requests/s -0.28%、decode -0.17%、prefill -1.32%；
+  session replay cache-off +0.27%、cache-on +0.29%（命中数均为 12）；engine smoke
+  ctx-128 prefill +0.23% / decode +0.26%，ctx-1024 prefill +0.29% / decode +0.05%，
+  VRAM/RSS 无变化。全部在噪声内，默认路径未接线，无 regression。
 
 ## 验证结果（2026-12-22，pool/adopt seam）
 
@@ -88,5 +113,11 @@ device KV pool 与 attention kernel 间接寻址尚未接入，`backend: paged_r
 - block size（与 `kKvBlockTokens`/chunk 对齐）与 partial block 是否共享；leaf 顺序已用
   `std::set` 按 recency 维护，cap 仍独立于 pool sizes，cache 持有引用会计入 admission；
   stage 3 admission 何时调用 `reclaim()` / 预留多少 pool headroom 仍需按预算决定。
+- paged attention 目前是独立的 single-sequence kernel：GQA 共享 K/V 的 head 分组、
+  cp.async/register prefetch、split-KV 与 grouped decode kernel 尚未实现；后续需决定
+  是否把它并入现有 `attention` 算子 funnel，还是保留独立 paged ladder。
+- paged KV writer（对应 `attention_kv_append` 的 block_table 间接写入）与 device
+  paged pool/state 分配尚未实现；layer 布局已定为每层独立 slab + 共用 logical
+  block_table，但 profile/allocator 的 slab 组织仍待定。
 - “统一 backend 接口”落在 scheduler/serving 的哪一侧，避免 `PrefillCache` 与 paged
   backend 分叉。

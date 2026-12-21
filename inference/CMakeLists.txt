@@ -15,6 +15,7 @@ if(INSTINCT_WITH_CUDA)
                                         src/kernel/cuda/linear.cu
                                         src/kernel/cuda/rope.cu
                                         src/kernel/cuda/attention.cu
+                                        src/kernel/cuda/paged_attention.cu
                                         src/kernel/cuda/gdn_step.cu
                                         src/kernel/cuda/elementwise.cu
                                         src/kernel/cuda/conv1d.cu
@@ -213,9 +214,9 @@ if(BUILD_TESTING)
            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/test_scheduler_boundary.py")
 
   if(INSTINCT_WITH_CUDA)
-    foreach(name cuda_rms_norm cuda_linear cuda_rope cuda_attention cuda_gdn_step
-                 cuda_elementwise cuda_conv1d cuda_l2_normalize cuda_embedding
-                 cuda_argmax)
+    foreach(name cuda_rms_norm cuda_linear cuda_rope cuda_attention
+                 cuda_paged_attention cuda_gdn_step cuda_elementwise cuda_conv1d
+                 cuda_l2_normalize cuda_embedding cuda_argmax)
       set(target test_${name})
       add_executable(${target} tests/unit/${target}.cpp)
       target_include_directories(${target} PRIVATE src)
