@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qwen3.8-27b/config.h"
+#include "qwen3.8-27b/cuda/paged_kv.h"
 #include "qwen3.8-27b/full_attention.h"
 
 #include "kernel/cuda/linear.h"
@@ -91,6 +92,15 @@ struct DeviceAttentionWorkspace {
     runtime::cuda::DeviceBuffer prefill_partials;
 
     bool reserve(int seq, int hidden, int q_dim);
+};
+
+// Paged full-attention workspace: the shared attention scratch plus the
+// staging rows [seq, kv_dim] copied into the paged pool by the writer. Kept
+// separate so the contiguous DeviceAttentionWorkspace layout is unchanged.
+struct DevicePagedAttentionWorkspace {
+    DeviceAttentionWorkspace attention;
+    runtime::cuda::DeviceBuffer k_new;
+    runtime::cuda::DeviceBuffer v_new;
 };
 
 // Reserves the decode split scratch at its widest rung for one sequence, once,
@@ -193,4 +203,20 @@ instinct::kernel::cuda::Status full_attention_block(
     const DeviceRopeTables& rope, const float* x, int seq, int past,
     DeviceAttentionState* state, DeviceAttentionWorkspace* workspace, float* out,
     int position = -1);
+
+// Paged-cache variant of full_attention_block for the full-attention layer
+// `layer` of `pool`: projects and normalizes q/k/v, writes the new K/V rows at
+// absolute positions [past, past+seq) into the pool's per-layer slab through
+// the device block_table, attends over the paged pool, gates and projects out.
+// `pool->block_tokens` is the block size and `block_table` needs
+// ceil((past + seq) / pool->block_tokens) physical ids. Not wired into
+// DeviceModelState yet; output matches the contiguous block within the paged
+// attention tolerance. This prototype uses the unsplit, ungrouped paged
+// attention kernel (no split-KV/GQA grouping yet). Synchronous (honours an
+// outer DeferSync).
+instinct::kernel::cuda::Status full_attention_block_paged(
+    const Config& config, const DeviceAttentionWeights& weights,
+    const DeviceRopeTables& rope, const float* x, int seq, int past,
+    DevicePagedKvPool* pool, std::uint32_t layer, const int* block_table,
+    DevicePagedAttentionWorkspace* workspace, float* out, int position = -1);
 }  // namespace instinct::models::qwen38::cuda

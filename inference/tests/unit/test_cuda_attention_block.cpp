@@ -1,4 +1,5 @@
 #include "qwen3.8-27b/cuda/attention.h"
+#include "qwen3.8-27b/cuda/paged_kv.h"
 
 #include "cuda_fixture.h"
 #include "qwen38_fixture.h"
@@ -102,6 +103,104 @@ void check_attention_block() {
     const std::vector<float> draft2 =
         instinct::test::pattern(static_cast<std::size_t>(1) * hidden, 4, 3, 29);
     run(1, 65, draft2, "cuda attention block explicit position second", false, 101);
+
+    // Paged cache path: the same weights and blocks, but K/V lives in a
+    // block-addressed pool and attention walks it through a device table.
+    std::string pool_error;
+    CHECK(!instinct::models::qwen38::cuda::DevicePagedKvPool::allocate(
+               config, 0, 4, &pool_error));
+    CHECK(!instinct::models::qwen38::cuda::DevicePagedKvPool::allocate(
+               config, 4, 0, &pool_error));
+    auto pool = instinct::models::qwen38::cuda::DevicePagedKvPool::allocate(
+        config, 4, 20, &pool_error);
+    CHECK(pool.has_value());
+    CHECK(pool->block_tokens == 4);
+    CHECK(pool->blocks == 20);
+    CHECK(pool->kv_dim == kv_dim);
+    CHECK(pool->layers.size() == 4);  // tiny config: 4 main layers
+    CHECK(pool->has_layer(0) == false);
+    CHECK(pool->has_layer(3) == true);
+    CHECK(pool->k(0) == nullptr);
+    CHECK(pool->v(0) == nullptr);
+    CHECK(pool->k(99) == nullptr);
+    CHECK(pool->has_layer(99) == false);
+    CHECK(pool->layer_bytes() ==
+          static_cast<std::size_t>(20) * 4 * kv_dim * sizeof(float));
+    CHECK(pool->total_bytes() == 2 * pool->layer_bytes());
+
+    const std::vector<int> table = {
+        3, 10, 17, 4, 11, 18, 5, 12, 19, 6, 13, 0, 7, 14, 1, 8, 15};
+    instinct::test::DeviceBuffer device_table;
+    CHECK(device_table.allocate(table.size() * sizeof(int)));
+    CHECK(device_table.upload(table.data(), table.size() * sizeof(int)));
+    const auto* block_table = static_cast<const int*>(device_table.data());
+    instinct::models::qwen38::cuda::DevicePagedAttentionWorkspace paged_workspace;
+    instinct::models::qwen38::FullAttentionState paged_host_state;
+    auto run_paged = [&](int seq, int past, const std::vector<float>& x,
+                         const char* name, bool alias, int position = -1) {
+        std::vector<float> expected(x.size());
+        instinct::models::qwen38::full_attention_block(
+            config, host, x.data(), seq, past, paged_host_state,
+            expected.data(), position);
+        const std::size_t bytes = x.size() * sizeof(float);
+        CHECK(device_x.upload(x.data(), bytes));
+        float* out = alias ? static_cast<float*>(device_x.data())
+                           : static_cast<float*>(device_out.data());
+        CHECK(instinct::models::qwen38::cuda::full_attention_block_paged(
+                  config, *weights, rope,
+                  static_cast<const float*>(device_x.data()), seq, past,
+                  &*pool, 3, block_table, &paged_workspace, out, position) ==
+              instinct::kernel::cuda::Status::Ok);
+        std::vector<float> actual(x.size());
+        if (alias) {
+            CHECK(device_x.download(actual.data(), bytes));
+        } else {
+            CHECK(device_out.download(actual.data(), bytes));
+        }
+        instinct::test::expect_close(actual, expected, name, 1e-4, 1e-4);
+    };
+    run_paged(3, 0, x1, "cuda paged attention block prefill", false);
+    run_paged(2, 3, x2, "cuda paged attention block append", false);
+    run_paged(1, 5, x3, "cuda paged attention block decode alias", true);
+    run_paged(63, 0, long_prompt, "cuda paged attention block long prefill",
+              false);
+    run_paged(1, 63, decode, "cuda paged attention block long decode alias",
+              true);
+    run_paged(1, 64, draft1, "cuda paged attention block explicit position",
+              false, 100);
+    run_paged(1, 65, draft2,
+              "cuda paged attention block explicit position second", false,
+              101);
+
+    const auto* x_device = static_cast<const float*>(device_x.data());
+    float* out_device = static_cast<float*>(device_out.data());
+    auto paged_call = [&](const float* x_, int seq, int past,
+                          instinct::models::qwen38::cuda::DevicePagedKvPool* p_,
+                          std::uint32_t layer, const int* table_,
+                          instinct::models::qwen38::cuda::DevicePagedAttentionWorkspace* ws_,
+                          float* out_) {
+        return instinct::models::qwen38::cuda::full_attention_block_paged(
+            config, *weights, rope, x_, seq, past, p_, layer, table_, ws_, out_);
+    };
+    CHECK(paged_call(nullptr, 1, 6, &*pool, 3, block_table, &paged_workspace,
+                     out_device) == instinct::kernel::cuda::Status::Error);
+    CHECK(paged_call(x_device, 1, 6, nullptr, 3, block_table,
+                     &paged_workspace, out_device) ==
+          instinct::kernel::cuda::Status::Error);
+    CHECK(paged_call(x_device, 1, 6, &*pool, 0, block_table,
+                     &paged_workspace, out_device) ==
+          instinct::kernel::cuda::Status::Error);
+    CHECK(paged_call(x_device, 1, 6, &*pool, 3, nullptr, &paged_workspace,
+                     out_device) == instinct::kernel::cuda::Status::Error);
+    CHECK(paged_call(x_device, 1, -1, &*pool, 3, block_table,
+                     &paged_workspace, out_device) ==
+          instinct::kernel::cuda::Status::Error);
+    CHECK(paged_call(x_device, 0, 0, &*pool, 3, block_table, &paged_workspace,
+                     out_device) == instinct::kernel::cuda::Status::Error);
+    CHECK(paged_call(x_device, 1, 6, &*pool, 3, block_table, nullptr,
+                     out_device) == instinct::kernel::cuda::Status::Error);
+    CHECK(paged_call(x_device, 1, 6, &*pool, 3, block_table, &paged_workspace,
+                     nullptr) == instinct::kernel::cuda::Status::Error);
 
     auto unsupported = host;
     unsupported.wq.type = 1;
