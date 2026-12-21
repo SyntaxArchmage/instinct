@@ -75,7 +75,7 @@ __global__ void rms_norm_kernel(const float* x, const float* __restrict__ weight
 // (q8_workspace.cuh), lane 0 writes the block scale, and the warp's integer
 // reduction is the exact block sum the min-term plane carries), and the tile
 // store is bitwise with the f32 -> f16 staging pass over the same rows.
-template <int StaticSize = 0>
+template <int StaticSize = 0, int FillMode = 0>
 __global__ void rms_norm_silu_mul_q8_kernel(
     const float* x, const float* __restrict__ weight, const float* gate,
     int size_arg, float eps, float* out, int8_t* __restrict__ q8,
@@ -86,7 +86,9 @@ __global__ void rms_norm_silu_mul_q8_kernel(
     const int row = static_cast<int>(blockIdx.x);
     const float* row_x = x + static_cast<std::size_t>(row) * size;
     float* row_out =
-        out != nullptr ? out + static_cast<std::size_t>(row) * size : nullptr;
+        (FillMode == 1 || out != nullptr)
+            ? out + static_cast<std::size_t>(row) * size
+            : nullptr;
     const int lane = static_cast<int>(threadIdx.x);
     const float value = row_x[lane];
     const float gate_value = silu_value(gate[row * size + lane]);
@@ -109,14 +111,14 @@ __global__ void rms_norm_silu_mul_q8_kernel(
     const float scale =
         rsqrtf(total / static_cast<float>(size) + eps);
     const float result = value * scale * weight_value * gate_value;
-    if (row_out != nullptr) row_out[lane] = result;
+    if (FillMode == 1 || row_out != nullptr) row_out[lane] = result;
     // The row's blocks are its warps in canonical value order, and byte
     // q8_group_offset(g) + j of a block holds canonical value 4g + j.
     const int block_lane = lane % kQ8BlockValues;
     const float qscale = q8_scale(q8_block_max(result));
     const float inv = q8_inv_scale(qscale);
     const int8_t quantized = q8_value(result, inv);
-    if (q8 != nullptr) {
+    if (FillMode == 1 || q8 != nullptr) {
         const std::size_t q8_base = static_cast<std::size_t>(row) * size +
                                     static_cast<std::size_t>(lane - block_lane);
         q8[q8_base + q8_group_offset(block_lane >> 2) + (block_lane & 3)] = quantized;
@@ -132,10 +134,12 @@ __global__ void rms_norm_silu_mul_q8_kernel(
             terms[block_index] = make_float2(qscale, static_cast<float>(sum));
         }
     }
-    if (tile != nullptr) {
-        // The dequantized value the staging pass reconstructs from the q8
-        // bytes, in canonical order.
-        tile[row * size + lane] = q8_dequant_half(quantized, qscale);
+    if constexpr (FillMode != 1) {
+        if (tile != nullptr) {
+            // The dequantized value the staging pass reconstructs from the q8
+            // bytes, in canonical order.
+            tile[row * size + lane] = q8_dequant_half(quantized, qscale);
+        }
     }
     chain_trigger();
 }
@@ -217,6 +221,7 @@ __global__ void rms_norm_silu_mul_q8_packed_kernel(
 // guards the writes: the generic kernel's tail unit recomputes the last unit
 // and discards it. The max starts from zero like quantize_q8_kernel and the
 // per-value rounding matches it.
+template <int FillMode = 0>
 __device__ __forceinline__ void write_normalized_unit(
     const float4& xv, const float4& wv, float scale, int index, int unit,
     int lane_in_block, bool store, float* out, int8_t* q8, float* scales,
@@ -242,23 +247,25 @@ __device__ __forceinline__ void write_normalized_unit(
     const std::int8_t qy = q8_value(normalized.y, inv);
     const std::int8_t qz = q8_value(normalized.z, inv);
     const std::int8_t qw = q8_value(normalized.w, inv);
-    if (store && q8 != nullptr) {
+    if (store && (FillMode == 1 || q8 != nullptr)) {
         const int packed = (qx & 0xFF) | ((qy & 0xFF) << 8) |
                            ((qz & 0xFF) << 16) | ((qw & 0xFF) << 24);
         *reinterpret_cast<int*>(q8 + unit * kQ8BlockValues +
                                 q8_group_offset(lane_in_block)) = packed;
         if (lane_in_block == 0) scales[unit] = qscale;
     }
-    if (store && tile != nullptr) {
-        // The dequantized values the pair's staging pass reconstructs from the
-        // q8 bytes, in canonical order: one 8-byte store per unit.
-        alignas(8) __half converted[4] = {
-            __float2half(qscale * static_cast<float>(qx)),
-            __float2half(qscale * static_cast<float>(qy)),
-            __float2half(qscale * static_cast<float>(qz)),
-            __float2half(qscale * static_cast<float>(qw))};
-        *reinterpret_cast<uint2*>(tile + index) =
-            *reinterpret_cast<const uint2*>(converted);
+    if constexpr (FillMode != 1) {
+        if (store && tile != nullptr) {
+            // The dequantized values the pair's staging pass reconstructs from
+            // the q8 bytes, in canonical order: one 8-byte store per unit.
+            alignas(8) __half converted[4] = {
+                __float2half(qscale * static_cast<float>(qx)),
+                __float2half(qscale * static_cast<float>(qy)),
+                __float2half(qscale * static_cast<float>(qz)),
+                __float2half(qscale * static_cast<float>(qw))};
+            *reinterpret_cast<uint2*>(tile + index) =
+                *reinterpret_cast<const uint2*>(converted);
+        }
     }
 }
 
@@ -450,6 +457,7 @@ __global__ void rms_norm_q8_two_block_kernel(
 // constants, so only the first prefetch slot exists and the five-pass
 // reduction and warp_sums replay are unchanged: the f32 row, q8 words/scales
 // and f16 tile stay bitwise with the generic split producer.
+template <int FillMode = 0>
 __global__ void rms_norm_static_5120_split8_kernel(
     const float* x, const float* __restrict__ weight, float eps, float* out,
     int8_t* __restrict__ q8, float* __restrict__ scales,
@@ -465,14 +473,19 @@ __global__ void rms_norm_static_5120_split8_kernel(
     const float* row_x = x + static_cast<std::size_t>(row) * kSize;
     float* row_out = out + static_cast<std::size_t>(row) * kSize;
     int8_t* row_q8 =
-        q8 != nullptr ? q8 + static_cast<std::size_t>(row) * kSize : nullptr;
+        (FillMode == 1 || q8 != nullptr)
+            ? q8 + static_cast<std::size_t>(row) * kSize
+            : nullptr;
     float* row_scales =
-        scales != nullptr
+        (FillMode == 1 || scales != nullptr)
             ? scales + static_cast<std::size_t>(row) * kUnits
             : nullptr;
-    __half* row_tile = tile != nullptr
-                           ? tile + static_cast<std::size_t>(row) * kSize
-                           : nullptr;
+    __half* row_tile =
+        FillMode == 1
+            ? nullptr
+            : (tile != nullptr
+                   ? tile + static_cast<std::size_t>(row) * kSize
+                   : nullptr);
     __shared__ float warp_sums[kVirtualThreads / 32];
     const int thread = static_cast<int>(threadIdx.x);
     const int lane = thread & 31;
@@ -509,9 +522,10 @@ __global__ void rms_norm_static_5120_split8_kernel(
     const float total = warp_sum(warp_sums[lane]);
     const float scale = rsqrtf(total / static_cast<float>(kSize) + eps);
     if (warp < kPartUnits / 4) {
-        write_normalized_unit(prefetched_xv, prefetched_wv, scale,
-                              prefetch_index, prefetch_unit, lane_in_block, true,
-                              row_out, row_q8, row_scales, row_tile);
+        write_normalized_unit<FillMode>(prefetched_xv, prefetched_wv, scale,
+                                        prefetch_index, prefetch_unit,
+                                        lane_in_block, true, row_out, row_q8,
+                                        row_scales, row_tile);
     }
     chain_trigger();
 }
@@ -533,6 +547,7 @@ __global__ void rms_norm_static_5120_split8_kernel(
 // preserved. The weight pointer is left non-restrict so its prefetch stays
 // before the reduction barrier instead of being rescheduled after it, where the
 // load latency would be exposed.
+template <int FillMode = 0>
 __global__ void rms_norm_q8_split_kernel(const float* x, const float* weight,
                                          int size, float eps, float* out,
                                          int8_t* __restrict__ q8,
@@ -609,8 +624,9 @@ __global__ void rms_norm_q8_split_kernel(const float* x, const float* weight,
         }
         const int unit = segment * (kVirtualThreads / kQ8BlockValues) +
                          unit_in_segment;
-        write_normalized_unit(xv, wv, scale, index, unit, lane_in_block, true,
-                              out, q8, scales, tile);
+        write_normalized_unit<FillMode>(xv, wv, scale, index, unit,
+                                        lane_in_block, true, out, q8, scales,
+                                        tile);
     }
     chain_trigger();
 }
@@ -668,9 +684,10 @@ Status rms_norm_silu_mul_q8(const float* x, const float* weight, const float* ga
     }
     // The pointers are taken after the ensure: a growing workspace moves them.
     if (size == 128) {
-        launch_chain(true, dim3(128), rms_norm_silu_mul_q8_kernel<128>, dim3(rows),
-                     x, weight, gate, size, eps, out, q8_workspace.values,
-                     q8_workspace.scales, q8_workspace.min_terms, nullptr);
+        launch_chain(true, dim3(128), rms_norm_silu_mul_q8_kernel<128, 1>,
+                     dim3(rows), x, weight, gate, size, eps, out,
+                     q8_workspace.values, q8_workspace.scales,
+                     q8_workspace.min_terms, nullptr);
     } else {
         launch_chain(true, dim3(size), rms_norm_silu_mul_q8_kernel<0>, dim3(rows),
                      x, weight, gate, size, eps, out, q8_workspace.values,
@@ -740,12 +757,25 @@ Status rms_norm_q4(const float* x, const float* weight, int rows, int size, floa
     if (rows == 1 && size % kRmsMaxThreads == 0) {
         const int segments = size / kRmsMaxThreads;
         const int blocks = segments < kRmsSplitBlocks ? segments : kRmsSplitBlocks;
-        launch_chain(true, dim3(kRmsSplitThreads), rms_norm_q8_split_kernel,
-                     dim3(blocks), x, weight, size, eps, out, q8, scales, tile_out);
+        if (q8 != nullptr && tile_out == nullptr) {
+            launch_chain(true, dim3(kRmsSplitThreads),
+                         rms_norm_q8_split_kernel<1>, dim3(blocks), x, weight,
+                         size, eps, out, q8, scales, tile_out);
+        } else {
+            launch_chain(true, dim3(kRmsSplitThreads),
+                         rms_norm_q8_split_kernel<0>, dim3(blocks), x, weight,
+                         size, eps, out, q8, scales, tile_out);
+        }
     } else if (rows > 1 && rows <= 8 && size == 5120) {
-        launch_chain(true, dim3(kRmsHalfThreads),
-                     rms_norm_static_5120_split8_kernel, dim3(8, rows), x,
-                     weight, eps, out, q8, scales, tile_out);
+        if (q8 != nullptr && tile_out == nullptr) {
+            launch_chain(true, dim3(kRmsHalfThreads),
+                         rms_norm_static_5120_split8_kernel<1>, dim3(8, rows),
+                         x, weight, eps, out, q8, scales, tile_out);
+        } else {
+            launch_chain(true, dim3(kRmsHalfThreads),
+                         rms_norm_static_5120_split8_kernel<0>, dim3(8, rows),
+                         x, weight, eps, out, q8, scales, tile_out);
+        }
     } else if (rows > 1 && size % kRmsMaxThreads == 0 && rows <= 8) {
         launch_chain(true, dim3(kRmsHalfThreads),
                      rms_norm_q8_two_block_kernel<8>, dim3(8, rows), x, weight,
