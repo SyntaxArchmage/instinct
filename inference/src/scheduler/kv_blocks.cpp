@@ -2,6 +2,7 @@
 
 #include "detail.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace instinct::scheduler {
@@ -43,6 +44,11 @@ void BlockManager::release(int block) {
     int& count = refcounts_[static_cast<std::size_t>(block)];
     require(count > 0, "scheduler: release of a free block");
     if (--count == 0) free_list_.push_back(block);
+}
+
+int BlockManager::refcount(int block) const {
+    require(block >= 0 && block < block_count_, "scheduler: block id out of range");
+    return refcounts_[static_cast<std::size_t>(block)];
 }
 
 BlockTable::BlockTable(BlockManager* manager) : manager_(manager) {
@@ -106,6 +112,26 @@ bool BlockTable::share_prefix(const BlockTable& other) {
     if (tail_in_use) blocks_.push_back(tail);
     length_ = other.length_;
     return true;
+}
+
+void BlockTable::adopt_prefix(const std::vector<int>& blocks) {
+    adopt_prefix(std::vector<int>(blocks));
+}
+
+void BlockTable::adopt_prefix(std::vector<int>&& blocks) {
+    require(manager_ != nullptr, "scheduler: adopt on a moved-from table");
+    std::vector<int> sorted(blocks);
+    std::sort(sorted.begin(), sorted.end());
+    require(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(),
+            "scheduler: adopted prefix has duplicate blocks");
+    for (int block : blocks) {
+        require(manager_->refcount(block) > 0,
+                "scheduler: adopt of a free block");
+    }
+    // No allocation or validation remains after this point.
+    clear();
+    blocks_ = std::move(blocks);
+    length_ = static_cast<int>(blocks_.size()) * manager_->block_tokens();
 }
 
 void BlockTable::truncate(int length) {

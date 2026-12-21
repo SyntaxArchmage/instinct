@@ -115,6 +115,93 @@ void check_retain_release() {
                             "release of an out-of-range block");
 }
 
+
+void check_refcount() {
+    BlockManager manager(4, 4);
+    CHECK(manager.refcount(0) == 0);
+    const int block = manager.allocate();
+    CHECK(manager.refcount(block) == 1);
+    manager.retain(block);
+    CHECK(manager.refcount(block) == 2);
+    manager.release(block);
+    CHECK(manager.refcount(block) == 1);
+    manager.release(block);
+    CHECK(manager.refcount(block) == 0);
+    expect_invalid_argument([&] { manager.refcount(99); },
+                            "refcount of an out-of-range block");
+}
+
+// A cache take hands the caller one reference per block; adopt_prefix moves
+// those references into the table and releases the table's old contents.
+void check_adopt_prefix() {
+    BlockManager manager(4, 16);
+    BlockTable source(&manager);
+    CHECK(source.append(8));
+    std::vector<int> taken = source.block_ids();
+    const std::vector<int> expected = taken;
+    for (int block : taken) manager.retain(block);  // what take() gives
+
+    BlockTable target(&manager);
+    CHECK(target.append(12));  // blocks to be replaced
+    CHECK(manager.free_blocks() == 16 - 5);
+    target.adopt_prefix(std::move(taken));
+    CHECK(taken.empty());
+    CHECK(target.length() == 8);
+    CHECK(target.blocks() == 2);
+    CHECK(target.block_ids() == expected);
+    CHECK(manager.free_blocks() == 16 - 2);  // old blocks released
+
+    CHECK(target.append(3));  // a partial tail after the adopted prefix
+    CHECK(target.length() == 11);
+    CHECK(target.blocks() == 3);
+    CHECK(manager.free_blocks() == 16 - 3);
+
+    source.clear();
+    CHECK(manager.free_blocks() == 16 - 3);
+    target.clear();
+    CHECK(manager.free_blocks() == 16);
+
+    // A miss adopts the empty prefix.
+    target.adopt_prefix(std::vector<int>{});
+    CHECK(target.length() == 0);
+    CHECK(target.blocks() == 0);
+
+    // Invalid input leaves the target and the pool unchanged.
+    BlockTable keep(&manager);
+    CHECK(keep.append(4));
+    const int held = keep.block_ids()[0];
+    const int free_before = manager.free_blocks();
+    expect_invalid_argument([&] { keep.adopt_prefix(std::vector<int>{99}); },
+                            "an out-of-range adopted block");
+    CHECK(keep.length() == 4);
+    CHECK(keep.blocks() == 1);
+    CHECK(manager.free_blocks() == free_before);
+
+    BlockTable free_check(&manager);
+    const int free_block = manager.allocate();
+    manager.release(free_block);
+    expect_invalid_argument(
+        [&] { free_check.adopt_prefix(std::vector<int>{free_block}); },
+        "adopting a free block");
+    CHECK(free_check.length() == 0);
+    CHECK(free_check.blocks() == 0);
+    CHECK(manager.free_blocks() == free_before);
+
+    // Duplicate ids would make the table release one block twice.
+    BlockTable duplicate(&manager);
+    const int extra = manager.allocate();
+    manager.retain(extra);
+    expect_invalid_argument(
+        [&] { duplicate.adopt_prefix(std::vector<int>{extra, extra}); },
+        "adopting duplicate blocks");
+    CHECK(duplicate.length() == 0);
+    CHECK(duplicate.blocks() == 0);
+    CHECK(manager.refcount(extra) == 2);
+    manager.release(extra);
+    manager.release(extra);
+    CHECK(manager.free_blocks() == free_before);
+}
+
 void check_argument_errors() {
     expect_invalid_argument([] { BlockManager bad(0, 4); },
                             "a zero block size");
@@ -186,6 +273,8 @@ int main() {
         check_sharing_replaces_the_table();
         check_exhaustion_leaves_the_table_unchanged();
         check_retain_release();
+        check_refcount();
+        check_adopt_prefix();
         check_argument_errors();
         check_truncate();
         check_block_alignment();

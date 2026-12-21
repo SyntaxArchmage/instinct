@@ -19,6 +19,11 @@ Status: analysis
    带走。只缓存 full block，partial tail 仍归写它的 sequence；hash chain 与
    `BlockPrefixCache` 共用（`block_hash.h`，累计 FNV-1a 并混入 block depth，2^-64 碰撞面，
    全零/重复 block 不会重叠 key）。
+   Host 侧接线 seam 同步补齐：`BlockManager::refcount()` 支持 pin-aware 判定，
+   `PagedRadixCache` 淘汰优先选无 live 引用的 leaf，`reclaim(n)` 供 admission 按需
+   归还 pool blocks，`BlockTable::adopt_prefix()` 与 `PagedRadixCache::take_into()`
+   把 `take()` 的引用直接装进 table（校验重复/越界/free block，失败不破坏 table 和
+   调用方引用）。
 2. **Device 侧 paged KV pool**：按 `kv_geometry`（f32 KV bytes/token、GDN state bytes）和
    `BlockManager` block 数分配 block 化 K/V pool；每 sequence 持有 block table
    （logical block -> physical block id），attention kernel 用 block table 间接寻址 K/V。
@@ -30,10 +35,12 @@ Status: analysis
 
 ## 分阶段验证方案
 
-- **阶段 1（host 元数据）**：CPU 单测覆盖 `take` 返回 block 列表与引用计数、leaf-first
-  淘汰保留共享 prefix、take 刷新 LRU、probe 不触碰 LRU、重复 insert 只 retain 一次、
-  chain 超 cap、部分命中后停止、全零/重复 block 的独立 key、销毁释放全部引用和参数校验；
-  默认路径不改，跑完整 ctest 与 3 次交替性能 A/B。
+- **阶段 1（host 元数据与 pool seam）**：CPU 单测覆盖 `take` 返回 block 列表与引用计数、
+  leaf-first 淘汰保留共享 prefix、pin-aware 淘汰、全部 pinned 时 cap 回退、`reclaim`
+  只释放 unpinned leaf、take 刷新 LRU、probe 不触碰 LRU、重复 insert 只 retain 一次、
+  chain 超 cap、部分命中后停止、全零/重复 block 的独立 key、`adopt_prefix` / `take_into`
+  （替换旧 table、miss 清空、重复/越界/free block 拒绝且失败保持原状）、销毁释放全部
+  引用和参数校验；默认路径不改，跑完整 ctest 与 3 次交替性能 A/B。
 - **阶段 2（device pool + kernel）**：先用单层/小模型 GPU 对拍 block 间接寻址与连续
   backend 的 logits/token parity（含 prefill、decode、grouped decode、split-KV）；再加入
   `backend: paged_radix` 的 server parity（`server_parity.py`）与 AgentX/session replay
@@ -43,10 +50,11 @@ Status: analysis
 
 ## 当前阶段
 
-`PagedRadixCache` host 侧元数据与 CPU 单测已落地（`scheduler.radix_block_cache`），并
-提取了与 `BlockPrefixCache` 共用的 block key/遍历 helper（同时修复了全零 block hash
-重叠问题）；device KV pool 与 attention kernel 间接寻址尚未接入，`backend: paged_radix`
-仍被 server 拒绝，不会改变任何默认路径行为。
+`PagedRadixCache` host 侧元数据、pin-aware 淘汰 / `reclaim` 与 `BlockTable` adopt seam
+已落地（`scheduler.radix_block_cache`、`scheduler.kv_blocks`），并提取了与
+`BlockPrefixCache` 共用的 block key/遍历 helper（同时修复了全零 block hash 重叠问题）；
+device KV pool 与 attention kernel 间接寻址尚未接入，`backend: paged_radix` 仍被 server
+拒绝，不会改变任何默认路径行为。
 
 ## 验证结果（2026-12-22）
 
@@ -61,15 +69,24 @@ Status: analysis
   engine smoke ctx-128 prefill -0.63% / decode +0.22%，ctx-1024 prefill +0.12% /
   decode -0.00%，VRAM/RSS 无变化。全部在噪声内，且默认路径未接线，无 regression。
 
+## 验证结果（2026-12-22，pool/adopt seam）
+
+- 单测：`scheduler.kv_blocks` 新增 refcount、`adopt_prefix` 移动/替换/非法输入；
+  `scheduler.radix_block_cache` 新增 pin-aware 淘汰、全 pinned 回退、`reclaim` 只释放
+  unpinned leaf、`take_into` 命中/miss/跨 pool 保护。`build-cuda-release` 全量 build
+  通过，真实 27B 模型 GPU 0 上完整 ctest 56/56 通过。
+- 性能 regression：与 `44eb411` 做 3 次交替 A/B（`var/perf/kv-pool/`）。
+  batch c8（cache off）requests/s -0.55%、decode -0.23%、prefill -0.70%；session replay
+  cache-off +0.16%、cache-on +0.08%（命中数均为 12）；engine smoke ctx-128 prefill
+  +0.39% / decode +0.05%，ctx-1024 prefill -0.34% / decode +0.11%，VRAM/RSS 无变化。
+  全部在噪声内，默认路径未接线，无 regression。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
   保存/复制；每 checkpoint 约 159 MB 的预算如何计入。
 - block size（与 `kKvBlockTokens`/chunk 对齐）与 partial block 是否共享；leaf 顺序已用
-  `std::set` 按 recency 维护，但 cap 仍独立于 pool，cache 持有引用会计入 admission。
-- 淘汰目前不区分 leaf 是否仍被 live sequence 引用（`BlockManager` 无 refcount 查询），
-  需要 pin-aware 淘汰或在 admission 时主动 reclaim（reserve/shrink API）。
-- `take()` 返回 block id 列表，尚未提供直接 adopt 进 `BlockTable` 的 seam，避免 stage 3
-  绕过 table 的引用计数不变量。
+  `std::set` 按 recency 维护，cap 仍独立于 pool sizes，cache 持有引用会计入 admission；
+  stage 3 admission 何时调用 `reclaim()` / 预留多少 pool headroom 仍需按预算决定。
 - “统一 backend 接口”落在 scheduler/serving 的哪一侧，避免 `PrefillCache` 与 paged
   backend 分叉。

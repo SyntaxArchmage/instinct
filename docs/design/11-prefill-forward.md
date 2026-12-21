@@ -391,10 +391,9 @@ margin 与默认容差在 [09](09-benchmark-tool.md) §6 维护。
      `Sequence::finish` 之前调用，而且必须在 scheduler 侧（executor 手上只有
      `WorkItem`，既没有 `Sequence*` 也没有 block id），对每个 sequence 都覆盖，
      不只是 step() 自己结束的那些。
-  4. **adopt 原语**：现在没有任何东西能把 `take` 返回的 block id 装进 `Sequence` 的
-     `BlockTable`——`share_prefix` 只接受活的 table，`append(int)` 只分配新 block。
-     接线前需要一个接收 id 列表、并说明 `prompt_fed_`/offset 如何回填、未命中 tail
-     怎么处理的原语。
+  4. **adopt 原语**：已由 docs/26 的 `BlockTable::adopt_prefix()` 与
+     `PagedRadixCache::take_into()` 落地（host seam，未接线）；`prompt_fed_`/offset
+     回填和未命中 tail 处理留给 stage 3 serving 接线。
 - 其余仍未做：把 block id 接到 `DeviceModelState`（每 block 字节数由模型给）、
   序列增长 seam（现在 admission 一次性预留整条 sequence，per-step 分配才能给
   抢占点）。`Scheduler` 已接进 server 的 executor 循环（[16](16-serving-session.md)），

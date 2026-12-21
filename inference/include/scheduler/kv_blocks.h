@@ -51,6 +51,10 @@ public:
     // the pool. Out-of-range ids and counts are programming errors.
     void retain(int block);
     void release(int block);
+    // Current reference count; 0 for a free block. Out-of-range ids are
+    // programming errors. Lets a cache prefer unpinned leaves and lets a caller
+    // hand already-owned blocks to a table without a second retain.
+    int refcount(int block) const;
 
 private:
     int block_tokens_;
@@ -91,6 +95,17 @@ public:
     // and evictable by refcount, which is a different type (see design 11).
     bool share_prefix(const BlockTable& other);
 
+    // Installs `blocks` as this table's contents, replacing whatever it held.
+    // Every id is one full block in token order, so the prefix length is
+    // derived from the list; ids must be distinct. The caller transfers one
+    // reference per id: this does not retain, and the caller must not release
+    // them after success. Validation and allocation happen before the old
+    // blocks are dropped, so a throw leaves the table unchanged and the
+    // references with the caller. The rvalue overload steals the vector (it is
+    // empty on success, and still holds the ids on a throw).
+    void adopt_prefix(const std::vector<int>& blocks);
+    void adopt_prefix(std::vector<int>&& blocks);
+
     // Releases every block and resets the length: what a finished sequence or
     // a table about to be reforked needs. The destructor does the same.
     void clear();
@@ -102,6 +117,8 @@ public:
 
     int length() const { return length_; }
     int blocks() const { return static_cast<int>(blocks_.size()); }
+    // The pool this table's ids index; also identifies the table's ownership.
+    BlockManager* pool() const { return manager_; }
     // Blocks in token order; the last entry is the one being written when
     // length() is not a multiple of the block size.
     const std::vector<int>& block_ids() const { return blocks_; }

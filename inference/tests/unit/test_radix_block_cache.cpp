@@ -204,6 +204,137 @@ void check_match_stops_after_a_partial_hit() {
     for (int block : blocks) manager.release(block);
 }
 
+
+// A leaf a live table still holds is pinned: cap eviction prefers an unpinned
+// leaf even when the pinned one is older, so a cold entry frees pool space.
+void check_eviction_prefers_unpinned_leaves() {
+    BlockManager manager(4, 16);
+    PagedRadixCache cache(&manager, 2);
+    BlockTable pinned(&manager);
+    CHECK(pinned.append(4));
+    const std::vector<std::int32_t> a{1, 2, 3, 4};
+    cache.insert(a.data(), 4, pinned.block_ids());
+
+    BlockTable cold(&manager);
+    CHECK(cold.append(4));
+    const std::vector<std::int32_t> b{5, 6, 7, 8};
+    cache.insert(b.data(), 4, cold.block_ids());
+    cold.clear();  // B is now held only by the cache
+
+    BlockTable third(&manager);
+    CHECK(third.append(4));
+    const std::vector<std::int32_t> c{9, 10, 11, 12};
+    cache.insert(c.data(), 4, third.block_ids());
+    CHECK(cache.evictions() == 1);
+    CHECK(cache.cached_blocks() == 2);
+    CHECK(cache.probe(a.data(), 4) == 4);  // older but pinned, survives
+    CHECK(cache.probe(b.data(), 4) == 0);  // newer unpinned leaf was evicted
+    CHECK(cache.probe(c.data(), 4) == 4);
+    CHECK(manager.free_blocks() == 16 - 2);  // A (pinned table) + C
+
+    pinned.clear();
+    third.clear();
+    CHECK(manager.free_blocks() == 16 - 2);  // cache still holds A and C
+}
+
+// When every leaf is pinned, cap eviction still drops the cache reference
+// (the live table keeps the block) instead of spinning over the cap.
+void check_cap_evicts_pinned_leaf_as_a_fallback() {
+    BlockManager manager(4, 8);
+    PagedRadixCache cache(&manager, 1);
+    BlockTable first(&manager);
+    CHECK(first.append(4));
+    const std::vector<std::int32_t> a{1, 2, 3, 4};
+    cache.insert(a.data(), 4, first.block_ids());
+    BlockTable second(&manager);
+    CHECK(second.append(4));
+    const std::vector<std::int32_t> b{5, 6, 7, 8};
+    cache.insert(b.data(), 4, second.block_ids());
+    CHECK(cache.evictions() == 1);
+    CHECK(cache.cached_blocks() == 1);
+    CHECK(cache.probe(a.data(), 4) == 0);
+    CHECK(cache.probe(b.data(), 4) == 4);
+    CHECK(manager.free_blocks() == 8 - 2);  // both live tables hold blocks
+    CHECK(manager.refcount(first.block_ids()[0]) == 1);
+    CHECK(manager.refcount(second.block_ids()[0]) == 2);  // table + cache
+}
+
+// Admission-side reclaim frees only unpinned leaves; once a table lets go the
+// same block becomes reclaimable on the next call.
+void check_reclaim_frees_only_unpinned_leaves() {
+    BlockManager manager(4, 16);
+    PagedRadixCache cache(&manager, 8);
+    BlockTable pinned(&manager);
+    CHECK(pinned.append(4));
+    const std::vector<std::int32_t> a{1, 2, 3, 4};
+    cache.insert(a.data(), 4, pinned.block_ids());
+
+    BlockTable cold(&manager);
+    CHECK(cold.append(4));
+    const std::vector<std::int32_t> b{5, 6, 7, 8};
+    cache.insert(b.data(), 4, cold.block_ids());
+    cold.clear();
+    CHECK(manager.free_blocks() == 16 - 2);
+
+    CHECK(cache.reclaim(0) == 0);
+    CHECK(cache.reclaim(1) == 1);
+    CHECK(cache.cached_blocks() == 1);
+    CHECK(cache.probe(a.data(), 4) == 4);
+    CHECK(cache.probe(b.data(), 4) == 0);
+    CHECK(manager.free_blocks() == 16 - 1);
+    CHECK(cache.reclaim(1) == 0);  // only A remains and it is pinned
+    CHECK(cache.cached_blocks() == 1);
+    CHECK(cache.evictions() == 1);
+
+    pinned.clear();
+    CHECK(cache.reclaim(1) == 1);
+    CHECK(cache.cached_blocks() == 0);
+    CHECK(manager.free_blocks() == 16);
+    CHECK(cache.evictions() == 2);
+}
+
+// take_into installs the matched blocks into a table in one step, replacing
+// the table's reservation, and a miss leaves an empty table.
+void check_take_into_adopts_into_a_table() {
+    BlockManager manager(4, 16);
+    PagedRadixCache cache(&manager, 8);
+    BlockTable prompt(&manager);
+    CHECK(prompt.append(10));  // 2 full blocks + partial tail
+    const std::vector<std::int32_t> tokens = tokens_from(10);
+    cache.insert(tokens.data(), 10, prompt.block_ids());
+
+    BlockTable target(&manager);
+    CHECK(target.append(12));  // 3 reserved blocks, replaced by the hit
+    CHECK(cache.take_into(tokens.data(), 10, &target) == 8);
+    CHECK(target.length() == 8);
+    CHECK(target.blocks() == 2);
+    const std::vector<int> expected{prompt.block_ids()[0],
+                                    prompt.block_ids()[1]};
+    CHECK(target.block_ids() == expected);
+    CHECK(manager.free_blocks() == 16 - 3);  // prompt's tail + 2 shared blocks
+
+    prompt.clear();
+    CHECK(manager.free_blocks() == 16 - 2);  // tail freed; target + cache hold
+    target.clear();
+    CHECK(manager.free_blocks() == 16 - 2);  // only cache holds the 2 blocks
+
+    CHECK(target.append(4));
+    const std::vector<std::int32_t> miss{99, 98, 97, 96};
+    CHECK(cache.take_into(miss.data(), 4, &target) == 0);
+    CHECK(target.length() == 0);
+    CHECK(target.blocks() == 0);
+    CHECK(manager.free_blocks() == 16 - 2);
+
+    BlockManager other(4, 4);
+    BlockTable foreign(&other);
+    expect_invalid_argument(
+        [&] { cache.take_into(tokens.data(), 4, &foreign); },
+        "take_into with another pool's table");
+    CHECK(foreign.blocks() == 0);
+    expect_invalid_argument([&] { cache.take_into(tokens.data(), 4, nullptr); },
+                            "take_into without a table");
+}
+
 void check_destruction_releases_every_reference() {
     BlockManager manager(4, 8);
     const std::vector<std::int32_t> tokens = tokens_from(8);
@@ -248,6 +379,10 @@ int main() {
         check_repeated_blocks_keep_distinct_keys();
         check_chain_longer_than_cap_evicts_leaves();
         check_match_stops_after_a_partial_hit();
+        check_eviction_prefers_unpinned_leaves();
+        check_cap_evicts_pinned_leaf_as_a_fallback();
+        check_reclaim_frees_only_unpinned_leaves();
+        check_take_into_adopts_into_a_table();
         check_destruction_releases_every_reference();
         check_argument_errors();
     } catch (const std::exception& error) {
