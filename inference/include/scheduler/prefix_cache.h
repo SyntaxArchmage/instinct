@@ -18,11 +18,11 @@ namespace instinct::scheduler {
 // Only full blocks are cached. A partial tail block is still being written by
 // whoever prefilled it, and sharing it would mean two sequences writing the
 // same rows. The key is a 64-bit FNV-1a chain over the tokens up to the end of
-// the block, so a block only matches a prefix that produced exactly those
-// tokens in exactly that order -- apart from a 2^-64 collision, which is the
-// same exposure llama.cpp's block cache accepts. The chain is local to this
-// module (frontend has its own prompt hash, but the scheduler may not include
-// it).
+// the block with the block depth mixed in, so a block only matches a prefix
+// that produced exactly those tokens in exactly that order -- apart from a
+// 2^-64 collision, which is the same exposure llama.cpp's block cache accepts.
+// The chain is local to this module (frontend has its own prompt hash, but the
+// scheduler may not include it).
 //
 // Scope: KV only. The 48 GDN layers of the hot model keep a per-sequence
 // recurrent state that cannot be indexed by token, so a hit saves the

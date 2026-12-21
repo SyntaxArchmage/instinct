@@ -1,41 +1,14 @@
 #include "scheduler/prefix_cache.h"
 
+#include "block_hash.h"
 #include "detail.h"
 
 namespace instinct::scheduler {
 namespace {
+using detail::matched_tokens;
 using detail::require;
+using detail::walk_blocks;
 
-// FNV-1a over tokens. The chain starts from 0 because only block boundaries
-// are keys, not the whole prompt.
-constexpr std::uint64_t kPrime = 1099511628211ull;
-
-// Calls `on_block(key, block_index)` at each full-block boundary, in order, and
-// stops as soon as it returns false. Returns the number of blocks it walked --
-// the matched length in blocks, so no caller has to track it a second time. One
-// walk, so probing, taking and inserting cannot disagree about a key.
-template <typename OnBlock>
-std::size_t walk_blocks(const BlockManager& manager, const std::int32_t* tokens,
-                        int count, OnBlock&& on_block) {
-    const auto block_tokens = static_cast<std::size_t>(manager.block_tokens());
-    const auto whole = static_cast<std::size_t>(manager.full_blocks(count));
-    std::uint64_t hash = 0;
-    for (std::size_t block = 0; block < whole; ++block) {
-        const std::size_t begin = block * block_tokens;
-        for (std::size_t token = begin; token < begin + block_tokens; ++token) {
-            hash ^= static_cast<std::uint64_t>(
-                static_cast<std::uint32_t>(tokens[token]));
-            hash *= kPrime;
-        }
-        if (!on_block(hash, block)) return block;
-    }
-    return whole;
-}
-
-// The matched length in tokens for a walk that covered `blocks` full blocks.
-int matched_tokens(const BlockManager& manager, std::size_t blocks) {
-    return static_cast<int>(blocks) * manager.block_tokens();
-}
 }  // namespace
 
 BlockPrefixCache::BlockPrefixCache(BlockManager* manager, int max_blocks)

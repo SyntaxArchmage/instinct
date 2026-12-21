@@ -1,0 +1,75 @@
+# 26 — paged radix backend（backend A）范围与验证方案
+
+Status: analysis
+
+## Context
+
+`docs/design/24` 决定同时实现 A（`backend: paged_radix`，分页 KV pool + radix 共享）和 B
+（`backend: contiguous_snapshot`，现有 `PrefillCache`）；目前主线实现的是 B，A 仍被 server
+拒绝。`docs/design/25` 把 A 列为 SGLang RadixCache 对等的唯一大缺口，需要一个分阶段落地
+方案：它要同时改 host 侧 block/radix 元数据、device 侧 KV block pool 和 attention kernel
+的寻址。
+
+## 范围
+
+1. **Host 侧 radix 元数据（第一步，已落地）**：`PagedRadixCache`
+   （`inference/include/scheduler/radix_block_cache.h`）在 `BlockManager` 上维护 full-block
+   前缀树；节点保留 cache 自己的 block 引用，`take()` 额外 retain 给调用方，淘汰只从
+   leaf-LRU 开始（`std::set` 维护 leaf 顺序），因此共享 prefix 不会被更长 suffix 的淘汰
+   带走。只缓存 full block，partial tail 仍归写它的 sequence；hash chain 与
+   `BlockPrefixCache` 共用（`block_hash.h`，累计 FNV-1a 并混入 block depth，2^-64 碰撞面，
+   全零/重复 block 不会重叠 key）。
+2. **Device 侧 paged KV pool**：按 `kv_geometry`（f32 KV bytes/token、GDN state bytes）和
+   `BlockManager` block 数分配 block 化 K/V pool；每 sequence 持有 block table
+   （logical block -> physical block id），attention kernel 用 block table 间接寻址 K/V。
+   先覆盖 full-attention 层；GDN recurrent state 不能按 token 回退，仍需 per-sequence
+   持有或在 checkpoint 位置保存/复制（与 B 的 checkpoint 语义共用）。
+3. **Serving 接入**：`Session`/`InterleavedSessions`/server 在 `backend: paged_radix` 下走
+   radix cache 的 `probe/take/insert`，live sequence 的 block table 引用由 `BlockManager`
+   refcount 保护；默认仍走 B，paged radix 由 `kv-cache-config.v1` 开关选择。
+
+## 分阶段验证方案
+
+- **阶段 1（host 元数据）**：CPU 单测覆盖 `take` 返回 block 列表与引用计数、leaf-first
+  淘汰保留共享 prefix、take 刷新 LRU、probe 不触碰 LRU、重复 insert 只 retain 一次、
+  chain 超 cap、部分命中后停止、全零/重复 block 的独立 key、销毁释放全部引用和参数校验；
+  默认路径不改，跑完整 ctest 与 3 次交替性能 A/B。
+- **阶段 2（device pool + kernel）**：先用单层/小模型 GPU 对拍 block 间接寻址与连续
+  backend 的 logits/token parity（含 prefill、decode、grouped decode、split-KV）；再加入
+  `backend: paged_radix` 的 server parity（`server_parity.py`）与 AgentX/session replay
+  的命中率/TTFT 对比。
+- **阶段 3（端到端回归）**：默认 B 路径的 batch c8、session replay、engine smoke 无
+  regression；paged radix 开启后与 B 对比 memory、命中率、TTFT 和 Pareto 数据。
+
+## 当前阶段
+
+`PagedRadixCache` host 侧元数据与 CPU 单测已落地（`scheduler.radix_block_cache`），并
+提取了与 `BlockPrefixCache` 共用的 block key/遍历 helper（同时修复了全零 block hash
+重叠问题）；device KV pool 与 attention kernel 间接寻址尚未接入，`backend: paged_radix`
+仍被 server 拒绝，不会改变任何默认路径行为。
+
+## 验证结果（2026-12-22）
+
+- 单测：`scheduler.radix_block_cache` 覆盖 take/引用计数、leaf-LRU 保留共享 prefix、
+  take 刷新 LRU、probe 不触碰 LRU、重复 insert 只 retain 一次、chain 超 cap、部分命中
+  后停止、全零/重复 block 独立 key、销毁释放全部引用和参数错误；`scheduler.prefix_cache`
+  增加同样覆盖全零/重复 block 的回归测试。`build-cuda-release` 全量 build 通过，真实
+  27B 模型 GPU 0 上完整 ctest 56/56 通过。
+- 性能 regression：与改动前 `607c0b8` 做 3 次交替 A/B（`var/perf/kv-radix/`）。
+  batch c8（cache off）requests/s -0.45%、decode -0.15%、prefill -1.24%；
+  session replay cache-off +0.13%、cache-on +0.39%（命中数均为 12）；
+  engine smoke ctx-128 prefill -0.63% / decode +0.22%，ctx-1024 prefill +0.12% /
+  decode -0.00%，VRAM/RSS 无变化。全部在噪声内，且默认路径未接线，无 regression。
+
+## OPEN
+
+- GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
+  保存/复制；每 checkpoint 约 159 MB 的预算如何计入。
+- block size（与 `kKvBlockTokens`/chunk 对齐）与 partial block 是否共享；leaf 顺序已用
+  `std::set` 按 recency 维护，但 cap 仍独立于 pool，cache 持有引用会计入 admission。
+- 淘汰目前不区分 leaf 是否仍被 live sequence 引用（`BlockManager` 无 refcount 查询），
+  需要 pin-aware 淘汰或在 admission 时主动 reclaim（reserve/shrink API）。
+- `take()` 返回 block id 列表，尚未提供直接 adopt 进 `BlockTable` 的 seam，避免 stage 3
+  绕过 table 的引用计数不变量。
+- “统一 backend 接口”落在 scheduler/serving 的哪一侧，避免 `PrefillCache` 与 paged
+  backend 分叉。

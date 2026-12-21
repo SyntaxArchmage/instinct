@@ -13,13 +13,7 @@ using instinct::scheduler::BlockTable;
 
 namespace {
 using instinct::test::expect_invalid_argument;
-
-// tokens 0..count-1 keep the arithmetic readable: block n holds [4n, 4n+4).
-std::vector<std::int32_t> tokens_from(int count) {
-    std::vector<std::int32_t> tokens(static_cast<std::size_t>(count));
-    for (int i = 0; i < count; ++i) tokens[static_cast<std::size_t>(i)] = i;
-    return tokens;
-}
+using instinct::test::tokens_from;
 
 // A prompt's full blocks come back as the same KV: the match is a gather list
 // into the pool, not a copy.
@@ -168,6 +162,22 @@ void check_probe_does_not_touch_the_lru() {
     CHECK(cache.probe(other.data(), 4) == 4);
 }
 
+// Repeated blocks, including all-zero blocks, must map to distinct keys at each
+// depth instead of aliasing one cache entry.
+void check_repeated_blocks_are_distinct() {
+    BlockManager manager(4, 16);
+    BlockPrefixCache cache(&manager, 8);
+    BlockTable prompt(&manager);
+    CHECK(prompt.append(8));
+    const std::vector<std::int32_t> zero(8, 0);
+    cache.insert(zero.data(), 8, prompt.block_ids());
+    std::vector<int> blocks;
+    CHECK(cache.take(zero.data(), 8, &blocks) == 8);
+    CHECK(blocks.size() == 2);
+    CHECK(blocks[0] != blocks[1]);
+    for (int block : blocks) manager.release(block);
+}
+
 void check_argument_errors() {
     BlockManager manager(4, 8);
     expect_invalid_argument([&] { BlockPrefixCache bad(nullptr, 4); },
@@ -193,6 +203,7 @@ int main() {
         check_probe_stops_at_the_first_miss();
         check_eviction_drops_only_the_cache_reference();
         check_probe_does_not_touch_the_lru();
+        check_repeated_blocks_are_distinct();
         check_destruction_releases_every_reference();
         check_argument_errors();
     } catch (const std::exception& error) {

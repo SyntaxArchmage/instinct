@@ -81,6 +81,7 @@ add_library(instinct_scheduler STATIC src/scheduler/kv_blocks.cpp
                                       src/scheduler/sequence.cpp
                                       src/scheduler/scheduler.cpp
                                       src/scheduler/prefix_cache.cpp
+                                      src/scheduler/radix_block_cache.cpp
                                       src/scheduler/prompt_trie.cpp)
 target_include_directories(instinct_scheduler PUBLIC include)
 target_link_libraries(instinct_scheduler PRIVATE instinct_warnings)
@@ -201,6 +202,10 @@ if(BUILD_TESTING)
   add_executable(test_prefix_cache tests/unit/test_prefix_cache.cpp)
   target_link_libraries(test_prefix_cache PRIVATE instinct_scheduler instinct_warnings)
   add_test(NAME scheduler.prefix_cache COMMAND test_prefix_cache)
+
+  add_executable(test_radix_block_cache tests/unit/test_radix_block_cache.cpp)
+  target_link_libraries(test_radix_block_cache PRIVATE instinct_scheduler instinct_warnings)
+  add_test(NAME scheduler.radix_block_cache COMMAND test_radix_block_cache)
 
   # The boundary is only real if something checks it: the scheduler may see
   # the standard library and its own headers, nothing else in inference/.

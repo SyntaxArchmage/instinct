@@ -32,6 +32,7 @@
 | [23-kv-cache-backend-config.md](23-kv-cache-backend-config.md) | KV cache backend（A：分页 radix；B：连续快照）与机制开关，JSON 配置驱动，支持消融（`owner_key` 部分由 24 取代） | superseded |
 | [24-kv-cache-backend-config-v2.md](24-kv-cache-backend-config-v2.md) | 取代 23：沿用 backend 与机制开关，去掉 owner 抽象（单用户，能复用就复用） | decided |
 | [25-kv-cache-feature-roadmap.md](25-kv-cache-feature-roadmap.md) | KV cache 机制路线：A 组与 SGLang 对等、B 组 personal agent 特化，全部以配置开关控制 | decided |
+| [26-paged-radix-backend.md](26-paged-radix-backend.md) | paged radix backend（A）：host 侧 radix block 元数据、device KV pool 与 kernel 寻址的分阶段范围/验证方案 | analysis |
 
 ## Open questions
 
