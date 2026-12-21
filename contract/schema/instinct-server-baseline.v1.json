@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "instinct-server-baseline.v1.json",
+  "title": "server baseline readout v1",
+  "description": "OpenAI-compatible serving baseline burst throughput and process-tree memory readout.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "created_at", "protocol", "engine", "server",
+               "code", "model", "hardware", "prompt_tokens",
+               "max_new_tokens", "command", "points"],
+  "properties": {
+    "schema": {"const": "instinct-server-baseline.v1"},
+    "created_at": {"type": "string", "minLength": 1},
+    "protocol": {"type": "string", "minLength": 1},
+    "engine": {"type": "string", "minLength": 1},
+    "server": {"type": "string", "minLength": 1},
+    "code": {"type": "object"},
+    "model": {"type": "object", "additionalProperties": false,
+              "required": ["path", "sha256"],
+              "properties": {"path": {"type": "string", "minLength": 1},
+                             "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}},
+    "hardware": {"type": "object"},
+    "prompt_tokens": {"type": "integer", "minimum": 1},
+    "max_new_tokens": {"type": "integer", "minimum": 1},
+    "command": {"type": "array", "items": {"type": "string"}},
+    "points": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["concurrency", "requests_per_s", "burst_wall_s",
+                     "decode_tokens_per_s", "peak_device_bytes", "max_rss_kb",
+                     "memory_samples", "log"],
+        "properties": {
+          "concurrency": {"type": "integer", "minimum": 1},
+          "requests_per_s": {"type": "number", "exclusiveMinimum": 0},
+          "burst_wall_s": {"type": "number", "exclusiveMinimum": 0},
+          "decode_tokens_per_s": {"type": "number", "exclusiveMinimum": 0},
+          "peak_device_bytes": {"type": ["integer", "null"], "minimum": 0},
+          "max_rss_kb": {"type": ["integer", "null"], "minimum": 0},
+          "memory_samples": {"type": "integer", "minimum": 0},
+          "log": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  }
+}

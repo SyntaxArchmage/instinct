@@ -28,6 +28,8 @@ def _readout(requests: int, req_s: float) -> dict:
         "burst": burst,
         "uncached_decode_tokens_per_s": _summary(95.0),
         "uncached_prefill_tokens_per_s": _summary(1120.0),
+        "peak_device_bytes": 17 * (1 << 30),
+        "max_rss_kb": 2 * 1024 * 1024,
     }]}
 
 
@@ -42,6 +44,8 @@ class ScenarioRowTest(unittest.TestCase):
         self.assertAlmostEqual(row["decode_tokens_per_s"], 95.0)
         self.assertAlmostEqual(row["prefill_tokens_per_s"], 1120.0)
         self.assertEqual(row["peak_active"], 4)
+        self.assertEqual(row["peak_device_bytes"], 17 * (1 << 30))
+        self.assertEqual(row["max_rss_kb"], 2 * 1024 * 1024)
 
     def test_non_burst_or_incomplete_readout_is_skipped(self):
         for variant in ({"wall_s": _summary(0.1)},

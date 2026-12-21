@@ -470,15 +470,132 @@ def probe_hardware(backend: str) -> dict | None:
 
 def process_rss_kb(pid: int) -> int | None:
     try:
-        for line in Path(f"/proc/{pid}/status").read_text(
-                encoding="utf-8", errors="replace").splitlines():
-            if line.startswith("VmHWM:"):
-                return int(line.split()[1])
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1])
+        with open(f"/proc/{pid}/status", encoding="utf-8",
+                  errors="replace") as status:
+            for line in status:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1])
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
     except (OSError, ValueError):
         pass
     return None
+
+
+def process_tree_pids(root_pid: int) -> set[int]:
+    """The root process and every descendant currently visible in /proc."""
+    found: set[int] = set()
+    stack = [root_pid]
+    while stack:
+        pid = stack.pop()
+        if pid in found:
+            continue
+        found.add(pid)
+        try:
+            tasks = list(Path(f"/proc/{pid}/task").iterdir())
+        except OSError:
+            continue
+        for task in tasks:
+            try:
+                text = (task / "children").read_text(encoding="utf-8",
+                                                     errors="replace")
+            except OSError:
+                continue
+            for token in text.split():
+                try:
+                    stack.append(int(token))
+                except ValueError:
+                    pass
+    return found
+
+
+class ProcessMemorySampler:
+    """Peak VRAM and host RSS for one process tree, sampled in a thread.
+
+    `nvml` attributes GPU bytes per PID; host RSS sums /proc VmHWM/VmRSS over
+    the tree so a forked worker's memory is not missed. Sampling starts with
+    an immediate snapshot (the server has already loaded its model when the
+    sampler starts) and again on stop, so short bursts keep their peak.
+    """
+
+    def __init__(self, pid: int, nvml: NvmlMemory | None,
+                 interval_s: float = 0.1):
+        self.pid = pid
+        self.nvml = nvml
+        self.interval_s = interval_s
+        self.peak_device_bytes: int | None = None
+        self.max_rss_kb: int | None = None
+        self.samples = 0
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._result: dict | None = None
+
+    def sample_once(self) -> None:
+        pids = process_tree_pids(self.pid)
+        device = None
+        if self.nvml is not None:
+            processes = self.nvml.processes()
+            if processes is not None:
+                total = 0
+                found = False
+                unknown = False
+                for item in processes:
+                    if item["pid"] not in pids:
+                        continue
+                    if item["used_bytes"] is None:
+                        unknown = True
+                    else:
+                        total += item["used_bytes"]
+                        found = True
+                if found and not unknown:
+                    device = total
+        rss = None
+        for pid in pids:
+            value = process_rss_kb(pid)
+            if value is not None:
+                rss = value if rss is None else rss + value
+        with self._lock:
+            if device is not None:
+                self.peak_device_bytes = (
+                    device if self.peak_device_bytes is None
+                    else max(self.peak_device_bytes, device))
+            if rss is not None:
+                self.max_rss_kb = (rss if self.max_rss_kb is None
+                                   else max(self.max_rss_kb, rss))
+            self.samples += 1
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval_s):
+            self.sample_once()
+
+    def start(self) -> "ProcessMemorySampler":
+        self.sample_once()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> dict:
+        if self._result is not None:
+            return self._result
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+        self.sample_once()
+        with self._lock:
+            self._result = {
+                "peak_device_bytes": self.peak_device_bytes,
+                "max_rss_kb": self.max_rss_kb,
+                "samples": self.samples,
+            }
+        return self._result
+
+
+def memory_sampler(pid: int, hardware: dict | None = None
+                   ) -> ProcessMemorySampler:
+    """Start a peak-VRAM/RSS sampler for a server pid on the visible GPUs."""
+    indices = [gpu["index"] for gpu in (hardware or {}).get("gpus", [])]
+    return ProcessMemorySampler(pid, NvmlMemory(indices)).start()
 
 
 def binary_build_info(binary: Path) -> dict:

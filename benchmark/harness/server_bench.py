@@ -667,6 +667,7 @@ def run_mixed(args, plan: MixedPlan, hardware: dict, code: dict,
               model_sha: str, build: dict) -> int:
     process, log_path, model = start_measured_server(
         args, (args.cache_tokens, None), args.port, hardware)
+    memory_sampler = bench.memory_sampler(process.pid, hardware)
     try:
         check_model_contract(args, model)
         preflight(model, plan.contracts())
@@ -678,6 +679,7 @@ def run_mixed(args, plan: MixedPlan, hardware: dict, code: dict,
             bench.fail(f"observed {observed} requests through the mixed "
                        f"burst, expected {len(plan.requests)}",
                        bench.EXIT_PARTIAL)
+        memory = memory_sampler.stop()
         payload = readout_envelope(args, "mixed", model, model_sha, code,
                                    build, hardware)
         payload.update({
@@ -687,12 +689,15 @@ def run_mixed(args, plan: MixedPlan, hardware: dict, code: dict,
             "concurrency": args.concurrency,
             "server_max_concurrency": args.max_concurrency,
             "server_max_queued": args.max_queued,
+            "peak_device_bytes": memory["peak_device_bytes"],
+            "max_rss_kb": memory["max_rss_kb"],
             "burst": summarize_mixed(plan, result),
             "log": log_path,
         })
         write_readout(args, payload)
         return bench.EXIT_OK
     finally:
+        memory_sampler.stop()
         bench.stop_server(process)
 
 
@@ -701,6 +706,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                 port: int, hardware: dict) -> tuple[dict, dict]:
     process, log_path, model = start_measured_server(
         args, (cache_tokens, cache_entries), port, hardware)
+    memory_sampler = bench.memory_sampler(process.pid, hardware)
     try:
         # The caps are independent of the cache spec, so this server's answer
         # is authoritative for every variant that follows: read it here rather
@@ -939,12 +945,15 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
                            f"expected {expected}", bench.EXIT_PARTIAL)
         rate_stats = {f"{tag}_{rate_key}": bench.median_mad(rates)
                       for tag, rates in rate_rates.items()}
+        memory = memory_sampler.stop()
         variant = {
             "cache_tokens": cache_tokens,
             "cache_capacity_tokens": capacity_tokens,
             "cache_entries": cache_entries,
             "cache_capacity_entries": capacity_entries,
             "cache_enabled": cache_enabled,
+            "peak_device_bytes": memory["peak_device_bytes"],
+            "max_rss_kb": memory["max_rss_kb"],
             "samples": samples,
             **{f"{tag}_wall_s": bench.median_mad(times)
                for tag, times in times_by_tag.items()},
@@ -974,6 +983,7 @@ def run_variant(args, cache_tokens: int, cache_entries: int | None,
         # says what it advertised (context, caps, mtp) while being measured.
         return variant, model
     finally:
+        memory_sampler.stop()
         bench.stop_server(process)
 
 
@@ -1432,6 +1442,13 @@ def main(argv=None) -> int:
                   f"entries={variant['cache_capacity_entries']:>4} "
                   f"{' '.join(parts)} hit_rate={variant['hit_rate']} "
                   f"evictions={variant['prefill_cache_evictions']}")
+            peak = variant["peak_device_bytes"]
+            rss = variant["max_rss_kb"]
+            print("    memory: "
+                  + (f"peak_device={(peak / bench.MIB):.0f} MiB "
+                     if peak is not None else "peak_device=n/a ")
+                  + (f"max_rss={(rss / 1024.0):.0f} MiB"
+                     if rss is not None else "max_rss=n/a"))
             rates = []
             for tag in CACHE_TAGS:
                 rate = variant[f"{tag}_{rate_key}"]

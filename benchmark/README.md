@@ -20,6 +20,8 @@
 | `harness/server_matrix.py` | 按 `server-suite.v1.json` 的 tier 跑一组 serving-mode 场景（json/stream/group/speculative/score，可选并发） |
 | `harness/server_matrix_report.py` | 把 matrix artifacts 按 set/scenario/cache 汇总成一张跨模型对比表 |
 | `harness/server_compare.py` | exploratory server parity/throughput vs `llama-server`（token-ID、greedy） |
+| `harness/server_baseline.py` | OpenAI-compatible baseline（vLLM/SGLang）burst throughput + memory readout |
+| `harness/server_pareto_report.py` | 把 matrix/compare/baseline readout 归一化成 memory-vs-throughput Pareto 表 |
 | `harness/server_parity.py` | CI gate：server `/generate`（JSON/SSE/speculative±SSE）与 `/score` 对 CLI raw dump 的 parity |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
 | `results/` | 输出，gitignored |
@@ -150,7 +152,10 @@ repeat/alternate/cycle/growth prompt 负载发 HTTP POST
 `/generate`（`--mode score` 时改发 `/score`，token list 放 body，避开 64 KiB header
 限制；`--stream` 时 generate 顺序 leg 改走 SSE，见下），逐请求读取 `/stats` delta，并按 gate 同一条规则
 （`bench.reuse_covered`）校验 response 的 `prompt_n + cache_n` 与这条请求自己造成的
-reuse——`0 + 0` 不再合法，否则该 sample 会被打上 tag 并用 0 拉低 prefill 中位数。样本
+reuse——`0 + 0` 不再合法，否则该 sample 会被打上 tag 并用 0 拉低 prefill 中位数。每个
+variant 同时记录 server 进程树的 `peak_device_bytes`（NVML 每 100 ms 按 PID 聚合，含
+descendant 进程）与 `max_rss_kb`（`/proc` VmHWM/VmRSS，约 100 ms 采样）；采样从
+server `/model` 就绪后开始、请求结束后再取一次快照。样本
 分成 exact hit / prefix hit / miss / uncached / ineligible（ineligible 表示 prompt
 超过 effective cache budget，服务器不尝试缓存）。cache 分辨率：budget axis 来自
 `--cache-budgets`，否则 `--cache-tokens`（默认 32768），两者不能同时给出；entry
@@ -482,8 +487,18 @@ Prometheus `/metrics` 的 `requests_deferred` / `requests_processing`（该端�
 harness 用 `--metrics` 打开）。`gauge_source` 记录实际读的是哪一个；两侧都没有时记
 `null` 而不是 0——0 会假装测过一个形状。同时给 llama-server 加 `--cache-ram 0`：
 所有请求本来就写 `cache_prompt: false`，RAM prompt cache 在这里只会为每个请求付一次
-KV save+restore，正好落在 burst 比较的 wall 里。burst 的 token 流必须与该 leg 顺序请求的流逐 token 相等——
-并发不能让 decode 结果变。另记 `serial_wall_s = N × 该 leg 顺序 wall` 与
+KV save+restore，正好落在 burst 比较的 wall 里。burst 的 token 流默认必须与该 leg 顺序请求的流逐 token 相等——
+并发不能让 decode 结果变；`--allow-burst-drift` 用于 throughput-only 的 baseline
+对照（batching 的 near-tie 可能翻转 greedy token），此时 `burst_leg.streams_match`
+记录是否相等而不失败。`--instinct-max-concurrency N` / `--instinct-max-queued N` 把
+显式的 server cap 传给 instinct-server（默认仍为 1）；两侧的 `legs.<name>.memory`
+记录整条 leg 的 `peak_device_bytes` / `max_rss_kb` / `samples`。
+`server_baseline.py` 用同一 burst 口径跑 OpenAI-compatible 的 vLLM / SGLang（显式关闭
+`--no-enable-prefix-caching` / `--disable-radix-cache`，避免重复 prompt 命中 cache），
+并记录同样的 memory 字段，readout 按 `instinct-server-baseline.v1` schema 校验；
+`server_pareto_report.py` 把 matrix、compare 与 baseline readout 归一到
+`protocol × prompt/new × model/hardware` 分组，标记 memory-vs-throughput 的 Pareto 前沿。
+另记 `serial_wall_s = N × 该 leg 顺序 wall` 与
 `speedup = serial_wall_s / burst_wall_s`：**每条 leg 对自己的单请求代价归一化**，
 所以它回答的是"并发在这台 server 上买到多少"，而不是把两侧单请求 prefill 的差距
 （~2.5×）混进比值。单 FIFO executor 的预期 speedup 就是 1.00（并发买不到任何东西），

@@ -142,12 +142,15 @@ def sample_llama_stream(port: int, body: bytes, timeout_s: float) -> dict:
 
 
 def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
-                    expected: list[int], sequential_wall_s: float) -> dict:
+                    expected: list[int], sequential_wall_s: float,
+                    allow_drift: bool = False) -> dict:
     """The concurrent leg: latency, aggregate rate, and the queueing behind it.
 
     Every request carries the same greedy prompt, and `expected` is that
     prompt's sequential stream, so the burst also proves concurrency does not
-    change what is decoded -- not merely that it is reproducible.
+    change what is decoded -- not merely that it is reproducible. With
+    `allow_drift`, the throughput readout records whether streams matched
+    without failing the run (batching near-ties can flip greedy tokens).
 
     `speedup` compares the burst against running the same requests one at a
     time on this server (`requests x sequential wall`), so it measures what
@@ -160,11 +163,14 @@ def summarize_burst(result: bench.BurstResult, max_new_tokens: int,
            for sample in result.samples):
         bench.fail("a burst stream is not max_new_tokens long",
                    bench.EXIT_PARTIAL)
-    if any(sample["streams"] != [expected] for sample in result.samples):
+    streams_match = all(sample["streams"] == [expected]
+                        for sample in result.samples)
+    if not streams_match and not allow_drift:
         bench.fail("a burst stream differs from the sequential one",
                    bench.EXIT_PARTIAL)
     serial_wall_s = len(result.samples) * sequential_wall_s
     return {**bench.burst_summary(result),
+            "streams_match": streams_match,
             "serial_wall_s": serial_wall_s,
             "speedup": serial_wall_s / result.burst_wall_s}
 
@@ -216,10 +222,12 @@ def summarize(label: str, samples: list[dict],
 
 def run_leg(label: str, command: list[str], port: int, cases, sampler,
             log_prefix: str, args, burst_bodies: list[bytes] | None = None,
-            burst_path: str = "/generate", gauge: str | None = "stats"
-            ) -> tuple[list[list[dict]], dict | None, str]:
+            burst_path: str = "/generate", gauge: str | None = "stats",
+            hardware: dict | None = None
+            ) -> tuple[list[list[dict]], dict | None, str, dict]:
     process, log_path = bench.start_server(command, port,
                                            args.startup_timeout_s, log_prefix)
+    memory_sampler = bench.memory_sampler(process.pid, hardware)
     burst = None
     try:
         samples = []
@@ -240,12 +248,14 @@ def run_leg(label: str, command: list[str], port: int, cases, sampler,
             serial_wall_s = statistics.median(
                 [sample["wall_s"] for sample in samples[0]])
             burst = summarize_burst(result, args.max_new_tokens,
-                                    samples[0][0]["tokens"], serial_wall_s)
+                                    samples[0][0]["tokens"], serial_wall_s,
+                                    allow_drift=args.allow_burst_drift)
     except bench.BenchError as error:
         bench.fail(f"{error}; {bench.log_tail(log_path)}", error.code)
     finally:
+        memory = memory_sampler.stop()
         bench.stop_server(process)
-    return samples, burst, log_path
+    return samples, burst, log_path, memory
 
 
 def llama_build(path: Path, list_devices: bool) -> dict:
@@ -296,8 +306,16 @@ def main(argv=None) -> int:
                         help="after the sequential reps, drive this many "
                              f"requests at once on each leg (max "
                              f"{bench.CONCURRENCY_MAX}, 0 disables)")
+    parser.add_argument("--instinct-max-concurrency", type=int, default=None,
+                        help="pass --max-concurrency to instinct-server "
+                             "(default: server default 1)")
+    parser.add_argument("--instinct-max-queued", type=int, default=None,
+                        help="pass --max-queued to instinct-server")
     parser.add_argument("--require-match", action="store_true",
                         help="fail when matched_prefix != max-new-tokens")
+    parser.add_argument("--allow-burst-drift", action="store_true",
+                        help="let a burst stream differ from the sequential "
+                             "stream (throughput-only burst readout)")
     parser.add_argument("--ngl", type=int,
                         help="llama.cpp GPU layers (default: 999 for cuda, "
                              "0 for cpu)")
@@ -318,6 +336,10 @@ def main(argv=None) -> int:
         parser.error("--concurrency drives non-stream requests only")
     if args.llama_batch is not None and args.llama_batch <= 0:
         parser.error("--llama-batch must be positive")
+    for name in ("instinct_max_concurrency", "instinct_max_queued"):
+        value = getattr(args, name)
+        if value is not None and value <= 0:
+            parser.error(f"--{name.replace('_', '-')} must be positive")
     ngl = args.ngl if args.ngl is not None else (
         999 if args.backend == "cuda" else 0)
     if ngl < 0:
@@ -363,6 +385,12 @@ def main(argv=None) -> int:
             "--prefill-cache-tokens", "0",
             "--prefill-chunk", str(args.prefill_chunk),
         ]
+        if args.instinct_max_concurrency is not None:
+            instinct_command += ["--max-concurrency",
+                                 str(args.instinct_max_concurrency)]
+        if args.instinct_max_queued is not None:
+            instinct_command += ["--max-queued",
+                                 str(args.instinct_max_queued)]
         instinct_cases = [(case["length"], case["instinct"],
                            case["instinct_warm"]) for case in case_plan]
         # The burst repeats the first case's prompt on every request, so its
@@ -370,10 +398,11 @@ def main(argv=None) -> int:
         instinct_burst = None
         if args.concurrency:
             instinct_burst = [case_plan[0]["instinct"]] * args.concurrency
-        instinct_samples, instinct_burst, instinct_log = run_leg(
-            "instinct", instinct_command, instinct_port, instinct_cases,
-            sample_instinct_stream if args.stream else sample_instinct,
-            "instinct-server-", args, instinct_burst)
+        instinct_samples, instinct_burst, instinct_log, instinct_memory = (
+            run_leg(
+                "instinct", instinct_command, instinct_port, instinct_cases,
+                sample_instinct_stream if args.stream else sample_instinct,
+                "instinct-server-", args, instinct_burst, hardware=hardware))
 
         llama_port = args.port or bench.free_port()
         # llama.cpp splits -c across slots, so a burst needs the context
@@ -399,11 +428,11 @@ def main(argv=None) -> int:
         llama_burst = None
         if args.concurrency:
             llama_burst = [case_plan[0]["llama"]] * args.concurrency
-        llama_samples, llama_burst, llama_log = run_leg(
+        llama_samples, llama_burst, llama_log, llama_memory = run_leg(
             "llama", llama_command, llama_port, llama_cases,
             sample_llama_stream if args.stream else sample_llama,
             "llama-server-", args, llama_burst, "/completion",
-            gauge="metrics")
+            gauge="metrics", hardware=hardware)
 
         cases = []
         for plan, instinct_reps, llama_reps in zip(case_plan, instinct_samples,
@@ -426,8 +455,10 @@ def main(argv=None) -> int:
             "llama_build": llama_info,
             "legs": {
                 "instinct": {"command": instinct_command,
-                             "log": instinct_log},
-                "llama": {"command": llama_command, "log": llama_log},
+                             "log": instinct_log,
+                             "memory": instinct_memory},
+                "llama": {"command": llama_command, "log": llama_log,
+                          "memory": llama_memory},
             },
             "prompt_tokens": args.prompt_tokens,
             "max_new_tokens": args.max_new_tokens,
@@ -471,6 +502,10 @@ def main(argv=None) -> int:
                       f"burst wall={leg['burst_wall_s']:.2f}s "
                       f"({leg['requests_per_s']:.2f} req/s, "
                       f"{leg['speedup']:.2f}x vs serial), {shape}")
+                memory = result["legs"][name]["memory"]
+                print(f"    memory: peak_device_bytes="
+                      f"{memory['peak_device_bytes']} "
+                      f"max_rss_kb={memory['max_rss_kb']}")
         # Recorded even when the flag is off: a readout that does not say how
         # far the two legs agreed is not a comparison.
         result["match"] = bench.server_compare_match(cases, args.max_new_tokens)

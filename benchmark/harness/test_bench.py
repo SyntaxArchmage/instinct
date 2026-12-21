@@ -7,6 +7,7 @@ import contextlib
 import csv
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -2405,6 +2406,18 @@ class ReportReadmeTest(unittest.TestCase):
         self.assertIn("| c=1 | 56.6 tok/s", text)
         self.assertNotIn("\nold\n", text)
         self.assertNotIn("old serving", text)
+
+
+class ProcessMemorySamplerTest(unittest.TestCase):
+    def test_samples_own_process_rss_without_nvml(self):
+        sampler = bench.ProcessMemorySampler(os.getpid(), None)
+        sampler.start()
+        result = sampler.stop()
+        self.assertIsNone(result["peak_device_bytes"])
+        self.assertIsNotNone(result["max_rss_kb"])
+        self.assertGreater(result["max_rss_kb"], 0)
+        self.assertGreaterEqual(result["samples"], 2)
+        self.assertIn(os.getpid(), bench.process_tree_pids(os.getpid()))
 
 
 if __name__ == "__main__":

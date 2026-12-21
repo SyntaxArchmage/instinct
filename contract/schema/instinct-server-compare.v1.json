@@ -294,6 +294,34 @@
         },
         "log": {
           "type": "string"
+        },
+        "memory": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "peak_device_bytes",
+            "max_rss_kb",
+            "samples"
+          ],
+          "properties": {
+            "peak_device_bytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "max_rss_kb": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "samples": {
+              "$ref": "#/definitions/count"
+            }
+          }
         }
       }
     },
@@ -372,6 +400,10 @@
         "ttft_s": {
           "$ref": "#/definitions/stat",
           "description": "burst time-to-first-token; n=0 when the burst ran over the JSON client, which carries no arrival clock"
+        },
+        "streams_match": {
+          "type": "boolean",
+          "description": "whether every burst stream equaled the sequential stream"
         }
       }
     },

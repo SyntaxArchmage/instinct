@@ -129,9 +129,15 @@ def scenario_row(path: Path) -> dict | None:
                 variant["uncached_decode_tokens_per_s"]["median"],
             "prefill_tokens_per_s":
                 variant["uncached_prefill_tokens_per_s"]["median"],
+            "peak_device_bytes": variant.get("peak_device_bytes"),
+            "max_rss_kb": variant.get("max_rss_kb"),
         }
     except (KeyError, TypeError):
         return None
+
+
+def _format_number(value: float | None, scale: float, spec: str) -> str:
+    return "n/a" if value is None else f"{value / scale:{spec}}"
 
 
 def render_block(rows: list[dict], stamp: str, commit: str, tier: str,
@@ -146,15 +152,18 @@ def render_block(rows: list[dict], stamp: str, commit: str, tier: str,
         header,
         "",
         "| c | burst req/s | burst wall median (s) | queue median (ms) | "
-        "peak active | per-stream decode t/s | uncached prefill t/s |",
-        "|---|---|---|---|---|---|---|",
+        "peak active | per-stream decode t/s | uncached prefill t/s | "
+        "peak VRAM (GiB) | max RSS (MiB) |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for row in sorted(rows, key=lambda r: r["concurrency"]):
         lines.append(
             f"| {row['concurrency']} | {row['requests_per_s']:.2f} | "
             f"{row['wall_s']:.2f} | {row['queue_ms']:.1f} | "
             f"{row['peak_active']} | {row['decode_tokens_per_s']:.1f} | "
-            f"{row['prefill_tokens_per_s']:.1f} |")
+            f"{row['prefill_tokens_per_s']:.1f} | "
+            f"{_format_number(row.get('peak_device_bytes'), 1 << 30, '.2f')} | "
+            f"{_format_number(row.get('max_rss_kb'), 1024.0, '.0f')} |")
     return "\n".join(lines) + "\n"
 
 
