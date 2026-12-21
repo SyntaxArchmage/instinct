@@ -37,13 +37,15 @@ void check_minimal_file_uses_defaults() {
     CHECK(config.backend == KvBackend::ContiguousSnapshot);
     CHECK(!config.shared_prefix_snapshot && !config.pending_dedup &&
           !config.semantic_pin && !config.persist);
+    CHECK(config.prefix_checkpoint_tokens == 0);
 }
 
 void check_full_file_is_parsed() {
     const auto path = write_temp(
         "kvcfg-full.json",
         R"({"schema": "kv-cache-config.v1", "backend": "paged_radix",
-            "kv_tier": "f32", "schedule_policy": "lpm", "prefill_chunk": 256, "shared_prefix_snapshot": true, "cache_generated_tokens": true,
+            "kv_tier": "f32", "schedule_policy": "lpm", "prefill_chunk": 256, "prefix_checkpoint_tokens": 512,
+            "shared_prefix_snapshot": true, "cache_generated_tokens": true,
             "pending_dedup": true,
             "semantic_pin": true, "persist": true,
             "persist_path": "/tmp/kv.bin"})");
@@ -52,10 +54,13 @@ void check_full_file_is_parsed() {
     CHECK(load_kv_cache_config(path, &config, &error));
     CHECK(config.backend == KvBackend::PagedRadix);
     CHECK(config.prefill_chunk == 256);
+    CHECK(config.prefix_checkpoint_tokens == 512);
     CHECK(config.schedule_policy == instinct::runtime::SchedulePolicy::Lpm);
     CHECK(config.shared_prefix_snapshot && config.cache_generated_tokens &&
           config.pending_dedup &&
           config.semantic_pin && config.persist);
+    const std::string text = instinct::runtime::kv_cache_config_json(config);
+    CHECK(text.find("\"prefix_checkpoint_tokens\": 512") != std::string::npos);
 }
 
 void check_host_tier_is_parsed() {
@@ -70,17 +75,28 @@ void check_host_tier_is_parsed() {
     CHECK(config.host_cache_tokens == 65536);
 }
 
-void check_bad_host_budget_is_rejected() {
-    for (const char* value : {"0", "-5", "1.5", "\"many\""}) {
-        for (const char* key : {"host_cache_tokens", "prefill_chunk"}) {
-            const auto path = write_temp(
-                "kvcfg-numbad.json",
-                std::string(R"({"schema": "kv-cache-config.v1", ")") + key + "\": " +
-                    value + "}");
-            KvCacheConfig config;
-            std::string error;
-            CHECK(!load_kv_cache_config(path, &config, &error));
-        }
+void check_bad_integer_fields_are_rejected() {
+    struct BadField {
+        const char* key;
+        const char* value;
+    };
+    const BadField bad[] = {
+        {"host_cache_tokens", "0"}, {"prefill_chunk", "0"},
+        {"host_cache_tokens", "-5"}, {"prefill_chunk", "-5"},
+        {"prefix_checkpoint_tokens", "-5"},
+        {"host_cache_tokens", "1.5"}, {"prefill_chunk", "1.5"},
+        {"prefix_checkpoint_tokens", "1.5"},
+        {"host_cache_tokens", "\"many\""}, {"prefill_chunk", "\"many\""},
+        {"prefix_checkpoint_tokens", "\"many\""},
+    };
+    for (const BadField& field : bad) {
+        const auto path = write_temp(
+            "kvcfg-numbad.json",
+            std::string(R"({"schema": "kv-cache-config.v1", ")") + field.key +
+                "\": " + field.value + "}");
+        KvCacheConfig config;
+        std::string error;
+        CHECK(!load_kv_cache_config(path, &config, &error));
     }
 }
 
@@ -138,7 +154,7 @@ int main() {
     check_unknown_schedule_policy_is_rejected();
     check_persist_needs_a_path();
     check_host_tier_is_parsed();
-    check_bad_host_budget_is_rejected();
+    check_bad_integer_fields_are_rejected();
     check_minimal_file_uses_defaults();
     check_full_file_is_parsed();
     check_unknown_key_is_rejected();

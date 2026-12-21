@@ -40,6 +40,20 @@ bool read_string(const cJSON* item, const char* key, std::string* out, std::stri
     return true;
 }
 
+bool read_uint32(const cJSON* item, const char* key, std::uint32_t minimum,
+                 std::uint32_t maximum, std::uint32_t* out, std::string* error) {
+    if (!cJSON_IsNumber(item) || item->valuedouble < static_cast<double>(minimum) ||
+        item->valuedouble > static_cast<double>(maximum) ||
+        item->valuedouble != static_cast<double>(
+            static_cast<std::uint32_t>(item->valuedouble))) {
+        return fail(error, std::string(key) + " must be an integer in [" +
+                               std::to_string(minimum) + ", " +
+                               std::to_string(maximum) + "]");
+    }
+    *out = static_cast<std::uint32_t>(item->valuedouble);
+    return true;
+}
+
 std::string json_escape(const std::string& text) {
     std::string out;
     for (const char c : text) {
@@ -115,23 +129,14 @@ bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
                 ok = fail(&message, "unknown schedule_policy '" + value + "'");
             }
         } else if (name == "prefill_chunk") {
-            if (!cJSON_IsNumber(item) || item->valuedouble < 1 ||
-                item->valuedouble > 1048576.0 ||
-                item->valuedouble != static_cast<double>(
-                    static_cast<std::uint32_t>(item->valuedouble))) {
-                ok = ok && fail(&message, "prefill_chunk must be an integer in [1, 1048576]");
-            } else {
-                config.prefill_chunk = static_cast<std::uint32_t>(item->valuedouble);
-            }
+            ok = ok && read_uint32(item, "prefill_chunk", 1, 1048576,
+                                   &config.prefill_chunk, &message);
+        } else if (name == "prefix_checkpoint_tokens") {
+            ok = ok && read_uint32(item, "prefix_checkpoint_tokens", 0, 1048576,
+                                   &config.prefix_checkpoint_tokens, &message);
         } else if (name == "host_cache_tokens") {
-            if (!cJSON_IsNumber(item) || item->valuedouble < 1 ||
-                item->valuedouble > 4294967295.0 ||
-                item->valuedouble != static_cast<double>(
-                    static_cast<std::uint32_t>(item->valuedouble))) {
-                ok = ok && fail(&message, "host_cache_tokens must be a positive integer");
-            } else {
-                config.host_cache_tokens = static_cast<std::uint32_t>(item->valuedouble);
-            }
+            ok = ok && read_uint32(item, "host_cache_tokens", 1, 4294967295u,
+                                   &config.host_cache_tokens, &message);
         } else if (name == "cache_generated_tokens") {
             ok = ok && read_bool(item, "cache_generated_tokens",
                                  &config.cache_generated_tokens, &message);
@@ -173,6 +178,8 @@ std::string kv_cache_config_json(const KvCacheConfig& config) {
         << "  \"schedule_policy\": \""
         << (config.schedule_policy == SchedulePolicy::Lpm ? "lpm" : "fcfs") << "\",\n"
         << "  \"prefill_chunk\": " << config.prefill_chunk << ",\n"
+        << "  \"prefix_checkpoint_tokens\": "
+        << config.prefix_checkpoint_tokens << ",\n"
         << "  \"host_cache_tokens\": " << config.host_cache_tokens << ",\n"
         << "  \"cache_generated_tokens\": " << (config.cache_generated_tokens ? "true" : "false") << ",\n"
         << "  \"shared_prefix_snapshot\": " << (config.shared_prefix_snapshot ? "true" : "false") << ",\n"

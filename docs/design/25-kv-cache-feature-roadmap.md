@@ -15,7 +15,7 @@
 | prefix 索引（token trie，最长前缀匹配） | RadixCache `match_prefix` | 默认 | 已做（`PromptTrie`） |
 | host tier | HiCache L2 | `kv_tier: host_offload` | 已做 |
 | 请求结束后缓存生成的 token | 把完成的序列插回 radix tree | `cache_generated_tokens` | 已做 |
-| 前缀内的 recurrent state checkpoint（hybrid 模型上的 node split 等价物） | hybrid / Mamba 的 checkpoint 与 tombstone | `prefix_checkpoint_tokens`（0 关闭） | 待做 |
+| 前缀内的 recurrent state checkpoint（hybrid 模型上的 node split 等价物） | hybrid / Mamba 的 checkpoint 与 tombstone | `prefix_checkpoint_tokens`（0 关闭） | 已做（interleaved driver 周期 checkpoint，默认 0；非 SGLang 对等项，见 OPEN） |
 | cache-aware 调度 | `--schedule-policy lpm`，最长前缀匹配优先 | `schedule_policy: fcfs \| lpm` | 已做 |
 | 按需 checkpoint（dedup 的前提） | 无直接对应 | `pending_dedup` 内部使用 | 已做 |
 | prefill chunk 大小 | `--chunked-prefill-size` | `prefill_chunk`（0 沿用 `--prefill-chunk`） | 已做，作为可研究的开关 |
@@ -52,4 +52,4 @@
 - `prefill_chunk` 对 personal agent 是否有更合适的取值，留待后面研究，目前只做成开关并记录在配置里。两个待验证的假设：(1) 冷启动的大 prefill 与命中后的短后缀适合不同的 chunk，可按场景自适应；(2) 让缓存条目边界与 chunk 网格对齐，命中后的计算可能与不开缓存时逐位一致。背景：engine 的 prefill 数值依赖 chunk 切分（同一 prompt、不开缓存，chunk 128 与 96 使同一对候选 token 的 logprob 偏移约 0.3 nats，排序翻转），缓存命中会改变后缀的切分。该测量用的是接近随机 token 的合成上下文，自然文本下的幅度未测。
 - SGLang 对比的 workload 与方法（同一模型、同一语料、哪些指标）。
 - `prefix_checkpoint_tokens`（周期性 checkpoint）不在与 SGLang 对等的范围内：SGLang 对 hybrid 模型只在有状态的节点复用，周期性 checkpoint 是 vLLM 的做法。路线表里先前把它列为对等项是归类错误；当前只有按需 checkpoint（`pending_dedup` 与共享前缀快照）。
-- `prefix_checkpoint_tokens` 的默认粒度与每个 checkpoint 的 GDN state 开销（约 159 MB）如何计入预算。
+- `prefix_checkpoint_tokens` 的默认粒度与每个 checkpoint 的 GDN state 开销（约 159 MB）如何计入预算；当前只在 interleaved driver 生效，周期 checkpoint 与普通条目共享 token/entry 预算（大 prompt 的完整条目可能挤掉较早 checkpoint），非 `prefill_chunk` 对齐的 interval 会改变 chunk split（数值偏差见上）。

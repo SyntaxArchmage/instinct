@@ -576,6 +576,57 @@ int main() {
             CHECK(batch_manager.free_blocks() == kBlockCount);
         }
 
+        // Requested checkpoints chain across chunks: the scheduler cuts the
+        // prefill exactly at each requested position and the callback sees the
+        // session holding that many prompt tokens.
+        {
+            BlockManager checkpoint_manager(kBlockTokens, kBlockCount);
+            Scheduler checkpoint_scheduler(&checkpoint_manager, kChunk, limits);
+            std::vector<std::pair<int, int>> checkpoints;
+            InterleavedSessions<Model> checkpointing(
+                *model, &checkpoint_scheduler, {}, {}, {}, 1, {},
+                [&](int id, const instinct::frontend::Session<Model>& session,
+                    int position) {
+                    checkpoints.emplace_back(id, position);
+                    CHECK(session.position() == position);
+                });
+            const auto checkpoint_id =
+                checkpointing.submit(long_request, &submit_error);
+            CHECK(checkpoint_id.has_value());
+            CHECK(checkpointing.request_checkpoint(*checkpoint_id, 6));
+            CHECK(checkpointing.request_checkpoint(*checkpoint_id, 7));
+            CHECK(!checkpointing.request_checkpoint(*checkpoint_id, 0));
+            CHECK(!checkpointing.request_checkpoint(*checkpoint_id, 9));
+            const auto checkpoint_done = drain(checkpointing);
+            CHECK(checkpoint_done.size() == 1);
+            CHECK(checkpoint_done.front().results.front().tokens ==
+                  expected_long->tokens);
+            const std::vector<std::pair<int, int>> expected_checkpoints{
+                {*checkpoint_id, 6}, {*checkpoint_id, 7}};
+            CHECK(checkpoints == expected_checkpoints);
+            CHECK(checkpoint_manager.free_blocks() == kBlockCount);
+        }
+        {
+            BlockManager batch_ck_manager(kBlockTokens, kBlockCount);
+            Scheduler batch_ck_scheduler(&batch_ck_manager, kChunk, limits);
+            std::vector<int> checkpoint_positions;
+            InterleavedSessions<Model> batch_ck(
+                *model, &batch_ck_scheduler, {}, {}, {}, 1, {},
+                [&](int, const instinct::frontend::Session<Model>& session,
+                    int position) {
+                    checkpoint_positions.push_back(position);
+                    CHECK(session.position() == position);
+                });
+            const auto id = batch_ck.submit(long_request, &submit_error);
+            CHECK(id.has_value());
+            CHECK(batch_ck.request_checkpoints(*id, 2, 9, 3) == 3);
+            const auto done = drain(batch_ck);
+            CHECK(done.size() == 1);
+            CHECK(done.front().results.front().tokens == expected_long->tokens);
+            CHECK((checkpoint_positions == std::vector<int>{2, 5, 8}));
+            CHECK(batch_ck_manager.free_blocks() == kBlockCount);
+        }
+
         // A speculative request is refused rather than silently driven by the
         // wrong decode loop.
         GenerateRequest speculative = long_request;

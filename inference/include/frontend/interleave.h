@@ -546,6 +546,31 @@ public:
         request.checkpoints.insert(position);
         return scheduler_->stop_prefill_at(request.current, *request.checkpoints.begin());
     }
+    // Batch form for periodic checkpoints: asks for on_checkpoint at
+    // first, first+step, ... below min(limit, prompt length), skipping positions
+    // already behind the sequence, and updates the scheduler once.
+    int request_checkpoints(int request_id, int first, int limit, int step) {
+        if (step <= 0) return 0;
+        const auto request_entry = requests_.find(request_id);
+        if (request_entry == requests_.end() || !on_checkpoint_) return 0;
+        Request& request = request_entry->second;
+        if (request.current < 0) return 0;
+        const auto slot = sessions_.find(request.current);
+        if (slot == sessions_.end()) return 0;
+        const int prompt_len = request.prompt_length();
+        const int fed = slot->second.session.position();
+        const int stop = std::min(prompt_len, limit);
+        int added = 0;
+        for (int position = first; position < stop; position += step) {
+            if (position <= fed) continue;
+            if (request.checkpoints.insert(position).second) ++added;
+        }
+        if (added > 0 &&
+            !scheduler_->stop_prefill_at(request.current, *request.checkpoints.begin())) {
+            return 0;
+        }
+        return added;
+    }
     // The running sample's session, for readouts only: the caller must not
     // drive it.
     const Session<ModelT>* find(int request_id) const {

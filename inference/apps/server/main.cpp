@@ -136,7 +136,9 @@ void usage() {
         "  --kv-cache-config FILE  kv-cache-config.v1 JSON (default: built-in). Accepted:\n"
         "                       shared_prefix_snapshot, kv_tier host_offload (cuda only,\n"
         "                       needs the prefill cache on), prefill_chunk (overrides\n"
-        "                       --prefill-chunk), schedule_policy (fcfs|lpm), persist\n"
+        "                       --prefill-chunk), prefix_checkpoint_tokens (periodic\n"
+        "                       prefix checkpoints, 0 disables), schedule_policy\n"
+        "                       (fcfs|lpm), persist\n"
         "                       (+ persist_path; needs\n"
         "                       host_offload), pending_dedup, semantic_pin (honors the\n"
         "                       request's pin=<seconds>); paged_radix is rejected until\n"
@@ -1359,6 +1361,7 @@ struct ExecutorOptions {
     bool schedule_lpm = false;
     bool pending_dedup = false;
     bool semantic_pin = false;
+    std::uint32_t prefix_checkpoint_tokens = 0;
 };
 
 template <typename ModelT>
@@ -1656,6 +1659,17 @@ void run_executor(const ModelT& model, TaskQueue* queue,
                            entry.keep_alive));
             entry.writer->finish();
             return;
+        }
+        // Periodic prefix checkpoints: cut the prefill at every interval step
+        // inside the cache budget so a later request sharing that prefix can
+        // start from it. Positions already covered by a cache hit are skipped.
+        if (options.prefix_checkpoint_tokens > 0) {
+            const int interval = static_cast<int>(options.prefix_checkpoint_tokens);
+            const int first = ((found.prefix_len / interval) + 1) * interval;
+            const int limit = options.cache_max_tokens < static_cast<std::size_t>(prompt_len)
+                                  ? static_cast<int>(options.cache_max_tokens)
+                                  : prompt_len;
+            (void)driver.request_checkpoints(*admitted, first, limit, interval);
         }
         // The stream head goes out only once the sequence is admitted: a stream
         // that starts has something behind it, and a refused one can still be a
@@ -2229,6 +2243,7 @@ struct ServeOptions {
     bool schedule_lpm = false;
     bool pending_dedup = false;
     bool semantic_pin = false;
+    std::uint32_t prefix_checkpoint_tokens = 0;
 };
 
 template <typename ModelT>
@@ -2352,7 +2367,8 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
                                            options.cache_generated_tokens,
                                            options.persist_path, options.model_bytes,
                                            options.schedule_lpm, options.pending_dedup,
-                                           options.semantic_pin};
+                                           options.semantic_pin,
+                                           options.prefix_checkpoint_tokens};
     // One thread: the model is one stream, so a second executor would contend
     // for it rather than add capacity. The queue needs no throttle for that.
     std::thread executor([&queue, &model, executor_options, &stats,
@@ -2595,11 +2611,13 @@ int main(int argc, char** argv) {
     std::error_code size_error;
     const std::uint64_t model_bytes =
         static_cast<std::uint64_t>(std::filesystem::file_size(model_path, size_error));
-    if (kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload &&
+    if ((kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload ||
+         kv_cache_config.prefix_checkpoint_tokens != 0) &&
         (cache_tokens == 0 || cache_entries == 0)) {
         std::fprintf(stderr,
-                     "instinct-server: kv_tier host_offload needs the prefill cache "
-                     "on (--prefill-cache-tokens and --prefill-cache-entries > 0)\n");
+                     "instinct-server: kv_tier host_offload / prefix_checkpoint_tokens "
+                     "need the prefill cache on (--prefill-cache-tokens and "
+                     "--prefill-cache-entries > 0)\n");
         return 2;
     }
 
@@ -2625,7 +2643,8 @@ int main(int argc, char** argv) {
         model_bytes,
         kv_cache_config.schedule_policy == instinct::runtime::SchedulePolicy::Lpm,
         kv_cache_config.pending_dedup,
-        kv_cache_config.semantic_pin};
+        kv_cache_config.semantic_pin,
+        kv_cache_config.prefix_checkpoint_tokens};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;

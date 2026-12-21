@@ -23,6 +23,10 @@ struct KvCacheConfig {
     // Recorded with the config because the engine's prefill numerics depend on
     // the chunk split, and a cache hit changes where the suffix is split.
     std::uint32_t prefill_chunk = 0;
+    // Every N prompt tokens during a prefill, snapshot the prefix as a cache
+    // entry so later requests can reuse a shared prefix at that boundary.
+    // 0 disables periodic checkpoints.
+    std::uint32_t prefix_checkpoint_tokens = 0;
     SchedulePolicy schedule_policy = SchedulePolicy::Fcfs;
     bool shared_prefix_snapshot = false;
     // After a request finishes, cache its prompt plus the tokens it generated,
