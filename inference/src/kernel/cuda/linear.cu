@@ -171,7 +171,8 @@ __host__ __device__ constexpr int next_power_of_two(int value) {
     return result;
 }
 
-template <int Rows, int Tokens, bool ReduceScatter = true>
+template <int Rows, int Tokens, bool ReduceScatter = true,
+          bool FullOut = false>
 __device__ __forceinline__ void write_tile(float (&sums)[Rows][Tokens], int o,
                                            int first, int out_dim,
                                            EpilogueArgs epilogue, int lane, float* y) {
@@ -203,7 +204,7 @@ __device__ __forceinline__ void write_tile(float (&sums)[Rows][Tokens], int o,
         __syncwarp();
         if (lane < kValues) {
             const int row = o + lane % Rows;
-            if (row < out_dim) {
+            if (FullOut || row < out_dim) {
                 const std::size_t index =
                     static_cast<std::size_t>(first + lane / Rows) * out_dim + row;
                 store_epilogue(staged[warp][lane], index, row, epilogue, y);
@@ -217,7 +218,7 @@ __device__ __forceinline__ void write_tile(float (&sums)[Rows][Tokens], int o,
                 const int value = lane / kLaneStride;
                 if (value < kValues) {
                     const int row = o + value % Rows;
-                    if (row < out_dim) {
+                    if (FullOut || row < out_dim) {
                         const std::size_t index =
                             static_cast<std::size_t>(first + value / Rows) *
                                 out_dim +
@@ -532,7 +533,7 @@ __device__ __forceinline__ void dp4a_decode_row(
 // m * sum(a), the same int8 activation summed against ones).
 template <typename Unit, int Tokens, int Rows, int UnitUnroll = 2,
           bool WalkRowPointers = false, int StaticInDim = 0,
-          int StaticOutDim = 0>
+          int StaticOutDim = 0, bool FullOut = false>
 __device__ __forceinline__ void dp4a_tile_generic_tile(
     const std::uint8_t* __restrict__ weight, const int8_t* __restrict__ xq,
     const float* __restrict__ xscale, int out_dim_arg, int in_dim,
@@ -541,7 +542,7 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
     // A non-zero StaticOutDim folds the deployed output width into the row
     // clamps, early return and store guard while keeping the signature intact.
     const int out_dim = StaticOutDim != 0 ? StaticOutDim : out_dim_arg;
-    if (tile.o >= out_dim) return;
+    if (!FullOut && tile.o >= out_dim) return;
     constexpr int kUnits = unit_units_per_warp<Unit>();
     // A non-zero StaticInDim folds the hidden width into the unit count, row
     // bytes, activation token stride and scale stride.
@@ -556,8 +557,9 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
     std::size_t row_offset[Rows];
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
-        row_offset[r] =
-            static_cast<std::size_t>(min(r, out_dim - 1 - tile.o)) * row_bytes;
+        row_offset[r] = FullOut
+            ? static_cast<std::size_t>(r) * row_bytes
+            : static_cast<std::size_t>(min(r, out_dim - 1 - tile.o)) * row_bytes;
     }
     const std::uint8_t* row_ptr[Rows];
     if constexpr (WalkRowPointers) {
@@ -723,8 +725,8 @@ __device__ __forceinline__ void dp4a_tile_generic_tile(
             accumulate_unit(unit_index);
         }
     }
-    write_tile<Rows, Tokens>(sums, tile.o, tile.first, out_dim, epilogue,
-                             tile.lane, y);
+    write_tile<Rows, Tokens, true, FullOut>(sums, tile.o, tile.first, out_dim,
+                                            epilogue, tile.lane, y);
 }
 
 template <typename Unit, int Tokens, int Rows, int UnitUnroll = 2,
@@ -3013,18 +3015,23 @@ void launch_q4_triple(const void* first_weight, const void* second_weight,
 // width is a template parameter so the decode launch can use four-warp CTAs
 // with CtaWarps * kRows rows per block.
 template <int Tokens, int CtaWarps = kWarpRowsPerBlock,
-          int MinBlocks = kBlocksPerSmRows, int StaticInDim = 0>
+          int MinBlocks = kBlocksPerSmRows, int StaticInDim = 0,
+          int StaticFirst = 0, int StaticSecond = 0, int StaticThird = 0>
 __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
     linear_q4_triple_tile_kernel(const std::uint8_t* __restrict__ first_weight,
                                  const std::uint8_t* __restrict__ second_weight,
                                  const std::uint8_t* __restrict__ third_weight,
                                  const int8_t* __restrict__ xq,
-                                 const float* __restrict__ xscale, int first_out,
-                                 int second_out, int third_out, int in_dim,
+                                 const float* __restrict__ xscale,
+                                 int first_out_arg, int second_out_arg,
+                                 int third_out_arg, int in_dim,
                                  float* __restrict__ first_y,
                                  float* __restrict__ second_y,
                                  float* __restrict__ third_y) {
     chain_wait();
+    const int first_out = StaticFirst != 0 ? StaticFirst : first_out_arg;
+    const int second_out = StaticSecond != 0 ? StaticSecond : second_out_arg;
+    const int third_out = StaticThird != 0 ? StaticThird : third_out_arg;
     constexpr int kRows = kRowsPerWarp;
     const int block = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -3036,7 +3043,9 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
             lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
             (block * CtaWarps + warp) * kRows, 0};
         dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows, 2, false,
-                               StaticInDim>(
+                               StaticInDim, StaticFirst,
+                               (StaticFirst != 0 &&
+                                StaticFirst % (CtaWarps * kRows) == 0)>(
             first_weight, xq, xscale, first_out, in_dim, {}, first_y, tile);
         return;
     }
@@ -3048,7 +3057,9 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
             lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
             (local * CtaWarps + warp) * kRows, 0};
         dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows, 2, false,
-                               StaticInDim>(
+                               StaticInDim, StaticSecond,
+                               (StaticSecond != 0 &&
+                                StaticSecond % (CtaWarps * kRows) == 0)>(
             second_weight, xq, xscale, second_out, in_dim, {}, second_y, tile);
         return;
     }
@@ -3056,7 +3067,9 @@ __global__ void __launch_bounds__(CtaWarps * 32, MinBlocks)
         lane, lane % kLinearLanesPerUnit, lane / kLinearLanesPerUnit,
         ((local - second_blocks) * CtaWarps + warp) * kRows, 0};
     dp4a_tile_generic_tile<Q4_0Block, Tokens, kRows, 2, false,
-                           StaticInDim>(
+                           StaticInDim, StaticThird,
+                           (StaticThird != 0 &&
+                            StaticThird % (CtaWarps * kRows) == 0)>(
         third_weight, xq, xscale, third_out, in_dim, {}, third_y, tile);
     chain_trigger();
 }
@@ -3073,6 +3086,23 @@ void launch_q4_triple_tile(const void* first_weight, const void* second_weight,
         (second_out + rows_per_block - 1) / rows_per_block;
     const int third_blocks = (third_out + rows_per_block - 1) / rows_per_block;
     if (in_dim == 5120) {
+        if constexpr (Tokens == 4 || Tokens == kTokensPerWarp) {
+            if (first_out == 12288 && second_out == 1024 &&
+                third_out == 1024) {
+                launch_chain(true, dim3(kQ4TileWarps * 32),
+                    linear_q4_triple_tile_kernel<Tokens, kQ4TileWarps,
+                                                 MinBlocks, 5120, 12288,
+                                                 1024, 1024>,
+                    dim3(static_cast<unsigned>(first_blocks + second_blocks +
+                                               third_blocks)),
+                    static_cast<const std::uint8_t*>(first_weight),
+                    static_cast<const std::uint8_t*>(second_weight),
+                    static_cast<const std::uint8_t*>(third_weight), xq, xscale,
+                    first_out, second_out, third_out, in_dim, first_y,
+                    second_y, third_y);
+                return;
+            }
+        }
         launch_chain(true, dim3(kQ4TileWarps * 32),
             linear_q4_triple_tile_kernel<Tokens, kQ4TileWarps, MinBlocks,
                                          5120>,
