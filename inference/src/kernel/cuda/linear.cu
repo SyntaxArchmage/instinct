@@ -261,11 +261,13 @@ struct WarpTile {
     int first;
 };
 
-template <int Rows, int Tokens, int LanesPerUnit = kLinearLanesPerUnit>
+template <int Rows, int Tokens, int LanesPerUnit = kLinearLanesPerUnit,
+          int CtaWarps = 0>
 __device__ __forceinline__ WarpTile<Rows, Tokens> warp_tile() {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    const int warps = static_cast<int>(blockDim.x) >> 5;
+    const int warps =
+        CtaWarps != 0 ? CtaWarps : static_cast<int>(blockDim.x) >> 5;
     return {lane, lane % LanesPerUnit, lane / LanesPerUnit,
             (static_cast<int>(blockIdx.x) * warps + warp) * Rows,
             static_cast<int>(blockIdx.y) * Tokens};
@@ -1883,7 +1885,13 @@ __global__ void __launch_bounds__(CtaWarps * 32,
                        (Rows == 2 || Rows == 4)),
                   "row tiling needs the lane path or the packed Q6_K row tile");
     chain_wait();
-    const WarpTile<Rows, Tokens> tile = warp_tile<Rows, Tokens>();
+    constexpr int kTileWarps =
+        std::is_same_v<Unit, Q6_KBlock> && Tokens == kTokensPerWarp &&
+                Rows == kRowsPerWarp
+            ? CtaWarps
+            : 0;
+    const WarpTile<Rows, Tokens> tile =
+        warp_tile<Rows, Tokens, kLinearLanesPerUnit, kTileWarps>();
     if (tile.o >= out_dim) return;
     const int units = in_dim / Unit::kSize;
     const std::size_t row_bytes = static_cast<std::size_t>(units) * Unit::kBytes;
