@@ -53,3 +53,4 @@
 - SGLang 对比的 workload 与方法（同一模型、同一语料、哪些指标）。
 - `prefix_checkpoint_tokens`（周期性 checkpoint）不在与 SGLang 对等的范围内：SGLang 对 hybrid 模型只在有状态的节点复用，周期性 checkpoint 是 vLLM 的做法。路线表里先前把它列为对等项是归类错误；当前只有按需 checkpoint（`pending_dedup` 与共享前缀快照）。
 - `prefix_checkpoint_tokens` 的默认粒度与每个 checkpoint 的 GDN state 开销（约 159 MB）如何计入预算；当前只在 interleaved driver 生效，周期 checkpoint 与普通条目共享 token/entry 预算（大 prompt 的完整条目可能挤掉较早 checkpoint），非 `prefill_chunk` 对齐的 interval 会改变 chunk split（数值偏差见上）。
+- 实现验证（2026-12-21，commit `77621fe`，默认 off）：`prefix_checkpoint_parity.py` 通过（tokens 一致，cache_n=512，cached prompt 34 ms 对 reference 178 ms）；512 前缀 `session_replay.py`（idle 0.25）cache-on mean 默认 0.271 s，`prefix_checkpoint_tokens=256` 为 0.096 s（约 -65%）；默认路径 3 次交替 A/B 无 regression（batch c8 -0.4%，session replay +0.3%，engine smoke 在噪声内）。
