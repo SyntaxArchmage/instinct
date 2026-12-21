@@ -20,7 +20,7 @@
 | 按需 checkpoint（dedup 的前提） | 无直接对应 | `pending_dedup` 内部使用 | 已做 |
 | prefill chunk 大小 | `--chunked-prefill-size` | `prefill_chunk`（0 沿用 `--prefill-chunk`） | 已做，作为可研究的开关 |
 | 存储层 | HiCache L3 | `persist` + `persist_path` | 已做 |
-| 分页 KV pool、零拷贝共享、`lock_ref` | token pool + radix | `backend: paged_radix`（24 的 A） | 进行中：host 侧 `PagedRadixCache` 元数据与 pin-aware/adopt/reclaim seam、paged attention/writer/grouped decode、`DevicePagedKvPool` 与单层 `full_attention_block_paged` 原型、paged `DeviceModel` 串行 prefill/decode 与 grouped decode（均未接入 server，docs/26），paged MTP/serving 接线与 split/GQA 优化待做 |
+| 分页 KV pool、零拷贝共享、`lock_ref` | token pool + radix | `backend: paged_radix`（24 的 A） | 进行中：host 侧 `PagedRadixCache` 元数据与 pin-aware/adopt/reclaim seam、paged attention/writer/grouped decode、`DevicePagedKvPool` 与单层 `full_attention_block_paged` 原型、paged `DeviceModel` 串行/grouped decode、MTP/speculative/snapshot（均未接入 server，docs/26），paged clone/offload/serving 接线与 split/GQA 优化待做 |
 
 **B 组：personal agent 特化**
 

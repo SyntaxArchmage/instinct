@@ -614,33 +614,35 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
     instinct::test::expect_close(logits, cpu_decode_logits,
                                  "cuda paged model decode", 0.15, 0.1);
 
-    // Unsupported operations reject a paged state instead of corrupting it.
+    // MTP draft, snapshot/restore and speculative decode are supported for
+    // paged states; clone/offload still reject them.
     DeviceBatchState batch_scratch;
     std::vector<float> mtp_logits(static_cast<std::size_t>(vocab));
-    CHECK(!device_model.mtp_decode(next, &paged_state, mtp_logits.data(),
-                                   &error));
+    CHECK(device_model.mtp_decode(next, &paged_state, mtp_logits.data(),
+                                  &error));
+    CHECK(paged_state.mtp_length == 1);
+    DeviceSnapshot snapshot;
+    CHECK(device_model.save_state(paged_state, &snapshot));
+    std::vector<float> replay_first(static_cast<std::size_t>(vocab));
+    std::vector<float> replay_second(static_cast<std::size_t>(vocab));
+    CHECK(device_model.decode(7, &paged_state, replay_first.data(), &error));
+    CHECK(device_model.restore_state(&paged_state, snapshot));
+    CHECK(device_model.decode(7, &paged_state, replay_second.data(), &error));
+    CHECK(replay_first == replay_second);
+    auto contiguous_snapshot_state = device_model.new_state();
+    CHECK(!device_model.restore_state(&contiguous_snapshot_state, snapshot));
+    auto clone_destination = device_model.new_state();
+    CHECK(!device_model.clone_state(paged_state, &clone_destination));
+    DeviceHostImage image;
+    CHECK(!device_model.offload_state(paged_state, &image));
     auto contiguous_state = device_model.new_state();
     CHECK(device_model.forward(tokens.data(), seq, &contiguous_state, nullptr,
                                &error));
-    DeviceSnapshot snapshot;
-    CHECK(device_model.save_state(contiguous_state, &snapshot));
-    CHECK(!device_model.restore_state(&paged_state, snapshot));
-    CHECK(!device_model.save_state(paged_state, &snapshot));
-    auto clone_destination = device_model.new_state();
-    CHECK(!device_model.clone_state(paged_state, &clone_destination));
-    CHECK(!device_model.clone_state(contiguous_state, &paged_state));
-    DeviceHostImage image;
-    CHECK(!device_model.offload_state(paged_state, &image));
+    DeviceSnapshot contiguous_snapshot;
+    CHECK(device_model.save_state(contiguous_state, &contiguous_snapshot));
+    CHECK(!device_model.restore_state(&paged_state, contiguous_snapshot));
     CHECK(device_model.offload_state(contiguous_state, &image));
     CHECK(!device_model.reload_state(image, &paged_state));
-    std::int32_t pair[2];
-    bool accepted = false;
-    CHECK(!device_model.speculative_step(
-        logits.data(), &paged_state, &snapshot, mtp_logits.data(), pair,
-        &accepted, &error));
-    std::vector<float> all_logits(static_cast<std::size_t>(vocab));
-    CHECK(!device_model.forward_all_logits(tokens.data(), seq, &paged_state,
-                                           all_logits.data(), &error));
 
     auto short_state = device_model.new_state();
     CHECK(device_model.bind_paged_kv(&short_state, &*pool, {2}));
@@ -693,6 +695,50 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
     DeviceModelState* mixed[2] = {&state_a, &mixed_state};
     CHECK(!device_model.decode_batch(paged_batch_tokens, 2, mixed, &batch_scratch,
                                      paged_batch_logits.data(), &error));
+
+    // Paged speculative decode: greedy draft/verify matches plain paged decode.
+    auto spec_pool = DevicePagedKvPool::allocate(
+        device_model.config(), 4, 6, &error);
+    if (!spec_pool) throw std::runtime_error("spec paged pool: " + error);
+    const std::vector<int> plain_table = {0, 1, 2};
+    const std::vector<int> spec_table = {3, 4, 5};
+    auto plain_state = device_model.new_state();
+    auto spec_state = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&plain_state, &*spec_pool, plain_table));
+    CHECK(device_model.bind_paged_kv(&spec_state, &*spec_pool, spec_table));
+    const std::int32_t spec_prompt[3] = {1000, 1001, 1002};
+    std::vector<float> plain_logits(static_cast<std::size_t>(vocab));
+    std::vector<float> spec_logits(static_cast<std::size_t>(vocab));
+    CHECK(device_model.forward(spec_prompt, 3, &plain_state, plain_logits.data(),
+                               &error));
+    CHECK(device_model.forward(spec_prompt, 3, &spec_state, spec_logits.data(),
+                               &error));
+    std::vector<std::int32_t> plain_stream;
+    for (int step = 0; step < 8; ++step) {
+        const std::int32_t token = instinct::test::argmax(plain_logits);
+        plain_stream.push_back(token);
+        CHECK(device_model.decode(token, &plain_state, plain_logits.data(),
+                                  &error));
+    }
+    std::vector<std::int32_t> spec_stream;
+    int accepted_drafts = 0;
+    for (int step = 0; step < 4; ++step) {
+        std::int32_t pair[2];
+        bool accepted = false;
+        CHECK(device_model.speculative_step(
+            spec_logits.data(), &spec_state, &snapshot, spec_logits.data(),
+            pair, &accepted, &error));
+        spec_stream.push_back(pair[0]);
+        spec_stream.push_back(pair[1]);
+        accepted_drafts += accepted;
+    }
+    CHECK(spec_stream == plain_stream);
+    CHECK(accepted_drafts > 0);
+    instinct::test::expect_close(spec_logits, plain_logits,
+                                 "cuda paged speculative vs plain logits", 0.3,
+                                 0.2);
+    std::printf("real CUDA paged speculative: accepted %d/4 drafts\n",
+                accepted_drafts);
 }
 
 void check_real_model() {

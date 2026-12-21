@@ -36,11 +36,14 @@ struct DeviceLayerState {
 // Device checkpoint for speculative rollback. Attention/MTP KV caches are
 // written at absolute positions, so restoring only rewinds the counters; the
 // GDN window/recurrent buffers and the last hidden are copied device-to-device.
-// The snapshot is caller-owned and reused across steps.
+// The snapshot is caller-owned and reused across steps. It records whether the
+// state was paged (and its pool) so a snapshot cannot be restored into a state
+// of the other KV kind or a paged state bound to another pool.
 struct DeviceSnapshot {
     int length = 0;
     int mtp_length = 0;
     bool has_last_hidden = false;
+    const void* paged_pool = nullptr;  // non-null iff the state was paged
     runtime::cuda::DeviceBuffer last_hidden;
     std::vector<DeviceGdnState> gdn;  // per layer; empty for attention layers
 };
@@ -76,9 +79,10 @@ struct DeviceMtpWeights {
 };
 
 
-// Optional paged-attention binding for the serial forward/decode path. The
+// Optional paged-attention binding for the main full-attention layers. The
 // shared pool is non-owning (the caller keeps it alive); block_table is this
-// sequence's logical->physical block ids on device.
+// sequence's logical->physical block ids on device. The MTP draft cache stays
+// per-sequence contiguous and is not covered by this pool/table.
 struct DevicePagedState {
     DevicePagedKvPool* pool = nullptr;
     runtime::cuda::DeviceBuffer block_table;
@@ -126,10 +130,10 @@ struct DeviceModelState {
     // Speculative verify: [seq, hidden] normalized rows and [seq, vocab] logits.
     runtime::cuda::DeviceBuffer normed_all;
 
-    // Paged-attention binding for serial forward/decode and homogeneous paged
-    // batch decode; empty for the contiguous default path. GDN state stays in
-    // layers[i].gdn. Bound through DeviceModel::bind_paged_kv so the pool is
-    // checked against this model.
+    // Paged-attention binding for serial forward/decode, forward_all_logits,
+    // MTP/speculative decode and homogeneous paged batch decode; empty for the
+    // contiguous default path. GDN state stays in layers[i].gdn. Bound through
+    // DeviceModel::bind_paged_kv so the pool is checked against this model.
     std::optional<DevicePagedState> paged;
 };
 
@@ -150,14 +154,16 @@ public:
     DeviceModelState new_state() const;
 
     // Binds a shared paged KV pool and uploads this sequence's logical->physical
-    // block table for the serial forward/decode path. The state must be fresh,
-    // the pool must match this model's full-attention layers/kv_dim, and block
-    // ids must be distinct and in [0, pool->blocks). The pool must outlive the
-    // state; the table must cover every position the sequence will reach.
-    // decode_batch accepts homogeneous paged states sharing this pool and table
-    // coverage for length + 1; mixed paged/contiguous batches and different
-    // pools are rejected. MTP, speculative, forward_all_logits, snapshot,
-    // clone and offload reject a paged state.
+    // block table for the main full-attention layers (MTP draft KV remains
+    // per-sequence contiguous). The state must be fresh, the pool must match
+    // this model's full-attention layers/kv_dim, and block ids must be distinct
+    // and in [0, pool->blocks). The pool must outlive the state; the table must
+    // cover every position the sequence will reach (including speculative
+    // length + 2). decode_batch accepts homogeneous paged states sharing this
+    // pool and table coverage for length + 1; mixed paged/contiguous batches
+    // and different pools are rejected. MTP/speculative/snapshot/restore/
+    // forward_all_logits are supported for paged states (snapshot restore
+    // requires the same state/pool); clone and offload still reject them.
     bool bind_paged_kv(DeviceModelState* state, DevicePagedKvPool* pool,
                        const std::vector<int>& blocks) const;
 

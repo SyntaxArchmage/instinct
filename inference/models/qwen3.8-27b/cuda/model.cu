@@ -254,9 +254,6 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
 bool DeviceModel::forward_all_logits(const std::int32_t* tokens, int seq,
                                      DeviceModelState* state, float* logits,
                                      std::string* error) const {
-    if (state != nullptr && state->paged.has_value()) {
-        return fail(error, "paged state does not support forward_all_logits");
-    }
     return run(tokens, seq, state, seq, logits, error);
 }
 
@@ -390,9 +387,11 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
 
 bool DeviceModel::save_state(const DeviceModelState& state,
                              DeviceSnapshot* snapshot) const {
-    if (snapshot == nullptr || state.paged.has_value()) return false;
+    if (snapshot == nullptr) return false;
     snapshot->length = state.length;
     snapshot->mtp_length = state.mtp_length;
+    snapshot->paged_pool =
+        state.paged.has_value() ? state.paged->pool : nullptr;
     const std::size_t hidden_bytes =
         static_cast<std::size_t>(config_.embedding_length) * sizeof(float);
     snapshot->has_last_hidden =
@@ -416,8 +415,15 @@ bool DeviceModel::save_state(const DeviceModelState& state,
 
 bool DeviceModel::restore_state(DeviceModelState* state,
                                 const DeviceSnapshot& snapshot) const {
-    if (state == nullptr || state->paged.has_value() ||
-        snapshot.gdn.size() != state->layers.size()) {
+    if (state == nullptr || snapshot.gdn.size() != state->layers.size()) {
+        return false;
+    }
+    if (state->paged.has_value()) {
+        if (snapshot.paged_pool != state->paged->pool ||
+            !state->paged->covers(snapshot.length, 0)) {
+            return false;
+        }
+    } else if (snapshot.paged_pool != nullptr) {
         return false;
     }
     if (snapshot.length < 0 || snapshot.length > state->length ||
@@ -681,12 +687,12 @@ bool DeviceModel::speculative_step(const float* logits, DeviceModelState* state,
         return fail(error, "invalid speculative arguments");
     }
     if (state->failed) return fail(error, "state is invalid after a failed forward");
-    if (state->paged.has_value()) {
-        return fail(error, "paged state does not support speculative decode");
-    }
     if (!mtp_) return fail(error, "MTP weights are not loaded");
     if (state->length + 2 > static_cast<int>(config_.context_length)) {
         return fail(error, "sequence exceeds context_length");
+    }
+    if (state->paged.has_value() && !state->paged->covers(state->length, 2)) {
+        return fail(error, "paged block table does not cover speculative step");
     }
     return greedy_speculative_step(*this, logits, state, scratch, next_logits, tokens,
                                    accepted, error);
@@ -711,9 +717,6 @@ bool DeviceModel::mtp_decode(std::int32_t token, DeviceModelState* state, float*
         return fail(error, "invalid state or logits");
     }
     if (state->failed) return fail(error, "state is invalid after a failed forward");
-    if (state->paged.has_value()) {
-        return fail(error, "paged state does not support MTP decode");
-    }
     const int hidden = static_cast<int>(config_.embedding_length);
     const int vocab = static_cast<int>(config_.vocab_size);
     const int context = static_cast<int>(config_.context_length);
