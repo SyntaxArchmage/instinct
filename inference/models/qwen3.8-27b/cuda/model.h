@@ -83,6 +83,20 @@ struct DevicePagedState {
     DevicePagedKvPool* pool = nullptr;
     runtime::cuda::DeviceBuffer block_table;
     DevicePagedAttentionWorkspace attention_workspace;
+
+    const int* table() const {
+        return static_cast<const int*>(block_table.data());
+    }
+    int table_blocks() const {
+        return static_cast<int>(block_table.size() / sizeof(int));
+    }
+    // True when the bound pool/table can address `[0, length + seq)`.
+    bool covers(int length, int seq) const {
+        return pool != nullptr && table() != nullptr && table_blocks() > 0 &&
+               pool->blocks > 0 && pool->block_tokens > 0 &&
+               static_cast<long long>(length) + seq <=
+                   static_cast<long long>(table_blocks()) * pool->block_tokens;
+    }
 };
 
 // Per-session state and scratch. A forward failure after execution starts marks
@@ -112,9 +126,10 @@ struct DeviceModelState {
     // Speculative verify: [seq, hidden] normalized rows and [seq, vocab] logits.
     runtime::cuda::DeviceBuffer normed_all;
 
-    // Paged-attention binding for serial forward/decode; empty for the
-    // contiguous default path. GDN state stays in layers[i].gdn. Bound through
-    // DeviceModel::bind_paged_kv so the pool is checked against this model.
+    // Paged-attention binding for serial forward/decode and homogeneous paged
+    // batch decode; empty for the contiguous default path. GDN state stays in
+    // layers[i].gdn. Bound through DeviceModel::bind_paged_kv so the pool is
+    // checked against this model.
     std::optional<DevicePagedState> paged;
 };
 
@@ -139,8 +154,10 @@ public:
     // the pool must match this model's full-attention layers/kv_dim, and block
     // ids must be distinct and in [0, pool->blocks). The pool must outlive the
     // state; the table must cover every position the sequence will reach.
-    // Batch decode, MTP, speculative, forward_all_logits, snapshot, clone and
-    // offload reject a paged state.
+    // decode_batch accepts homogeneous paged states sharing this pool and table
+    // coverage for length + 1; mixed paged/contiguous batches and different
+    // pools are rejected. MTP, speculative, forward_all_logits, snapshot,
+    // clone and offload reject a paged state.
     bool bind_paged_kv(DeviceModelState* state, DevicePagedKvPool* pool,
                        const std::vector<int>& blocks) const;
 
@@ -157,7 +174,9 @@ public:
     // sequence; the row-wise MLP and lm_head run once over the batch, so the
     // shared weights are read once per step. `logits` is host [batch, vocab].
     // Every state must be live, match this model, and have room for one more
-    // token. MTP/snapshot replay is not part of this path yet.
+    // token. MTP/snapshot replay is not part of this path yet. Paged states are
+    // accepted only as a homogeneous batch sharing one pool (batch <=
+    // kBatchKernelMax).
     bool decode_batch(const std::int32_t* tokens, int batch,
                       DeviceModelState* const* states,
                       DeviceBatchState* scratch, float* logits,

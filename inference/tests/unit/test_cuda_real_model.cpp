@@ -616,12 +616,6 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
 
     // Unsupported operations reject a paged state instead of corrupting it.
     DeviceBatchState batch_scratch;
-    DeviceModelState* state_ptrs[1] = {&paged_state};
-    const std::int32_t batch_tokens[1] = {next};
-    std::vector<float> batch_logits(static_cast<std::size_t>(vocab));
-    CHECK(!device_model.decode_batch(batch_tokens, 1, state_ptrs,
-                                     &batch_scratch, batch_logits.data(),
-                                     &error));
     std::vector<float> mtp_logits(static_cast<std::size_t>(vocab));
     CHECK(!device_model.mtp_decode(next, &paged_state, mtp_logits.data(),
                                    &error));
@@ -644,6 +638,61 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
     CHECK(!device_model.speculative_step(
         logits.data(), &paged_state, &snapshot, mtp_logits.data(), pair,
         &accepted, &error));
+    std::vector<float> all_logits(static_cast<std::size_t>(vocab));
+    CHECK(!device_model.forward_all_logits(tokens.data(), seq, &paged_state,
+                                           all_logits.data(), &error));
+
+    auto short_state = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&short_state, &*pool, {2}));
+    CHECK(!device_model.forward(tokens.data(), 5, &short_state, nullptr,
+                                &error));  // one 4-token block cannot cover 5
+    CHECK(!short_state.failed);
+
+    // Paged grouped decode: two sequences share a physical prefix block while
+    // their tails occupy different physical blocks of one pool. The batch rows
+    // must match the paged serial/CPU references, and mixed states reject.
+    auto batch_pool = DevicePagedKvPool::allocate(
+        device_model.config(), 4, 8, &error);
+    if (!batch_pool) throw std::runtime_error("batch paged pool: " + error);
+    const std::vector<int> table_a = {2, 0, 3};
+    const std::vector<int> table_b = {2, 4, 5};
+    std::vector<std::int32_t> prompt_b = tokens;
+    for (std::size_t i = 4; i < prompt_b.size(); ++i) {
+        prompt_b[i] = static_cast<std::int32_t>(1100 + i * 7);
+    }
+    auto state_a = device_model.new_state();
+    auto state_b = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&state_a, &*batch_pool, table_a));
+    CHECK(device_model.bind_paged_kv(&state_b, &*batch_pool, table_b));
+    CHECK(device_model.forward(tokens.data(), seq, &state_a, nullptr, &error));
+    CHECK(device_model.forward(prompt_b.data(), seq, &state_b, nullptr, &error));
+    std::vector<float> serial_b(static_cast<std::size_t>(vocab));
+    CHECK(device_model.decode(1204, &state_b, serial_b.data(), &error));
+
+    auto state_b2 = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&state_b2, &*batch_pool, table_b));
+    CHECK(device_model.forward(prompt_b.data(), seq, &state_b2, nullptr,
+                               &error));
+    DeviceModelState* batch_states[2] = {&state_a, &state_b2};
+    const std::int32_t paged_batch_tokens[2] = {1004, 1204};
+    std::vector<float> paged_batch_logits(static_cast<std::size_t>(2) * vocab);
+    CHECK(device_model.decode_batch(paged_batch_tokens, 2, batch_states,
+                                    &batch_scratch, paged_batch_logits.data(),
+                                    &error));
+    CHECK(state_a.length == seq + 1 && state_b2.length == seq + 1);
+    const std::vector<float> row_a(
+        paged_batch_logits.begin(), paged_batch_logits.begin() + vocab);
+    const std::vector<float> row_b(
+        paged_batch_logits.begin() + vocab, paged_batch_logits.end());
+    instinct::test::expect_close(row_a, cpu_decode_logits,
+                                 "cuda paged batch row A", 0.15, 0.1);
+    instinct::test::expect_close(row_b, serial_b,
+                                 "cuda paged batch row B", 1e-4, 1e-4);
+
+    auto mixed_state = device_model.new_state();
+    DeviceModelState* mixed[2] = {&state_a, &mixed_state};
+    CHECK(!device_model.decode_batch(paged_batch_tokens, 2, mixed, &batch_scratch,
+                                     paged_batch_logits.data(), &error));
 }
 
 void check_real_model() {

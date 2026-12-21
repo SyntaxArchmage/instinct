@@ -120,10 +120,11 @@ kc::Status attention_gate_epilogue(DeviceAttentionWorkspace* workspace,
                                    float* attn, const float* qg,
                                    const AttentionGeometry& dims, int seq,
                                    kc::Q4Activation* attn_activation,
-                                   kc::F16Activation* attn_tile) {
+                                   kc::F16Activation* attn_tile,
+                                   bool decode_batch = false) {
     const int rows = seq * dims.heads;
     const int gate_stride = 2 * dims.key_length;
-    if (attn_activation != nullptr && seq == 1 &&
+    if (attn_activation != nullptr && (seq == 1 || decode_batch) &&
         kc::sigmoid_mul_strided_q8_supported(rows, dims.key_length,
                                              gate_stride)) {
         std::uint64_t generation = 0;
@@ -131,7 +132,7 @@ kc::Status attention_gate_epilogue(DeviceAttentionWorkspace* workspace,
             attn, qg + dims.key_length, rows, dims.key_length, gate_stride,
             attn, &generation);
         if (status == kc::Status::Ok) {
-            attn_activation->seq = 1;
+            attn_activation->seq = seq;
             attn_activation->in_dim = dims.q_dim;
             attn_activation->generation = generation;
         }
@@ -153,6 +154,49 @@ kc::Status attention_gate_epilogue(DeviceAttentionWorkspace* workspace,
     }
     return kc::sigmoid_mul_strided(attn, qg + dims.key_length, rows,
                                    dims.key_length, gate_stride, attn);
+}
+
+// Batched q/k RMSNorm + row-positioned RoPE dispatch for the paged batch core
+// (mirrors attention_core_batch's fused/fallback sequence).
+kc::Status attention_qk_norm_rope_rows_serial(
+    const Config& config, const DeviceAttentionWeights& weights,
+    const DeviceRopeTables& rope, const float* qg, float* k, float* q,
+    const AttentionGeometry& dims, int rot,
+    const kc::RopeBatchPositions& positions, int batch) {
+    const float* cos_table = static_cast<const float*>(rope.cos.data());
+    const float* sin_table = static_cast<const float*>(rope.sin.data());
+    if (kc::attention_qk_norm_rope_supported(dims.key_length)) {
+        return kc::attention_qk_norm_rope_rows(
+            qg, k, q, static_cast<const float*>(weights.q_norm.data()),
+            static_cast<const float*>(weights.k_norm.data()), dims.heads,
+            dims.kv_heads, dims.key_length, rot, cos_table, sin_table,
+            positions, config.rms_epsilon, batch);
+    }
+    kc::Status status = attention_qk_norm(weights, qg, k, q, batch, dims.heads,
+                                          dims.kv_heads, dims.key_length,
+                                          config.rms_epsilon);
+    if (status == kc::Status::Ok) {
+        status = kc::rope_positioned_rows(q, batch, dims.heads,
+                                          dims.key_length, rot, cos_table,
+                                          sin_table, positions);
+    }
+    if (status == kc::Status::Ok) {
+        status = kc::rope_positioned_rows(k, batch, dims.kv_heads,
+                                          dims.key_length, rot, cos_table,
+                                          sin_table, positions);
+    }
+    return status;
+}
+
+bool paged_attention_geometry_ok(const Config& config,
+                                 const DeviceRopeTables& rope,
+                                 DevicePagedKvPool* pool, std::uint32_t layer,
+                                 AttentionGeometry* dims, int* rot) {
+    if (pool == nullptr || !pool->has_layer(layer) || pool->block_tokens <= 0 ||
+        !attention_geometry_ok(config, rope, dims, rot)) {
+        return false;
+    }
+    return pool->kv_dim == dims->kv_dim;
 }
 }  // namespace
 
@@ -697,6 +741,69 @@ kc::Status attention_core_batch(const Config& config,
     return defer.finish(status);
 }
 
+kc::Status attention_core_batch_paged(
+    const Config& config, const DeviceAttentionWeights& weights,
+    const DeviceRopeTables& rope, const float* qg, float* k, const float* v,
+    DevicePagedKvPool* pool, std::uint32_t layer,
+    const int* const* block_tables, const int* positions, int batch,
+    DeviceAttentionWorkspace* workspace, kc::Q4Activation* attn_activation) {
+    if (attn_activation != nullptr) *attn_activation = {};
+    if (qg == nullptr || k == nullptr || v == nullptr || pool == nullptr ||
+        block_tables == nullptr || positions == nullptr || workspace == nullptr ||
+        batch <= 0 || batch > kc::kBatchKernelMax) {
+        return kc::Status::Error;
+    }
+    AttentionGeometry dims;
+    int rot = 0;
+    if (!paged_attention_geometry_ok(config, rope, pool, layer, &dims, &rot)) {
+        return kc::Status::Error;
+    }
+    for (int index = 0; index < batch; ++index) {
+        if (block_tables[index] == nullptr || positions[index] < 0) {
+            return kc::Status::Error;
+        }
+    }
+    if (!workspace->reserve(batch, dims.hidden, dims.q_dim)) {
+        return kc::Status::Error;
+    }
+    float* q = static_cast<float*>(workspace->q.data());
+    float* attn = static_cast<float*>(workspace->attn.data());
+    kc::RopeBatchPositions rope_positions{};
+    for (int index = 0; index < batch; ++index) {
+        rope_positions.value[index] = positions[index];
+    }
+
+    kc::DeferSync defer;
+    kc::Status status = attention_qk_norm_rope_rows_serial(
+        config, weights, rope, qg, k, q, dims, rot, rope_positions, batch);
+    if (status == kc::Status::Ok) {
+        status = kc::attention_kv_append_paged_batch(
+            k, v, pool->k(layer), pool->v(layer), block_tables,
+            pool->block_tokens, positions, batch, dims.kv_dim);
+    }
+    if (status == kc::Status::Ok) {
+        const float* q_ptrs[kc::kBatchKernelMax];
+        float* out_ptrs[kc::kBatchKernelMax];
+        int kv_len[kc::kBatchKernelMax];
+        for (int index = 0; index < batch; ++index) {
+            const std::size_t offset =
+                static_cast<std::size_t>(index) * dims.q_dim;
+            q_ptrs[index] = q + offset;
+            out_ptrs[index] = attn + offset;
+            kv_len[index] = positions[index] + 1;
+        }
+        status = kc::attention_paged_batch(
+            q_ptrs, pool->k(layer), pool->v(layer), block_tables, kv_len,
+            pool->block_tokens, batch, dims.heads, dims.kv_heads,
+            dims.key_length, out_ptrs);
+    }
+    if (status == kc::Status::Ok) {
+        status = attention_gate_epilogue(workspace, attn, qg, dims, batch,
+                                         attn_activation, nullptr, true);
+    }
+    return defer.finish(status);
+}
+
 kc::Status attention_out(const Config& config,
                          const DeviceAttentionWeights& weights, const float* attn,
                          int seq, const float* x, float* out,
@@ -764,14 +871,12 @@ kc::Status full_attention_block_paged(
     DevicePagedKvPool* pool, std::uint32_t layer, const int* block_table,
     DevicePagedAttentionWorkspace* workspace, float* out, int position) {
     if (x == nullptr || out == nullptr || workspace == nullptr ||
-        pool == nullptr || block_table == nullptr || seq <= 0 || past < 0 ||
-        !pool->has_layer(layer) || pool->block_tokens <= 0) {
+        pool == nullptr || block_table == nullptr || seq <= 0 || past < 0) {
         return kc::Status::Error;
     }
     AttentionGeometry dims;
     int rot = 0;
-    if (!attention_geometry_ok(config, rope, &dims, &rot) ||
-        pool->kv_dim != dims.kv_dim) {
+    if (!paged_attention_geometry_ok(config, rope, pool, layer, &dims, &rot)) {
         return kc::Status::Error;
     }
     const int total = past + seq;

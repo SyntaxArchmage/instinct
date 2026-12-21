@@ -33,14 +33,14 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
     const int ffn = static_cast<int>(config_.feed_forward_length);
     const int vocab = static_cast<int>(config_.vocab_size);
     const std::int64_t context = static_cast<std::int64_t>(config_.context_length);
+    DevicePagedKvPool* paged_pool = nullptr;
+    bool batch_paged = false;
+    const int* paged_tables[kc::kBatchKernelMax] = {};
     for (int index = 0; index < batch; ++index) {
         const DeviceModelState* state = states[index];
         if (state == nullptr || state->failed) {
             return fail(error, "invalid or failed state at batch index " +
                                    std::to_string(index));
-        }
-        if (state->paged.has_value()) {
-            return fail(error, "paged state is not supported in batch decode");
         }
         if (state->layers.size() != layers_.size()) {
             return fail(error, "state does not match model at batch index " +
@@ -55,6 +55,27 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
             return fail(error, "token out of range at batch index " +
                                    std::to_string(index));
         }
+        const bool paged = state->paged.has_value();
+        if (index == 0) {
+            batch_paged = paged;
+        } else if (paged != batch_paged) {
+            return fail(error, "mixed paged and contiguous batch states");
+        }
+        if (!paged) continue;
+        if (batch > kc::kBatchKernelMax) {
+            return fail(error, "paged batch exceeds the group kernel cap");
+        }
+        const DevicePagedState& binding = *state->paged;
+        if (!binding.covers(state->length, 1)) {
+            return fail(error, "paged state table does not cover batch index " +
+                                   std::to_string(index));
+        }
+        if (paged_pool == nullptr) {
+            paged_pool = binding.pool;
+        } else if (paged_pool != binding.pool) {
+            return fail(error, "paged batch states must share one pool");
+        }
+        paged_tables[index] = binding.table();
     }
 
     const std::size_t hidden_bytes =
@@ -100,6 +121,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
     scratch->gdn_states.resize(static_cast<std::size_t>(batch));
     scratch->attention_states.resize(static_cast<std::size_t>(batch));
     scratch->pasts.resize(static_cast<std::size_t>(batch));
+
     for (int index = 0; index < batch; ++index) {
         scratch->pasts[static_cast<std::size_t>(index)] = states[index]->length;
     }
@@ -136,17 +158,25 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
             }
             const float* qg =
                 static_cast<const float*>(scratch->attention_workspace.qg.data());
-            std::vector<DeviceAttentionState*>& attention_states =
-                scratch->attention_states;
-            for (int index = 0; index < batch; ++index) {
-                attention_states[static_cast<std::size_t>(index)] =
-                    &states[index]->layers[layer].attention;
-            }
             kc::Q4Activation attn_activation;
-            status = attention_core_batch(
-                config_, *layers_[layer].attention, rope_, qg, k_batch, v_batch,
-                attention_states.data(), scratch->pasts.data(), batch,
-                &scratch->attention_workspace, &attn_activation);
+            if (paged_pool != nullptr) {
+                status = attention_core_batch_paged(
+                    config_, *layers_[layer].attention, rope_, qg, k_batch,
+                    v_batch, paged_pool, static_cast<std::uint32_t>(layer),
+                    paged_tables, scratch->pasts.data(), batch,
+                    &scratch->attention_workspace, &attn_activation);
+            } else {
+                std::vector<DeviceAttentionState*>& attention_states =
+                    scratch->attention_states;
+                for (int index = 0; index < batch; ++index) {
+                    attention_states[static_cast<std::size_t>(index)] =
+                        &states[index]->layers[layer].attention;
+                }
+                status = attention_core_batch(
+                    config_, *layers_[layer].attention, rope_, qg, k_batch,
+                    v_batch, attention_states.data(), scratch->pasts.data(),
+                    batch, &scratch->attention_workspace, &attn_activation);
+            }
             if (status != kc::Status::Ok) {
                 return fail_batch("attention core layer " +
                                   std::to_string(layer) + " failed");

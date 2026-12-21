@@ -48,8 +48,13 @@ Status: analysis
    - `DevicePagedState` / `DeviceModel::bind_paged_kv`：`DeviceModelState` 可按 model
    校验绑定共享 pool 与 device block table；`DeviceModel::forward`/`decode` 的串行路径
    在 full-attention 层走 paged block，GDN 层保留 per-sequence recurrent state；chunked
-   prefill 与 decode 已在真实 27B 模型上与 CPU reference 对拍。batch decode、MTP、
-   speculative、snapshot/clone/offload 与 `forward_all_logits` 显式拒绝 paged state。
+   prefill 与 decode 已在真实 27B 模型上与 CPU reference 对拍。
+   - paged grouped decode：`attention_core_batch_paged()` 复用 batch qk norm+RoPE 与
+   decode q8 gate handoff，写 K/V 到共享 pool 后走 `attention_paged_batch`；
+   `DeviceModel::decode_batch` 接受共享同一 pool 的 homogeneous paged states
+   （`batch <= kBatchKernelMax`），拒绝 mixed paged/contiguous 或不同 pool。MTP、
+   speculative、snapshot/clone/offload 与 `forward_all_logits` 仍显式拒绝 paged state；
+   paged split-KV/GQA grouping 尚未实现。
 3. **Serving 接入**：`Session`/`InterleavedSessions`/server 在 `backend: paged_radix` 下走
    radix cache 的 `probe/take/insert`，live sequence 的 block table 引用由 `BlockManager`
    refcount 保护；默认仍走 B，paged radix 由 `kv-cache-config.v1` 开关选择。
@@ -86,10 +91,10 @@ Status: analysis
 `BlockPrefixCache` 共用的 block key/遍历 helper（同时修复了全零 block hash 重叠问题）；
 paged 间接寻址算子组已完成 prefill/decode、grouped decode 与 paged KV writer 的 GPU
 parity；模型侧已有 `DevicePagedKvPool` 与单层 `full_attention_block_paged`，并与连续
-block 在 tiny config 上对拍通过；`DeviceModelState` 的 paged 串行 forward/decode 已在
-真实 27B 模型上与 CPU reference 对拍通过。paged batch decode/MTP/speculative/snapshot/
-clone/offload、serving 接线与 split-KV/GQA 分组优化尚未接入，`backend: paged_radix`
-仍被 server 拒绝，不会改变任何默认路径行为。
+block 在 tiny config 上对拍通过；`DeviceModelState` 的 paged 串行 forward/decode 与
+homogeneous paged grouped decode 已在真实 27B 模型上与 CPU/serial 对拍通过。paged MTP/
+speculative/snapshot/clone/offload、serving 接线与 split-KV/GQA 分组优化尚未接入，
+`backend: paged_radix` 仍被 server 拒绝，不会改变任何默认路径行为。
 
 ## 验证结果（2026-12-22）
 
@@ -193,6 +198,29 @@ clone/offload、serving 接线与 split-KV/GQA 分组优化尚未接入，`backe
   -0.11% / decode +0.16%，ctx-1024 prefill -0.93% / decode +0.04%，VRAM/RSS 无变化。
   全部在噪声内，默认路径行为未改，无 regression。
 
+## 验证结果（2026-12-22，paged grouped decode）
+
+- 新增 `attention_core_batch_paged()` 与 `DeviceModel::decode_batch` 的 paged 路径：
+  `DevicePagedState::covers()` 统一 serial/batch 的 pool/table 覆盖校验；homogeneous paged
+  states 共享同一 pool 与 block table 数组，`batch <= kBatchKernelMax`；mixed paged/
+  contiguous 与跨 pool batch 显式拒绝。batch paged core 复用共享 qk norm+RoPE 与
+  decode q8 gate handoff，并走 `attention_kv_append_paged_batch` +
+  `attention_paged_batch`。
+- GPU 测试：`models.cuda_real_model` 在真实 27B 模型上验证两个 paged sequence 共享一个
+  physical prefix block、各自 tail 在不同 physical block 的 grouped decode：row A 与 CPU
+  reference 在 contiguous decode tolerance 内一致，row B 与 paged serial decode 在 `1e-4`
+  tolerance 内一致；同时覆盖 mixed batch 拒绝、block table 覆盖不足拒绝、
+  forward_all_logits 拒绝与 pool/layer 校验。
+- 首轮 A/B 中把默认 `attention_core_batch` 的 qk norm+RoPE dispatch 抽成共享 helper
+  后，smoke decode 出现约 0.5% / 0.2% 的一致回退；已恢复默认 batch core 原实现，仅
+  paged 路径使用 helper。最终 `cmake --build build-cuda-release` 全量通过，真实 27B
+  模型 GPU 0 上精确串行完整 ctest 57/57 通过。
+- 性能 regression（最终，与 `3524b7f` 做 3 次交替 A/B，`var/perf/kv-paged-batch/ab/`）：
+  batch c8（cache off）requests/s -0.35%、decode +0.05%、prefill -0.06%；
+  session replay cache-off +0.17%、cache-on +0.34%（命中数均为 12）；engine smoke
+  ctx-128 prefill +0.27% / decode +0.05%，ctx-1024 prefill -0.43% / decode -0.06%，
+  VRAM/RSS 无变化。全部在噪声内，默认路径代码保持原实现，无 regression。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -208,10 +236,11 @@ clone/offload、serving 接线与 split-KV/GQA 分组优化尚未接入，`backe
 - paged attention 的 GQA 共享 K/V head 分组、cp.async/register prefetch 与 split-KV
   尚未实现；当前 `full_attention_block_paged` 因此会跳过连续路径的 split decode 与
   prefill key-split 优化；公开 writer API 也还没有 grouped multi-row prefill 形态。
-- `DevicePagedKvPool` 与 paged serial `DeviceModel::forward`/`decode` 已接线；paged batch
-  decode（`attention_core_batch`/`decode_batch`）、MTP/speculative、snapshot/clone/offload、
-  动态 block_table 更新（append/reclaim 后重绑）与 serving 接线尚未实现。`bind_paged_kv`
-  当前一次性同步上传 table；后续 serving 需要增量/异步更新与 pool 生命周期约束。
+- `DevicePagedKvPool` 与 paged serial `DeviceModel::forward`/`decode`、homogeneous paged
+  grouped decode 已接线；paged MTP/speculative、snapshot/clone/offload、mixed paged/
+  contiguous batch、动态 block_table 更新（append/reclaim 后重绑）与 serving 接线尚未
+  实现。`bind_paged_kv` 当前一次性同步上传 table；后续 serving 需要增量/异步更新与
+  pool 生命周期约束。
 - `full_attention_block_paged` 仍经 `k_new`/`v_new` staging 再 scatter，后续可融合进
   projection/QK-norm 写入；paged split-KV 需在 paged attention 中补齐并预热 split
   scratch。

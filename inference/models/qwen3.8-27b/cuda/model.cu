@@ -282,19 +282,10 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
     std::optional<PagedLayerBinding> binding;
     if (state->paged.has_value()) {
         DevicePagedState& paged = *state->paged;
-        const int* block_table =
-            static_cast<const int*>(paged.block_table.data());
-        const int table_blocks =
-            static_cast<int>(paged.block_table.size() / sizeof(int));
-        if (paged.pool == nullptr || block_table == nullptr || table_blocks <= 0) {
-            return fail(error, "paged state is not bound");
+        if (!paged.covers(state->length, seq)) {
+            return fail(error, "paged state table does not cover the sequence");
         }
-        if (static_cast<long long>(state->length) + seq >
-            static_cast<long long>(table_blocks) *
-                paged.pool->block_tokens) {
-            return fail(error, "paged block table does not cover the sequence");
-        }
-        binding = PagedLayerBinding{paged.pool, block_table, 0,
+        binding = PagedLayerBinding{paged.pool, paged.table(), 0,
                                     &paged.attention_workspace};
     }
     const int hidden = static_cast<int>(config_.embedding_length);
