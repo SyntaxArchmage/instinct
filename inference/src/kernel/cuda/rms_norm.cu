@@ -75,11 +75,14 @@ __global__ void rms_norm_kernel(const float* x, const float* __restrict__ weight
 // (q8_workspace.cuh), lane 0 writes the block scale, and the warp's integer
 // reduction is the exact block sum the min-term plane carries), and the tile
 // store is bitwise with the f32 -> f16 staging pass over the same rows.
+template <int StaticSize = 0>
 __global__ void rms_norm_silu_mul_q8_kernel(
-    const float* x, const float* __restrict__ weight, const float* gate, int size,
-    float eps, float* out, int8_t* __restrict__ q8, float* __restrict__ scales,
-    float2* __restrict__ terms, __half* __restrict__ tile) {
+    const float* x, const float* __restrict__ weight, const float* gate,
+    int size_arg, float eps, float* out, int8_t* __restrict__ q8,
+    float* __restrict__ scales, float2* __restrict__ terms,
+    __half* __restrict__ tile) {
     chain_wait();
+    const int size = StaticSize != 0 ? StaticSize : size_arg;
     const int row = static_cast<int>(blockIdx.x);
     const float* row_x = x + static_cast<std::size_t>(row) * size;
     float* row_out =
@@ -99,7 +102,8 @@ __global__ void rms_norm_silu_mul_q8_kernel(
     if (thread_lane == 0) warp_partials[warp] = partial;
     const float weight_value = weight[lane];
     __syncthreads();
-    const int warps = static_cast<int>(blockDim.x) >> 5;
+    const int warps = StaticSize != 0 ? StaticSize / 32
+                                       : static_cast<int>(blockDim.x) >> 5;
     const float total =
         warp_sum(thread_lane < warps ? warp_partials[thread_lane] : 0.0f);
     const float scale =
@@ -663,9 +667,15 @@ Status rms_norm_silu_mul_q8(const float* x, const float* weight, const float* ga
         return Status::Error;
     }
     // The pointers are taken after the ensure: a growing workspace moves them.
-    launch_chain(true, dim3(size), rms_norm_silu_mul_q8_kernel, dim3(rows),
-                 x, weight, gate, size, eps, out, q8_workspace.values,
-                 q8_workspace.scales, q8_workspace.min_terms, nullptr);
+    if (size == 128) {
+        launch_chain(true, dim3(128), rms_norm_silu_mul_q8_kernel<128>, dim3(rows),
+                     x, weight, gate, size, eps, out, q8_workspace.values,
+                     q8_workspace.scales, q8_workspace.min_terms, nullptr);
+    } else {
+        launch_chain(true, dim3(size), rms_norm_silu_mul_q8_kernel<0>, dim3(rows),
+                     x, weight, gate, size, eps, out, q8_workspace.values,
+                     q8_workspace.scales, q8_workspace.min_terms, nullptr);
+    }
     const Status status = finish_launch();
     if (status == Status::Ok) *generation = advance_q8_generation();
     return status;
@@ -688,8 +698,12 @@ Status rms_norm_silu_mul_f16(const float* x, const float* weight, const float* g
                      dim3(rows / kSiluMulPackedRows), x, weight, gate, size,
                      eps, out, nullptr, nullptr, nullptr,
                      static_cast<__half*>(tile));
+    } else if (size == 128) {
+        launch_chain(true, dim3(128), rms_norm_silu_mul_q8_kernel<128>,
+                     dim3(rows), x, weight, gate, size, eps, out, nullptr,
+                     nullptr, nullptr, static_cast<__half*>(tile));
     } else {
-        launch_chain(true, dim3(size), rms_norm_silu_mul_q8_kernel,
+        launch_chain(true, dim3(size), rms_norm_silu_mul_q8_kernel<0>,
                      dim3(rows), x, weight, gate, size, eps, out, nullptr,
                      nullptr, nullptr, static_cast<__half*>(tile));
     }
