@@ -403,6 +403,21 @@ server `max_concurrency=8`，scenarios `generate-burst-2/4/8` 的
 req/s 与 `peak_active`。它测的是 batching 的**执行**收益，不替代 standard 的
 cache/pattern 读数。
 
+`--tier batch-sweep` 把候选批次档位扩到 c=2/4/8/16/32/64（32 prompt / 32 new、
+cache off，server `max_concurrency=64`、`max_queued=64`），覆盖比 c=8 更大的
+batching 场景。`--probe-max-batch` 先探测当前 device+model 在候选档位里最大可支持的
+batch：用 tier 的最大候选宽度启动一个 server，对候选 `burst_concurrency` 做二分
+probe，每个请求都必须完成 `max_new_tokens`；支持的最大档位以下的 scenario 才运行，
+探测结果写进 manifest 的 `batch_probe`（`max_batch` 与 `tested` 逐档证据）。该 flag
+只接受 plain generate burst 的 tier。`--max-batch N` 在已知上限时直接过滤 scenario、
+不启动 probe server；两者互斥，实际过滤上限都会写进 manifest 的 `batch_limit`。
+`--readme PATH` 在整个 tier 跑完后，用 burst 读数重写该 README 中
+`<!-- serving-batch:begin -->` / `<!-- serving-batch:end -->` 之间的表格，表头记录
+tier、stamp、commit 与 `batch_limit`。
+
+<!-- serving-batch:begin -->
+<!-- serving-batch:end -->
+
 ### Server parity/throughput vs llama-server
 
 `benchmark/harness/server_compare.py` 是探索性 readout（不是 gate；阈值仍未定，

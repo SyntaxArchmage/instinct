@@ -51,6 +51,27 @@
       "type": "object",
       "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
     },
+    "batch_limit": {"type": "integer", "minimum": 1},
+    "batch_probe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_batch", "tested"],
+      "properties": {
+        "max_batch": {"type": "integer", "minimum": 1},
+        "tested": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["width", "ok"],
+            "properties": {
+              "width": {"type": "integer", "minimum": 1},
+              "ok": {"type": "boolean"}
+            }
+          }
+        }
+      }
+    },
     "code": {
       "type": "object",
       "additionalProperties": false,

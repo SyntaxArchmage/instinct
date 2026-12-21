@@ -97,6 +97,23 @@ class SuiteValidationTest(unittest.TestCase):
         self.assertEqual(deep.workload.prompt_tokens, 1024)
         self.assertEqual(deep.workload.max_new_tokens, 32)
 
+    def test_shipped_batch_sweep_covers_wider_batches(self):
+        # The fixed batch tier stops at c=8, which is too small for the wider
+        # serving study; batch-sweep names the candidate rungs up to the
+        # server's max_concurrency option so --probe-max-batch can select the
+        # range the device and model actually serve.
+        shipped = server_suite.load_suite(server_matrix.DEFAULT_SUITE)
+        sweep = shipped.tiers["batch-sweep"]
+        self.assertEqual(
+            sweep.scenarios,
+            tuple(f"generate-burst-{width}"
+                  for width in (2, 4, 8, 16, 32, 64)))
+        self.assertEqual(sweep.workload.prompt_tokens, 32)
+        self.assertEqual(sweep.workload.max_new_tokens, 32)
+        self.assertEqual(sweep.workload.max_concurrency, 64)
+        self.assertEqual(sweep.workload.max_queued, 64)
+        self.assertEqual(sweep.workload.cache_budgets, (0,))
+
     def test_shipped_deep_8k_tier_measures_the_deployed_split_cell(self):
         # Same c=2/4/8 recipe as deep, one rung deeper: decoding starts at
         # 8193 keys, so burst-8 runs the 64-split rung (24 heads x 64 splits
@@ -503,6 +520,75 @@ class MatrixRunTest(unittest.TestCase):
         self.assertIn(
             "smoke (default): speculative, generate-json, score, mixed-burst",
             output.getvalue())
+
+    def test_a_max_batch_skips_wider_burst_scenarios(self):
+        recorder = Recorder()
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out"
+            code = server_matrix.main([
+                "--model", str(Path(directory) / "model.gguf"),
+                "--tier", "batch", "--max-batch", "4",
+                "--out-dir", str(out), "--stamp", "t1",
+            ], execute=recorder, collect=fake_provenance)
+            meta = json.loads((out / "server_model_t1.meta.json").read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(meta["scenarios"],
+                         ["generate-burst-2", "generate-burst-4"])
+        self.assertEqual(meta["batch_limit"], 4)
+        self.assertEqual(set(meta["scenario_digests"]),
+                         {"generate-burst-2", "generate-burst-4"})
+        self.assertEqual([call[call.index("--scenario") + 1]
+                          for call in recorder.calls],
+                         ["generate-burst-2", "generate-burst-4"])
+
+    def test_probe_filters_scenarios_and_attests_the_probe(self):
+        recorder = Recorder()
+        seen = {}
+
+        def fake_probe(run, workload, widths, hardware):
+            seen["widths"] = widths
+            return {"max_batch": 16,
+                    "tested": [{"width": 8, "ok": True},
+                               {"width": 32, "ok": False},
+                               {"width": 16, "ok": True}]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out"
+            code = server_matrix.main([
+                "--model", str(Path(directory) / "model.gguf"),
+                "--tier", "batch-sweep", "--probe-max-batch",
+                "--out-dir", str(out), "--stamp", "t1",
+            ], execute=recorder, collect=fake_provenance, probe=fake_probe)
+            meta = json.loads((out / "server_model_t1.meta.json").read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(seen["widths"], [2, 4, 8, 16, 32, 64])
+        self.assertEqual(meta["batch_probe"]["max_batch"], 16)
+        self.assertEqual(meta["batch_limit"], 16)
+        self.assertEqual(meta["scenarios"],
+                         ["generate-burst-2", "generate-burst-4",
+                          "generate-burst-8", "generate-burst-16"])
+        self.assertEqual(meta["status"], "complete")
+
+
+class BatchProbeSelectionTest(unittest.TestCase):
+    def test_find_max_batch_searches_candidate_rungs(self):
+        widths = [2, 4, 8, 16, 32, 64]
+        max_batch, tested = server_matrix.find_max_batch(
+            widths, lambda width: width <= 16)
+        self.assertEqual(max_batch, 16)
+        self.assertTrue(any(not entry["ok"] for entry in tested))
+        self.assertTrue(any(entry["ok"] for entry in tested))
+        self.assertTrue(all(entry["width"] in widths for entry in tested))
+        max_batch, _ = server_matrix.find_max_batch(
+            widths, lambda width: width <= 11)
+        self.assertEqual(max_batch, 8)
+
+    def test_no_supported_width_returns_zero(self):
+        max_batch, tested = server_matrix.find_max_batch(
+            [2, 4, 8], lambda width: False)
+        self.assertEqual(max_batch, 0)
+        self.assertTrue(tested)
+        self.assertTrue(all(not entry["ok"] for entry in tested))
 
 
 if __name__ == "__main__":
