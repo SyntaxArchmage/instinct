@@ -76,6 +76,15 @@ struct DeviceMtpWeights {
 };
 
 
+// Optional paged-attention binding for the serial forward/decode path. The
+// shared pool is non-owning (the caller keeps it alive); block_table is this
+// sequence's logical->physical block ids on device.
+struct DevicePagedState {
+    DevicePagedKvPool* pool = nullptr;
+    runtime::cuda::DeviceBuffer block_table;
+    DevicePagedAttentionWorkspace attention_workspace;
+};
+
 // Per-session state and scratch. A forward failure after execution starts marks
 // the state invalid; callers must create a fresh state instead of retrying.
 struct DeviceModelState {
@@ -102,6 +111,11 @@ struct DeviceModelState {
     runtime::cuda::DeviceBuffer mtp_concat;
     // Speculative verify: [seq, hidden] normalized rows and [seq, vocab] logits.
     runtime::cuda::DeviceBuffer normed_all;
+
+    // Paged-attention binding for serial forward/decode; empty for the
+    // contiguous default path. GDN state stays in layers[i].gdn. Bound through
+    // DeviceModel::bind_paged_kv so the pool is checked against this model.
+    std::optional<DevicePagedState> paged;
 };
 
 // Fully device-resident main-layer model: embedding, per-layer weights, output
@@ -119,6 +133,16 @@ public:
                                            std::string* error = nullptr);
 
     DeviceModelState new_state() const;
+
+    // Binds a shared paged KV pool and uploads this sequence's logical->physical
+    // block table for the serial forward/decode path. The state must be fresh,
+    // the pool must match this model's full-attention layers/kv_dim, and block
+    // ids must be distinct and in [0, pool->blocks). The pool must outlive the
+    // state; the table must cover every position the sequence will reach.
+    // Batch decode, MTP, speculative, forward_all_logits, snapshot, clone and
+    // offload reject a paged state.
+    bool bind_paged_kv(DeviceModelState* state, DevicePagedKvPool* pool,
+                       const std::vector<int>& blocks) const;
 
     // tokens is host [seq] and must be in [0, vocab). logits is host [vocab] and
     // may be null for an intermediate chunk. Appends seq tokens to `state`.

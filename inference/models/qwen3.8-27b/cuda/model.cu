@@ -13,6 +13,7 @@
 #include "loader/gguf.h"
 #include "runtime/cuda/module_loading.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <istream>
@@ -46,24 +47,46 @@ std::optional<DeviceLayerWeights> upload_layer_weights(const Config& config,
 }
 
 // Attention/GDN block plus the SwiGLU MLP; `position` separates the RoPE
-// position from the KV cursor (see the host run_layer).
+// position from the KV cursor (see the host run_layer). Paged selects the
+// block-table attention path and uses the binding for pool/table/workspace.
+struct PagedLayerBinding {
+    DevicePagedKvPool* pool = nullptr;
+    const int* block_table = nullptr;
+    std::uint32_t layer = 0;
+    DevicePagedAttentionWorkspace* workspace = nullptr;
+};
+
+template <bool Paged>
 kc::Status run_device_layer(const Config& config, const DeviceLayerWeights& weights,
                             const DeviceRopeTables& rope, const float* x, int seq,
                             int past, DeviceLayerState* state,
                             DeviceAttentionWorkspace* attention_workspace,
                             DeviceGdnWorkspace* gdn_workspace,
                             DeviceMlpWorkspace* mlp_workspace, float* scratch,
-                            float* out, int position = -1) {
-    kc::Status status =
-        weights.attention.has_value()
-            ? full_attention_block(config, *weights.attention, rope, x, seq, past,
-                                   &state->attention, attention_workspace, scratch,
-                                   position)
-            : gdn_block(config, *weights.gdn, x, seq, past, &state->gdn, gdn_workspace,
-                        scratch);
+                            float* out, int position = -1,
+                            const PagedLayerBinding* paged = nullptr) {
+    kc::Status status;
+    if constexpr (Paged) {
+        status = weights.attention.has_value()
+                     ? full_attention_block_paged(
+                           config, *weights.attention, rope, x, seq, past,
+                           paged->pool, paged->layer, paged->block_table,
+                           paged->workspace, scratch, position)
+                     : gdn_block(config, *weights.gdn, x, seq, past,
+                                 &state->gdn, gdn_workspace, scratch);
+    } else {
+        status = weights.attention.has_value()
+                     ? full_attention_block(config, *weights.attention, rope, x,
+                                            seq, past, &state->attention,
+                                            attention_workspace, scratch,
+                                            position)
+                     : gdn_block(config, *weights.gdn, x, seq, past,
+                                 &state->gdn, gdn_workspace, scratch);
+    }
     if (status != kc::Status::Ok) return status;
     return swiglu_mlp_block(config, weights.mlp, scratch, seq, mlp_workspace, out);
 }
+
 std::optional<DeviceMtpWeights> upload_mtp_weights(const Config& config,
                                                    const MtpWeights& weights,
                                                    std::string* error) {
@@ -157,6 +180,45 @@ std::optional<DeviceModel> DeviceModel::load(const loader::GgufModel& model,
     return result;
 }
 
+bool DeviceModel::bind_paged_kv(DeviceModelState* state,
+                               DevicePagedKvPool* pool,
+                               const std::vector<int>& blocks) const {
+    if (state == nullptr || state->failed || state->length != 0 ||
+        state->paged.has_value() || pool == nullptr || blocks.empty() ||
+        state->layers.size() != layers_.size() || pool->blocks <= 0 ||
+        pool->block_tokens <= 0) {
+        return false;
+    }
+    const auto shape = attention_geometry(config_);
+    if (!shape || pool->kv_dim != shape->kv_dim ||
+        blocks.size() > static_cast<std::size_t>(pool->blocks) ||
+        pool->layers.size() != main_layer_count(config_)) {
+        return false;
+    }
+    for (std::uint32_t layer = 0; layer < pool->layers.size(); ++layer) {
+        if (is_full_attention_layer(config_, layer) && !pool->has_layer(layer)) {
+            return false;
+        }
+    }
+    std::vector<int> sorted(blocks);
+    std::sort(sorted.begin(), sorted.end());
+    if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+        return false;
+    }
+    for (int block : blocks) {
+        if (block < 0 || block >= pool->blocks) return false;
+    }
+    DevicePagedState bound;
+    bound.pool = pool;
+    const std::size_t bytes = blocks.size() * sizeof(int);
+    if (!bound.block_table.allocate(bytes) ||
+        !bound.block_table.upload(blocks.data(), bytes)) {
+        return false;
+    }
+    state->paged.emplace(std::move(bound));
+    return true;
+}
+
 DeviceModelState DeviceModel::new_state() const {
     DeviceModelState state;
     state.layers.resize(layers_.size());
@@ -173,7 +235,8 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
     // capacity boundary otherwise makes decode step 0 reallocate every cache.
     // Short prompts keep the existing path. Grow-only and exact; decode past the
     // margin still grows through reserve().
-    if (logits != nullptr && state->length >= kHeadroomMinPrompt) {
+    if (logits != nullptr && state->length >= kHeadroomMinPrompt &&
+        !state->paged.has_value()) {
         for (DeviceLayerState& layer : state->layers) {
             if (!layer.attention.grow_exact(state->length + kDecodeKvMargin)) {
                 state->failed = true;
@@ -191,6 +254,9 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
 bool DeviceModel::forward_all_logits(const std::int32_t* tokens, int seq,
                                      DeviceModelState* state, float* logits,
                                      std::string* error) const {
+    if (state != nullptr && state->paged.has_value()) {
+        return fail(error, "paged state does not support forward_all_logits");
+    }
     return run(tokens, seq, state, seq, logits, error);
 }
 
@@ -212,6 +278,24 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
         (logit_rows > 0 && logits == nullptr) ||
         (logit_rows > 1 && logit_rows != seq)) {
         return fail(error, "invalid logit rows");
+    }
+    std::optional<PagedLayerBinding> binding;
+    if (state->paged.has_value()) {
+        DevicePagedState& paged = *state->paged;
+        const int* block_table =
+            static_cast<const int*>(paged.block_table.data());
+        const int table_blocks =
+            static_cast<int>(paged.block_table.size() / sizeof(int));
+        if (paged.pool == nullptr || block_table == nullptr || table_blocks <= 0) {
+            return fail(error, "paged state is not bound");
+        }
+        if (static_cast<long long>(state->length) + seq >
+            static_cast<long long>(table_blocks) *
+                paged.pool->block_tokens) {
+            return fail(error, "paged block table does not cover the sequence");
+        }
+        binding = PagedLayerBinding{paged.pool, block_table, 0,
+                                    &paged.attention_workspace};
     }
     const int hidden = static_cast<int>(config_.embedding_length);
     const int vocab = static_cast<int>(config_.vocab_size);
@@ -252,13 +336,23 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
     if (status != kc::Status::Ok) return fail_forward("embedding lookup failed");
 
     for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
-        status = run_device_layer(
-            config_, layers_[layer], rope_, current, seq, state->length,
-            &state->layers[layer],
-            &state->attention_workspace, &state->gdn_workspace,
-            &state->mlp_workspace, temporary, current);
+        if (binding.has_value()) {
+            binding->layer = static_cast<std::uint32_t>(layer);
+            status = run_device_layer<true>(
+                config_, layers_[layer], rope_, current, seq, state->length,
+                &state->layers[layer], &state->attention_workspace,
+                &state->gdn_workspace, &state->mlp_workspace, temporary, current,
+                -1, &*binding);
+        } else {
+            status = run_device_layer<false>(
+                config_, layers_[layer], rope_, current, seq, state->length,
+                &state->layers[layer], &state->attention_workspace,
+                &state->gdn_workspace, &state->mlp_workspace, temporary, current);
+        }
         if (status != kc::Status::Ok) {
-            return fail_forward("layer " + std::to_string(layer) + " failed");
+            return fail_forward(std::string(binding.has_value() ? "paged layer "
+                                                                 : "layer ") +
+                                std::to_string(layer) + " failed");
         }
     }
 
@@ -305,7 +399,7 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
 
 bool DeviceModel::save_state(const DeviceModelState& state,
                              DeviceSnapshot* snapshot) const {
-    if (snapshot == nullptr) return false;
+    if (snapshot == nullptr || state.paged.has_value()) return false;
     snapshot->length = state.length;
     snapshot->mtp_length = state.mtp_length;
     const std::size_t hidden_bytes =
@@ -331,7 +425,10 @@ bool DeviceModel::save_state(const DeviceModelState& state,
 
 bool DeviceModel::restore_state(DeviceModelState* state,
                                 const DeviceSnapshot& snapshot) const {
-    if (state == nullptr || snapshot.gdn.size() != state->layers.size()) return false;
+    if (state == nullptr || state->paged.has_value() ||
+        snapshot.gdn.size() != state->layers.size()) {
+        return false;
+    }
     if (snapshot.length < 0 || snapshot.length > state->length ||
         snapshot.mtp_length < 0 || snapshot.mtp_length > state->mtp_length) {
         return false;
@@ -367,6 +464,7 @@ bool DeviceModel::restore_state(DeviceModelState* state,
 bool DeviceModel::clone_state(const DeviceModelState& source,
                               DeviceModelState* destination) const {
     if (destination == nullptr || source.failed || destination->failed ||
+        source.paged.has_value() || destination->paged.has_value() ||
         source.layers.size() != layers_.size() ||
         destination->layers.size() != layers_.size() || source.length < 0) {
         return false;
@@ -491,8 +589,8 @@ bool DeviceModel::read_host_image(std::istream& in, DeviceHostImage* image) {
 
 bool DeviceModel::offload_state(const DeviceModelState& source,
                                 DeviceHostImage* image) const {
-    if (image == nullptr || source.failed || source.layers.size() != layers_.size() ||
-        source.length < 0) {
+    if (image == nullptr || source.failed || source.paged.has_value() ||
+        source.layers.size() != layers_.size() || source.length < 0) {
         return false;
     }
     const auto park = [&](const DeviceLayerState& from, DeviceHostLayer* to) {
@@ -543,6 +641,7 @@ bool DeviceModel::offload_state(const DeviceModelState& source,
 bool DeviceModel::reload_state(const DeviceHostImage& image,
                                DeviceModelState* destination) const {
     if (destination == nullptr || destination->failed ||
+        destination->paged.has_value() ||
         destination->layers.size() != layers_.size() ||
         image.layers.size() != layers_.size() || image.length < 0) {
         return false;
@@ -591,6 +690,9 @@ bool DeviceModel::speculative_step(const float* logits, DeviceModelState* state,
         return fail(error, "invalid speculative arguments");
     }
     if (state->failed) return fail(error, "state is invalid after a failed forward");
+    if (state->paged.has_value()) {
+        return fail(error, "paged state does not support speculative decode");
+    }
     if (!mtp_) return fail(error, "MTP weights are not loaded");
     if (state->length + 2 > static_cast<int>(config_.context_length)) {
         return fail(error, "sequence exceeds context_length");
@@ -618,6 +720,9 @@ bool DeviceModel::mtp_decode(std::int32_t token, DeviceModelState* state, float*
         return fail(error, "invalid state or logits");
     }
     if (state->failed) return fail(error, "state is invalid after a failed forward");
+    if (state->paged.has_value()) {
+        return fail(error, "paged state does not support MTP decode");
+    }
     const int hidden = static_cast<int>(config_.embedding_length);
     const int vocab = static_cast<int>(config_.vocab_size);
     const int context = static_cast<int>(config_.context_length);
@@ -669,7 +774,7 @@ bool DeviceModel::mtp_decode(std::int32_t token, DeviceModelState* state, float*
     status = kc::linear(mtp_->eh_proj.data(), mtp_->eh_proj.type(), concat, 1, hidden,
                         2 * hidden, embedding);
     if (status != kc::Status::Ok) return failed_mtp("MTP eh_proj failed");
-    status = run_device_layer(config_, mtp_->block, rope_, embedding, 1,
+    status = run_device_layer<false>(config_, mtp_->block, rope_, embedding, 1,
                               state->mtp_length,
                               &state->mtp, &state->attention_workspace,
                               &state->gdn_workspace, &state->mlp_workspace, embedding,

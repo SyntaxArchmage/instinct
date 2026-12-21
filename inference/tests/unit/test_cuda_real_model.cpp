@@ -568,6 +568,84 @@ void check_single_sequence_paths(
     CHECK(biased_stream.front() != plain.front());
 }
 
+void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device_model,
+                       const std::vector<std::int32_t>& tokens,
+                       const std::vector<float>& cpu_prefill_logits,
+                       const std::vector<float>& cpu_decode_logits) {
+    using instinct::models::qwen38::cuda::DeviceBatchState;
+    using instinct::models::qwen38::cuda::DeviceHostImage;
+    using instinct::models::qwen38::cuda::DeviceModelState;
+    using instinct::models::qwen38::cuda::DevicePagedKvPool;
+    using instinct::models::qwen38::cuda::DeviceSnapshot;
+    std::string error;
+    const int vocab = static_cast<int>(device_model.config().vocab_size);
+    auto pool = DevicePagedKvPool::allocate(device_model.config(), 4, 4, &error);
+    if (!pool) throw std::runtime_error("paged pool allocate: " + error);
+    CHECK(!DevicePagedKvPool::allocate(device_model.config(), 0, 4, &error));
+    const std::vector<int> table = {2, 0, 3};  // covers 12 tokens
+    auto paged_state = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&paged_state, &*pool, table));
+    auto bad_state = device_model.new_state();
+    CHECK(!device_model.bind_paged_kv(&bad_state, nullptr, table));
+    CHECK(!device_model.bind_paged_kv(&bad_state, &*pool, {}));
+    CHECK(!device_model.bind_paged_kv(&bad_state, &*pool, {99}));
+    CHECK(!device_model.bind_paged_kv(&bad_state, &*pool, {2, 2}));
+    CHECK(!device_model.bind_paged_kv(nullptr, &*pool, table));
+
+    std::vector<float> logits(static_cast<std::size_t>(vocab));
+    const int seq = static_cast<int>(tokens.size());
+    // Chunked paged prefill: 4 tokens then 5, crossing block boundaries.
+    CHECK(device_model.forward(tokens.data(), 4, &paged_state, nullptr, &error));
+    CHECK(device_model.forward(tokens.data() + 4, seq - 4, &paged_state,
+                               logits.data(), &error));
+    CHECK(paged_state.length == seq);
+    const auto prefill_diff = logits_diff(logits, cpu_prefill_logits);
+    std::printf("real CUDA paged model prefill: seq=%d max_abs=%.6g max_rel=%.6g\n",
+                seq, prefill_diff.first, prefill_diff.second);
+    instinct::test::expect_close(logits, cpu_prefill_logits,
+                                 "cuda paged model prefill", 0.3, 0.2);
+
+    const std::int32_t next = 1004;
+    CHECK(device_model.decode(next, &paged_state, logits.data(), &error));
+    CHECK(paged_state.length == seq + 1);
+    const auto decode_diff = logits_diff(logits, cpu_decode_logits);
+    std::printf("real CUDA paged model decode: max_abs=%.6g max_rel=%.6g\n",
+                decode_diff.first, decode_diff.second);
+    instinct::test::expect_close(logits, cpu_decode_logits,
+                                 "cuda paged model decode", 0.15, 0.1);
+
+    // Unsupported operations reject a paged state instead of corrupting it.
+    DeviceBatchState batch_scratch;
+    DeviceModelState* state_ptrs[1] = {&paged_state};
+    const std::int32_t batch_tokens[1] = {next};
+    std::vector<float> batch_logits(static_cast<std::size_t>(vocab));
+    CHECK(!device_model.decode_batch(batch_tokens, 1, state_ptrs,
+                                     &batch_scratch, batch_logits.data(),
+                                     &error));
+    std::vector<float> mtp_logits(static_cast<std::size_t>(vocab));
+    CHECK(!device_model.mtp_decode(next, &paged_state, mtp_logits.data(),
+                                   &error));
+    auto contiguous_state = device_model.new_state();
+    CHECK(device_model.forward(tokens.data(), seq, &contiguous_state, nullptr,
+                               &error));
+    DeviceSnapshot snapshot;
+    CHECK(device_model.save_state(contiguous_state, &snapshot));
+    CHECK(!device_model.restore_state(&paged_state, snapshot));
+    CHECK(!device_model.save_state(paged_state, &snapshot));
+    auto clone_destination = device_model.new_state();
+    CHECK(!device_model.clone_state(paged_state, &clone_destination));
+    CHECK(!device_model.clone_state(contiguous_state, &paged_state));
+    DeviceHostImage image;
+    CHECK(!device_model.offload_state(paged_state, &image));
+    CHECK(device_model.offload_state(contiguous_state, &image));
+    CHECK(!device_model.reload_state(image, &paged_state));
+    std::int32_t pair[2];
+    bool accepted = false;
+    CHECK(!device_model.speculative_step(
+        logits.data(), &paged_state, &snapshot, mtp_logits.data(), pair,
+        &accepted, &error));
+}
+
 void check_real_model() {
     const char* path = std::getenv("INSTINCT_TEST_MODEL");
     instinct::loader::GgufError gguf_error;
@@ -604,6 +682,7 @@ void check_real_model() {
                                device_logits.data(), &error)) {
         throw std::runtime_error("device forward: " + error);
     }
+    const std::vector<float> cpu_prefill_logits = cpu_logits;
     const auto prefill_diff = logits_diff(device_logits, cpu_logits);
     std::printf("real CUDA model prefill: seq=%d max_abs=%.6g max_rel=%.6g\n", seq,
                 prefill_diff.first, prefill_diff.second);
@@ -630,6 +709,7 @@ void check_real_model() {
                                  0.15, 0.1);
     CHECK(device_state.length == seq + 1);
     CHECK(cpu_state.length == seq + 1);
+    check_paged_model(*device_model, tokens, cpu_prefill_logits, cpu_logits);
 
     // MTP draft parity: both backends draft from the same h_nextn and token.
     const std::int32_t draft_input = instinct::test::argmax(cpu_logits);

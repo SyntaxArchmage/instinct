@@ -39,6 +39,9 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
             return fail(error, "invalid or failed state at batch index " +
                                    std::to_string(index));
         }
+        if (state->paged.has_value()) {
+            return fail(error, "paged state is not supported in batch decode");
+        }
         if (state->layers.size() != layers_.size()) {
             return fail(error, "state does not match model at batch index " +
                                    std::to_string(index));
