@@ -1,45 +1,28 @@
 #include "paged_attention.h"
 
 #include "attention_math.cuh"
+#include "batch_limits.h"
 #include "launch.cuh"
 #include "reduction.cuh"
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace instinct::kernel::cuda {
 namespace {
-constexpr int kPagedWarpsPerBlock = 4;
-
-// One warp per (query row, head). Keys are walked a logical block at a time so
-// the physical block id and base address are resolved once per block, then in
-// absolute key order through an online softmax. Scalar loads are enough for
-// this first indirect path; GQA head grouping and prefetch belong to the
-// tuning pass.
 template <int Values>
-__global__ void attention_paged_kernel(const float* __restrict__ q,
-                                       const float* __restrict__ k_pool,
-                                       const float* __restrict__ v_pool,
-                                       const int* __restrict__ block_table,
-                                       int block_tokens, int q_len, int kv_len,
-                                       int heads, int kv_heads,
-                                       float* __restrict__ out) {
+__device__ __forceinline__ void paged_attention_head(
+    const float* q_row, const float* k_pool, const float* v_pool,
+    const int* block_table, int block_tokens, int kv_head, int position,
+    int kv_heads, float* out_row) {
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
-    const long long warp = static_cast<long long>(blockIdx.x) * kPagedWarpsPerBlock +
-                           (threadIdx.x >> 5);
-    if (warp >= static_cast<long long>(q_len) * heads) return;
-    const int row = static_cast<int>(warp) / heads;
-    const int head = static_cast<int>(warp) - row * heads;
-    const int kv_head = head / (heads / kv_heads);
-    const int position = kv_len - q_len + row;
     const std::size_t kv_stride =
         static_cast<std::size_t>(kv_heads) * kHeadDim;
     const float scale = kLog2E / sqrtf(static_cast<float>(kHeadDim));
 
-    const float* q_row =
-        q + (static_cast<std::size_t>(row) * heads + head) * kHeadDim;
     float q_values[Values];
 #pragma unroll
     for (int i = 0; i < Values; ++i) {
@@ -77,8 +60,6 @@ __global__ void attention_paged_kernel(const float* __restrict__ q,
         }
     }
 
-    float* out_row =
-        out + (static_cast<std::size_t>(row) * heads + head) * kHeadDim;
     const float inv_sum = 1.0f / running_sum;
 #pragma unroll
     for (int i = 0; i < Values; ++i) {
@@ -86,18 +67,61 @@ __global__ void attention_paged_kernel(const float* __restrict__ q,
     }
 }
 
-using PagedLauncher = void (*)(const float*, const float*, const float*,
-                               const int*, int, int, int, int, int, float*,
-                               int);
+struct PagedSequence {
+    const float* q;
+    const int* block_table;
+    int q_len;
+    int kv_len;
+    float* out;
+};
+
+struct PagedAttentionBatch {
+    PagedSequence sequences[kBatchKernelMax];
+};
+
+// One warp per (sequence, query row, head), one warp per block. Single
+// sequence prefill and grouped decode share this kernel through descriptors.
+// Keys are walked a logical block at a time so the physical block id and base
+// address are resolved once per block, then in absolute key order through an
+// online softmax. Scalar loads are enough for this first indirect path; GQA
+// head grouping and prefetch belong to the tuning pass.
+template <int Values>
+__global__ void attention_paged_kernel(PagedAttentionBatch batch,
+                                       int batch_count,
+                                       const float* __restrict__ k_pool,
+                                       const float* __restrict__ v_pool,
+                                       int block_tokens, int heads,
+                                       int kv_heads) {
+    chain_wait();
+    constexpr int kHeadDim = Values * 32;
+    const int sequence = static_cast<int>(blockIdx.y);
+    if (sequence >= batch_count) return;
+    const PagedSequence& desc = batch.sequences[sequence];
+    const int warp = static_cast<int>(blockIdx.x);
+    const int row = warp / heads;
+    const int head = warp - row * heads;
+    if (row >= desc.q_len) return;
+    const int kv_head = head / (heads / kv_heads);
+    const int position = desc.kv_len - desc.q_len + row;
+    paged_attention_head<Values>(
+        desc.q + (static_cast<std::size_t>(row) * heads + head) * kHeadDim,
+        k_pool, v_pool, desc.block_table, block_tokens, kv_head, position,
+        kv_heads,
+        desc.out + (static_cast<std::size_t>(row) * heads + head) * kHeadDim);
+    chain_trigger();
+}
+
+using PagedLauncher = void (*)(PagedAttentionBatch, int, const float*,
+                               const float*, int, int, int, int, int);
 
 template <int Values>
-void launch_paged_attention(const float* q, const float* k_pool,
-                            const float* v_pool, const int* block_table,
-                            int block_tokens, int q_len, int kv_len, int heads,
-                            int kv_heads, float* out, int blocks) {
-    launch_chain(false, dim3(32 * kPagedWarpsPerBlock),
-                 attention_paged_kernel<Values>, dim3(blocks), q, k_pool, v_pool,
-                 block_table, block_tokens, q_len, kv_len, heads, kv_heads, out);
+void launch_paged_attention(PagedAttentionBatch batch, int batch_count,
+                            const float* k_pool, const float* v_pool,
+                            int block_tokens, int heads, int kv_heads,
+                            int grid_x, int grid_y) {
+    launch_chain(true, dim3(32), attention_paged_kernel<Values>,
+                 dim3(grid_x, grid_y), batch, batch_count, k_pool, v_pool,
+                 block_tokens, heads, kv_heads);
 }
 
 constexpr PagedLauncher kPagedLaunchers[] = {
@@ -106,6 +130,83 @@ constexpr PagedLauncher kPagedLaunchers[] = {
     launch_paged_attention<5>, launch_paged_attention<6>,
     launch_paged_attention<7>, launch_paged_attention<8>,
 };
+
+struct PagedKvWrite {
+    const int* block_table;
+    int start_position;
+    int rows;
+    int source_row;
+};
+
+struct PagedKvWriteBatch {
+    PagedKvWrite writes[kBatchKernelMax];
+};
+
+template <bool Vector>
+__device__ __forceinline__ void copy_paged_kv_row(
+    const float* k_row, const float* v_row, float* k_pool, float* v_pool,
+    const int* block_table, int block_tokens, int position, int kv_dim) {
+    const int logical = position / block_tokens;
+    const int slot = position - logical * block_tokens;
+    const int physical = block_table[logical];
+    const std::size_t destination =
+        (static_cast<std::size_t>(physical) * block_tokens + slot) * kv_dim;
+    const int width = Vector ? kv_dim / 4 : kv_dim;
+    float* k_dst = k_pool + destination;
+    float* v_dst = v_pool + destination;
+    for (int column = threadIdx.x; column < width; column += blockDim.x) {
+        copy_column<Vector>(k_dst, k_row, column);
+        copy_column<Vector>(v_dst, v_row, column);
+    }
+}
+
+// One block per (sequence, row): blockIdx.y selects the sequence descriptor,
+// blockIdx.x the row inside it. Single-sequence chunks and grouped decode rows
+// share this kernel.
+template <bool Vector>
+__global__ void kv_append_paged_kernel(const float* __restrict__ k,
+                                       const float* __restrict__ v,
+                                       float* __restrict__ k_pool,
+                                       float* __restrict__ v_pool,
+                                       PagedKvWriteBatch batch,
+                                       int block_tokens, int kv_dim) {
+    chain_wait();
+    const int sequence = static_cast<int>(blockIdx.y);
+    const int row = static_cast<int>(blockIdx.x);
+    const PagedKvWrite& write = batch.writes[sequence];
+    if (row >= write.rows) return;
+    const int source_row = write.source_row + row;
+    copy_paged_kv_row<Vector>(
+        k + static_cast<std::size_t>(source_row) * kv_dim,
+        v + static_cast<std::size_t>(source_row) * kv_dim, k_pool, v_pool,
+        write.block_table, block_tokens, write.start_position + row, kv_dim);
+    chain_trigger();
+}
+
+bool paged_pool_aligned(const float* k, const float* v, const float* k_pool,
+                        const float* v_pool, int kv_dim) {
+    return kv_dim % 4 == 0 && pointer_aligned_16(k) && pointer_aligned_16(v) &&
+           pointer_aligned_16(k_pool) && pointer_aligned_16(v_pool);
+}
+
+Status launch_paged_append(const PagedKvWriteBatch& batch, int grid_rows,
+                           int batch_count, const float* k, const float* v,
+                           float* k_pool, float* v_pool, int block_tokens,
+                           int kv_dim) {
+    const bool aligned = paged_pool_aligned(k, v, k_pool, v_pool, kv_dim);
+    const int width = aligned ? kv_dim / 4 : kv_dim;
+    const int threads = warp_threads(width);
+    const dim3 grid(static_cast<unsigned>(grid_rows),
+                    static_cast<unsigned>(batch_count));
+    if (aligned) {
+        launch_chain(true, dim3(threads), kv_append_paged_kernel<true>, grid, k,
+                     v, k_pool, v_pool, batch, block_tokens, kv_dim);
+    } else {
+        launch_chain(true, dim3(threads), kv_append_paged_kernel<false>, grid, k,
+                     v, k_pool, v_pool, batch, block_tokens, kv_dim);
+    }
+    return finish_launch();
+}
 }  // namespace
 
 Status attention_paged(const float* q, const float* k_pool, const float* v_pool,
@@ -118,17 +219,81 @@ Status attention_paged(const float* q, const float* k_pool, const float* v_pool,
         !valid_attention_gqa(heads, kv_heads, head_dim)) {
         return Status::Error;
     }
-    if (head_dim % 32 != 0 || head_dim > kMaxAttentionHeadDim) {
-        return Status::Unsupported;
-    }
+    if (head_dim % 32 != 0) return Status::Unsupported;
     const int values = head_dim / 32;
+    if (!supports_values(values, kPagedLaunchers)) return Status::Unsupported;
     const long long warps = static_cast<long long>(q_len) * heads;
-    const long long blocks =
-        (warps + kPagedWarpsPerBlock - 1) / kPagedWarpsPerBlock;
-    if (warps > 0x7fffffffLL || blocks > 0x7fffffffLL) return Status::Error;
-    kPagedLaunchers[values - 1](q, k_pool, v_pool, block_table, block_tokens,
-                                q_len, kv_len, heads, kv_heads, out,
-                                static_cast<int>(blocks));
+    if (warps > 0x7fffffffLL) return Status::Error;
+    PagedAttentionBatch batch{};
+    batch.sequences[0] = {q, block_table, q_len, kv_len, out};
+    kPagedLaunchers[values - 1](batch, 1, k_pool, v_pool, block_tokens, heads,
+                                kv_heads, static_cast<int>(warps), 1);
     return finish_launch();
+}
+
+Status attention_paged_batch(const float* const* q, const float* k_pool,
+                             const float* v_pool,
+                             const int* const* block_tables, const int* kv_len,
+                             int block_tokens, int batch, int heads,
+                             int kv_heads, int head_dim, float* const* out) {
+    if (q == nullptr || k_pool == nullptr || v_pool == nullptr ||
+        block_tables == nullptr || kv_len == nullptr || out == nullptr ||
+        block_tokens <= 0 || batch <= 0 || batch > kBatchKernelMax ||
+        !valid_attention_gqa(heads, kv_heads, head_dim)) {
+        return Status::Error;
+    }
+    if (head_dim % 32 != 0) return Status::Unsupported;
+    const int values = head_dim / 32;
+    if (!supports_values(values, kPagedLaunchers)) return Status::Unsupported;
+    PagedAttentionBatch descriptors{};
+    for (int index = 0; index < batch; ++index) {
+        if (q[index] == nullptr || block_tables[index] == nullptr ||
+            out[index] == nullptr || kv_len[index] <= 0) {
+            return Status::Error;
+        }
+        descriptors.sequences[index] = {q[index], block_tables[index], 1,
+                                        kv_len[index], out[index]};
+    }
+    kPagedLaunchers[values - 1](descriptors, batch, k_pool, v_pool,
+                                block_tokens, heads, kv_heads, heads, batch);
+    return finish_launch();
+}
+
+Status attention_kv_append_paged(const float* k, const float* v, float* k_pool,
+                                 float* v_pool, const int* block_table,
+                                 int block_tokens, int start_position, int rows,
+                                 int kv_dim) {
+    if (k == nullptr || v == nullptr || k_pool == nullptr || v_pool == nullptr ||
+        block_table == nullptr || block_tokens <= 0 || start_position < 0 ||
+        rows <= 0 || kv_dim <= 0 ||
+        static_cast<long long>(start_position) + rows > 0x7fffffffLL) {
+        return Status::Error;
+    }
+    PagedKvWriteBatch batch{};
+    batch.writes[0] = {block_table, start_position, rows, 0};
+    return launch_paged_append(batch, rows, 1, k, v, k_pool, v_pool,
+                               block_tokens, kv_dim);
+}
+
+Status attention_kv_append_paged_batch(const float* k, const float* v,
+                                       float* k_pool, float* v_pool,
+                                       const int* const* block_tables,
+                                       int block_tokens, const int* positions,
+                                       int batch, int kv_dim) {
+    if (k == nullptr || v == nullptr || k_pool == nullptr || v_pool == nullptr ||
+        block_tables == nullptr || positions == nullptr || block_tokens <= 0 ||
+        batch <= 0 || batch > kBatchKernelMax || kv_dim <= 0) {
+        return Status::Error;
+    }
+    PagedKvWriteBatch writes{};
+    for (int index = 0; index < batch; ++index) {
+        if (block_tables[index] == nullptr || positions[index] < 0) {
+            return Status::Error;
+        }
+        writes.writes[index] = {block_tables[index], positions[index], 1,
+                                index};
+    }
+    return launch_paged_append(writes, 1, batch, k, v, k_pool, v_pool,
+                               block_tokens, kv_dim);
 }
 }  // namespace instinct::kernel::cuda

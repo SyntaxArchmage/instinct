@@ -18,10 +18,45 @@ namespace instinct::kernel::cuda {
 // indirect-addressing operator the paged radix backend needs; the contiguous
 // attention kernels are unchanged. Synchronous; head_dim must be a multiple of
 // 32 and at most 256 (the same bound as the contiguous kernels). It supports
-// prefill and single-sequence decode; a grouped/split-KV paged ladder and the
-// paged KV writer are later stage-2 slices.
+// prefill and single-sequence decode; a split-KV paged ladder is a later
+// stage-2 slice.
 Status attention_paged(const float* q, const float* k_pool, const float* v_pool,
                        const int* block_table, int block_tokens, int q_len,
                        int kv_len, int heads, int kv_heads, int head_dim,
                        float* out);
+
+// Grouped paged decode: q/out/block_table/kv_len index one sequence each
+// (host arrays of device pointers/values, all sharing one layer's k_pool /
+// v_pool slab and block_tokens). Each sequence has q_len 1 and its own logical
+// block_table; one launch covers every (sequence, head). batch must be in
+// 1..kBatchKernelMax; each table needs at least ceil(kv_len[i] / block_tokens)
+// entries and head_dim follows the same multiple-of-32/at-most-256 bound as
+// attention_paged (other widths return Unsupported). Synchronous.
+Status attention_paged_batch(const float* const* q, const float* k_pool,
+                             const float* v_pool,
+                             const int* const* block_tables, const int* kv_len,
+                             int block_tokens, int batch, int heads,
+                             int kv_heads, int head_dim, float* const* out);
+
+// Append one sequence's new KV rows into a paged pool. k/v are [rows, kv_dim]
+// (kv_dim = kv_heads * head_dim); row r is written at absolute token position
+// start_position + r, mapping logical block through the device block_table
+// into k_pool/v_pool [num_blocks, block_tokens, kv_dim]. Synchronous; the
+// caller owns block_table lifetime and length (at least ceil((start_position +
+// rows) / block_tokens)).
+Status attention_kv_append_paged(const float* k, const float* v, float* k_pool,
+                                 float* v_pool, const int* block_table,
+                                 int block_tokens, int start_position, int rows,
+                                 int kv_dim);
+
+// Grouped decode paged append: row b of k/v [batch, kv_dim] is written at
+// positions[b] through block_tables[b] into the shared k_pool/v_pool slab.
+// block_tables and positions are host arrays of length batch; each table is a
+// device pointer with at least ceil((positions[b] + 1) / block_tokens) entries.
+// batch must be in 1..kBatchKernelMax. Synchronous.
+Status attention_kv_append_paged_batch(const float* k, const float* v,
+                                       float* k_pool, float* v_pool,
+                                       const int* const* block_tables,
+                                       int block_tokens, const int* positions,
+                                       int batch, int kv_dim);
 }  // namespace instinct::kernel::cuda

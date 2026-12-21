@@ -1365,17 +1365,6 @@ struct KvAppendPointers {
 };
 
 template <bool Vector>
-__device__ __forceinline__ void copy_column(float* destination,
-                                            const float* source, int column) {
-    if constexpr (Vector) {
-        reinterpret_cast<float4*>(destination)[column] =
-            reinterpret_cast<const float4*>(source)[column];
-    } else {
-        destination[column] = source[column];
-    }
-}
-
-template <bool Vector>
 __global__ void kv_append_kernel(const float* __restrict__ k,
                                  const float* __restrict__ v,
                                  KvAppendPointers caches, int kv_dim) {
@@ -1391,11 +1380,6 @@ __global__ void kv_append_kernel(const float* __restrict__ k,
     copy_column<Vector>(caches.k[sequence] + destination, k + source, column);
     copy_column<Vector>(caches.v[sequence] + destination, v + source, column);
     chain_trigger();
-}
-
-template <typename Launcher, std::size_t Count>
-constexpr bool supports_values(int values, const Launcher (&)[Count]) {
-    return values >= 1 && values <= static_cast<int>(Count);
 }
 
 using AttentionLauncher = void (*)(const float*, const float*, const float*, int, int,
@@ -2011,16 +1995,14 @@ Status attention_kv_append(const float* k, const float* v, float* const* k_cache
         return Status::Error;
     }
     KvAppendPointers caches{};
-    bool aligned = reinterpret_cast<std::uintptr_t>(k) % 16 == 0 &&
-                   reinterpret_cast<std::uintptr_t>(v) % 16 == 0;
+    bool aligned = pointer_aligned_16(k) && pointer_aligned_16(v);
     for (int index = 0; index < batch; ++index) {
         if (k_caches[index] == nullptr || v_caches[index] == nullptr ||
             positions[index] < 0) {
             return Status::Error;
         }
-        aligned = aligned &&
-                  reinterpret_cast<std::uintptr_t>(k_caches[index]) % 16 == 0 &&
-                  reinterpret_cast<std::uintptr_t>(v_caches[index]) % 16 == 0;
+        aligned = aligned && pointer_aligned_16(k_caches[index]) &&
+                  pointer_aligned_16(v_caches[index]);
         caches.k[index] = k_caches[index];
         caches.v[index] = v_caches[index];
         caches.position[index] = positions[index];

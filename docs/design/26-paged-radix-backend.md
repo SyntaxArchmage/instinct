@@ -29,11 +29,17 @@ Status: analysis
    （logical block -> physical block id），attention kernel 用 block table 间接寻址 K/V。
    先覆盖 full-attention 层；GDN recurrent state 不能按 token 回退，仍需 per-sequence
    持有或在 checkpoint 位置保存/复制（与 B 的 checkpoint 语义共用）。
-   第一个 kernel 切片 `attention_paged()`（`kernel/cuda/paged_attention.{h,cu}`）已落地：
-   每层一个 `[num_blocks, block_tokens, kv_heads, head_dim]` K/V slab，各层共用同一
-   logical block_table/physical block id；device `block_table` 按 key 顺序给出 physical
-   id，kernel 通过它间接寻址 K/V，支持 single-sequence prefill 与 decode。paged KV
-   writer、device pool/state 接线、grouped/split-KV 优化路径待做。
+   `kernel/cuda/paged_attention.{h,cu}` 已落地 paged 间接寻址算子组：每层一个
+   `[num_blocks, block_tokens, kv_heads, head_dim]` K/V slab，各层共用同一 logical
+   block_table/physical block id；device `block_table` 按 key 顺序给出 physical id。
+   - `attention_paged()`：single-sequence prefill/decode；
+   - `attention_paged_batch()`：grouped decode（每 sequence 独立 block_table/kv_len，
+     共享同一层 pool）；
+   - `attention_kv_append_paged()` / `attention_kv_append_paged_batch()`：把新 K/V 行按
+     absolute position + block_table 写入 paged pool（single chunk 与 grouped decode）。
+   内部以 sequence descriptor 统一 single/grouped kernel，沿用共享 `attention_math.cuh`
+   的数值与 copy 约定并启用 PDL chain。设备 pool/state 分配与模型接线、split-KV 与
+   GQA head-grouping/prefetch 调优待做。
 3. **Serving 接入**：`Session`/`InterleavedSessions`/server 在 `backend: paged_radix` 下走
    radix cache 的 `probe/take/insert`，live sequence 的 block table 引用由 `BlockManager`
    refcount 保护；默认仍走 B，paged radix 由 `kv-cache-config.v1` 开关选择。
@@ -52,7 +58,10 @@ Status: analysis
   的命中率/TTFT 对比。当前已完成 kernel 级第一切片：`kernel.cuda_paged_attention` 对拍
   paged 输出与连续 CUDA attention（prefill、decode、partial block、27B head shape、
   MQA/MHA/GQA、两个 sequence 共享同一 physical prefix block 且 tail 位于不同 physical
-  block），未覆盖独立 grouped kernel、split-KV 与 model-level logits/token parity。
+  block），已覆盖独立 grouped decode kernel、paged writer（single chunk / grouped
+  decode，vector + scalar copy 路径）以及 writer→shared pool→attention 的共享 prefix
+  集成对拍；未覆盖 split-KV、grouped multi-row prefill 与 model-level logits/token
+  parity。
 - **阶段 3（端到端回归）**：默认 B 路径的 batch c8、session replay、engine smoke 无
   regression；paged radix 开启后与 B 对比 memory、命中率、TTFT 和 Pareto 数据。
 
@@ -61,8 +70,8 @@ Status: analysis
 `PagedRadixCache` host 侧元数据、pin-aware 淘汰 / `reclaim` 与 `BlockTable` adopt seam
 已落地（`scheduler.radix_block_cache`、`scheduler.kv_blocks`），并提取了与
 `BlockPrefixCache` 共用的 block key/遍历 helper（同时修复了全零 block hash 重叠问题）；
-`attention_paged()` 间接寻址 kernel 已完成单 sequence prefill/decode 的 GPU parity。
-device KV pool/state 分配、paged KV writer、grouped/split-KV 路径尚未接入，`backend:
+paged 间接寻址算子组已完成 prefill/decode、grouped decode 与 paged KV writer 的 GPU
+parity。device KV pool/state 分配与模型接线、split-KV 路径尚未接入，`backend:
 paged_radix` 仍被 server 拒绝，不会改变任何默认路径行为。
 
 ## 验证结果（2026-12-22）
@@ -106,6 +115,26 @@ paged_radix` 仍被 server 拒绝，不会改变任何默认路径行为。
   +0.39% / decode +0.05%，ctx-1024 prefill -0.34% / decode +0.11%，VRAM/RSS 无变化。
   全部在噪声内，默认路径未接线，无 regression。
 
+## 验证结果（2026-12-22，paged writer + grouped decode）
+
+- 新增 `attention_paged_batch()`、`attention_kv_append_paged()` 与
+  `attention_kv_append_paged_batch()`；single prefill 与 grouped decode 共用 descriptor
+  化 `attention_paged_kernel`，single chunk 与 grouped decode writer 共用 descriptor 化
+  `kv_append_paged_kernel`；沿用共享 `copy_column`/`supports_values` 辅助并启用 PDL
+  chain（`chain_wait`/`chain_trigger`）。
+- GPU 单测 `kernel.cuda_paged_attention` 通过：writer 覆盖整块/跨 block/mid-block
+  chunk、grouped decode batch、vector 与 scalar copy 路径；共享 prefix 测试改为先用
+  writer 写入同一 physical prefix block 与分叉 tail，再与 host expected 精确比较，并
+  运行 single 与 grouped decode（含 mixed kv_len）对拍 contiguous attention，tolerance
+  `1e-4`。
+- `cmake --build build-cuda-release` 全量通过；真实 27B 模型 GPU 0 上完整 ctest（精确
+  串行命令）57/57 通过。
+- 性能 regression：与 `7067aab` 做 3 次交替 A/B（`var/perf/kv-paged-writer/`）。
+  batch c8（cache off）requests/s -0.67%、decode -0.25%、prefill -0.33%；
+  session replay cache-off +0.27%、cache-on +0.16%（命中数均为 12）；engine smoke
+  ctx-128 prefill -0.20% / decode +0.14%，ctx-1024 prefill -1.27% / decode +0.04%，
+  VRAM/RSS 无变化。全部在噪声内，默认路径未接线，无 regression。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -113,11 +142,12 @@ paged_radix` 仍被 server 拒绝，不会改变任何默认路径行为。
 - block size（与 `kKvBlockTokens`/chunk 对齐）与 partial block 是否共享；leaf 顺序已用
   `std::set` 按 recency 维护，cap 仍独立于 pool sizes，cache 持有引用会计入 admission；
   stage 3 admission 何时调用 `reclaim()` / 预留多少 pool headroom 仍需按预算决定。
-- paged attention 目前是独立的 single-sequence kernel：GQA 共享 K/V 的 head 分组、
-  cp.async/register prefetch、split-KV 与 grouped decode kernel 尚未实现；后续需决定
-  是否把它并入现有 `attention` 算子 funnel，还是保留独立 paged ladder。
-- paged KV writer（对应 `attention_kv_append` 的 block_table 间接写入）与 device
-  paged pool/state 分配尚未实现；layer 布局已定为每层独立 slab + 共用 logical
-  block_table，但 profile/allocator 的 slab 组织仍待定。
+- paged 算子组当前保留为独立于现有 `attention` 算子的原型（内部 single prefill 与
+  grouped decode 已用 descriptor 统一；writer 的 single chunk 与 grouped decode 也已
+  统一）；是否并入现有 attention funnel 仍待模型接线时决定。
+- paged attention 的 GQA 共享 K/V head 分组、cp.async/register prefetch 与 split-KV
+  尚未实现；公开 writer API 也还没有 grouped multi-row prefill 形态。
+- device paged pool/state 分配与模型接线尚未实现；layer 布局已定为每层独立 slab +
+  共用 logical block_table，但 profile/allocator 的 slab 组织仍待定。
 - “统一 backend 接口”落在 scheduler/serving 的哪一侧，避免 `PrefillCache` 与 paged
   backend 分叉。

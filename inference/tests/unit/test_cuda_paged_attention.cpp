@@ -1,4 +1,5 @@
 #include "kernel/cuda/attention.h"
+#include "kernel/cuda/batch_limits.h"
 #include "kernel/cuda/paged_attention.h"
 
 #include "cuda_fixture.h"
@@ -12,6 +13,16 @@ namespace {
 using instinct::kernel::cuda::Status;
 using instinct::test::DeviceBuffer;
 
+void place_token(std::vector<float>& pool, int physical, int slot,
+                 int block_tokens, std::size_t row_width,
+                 const std::vector<float>& source, int source_row) {
+    const std::size_t dst =
+        (static_cast<std::size_t>(physical) * block_tokens + slot) * row_width;
+    const std::size_t src = static_cast<std::size_t>(source_row) * row_width;
+    std::copy_n(source.begin() + static_cast<std::ptrdiff_t>(src), row_width,
+                pool.begin() + static_cast<std::ptrdiff_t>(dst));
+}
+
 // Copies `slots` rows of logical tokens starting at `first_token` into one
 // physical pool block. Slots past the logical source are left at the guard
 // value so an out-of-range read in the kernel changes the result.
@@ -19,12 +30,8 @@ void place_block(std::vector<float>& pool, int physical, int block_tokens,
                  std::size_t row_width, const std::vector<float>& source,
                  int first_token, int slots) {
     for (int slot = 0; slot < slots; ++slot) {
-        const std::size_t dst =
-            (static_cast<std::size_t>(physical) * block_tokens + slot) * row_width;
-        const std::size_t src =
-            static_cast<std::size_t>(first_token + slot) * row_width;
-        std::copy_n(source.begin() + static_cast<std::ptrdiff_t>(src), row_width,
-                    pool.begin() + static_cast<std::ptrdiff_t>(dst));
+        place_token(pool, physical, slot, block_tokens, row_width, source,
+                    first_token + slot);
     }
 }
 
@@ -49,6 +56,32 @@ std::vector<float> concat(const std::vector<float>& prefix,
     std::vector<float> joined = prefix;
     joined.insert(joined.end(), tail.begin(), tail.end());
     return joined;
+}
+
+void expect_contiguous_parity(const float* q_device,
+                              const std::vector<float>& q,
+                              const std::vector<float>& k_logical,
+                              const std::vector<float>& v_logical, int q_len,
+                              int kv_len, int heads, int kv_heads, int head_dim,
+                              const std::vector<float>& actual,
+                              const char* name) {
+    const std::size_t q_bytes = q.size() * sizeof(float);
+    const std::size_t k_bytes = k_logical.size() * sizeof(float);
+    DeviceBuffer ck;
+    DeviceBuffer cv;
+    DeviceBuffer cout;
+    CHECK(ck.allocate(k_bytes));
+    CHECK(cv.allocate(k_bytes));
+    CHECK(cout.allocate(q_bytes));
+    CHECK(ck.upload(k_logical.data(), k_bytes));
+    CHECK(cv.upload(v_logical.data(), k_bytes));
+    CHECK(instinct::kernel::cuda::attention(
+              q_device, static_cast<const float*>(ck.data()),
+              static_cast<const float*>(cv.data()), q_len, kv_len, heads,
+              kv_heads, head_dim, static_cast<float*>(cout.data())) == Status::Ok);
+    std::vector<float> expected(q.size());
+    CHECK(cout.download(expected.data(), q_bytes));
+    instinct::test::expect_close(actual, expected, name, 1e-4, 1e-4);
 }
 
 void run_paged_case(const std::vector<float>& q, int q_len, int kv_len,
@@ -87,23 +120,62 @@ void run_paged_case(const std::vector<float>& q, int q_len, int kv_len,
 
     // The contiguous backend is the parity target: the same logical K/V
     // through the regular attention kernel must produce the same row.
-    const std::size_t k_bytes = k_logical.size() * sizeof(float);
-    DeviceBuffer ck;
-    DeviceBuffer cv;
-    DeviceBuffer cout;
-    CHECK(ck.allocate(k_bytes));
-    CHECK(cv.allocate(k_bytes));
-    CHECK(cout.allocate(q_bytes));
-    CHECK(ck.upload(k_logical.data(), k_bytes));
-    CHECK(cv.upload(v_logical.data(), k_bytes));
-    CHECK(instinct::kernel::cuda::attention(
-              static_cast<const float*>(dq.data()),
-              static_cast<const float*>(ck.data()),
-              static_cast<const float*>(cv.data()), q_len, kv_len, heads,
-              kv_heads, head_dim, static_cast<float*>(cout.data())) == Status::Ok);
-    std::vector<float> expected(q.size());
-    CHECK(cout.download(expected.data(), q_bytes));
-    instinct::test::expect_close(actual, expected, name, 1e-4, 1e-4);
+    expect_contiguous_parity(static_cast<const float*>(dq.data()), q,
+                             k_logical, v_logical, q_len, kv_len, heads,
+                             kv_heads, head_dim, actual, name);
+}
+
+void run_grouped_paged_case(const std::vector<std::vector<float>>& qs,
+                            const std::vector<int>& kv_lens,
+                            const std::vector<std::vector<int>>& tables,
+                            const std::vector<std::vector<float>>& k_logicals,
+                            const std::vector<std::vector<float>>& v_logicals,
+                            int heads, int kv_heads, int head_dim,
+                            int block_tokens, const std::vector<float>& pool_k,
+                            const std::vector<float>& pool_v, const char* name) {
+    const int batch = static_cast<int>(qs.size());
+    CHECK(batch >= 1 &&
+          batch <= instinct::kernel::cuda::kBatchKernelMax);
+    const std::size_t pool_bytes = pool_k.size() * sizeof(float);
+    DeviceBuffer dk;
+    DeviceBuffer dv;
+    CHECK(dk.allocate(pool_bytes));
+    CHECK(dv.allocate(pool_bytes));
+    CHECK(dk.upload(pool_k.data(), pool_bytes));
+    CHECK(dv.upload(pool_v.data(), pool_bytes));
+    std::vector<DeviceBuffer> dq(static_cast<std::size_t>(batch));
+    std::vector<DeviceBuffer> dtables(static_cast<std::size_t>(batch));
+    std::vector<DeviceBuffer> dout(static_cast<std::size_t>(batch));
+    std::vector<const float*> q_ptrs(static_cast<std::size_t>(batch));
+    std::vector<const int*> table_ptrs(static_cast<std::size_t>(batch));
+    std::vector<float*> out_ptrs(static_cast<std::size_t>(batch));
+    for (int i = 0; i < batch; ++i) {
+        const std::size_t slot = static_cast<std::size_t>(i);
+        const std::size_t q_bytes = qs[slot].size() * sizeof(float);
+        const std::size_t table_bytes = tables[slot].size() * sizeof(int);
+        CHECK(dq[slot].allocate(q_bytes));
+        CHECK(dout[slot].allocate(q_bytes));
+        CHECK(dtables[slot].allocate(table_bytes));
+        CHECK(dq[slot].upload(qs[slot].data(), q_bytes));
+        CHECK(dtables[slot].upload(tables[slot].data(), table_bytes));
+        q_ptrs[slot] = static_cast<const float*>(dq[slot].data());
+        table_ptrs[slot] = static_cast<const int*>(dtables[slot].data());
+        out_ptrs[slot] = static_cast<float*>(dout[slot].data());
+    }
+    CHECK(instinct::kernel::cuda::attention_paged_batch(
+              q_ptrs.data(), static_cast<const float*>(dk.data()),
+              static_cast<const float*>(dv.data()), table_ptrs.data(),
+              kv_lens.data(), block_tokens, batch, heads, kv_heads, head_dim,
+              out_ptrs.data()) == Status::Ok);
+    for (int i = 0; i < batch; ++i) {
+        const std::size_t slot = static_cast<std::size_t>(i);
+        const std::size_t q_bytes = qs[slot].size() * sizeof(float);
+        std::vector<float> actual(qs[slot].size());
+        CHECK(dout[slot].download(actual.data(), q_bytes));
+        expect_contiguous_parity(q_ptrs[slot], qs[slot], k_logicals[slot],
+                                 v_logicals[slot], 1, kv_lens[slot], heads,
+                                 kv_heads, head_dim, actual, name);
+    }
 }
 
 void check_case(int q_len, int kv_len, int heads, int kv_heads, int head_dim,
@@ -141,6 +213,144 @@ void check_decode_and_prefill() {
     check_case(16, 32, 4, 4, 32, 8, {4, 2, 0, 3}, 7,
                "paged prefill MHA");
     check_case(1, 5, 4, 1, 128, 2, {6, 1, 4}, 8, "paged decode block size two");
+}
+
+void expect_written_rows(const std::vector<float>& k,
+                         const std::vector<float>& v, int block_tokens,
+                         int kv_dim, int num_blocks,
+                         const std::vector<int>& table, int start_position) {
+    const int rows = static_cast<int>(k.size() / static_cast<std::size_t>(kv_dim));
+    const std::size_t pool_values =
+        static_cast<std::size_t>(num_blocks) * block_tokens * kv_dim;
+    std::vector<float> expected_k(pool_values, 50.0f);
+    std::vector<float> expected_v(pool_values, -50.0f);
+    for (int row = 0; row < rows; ++row) {
+        const int position = start_position + row;
+        const int logical = position / block_tokens;
+        const int slot = position - logical * block_tokens;
+        place_token(expected_k, table[logical], slot, block_tokens, kv_dim, k,
+                    row);
+        place_token(expected_v, table[logical], slot, block_tokens, kv_dim, v,
+                    row);
+    }
+    std::vector<float> guard_k(pool_values, 50.0f);
+    std::vector<float> guard_v(pool_values, -50.0f);
+    DeviceBuffer dk;
+    DeviceBuffer dv;
+    DeviceBuffer dtable;
+    DeviceBuffer dnew_k;
+    DeviceBuffer dnew_v;
+    const std::size_t pool_bytes = pool_values * sizeof(float);
+    const std::size_t row_bytes = k.size() * sizeof(float);
+    const std::size_t table_bytes = table.size() * sizeof(int);
+    CHECK(dk.allocate(pool_bytes));
+    CHECK(dv.allocate(pool_bytes));
+    CHECK(dtable.allocate(table_bytes));
+    CHECK(dnew_k.allocate(row_bytes));
+    CHECK(dnew_v.allocate(row_bytes));
+    CHECK(dk.upload(guard_k.data(), pool_bytes));
+    CHECK(dv.upload(guard_v.data(), pool_bytes));
+    CHECK(dtable.upload(table.data(), table_bytes));
+    CHECK(dnew_k.upload(k.data(), row_bytes));
+    CHECK(dnew_v.upload(v.data(), row_bytes));
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged(
+              static_cast<const float*>(dnew_k.data()),
+              static_cast<const float*>(dnew_v.data()),
+              static_cast<float*>(dk.data()), static_cast<float*>(dv.data()),
+              static_cast<const int*>(dtable.data()), block_tokens,
+              start_position, rows, kv_dim) == Status::Ok);
+    std::vector<float> actual_k(pool_values);
+    std::vector<float> actual_v(pool_values);
+    CHECK(dk.download(actual_k.data(), pool_bytes));
+    CHECK(dv.download(actual_v.data(), pool_bytes));
+    CHECK(actual_k == expected_k);
+    CHECK(actual_v == expected_v);
+}
+
+void check_paged_writer() {
+    constexpr int kBlockTokens = 4;
+    constexpr int kKvDim = 128;
+    constexpr int kNumBlocks = 9;
+    const std::vector<int> table{5, 1, 7};
+    const std::vector<float> chunk_k =
+        instinct::test::pattern(10 * kKvDim, 3, 71, 17);
+    const std::vector<float> chunk_v =
+        instinct::test::pattern(10 * kKvDim, 7, 72, 19);
+    expect_written_rows(chunk_k, chunk_v, kBlockTokens, kKvDim, kNumBlocks,
+                        table, 0);
+    // A chunk starting inside the first block crosses two block boundaries.
+    const std::vector<float> offset_k =
+        instinct::test::pattern(6 * kKvDim, 5, 73, 23);
+    const std::vector<float> offset_v =
+        instinct::test::pattern(6 * kKvDim, 9, 74, 29);
+    expect_written_rows(offset_k, offset_v, kBlockTokens, kKvDim, kNumBlocks,
+                        table, 4);
+    // A width that is not a multiple of four takes the scalar copy path.
+    const std::vector<float> scalar_k =
+        instinct::test::pattern(5 * 6, 3, 75, 17);
+    const std::vector<float> scalar_v =
+        instinct::test::pattern(5 * 6, 7, 76, 19);
+    const std::vector<int> scalar_table{2, 0};
+    expect_written_rows(scalar_k, scalar_v, 3, 6, 4, scalar_table, 1);
+}
+
+// The grouped writer puts each sequence's decode row at its own position in
+// its own physical block of the shared pool.
+void check_paged_writer_batch() {
+    constexpr int kBlockTokens = 4;
+    constexpr int kKvDim = 128;
+    constexpr int kNumBlocks = 9;
+    const std::vector<int> table_a{5, 1, 7};
+    const std::vector<int> table_b{2, 6, 0};
+    const std::vector<float> k =
+        instinct::test::pattern(2 * kKvDim, 3, 81, 17);
+    const std::vector<float> v =
+        instinct::test::pattern(2 * kKvDim, 7, 82, 19);
+    const int positions[2] = {10, 5};
+    const std::size_t pool_values =
+        static_cast<std::size_t>(kNumBlocks) * kBlockTokens * kKvDim;
+    std::vector<float> expected_k(pool_values, 50.0f);
+    std::vector<float> expected_v(pool_values, -50.0f);
+    place_token(expected_k, 7, 2, kBlockTokens, kKvDim, k, 0);
+    place_token(expected_v, 7, 2, kBlockTokens, kKvDim, v, 0);
+    place_token(expected_k, 6, 1, kBlockTokens, kKvDim, k, 1);
+    place_token(expected_v, 6, 1, kBlockTokens, kKvDim, v, 1);
+
+    DeviceBuffer dk;
+    DeviceBuffer dv;
+    DeviceBuffer dtable_a;
+    DeviceBuffer dtable_b;
+    DeviceBuffer dnew_k;
+    DeviceBuffer dnew_v;
+    const std::size_t pool_bytes = pool_values * sizeof(float);
+    const std::size_t row_bytes = k.size() * sizeof(float);
+    CHECK(dk.allocate(pool_bytes));
+    CHECK(dv.allocate(pool_bytes));
+    CHECK(dtable_a.allocate(table_a.size() * sizeof(int)));
+    CHECK(dtable_b.allocate(table_b.size() * sizeof(int)));
+    CHECK(dnew_k.allocate(row_bytes));
+    CHECK(dnew_v.allocate(row_bytes));
+    const std::vector<float> guard_k(pool_values, 50.0f);
+    const std::vector<float> guard_v(pool_values, -50.0f);
+    CHECK(dk.upload(guard_k.data(), pool_bytes));
+    CHECK(dv.upload(guard_v.data(), pool_bytes));
+    CHECK(dtable_a.upload(table_a.data(), table_a.size() * sizeof(int)));
+    CHECK(dtable_b.upload(table_b.data(), table_b.size() * sizeof(int)));
+    CHECK(dnew_k.upload(k.data(), row_bytes));
+    CHECK(dnew_v.upload(v.data(), row_bytes));
+    const int* tables[2] = {static_cast<const int*>(dtable_a.data()),
+                            static_cast<const int*>(dtable_b.data())};
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged_batch(
+              static_cast<const float*>(dnew_k.data()),
+              static_cast<const float*>(dnew_v.data()),
+              static_cast<float*>(dk.data()), static_cast<float*>(dv.data()),
+              tables, kBlockTokens, positions, 2, kKvDim) == Status::Ok);
+    std::vector<float> actual_k(pool_values);
+    std::vector<float> actual_v(pool_values);
+    CHECK(dk.download(actual_k.data(), pool_bytes));
+    CHECK(dv.download(actual_v.data(), pool_bytes));
+    CHECK(actual_k == expected_k);
+    CHECK(actual_v == expected_v);
 }
 
 // Two sequences share one physical prefix block while their tails live in
@@ -187,6 +397,67 @@ void check_shared_prefix_pool() {
     // two tails. The last block of each sequence has only two valid slots.
     fill_pool(pool_k, pool_v, kBlockTokens, row, a_k, a_v, kKvLen, table_a);
     fill_pool(pool_k, pool_v, kBlockTokens, row, b_k, b_v, kKvLen, table_b);
+    // Build the same pool through the paged writer: write the shared prefix
+    // once, then each sequence's tail through its own table.
+    {
+        const std::size_t pool_bytes = pool_k.size() * sizeof(float);
+        DeviceBuffer dk;
+        DeviceBuffer dv;
+        DeviceBuffer dtable_a;
+        DeviceBuffer dtable_b;
+        DeviceBuffer dprefix_k;
+        DeviceBuffer dprefix_v;
+        DeviceBuffer dtail_a_k;
+        DeviceBuffer dtail_a_v;
+        DeviceBuffer dtail_b_k;
+        DeviceBuffer dtail_b_v;
+        CHECK(dk.allocate(pool_bytes));
+        CHECK(dv.allocate(pool_bytes));
+        CHECK(dtable_a.allocate(table_a.size() * sizeof(int)));
+        CHECK(dtable_b.allocate(table_b.size() * sizeof(int)));
+        CHECK(dprefix_k.allocate(prefix_k.size() * sizeof(float)));
+        CHECK(dprefix_v.allocate(prefix_v.size() * sizeof(float)));
+        CHECK(dtail_a_k.allocate(tail_a_k.size() * sizeof(float)));
+        CHECK(dtail_a_v.allocate(tail_a_v.size() * sizeof(float)));
+        CHECK(dtail_b_k.allocate(tail_b_k.size() * sizeof(float)));
+        CHECK(dtail_b_v.allocate(tail_b_v.size() * sizeof(float)));
+        const std::vector<float> guard_k(pool_k.size(), 50.0f);
+        const std::vector<float> guard_v(pool_v.size(), -50.0f);
+        CHECK(dk.upload(guard_k.data(), pool_bytes));
+        CHECK(dv.upload(guard_v.data(), pool_bytes));
+        CHECK(dtable_a.upload(table_a.data(), table_a.size() * sizeof(int)));
+        CHECK(dtable_b.upload(table_b.data(), table_b.size() * sizeof(int)));
+        CHECK(dprefix_k.upload(prefix_k.data(), prefix_k.size() * sizeof(float)));
+        CHECK(dprefix_v.upload(prefix_v.data(), prefix_v.size() * sizeof(float)));
+        CHECK(dtail_a_k.upload(tail_a_k.data(), tail_a_k.size() * sizeof(float)));
+        CHECK(dtail_a_v.upload(tail_a_v.data(), tail_a_v.size() * sizeof(float)));
+        CHECK(dtail_b_k.upload(tail_b_k.data(), tail_b_k.size() * sizeof(float)));
+        CHECK(dtail_b_v.upload(tail_b_v.data(), tail_b_v.size() * sizeof(float)));
+        const auto* ta = static_cast<const int*>(dtable_a.data());
+        const auto* tb = static_cast<const int*>(dtable_b.data());
+        auto* kp = static_cast<float*>(dk.data());
+        auto* vp = static_cast<float*>(dv.data());
+        CHECK(instinct::kernel::cuda::attention_kv_append_paged(
+                  static_cast<const float*>(dprefix_k.data()),
+                  static_cast<const float*>(dprefix_v.data()), kp, vp, ta,
+                  kBlockTokens, 0, kPrefix, static_cast<int>(row)) == Status::Ok);
+        CHECK(instinct::kernel::cuda::attention_kv_append_paged(
+                  static_cast<const float*>(dtail_a_k.data()),
+                  static_cast<const float*>(dtail_a_v.data()), kp, vp, ta,
+                  kBlockTokens, kPrefix, kKvLen - kPrefix,
+                  static_cast<int>(row)) == Status::Ok);
+        CHECK(instinct::kernel::cuda::attention_kv_append_paged(
+                  static_cast<const float*>(dtail_b_k.data()),
+                  static_cast<const float*>(dtail_b_v.data()), kp, vp, tb,
+                  kBlockTokens, kPrefix, kKvLen - kPrefix,
+                  static_cast<int>(row)) == Status::Ok);
+        std::vector<float> written_k(pool_k.size());
+        std::vector<float> written_v(pool_v.size());
+        CHECK(dk.download(written_k.data(), pool_bytes));
+        CHECK(dv.download(written_v.data(), pool_bytes));
+        CHECK(written_k == pool_k);
+        CHECK(written_v == pool_v);
+    }
 
     const std::vector<float> q_a =
         instinct::test::pattern(static_cast<std::size_t>(kHeads) * kHeadDim, 5, 41,
@@ -198,6 +469,14 @@ void check_shared_prefix_pool() {
                    table_a, a_k, a_v, pool_k, pool_v, "paged shared prefix A");
     run_paged_case(q_b, 1, kKvLen, kHeads, kKvHeads, kHeadDim, kBlockTokens,
                    table_b, b_k, b_v, pool_k, pool_v, "paged shared prefix B");
+    run_grouped_paged_case(
+        {q_a, q_b}, {kKvLen, kKvLen}, {table_a, table_b}, {a_k, b_k},
+        {a_v, b_v}, kHeads, kKvHeads, kHeadDim, kBlockTokens, pool_k, pool_v,
+        "paged grouped decode");
+    run_grouped_paged_case(
+        {q_a, q_b}, {kKvLen, 5}, {table_a, table_b}, {a_k, b_k},
+        {a_v, b_v}, kHeads, kKvHeads, kHeadDim, kBlockTokens, pool_k, pool_v,
+        "paged grouped decode mixed depth");
 }
 
 void check_argument_errors() {
@@ -235,12 +514,70 @@ void check_argument_errors() {
     CHECK(call(qp, kp, vp, tp, 4, 1, 1, 4, 2, 0, op) == Status::Error);
     CHECK(call(qp, kp, vp, tp, 4, 1, 1, 4, 2, 48, op) == Status::Unsupported);
     CHECK(call(qp, kp, vp, tp, 4, 1, 1, 4, 2, 288, op) == Status::Unsupported);
+
+    auto* kp_mut = static_cast<float*>(k.data());
+    auto* vp_mut = static_cast<float*>(v.data());
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged(
+              nullptr, kp, kp_mut, vp_mut, tp, 4, 0, 1, 64) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged(
+              kp, kp, kp_mut, vp_mut, tp, 0, 0, 1, 64) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged(
+              kp, kp, kp_mut, vp_mut, tp, 4, -1, 1, 64) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged(
+              kp, kp, kp_mut, vp_mut, tp, 4, 0, 0, 64) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged(
+              kp, kp, kp_mut, vp_mut, tp, 4, 0, 1, 0) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged(
+              kp, kp, kp_mut, vp_mut, nullptr, 4, 0, 1, 64) == Status::Error);
+
+    const int* tables[1] = {tp};
+    const int positions[1] = {0};
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged_batch(
+              nullptr, kp, kp_mut, vp_mut, tables, 4, positions, 1, 64) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged_batch(
+              kp, kp, kp_mut, vp_mut, tables, 4, positions, 0, 64) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged_batch(
+              kp, kp, kp_mut, vp_mut, tables, 4, positions,
+              instinct::kernel::cuda::kBatchKernelMax + 1, 64) ==
+          Status::Error);
+    const int* null_tables[1] = {nullptr};
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged_batch(
+              kp, kp, kp_mut, vp_mut, null_tables, 4, positions, 1, 64) ==
+          Status::Error);
+    const int negative[1] = {-1};
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged_batch(
+              kp, kp, kp_mut, vp_mut, tables, 4, negative, 1, 64) ==
+          Status::Error);
+
+    const float* qs[1] = {qp};
+    float* outs[1] = {op};
+    const int lens[1] = {1};
+    CHECK(instinct::kernel::cuda::attention_paged_batch(
+              nullptr, kp, vp, tables, lens, 4, 1, 4, 2, 64, outs) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_batch(
+              qs, kp, vp, tables, lens, 4, 0, 4, 2, 64, outs) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_batch(
+              qs, kp, vp, tables, lens, 4,
+              instinct::kernel::cuda::kBatchKernelMax + 1, 4, 2, 64, outs) ==
+          Status::Error);
+    const int zero_lens[1] = {0};
+    CHECK(instinct::kernel::cuda::attention_paged_batch(
+              qs, kp, vp, tables, zero_lens, 4, 1, 4, 2, 64, outs) ==
+          Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_batch(
+              qs, kp, vp, tables, lens, 4, 1, 4, 2, 48, outs) ==
+          Status::Unsupported);
 }
 }  // namespace
 
 int main() {
     return instinct::test::run_cuda_test("CUDA paged attention", [] {
         check_decode_and_prefill();
+        check_paged_writer();
+        check_paged_writer_batch();
         check_shared_prefix_pool();
         check_argument_errors();
     });
