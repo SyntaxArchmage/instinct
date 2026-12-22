@@ -651,7 +651,7 @@ void expect_contiguous_split_q8_exact(
 void run_split_case(int kv_len, int heads, int kv_heads, int head_dim,
                     int block_tokens, int splits,
                     const std::vector<int>& table, int seed, const char* name,
-                    bool exact_split = false) {
+                    bool exact_split = false, bool fused_shallow = false) {
     const std::size_t row = static_cast<std::size_t>(kv_heads) * head_dim;
     const std::vector<float> q =
         instinct::test::pattern(static_cast<std::size_t>(heads) * head_dim, 5,
@@ -687,10 +687,14 @@ void run_split_case(int kv_len, int heads, int kv_heads, int head_dim,
     CHECK(dtable.allocate(table_bytes));
     CHECK(dpartials.allocate(partials_bytes));
     CHECK(dout.allocate(q_bytes));
+    const std::vector<float> partial_sentinel(partials_values, -123.5f);
     CHECK(dq.upload(q.data(), q_bytes));
     CHECK(dk.upload(pool_k.data(), pool_bytes));
     CHECK(dv.upload(pool_v.data(), pool_bytes));
     CHECK(dtable.upload(table.data(), table_bytes));
+    if (fused_shallow) {
+        CHECK(dpartials.upload(partial_sentinel.data(), partials_bytes));
+    }
     CHECK(instinct::kernel::cuda::attention_paged_split(
               static_cast<const float*>(dq.data()),
               static_cast<const float*>(dk.data()),
@@ -699,6 +703,11 @@ void run_split_case(int kv_len, int heads, int kv_heads, int head_dim,
               heads, kv_heads, head_dim, splits,
               static_cast<float*>(dpartials.data()),
               static_cast<float*>(dout.data())) == Status::Ok);
+    if (fused_shallow) {
+        std::vector<float> partials_after(partials_values);
+        CHECK(dpartials.download(partials_after.data(), partials_bytes));
+        CHECK(partials_after == partial_sentinel);
+    }
     std::vector<float> actual(q.size());
     CHECK(dout.download(actual.data(), q_bytes));
     if (exact_split) {
@@ -1051,7 +1060,7 @@ void check_paged_split() {
     run_split_case(10, 8, 2, 64, 4, 16, {5, 1, 7}, 102,
                    "paged split more splits than keys");
     run_split_case(31, 8, 2, 64, 4, 8, {3, 1, 0, 2, 4, 5, 6, 7}, 103,
-                   "paged split shallow");
+                   "paged split shallow exact fused", true, true);
     std::vector<int> long_table;
     for (int block = 0; block < 33; ++block) {
         long_table.push_back((block * 5 + 3) % 64);

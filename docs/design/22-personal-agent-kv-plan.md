@@ -55,7 +55,8 @@ Status: analysis
   多序列 deep decode 改为每层一次 split+combine（4 并发 decode wall -2.05%、
   predicted_ms 峰值 -11.7%）；prefill split 的 gate/f16 tile 与 split decode 的
   gate/q8 epilogue 均已融合进 combine（条件与 contiguous batch 一致，结果逐位一致）；
-  block table 按 context capacity 预留。
+  shallow ungrouped split+combine 已融合为 per-(seq,head) 单 kernel（prompt512
+  decode64 `predicted_ms` -1.0%）；block table 按 context capacity 预留。
   `PagedDeviceModel::clone_state` 现已对 full blocks 做零拷贝共享：block 生命周期与
   refcount 交给 `scheduler::BlockManager`，clone 只 retain source 的完整 blocks，并在
   source 非 block 对齐时为 destination 分配一个 fresh tail block、只复制 partial tail

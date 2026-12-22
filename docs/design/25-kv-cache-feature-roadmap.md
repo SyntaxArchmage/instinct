@@ -82,8 +82,9 @@
     （2048-prompt hit 后 decode64 `predicted_ms` -4.3%）；paged split decode 已加 GQA
     head grouping（4096-prompt hit 后 decode64 -2.3%，2048 depth 经 occupancy gate
     保持中立）；split decode 的 gate/q8 epilogue 已融合进 combine（条件与 contiguous
-    batch 一致）；paged block table 按 context capacity 预分配，decode 跨 block 增长
-    不再 realloc/D2D copy；
+    batch 一致），shallow ungrouped split+combine 已融合为单 kernel（prompt512 decode64
+    `predicted_ms` -1.0%）；paged block table 按 context capacity 预分配，decode 跨
+    block 增长不再 realloc/D2D copy；
   - `DevicePagedKvPool`、`full_attention_block_paged`、paged `DeviceModel` serial/grouped
     decode（grouped deep decode 已用 grouped paged split/combine batch，结果同 contiguous
     bitwise；4 并发 deep decode wall -2.05%、predicted_ms 峰值 -11.7%）、

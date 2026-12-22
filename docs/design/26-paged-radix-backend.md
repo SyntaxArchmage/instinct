@@ -565,6 +565,43 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     7609.042 → 7549.986 ms（-0.8%）。
   两 workload 均无 regression；默认 contiguous 路径未改。
 
+## 验证结果（2026-12-23，fused shallow paged split-KV split+combine）
+
+- `attention_paged_split_batch` 在 `max_splits <= kMaxWarps (8)` 且
+  `heads_per_warp == 1` 时走新 kernel `attention_paged_split_combine_batch_kernel`：
+  每 `(sequence, head)` 一个 `kMaxBlockThreads` block，warp s 用自己的 paged KV chunk
+  计算 split s（同 `paged_attention_split_range` 的 online-softmax 顺序），把 partial
+  values/stats 留在寄存器；经 overall-max barrier 后按 split weight 缩放并直接写入
+  quarter 共享数组，再调用与 two-kernel 共用的 `paged_combine_final`（可选 gated
+  q8 epilogue）。这样跳过 global partials 写读、shared partials staging 和第二次
+  launch，key/paged addressing、split boundaries、weight 和 quarter fold 顺序不变，
+  结果与 two-kernel / contiguous split 逐位一致。deeper splits 或 grouped batch
+  保留 split+combine 两 kernel；dispatch 收进单一 `launch_paged_split_decode`。
+- 简化：4 个 review agents 后，把 partials 改成 register-resident（减少一次 barrier
+  与一块 shared buffer）、抽出 `paged_combine_final` 和 `PagedQ8HeadPointers` /
+  `PagedCombineTarget` 共享地址布局、统一三张 launcher 表为一张 `PagedSplitDecode`
+  表、复用 `kMaxBlockThreads`/`kMaxWarps` 常量、合并重复测试并加 partials sentinel
+  检查证明 shallow 路径确实未写 scratch。跳过项：dynamic warp/quarter 数量（需保持
+  8-quarter fold 顺序与 blockDim >= head_dim 的 epilogue 映射，收益小且易破坏
+  bitwise）；split helper 内除法上提 host（每 warp 仅两次整数除法，非热点）；
+  与 contiguous fused kernel 共享 skeleton（会把 paged addressing 带入默认
+  `attention.cu`，保持默认路径不动）；允许 `partials == nullptr` 的 API 放宽（模型
+  仍传 scratch，header 已注明 fused 路径不读取/写入）。
+- 正确性：`kernel.cuda_paged_attention` 的 shallow serial exact case 现在断言
+  `partials` sentinel 未被修改（证明 fused 路径被选中）且输出同 contiguous split
+  逐位相等；既有 batch small/gated exact 对拍、deep two-kernel exact 与
+  `models.cuda_real_model` 的 depth97/4-split batch + 真实 27B bitwise parity 均
+  通过；完整 ctest 57/57 通过（serial，203.73 s）；paged
+  `server_parity.py --prompt-tokens 512` 通过。
+- 性能（与 `43d40c1`，paged config，GPU 0 上 3 次交替 A/B，tokens 一致；cold
+  prefill 512/200 + 64 decode tokens）：
+  - prompt=512：`predicted_ms` 中位 756.351 → 748.581 ms（-1.0%），wall
+    901.995 → 894.043 ms（-0.9%），prompt_ms 中位 +0.03%（噪声）；
+  - prompt=200：`predicted_ms` 中位 732.960 → 726.655 ms（-0.9%），wall
+    810.776 → 804.842 ms（-0.7%），prompt_ms 中位 -0.12%（噪声）。
+  两次 decode `predicted_ms` 均下降且所有 candidate reps 低于所有 base reps；
+  默认 contiguous 路径未改。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -586,12 +623,13 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     async/prefetch；
   - shallow grouped paged decode（`attention_paged_batch` / `attention_paged_kernel`
     `q_len=1`）尚未做 shared-KV q-head grouping（contiguous batch 也未分组）；
-  - paged split kernel 与 combine 仍是两个 kernel（尚未像 contiguous shallow
-    `attention_split_combine_batch_kernel` 那样融合为 per-(seq,head) 单 kernel）；
-    prefill split 的 gate/f16 与 split decode 的 gate/q8 epilogue 均已融合；
-    `attention_core_batch_paged` 的 deep decode 已改为 grouped split/combine 各一次
-    launch（结果同 contiguous bitwise）；公开 writer API 也还没有 grouped multi-row
-    prefill 形态；
+  - paged split decode 的 shallow ungrouped（max_splits <= 8 && HeadsPerWarp == 1）
+    已融合为 per-(seq,head) 单 kernel（register-resident partial + `paged_combine_final`
+    + 可选 gate/q8，结果同 two-kernel/contiguous bitwise）；更深 splits 或 grouped
+    batch 仍是 split+combine 两 kernel；prefill split 的 gate/f16 与 split decode 的
+    gate/q8 epilogue 均已融合；`attention_core_batch_paged` 的 deep decode 已改为
+    grouped split/combine 各一次 launch（结果同 contiguous bitwise）；公开 writer
+    API 也还没有 grouped multi-row prefill 形态；
   - next-key double-buffer prefetch 已在 paged prefill paired kernel 尝试：引入
     current/next K/V 寄存器后实测 2048/chunk128 +2.2%、4096/chunk512 +1.0% 回退，
     已 revert 不保留；interior/predicate-free 快路径已完成（见下文 2026-12-23
