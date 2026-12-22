@@ -8,6 +8,52 @@ Status: analysis
 
 指标与假设由实测确定，文献数字只用来提出假设，不用来否定方向。
 
+## 当前状态固化（2026-12-22，main `4bf52f5`）
+
+本节是当前进度、已验收结论和后续集成约束的单一入口；下方 M0/M1 等记录保留按时间演进的
+原始测量，若与本节冲突以本节为准。
+
+- **代码基线**：`worktree-pokemon` 的 31 个 commit 已合入 main
+  （`a4e570a..361ee5d`）；合并后的小时轮次完成了 `paged_radix` 底层 13 个 commit
+  （`361ee5d..4bf52f5`，含 host radix 元数据、CUDA paged 算子与模型侧状态/迁移/动态
+  block table/split-KV）。当前默认 backend 仍是 `contiguous_snapshot`（B），server 仍拒绝
+  `backend: paged_radix`；所有新机制由 `kv-cache-config.v1` 开关控制，默认保持原行为。
+- **已落地、已验收的机制（有基线数据，不要在未改动对应代码时重复测量；证据分别保存在
+  `var/perf/kv-regression/summary.json` 与 `var/perf/kv-paged-*`）**：
+
+| 机制 | 代表性场景 / 证据 | 已测得效果 |
+|---|---|---|
+| 基础 `PrefillCache` | `session_replay.py` 512-token 共享前缀，cache off / on | 均值约 1.43–1.45 s → 0.45 s（约 -68%） |
+| `shared_prefix_snapshot` | `session_replay.py` 2048 prefix，4 session × 4 轮 | 1.164/1.179 s → 0.705/0.707 s（-39–40%）；后两个 session 首轮 3.97 s → 0.25 s |
+| `kv_tier: host_offload` | `session_replay.py` 6×4，2048 prefix，device 预算 4096 token | 4.386 s → 1.465 s（-67%）；冷启动 pin 约 160–235 ms/条，稳态降级 2–3 ms、搬回 6–16 ms |
+| `cache_generated_tokens` | prompt 1024 + 48 generated，下一轮重复 | prompt 132 ms 对 reference 2021 ms；等长重复 101 ms 对 1923 ms，tokens 一致 |
+| `pending_dedup` + 按需 checkpoint | 2048 共享前缀后分叉的两个请求 | 总 forward token 4224 → 2176（-48%）；等待者 `cache_n=2048` |
+| `persist` + `persist_path` | 2 条目 561 MiB，停机/重启 | save 742 ms，restore 406 ms；恢复后命中 8 ms 对 reference 1777 ms；损坏文件忽略 |
+| `prefix_checkpoint_tokens=256` | 512 prefix replay cache-on | 0.271 s → 0.096 s（约 -65%）；`cache_n=512`，tokens 一致 |
+| `schedule_policy: lpm` / `semantic_pin` | `lpm_order.py` / `mechanism_checks.py` | LPM 命中优先顺序正确；pin on `cache_n=1024` 对 pin off 0 |
+| AgentX trace 模拟 | `trace_sim.py`，69,162 请求，device 7,000 + host 16,384 blocks | 4 并发重算 19.2% → 4.0%（上界 3.7%），预估 677 → 141 小时（-79%） |
+
+- **paged_radix 当前状态**：host 侧 `PagedRadixCache`/`BlockManager` refcount/reclaim/adopt
+  seam、CUDA paged attention/writer/gather/copy/split-KV、`DevicePagedKvPool`、
+  `full_attention_block_paged`、paged `DeviceModel` serial/grouped decode、MTP/speculative/
+  snapshot、clone/offload/reload、动态 `update_paged_kv_table` 均已实现并通过单测/GPU 对拍
+  （最终真实 27B 模型完整 ctest 57/57；每切片 3 次交替 A/B 默认路径无 regression）。
+  **尚未接入 server**，因此目前没有生产 serving 的 paged_radix 性能收益；GDN 48 层
+  recurrent state 在跨 session prefix 共享时的处理（checkpoint/replay）仍是 docs/26 OPEN，
+  也是 serving 接线的先决设计问题。
+- **尚未实现/未验证**：`kv_tier` 量化阶梯（fp16/int4）、`approx_reuse` 及 M3 go/no-go、
+  `idle_prefetch`/`async_offload`；paged 侧 grouped split-KV、GQA head grouping、
+  fused split+gate、mixed paged/contiguous batch、mixed-representation clone、
+  grouped multi-row prefill。
+- **后续集成约定（配置 / Redis 等外部组件）**：新组件必须继续以
+  `kv-cache-config.v1` 开关默认关闭接入，不得改变默认 `contiguous_snapshot` 路径；先跑
+  对应 feature-on parity（`server_parity.py`、`offload_parity.py`、`persist_parity.py`、
+  `generated_cache_parity.py`、`mechanism_checks.py`、`lpm_order.py`、
+  `prefix_checkpoint_parity.py` 等）和最少的 3 次交替 A/B（batch c8、session replay、
+  engine smoke，对当前 baseline `4bf52f5`），确认正确性且无 regression 后再逐步启用；
+  只有相关代码路径改动时才需要重测本表既有基线，并在 `docs/design/25` 状态表与本节同步
+  结果和未完成项。
+
 ## 1. 现状 gap（基于代码读取，commit `5aaae9e`）
 
 | 能力 | 现状 | 证据 | Gap |
@@ -138,14 +184,13 @@ Status: analysis
   - 限制：同步降级与搬回都在请求路径上；`/stats` 未暴露 host tier 计数（`test_http.cpp` 与 Prometheus 对照脚本钉死了现有格式，改动牵连面大），目前只在 server 退出时往 stderr 打一行汇总；device 预算与 host 预算都按 token 计，不是字节。
 
 **M2：KV 持久化（覆盖关机场景）**
-- 会话 KV 与 GDN state 落盘，重启后恢复。
-- 测恢复时间，与重新 prefill 对比，确定落盘的阈值（哪些会话值得落盘）。
+- 状态：`persist` + `persist_path` 已实现并通过 `persist_parity.py`（见上方当前状态固化表）。
 
-**M3：近似复用的 go/no-go 实验**
+**M3：近似复用的 go/no-go 实验（待做）**
 - 同模型跨会话共享前缀的近似复用：验证误差对输出质量的影响。
 - 跨模型映射作为后续项，先测同 family 的线性映射。
 
-**M4：按实测结果决定是否做分辨率阶梯（fp16 / int4）和会话树的 pending / pin**
+**M4：按实测结果决定是否做分辨率阶梯（fp16 / int4）和会话树的 pending / pin（待做）**
 - 只有 M0–M3 的数字显示这些机制有收益时才进入实现。
 
 ## OPEN

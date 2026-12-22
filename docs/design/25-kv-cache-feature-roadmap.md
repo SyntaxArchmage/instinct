@@ -20,7 +20,7 @@
 | 按需 checkpoint（dedup 的前提） | 无直接对应 | `pending_dedup` 内部使用 | 已做 |
 | prefill chunk 大小 | `--chunked-prefill-size` | `prefill_chunk`（0 沿用 `--prefill-chunk`） | 已做，作为可研究的开关 |
 | 存储层 | HiCache L3 | `persist` + `persist_path` | 已做 |
-| 分页 KV pool、零拷贝共享、`lock_ref` | token pool + radix | `backend: paged_radix`（24 的 A） | 进行中：host 侧 `PagedRadixCache` 元数据与 pin-aware/adopt/reclaim seam、paged attention/writer/grouped decode、`DevicePagedKvPool` 与单层 `full_attention_block_paged` 原型、paged `DeviceModel` 串行/grouped decode、MTP/speculative/snapshot、clone/offload/reload、动态 block table 更新（均未接入 server，docs/26），serving 接线与 GQA/fused split 优化待做 |
+| 分页 KV pool、零拷贝共享、`lock_ref` | token pool + radix | `backend: paged_radix`（24 的 A） | 底层组件已完成并 GPU 对拍：`PagedRadixCache` 元数据与 pin-aware/adopt/reclaim seam、paged attention/writer/gather/copy/split-KV、`DevicePagedKvPool`、`full_attention_block_paged`、paged `DeviceModel` 串行/grouped decode/MTP/speculative/snapshot/clone/offload/reload、动态 block table；**未接入 server**（server 仍拒绝），GDN recurrent state 复用与 serving 接线待做；GQA/fused split 优化待做（详见 docs/26） |
 
 **B 组：personal agent 特化**
 
@@ -47,10 +47,54 @@
 - **按当前数字砍机制**：开发者明确否决（见 memory `parity-first-then-workload-opt`）。
 - **先做特化再补对等**：没有对等基线，消融与对比都不可信。
 
+## 当前验收基线（2026-12-22，main `4bf52f5`）
+
+本节固化“哪些已经验证过、哪些还没做”，避免后续集成重复测试已经锁定的基线；详细测量
+记录与场景见 docs/22，paged_radix 的分阶段细节见 docs/26。
+
+- **默认路径**：仍然是 B（`contiguous_snapshot` + `PrefillCache`）。`kv-cache-config.v1`
+  的所有机制默认关闭（`prefill_chunk` 未配置时沿用 `--prefill-chunk`）；`backend:
+  paged_radix` 仍被 server 拒绝。合并后每个切片的 3 次交替 A/B（batch c8 cache-off、
+  `session_replay.py` cache-off/on、engine smoke）均无 regression；`var/perf/kv-regression/
+  summary.json` 保存了 base 与 s1–s8 分段数据。
+- **已验收的 B 组机制及效果**：
+  - 基础 `PrefillCache`：512-token replay 约 1.43–1.45 s → 0.45 s（-68%）。
+  - `shared_prefix_snapshot`：2048-prefix 4×4 replay 约 1.17 s → 0.71 s（-39–40%）。
+  - `cache_generated_tokens`：prompt+48 generated 的下一轮 cache 命中 132 ms 对 2021 ms；
+    等长重复 101 ms 对 1923 ms，tokens 一致。
+  - `kv_tier: host_offload`：6×4 replay（2048 prefix，device 4096 token）4.386 s →
+    1.465 s（-67%）；冷启动 pin 160–235 ms/条、稳态 2–3 ms / 搬回 6–16 ms。
+  - `persist`：2 条目 561 MiB，save 742 ms / restore 406 ms，命中 8 ms 对 1777 ms。
+  - `pending_dedup` + 按需 checkpoint：分叉请求总 forward token 4224 → 2176（-48%）。
+  - `semantic_pin` / `schedule_policy: lpm`：`mechanism_checks.py` / `lpm_order.py` 通过。
+  - `prefix_checkpoint_tokens=256`：512-prefix replay 0.271 s → 0.096 s（约 -65%）。
+  - AgentX `trace_sim.py`：4 并发 device+host 重算 19.2% → 4.0%，预估 677 → 141 小时。
+- **已验收的 paged_radix 底层组件（尚未产生 serving 收益）**：
+  - host 侧 `PagedRadixCache`、pin-aware eviction / `reclaim`、`BlockTable::adopt_prefix` /
+    `take_into`；
+  - CUDA `attention_paged` / `attention_paged_batch` / `attention_paged_split` / writer /
+    gather / paged copy；
+  - `DevicePagedKvPool`、`full_attention_block_paged`、paged `DeviceModel` serial/grouped
+    decode、MTP/speculative/snapshot/clone/offload/reload、`update_paged_kv_table`；
+  - 真实 27B 模型完整 ctest 57/57，模型 logits 对拍 prefill `max_abs 0.164`、decode
+    `max_abs 0.106`，各切片 3 次交替 A/B 默认路径无 regression。
+- **尚未实现/待接线（不要在未改动代码时重复测旧基线）**：server 的 `backend:
+  paged_radix` 接线与 GDN recurrent state 跨 session 复用设计；paged grouped split-KV、
+  GQA head grouping、fused split+gate、mixed paged/contiguous batch、mixed-representation
+  clone、grouped multi-row prefill；`kv_tier` 量化（fp16/int4）、`approx_reuse` / M3
+  go/no-go、`idle_prefetch` / `async_offload`。
+- **下一步集成约定（config / Redis 等外部组件）**：继续用 `kv-cache-config.v1` 开关、
+  默认关闭，先接入配置与外部组件适配层并保持默认 behavior 与 B 路径不变；每次启用前先
+  跑对应 feature-on parity 脚本（`server_parity.py`、`offload_parity.py`、
+  `persist_parity.py`、`generated_cache_parity.py`、`mechanism_checks.py`、`lpm_order.py`、
+  `prefix_checkpoint_parity.py`）以及相对 `4bf52f5`（或包含该基线的当前 HEAD）的 3 次
+  交替 A/B；只有无 regression 且有明确收益时才逐步打开开关并更新 docs/22、docs/25、
+  docs/26 的状态与测量记录。
+
 ## OPEN
 
 - `prefill_chunk` 对 personal agent 是否有更合适的取值，留待后面研究，目前只做成开关并记录在配置里。两个待验证的假设：(1) 冷启动的大 prefill 与命中后的短后缀适合不同的 chunk，可按场景自适应；(2) 让缓存条目边界与 chunk 网格对齐，命中后的计算可能与不开缓存时逐位一致。背景：engine 的 prefill 数值依赖 chunk 切分（同一 prompt、不开缓存，chunk 128 与 96 使同一对候选 token 的 logprob 偏移约 0.3 nats，排序翻转），缓存命中会改变后缀的切分。该测量用的是接近随机 token 的合成上下文，自然文本下的幅度未测。
 - SGLang 对比的 workload 与方法（同一模型、同一语料、哪些指标）。
 - `prefix_checkpoint_tokens`（周期性 checkpoint）不在与 SGLang 对等的范围内：SGLang 对 hybrid 模型只在有状态的节点复用，周期性 checkpoint 是 vLLM 的做法。路线表里先前把它列为对等项是归类错误；当前只有按需 checkpoint（`pending_dedup` 与共享前缀快照）。
 - `prefix_checkpoint_tokens` 的默认粒度与每个 checkpoint 的 GDN state 开销（约 159 MB）如何计入预算；当前只在 interleaved driver 生效，周期 checkpoint 与普通条目共享 token/entry 预算（大 prompt 的完整条目可能挤掉较早 checkpoint），非 `prefill_chunk` 对齐的 interval 会改变 chunk split（数值偏差见上）。
-- 实现验证（2026-12-21，commit `77621fe`，默认 off）：`prefix_checkpoint_parity.py` 通过（tokens 一致，cache_n=512，cached prompt 34 ms 对 reference 178 ms）；512 前缀 `session_replay.py`（idle 0.25）cache-on mean 默认 0.271 s，`prefix_checkpoint_tokens=256` 为 0.096 s（约 -65%）；默认路径 3 次交替 A/B 无 regression（batch c8 -0.4%，session replay +0.3%，engine smoke 在噪声内）。
+- 外部配置 / Redis 等缓存组件的集成接口、数据格式与预算尚未定义（下一步集成工作）。
