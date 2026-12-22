@@ -48,7 +48,8 @@ Status: analysis
   bitwise 一致；`server_parity.py --kv-cache-config`（cache/prefix/score/interleaving/
   mixed）通过，真实 27B 模型完整 ctest 通过。
   paged prefill 的 unsplit/split kernel 已加入 2-row tile + GQA `HeadsPerWarp`
-  配对（27B chunk128 split -9.7%、chunk512 unsplit -3.7%，同 contiguous bitwise）；
+  配对（27B chunk128 split -9.7%、chunk512 unsplit -3.7%，同 contiguous bitwise）与
+  interior/predicate-free key walk（p2048/chunk128 -0.5%、p4096/chunk512 -0.8%）；
   paged split decode 也加入 GQA head grouping（4096 depth decode -2.3%）并并行化
   split combine（2048 depth decode -4.3%）；grouped paged split/combine batch 把
   多序列 deep decode 改为每层一次 split+combine（4 并发 decode wall -2.05%、

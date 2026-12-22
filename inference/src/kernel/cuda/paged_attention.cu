@@ -81,10 +81,62 @@ __device__ __forceinline__ void paged_warp_sum_pair(float& row0, float& row1) {
     row1 = upper ? sum : other;
 }
 
+// One key's online-softmax step for a query tile of up to two rows and
+// HeadsPerWarp adjacent q-heads sharing one kv_head. `Interior` is the full
+// two-row tile's predicate-free form: key <= base_keys, so both rows are
+// causal-valid and no row or key bound is checked. Every state keeps the
+// contiguous path's dot, warp reduction and softmax_update order, so the
+// interior loop is bitwise with the guarded loop it replaces.
+template <int Values, int HeadsPerWarp, bool Ftz, bool Interior>
+__device__ __forceinline__ void paged_prefill_key(
+    const float (&q_values)[HeadsPerWarp][2][Values],
+    const float (&k_values)[Values], const float (&v_values)[Values],
+    int key, int base_keys, int rows,
+    float (&acc)[HeadsPerWarp][2][Values],
+    float (&running_max)[HeadsPerWarp][2],
+    float (&running_sum)[HeadsPerWarp][2]) {
+    float scores[HeadsPerWarp][2];
+#pragma unroll
+    for (int hh = 0; hh < HeadsPerWarp; ++hh) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            scores[hh][r] = 0.0f;
+            if constexpr (!Interior) {
+                if (r >= rows) continue;
+            }
+#pragma unroll
+            for (int i = 0; i < Values; ++i) {
+                scores[hh][r] += q_values[hh][r][i] * k_values[i];
+            }
+        }
+    }
+#pragma unroll
+    for (int hh = 0; hh < HeadsPerWarp; ++hh) {
+        paged_warp_sum_pair(scores[hh][0], scores[hh][1]);
+    }
+#pragma unroll
+    for (int hh = 0; hh < HeadsPerWarp; ++hh) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            if constexpr (!Interior) {
+                if (r >= rows || key > base_keys + r) continue;
+            }
+            softmax_update<Values, Ftz>(
+                scores[hh][r], v_values, acc[hh][r], running_max[hh][r],
+                running_sum[hh][r]);
+        }
+    }
+}
+
 // Online softmax over paged keys [begin, end) for a query tile of up to two
 // rows and HeadsPerWarp adjacent q-heads sharing one kv_head. K/V are loaded
 // once per key and reused by every state; each state keeps the exact per-row
 // key order, dot product and softmax_update of the contiguous prefill path.
+// Full two-row tiles peel each block's interior slots (key <= base_keys, valid
+// for both rows) into the predicate-free body, leaving the causal tail to the
+// guarded body; the slots cover disjoint ascending ranges within one block
+// walk, so key order and every arithmetic step stay unchanged. Partial one-row
+// tiles stay on the guarded body.
 template <int Values, int HeadsPerWarp, bool Wide, bool Ftz>
 __device__ __forceinline__ void paged_prefill_range(
     const float (&q_values)[HeadsPerWarp][2][Values],
@@ -94,8 +146,9 @@ __device__ __forceinline__ void paged_prefill_range(
     float (&acc)[HeadsPerWarp][2][Values],
     float (&running_max)[HeadsPerWarp][2],
     float (&running_sum)[HeadsPerWarp][2]) {
-    constexpr int kHeadDim = Values * 32;
     if (begin >= end) return;
+    constexpr int kHeadDim = Values * 32;
+    const int lane = threadIdx.x & 31;
     const std::size_t kv_stride =
         static_cast<std::size_t>(kv_heads) * kHeadDim;
     const int first_block = begin / block_tokens;
@@ -110,45 +163,39 @@ __device__ __forceinline__ void paged_prefill_range(
         const std::size_t base =
             (static_cast<std::size_t>(physical) * block_tokens) * kv_stride +
             static_cast<std::size_t>(kv_head) * kHeadDim;
-        for (int slot = first_slot; slot <= last_slot; ++slot) {
+        int guarded_slot = first_slot;
+        if (rows == 2) {
+            const int interior_last =
+                min(last_slot, base_keys - block_start);
+            if (interior_last >= first_slot) {
+                for (int slot = first_slot; slot <= interior_last; ++slot) {
+                    const int key = block_start + slot;
+                    const std::size_t offset =
+                        base + static_cast<std::size_t>(slot) * kv_stride;
+                    float k_values[Values];
+                    float v_values[Values];
+                    paged_load_span<Values, Wide>(k_pool, lane, offset,
+                                                  k_values);
+                    paged_load_span<Values, Wide>(v_pool, lane, offset,
+                                                  v_values);
+                    paged_prefill_key<Values, HeadsPerWarp, Ftz, true>(
+                        q_values, k_values, v_values, key, base_keys, rows, acc,
+                        running_max, running_sum);
+                }
+                guarded_slot = interior_last + 1;
+            }
+        }
+        for (int slot = guarded_slot; slot <= last_slot; ++slot) {
             const int key = block_start + slot;
             const std::size_t offset =
                 base + static_cast<std::size_t>(slot) * kv_stride;
             float k_values[Values];
             float v_values[Values];
-            paged_load_span<Values, Wide>(k_pool, threadIdx.x & 31, offset,
-                                           k_values);
-            paged_load_span<Values, Wide>(v_pool, threadIdx.x & 31, offset,
-                                           v_values);
-            float scores[HeadsPerWarp][2];
-#pragma unroll
-            for (int hh = 0; hh < HeadsPerWarp; ++hh) {
-                scores[hh][0] = 0.0f;
-                scores[hh][1] = 0.0f;
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    if (r >= rows) continue;
-#pragma unroll
-                    for (int i = 0; i < Values; ++i) {
-                        scores[hh][r] += q_values[hh][r][i] * k_values[i];
-                    }
-                }
-            }
-#pragma unroll
-            for (int hh = 0; hh < HeadsPerWarp; ++hh) {
-                paged_warp_sum_pair(scores[hh][0], scores[hh][1]);
-            }
-#pragma unroll
-            for (int hh = 0; hh < HeadsPerWarp; ++hh) {
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    if (r < rows && key <= base_keys + r) {
-                        softmax_update<Values, Ftz>(
-                            scores[hh][r], v_values, acc[hh][r],
-                            running_max[hh][r], running_sum[hh][r]);
-                    }
-                }
-            }
+            paged_load_span<Values, Wide>(k_pool, lane, offset, k_values);
+            paged_load_span<Values, Wide>(v_pool, lane, offset, v_values);
+            paged_prefill_key<Values, HeadsPerWarp, Ftz, false>(
+                q_values, k_values, v_values, key, base_keys, rows, acc,
+                running_max, running_sum);
         }
     }
 }

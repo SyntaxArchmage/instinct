@@ -540,6 +540,31 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   （-0.36%，噪声内；主要收益是每层少一次 gate launch，计算仍占主导）。默认
   contiguous 路径未改。
 
+## 验证结果（2026-12-23，paged prefill interior/predicate-free key walk）
+
+- `paged_prefill_range` 保留单次 logical-block walk，在每个 block 内把 full two-row
+  tile 的 interior slots（`key <= base_keys`，两行都 causal-valid）交给
+  `paged_prefill_key<..., Interior=true>`；该 key body 编译期去掉 `r < rows` 与
+  `key <= base_keys + r` predicate，仍按原顺序执行同一 dot、`paged_warp_sum_pair` 和
+  `softmax_update`。causal tail 与 partial one-row tile 走 guarded body；两个 slot 段
+  互不相交且按 key 升序覆盖原范围，因此结果 bitwise 不变。
+- 简化：4 个 review agents 后把两段独立 block walk 合并为单次 block walk（避免 tail
+  block 重复读 `block_table` 与除法），用 `if constexpr (!Interior)` 共享 key body
+  源码，去掉重复 empty-range guard，并复用已有 27B paired case 的 exact 断言；跳过
+  把 key step 抽到共享 header（会改默认 contiguous kernel，保留本轮 A/B 稳定）与
+  tail row-1 专用 body（unsplit tail 每 tile 仅 1 个 key，收益不足以增加代码/寄存器）。
+- 正确性：`kernel.cuda_paged_attention` 新增 paired prefill 27B shape（96/96）与
+  odd partial-tile（97/120，含 full two-row interior + 单行 tail tile）bitwise exact
+  对拍；既有 prefill split exact（含 odd q_len）与 `models.cuda_real_model` 的
+  contiguous bitwise parity 通过；真实 27B 模型完整 ctest 57/57 通过（serial，
+  203.69 s）；paged `server_parity.py --prompt-tokens 512` 通过。
+- 性能（与 `9ee7bda`，paged config，GPU 0 上 3 次交替 A/B，tokens 一致）：
+  - prompt=2048, prefill_chunk=128（prefill split 路径）：`prompt_ms` 中位
+    657.714 → 654.653 ms（-0.5%）；
+  - prompt=4096, prefill_chunk=512（unsplit paired 路径）：`prompt_ms` 中位
+    7609.042 → 7549.986 ms（-0.8%）。
+  两 workload 均无 regression；默认 contiguous 路径未改。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -553,10 +578,12 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   addressing 抽成 `attention_core` 的统一 seam，后续接线需要决定合并 funnel 还是保留
   并行路径。
 - paged attention 性能 follow-up（lossless common opt 剩余的已识别方向）：
-  - paged prefill unsplit/split 已有 Rows=2 + GQA HeadsPerWarp 配对，split-KV decode
-    已有 GQA grouping 与 occupancy gate，split combine 已并行化；仍缺 prefill key walk
-    的 next-key double-buffer/register prefetch 与 interior/predicate-free 快路径，
-    split decode key walk 也无 async/prefetch；
+  - paged prefill unsplit/split 已有 Rows=2 + GQA HeadsPerWarp 配对与
+    interior/predicate-free 快路径（full two-row tile 的 key <= base_keys 段走无
+    row/causal predicate 的 key body，causal tail 仍走 guarded body，单次 block walk），
+    split-KV decode 已有 GQA grouping 与 occupancy gate，split combine 已并行化；
+    仍缺 prefill/split decode key walk 的 next-key double-buffer/register prefetch 或
+    async/prefetch；
   - shallow grouped paged decode（`attention_paged_batch` / `attention_paged_kernel`
     `q_len=1`）尚未做 shared-KV q-head grouping（contiguous batch 也未分组）；
   - paged split kernel 与 combine 仍是两个 kernel（尚未像 contiguous shallow
@@ -567,7 +594,8 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     prefill 形态；
   - next-key double-buffer prefetch 已在 paged prefill paired kernel 尝试：引入
     current/next K/V 寄存器后实测 2048/chunk128 +2.2%、4096/chunk512 +1.0% 回退，
-    已 revert 不保留；interior/predicate-free 快路径仍未做。
+    已 revert 不保留；interior/predicate-free 快路径已完成（见下文 2026-12-23
+    validation）。
 - `DevicePagedKvPool` 与 paged serial `DeviceModel::forward`/`decode`、homogeneous paged
   grouped decode、paged MTP/speculative/snapshot、clone/offload/reload 与
   `update_paged_kv_table` 已接线；`PagedDeviceModel` wrapper 已接入 server，且

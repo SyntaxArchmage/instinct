@@ -66,7 +66,7 @@ void expect_contiguous_parity(const float* q_device,
                               const std::vector<float>& v_logical, int q_len,
                               int kv_len, int heads, int kv_heads, int head_dim,
                               const std::vector<float>& actual,
-                              const char* name) {
+                              const char* name, bool exact = false) {
     const std::size_t q_bytes = q.size() * sizeof(float);
     const std::size_t k_bytes = k_logical.size() * sizeof(float);
     DeviceBuffer ck;
@@ -83,7 +83,11 @@ void expect_contiguous_parity(const float* q_device,
               kv_heads, head_dim, static_cast<float*>(cout.data())) == Status::Ok);
     std::vector<float> expected(q.size());
     CHECK(cout.download(expected.data(), q_bytes));
-    instinct::test::expect_close(actual, expected, name, 1e-4, 1e-4);
+    if (exact) {
+        instinct::test::expect_close(actual, expected, name, 0.0f, 0.0f);
+    } else {
+        instinct::test::expect_close(actual, expected, name, 1e-4, 1e-4);
+    }
 }
 
 void run_paged_case(const std::vector<float>& q, int q_len, int kv_len,
@@ -92,7 +96,8 @@ void run_paged_case(const std::vector<float>& q, int q_len, int kv_len,
                     const std::vector<float>& k_logical,
                     const std::vector<float>& v_logical,
                     const std::vector<float>& pool_k,
-                    const std::vector<float>& pool_v, const char* name) {
+                    const std::vector<float>& pool_v, const char* name,
+                    bool exact = false) {
     DeviceBuffer dq;
     DeviceBuffer dk;
     DeviceBuffer dv;
@@ -124,7 +129,7 @@ void run_paged_case(const std::vector<float>& q, int q_len, int kv_len,
     // through the regular attention kernel must produce the same row.
     expect_contiguous_parity(static_cast<const float*>(dq.data()), q,
                              k_logical, v_logical, q_len, kv_len, heads,
-                             kv_heads, head_dim, actual, name);
+                             kv_heads, head_dim, actual, name, exact);
 }
 
 void run_grouped_paged_case(const std::vector<std::vector<float>>& qs,
@@ -182,7 +187,7 @@ void run_grouped_paged_case(const std::vector<std::vector<float>>& qs,
 
 void check_case(int q_len, int kv_len, int heads, int kv_heads, int head_dim,
                 int block_tokens, const std::vector<int>& table, int seed,
-                const char* name) {
+                const char* name, bool exact = false) {
     const std::size_t row = static_cast<std::size_t>(kv_heads) * head_dim;
     const std::vector<float> q = instinct::test::pattern(
         static_cast<std::size_t>(q_len) * heads * head_dim, 5, seed, 13);
@@ -199,7 +204,7 @@ void check_case(int q_len, int kv_len, int heads, int kv_heads, int head_dim,
     std::vector<float> pool_v(pool_values, -50.0f);
     fill_pool(pool_k, pool_v, block_tokens, row, k, v, kv_len, table);
     run_paged_case(q, q_len, kv_len, heads, kv_heads, head_dim, block_tokens,
-                   table, k, v, pool_k, pool_v, name);
+                   table, k, v, pool_k, pool_v, name, exact);
 }
 
 void check_decode_and_prefill() {
@@ -220,7 +225,13 @@ void check_decode_and_prefill() {
         paired_table.push_back((block * 7 + 5) % 31);
     }
     check_case(96, 96, 24, 4, 256, 4, paired_table, 9,
-               "paged paired prefill 27B shape");
+               "paged paired prefill 27B shape exact", true);
+    std::vector<int> odd_table;
+    for (int block = 0; block < 31; ++block) {
+        odd_table.push_back((block * 5 + 2) % 32);
+    }
+    check_case(97, 120, 24, 4, 64, 4, odd_table, 11,
+               "paged paired prefill odd partial tile exact", true);
 }
 
 void expect_written_rows(const std::vector<float>& k,
