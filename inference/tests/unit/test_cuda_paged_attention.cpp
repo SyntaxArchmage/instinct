@@ -732,6 +732,10 @@ void check_paged_split() {
                    "paged split exact deep", true);
     run_split_case(129, 24, 4, 256, 4, 64, long_table, 108,
                    "paged split exact deep 27B shape", true);
+    run_split_case(129, 24, 4, 256, 4, 128, long_table, 109,
+                   "paged split exact triple deep 27B shape", true);
+    run_split_case(129, 16, 4, 256, 4, 128, long_table, 110,
+                   "paged split exact pair deep", true);
 
     std::vector<int> prefill_table;
     for (int block = 0; block < 80; ++block) {

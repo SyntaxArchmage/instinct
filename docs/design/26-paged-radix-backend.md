@@ -444,6 +444,28 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   GPU 0 上 3 次交替 A/B，tokens 一致）：`predicted_ms` 中位 753.87 ms → 721.63 ms
   （-4.28%）；默认 contiguous 路径代码未改。
 
+## 验证结果（2026-12-22，paged split decode GQA head grouping）
+
+- `attention_paged_split` 新增 `paged_attention_split_range<Values, HeadsPerWarp>` /
+  `attention_paged_split_kernel<Values, HeadsPerWarp>`：一个 warp 处理一
+  `HeadsPerWarp` 个相邻 q-head（共用同一 kv_head）与一个 split，K/V 每 key 只 load
+  一次；per-head dot、`warp_sum`、`softmax_update` 顺序与 contiguous
+  `attend_split_heads` 一致，partial layout 与 combine 不变。组大小复用
+  `attention_split_heads_per_warp`，但增加 occupancy gate
+  `grouped_warps >= 1024`（2048-token depth 的 pair 768 warps 实测无收益略慢，故
+  回退 hpw=1；4096-token depth 的 triple 1024 warps 保留）；每 block 3 warps（与
+  contiguous split 一致，1024-warp triple grid 在 114 SM 上均匀分 3 block/SM）；
+  `HeadsPerWarp >= 2` 用 `paged_warp_sum_pair` 归约前两组 head，结果与逐 head
+  `warp_sum` 逐位一致。
+- 正确性：`kernel.cuda_paged_attention` 新增/复用 27B shape 的 split exact 对拍
+  （splits=64 pair、splits=128 triple、splits=128 ratio-4 pair）；真实 27B 模型 ctest
+  57/57 通过（serial，202.58 s）；paged `server_parity.py --prompt-tokens 512`
+  全量 pass。
+- 性能（与 `7825904`，paged config，cache hit 后 decode 64 tokens，GPU 0 上 3 次交替
+  A/B，tokens 一致）：2048-token depth `predicted_ms` +0.21%（噪声内、走 hpw=1）；
+  4096-token depth 中位 737.59 ms → 720.75 ms（-2.28%）。默认 contiguous 路径代码
+  未改。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -456,15 +478,19 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   统一）；模型层 `full_attention_block_paged` 仍复制连续 block 的 pipeline 而非把 KV
   addressing 抽成 `attention_core` 的统一 seam，后续接线需要决定合并 funnel 还是保留
   并行路径。
-- paged attention 的 GQA 共享 K/V head 分组、cp.async/register prefetch 与 fused
-  split+gate/q8 尚未实现；grouped paged deep decode 已在 `attention_core_batch_paged`
-  中按 sequence 逐个调用 paged split/combine（结果同 contiguous bitwise），但尚无单次
-  launch 的 fused grouped split kernel；公开 writer API 也还没有 grouped multi-row
-  prefill 形态。性能 follow-up：paged prefill split 当前按 (row, head, split) 一 warp
-  且没有 Rows=2/HeadsPerWarp 配对；paged split combine 当前每 head 一个 warp 串行
-  quarter fold；paged prefill/decode split 的 gate 仍未融合；`PagedDeviceModel`
-  block table 每跨 block 增长一次（`update_paged_kv_table` 阻塞拷贝），后续可预留
-  horizon 或几何增长。
+- paged attention 性能 follow-up（lossless common opt 剩余的已识别方向）：
+  - paged prefill unsplit/split 已有 Rows=2 + GQA HeadsPerWarp 配对，split-KV decode
+    已有 GQA grouping 与 occupancy gate，split combine 已并行化；仍缺 prefill key walk
+    的 next-key double-buffer/register prefetch 与 interior/predicate-free 快路径，
+    split decode key walk 也无 async/prefetch；
+  - shallow grouped paged decode（`attention_paged_batch` / `attention_paged_kernel`
+    `q_len=1`）尚未做 shared-KV q-head grouping（contiguous batch 也未分组）；
+  - paged split kernel 与 combine、split 与 gate/q8/f16 epilogue 尚未融合为单 kernel；
+    `attention_core_batch_paged` 的 deep decode 仍按 sequence 逐个调用 paged
+    split/combine（结果同 contiguous bitwise），尚无单次 launch 的 fused grouped
+    split kernel；公开 writer API 也还没有 grouped multi-row prefill 形态；
+  - `PagedDeviceModel` block table 每跨 block 增长一次（`update_paged_kv_table` 阻塞
+    拷贝），后续可预留 horizon 或几何增长。
 - `DevicePagedKvPool` 与 paged serial `DeviceModel::forward`/`decode`、homogeneous paged
   grouped decode、paged MTP/speculative/snapshot、clone/offload/reload 与
   `update_paged_kv_table` 已接线；`PagedDeviceModel` wrapper 已接入 server，且
