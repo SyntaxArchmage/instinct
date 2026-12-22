@@ -796,7 +796,6 @@ kc::Status attention_core_batch_paged(
     }
     int grouped = 0;
     int deep = 0;
-    int max_splits = 0;
     const float* q_ptrs[kc::kBatchKernelMax];
     float* out_ptrs[kc::kBatchKernelMax];
     const int* group_tables[kc::kBatchKernelMax];
@@ -815,7 +814,6 @@ kc::Status attention_core_batch_paged(
                 static_cast<std::size_t>(index) * dims.q_dim;
             if (uses_split_decode(total)) {
                 const int splits = decode_splits(total);
-                if (splits > max_splits) max_splits = splits;
                 split_q[deep] = q + offset;
                 split_out[deep] = attn + offset;
                 split_tables[deep] = block_tables[index];
@@ -837,9 +835,9 @@ kc::Status attention_core_batch_paged(
         }
     }
     const int gate_stride = 2 * dims.key_length;
-    const bool fused_gate_q8 =
+    const bool gated_q8 =
         status == kc::Status::Ok && grouped == 0 && deep > 0 &&
-        max_splits <= 8 && attn_activation != nullptr &&
+        attn_activation != nullptr &&
         kc::sigmoid_mul_strided_q8_supported(batch * dims.heads,
                                              dims.key_length, gate_stride);
     if (status == kc::Status::Ok && grouped > 0) {
@@ -848,9 +846,8 @@ kc::Status attention_core_batch_paged(
             pool->block_tokens, grouped, dims.heads, dims.kv_heads,
             dims.key_length, out_ptrs);
     }
-    bool gated_fused = false;
     if (status == kc::Status::Ok && deep > 0) {
-        if (fused_gate_q8) {
+        if (gated_q8) {
             std::uint64_t generation = 0;
             status = kc::attention_paged_split_batch(
                 split_q, pool->k(layer), pool->v(layer), split_tables,
@@ -858,15 +855,11 @@ kc::Status attention_core_batch_paged(
                 dims.heads, dims.kv_heads, dims.key_length, split_partials,
                 split_out, split_gates, gate_stride, &generation);
             if (status == kc::Status::Ok) {
-                gated_fused = true;
                 attn_activation->seq = batch;
                 attn_activation->in_dim = dims.q_dim;
                 attn_activation->generation = generation;
-            } else if (status == kc::Status::Unsupported) {
-                status = kc::Status::Ok;
             }
-        }
-        if (status == kc::Status::Ok && !gated_fused) {
+        } else {
             status = kc::attention_paged_split_batch(
                 split_q, pool->k(layer), pool->v(layer), split_tables,
                 split_lens, split_counts, pool->block_tokens, deep,
@@ -874,7 +867,7 @@ kc::Status attention_core_batch_paged(
                 split_out);
         }
     }
-    if (status == kc::Status::Ok && !gated_fused) {
+    if (status == kc::Status::Ok && !gated_q8) {
         status = kc::sigmoid_mul_strided(
             attn, qg + dims.key_length, batch * dims.heads, dims.key_length,
             gate_stride, attn);

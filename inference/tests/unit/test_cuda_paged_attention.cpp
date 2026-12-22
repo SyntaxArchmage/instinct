@@ -1006,6 +1006,10 @@ void check_paged_split_batch() {
               {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
                {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
               {307, 308}, "paged split batch grouped gated", true);
+    run_batch(8, 2, 64, 4, {37, 37}, {37, 37},
+              {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+               {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
+              {309, 310}, "paged split batch deep gated", true);
     DeviceBuffer q;
     DeviceBuffer kp;
     DeviceBuffer vp;
@@ -1055,10 +1059,6 @@ void check_paged_split_batch() {
     CHECK(instinct::kernel::cuda::attention_paged_split_batch(
               q_ptrs, kpp, vpp, t_ptrs, lens, counts, 4, 1, 4, 2, 64, p_ptrs,
               o_ptrs, q_ptrs, 32, &generation) == Status::Error);
-    const int deep_counts[1] = {9};
-    CHECK(instinct::kernel::cuda::attention_paged_split_batch(
-              q_ptrs, kpp, vpp, t_ptrs, lens, deep_counts, 4, 1, 4, 2, 64,
-              p_ptrs, o_ptrs, q_ptrs, 64, &generation) == Status::Unsupported);
 }
 
 void check_paged_split() {

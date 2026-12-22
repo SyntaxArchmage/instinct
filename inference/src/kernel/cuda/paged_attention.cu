@@ -837,6 +837,12 @@ void launch_paged_combine_batch_impl(PagedSplitBatch batch, int batch_count,
                  batch, heads, gate_stride, q8, scales);
 }
 
+// Deeper split counts use the contiguous split path's 32-warp combine block
+// (one warp folds a chunk of splits in a 1024-thread block with a
+// 32 * head_dim quarter buffer); shallow splits keep the 8-warp combine/fused
+// block.
+constexpr int kPagedDeepCombineWarps = 32;
+
 template <int Values, bool Gated>
 void launch_paged_split_combine_batch_impl(
     PagedSplitBatch batch, int batch_count, const float* k_pool,
@@ -863,6 +869,19 @@ void launch_paged_split_combine_batch_impl(
 // run the fused block-per-(sequence, head) kernel; deeper or grouped batches
 // run the two-kernel split + combine pair. The block has kMaxWarps warps, so a
 // shallow split count maps one warp per split.
+template <int Values, int CombineWarps>
+void launch_paged_combine_tier(PagedSplitBatch batch, int batch_count,
+                               int heads, int gate_stride, int8_t* q8,
+                               float* scales) {
+    if (q8 != nullptr) {
+        launch_paged_combine_batch_impl<Values, CombineWarps, true>(
+            batch, batch_count, heads, gate_stride, q8, scales);
+    } else {
+        launch_paged_combine_batch_impl<Values, CombineWarps, false>(
+            batch, batch_count, heads, gate_stride, q8, scales);
+    }
+}
+
 template <int Values>
 void launch_paged_split_decode(
     PagedSplitBatch batch, int batch_count, int total_warps,
@@ -884,14 +903,11 @@ void launch_paged_split_decode(
     launch_paged_split_batch<Values>(batch, total_warps, k_pool, v_pool,
                                      block_tokens, heads, kv_heads,
                                      heads_per_warp);
-    if (q8 != nullptr) {
-        launch_paged_combine_batch_impl<Values, kMaxWarps, true>(
-            batch, batch_count, heads, gate_stride, q8, scales);
-    } else if (max_splits <= kMaxWarps) {
-        launch_paged_combine_batch_impl<Values, kMaxWarps, false>(
+    if (max_splits <= kMaxWarps) {
+        launch_paged_combine_tier<Values, kMaxWarps>(
             batch, batch_count, heads, gate_stride, q8, scales);
     } else {
-        launch_paged_combine_batch_impl<Values, 32, false>(
+        launch_paged_combine_tier<Values, kPagedDeepCombineWarps>(
             batch, batch_count, heads, gate_stride, q8, scales);
     }
 }
@@ -1549,8 +1565,6 @@ Status attention_paged_split_batch(
         }
         if (splits[index] > max_splits) max_splits = splits[index];
     }
-    // Gated combine shares the contiguous fused shallow path's split limit.
-    if (gated && max_splits > kMaxWarps) return Status::Unsupported;
     if (!pointer_aligned_16(k_pool) || !pointer_aligned_16(v_pool)) {
         return Status::Unsupported;
     }

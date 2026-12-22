@@ -604,7 +604,7 @@ void check_paged_contiguous_parity(
     }
 
     auto deep_pool =
-        DevicePagedKvPool::allocate(device_model.config(), 128, 16, &error);
+        DevicePagedKvPool::allocate(device_model.config(), 128, 17, &error);
     if (!deep_pool) throw std::runtime_error("parity deep pool: " + error);
 
     // Depth 97 decode takes the four-split rung (total 64..255).
@@ -688,8 +688,32 @@ void check_paged_contiguous_parity(
     CHECK(device_model.decode_batch_argmax(&argmax_token, 1, paged_one, &scratch,
                                            &paged_id, &error));
     CHECK(contiguous_id == paged_id);
+
+    // Depth 1025 batch decode takes the 64-split rung and exercises the gated
+    // q8 combine for deeper splits; its logits must match contiguous bitwise.
+    // The nine blocks are the ids left free in deep_pool above.
+    auto cdeep = device_model.new_state();
+    auto pdeep = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(
+        &pdeep, &*deep_pool, {3, 7, 10, 11, 12, 13, 14, 15, 16}));
+    std::vector<std::int32_t> prompt1024(1024);
+    for (int i = 0; i < 1024; ++i) prompt1024[i] = 9000 + i;
+    for (int begin = 0; begin < 1024; begin += 128) {
+        const std::int32_t* chunk = prompt1024.data() + begin;
+        CHECK(device_model.forward(chunk, 128, &cdeep, nullptr, &error));
+        CHECK(device_model.forward(chunk, 128, &pdeep, nullptr, &error));
+    }
+    DeviceModelState* cdeep_states[1] = {&cdeep};
+    DeviceModelState* pdeep_states[1] = {&pdeep};
+    const std::int32_t deep_token[1] = {42};
+    CHECK(device_model.decode_batch(deep_token, 1, cdeep_states, &scratch,
+                                    contiguous_logits.data(), &error));
+    CHECK(device_model.decode_batch(deep_token, 1, pdeep_states, &scratch,
+                                    paged_logits.data(), &error));
+    CHECK(contiguous_logits == paged_logits);
     std::printf("real CUDA paged parity: bitwise with contiguous "
-                "(short serial, split prefill, split serial/batch decode)\n");
+                "(short serial, split prefill, split serial/batch decode, "
+                "deep gated split batch decode)\n");
 }
 
 void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device_model,

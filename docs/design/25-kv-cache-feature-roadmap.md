@@ -85,8 +85,9 @@
     batch 一致），shallow ungrouped split+combine 已融合为单 kernel（prompt512 decode64
     `predicted_ms` -1.0%），split decode 的 paged KV key walk 已加 per-warp cp.async
     double-buffer staging（prompt512 decode64 -7.2%、prompt200 -6.1%、prompt1024
-    -1.9%）；paged block table 按 context capacity 预分配，decode 跨 block 增长不再
-    realloc/D2D copy；
+    -1.9%），deep split gated q8 epilogue 已支持任意 split 数（prompt1024/4096
+    decode64 `predicted_ms` -0.2%/-0.3%）；paged block table 按 context capacity
+    预分配，decode 跨 block 增长不再 realloc/D2D copy；
   - `DevicePagedKvPool`、`full_attention_block_paged`、paged `DeviceModel` serial/grouped
     decode（grouped deep decode 已用 grouped paged split/combine batch，结果同 contiguous
     bitwise；4 并发 deep decode wall -2.05%、predicted_ms 峰值 -11.7%）、

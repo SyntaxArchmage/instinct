@@ -57,11 +57,11 @@ Status attention_paged_split(const float* q, const float* k_pool,
 // follows the same multiple-of-32/at-most-256 bound as attention_paged.
 // Synchronous.
 // Optional gated q8 epilogue for the whole batch: `gates` and `generation`
-// must be supplied together (else Error). When supplied, every split count
-// must be <= 8 (else Unsupported, matching the contiguous fused path); the
-// combine multiplies by sigmoid gate, fills `out`, and writes the lane-major
-// q8 workspace bitwise with ungated split + sigmoid_mul_strided_q8, and
-// *generation is advanced on success. `gate_stride >= head_dim`.
+// must be supplied together (else Error). When supplied, the combine
+// multiplies by sigmoid gate, fills `out`, and writes the lane-major q8
+// workspace bitwise with ungated split + sigmoid_mul_strided_q8, and
+// *generation is advanced on success. `gate_stride >= head_dim`; there is no
+// split-count limit (shallow ungrouped batches still take the fused kernel).
 Status attention_paged_split_batch(
     const float* const* q, const float* k_pool, const float* v_pool,
     const int* const* block_tables, const int* kv_len, const int* splits,
