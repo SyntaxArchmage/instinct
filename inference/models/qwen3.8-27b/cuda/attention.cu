@@ -985,6 +985,13 @@ kc::Status full_attention_block_paged(
             k_new, v_new, pool->k(layer), pool->v(layer), block_table,
             pool->block_tokens, past, seq, dims.kv_dim);
     }
+    const int gate_stride = 2 * dims.key_length;
+    const bool fused_prefill_gate =
+        seq == kPrefillTile && prefill_splits > 0 &&
+        prefill_partials != nullptr &&
+        kc::sigmoid_mul_strided_f16_supported(seq * dims.heads,
+                                              dims.key_length, gate_stride);
+    void* tile_data = attn_workspace->tile.data();
     if (status == kc::Status::Ok) {
         status = split_decode
                      ? kc::attention_paged_split(
@@ -996,17 +1003,27 @@ kc::Status full_attention_block_paged(
                            q, pool->k(layer), pool->v(layer), block_table,
                            pool->block_tokens, seq, total, dims.heads,
                            dims.kv_heads, dims.key_length, prefill_splits,
-                           prefill_partials, attn)
+                           prefill_partials, attn,
+                           fused_prefill_gate ? qg + dims.key_length : nullptr,
+                           gate_stride,
+                           fused_prefill_gate ? tile_data : nullptr)
                      : kc::attention_paged(q, pool->k(layer), pool->v(layer),
                                            block_table, pool->block_tokens, seq,
                                            total, dims.heads, dims.kv_heads,
                                            dims.key_length, attn);
     }
-    kc::Q4Activation attn_activation;
-    kc::F16Activation attn_tile;
+    kc::Q4Activation attn_activation{};
+    kc::F16Activation attn_tile{};
     if (status == kc::Status::Ok) {
-        status = attention_gate_epilogue(attn_workspace, attn, qg, dims, seq,
-                                         &attn_activation, &attn_tile);
+        if (fused_prefill_gate) {
+            attn_tile.seq = seq;
+            attn_tile.in_dim = dims.q_dim;
+            attn_tile.data = tile_data;
+        } else {
+            status = attention_gate_epilogue(attn_workspace, attn, qg, dims,
+                                             seq, &attn_activation,
+                                             &attn_tile);
+        }
     }
     if (status == kc::Status::Ok) {
         status = attention_out(config, weights, attn, seq, x, out,

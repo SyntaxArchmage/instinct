@@ -47,11 +47,16 @@ Status attention_paged_split(const float* q, const float* k_pool,
 // (values [q_len, heads, splits, head_dim] then (max, sum) stats per
 // (row, head, split)). Split boundaries and the combine fold match the
 // contiguous prefill split path, so the result is bitwise with it. Synchronous.
+// Optional gated epilogue: when `gate` and `tile` are supplied, the combine
+// folds gate*attention into `out` and fills the row-major f16 tile bitwise
+// with the contiguous gated prefill combine (gate_stride >= head_dim; wide
+// head_dim % 128 == 0 requires 16-byte aligned gate and 4-byte aligned tile).
 Status attention_paged_prefill_split(
     const float* q, const float* k_pool, const float* v_pool,
     const int* block_table, int block_tokens, int q_len, int kv_len,
     int heads, int kv_heads, int head_dim, int splits, float* partials,
-    float* out);
+    float* out, const float* gate = nullptr, int gate_stride = 0,
+    void* tile = nullptr);
 
 // Grouped paged decode: q/out/block_table/kv_len index one sequence each
 // (host arrays of device pointers/values, all sharing one layer's k_pool /

@@ -641,7 +641,7 @@ void run_split_case(int kv_len, int heads, int kv_heads, int head_dim,
 void run_prefill_split_exact_case(
     int q_len, int kv_len, int heads, int kv_heads, int head_dim,
     int block_tokens, int splits, const std::vector<int>& table, int seed,
-    const char* name) {
+    const char* name, bool gated = false) {
     const std::size_t row = static_cast<std::size_t>(kv_heads) * head_dim;
     const std::vector<float> q = instinct::test::pattern(
         static_cast<std::size_t>(q_len) * heads * head_dim, 5, seed, 13);
@@ -664,18 +664,36 @@ void run_prefill_split_exact_case(
     const std::size_t table_bytes = table.size() * sizeof(int);
     const std::size_t partials_values =
         static_cast<std::size_t>(q_len) * heads * splits * (head_dim + 2);
+    const int gate_stride = gated ? 2 * head_dim : 0;
+    const std::vector<float> gate = gated
+        ? instinct::test::pattern(
+              static_cast<std::size_t>(q_len) * heads * gate_stride, 9,
+              seed + 3, 29)
+        : std::vector<float>{};
+    const std::size_t gate_bytes = gate.size() * sizeof(float);
+    const std::size_t tile_bytes =
+        gated ? static_cast<std::size_t>(q_len) * heads * head_dim *
+                    sizeof(std::uint16_t)
+              : 0;
     DeviceBuffer dq;
     DeviceBuffer dk;
     DeviceBuffer dv;
     DeviceBuffer dtable;
     DeviceBuffer dpartials;
     DeviceBuffer dout;
+    DeviceBuffer dgate;
+    DeviceBuffer dtile;
     CHECK(dq.allocate(q_bytes));
     CHECK(dk.allocate(pool_bytes));
     CHECK(dv.allocate(pool_bytes));
     CHECK(dtable.allocate(table_bytes));
     CHECK(dpartials.allocate(partials_values * sizeof(float)));
     CHECK(dout.allocate(q_bytes));
+    if (gated) {
+        CHECK(dgate.allocate(gate_bytes));
+        CHECK(dtile.allocate(tile_bytes));
+        CHECK(dgate.upload(gate.data(), gate_bytes));
+    }
     CHECK(dq.upload(q.data(), q_bytes));
     CHECK(dk.upload(pool_k.data(), pool_bytes));
     CHECK(dv.upload(pool_v.data(), pool_bytes));
@@ -687,17 +705,26 @@ void run_prefill_split_exact_case(
               static_cast<const int*>(dtable.data()), block_tokens, q_len,
               kv_len, heads, kv_heads, head_dim, splits,
               static_cast<float*>(dpartials.data()),
-              static_cast<float*>(dout.data())) == Status::Ok);
+              static_cast<float*>(dout.data()),
+              gated ? static_cast<const float*>(dgate.data()) : nullptr,
+              gate_stride, gated ? dtile.data() : nullptr) == Status::Ok);
     std::vector<float> actual(q.size());
     CHECK(dout.download(actual.data(), q_bytes));
     DeviceBuffer ck;
     DeviceBuffer cv;
     DeviceBuffer cpartials;
     DeviceBuffer cout;
+    DeviceBuffer cgate;
+    DeviceBuffer ctile;
     CHECK(ck.allocate(k_bytes));
     CHECK(cv.allocate(k_bytes));
     CHECK(cpartials.allocate(partials_values * sizeof(float)));
     CHECK(cout.allocate(q_bytes));
+    if (gated) {
+        CHECK(cgate.allocate(gate_bytes));
+        CHECK(ctile.allocate(tile_bytes));
+        CHECK(cgate.upload(gate.data(), gate_bytes));
+    }
     CHECK(ck.upload(k.data(), k_bytes));
     CHECK(cv.upload(v.data(), k_bytes));
     CHECK(instinct::kernel::cuda::attention_prefill_split(
@@ -706,10 +733,19 @@ void run_prefill_split_exact_case(
               static_cast<const float*>(cv.data()), q_len, kv_len, heads,
               kv_heads, head_dim, splits,
               static_cast<float*>(cpartials.data()),
-              static_cast<float*>(cout.data())) == Status::Ok);
+              static_cast<float*>(cout.data()),
+              gated ? static_cast<const float*>(cgate.data()) : nullptr,
+              gate_stride, gated ? ctile.data() : nullptr) == Status::Ok);
     std::vector<float> expected(q.size());
     CHECK(cout.download(expected.data(), q_bytes));
     instinct::test::expect_close(actual, expected, name, 0.0f, 0.0f);
+    if (gated) {
+        std::vector<std::uint16_t> actual_tile(tile_bytes / 2);
+        std::vector<std::uint16_t> expected_tile(tile_bytes / 2);
+        CHECK(dtile.download(actual_tile.data(), tile_bytes));
+        CHECK(ctile.download(expected_tile.data(), tile_bytes));
+        CHECK(actual_tile == expected_tile);
+    }
 }
 
 void check_paged_split() {
@@ -747,6 +783,13 @@ void check_paged_split() {
                                  "paged prefill split exact narrow");
     run_prefill_split_exact_case(24, 300, 24, 4, 256, 4, 7, prefill_table, 203,
                                  "paged prefill split exact 27B shape");
+    run_prefill_split_exact_case(24, 300, 8, 2, 128, 4, 7, prefill_table, 204,
+                                 "paged prefill split gated exact", true);
+    run_prefill_split_exact_case(5, 260, 8, 2, 64, 4, 7, prefill_table, 205,
+                                 "paged prefill split gated exact narrow", true);
+    run_prefill_split_exact_case(24, 300, 24, 4, 256, 4, 7, prefill_table, 206,
+                                 "paged prefill split gated exact 27B shape",
+                                 true);
     DeviceBuffer q;
     DeviceBuffer kp;
     DeviceBuffer vp;
@@ -783,6 +826,15 @@ void check_paged_split() {
     CHECK(instinct::kernel::cuda::attention_paged_prefill_split(
               qp, kpp, vpp, tp, 4, 1, 1, 4, 2, 48, 1, pp, op) ==
           Status::Unsupported);
+    CHECK(instinct::kernel::cuda::attention_paged_prefill_split(
+              qp, kpp, vpp, tp, 4, 1, 1, 4, 2, 64, 1, pp, op, qp, 64,
+              nullptr) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_prefill_split(
+              qp, kpp, vpp, tp, 4, 1, 1, 4, 2, 64, 1, pp, op, nullptr, 0,
+              op) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_prefill_split(
+              qp, kpp, vpp, tp, 4, 1, 1, 4, 2, 64, 1, pp, op, qp, 32,
+              op) == Status::Error);
 }
 
 // Two sequences share one physical prefix block while their tails live in

@@ -481,6 +481,23 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
 - 另：paged prefill key walk next-key double-buffer prefetch 尝试因寄存器压力回退
   （2048/chunk128 +2.2%、4096/chunk512 +1.0%），未提交，记录在 OPEN。
 
+## 验证结果（2026-12-22，paged prefill split + gate/f16 epilogue 融合）
+
+- `attention_paged_prefill_split` 增加可选 `gate`/`gate_stride`/`tile` 参数，
+  `attention_paged_prefill_combine_kernel<Values, Wide, Gated>` 在 fused 模式下从
+  folded registers 直接乘 sigmoid gate、写 out 并生成 q8→f16 tile，算术与 contiguous
+  `attention_prefill_combine_kernel<Values,true>` 逐位一致。`full_attention_block_paged`
+  在 `seq == kPrefillTile && prefill_splits > 0` 且 f16 支持时走 fused path，跳过
+  `attention_gate_epilogue` 单独 kernel，并设置 `attn_tile` handle。
+- 测试：`kernel.cuda_paged_attention` 新增 gated prefill split exact 对拍（out 与 f16
+  tile 均逐位相等；Values=4/2/8、含 27B shape）与非法 gate/tile 参数拒绝；
+  真实 27B 模型完整 ctest 57/57 通过（serial，201.20 s）；paged
+  `server_parity.py --prompt-tokens 512` 通过。
+- 性能（与 `47f06ea`，paged config，prefill 2048 / chunk128，GPU 0 上 3 次交替 A/B，
+  tokens 一致）：`prompt_ms` 中位 654.15 ms → 652.03 ms（-0.3%，噪声内）。保留它主要
+  是为了与 contiguous fused pipeline 对齐并消掉每层一次 gate launch；默认 contiguous
+  路径未改。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -500,7 +517,8 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     split decode key walk 也无 async/prefetch；
   - shallow grouped paged decode（`attention_paged_batch` / `attention_paged_kernel`
     `q_len=1`）尚未做 shared-KV q-head grouping（contiguous batch 也未分组）；
-  - paged split kernel 与 combine、split 与 gate/q8/f16 epilogue 尚未融合为单 kernel；
+  - paged split kernel 与 combine、split decode 的 gate/q8 epilogue 尚未融合为单 kernel
+    （prefill split 的 gate/f16 epilogue 已融合）；
     `attention_core_batch_paged` 的 deep decode 仍按 sequence 逐个调用 paged
     split/combine（结果同 contiguous bitwise），尚无单次 launch 的 fused grouped
     split kernel；公开 writer API 也还没有 grouped multi-row prefill 形态；
