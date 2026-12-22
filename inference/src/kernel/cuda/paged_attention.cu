@@ -8,6 +8,7 @@
 #include "q8_workspace.cuh"
 #include "reduction.cuh"
 
+#include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -305,17 +306,73 @@ struct PagedAttentionBatch {
     PagedSequence sequences[kBatchKernelMax];
 };
 
+template <int Values>
+constexpr int kPagedSplitStageTile = 2 * Values * 32;
+template <int Values>
+constexpr int kPagedSplitStageFloats = 2 * kPagedSplitStageTile<Values>;
+
+template <int Values>
+__device__ __forceinline__ void paged_stage_key_async(
+    const float* k_pool, const float* v_pool, std::size_t offset,
+    float* staged) {
+    constexpr int kHeadDim = Values * 32;
+    float* staged_k = staged;
+    float* staged_v = staged + kHeadDim;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    for (int base = lane * 4; base < kHeadDim; base += 128) {
+        __pipeline_memcpy_async(staged_k + base, k_pool + offset + base, 16);
+        __pipeline_memcpy_async(staged_v + base, v_pool + offset + base, 16);
+    }
+}
+
+// Walks paged keys in ascending logical order, resolving one physical block
+// per logical block and advancing the flattened offset by the KV span. The
+// pool pointers passed to the cursor are already offset to `kv_head`.
+struct PagedKeyCursor {
+    const int* block_table;
+    int block_tokens;
+    std::size_t kv_stride;
+    int logical;
+    int slot;
+    std::size_t offset;
+    __device__ __forceinline__ PagedKeyCursor(const int* table, int tokens,
+                                              int kv_heads, int head_dim,
+                                              int key)
+        : block_table(table), block_tokens(tokens),
+          kv_stride(static_cast<std::size_t>(kv_heads) * head_dim) {
+        logical = key / block_tokens;
+        slot = key - logical * block_tokens;
+        offset = block_base(logical) +
+                 static_cast<std::size_t>(slot) * kv_stride;
+    }
+    __device__ __forceinline__ std::size_t block_base(int block) const {
+        return static_cast<std::size_t>(block_table[block]) *
+               static_cast<std::size_t>(block_tokens) * kv_stride;
+    }
+    __device__ __forceinline__ void advance() {
+        ++slot;
+        if (slot == block_tokens) {
+            slot = 0;
+            ++logical;
+            offset = block_base(logical);
+        } else {
+            offset += kv_stride;
+        }
+    }
+};
+
 template <int Values, int HeadsPerWarp>
 __device__ __forceinline__ void paged_attention_split_range(
     const float* q_head_base, const float* k_pool, const float* v_pool,
     const int* block_table, int block_tokens, int begin, int end,
-    int kv_head, int kv_heads, float (&acc)[HeadsPerWarp][Values],
+    int kv_head, int kv_heads, float* stage,
+    float (&acc)[HeadsPerWarp][Values],
     float (&running_max)[HeadsPerWarp],
     float (&running_sum)[HeadsPerWarp]) {
+    if (begin >= end) return;
     constexpr int kHeadDim = Values * 32;
+    constexpr int kTile = kPagedSplitStageTile<Values>;
     const int lane = threadIdx.x & 31;
-    const std::size_t kv_stride =
-        static_cast<std::size_t>(kv_heads) * kHeadDim;
     const float scale = kLog2E / sqrtf(static_cast<float>(kHeadDim));
     float q_values[HeadsPerWarp][Values];
 #pragma unroll
@@ -326,50 +383,69 @@ __device__ __forceinline__ void paged_attention_split_range(
 #pragma unroll
         for (int i = 0; i < Values; ++i) q_values[h][i] *= scale;
     }
-    const int first_block = begin / block_tokens;
-    const int last_block = (end - 1) / block_tokens;
-    for (int logical = first_block; logical <= last_block; ++logical) {
-        const int physical = block_table[logical];
-        const int block_start = logical * block_tokens;
-        const int first_slot = logical == first_block ? begin - block_start : 0;
-        const int last_slot = logical == last_block
-                                  ? (end - 1) - block_start
-                                  : block_tokens - 1;
-        const std::size_t base =
-            (static_cast<std::size_t>(physical) * block_tokens) * kv_stride +
-            static_cast<std::size_t>(kv_head) * kHeadDim;
-        for (int slot = first_slot; slot <= last_slot; ++slot) {
-            const std::size_t offset =
-                base + static_cast<std::size_t>(slot) * kv_stride;
-            float k_values[Values];
-            float v_values[Values];
-            paged_load_span<Values, false>(k_pool, lane, offset, k_values);
-            paged_load_span<Values, false>(v_pool, lane, offset, v_values);
-            float scores[HeadsPerWarp];
-#pragma unroll
-            for (int h = 0; h < HeadsPerWarp; ++h) {
-                float dot = 0.0f;
-#pragma unroll
-                for (int i = 0; i < Values; ++i) {
-                    dot += q_values[h][i] * k_values[i];
-                }
-                scores[h] = dot;
-            }
-            if constexpr (HeadsPerWarp >= 2) {
-                paged_warp_sum_pair(scores[0], scores[1]);
-#pragma unroll
-                for (int h = 2; h < HeadsPerWarp; ++h) {
-                    scores[h] = warp_sum(scores[h]);
-                }
-            } else {
-                scores[0] = warp_sum(scores[0]);
-            }
-#pragma unroll
-            for (int h = 0; h < HeadsPerWarp; ++h) {
-                softmax_update<Values>(scores[h], v_values, acc[h],
-                                       running_max[h], running_sum[h]);
-            }
+    // Each warp stages its own K/V stream in a private double-buffered shared
+    // tile with cp.async, so no register holds the next key and no block
+    // barrier is needed; the key order and per-key arithmetic are the scalar
+    // walk's, so results stay bitwise identical.
+    const std::size_t head_offset =
+        static_cast<std::size_t>(kv_head) * kHeadDim;
+    const float* k_head = k_pool + head_offset;
+    const float* v_head = v_pool + head_offset;
+    PagedKeyCursor cursor(block_table, block_tokens, kv_heads, kHeadDim,
+                          begin);
+    paged_stage_key_async<Values>(k_head, v_head, cursor.offset, stage);
+    __pipeline_commit();
+    if (begin + 1 < end) {
+        cursor.advance();
+        paged_stage_key_async<Values>(k_head, v_head, cursor.offset,
+                                      stage + kTile);
+    }
+    __pipeline_commit();
+    int buffer = 0;
+    for (int key = begin; key < end; ++key) {
+        // The newest group is the key after this one, so allowing one group
+        // in flight completes exactly this key's copies.
+        __pipeline_wait_prior(1);
+        __syncwarp();
+        const float* tile_k = stage + buffer * kTile;
+        const float* tile_v = tile_k + kHeadDim;
+        float k_values[Values];
+        float v_values[Values];
+        paged_load_span<Values, false>(tile_k, lane, 0, k_values);
+        paged_load_span<Values, false>(tile_v, lane, 0, v_values);
+        // Every lane has read the slot before any lane refills it.
+        __syncwarp();
+        if (key + 2 < end) {
+            cursor.advance();
+            paged_stage_key_async<Values>(k_head, v_head, cursor.offset,
+                                          stage + buffer * kTile);
         }
+        __pipeline_commit();
+        float scores[HeadsPerWarp];
+#pragma unroll
+        for (int h = 0; h < HeadsPerWarp; ++h) {
+            float dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < Values; ++i) {
+                dot += q_values[h][i] * k_values[i];
+            }
+            scores[h] = dot;
+        }
+        if constexpr (HeadsPerWarp >= 2) {
+            paged_warp_sum_pair(scores[0], scores[1]);
+#pragma unroll
+            for (int h = 2; h < HeadsPerWarp; ++h) {
+                scores[h] = warp_sum(scores[h]);
+            }
+        } else {
+            scores[0] = warp_sum(scores[0]);
+        }
+#pragma unroll
+        for (int h = 0; h < HeadsPerWarp; ++h) {
+            softmax_update<Values>(scores[h], v_values, acc[h],
+                                   running_max[h], running_sum[h]);
+        }
+        buffer ^= 1;
     }
 }
 
@@ -378,7 +454,7 @@ __device__ __forceinline__ void paged_attention_split_head(
     const float* q_head_base, const float* k_pool, const float* v_pool,
     const int* block_table, int block_tokens, int kv_len, int heads,
     int head_base, int split, int splits, int kv_head, int kv_heads,
-    float* partials) {
+    float* partials, float* stage) {
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
     const int chunk = (kv_len + splits - 1) / splits;
@@ -393,12 +469,9 @@ __device__ __forceinline__ void paged_attention_split_head(
         running_max[h] = -INFINITY;
         running_sum[h] = 0.0f;
     }
-    if (split_start < split_end) {
-        paged_attention_split_range<Values, HeadsPerWarp>(
-            q_head_base, k_pool, v_pool, block_table, block_tokens,
-            split_start, split_end, kv_head, kv_heads, acc, running_max,
-            running_sum);
-    }
+    paged_attention_split_range<Values, HeadsPerWarp>(
+        q_head_base, k_pool, v_pool, block_table, block_tokens, split_start,
+        split_end, kv_head, kv_heads, stage, acc, running_max, running_sum);
     const std::size_t stats_base =
         static_cast<std::size_t>(heads) * splits * kHeadDim;
 #pragma unroll
@@ -439,6 +512,7 @@ __global__ void attention_paged_split_batch_kernel(
     int kv_heads) {
     chain_wait();
     constexpr int kHeadDim = Values * 32;
+    __shared__ __align__(16) float stage[kPagedSplitWarpsPerBlock][kPagedSplitStageFloats<Values>];
     const int warp = threadIdx.x >> 5;
     const long long warp_id =
         static_cast<long long>(blockIdx.x) * kPagedSplitWarpsPerBlock + warp;
@@ -461,7 +535,7 @@ __global__ void attention_paged_split_batch_kernel(
         batch.q[sequence] + static_cast<std::size_t>(head_base) * kHeadDim,
         k_pool, v_pool, batch.block_table[sequence], block_tokens,
         batch.kv_len[sequence], heads, head_base, split, splits, kv_head,
-        kv_heads, batch.partials[sequence]);
+        kv_heads, batch.partials[sequence], stage[warp]);
     chain_trigger();
 }
 
@@ -631,9 +705,10 @@ __global__ void attention_paged_split_combine_batch_kernel(
     chain_wait();
     constexpr int kHeadDim = Values * 32;
     constexpr int kWarps = kMaxWarps;
+    // Dynamic shared storage holds max_splits warp tiles during the split
+    // phase; after the first barrier the combine quarters reuse it.
+    extern __shared__ __align__(16) float shared_storage[];
     __shared__ float quarter_max[kWarps];
-    __shared__ float quarter_sum[kWarps];
-    __shared__ float quarter_values[kWarps * kHeadDim];
     const int sequence = static_cast<int>(blockIdx.y);
     const int head = static_cast<int>(blockIdx.x);
     const int lane = threadIdx.x & 31;
@@ -647,13 +722,13 @@ __global__ void attention_paged_split_combine_batch_kernel(
         const int chunk = (kv_len + splits - 1) / splits;
         const int begin = warp * chunk < kv_len ? warp * chunk : kv_len;
         const int end = begin + chunk < kv_len ? begin + chunk : kv_len;
-        if (begin < end) {
-            const int kv_head = head / (heads / kv_heads);
-            paged_attention_split_range<Values, 1>(
-                batch.q[sequence] + static_cast<std::size_t>(head) * kHeadDim,
-                k_pool, v_pool, batch.block_table[sequence], block_tokens,
-                begin, end, kv_head, kv_heads, acc, running_max, running_sum);
-        }
+        const int kv_head = head / (heads / kv_heads);
+        paged_attention_split_range<Values, 1>(
+            batch.q[sequence] + static_cast<std::size_t>(head) * kHeadDim,
+            k_pool, v_pool, batch.block_table[sequence], block_tokens, begin,
+            end, kv_head, kv_heads,
+            shared_storage + warp * kPagedSplitStageFloats<Values>, acc,
+            running_max, running_sum);
     }
     if (lane == 0) quarter_max[warp] = running_max[0];
     __syncthreads();
@@ -673,6 +748,10 @@ __global__ void attention_paged_split_combine_batch_kernel(
             acc[0][i] += value * weight;
         }
     }
+    // The split tile is no longer needed once the first barrier above has
+    // completed, so the combine quarters share its storage.
+    float* quarter_sum = shared_storage;
+    float* quarter_values = shared_storage + kWarps;
     if (lane == 0) quarter_sum[warp] = sum;
 #pragma unroll
     for (int i = 0; i < Values; ++i) {
@@ -762,8 +841,17 @@ template <int Values, bool Gated>
 void launch_paged_split_combine_batch_impl(
     PagedSplitBatch batch, int batch_count, const float* k_pool,
     const float* v_pool, int block_tokens, int heads, int kv_heads,
-    int gate_stride, int8_t* q8, float* scales) {
-    launch_chain(true, dim3(kMaxBlockThreads),
+    int gate_stride, int8_t* q8, float* scales, int max_splits) {
+    constexpr int kHeadDim = Values * 32;
+    const std::size_t stage_floats =
+        static_cast<std::size_t>(max_splits) *
+        kPagedSplitStageFloats<Values>;
+    const std::size_t combine_floats =
+        static_cast<std::size_t>(kMaxWarps) * kHeadDim + kMaxWarps;
+    const std::size_t shared_bytes =
+        (stage_floats > combine_floats ? stage_floats : combine_floats) *
+        sizeof(float);
+    launch_chain(true, dim3(kMaxBlockThreads), shared_bytes,
                  attention_paged_split_combine_batch_kernel<Values, Gated>,
                  dim3(static_cast<unsigned>(heads),
                       static_cast<unsigned>(batch_count)),
@@ -785,11 +873,11 @@ void launch_paged_split_decode(
         if (q8 != nullptr) {
             launch_paged_split_combine_batch_impl<Values, true>(
                 batch, batch_count, k_pool, v_pool, block_tokens, heads,
-                kv_heads, gate_stride, q8, scales);
+                kv_heads, gate_stride, q8, scales, max_splits);
         } else {
             launch_paged_split_combine_batch_impl<Values, false>(
                 batch, batch_count, k_pool, v_pool, block_tokens, heads,
-                kv_heads, gate_stride, q8, scales);
+                kv_heads, gate_stride, q8, scales, max_splits);
         }
         return;
     }
@@ -1463,6 +1551,9 @@ Status attention_paged_split_batch(
     }
     // Gated combine shares the contiguous fused shallow path's split limit.
     if (gated && max_splits > kMaxWarps) return Status::Unsupported;
+    if (!pointer_aligned_16(k_pool) || !pointer_aligned_16(v_pool)) {
+        return Status::Unsupported;
+    }
     const long long single_head_warps =
         static_cast<long long>(heads) * sum_splits;
     const int candidate = attention_split_heads_per_warp(

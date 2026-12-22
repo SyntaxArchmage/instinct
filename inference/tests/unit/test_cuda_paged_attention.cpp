@@ -1039,6 +1039,12 @@ void check_paged_split_batch() {
     CHECK(instinct::kernel::cuda::attention_paged_split_batch(
               q_ptrs, kpp, vpp, t_ptrs, lens, counts, 4, 1, 4, 2, 48, p_ptrs,
               o_ptrs) == Status::Unsupported);
+    CHECK(instinct::kernel::cuda::attention_paged_split_batch(
+              q_ptrs, kpp + 1, vpp, t_ptrs, lens, counts, 4, 1, 4, 2, 64,
+              p_ptrs, o_ptrs) == Status::Unsupported);
+    CHECK(instinct::kernel::cuda::attention_paged_split_batch(
+              q_ptrs, kpp, vpp + 1, t_ptrs, lens, counts, 4, 1, 4, 2, 64,
+              p_ptrs, o_ptrs) == Status::Unsupported);
     std::uint64_t generation = 0;
     CHECK(instinct::kernel::cuda::attention_paged_split_batch(
               q_ptrs, kpp, vpp, t_ptrs, lens, counts, 4, 1, 4, 2, 64, p_ptrs,
@@ -1123,6 +1129,12 @@ void check_paged_split() {
               qp, kpp, vpp, tp, 4, 1, 4, 2, 64, 0, pp, op) == Status::Error);
     CHECK(instinct::kernel::cuda::attention_paged_split(
               qp, kpp, vpp, tp, 4, 1, 4, 2, 48, 4, pp, op) == Status::Unsupported);
+    CHECK(instinct::kernel::cuda::attention_paged_split(
+              qp, kpp + 1, vpp, tp, 4, 1, 4, 2, 64, 4, pp, op) ==
+          Status::Unsupported);
+    CHECK(instinct::kernel::cuda::attention_paged_split(
+              qp, kpp, vpp + 1, tp, 4, 1, 4, 2, 64, 4, pp, op) ==
+          Status::Unsupported);
     CHECK(instinct::kernel::cuda::attention_paged_prefill_split(
               nullptr, kpp, vpp, tp, 4, 1, 1, 4, 2, 64, 1, pp, op) ==
           Status::Error);

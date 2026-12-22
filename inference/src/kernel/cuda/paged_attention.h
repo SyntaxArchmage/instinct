@@ -34,7 +34,9 @@ Status attention_paged(const float* q, const float* k_pool, const float* v_pool,
 // layout: values [heads, splits, head_dim] then (max, sum) stats per
 // (head, split)), and one combine pass per head folds the splits in the
 // contiguous path's order, writing out [1, heads, head_dim]. The result is
-// bitwise with the contiguous split-KV path. head_dim follows the same
+// bitwise with the contiguous split-KV path. k_pool and v_pool must be 16-byte
+// aligned for the decode split kernels' cp.async staging (device allocations
+// are; misaligned pools return Unsupported). head_dim follows the same
 // multiple-of-32/at-most-256 bound as attention_paged. Synchronous.
 Status attention_paged_split(const float* q, const float* k_pool,
                              const float* v_pool, const int* block_table,
@@ -48,9 +50,12 @@ Status attention_paged_split(const float* q, const float* k_pool,
 // combine launch cover the whole group (shallow ungrouped batches run one fused
 // split+combine launch per (sequence, head) instead), with each row bitwise
 // with attention_paged_split; `partials` is still required scratch even when
-// the fused path leaves it untouched. batch must be in 1..kBatchKernelMax;
-// head_dim follows the same multiple-of-32/at-most-256 bound as
-// attention_paged. Synchronous.
+// the fused path leaves it untouched. k_pool and v_pool must be 16-byte aligned
+// for the decode split kernels' cp.async staging (device allocations are;
+// misaligned pools return Unsupported). batch must be in 1..kBatchKernelMax;
+// head_dim
+// follows the same multiple-of-32/at-most-256 bound as attention_paged.
+// Synchronous.
 // Optional gated q8 epilogue for the whole batch: `gates` and `generation`
 // must be supplied together (else Error). When supplied, every split count
 // must be <= 8 (else Unsupported, matching the contiguous fused path); the

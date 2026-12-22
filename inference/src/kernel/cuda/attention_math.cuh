@@ -19,7 +19,7 @@ inline bool valid_attention_gqa(int heads, int kv_heads, int head_dim) {
 }
 
 // 16-byte alignment contract for the float4 copy paths in the contiguous and
-// paged KV append kernels.
+// paged KV append kernels and for the paged decode split cp.async staging.
 inline bool pointer_aligned_16(const void* pointer) {
     return reinterpret_cast<std::uintptr_t>(pointer) % 16 == 0;
 }
