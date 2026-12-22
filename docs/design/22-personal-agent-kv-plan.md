@@ -50,7 +50,9 @@ Status: analysis
   paged prefill 的 unsplit/split kernel 已加入 2-row tile + GQA `HeadsPerWarp`
   配对（27B chunk128 split -9.7%、chunk512 unsplit -3.7%，同 contiguous bitwise）；
   paged split decode 也加入 GQA head grouping（4096 depth decode -2.3%）并并行化
-  split combine（2048 depth decode -4.3%）。
+  split combine（2048 depth decode -4.3%）；grouped paged split/combine batch 把
+  多序列 deep decode 改为每层一次 split+combine（4 并发 decode wall -2.05%、
+  predicted_ms 峰值 -11.7%）；block table 按 context capacity 预留。
   `PagedDeviceModel::clone_state` 现已对 full blocks 做零拷贝共享：block 生命周期与
   refcount 交给 `scheduler::BlockManager`，clone 只 retain source 的完整 blocks，并在
   source 非 block 对齐时为 destination 分配一个 fresh tail block、只复制 partial tail

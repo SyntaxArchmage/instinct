@@ -498,6 +498,26 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   是为了与 contiguous fused pipeline 对齐并消掉每层一次 gate launch；默认 contiguous
   路径未改。
 
+## 验证结果（2026-12-22，grouped paged split-KV decode batch）
+
+- 新增 `attention_paged_split_batch`：split kernel 用 flat grid 覆盖
+  `sequence × (heads/HeadsPerWarp) × splits`，combine kernel grid 为 `(heads, batch)`，
+  共享 `paged_combine_head` fold helper；head grouping 复用单序列 policy 与
+  `grouped_warps >= 1024` occupancy gate，combine warps 按 batch 的 `max_splits`
+  选择（≤8 用 8，否则 32，与 contiguous batch 一致）。
+  `attention_core_batch_paged` 的 deep sequences 由逐 sequence 调用
+  `attention_paged_split` 改为每个 full-attention layer 一次 split + 一次 combine
+  launch（B=4 时 8 launches → 2 launches）。
+- 正确性：`kernel.cuda_paged_attention` 新增 grouped split batch exact 对拍：
+  两个不同 kv_len/splits 序列（hpw=1）与两个同 shape 深序列（hpw=2）逐序列与
+  contiguous `attention_split` 逐位一致，覆盖非法参数拒绝；`models.cuda_real_model`
+  的 batch decode exact parity 走新 API；真实 27B 模型完整 ctest 57/57 通过
+  （serial，203.86 s）；paged `server_parity.py --prompt-tokens 512` 通过。
+- 性能（与 `50980b8`，paged config cache off，4 并发 prompt=2048 / max_new=32，
+  GPU 0 上 3 次交替 A/B，tokens 一致）：总 wall 中位 3.145 s → 3.080 s（-2.05%）；
+  单请求 `predicted_ms` 峰值中位 504.3 ms → 445.3 ms（-11.7%）。默认 contiguous
+  路径未改。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -517,11 +537,12 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     split decode key walk 也无 async/prefetch；
   - shallow grouped paged decode（`attention_paged_batch` / `attention_paged_kernel`
     `q_len=1`）尚未做 shared-KV q-head grouping（contiguous batch 也未分组）；
-  - paged split kernel 与 combine、split decode 的 gate/q8 epilogue 尚未融合为单 kernel
-    （prefill split 的 gate/f16 epilogue 已融合）；
-    `attention_core_batch_paged` 的 deep decode 仍按 sequence 逐个调用 paged
-    split/combine（结果同 contiguous bitwise），尚无单次 launch 的 fused grouped
-    split kernel；公开 writer API 也还没有 grouped multi-row prefill 形态；
+  - paged split kernel 与 combine 仍是两个 kernel（尚未像 contiguous shallow
+    `attention_split_combine_batch_kernel` 那样融合为 per-(seq,head) 单 kernel）；
+    split decode 的 gate/q8 epilogue 尚未融合（prefill split 的 gate/f16 已融合）；
+    `attention_core_batch_paged` 的 deep decode 已改为 grouped split/combine 各一次
+    launch（结果同 contiguous bitwise）；公开 writer API 也还没有 grouped multi-row
+    prefill 形态；
   - next-key double-buffer prefetch 已在 paged prefill paired kernel 尝试：引入
     current/next K/V 寄存器后实测 2048/chunk128 +2.2%、4096/chunk512 +1.0% 回退，
     已 revert 不保留；interior/predicate-free 快路径仍未做。

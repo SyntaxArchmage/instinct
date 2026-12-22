@@ -82,7 +82,8 @@
     后 decode64 -2.3%，2048 depth 经 occupancy gate 保持中立）；paged block table 按
     context capacity 预分配，decode 跨 block 增长不再 realloc/D2D copy；
   - `DevicePagedKvPool`、`full_attention_block_paged`、paged `DeviceModel` serial/grouped
-    decode（grouped 逐 sequence 复用 paged split/combine，结果同 contiguous bitwise）、
+    decode（grouped deep decode 已用 grouped paged split/combine batch，结果同 contiguous
+    bitwise；4 并发 deep decode wall -2.05%、predicted_ms 峰值 -11.7%）、
     MTP/speculative/snapshot/clone/offload/reload、`update_paged_kv_table`；
   - `PagedDeviceModel` wrapper 与 server `--kv-cache-config` 接线：`backend:
     paged_radix` 需 `--backend cuda`，在 `Session`/`PrefillCache`/`InterleavedSessions`

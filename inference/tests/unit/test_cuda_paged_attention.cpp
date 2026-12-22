@@ -748,6 +748,140 @@ void run_prefill_split_exact_case(
     }
 }
 
+void check_paged_split_batch() {
+    const auto run_batch = [](int heads, int kv_heads, int head_dim,
+                              int block_tokens, const std::vector<int>& kv_lens,
+                              const std::vector<int>& split_counts,
+                              const std::vector<std::vector<int>>& tables,
+                              const std::vector<int>& seeds,
+                              const char* name) {
+        const int batch = static_cast<int>(kv_lens.size());
+        CHECK(batch >= 1 && batch <= instinct::kernel::cuda::kBatchKernelMax);
+        const std::size_t row =
+            static_cast<std::size_t>(kv_heads) * head_dim;
+        int max_block = 0;
+        for (const auto& table : tables) {
+            for (int block : table) max_block = std::max(max_block, block);
+        }
+        const std::size_t pool_values =
+            static_cast<std::size_t>(max_block + 2) * block_tokens * row;
+        std::vector<float> pool_k(pool_values, 50.0f);
+        std::vector<float> pool_v(pool_values, -50.0f);
+        std::vector<std::vector<float>> qs;
+        std::vector<std::vector<float>> ks;
+        std::vector<std::vector<float>> vs;
+        for (int i = 0; i < batch; ++i) {
+            const int seed = seeds[static_cast<std::size_t>(i)];
+            qs.push_back(instinct::test::pattern(
+                static_cast<std::size_t>(heads) * head_dim, 5, seed, 13));
+            ks.push_back(instinct::test::pattern(
+                static_cast<std::size_t>(kv_lens[static_cast<std::size_t>(i)]) *
+                    row,
+                3, seed + 1, 17));
+            vs.push_back(instinct::test::pattern(
+                static_cast<std::size_t>(kv_lens[static_cast<std::size_t>(i)]) *
+                    row,
+                7, seed + 2, 19));
+            fill_pool(pool_k, pool_v, block_tokens, row,
+                      ks.back(), vs.back(),
+                      kv_lens[static_cast<std::size_t>(i)],
+                      tables[static_cast<std::size_t>(i)]);
+        }
+        const std::size_t q_bytes =
+            static_cast<std::size_t>(heads) * head_dim * sizeof(float);
+        const std::size_t pool_bytes = pool_k.size() * sizeof(float);
+        DeviceBuffer dk;
+        DeviceBuffer dv;
+        std::vector<DeviceBuffer> q_bufs(static_cast<std::size_t>(batch));
+        std::vector<DeviceBuffer> out_bufs(static_cast<std::size_t>(batch));
+        std::vector<DeviceBuffer> table_bufs(static_cast<std::size_t>(batch));
+        std::vector<DeviceBuffer> partial_bufs(static_cast<std::size_t>(batch));
+        std::vector<const float*> q_ptrs(static_cast<std::size_t>(batch));
+        std::vector<float*> out_ptrs(static_cast<std::size_t>(batch));
+        std::vector<const int*> table_ptrs(static_cast<std::size_t>(batch));
+        std::vector<float*> partial_ptrs(static_cast<std::size_t>(batch));
+        CHECK(dk.allocate(pool_bytes));
+        CHECK(dv.allocate(pool_bytes));
+        CHECK(dk.upload(pool_k.data(), pool_bytes));
+        CHECK(dv.upload(pool_v.data(), pool_bytes));
+        for (int i = 0; i < batch; ++i) {
+            const std::size_t slot = static_cast<std::size_t>(i);
+            const std::size_t partial_values =
+                static_cast<std::size_t>(heads) *
+                static_cast<std::size_t>(split_counts[slot]) *
+                static_cast<std::size_t>(head_dim + 2);
+            CHECK(q_bufs[slot].allocate(q_bytes));
+            CHECK(out_bufs[slot].allocate(q_bytes));
+            CHECK(table_bufs[slot].allocate(
+                tables[slot].size() * sizeof(int)));
+            CHECK(partial_bufs[slot].allocate(partial_values * sizeof(float)));
+            CHECK(q_bufs[slot].upload(qs[slot].data(), q_bytes));
+            CHECK(table_bufs[slot].upload(
+                tables[slot].data(), tables[slot].size() * sizeof(int)));
+            q_ptrs[slot] = static_cast<const float*>(q_bufs[slot].data());
+            out_ptrs[slot] = static_cast<float*>(out_bufs[slot].data());
+            table_ptrs[slot] = static_cast<const int*>(table_bufs[slot].data());
+            partial_ptrs[slot] =
+                static_cast<float*>(partial_bufs[slot].data());
+        }
+        CHECK(instinct::kernel::cuda::attention_paged_split_batch(
+                  q_ptrs.data(), static_cast<const float*>(dk.data()),
+                  static_cast<const float*>(dv.data()), table_ptrs.data(),
+                  kv_lens.data(), split_counts.data(), block_tokens, batch,
+                  heads, kv_heads, head_dim, partial_ptrs.data(),
+                  out_ptrs.data()) == Status::Ok);
+        for (int i = 0; i < batch; ++i) {
+            const std::size_t slot = static_cast<std::size_t>(i);
+            std::vector<float> actual(qs[slot].size());
+            CHECK(out_bufs[slot].download(actual.data(), q_bytes));
+            expect_contiguous_split_exact(
+                q_ptrs[slot], qs[slot], ks[slot], vs[slot],
+                kv_lens[slot], heads, kv_heads, head_dim, split_counts[slot],
+                actual, name);
+        }
+    };
+    run_batch(8, 2, 64, 4, {10, 31}, {4, 8},
+              {{5, 1, 7}, {3, 0, 2, 4, 6, 9, 8, 10}}, {301, 302},
+              "paged split batch small");
+    run_batch(16, 4, 128, 4, {37, 37}, {64, 64},
+              {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+               {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
+              {303, 304}, "paged split batch grouped");
+    DeviceBuffer q;
+    DeviceBuffer kp;
+    DeviceBuffer vp;
+    DeviceBuffer table;
+    DeviceBuffer partials;
+    DeviceBuffer out;
+    CHECK(q.allocate(64));
+    CHECK(kp.allocate(64));
+    CHECK(vp.allocate(64));
+    CHECK(table.allocate(64));
+    CHECK(partials.allocate(64));
+    CHECK(out.allocate(64));
+    const float* qp = static_cast<const float*>(q.data());
+    const float* kpp = static_cast<const float*>(kp.data());
+    const float* vpp = static_cast<const float*>(vp.data());
+    const int* tp = static_cast<const int*>(table.data());
+    float* pp = static_cast<float*>(partials.data());
+    float* op = static_cast<float*>(out.data());
+    const float* q_ptrs[1] = {qp};
+    const int* t_ptrs[1] = {tp};
+    float* p_ptrs[1] = {pp};
+    float* o_ptrs[1] = {op};
+    const int lens[1] = {1};
+    const int counts[1] = {1};
+    CHECK(instinct::kernel::cuda::attention_paged_split_batch(
+              nullptr, kpp, vpp, t_ptrs, lens, counts, 4, 1, 4, 2, 64, p_ptrs,
+              o_ptrs) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_split_batch(
+              q_ptrs, kpp, vpp, t_ptrs, lens, counts, 4, 0, 4, 2, 64, p_ptrs,
+              o_ptrs) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_split_batch(
+              q_ptrs, kpp, vpp, t_ptrs, lens, counts, 4, 1, 4, 2, 48, p_ptrs,
+              o_ptrs) == Status::Unsupported);
+}
+
 void check_paged_split() {
     run_split_case(1, 8, 2, 64, 4, 4, {3}, 101, "paged split one key");
     run_split_case(10, 8, 2, 64, 4, 16, {5, 1, 7}, 102,
@@ -1065,6 +1199,7 @@ int main() {
         check_paged_gather();
         check_paged_copy();
         check_paged_split();
+    check_paged_split_batch();
         check_shared_prefix_pool();
         check_argument_errors();
     });

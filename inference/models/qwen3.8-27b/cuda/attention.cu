@@ -801,6 +801,12 @@ kc::Status attention_core_batch_paged(
     float* out_ptrs[kc::kBatchKernelMax];
     const int* group_tables[kc::kBatchKernelMax];
     int kv_len[kc::kBatchKernelMax];
+    const float* split_q[kc::kBatchKernelMax];
+    float* split_out[kc::kBatchKernelMax];
+    const int* split_tables[kc::kBatchKernelMax];
+    float* split_partials[kc::kBatchKernelMax];
+    int split_lens[kc::kBatchKernelMax];
+    int split_counts[kc::kBatchKernelMax];
     if (status == kc::Status::Ok) {
         for (int index = 0; index < batch; ++index) {
             const int total = positions[index] + 1;
@@ -809,13 +815,13 @@ kc::Status attention_core_batch_paged(
             if (uses_split_decode(total)) {
                 const int splits = decode_splits(total);
                 if (splits > max_splits) max_splits = splits;
-                status = kc::attention_paged_split(
-                    q + offset, pool->k(layer), pool->v(layer),
-                    block_tables[index], pool->block_tokens, total, dims.heads,
-                    dims.kv_heads, dims.key_length, splits,
-                    partials + static_cast<std::size_t>(deep) * split_stride,
-                    attn + offset);
-                if (status != kc::Status::Ok) break;
+                split_q[deep] = q + offset;
+                split_out[deep] = attn + offset;
+                split_tables[deep] = block_tables[index];
+                split_partials[deep] =
+                    partials + static_cast<std::size_t>(deep) * split_stride;
+                split_lens[deep] = total;
+                split_counts[deep] = splits;
                 ++deep;
             } else {
                 q_ptrs[grouped] = q + offset;
@@ -831,6 +837,12 @@ kc::Status attention_core_batch_paged(
             q_ptrs, pool->k(layer), pool->v(layer), group_tables, kv_len,
             pool->block_tokens, grouped, dims.heads, dims.kv_heads,
             dims.key_length, out_ptrs);
+    }
+    if (status == kc::Status::Ok && deep > 0) {
+        status = kc::attention_paged_split_batch(
+            split_q, pool->k(layer), pool->v(layer), split_tables, split_lens,
+            split_counts, pool->block_tokens, deep, dims.heads, dims.kv_heads,
+            dims.key_length, split_partials, split_out);
     }
     const int gate_stride = 2 * dims.key_length;
     const bool fused_gate_q8 =

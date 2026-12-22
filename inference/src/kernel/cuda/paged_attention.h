@@ -40,6 +40,18 @@ Status attention_paged_split(const float* q, const float* k_pool,
                              int kv_heads, int head_dim, int splits,
                              float* partials, float* out);
 
+// Grouped paged split-KV decode: q/block_tables/partials/out/kv_len/splits
+// index one sequence each, all sharing one layer's k_pool/v_pool slab and
+// block_tokens. Each sequence has its own split count; one split launch and one
+// combine launch cover the whole group, with each row bitwise with
+// attention_paged_split. batch must be in 1..kBatchKernelMax; head_dim follows
+// the same multiple-of-32/at-most-256 bound as attention_paged. Synchronous.
+Status attention_paged_split_batch(
+    const float* const* q, const float* k_pool, const float* v_pool,
+    const int* const* block_tables, const int* kv_len, const int* splits,
+    int block_tokens, int batch, int heads, int kv_heads, int head_dim,
+    float* const* partials, float* const* out);
+
 // Prefill key-split paged attention: q is [q_len, heads, head_dim] over a
 // paged KV pool with kv_len >= q_len, `splits` matching
 // attention_prefill_splits(q_len, kv_len, heads). Partials use the
