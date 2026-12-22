@@ -8,11 +8,13 @@
 #include "kernel/cuda/embedding.h"
 #include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/linear.h"
+#include "kernel/cuda/paged_attention.h"
 #include "kernel/cuda/rms_norm.h"
 #include "loader/file.h"
 #include "loader/gguf.h"
 #include "runtime/cuda/module_loading.h"
 
+#include <cuda_runtime.h>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +28,135 @@ using detail::fail;
 using detail::reject;
 
 namespace {
+std::optional<AttentionGeometry> paged_pool_geometry(const Config& config,
+                                                     DevicePagedKvPool* pool) {
+    if (pool == nullptr || pool->blocks <= 0 || pool->block_tokens <= 0) {
+        return std::nullopt;
+    }
+    const auto shape = attention_geometry(config);
+    if (!shape || pool->kv_dim != shape->kv_dim ||
+        pool->layers.size() != main_layer_count(config)) {
+        return std::nullopt;
+    }
+    for (std::uint32_t layer = 0; layer < pool->layers.size(); ++layer) {
+        if (is_full_attention_layer(config, layer) != pool->has_layer(layer)) {
+            return std::nullopt;
+        }
+    }
+    return shape;
+}
+
+// Direct per-block paged pool <-> pinned host image transfer (no dense device
+// staging): one async copy per logical block per K/V, one stream sync.
+bool paged_kv_to_host(const Config& config, const DevicePagedState& source,
+                      int length, std::vector<DeviceHostLayer>* layers) {
+    const auto shape = paged_pool_geometry(config, source.pool);
+    if (!shape || length < 0 || layers == nullptr ||
+        layers->size() != main_layer_count(config) ||
+        !source.covers(length, 0)) {
+        return false;
+    }
+    const int kv_dim = shape->kv_dim;
+    const int block_tokens = source.pool->block_tokens;
+    const std::size_t row_bytes = static_cast<std::size_t>(kv_dim) * sizeof(float);
+    const std::size_t bytes = static_cast<std::size_t>(length) * row_bytes;
+    const int logical_blocks =
+        length == 0 ? 0 : (length + block_tokens - 1) / block_tokens;
+    if (logical_blocks > source.table_blocks()) return false;
+    bool launched = false;
+    for (std::size_t layer = 0; layer < layers->size(); ++layer) {
+        if (!is_full_attention_layer(config, layer)) continue;
+        DeviceHostLayer& to = (*layers)[layer];
+        to.kv_dim = 0;
+        if (length == 0) continue;
+        if (!to.k.allocate(bytes) || !to.v.allocate(bytes)) return false;
+        const float* k_base = source.pool->k(layer);
+        const float* v_base = source.pool->v(layer);
+        if (k_base == nullptr || v_base == nullptr) return false;
+        to.kv_dim = kv_dim;
+        for (int block = 0; block < logical_blocks; ++block) {
+            const int physical = source.blocks[static_cast<std::size_t>(block)];
+            if (physical < 0 || physical >= source.pool->blocks) return false;
+            const int slots =
+                std::min(block_tokens, length - block * block_tokens);
+            const std::size_t block_bytes =
+                static_cast<std::size_t>(slots) * row_bytes;
+            const std::size_t host_offset =
+                static_cast<std::size_t>(block) * block_tokens * row_bytes;
+            const std::size_t device_offset =
+                static_cast<std::size_t>(physical) * block_tokens * row_bytes;
+            if (cudaMemcpyAsync(
+                    static_cast<char*>(to.k.data()) + host_offset,
+                    reinterpret_cast<const char*>(k_base) + device_offset,
+                    block_bytes, cudaMemcpyDeviceToHost, nullptr) != cudaSuccess ||
+                cudaMemcpyAsync(
+                    static_cast<char*>(to.v.data()) + host_offset,
+                    reinterpret_cast<const char*>(v_base) + device_offset,
+                    block_bytes, cudaMemcpyDeviceToHost, nullptr) != cudaSuccess) {
+                return false;
+            }
+            launched = true;
+        }
+    }
+    return !launched || cudaStreamSynchronize(nullptr) == cudaSuccess;
+}
+
+bool paged_kv_from_host(const Config& config,
+                        const std::vector<DeviceHostLayer>& layers, int length,
+                        const DevicePagedState& destination) {
+    const auto shape = paged_pool_geometry(config, destination.pool);
+    if (!shape || length < 0 || layers.size() != main_layer_count(config) ||
+        !destination.covers(length, 0)) {
+        return false;
+    }
+    if (length == 0) return true;
+    const int kv_dim = shape->kv_dim;
+    const int block_tokens = destination.pool->block_tokens;
+    const std::size_t row_bytes = static_cast<std::size_t>(kv_dim) * sizeof(float);
+    const std::size_t bytes = static_cast<std::size_t>(length) * row_bytes;
+    const int logical_blocks = (length + block_tokens - 1) / block_tokens;
+    if (logical_blocks > destination.table_blocks()) return false;
+    bool launched = false;
+    for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+        if (!is_full_attention_layer(config, layer)) continue;
+        const DeviceHostLayer& from = layers[layer];
+        if (from.kv_dim != kv_dim || from.k.size() != bytes ||
+            from.v.size() != bytes) {
+            return false;
+        }
+        float* k_base = destination.pool->k(layer);
+        float* v_base = destination.pool->v(layer);
+        if (k_base == nullptr || v_base == nullptr) return false;
+        for (int block = 0; block < logical_blocks; ++block) {
+            const int physical =
+                destination.blocks[static_cast<std::size_t>(block)];
+            if (physical < 0 || physical >= destination.pool->blocks) {
+                return false;
+            }
+            const int slots =
+                std::min(block_tokens, length - block * block_tokens);
+            const std::size_t block_bytes =
+                static_cast<std::size_t>(slots) * row_bytes;
+            const std::size_t host_offset =
+                static_cast<std::size_t>(block) * block_tokens * row_bytes;
+            const std::size_t device_offset =
+                static_cast<std::size_t>(physical) * block_tokens * row_bytes;
+            if (cudaMemcpyAsync(
+                    reinterpret_cast<char*>(k_base) + device_offset,
+                    static_cast<const char*>(from.k.data()) + host_offset,
+                    block_bytes, cudaMemcpyHostToDevice, nullptr) != cudaSuccess ||
+                cudaMemcpyAsync(
+                    reinterpret_cast<char*>(v_base) + device_offset,
+                    static_cast<const char*>(from.v.data()) + host_offset,
+                    block_bytes, cudaMemcpyHostToDevice, nullptr) != cudaSuccess) {
+                return false;
+            }
+            launched = true;
+        }
+    }
+    return !launched || cudaStreamSynchronize(nullptr) == cudaSuccess;
+}
+
 std::optional<DeviceLayerWeights> upload_layer_weights(const Config& config,
                                                        const BlockWeights& block,
                                                        std::string* error) {
@@ -189,16 +320,9 @@ bool DeviceModel::bind_paged_kv(DeviceModelState* state,
         pool->block_tokens <= 0) {
         return false;
     }
-    const auto shape = attention_geometry(config_);
-    if (!shape || pool->kv_dim != shape->kv_dim ||
-        blocks.size() > static_cast<std::size_t>(pool->blocks) ||
-        pool->layers.size() != main_layer_count(config_)) {
+    if (!paged_pool_geometry(config_, pool) ||
+        blocks.size() > static_cast<std::size_t>(pool->blocks)) {
         return false;
-    }
-    for (std::uint32_t layer = 0; layer < pool->layers.size(); ++layer) {
-        if (is_full_attention_layer(config_, layer) && !pool->has_layer(layer)) {
-            return false;
-        }
     }
     std::vector<int> sorted(blocks);
     std::sort(sorted.begin(), sorted.end());
@@ -210,6 +334,7 @@ bool DeviceModel::bind_paged_kv(DeviceModelState* state,
     }
     DevicePagedState bound;
     bound.pool = pool;
+    bound.blocks = blocks;
     const std::size_t bytes = blocks.size() * sizeof(int);
     if (!bound.block_table.allocate(bytes) ||
         !bound.block_table.upload(blocks.data(), bytes)) {
@@ -461,20 +586,31 @@ bool DeviceModel::restore_state(DeviceModelState* state,
 bool DeviceModel::clone_state(const DeviceModelState& source,
                               DeviceModelState* destination) const {
     if (destination == nullptr || source.failed || destination->failed ||
-        source.paged.has_value() || destination->paged.has_value() ||
+        source.paged.has_value() != destination->paged.has_value() ||
         source.layers.size() != layers_.size() ||
         destination->layers.size() != layers_.size() || source.length < 0) {
         return false;
     }
-    const auto copy_layer = [&](const DeviceLayerState& from, DeviceLayerState* to) {
+    const bool paged = source.paged.has_value();
+    if (paged) {
+        const DevicePagedState& src = *source.paged;
+        const DevicePagedState& dst = *destination->paged;
+        if (!paged_pool_geometry(config_, src.pool) ||
+            !paged_pool_geometry(config_, dst.pool) ||
+            !src.covers(source.length, 0) || !dst.covers(source.length, 0)) {
+            return false;
+        }
+    }
+    const auto copy_layer = [&](const DeviceLayerState& from, DeviceLayerState* to,
+                                int copy_length) {
         const auto& from_attention = from.attention;
         auto& to_attention = to->attention;
-        if (from_attention.kv_dim > 0 && source.length > 0) {
+        if (from_attention.kv_dim > 0 && copy_length > 0) {
             if (!to_attention.reserve(from_attention.capacity,
                                       from_attention.kv_dim, 0)) {
                 return false;
             }
-            const std::size_t bytes = static_cast<std::size_t>(source.length) *
+            const std::size_t bytes = static_cast<std::size_t>(copy_length) *
                                       from_attention.kv_dim * sizeof(float);
             if (!to_attention.k.copy_prefix_from(from_attention.k, bytes) ||
                 !to_attention.v.copy_prefix_from(from_attention.v, bytes)) {
@@ -492,11 +628,50 @@ bool DeviceModel::clone_state(const DeviceModelState& source,
         return true;
     };
     for (std::size_t layer = 0; layer < source.layers.size(); ++layer) {
-        if (!copy_layer(source.layers[layer], &destination->layers[layer])) {
+        if (!copy_layer(source.layers[layer], &destination->layers[layer],
+                        source.length)) {
             return false;
         }
     }
-    if (!copy_layer(source.mtp, &destination->mtp)) return false;
+    if (!copy_layer(source.mtp, &destination->mtp, source.mtp_length)) {
+        return false;
+    }
+    if (paged && source.length > 0) {
+        const auto shape =
+            paged_pool_geometry(config_, source.paged->pool);
+        if (!shape) return false;
+        const DevicePagedState& src = *source.paged;
+        DevicePagedState& dst = *destination->paged;
+        const std::size_t kv_bytes =
+            static_cast<std::size_t>(source.length) * shape->kv_dim *
+            sizeof(float);
+        runtime::cuda::DeviceBuffer stage_k;
+        runtime::cuda::DeviceBuffer stage_v;
+        if (!stage_k.allocate(kv_bytes) || !stage_v.allocate(kv_bytes)) {
+            return false;
+        }
+        const int* src_table = src.table();
+        const int* dst_table = dst.table();
+        kc::DeferSync defer;
+        kc::Status status = kc::Status::Ok;
+        for (std::size_t layer = 0;
+             layer < layers_.size() && status == kc::Status::Ok; ++layer) {
+            if (!is_full_attention_layer(config_, layer)) continue;
+            status = kc::attention_kv_gather_paged(
+                src.pool->k(layer), src.pool->v(layer), src_table,
+                src.pool->block_tokens, 0, source.length, shape->kv_dim,
+                static_cast<float*>(stage_k.data()),
+                static_cast<float*>(stage_v.data()));
+            if (status == kc::Status::Ok) {
+                status = kc::attention_kv_append_paged(
+                    static_cast<const float*>(stage_k.data()),
+                    static_cast<const float*>(stage_v.data()),
+                    dst.pool->k(layer), dst.pool->v(layer), dst_table,
+                    dst.pool->block_tokens, 0, source.length, shape->kv_dim);
+            }
+        }
+        if (defer.finish(status) != kc::Status::Ok) return false;
+    }
     if (source.last_hidden_position >= 0) {
         const std::size_t hidden_bytes =
             static_cast<std::size_t>(config_.embedding_length) * sizeof(float);
@@ -586,15 +761,22 @@ bool DeviceModel::read_host_image(std::istream& in, DeviceHostImage* image) {
 
 bool DeviceModel::offload_state(const DeviceModelState& source,
                                 DeviceHostImage* image) const {
-    if (image == nullptr || source.failed || source.paged.has_value() ||
+    if (image == nullptr || source.failed ||
         source.layers.size() != layers_.size() || source.length < 0) {
         return false;
     }
-    const auto park = [&](const DeviceLayerState& from, DeviceHostLayer* to) {
+    const bool paged = source.paged.has_value();
+    if (paged &&
+        (!paged_pool_geometry(config_, source.paged->pool) ||
+         !source.paged->covers(source.length, 0))) {
+        return false;
+    }
+    const auto park = [&](const DeviceLayerState& from, DeviceHostLayer* to,
+                          int copy_length) {
         const auto& attention = from.attention;
         to->kv_dim = 0;
-        if (attention.kv_dim > 0 && source.length > 0) {
-            const std::size_t bytes = static_cast<std::size_t>(source.length) *
+        if (attention.kv_dim > 0 && copy_length > 0) {
+            const std::size_t bytes = static_cast<std::size_t>(copy_length) *
                                       attention.kv_dim * sizeof(float);
             if (!to->k.allocate(bytes) || !to->v.allocate(bytes) ||
                 !attention.k.download(to->k.data(), bytes) ||
@@ -617,9 +799,15 @@ bool DeviceModel::offload_state(const DeviceModelState& source,
     DeviceHostImage parked;
     parked.layers.resize(source.layers.size());
     for (std::size_t layer = 0; layer < source.layers.size(); ++layer) {
-        if (!park(source.layers[layer], &parked.layers[layer])) return false;
+        if (!park(source.layers[layer], &parked.layers[layer], source.length)) {
+            return false;
+        }
     }
-    if (!park(source.mtp, &parked.mtp)) return false;
+    if (paged && !paged_kv_to_host(config_, *source.paged, source.length,
+                                   &parked.layers)) {
+        return false;
+    }
+    if (!park(source.mtp, &parked.mtp, source.mtp_length)) return false;
     if (source.last_hidden_position >= 0) {
         const std::size_t hidden_bytes =
             static_cast<std::size_t>(config_.embedding_length) * sizeof(float);
@@ -638,14 +826,20 @@ bool DeviceModel::offload_state(const DeviceModelState& source,
 bool DeviceModel::reload_state(const DeviceHostImage& image,
                                DeviceModelState* destination) const {
     if (destination == nullptr || destination->failed ||
-        destination->paged.has_value() ||
         destination->layers.size() != layers_.size() ||
         image.layers.size() != layers_.size() || image.length < 0) {
         return false;
     }
-    const auto unpark = [&](const DeviceHostLayer& from, DeviceLayerState* to) {
-        if (from.kv_dim > 0 && image.length > 0) {
-            if (!to->attention.reserve(image.length, from.kv_dim, 0) ||
+    const bool paged = destination->paged.has_value();
+    if (paged &&
+        (!paged_pool_geometry(config_, destination->paged->pool) ||
+         !destination->paged->covers(image.length, 0))) {
+        return false;
+    }
+    const auto unpark = [&](const DeviceHostLayer& from, DeviceLayerState* to,
+                            bool skip_attention, int copy_length) {
+        if (!skip_attention && from.kv_dim > 0 && copy_length > 0) {
+            if (!to->attention.reserve(copy_length, from.kv_dim, 0) ||
                 !to->attention.k.upload(from.k.data(), from.k.size()) ||
                 !to->attention.v.upload(from.v.data(), from.v.size())) {
                 return false;
@@ -663,9 +857,20 @@ bool DeviceModel::reload_state(const DeviceHostImage& image,
         return true;
     };
     for (std::size_t layer = 0; layer < image.layers.size(); ++layer) {
-        if (!unpark(image.layers[layer], &destination->layers[layer])) return false;
+        const bool paged_layer =
+            paged && destination->paged->pool->has_layer(layer);
+        if (!unpark(image.layers[layer], &destination->layers[layer],
+                    paged_layer, image.length)) {
+            return false;
+        }
     }
-    if (!unpark(image.mtp, &destination->mtp)) return false;
+    if (paged && !paged_kv_from_host(config_, image.layers, image.length,
+                                     *destination->paged)) {
+        return false;
+    }
+    if (!unpark(image.mtp, &destination->mtp, false, image.mtp_length)) {
+        return false;
+    }
     if (image.last_hidden_position >= 0) {
         if (!destination->hidden_b.reserve(image.hidden.size()) ||
             !destination->hidden_b.upload(image.hidden.data(), image.hidden.size())) {

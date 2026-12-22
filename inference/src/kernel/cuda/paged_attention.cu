@@ -143,21 +143,32 @@ struct PagedKvWriteBatch {
 };
 
 template <bool Vector>
-__device__ __forceinline__ void copy_paged_kv_row(
-    const float* k_row, const float* v_row, float* k_pool, float* v_pool,
+__device__ __forceinline__ void copy_kv_pair(float* dst_k, float* dst_v,
+                                             const float* src_k,
+                                             const float* src_v, int kv_dim) {
+    const int width = Vector ? kv_dim / 4 : kv_dim;
+    for (int column = threadIdx.x; column < width; column += blockDim.x) {
+        copy_column<Vector>(dst_k, src_k, column);
+        copy_column<Vector>(dst_v, src_v, column);
+    }
+}
+
+__device__ __forceinline__ std::size_t paged_kv_offset(
     const int* block_table, int block_tokens, int position, int kv_dim) {
     const int logical = position / block_tokens;
     const int slot = position - logical * block_tokens;
     const int physical = block_table[logical];
+    return (static_cast<std::size_t>(physical) * block_tokens + slot) * kv_dim;
+}
+
+template <bool Vector>
+__device__ __forceinline__ void copy_paged_kv_row(
+    const float* k_row, const float* v_row, float* k_pool, float* v_pool,
+    const int* block_table, int block_tokens, int position, int kv_dim) {
     const std::size_t destination =
-        (static_cast<std::size_t>(physical) * block_tokens + slot) * kv_dim;
-    const int width = Vector ? kv_dim / 4 : kv_dim;
-    float* k_dst = k_pool + destination;
-    float* v_dst = v_pool + destination;
-    for (int column = threadIdx.x; column < width; column += blockDim.x) {
-        copy_column<Vector>(k_dst, k_row, column);
-        copy_column<Vector>(v_dst, v_row, column);
-    }
+        paged_kv_offset(block_table, block_tokens, position, kv_dim);
+    copy_kv_pair<Vector>(k_pool + destination, v_pool + destination, k_row,
+                         v_row, kv_dim);
 }
 
 // One block per (sequence, row): blockIdx.y selects the sequence descriptor,
@@ -183,17 +194,42 @@ __global__ void kv_append_paged_kernel(const float* __restrict__ k,
     chain_trigger();
 }
 
-bool paged_pool_aligned(const float* k, const float* v, const float* k_pool,
-                        const float* v_pool, int kv_dim) {
-    return kv_dim % 4 == 0 && pointer_aligned_16(k) && pointer_aligned_16(v) &&
-           pointer_aligned_16(k_pool) && pointer_aligned_16(v_pool);
+template <bool Vector>
+__device__ __forceinline__ void gather_paged_kv_row(
+    const float* k_pool, const float* v_pool, const int* block_table,
+    int block_tokens, int position, int kv_dim, float* k_row, float* v_row) {
+    const std::size_t source =
+        paged_kv_offset(block_table, block_tokens, position, kv_dim);
+    copy_kv_pair<Vector>(k_row, v_row, k_pool + source, v_pool + source, kv_dim);
+}
+
+template <bool Vector>
+__global__ void kv_gather_paged_kernel(const float* __restrict__ k_pool,
+                                       const float* __restrict__ v_pool,
+                                       const int* __restrict__ block_table,
+                                       int block_tokens, int start_position,
+                                       int kv_dim, float* __restrict__ k_out,
+                                       float* __restrict__ v_out) {
+    chain_wait();
+    const int row = static_cast<int>(blockIdx.x);
+    gather_paged_kv_row<Vector>(
+        k_pool, v_pool, block_table, block_tokens, start_position + row, kv_dim,
+        k_out + static_cast<std::size_t>(row) * kv_dim,
+        v_out + static_cast<std::size_t>(row) * kv_dim);
+    chain_trigger();
+}
+
+bool paged_copy_aligned(const float* a, const float* b, const float* c,
+                        const float* d, int kv_dim) {
+    return kv_dim % 4 == 0 && pointer_aligned_16(a) && pointer_aligned_16(b) &&
+           pointer_aligned_16(c) && pointer_aligned_16(d);
 }
 
 Status launch_paged_append(const PagedKvWriteBatch& batch, int grid_rows,
                            int batch_count, const float* k, const float* v,
                            float* k_pool, float* v_pool, int block_tokens,
                            int kv_dim) {
-    const bool aligned = paged_pool_aligned(k, v, k_pool, v_pool, kv_dim);
+    const bool aligned = paged_copy_aligned(k, v, k_pool, v_pool, kv_dim);
     const int width = aligned ? kv_dim / 4 : kv_dim;
     const int threads = warp_threads(width);
     const dim3 grid(static_cast<unsigned>(grid_rows),
@@ -295,5 +331,33 @@ Status attention_kv_append_paged_batch(const float* k, const float* v,
     }
     return launch_paged_append(writes, 1, batch, k, v, k_pool, v_pool,
                                block_tokens, kv_dim);
+}
+
+Status attention_kv_gather_paged(const float* k_pool, const float* v_pool,
+                                 const int* block_table, int block_tokens,
+                                 int start_position, int rows, int kv_dim,
+                                 float* k_out, float* v_out) {
+    if (k_pool == nullptr || v_pool == nullptr || block_table == nullptr ||
+        k_out == nullptr || v_out == nullptr || block_tokens <= 0 ||
+        start_position < 0 || rows <= 0 || kv_dim <= 0 ||
+        static_cast<long long>(start_position) + rows > 0x7fffffffLL) {
+        return Status::Error;
+    }
+    const bool aligned =
+        paged_copy_aligned(k_pool, v_pool, k_out, v_out, kv_dim);
+    const int width = aligned ? kv_dim / 4 : kv_dim;
+    const int threads = warp_threads(width);
+    if (aligned) {
+        launch_chain(true, dim3(threads), kv_gather_paged_kernel<true>,
+                     dim3(static_cast<unsigned>(rows)), k_pool, v_pool,
+                     block_table, block_tokens, start_position, kv_dim,
+                     k_out, v_out);
+    } else {
+        launch_chain(true, dim3(threads), kv_gather_paged_kernel<false>,
+                     dim3(static_cast<unsigned>(rows)), k_pool, v_pool,
+                     block_table, block_tokens, start_position, kv_dim,
+                     k_out, v_out);
+    }
+    return finish_launch();
 }
 }  // namespace instinct::kernel::cuda

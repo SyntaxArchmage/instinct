@@ -49,6 +49,16 @@ Status attention_kv_append_paged(const float* k, const float* v, float* k_pool,
                                  int block_tokens, int start_position, int rows,
                                  int kv_dim);
 
+// Gather paged KV rows back to a contiguous buffer: positions
+// [start_position, start_position + rows) are read through the device
+// block_table from k_pool/v_pool [num_blocks, block_tokens, kv_dim] into
+// k_out/v_out [rows, kv_dim]. Synchronous; the inverse of
+// attention_kv_append_paged, used by paged state offload and cloning.
+Status attention_kv_gather_paged(const float* k_pool, const float* v_pool,
+                                 const int* block_table, int block_tokens,
+                                 int start_position, int rows, int kv_dim,
+                                 float* k_out, float* v_out);
+
 // Grouped decode paged append: row b of k/v [batch, kv_dim] is written at
 // positions[b] through block_tables[b] into the shared k_pool/v_pool slab.
 // block_tables and positions are host arrays of length batch; each table is a

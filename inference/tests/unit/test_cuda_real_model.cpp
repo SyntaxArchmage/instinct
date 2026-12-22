@@ -582,7 +582,7 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
     auto pool = DevicePagedKvPool::allocate(device_model.config(), 4, 4, &error);
     if (!pool) throw std::runtime_error("paged pool allocate: " + error);
     CHECK(!DevicePagedKvPool::allocate(device_model.config(), 0, 4, &error));
-    const std::vector<int> table = {2, 0, 3};  // covers 12 tokens
+    const std::vector<int> table = {2, 0, 3, 1};  // covers 16 tokens
     auto paged_state = device_model.new_state();
     CHECK(device_model.bind_paged_kv(&paged_state, &*pool, table));
     auto bad_state = device_model.new_state();
@@ -614,8 +614,8 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
     instinct::test::expect_close(logits, cpu_decode_logits,
                                  "cuda paged model decode", 0.15, 0.1);
 
-    // MTP draft, snapshot/restore and speculative decode are supported for
-    // paged states; clone/offload still reject them.
+    // MTP draft, snapshot/restore, clone, offload/reload and speculative
+    // decode are supported for paged states.
     DeviceBatchState batch_scratch;
     std::vector<float> mtp_logits(static_cast<std::size_t>(vocab));
     CHECK(device_model.mtp_decode(next, &paged_state, mtp_logits.data(),
@@ -631,18 +631,69 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
     CHECK(replay_first == replay_second);
     auto contiguous_snapshot_state = device_model.new_state();
     CHECK(!device_model.restore_state(&contiguous_snapshot_state, snapshot));
-    auto clone_destination = device_model.new_state();
-    CHECK(!device_model.clone_state(paged_state, &clone_destination));
-    DeviceHostImage image;
-    CHECK(!device_model.offload_state(paged_state, &image));
+
     auto contiguous_state = device_model.new_state();
     CHECK(device_model.forward(tokens.data(), seq, &contiguous_state, nullptr,
                                &error));
     DeviceSnapshot contiguous_snapshot;
     CHECK(device_model.save_state(contiguous_state, &contiguous_snapshot));
     CHECK(!device_model.restore_state(&paged_state, contiguous_snapshot));
-    CHECK(device_model.offload_state(contiguous_state, &image));
-    CHECK(!device_model.reload_state(image, &paged_state));
+    auto contiguous_clone = device_model.new_state();
+    CHECK(!device_model.clone_state(paged_state, &contiguous_clone));
+
+    auto clone_pool =
+        DevicePagedKvPool::allocate(device_model.config(), 4, 4, &error);
+    if (!clone_pool) throw std::runtime_error("clone paged pool: " + error);
+    auto clone_destination = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&clone_destination, &*clone_pool,
+                                     {0, 2, 1, 3}));
+    CHECK(device_model.clone_state(paged_state, &clone_destination));
+    std::vector<float> source_next(static_cast<std::size_t>(vocab));
+    std::vector<float> clone_next(static_cast<std::size_t>(vocab));
+    CHECK(device_model.decode(7, &paged_state, source_next.data(), &error));
+    CHECK(device_model.decode(7, &clone_destination, clone_next.data(), &error));
+    CHECK(source_next == clone_next);
+
+    DeviceHostImage paged_image;
+    CHECK(device_model.offload_state(paged_state, &paged_image));
+    CHECK(paged_image.length == paged_state.length);
+    auto reload_pool =
+        DevicePagedKvPool::allocate(device_model.config(), 4, 4, &error);
+    if (!reload_pool) throw std::runtime_error("reload paged pool: " + error);
+    auto reloaded_state = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&reloaded_state, &*reload_pool,
+                                     {1, 3, 0, 2}));
+    CHECK(device_model.reload_state(paged_image, &reloaded_state));
+    CHECK(reloaded_state.length == paged_state.length);
+    CHECK(reloaded_state.mtp_length == paged_state.mtp_length);
+    std::vector<float> source_after(static_cast<std::size_t>(vocab));
+    std::vector<float> reloaded_after(static_cast<std::size_t>(vocab));
+    CHECK(device_model.decode(8, &paged_state, source_after.data(), &error));
+    CHECK(device_model.decode(8, &reloaded_state, reloaded_after.data(),
+                              &error));
+    CHECK(source_after == reloaded_after);
+    std::vector<float> source_mtp(static_cast<std::size_t>(vocab));
+    std::vector<float> reloaded_mtp(static_cast<std::size_t>(vocab));
+    CHECK(device_model.mtp_decode(9, &paged_state, source_mtp.data(), &error));
+    CHECK(device_model.mtp_decode(9, &reloaded_state, reloaded_mtp.data(),
+                                  &error));
+    CHECK(source_mtp == reloaded_mtp);
+
+    // Host images are representation-agnostic: a contiguous image reloads into
+    // a bound paged destination through its block table.
+    DeviceHostImage contiguous_image;
+    CHECK(device_model.offload_state(contiguous_state, &contiguous_image));
+    auto cross_pool =
+        DevicePagedKvPool::allocate(device_model.config(), 4, 3, &error);
+    if (!cross_pool) throw std::runtime_error("cross paged pool: " + error);
+    auto cross_state = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&cross_state, &*cross_pool, {0, 1, 2}));
+    CHECK(device_model.reload_state(contiguous_image, &cross_state));
+    std::vector<float> cross_logits(static_cast<std::size_t>(vocab));
+    CHECK(device_model.decode(next, &cross_state, cross_logits.data(), &error));
+    instinct::test::expect_close(cross_logits, cpu_decode_logits,
+                                 "cuda paged reload contiguous image", 0.15,
+                                 0.1);
 
     auto short_state = device_model.new_state();
     CHECK(device_model.bind_paged_kv(&short_state, &*pool, {2}));

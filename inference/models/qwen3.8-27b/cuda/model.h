@@ -86,14 +86,15 @@ struct DeviceMtpWeights {
 struct DevicePagedState {
     DevicePagedKvPool* pool = nullptr;
     runtime::cuda::DeviceBuffer block_table;
+    // Host mirror of block_table in logical order, used for direct
+    // per-block host<->device transfers during offload/reload.
+    std::vector<int> blocks;
     DevicePagedAttentionWorkspace attention_workspace;
 
     const int* table() const {
         return static_cast<const int*>(block_table.data());
     }
-    int table_blocks() const {
-        return static_cast<int>(block_table.size() / sizeof(int));
-    }
+    int table_blocks() const { return static_cast<int>(blocks.size()); }
     // True when the bound pool/table can address `[0, length + seq)`.
     bool covers(int length, int seq) const {
         return pool != nullptr && table() != nullptr && table_blocks() > 0 &&
@@ -227,16 +228,20 @@ public:
 
     // Copies the complete mutable sequence state from a fresh new_state()
     // destination: attention/MTP KV caches, GDN buffers, last hidden, and the
-    // sequence counters. Returns false on a failed/mis-sized source or a
-    // device copy failure.
+    // sequence counters. Paged source and destination must both be bound to
+    // compatible pools with covering tables; their paged KV rows are copied
+    // through the block tables. Returns false on a failed/mis-sized source or
+    // a device copy failure.
     bool clone_state(const DeviceModelState& source,
                      DeviceModelState* destination) const;
 
-    // Parks `source` in pinned host memory (the same state clone_state copies)
-    // and rebuilds a device state from the image into a fresh new_state()
-    // destination. The caller drops the device state after offload_state to
-    // reclaim its memory. Both return false on a failed state, a size mismatch,
-    // or a copy failure.
+    // Parks `source` in pinned host memory (the same state clone_state copies;
+    // paged source rows are gathered through the block table) and rebuilds a
+    // device state from the image into a fresh new_state() destination
+    // (contiguous or bound-paged; paged destinations scatter the image rows
+    // through their block table). The caller drops the device state after
+    // offload_state to reclaim its memory. Both return false on a failed state,
+    // a size mismatch, or a copy failure.
     bool offload_state(const DeviceModelState& source, DeviceHostImage* image) const;
     // Bounds the pinned blocks kept for reuse between offloads (see
     // PinnedBuffer). Call once before the first offload.

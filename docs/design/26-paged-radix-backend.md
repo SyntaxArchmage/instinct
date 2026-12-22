@@ -57,8 +57,14 @@ Status: analysis
    paged pool/table），`mtp_decode` 与 greedy `speculative_step` 支持 paged 主 state；
    `forward_all_logits`、`save_state`/`restore_state` 支持 paged 主 state，snapshot
    记录 paged pool provenance 并校验同一 state/pool 与 block table 覆盖；
-   speculative 前预检 `length + 2` 覆盖。clone/offload 仍拒绝 paged state；paged
-   split-KV/GQA grouping 尚未实现。
+   speculative 前预检 `length + 2` 覆盖。
+   - paged 状态迁移：`attention_kv_gather_paged()` 提供 paged→contiguous 行 gather；
+   `clone_state` 支持 both-paged（gather+append，DeferSync 合并同步）或 both-contiguous；
+   `offload_state`/`reload_state` 支持 paged 主 state，按 host block table 做逐 logical
+   block 的 pinned D2H/H2D 直拷（无 dense device staging），`DeviceHostImage` 格式保持
+   representation-agnostic，可跨 contiguous/paged destination reload；同时修正 MTP draft
+   cache 在 clone/offload/reload 中按 `mtp_length` 处理。paged split-KV/GQA grouping 尚未
+   实现。
 3. **Serving 接入**：`Session`/`InterleavedSessions`/server 在 `backend: paged_radix` 下走
    radix cache 的 `probe/take/insert`，live sequence 的 block table 引用由 `BlockManager`
    refcount 保护；默认仍走 B，paged radix 由 `kv-cache-config.v1` 开关选择。
@@ -96,8 +102,8 @@ Status: analysis
 paged 间接寻址算子组已完成 prefill/decode、grouped decode 与 paged KV writer 的 GPU
 parity；模型侧已有 `DevicePagedKvPool` 与单层 `full_attention_block_paged`，并与连续
 block 在 tiny config 上对拍通过；`DeviceModelState` 的 paged 串行 forward/decode 、homogeneous paged grouped
-decode 与 paged MTP/speculative/snapshot 已在真实 27B 模型上对拍通过。paged clone/
-offload、serving 接线与 split-KV/GQA 分组优化尚未接入，`backend: paged_radix` 仍被
+decode、paged MTP/speculative/snapshot 与 clone/offload/reload 已在真实 27B 模型上
+对拍通过。serving 接线与 split-KV/GQA 分组优化尚未接入，`backend: paged_radix` 仍被
 server 拒绝，不会改变任何默认路径行为。
 
 ## 验证结果（2026-12-22）
@@ -243,6 +249,27 @@ server 拒绝，不会改变任何默认路径行为。
   prefill -0.21% / decode +0.16%，ctx-1024 prefill -0.34% / decode -0.09%，VRAM/RSS
   无变化。均在噪声内，默认路径未改行为，无 regression。
 
+## 验证结果（2026-12-22，paged clone / offload / reload）
+
+- 新增 `attention_kv_gather_paged()` 与 paged state 迁移支持：
+  `clone_state` 支持 both-paged（gather+append，`DeferSync` 单次同步）或 both-contiguous；
+  `offload_state`/`reload_state` 支持 paged 主 state，按 `DevicePagedState` 的 host block
+  mirror 做逐 logical block 的 pinned D2H/H2D 直拷（无 dense device staging），
+  `DeviceHostImage` 保持 representation-agnostic；修正 MTP draft cache 在
+  clone/offload/reload 中按 `mtp_length` 处理。
+- GPU 测试：`kernel.cuda_paged_attention` 增加 writer→pool→gather 往返与 mid-block
+  gather；`models.cuda_real_model` 在真实 27B 模型上验证 paged clone（独立 pool/table
+  decode logits 逐位一致）、paged offload/reload（含 MTP state，decode 与 MTP logits
+  逐位一致）、contiguous image → paged destination cross-format reload 与 CPU reference
+  一致。
+- `cmake --build build-cuda-release` 全量通过；真实 27B 模型 GPU 0 精确串行完整
+  ctest 57/57 通过。
+- 性能 regression：与 `02c05d8` 做 3 次交替 A/B（`var/perf/kv-paged-offload/`）。
+  batch c8（cache off）requests/s -0.47%、decode -0.24%、prefill -1.14%；session
+  replay cache-off +0.17%、cache-on +0.31%（命中数均为 12）；engine smoke ctx-128
+  prefill -0.10% / decode +0.25%，ctx-1024 prefill -0.15% / decode -0.31%，VRAM/RSS
+  无变化。均在噪声内，默认路径无 regression。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -259,11 +286,13 @@ server 拒绝，不会改变任何默认路径行为。
   尚未实现；当前 `full_attention_block_paged` 因此会跳过连续路径的 split decode 与
   prefill key-split 优化；公开 writer API 也还没有 grouped multi-row prefill 形态。
 - `DevicePagedKvPool` 与 paged serial `DeviceModel::forward`/`decode`、homogeneous paged
-  grouped decode、paged MTP/speculative/snapshot 已接线；paged clone/offload、mixed
-  paged/contiguous batch、动态 block_table 更新（append/reclaim 后重绑）与 serving 接线
-  尚未实现。`bind_paged_kv` 当前一次性同步上传 table；后续 serving 需要增量/异步更新
-  与 pool 生命周期约束。MTP draft KV 仍是 per-sequence contiguous，后续如需完全 paged
-  MTP 需要扩展 pool/table/budget。
+  grouped decode、paged MTP/speculative/snapshot 与 clone/offload/reload 已接线；mixed
+  paged/contiguous batch、mixed-representation clone、动态 block_table 更新（append/
+  reclaim 后重绑）与 serving 接线尚未实现。`bind_paged_kv` 当前一次性同步上传 table；
+  后续 serving 需要增量/异步更新与 pool 生命周期约束。MTP draft KV 仍是 per-sequence
+  contiguous，后续如需完全 paged MTP 需要扩展 pool/table/budget。
+- paged clone 仍经 dense device staging 做 gather+append（已有 DeferSync 单次同步）；
+  后续可改为直接 paged→paged copy kernel 并处理源/目的 physical block 重叠。
 - `full_attention_block_paged` 仍经 `k_new`/`v_new` staging 再 scatter，后续可融合进
   projection/QK-norm 写入；paged split-KV 需在 paged attention 中补齐并预热 split
   scratch。
