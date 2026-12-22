@@ -46,6 +46,18 @@ std::optional<AttentionGeometry> paged_pool_geometry(const Config& config,
     return shape;
 }
 
+bool valid_paged_blocks(const std::vector<int>& blocks, int pool_blocks) {
+    std::vector<int> sorted(blocks);
+    std::sort(sorted.begin(), sorted.end());
+    if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+        return false;
+    }
+    for (int block : blocks) {
+        if (block < 0 || block >= pool_blocks) return false;
+    }
+    return true;
+}
+
 // Direct per-block paged pool <-> pinned host image transfer (no dense device
 // staging): one async copy per logical block per K/V, one stream sync.
 bool paged_kv_to_host(const Config& config, const DevicePagedState& source,
@@ -321,16 +333,8 @@ bool DeviceModel::bind_paged_kv(DeviceModelState* state,
         return false;
     }
     if (!paged_pool_geometry(config_, pool) ||
-        blocks.size() > static_cast<std::size_t>(pool->blocks)) {
+        !valid_paged_blocks(blocks, pool->blocks)) {
         return false;
-    }
-    std::vector<int> sorted(blocks);
-    std::sort(sorted.begin(), sorted.end());
-    if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
-        return false;
-    }
-    for (int block : blocks) {
-        if (block < 0 || block >= pool->blocks) return false;
     }
     DevicePagedState bound;
     bound.pool = pool;
@@ -341,6 +345,51 @@ bool DeviceModel::bind_paged_kv(DeviceModelState* state,
         return false;
     }
     state->paged.emplace(std::move(bound));
+    return true;
+}
+
+bool DeviceModel::update_paged_kv_table(DeviceModelState* state,
+                                        const std::vector<int>& blocks) const {
+    if (state == nullptr || state->failed || !state->paged.has_value() ||
+        blocks.empty()) {
+        return false;
+    }
+    DevicePagedState& paged = *state->paged;
+    if (!paged_pool_geometry(config_, paged.pool) ||
+        static_cast<long long>(state->length) >
+            static_cast<long long>(blocks.size()) * paged.pool->block_tokens) {
+        return false;
+    }
+    const std::size_t kept =
+        std::min(paged.blocks.size(), blocks.size());
+    for (std::size_t i = 0; i < kept; ++i) {
+        if (paged.blocks[i] != blocks[i]) return false;
+    }
+    const std::size_t old_size = paged.blocks.size();
+    if (blocks.size() == old_size) return true;
+    if (blocks.size() < old_size) {
+        // Device table prefix already matches; later entries are never read.
+        paged.blocks = blocks;
+        return true;
+    }
+    std::vector<int> suffix(blocks.begin() + static_cast<std::ptrdiff_t>(kept),
+                            blocks.end());
+    if (!valid_paged_blocks(suffix, paged.pool->blocks)) return false;
+    for (std::size_t i = 0; i < kept; ++i) {
+        if (std::find(suffix.begin(), suffix.end(), blocks[i]) != suffix.end()) {
+            return false;
+        }
+    }
+    const std::size_t bytes = blocks.size() * sizeof(int);
+    if (!paged.block_table.reserve(bytes)) return false;
+    const std::size_t offset = old_size * sizeof(int);
+    const std::size_t suffix_bytes = suffix.size() * sizeof(int);
+    if (cudaMemcpy(static_cast<char*>(paged.block_table.data()) + offset,
+                   suffix.data(), suffix_bytes, cudaMemcpyHostToDevice) !=
+        cudaSuccess) {
+        return false;
+    }
+    paged.blocks = blocks;
     return true;
 }
 
@@ -637,37 +686,84 @@ bool DeviceModel::clone_state(const DeviceModelState& source,
         return false;
     }
     if (paged && source.length > 0) {
-        const auto shape =
-            paged_pool_geometry(config_, source.paged->pool);
+        const auto shape = paged_pool_geometry(config_, source.paged->pool);
         if (!shape) return false;
         const DevicePagedState& src = *source.paged;
         DevicePagedState& dst = *destination->paged;
-        const std::size_t kv_bytes =
-            static_cast<std::size_t>(source.length) * shape->kv_dim *
-            sizeof(float);
-        runtime::cuda::DeviceBuffer stage_k;
-        runtime::cuda::DeviceBuffer stage_v;
-        if (!stage_k.allocate(kv_bytes) || !stage_v.allocate(kv_bytes)) {
-            return false;
+        int start_row = 0;
+        if (src.pool == dst.pool &&
+            src.pool->block_tokens == dst.pool->block_tokens) {
+            const int bt = src.pool->block_tokens;
+            const int used = (source.length + bt - 1) / bt;
+            std::size_t common = 0;
+            while (common < static_cast<std::size_t>(used) &&
+                   common < src.blocks.size() && common < dst.blocks.size() &&
+                   src.blocks[common] == dst.blocks[common]) {
+                ++common;
+            }
+            start_row = std::min(source.length,
+                                 static_cast<int>(common) * bt);
         }
-        const int* src_table = src.table();
-        const int* dst_table = dst.table();
+        const int rows = source.length - start_row;
+        bool overlap = false;
+        if (rows > 0 && src.pool == dst.pool) {
+            const int sbt = src.pool->block_tokens;
+            const int dbt = dst.pool->block_tokens;
+            const int sb = (start_row / sbt) * sbt;
+            const int db = (start_row / dbt) * dbt;
+            const int s_begin = sb / sbt;
+            const int s_end =
+                (source.length + sbt - 1) / sbt;
+            const int d_begin = db / dbt;
+            const int d_end = (source.length + dbt - 1) / dbt;
+            for (int i = s_begin; i < s_end && !overlap; ++i) {
+                for (int j = d_begin; j < d_end; ++j) {
+                    if (src.blocks[static_cast<std::size_t>(i)] ==
+                        dst.blocks[static_cast<std::size_t>(j)]) {
+                        overlap = true;
+                        break;
+                    }
+                }
+            }
+        }
         kc::DeferSync defer;
         kc::Status status = kc::Status::Ok;
-        for (std::size_t layer = 0;
-             layer < layers_.size() && status == kc::Status::Ok; ++layer) {
-            if (!is_full_attention_layer(config_, layer)) continue;
-            status = kc::attention_kv_gather_paged(
-                src.pool->k(layer), src.pool->v(layer), src_table,
-                src.pool->block_tokens, 0, source.length, shape->kv_dim,
-                static_cast<float*>(stage_k.data()),
-                static_cast<float*>(stage_v.data()));
-            if (status == kc::Status::Ok) {
-                status = kc::attention_kv_append_paged(
-                    static_cast<const float*>(stage_k.data()),
-                    static_cast<const float*>(stage_v.data()),
-                    dst.pool->k(layer), dst.pool->v(layer), dst_table,
-                    dst.pool->block_tokens, 0, source.length, shape->kv_dim);
+        if (rows > 0 && !overlap) {
+            for (std::size_t layer = 0;
+                 layer < layers_.size() && status == kc::Status::Ok; ++layer) {
+                if (!is_full_attention_layer(config_, layer)) continue;
+                status = kc::attention_paged_kv_copy(
+                    src.pool->k(layer), src.pool->v(layer), src.table(),
+                    src.pool->block_tokens, dst.pool->k(layer),
+                    dst.pool->v(layer), dst.table(), dst.pool->block_tokens,
+                    start_row, rows, shape->kv_dim);
+            }
+        } else if (rows > 0) {
+            const std::size_t kv_bytes =
+                static_cast<std::size_t>(rows) * shape->kv_dim *
+                sizeof(float);
+            runtime::cuda::DeviceBuffer stage_k;
+            runtime::cuda::DeviceBuffer stage_v;
+            if (!stage_k.allocate(kv_bytes) || !stage_v.allocate(kv_bytes)) {
+                return false;
+            }
+            const int* src_table = src.table();
+            const int* dst_table = dst.table();
+            for (std::size_t layer = 0;
+                 layer < layers_.size() && status == kc::Status::Ok; ++layer) {
+                if (!is_full_attention_layer(config_, layer)) continue;
+                status = kc::attention_kv_gather_paged(
+                    src.pool->k(layer), src.pool->v(layer), src_table,
+                    src.pool->block_tokens, start_row, rows, shape->kv_dim,
+                    static_cast<float*>(stage_k.data()),
+                    static_cast<float*>(stage_v.data()));
+                if (status == kc::Status::Ok) {
+                    status = kc::attention_kv_append_paged(
+                        static_cast<const float*>(stage_k.data()),
+                        static_cast<const float*>(stage_v.data()),
+                        dst.pool->k(layer), dst.pool->v(layer), dst_table,
+                        dst.pool->block_tokens, start_row, rows, shape->kv_dim);
+                }
             }
         }
         if (defer.finish(status) != kc::Status::Ok) return false;

@@ -439,6 +439,106 @@ void check_paged_gather() {
               static_cast<float*>(dout_v.data())) == Status::Error);
 }
 
+void check_paged_copy() {
+    constexpr int kSrcBlock = 4;
+    constexpr int kDstBlock = 2;
+    constexpr int kKvDim = 128;
+    constexpr int kRows = 10;
+    const std::vector<int> src_table{5, 1, 7};
+    const std::vector<int> dst_table{9, 0, 7, 2, 11};
+    const std::vector<float> k =
+        instinct::test::pattern(kRows * kKvDim, 3, 93, 17);
+    const std::vector<float> v =
+        instinct::test::pattern(kRows * kKvDim, 7, 94, 19);
+    const int src_blocks = 9;
+    const int dst_blocks = 12;
+    const std::size_t src_values =
+        static_cast<std::size_t>(src_blocks) * kSrcBlock * kKvDim;
+    const std::size_t dst_values =
+        static_cast<std::size_t>(dst_blocks) * kDstBlock * kKvDim;
+    const std::size_t src_bytes = src_values * sizeof(float);
+    const std::size_t dst_bytes = dst_values * sizeof(float);
+    const std::size_t kv_bytes = k.size() * sizeof(float);
+    const std::size_t src_table_bytes = src_table.size() * sizeof(int);
+    const std::size_t dst_table_bytes = dst_table.size() * sizeof(int);
+    DeviceBuffer src_k;
+    DeviceBuffer src_v;
+    DeviceBuffer src_dtable;
+    DeviceBuffer dst_k;
+    DeviceBuffer dst_v;
+    DeviceBuffer dst_dtable;
+    DeviceBuffer dnew_k;
+    DeviceBuffer dnew_v;
+    CHECK(src_k.allocate(src_bytes));
+    CHECK(src_v.allocate(src_bytes));
+    CHECK(src_dtable.allocate(src_table_bytes));
+    CHECK(dst_k.allocate(dst_bytes));
+    CHECK(dst_v.allocate(dst_bytes));
+    CHECK(dst_dtable.allocate(dst_table_bytes));
+    CHECK(dnew_k.allocate(kv_bytes));
+    CHECK(dnew_v.allocate(kv_bytes));
+    const std::vector<float> src_guard(src_values, 50.0f);
+    const std::vector<float> src_v_guard(src_values, -50.0f);
+    const std::vector<float> dst_guard(dst_values, 70.0f);
+    const std::vector<float> dst_v_guard(dst_values, -70.0f);
+    CHECK(src_k.upload(src_guard.data(), src_bytes));
+    CHECK(src_v.upload(src_v_guard.data(), src_bytes));
+    CHECK(src_dtable.upload(src_table.data(), src_table_bytes));
+    CHECK(dst_k.upload(dst_guard.data(), dst_bytes));
+    CHECK(dst_v.upload(dst_v_guard.data(), dst_bytes));
+    CHECK(dst_dtable.upload(dst_table.data(), dst_table_bytes));
+    CHECK(dnew_k.upload(k.data(), kv_bytes));
+    CHECK(dnew_v.upload(v.data(), kv_bytes));
+    CHECK(instinct::kernel::cuda::attention_kv_append_paged(
+              static_cast<const float*>(dnew_k.data()),
+              static_cast<const float*>(dnew_v.data()),
+              static_cast<float*>(src_k.data()),
+              static_cast<float*>(src_v.data()),
+              static_cast<const int*>(src_dtable.data()), kSrcBlock, 0, kRows,
+              kKvDim) == Status::Ok);
+    CHECK(instinct::kernel::cuda::attention_paged_kv_copy(
+              static_cast<const float*>(src_k.data()),
+              static_cast<const float*>(src_v.data()),
+              static_cast<const int*>(src_dtable.data()), kSrcBlock,
+              static_cast<float*>(dst_k.data()),
+              static_cast<float*>(dst_v.data()),
+              static_cast<const int*>(dst_dtable.data()), kDstBlock, 0, kRows,
+              kKvDim) == Status::Ok);
+    std::vector<float> expected_k(dst_values, 70.0f);
+    std::vector<float> expected_v(dst_values, -70.0f);
+    fill_pool(expected_k, expected_v, kDstBlock, kKvDim, k, v, kRows,
+              dst_table);
+    std::vector<float> actual_k(dst_values);
+    std::vector<float> actual_v(dst_values);
+    CHECK(dst_k.download(actual_k.data(), dst_bytes));
+    CHECK(dst_v.download(actual_v.data(), dst_bytes));
+    CHECK(actual_k == expected_k);
+    CHECK(actual_v == expected_v);
+    CHECK(instinct::kernel::cuda::attention_paged_kv_copy(
+              nullptr, static_cast<const float*>(src_v.data()),
+              static_cast<const int*>(src_dtable.data()), kSrcBlock,
+              static_cast<float*>(dst_k.data()),
+              static_cast<float*>(dst_v.data()),
+              static_cast<const int*>(dst_dtable.data()), kDstBlock, 0, kRows,
+              kKvDim) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_kv_copy(
+              static_cast<const float*>(src_k.data()),
+              static_cast<const float*>(src_v.data()),
+              static_cast<const int*>(src_dtable.data()), 0,
+              static_cast<float*>(dst_k.data()),
+              static_cast<float*>(dst_v.data()),
+              static_cast<const int*>(dst_dtable.data()), kDstBlock, 0, kRows,
+              kKvDim) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_kv_copy(
+              static_cast<const float*>(src_k.data()),
+              static_cast<const float*>(src_v.data()),
+              static_cast<const int*>(src_dtable.data()), kSrcBlock,
+              static_cast<float*>(dst_k.data()),
+              static_cast<float*>(dst_v.data()),
+              static_cast<const int*>(dst_dtable.data()), kDstBlock, 0, 0,
+              kKvDim) == Status::Error);
+}
+
 // Two sequences share one physical prefix block while their tails live in
 // different physical blocks of the same pool; each sees only its own table.
 void check_shared_prefix_pool() {
@@ -665,6 +765,7 @@ int main() {
         check_paged_writer();
         check_paged_writer_batch();
         check_paged_gather();
+        check_paged_copy();
         check_shared_prefix_pool();
         check_argument_errors();
     });

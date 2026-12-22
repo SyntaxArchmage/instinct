@@ -701,6 +701,52 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
                                 &error));  // one 4-token block cannot cover 5
     CHECK(!short_state.failed);
 
+    // Dynamic block-table update: grow tables across prompt chunks, reject
+    // invalid updates without disturbing the state, and match a full-table
+    // reference run.
+    auto dyn_pool = DevicePagedKvPool::allocate(
+        device_model.config(), 4, 4, &error);
+    auto ref_pool = DevicePagedKvPool::allocate(
+        device_model.config(), 4, 4, &error);
+    if (!dyn_pool || !ref_pool) {
+        throw std::runtime_error("dynamic paged pool: " + error);
+    }
+    auto dyn_state = device_model.new_state();
+    auto ref_state = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&dyn_state, &*dyn_pool, {2}));
+    CHECK(device_model.bind_paged_kv(&ref_state, &*ref_pool, {2, 0, 3, 1}));
+    CHECK(device_model.forward(tokens.data(), 4, &dyn_state, nullptr, &error));
+    CHECK(device_model.forward(tokens.data(), 4, &ref_state, nullptr, &error));
+    CHECK(device_model.update_paged_kv_table(&dyn_state, {2, 0}));
+    CHECK(device_model.forward(tokens.data() + 4, 4, &dyn_state, nullptr,
+                               &error));
+    CHECK(device_model.forward(tokens.data() + 4, 4, &ref_state, nullptr,
+                               &error));
+    CHECK(device_model.update_paged_kv_table(&dyn_state, {2, 0, 3}));
+    std::vector<float> dyn_logits(static_cast<std::size_t>(vocab));
+    std::vector<float> ref_logits(static_cast<std::size_t>(vocab));
+    CHECK(device_model.forward(tokens.data() + 8, 1, &dyn_state,
+                               dyn_logits.data(), &error));
+    CHECK(device_model.forward(tokens.data() + 8, 1, &ref_state,
+                               ref_logits.data(), &error));
+    instinct::test::expect_close(dyn_logits, ref_logits,
+                                 "cuda paged dynamic table update", 1e-4,
+                                 1e-4);
+    CHECK(!device_model.update_paged_kv_table(&dyn_state, {2, 0}));
+    CHECK(!device_model.update_paged_kv_table(&dyn_state, {0, 2, 3}));
+    CHECK(!device_model.update_paged_kv_table(&dyn_state, {2, 2, 0}));
+    CHECK(!device_model.update_paged_kv_table(&dyn_state, {2, 0, 99}));
+    CHECK(!device_model.update_paged_kv_table(nullptr, {2, 0, 3}));
+    auto non_paged = device_model.new_state();
+    CHECK(!device_model.update_paged_kv_table(&non_paged, {0}));
+    std::vector<float> dyn_next(static_cast<std::size_t>(vocab));
+    std::vector<float> ref_next(static_cast<std::size_t>(vocab));
+    CHECK(device_model.decode(7, &dyn_state, dyn_next.data(), &error));
+    CHECK(device_model.decode(7, &ref_state, ref_next.data(), &error));
+    instinct::test::expect_close(dyn_next, ref_next,
+                                 "cuda paged dynamic table decode", 1e-4,
+                                 1e-4);
+
     // Paged grouped decode: two sequences share a physical prefix block while
     // their tails occupy different physical blocks of one pool. The batch rows
     // must match the paged serial/CPU references, and mixed states reject.

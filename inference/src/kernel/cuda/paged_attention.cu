@@ -204,6 +204,27 @@ __device__ __forceinline__ void gather_paged_kv_row(
 }
 
 template <bool Vector>
+__global__ void kv_copy_paged_kernel(const float* __restrict__ src_k_pool,
+                                     const float* __restrict__ src_v_pool,
+                                     const int* __restrict__ src_block_table,
+                                     int src_block_tokens,
+                                     float* __restrict__ dst_k_pool,
+                                     float* __restrict__ dst_v_pool,
+                                     const int* __restrict__ dst_block_table,
+                                     int dst_block_tokens, int start_position,
+                                     int kv_dim) {
+    chain_wait();
+    const int row = start_position + static_cast<int>(blockIdx.x);
+    const std::size_t source =
+        paged_kv_offset(src_block_table, src_block_tokens, row, kv_dim);
+    const std::size_t destination =
+        paged_kv_offset(dst_block_table, dst_block_tokens, row, kv_dim);
+    copy_kv_pair<Vector>(dst_k_pool + destination, dst_v_pool + destination,
+                         src_k_pool + source, src_v_pool + source, kv_dim);
+    chain_trigger();
+}
+
+template <bool Vector>
 __global__ void kv_gather_paged_kernel(const float* __restrict__ k_pool,
                                        const float* __restrict__ v_pool,
                                        const int* __restrict__ block_table,
@@ -331,6 +352,38 @@ Status attention_kv_append_paged_batch(const float* k, const float* v,
     }
     return launch_paged_append(writes, 1, batch, k, v, k_pool, v_pool,
                                block_tokens, kv_dim);
+}
+
+Status attention_paged_kv_copy(const float* src_k_pool, const float* src_v_pool,
+                               const int* src_block_table, int src_block_tokens,
+                               float* dst_k_pool, float* dst_v_pool,
+                               const int* dst_block_table, int dst_block_tokens,
+                               int start_position, int rows, int kv_dim) {
+    if (src_k_pool == nullptr || src_v_pool == nullptr ||
+        src_block_table == nullptr || dst_k_pool == nullptr ||
+        dst_v_pool == nullptr || dst_block_table == nullptr ||
+        src_block_tokens <= 0 || dst_block_tokens <= 0 || start_position < 0 ||
+        rows <= 0 || kv_dim <= 0 ||
+        static_cast<long long>(start_position) + rows > 0x7fffffffLL) {
+        return Status::Error;
+    }
+    const bool aligned = paged_copy_aligned(src_k_pool, src_v_pool, dst_k_pool,
+                                            dst_v_pool, kv_dim);
+    const int width = aligned ? kv_dim / 4 : kv_dim;
+    const int threads = warp_threads(width);
+    const dim3 grid(static_cast<unsigned>(rows));
+    if (aligned) {
+        launch_chain(true, dim3(threads), kv_copy_paged_kernel<true>, grid,
+                     src_k_pool, src_v_pool, src_block_table, src_block_tokens,
+                     dst_k_pool, dst_v_pool, dst_block_table, dst_block_tokens,
+                     start_position, kv_dim);
+    } else {
+        launch_chain(true, dim3(threads), kv_copy_paged_kernel<false>, grid,
+                     src_k_pool, src_v_pool, src_block_table, src_block_tokens,
+                     dst_k_pool, dst_v_pool, dst_block_table, dst_block_tokens,
+                     start_position, kv_dim);
+    }
+    return finish_launch();
 }
 
 Status attention_kv_gather_paged(const float* k_pool, const float* v_pool,

@@ -59,6 +59,16 @@ Status attention_kv_gather_paged(const float* k_pool, const float* v_pool,
                                  int start_position, int rows, int kv_dim,
                                  float* k_out, float* v_out);
 
+// Copy `length` logical KV rows directly between two paged pools through their
+// device block tables (source and destination may use different block_tokens
+// and physical block ids). Callers must avoid overlapping source/destination
+// rows within one launch when using the same pool. Synchronous.
+Status attention_paged_kv_copy(const float* src_k_pool, const float* src_v_pool,
+                               const int* src_block_table, int src_block_tokens,
+                               float* dst_k_pool, float* dst_v_pool,
+                               const int* dst_block_table, int dst_block_tokens,
+                               int start_position, int rows, int kv_dim);
+
 // Grouped decode paged append: row b of k/v [batch, kv_dim] is written at
 // positions[b] through block_tables[b] into the shared k_pool/v_pool slab.
 // block_tables and positions are host arrays of length batch; each table is a

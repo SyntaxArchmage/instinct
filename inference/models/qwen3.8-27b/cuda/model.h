@@ -168,6 +168,15 @@ public:
     bool bind_paged_kv(DeviceModelState* state, DevicePagedKvPool* pool,
                        const std::vector<int>& blocks) const;
 
+    // Replaces the paged state's logical->physical block table (host mirror +
+    // device table) while keeping the pool, GDN state and sequence length.
+    // Used after appending/reclaiming tail blocks; the already-mapped logical
+    // block ids must stay identical (KV rows are not moved), and the new table
+    // must cover the current length. Validates unique ids in range; on failure
+    // the state is unchanged.
+    bool update_paged_kv_table(DeviceModelState* state,
+                               const std::vector<int>& blocks) const;
+
     // tokens is host [seq] and must be in [0, vocab). logits is host [vocab] and
     // may be null for an intermediate chunk. Appends seq tokens to `state`.
     // One state belongs to one sequence; concurrent forward calls are not

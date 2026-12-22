@@ -59,12 +59,16 @@ Status: analysis
    记录 paged pool provenance 并校验同一 state/pool 与 block table 覆盖；
    speculative 前预检 `length + 2` 覆盖。
    - paged 状态迁移：`attention_kv_gather_paged()` 提供 paged→contiguous 行 gather；
-   `clone_state` 支持 both-paged（gather+append，DeferSync 合并同步）或 both-contiguous；
-   `offload_state`/`reload_state` 支持 paged 主 state，按 host block table 做逐 logical
-   block 的 pinned D2H/H2D 直拷（无 dense device staging），`DeviceHostImage` 格式保持
-   representation-agnostic，可跨 contiguous/paged destination reload；同时修正 MTP draft
-   cache 在 clone/offload/reload 中按 `mtp_length` 处理。paged split-KV/GQA grouping 尚未
-   实现。
+   `attention_paged_kv_copy()` 提供带 `start_position` 的直接 paged→paged copy；
+   `clone_state` 支持 both-paged 或 both-contiguous，paged clone 对同 pool 相同
+   block_tokens 的 identity prefix 跳过复制，剩余 suffix 在无 physical block 冲突时走
+   直接 copy kernel，冲突时回退 suffix gather+append staging；`offload_state`/
+   `reload_state` 支持 paged 主 state，按 host block table 做逐 logical block 的 pinned
+   D2H/H2D 直拷（无 dense device staging），`DeviceHostImage` 保持 representation-
+   agnostic，可跨 contiguous/paged destination reload；同时修正 MTP draft cache 在
+   clone/offload/reload 中按 `mtp_length` 处理。`update_paged_kv_table` 支持动态更新
+   tail table（prefix mapping 不变；相同表 early return、shrink 不写设备、append 复用
+   buffer 并增量上传 suffix）。paged split-KV/GQA grouping 尚未实现。
 3. **Serving 接入**：`Session`/`InterleavedSessions`/server 在 `backend: paged_radix` 下走
    radix cache 的 `probe/take/insert`，live sequence 的 block table 引用由 `BlockManager`
    refcount 保护；默认仍走 B，paged radix 由 `kv-cache-config.v1` 开关选择。
@@ -270,6 +274,26 @@ server 拒绝，不会改变任何默认路径行为。
   prefill -0.10% / decode +0.25%，ctx-1024 prefill -0.15% / decode -0.31%，VRAM/RSS
   无变化。均在噪声内，默认路径无 regression。
 
+## 验证结果（2026-12-22，paged copy / dynamic block table）
+
+- 新增 `attention_paged_kv_copy()`（支持 `start_position` 与不同 block_tokens 的源/目的
+  table）；paged clone 在同 pool 相同 block_tokens 下跳过 identity prefix，suffix 无
+  physical block 冲突时直接 copy，冲突时回退 suffix staging；新增
+  `DeviceModel::update_paged_kv_table()`：保留 prefix mapping，相同表 early return，
+  shrink 不写设备，append 复用 block_table buffer 并增量上传 suffix，拒绝 rewrite/
+  duplicate/out-of-range/short table。
+- GPU 测试：`kernel.cuda_paged_attention` 增加不同 block_tokens 的 paged→paged copy
+  精确对拍；`models.cuda_real_model` 在真实 27B 模型上验证跨 prefill chunk 动态增长
+  table 的 logits 与 full-table reference 一致，以及非法 table update 拒绝且 state
+  保持不变。
+- `cmake --build build-cuda-release` 全量通过；真实 27B 模型 GPU 0 精确串行完整
+  ctest 57/57 通过。
+- 性能 regression：与 `94d5223` 做 3 次交替 A/B（`var/perf/kv-paged-copy/`）。
+  batch c8（cache off）requests/s -0.49%、decode -0.29%、prefill -1.20%；session
+  replay cache-off +0.23%、cache-on +0.07%（命中数均为 12）；engine smoke ctx-128
+  prefill +0.27% / decode +0.06%，ctx-1024 prefill -0.18% / decode -0.11%，VRAM/RSS
+  无变化。均在噪声内，默认路径无 regression。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -286,13 +310,12 @@ server 拒绝，不会改变任何默认路径行为。
   尚未实现；当前 `full_attention_block_paged` 因此会跳过连续路径的 split decode 与
   prefill key-split 优化；公开 writer API 也还没有 grouped multi-row prefill 形态。
 - `DevicePagedKvPool` 与 paged serial `DeviceModel::forward`/`decode`、homogeneous paged
-  grouped decode、paged MTP/speculative/snapshot 与 clone/offload/reload 已接线；mixed
-  paged/contiguous batch、mixed-representation clone、动态 block_table 更新（append/
-  reclaim 后重绑）与 serving 接线尚未实现。`bind_paged_kv` 当前一次性同步上传 table；
-  后续 serving 需要增量/异步更新与 pool 生命周期约束。MTP draft KV 仍是 per-sequence
-  contiguous，后续如需完全 paged MTP 需要扩展 pool/table/budget。
-- paged clone 仍经 dense device staging 做 gather+append（已有 DeferSync 单次同步）；
-  后续可改为直接 paged→paged copy kernel 并处理源/目的 physical block 重叠。
+  grouped decode、paged MTP/speculative/snapshot、clone/offload/reload 与
+  `update_paged_kv_table` 已接线；mixed paged/contiguous batch、mixed-representation
+  clone 与 serving 接线尚未实现。`update_paged_kv_table` 保持 prefix mapping 不变并
+  增删 tail；后续 serving 需要与 scheduler `BlockTable`/reclaim 对接及可能的异步增量
+  上传、pool 生命周期约束。MTP draft KV 仍是 per-sequence contiguous，后续如需完全
+  paged MTP 需要扩展 pool/table/budget。
 - `full_attention_block_paged` 仍经 `k_new`/`v_new` staging 再 scatter，后续可融合进
   projection/QK-norm 写入；paged split-KV 需在 paged attention 中补齐并预热 split
   scratch。
