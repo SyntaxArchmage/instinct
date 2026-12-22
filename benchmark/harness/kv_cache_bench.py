@@ -78,7 +78,38 @@ def measure_hit(server: Path, model: Path, config: Path, prompt_tokens: int,
         if first.get("tokens") != second.get("tokens"):
             raise bench.BenchError("exact cache hit changed the generated token")
         return {"wall_ms": wall_s * 1000.0,
-                "prompt_ms": float(timings["prompt_ms"])}
+                "prompt_ms": float(timings["prompt_ms"]),
+                "tokens": second.get("tokens")}
+    finally:
+        bench.stop_server(process)
+
+
+def measure_prefill(server: Path, model: Path, config: Path,
+                    prompt_tokens: int, prefill_chunk: int,
+                    timeout_s: float) -> dict:
+    port = bench.free_port()
+    command = [
+        str(server), "--model", str(model), "--backend", "cuda",
+        "--port", str(port), "--prefill-chunk", str(prefill_chunk),
+        "--prefill-cache-tokens", "0",
+        "--kv-cache-config", str(config),
+    ]
+    bench.check_gpu_idle(bench.hardware_info())
+    process, _ = bench.start_server(command, port, 300.0, "kv-cache-bench-")
+    try:
+        tokens = bench.range_prompt_tokens(1000, prompt_tokens)
+        body = bench.generate_body(bench.token_csv(tokens), 1, 1, eos=-1,
+                                   temperature=0.0).encode()
+        _, payload = bench.http_json(f"http://127.0.0.1:{port}/generate",
+                                     timeout_s, body)
+        timings = payload.get("timings") or {}
+        if (timings.get("prompt_n") != prompt_tokens or
+                timings.get("cache_n") != 0):
+            raise bench.BenchError(
+                f"expected a cold prefill for {prompt_tokens} tokens, got "
+                f"timings={timings}")
+        return {"prompt_ms": float(timings["prompt_ms"]),
+                "tokens": payload.get("tokens")}
     finally:
         bench.stop_server(process)
 
@@ -87,37 +118,59 @@ def bench_ab(args, config: Path) -> list[dict]:
     servers = {"base": args.base_server, "candidate": args.candidate_server}
     labels = {name: server_label(path) for name, path in servers.items()}
     rows = {name: [] for name in servers}
+    prefill = args.workload == "prefill"
     for rep in range(args.reps):
         order = ["base", "candidate"] if rep % 2 == 0 else ["candidate", "base"]
         for name in order:
-            rows[name].append(measure_hit(servers[name], args.model, config,
-                                          args.prompt_tokens, args.timeout_s))
-            print(f"{name} rep {rep + 1}/{args.reps}: "
-                  f"prompt_ms={rows[name][-1]['prompt_ms']:.3f} "
-                  f"wall_ms={rows[name][-1]['wall_ms']:.3f}", flush=True)
+            if prefill:
+                measured = measure_prefill(
+                    servers[name], args.model, config, args.prompt_tokens,
+                    args.prefill_chunk, args.timeout_s)
+                print(f"{name} rep {rep + 1}/{args.reps}: "
+                      f"prompt_ms={measured['prompt_ms']:.3f}", flush=True)
+            else:
+                measured = measure_hit(servers[name], args.model, config,
+                                       args.prompt_tokens, args.timeout_s)
+                print(f"{name} rep {rep + 1}/{args.reps}: "
+                      f"prompt_ms={measured['prompt_ms']:.3f} "
+                      f"wall_ms={measured['wall_ms']:.3f}", flush=True)
+            rows[name].append(measured)
+    tokens = [v["tokens"] for values in rows.values() for v in values]
+    if any(value != tokens[0] for value in tokens):
+        raise bench.BenchError("candidate and base produced different tokens")
+    metrics = ("prompt_ms",) if prefill else ("prompt_ms", "wall_ms")
     medians = {
         name: {metric: statistics.median(v[metric] for v in values)
-               for metric in ("prompt_ms", "wall_ms")}
+               for metric in metrics}
         for name, values in rows.items()
     }
-    scenario = args.scenario or f"paged_radix_clone-exact-hit-{args.prompt_tokens}"
+    if args.scenario:
+        scenario = args.scenario
+    elif prefill:
+        scenario = (f"paged_prefill-p{args.prompt_tokens}"
+                    f"-chunk{args.prefill_chunk}")
+    else:
+        scenario = f"paged_radix_clone-exact-hit-{args.prompt_tokens}"
+    notes = {
+        "prompt_ms": ("median cold prefill; tokens match" if prefill else
+                      "median clone + 1-token decode; tokens match"),
+        "wall_ms": "median HTTP wall; tokens match",
+    }
     out = []
-    for metric, unit, note in (
-            ("prompt_ms", "ms", "median clone + 1-token decode; tokens match"),
-            ("wall_ms", "ms", "median HTTP wall; tokens match")):
+    for metric in metrics:
         base = medians["base"][metric]
         cand = medians["candidate"][metric]
         out.append({
             "scenario": scenario,
             "metric": metric,
-            "unit": unit,
+            "unit": "ms",
             "base_commit": labels["base"],
             "cand_commit": labels["candidate"],
             "base": f"{base:.3f}",
             "cand": f"{cand:.3f}",
             "delta_pct": f"{(cand - base) / base * 100.0:.1f}",
             "reps": str(args.reps),
-            "notes": note,
+            "notes": notes[metric],
         })
     return out
 
@@ -147,8 +200,8 @@ def update_csv(path: Path, new_rows: list[dict]) -> list[dict]:
 
 def markdown_table(rows: list[dict]) -> str:
     lines = [
-        "Paged KV clone benchmark on Qwen3.8-27B Q4_0 (H800 GPU 0; exact-hit "
-        "response after an aligned prompt; medians of alternating A/B reps):",
+        "Paged KV benchmark on Qwen3.8-27B Q4_0 (H800 GPU 0; medians of "
+        "alternating A/B reps; scenario notes in benchmark/readout/kv-cache.csv):",
         "",
         "| scenario | metric | before | after | delta | reps |",
         "|---|---|---|---|---|---|",
@@ -189,6 +242,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--candidate-server", type=Path, required=True)
     run.add_argument("--kv-cache-config", type=Path, default=None,
                      help="kv-cache-config.v1 JSON (default: paged_radix)")
+    run.add_argument("--workload", choices=("exact-hit", "prefill"),
+                     default="exact-hit")
+    run.add_argument("--prefill-chunk", type=int, default=128)
     run.add_argument("--prompt-tokens", type=int, default=4096)
     run.add_argument("--reps", type=int, default=3)
     run.add_argument("--scenario", default=None)
@@ -205,6 +261,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.prompt_tokens <= 0 or args.reps <= 0:
         parser.error("prompt-tokens and reps must be positive")
+    if args.prefill_chunk <= 0:
+        parser.error("prefill-chunk must be positive")
     for binary in (args.base_server, args.candidate_server):
         if not binary.is_file():
             parser.error(f"server not found: {binary}")
