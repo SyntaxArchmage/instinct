@@ -518,6 +518,28 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   单请求 `predicted_ms` 峰值中位 504.3 ms → 445.3 ms（-11.7%）。默认 contiguous
   路径未改。
 
+## 验证结果（2026-12-22，paged split decode gate/q8 epilogue 融合）
+
+- `attention_paged_split_batch` 增加可选 `gates`/`gate_stride`/`generation`：
+  combine kernel 模板增加 `Gated` 分支，从 folded registers 乘 sigmoid gate、写 out，
+  并按 contiguous `combine_split_head_shared<Gated=true>` 同样布局写 lane-major
+  q8 workspace values/scales（共享 `q8_workspace.cuh` 的 `q8_store_block`），成功后
+  `advance_q8_generation()` 返回 handle；gated 路径与 contiguous 一样限制 split <= 8
+  （超限返回 Unsupported）。`attention_core_batch_paged` 在
+  `grouped == 0 && deep > 0 && max_splits <= 8` 且 q8 gate 支持时走 fused path
+  （Unsupported 时回退 ungated split + 单独 gate，与 contiguous batch 一致），跳过单独
+  `sigmoid_mul_strided_q8` launch 并设置 `attn_activation` handle。
+- 正确性：`models.cuda_real_model` 的 batch decode exact parity（depth 97/4-split，
+  走 fused gate/q8 path）逐位通过；`kernel.cuda_paged_attention` 新增 gated batch
+  exact parity（output/q8 values/scales 同 ungated split + `sigmoid_mul_strided_q8`
+  逐位相等，含未分组/分组 shape）、非法 gate 参数与 gated split > 8 Unsupported 检查；
+  真实 27B 模型完整 ctest 57/57 通过（serial，201.21 s）；paged
+  `server_parity.py --prompt-tokens 512` 通过。
+- 性能（与 `033a32b`，paged config，512-token prompt hit 后 decode 64 tokens，
+  GPU 0 上 3 次交替 A/B，tokens 一致）：`predicted_ms` 中位 757.29 ms → 754.56 ms
+  （-0.36%，噪声内；主要收益是每层少一次 gate launch，计算仍占主导）。默认
+  contiguous 路径未改。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -539,7 +561,7 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     `q_len=1`）尚未做 shared-KV q-head grouping（contiguous batch 也未分组）；
   - paged split kernel 与 combine 仍是两个 kernel（尚未像 contiguous shallow
     `attention_split_combine_batch_kernel` 那样融合为 per-(seq,head) 单 kernel）；
-    split decode 的 gate/q8 epilogue 尚未融合（prefill split 的 gate/f16 已融合）；
+    prefill split 的 gate/f16 与 split decode 的 gate/q8 epilogue 均已融合；
     `attention_core_batch_paged` 的 deep decode 已改为 grouped split/combine 各一次
     launch（结果同 contiguous bitwise）；公开 writer API 也还没有 grouped multi-row
     prefill 形态；

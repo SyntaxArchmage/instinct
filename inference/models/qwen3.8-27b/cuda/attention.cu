@@ -805,6 +805,7 @@ kc::Status attention_core_batch_paged(
     float* split_out[kc::kBatchKernelMax];
     const int* split_tables[kc::kBatchKernelMax];
     float* split_partials[kc::kBatchKernelMax];
+    const float* split_gates[kc::kBatchKernelMax];
     int split_lens[kc::kBatchKernelMax];
     int split_counts[kc::kBatchKernelMax];
     if (status == kc::Status::Ok) {
@@ -820,6 +821,9 @@ kc::Status attention_core_batch_paged(
                 split_tables[deep] = block_tables[index];
                 split_partials[deep] =
                     partials + static_cast<std::size_t>(deep) * split_stride;
+                split_gates[deep] =
+                    qg + static_cast<std::size_t>(index) * (2 * dims.q_dim) +
+                    dims.key_length;
                 split_lens[deep] = total;
                 split_counts[deep] = splits;
                 ++deep;
@@ -832,40 +836,48 @@ kc::Status attention_core_batch_paged(
             }
         }
     }
-    if (status == kc::Status::Ok && grouped > 0) {
-        status = kc::attention_paged_batch(
-            q_ptrs, pool->k(layer), pool->v(layer), group_tables, kv_len,
-            pool->block_tokens, grouped, dims.heads, dims.kv_heads,
-            dims.key_length, out_ptrs);
-    }
-    if (status == kc::Status::Ok && deep > 0) {
-        status = kc::attention_paged_split_batch(
-            split_q, pool->k(layer), pool->v(layer), split_tables, split_lens,
-            split_counts, pool->block_tokens, deep, dims.heads, dims.kv_heads,
-            dims.key_length, split_partials, split_out);
-    }
     const int gate_stride = 2 * dims.key_length;
     const bool fused_gate_q8 =
         status == kc::Status::Ok && grouped == 0 && deep > 0 &&
         max_splits <= 8 && attn_activation != nullptr &&
         kc::sigmoid_mul_strided_q8_supported(batch * dims.heads,
                                              dims.key_length, gate_stride);
-    if (status == kc::Status::Ok) {
+    if (status == kc::Status::Ok && grouped > 0) {
+        status = kc::attention_paged_batch(
+            q_ptrs, pool->k(layer), pool->v(layer), group_tables, kv_len,
+            pool->block_tokens, grouped, dims.heads, dims.kv_heads,
+            dims.key_length, out_ptrs);
+    }
+    bool gated_fused = false;
+    if (status == kc::Status::Ok && deep > 0) {
         if (fused_gate_q8) {
             std::uint64_t generation = 0;
-            status = kc::sigmoid_mul_strided_q8(
-                attn, qg + dims.key_length, batch * dims.heads, dims.key_length,
-                gate_stride, attn, &generation);
+            status = kc::attention_paged_split_batch(
+                split_q, pool->k(layer), pool->v(layer), split_tables,
+                split_lens, split_counts, pool->block_tokens, deep,
+                dims.heads, dims.kv_heads, dims.key_length, split_partials,
+                split_out, split_gates, gate_stride, &generation);
             if (status == kc::Status::Ok) {
+                gated_fused = true;
                 attn_activation->seq = batch;
                 attn_activation->in_dim = dims.q_dim;
                 attn_activation->generation = generation;
+            } else if (status == kc::Status::Unsupported) {
+                status = kc::Status::Ok;
             }
-        } else {
-            status = kc::sigmoid_mul_strided(
-                attn, qg + dims.key_length, batch * dims.heads, dims.key_length,
-                gate_stride, attn);
         }
+        if (status == kc::Status::Ok && !gated_fused) {
+            status = kc::attention_paged_split_batch(
+                split_q, pool->k(layer), pool->v(layer), split_tables,
+                split_lens, split_counts, pool->block_tokens, deep,
+                dims.heads, dims.kv_heads, dims.key_length, split_partials,
+                split_out);
+        }
+    }
+    if (status == kc::Status::Ok && !gated_fused) {
+        status = kc::sigmoid_mul_strided(
+            attn, qg + dims.key_length, batch * dims.heads, dims.key_length,
+            gate_stride, attn);
     }
     return defer.finish(status);
 }

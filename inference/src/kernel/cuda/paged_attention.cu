@@ -377,6 +377,7 @@ struct PagedSplitBatch {
     const int* block_table[kBatchKernelMax];
     float* partials[kBatchKernelMax];
     float* out[kBatchKernelMax];
+    const float* gate[kBatchKernelMax];
     int kv_len[kBatchKernelMax];
     int splits[kBatchKernelMax];
 };
@@ -423,11 +424,12 @@ __global__ void attention_paged_split_batch_kernel(
 // order relative to the overall max, then the quarters fold in warp order.
 // Keeping the same arithmetic makes the paged result bitwise with the
 // contiguous split path.
-template <int Values, int CombineWarps>
+template <int Values, int CombineWarps, bool Gated>
 __device__ __forceinline__ void paged_combine_head(
     const float* __restrict__ partials, int head, int heads, int splits,
-    float* __restrict__ out, float* quarter_max, float* quarter_sum,
-    float* quarter_values) {
+    float* __restrict__ out, const float* __restrict__ gate, int gate_stride,
+    int8_t* __restrict__ q8, float* __restrict__ scales, float* quarter_max,
+    float* quarter_sum, float* quarter_values) {
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -481,14 +483,28 @@ __device__ __forceinline__ void paged_combine_head(
         for (int quarter = 1; quarter < CombineWarps; ++quarter) {
             value += quarter_values[quarter * kHeadDim + dimension];
         }
-        out[head * kHeadDim + dimension] = value * inv_total;
+        const float raw = value * inv_total;
+        if constexpr (!Gated) {
+            out[head * kHeadDim + dimension] = raw;
+        } else {
+            const float result =
+                raw * sigmoid_value(
+                          gate[static_cast<std::size_t>(head) * gate_stride +
+                               dimension]);
+            const std::size_t index =
+                static_cast<std::size_t>(head) * kHeadDim + dimension;
+            out[index] = result;
+            // Threads 0..kHeadDim-1 form full warps, one per q8 block.
+            q8_store_block(result, q8, scales, index - lane);
+        }
     }
 }
 
-template <int Values, int CombineWarps>
+template <int Values, int CombineWarps, bool Gated>
 __launch_bounds__(32 * CombineWarps)
-__global__ void attention_paged_combine_batch_kernel(PagedSplitBatch batch,
-                                                     int heads) {
+__global__ void attention_paged_combine_batch_kernel(
+    PagedSplitBatch batch, int heads, int gate_stride,
+    int8_t* __restrict__ q8, float* __restrict__ scales) {
     chain_wait();
     constexpr int kHeadDim = Values * 32;
     __shared__ float quarter_max[CombineWarps];
@@ -496,9 +512,18 @@ __global__ void attention_paged_combine_batch_kernel(PagedSplitBatch batch,
     __shared__ float quarter_values[CombineWarps * kHeadDim];
     const int sequence = static_cast<int>(blockIdx.y);
     const int head = static_cast<int>(blockIdx.x);
-    paged_combine_head<Values, CombineWarps>(
+    int8_t* q8_sequence = q8;
+    float* scales_sequence = scales;
+    if constexpr (Gated) {
+        const std::size_t sequence_values =
+            static_cast<std::size_t>(sequence) * heads * kHeadDim;
+        q8_sequence = q8 + sequence_values;
+        scales_sequence = scales + sequence_values / kQ8BlockValues;
+    }
+    paged_combine_head<Values, CombineWarps, Gated>(
         batch.partials[sequence], head, heads, batch.splits[sequence],
-        batch.out[sequence], quarter_max, quarter_sum, quarter_values);
+        batch.out[sequence], batch.gate[sequence], gate_stride, q8_sequence,
+        scales_sequence, quarter_max, quarter_sum, quarter_values);
     chain_trigger();
 }
 
@@ -546,27 +571,36 @@ constexpr PagedSplitBatchLauncher kPagedSplitBatchLaunchers[] = {
     launch_paged_split_batch<5>, launch_paged_split_batch<6>,
     launch_paged_split_batch<7>, launch_paged_split_batch<8>};
 
-template <int Values, int CombineWarps>
+template <int Values, int CombineWarps, bool Gated>
 void launch_paged_combine_batch_impl(PagedSplitBatch batch, int batch_count,
-                                     int heads) {
+                                     int heads, int gate_stride,
+                                     int8_t* q8, float* scales) {
     launch_chain(true, dim3(32 * CombineWarps),
-                 attention_paged_combine_batch_kernel<Values, CombineWarps>,
+                 attention_paged_combine_batch_kernel<Values, CombineWarps,
+                                                      Gated>,
                  dim3(static_cast<unsigned>(heads),
                       static_cast<unsigned>(batch_count)),
-                 batch, heads);
+                 batch, heads, gate_stride, q8, scales);
 }
 
 template <int Values>
 void launch_paged_combine_batch(PagedSplitBatch batch, int batch_count,
-                                int heads, int max_splits) {
-    if (max_splits <= 8) {
-        launch_paged_combine_batch_impl<Values, 8>(batch, batch_count, heads);
+                                int heads, int max_splits, int gate_stride,
+                                int8_t* q8, float* scales) {
+    if (q8 != nullptr) {
+        launch_paged_combine_batch_impl<Values, 8, true>(
+            batch, batch_count, heads, gate_stride, q8, scales);
+    } else if (max_splits <= 8) {
+        launch_paged_combine_batch_impl<Values, 8, false>(
+            batch, batch_count, heads, gate_stride, q8, scales);
     } else {
-        launch_paged_combine_batch_impl<Values, 32>(batch, batch_count, heads);
+        launch_paged_combine_batch_impl<Values, 32, false>(
+            batch, batch_count, heads, gate_stride, q8, scales);
     }
 }
 
-using PagedCombineBatchLauncher = void (*)(PagedSplitBatch, int, int, int);
+using PagedCombineBatchLauncher = void (*)(PagedSplitBatch, int, int, int,
+                                           int, int8_t*, float*);
 constexpr PagedCombineBatchLauncher kPagedCombineBatchLaunchers[] = {
     launch_paged_combine_batch<1>, launch_paged_combine_batch<2>,
     launch_paged_combine_batch<3>, launch_paged_combine_batch<4>,
@@ -1173,12 +1207,18 @@ Status attention_paged_split_batch(
     const float* const* q, const float* k_pool, const float* v_pool,
     const int* const* block_tables, const int* kv_len, const int* splits,
     int block_tokens, int batch, int heads, int kv_heads, int head_dim,
-    float* const* partials, float* const* out) {
+    float* const* partials, float* const* out, const float* const* gates,
+    int gate_stride, std::uint64_t* generation) {
     if (q == nullptr || k_pool == nullptr || v_pool == nullptr ||
         block_tables == nullptr || kv_len == nullptr || splits == nullptr ||
         partials == nullptr || out == nullptr || block_tokens <= 0 ||
         batch <= 0 || batch > kBatchKernelMax ||
         !valid_attention_gqa(heads, kv_heads, head_dim)) {
+        return Status::Error;
+    }
+    const bool gated = gates != nullptr;
+    if (gated != (generation != nullptr) ||
+        (gated && gate_stride < head_dim)) {
         return Status::Error;
     }
     if (head_dim % 32 != 0) return Status::Unsupported;
@@ -1202,12 +1242,18 @@ Status attention_paged_split_batch(
         descriptors.out[index] = out[index];
         descriptors.kv_len[index] = kv_len[index];
         descriptors.splits[index] = splits[index];
+        if (gated) {
+            if (gates[index] == nullptr) return Status::Error;
+            descriptors.gate[index] = gates[index];
+        }
         sum_splits += splits[index];
         if (index == 0 || splits[index] < min_splits) {
             min_splits = splits[index];
         }
         if (splits[index] > max_splits) max_splits = splits[index];
     }
+    // Gated combine shares the contiguous fused shallow path's split limit.
+    if (gated && max_splits > 8) return Status::Unsupported;
     const long long single_head_warps =
         static_cast<long long>(heads) * sum_splits;
     const int candidate = attention_split_heads_per_warp(
@@ -1219,12 +1265,26 @@ Status attention_paged_split_batch(
     const long long total_warps =
         static_cast<long long>(heads / heads_per_warp) * sum_splits;
     if (total_warps > 0x7fffffffLL) return Status::Error;
+    int8_t* q8 = nullptr;
+    float* scales = nullptr;
+    if (gated) {
+        if (!ensure_q8_workspace(static_cast<std::size_t>(batch) *
+                                 static_cast<std::size_t>(heads) *
+                                 static_cast<std::size_t>(head_dim))) {
+            return Status::Error;
+        }
+        q8 = q8_workspace.values;
+        scales = q8_workspace.scales;
+    }
     kPagedSplitBatchLaunchers[values - 1](
         descriptors, static_cast<int>(total_warps), k_pool, v_pool,
         block_tokens, heads, kv_heads, heads_per_warp);
     kPagedCombineBatchLaunchers[values - 1](descriptors, batch, heads,
-                                          max_splits);
-    return finish_launch();
+                                            max_splits, gate_stride, q8,
+                                            scales);
+    const Status status = finish_launch();
+    if (status == Status::Ok && gated) *generation = advance_q8_generation();
+    return status;
 }
 
 Status attention_paged_prefill_split(

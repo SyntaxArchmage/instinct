@@ -1,6 +1,8 @@
 #include "kernel/cuda/attention.h"
 #include "kernel/cuda/batch_limits.h"
+#include "kernel/cuda/elementwise.h"
 #include "kernel/cuda/paged_attention.h"
+#include "kernel/cuda/q8_workspace.cuh"
 
 #include "cuda_fixture.h"
 
@@ -574,6 +576,67 @@ void expect_contiguous_split_exact(
     instinct::test::expect_close(actual, expected, name, 0.0f, 0.0f);
 }
 
+void expect_contiguous_split_q8_exact(
+    const float* q_device, const std::vector<float>& q,
+    const std::vector<float>& k_logical, const std::vector<float>& v_logical,
+    const std::vector<float>& gate, int gate_stride, int kv_len, int heads,
+    int kv_heads, int head_dim, int splits,
+    const std::vector<float>& actual_out,
+    const std::vector<std::int8_t>& actual_q8,
+    const std::vector<float>& actual_scales, const char* name) {
+    const std::size_t q_bytes = q.size() * sizeof(float);
+    const std::size_t k_bytes = k_logical.size() * sizeof(float);
+    const std::size_t gate_bytes = gate.size() * sizeof(float);
+    const std::size_t partials_values =
+        static_cast<std::size_t>(heads) * splits * (head_dim + 2);
+    DeviceBuffer ck;
+    DeviceBuffer cv;
+    DeviceBuffer cgate;
+    DeviceBuffer cpartials;
+    DeviceBuffer cout;
+    CHECK(ck.allocate(k_bytes));
+    CHECK(cv.allocate(k_bytes));
+    CHECK(cgate.allocate(gate_bytes));
+    CHECK(cpartials.allocate(partials_values * sizeof(float)));
+    CHECK(cout.allocate(q_bytes));
+    CHECK(ck.upload(k_logical.data(), k_bytes));
+    CHECK(cv.upload(v_logical.data(), k_bytes));
+    CHECK(cgate.upload(gate.data(), gate_bytes));
+    CHECK(instinct::kernel::cuda::attention_split(
+              q_device, static_cast<const float*>(ck.data()),
+              static_cast<const float*>(cv.data()), kv_len, heads, kv_heads,
+              head_dim, splits, static_cast<float*>(cpartials.data()),
+              static_cast<float*>(cout.data())) == Status::Ok);
+    std::uint64_t generation = 0;
+    CHECK(instinct::kernel::cuda::sigmoid_mul_strided_q8(
+              static_cast<const float*>(cout.data()),
+              static_cast<const float*>(cgate.data()), heads, head_dim,
+              gate_stride, static_cast<float*>(cout.data()), &generation) ==
+          Status::Ok);
+    CHECK(generation != 0);
+    std::vector<float> expected_out(q.size());
+    CHECK(cout.download(expected_out.data(), q_bytes));
+    const std::size_t q8_values = static_cast<std::size_t>(heads) * head_dim;
+    const std::size_t q8_scales =
+        q8_values / instinct::kernel::cuda::kQ8BlockValues;
+    std::vector<std::int8_t> expected_q8(q8_values);
+    std::vector<float> expected_scales(q8_scales);
+    instinct::test::check_cuda(
+        cudaMemcpy(expected_q8.data(),
+                   instinct::kernel::cuda::q8_workspace.values,
+                   q8_values * sizeof(std::int8_t), cudaMemcpyDeviceToHost),
+        "copy contiguous split q8 values");
+    instinct::test::check_cuda(
+        cudaMemcpy(expected_scales.data(),
+                   instinct::kernel::cuda::q8_workspace.scales,
+                   q8_scales * sizeof(float), cudaMemcpyDeviceToHost),
+        "copy contiguous split q8 scales");
+    CHECK(actual_out == expected_out);
+    CHECK(actual_q8 == expected_q8);
+    CHECK(actual_scales == expected_scales);
+    (void)name;
+}
+
 void run_split_case(int kv_len, int heads, int kv_heads, int head_dim,
                     int block_tokens, int splits,
                     const std::vector<int>& table, int seed, const char* name,
@@ -754,7 +817,7 @@ void check_paged_split_batch() {
                               const std::vector<int>& split_counts,
                               const std::vector<std::vector<int>>& tables,
                               const std::vector<int>& seeds,
-                              const char* name) {
+                              const char* name, bool gated = false) {
         const int batch = static_cast<int>(kv_lens.size());
         CHECK(batch >= 1 && batch <= instinct::kernel::cuda::kBatchKernelMax);
         const std::size_t row =
@@ -796,10 +859,14 @@ void check_paged_split_batch() {
         std::vector<DeviceBuffer> out_bufs(static_cast<std::size_t>(batch));
         std::vector<DeviceBuffer> table_bufs(static_cast<std::size_t>(batch));
         std::vector<DeviceBuffer> partial_bufs(static_cast<std::size_t>(batch));
+        std::vector<DeviceBuffer> gate_bufs(static_cast<std::size_t>(batch));
+        std::vector<std::vector<float>> gates;
         std::vector<const float*> q_ptrs(static_cast<std::size_t>(batch));
         std::vector<float*> out_ptrs(static_cast<std::size_t>(batch));
         std::vector<const int*> table_ptrs(static_cast<std::size_t>(batch));
         std::vector<float*> partial_ptrs(static_cast<std::size_t>(batch));
+        std::vector<const float*> gate_ptrs(static_cast<std::size_t>(batch));
+        const int gate_stride = gated ? 2 * head_dim : 0;
         CHECK(dk.allocate(pool_bytes));
         CHECK(dv.allocate(pool_bytes));
         CHECK(dk.upload(pool_k.data(), pool_bytes));
@@ -823,21 +890,86 @@ void check_paged_split_batch() {
             table_ptrs[slot] = static_cast<const int*>(table_bufs[slot].data());
             partial_ptrs[slot] =
                 static_cast<float*>(partial_bufs[slot].data());
+            if (gated) {
+                gates.push_back(instinct::test::pattern(
+                    static_cast<std::size_t>(heads) * gate_stride, 9,
+                    seeds[slot] + 3, 29));
+                CHECK(gate_bufs[slot].allocate(
+                    gates.back().size() * sizeof(float)));
+                CHECK(gate_bufs[slot].upload(
+                    gates.back().data(), gates.back().size() * sizeof(float)));
+                gate_ptrs[slot] =
+                    static_cast<const float*>(gate_bufs[slot].data());
+            }
         }
+        std::uint64_t generation = 0;
         CHECK(instinct::kernel::cuda::attention_paged_split_batch(
                   q_ptrs.data(), static_cast<const float*>(dk.data()),
                   static_cast<const float*>(dv.data()), table_ptrs.data(),
                   kv_lens.data(), split_counts.data(), block_tokens, batch,
                   heads, kv_heads, head_dim, partial_ptrs.data(),
-                  out_ptrs.data()) == Status::Ok);
+                  out_ptrs.data(), gated ? gate_ptrs.data() : nullptr,
+                  gate_stride, gated ? &generation : nullptr) == Status::Ok);
+        if (gated) CHECK(generation != 0);
+        std::vector<std::int8_t> paged_q8;
+        std::vector<float> paged_scales;
+        if (gated) {
+            const std::size_t per_sequence_values =
+                static_cast<std::size_t>(heads) * head_dim;
+            const std::size_t per_sequence_scales =
+                per_sequence_values / instinct::kernel::cuda::kQ8BlockValues;
+            const std::size_t total_values =
+                static_cast<std::size_t>(batch) * per_sequence_values;
+            const std::size_t total_scales =
+                static_cast<std::size_t>(batch) * per_sequence_scales;
+            paged_q8.resize(total_values);
+            paged_scales.resize(total_scales);
+            instinct::test::check_cuda(
+                cudaMemcpy(paged_q8.data(),
+                           instinct::kernel::cuda::q8_workspace.values,
+                           total_values * sizeof(std::int8_t),
+                           cudaMemcpyDeviceToHost),
+                "copy paged split q8 values");
+            instinct::test::check_cuda(
+                cudaMemcpy(paged_scales.data(),
+                           instinct::kernel::cuda::q8_workspace.scales,
+                           total_scales * sizeof(float),
+                           cudaMemcpyDeviceToHost),
+                "copy paged split q8 scales");
+        }
         for (int i = 0; i < batch; ++i) {
             const std::size_t slot = static_cast<std::size_t>(i);
             std::vector<float> actual(qs[slot].size());
             CHECK(out_bufs[slot].download(actual.data(), q_bytes));
-            expect_contiguous_split_exact(
-                q_ptrs[slot], qs[slot], ks[slot], vs[slot],
-                kv_lens[slot], heads, kv_heads, head_dim, split_counts[slot],
-                actual, name);
+            if (gated) {
+                const std::size_t per_sequence_values =
+                    static_cast<std::size_t>(heads) * head_dim;
+                const std::size_t per_sequence_scales =
+                    per_sequence_values /
+                    instinct::kernel::cuda::kQ8BlockValues;
+                std::vector<std::int8_t> actual_q8(
+                    paged_q8.begin() +
+                        static_cast<std::ptrdiff_t>(slot * per_sequence_values),
+                    paged_q8.begin() +
+                        static_cast<std::ptrdiff_t>((slot + 1) *
+                                                    per_sequence_values));
+                std::vector<float> actual_scales(
+                    paged_scales.begin() +
+                        static_cast<std::ptrdiff_t>(slot * per_sequence_scales),
+                    paged_scales.begin() +
+                        static_cast<std::ptrdiff_t>((slot + 1) *
+                                                    per_sequence_scales));
+                expect_contiguous_split_q8_exact(
+                    q_ptrs[slot], qs[slot], ks[slot], vs[slot], gates[slot],
+                    gate_stride, kv_lens[slot], heads, kv_heads, head_dim,
+                    split_counts[slot], actual, actual_q8, actual_scales,
+                    name);
+            } else {
+                expect_contiguous_split_exact(
+                    q_ptrs[slot], qs[slot], ks[slot], vs[slot], kv_lens[slot],
+                    heads, kv_heads, head_dim, split_counts[slot], actual,
+                    name);
+            }
         }
     };
     run_batch(8, 2, 64, 4, {10, 31}, {4, 8},
@@ -847,6 +979,13 @@ void check_paged_split_batch() {
               {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
                {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
               {303, 304}, "paged split batch grouped");
+    run_batch(8, 2, 64, 4, {10, 31}, {4, 8},
+              {{5, 1, 7}, {3, 0, 2, 4, 6, 9, 8, 10}}, {305, 306},
+              "paged split batch gated", true);
+    run_batch(16, 4, 128, 4, {37, 37}, {8, 8},
+              {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+               {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
+              {307, 308}, "paged split batch grouped gated", true);
     DeviceBuffer q;
     DeviceBuffer kp;
     DeviceBuffer vp;
@@ -880,6 +1019,20 @@ void check_paged_split_batch() {
     CHECK(instinct::kernel::cuda::attention_paged_split_batch(
               q_ptrs, kpp, vpp, t_ptrs, lens, counts, 4, 1, 4, 2, 48, p_ptrs,
               o_ptrs) == Status::Unsupported);
+    std::uint64_t generation = 0;
+    CHECK(instinct::kernel::cuda::attention_paged_split_batch(
+              q_ptrs, kpp, vpp, t_ptrs, lens, counts, 4, 1, 4, 2, 64, p_ptrs,
+              o_ptrs, q_ptrs, 128, nullptr) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_split_batch(
+              q_ptrs, kpp, vpp, t_ptrs, lens, counts, 4, 1, 4, 2, 64, p_ptrs,
+              o_ptrs, nullptr, 0, &generation) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_split_batch(
+              q_ptrs, kpp, vpp, t_ptrs, lens, counts, 4, 1, 4, 2, 64, p_ptrs,
+              o_ptrs, q_ptrs, 32, &generation) == Status::Error);
+    const int deep_counts[1] = {9};
+    CHECK(instinct::kernel::cuda::attention_paged_split_batch(
+              q_ptrs, kpp, vpp, t_ptrs, lens, deep_counts, 4, 1, 4, 2, 64,
+              p_ptrs, o_ptrs, q_ptrs, 64, &generation) == Status::Unsupported);
 }
 
 void check_paged_split() {

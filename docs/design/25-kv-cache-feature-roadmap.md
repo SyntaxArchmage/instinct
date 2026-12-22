@@ -79,8 +79,9 @@
     GQA HeadsPerWarp 配对（27B 下 chunk128 split -9.7%、chunk512 unsplit -3.7%）；
     paged split combine 已改为每 head 多 warp 并行 fold（2048-prompt hit 后 decode64
     `predicted_ms` -4.3%）；paged split decode 已加 GQA head grouping（4096-prompt hit
-    后 decode64 -2.3%，2048 depth 经 occupancy gate 保持中立）；paged block table 按
-    context capacity 预分配，decode 跨 block 增长不再 realloc/D2D copy；
+    后 decode64 -2.3%，2048 depth 经 occupancy gate 保持中立）；split decode 的
+    gate/q8 epilogue 已融合进 combine（条件与 contiguous batch 一致）；paged block
+    table 按 context capacity 预分配，decode 跨 block 增长不再 realloc/D2D copy；
   - `DevicePagedKvPool`、`full_attention_block_paged`、paged `DeviceModel` serial/grouped
     decode（grouped deep decode 已用 grouped paged split/combine batch，结果同 contiguous
     bitwise；4 并发 deep decode wall -2.05%、predicted_ms 峰值 -11.7%）、

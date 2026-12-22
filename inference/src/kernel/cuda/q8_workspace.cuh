@@ -69,6 +69,21 @@ __device__ __forceinline__ float q8_block_max(float value) {
     }
     return max_abs;
 }
+
+// Quantizes one 32-value block held one value per lane across a full warp and
+// stores it in the lane-major layout with one scale per block. `block_base` is
+// the canonical element index of the block (a multiple of kQ8BlockValues) and
+// must be uniform across the warp.
+__device__ __forceinline__ void q8_store_block(float value,
+                                               std::int8_t* __restrict__ q8,
+                                               float* __restrict__ scales,
+                                               std::size_t block_base) {
+    const int lane = threadIdx.x & 31;
+    const float qscale = q8_scale(q8_block_max(value));
+    const std::int8_t quantized = q8_value(value, q8_inv_scale(qscale));
+    q8[block_base + q8_group_offset(lane >> 2) + (lane & 3)] = quantized;
+    if (lane == 0) scales[block_base / kQ8BlockValues] = qscale;
+}
 #endif
 
 // Thread-local int8 activation workspace, grown on demand. The engine runs one

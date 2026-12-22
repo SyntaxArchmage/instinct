@@ -1195,12 +1195,7 @@ __device__ __forceinline__ void combine_split_head_shared(
             out[index] = result;
             // Threads 0..kHeadDim-1 are full 32-lane warps, so each warp is
             // exactly one contiguous 32-value q8 block in canonical order.
-            const float qscale = q8_scale(q8_block_max(result));
-            const int8_t quantized =
-                q8_value(result, q8_inv_scale(qscale));
-            q8[index - lane + q8_group_offset(lane >> 2) + (lane & 3)] =
-                quantized;
-            if (lane == 0) scales[index / kQ8BlockValues] = qscale;
+            q8_store_block(result, q8, scales, index - lane);
         } else {
             out[head * kHeadDim + dimension] = raw;
         }

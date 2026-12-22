@@ -2,6 +2,8 @@
 
 #include "status.h"
 
+#include <cstdint>
+
 namespace instinct::kernel::cuda {
 // Causal GQA attention over one layer's paged KV pool. q is
 // [q_len, heads, head_dim]; k_pool and v_pool are
@@ -46,11 +48,19 @@ Status attention_paged_split(const float* q, const float* k_pool,
 // combine launch cover the whole group, with each row bitwise with
 // attention_paged_split. batch must be in 1..kBatchKernelMax; head_dim follows
 // the same multiple-of-32/at-most-256 bound as attention_paged. Synchronous.
+// Optional gated q8 epilogue for the whole batch: `gates` and `generation`
+// must be supplied together (else Error). When supplied, every split count
+// must be <= 8 (else Unsupported, matching the contiguous fused path); the
+// combine multiplies by sigmoid gate, fills `out`, and writes the lane-major
+// q8 workspace bitwise with ungated split + sigmoid_mul_strided_q8, and
+// *generation is advanced on success. `gate_stride >= head_dim`.
 Status attention_paged_split_batch(
     const float* const* q, const float* k_pool, const float* v_pool,
     const int* const* block_tables, const int* kv_len, const int* splits,
     int block_tokens, int batch, int heads, int kv_heads, int head_dim,
-    float* const* partials, float* const* out);
+    float* const* partials, float* const* out,
+    const float* const* gates = nullptr, int gate_stride = 0,
+    std::uint64_t* generation = nullptr);
 
 // Prefill key-split paged attention: q is [q_len, heads, head_dim] over a
 // paged KV pool with kv_len >= q_len, `splits` matching
