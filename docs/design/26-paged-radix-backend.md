@@ -410,6 +410,27 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   带 512-token 后缀 prefill 的 8192-prefix replay 中，hit turn 时间仍由 paged prefill
   attention 主导，clone 节省被摊薄；pool 预分配导致峰值 VRAM 未变。
 
+## 验证结果（2026-12-22，paged prefill paired-row / GQA head grouping）
+
+- `attention_paged_prefill_kernel`（unsplit prefill，`q_len > 1`）：每 warp 负责最多
+  2 个连续 query row 和 `HeadsPerWarp` 个相邻 q-head（`heads / kv_heads` 为偶数时
+  `HeadsPerWarp=2`，否则 1）；每个 key 只从 paged pool 加载一次 K/V，供
+  `2 * HeadsPerWarp` 个 state 复用；每个 state 的 key 顺序、dot、`warp_sum_pair` 与
+  `softmax_update` 和 contiguous 路径一致。paired warps ≥ 512 时走该 kernel，小 shape
+  仍走原有 unpaired row/head kernel；`attention_paged_prefill_split_kernel` 使用相同的
+  row/head 配对、partial layout 和不变的分块/combine。所有 head 的 pair reduction 先于
+  softmax update 发射以保留 ILP；split kernel 与 contiguous 一样使用 8 warp/block，
+  `__launch_bounds__(256, 2)`。
+- 正确性：`kernel.cuda_paged_attention` 新增 paired unsplit 27B shape 与 prefill split
+  exact 对拍（含 Values4/2/8）；真实 27B 模型完整 ctest 57/57 通过（serial，
+  204.93 s）；paged `server_parity.py` 512-token prompt 全量 pass。
+- 性能（相对 `9aab431`，paged config cache off，GPU 0 上 3 次交替 A/B，tokens 一致）：
+  - prompt=2048, prefill_chunk=128（prefill split 路径）：`prompt_ms` 中位
+    727.9 ms → 663.9 ms（-8.79%）；
+  - prompt=4096, prefill_chunk=512（unsplit paired 路径）：`prompt_ms` 中位
+    7892.5 ms → 7570.9 ms（-4.07%）；同条件 contiguous 参考约 7521 ms，paged 已接近
+    contiguous；默认 contiguous 路径代码未改。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint

@@ -213,6 +213,12 @@ void check_decode_and_prefill() {
     check_case(16, 32, 4, 4, 32, 8, {4, 2, 0, 3}, 7,
                "paged prefill MHA");
     check_case(1, 5, 4, 1, 128, 2, {6, 1, 4}, 8, "paged decode block size two");
+    std::vector<int> paired_table;
+    for (int block = 0; block < 30; ++block) {
+        paired_table.push_back((block * 7 + 5) % 31);
+    }
+    check_case(96, 96, 24, 4, 256, 4, paired_table, 9,
+               "paged paired prefill 27B shape");
 }
 
 void expect_written_rows(const std::vector<float>& k,
@@ -733,6 +739,8 @@ void check_paged_split() {
                                  "paged prefill split exact");
     run_prefill_split_exact_case(5, 260, 8, 2, 64, 4, 7, prefill_table, 202,
                                  "paged prefill split exact narrow");
+    run_prefill_split_exact_case(24, 300, 24, 4, 256, 4, 7, prefill_table, 203,
+                                 "paged prefill split exact 27B shape");
     DeviceBuffer q;
     DeviceBuffer kp;
     DeviceBuffer vp;

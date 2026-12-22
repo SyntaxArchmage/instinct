@@ -75,7 +75,8 @@
     `take_into`（尚未接入 serving `Session`/`PrefillCache` 的 token-hash probe/take/insert）；
   - CUDA `attention_paged` / `attention_paged_batch` / `attention_paged_split` /
     `attention_paged_prefill_split` / writer / gather / paged copy，span layout 与
-    combine fold 同 contiguous bitwise 对齐；
+    combine fold 同 contiguous bitwise 对齐；prefill unsplit/split 已加 Rows=2 +
+    GQA HeadsPerWarp 配对（27B 下 chunk128 split -8.8%、chunk512 unsplit -4.1%）；
   - `DevicePagedKvPool`、`full_attention_block_paged`、paged `DeviceModel` serial/grouped
     decode（grouped 逐 sequence 复用 paged split/combine，结果同 contiguous bitwise）、
     MTP/speculative/snapshot/clone/offload/reload、`update_paged_kv_table`；
@@ -92,7 +93,8 @@
     （-22.2%），tokens 一致。
   - 限制：`PagedRadixCache` 的 token-hash probe/take/insert 尚未接入 serving；partial
     tail 仍复制，GDN recurrent state 仍按 state 复制；pool 仍预分配所以峰值 VRAM 未降；
-    长 prefix 追加 512 token 的 hit 时间仍主要花在 paged prefill attention 而非 clone。
+    paged prefill 已补齐 row/head 配对并接近 contiguous，但长 prefix 追加后缀的 hit 时间
+    仍主要花在 prefill 计算而非 clone。
 - **尚未实现/待接线（不要在未改动代码时重复测旧基线）**：serving 的
   `PagedRadixCache` probe/take/insert 泛化前缀索引、GDN recurrent state 跨 session
   复用设计；paged

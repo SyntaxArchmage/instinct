@@ -47,6 +47,8 @@ Status: analysis
   decode split-KV），真实 27B 模型上短/深 prefill 与 serial/grouped decode 同 contiguous
   bitwise 一致；`server_parity.py --kv-cache-config`（cache/prefix/score/interleaving/
   mixed）通过，真实 27B 模型完整 ctest 通过。
+  paged prefill 的 unsplit/split kernel 已加入 2-row tile + GQA `HeadsPerWarp`
+  配对（27B chunk128 split -8.8%、chunk512 unsplit -4.1%，同 contiguous bitwise）。
   `PagedDeviceModel::clone_state` 现已对 full blocks 做零拷贝共享：block 生命周期与
   refcount 交给 `scheduler::BlockManager`，clone 只 retain source 的完整 blocks，并在
   source 非 block 对齐时为 destination 分配一个 fresh tail block、只复制 partial tail
