@@ -165,6 +165,9 @@ public:
     // and different pools are rejected. MTP/speculative/snapshot/restore/
     // forward_all_logits are supported for paged states (snapshot restore
     // requires the same state/pool); clone and offload still reject them.
+    // The device block table is allocated for the sequence's maximum usable
+    // capacity (min(context blocks, pool blocks)), so update_paged_kv_table()
+    // appends do not reallocate/copy the old table at block boundaries.
     bool bind_paged_kv(DeviceModelState* state, DevicePagedKvPool* pool,
                        const std::vector<int>& blocks) const;
 

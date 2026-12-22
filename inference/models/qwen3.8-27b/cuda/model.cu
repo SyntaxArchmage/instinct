@@ -338,10 +338,20 @@ bool DeviceModel::bind_paged_kv(DeviceModelState* state,
     }
     DevicePagedState bound;
     bound.pool = pool;
-    bound.blocks = blocks;
     const std::size_t bytes = blocks.size() * sizeof(int);
-    if (!bound.block_table.allocate(bytes) ||
-        !bound.block_table.upload(blocks.data(), bytes)) {
+    const std::int64_t context_blocks =
+        (static_cast<std::int64_t>(config_.context_length) +
+         pool->block_tokens - 1) /
+        pool->block_tokens;
+    const std::int64_t capacity_blocks = std::max<std::int64_t>(
+        static_cast<std::int64_t>(blocks.size()),
+        std::min<std::int64_t>(context_blocks, pool->blocks));
+    bound.blocks.reserve(static_cast<std::size_t>(capacity_blocks));
+    bound.blocks.insert(bound.blocks.end(), blocks.begin(), blocks.end());
+    const std::size_t capacity_bytes =
+        static_cast<std::size_t>(capacity_blocks) * sizeof(int);
+    if (!bound.block_table.allocate(capacity_bytes) ||
+        !bound.block_table.upload(bound.blocks.data(), bytes)) {
         return false;
     }
     state->paged.emplace(std::move(bound));
@@ -369,7 +379,7 @@ bool DeviceModel::update_paged_kv_table(DeviceModelState* state,
     if (blocks.size() == old_size) return true;
     if (blocks.size() < old_size) {
         // Device table prefix already matches; later entries are never read.
-        paged.blocks = blocks;
+        paged.blocks.resize(blocks.size());
         return true;
     }
     std::vector<int> suffix(blocks.begin() + static_cast<std::ptrdiff_t>(kept),
@@ -389,7 +399,7 @@ bool DeviceModel::update_paged_kv_table(DeviceModelState* state,
         cudaSuccess) {
         return false;
     }
-    paged.blocks = blocks;
+    paged.blocks.insert(paged.blocks.end(), suffix.begin(), suffix.end());
     return true;
 }
 

@@ -190,18 +190,16 @@ inline std::optional<PagedDeviceModel> PagedDeviceModel::create(
         return detail::reject(error,
                               "not enough free device memory for paged KV pool");
     }
-    const std::int64_t context_blocks =
-        (static_cast<std::int64_t>(config.context_length) + block_tokens - 1) /
-        block_tokens;
+    const std::int64_t context_blocks = scheduler::blocks_for(
+        block_tokens, static_cast<std::int64_t>(config.context_length));
     const std::int64_t cache_blocks =
-        (static_cast<std::int64_t>(cache_tokens) + block_tokens - 1) /
-        block_tokens;
+        scheduler::blocks_for(block_tokens,
+                              static_cast<std::int64_t>(cache_tokens));
     std::int64_t cap = context_blocks * max_sequences + cache_blocks + 64;
     if (pool_token_cap > 0) {
-        const std::int64_t capped =
-            (static_cast<std::int64_t>(pool_token_cap) + block_tokens - 1) /
-            block_tokens;
-        cap = std::min(cap, capped);
+        cap = std::min(
+            cap, static_cast<std::int64_t>(scheduler::blocks_for(
+                     block_tokens, static_cast<std::int64_t>(pool_token_cap))));
     }
     const std::int64_t blocks = std::min(budget->blocks, cap);
     if (blocks <= 0) return detail::reject(error, "paged KV pool has no blocks");

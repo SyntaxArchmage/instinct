@@ -871,6 +871,19 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
                                  "cuda paged dynamic table decode", 1e-4,
                                  1e-4);
 
+    // bind_paged_kv preallocates table capacity for min(context, pool) blocks,
+    // so appends keep the device table pointer stable (no realloc/D2D copy).
+    auto cap_pool = DevicePagedKvPool::allocate(
+        device_model.config(), 4, 4, &error);
+    if (!cap_pool) throw std::runtime_error("capacity paged pool: " + error);
+    auto cap_state = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&cap_state, &*cap_pool, {2}));
+    const int* cap_table = cap_state.paged->table();
+    CHECK(device_model.update_paged_kv_table(&cap_state, {2, 0}));
+    CHECK(cap_state.paged->table() == cap_table);
+    CHECK(device_model.update_paged_kv_table(&cap_state, {2, 0, 3}));
+    CHECK(cap_state.paged->table() == cap_table);
+
     // Paged grouped decode: two sequences share a physical prefix block while
     // their tails occupy different physical blocks of one pool. The batch rows
     // must match the paged serial/CPU references, and mixed states reject.

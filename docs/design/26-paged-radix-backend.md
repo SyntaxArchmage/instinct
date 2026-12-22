@@ -466,6 +466,21 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   4096-token depth 中位 737.59 ms → 720.75 ms（-2.28%）。默认 contiguous 路径代码
   未改。
 
+## 验证结果（2026-12-22，paged block-table capacity 预留）
+
+- `DeviceModel::bind_paged_kv` 自动按 `min(context blocks, pool blocks)` 预留 device
+  block table 与 host mirror `blocks` 容量（只上传当前 blocks 前缀）；
+  `update_paged_kv_table` 后续 append 在容量内 `reserve` 为 no-op、host mirror
+  原地 append / shrink 不 realloc，不再 cudaMalloc + D2D copy 旧 table。
+  `PagedDeviceModel::create` 的 block 几何计算复用 `scheduler::blocks_for`。
+- 测试：`models.cuda_real_model` 新增 case：`bind_paged_kv({2})` 自动按 pool/context
+  容量预分配后，两次 `update_paged_kv_table` append 到 `{2,0} -> {2,0,3}`，device
+  table 指针保持不变；真实 27B 模型完整 ctest 57/57 通过（serial，200.78 s）；paged
+  `server_parity.py --prompt-tokens 512` 通过。默认 contiguous 路径未改。h2d 拷贝
+  保留同步以保持 host staging 生命周期简单（每次 block 边界 suffix 很小）。
+- 另：paged prefill key walk next-key double-buffer prefetch 尝试因寄存器压力回退
+  （2048/chunk128 +2.2%、4096/chunk512 +1.0%），未提交，记录在 OPEN。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -489,8 +504,9 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     `attention_core_batch_paged` 的 deep decode 仍按 sequence 逐个调用 paged
     split/combine（结果同 contiguous bitwise），尚无单次 launch 的 fused grouped
     split kernel；公开 writer API 也还没有 grouped multi-row prefill 形态；
-  - `PagedDeviceModel` block table 每跨 block 增长一次（`update_paged_kv_table` 阻塞
-    拷贝），后续可预留 horizon 或几何增长。
+  - next-key double-buffer prefetch 已在 paged prefill paired kernel 尝试：引入
+    current/next K/V 寄存器后实测 2048/chunk128 +2.2%、4096/chunk512 +1.0% 回退，
+    已 revert 不保留；interior/predicate-free 快路径仍未做。
 - `DevicePagedKvPool` 与 paged serial `DeviceModel::forward`/`decode`、homogeneous paged
   grouped decode、paged MTP/speculative/snapshot、clone/offload/reload 与
   `update_paged_kv_table` 已接线；`PagedDeviceModel` wrapper 已接入 server，且
