@@ -13,36 +13,36 @@
 namespace instinct::kernel::cuda {
 namespace {
 template <int Values>
-__device__ __forceinline__ void paged_attention_head(
+__device__ __forceinline__ void paged_attention_range(
     const float* q_row, const float* k_pool, const float* v_pool,
-    const int* block_table, int block_tokens, int kv_head, int position,
-    int kv_heads, float* out_row) {
+    const int* block_table, int block_tokens, int begin, int end, int kv_head,
+    int kv_heads, float (&acc)[Values], float& running_max,
+    float& running_sum) {
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
     const std::size_t kv_stride =
         static_cast<std::size_t>(kv_heads) * kHeadDim;
     const float scale = kLog2E / sqrtf(static_cast<float>(kHeadDim));
-
     float q_values[Values];
 #pragma unroll
     for (int i = 0; i < Values; ++i) {
         q_values[i] = q_row[lane + 32 * i] * scale;
     }
-
-    float acc[Values] = {};
-    float running_max = -INFINITY;
-    float running_sum = 0.0f;
-    for (int logical_block = 0; logical_block * block_tokens <= position;
-         ++logical_block) {
-        const int physical = block_table[logical_block];
-        const int block_start = logical_block * block_tokens;
-        const int last_slot = min(block_tokens - 1, position - block_start);
-        const std::size_t head_offset =
+    const int first_block = begin / block_tokens;
+    const int last_block = (end - 1) / block_tokens;
+    for (int logical = first_block; logical <= last_block; ++logical) {
+        const int physical = block_table[logical];
+        const int block_start = logical * block_tokens;
+        const int first_slot = logical == first_block ? begin - block_start : 0;
+        const int last_slot = logical == last_block
+                                  ? (end - 1) - block_start
+                                  : block_tokens - 1;
+        const std::size_t base =
             (static_cast<std::size_t>(physical) * block_tokens) * kv_stride +
             static_cast<std::size_t>(kv_head) * kHeadDim + lane;
-        const float* k_row = k_pool + head_offset;
-        const float* v_row = v_pool + head_offset;
-        for (int slot = 0; slot <= last_slot; ++slot) {
+        const float* k_row = k_pool + base;
+        const float* v_row = v_pool + base;
+        for (int slot = first_slot; slot <= last_slot; ++slot) {
             const std::size_t offset =
                 static_cast<std::size_t>(slot) * kv_stride;
             float k_values[Values];
@@ -59,7 +59,20 @@ __device__ __forceinline__ void paged_attention_head(
                                    running_sum);
         }
     }
+}
 
+template <int Values>
+__device__ __forceinline__ void paged_attention_head(
+    const float* q_row, const float* k_pool, const float* v_pool,
+    const int* block_table, int block_tokens, int kv_head, int position,
+    int kv_heads, float* out_row) {
+    const int lane = threadIdx.x & 31;
+    float acc[Values] = {};
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+    paged_attention_range<Values>(q_row, k_pool, v_pool, block_table,
+                                  block_tokens, 0, position + 1, kv_head,
+                                  kv_heads, acc, running_max, running_sum);
     const float inv_sum = 1.0f / running_sum;
 #pragma unroll
     for (int i = 0; i < Values; ++i) {
@@ -77,6 +90,138 @@ struct PagedSequence {
 
 struct PagedAttentionBatch {
     PagedSequence sequences[kBatchKernelMax];
+};
+
+template <int Values>
+__device__ __forceinline__ void paged_attention_split_head(
+    const float* q_row, const float* k_pool, const float* v_pool,
+    const int* block_table, int block_tokens, int kv_len, int head,
+    int split, int splits, int kv_head, int kv_heads, float* partials) {
+    constexpr int kHeadDim = Values * 32;
+    const int lane = threadIdx.x & 31;
+    const int chunk = (kv_len + splits - 1) / splits;
+    const int split_start = split * chunk < kv_len ? split * chunk : kv_len;
+    const int split_end =
+        split_start + chunk < kv_len ? split_start + chunk : kv_len;
+    float* part = partials +
+                  (static_cast<std::size_t>(head) * splits + split) *
+                      (kHeadDim + 2);
+    if (split_start >= split_end) {
+        if (lane == 0) {
+            part[kHeadDim] = -INFINITY;
+            part[kHeadDim + 1] = 0.0f;
+        }
+        return;
+    }
+    float acc[Values] = {};
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+    paged_attention_range<Values>(q_row, k_pool, v_pool, block_table,
+                                  block_tokens, split_start, split_end, kv_head,
+                                  kv_heads, acc, running_max, running_sum);
+#pragma unroll
+    for (int i = 0; i < Values; ++i) part[lane + 32 * i] = acc[i];
+    if (lane == 0) {
+        part[kHeadDim] = running_max;
+        part[kHeadDim + 1] = running_sum;
+    }
+}
+
+template <int Values>
+__global__ void attention_paged_split_kernel(
+    const float* __restrict__ q, const float* __restrict__ k_pool,
+    const float* __restrict__ v_pool, const int* __restrict__ block_table,
+    int block_tokens, int kv_len, int heads, int kv_heads, int splits,
+    float* __restrict__ partials) {
+    chain_wait();
+    constexpr int kHeadDim = Values * 32;
+    const int warp = static_cast<int>(blockIdx.x);
+    const int head = warp / splits;
+    const int split = warp - head * splits;
+    const int kv_head = head / (heads / kv_heads);
+    paged_attention_split_head<Values>(
+        q + static_cast<std::size_t>(head) * kHeadDim, k_pool, v_pool,
+        block_table, block_tokens, kv_len, head, split, splits, kv_head,
+        kv_heads, partials);
+    chain_trigger();
+}
+
+template <int Values>
+__global__ void attention_paged_combine_kernel(
+    const float* __restrict__ partials, int heads, int splits,
+    float* __restrict__ out) {
+    chain_wait();
+    constexpr int kHeadDim = Values * 32;
+    const int head = static_cast<int>(blockIdx.x);
+    const int lane = threadIdx.x & 31;
+    const float* base =
+        partials + static_cast<std::size_t>(head) * splits * (kHeadDim + 2);
+    float global_max = -INFINITY;
+    for (int split = 0; split < splits; ++split) {
+        const float m = base[split * (kHeadDim + 2) + kHeadDim];
+        if (m > global_max) global_max = m;
+    }
+    float acc[Values] = {};
+    float total = 0.0f;
+    for (int split = 0; split < splits; ++split) {
+        const float* part = base + split * (kHeadDim + 2);
+        const float sum = part[kHeadDim + 1];
+        if (sum <= 0.0f) continue;
+        const float weight = exp2f(part[kHeadDim] - global_max);
+        total += sum * weight;
+#pragma unroll
+        for (int i = 0; i < Values; ++i) {
+            acc[i] += weight * part[lane + 32 * i];
+        }
+    }
+    const float inv_total = 1.0f / total;
+    float* out_row = out + static_cast<std::size_t>(head) * kHeadDim;
+#pragma unroll
+    for (int i = 0; i < Values; ++i) {
+        out_row[lane + 32 * i] = acc[i] * inv_total;
+    }
+    chain_trigger();
+}
+
+template <int Values>
+void launch_paged_split(const float* q, const float* k_pool,
+                        const float* v_pool, const int* block_table,
+                        int block_tokens, int kv_len, int heads, int kv_heads,
+                        int splits, float* partials) {
+    launch_chain(true, dim3(32), attention_paged_split_kernel<Values>,
+                 dim3(static_cast<unsigned>(heads * splits)), q, k_pool, v_pool,
+                 block_table, block_tokens, kv_len, heads, kv_heads, splits,
+                 partials);
+}
+
+template <int Values>
+void launch_paged_combine(const float* partials, int heads, int splits,
+                          float* out) {
+    launch_chain(true, dim3(32), attention_paged_combine_kernel<Values>,
+                 dim3(static_cast<unsigned>(heads)), partials, heads, splits,
+                 out);
+}
+
+using PagedSplitLauncher = void (*)(const float*, const float*, const float*,
+                                    const int*, int, int, int, int, int,
+                                    float*);
+
+using PagedCombineLauncher = void (*)(const float*, int, int, float*);
+
+struct PagedSplitLaunchers {
+    PagedSplitLauncher split;
+    PagedCombineLauncher combine;
+};
+
+constexpr PagedSplitLaunchers kPagedSplitLaunchers[] = {
+    {launch_paged_split<1>, launch_paged_combine<1>},
+    {launch_paged_split<2>, launch_paged_combine<2>},
+    {launch_paged_split<3>, launch_paged_combine<3>},
+    {launch_paged_split<4>, launch_paged_combine<4>},
+    {launch_paged_split<5>, launch_paged_combine<5>},
+    {launch_paged_split<6>, launch_paged_combine<6>},
+    {launch_paged_split<7>, launch_paged_combine<7>},
+    {launch_paged_split<8>, launch_paged_combine<8>},
 };
 
 // One warp per (sequence, query row, head), one warp per block. Single
@@ -265,6 +410,32 @@ Status launch_paged_append(const PagedKvWriteBatch& batch, int grid_rows,
     return finish_launch();
 }
 }  // namespace
+
+Status attention_paged_split(const float* q, const float* k_pool,
+                             const float* v_pool, const int* block_table,
+                             int block_tokens, int kv_len, int heads,
+                             int kv_heads, int head_dim, int splits,
+                             float* partials, float* out) {
+    if (q == nullptr || k_pool == nullptr || v_pool == nullptr ||
+        block_table == nullptr || partials == nullptr || out == nullptr ||
+        block_tokens <= 0 || kv_len <= 0 || splits <= 0 ||
+        !valid_attention_gqa(heads, kv_heads, head_dim)) {
+        return Status::Error;
+    }
+    if (head_dim % 32 != 0) return Status::Unsupported;
+    const int values = head_dim / 32;
+    if (!supports_values(values, kPagedSplitLaunchers)) {
+        return Status::Unsupported;
+    }
+    if (static_cast<long long>(heads) * splits > 0x7fffffffLL) {
+        return Status::Error;
+    }
+    const PagedSplitLaunchers& launchers = kPagedSplitLaunchers[values - 1];
+    launchers.split(q, k_pool, v_pool, block_table, block_tokens, kv_len, heads,
+                    kv_heads, splits, partials);
+    launchers.combine(partials, heads, splits, out);
+    return finish_launch();
+}
 
 Status attention_paged(const float* q, const float* k_pool, const float* v_pool,
                        const int* block_table, int block_tokens, int q_len,

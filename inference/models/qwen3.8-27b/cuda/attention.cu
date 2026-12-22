@@ -880,6 +880,17 @@ kc::Status full_attention_block_paged(
         return kc::Status::Error;
     }
     const int total = past + seq;
+    const bool split_decode = seq == 1 && uses_split_decode(total);
+    const int splits = split_decode ? decode_splits(total) : 1;
+    float* split_partials = nullptr;
+    if (split_decode) {
+        if (!workspace->attention.split_partials.reserve(
+                split_scratch_bytes(dims, 1))) {
+            return kc::Status::Error;
+        }
+        split_partials = static_cast<float*>(
+            workspace->attention.split_partials.data());
+    }
     const std::size_t kv_bytes =
         static_cast<std::size_t>(seq) * dims.kv_dim * sizeof(float);
     if (!workspace->k_new.reserve(kv_bytes) ||
@@ -906,10 +917,15 @@ kc::Status full_attention_block_paged(
             pool->block_tokens, past, seq, dims.kv_dim);
     }
     if (status == kc::Status::Ok) {
-        status = kc::attention_paged(q, pool->k(layer), pool->v(layer),
-                                     block_table, pool->block_tokens, seq,
-                                     total, dims.heads, dims.kv_heads,
-                                     dims.key_length, attn);
+        status = split_decode
+                     ? kc::attention_paged_split(
+                           q, pool->k(layer), pool->v(layer), block_table,
+                           pool->block_tokens, total, dims.heads, dims.kv_heads,
+                           dims.key_length, splits, split_partials, attn)
+                     : kc::attention_paged(q, pool->k(layer), pool->v(layer),
+                                           block_table, pool->block_tokens, seq,
+                                           total, dims.heads, dims.kv_heads,
+                                           dims.key_length, attn);
     }
     kc::Q4Activation attn_activation;
     kc::F16Activation attn_tile;

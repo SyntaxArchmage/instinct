@@ -58,6 +58,14 @@ Status: analysis
    `forward_all_logits`、`save_state`/`restore_state` 支持 paged 主 state，snapshot
    记录 paged pool provenance 并校验同一 state/pool 与 block table 覆盖；
    speculative 前预检 `length + 2` 覆盖。
+   - paged split-KV decode：`attention_paged_split()`（split + combine kernel，复用共享
+   `paged_attention_range` 与 contiguous split 的 `ceil(kv_len / splits)` 分块，
+   partials layout 与 `attention_split_scratch` 等大）已接入
+   `full_attention_block_paged` 的 `seq == 1 && total >= kDecodeSplitMinKeys` 路径，
+   复用 `DeviceAttentionWorkspace::split_partials` 的最宽 rung 预留（首次 paged deep
+   decode 时按最宽 rung 预留，model `forward` 的 prompt-end 预热仍只覆盖 contiguous
+   state）。grouped paged decode 仍走 unsplit `attention_paged_batch`，GQA head
+   grouping/prefetch 尚未实现。
    - paged 状态迁移：`attention_kv_gather_paged()` 提供 paged→contiguous 行 gather；
    `attention_paged_kv_copy()` 提供带 `start_position` 的直接 paged→paged copy；
    `clone_state` 支持 both-paged 或 both-contiguous，paged clone 对同 pool 相同
@@ -294,6 +302,28 @@ server 拒绝，不会改变任何默认路径行为。
   prefill +0.27% / decode +0.06%，ctx-1024 prefill -0.18% / decode -0.11%，VRAM/RSS
   无变化。均在噪声内，默认路径无 regression。
 
+## 验证结果（2026-12-22，paged split-KV decode）
+
+- 新增 `attention_paged_split()`：split/combine kernel 复用 `paged_attention_range`
+  共享 key-walk/online-softmax 逻辑、与 contiguous split 相同的
+  `ceil(kv_len / splits)` 分块顺序及 `attention_split_scratch` 等大 partials；
+  `full_attention_block_paged` 在 `seq == 1 && total >= kDecodeSplitMinKeys` 走
+  split 路径，复用 `DeviceAttentionWorkspace::split_partials` 并按最宽 rung 预留。
+- GPU 测试：`kernel.cuda_paged_attention` 增加 `attention_paged_split` 多深度/splits
+  （含 splits > kv_len 空 chunk、27B head shape）与 contiguous attention 对拍；
+  `models.cuda_attention_block` 的 paged deep decode（total >= 32）走 split 路径并
+  与 host reference 在 `1e-4` 内一致。
+- 首轮 A/B 中同时给 model `forward` 加了 paged split scratch 的 prompt-end 预热分支，
+  smoke decode 出现约 0.5% 的一致回退；为保持默认路径完全不变，已恢复 model
+  `forward` 原实现（paged deep decode 首次按最宽 rung 预留 scratch）。最终
+  `cmake --build build-cuda-release` 全量通过，真实 27B 模型 GPU 0 精确串行完整
+  ctest 57/57 通过。
+- 性能 regression（最终，与 `0b61534` 做 3 次交替 A/B，`var/perf/kv-paged-split/ab/`）：
+  batch c8（cache off）requests/s -0.63%、decode -0.05%、prefill +1.15%；session
+  replay cache-off +0.34%、cache-on +0.29%（命中数均为 12）；engine smoke ctx-128
+  prefill -0.21% / decode -0.09%，ctx-1024 prefill -0.65% / decode +0.11%，
+  VRAM/RSS 无变化。全部在噪声内，默认路径无 regression。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -306,9 +336,10 @@ server 拒绝，不会改变任何默认路径行为。
   统一）；模型层 `full_attention_block_paged` 仍复制连续 block 的 pipeline 而非把 KV
   addressing 抽成 `attention_core` 的统一 seam，后续接线需要决定合并 funnel 还是保留
   并行路径。
-- paged attention 的 GQA 共享 K/V head 分组、cp.async/register prefetch 与 split-KV
-  尚未实现；当前 `full_attention_block_paged` 因此会跳过连续路径的 split decode 与
-  prefill key-split 优化；公开 writer API 也还没有 grouped multi-row prefill 形态。
+- paged attention 的 GQA 共享 K/V head 分组、cp.async/register prefetch、fused
+  split+gate/q8 与 grouped paged split-KV 尚未实现；grouped paged decode 当前仍走
+  unsplit batch kernel，与 serial deep decode 的 partition 不同（数值在 tolerance 内，
+  未 bitwise）；公开 writer API 也还没有 grouped multi-row prefill 形态。
 - `DevicePagedKvPool` 与 paged serial `DeviceModel::forward`/`decode`、homogeneous paged
   grouped decode、paged MTP/speculative/snapshot、clone/offload/reload 与
   `update_paged_kv_table` 已接线；mixed paged/contiguous batch、mixed-representation

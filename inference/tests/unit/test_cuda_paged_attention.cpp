@@ -539,6 +539,104 @@ void check_paged_copy() {
               kKvDim) == Status::Error);
 }
 
+void run_split_case(int kv_len, int heads, int kv_heads, int head_dim,
+                    int block_tokens, int splits,
+                    const std::vector<int>& table, int seed, const char* name) {
+    const std::size_t row = static_cast<std::size_t>(kv_heads) * head_dim;
+    const std::vector<float> q =
+        instinct::test::pattern(static_cast<std::size_t>(heads) * head_dim, 5,
+                                seed, 13);
+    const std::vector<float> k =
+        instinct::test::pattern(static_cast<std::size_t>(kv_len) * row, 3,
+                                seed + 1, 17);
+    const std::vector<float> v =
+        instinct::test::pattern(static_cast<std::size_t>(kv_len) * row, 7,
+                                seed + 2, 19);
+    int max_block = 0;
+    for (int block : table) max_block = std::max(max_block, block);
+    const std::size_t pool_values =
+        static_cast<std::size_t>(max_block + 2) * block_tokens * row;
+    std::vector<float> pool_k(pool_values, 50.0f);
+    std::vector<float> pool_v(pool_values, -50.0f);
+    fill_pool(pool_k, pool_v, block_tokens, row, k, v, kv_len, table);
+    const std::size_t q_bytes = q.size() * sizeof(float);
+    const std::size_t pool_bytes = pool_k.size() * sizeof(float);
+    const std::size_t table_bytes = table.size() * sizeof(int);
+    const std::size_t partials_values =
+        static_cast<std::size_t>(heads) * splits * (head_dim + 2);
+    const std::size_t partials_bytes = partials_values * sizeof(float);
+    DeviceBuffer dq;
+    DeviceBuffer dk;
+    DeviceBuffer dv;
+    DeviceBuffer dtable;
+    DeviceBuffer dpartials;
+    DeviceBuffer dout;
+    CHECK(dq.allocate(q_bytes));
+    CHECK(dk.allocate(pool_bytes));
+    CHECK(dv.allocate(pool_bytes));
+    CHECK(dtable.allocate(table_bytes));
+    CHECK(dpartials.allocate(partials_bytes));
+    CHECK(dout.allocate(q_bytes));
+    CHECK(dq.upload(q.data(), q_bytes));
+    CHECK(dk.upload(pool_k.data(), pool_bytes));
+    CHECK(dv.upload(pool_v.data(), pool_bytes));
+    CHECK(dtable.upload(table.data(), table_bytes));
+    CHECK(instinct::kernel::cuda::attention_paged_split(
+              static_cast<const float*>(dq.data()),
+              static_cast<const float*>(dk.data()),
+              static_cast<const float*>(dv.data()),
+              static_cast<const int*>(dtable.data()), block_tokens, kv_len,
+              heads, kv_heads, head_dim, splits,
+              static_cast<float*>(dpartials.data()),
+              static_cast<float*>(dout.data())) == Status::Ok);
+    std::vector<float> actual(q.size());
+    CHECK(dout.download(actual.data(), q_bytes));
+    expect_contiguous_parity(static_cast<const float*>(dq.data()), q, k, v, 1,
+                             kv_len, heads, kv_heads, head_dim, actual, name);
+}
+
+void check_paged_split() {
+    run_split_case(1, 8, 2, 64, 4, 4, {3}, 101, "paged split one key");
+    run_split_case(10, 8, 2, 64, 4, 16, {5, 1, 7}, 102,
+                   "paged split more splits than keys");
+    run_split_case(31, 8, 2, 64, 4, 8, {3, 1, 0, 2, 4, 5, 6, 7}, 103,
+                   "paged split shallow");
+    std::vector<int> long_table;
+    for (int block = 0; block < 33; ++block) {
+        long_table.push_back((block * 5 + 3) % 64);
+    }
+    run_split_case(129, 8, 2, 64, 4, 64, long_table, 104,
+                   "paged split deep");
+    run_split_case(37, 24, 4, 256, 4, 32, {4, 2, 6, 1, 0, 3, 5, 7, 8, 9}, 105,
+                   "paged split 27B head shape");
+    DeviceBuffer q;
+    DeviceBuffer kp;
+    DeviceBuffer vp;
+    DeviceBuffer table;
+    DeviceBuffer partials;
+    DeviceBuffer out;
+    CHECK(q.allocate(64));
+    CHECK(kp.allocate(64));
+    CHECK(vp.allocate(64));
+    CHECK(table.allocate(64));
+    CHECK(partials.allocate(64));
+    CHECK(out.allocate(64));
+    const auto* qp = static_cast<const float*>(q.data());
+    const auto* kpp = static_cast<const float*>(kp.data());
+    const auto* vpp = static_cast<const float*>(vp.data());
+    const auto* tp = static_cast<const int*>(table.data());
+    auto* pp = static_cast<float*>(partials.data());
+    auto* op = static_cast<float*>(out.data());
+    CHECK(instinct::kernel::cuda::attention_paged_split(
+              nullptr, kpp, vpp, tp, 4, 1, 4, 2, 64, 4, pp, op) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_split(
+              qp, kpp, vpp, tp, 4, 0, 4, 2, 64, 4, pp, op) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_split(
+              qp, kpp, vpp, tp, 4, 1, 4, 2, 64, 0, pp, op) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_split(
+              qp, kpp, vpp, tp, 4, 1, 4, 2, 48, 4, pp, op) == Status::Unsupported);
+}
+
 // Two sequences share one physical prefix block while their tails live in
 // different physical blocks of the same pool; each sees only its own table.
 void check_shared_prefix_pool() {
@@ -766,6 +864,7 @@ int main() {
         check_paged_writer_batch();
         check_paged_gather();
         check_paged_copy();
+        check_paged_split();
         check_shared_prefix_pool();
         check_argument_errors();
     });

@@ -25,6 +25,19 @@ Status attention_paged(const float* q, const float* k_pool, const float* v_pool,
                        int kv_len, int heads, int kv_heads, int head_dim,
                        float* out);
 
+// Decode split-KV paged attention: q is [1, heads, head_dim]; each head's key
+// range [0, kv_len) is cut into `splits` contiguous chunks (splits may exceed
+// kv_len; empty chunks contribute nothing), one warp per (head, split) writes
+// an online-softmax partial into `partials` (heads * splits * (head_dim + 2)
+// floats, the same size as attention_split_scratch), and one combine warp per
+// head writes out [1, heads, head_dim]. head_dim follows the same
+// multiple-of-32/at-most-256 bound as attention_paged. Synchronous.
+Status attention_paged_split(const float* q, const float* k_pool,
+                             const float* v_pool, const int* block_table,
+                             int block_tokens, int kv_len, int heads,
+                             int kv_heads, int head_dim, int splits,
+                             float* partials, float* out);
+
 // Grouped paged decode: q/out/block_table/kv_len index one sequence each
 // (host arrays of device pointers/values, all sharing one layer's k_pool /
 // v_pool slab and block_tokens). Each sequence has q_len 1 and its own logical
