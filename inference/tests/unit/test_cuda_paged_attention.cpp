@@ -730,6 +730,8 @@ void check_paged_split() {
                    "paged split exact shallow", true);
     run_split_case(129, 8, 2, 64, 4, 64, long_table, 107,
                    "paged split exact deep", true);
+    run_split_case(129, 24, 4, 256, 4, 64, long_table, 108,
+                   "paged split exact deep 27B shape", true);
 
     std::vector<int> prefill_table;
     for (int block = 0; block < 80; ++block) {

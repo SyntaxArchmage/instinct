@@ -431,6 +431,19 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     7844.831 ms → 7551.431 ms（-3.7%）；同条件 contiguous 参考约 7521 ms，paged 已接近
     contiguous；默认 contiguous 路径代码未改。
 
+## 验证结果（2026-12-22，paged split-KV combine 并行化）
+
+- `attention_paged_combine_kernel` 从每 head 一个 warp 串行 fold 改为每 head 一个
+  block、`CombineWarps`（splits ≤ 8 用 8 warps，splits > 8 用 32 warps）并行计算
+  quarter 的 max/sum/values，再按与 contiguous `combine_split_head_shared` 相同的
+  quarter 顺序折叠；shared partials layout、block 数（`heads`）与数值路径不变。
+- 正确性：`kernel.cuda_paged_attention` 新增 27B shape（Values=8, splits=64）exact
+  split/combine 对拍；真实 27B 模型 ctest 57/57 通过（serial）；paged
+  `server_parity.py --prompt-tokens 512` 全量 pass。
+- 性能（与 `2e2cdfe`，paged config，cache hit 2048-token prompt 后 decode 64 tokens，
+  GPU 0 上 3 次交替 A/B，tokens 一致）：`predicted_ms` 中位 753.87 ms → 721.63 ms
+  （-4.28%）；默认 contiguous 路径代码未改。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint

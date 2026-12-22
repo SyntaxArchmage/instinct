@@ -314,61 +314,70 @@ __global__ void attention_paged_split_kernel(
 // Keeping the same arithmetic makes the paged result bitwise with the
 // contiguous split path.
 template <int Values, int CombineWarps>
+__launch_bounds__(32 * CombineWarps)
 __global__ void attention_paged_combine_kernel(
     const float* __restrict__ partials, int heads, int splits,
     float* __restrict__ out) {
     chain_wait();
     constexpr int kHeadDim = Values * 32;
+    __shared__ float quarter_max[CombineWarps];
+    __shared__ float quarter_sum[CombineWarps];
+    __shared__ float quarter_values[CombineWarps * kHeadDim];
     const int head = static_cast<int>(blockIdx.x);
     const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
     const std::size_t stats_base =
         static_cast<std::size_t>(heads) * splits * kHeadDim;
     const std::size_t index = static_cast<std::size_t>(head) * splits;
     const float* stats = partials + stats_base + index * 2;
     const int chunk = (splits + CombineWarps - 1) / CombineWarps;
+    const int begin = warp * chunk;
+    const int end = begin + chunk < splits ? begin + chunk : splits;
+    float local_max = -INFINITY;
+    for (int split = begin; split < end; ++split) {
+        local_max = fmaxf(local_max, stats[split * 2]);
+    }
+    if (lane == 0) quarter_max[warp] = local_max;
+    __syncthreads();
     float overall_max = -INFINITY;
-    for (int quarter = 0; quarter < CombineWarps; ++quarter) {
-        const int begin = quarter * chunk;
-        const int end = begin + chunk < splits ? begin + chunk : splits;
-        float local_max = -INFINITY;
-        for (int split = begin; split < end; ++split) {
-            local_max = fmaxf(local_max, stats[split * 2]);
-        }
-        overall_max = fmaxf(overall_max, local_max);
-    }
-    float total = 0.0f;
-    float folded[Values] = {};
-    for (int quarter = 0; quarter < CombineWarps; ++quarter) {
-        const int begin = quarter * chunk;
-        const int end = begin + chunk < splits ? begin + chunk : splits;
-        float sum = 0.0f;
-        float acc[Values] = {};
-        if (begin < end) {
-            for (int split = begin; split < end; ++split) {
-                const float weight =
-                    exp2f(stats[split * 2] - overall_max);
-                sum += stats[split * 2 + 1] * weight;
-                float values[Values];
-                paged_load_span<Values, false>(
-                    partials, lane, (index + split) * kHeadDim, values);
 #pragma unroll
-                for (int i = 0; i < Values; ++i) {
-                    acc[i] += values[i] * weight;
-                }
-            }
-        }
-        if (quarter == 0) {
-            total = sum;
-            for (int i = 0; i < Values; ++i) folded[i] = acc[i];
-        } else {
-            total += sum;
-            for (int i = 0; i < Values; ++i) folded[i] += acc[i];
+    for (int quarter = 0; quarter < CombineWarps; ++quarter) {
+        overall_max = fmaxf(overall_max, quarter_max[quarter]);
+    }
+    float sum = 0.0f;
+    float acc[Values] = {};
+    for (int split = begin; split < end; ++split) {
+        const float weight = exp2f(stats[split * 2] - overall_max);
+        sum += stats[split * 2 + 1] * weight;
+        float values[Values];
+        paged_load_span<Values, false>(
+            partials, lane, (index + split) * kHeadDim, values);
+#pragma unroll
+        for (int i = 0; i < Values; ++i) {
+            acc[i] += values[i] * weight;
         }
     }
-    const float inv_total = 1.0f / total;
-    paged_store_span<Values, false>(
-        out, lane, static_cast<std::size_t>(head) * kHeadDim, inv_total,
-        folded);
+    if (lane == 0) quarter_sum[warp] = sum;
+#pragma unroll
+    for (int i = 0; i < Values; ++i) {
+        quarter_values[warp * kHeadDim + lane + 32 * i] = acc[i];
+    }
+    __syncthreads();
+    const int dimension = static_cast<int>(threadIdx.x);
+    if (dimension < kHeadDim) {
+        float total = quarter_sum[0];
+#pragma unroll
+        for (int quarter = 1; quarter < CombineWarps; ++quarter) {
+            total += quarter_sum[quarter];
+        }
+        const float inv_total = 1.0f / total;
+        float value = quarter_values[dimension];
+#pragma unroll
+        for (int quarter = 1; quarter < CombineWarps; ++quarter) {
+            value += quarter_values[quarter * kHeadDim + dimension];
+        }
+        out[head * kHeadDim + dimension] = value * inv_total;
+    }
     chain_trigger();
 }
 
@@ -386,7 +395,8 @@ void launch_paged_split(const float* q, const float* k_pool,
 template <int Values, int CombineWarps>
 void launch_paged_combine_impl(const float* partials, int heads, int splits,
                                float* out) {
-    launch_chain(true, dim3(32), attention_paged_combine_kernel<Values, CombineWarps>,
+    launch_chain(true, dim3(32 * CombineWarps),
+                 attention_paged_combine_kernel<Values, CombineWarps>,
                  dim3(static_cast<unsigned>(heads)), partials, heads, splits,
                  out);
 }

@@ -77,6 +77,8 @@
     `attention_paged_prefill_split` / writer / gather / paged copy，span layout 与
     combine fold 同 contiguous bitwise 对齐；prefill unsplit/split 已加 Rows=2 +
     GQA HeadsPerWarp 配对（27B 下 chunk128 split -9.7%、chunk512 unsplit -3.7%）；
+    paged split combine 已改为每 head 多 warp 并行 fold（2048-prompt hit 后 decode64
+    `predicted_ms` -4.3%）；
   - `DevicePagedKvPool`、`full_attention_block_paged`、paged `DeviceModel` serial/grouped
     decode（grouped 逐 sequence 复用 paged split/combine，结果同 contiguous bitwise）、
     MTP/speculative/snapshot/clone/offload/reload、`update_paged_kv_table`；
