@@ -127,9 +127,11 @@ decode split、writer/gather/copy；span layout 与 split/combine 顺序与 cont
 reload 与动态 block table 更新。本轮新增 `PagedDeviceModel` wrapper 把
 `backend: paged_radix` 接入 server（CUDA only，默认仍 B），`server_parity.py` paged
 配置通过，session replay paged 配置（含 `host_offload`/checkpoint 组合）通过。
-尚未接入 serving 的零拷贝 `PagedRadixCache` probe/take/insert、GDN recurrent state
-跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fused split 优化仍在
-OPEN；当前 `PrefillCache` clone 仍复制 paged KV，默认行为不变。
+`PagedDeviceModel` 的 block 生命周期已改为复用 `scheduler::BlockManager`，clone_state
+对 full blocks 零拷贝 retain 共享，仅在非 block 对齐时分配 fresh tail block 并复制
+partial tail；`PagedRadixCache` 的 token-hash probe/take/insert 接入、GDN recurrent
+state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fused split
+优化仍在 OPEN；默认行为不变。
 
 ## 验证结果（2026-12-22）
 
@@ -382,6 +384,32 @@ OPEN；当前 `PrefillCache` clone 仍复制 paged KV，默认行为不变。
   KV，未接入 `PagedRadixCache` 零拷贝 block 共享，因此尚无相对 B 的 serving 性能收益，
   GDN recurrent state 跨 session 复用仍是 OPEN。
 
+## 验证结果（2026-12-22，paged clone 零拷贝 full-block 共享）
+
+- `PagedDeviceModel` 的 block id/refcount 改用 `scheduler::BlockManager`（pool_ 仍持有
+  device KV slabs；server scheduler 的 admission bookkeeping 暂时仍是独立 manager，
+  待 `PagedRadixCache` serving 接线时合并）。`clone_state` 共享 source 的 full blocks：
+  对每个完整 block `retain`，source 长度非 block 对齐时只分配 1 个 fresh tail block；
+  `DeviceModel::clone_state` 依据 destination table 的 identity prefix 跳过整块 KV copy，
+  只复制 partial tail 行；后续 append 分配新 block；析构/重置 release 引用。offload/
+  reload 仍把 representation-agnostic image 写入 fresh blocks。
+- `models.cuda_real_model` wrapper 测试（block_tokens=4，pool 8 blocks）：len=9 的
+  clone 共享前 2 个 full blocks、只新增 1 个 tail block（free_blocks 5→4），tail
+  copy 后 decode logits 与 source 逐位一致；len=8 对齐 clone 共享全部 blocks 且不分配
+  新 block，source 先析构后 clone append 才分配新 block，结果与独立 prefill 逐位一致；
+  offload/reload 与 pool exhaustion 引用回收最终回到全部 free。
+- 回归：真实 27B 模型 GPU 0 全量 ctest 57/57 通过（serial，201.78 s）；
+  `server_parity.py --kv-cache-config` 以默认 64-token 与 `--prompt-tokens 512`
+  （覆盖 shared full blocks 的 prefix/score/interleaving/mixed 路径）均 pass；paged +
+  `host_offload`/`prefix_checkpoint_tokens` 等组合 session replay 通过（host tier
+  demotions=33/promotions=15），paged persist parity 通过。
+- 性能收益（exact cache hit，4096-token aligned prompt，base `9b0b05b` vs 当前，
+  GPU 0 上 3 次交替，读 response `timings.prompt_ms`）：`prompt_ms` 中位
+  1.395 ms → 0.762 ms（-45.4%），end-to-end wall 中位 2.336 ms → 1.817 ms
+  （-22.2%），两次请求 tokens 一致。该微基准隔离了 clone + 1-token decode；
+  带 512-token 后缀 prefill 的 8192-prefix replay 中，hit turn 时间仍由 paged prefill
+  attention 主导，clone 节省被摊薄；pool 预分配导致峰值 VRAM 未变。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -405,14 +433,16 @@ OPEN；当前 `PrefillCache` clone 仍复制 paged KV，默认行为不变。
   horizon 或几何增长。
 - `DevicePagedKvPool` 与 paged serial `DeviceModel::forward`/`decode`、homogeneous paged
   grouped decode、paged MTP/speculative/snapshot、clone/offload/reload 与
-  `update_paged_kv_table` 已接线；`PagedDeviceModel` wrapper 已接入 server，但
-  `PrefillCache` 仍 clone 整份 paged KV，`PagedRadixCache` 的 probe/take/insert、
-  scheduler `BlockTable`/refcount/reclaim 对接与零拷贝共享尚未实现。mixed
-  paged/contiguous batch 与 mixed-representation clone 尚未实现。
-  `update_paged_kv_table` 保持 prefix mapping 不变并增删 tail；后续 serving 需要与
-  scheduler `BlockTable`/reclaim 对接及可能的异步增量上传、pool 生命周期约束。MTP
-  draft KV 仍是 per-sequence contiguous，后续如需完全 paged MTP 需要扩展
-  pool/table/budget。
+  `update_paged_kv_table` 已接线；`PagedDeviceModel` wrapper 已接入 server，且
+  clone_state 通过 `scheduler::BlockManager` 共享 full blocks（partial tail 新分配并复制）。
+  `PagedRadixCache` 的 probe/take/insert、server admission BlockManager 与 wrapper
+  manager 的合并、scheduler `BlockTable`/reclaim 对接仍未实现。mixed paged/contiguous
+  batch 与 mixed-representation clone 尚未实现。`update_paged_kv_table` 保持 prefix
+  mapping 不变并增删 tail；后续 serving 需要与 scheduler `BlockTable`/reclaim 对接及
+  可能的异步增量上传、pool 生命周期约束。MTP draft KV 仍是 per-sequence contiguous，
+  后续如需完全 paged MTP 需要扩展 pool/table/budget。共享 full blocks 逻辑上不可变；
+  若未来对共享 state 调用 restore_state 回退到共享 prefix 内部后再 forward 写回，
+  需要先拆分/COW，当前 serving 路径不使用这种回退写模式。
 - `full_attention_block_paged` 仍经 `k_new`/`v_new` staging 再 scatter，后续可融合进
   projection/QK-norm 写入；paged prefill split 与 serial/grouped decode split 数值路径
   已补齐，fused grouped split kernel 与 split scratch 的 prompt-end 预热策略待做。

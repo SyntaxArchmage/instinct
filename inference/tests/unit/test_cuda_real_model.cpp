@@ -981,11 +981,20 @@ void check_paged_wrapper(
         CHECK(paged->forward(tokens.data(), seq, &state, logits.data(), &error));
         instinct::test::expect_close(logits, cpu_prefill_logits,
                                      "cuda paged wrapper prefill", 0.3, 0.2);
-        CHECK(paged->free_blocks() < 8);
+        CHECK(paged->free_blocks() == 5);
 
         auto clone = paged->new_state();
         CHECK(paged->clone_state(state, &clone));
         CHECK(clone.device.length == seq);
+        CHECK(paged->free_blocks() == 4);
+        CHECK(state.device.paged.has_value() &&
+              clone.device.paged.has_value());
+        const auto& source_blocks = state.device.paged->blocks;
+        const auto& clone_blocks = clone.device.paged->blocks;
+        CHECK(source_blocks.size() == 3 && clone_blocks.size() == 3);
+        CHECK(clone_blocks[0] == source_blocks[0]);
+        CHECK(clone_blocks[1] == source_blocks[1]);
+        CHECK(clone_blocks[2] != source_blocks[2]);
         std::vector<float> first(static_cast<std::size_t>(vocab));
         std::vector<float> second(static_cast<std::size_t>(vocab));
         CHECK(paged->decode(1004, &state, first.data(), &error));
@@ -997,7 +1006,9 @@ void check_paged_wrapper(
         instinct::models::qwen38::cuda::DeviceHostImage image;
         CHECK(paged->offload_state(state, &image));
         state = paged->new_state();
+        CHECK(paged->free_blocks() == 5);
         CHECK(paged->reload_state(image, &state));
+        CHECK(paged->free_blocks() == 2);
         std::vector<float> from_clone(static_cast<std::size_t>(vocab));
         std::vector<float> from_reloaded(static_cast<std::size_t>(vocab));
         CHECK(paged->decode(7, &clone, from_clone.data(), &error));
@@ -1014,6 +1025,39 @@ void check_paged_wrapper(
                               &error));
         CHECK(error.find("exhausted") != std::string::npos);
         CHECK(too_long.device.length == 0u);
+    }
+    CHECK(paged->free_blocks() == static_cast<std::size_t>(paged->pool_blocks()));
+
+    // Block-aligned clone shares every full block with no copy and no new
+    // allocation; the source can be dropped before the clone appends, which
+    // allocates a fresh block and still matches an independent prefill.
+    {
+        std::vector<std::int32_t> first8(tokens.begin(), tokens.begin() + 8);
+        auto source = paged->new_state();
+        std::vector<float> prefill(static_cast<std::size_t>(vocab));
+        CHECK(paged->forward(first8.data(), 8, &source, prefill.data(),
+                             &error));
+        CHECK(paged->free_blocks() == 6);
+        auto shared = paged->new_state();
+        CHECK(paged->clone_state(source, &shared));
+        CHECK(paged->free_blocks() == 6);
+        CHECK(source.device.paged.has_value() &&
+              shared.device.paged.has_value());
+        CHECK(shared.device.paged->blocks == source.device.paged->blocks);
+        CHECK(shared.device.paged->blocks.size() == 2);
+        source = paged->new_state();
+        CHECK(paged->free_blocks() == 6);
+        std::vector<float> shared_next(static_cast<std::size_t>(vocab));
+        CHECK(paged->decode(7, &shared, shared_next.data(), &error));
+        CHECK(paged->free_blocks() == 5);
+
+        auto reference = paged->new_state();
+        std::vector<float> ref_prefill(static_cast<std::size_t>(vocab));
+        CHECK(paged->forward(first8.data(), 8, &reference,
+                             ref_prefill.data(), &error));
+        std::vector<float> ref_next(static_cast<std::size_t>(vocab));
+        CHECK(paged->decode(7, &reference, ref_next.data(), &error));
+        CHECK(shared_next == ref_next);
     }
     CHECK(paged->free_blocks() == static_cast<std::size_t>(paged->pool_blocks()));
 }

@@ -47,14 +47,17 @@ Status: analysis
   decode split-KV），真实 27B 模型上短/深 prefill 与 serial/grouped decode 同 contiguous
   bitwise 一致；`server_parity.py --kv-cache-config`（cache/prefix/score/interleaving/
   mixed）通过，真实 27B 模型完整 ctest 通过。
-  **限制**：serving wrapper 的 `PrefillCache` 仍通过 `clone_state` 复制整份 paged KV，
-  尚未把 `PagedRadixCache` 的零拷贝 block 共享接入 `Session`/server，因此暂时没有相对
-  B 的生产 serving 性能收益（见 docs/26 验证结果与 OPEN）；GDN 48 层 recurrent state
-  跨 session prefix 共享的处理（checkpoint/replay）仍是 docs/26 OPEN。MTP draft KV 仍是
-  per-sequence contiguous。
+  `PagedDeviceModel::clone_state` 现已对 full blocks 做零拷贝共享：block 生命周期与
+  refcount 交给 `scheduler::BlockManager`，clone 只 retain source 的完整 blocks，并在
+  source 非 block 对齐时为 destination 分配一个 fresh tail block、只复制 partial tail
+  行；group sampling / `PrefillCache` / checkpoint 的 clone 都走该路径（见 docs/26）。
+  **限制**：`PagedRadixCache` 的 token-hash `probe/take/insert` 仍未接入 serving（当前
+  共享只覆盖已有 clone source 的整块前缀，partial tail 仍复制），GDN 48 层 recurrent
+  state 跨 session prefix 共享仍是 docs/26 OPEN；pool 仍按配置预分配，峰值 VRAM 尚未
+  因共享下降；MTP draft KV 仍是 per-sequence contiguous。
 - **尚未实现/未验证**：`kv_tier` 量化阶梯（fp16/int4）、`approx_reuse` 及 M3 go/no-go、
-  `idle_prefetch`/`async_offload`；serving 侧零拷贝 `PagedRadixCache` probe/take/insert
-  与 refcount 共享、GDN recurrent state 跨 session 复用；paged 侧 fused grouped split
+  `idle_prefetch`/`async_offload`；serving 侧 `PagedRadixCache` probe/take/insert
+  泛化前缀索引、GDN recurrent state 跨 session 复用；paged 侧 fused grouped split
   kernel、GQA head grouping、fused split+gate、mixed paged/contiguous batch、
   mixed-representation clone、grouped multi-row prefill。
 - **后续集成约定（配置 / Redis 等外部组件）**：新组件必须继续以

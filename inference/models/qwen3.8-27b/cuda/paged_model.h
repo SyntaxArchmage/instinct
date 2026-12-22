@@ -5,6 +5,7 @@
 #include "qwen3.8-27b/error.h"
 #include "qwen3.8-27b/kv_geometry.h"
 #include "kernel/cuda/batch_limits.h"
+#include "scheduler/kv_blocks.h"
 
 #include <cuda_runtime.h>
 
@@ -21,7 +22,7 @@ class PagedDeviceModel;
 
 // One sequence state owned by a PagedDeviceModel. The inner DeviceModelState
 // binds to the shared DevicePagedKvPool lazily as the sequence grows; block
-// ids are returned to the model's free list on destruction.
+// references are returned to the model's block manager on destruction.
 struct PagedState {
     DeviceModelState device;
     const PagedDeviceModel* owner = nullptr;
@@ -37,11 +38,13 @@ struct PagedState {
 
 // Model-boundary wrapper that stores every full-attention layer's KV in a
 // shared DevicePagedKvPool while keeping the existing Session/PrefillCache/
-// InterleavedSessions serving stack. Blocks are allocated on demand from a
-// simple refcount-free free list; each live or cached state owns distinct
-// blocks (clone copies through the paged copy kernels; host offload/reload
-// scatters the representation-agnostic image). The pool token budget is
-// derived from free device memory after the weights are loaded.
+// InterleavedSessions serving stack. Blocks are allocated on demand and
+// reference-counted: clone_state shares the source's full blocks zero-copy
+// and gives the destination a fresh tail block only when the source ends
+// mid-block (copying just that partial tail); on append, fresh blocks are
+// allocated. Host offload/reload scatters the representation-agnostic image
+// into fresh blocks. The pool token budget is derived from free device memory
+// after the weights are loaded.
 class PagedDeviceModel {
 public:
     using Snapshot = DeviceSnapshot;
@@ -59,7 +62,9 @@ public:
     const Config& config() const { return model_.config(); }
     int block_tokens() const { return pool_.block_tokens; }
     int pool_blocks() const { return pool_.blocks; }
-    std::size_t free_blocks() const { return free_blocks_.size(); }
+    std::size_t free_blocks() const {
+        return static_cast<std::size_t>(manager_.free_blocks());
+    }
 
     State new_state() const { return State(this); }
 
@@ -119,7 +124,10 @@ private:
 
     DeviceModel model_;
     DevicePagedKvPool pool_;
-    mutable std::vector<int> free_blocks_;
+    // Block id/refcount ownership lives in the scheduler's BlockManager so the
+    // paged radix cache can share the same block pool once wired into serving;
+    // the device KV slabs remain in pool_.
+    mutable scheduler::BlockManager manager_;
 };
 
 inline PagedState::PagedState(const PagedDeviceModel* model)
@@ -152,10 +160,9 @@ inline void PagedState::release() {
 
 inline PagedDeviceModel::PagedDeviceModel(DeviceModel model,
                                           DevicePagedKvPool pool)
-    : model_(std::move(model)), pool_(std::move(pool)) {
-    free_blocks_.reserve(static_cast<std::size_t>(pool_.blocks));
-    for (int id = pool_.blocks - 1; id >= 0; --id) free_blocks_.push_back(id);
-}
+    : model_(std::move(model)),
+      pool_(std::move(pool)),
+      manager_(pool_.block_tokens, pool_.blocks) {}
 
 inline std::optional<PagedDeviceModel> PagedDeviceModel::create(
     DeviceModel model, int block_tokens, std::size_t cache_tokens,
@@ -204,20 +211,23 @@ inline std::optional<PagedDeviceModel> PagedDeviceModel::create(
 }
 
 inline std::vector<int> PagedDeviceModel::allocate_blocks(int count) const {
-    if (count <= 0 || static_cast<std::size_t>(count) > free_blocks_.size()) {
-        return {};
-    }
+    if (count <= 0 || count > manager_.free_blocks()) return {};
     std::vector<int> ids;
     ids.reserve(static_cast<std::size_t>(count));
     for (int i = 0; i < count; ++i) {
-        ids.push_back(free_blocks_.back());
-        free_blocks_.pop_back();
+        const int id = manager_.allocate();
+        if (id < 0) {
+            release_ids(ids);
+            return {};
+        }
+        ids.push_back(id);
     }
     return ids;
 }
 
-inline void PagedDeviceModel::release_ids(const std::vector<int>& ids) const {
-    free_blocks_.insert(free_blocks_.end(), ids.begin(), ids.end());
+inline void PagedDeviceModel::release_ids(
+    const std::vector<int>& ids) const {
+    for (int id : ids) manager_.release(id);
 }
 
 inline void PagedDeviceModel::release_state_blocks(PagedState* state) const {
@@ -232,8 +242,7 @@ inline bool PagedDeviceModel::prepare_state(PagedState* state, int tokens) const
         return false;
     }
     if (tokens <= 0) return true;
-    const int need =
-        (tokens + pool_.block_tokens - 1) / pool_.block_tokens;
+    const int need = manager_.blocks_for(tokens);
     if (need <= 0 || need > pool_.blocks) return false;
     if (!state->device.paged.has_value()) {
         std::vector<int> ids = allocate_blocks(need);
@@ -382,13 +391,39 @@ inline bool PagedDeviceModel::restore_state(State* state,
 
 inline bool PagedDeviceModel::clone_state(const State& source,
                                           State* destination) const {
-    if (source.owner != this || !fresh_destination(destination)) return false;
-    if (source.device.length > 0 && !source.device.paged.has_value()) {
+    if (source.owner != this || destination == &source ||
+        !fresh_destination(destination)) {
         return false;
     }
-    if (source.device.length > 0 &&
-        !prepare_state(destination, source.device.length)) {
-        return false;
+    const int length = source.device.length;
+    if (length > 0) {
+        if (!source.device.paged.has_value()) return false;
+        const int full = manager_.full_blocks(length);
+        const int need = manager_.blocks_for(length);
+        const bool partial = need > full;
+        const std::vector<int>& source_blocks = source.device.paged->blocks;
+        if (static_cast<int>(source_blocks.size()) < need) return false;
+        std::vector<int> blocks;
+        blocks.reserve(static_cast<std::size_t>(need));
+        for (int i = 0; i < full; ++i) {
+            const int block = source_blocks[static_cast<std::size_t>(i)];
+            manager_.retain(block);
+            blocks.push_back(block);
+        }
+        if (partial) {
+            const int tail = manager_.allocate();
+            if (tail < 0) {
+                release_ids(blocks);
+                return false;
+            }
+            blocks.push_back(tail);
+        }
+        if (!model_.bind_paged_kv(&destination->device,
+                                  const_cast<DevicePagedKvPool*>(&pool_),
+                                  blocks)) {
+            release_ids(blocks);
+            return false;
+        }
     }
     if (!model_.clone_state(source.device, &destination->device)) {
         reset_destination(destination);

@@ -70,9 +70,9 @@
   - `semantic_pin` / `schedule_policy: lpm`：`mechanism_checks.py` / `lpm_order.py` 通过。
   - `prefix_checkpoint_tokens=256`：512-prefix replay 0.271 s → 0.096 s（约 -65%）。
   - AgentX `trace_sim.py`：4 并发 device+host 重算 19.2% → 4.0%，预估 677 → 141 小时。
-- **已验收的 paged_radix 底层组件与 server 接入（仍无零拷贝 radix serving 收益）**：
+- **已验收的 paged_radix 底层组件、server 接入与 clone 零拷贝 block 共享**：
   - host 侧 `PagedRadixCache`、pin-aware eviction / `reclaim`、`BlockTable::adopt_prefix` /
-    `take_into`（尚未接入 serving `Session`/`PrefillCache`）；
+    `take_into`（尚未接入 serving `Session`/`PrefillCache` 的 token-hash probe/take/insert）；
   - CUDA `attention_paged` / `attention_paged_batch` / `attention_paged_split` /
     `attention_paged_prefill_split` / writer / gather / paged copy，span layout 与
     combine fold 同 contiguous bitwise 对齐；
@@ -81,14 +81,21 @@
     MTP/speculative/snapshot/clone/offload/reload、`update_paged_kv_table`；
   - `PagedDeviceModel` wrapper 与 server `--kv-cache-config` 接线：`backend:
     paged_radix` 需 `--backend cuda`，在 `Session`/`PrefillCache`/`InterleavedSessions`
-    不变的前提下使用共享 paged pool/paged attention；`server_parity.py` paged 配置通过，
-    session replay paged 配置（含 host_offload/checkpoint 组合）与 paged persist
-    parity 通过，真实 27B 模型 bitwise parity 回归测试通过；各切片与本轮 3 次交替 A/B
-    默认路径无 regression。
-  - 限制：当前 `PrefillCache` 条目 clone paged state 仍复制 KV blocks，尚无零拷贝
-    `PagedRadixCache` probe/take/insert 接线，也尚未给出相对 B 的 serving 性能收益。
-- **尚未实现/待接线（不要在未改动代码时重复测旧基线）**：serving 的零拷贝
-  `PagedRadixCache` probe/take/insert、GDN recurrent state 跨 session 复用设计；paged
+    不变的前提下使用共享 paged pool/paged attention；`server_parity.py` paged 配置（含
+    512-token prompt 全块共享）通过，session replay paged 配置（含 host_offload/
+    checkpoint 组合）与 paged persist parity 通过，真实 27B 模型 bitwise parity 回归
+    测试通过；各切片与本轮 3 次交替 A/B 默认路径无 regression。
+  - clone 零拷贝：`PagedDeviceModel` block 生命周期改用 `scheduler::BlockManager`；
+    `clone_state` 对 full blocks retain 共享、只在非对齐 tail 分配 fresh block 并复制
+    partial tail。真实 27B 上的 4096-token aligned exact cache hit（3 次交替 A/B vs
+    `9b0b05b`）：`prompt_ms` 中位 1.395 → 0.762 ms（-45.4%），wall 2.336 → 1.817 ms
+    （-22.2%），tokens 一致。
+  - 限制：`PagedRadixCache` 的 token-hash probe/take/insert 尚未接入 serving；partial
+    tail 仍复制，GDN recurrent state 仍按 state 复制；pool 仍预分配所以峰值 VRAM 未降；
+    长 prefix 追加 512 token 的 hit 时间仍主要花在 paged prefill attention 而非 clone。
+- **尚未实现/待接线（不要在未改动代码时重复测旧基线）**：serving 的
+  `PagedRadixCache` probe/take/insert 泛化前缀索引、GDN recurrent state 跨 session
+  复用设计；paged
   fused grouped split kernel、GQA head grouping、fused split+gate、mixed paged/contiguous
   batch、mixed-representation clone、grouped multi-row prefill；`kv_tier` 量化
   （fp16/int4）、`approx_reuse` / M3 go/no-go、`idle_prefetch` / `async_offload`。
