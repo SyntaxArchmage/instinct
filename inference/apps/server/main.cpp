@@ -18,6 +18,7 @@
 #include "scheduler/prompt_trie.h"
 #ifdef INSTINCT_HAVE_CUDA
 #include "qwen3.8-27b/cuda/model.h"
+#include "qwen3.8-27b/cuda/paged_model.h"
 #endif
 
 #include <arpa/inet.h>
@@ -141,8 +142,8 @@ void usage() {
         "                       (fcfs|lpm), persist\n"
         "                       (+ persist_path; needs\n"
         "                       host_offload), pending_dedup, semantic_pin (honors the\n"
-        "                       request's pin=<seconds>); paged_radix is rejected until\n"
-        "                       implemented\n"
+        "                       request's pin=<seconds>), backend (contiguous_snapshot |\n"
+        "                       paged_radix; paged_radix needs --backend cuda)\n"
         "  --build-info         print the source commit this binary was built from and exit\n"
         "endpoints:\n"
         "  GET /health\n"
@@ -2548,15 +2549,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "instinct-server: %s\n", config_error.c_str());
                 return 2;
             }
-            // Only the contiguous_snapshot backend and the features it covers
-            // exist so far. Reject the rest rather than silently ignore a switch
-            // an ablation depends on.
-            if (kv_cache_config.backend != instinct::runtime::KvBackend::ContiguousSnapshot) {
-                std::fprintf(stderr,
-                             "instinct-server: --kv-cache-config enables a backend or "
-                             "mechanism that is not implemented yet (paged_radix)\n");
-                return 2;
-            }
+
         } else if (std::strcmp(option, "--prefill-cache-tokens") == 0) {
             if (!parse_long_flag(value(), 0, 1 << 20, &cache_tokens)) {
                 usage();
@@ -2592,6 +2585,12 @@ int main(int argc, char** argv) {
     // over the flag when both are given.
     if (kv_cache_config.prefill_chunk != 0) {
         prefill_chunk = static_cast<long>(kv_cache_config.prefill_chunk);
+    }
+    if (kv_cache_config.backend == instinct::runtime::KvBackend::PagedRadix &&
+        std::strcmp(backend, "cuda") != 0) {
+        std::fprintf(stderr,
+                     "instinct-server: backend paged_radix needs --backend cuda\n");
+        return 2;
     }
     if (kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload &&
         std::strcmp(backend, "cuda") != 0) {
@@ -2663,6 +2662,19 @@ int main(int argc, char** argv) {
             if (!model) {
                 std::fprintf(stderr, "model: %s\n", error.c_str());
                 return 1;
+            }
+            if (kv_cache_config.backend ==
+                instinct::runtime::KvBackend::PagedRadix) {
+                std::string paged_error;
+                auto paged = instinct::models::qwen38::cuda::PagedDeviceModel::create(
+                    std::move(*model), kKvBlockTokens, options.cache_max_tokens,
+                    options.max_concurrency, &paged_error);
+                if (!paged) {
+                    std::fprintf(stderr, "paged KV pool: %s\n",
+                                 paged_error.c_str());
+                    return 1;
+                }
+                return serve(*paged, *gguf, eos_token, options);
             }
             return serve(*model, *gguf, eos_token, options);
 #else

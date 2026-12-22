@@ -3518,6 +3518,7 @@ def main(argv=None) -> int:
     parser.add_argument("--max-queued", type=max_queued_value, default=None,
                         help="server --max-queued (default: the server's own); "
                              "the rejection leg fills exactly this depth")
+    bench.add_kv_cache_config_argument(parser)
     parser.add_argument("--max-connections", type=max_connections_value,
                         default=None,
                         help="server --max-connections (default: the "
@@ -3550,6 +3551,7 @@ def main(argv=None) -> int:
             parser.error(f"binary not found: {binary}")
     if not args.model.is_file():
         parser.error(f"model not found: {args.model}")
+    bench.validate_kv_cache_config(parser, args.kv_cache_config)
 
     if args.tokens is not None:
         try:
@@ -3589,6 +3591,8 @@ def main(argv=None) -> int:
         ]
         for key, value in server_config(max_concurrency).items():
             command += ["--" + key.replace("_", "-"), str(value)]
+        command += bench.kv_cache_config_command_args(
+            getattr(args, "kv_cache_config", None))
         return command
 
     port = args.port or bench.free_port()
@@ -4190,6 +4194,10 @@ def main(argv=None) -> int:
             "cli_tokens": cli_stream,
             "server_log": log_path,
         }
+        config_text = bench.kv_cache_config_text(
+            getattr(args, "kv_cache_config", None))
+        if config_text is not None:
+            result["kv_cache_config"] = config_text
         if score_result is not None:
             result["score"] = score_result
         result["speculative_stats"] = spec_stats_result

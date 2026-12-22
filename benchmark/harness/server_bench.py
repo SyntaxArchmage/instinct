@@ -406,6 +406,8 @@ def server_command(args, port: int,
         command += ["--max-concurrency", str(args.max_concurrency)]
     if args.max_queued is not None:
         command += ["--max-queued", str(args.max_queued)]
+    command += bench.kv_cache_config_command_args(
+        getattr(args, "kv_cache_config", None))
     return command
 
 
@@ -653,6 +655,10 @@ def readout_envelope(args, mode: str, model: dict, model_sha: str,
     }
     if args.spec_digest is not None:
         payload["spec_digest"] = args.spec_digest
+    config_text = bench.kv_cache_config_text(
+        getattr(args, "kv_cache_config", None))
+    if config_text is not None:
+        payload["kv_cache_config"] = config_text
     return payload
 
 
@@ -997,16 +1003,17 @@ MEASUREMENT_FLAGS = frozenset({
     "--hot-prompts", "--suffix-tokens", "--cache-tokens", "--compare-cache",
     "--cache-budgets", "--cache-entries", "--continuations",
     "--continuation-tokens", "--prefill-chunk", "--max-concurrency",
-    "--max-queued", "--mix-sequence", "--mix-generate-stream",
-    "--mix-generate-prompt-start", "--mix-score-prompt-start",
+    "--max-queued", "--kv-cache-config", "--mix-sequence",
+    "--mix-generate-stream", "--mix-generate-prompt-start",
+    "--mix-score-prompt-start",
 })
 # Ad-hoc mixed owns its class list; these knobs describe the sequential leg or
 # a cache sweep it does not run. Derived from the full set so a newly added
 # measurement flag cannot silently pass through this guard.
 MIXED_OWNED_FLAGS = frozenset({
     "--mode", "--concurrency", "--max-new-tokens", "--continuations",
-    "--continuation-tokens", "--cache-tokens", "--mix-sequence",
-    "--mix-generate-stream", "--mix-generate-prompt-start",
+    "--continuation-tokens", "--cache-tokens", "--kv-cache-config",
+    "--mix-sequence", "--mix-generate-stream", "--mix-generate-prompt-start",
     "--mix-score-prompt-start",
 })
 MIXED_UNSUPPORTED_FLAGS = MEASUREMENT_FLAGS - MIXED_OWNED_FLAGS
@@ -1215,6 +1222,7 @@ def main(argv=None) -> int:
     parser.add_argument("--max-queued", type=max_queued_value, default=None,
                         help="server --max-queued (default: the server's own, "
                              "16); --concurrency must fit inside it")
+    bench.add_kv_cache_config_argument(parser)
     parser.add_argument("--port", type=int, default=18180)
     parser.add_argument("--startup-timeout-s", type=float, default=180.0)
     parser.add_argument("--request-timeout-s", type=float, default=600.0)
@@ -1339,6 +1347,7 @@ def main(argv=None) -> int:
         parser.error(f"server not found: {args.server}")
     if not args.model.is_file():
         parser.error(f"model not found: {args.model}")
+    bench.validate_kv_cache_config(parser, args.kv_cache_config)
 
     try:
         if args.provenance is not None:

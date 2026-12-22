@@ -758,10 +758,12 @@ kc::Status attention_core_batch_paged(
     if (!paged_attention_geometry_ok(config, rope, pool, layer, &dims, &rot)) {
         return kc::Status::Error;
     }
+    int split_sequences = 0;
     for (int index = 0; index < batch; ++index) {
         if (block_tables[index] == nullptr || positions[index] < 0) {
             return kc::Status::Error;
         }
+        if (uses_split_decode(positions[index] + 1)) ++split_sequences;
     }
     if (!workspace->reserve(batch, dims.hidden, dims.q_dim)) {
         return kc::Status::Error;
@@ -772,6 +774,17 @@ kc::Status attention_core_batch_paged(
     for (int index = 0; index < batch; ++index) {
         rope_positions.value[index] = positions[index];
     }
+    std::size_t split_stride = 0;
+    if (split_sequences > 0) {
+        split_stride =
+            kc::attention_split_scratch(dims.heads, kMaxDecodeSplits,
+                                        dims.key_length);
+        if (!workspace->split_partials.reserve(
+                split_scratch_bytes(dims, split_sequences))) {
+            return kc::Status::Error;
+        }
+    }
+    float* partials = static_cast<float*>(workspace->split_partials.data());
 
     kc::DeferSync defer;
     kc::Status status = attention_qk_norm_rope_rows_serial(
@@ -781,25 +794,66 @@ kc::Status attention_core_batch_paged(
             k, v, pool->k(layer), pool->v(layer), block_tables,
             pool->block_tokens, positions, batch, dims.kv_dim);
     }
+    int grouped = 0;
+    int deep = 0;
+    int max_splits = 0;
+    const float* q_ptrs[kc::kBatchKernelMax];
+    float* out_ptrs[kc::kBatchKernelMax];
+    const int* group_tables[kc::kBatchKernelMax];
+    int kv_len[kc::kBatchKernelMax];
     if (status == kc::Status::Ok) {
-        const float* q_ptrs[kc::kBatchKernelMax];
-        float* out_ptrs[kc::kBatchKernelMax];
-        int kv_len[kc::kBatchKernelMax];
         for (int index = 0; index < batch; ++index) {
+            const int total = positions[index] + 1;
             const std::size_t offset =
                 static_cast<std::size_t>(index) * dims.q_dim;
-            q_ptrs[index] = q + offset;
-            out_ptrs[index] = attn + offset;
-            kv_len[index] = positions[index] + 1;
+            if (uses_split_decode(total)) {
+                const int splits = decode_splits(total);
+                if (splits > max_splits) max_splits = splits;
+                status = kc::attention_paged_split(
+                    q + offset, pool->k(layer), pool->v(layer),
+                    block_tables[index], pool->block_tokens, total, dims.heads,
+                    dims.kv_heads, dims.key_length, splits,
+                    partials + static_cast<std::size_t>(deep) * split_stride,
+                    attn + offset);
+                if (status != kc::Status::Ok) break;
+                ++deep;
+            } else {
+                q_ptrs[grouped] = q + offset;
+                out_ptrs[grouped] = attn + offset;
+                group_tables[grouped] = block_tables[index];
+                kv_len[grouped] = total;
+                ++grouped;
+            }
         }
+    }
+    if (status == kc::Status::Ok && grouped > 0) {
         status = kc::attention_paged_batch(
-            q_ptrs, pool->k(layer), pool->v(layer), block_tables, kv_len,
-            pool->block_tokens, batch, dims.heads, dims.kv_heads,
+            q_ptrs, pool->k(layer), pool->v(layer), group_tables, kv_len,
+            pool->block_tokens, grouped, dims.heads, dims.kv_heads,
             dims.key_length, out_ptrs);
     }
+    const int gate_stride = 2 * dims.key_length;
+    const bool fused_gate_q8 =
+        status == kc::Status::Ok && grouped == 0 && deep > 0 &&
+        max_splits <= 8 && attn_activation != nullptr &&
+        kc::sigmoid_mul_strided_q8_supported(batch * dims.heads,
+                                             dims.key_length, gate_stride);
     if (status == kc::Status::Ok) {
-        status = attention_gate_epilogue(workspace, attn, qg, dims, batch,
-                                         attn_activation, nullptr, true);
+        if (fused_gate_q8) {
+            std::uint64_t generation = 0;
+            status = kc::sigmoid_mul_strided_q8(
+                attn, qg + dims.key_length, batch * dims.heads, dims.key_length,
+                gate_stride, attn, &generation);
+            if (status == kc::Status::Ok) {
+                attn_activation->seq = batch;
+                attn_activation->in_dim = dims.q_dim;
+                attn_activation->generation = generation;
+            }
+        } else {
+            status = kc::sigmoid_mul_strided(
+                attn, qg + dims.key_length, batch * dims.heads, dims.key_length,
+                gate_stride, attn);
+        }
     }
     return defer.finish(status);
 }
@@ -901,6 +955,21 @@ kc::Status full_attention_block_paged(
     float* v_new = static_cast<float*>(workspace->v_new.data());
     DeviceAttentionWorkspace* attn_workspace = &workspace->attention;
     const int rope_base = position >= 0 ? position : past;
+    float* prefill_partials = nullptr;
+    const int prefill_splits =
+        kc::attention_prefill_splits(seq, total, dims.heads);
+    if (prefill_splits > 0) {
+        const std::size_t bytes =
+            kc::attention_prefill_split_scratch(seq, dims.heads,
+                                                prefill_splits,
+                                                dims.key_length) *
+            sizeof(float);
+        if (!attn_workspace->prefill_partials.reserve(bytes)) {
+            return kc::Status::Error;
+        }
+        prefill_partials =
+            static_cast<float*>(attn_workspace->prefill_partials.data());
+    }
 
     kc::DeferSync defer;
     kc::Status status = attention_project(config, weights, x, seq, attn_workspace,
@@ -922,6 +991,12 @@ kc::Status full_attention_block_paged(
                            q, pool->k(layer), pool->v(layer), block_table,
                            pool->block_tokens, total, dims.heads, dims.kv_heads,
                            dims.key_length, splits, split_partials, attn)
+                 : prefill_splits > 0
+                     ? kc::attention_paged_prefill_split(
+                           q, pool->k(layer), pool->v(layer), block_table,
+                           pool->block_tokens, seq, total, dims.heads,
+                           dims.kv_heads, dims.key_length, prefill_splits,
+                           prefill_partials, attn)
                      : kc::attention_paged(q, pool->k(layer), pool->v(layer),
                                            block_table, pool->block_tokens, seq,
                                            total, dims.heads, dims.kv_heads,

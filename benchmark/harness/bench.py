@@ -1434,6 +1434,26 @@ def generate_body(tokens_csv: str, max_new_tokens: int, samples: int,
     return body
 
 
+# kv-cache-config.v1 option shared by the serving harnesses.
+def add_kv_cache_config_argument(parser, help_text: str =
+                                 "kv-cache-config.v1 JSON passed to instinct-server"):
+    parser.add_argument("--kv-cache-config", type=Path, default=None,
+                        help=help_text)
+
+
+def validate_kv_cache_config(parser, path: Path | None) -> None:
+    if path is not None and not path.is_file():
+        parser.error(f"kv cache config not found: {path}")
+
+
+def kv_cache_config_command_args(path: Path | None) -> list[str]:
+    return [] if path is None else ["--kv-cache-config", str(path)]
+
+
+def kv_cache_config_text(path: Path | None) -> str | None:
+    return None if path is None else path.read_text()
+
+
 # /generate body shared by parity runs: one greedy sample, EOS disabled so the
 # stream length is exactly max_new_tokens.
 def parity_generate_body(tokens_csv: str, max_new_tokens: int,

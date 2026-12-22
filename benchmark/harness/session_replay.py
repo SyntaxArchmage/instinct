@@ -110,6 +110,13 @@ def replay(port: int, fixture: dict, idle_scale: float,
             "stats_after": stats_after}
 
 
+def config_requires_cache(path: Path) -> bool:
+    """Server startup flags that refuse a cache-disabled variant."""
+    config = json.loads(path.read_text())
+    return (config.get("kv_tier") == "host_offload" or
+            config.get("prefix_checkpoint_tokens", 0) != 0)
+
+
 def run_variant(args, fixture: dict, cache_tokens: int) -> dict:
     port = args.port
     command = [str(args.server), "--model", str(args.model),
@@ -117,9 +124,10 @@ def run_variant(args, fixture: dict, cache_tokens: int) -> dict:
                "--prefill-chunk", str(args.prefill_chunk),
                "--prefill-cache-tokens", str(cache_tokens)]
     config_text = None
-    if args.kv_cache_config is not None and cache_tokens > 0:
-        command += ["--kv-cache-config", str(args.kv_cache_config)]
-        config_text = args.kv_cache_config.read_text()
+    if args.kv_cache_config is not None and (
+            cache_tokens > 0 or not config_requires_cache(args.kv_cache_config)):
+        command += bench.kv_cache_config_command_args(args.kv_cache_config)
+        config_text = bench.kv_cache_config_text(args.kv_cache_config)
     hardware = bench.hardware_info()
     bench.check_gpu_idle(hardware)
     process, log_path = bench.start_server(command, port,
@@ -149,9 +157,10 @@ def main(argv=None) -> int:
     p.add_argument("--idle-s", type=float, default=2.0)
     p.add_argument("--idle-scale", type=float, default=1.0)
     p.add_argument("--cache-tokens", type=int, default=32768)
-    p.add_argument("--kv-cache-config", type=Path, default=None,
-                   help="kv-cache-config.v1 JSON passed to the cache-on "
-                        "variant; its text is recorded in the readout")
+    bench.add_kv_cache_config_argument(
+        p, "kv-cache-config.v1 JSON passed to both variants, except cache-only "
+           "switches (host_offload / prefix_checkpoint_tokens) skip the "
+           "cache-off variant; its text is recorded in the readout")
     p.add_argument("--startup-timeout-s", type=float, default=900)
     p.add_argument("--request-timeout-s", type=float, default=300)
     p.add_argument("--out", type=Path, required=True)

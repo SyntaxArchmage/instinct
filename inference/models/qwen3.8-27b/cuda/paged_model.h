@@ -1,0 +1,418 @@
+#pragma once
+
+#include "qwen3.8-27b/cuda/model.h"
+#include "qwen3.8-27b/cuda/paged_kv.h"
+#include "qwen3.8-27b/error.h"
+#include "qwen3.8-27b/kv_geometry.h"
+#include "kernel/cuda/batch_limits.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace instinct::models::qwen38::cuda {
+class PagedDeviceModel;
+
+// One sequence state owned by a PagedDeviceModel. The inner DeviceModelState
+// binds to the shared DevicePagedKvPool lazily as the sequence grows; block
+// ids are returned to the model's free list on destruction.
+struct PagedState {
+    DeviceModelState device;
+    const PagedDeviceModel* owner = nullptr;
+    PagedState() = default;
+    explicit PagedState(const PagedDeviceModel* model);
+    ~PagedState();
+    PagedState(PagedState&& other) noexcept;
+    PagedState& operator=(PagedState&& other) noexcept;
+    PagedState(const PagedState&) = delete;
+    PagedState& operator=(const PagedState&) = delete;
+    void release();
+};
+
+// Model-boundary wrapper that stores every full-attention layer's KV in a
+// shared DevicePagedKvPool while keeping the existing Session/PrefillCache/
+// InterleavedSessions serving stack. Blocks are allocated on demand from a
+// simple refcount-free free list; each live or cached state owns distinct
+// blocks (clone copies through the paged copy kernels; host offload/reload
+// scatters the representation-agnostic image). The pool token budget is
+// derived from free device memory after the weights are loaded.
+class PagedDeviceModel {
+public:
+    using Snapshot = DeviceSnapshot;
+    using HostImage = DeviceHostImage;
+    using BatchState = DeviceBatchState;
+    using State = PagedState;
+
+    static std::optional<PagedDeviceModel> create(DeviceModel model,
+                                                  int block_tokens,
+                                                  std::size_t cache_tokens,
+                                                  int max_sequences,
+                                                  std::string* error = nullptr,
+                                                  std::size_t pool_token_cap = 0);
+
+    const Config& config() const { return model_.config(); }
+    int block_tokens() const { return pool_.block_tokens; }
+    int pool_blocks() const { return pool_.blocks; }
+    std::size_t free_blocks() const { return free_blocks_.size(); }
+
+    State new_state() const { return State(this); }
+
+    bool forward(const std::int32_t* tokens, int seq, State* state,
+                 float* logits, std::string* error = nullptr) const;
+    bool decode(std::int32_t token, State* state, float* logits,
+                std::string* error = nullptr) const;
+    bool decode_batch(const std::int32_t* tokens, int batch,
+                      State* const* states, BatchState* scratch, float* logits,
+                      std::string* error = nullptr) const;
+    bool decode_batch_argmax(const std::int32_t* tokens, int batch,
+                             State* const* states, BatchState* scratch,
+                             std::int32_t* ids,
+                             std::string* error = nullptr) const;
+    bool mtp_decode(std::int32_t token, State* state, float* logits,
+                    std::string* error = nullptr) const;
+    bool has_draft_head() const { return model_.has_draft_head(); }
+    bool forward_all_logits(const std::int32_t* tokens, int seq, State* state,
+                            float* logits, std::string* error = nullptr) const;
+    bool speculative_step(const float* logits, State* state,
+                          Snapshot* scratch, float* next_logits,
+                          std::int32_t tokens[2], bool* accepted,
+                          std::string* error = nullptr) const;
+    bool save_state(const State& state, Snapshot* snapshot) const;
+    bool restore_state(State* state, const Snapshot& snapshot) const;
+    bool clone_state(const State& source, State* destination) const;
+    bool offload_state(const State& source, HostImage* image) const;
+    bool reload_state(const HostImage& image, State* destination) const;
+    static bool write_host_image(std::ostream& out, const HostImage& image) {
+        return DeviceModel::write_host_image(out, image);
+    }
+    static bool read_host_image(std::istream& in, HostImage* image) {
+        return DeviceModel::read_host_image(in, image);
+    }
+    static void set_host_image_pool_limit(std::size_t bytes) {
+        DeviceModel::set_host_image_pool_limit(bytes);
+    }
+
+    PagedDeviceModel(PagedDeviceModel&&) noexcept = default;
+    PagedDeviceModel& operator=(PagedDeviceModel&&) noexcept = default;
+    PagedDeviceModel(const PagedDeviceModel&) = delete;
+    PagedDeviceModel& operator=(const PagedDeviceModel&) = delete;
+
+private:
+    friend struct PagedState;
+    PagedDeviceModel(DeviceModel model, DevicePagedKvPool pool);
+
+    std::vector<int> allocate_blocks(int count) const;
+    void release_ids(const std::vector<int>& ids) const;
+    void release_state_blocks(PagedState* state) const;
+    bool prepare_state(PagedState* state, int tokens) const;
+    bool prepare_batch(State* const* states, int batch,
+                       DeviceModelState** devices, std::string* error) const;
+    bool fresh_destination(State* destination) const;
+    void reset_destination(State* destination) const;
+    DeviceModelState* device_state(PagedState* state, std::string* error) const;
+
+    DeviceModel model_;
+    DevicePagedKvPool pool_;
+    mutable std::vector<int> free_blocks_;
+};
+
+inline PagedState::PagedState(const PagedDeviceModel* model)
+    : device(model == nullptr ? DeviceModelState{} : model->model_.new_state()),
+      owner(model) {}
+
+inline PagedState::~PagedState() { release(); }
+
+inline PagedState::PagedState(PagedState&& other) noexcept
+    : device(std::move(other.device)), owner(other.owner) {
+    other.owner = nullptr;
+}
+
+inline PagedState& PagedState::operator=(PagedState&& other) noexcept {
+    if (this != &other) {
+        release();
+        device = std::move(other.device);
+        owner = other.owner;
+        other.owner = nullptr;
+    }
+    return *this;
+}
+
+inline void PagedState::release() {
+    if (owner != nullptr) {
+        owner->release_state_blocks(this);
+        owner = nullptr;
+    }
+}
+
+inline PagedDeviceModel::PagedDeviceModel(DeviceModel model,
+                                          DevicePagedKvPool pool)
+    : model_(std::move(model)), pool_(std::move(pool)) {
+    free_blocks_.reserve(static_cast<std::size_t>(pool_.blocks));
+    for (int id = pool_.blocks - 1; id >= 0; --id) free_blocks_.push_back(id);
+}
+
+inline std::optional<PagedDeviceModel> PagedDeviceModel::create(
+    DeviceModel model, int block_tokens, std::size_t cache_tokens,
+    int max_sequences, std::string* error, std::size_t pool_token_cap) {
+    if (block_tokens <= 0 || max_sequences <= 0) {
+        return detail::reject(error, "invalid paged KV pool parameters");
+    }
+    const Config& config = model.config();
+    const auto geometry = kv_geometry(config, error);
+    if (!geometry) return std::nullopt;
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        return detail::reject(error,
+                              "cannot query free device memory for paged KV pool");
+    }
+    constexpr std::size_t kReserveBytes = std::size_t{8} << 30;
+    const std::int64_t available =
+        free_bytes > kReserveBytes
+            ? static_cast<std::int64_t>(free_bytes - kReserveBytes)
+            : 0;
+    const auto budget =
+        kv_budget(*geometry, available, block_tokens, max_sequences);
+    if (!budget) {
+        return detail::reject(error,
+                              "not enough free device memory for paged KV pool");
+    }
+    const std::int64_t context_blocks =
+        (static_cast<std::int64_t>(config.context_length) + block_tokens - 1) /
+        block_tokens;
+    const std::int64_t cache_blocks =
+        (static_cast<std::int64_t>(cache_tokens) + block_tokens - 1) /
+        block_tokens;
+    std::int64_t cap = context_blocks * max_sequences + cache_blocks + 64;
+    if (pool_token_cap > 0) {
+        const std::int64_t capped =
+            (static_cast<std::int64_t>(pool_token_cap) + block_tokens - 1) /
+            block_tokens;
+        cap = std::min(cap, capped);
+    }
+    const std::int64_t blocks = std::min(budget->blocks, cap);
+    if (blocks <= 0) return detail::reject(error, "paged KV pool has no blocks");
+    auto pool = DevicePagedKvPool::allocate(config, block_tokens, blocks, error);
+    if (!pool) return std::nullopt;
+    return PagedDeviceModel(std::move(model), std::move(*pool));
+}
+
+inline std::vector<int> PagedDeviceModel::allocate_blocks(int count) const {
+    if (count <= 0 || static_cast<std::size_t>(count) > free_blocks_.size()) {
+        return {};
+    }
+    std::vector<int> ids;
+    ids.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        ids.push_back(free_blocks_.back());
+        free_blocks_.pop_back();
+    }
+    return ids;
+}
+
+inline void PagedDeviceModel::release_ids(const std::vector<int>& ids) const {
+    free_blocks_.insert(free_blocks_.end(), ids.begin(), ids.end());
+}
+
+inline void PagedDeviceModel::release_state_blocks(PagedState* state) const {
+    if (state != nullptr && state->device.paged.has_value()) {
+        release_ids(state->device.paged->blocks);
+        state->device.paged.reset();
+    }
+}
+
+inline bool PagedDeviceModel::prepare_state(PagedState* state, int tokens) const {
+    if (state == nullptr || state->owner != this || state->device.failed) {
+        return false;
+    }
+    if (tokens <= 0) return true;
+    const int need =
+        (tokens + pool_.block_tokens - 1) / pool_.block_tokens;
+    if (need <= 0 || need > pool_.blocks) return false;
+    if (!state->device.paged.has_value()) {
+        std::vector<int> ids = allocate_blocks(need);
+        if (ids.empty()) return false;
+        if (!model_.bind_paged_kv(&state->device,
+                                  const_cast<DevicePagedKvPool*>(&pool_), ids)) {
+            release_ids(ids);
+            return false;
+        }
+        return true;
+    }
+    const int have =
+        static_cast<int>(state->device.paged->blocks.size());
+    if (have >= need) return true;
+    std::vector<int> extra = allocate_blocks(need - have);
+    if (extra.empty()) return false;
+    std::vector<int> next = state->device.paged->blocks;
+    next.insert(next.end(), extra.begin(), extra.end());
+    if (!model_.update_paged_kv_table(&state->device, next)) {
+        release_ids(extra);
+        return false;
+    }
+    return true;
+}
+
+inline bool PagedDeviceModel::prepare_batch(State* const* states, int batch,
+                                            DeviceModelState** devices,
+                                            std::string* error) const {
+    if (states == nullptr || devices == nullptr || batch <= 0 ||
+        batch > instinct::kernel::cuda::kBatchKernelMax) {
+        return detail::fail(error, "invalid paged batch decode");
+    }
+    for (int i = 0; i < batch; ++i) {
+        DeviceModelState* device = device_state(states[i], error);
+        if (device == nullptr) return false;
+        if (!prepare_state(states[i], device->length + 1)) {
+            return detail::fail(error, "paged KV pool exhausted");
+        }
+        devices[i] = device;
+    }
+    return true;
+}
+
+inline bool PagedDeviceModel::fresh_destination(State* destination) const {
+    return destination != nullptr && destination->owner == this &&
+           destination->device.length == 0 && !destination->device.failed &&
+           !destination->device.paged.has_value();
+}
+
+inline void PagedDeviceModel::reset_destination(State* destination) const {
+    release_state_blocks(destination);
+    destination->device = model_.new_state();
+}
+
+inline DeviceModelState* PagedDeviceModel::device_state(PagedState* state,
+                                                        std::string* error) const {
+    if (state == nullptr || state->owner != this) {
+        detail::fail(error, "state does not belong to this paged model");
+        return nullptr;
+    }
+    return &state->device;
+}
+
+inline bool PagedDeviceModel::forward(const std::int32_t* tokens, int seq,
+                                      State* state, float* logits,
+                                      std::string* error) const {
+    DeviceModelState* device = device_state(state, error);
+    if (device == nullptr) return false;
+    if (!prepare_state(state, device->length + seq)) {
+        return detail::fail(error, "paged KV pool exhausted");
+    }
+    return model_.forward(tokens, seq, device, logits, error);
+}
+
+inline bool PagedDeviceModel::decode(std::int32_t token, State* state,
+                                     float* logits, std::string* error) const {
+    DeviceModelState* device = device_state(state, error);
+    if (device == nullptr) return false;
+    if (!prepare_state(state, device->length + 1)) {
+        return detail::fail(error, "paged KV pool exhausted");
+    }
+    return model_.decode(token, device, logits, error);
+}
+
+inline bool PagedDeviceModel::decode_batch(const std::int32_t* tokens,
+                                           int batch, State* const* states,
+                                           BatchState* scratch, float* logits,
+                                           std::string* error) const {
+    DeviceModelState* devices[instinct::kernel::cuda::kBatchKernelMax];
+    if (!prepare_batch(states, batch, devices, error)) return false;
+    return model_.decode_batch(tokens, batch, devices, scratch, logits, error);
+}
+
+inline bool PagedDeviceModel::decode_batch_argmax(
+    const std::int32_t* tokens, int batch, State* const* states,
+    BatchState* scratch, std::int32_t* ids, std::string* error) const {
+    DeviceModelState* devices[instinct::kernel::cuda::kBatchKernelMax];
+    if (!prepare_batch(states, batch, devices, error)) return false;
+    return model_.decode_batch_argmax(tokens, batch, devices, scratch, ids,
+                                      error);
+}
+
+inline bool PagedDeviceModel::mtp_decode(std::int32_t token, State* state,
+                                         float* logits,
+                                         std::string* error) const {
+    DeviceModelState* device = device_state(state, error);
+    if (device == nullptr) return false;
+    return model_.mtp_decode(token, device, logits, error);
+}
+
+inline bool PagedDeviceModel::forward_all_logits(const std::int32_t* tokens,
+                                                 int seq, State* state,
+                                                 float* logits,
+                                                 std::string* error) const {
+    DeviceModelState* device = device_state(state, error);
+    if (device == nullptr) return false;
+    if (!prepare_state(state, device->length + seq)) {
+        return detail::fail(error, "paged KV pool exhausted");
+    }
+    return model_.forward_all_logits(tokens, seq, device, logits, error);
+}
+
+inline bool PagedDeviceModel::speculative_step(
+    const float* logits, State* state, Snapshot* scratch, float* next_logits,
+    std::int32_t tokens[2], bool* accepted, std::string* error) const {
+    DeviceModelState* device = device_state(state, error);
+    if (device == nullptr) return false;
+    if (!prepare_state(state, device->length + 2)) {
+        return detail::fail(error, "paged KV pool exhausted");
+    }
+    return model_.speculative_step(logits, device, scratch, next_logits, tokens,
+                                   accepted, error);
+}
+
+inline bool PagedDeviceModel::save_state(const State& state,
+                                         Snapshot* snapshot) const {
+    if (state.owner != this) return false;
+    return model_.save_state(state.device, snapshot);
+}
+
+inline bool PagedDeviceModel::restore_state(State* state,
+                                            const Snapshot& snapshot) const {
+    if (state == nullptr || state->owner != this) return false;
+    return model_.restore_state(&state->device, snapshot);
+}
+
+inline bool PagedDeviceModel::clone_state(const State& source,
+                                          State* destination) const {
+    if (source.owner != this || !fresh_destination(destination)) return false;
+    if (source.device.length > 0 && !source.device.paged.has_value()) {
+        return false;
+    }
+    if (source.device.length > 0 &&
+        !prepare_state(destination, source.device.length)) {
+        return false;
+    }
+    if (!model_.clone_state(source.device, &destination->device)) {
+        reset_destination(destination);
+        return false;
+    }
+    return true;
+}
+
+inline bool PagedDeviceModel::offload_state(const State& source,
+                                            HostImage* image) const {
+    if (source.owner != this) return false;
+    return model_.offload_state(source.device, image);
+}
+
+inline bool PagedDeviceModel::reload_state(const HostImage& image,
+                                           State* destination) const {
+    if (!fresh_destination(destination)) return false;
+    if (image.length > 0 && !prepare_state(destination, image.length)) {
+        return false;
+    }
+    if (!model_.reload_state(image, &destination->device)) {
+        reset_destination(destination);
+        return false;
+    }
+    return true;
+}
+}  // namespace instinct::models::qwen38::cuda

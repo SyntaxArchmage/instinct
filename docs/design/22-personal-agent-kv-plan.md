@@ -8,7 +8,7 @@ Status: analysis
 
 指标与假设由实测确定，文献数字只用来提出假设，不用来否定方向。
 
-## 当前状态固化（2026-12-22，main `4bf52f5`）
+## 当前状态固化（2026-12-22，main `5a97179` + paged_radix serving 接入）
 
 本节是当前进度、已验收结论和后续集成约束的单一入口；下方 M0/M1 等记录保留按时间演进的
 原始测量，若与本节冲突以本节为准。
@@ -16,8 +16,9 @@ Status: analysis
 - **代码基线**：`worktree-pokemon` 的 31 个 commit 已合入 main
   （`a4e570a..361ee5d`）；合并后的小时轮次完成了 `paged_radix` 底层 13 个 commit
   （`361ee5d..4bf52f5`，含 host radix 元数据、CUDA paged 算子与模型侧状态/迁移/动态
-  block table/split-KV）。当前默认 backend 仍是 `contiguous_snapshot`（B），server 仍拒绝
-  `backend: paged_radix`；所有新机制由 `kv-cache-config.v1` 开关控制，默认保持原行为。
+  block table/split-KV）；`5a97179` 固化此前状态。本轮将 `backend: paged_radix` 接入
+  server（CUDA only），当前默认 backend 仍是 `contiguous_snapshot`（B）；所有新机制继续由
+  `kv-cache-config.v1` 开关控制，默认保持原行为。
 - **已落地、已验收的机制（有基线数据，不要在未改动对应代码时重复测量；证据分别保存在
   `var/perf/kv-regression/summary.json` 与 `var/perf/kv-paged-*`）**：
 
@@ -36,21 +37,32 @@ Status: analysis
 - **paged_radix 当前状态**：host 侧 `PagedRadixCache`/`BlockManager` refcount/reclaim/adopt
   seam、CUDA paged attention/writer/gather/copy/split-KV、`DevicePagedKvPool`、
   `full_attention_block_paged`、paged `DeviceModel` serial/grouped decode、MTP/speculative/
-  snapshot、clone/offload/reload、动态 `update_paged_kv_table` 均已实现并通过单测/GPU 对拍
-  （最终真实 27B 模型完整 ctest 57/57；每切片 3 次交替 A/B 默认路径无 regression）。
-  **尚未接入 server**，因此目前没有生产 serving 的 paged_radix 性能收益；GDN 48 层
-  recurrent state 在跨 session prefix 共享时的处理（checkpoint/replay）仍是 docs/26 OPEN，
-  也是 serving 接线的先决设计问题。
+  snapshot、clone/offload/reload、动态 `update_paged_kv_table` 均已实现并通过单测/GPU 对拍。
+  本轮新增 `PagedDeviceModel` serving wrapper（`inference/models/qwen3.8-27b/cuda/paged_model.h`）：
+  在共享 `DevicePagedKvPool` 上为每个 `PagedState` 延迟分配/增长 block table、回收
+  free list，并保持 `Session`/`PrefillCache`/`InterleavedSessions`/MTP/speculative/
+  snapshot/offload/reload/persist 接口不变；`server --kv-cache-config` 的
+  `backend: paged_radix` 现在在 `--backend cuda` 下接受并生效。paged attention 的 span
+  layout、chunk/combine 顺序已与 contiguous 对齐（Wide prefill layout、prefill split、
+  decode split-KV），真实 27B 模型上短/深 prefill 与 serial/grouped decode 同 contiguous
+  bitwise 一致；`server_parity.py --kv-cache-config`（cache/prefix/score/interleaving/
+  mixed）通过，真实 27B 模型完整 ctest 通过。
+  **限制**：serving wrapper 的 `PrefillCache` 仍通过 `clone_state` 复制整份 paged KV，
+  尚未把 `PagedRadixCache` 的零拷贝 block 共享接入 `Session`/server，因此暂时没有相对
+  B 的生产 serving 性能收益（见 docs/26 验证结果与 OPEN）；GDN 48 层 recurrent state
+  跨 session prefix 共享的处理（checkpoint/replay）仍是 docs/26 OPEN。MTP draft KV 仍是
+  per-sequence contiguous。
 - **尚未实现/未验证**：`kv_tier` 量化阶梯（fp16/int4）、`approx_reuse` 及 M3 go/no-go、
-  `idle_prefetch`/`async_offload`；paged 侧 grouped split-KV、GQA head grouping、
-  fused split+gate、mixed paged/contiguous batch、mixed-representation clone、
-  grouped multi-row prefill。
+  `idle_prefetch`/`async_offload`；serving 侧零拷贝 `PagedRadixCache` probe/take/insert
+  与 refcount 共享、GDN recurrent state 跨 session 复用；paged 侧 fused grouped split
+  kernel、GQA head grouping、fused split+gate、mixed paged/contiguous batch、
+  mixed-representation clone、grouped multi-row prefill。
 - **后续集成约定（配置 / Redis 等外部组件）**：新组件必须继续以
   `kv-cache-config.v1` 开关默认关闭接入，不得改变默认 `contiguous_snapshot` 路径；先跑
   对应 feature-on parity（`server_parity.py`、`offload_parity.py`、`persist_parity.py`、
   `generated_cache_parity.py`、`mechanism_checks.py`、`lpm_order.py`、
   `prefix_checkpoint_parity.py` 等）和最少的 3 次交替 A/B（batch c8、session replay、
-  engine smoke，对当前 baseline `4bf52f5`），确认正确性且无 regression 后再逐步启用；
+  engine smoke，对当前 baseline `5a97179`），确认正确性且无 regression 后再逐步启用；
   只有相关代码路径改动时才需要重测本表既有基线，并在 `docs/design/25` 状态表与本节同步
   结果和未完成项。
 

@@ -1,4 +1,5 @@
 #include "qwen3.8-27b/cuda/model.h"
+#include "qwen3.8-27b/cuda/paged_model.h"
 
 #include "cuda_fixture.h"
 #include "gguf_fixture.h"
@@ -568,6 +569,129 @@ void check_single_sequence_paths(
     CHECK(biased_stream.front() != plain.front());
 }
 
+void check_paged_contiguous_parity(
+    const instinct::models::qwen38::cuda::DeviceModel& device_model) {
+    using instinct::models::qwen38::cuda::DeviceBatchState;
+    using instinct::models::qwen38::cuda::DeviceModelState;
+    using instinct::models::qwen38::cuda::DevicePagedKvPool;
+    std::string error;
+    const int vocab = static_cast<int>(device_model.config().vocab_size);
+    auto pool =
+        DevicePagedKvPool::allocate(device_model.config(), 128, 4, &error);
+    if (!pool) throw std::runtime_error("parity pool: " + error);
+    std::vector<float> contiguous_logits(static_cast<std::size_t>(vocab));
+    std::vector<float> paged_logits(static_cast<std::size_t>(vocab));
+
+    // Short prefill/decode: the prefill uses the wide span layout and decode
+    // stays below the split-KV rung. Every step must be bitwise with contiguous.
+    auto contiguous = device_model.new_state();
+    auto paged = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&paged, &*pool, {0}));
+    std::vector<std::int32_t> prompt(8);
+    for (int i = 0; i < 8; ++i) prompt[i] = 200256 + i;
+    CHECK(device_model.forward(prompt.data(), 8, &contiguous,
+                               contiguous_logits.data(), &error));
+    CHECK(device_model.forward(prompt.data(), 8, &paged, paged_logits.data(),
+                               &error));
+    CHECK(contiguous_logits == paged_logits);
+    for (int step = 0; step < 7; ++step) {
+        const std::int32_t token = instinct::test::argmax(contiguous_logits);
+        CHECK(instinct::test::argmax(paged_logits) == token);
+        CHECK(device_model.decode(token, &contiguous, contiguous_logits.data(),
+                                  &error));
+        CHECK(device_model.decode(token, &paged, paged_logits.data(), &error));
+        CHECK(contiguous_logits == paged_logits);
+    }
+
+    auto deep_pool =
+        DevicePagedKvPool::allocate(device_model.config(), 128, 16, &error);
+    if (!deep_pool) throw std::runtime_error("parity deep pool: " + error);
+
+    // Depth 97 decode takes the four-split rung (total 64..255).
+    auto c96a = device_model.new_state();
+    auto c96b = device_model.new_state();
+    auto p96a = device_model.new_state();
+    auto p96b = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&p96a, &*deep_pool, {8}));
+    CHECK(device_model.bind_paged_kv(&p96b, &*deep_pool, {9}));
+    std::vector<std::int32_t> prompt96(96);
+    for (int i = 0; i < 96; ++i) prompt96[i] = 7000 + i;
+    CHECK(device_model.forward(prompt96.data(), 96, &c96a,
+                               contiguous_logits.data(), &error));
+    CHECK(device_model.forward(prompt96.data(), 96, &p96a, paged_logits.data(),
+                               &error));
+    CHECK(contiguous_logits == paged_logits);
+    CHECK(device_model.forward(prompt96.data(), 96, &c96b, nullptr, &error));
+    CHECK(device_model.forward(prompt96.data(), 96, &p96b, nullptr, &error));
+    DeviceBatchState prompt96_scratch;
+    DeviceModelState* c96_states[2] = {&c96a, &c96b};
+    DeviceModelState* p96_states[2] = {&p96a, &p96b};
+    const std::int32_t prompt96_tokens[2] = {11, 12};
+    std::vector<float> c96_batch(2 * static_cast<std::size_t>(vocab));
+    std::vector<float> p96_batch(2 * static_cast<std::size_t>(vocab));
+    CHECK(device_model.decode_batch(prompt96_tokens, 2, c96_states,
+                                    &prompt96_scratch, c96_batch.data(),
+                                    &error));
+    CHECK(device_model.decode_batch(prompt96_tokens, 2, p96_states,
+                                    &prompt96_scratch, p96_batch.data(),
+                                    &error));
+    CHECK(c96_batch == p96_batch);
+    CHECK(device_model.decode(13, &c96a, contiguous_logits.data(), &error));
+    CHECK(device_model.decode(13, &p96a, paged_logits.data(), &error));
+    CHECK(contiguous_logits == paged_logits);
+
+    // Chunked 256-token prefill hits the prefill split rung on its second
+    // chunk; serial and grouped decode at depth 257 hit the decode split rung.
+    auto c0 = device_model.new_state();
+    auto c1 = device_model.new_state();
+    auto p0 = device_model.new_state();
+    auto p1 = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&p0, &*deep_pool, {0, 1, 2}));
+    CHECK(device_model.bind_paged_kv(&p1, &*deep_pool, {4, 5, 6}));
+    std::vector<std::int32_t> long_prompt(256);
+    for (int i = 0; i < 256; ++i) long_prompt[i] = 5000 + i;
+    for (int i = 0; i < 2; ++i) {
+        const std::int32_t* chunk = long_prompt.data() + i * 128;
+        float* out = i == 1 ? contiguous_logits.data() : nullptr;
+        CHECK(device_model.forward(chunk, 128, &c0, out, &error));
+        CHECK(device_model.forward(chunk, 128, &p0,
+                                   i == 1 ? paged_logits.data() : nullptr,
+                                   &error));
+        CHECK(device_model.forward(chunk, 128, &c1, nullptr, &error));
+        CHECK(device_model.forward(chunk, 128, &p1, nullptr, &error));
+    }
+    CHECK(contiguous_logits == paged_logits);
+
+    DeviceBatchState scratch;
+    DeviceModelState* contiguous_states[2] = {&c0, &c1};
+    DeviceModelState* paged_states[2] = {&p0, &p1};
+    const std::int32_t batch_tokens[2] = {7, 8};
+    std::vector<float> contiguous_batch(2 * static_cast<std::size_t>(vocab));
+    std::vector<float> paged_batch(2 * static_cast<std::size_t>(vocab));
+    CHECK(device_model.decode_batch(batch_tokens, 2, contiguous_states,
+                                    &scratch, contiguous_batch.data(), &error));
+    CHECK(device_model.decode_batch(batch_tokens, 2, paged_states, &scratch,
+                                    paged_batch.data(), &error));
+    CHECK(contiguous_batch == paged_batch);
+
+    CHECK(device_model.decode(9, &c0, contiguous_logits.data(), &error));
+    CHECK(device_model.decode(9, &p0, paged_logits.data(), &error));
+    CHECK(contiguous_logits == paged_logits);
+
+    DeviceModelState* contiguous_one[1] = {&c1};
+    DeviceModelState* paged_one[1] = {&p1};
+    const std::int32_t argmax_token = 10;
+    std::int32_t contiguous_id = -1;
+    std::int32_t paged_id = -1;
+    CHECK(device_model.decode_batch_argmax(&argmax_token, 1, contiguous_one,
+                                           &scratch, &contiguous_id, &error));
+    CHECK(device_model.decode_batch_argmax(&argmax_token, 1, paged_one, &scratch,
+                                           &paged_id, &error));
+    CHECK(contiguous_id == paged_id);
+    std::printf("real CUDA paged parity: bitwise with contiguous "
+                "(short serial, split prefill, split serial/batch decode)\n");
+}
+
 void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device_model,
                        const std::vector<std::int32_t>& tokens,
                        const std::vector<float>& cpu_prefill_logits,
@@ -838,6 +962,62 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
                 accepted_drafts);
 }
 
+void check_paged_wrapper(
+    instinct::models::qwen38::cuda::DeviceModel model,
+    const std::vector<std::int32_t>& tokens,
+    const std::vector<float>& cpu_prefill_logits,
+    const std::vector<float>& cpu_decode_logits) {
+    using instinct::models::qwen38::cuda::PagedDeviceModel;
+    std::string error;
+    auto paged = PagedDeviceModel::create(std::move(model), 4, 0, 2, &error, 32);
+    if (!paged) throw std::runtime_error("PagedDeviceModel::create: " + error);
+    const int vocab = static_cast<int>(paged->config().vocab_size);
+    CHECK(paged->pool_blocks() == 8);
+    CHECK(paged->free_blocks() == 8);
+    const int seq = static_cast<int>(tokens.size());
+    {
+        auto state = paged->new_state();
+        std::vector<float> logits(static_cast<std::size_t>(vocab));
+        CHECK(paged->forward(tokens.data(), seq, &state, logits.data(), &error));
+        instinct::test::expect_close(logits, cpu_prefill_logits,
+                                     "cuda paged wrapper prefill", 0.3, 0.2);
+        CHECK(paged->free_blocks() < 8);
+
+        auto clone = paged->new_state();
+        CHECK(paged->clone_state(state, &clone));
+        CHECK(clone.device.length == seq);
+        std::vector<float> first(static_cast<std::size_t>(vocab));
+        std::vector<float> second(static_cast<std::size_t>(vocab));
+        CHECK(paged->decode(1004, &state, first.data(), &error));
+        CHECK(paged->decode(1004, &clone, second.data(), &error));
+        CHECK(first == second);
+        instinct::test::expect_close(first, cpu_decode_logits,
+                                     "cuda paged wrapper decode", 0.15, 0.1);
+
+        instinct::models::qwen38::cuda::DeviceHostImage image;
+        CHECK(paged->offload_state(state, &image));
+        state = paged->new_state();
+        CHECK(paged->reload_state(image, &state));
+        std::vector<float> from_clone(static_cast<std::size_t>(vocab));
+        std::vector<float> from_reloaded(static_cast<std::size_t>(vocab));
+        CHECK(paged->decode(7, &clone, from_clone.data(), &error));
+        CHECK(paged->decode(7, &state, from_reloaded.data(), &error));
+        CHECK(from_clone == from_reloaded);
+
+        auto too_long = paged->new_state();
+        std::vector<std::int32_t> long_tokens(33);
+        for (int i = 0; i < 33; ++i) {
+            long_tokens[static_cast<std::size_t>(i)] = i % vocab;
+        }
+        std::vector<float> out(static_cast<std::size_t>(vocab));
+        CHECK(!paged->forward(long_tokens.data(), 33, &too_long, out.data(),
+                              &error));
+        CHECK(error.find("exhausted") != std::string::npos);
+        CHECK(too_long.device.length == 0u);
+    }
+    CHECK(paged->free_blocks() == static_cast<std::size_t>(paged->pool_blocks()));
+}
+
 void check_real_model() {
     const char* path = std::getenv("INSTINCT_TEST_MODEL");
     instinct::loader::GgufError gguf_error;
@@ -901,6 +1081,7 @@ void check_real_model() {
                                  0.15, 0.1);
     CHECK(device_state.length == seq + 1);
     CHECK(cpu_state.length == seq + 1);
+    check_paged_contiguous_parity(*device_model);
     check_paged_model(*device_model, tokens, cpu_prefill_logits, cpu_logits);
 
     // MTP draft parity: both backends draft from the same h_nextn and token.
@@ -1168,6 +1349,8 @@ void check_real_model() {
     // The B=1 side: which entry a single sequence takes, pinned by the
     // group-call counters.
     check_single_sequence_paths(*device_model);
+    check_paged_wrapper(std::move(*device_model), tokens, cpu_prefill_logits,
+                        cpu_logits);
 }
 }  // namespace
 

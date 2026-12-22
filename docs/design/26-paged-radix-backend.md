@@ -5,8 +5,9 @@ Status: analysis
 ## Context
 
 `docs/design/24` 决定同时实现 A（`backend: paged_radix`，分页 KV pool + radix 共享）和 B
-（`backend: contiguous_snapshot`，现有 `PrefillCache`）；目前主线实现的是 B，A 仍被 server
-拒绝。`docs/design/25` 把 A 列为 SGLang RadixCache 对等的唯一大缺口，需要一个分阶段落地
+（`backend: contiguous_snapshot`，现有 `PrefillCache`）；主线先实现了 B，A 的底层组件已落地，
+2026-12-22 又通过 `PagedDeviceModel` wrapper 把 A 接入 server（CUDA only，默认仍 B；
+零拷贝 radix block 共享的 serving 接线仍见 OPEN）。`docs/design/25` 把 A 列为 SGLang RadixCache 对等的唯一大缺口，需要一个分阶段落地
 方案：它要同时改 host 侧 block/radix 元数据、device 侧 KV block pool 和 attention kernel
 的寻址。
 
@@ -79,9 +80,13 @@ Status: analysis
    tail table（prefix mapping 不变；相同表 early return、shrink 不写设备、append 复用
    buffer 并增量上传 suffix）。serial paged split-KV 已实现，grouped paged split-KV 与
    GQA grouping 尚未实现。
-3. **Serving 接入**：`Session`/`InterleavedSessions`/server 在 `backend: paged_radix` 下走
-   radix cache 的 `probe/take/insert`，live sequence 的 block table 引用由 `BlockManager`
-   refcount 保护；默认仍走 B，paged radix 由 `kv-cache-config.v1` 开关选择。
+3. **Serving 接入**：当前阶段已接入 `PagedDeviceModel` wrapper
+   （`models/qwen3.8-27b/cuda/paged_model.h`）：server 在 `backend: paged_radix` 下用共享
+   `DevicePagedKvPool` 与 paged attention 驱动既有 `Session`/`PrefillCache`/
+   `InterleavedSessions`，每个 `PagedState` 延迟申请/增长 block table，析构归还 free
+   list。以下为完整目标、尚未实现：`Session`/`InterleavedSessions`/server 走
+   `PagedRadixCache` 的 `probe/take/insert` 零拷贝共享，live sequence 的 block table 引用由
+   `BlockManager` refcount 保护；默认仍走 B，paged radix 由 `kv-cache-config.v1` 开关选择。
 
 ## 分阶段验证方案
 
@@ -103,8 +108,9 @@ Status: analysis
   config，prefill/append/decode/长上下文/MTP explicit position/alias，含 pool/layer 校验与
   错误输入）；真实 27B 模型上 paged `DeviceModel` 串行 chunked prefill + decode logits
   与 CPU reference 对拍（tolerance 与 contiguous 模型相同），并验证 paged grouped decode/MTP/speculative/snapshot/clone/offload/reload 与 serial
-  split-KV decode（真实 27B 模型全量 ctest 57/57）；未覆盖 grouped paged split、GQA
-  grouping、fused split+gate、grouped multi-row prefill 与 serving 接线。
+  split-KV decode；paged 与 contiguous 在真实 27B 模型上 bitwise 一致；`server_parity.py`
+  以 `backend: paged_radix` 配置全量通过。未覆盖 GQA grouping、fused split+gate、
+  grouped multi-row prefill 与零拷贝 radix sharing serving 接线。
 - **阶段 3（端到端回归）**：默认 B 路径的 batch c8、session replay、engine smoke 无
   regression；paged radix 开启后与 B 对比 memory、命中率、TTFT 和 Pareto 数据。
 
@@ -113,13 +119,17 @@ Status: analysis
 `PagedRadixCache` host 侧元数据、pin-aware 淘汰 / `reclaim` 与 `BlockTable` adopt seam
 已落地（`scheduler.radix_block_cache`、`scheduler.kv_blocks`），并提取了与
 `BlockPrefixCache` 共用的 block key/遍历 helper（同时修复了全零 block hash 重叠问题）；
-paged 间接寻址算子组已完成 prefill/decode、grouped decode、writer/gather/copy 与
-serial split-KV decode 的 GPU parity；模型侧已有 `DevicePagedKvPool`、
-`full_attention_block_paged`、paged `DeviceModelState` 的 serial/grouped decode、
-MTP/speculative/snapshot、clone/offload/reload 与动态 block table 更新，并已在真实
-27B 模型上对拍通过。serving 接线、GDN recurrent state 跨 session 复用设计、grouped
-paged split-KV 与 GQA grouping/fused split 优化尚未接入；`backend: paged_radix` 仍被
-server 拒绝，不会改变任何默认路径行为。
+paged 间接寻址算子组已完成 unsplit prefill（Wide 布局）、prefill split、serial/grouped
+decode split、writer/gather/copy；span layout 与 split/combine 顺序与 contiguous 对齐，
+真实 27B 模型上短/深 prefill 与 serial/grouped decode 同 contiguous bitwise 一致。
+模型侧已有 `DevicePagedKvPool`、`full_attention_block_paged`、paged
+`DeviceModelState` 的 serial/grouped decode、MTP/speculative/snapshot、clone/offload/
+reload 与动态 block table 更新。本轮新增 `PagedDeviceModel` wrapper 把
+`backend: paged_radix` 接入 server（CUDA only，默认仍 B），`server_parity.py` paged
+配置通过，session replay paged 配置（含 `host_offload`/checkpoint 组合）通过。
+尚未接入 serving 的零拷贝 `PagedRadixCache` probe/take/insert、GDN recurrent state
+跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fused split 优化仍在
+OPEN；当前 `PrefillCache` clone 仍复制 paged KV，默认行为不变。
 
 ## 验证结果（2026-12-22）
 
@@ -327,6 +337,51 @@ server 拒绝，不会改变任何默认路径行为。
   prefill -0.21% / decode -0.09%，ctx-1024 prefill -0.65% / decode +0.11%，
   VRAM/RSS 无变化。全部在噪声内，默认路径无 regression。
 
+## 验证结果（2026-12-22，server paged backend 接入）
+
+- 新增 `PagedDeviceModel` wrapper（`inference/models/qwen3.8-27b/cuda/paged_model.h`）：
+  包装 `DeviceModel` + 共享 `DevicePagedKvPool`，为每个 `PagedState` 延迟绑定/增长
+  paged block table、析构释放回 free list，并从 `cudaMemGetInfo`（扣除 8 GiB reserve）
+  与 `kv_geometry`/`kv_budget` 推导 pool blocks（按 context × max_sequences + cache
+  blocks + slack 封顶）。`server --kv-cache-config` 的 `backend: paged_radix` 现在在
+  `--backend cuda` 下构造 wrapper 并复用既有 `serve`/`Session`/`PrefillCache`/
+  `InterleavedSessions`；非 CUDA 仍拒绝。
+- 数值 parity：`attention_paged` 对 `q_len > 1` 使用与 contiguous 相同的 Wide span
+  layout；新增 `attention_paged_prefill_split()` 复现 contiguous prefill split 的
+  8-tile group chunk 边界、Wide layout、Ftz softmax 与 combine fold；
+  `attention_paged_split()` 对齐 contiguous split 的 partial layout 与
+  `CombineWarps`（splits ≤ 8 用 8，否则 32）quarter fold；`attention_core_batch_paged`
+  对 deep sequence 逐条调用 paged split/combine，并 mirror contiguous 的 gate/q8
+  条件。真实 27B 模型新增 `check_paged_contiguous_parity`：short serial（8 tokens）、
+  depth 97 的 4-split decode（serial/batch）、256-token chunked prefill split 与
+  depth 257 的 8-split serial/batch decode、`decode_batch_argmax` 均与 contiguous
+  bitwise（logits/ids 逐位相等）。
+- `kernel.cuda_paged_attention` 新增 paged split decode 与 paged prefill split 与
+  contiguous 对应算子的 exact 对拍（含 splits 32/64、Wide/narrow head_dim）；
+  `server_parity.py --kv-cache-config` 以 `backend: paged_radix` 配置全量 pass
+  （cache/prefix/score/interleaving/mixed/large_prompt/stream/telemetry 等）。
+- harness：`server_parity.py`、`server_bench.py`、`session_replay.py` 均支持
+  `--kv-cache-config`；`session_replay` 对 `host_offload`/`prefix_checkpoint_tokens`
+  等 cache-only 开关只在 cache-on variant 传 config（paged backend 本身两个 variant
+  都传）。paged-only `session_replay.py`：cache off mean 1.420 s、cache on 0.270 s
+  （hits 12）；paged + `shared_prefix_snapshot` + `cache_generated_tokens` +
+  `schedule_policy: lpm` + `pending_dedup` + `semantic_pin` +
+  `prefix_checkpoint_tokens=256` + `kv_tier: host_offload` 组合（cache 1024）：
+  cache on 0.318 s，15 hits，host tier demotions=33 / promotions=15。paged persist
+  parity：保存 2 条目（2048 tokens）756 ms、恢复 433 ms；重启后 A/B/A+ tokens 全部
+  与 reference 一致，`cache_n=1024`（A+ prefix 命中 1024，prompt_ms 36.1）。
+- 真实 27B 模型 GPU 0 全量 ctest：57/57 通过（serial，201.97 s；含新增 exact
+  split/prefill split 与 wrapper/parity 测试）。
+- 性能 regression：与 `5a97179` 做 3 次交替 A/B（`var/perf/kv-paged-enable/ab/`）：
+  batch c8（cache off）requests/s -0.45%、decode -0.14%、prefill +0.01%；session
+  replay cache-off +0.24%、cache-on +0.38%（hits 12）；engine smoke ctx-128 prefill
+  -0.24% / decode -0.12%，ctx-1024 prefill -0.53% / decode +0.10%，VRAM/RSS 无变化。
+  全部在噪声内，默认路径无 regression。
+- 结论：`backend: paged_radix` 已可在 CUDA server 上经 config 启用并在所有测试路径与
+  contiguous bitwise 一致；默认仍是 B。当前 `PrefillCache` clone 仍整份复制 paged
+  KV，未接入 `PagedRadixCache` 零拷贝 block 共享，因此尚无相对 B 的 serving 性能收益，
+  GDN recurrent state 跨 session 复用仍是 OPEN。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -339,19 +394,27 @@ server 拒绝，不会改变任何默认路径行为。
   统一）；模型层 `full_attention_block_paged` 仍复制连续 block 的 pipeline 而非把 KV
   addressing 抽成 `attention_core` 的统一 seam，后续接线需要决定合并 funnel 还是保留
   并行路径。
-- paged attention 的 GQA 共享 K/V head 分组、cp.async/register prefetch、fused
-  split+gate/q8 与 grouped paged split-KV 尚未实现；grouped paged decode 当前仍走
-  unsplit batch kernel，与 serial deep decode 的 partition 不同（数值在 tolerance 内，
-  未 bitwise）；公开 writer API 也还没有 grouped multi-row prefill 形态。
+- paged attention 的 GQA 共享 K/V head 分组、cp.async/register prefetch 与 fused
+  split+gate/q8 尚未实现；grouped paged deep decode 已在 `attention_core_batch_paged`
+  中按 sequence 逐个调用 paged split/combine（结果同 contiguous bitwise），但尚无单次
+  launch 的 fused grouped split kernel；公开 writer API 也还没有 grouped multi-row
+  prefill 形态。性能 follow-up：paged prefill split 当前按 (row, head, split) 一 warp
+  且没有 Rows=2/HeadsPerWarp 配对；paged split combine 当前每 head 一个 warp 串行
+  quarter fold；paged prefill/decode split 的 gate 仍未融合；`PagedDeviceModel`
+  block table 每跨 block 增长一次（`update_paged_kv_table` 阻塞拷贝），后续可预留
+  horizon 或几何增长。
 - `DevicePagedKvPool` 与 paged serial `DeviceModel::forward`/`decode`、homogeneous paged
   grouped decode、paged MTP/speculative/snapshot、clone/offload/reload 与
-  `update_paged_kv_table` 已接线；mixed paged/contiguous batch、mixed-representation
-  clone 与 serving 接线尚未实现。`update_paged_kv_table` 保持 prefix mapping 不变并
-  增删 tail；后续 serving 需要与 scheduler `BlockTable`/reclaim 对接及可能的异步增量
-  上传、pool 生命周期约束。MTP draft KV 仍是 per-sequence contiguous，后续如需完全
-  paged MTP 需要扩展 pool/table/budget。
+  `update_paged_kv_table` 已接线；`PagedDeviceModel` wrapper 已接入 server，但
+  `PrefillCache` 仍 clone 整份 paged KV，`PagedRadixCache` 的 probe/take/insert、
+  scheduler `BlockTable`/refcount/reclaim 对接与零拷贝共享尚未实现。mixed
+  paged/contiguous batch 与 mixed-representation clone 尚未实现。
+  `update_paged_kv_table` 保持 prefix mapping 不变并增删 tail；后续 serving 需要与
+  scheduler `BlockTable`/reclaim 对接及可能的异步增量上传、pool 生命周期约束。MTP
+  draft KV 仍是 per-sequence contiguous，后续如需完全 paged MTP 需要扩展
+  pool/table/budget。
 - `full_attention_block_paged` 仍经 `k_new`/`v_new` staging 再 scatter，后续可融合进
-  projection/QK-norm 写入；serial paged split-KV 已补齐，grouped paged split-KV 与
-  split scratch 的 prompt-end 预热策略待做。
+  projection/QK-norm 写入；paged prefill split 与 serial/grouped decode split 数值路径
+  已补齐，fused grouped split kernel 与 split scratch 的 prompt-end 预热策略待做。
 - “统一 backend 接口”落在 scheduler/serving 的哪一侧，避免 `PrefillCache` 与 paged
   backend 分叉。
