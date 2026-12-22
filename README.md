@@ -94,20 +94,23 @@ so shared full blocks stay immutable; offload/reload writes a fresh image.
 Paged attention is bitwise with the contiguous path, and the existing
 `Session`/`InterleavedSessions` stack is unchanged.
 
-The exact-hit benchmark below sends a second identical request after a
-4096-token aligned prompt, isolating clone + one decode token from prefill. On
-workloads that also prefill a suffix, hit latency is still dominated by paged
-prefill attention; GDN recurrent state and partial tails are still copied, the
-pool is preallocated, and `PagedRadixCache` token-hash `probe/take/insert` is
-still not wired into serving.
+The table below includes the exact-hit clone benchmark (a second identical
+request after a 4096-token aligned prompt, isolating clone + one decode token
+from prefill) and cold paged prefill benchmarks with two-row/GQA-paired paged
+prefill kernels. On workloads that also prefill a suffix, hit latency is still
+dominated by prefill compute rather than clone; GDN recurrent state and partial
+tails are still copied, the pool is preallocated, and `PagedRadixCache`
+token-hash `probe/take/insert` is still not wired into serving.
 
 <!-- kv-cache-readout:begin -->
-Paged KV clone benchmark on Qwen3.8-27B Q4_0 (H800 GPU 0; exact-hit response after an aligned prompt; medians of alternating A/B reps):
+Paged KV benchmark on Qwen3.8-27B Q4_0 (H800 GPU 0; medians of alternating A/B reps; scenario notes in benchmark/readout/kv-cache.csv):
 
 | scenario | metric | before | after | delta | reps |
 |---|---|---|---|---|---|
 | paged_radix_clone-exact-hit-4096 | prompt_ms | 1.395 ms (9b0b05b) | 0.762 ms (138bc5b) | -45.4% | 3 |
 | paged_radix_clone-exact-hit-4096 | wall_ms | 2.336 ms (9b0b05b) | 1.817 ms (138bc5b) | -22.2% | 3 |
+| paged_prefill-p2048-chunk128 | prompt_ms | 720.726 ms (9aab431) | 650.480 ms (514c726) | -9.7% | 3 |
+| paged_prefill-p4096-chunk512 | prompt_ms | 7844.831 ms (9aab431) | 7551.431 ms (514c726) | -3.7% | 3 |
 <!-- kv-cache-readout:end -->
 
 Regenerate the CSV and table from two server builds, or rebuild the README
@@ -118,7 +121,14 @@ python3 benchmark/harness/kv_cache_bench.py bench \
   --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
   --base-server /tmp/base/build-cuda-release/inference/instinct-server \
   --candidate-server build-cuda-release/inference/instinct-server \
-  --prompt-tokens 4096 --reps 3 \
+  --workload exact-hit --prompt-tokens 4096 --reps 3 \
+  --csv benchmark/readout/kv-cache.csv --readme README.md
+
+python3 benchmark/harness/kv_cache_bench.py bench \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --base-server /tmp/base/build-cuda-release/inference/instinct-server \
+  --candidate-server build-cuda-release/inference/instinct-server \
+  --workload prefill --prompt-tokens 2048 --prefill-chunk 128 --reps 3 \
   --csv benchmark/readout/kv-cache.csv --readme README.md
 
 python3 benchmark/harness/kv_cache_bench.py report \

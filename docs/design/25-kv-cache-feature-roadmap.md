@@ -76,7 +76,7 @@
   - CUDA `attention_paged` / `attention_paged_batch` / `attention_paged_split` /
     `attention_paged_prefill_split` / writer / gather / paged copy，span layout 与
     combine fold 同 contiguous bitwise 对齐；prefill unsplit/split 已加 Rows=2 +
-    GQA HeadsPerWarp 配对（27B 下 chunk128 split -8.8%、chunk512 unsplit -4.1%）；
+    GQA HeadsPerWarp 配对（27B 下 chunk128 split -9.7%、chunk512 unsplit -3.7%）；
   - `DevicePagedKvPool`、`full_attention_block_paged`、paged `DeviceModel` serial/grouped
     decode（grouped 逐 sequence 复用 paged split/combine，结果同 contiguous bitwise）、
     MTP/speculative/snapshot/clone/offload/reload、`update_paged_kv_table`；

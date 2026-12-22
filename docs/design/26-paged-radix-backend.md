@@ -426,9 +426,9 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   204.93 s）；paged `server_parity.py` 512-token prompt 全量 pass。
 - 性能（相对 `9aab431`，paged config cache off，GPU 0 上 3 次交替 A/B，tokens 一致）：
   - prompt=2048, prefill_chunk=128（prefill split 路径）：`prompt_ms` 中位
-    727.9 ms → 663.9 ms（-8.79%）；
+    720.726 ms → 650.480 ms（-9.7%）；
   - prompt=4096, prefill_chunk=512（unsplit paired 路径）：`prompt_ms` 中位
-    7892.5 ms → 7570.9 ms（-4.07%）；同条件 contiguous 参考约 7521 ms，paged 已接近
+    7844.831 ms → 7551.431 ms（-3.7%）；同条件 contiguous 参考约 7521 ms，paged 已接近
     contiguous；默认 contiguous 路径代码未改。
 
 ## OPEN
