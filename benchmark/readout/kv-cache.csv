@@ -1,0 +1,3 @@
+scenario,metric,unit,base_commit,cand_commit,base,cand,delta_pct,reps,notes
+paged_radix_clone-exact-hit-4096,prompt_ms,ms,9b0b05b,138bc5b,1.395,0.762,-45.4,3,median clone + 1-token decode; tokens match
+paged_radix_clone-exact-hit-4096,wall_ms,ms,9b0b05b,138bc5b,2.336,1.817,-22.2,3,median HTTP wall; tokens match

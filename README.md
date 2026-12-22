@@ -82,6 +82,49 @@ prefill 382.6/257.6 t/s and decode 70.4/70.2 t/s. The old table's
 comparing it with instinct's decode rate is one reason the old 1.26× was not
 like-for-like.
 
+### Personal KV cache
+
+The paged-radix backend (`backend: paged_radix`, CUDA only; default remains
+`contiguous_snapshot`) stores full-attention KV in a shared block pool. Block ids
+and refcounts are owned by `scheduler::BlockManager`; `clone_state` for
+`PrefillCache` hits, group samples and checkpoints retains the source's full
+blocks zero-copy and allocates a fresh tail block only when the source ends
+mid-block (copying just the partial tail rows). Appends allocate fresh blocks,
+so shared full blocks stay immutable; offload/reload writes a fresh image.
+Paged attention is bitwise with the contiguous path, and the existing
+`Session`/`InterleavedSessions` stack is unchanged.
+
+The exact-hit benchmark below sends a second identical request after a
+4096-token aligned prompt, isolating clone + one decode token from prefill. On
+workloads that also prefill a suffix, hit latency is still dominated by paged
+prefill attention; GDN recurrent state and partial tails are still copied, the
+pool is preallocated, and `PagedRadixCache` token-hash `probe/take/insert` is
+still not wired into serving.
+
+<!-- kv-cache-readout:begin -->
+Paged KV clone benchmark on Qwen3.8-27B Q4_0 (H800 GPU 0; exact-hit response after an aligned prompt; medians of alternating A/B reps):
+
+| scenario | metric | before | after | delta | reps |
+|---|---|---|---|---|---|
+| paged_radix_clone-exact-hit-4096 | prompt_ms | 1.395 ms (9b0b05b) | 0.762 ms (138bc5b) | -45.4% | 3 |
+| paged_radix_clone-exact-hit-4096 | wall_ms | 2.336 ms (9b0b05b) | 1.817 ms (138bc5b) | -22.2% | 3 |
+<!-- kv-cache-readout:end -->
+
+Regenerate the CSV and table from two server builds, or rebuild the README
+block from the committed CSV:
+
+```bash
+python3 benchmark/harness/kv_cache_bench.py bench \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --base-server /tmp/base/build-cuda-release/inference/instinct-server \
+  --candidate-server build-cuda-release/inference/instinct-server \
+  --prompt-tokens 4096 --reps 3 \
+  --csv benchmark/readout/kv-cache.csv --readme README.md
+
+python3 benchmark/harness/kv_cache_bench.py report \
+  --csv benchmark/readout/kv-cache.csv --readme README.md
+```
+
 ### Background serving
 
 `--serve-mode background` is the throughput-first serving path for unattended
