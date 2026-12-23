@@ -9,6 +9,7 @@
 #include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/rms_norm.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -35,7 +36,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
     const std::int64_t context = static_cast<std::int64_t>(config_.context_length);
     DevicePagedKvPool* paged_pool = nullptr;
     std::optional<std::size_t> paged_offset;
-    bool batch_paged = false;
+    int paged_count = 0;
     const int* paged_tables[kc::kBatchKernelMax] = {};
     for (int index = 0; index < batch; ++index) {
         const DeviceModelState* state = states[index];
@@ -56,13 +57,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
             return fail(error, "token out of range at batch index " +
                                    std::to_string(index));
         }
-        const bool paged = state->paged.has_value();
-        if (index == 0) {
-            batch_paged = paged;
-        } else if (paged != batch_paged) {
-            return fail(error, "mixed paged and contiguous batch states");
-        }
-        if (!paged) continue;
+        if (!state->paged) continue;
         if (batch > kc::kBatchKernelMax) {
             return fail(error, "paged batch exceeds the group kernel cap");
         }
@@ -76,11 +71,29 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         } else if (paged_pool != binding.pool) {
             return fail(error, "paged batch states must share one pool");
         }
-        paged_tables[index] = binding.table();
+        paged_tables[paged_count++] = binding.table();
         if (batch == 1) {
             paged_offset = binding.decode_offset(state->length);
             if (!paged_offset) return fail(error, "invalid paged KV row");
         }
+    }
+
+    const int dense_count = batch - paged_count;
+    const bool mixed = dense_count > 0 && paged_count > 0;
+    DeviceModelState* grouped_states[kc::kBatchKernelMax];
+    std::int32_t grouped_tokens[kc::kBatchKernelMax];
+    int original_row[kc::kBatchKernelMax];
+    if (mixed) {
+        int next_dense = 0;
+        int next_paged = dense_count;
+        for (int index = 0; index < batch; ++index) {
+            const int row = states[index]->paged ? next_paged++ : next_dense++;
+            original_row[row] = index;
+            grouped_states[row] = states[index];
+            grouped_tokens[row] = tokens[index];
+        }
+        states = grouped_states;
+        tokens = grouped_tokens;
     }
 
     const auto attention_shape = attention_geometry(config_);
@@ -164,36 +177,39 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
             const float* qg =
                 static_cast<const float*>(attention_workspace->qg.data());
             kc::Q4Activation attn_activation;
-            if (paged_pool != nullptr) {
-                status = attention_core_batch_paged(
-                    config_, *layers_[layer].attention, rope_, qg, *kv,
-                    paged_pool, static_cast<std::uint32_t>(layer),
-                    paged_tables, scratch->pasts.data(), batch,
-                    attention_workspace, &attn_activation);
-            } else {
+            auto* activation = mixed ? nullptr : &attn_activation;
+            if (dense_count > 0) {
                 std::vector<DeviceAttentionState*>& attention_states =
                     scratch->attention_states;
-                for (int index = 0; index < batch; ++index) {
+                for (int index = 0; index < dense_count; ++index) {
                     attention_states[static_cast<std::size_t>(index)] =
                         &states[index]->layers[layer].attention;
                 }
                 status = attention_core_batch(
                     config_, *layers_[layer].attention, rope_, qg, kv->keys,
                     kv->values, attention_states.data(), scratch->pasts.data(),
-                    batch, attention_workspace, &attn_activation);
+                    dense_count, attention_workspace, activation);
+                ++scratch->attention_group_calls;
+            }
+            if (status == kc::Status::Ok && paged_count > 0) {
+                status = attention_core_batch_paged(
+                    config_, *layers_[layer].attention, rope_, qg, *kv,
+                    paged_pool, static_cast<std::uint32_t>(layer),
+                    paged_tables, scratch->pasts.data() + dense_count,
+                    dense_count, paged_count, attention_workspace, activation);
+                ++scratch->attention_group_calls;
             }
             if (status != kc::Status::Ok) {
                 return fail_batch("attention core layer " +
                                   std::to_string(layer) + " failed");
             }
-            ++scratch->attention_group_calls;
             float* attn_batch =
                 static_cast<float*>(attention_workspace->attn.data());
             // wo is one group linear; rows are bitwise with per-sequence
             // calls, so the batch shares one weight read.
             status = attention_out(config_, *layers_[layer].attention, attn_batch,
                                    batch, hidden_rows, post_attn,
-                                   &attn_activation);
+                                   activation);
             if (status != kc::Status::Ok) {
                 return fail_batch("attention out layer " +
                                   std::to_string(layer) + " failed");
@@ -271,9 +287,21 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         if (!scratch->argmax.download(host, id_bytes)) {
             return fail_batch("cannot download batch argmax");
         }
-        for (int index = 0; index < batch; ++index) ids[index] = host[index];
+        for (int index = 0; index < batch; ++index) {
+            ids[mixed ? original_row[index] : index] = host[index];
+        }
     } else if (!scratch->logits.download(logits, logits_bytes)) {
         return fail_batch("cannot download batch logits");
+    } else if (mixed) {
+        const std::size_t width = static_cast<std::size_t>(vocab);
+        for (int row = 0; row < batch; ++row) {
+            float* begin = logits + row * width;
+            while (original_row[row] != row) {
+                const int target = original_row[row];
+                std::swap_ranges(begin, begin + width, logits + target * width);
+                std::swap(original_row[row], original_row[target]);
+            }
+        }
     }
     for (int index = 0; index < batch; ++index) ++states[index]->length;
     return true;

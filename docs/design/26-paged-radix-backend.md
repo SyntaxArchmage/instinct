@@ -52,8 +52,8 @@ Status: analysis
    prefill 与 decode 已在真实 27B 模型上与 CPU reference 对拍。
    - paged grouped decode：`attention_core_batch_paged()` 复用 batch qk norm+RoPE 与
    decode q8 gate handoff，写 K/V 到共享 pool 后走 `attention_paged_batch`；
-   `DeviceModel::decode_batch` 接受共享同一 pool 的 homogeneous paged states
-   （`batch <= kBatchKernelMax`），拒绝 mixed paged/contiguous 或不同 pool。
+   `DeviceModel::decode_batch` 和 `decode_batch_argmax` 支持 mixed paged/contiguous
+   batch。含 paged 行时要求 `batch <= kBatchKernelMax` 且所有 paged 行共享同一 pool。
    - paged MTP/speculative/snapshot：MTP draft KV 仍为 per-sequence contiguous（不计入
    paged pool/table），`mtp_decode` 与 greedy `speculative_step` 支持 paged 主 state；
    `forward_all_logits`、`save_state`/`restore_state` 支持 paged 主 state，snapshot
@@ -968,6 +968,21 @@ GDN recurrent state 跨 session 复用设计仍在 OPEN；默认 backend 不变�
 - 5 项定向 ctest 通过。`server_parity.py --prompt-tokens 512` 在两个 backend 上均通过，
   验证原有同格式 serving 路径；跨格式复制由上面的 CUDA 模型测试直接覆盖。
 
+## 验证结果（2026-12-23，mixed paged/contiguous decode batch）
+
+- mixed batch 在 host 侧按 KV layout 稳定分组：contiguous 在前，paged 在后，保留原输入行号。
+  每个 full-attention 层按 KV layout 调用两个 group core，分别写入同一 workspace 的
+  两段。Q/K/V 和输出投影、GDN、MLP、lm_head 仍按整批执行，不拆成两次模型调用。
+- 单个 group 生成的 q8 activation 只覆盖部分行，因此 mixed 路径禁用 gate → `wo`
+  的 q8 handoff，由 `wo` 对整批重新量化。同格式 batch 保留原路径，包括单请求
+  paged KV 直写。输出只做一次 D2H；logits 在 host 原地恢复行序，argmax ids 按原行号写回。
+- `models.cuda_real_model` 用 27B Q4_0 对拍四条不同长度的序列，连续执行 logits、
+  argmax、logits，覆盖交错和已分组的输入；各行 logits 和 ids 与 serial decode 完全一致，
+  state 长度和 group 调用次数符合预期。不同 pool 或 block table 覆盖不足在执行前拒绝，
+  state 长度和 `failed` 标志不变。
+- H800 PCIe GPU 1 上 8 项定向 ctest 通过。`server_parity.py --prompt-tokens 512` 在两个
+  backend 上均通过。server 仍按配置使用单一 backend，mixed batch 由模型测试直接覆盖。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -1030,8 +1045,7 @@ GDN recurrent state 跨 session 复用设计仍在 OPEN；默认 backend 不变�
   `update_paged_kv_table` 已接线；`PagedDeviceModel` wrapper 已接入 server，且
   clone_state 通过 `scheduler::BlockManager` 共享 full blocks（partial tail 新分配并复制）。
   `PagedRadixCache` 的 probe/take/insert 不接管 serving（理由见上）；server admission BlockManager 与 wrapper
-  manager 的合并、scheduler `BlockTable`/reclaim 对接仍未实现。mixed paged/contiguous
-  batch 尚未实现。`update_paged_kv_table` 保持 prefix
+  manager 的合并、scheduler `BlockTable`/reclaim 对接仍未实现。`update_paged_kv_table` 保持 prefix
   mapping 不变并增删 tail；后续 serving 需要与 scheduler `BlockTable`/reclaim 对接及
   可能的异步增量上传、pool 生命周期约束。MTP draft KV 仍是 per-sequence contiguous，
   后续如需完全 paged MTP 需要扩展 pool/table/budget。共享 full blocks 逻辑上不可变；

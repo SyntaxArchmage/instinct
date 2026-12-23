@@ -742,9 +742,46 @@ void check_paged_contiguous_parity(
     CHECK(contiguous_logits == paged_logits);
     CHECK(deep_workspace.prefill_partials.data() == prefill_partials);
     CHECK(deep_workspace.split_partials.size() == 0);
+
+    constexpr int width = 4;
+    DeviceModelState* mixed[width] = {&pdeep, &contiguous, &p96a, &c0};
+    DeviceModelState* serial[width] = {&cdeep, &paged, &c96a, &p0};
+    const LayerSplit split = layer_split(device_model.config());
+    std::vector<float> mixed_logits(static_cast<std::size_t>(width) * vocab);
+    std::int32_t mixed_ids[width];
+    for (int step = 0; step < 3; ++step) {
+        if (step == 2) {
+            std::swap(mixed[0], mixed[3]);
+            std::swap(serial[0], serial[3]);
+        }
+        const std::int32_t inputs[width] = {110 + step, 220 + step, 330 + step,
+                                            440 + step};
+        if (step == 1) {
+            CHECK(device_model.decode_batch_argmax(
+                inputs, width, mixed, &scratch, mixed_ids, &error));
+        } else {
+            CHECK(device_model.decode_batch(inputs, width, mixed, &scratch,
+                                            mixed_logits.data(), &error));
+        }
+        CHECK(scratch.gdn_group_calls == split.gdn);
+        CHECK(scratch.attention_group_calls == 2 * split.attention);
+        for (int row = 0; row < width; ++row) {
+            CHECK(device_model.decode(inputs[row], serial[row],
+                                      contiguous_logits.data(), &error));
+            CHECK(mixed[row]->length == serial[row]->length);
+            if (step == 1) {
+                CHECK(mixed_ids[row] ==
+                      instinct::test::argmax(contiguous_logits));
+            } else {
+                CHECK(std::equal(contiguous_logits.begin(),
+                                 contiguous_logits.end(),
+                                 mixed_logits.begin() + row * vocab));
+            }
+        }
+    }
     std::printf("real CUDA paged parity: bitwise with contiguous "
                 "(short serial, split prefill, split serial/batch decode, "
-                "deep gated split batch/serial decode)\n");
+                "deep gated split batch/serial decode, mixed KV batch)\n");
 }
 
 // Async offload enqueues the device-to-host copies without draining the legacy
@@ -998,7 +1035,7 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
 
     // Paged grouped decode: two sequences share a physical prefix block while
     // their tails occupy different physical blocks of one pool. The batch rows
-    // must match the paged serial/CPU references, and mixed states reject.
+    // must match the paged serial/CPU references.
     auto batch_pool = DevicePagedKvPool::allocate(
         device_model.config(), 4, 8, &error);
     if (!batch_pool) throw std::runtime_error("batch paged pool: " + error);
@@ -1037,10 +1074,25 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
     instinct::test::expect_close(row_b, serial_b,
                                  "cuda paged batch row B", 1e-4, 1e-4);
 
-    auto mixed_state = device_model.new_state();
-    DeviceModelState* mixed[2] = {&state_a, &mixed_state};
-    CHECK(!device_model.decode_batch(paged_batch_tokens, 2, mixed, &batch_scratch,
-                                     paged_batch_logits.data(), &error));
+    auto dense = device_model.new_state();
+    DeviceModelState* distinct_pools[] = {&state_a, &dense, &short_state};
+    const std::int32_t invalid_tokens[] = {1004, 1204, 1304};
+    std::int32_t invalid_ids[3];
+    CHECK(!device_model.decode_batch_argmax(
+        invalid_tokens, 3, distinct_pools, &batch_scratch, invalid_ids, &error));
+    CHECK(error.find("share one pool") != std::string::npos);
+    CHECK(!state_a.failed && !dense.failed && !short_state.failed);
+    CHECK(state_a.length == seq + 1);
+    CHECK(dense.length == 0 && short_state.length == 0);
+
+    CHECK(device_model.forward(tokens.data(), 4, &short_state, nullptr, &error));
+    DeviceModelState* short_table[] = {&dense, &short_state};
+    CHECK(!device_model.decode_batch(paged_batch_tokens, 2, short_table,
+                                     &batch_scratch, paged_batch_logits.data(),
+                                     &error));
+    CHECK(error.find("does not cover batch index 1") != std::string::npos);
+    CHECK(!dense.failed && !short_state.failed);
+    CHECK(dense.length == 0 && short_state.length == 4);
 
     // Paged speculative decode: greedy draft/verify matches plain paged decode.
     auto spec_pool = DevicePagedKvPool::allocate(

@@ -15,7 +15,7 @@ Status: analysis
 | `idle_prefetch` | 25 | 已实现，opt-in，default off；策略见 25，验证见 22 | 是 |
 | `async_offload` | 25 | 已实现，opt-in，default off；A/B 结论见 22 | 是 |
 | lossless perf 候选 | 26 | 原 6 项已评估，4 项实测不保留；KV pool 直写已启用，prompt-end 预热改为复用 prefill workspace。另已启用单请求 paired-key dispatch | 是 |
-| mixed paged/contiguous batch | 22、25 尚未实现 | 未实现 | 是 |
+| mixed paged/contiguous batch | 22、25、26 | CUDA `DeviceModel` 已支持 mixed decode，按 KV layout 分组执行 attention，paged 行须共享同一 pool | 是 |
 | mixed-representation clone | 22、25、26 | CUDA `DeviceModel::clone_state` 已支持双向 GPU 复制，真实模型 MTP 和 decode logits 逐位一致 | 是 |
 | GDN recurrent state 跨 session 复用 | 22、25、26 OPEN | 设计未做 | 是 |
 | 外部缓存接口（Redis 等） | 25 | v1 接口、格式与预算已定义，adapter 未实现 | 是 |

@@ -39,9 +39,9 @@ struct DeviceBatchState {
     std::vector<DeviceAttentionState*> attention_states;
     std::vector<int> pasts;
     // Group-core observability, reset at the start of every decode step: one
-    // GDN and one attention group call per layer of that kind. A regression
-    // that looped over sequences with the per-sequence block would show up as
-    // batch times the layer count here instead of the layer count.
+    // GDN group per GDN layer and one attention group per KV layout per
+    // attention layer. A per-sequence fallback would instead scale the counts
+    // with the number of sequences.
     int gdn_group_calls = 0;
     int attention_group_calls = 0;
     // Full-attention q/k/v projections and group core for the batch; q, rope

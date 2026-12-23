@@ -201,15 +201,16 @@ instinct::kernel::cuda::Status attention_core_batch(
 // position, sharing one full-attention layer of `pool`. Normalizes and rotates
 // k/q, appends the new K/V rows at positions[i] through the tables, runs
 // attention_paged_batch over the pool, and applies the sigmoid gate with the
-// decode q8 activation handoff. Writes workspace->attn [batch, q_dim]. batch
-// must be in 1..kBatchKernelMax; callers guarantee each block_table covers
-// positions[i] + 1 entries and that pool->kv_dim/layer match the model.
+// decode q8 activation handoff. `first_row` offsets the projected qg/K/V and
+// workspace rows; block_tables and positions already start at the paged group.
+// first_row + batch must fit in kBatchKernelMax. Each block_table must cover
+// positions[i] + 1 entries and pool->kv_dim/layer must match the model.
 instinct::kernel::cuda::Status attention_core_batch_paged(
     const Config& config, const DeviceAttentionWeights& weights,
     const DeviceRopeTables& rope, const float* qg, AttentionKvTarget kv,
     DevicePagedKvPool* pool, std::uint32_t layer,
-    const int* const* block_tables, const int* positions, int batch,
-    DeviceAttentionWorkspace* workspace,
+    const int* const* block_tables, const int* positions, int first_row,
+    int batch, DeviceAttentionWorkspace* workspace,
     instinct::kernel::cuda::Q4Activation* attn_activation = nullptr);
 
 // Output projection + residual: [seq, q_dim] -> [seq, hidden], adding x.

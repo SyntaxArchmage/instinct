@@ -139,7 +139,7 @@ struct DeviceModelState {
     runtime::cuda::DeviceBuffer normed_all;
 
     // Paged-attention binding for serial forward/decode, forward_all_logits,
-    // MTP/speculative decode and homogeneous paged batch decode; empty for the
+    // MTP/speculative decode and batch decode; empty for the
     // contiguous default path. GDN state stays in layers[i].gdn. Bound through
     // DeviceModel::bind_paged_kv so the pool is checked against this model.
     std::optional<DevicePagedState> paged;
@@ -167,9 +167,8 @@ public:
     // this model's full-attention layers/kv_dim, and block ids must be distinct
     // and in [0, pool->blocks). The pool must outlive the state; the table must
     // cover every position the sequence will reach (including speculative
-    // length + 2). decode_batch accepts homogeneous paged states sharing this
-    // pool and table coverage for length + 1; mixed paged/contiguous batches
-    // and different pools are rejected. MTP/speculative/snapshot/restore,
+    // length + 2). Paged rows in decode_batch must share one pool and have
+    // table coverage for length + 1. MTP/speculative/snapshot/restore,
     // forward_all_logits, clone and offload support paged states. Snapshot
     // restore requires the same state/pool.
     // The device block table is allocated for the sequence's maximum usable
@@ -196,13 +195,12 @@ public:
     bool decode(std::int32_t token, DeviceModelState* state, float* logits,
                 std::string* error = nullptr) const;
 
-    // One decode step for `batch` independent sequences. Attention/GDN run per
-    // sequence; the row-wise MLP and lm_head run once over the batch, so the
-    // shared weights are read once per step. `logits` is host [batch, vocab].
+    // One decode step for `batch` independent sequences. Mixed batches split
+    // the attention core by KV layout but share projections, GDN, MLP and
+    // lm_head. `logits` is host [batch, vocab] in the input order.
     // Every state must be live, match this model, and have room for one more
-    // token. MTP/snapshot replay is not part of this path yet. Paged states are
-    // accepted only as a homogeneous batch sharing one pool (batch <=
-    // kBatchKernelMax).
+    // token. MTP/snapshot replay is not part of this path yet. Batches with
+    // paged rows require one shared pool and batch <= kBatchKernelMax.
     bool decode_batch(const std::int32_t* tokens, int batch,
                       DeviceModelState* const* states,
                       DeviceBatchState* scratch, float* logits,

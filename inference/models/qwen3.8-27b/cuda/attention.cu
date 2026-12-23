@@ -793,13 +793,15 @@ kc::Status attention_core_batch_paged(
     const Config& config, const DeviceAttentionWeights& weights,
     const DeviceRopeTables& rope, const float* qg, AttentionKvTarget kv,
     DevicePagedKvPool* pool, std::uint32_t layer,
-    const int* const* block_tables, const int* positions, int batch,
-    DeviceAttentionWorkspace* workspace, kc::Q4Activation* attn_activation) {
+    const int* const* block_tables, const int* positions, int first_row,
+    int batch, DeviceAttentionWorkspace* workspace,
+    kc::Q4Activation* attn_activation) {
     if (attn_activation != nullptr) *attn_activation = {};
     if (qg == nullptr || kv.keys == nullptr || kv.values == nullptr ||
-        pool == nullptr || (kv.in_pool && batch != 1) ||
+        pool == nullptr || (kv.in_pool && (batch != 1 || first_row != 0)) ||
         block_tables == nullptr || positions == nullptr || workspace == nullptr ||
-        batch <= 0 || batch > kc::kBatchKernelMax) {
+        first_row < 0 || batch <= 0 ||
+        batch > kc::kBatchKernelMax - first_row) {
         return kc::Status::Error;
     }
     AttentionGeometry dims;
@@ -814,11 +816,18 @@ kc::Status attention_core_batch_paged(
         }
         if (uses_split_decode(positions[index] + 1)) ++split_sequences;
     }
-    if (!workspace->reserve(batch, dims.hidden, dims.q_dim)) {
+    if (!workspace->reserve(first_row + batch, dims.hidden, dims.q_dim)) {
         return kc::Status::Error;
     }
-    float* q = static_cast<float*>(workspace->q.data());
-    float* attn = static_cast<float*>(workspace->attn.data());
+    const std::size_t query_offset =
+        static_cast<std::size_t>(first_row) * dims.q_dim;
+    const std::size_t kv_offset =
+        static_cast<std::size_t>(first_row) * dims.kv_dim;
+    qg += 2 * query_offset;
+    kv.keys += kv_offset;
+    kv.values += kv_offset;
+    float* q = static_cast<float*>(workspace->q.data()) + query_offset;
+    float* attn = static_cast<float*>(workspace->attn.data()) + query_offset;
     kc::RopeBatchPositions rope_positions{};
     for (int index = 0; index < batch; ++index) {
         rope_positions.value[index] = positions[index];
