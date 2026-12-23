@@ -28,16 +28,15 @@
 | [19-perf-readout.md](19-perf-readout.md) | performance readout：versioned suite、committed baseline、gate 与 RSI 可验证 metric | analysis |
 | [20-serving-ceiling.md](20-serving-ceiling.md) | 个人单卡 compact model serving 天花板：batching/prefill/KV 优先，whole-model megakernel 仅作 Tier B last mile | decided |
 | [21-kernel-dispatch.md](21-kernel-dispatch.md) | kernel plan：按 (op, dtype, shape) 选择 CroqTile/手写 CUDA 实现；实测表 + perf 校验 | decided |
-| [22-personal-agent-kv-plan.md](22-personal-agent-kv-plan.md) | personal agent KV cache：现状 gap（代码核对）、指标定义、按依赖排序的开发计划 | analysis |
+| [22-personal-agent-kv-plan.md](22-personal-agent-kv-plan.md) | personal agent KV cache：现状 gap、指标定义、开发计划、host tier A/B 与 M3/M4 gate | analysis |
 | [23-kv-cache-backend-config.md](23-kv-cache-backend-config.md) | KV cache backend（A：分页 radix；B：连续快照）与机制开关，JSON 配置驱动，支持消融（`owner_key` 部分由 24 取代） | superseded |
 | [24-kv-cache-backend-config-v2.md](24-kv-cache-backend-config-v2.md) | 取代 23：沿用 backend 与机制开关，去掉 owner 抽象（单用户，能复用就复用） | decided |
-| [25-kv-cache-feature-roadmap.md](25-kv-cache-feature-roadmap.md) | KV cache 机制路线：A 组与 SGLang 对等、B 组 personal agent 特化，全部以配置开关控制 | decided |
-| [26-paged-radix-backend.md](26-paged-radix-backend.md) | paged radix backend（A）：host 元数据、CUDA paged 算子、device pool、paged 模型状态、`PagedDeviceModel` server 接入与 clone full-block 零拷贝共享现状；radix probe/take/insert 与 GDN 复用 OPEN | analysis |
+| [25-kv-cache-feature-roadmap.md](25-kv-cache-feature-roadmap.md) | KV cache 机制路线：A 组与 SGLang 对等、B 组 personal agent 特化、idle prefetch 策略与外部缓存 v1 设计 | decided |
+| [26-paged-radix-backend.md](26-paged-radix-backend.md) | paged radix backend（A）：host 元数据、CUDA paged 算子、device pool、paged 模型状态、`PagedDeviceModel` server 接入与 clone full-block 零拷贝共享现状；GDN 复用 OPEN | analysis |
 | [27-kv-cache-feature-inventory.md](27-kv-cache-feature-inventory.md) | KV cache feature 盘点与 ready 判据：各 todo feature 的现状、无损与否，以及 regression 与 default 选型的判据 | analysis |
 
 ## Open questions
 
-- `prefix_index: radix` 是否保留显式 switch（见 27 OPEN）？
 - CUDA backend 的 allocator/stream、weight streaming 与 `DeferSync` stream ownership（见 08）？
 - CUDA kernel 模块的 q8 workspace ownership/生命周期，以及随 CUDA graph capture 的迁移（见 08）？
 - CUDA attention 的 prefill K/V 复用、decode 侧 GQA 剩余 K/V 重复的继续摊薄
@@ -75,4 +74,4 @@
 - kernel plan 的 CroqTile 依赖头 vendored vs 外部 checkout、激活 dequant 位置、
   arm workspace 归属、表生成方式，以及 generated `.cu` 对 I6 的例外校验（见 21）？
 - `host_offload` 冷启动的 pinned 内存成本（预 pin / 异步降级 / pageable），`shared_prefix_snapshot` 的同步预填，`pending_dedup`/`semantic_pin` 在连续快照 backend 下是否有意义（见 24）？
-- 持久化落盘粒度、近似复用质量阈值、跨模型映射的校准数据（见 22）？
+- 持久化落盘粒度、跨模型映射的校准数据（见 22）？

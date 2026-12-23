@@ -938,7 +938,7 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   grouped decode、paged MTP/speculative/snapshot、clone/offload/reload 与
   `update_paged_kv_table` 已接线；`PagedDeviceModel` wrapper 已接入 server，且
   clone_state 通过 `scheduler::BlockManager` 共享 full blocks（partial tail 新分配并复制）。
-  `PagedRadixCache` 的 probe/take/insert、server admission BlockManager 与 wrapper
+  `PagedRadixCache` 的 probe/take/insert 不接管 serving（理由见上）；server admission BlockManager 与 wrapper
   manager 的合并、scheduler `BlockTable`/reclaim 对接仍未实现。mixed paged/contiguous
   batch 与 mixed-representation clone 尚未实现。`update_paged_kv_table` 保持 prefix
   mapping 不变并增删 tail；后续 serving 需要与 scheduler `BlockTable`/reclaim 对接及

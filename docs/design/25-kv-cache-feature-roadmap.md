@@ -20,7 +20,7 @@
 | 按需 checkpoint（dedup 的前提） | 无直接对应 | `pending_dedup` 内部使用 | 已做 |
 | prefill chunk 大小 | `--chunked-prefill-size` | `prefill_chunk`（0 沿用 `--prefill-chunk`） | 已做，作为可研究的开关 |
 | 存储层 | HiCache L3 | `persist` + `persist_path` | 已做 |
-| 分页 KV pool、零拷贝共享、`lock_ref` | token pool + radix | `backend: paged_radix`（24 的 A） | 底层组件与 CUDA paged attention 已完成并与 contiguous bitwise 对齐；`PagedDeviceModel` wrapper 已将 `backend: paged_radix` 接入 server（CUDA only，默认仍 B）并通过 `server_parity.py` paged 配置；**零拷贝 `PagedRadixCache` probe/take/insert 接入 serving 与 GDN recurrent state 复用待做**（当前 `PrefillCache` clone 仍复制 KV）；GQA/fused split 优化待做（详见 docs/26） |
+| 分页 KV pool、零拷贝共享、`lock_ref` | token pool + radix | `backend: paged_radix`（24 的 A） | CUDA only，默认仍 B。`PagedDeviceModel` clone 共享 full blocks，复制 partial tail 和 GDN state；前缀匹配仍走 `PromptTrie`（见 26） |
 
 **B 组：personal agent 特化**
 
@@ -31,12 +31,24 @@
 | 父任务等待 join 时 pin | `semantic_pin`（请求参数 `pin=<秒>`） | 已做 |
 | KV 精度阶梯 | `kv_tier` 增加量化取值 | 待做 |
 | 近似复用（跨模型 / 跨 session） | `approx_reuse` | 待做 |
-| 按 idle 预测预取 | `idle_prefetch` | 待做（设计未定：idle 预测与 promote 策略） |
+| 按 idle 预测预取 | `idle_prefetch` | 已做，opt-in，default off，需要 `kv_tier: host_offload`（验证见 22） |
 | 异步降级 | `async_offload` | 已做，opt-in，default off（A/B 无明确提升，见 22） |
 
 实现顺序：`cache_generated_tokens` → `prefix_checkpoint_tokens` → `schedule_policy` → `persist` → `pending_dedup` → `semantic_pin` → `paged_radix` → 量化 → 近似复用 → 预取与异步。每个机制完成时：配置开关、单元或对拍测试、默认路径回归、在 replay 或 trace 模拟里的开/关对比。
 
 与 SGLang 的对比在 A 组完成后单独做，不在本 topic 内决定方法。
+
+### Idle prefetch
+
+executor 没有 live / deferred 工作且有 parked entry 时，在原队列上等 50 ms。请求到达或 shutdown 立即唤醒；只有 timeout 才释放 queue lock 后尝试一次同步 reload，然后回到阻塞式 `pop()`。50 ms 是过滤连续请求的启发值，不是实测最优值。每段 idle 至多搬一条，避免轮询和抢占后续请求；搬运中到达的请求仍可能等一次 H2D。
+
+从 MRU 向 LRU 选第一条同时满足剩余 token 和 entry 预算的 host image，包括 `persist` 恢复的条目。预取不改 LRU、不触发 demotion 或 eviction，失败保留 host image 供正常 lookup 重试。成功时更新 `/stats` 的 resident gauges；退出时单列 prefetch 次数和首次被 `find()` 命中的次数，后者不含未用就被再次降级的条目。host tier 的 promotions 总数包含 prefetch。
+
+### 外部缓存 v1（设计，尚未接线）
+
+- 先做单用户、同模型的 exact entry `get(key)` / `put(key, image, ttl)` adapter；后端可替换，先用进程内 fake 做 parity，再接 Redis。默认关闭，未实现前不接受占位 config key。外部 I/O 不持有 queue lock，超时、损坏和预算不足都按 miss 或跳过写入处理，不阻断本地推理。
+- key 包含格式版本、模型内容指纹、state layout、`prefill_chunk` 和完整 prompt 的 digest。value 用带版本和长度的单条 snapshot：prompt token IDs、`exact_ok`、logits 与完整 host image（KV + GDN 等）；按 manifest 校验总长、各段长度、校验和与完整 token 序列后才能接入 host tier。不能只用文件大小和模型几何判断权重相同。
+- 外部预算按序列化 bytes 计，显式设置总上限与 TTL，任一缺失则不启用。单条不得超过总预算，分片上限 8 MiB，最后发布 manifest；不完整的分片不可见且随 TTL 回收。本地只允许一个 in-flight entry，计入 host 预算，不能绕过 device admission。无新增依赖。
 
 ## Tradeoffs
 
@@ -113,12 +125,11 @@
     tail 仍复制，GDN recurrent state 仍按 state 复制；pool 仍预分配所以峰值 VRAM 未降；
     paged prefill 已补齐 row/head 配对并接近 contiguous，但长 prefix 追加后缀的 hit 时间
     仍主要花在 prefill 计算而非 clone。
-- **尚未实现/待接线（不要在未改动代码时重复测旧基线）**：serving 的
-  `PagedRadixCache` probe/take/insert 泛化前缀索引、GDN recurrent state 跨 session
+- **尚未实现/待接线（不要在未改动代码时重复测旧基线）**：外部缓存 adapter、GDN recurrent state 跨 session
   复用设计；paged
   fused grouped split kernel、GQA head grouping、fused split+gate、mixed paged/contiguous
-  batch、mixed-representation clone、grouped multi-row prefill；`kv_tier` 量化
-  （fp16/int4）、`approx_reuse` / M3 go/no-go、`idle_prefetch`。
+  batch、mixed-representation clone；`kv_tier` 量化
+  （fp16/int4）、`approx_reuse` / M3 go/no-go。`prefix_index: radix` 和 grouped multi-row prefill writer 见 26 的跳过理由。
 - **下一步集成约定（config / Redis 等外部组件）**：继续用 `kv-cache-config.v1` 开关、
   默认关闭，先接入配置与外部组件适配层并保持默认 behavior 与 B 路径不变；每次启用前先
   跑对应 feature-on parity 脚本（`server_parity.py`、`offload_parity.py`、
@@ -133,6 +144,3 @@
 - SGLang 对比的 workload 与方法（同一模型、同一语料、哪些指标）。
 - `prefix_checkpoint_tokens`（周期性 checkpoint）不在与 SGLang 对等的范围内：SGLang 对 hybrid 模型只在有状态的节点复用，周期性 checkpoint 是 vLLM 的做法。路线表里先前把它列为对等项是归类错误；当前只有按需 checkpoint（`pending_dedup` 与共享前缀快照）。
 - `prefix_checkpoint_tokens` 的默认粒度与每个 checkpoint 的 GDN state 开销（约 159 MB）如何计入预算；当前只在 interleaved driver 生效，周期 checkpoint 与普通条目共享 token/entry 预算（大 prompt 的完整条目可能挤掉较早 checkpoint），非 `prefill_chunk` 对齐的 interval 会改变 chunk split（数值偏差见上）。
-- 零拷贝 `PagedRadixCache` 与 serving `Session`/`PrefillCache` 的集成接口（probe/take/
-  insert、block refcount/reclaim 预算）尚未实现；外部 Redis 等缓存组件的集成接口、数据
-  格式与预算尚未定义（下一步集成工作）。

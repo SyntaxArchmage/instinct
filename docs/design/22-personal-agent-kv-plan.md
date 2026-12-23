@@ -27,6 +27,7 @@ Status: analysis
 | 基础 `PrefillCache` | `session_replay.py` 512-token 共享前缀，cache off / on | 均值约 1.43–1.45 s → 0.45 s（约 -68%） |
 | `shared_prefix_snapshot` | `session_replay.py` 2048 prefix，4 session × 4 轮 | 1.164/1.179 s → 0.705/0.707 s（-39–40%）；后两个 session 首轮 3.97 s → 0.25 s；2026-12-23 默认开启，2000-token 非对齐前缀 steady prompt_ms 670.1 → 41.5 ms（-94%） |
 | `kv_tier: host_offload` | `session_replay.py` 6×4，2048 prefix，device 预算 4096 token | 4.386 s → 1.465 s（-67%）；冷启动 pin 约 160–235 ms/条，稳态降级 2–3 ms、搬回 6–16 ms |
+| `async_offload` / `idle_prefetch` | 2026-12-23，host tier，两个独立 opt-in | 组合配置通过 server parity；预取命中时省去按需搬回，但 4×4 replay 无明确收益，均默认关闭（见 M1） |
 | `cache_generated_tokens` | prompt 1024 + 48 generated，下一轮重复 | prompt 132 ms 对 reference 2021 ms；等长重复 101 ms 对 1923 ms，tokens 一致 |
 | `pending_dedup` + 按需 checkpoint | 2048 共享前缀后分叉的两个请求 | 总 forward token 4224 → 2176（-48%）；等待者 `cache_n=2048` |
 | `persist` + `persist_path` | 2 条目 561 MiB，停机/重启 | save 742 ms，restore 406 ms；恢复后命中 8 ms 对 reference 1777 ms；损坏文件忽略 |
@@ -75,8 +76,7 @@ Status: analysis
   state 跨 session prefix 共享仍是 docs/26 OPEN；pool 仍按配置预分配，峰值 VRAM 尚未
   因共享下降；MTP draft KV 仍是 per-sequence contiguous。
 - **尚未实现/未验证**：`kv_tier` 量化阶梯（fp16/int4）、`approx_reuse` 及 M3 go/no-go、
-  `idle_prefetch`/`async_offload`；serving 侧 `PagedRadixCache` probe/take/insert
-  泛化前缀索引、GDN recurrent state 跨 session 复用；paged 侧 mixed paged/contiguous
+  GDN recurrent state 跨 session 复用；paged 侧 mixed paged/contiguous
   batch、mixed-representation clone（grouped multi-row prefill writer 无 caller，已跳过，
   见 docs/26 OPEN）。
 - **后续集成约定（配置 / Redis 等外部组件）**：新组件必须继续以
@@ -110,7 +110,7 @@ Status: analysis
   - 会话恢复 TTFT（idle 后再次发起请求）
   - 单位会话的 HBM 占用时长
   - 关机/重启后恢复所需时间与恢复后的输出一致性
-- 质量指标：近似复用引入的输出质量下降（阈值待定，见 OPEN）。
+- 质量指标：近似复用与 KV 量化引入的质量下降（实验前固定的 gate 见 M3/M4）。
 
 ## 3. 开发计划（按依赖排序）
 
@@ -219,6 +219,13 @@ Status: analysis
   - 限制：同步降级与搬回都在请求路径上；`/stats` 未暴露 host tier 计数（`test_http.cpp` 与 Prometheus 对照脚本钉死了现有格式，改动牵连面大），目前只在 server 退出时往 stderr 打一行汇总；device 预算与 host 预算都按 token 计，不是字节。
   - 异步降级（`async_offload`，opt-in，2026-12-23）：降级只 enqueue D2H，设备 state 直接丢弃（pool 设备上 `cudaFreeAsync` stream-ordered）；`save()` 与 drop 已降级 entry 时同步。需要 `kv_tier: host_offload`，否则 server 拒绝启动。A/B（`session_replay.py`，host tier，device 4096 token，4 session × 4 轮，3 次交替，cache-on 总时长）：同步中位 13.06 s（范围 12.97–13.19），async 中位 12.75 s（范围 12.63–13.47）。两组范围重叠，无可测提升，也无可测回退；default 保持 `false`。这个 workload 上降级不在关键路径上，收益需要降级更频繁的场景来测。
 
+**Idle prefetch 验证（2026-12-23，策略见 25）**
+
+- 27B Q4_0，GPU 1，`9475453` + `8a62037` 提交前的工作区（后续 review 合并了容量判断并对满缓存跳过 timer）。`server_parity.py --prompt-tokens 512` 在 `host_offload` + `async_offload` 及再开 `idle_prefetch` 时均通过。单靠该场景不能证明发生过搬运。
+- `offload_parity.py --async-offload --idle-prefetch`（另跑 `--paged`）对比 contiguous cache-off：两个 backend 各 23 个请求的 32 个 greedy tokens 全部一致，各有 21 次 demotion、16 次 promotion，含 1 次预取、1 次有效命中。最后四个请求长度 384 → 1024 → 512 → 384，device 预算 1200；最后一次请求前 idle 100 ms，`/stats` 看到 896 个 resident tokens，命中 `cache_n=384`。
+- 空闲 GPU 上只切 `idle_prefetch`，顺序 off/on、on/off、off/on，保持 `async_offload=true`。上述 contiguous 定向用例的最后一次 `prompt_ms` 分别为 off 5.5/5.9/5.5、on 0.7/0.7/1.1；这里测的是命中后移出请求路径的 reload 时间，不含 idle 等待，不是全局 TTFT。
+- 同序 `session_replay.py --sessions 4 --turns 4 --prefix-tokens 512 --cache-tokens 1536 --idle-scale 0.25`，`host_cache_tokens=65536`。16 次请求 wall 之和（不含 sleep）中位 5.195 → 5.202 s。每次完整 replay 7 次预取、0 次命中，demotion 28 → 35；round-robin 会话下 MRU 不是下一个请求。保留 opt-in，不改 default。原始 readout 在本地 `benchmark/results/idle-prefetch/`。
+
 **M2：KV 持久化（覆盖关机场景）**
 - 状态：`persist` + `persist_path` 已实现并通过 `persist_parity.py`（见上方当前状态固化表）。
 
@@ -226,12 +233,19 @@ Status: analysis
 - 同模型跨会话共享前缀的近似复用：验证误差对输出质量的影响。
 - 跨模型映射作为后续项，先测同 family 的线性映射。
 
-**M4：按实测结果决定是否做分辨率阶梯（fp16 / int4）和会话树的 pending / pin（待做）**
-- 只有 M0–M3 的数字显示这些机制有收益时才进入实现。
+**M4：按实测结果决定是否做分辨率阶梯（fp16 / int4，待做）**
+- `pending_dedup` / `semantic_pin` 已独立实现。量化先测 fp16，再单独评估 int4，不从一种精度的结果外推另一种。
+
+## Decision
+
+**M3/M4 实验 gate（2026-12-23 预先设定，不是实验结果）**
+- 对照为同模型、同 `prefill_chunk` 和同切分的 f32 exact 路径。冻结独立于校准集的自然语言、代码和工具调用 fixture，至少 1,000 个请求、100,000 个 teacher-forced continuation tokens；按任务类型和上下文长度分桶。合成 token 只测性能，不作为质量证据。
+- 质量硬门槛：各任务类型的平均 NLL 增量 ≤ 0.01 nats/token，teacher-forced top-1 一致率 ≥ 99%，可执行任务通过率下降 ≤ 1 个百分点，不能新增无效工具调用或非有限值。gate 不替代无损路径的 exact parity。
+- 通过质量门槛后，在空闲 GPU 上做 3 次交替 A/B，计入映射、搬运和恢复开销。M3 要求恢复 TTFT p50 的三轮中位数至少降低 10%；M4 要求同 HBM 预算下可常驻同长度 session 数至少增加 25%。两者均要求 TTFT p95 和每 token decode 时间的三轮中位数回退不超过 3%。
+- 证据不足或任一门槛未过，均不进入 serving。当前仅允许离线实验，M3/M4 均未实测，不能宣称通过或失败；通过后也只做 opt-in。
 
 ## OPEN
 
-- 近似复用的质量阈值与延迟阈值各是多少？
 - 持久化的落盘粒度：整会话、整块，还是只存 GDN state 加 KV 的压缩版本？
 - M3 的跨模型映射用哪一类校准数据，在线开销由谁承担？
 - M0 的 A/B 对照：已决定以 instinct 当前实现（server 路径的 `PrefillCache`）为对照，不是 CLI 的 raw prefill/decode。`bench.py smoke` 的数字只作 engine 参考。fixture 和 harness 按 server 路径设计，具体方案待 propose 后确认。
