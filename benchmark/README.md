@@ -23,7 +23,7 @@
 | `harness/server_baseline.py` | OpenAI-compatible baseline（vLLM/SGLang）burst throughput + memory readout |
 | `harness/server_pareto_report.py` | 把 matrix/compare/baseline readout 归一化成 memory-vs-throughput Pareto 表 |
 | `harness/server_parity.py` | CI gate：server `/generate`（JSON/SSE/speculative±SSE）与 `/score` 对 CLI raw dump 的 parity |
-| `harness/kv_cache_bench.py` | paged KV exact-hit clone / cold prefill / cold decode A/B，写 `benchmark/readout/kv-cache.csv` 并重写 `README.md` 的 `kv-cache-readout` 表 |
+| `harness/kv_cache_bench.py` | paged KV exact-hit clone / suffix hit / cold prefill / cold decode A/B，写 `benchmark/readout/kv-cache.csv` 并重写 `README.md` 的 `kv-cache-readout` 表 |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
 | `results/` | 输出，gitignored |
 
