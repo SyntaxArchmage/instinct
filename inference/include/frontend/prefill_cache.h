@@ -1,6 +1,7 @@
 #pragma once
 
 #include "frontend/session.h"
+#include "runtime/kv_cache_config.h"
 #include "scheduler/prompt_trie.h"
 
 #include <algorithm>
@@ -414,7 +415,8 @@ private:
     std::unordered_map<std::uint64_t, Iter> index_;
     instinct::scheduler::PromptTrie trie_;
     std::uint64_t next_id_ = 1;
-    bool shared_prefix_snapshot_ = false;
+    bool shared_prefix_snapshot_ =
+        instinct::runtime::KvCacheConfig{}.shared_prefix_snapshot;
     std::size_t budget_;
     std::size_t max_entries_;
     std::size_t host_budget_ = 0;

@@ -35,7 +35,7 @@ void check_minimal_file_uses_defaults() {
     std::string error;
     CHECK(load_kv_cache_config(path, &config, &error));
     CHECK(config.backend == KvBackend::ContiguousSnapshot);
-    CHECK(!config.shared_prefix_snapshot && !config.pending_dedup &&
+    CHECK(config.shared_prefix_snapshot && !config.pending_dedup &&
           !config.semantic_pin && !config.persist);
     CHECK(config.prefix_checkpoint_tokens == 0);
 }

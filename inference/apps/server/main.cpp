@@ -135,10 +135,10 @@ void usage() {
         "  --prefill-cache-tokens N  total cached prompt tokens (default 32768; 0 disables)\n"
         "  --prefill-cache-entries N cached prompt entries (default 8; 0 disables)\n"
         "  --kv-cache-config FILE  kv-cache-config.v1 JSON (default: built-in). Accepted:\n"
-        "                       shared_prefix_snapshot, kv_tier host_offload (cuda only,\n"
-        "                       needs the prefill cache on), prefill_chunk (overrides\n"
-        "                       --prefill-chunk), prefix_checkpoint_tokens (periodic\n"
-        "                       prefix checkpoints, 0 disables), schedule_policy\n"
+        "                       shared_prefix_snapshot (default on), kv_tier host_offload\n"
+        "                       (cuda only, needs the prefill cache on), prefill_chunk\n"
+        "                       (overrides --prefill-chunk), prefix_checkpoint_tokens\n"
+        "                       (periodic prefix checkpoints, 0 disables), schedule_policy\n"
         "                       (fcfs|lpm), persist\n"
         "                       (+ persist_path; needs\n"
         "                       host_offload), pending_dedup, semantic_pin (honors the\n"
@@ -628,8 +628,11 @@ void ensure_shared_prefix_snapshot(
     const int shared =
         cache->shared_prefix_len(request.prompt, request.prompt_len);
     if (shared < kMinSharedPrefixTokens || shared >= request.prompt_len) return;
+    // An entry ending exactly at `shared` already holds a valid state for the
+    // prefix even when its logits are stale, so no snapshot is needed. find()
+    // would skip such an entry through its exact_ok fallback, so ask the index.
+    if (cache->prefix_match_len(request.prompt, shared) == shared) return;
     const auto* base = cache->find(request.prompt, shared, true);
-    if (base != nullptr && base->position() == shared) return;
 
     instinct::frontend::GenerateRequest boundary = request;
     boundary.prompt_len = shared;
@@ -1354,7 +1357,7 @@ struct ExecutorOptions {
     instinct::scheduler::ServeMode serve_mode =
         instinct::scheduler::ServeMode::Foreground;
     int background_prefill_chunk = 128;
-    bool shared_prefix_snapshot = false;
+    bool shared_prefix_snapshot = instinct::runtime::KvCacheConfig{}.shared_prefix_snapshot;
     std::size_t host_cache_tokens = 0;
     bool cache_generated_tokens = false;
     std::string persist_path;
@@ -2236,7 +2239,7 @@ struct ServeOptions {
     instinct::scheduler::ServeMode serve_mode =
         instinct::scheduler::ServeMode::Foreground;
     int background_prefill_chunk = 128;
-    bool shared_prefix_snapshot = false;
+    bool shared_prefix_snapshot = instinct::runtime::KvCacheConfig{}.shared_prefix_snapshot;
     std::size_t host_cache_tokens = 0;
     bool cache_generated_tokens = false;
     std::string persist_path;

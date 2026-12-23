@@ -4,9 +4,9 @@
 #include <string>
 
 // KV cache backend and mechanism switches, loaded from a JSON file. See
-// docs/design/23-kv-cache-backend-config.md. Defaults reproduce the current
-// serving behavior (the whole-session PrefillCache, no extra mechanisms), so
-// a missing config file is never required.
+// docs/design/23-kv-cache-backend-config.md. Defaults are the server's built-in
+// policy: the whole-session PrefillCache, with shared_prefix_snapshot on, so a
+// missing config file is never required.
 namespace instinct::runtime {
 
 enum class KvBackend { ContiguousSnapshot, PagedRadix };
@@ -17,8 +17,6 @@ enum class SchedulePolicy { Fcfs, Lpm };
 
 struct KvCacheConfig {
     KvBackend backend = KvBackend::ContiguousSnapshot;
-    // Snapshot the prefix a request shares with a stored prompt, so later
-    // sessions with the same system prompt or tools start from it.
     // Prompt tokens per prefill forward. 0 keeps the server's --prefill-chunk.
     // Recorded with the config because the engine's prefill numerics depend on
     // the chunk split, and a cache hit changes where the suffix is split.
@@ -28,7 +26,9 @@ struct KvCacheConfig {
     // 0 disables periodic checkpoints.
     std::uint32_t prefix_checkpoint_tokens = 0;
     SchedulePolicy schedule_policy = SchedulePolicy::Fcfs;
-    bool shared_prefix_snapshot = false;
+    // Snapshot the prefix a request shares with a stored prompt, so later
+    // sessions with the same system prompt or tools start from it. On by default.
+    bool shared_prefix_snapshot = true;
     // After a request finishes, cache its prompt plus the tokens it generated,
     // so the next turn (which repeats them) starts from there.
     bool cache_generated_tokens = false;

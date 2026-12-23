@@ -52,7 +52,7 @@ CONTROL_ARGS = {"nocache-c96": ["--prefill-chunk", "96"]}
 PRESETS = {
     "nocache": None,
     "nocache-c96": None,
-    "base": {},
+    "base": {"shared_prefix_snapshot": False},
     "generated": {"cache_generated_tokens": True},
     "snapshot": {"shared_prefix_snapshot": True},
     "host": {"kv_tier": "host_offload"},
