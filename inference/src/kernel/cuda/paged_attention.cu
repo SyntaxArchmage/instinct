@@ -44,6 +44,30 @@ __device__ __forceinline__ void paged_load_span(
     }
 }
 
+// Pointer-shaped paged_load_span for the prefill key walk: the caller folds
+// this lane's own offset into the pointer (4*lane in the wide layout, lane in
+// the strided one), so a key step only adds the key's row offset and the
+// addresses are byte-for-byte paged_load_span's.
+template <int Values, bool Wide>
+__device__ __forceinline__ void paged_load_span_ptr(const float* p,
+                                                    float (&values)[Values]) {
+    if constexpr (Wide) {
+        static_assert(Values % 4 == 0, "the wide span layout needs whole float4s");
+#pragma unroll
+        for (int half = 0; half < Values / 4; ++half) {
+            const float4 group =
+                *reinterpret_cast<const float4*>(p + 128 * half);
+            values[4 * half + 0] = group.x;
+            values[4 * half + 1] = group.y;
+            values[4 * half + 2] = group.z;
+            values[4 * half + 3] = group.w;
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < Values; ++i) values[i] = p[32 * i];
+    }
+}
+
 template <int Values, bool Wide>
 __device__ __forceinline__ void paged_store_span(
     float* base, int lane, std::size_t offset, float scale,
@@ -134,14 +158,22 @@ __device__ __forceinline__ void paged_prefill_key(
 }
 
 // Online softmax over paged keys [begin, end) for a query tile of up to two
-// rows and HeadsPerWarp adjacent q-heads sharing one kv_head. K/V are loaded
-// once per key and reused by every state; each state keeps the exact per-row
-// key order, dot product and softmax_update of the contiguous prefill path.
-// Full two-row tiles peel each block's interior slots (key <= base_keys, valid
-// for both rows) into the predicate-free body, leaving the causal tail to the
-// guarded body; the slots cover disjoint ascending ranges within one block
-// walk, so key order and every arithmetic step stay unchanged. Partial one-row
-// tiles stay on the guarded body.
+// rows and HeadsPerWarp adjacent q-heads sharing one kv_head; both paged
+// prefill kernels (unsplit and split) use it. The walk has the shape of the
+// contiguous prefill split kernel's phased walk: K/V for the next key are
+// loaded into the other register buffer before the current key's body runs,
+// two keys per iteration so the buffers ping-pong instead of being copied,
+// and lane-folded K/V pointers step one row per key, re-based from the block
+// table when the walk crosses into the next block. Full two-row tiles run the
+// interior keys (key <= base_keys, valid for both rows) through the
+// predicate-free body; the phases end at end - 1 so no prefetch reads past
+// the range, and the peeled last key takes the guarded body. Partial one-row
+// tiles take the guarded body throughout. The in-function cursor mirrors
+// PagedKeyCursor with less live state (alternatives in docs/design/26). The
+// walk shape is a performance choice only: every key is still visited once
+// in ascending order with the same dot, reduction and softmax_update, so the
+// result is bitwise with the contiguous prefill kernels (unsplit and split)
+// whatever walk they use.
 template <int Values, int HeadsPerWarp, bool Wide, bool Ftz>
 __device__ __forceinline__ void paged_prefill_range(
     const float (&q_values)[HeadsPerWarp][2][Values],
@@ -154,55 +186,99 @@ __device__ __forceinline__ void paged_prefill_range(
     if (begin >= end) return;
     constexpr int kHeadDim = Values * 32;
     const int lane = threadIdx.x & 31;
-    const std::size_t kv_stride =
-        static_cast<std::size_t>(kv_heads) * kHeadDim;
-    const int first_block = begin / block_tokens;
-    const int last_block = (end - 1) / block_tokens;
-    for (int logical = first_block; logical <= last_block; ++logical) {
-        const int physical = block_table[logical];
-        const int block_start = logical * block_tokens;
-        const int first_slot = logical == first_block ? begin - block_start : 0;
-        const int last_slot = logical == last_block
-                                  ? (end - 1) - block_start
-                                  : block_tokens - 1;
-        const std::size_t base =
-            (static_cast<std::size_t>(physical) * block_tokens) * kv_stride +
-            static_cast<std::size_t>(kv_head) * kHeadDim;
-        int guarded_slot = first_slot;
-        if (rows == 2) {
-            const int interior_last =
-                min(last_slot, base_keys - block_start);
-            if (interior_last >= first_slot) {
-                for (int slot = first_slot; slot <= interior_last; ++slot) {
-                    const int key = block_start + slot;
-                    const std::size_t offset =
-                        base + static_cast<std::size_t>(slot) * kv_stride;
-                    float k_values[Values];
-                    float v_values[Values];
-                    paged_load_span<Values, Wide>(k_pool, lane, offset,
-                                                  k_values);
-                    paged_load_span<Values, Wide>(v_pool, lane, offset,
-                                                  v_values);
-                    paged_prefill_key<Values, HeadsPerWarp, Ftz, true>(
-                        q_values, k_values, v_values, key, base_keys, rows, acc,
-                        running_max, running_sum);
-                }
-                guarded_slot = interior_last + 1;
-            }
+    const std::size_t span = static_cast<std::size_t>(kv_heads) * kHeadDim;
+    const std::size_t lane_offset =
+        static_cast<std::size_t>(kv_head) * kHeadDim +
+        (Wide ? 4 * lane : lane);
+    // Lane-folded K/V pointers to the current key; advance() steps them by
+    // one row inside a block and re-bases them on the next physical block.
+    int logical = begin / block_tokens;
+    int slot = begin - logical * block_tokens;
+    std::size_t row =
+        (static_cast<std::size_t>(block_table[logical]) * block_tokens +
+         slot) * span + lane_offset;
+    const float* kp = k_pool + row;
+    const float* vp = v_pool + row;
+    const auto advance = [&]() {
+        if (++slot == block_tokens) {
+            slot = 0;
+            ++logical;
+            row = static_cast<std::size_t>(block_table[logical]) *
+                      block_tokens * span + lane_offset;
+            kp = k_pool + row;
+            vp = v_pool + row;
+        } else {
+            kp += span;
+            vp += span;
         }
-        for (int slot = guarded_slot; slot <= last_slot; ++slot) {
-            const int key = block_start + slot;
-            const std::size_t offset =
-                base + static_cast<std::size_t>(slot) * kv_stride;
-            float k_values[Values];
-            float v_values[Values];
-            paged_load_span<Values, Wide>(k_pool, lane, offset, k_values);
-            paged_load_span<Values, Wide>(v_pool, lane, offset, v_values);
-            paged_prefill_key<Values, HeadsPerWarp, Ftz, false>(
-                q_values, k_values, v_values, key, base_keys, rows, acc,
-                running_max, running_sum);
+    };
+    float current_k[Values];
+    float current_v[Values];
+    float next_k[Values];
+    float next_v[Values];
+    paged_load_span_ptr<Values, Wide>(kp, current_k);
+    paged_load_span_ptr<Values, Wide>(vp, current_v);
+    const int interior_end =
+        rows == 2 ? max(begin, min(end - 1, base_keys + 1)) : begin;
+    int j = begin;
+    for (; j + 1 < interior_end; j += 2) {
+        advance();
+        paged_load_span_ptr<Values, Wide>(kp, next_k);
+        paged_load_span_ptr<Values, Wide>(vp, next_v);
+        paged_prefill_key<Values, HeadsPerWarp, Ftz, true>(
+            q_values, current_k, current_v, j, base_keys, rows, acc,
+            running_max, running_sum);
+        advance();
+        paged_load_span_ptr<Values, Wide>(kp, current_k);
+        paged_load_span_ptr<Values, Wide>(vp, current_v);
+        paged_prefill_key<Values, HeadsPerWarp, Ftz, true>(
+            q_values, next_k, next_v, j + 1, base_keys, rows, acc,
+            running_max, running_sum);
+    }
+    if (j < interior_end) {
+        advance();
+        paged_load_span_ptr<Values, Wide>(kp, next_k);
+        paged_load_span_ptr<Values, Wide>(vp, next_v);
+        paged_prefill_key<Values, HeadsPerWarp, Ftz, true>(
+            q_values, current_k, current_v, j, base_keys, rows, acc,
+            running_max, running_sum);
+#pragma unroll
+        for (int i = 0; i < Values; ++i) {
+            current_k[i] = next_k[i];
+            current_v[i] = next_v[i];
+        }
+        ++j;
+    }
+    for (; j + 1 < end - 1; j += 2) {
+        advance();
+        paged_load_span_ptr<Values, Wide>(kp, next_k);
+        paged_load_span_ptr<Values, Wide>(vp, next_v);
+        paged_prefill_key<Values, HeadsPerWarp, Ftz, false>(
+            q_values, current_k, current_v, j, base_keys, rows, acc,
+            running_max, running_sum);
+        advance();
+        paged_load_span_ptr<Values, Wide>(kp, current_k);
+        paged_load_span_ptr<Values, Wide>(vp, current_v);
+        paged_prefill_key<Values, HeadsPerWarp, Ftz, false>(
+            q_values, next_k, next_v, j + 1, base_keys, rows, acc,
+            running_max, running_sum);
+    }
+    if (j < end - 1) {
+        advance();
+        paged_load_span_ptr<Values, Wide>(kp, next_k);
+        paged_load_span_ptr<Values, Wide>(vp, next_v);
+        paged_prefill_key<Values, HeadsPerWarp, Ftz, false>(
+            q_values, current_k, current_v, j, base_keys, rows, acc,
+            running_max, running_sum);
+#pragma unroll
+        for (int i = 0; i < Values; ++i) {
+            current_k[i] = next_k[i];
+            current_v[i] = next_v[i];
         }
     }
+    paged_prefill_key<Values, HeadsPerWarp, Ftz, false>(
+        q_values, current_k, current_v, end - 1, base_keys, rows, acc,
+        running_max, running_sum);
 }
 
 template <int Values, int HeadsPerWarp, bool Wide>

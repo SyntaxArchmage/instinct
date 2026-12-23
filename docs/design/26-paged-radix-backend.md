@@ -773,6 +773,54 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   - 回归检查：cold 512 + 64 decode 的 `predicted_ms` 694.088 → 694.505 ms（+0.1%，
     噪声；decode 走 split walk，未改）。
 
+## 验证结果（2026-12-23，paged prefill tile walk 的 two-key ping-pong）
+
+- 起因：`nsys` 剖析 2048-token cold prefill（chunk 128）显示 paged prefill split
+  kernel 101.0 ms（GPU 总时间 713 ms 的 14.2%，最大的非 GEMM 项），contiguous
+  同形 kernel 67.8 ms；unsplit 1.22 ms 对 0.75 ms。端到端 paged 646 ms 对 contiguous
+  624 ms 的差距主要来自这里。
+- 改动：`paged_prefill_range`（unsplit 与 split 两个 paged prefill kernel 共用）改为
+  contiguous prefill split kernel 的 phased walk 形状：下一个 key 的 K/V 在当前 key
+  计算前读入另一组寄存器，每次迭代处理两个 key 使两组 buffer 交替（不做
+  next→current 拷贝）；interior 段（key <= base_keys，full two-row tile）走无
+  predicate body；各段止于 end - 1 以免预取越界，最后一个 key 走 guarded body；
+  lane-folded K/V 指针每 key 前进一行，跨 block 时从 block table 重定位（每
+  block_tokens=128 个 key 一次）。key 顺序、dot、归约、`softmax_update` 不变，结果
+  逐位不变（walk 形状只是性能选择；contiguous unsplit kernel 仍是 copy 式 walk，
+  结果同样逐位一致）。新增 `paged_load_span_ptr`（指针形式的 span load）。
+- 寄存器（ptxas，`<8,2,Wide>`）：split kernel 128 registers、28 B spill store / 32 B
+  load，unsplit kernel 128 registers、96 B / 76 B（HEAD 为 128/124 且无 spill）；SASS
+  显示 spill 都在 preheader、phase 过渡与最后一个 key 处，不在 interior pair loop 内。对照的 cursor
+  形式（均为 split kernel 数字）：`PagedKeyCursor` 80 B spill；offset 形式 76 B spill；
+  per-block segment walk（不跨 block 预取）28 B spill 但 kernel 86.0 ms；均不如现方案
+  （81.7 ms）。
+- Kernel 级收益（`nsys`，单次 prefill）：
+  - 2048/chunk128 split kernel：101.0 → 81.7 ms（-19%，contiguous 67.8 ms）；
+  - 4096/chunk512 unsplit kernel：446.3 → 321.5 ms（-28%）。
+- 端到端（与 `097fb99`，paged config，GPU 0 上 3 次交替 A/B，tokens 一致，两轮）：
+  - `paged_prefill-p2048-chunk128` `prompt_ms`：第一轮 646.0 → 626.9 ms（-3.0%），
+    第二轮 648.7 → 639.9 ms（-1.4%；base 647.9-655.0，candidate 628.1-640.5，所有
+    candidate rep 低于所有 base rep）；
+  - `paged_prefill-p4096-chunk512` `prompt_ms`：第一轮 7518.7 → 7441.7 ms（-1.0%），
+    第二轮 7468.8 → 7430.1 ms（-0.5%，rep 区间重叠，属噪声量级；kernel 级 -125 ms
+    约占总时间 1.7%）。
+- 正确性：`kernel.cuda_paged_attention` 全部 prefill/prefill split exact 用例（含
+  paired 27B、odd partial tile、gated prefill split、多 block 表）bitwise 通过；
+  `models.cuda_real_model` 真实 27B bitwise parity 通过；完整 ctest 58/58 通过（serial，
+  202.11 s）；paged `server_parity.py --prompt-tokens 512` 通过。默认 contiguous 路径
+  未改。剩余差距（split 81.7 对 67.8 ms）不在 spill（不在热循环内），静态 SASS 只能
+  解释一部分：跨 block 重定位被 if-convert 成每 pair 约 9 条 predicated 指令（约 2%），
+  跨 block 后第一次预取要等 block table 读回（每 128 个 key 一次）；后续可试“按 block
+  内剩余 key 数跑无边界检查的 pair loop、边界 pair 单独处理”与提前一个 block 读 block
+  table，需要 ncu 的 stall 分布确认。per-warp cp.async staging 不适合
+  prefill tile walk（block 内 8 个 warp 读同一批 K/V，私有 stage 会 8 倍重复拷贝且
+  `.cg` 绕过 L1），已考虑并跳过。
+- `/simplify`：采纳了 `paged_load_span_ptr` 的 Wide `static_assert`、PagedKeyCursor
+  不移动、注释改写（walk 形状 vs bitwise 依据、end - 1 的原因）。跳过：四个 phase
+  块折叠成 tag lambda（与 contiguous DeepWalk 同构、128-register cap 下 codegen 敏感）；
+  `paged_load_span` 改为转调 `paged_load_span_ptr`（会改动其他寄存器紧张 kernel 的
+  地址计算）；与 contiguous `load_span_ptr` / DeepWalk 共享（会改默认 `attention.cu`）。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -793,9 +841,11 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     per-warp shared tile 的 cp.async K/V staging（decode split 与 fused shallow
     split 双缓冲，prompt512 decode64 `predicted_ms` -7.2%；row-at-a-time kernel
     三级，short suffix hit -28%~-50%，见下文 2026-12-23 validation）；paired prefill
-    tile walk 仍是 direct load（register next-key prefetch 已尝试并回退，见下；
-    cp.async staging 不占寄存器，是下一候选，step 需要 key index 供 causal guard
-    使用）；row walk 已改为每步两个 key 成对归约（见下文 2026-12-23 validation）；
+    tile walk 已改为 contiguous 同款 two-key ping-pong register double buffer（见下文
+    2026-12-23 validation，prefill split kernel 101 → 81.7 ms，仍比 contiguous 的
+    67.8 ms 慢，原因是 128-register cap 下 28-32 B spill）；per-warp cp.async staging
+    不适合 prefill tile walk（block 内 8 个 warp 读同一批 K/V，私有 stage 会 8 倍
+    重复拷贝并绕过 L1），已考虑并跳过；row walk 已改为每步两个 key 成对归约；
     split decode 的 L1 `.ca` cp.async 变体未测；
   - shallow grouped paged decode（`attention_paged_batch` / `attention_paged_kernel`
     `q_len=1`）的 shared-KV q-head grouping：已考虑并跳过。该路径只在 decode depth
@@ -811,10 +861,10 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     均已融合；`attention_core_batch_paged` 的 deep decode 已改为 grouped
     split/combine 各一次 launch（结果同 contiguous bitwise）；公开 writer API 也还
     没有 grouped multi-row prefill 形态；
-  - next-key double-buffer prefetch 已在 paged prefill paired kernel 尝试：引入
-    current/next K/V 寄存器后实测 2048/chunk128 +2.2%、4096/chunk512 +1.0% 回退，
-    已 revert 不保留；interior/predicate-free 快路径已完成（见下文 2026-12-23
-    validation）。
+  - next-key double-buffer prefetch 第一次在 paged prefill paired kernel 尝试时
+    （每 key 拷贝 next→current）实测 2048/chunk128 +2.2%、4096/chunk512 +1.0% 回退；
+    改为 contiguous 的 two-key ping-pong 后转为收益（见下文 2026-12-23 validation）；
+    interior/predicate-free 快路径已完成。
 - `DevicePagedKvPool` 与 paged serial `DeviceModel::forward`/`decode`、homogeneous paged
   grouped decode、paged MTP/speculative/snapshot、clone/offload/reload 与
   `update_paged_kv_table` 已接线；`PagedDeviceModel` wrapper 已接入 server，且
