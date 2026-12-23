@@ -90,14 +90,14 @@ void expect_contiguous_parity(const float* q_device,
     }
 }
 
+// attention_paged must match the contiguous kernel bitwise for every shape.
 void run_paged_case(const std::vector<float>& q, int q_len, int kv_len,
                     int heads, int kv_heads, int head_dim, int block_tokens,
                     const std::vector<int>& table,
                     const std::vector<float>& k_logical,
                     const std::vector<float>& v_logical,
                     const std::vector<float>& pool_k,
-                    const std::vector<float>& pool_v, const char* name,
-                    bool exact = false) {
+                    const std::vector<float>& pool_v, const char* name) {
     DeviceBuffer dq;
     DeviceBuffer dk;
     DeviceBuffer dv;
@@ -129,7 +129,7 @@ void run_paged_case(const std::vector<float>& q, int q_len, int kv_len,
     // through the regular attention kernel must produce the same row.
     expect_contiguous_parity(static_cast<const float*>(dq.data()), q,
                              k_logical, v_logical, q_len, kv_len, heads,
-                             kv_heads, head_dim, actual, name, exact);
+                             kv_heads, head_dim, actual, name, true);
 }
 
 void run_grouped_paged_case(const std::vector<std::vector<float>>& qs,
@@ -181,13 +181,13 @@ void run_grouped_paged_case(const std::vector<std::vector<float>>& qs,
         CHECK(dout[slot].download(actual.data(), q_bytes));
         expect_contiguous_parity(q_ptrs[slot], qs[slot], k_logicals[slot],
                                  v_logicals[slot], 1, kv_lens[slot], heads,
-                                 kv_heads, head_dim, actual, name);
+                                 kv_heads, head_dim, actual, name, true);
     }
 }
 
 void check_case(int q_len, int kv_len, int heads, int kv_heads, int head_dim,
                 int block_tokens, const std::vector<int>& table, int seed,
-                const char* name, bool exact = false) {
+                const char* name) {
     const std::size_t row = static_cast<std::size_t>(kv_heads) * head_dim;
     const std::vector<float> q = instinct::test::pattern(
         static_cast<std::size_t>(q_len) * heads * head_dim, 5, seed, 13);
@@ -204,7 +204,7 @@ void check_case(int q_len, int kv_len, int heads, int kv_heads, int head_dim,
     std::vector<float> pool_v(pool_values, -50.0f);
     fill_pool(pool_k, pool_v, block_tokens, row, k, v, kv_len, table);
     run_paged_case(q, q_len, kv_len, heads, kv_heads, head_dim, block_tokens,
-                   table, k, v, pool_k, pool_v, name, exact);
+                   table, k, v, pool_k, pool_v, name);
 }
 
 void check_decode_and_prefill() {
@@ -220,18 +220,26 @@ void check_decode_and_prefill() {
     check_case(16, 32, 4, 4, 32, 8, {4, 2, 0, 3}, 7,
                "paged prefill MHA");
     check_case(1, 5, 4, 1, 128, 2, {6, 1, 4}, 8, "paged decode block size two");
+    // A short suffix at depth takes the row-at-a-time staged walk over many
+    // scattered blocks.
+    std::vector<int> deep_row_table;
+    for (int block = 0; block < 75; ++block) {
+        deep_row_table.push_back((block * 11 + 4) % 79);
+    }
+    check_case(30, 300, 24, 4, 256, 4, deep_row_table, 12,
+               "paged short suffix at depth 27B shape");
     std::vector<int> paired_table;
     for (int block = 0; block < 30; ++block) {
         paired_table.push_back((block * 7 + 5) % 31);
     }
     check_case(96, 96, 24, 4, 256, 4, paired_table, 9,
-               "paged paired prefill 27B shape exact", true);
+               "paged paired prefill 27B shape");
     std::vector<int> odd_table;
     for (int block = 0; block < 31; ++block) {
         odd_table.push_back((block * 5 + 2) % 32);
     }
     check_case(97, 120, 24, 4, 64, 4, odd_table, 11,
-               "paged paired prefill odd partial tile exact", true);
+               "paged paired prefill odd partial tile");
 }
 
 void expect_written_rows(const std::vector<float>& k,
@@ -1317,6 +1325,10 @@ void check_argument_errors() {
     CHECK(call(qp, kp, vp, tp, 4, 1, 1, 4, 2, 0, op) == Status::Error);
     CHECK(call(qp, kp, vp, tp, 4, 1, 1, 4, 2, 48, op) == Status::Unsupported);
     CHECK(call(qp, kp, vp, tp, 4, 1, 1, 4, 2, 288, op) == Status::Unsupported);
+    CHECK(call(qp, kp + 1, vp, tp, 4, 1, 1, 4, 2, 64, op) ==
+          Status::Unsupported);
+    CHECK(call(qp, kp, vp + 1, tp, 4, 1, 1, 4, 2, 64, op) ==
+          Status::Unsupported);
 
     auto* kp_mut = static_cast<float*>(k.data());
     auto* vp_mut = static_cast<float*>(v.data());
@@ -1372,6 +1384,9 @@ void check_argument_errors() {
           Status::Error);
     CHECK(instinct::kernel::cuda::attention_paged_batch(
               qs, kp, vp, tables, lens, 4, 1, 4, 2, 48, outs) ==
+          Status::Unsupported);
+    CHECK(instinct::kernel::cuda::attention_paged_batch(
+              qs, kp + 1, vp, tables, lens, 4, 1, 4, 2, 64, outs) ==
           Status::Unsupported);
 }
 }  // namespace

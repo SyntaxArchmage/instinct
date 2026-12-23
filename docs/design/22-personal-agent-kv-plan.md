@@ -58,8 +58,10 @@ Status: analysis
   shallow ungrouped split+combine 已融合为 per-(seq,head) 单 kernel（prompt512
   decode64 `predicted_ms` -1.0%）；split decode 已加 per-warp cp.async K/V staging
   （prompt512/200/1024 decode64 `predicted_ms` -7.2%/-6.1%/-1.9%），gated q8 epilogue
-  已覆盖 deep splits（prompt1024/4096 -0.2%/-0.3%）；block table 按 context capacity
-  预留。
+  已覆盖 deep splits（prompt1024/4096 -0.2%/-0.3%）；多轮 prefix hit 后的短 suffix
+  prefill（row-at-a-time kernel）也走 cp.async staging，4096 depth + 32-token suffix
+  的 hit `prompt_ms` 77.3 → 39.0 ms（-49.5%），快于默认 contiguous 的 52.3 ms；
+  block table 按 context capacity 预留。
   `PagedDeviceModel::clone_state` 现已对 full blocks 做零拷贝共享：block 生命周期与
   refcount 交给 `scheduler::BlockManager`，clone 只 retain source 的完整 blocks，并在
   source 非 block 对齐时为 destination 分配一个 fresh tail block、只复制 partial tail

@@ -19,9 +19,10 @@ namespace instinct::kernel::cuda {
 // [num_blocks, block_tokens, kv_heads, head_dim] K/V slab. This is the
 // indirect-addressing operator the paged radix backend needs; the contiguous
 // attention kernels are unchanged. Synchronous; head_dim must be a multiple of
-// 32 and at most 256 (the same bound as the contiguous kernels). It supports
-// prefill and single-sequence decode; a split-KV paged ladder is a later
-// stage-2 slice.
+// 32 and at most 256 (the same bound as the contiguous kernels), and the
+// row-at-a-time shapes need 16-byte aligned k_pool / v_pool (device
+// allocations are; misaligned pools return Unsupported). It supports prefill
+// and single-sequence decode; attention_paged_split is the split-KV decode.
 Status attention_paged(const float* q, const float* k_pool, const float* v_pool,
                        const int* block_table, int block_tokens, int q_len,
                        int kv_len, int heads, int kv_heads, int head_dim,
@@ -35,9 +36,9 @@ Status attention_paged(const float* q, const float* k_pool, const float* v_pool,
 // (head, split)), and one combine pass per head folds the splits in the
 // contiguous path's order, writing out [1, heads, head_dim]. The result is
 // bitwise with the contiguous split-KV path. k_pool and v_pool must be 16-byte
-// aligned for the decode split kernels' cp.async staging (device allocations
-// are; misaligned pools return Unsupported). head_dim follows the same
-// multiple-of-32/at-most-256 bound as attention_paged. Synchronous.
+// aligned (device allocations are; misaligned pools return Unsupported).
+// head_dim follows the same multiple-of-32/at-most-256 bound as
+// attention_paged. Synchronous.
 Status attention_paged_split(const float* q, const float* k_pool,
                              const float* v_pool, const int* block_table,
                              int block_tokens, int kv_len, int heads,
@@ -51,9 +52,8 @@ Status attention_paged_split(const float* q, const float* k_pool,
 // split+combine launch per (sequence, head) instead), with each row bitwise
 // with attention_paged_split; `partials` is still required scratch even when
 // the fused path leaves it untouched. k_pool and v_pool must be 16-byte aligned
-// for the decode split kernels' cp.async staging (device allocations are;
-// misaligned pools return Unsupported). batch must be in 1..kBatchKernelMax;
-// head_dim
+// (device allocations are; misaligned pools return Unsupported). batch must be
+// in 1..kBatchKernelMax; head_dim
 // follows the same multiple-of-32/at-most-256 bound as attention_paged.
 // Synchronous.
 // Optional gated q8 epilogue for the whole batch: `gates` and `generation`
@@ -93,8 +93,8 @@ Status attention_paged_prefill_split(
 // v_pool slab and block_tokens). Each sequence has q_len 1 and its own logical
 // block_table; one launch covers every (sequence, head). batch must be in
 // 1..kBatchKernelMax; each table needs at least ceil(kv_len[i] / block_tokens)
-// entries and head_dim follows the same multiple-of-32/at-most-256 bound as
-// attention_paged (other widths return Unsupported). Synchronous.
+// entries; head_dim and pool alignment follow attention_paged (other widths
+// or misaligned pools return Unsupported). Synchronous.
 Status attention_paged_batch(const float* const* q, const float* k_pool,
                              const float* v_pool,
                              const int* const* block_tables, const int* kv_len,

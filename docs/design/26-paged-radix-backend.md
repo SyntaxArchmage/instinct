@@ -678,6 +678,60 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   两组 decode 的所有 candidate reps 均低于所有 base reps；收益来自每 layer 少一次
   gate/量化 launch，幅度有限但稳定。默认 contiguous 路径未改。
 
+## 验证结果（2026-12-23，paged row-at-a-time walk 的 cp.async staging）
+
+- `attention_paged_kernel`（one warp per (sequence, row, head)）是 decode depth < 32
+  与“short prefill chunk at depth”的路径：q_len < 63 时 prefill split 不触发，paired
+  tile 的 warp 数也不够，于是走 row-at-a-time。最常见的场景是 personal agent 多轮
+  对话 prefix hit 后的短 suffix prefill（TTFT），以及 prompt 最后不足 chunk 的尾块、
+  speculative verify、`/score` continuation。原实现每个 key 直接从 pool 读 K/V，没有
+  任何 prefetch，在 4096 depth 上是纯 latency-bound 的串行 key walk。
+- 改动：row walk 改走新 helper `paged_stream_keys<Values, Wide, Stages>`（复用
+  `PagedKeyCursor` 与 `paged_stage_key_async`，每 lane 16-byte
+  `__pipeline_memcpy_async`，`wait_prior(Stages-1)` + 两次 `__syncwarp` 协议，读回时按
+  Wide/lane-strided 布局，step lambda 在下一次 refill 发出之后计算）。row walk 用 3 级
+  stage（sweep：2 级 39.5 ms，3/4/6 级均为 38.8-38.9 ms；3 级在 head_dim 256 下每
+  block 6 KB，仍能驻留 SM 上限的 32 个 one-warp block，row kernel 最多 64 registers）。
+  key 顺序、dot、`warp_sum`、`softmax_update` 不变，结果逐位不变。
+  `attention_paged` 的 row 分支与 `attention_paged_batch` 要求 16-byte aligned pool
+  （device allocation 满足；否则 Unsupported，与 contiguous split staging 和 paged
+  split 一致；paired prefill 分支不受影响）。
+- 两处由测量决定的结构：split walk 保留自己的 inline cp.async 循环，不走共享
+  helper（让 split 走 helper 会把 `<Values=8, HeadsPerWarp=3>` split kernel 从 96 涨到
+  106 registers，驻留从 7 降到 6 blocks/SM，正是 4096+ depth decode 用的实例）；
+  `paged_attention_range` 与 `paged_attention_head` 不合并（合并或把 walk inline 后
+  同一 workload 测得 40.4-40.9 ms，比现结构的 39.0 ms 慢约 4.5%，属 ptxas 调度差异）。
+- 简化（4 个 review agents）：新增 `paged_pools_aligned` 统一三处对齐判断，对齐检查
+  下移到真正 staged 的分支，去掉 row walk 的死 `Ftz` 模板参数与默认模板参数，
+  `run_paged_case`/`check_case` 一律按 bitwise 断言（去掉 opt-in 的 `exact`），
+  stage 常量改名 `kPagedStageTile`/`kPagedStageFloats<Values, Stages>`，header 对齐
+  说明去掉实现细节。跳过项：与 contiguous `attend_range_async`/`attend_key_update`
+  合并（会改默认 `attention.cu`）；misaligned pool 改返回 Error（沿用 contiguous
+  split 的 Unsupported 先例）；给 `attention_paged_prefill_split` 补 Wide float4 对齐
+  检查（既有缺口，生产 pool 恒对齐）；Wide 布局省掉 `__syncwarp`（每 lane 只读自己
+  拷贝的 span，但 refill 前的 WAR 依赖 cp.async 的内存模型语义，收益小，保持与
+  contiguous 相同的两次 sync）；连续两个 key 的 dot 用 `paged_warp_sum_pair` 成对
+  归约（保持 bitwise，可缩短串行 shuffle 链，列为后续候选）；提前一块预取
+  `block_table`（每 block_tokens 个 key 一次，收益很小）；测试的 scrambled table
+  helper。
+- 正确性：`kernel.cuda_paged_attention` 的全部 `attention_paged` /
+  `attention_paged_batch` 用例（decode 1~10 keys、prefill chunk、MHA、block size 2、
+  paired 27B、odd partial tile、shared-prefix A/B、grouped decode、新增 30-token
+  suffix at depth 300 的 27B shape）现在全部按 bitwise 断言通过；新增 misaligned
+  pool Unsupported 检查；split kernels 的 register 用量与 `471cb9c` 完全一致；
+  `models.cuda_real_model` 真实 27B bitwise parity 通过；完整 ctest 58/58 通过
+  （serial，202.58 s）；paged `server_parity.py` 默认 64 与 `--prompt-tokens 512`
+  均通过。
+- 性能（与 `471cb9c`，paged config，prefix cache 开启，先发 P-token prompt，再发
+  3 个不同 suffix 的 P+S 请求，取 hit 请求 `prompt_ms` 中位；GPU 0 上 3 次交替 A/B，
+  tokens 一致）：
+  - P=4096, S=32：77.305 → 39.037 ms（**-49.5%**）；
+  - P=1024, S=8：29.990 → 21.553 ms（**-28.1%**）；
+  - 回归检查：cold 512 + 64 decode 的 `predicted_ms` 694.656 → 693.925 ms（-0.1%）。
+  同一 candidate 上 P=4096/S=32 的默认 contiguous backend 为 52.3 ms：short suffix
+  hit 现在 paged 快于默认路径（zero-copy clone + staged row walk）。默认 contiguous
+  路径未改。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -695,12 +749,18 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     interior/predicate-free 快路径（full two-row tile 的 key <= base_keys 段走无
     row/causal predicate 的 key body，causal tail 仍走 guarded body，单次 block walk），
     split-KV decode 已有 GQA grouping 与 occupancy gate、split combine 并行化，以及
-    per-warp double-buffer shared tile 的 cp.async K/V staging（decode split 与 fused
-    shallow split 均使用，prompt512 decode64 `predicted_ms` -7.2%）；仍缺 prefill key
-    walk 的 next-key prefetch（已尝试并回退，见下）与 split decode 的 L1 `.ca`
-    cp.async 变体实验；
+    per-warp shared tile 的 cp.async K/V staging（decode split 与 fused shallow
+    split 双缓冲，prompt512 decode64 `predicted_ms` -7.2%；row-at-a-time kernel
+    三级，short suffix hit -28%~-50%，见下文 2026-12-23 validation）；paired prefill
+    tile walk 仍是 direct load（register next-key prefetch 已尝试并回退，见下；
+    cp.async staging 不占寄存器，是下一候选，step 需要 key index 供 causal guard
+    使用），row walk 连续两 key 的成对 warp reduction、split decode 的 L1 `.ca`
+    cp.async 变体未测；
   - shallow grouped paged decode（`attention_paged_batch` / `attention_paged_kernel`
-    `q_len=1`）尚未做 shared-KV q-head grouping（contiguous batch 也未分组）；
+    `q_len=1`）的 shared-KV q-head grouping：已考虑并跳过。该路径只在 decode depth
+    < `kDecodeSplitMinKeys`（32 keys）时使用，每个 warp 最多走 31 个 key，grouping
+    只会把 per-sequence warp 数从 24 减到 12，K/V 流量本就很小；contiguous batch
+    也不分组，收益可忽略；
   - paged split decode 的 shallow ungrouped（max_splits <= 8 && HeadsPerWarp == 1）
     已融合为 per-(seq,head) 单 kernel（register-resident partial + `paged_combine_final`
     + 可选 gate/q8，结果同 two-kernel/contiguous bitwise）；更深 splits 或 grouped
