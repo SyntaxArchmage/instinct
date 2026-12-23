@@ -169,9 +169,9 @@ public:
     // cover every position the sequence will reach (including speculative
     // length + 2). decode_batch accepts homogeneous paged states sharing this
     // pool and table coverage for length + 1; mixed paged/contiguous batches
-    // and different pools are rejected. MTP/speculative/snapshot/restore/
-    // forward_all_logits are supported for paged states (snapshot restore
-    // requires the same state/pool); clone and offload still reject them.
+    // and different pools are rejected. MTP/speculative/snapshot/restore,
+    // forward_all_logits, clone and offload support paged states. Snapshot
+    // restore requires the same state/pool.
     // The device block table is allocated for the sequence's maximum usable
     // capacity (min(context blocks, pool blocks)), so update_paged_kv_table()
     // appends do not reallocate/copy the old table at block boundaries.
@@ -245,11 +245,11 @@ public:
     bool save_state(const DeviceModelState& state, DeviceSnapshot* snapshot) const;
     bool restore_state(DeviceModelState* state, const DeviceSnapshot& snapshot) const;
 
-    // Copies the complete mutable sequence state from a fresh new_state()
+    // Copies the complete mutable sequence state into a fresh new_state()
     // destination: attention/MTP KV caches, GDN buffers, last hidden, and the
-    // sequence counters. Paged source and destination must both be bound to
-    // compatible pools with covering tables; their paged KV rows are copied
-    // through the block tables. Returns false on a failed/mis-sized source or
+    // sequence counters. Either side may be paged with a compatible pool and
+    // a table covering the source length. Mixed clones gather or scatter KV
+    // directly on device. Returns false on a failed/mis-sized source or
     // a device copy failure.
     bool clone_state(const DeviceModelState& source,
                      DeviceModelState* destination) const;

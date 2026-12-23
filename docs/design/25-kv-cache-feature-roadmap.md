@@ -121,6 +121,7 @@ executor 没有 live / deferred 工作且有 parked entry 时，在原队列上�
     partial tail。真实 27B 上的 4096-token aligned exact cache hit（3 次交替 A/B vs
     `9b0b05b`）：`prompt_ms` 中位 1.395 → 0.762 ms（-45.4%），wall 2.336 → 1.817 ms
     （-22.2%），tokens 一致。
+  - mixed-representation clone 已实现，见 26。
   - 限制：`PagedRadixCache` 的 token-hash probe/take/insert 尚未接入 serving；partial
     tail 仍复制，GDN recurrent state 仍按 state 复制；pool 仍预分配所以峰值 VRAM 未降；
     paged prefill 已补齐 row/head 配对并接近 contiguous，但长 prefix 追加后缀的 hit 时间
@@ -128,7 +129,7 @@ executor 没有 live / deferred 工作且有 parked entry 时，在原队列上�
 - **尚未实现/待接线（不要在未改动代码时重复测旧基线）**：外部缓存 adapter、GDN recurrent state 跨 session
   复用设计；paged
   fused grouped split kernel、GQA head grouping、fused split+gate、mixed paged/contiguous
-  batch、mixed-representation clone；`kv_tier` 量化
+  batch；`kv_tier` 量化
   （fp16/int4）、`approx_reuse` / M3 go/no-go。`prefix_index: radix` 和 grouped multi-row prefill writer 见 26 的跳过理由。
 - **下一步集成约定（config / Redis 等外部组件）**：继续用 `kv-cache-config.v1` 开关、
   默认关闭，先接入配置与外部组件适配层并保持默认 behavior 与 B 路径不变；每次启用前先

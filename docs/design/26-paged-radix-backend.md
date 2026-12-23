@@ -68,7 +68,7 @@ Status: analysis
    `attention_paged_split_batch`，后者支持 GQA head grouping 与 fused shallow split。
    - paged 状态迁移：`attention_kv_gather_paged()` 提供 paged→contiguous 行 gather；
    `attention_paged_kv_copy()` 提供带 `start_position` 的直接 paged→paged copy；
-   `clone_state` 支持 both-paged 或 both-contiguous，paged clone 对同 pool 相同
+   `clone_state` 支持 paged 与 contiguous 的四种组合，paged clone 对同 pool 相同
    block_tokens 的 identity prefix 跳过复制，剩余 suffix 在无 physical block 冲突时走
    直接 copy kernel，冲突时回退 suffix gather+append staging；`offload_state`/
    `reload_state` 支持 paged 主 state，按 host block table 做逐 logical block 的 pinned
@@ -950,6 +950,24 @@ GDN recurrent state 跨 session 复用设计仍在 OPEN；默认 backend 不变�
   逐字节一致。保留单处 dispatch：`paged_offset` 仅在 paged 且 `batch == 1` 时赋值，
   同时约束直写和 workspace 复用；将 27B 每步一次的 geometry 计算提前供两处共用。
 
+## 验证结果（2026-12-23，mixed-representation clone）
+
+- `DeviceModel::clone_state` 按 source 和 destination 各自的 binding 分派。destination
+  由 caller 预先创建；需要 paged 时先绑定 pool 和可覆盖 source 的 block table。
+  paged → contiguous 直接 gather 到目标 K/V，contiguous → paged 直接 append 到目标
+  pool，只复制 `[0, length)`。不经 host image，不分配中转 KV，空序列不发 kernel。
+- 两轮遍历分别用于准备和复制：先验证 dense source 所有 attention 层的维度、容量和
+  buffer 大小，或为 dense destination 预留空间，再在同一个 `DeferSync` 下提交所有
+  gather 或 append。和同格式 clone 一样，失败时 caller 丢弃 destination，不承诺回滚
+  已分配的 buffer。GDN、MTP draft KV、last hidden 与 counters 沿用原复制逻辑。
+  `PagedDeviceModel` 的同 pool full-block 共享、snapshot restore 限制和默认 backend 不变。
+- H800 PCIe GPU 1、27B Q4_0：`models.cuda_real_model` 在非连续 block table、11 行
+  KV（含 partial tail）上做 paged → contiguous → paged round trip，先比较 MTP 再比较
+  主模型 decode，与原 state 的 logits 逐位相同。另覆盖空序列、缺失 dense KV、短 table
+  被拒后扩容重试、paged destination 不重复分配 dense KV。
+- 5 项定向 ctest 通过。`server_parity.py --prompt-tokens 512` 在两个 backend 上均通过，
+  验证原有同格式 serving 路径；跨格式复制由上面的 CUDA 模型测试直接覆盖。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -1013,7 +1031,7 @@ GDN recurrent state 跨 session 复用设计仍在 OPEN；默认 backend 不变�
   clone_state 通过 `scheduler::BlockManager` 共享 full blocks（partial tail 新分配并复制）。
   `PagedRadixCache` 的 probe/take/insert 不接管 serving（理由见上）；server admission BlockManager 与 wrapper
   manager 的合并、scheduler `BlockTable`/reclaim 对接仍未实现。mixed paged/contiguous
-  batch 与 mixed-representation clone 尚未实现。`update_paged_kv_table` 保持 prefix
+  batch 尚未实现。`update_paged_kv_table` 保持 prefix
   mapping 不变并增删 tail；后续 serving 需要与 scheduler `BlockTable`/reclaim 对接及
   可能的异步增量上传、pool 生命周期约束。MTP draft KV 仍是 per-sequence contiguous，
   后续如需完全 paged MTP 需要扩展 pool/table/budget。共享 full blocks 逻辑上不可变；

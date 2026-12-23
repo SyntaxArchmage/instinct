@@ -844,20 +844,51 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
     CHECK(device_model.save_state(contiguous_state, &contiguous_snapshot));
     CHECK(!device_model.restore_state(&paged_state, contiguous_snapshot));
     auto contiguous_clone = device_model.new_state();
-    CHECK(!device_model.clone_state(paged_state, &contiguous_clone));
+    CHECK(device_model.clone_state(paged_state, &contiguous_clone));
+    CHECK(!contiguous_clone.paged);
+    CHECK(contiguous_clone.length == paged_state.length);
+    CHECK(contiguous_clone.mtp_length == paged_state.mtp_length);
 
     auto clone_pool =
-        DevicePagedKvPool::allocate(device_model.config(), 4, 4, &error);
+        DevicePagedKvPool::allocate(device_model.config(), 4, 8, &error);
     if (!clone_pool) throw std::runtime_error("clone paged pool: " + error);
+    auto round_trip = device_model.new_state();
+    CHECK(device_model.bind_paged_kv(&round_trip, &*clone_pool, {6}));
+    auto empty_clone = device_model.new_state();
+    CHECK(device_model.clone_state(round_trip, &empty_clone));
+    CHECK(empty_clone.length == 0 && !empty_clone.paged);
+    CHECK(device_model.clone_state(empty_clone, &round_trip));
+    CHECK(round_trip.length == 0 && round_trip.paged);
+    auto missing_kv = device_model.new_state();
+    missing_kv.length = 1;
+    CHECK(!device_model.clone_state(missing_kv, &round_trip));
+    CHECK(!device_model.clone_state(contiguous_clone, &round_trip));
+    CHECK(round_trip.length == 0 && !round_trip.failed);
+    CHECK(device_model.update_paged_kv_table(&round_trip, {6, 4, 7, 5}));
+    CHECK(device_model.clone_state(contiguous_clone, &round_trip));
+    CHECK(round_trip.length == paged_state.length);
+    CHECK(round_trip.mtp_length == paged_state.mtp_length);
+    for (const auto& layer : round_trip.layers) {
+        CHECK(layer.attention.k.size() == 0 && layer.attention.v.size() == 0);
+    }
     auto clone_destination = device_model.new_state();
     CHECK(device_model.bind_paged_kv(&clone_destination, &*clone_pool,
                                      {0, 2, 1, 3}));
     CHECK(device_model.clone_state(paged_state, &clone_destination));
+    DeviceModelState* clones[] = {&clone_destination, &contiguous_clone,
+                                  &round_trip};
     std::vector<float> source_next(static_cast<std::size_t>(vocab));
     std::vector<float> clone_next(static_cast<std::size_t>(vocab));
+    CHECK(device_model.mtp_decode(7, &paged_state, source_next.data(), &error));
+    for (auto* clone : clones) {
+        CHECK(device_model.mtp_decode(7, clone, clone_next.data(), &error));
+        CHECK(source_next == clone_next);
+    }
     CHECK(device_model.decode(7, &paged_state, source_next.data(), &error));
-    CHECK(device_model.decode(7, &clone_destination, clone_next.data(), &error));
-    CHECK(source_next == clone_next);
+    for (auto* clone : clones) {
+        CHECK(device_model.decode(7, clone, clone_next.data(), &error));
+        CHECK(source_next == clone_next);
+    }
 
     DeviceHostImage paged_image;
     CHECK(device_model.offload_state(paged_state, &paged_image));

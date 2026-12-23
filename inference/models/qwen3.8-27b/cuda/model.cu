@@ -58,6 +58,50 @@ bool valid_paged_blocks(const std::vector<int>& blocks, int pool_blocks) {
     return true;
 }
 
+bool clone_mixed_kv(const DeviceModelState& source,
+                    DeviceModelState& destination) {
+    const bool gather = source.paged.has_value();
+    const auto& paged = gather ? *source.paged : *destination.paged;
+    const int kv_dim = paged.pool->kv_dim;
+    for (std::size_t layer = 0; layer < source.layers.size(); ++layer) {
+        if (!paged.pool->has_layer(layer)) continue;
+        if (gather) {
+            auto& dense = destination.layers[layer].attention;
+            if (!dense.reserve(source.length, kv_dim, 0)) return false;
+        } else {
+            const auto& dense = source.layers[layer].attention;
+            const std::size_t bytes =
+                static_cast<std::size_t>(source.length) * kv_dim * sizeof(float);
+            if (dense.kv_dim != kv_dim || dense.capacity < source.length ||
+                dense.k.size() < bytes || dense.v.size() < bytes) {
+                return false;
+            }
+        }
+    }
+    kc::DeferSync defer;
+    kc::Status status = kc::Status::Ok;
+    for (std::size_t layer = 0; layer < source.layers.size(); ++layer) {
+        if (!paged.pool->has_layer(layer)) continue;
+        if (gather) {
+            auto& dense = destination.layers[layer].attention;
+            status = kc::attention_kv_gather_paged(
+                paged.pool->k(layer), paged.pool->v(layer), paged.table(),
+                paged.pool->block_tokens, 0, source.length, kv_dim,
+                static_cast<float*>(dense.k.data()),
+                static_cast<float*>(dense.v.data()));
+        } else {
+            const auto& dense = source.layers[layer].attention;
+            status = kc::attention_kv_append_paged(
+                static_cast<const float*>(dense.k.data()),
+                static_cast<const float*>(dense.v.data()), paged.pool->k(layer),
+                paged.pool->v(layer), paged.table(), paged.pool->block_tokens,
+                0, source.length, kv_dim);
+        }
+        if (status != kc::Status::Ok) break;
+    }
+    return defer.finish(status) == kc::Status::Ok;
+}
+
 // Direct per-block paged pool <-> pinned host image transfer (no dense device
 // staging): one copy per logical block per K/V; `async` skips the stream sync.
 bool paged_kv_to_host(const Config& config, const DevicePagedState& source,
@@ -651,20 +695,23 @@ bool DeviceModel::restore_state(DeviceModelState* state,
 bool DeviceModel::clone_state(const DeviceModelState& source,
                               DeviceModelState* destination) const {
     if (destination == nullptr || source.failed || destination->failed ||
-        source.paged.has_value() != destination->paged.has_value() ||
         source.layers.size() != layers_.size() ||
         destination->layers.size() != layers_.size() || source.length < 0) {
         return false;
     }
-    const bool paged = source.paged.has_value();
-    if (paged) {
-        const DevicePagedState& src = *source.paged;
-        const DevicePagedState& dst = *destination->paged;
-        if (!paged_pool_geometry(config_, src.pool) ||
-            !paged_pool_geometry(config_, dst.pool) ||
-            !src.covers(source.length, 0) || !dst.covers(source.length, 0)) {
-            return false;
-        }
+    const auto valid_binding = [&](const auto& binding) {
+        return !binding || (paged_pool_geometry(config_, binding->pool) &&
+                            binding->covers(source.length, 0));
+    };
+    if (!valid_binding(source.paged) || !valid_binding(destination->paged)) {
+        return false;
+    }
+    const bool src_paged = source.paged.has_value();
+    const bool dst_paged = destination->paged.has_value();
+    const bool copy_dense_kv = !src_paged && !dst_paged;
+    if (src_paged != dst_paged && source.length > 0 &&
+        !clone_mixed_kv(source, *destination)) {
+        return false;
     }
     const auto copy_layer = [&](const DeviceLayerState& from, DeviceLayerState* to,
                                 int copy_length) {
@@ -694,14 +741,14 @@ bool DeviceModel::clone_state(const DeviceModelState& source,
     };
     for (std::size_t layer = 0; layer < source.layers.size(); ++layer) {
         if (!copy_layer(source.layers[layer], &destination->layers[layer],
-                        source.length)) {
+                        copy_dense_kv ? source.length : 0)) {
             return false;
         }
     }
     if (!copy_layer(source.mtp, &destination->mtp, source.mtp_length)) {
         return false;
     }
-    if (paged && source.length > 0) {
+    if (src_paged && dst_paged && source.length > 0) {
         const auto shape = paged_pool_geometry(config_, source.paged->pool);
         if (!shape) return false;
         const DevicePagedState& src = *source.paged;
