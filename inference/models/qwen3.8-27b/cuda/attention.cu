@@ -114,23 +114,28 @@ kc::Status attention_qk_norm_rope_serial(
     return status;
 }
 
-// Plain sigmoid gate epilogue with the q8 decode / f16 prefill activation
-// handoff into attention_out; mirrors attention_core's non-fused tail.
+// Sigmoid gate epilogue with the q8 decode / f16 prefill activation handoff
+// into attention_out; mirrors attention_core's tail. `folded` means the split
+// combine already applied the gate and filled the q8 workspace (decode, handle
+// `folded_generation`) or the f16 tile (prefill), so only the handle is
+// stamped.
 kc::Status attention_gate_epilogue(DeviceAttentionWorkspace* workspace,
                                    float* attn, const float* qg,
                                    const AttentionGeometry& dims, int seq,
                                    kc::Q4Activation* attn_activation,
-                                   kc::F16Activation* attn_tile,
-                                   bool decode_batch = false) {
+                                   kc::F16Activation* attn_tile, bool folded,
+                                   std::uint64_t folded_generation) {
     const int rows = seq * dims.heads;
     const int gate_stride = 2 * dims.key_length;
-    if (attn_activation != nullptr && (seq == 1 || decode_batch) &&
+    if (attn_activation != nullptr && seq == 1 &&
         kc::sigmoid_mul_strided_q8_supported(rows, dims.key_length,
                                              gate_stride)) {
-        std::uint64_t generation = 0;
-        const kc::Status status = kc::sigmoid_mul_strided_q8(
-            attn, qg + dims.key_length, rows, dims.key_length, gate_stride,
-            attn, &generation);
+        std::uint64_t generation = folded_generation;
+        const kc::Status status =
+            folded ? kc::Status::Ok
+                   : kc::sigmoid_mul_strided_q8(
+                         attn, qg + dims.key_length, rows, dims.key_length,
+                         gate_stride, attn, &generation);
         if (status == kc::Status::Ok) {
             attn_activation->seq = seq;
             attn_activation->in_dim = dims.q_dim;
@@ -142,9 +147,11 @@ kc::Status attention_gate_epilogue(DeviceAttentionWorkspace* workspace,
         kc::sigmoid_mul_strided_f16_supported(rows, dims.key_length,
                                               gate_stride)) {
         void* tile_data = workspace->tile.data();
-        const kc::Status status = kc::sigmoid_mul_strided_f16(
-            attn, qg + dims.key_length, rows, dims.key_length, gate_stride,
-            attn, tile_data);
+        const kc::Status status =
+            folded ? kc::Status::Ok
+                   : kc::sigmoid_mul_strided_f16(
+                         attn, qg + dims.key_length, rows, dims.key_length,
+                         gate_stride, attn, tile_data);
         if (status == kc::Status::Ok) {
             attn_tile->seq = seq;
             attn_tile->in_dim = dims.q_dim;
@@ -152,6 +159,9 @@ kc::Status attention_gate_epilogue(DeviceAttentionWorkspace* workspace,
         }
         return status;
     }
+    // A folded gate always lands in one of the handle branches above; gating
+    // again here would apply it twice.
+    if (folded) return kc::Status::Error;
     return kc::sigmoid_mul_strided(attn, qg + dims.key_length, rows,
                                    dims.key_length, gate_stride, attn);
 }
@@ -1002,19 +1012,28 @@ kc::Status full_attention_block_paged(
             k_new, v_new, pool->k(layer), pool->v(layer), block_table,
             pool->block_tokens, past, seq, dims.kv_dim);
     }
+    const int rows = seq * dims.heads;
     const int gate_stride = 2 * dims.key_length;
     const bool fused_prefill_gate =
         seq == kPrefillTile && prefill_splits > 0 &&
         prefill_partials != nullptr &&
-        kc::sigmoid_mul_strided_f16_supported(seq * dims.heads,
-                                              dims.key_length, gate_stride);
+        kc::sigmoid_mul_strided_f16_supported(rows, dims.key_length,
+                                              gate_stride);
+    // Split decode folds the gate and the q8 fill into the combine.
+    const bool fused_decode_q8 =
+        split_decode && kc::sigmoid_mul_strided_q8_supported(
+                            rows, dims.key_length, gate_stride);
+    std::uint64_t decode_q8_generation = 0;
     void* tile_data = attn_workspace->tile.data();
     if (status == kc::Status::Ok) {
         status = split_decode
                      ? kc::attention_paged_split(
                            q, pool->k(layer), pool->v(layer), block_table,
                            pool->block_tokens, total, dims.heads, dims.kv_heads,
-                           dims.key_length, splits, split_partials, attn)
+                           dims.key_length, splits, split_partials, attn,
+                           fused_decode_q8 ? qg + dims.key_length : nullptr,
+                           gate_stride,
+                           fused_decode_q8 ? &decode_q8_generation : nullptr)
                  : prefill_splits > 0
                      ? kc::attention_paged_prefill_split(
                            q, pool->k(layer), pool->v(layer), block_table,
@@ -1032,15 +1051,9 @@ kc::Status full_attention_block_paged(
     kc::Q4Activation attn_activation{};
     kc::F16Activation attn_tile{};
     if (status == kc::Status::Ok) {
-        if (fused_prefill_gate) {
-            attn_tile.seq = seq;
-            attn_tile.in_dim = dims.q_dim;
-            attn_tile.data = tile_data;
-        } else {
-            status = attention_gate_epilogue(attn_workspace, attn, qg, dims,
-                                             seq, &attn_activation,
-                                             &attn_tile);
-        }
+        status = attention_gate_epilogue(
+            attn_workspace, attn, qg, dims, seq, &attn_activation, &attn_tile,
+            fused_decode_q8 || fused_prefill_gate, decode_q8_generation);
     }
     if (status == kc::Status::Ok) {
         status = attention_out(config, weights, attn, seq, x, out,

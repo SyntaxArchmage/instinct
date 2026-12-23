@@ -595,6 +595,21 @@ void expect_contiguous_split_exact(
     instinct::test::expect_close(actual, expected, name, 0.0f, 0.0f);
 }
 
+// Host copy of the first `values` q8 workspace entries and their block scales.
+void download_q8_workspace(std::size_t values, std::vector<std::int8_t>* q8,
+                           std::vector<float>* scales) {
+    q8->resize(values);
+    scales->resize(values / instinct::kernel::cuda::kQ8BlockValues);
+    instinct::test::check_cuda(
+        cudaMemcpy(q8->data(), instinct::kernel::cuda::q8_workspace.values,
+                   values * sizeof(std::int8_t), cudaMemcpyDeviceToHost),
+        "copy q8 workspace values");
+    instinct::test::check_cuda(
+        cudaMemcpy(scales->data(), instinct::kernel::cuda::q8_workspace.scales,
+                   scales->size() * sizeof(float), cudaMemcpyDeviceToHost),
+        "copy q8 workspace scales");
+}
+
 void expect_contiguous_split_q8_exact(
     const float* q_device, const std::vector<float>& q,
     const std::vector<float>& k_logical, const std::vector<float>& v_logical,
@@ -635,31 +650,27 @@ void expect_contiguous_split_q8_exact(
     CHECK(generation != 0);
     std::vector<float> expected_out(q.size());
     CHECK(cout.download(expected_out.data(), q_bytes));
-    const std::size_t q8_values = static_cast<std::size_t>(heads) * head_dim;
-    const std::size_t q8_scales =
-        q8_values / instinct::kernel::cuda::kQ8BlockValues;
-    std::vector<std::int8_t> expected_q8(q8_values);
-    std::vector<float> expected_scales(q8_scales);
-    instinct::test::check_cuda(
-        cudaMemcpy(expected_q8.data(),
-                   instinct::kernel::cuda::q8_workspace.values,
-                   q8_values * sizeof(std::int8_t), cudaMemcpyDeviceToHost),
-        "copy contiguous split q8 values");
-    instinct::test::check_cuda(
-        cudaMemcpy(expected_scales.data(),
-                   instinct::kernel::cuda::q8_workspace.scales,
-                   q8_scales * sizeof(float), cudaMemcpyDeviceToHost),
-        "copy contiguous split q8 scales");
+    std::vector<std::int8_t> expected_q8;
+    std::vector<float> expected_scales;
+    download_q8_workspace(static_cast<std::size_t>(heads) * head_dim,
+                          &expected_q8, &expected_scales);
     CHECK(actual_out == expected_out);
     CHECK(actual_q8 == expected_q8);
     CHECK(actual_scales == expected_scales);
     (void)name;
 }
 
+// How run_split_case checks its output: tolerance parity with the unsplit
+// contiguous kernel, bitwise with the contiguous split, or (gated) bitwise
+// out/q8 values/scales with contiguous split + sigmoid_mul_strided_q8.
+enum class SplitCheck { Parity, Exact, Gated };
+
 void run_split_case(int kv_len, int heads, int kv_heads, int head_dim,
                     int block_tokens, int splits,
                     const std::vector<int>& table, int seed, const char* name,
-                    bool exact_split = false, bool fused_shallow = false) {
+                    SplitCheck check = SplitCheck::Parity,
+                    bool fused_shallow = false) {
+    const bool gated = check == SplitCheck::Gated;
     const std::size_t row = static_cast<std::size_t>(kv_heads) * head_dim;
     const std::vector<float> q =
         instinct::test::pattern(static_cast<std::size_t>(heads) * head_dim, 5,
@@ -703,6 +714,18 @@ void run_split_case(int kv_len, int heads, int kv_heads, int head_dim,
     if (fused_shallow) {
         CHECK(dpartials.upload(partial_sentinel.data(), partials_bytes));
     }
+    const int gate_stride = gated ? 2 * head_dim : 0;
+    const std::vector<float> gate =
+        gated ? instinct::test::pattern(
+                    static_cast<std::size_t>(heads) * gate_stride, 9, seed + 3,
+                    29)
+              : std::vector<float>{};
+    DeviceBuffer dgate;
+    if (gated) {
+        CHECK(dgate.allocate(gate.size() * sizeof(float)));
+        CHECK(dgate.upload(gate.data(), gate.size() * sizeof(float)));
+    }
+    std::uint64_t generation = 0;
     CHECK(instinct::kernel::cuda::attention_paged_split(
               static_cast<const float*>(dq.data()),
               static_cast<const float*>(dk.data()),
@@ -710,7 +733,9 @@ void run_split_case(int kv_len, int heads, int kv_heads, int head_dim,
               static_cast<const int*>(dtable.data()), block_tokens, kv_len,
               heads, kv_heads, head_dim, splits,
               static_cast<float*>(dpartials.data()),
-              static_cast<float*>(dout.data())) == Status::Ok);
+              static_cast<float*>(dout.data()),
+              gated ? static_cast<const float*>(dgate.data()) : nullptr,
+              gate_stride, gated ? &generation : nullptr) == Status::Ok);
     if (fused_shallow) {
         std::vector<float> partials_after(partials_values);
         CHECK(dpartials.download(partials_after.data(), partials_bytes));
@@ -718,7 +743,16 @@ void run_split_case(int kv_len, int heads, int kv_heads, int head_dim,
     }
     std::vector<float> actual(q.size());
     CHECK(dout.download(actual.data(), q_bytes));
-    if (exact_split) {
+    if (gated) {
+        CHECK(generation != 0);
+        std::vector<std::int8_t> actual_q8;
+        std::vector<float> actual_scales;
+        download_q8_workspace(q.size(), &actual_q8, &actual_scales);
+        expect_contiguous_split_q8_exact(
+            static_cast<const float*>(dq.data()), q, k, v, gate, gate_stride,
+            kv_len, heads, kv_heads, head_dim, splits, actual, actual_q8,
+            actual_scales, name);
+    } else if (check == SplitCheck::Exact) {
         expect_contiguous_split_exact(
             static_cast<const float*>(dq.data()), q, k, v, kv_len, heads,
             kv_heads, head_dim, splits, actual, name);
@@ -939,39 +973,20 @@ void check_paged_split_batch() {
                   out_ptrs.data(), gated ? gate_ptrs.data() : nullptr,
                   gate_stride, gated ? &generation : nullptr) == Status::Ok);
         if (gated) CHECK(generation != 0);
+        const std::size_t per_sequence_values =
+            static_cast<std::size_t>(heads) * head_dim;
         std::vector<std::int8_t> paged_q8;
         std::vector<float> paged_scales;
         if (gated) {
-            const std::size_t per_sequence_values =
-                static_cast<std::size_t>(heads) * head_dim;
-            const std::size_t per_sequence_scales =
-                per_sequence_values / instinct::kernel::cuda::kQ8BlockValues;
-            const std::size_t total_values =
-                static_cast<std::size_t>(batch) * per_sequence_values;
-            const std::size_t total_scales =
-                static_cast<std::size_t>(batch) * per_sequence_scales;
-            paged_q8.resize(total_values);
-            paged_scales.resize(total_scales);
-            instinct::test::check_cuda(
-                cudaMemcpy(paged_q8.data(),
-                           instinct::kernel::cuda::q8_workspace.values,
-                           total_values * sizeof(std::int8_t),
-                           cudaMemcpyDeviceToHost),
-                "copy paged split q8 values");
-            instinct::test::check_cuda(
-                cudaMemcpy(paged_scales.data(),
-                           instinct::kernel::cuda::q8_workspace.scales,
-                           total_scales * sizeof(float),
-                           cudaMemcpyDeviceToHost),
-                "copy paged split q8 scales");
+            download_q8_workspace(
+                static_cast<std::size_t>(batch) * per_sequence_values,
+                &paged_q8, &paged_scales);
         }
         for (int i = 0; i < batch; ++i) {
             const std::size_t slot = static_cast<std::size_t>(i);
             std::vector<float> actual(qs[slot].size());
             CHECK(out_bufs[slot].download(actual.data(), q_bytes));
             if (gated) {
-                const std::size_t per_sequence_values =
-                    static_cast<std::size_t>(heads) * head_dim;
                 const std::size_t per_sequence_scales =
                     per_sequence_values /
                     instinct::kernel::cuda::kQ8BlockValues;
@@ -1074,7 +1089,8 @@ void check_paged_split() {
     run_split_case(10, 8, 2, 64, 4, 16, {5, 1, 7}, 102,
                    "paged split more splits than keys");
     run_split_case(31, 8, 2, 64, 4, 8, {3, 1, 0, 2, 4, 5, 6, 7}, 103,
-                   "paged split shallow exact fused", true, true);
+                   "paged split shallow exact fused", SplitCheck::Exact,
+                   /*fused_shallow=*/true);
     std::vector<int> long_table;
     for (int block = 0; block < 33; ++block) {
         long_table.push_back((block * 5 + 3) % 64);
@@ -1084,15 +1100,21 @@ void check_paged_split() {
     run_split_case(37, 24, 4, 256, 4, 32, {4, 2, 6, 1, 0, 3, 5, 7, 8, 9}, 105,
                    "paged split 27B head shape");
     run_split_case(37, 8, 2, 128, 4, 32, {4, 2, 6, 1, 0, 3, 5, 7, 8, 9}, 106,
-                   "paged split exact shallow", true);
+                   "paged split exact shallow", SplitCheck::Exact);
     run_split_case(129, 8, 2, 64, 4, 64, long_table, 107,
-                   "paged split exact deep", true);
+                   "paged split exact deep", SplitCheck::Exact);
     run_split_case(129, 24, 4, 256, 4, 64, long_table, 108,
-                   "paged split exact deep 27B shape", true);
+                   "paged split exact deep 27B shape", SplitCheck::Exact);
     run_split_case(129, 24, 4, 256, 4, 128, long_table, 109,
-                   "paged split exact triple deep 27B shape", true);
+                   "paged split exact triple deep 27B shape",
+                   SplitCheck::Exact);
     run_split_case(129, 16, 4, 256, 4, 128, long_table, 110,
-                   "paged split exact pair deep", true);
+                   "paged split exact pair deep", SplitCheck::Exact);
+    run_split_case(31, 8, 2, 64, 4, 8, {3, 1, 0, 2, 4, 5, 6, 7}, 111,
+                   "paged split gated shallow fused", SplitCheck::Gated,
+                   /*fused_shallow=*/true);
+    run_split_case(129, 24, 4, 256, 4, 64, long_table, 112,
+                   "paged split gated deep 27B shape", SplitCheck::Gated);
 
     std::vector<int> prefill_table;
     for (int block = 0; block < 80; ++block) {
@@ -1143,6 +1165,13 @@ void check_paged_split() {
     CHECK(instinct::kernel::cuda::attention_paged_split(
               qp, kpp, vpp + 1, tp, 4, 1, 4, 2, 64, 4, pp, op) ==
           Status::Unsupported);
+    std::uint64_t split_generation = 0;
+    CHECK(instinct::kernel::cuda::attention_paged_split(
+              qp, kpp, vpp, tp, 4, 1, 4, 2, 64, 4, pp, op, qp, 128,
+              nullptr) == Status::Error);
+    CHECK(instinct::kernel::cuda::attention_paged_split(
+              qp, kpp, vpp, tp, 4, 1, 4, 2, 64, 4, pp, op, nullptr, 0,
+              &split_generation) == Status::Error);
     CHECK(instinct::kernel::cuda::attention_paged_prefill_split(
               nullptr, kpp, vpp, tp, 4, 1, 1, 4, 2, 64, 1, pp, op) ==
           Status::Error);

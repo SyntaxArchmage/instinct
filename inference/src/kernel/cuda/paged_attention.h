@@ -39,11 +39,15 @@ Status attention_paged(const float* q, const float* k_pool, const float* v_pool,
 // aligned (device allocations are; misaligned pools return Unsupported).
 // head_dim follows the same multiple-of-32/at-most-256 bound as
 // attention_paged. Synchronous.
+// Optional gated q8 epilogue, as attention_paged_split_batch's: `gate` (head
+// 0's gate row) and `generation` must be supplied together.
 Status attention_paged_split(const float* q, const float* k_pool,
                              const float* v_pool, const int* block_table,
                              int block_tokens, int kv_len, int heads,
                              int kv_heads, int head_dim, int splits,
-                             float* partials, float* out);
+                             float* partials, float* out,
+                             const float* gate = nullptr, int gate_stride = 0,
+                             std::uint64_t* generation = nullptr);
 
 // Grouped paged split-KV decode: q/block_tables/partials/out/kv_len/splits
 // index one sequence each, all sharing one layer's k_pool/v_pool slab and

@@ -83,7 +83,8 @@
     （2048-prompt hit 后 decode64 `predicted_ms` -4.3%）；paged split decode 已加 GQA
     head grouping（4096-prompt hit 后 decode64 -2.3%，2048 depth 经 occupancy gate
     保持中立）；split decode 的 gate/q8 epilogue 已融合进 combine（条件与 contiguous
-    batch 一致），shallow ungrouped split+combine 已融合为单 kernel（prompt512 decode64
+    batch 一致；serial 采样 decode 也已接线，prompt512 decode128 `predicted_ms`
+    -0.17%），shallow ungrouped split+combine 已融合为单 kernel（prompt512 decode64
     `predicted_ms` -1.0%），split decode 的 paged KV key walk 已加 per-warp cp.async
     double-buffer staging（prompt512 decode64 -7.2%、prompt200 -6.1%、prompt1024
     -1.9%），deep split gated q8 epilogue 已支持任意 split 数（prompt1024/4096

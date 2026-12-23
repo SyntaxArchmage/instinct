@@ -821,6 +821,49 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   `paged_load_span` 改为转调 `paged_load_span_ptr`（会改动其他寄存器紧张 kernel 的
   地址计算）；与 contiguous `load_span_ptr` / DeepWalk 共享（会改默认 `attention.cu`）。
 
+## 验证结果（2026-12-23，serial paged split decode 的 gate/q8 epilogue 融合）
+
+- 起因：采样（temperature > 0）的单请求 decode 走 `Session::step` →
+  `PagedDeviceModel::decode` 的 serial 路径（greedy 走 `decode_batch_argmax`，不经这里）。
+  `full_attention_block_paged` 的 split decode 仍是 ungated `attention_paged_split` 后再
+  单独 launch `sigmoid_mul_strided_q8`；contiguous serial `attention_core` 早已经
+  `attention_split_q8` 融合（`fused_decode_q8`），paged batch 路径也已融合。
+- 改动：`attention_paged_split` 增加可选 `gate`/`gate_stride`/`generation`（与 batch
+  API 同契约：gate 与 generation 必须成对给出，否则 Error），直接转发
+  `attention_paged_split_batch` 的 gated path（shallow fused kernel 或 split + combine，
+  任意 split 数）。`full_attention_block_paged` 在 split decode 且
+  `sigmoid_mul_strided_q8_supported` 时传入 gate，成功后设置 `attn_activation` handle
+  并跳过 `attention_gate_epilogue`。combine fold 与 `q8_store_block` 不变，结果与
+  ungated split + `sigmoid_mul_strided_q8` 逐位相同。
+- 正确性：`kernel.cuda_paged_attention` 新增 single-sequence gated split exact parity
+  （shallow fused 31 keys / 8 splits；27B shape 129 keys / 64 splits：out、q8 values、
+  scales 与 contiguous `attention_split` + `sigmoid_mul_strided_q8` 逐位相等）与
+  gate/generation 不成对时返回 Error 的检查；`models.cuda_real_model` 新增 depth 1026
+  serial decode（64-split，deep combine）bitwise parity，原有 depth 97/257 serial
+  decode 也走 fused path 并逐位通过；完整 ctest 58/58 通过；paged
+  `server_parity.py --prompt-tokens 512` 通过。
+- 性能（与 `644a991` 对比，paged config，cold 512-token prompt，temperature 0.8 /
+  seed 7 / n=1 / EOS 关闭，GPU 0 上交替 A/B，tokens 一致）：
+  - decode64，3 次：`predicted_ms` 中位 771.44 → 771.23 ms（-0.03%，3/3 配对
+    candidate 更快）；
+  - decode128，5 次：1560.65 → 1557.93 ms（-0.17%，5/5 配对 candidate 更快，配对
+    平均 -3.1 ms / -0.20%）；
+  - `nsys`（decode64 单次）：1008 次 `sigmoid_mul_strided_q8_kernel`（16 层 × 63 步）
+    launch 消失（-2.25 ms），fused split+combine kernel 平均 28.54 → 29.10 µs
+    （+0.57 ms），GPU 净省约 1.7 ms / 64 token（约 -26 µs/token，约 0.2%），与端到端
+    一致。默认 contiguous 路径未改。
+- `/simplify`：采纳——`attention_gate_epilogue` 接收 `folded`/`folded_generation`，
+  统一 stamp handle，paged tail 收成一次调用（fused prefill tile 也走它；`folded` 却
+  未命中 handle 分支时返回 Error，避免重复 gate）；删除未使用的 `decode_batch` 参数、
+  hoist `rows`；测试改用 `SplitCheck` enum 取代 `exact_split`/`gated` 两个 bool（消除
+  gated 下无效的 exact 组合），hoist `per_sequence_values`，给 serial token 命名。上面的
+  A/B 在 simplify 之前测量；simplify 只改 host 侧分派，launch 序列不变，最终代码重跑了
+  完整 ctest 58/58 与 paged `server_parity.py --prompt-tokens 512`。跳过——改为独立的
+  `attention_paged_split_q8` 入口（reviewer 意见冲突：paged header 的 batch/prefill
+  split 都用可选参数，contiguous `attention_split_q8` 才是例外）；`attention_core` 改用
+  同一 helper（默认路径）；`download_q8_workspace` 移入共享 fixture 并替换其他测试的
+  q8 拷贝、为 gate upload 加 helper（超出本 diff，且全文件都是显式 allocate/upload）。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -840,13 +883,13 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     split-KV decode 已有 GQA grouping 与 occupancy gate、split combine 并行化，以及
     per-warp shared tile 的 cp.async K/V staging（decode split 与 fused shallow
     split 双缓冲，prompt512 decode64 `predicted_ms` -7.2%；row-at-a-time kernel
-    三级，short suffix hit -28%~-50%，见下文 2026-12-23 validation）；paired prefill
-    tile walk 已改为 contiguous 同款 two-key ping-pong register double buffer（见下文
+    三级，short suffix hit -28%~-50%，见上文 2026-12-23 validation）；paired prefill
+    tile walk 已改为 contiguous 同款 two-key ping-pong register double buffer（见上文
     2026-12-23 validation，prefill split kernel 101 → 81.7 ms，仍比 contiguous 的
-    67.8 ms 慢，原因是 128-register cap 下 28-32 B spill）；per-warp cp.async staging
+    67.8 ms 慢；spill 不在热循环内，剩余差距主要来自跨 block 重定位的 predicated
+    指令与 block table 依赖）；per-warp cp.async staging
     不适合 prefill tile walk（block 内 8 个 warp 读同一批 K/V，私有 stage 会 8 倍
     重复拷贝并绕过 L1），已考虑并跳过；row walk 已改为每步两个 key 成对归约；
-    split decode 的 L1 `.ca` cp.async 变体未测；
   - shallow grouped paged decode（`attention_paged_batch` / `attention_paged_kernel`
     `q_len=1`）的 shared-KV q-head grouping：已考虑并跳过。该路径只在 decode depth
     < `kDecodeSplitMinKeys`（32 keys）时使用，每个 warp 最多走 31 个 key，grouping
@@ -858,13 +901,30 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     batch 仍是 split+combine 两 kernel，但 gated q8 epilogue 已支持任意 split 数
     （> 8 用 32-warp combine；contiguous batch twin 仍保留 <= 8 cap，默认路径未动，
     数值逐位相同）；prefill split 的 gate/f16 与 split decode 的 gate/q8 epilogue
-    均已融合；`attention_core_batch_paged` 的 deep decode 已改为 grouped
-    split/combine 各一次 launch（结果同 contiguous bitwise）；公开 writer API 也还
-    没有 grouped multi-row prefill 形态；
+    均已融合（batch 与 serial `full_attention_block_paged` 都已接线，serial 见上文
+    2026-12-23 validation）；`attention_core_batch_paged` 的 deep decode 已改为 grouped
+    split/combine 各一次 launch（结果同 contiguous bitwise）；
   - next-key double-buffer prefetch 第一次在 paged prefill paired kernel 尝试时
     （每 key 拷贝 next→current）实测 2048/chunk128 +2.2%、4096/chunk512 +1.0% 回退；
-    改为 contiguous 的 two-key ping-pong 后转为收益（见下文 2026-12-23 validation）；
+    改为 contiguous 的 two-key ping-pong 后转为收益（见上文 2026-12-23 validation）；
     interior/predicate-free 快路径已完成。
+  - 仍待做的 lossless 候选：(1) prefill walk 的 block 边界——按 block 内剩余 key 数跑
+    无边界检查的 pair loop、边界 pair 单独处理，并提前一个 block 读 block table（先用
+    ncu stall 分布确认）；(2) row walk 把 q load 移到 cp.async stage prologue 之后；
+    (3) `k_new`/`v_new` staging → pool 的写入融合（见下条）；(4) split decode
+    cp.async 的 L1 `.ca` 变体；(5) fused grouped split kernel 与 split scratch 的
+    prompt-end 预热；(6) gated combine 在 `chain_wait()` 之后立刻把 gate 读进寄存器
+    （现在 `paged_combine_final` 在 combine barrier 之后才读 gate，每次 combine 尾部多等
+    一次 global load；最多收回 serial gate/q8 融合里 fused combine 的 +0.57 ms / 64
+    token，需对比 Gated true/false 的 ptxas 寄存器数）。
+  - 已考虑并跳过：grouped multi-row prefill writer（interleave driver 逐条执行 prefill
+    chunk，multi-prefill group 也一次一个 chunk，没有 caller）；`PagedDeviceModel`
+    block table 的异步增量上传（capacity 已预留，增长时只同步上传新增 block id，每
+    128 token 一次 4 B H2D，可忽略）；contiguous batch q8 的 <= 8 split cap 与和
+    contiguous `attention.cu` 共享 walk helper（都会改默认路径）；
+    `attention_core_batch_paged` 在 batch 含 shallow row（context < 32 keys）时整批
+    回退 ungated + f32 `sigmoid_mul_strided`（gated q8 需要每个 row 都填 q8；只在含
+    极短 context 的 batch 出现，收益可忽略）。
 - `DevicePagedKvPool` 与 paged serial `DeviceModel::forward`/`decode`、homogeneous paged
   grouped decode、paged MTP/speculative/snapshot、clone/offload/reload 与
   `update_paged_kv_table` 已接线；`PagedDeviceModel` wrapper 已接入 server，且

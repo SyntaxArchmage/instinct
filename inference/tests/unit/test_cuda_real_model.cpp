@@ -690,8 +690,10 @@ void check_paged_contiguous_parity(
     CHECK(contiguous_id == paged_id);
 
     // Depth 1025 batch decode takes the 64-split rung and exercises the gated
-    // q8 combine for deeper splits; its logits must match contiguous bitwise.
-    // The nine blocks are the ids left free in deep_pool above.
+    // q8 combine for deeper splits, then serial decode at depth 1026 takes the
+    // same rung through the single-sequence gated split; both must match
+    // contiguous bitwise. The nine blocks are the ids left free in deep_pool
+    // above.
     auto cdeep = device_model.new_state();
     auto pdeep = device_model.new_state();
     CHECK(device_model.bind_paged_kv(
@@ -711,9 +713,15 @@ void check_paged_contiguous_parity(
     CHECK(device_model.decode_batch(deep_token, 1, pdeep_states, &scratch,
                                     paged_logits.data(), &error));
     CHECK(contiguous_logits == paged_logits);
+    const std::int32_t deep_serial_token = 43;
+    CHECK(device_model.decode(deep_serial_token, &cdeep,
+                              contiguous_logits.data(), &error));
+    CHECK(device_model.decode(deep_serial_token, &pdeep, paged_logits.data(),
+                              &error));
+    CHECK(contiguous_logits == paged_logits);
     std::printf("real CUDA paged parity: bitwise with contiguous "
                 "(short serial, split prefill, split serial/batch decode, "
-                "deep gated split batch decode)\n");
+                "deep gated split batch/serial decode)\n");
 }
 
 void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device_model,

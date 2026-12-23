@@ -1697,16 +1697,19 @@ Status attention_paged_split(const float* q, const float* k_pool,
                              const float* v_pool, const int* block_table,
                              int block_tokens, int kv_len, int heads,
                              int kv_heads, int head_dim, int splits,
-                             float* partials, float* out) {
+                             float* partials, float* out, const float* gate,
+                             int gate_stride, std::uint64_t* generation) {
     const float* qs[1] = {q};
     const int* tables[1] = {block_table};
     float* partial_arrays[1] = {partials};
     float* outs[1] = {out};
     const int kv_lens[1] = {kv_len};
     const int split_counts[1] = {splits};
-    return attention_paged_split_batch(qs, k_pool, v_pool, tables, kv_lens,
-                                       split_counts, block_tokens, 1, heads,
-                                       kv_heads, head_dim, partial_arrays, outs);
+    const float* gates[1] = {gate};
+    return attention_paged_split_batch(
+        qs, k_pool, v_pool, tables, kv_lens, split_counts, block_tokens, 1,
+        heads, kv_heads, head_dim, partial_arrays, outs,
+        gate != nullptr ? gates : nullptr, gate_stride, generation);
 }
 
 Status attention_paged_split_batch(

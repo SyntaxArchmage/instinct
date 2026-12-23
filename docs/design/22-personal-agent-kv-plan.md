@@ -56,7 +56,8 @@ Status: analysis
   split combine（2048 depth decode -4.3%）；grouped paged split/combine batch 把
   多序列 deep decode 改为每层一次 split+combine（4 并发 decode wall -2.05%、
   predicted_ms 峰值 -11.7%）；prefill split 的 gate/f16 tile 与 split decode 的
-  gate/q8 epilogue 均已融合进 combine（条件与 contiguous batch 一致，结果逐位一致）；
+  gate/q8 epilogue 均已融合进 combine（条件与 contiguous batch 一致，结果逐位一致；
+  serial 采样 decode 也已接线，prompt512 decode128 -0.17%）；
   shallow ungrouped split+combine 已融合为 per-(seq,head) 单 kernel（prompt512
   decode64 `predicted_ms` -1.0%）；split decode 已加 per-warp cp.async K/V staging
   （prompt512/200/1024 decode64 `predicted_ms` -7.2%/-6.1%/-1.9%），gated q8 epilogue
@@ -75,9 +76,9 @@ Status: analysis
   因共享下降；MTP draft KV 仍是 per-sequence contiguous。
 - **尚未实现/未验证**：`kv_tier` 量化阶梯（fp16/int4）、`approx_reuse` 及 M3 go/no-go、
   `idle_prefetch`/`async_offload`；serving 侧 `PagedRadixCache` probe/take/insert
-  泛化前缀索引、GDN recurrent state 跨 session 复用；paged 侧 shallow split kernel
-  与 combine 的单 kernel fusion、mixed paged/contiguous batch、
-  mixed-representation clone、grouped multi-row prefill。
+  泛化前缀索引、GDN recurrent state 跨 session 复用；paged 侧 mixed paged/contiguous
+  batch、mixed-representation clone（grouped multi-row prefill writer 无 caller，已跳过，
+  见 docs/26 OPEN）。
 - **后续集成约定（配置 / Redis 等外部组件）**：新组件必须继续以
   `kv-cache-config.v1` 开关默认关闭接入，不得改变默认 `contiguous_snapshot` 路径；先跑
   对应 feature-on parity（`server_parity.py`、`offload_parity.py`、`persist_parity.py`、
