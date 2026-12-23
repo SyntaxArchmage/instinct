@@ -645,6 +645,9 @@ void check_paged_contiguous_parity(
     CHECK(device_model.decode(13, &c96a, contiguous_logits.data(), &error));
     CHECK(device_model.decode(13, &p96a, paged_logits.data(), &error));
     CHECK(contiguous_logits == paged_logits);
+    const auto& short_workspace = p96a.paged->attention_workspace.attention;
+    CHECK(short_workspace.prefill_partials.size() == 0);
+    CHECK(short_workspace.split_partials.size() > 0);
 
     // Chunked 256-token prefill hits the prefill split rung on its second
     // chunk; serial and grouped decode at depth 257 hit the decode split rung.
@@ -697,6 +700,10 @@ void check_paged_contiguous_parity(
     CHECK(contiguous_id == paged_id);
     CHECK(paged_scratch.attention_k.size() == 0);
     CHECK(paged_scratch.attention_v.size() == 0);
+    CHECK(paged_scratch.attention_workspace.qg.size() == 0);
+    CHECK(paged_scratch.attention_workspace.split_partials.size() == 0);
+    CHECK(paged_scratch.gdn_workspace.qkv.size() == 0);
+    CHECK(paged_scratch.mlp_workspace.up.size() == 0);
 
     // Depth 1025 batch decode takes the 64-split rung and exercises the gated
     // q8 combine for deeper splits, then serial decode at depth 1026 takes the
@@ -719,15 +726,22 @@ void check_paged_contiguous_parity(
     const std::int32_t deep_token[1] = {42};
     CHECK(device_model.decode_batch(deep_token, 1, cdeep_states, &scratch,
                                     contiguous_logits.data(), &error));
-    CHECK(device_model.decode_batch(deep_token, 1, pdeep_states, &scratch,
+    const auto& deep_workspace = pdeep.paged->attention_workspace.attention;
+    const auto* prefill_partials = deep_workspace.prefill_partials.data();
+    CHECK(prefill_partials != nullptr);
+    CHECK(device_model.decode_batch(deep_token, 1, pdeep_states, &paged_scratch,
                                     paged_logits.data(), &error));
     CHECK(contiguous_logits == paged_logits);
+    CHECK(deep_workspace.prefill_partials.data() == prefill_partials);
+    CHECK(paged_scratch.attention_workspace.split_partials.size() == 0);
     const std::int32_t deep_serial_token = 43;
     CHECK(device_model.decode(deep_serial_token, &cdeep,
                               contiguous_logits.data(), &error));
     CHECK(device_model.decode(deep_serial_token, &pdeep, paged_logits.data(),
                               &error));
     CHECK(contiguous_logits == paged_logits);
+    CHECK(deep_workspace.prefill_partials.data() == prefill_partials);
+    CHECK(deep_workspace.split_partials.size() == 0);
     std::printf("real CUDA paged parity: bitwise with contiguous "
                 "(short serial, split prefill, split serial/batch decode, "
                 "deep gated split batch/serial decode)\n");

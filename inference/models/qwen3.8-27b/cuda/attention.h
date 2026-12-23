@@ -92,6 +92,7 @@ struct DeviceAttentionWorkspace {
     runtime::cuda::DeviceBuffer prefill_partials;
 
     bool reserve(int seq, int hidden, int q_dim);
+    bool can_reuse_prefill_for_decode(const AttentionGeometry& dims) const;
 };
 
 // Paged full-attention workspace: the shared attention scratch plus the

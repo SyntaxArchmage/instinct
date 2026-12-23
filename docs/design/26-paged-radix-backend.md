@@ -63,10 +63,9 @@ Status: analysis
    `paged_attention_range` 与 contiguous split 的 `ceil(kv_len / splits)` 分块，
    partials layout 与 `attention_split_scratch` 等大）已接入
    `full_attention_block_paged` 的 `seq == 1 && total >= kDecodeSplitMinKeys` 路径，
-   复用 `DeviceAttentionWorkspace::split_partials` 的最宽 rung 预留（首次 paged deep
-   decode 时按最宽 rung 预留，model `forward` 的 prompt-end 预热仍只覆盖 contiguous
-   state）。grouped paged decode 仍走 unsplit `attention_paged_batch`，GQA head
-   grouping/prefetch 尚未实现。
+   单请求优先复用已能容纳最宽 rung 的 `prefill_partials`，否则仍按最宽 rung 预留
+   `split_partials`。grouped paged decode 按深度走 `attention_paged_batch` 或
+   `attention_paged_split_batch`，后者支持 GQA head grouping 与 fused shallow split。
    - paged 状态迁移：`attention_kv_gather_paged()` 提供 paged→contiguous 行 gather；
    `attention_paged_kv_copy()` 提供带 `start_position` 的直接 paged→paged copy；
    `clone_state` 支持 both-paged 或 both-contiguous，paged clone 对同 pool 相同
@@ -128,9 +127,9 @@ reload 与动态 block table 更新。本轮新增 `PagedDeviceModel` wrapper �
 配置通过，session replay paged 配置（含 `host_offload`/checkpoint 组合）通过。
 `PagedDeviceModel` 的 block 生命周期已改为复用 `scheduler::BlockManager`，clone_state
 对 full blocks 零拷贝 retain 共享，仅在非 block 对齐时分配 fresh tail block 并复制
-partial tail；`PagedRadixCache` 的 token-hash probe/take/insert 接入、GDN recurrent
-state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fused split
-优化仍在 OPEN；默认行为不变。
+partial tail；`PagedRadixCache` 的 token-hash probe/take/insert 不接管 serving。
+单请求 paged decode 已启用 paired-key dispatch、KV 直写和 prefill workspace 复用；
+GDN recurrent state 跨 session 复用设计仍在 OPEN；默认 backend 不变。
 
 ## 验证结果（2026-12-22）
 
@@ -916,6 +915,41 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   `server_parity.py --prompt-tokens 512` 及 `offload_parity.py --paged --async-offload
   --idle-prefetch` 通过。
 
+## 验证结果（2026-12-23，单请求 paged decode 复用 prefill workspace）
+
+- `DeviceModel::load` 默认请求 `CUDA_MODULE_LOADING=EAGER`。不为 fused kernel 额外
+  launch，也不在 prompt-end 给每个 session 预留 split scratch：greedy server 走
+  `decode_batch_argmax(1)`，原本使用 driver 的 `DeviceBatchState`，不会用到 serial
+  `forward` 预留的 buffer。此前直接预留的 smoke 回退见上文。
+- 单请求 paged batch 在进入 layer loop 前选择 workspace，serial 与 batch 均以
+  `can_reuse_prefill_for_decode` 检查容量。prefill 与 decode 串行使用同一 stream，
+  partials 不跨调用存活。够用就复用 session 的 `prefill_partials`，单请求 batch
+  也复用该 session 的 attention、GDN 和 MLP workspace（不是跨 session 共享 recurrent
+  state）。不为 decode 扩容 `prefill_partials`，容量不足时按原路径分配。GDN、MLP 的
+  `reserve` 保持 grow-only；成功跑过 split prefill 的 session 已能容纳至少一行。
+  多请求与 contiguous backend 保持原路径。
+- 27B 每个命中的冷 workspace 少申请 `24 × 128 × (256 + 2) × 4 = 3,170,304` B
+  （3.02 MiB）的 split scratch，greedy 还跳过 batch attention / GDN / MLP 各 5 / 8 / 3
+  个 buffer 分配。已分配的 batch scratch 不释放；这不是每次请求都能累加的显存节省。
+- 未保留另一版：允许单请求 shallow fused kernel 传空 partials。512 prompt 的 greedy
+  生成 2 tokens，`predicted_ms` 中位 12.098 → 12.351，生成 64 tokens 689.060 →
+  688.980。没有稳定提速，且对 deep split 无效，保留原 kernel API 与校验。
+- 只复用 attention 的版本，512 / 4096 prompt 的首次 greedy decode 在 6 组配对里都略慢，
+  `predicted_ms` 中位分别 +0.096 / +0.020 ms。因 GDN 与 MLP 也有空闲的同形 workspace，
+  改为一起复用，避免在首次 decode 时申请另一组 buffer。
+- 最终版与 `74ac581` 在 H800 PCIe GPU 1、Qwen3.8-27B Q4_0、chunk 128、cache off
+  下做 3 次交替 A/B，每次重启 server，greedy tokens 均相同。512 / 4096 prompt 生成
+  2 tokens（首 token 来自 prefill，只有一步 decode），`predicted_ms` 中位分别为
+  12.286 → 12.094 / 12.151 → 12.118，`prompt_ms + predicted_ms` 中位分别为
+  158.330 → 154.628 / 1414.467 → 1417.232。生成 64 tokens 的 `predicted_ms` 中位
+  691.688 → 691.745 / 710.249 → 709.698。按减少重复分配保留，不主张稳定的延迟收益。
+- 7 项 CUDA 定向测试、paged `server_parity.py --prompt-tokens 512` 和
+  `offload_parity.py --paged --async-offload --idle-prefetch` 通过。`models.cuda_real_model`
+  覆盖无 prefill scratch 的回退、单请求 argmax、deep split 复用及 contiguous logits
+  bitwise parity。`/simplify` 后复测该项通过，server `.text` 与 `.nv_fatbin` 和测量版
+  逐字节一致。保留单处 dispatch：`paged_offset` 仅在 paged 且 `batch == 1` 时赋值，
+  同时约束直写和 workspace 复用；将 27B 每步一次的 geometry 计算提前供两处共用。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -960,7 +994,8 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     （每 key 拷贝 next→current）实测 2048/chunk128 +2.2%、4096/chunk512 +1.0% 回退；
     改为 contiguous 的 two-key ping-pong 后转为收益（见上文 2026-12-23 validation）；
     interior/predicate-free 快路径已完成。
-  - 仍待做的 lossless 候选：fused grouped split kernel 与 split scratch 的 prompt-end 预热。
+  - 2026-12-23 盘点的 6 项 lossless 候选已评估，prompt-end 预热以复用 prefill
+    workspace 替代，见上文验证。
   - 明确不做（2026-12-23 盘点）：用 `PagedRadixCache` 接管 serving 的前缀 hit 路径（不加 switch，default 不变）。理由：radix 命中只在 128 对齐的边界；同一个 2000-token 共享前缀上，它的上界是 `prefix_checkpoint_tokens=128` 的 1920 对齐点（steady prompt_ms 87.1 ms），而 `shared_prefix_snapshot` 在精确边界 2000 命中（41.5 ms），radix 被支配。GDN 状态不能回退，hit 边界仍需要 GDN 快照；KV 共享已由 checkpoint/snapshot 的 clone 路径覆盖（代码结构推断，未单独测量）。
   - 明确不做（已考虑并跳过）：prefill walk 的 block 边界 pair loop（warp stall 采样中 branch resolving
     5.5%，kernel 占 prefill 12.6%（81.7 / 646 ms），同口径上限约 0.7% 端到端，ncu 评估后不

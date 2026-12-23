@@ -52,6 +52,15 @@ std::size_t split_scratch_bytes(const AttentionGeometry& dims, int sequences) {
            static_cast<std::size_t>(sequences) * sizeof(float);
 }
 
+float* paged_decode_partials(DeviceAttentionWorkspace& workspace,
+                             const AttentionGeometry& dims, int sequences) {
+    if (sequences == 1 && workspace.can_reuse_prefill_for_decode(dims)) {
+        return static_cast<float*>(workspace.prefill_partials.data());
+    }
+    const std::size_t bytes = split_scratch_bytes(dims, sequences);
+    if (!workspace.split_partials.reserve(bytes)) return nullptr;
+    return static_cast<float*>(workspace.split_partials.data());
+}
 
 // q/k RMS norm for `rows` tokens: qg is [rows, heads, 2*head_dim], k rows are
 // [rows, kv_heads, head_dim] and are normalized in place, and q_out receives
@@ -321,6 +330,11 @@ bool DeviceAttentionState::reserve(int total, int kv_dim, int past) {
     capacity = next_capacity;
     this->kv_dim = kv_dim;
     return true;
+}
+
+bool DeviceAttentionWorkspace::can_reuse_prefill_for_decode(
+    const AttentionGeometry& dims) const {
+    return prefill_partials.size() >= split_scratch_bytes(dims, 1);
 }
 
 bool DeviceAttentionWorkspace::reserve(int seq, int hidden, int q_dim) {
@@ -810,16 +824,14 @@ kc::Status attention_core_batch_paged(
         rope_positions.value[index] = positions[index];
     }
     std::size_t split_stride = 0;
+    float* partials = nullptr;
     if (split_sequences > 0) {
         split_stride =
             kc::attention_split_scratch(dims.heads, kMaxDecodeSplits,
                                         dims.key_length);
-        if (!workspace->split_partials.reserve(
-                split_scratch_bytes(dims, split_sequences))) {
-            return kc::Status::Error;
-        }
+        partials = paged_decode_partials(*workspace, dims, split_sequences);
+        if (partials == nullptr) return kc::Status::Error;
     }
-    float* partials = static_cast<float*>(workspace->split_partials.data());
 
     kc::DeferSync defer;
     kc::Status status = attention_qk_norm_rope_rows_serial(
@@ -992,12 +1004,8 @@ kc::Status full_attention_block_paged(
     const int splits = split_decode ? decode_splits(total) : 1;
     float* split_partials = nullptr;
     if (split_decode) {
-        if (!workspace->attention.split_partials.reserve(
-                split_scratch_bytes(dims, 1))) {
-            return kc::Status::Error;
-        }
-        split_partials = static_cast<float*>(
-            workspace->attention.split_partials.data());
+        split_partials = paged_decode_partials(workspace->attention, dims, 1);
+        if (split_partials == nullptr) return kc::Status::Error;
     }
     const auto kv = attention_kv_target(pool, layer, write_offset, seq,
                                         dims.kv_dim, workspace->k_new,

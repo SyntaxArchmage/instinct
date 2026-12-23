@@ -83,6 +83,18 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         }
     }
 
+    const auto attention_shape = attention_geometry(config_);
+    auto* attention_workspace = &scratch->attention_workspace;
+    auto* gdn_workspace = &scratch->gdn_workspace;
+    auto* mlp_workspace = &scratch->mlp_workspace;
+    if (paged_offset && attention_shape) {
+        auto& session = states[0]->paged->attention_workspace.attention;
+        if (session.can_reuse_prefill_for_decode(*attention_shape)) {
+            attention_workspace = &session;
+            gdn_workspace = &states[0]->gdn_workspace;
+            mlp_workspace = &states[0]->mlp_workspace;
+        }
+    }
     const std::size_t hidden_bytes =
         static_cast<std::size_t>(batch) * hidden * sizeof(float);
     const std::size_t token_bytes =
@@ -94,7 +106,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         !scratch->post_attn.reserve(hidden_bytes) ||
         !scratch->normed.reserve(hidden_bytes) ||
         !scratch->logits.reserve(logits_bytes) ||
-        !scratch->mlp_workspace.reserve(batch, hidden, ffn)) {
+        !mlp_workspace->reserve(batch, hidden, ffn)) {
         return fail(error, "cannot reserve batch buffers");
     }
     if (!scratch->tokens.upload(tokens, token_bytes)) {
@@ -122,7 +134,6 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         hidden_rows);
     if (status != kc::Status::Ok) return fail_batch("embedding lookup failed");
 
-    std::optional<AttentionGeometry> attention_shape;
     scratch->gdn_states.resize(static_cast<std::size_t>(batch));
     scratch->attention_states.resize(static_cast<std::size_t>(batch));
     scratch->pasts.resize(static_cast<std::size_t>(batch));
@@ -137,34 +148,28 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
     scratch->attention_group_calls = 0;
     for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
         if (layers_[layer].attention.has_value()) {
-            if (!attention_shape) {
-                attention_shape = attention_geometry(config_);
-                if (!attention_shape) {
-                    return fail_batch("invalid attention shape");
-                }
-            }
+            if (!attention_shape) return fail_batch("invalid attention shape");
             const AttentionGeometry& dims = *attention_shape;
             const auto kv = attention_kv_target(
                 paged_pool, static_cast<std::uint32_t>(layer), paged_offset,
                 batch, dims.kv_dim, scratch->attention_k, scratch->attention_v);
             if (!kv) return fail_batch("invalid attention KV target");
             status = attention_project(config_, *layers_[layer].attention,
-                                       hidden_rows, batch,
-                                       &scratch->attention_workspace, kv->keys,
-                                       kv->values);
+                                       hidden_rows, batch, attention_workspace,
+                                       kv->keys, kv->values);
             if (status != kc::Status::Ok) {
                 return fail_batch("attention project layer " +
                                   std::to_string(layer) + " failed");
             }
             const float* qg =
-                static_cast<const float*>(scratch->attention_workspace.qg.data());
+                static_cast<const float*>(attention_workspace->qg.data());
             kc::Q4Activation attn_activation;
             if (paged_pool != nullptr) {
                 status = attention_core_batch_paged(
                     config_, *layers_[layer].attention, rope_, qg, *kv,
                     paged_pool, static_cast<std::uint32_t>(layer),
                     paged_tables, scratch->pasts.data(), batch,
-                    &scratch->attention_workspace, &attn_activation);
+                    attention_workspace, &attn_activation);
             } else {
                 std::vector<DeviceAttentionState*>& attention_states =
                     scratch->attention_states;
@@ -175,15 +180,15 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
                 status = attention_core_batch(
                     config_, *layers_[layer].attention, rope_, qg, kv->keys,
                     kv->values, attention_states.data(), scratch->pasts.data(),
-                    batch, &scratch->attention_workspace, &attn_activation);
+                    batch, attention_workspace, &attn_activation);
             }
             if (status != kc::Status::Ok) {
                 return fail_batch("attention core layer " +
                                   std::to_string(layer) + " failed");
             }
             ++scratch->attention_group_calls;
-            float* attn_batch = static_cast<float*>(
-                scratch->attention_workspace.attn.data());
+            float* attn_batch =
+                static_cast<float*>(attention_workspace->attn.data());
             // wo is one group linear; rows are bitwise with per-sequence
             // calls, so the batch shares one weight read.
             status = attention_out(config_, *layers_[layer].attention, attn_batch,
@@ -199,7 +204,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
             // L2/RMS have no cross-sequence term and run once over the group
             // rows.
             status = gdn_project(config_, *layers_[layer].gdn, hidden_rows,
-                                 batch, &scratch->gdn_workspace);
+                                 batch, gdn_workspace);
             if (status != kc::Status::Ok) {
                 return fail_batch("gdn project layer " +
                                   std::to_string(layer) + " failed");
@@ -211,8 +216,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
             }
             kc::Q4Activation ssm_activation;
             status = gdn_core_batch(config_, *layers_[layer].gdn,
-                                    &scratch->gdn_workspace,
-                                    gdn_states.data(),
+                                    gdn_workspace, gdn_states.data(),
                                     scratch->pasts.data(), batch,
                                     &ssm_activation);
             if (status != kc::Status::Ok) {
@@ -220,8 +224,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
                                   std::to_string(layer) + " failed");
             }
             ++scratch->gdn_group_calls;
-            float* o_batch =
-                static_cast<float*>(scratch->gdn_workspace.o.data());
+            float* o_batch = static_cast<float*>(gdn_workspace->o.data());
             // ssm_out is one group linear; every row is bitwise with a
             // per-sequence call (the Q5_K decode path stays on the lane
             // kernel), so the whole batch shares one weight read.
@@ -235,7 +238,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
         // One weight pass serves the whole batch: the row-wise MLP is where
         // multi-session decode stops paying a full model read per sequence.
         status = swiglu_mlp_block(config_, layers_[layer].mlp, post_attn, batch,
-                                  &scratch->mlp_workspace, hidden_rows);
+                                  mlp_workspace, hidden_rows);
         if (status != kc::Status::Ok) {
             return fail_batch("mlp layer " + std::to_string(layer) + " failed");
         }
