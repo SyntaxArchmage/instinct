@@ -33,9 +33,11 @@
 | [24-kv-cache-backend-config-v2.md](24-kv-cache-backend-config-v2.md) | 取代 23：沿用 backend 与机制开关，去掉 owner 抽象（单用户，能复用就复用） | decided |
 | [25-kv-cache-feature-roadmap.md](25-kv-cache-feature-roadmap.md) | KV cache 机制路线：A 组与 SGLang 对等、B 组 personal agent 特化，全部以配置开关控制 | decided |
 | [26-paged-radix-backend.md](26-paged-radix-backend.md) | paged radix backend（A）：host 元数据、CUDA paged 算子、device pool、paged 模型状态、`PagedDeviceModel` server 接入与 clone full-block 零拷贝共享现状；radix probe/take/insert 与 GDN 复用 OPEN | analysis |
+| [27-kv-cache-feature-inventory.md](27-kv-cache-feature-inventory.md) | KV cache feature 盘点与 ready 判据：各 todo feature 的现状、无损与否，以及 regression 与 default 选型的判据 | analysis |
 
 ## Open questions
 
+- `prefix_index: radix` 是否保留显式 switch（见 27 OPEN）？
 - CUDA backend 的 allocator/stream、weight streaming 与 `DeferSync` stream ownership（见 08）？
 - CUDA kernel 模块的 q8 workspace ownership/生命周期，以及随 CUDA graph capture 的迁移（见 08）？
 - CUDA attention 的 prefill K/V 复用、decode 侧 GQA 剩余 K/V 重复的继续摊薄
