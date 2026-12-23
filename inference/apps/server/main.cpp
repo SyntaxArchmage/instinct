@@ -136,7 +136,8 @@ void usage() {
         "  --prefill-cache-entries N cached prompt entries (default 8; 0 disables)\n"
         "  --kv-cache-config FILE  kv-cache-config.v1 JSON (default: built-in). Accepted:\n"
         "                       shared_prefix_snapshot (default on), kv_tier host_offload\n"
-        "                       (cuda only, needs the prefill cache on), prefill_chunk\n"
+        "                       (cuda only, needs the prefill cache on), async_offload\n"
+        "                       (needs kv_tier host_offload), prefill_chunk\n"
         "                       (overrides --prefill-chunk), prefix_checkpoint_tokens\n"
         "                       (periodic prefix checkpoints, 0 disables), schedule_policy\n"
         "                       (fcfs|lpm), persist\n"
@@ -1366,6 +1367,7 @@ struct ExecutorOptions {
     bool pending_dedup = false;
     bool semantic_pin = false;
     std::uint32_t prefix_checkpoint_tokens = 0;
+    bool async_offload = instinct::runtime::KvCacheConfig{}.async_offload;
 };
 
 template <typename ModelT>
@@ -1377,6 +1379,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     PrefillCache<ModelT> cache(options.cache_max_tokens,
                                options.cache_max_entries);
     cache.set_shared_prefix_snapshot(options.shared_prefix_snapshot);
+    cache.set_async_offload(options.async_offload);
     cache.set_host_budget(options.host_cache_tokens);
     if (options.schedule_lpm) {
         queue->set_ranker([&cache](const QueuedTask& task) -> std::size_t {
@@ -2248,6 +2251,7 @@ struct ServeOptions {
     bool pending_dedup = false;
     bool semantic_pin = false;
     std::uint32_t prefix_checkpoint_tokens = 0;
+    bool async_offload = instinct::runtime::KvCacheConfig{}.async_offload;
 };
 
 template <typename ModelT>
@@ -2372,7 +2376,8 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
                                            options.persist_path, options.model_bytes,
                                            options.schedule_lpm, options.pending_dedup,
                                            options.semantic_pin,
-                                           options.prefix_checkpoint_tokens};
+                                           options.prefix_checkpoint_tokens,
+                                           options.async_offload};
     // One thread: the model is one stream, so a second executor would contend
     // for it rather than add capacity. The queue needs no throttle for that.
     std::thread executor([&queue, &model, executor_options, &stats,
@@ -2595,6 +2600,12 @@ int main(int argc, char** argv) {
                      "instinct-server: backend paged_radix needs --backend cuda\n");
         return 2;
     }
+    if (kv_cache_config.async_offload &&
+        kv_cache_config.kv_tier != instinct::runtime::KvTier::HostOffload) {
+        std::fprintf(stderr,
+                     "instinct-server: async_offload needs kv_tier host_offload\n");
+        return 2;
+    }
     if (kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload &&
         std::strcmp(backend, "cuda") != 0) {
         std::fprintf(stderr,
@@ -2646,7 +2657,8 @@ int main(int argc, char** argv) {
         kv_cache_config.schedule_policy == instinct::runtime::SchedulePolicy::Lpm,
         kv_cache_config.pending_dedup,
         kv_cache_config.semantic_pin,
-        kv_cache_config.prefix_checkpoint_tokens};
+        kv_cache_config.prefix_checkpoint_tokens,
+        kv_cache_config.async_offload};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;

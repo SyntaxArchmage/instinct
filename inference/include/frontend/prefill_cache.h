@@ -347,7 +347,7 @@ private:
             // An async offload may still be writing this image: wait before its
             // pinned buffers are freed. A failed sync is reported by the next
             // device operation.
-            (void)ModelT::sync_host_images();
+            if (async_offload_) (void)ModelT::sync_host_images();
             host_tokens_ -= length;
         } else {
             tokens_ -= length;

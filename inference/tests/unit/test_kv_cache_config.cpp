@@ -46,7 +46,7 @@ void check_full_file_is_parsed() {
         R"({"schema": "kv-cache-config.v1", "backend": "paged_radix",
             "kv_tier": "f32", "schedule_policy": "lpm", "prefill_chunk": 256, "prefix_checkpoint_tokens": 512,
             "shared_prefix_snapshot": true, "cache_generated_tokens": true,
-            "pending_dedup": true,
+            "async_offload": true, "pending_dedup": true,
             "semantic_pin": true, "persist": true,
             "persist_path": "/tmp/kv.bin"})");
     KvCacheConfig config;
@@ -57,6 +57,7 @@ void check_full_file_is_parsed() {
     CHECK(config.prefix_checkpoint_tokens == 512);
     CHECK(config.schedule_policy == instinct::runtime::SchedulePolicy::Lpm);
     CHECK(config.shared_prefix_snapshot && config.cache_generated_tokens &&
+          config.async_offload &&
           config.pending_dedup &&
           config.semantic_pin && config.persist);
     const std::string text = instinct::runtime::kv_cache_config_json(config);

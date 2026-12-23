@@ -143,6 +143,8 @@ bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
         } else if (name == "shared_prefix_snapshot") {
             ok = ok && read_bool(item, "shared_prefix_snapshot",
                                  &config.shared_prefix_snapshot, &message);
+        } else if (name == "async_offload") {
+            ok = ok && read_bool(item, "async_offload", &config.async_offload, &message);
         } else if (name == "pending_dedup") {
             ok = ok && read_bool(item, "pending_dedup", &config.pending_dedup, &message);
         } else if (name == "semantic_pin") {
@@ -183,6 +185,7 @@ std::string kv_cache_config_json(const KvCacheConfig& config) {
         << "  \"host_cache_tokens\": " << config.host_cache_tokens << ",\n"
         << "  \"cache_generated_tokens\": " << (config.cache_generated_tokens ? "true" : "false") << ",\n"
         << "  \"shared_prefix_snapshot\": " << (config.shared_prefix_snapshot ? "true" : "false") << ",\n"
+        << "  \"async_offload\": " << (config.async_offload ? "true" : "false") << ",\n"
         << "  \"pending_dedup\": " << (config.pending_dedup ? "true" : "false") << ",\n"
         << "  \"semantic_pin\": " << (config.semantic_pin ? "true" : "false") << ",\n"
         << "  \"persist_path\": \"" << json_escape(config.persist_path) << "\",\n"

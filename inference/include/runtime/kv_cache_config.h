@@ -29,6 +29,10 @@ struct KvCacheConfig {
     // Snapshot the prefix a request shares with a stored prompt, so later
     // sessions with the same system prompt or tools start from it. On by default.
     bool shared_prefix_snapshot = true;
+    // Demotions to the host tier only enqueue their device-to-host copies. The
+    // executor waits only when a parked entry is dropped or the cache is saved.
+    // Needs kv_tier host_offload to do anything.
+    bool async_offload = false;
     // After a request finishes, cache its prompt plus the tokens it generated,
     // so the next turn (which repeats them) starts from there.
     bool cache_generated_tokens = false;
