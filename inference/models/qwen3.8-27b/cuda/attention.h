@@ -103,6 +103,18 @@ struct DevicePagedAttentionWorkspace {
     runtime::cuda::DeviceBuffer v_new;
 };
 
+struct AttentionKvTarget {
+    float* keys;
+    float* values;
+    bool in_pool;
+};
+
+std::optional<AttentionKvTarget> attention_kv_target(
+    DevicePagedKvPool* pool, std::uint32_t layer,
+    std::optional<std::size_t> write_offset, int rows, int kv_dim,
+    runtime::cuda::DeviceBuffer& staged_keys,
+    runtime::cuda::DeviceBuffer& staged_values);
+
 // Reserves the decode split scratch at its widest rung for one sequence, once,
 // so the first decode step does not allocate it.
 bool reserve_decode_split_scratch(const Config& config,
@@ -193,7 +205,7 @@ instinct::kernel::cuda::Status attention_core_batch(
 // positions[i] + 1 entries and that pool->kv_dim/layer match the model.
 instinct::kernel::cuda::Status attention_core_batch_paged(
     const Config& config, const DeviceAttentionWeights& weights,
-    const DeviceRopeTables& rope, const float* qg, float* k, const float* v,
+    const DeviceRopeTables& rope, const float* qg, AttentionKvTarget kv,
     DevicePagedKvPool* pool, std::uint32_t layer,
     const int* const* block_tables, const int* positions, int batch,
     DeviceAttentionWorkspace* workspace,
@@ -234,5 +246,6 @@ instinct::kernel::cuda::Status full_attention_block_paged(
     const Config& config, const DeviceAttentionWeights& weights,
     const DeviceRopeTables& rope, const float* x, int seq, int past,
     DevicePagedKvPool* pool, std::uint32_t layer, const int* block_table,
-    DevicePagedAttentionWorkspace* workspace, float* out, int position = -1);
+    DevicePagedAttentionWorkspace* workspace, float* out, int position = -1,
+    std::optional<std::size_t> write_offset = std::nullopt);
 }  // namespace instinct::models::qwen38::cuda

@@ -95,6 +95,13 @@ struct DevicePagedState {
         return static_cast<const int*>(block_table.data());
     }
     int table_blocks() const { return static_cast<int>(blocks.size()); }
+    std::optional<std::size_t> decode_offset(int position) const {
+        if (position < 0 || !covers(position, 1)) return std::nullopt;
+        const int physical = blocks[position / pool->block_tokens];
+        if (physical < 0 || physical >= pool->blocks) return std::nullopt;
+        return (static_cast<std::size_t>(physical) * pool->block_tokens +
+                position % pool->block_tokens) * pool->kv_dim;
+    }
     // True when the bound pool/table can address `[0, length + seq)`.
     bool covers(int length, int seq) const {
         return pool != nullptr && table() != nullptr && table_blocks() > 0 &&

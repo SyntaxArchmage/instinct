@@ -588,6 +588,9 @@ void check_paged_contiguous_parity(
     auto contiguous = device_model.new_state();
     auto paged = device_model.new_state();
     CHECK(device_model.bind_paged_kv(&paged, &*pool, {0}));
+    CHECK(paged.paged->decode_offset(0) == 0);
+    CHECK(!paged.paged->decode_offset(-1));
+    CHECK(!paged.paged->decode_offset(128));
     std::vector<std::int32_t> prompt(8);
     for (int i = 0; i < 8; ++i) prompt[i] = 200256 + i;
     CHECK(device_model.forward(prompt.data(), 8, &contiguous,
@@ -615,6 +618,8 @@ void check_paged_contiguous_parity(
     auto p96b = device_model.new_state();
     CHECK(device_model.bind_paged_kv(&p96a, &*deep_pool, {8}));
     CHECK(device_model.bind_paged_kv(&p96b, &*deep_pool, {9}));
+    CHECK(p96b.paged->decode_offset(7) ==
+          static_cast<std::size_t>(9 * 128 + 7) * deep_pool->kv_dim);
     std::vector<std::int32_t> prompt96(96);
     for (int i = 0; i < 96; ++i) prompt96[i] = 7000 + i;
     CHECK(device_model.forward(prompt96.data(), 96, &c96a,
@@ -686,9 +691,12 @@ void check_paged_contiguous_parity(
     std::int32_t paged_id = -1;
     CHECK(device_model.decode_batch_argmax(&argmax_token, 1, contiguous_one,
                                            &scratch, &contiguous_id, &error));
-    CHECK(device_model.decode_batch_argmax(&argmax_token, 1, paged_one, &scratch,
-                                           &paged_id, &error));
+    DeviceBatchState paged_scratch;
+    CHECK(device_model.decode_batch_argmax(&argmax_token, 1, paged_one,
+                                           &paged_scratch, &paged_id, &error));
     CHECK(contiguous_id == paged_id);
+    CHECK(paged_scratch.attention_k.size() == 0);
+    CHECK(paged_scratch.attention_v.size() == 0);
 
     // Depth 1025 batch decode takes the 64-split rung and exercises the gated
     // q8 combine for deeper splits, then serial decode at depth 1026 takes the

@@ -14,7 +14,7 @@ Status: analysis
 |---|---|---|---|
 | `idle_prefetch` | 25 | 已实现，opt-in，default off；策略见 25，验证见 22 | 是 |
 | `async_offload` | 25 | 已实现，opt-in，default off；A/B 结论见 22 | 是 |
-| lossless perf 候选 | 26 | 单请求 paged split decode 自动分派已启用；原 6 项中 4 项实测不保留，2 项待测（见 26 OPEN） | 是 |
+| lossless perf 候选 | 26 | 单请求 paged split decode 自动分派与 KV pool 直写已启用；原 6 项中 4 项实测不保留，剩 prompt-end 预热（见 26 OPEN） | 是 |
 | mixed paged/contiguous batch | 22、25 尚未实现 | 未实现 | 是 |
 | mixed-representation clone | 22、25 尚未实现 | 未实现 | 是 |
 | GDN recurrent state 跨 session 复用 | 22、25、26 OPEN | 设计未做 | 是 |

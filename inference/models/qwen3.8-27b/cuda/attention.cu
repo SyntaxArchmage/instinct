@@ -751,14 +751,39 @@ kc::Status attention_core_batch(const Config& config,
     return defer.finish(status);
 }
 
+std::optional<AttentionKvTarget> attention_kv_target(
+    DevicePagedKvPool* pool, std::uint32_t layer,
+    std::optional<std::size_t> write_offset, int rows, int kv_dim,
+    runtime::cuda::DeviceBuffer& staged_keys,
+    runtime::cuda::DeviceBuffer& staged_values) {
+    if (rows <= 0 || kv_dim <= 0) return std::nullopt;
+    if (write_offset) {
+        if (rows != 1 || !pool || !pool->has_layer(layer) ||
+            pool->kv_dim != kv_dim || *write_offset % kv_dim != 0 ||
+            *write_offset >= pool->layer_bytes() / sizeof(float)) {
+            return std::nullopt;
+        }
+        return AttentionKvTarget{pool->k(layer) + *write_offset,
+                                 pool->v(layer) + *write_offset, true};
+    }
+    const std::size_t bytes =
+        static_cast<std::size_t>(rows) * kv_dim * sizeof(float);
+    if (!staged_keys.reserve(bytes) || !staged_values.reserve(bytes)) {
+        return std::nullopt;
+    }
+    return AttentionKvTarget{static_cast<float*>(staged_keys.data()),
+                             static_cast<float*>(staged_values.data()), false};
+}
+
 kc::Status attention_core_batch_paged(
     const Config& config, const DeviceAttentionWeights& weights,
-    const DeviceRopeTables& rope, const float* qg, float* k, const float* v,
+    const DeviceRopeTables& rope, const float* qg, AttentionKvTarget kv,
     DevicePagedKvPool* pool, std::uint32_t layer,
     const int* const* block_tables, const int* positions, int batch,
     DeviceAttentionWorkspace* workspace, kc::Q4Activation* attn_activation) {
     if (attn_activation != nullptr) *attn_activation = {};
-    if (qg == nullptr || k == nullptr || v == nullptr || pool == nullptr ||
+    if (qg == nullptr || kv.keys == nullptr || kv.values == nullptr ||
+        pool == nullptr || (kv.in_pool && batch != 1) ||
         block_tables == nullptr || positions == nullptr || workspace == nullptr ||
         batch <= 0 || batch > kc::kBatchKernelMax) {
         return kc::Status::Error;
@@ -798,10 +823,11 @@ kc::Status attention_core_batch_paged(
 
     kc::DeferSync defer;
     kc::Status status = attention_qk_norm_rope_rows_serial(
-        config, weights, rope, qg, k, q, dims, rot, rope_positions, batch);
-    if (status == kc::Status::Ok) {
+        config, weights, rope, qg, kv.keys, q, dims, rot, rope_positions,
+        batch);
+    if (status == kc::Status::Ok && !kv.in_pool) {
         status = kc::attention_kv_append_paged_batch(
-            k, v, pool->k(layer), pool->v(layer), block_tables,
+            kv.keys, kv.values, pool->k(layer), pool->v(layer), block_tables,
             pool->block_tokens, positions, batch, dims.kv_dim);
     }
     int grouped = 0;
@@ -950,7 +976,8 @@ kc::Status full_attention_block_paged(
     const Config& config, const DeviceAttentionWeights& weights,
     const DeviceRopeTables& rope, const float* x, int seq, int past,
     DevicePagedKvPool* pool, std::uint32_t layer, const int* block_table,
-    DevicePagedAttentionWorkspace* workspace, float* out, int position) {
+    DevicePagedAttentionWorkspace* workspace, float* out, int position,
+    std::optional<std::size_t> write_offset) {
     if (x == nullptr || out == nullptr || workspace == nullptr ||
         pool == nullptr || block_table == nullptr || seq <= 0 || past < 0) {
         return kc::Status::Error;
@@ -972,14 +999,10 @@ kc::Status full_attention_block_paged(
         split_partials = static_cast<float*>(
             workspace->attention.split_partials.data());
     }
-    const std::size_t kv_bytes =
-        static_cast<std::size_t>(seq) * dims.kv_dim * sizeof(float);
-    if (!workspace->k_new.reserve(kv_bytes) ||
-        !workspace->v_new.reserve(kv_bytes)) {
-        return kc::Status::Error;
-    }
-    float* k_new = static_cast<float*>(workspace->k_new.data());
-    float* v_new = static_cast<float*>(workspace->v_new.data());
+    const auto kv = attention_kv_target(pool, layer, write_offset, seq,
+                                        dims.kv_dim, workspace->k_new,
+                                        workspace->v_new);
+    if (!kv) return kc::Status::Error;
     DeviceAttentionWorkspace* attn_workspace = &workspace->attention;
     const int rope_base = position >= 0 ? position : past;
     float* prefill_partials = nullptr;
@@ -1000,16 +1023,16 @@ kc::Status full_attention_block_paged(
 
     kc::DeferSync defer;
     kc::Status status = attention_project(config, weights, x, seq, attn_workspace,
-                                          k_new, v_new);
+                                          kv->keys, kv->values);
     if (status != kc::Status::Ok) return defer.finish(status);
     float* q = static_cast<float*>(attn_workspace->q.data());
     float* attn = static_cast<float*>(attn_workspace->attn.data());
     const float* qg = static_cast<const float*>(attn_workspace->qg.data());
-    status = attention_qk_norm_rope_serial(config, weights, rope, qg, k_new, q,
-                                           dims, rot, rope_base, seq);
-    if (status == kc::Status::Ok) {
+    status = attention_qk_norm_rope_serial(
+        config, weights, rope, qg, kv->keys, q, dims, rot, rope_base, seq);
+    if (status == kc::Status::Ok && !kv->in_pool) {
         status = kc::attention_kv_append_paged(
-            k_new, v_new, pool->k(layer), pool->v(layer), block_table,
+            kv->keys, kv->values, pool->k(layer), pool->v(layer), block_table,
             pool->block_tokens, past, seq, dims.kv_dim);
     }
     const int rows = seq * dims.heads;

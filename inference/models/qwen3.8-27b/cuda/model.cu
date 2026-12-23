@@ -195,6 +195,7 @@ struct PagedLayerBinding {
     const int* block_table = nullptr;
     std::uint32_t layer = 0;
     DevicePagedAttentionWorkspace* workspace = nullptr;
+    std::optional<std::size_t> write_offset;
 };
 
 template <bool Paged>
@@ -212,7 +213,8 @@ kc::Status run_device_layer(const Config& config, const DeviceLayerWeights& weig
                      ? full_attention_block_paged(
                            config, *weights.attention, rope, x, seq, past,
                            paged->pool, paged->layer, paged->block_table,
-                           paged->workspace, scratch, position)
+                           paged->workspace, scratch, position,
+                           paged->write_offset)
                      : gdn_block(config, *weights.gdn, x, seq, past,
                                  &state->gdn, gdn_workspace, scratch);
     } else {
@@ -465,7 +467,13 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
             return fail(error, "paged state table does not cover the sequence");
         }
         binding = PagedLayerBinding{paged.pool, paged.table(), 0,
-                                    &paged.attention_workspace};
+                                    &paged.attention_workspace, std::nullopt};
+        if (seq == 1) {
+            binding->write_offset = paged.decode_offset(state->length);
+            if (!binding->write_offset) {
+                return fail(error, "invalid paged KV row");
+            }
+        }
     }
     const int hidden = static_cast<int>(config_.embedding_length);
     const int vocab = static_cast<int>(config_.vocab_size);

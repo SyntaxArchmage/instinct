@@ -44,9 +44,8 @@ Status: analysis
    校验与 `AttentionGeometry::kv_dim` 为每个 full-attention 层分配独立 K/V slab
    `[blocks, block_tokens, kv_dim]`，GDN 层无 slab；blocks 来自调用方 `KvBudget`。
    - `full_attention_block_paged`：单层 full-attention block 的 paged 路径，复用
-   `attention_project`/共享的 qk norm+RoPE 与 gate epilogue，通过 paged writer +
-   paged attention 完成 prefill/decode；serial deep decode 已走 split-KV 路径，grouped
-   paged decode 仍走 unsplit 路径，GQA head grouping 尚未实现。
+   `attention_project`/共享的 qk norm+RoPE 与 gate epilogue。单 token 直写 pool，
+   multi-token prefill 保留 staging + paged writer（实测见下文单请求直写验证）。
    - `DevicePagedState` / `DeviceModel::bind_paged_kv`：`DeviceModelState` 可按 model
    校验绑定共享 pool 与 device block table；`DeviceModel::forward`/`decode` 的串行路径
    在 full-attention 层走 paged block，GDN 层保留 per-sequence recurrent state；chunked
@@ -893,6 +892,30 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   （512-token prompt 的 64-token decode 692.427 → 692.422 ms）。4-warp prefill CTA
   在 2048 / 4096 prompt 的 `prompt_ms` 分别 -0.7% / +0.8%，不切换。
 
+## 验证结果（2026-12-23，单请求 paged decode 直写 KV pool）
+
+- `DevicePagedState::decode_offset` 从 host block table 解析当前 KV cursor 的物理位置，
+  每步只解析一次，返回值按 float 元素计，0 也是有效 offset。serial `seq == 1` 和
+  greedy `decode_batch_argmax(1)` / `decode_batch(1)` 都让 `attention_project` 直接写
+  pool 中该层的 K/V 行，K 的 norm + RoPE 原地执行。每步省掉 16 次 append launch，
+  不改读侧 kernel。多请求、multi-token prefill 和 contiguous backend 保留原路径。
+- H800 PCIe GPU 1、Qwen3.8-27B Q4_0、paged、chunk 128、cold prompt，基线 `9a6473b`。
+  `kv_cache_bench.py bench --workload decode --max-new-tokens 64`，3 次交替 A/B，
+  `/simplify` 后串行与 batch 共用 `AttentionKvTarget`，复测 greedy `predicted_ms` 中位：
+  512 tokens 691.512 → 690.248 ms，4096 tokens 710.335 → 709.014 ms，5/6 配对更快。
+  合并 helper 前分别为 691.121 → 689.665 ms、709.480 → 707.773 ms，6/6 配对更快。
+  合并前的 sampling（512 tokens、temperature 0.8、
+  seed 7、EOS 关闭、生成 128 tokens）5 次交替，1553.475 → 1552.508 ms，只有 2/5
+  配对更快，不主张稳定提速。所有 A/B tokens 相同。
+- 未保留 multi-token 直写：曾在写区间物理连续时跳过 staging，碎片化时回退。3 次交替
+  A/B 的 `prompt_ms` 中位，2048 tokens 636.792 → 636.658 ms，4096 tokens
+  1404.742 → 1407.109 ms；未见稳定收益，不引入跨 block 的分派和扫描。
+- `kernel.cuda_paged_attention`、`models.cuda_attention_block`、`models.cuda_real_attention`
+  和 `models.cuda_real_model` 通过，覆盖非零 physical block、跨页首行、offset 0、
+  单请求不分配 batch K/V staging 和 contiguous logits bitwise parity。paged
+  `server_parity.py --prompt-tokens 512` 及 `offload_parity.py --paged --async-offload
+  --idle-prefetch` 通过。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -937,8 +960,7 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     （每 key 拷贝 next→current）实测 2048/chunk128 +2.2%、4096/chunk512 +1.0% 回退；
     改为 contiguous 的 two-key ping-pong 后转为收益（见上文 2026-12-23 validation）；
     interior/predicate-free 快路径已完成。
-  - 仍待做的 lossless 候选：`k_new`/`v_new` staging → pool 的写入融合；fused grouped
-    split kernel 与 split scratch 的 prompt-end 预热。
+  - 仍待做的 lossless 候选：fused grouped split kernel 与 split scratch 的 prompt-end 预热。
   - 明确不做（2026-12-23 盘点）：用 `PagedRadixCache` 接管 serving 的前缀 hit 路径（不加 switch，default 不变）。理由：radix 命中只在 128 对齐的边界；同一个 2000-token 共享前缀上，它的上界是 `prefix_checkpoint_tokens=128` 的 1920 对齐点（steady prompt_ms 87.1 ms），而 `shared_prefix_snapshot` 在精确边界 2000 命中（41.5 ms），radix 被支配。GDN 状态不能回退，hit 边界仍需要 GDN 快照；KV 共享已由 checkpoint/snapshot 的 clone 路径覆盖（代码结构推断，未单独测量）。
   - 明确不做（已考虑并跳过）：prefill walk 的 block 边界 pair loop（warp stall 采样中 branch resolving
     5.5%，kernel 占 prefill 12.6%（81.7 / 646 ms），同口径上限约 0.7% 端到端，ncu 评估后不
@@ -962,8 +984,5 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   后续如需完全 paged MTP 需要扩展 pool/table/budget。共享 full blocks 逻辑上不可变；
   若未来对共享 state 调用 restore_state 回退到共享 prefix 内部后再 forward 写回，
   需要先拆分/COW，当前 serving 路径不使用这种回退写模式。
-- `full_attention_block_paged` 仍经 `k_new`/`v_new` staging 再 scatter，后续可融合进
-  projection/QK-norm 写入；paged prefill split 与 serial/grouped decode split 数值路径
-  已补齐，fused grouped split kernel 与 split scratch 的 prompt-end 预热策略待做。
 - “统一 backend 接口”落在 scheduler/serving 的哪一侧，避免 `PrefillCache` 与 paged
   backend 分叉。

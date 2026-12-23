@@ -1,6 +1,6 @@
 # HANDOFF — instinct personal KV cache / paged backend
 
-最后更新：2026-12-23，单请求 paged split decode 的测量基线为 `86bad1c`（main）。未 push，由开发者手动 push。
+最后更新：2026-12-23，单请求 paged KV 直写的测量基线为 `9a6473b`（main）。未 push，由开发者手动 push。
 
 本文件只是状态快照，每次覆盖。设计结论与 todo 的权威来源是 `docs/design/22`、`25`、`26`、`27`，这里只给指针。
 
@@ -19,12 +19,13 @@
 - `b1daf2a`：async 降级接入 `PrefillCache` 与 `Session::offload`。
 - `0014acd`：`async_offload` config key，默认 false，需要 `kv_tier: host_offload`。A/B 结论见 `docs/design/22`（kv_tier host_offload 段）。
 - `8a62037`：补齐 async server parity；新增 `idle_prefetch`（默认 false，需要 `kv_tier: host_offload`），executor 空闲 50 ms 后只用剩余容量预取一个 MRU 条目。全量 CUDA ctest 58/58，两个 backend 的强制 offload parity 通过。3 次交替 A/B：定向命中 `prompt_ms` 中位 5.5 → 0.7 ms，但 3 次 4×4 replay 共 21 次预取、0 命中，默认不开。
-- 单请求 paged split decode：`head_dim == 256` 的 8-split fused 和 triple-head split 自动走 paired-key kernel，多请求沿用原实现。验证见 `docs/design/26`，本地测量在 `/tmp/instinct-kv-opt/`。
+- `9a6473b`：单请求 paged split decode 的 8-split fused 和 triple-head split 在 `head_dim == 256` 时自动走 paired-key kernel。验证见 `docs/design/26`，本地测量在 `/tmp/instinct-kv-opt/`。
+- 单请求 paged decode 直写 KV pool：greedy 与 serial 均跳过 append，多请求与 multi-token prefill 不变。greedy 512 / 4096 prompt 的 decode64 各快约 0.2%，验证见 `docs/design/26`，本地测量在 `/tmp/instinct-direct-kv/`。
 
 ## 决策与待做
 
 - 不加未实现的 `prefix_index: radix` switch；保留 `backend: paged_radix`。grouped multi-row prefill writer 无 caller，接受跳过（见 26、27）。
-- 26 OPEN 的 lossless perf 剩余两项：KV 写入融合、prompt-end 预热；mixed batch、mixed clone 与 GDN 跨 session 复用仍未完成。
+- 26 OPEN 的 lossless perf 剩 prompt-end 预热；mixed batch、mixed clone 与 GDN 跨 session 复用仍未完成。
 - 外部缓存 v1 接口、格式和预算策略见 25，adapter 未实现。M3/M4 gate 见 22，尚未跑质量实验，不接入 serving。
 
 ## 已知限制
