@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace instinct::kernel::cuda {
 namespace {
@@ -65,9 +66,12 @@ __device__ __forceinline__ void paged_store_span(
     }
 }
 
-// Same two-row butterfly as attention.cu's warp_sum_pair; each row keeps
-// warp_sum's pairwise reduction tree, so pairing rows is bitwise with the
-// contiguous per-row path.
+// Same two-row butterfly as attention.cu's warp_sum_pair: two independent
+// warp sums (two rows of a prefill tile, two q-heads, or two keys of one row)
+// in six shuffles. Each value keeps warp_sum's pairwise reduction tree (the
+// first xor-16 add only swaps the operands of warp_sum's a[L] + a[L ^ 16], and
+// float addition commutes), so pairing is bitwise with two warp_sum calls; a
+// zero partner leaves the other value's sum unchanged.
 __device__ __forceinline__ void paged_warp_sum_pair(float& row0, float& row1) {
     const bool upper = (threadIdx.x & 16) != 0;
     const float keep = upper ? row1 : row0;
@@ -238,15 +242,21 @@ __device__ __forceinline__ void paged_prefill_init_tile(
 template <int Values>
 constexpr int kPagedStageTile = 2 * Values * 32;
 // Keys in flight per warp's private stage. The split decode walk
-// double-buffers; the row-at-a-time walk runs one warp per block over the
-// whole causal range, so it keeps a third key in flight (the smallest depth
-// that captured the measured gain, docs/design/26) while its 6 KB block at
-// head_dim 256 still fits the 32 resident blocks of an SM. The split walk
-// keeps its own copy of the cp.async loop: routing it through
-// paged_stream_keys raised the <8, 3> split kernel from 96 to 106 registers
-// (seven to six resident blocks per SM).
+// double-buffers. The row-at-a-time walk runs one warp per block over the
+// whole causal range and consumes keys in pairs, so it keeps four in flight:
+// a pair being read plus the next pair landing (three stages leave the next
+// pair half-staged and measured slower, six measured no better; numbers in
+// docs/design/26). At head_dim 256 that is 8 KB per one-warp block; the Wide
+// row kernel (86 registers) measured 20 resident blocks per SM with the
+// occupancy API, and the strided one (70 registers) is shared-memory bound
+// at about 25. The row path launches at most q_len < 86 rows x heads warps
+// for a prefill chunk (18 per SM on the 27B shape) and kBatchKernelMax x
+// heads for grouped shallow decode, under either cap. The split walk keeps
+// its own copy of the cp.async loop: routing it through the shared staging
+// helper (then one key per step) raised the <8, 3> split kernel from 96 to
+// 106 registers (seven to six resident blocks per SM).
 constexpr int kPagedSplitStages = 2;
-constexpr int kPagedRowStages = 3;
+constexpr int kPagedRowStages = 4;
 template <int Values, int Stages>
 constexpr int kPagedStageFloats = Stages * kPagedStageTile<Values>;
 
@@ -300,20 +310,26 @@ struct PagedKeyCursor {
     }
 };
 
-// Streams paged keys [begin, end) of `kv_head` through the warp's private
-// Stages-deep shared tile with cp.async (16-byte aligned pools) and hands each
-// key's K/V span, read back in the Wide or lane-strided layout, to `step` in
-// ascending key order. One commit group per staged key (empty past `end`), so
-// waiting for all but the newest Stages - 1 groups completes exactly the
-// oldest key; __syncwarp publishes every lane's copies before the read and
-// orders the slot's refill after every lane has read it. No register holds a
-// future key, and the values each step sees are exactly the pool's, so a walk
-// through this helper is bitwise with a direct-load walk over the same keys.
+// Streams paged keys [begin, end) (begin < end) of `kv_head` through the
+// warp's private Stages-deep shared tile with cp.async (16-byte aligned pools)
+// and hands the keys' K/V spans, read back in the Wide or lane-strided layout,
+// to `step` two consecutive keys at a time in ascending key order. `step`
+// takes (k_first, v_first, k_second, v_second, has_second): a std::true_type
+// tag for a pair, a std::false_type tag (second spans aliasing the first) for
+// a lone last key, so one body serves both. One commit group per staged key
+// (empty past `end`) and two per pair, so waiting for all but the newest
+// Stages - 2 groups completes exactly the pair's keys, and for all but the
+// newest Stages - 1 the lone last key; __syncwarp publishes every lane's
+// copies before the read and orders the slots' refill after every lane has
+// read them. No register holds a key beyond the pair being consumed, and the
+// values each step sees are exactly the pool's, so a walk through this helper
+// is bitwise with a direct-load walk over the same keys.
 template <int Values, bool Wide, int Stages, typename Step>
-__device__ __forceinline__ void paged_stream_keys(
+__device__ __forceinline__ void paged_stream_key_pairs(
     const float* k_pool, const float* v_pool, const int* block_table,
     int block_tokens, int begin, int end, int kv_head, int kv_heads,
     float* stage, Step&& step) {
+    static_assert(Stages >= 3, "a key pair plus at least one key in flight");
     constexpr int kHeadDim = Values * 32;
     constexpr int kTile = kPagedStageTile<Values>;
     const int lane = threadIdx.x & 31;
@@ -333,14 +349,23 @@ __device__ __forceinline__ void paged_stream_keys(
         __pipeline_commit();
     }
     int buffer = 0;
-    for (int key = begin; key < end; ++key) {
-        __pipeline_wait_prior(Stages - 1);
+    int key = begin;
+    for (; key + 1 < end; key += 2) {
+        __pipeline_wait_prior(Stages - 2);
         __syncwarp();
-        const float* tile_k = stage + buffer * kTile;
-        float k_values[Values];
-        float v_values[Values];
-        paged_load_span<Values, Wide>(tile_k, lane, 0, k_values);
-        paged_load_span<Values, Wide>(tile_k + kHeadDim, lane, 0, v_values);
+        const int next_slot = buffer + 1 == Stages ? 0 : buffer + 1;
+        const float* tile_first = stage + buffer * kTile;
+        const float* tile_second = stage + next_slot * kTile;
+        float k_first[Values];
+        float v_first[Values];
+        float k_second[Values];
+        float v_second[Values];
+        paged_load_span<Values, Wide>(tile_first, lane, 0, k_first);
+        paged_load_span<Values, Wide>(tile_first + kHeadDim, lane, 0,
+                                      v_first);
+        paged_load_span<Values, Wide>(tile_second, lane, 0, k_second);
+        paged_load_span<Values, Wide>(tile_second + kHeadDim, lane, 0,
+                                      v_second);
         __syncwarp();
         if (key + Stages < end) {
             cursor.advance();
@@ -348,13 +373,33 @@ __device__ __forceinline__ void paged_stream_keys(
                                           stage + buffer * kTile);
         }
         __pipeline_commit();
-        step(k_values, v_values);
-        buffer = buffer + 1 == Stages ? 0 : buffer + 1;
+        if (key + 1 + Stages < end) {
+            cursor.advance();
+            paged_stage_key_async<Values>(k_head, v_head, cursor.offset,
+                                          stage + next_slot * kTile);
+        }
+        __pipeline_commit();
+        step(k_first, v_first, k_second, v_second, std::true_type{});
+        buffer = next_slot + 1 == Stages ? 0 : next_slot + 1;
+    }
+    if (key < end) {
+        __pipeline_wait_prior(Stages - 1);
+        __syncwarp();
+        const float* tile = stage + buffer * kTile;
+        float k_values[Values];
+        float v_values[Values];
+        paged_load_span<Values, Wide>(tile, lane, 0, k_values);
+        paged_load_span<Values, Wide>(tile + kHeadDim, lane, 0, v_values);
+        step(k_values, v_values, k_values, v_values, std::false_type{});
     }
 }
 
 // Online softmax of one query row over keys [begin, end) through the staged
-// walk. Kept apart from paged_attention_head: folding the two (or inlining
+// walk. Two consecutive keys' dots are reduced in one paged_warp_sum_pair
+// butterfly (a lone last key with a zero partner), which keeps each key's
+// warp_sum tree, and their updates still run in key order, so the pair walk is
+// bitwise with the one-key walk while two independent dot/shuffle chains
+// overlap. Kept apart from paged_attention_head: folding the two (or inlining
 // the walk) measured ~4.5% slower on the short-suffix prefill shape.
 template <int Values, bool Wide>
 __device__ __forceinline__ void paged_attention_range(
@@ -370,15 +415,27 @@ __device__ __forceinline__ void paged_attention_range(
 #pragma unroll
     for (int i = 0; i < Values; ++i) q_values[i] *= scale;
     if (begin >= end) return;
-    paged_stream_keys<Values, Wide, kPagedRowStages>(
+    paged_stream_key_pairs<Values, Wide, kPagedRowStages>(
         k_pool, v_pool, block_table, block_tokens, begin, end, kv_head,
         kv_heads, stage,
-        [&](const float (&k_values)[Values], const float (&v_values)[Values]) {
-            float dot = 0.0f;
+        [&](const float (&k_first)[Values], const float (&v_first)[Values],
+            const float (&k_second)[Values], const float (&v_second)[Values],
+            auto has_second) {
+            constexpr bool kPair = decltype(has_second)::value;
+            float first = 0.0f;
+            float second = 0.0f;
 #pragma unroll
-            for (int i = 0; i < Values; ++i) dot += q_values[i] * k_values[i];
-            softmax_update<Values>(warp_sum(dot), v_values, acc, running_max,
+            for (int i = 0; i < Values; ++i) {
+                first += q_values[i] * k_first[i];
+                if constexpr (kPair) second += q_values[i] * k_second[i];
+            }
+            paged_warp_sum_pair(first, second);
+            softmax_update<Values>(first, v_first, acc, running_max,
                                    running_sum);
+            if constexpr (kPair) {
+                softmax_update<Values>(second, v_second, acc, running_max,
+                                       running_sum);
+            }
         });
 }
 
@@ -976,7 +1033,7 @@ constexpr PagedSplitDecodeLauncher kPagedSplitDecodeLaunchers[] = {
 // One warp per (sequence, query row, head), one warp per block. Single
 // sequence prefill and grouped decode share this kernel through descriptors.
 // Each warp streams its keys in absolute order through its block's cp.async
-// stage (paged_stream_keys), resolving the physical block once per logical
+// stage (paged_stream_key_pairs), resolving the physical block once per logical
 // block, and runs the online softmax over them.
 template <int Values, bool Wide>
 __global__ void attention_paged_kernel(PagedAttentionBatch batch,

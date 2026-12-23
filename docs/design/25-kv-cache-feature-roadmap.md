@@ -87,9 +87,9 @@
     double-buffer staging（prompt512 decode64 -7.2%、prompt200 -6.1%、prompt1024
     -1.9%），deep split gated q8 epilogue 已支持任意 split 数（prompt1024/4096
     decode64 `predicted_ms` -0.2%/-0.3%）；row-at-a-time kernel（short suffix
-    prefill at depth）也走三级 cp.async staging，prefix hit 后 32-token suffix 的
-    `prompt_ms` 在 4096 depth -49.5%、8-token suffix 在 1024 depth -28.1%，并快于
-    默认 contiguous；paged block table 按 context capacity 预分配，decode 跨 block
+    prefill at depth）也走 cp.async staging 并每步成对归约两个 key，prefix hit 后
+    32-token suffix 的 `prompt_ms` 在 4096 depth 77.9 → 35.7 ms，8-token suffix 在
+    1024 depth 30.0 → 20.2 ms，快于默认 contiguous；paged block table 按 context capacity 预分配，decode 跨 block
     增长不再 realloc/D2D copy；
   - `DevicePagedKvPool`、`full_attention_block_paged`、paged `DeviceModel` serial/grouped
     decode（grouped deep decode 已用 grouped paged split/combine batch，结果同 contiguous
