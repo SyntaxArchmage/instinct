@@ -92,6 +92,12 @@ public:
     bool restore_state(State* state, const Snapshot& snapshot) const;
     bool clone_state(const State& source, State* destination) const;
     bool offload_state(const State& source, HostImage* image) const;
+    // Paged offloads stay synchronous: the block table release is not
+    // stream-ordered yet, so this is the same copy as offload_state.
+    bool offload_state_async(const State& source, HostImage* image) const {
+        return offload_state(source, image);
+    }
+    static bool sync_host_images() { return true; }
     bool reload_state(const HostImage& image, State* destination) const;
     static bool write_host_image(std::ostream& out, const HostImage& image) {
         return DeviceModel::write_host_image(out, image);

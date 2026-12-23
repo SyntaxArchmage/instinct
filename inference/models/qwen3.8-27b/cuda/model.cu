@@ -870,7 +870,15 @@ bool DeviceModel::offload_state(const DeviceModelState& source,
 
 bool DeviceModel::offload_state_async(const DeviceModelState& source,
                                       DeviceHostImage* image) const {
-    return offload_copies(source, image, true);
+    if (offload_copies(source, image, true)) return true;
+    // Copies enqueued before the failure still write into the pinned
+    // destinations that the caller now discards: wait for them first.
+    (void)cudaStreamSynchronize(nullptr);
+    return false;
+}
+
+bool DeviceModel::sync_host_images() {
+    return cudaStreamSynchronize(nullptr) == cudaSuccess;
 }
 
 bool DeviceModel::offload_copies(const DeviceModelState& source,

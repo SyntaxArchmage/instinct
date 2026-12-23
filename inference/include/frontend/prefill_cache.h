@@ -71,6 +71,9 @@ public:
     }
 
     void set_shared_prefix_snapshot(bool on) { shared_prefix_snapshot_ = on; }
+    // Async offload: a demotion only enqueues its device-to-host copies, so the
+    // executor does not wait for them. save() syncs before reading host images.
+    void set_async_offload(bool on) { async_offload_ = on; }
     bool shared_prefix_snapshot() const { return shared_prefix_snapshot_; }
     // Leading tokens of `prompt` that follow a stored prompt's path, whether or
     // not a stored prompt ends there.
@@ -122,6 +125,7 @@ public:
     // model. Needs ModelT::write_host_image.
     bool save(const std::string& path, const std::string& fingerprint,
               std::string* error = nullptr) {
+        if (!ModelT::sync_host_images()) return fail(error, "host image sync failed");
         const std::string temp = path + ".tmp";
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         if (!out) return fail(error, "cannot open " + temp);
@@ -340,6 +344,10 @@ private:
         trie_.erase(it->prompt.data(), length, it->id);
         index_.erase(it->id);
         if (it->image) {
+            // An async offload may still be writing this image: wait before its
+            // pinned buffers are freed. A failed sync is reported by the next
+            // device operation.
+            (void)ModelT::sync_host_images();
             host_tokens_ -= length;
         } else {
             tokens_ -= length;
@@ -359,7 +367,7 @@ private:
         typename ModelT::HostImage image;
         const auto start = std::chrono::steady_clock::now();
         std::string error;
-        if (!it->session.offload(&image, &error)) return false;
+        if (!it->session.offload(&image, &error, async_offload_)) return false;
         demote_ns_ += since(start);
         while (host_tokens_ + length > host_budget_) {
             const Iter parked = first_parked(keep);
@@ -417,6 +425,7 @@ private:
     std::uint64_t next_id_ = 1;
     bool shared_prefix_snapshot_ =
         instinct::runtime::KvCacheConfig{}.shared_prefix_snapshot;
+    bool async_offload_ = false;
     std::size_t budget_;
     std::size_t max_entries_;
     std::size_t host_budget_ = 0;

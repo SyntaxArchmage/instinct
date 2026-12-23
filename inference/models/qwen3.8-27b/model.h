@@ -134,6 +134,10 @@ public:
     static bool read_host_image(std::istream&, HostImage*) { return false; }
     static void set_host_image_pool_limit(std::size_t) {}
     bool offload_state(const ModelState&, HostImage*) const { return false; }
+    bool offload_state_async(const ModelState& source, HostImage* image) const {
+        return offload_state(source, image);
+    }
+    static bool sync_host_images() { return true; }
     bool reload_state(const HostImage&, ModelState*) const { return false; }
 
     // Writes [seq, vocab_size] logits, one row per appended token. Used by

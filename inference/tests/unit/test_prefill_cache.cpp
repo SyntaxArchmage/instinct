@@ -55,6 +55,11 @@ public:
         destination->fed = source.fed;
         return true;
     }
+    bool offload_state_async(const FakeState& state, FakeImage* image) const {
+        ++async_offloads;
+        return offload_state(state, image);
+    }
+    static bool sync_host_images() { return true; }
     bool offload_state(const FakeState& state, FakeImage* image) const {
         if (fail_offload) return false;
         ++offloads;
@@ -85,6 +90,7 @@ public:
     }
 
     mutable int offloads = 0;
+    mutable int async_offloads = 0;
     mutable int reloads = 0;
     mutable bool fail_offload = false;
     mutable std::vector<std::int32_t> last_cloned;
@@ -158,19 +164,18 @@ void check_eviction_without_host_tier() {
     CHECK(model.offloads == 0);
 }
 
-void check_demote_then_promote_keeps_state() {
+void check_demote_then_promote_keeps_state(bool async) {
     FakeModel model;
     Cache cache(10, 8);
     cache.set_host_budget(100);
+    cache.set_async_offload(async);
     const auto p1 = seq(100, 8), p2 = seq(200, 8);
     store(&cache, model, p1);
     store(&cache, model, p2);  // p1 no longer fits on the device: parked, not evicted
     CHECK(cache.evictions() == 0 && cache.demotions() == 1);
     CHECK(cache.entries() == 1 && cache.host_entries() == 1);
     CHECK(cache.tokens() == 8 && cache.host_tokens() == 8);
-    CHECK(model.offloads == 1);
-
-    // A hit on the parked entry rebuilds it, and parks the other to make room.
+    CHECK(model.offloads == 1 && model.async_offloads == (async ? 1 : 0));
     const auto* hit = cache.find(p1.data(), 8, true);
     CHECK(hit != nullptr && state_of(model, hit) == p1);
     CHECK(model.reloads == 1 && cache.promotions() == 1);
@@ -426,7 +431,8 @@ void check_a_pinned_parked_entry_is_not_dropped_first() {
 int main() {
     check_longest_prefix_and_exact_only();
     check_eviction_without_host_tier();
-    check_demote_then_promote_keeps_state();
+    check_demote_then_promote_keeps_state(false);
+    check_demote_then_promote_keeps_state(true);
     check_failed_offload_does_not_empty_the_host_tier();
     check_host_budget_drops_the_oldest_parked_entry();
     check_exact_ok_false_only_serves_longer_requests();

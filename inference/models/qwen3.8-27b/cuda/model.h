@@ -256,10 +256,15 @@ public:
     // device state after offload_state returns, to reclaim its memory.
     bool offload_state(const DeviceModelState& source, DeviceHostImage* image) const;
     // Same copies, enqueued on the legacy default stream without draining it.
-    // The caller must call cudaStreamSynchronize(nullptr) before reading `image`
-    // and before dropping `source`; both must stay alive until then. Copy
-    // failures surface only at that sync.
+    // The caller must call cudaStreamSynchronize(nullptr) before reading `image`,
+    // and `image` must stay alive until then. `source` may be dropped at once:
+    // its device buffers free stream-ordered after the copies when memory pools
+    // exist (without pools cudaFree synchronizes). Copy failures surface only at
+    // that sync.
     bool offload_state_async(const DeviceModelState& source, DeviceHostImage* image) const;
+    // Waits for every enqueued host-image copy on the legacy default stream.
+    // Call before host code reads an image written by offload_state_async.
+    static bool sync_host_images();
     // Bounds the pinned blocks kept for reuse between offloads (see
     // PinnedBuffer). Call once before the first offload.
     // Binary form of a host image, for the persisted prompt cache. Both return

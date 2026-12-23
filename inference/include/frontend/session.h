@@ -219,16 +219,18 @@ public:
     // session's logits and sampler window stay; only the model state moves.
     // `image` is whatever ModelT::offload_state fills (ModelT::HostImage). On
     // failure the session is unchanged. A parked session must be reload()ed
-    // before it is used as a source.
+    // before it is used as a source. With `async` only the device-to-host copies
+    // are enqueued: the image is valid after the next legacy stream sync, and
+    // the device buffers are freed stream-ordered after those copies.
     template <typename Image>
-    bool offload(Image* image, std::string* error = nullptr) {
+    bool offload(Image* image, std::string* error = nullptr, bool async = false) {
         if (!prompt_complete_ || !tokens_.empty() || pending_decode_ || finished_) {
             return reject(error, "only a prefilled, ungenerated session can be offloaded");
         }
         try {
-            if (!model_.offload_state(state_, image)) {
-                return reject(error, "offload_state failed");
-            }
+            const bool copied = async ? model_.offload_state_async(state_, image)
+                                      : model_.offload_state(state_, image);
+            if (!copied) return reject(error, "offload_state failed");
             state_ = model_.new_state();
         } catch (const std::exception& exception) {
             if (error != nullptr) *error = exception.what();
