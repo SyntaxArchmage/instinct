@@ -116,7 +116,7 @@ Paged KV benchmark on Qwen3.8-27B Q4_0 (H800 GPU 0; medians of alternating A/B r
 | paged_prefill-p2048-chunk128 | prompt_ms | 720.726 ms (9aab431) | 650.480 ms (514c726) | -9.7% | 3 |
 | paged_prefill-p4096-chunk512 | prompt_ms | 7844.831 ms (9aab431) | 7551.431 ms (514c726) | -3.7% | 3 |
 | paged_decode-p512-chunk128-new64 | predicted_ms | 746.334 ms (1b4f88a) | 690.800 ms (99be191) | -7.4% | 3 |
-| paged_suffix_hit-p4096-suffix32-chunk128 | prompt_ms | 77.856 ms (471cb9c) | 39.009 ms (08239a9) | -49.9% | 3 |
+| paged_suffix_hit-p4096-suffix32-chunk128 | prompt_ms | 78.175 ms (471cb9c) | 35.684 ms (3706863) | -54.4% | 3 |
 <!-- kv-cache-readout:end -->
 
 Regenerate the CSV and table from two server builds, or rebuild the README

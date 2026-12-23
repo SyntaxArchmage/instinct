@@ -4,4 +4,4 @@ paged_radix_clone-exact-hit-4096,wall_ms,ms,9b0b05b,138bc5b,2.336,1.817,-22.2,3,
 paged_prefill-p2048-chunk128,prompt_ms,ms,9aab431,514c726,720.726,650.480,-9.7,3,median cold prefill; tokens match
 paged_prefill-p4096-chunk512,prompt_ms,ms,9aab431,514c726,7844.831,7551.431,-3.7,3,median cold prefill; tokens match
 paged_decode-p512-chunk128-new64,predicted_ms,ms,1b4f88a,99be191,746.334,690.800,-7.4,3,median server predicted_ms over 64 decode tokens after cold prefill; tokens match
-paged_suffix_hit-p4096-suffix32-chunk128,prompt_ms,ms,471cb9c,08239a9,77.856,39.009,-49.9,3,"hit prompt_ms for a 32-token suffix after a 4096-token prefix hit: median of 3 distinct suffixes per server launch, then median over launches; tokens match"
+paged_suffix_hit-p4096-suffix32-chunk128,prompt_ms,ms,471cb9c,3706863,78.175,35.684,-54.4,3,"hit prompt_ms for a 32-token suffix after a 4096-token prefix hit: median of 3 distinct suffixes per server launch, then median over launches; tokens match"
