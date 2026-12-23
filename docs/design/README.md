@@ -28,7 +28,7 @@
 | [19-perf-readout.md](19-perf-readout.md) | performance readout：versioned suite、committed baseline、gate 与 RSI 可验证 metric | analysis |
 | [20-serving-ceiling.md](20-serving-ceiling.md) | 个人单卡 compact model serving 天花板：batching/prefill/KV 优先，whole-model megakernel 仅作 Tier B last mile | decided |
 | [21-kernel-dispatch.md](21-kernel-dispatch.md) | kernel plan：按 (op, dtype, shape) 选择 CroqTile/手写 CUDA 实现；实测表 + perf 校验 | decided |
-| [22-personal-agent-kv-plan.md](22-personal-agent-kv-plan.md) | personal agent KV cache：现状 gap、指标定义、开发计划、host tier A/B 与 M3/M4 gate | analysis |
+| [22-personal-agent-kv-plan.md](22-personal-agent-kv-plan.md) | personal agent KV cache：现状 gap、指标定义、开发计划、host tier A/B、M3/M4 gate 与同模型近似复用实验 | analysis |
 | [23-kv-cache-backend-config.md](23-kv-cache-backend-config.md) | KV cache backend（A：分页 radix；B：连续快照）与机制开关，JSON 配置驱动，支持消融（`owner_key` 部分由 24 取代） | superseded |
 | [24-kv-cache-backend-config-v2.md](24-kv-cache-backend-config-v2.md) | 取代 23：沿用 backend 与机制开关，去掉 owner 抽象（单用户，能复用就复用） | decided |
 | [25-kv-cache-feature-roadmap.md](25-kv-cache-feature-roadmap.md) | KV cache 机制路线：A 组与 SGLang 对等、B 组 personal agent 特化、idle prefetch 策略与外部缓存 v1 设计 | decided |

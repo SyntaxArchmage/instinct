@@ -20,7 +20,7 @@ Status: analysis
 | GDN recurrent state 跨 session 复用 | 22、25、26 | 两个 CUDA backend 的 clone 已自动启用 COW，首次 scan 直接读取共享 matrix | 是 |
 | 外部缓存接口（Redis 等） | 25 | v1 接口、格式与预算已定义，adapter 未实现 | 是 |
 | `kv_tier` 量化阶梯（fp16 / int4） | 22 M4、25 待做 | 未实现 | 否（有损） |
-| `approx_reuse` | 22 M3、25 待做 | 未实现；M3 go/no-go 未做 | 否（有损） |
+| `approx_reuse` | 22 M3、25 | 同模型单 token 差异的整份 state 替换已离线评估；可能沿用旧工具参数，不接入 serving | 否（有损） |
 
 2026-12-23 范围收敛：GDN sharing 完成后，仅保留 `approx_reuse` 的离线 M3 评估。外部缓存、动态 pool 和 KV 量化不计入当前 ready 判据。
 

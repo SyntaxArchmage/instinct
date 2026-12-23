@@ -306,6 +306,9 @@ if(BUILD_TESTING)
     endforeach()
     target_link_libraries(test_cuda_real_model PRIVATE instinct_frontend
                                                   instinct_interleave)
+    add_executable(approx-reuse-probe EXCLUDE_FROM_ALL tests/numeric/approx_reuse.cpp)
+    target_link_libraries(approx-reuse-probe PRIVATE instinct_models_cuda
+                                                     instinct_frontend instinct_warnings)
   endif()
 
   add_executable(test_kv_geometry tests/unit/test_kv_geometry.cpp)

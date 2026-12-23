@@ -79,6 +79,7 @@ Status: analysis
   KV 共享只覆盖已有 clone source 的整块前缀，partial tail 仍复制）；pool 仍按配置
   预分配；MTP draft KV 仍是 per-sequence contiguous。
 - **当前范围**：见 docs/27。grouped multi-row prefill writer 无 caller，已跳过，见 docs/26 OPEN。
+- **`approx_reuse`**（2026-12-23）：同模型单 token 差异的整份 state 替换仅做离线实验，不进入 serving，见 M3。
 - **后续集成约定（配置 / Redis 等外部组件）**：新组件必须继续以
   `kv-cache-config.v1` 开关默认关闭接入，不得改变默认 `contiguous_snapshot` 路径；先跑
   对应 feature-on parity（`server_parity.py`、`offload_parity.py`、`persist_parity.py`、
@@ -229,7 +230,7 @@ Status: analysis
 **M2：KV 持久化（覆盖关机场景）**
 - 状态：`persist` + `persist_path` 已实现并通过 `persist_parity.py`（见上方当前状态固化表）。
 
-**M3：近似复用的 go/no-go 实验（待做）**
+**M3：近似复用的 go/no-go 实验（同模型单 token 差异已测）**
 - 同模型跨会话共享前缀的近似复用：验证误差对输出质量的影响。
 - 跨模型映射作为后续项，先测同 family 的线性映射。
 
@@ -242,7 +243,29 @@ Status: analysis
 - 对照为同模型、同 `prefill_chunk` 和同切分的 f32 exact 路径。冻结独立于校准集的自然语言、代码和工具调用 fixture，至少 1,000 个请求、100,000 个 teacher-forced continuation tokens；按任务类型和上下文长度分桶。合成 token 只测性能，不作为质量证据。
 - 质量硬门槛：各任务类型的平均 NLL 增量 ≤ 0.01 nats/token，teacher-forced top-1 一致率 ≥ 99%，可执行任务通过率下降 ≤ 1 个百分点，不能新增无效工具调用或非有限值。gate 不替代无损路径的 exact parity。
 - 通过质量门槛后，在空闲 GPU 上做 3 次交替 A/B，计入映射、搬运和恢复开销。M3 要求恢复 TTFT p50 的三轮中位数至少降低 10%；M4 要求同 HBM 预算下可常驻同长度 session 数至少增加 25%。两者均要求 TTFT p95 和每 token decode 时间的三轮中位数回退不超过 3%。
-- 证据不足或任一门槛未过，均不进入 serving。当前仅允许离线实验，M3/M4 均未实测，不能宣称通过或失败；通过后也只做 opt-in。
+- 证据不足或任一门槛未过，均不进入 serving。通过后也只做 opt-in。M4 未实测。
+
+### M3：同模型单 token 差异（2026-12-23）
+
+**结论：不接入 serving。** 等长 prefix 只差一个 token 不能证明 KV + GDN 可替换。即使限制为看似无关的 session ID，也不能按 exact hit 处理。这里仅评估整份 donor state 替换，不是对所有近似算法的结论。未改 config、未测 TTFT。
+
+- H800 PCIe，Qwen3.8-27B Q4_0，`556f867` + 离线 probe，CUDA contiguous，f32 state。两侧均 `prefill_chunk=128`，先处理 128 或 512 tokens。exact 保留 target state；另一侧通过 `DeviceModel::clone_state` 从 donor 分支。再处理相同的 32-token tail。首个 continuation token 用 tail 最后一个位置的 logits，此后按 `/score` 的 16 行切分做 teacher forcing。ΔNLL 为 (reuse − exact) / tokens，top-1 比较两侧 argmax，不是与 ground truth 的一致率。
+- 固定 `556f867` 的设计文档与代码文本，按 GGUF vocab tokenize，无校准。pilot 各取 8 个文件，每个文件两档长度，续写 128 tokens。只把 `Session: 4` 换成 `Session: 5`，文档 top-1 一致率 98.49%（31/2048 不同），代码 99.27%（15/2048 不同）。另做 4 个相同 prefix 的 control，ΔNLL 和 top-1 差异均为零。在 5 组样本上对照 cache-off `/score`，两侧 10 个 NLL 总和的最大绝对误差 < 1e-7。
+- **工具反例**：相同 `read_file` 请求分别改变 session ID 或 `limit`。前者 378/378 个 teacher-forced top-1 一致；后者 361/378（95.50%），ΔNLL +0.2766 nats/token。另用 cache-off `/generate` 分别输入 target / donor + tail，greedy、禁用 EOS，预算为参考 JSON 长度 + 12，解析首个 JSON。16/16 个 target 的路径和 `limit` 正确；16/16 个 donor 的路径正确、`limit` 却为旧值（请求 1–8，旧值 2–9）。这是手写反例，未执行工具，不是线上错误率或真实工具任务的验收集。
+- AgentX 只有局部 hash 和长度，不能作为续写数据。缺少独立的真实工具任务和可执行通过率证据，不能宣称完成全量 M3 gate，不进入性能 A/B。
+
+**独立集**：冻结相同的 session ID 替换策略，每个源文件跳过开头 672 tokens，按 git 路径顺序从 `docs/design/` 和 `inference/` 取不重叠窗口，交替两档长度。共 1,024 个不同 prompt、131,072 个真实续写 tokens，不含 pilot 和 control。逐任务汇总：文档 ΔNLL +0.00027、top-1 **98.36%**，未达到 99%；代码 −0.00071、99.14%。平均 NLL 接近零并不代表逐位置决策不变。
+
+| 任务 | prefix + tail | 请求 | ΔNLL (nats/token) | top-1 不同 / 总数 | 一致率 |
+|---|---|---:|---:|---:|---:|
+| 文档 | 128 + 32 | 128 | +0.00081 | 301 / 16,384 | 98.16% |
+| 文档 | 512 + 32 | 128 | −0.00026 | 235 / 16,384 | 98.57% |
+| 代码 | 128 + 32 | 384 | −0.00090 | 481 / 49,152 | 99.02% |
+| 代码 | 512 + 32 | 384 | −0.00052 | 362 / 49,152 | 99.26% |
+
+独立集另补测 4 个 exact control，ΔNLL 和 top-1 差异均为零。最终脚本把 control 放入同一次运行，已核对其余 1,024 组输入逐字节不变。含 control 的输入 SHA-256 前 16 位：pilot `a55372550a37846d`，独立集 `d7f8dd884b164189`。
+
+复现：从仓库根目录用 `cmake --build build-cuda-release --target approx-reuse-probe -j 32` 单独构建（需 CUDA 和 `BUILD_TESTING`），再运行 `CUDA_VISIBLE_DEVICES=1 python3 benchmark/harness/approx_reuse.py --model <gguf>`，加 `--holdout` 跑独立集。默认 `var/llama-build/bin/llama-server` 仅负责本机 `/tokenize`，评分用 instinct。每行输入为 target prefix、donor prefix、tail、continuation 四组 token CSV；输出为两个 NLL 总和与逐位置交错的两个 top-1 ID。原始输入、输出和分桶结果在本地 `benchmark/results/approx-reuse/`。
 
 ## OPEN
 

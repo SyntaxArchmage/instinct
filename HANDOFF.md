@@ -1,6 +1,6 @@
 # HANDOFF — instinct personal KV cache / paged backend
 
-最后更新：2026-12-23，两个 CUDA backend 已启用 lossless GDN state sharing（main）。未 push，由开发者手动 push。
+最后更新：2026-12-23，lossless GDN state sharing 已启用；`approx_reuse` 单 token 差异候选不接入 serving（main）。未 push，由开发者手动 push。
 
 本文件只是状态快照，每次覆盖。设计结论与 todo 的权威来源是 `docs/design/22`、`25`、`26`、`27`，这里只给指针。
 
@@ -24,12 +24,13 @@
 - `3efe8bb`：单请求 paged decode 在 prefill scratch 足够时自动复用，冷 workspace 少申请 3.02 MiB split scratch；不做额外 prompt-end launch。验证见 `docs/design/26`，本地测量在 `/tmp/instinct-warm/`。
 - `daf8152`：`DeviceModel::clone_state` 支持 paged ↔ contiguous，按 destination binding 分派 GPU gather / scatter，MTP 与主模型 decode logits 逐位一致。验证见 `docs/design/26`。
 - `dab46ca`：CUDA `DeviceModel` 的 mixed decode batch 按 KV layout 分组执行 attention，所有 paged 行共享同一 pool，其他层保持整批执行。验证见 `docs/design/26`。
-- CUDA `DeviceModel` 的 clone 共享 GDN window 和 recurrent matrix，首次写入只复制 window、由 scan 读取共享 matrix。4096-token exact hit 生成 1 token 的 wall 中位下降 27%（contiguous）/ 31%（paged），4×4 replay 耗时下降 1.39% / 1.72%。见 `docs/design/26`，本地 serving A/B 在 `/tmp/instinct-gdn-cow/verified/`。
+- `556f867`：CUDA `DeviceModel` 的 clone 共享 GDN window 和 recurrent matrix，首次写入只复制 window、由 scan 读取共享 matrix。4096-token exact hit 生成 1 token 的 wall 中位下降 27%（contiguous）/ 31%（paged），4×4 replay 耗时下降 1.39% / 1.72%。见 `docs/design/26`，本地 serving A/B 在 `/tmp/instinct-gdn-cow/verified/`。
+- `approx_reuse`：同模型单 token 差异的整份 KV + GDN 替换已离线评估。1,024 个独立请求中，仅改 session ID 时文档 top-1 一致率 98.36%（门槛 99%），代码 99.14%；另有 16/16 个工具反例沿用 donor 的旧 `limit`。复现、证据范围和 gate 见 `docs/design/22`，本地数据在 `benchmark/results/approx-reuse/`。
 
 ## 决策与待做
 
 - 不加未实现的 `prefix_index: radix` switch；保留 `backend: paged_radix`。grouped multi-row prefill writer 无 caller，接受跳过（见 26、27）。
-- 26 的 6 项 lossless perf 候选已评估。剩余只做 `approx_reuse` 的离线 M3 go/no-go，质量和性能 gate 见 22，未验证前不接入 serving。
+- 26 的 6 项 lossless perf 候选已评估。当前范围的 `approx_reuse` 候选不进入性能 A/B，不加 config key，不把有损替换当成 exact hit。
 - 按开发者要求，不做动态 pool、KV 量化阶梯和外部缓存 adapter。
 
 ## 已知限制
@@ -46,7 +47,7 @@
 - GPU 空闲检查：`nvidia-smi --query-gpu=index,utilization.gpu,memory.used --format=csv`，确认没有残留计算进程。
 - GPU 定向单测（在 `build-cuda-release` 目录下执行）：
   `cd build-cuda-release && CUDA_VISIBLE_DEVICES=1 INSTINCT_TEST_MODEL=/home/albert/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf ctest -R "runtime.kv_cache_config|frontend.prefill_cache|runtime.cuda_device_buffer|models.cuda_real_model"`
-- 全量 ctest（58 项，约 200 s）：同上命令去掉 `-R`。
+- 全量 ctest（59 项，约 200 s）：同上命令去掉 `-R`。
 - parity：
   `python3 benchmark/harness/server_parity.py --engine-build build-cuda-release --model <gguf> --prompt-tokens 512`，可加 `--kv-cache-config <cfg.json>`。
   强制搬运：`python3 benchmark/harness/offload_parity.py --server build-cuda-release/inference/instinct-server --model <gguf> --async-offload --idle-prefetch`，加 `--paged` 复测 paged backend，去掉 `--idle-prefetch` 跑对照。

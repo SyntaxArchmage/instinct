@@ -30,7 +30,7 @@
 | 并发同前缀写入去重 | `pending_dedup` | 已做 |
 | 父任务等待 join 时 pin | `semantic_pin`（请求参数 `pin=<秒>`） | 已做 |
 | KV 精度阶梯 | `kv_tier` 增加量化取值 | 待做 |
-| 近似复用（跨模型 / 跨 session） | `approx_reuse` | 待做 |
+| 近似复用（跨模型 / 跨 session） | `approx_reuse` | 同模型单 token 差异的整份 state 替换不接入 serving（见 22 M3），无配置 key；跨模型未测 |
 | 按 idle 预测预取 | `idle_prefetch` | 已做，opt-in，default off，需要 `kv_tier: host_offload`（验证见 22） |
 | 异步降级 | `async_offload` | 已做，opt-in，default off（A/B 无明确提升，见 22） |
 
