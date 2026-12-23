@@ -864,6 +864,35 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   同一 helper（默认路径）；`download_q8_workspace` 移入共享 fixture 并替换其他测试的
   q8 拷贝、为 gate upload 加 helper（超出本 diff，且全文件都是显式 allocate/upload）。
 
+## 验证结果（2026-12-23，单请求 paged split decode dispatch）
+
+- `launch_paged_split_decode` 只对 `batch_count == 1 && head_dim == 256` 的两种 shape
+  自动选 paired-key walk：8 splits 的 fused kernel 用 3 stages，`heads_per_warp == 3`
+  的 split kernel 用 4 stages。前者 8 个 warp 正好用满 48 KiB dynamic shared memory，
+  经 barrier 后再把同一块内存给 combine maxima。每个 head 的归约树和 softmax 顺序不变。
+  其余 shape 保留 double buffer。`cuobjdump` 比较指令编码：原有 136 个 kernel 均未变，
+  只新增 3 个特化（fused gated / ungated 和 triple split）。不改 backend 默认值。
+- H800 PCIe，Qwen3.8-27B Q4_0，基线 `86bad1c`。CUDA event 测 gated decode，7 组中位，
+  单请求 544 / 4097 / 16385 keys 分别 28.22 → 23.51、29.23 → 27.01、89.80 → 85.50 µs。
+  若对所有 batch 启用，4 请求 4097 keys 约 64 → 70 µs，故分派；分派后 64.12 → 63.51 µs。
+  4 splits 与单 head 的 deep split 不切换，前者 128-token prompt 的 server A/B 未见收益，
+  后者 1025–3840 keys 的 kernel 无收益。
+- `kv_cache_bench.py bench --workload decode`，chunk 128、生成 64 tokens，3 次交替
+  A/B 的 `predicted_ms` 中位：prompt 512 为 691.096 → 689.185 ms，4096 为
+  709.729 → 708.724 ms，tokens 一致。端到端收益约 0.3% / 0.1%，不是 kernel 的降幅。
+  `/simplify` 后收拢 host dispatch，139 个 kernel 的指令编码与测量版相同。
+- `kernel.cuda_paged_attention`、`models.cuda_real_attention`、`models.cuda_real_model`
+  通过。新增 517 / 4097 keys 的奇数尾块与 gated q8 exact 检查。paged `server_parity.py`
+  在 512 tokens 和 `--tokens "5000,$(seq -s, 2 4096)"` 均通过。直接给 `--prompt-tokens 4096`
+  会与 harness 的 deadline prompt 相同，基线和候选都因 cache hit 产生 1 个 draft 而失败；
+  换首 token 保留 4K 深度，避免复用。`2..4097` 也不适用，greedy 的第 2、3 个 token
+  相同，termination probe 会在第 2 个 token 停止。
+- 原 prefill split 的 ncu 采样中 short scoreboard 占 36%，kernel 占 prefill 12.6%，
+  隐藏 shuffle 延迟的粗上限约 4.5%。本轮未保留：交错更多独立归约（128 × 2048 从 537 → 622 µs）、
+  row walk 后移 q load（973 → 984 µs）、split `cp.async.ca`（回退）、提前读 gate
+  （512-token prompt 的 64-token decode 692.427 → 692.422 ms）。4-warp prefill CTA
+  在 2048 / 4096 prompt 的 `prompt_ms` 分别 -0.7% / +0.8%，不切换。
+
 ## OPEN
 
 - GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
@@ -908,21 +937,8 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     （每 key 拷贝 next→current）实测 2048/chunk128 +2.2%、4096/chunk512 +1.0% 回退；
     改为 contiguous 的 two-key ping-pong 后转为收益（见上文 2026-12-23 validation）；
     interior/predicate-free 快路径已完成。
-  - 仍待做的 lossless 候选（2026-12-23 盘点）：
-    (1) 交错更多独立 warp 归约以隐藏 shuffle 延迟：paged prefill split 单次 launch（2048
-    token / chunk 128）423 µs、128 registers、block 256、理论 occupancy 25%（2.95 waves），
-    warp stall 采样中 short scoreboard 36%（即
-    shuffle 延迟链），同口径粗上限约 4.5%（36% × kernel 占 prefill 12.6%）。每个 key 的
-    归约树不能改，bitwise 约束见 row walk 成对归约的 validation；可改的只有调度（同时在飞
-    的归约数超过两个）。未实施，待测 register/spill 与 A/B；
-    (2) row walk 把 q load 移到 cp.async stage prologue 之后（取舍见 row walk validation
-    的 `/simplify` 段）；
-    (3) `k_new`/`v_new` staging → pool 的写入融合（见下条）；(4) split decode
-    cp.async 的 L1 `.ca` 变体；(5) fused grouped split kernel 与 split scratch 的
-    prompt-end 预热；(6) gated combine 在 `chain_wait()` 之后立刻把 gate 读进寄存器
-    （现在 `paged_combine_final` 在 combine barrier 之后才读 gate，每次 combine 尾部多等
-    一次 global load；最多收回 serial gate/q8 融合里 fused combine 的 +0.57 ms / 64
-    token，需对比 Gated true/false 的 ptxas 寄存器数）。
+  - 仍待做的 lossless 候选：`k_new`/`v_new` staging → pool 的写入融合；fused grouped
+    split kernel 与 split scratch 的 prompt-end 预热。
   - 明确不做（2026-12-23 盘点）：用 `PagedRadixCache` 接管 serving 的前缀 hit 路径（不加 switch，default 不变）。理由：radix 命中只在 128 对齐的边界；同一个 2000-token 共享前缀上，它的上界是 `prefix_checkpoint_tokens=128` 的 1920 对齐点（steady prompt_ms 87.1 ms），而 `shared_prefix_snapshot` 在精确边界 2000 命中（41.5 ms），radix 被支配。GDN 状态不能回退，hit 边界仍需要 GDN 快照；KV 共享已由 checkpoint/snapshot 的 clone 路径覆盖（代码结构推断，未单独测量）。
   - 明确不做（已考虑并跳过）：prefill walk 的 block 边界 pair loop（warp stall 采样中 branch resolving
     5.5%，kernel 占 prefill 12.6%（81.7 / 646 ms），同口径上限约 0.7% 端到端，ncu 评估后不

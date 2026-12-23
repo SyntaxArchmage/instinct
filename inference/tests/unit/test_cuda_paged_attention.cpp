@@ -1085,12 +1085,13 @@ void check_paged_split_batch() {
 }
 
 void check_paged_split() {
+    constexpr bool fused_shallow = true;
     run_split_case(1, 8, 2, 64, 4, 4, {3}, 101, "paged split one key");
     run_split_case(10, 8, 2, 64, 4, 16, {5, 1, 7}, 102,
                    "paged split more splits than keys");
     run_split_case(31, 8, 2, 64, 4, 8, {3, 1, 0, 2, 4, 5, 6, 7}, 103,
                    "paged split shallow exact fused", SplitCheck::Exact,
-                   /*fused_shallow=*/true);
+                   fused_shallow);
     std::vector<int> long_table;
     for (int block = 0; block < 33; ++block) {
         long_table.push_back((block * 5 + 3) % 64);
@@ -1112,9 +1113,14 @@ void check_paged_split() {
                    "paged split exact pair deep", SplitCheck::Exact);
     run_split_case(31, 8, 2, 64, 4, 8, {3, 1, 0, 2, 4, 5, 6, 7}, 111,
                    "paged split gated shallow fused", SplitCheck::Gated,
-                   /*fused_shallow=*/true);
+                   fused_shallow);
     run_split_case(129, 24, 4, 256, 4, 64, long_table, 112,
                    "paged split gated deep 27B shape", SplitCheck::Gated);
+    run_split_case(517, 24, 4, 256, 128, 8, {3, 1, 5, 0, 2}, 113,
+                   "paged split 3-stage fused 27B shape", SplitCheck::Gated,
+                   fused_shallow);
+    run_split_case(4097, 24, 4, 256, 128, 128, long_table, 114,
+                   "paged split 4-stage triple 27B shape", SplitCheck::Gated);
 
     std::vector<int> prefill_table;
     for (int block = 0; block < 80; ++block) {
