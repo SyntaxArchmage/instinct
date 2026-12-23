@@ -33,6 +33,7 @@ struct KvCacheConfig {
     // executor waits only when a parked entry is dropped or the cache is saved.
     // Needs kv_tier host_offload to do anything.
     bool async_offload = false;
+    bool idle_prefetch = false;
     // After a request finishes, cache its prompt plus the tokens it generated,
     // so the next turn (which repeats them) starts from there.
     bool cache_generated_tokens = false;

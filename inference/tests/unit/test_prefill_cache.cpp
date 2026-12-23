@@ -68,6 +68,7 @@ public:
     }
     bool reload_state(const FakeImage& image, FakeState* state) const {
         ++reloads;
+        if (fail_reload) return false;
         state->fed = image.fed;
         return true;
     }
@@ -93,6 +94,7 @@ public:
     mutable int async_offloads = 0;
     mutable int reloads = 0;
     mutable bool fail_offload = false;
+    bool fail_reload = false;
     mutable std::vector<std::int32_t> last_cloned;
 
 private:
@@ -183,6 +185,55 @@ void check_demote_then_promote_keeps_state(bool async) {
     CHECK(state_of(model, cache.find(p2.data(), 8, true)) == p2);
 }
 
+void check_idle_prefetch_uses_spare_capacity() {
+    FakeModel model;
+    Cache cache(10, 3);
+    cache.set_host_budget(100);
+    cache.set_async_offload(true);
+    const auto older = seq(100, 3), newer = seq(200, 3), large = seq(300, 10);
+    store(&cache, model, older);
+    store(&cache, model, newer);
+    store(&cache, model, large);
+    CHECK(!cache.prefetch_one() && model.reloads == 0);
+    store(&cache, model, seq(400, 4));
+    CHECK(cache.prefetch_one());
+    CHECK(cache.entries() == 2 && cache.tokens() == 7 && cache.host_tokens() == 13);
+    CHECK(cache.prefetches() == 1 && cache.prefetch_hits() == 0);
+    CHECK(cache.demotions() == 3 && cache.evictions() == 0);
+    CHECK(state_of(model, cache.find(newer.data(), 3, true)) == newer);
+    CHECK(cache.find(newer.data(), 3, true) != nullptr);
+    CHECK(model.reloads == 1 && cache.prefetch_hits() == 1);
+    CHECK(cache.prefetch_one());
+    store(&cache, model, seq(500, 3));
+    CHECK(cache.demotions() == 4 && cache.evictions() == 0);
+    CHECK(state_of(model, cache.find(older.data(), 3, true)) == older);
+    CHECK(model.reloads == 3 && cache.prefetch_hits() == 1);
+}
+
+void check_idle_prefetch_limits_and_failure() {
+    FakeModel model;
+    Cache capped(10, 1);
+    capped.set_host_budget(100);
+    store(&capped, model, seq(100, 2));
+    store(&capped, model, seq(200, 2));
+    CHECK(!capped.prefetch_one() && model.reloads == 0);
+
+    Cache cache(10, 3);
+    cache.set_host_budget(100);
+    const auto small = seq(100, 3);
+    store(&cache, model, small);
+    store(&cache, model, seq(200, 9));
+    CHECK(!cache.prefetch_one() && model.reloads == 0);
+    store(&cache, model, seq(300, 4));
+    model.fail_reload = true;
+    CHECK(!cache.prefetch_one() && model.reloads == 1);
+    CHECK(cache.host_tokens() == 12 && cache.tokens() == 4 && cache.evictions() == 0);
+    CHECK(cache.promotions() == 0 && cache.prefetches() == 0);
+    model.fail_reload = false;
+    CHECK(state_of(model, cache.find(small.data(), 3, true)) == small);
+    CHECK(cache.promotions() == 1 && cache.prefetch_hits() == 0);
+}
+
 void check_failed_offload_does_not_empty_the_host_tier() {
     FakeModel model;
     Cache cache(10, 8);
@@ -263,7 +314,7 @@ void save_sample(const FakeModel& model) {
     CHECK(cache.save(kSavedPath, "model-a", &error));
 }
 
-void check_save_and_load_round_trip() {
+void check_save_and_load_round_trip(bool prefetch) {
     FakeModel model;
     save_sample(model);
 
@@ -273,6 +324,7 @@ void check_save_and_load_round_trip() {
     std::string error;
     CHECK(cache.load(fresh, kSavedPath, "model-a", &error));
     CHECK(cache.host_entries() == 3 && cache.entries() == 0 && cache.host_tokens() == 24);
+    if (prefetch) CHECK(cache.prefetch_one());
 
     const auto p1 = seq(100, 8), p2 = seq(200, 8), p3 = seq(300, 8);
     const auto* hit = cache.find(p1.data(), 8, true);
@@ -281,9 +333,11 @@ void check_save_and_load_round_trip() {
     CHECK(state_of(fresh, cache.find(p2.data(), 8, true)) == p2);
     // The stale-logits flag survives: an exact repeat does not use p3.
     CHECK(cache.find(p3.data(), 8, true) == nullptr);
+    CHECK(cache.prefetch_hits() == 0);
     auto longer = p3;
     longer.push_back(9);
     CHECK(state_of(fresh, cache.find(longer.data(), 9, true)) == p3);
+    CHECK(cache.prefetch_hits() == (prefetch ? 1u : 0u));
 }
 
 void check_load_rejects_another_model() {
@@ -433,12 +487,15 @@ int main() {
     check_eviction_without_host_tier();
     check_demote_then_promote_keeps_state(false);
     check_demote_then_promote_keeps_state(true);
+    check_idle_prefetch_uses_spare_capacity();
+    check_idle_prefetch_limits_and_failure();
     check_failed_offload_does_not_empty_the_host_tier();
     check_host_budget_drops_the_oldest_parked_entry();
     check_exact_ok_false_only_serves_longer_requests();
     check_duplicate_store_keeps_one_entry();
     check_shared_prefix_len();
-    check_save_and_load_round_trip();
+    check_save_and_load_round_trip(false);
+    check_save_and_load_round_trip(true);
     check_load_rejects_another_model();
     check_load_rejects_a_truncated_file();
     check_load_keeps_the_most_recent_within_the_host_budget();

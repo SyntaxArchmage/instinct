@@ -51,8 +51,24 @@ public:
     std::size_t host_tokens() const { return host_tokens_; }
     std::size_t demotions() const { return demotions_; }
     std::size_t promotions() const { return promotions_; }
+    std::size_t prefetches() const { return prefetches_; }
+    std::size_t prefetch_hits() const { return prefetch_hits_; }
     std::uint64_t demote_ns() const { return demote_ns_; }
     std::uint64_t promote_ns() const { return promote_ns_; }
+
+    bool has_prefetch_room() const { return host_entries() != 0 && fits(1); }
+
+    bool prefetch_one() {
+        if (!has_prefetch_room()) return false;
+        for (auto candidate = entries_.rbegin(); candidate != entries_.rend(); ++candidate) {
+            if (!candidate->image || !fits(candidate->prompt.size())) continue;
+            if (!reload(*candidate)) return false;
+            candidate->prefetched = true;
+            ++prefetches_;
+            return true;
+        }
+        return false;
+    }
 
     // Semantic pin: an entry pinned for N seconds is passed over when the cache
     // picks something to park or evict, for as long as anything unpinned can
@@ -114,6 +130,10 @@ public:
         const Iter hit = found->second;
         entries_.splice(entries_.end(), entries_, hit);
         if (hit->image && !promote(hit)) return nullptr;
+        if (hit->prefetched) {
+            hit->prefetched = false;
+            ++prefetch_hits_;
+        }
         return &hit->session;
     }
 
@@ -139,6 +159,7 @@ public:
                 typename ModelT::HostImage image;
                 if (!entry.session.offload(&image, error)) return false;
                 entry.image = std::move(image);
+                entry.prefetched = false;
                 tokens_ -= length;
                 --resident_;
                 host_tokens_ += length;
@@ -305,6 +326,7 @@ private:
         bool exact_ok = true;
         // Zero (the epoch) means not pinned.
         std::chrono::steady_clock::time_point pinned_until{};
+        bool prefetched = false;
     };
     using Iter = typename std::list<Entry>::iterator;
 
@@ -376,6 +398,7 @@ private:
             ++evictions_;
         }
         it->image = std::move(image);
+        it->prefetched = false;
         tokens_ -= length;
         --resident_;
         host_tokens_ += length;
@@ -383,10 +406,13 @@ private:
         return true;
     }
 
+    bool fits(std::size_t length) const {
+        return resident_ < max_entries_ && length <= budget_ - tokens_;
+    }
+
     // Frees device room for `prompt_len` more tokens and one more entry.
     void shed_device(std::size_t prompt_len, const Entry* keep) {
-        while (resident_ > 0 &&
-               (tokens_ + prompt_len > budget_ || resident_ >= max_entries_)) {
+        while (resident_ > 0 && !fits(prompt_len)) {
             const Iter victim = first_resident();
             if (!demote(victim, keep)) {
                 drop(victim);
@@ -400,18 +426,19 @@ private:
     bool promote(Iter it) {
         const std::size_t length = it->prompt.size();
         shed_device(length, &*it);
-        if (tokens_ + length > budget_ || resident_ >= max_entries_) {
+        if (!fits(length) || !reload(*it)) {
             drop(it);
             return false;
         }
+        return true;
+    }
+
+    bool reload(Entry& entry) {
         const auto start = std::chrono::steady_clock::now();
-        std::string error;
-        if (!it->session.reload(*it->image, &error)) {
-            drop(it);
-            return false;
-        }
+        if (!entry.session.reload(*entry.image)) return false;
         promote_ns_ += since(start);
-        it->image.reset();
+        entry.image.reset();
+        const std::size_t length = entry.prompt.size();
         host_tokens_ -= length;
         tokens_ += length;
         ++resident_;
@@ -435,6 +462,8 @@ private:
     std::size_t evictions_ = 0;
     std::size_t demotions_ = 0;
     std::size_t promotions_ = 0;
+    std::size_t prefetches_ = 0;
+    std::size_t prefetch_hits_ = 0;
     std::uint64_t demote_ns_ = 0;
     std::uint64_t promote_ns_ = 0;
     std::size_t pins_overridden_ = 0;

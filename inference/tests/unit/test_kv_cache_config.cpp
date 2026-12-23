@@ -38,6 +38,7 @@ void check_minimal_file_uses_defaults() {
     CHECK(config.shared_prefix_snapshot && !config.pending_dedup &&
           !config.semantic_pin && !config.persist);
     CHECK(config.prefix_checkpoint_tokens == 0);
+    CHECK(!config.idle_prefetch);
 }
 
 void check_full_file_is_parsed() {
@@ -68,12 +69,17 @@ void check_host_tier_is_parsed() {
     const auto path = write_temp(
         "kvcfg-host.json",
         R"({"schema": "kv-cache-config.v1", "kv_tier": "host_offload",
-            "host_cache_tokens": 65536})");
+            "host_cache_tokens": 65536, "idle_prefetch": true})");
     KvCacheConfig config;
     std::string error;
     CHECK(load_kv_cache_config(path, &config, &error));
     CHECK(config.kv_tier == instinct::runtime::KvTier::HostOffload);
     CHECK(config.host_cache_tokens == 65536);
+    CHECK(config.idle_prefetch);
+    CHECK(instinct::runtime::kv_cache_config_json(config).find("\"idle_prefetch\": true") !=
+          std::string::npos);
+    CHECK(!load_kv_cache_config(write_temp("kvcfg-prefetch-bad.json",
+        R"({"schema": "kv-cache-config.v1", "idle_prefetch": 1})"), &config, &error));
 }
 
 void check_bad_integer_fields_are_rejected() {

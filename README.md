@@ -94,6 +94,13 @@ so shared full blocks stay immutable; offload/reload writes a fresh image.
 Paged attention is bitwise with the contiguous path, and the existing
 `Session`/`InterleavedSessions` stack is unchanged.
 
+With the CUDA prompt cache enabled, `--kv-cache-config` accepts a JSON file
+such as `{"schema":"kv-cache-config.v1","kv_tier":"host_offload","idle_prefetch":true}`.
+After 50 ms without work, the executor reloads at most one recent host entry
+that fits without eviction. A request arriving during the copy can still wait
+for it. Both `idle_prefetch` and `async_offload` require `host_offload` and
+default to `false`; they can be enabled independently.
+
 The table below includes the exact-hit clone benchmark (a second identical
 request after a 4096-token aligned prompt, isolating clone + one decode token
 from prefill), a suffix-hit benchmark (a cached 4096-token prompt extended by a

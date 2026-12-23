@@ -14,22 +14,27 @@ server log that the offload server really parked and rebuilt entries (otherwise
 the comparison would prove nothing).
 
   python3 benchmark/harness/offload_parity.py --model <gguf> \
-      --server build-cuda-release/inference/instinct-server
+      --server build-cuda-release/inference/instinct-server --async-offload --idle-prefetch
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
+import server_parity  # noqa: E402
 
 NEW_TOKENS = 32
 PROMPT_TOKENS = 1024
+PARKED_TOKENS = 384
+RESIDENT_TOKENS = 512
 
 
 def prompt(start: int, count: int = PROMPT_TOKENS) -> list[int]:
@@ -44,6 +49,7 @@ def generate(port: int, tokens: list[int]) -> dict:
 
 def sequence() -> list[tuple[str, list[int]]]:
     a, b, c = prompt(1000), prompt(5000), prompt(9000)
+    small = prompt(30000, PARKED_TOKENS)
     return [
         ("A", a),               # miss, stored
         ("B", b),               # miss; parks A
@@ -54,7 +60,12 @@ def sequence() -> list[tuple[str, list[int]]]:
         ("C-again", c),
     ] + [(f"{name}-round{n}", tokens)
          for n in range(2, 6)    # steady state: parked blocks get reused
-         for name, tokens in (("A", a), ("B", b), ("C", c))]
+         for name, tokens in (("A", a), ("B", b), ("C", c))] + [
+        ("small", small),
+        ("large", prompt(40000)),
+        ("leave-room", prompt(50000, RESIDENT_TOKENS)),
+        ("after-idle", small),
+    ]
 
 
 def run(args, name: str, extra: list[str]) -> tuple[list[dict], str]:
@@ -68,6 +79,14 @@ def run(args, name: str, extra: list[str]) -> tuple[list[dict], str]:
     results = []
     try:
         for label, tokens in sequence():
+            if label == "after-idle" and name == "offload":
+                time.sleep(0.1)
+                expected = RESIDENT_TOKENS + (PARKED_TOKENS if args.idle_prefetch else 0)
+                stats = server_parity.poll_stats(
+                    port, lambda row: row["prefill_cache_tokens"] == expected, 5)
+                if stats["prefill_cache_tokens"] != expected:
+                    bench.fail(f"expected {expected} resident tokens after idle, "
+                               f"got {stats['prefill_cache_tokens']}", bench.EXIT_PARTIAL)
             results.append({"label": label, **generate(port, tokens)})
     finally:
         bench.stop_server(process)
@@ -80,11 +99,18 @@ def main(argv=None) -> int:
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--port", type=int, default=18081)
     p.add_argument("--startup-timeout-s", type=float, default=900)
+    p.add_argument("--async-offload", action="store_true")
+    p.add_argument("--idle-prefetch", action="store_true")
+    p.add_argument("--paged", action="store_true")
     args = p.parse_args(argv)
 
     config = Path(tempfile.mkdtemp(prefix="offload-parity-")) / "kvcfg.json"
-    config.write_text('{"schema": "kv-cache-config.v1", "kv_tier": '
-                      '"host_offload", "host_cache_tokens": 16384}')
+    config.write_text(json.dumps({
+        "schema": "kv-cache-config.v1", "kv_tier": "host_offload",
+        "host_cache_tokens": 16384, "async_offload": args.async_offload,
+        "idle_prefetch": args.idle_prefetch,
+        "backend": "paged_radix" if args.paged else "contiguous_snapshot",
+    }))
 
     reference, _ = run(args, "reference", ["--prefill-cache-tokens", "0"])
     # Device budget: one 1024-token prompt plus a little, so every new prompt
@@ -117,10 +143,18 @@ def main(argv=None) -> int:
     # The rebuilt entries must actually have served their requests.
     print(f"mean demotion {float(summary.group(2)) / demotions:.1f} ms, "
           f"mean promotion {float(summary.group(4)) / promotions:.1f} ms")
-    for label in ("A-again", "A-extended", "B-again"):
+    if args.idle_prefetch:
+        idle = re.search(r"idle prefetch: promotions=(\d+) hits=(\d+)", log)
+        if not idle or idle.groups() != ("1", "1"):
+            print("FAIL: expected exactly one idle promotion and one hit")
+            failures += 1
+        else:
+            print(idle.group(0))
+    for label, expected in (("A-again", PROMPT_TOKENS), ("A-extended", PROMPT_TOKENS),
+                            ("B-again", PROMPT_TOKENS), ("after-idle", PARKED_TOKENS)):
         got = next(r for r in offload if r["label"] == label)
-        if got["timings"]["cache_n"] == 0:
-            print(f"FAIL: {label} missed the cache")
+        if got["timings"]["cache_n"] != expected:
+            print(f"FAIL: {label} did not reuse exactly {expected} tokens")
             failures += 1
     if failures:
         print(f"FAIL: {failures} problem(s)")

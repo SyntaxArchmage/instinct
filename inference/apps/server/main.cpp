@@ -137,7 +137,7 @@ void usage() {
         "  --kv-cache-config FILE  kv-cache-config.v1 JSON (default: built-in). Accepted:\n"
         "                       shared_prefix_snapshot (default on), kv_tier host_offload\n"
         "                       (cuda only, needs the prefill cache on), async_offload\n"
-        "                       (needs kv_tier host_offload), prefill_chunk\n"
+        "                       and idle_prefetch (need kv_tier host_offload), prefill_chunk\n"
         "                       (overrides --prefill-chunk), prefix_checkpoint_tokens\n"
         "                       (periodic prefix checkpoints, 0 disables), schedule_policy\n"
         "                       (fcfs|lpm), persist\n"
@@ -776,6 +776,11 @@ public:
         return take_locked();
     }
 
+    bool idle_for(std::chrono::milliseconds duration) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return !ready_.wait_for(lock, duration, [this] { return closed_ || !tasks_.empty(); });
+    }
+
     // Queue depth and active count read in one critical section. `pop()` takes
     // its count under this same lock, so a snapshot cannot see a task both
     // queued and active (or in neither). A task ending briefly counts in both
@@ -1368,6 +1373,7 @@ struct ExecutorOptions {
     bool semantic_pin = false;
     std::uint32_t prefix_checkpoint_tokens = 0;
     bool async_offload = instinct::runtime::KvCacheConfig{}.async_offload;
+    bool idle_prefetch = instinct::runtime::KvCacheConfig{}.idle_prefetch;
 };
 
 template <typename ModelT>
@@ -1896,6 +1902,10 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             run_serially(held.task, std::move(held.active), held.queue_ns);
             continue;
         }
+        if (options.idle_prefetch && cache.has_prefetch_room() &&
+            queue->idle_for(std::chrono::milliseconds(50)) && cache.prefetch_one()) {
+            publish_cache_gauges(cache, stats);
+        }
         auto handoff = queue->pop();
         if (!handoff) break;  // closed and drained
         const auto queue_ns = account(handoff->first);
@@ -1923,6 +1933,10 @@ void run_executor(const ModelT& model, TaskQueue* queue,
                      dedup_waits, cache.pins_overridden());
     }
     if (options.host_cache_tokens != 0) {
+        if (options.idle_prefetch) {
+            std::fprintf(stderr, "instinct-server: idle prefetch: promotions=%zu hits=%zu\n",
+                         cache.prefetches(), cache.prefetch_hits());
+        }
         std::fprintf(stderr,
                      "instinct-server: host tier: demotions=%zu (%.1f ms) "
                      "promotions=%zu (%.1f ms) parked=%zu entries / %zu tokens\n",
@@ -2252,6 +2266,7 @@ struct ServeOptions {
     bool semantic_pin = false;
     std::uint32_t prefix_checkpoint_tokens = 0;
     bool async_offload = instinct::runtime::KvCacheConfig{}.async_offload;
+    bool idle_prefetch = instinct::runtime::KvCacheConfig{}.idle_prefetch;
 };
 
 template <typename ModelT>
@@ -2377,7 +2392,7 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
                                            options.schedule_lpm, options.pending_dedup,
                                            options.semantic_pin,
                                            options.prefix_checkpoint_tokens,
-                                           options.async_offload};
+                                           options.async_offload, options.idle_prefetch};
     // One thread: the model is one stream, so a second executor would contend
     // for it rather than add capacity. The queue needs no throttle for that.
     std::thread executor([&queue, &model, executor_options, &stats,
@@ -2600,10 +2615,10 @@ int main(int argc, char** argv) {
                      "instinct-server: backend paged_radix needs --backend cuda\n");
         return 2;
     }
-    if (kv_cache_config.async_offload &&
+    if ((kv_cache_config.async_offload || kv_cache_config.idle_prefetch) &&
         kv_cache_config.kv_tier != instinct::runtime::KvTier::HostOffload) {
-        std::fprintf(stderr,
-                     "instinct-server: async_offload needs kv_tier host_offload\n");
+        std::fprintf(stderr, "instinct-server: %s needs kv_tier host_offload\n",
+                     kv_cache_config.async_offload ? "async_offload" : "idle_prefetch");
         return 2;
     }
     if (kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload &&
@@ -2658,7 +2673,7 @@ int main(int argc, char** argv) {
         kv_cache_config.pending_dedup,
         kv_cache_config.semantic_pin,
         kv_cache_config.prefix_checkpoint_tokens,
-        kv_cache_config.async_offload};
+        kv_cache_config.async_offload, kv_cache_config.idle_prefetch};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;
