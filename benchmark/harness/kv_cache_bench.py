@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Exact-hit clone benchmark for the paged KV cache backend.
+"""Paged KV cache readout benchmark (clone exact-hit, cold prefill, decode).
 
-Starts a base and a candidate `instinct-server` alternately, prefills one
-aligned prompt, then times a second identical request: that request is an exact
-`PrefillCache` hit, so its latency is the state clone plus one decode token.
-This isolates the full-block zero-copy `clone_state` path from prefill cost.
+Starts a base and a candidate `instinct-server` alternately. The default
+`exact-hit` workload prefills one aligned prompt, then times a second identical
+request: that request is an exact `PrefillCache` hit, so its latency is the
+state clone plus one decode token. `prefill` times a cold paged prefill and
+`decode` times a cold prefill plus a fixed number of decode tokens.
 
   python3 benchmark/harness/kv_cache_bench.py bench \
     --model <gguf> \
@@ -84,31 +85,41 @@ def measure_hit(server: Path, model: Path, config: Path, prompt_tokens: int,
         bench.stop_server(process)
 
 
-def measure_prefill(server: Path, model: Path, config: Path,
-                    prompt_tokens: int, prefill_chunk: int,
-                    timeout_s: float) -> dict:
+def measure_cold(server: Path, model: Path, config: Path,
+                 prompt_tokens: int, max_new_tokens: int, prefill_chunk: int,
+                 timeout_s: float) -> dict:
     port = bench.free_port()
     command = [
         str(server), "--model", str(model), "--backend", "cuda",
         "--port", str(port), "--prefill-chunk", str(prefill_chunk),
         "--prefill-cache-tokens", "0",
-        "--kv-cache-config", str(config),
+        *bench.kv_cache_config_command_args(config),
     ]
     bench.check_gpu_idle(bench.hardware_info())
     process, _ = bench.start_server(command, port, 300.0, "kv-cache-bench-")
     try:
         tokens = bench.range_prompt_tokens(1000, prompt_tokens)
-        body = bench.generate_body(bench.token_csv(tokens), 1, 1, eos=-1,
-                                   temperature=0.0).encode()
+        body = bench.parity_generate_body(bench.token_csv(tokens),
+                                          max_new_tokens)
         _, payload = bench.http_json(f"http://127.0.0.1:{port}/generate",
                                      timeout_s, body)
         timings = payload.get("timings") or {}
         if (timings.get("prompt_n") != prompt_tokens or
-                timings.get("cache_n") != 0):
+                timings.get("cache_n") != 0 or
+                timings.get("predicted_n") != max_new_tokens):
             raise bench.BenchError(
-                f"expected a cold prefill for {prompt_tokens} tokens, got "
-                f"timings={timings}")
-        return {"prompt_ms": float(timings["prompt_ms"]),
+                f"expected a cold prefill and {max_new_tokens} decode tokens, "
+                f"got timings={timings}")
+        try:
+            prompt_ms = float(timings["prompt_ms"])
+            predicted_ms = float(timings["predicted_ms"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise bench.BenchError(
+                f"missing cold timing fields in {timings}") from error
+        if predicted_ms <= 0.0:
+            raise bench.BenchError(
+                f"expected positive predicted_ms, got {predicted_ms}")
+        return {"prompt_ms": prompt_ms, "predicted_ms": predicted_ms,
                 "tokens": payload.get("tokens")}
     finally:
         bench.stop_server(process)
@@ -119,15 +130,19 @@ def bench_ab(args, config: Path) -> list[dict]:
     labels = {name: server_label(path) for name, path in servers.items()}
     rows = {name: [] for name in servers}
     prefill = args.workload == "prefill"
+    decode = args.workload == "decode"
+    cold = prefill or decode
     for rep in range(args.reps):
         order = ["base", "candidate"] if rep % 2 == 0 else ["candidate", "base"]
         for name in order:
-            if prefill:
-                measured = measure_prefill(
+            if cold:
+                max_new_tokens = args.max_new_tokens if decode else 1
+                measured = measure_cold(
                     servers[name], args.model, config, args.prompt_tokens,
-                    args.prefill_chunk, args.timeout_s)
+                    max_new_tokens, args.prefill_chunk, args.timeout_s)
+                metric = "predicted_ms" if decode else "prompt_ms"
                 print(f"{name} rep {rep + 1}/{args.reps}: "
-                      f"prompt_ms={measured['prompt_ms']:.3f}", flush=True)
+                      f"{metric}={measured[metric]:.3f}", flush=True)
             else:
                 measured = measure_hit(servers[name], args.model, config,
                                        args.prompt_tokens, args.timeout_s)
@@ -138,7 +153,12 @@ def bench_ab(args, config: Path) -> list[dict]:
     tokens = [v["tokens"] for values in rows.values() for v in values]
     if any(value != tokens[0] for value in tokens):
         raise bench.BenchError("candidate and base produced different tokens")
-    metrics = ("prompt_ms",) if prefill else ("prompt_ms", "wall_ms")
+    if prefill:
+        metrics = ("prompt_ms",)
+    elif decode:
+        metrics = ("predicted_ms",)
+    else:
+        metrics = ("prompt_ms", "wall_ms")
     medians = {
         name: {metric: statistics.median(v[metric] for v in values)
                for metric in metrics}
@@ -149,13 +169,24 @@ def bench_ab(args, config: Path) -> list[dict]:
     elif prefill:
         scenario = (f"paged_prefill-p{args.prompt_tokens}"
                     f"-chunk{args.prefill_chunk}")
+    elif decode:
+        scenario = (f"paged_decode-p{args.prompt_tokens}"
+                    f"-chunk{args.prefill_chunk}-new{args.max_new_tokens}")
     else:
         scenario = f"paged_radix_clone-exact-hit-{args.prompt_tokens}"
-    notes = {
-        "prompt_ms": ("median cold prefill; tokens match" if prefill else
-                      "median clone + 1-token decode; tokens match"),
-        "wall_ms": "median HTTP wall; tokens match",
-    }
+    if prefill:
+        notes = {"prompt_ms": "median cold prefill; tokens match"}
+    elif decode:
+        notes = {
+            "predicted_ms": (f"median server predicted_ms over "
+                             f"{args.max_new_tokens} decode tokens after cold "
+                             "prefill; tokens match"),
+        }
+    else:
+        notes = {
+            "prompt_ms": "median clone + 1-token decode; tokens match",
+            "wall_ms": "median HTTP wall; tokens match",
+        }
     out = []
     for metric in metrics:
         base = medians["base"][metric]
@@ -242,9 +273,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--candidate-server", type=Path, required=True)
     run.add_argument("--kv-cache-config", type=Path, default=None,
                      help="kv-cache-config.v1 JSON (default: paged_radix)")
-    run.add_argument("--workload", choices=("exact-hit", "prefill"),
+    run.add_argument("--workload", choices=("exact-hit", "prefill", "decode"),
                      default="exact-hit")
     run.add_argument("--prefill-chunk", type=int, default=128)
+    run.add_argument("--max-new-tokens", type=int, default=64,
+                     help="decode tokens timed by the decode workload")
     run.add_argument("--prompt-tokens", type=int, default=4096)
     run.add_argument("--reps", type=int, default=3)
     run.add_argument("--scenario", default=None)
@@ -263,6 +296,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("prompt-tokens and reps must be positive")
     if args.prefill_chunk <= 0:
         parser.error("prefill-chunk must be positive")
+    if args.max_new_tokens <= 0:
+        parser.error("max-new-tokens must be positive")
     for binary in (args.base_server, args.candidate_server):
         if not binary.is_file():
             parser.error(f"server not found: {binary}")

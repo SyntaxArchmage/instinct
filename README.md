@@ -96,8 +96,10 @@ Paged attention is bitwise with the contiguous path, and the existing
 
 The table below includes the exact-hit clone benchmark (a second identical
 request after a 4096-token aligned prompt, isolating clone + one decode token
-from prefill) and cold paged prefill benchmarks with two-row/GQA-paired paged
-prefill kernels. On workloads that also prefill a suffix, hit latency is still
+from prefill), cold paged prefill benchmarks with two-row/GQA-paired paged
+prefill kernels, and a cold paged decode benchmark (prefill a 512-token prompt,
+then time 64 decode tokens with the server's `predicted_ms`). On workloads that
+also prefill a suffix, hit latency is still
 dominated by prefill compute rather than clone; GDN recurrent state and partial
 tails are still copied, the pool is preallocated, and `PagedRadixCache`
 token-hash `probe/take/insert` is still not wired into serving.
@@ -129,6 +131,13 @@ python3 benchmark/harness/kv_cache_bench.py bench \
   --base-server /tmp/base/build-cuda-release/inference/instinct-server \
   --candidate-server build-cuda-release/inference/instinct-server \
   --workload prefill --prompt-tokens 2048 --prefill-chunk 128 --reps 3 \
+  --csv benchmark/readout/kv-cache.csv --readme README.md
+
+python3 benchmark/harness/kv_cache_bench.py bench \
+  --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --base-server /tmp/base/build-cuda-release/inference/instinct-server \
+  --candidate-server build-cuda-release/inference/instinct-server \
+  --workload decode --prompt-tokens 512 --max-new-tokens 64 --reps 3 \
   --csv benchmark/readout/kv-cache.csv --readme README.md
 
 python3 benchmark/harness/kv_cache_bench.py report \
