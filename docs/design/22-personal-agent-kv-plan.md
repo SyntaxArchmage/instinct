@@ -217,6 +217,7 @@ Status: analysis
   - 试过的无效改动：给新 pinned 块留 25% 增长余量并放宽复用容忍度，冷启动成本反而增加约 25%（降级总计 8.7 s），已撤回。原因：这个负载里净新增 parked 条目（41 次降级 − 18 次搬回 = 23）都必须新 pin，没有可复用的块。
   - 回归：tier 关闭时的默认路径（512 前缀）cache 开均值 0.457 s，cache 关 1.445 s，与之前一致。
   - 限制：同步降级与搬回都在请求路径上；`/stats` 未暴露 host tier 计数（`test_http.cpp` 与 Prometheus 对照脚本钉死了现有格式，改动牵连面大），目前只在 server 退出时往 stderr 打一行汇总；device 预算与 host 预算都按 token 计，不是字节。
+  - 异步降级（`async_offload`，opt-in，2026-12-23）：降级只 enqueue D2H，设备 state 直接丢弃（pool 设备上 `cudaFreeAsync` stream-ordered）；`save()` 与 drop 已降级 entry 时同步。需要 `kv_tier: host_offload`，否则 server 拒绝启动。A/B（`session_replay.py`，host tier，device 4096 token，4 session × 4 轮，3 次交替，cache-on 总时长）：同步中位 13.06 s（范围 12.97–13.19），async 中位 12.75 s（范围 12.63–13.47）。两组范围重叠，无可测提升，也无可测回退；default 保持 `false`。这个 workload 上降级不在关键路径上，收益需要降级更频繁的场景来测。
 
 **M2：KV 持久化（覆盖关机场景）**
 - 状态：`persist` + `persist_path` 已实现并通过 `persist_parity.py`（见上方当前状态固化表）。

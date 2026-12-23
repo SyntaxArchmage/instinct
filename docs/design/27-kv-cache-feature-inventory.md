@@ -13,7 +13,7 @@ Status: analysis
 | Feature | 来源 | 现状 | 无损 |
 |---|---|---|---|
 | `idle_prefetch` | 25 待做 | 未实现，无 config key | 是 |
-| `async_offload` | 25 待做 | 未实现；`PrefillCache::demote` 同步执行 | 是 |
+| `async_offload` | 25 | 已实现，opt-in，default off；A/B 结论见 22 | 是 |
 | lossless perf 候选 | 26 OPEN | 未实施（6 项，见 26 OPEN） | 是 |
 | mixed paged/contiguous batch | 22、25 尚未实现 | 未实现 | 是 |
 | mixed-representation clone | 22、25 尚未实现 | 未实现 | 是 |

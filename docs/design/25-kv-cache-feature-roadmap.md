@@ -31,7 +31,8 @@
 | 父任务等待 join 时 pin | `semantic_pin`（请求参数 `pin=<秒>`） | 已做 |
 | KV 精度阶梯 | `kv_tier` 增加量化取值 | 待做 |
 | 近似复用（跨模型 / 跨 session） | `approx_reuse` | 待做 |
-| 按 idle 预测预取、异步降级 | `idle_prefetch`、`async_offload` | 待做 |
+| 按 idle 预测预取 | `idle_prefetch` | 待做（设计未定：idle 预测与 promote 策略） |
+| 异步降级 | `async_offload` | 已做，opt-in，default off（A/B 无明确提升，见 22） |
 
 实现顺序：`cache_generated_tokens` → `prefix_checkpoint_tokens` → `schedule_policy` → `persist` → `pending_dedup` → `semantic_pin` → `paged_radix` → 量化 → 近似复用 → 预取与异步。每个机制完成时：配置开关、单元或对拍测试、默认路径回归、在 replay 或 trace 模拟里的开/关对比。
 
@@ -117,7 +118,7 @@
   复用设计；paged
   fused grouped split kernel、GQA head grouping、fused split+gate、mixed paged/contiguous
   batch、mixed-representation clone、grouped multi-row prefill；`kv_tier` 量化
-  （fp16/int4）、`approx_reuse` / M3 go/no-go、`idle_prefetch` / `async_offload`。
+  （fp16/int4）、`approx_reuse` / M3 go/no-go、`idle_prefetch`。
 - **下一步集成约定（config / Redis 等外部组件）**：继续用 `kv-cache-config.v1` 开关、
   默认关闭，先接入配置与外部组件适配层并保持默认 behavior 与 B 路径不变；每次启用前先
   跑对应 feature-on parity 脚本（`server_parity.py`、`offload_parity.py`、
