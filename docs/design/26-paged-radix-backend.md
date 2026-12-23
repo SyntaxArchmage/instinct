@@ -923,6 +923,7 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     （现在 `paged_combine_final` 在 combine barrier 之后才读 gate，每次 combine 尾部多等
     一次 global load；最多收回 serial gate/q8 融合里 fused combine 的 +0.57 ms / 64
     token，需对比 Gated true/false 的 ptxas 寄存器数）。
+  - 明确不做（2026-12-23 盘点）：用 `PagedRadixCache` 接管 serving 的前缀 hit 路径（不加 switch，default 不变）。理由：radix 命中只在 128 对齐的边界；同一个 2000-token 共享前缀上，它的上界是 `prefix_checkpoint_tokens=128` 的 1920 对齐点（steady prompt_ms 87.1 ms），而 `shared_prefix_snapshot` 在精确边界 2000 命中（41.5 ms），radix 被支配。GDN 状态不能回退，hit 边界仍需要 GDN 快照；KV 共享已由 checkpoint/snapshot 的 clone 路径覆盖（代码结构推断，未单独测量）。
   - 明确不做（已考虑并跳过）：prefill walk 的 block 边界 pair loop（warp stall 采样中 branch resolving
     5.5%，kernel 占 prefill 12.6%（81.7 / 646 ms），同口径上限约 0.7% 端到端，ncu 评估后不
     实施）；grouped multi-row prefill writer（interleave driver 逐条执行 prefill

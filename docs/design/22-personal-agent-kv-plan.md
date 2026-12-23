@@ -25,7 +25,7 @@ Status: analysis
 | 机制 | 代表性场景 / 证据 | 已测得效果 |
 |---|---|---|
 | 基础 `PrefillCache` | `session_replay.py` 512-token 共享前缀，cache off / on | 均值约 1.43–1.45 s → 0.45 s（约 -68%） |
-| `shared_prefix_snapshot` | `session_replay.py` 2048 prefix，4 session × 4 轮 | 1.164/1.179 s → 0.705/0.707 s（-39–40%）；后两个 session 首轮 3.97 s → 0.25 s |
+| `shared_prefix_snapshot` | `session_replay.py` 2048 prefix，4 session × 4 轮 | 1.164/1.179 s → 0.705/0.707 s（-39–40%）；后两个 session 首轮 3.97 s → 0.25 s；2026-12-23 默认开启，2000-token 非对齐前缀 steady prompt_ms 670.1 → 41.5 ms（-94%） |
 | `kv_tier: host_offload` | `session_replay.py` 6×4，2048 prefix，device 预算 4096 token | 4.386 s → 1.465 s（-67%）；冷启动 pin 约 160–235 ms/条，稳态降级 2–3 ms、搬回 6–16 ms |
 | `cache_generated_tokens` | prompt 1024 + 48 generated，下一轮重复 | prompt 132 ms 对 reference 2021 ms；等长重复 101 ms 对 1923 ms，tokens 一致 |
 | `pending_dedup` + 按需 checkpoint | 2048 共享前缀后分叉的两个请求 | 总 forward token 4224 → 2176（-48%）；等待者 `cache_n=2048` |
@@ -204,10 +204,11 @@ Status: analysis
 - 与 `PrefillCache` 做 A/B，比较 reconstruction rate 与 TTFT。
 - 确认 block id 到 device buffer 的绑定，缺什么补什么。
 - 不引入 owner：单用户场景下能复用就复用（见 24）。
-- **已实现：`shared_prefix_snapshot`**（commit 见 git log）。请求与已存 prompt 共享长度 L 的前缀（L ≥ 64 且 < 请求长度）、且没有 entry 恰好结束在 L 时，先单独预填前缀并存成一个 entry，后续共享该前缀的 session 直接命中。原因：GDN recurrent state 不能回退，只有恰好在 L 处保存的 state 才能服务该前缀。
+- **已实现并默认开启：`shared_prefix_snapshot`**（2026-12-23 切换默认，commit 见 git log）。请求与已存 prompt 共享长度 L 的前缀（L ≥ 64 且 < 请求长度）、且没有 entry 恰好结束在 L 时，先单独预填前缀并存成一个 entry，后续共享该前缀的 session 直接命中。原因：GDN recurrent state 不能回退，只有恰好在 L 处保存的 state 才能服务该前缀。
   - 路径：默认请求走 interleaving driver（`admit_generation`），不是 `acquire_prefilled_source`（后者只服务 MTP）。helper `ensure_shared_prefix_snapshot` 在两条路径的 lookup 之前调用。
   - 测量（`session_replay.py`，4 session × 4 轮，共享前缀 2048 token，idle 0.25 缩放，cache 开）：默认配置均值 1.164 / 1.179 s；`shared_prefix_snapshot: true` 均值 0.705 / 0.707 s（降 39–40%）。第 2、3 个 session 的首轮从约 3.97 s 降到 0.25 s；第 1 个共享 session 首轮 4.01 s（默认 3.96 s），多出约 0.05 s 的快照开销。
   - 回归：默认配置、512 token 前缀，cache 开均值 0.457 s（之前 0.445–0.457 s），cache 关 1.458 s（之前 1.416–1.454 s），无回退。
+  - 默认开启的验证（2026-12-23，默认 contiguous_snapshot 路径）：2000 token（非 128/256 对齐）共享前缀 + 96 token 不同后缀，5 个顺序请求，steady-state（req3–5 中位）prompt_ms 670.1 → 41.5 ms（-94%）；`session_replay.py`（cache 开，3 次交替）总时长 4.222 → 2.420 s（-43%）；batch c8 burst（3 次交替）3.130 → 3.132 req/s，无回退；默认配置与 snapshot 配置的 `server_parity.py` 均 0 fail，`generated_cache_parity.py` PASS，full ctest 58/58。关闭方法：kv-cache-config 写 `"shared_prefix_snapshot": false`。边界检查改用 `prefix_match_len`，避免 `exact_ok` fallback 跳过 generated-token entry。
   - 限制：快照预填同步执行，期间阻塞 executor 且不可取消；`/stats` 的 hit 与 reused_tokens 把快照命中也算进去，不区分。
 - **已实现：`kv_tier: host_offload`**。device 预算要淘汰的 `PrefillCache` 条目改为降级到主机 pinned 内存（KV 已用部分、GDN state、last hidden），命中时重建回显存；`host_cache_tokens` 为 host tier 的 token 预算。`DeviceModel::offload_state` / `reload_state`、`Session::offload` / `reload`、`PinnedBuffer`（含空闲块池）。CPU backend 不支持，server 直接拒绝。
   - 正确性：`benchmark/harness/offload_parity.py`。device 预算约一个 prompt，7 个请求加 4 轮循环（共 19 个请求）强制降级与搬回，贪心生成 32 token 与 cache 关闭的参考 server 逐 token 比较，全部一致；并从 server log 确认确实发生了降级与搬回（18 次降级、15 次搬回）。命中请求的 prompt 耗时约 13 ms，参考为约 1850 ms。

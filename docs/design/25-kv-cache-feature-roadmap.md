@@ -26,7 +26,7 @@
 
 | 机制 | 配置 key | 状态 |
 |---|---|---|
-| 跨 session 共享前缀快照 | `shared_prefix_snapshot` | 已做 |
+| 跨 session 共享前缀快照 | `shared_prefix_snapshot` | 已做，默认开启（2026-12-23） |
 | 并发同前缀写入去重 | `pending_dedup` | 已做 |
 | 父任务等待 join 时 pin | `semantic_pin`（请求参数 `pin=<秒>`） | 已做 |
 | KV 精度阶梯 | `kv_tier` 增加量化取值 | 待做 |
@@ -60,7 +60,7 @@
   summary.json` 保存了 base 与 s1–s8 分段数据。
 - **已验收的 B 组机制及效果**：
   - 基础 `PrefillCache`：512-token replay 约 1.43–1.45 s → 0.45 s（-68%）。
-  - `shared_prefix_snapshot`：2048-prefix 4×4 replay 约 1.17 s → 0.71 s（-39–40%）。
+  - `shared_prefix_snapshot`：2048-prefix 4×4 replay 约 1.17 s → 0.71 s（-39–40%）；2026-12-23 默认开启后，2000-token 非对齐共享前缀 steady prompt_ms -94%，session replay（cache 开）-43%，batch c8 无回退。
   - `cache_generated_tokens`：prompt+48 generated 的下一轮 cache 命中 132 ms 对 2021 ms；
     等长重复 101 ms 对 1923 ms，tokens 一致。
   - `kv_tier: host_offload`：6×4 replay（2048 prefix，device 4096 token）4.386 s →
