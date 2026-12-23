@@ -32,7 +32,7 @@
 | [23-kv-cache-backend-config.md](23-kv-cache-backend-config.md) | KV cache backend（A：分页 radix；B：连续快照）与机制开关，JSON 配置驱动，支持消融（`owner_key` 部分由 24 取代） | superseded |
 | [24-kv-cache-backend-config-v2.md](24-kv-cache-backend-config-v2.md) | 取代 23：沿用 backend 与机制开关，去掉 owner 抽象（单用户，能复用就复用） | decided |
 | [25-kv-cache-feature-roadmap.md](25-kv-cache-feature-roadmap.md) | KV cache 机制路线：A 组与 SGLang 对等、B 组 personal agent 特化、idle prefetch 策略与外部缓存 v1 设计 | decided |
-| [26-paged-radix-backend.md](26-paged-radix-backend.md) | paged radix backend（A）：host 元数据、CUDA paged 算子、device pool、paged 模型状态、`PagedDeviceModel` server 接入与 clone full-block 零拷贝共享现状；GDN 复用 OPEN | analysis |
+| [26-paged-radix-backend.md](26-paged-radix-backend.md) | paged radix backend（A）：host 元数据、CUDA paged 算子、device pool、`PagedDeviceModel` server 接入、clone full-block 共享与 GDN recurrent state COW | analysis |
 | [27-kv-cache-feature-inventory.md](27-kv-cache-feature-inventory.md) | KV cache feature 盘点与 ready 判据：各 todo feature 的现状、无损与否，以及 regression 与 default 选型的判据 | analysis |
 
 ## Open questions

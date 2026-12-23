@@ -10,6 +10,7 @@
 #include "runtime/cuda/device_matrix.h"
 
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -39,6 +40,12 @@ std::optional<DeviceGdnWeights> upload_gdn_weights(const Config& config,
 struct DeviceGdnState {
     runtime::cuda::DeviceBuffer window;     // [conv_kernel, conv_channels]
     runtime::cuda::DeviceBuffer recurrent;  // [n_v_heads, key_dim, value_dim]
+    std::shared_ptr<const DeviceGdnState> scan_source;
+
+    const float* scan_input() const {
+        const auto& input = scan_source ? scan_source->recurrent : recurrent;
+        return static_cast<const float*>(input.data());
+    }
 
     bool reserve(std::size_t window_values, std::size_t state_values);
 };

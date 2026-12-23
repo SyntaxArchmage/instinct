@@ -17,10 +17,12 @@ Status: analysis
 | lossless perf 候选 | 26 | 原 6 项已评估，4 项实测不保留；KV pool 直写已启用，prompt-end 预热改为复用 prefill workspace。另已启用单请求 paired-key dispatch | 是 |
 | mixed paged/contiguous batch | 22、25、26 | CUDA `DeviceModel` 已支持 mixed decode，按 KV layout 分组执行 attention，paged 行须共享同一 pool | 是 |
 | mixed-representation clone | 22、25、26 | CUDA `DeviceModel::clone_state` 已支持双向 GPU 复制，真实模型 MTP 和 decode logits 逐位一致 | 是 |
-| GDN recurrent state 跨 session 复用 | 22、25、26 OPEN | 设计未做 | 是 |
+| GDN recurrent state 跨 session 复用 | 22、25、26 | 两个 CUDA backend 的 clone 已自动启用 COW，首次 scan 直接读取共享 matrix | 是 |
 | 外部缓存接口（Redis 等） | 25 | v1 接口、格式与预算已定义，adapter 未实现 | 是 |
 | `kv_tier` 量化阶梯（fp16 / int4） | 22 M4、25 待做 | 未实现 | 否（有损） |
 | `approx_reuse` | 22 M3、25 待做 | 未实现；M3 go/no-go 未做 | 否（有损） |
+
+2026-12-23 范围收敛：GDN sharing 完成后，仅保留 `approx_reuse` 的离线 M3 评估。外部缓存、动态 pool 和 KV 量化不计入当前 ready 判据。
 
 不在本表实施范围（理由见 26）：grouped multi-row prefill writer 无 caller，接受跳过；不加 `prefix_index: radix`。显式 switch 用于保留已实现但无明确收益的路径，不为没有独立 serving 实现的索引增加空开关。`backend: paged_radix` 保留，若将来 GDN 支持任意边界恢复，再重新评估索引。
 

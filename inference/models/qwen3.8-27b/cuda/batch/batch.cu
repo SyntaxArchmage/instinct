@@ -228,7 +228,7 @@ bool DeviceModel::decode_batch_impl(const std::int32_t* tokens, int batch,
             std::vector<DeviceGdnState*>& gdn_states = scratch->gdn_states;
             for (int index = 0; index < batch; ++index) {
                 gdn_states[static_cast<std::size_t>(index)] =
-                    &states[index]->layers[layer].gdn;
+                    states[index]->layers[layer].writable_gdn();
             }
             kc::Q4Activation ssm_activation;
             status = gdn_core_batch(config_, *layers_[layer].gdn,

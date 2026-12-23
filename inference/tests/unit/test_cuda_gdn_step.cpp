@@ -182,21 +182,37 @@ void check_scan_envelope(int heads, int key_heads, int key_dim, int value_dim,
     CHECK(device_v.upload(v.data(), v.size() * sizeof(float)));
     CHECK(device_gate.upload(gate.data(), gate.size() * sizeof(float)));
     CHECK(device_beta.upload(beta.data(), beta.size() * sizeof(float)));
-    CHECK(instinct::kernel::cuda::gdn_scan(
-              static_cast<float*>(device_state.data()),
-              static_cast<const float*>(device_q.data()),
-              static_cast<const float*>(device_k.data()),
-              static_cast<const float*>(device_v.data()),
-              static_cast<const float*>(device_gate.data()),
-              static_cast<const float*>(device_beta.data()), tokens, heads,
-              key_heads, key_dim, value_dim, key_heads * key_dim,
-              heads * value_dim, heads * value_dim,
-              static_cast<float*>(device_out.data())) ==
-          instinct::kernel::cuda::Status::Ok);
+    const auto scan = [&](const float* initial) {
+        CHECK(instinct::kernel::cuda::gdn_scan(
+                  static_cast<float*>(device_state.data()),
+                  static_cast<const float*>(device_q.data()),
+                  static_cast<const float*>(device_k.data()),
+                  static_cast<const float*>(device_v.data()),
+                  static_cast<const float*>(device_gate.data()),
+                  static_cast<const float*>(device_beta.data()), tokens, heads,
+                  key_heads, key_dim, value_dim, key_heads * key_dim,
+                  heads * value_dim, heads * value_dim,
+                  static_cast<float*>(device_out.data()), initial) ==
+              instinct::kernel::cuda::Status::Ok);
+    };
+    scan(nullptr);
     std::vector<float> actual_state(state.size());
     std::vector<float> actual_out(v_values);
     CHECK(device_state.download(actual_state.data(), state.size() * sizeof(float)));
     CHECK(device_out.download(actual_out.data(), v_values * sizeof(float)));
+    instinct::test::DeviceBuffer shared;
+    const std::size_t state_bytes = state.size() * sizeof(float);
+    CHECK(shared.allocate(state_bytes));
+    CHECK(shared.upload(state.data(), state_bytes));
+    scan(static_cast<const float*>(shared.data()));
+    std::vector<float> fork_state(state.size());
+    std::vector<float> fork_out(v_values);
+    CHECK(device_state.download(fork_state.data(), state_bytes));
+    CHECK(device_out.download(fork_out.data(), v_values * sizeof(float)));
+    CHECK(fork_state == actual_state);
+    CHECK(fork_out == actual_out);
+    CHECK(shared.download(fork_state.data(), state_bytes));
+    CHECK(fork_state == state);
     CHECK(report_envelope(actual_state, expected_state,
                           (std::string(name) + " state").c_str()));
     CHECK(report_envelope(actual_out, expected_out,

@@ -549,25 +549,31 @@ __device__ __forceinline__ int scan_quads(
 // serial fallback for all of its lanes.
 template <bool kResident, int kGroups>
 __device__ __forceinline__ void scan_head(
-    float* state, std::size_t row_base, const float* q, const float* k,
-    const float* v, const float* gate, const float* beta, int tokens, int heads,
-    int head, int key_head, int key_dim, int value_dim, int qk_stride,
+    float* state, const float* initial, std::size_t row_base,
+    const float* q, const float* k, const float* v, const float* gate,
+    const float* beta, int tokens, int heads, int head, int key_head,
+    int key_dim, int value_dim, int qk_stride,
     int v_stride, int out_stride, float* out, int column, int chunk, int group,
     int lane, bool valid, bool full_block) {
-    float* column_state =
-        state + static_cast<std::size_t>(head) * key_dim * value_dim +
+    const std::size_t offset =
+        static_cast<std::size_t>(head) * key_dim * value_dim +
         (valid ? column : 0);
+    float* column_state = state + offset;
+    const float* column_input = initial + offset;
     const int chunk_size = (key_dim + kChunks - 1) / kChunks;
     const int begin = chunk * chunk_size;
     const int end = min(begin + chunk_size, key_dim);
     const bool cached = valid && full_block && end - begin == kCachedCells;
-    float* const state_begin =
-        column_state + static_cast<std::size_t>(begin) * value_dim;
+    const std::size_t chunk_offset =
+        static_cast<std::size_t>(begin) * value_dim;
+    float* const state_begin = column_state + chunk_offset;
     const float scale = 1.0f / sqrtf(static_cast<float>(key_dim));
     float cells[kCachedCells];
     float keys[kResident ? kCachedCells : 1];
     if constexpr (kResident) {
-        if (cached) load_state_cells(cells, state_begin, value_dim);
+        if (cached) {
+            load_state_cells(cells, column_input + chunk_offset, value_dim);
+        }
     }
     if constexpr (kResident) {
         if (cached && tokens > 1) {
@@ -603,13 +609,13 @@ __device__ __forceinline__ void scan_head(
                 partial = load_cells(cells, keys, state_begin, k_head + begin,
                                      value_dim);
             } else {
-                partial = load_cells_reload(cells, state_begin, k_head + begin,
-                                            value_dim);
+                partial = load_cells_reload(cells, column_input + chunk_offset,
+                                            k_head + begin, value_dim);
             }
         } else if (valid) {
             for (int i = begin; i < end; ++i) {
-                partial += column_state[static_cast<std::size_t>(i) * value_dim] *
-                           k_head[i];
+                const auto index = static_cast<std::size_t>(i) * value_dim;
+                partial += column_input[index] * k_head[i];
             }
         }
         partials[group][chunk][lane] = partial;
@@ -635,11 +641,12 @@ __device__ __forceinline__ void scan_head(
             for (int i = begin; i < end; ++i) {
                 const std::size_t index = static_cast<std::size_t>(i) * value_dim;
                 const float cell =
-                    delta_cell(column_state[index], k_head[i], decay, scratch);
+                    delta_cell(column_input[index], k_head[i], decay, scratch);
                 column_state[index] = cell;
                 sum += cell * q_head[i];
             }
         }
+        column_input = column_state;
         sums[group][chunk][lane] = sum;
         __syncthreads();
         if (chunk == 0 && valid) {
@@ -656,7 +663,7 @@ __device__ __forceinline__ void scan_head(
 // its head's value dimension, so the chunk coefficients are computed once for the
 // whole value block. A serial scan owns its state slice for the whole launch, so
 // it keeps the cells resident across tokens.
-__global__ void gdn_scan_kernel(float* __restrict__ state,
+__global__ void gdn_scan_kernel(float* state, const float* initial,
                                 const float* __restrict__ q,
                                 const float* __restrict__ k,
                                 const float* __restrict__ v,
@@ -676,7 +683,7 @@ __global__ void gdn_scan_kernel(float* __restrict__ state,
     const bool full_block =
         (static_cast<int>(blockIdx.x) + 1) * kScanGroups * kColumns <= value_dim;
     scan_head<true, kScanGroups>(
-        state, 0, q, k, v, gate, beta, tokens, heads,
+        state, initial, 0, q, k, v, gate, beta, tokens, heads,
         static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.y) % key_heads,
         key_dim, value_dim, qk_stride, v_stride, out_stride, out, column,
         (static_cast<int>(threadIdx.x) >> 5) & (kChunks - 1), group, lane,
@@ -686,6 +693,7 @@ __global__ void gdn_scan_kernel(float* __restrict__ state,
 
 struct StatePointers {
     float* state[kBatchKernelMax];
+    const float* initial[kBatchKernelMax];
 };
 
 // One block per (head, 32-column group, sequence); the launch bound keeps a
@@ -700,14 +708,15 @@ __global__ void __launch_bounds__(kBlockThreads, 4) gdn_scan_batch_kernel(
     const int sequence = static_cast<int>(blockIdx.z);
     const int column = static_cast<int>(blockIdx.x) * kColumns +
                        (static_cast<int>(threadIdx.x) & 31);
-    scan_head<false, 1>(states.state[sequence],
-                     static_cast<std::size_t>(sequence) * tokens, q, k, v, gate, beta,
-              tokens, heads, static_cast<int>(blockIdx.y),
-              static_cast<int>(blockIdx.y) % key_heads, key_dim, value_dim,
-              qk_stride, v_stride, out_stride, out, column,
-              static_cast<int>(threadIdx.x) >> 5, 0,
-              static_cast<int>(threadIdx.x) & 31, column < value_dim,
-              column < value_dim);
+    scan_head<false, 1>(
+        states.state[sequence], states.initial[sequence],
+        static_cast<std::size_t>(sequence) * tokens, q, k, v, gate, beta,
+        tokens, heads, static_cast<int>(blockIdx.y),
+        static_cast<int>(blockIdx.y) % key_heads, key_dim, value_dim,
+        qk_stride, v_stride, out_stride, out, column,
+        static_cast<int>(threadIdx.x) >> 5, 0,
+        static_cast<int>(threadIdx.x) & 31, column < value_dim,
+        column < value_dim);
     chain_trigger();
 }
 
@@ -728,7 +737,8 @@ __global__ void __launch_bounds__(kBlockThreads, 8) gdn_scan_static_kernel(
     const int column = static_cast<int>(blockIdx.x) * kColumns +
                        (static_cast<int>(threadIdx.x) & 31);
     scan_head<false, 1>(
-        states.state[sequence], static_cast<std::size_t>(sequence), q, k, v,
+        states.state[sequence], states.initial[sequence],
+        static_cast<std::size_t>(sequence), q, k, v,
         gate, beta, 1, 48, static_cast<int>(blockIdx.y),
         static_cast<int>(blockIdx.y) % 16, 128, 128, 10240, 10240, 6144, out,
         column, static_cast<int>(threadIdx.x) >> 5, 0,
@@ -748,7 +758,8 @@ Status gdn_step(float* state, const float* q, const float* k, const float* v,
 Status gdn_scan(float* state, const float* q, const float* k, const float* v,
                 const float* gate, const float* beta, int tokens, int heads,
                 int key_heads, int key_dim, int value_dim, int qk_stride,
-                int v_stride, int out_stride, float* out) {
+                int v_stride, int out_stride, float* out,
+                const float* initial) {
     if (state == nullptr || q == nullptr || k == nullptr || v == nullptr ||
         gate == nullptr || beta == nullptr || out == nullptr || tokens <= 0 ||
         heads <= 0 || key_heads <= 0 || heads % key_heads != 0 || key_dim <= 0 ||
@@ -769,9 +780,10 @@ Status gdn_scan(float* state, const float* q, const float* k, const float* v,
     // correctness barrier and sits before its first global access, so a chained
     // prefill scan is result-identical to an unchained one; the trigger only
     // decides when the successor may begin, letting it start into the drain.
-    launch_chain(true, dim3(kScanBlockThreads), gdn_scan_kernel, grid, state, q,
-                 k, v, gate, beta, tokens, heads, key_heads, key_dim, value_dim,
-                 qk_stride, v_stride, out_stride, out);
+    launch_chain(true, dim3(kScanBlockThreads), gdn_scan_kernel, grid, state,
+                 initial ? initial : state, q, k, v, gate, beta, tokens, heads,
+                 key_heads, key_dim, value_dim, qk_stride, v_stride, out_stride,
+                 out);
     return finish_launch();
 }
 
@@ -779,7 +791,7 @@ Status gdn_scan_batch(float* const* states, const float* q, const float* k,
                       const float* v, const float* gate, const float* beta,
                       int batch, int tokens, int heads, int key_heads,
                       int key_dim, int value_dim, int qk_stride, int v_stride,
-                      int out_stride, float* out) {
+                      int out_stride, float* out, const float* const* initial) {
     if (states == nullptr || q == nullptr || k == nullptr || v == nullptr ||
         gate == nullptr || beta == nullptr || out == nullptr || batch <= 0 ||
         batch > kBatchKernelMax || tokens <= 0 || heads <= 0 || key_heads <= 0 ||
@@ -790,7 +802,11 @@ Status gdn_scan_batch(float* const* states, const float* q, const float* k,
     }
     StatePointers pointers{};
     for (int index = 0; index < batch; ++index) {
+        if (!states[index] || (initial && !initial[index])) {
+            return Status::Error;
+        }
         pointers.state[index] = states[index];
+        pointers.initial[index] = initial ? initial[index] : states[index];
     }
     const int blocks_per_head = (value_dim + kColumns - 1) / kColumns;
     const dim3 grid(static_cast<unsigned>(blocks_per_head),

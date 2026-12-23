@@ -20,7 +20,7 @@
 | 按需 checkpoint（dedup 的前提） | 无直接对应 | `pending_dedup` 内部使用 | 已做 |
 | prefill chunk 大小 | `--chunked-prefill-size` | `prefill_chunk`（0 沿用 `--prefill-chunk`） | 已做，作为可研究的开关 |
 | 存储层 | HiCache L3 | `persist` + `persist_path` | 已做 |
-| 分页 KV pool、零拷贝共享、`lock_ref` | token pool + radix | `backend: paged_radix`（24 的 A） | CUDA only，默认仍 B。`PagedDeviceModel` clone 共享 full blocks，复制 partial tail 和 GDN state；前缀匹配仍走 `PromptTrie`（见 26） |
+| 分页 KV pool、零拷贝共享、`lock_ref` | token pool + radix | `backend: paged_radix`（24 的 A） | CUDA only，默认仍 B。`PagedDeviceModel` clone 共享 full blocks，复制 partial tail；两个 CUDA backend 均共享 GDN state，写时分离（见 26） |
 
 **B 组：personal agent 特化**
 
@@ -123,12 +123,10 @@ executor 没有 live / deferred 工作且有 parked entry 时，在原队列上�
     （-22.2%），tokens 一致。
   - CUDA `DeviceModel` 已支持 mixed-representation clone 和 mixed paged/contiguous decode batch，见 26。
   - 限制：`PagedRadixCache` 的 token-hash probe/take/insert 尚未接入 serving；partial
-    tail 仍复制，GDN recurrent state 仍按 state 复制；pool 仍预分配所以峰值 VRAM 未降；
+    tail 仍复制，GDN recurrent state 只能在已保存的精确边界共享；pool 仍预分配；
     paged prefill 已补齐 row/head 配对并接近 contiguous，但长 prefix 追加后缀的 hit 时间
     仍主要花在 prefill 计算而非 clone。
-- **尚未实现/待接线（不要在未改动代码时重复测旧基线）**：外部缓存 adapter、GDN recurrent state 跨 session
-  复用设计；paged fused grouped split kernel、GQA head grouping、fused split+gate；`kv_tier` 量化
-  （fp16/int4）、`approx_reuse` / M3 go/no-go。`prefix_index: radix` 和 grouped multi-row prefill writer 见 26 的跳过理由。
+- 本轮实施范围见 27；paged kernel 候选及跳过项见 26。
 - **下一步集成约定（config / Redis 等外部组件）**：继续用 `kv-cache-config.v1` 开关、
   默认关闭，先接入配置与外部组件适配层并保持默认 behavior 与 B 路径不变；每次启用前先
   跑对应 feature-on parity 脚本（`server_parity.py`、`offload_parity.py`、

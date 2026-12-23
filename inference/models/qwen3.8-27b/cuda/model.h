@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <iosfwd>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -30,7 +31,14 @@ struct DeviceLayerWeights {
 
 struct DeviceLayerState {
     DeviceAttentionState attention;
-    DeviceGdnState gdn;
+
+    const DeviceGdnState* gdn() const { return gdn_.get(); }
+    DeviceGdnState* writable_gdn();
+
+private:
+    friend class DeviceModel;
+    DeviceGdnState& overwrite_gdn();
+    std::shared_ptr<DeviceGdnState> gdn_;
 };
 
 // Device checkpoint for speculative rollback. Attention/MTP KV caches are
@@ -140,7 +148,7 @@ struct DeviceModelState {
 
     // Paged-attention binding for serial forward/decode, forward_all_logits,
     // MTP/speculative decode and batch decode; empty for the
-    // contiguous default path. GDN state stays in layers[i].gdn. Bound through
+    // contiguous default path. GDN state stays in layers[i]. Bound through
     // DeviceModel::bind_paged_kv so the pool is checked against this model.
     std::optional<DevicePagedState> paged;
 };
@@ -243,9 +251,9 @@ public:
     bool save_state(const DeviceModelState& state, DeviceSnapshot* snapshot) const;
     bool restore_state(DeviceModelState* state, const DeviceSnapshot& snapshot) const;
 
-    // Copies the complete mutable sequence state into a fresh new_state()
-    // destination: attention/MTP KV caches, GDN buffers, last hidden, and the
-    // sequence counters. Either side may be paged with a compatible pool and
+    // Clones into a fresh new_state() destination. GDN windows and recurrent
+    // matrices are shared until either branch writes; other mutable state is
+    // copied. Either side may be paged with a compatible pool and
     // a table covering the source length. Mixed clones gather or scatter KV
     // directly on device. Returns false on a failed/mis-sized source or
     // a device copy failure.

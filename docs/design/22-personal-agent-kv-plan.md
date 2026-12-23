@@ -72,12 +72,13 @@ Status: analysis
   source 非 block 对齐时为 destination 分配一个 fresh tail block、只复制 partial tail
   行；group sampling / `PrefillCache` / checkpoint 的 clone 都走该路径（见 docs/26）。
   CUDA `DeviceModel` 的 mixed-representation clone 和 mixed paged/contiguous decode batch 见 docs/26。
+  两个 CUDA backend 均已启用 GDN recurrent state sharing，clone 共享精确边界，分支
+  首次写入时由 scan 直接读取共享 matrix。4×4 replay 中位耗时降低 1.39%（contiguous）
+  和 1.72%（paged），见 docs/26。
   **限制**：`PagedRadixCache` 的 token-hash `probe/take/insert` 仍未接入 serving（当前
-  共享只覆盖已有 clone source 的整块前缀，partial tail 仍复制），GDN 48 层 recurrent
-  state 跨 session prefix 共享仍是 docs/26 OPEN；pool 仍按配置预分配，峰值 VRAM 尚未
-  因共享下降；MTP draft KV 仍是 per-sequence contiguous。
-- **尚未实现/未验证**：`kv_tier` 量化阶梯（fp16/int4）、`approx_reuse` 及 M3 go/no-go、
-  GDN recurrent state 跨 session 复用。grouped multi-row prefill writer 无 caller，已跳过，见 docs/26 OPEN。
+  KV 共享只覆盖已有 clone source 的整块前缀，partial tail 仍复制）；pool 仍按配置
+  预分配；MTP draft KV 仍是 per-sequence contiguous。
+- **当前范围**：见 docs/27。grouped multi-row prefill writer 无 caller，已跳过，见 docs/26 OPEN。
 - **后续集成约定（配置 / Redis 等外部组件）**：新组件必须继续以
   `kv-cache-config.v1` 开关默认关闭接入，不得改变默认 `contiguous_snapshot` 路径；先跑
   对应 feature-on parity（`server_parity.py`、`offload_parity.py`、`persist_parity.py`、

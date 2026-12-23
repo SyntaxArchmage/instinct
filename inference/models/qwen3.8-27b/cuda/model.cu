@@ -252,23 +252,18 @@ kc::Status run_device_layer(const Config& config, const DeviceLayerWeights& weig
                             float* out, int position = -1,
                             const PagedLayerBinding* paged = nullptr) {
     kc::Status status;
-    if constexpr (Paged) {
-        status = weights.attention.has_value()
-                     ? full_attention_block_paged(
-                           config, *weights.attention, rope, x, seq, past,
-                           paged->pool, paged->layer, paged->block_table,
-                           paged->workspace, scratch, position,
-                           paged->write_offset)
-                     : gdn_block(config, *weights.gdn, x, seq, past,
-                                 &state->gdn, gdn_workspace, scratch);
+    if (!weights.attention) {
+        status = gdn_block(config, *weights.gdn, x, seq, past,
+                           state->writable_gdn(), gdn_workspace, scratch);
+    } else if constexpr (Paged) {
+        status = full_attention_block_paged(
+            config, *weights.attention, rope, x, seq, past, paged->pool,
+            paged->layer, paged->block_table, paged->workspace, scratch,
+            position, paged->write_offset);
     } else {
-        status = weights.attention.has_value()
-                     ? full_attention_block(config, *weights.attention, rope, x,
-                                            seq, past, &state->attention,
-                                            attention_workspace, scratch,
-                                            position)
-                     : gdn_block(config, *weights.gdn, x, seq, past,
-                                 &state->gdn, gdn_workspace, scratch);
+        status = full_attention_block(config, *weights.attention, rope, x, seq,
+                                      past, &state->attention,
+                                      attention_workspace, scratch, position);
     }
     if (status != kc::Status::Ok) return status;
     return swiglu_mlp_block(config, weights.mlp, scratch, seq, mlp_workspace, out);
@@ -445,6 +440,24 @@ bool DeviceModel::update_paged_kv_table(DeviceModelState* state,
     }
     paged.blocks.insert(paged.blocks.end(), suffix.begin(), suffix.end());
     return true;
+}
+
+DeviceGdnState& DeviceLayerState::overwrite_gdn() {
+    if (gdn_.use_count() != 1) gdn_ = std::make_shared<DeviceGdnState>();
+    return *gdn_;
+}
+
+DeviceGdnState* DeviceLayerState::writable_gdn() {
+    if (gdn_.use_count() == 1) return gdn_.get();
+    if (!gdn_) return &overwrite_gdn();
+    auto detached = std::make_shared<DeviceGdnState>();
+    if (!detached->window.copy_from(gdn_->window) ||
+        !detached->recurrent.allocate(gdn_->recurrent.size())) {
+        return nullptr;
+    }
+    detached->scan_source = std::move(gdn_);
+    gdn_ = std::move(detached);
+    return gdn_.get();
 }
 
 DeviceModelState DeviceModel::new_state() const {
@@ -637,10 +650,13 @@ bool DeviceModel::save_state(const DeviceModelState& state,
     }
     snapshot->gdn.resize(state.layers.size());
     for (std::size_t layer = 0; layer < state.layers.size(); ++layer) {
-        const auto& gdn = state.layers[layer].gdn;
-        if (gdn.window.size() == 0) continue;
-        if (!snapshot->gdn[layer].window.copy_from(gdn.window) ||
-            !snapshot->gdn[layer].recurrent.copy_from(gdn.recurrent)) {
+        const auto* gdn = state.layers[layer].gdn();
+        if (!gdn) {
+            snapshot->gdn[layer] = {};
+            continue;
+        }
+        if (!snapshot->gdn[layer].window.copy_from(gdn->window) ||
+            !snapshot->gdn[layer].recurrent.copy_from(gdn->recurrent)) {
             return false;
         }
     }
@@ -665,13 +681,17 @@ bool DeviceModel::restore_state(DeviceModelState* state,
         return false;
     }
     for (std::size_t layer = 0; layer < state->layers.size(); ++layer) {
-        auto& gdn = state->layers[layer].gdn;
+        const auto* current = state->layers[layer].gdn();
         const auto& saved = snapshot.gdn[layer];
-        if (gdn.window.size() != saved.window.size() ||
-            gdn.recurrent.size() != saved.recurrent.size()) {
+        if (!current) {
+            if (saved.window.size() || saved.recurrent.size()) return false;
+            continue;
+        }
+        if (current->window.size() != saved.window.size() ||
+            current->recurrent.size() != saved.recurrent.size()) {
             return false;
         }
-        if (gdn.window.size() == 0) continue;
+        auto& gdn = state->layers[layer].overwrite_gdn();
         if (!gdn.window.copy_from(saved.window) ||
             !gdn.recurrent.copy_from(saved.recurrent)) {
             return false;
@@ -729,14 +749,7 @@ bool DeviceModel::clone_state(const DeviceModelState& source,
                 return false;
             }
         }
-        // copy_from() grows the destination; DeviceGdnState::reserve() would
-        // zero-fill the buffers first and be overwritten immediately.
-        if (from.gdn.window.size() > 0) {
-            if (!to->gdn.window.copy_from(from.gdn.window) ||
-                !to->gdn.recurrent.copy_from(from.gdn.recurrent)) {
-                return false;
-            }
-        }
+        to->gdn_ = from.gdn_;
         return true;
     };
     for (std::size_t layer = 0; layer < source.layers.size(); ++layer) {
@@ -962,12 +975,13 @@ bool DeviceModel::offload_copies(const DeviceModelState& source,
             }
             to->kv_dim = attention.kv_dim;
         }
-        if (from.gdn.window.size() > 0) {
-            if (!to->window.allocate(from.gdn.window.size()) ||
-                !to->recurrent.allocate(from.gdn.recurrent.size()) ||
-                !from.gdn.window.download(to->window.data(), to->window.size(), async) ||
-                !from.gdn.recurrent.download(to->recurrent.data(),
-                                             to->recurrent.size(), async)) {
+        if (const auto* gdn = from.gdn()) {
+            if (!to->window.allocate(gdn->window.size()) ||
+                !to->recurrent.allocate(gdn->recurrent.size()) ||
+                !gdn->window.download(to->window.data(), to->window.size(),
+                                      async) ||
+                !gdn->recurrent.download(to->recurrent.data(),
+                                         to->recurrent.size(), async)) {
                 return false;
             }
         }
@@ -1023,11 +1037,12 @@ bool DeviceModel::reload_state(const DeviceHostImage& image,
             }
         }
         if (from.window.size() > 0) {
-            if (!to->gdn.window.reserve(from.window.size()) ||
-                !to->gdn.recurrent.reserve(from.recurrent.size()) ||
-                !to->gdn.window.upload(from.window.data(), from.window.size()) ||
-                !to->gdn.recurrent.upload(from.recurrent.data(),
-                                          from.recurrent.size())) {
+            auto& gdn = to->overwrite_gdn();
+            if (!gdn.window.reserve(from.window.size()) ||
+                !gdn.recurrent.reserve(from.recurrent.size()) ||
+                !gdn.window.upload(from.window.data(), from.window.size()) ||
+                !gdn.recurrent.upload(from.recurrent.data(),
+                                      from.recurrent.size())) {
                 return false;
             }
         }

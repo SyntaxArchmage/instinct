@@ -254,7 +254,8 @@ kc::Status gdn_core(const Config& config, const DeviceGdnWeights& weights,
             recurrent, convolved, convolved + dims.q_dim,
             convolved + 2 * dims.q_dim, alpha, beta, seq, dims.n_v_heads,
             dims.n_k_heads, dims.head_k_dim, dims.head_v_dim, dims.conv_channels,
-            dims.conv_channels, dims.d_inner, o);
+            dims.conv_channels, dims.d_inner, o, state->scan_input());
+        state->scan_source.reset();
     }
     if (status == kc::Status::Ok) {
         // Decode width: the gate-norm epilogue also fills the q8 workspace for
@@ -331,11 +332,13 @@ kc::Status gdn_core_batch(const Config& config, const DeviceGdnWeights& weights,
     if (batch > kc::kBatchKernelMax) return kc::Status::Error;
     float* windows[kc::kBatchKernelMax];
     float* state_ptrs[kc::kBatchKernelMax];
+    const float* inputs[kc::kBatchKernelMax];
     int past_values[kc::kBatchKernelMax];
     for (int index = 0; index < batch; ++index) {
         if (states[index] == nullptr) return kc::Status::Error;
         windows[index] = static_cast<float*>(states[index]->window.data());
         state_ptrs[index] = static_cast<float*>(states[index]->recurrent.data());
+        inputs[index] = states[index]->scan_input();
         past_values[index] = pasts[index];
     }
     // One conv grid and one scan grid cover every sequence; the conv ring and
@@ -366,7 +369,10 @@ kc::Status gdn_core_batch(const Config& config, const DeviceGdnWeights& weights,
             state_ptrs, convolved, convolved + dims.q_dim,
             convolved + 2 * dims.q_dim, alpha, beta, batch, 1, dims.n_v_heads,
             dims.n_k_heads, dims.head_k_dim, dims.head_v_dim,
-            dims.conv_channels, dims.conv_channels, dims.d_inner, o);
+            dims.conv_channels, dims.conv_channels, dims.d_inner, o, inputs);
+        for (int index = 0; index < batch; ++index) {
+            states[index]->scan_source.reset();
+        }
     }
     if (status == kc::Status::Ok) {
         const float* ssm_norm = static_cast<const float*>(weights.ssm_norm.data());

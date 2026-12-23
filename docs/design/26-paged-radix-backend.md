@@ -28,8 +28,8 @@ Status: analysis
 2. **Device 侧 paged KV pool**：按 `kv_geometry`（f32 KV bytes/token、GDN state bytes）和
    `BlockManager` block 数分配 block 化 K/V pool；每 sequence 持有 block table
    （logical block -> physical block id），attention kernel 用 block table 间接寻址 K/V。
-   先覆盖 full-attention 层；GDN recurrent state 不能按 token 回退，仍需 per-sequence
-   持有或在 checkpoint 位置保存/复制（与 B 的 checkpoint 语义共用）。
+   先覆盖 full-attention 层；GDN recurrent state 不能按 token 回退，只在已保存的
+   prefix 边界共享，写入时分离（与 B 的 checkpoint 语义共用）。
    `kernel/cuda/paged_attention.{h,cu}` 已落地 paged 间接寻址算子组：每层一个
    `[num_blocks, block_tokens, kv_heads, head_dim]` K/V slab，各层共用同一 logical
    block_table/physical block id；device `block_table` 按 key 顺序给出 physical id。
@@ -129,7 +129,7 @@ reload 与动态 block table 更新。本轮新增 `PagedDeviceModel` wrapper �
 对 full blocks 零拷贝 retain 共享，仅在非 block 对齐时分配 fresh tail block 并复制
 partial tail；`PagedRadixCache` 的 token-hash probe/take/insert 不接管 serving。
 单请求 paged decode 已启用 paired-key dispatch、KV 直写和 prefill workspace 复用；
-GDN recurrent state 跨 session 复用设计仍在 OPEN；默认 backend 不变。
+两个 CUDA backend 的 clone 均自动共享 GDN state，默认 backend 不变。
 
 ## 验证结果（2026-12-22）
 
@@ -983,10 +983,50 @@ GDN recurrent state 跨 session 复用设计仍在 OPEN；默认 backend 不变�
 - H800 PCIe GPU 1 上 8 项定向 ctest 通过。`server_parity.py --prompt-tokens 512` 在两个
   backend 上均通过。server 仍按配置使用单一 backend，mixed batch 由模型测试直接覆盖。
 
+## 验证结果（2026-12-23，GDN recurrent state sharing）
+
+- CUDA `DeviceModel::clone_state` 按层共享 conv window 和 recurrent matrix，覆盖
+  contiguous、paged 和跨格式 clone。仅共享来自同一 state 的精确边界，不按 token
+  回退，也不凭部分 KV 命中推断 GDN state。27B 的 48 层合计 151.5 MiB（matrix
+  144 MiB、window 7.5 MiB），只读 clone 不分配这部分 device buffer。独立推进后的
+  分支仍各需完整 state，`kv_budget` 继续按每个活跃 sequence 的最坏情况预留，
+  不将暂时共享折算成额外并发；不同位置 checkpoint 的预算策略仍见 25 OPEN。
+- 唯一 owner 继续原地更新。共享时只复制 window，首个 `gdn_scan` / `gdn_scan_batch`
+  从共享 matrix 读、写入私有 matrix，后续 token 读取自己的结果。每个分支持有旧
+  state 到 scan 提交后才释放，防止同一 batch 的最后一个 sibling 提前原地写入。
+  device 释放沿用默认 stream 的 `cudaFreeAsync` 或同步回退。speculative snapshot
+  仍独立保存；restore 和 host reload 覆盖私有 buffer，不写入共享副本。
+- `kernel.cuda_gdn_step` 对比原地和独立输入的多 token scan，验证输出、最终 state
+  完全一致且输入不变。`models.cuda_real_model` 检查每层实际 buffer 地址、源先释放、
+  MTP、restore、同批两个分支写入不同 token 的 logits 与独立 serial decode 一致。
+- CUDA ctest 58/58。两个 backend 的 `server_parity.py --prompt-tokens 512`、
+  `offload_parity.py --async-offload --idle-prefetch` 以及默认 backend 的
+  `prefix_checkpoint_parity.py` 均通过。
+- H800 PCIe GPU 1、27B Q4_0、`prefill_chunk=128`，对 `dab46ca` 做 3 轮交替 A/B，
+  下表为中位数。4096-token exact hit 每轮每种长度 7 次，suffix hit 每轮用 5 个不同的
+  96-token 后缀；均校验 `cache_n` 和生成 tokens。单 token 直接由缓存 logits 采样，
+  两 token 才包括首次写入。replay 为 4 session × 4 轮，512 共享前缀、每轮追加 128、
+  idle 关闭。c8 burst 为 8 条独立 512+32 请求，cache off。
+
+| metric | contiguous_snapshot | paged_radix |
+|---|---:|---:|
+| exact hit 1 token `prompt_ms` | 0.478 → 0.203 | 0.601 → 0.126 |
+| exact hit 1 token wall ms | 1.483 → 1.084 | 1.637 → 1.131 |
+| exact hit 2 tokens wall ms | 13.014 → 12.694 | 12.449 → 12.298 |
+| exact hit 16 tokens wall ms | 171.449 → 170.569 | 170.762 → 170.713 |
+| suffix hit wall ms | 52.945 → 52.309 | 52.993 → 51.784 |
+| session replay s | 0.9733 → 0.9597 | 0.9810 → 0.9641 |
+| c8 req/s | 4.510 → 4.508 | 4.484 → 4.481 |
+| cold 512+64 `predicted_ms` | 703.455 → 703.596 | 700.122 → 699.552 |
+
+只把完整复制推迟到首次写入的初版，paged exact hit 2 tokens 的 `predicted_ms`
+增加约 0.35 ms；改为 scan 直接读取后，增量为 0.145 ms（11.081 → 11.226），
+端到端 wall 降低 1.21%。engine smoke 另跑 3 轮交替 A/B（每轮 3 reps）：ctx-128 的
+prefill / decode 耗时变化 +0.15% / -0.13%，ctx-1024 为 -0.26% / +0.24%，峰值显存不变。
+保留并自动启用直接读取版本。收益主要在 clone 和短请求，c8 与长 decode 变化接近噪声。
+
 ## OPEN
 
-- GDN 48 层 recurrent state 在 paged KV 下的处理：每 sequence 连续持有，还是按 checkpoint
-  保存/复制；每 checkpoint 约 159 MB 的预算如何计入。
 - block size（与 `kKvBlockTokens`/chunk 对齐）与 partial block 是否共享；leaf 顺序已用
   `std::set` 按 recency 维护，cap 仍独立于 pool sizes，cache 持有引用会计入 admission；
   stage 3 admission 何时调用 `reclaim()` / 预留多少 pool headroom 仍需按预算决定。

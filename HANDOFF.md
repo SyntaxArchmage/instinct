@@ -1,6 +1,6 @@
 # HANDOFF — instinct personal KV cache / paged backend
 
-最后更新：2026-12-23，mixed paged/contiguous decode batch 已接入 CUDA `DeviceModel`（main）。未 push，由开发者手动 push。
+最后更新：2026-12-23，两个 CUDA backend 已启用 lossless GDN state sharing（main）。未 push，由开发者手动 push。
 
 本文件只是状态快照，每次覆盖。设计结论与 todo 的权威来源是 `docs/design/22`、`25`、`26`、`27`，这里只给指针。
 
@@ -23,13 +23,14 @@
 - `74ac581`：单请求 paged decode 直写 KV pool，greedy 与 serial 均跳过 append，多请求与 multi-token prefill 不变。greedy 512 / 4096 prompt 的 decode64 各快约 0.2%，验证见 `docs/design/26`，本地测量在 `/tmp/instinct-direct-kv/`。
 - `3efe8bb`：单请求 paged decode 在 prefill scratch 足够时自动复用，冷 workspace 少申请 3.02 MiB split scratch；不做额外 prompt-end launch。验证见 `docs/design/26`，本地测量在 `/tmp/instinct-warm/`。
 - `daf8152`：`DeviceModel::clone_state` 支持 paged ↔ contiguous，按 destination binding 分派 GPU gather / scatter，MTP 与主模型 decode logits 逐位一致。验证见 `docs/design/26`。
-- CUDA `DeviceModel` 的 mixed decode batch 按 KV layout 分组执行 attention，所有 paged 行共享同一 pool，其他层保持整批执行。验证见 `docs/design/26`。
+- `dab46ca`：CUDA `DeviceModel` 的 mixed decode batch 按 KV layout 分组执行 attention，所有 paged 行共享同一 pool，其他层保持整批执行。验证见 `docs/design/26`。
+- CUDA `DeviceModel` 的 clone 共享 GDN window 和 recurrent matrix，首次写入只复制 window、由 scan 读取共享 matrix。4096-token exact hit 生成 1 token 的 wall 中位下降 27%（contiguous）/ 31%（paged），4×4 replay 耗时下降 1.39% / 1.72%。见 `docs/design/26`，本地 serving A/B 在 `/tmp/instinct-gdn-cow/verified/`。
 
 ## 决策与待做
 
 - 不加未实现的 `prefix_index: radix` switch；保留 `backend: paged_radix`。grouped multi-row prefill writer 无 caller，接受跳过（见 26、27）。
-- 26 的 6 项 lossless perf 候选已评估。下一项为 GDN recurrent state 跨 session 复用的设计和收益评估。
-- 外部缓存 v1 接口、格式和预算策略见 25，adapter 未实现。M3/M4 gate 见 22，尚未跑质量实验，不接入 serving。
+- 26 的 6 项 lossless perf 候选已评估。剩余只做 `approx_reuse` 的离线 M3 go/no-go，质量和性能 gate 见 22，未验证前不接入 serving。
+- 按开发者要求，不做动态 pool、KV 量化阶梯和外部缓存 adapter。
 
 ## 已知限制
 

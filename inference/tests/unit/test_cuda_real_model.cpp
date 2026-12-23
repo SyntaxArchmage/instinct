@@ -151,6 +151,26 @@ LayerSplit layer_split(const instinct::models::qwen38::Config& config) {
     return split;
 }
 
+void check_gdn_sharing(
+    const instinct::models::qwen38::Config& config,
+    const instinct::models::qwen38::cuda::DeviceModelState& source,
+    const instinct::models::qwen38::cuda::DeviceModelState& branch,
+    bool shared) {
+    int checked = 0;
+    for (std::size_t layer = 0; layer < source.layers.size(); ++layer) {
+        const auto* original = source.layers[layer].gdn();
+        const auto* other = branch.layers[layer].gdn();
+        if (!original && !other) continue;
+        CHECK(original && other);
+        CHECK((original->window.data() == other->window.data()) == shared);
+        CHECK((original->recurrent.data() == other->recurrent.data()) ==
+              shared);
+        CHECK(!original->scan_source && !other->scan_source);
+        ++checked;
+    }
+    CHECK(checked == layer_split(config).gdn);
+}
+
 #if defined(INSTINCT_WITH_CROQTILE)
 using instinct::kernel::kTypeQ4_0;
 using instinct::kernel::kTypeQ4_1;
@@ -920,9 +940,11 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
     for (auto* clone : clones) {
         CHECK(device_model.mtp_decode(7, clone, clone_next.data(), &error));
         CHECK(source_next == clone_next);
+        check_gdn_sharing(device_model.config(), paged_state, *clone, true);
     }
     CHECK(device_model.decode(7, &paged_state, source_next.data(), &error));
     for (auto* clone : clones) {
+        check_gdn_sharing(device_model.config(), paged_state, *clone, false);
         CHECK(device_model.decode(7, clone, clone_next.data(), &error));
         CHECK(source_next == clone_next);
     }
@@ -1222,10 +1244,15 @@ void check_paged_wrapper(
               shared.device.paged.has_value());
         CHECK(shared.device.paged->blocks == source.device.paged->blocks);
         CHECK(shared.device.paged->blocks.size() == 2);
+        check_gdn_sharing(paged->config(), source.device, shared.device,
+                          true);
+        const auto* first_gdn = shared.device.layers.front().gdn();
+        CHECK(first_gdn != nullptr);
         source = paged->new_state();
         CHECK(paged->free_blocks() == 6);
         std::vector<float> shared_next(static_cast<std::size_t>(vocab));
         CHECK(paged->decode(7, &shared, shared_next.data(), &error));
+        CHECK(shared.device.layers.front().gdn() == first_gdn);
         CHECK(paged->free_blocks() == 5);
 
         auto reference = paged->new_state();
@@ -1410,6 +1437,10 @@ void check_real_model() {
         auto clone_destination = device_model->new_state();
         CHECK(device_model->clone_state(clone_source, &clone_destination));
         CHECK(clone_destination.length == clone_source.length);
+        check_gdn_sharing(device_model->config(), clone_source,
+                          clone_destination, true);
+        instinct::models::qwen38::cuda::DeviceSnapshot prefix;
+        CHECK(device_model->save_state(clone_source, &prefix));
         std::vector<float> source_logits(vocab);
         std::vector<float> destination_logits(vocab);
         const std::int32_t token = instinct::test::argmax(clone_logits);
@@ -1418,6 +1449,34 @@ void check_real_model() {
         CHECK(device_model->decode(token, &clone_destination,
                                    destination_logits.data(), &error));
         CHECK(source_logits == destination_logits);
+        auto peer = device_model->new_state();
+        CHECK(device_model->clone_state(clone_source, &peer));
+        CHECK(device_model->restore_state(&clone_source, prefix));
+        check_gdn_sharing(device_model->config(), clone_source, peer, false);
+        CHECK(device_model->decode(token, &clone_source, source_logits.data(),
+                                   &error));
+        CHECK(source_logits == destination_logits);
+
+        auto sibling = device_model->new_state();
+        CHECK(device_model->clone_state(peer, &sibling));
+        instinct::models::qwen38::cuda::DeviceModelState* branches[] = {
+            &peer, &sibling};
+        const std::int32_t branch_tokens[] = {88, 99};
+        instinct::models::qwen38::cuda::DeviceBatchState branch_scratch;
+        std::vector<float> branch_logits(2 * vocab);
+        CHECK(device_model->decode_batch(branch_tokens, 2, branches,
+                                         &branch_scratch, branch_logits.data(),
+                                         &error));
+        check_gdn_sharing(device_model->config(), peer, sibling, false);
+        std::vector<float> reference_logits(vocab);
+        for (int row = 0; row < 2; ++row) {
+            auto reference = device_model->new_state();
+            CHECK(device_model->clone_state(clone_destination, &reference));
+            CHECK(device_model->decode(branch_tokens[row], &reference,
+                                       reference_logits.data(), &error));
+            CHECK(std::equal(reference_logits.begin(), reference_logits.end(),
+                             branch_logits.begin() + row * vocab));
+        }
         // mtp_decode lazily allocates its staging buffers, so a cloned state
         // can enter speculative decoding without a prior forward.
         instinct::models::qwen38::cuda::DeviceSnapshot clone_scratch;
