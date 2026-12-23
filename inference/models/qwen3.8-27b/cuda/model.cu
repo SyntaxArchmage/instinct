@@ -59,9 +59,9 @@ bool valid_paged_blocks(const std::vector<int>& blocks, int pool_blocks) {
 }
 
 // Direct per-block paged pool <-> pinned host image transfer (no dense device
-// staging): one async copy per logical block per K/V, one stream sync.
+// staging): one copy per logical block per K/V; `async` skips the stream sync.
 bool paged_kv_to_host(const Config& config, const DevicePagedState& source,
-                      int length, std::vector<DeviceHostLayer>* layers) {
+                      int length, std::vector<DeviceHostLayer>* layers, bool async) {
     const auto shape = paged_pool_geometry(config, source.pool);
     if (!shape || length < 0 || layers == nullptr ||
         layers->size() != main_layer_count(config) ||
@@ -75,7 +75,6 @@ bool paged_kv_to_host(const Config& config, const DevicePagedState& source,
     const int logical_blocks =
         length == 0 ? 0 : (length + block_tokens - 1) / block_tokens;
     if (logical_blocks > source.table_blocks()) return false;
-    bool launched = false;
     for (std::size_t layer = 0; layer < layers->size(); ++layer) {
         if (!is_full_attention_layer(config, layer)) continue;
         DeviceHostLayer& to = (*layers)[layer];
@@ -107,10 +106,9 @@ bool paged_kv_to_host(const Config& config, const DevicePagedState& source,
                     block_bytes, cudaMemcpyDeviceToHost, nullptr) != cudaSuccess) {
                 return false;
             }
-            launched = true;
         }
     }
-    return !launched || cudaStreamSynchronize(nullptr) == cudaSuccess;
+    return async || cudaStreamSynchronize(nullptr) == cudaSuccess;
 }
 
 bool paged_kv_from_host(const Config& config,
@@ -867,6 +865,16 @@ bool DeviceModel::read_host_image(std::istream& in, DeviceHostImage* image) {
 
 bool DeviceModel::offload_state(const DeviceModelState& source,
                                 DeviceHostImage* image) const {
+    return offload_copies(source, image, false);
+}
+
+bool DeviceModel::offload_state_async(const DeviceModelState& source,
+                                      DeviceHostImage* image) const {
+    return offload_copies(source, image, true);
+}
+
+bool DeviceModel::offload_copies(const DeviceModelState& source,
+                                 DeviceHostImage* image, bool async) const {
     if (image == nullptr || source.failed ||
         source.layers.size() != layers_.size() || source.length < 0) {
         return false;
@@ -885,8 +893,8 @@ bool DeviceModel::offload_state(const DeviceModelState& source,
             const std::size_t bytes = static_cast<std::size_t>(copy_length) *
                                       attention.kv_dim * sizeof(float);
             if (!to->k.allocate(bytes) || !to->v.allocate(bytes) ||
-                !attention.k.download(to->k.data(), bytes) ||
-                !attention.v.download(to->v.data(), bytes)) {
+                !attention.k.download(to->k.data(), bytes, async) ||
+                !attention.v.download(to->v.data(), bytes, async)) {
                 return false;
             }
             to->kv_dim = attention.kv_dim;
@@ -894,9 +902,9 @@ bool DeviceModel::offload_state(const DeviceModelState& source,
         if (from.gdn.window.size() > 0) {
             if (!to->window.allocate(from.gdn.window.size()) ||
                 !to->recurrent.allocate(from.gdn.recurrent.size()) ||
-                !from.gdn.window.download(to->window.data(), to->window.size()) ||
+                !from.gdn.window.download(to->window.data(), to->window.size(), async) ||
                 !from.gdn.recurrent.download(to->recurrent.data(),
-                                             to->recurrent.size())) {
+                                             to->recurrent.size(), async)) {
                 return false;
             }
         }
@@ -910,7 +918,7 @@ bool DeviceModel::offload_state(const DeviceModelState& source,
         }
     }
     if (paged && !paged_kv_to_host(config_, *source.paged, source.length,
-                                   &parked.layers)) {
+                                   &parked.layers, async)) {
         return false;
     }
     if (!park(source.mtp, &parked.mtp, source.mtp_length)) return false;
@@ -918,7 +926,7 @@ bool DeviceModel::offload_state(const DeviceModelState& source,
         const std::size_t hidden_bytes =
             static_cast<std::size_t>(config_.embedding_length) * sizeof(float);
         if (!parked.hidden.allocate(hidden_bytes) ||
-            !source.hidden_b.download(parked.hidden.data(), hidden_bytes)) {
+            !source.hidden_b.download(parked.hidden.data(), hidden_bytes, async)) {
             return false;
         }
     }

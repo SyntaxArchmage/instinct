@@ -53,7 +53,11 @@ public:
     // instead of draining the stream; the source must then stay valid until
     // the stream reaches the copy.
     bool upload(const void* source, std::size_t bytes, bool async = false);
-    bool download(void* destination, std::size_t bytes) const;
+    // Device-to-host copy on the legacy default stream. `async` enqueues it
+    // instead of draining the stream; the destination must then stay valid
+    // until the stream is synchronized, and should be pinned host memory
+    // (pageable memory makes the copy synchronous).
+    bool download(void* destination, std::size_t bytes, bool async = false) const;
     void* data() { return data_; }
     const void* data() const { return data_; }
     std::size_t size() const { return bytes_; }

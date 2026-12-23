@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -724,6 +725,32 @@ void check_paged_contiguous_parity(
                 "deep gated split batch/serial decode)\n");
 }
 
+// Async offload enqueues the device-to-host copies without draining the legacy
+// stream. After one stream sync its host image must match the synchronous
+// offload bit for bit.
+void check_offload_async(const instinct::models::qwen38::cuda::DeviceModel& device_model) {
+    using instinct::models::qwen38::cuda::DeviceHostImage;
+    using instinct::models::qwen38::cuda::DeviceModel;
+    std::string error;
+    const int vocab = static_cast<int>(device_model.config().vocab_size);
+    std::vector<float> logits(static_cast<std::size_t>(vocab));
+    auto state = device_model.new_state();
+    std::vector<std::int32_t> prompt(96);
+    for (int i = 0; i < 96; ++i) prompt[i] = 7000 + i;
+    CHECK(device_model.forward(prompt.data(), 96, &state, logits.data(), &error));
+    DeviceHostImage sync_image;
+    DeviceHostImage async_image;
+    CHECK(device_model.offload_state(state, &sync_image));
+    CHECK(device_model.offload_state_async(state, &async_image));
+    instinct::test::check_cuda(cudaStreamSynchronize(nullptr), "offload stream sync");
+    std::ostringstream sync_bytes;
+    std::ostringstream async_bytes;
+    CHECK(DeviceModel::write_host_image(sync_bytes, sync_image));
+    CHECK(DeviceModel::write_host_image(async_bytes, async_image));
+    CHECK(sync_bytes.str() == async_bytes.str());
+    std::printf("real CUDA offload async parity: bitwise with sync offload\n");
+}
+
 void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device_model,
                        const std::vector<std::int32_t>& tokens,
                        const std::vector<float>& cpu_prefill_logits,
@@ -1171,6 +1198,7 @@ void check_real_model() {
     CHECK(device_state.length == seq + 1);
     CHECK(cpu_state.length == seq + 1);
     check_paged_contiguous_parity(*device_model);
+    check_offload_async(*device_model);
     check_paged_model(*device_model, tokens, cpu_prefill_logits, cpu_logits);
 
     // MTP draft parity: both backends draft from the same h_nextn and token.

@@ -251,10 +251,15 @@ public:
     // paged source rows are gathered through the block table) and rebuilds a
     // device state from the image into a fresh new_state() destination
     // (contiguous or bound-paged; paged destinations scatter the image rows
-    // through their block table). The caller drops the device state after
-    // offload_state to reclaim its memory. Both return false on a failed state,
-    // a size mismatch, or a copy failure.
+    // through their block table). Both offload and reload return false on a
+    // failed state, a size mismatch, or a copy failure. The caller drops the
+    // device state after offload_state returns, to reclaim its memory.
     bool offload_state(const DeviceModelState& source, DeviceHostImage* image) const;
+    // Same copies, enqueued on the legacy default stream without draining it.
+    // The caller must call cudaStreamSynchronize(nullptr) before reading `image`
+    // and before dropping `source`; both must stay alive until then. Copy
+    // failures surface only at that sync.
+    bool offload_state_async(const DeviceModelState& source, DeviceHostImage* image) const;
     // Bounds the pinned blocks kept for reuse between offloads (see
     // PinnedBuffer). Call once before the first offload.
     // Binary form of a host image, for the persisted prompt cache. Both return
@@ -274,6 +279,9 @@ public:
     DeviceModel& operator=(const DeviceModel&) = delete;
 
 private:
+    // The copies behind offload_state (`async` false) and offload_state_async.
+    bool offload_copies(const DeviceModelState& source, DeviceHostImage* image,
+                        bool async) const;
     // The batch forward up to lm_head; the tail either downloads the logits or
     // runs the device argmax and downloads ids (exactly one is set).
     bool decode_batch_impl(const std::int32_t* tokens, int batch,

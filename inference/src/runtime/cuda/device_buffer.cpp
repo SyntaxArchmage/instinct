@@ -128,17 +128,24 @@ bool DeviceBuffer::zero() {
     return cudaMemset(data_, 0, bytes_) == cudaSuccess;
 }
 
+namespace {
+// Copy on the legacy default stream. `async` enqueues it instead of draining.
+bool copy_on_legacy_stream(void* destination, const void* source, std::size_t bytes,
+                           cudaMemcpyKind kind, bool async) {
+    return (async ? cudaMemcpyAsync(destination, source, bytes, kind, nullptr)
+                  : cudaMemcpy(destination, source, bytes, kind)) == cudaSuccess;
+}
+}  // namespace
+
 bool DeviceBuffer::upload(const void* source, std::size_t bytes, bool async) {
     if (!range_ok(source, bytes)) return false;
-    return (async ? cudaMemcpyAsync(data_, source, bytes, cudaMemcpyHostToDevice,
-                                    nullptr)
-                  : cudaMemcpy(data_, source, bytes, cudaMemcpyHostToDevice)) ==
-           cudaSuccess;
+    return copy_on_legacy_stream(data_, source, bytes, cudaMemcpyHostToDevice, async);
 }
 
-bool DeviceBuffer::download(void* destination, std::size_t bytes) const {
+bool DeviceBuffer::download(void* destination, std::size_t bytes, bool async) const {
     if (!range_ok(destination, bytes)) return false;
-    return cudaMemcpy(destination, data_, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    return copy_on_legacy_stream(destination, data_, bytes, cudaMemcpyDeviceToHost,
+                                 async);
 }
 
 bool DeviceBuffer::range_ok(const void* pointer, std::size_t bytes) const {

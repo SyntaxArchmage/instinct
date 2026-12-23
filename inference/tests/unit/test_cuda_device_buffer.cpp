@@ -14,6 +14,10 @@ void check_device_buffer() {
     std::vector<float> actual(source.size());
     CHECK(buffer.download(actual.data(), bytes));
     CHECK(actual == source);
+    std::vector<float> async_actual(source.size());
+    CHECK(buffer.download(async_actual.data(), bytes, true));
+    instinct::test::check_cuda(cudaStreamSynchronize(nullptr), "download stream sync");
+    CHECK(async_actual == source);
 
     CHECK(!buffer.allocate(0));
     CHECK(!buffer.upload(nullptr, bytes));
