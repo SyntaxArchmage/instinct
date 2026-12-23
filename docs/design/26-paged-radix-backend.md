@@ -812,7 +812,7 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
   解释一部分：跨 block 重定位被 if-convert 成每 pair 约 9 条 predicated 指令（约 2%），
   跨 block 后第一次预取要等 block table 读回（每 128 个 key 一次）；后续可试“按 block
   内剩余 key 数跑无边界检查的 pair loop、边界 pair 单独处理”与提前一个 block 读 block
-  table，需要 ncu 的 stall 分布确认。per-warp cp.async staging 不适合
+  table；ncu 评估上限约 0.7%，已跳过（见 OPEN）。per-warp cp.async staging 不适合
   prefill tile walk（block 内 8 个 warp 读同一批 K/V，私有 stage 会 8 倍重复拷贝且
   `.cg` 绕过 L1），已考虑并跳过。
 - `/simplify`：采纳了 `paged_load_span_ptr` 的 Wide `static_assert`、PagedKeyCursor
@@ -908,16 +908,24 @@ state 跨 session 复用设计、fused grouped split kernel 与 GQA grouping/fus
     （每 key 拷贝 next→current）实测 2048/chunk128 +2.2%、4096/chunk512 +1.0% 回退；
     改为 contiguous 的 two-key ping-pong 后转为收益（见上文 2026-12-23 validation）；
     interior/predicate-free 快路径已完成。
-  - 仍待做的 lossless 候选：(1) prefill walk 的 block 边界——按 block 内剩余 key 数跑
-    无边界检查的 pair loop、边界 pair 单独处理，并提前一个 block 读 block table（先用
-    ncu stall 分布确认）；(2) row walk 把 q load 移到 cp.async stage prologue 之后；
+  - 仍待做的 lossless 候选（2026-12-23 盘点）：
+    (1) 交错更多独立 warp 归约以隐藏 shuffle 延迟：paged prefill split 单次 launch（2048
+    token / chunk 128）423 µs、128 registers、block 256、理论 occupancy 25%（2.95 waves），
+    warp stall 采样中 short scoreboard 36%（即
+    shuffle 延迟链），同口径粗上限约 4.5%（36% × kernel 占 prefill 12.6%）。每个 key 的
+    归约树不能改，bitwise 约束见 row walk 成对归约的 validation；可改的只有调度（同时在飞
+    的归约数超过两个）。未实施，待测 register/spill 与 A/B；
+    (2) row walk 把 q load 移到 cp.async stage prologue 之后（取舍见 row walk validation
+    的 `/simplify` 段）；
     (3) `k_new`/`v_new` staging → pool 的写入融合（见下条）；(4) split decode
     cp.async 的 L1 `.ca` 变体；(5) fused grouped split kernel 与 split scratch 的
     prompt-end 预热；(6) gated combine 在 `chain_wait()` 之后立刻把 gate 读进寄存器
     （现在 `paged_combine_final` 在 combine barrier 之后才读 gate，每次 combine 尾部多等
     一次 global load；最多收回 serial gate/q8 融合里 fused combine 的 +0.57 ms / 64
     token，需对比 Gated true/false 的 ptxas 寄存器数）。
-  - 已考虑并跳过：grouped multi-row prefill writer（interleave driver 逐条执行 prefill
+  - 明确不做（已考虑并跳过）：prefill walk 的 block 边界 pair loop（warp stall 采样中 branch resolving
+    5.5%，kernel 占 prefill 12.6%（81.7 / 646 ms），同口径上限约 0.7% 端到端，ncu 评估后不
+    实施）；grouped multi-row prefill writer（interleave driver 逐条执行 prefill
     chunk，multi-prefill group 也一次一个 chunk，没有 caller）；`PagedDeviceModel`
     block table 的异步增量上传（capacity 已预留，增长时只同步上传新增 block id，每
     128 token 一次 4 B H2D，可忽略）；contiguous batch q8 的 <= 8 split cap 与和
