@@ -6,6 +6,8 @@
 #include "qwen3.8-27b/kv_geometry.h"
 #include "qwen3.8-27b/weights.h"
 
+#include "kernel/cuda/paged_kv_type.h"
+
 #include "runtime/cuda/device_buffer.h"
 
 #include <cuda_runtime.h>
@@ -18,7 +20,7 @@
 
 namespace instinct::models::qwen38::cuda {
 // Device paged KV pool for the main full-attention layers: one K and V slab
-// per full-attention layer, each [blocks, block_tokens, kv_dim] f32. All layers
+// per full-attention layer, each [blocks, block_tokens, kv_dim] PagedKv. All layers
 // share the logical block ids (and therefore the same device block_table);
 // GDN layers have no slab. Pool sizing is the caller's KvBudget.
 struct DevicePagedKvPool {
@@ -100,30 +102,30 @@ struct DevicePagedKvPool {
     bool has_layer(std::uint32_t layer) const {
         return layer < layers.size() && layers[layer].k.size() != 0;
     }
-    float* k(std::uint32_t layer) {
-        return layer < layers.size() ? static_cast<float*>(layers[layer].k.data())
+    instinct::kernel::cuda::PagedKv* k(std::uint32_t layer) {
+        return layer < layers.size() ? static_cast<instinct::kernel::cuda::PagedKv*>(layers[layer].k.data())
                                      : nullptr;
     }
-    const float* k(std::uint32_t layer) const {
+    const instinct::kernel::cuda::PagedKv* k(std::uint32_t layer) const {
         return layer < layers.size()
-                   ? static_cast<const float*>(layers[layer].k.data())
+                   ? static_cast<const instinct::kernel::cuda::PagedKv*>(layers[layer].k.data())
                    : nullptr;
     }
-    float* v(std::uint32_t layer) {
-        return layer < layers.size() ? static_cast<float*>(layers[layer].v.data())
+    instinct::kernel::cuda::PagedKv* v(std::uint32_t layer) {
+        return layer < layers.size() ? static_cast<instinct::kernel::cuda::PagedKv*>(layers[layer].v.data())
                                      : nullptr;
     }
-    const float* v(std::uint32_t layer) const {
+    const instinct::kernel::cuda::PagedKv* v(std::uint32_t layer) const {
         return layer < layers.size()
-                   ? static_cast<const float*>(layers[layer].v.data())
+                   ? static_cast<const instinct::kernel::cuda::PagedKv*>(layers[layer].v.data())
                    : nullptr;
     }
     std::size_t block_slab_bytes() const {
-        return static_cast<std::size_t>(block_tokens) * kv_dim * sizeof(float);
+        return static_cast<std::size_t>(block_tokens) * kv_dim * sizeof(instinct::kernel::cuda::PagedKv);
     }
     std::size_t layer_bytes() const {
         return static_cast<std::size_t>(blocks) * block_tokens * kv_dim *
-               sizeof(float);
+               sizeof(instinct::kernel::cuda::PagedKv);
     }
     std::size_t total_bytes() const {
         std::size_t total = 0;

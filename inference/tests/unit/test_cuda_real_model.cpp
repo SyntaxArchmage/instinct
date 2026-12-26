@@ -590,6 +590,19 @@ void check_single_sequence_paths(
     CHECK(biased_stream.front() != plain.front());
 }
 
+// Paged and contiguous KV agree bitwise with an f32 pool. An f16 pool rounds
+// the keys and values attention reads, so its logits are only close.
+using instinct::kernel::cuda::kPagedKvIsF32;
+
+void check_parity(const std::vector<float>& contiguous,
+                  const std::vector<float>& paged) {
+    if constexpr (kPagedKvIsF32) {
+        CHECK(contiguous == paged);
+    } else {
+        instinct::test::expect_close(paged, contiguous, "f16 paged parity", 0.3, 0.2);
+    }
+}
+
 void check_paged_contiguous_parity(
     const instinct::models::qwen38::cuda::DeviceModel& device_model) {
     using instinct::models::qwen38::cuda::DeviceBatchState;
@@ -617,14 +630,14 @@ void check_paged_contiguous_parity(
                                contiguous_logits.data(), &error));
     CHECK(device_model.forward(prompt.data(), 8, &paged, paged_logits.data(),
                                &error));
-    CHECK(contiguous_logits == paged_logits);
+    check_parity(contiguous_logits, paged_logits);
     for (int step = 0; step < 7; ++step) {
         const std::int32_t token = instinct::test::argmax(contiguous_logits);
         CHECK(instinct::test::argmax(paged_logits) == token);
         CHECK(device_model.decode(token, &contiguous, contiguous_logits.data(),
                                   &error));
         CHECK(device_model.decode(token, &paged, paged_logits.data(), &error));
-        CHECK(contiguous_logits == paged_logits);
+        check_parity(contiguous_logits, paged_logits);
     }
 
     auto deep_pool =
@@ -646,7 +659,7 @@ void check_paged_contiguous_parity(
                                contiguous_logits.data(), &error));
     CHECK(device_model.forward(prompt96.data(), 96, &p96a, paged_logits.data(),
                                &error));
-    CHECK(contiguous_logits == paged_logits);
+    check_parity(contiguous_logits, paged_logits);
     CHECK(device_model.forward(prompt96.data(), 96, &c96b, nullptr, &error));
     CHECK(device_model.forward(prompt96.data(), 96, &p96b, nullptr, &error));
     DeviceBatchState prompt96_scratch;
@@ -661,10 +674,10 @@ void check_paged_contiguous_parity(
     CHECK(device_model.decode_batch(prompt96_tokens, 2, p96_states,
                                     &prompt96_scratch, p96_batch.data(),
                                     &error));
-    CHECK(c96_batch == p96_batch);
+    check_parity(c96_batch, p96_batch);
     CHECK(device_model.decode(13, &c96a, contiguous_logits.data(), &error));
     CHECK(device_model.decode(13, &p96a, paged_logits.data(), &error));
-    CHECK(contiguous_logits == paged_logits);
+    check_parity(contiguous_logits, paged_logits);
     const auto& short_workspace = p96a.paged->attention_workspace.attention;
     CHECK(short_workspace.prefill_partials.size() == 0);
     CHECK(short_workspace.split_partials.size() > 0);
@@ -689,7 +702,7 @@ void check_paged_contiguous_parity(
         CHECK(device_model.forward(chunk, 128, &c1, nullptr, &error));
         CHECK(device_model.forward(chunk, 128, &p1, nullptr, &error));
     }
-    CHECK(contiguous_logits == paged_logits);
+    check_parity(contiguous_logits, paged_logits);
 
     DeviceBatchState scratch;
     DeviceModelState* contiguous_states[2] = {&c0, &c1};
@@ -701,11 +714,11 @@ void check_paged_contiguous_parity(
                                     &scratch, contiguous_batch.data(), &error));
     CHECK(device_model.decode_batch(batch_tokens, 2, paged_states, &scratch,
                                     paged_batch.data(), &error));
-    CHECK(contiguous_batch == paged_batch);
+    check_parity(contiguous_batch, paged_batch);
 
     CHECK(device_model.decode(9, &c0, contiguous_logits.data(), &error));
     CHECK(device_model.decode(9, &p0, paged_logits.data(), &error));
-    CHECK(contiguous_logits == paged_logits);
+    check_parity(contiguous_logits, paged_logits);
 
     DeviceModelState* contiguous_one[1] = {&c1};
     DeviceModelState* paged_one[1] = {&p1};
@@ -717,9 +730,13 @@ void check_paged_contiguous_parity(
     DeviceBatchState paged_scratch;
     CHECK(device_model.decode_batch_argmax(&argmax_token, 1, paged_one,
                                            &paged_scratch, &paged_id, &error));
-    CHECK(contiguous_id == paged_id);
-    CHECK(paged_scratch.attention_k.size() == 0);
-    CHECK(paged_scratch.attention_v.size() == 0);
+    // Close logits can still rank two near-equal tokens differently.
+    // RoPE writes into an f32 pool directly; an f16 pool is filled from staging.
+    if constexpr (kPagedKvIsF32) {
+        CHECK(contiguous_id == paged_id);
+        CHECK(paged_scratch.attention_k.size() == 0);
+        CHECK(paged_scratch.attention_v.size() == 0);
+    }
     CHECK(paged_scratch.attention_workspace.qg.size() == 0);
     CHECK(paged_scratch.attention_workspace.split_partials.size() == 0);
     CHECK(paged_scratch.gdn_workspace.qkv.size() == 0);
@@ -751,7 +768,7 @@ void check_paged_contiguous_parity(
     CHECK(prefill_partials != nullptr);
     CHECK(device_model.decode_batch(deep_token, 1, pdeep_states, &paged_scratch,
                                     paged_logits.data(), &error));
-    CHECK(contiguous_logits == paged_logits);
+    check_parity(contiguous_logits, paged_logits);
     CHECK(deep_workspace.prefill_partials.data() == prefill_partials);
     CHECK(paged_scratch.attention_workspace.split_partials.size() == 0);
     const std::int32_t deep_serial_token = 43;
@@ -759,7 +776,7 @@ void check_paged_contiguous_parity(
                               contiguous_logits.data(), &error));
     CHECK(device_model.decode(deep_serial_token, &pdeep, paged_logits.data(),
                               &error));
-    CHECK(contiguous_logits == paged_logits);
+    check_parity(contiguous_logits, paged_logits);
     CHECK(deep_workspace.prefill_partials.data() == prefill_partials);
     CHECK(deep_workspace.split_partials.size() == 0);
 
@@ -790,18 +807,20 @@ void check_paged_contiguous_parity(
                                       contiguous_logits.data(), &error));
             CHECK(mixed[row]->length == serial[row]->length);
             if (step == 1) {
-                CHECK(mixed_ids[row] ==
-                      instinct::test::argmax(contiguous_logits));
+                if constexpr (kPagedKvIsF32) {
+                    CHECK(mixed_ids[row] ==
+                          instinct::test::argmax(contiguous_logits));
+                }
             } else {
-                CHECK(std::equal(contiguous_logits.begin(),
-                                 contiguous_logits.end(),
-                                 mixed_logits.begin() + row * vocab));
+                const auto first = mixed_logits.begin() + row * vocab;
+                check_parity(contiguous_logits, {first, first + vocab});
             }
         }
     }
-    std::printf("real CUDA paged parity: bitwise with contiguous "
+    std::printf("real CUDA paged parity: %s with contiguous "
                 "(short serial, split prefill, split serial/batch decode, "
-                "deep gated split batch/serial decode, mixed KV batch)\n");
+                "deep gated split batch/serial decode, mixed KV batch)\n",
+                kPagedKvIsF32 ? "bitwise" : "close");
 }
 
 // Async offload enqueues the device-to-host copies without draining the legacy
@@ -936,59 +955,71 @@ void check_paged_model(const instinct::models::qwen38::cuda::DeviceModel& device
                                   &round_trip};
     std::vector<float> source_next(static_cast<std::size_t>(vocab));
     std::vector<float> clone_next(static_cast<std::size_t>(vocab));
+    // A contiguous clone appends f32 rows where an f16 pool appends f16.
+    const auto check_clone = [&](const DeviceModelState& clone) {
+        if (clone.paged) CHECK(source_next == clone_next);
+        else check_parity(source_next, clone_next);
+    };
     CHECK(device_model.mtp_decode(7, &paged_state, source_next.data(), &error));
     for (auto* clone : clones) {
         CHECK(device_model.mtp_decode(7, clone, clone_next.data(), &error));
-        CHECK(source_next == clone_next);
+        check_clone(*clone);
         check_gdn_sharing(device_model.config(), paged_state, *clone, true);
     }
     CHECK(device_model.decode(7, &paged_state, source_next.data(), &error));
     for (auto* clone : clones) {
         check_gdn_sharing(device_model.config(), paged_state, *clone, false);
         CHECK(device_model.decode(7, clone, clone_next.data(), &error));
-        CHECK(source_next == clone_next);
+        check_clone(*clone);
     }
 
-    DeviceHostImage paged_image;
-    CHECK(device_model.offload_state(paged_state, &paged_image));
-    CHECK(paged_image.length == paged_state.length);
-    auto reload_pool =
-        DevicePagedKvPool::allocate(device_model.config(), 4, 4, &error);
-    if (!reload_pool) throw std::runtime_error("reload paged pool: " + error);
-    auto reloaded_state = device_model.new_state();
-    CHECK(device_model.bind_paged_kv(&reloaded_state, &*reload_pool,
-                                     {1, 3, 0, 2}));
-    CHECK(device_model.reload_state(paged_image, &reloaded_state));
-    CHECK(reloaded_state.length == paged_state.length);
-    CHECK(reloaded_state.mtp_length == paged_state.mtp_length);
-    std::vector<float> source_after(static_cast<std::size_t>(vocab));
-    std::vector<float> reloaded_after(static_cast<std::size_t>(vocab));
-    CHECK(device_model.decode(8, &paged_state, source_after.data(), &error));
-    CHECK(device_model.decode(8, &reloaded_state, reloaded_after.data(),
-                              &error));
-    CHECK(source_after == reloaded_after);
-    std::vector<float> source_mtp(static_cast<std::size_t>(vocab));
-    std::vector<float> reloaded_mtp(static_cast<std::size_t>(vocab));
-    CHECK(device_model.mtp_decode(9, &paged_state, source_mtp.data(), &error));
-    CHECK(device_model.mtp_decode(9, &reloaded_state, reloaded_mtp.data(),
+    // A layer image holds f32 rows, so an f16 pool refuses one; the paged
+    // wrapper parks by block (check_paged_wrapper).
+    if constexpr (kPagedKvIsF32) {
+        DeviceHostImage paged_image;
+        CHECK(device_model.offload_state(paged_state, &paged_image));
+        CHECK(paged_image.length == paged_state.length);
+        auto reload_pool =
+            DevicePagedKvPool::allocate(device_model.config(), 4, 4, &error);
+        if (!reload_pool) throw std::runtime_error("reload paged pool: " + error);
+        auto reloaded_state = device_model.new_state();
+        CHECK(device_model.bind_paged_kv(&reloaded_state, &*reload_pool,
+                                         {1, 3, 0, 2}));
+        CHECK(device_model.reload_state(paged_image, &reloaded_state));
+        CHECK(reloaded_state.length == paged_state.length);
+        CHECK(reloaded_state.mtp_length == paged_state.mtp_length);
+        std::vector<float> source_after(static_cast<std::size_t>(vocab));
+        std::vector<float> reloaded_after(static_cast<std::size_t>(vocab));
+        CHECK(device_model.decode(8, &paged_state, source_after.data(), &error));
+        CHECK(device_model.decode(8, &reloaded_state, reloaded_after.data(),
                                   &error));
-    CHECK(source_mtp == reloaded_mtp);
+        CHECK(source_after == reloaded_after);
+        std::vector<float> source_mtp(static_cast<std::size_t>(vocab));
+        std::vector<float> reloaded_mtp(static_cast<std::size_t>(vocab));
+        CHECK(device_model.mtp_decode(9, &paged_state, source_mtp.data(), &error));
+        CHECK(device_model.mtp_decode(9, &reloaded_state, reloaded_mtp.data(),
+                                      &error));
+        CHECK(source_mtp == reloaded_mtp);
 
-    // Host images are representation-agnostic: a contiguous image reloads into
-    // a bound paged destination through its block table.
-    DeviceHostImage contiguous_image;
-    CHECK(device_model.offload_state(contiguous_state, &contiguous_image));
-    auto cross_pool =
-        DevicePagedKvPool::allocate(device_model.config(), 4, 3, &error);
-    if (!cross_pool) throw std::runtime_error("cross paged pool: " + error);
-    auto cross_state = device_model.new_state();
-    CHECK(device_model.bind_paged_kv(&cross_state, &*cross_pool, {0, 1, 2}));
-    CHECK(device_model.reload_state(contiguous_image, &cross_state));
-    std::vector<float> cross_logits(static_cast<std::size_t>(vocab));
-    CHECK(device_model.decode(next, &cross_state, cross_logits.data(), &error));
-    instinct::test::expect_close(cross_logits, cpu_decode_logits,
-                                 "cuda paged reload contiguous image", 0.15,
-                                 0.1);
+        // Host images are representation-agnostic: a contiguous image reloads into
+        // a bound paged destination through its block table.
+        DeviceHostImage contiguous_image;
+        CHECK(device_model.offload_state(contiguous_state, &contiguous_image));
+        auto cross_pool =
+            DevicePagedKvPool::allocate(device_model.config(), 4, 3, &error);
+        if (!cross_pool) throw std::runtime_error("cross paged pool: " + error);
+        auto cross_state = device_model.new_state();
+        CHECK(device_model.bind_paged_kv(&cross_state, &*cross_pool, {0, 1, 2}));
+        CHECK(device_model.reload_state(contiguous_image, &cross_state));
+        std::vector<float> cross_logits(static_cast<std::size_t>(vocab));
+        CHECK(device_model.decode(next, &cross_state, cross_logits.data(), &error));
+        instinct::test::expect_close(cross_logits, cpu_decode_logits,
+                                     "cuda paged reload contiguous image", 0.15,
+                                     0.1);
+    } else {
+        DeviceHostImage refused;
+        CHECK(!device_model.offload_state(paged_state, &refused));
+    }
 
     auto short_state = device_model.new_state();
     CHECK(device_model.bind_paged_kv(&short_state, &*pool, {2}));

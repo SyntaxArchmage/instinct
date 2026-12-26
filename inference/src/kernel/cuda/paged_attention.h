@@ -1,5 +1,6 @@
 #pragma once
 
+#include "paged_kv_type.h"
 #include "status.h"
 
 #include <cstdint>
@@ -23,7 +24,7 @@ namespace instinct::kernel::cuda {
 // row-at-a-time shapes need 16-byte aligned k_pool / v_pool (device
 // allocations are; misaligned pools return Unsupported). It supports prefill
 // and single-sequence decode; attention_paged_split is the split-KV decode.
-Status attention_paged(const float* q, const float* k_pool, const float* v_pool,
+Status attention_paged(const float* q, const PagedKv* k_pool, const PagedKv* v_pool,
                        const int* block_table, int block_tokens, int q_len,
                        int kv_len, int heads, int kv_heads, int head_dim,
                        float* out);
@@ -41,8 +42,8 @@ Status attention_paged(const float* q, const float* k_pool, const float* v_pool,
 // attention_paged. Synchronous.
 // Optional gated q8 epilogue, as attention_paged_split_batch's: `gate` (head
 // 0's gate row) and `generation` must be supplied together.
-Status attention_paged_split(const float* q, const float* k_pool,
-                             const float* v_pool, const int* block_table,
+Status attention_paged_split(const float* q, const PagedKv* k_pool,
+                             const PagedKv* v_pool, const int* block_table,
                              int block_tokens, int kv_len, int heads,
                              int kv_heads, int head_dim, int splits,
                              float* partials, float* out,
@@ -67,7 +68,7 @@ Status attention_paged_split(const float* q, const float* k_pool,
 // *generation is advanced on success. `gate_stride >= head_dim`; there is no
 // split-count limit (shallow ungrouped batches still take the fused kernel).
 Status attention_paged_split_batch(
-    const float* const* q, const float* k_pool, const float* v_pool,
+    const float* const* q, const PagedKv* k_pool, const PagedKv* v_pool,
     const int* const* block_tables, const int* kv_len, const int* splits,
     int block_tokens, int batch, int heads, int kv_heads, int head_dim,
     float* const* partials, float* const* out,
@@ -86,7 +87,7 @@ Status attention_paged_split_batch(
 // with the contiguous gated prefill combine (gate_stride >= head_dim; wide
 // head_dim % 128 == 0 requires 16-byte aligned gate and 4-byte aligned tile).
 Status attention_paged_prefill_split(
-    const float* q, const float* k_pool, const float* v_pool,
+    const float* q, const PagedKv* k_pool, const PagedKv* v_pool,
     const int* block_table, int block_tokens, int q_len, int kv_len,
     int heads, int kv_heads, int head_dim, int splits, float* partials,
     float* out, const float* gate = nullptr, int gate_stride = 0,
@@ -99,8 +100,8 @@ Status attention_paged_prefill_split(
 // 1..kBatchKernelMax; each table needs at least ceil(kv_len[i] / block_tokens)
 // entries; head_dim and pool alignment follow attention_paged (other widths
 // or misaligned pools return Unsupported). Synchronous.
-Status attention_paged_batch(const float* const* q, const float* k_pool,
-                             const float* v_pool,
+Status attention_paged_batch(const float* const* q, const PagedKv* k_pool,
+                             const PagedKv* v_pool,
                              const int* const* block_tables, const int* kv_len,
                              int block_tokens, int batch, int heads,
                              int kv_heads, int head_dim, float* const* out);
@@ -111,8 +112,8 @@ Status attention_paged_batch(const float* const* q, const float* k_pool,
 // into k_pool/v_pool [num_blocks, block_tokens, kv_dim]. Synchronous; the
 // caller owns block_table lifetime and length (at least ceil((start_position +
 // rows) / block_tokens)).
-Status attention_kv_append_paged(const float* k, const float* v, float* k_pool,
-                                 float* v_pool, const int* block_table,
+Status attention_kv_append_paged(const float* k, const float* v, PagedKv* k_pool,
+                                 PagedKv* v_pool, const int* block_table,
                                  int block_tokens, int start_position, int rows,
                                  int kv_dim);
 
@@ -121,7 +122,7 @@ Status attention_kv_append_paged(const float* k, const float* v, float* k_pool,
 // block_table from k_pool/v_pool [num_blocks, block_tokens, kv_dim] into
 // k_out/v_out [rows, kv_dim]. Synchronous; the inverse of
 // attention_kv_append_paged, used by paged state offload and cloning.
-Status attention_kv_gather_paged(const float* k_pool, const float* v_pool,
+Status attention_kv_gather_paged(const PagedKv* k_pool, const PagedKv* v_pool,
                                  const int* block_table, int block_tokens,
                                  int start_position, int rows, int kv_dim,
                                  float* k_out, float* v_out);
@@ -130,9 +131,9 @@ Status attention_kv_gather_paged(const float* k_pool, const float* v_pool,
 // device block tables (source and destination may use different block_tokens
 // and physical block ids). Callers must avoid overlapping source/destination
 // rows within one launch when using the same pool. Synchronous.
-Status attention_paged_kv_copy(const float* src_k_pool, const float* src_v_pool,
+Status attention_paged_kv_copy(const PagedKv* src_k_pool, const PagedKv* src_v_pool,
                                const int* src_block_table, int src_block_tokens,
-                               float* dst_k_pool, float* dst_v_pool,
+                               PagedKv* dst_k_pool, PagedKv* dst_v_pool,
                                const int* dst_block_table, int dst_block_tokens,
                                int start_position, int rows, int kv_dim);
 
@@ -142,7 +143,7 @@ Status attention_paged_kv_copy(const float* src_k_pool, const float* src_v_pool,
 // device pointer with at least ceil((positions[b] + 1) / block_tokens) entries.
 // batch must be in 1..kBatchKernelMax. Synchronous.
 Status attention_kv_append_paged_batch(const float* k, const float* v,
-                                       float* k_pool, float* v_pool,
+                                       PagedKv* k_pool, PagedKv* v_pool,
                                        const int* const* block_tables,
                                        int block_tokens, const int* positions,
                                        int batch, int kv_dim);

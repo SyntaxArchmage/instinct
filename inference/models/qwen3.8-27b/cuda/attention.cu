@@ -771,14 +771,16 @@ std::optional<AttentionKvTarget> attention_kv_target(
     runtime::cuda::DeviceBuffer& staged_keys,
     runtime::cuda::DeviceBuffer& staged_values) {
     if (rows <= 0 || kv_dim <= 0) return std::nullopt;
-    if (write_offset) {
+    // RoPE writes f32 keys, so only an f32 pool can be its target.
+    if (write_offset && instinct::kernel::cuda::kPagedKvIsF32) {
         if (rows != 1 || !pool || !pool->has_layer(layer) ||
             pool->kv_dim != kv_dim || *write_offset % kv_dim != 0 ||
             *write_offset >= pool->layer_bytes() / sizeof(float)) {
             return std::nullopt;
         }
-        return AttentionKvTarget{pool->k(layer) + *write_offset,
-                                 pool->v(layer) + *write_offset, true};
+        return AttentionKvTarget{
+            reinterpret_cast<float*>(pool->k(layer) + *write_offset),
+            reinterpret_cast<float*>(pool->v(layer) + *write_offset), true};
     }
     const std::size_t bytes =
         static_cast<std::size_t>(rows) * kv_dim * sizeof(float);

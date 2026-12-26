@@ -106,6 +106,8 @@ bool clone_mixed_kv(const DeviceModelState& source,
 // staging): one copy per logical block per K/V; `async` skips the stream sync.
 bool paged_kv_to_host(const Config& config, const DevicePagedState& source,
                       int length, std::vector<DeviceHostLayer>* layers, bool async) {
+    // Layer images are f32 rows; an f16 pool parks by block instead.
+    if (!instinct::kernel::cuda::kPagedKvIsF32) return false;
     const auto shape = paged_pool_geometry(config, source.pool);
     if (!shape || length < 0 || layers == nullptr ||
         layers->size() != main_layer_count(config) ||
@@ -125,8 +127,8 @@ bool paged_kv_to_host(const Config& config, const DevicePagedState& source,
         to.kv_dim = 0;
         if (length == 0) continue;
         if (!to.k.allocate(bytes) || !to.v.allocate(bytes)) return false;
-        const float* k_base = source.pool->k(layer);
-        const float* v_base = source.pool->v(layer);
+        const void* k_base = source.pool->k(layer);
+        const void* v_base = source.pool->v(layer);
         if (k_base == nullptr || v_base == nullptr) return false;
         to.kv_dim = kv_dim;
         for (int block = 0; block < logical_blocks; ++block) {
@@ -142,11 +144,11 @@ bool paged_kv_to_host(const Config& config, const DevicePagedState& source,
                 static_cast<std::size_t>(physical) * block_tokens * row_bytes;
             if (cudaMemcpyAsync(
                     static_cast<char*>(to.k.data()) + host_offset,
-                    reinterpret_cast<const char*>(k_base) + device_offset,
+                    static_cast<const char*>(k_base) + device_offset,
                     block_bytes, cudaMemcpyDeviceToHost, nullptr) != cudaSuccess ||
                 cudaMemcpyAsync(
                     static_cast<char*>(to.v.data()) + host_offset,
-                    reinterpret_cast<const char*>(v_base) + device_offset,
+                    static_cast<const char*>(v_base) + device_offset,
                     block_bytes, cudaMemcpyDeviceToHost, nullptr) != cudaSuccess) {
                 return false;
             }
@@ -158,6 +160,8 @@ bool paged_kv_to_host(const Config& config, const DevicePagedState& source,
 bool paged_kv_from_host(const Config& config,
                         const std::vector<DeviceHostLayer>& layers, int length,
                         const DevicePagedState& destination) {
+    // Layer images are f32 rows; an f16 pool parks by block instead.
+    if (!instinct::kernel::cuda::kPagedKvIsF32) return false;
     const auto shape = paged_pool_geometry(config, destination.pool);
     if (!shape || length < 0 || layers.size() != main_layer_count(config) ||
         !destination.covers(length, 0)) {
@@ -178,8 +182,8 @@ bool paged_kv_from_host(const Config& config,
             from.v.size() != bytes) {
             return false;
         }
-        float* k_base = destination.pool->k(layer);
-        float* v_base = destination.pool->v(layer);
+        void* k_base = destination.pool->k(layer);
+        void* v_base = destination.pool->v(layer);
         if (k_base == nullptr || v_base == nullptr) return false;
         for (int block = 0; block < logical_blocks; ++block) {
             const int physical =
@@ -196,11 +200,11 @@ bool paged_kv_from_host(const Config& config,
             const std::size_t device_offset =
                 static_cast<std::size_t>(physical) * block_tokens * row_bytes;
             if (cudaMemcpyAsync(
-                    reinterpret_cast<char*>(k_base) + device_offset,
+                    static_cast<char*>(k_base) + device_offset,
                     static_cast<const char*>(from.k.data()) + host_offset,
                     block_bytes, cudaMemcpyHostToDevice, nullptr) != cudaSuccess ||
                 cudaMemcpyAsync(
-                    reinterpret_cast<char*>(v_base) + device_offset,
+                    static_cast<char*>(v_base) + device_offset,
                     static_cast<const char*>(from.v.data()) + host_offset,
                     block_bytes, cudaMemcpyHostToDevice, nullptr) != cudaSuccess) {
                 return false;

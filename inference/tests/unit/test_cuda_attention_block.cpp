@@ -125,7 +125,8 @@ void check_attention_block() {
     CHECK(pool->k(99) == nullptr);
     CHECK(pool->has_layer(99) == false);
     CHECK(pool->layer_bytes() ==
-          static_cast<std::size_t>(20) * 4 * kv_dim * sizeof(float));
+          static_cast<std::size_t>(20) * 4 * kv_dim *
+                                     sizeof(instinct::kernel::cuda::PagedKv));
     CHECK(pool->total_bytes() == 2 * pool->layer_bytes());
 
     const std::vector<int> table = {
@@ -157,7 +158,12 @@ void check_attention_block() {
         } else {
             CHECK(device_out.download(actual.data(), bytes));
         }
-        instinct::test::expect_close(actual, expected, name, 1e-4, 1e-4);
+        // An f16 pool rounds what attention reads.
+        const double tolerance =
+            instinct::kernel::cuda::kPagedKvIsF32
+                ? 1e-4
+                : 2e-3;
+        instinct::test::expect_close(actual, expected, name, tolerance, tolerance);
     };
     run_paged(3, 0, x1, "cuda paged attention block prefill", false);
     run_paged(2, 3, x2, "cuda paged attention block append", false);

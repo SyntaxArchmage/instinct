@@ -371,7 +371,8 @@ nvcc、device 指针、launch/sync 与 CPU parity。
   half→float 转换而变慢，4K 略快 3%，32K 反而慢 35%；没有在 split 32/64 档位重测。
   结论：现 attention 是 instruction/latency-bound（f32 也只跑到 ~1 TB/s），KV 字节
   减半不能自动换来时间；要拿 f16 的容量收益，先做 half2 加载/FMA 的 per-key 路径，
-  再和 q8 一起按同一台架重测。
+  再和 q8 一起按同一台架重测。现有 `INSTINCT_KV_F16` 只改 paged 池的存储
+  （half2 加载，容量翻倍），默认关，尚未按本条台架重测。
   decode 的 profile（128-token prompt，nsys，每 token，unroll 与 decode dp4a 之前）：Q4_0 linear 12.5 ms、Q5_K
   1.2、Q6_K lm_head 1.1、attention 1.1、rms_norm 0.9、F32 linear 0.8、GDN 0.6、Q4_1
   0.34、conv1d 0.14，合计约 18.6 ms kernel + 约 1.7 ms launch 间隙 ≈ 20.3 ms/token

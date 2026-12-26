@@ -59,6 +59,11 @@ option(INSTINCT_WITH_BENCHMARK "Build the ggml-backed benchmark reference and to
 option(INSTINCT_WITH_BENCHMARK_E2E
        "Also build the llama.cpp logits reference (requires model weights)" OFF)
 option(INSTINCT_WITH_CUDA "Build the CUDA kernel backend" OFF)
+option(INSTINCT_KV_F16 "Store the paged KV pool in f16 instead of f32" OFF)
+if(INSTINCT_KV_F16)
+  # Every translation unit that sees the pool must agree on its element.
+  add_compile_definitions(INSTINCT_KV_F16=1)
+endif()
 option(INSTINCT_WITH_CROQTILE
        "Build the CroqTile-generated kernel arms (requires CROQTILE_ROOT)" OFF)
 

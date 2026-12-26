@@ -234,8 +234,12 @@ inline std::optional<PagedDeviceModel> PagedDeviceModel::create(
         free_bytes > reserve_bytes
             ? static_cast<std::int64_t>(free_bytes - reserve_bytes)
             : 0;
+    // The pool's rows are PagedKv, whatever the contiguous geometry says.
+    KvGeometry pooled = *geometry;
+    pooled.bytes_per_token = pooled.bytes_per_token / sizeof(float) *
+                             sizeof(instinct::kernel::cuda::PagedKv);
     const auto budget =
-        kv_budget(*geometry, available, block_tokens, max_sequences);
+        kv_budget(pooled, available, block_tokens, max_sequences);
     if (!budget) {
         return detail::reject(error,
                               "not enough free device memory for paged KV pool");
