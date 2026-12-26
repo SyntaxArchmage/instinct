@@ -3,6 +3,7 @@
 #include "runtime/kv_cache_config.h"
 
 #include <cstdio>
+#include <functional>
 #include "qwen3.8-27b/cuda/model.h"
 #include "qwen3.8-27b/cuda/paged_kv.h"
 #include "qwen3.8-27b/error.h"
@@ -65,6 +66,11 @@ public:
                                                       std::size_t{runtime::KvCacheConfig{}
                                                                       .paged_reserve_mib}
                                                       << 20);
+    // Called while the pool is short of blocks: release one cached state and
+    // return true, or return false when there is none to release.
+    void set_reclaim(std::function<bool()> reclaim) const {
+        reclaim_ = std::move(reclaim);
+    }
 
     const Config& config() const { return model_.config(); }
     int block_tokens() const { return pool_.block_tokens; }
@@ -125,7 +131,12 @@ private:
     friend struct PagedState;
     PagedDeviceModel(DeviceModel model, DevicePagedKvPool pool);
 
+    mutable std::function<bool()> reclaim_;
+
     std::vector<int> allocate_blocks(int count) const;
+    // Frees blocks until `count` are available, asking the owner of cached
+    // states to give some up. False when nothing is left to give.
+    bool reclaim_blocks(int count) const;
     void release_ids(const std::vector<int>& ids) const;
     void release_state_blocks(PagedState* state) const;
     bool prepare_state(PagedState* state, int tokens) const;
@@ -224,8 +235,15 @@ inline std::optional<PagedDeviceModel> PagedDeviceModel::create(
     return PagedDeviceModel(std::move(model), std::move(*pool));
 }
 
+inline bool PagedDeviceModel::reclaim_blocks(int count) const {
+    while (count > manager_.free_blocks()) {
+        if (!reclaim_ || !reclaim_()) return false;
+    }
+    return true;
+}
+
 inline std::vector<int> PagedDeviceModel::allocate_blocks(int count) const {
-    if (count <= 0 || count > manager_.free_blocks()) return {};
+    if (count <= 0 || !reclaim_blocks(count)) return {};
     std::vector<int> ids;
     ids.reserve(static_cast<std::size_t>(count));
     for (int i = 0; i < count; ++i) {
@@ -425,7 +443,7 @@ inline bool PagedDeviceModel::clone_state(const State& source,
             blocks.push_back(block);
         }
         if (partial) {
-            const int tail = manager_.allocate();
+            const int tail = reclaim_blocks(1) ? manager_.allocate() : -1;
             if (tail < 0) {
                 release_ids(blocks);
                 return false;

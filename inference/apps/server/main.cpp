@@ -567,6 +567,16 @@ struct AcquiredPrompt {
     std::uint32_t fed_tokens = 0;
 };
 
+// Hands `reclaim` to a model that can ask for device memory back; a no-op for
+// one that cannot.
+template <typename ModelT>
+auto set_reclaim_if(const ModelT& model, std::function<bool()> reclaim, int)
+    -> decltype(model.set_reclaim(reclaim), void()) {
+    model.set_reclaim(std::move(reclaim));
+}
+template <typename ModelT>
+void set_reclaim_if(const ModelT&, std::function<bool()>, long) {}
+
 // The cache side of an acquisition: whether the prompt was eligible at all and,
 // when it hit, the source and the prefix it covers. Both executors look up the
 // same way and report the same counters; they differ only in how a missing or
@@ -1384,6 +1394,17 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     const int max_concurrency = options.max_concurrency;
     PrefillCache<ModelT> cache(options.cache_max_tokens,
                                options.cache_max_entries);
+    // A model with a fixed KV pool evicts cached states by the blocks it is
+    // short of, so entries that share a prefix are charged for it once.
+    struct ReclaimGuard {
+        const ModelT& model;
+        ~ReclaimGuard() { set_reclaim_if(model, {}, 0); }
+    } reclaim_guard{model};
+    set_reclaim_if(model, [&cache, stats] {
+        if (!cache.evict_one()) return false;
+        publish_cache_gauges(cache, stats);
+        return true;
+    }, 0);
     cache.set_shared_prefix_snapshot(options.shared_prefix_snapshot);
     cache.set_async_offload(options.async_offload);
     cache.set_host_budget(options.host_cache_tokens);

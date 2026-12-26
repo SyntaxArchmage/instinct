@@ -128,7 +128,7 @@ public:
         }
         if (found == index_.end()) return nullptr;
         const Iter hit = found->second;
-        entries_.splice(entries_.end(), entries_, hit);
+        touch(hit);
         if (hit->image && !promote(hit)) return nullptr;
         if (hit->prefetched) {
             hit->prefetched = false;
@@ -266,6 +266,16 @@ public:
     // deadlines flush the hot prompt set without ever adding anything.
     void make_room(std::size_t prompt_len) {
         shed_device(prompt_len, nullptr);
+    }
+
+    // Releases the least recently used device entry, parking it when the host
+    // tier allows, so a model short of device memory can continue. The most
+    // recently used entry stays: a caller may be cloning from it.
+    bool evict_one() {
+        const Iter victim = first_resident();
+        if (victim == entries_.end() || std::next(victim) == entries_.end()) return false;
+        release(victim, nullptr);
+        return true;
     }
 
     // `exact_ok` is false for a source whose saved logits are not the next-token
@@ -413,11 +423,19 @@ private:
     // Frees device room for `prompt_len` more tokens and one more entry.
     void shed_device(std::size_t prompt_len, const Entry* keep) {
         while (resident_ > 0 && !fits(prompt_len)) {
-            const Iter victim = first_resident();
-            if (!demote(victim, keep)) {
-                drop(victim);
-                ++evictions_;
-            }
+            release(first_resident(), keep);
+        }
+    }
+
+    // Marks an entry as the most recently used.
+    void touch(Iter it) { entries_.splice(entries_.end(), entries_, it); }
+
+    // Takes a resident entry off the device: parked when the tier allows it
+    // (without dropping `keep` to make room), evicted otherwise.
+    void release(Iter it, const Entry* keep) {
+        if (!demote(it, keep)) {
+            drop(it);
+            ++evictions_;
         }
     }
 
