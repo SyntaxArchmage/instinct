@@ -1769,6 +1769,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         // A stream that already started has no status line left to send, so
         // the failure goes in-band; a JSON response still gets its 500.
         if (done.failed) {
+            std::fprintf(stderr, "generation failed: %s\n", done.error.c_str());
             // A truncated result is not a result: the client gets the model's
             // reason.
             (void)writer->send(
