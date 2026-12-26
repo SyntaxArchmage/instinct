@@ -142,7 +142,8 @@ void usage() {
         "                       (periodic prefix checkpoints, 0 disables), schedule_policy\n"
         "                       (fcfs|lpm), persist\n"
         "                       (+ persist_path; needs\n"
-        "                       host_offload), pending_dedup, semantic_pin (honors the\n"
+        "                       host_offload), approx_reuse_mismatches (not faithful,\n"
+        "                       default 0), pending_dedup, semantic_pin (honors the\n"
         "                       request's pin=<seconds>), backend (contiguous_snapshot |\n"
         "                       paged_radix; paged_radix needs --backend cuda)\n"
         "  --build-info         print the source commit this binary was built from and exit\n"
@@ -620,6 +621,26 @@ void publish_cache_gauges(const PrefillCache<ModelT>& cache, ServerStats* stats)
                                          std::memory_order_relaxed);
 }
 
+// Approximate reuse (approx_reuse_mismatches): gives the state of a cached
+// prompt that almost matches this request's opening an entry under the
+// request's own tokens, so lookup, scheduling and eviction treat it like any
+// other. True when an entry was added.
+template <typename ModelT>
+bool add_approximate_entry(const ModelT& model,
+                           const instinct::frontend::GenerateRequest& request,
+                           PrefillCache<ModelT>* cache, ServerStats* stats) {
+    int length = 0;
+    const auto* donor = cache->find_approximate(request.prompt, request.prompt_len, &length);
+    if (donor == nullptr) return false;
+    std::string error;
+    auto alias = instinct::frontend::make_session(model, request, request.sampling, &error);
+    if (!alias || !alias->adopt_approximate(*donor, request.prompt, length, &error)) return false;
+    (void)cache->store(std::move(*alias), request.prompt, length, false);
+    std::fprintf(stderr, "approximate reuse: %d tokens\n", length);
+    publish_cache_gauges(*cache, stats);
+    return true;
+}
+
 // Shared-prefix snapshot. When the request shares a prefix with a stored
 // prompt and no stored entry ends at that boundary, prefill the prefix once and
 // keep it as its own entry, so the next session with the same system prompt or
@@ -632,10 +653,9 @@ template <typename ModelT>
 void ensure_shared_prefix_snapshot(
     const ModelT& model, const instinct::frontend::GenerateRequest& request,
     PrefillCache<ModelT>* cache, ServerStats* stats) {
-    if (!cache->shared_prefix_snapshot() ||
-        !cache->eligible(static_cast<std::size_t>(request.prompt_len))) {
-        return;
-    }
+    if (!cache->eligible(static_cast<std::size_t>(request.prompt_len))) return;
+    if (add_approximate_entry(model, request, cache, stats)) return;
+    if (!cache->shared_prefix_snapshot()) return;
     const int shared =
         cache->shared_prefix_len(request.prompt, request.prompt_len);
     if (shared < kMinSharedPrefixTokens || shared >= request.prompt_len) return;
@@ -1384,6 +1404,7 @@ struct ExecutorOptions {
     std::uint32_t prefix_checkpoint_tokens = 0;
     bool async_offload = instinct::runtime::KvCacheConfig{}.async_offload;
     bool idle_prefetch = instinct::runtime::KvCacheConfig{}.idle_prefetch;
+    std::uint32_t approx_reuse_mismatches = 0;
 };
 
 template <typename ModelT>
@@ -1406,6 +1427,7 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         return true;
     }, 0);
     cache.set_shared_prefix_snapshot(options.shared_prefix_snapshot);
+    cache.set_approx_mismatches(static_cast<int>(options.approx_reuse_mismatches));
     cache.set_async_offload(options.async_offload);
     cache.set_host_budget(options.host_cache_tokens);
     if (options.schedule_lpm) {
@@ -2288,6 +2310,7 @@ struct ServeOptions {
     std::uint32_t prefix_checkpoint_tokens = 0;
     bool async_offload = instinct::runtime::KvCacheConfig{}.async_offload;
     bool idle_prefetch = instinct::runtime::KvCacheConfig{}.idle_prefetch;
+    std::uint32_t approx_reuse_mismatches = 0;
 };
 
 template <typename ModelT>
@@ -2413,7 +2436,8 @@ int serve(const ModelT& model, const instinct::loader::GgufModel& gguf,
                                            options.schedule_lpm, options.pending_dedup,
                                            options.semantic_pin,
                                            options.prefix_checkpoint_tokens,
-                                           options.async_offload, options.idle_prefetch};
+                                           options.async_offload, options.idle_prefetch,
+                                           options.approx_reuse_mismatches};
     // One thread: the model is one stream, so a second executor would contend
     // for it rather than add capacity. The queue needs no throttle for that.
     std::thread executor([&queue, &model, executor_options, &stats,
@@ -2694,7 +2718,8 @@ int main(int argc, char** argv) {
         kv_cache_config.pending_dedup,
         kv_cache_config.semantic_pin,
         kv_cache_config.prefix_checkpoint_tokens,
-        kv_cache_config.async_offload, kv_cache_config.idle_prefetch};
+        kv_cache_config.async_offload, kv_cache_config.idle_prefetch,
+        kv_cache_config.approx_reuse_mismatches};
     try {
         const std::filesystem::path path(model_path);
         instinct::loader::GgufError gguf_error;

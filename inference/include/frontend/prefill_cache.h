@@ -109,6 +109,33 @@ public:
         return found == index_.end() ? 0 : static_cast<int>(found->second->prompt.size());
     }
 
+    // Approximate reuse: the longest resident entry, shorter than `prompt` and
+    // longer than any exact prefix of it, that differs from `prompt`'s leading
+    // tokens in at most `mismatches` places. Null when there is none. The
+    // state it returns was not built from `prompt`'s tokens.
+    void set_approx_mismatches(int mismatches) { approx_mismatches_ = mismatches; }
+    const Session<ModelT>* find_approximate(const std::int32_t* prompt, int prompt_len,
+                                            int* length) {
+        if (approx_mismatches_ <= 0 || prompt_len <= 1) return nullptr;
+        std::size_t best = static_cast<std::size_t>(prefix_match_len(prompt, prompt_len));
+        Iter hit = entries_.end();
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            const std::size_t size = it->prompt.size();
+            if (it->image || size <= best || size >= static_cast<std::size_t>(prompt_len)) continue;
+            int differ = 0;
+            for (std::size_t i = 0; i < size && differ <= approx_mismatches_; ++i) {
+                differ += it->prompt[i] != prompt[i];
+            }
+            if (differ > approx_mismatches_) continue;
+            best = size;
+            hit = it;
+        }
+        if (hit == entries_.end()) return nullptr;
+        touch(hit);
+        *length = static_cast<int>(best);
+        return &hit->session;
+    }
+
     // The longest stored prompt that prefixes `prompt`. A parked entry is
     // rebuilt on the device first; when that fails the entry is dropped and the
     // lookup is a miss.
@@ -485,6 +512,7 @@ private:
     std::uint64_t demote_ns_ = 0;
     std::uint64_t promote_ns_ = 0;
     std::size_t pins_overridden_ = 0;
+    int approx_mismatches_ = 0;
     std::function<std::chrono::steady_clock::time_point()> now_ = [] {
         return std::chrono::steady_clock::now();
     };

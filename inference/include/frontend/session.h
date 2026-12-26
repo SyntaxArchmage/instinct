@@ -166,18 +166,7 @@ public:
             tokens == nullptr || count <= 0 || source.position_ != count) {
             return reject(error, "source does not cover exactly these tokens");
         }
-        if (!source.clone_prefilled(&state_, &logits_, error)) {
-            return fail_model(error, "clone_state failed");
-        }
-        try {
-            sampler_.accept_prompt(tokens, count);
-        } catch (const std::exception& exception) {
-            return fail(error, exception.what());
-        }
-        position_ = count;
-        prompt_hash_ = hash_prompt(kPromptHashOffset, tokens, count);
-        prompt_complete_ = true;
-        return true;
+        return adopt_state(source, tokens, count, error);
     }
 
     // Rebuilds the bookkeeping of a cache source whose model state is not on the
@@ -202,6 +191,22 @@ public:
         prompt_hash_ = hash_prompt(kPromptHashOffset, tokens, count);
         prompt_complete_ = true;
         return true;
+    }
+
+    // Like adopt_decoded, but the source's state was built from tokens that
+    // differ from `tokens` in places: this session takes the state and records
+    // `tokens` as its own. Approximate by construction; the caller decides how
+    // different the two may be.
+    bool adopt_approximate(const Session& source, const std::int32_t* tokens, int count,
+                           std::string* error = nullptr) {
+        if (position_ != 0 || prompt_complete_ || !tokens_.empty()) {
+            return reject(error, "session has already started");
+        }
+        if (source.failed_ || source.pending_decode_ ||
+            tokens == nullptr || count <= 0 || source.position_ != count) {
+            return reject(error, "source does not cover this many tokens");
+        }
+        return adopt_state(source, tokens, count, error);
     }
 
     // Adopts a completed prompt as a prefix, leaving the session open for the
@@ -428,6 +433,23 @@ public:
     Session& operator=(Session&&) = delete;
 
 private:
+    // Takes `source`'s model state as that of `count` tokens of `tokens`.
+    bool adopt_state(const Session& source, const std::int32_t* tokens, int count,
+                     std::string* error) {
+        if (!source.clone_prefilled(&state_, &logits_, error)) {
+            return fail_model(error, "clone_state failed");
+        }
+        try {
+            sampler_.accept_prompt(tokens, count);
+        } catch (const std::exception& exception) {
+            return fail(error, exception.what());
+        }
+        position_ = count;
+        prompt_hash_ = hash_prompt(kPromptHashOffset, tokens, count);
+        prompt_complete_ = true;
+        return true;
+    }
+
     static bool reject(std::string* error, const char* message) {
         if (error != nullptr) *error = message;
         return false;
