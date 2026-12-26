@@ -40,6 +40,9 @@ struct KvCacheConfig {
     bool pending_dedup = false;
     bool semantic_pin = false;
     KvTier kv_tier = KvTier::F32;
+    // Device memory the paged_radix pool leaves free for activations and for the
+    // recurrent states of cached entries. The pool takes the rest.
+    std::uint32_t paged_reserve_mib = 8192;
     // Prompt tokens the host tier may hold when kv_tier is host_offload.
     std::uint32_t host_cache_tokens = 524288;
     // Save the prompt cache here on shutdown and restore it at startup.

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "runtime/kv_cache_config.h"
+
+#include <cstdio>
 #include "qwen3.8-27b/cuda/model.h"
 #include "qwen3.8-27b/cuda/paged_kv.h"
 #include "qwen3.8-27b/error.h"
@@ -57,7 +60,11 @@ public:
                                                   std::size_t cache_tokens,
                                                   int max_sequences,
                                                   std::string* error = nullptr,
-                                                  std::size_t pool_token_cap = 0);
+                                                  std::size_t pool_token_cap = 0,
+                                                  std::size_t reserve_bytes =
+                                                      std::size_t{runtime::KvCacheConfig{}
+                                                                      .paged_reserve_mib}
+                                                      << 20);
 
     const Config& config() const { return model_.config(); }
     int block_tokens() const { return pool_.block_tokens; }
@@ -172,7 +179,8 @@ inline PagedDeviceModel::PagedDeviceModel(DeviceModel model,
 
 inline std::optional<PagedDeviceModel> PagedDeviceModel::create(
     DeviceModel model, int block_tokens, std::size_t cache_tokens,
-    int max_sequences, std::string* error, std::size_t pool_token_cap) {
+    int max_sequences, std::string* error, std::size_t pool_token_cap,
+    std::size_t reserve_bytes) {
     if (block_tokens <= 0 || max_sequences <= 0) {
         return detail::reject(error, "invalid paged KV pool parameters");
     }
@@ -185,10 +193,9 @@ inline std::optional<PagedDeviceModel> PagedDeviceModel::create(
         return detail::reject(error,
                               "cannot query free device memory for paged KV pool");
     }
-    constexpr std::size_t kReserveBytes = std::size_t{8} << 30;
     const std::int64_t available =
-        free_bytes > kReserveBytes
-            ? static_cast<std::int64_t>(free_bytes - kReserveBytes)
+        free_bytes > reserve_bytes
+            ? static_cast<std::int64_t>(free_bytes - reserve_bytes)
             : 0;
     const auto budget =
         kv_budget(*geometry, available, block_tokens, max_sequences);
@@ -211,6 +218,9 @@ inline std::optional<PagedDeviceModel> PagedDeviceModel::create(
     if (blocks <= 0) return detail::reject(error, "paged KV pool has no blocks");
     auto pool = DevicePagedKvPool::allocate(config, block_tokens, blocks, error);
     if (!pool) return std::nullopt;
+    std::fprintf(stderr, "paged KV pool: %lld blocks, %lld tokens\n",
+                 static_cast<long long>(blocks),
+                 static_cast<long long>(blocks * block_tokens));
     return PagedDeviceModel(std::move(model), std::move(*pool));
 }
 

@@ -2698,7 +2698,8 @@ int main(int argc, char** argv) {
                 std::string paged_error;
                 auto paged = instinct::models::qwen38::cuda::PagedDeviceModel::create(
                     std::move(*model), kKvBlockTokens, options.cache_max_tokens,
-                    options.max_concurrency, &paged_error);
+                    options.max_concurrency, &paged_error, 0,
+                    static_cast<std::size_t>(kv_cache_config.paged_reserve_mib) << 20);
                 if (!paged) {
                     std::fprintf(stderr, "paged KV pool: %s\n",
                                  paged_error.c_str());

@@ -137,6 +137,9 @@ bool load_kv_cache_config(const std::string& path, KvCacheConfig* out,
         } else if (name == "host_cache_tokens") {
             ok = ok && read_uint32(item, "host_cache_tokens", 1, 4294967295u,
                                    &config.host_cache_tokens, &message);
+        } else if (name == "paged_reserve_mib") {
+            ok = ok && read_uint32(item, "paged_reserve_mib", 0, 1048576,
+                                   &config.paged_reserve_mib, &message);
         } else if (name == "cache_generated_tokens") {
             ok = ok && read_bool(item, "cache_generated_tokens",
                                  &config.cache_generated_tokens, &message);
@@ -185,6 +188,7 @@ std::string kv_cache_config_json(const KvCacheConfig& config) {
         << "  \"prefix_checkpoint_tokens\": "
         << config.prefix_checkpoint_tokens << ",\n"
         << "  \"host_cache_tokens\": " << config.host_cache_tokens << ",\n"
+        << "  \"paged_reserve_mib\": " << config.paged_reserve_mib << ",\n"
         << "  \"cache_generated_tokens\": " << (config.cache_generated_tokens ? "true" : "false") << ",\n"
         << "  \"shared_prefix_snapshot\": " << (config.shared_prefix_snapshot ? "true" : "false") << ",\n"
         << "  \"async_offload\": " << (config.async_offload ? "true" : "false") << ",\n"
