@@ -47,6 +47,12 @@ public:
     // memory instead, up to `tokens` prompt tokens, and rebuilt on a hit. Zero
     // disables the tier. Reloading is far cheaper than prefilling again.
     void set_host_budget(std::size_t tokens) { host_budget_ = tokens; }
+    // For models whose parked images share memory, so that prompt lengths do
+    // not measure it: true while the tier holds more than it may. Replaces the
+    // token count as the eviction test.
+    void set_host_over_budget(std::function<bool()> over) {
+        host_over_ = std::move(over);
+    }
     std::size_t host_entries() const { return entries_.size() - resident_; }
     std::size_t host_tokens() const { return host_tokens_; }
     std::size_t demotions() const { return demotions_; }
@@ -62,8 +68,9 @@ public:
         if (!has_prefetch_room()) return false;
         for (auto candidate = entries_.rbegin(); candidate != entries_.rend(); ++candidate) {
             if (!candidate->image || !fits(candidate->prompt.size())) continue;
-            if (!reload(*candidate)) return false;
-            candidate->prefetched = true;
+            Entry& entry = *candidate;
+            if (!reload(entry)) return false;
+            entry.prefetched = true;
             ++prefetches_;
             return true;
         }
@@ -340,7 +347,7 @@ public:
     }
 
 private:
-    static constexpr char kMagic[8] = {'I', 'N', 'S', 'T', 'K', 'V', '0', '1'};
+    static constexpr char kMagic[8] = {'I', 'N', 'S', 'T', 'K', 'V', '0', '2'};
 
     static bool fail(std::string* error, const std::string& message) {
         if (error != nullptr) *error = message;
@@ -394,7 +401,9 @@ private:
         return oldest_unpinned([](const Entry& e) { return !e.image; });
     }
     Iter first_parked(const Entry* keep) {
-        return oldest_unpinned([&](const Entry& e) { return e.image && &e != keep; });
+        return oldest_unpinned([&](const Entry& e) {
+            return e.image && &e != keep && &e != reloading_;
+        });
     }
 
     // Removes an entry from the list, the trie, and the counters.
@@ -428,7 +437,8 @@ private:
         std::string error;
         if (!it->session.offload(&image, &error, async_offload_)) return false;
         demote_ns_ += since(start);
-        while (host_tokens_ + length > host_budget_) {
+        // With `host_over_`, the new image is already counted.
+        while (host_over_ ? host_over_() : host_tokens_ + length > host_budget_) {
             const Iter parked = first_parked(keep);
             if (parked == entries_.end()) return false;
             drop(parked);
@@ -480,7 +490,12 @@ private:
 
     bool reload(Entry& entry) {
         const auto start = std::chrono::steady_clock::now();
-        if (!entry.session.reload(*entry.image)) return false;
+        // Reloading can run out of device blocks and park another entry, whose
+        // eviction from the host tier must not take this one.
+        reloading_ = &entry;
+        const bool reloaded = entry.session.reload(*entry.image);
+        reloading_ = nullptr;
+        if (!reloaded) return false;
         promote_ns_ += since(start);
         entry.image.reset();
         const std::size_t length = entry.prompt.size();
@@ -504,6 +519,8 @@ private:
     std::size_t resident_ = 0;
     std::size_t tokens_ = 0;
     std::size_t host_tokens_ = 0;
+    std::function<bool()> host_over_;
+    const Entry* reloading_ = nullptr;
     std::size_t evictions_ = 0;
     std::size_t demotions_ = 0;
     std::size_t promotions_ = 0;

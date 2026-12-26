@@ -27,6 +27,8 @@ public:
     // block on release. Blocks still held by a buffer are not counted.
     static void set_pool_limit(std::size_t bytes);
     static std::size_t pool_free_bytes();
+    // Bytes of pinned blocks buffers currently hold, free list excluded.
+    static std::size_t live_bytes();
     void* data() { return data_; }
     const void* data() const { return data_; }
     std::size_t size() const { return bytes_; }

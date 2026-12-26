@@ -16,8 +16,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -46,8 +48,9 @@ struct PagedState {
 // reference-counted: clone_state shares the source's full blocks zero-copy
 // and gives the destination a fresh tail block only when the source ends
 // mid-block (copying just that partial tail); on append, fresh blocks are
-// allocated. Host offload/reload scatters the representation-agnostic image
-// into fresh blocks. The pool token budget is derived from free device memory
+// allocated. The host tier holds KV by block: a block already parked and not
+// rewritten since is parked again without a copy, and a restored image reuses
+// the blocks still on the device. The pool token budget is derived from free device memory
 // after the weights are loaded.
 class PagedDeviceModel {
 public:
@@ -121,6 +124,21 @@ public:
     static void set_host_image_pool_limit(std::size_t bytes) {
         DeviceModel::set_host_image_pool_limit(bytes);
     }
+    // Pinned memory the host tier occupies. Images share blocks, so their
+    // prompt lengths do not add up to it.
+    static std::size_t host_image_bytes() {
+        return runtime::cuda::PinnedBuffer::live_bytes();
+    }
+    // Drops host copies that only device blocks still refer to, until the tier
+    // pins at most `bytes`. They save a later copy and nothing else, so they go
+    // before any parked image.
+    void trim_host_mirrors(std::size_t bytes) const {
+        for (int id = 0; id < pool_.blocks && host_image_bytes() > bytes; ++id) {
+            if (mirror_[static_cast<std::size_t>(id)].use_count() == 1) {
+                forget_mirror(id);
+            }
+        }
+    }
 
     PagedDeviceModel(PagedDeviceModel&&) noexcept = default;
     PagedDeviceModel& operator=(PagedDeviceModel&&) noexcept = default;
@@ -132,6 +150,9 @@ private:
     PagedDeviceModel(DeviceModel model, DevicePagedKvPool pool);
 
     mutable std::function<bool()> reclaim_;
+    void set_mirror(int id, std::shared_ptr<const HostKvBlock> block) const;
+    void forget_mirror(int id) const;
+    bool reload_blocks(const HostImage& image, State* destination) const;
 
     std::vector<int> allocate_blocks(int count) const;
     // Frees blocks until `count` are available, asking the owner of cached
@@ -152,6 +173,10 @@ private:
     // paged radix cache can share the same block pool once wired into serving;
     // the device KV slabs remain in pool_.
     mutable scheduler::BlockManager manager_;
+    // By physical block: the host copy of a live, unchanged device block; and
+    // the reverse, to find a parked block that is still on the device.
+    mutable std::vector<std::shared_ptr<const HostKvBlock>> mirror_;
+    mutable std::unordered_map<const HostKvBlock*, int> resident_;
 };
 
 inline PagedState::PagedState(const PagedDeviceModel* model)
@@ -186,7 +211,8 @@ inline PagedDeviceModel::PagedDeviceModel(DeviceModel model,
                                           DevicePagedKvPool pool)
     : model_(std::move(model)),
       pool_(std::move(pool)),
-      manager_(pool_.block_tokens, pool_.blocks) {}
+      manager_(pool_.block_tokens, pool_.blocks),
+      mirror_(static_cast<std::size_t>(pool_.blocks)) {}
 
 inline std::optional<PagedDeviceModel> PagedDeviceModel::create(
     DeviceModel model, int block_tokens, std::size_t cache_tokens,
@@ -259,7 +285,25 @@ inline std::vector<int> PagedDeviceModel::allocate_blocks(int count) const {
 
 inline void PagedDeviceModel::release_ids(
     const std::vector<int>& ids) const {
-    for (int id : ids) manager_.release(id);
+    for (int id : ids) {
+        manager_.release(id);
+        if (manager_.refcount(id) == 0) forget_mirror(id);
+    }
+}
+
+inline void PagedDeviceModel::set_mirror(
+    int id, std::shared_ptr<const HostKvBlock> block) const {
+    forget_mirror(id);
+    resident_[block.get()] = id;
+    mirror_[static_cast<std::size_t>(id)] = std::move(block);
+}
+
+inline void PagedDeviceModel::forget_mirror(int id) const {
+    auto& mirror = mirror_[static_cast<std::size_t>(id)];
+    if (!mirror) return;
+    const auto found = resident_.find(mirror.get());
+    if (found != resident_.end() && found->second == id) resident_.erase(found);
+    mirror.reset();
 }
 
 inline void PagedDeviceModel::release_state_blocks(PagedState* state) const {
@@ -288,6 +332,11 @@ inline bool PagedDeviceModel::prepare_state(PagedState* state, int tokens) const
     }
     const int have =
         static_cast<int>(state->device.paged->blocks.size());
+    // The append writes from `length` on (which a rewind may have moved back):
+    // those blocks no longer match their host copies.
+    for (int i = manager_.full_blocks(state->device.length); i < have; ++i) {
+        forget_mirror(state->device.paged->blocks[static_cast<std::size_t>(i)]);
+    }
     if (have >= need) return true;
     std::vector<int> extra = allocate_blocks(need - have);
     if (extra.empty()) return false;
@@ -466,14 +515,90 @@ inline bool PagedDeviceModel::clone_state(const State& source,
 
 inline bool PagedDeviceModel::offload_state(const State& source,
                                             HostImage* image) const {
-    if (source.owner != this) return false;
-    return model_.offload_state(source.device, image);
+    if (source.owner != this || image == nullptr) return false;
+    HostImage parked;
+    if (!model_.offload_state(source.device, &parked, false)) return false;
+    const int length = source.device.length;
+    const int need = length > 0 ? manager_.blocks_for(length) : 0;
+    if (need > 0 && (!source.device.paged.has_value() ||
+                     static_cast<int>(source.device.paged->blocks.size()) < need)) {
+        return false;
+    }
+    std::vector<std::pair<int, std::shared_ptr<const HostKvBlock>>> copied;
+    bool ok = true;
+    for (int i = 0; ok && i < need; ++i) {
+        const int id = source.device.paged->blocks[static_cast<std::size_t>(i)];
+        const bool full = i < manager_.full_blocks(length);
+        auto& mirror = mirror_[static_cast<std::size_t>(id)];
+        if (full && mirror) {
+            parked.blocks.push_back(mirror);
+            continue;
+        }
+        auto block = std::make_shared<HostKvBlock>();
+        ok = block->rows.allocate(pool_.block_bytes()) &&
+             pool_.copy_block(id, block->rows.data(), true);
+        if (full) copied.emplace_back(id, block);
+        parked.blocks.push_back(std::move(block));
+    }
+    // Also on failure: enqueued copies must land before their buffers go.
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess || !ok) return false;
+    for (auto& [id, block] : copied) set_mirror(id, std::move(block));
+    *image = std::move(parked);
+    return true;
+}
+
+inline bool PagedDeviceModel::reload_blocks(const HostImage& image,
+                                            State* destination) const {
+    const int need = manager_.blocks_for(image.length);
+    if (static_cast<int>(image.blocks.size()) != need) return false;
+    const int full = manager_.full_blocks(image.length);
+    // Take what is still on the device before allocating, which may evict.
+    std::vector<int> held;
+    std::vector<int> ids(static_cast<std::size_t>(need), -1);
+    for (int i = 0; i < full; ++i) {
+        const auto found = resident_.find(image.blocks[static_cast<std::size_t>(i)].get());
+        if (found == resident_.end()) continue;
+        manager_.retain(found->second);
+        held.push_back(found->second);
+        ids[static_cast<std::size_t>(i)] = found->second;
+    }
+    const int missing = need - static_cast<int>(held.size());
+    const std::vector<int> fresh = allocate_blocks(missing);
+    if (static_cast<int>(fresh.size()) != missing) {
+        release_ids(held);
+        return false;
+    }
+    bool ok = true;
+    for (int i = 0, next = 0; ok && i < need; ++i) {
+        int& id = ids[static_cast<std::size_t>(i)];
+        if (id >= 0) continue;
+        id = fresh[static_cast<std::size_t>(next++)];
+        ok = pool_.copy_block(
+            id, const_cast<void*>(image.blocks[static_cast<std::size_t>(i)]->rows.data()),
+            false);
+    }
+    ok = cudaStreamSynchronize(nullptr) == cudaSuccess && ok &&
+         model_.bind_paged_kv(&destination->device,
+                              const_cast<DevicePagedKvPool*>(&pool_), ids);
+    if (!ok) {
+        release_ids(held);
+        release_ids(fresh);
+        return false;
+    }
+    for (int i = 0; i < full; ++i) {
+        set_mirror(ids[static_cast<std::size_t>(i)],
+                   image.blocks[static_cast<std::size_t>(i)]);
+    }
+    return true;
 }
 
 inline bool PagedDeviceModel::reload_state(const HostImage& image,
                                            State* destination) const {
     if (!fresh_destination(destination)) return false;
-    if (image.length > 0 && !prepare_state(destination, image.length)) {
+    // Without blocks the KV, if any, is one row range per layer.
+    if (!image.blocks.empty()) {
+        if (!reload_blocks(image, destination)) return false;
+    } else if (image.length > 0 && !prepare_state(destination, image.length)) {
         return false;
     }
     if (!model_.reload_state(image, &destination->device)) {

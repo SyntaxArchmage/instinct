@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <string>
@@ -68,6 +69,7 @@ public:
     }
     bool reload_state(const FakeImage& image, FakeState* state) const {
         ++reloads;
+        if (on_reload) on_reload();
         if (fail_reload) return false;
         state->fed = image.fed;
         return true;
@@ -95,6 +97,7 @@ public:
     mutable int reloads = 0;
     mutable bool fail_offload = false;
     bool fail_reload = false;
+    std::function<void()> on_reload;  // runs while the cache is reloading
     mutable std::vector<std::int32_t> last_cloned;
 
 private:
@@ -262,6 +265,31 @@ void check_host_budget_drops_the_oldest_parked_entry() {
     CHECK(cache.host_entries() == 1 && cache.evictions() == 1);
     CHECK(cache.find(p1.data(), 8, true) == nullptr);
     CHECK(cache.find(p2.data(), 8, true) != nullptr);
+}
+
+void check_over_budget_test_replaces_the_token_count() {
+    FakeModel model;
+    Cache cache(10, 8);
+    cache.set_host_budget(1000);
+    cache.set_host_over_budget([&cache] { return cache.host_entries() > 1; });
+    const auto p1 = seq(100, 8), p2 = seq(200, 8), p3 = seq(300, 8), p4 = seq(400, 8);
+    for (const auto& prompt : {p1, p2, p3, p4}) store(&cache, model, prompt);
+    CHECK(cache.host_entries() == 2 && cache.evictions() == 1);
+    CHECK(cache.find(p1.data(), 8, true) == nullptr);
+}
+
+void check_reload_survives_an_eviction_it_causes() {
+    FakeModel model;
+    Cache cache(20, 8);
+    cache.set_host_budget(8);  // room for one parked entry
+    const auto p1 = seq(100, 8), p2 = seq(200, 8), p3 = seq(300, 8);
+    for (const auto& prompt : {p1, p2, p3}) store(&cache, model, prompt);
+    CHECK(cache.host_entries() == 1);
+    // A model short of device blocks asks for a victim mid-reload; parking it
+    // must not push the entry being reloaded out of the host tier.
+    model.on_reload = [&cache] { (void)cache.evict_one(); };
+    const auto* hit = cache.find(p1.data(), 8, true);
+    CHECK(hit != nullptr && state_of(model, hit) == p1);
 }
 
 void check_exact_ok_false_only_serves_longer_requests() {
@@ -491,6 +519,8 @@ int main() {
     check_idle_prefetch_limits_and_failure();
     check_failed_offload_does_not_empty_the_host_tier();
     check_host_budget_drops_the_oldest_parked_entry();
+    check_over_budget_test_replaces_the_token_count();
+    check_reload_survives_an_eviction_it_causes();
     check_exact_ok_false_only_serves_longer_requests();
     check_duplicate_store_keeps_one_entry();
     check_shared_prefix_len();

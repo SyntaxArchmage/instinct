@@ -908,6 +908,8 @@ bool DeviceModel::write_host_image(std::ostream& out, const DeviceHostImage& ima
     for (const DeviceHostLayer& layer : image.layers) put_layer(out, layer);
     put_layer(out, image.mtp);
     put_buffer(out, image.hidden);
+    put_u64(out, image.blocks.size());
+    for (const auto& block : image.blocks) put_buffer(out, block->rows);
     return static_cast<bool>(out);
 }
 
@@ -926,19 +928,28 @@ bool DeviceModel::read_host_image(std::istream& in, DeviceHostImage* image) {
     for (DeviceHostLayer& layer : loaded.layers) {
         if (!get_layer(in, &layer)) return false;
     }
-    if (!get_layer(in, &loaded.mtp) || !get_buffer(in, &loaded.hidden)) return false;
+    std::uint64_t blocks = 0;
+    if (!get_layer(in, &loaded.mtp) || !get_buffer(in, &loaded.hidden) ||
+        !get_u64(in, &blocks) || blocks > (1u << 24)) {
+        return false;
+    }
+    for (std::uint64_t i = 0; i < blocks; ++i) {
+        auto block = std::make_shared<HostKvBlock>();
+        if (!get_buffer(in, &block->rows)) return false;
+        loaded.blocks.push_back(std::move(block));
+    }
     *image = std::move(loaded);
     return true;
 }
 
 bool DeviceModel::offload_state(const DeviceModelState& source,
-                                DeviceHostImage* image) const {
-    return offload_copies(source, image, false);
+                                DeviceHostImage* image, bool paged_kv) const {
+    return offload_copies(source, image, paged_kv, false);
 }
 
 bool DeviceModel::offload_state_async(const DeviceModelState& source,
                                       DeviceHostImage* image) const {
-    if (offload_copies(source, image, true)) return true;
+    if (offload_copies(source, image, true, true)) return true;
     // Copies enqueued before the failure still write into the pinned
     // destinations that the caller now discards: wait for them first.
     (void)cudaStreamSynchronize(nullptr);
@@ -950,7 +961,8 @@ bool DeviceModel::sync_host_images() {
 }
 
 bool DeviceModel::offload_copies(const DeviceModelState& source,
-                                 DeviceHostImage* image, bool async) const {
+                                 DeviceHostImage* image, bool paged_kv,
+                                 bool async) const {
     if (image == nullptr || source.failed ||
         source.layers.size() != layers_.size() || source.length < 0) {
         return false;
@@ -994,7 +1006,8 @@ bool DeviceModel::offload_copies(const DeviceModelState& source,
             return false;
         }
     }
-    if (paged && !paged_kv_to_host(config_, *source.paged, source.length,
+    if (paged && paged_kv &&
+        !paged_kv_to_host(config_, *source.paged, source.length,
                                    &parked.layers, async)) {
         return false;
     }
@@ -1022,6 +1035,8 @@ bool DeviceModel::reload_state(const DeviceHostImage& image,
         return false;
     }
     const bool paged = destination->paged.has_value();
+    // Blocks can only be restored into a pool.
+    if (!paged && !image.blocks.empty()) return false;
     if (paged &&
         (!paged_pool_geometry(config_, destination->paged->pool) ||
          !destination->paged->covers(image.length, 0))) {
@@ -1056,7 +1071,9 @@ bool DeviceModel::reload_state(const DeviceHostImage& image,
             return false;
         }
     }
-    if (paged && !paged_kv_from_host(config_, image.layers, image.length,
+    // An image of blocks was copied into the pool by the paged model.
+    if (paged && image.blocks.empty() &&
+        !paged_kv_from_host(config_, image.layers, image.length,
                                      *destination->paged)) {
         return false;
     }

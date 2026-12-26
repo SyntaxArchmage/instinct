@@ -568,6 +568,21 @@ struct AcquiredPrompt {
     std::uint32_t fed_tokens = 0;
 };
 
+// A paged model's parked images share KV blocks, so its host tier is bounded
+// by the bytes it pins: `--host-cache-tokens` worth of KV rows, GDN states
+// included.
+template <typename ModelT>
+auto set_host_bytes_budget(PrefillCache<ModelT>& cache, const ModelT& model,
+                           std::size_t bytes, int)
+    -> decltype(model.trim_host_mirrors(bytes), void()) {
+    cache.set_host_over_budget([&model, bytes] {
+        model.trim_host_mirrors(bytes);
+        return ModelT::host_image_bytes() > bytes;
+    });
+}
+template <typename ModelT>
+void set_host_bytes_budget(PrefillCache<ModelT>&, const ModelT&, std::size_t, long) {}
+
 // Hands `reclaim` to a model that can ask for device memory back; a no-op for
 // one that cannot.
 template <typename ModelT>
@@ -1457,9 +1472,11 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         std::string geometry_error;
         if (const auto geometry = instinct::models::qwen38::kv_geometry(
                 model.config(), &geometry_error)) {
+            const std::size_t kv_bytes =
+                options.host_cache_tokens * geometry->bytes_per_token;
             ModelT::set_host_image_pool_limit(
-                options.host_cache_tokens * geometry->bytes_per_token +
-                64 * geometry->gdn_state_bytes + (std::size_t{256} << 20));
+                kv_bytes + 64 * geometry->gdn_state_bytes + (std::size_t{256} << 20));
+            set_host_bytes_budget<ModelT>(cache, model, kv_bytes, 0);
         }
     }
     if (!options.persist_path.empty() && std::filesystem::exists(options.persist_path)) {

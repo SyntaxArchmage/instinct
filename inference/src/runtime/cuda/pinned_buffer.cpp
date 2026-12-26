@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -18,6 +19,8 @@ struct Pool {
     std::size_t free_bytes = 0;
     std::size_t limit = 0;
 };
+
+std::atomic<std::size_t> g_live_bytes{0};
 
 Pool& pool() {
     static Pool* instance = new Pool;
@@ -65,6 +68,8 @@ std::size_t PinnedBuffer::pool_free_bytes() {
     return p.free_bytes;
 }
 
+std::size_t PinnedBuffer::live_bytes() { return g_live_bytes; }
+
 bool PinnedBuffer::allocate(std::size_t bytes) {
     reset();
     if (bytes == 0) return false;
@@ -79,6 +84,7 @@ bool PinnedBuffer::allocate(std::size_t bytes) {
             bytes_ = bytes;
             p.free_bytes -= it->first;
             p.free.erase(it);
+            g_live_bytes += capacity_;
             return true;
         }
     }
@@ -88,11 +94,13 @@ bool PinnedBuffer::allocate(std::size_t bytes) {
     data_ = pointer;
     bytes_ = bytes;
     capacity_ = capacity;
+    g_live_bytes += capacity_;
     return true;
 }
 
 void PinnedBuffer::reset() {
     if (data_ != nullptr) {
+        g_live_bytes -= capacity_;
         Pool& p = pool();
         bool kept = false;
         {

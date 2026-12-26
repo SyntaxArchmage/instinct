@@ -1168,7 +1168,10 @@ void check_paged_wrapper(
     const std::vector<float>& cpu_decode_logits) {
     using instinct::models::qwen38::cuda::PagedDeviceModel;
     std::string error;
-    auto paged = PagedDeviceModel::create(std::move(model), 4, 0, 2, &error, 32);
+    // The pool is capped at 32 tokens: the default reserve would only rule out a
+    // shared card.
+    auto paged = PagedDeviceModel::create(std::move(model), 4, 0, 2, &error, 32,
+                                          std::size_t{1} << 30);
     if (!paged) throw std::runtime_error("PagedDeviceModel::create: " + error);
     const int vocab = static_cast<int>(paged->config().vocab_size);
     CHECK(paged->pool_blocks() == 8);
@@ -1204,15 +1207,37 @@ void check_paged_wrapper(
 
         instinct::models::qwen38::cuda::DeviceHostImage image;
         CHECK(paged->offload_state(state, &image));
+        CHECK(image.blocks.size() == 3);
+        // Parking an unchanged state again copies only its partial tail.
+        instinct::models::qwen38::cuda::DeviceHostImage again;
+        CHECK(paged->offload_state(state, &again));
+        CHECK(again.blocks.size() == 3);
+        CHECK(again.blocks[0] == image.blocks[0]);
+        CHECK(again.blocks[1] == image.blocks[1]);
+        CHECK(again.blocks[2] != image.blocks[2]);
         state = paged->new_state();
         CHECK(paged->free_blocks() == 5);
+        // The two full blocks are still on the device, held by the clone.
         CHECK(paged->reload_state(image, &state));
-        CHECK(paged->free_blocks() == 2);
+        CHECK(paged->free_blocks() == 4);
         std::vector<float> from_clone(static_cast<std::size_t>(vocab));
         std::vector<float> from_reloaded(static_cast<std::size_t>(vocab));
         CHECK(paged->decode(7, &clone, from_clone.data(), &error));
         CHECK(paged->decode(7, &state, from_reloaded.data(), &error));
         CHECK(from_clone == from_reloaded);
+
+        // A persisted image restores into blocks of its own.
+        {
+            std::stringstream stream;
+            CHECK(PagedDeviceModel::write_host_image(stream, image));
+            instinct::models::qwen38::cuda::DeviceHostImage loaded;
+            CHECK(PagedDeviceModel::read_host_image(stream, &loaded));
+            auto restored = paged->new_state();
+            CHECK(paged->reload_state(loaded, &restored));
+            std::vector<float> from_loaded(static_cast<std::size_t>(vocab));
+            CHECK(paged->decode(7, &restored, from_loaded.data(), &error));
+            CHECK(from_loaded == from_clone);
+        }
 
         auto too_long = paged->new_state();
         std::vector<std::int32_t> long_tokens(33);
@@ -1224,6 +1249,26 @@ void check_paged_wrapper(
                               &error));
         CHECK(error.find("exhausted") != std::string::npos);
         CHECK(too_long.device.length == 0u);
+    }
+    CHECK(paged->free_blocks() == static_cast<std::size_t>(paged->pool_blocks()));
+
+    // A block rewritten after a rewind loses its host copy.
+    {
+        auto state = paged->new_state();
+        std::vector<float> logits(static_cast<std::size_t>(vocab));
+        CHECK(paged->forward(tokens.data(), 7, &state, logits.data(), &error));
+        instinct::models::qwen38::cuda::DeviceSnapshot snapshot;
+        CHECK(paged->save_state(state, &snapshot));
+        instinct::models::qwen38::cuda::DeviceHostImage before;
+        instinct::models::qwen38::cuda::DeviceHostImage after;
+        CHECK(paged->decode(7, &state, logits.data(), &error));
+        CHECK(paged->offload_state(state, &before));
+        CHECK(paged->restore_state(&state, snapshot));
+        CHECK(paged->decode(11, &state, logits.data(), &error));
+        CHECK(paged->offload_state(state, &after));
+        CHECK(before.blocks.size() == 2 && after.blocks.size() == 2);
+        CHECK(after.blocks[0] == before.blocks[0]);
+        CHECK(after.blocks[1] != before.blocks[1]);
     }
     CHECK(paged->free_blocks() == static_cast<std::size_t>(paged->pool_blocks()));
 

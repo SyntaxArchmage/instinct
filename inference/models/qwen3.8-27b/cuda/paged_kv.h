@@ -8,6 +8,8 @@
 
 #include "runtime/cuda/device_buffer.h"
 
+#include <cuda_runtime.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -66,6 +68,35 @@ struct DevicePagedKvPool {
         return pool;
     }
 
+    // Size of one block across all layers, K then V, as `copy_block` lays it
+    // out in host memory.
+    std::size_t block_bytes() const {
+        std::size_t slabs = 0;
+        for (const Layer& layer : layers) slabs += layer.k.size() != 0 ? 2 : 0;
+        return slabs * block_slab_bytes();
+    }
+    // Enqueues the copy of physical block `block` to or from `host` on the
+    // default stream; the caller synchronizes.
+    bool copy_block(int block, void* host, bool to_host) const {
+        if (block < 0 || block >= blocks) return false;
+        const std::size_t bytes = block_slab_bytes();
+        char* at = static_cast<char*>(host);
+        for (const Layer& layer : layers) {
+            if (layer.k.size() == 0) continue;
+            for (const runtime::cuda::DeviceBuffer* slab : {&layer.k, &layer.v}) {
+                char* device = static_cast<char*>(const_cast<void*>(slab->data())) +
+                               static_cast<std::size_t>(block) * bytes;
+                if (cudaMemcpyAsync(to_host ? at : device, to_host ? device : at, bytes,
+                                    to_host ? cudaMemcpyDeviceToHost
+                                            : cudaMemcpyHostToDevice,
+                                    nullptr) != cudaSuccess) {
+                    return false;
+                }
+                at += bytes;
+            }
+        }
+        return true;
+    }
     bool has_layer(std::uint32_t layer) const {
         return layer < layers.size() && layers[layer].k.size() != 0;
     }
@@ -86,6 +117,9 @@ struct DevicePagedKvPool {
         return layer < layers.size()
                    ? static_cast<const float*>(layers[layer].v.data())
                    : nullptr;
+    }
+    std::size_t block_slab_bytes() const {
+        return static_cast<std::size_t>(block_tokens) * kv_dim * sizeof(float);
     }
     std::size_t layer_bytes() const {
         return static_cast<std::size_t>(blocks) * block_tokens * kv_dim *

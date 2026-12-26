@@ -67,8 +67,17 @@ struct DeviceHostLayer {
     int kv_dim = 0;  // 0 when the layer carries no KV cache
 };
 
+// One block of a paged KV pool parked in host memory: the K then V rows of
+// every full-attention layer. A full block is never rewritten, so one copy
+// serves every image that holds it.
+struct HostKvBlock {
+    runtime::cuda::PinnedBuffer rows;
+};
+
 struct DeviceHostImage {
     std::vector<DeviceHostLayer> layers;
+    // Paged KV by logical block; the layers' k and v are then empty.
+    std::vector<std::shared_ptr<const HostKvBlock>> blocks;
     DeviceHostLayer mtp;
     runtime::cuda::PinnedBuffer hidden;
     int length = 0;
@@ -267,7 +276,9 @@ public:
     // through their block table). Both offload and reload return false on a
     // failed state, a size mismatch, or a copy failure. The caller drops the
     // device state after offload_state returns, to reclaim its memory.
-    bool offload_state(const DeviceModelState& source, DeviceHostImage* image) const;
+    // `paged_kv` false leaves a paged state's KV to the caller.
+    bool offload_state(const DeviceModelState& source, DeviceHostImage* image,
+                       bool paged_kv = true) const;
     // Same copies, enqueued on the legacy default stream without draining it.
     // The caller must call cudaStreamSynchronize(nullptr) before reading `image`,
     // and `image` must stay alive until then. `source` may be dropped at once:
@@ -299,6 +310,7 @@ public:
 private:
     // The copies behind offload_state (`async` false) and offload_state_async.
     bool offload_copies(const DeviceModelState& source, DeviceHostImage* image,
+                        bool paged_kv,
                         bool async) const;
     // The batch forward up to lm_head; the tail either downloads the logits or
     // runs the device argmax and downloads ids (exactly one is set).
