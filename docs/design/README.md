@@ -34,6 +34,7 @@
 | [25-kv-cache-feature-roadmap.md](25-kv-cache-feature-roadmap.md) | KV cache 机制路线：A 组与 SGLang 对等、B 组 personal agent 特化、idle prefetch 策略与外部缓存 v1 设计 | decided |
 | [26-paged-radix-backend.md](26-paged-radix-backend.md) | paged radix backend（A）：host 元数据、CUDA paged 算子、device pool、`PagedDeviceModel` server 接入、clone full-block 共享与 GDN recurrent state COW | analysis |
 | [27-kv-cache-feature-inventory.md](27-kv-cache-feature-inventory.md) | KV cache feature 盘点与 ready 判据：各 todo feature 的现状、无损与否，以及 regression 与 default 选型的判据 | analysis |
+| [28-capped-device-memory.md](28-capped-device-memory.md) | 显存上限下运行：paged pool 的保留量、pool 驱动的淘汰、不忠实的近似复用开关 | analysis |
 
 ## Open questions
 
