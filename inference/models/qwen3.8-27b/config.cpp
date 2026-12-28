@@ -75,8 +75,10 @@ std::optional<Config> parse_config(const GgufModel& model, std::string* error) {
         !read_u32(model, "qwen35.ssm.inner_size", config.ssm_inner_size, error) ||
         !read_u32(model, "qwen35.full_attention_interval", config.full_attention_interval,
                   error) ||
-        !read_u32_allow_zero(model, "qwen35.nextn_predict_layers",
-                             config.nextn_predict_layers, error) ||
+        // A model without an MTP head omits the key (Qwen3.5-9B).
+        (model.find("qwen35.nextn_predict_layers") != nullptr &&
+         !read_u32_allow_zero(model, "qwen35.nextn_predict_layers",
+                              config.nextn_predict_layers, error)) ||
         !read_f32(model, "qwen35.attention.layer_norm_rms_epsilon", config.rms_epsilon,
                   error) ||
         !read_f32(model, "qwen35.rope.freq_base", config.rope_freq_base, error)) {
