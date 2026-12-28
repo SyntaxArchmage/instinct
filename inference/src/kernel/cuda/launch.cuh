@@ -36,12 +36,37 @@ inline Status finish_launch() { return to_status(launch_ok()); }
 // kernel's first global access. chain_trigger only sets when the next chained
 // kernel may start, so its placement affects overlap, not results. Both are
 // no-ops for a launch without the attribute.
+//
+// Programmatic launch needs compute capability 9.0. Below it both calls compile
+// to nothing and launches carry no attribute, so each kernel runs after its
+// predecessor, as an unchained launch does.
 #if defined(__CUDACC__)
-__device__ __forceinline__ void chain_wait() { cudaGridDependencySynchronize(); }
+__device__ __forceinline__ void chain_wait() {
+#if __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+}
 __device__ __forceinline__ void chain_trigger() {
+#if __CUDA_ARCH__ >= 900
     cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 #endif
+
+namespace detail {
+// Whether the device takes the programmatic launch attribute. Asked once: the
+// engine runs on a single device.
+inline bool programmatic_launch() {
+    static const bool supported = [] {
+        int device = 0, major = 0;
+        return cudaGetDevice(&device) == cudaSuccess &&
+               cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                                      device) == cudaSuccess &&
+               major >= 9;
+    }();
+    return supported;
+}
+}  // namespace detail
 
 // Launches `kernel` on `stream` with `shared_bytes` of dynamic shared memory;
 // `chained` sets the programmatic stream serialization attribute. An unchained
@@ -59,7 +84,7 @@ void launch_chain(bool chained, cudaStream_t stream, dim3 block,
     config.dynamicSmemBytes = shared_bytes;
     config.stream = stream;
     config.attrs = &attribute;
-    config.numAttrs = chained ? 1u : 0u;
+    config.numAttrs = (chained && detail::programmatic_launch()) ? 1u : 0u;
     cudaLaunchKernelEx(&config, kernel, std::forward<Args>(args)...);
 }
 
