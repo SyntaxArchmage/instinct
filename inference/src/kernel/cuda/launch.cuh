@@ -35,12 +35,19 @@ inline Status finish_launch() { return to_status(launch_ok()); }
 // every prerequisite grid has completed and flushed, so it must come before the
 // kernel's first global access. chain_trigger only sets when the next chained
 // kernel may start, so its placement affects overlap, not results. Both are
-// no-ops for a launch without the attribute.
+// no-ops for a launch without the attribute. PDL is sm_90+: on lower targets
+// the PTX griddepcontrol instruction does not compile, so both degrade to
+// no-ops and the host chain stays serial.
 #if defined(__CUDACC__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void chain_wait() { cudaGridDependencySynchronize(); }
 __device__ __forceinline__ void chain_trigger() {
     cudaTriggerProgrammaticLaunchCompletion();
 }
+#else
+__device__ __forceinline__ void chain_wait() {}
+__device__ __forceinline__ void chain_trigger() {}
+#endif
 #endif
 
 // Launches `kernel` on `stream` with `shared_bytes` of dynamic shared memory;
