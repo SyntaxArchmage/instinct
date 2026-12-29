@@ -2,6 +2,7 @@
 
 #include "qwen3.8-27b/cuda/model.h"
 
+#include <cstdio>
 #include <functional>
 #include <utility>
 
@@ -16,7 +17,20 @@ public:
 
     ~LayerHostReload() override {
         if (stream_) (void)cudaStreamSynchronize(stream_);
+        if (profile_ && origin_) {
+            float first_ms = -1, total_ms = -1;
+            for (auto event : events_) {
+                if (!event) continue;
+                float elapsed = -1;
+                if (cudaEventElapsedTime(&elapsed, origin_, event) != cudaSuccess) continue;
+                if (first_ms < 0) first_ms = elapsed;
+                total_ms = elapsed;
+            }
+            std::fprintf(stderr, "KV reload profile: blocks=%zu copies=%zu first_ready_ms=%.6f total_ready_ms=%.6f ok=%d\n",
+                         blocks_.size(), copies_, first_ms, total_ms, ok_ ? 1 : 0);
+        }
         for (auto event : events_) if (event) (void)cudaEventDestroy(event);
+        if (profile_ && origin_) (void)cudaEventDestroy(origin_);
         if (stream_) (void)cudaStreamDestroy(stream_);
         if (release_) release_();
     }
@@ -46,6 +60,8 @@ private:
             cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
             return ok_ = false;
         }
+        if (profile_ && (cudaEventCreate(&origin_) != cudaSuccess ||
+                         cudaEventRecord(origin_, stream_) != cudaSuccess)) return ok_ = false;
         const std::size_t bytes = pool_->block_slab_bytes();
         for (std::size_t index = 0; index < blocks_.size(); ++index) {
             const auto& block = blocks_[index];
@@ -63,7 +79,7 @@ private:
         std::size_t slab_index = 0;
         for (std::size_t layer = 0; layer < pool_->layers.size(); ++layer) {
             if (!pool_->has_layer(layer)) continue;
-            if (cudaEventCreateWithFlags(&events_[layer], cudaEventDisableTiming) != cudaSuccess) {
+            if (cudaEventCreateWithFlags(&events_[layer], profile_ ? cudaEventDefault : cudaEventDisableTiming) != cudaSuccess) {
                 return ok_ = false;
             }
             for (const auto* slab : {&pool_->layers[layer].k, &pool_->layers[layer].v}) {
@@ -102,6 +118,12 @@ private:
     cudaStream_t stream_ = nullptr;
     std::vector<cudaEvent_t> events_;
     std::size_t copies_ = 0;
+    cudaEvent_t origin_ = nullptr;
+#ifdef INSTINCT_RELOAD_TIMING
+    static constexpr bool profile_ = true;
+#else
+    static constexpr bool profile_ = false;
+#endif
     bool started_ = false;
     bool completed_ = false;
     bool ok_ = true;

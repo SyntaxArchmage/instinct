@@ -596,12 +596,76 @@ median 稳定提升，也不能宣称 partial-prefix hit 收益。下一项独�
 reverse 运行过程中 M4 source 的准备不影响 immutable M5 binary；reverse provenance
 采用 M4 编辑前保存的 M5 snapshot，binary/source manifest 为对应实现的依据。
 
+## M4：calibration-driven 枝尾 quota prototype
+
+M5 之上新增 default OFF `INSTINCT_KV_TAIL_QUOTA`，只用于既有 32K+128fresh、24G point。
+每条枝按完整逻辑长度计算尾部 quota=24,064 tokens/188blocks；先回收 quota 内的 tails，
+不足再按 branch LRU 退出。已退到 host 的尾部计入已使用额度，不能每次从当前 resident tip
+再退一段。live refs 与 ancestor closure 不变；短于 quota 的枝允许全部先回收。
+这只是 warm resident deadline calibration 驱动的原型，不是在线估计或已测免费量。
+
+新增 CPU tests 覆盖跨枝 quota 次序、pinned refs、短枝、分两次 reclaim 的额度消耗。
+真实模型 1block quota 测试检查另一两枝保留 prefix、live request 完整 logits parity、
+cached=0/free=8 cleanup，全部通过。`/simplify` 检查与处置在
+`var/cache-retention/m4-prototype/`。
+
+同一 24G cap/pool、4×32K/32×128fresh 对照 M5：GPU resident hits 0→2288、restored
+8304→6016 blocks（−27.55%）、evicted 8748→6460，sources=36。CPU 同点机制模型
+与这些 hit/restore 计数相符；补上 decode 临时 block 后估算 restore runs 395→252，
+H2D copies 12640→8064。CPU copy 估算假设 host extent 顺序和32block边界，**不是实测
+copy 数**，暂不支持“fragmentation 导致 copy 增加”的解释。
+
+首轮 baseline→candidate：warm wall 22.718s→23.009s（+1.28%）、first4 +1.77%、
+rest28 +1.21%；TTFT median 612.022ms→613.165ms（+0.19%）、full elapsed
+162.778s→163.365s（+0.36%）。generated tokens 一致，RSS 相近。prompt time 合计
+15.902s→16.050s，host anchor demotion 3797.2ms→3920.1ms，二者约占 warm 增量的
+大部分。M5 对照的 host promotions 均为0，M4 没有改变 exact GDN anchor 路径。
+
+负结果说明减少 KV transfer bytes 尚未转化为端到端收益。既有 M3 capture 显示 H2D
+与 compute overlap 97.70%，首层 deadline 约1.7ms，而128fresh compute约460.8ms；
+因此不能从27.55%的 restore 减量推断同等 latency 收益。该 capture 的 pool 与完整 M4
+A/B 不同，不能作为本次逐层 wait 的实测替代。下一步先做同点 reverse，必要时直接测
+partial restore 的 per-layer readiness/copy counts；仍不扩大 capacity/context grid。
+
+source、patch、binaries、manifest、CPU/real-model tests、raw A/B 在
+`var/cache-retention/m4-prototype/`。
+
+reverse candidate→baseline：warm wall 22.262s→22.341s（+0.35%），first4 −0.67%、
+rest28 +0.50%；TTFT median 624.686ms→612.243ms（−1.99%），full elapsed
+162.408s→162.615s（+0.13%）。generated tokens 与 residency counters 均一致。
+两个方向的 warm wall 均未改善，因此固定 quota runtime 已移除，source/patch/binaries
+完整保留；不能把该负结果当作在线 estimator 或整个 M4 设计的否定。
+独立 default OFF `INSTINCT_RELOAD_TIMING` diagnostic option 记录实际 copy count、
+first/last layer completion，用相同24G点验证上述解释；diagnostic binary 不混入原始 A/B。
+
+独立诊断完成，32records/side 全部 ok；record blocks 合计精确匹配8304/6016，pool
+及 generated token parity 通过。**实际** copy 数20576→14176（−31.10%），H2D bytes
+69,659,000,832→50,465,865,728（−27.55%）；first layer ready median
+2.490896ms→1.809024ms（−27.37%），last layer ready median
+39.371617ms→28.486655ms（−27.65%）。实际copy数高于CPU proxy，但candidate确实
+减少了copy，不能用“copy增加”解释负结果。rest28 copies19392→13184。
+
+第一层 duration 的改善约0.682ms；128fresh compute仍约460.8ms，且M3已有较高overlap。
+这是“transfer改善却未见稳定wall收益”的量级解释，但还未直接测compute-stream wait。
+这些timing从copy-stream origin event开始，不含更早的host/launch delay，不能直接与
+resident首kernel-origin deadline相减，也不能据此宣称免费额度或在线quota。
+profiling event可能扰动latency，因此诊断pair的wall/TTFT不用于promotion判据。
+
+实际诊断source、binaries、manifest、logs、analysis与`/simplify`处置在
+`var/cache-retention/m4-diagnostic/`（本机产物，gitignored）；分析脚本已提交在
+`benchmark/harness/cache_retention_reload.py`，使用`--out var/cache-retention/m4-diagnostic`
+可从这些原始产物重建。
+`INSTINCT_RELOAD_TIMING` requires CUDA+layer reload；defaultOFF时constexpr消除origin
+event、elapsed查询与打印。真实27B instrumented correctness通过，恢复defaultOFF build
+及frontend/scheduler/harness9项通过。只保留诊断hook和负结果报告，M4固定quota runtime
+已移除；下一项需实际wait/start-offset后再实现在线estimator。
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
 - M3 已有 layer reload prototype，首次切换退化尚需定位；仍缺真实分布与在线 deadline，不能确定 `x*`。
-- M5 已接入 server residency tree，两轮 warm 总时间改善；M4 quota 与 M7 概率尚未验证。
-- M4 先校准 resident forward 的 layer deadline，M5 再实现 residency boundary，保留现有 exact GDN anchor lookup；同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
+- M5 已接入 server residency tree，两轮 warm 总时间改善；M4 固定 quota 两轮未获得 warm wall 收益，在线 quota 与 M7 概率仍待验证。
+- M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
 - 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。
