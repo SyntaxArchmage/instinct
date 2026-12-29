@@ -100,11 +100,7 @@ public:
     std::size_t cached_blocks() const { return residency_.resident_blocks(); }
     std::size_t residency_boundary(const State& state) const {
         if (!state.cached_kv) return 0;
-        std::vector<scheduler::ResidencyTree::Key> path;
-        for (const auto& block : state.cached_kv->blocks) {
-            path.push_back(reinterpret_cast<scheduler::ResidencyTree::Key>(block.get()));
-        }
-        return residency_.boundary(path);
+        return residency_.boundary(residency_path(*state.cached_kv, state.cached_kv->blocks.size()));
     }
     void print_residency_stats() const {
         if (!residency_enabled_) return;
@@ -194,6 +190,8 @@ private:
     bool reload_blocks(const HostImage& image, State* destination) const;
     bool offload_blocks(const State& source, HostImage* image) const;
 #ifdef INSTINCT_KV_RESIDENCY
+    std::vector<scheduler::ResidencyTree::Key> residency_path(const HostImage& image, std::size_t count) const;
+    void touch_residency(const HostImage& image) const;
     bool observe_residency(const HostImage& image, const std::vector<int>& ids) const;
     void prune_residency() const;
     void invalidate_residency(int id) const;
@@ -667,6 +665,9 @@ inline bool PagedDeviceModel::clone_state(const State& source,
             return false;
         }
         destination->device.paged->append_extent = source.cached_kv->append_extent;
+#ifdef INSTINCT_KV_TOUCH
+        touch_residency(*source.cached_kv);
+#endif
         return true;
     }
 #endif
@@ -973,19 +974,39 @@ inline void PagedDeviceModel::invalidate_residency(int id) const {
     }
 }
 
+inline std::vector<scheduler::ResidencyTree::Key> PagedDeviceModel::residency_path(
+    const HostImage& image, std::size_t count) const {
+    std::vector<scheduler::ResidencyTree::Key> path;
+    if (image.blocks.size() < count) return path;
+    path.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        path.push_back(reinterpret_cast<scheduler::ResidencyTree::Key>(
+            image.blocks[i].get()));
+    }
+    return path;
+}
+
+inline void PagedDeviceModel::touch_residency(const HostImage& image) const {
+    const auto path = residency_path(image, static_cast<std::size_t>(manager_.full_blocks(image.length)));
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        const auto found = host_nodes_.find(path[i]);
+        if (found == host_nodes_.end() || found->second.lock() != image.blocks[i]) return;
+    }
+    residency_.touch(path);
+}
+
 inline bool PagedDeviceModel::observe_residency(const HostImage& image,
                                                const std::vector<int>& ids) const {
     const int full = manager_.full_blocks(image.length);
     if (static_cast<int>(ids.size()) < full || static_cast<int>(image.blocks.size()) < full) return false;
     prune_residency();
-    std::vector<scheduler::ResidencyTree::Key> path;
+    const auto path = residency_path(image, static_cast<std::size_t>(full));
     std::vector<int> slots;
     for (int i = 0; i < full; ++i) {
         const auto& block = image.blocks[static_cast<std::size_t>(i)];
-        const auto key = reinterpret_cast<scheduler::ResidencyTree::Key>(block.get());
+        const auto key = path[static_cast<std::size_t>(i)];
         const auto known = host_nodes_.find(key);
         if (known != host_nodes_.end() && known->second.lock() != block) return false;
-        path.push_back(key);
         slots.push_back(ids[static_cast<std::size_t>(i)]);
     }
     auto retained = residency_.observe(path, slots);

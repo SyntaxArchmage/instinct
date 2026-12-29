@@ -792,6 +792,58 @@ serial samples疑问已核对并记录，geometry helpers已合并，gate缺陷�
 与 inactive cache 的更精确 capacity bridge、n>1、pending_dedup/FIFO组合与公平性能
 对照仍为 OPEN，不把此次验证视作完整 M10 或所有 serving modes 的结束。
 
+## M7：exact cached clone 刷新 block recency
+
+M5 只在 cache store/observe 更新 residency timestamp。exact cache hit 不重新
+store，反复 clone 的热枝因此可能一直保留旧 timestamp。新增 default OFF
+`INSTINCT_KV_TOUCH`，在 cached source clone 成功后刷新整条已知 full-block path。
+模型先核对 HostImage 与 weak HostKvBlock identity，tree 再验证 parent chain；
+invalid path 不更新 timestamp。不改 live refs、physical ownership，也不将刚恢复的
+slot 发布给 residency tree，避免改变 async readiness 规则。
+
+这是标准 recency 语义修复，不能作为新 retention policy 超过正确 LRU 的证据。
+持续新增 token 的 PA branch 本来就会 store/observe，收益未必相同；完整 M7 的
+`p_b` 估计与主干固定仍为 OPEN。
+
+一个24G capacity point，H800 compute/bandwidth、pool78464tokens、4×32K tasks、
+8output、concurrency1。32warm requests 中偶数16次 exact-repeat task3（0fresh），
+奇数16次在 task0–2 轮转（128fresh）。这是 synthetic hotspot/churn workload；
+logical working set133120tokens、max prompt33536，不增加 capacity/context sweep。
+baseline/candidate 使用同一份 source，仅 TOUCH OFF/ON；M10 admission、pageable
+GDN backup两侧 ON，reload timing两侧 OFF。原 clean `8708c45` binary仅保存，未作为
+隔离 A/B baseline。source/patch/binaries/manifests/raw/analysis保留在
+`var/cache-retention/m7-touch/`。
+
+| metric | baseline→candidate | reverse order |
+|---|---|---|
+| 32warm wall | 12.754→12.089s（−5.21%） | 12.427→11.794s（−5.09%） |
+| hot16 wall | 2.047→1.779s（−13.09%） | 2.034→1.516s（−25.46%） |
+| churn16 wall | 10.707→10.310s（−3.71%） | 10.393→10.278s（−1.11%） |
+| rest28 wall | −6.38% | −4.63% |
+| first4 wall | +2.96% | −7.95% |
+| mixed TTFT median | 276.617→315.326ms（+13.99%） | 272.903→253.893ms（−6.97%） |
+| mixed wall median | +10.96% | −5.37% |
+| full elapsed | −1.13% | −0.23% |
+
+两轮 generated tokens 与每请求 cache_n/prompt_n 均一致；resident hits610→4096、
+restored7617→4131（−45.77%）、evicted4559/sources20不变，demotions8/promotions0。
+cached0/nodes0是在 server shutdown 清空 cache 后打印的最终 gauge，不能当作请求
+期间的 residency occupancy。首轮 demote_ms875.6→652.5，reverse652.0→653.4；
+不能将全部 wall 收益归因 anchor backup。两类请求总 wall 都改善，但 mixed median
+对两个分布中间值敏感，TTFT/median与 first4 未稳定改善。保留 default OFF prototype。
+
+验证 logs 均在上述 artifact 目录：`cpu-tests.log`（scheduler/frontend9项）、
+`harness-tests.log`（`python3 -m unittest discover -s benchmark/harness -p
+'test_cache_retention.py'`，10项）、`cpu-final.log`（`ctest --test-dir
+var/build-cuda-croqtile-f16 -R 'scheduler.(residency_tree|boundary)|frontend.(prefill_cache|interleave)'
+--output-on-failure`，4项）。`gpu-identity-final.log` 为 UUID Guard 直接运行
+`test_cuda_residency`，real27B shared fork、reclaim、partial block、full logits exact
+parity、serialization、host budget 与 cleanup通过。
+`simplify-precommit.txt` 与 `simplify-final-documented.txt` 保存 `/simplify` 输出，
+disposition见 `simplify-disposition.md`；最后 review 的缺少结果/日志问题已补充。
+不同 observe/touch 前提保持显式，先校验再更新保证 invalid path 不产生部分
+recency mutation，vector/hash开销包含在实测中。
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？

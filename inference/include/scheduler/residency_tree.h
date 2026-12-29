@@ -66,6 +66,18 @@ public:
         }
         return retained;
     }
+    bool touch(const std::vector<Key>& path) {
+        if (path.empty()) return false;
+        Key parent = 0;
+        for (Key key : path) {
+            const auto found = nodes_.find(key);
+            if (found == nodes_.end() || found->second.parent != parent) return false;
+            parent = key;
+        }
+        ++tick_;
+        for (Key key : path) nodes_.at(key).last = tick_;
+        return true;
+    }
     std::vector<Removed> reclaim(int count, const std::function<bool(int)>& available) {
         std::vector<Removed> removed;
         while (static_cast<int>(removed.size()) < count) {
