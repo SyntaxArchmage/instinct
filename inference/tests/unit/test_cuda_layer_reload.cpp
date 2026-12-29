@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <iostream>
 #include <sstream>
 
 int main() {
@@ -33,8 +34,18 @@ int main() {
             std::vector<std::int32_t> prompt(32768), suffix(128);
             for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000 + i;
             for (std::size_t i = 0; i < suffix.size(); ++i) suffix[i] = 180000 + i;
+            const bool backup_profile = std::getenv("INSTINCT_TEST_BACKUP_PROFILE") != nullptr;
             for (std::size_t i = 0; i < prompt.size(); i += 128) {
+                if (backup_profile && i == prompt.size() - 2048) {
+                    CHECK(cudaProfilerStart() == cudaSuccess);
+                }
                 CHECK(paged->forward(prompt.data() + i, 128, &source, actual.data(), &error));
+            }
+            if (backup_profile) {
+                CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                CHECK(cudaProfilerStop() == cudaSuccess);
+                std::cout << "Backup profile capture finished; this mode does not check output parity\n";
+                return;
             }
             auto reference = paged->new_state();
             CHECK(paged->clone_state(source, &reference));

@@ -343,6 +343,59 @@ state failed，避免重试已经推进的 state。失败 copy 消耗的 slot �
 释放，这一开销已计入 RSS。ON 的 byte/real-model tests（含两个 fork 及
 offload/reload 后追加）通过，默认 OFF server 编译通过。
 
+## M1b：async full-block backup 的未确认收益
+
+在 M1a 上尝试独立 nonblocking D2H stream，使用 producer event 和 completion event，
+HostKvBlock 持有 completion，completion 保留 pinned buffers。offload/reload、
+serialization、rewind 与最后一个 device reference 释放前等待 backup；completion
+失败则 quarantine block、阻止 model 继续分配。byte test（延迟 stream、buffer
+生命周期与逐 byte 对比）和真实模型 fork/offload/reload tests 都通过。
+
+相同 GPU 1、24G cap、pool 78,464 tokens、4×32K、32 次 128-token suffix，
+baseline/candidate 均开 M1a 与 M3，只有 async flag 不同：
+
+| 指标 | sync baseline | async candidate | 变化 |
+|---|---|---|---|
+| TTFT median | 637.580 ms | 614.396 ms | −3.64% |
+| 32 次 warm wall | 23.653 s | 23.618 s | −0.15% |
+| 含 load/cold setup elapsed | 163.553 s | 164.027 s | +0.29% |
+| max RSS | 31,952,800 KiB | 31,955,188 KiB | 基本相同 |
+
+两边均 64 demotions / 32 promotions，greedy tokens 完全一致，cache assertions
+通过，guard 未见外来 process。promote_ms 为 4,696.4 → 4,742.4 ms（+0.98%），
+不是纯 H2D 指标。`run.log` 最后打印的是 baseline/candidate speedup ratios（约 1.0），
+实际 milliseconds 与 elapsed seconds 在 `ab.json`，不要将 ratio 当时间。
+仅一组 matched A/B。warm 差只有 35 ms，小于此前
+运行波动；median 的改善不足以确认 async 提升，完整 elapsed 也没有改善。
+因此舍弃该 runtime 改动，保持 M1a 的同步路径，不把 median 单项当作保留依据。
+
+同一 32K prefix 的最后 16 个 cold chunks 的 timeline：backup stream 512 次 D2H，
+共 128MiB，GPU active 4.240 ms，其中与 kernels 重叠 1.301 ms（30.69%）；
+百分比按未舍入的 active 4.240137 ms 与 overlap 1.301091 ms 计算。
+kernel active 3,497.490 ms。default stream 的 logits D2H 已从上述 backup 统计排除。
+这是实际 overlap 的证据，也说明 128-token chunk 下 copy 很小；capture 不含首次
+pinned allocation，不能据此推断全部运行的 allocation 行为。未扩大容量/context sweep。
+
+源码、可重放 patch、binaries、原始结果与 timeline 在
+`var/cache-retention/async-backup-24g/`，manifest 记录 SHA256。`/simplify` 已修复
+producer 依赖、失败时禁止复用，以及 buffer lifetime；剩余 wrapper/guard 抽取未
+应用，因为 runtime 候选已舍弃。保留 opt-in `INSTINCT_TEST_BACKUP_PROFILE=1`，
+与 `INSTINCT_TEST_RELOAD_PROFILE=1` 同用，仅抓最后 16 个 cold chunks；该模式
+是 timeline probe，不作为 output parity test。正常 test 仍验证真实模型一致性。
+测量基于 `a1914de` 的 dirty worktree；归档的源码 SHA 与 `ab.json` 的 provenance
+逐文件相符。提交的 profile hook 仅多了显式提示与 include，未用于此次性能测量。
+外层 `INSTINCT_TEST_RELOAD_PROFILE` gate 控制整个 profile 分支；单独设置
+BACKUP_PROFILE 不会进入该分支。保留两个变量以兼容已有 reload capture 入口。
+
+完整 M1 继续验证可增长、按层连续的 host memory：需要先证明相邻 registered
+ranges 能被一次 CUDA copy 跨越，再验证真实 host budget 与 branch/fork 生命周期。
+preflight 使用 4 个 64KiB virtual slabs，每 slab 前 32KiB 分成两个相邻 16KiB
+registrations。逐区 registration 成功，但一次 H2D 跨越两区返回 `invalid argument`。
+改用 mapped host pointer 的 CUDA kernel 后，H2D/D2H 逐 byte roundtrip 一致。
+这只证明当前 H800/driver 下 kernel 可以跨相邻 registered ranges，尚未测带宽、
+compute 竞争或 24G server 性能；不能声称完整 M1 或 M11 已验证。
+代码、失败日志与成功结果在 `var/cache-retention/registered-extent/`。
+
 ## 复现
 
 在该 worktree 根目录：
