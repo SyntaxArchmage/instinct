@@ -68,8 +68,13 @@ v1 measurement foundation 已实现（[analysis 19](../../docs/design/19-perf-re
 ```bash
 # 单命令跑一轮：parity → run+gate → record（要求 clean tree；candidate = 当前 commit）
 python3 rsi/inference/loop.py --model <gguf> --engine-build build-cuda-release \
-  --bench-build build-bench --tier smoke
+  --bench-build build-bench --tier smoke \
+  --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json \
+  --suite benchmark/suite/suite.v1.json
 ```
+
+`--suite` 与 `--baseline` 都必填：suite 定 cases/parity，baseline 钉住
+hardware/model/build identity，换机器或 checkpoint 要用自己的一对。
 
 `loop.py` 只编排下面三个既有工具，不 build、不改配置；build/ctest 是调用者的
 前置条件。dirty tree 在 parity 之前直接退出；parity 失败但已写出 artifact 时仍会

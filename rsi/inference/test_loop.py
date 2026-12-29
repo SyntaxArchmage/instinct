@@ -26,9 +26,12 @@ def make_args(tmp: Path) -> list[str]:
     cli.write_bytes(b"cli")
     baseline = tmp / "baseline.json"
     baseline.write_text("{}\n", encoding="utf-8")
+    suite = tmp / "suite.json"
+    suite.write_text("{}\n", encoding="utf-8")
     return [
         "--model", str(model),
         "--engine-build", str(engine),
+        "--suite", str(suite),
         "--baseline", str(baseline),
         "--out", str(tmp / "results"),
     ]
@@ -165,6 +168,31 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(calls), 2)
         self.assertIn(str(parity), calls[-1])
+
+    def test_baseline_is_required(self):
+        with mock.patch.object(loop.subprocess, "run",
+                               side_effect=AssertionError("must not run")):
+            with self.assertRaises(SystemExit) as caught:
+                loop.main([a for a in self.args
+                           if a not in ("--baseline", str(self.tmp / "baseline.json"))])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_suite_is_required(self):
+        with mock.patch.object(loop.subprocess, "run",
+                               side_effect=AssertionError("must not run")):
+            with self.assertRaises(SystemExit) as caught:
+                loop.main([a for a in self.args
+                           if a not in ("--suite", str(self.tmp / "suite.json"))])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_suite_is_forwarded_to_parity_and_run_only(self):
+        code, calls = self.run_case()
+        self.assertEqual(code, 0)
+        self.assertIn("--suite", calls[0])
+        self.assertIn(str(self.tmp / "suite.json"), calls[0])
+        self.assertIn("--suite", calls[1])
+        self.assertIn(str(self.tmp / "suite.json"), calls[1])
+        self.assertNotIn("--suite", calls[2])
 
     def test_dirty_tree_stops_before_parity(self):
         with mock.patch.object(loop, "working_tree_clean",

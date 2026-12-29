@@ -147,7 +147,16 @@ stale 时才手动看一次 `build-cuda-release/inference/instinct-cli --build-i
        CUDA_VISIBLE_DEVICES=1 python3 rsi/inference/loop.py \
          --model var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
          --engine-build build-cuda-release \
+         --suite benchmark/suite/suite.v1.json \
+         --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json \
          --tier standard
+
+   `--suite` 和 `--baseline` 都必填（suite 定 cases/parity，baseline 钉住
+   hardware/model/build identity，都没有 checkpoint 无关的默认值）。换 checkpoint
+   时传对应的一对（例如 3070 + Qwen3.5-9B：
+   `--suite benchmark/suite/suite-qwen35-9b.v1.json
+   --baseline var/perf/expected-rtx3070-qwen35-9b-q4_0.json`，
+   见 [22](docs/design/22-rtx3070-adaptation.md)）。
 
    **判定读 `gate.json` 的 `status` / `promotable` / `regressions`，不读 exit code**
    （`unstable` 也返回 0；status 语义以 `docs/design/19-perf-readout.md` §4 为准）：
@@ -222,5 +231,6 @@ G. 输出（简短）
   `TMPDIR` 约束要原样出现在 loop 里；它们随环境变化就要改本文件。
 - **ctest 要带真实模型**：不设 `INSTINCT_TEST_MODEL`（绝对路径）时 5 个
   `cuda_real_*` 会静默 skip，等于没测。
-- **环境**：GPU 1（`CUDA_VISIBLE_DEVICES=1`），GPU 0 常驻外部 `xinfer`；
-  `bench.py` 会在有其它 compute process 时直接 exit 5。
+- **环境**：H800 上 GPU 1（`CUDA_VISIBLE_DEVICES=1`），GPU 0 常驻外部 `xinfer`；
+  `bench.py` 会在有其它 compute process 时直接 exit 5。3070 单卡环境选唯一的
+  idle device（见 22）。

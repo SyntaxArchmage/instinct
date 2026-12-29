@@ -10,7 +10,9 @@ A failed parity artifact is still measured and stored, so the gate records
 
 Example:
   python3 rsi/inference/loop.py --model <gguf> \
-      --engine-build build-cuda-release --tier smoke
+      --engine-build build-cuda-release --tier smoke \
+      --suite benchmark/suite/suite.v1.json \
+      --baseline benchmark/baseline/expected-h800-qwen38-q4_0.json
 """
 
 from __future__ import annotations
@@ -26,7 +28,6 @@ ROOT = Path(__file__).resolve().parents[2]
 BENCH = ROOT / "benchmark" / "harness" / "bench.py"
 RECORD = ROOT / "rsi" / "inference" / "record_run.py"
 DEFAULT_OUT = ROOT / "benchmark" / "results" / "readout"
-DEFAULT_BASELINE = ROOT / "benchmark" / "baseline" / "expected-h800-qwen38-q4_0.json"
 EXIT_FAILURE = 1
 EXIT_STALE = 4
 
@@ -77,6 +78,7 @@ def parity_command(args, parity_path: Path) -> list[str]:
         "--model", str(args.model),
         "--engine-build", str(args.engine_build),
         "--out", str(parity_path),
+        "--suite", str(args.suite),
     ]
     if args.bench_build is not None:
         command += ["--bench-build", str(args.bench_build)]
@@ -92,6 +94,7 @@ def run_command(args, results: Path, cli: Path, parity_path: Path | None,
         "--cli", str(cli),
         "--out", str(results),
         "--baseline", str(args.baseline),
+        "--suite", str(args.suite),
         # The harness names its own run directory, so it hands back the
         # artifact paths instead of this driver globbing the results tree.
         "--handoff-out", str(handoff_path),
@@ -125,7 +128,12 @@ def main(argv=None) -> int:
                         help="build tree with llama-logits (bench.py default "
                              "when omitted)")
     parser.add_argument("--tier", default="smoke")
-    parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
+    # The suite names the model's cases and parity prompts, and the baseline
+    # pins hardware, model and build identity. Neither has a default: they are
+    # checkpoint-coupled, and a machine without its own accepted pair cannot
+    # gate (bench.py's 27B suite is not every checkpoint's suite).
+    parser.add_argument("--suite", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path, required=True)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--parity", type=Path,
                         help="reuse an existing parity artifact")
@@ -146,6 +154,8 @@ def main(argv=None) -> int:
         parser.error(f"CLI not found: {cli}")
     if not args.baseline.is_file():
         parser.error(f"baseline not found: {args.baseline}")
+    if not args.suite.is_file():
+        parser.error(f"suite not found: {args.suite}")
     if args.parity is not None and not args.parity.is_file():
         parser.error(f"parity artifact not found: {args.parity}")
     if not working_tree_clean():
