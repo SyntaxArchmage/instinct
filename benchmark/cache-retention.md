@@ -1028,12 +1028,51 @@ logits exact parity。`/simplify`两轮review及harness review/disposition保留
 build-info为dirty `1e8f8da`，按same-source compile flag隔离，不宣称clean standard gate。
 
 
+
+## M12：共享前缀 attention 的两版负结果
+
+先在与 M10 相同的 `batch=3`、32896 context、shared16K、block128、f16、
+heads24/kv_heads4/head_dim256、split128 上做 standalone operator preflight。
+shape 从同一27B GGUF metadata读取；只分配一层KV，包含query/partials/combine，
+不含weights、host reload、GDN、scheduler或HTTP，因此不是24G server性能证据。
+每次10warmup后50calls，各序列输出与既有serial split attention逐float exact一致。
+
+baseline wall0.329750ms/call；独立nsys显示split315.133µs（97.4%）、combine8.341µs。
+原路径已按GQA3heads复用KV，原型保留它，并按每个split覆盖的实际physical block IDs
+判断三条是否共享；跨入private block的split继续用原kernel。partials与combine/gate/q8
+布局不变，其它shape保持旧路径。
+
+| standalone prototype | wall ms/call | 相对baseline |
+|---|---:|---:|
+| 原路径 | 0.329750 | — |
+| 一个warp持有3条×3heads query | 0.544479 | +65.12% |
+| CTA共享8-key tile，3warp各算1条×3heads | 0.460965 | +39.79% |
+
+首版218registers/thread、无spill；ncu replay测得theoretical active6warps/SM、
+achieved occupancy6.90%、DRAM throughput8.67%，说明不是纯粹HBM吞吐受限。
+ncu的重放计时不计入性能表。独立nsys首版private241.423µs、shared256.514µs；
+这些kernel duration含programmatic dependency等待，不能无条件相加作wall。
+
+第二版80registers/thread、无spill，独立nsys shared183.308µs、private247.726µs、
+combine7.591µs；比首版快，但仍退化。为了核对共享比例是否合适，只将同一32896
+context的shared长度调整至32768（private128），不做capacity/context sweep：
+正序0.329032→0.459230ms（+39.57%），反序0.328321→0.460238ms（+40.18%），
+两轮50calls和serial exact parity通过。这仍是operator workload诊断，不是新的24G
+server点，也不代表Owner的共享长度分布。
+
+两版runtime与CMake flag均撤回，不做端到端promotion或宣称M12已完成。源码/patch、
+静态链接probe、compile logs、nsys/ncu与manifest保留在
+`var/cache-retention/m12-shared/`。这否定的是两个具体派活/共享tile原型；host任务表、
+更合理的split/CTA粒度及其它共享kernel仍为OPEN，E5的Owner topology仍缺有效输入。
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
 - M3 已有 layer reload prototype，首次切换退化尚需定位；仍缺真实分布与在线 deadline，不能确定 `x*`。
 - M5 已接入 server residency tree，两轮 warm 总时间改善；M4 固定 quota 两轮未获得 warm wall 收益，在线 quota 与 M7 概率仍待验证。
 - M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
+- M12 两版shared attention operator原型均退化，runtime已撤回；任务表与CTA/split粒度还有没有更合适的实现？E5 Owner真实shared长度仍缺输入。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
 - 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。
