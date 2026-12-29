@@ -687,6 +687,54 @@ analysis一开始直接比较in-memory int setup keys与JSON str keys，误报to
 instrumented correctness通过。下一步检查hostfill/GDNanchor成本，再推进M7/lifecycle/
 scheduling，M4在线估计仍保持OPEN。
 
+## GDN anchor backup：同步 pageable host image
+
+M5 保留 GPU exact GDN anchor，但 entry cap=12 时仍需把旧 anchor 下放到 host。
+原路径为每层 window/recurrent 分配 `PinnedBuffer`；仍被旧 anchor 持有的 allocations
+不能进入 free pool，fresh pinning 成本可能超过同步 D2H copy 本身。
+新增 default OFF `INSTINCT_PAGEABLE_ANCHORS`（requires CUDA），仅同步 GDN
+window/recurrent backup 改用 pageable memory。KV extents、hidden 与 async backup
+继续使用 pinned memory；reader 与 serialization 格式保持原行为。
+runtime 提供 generic pageable allocation，model caller 选择策略，host budget 仍计入
+所有 live host allocations。pageable buffers 不进入 pinned pool。
+
+真实 27B 小测试通过 direct pageable reload→decode 的完整 logits exact parity、
+async pinned reload parity、persisted image、host budget rejection/eviction 和 residency
+cleanup；device buffer 测试覆盖 pageable D2H、move、切回 pinned 与 live byte accounting。
+独立 timing 小测试中 GDN bytes=158,859,264：async pinned allocation202.426ms，
+sync pageable allocation0.498ms、copy83.693ms。async copy0.450ms 仅为 enqueue 时间，
+不能和 sync DMA completion 时间比较；此小测试不作为 server 性能结论。
+
+同一个24G capacity cap（24564MiB，H800 的 compute/bandwidth 保持原硬件）、
+pool78464tokens、4×32K tasks、32×128fresh、8output、concurrency1，baseline 为
+`2160283` 的 M5。两侧 `INSTINCT_RELOAD_TIMING=OFF`，只改变 pageable anchor flag。
+以 `benchmark/harness/cache_retention_24g.py --suffix-tokens 128` 做正反顺序 A/B：
+
+| metric | baseline→candidate | reverse order |
+|---|---|---|
+| 32warm wall | 22.469→21.208s（−5.61%） | 22.718→21.197s（−6.70%） |
+| rest28 wall | 19.651→18.297s（−6.89%） | 19.835→18.349s（−7.49%） |
+| first4 wall | +3.31% | −1.25% |
+| TTFT median | 628.694→580.961ms（−7.59%） | 626.430→585.344ms（−6.56%） |
+| full elapsed | 162.807→161.792s（−0.62%） | 163.068→161.325s（−1.07%） |
+| GDN anchor demotion | 3409.3→2153.9ms（−36.82%） | 2979.5→2236.3ms（−24.94%） |
+| max RSS | 28.776→27.824GiB | 28.774→27.820GiB |
+
+两轮 generated tokens 全部一致；四侧 restored8304、evicted8748、sources36、
+resident hits0、host demotions24/promotions0 完全一致，排除 KV placement 计数改变。
+首轮 warm 减少1.261s、demotion 减少1.255s，支持 anchor backup 是主要收益来源。
+reverse prompt time 也减少0.753s，因此不能将两轮全部收益归因 pinning。
+RSS 节省包含 GDN allocations 不再按 pinned pool quantum 向上取整，不能当作 KV
+capacity 增大或 partial-prefix hit 收益。first4 未稳定改善，不宣称首次切换加速。
+
+保留 default OFF prototype，不扩 capacity/context sweep。GPU preflight 与 Guard 按
+UUID 监测，未发现 foreign process；其它 GPU 的工作保持运行。`/simplify` 无 correctness
+finding，重复 reload test 已合并；diagnostic 的两个计时 call sites、compile-time 实验
+flag 与 pageable 不进 pool 是有意保留的单机制边界。
+source、patch、binaries、manifest、correctness logs、raw 正反 A/B 与 analysis 在
+`var/cache-retention/pageable-anchors/`。下一项优先 M10：用真实 paged KV capacity
+约束 admission，并在暂时放不下时排队；M4 在线 quota 与其它规划仍保持 OPEN。
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？

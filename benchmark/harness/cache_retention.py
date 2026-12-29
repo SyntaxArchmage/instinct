@@ -297,6 +297,9 @@ def source_identity():
         "inference/include/frontend/session.h",
         "inference/tests/unit/test_residency_tree.cpp",
         "inference/tests/unit/test_cuda_residency.cpp",
+        "inference/tests/unit/test_cuda_device_buffer.cpp",
+        "inference/src/runtime/cuda/pinned_buffer.h",
+        "inference/src/runtime/cuda/pinned_buffer.cpp",
         "inference/apps/server/main.cpp",
         "CMakeLists.txt", "inference/CMakeLists.txt")]
     return {"commit": commit, "dirty": bool(subprocess.check_output(

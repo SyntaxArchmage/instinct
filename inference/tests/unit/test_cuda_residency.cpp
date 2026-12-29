@@ -23,6 +23,23 @@ int main() {
         std::string error;
         auto model = DeviceModel::load(*gguf, file, &error);
         CHECK(model.has_value());
+        {
+            auto state = model->new_state();
+            const std::int32_t tokens[] = {1000, 1001, 1002, 1003};
+            std::vector<float> expected(model->config().vocab_size), actual(expected.size());
+            CHECK(model->forward(tokens, 4, &state, actual.data(), &error));
+            DeviceHostImage image;
+            CHECK(model->offload_state_async(state, &image));
+            CHECK(DeviceModel::sync_host_images());
+            for (const auto& layer : image.layers) {
+                CHECK(!layer.window.pageable() && !layer.recurrent.pageable());
+            }
+            CHECK(model->decode(42, &state, expected.data(), &error));
+            auto restored = model->new_state();
+            CHECK(model->reload_state(image, &restored));
+            CHECK(model->decode(42, &restored, actual.data(), &error));
+            CHECK(actual == expected);
+        }
         auto paged = PagedDeviceModel::create(std::move(*model), 4, 0, 4, &error, 32,
                                               std::size_t{1} << 30);
         CHECK(paged.has_value());
@@ -83,22 +100,33 @@ int main() {
         CHECK(paged->cached_blocks() == 2 && paged->free_blocks() == 6);
         DeviceHostImage image;
         CHECK(paged->offload_state(a, &image));
+#ifdef INSTINCT_PAGEABLE_ANCHORS
+        int pageable_layers = 0;
+        for (const auto& layer : image.layers) if (layer.recurrent.size() > 0) {
+            CHECK(layer.recurrent.pageable() && layer.window.pageable());
+            ++pageable_layers;
+        }
+        CHECK(pageable_layers > 0);
+#endif
         std::stringstream stream;
         CHECK(paged->write_host_image(stream, image));
         DeviceHostImage persisted;
         CHECK(paged->read_host_image(stream, &persisted));
+        for (const auto& layer : persisted.layers) CHECK(!layer.recurrent.pageable());
+        const auto check_reload = [&](const DeviceHostImage& host) {
+            auto query = paged->new_state();
+            CHECK(paged->reload_state(host, &query));
+            CHECK(paged->decode(42, &query, actual.data(), &error));
+            CHECK(actual == expected);
+        };
+        check_reload(image);
         {
             auto query = paged->new_state();
             CHECK(paged->clone_state(a, &query));
             CHECK(paged->decode(42, &query, actual.data(), &error));
             CHECK(actual == expected);
         }
-        {
-            auto query = paged->new_state();
-            CHECK(paged->reload_state(persisted, &query));
-            CHECK(paged->decode(42, &query, actual.data(), &error));
-            CHECK(actual == expected);
-        }
+        check_reload(persisted);
         CHECK(paged->decode(42, &a, actual.data(), &error));
         CHECK(!a.cached_kv && actual == expected);
         a = paged->new_state();

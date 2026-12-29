@@ -16,6 +16,7 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <istream>
@@ -1001,6 +1002,36 @@ bool DeviceModel::offload_copies(const DeviceModelState& source,
          !source.paged->covers(source.length, 0))) {
         return false;
     }
+#ifdef INSTINCT_RELOAD_TIMING
+    double allocation_ms = 0, copy_ms = 0;
+    std::size_t fixed_bytes = 0;
+#endif
+    const auto allocate_fixed = [&](runtime::cuda::PinnedBuffer& buffer, std::size_t bytes) {
+#ifdef INSTINCT_RELOAD_TIMING
+        const auto started = std::chrono::steady_clock::now();
+#endif
+#ifdef INSTINCT_PAGEABLE_ANCHORS
+        const bool ok = async ? buffer.allocate(bytes) : buffer.allocate_pageable(bytes);
+#else
+        const bool ok = buffer.allocate(bytes);
+#endif
+#ifdef INSTINCT_RELOAD_TIMING
+        allocation_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        if (ok) fixed_bytes += bytes;
+#endif
+        return ok;
+    };
+    const auto download_fixed = [&](const runtime::cuda::DeviceBuffer& buffer,
+                                     runtime::cuda::PinnedBuffer& host) {
+#ifdef INSTINCT_RELOAD_TIMING
+        const auto started = std::chrono::steady_clock::now();
+#endif
+        const bool ok = buffer.download(host.data(), host.size(), async);
+#ifdef INSTINCT_RELOAD_TIMING
+        copy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+#endif
+        return ok;
+    };
     const auto park = [&](const DeviceLayerState& from, DeviceHostLayer* to,
                           int copy_length) {
         const auto& attention = from.attention;
@@ -1016,12 +1047,10 @@ bool DeviceModel::offload_copies(const DeviceModelState& source,
             to->kv_dim = attention.kv_dim;
         }
         if (const auto* gdn = from.gdn()) {
-            if (!to->window.allocate(gdn->window.size()) ||
-                !to->recurrent.allocate(gdn->recurrent.size()) ||
-                !gdn->window.download(to->window.data(), to->window.size(),
-                                      async) ||
-                !gdn->recurrent.download(to->recurrent.data(),
-                                         to->recurrent.size(), async)) {
+            if (!allocate_fixed(to->window, gdn->window.size()) ||
+                !allocate_fixed(to->recurrent, gdn->recurrent.size()) ||
+                !download_fixed(gdn->window, to->window) ||
+                !download_fixed(gdn->recurrent, to->recurrent)) {
                 return false;
             }
         }
@@ -1051,6 +1080,10 @@ bool DeviceModel::offload_copies(const DeviceModelState& source,
     parked.length = source.length;
     parked.mtp_length = source.mtp_length;
     parked.last_hidden_position = source.last_hidden_position;
+#ifdef INSTINCT_RELOAD_TIMING
+    std::fprintf(stderr, "GDN backup profile: bytes=%zu allocation_ms=%.6f copy_ms=%.6f async=%d\n",
+                 fixed_bytes, allocation_ms, copy_ms, async ? 1 : 0);
+#endif
     *image = std::move(parked);
     return true;
 }
