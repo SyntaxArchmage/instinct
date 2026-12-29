@@ -899,6 +899,70 @@ runtime diff。`CMakeCache.txt`与manifest记录flags、model path/SHA；`run.py
 完整 M8 的未知分叉边界如何预测、anchor成本与entry budget仍为 OPEN，不能据此
 将每16K periodic checkpoint作为所有PA workload的默认规则。
 
+## M9：pending dedup 的实际24G pressure验证
+
+main已有 `mechanism_checks.py` 的小型dedup correctness case。本轮复用既有
+`pending_dedup`，没有新增 online cost estimator；将同点实验提取为
+`benchmark/harness/cache_retention_dedup.py`。两侧是同一个clean `6319a49`
+server binary，仅pending_dedup OFF/ON，M7/M10/pageable ON、timing OFF。
+
+一个24G cap、pool73728tokens/576blocks、max_concurrency3，实际pair concurrency2。
+先建立四条shared16K+private16K的32K tasks，两侧early16K checkpoint ON；再exact
+repeat第一条，确认restore/eviction压力。新pair从已有16K anchor开始，共享新增8K，
+再各带private8K，均32K prompt、8output。第二条在第一条active后送入，记录实际
+stagger16–18ms；随后exact repeat pair确认cache完整。每侧9请求全部成功。
+没有capacity/context sweep；两条完整claim能放下，capacity_waits必须0。
+
+| metric | OFF→ON | reverse order |
+|---|---|---|
+| pair wall | 46.696→36.711s（−21.38%） | 46.704→36.602s（−21.63%） |
+| pair fresh prefill tokens | 32768→24576（−25%） | 相同 |
+| first request cache_n | 16384→16384 | 相同 |
+| second request cache_n | 16384→24576 | 相同 |
+| second request prompt_ms | 23276.791→13294.806ms | 23285.090→13171.726ms |
+| dedup_waits | 0→1 | 相同 |
+| capacity_waits | 0→0 | 相同 |
+| restored blocks | 65→65 | 相同 |
+| evicted blocks | 322→258 | 相同 |
+
+两侧pair generated tokens完全一致，并与之后exact repeats一致。ON按需保存24K
+GDN anchor，第二条从它分叉，减少8192重复prefill tokens。resident hits1343→1407、
+sources7→8，新增source为checkpoint；不能把eviction下降单独当作retention policy
+收益。pair wall包含按需checkpoint的clone/backup和整个interleaved执行。
+现有queue_ms只记录初始pop等待，未包含完整dedup等待；ON第二条报告250.891/
+289.232ms，不能据此推断只等待约0.25s，也不能用它校准online cost。
+
+两轮各只有一个pair，reverse支持此synthetic workload的收益方向与量级，不代表
+Owner的并发分布或所有共享长度。既有单stream driver重复prefill会占用同一模型，
+等待省计算在此成立；短shared suffix、checkpoint成本、其它并发和mixed batching下
+是否值得等仍为OPEN。pending_dedup默认false不变，不宣称完整M9已实现。
+
+raw/partial、model/server config、same-binary SHA、clean build info、probe source
+hashes、GPU UUID/PID snapshot与review在 `var/cache-retention/m9-dedup/`。
+foreign replay在另一个UUID；Guard仅在本GPU污染时终止自己的server。
+原测量脚本`measure.py/run.py`保留；提交的harness将paths/order参数化，测量逻辑
+不变、gates增强。相关frontend/scheduler checks、retention harness checks与CLI检查
+通过，`/simplify`结果/disposition保留在同目录。测量结束后补强setup prompt_n、pressure repeat
+prompt_n、final active/queue_depth与same-binary gates；原两轮raw均满足这些检查。
+新的CLI wrapper仅做help/compile与原raw fixtures的正反参数路由/JSON输出检查，
+未用它重新跑GPU；GPU证据来自保存的原始measure.py/run.py。外部cap script实测
+导出`VRAM_CAP_MIB=24564`，不由harness自行伪造这个环境变量。
+
+复现时先用 `cache_retention_gpu.wait_idle` 等待5s idle window，再snapshot确认UUID
+未变且util/pids为空，将返回值设置为 `RETENTION_GPU_UUID/RETENTION_GPU_INDEX`；
+harness在cap内运行，Guard允许cap parent PID。此workspace的复现命令：
+
+```bash
+CUDA_VISIBLE_DEVICES="$RETENTION_GPU_UUID" python3 -I /home/albert/workspace/instinct-paper/scripts/vram_cap.py \
+  --limit-mib 24564 -- python3 benchmark/harness/cache_retention_dedup.py \
+  --server var/cache-retention/m9-dedup/server \
+  --model /home/albert/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --gpu "$RETENTION_GPU_INDEX" --out var/cache-retention/m9-dedup/reproduction
+```
+
+reverse使用独立out目录并追加 `--candidate-first`。cap只模拟capacity，保持H800
+compute/bandwidth；原测量的自动idle preflight、UUID绑定和exec cap在保存的run.py中。
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
