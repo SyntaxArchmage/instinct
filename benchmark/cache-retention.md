@@ -517,6 +517,44 @@ opening priority 为 4,544，session recency 为 3,264。长度筛选改变了�
 聚合结果及后续切片在 `var/cache-retention/m4-m5-eligibility.json`、`m4-layer-slack.json`
 和 `m4-m5-next.md`。
 
+## M4：warm resident 的 layer deadline calibration
+
+新增 opt-in `INSTINCT_TEST_RESIDENT_PROFILE=1`，与 `INSTINCT_TEST_RELOAD_PROFILE=1`
+一起使用时只圈定 resident forward。普通 CUDA test 的路径不变；所有 opt-in profile
+模式的 pool cap 调整为既有 78,464 tokens，便于后续 resident/reload 使用同一 pool。
+历史 M3 capture 的 40,960-token pool 和原始结果保留，不与新结果混称同一配置。
+
+GPU 1 在 idle 检查后用同一 24,564 MiB cap，实际 pool=613 blocks /78,464 tokens。
+cold 32K setup 不进入 capture。先 save snapshot，在同一 state 上 forward 相同 128-token
+suffix，再 restore snapshot，保留已分配的 buffers；同步后只捕获下一次 resident forward。
+随后仍执行原有 offload/reload，并逐值检查完整 logits 相同，真实模型 test 通过。
+
+首次未预热的 capture 被拒绝用于在线 deadline：`cudaMallocAsync` 累计 142.272 ms，
+GPU timeline 有 63.374 /38.573 ms 两处空隙，`cudaMallocHost` 为 136.574 ms；第一层
+KV 首次读取被推迟到 65.147 ms。它包含 first-use allocation，不能当稳态预算。
+
+预热 capture 无 large H2D，kernel span 为 460.823 ms。第一层 qk_norm start 为
+1.725 ms，attention 首次 KV read start 为 1.736 ms；第二层 KV read 为 30.697 ms。
+结合前述 DMA calibration 的 37.7827 ms /2 GiB /16 KV layers，按 serialized layer
+completion 与每层首次 KV read deadline 取最紧约束，得到 deadline-only 尾部额度
+24,089 tokens（128-token block 对齐后 24,064）。第一层是约束来源，其余层的估计
+额度均覆盖整条 32K history。
+
+这个数字是一次 trace 的模型估计，不是已验证的在线 `x*` 或实际免费搬运量。忽略了
+transfer start/queueing、SM/PCIe competition、fill/drain 和 host overhead；也未验证
+变化的 fresh-token 数。整次 compute 不能全用于第一层，逐层 deadline 才是下一步
+placement 的 calibration 输入。只做同点机制校准，没有增加 GPU capacity/context sweep。
+
+原始 capture、SQLite、manifest、分析脚本和 `/simplify` 处置在
+`var/cache-retention/m4-deadline/`；首次 allocation trace 在 `resident-first-use/`，
+预热 trace 在 `resident/`。可用以下开关复现 capture，GPU idle/cap/UUID guard 仍需满足：
+
+```bash
+INSTINCT_TEST_RELOAD_PROFILE=1 INSTINCT_TEST_RESIDENT_PROFILE=1 \
+INSTINCT_TEST_MODEL=<model.gguf> nsys profile --capture-range=cudaProfilerApi \
+  --capture-range-end=stop --trace=cuda <test_cuda_layer_reload>
+```
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？

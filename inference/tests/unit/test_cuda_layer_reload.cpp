@@ -27,7 +27,7 @@ int main() {
         CHECK(model.has_value());
         if (std::getenv("INSTINCT_TEST_RELOAD_PROFILE")) {
             auto paged = PagedDeviceModel::create(std::move(*model), 128, 0, 2, &error,
-                                                  40960, std::size_t{1} << 30);
+                                                  78464, std::size_t{1} << 30);
             CHECK(paged.has_value());
             std::vector<float> expected(paged->config().vocab_size), actual(expected.size());
             auto source = paged->new_state();
@@ -49,17 +49,30 @@ int main() {
             }
             auto reference = paged->new_state();
             CHECK(paged->clone_state(source, &reference));
+            const bool resident_profile = std::getenv("INSTINCT_TEST_RESIDENT_PROFILE") != nullptr;
+            if (resident_profile) {
+                PagedDeviceModel::Snapshot snapshot;
+                CHECK(paged->save_state(reference, &snapshot));
+                CHECK(paged->forward(suffix.data(), 128, &reference, expected.data(), &error));
+                CHECK(paged->restore_state(&reference, snapshot));
+                CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                CHECK(cudaProfilerStart() == cudaSuccess);
+            }
             CHECK(paged->forward(suffix.data(), 128, &reference, expected.data(), &error));
+            if (resident_profile) {
+                CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                CHECK(cudaProfilerStop() == cudaSuccess);
+            }
             DeviceHostImage image;
             CHECK(paged->offload_state(source, &image));
             reference = paged->new_state();
             source = paged->new_state();
             CHECK(paged->reload_state(image, &source));
             CHECK(cudaDeviceSynchronize() == cudaSuccess);
-            CHECK(cudaProfilerStart() == cudaSuccess);
+            if (!resident_profile) CHECK(cudaProfilerStart() == cudaSuccess);
             CHECK(paged->forward(suffix.data(), 128, &source, actual.data(), &error));
             CHECK(cudaDeviceSynchronize() == cudaSuccess);
-            CHECK(cudaProfilerStop() == cudaSuccess);
+            if (!resident_profile) CHECK(cudaProfilerStop() == cudaSuccess);
             CHECK(actual == expected);
             return;
         }
