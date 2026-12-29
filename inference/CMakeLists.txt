@@ -58,6 +58,39 @@ if(INSTINCT_WITH_CUDA)
     target_compile_definitions(instinct_kernel_cuda PUBLIC INSTINCT_WITH_CROQTILE=1)
   endif()
 
+  # FlashAttention-3 forward kernels (third_party/flash-attention), with the
+  # flags SGLang builds them with. SM90a only, so its own object library.
+  if(INSTINCT_WITH_FA3)
+    set(CUTLASS_ROOT "" CACHE PATH "CUTLASS checkout")
+    if(NOT INSTINCT_KV_F16 OR NOT EXISTS "${CUTLASS_ROOT}/include/cute/tensor.hpp")
+      message(FATAL_ERROR "INSTINCT_WITH_FA3 requires INSTINCT_KV_F16 and CUTLASS_ROOT")
+    endif()
+    set(FA3_DIR ${CMAKE_SOURCE_DIR}/third_party/flash-attention/hopper)
+    file(GLOB FA3_INSTANTIATIONS ${FA3_DIR}/instantiations/*.cu)
+    add_library(instinct_kernel_fa3 OBJECT src/kernel/cuda/fa3_attention.cu
+                                           ${FA3_DIR}/flash_fwd_combine.cu
+                                           ${FA3_DIR}/flash_prepare_scheduler.cu
+                                           ${FA3_INSTANTIATIONS})
+    target_include_directories(instinct_kernel_fa3 PRIVATE src include ${FA3_DIR}
+                               "${CUTLASS_ROOT}/include"
+                               "${CUTLASS_ROOT}/tools/util/include")
+    target_compile_definitions(instinct_kernel_fa3 PRIVATE INSTINCT_WITH_FA3=1
+                               CUTE_USE_PACKED_TUPLE=1 CUTLASS_ENABLE_TENSOR_CORE_MMA=1
+                               CUTLASS_DEBUG_TRACE_LEVEL=0 CUTLASS_ENABLE_GDC_FOR_SM90
+                               CUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED
+                               FLASHATTENTION_DISABLE_BACKWARD FLASHATTENTION_DISABLE_DROPOUT
+                               FLASHATTENTION_DISABLE_UNEVEN_K FLASHATTENTION_DISABLE_APPENDKV
+                               FLASHATTENTION_DISABLE_SPARSE_MASK FLASHATTENTION_DISABLE_SOFTCAP
+                               FLASHATTENTION_DISABLE_LOCAL FLASHATTENTION_DISABLE_HDIMDIFF64_256
+                               FLASHATTENTION_VARLEN_ONLY_SPLIT_PAGED_SOFTCAP)
+    target_compile_options(instinct_kernel_fa3 PRIVATE
+                           $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr
+                           --expt-extended-lambda --use_fast_math>)
+    set_target_properties(instinct_kernel_fa3 PROPERTIES CUDA_ARCHITECTURES 90a)
+    target_sources(instinct_kernel_cuda PRIVATE $<TARGET_OBJECTS:instinct_kernel_fa3>)
+    target_compile_definitions(instinct_kernel_cuda PUBLIC INSTINCT_WITH_FA3=1)
+  endif()
+
   add_library(instinct_runtime_cuda STATIC src/runtime/cuda/device_buffer.cpp
                                           src/runtime/cuda/pinned_buffer.cpp
                                           src/runtime/cuda/device_matrix.cpp
@@ -216,7 +249,7 @@ if(BUILD_TESTING)
   if(INSTINCT_WITH_CUDA)
     foreach(name cuda_rms_norm cuda_linear cuda_rope cuda_attention
                  cuda_paged_attention cuda_gdn_step cuda_elementwise cuda_conv1d
-                 cuda_l2_normalize cuda_embedding cuda_argmax)
+                 cuda_l2_normalize cuda_embedding cuda_argmax cuda_fa3_attention)
       set(target test_${name})
       add_executable(${target} tests/unit/${target}.cpp)
       target_include_directories(${target} PRIVATE src)

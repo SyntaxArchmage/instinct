@@ -60,6 +60,7 @@ option(INSTINCT_WITH_BENCHMARK_E2E
        "Also build the llama.cpp logits reference (requires model weights)" OFF)
 option(INSTINCT_WITH_CUDA "Build the CUDA kernel backend" OFF)
 option(INSTINCT_KV_F16 "Store the paged KV pool in f16 instead of f32" OFF)
+option(INSTINCT_WITH_FA3 "Paged attention through the vendored FlashAttention-3 (SM90, f16 pool)" OFF)
 if(INSTINCT_KV_F16)
   # Every translation unit that sees the pool must agree on its element.
   add_compile_definitions(INSTINCT_KV_F16=1)

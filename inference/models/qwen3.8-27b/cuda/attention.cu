@@ -7,6 +7,7 @@
 #include "kernel/cuda/batch_limits.h"
 #include "kernel/cuda/elementwise.h"
 #include "kernel/cuda/linear.h"
+#include "kernel/cuda/fa3_attention.h"
 #include "kernel/cuda/paged_attention.h"
 #include "kernel/cuda/rms_norm.h"
 #include "kernel/cuda/rope.h"
@@ -811,12 +812,15 @@ kc::Status attention_core_batch_paged(
     if (!paged_attention_geometry_ok(config, rope, pool, layer, &dims, &rot)) {
         return kc::Status::Error;
     }
+    // FA3 takes one sequence; larger groups keep the grouped kernels.
+    const bool fa3 = batch == 1 && kc::attention_paged_fa3_supported(
+                                       dims.heads, dims.kv_heads, dims.key_length);
     int split_sequences = 0;
     for (int index = 0; index < batch; ++index) {
         if (block_tables[index] == nullptr || positions[index] < 0) {
             return kc::Status::Error;
         }
-        if (uses_split_decode(positions[index] + 1)) ++split_sequences;
+        if (!fa3 && uses_split_decode(positions[index] + 1)) ++split_sequences;
     }
     if (!workspace->reserve(first_row + batch, dims.hidden, dims.q_dim)) {
         return kc::Status::Error;
@@ -853,6 +857,11 @@ kc::Status attention_core_batch_paged(
             kv.keys, kv.values, pool->k(layer), pool->v(layer), block_tables,
             pool->block_tokens, positions, batch, dims.kv_dim);
     }
+    if (fa3 && status == kc::Status::Ok) {
+        status = kc::attention_paged_fa3(q, pool->k(layer), pool->v(layer), block_tables[0],
+                                         pool->block_tokens, 1, positions[0] + 1, dims.heads,
+                                         dims.kv_heads, dims.key_length, attn);
+    }
     int grouped = 0;
     int deep = 0;
     const float* q_ptrs[kc::kBatchKernelMax];
@@ -866,7 +875,7 @@ kc::Status attention_core_batch_paged(
     const float* split_gates[kc::kBatchKernelMax];
     int split_lens[kc::kBatchKernelMax];
     int split_counts[kc::kBatchKernelMax];
-    if (status == kc::Status::Ok) {
+    if (status == kc::Status::Ok && !fa3) {
         for (int index = 0; index < batch; ++index) {
             const int total = positions[index] + 1;
             const std::size_t offset =
@@ -926,7 +935,24 @@ kc::Status attention_core_batch_paged(
                 split_out);
         }
     }
-    if (status == kc::Status::Ok && !gated_q8) {
+    // As the split path's fused epilogue does, hand the output projection its
+    // q8 activation.
+    const bool fa3_q8 = fa3 && attn_activation != nullptr &&
+                        kc::sigmoid_mul_strided_q8_supported(dims.heads, dims.key_length,
+                                                             gate_stride);
+    bool gated = gated_q8;
+    if (status == kc::Status::Ok && fa3_q8) {
+        std::uint64_t generation = 0;
+        status = kc::sigmoid_mul_strided_q8(attn, qg + dims.key_length, dims.heads,
+                                            dims.key_length, gate_stride, attn, &generation);
+        if (status == kc::Status::Ok) {
+            attn_activation->seq = batch;
+            attn_activation->in_dim = dims.q_dim;
+            attn_activation->generation = generation;
+            gated = true;
+        }
+    }
+    if (status == kc::Status::Ok && !gated) {
         status = kc::sigmoid_mul_strided(
             attn, qg + dims.key_length, batch * dims.heads, dims.key_length,
             gate_stride, attn);
@@ -1011,7 +1037,10 @@ kc::Status full_attention_block_paged(
         return kc::Status::Error;
     }
     const int total = past + seq;
-    const bool split_decode = seq == 1 && uses_split_decode(total);
+    const bool fa3 =
+        kc::attention_paged_fa3_supported(dims.heads, dims.kv_heads, dims.key_length);
+    // FA3 splits internally: the split kernels and their fused gates stay off.
+    const bool split_decode = !fa3 && seq == 1 && uses_split_decode(total);
     const int splits = split_decode ? decode_splits(total) : 1;
     float* split_partials = nullptr;
     if (split_decode) {
@@ -1026,7 +1055,7 @@ kc::Status full_attention_block_paged(
     const int rope_base = position >= 0 ? position : past;
     float* prefill_partials = nullptr;
     const int prefill_splits =
-        kc::attention_prefill_splits(seq, total, dims.heads);
+        fa3 ? 0 : kc::attention_prefill_splits(seq, total, dims.heads);
     if (prefill_splits > 0) {
         const std::size_t bytes =
             kc::attention_prefill_split_scratch(seq, dims.heads,
@@ -1068,7 +1097,10 @@ kc::Status full_attention_block_paged(
     std::uint64_t decode_q8_generation = 0;
     void* tile_data = attn_workspace->tile.data();
     if (status == kc::Status::Ok) {
-        status = split_decode
+        status = fa3 ? kc::attention_paged_fa3(q, pool->k(layer), pool->v(layer), block_table,
+                                               pool->block_tokens, seq, total, dims.heads,
+                                               dims.kv_heads, dims.key_length, attn)
+                 : split_decode
                      ? kc::attention_paged_split(
                            q, pool->k(layer), pool->v(layer), block_table,
                            pool->block_tokens, total, dims.heads, dims.kv_heads,
