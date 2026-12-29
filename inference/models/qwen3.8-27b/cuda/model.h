@@ -68,6 +68,8 @@ struct DeviceModelState {
     runtime::cuda::DeviceBuffer hidden_b;
     runtime::cuda::DeviceBuffer tokens;
     runtime::cuda::DeviceBuffer logits;
+    // Greedy ids-only tail output: one int32 (-1 for a non-finite row).
+    runtime::cuda::DeviceBuffer argmax;
 
     // MTP draft head. hidden_b holds the output-normed hidden of the last token
     // after a logits-producing forward; last_hidden_position stamps it. A failed
@@ -105,6 +107,12 @@ public:
                  float* logits, std::string* error = nullptr) const;
     bool decode(std::int32_t token, DeviceModelState* state, float* logits,
                 std::string* error = nullptr) const;
+    // One greedy decode step for a single sequence that keeps the logits on the
+    // device: the same forward as decode(), but the [vocab] row is reduced by
+    // kc::argmax_rows and only the 4-byte id is downloaded. The first maximum
+    // wins ties, matching the host sampler; a non-finite row yields -1.
+    bool decode_argmax(std::int32_t token, DeviceModelState* state,
+                       std::int32_t* id, std::string* error = nullptr) const;
 
     // One decode step for `batch` independent sequences. Attention/GDN run per
     // sequence; the row-wise MLP and lm_head run once over the batch, so the
@@ -174,9 +182,12 @@ private:
                            DeviceModelState* const* states,
                            DeviceBatchState* scratch, float* logits,
                            std::int32_t* ids, std::string* error) const;
-    // logit_rows: 0 = none, 1 = the last token, seq = every position.
+    // logit_rows: 0 = none, 1 = the last token, seq = every position. The tail
+    // either downloads the logits or (id != nullptr, logit_rows == 1) runs the
+    // device argmax and downloads the id.
     bool run(const std::int32_t* tokens, int seq, DeviceModelState* state,
-             int logit_rows, float* logits, std::string* error) const;
+             int logit_rows, float* logits, std::int32_t* id,
+             std::string* error) const;
     instinct::kernel::cuda::Status lm_head(const float* normed, int rows,
                                            float* logits) const;
 

@@ -105,6 +105,109 @@ struct FailingModel {
     }
 };
 
+// Wraps the host Model with an ids-only decode tail (the trait Session looks
+// for). Every call is counted so the test can tell which entry ran: a plain
+// greedy session must take decode_argmax() and never decode()'s host-logits
+// path, while sampled, penalized and logit-biased sessions must keep decode().
+struct ArgmaxModel {
+    using State = instinct::models::qwen38::ModelState;
+
+    const Model* model = nullptr;
+    mutable int argmax_calls = 0;
+    mutable int logits_calls = 0;
+    mutable bool non_finite = false;
+
+    const Config& config() const { return model->config(); }
+    State new_state() const { return model->new_state(); }
+    bool forward(const std::int32_t* tokens, int seq, State* state, float* logits,
+                 std::string* error) const {
+        return model->forward(tokens, seq, state, logits, error);
+    }
+    bool decode(std::int32_t token, State* state, float* logits,
+                std::string* error) const {
+        ++logits_calls;
+        return model->decode(token, state, logits, error);
+    }
+    bool decode_argmax(std::int32_t token, State* state, std::int32_t* id,
+                       std::string* error) const {
+        ++argmax_calls;
+        if (non_finite) {
+            *id = -1;  // the device argmax's non-finite row marker
+            return true;
+        }
+        std::vector<float> logits(static_cast<std::size_t>(config().vocab_size));
+        if (!model->decode(token, state, logits.data(), error)) return false;
+        *id = instinct::test::argmax(logits);
+        return true;
+    }
+};
+
+// The serial greedy decode tail: a greedy Session takes ModelT::decode_argmax()
+// instead of decode()'s host-logits path, and still produces the same token
+// stream. The boundaries match Sampler::greedy(): sampled, penalized and
+// logit-biased sessions keep decode(), and a non-finite row (-1) fails the
+// session instead of emitting a token.
+void check_decode_argmax_tail(const Model& model) {
+    const std::int32_t prompt[3] = {1, 2, 3};
+    std::string error;
+    const GenerateRequest greedy{prompt, 3, 4, -1,
+                                 instinct::frontend::kGreedySampling};
+    const auto reference = generate(model, greedy, &error);
+    CHECK(reference.has_value());
+
+    ArgmaxModel argmax{&model};
+    Session<ArgmaxModel> session(argmax, 4, -1,
+                                 instinct::frontend::kGreedySampling);
+    CHECK(session.prefill(prompt, 3, true, &error));
+    std::vector<std::int32_t> tokens;
+    while (!session.finished()) {
+        StepResult step;
+        CHECK(session.step(&step, &error));
+        tokens.push_back(step.token);
+    }
+    CHECK(tokens == reference->tokens);
+    CHECK(session.position() == 6);  // the final token is not decoded
+    CHECK(argmax.argmax_calls == 3);
+    CHECK(argmax.logits_calls == 0);
+
+    const auto count_for = [&](const SamplingParams& params) {
+        argmax.argmax_calls = 0;
+        argmax.logits_calls = 0;
+        Session<ArgmaxModel> host(argmax, 4, -1, params);
+        CHECK(host.prefill(prompt, 3, true, &error));
+        while (!host.finished()) {
+            StepResult step;
+            CHECK(host.step(&step, &error));
+        }
+        return std::pair<int, int>{argmax.argmax_calls, argmax.logits_calls};
+    };
+    const auto sampled = count_for(SamplingParams{0.7f, 0, 1.0f, 5});
+    CHECK(sampled == std::make_pair(0, 3));
+    SamplingParams penalized = instinct::frontend::kGreedySampling;
+    penalized.penalty_last_n = 4;
+    penalized.penalty_repeat = 2.0f;
+    CHECK(count_for(penalized) == std::make_pair(0, 3));
+    SamplingParams biased = instinct::frontend::kGreedySampling;
+    biased.logit_bias = {{0, 1.0f}};
+    CHECK(count_for(biased) == std::make_pair(0, 3));
+
+    // The non-finite marker fails the session in the same step's decode and
+    // leaves the position at the prefill (the failed decode did not advance it).
+    argmax.non_finite = true;
+    Session<ArgmaxModel> bad(argmax, 4, -1, instinct::frontend::kGreedySampling);
+    CHECK(bad.prefill(prompt, 3, true, &error));
+    StepResult step;
+    CHECK(!bad.step(&step, &error));
+    CHECK(bad.failed());
+    CHECK(bad.finished());
+    CHECK(error.find("non-finite") != std::string::npos);
+    CHECK(bad.position() == 3);
+
+    static_assert(
+        instinct::frontend::detail::has_decode_argmax<ArgmaxModel>::value);
+    static_assert(!instinct::frontend::detail::has_decode_argmax<Model>::value);
+}
+
 void check_session_failure() {
     const FailingModel model;
     const std::int32_t prompt[1] = {0};
@@ -897,6 +1000,7 @@ int main() {
         check_chunked_prefill(*model, config);
         check_penalized_decode_oracle(*model, config);
         check_session(*model);
+        check_decode_argmax_tail(*model);
         check_batched_step(*model, config);
         check_samples(*model);
         check_prefix_reuse(*model);

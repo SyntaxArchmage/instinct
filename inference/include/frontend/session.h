@@ -9,10 +9,27 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace instinct::frontend {
+namespace detail {
+// A model may expose an ids-only decode tail (the device argmax); a greedy
+// session uses it instead of downloading the logits row and sampling on the
+// host. Non-greedy sampling and models without the tail keep Session::decode's
+// host-logits path.
+template <typename M, typename = void>
+struct has_decode_argmax : std::false_type {};
+template <typename M>
+struct has_decode_argmax<
+    M, std::void_t<decltype(std::declval<const M&>().decode_argmax(
+           std::declval<std::int32_t>(),
+           std::declval<decltype(std::declval<const M&>().new_state())*>(),
+           std::declval<std::int32_t*>(), std::declval<std::string*>()))>>
+    : std::true_type {};
+}  // namespace detail
+
 inline constexpr std::uint64_t kPromptHashOffset = 14695981039346656037ull;
 inline constexpr std::uint64_t kPromptHashPrime = 1099511628211ull;
 
@@ -61,6 +78,10 @@ inline runtime::SamplerConfig sampler_config(const SamplingParams& sampling) {
 //   new_state()
 //   forward(tokens, seq, State*, logits, error)  // logits may be null
 //   decode(token, State*, logits, error)
+// and may provide decode_argmax(token, State*, id, error): a one-token decode
+// that writes the greedy argmax id instead of the host logits row. A session
+// whose sampler is Sampler::greedy() uses it in decode_pending(); every other
+// session keeps decode().
 template <typename ModelT>
 class Session {
 public:
@@ -181,6 +202,26 @@ public:
     bool decode_pending(std::string* error = nullptr) {
         if (!pending_decode_) return reject(error, "no sampled token to decode");
         try {
+            // A plain greedy session takes the model's ids-only decode tail:
+            // the next token's argmax runs on the device and only the id comes
+            // back, so no [vocab] logits row is downloaded or scanned on the
+            // host. The id is staged in prefetched_token_ for the next
+            // sample_next(); a non-finite row (-1) fails the session like the
+            // host sampler's check.
+            if constexpr (detail::has_decode_argmax<ModelT>::value) {
+                if (sampler_.greedy()) {
+                    std::int32_t id = -1;
+                    if (!model_.decode_argmax(tokens_.back(), &state_, &id, error)) {
+                        return fail_model(error, "decode failed");
+                    }
+                    if (id < 0) {
+                        return fail(error, "non-finite logits in greedy decode");
+                    }
+                    prefetched_token_ = id;
+                    commit_decoded();
+                    return true;
+                }
+            }
             if (!model_.decode(tokens_.back(), &state_, logits_.data(), error)) {
                 return fail_model(error, "decode failed");
             }
@@ -298,7 +339,8 @@ public:
     const std::vector<float>& logprobs() const { return logprobs_; }
     // Logits of the last forward()/decode(): the final prompt chunk's last-token
     // logits until step()/accept_decoded() installs the next row, then the
-    // newest token's.
+    // newest token's. A greedy session on a model with decode_argmax() skips
+    // the host logits row, so this stays at the last host-installed row.
     const std::vector<float>& logits() const { return logits_; }
     // True when `tokens` is exactly the completed prompt this session was
     // prefilled with and no token has been generated.

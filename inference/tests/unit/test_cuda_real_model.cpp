@@ -615,6 +615,8 @@ void check_real_model() {
     const std::int32_t expected_token = instinct::test::argmax(cpu_logits);
 
     const std::int32_t next = 1004;
+    auto argmax_state = device_model->new_state();
+    CHECK(device_model->clone_state(device_state, &argmax_state));
     if (!cpu_model->decode(next, &cpu_state, cpu_logits.data(), &error)) {
         throw std::runtime_error("CPU decode: " + error);
     }
@@ -631,6 +633,19 @@ void check_real_model() {
                                  0.3, 0.2);
     CHECK(device_state.length == seq + 1);
     CHECK(cpu_state.length == seq + 1);
+
+    // The greedy ids-only decode tail: the same forward as decode(), but the
+    // id is reduced on the device and only 4 bytes come back. It must equal the
+    // host argmax of the bitwise decode logits and advance the state the same.
+    {
+        const std::int32_t host_argmax = instinct::test::argmax(device_logits);
+        std::int32_t id = -1;
+        CHECK(device_model->decode_argmax(next, &argmax_state, &id, &error));
+        CHECK(argmax_state.length == device_state.length);
+        CHECK(id == host_argmax);
+        std::printf("real CUDA model decode_argmax: id=%d (host argmax=%d)\n", id,
+                    host_argmax);
+    }
 
     // MTP draft parity: both backends draft from the same h_nextn and token.
     const std::int32_t draft_input = instinct::test::argmax(cpu_logits);

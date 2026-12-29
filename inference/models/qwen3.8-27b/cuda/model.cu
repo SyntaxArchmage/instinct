@@ -5,6 +5,7 @@
 #include "qwen3.8-27b/speculative.h"
 #include "qwen3.8-27b/weights.h"
 
+#include "kernel/cuda/argmax.h"
 #include "kernel/cuda/embedding.h"
 #include "kernel/cuda/launch.cuh"
 #include "kernel/cuda/linear.h"
@@ -163,7 +164,8 @@ DeviceModelState DeviceModel::new_state() const {
 
 bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState* state,
                           float* logits, std::string* error) const {
-    if (!run(tokens, seq, state, logits != nullptr ? 1 : 0, logits, error)) {
+    if (!run(tokens, seq, state, logits != nullptr ? 1 : 0, logits, nullptr,
+             error)) {
         return false;
     }
     // The final prompt chunk (the one that requests logits) of a long prompt
@@ -189,11 +191,12 @@ bool DeviceModel::forward(const std::int32_t* tokens, int seq, DeviceModelState*
 bool DeviceModel::forward_all_logits(const std::int32_t* tokens, int seq,
                                      DeviceModelState* state, float* logits,
                                      std::string* error) const {
-    return run(tokens, seq, state, seq, logits, error);
+    return run(tokens, seq, state, seq, logits, nullptr, error);
 }
 
 bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* state,
-                      int logit_rows, float* logits, std::string* error) const {
+                      int logit_rows, float* logits, std::int32_t* id,
+                      std::string* error) const {
     if (tokens == nullptr || state == nullptr || seq <= 0) {
         return fail(error, "invalid tokens, sequence length, or state");
     }
@@ -207,8 +210,9 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
         return fail(error, "sequence exceeds context_length");
     }
     if (logit_rows < 0 || logit_rows > seq ||
-        (logit_rows > 0 && logits == nullptr) ||
-        (logit_rows > 1 && logit_rows != seq)) {
+        (logit_rows > 0 && ((logits == nullptr) == (id == nullptr))) ||
+        (logit_rows > 1 && logit_rows != seq) ||
+        (id != nullptr && logit_rows != 1)) {
         return fail(error, "invalid logit rows");
     }
     const int hidden = static_cast<int>(config_.embedding_length);
@@ -228,6 +232,7 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
         !state->tokens.reserve(token_bytes) ||
         (logit_rows > 0 &&
          !state->logits.reserve(static_cast<std::size_t>(logit_rows) * vocab_bytes)) ||
+        (id != nullptr && !state->argmax.reserve(sizeof(std::int32_t))) ||
         (logit_rows > 1 && !state->normed_all.reserve(hidden_bytes))) {
         return fail(error, "cannot reserve forward buffers");
     }
@@ -267,6 +272,14 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
         if (status != kc::Status::Ok) return fail_forward("output norm failed");
         status = lm_head(temporary, 1, static_cast<float*>(state->logits.data()));
         if (status != kc::Status::Ok) return fail_forward("lm_head failed");
+        if (id != nullptr) {
+            // The greedy ids-only tail: reduce the row on the device and keep
+            // the [vocab] logits there instead of downloading them.
+            auto* ids_dev = static_cast<std::int32_t*>(state->argmax.data());
+            status = kc::argmax_rows(
+                static_cast<const float*>(state->logits.data()), 1, vocab, ids_dev);
+            if (status != kc::Status::Ok) return fail_forward("argmax failed");
+        }
         state->last_hidden_position = state->length + seq - 1;
     } else if (logit_rows > 1) {
         float* normed = static_cast<float*>(state->normed_all.data());
@@ -291,9 +304,14 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
         state->failed = true;
         return fail(error, "CUDA execution failed");
     }
-    if (logit_rows > 0 &&
-        !state->logits.download(
-            logits, static_cast<std::size_t>(logit_rows) * vocab_bytes)) {
+    if (id != nullptr) {
+        if (!state->argmax.download(id, sizeof(std::int32_t))) {
+            state->failed = true;
+            return fail(error, "cannot download argmax");
+        }
+    } else if (logit_rows > 0 &&
+               !state->logits.download(
+                   logits, static_cast<std::size_t>(logit_rows) * vocab_bytes)) {
         state->failed = true;
         return fail(error, "cannot download logits");
     }
@@ -441,7 +459,13 @@ instinct::kernel::cuda::Status DeviceModel::lm_head(const float* normed, int row
 
 bool DeviceModel::decode(std::int32_t token, DeviceModelState* state, float* logits,
                          std::string* error) const {
-    return run(&token, 1, state, logits != nullptr ? 1 : 0, logits, error);
+    return run(&token, 1, state, logits != nullptr ? 1 : 0, logits, nullptr, error);
+}
+
+bool DeviceModel::decode_argmax(std::int32_t token, DeviceModelState* state,
+                                std::int32_t* id, std::string* error) const {
+    if (id == nullptr) return fail(error, "invalid argmax output");
+    return run(&token, 1, state, 1, nullptr, id, error);
 }
 
 bool DeviceModel::mtp_decode(std::int32_t token, DeviceModelState* state, float* logits,
