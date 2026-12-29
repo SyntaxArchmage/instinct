@@ -2742,16 +2742,19 @@ __device__ __forceinline__ void q4_row_dp4a(
 }
 
 // The GDN projection prologue at the one-token decode width: two plain Q4_0
-// matrices of different heights and the narrow F32 sigmoid/softplus pair over
-// the same activation, in one launch. The 2*narrow_out F32 row blocks ride the
+// matrices of different heights and the narrow sigmoid/softplus pair over the
+// same activation, in one launch. The 2*narrow_out narrow row blocks ride the
 // head of the grid -- they are latency-limited (96 blocks for the deployed
-// 48-row pair) and hide under the wide Q4_0 stream instead of serializing
-// ahead of it -- and each runs the same row_split_block the narrow pair entry
-// launches, with its decode loop rolled so the fused kernel fits the six-block
-// register budget. The Q4_0 row blocks follow, one row per warp of a single
-// matrix, the first matrix's blocks then the second's: every Q4_0 block then
-// owns the same number of rows and takes the same time, so the grid packs into
-// whole waves instead of a 2:1 mix of single-row and paired blocks.
+// 48-row F32 pair, 64 blocks for the 9B's 32-row Q8_0 pair) and hide under the
+// wide Q4_0 stream instead of serializing ahead of it -- and each runs the same
+// narrow row-split block the single-matrix kernel launches: row_split_block
+// for F32 (rolled decode loop) or q8_row_split_block for Q8_0, so the fused
+// kernel's outputs stay bitwise with the calls it replaces. The Q4_0 row
+// blocks follow, one row per warp of a single matrix, the first matrix's
+// blocks then the second's: every Q4_0 block then owns the same number of rows
+// and takes the same time, so the grid packs into whole waves instead of a
+// 2:1 mix of single-row and paired blocks.
+template <bool NarrowQ8>
 __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmQ4Decode)
     linear_q4_pair_narrow_pair_kernel(
         const std::uint8_t* __restrict__ wide_weight,
@@ -2774,9 +2777,14 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmQ4Decode)
             softplus ? softplus_args
                      : EpilogueArgs{Epilogue::Sigmoid, nullptr, nullptr, nullptr};
         float* narrow_y = softplus ? softplus_y : sigmoid_y;
-        row_split_block<F32Tile, 1, 1, 1>(narrow_weight, x, narrow_out, in_dim,
-                                          narrow_args, narrow_y,
-                                          block - (softplus ? narrow_out : 0), 0);
+        const int row = block - (softplus ? narrow_out : 0);
+        if constexpr (NarrowQ8) {
+            q8_row_split_block<1>(narrow_weight, x, narrow_out, in_dim,
+                                  narrow_args, narrow_y, row, 0);
+        } else {
+            row_split_block<F32Tile, 1, 1, 1>(narrow_weight, x, narrow_out, in_dim,
+                                              narrow_args, narrow_y, row, 0);
+        }
         return;
     }
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -2804,9 +2812,10 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmQ4Decode)
     chain_trigger();
 }
 
-// The grid heads with the 2*narrow_out F32 row blocks, then one block per
+// The grid heads with the 2*narrow_out narrow row blocks, then one block per
 // kWarpRowsPerBlock rows of the wide matrix, then one per row block of the
 // second matrix.
+template <bool NarrowQ8>
 void launch_q4_pair_narrow_pair(
     const void* wide_weight, const void* second_weight,
     const void* sigmoid_weight, const void* softplus_weight, const float* x,
@@ -2819,7 +2828,7 @@ void launch_q4_pair_narrow_pair(
     const int second_blocks =
         (second_out + kWarpRowsPerBlock - 1) / kWarpRowsPerBlock;
     launch_chain(true, kThreadsPerBlock,
-        linear_q4_pair_narrow_pair_kernel,
+        linear_q4_pair_narrow_pair_kernel<NarrowQ8>,
         dim3(static_cast<unsigned>(narrow_blocks + wide_blocks + second_blocks)),
         static_cast<const std::uint8_t*>(wide_weight),
         static_cast<const std::uint8_t*>(second_weight),
@@ -4104,23 +4113,37 @@ Status linear_q4_pair_narrow_pair(
     // The decode width has no plan row, so the two Q4_0 rows would run the
     // single-row dp4a tile back to back and the narrow pair its own launch.
     // One launch serves all three. The second matrix may be shorter than the
-    // first; the F32 narrow rows head the grid. Every other width, shape and
-    // type keeps the three dispatches byte for byte, which also rejects a
-    // stale handle, so the fused route only takes a live one.
+    // first; the narrow rows head the grid. The narrow leg runs the F32 row
+    // split on its lane path or the Q8_0 row split (the 9B's ssm_beta/alpha
+    // are Q8_0) under the same out_dim envelope. Every other width, shape and
+    // type keeps the dispatches byte for byte, which also rejects a stale
+    // handle, so the fused route only takes a live one.
+    const bool narrow_f32 =
+        narrow_type == kTypeF32 && row_split_lane_path<F32Tile>(narrow_out_dim);
+    const bool narrow_q8 =
+        narrow_type == kTypeQ8_0 && narrow_out_dim <= kNarrowRowMaxOutDim;
     if (seq == 1 && wide_type == kTypeQ4_0 && second_type == kTypeQ4_0 &&
-        narrow_type == kTypeF32 && second_out_dim <= wide_out_dim &&
-        row_split_lane_path<F32Tile>(narrow_out_dim) &&
+        (narrow_f32 || narrow_q8) && second_out_dim <= wide_out_dim &&
         in_dim % Q4_0Block::kSize == 0 &&
         prepared_is_live(prepared, seq, in_dim)) {
         if (prepared == nullptr && !quantize_q8_rows(x, seq, in_dim)) {
             return Status::Error;
         }
-        launch_q4_pair_narrow_pair(
-            wide_weight, second_weight, sigmoid_weight, softplus_weight, x,
-            q8_workspace.values, q8_workspace.scales, wide_out_dim,
-            second_out_dim, narrow_out_dim, in_dim,
-            {Epilogue::SoftplusAffine, nullptr, bias, scale}, wide_y, second_y,
-            sigmoid_y, softplus_y);
+        if (narrow_q8) {
+            launch_q4_pair_narrow_pair<true>(
+                wide_weight, second_weight, sigmoid_weight, softplus_weight, x,
+                q8_workspace.values, q8_workspace.scales, wide_out_dim,
+                second_out_dim, narrow_out_dim, in_dim,
+                {Epilogue::SoftplusAffine, nullptr, bias, scale}, wide_y,
+                second_y, sigmoid_y, softplus_y);
+        } else {
+            launch_q4_pair_narrow_pair<false>(
+                wide_weight, second_weight, sigmoid_weight, softplus_weight, x,
+                q8_workspace.values, q8_workspace.scales, wide_out_dim,
+                second_out_dim, narrow_out_dim, in_dim,
+                {Epilogue::SoftplusAffine, nullptr, bias, scale}, wide_y,
+                second_y, sigmoid_y, softplus_y);
+        }
         if (cudaGetLastError() != cudaSuccess) return Status::Error;
         // The fused call serves the two Q4_0 rows; keep the per-row counters
         // aligned with the two dispatches it replaces.

@@ -4312,6 +4312,290 @@ void check_mlp_fused_down_q8() {
     }
 }
 
+// The GDN prologue pair at the 9B's decode shape: two Q4_0 wide matrices and a
+// Q8_0 narrow beta/alpha pair (32x5120). The fused decode-width launch must
+// stay bitwise with the four single calls (wide, second, and the two Q8_0
+// narrow row-split dispatches) with and without a prepared handle; the guard
+// exits (non-narrow Q8_0 out_dim, stale handle, non-fused widths) must
+// reproduce the singles byte for byte.
+void check_gdn_prologue_pair_q8_narrow() {
+    using instinct::kernel::cuda::Status;
+    constexpr int kWideOut = 10240;
+    constexpr int kSecondOut = 6144;
+    constexpr int kNarrowOut = 32;  // Qwen3.5-9B n_v_heads
+    constexpr int kIn = 4096;       // Qwen3.5-9B embedding_length
+    const auto wide_weight = instinct::test::q4_0_data(
+        static_cast<std::size_t>(kWideOut) * kIn);
+    const auto second_weight = instinct::test::q4_0_data(
+        static_cast<std::size_t>(kSecondOut) * kIn, 1);
+    const auto sigmoid_weight = instinct::test::q8_0_data(
+        static_cast<std::size_t>(kNarrowOut) * kIn, 2);
+    const auto softplus_weight = instinct::test::q8_0_data(
+        static_cast<std::size_t>(kNarrowOut) * kIn, 3);
+    const auto bias = instinct::test::pattern(kNarrowOut, 3, 5, 17);
+    const auto scale = instinct::test::pattern(kNarrowOut, 7, 2, 11);
+    const auto norm = instinct::test::pattern(kIn, 5, 2, 13);
+    const auto x = instinct::test::pattern(kIn, 9, 4, 17);
+
+    instinct::test::DeviceBuffer device_wide;
+    instinct::test::DeviceBuffer device_second;
+    instinct::test::DeviceBuffer device_sigmoid;
+    instinct::test::DeviceBuffer device_softplus;
+    instinct::test::DeviceBuffer device_bias;
+    instinct::test::DeviceBuffer device_scale;
+    instinct::test::DeviceBuffer device_norm;
+    instinct::test::DeviceBuffer device_x;
+    instinct::test::DeviceBuffer device_normed;
+    instinct::test::DeviceBuffer fused_wide;
+    instinct::test::DeviceBuffer fused_second;
+    instinct::test::DeviceBuffer fused_sigmoid;
+    instinct::test::DeviceBuffer fused_softplus;
+    instinct::test::DeviceBuffer ref_wide;
+    instinct::test::DeviceBuffer ref_second;
+    instinct::test::DeviceBuffer ref_sigmoid;
+    instinct::test::DeviceBuffer ref_softplus;
+    CHECK(device_wide.allocate(wide_weight.size()));
+    CHECK(device_wide.upload(wide_weight.data(), wide_weight.size()));
+    CHECK(device_second.allocate(second_weight.size()));
+    CHECK(device_second.upload(second_weight.data(), second_weight.size()));
+    CHECK(device_sigmoid.allocate(sigmoid_weight.size()));
+    CHECK(device_sigmoid.upload(sigmoid_weight.data(), sigmoid_weight.size()));
+    CHECK(device_softplus.allocate(softplus_weight.size()));
+    CHECK(device_softplus.upload(softplus_weight.data(), softplus_weight.size()));
+    CHECK(device_bias.allocate(bias.size() * sizeof(float)));
+    CHECK(device_bias.upload(bias.data(), bias.size() * sizeof(float)));
+    CHECK(device_scale.allocate(scale.size() * sizeof(float)));
+    CHECK(device_scale.upload(scale.data(), scale.size() * sizeof(float)));
+    CHECK(device_norm.allocate(norm.size() * sizeof(float)));
+    CHECK(device_norm.upload(norm.data(), norm.size() * sizeof(float)));
+    CHECK(device_x.allocate(x.size() * sizeof(float)));
+    CHECK(device_x.upload(x.data(), x.size() * sizeof(float)));
+    CHECK(device_normed.allocate(x.size() * sizeof(float)));
+    const std::size_t wide_bytes =
+        static_cast<std::size_t>(kWideOut) * sizeof(float);
+    const std::size_t second_bytes =
+        static_cast<std::size_t>(kSecondOut) * sizeof(float);
+    const std::size_t narrow_bytes =
+        static_cast<std::size_t>(kNarrowOut) * sizeof(float);
+    CHECK(fused_wide.allocate(wide_bytes));
+    CHECK(fused_second.allocate(second_bytes));
+    CHECK(fused_sigmoid.allocate(narrow_bytes));
+    CHECK(fused_softplus.allocate(narrow_bytes));
+    CHECK(ref_wide.allocate(wide_bytes));
+    CHECK(ref_second.allocate(second_bytes));
+    CHECK(ref_sigmoid.allocate(narrow_bytes));
+    CHECK(ref_softplus.allocate(narrow_bytes));
+
+    const auto* wide_ptr = static_cast<const void*>(device_wide.data());
+    const auto* second_ptr = static_cast<const void*>(device_second.data());
+    const auto* sigmoid_ptr = static_cast<const void*>(device_sigmoid.data());
+    const auto* softplus_ptr = static_cast<const void*>(device_softplus.data());
+    const auto* bias_ptr = static_cast<const float*>(device_bias.data());
+    const auto* scale_ptr = static_cast<const float*>(device_scale.data());
+    const auto* norm_ptr = static_cast<const float*>(device_norm.data());
+    const auto* x_ptr = static_cast<const float*>(device_x.data());
+    auto* normed = static_cast<float*>(device_normed.data());
+    auto* fused_wide_ptr = static_cast<float*>(fused_wide.data());
+    auto* fused_second_ptr = static_cast<float*>(fused_second.data());
+    auto* fused_sigmoid_ptr = static_cast<float*>(fused_sigmoid.data());
+    auto* fused_softplus_ptr = static_cast<float*>(fused_softplus.data());
+    auto* ref_wide_ptr = static_cast<float*>(ref_wide.data());
+    auto* ref_second_ptr = static_cast<float*>(ref_second.data());
+    auto* ref_sigmoid_ptr = static_cast<float*>(ref_sigmoid.data());
+    auto* ref_softplus_ptr = static_cast<float*>(ref_softplus.data());
+
+    auto bitwise = [](instinct::test::DeviceBuffer& left,
+                      instinct::test::DeviceBuffer& right,
+                      std::size_t elements) {
+        std::vector<float> a(elements);
+        std::vector<float> b(elements);
+        CHECK(left.download(a.data(), elements * sizeof(float)));
+        CHECK(right.download(b.data(), elements * sizeof(float)));
+        return std::memcmp(a.data(), b.data(), elements * sizeof(float)) == 0;
+    };
+    auto compare = [&](const char* name) {
+        const bool wide_ok = bitwise(fused_wide, ref_wide, kWideOut);
+        const bool second_ok = bitwise(fused_second, ref_second, kSecondOut);
+        const bool sigmoid_ok = bitwise(fused_sigmoid, ref_sigmoid, kNarrowOut);
+        const bool softplus_ok =
+            bitwise(fused_softplus, ref_softplus, kNarrowOut);
+        std::printf("gdn prologue q8 narrow %-14s wqkv=%s z=%s beta=%s alpha=%s\n",
+                    name, wide_ok ? "bitwise" : "DIFF",
+                    second_ok ? "bitwise" : "DIFF",
+                    sigmoid_ok ? "bitwise" : "DIFF",
+                    softplus_ok ? "bitwise" : "DIFF");
+        CHECK(wide_ok);
+        CHECK(second_ok);
+        CHECK(sigmoid_ok);
+        CHECK(softplus_ok);
+    };
+    auto run_singles = [&](const float* row_x, int seq, float* wide_y,
+                           float* second_y, float* sigmoid_y, float* softplus_y,
+                           const instinct::kernel::cuda::Q4Activation* handle) {
+        CHECK(instinct::kernel::cuda::linear(
+                  wide_ptr, instinct::test::kQ4_0, row_x, seq, kWideOut, kIn,
+                  wide_y, handle) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear(
+                  second_ptr, instinct::test::kQ4_0, row_x, seq, kSecondOut, kIn,
+                  second_y, handle) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_sigmoid(
+                  sigmoid_ptr, instinct::kernel::kTypeQ8_0, row_x, seq, kNarrowOut,
+                  kIn, sigmoid_y, handle) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_softplus_affine(
+                  softplus_ptr, instinct::kernel::kTypeQ8_0, row_x, seq, kNarrowOut,
+                  kIn, bias_ptr, scale_ptr, softplus_y, handle) == Status::Ok);
+    };
+
+    // (a) The deployed decode call with the prepared activation the model
+    // passes: all four outputs bitwise with the four single calls.
+    instinct::kernel::cuda::Q4Activation handle;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, 1, kIn, 1e-5f,
+                                              normed, &handle) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+              wide_ptr, second_ptr, sigmoid_ptr, softplus_ptr,
+              instinct::test::kQ4_0, instinct::test::kQ4_0,
+              instinct::kernel::kTypeQ8_0, normed, 1, kWideOut, kSecondOut,
+              kNarrowOut, kIn, bias_ptr, scale_ptr, fused_wide_ptr,
+              fused_second_ptr, fused_sigmoid_ptr, fused_softplus_ptr,
+              &handle) == Status::Ok);
+    run_singles(normed, 1, ref_wide_ptr, ref_second_ptr, ref_sigmoid_ptr,
+                ref_softplus_ptr, &handle);
+    compare("prepared");
+
+    // (b) No prepared handle: the in-call quantization must match the singles'
+    // on-the-fly quantization too.
+    CHECK(instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+              wide_ptr, second_ptr, sigmoid_ptr, softplus_ptr,
+              instinct::test::kQ4_0, instinct::test::kQ4_0,
+              instinct::kernel::kTypeQ8_0, x_ptr, 1, kWideOut, kSecondOut,
+              kNarrowOut, kIn, bias_ptr, scale_ptr, fused_wide_ptr,
+              fused_second_ptr, fused_sigmoid_ptr, fused_softplus_ptr,
+              nullptr) == Status::Ok);
+    run_singles(x_ptr, 1, ref_wide_ptr, ref_second_ptr, ref_sigmoid_ptr,
+                ref_softplus_ptr, nullptr);
+    compare("quantized");
+
+    // (c) The narrow out_dim envelope: out_dim 64 still fuses (boundary), 128
+    // leaves the fused route and the four dispatches stay bitwise.
+    for (const int out_dim : {64, 128}) {
+        const auto w_sig = instinct::test::q8_0_data(
+            static_cast<std::size_t>(out_dim) * kIn, 4);
+        const auto w_soft = instinct::test::q8_0_data(
+            static_cast<std::size_t>(out_dim) * kIn, 5);
+        instinct::test::DeviceBuffer d_sig, d_soft, d_bias, d_scale;
+        instinct::test::DeviceBuffer f_sig, f_soft, r_sig, r_soft;
+        const auto b = instinct::test::pattern(out_dim, 3, 5, 17);
+        const auto s = instinct::test::pattern(out_dim, 7, 2, 11);
+        CHECK(d_sig.allocate(w_sig.size()));
+        CHECK(d_sig.upload(w_sig.data(), w_sig.size()));
+        CHECK(d_soft.allocate(w_soft.size()));
+        CHECK(d_soft.upload(w_soft.data(), w_soft.size()));
+        CHECK(d_bias.allocate(b.size() * sizeof(float)));
+        CHECK(d_bias.upload(b.data(), b.size() * sizeof(float)));
+        CHECK(d_scale.allocate(s.size() * sizeof(float)));
+        CHECK(d_scale.upload(s.data(), s.size() * sizeof(float)));
+        const std::size_t nb = static_cast<std::size_t>(out_dim) * sizeof(float);
+        CHECK(f_sig.allocate(nb));
+        CHECK(f_soft.allocate(nb));
+        CHECK(r_sig.allocate(nb));
+        CHECK(r_soft.allocate(nb));
+        const auto* sp = static_cast<const void*>(d_sig.data());
+        const auto* so = static_cast<const void*>(d_soft.data());
+        const auto* bp = static_cast<const float*>(d_bias.data());
+        const auto* sc = static_cast<const float*>(d_scale.data());
+        auto* fs = static_cast<float*>(f_sig.data());
+        auto* fo = static_cast<float*>(f_soft.data());
+        auto* rs = static_cast<float*>(r_sig.data());
+        auto* ro = static_cast<float*>(r_soft.data());
+        CHECK(instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+                  wide_ptr, second_ptr, sp, so,
+                  instinct::test::kQ4_0, instinct::test::kQ4_0,
+                  instinct::kernel::kTypeQ8_0, normed, 1, kWideOut, kSecondOut,
+                  out_dim, kIn, bp, sc, fused_wide_ptr, fused_second_ptr, fs, fo,
+                  &handle) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_sigmoid(
+                  sp, instinct::kernel::kTypeQ8_0, normed, 1, out_dim, kIn, rs,
+                  &handle) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_softplus_affine(
+                  so, instinct::kernel::kTypeQ8_0, normed, 1, out_dim, kIn, bp, sc,
+                  ro, &handle) == Status::Ok);
+        const bool sig_ok = bitwise(f_sig, r_sig, out_dim);
+        const bool soft_ok = bitwise(f_soft, r_soft, out_dim);
+        std::printf("gdn prologue q8 narrow out_dim=%d beta=%s alpha=%s\n", out_dim,
+                    sig_ok ? "bitwise" : "DIFF", soft_ok ? "bitwise" : "DIFF");
+        CHECK(sig_ok);
+        CHECK(soft_ok);
+    }
+
+    // (d) Widths other than 1 keep the four dispatches; the result stays
+    // bitwise with the singles at width 2 as well.
+    {
+        const auto x2 = instinct::test::pattern(
+            static_cast<std::size_t>(2) * kIn, 9, 4, 17);
+        instinct::test::DeviceBuffer d_x2, d_normed2, f_w2, f_s2, f_sig2,
+            f_soft2, r_w2, r_s2, r_sig2, r_soft2;
+        CHECK(d_x2.allocate(x2.size() * sizeof(float)));
+        CHECK(d_x2.upload(x2.data(), x2.size() * sizeof(float)));
+        CHECK(d_normed2.allocate(x2.size() * sizeof(float)));
+        const std::size_t wb = static_cast<std::size_t>(2) * kWideOut * sizeof(float);
+        const std::size_t sb =
+            static_cast<std::size_t>(2) * kSecondOut * sizeof(float);
+        const std::size_t nb =
+            static_cast<std::size_t>(2) * kNarrowOut * sizeof(float);
+        CHECK(f_w2.allocate(wb));
+        CHECK(f_s2.allocate(sb));
+        CHECK(f_sig2.allocate(nb));
+        CHECK(f_soft2.allocate(nb));
+        CHECK(r_w2.allocate(wb));
+        CHECK(r_s2.allocate(sb));
+        CHECK(r_sig2.allocate(nb));
+        CHECK(r_soft2.allocate(nb));
+        auto* n2 = static_cast<float*>(d_normed2.data());
+        instinct::kernel::cuda::Q4Activation h2;
+        CHECK(instinct::kernel::cuda::rms_norm_q4(
+                  static_cast<const float*>(d_x2.data()), norm_ptr, 2, kIn, 1e-5f,
+                  n2, &h2) == Status::Ok);
+        CHECK(instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+                  wide_ptr, second_ptr, sigmoid_ptr, softplus_ptr,
+                  instinct::test::kQ4_0, instinct::test::kQ4_0,
+                  instinct::kernel::kTypeQ8_0, n2, 2, kWideOut, kSecondOut,
+                  kNarrowOut, kIn, bias_ptr, scale_ptr,
+                  static_cast<float*>(f_w2.data()),
+                  static_cast<float*>(f_s2.data()),
+                  static_cast<float*>(f_sig2.data()),
+                  static_cast<float*>(f_soft2.data()), &h2) == Status::Ok);
+        run_singles(n2, 2, static_cast<float*>(r_w2.data()),
+                    static_cast<float*>(r_s2.data()),
+                    static_cast<float*>(r_sig2.data()),
+                    static_cast<float*>(r_soft2.data()), &h2);
+        const bool sig_ok = bitwise(f_sig2, r_sig2, 2 * kNarrowOut);
+        const bool soft_ok = bitwise(f_soft2, r_soft2, 2 * kNarrowOut);
+        std::printf("gdn prologue q8 narrow width2 beta=%s alpha=%s\n",
+                    sig_ok ? "bitwise" : "DIFF", soft_ok ? "bitwise" : "DIFF");
+        CHECK(sig_ok);
+        CHECK(soft_ok);
+    }
+
+    // (e) A stale prepared handle is rejected exactly as the singles do.
+    instinct::kernel::cuda::Q4Activation stale;
+    instinct::kernel::cuda::Q4Activation fresh;
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, 1, kIn, 1e-5f,
+                                              normed, &stale) == Status::Ok);
+    CHECK(instinct::kernel::cuda::rms_norm_q4(x_ptr, norm_ptr, 1, kIn, 1e-5f,
+                                              normed, &fresh) == Status::Ok);
+    CHECK(instinct::kernel::cuda::linear_q4_pair_narrow_pair(
+              wide_ptr, second_ptr, sigmoid_ptr, softplus_ptr,
+              instinct::test::kQ4_0, instinct::test::kQ4_0,
+              instinct::kernel::kTypeQ8_0, normed, 1, kWideOut, kSecondOut,
+              kNarrowOut, kIn, bias_ptr, scale_ptr, fused_wide_ptr,
+              fused_second_ptr, fused_sigmoid_ptr, fused_softplus_ptr,
+              &stale) == Status::Error);
+    CHECK(instinct::kernel::cuda::linear(
+              wide_ptr, instinct::test::kQ4_0, normed, 1, kWideOut, kIn,
+              ref_wide_ptr, &stale) == Status::Error);
+    std::printf("gdn prologue q8 narrow stale handle rejected as the singles do\n");
+}
+
 // The narrow Q8_0 row split (Qwen3.5-9B's ssm_beta/ssm_alpha are Q8_0, out_dim
 // 32): out_dim <= 64 runs one block per output row with eight warps splitting
 // the reduction, and out_dim above the envelope keeps the generic warp tile.
@@ -4391,5 +4675,6 @@ int main() {
         check_q4_triple();
         check_gdn_batch_bitwise();
         check_q8_row_split();
+        check_gdn_prologue_pair_q8_narrow();
     });
 }

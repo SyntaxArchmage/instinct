@@ -176,7 +176,7 @@ Status linear_softplus_affine(const void* weight, std::int32_t w_type, const flo
                               const Q4Activation* prepared = nullptr);
 
 // One decode-width launch for two plain Q4_0 projections of different out_dim
-// plus the narrow F32 sigmoid/softplus pair over one activation:
+// plus the narrow sigmoid/softplus pair over one activation:
 //   wide_y     = wide_weight * x,
 //   second_y   = second_weight * x,
 //   sigmoid_y  = sigmoid(sigmoid_weight * x),
@@ -185,18 +185,19 @@ Status linear_softplus_affine(const void* weight, std::int32_t w_type, const flo
 // blocks hide under the wide Q4_0 stream; the Q4_0 blocks follow as uniform
 // one-row-per-warp blocks, the wide matrix's row blocks then the second's. The
 // route is seq == 1 with two Q4_0 wide matrices, second_out_dim <= wide_out_dim,
-// an F32 narrow pair on the narrow lane path, a 32-aligned in_dim and a live
-// prepared handle (a null handle quantizes the row once). Every output is then
-// bitwise with the calls this replaces -- linear() twice and
-// linear_sigmoid_softplus_pair() -- and every other width, shape and type keeps
-// those three dispatches byte for byte, including their stale-handle and
-// unsupported-type errors. `prepared_f16` optionally names a caller-owned f16
-// tile of x for the two wide rows: a live tile replaces their staging pass and
-// anything else keeps the staging exactly as before. When the two wide rows
-// fuse through the CroqTile arm and the narrow pair is on its own single-launch
-// route, that entry issues the pair inside its wide-pair window (between the
-// wqkv grid and the z join) instead of after the combined store, which is a
-// schedule change only: the outputs stay bitwise with the three dispatches.
+// a narrow pair on the F32 narrow lane path or a Q8_0 pair with
+// narrow_out_dim <= 64, a 32-aligned in_dim and a live prepared handle (a null
+// handle quantizes the row once). Every output is then bitwise with the calls
+// this replaces -- linear() twice and linear_sigmoid_softplus_pair() -- and
+// every other width, shape and type keeps those three dispatches byte for
+// byte, including their stale-handle and unsupported-type errors.
+// `prepared_f16` optionally names a caller-owned f16 tile of x for the two wide
+// rows: a live tile replaces their staging pass and anything else keeps the
+// staging exactly as before. When the two wide rows fuse through the CroqTile
+// arm and the narrow pair is on its own single-launch route, that entry issues
+// the pair inside its wide-pair window (between the wqkv grid and the z join)
+// instead of after the combined store, which is a schedule change only: the
+// outputs stay bitwise with the three dispatches.
 Status linear_q4_pair_narrow_pair(
     const void* wide_weight, const void* second_weight,
     const void* sigmoid_weight, const void* softplus_weight,
