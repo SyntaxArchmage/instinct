@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <utility>
 
 namespace instinct::models::qwen38::cuda {
@@ -28,7 +29,29 @@ public:
             }
             std::fprintf(stderr, "KV reload profile: blocks=%zu copies=%zu first_ready_ms=%.6f total_ready_ms=%.6f ok=%d\n",
                          blocks_.size(), copies_, first_ms, total_ms, ok_ ? 1 : 0);
+#ifdef INSTINCT_RELOAD_TIMING
+            float first_wait_ms = -1, total_wait_ms = 0;
+            float first_copy_offset_ms = std::numeric_limits<float>::quiet_NaN();
+            int measured_layers = 0;
+            for (std::size_t layer = 0; layer < wait_begin_.size(); ++layer) {
+                if (!wait_begin_[layer] || !wait_end_[layer]) continue;
+                float elapsed = -1;
+                if (cudaEventElapsedTime(&elapsed, wait_begin_[layer], wait_end_[layer]) != cudaSuccess) continue;
+                if (first_wait_ms < 0) {
+                    first_wait_ms = elapsed;
+                    (void)cudaEventElapsedTime(&first_copy_offset_ms, wait_begin_[layer], origin_);
+                }
+                total_wait_ms += elapsed;
+                ++measured_layers;
+            }
+            std::fprintf(stderr, "KV wait profile: layers=%d first_wait_ms=%.6f total_wait_ms=%.6f first_copy_offset_ms=%.6f\n",
+                         measured_layers, first_wait_ms, total_wait_ms, first_copy_offset_ms);
+#endif
         }
+#ifdef INSTINCT_RELOAD_TIMING
+        for (auto event : wait_begin_) if (event) (void)cudaEventDestroy(event);
+        for (auto event : wait_end_) if (event) (void)cudaEventDestroy(event);
+#endif
         for (auto event : events_) if (event) (void)cudaEventDestroy(event);
         if (profile_ && origin_) (void)cudaEventDestroy(origin_);
         if (stream_) (void)cudaStreamDestroy(stream_);
@@ -36,9 +59,28 @@ public:
     }
 
     bool wait_layer(std::size_t layer) override {
+#ifdef INSTINCT_RELOAD_TIMING
+        bool record_wait = false;
+        if (!completed_ && pool_ && layer < pool_->layers.size() && pool_->has_layer(layer)) {
+            if (wait_begin_.empty()) {
+                wait_begin_.resize(pool_->layers.size(), nullptr);
+                wait_end_.resize(pool_->layers.size(), nullptr);
+            }
+            record_wait = !wait_begin_[layer];
+            if (record_wait && (cudaEventCreate(&wait_begin_[layer]) != cudaSuccess ||
+                                cudaEventCreate(&wait_end_[layer]) != cudaSuccess ||
+                                cudaEventRecord(wait_begin_[layer], nullptr) != cudaSuccess)) return ok_ = false;
+        }
+        if (!start() || layer >= events_.size()) return false;
+        if (completed_ || !events_[layer]) return true;
+        if (cudaStreamWaitEvent(nullptr, events_[layer], 0) != cudaSuccess) return ok_ = false;
+        if (record_wait && cudaEventRecord(wait_end_[layer], nullptr) != cudaSuccess) return ok_ = false;
+        return true;
+#else
         if (!start() || layer >= events_.size()) return false;
         return completed_ || !events_[layer] ||
                cudaStreamWaitEvent(nullptr, events_[layer], 0) == cudaSuccess;
+#endif
     }
 
     bool finish() override {
@@ -117,6 +159,9 @@ private:
     std::function<void()> release_;
     cudaStream_t stream_ = nullptr;
     std::vector<cudaEvent_t> events_;
+#ifdef INSTINCT_RELOAD_TIMING
+    std::vector<cudaEvent_t> wait_begin_, wait_end_;
+#endif
     std::size_t copies_ = 0;
     cudaEvent_t origin_ = nullptr;
 #ifdef INSTINCT_RELOAD_TIMING

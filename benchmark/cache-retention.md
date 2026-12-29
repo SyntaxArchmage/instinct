@@ -660,6 +660,33 @@ event、elapsed查询与打印。真实27B instrumented correctness通过，恢�
 及frontend/scheduler/harness9项通过。只保留诊断hook和负结果报告，M4固定quota runtime
 已移除；下一项需实际wait/start-offset后再实现在线estimator。
 
+## M4：实际 dependency wait calibration
+
+`INSTINCT_RELOAD_TIMING` 下新增 full-attention prewait/postwait events 与 copy-origin
+offset。prewait 在该层 lazy start() 调用之前录制；较早的 GDN layer 也可能已触发 start，
+因此只测 full-attention dependency waits，不包含更早的 CPU enqueue/fill cost。
+defaultOFF 的 wait_layer 与 member layout 保持原行为，无新增同步。
+
+仅一次 M5 同24G calibration：4×32K、32×128fresh、pool78464，generated tokens
+与保存的非wait-profile M5 reference完全一致。32records 每条覆盖16layers，finite/
+nonnegative/causality与sum restored gates通过。first wait median0.007152ms，
+total wait median0.038192ms/请求；32请求total wait1.265056ms，对应prompt time
+15930.973ms。first copy offset median−3.303648ms，说明copy origin早于第一层prewait。
+copy-stream first-ready约2.5ms与实际dependency wait不是同一量：transfer已在GDN/
+host enqueue阶段启动，在第一full-attention依赖点前大部分已就绪。
+
+因此当前128fresh workload的KV placement优化实际GPUwait空间很小；这支持把固定
+quota作为负结果保存。仍缺更早hostenqueue/fill measurement、uninstrumented layer
+deadlines与完整在线估计，不能将0.038ms称作所有transfer overhead，也不能据此给出
+免费quota。profiling events自身可能造成us级开销，不用于latency promotion。
+
+analysis一开始直接比较in-memory int setup keys与JSON str keys，误报token mismatch；
+完整raw32requests已保存。修复后的analysis从raw验证exact parity和所有gates通过，
+没有重新跑GPU。源码、binary、manifest与raw结果在`var/cache-retention/m4-wait/`。
+脚本`benchmark/harness/cache_retention_wait.py`支持`--analyze-only`与`--reference`从raw重建；真实模型
+instrumented correctness通过。下一步检查hostfill/GDNanchor成本，再推进M7/lifecycle/
+scheduling，M4在线估计仍保持OPEN。
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
