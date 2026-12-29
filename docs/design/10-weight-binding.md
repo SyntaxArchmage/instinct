@@ -72,7 +72,9 @@ block 函数之后按 layer 流式调用：bind → forward → 下一个 layer�
 
 ### 3. 主层与 MTP
 
-`block_count` 包含 MTP 层（`nextn_predict_layers`）。主层 binding：
+`block_count` 包含 MTP 层（`nextn_predict_layers`）。该 key 按 llama.cpp 的
+qwen35 loader 语义是可选的：缺失即 0（Qwen3.5-9B 的 GGUF 没有 MTP head，也不写
+这个 key）。主层 binding：
 
 ```text
 layer < block_count - nextn_predict_layers

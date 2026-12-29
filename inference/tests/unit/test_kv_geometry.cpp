@@ -6,6 +6,7 @@
 #include "qwen3.8-27b/config.h"
 #include "qwen3.8-27b/full_attention.h"
 #include "qwen3.8-27b/gdn.h"
+#include "qwen3.8-27b/weights.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -121,16 +122,24 @@ void check_real_model() {
     CHECK(config.has_value());
     const auto geometry = kv_geometry(*config, &error);
     CHECK(geometry.has_value());
-    CHECK(geometry->full_attention_layers == 16);
-    CHECK(geometry->gdn_layers == 48);
-    // The numbers design 11 records for this model; a change to either means
-    // the document or the model reader is wrong, and both are worth knowing.
-    CHECK(geometry->bytes_per_token == 128 * 1024);
-    CHECK(geometry->mtp_bytes_per_token == 8 * 1024);
-    CHECK(geometry->gdn_state_bytes / (1024 * 1024) == 151);
+    // Both the 27B (64 layers, 48 GDN) and the 9B (32 layers, 24 GDN) share
+    // the interval-4 layer split, so the counts must match the config.
+    const std::uint32_t main_layers =
+        instinct::models::qwen38::main_layer_count(*config);
+    CHECK(geometry->full_attention_layers ==
+          main_layers / config->full_attention_interval);
+    CHECK(geometry->gdn_layers ==
+          main_layers - geometry->full_attention_layers);
+    if (main_layers == 64) {
+        // The numbers design 11 records for the 27B; a change to either means
+        // the document or the model reader is wrong, and both are worth knowing.
+        CHECK(geometry->bytes_per_token == 128 * 1024);
+        CHECK(geometry->mtp_bytes_per_token == 8 * 1024);
+        CHECK(geometry->gdn_state_bytes / (1024 * 1024) == 151);
+    }
 
     // Fitting this model on an 80 GiB card: 8 sequences' fixed state comes out
-    // first, the rest is the pool. 128K tokens of KV is 16 GiB, so it fits.
+    // first, the rest is the pool. 128K tokens of KV fits for either model.
     const std::int64_t budget = 80ll * 1024 * 1024 * 1024;
     const auto split = kv_budget(*geometry, budget, 16, 8);
     CHECK(split.has_value());

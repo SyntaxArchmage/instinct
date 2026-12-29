@@ -625,9 +625,10 @@ void check_real_model() {
     std::printf("real CUDA model decode: max_abs=%.6g max_rel=%.6g\n",
                 decode_diff.first, decode_diff.second);
     // The decode step now quantizes its Q4_0 activations too, and its state was
-    // built by the dp4a prefill; measured max_abs ~0.09.
+    // built by the dp4a prefill; measured max_abs ~0.09 on the 27B and ~0.19 on
+    // the 9B (Q8_0 alpha/beta projections and a different activation scale).
     instinct::test::expect_close(device_logits, cpu_logits, "cuda real model decode",
-                                 0.15, 0.1);
+                                 0.3, 0.2);
     CHECK(device_state.length == seq + 1);
     CHECK(cpu_state.length == seq + 1);
 
@@ -635,18 +636,21 @@ void check_real_model() {
     const std::int32_t draft_input = instinct::test::argmax(cpu_logits);
     std::vector<float> cpu_mtp(vocab);
     std::vector<float> device_mtp(vocab);
-    if (!cpu_model->mtp_decode(draft_input, &cpu_state, cpu_mtp.data(), &error)) {
-        throw std::runtime_error("CPU mtp_decode: " + error);
+    if (device_model->has_draft_head()) {
+        if (!cpu_model->mtp_decode(draft_input, &cpu_state, cpu_mtp.data(), &error)) {
+            throw std::runtime_error("CPU mtp_decode: " + error);
+        }
+        if (!device_model->mtp_decode(draft_input, &device_state, device_mtp.data(),
+                                      &error)) {
+            throw std::runtime_error("device mtp_decode: " + error);
+        }
+        const auto mtp_diff = logits_diff(device_mtp, cpu_mtp);
+        std::printf("real CUDA model MTP: max_abs=%.6g max_rel=%.6g\n", mtp_diff.first,
+                    mtp_diff.second);
+        instinct::test::expect_close(device_mtp, cpu_mtp, "cuda real model MTP", 0.15,
+                                     0.1);
+        CHECK(device_state.mtp_length == 1 && cpu_state.mtp_length == 1);
     }
-    if (!device_model->mtp_decode(draft_input, &device_state, device_mtp.data(),
-                                  &error)) {
-        throw std::runtime_error("device mtp_decode: " + error);
-    }
-    const auto mtp_diff = logits_diff(device_mtp, cpu_mtp);
-    std::printf("real CUDA model MTP: max_abs=%.6g max_rel=%.6g\n", mtp_diff.first,
-                mtp_diff.second);
-    instinct::test::expect_close(device_mtp, cpu_mtp, "cuda real model MTP", 0.15, 0.1);
-    CHECK(device_state.mtp_length == 1 && cpu_state.mtp_length == 1);
 
     // Device snapshot/restore replay must be bitwise exact.
     instinct::models::qwen38::cuda::DeviceSnapshot snapshot;
@@ -664,20 +668,22 @@ void check_real_model() {
     instinct::models::qwen38::cuda::DeviceSnapshot wrong_layers;
     CHECK(!device_model->restore_state(&device_state, wrong_layers));
 
-    // The draft cache and h_nextn are part of the snapshot too.
-    instinct::models::qwen38::cuda::DeviceSnapshot mtp_snapshot;
-    CHECK(device_model->save_state(device_state, &mtp_snapshot));
-    std::vector<float> mtp_first(vocab);
-    std::vector<float> mtp_again(vocab);
-    CHECK(device_model->mtp_decode(draft_input, &device_state, mtp_first.data(),
-                                   &error));
-    CHECK(device_model->restore_state(&device_state, mtp_snapshot));
-    CHECK(device_model->mtp_decode(draft_input, &device_state, mtp_again.data(),
-                                   &error));
-    CHECK(mtp_again == mtp_first);
+    if (device_model->has_draft_head()) {
+        // The draft cache and h_nextn are part of the snapshot too.
+        instinct::models::qwen38::cuda::DeviceSnapshot mtp_snapshot;
+        CHECK(device_model->save_state(device_state, &mtp_snapshot));
+        std::vector<float> mtp_first(vocab);
+        std::vector<float> mtp_again(vocab);
+        CHECK(device_model->mtp_decode(draft_input, &device_state, mtp_first.data(),
+                                       &error));
+        CHECK(device_model->restore_state(&device_state, mtp_snapshot));
+        CHECK(device_model->mtp_decode(draft_input, &device_state, mtp_again.data(),
+                                       &error));
+        CHECK(mtp_again == mtp_first);
+    }
 
     // Greedy speculative decoding must match plain greedy on the device too.
-    {
+    if (device_model->has_draft_head()) {
         const std::int32_t spec_prompt[3] = {1000, 1001, 1002};
         constexpr int kTokens = 8;
         auto plain_state = device_model->new_state();
@@ -743,16 +749,18 @@ void check_real_model() {
         CHECK(device_model->decode(token, &clone_destination,
                                    destination_logits.data(), &error));
         CHECK(source_logits == destination_logits);
-        // mtp_decode lazily allocates its staging buffers, so a cloned state
-        // can enter speculative decoding without a prior forward.
-        instinct::models::qwen38::cuda::DeviceSnapshot clone_scratch;
-        std::vector<float> clone_spec_logits(vocab);
-        std::int32_t clone_pair[2];
-        bool clone_accepted = false;
-        CHECK(device_model->speculative_step(
-            clone_logits.data(), &clone_destination, &clone_scratch,
-            clone_spec_logits.data(), clone_pair, &clone_accepted, &error));
-        std::printf("real CUDA clone_state: speculative step ok\n");
+        if (device_model->has_draft_head()) {
+            // mtp_decode lazily allocates its staging buffers, so a cloned state
+            // can enter speculative decoding without a prior forward.
+            instinct::models::qwen38::cuda::DeviceSnapshot clone_scratch;
+            std::vector<float> clone_spec_logits(vocab);
+            std::int32_t clone_pair[2];
+            bool clone_accepted = false;
+            CHECK(device_model->speculative_step(
+                clone_logits.data(), &clone_destination, &clone_scratch,
+                clone_spec_logits.data(), clone_pair, &clone_accepted, &error));
+            std::printf("real CUDA clone_state: speculative step ok\n");
+        }
     }
 
     // Batched decode: every row must reproduce the single-sequence logits

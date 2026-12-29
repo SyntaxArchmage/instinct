@@ -170,11 +170,15 @@ int main() {
         }
 
         // Zero MTP layers is a legal checkpoint: a model without a draft head
-        // is served, just not speculatively. Only the type is checked.
+        // is served, just not speculatively. An absent key means zero (the
+        // Qwen3.5-9B GGUF omits it); a present key still needs its type.
         expect_metadata_error("qwen35.nextn_predict_layers", f32_value(1.0f),
                               "wrong type for qwen35.nextn_predict_layers");
-        expect_missing("qwen35.nextn_predict_layers",
-                       "missing qwen35.nextn_predict_layers");
+        GgufModel missing_mtp = make_model();
+        missing_mtp.metadata.erase("qwen35.nextn_predict_layers");
+        const auto absent_mtp = parse_config(missing_mtp, nullptr);
+        CHECK(absent_mtp.has_value());
+        CHECK(absent_mtp->nextn_predict_layers == 0);
         GgufModel without_mtp = make_model();
         without_mtp.metadata["qwen35.nextn_predict_layers"] = u32_value(0);
         const auto no_mtp = parse_config(without_mtp, nullptr);

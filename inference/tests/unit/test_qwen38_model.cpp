@@ -489,7 +489,7 @@ void check_real_model() {
     std::cout << "real model snapshot restore passed\n";
 
     // Greedy speculative decoding must match plain greedy over the same prompt.
-    {
+    if (model->has_draft_head()) {
         const std::int32_t spec_prompt[3] = {1000, 1001, 1002};
         const int accepted = check_speculative_step(*model, spec_prompt, 3, 8, "real");
         CHECK(accepted > 0);

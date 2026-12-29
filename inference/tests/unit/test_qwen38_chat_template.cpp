@@ -37,6 +37,10 @@ const std::string kLow =
 // Same pin as the renderer; catches a changed tokenizer.chat_template when the
 // real model is available.
 constexpr std::uint64_t kTemplateFnv1a64 = 0xc802de29cc4a52cdULL;
+// Qwen3.5-9B's GGUF template: a different revision the renderer is not
+// compiled from yet (design 22). Recognized here so the pin still fails on any
+// unknown template, while a 9B real-model run can exercise the rest.
+constexpr std::uint64_t kTemplate9bFnv1a64 = 0xec78de75eacfb478ULL;
 
 void expect_render(const std::vector<ChatMessage>& messages,
                    const ChatOptions& options, const std::string& expected,
@@ -150,10 +154,14 @@ void check_template_pin() {
         throw std::runtime_error("missing tokenizer.chat_template");
     }
     CHECK(value->type == instinct::loader::GgufType::String);
-    if (fnv1a64(value->text) != kTemplateFnv1a64) {
-        throw std::runtime_error(
-            "tokenizer.chat_template changed; recompile the renderer");
+    const std::uint64_t hash = fnv1a64(value->text);
+    if (hash == kTemplateFnv1a64) return;
+    if (hash == kTemplate9bFnv1a64) {
+        std::cout << "Qwen3.5-9B chat template recognized; renderer is still the 27B template\n";
+        return;
     }
+    throw std::runtime_error(
+        "tokenizer.chat_template changed; recompile the renderer");
 }
 }  // namespace
 

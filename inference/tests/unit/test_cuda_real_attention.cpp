@@ -147,11 +147,14 @@ void check_deep_group_decode(
                 "splits=%d group heads_per_warp=%d serial heads_per_warp=%d\n",
                 kSequences, kPast, kSplits, group_heads_per_warp,
                 serial_heads_per_warp);
-    // The deployed cell is the triple tier, and at 128 splits the serial
-    // reference reaches the same tier one sequence at a time; batch and serial
-    // still have to agree bit for bit.
-    CHECK(group_heads_per_warp == 3);
-    CHECK(serial_heads_per_warp == 3);
+    // The 27B (ratio 6) reaches the triple tier and the 9B (ratio 4) the pair
+    // tier, and at 128 splits the serial reference reaches the same tier one
+    // sequence at a time; batch and serial still have to agree bit for bit.
+    const int ratio = heads / kv_heads;
+    CHECK(ratio == 6 || ratio == 4);
+    const int expected_heads_per_warp = ratio == 6 ? 3 : 2;
+    CHECK(group_heads_per_warp == expected_heads_per_warp);
+    CHECK(serial_heads_per_warp == expected_heads_per_warp);
 
     std::vector<float> group_out(out_values);
     std::vector<float> serial_out(out_values);

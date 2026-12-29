@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -22,11 +23,15 @@
 namespace {
 void check_tensor(const instinct::loader::GgufModel& gguf,
                   const instinct::loader::MappedFile& file, const char* name,
-                  std::int32_t type) {
+                  std::initializer_list<std::int32_t> allowed_types) {
     const auto* tensor = gguf.find_tensor(name);
     CHECK(tensor != nullptr);
     CHECK(tensor->n_dims == 2);
-    CHECK(tensor->type == type);
+    bool type_ok = false;
+    for (const std::int32_t type : allowed_types) {
+        type_ok = type_ok || tensor->type == type;
+    }
+    CHECK(type_ok);
     const int in_dim = static_cast<int>(tensor->ne[0]);
     const int out_dim = static_cast<int>(tensor->ne[1]);
     const auto view = instinct::loader::tensor_data(gguf, *tensor, file);
@@ -151,11 +156,14 @@ void check_real_matrix() {
     if (!gguf) throw std::runtime_error("parse_gguf: " + gguf_error.message);
     instinct::loader::MappedFile file{std::filesystem::path(path)};
     check_embedding(*gguf, file);
-    check_tensor(*gguf, file, "output.weight", instinct::kernel::kTypeQ6_K);
-    check_tensor(*gguf, file, "blk.0.ssm_out.weight", instinct::kernel::kTypeQ5_K);
-    check_tensor(*gguf, file, "blk.0.ffn_down.weight", instinct::kernel::kTypeQ4_1);
-    check_tensor(*gguf, file, "blk.0.ffn_gate.weight", instinct::kernel::kTypeQ4_0);
-    check_tensor(*gguf, file, "blk.0.ssm_alpha.weight", instinct::kernel::kTypeF32);
+    check_tensor(*gguf, file, "output.weight", {instinct::kernel::kTypeQ6_K});
+    check_tensor(*gguf, file, "blk.0.ssm_out.weight", {instinct::kernel::kTypeQ5_K});
+    check_tensor(*gguf, file, "blk.0.ffn_down.weight", {instinct::kernel::kTypeQ4_1});
+    check_tensor(*gguf, file, "blk.0.ffn_gate.weight", {instinct::kernel::kTypeQ4_0});
+    // The narrow alpha/beta projection is f32 in the 27B and q8_0 in the 9B;
+    // either way the CUDA linear must agree with the CPU reference.
+    check_tensor(*gguf, file, "blk.0.ssm_alpha.weight",
+                 {instinct::kernel::kTypeF32, instinct::kernel::kTypeQ8_0});
 }
 }  // namespace
 
