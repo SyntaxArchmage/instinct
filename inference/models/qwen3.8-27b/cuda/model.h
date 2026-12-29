@@ -83,10 +83,20 @@ struct HostKvBlock {
     }
 };
 
+#ifdef INSTINCT_PROACTIVE_BACKUP
+struct HostKvAppendExtent {
+    std::shared_ptr<runtime::cuda::PinnedBuffer> buffer;
+    int used = 0;
+};
+#endif
+
 struct DeviceHostImage {
     std::vector<DeviceHostLayer> layers;
     // Paged KV by logical block; the layers' k and v are then empty.
     std::vector<std::shared_ptr<const HostKvBlock>> blocks;
+#ifdef INSTINCT_PROACTIVE_BACKUP
+    std::shared_ptr<HostKvAppendExtent> append_extent;
+#endif
     DeviceHostLayer mtp;
     runtime::cuda::PinnedBuffer hidden;
     int length = 0;
@@ -122,6 +132,9 @@ struct DevicePagedState {
     // per-block host<->device transfers during offload/reload.
     std::vector<int> blocks;
     DevicePagedAttentionWorkspace attention_workspace;
+#ifdef INSTINCT_PROACTIVE_BACKUP
+    std::shared_ptr<HostKvAppendExtent> append_extent;
+#endif
 #ifdef INSTINCT_LAYER_RELOAD
     std::shared_ptr<DevicePagedReload> reload;
 #endif

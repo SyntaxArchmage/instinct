@@ -164,6 +164,9 @@ private:
     void release_ids(const std::vector<int>& ids) const;
     void release_state_blocks(PagedState* state) const;
     bool prepare_state(PagedState* state, int tokens) const;
+#ifdef INSTINCT_PROACTIVE_BACKUP
+    bool backup_full_blocks(PagedState* state, std::string* error) const;
+#endif
     bool prepare_batch(State* const* states, int batch,
                        DeviceModelState** devices, std::string* error) const;
     bool fresh_destination(State* destination) const;
@@ -369,6 +372,46 @@ inline bool PagedDeviceModel::prepare_state(PagedState* state, int tokens) const
     return true;
 }
 
+#ifdef INSTINCT_PROACTIVE_BACKUP
+inline bool PagedDeviceModel::backup_full_blocks(PagedState* state, std::string* error) const {
+    constexpr int extent_blocks = 32;
+    if (!state->device.paged) return true;
+    auto& paged = *state->device.paged;
+    std::vector<std::pair<int, std::shared_ptr<const HostKvBlock>>> copied;
+    bool ok = true;
+    for (int index = 0; index < manager_.full_blocks(state->device.length); ++index) {
+        const int id = paged.blocks[static_cast<std::size_t>(index)];
+        if (mirror_[static_cast<std::size_t>(id)]) continue;
+        if (!paged.append_extent || paged.append_extent->used == extent_blocks) {
+            auto extent = std::make_shared<runtime::cuda::PinnedBuffer>();
+            if (!extent->allocate(extent_blocks * pool_.block_bytes())) {
+                std::fprintf(stderr, "proactive KV backup: pinned allocation failed\n");
+                break;
+            }
+            paged.append_extent = std::make_shared<HostKvAppendExtent>();
+            paged.append_extent->buffer = std::move(extent);
+        }
+        auto block = std::make_shared<HostKvBlock>();
+        block->extent = paged.append_extent->buffer;
+        block->extent_blocks = extent_blocks;
+        block->extent_index = paged.append_extent->used++;
+        block->slab_bytes = pool_.block_slab_bytes();
+        copied.emplace_back(id, block);
+        if (!pool_.copy_extent(id, 1, block->extent->data(), extent_blocks, block->extent_index, true)) {
+            ok = false;
+            break;
+        }
+    }
+    if (copied.empty()) return true;
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess || !ok) {
+        state->device.failed = true;
+        return detail::fail(error, "paged KV backup failed");
+    }
+    for (auto& [id, block] : copied) set_mirror(id, std::move(block));
+    return true;
+}
+#endif
+
 inline bool PagedDeviceModel::prepare_batch(State* const* states, int batch,
                                             DeviceModelState** devices,
                                             std::string* error) const {
@@ -418,7 +461,12 @@ inline bool PagedDeviceModel::forward(const std::int32_t* tokens, int seq,
     if (!prepare_state(state, device->length + seq)) {
         return detail::fail(error, "paged KV pool exhausted");
     }
-    return model_.forward(tokens, seq, device, logits, error);
+    if (!model_.forward(tokens, seq, device, logits, error)) return false;
+#ifdef INSTINCT_PROACTIVE_BACKUP
+    return backup_full_blocks(state, error);
+#else
+    return true;
+#endif
 }
 
 inline bool PagedDeviceModel::decode(std::int32_t token, State* state,
@@ -428,7 +476,12 @@ inline bool PagedDeviceModel::decode(std::int32_t token, State* state,
     if (!prepare_state(state, device->length + 1)) {
         return detail::fail(error, "paged KV pool exhausted");
     }
-    return model_.decode(token, device, logits, error);
+    if (!model_.decode(token, device, logits, error)) return false;
+#ifdef INSTINCT_PROACTIVE_BACKUP
+    return backup_full_blocks(state, error);
+#else
+    return true;
+#endif
 }
 
 inline bool PagedDeviceModel::decode_batch(const std::int32_t* tokens,
@@ -550,6 +603,11 @@ inline bool PagedDeviceModel::clone_state(const State& source,
         destination->device.paged->reload = source.device.paged->reload;
     }
 #endif
+#ifdef INSTINCT_PROACTIVE_BACKUP
+    if (source.device.paged && destination->device.paged) {
+        destination->device.paged->append_extent = source.device.paged->append_extent;
+    }
+#endif
     return true;
 }
 
@@ -623,6 +681,9 @@ inline bool PagedDeviceModel::offload_state(const State& source,
     // Also on failure: enqueued copies must land before their buffers go.
     if (cudaStreamSynchronize(nullptr) != cudaSuccess || !ok) return false;
     for (auto& [id, block] : copied) set_mirror(id, std::move(block));
+#ifdef INSTINCT_PROACTIVE_BACKUP
+    if (source.device.paged) parked.append_extent = source.device.paged->append_extent;
+#endif
     *image = std::move(parked);
     return true;
 }
@@ -745,6 +806,9 @@ inline bool PagedDeviceModel::reload_state(const HostImage& image,
         reset_destination(destination);
         return false;
     }
+#ifdef INSTINCT_PROACTIVE_BACKUP
+    if (destination->device.paged) destination->device.paged->append_extent = image.append_extent;
+#endif
     return true;
 }
 }  // namespace instinct::models::qwen38::cuda

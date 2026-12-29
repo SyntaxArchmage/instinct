@@ -289,6 +289,60 @@ job 的 model pointer 沿用既有 owner 生命周期，不允许 move live mode
 未新增通用 transfer abstraction。ON 的 byte/real-model tests 和 10 个 CPU tests
 通过；OFF server 编译通过，OFF layer reload test 按设计 skip。
 
+## M1a：full-block 提前备份
+
+新增默认 OFF 的 `INSTINCT_PROACTIVE_BACKUP`，要求 host extents ON。
+串行 forward/decode 后将新写满的 blocks 同步备份到 32-slot layer-major extent；
+partial blocks 保持原 offload fallback。append cursor 由 clone 与 HostImage 共享，
+贯穿 offload/reload；每个 slot 只追加一次，不覆写旧 fork 的 host views。
+这是 bounded extent 原型，尚非每枝一个完整连续段；batch/speculative 路径仍用
+原 offload，async backup 尚未实现。实验使用 host tier，单线程 model owner 约束
+沿用既有 BlockManager。
+
+两版失败实现均已舍弃，保留 source snapshots、binaries 与原始数据：
+
+| 版本 | TTFT median 变化 | 32 次 warm wall 变化 | 原因 / 下一步 |
+|---|---|---|---|
+| 每 state 独立 cursor | +40.83% | +5.37% | clone 每次只写 1 slot 却申请 32 slots |
+| clone 共享 cursor | +34.02% | +16.36% | offload/reload 丢失 cursor，pressure 下仍重新分配 |
+
+第三版把 cursor 放进 HostImage，保持相同 24G、GPU 1、pool 78,464 tokens、
+4×32K task、32 次 128-token suffix、8-token output。baseline/candidate 都开
+host extents 和 layer reload，只有 proactive backup flag 不同。
+
+| 指标 | baseline | candidate | 变化 |
+|---|---|---|---|
+| TTFT median | 651.507 ms | 621.010 ms | −4.68% |
+| 请求 wall median | 728.767 ms | 698.266 ms | −4.19% |
+| 32 次 warm wall | 25.857 s | 23.948 s | −7.39% |
+| 前 4 次 warm wall | 5.199 s | 3.503 s | −32.63% |
+| 后 28 次 warm wall | 20.658 s | 20.445 s | −1.03% |
+| 含 load/cold setup elapsed | 163.648 s | 164.075 s | +0.26% |
+| max RSS | 31,152,196 KiB | 31,952,816 KiB | +0.764 GiB |
+
+两边均 64 demotions、32 promotions，pool 相同，全部 greedy tokens 一致，
+cache_n/prompt_n assertions 通过，guard 无外来 process。
+candidate 四次 cold setup 为 34.176 / 34.284 / 34.296 / 34.223 s。
+demote_ms 从 9,983.5 降到 4,288.8，promote_ms 从 7,440.9 降到 4,195.9；
+提前 backup 不在这些累计区间内，不能把该降幅当纯 D2H/H2D 加速。
+收益主要来自首次切换，完整 elapsed 仍略增加；仅一组有效 matched A/B，
+TTFT median 的稳定性未独立确认。保留默认 OFF 原型，继续验证 async backup 与
+完整每枝 layout，不作为 main promotion 或吞吐提升结论。
+
+最终原始结果：`var/cache-retention/proactive-backup-24g/host-cursor/ab.json`。
+前两版在父目录和 `shared-cursor/`，不计入有效候选。
+append cursor 与 buffer 合为一个共享对象，extent 大小使用单个常量，失败处理集中
+在 backup helper。`/simplify` 最终审查未发现 correctness 问题；保留两处串行入口的
+短 compile guards 与 clone 的两个独立 flag guards，直接隔离默认 OFF 的 feature。
+保留同步 backup 与
+原 offload copy 循环，便于逐机制对照；每步扫描现有 mirrors，尚未优化游标扫描。
+PinnedBuffer allocation 失败打印日志后回落原 offload；CUDA copy/sync 错误会标记
+state failed，避免重试已经推进的 state。失败 copy 消耗的 slot 不复用，避免
+未完成写入覆盖新 view，不是无限增长的泄漏。host budget 使用真实 live_bytes，
+仍包含 extent 的未用 slots；active cursor 的当前 extent 不能单靠 trim mirrors
+释放，这一开销已计入 RSS。ON 的 byte/real-model tests（含两个 fork 及
+offload/reload 后追加）通过，默认 OFF server 编译通过。
+
 ## 复现
 
 在该 worktree 根目录：
@@ -332,7 +386,7 @@ CUDA_VISIBLE_DEVICES=0 python3 -I /home/albert/workspace/instinct-paper/scripts/
 
 ## OPEN
 
-- M1 的每枝 append-only 连续段与写满 block 提前备份仍未实现；目前只是 bounded extents。
+- M1a 已有 full-block 提前备份，M1 的完整每枝 append-only 连续段及 async backup 仍未实现。
 - M3 已有 layer reload prototype，首次切换退化尚需定位；仍缺真实分布与在线 deadline，不能确定 `x*`。
 - M4/M5/M7 只做了 CPU policy proxy，未接入 server 水位树、在线概率或免费枝尾放置。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
