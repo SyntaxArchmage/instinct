@@ -528,16 +528,34 @@ void check_exact_allocation_metadata() {
     CHECK(cache.exact_allocation_blocks(a.data(), 3).empty());
     auto longer = a; longer.push_back(15);
     CHECK(cache.exact_allocation_blocks(longer.data(), 5).empty());
+    CHECK(cache.prefix_allocation_blocks(longer.data(), 5, 1) == std::vector<int>(a.begin(), a.end()));
+    CHECK(cache.prefix_allocation_blocks(longer.data(), 5, 2) == std::vector<int>({1, 2}));
+    CHECK(cache.prefix_allocation_blocks(longer.data(), 5, 0).empty());
     put(cache, c);
     CHECK(cache.find(a.data(), 4, false) == nullptr);  // peek did not refresh LRU
     PrefillCache<BlockModel> stale_logits(1000, 2);
     put(stale_logits, a, false);
     CHECK(stale_logits.exact_allocation_blocks(a.data(), 4).empty());
+    CHECK(stale_logits.prefix_allocation_blocks(a.data(), 4, 1).empty());
+    CHECK(stale_logits.prefix_allocation_blocks(longer.data(), 5, 1) == std::vector<int>(a.begin(), a.end()));
+    PrefillCache<BlockModel> deeper(1000, 4);
+    put(deeper, a);
+    auto donor = longer; donor.push_back(20);
+    auto query = longer; query.push_back(16);
+    put(deeper, donor);
+    CHECK(deeper.prefix_match_len(query.data(), 6) == 4);
+    CHECK(deeper.shared_prefix_len(query.data(), 6) == 5);
+    CHECK(deeper.prefix_allocation_blocks(query.data(), 6, 1).empty());
+    deeper.set_shared_prefix_snapshot(false);
+    CHECK(deeper.prefix_allocation_blocks(query.data(), 6, 1) == std::vector<int>(a.begin(), a.end()));
+    deeper.set_approx_mismatches(1);
+    CHECK(deeper.prefix_allocation_blocks(query.data(), 6, 1).empty());
     PrefillCache<BlockModel> parked(1000, 1);
     parked.set_host_budget(1000);
     put(parked, a); put(parked, b);
     const int reloads = model.reloads;
     CHECK(parked.exact_allocation_blocks(a.data(), 4).empty());
+    CHECK(parked.prefix_allocation_blocks(longer.data(), 5, 1).empty());
     CHECK(model.reloads == reloads);  // no promotion during the gate
     FakeModel nonpaged;
     CHECK(prefilled(nonpaged, a).allocation_blocks().empty());

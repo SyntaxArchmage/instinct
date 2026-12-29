@@ -1105,6 +1105,55 @@ build、CPU5项、既有harness10项及原始measurement/manifest/logs保留在
 无callable slash-command接口，人工fallback未冒称调用了`/simplify`。
 
 
+
+## M10：fresh-prefix physical sharing 的 admission
+
+新增 default OFF `INSTINCT_KV_ADMISSION_PREFIX`，依赖 `INSTINCT_KV_ADMISSION_SHARED`。
+在 admission 前只读取 `find()` 将实际采用的最长 stored prefix 的 physical block IDs；
+对 approximate mode、parked source、exact stale logits，以及将由更深 shared snapshot
+替换的 source 保持保守。较短 prefix 的 stale logits 不影响 fresh tokens 的计算。
+只 credit source 的完整 blocks，partial tail/COW 和未来分配仍完整预留；不 promote、
+刷新 LRU、clone 或改 refcounts。PREFIX OFF 保留既有 exact metadata 路径。
+
+沿用一个24G pressure点：H800 GPU1、cap24564MiB、pool576blocks/73728tokens、
+block128、reserve3584MiB；四条32K task共享16K、各private16K。三条并发请求，
+每条8output，连续五次各append128fresh。prompt长度32896..33408来自自然append，
+不做capacity/context sweep。两侧residency、touch、pageable和SHARED admission ON，
+仅PREFIX OFF/ON；pending_dedup OFF。cache entries两侧均32，容纳append历史，
+此前exact实验为12；不是entry-count sweep。serial reference在每个measured wave
+之后运行，避免提前把fresh prompt变成exact cache hit。
+
+| 五-wave metric | OFF→ON | reverse order |
+|---|---|---|
+| mean makespan | 1738.321→1655.821ms（−4.75%） | 1756.011→1679.282ms（−4.37%） |
+| median makespan | 1653.505→1579.147ms（−4.50%） | 1660.659→1583.528ms（−4.64%） |
+| mean request wall | 1331.765→1647.683ms（+23.72%） | 1350.025→1669.789ms（+23.69%） |
+| median request wall | 1130.689→1574.063ms（+39.21%） | 1205.467→1574.616ms（+30.62%） |
+| mean predicted_ms | 104.694→136.776ms（+30.64%） | 121.189→157.184ms（+29.70%） |
+| capacity waits | 5→0 | 5→0 |
+
+所有wave含首轮与outlier均保留。正序wall OFF为2039.564/1648.574/1644.117/
+1653.505/1705.844ms，ON为1966.302/1585.929/1569.270/1579.147/1578.456ms；
+反序OFF为2046.868/1639.023/1776.072/1660.659/1657.436ms，ON为1972.618/
+1565.173/1566.917/1708.174/1583.528ms。较早完成的请求原本可先decode；candidate
+接纳三条后仍逐条prefill，再共同decode，导致这些请求延迟增加。mean prompt_ms
+约−0.91%/−0.38%，没有prefill compute加速证据。响应timings的queue_ms不包含
+executor内等待其它prefill的时间，不能由queue下降推断TTFT改善；未测streamed TTFT。
+
+每轮每侧34completed、0failed/cancelled/active/queue_depth。每条measured请求的
+cache_n=32768+iteration×128、prompt_n=128；post-wave reference全prompt cache hit、
+prompt_n0、tokens逐条一致，cross-binary tokens也一致。保留为default OFF的吞吐
+prototype：相同工作量的makespan方向稳定，但平均请求延迟明显退化，不能作为
+通用latency优化或standard suite promotion。parked source、其它cache modes、FIFO
+公平性和更长decode correctness仍OPEN；沿用此前128output parity failure的限制。
+
+CPU claims/residency/boundary/frontend共5项通过。原始measurement、两轮raw、
+source.patch、冻结binary与manifests、全部样本analysis在`var/cache-retention/m10-prefix/`。
+测量binary来自dirty eee5a2c的同一source，仅PREFIX flag不同；不声称clean standard gate。
+commit前已人工检查working diff的简化与安全前提，记录在simplify-review.md；当前工具
+没有callable `/simplify`接口，此为manual fallback，未冒称执行slash command。
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
@@ -1116,4 +1165,4 @@ build、CPU5项、既有harness10项及原始measurement/manifest/logs保留在
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
 - 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。
-- M10 已保留单个24G capacity queue和exact/unparked物理共享credit；fair shared workload重复两轮median约−33%，n2 control通过。parked/fresh suffix、其它cache modes、pending_dedup/FIFO与更长decode correctness仍待完成。
+- M10 已保留单个24G capacity queue和exact/unparked物理共享credit；fair shared workload重复两轮median约−33%，n2 control通过。fresh-prefix已验证makespan约−4%但mean request约+24%；parked、其它cache modes、pending_dedup/FIFO与更长decode correctness仍待完成。

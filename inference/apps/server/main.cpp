@@ -1691,7 +1691,12 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         }
 #ifdef INSTINCT_KV_ADMISSION_SHARED
         return std::make_pair(claims.used(), claims.need(kv_need(query),
+#ifdef INSTINCT_KV_ADMISSION_PREFIX
+            cache.prefix_allocation_blocks(query.tokens.data(), static_cast<int>(query.tokens.size()),
+                                           device_block_tokens)));
+#else
             cache.exact_allocation_blocks(query.tokens.data(), static_cast<int>(query.tokens.size()))));
+#endif
 #else
         return std::make_pair(claims.used(), claims.need(kv_need(query), {}));
 #endif

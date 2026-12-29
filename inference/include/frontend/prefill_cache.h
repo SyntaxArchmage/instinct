@@ -126,6 +126,27 @@ public:
         return found->second->session.allocation_blocks();
     }
 
+    // Credit only a source find() will actually adopt. A deeper shared snapshot
+    // or approximate alias may choose different physical blocks after the gate.
+    std::vector<int> prefix_allocation_blocks(const std::int32_t* prompt, int prompt_len,
+                                              int block_tokens) const {
+        if (prompt_len <= 0 || block_tokens <= 0 || approx_mismatches_ > 0 ||
+            !eligible(static_cast<std::size_t>(prompt_len))) return {};
+        const auto found = index_.find(trie_.longest_prefix(
+            prompt, static_cast<std::size_t>(prompt_len), true));
+        if (found == index_.end() || found->second->image) return {};
+        const auto& entry = *found->second;
+        const int prefix_len = static_cast<int>(entry.prompt.size());
+        if ((prefix_len == prompt_len && !entry.exact_ok) ||
+            (prefix_len < prompt_len && shared_prefix_snapshot_ &&
+             shared_prefix_len(prompt, prompt_len) > prefix_len)) return {};
+        auto physical = entry.session.allocation_blocks();
+        // The partial source tail is copied during clone; it is never shared.
+        physical.resize(std::min(physical.size(),
+            entry.prompt.size() / static_cast<std::size_t>(block_tokens)));
+        return physical;
+    }
+
     // Approximate reuse: the longest resident entry, shorter than `prompt` and
     // longer than any exact prefix of it, that differs from `prompt`'s leading
     // tokens in at most `mismatches` places. Null when there is none. The
