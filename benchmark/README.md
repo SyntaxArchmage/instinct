@@ -26,6 +26,7 @@
 | `harness/kv_cache_bench.py` | paged KV exact-hit clone / suffix hit / cold prefill / cold decode A/B，写 `benchmark/readout/kv-cache.csv` 并重写 `README.md` 的 `kv-cache-readout` 表 |
 | `harness/cache_retention*.py` | E3 ancestor-closed policy replay、原始时间线 fixture 与 idle GPU 搬运/prefill 校准；实验口径与结果见 [cache-retention.md](cache-retention.md) |
 | `harness/cache_retention_24g.py` | 24G cap 下单个固定 pressure point，main 与 host extent 的真实 engine A/B，检查输出一致性和 host promotions |
+| `harness/cache_retention_warm_suffix.py` | E1：24G cap、32K prefix + 1K fresh suffix，resident 与四 task pressure 的新增计算/取回时延校准 |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
 | `results/` | 输出，gitignored |
 

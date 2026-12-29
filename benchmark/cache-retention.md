@@ -196,6 +196,48 @@ main 原有的 `frontend.prefill_cache` demote/promote 与 persistence tests 也
   offload/reload。partial/shared reload 的完整 real-model suite 本次未跑。
   #14 保留现有 CMake option 风格：无 CUDA 时不构建该 backend，选项无运行效果。
 
+## E1：真实 warm suffix（2026-12-30）
+
+在连续 idle 120 s 后使用 GPU 1（H800 PCIe），24G cap 下实际空闲 24,562 MiB，
+pool 为 613 blocks / 78,464 tokens。固定 32K prefix + 1K fresh suffix、8-token
+greedy 输出、chunk=128、concurrency=1，使用现有 host extents。
+先测同一个 resident prefix 的两次 exact hit 与八次不同 fresh suffix，再冷填充
+另外三个 task，轮流访问四个 task 八次。cache/host budget 都为 1,048,576 tokens、
+64 entries，以避免 entry 容量误淘汰前缀；真实 GPU pool pressure 保持不变。
+
+| 指标 median | resident | 四 task pressure |
+|---|---:|---:|
+| prompt_ms | 3,748.670 ms | 3,956.126 ms |
+| TTFT | 3,767.661 ms | 3,975.994 ms |
+| 8-token 请求 wall | 3,844.820 ms | 4,053.459 ms |
+
+resident exact clone 的 prompt_ms median 为 2.456 ms，扣除后估计 `T_new=3,746.214 ms`。
+整个运行发生 8 次 promotion、24 次 demotion；resident 阶段最大 KV 工作集不超过
+41,024 tokens，小于 pool，四次 cold setup 均无 cache hit，因此将 promotion 归于
+pressure 阶段。当前 server 只打印最终累计计数，未逐请求测量 promotion。
+promotion 累计
+3,955.3 ms、demotion 累计 7,609.7 ms。pressure 前两次 prompt_ms 为 5,222.139 /
+4,834.534 ms；未逐请求拆分其额外代价，原因尚未确定。
+全部请求 cache_n/prompt_n 与预期一致。
+GPU guard 未发现外来 process，server 与 cap 已释放。脚本最初超出 CLI cache budget
+上限，尚未加载模型即退出；失败日志保留于 `launch-failed/`，不计入结果。
+
+这不是 M3 的性能证明。resident/pressure 使用不同 fresh suffix，约 208 ms 的
+median TTFT 差包含 clone、offload、allocation、reload 等影响，不是纯 H2D。
+pressure prompt_ms mean 约 4,234 ms，比 resident median 高约 485 ms；mean 与 median
+的差来自前两次慢请求。累计 promote_ms / 8 约 494 ms，同样不能当作纯 H2D。
+`T_new` 是完整 1K suffix 的估计；旧 KV 必须在第一个 128-token chunk 访问对应层
+之前就绪，不能用完整 `T_new` 直接宣称 `x*` 已验证。
+下一步 prototype 要用逐层 event 验证依赖与 overlap，检查 allocation 是否串行化。
+为了让隐藏的搬运占比可观察，可固定使用一个 128-token suffix 的 pressure point，
+保持相同 24G cap 与 32K prefix，不展开容量/context sweep。
+
+原始数据、逐请求 timings、输出和日志：`var/cache-retention/warm-suffix-24g/`。
+运行脚本为 `harness/cache_retention_warm_suffix.py`，通过原有 `vram_cap.py` 包裹。
+Owner `traj.jsonl` 只有时间/长度/cached counts，不能据此完成 E2/E5 的 prefix topology
+或 shared-length 验证。现有 FreeInference sample 有 24,392 nodes、33 forks、24 sessions，
+最大深度 116,544 tokens；这是 proxy sample，不是 Owner 的结构证据。
+
 ## 复现
 
 在该 worktree 根目录：
@@ -240,7 +282,7 @@ CUDA_VISIBLE_DEVICES=0 python3 -I /home/albert/workspace/instinct-paper/scripts/
 ## OPEN
 
 - M1 的每枝 append-only 连续段与写满 block 提前备份仍未实现；目前只是 bounded extents。
-- M3 的层间 overlap 未实现；E1 尚缺真实 warm suffix 的 `T_new` 分布，不能确定 `x*`。
+- M3 的层间 overlap 未实现；E1 已测一个 warm suffix 点，尚缺逐层 deadline 和真实分布，不能确定 `x*`。
 - M4/M5/M7 只做了 CPU policy proxy，未接入 server 水位树、在线概率或免费枝尾放置。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？

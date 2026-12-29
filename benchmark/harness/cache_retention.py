@@ -283,6 +283,7 @@ def source_identity():
         "benchmark/harness/cache_retention.py", "benchmark/harness/cache_retention_gpu.py",
         "benchmark/harness/test_cache_retention.py", "benchmark/harness/cache_retention_fixture.py",
         "benchmark/harness/cache_retention_24g.py",
+        "benchmark/harness/cache_retention_warm_suffix.py",
         "inference/tests/unit/probe_cuda_retention.cpp",
         "inference/tests/unit/test_cuda_host_extents.cpp",
         "inference/models/qwen3.8-27b/cuda/model.h",
