@@ -105,6 +105,12 @@ struct DeviceMtpWeights {
 };
 
 
+struct DevicePagedReload {
+    virtual ~DevicePagedReload() = default;
+    virtual bool wait_layer(std::size_t layer) = 0;
+    virtual bool finish() = 0;
+};
+
 // Optional paged-attention binding for the main full-attention layers. The
 // shared pool is non-owning (the caller keeps it alive); block_table is this
 // sequence's logical->physical block ids on device. The MTP draft cache stays
@@ -116,6 +122,9 @@ struct DevicePagedState {
     // per-block host<->device transfers during offload/reload.
     std::vector<int> blocks;
     DevicePagedAttentionWorkspace attention_workspace;
+#ifdef INSTINCT_LAYER_RELOAD
+    std::shared_ptr<DevicePagedReload> reload;
+#endif
 
     const int* table() const {
         return static_cast<const int*>(block_table.data());

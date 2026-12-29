@@ -1,5 +1,6 @@
 #include "qwen3.8-27b/cuda/model.h"
 #include "qwen3.8-27b/cuda/paged_kv.h"
+#include "qwen3.8-27b/cuda/paged_reload.h"
 #include "cuda_fixture.h"
 
 #include <cstring>
@@ -73,5 +74,41 @@ int main() {
         CHECK(pool.copy_block(7, downloaded.data(), true));
         CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
         CHECK(std::memcmp(downloaded.data(), restored.blocks[1]->rows.data(), pool.block_bytes()) == 0);
+
+        bool released = false;
+        {
+            LayerHostReload reload(&pool, image.blocks, {0, 1, 2}, [&] { released = true; });
+            CHECK(reload.wait_layer(0));
+            CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
+            CHECK(pool.copy_block(0, downloaded.data(), true));
+            CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
+            CHECK(std::memcmp(downloaded.data(), legacy.blocks[0]->rows.data(), 2 * slab_bytes) == 0);
+            CHECK(reload.finish());
+            CHECK(reload.copies() == 4);
+            for (int index = 0; index < 3; ++index) {
+                CHECK(pool.copy_block(index, downloaded.data(), true));
+                CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
+                CHECK(std::memcmp(downloaded.data(), legacy.blocks[index]->rows.data(), pool.block_bytes()) == 0);
+            }
+        }
+        CHECK(released);
+        LayerHostReload fragmented(&pool, image.blocks, {1, 3, 5});
+        CHECK(fragmented.finish());
+        CHECK(fragmented.copies() == 12);
+        for (int index = 0; index < 3; ++index) {
+            CHECK(pool.copy_block(1 + 2 * index, downloaded.data(), true));
+            CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
+            CHECK(std::memcmp(downloaded.data(), legacy.blocks[index]->rows.data(), pool.block_bytes()) == 0);
+        }
+        LayerHostReload persisted(&pool, restored.blocks, {0, 1, 2});
+        CHECK(persisted.finish());
+        CHECK(persisted.copies() == 12);
+        for (int index = 0; index < 3; ++index) {
+            CHECK(pool.copy_block(index, downloaded.data(), true));
+            CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
+            CHECK(std::memcmp(downloaded.data(), legacy.blocks[index]->rows.data(), pool.block_bytes()) == 0);
+        }
+        LayerHostReload invalid(&pool, image.blocks, {0, 1, 8});
+        CHECK(!invalid.finish());
     });
 }

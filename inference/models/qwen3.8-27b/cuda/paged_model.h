@@ -6,6 +6,9 @@
 #include <functional>
 #include "qwen3.8-27b/cuda/model.h"
 #include "qwen3.8-27b/cuda/paged_kv.h"
+#ifdef INSTINCT_LAYER_RELOAD
+#include "qwen3.8-27b/cuda/paged_reload.h"
+#endif
 #include "qwen3.8-27b/error.h"
 #include "qwen3.8-27b/kv_geometry.h"
 #include "kernel/cuda/batch_limits.h"
@@ -176,6 +179,9 @@ private:
     // By physical block: the host copy of a live, unchanged device block; and
     // the reverse, to find a parked block that is still on the device.
     mutable std::vector<std::shared_ptr<const HostKvBlock>> mirror_;
+#ifdef INSTINCT_LAYER_RELOAD
+    mutable std::vector<std::weak_ptr<DevicePagedReload>> pending_reload_;
+#endif
     mutable std::unordered_map<const HostKvBlock*, int> resident_;
 };
 
@@ -212,7 +218,11 @@ inline PagedDeviceModel::PagedDeviceModel(DeviceModel model,
     : model_(std::move(model)),
       pool_(std::move(pool)),
       manager_(pool_.block_tokens, pool_.blocks),
-      mirror_(static_cast<std::size_t>(pool_.blocks)) {}
+      mirror_(static_cast<std::size_t>(pool_.blocks))
+#ifdef INSTINCT_LAYER_RELOAD
+      , pending_reload_(static_cast<std::size_t>(pool_.blocks))
+#endif
+      {}
 
 inline std::optional<PagedDeviceModel> PagedDeviceModel::create(
     DeviceModel model, int block_tokens, std::size_t cache_tokens,
@@ -303,6 +313,9 @@ inline void PagedDeviceModel::set_mirror(
 }
 
 inline void PagedDeviceModel::forget_mirror(int id) const {
+#ifdef INSTINCT_LAYER_RELOAD
+    pending_reload_[static_cast<std::size_t>(id)].reset();
+#endif
     auto& mirror = mirror_[static_cast<std::size_t>(id)];
     if (!mirror) return;
     const auto found = resident_.find(mirror.get());
@@ -312,6 +325,9 @@ inline void PagedDeviceModel::forget_mirror(int id) const {
 
 inline void PagedDeviceModel::release_state_blocks(PagedState* state) const {
     if (state != nullptr && state->device.paged.has_value()) {
+#ifdef INSTINCT_LAYER_RELOAD
+        state->device.paged->reload.reset();
+#endif
         release_ids(state->device.paged->blocks);
         state->device.paged.reset();
     }
@@ -363,6 +379,9 @@ inline bool PagedDeviceModel::prepare_batch(State* const* states, int batch,
     for (int i = 0; i < batch; ++i) {
         DeviceModelState* device = device_state(states[i], error);
         if (device == nullptr) return false;
+#ifdef INSTINCT_LAYER_RELOAD
+        if (device->paged && device->paged->reload && !device->paged->reload->finish()) return false;
+#endif
         if (!prepare_state(states[i], device->length + 1)) {
             return detail::fail(error, "paged KV pool exhausted");
         }
@@ -465,12 +484,20 @@ inline bool PagedDeviceModel::speculative_step(
 inline bool PagedDeviceModel::save_state(const State& state,
                                          Snapshot* snapshot) const {
     if (state.owner != this) return false;
+#ifdef INSTINCT_LAYER_RELOAD
+    if (state.device.paged && state.device.paged->reload &&
+        !state.device.paged->reload->finish()) return false;
+#endif
     return model_.save_state(state.device, snapshot);
 }
 
 inline bool PagedDeviceModel::restore_state(State* state,
                                             const Snapshot& snapshot) const {
     if (state == nullptr || state->owner != this) return false;
+#ifdef INSTINCT_LAYER_RELOAD
+    if (state->device.paged && state->device.paged->reload &&
+        !state->device.paged->reload->finish()) return false;
+#endif
     return model_.restore_state(&state->device, snapshot);
 }
 
@@ -486,6 +513,10 @@ inline bool PagedDeviceModel::clone_state(const State& source,
         const int full = manager_.full_blocks(length);
         const int need = manager_.blocks_for(length);
         const bool partial = need > full;
+#ifdef INSTINCT_LAYER_RELOAD
+        if (partial && source.device.paged->reload &&
+            !source.device.paged->reload->finish()) return false;
+#endif
         const std::vector<int>& source_blocks = source.device.paged->blocks;
         if (static_cast<int>(source_blocks.size()) < need) return false;
         std::vector<int> blocks;
@@ -514,12 +545,21 @@ inline bool PagedDeviceModel::clone_state(const State& source,
         reset_destination(destination);
         return false;
     }
+#ifdef INSTINCT_LAYER_RELOAD
+    if (source.device.paged && destination->device.paged) {
+        destination->device.paged->reload = source.device.paged->reload;
+    }
+#endif
     return true;
 }
 
 inline bool PagedDeviceModel::offload_state(const State& source,
                                             HostImage* image) const {
     if (source.owner != this || image == nullptr) return false;
+#ifdef INSTINCT_LAYER_RELOAD
+    if (source.device.paged && source.device.paged->reload &&
+        !source.device.paged->reload->finish()) return false;
+#endif
     HostImage parked;
     if (!model_.offload_state(source.device, &parked, false)) return false;
     const int length = source.device.length;
@@ -598,6 +638,14 @@ inline bool PagedDeviceModel::reload_blocks(const HostImage& image,
     for (int i = 0; i < full; ++i) {
         const auto found = resident_.find(image.blocks[static_cast<std::size_t>(i)].get());
         if (found == resident_.end()) continue;
+#ifdef INSTINCT_LAYER_RELOAD
+        if (auto pending = pending_reload_[static_cast<std::size_t>(found->second)].lock()) {
+            if (!pending->finish()) {
+                release_ids(held);
+                return false;
+            }
+        }
+#endif
         manager_.retain(found->second);
         held.push_back(found->second);
         ids[static_cast<std::size_t>(i)] = found->second;
@@ -626,6 +674,7 @@ inline bool PagedDeviceModel::reload_blocks(const HostImage& image,
     for (std::size_t index = 0; index < pending.size(); ++index) {
         ids[static_cast<std::size_t>(pending[index])] = fresh[index];
     }
+#ifndef INSTINCT_LAYER_RELOAD
     for (std::size_t start = 0; ok && start < pending.size();) {
         const auto& block = image.blocks[static_cast<std::size_t>(pending[start])];
         std::size_t end = start + 1;
@@ -645,6 +694,7 @@ inline bool PagedDeviceModel::reload_blocks(const HostImage& image,
         }
         start = end;
     }
+#endif
 #else
     for (int i = 0, next = 0; ok && i < need; ++i) {
         int& id = ids[static_cast<std::size_t>(i)];
@@ -663,10 +713,22 @@ inline bool PagedDeviceModel::reload_blocks(const HostImage& image,
         release_ids(fresh);
         return false;
     }
+#ifdef INSTINCT_LAYER_RELOAD
+    if (!fresh.empty()) {
+        std::vector<std::shared_ptr<const HostKvBlock>> restore;
+        for (int index : pending) restore.push_back(image.blocks[static_cast<std::size_t>(index)]);
+        for (int id : fresh) manager_.retain(id);
+        destination->device.paged->reload = std::make_shared<LayerHostReload>(
+            &pool_, std::move(restore), fresh, [this, fresh] { release_ids(fresh); });
+    }
+#endif
     for (int i = 0; i < full; ++i) {
         set_mirror(ids[static_cast<std::size_t>(i)],
                    image.blocks[static_cast<std::size_t>(i)]);
     }
+#ifdef INSTINCT_LAYER_RELOAD
+    for (int id : fresh) pending_reload_[static_cast<std::size_t>(id)] = destination->device.paged->reload;
+#endif
     return true;
 }
 

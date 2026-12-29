@@ -238,6 +238,57 @@ Owner `traj.jsonl` 只有时间/长度/cached counts，不能据此完成 E2/E5 
 或 shared-length 验证。现有 FreeInference sample 有 24,392 nodes、33 forks、24 sessions，
 最大深度 116,544 tokens；这是 proxy sample，不是 Owner 的结构证据。
 
+## M3：layer reload 单点实验
+
+新增默认 OFF 的 `INSTINCT_LAYER_RELOAD`，要求 `INSTINCT_HOST_EXTENTS=ON`。
+reload job 持有 pinned host blocks 与额外 physical block references，首次 forward
+才在 nonblocking stream 排入按层 H2D；default stream 在对应层前等 event。
+aligned clone 共享 job；partial clone、batch decode、save/restore 和 offload 使用
+同步 fallback。resident mirror index 上未完成的 job 必须先 finish，才能交给另一个
+state 使用。model 必须在所有 states/images/jobs 之前创建、之后销毁；持有 live
+states 时不得 move model，这是已有 `PagedState::owner` 的生命周期要求。
+
+固定 24G cap、GPU 1、CroqTile/f16、pool 78,464 tokens，4 个 32K task、
+concurrency 1，每次加 128 fresh tokens、生成 8 tokens，32 次轮流切换。
+工作集从 131,072 增长到 135,168 tokens。baseline/candidate 都开 host extents，
+只切换 layer reload flag。第二轮反转执行顺序，复用第一轮保存的两个 binaries。
+
+| 指标 | 第一轮 baseline → candidate | 反向第二轮 baseline → candidate |
+|---|---|---|
+| TTFT median | 713.413 → 654.798 ms（−8.22%） | 658.829 → 627.202 ms（−4.80%） |
+| 请求 wall median | 790.546 → 732.154 ms（−7.39%） | 735.972 → 704.573 ms（−4.27%） |
+| 全部 32 次 warm wall | 27.784 → 26.310 s（−5.31%） | 26.910 → 27.033 s（+0.46%） |
+| 前 4 次 warm wall | 4.945 → 5.715 s | 5.045 → 6.120 s |
+| 后 28 次 warm wall | 22.839 → 20.595 s（−9.83%） | 21.865 → 20.913 s（−4.35%） |
+| 含 load/cold setup elapsed | 166.388 → 164.141 s（−1.35%） | 165.661 → 164.716 s（−0.57%） |
+
+两轮两边均 64 demotions、32 promotions，所有 setup/warm greedy tokens 完全一致，
+cache_n/prompt_n assertions 通过，GPU guard 未发现外来 process。
+NVML peak_device_bytes 未取得，不据此声称 peak VRAM 改善。
+candidate 将 H2D 延迟到 forward，累计 promote_ms 的边界已变，不能当纯搬运速度。
+TTFT median 与后续请求均有正向证据，但首次切换退化导致全 warm workload
+未稳定改善；暂保留为默认 OFF 的实验机制，不能当 main promotion 结论。
+
+数据在 `var/cache-retention/layer-reload-24g/ab.json` 与
+`confirm-reverse/ab.json`，profile 只用于验证同一 32K+128 机制的 overlap，
+不新增性能容量点。可用 `INSTINCT_TEST_RELOAD_PROFILE=1` 启动真实模型 CUDA test，
+`cudaProfilerStart/Stop` 仅圈定 reload 后第一次 suffix forward，cold setup 不计入。
+SQLite timeline 中 256 次 large H2D 共 2,147,483,648 bytes，在独立 stream 上
+active 37.857 ms、span 38.222 ms，其中与 kernel intervals union 重叠 36.987 ms
+（97.70%）。这是实际 copy/compute overlap 的证据，不是端到端收益估算。
+profile 下 kernel active 459.736 ms，不能与无 instrumentation 的 request timings
+混用。profile reserve 最初误设 8GiB，pool 仅 2,944 tokens，cold prefill 失败；
+修为 1GiB 后 pool 40,960 tokens，logits 逐值相同，失败记录单独保留。
+
+`/simplify` 已审查 async ownership、default-OFF 路径与 workload 可比性。
+修复 pending resident block 复用与 include guard；保留 batch/persistence 同步 fallback。
+审查称单请求 forward/decode 经过 prepare_batch，经调用链检查为误判：两者直接
+prepare_state → DeviceModel，只有 batch API 经过 prepare_batch。
+job 的 model pointer 沿用既有 owner 生命周期，不允许 move live model。
+保留两套 copy 循环与 opt-in profile test，便于此实验直接比较同步与层间路径；
+未新增通用 transfer abstraction。ON 的 byte/real-model tests 和 10 个 CPU tests
+通过；OFF server 编译通过，OFF layer reload test 按设计 skip。
+
 ## 复现
 
 在该 worktree 根目录：
@@ -282,7 +333,7 @@ CUDA_VISIBLE_DEVICES=0 python3 -I /home/albert/workspace/instinct-paper/scripts/
 ## OPEN
 
 - M1 的每枝 append-only 连续段与写满 block 提前备份仍未实现；目前只是 bounded extents。
-- M3 的层间 overlap 未实现；E1 已测一个 warm suffix 点，尚缺逐层 deadline 和真实分布，不能确定 `x*`。
+- M3 已有 layer reload prototype，首次切换退化尚需定位；仍缺真实分布与在线 deadline，不能确定 `x*`。
 - M4/M5/M7 只做了 CPU policy proxy，未接入 server 水位树、在线概率或免费枝尾放置。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？

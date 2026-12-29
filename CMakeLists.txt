@@ -64,6 +64,10 @@ option(INSTINCT_WITH_BENCHMARK_E2E
 option(INSTINCT_WITH_CUDA "Build the CUDA kernel backend" OFF)
 option(INSTINCT_KV_F16 "Store the paged KV pool in f16 instead of f32" OFF)
 option(INSTINCT_HOST_EXTENTS "Use layer-major extents for paged host KV copies" OFF)
+option(INSTINCT_LAYER_RELOAD "Overlap paged host KV reload with layer computation" OFF)
+if(INSTINCT_LAYER_RELOAD AND NOT INSTINCT_HOST_EXTENTS)
+  message(FATAL_ERROR "INSTINCT_LAYER_RELOAD requires INSTINCT_HOST_EXTENTS")
+endif()
 if(INSTINCT_KV_F16)
   # Every translation unit that sees the pool must agree on its element.
   add_compile_definitions(INSTINCT_KV_F16=1)

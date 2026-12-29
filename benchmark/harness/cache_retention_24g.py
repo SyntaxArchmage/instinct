@@ -16,7 +16,7 @@ import cache_retention as replay
 from cache_retention_gpu import Guard, file_sha256
 
 
-def measure(server, model, gpu, out, name):
+def measure(server, model, gpu, out, name, suffix_tokens=0):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -49,10 +49,10 @@ def measure(server, model, gpu, out, name):
         else:
             raise RuntimeError("readiness timeout")
         sampler = bench.memory_sampler(guard.process.pid)
-        prompts = [bench.token_csv(range(1000 + index * 40000, 1000 + index * 40000 + 32768))
+        prompts = [list(range(1000 + index * 40000, 1000 + index * 40000 + 32768))
                    for index in range(4)]
         for index, prompt in enumerate(prompts):
-            body = bench.parity_generate_body(prompt, 8, stream=True)
+            body = bench.parity_generate_body(bench.token_csv(prompt), 8, stream=True)
             result = bench.instinct_stream(base + "/generate", 600, body)
             if len(result.tokens) != 8 or result.timings["prompt_n"] != 32768:
                 raise RuntimeError("setup did not cold-prefill the complete task")
@@ -62,10 +62,18 @@ def measure(server, model, gpu, out, name):
             print(f"{name}: setup task {index}, {result.wall_s:.3f}s", flush=True)
         for index in range(32):
             task = index % 4
+            cached = len(prompts[task])
+            if suffix_tokens:
+                start = 180000 + index * suffix_tokens
+                prompts[task].extend(range(start, start + suffix_tokens))
             result = bench.instinct_stream(base + "/generate", 600,
-                                          bench.parity_generate_body(prompts[task], 8, stream=True))
-            if result.tokens != golden[task] or result.timings["cache_n"] != 32768 or result.timings["prompt_n"] != 0:
+                                          bench.parity_generate_body(bench.token_csv(prompts[task]), 8, stream=True))
+            if (len(result.tokens) != 8 or result.timings["cache_n"] != cached
+                    or result.timings["prompt_n"] != suffix_tokens
+                    or (not suffix_tokens and result.tokens != golden[task])):
                 raise RuntimeError("host hit changed tokens or recomputed the prompt")
+            if suffix_tokens:
+                golden[f"request-{index}"] = result.tokens
             samples.append({"task": task, "wall_ms": result.wall_s * 1000,
                             "ttft_ms": result.ttft_s * 1000, "timings": result.timings})
             if index % 8 == 7:
@@ -96,20 +104,31 @@ def main():
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--gpu", default="0")
+    parser.add_argument("--suffix-tokens", type=int, choices=(0, 128), default=0)
+    parser.add_argument("--candidate-first", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if os.environ.get("VRAM_CAP_MIB") != "24564":
         parser.error("run under vram_cap.py --limit-mib 24564")
     args.out.mkdir(parents=True, exist_ok=True)
     results = []
-    for name, server in (("base", args.base), ("candidate", args.candidate)):
-        result = measure(server.resolve(), args.model.resolve(), args.gpu, args.out, name)
+    order = [("base", args.base), ("candidate", args.candidate)]
+    if args.candidate_first:
+        order.reverse()
+    for name, server in order:
+        result = measure(server.resolve(), args.model.resolve(), args.gpu, args.out, name, args.suffix_tokens)
         results.append(result)
         (args.out / f"{name}.json").write_text(json.dumps(result, indent=2) + "\n")
+    results.sort(key=lambda result: result["name"] != "base")
     if results[0]["golden_tokens"] != results[1]["golden_tokens"]:
         raise RuntimeError("base and candidate generated different tokens")
     report = {"provenance": replay.source_identity(), "cap_mib": 24564,
-              "prompt_tokens": 32768, "tasks": 4, "working_set_tokens": 131072,
+              "run_order": [name for name, _ in order],
+              "prompt_tokens": 32768, "tasks": 4,
+              "initial_working_set_tokens": 131072,
+              "working_set_tokens": 4 * (32768 + 8 * args.suffix_tokens),
+              "new_tokens_per_request": args.suffix_tokens,
+              "max_prompt_tokens": 32768 + 8 * args.suffix_tokens,
               "concurrency": 1, "output_tokens": 8, "measured_requests": 32,
               "results": results,
               "speedups": {metric: results[0][metric] / results[1][metric]

@@ -111,6 +111,9 @@ if(INSTINCT_WITH_CUDA)
   if(INSTINCT_HOST_EXTENTS)
     target_compile_definitions(instinct_models_cuda PUBLIC INSTINCT_HOST_EXTENTS=1)
   endif()
+  if(INSTINCT_LAYER_RELOAD)
+    target_compile_definitions(instinct_models_cuda PUBLIC INSTINCT_LAYER_RELOAD=1)
+  endif()
 endif()
 
 add_library(instinct_frontend INTERFACE)
@@ -225,6 +228,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_cuda_host_extents PRIVATE instinct_models_cuda instinct_warnings)
     add_test(NAME model.cuda_host_extents COMMAND test_cuda_host_extents)
     set_tests_properties(model.cuda_host_extents PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(test_cuda_layer_reload tests/unit/test_cuda_layer_reload.cpp)
+    target_include_directories(test_cuda_layer_reload PRIVATE src models)
+    target_link_libraries(test_cuda_layer_reload PRIVATE instinct_models_cuda instinct_scheduler instinct_warnings)
+    add_test(NAME model.cuda_layer_reload COMMAND test_cuda_layer_reload)
+    set_tests_properties(model.cuda_layer_reload PROPERTIES SKIP_RETURN_CODE 77)
 
     foreach(name cuda_rms_norm cuda_linear cuda_rope cuda_attention
                  cuda_paged_attention cuda_gdn_step cuda_elementwise cuda_conv1d

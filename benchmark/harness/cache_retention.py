@@ -286,10 +286,12 @@ def source_identity():
         "benchmark/harness/cache_retention_warm_suffix.py",
         "inference/tests/unit/probe_cuda_retention.cpp",
         "inference/tests/unit/test_cuda_host_extents.cpp",
+        "inference/tests/unit/test_cuda_layer_reload.cpp",
         "inference/models/qwen3.8-27b/cuda/model.h",
         "inference/models/qwen3.8-27b/cuda/model.cu",
         "inference/models/qwen3.8-27b/cuda/paged_kv.h",
         "inference/models/qwen3.8-27b/cuda/paged_model.h",
+        "inference/models/qwen3.8-27b/cuda/paged_reload.h",
         "CMakeLists.txt", "inference/CMakeLists.txt")]
     return {"commit": commit, "dirty": bool(subprocess.check_output(
         ["git", "status", "--porcelain"], cwd=ROOT)),

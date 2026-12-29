@@ -575,6 +575,12 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
     if (status != kc::Status::Ok) return fail_forward("embedding lookup failed");
 
     for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
+#ifdef INSTINCT_LAYER_RELOAD
+        if (state->paged && state->paged->reload &&
+            !state->paged->reload->wait_layer(layer)) {
+            return fail_forward("paged host layer reload failed");
+        }
+#endif
         if (binding.has_value()) {
             binding->layer = static_cast<std::uint32_t>(layer);
             status = run_device_layer<true>(
@@ -622,6 +628,12 @@ bool DeviceModel::run(const std::int32_t* tokens, int seq, DeviceModelState* sta
     }
     status = defer.finish(status);
     runtime::cuda::flush_deferred_frees();
+#ifdef INSTINCT_LAYER_RELOAD
+    if (state->paged && state->paged->reload) {
+        if (!state->paged->reload->finish()) status = kc::Status::Error;
+        state->paged->reload.reset();
+    }
+#endif
     if (status != kc::Status::Ok) {
         state->failed = true;
         return fail(error, "CUDA execution failed");
