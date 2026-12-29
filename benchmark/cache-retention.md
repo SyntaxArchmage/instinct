@@ -844,6 +844,61 @@ disposition见 `simplify-disposition.md`；最后 review 的缺少结果/日志�
 不同 observe/touch 前提保持显式，先校验再更新保证 invalid path 不产生部分
 recency mutation，vector/hash开销包含在实测中。
 
+## M8：首次 prefill 提前保存 shared-prefix anchor
+
+main 已有 `prefix_checkpoint_tokens` 与 `prefix_checkpoint_parity.py`；本轮复用
+现有功能，只扩展24G pressure harness和实际 block sharing correctness检查，
+没有新增 runtime policy。两侧为同一个 `9e5389f` server binary，checkpoint0/16384，
+`shared_prefix_snapshot`默认 ON，M7/M10/pageable ON、reload timing OFF。
+
+同一24G capacity cap、pool78464tokens、concurrency1、4×32K tasks、32×128fresh、
+8output；四条 task 共享16K tokens、各有16K private tail。这是 synthetic shared-trunk
+workload。初始 logical unique81920tokens（131072−3×16384）、最终86016tokens；这些是 token identity
+计数，不是实测 physical KV occupancy。未做 capacity/context sweep。
+
+baseline 第二条 request 才同步 prefill common16K，形成新的 boundary snapshot。
+candidate 第一条 prefill 经过16K时保存 exact-length GDN anchor，第一枝继续，后续
+siblings从这个 anchor clone。两侧第二到第四条 setup 都报告 cache_n16384、
+prompt_n16384；baseline同步补建 snapshot在这些 prompt计数之外，必须比较完整
+setup wall与 full elapsed。不能仅根据 cache_n 宣称省掉重算。
+
+real27B小型 correctness test直接检查：checkpoint clone与第一枝相同 block ID，
+第一枝继续增长并cache后共享同一 HostKvBlock，后续fork也共享该ID/HostKvBlock；
+continued branch的full logits与独立完整prefill一致。UUID Guard直接运行，通过。
+frontend checkpoint与scheduler相关4项、retention harness10项通过；logs分别为
+`var/cache-retention/m8-checkpoint/gpu-identity.log`、`cpu-tests.log`、
+`harness-tests.log`。A/B逐侧检查setup/warm cache_n/prompt_n、8output、generated
+tokens与request shape一致、restore/eviction pressure、36请求全部完成。
+
+| metric | baseline→candidate | reverse order |
+|---|---|---|
+| cold setup wall | 115.318→104.251s（−9.60%） | 115.261→104.344s（−9.47%） |
+| second task wall | 34.299→23.396s（−31.79%） | 34.254→23.319s（−31.92%） |
+| full elapsed | 139.382→128.541s（−7.78%） | 139.548→128.537s（−7.89%） |
+| 32warm wall | 20.936→21.177s（+1.15%） | 21.173→21.065s（−0.51%） |
+| rest28 wall | +0.24% | +0.32% |
+| first4 wall | +6.90% | −5.59% |
+| median TTFT | −0.08% | −0.41% |
+
+四侧全部generated tokens一致。两轮hits4172→7296、restored4516→1392（−69.18%）、
+evicted4704→1452、sources37一致。restore下降支持 early anchor减少重复 physical
+prefix存储/恢复；不能仅根据 token identity宣称分配量。full elapsed收益集中在第二条
+setup request，不能当作warm throughput收益。首轮warm prompt_ms增加289ms，
+demote_ms减少52ms；reverse rest28仍略慢。因此新增128tokens的计算覆盖transfer
+可能限制端到端收益，不宣称稳定warm加速，也不将剩余差异全归因H2D。
+保留实验支持与correctness检查，现有periodic checkpoint默认0保持不变。
+
+source/patch、同一测量binary、SHA manifest、raw与analysis均保存于
+`var/cache-retention/m8-checkpoint/`；`server-build.json`确认server由clean `9e5389f`
+构建，dirty measurement provenance记录的是harness/test/docs，不能当作server
+runtime diff。`CMakeCache.txt`与manifest记录flags、model path/SHA；`run.py`和
+`launch.log`记录直接Guard运行及UUID成功结果，保存的`identity-test`是实际测试binary。
+`/simplify` 输出和disposition也在该目录。测量结束后只处理keyword arguments、
+命名lambda改def、复用working_set sum这三处可读性nits；保存的source.patch/archive
+是原测量版本，输入/config/测量逻辑不变。
+完整 M8 的未知分叉边界如何预测、anchor成本与entry budget仍为 OPEN，不能据此
+将每16K periodic checkpoint作为所有PA workload的默认规则。
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？

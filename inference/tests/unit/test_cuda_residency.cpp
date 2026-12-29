@@ -88,6 +88,32 @@ int main() {
         d = paged->new_state(); e = paged->new_state();
         CHECK(paged->cached_blocks() == 0);
         CHECK(paged->free_blocks() == 8);
+        {
+            // An early checkpoint shares immutable full blocks with the first
+            // branch as it continues, and with subsequent forks of the anchor.
+            auto first = paged->new_state(), anchor = paged->new_state();
+            CHECK(paged->forward(prompt, 4, &first, actual.data(), &error));
+            const int shared_id = first.device.paged->blocks.front();
+            CHECK(paged->clone_state(first, &anchor));
+            CHECK(anchor.device.paged->blocks.front() == shared_id);
+            CHECK(paged->cache_state(&anchor));
+            CHECK(paged->forward(prompt + 4, 4, &first, actual.data(), &error));
+            CHECK(paged->cache_state(&first));
+            CHECK(first.cached_kv->blocks.front() == anchor.cached_kv->blocks.front());
+            auto fork = paged->new_state();
+            CHECK(paged->clone_state(anchor, &fork));
+            CHECK(fork.device.paged->blocks.front() == shared_id);
+            CHECK(paged->forward(suffix_b, 4, &fork, actual.data(), &error));
+            CHECK(paged->cache_state(&fork));
+            CHECK(fork.cached_kv->blocks.front() == anchor.cached_kv->blocks.front());
+            auto reference = paged->new_state(), restored = paged->new_state();
+            CHECK(paged->forward(prompt, 8, &reference, actual.data(), &error));
+            CHECK(paged->decode(42, &reference, expected.data(), &error));
+            CHECK(paged->clone_state(first, &restored));
+            CHECK(paged->decode(42, &restored, actual.data(), &error));
+            CHECK(actual == expected);
+        }
+        CHECK(paged->cached_blocks() == 0 && paged->free_blocks() == 8);
         a = paged->new_state();
         CHECK(paged->forward(prompt, 8, &a, actual.data(), &error));
         CHECK(paged->forward(suffix_b, 1, &a, actual.data(), &error));

@@ -22,14 +22,16 @@ def task_for(index, hot_task):
     return hot_task if index % 2 == 0 else (index // 2) % 3
 
 
-def measure(server, model, gpu, out, name, suffix_tokens=0, hot_task=None):
+def measure(server, model, gpu, out, name, suffix_tokens=0, hot_task=None,
+            shared_prefix=0, checkpoint=0):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     config = out / "kv-config.json"
     config.write_text(json.dumps({"schema": "kv-cache-config.v1", "backend": "paged_radix",
                                   "kv_tier": "host_offload", "host_cache_tokens": 524288,
-                                  "paged_reserve_mib": 3584, "prefill_chunk": 128}))
+                                  "paged_reserve_mib": 3584, "prefill_chunk": 128,
+                                  "prefix_checkpoint_tokens": checkpoint}))
     command = [str(server), "--model", str(model), "--backend", "cuda", "--port", str(port),
                "--kv-cache-config", str(config), "--prefill-cache-tokens", "1048576",
                "--prefill-cache-entries", "12", "--max-concurrency", "1"]
@@ -57,11 +59,16 @@ def measure(server, model, gpu, out, name, suffix_tokens=0, hot_task=None):
         sampler = bench.memory_sampler(guard.process.pid)
         prompts = [list(range(1000 + index * 40000, 1000 + index * 40000 + 32768))
                    for index in range(4)]
+        if shared_prefix:
+            for prompt in prompts[1:]:
+                prompt[:shared_prefix] = prompts[0][:shared_prefix]
         for index, prompt in enumerate(prompts):
             body = bench.parity_generate_body(bench.token_csv(prompt), 8, stream=True)
             result = bench.instinct_stream(base + "/generate", 600, body)
-            if len(result.tokens) != 8 or result.timings["prompt_n"] != 32768:
-                raise RuntimeError("setup did not cold-prefill the complete task")
+            reused = shared_prefix if index else 0
+            if (len(result.tokens) != 8 or result.timings["cache_n"] != reused
+                    or result.timings["prompt_n"] != 32768 - reused):
+                raise RuntimeError("setup did not prefill the expected fresh task suffix")
             golden[index] = result.tokens
             setup.append({"task": index, "wall_ms": result.wall_s * 1000,
                           "ttft_ms": result.ttft_s * 1000, "timings": result.timings})
@@ -103,6 +110,7 @@ def measure(server, model, gpu, out, name, suffix_tokens=0, hot_task=None):
             or (residency and residency["cached"] > int(pool[1]))):
         raise RuntimeError("the fixed point did not produce host pressure and promotions")
     return {"name": name, "binary_sha256": file_sha256(server), "setup": setup,
+            "shared_prefix_tokens": shared_prefix, "prefix_checkpoint_tokens": checkpoint,
             "samples": samples, "golden_tokens": golden, "stats": stats, "memory": memory,
             "pool_tokens": int(pool[2]), "demotions": int(host[1]), "demote_ms": float(host[2]),
             "kv_residency": residency,
@@ -121,10 +129,16 @@ def main():
     parser.add_argument("--suffix-tokens", type=int, choices=(0, 128), default=0)
     parser.add_argument("--candidate-first", action="store_true")
     parser.add_argument("--hot-task", type=int, choices=(3,), default=None)
+    parser.add_argument("--shared-prefix-tokens", type=int, choices=(0, 16384), default=0)
+    parser.add_argument("--candidate-checkpoint-tokens", type=int, choices=(0, 16384), default=0)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.hot_task is not None and args.suffix_tokens != 128:
         parser.error("--hot-task requires --suffix-tokens 128")
+    if args.shared_prefix_tokens and (args.hot_task is not None or args.suffix_tokens != 128):
+        parser.error("shared-prefix workload requires uniform --suffix-tokens 128")
+    if args.candidate_checkpoint_tokens and args.shared_prefix_tokens != args.candidate_checkpoint_tokens:
+        parser.error("candidate checkpoint must match the shared-prefix boundary")
     if os.environ.get("VRAM_CAP_MIB") != "24564":
         parser.error("run under vram_cap.py --limit-mib 24564")
     args.out.mkdir(parents=True, exist_ok=True)
@@ -134,21 +148,30 @@ def main():
         order.reverse()
     for name, server in order:
         result = measure(server.resolve(), args.model.resolve(), args.gpu, args.out, name,
-                         args.suffix_tokens, args.hot_task)
+                         args.suffix_tokens, args.hot_task, shared_prefix=args.shared_prefix_tokens,
+                         checkpoint=args.candidate_checkpoint_tokens if name == "candidate" else 0)
         results.append(result)
         (args.out / f"{name}.json").write_text(json.dumps(result, indent=2) + "\n")
     results.sort(key=lambda result: result["name"] != "base")
     if results[0]["golden_tokens"] != results[1]["golden_tokens"]:
         raise RuntimeError("base and candidate generated different tokens")
+    def shape(result):
+        return [(row["task"], row["timings"]["cache_n"], row["timings"]["prompt_n"])
+                for row in result["samples"]]
+    if shape(results[0]) != shape(results[1]):
+        raise RuntimeError("base and candidate measured different request shapes")
     max_lengths = {task: 32768 for task in range(4)}
     for row in results[0]["samples"]:
         max_lengths[row["task"]] = max(max_lengths[row["task"]],
             row["timings"]["cache_n"] + row["timings"]["prompt_n"])
+    working_set = sum(max_lengths.values())
     report = {"provenance": replay.source_identity(), "cap_mib": 24564,
               "run_order": [name for name, _ in order],
               "prompt_tokens": 32768, "tasks": 4,
               "initial_working_set_tokens": 131072,
-              "working_set_tokens": sum(max_lengths.values()),
+              "working_set_tokens": working_set,
+              "shared_prefix_tokens": args.shared_prefix_tokens,
+              "logical_unique_working_set_tokens": working_set - 3 * args.shared_prefix_tokens,
               "new_tokens_per_request": None if args.hot_task is not None else args.suffix_tokens,
               "fresh_tokens_per_request": [row["timings"]["prompt_n"] for row in results[0]["samples"]],
               "max_prompt_tokens": max(max_lengths.values()),
