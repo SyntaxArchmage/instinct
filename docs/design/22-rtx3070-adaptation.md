@@ -110,7 +110,18 @@ host 侧 `launch_chain(chained)` 的属性保留（sm_86 上运行时接受、�
 - 因此**当前模型在 3070 上的最大上下文为 0**：`DeviceModel::load` 上传权重时
   `DeviceBuffer` 的 `cudaMalloc`/`cudaMallocAsync` 就会失败，模型无法 load。这不是
   降低 context 能解决的问题；即使 context = 0，仍差约 8 GiB。
-- 容量约束下的可选方向（均未实现，见 OPEN）：
+- **已解决（2026-12-29）**：换用 **Qwen3.5-9B Q4_0**（5.38 GB 权重，32 层 = 24 GDN +
+  8 full attention，conv_channels 8192，n_k_heads 16 / n_v_heads 32，rot 64，无 MTP），
+  `var/models/unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_0.gguf`。KV 64 KiB/token
+  （8 full-attn 层 × 2 × 4 kv × 256 × 4 B），GDN state ~51 MiB。实测 16K prompt
+  peak 7.49 GB（`ctx-16384` 的 `peak_device_bytes`），`ctx-32768` 会失败：prefill
+  在 16K 之后 `DeviceAttentionState::reserve` 的 doubling 申请 33,408-token KV
+  （~684 MiB/层 × 8 层）超出 8 GiB，报 `layer 19 failed`。因此 3070 可用上下文
+  上限约 **16K（16384）**（略低于按 5.38 GB + 64 KiB/token 估算的 32K，因为 KV 的
+  double 增长会先到 32K 容量）。9B 的 `ssm_alpha/beta` 是 Q8_0（27B 为 F32），
+  `ssm_out` 为 Q5_K，`ffn_down` 有 Q4_0/Q4_1 混合；其余全部走现有 generic 路径。
+  27B 在 8 GiB 上仍然装不下（context = 0）。
+- 容量约束下 27B 的可选方向（未实现，保留在 OPEN）：
   - **weight streaming / CPU offload**（[20](20-serving-ceiling.md) 的 Deferred
     alternatives：个人机 64–128 GB RAM + PCIe 4.0 x16）；3070 的 PCIe 4.0 x16
     约 25 GB/s，若每 token 流式读 16 GiB 权重，decode 上限约 1.5 t/s 量级（未实测）。
@@ -152,17 +163,45 @@ piano -p --json \
   "RSI_PERF.md --focus on <metric>"
 ```
 
-该 workflow 的 `setup → loop[plan → implement → verify]×N → summary` 目前有几处
-H800 假设，需要在跑之前做适配（都是仓库/环境侧的前置，不改 workflow 语义）：
+该 workflow 的 `setup → loop[plan → implement → verify]×N → summary` 原先有几处
+H800 假设（已按下列方式适配，见 §5.3）：
 
-- `instinct-perf-setup` 的 build 命令写死 `-DCMAKE_CUDA_ARCHITECTURES=90`，需改为
-  `86`（或按 `compute_cap` 探测）；
-- setup/plan/verify 使用 committed H800 baseline 做 gate，3070 需要自己的
-  baseline（或按 §5.1 的 `--baseline` 显式传）；
-- `rsi/inference/loop.py` 默认 baseline 常量（§5.1）；
-- model 路径 `var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf` 在 8 GiB
-  上装不下（§4），**在容量问题解决前 perf loop 的 standard-tier verify 无法完成**；
+- `instinct-perf-setup` / `instinct-implement` 的 build 命令改为按
+  `nvidia-smi compute_cap` 探测（3070 得到 86，H800 保持 90）；
+- setup/plan/verify 用 committed H800 baseline 做 gate → 3070 用本地
+  `var/perf/expected-rtx3070-qwen35-9b-q4_0.json`（不 committed，本地由
+  `bench.py accept` 生成）+ `benchmark/suite/suite-qwen35-9b.v1.json`（由
+  `compute_cap` / model 名选定）；
+- `rsi/inference/loop.py` 的 `--baseline` 与 `--suite` 都改为必填（§5.1）；
+- model 改为 `var/models/unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_0.gguf`；
+- 分支/推送：setup/plan 接受当前分支（不再强求 `main`），verify 用 `git push origin
+  HEAD`（不再写死 `main` / 固定 ssh key）；
+- README perf 表只对 H800 基线发布（3070 是 analysis，不更新 README）；
 - `scripts/gpu_wait.py` / `bench.py` 的单 GPU 假设与 3070 单卡环境基本兼容。
+
+## 5.3 3070 适配现状（2026-12-29）
+
+- 分支 `3070`：PDL guard（`launch.cuh`）、9B 的 `nextn_predict_layers` 可选 key
+  （`config.cpp`）、测试去 27B 硬编码、设计 22 已提交。
+- `build-cuda-release`（Release, `CMAKE_CUDA_ARCHITECTURES=86`）与 `build-bench`
+  （`INSTINCT_WITH_BENCHMARK(_E2E)=ON`，`third_party/llama.cpp` @ `fa3645fe`）已建好。
+- 3070 + 9B 实测（RTX 3070 8 GiB，GPU 0，Release，`smoke`/`standard` 两档）：
+
+  | case | prefill t/s | decode t/s | peak device |
+  |---|---|---|---|
+  | ctx-128 | 829 | 71.8 | 5.74 GB |
+  | ctx-1024 | 818 | 70.9 | 5.95 GB |
+  | ctx-4096 | 795 | 68.3 | 6.18 GB |
+  | ctx-16384 | 709 | 59.7 | 7.49 GB |
+
+  parity（9B suite）：`logits-4`、`logits-128`、`generation-64`、`generation-128`
+  全 pass（test logits 容差 0.3/0.52 对 9B 需要放宽到 0.5/1.0，实测 max_abs
+  0.336/0.787，top-1 一致）。baseline 重建：
+  `bench.py accept --suite benchmark/suite/suite-qwen35-9b.v1.json --run <r1> --run <r2> --baseline-id rtx3070-qwen35-9b-q4_0 --out var/perf/expected-rtx3070-qwen35-9b-q4_0.json`
+  （对 smoke 和 standard 各一次）。
+- piano：已 `npm install` + `link:cli:user` + 写 `~/.piano/agent.config.json`
+  （claude harness 指向本机网关）。`instinct-perf-*` / `instinct-implement` 的
+  arch/model/baseline/branch 适配见 §5.2。
 
 ## 6. 已决事项（原 OPEN 的裁决）
 
@@ -173,11 +212,15 @@ H800 假设，需要在跑之前做适配（都是仓库/环境侧的前置，�
 - **调参/优化方式**：后续调用 `~/workspace/piano` 的 `instinct-perf-loop` workflow
   （见 §5.2），split ladder / launch bounds / mma.sync 等候选由 loop 按 profile
   证据逐轮推进。
-- **8 GiB 容量**：重新估算见 §4——当前 27B Q4_0 权重约 16 GiB，8 GiB 下可用上下文
-  上限为 **0**（load 即失败）；必须先解决权重容量（weight streaming/offload 或
-  更小模型），否则无法取得本机测量数据。
-- **baseline/CI**：把 `rsi/inference/loop.py` 的默认 baseline 从 H800 常量改为
-  显式参数（或按 GPU 选择），并在 CI 增加 sm_86 job。
+- **8 GiB 容量**：已在 2026-12-29 通过换用 **Qwen3.5-9B Q4_0**（见 §4）解决：
+  3070 可跑到 `ctx-16384`。27B 在 8 GiB 上仍不可运行（context = 0）。
+- **baseline/CI**：`rsi/inference/loop.py` 的 `--baseline` 与 `--suite` 都改为
+  **必填**（都无 checkpoint 无关默认值），并新增 3070 + 9B 的 suite/baseline：
+  `benchmark/suite/suite-qwen35-9b.v1.json`（cases ctx-128/1024/4096/16384，
+  parity 只用 logits + generation，9B 无 MTP 所以无 server parity）与
+  `var/perf/expected-rtx3070-qwen35-9b-q4_0.json`（本地 `bench.py accept` 两次
+  clean run，smoke + standard，`cuda_arch=86`，GPU 0 RTX 3070；不 committed——
+  3070 不做长期 gate，重建命令见 §5.3）。CI sm_86 job 仍未加。
 
 ## 7. 适配候选（按优先级）
 
@@ -195,12 +238,11 @@ H800 假设，需要在跑之前做适配（都是仓库/环境侧的前置，�
 
 ## OPEN
 
-- 8 GiB 容量怎么解：做 weight streaming / CPU offload、引入更小的模型（需要新增
-  `inference/models/<id>/`），还是这台机器只用来测某条不依赖 27B 全模型装入的路径
-  （例如 kernel-level microbench / 小型 synthetic shape）？
-- “充分优化后测量一组数据”的测量集具体包含什么：当前 standard tier 含 ctx-32768，
-  在 8 GiB 上不可行；是测可装入的 ctx（如 128/1K/4K 或 kernel microbench），还是
-  以别的口径记录？
 - sm_86 `mma.sync` arm 先覆盖哪些 op/shape（Q4_0 MLP gate/up/down、attention/GDN
   projections 等），以及是否复用现有 kernel plan 的 `Arm` 枚举与 `arm_available`
   机制？（倾向复用，待实现时确认）
+- 3070 + 9B 的 16K 上限里，KV 的 doubling 导致的 16K→32K 容量跳变是否要在
+  `DeviceAttentionState::reserve` 里按 ladder/精确增长修掉（用的是 kernel 改动还是
+  serving 策略改动）？目前 32K 需要 >8 GiB，9B 的原生 context 是 262144。
+- 3070 的测量结果如何记录/发布：baseline 只留在本地 `var/perf`（不 committed），
+  测量数字记在 design 22；是否需要在 CI 加 sm_86 job 仍待定。

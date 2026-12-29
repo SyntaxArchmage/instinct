@@ -68,7 +68,5 @@
   还是 5090 32 GB）、KV 精度/SLO 与 Tier B 的 ROI gate（见 20）？
 - kernel plan 的 CroqTile 依赖头 vendored vs 外部 checkout、激活 dequant 位置、
   arm workspace 归属、表生成方式，以及 generated `.cu` 对 I6 的例外校验（见 21）？
-- 3070（8 GiB）上 27B Q4_0 约 16 GiB 权重装不下时的容量解法：weight streaming /
-  CPU offload、更小的模型，还是只跑 kernel microbench / synthetic shape？以及
-  “充分优化后测量一组数据”的测量集包含什么，sm_86 `mma.sync` arm 先覆盖哪些
-  op/shape（见 22）？
+- 3070（8 GiB）适配：sm_86 `mma.sync` arm 先覆盖哪些 op/shape、是否复用现有 kernel
+  plan 的 `Arm` 枚举（见 22）？
