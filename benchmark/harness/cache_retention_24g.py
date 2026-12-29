@@ -87,11 +87,18 @@ def measure(server, model, gpu, out, name, suffix_tokens=0):
     text = log.read_text()
     pool = re.search(r"paged KV pool: (\d+) blocks, (\d+) tokens", text)
     host = re.search(r"host tier: demotions=(\d+) \(([\d.]+) ms\) promotions=(\d+) \(([\d.]+) ms\)", text)
-    if not pool or not host or int(host[3]) < 32 or int(pool[2]) >= 4 * 32768:
+    residency_match = re.search(r"KV residency: cached=(\d+) nodes=(\d+) hits=(\d+) restored=(\d+) evicted=(\d+) sources=(\d+)", text)
+    residency = (dict(zip(("cached", "nodes", "hits", "restored", "evicted", "sources"),
+                          map(int, residency_match.groups()))) if residency_match else None)
+    pressure = (residency["restored"] > 0 and residency["evicted"] > 0 and residency["sources"] >= 4
+                if residency else host is not None and int(host[3]) >= 32)
+    if (not pool or not host or not pressure or int(pool[2]) >= 4 * 32768
+            or (residency and residency["cached"] > int(pool[1]))):
         raise RuntimeError("the fixed point did not produce host pressure and promotions")
     return {"name": name, "binary_sha256": file_sha256(server), "setup": setup,
             "samples": samples, "golden_tokens": golden, "stats": stats, "memory": memory,
             "pool_tokens": int(pool[2]), "demotions": int(host[1]), "demote_ms": float(host[2]),
+            "kv_residency": residency,
             "promotions": int(host[3]), "promote_ms": float(host[4]), "elapsed_s": elapsed_s,
             "median_ttft_ms": statistics.median(row["ttft_ms"] for row in samples),
             "median_wall_ms": statistics.median(row["wall_ms"] for row in samples),
@@ -131,7 +138,7 @@ def main():
               "max_prompt_tokens": 32768 + 8 * args.suffix_tokens,
               "concurrency": 1, "output_tokens": 8, "measured_requests": 32,
               "results": results,
-              "speedups": {metric: results[0][metric] / results[1][metric]
+              "speedups": {metric: results[0][metric] / results[1][metric] if results[1][metric] else None
                            for metric in ("median_ttft_ms", "median_wall_ms", "steady_wall_ms", "promote_ms", "elapsed_s")}}
     (args.out / "ab.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["speedups"], indent=2), flush=True)

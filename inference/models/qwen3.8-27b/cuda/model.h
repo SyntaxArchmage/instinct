@@ -298,7 +298,7 @@ public:
     // directly on device. Returns false on a failed/mis-sized source or
     // a device copy failure.
     bool clone_state(const DeviceModelState& source,
-                     DeviceModelState* destination) const;
+                     DeviceModelState* destination, bool copy_paged_kv = true) const;
 
     // Parks `source` in pinned host memory (the same state clone_state copies;
     // paged source rows are gathered through the block table) and rebuilds a

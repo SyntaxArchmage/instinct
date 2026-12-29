@@ -13,6 +13,9 @@
 #include "qwen3.8-27b/kv_geometry.h"
 #include "kernel/cuda/batch_limits.h"
 #include "scheduler/kv_blocks.h"
+#ifdef INSTINCT_KV_RESIDENCY
+#include "scheduler/residency_tree.h"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -33,7 +36,12 @@ class PagedDeviceModel;
 // binds to the shared DevicePagedKvPool lazily as the sequence grows; block
 // references are returned to the model's block manager on destruction.
 struct PagedState {
+#ifdef INSTINCT_KV_RESIDENCY
+    mutable DeviceModelState device;
+    mutable std::shared_ptr<const DeviceHostImage> cached_kv;
+#else
     DeviceModelState device;
+#endif
     const PagedDeviceModel* owner = nullptr;
     PagedState() = default;
     explicit PagedState(const PagedDeviceModel* model);
@@ -86,6 +94,28 @@ public:
     }
 
     State new_state() const { return State(this); }
+#ifdef INSTINCT_KV_RESIDENCY
+    void enable_residency_cache() { residency_enabled_ = true; }
+    bool cache_state(State* state) const;
+    std::size_t cached_blocks() const { return residency_.resident_blocks(); }
+    std::size_t residency_boundary(const State& state) const {
+        if (!state.cached_kv) return 0;
+        std::vector<scheduler::ResidencyTree::Key> path;
+        for (const auto& block : state.cached_kv->blocks) {
+            path.push_back(reinterpret_cast<scheduler::ResidencyTree::Key>(block.get()));
+        }
+        return residency_.boundary(path);
+    }
+    void print_residency_stats() const {
+        if (!residency_enabled_) return;
+        std::fprintf(stderr, "KV residency: cached=%zu nodes=%zu hits=%llu restored=%llu evicted=%llu sources=%llu\n",
+                     cached_blocks(), residency_.nodes().size(),
+                     static_cast<unsigned long long>(residency_hits_),
+                     static_cast<unsigned long long>(residency_restores_),
+                     static_cast<unsigned long long>(residency_evictions_),
+                     static_cast<unsigned long long>(residency_sources_));
+    }
+#endif
 
     bool forward(const std::int32_t* tokens, int seq, State* state,
                  float* logits, std::string* error = nullptr) const;
@@ -136,8 +166,14 @@ public:
     // pins at most `bytes`. They save a later copy and nothing else, so they go
     // before any parked image.
     void trim_host_mirrors(std::size_t bytes) const {
+#ifdef INSTINCT_KV_RESIDENCY
+        prune_residency();
+#endif
         for (int id = 0; id < pool_.blocks && host_image_bytes() > bytes; ++id) {
             if (mirror_[static_cast<std::size_t>(id)].use_count() == 1) {
+#ifdef INSTINCT_KV_RESIDENCY
+                invalidate_residency(id);
+#endif
                 forget_mirror(id);
             }
         }
@@ -156,6 +192,13 @@ private:
     void set_mirror(int id, std::shared_ptr<const HostKvBlock> block) const;
     void forget_mirror(int id) const;
     bool reload_blocks(const HostImage& image, State* destination) const;
+    bool offload_blocks(const State& source, HostImage* image) const;
+#ifdef INSTINCT_KV_RESIDENCY
+    bool observe_residency(const HostImage& image, const std::vector<int>& ids) const;
+    void prune_residency() const;
+    void invalidate_residency(int id) const;
+    bool materialize_cached(const State& state) const;
+#endif
 
     std::vector<int> allocate_blocks(int count) const;
     // Frees blocks until `count` are available, asking the owner of cached
@@ -186,6 +229,13 @@ private:
     mutable std::vector<std::weak_ptr<DevicePagedReload>> pending_reload_;
 #endif
     mutable std::unordered_map<const HostKvBlock*, int> resident_;
+#ifdef INSTINCT_KV_RESIDENCY
+    bool residency_enabled_ = false;
+    mutable scheduler::ResidencyTree residency_;
+    mutable std::unordered_map<scheduler::ResidencyTree::Key, std::weak_ptr<const HostKvBlock>> host_nodes_;
+    mutable std::uint64_t residency_hits_ = 0, residency_restores_ = 0;
+    mutable std::uint64_t residency_evictions_ = 0, residency_sources_ = 0;
+#endif
 };
 
 inline PagedState::PagedState(const PagedDeviceModel* model)
@@ -195,7 +245,11 @@ inline PagedState::PagedState(const PagedDeviceModel* model)
 inline PagedState::~PagedState() { release(); }
 
 inline PagedState::PagedState(PagedState&& other) noexcept
-    : device(std::move(other.device)), owner(other.owner) {
+    : device(std::move(other.device)),
+#ifdef INSTINCT_KV_RESIDENCY
+      cached_kv(std::move(other.cached_kv)),
+#endif
+      owner(other.owner) {
     other.owner = nullptr;
 }
 
@@ -203,6 +257,9 @@ inline PagedState& PagedState::operator=(PagedState&& other) noexcept {
     if (this != &other) {
         release();
         device = std::move(other.device);
+#ifdef INSTINCT_KV_RESIDENCY
+        cached_kv = std::move(other.cached_kv);
+#endif
         owner = other.owner;
         other.owner = nullptr;
     }
@@ -279,7 +336,21 @@ inline std::optional<PagedDeviceModel> PagedDeviceModel::create(
 }
 
 inline bool PagedDeviceModel::reclaim_blocks(int count) const {
+#ifdef INSTINCT_KV_RESIDENCY
+    prune_residency();
+#endif
     while (count > manager_.free_blocks()) {
+#ifdef INSTINCT_KV_RESIDENCY
+        if (residency_enabled_) {
+            const auto removed = residency_.reclaim(count - manager_.free_blocks(),
+                [&](int id) { return manager_.refcount(id) == 1; });
+            for (const auto& node : removed) {
+                release_ids({node.physical});
+                ++residency_evictions_;
+            }
+            if (!removed.empty()) continue;
+        }
+#endif
         if (!reclaim_ || !reclaim_()) return false;
     }
     return true;
@@ -310,6 +381,10 @@ inline void PagedDeviceModel::release_ids(
 
 inline void PagedDeviceModel::set_mirror(
     int id, std::shared_ptr<const HostKvBlock> block) const {
+#ifdef INSTINCT_KV_RESIDENCY
+    if (mirror_[static_cast<std::size_t>(id)] == block) return;
+    invalidate_residency(id);
+#endif
     forget_mirror(id);
     resident_[block.get()] = id;
     mirror_[static_cast<std::size_t>(id)] = std::move(block);
@@ -327,6 +402,14 @@ inline void PagedDeviceModel::forget_mirror(int id) const {
 }
 
 inline void PagedDeviceModel::release_state_blocks(PagedState* state) const {
+#ifdef INSTINCT_KV_RESIDENCY
+    if (state && state->cached_kv) {
+        state->device.paged.reset();
+        state->cached_kv.reset();
+        prune_residency();
+        return;
+    }
+#endif
     if (state != nullptr && state->device.paged.has_value()) {
 #ifdef INSTINCT_LAYER_RELOAD
         state->device.paged->reload.reset();
@@ -341,6 +424,9 @@ inline bool PagedDeviceModel::prepare_state(PagedState* state, int tokens) const
         return false;
     }
     if (tokens <= 0) return true;
+#ifdef INSTINCT_KV_RESIDENCY
+    if (!materialize_cached(*state)) return false;
+#endif
     const int need = manager_.blocks_for(tokens);
     if (need <= 0 || need > pool_.blocks) return false;
     if (!state->device.paged.has_value()) {
@@ -358,6 +444,9 @@ inline bool PagedDeviceModel::prepare_state(PagedState* state, int tokens) const
     // The append writes from `length` on (which a rewind may have moved back):
     // those blocks no longer match their host copies.
     for (int i = manager_.full_blocks(state->device.length); i < have; ++i) {
+#ifdef INSTINCT_KV_RESIDENCY
+        invalidate_residency(state->device.paged->blocks[static_cast<std::size_t>(i)]);
+#endif
         forget_mirror(state->device.paged->blocks[static_cast<std::size_t>(i)]);
     }
     if (have >= need) return true;
@@ -537,6 +626,9 @@ inline bool PagedDeviceModel::speculative_step(
 inline bool PagedDeviceModel::save_state(const State& state,
                                          Snapshot* snapshot) const {
     if (state.owner != this) return false;
+#ifdef INSTINCT_KV_RESIDENCY
+    if (!materialize_cached(state)) return false;
+#endif
 #ifdef INSTINCT_LAYER_RELOAD
     if (state.device.paged && state.device.paged->reload &&
         !state.device.paged->reload->finish()) return false;
@@ -547,6 +639,9 @@ inline bool PagedDeviceModel::save_state(const State& state,
 inline bool PagedDeviceModel::restore_state(State* state,
                                             const Snapshot& snapshot) const {
     if (state == nullptr || state->owner != this) return false;
+#ifdef INSTINCT_KV_RESIDENCY
+    if (!materialize_cached(*state)) return false;
+#endif
 #ifdef INSTINCT_LAYER_RELOAD
     if (state->device.paged && state->device.paged->reload &&
         !state->device.paged->reload->finish()) return false;
@@ -561,6 +656,20 @@ inline bool PagedDeviceModel::clone_state(const State& source,
         return false;
     }
     const int length = source.device.length;
+#ifdef INSTINCT_KV_RESIDENCY
+    if (source.cached_kv) {
+        if (!reload_blocks(*source.cached_kv, destination)) {
+            reset_destination(destination);
+            return false;
+        }
+        if (!model_.clone_state(source.device, &destination->device, false)) {
+            reset_destination(destination);
+            return false;
+        }
+        destination->device.paged->append_extent = source.cached_kv->append_extent;
+        return true;
+    }
+#endif
     if (length > 0) {
         if (!source.device.paged.has_value()) return false;
         const int full = manager_.full_blocks(length);
@@ -620,6 +729,19 @@ inline bool PagedDeviceModel::offload_state(const State& source,
 #endif
     HostImage parked;
     if (!model_.offload_state(source.device, &parked, false)) return false;
+#ifdef INSTINCT_KV_RESIDENCY
+    if (source.cached_kv) {
+        parked.blocks = source.cached_kv->blocks;
+        parked.append_extent = source.cached_kv->append_extent;
+    } else
+#endif
+    if (!offload_blocks(source, &parked)) return false;
+    *image = std::move(parked);
+    return true;
+}
+
+inline bool PagedDeviceModel::offload_blocks(const State& source, HostImage* image) const {
+    auto& parked = *image;
     const int length = source.device.length;
     const int need = length > 0 ? manager_.blocks_for(length) : 0;
     if (need > 0 && (!source.device.paged.has_value() ||
@@ -684,7 +806,6 @@ inline bool PagedDeviceModel::offload_state(const State& source,
 #ifdef INSTINCT_PROACTIVE_BACKUP
     if (source.device.paged) parked.append_extent = source.device.paged->append_extent;
 #endif
-    *image = std::move(parked);
     return true;
 }
 
@@ -712,6 +833,12 @@ inline bool PagedDeviceModel::reload_blocks(const HostImage& image,
         ids[static_cast<std::size_t>(i)] = found->second;
     }
     const int missing = need - static_cast<int>(held.size());
+#ifdef INSTINCT_KV_RESIDENCY
+    if (residency_enabled_) {
+        residency_hits_ += held.size();
+        residency_restores_ += static_cast<std::uint64_t>(missing);
+    }
+#endif
     std::vector<int> fresh = allocate_blocks(missing);
     if (static_cast<int>(fresh.size()) != missing) {
         release_ids(held);
@@ -811,4 +938,90 @@ inline bool PagedDeviceModel::reload_state(const HostImage& image,
 #endif
     return true;
 }
+
+#ifdef INSTINCT_KV_RESIDENCY
+inline void PagedDeviceModel::prune_residency() const {
+    if (!residency_enabled_) return;
+    for (;;) {
+        scheduler::ResidencyTree::Key victim = 0;
+        for (const auto& [key, node] : residency_.nodes()) {
+            if (!node.children.empty()) continue;
+            const auto found = host_nodes_.find(key);
+            if ((node.physical >= 0 && mirror_[static_cast<std::size_t>(node.physical)].use_count() == 1) ||
+                (node.physical < 0 && (found == host_nodes_.end() || found->second.expired()))) {
+                victim = key;
+                break;
+            }
+        }
+        if (!victim) break;
+        const auto removed = residency_.erase_leaf(victim);
+        host_nodes_.erase(victim);
+        if (removed->physical >= 0) release_ids({removed->physical});
+    }
+}
+
+inline void PagedDeviceModel::invalidate_residency(int id) const {
+    if (!residency_enabled_ || !mirror_[static_cast<std::size_t>(id)]) return;
+    const auto key = reinterpret_cast<scheduler::ResidencyTree::Key>(mirror_[static_cast<std::size_t>(id)].get());
+    const auto removed = residency_.erase_subtree(key);
+    for (const auto& node : removed) {
+        host_nodes_.erase(node.key);
+        if (node.physical >= 0) {
+            manager_.release(node.physical);
+            if (node.physical != id) forget_mirror(node.physical);
+        }
+    }
+}
+
+inline bool PagedDeviceModel::observe_residency(const HostImage& image,
+                                               const std::vector<int>& ids) const {
+    const int full = manager_.full_blocks(image.length);
+    if (static_cast<int>(ids.size()) < full || static_cast<int>(image.blocks.size()) < full) return false;
+    prune_residency();
+    std::vector<scheduler::ResidencyTree::Key> path;
+    std::vector<int> slots;
+    for (int i = 0; i < full; ++i) {
+        const auto& block = image.blocks[static_cast<std::size_t>(i)];
+        const auto key = reinterpret_cast<scheduler::ResidencyTree::Key>(block.get());
+        const auto known = host_nodes_.find(key);
+        if (known != host_nodes_.end() && known->second.lock() != block) return false;
+        path.push_back(key);
+        slots.push_back(ids[static_cast<std::size_t>(i)]);
+    }
+    auto retained = residency_.observe(path, slots);
+    if (!retained) return false;
+    for (int id : *retained) manager_.retain(id);
+    for (int i = 0; i < full; ++i) host_nodes_[path[static_cast<std::size_t>(i)]] = image.blocks[static_cast<std::size_t>(i)];
+    return true;
+}
+
+inline bool PagedDeviceModel::cache_state(State* state) const {
+    if (!residency_enabled_) return true;
+    if (!state || state->owner != this || state->device.failed) return false;
+    if (state->cached_kv) return true;
+    if (!state->device.paged) return false;
+    if (state->device.paged->reload && !state->device.paged->reload->finish()) return false;
+    auto image = std::make_shared<HostImage>();
+    image->length = state->device.length;
+    if (!offload_blocks(*state, image.get()) ||
+        !observe_residency(*image, state->device.paged->blocks)) return false;
+    state->device.paged->reload.reset();
+    release_ids(state->device.paged->blocks);
+    state->device.paged.reset();
+    state->cached_kv = std::move(image);
+    ++residency_sources_;
+    return true;
+}
+
+inline bool PagedDeviceModel::materialize_cached(const State& state) const {
+    if (!state.cached_kv) return true;
+    State restored = new_state();
+    if (!reload_blocks(*state.cached_kv, &restored)) return false;
+    restored.device.paged->append_extent = state.cached_kv->append_extent;
+    state.device.paged = std::move(restored.device.paged);
+    restored.device.paged.reset();
+    state.cached_kv.reset();
+    return true;
+}
+#endif
 }  // namespace instinct::models::qwen38::cuda

@@ -244,6 +244,10 @@ public:
         return true;
     }
 
+    bool cache_source() {
+        return cache_source_if(model_, &state_, 0);
+    }
+
     // Rebuilds the device state from an image produced by offload(). The
     // session must hold the empty state offload() left behind.
     template <typename Image>
@@ -252,6 +256,10 @@ public:
             if (!model_.reload_state(image, &state_)) {
                 state_ = model_.new_state();
                 return reject(error, "reload_state failed");
+            }
+            if (!cache_source()) {
+                state_ = model_.new_state();
+                return reject(error, "cache_state failed");
             }
         } catch (const std::exception& exception) {
             if (error != nullptr) *error = exception.what();
@@ -433,6 +441,11 @@ public:
     Session& operator=(Session&&) = delete;
 
 private:
+    template <typename M, typename S>
+    static auto cache_source_if(const M& model, S* state, int)
+        -> decltype(model.cache_state(state), bool()) { return model.cache_state(state); }
+    template <typename M, typename S>
+    static bool cache_source_if(const M&, S*, long) { return true; }
     // Takes `source`'s model state as that of `count` tokens of `tokens`.
     bool adopt_state(const Session& source, const std::int32_t* tokens, int count,
                      std::string* error) {

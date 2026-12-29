@@ -323,6 +323,16 @@ public:
             static_cast<std::size_t>(prompt_len) > budget_) {
             return nullptr;
         }
+        if (!session.cache_source()) return nullptr;
+#ifdef INSTINCT_KV_RESIDENCY
+        while (host_over_ && host_over_()) {
+            auto victim = first_parked(nullptr);
+            if (victim == entries_.end()) victim = first_resident();
+            if (victim == entries_.end()) return nullptr;
+            drop(victim);
+            ++evictions_;
+        }
+#endif
         // One entry per exact prompt: the trie keeps only the newest id, so an
         // older one would be unreachable yet still hold budget.
         if (const std::uint64_t old = trie_.longest_prefix(

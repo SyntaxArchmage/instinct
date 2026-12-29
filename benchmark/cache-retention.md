@@ -555,11 +555,52 @@ INSTINCT_TEST_MODEL=<model.gguf> nsys profile --capture-range=cudaProfilerApi \
   --capture-range-end=stop --trace=cuda <test_cuda_layer_reload>
 ```
 
+## M5：cached KV ownership 与 branch residency boundary
+
+新增 default OFF 的 `INSTINCT_KV_RESIDENCY`（依赖 M1a proactive backup 与 M3 layer reload）。
+immutable cached source 的 KV ownership 转交 residency tree，GPU 上仍保留 exact GDN/hidden
+anchor；actual live request 持有不可回收的 refs。tree 按 branch LRU 从 leaf 沿未分叉 chain
+回收，保留 ancestor-closed resident prefix。clone 只恢复 missing KV，partial block 独立复制；
+exact token trie 的 GDN anchor lookup 不变。cached source 不保留 non-owning paged binding。
+anchor 删除、mirror rewrite 与 host budget cleanup 同步清理 metadata/cache refs。
+
+真实 Qwen3.8-27B correctness 覆盖 shared fork、枝尾 reclaim、partial source、完整 logits
+exact parity、HostImage serialization、cached source 直接 decode、host budget 拒绝/驱逐，
+最终 cached=0/free=8。CPU tree/boundary 两项及 frontend/scheduler/harness 七项通过。
+两次 `/simplify` 及处置保存在 `var/cache-retention/residency-24g/`。首次未正确阻断 foreign
+GPU workload 的测试结果废弃；有效测试与性能运行均使用 conditional idle preflight/UUID Guard。
+
+同一 24,564 MiB cap（实际 free 24,562）、pool=613 blocks/78,464 tokens，4×32K、32次
+各追加128fresh、8output tokens。第一轮 baseline→candidate：warm wall 23.959s→22.265s
+（−7.07%），TTFT median 655.969ms→613.732ms（−6.44%），full elapsed
+164.661s→162.513s（−1.30%）；first4 −7.54%、rest28 −7.00%，RSS peak
+31,953,296KiB→30,175,688KiB。generated tokens 两边相同。
+
+candidate 的 resident hits=0、restored=8304blocks、evicted=8748、sources=36，host anchor
+promotions=0/demotions=24，baseline promotions=32/demotions=64。uniform four-task chronology
+仍使下次要用的枝全部退出，不能将收益归因为 partial-prefix hit。GDN anchor 常驻与 KV
+ownership 解耦减少了整条 Session 的 host promotion，但不是取消了 KV H2D。
+退出时 PrefillCache 已销毁，cached/nodes=0 是 cleanup 后统计，不能当运行 watermark。
+
+原始 source tar、patch、binaries、manifest、raw JSON/logs 在
+`var/cache-retention/residency-24g/`。首轮两个 raw measurement 与 token parity 已完成，汇总
+因 candidate promotion time=0 除零失败；harness 已修复为不可计算的 ratio 返回 null，
+从原始数据重新汇总，没有重跑 GPU。
+
+reverse candidate→baseline：warm wall 23.548s→22.463s（−4.61%），first4 −13.16%、
+rest28 −3.25%；full elapsed 163.953s→162.851s（−0.67%）。TTFT median
+618.974ms→619.455ms（+0.08%），median wall −0.015%，RSS peak
+31,955,448KiB→30,169,448KiB。generated tokens 一致，residency counters 与首轮完全相同。
+因此保留 default OFF prototype：两轮 warm 总时间及 rest28 收益为正，不能宣称 TTFT
+median 稳定提升，也不能宣称 partial-prefix hit 收益。下一项独立 M4 尾部 quota 对照 M5。
+reverse 运行过程中 M4 source 的准备不影响 immutable M5 binary；reverse provenance
+采用 M4 编辑前保存的 M5 snapshot，binary/source manifest 为对应实现的依据。
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
 - M3 已有 layer reload prototype，首次切换退化尚需定位；仍缺真实分布与在线 deadline，不能确定 `x*`。
-- M4/M5/M7 只做了 CPU policy proxy，未接入 server 水位树、在线概率或免费枝尾放置。
+- M5 已接入 server residency tree，两轮 warm 总时间改善；M4 quota 与 M7 概率尚未验证。
 - M4 先校准 resident forward 的 layer deadline，M5 再实现 residency boundary，保留现有 exact GDN anchor lookup；同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？

@@ -729,7 +729,7 @@ bool DeviceModel::restore_state(DeviceModelState* state,
 }
 
 bool DeviceModel::clone_state(const DeviceModelState& source,
-                              DeviceModelState* destination) const {
+                              DeviceModelState* destination, bool copy_paged_kv) const {
     if (destination == nullptr || source.failed || destination->failed ||
         source.layers.size() != layers_.size() ||
         destination->layers.size() != layers_.size() || source.length < 0) {
@@ -744,8 +744,9 @@ bool DeviceModel::clone_state(const DeviceModelState& source,
     }
     const bool src_paged = source.paged.has_value();
     const bool dst_paged = destination->paged.has_value();
+    if (!copy_paged_kv && !dst_paged) return false;
     const bool copy_dense_kv = !src_paged && !dst_paged;
-    if (src_paged != dst_paged && source.length > 0 &&
+    if (copy_paged_kv && src_paged != dst_paged && source.length > 0 &&
         !clone_mixed_kv(source, *destination)) {
         return false;
     }
@@ -777,7 +778,7 @@ bool DeviceModel::clone_state(const DeviceModelState& source,
     if (!copy_layer(source.mtp, &destination->mtp, source.mtp_length)) {
         return false;
     }
-    if (src_paged && dst_paged && source.length > 0) {
+    if (copy_paged_kv && src_paged && dst_paged && source.length > 0) {
         const auto shape = paged_pool_geometry(config_, source.paged->pool);
         if (!shape) return false;
         const DevicePagedState& src = *source.paged;

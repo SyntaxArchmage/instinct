@@ -292,6 +292,12 @@ def source_identity():
         "inference/models/qwen3.8-27b/cuda/paged_kv.h",
         "inference/models/qwen3.8-27b/cuda/paged_model.h",
         "inference/models/qwen3.8-27b/cuda/paged_reload.h",
+        "inference/include/scheduler/residency_tree.h",
+        "inference/include/frontend/prefill_cache.h",
+        "inference/include/frontend/session.h",
+        "inference/tests/unit/test_residency_tree.cpp",
+        "inference/tests/unit/test_cuda_residency.cpp",
+        "inference/apps/server/main.cpp",
         "CMakeLists.txt", "inference/CMakeLists.txt")]
     return {"commit": commit, "dirty": bool(subprocess.check_output(
         ["git", "status", "--porcelain"], cwd=ROOT)),

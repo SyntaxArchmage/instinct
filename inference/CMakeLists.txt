@@ -117,6 +117,9 @@ if(INSTINCT_WITH_CUDA)
   if(INSTINCT_PROACTIVE_BACKUP)
     target_compile_definitions(instinct_models_cuda PUBLIC INSTINCT_PROACTIVE_BACKUP=1)
   endif()
+  if(INSTINCT_KV_RESIDENCY)
+    target_compile_definitions(instinct_models_cuda PUBLIC INSTINCT_KV_RESIDENCY=1)
+  endif()
 endif()
 
 add_library(instinct_frontend INTERFACE)
@@ -216,6 +219,9 @@ if(BUILD_TESTING)
   add_executable(test_radix_block_cache tests/unit/test_radix_block_cache.cpp)
   target_link_libraries(test_radix_block_cache PRIVATE instinct_scheduler instinct_warnings)
   add_test(NAME scheduler.radix_block_cache COMMAND test_radix_block_cache)
+  add_executable(test_residency_tree tests/unit/test_residency_tree.cpp)
+  target_link_libraries(test_residency_tree PRIVATE instinct_scheduler instinct_warnings)
+  add_test(NAME scheduler.residency_tree COMMAND test_residency_tree)
 
   # The boundary is only real if something checks it: the scheduler may see
   # the standard library and its own headers, nothing else in inference/.
@@ -236,6 +242,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_cuda_layer_reload PRIVATE instinct_models_cuda instinct_scheduler instinct_warnings)
     add_test(NAME model.cuda_layer_reload COMMAND test_cuda_layer_reload)
     set_tests_properties(model.cuda_layer_reload PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(test_cuda_residency tests/unit/test_cuda_residency.cpp)
+    target_include_directories(test_cuda_residency PRIVATE src models)
+    target_link_libraries(test_cuda_residency PRIVATE instinct_models_cuda instinct_scheduler instinct_runtime instinct_warnings)
+    add_test(NAME model.cuda_residency COMMAND test_cuda_residency)
+    set_tests_properties(model.cuda_residency PROPERTIES SKIP_RETURN_CODE 77)
 
     foreach(name cuda_rms_norm cuda_linear cuda_rope cuda_attention
                  cuda_paged_attention cuda_gdn_step cuda_elementwise cuda_conv1d

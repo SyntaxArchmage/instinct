@@ -2769,7 +2769,15 @@ int main(int argc, char** argv) {
                                  paged_error.c_str());
                     return 1;
                 }
-                return serve(*paged, *gguf, eos_token, options);
+#ifdef INSTINCT_KV_RESIDENCY
+                if (kv_cache_config.kv_tier == instinct::runtime::KvTier::HostOffload &&
+                    kv_cache_config.host_cache_tokens > 0) paged->enable_residency_cache();
+#endif
+                const int result = serve(*paged, *gguf, eos_token, options);
+#ifdef INSTINCT_KV_RESIDENCY
+                paged->print_residency_stats();
+#endif
+                return result;
             }
             return serve(*model, *gguf, eos_token, options);
 #else
