@@ -1,0 +1,121 @@
+{
+  "schema": "readout-suite.v1",
+  "id": "qwen35-9b-q4_0",
+  "version": 1,
+  "measurement": {
+    "kind": "cold-process",
+    "backend": "cuda",
+    "warmup": 0,
+    "prefill_chunk": 128
+  },
+  "cases": {
+    "ctx-128": {
+      "prompt": {
+        "kind": "range",
+        "start": 1,
+        "count": 128
+      },
+      "decode_steps": 16,
+      "promote": false,
+      "gate": false
+    },
+    "ctx-1024": {
+      "prompt": {
+        "kind": "range",
+        "start": 1,
+        "count": 1024
+      },
+      "decode_steps": 16,
+      "promote": true,
+      "gate": true
+    },
+    "ctx-4096": {
+      "prompt": {
+        "kind": "range",
+        "start": 1,
+        "count": 4096
+      },
+      "decode_steps": 16,
+      "promote": true,
+      "gate": true
+    },
+    "ctx-16384": {
+      "prompt": {
+        "kind": "range",
+        "start": 1,
+        "count": 16384
+      },
+      "decode_steps": 16,
+      "promote": true,
+      "gate": true
+    }
+  },
+  "tiers": {
+    "smoke": {
+      "reps": 3,
+      "cases": [
+        "ctx-128",
+        "ctx-1024"
+      ],
+      "promotion": false
+    },
+    "standard": {
+      "reps": 3,
+      "cases": [
+        "ctx-128",
+        "ctx-1024",
+        "ctx-4096",
+        "ctx-16384"
+      ],
+      "promotion": true
+    }
+  },
+  "parity": {
+    "logits": [
+      {
+        "id": "logits-4",
+        "prompt": {
+          "kind": "range",
+          "start": 1,
+          "count": 4
+        },
+        "atol": 0.5,
+        "rtol": 0.001
+      },
+      {
+        "id": "logits-128",
+        "prompt": {
+          "kind": "range",
+          "start": 1,
+          "count": 128
+        },
+        "atol": 1.0,
+        "rtol": 0.001
+      }
+    ],
+    "generation": [
+      {
+        "id": "generation-64",
+        "prompt": {
+          "kind": "range",
+          "start": 1,
+          "count": 64
+        },
+        "n_tokens": 16
+      },
+      {
+        "id": "generation-128",
+        "prompt": {
+          "kind": "range",
+          "start": 1,
+          "count": 128
+        },
+        "n_tokens": 16,
+        "gate": false
+      }
+    ]
+  },
+  "promotion": {
+    "min_score": 1.02
+  }
+}
