@@ -1154,6 +1154,41 @@ commit前已人工检查working diff的简化与安全前提，记录在simplify
 没有callable `/simplify`接口，此为manual fallback，未冒称执行slash command。
 
 
+
+## M13：mixed-forward 的 projection preflight
+
+当前 `run_batch` 先逐条 `feed_prefill`，再调用一次 `decode_batch`；后者每state
+只追加一个token。M13需将rowwise projection/MLP合并，同时为attention的causal
+position和GDN conv/recurrent保留sequence边界。把同一prefill state重复放入
+现有decode_batch会改变递推语义，不采用。
+
+先检查一个代表性的GDN wqkv projection：Q4_0、10240×5120，126条prefill rows
+和两条decode rows，总预算128。比较分开的126+2两次production `linear` dispatch
+与合并128的一次dispatch，工作量相同。fixture构造weights/activation，不是实际
+hidden state；只包含一层的一个projection，不含KV、attention、GDN recurrence、
+其它weights或HTTP。仍使用同一idle H800 GPU1和24564MiBcap，不增加server
+capacity/context点。每order每路径10warmup+50calls。
+
+| projection-only metric | 正序 | 反序 |
+|---|---|---|
+| production dispatch OFF→merged | 0.099757→0.059064ms（−40.79%） | 0.099120→0.059037ms（−40.44%） |
+| uniform WGMMA OFF→merged | 0.124989→0.058335ms（−53.33%） | 0.130636→0.058305ms（−55.37%） |
+
+production对照126rows用WGMMA、2rows用dp4a，合并全部用WGMMA；prefill rows
+逐值exact一致，decode两行的20480个values全部不同，最大absolute difference
+0.0113029。两侧统一强制WGMMA后所有128rows逐值exact一致，且合并收益仍在，
+说明row fusion本身没有引入差异，原差异来自dispatch选择。uniform仅为诊断，
+没有修改production plan或放宽correctness gate。invocation counters确认production
+对照每rep各一次default/arm，合并一次arm；uniform对照两次arm，合并一次arm。
+
+这是继续实现mixed-forward的operator证据，不能推算server整体收益或称M13完成。
+完整prototype必须验证source/clone、paged full-chunk/COW、GDN continuation、失败
+state处理与serial logits/tokens，尤其是decoderows切换arm对最终tokens的影响。
+原16token dp4a tile负结果不等同这一机制。源码、冻结首版probe/runner、两轮每版
+raw、cap/UUID manifests和analysis在`var/cache-retention/m13-mixed/`；没有M13
+runtime改动。当前profile范围排除模型加载与其它层，不能断言完整forward的bottleneck。
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
@@ -1162,6 +1197,7 @@ commit前已人工检查working diff的简化与安全前提，记录在simplify
 - M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
 - M9 已保留paged dedup waiter的deadline轮询；完整dedup queue_ms、online值得等判断、disconnect及多waiter开销仍待验证。
 - M12 两版shared attention operator原型均退化，runtime已撤回；任务表与CTA/split粒度还有没有更合适的实现？E5 Owner真实shared长度仍缺输入。
+- M13 projection合并在相同row预算下有operator收益；统一arm时exact一致，但production decode切换arm存在数值差异。完整mixed-forward/state continuation及单点server收益仍待验证。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
 - 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。
