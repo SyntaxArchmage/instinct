@@ -13,6 +13,9 @@
 #include "qwen3.8-27b/kv_geometry.h"
 #include "qwen3.8-27b/model.h"
 #include "scheduler/kv_blocks.h"
+#ifdef INSTINCT_KV_ADMISSION
+#include "scheduler/kv_claims.h"
+#endif
 #include "scheduler/scheduler.h"
 #include "runtime/kv_cache_config.h"
 #include "scheduler/prompt_trie.h"
@@ -1540,11 +1543,6 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         constexpr int cow_headroom_blocks = 1;
         return instinct::scheduler::blocks_for(device_block_tokens, tokens) + cow_headroom_blocks;
     };
-    const auto kv_used = [&] {
-        std::int64_t blocks = 0;
-        for (const auto& [id, entry] : live) blocks += entry.reserved_kv_blocks;
-        return blocks;
-    };
 #endif
     // Pending-dedup state. `inflight` holds the prompt of every live request that
     // is still prefilling toward a cache entry; a new request that shares a long
@@ -1678,6 +1676,27 @@ void run_executor(const ModelT& model, TaskQueue* queue,
     };
     InterleavedSessions<ModelT> driver(model, &scheduler, on_token, cancel,
                                        on_prompt, max_concurrency, on_sample, on_checkpoint);
+#ifdef INSTINCT_KV_ADMISSION
+    const auto kv_claim = [&](const instinct::frontend::GenerateQuery& query) {
+        instinct::scheduler::KvClaims claims;
+        for (const auto& [id, entry] : live) {
+#ifdef INSTINCT_KV_ADMISSION_SHARED
+            const auto* session = driver.find(id);
+            claims.add(entry.reserved_kv_blocks,
+                       session ? session->allocation_blocks() : std::vector<int>{});
+#else
+            (void)id;
+            claims.add(entry.reserved_kv_blocks, {});
+#endif
+        }
+#ifdef INSTINCT_KV_ADMISSION_SHARED
+        return std::make_pair(claims.used(), claims.need(kv_need(query),
+            cache.exact_allocation_blocks(query.tokens.data(), static_cast<int>(query.tokens.size()))));
+#else
+        return std::make_pair(claims.used(), claims.need(kv_need(query), {}));
+#endif
+    };
+#endif
 
     // Everything a popped task owes before it runs: the abandoned check, the
     // queue-latency readout (a wait that expired while queued is not latency of
@@ -1951,7 +1970,8 @@ void run_executor(const ModelT& model, TaskQueue* queue,
                     task.writer->finish();
                     return;
                 }
-                if (need > device_pool_blocks - kv_used()) {
+                const auto [used, additional] = kv_claim(*query);
+                if (additional > device_pool_blocks - used) {
                     ++capacity_waits;
                     capacity_waiter.emplace(DeferredTask{std::move(task), std::move(active), queue_ns});
                     return;
@@ -2004,8 +2024,9 @@ void run_executor(const ModelT& model, TaskQueue* queue,
             auto& held = *capacity_waiter;
             const auto& query = std::get<instinct::frontend::GenerateQuery>(held.task.payload);
             const bool cancelled = task_cancelled(held.task.writer, server_stopping, held.task.deadline);
+            const auto [used, additional] = kv_claim(query);
             if (cancelled || (driver.active() < max_concurrency &&
-                kv_need(query) <= device_pool_blocks - kv_used())) {
+                additional <= device_pool_blocks - used)) {
                 const auto queue_ns = cancelled ? 0 : instinct::frontend::elapsed_ns(held.task.enqueued_at);
                 stats->queue_ns.fetch_sub(held.queue_ns, std::memory_order_relaxed);
                 stats->queue_ns.fetch_add(queue_ns, std::memory_order_relaxed);

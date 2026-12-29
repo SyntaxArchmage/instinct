@@ -129,6 +129,9 @@ if(INSTINCT_WITH_CUDA)
   if(INSTINCT_KV_TOUCH)
     target_compile_definitions(instinct_models_cuda PUBLIC INSTINCT_KV_TOUCH=1)
   endif()
+  if(INSTINCT_KV_ADMISSION_SHARED)
+    target_compile_definitions(instinct_models_cuda PUBLIC INSTINCT_KV_ADMISSION_SHARED=1)
+  endif()
 endif()
 
 add_library(instinct_frontend INTERFACE)
@@ -234,6 +237,9 @@ if(BUILD_TESTING)
   add_executable(test_residency_tree tests/unit/test_residency_tree.cpp)
   target_link_libraries(test_residency_tree PRIVATE instinct_scheduler instinct_warnings)
   add_test(NAME scheduler.residency_tree COMMAND test_residency_tree)
+  add_executable(test_kv_claims tests/unit/test_kv_claims.cpp)
+  target_link_libraries(test_kv_claims PRIVATE instinct_scheduler instinct_warnings)
+  add_test(NAME scheduler.kv_claims COMMAND test_kv_claims)
 
   # The boundary is only real if something checks it: the scheduler may see
   # the standard library and its own headers, nothing else in inference/.

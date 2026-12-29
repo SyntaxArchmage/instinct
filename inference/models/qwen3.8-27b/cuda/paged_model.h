@@ -98,6 +98,26 @@ public:
     void enable_residency_cache() { residency_enabled_ = true; }
     bool cache_state(State* state) const;
     std::size_t cached_blocks() const { return residency_.resident_blocks(); }
+    std::vector<int> allocation_blocks(const State& state) const {
+        if (!state.cached_kv) {
+            return state.device.paged ? state.device.paged->blocks : std::vector<int>{};
+        }
+        const auto& image = *state.cached_kv;
+        std::vector<int> ids;
+        const int full = manager_.full_blocks(image.length);
+        if (image.blocks.size() < static_cast<std::size_t>(full)) return ids;
+        ids.reserve(static_cast<std::size_t>(full));
+        for (int i = 0; i < full; ++i) {
+            const auto& block = image.blocks[static_cast<std::size_t>(i)];
+            const auto found = resident_.find(block.get());
+            if (found == resident_.end()) continue;
+            const int id = found->second;
+            if (manager_.refcount(id) > 0 && mirror_[static_cast<std::size_t>(id)] == block) {
+                ids.push_back(id);
+            }
+        }
+        return ids;
+    }
     std::size_t residency_boundary(const State& state) const {
         if (!state.cached_kv) return 0;
         return residency_.boundary(residency_path(*state.cached_kv, state.cached_kv->blocks.size()));

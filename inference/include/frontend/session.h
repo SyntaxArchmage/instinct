@@ -410,6 +410,11 @@ public:
     // logits until step()/accept_decoded() installs the next row, then the
     // newest token's.
     const std::vector<float>& logits() const { return logits_; }
+    // Read-only physical ownership metadata for capacity admission. Models
+    // without block-backed state provide no sharing evidence.
+    std::vector<int> allocation_blocks() const {
+        return allocation_blocks_if(model_, state_, 0);
+    }
     // True when `tokens` is exactly the completed prompt this session was
     // prefilled with and no token has been generated.
     bool matches_prompt(const std::int32_t* tokens, int count) const {
@@ -441,6 +446,11 @@ public:
     Session& operator=(Session&&) = delete;
 
 private:
+    template <typename M, typename S>
+    static auto allocation_blocks_if(const M& model, const S& state, int)
+        -> decltype(model.allocation_blocks(state)) { return model.allocation_blocks(state); }
+    template <typename M, typename S>
+    static std::vector<int> allocation_blocks_if(const M&, const S&, long) { return {}; }
     template <typename M, typename S>
     static auto cache_source_if(const M& model, S* state, int)
         -> decltype(model.cache_state(state), bool()) { return model.cache_state(state); }

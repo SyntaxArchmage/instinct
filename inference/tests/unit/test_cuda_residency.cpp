@@ -76,9 +76,11 @@ int main() {
         CHECK(paged->cached_blocks() == 8);
         CHECK(paged->free_blocks() == 0);
         CHECK(paged->residency_boundary(b) == 2);
+        CHECK(paged->allocation_blocks(b).size() == 2);  // evicted tail earns no credit
         {
             auto query = paged->new_state();
             CHECK(paged->clone_state(b, &query));
+            CHECK(paged->allocation_blocks(b) == paged->allocation_blocks(query));
             CHECK(!a.device.paged && !b.device.paged && !c.device.paged);
             CHECK(paged->decode(42, &query, actual.data(), &error));
             CHECK(actual == expected);
@@ -100,9 +102,12 @@ int main() {
             CHECK(paged->forward(prompt + 4, 4, &first, actual.data(), &error));
             CHECK(paged->cache_state(&first));
             CHECK(first.cached_kv->blocks.front() == anchor.cached_kv->blocks.front());
+            CHECK(paged->allocation_blocks(first).size() == 2);
+            CHECK(paged->allocation_blocks(anchor) == std::vector<int>{shared_id});
             auto fork = paged->new_state();
             CHECK(paged->clone_state(anchor, &fork));
             CHECK(fork.device.paged->blocks.front() == shared_id);
+            CHECK(paged->allocation_blocks(fork) == std::vector<int>{shared_id});
             CHECK(paged->forward(suffix_b, 4, &fork, actual.data(), &error));
             CHECK(paged->cache_state(&fork));
             CHECK(fork.cached_kv->blocks.front() == anchor.cached_kv->blocks.front());

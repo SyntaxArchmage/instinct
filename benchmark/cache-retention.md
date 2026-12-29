@@ -963,6 +963,71 @@ CUDA_VISIBLE_DEVICES="$RETENTION_GPU_UUID" python3 -I /home/albert/workspace/ins
 reverse使用独立out目录并追加 `--candidate-first`。cap只模拟capacity，保持H800
 compute/bandwidth；原测量的自动idle preflight、UUID绑定和exec cap在保存的run.py中。
 
+
+## M10：exact cached admission 按物理共享扣减预留
+
+新增 default OFF `INSTINCT_KV_ADMISSION_SHARED`，依赖既有 M5 residency 和 M10
+admission。每次 admission 从当前 live session 的 physical block IDs 重建 claims；
+重复持有的已分配 immutable full blocks 只计一次。exact、unparked、logits-valid
+cache source 可获得与 live blocks 相交的 credit；parked、fresh suffix、missing
+metadata 均保持保守预留。不按 token 相等推断物理共享，不改变 residency、refcount、
+clone 或 reload readiness。未来未分配 KV 和 COW headroom 继续完整预留。
+
+同一个24G capacity point：H800、cap24564MiB、pool73728tokens、4×32K setup、
+shared16K+private16K、128fresh suffix、三条同时请求、每条8output。两侧旧 admission、
+residency、touch、pageable anchors ON，early16K checkpoint ON，仅新 shared credit
+OFF/ON。普通 wave 主指标后另做 seeded temperature0.01 的 n2 group control。
+这是 synthetic shared-prefix workload，cap 模拟容量，保留 H800 compute/bandwidth。
+四条cache task的unique full-block工作集为82304tokens，超过73728tokens池；三条
+live prompt的unique KV为65920tokens，含未来decode/COW预留为66688tokens，能放下。
+旧logical预留为99456tokens，因此会不必要地将第三条排队。
+
+| 首轮/反向 metric | OFF→ON | reverse order |
+|---|---|---|
+| ordinary8-token wave wall | 233.120→155.714ms（−33.20%） | 227.339→252.131ms（+10.90%） |
+| n2 group control wall | 698.367→417.100ms（−40.27%） | 572.054→417.412ms（−27.03%） |
+| capacity waits（含两种wave） | 2→0 | 2→0 |
+| restored blocks | 198→198 | 198→198 |
+| resident hits / sources | 3267/8→3267/8 | 相同 |
+| evicted blocks | 267→268 | 相同 |
+
+每侧16条全部成功，普通与group tokens均匹配各自serial reference，也跨binary
+一致。消除排队并未减少 restore。ordinary短wave单次收益不稳定：反向candidate首条
+clone的prompt_ms95.288ms，另外两条queue_ms95.195/98.430ms；decode predicted_ms
+约131ms，与首轮132ms接近。不能只引用首轮−33.20%。n2两轮方向一致，但只是固定
+sample lifecycle control，不能宣称独立采样分布或普遍throughput收益。
+
+另尝试同一显存/输入点、128output、5wave。在baseline第3wave触发serial/concurrent
+生成tokens不一致，前两wave一致；candidate尚未测到。该次不计性能证据，尚未定位
+是否为batch数值差异或state问题。旧harness在失败gate前未保存第3wave，错误和前两
+wave保留；后续已改为先存raw再检查，保留严格parity，不放宽gate。
+
+随后在同一显存/输入点恢复8output，各侧重复10次ordinary wave，再做一次n2
+control；全部样本保留，未过滤首轮或outlier。每侧43条全部完成，failed/active/queue_depth
+均0，普通/serial/group与cross-binary tokens一致。只增加重复次数，不增加capacity或
+context点。反向candidate有一次234ms的clone相关outlier，保留在mean与分布中。
+
+| 10-wave metric | OFF→ON | reverse order |
+|---|---|---|
+| ordinary median | 224.258→150.985ms（-32.67%） | 223.854→150.122ms（-32.94%） |
+| ordinary mean | 227.157→152.967ms（-32.66%） | 237.601→160.070ms（-32.63%） |
+| group control | 560.154→415.275ms（-25.86%） | 564.406→416.315ms（-26.24%） |
+| capacity waits（10ordinary+group） | 11→0 | 11→0 |
+
+保留default OFF prototype；收益仅针对这个exact/unparked/shared物理工作集。parked
+source、fresh suffix、其它cache模式、pending_dedup组合、FIFO公平性及更长decode的
+correctness仍待验证。两轮raw、冻结binaries/source、重复harness hash、analysis与reviews
+均在`var/cache-retention/m10-shared/`。最终harness补强了cross-binary group gate和
+失败raw保存；首轮重复运行用冻结旧wrapper，补强后对原raw检查均通过，反向运行使用
+最终wrapper。重复样本不是独立Owner请求分布，不作置信区间或通用性能宣称。
+
+C++ correctness：CPU claims/residency/boundary/frontend5项和既有harness10项通过；
+Guard real27B覆盖共享checkpoint、physical metadata、evicted tail不计credit、完整
+logits exact parity。`/simplify`两轮review及harness review/disposition保留在
+`var/cache-retention/m10-shared/`；初始C++source/binaries/manifests/source.patch均冻结，
+build-info为dirty `1e8f8da`，按same-source compile flag隔离，不宣称clean standard gate。
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
@@ -972,4 +1037,4 @@ compute/bandwidth；原测量的自动idle preflight、UUID绑定和exec cap在�
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
 - 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。
-- M10 单个24G synthetic burst消除了capacity failure；shared-prefix-aware reservation、其它cache modes、group samples与公平性能验证仍待完成。
+- M10 已保留单个24G capacity queue和exact/unparked物理共享credit；fair shared workload重复两轮median约−33%，n2 control通过。parked/fresh suffix、其它cache modes、pending_dedup/FIFO与更长decode correctness仍待完成。

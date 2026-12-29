@@ -116,6 +116,16 @@ public:
         return found == index_.end() ? 0 : static_cast<int>(found->second->prompt.size());
     }
 
+    // An unparked exact hit needs no promotion or shared-prefix recomputation.
+    // Admission may inspect it without touching LRU or acquiring model state.
+    std::vector<int> exact_allocation_blocks(const std::int32_t* prompt, int prompt_len) const {
+        if (prompt_len <= 0 || !eligible(static_cast<std::size_t>(prompt_len))) return {};
+        const auto found = index_.find(trie_.longest_prefix(
+            prompt, static_cast<std::size_t>(prompt_len), false));
+        if (found == index_.end() || found->second->image || !found->second->exact_ok) return {};
+        return found->second->session.allocation_blocks();
+    }
+
     // Approximate reuse: the longest resident entry, shorter than `prompt` and
     // longer than any exact prefix of it, that differs from `prompt`'s leading
     // tokens in at most `mismatches` places. Null when there is none. The
