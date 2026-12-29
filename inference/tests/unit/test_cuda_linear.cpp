@@ -3702,6 +3702,45 @@ void check_q5_k_two_lane_bitwise() {
     }
 }
 
+// The width-1 two-lane Q5_K decode dispatch now shares the even-block
+// specialization and folds the 9B ssm_out in_dim 4096 width: in_dim 4096 runs
+// <1,true,true,4096>, other even unit counts run <1,true,true>, and odd unit
+// counts keep the guarded <1,true>. All three must match the CPU reference and
+// stay bitwise with the multi-token decodes (which run their own even/guarded
+// launches) at the same width.
+void check_q5_k_width1_static_bitwise() {
+    // Q5_K quantizes its activations before dp4a, so the CPU reference carries
+    // the same ~2e-3 band as the prefill parity rows.
+    constexpr double kTolerance = 0.02;
+    {
+        constexpr int out_dim = 4096;  // Qwen3.5-9B ssm_out
+        constexpr int in_dim = 4096;   // Qwen3.5-9B d_inner
+        const auto weight = instinct::test::q5_k_data(
+            static_cast<std::size_t>(out_dim) * in_dim);
+        check_parity(weight, instinct::kernel::kTypeQ5_K, out_dim, in_dim, 1,
+                     "cuda linear q5_k width1 static4096", true, kTolerance,
+                     kTolerance);
+        for (int seq = 2; seq <= 8; ++seq) {
+            check_prefill_batch_bitwise(weight, instinct::kernel::kTypeQ5_K,
+                                        out_dim, in_dim, seq,
+                                        "cuda linear q5_k width1 static4096");
+        }
+    }
+    // Even (4 units -> <1,true,true>) and odd (3 units -> <1,true>) widths,
+    // with an out_dim that leaves a partial trailing warp block.
+    for (const int in_dim : {1024, 768}) {
+        constexpr int out_dim = 257;
+        const auto weight = instinct::test::q5_k_data(
+            static_cast<std::size_t>(out_dim) * in_dim);
+        const char* name = in_dim == 1024 ? "cuda linear q5_k width1 even"
+                                          : "cuda linear q5_k width1 odd";
+        check_parity(weight, instinct::kernel::kTypeQ5_K, out_dim, in_dim, 1,
+                     name, true, kTolerance, kTolerance);
+        check_prefill_batch_bitwise(weight, instinct::kernel::kTypeQ5_K, out_dim,
+                                    in_dim, 4, name);
+    }
+}
+
 // The width-4 Q4_0/Q4_1 decode tail now runs the Rows=3 four-warp tile: each
 // warp covers three output rows and the 5120-row grid is ceil(5120/12)=427
 // blocks, with the last block clamping the rows past 5120 (5120 mod 12 = 8).
@@ -4653,6 +4692,7 @@ int main() {
         check_q6_k_decode_bitwise();
         check_q4_1_two_lane_bitwise();
         check_q5_k_two_lane_bitwise();
+        check_q5_k_width1_static_bitwise();
         check_q4_decode_rows3_bitwise();
         check_rms_norm_q4();
         check_q8_quantizer();

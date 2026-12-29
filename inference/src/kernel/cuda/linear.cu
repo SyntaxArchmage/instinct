@@ -1422,8 +1422,8 @@ __global__ void __launch_bounds__(
         // activations (byte 16*half); the min term is still carried once per
         // sub-block by half 0. The block-pair loop guards an odd block count
         // by clamping the out-of-range half's loads to block 0 and dropping its
-        // update; the even-block specialization used by the multi-token decode
-        // widths drops that guard because every lane's block is in range.
+        // update; the even-block specialization used by the decode widths
+        // drops that guard because every lane's block is in range.
         const WarpTile<1, Tokens> tile = warp_tile<1, Tokens>();
         if (tile.o >= out_dim) return;
         // A non-zero StaticInDim folds the deployed hidden width into the unit
@@ -2429,8 +2429,10 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
     // A single-token-tile launch (the decode widths, 1..8) uses the two-lane
     // per-subblock map; multi-tile prefill chunks (tokens > Tokens) keep the
     // four-lane body so their launch timings and accumulation order stay put.
-    // The deployed multi-token widths have an even block count, so they run
-    // the unguarded even-block specialization; odd counts keep the guard.
+    // The deployed decode widths have an even block count, so they run the
+    // unguarded even-block specialization; odd counts keep the guard. The
+    // one-token width also folds the 9B ssm_out in_dim 4096 (16 units) into the
+    // unit count, row bytes and activation/min-term strides.
     if (tokens == Tokens) {
         if constexpr (Tokens == 2 || Tokens == 4 ||
                       Tokens == kTokensPerWarp) {
@@ -2460,6 +2462,20 @@ void launch_q5k_dp4a_tile(const void* weight, const int8_t* xq, const float* xsc
                     tile_grid<Tokens, 1>(tokens, out_dim),
                     static_cast<const std::uint8_t*>(weight), xq, min_terms,
                     out_dim, in_dim, epilogue, y);
+            }
+        } else if constexpr (Tokens == 1) {
+            const auto launch = [&](auto kernel) {
+                launch_chain(true, kThreadsPerBlock, kernel,
+                    tile_grid<1, 1>(tokens, out_dim),
+                    static_cast<const std::uint8_t*>(weight), xq, min_terms,
+                    out_dim, in_dim, epilogue, y);
+            };
+            if (in_dim == 4096) {
+                launch(linear_q5k_dp4a_kernel<1, true, true, 4096>);
+            } else if ((in_dim / Q5_KBlock::kSize) % 2 == 0) {
+                launch(linear_q5k_dp4a_kernel<1, true, true>);
+            } else {
+                launch(linear_q5k_dp4a_kernel<1, true>);
             }
         } else {
             launch_chain(true, kThreadsPerBlock,
