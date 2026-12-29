@@ -2602,6 +2602,72 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                      static_cast<int>(blockIdx.y) * Tokens);
 }
 
+// Q8_0 has no four-lane lane mapping (a block is one 32-value group and eh_proj
+// only decodes), so its narrow rows cannot ride row_split_block; the generic
+// warp tile leaves out_dim=32 with one warp per row and four blocks. This block
+// is the same one-block-per-row split over Q8_0Block::warp_value: eight warps
+// stride the unit stream, one warp_sum per warp and token, a shared
+// eight-partial combine, and the shared epilogue store. The reduction order
+// differs from the warp tile (the F32 row split's tradeoff); batch and single
+// calls use the same order and stay bitwise with each other.
+template <int Tokens>
+__device__ __forceinline__ void q8_row_split_block(
+    const std::uint8_t* __restrict__ weight, const float* __restrict__ x,
+    int out_dim, int in_dim, EpilogueArgs epilogue, float* __restrict__ y,
+    int row, int first) {
+    constexpr int kWarps = kThreadsPerBlock / 32;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int units = in_dim / Q8_0Block::kSize;
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(units) * Q8_0Block::kBytes;
+    const std::uint8_t* row_base =
+        weight + static_cast<std::size_t>(row) * row_bytes;
+    const float* x_lane =
+        x + static_cast<std::size_t>(first) * in_dim + lane;
+    __shared__ float partial[kWarps][Tokens];
+    float sums[Tokens] = {};
+    // Unroll the one-token decode shape so four unit loads are in flight; the
+    // wider token tiles already carry Tokens activation loads per unit.
+#pragma unroll(Tokens == 1 ? 4 : 1)
+    for (int unit_index = warp; unit_index < units; unit_index += kWarps) {
+        const float weight_value = Q8_0Block::warp_value(
+            row_base + static_cast<std::size_t>(unit_index) * Q8_0Block::kBytes,
+            lane, 0);
+        const float* x_unit =
+            x_lane + static_cast<std::size_t>(unit_index) * Q8_0Block::kSize;
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            sums[t] += weight_value * x_unit[static_cast<std::size_t>(t) * in_dim];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+        const float total = warp_sum(sums[t]);
+        if (lane == 0) partial[warp][t] = total;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < Tokens) {
+        float total = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) total += partial[w][lane];
+        const std::size_t index =
+            static_cast<std::size_t>(first + lane) * out_dim + row;
+        store_epilogue(total, index, row, epilogue, y);
+    }
+}
+
+template <int Tokens>
+__global__ void __launch_bounds__(kThreadsPerBlock)
+    linear_q8_row_split_kernel(const std::uint8_t* __restrict__ weight,
+                               const float* __restrict__ x, int out_dim,
+                               int in_dim, EpilogueArgs epilogue,
+                               float* __restrict__ y) {
+    q8_row_split_block<Tokens>(weight, x, out_dim, in_dim, epilogue, y,
+                               static_cast<int>(blockIdx.x),
+                               static_cast<int>(blockIdx.y) * Tokens);
+}
+
 // Two matrices of the same shape over one token tile in a single launch:
 // blockIdx.y picks the (weight, epilogue, output) triple, blockIdx.z the tile.
 // Both branches run the identical block body, so each output is bitwise with
@@ -3165,6 +3231,18 @@ void launch_tile(const void* weight, const float* x, int tokens, int out_dim,
     if constexpr (kRowSplitLanePath<Unit> && Rows == 1) {
         if (row_split_lane_path<Unit>(out_dim)) {
             linear_row_split_kernel<Unit, Tokens>
+                <<<dim3(static_cast<unsigned>(out_dim),
+                        static_cast<unsigned>(tokens / Tokens)), kThreadsPerBlock>>>(
+                    static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim,
+                    epilogue, y);
+            return;
+        }
+    }
+    // Q8_0 has no lane path, so its narrow rows run the dedicated warp_value
+    // row split under the same out_dim envelope.
+    if constexpr (std::is_same_v<Unit, Q8_0Block> && Rows == 1) {
+        if (out_dim <= kNarrowRowMaxOutDim) {
+            linear_q8_row_split_kernel<Tokens>
                 <<<dim3(static_cast<unsigned>(out_dim),
                         static_cast<unsigned>(tokens / Tokens)), kThreadsPerBlock>>>(
                     static_cast<const std::uint8_t*>(weight), x, out_dim, in_dim,

@@ -4312,6 +4312,35 @@ void check_mlp_fused_down_q8() {
     }
 }
 
+// The narrow Q8_0 row split (Qwen3.5-9B's ssm_beta/ssm_alpha are Q8_0, out_dim
+// 32): out_dim <= 64 runs one block per output row with eight warps splitting
+// the reduction, and out_dim above the envelope keeps the generic warp tile.
+// Both paths must stay within the f32 tolerance of the CPU reference and
+// bitwise between batch and single calls (same reduction order per token).
+void check_q8_row_split() {
+    for (const int out_dim : {32, 48, 64, 65, 128}) {
+        const auto weight =
+            instinct::test::q8_0_data(static_cast<std::size_t>(out_dim) * 5120);
+        for (const int seq : {1, 2, 3, 8, 9}) {
+            char name[64];
+            std::snprintf(name, sizeof(name), "cuda linear q8_0 out=%d seq=%d",
+                          out_dim, seq);
+            check_parity(weight, instinct::kernel::kTypeQ8_0, out_dim, 5120, seq,
+                         name);
+        }
+        check_prefill_batch_bitwise(weight, instinct::kernel::kTypeQ8_0, out_dim,
+                                    5120, 8, "cuda linear q8_0 narrow decode");
+        if (out_dim == 32) {
+            check_epilogue(weight, instinct::kernel::kTypeQ8_0, 32, 5120, 2,
+                           EpilogueMode::Sigmoid,
+                           "cuda linear q8_0 narrow sigmoid");
+            check_epilogue(weight, instinct::kernel::kTypeQ8_0, 32, 5120, 2,
+                           EpilogueMode::SoftplusAffine,
+                           "cuda linear q8_0 narrow softplus_affine");
+        }
+    }
+}
+
 // Time the 27B MLP gate shape at the serving sweep's decode widths and at
 // prefill chunk widths; this is a readout, not a gate (no performance assert).
 // Prefill re-reads the weight once per 8-token tile, so the per-token cost
@@ -4361,5 +4390,6 @@ int main() {
         check_gdn_prologue_pair();
         check_q4_triple();
         check_gdn_batch_bitwise();
+        check_q8_row_split();
     });
 }
