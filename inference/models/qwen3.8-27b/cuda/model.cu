@@ -913,7 +913,18 @@ bool DeviceModel::write_host_image(std::ostream& out, const DeviceHostImage& ima
     put_layer(out, image.mtp);
     put_buffer(out, image.hidden);
     put_u64(out, image.blocks.size());
-    for (const auto& block : image.blocks) put_buffer(out, block->rows);
+    for (const auto& block : image.blocks) {
+        if (!block->extent) {
+            put_buffer(out, block->rows);
+            continue;
+        }
+        const std::size_t bytes = block->extent->size() / block->extent_blocks;
+        put_u64(out, bytes);
+        for (std::size_t slab = 0; slab < bytes / block->slab_bytes; ++slab) {
+            out.write(block->slab_data(static_cast<int>(slab)),
+                      static_cast<std::streamsize>(block->slab_bytes));
+        }
+    }
     return static_cast<bool>(out);
 }
 

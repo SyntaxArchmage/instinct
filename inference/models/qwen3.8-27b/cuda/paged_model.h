@@ -530,6 +530,41 @@ inline bool PagedDeviceModel::offload_state(const State& source,
     }
     std::vector<std::pair<int, std::shared_ptr<const HostKvBlock>>> copied;
     bool ok = true;
+#ifdef INSTINCT_HOST_EXTENTS
+    parked.blocks.resize(static_cast<std::size_t>(need));
+    std::vector<std::pair<int, int>> pending;
+    for (int i = 0; i < need; ++i) {
+        const int id = source.device.paged->blocks[static_cast<std::size_t>(i)];
+        if (i < manager_.full_blocks(length) && mirror_[static_cast<std::size_t>(id)]) {
+            parked.blocks[static_cast<std::size_t>(i)] = mirror_[static_cast<std::size_t>(id)];
+        } else {
+            pending.emplace_back(id, i);
+        }
+    }
+    std::sort(pending.begin(), pending.end());
+    for (std::size_t start = 0; ok && start < pending.size();) {
+        std::size_t end = start + 1;
+        while (end < pending.size() && end - start < 32 &&
+               pending[end].first == pending[end - 1].first + 1) ++end;
+        const int count = static_cast<int>(end - start);
+        auto extent = std::make_shared<runtime::cuda::PinnedBuffer>();
+        ok = extent->allocate(static_cast<std::size_t>(count) * pool_.block_bytes());
+        if (!ok) break;
+        for (std::size_t index = start; index < end; ++index) {
+            auto block = std::make_shared<HostKvBlock>();
+            block->extent = extent;
+            block->extent_blocks = count;
+            block->extent_index = static_cast<int>(index - start);
+            block->slab_bytes = pool_.block_slab_bytes();
+            parked.blocks[static_cast<std::size_t>(pending[index].second)] = block;
+            if (pending[index].second < manager_.full_blocks(length)) {
+                copied.emplace_back(pending[index].first, std::move(block));
+            }
+        }
+        ok = pool_.copy_extent(pending[start].first, count, extent->data(), count, 0, true);
+        start = end;
+    }
+#else
     for (int i = 0; ok && i < need; ++i) {
         const int id = source.device.paged->blocks[static_cast<std::size_t>(i)];
         const bool full = i < manager_.full_blocks(length);
@@ -544,6 +579,7 @@ inline bool PagedDeviceModel::offload_state(const State& source,
         if (full) copied.emplace_back(id, block);
         parked.blocks.push_back(std::move(block));
     }
+#endif
     // Also on failure: enqueued copies must land before their buffers go.
     if (cudaStreamSynchronize(nullptr) != cudaSuccess || !ok) return false;
     for (auto& [id, block] : copied) set_mirror(id, std::move(block));
@@ -567,12 +603,49 @@ inline bool PagedDeviceModel::reload_blocks(const HostImage& image,
         ids[static_cast<std::size_t>(i)] = found->second;
     }
     const int missing = need - static_cast<int>(held.size());
-    const std::vector<int> fresh = allocate_blocks(missing);
+    std::vector<int> fresh = allocate_blocks(missing);
     if (static_cast<int>(fresh.size()) != missing) {
         release_ids(held);
         return false;
     }
     bool ok = true;
+#ifdef INSTINCT_HOST_EXTENTS
+    std::sort(fresh.begin(), fresh.end());
+    std::vector<int> pending;
+    for (int i = 0; i < need; ++i) {
+        if (ids[static_cast<std::size_t>(i)] < 0) pending.push_back(i);
+    }
+    std::sort(pending.begin(), pending.end(), [&](int first, int second) {
+        const auto& left = image.blocks[static_cast<std::size_t>(first)];
+        const auto& right = image.blocks[static_cast<std::size_t>(second)];
+        if (left->extent != right->extent) {
+            return std::less<const void*>{}(left->extent.get(), right->extent.get());
+        }
+        return left->extent_index < right->extent_index;
+    });
+    for (std::size_t index = 0; index < pending.size(); ++index) {
+        ids[static_cast<std::size_t>(pending[index])] = fresh[index];
+    }
+    for (std::size_t start = 0; ok && start < pending.size();) {
+        const auto& block = image.blocks[static_cast<std::size_t>(pending[start])];
+        std::size_t end = start + 1;
+        if (block->extent) {
+            while (end < pending.size()) {
+                const auto& next = image.blocks[static_cast<std::size_t>(pending[end])];
+                if (next->extent != block->extent ||
+                    next->extent_index != block->extent_index + static_cast<int>(end - start) ||
+                    fresh[end] != fresh[end - 1] + 1) break;
+                ++end;
+            }
+            ok = pool_.copy_extent(fresh[start], static_cast<int>(end - start),
+                                   const_cast<void*>(block->extent->data()),
+                                   block->extent_blocks, block->extent_index, false);
+        } else {
+            ok = pool_.copy_block(fresh[start], const_cast<void*>(block->rows.data()), false);
+        }
+        start = end;
+    }
+#else
     for (int i = 0, next = 0; ok && i < need; ++i) {
         int& id = ids[static_cast<std::size_t>(i)];
         if (id >= 0) continue;
@@ -581,6 +654,7 @@ inline bool PagedDeviceModel::reload_blocks(const HostImage& image,
             id, const_cast<void*>(image.blocks[static_cast<std::size_t>(i)]->rows.data()),
             false);
     }
+#endif
     ok = cudaStreamSynchronize(nullptr) == cudaSuccess && ok &&
          model_.bind_paged_kv(&destination->device,
                               const_cast<DevicePagedKvPool*>(&pool_), ids);

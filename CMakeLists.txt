@@ -18,6 +18,9 @@ if(BUILD_TESTING)
     add_test(NAME benchmark.kv-cache-readout
              COMMAND Python3::Interpreter
                      "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/harness/test_kv_cache_bench.py")
+    add_test(NAME benchmark.cache-retention
+             COMMAND Python3::Interpreter
+                     "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/harness/test_cache_retention.py")
     add_test(NAME benchmark.approx-reuse
              COMMAND Python3::Interpreter
                      "${CMAKE_CURRENT_SOURCE_DIR}/benchmark/harness/test_approx_reuse.py")
@@ -60,6 +63,7 @@ option(INSTINCT_WITH_BENCHMARK_E2E
        "Also build the llama.cpp logits reference (requires model weights)" OFF)
 option(INSTINCT_WITH_CUDA "Build the CUDA kernel backend" OFF)
 option(INSTINCT_KV_F16 "Store the paged KV pool in f16 instead of f32" OFF)
+option(INSTINCT_HOST_EXTENTS "Use layer-major extents for paged host KV copies" OFF)
 if(INSTINCT_KV_F16)
   # Every translation unit that sees the pool must agree on its element.
   add_compile_definitions(INSTINCT_KV_F16=1)

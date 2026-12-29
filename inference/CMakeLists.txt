@@ -108,6 +108,9 @@ if(INSTINCT_WITH_CUDA)
   target_include_directories(instinct_models_cuda PUBLIC src PRIVATE models include)
   target_link_libraries(instinct_models_cuda PUBLIC instinct_models instinct_kernel_cuda
                         instinct_runtime_cuda PRIVATE CUDA::cudart instinct_warnings)
+  if(INSTINCT_HOST_EXTENTS)
+    target_compile_definitions(instinct_models_cuda PUBLIC INSTINCT_HOST_EXTENTS=1)
+  endif()
 endif()
 
 add_library(instinct_frontend INTERFACE)
@@ -214,6 +217,15 @@ if(BUILD_TESTING)
            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/test_scheduler_boundary.py")
 
   if(INSTINCT_WITH_CUDA)
+    add_executable(probe_cuda_retention tests/unit/probe_cuda_retention.cpp)
+    target_link_libraries(probe_cuda_retention PRIVATE CUDA::cudart instinct_warnings)
+
+    add_executable(test_cuda_host_extents tests/unit/test_cuda_host_extents.cpp)
+    target_include_directories(test_cuda_host_extents PRIVATE src models)
+    target_link_libraries(test_cuda_host_extents PRIVATE instinct_models_cuda instinct_warnings)
+    add_test(NAME model.cuda_host_extents COMMAND test_cuda_host_extents)
+    set_tests_properties(model.cuda_host_extents PROPERTIES SKIP_RETURN_CODE 77)
+
     foreach(name cuda_rms_norm cuda_linear cuda_rope cuda_attention
                  cuda_paged_attention cuda_gdn_step cuda_elementwise cuda_conv1d
                  cuda_l2_normalize cuda_embedding cuda_argmax)

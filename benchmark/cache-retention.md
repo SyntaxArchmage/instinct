@@ -1,0 +1,247 @@
+# Cache retention：2026-12-29 E3 实验
+
+本实验验证 `instinct-paper/notes/cache-retention-question.md` 与
+`instinct-evidence.md` 的 E3。基于 `7921176`，分支
+`experiment/cache-retention-20261229`。这是独立的实验实现，不是 engine promotion。
+
+## 实现与口径
+
+`harness/cache_retention.py` 实现 ancestor-closed cache，每次 admission 保护当前
+请求的整条路径，容量必须足够容纳一个请求。只淘汰 leaf；未访问的未来分叉不参与
+branch 判定。每个完整请求访问记到整条路径。
+
+对照有 leaf LRU、LFU、SLRU、opening priority、session recency、整枝退出、
+枝尾免费。LFU/SLRU/priority 采用与 SGLang `evict_policy.py` 类似的 score；
+本实验不是 SGLang 的完整实现，也不比较 framework 的端到端性能。
+session recency 只是信号 proxy，没有 session close 事件。
+
+整枝退出选择最冷 leaf，沿已观察到的独占 chain 退出，到 fork 停；最后一条 chain
+只退出满足 deficit 的长度。枝尾免费先选距离已观察 branch 尾端不超过固定额度的
+leaf，再按 LRU 退出。扫 1K、8K、32K、128K tokens 的额度，尚未实现在线 `p_b`
+和 `T_new / t_h` 估计。
+
+同时记录两种互斥设置：无 host tier 时的重算量；有无限 host backing、已完成
+write-through backup 时的取回量。后者不包含 eviction 时的 D2H 代价。
+不把两种设置的成本相加。没有计入 decode、并发 live request 的 pinning、GDN
+checkpoint、SSD 或有限 host 容量。
+
+Belady 对照逐 block 展开请求，允许保留不含祖先的集合。因此它是重算 token 数的
+relaxation lower bound，不是可实现的 radix policy，也不是时间指标的上界。
+
+## 第一组：paper fixture 的时间重排
+
+24 sessions × 30 requests，64-token block，独立前缀节点共 1,561,088 tokens。
+原始数据的 16-token block hash 每四个取一次，保留 64-token 边界的 chain identity。
+该 fixture 只保留每个 session 相对自身首请求的时间，所以 `aligned-start` 不是原始
+跨 session 时间线。`round-robin` 和每次切换连续处理 5 请求的 `task-bursts` 也都是
+人为顺序。synthetic 场景另标记，不代表 Owner 实测。
+
+210 个配置完成；表内变化指无限 host 下取回 token 数相对 LRU 的变化，负数更好。
+
+| 顺序 | GPU token 容量 | LRU 取回 tokens | 整枝退出变化 | 8K 枝尾免费变化 | LFU 变化 |
+|---|---:|---:|---:|---:|---:|
+| aligned-start | 524,288 | 656,448 | +2.03% | +338.79% | +492.00% |
+| round-robin | 524,288 | 18,693,888 | +0.07% | −13.44% | −47.80% |
+| round-robin | 1,048,576 | 4,506,176 | +2.65% | −66.22% | −67.78% |
+| task-switch（synthetic） | 98,304 | 802,816 | 0.00% | −47.73% | +0.13% |
+
+这组结果支持的结论：整枝退出与 leaf LRU 接近；固定免费额度具有明显的顺序和容量
+敏感性；频次策略也没有跨顺序的稳定优势。不能从挑出来的 round-robin 优势推断
+真实 PA 下有效。
+
+原始结果：worktree 内 `var/cache-retention/cpu.json`。包含全部配置、逐请求的
+token 数统计、relaxed Belady、fixture SHA-256、code commit 与 source SHA-256。
+不包含用户身份、对话或原始 block hash。
+
+## 第二组：原始时间线
+
+从 pinned release 的 119 个分片重新抽样。固定 seed 1、35 个 eligible user-weeks，
+恢复与 paper fixture **完全相同**的 24 sessions / 720 requests / block paths，唯一
+变化是全部 session 使用同一个时间原点。`chronological` 按原始 request start time 排序。
+这仍是经过长度过滤、每 session 前 30 请求的一个 user-week，不代表完整 PA 分布。
+
+| KV 容量 tokens | LRU 取回 tokens | 整枝退出 | 8K 枝尾免费 | LFU |
+|---|---:|---:|---:|---:|
+| 131,072 | 32,832 | 32,832 | 47,616（+45.03%） | 42,944（+30.80%） |
+| 262,144 | 2,880 | 2,880 | 21,440 | 37,952 |
+| 524,288 | 0 | 0 | 18,560 | 21,312 |
+| 1,048,576 | 0 | 0 | 0 | 4,416 |
+
+该样本不支持以固定免费额度替代 LRU；整枝退出与 leaf LRU 一致。整棵树超过
+容量不等于时间局部的工作集超过容量。第一组重排制造的取回压力不能当作原始时间线
+的实测。这里只报告 token 数，不把它们称为真实 engine 的 task completion time。
+
+原始结果为 `var/cache-retention/chronological.json`，fixture metadata 为
+`var/cache-retention/chronological-fixture.meta.json`。第一组全部 210 个配置另重复
+一次，逐请求计数和 Belady bounds 完全一致；重复结果为 `cpu-confirm.json`。
+
+## GPU 校准
+
+`inference/tests/unit/probe_cuda_retention.cpp` 测量 128–65,536 token 的 pinned
+H2D，32 个 slab、64 KiB/token，block 为 128 token。对照原有 block-major 主存布局的
+逐 block/逐 slab 拷贝与 layer-major 主存布局的 extent 8/128/512。
+布局与 extent 的收益合并测量，不能单独归因于其中一个。记录 wall time、CUDA event
+time、每次原始样本和 copy 数；逐 byte 验证各 layout 恢复相同的逻辑数据。
+
+在连续 idle 120 s 的 GPU 0（H800 PCIe）上完成 20 个配置，每个配置 3 次测量、
+1 次 warmup，全部通过 byte verification。
+
+| 取回 tokens | 原布局 copies / wall ms | extent=512 copies / wall ms | 搬运加速 |
+|---|---:|---:|---:|
+| 4,096 | 1,024 / 7.151 | 32 / 5.033 | 1.42× |
+| 16,384 | 4,096 / 27.290 | 32 / 18.760 | 1.45× |
+| 65,536 | 16,384 / 108.095 | 32 / 74.545 | 1.45× |
+
+大 extent 的 `t_h` 约 1.141 µs/token，取 16K 与 64K 两档单位 wall time 的 median。
+这个数包括本机 host/PCIe 条件，不是跨机器常数。原始样本及二进制 SHA-256 在
+`var/cache-retention/gpu/transfer-calibration.json`。
+
+`harness/cache_retention_gpu.py` 只在指定 GPU 没有 compute process、连续 idle 120 s
+后启动；`auto` 选择第一张满足条件的卡。按 GPU UUID 隔离其它卡的进程；测量中出现
+外来进程则终止本实验的 process 并拒绝结果。不停止其它任务。
+
+可选用当前 engine 的 f16 paged server、关闭 prompt cache，测量 cold prefill 深度
+曲线。由累计曲线差估计 suffix prefill 只是 cost model，未直接测量 warm suffix。
+`max(0, T_restore − T_new)` 只是理想 overlap 的 exposed wait，未实现层间流水，
+没有 layer fill/drain 和 PCIe contention；任何 predicted 字段都不是任务完成时间实测。
+
+已测 Qwen3.8-27B Q4_0、f16 paged KV、现有 CroqTile kernels、chunk=128，
+各档 3 次，cold prefill median 为：1K 0.316 s、4K 1.546 s、16K 10.419 s、
+32K 32.891 s。前 3 档与无 CroqTile 构建的首 token 对照为 9/9 一致，属于
+screening，不是 model quality parity gate。完整短曲线与 model/binary/source SHA-256
+在 `var/cache-retention/gpu-short-calibration.json`。
+
+原始时间线已经给出保留策略的负结果，不再为这一结论重复大 context cold prefill。
+没有对 32K 以上外推，因此不生成全 trace 的时间预测，不报告已验证的 `x*` 或流水收益。
+
+## 24G 单点真实 engine A/B
+
+main 的 `kv_cache_bench.py::suffix_cache_args` 为全部 suffix entries 预留容量，
+明确避免 eviction；`test_prefill_cache.cpp` 用 fake model 检查 demote/promote，
+`test_cuda_real_model.cpp` 包含 paged host reload 与共享 block 的 correctness case。
+这些 case 本身没有给出显存压力下的端到端性能对照。
+
+本次只选一个固定点：Qwen3.8-27B Q4_0、f16 paged KV、CroqTile、chunk=128、
+concurrency=1；四个互不共享前缀的 32,768-token task 轮流访问，各输出 8 个 greedy
+tokens。先完成四次 cold setup，再测 32 次 task 切换。host budget 为 524,288
+tokens，paged reserve 为 3,584 MiB。要求 pool 小于 131,072-token 工作集、至少
+32 次 promotion、每次完整 cache hit 且输出与 cold setup/base 完全相同。
+
+在 idle H800 PCIe GPU 0 上用 paper 的 `vram_cap.py --limit-mib 24564` 限制容量，
+启动时实际剩余 24,562 MiB。这模拟 24G capacity，compute 与带宽仍来自 H800，
+结果不能直接当作 RTX 3090/4090 的性能。
+
+baseline 为接入 host extent 之前保存的 main-equivalent server，候选仅开启
+`INSTINCT_HOST_EXTENTS=ON`，默认 OFF。候选按连续 physical blocks 建立最多 32-block
+的 layer-major pinned extent，按连续 host/device ranges 合并 D2H/H2D；保留各 logical
+block 的 identity、共享关系和原有持久化格式。LRU 与 admission policy 保持原实现。
+共享 extent 的释放粒度变粗，可能提高其它负载的 host memory 使用量。
+
+这是同一点的一次 A/B pair；32 次 steady requests 是同一个 server 内的样本，
+不是 32 次独立实验。cold setup、steady requests、promotion 累计时间分别报告。
+原始样本、server logs、memory、config 与 binary SHA-256 在
+`var/cache-retention/perf-24g/`，最终对照为 `ab.json`。
+
+两边 pool 均为 613 blocks / 78,464 tokens，均发生 34 次 demotion、32 次
+promotion，32 次 measured requests 全部 `cache_n=32768`、`prompt_n=0`，
+每个 8-token 输出与本 task 的 cold setup 相同，base/candidate 输出逐 token 相同。
+GPU UUID guard 没有检测到其它 compute process；实验结束已释放 server 与 cap。
+
+| 指标 | main baseline | host extent | 耗时减少 |
+|---|---:|---:|---:|
+| warm TTFT median | 80.219 ms | 63.637 ms | 20.67%（1.261×） |
+| warm 8-token 请求 wall median | 157.480 ms | 141.103 ms | 10.40%（1.116×） |
+| 全部 32 次 warm 请求 wall 总和 | 8.357 s | 7.473 s | 10.58%（1.118×） |
+| promotion 累计时间 | 5.276 s | 4.458 s | 15.50% |
+| demotion 累计时间 | 6.265 s | 5.456 s | 12.92% |
+| 四次 cold setup 请求 wall 总和 | 134.889 s | 134.495 s | 0.29% |
+| 完整运行（load + setup + warm） | 146.284 s | 144.993 s | 0.88% |
+
+首轮四次 warm 请求分别为 3.697 s / 3.289 s，包含首次 host backup/pinned allocation
+开销；随后 28 次请求总和为 4.661 s / 4.184 s（减少 10.23%）。所以收益并非只来自
+首轮。promotion/demotion 时间来自 server 的累计统计，与请求 wall 不是可直接相加
+的独立阶段，也不等于纯 H2D/D2H 时间。
+
+peak RSS 为 24,932,580 KiB / 24,929,260 KiB，本点未观察到 host memory 增长。
+NVML sampler 的 `peak_device_bytes` 为 null，不能据此声称测到了 peak VRAM；
+capacity pressure 由 cap 和实际 pool/working-set 大小验证。
+
+结论：这个固定 task-switch pressure point 支持 layer-major host extent 搬运的
+有效性，warm 请求约快 1.12×；cold prefill 主导的完整任务改善很小。它不验证
+新 retention policy 或层间流水，不代表真实 trace 或其它 GPU 上的普遍收益。
+
+validation：`model.cuda_host_extents` 通过 byte verification、range rejection、
+extent/legacy 持久化 bytes 一致性和 legacy reload；CPU replay 的 9 个 tests 通过。
+main 原有的 `frontend.prefill_cache` demote/promote 与 persistence tests 也通过。
+
+### Commit 前 `/simplify` 检查
+
+原始 review 在 `var/cache-retention/simplify-review.txt`。处理结果：
+
+- #2、#3 已修复：GPU launch 直接使用被监控卡的 UUID，并固定 `PCI_BUS_ID`；
+  replay 深度在 GPU launch 前检查，完整 calibration 在生成时间预测前写出。
+  增加 UUID launch test 后，CPU tests 共 10 个通过。
+- #1 不触发当前 repo 的 ODR 问题：包含 `paged_model.h` 的两个 TU 分别属于
+  server 和 `test_cuda_real_model`，均链接 `instinct_models_cuda`，继承 PUBLIC 宏。
+  保留 target 范围，避免把 model 实验宏扩散至无关 targets。
+- #4、#5 保留：OFF 是逐 block baseline；offload 按 physical ID 连续分组，reload
+  同时检查 extent identity、host slot 和 device ID 连续性，分组条件不同。
+- #6–#9 保留小型实验脚本的局部实现：probe 初始化与校验各自明确 offset；两个
+  harness 的配置与结果结构不同；small source files 的 hash、固定 source/scenario
+  清单没有引入额外框架。此次不扩大为通用 benchmark refactor。
+- #10 的 Belady 重复判断不成立：当前每个 scenario/capacity 只计算一次；各 policy
+  replay 重建 Tree 的 CPU 开销可接受。#11 的一秒监控为尽快拒绝 GPU contamination，
+  保持测量口径。#12 的绝对路径记录此次机器的真实复现条件，保留。
+- #13 的 OFF 判断不成立：已运行的 build 为 ON，且单点 A/B 覆盖 ON 的实际
+  offload/reload。partial/shared reload 的完整 real-model suite 本次未跑。
+  #14 保留现有 CMake option 风格：无 CUDA 时不构建该 backend，选项无运行效果。
+
+## 复现
+
+在该 worktree 根目录：
+
+```bash
+cmake -S . -B var/build-cuda-f16 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DINSTINCT_WITH_CUDA=ON -DINSTINCT_KV_F16=ON -DCMAKE_CUDA_ARCHITECTURES=90
+cmake --build var/build-cuda-f16 --target probe_cuda_retention instinct-server -j 8
+python3 benchmark/harness/test_cache_retention.py
+python3 benchmark/harness/cache_retention.py \
+  --fixture /home/albert/workspace/instinct-paper-private/freeinference.jsonl \
+  --out var/cache-retention/cpu.json
+python3 benchmark/harness/cache_retention_fixture.py /tmp/pa-freeinf-pn68v1 \
+  --out var/cache-retention/chronological-fixture.jsonl
+python3 benchmark/harness/cache_retention.py \
+  --fixture var/cache-retention/chronological-fixture.jsonl --orders chronological \
+  --out var/cache-retention/chronological.json
+cmake -S . -B var/build-cuda-croqtile-f16 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DINSTINCT_WITH_CUDA=ON -DINSTINCT_KV_F16=ON -DINSTINCT_WITH_CROQTILE=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=90 -DCROQTILE_ROOT=/home/albert/workspace/croqtile \
+  -DCUTLASS_ROOT=/home/albert/workspace/instinct-paper-private/fa3-src/cutlass-57e3cfb
+cmake --build var/build-cuda-croqtile-f16 --target probe_cuda_retention instinct-server -j 8
+python3 benchmark/harness/cache_retention_gpu.py --gpu auto \
+  --build var/build-cuda-croqtile-f16 \
+  --model /home/albert/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --out var/cache-retention/reproduced-gpu --reps 3 --max-prefill-tokens 32768
+```
+
+24G 单点对照在相同 CroqTile/f16 构建中先用 `INSTINCT_HOST_EXTENTS=OFF` 构建并保存
+baseline binary，再用 `ON` 构建 candidate；两者都基于 main `7921176`。
+等待 GPU 0 idle 后运行：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python3 -I /home/albert/workspace/instinct-paper/scripts/vram_cap.py \
+  --limit-mib 24564 -- python3 benchmark/harness/cache_retention_24g.py --gpu 0 \
+  --base var/cache-retention/perf-24g/base-server \
+  --candidate var/build-cuda-croqtile-f16/inference/instinct-server \
+  --model /home/albert/workspace/instinct/var/models/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf \
+  --out var/cache-retention/perf-24g
+```
+
+## OPEN
+
+- M1 的每枝 append-only 连续段与写满 block 提前备份仍未实现；目前只是 bounded extents。
+- M3 的层间 overlap 未实现；E1 尚缺真实 warm suffix 的 `T_new` 分布，不能确定 `x*`。
+- M4/M5/M7 只做了 CPU policy proxy，未接入 server 水位树、在线概率或免费枝尾放置。
+- 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
+- 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
+- 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。

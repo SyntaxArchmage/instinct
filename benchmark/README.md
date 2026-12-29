@@ -24,6 +24,8 @@
 | `harness/server_pareto_report.py` | 把 matrix/compare/baseline readout 归一化成 memory-vs-throughput Pareto 表 |
 | `harness/server_parity.py` | CI gate：server `/generate`（JSON/SSE/speculative±SSE）与 `/score` 对 CLI raw dump 的 parity |
 | `harness/kv_cache_bench.py` | paged KV exact-hit clone / suffix hit / cold prefill / cold decode A/B，写 `benchmark/readout/kv-cache.csv` 并重写 `README.md` 的 `kv-cache-readout` 表 |
+| `harness/cache_retention*.py` | E3 ancestor-closed policy replay、原始时间线 fixture 与 idle GPU 搬运/prefill 校准；实验口径与结果见 [cache-retention.md](cache-retention.md) |
+| `harness/cache_retention_24g.py` | 24G cap 下单个固定 pressure point，main 与 host extent 的真实 engine A/B，检查输出一致性和 host promotions |
 | `baseline/` | 竞品与 engine 基线：`llama_cpp.sh`、`instinct.sh`（manual smoke）与 committed readout baseline |
 | `results/` | 输出，gitignored |
 

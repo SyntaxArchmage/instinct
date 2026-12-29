@@ -72,6 +72,15 @@ struct DeviceHostLayer {
 // serves every image that holds it.
 struct HostKvBlock {
     runtime::cuda::PinnedBuffer rows;
+    std::shared_ptr<runtime::cuda::PinnedBuffer> extent;
+    int extent_blocks = 0;
+    int extent_index = 0;
+    std::size_t slab_bytes = 0;
+
+    const char* slab_data(int slab) const {
+        return static_cast<const char*>(extent->data()) +
+               (static_cast<std::size_t>(slab) * extent_blocks + extent_index) * slab_bytes;
+    }
 };
 
 struct DeviceHostImage {
