@@ -593,6 +593,16 @@ auto set_reclaim_if(const ModelT& model, std::function<bool()> reclaim, int)
 template <typename ModelT>
 void set_reclaim_if(const ModelT&, std::function<bool()>, long) {}
 
+#ifdef INSTINCT_KV_ADMISSION
+template <typename ModelT>
+auto kv_pool_if(const ModelT& model, int)
+    -> decltype(model.pool_blocks(), model.block_tokens(), std::pair<int, int>{}) {
+    return {model.block_tokens(), model.pool_blocks()};
+}
+template <typename ModelT>
+std::pair<int, int> kv_pool_if(const ModelT&, long) { return {kKvBlockTokens, 0}; }
+#endif
+
 // The cache side of an acquisition: whether the prompt was eligible at all and,
 // when it hit, the source and the prefix it covers. Both executors look up the
 // same way and report the same counters; they differ only in how a missing or
@@ -1386,6 +1396,9 @@ struct DrivenGeneration {
     bool cache_store = false;
     int samples = 1;
     int pin_s = 0;  // semantic pin, already gated by the server switch
+#ifdef INSTINCT_KV_ADMISSION
+    int reserved_kv_blocks = 0;
+#endif
 };
 
 // A task the driver cannot own, held until the model is free. At most one, and
@@ -1517,6 +1530,22 @@ void run_executor(const ModelT& model, TaskQueue* queue,
                                              options.background_prefill_chunk);
 
     std::unordered_map<int, DrivenGeneration<ModelT>> live;
+#ifdef INSTINCT_KV_ADMISSION
+    const auto [device_block_tokens, device_pool_blocks] = kv_pool_if(model, 0);
+    std::optional<DeferredTask> capacity_waiter;
+    std::size_t capacity_waits = 0;
+    const auto kv_need = [&](const instinct::frontend::GenerateQuery& query) {
+        const auto tokens = std::min<std::int64_t>(context,
+            static_cast<std::int64_t>(query.tokens.size()) + query.max_new_tokens);
+        constexpr int cow_headroom_blocks = 1;
+        return instinct::scheduler::blocks_for(device_block_tokens, tokens) + cow_headroom_blocks;
+    };
+    const auto kv_used = [&] {
+        std::int64_t blocks = 0;
+        for (const auto& [id, entry] : live) blocks += entry.reserved_kv_blocks;
+        return blocks;
+    };
+#endif
     // Pending-dedup state. `inflight` holds the prompt of every live request that
     // is still prefilling toward a cache entry; a new request that shares a long
     // prefix with one of them waits in `waiting` instead of prefilling the same
@@ -1682,6 +1711,9 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         entry.stream = query.stream;
         entry.deadline = task.deadline;
         entry.queue_ns = queue_ns;
+#ifdef INSTINCT_KV_ADMISSION
+        if (device_pool_blocks > 0) entry.reserved_kv_blocks = kv_need(query);
+#endif
         // The request is built before the prompt moves: make_request points at the
         // query's tokens, and the line after re-points it at the buffer the
         // entry now owns. The query is dead past this point, so the move is the
@@ -1890,6 +1922,42 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         // free: one owner of the model at a time.
         auto* query = std::get_if<instinct::frontend::GenerateQuery>(&task.payload);
         if (query != nullptr && !query->speculative) {
+#ifdef INSTINCT_KV_ADMISSION
+            if (device_pool_blocks > 0) {
+                if (task_cancelled(task.writer, server_stopping, task.deadline)) {
+                    if (peer_abandoned(task.writer, server_stopping)) {
+                        ++stats->queue_abandoned;
+                    } else {
+                        GenerationStats counters(stats, std::move(active), query->tokens.size(), false);
+                        const auto result = cancelled_prompt(false);
+                        (void)counters.finish(result);
+                        if (query->stream) {
+                            (void)task.writer->send(kSseHead);
+                            (void)task.writer->send(instinct::frontend::sse_finish_event(result, {}));
+                        } else {
+                            (void)send_json_body(task.writer,
+                                instinct::frontend::json_generate_result(result, {}),
+                                task.keep_alive, &counters);
+                        }
+                    }
+                    task.writer->finish();
+                    return;
+                }
+                const int need = kv_need(*query);
+                if (need > device_pool_blocks) {
+                    GenerationStats counters(stats, std::move(active), query->tokens.size(), false);
+                    counters.reject();
+                    (void)task.writer->send(make_error(503, "request exceeds paged KV capacity", task.keep_alive));
+                    task.writer->finish();
+                    return;
+                }
+                if (need > device_pool_blocks - kv_used()) {
+                    ++capacity_waits;
+                    capacity_waiter.emplace(DeferredTask{std::move(task), std::move(active), queue_ns});
+                    return;
+                }
+            }
+#endif
             if (options.pending_dedup) {
                 const auto [blocker, need] = find_blocker(*query);
                 if (blocker >= 0 &&
@@ -1917,7 +1985,11 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         batch.swap(ready);
         for (DeferredTask& held : batch) {
             // A freed waiter still needs a slot: the driver refuses past its cap.
-            if (driver.active() >= max_concurrency) {
+            if (driver.active() >= max_concurrency
+#ifdef INSTINCT_KV_ADMISSION
+                || capacity_waiter
+#endif
+            ) {
                 ready.push_back(std::move(held));
                 continue;
             }
@@ -1927,11 +1999,31 @@ void run_executor(const ModelT& model, TaskQueue* queue,
 
     std::vector<InterleavedResult> done;
     while (true) {
+#ifdef INSTINCT_KV_ADMISSION
+        if (capacity_waiter) {
+            auto& held = *capacity_waiter;
+            const auto& query = std::get<instinct::frontend::GenerateQuery>(held.task.payload);
+            const bool cancelled = task_cancelled(held.task.writer, server_stopping, held.task.deadline);
+            if (cancelled || (driver.active() < max_concurrency &&
+                kv_need(query) <= device_pool_blocks - kv_used())) {
+                const auto queue_ns = cancelled ? 0 : instinct::frontend::elapsed_ns(held.task.enqueued_at);
+                stats->queue_ns.fetch_sub(held.queue_ns, std::memory_order_relaxed);
+                stats->queue_ns.fetch_add(queue_ns, std::memory_order_relaxed);
+                auto resumed = std::move(held);
+                capacity_waiter.reset();
+                dispatch(resumed.task, std::move(resumed.active), queue_ns, true);
+            }
+        }
+#endif
         drain_ready();
         if (!live.empty()) {
             // Live sequences are driven whether or not anything new arrives, so
             // a free slot is filled without ever blocking on the queue.
-            while (!deferred && driver.active() < max_concurrency) {
+            while (!deferred && driver.active() < max_concurrency
+#ifdef INSTINCT_KV_ADMISSION
+                   && !capacity_waiter
+#endif
+            ) {
                 auto handoff = queue->try_pop();
                 if (!handoff) break;
                 const auto queue_ns = account(handoff->first);
@@ -1993,6 +2085,12 @@ void run_executor(const ModelT& model, TaskQueue* queue,
         std::fprintf(stderr, "instinct-server: cache: dedup_waits=%zu pin_overrides=%zu\n",
                      dedup_waits, cache.pins_overridden());
     }
+#ifdef INSTINCT_KV_ADMISSION
+    if (device_pool_blocks > 0) {
+        std::fprintf(stderr, "KV admission: pool_blocks=%d capacity_waits=%zu\n",
+                     device_pool_blocks, capacity_waits);
+    }
+#endif
     if (options.host_cache_tokens != 0) {
         if (options.idle_prefetch) {
             std::fprintf(stderr, "instinct-server: idle prefetch: promotions=%zu hits=%zu\n",

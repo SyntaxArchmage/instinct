@@ -735,6 +735,63 @@ source、patch、binaries、manifest、correctness logs、raw 正反 A/B 与 ana
 `var/cache-retention/pageable-anchors/`。下一项优先 M10：用真实 paged KV capacity
 约束 admission，并在暂时放不下时排队；M4 在线 quota 与其它规划仍保持 OPEN。
 
+## M10：真实 paged KV capacity admission 与等待
+
+新增 default OFF `INSTINCT_KV_ADMISSION`，只改变 interleaved server 的 paged 请求路径。
+原 scheduler BlockManager 仍是 `context × max_concurrency` 的 bookkeeping pool；
+新增 executor gate 按 model 的真实 block geometry 与 pool capacity 检查 live claims。
+每个请求保守预留 `min(context, prompt + max_new_tokens)` 的完整 KV，再加1个 COW
+headroom block。group samples 逐个运行，因此仍是一份 request claim；尚未测 n>1。
+inactive cache 可由 M5 residency reclaim 与现有 cache callback 释放，不计入 live claims；
+本轮仅验证 M5+host tier 的配置，不宣称其它 cache modes 已有同等保证。
+
+暂时不足时保留一个 capacity waiter，停止从 TaskQueue pop 后续请求，继续驱动 live
+请求；释放容量后先恢复 waiter，再处理其它 ready tasks。原有 ActiveCount 继续持有
+该请求，queue_ns 在恢复时更新一次。deadline/peer abandonment 不创建 model state；
+单请求超过 pool 时直接503，避免无限等待。非paged model 为 no-op，OFF 时不编译
+新增 ledger/waiter/cancellation 逻辑。不是 scheduler 与 device BlockManager 的合并。
+
+一个24G capacity point：24564MiB cap、H800 compute/bandwidth、相同 model/config，
+4×32K cold tasks，三条32K+128请求先串行得到 golden，再同时 exact-repeat，8output，
+max_concurrency=3。concurrency state reserve 使 pool 从原 con1 的78464变为
+**73728tokens/576blocks**；两侧均为这个pool，未做 capacity/context sweep。
+三份完整独立请求需要777blocks（含 COW），两份518blocks可容纳。
+baseline 为 `08e705c`，pageable GDN backup ON、KV admission OFF；candidate 只打开
+KV admission，timing instrumentation 两侧均 OFF。
+
+| 同点结果 | baseline | candidate |
+|---|---|---|
+| 三请求 HTTP status | 200 / 503 / 200 | 200 / 200 / 200 |
+| wave wall（raw） | 656.261ms | 284.032ms |
+| 三请求 queue_ms | 0.021 / failed / 3.547 | 1.003 / 146.980 / 0.028 |
+| capacity waits | 未实现 | 3（wave/deadline/disconnect） |
+
+baseline 失败原因为 `clone_state failed`；两侧成功请求均与串行 golden 完全一致，
+两侧 serial reference 也相同。candidate 第三条等待约147ms后成功，避免失败的 clone
+路径占用 executor。**baseline 只完成两条请求，不能将 raw wave wall 的比例称作公平的
+all-request latency speedup。**本轮证实 capacity failure 消除；公平 throughput、shared
+prefix 与更多实际 workload 仍需验证，不将 synthetic burst 作为 Owner workload。
+
+同一 candidate server 上 correctness probes：两条128output live 请求占住容量时，
+第三条150ms deadline 返回 cancelled，wall158.500ms、tokens空、queue_ms/prompt_n/
+decode_steps均0；两条 live 请求完整结束。断连 probe 确认第三条已进入 active waiter
+再关闭连接，queue_abandoned+1、completed+2、active回0。单请求长于pool128tokens，
+1.808ms返回503 `request exceeds paged KV capacity`，未进入 prefill。
+最终 requests17=completed14+failed1（oversized）+cancelled1+queue_abandoned1，
+queue_depth/active均0。GPU Guard 无 foreign contamination；main 未改。
+
+两次早期 harness 失败不计证据：首次把 form body 当JSON，未发送模型请求；第二次
+未按 `text/plain` 保存503 error response，baseline raw不完整。修正 body/status
+处理、按实际pool构造oversized gate、逐阶段保存raw后，以上完整pair所有gates通过。
+source/patch/binaries/manifests/完整pair与早期失败logs保留在
+`var/cache-retention/m10-queue/`；脚本为 `benchmark/harness/cache_retention_queue.py`。
+CPU scheduler/frontend9项、retention harness10项通过。`/simplify` 的 cache occupancy/
+serial samples疑问已核对并记录，geometry helpers已合并，gate缺陷已修复。
+
+保留 default OFF prototype。完整请求预留会对 shared-prefix 请求过度计费；live refs
+与 inactive cache 的更精确 capacity bridge、n>1、pending_dedup/FIFO组合与公平性能
+对照仍为 OPEN，不把此次验证视作完整 M10 或所有 serving modes 的结束。
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
@@ -744,3 +801,4 @@ source、patch、binaries、manifest、correctness logs、raw 正反 A/B 与 ana
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
 - 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。
+- M10 单个24G synthetic burst消除了capacity failure；shared-prefix-aware reservation、其它cache modes、group samples与公平性能验证仍待完成。

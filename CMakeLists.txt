@@ -69,6 +69,7 @@ option(INSTINCT_PROACTIVE_BACKUP "Back up full paged KV blocks after serial forw
 option(INSTINCT_KV_RESIDENCY "Manage cached prompt KV with branch residency boundaries" OFF)
 option(INSTINCT_RELOAD_TIMING "Record per-layer KV reload completion and copy counts (diagnostic)" OFF)
 option(INSTINCT_PAGEABLE_ANCHORS "Use pageable memory for synchronous fixed-state host backups" OFF)
+option(INSTINCT_KV_ADMISSION "Queue interleaved requests against the actual paged KV capacity" OFF)
 if(INSTINCT_PAGEABLE_ANCHORS AND NOT INSTINCT_WITH_CUDA)
   message(FATAL_ERROR "INSTINCT_PAGEABLE_ANCHORS requires CUDA")
 endif()
