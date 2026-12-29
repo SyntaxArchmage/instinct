@@ -437,11 +437,92 @@ CUDA_VISIBLE_DEVICES=0 python3 -I /home/albert/workspace/instinct-paper/scripts/
   --out var/cache-retention/perf-24g
 ```
 
+## 完整 M1：registered branch extent，结果未确证
+
+在 retained M1a/M3 上实现并测量了完整 branch extent prototype：每枝预留按层排布的
+连续 virtual address，按 32 full blocks 增量 `cudaHostRegister`，实际 pinned bytes
+纳入 host budget；normal fork 按上一 full block 的 identity 分离 append cursor。
+完整 block 的提前 D2H 仍用 DMA，整段 H2D 使用 mapped host copy kernel。
+clone、HostImage、legacy 磁盘格式及 partial block 的原有路径保持兼容。
+这不是“已经提升”的 runtime：实验完成后移除 candidate，恢复 retained M1a。
+
+先做 registration preflight：相邻两个 16 KiB 区域分别 register 后，一次跨区的
+32 KiB H2D `cudaMemcpy` 返回 `invalid argument`；mapped kernel 跨区逐 byte roundtrip
+通过。因而不能用一条 DMA 直接取回这种按需 pin 的连续 virtual range。
+
+同一 32K history 的 2 GiB calibration 使用 32 slabs，每 slab 在 512 MiB virtual stride
+中实际 pin 64 MiB，分为八个 8 MiB registration。总 reserve 16 GiB，实际 pin 2 GiB，
+256 次 registration 的 CPU 时间为 1148.64 ms。九次交错 samples 全 word verification
+通过。DMA 每次 256 copies，mapped kernel 每次 32 launches，均为 32 CTAs ×256 threads。
+
+| 方向 | DMA wall median | mapped kernel wall median | kernel 耗时变化 |
+|---|---:|---:|---:|
+| H2D | 37.7827 ms | 40.0741 ms | +6.06% |
+| D2H | 39.2587 ms | 41.3199 ms | +5.25% |
+
+D2H kernel 只用于 calibration；真实 candidate 的 D2H 使用 DMA。
+mapped kernel 的作用是支持跨 registration 的连续取回，不是提高裸带宽。
+calibration source、binary、原始样本和 manifest 在 `var/cache-retention/registered-extent/`。
+
+真实 server 只复用既有 24G pressure point：四个独立 32K tasks、每轮 128 fresh tokens、
+8 output tokens、32 warm requests、chunk=128、concurrency=1。GPU 1 UUID 为
+`GPU-cd668bc6-90b2-3a31-b90c-872725655f2d`，cap 为
+24,564 MiB；比较使用同一 GPU UUID。正向与 reverse 两轮均满足两边 pool=78,464 tokens、32 promotions、
+64 demotions、全部 `cache_n`/`prompt_n` 正确，全部 generated tokens 逐 token 相同。
+UUID guard 未发现 foreign process；运行结束释放 cap/server。
+
+只做了两轮 pair，方向相同但幅度不同，不能排除噪声。下表负号表示耗时减少，正号表示增加。
+
+| 指标 | base → candidate，第一轮 | 耗时变化 | base → candidate，reverse | 耗时变化 |
+|---|---:|---:|---:|---:|
+| TTFT median | 659.645 →614.920 ms | −6.78% | 642.643 →625.528 ms | −2.66% |
+| 全部 32 warm wall | 24.503 →23.771 s | −2.99% | 23.469 →23.402 s | −0.28% |
+| 首轮四次 wall | 3.592 →3.370 s | −6.19% | 3.154 →3.055 s | −3.15% |
+| 后 28 次 wall | 20.911 →20.401 s | −2.44% | 20.314 →20.348 s | +0.16% |
+| 四次 cold setup wall | 140.119 →135.945 s | −2.98% | 137.109 →136.210 s | −0.66% |
+| 完整 elapsed | 167.774 →162.851 s | −2.93% | 163.713 →162.760 s | −0.58% |
+| promotion 累计 | 5.208 →5.003 s | −3.93% | 4.266 →4.831 s | +13.26% |
+| demotion 累计 | 5.425 →5.157 s | −4.94% | 4.375 →4.933 s | +12.75% |
+
+peak RSS 第一轮为 31,953,888 /31,956,764 KiB，reverse 为 31,953,284 /31,950,704 KiB，
+基本相同。NVML peak device bytes 仍为 null，capacity pressure 由 cap、pool 和 working
+set 核实。完整 elapsed 的减少数值上集中在 cold setup；reverse warm 只减少 66 ms，后 28 次
+略退化，不能据此确证持续收益。两轮 pair 不是大量独立重复，32 requests 也不是 32 次实验。
+
+这个 workload 的工作集超过 pool，完整 32K history 的 KV 名义大小为 2 GiB；未逐次统计
+server promotion 的实际字节数。原有 M3 capture 已显示 97.70% H2D active time 与
+compute overlap，原始证据为 `var/cache-retention/layer-reload-24g/profile/analysis.json`
+与 `reload.sqlite`。calibration 中 copy 数下降仍可能被较慢的
+mapped access 和 SM competition 抵消；不把后者当成已经由 profile 证明的因果。
+现有测试覆盖跨 registration byte reload、live byte 回收、real-model 短 fork、clone、
+HostImage 和 logits parity；32K server A/B 覆盖 generated-token parity。没有做 full
+long-context logits gate 或容量/context sweep。
+
+candidate source/可重放 patch/binaries/raw reports、`/simplify` 的审查与处置均保存于
+`var/cache-retention/branch-extents-24g/`。恢复 M1a 后两项 correctness 测试再次通过。
+
+## M4/M5：同点 workload 与 deadline 预检
+
+按既有 78,464-token pool 筛选原始 chronology 中所有 prompt 都能放入 pool 的完整
+sessions，不截断 prompt、不重排时间线。剩余 15 sessions /450 requests、unique tree
+590,336 tokens。LRU 与 branch 都仅取回 3,264 tokens，LFU 为 23,104，SLRU 为 5,120，
+opening priority 为 4,544，session recency 为 3,264。长度筛选改变了分布；这是 workload
+适用性预检，不是新的 GPU capacity point，也不能证明真实 personal-agent 的策略提升。
+
+旧 M3 单次 capture 中，第一层 KV ready 为 2.403 ms，qk_norm start 为 2.517 ms；
+后续层 ready-to-qk_norm slack 为 26.677–394.763 ms。这些时间已经经过 stream waits，
+不能反推出没有 H2D 时的 deadline，更不能把整个 460.923 ms compute 用作第一层预算。
+这些数字来自上述 M3 `reload.sqlite`，逐层结果保存于 `var/cache-retention/m4-layer-slack.json`。
+
+聚合结果及后续切片在 `var/cache-retention/m4-m5-eligibility.json`、`m4-layer-slack.json`
+和 `m4-m5-next.md`。
+
 ## OPEN
 
-- M1a 已有 full-block 提前备份，M1 的完整每枝 append-only 连续段及 async backup 仍未实现。
+- M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
 - M3 已有 layer reload prototype，首次切换退化尚需定位；仍缺真实分布与在线 deadline，不能确定 `x*`。
 - M4/M5/M7 只做了 CPU policy proxy，未接入 server 水位树、在线概率或免费枝尾放置。
+- M4 先校准 resident forward 的 layer deadline，M5 再实现 residency boundary，保留现有 exact GDN anchor lookup；同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
 - 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。
