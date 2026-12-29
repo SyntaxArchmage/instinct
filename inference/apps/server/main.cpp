@@ -2019,6 +2019,22 @@ void run_executor(const ModelT& model, TaskQueue* queue,
 
     std::vector<InterleavedResult> done;
     while (true) {
+#ifdef INSTINCT_DEDUP_CANCEL
+        // A prefix wait does not need to hold a client past its deadline or
+        // disconnect. Reuse admission's cancellation response before model work.
+        if (device_pool_blocks > 0) {
+            for (auto it = waiting.begin(); it != waiting.end();) {
+                if (!task_cancelled(it->held.task.writer, server_stopping, it->held.task.deadline)) {
+                    ++it;
+                    continue;
+                }
+                auto held = std::move(it->held);
+                it = waiting.erase(it);
+                stats->queue_ns.fetch_sub(held.queue_ns, std::memory_order_relaxed);
+                dispatch(held.task, std::move(held.active), 0, true);
+            }
+        }
+#endif
 #ifdef INSTINCT_KV_ADMISSION
         if (capacity_waiter) {
             auto& held = *capacity_waiter;

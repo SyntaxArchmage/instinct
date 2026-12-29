@@ -1066,12 +1066,52 @@ server点，也不代表Owner的共享长度分布。
 更合理的split/CTA粒度及其它共享kernel仍为OPEN，E5的Owner topology仍缺有效输入。
 
 
+
+## M9：在 checkpoint 之前取消 dedup waiter
+
+发现`pending_dedup`的waiting列表只在source到达checkpoint/end后被释放；等待期间
+不检查deadline/disconnect。新增default OFF `INSTINCT_DEDUP_CANCEL`，依赖CUDA与既有
+KV admission，并且只在paged pool有效时生效。executor每轮轮询waiting；取消后移出
+held task、撤回其initial queue charge，复用既有admission的cancelled/abandoned响应。
+不驱动取消请求的model state，不取消source或它已请求的checkpoint。完整dedup queue_ms
+和online值得等的判断仍未实现。
+
+同一24G点、H800、pool73728tokens、4×32K setup（shared16K+private16K）、128chunk、
+early16K anchor；两侧pending_dedup、M5、M10/shared、touch/pageable ON，仅新flag
+OFF/ON。两条新32K请求共享16K cached+8K in-flight prefix、各8K private tail、8output；
+第二条带1s deadline。source继续运行，之后对source与waiter做serial repeat。不是新的
+capacity/context点，也不是普通吞吐promotion。
+
+| metric | OFF→ON |
+|---|---|
+| cancelled response wall | 10071.731→1044.136ms（−89.63%） |
+| source wall | 23379.393→23485.171ms（+0.45%） |
+| completed / cancelled / failed | 8/1/0→8/1/0 |
+| dedup waits / capacity waits | 1/0→1/0 |
+| deadline响应时active | 1→1 |
+
+两侧取消请求无tokens、queue_ms0；source成功生成8tokens且与exact serial repeat一致，
+source/source repeat/waiter repeat均cross-binary一致。waiter之后从24K checkpoint
+计算8K tail成功；final active/queue_depth0。候选在deadline后约44ms响应，响应时source
+仍live。source wall仅单次+0.45%，不能宣称普通吞吐改善或已通过standard regression gate。
+这是一个有效配对，不做分布/置信区间或所有负载的deadline上界宣称；取消粒度仍受
+source clone与单个model chunk约束。disconnect与大量waiters的扫描开销尚未测。
+
+build、CPU5项、既有harness10项及原始measurement/manifest/logs保留在
+`var/cache-retention/m9-cancel/`。原始GPU测量使用冻结measure.py；提交的
+`benchmark/harness/cache_retention_cancel.py`仅把paths/order参数化，并做help、compile
+和原raw的正反CLI路由/JSON检查（mock cap，无GPU），不把wrapper检查当作第二个GPU
+配对。C++取消loop的manual simplification review与harness增量review保留；当前工具
+无callable slash-command接口，人工fallback未冒称调用了`/simplify`。
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
 - M3 已有 layer reload prototype，首次切换退化尚需定位；仍缺真实分布与在线 deadline，不能确定 `x*`。
 - M5 已接入 server residency tree，两轮 warm 总时间改善；M4 固定 quota 两轮未获得 warm wall 收益，在线 quota 与 M7 概率仍待验证。
 - M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
+- M9 已保留paged dedup waiter的deadline轮询；完整dedup queue_ms、online值得等判断、disconnect及多waiter开销仍待验证。
 - M12 两版shared attention operator原型均退化，runtime已撤回；任务表与CTA/split粒度还有没有更合适的实现？E5 Owner真实shared长度仍缺输入。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
