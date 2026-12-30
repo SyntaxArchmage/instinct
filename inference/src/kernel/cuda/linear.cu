@@ -1106,8 +1106,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmRows)
 
 // The sequential two-pass MLP gate/up full tile (Rows=4): one launch scores
 // the gate matrix and the up matrix serially, reusing one accumulator set so
-// the width-2 instantiation fits the three-block (80-register) budget and the
-// width-8 instantiation the two-block (128-register) budget. Pass one
+// the width-1/2 instantiations fit the three-block (80-register) budget and
+// the width-8 instantiation the two-block (128-register) budget. Pass one
 // reduce-scatters the gate rows into a shared 32-row tile per token; pass two
 // reduces the up rows, applies up * silu(gate) against that tile, and stages
 // the swiglu tile; eight-lane quantizer groups then write the down input's
@@ -1362,6 +1362,28 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpFull4)
         float* __restrict__ q8_scales_out) {
     chain_wait();
     linear_q4_dp4a_gate_up_sequential_body<4, 2, false>(
+        gate_weight, up_weight, xq, xscale, out_dim, in_dim, gate_y, up_y,
+        q8_out, q8_scales_out);
+    chain_trigger();
+}
+
+// The width-1 sequential two-pass gate/up/q8 fusion: the same body the
+// width-2/4/8 emit_q8 paths run, at the three-block (80-register) bound of the
+// width-4 sequential tile, so the 384-block grid runs 2.78 waves at 138 slots
+// instead of the 127-register simultaneous tile's 4.17 waves at 92. One
+// accumulator set is live per pass (gate, then up); the per-row arithmetic
+// order, the reduce-scatter tree and the eight-lane q8 tree are the tile's, so
+// the up values and the secondary q8 bytes stay bitwise.
+__global__ void __launch_bounds__(kThreadsPerBlock, kBlocksPerSmGateUpFull4)
+    linear_q4_dp4a_gate_up_full1_kernel(
+        const std::uint8_t* __restrict__ gate_weight,
+        const std::uint8_t* __restrict__ up_weight,
+        const int8_t* __restrict__ xq, const float* __restrict__ xscale,
+        int out_dim, int in_dim, float* __restrict__ gate_y,
+        float* __restrict__ up_y, int8_t* __restrict__ q8_out,
+        float* __restrict__ q8_scales_out) {
+    chain_wait();
+    linear_q4_dp4a_gate_up_sequential_body<1, 2, false>(
         gate_weight, up_weight, xq, xscale, out_dim, in_dim, gate_y, up_y,
         q8_out, q8_scales_out);
     chain_trigger();
@@ -2354,6 +2376,21 @@ void launch_q4_dp4a_gate_up_full4(const void* gate_weight, const void* up_weight
     launch_chain(true, kThreadsPerBlock,
         linear_q4_dp4a_gate_up_full4_kernel,
         tile_grid<4, kRowsPerWarp>(4, out_dim),
+        static_cast<const std::uint8_t*>(gate_weight),
+        static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
+        gate_y, up_y, q8_out, q8_scales_out);
+}
+
+// The width-1 sequential two-pass gate/up/q8 fusion: the same three-block
+// bound and 384-block grid (out_dim/32 blocks) as the width-4 tile.
+void launch_q4_dp4a_gate_up_full1(const void* gate_weight, const void* up_weight,
+                                  const int8_t* xq, const float* xscale,
+                                  int out_dim, int in_dim, float* gate_y,
+                                  float* up_y, int8_t* q8_out,
+                                  float* q8_scales_out) {
+    launch_chain(true, kThreadsPerBlock,
+        linear_q4_dp4a_gate_up_full1_kernel,
+        tile_grid<1, kRowsPerWarp>(1, out_dim),
         static_cast<const std::uint8_t*>(gate_weight),
         static_cast<const std::uint8_t*>(up_weight), xq, xscale, out_dim, in_dim,
         gate_y, up_y, q8_out, q8_scales_out);
@@ -3855,22 +3892,23 @@ Status linear_gate_up(const void* gate_weight, const void* up_weight,
             return Status::Error;
         }
         if (emit_q8) {
-            // The width-1 down-input q8 fill: the Rows=4 Tokens=1 tile's
-            // epilogue stages the swiglu rows per 32-row block (8 warps x 4
-            // rows = one q8 block, so a q8 block stays block-local) and warp
-            // 0's eight-lane quantizer writes the secondary workspace, so the
-            // down row skips its standalone quantize launch. The grid is
-            // out_dim/32 blocks (384 on the 9B), the same rows the tile's two
-            // multi-token launches cover. The gate/up rows, the SiluMul link
-            // and the q8 tree are the two dispatches' arithmetic, so the up
+            // The width-1 down-input q8 fill: the sequential two-pass body
+            // runs one accumulator set per pass (gate, then up) at the
+            // three-block bound, so the 384-block grid runs 2.78 waves at 138
+            // slots instead of the 127-register simultaneous tile's 4.17
+            // waves at 92. Each pass reduce-scatters its rows into the shared
+            // 32-row tile (8 warps x 4 rows = one q8 block) and the eight-lane
+            // quantizer writes the secondary workspace, so the down row skips
+            // its standalone quantize launch. The per-row arithmetic order, the
+            // reduce-scatter tree and the q8 tree are the tile's, so the up
             // values and the q8 bytes stay bitwise.
             if (!ensure_q8_secondary_workspace(static_cast<std::size_t>(seq) *
                                                out_dim)) {
                 return Status::Error;
             }
-            launch_q4_dp4a_gate_up_tile<1, kRowsPerWarp>(
+            launch_q4_dp4a_gate_up_full1(
                 gate_weight, up_weight, q8_workspace.values, q8_workspace.scales,
-                seq, out_dim, in_dim, gate_y, up_y, q8_secondary_workspace.values,
+                out_dim, in_dim, gate_y, up_y, q8_secondary_workspace.values,
                 q8_secondary_workspace.scales);
             if (cudaGetLastError() != cudaSuccess) return Status::Error;
             stamp_secondary(up_q8);
