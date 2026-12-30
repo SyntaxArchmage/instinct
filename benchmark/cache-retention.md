@@ -1261,6 +1261,54 @@ M13完整设计仍OPEN；tiny-prefill dispatch可作为独立arm覆盖前提继�
 数值一致性和更广泛sequence组合尚未解决。
 
 
+### M13 前提：独立 tiny-prefill split 有诊断收益，tokens gate failed
+
+为隔离上轮 tiny-query bottleneck，只在27B paged full attention组合处实现
+`INSTINCT_TINY_PREFILL_SPLIT`（default OFF、requires CUDA）。当原prefill ladder返回0、
+q_len=2、total>=32768、heads24/kv_heads4/dim256时，使用既有deep decode的128splits，
+复用prefill split/combine和scratch API。未改变projection arm、GDN、chunk、padding、
+state、driver、cache或admission policy，也没有新CUDA kernel。其它shape保持原ladder。
+
+两侧由dirty `46b7f84`同一source构建并冻结，CMake BOOL检查确认只有该flag OFF/ON不同。
+SHARED/PREFIX admission、residency、touch/pageable等retained flags一致。使用idle
+GPU1 UUID Guard与24564MiB cap，576blocks/73728tokens、reserve3584MiB、block128、
+max_concurrency3、entries32；4×32K shared16K/private16K建立cache，5个waves仅第一条
+每次append2fresh，另外两条exact cached decode，各8output。此为针对机制的synthetic
+workload，容量和历史长度沿用同一个pressure点，没有capacity/context sweep。
+每wave完成后才跑serial references，raw在cross-binary gate前全部保存。
+
+| 首轮 diagnostic metric | OFF | ON | change |
+|---|---:|---:|---:|
+| mean makespan | 332.657ms | 214.353ms | −35.56% |
+| median makespan | 312.515ms | 192.757ms | −38.32% |
+| mean request wall | 322.711ms | 206.071ms | −36.14% |
+| fresh mean request wall | 322.369ms | 205.191ms | −36.35% |
+| exact mean request wall | 322.882ms | 206.511ms | −36.04% |
+| fresh mean prompt_ms | 140.902ms | 44.764ms | −68.23% |
+| completed / failed | 34 / 0 | 34 / 0 | — |
+| capacity waits | 0 | 0 | — |
+
+OFF wave walls为318.530/307.251/417.962/307.031/312.515ms，ON为194.414/316.805/
+183.363/192.757/184.423ms。所有各自post-wave serial tokens一致；前4fresh waves和
+全部exact rows cross-binary一致，但第5wave fresh输出从第4token分歧：
+OFF `[197,197,1,197,197,1,197,197]`，ON `[197,197,1,28,197,197,1,28]`。
+**correctness gate failed，表只作诊断，不能称为有效性能promotion。** 不做reverse，
+runtime和CMake改动已全部撤回，只提交报告。CPU5checks（cache-retention、kv_claims、
+boundary、frontend prefill_cache/interleave）通过，不能替代GPU gate。
+
+这次隔离说明tiny-query bottleneck可影响server耗时，但独立attention split仍会产生
+最终tokens差异；上轮M13数值问题不能只归因于projection arm或mixed driver。已有
+standalone operator约7.90→0.298ms、maxabs3.07e−9的tolerance通过，也不能保证完整
+model的greedy tokens一致。下一步如继续该方向，需定位实际logits误差及argmax margin，
+或找到保留原数值行为的实现；不能降低cross-binary gate来接受当前candidate。
+完整M13依然OPEN，此实验只检查其中small-shape dispatch前提。
+
+冻结source.patch、binary/CMakeCache/build-info、UUID/cap、全部HTTP raw、failed-pair、
+诊断analysis与manual review存于`var/cache-retention/tiny-prefill/`。peak_device_bytes
+sampler为null，不能由其声称实测peak VRAM；cap和pool由harness/server gate确认。
+当前没有callable `/simplify`接口，commit前使用manual fallback review，未冒称执行slash。
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
@@ -1269,7 +1317,7 @@ M13完整设计仍OPEN；tiny-prefill dispatch可作为独立arm覆盖前提继�
 - M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
 - M9 已保留paged dedup waiter的deadline轮询；完整dedup queue_ms、online值得等判断、disconnect及多waiter开销仍待验证。
 - M12 两版shared attention operator原型均退化，runtime已撤回；任务表与CTA/split粒度还有没有更合适的实现？E5 Owner真实shared长度仍缺输入。
-- M13 两版runtime均failed cross-binary tokens，已撤回；1024fresh控制亦无makespan收益。tiny-query split有operator收益，需独立server验证；mixed数值一致性与其它sequence组合仍OPEN。
+- M13 两版runtime均failed cross-binary tokens，已撤回；1024fresh控制亦无makespan收益。独立tiny-query split首轮诊断makespan−35.56%但第5wave failed tokens，已撤回；需定位logits误差与argmax margin，mixed数值一致性与其它sequence组合仍OPEN。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
 - 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。
