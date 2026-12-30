@@ -1359,13 +1359,89 @@ rate、scheduler阻塞与checkpoint/clone成本，不能把tokens长度冒充在
 fallback review，未冒称执行slash；未改变现有M13/tiny-prefill negative结论。
 
 
+### M9 cost preflight：短 nonaligned fork 的调用成本与数值限制
+
+在dirty `5ccd32d`上实现临时default OFF `INSTINCT_DEDUP_PROFILE`，只作用于server TU，
+requires CUDA/DEDUP_CANCEL。成功prefill call记录id、from、rows、last、elapsed_ns；
+直接复用原Slot.prefill_ns的计时区间，失败call不计入。另记录checkpoint的create/
+adopt/store/total与store成功标记，acquire沿用原计时。没有改变checkpoint选择、
+cache policy、kernel、model state或实现online estimator。synchronous host offload，
+这些是实际CPU+GPU+state/restore call成本，不能称为纯GPU compute或operator profile。
+每个captured interval排除之后的stderr输出，输出仍影响整轮wall。
+
+沿用一个24G pressure点：idle GPU1 UUID Guard、cap24564MiB、576blocks/73728tokens、
+reserve3584MiB、block128、max_concurrency3、entries32，4×32K shared16K/private16K
+cache setup；只测一组3×32K forks，shared-new65/private16319，各8output。baseline
+pending_dedup OFF、candidate ON，其它flags一致，两侧是同一个冻结profiling binary。
+serial references在group之后运行。没有capacity/context sweep。
+
+初版harness把两条后来的请求都假设为waiter，实际首条source已跑完128rows、经过65
+分叉点，第二条独立prefill，第三条等待第二条，只有一个dedup waiter。这是运行时的
+source progress与arrival顺序，不是capacity失败。完整attempt1保留；两侧wall
+70962.600→70969.220ms（约+0.009%），仅省65/49152=0.13%的fresh tokens；第二条
+cross-binary tokens不同，未完成candidate serial references，不能视为有效A/B。
+修正harness按实际cache reuse和dedup counter核对1..2个waiters，tokens gate不变；
+仅重跑candidate，复用已完整通过side gates的baseline，重新idle preflight。
+重跑发生在确认初版terminal assertion failure之后，没有重复baseline GPU workload。
+
+| corrected-run diagnostic | OFF | ON |
+|---|---:|---:|
+| group wall | 70962.600ms | 70195.814ms |
+| successful model-call sum | 70776.258ms | 69885.583ms |
+| group acquire sum | 4.285ms | 127.730ms |
+| group checkpoint total | 0ms | 6.514ms |
+| full128 calls | 384 | 381 |
+| 65-row calls | 0 | 1（98.797ms） |
+| 63-row calls | 0 | 3（total410.031ms） |
+| dedup waits / capacity waits | 0 / 0 | 2 / 0 |
+| completed / failed | 10 / 0 | 10 / 0 |
+
+重跑两条waiters均从16449-token checkpoint开始，各省65tokens，整个group只省
+130/49152=0.26%的fresh work。source acquire从约1.4ms到125.7ms，arrival相对首个
+prefill的位置也随之变化；不能根据server active数假定source尚未经过分叉点。
+profiled wall−1.08%不能当成这个微小reuse的收益：baseline有一个128-row call
+962.681ms，相同depth bucket的median165.790ms，另外还有313.701/311.631ms
+calls；candidate相应bucket最大292.219ms。没有证据把该outlier归因于具体kernel或外部干扰；UUID Guard没有foreign
+GPU process。不得过滤该call或用这轮数据拟合一个确定的收益阈值。
+
+20个请求的成功call rows总和均等于prompt_n；call_ns+acquire_ns重建prompt_ms，
+最大误差小于0.0005ms。两个并发HTTP waiters可能改变入executor的顺序，分析按每条
+响应的cache_n/重建prompt_ms验证唯一映射，没有依赖线程提交顺序。baseline稳态128
+calls在16–20K、20–24K、24–28K、28–32K depth的median分别141.416/165.790/190.523/
+214.428ms；candidate为141.259/166.386/190.765/215.631ms。排除每条request首call和
+last call后才统计这些bucket，仍保留min/max与outliers；不是context sweep。
+65/63calls包含首/尾state与head工作，不能从它们断言某个GEMM或attention arm的成本。
+
+16K setup checkpoint total约4.86/4.92ms；candidate16449 checkpoint create0.495ms、
+adopt0.236ms、store5.782ms、total6.514ms。whole-call+acquire+checkpoint之外的wall
+约182.057/175.988ms，包含decode、其它callbacks与HTTP工作，未进一步归因。
+响应predicted_ms按sequence携带批量decode时间；把它们相加会重复计入同一batch，
+因此未将其总和再从wall扣除，也不能用该总和计算真实decode throughput。
+
+corrected-run各自serial references全部一致，但cross-binary rows0、1均失败，row2
+一致。row0 OFF `[220,8301,510,1152,29,198,27,1152]`，ON
+`[220,248046,198,248045,198,248045,198,248046]`；row1前两个tokens相同，之后分歧。
+说明未改变kernel也不能保证nonaligned checkpoint切块后的tokens一致，不能把M13
+数值问题仅归因于mixed projection。**correctness failed，不做reverse或promotion。**
+所有临时profiling runtime/CMake/header改动已撤回，只提交报告；M9 timing修正保留。
+CPU5checks通过，不能替代上述GPU gate。
+
+下一步先验证checkpoint相对source和waiter原prefill chunk boundaries的兼容性，再
+引入online cost。较早且兼容的anchor可能比精确分叉点更合适；不能用长度阈值或
+profile离线拟合冒充已实现的worth-wait estimator。main已有dedup小case与已测aligned
+8K shared-new收益不能证明nonaligned输入；本次短shared结果也不能否决长shared收益。
+完整M9仍OPEN。原始/修正harness、所有attempt1/corrected raw、source patch、同binary
+SHA/build-info、cap/UUID、完整events/analysis与manual review存于
+`var/cache-retention/m9-cost/`。无callable `/simplify`接口，commit前为manual fallback。
+
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
 - M3 已有 layer reload prototype，首次切换退化尚需定位；仍缺真实分布与在线 deadline，不能确定 `x*`。
 - M5 已接入 server residency tree，两轮 warm 总时间改善；M4 固定 quota 两轮未获得 warm wall 收益，在线 quota 与 M7 概率仍待验证。
 - M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
-- M9 已补ready waiter完整queue_ms；同点两个waiters、checkpoint前deadline/disconnect通过。slot滞留/re-defer/source abort及online值得等判断仍待验证。
+- M9 已补ready waiter完整queue_ms；同点两个waiters、checkpoint前deadline/disconnect通过。slot滞留/re-defer/source abort及online值得等判断仍待验证；short65 nonaligned checkpoint failed tokens，需先验证chunk boundary兼容性。
 - M12 两版shared attention operator原型均退化，runtime已撤回；任务表与CTA/split粒度还有没有更合适的实现？E5 Owner真实shared长度仍缺输入。
 - M13 两版runtime均failed cross-binary tokens，已撤回；1024fresh控制亦无makespan收益。独立tiny-query split首轮诊断makespan−35.56%但第5wave failed tokens，已撤回；需定位logits误差与argmax margin，mixed数值一致性与其它sequence组合仍OPEN。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
