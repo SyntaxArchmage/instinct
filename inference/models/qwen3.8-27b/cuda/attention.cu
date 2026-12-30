@@ -1025,8 +1025,15 @@ kc::Status full_attention_block_paged(
     DeviceAttentionWorkspace* attn_workspace = &workspace->attention;
     const int rope_base = position >= 0 ? position : past;
     float* prefill_partials = nullptr;
-    const int prefill_splits =
-        kc::attention_prefill_splits(seq, total, dims.heads);
+    int prefill_splits = kc::attention_prefill_splits(seq, total, dims.heads);
+#ifdef INSTINCT_TINY_PREFILL_SPLIT
+    // Keep deep two-token suffixes from streaming all KV through 48 warps.
+    // Paged only: these depths are past the dense ladder's measured key cap.
+    if (prefill_splits == 0 && seq == 2 && total >= 32768 &&
+        dims.heads == 24 && dims.kv_heads == 4 && dims.key_length == 256) {
+        prefill_splits = decode_splits(total);
+    }
+#endif
     if (prefill_splits > 0) {
         const std::size_t bytes =
             kc::attention_prefill_split_scratch(seq, dims.heads,

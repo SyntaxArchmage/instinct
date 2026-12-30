@@ -1840,6 +1840,33 @@ review，确认没有把serial一致冒称cross-flag一致，也没有新增perf
 M13完整mixed tile与数值兼容仍OPEN。capacity仿真24G，compute/bandwidth仍为H800。
 
 
+## M11/M13 前提：tiny-prefill split 按性能判据保留（2026-12-30）
+
+判据改变：开发者明确要求以实测性能取舍，token/full-logits 一致不再是保留优化的门槛。
+前面几节的数值结论保留为历史记录；本节没有做任何数值比较，也不声称 numerical pass。
+harness 仍检查请求完成、`cache_n`/`prompt_n`、pool、capacity waits、外来进程与清理。
+
+`INSTINCT_TINY_PREFILL_SPLIT`（CUDA build 默认 ON）：paged full attention 的 prefill ladder
+返回 0 且 `seq == 2`、`total >= 32768`、heads24/kv_heads4/dim256 时，改走既有 split/combine
+kernel，splits 取 `decode_splits(total)`（本点 128）。没有新 kernel 或依赖。
+
+同一个 24G pressure 点（idle H800 GPU1、cap 24564 MiB、576 blocks / 73728 tokens、
+max_concurrency 3、4×32K shared16K/private16K setup；5 个 waves 中第一条每次 append 2 fresh，
+另外两条 exact cached，各 8 output）。OFF/ON 两个 binary 由同一 `af82d3c` source 按 flag 隔离。
+
+| metric | base→candidate OFF→ON | change | candidate→base OFF→ON | change |
+|---|---:|---:|---:|---:|
+| mean wave makespan | 330.31→188.40 ms | −42.96% | 324.64→214.41 ms | −33.96% |
+| median wave makespan | 326.92→186.93 ms | −42.82% | 313.53→197.12 ms | −37.13% |
+| mean request wall | 320.69→179.32 ms | −44.08% | 314.61→204.78 ms | −34.91% |
+| completed / failed（每侧） | 34/0 | — | 34/0 | — |
+
+fresh 请求的 `prompt_ms` 均值约 143→20 ms（正向）与 142→18 ms（reverse）。每个 order 一轮；
+workload 是针对本机制的 synthetic pattern，只覆盖 q_len=2 的深 context，不代表一般 prefill。
+第一次正向尝试在 launch preflight 因 GPU occupied 被拒绝，未产生样本，日志保留在
+`var/cache-retention/tiny-perf/ab-preflight-failed/`。raw、binaries、脚本与 `analysis.json` 在
+`var/cache-retention/tiny-perf/`。
+
 ## OPEN
 
 - M1a 已保留 full-block 提前备份；完整 registered branch extent 与 async backup 都已实现并测过，持续收益未确证，runtime 已移除。其它布局是否能在更合适的负载中有收益？
@@ -1848,7 +1875,8 @@ M13完整mixed tile与数值兼容仍OPEN。capacity仿真24G，compute/bandwidt
 - M4 需测实际 per-layer readiness、compute-stream wait 和 transfer start offset，再接入在线估计；M5 已保留 exact GDN anchor lookup。同一 24G 点如需改变 fresh 比例/请求顺序，应标为 synthetic mechanism workload。
 - M9 已补ready waiter完整queue_ms；同点两个waiters、deadline/disconnect通过。earlier compatible checkpoint在8193 shared-new的32K workload两种order makespan约−29%、tokens通过，default OFF保留。short65 nonaligned失败仍保留；source deadline/re-defer在128output通过；measured deadline reject同点makespan约−1%，source wall约+24%，default OFF prototype。ready full-slot expiry/disconnect已验证并修复；其它grid/modes、capacity_waiter blockage/driver exception、full online worth-wait仍待验证。
 - M12 两版shared attention operator原型均退化，runtime已撤回；任务表与CTA/split粒度还有没有更合适的实现？E5 Owner真实shared长度仍缺输入。
-- M13 两版runtime均failed cross-binary tokens，已撤回；1024fresh控制亦无makespan收益。独立tiny-query split首轮诊断makespan−35.56%但第5wave failed tokens，已撤回；新Q4_1 fix后两侧105次batch/serial full-logits均byte exact，但tiny split仍在同一第5wave step3失败；已测margin0.01774/0.02644，runtime继续撤回。需capture实际attention q/K/V，mixed数值一致性与其它sequence组合仍OPEN。
+- M13 两版 mixed-forward runtime 在同一 24G 点 makespan 变慢或持平（+15.86% / +0.27% / +2.09%），已撤回；
+  tiny-query split 已按性能判据单独保留（默认 ON）。tiny split 稳定之后 mixed tile 能否有收益仍 OPEN。
 - 更完整、多 user-week、未过滤的大 context 与真实并发下是否有收益？
 - 实测 warm suffix 的 `T_new` 后，哪些容量的免费额度有意义？
 - 层间流水、其它 pressure workloads 与实际 retention policy 的端到端验证仍待完成。
